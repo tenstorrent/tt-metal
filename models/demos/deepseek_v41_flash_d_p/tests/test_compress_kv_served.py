@@ -102,7 +102,7 @@ def test_compress_kv_served(mesh_device, monkeypatch):
     _set(monkeypatch, HISTORY_FORMAT="bfp4", HISTORY_GATHER_HIDE="off")
     gen = torch.Generator().manual_seed(77)
     for ratio in (2, 1):
-        max_seq = 4 * chunk
+        max_seq = 6 * chunk  # the last write reaches 3 chunks + 2944 rows (a 2048-token chunk: 9088 of 12288)
         _set(monkeypatch, COMPRESS_KV_SERVED="bfp4_rows")
         s = C.TtServedRows(mesh, tables, max_seq, WIDTH, ratio, dedup=True, attn_table=True, bfp4_served=True)
         assert s.bfp4_served and s.slab.width == C.BFP4_ROW_BYTES and s.slab.tensor.dtype == ttnn.uint8
@@ -154,4 +154,3 @@ def test_compress_kv_served(mesh_device, monkeypatch):
         finally:
             s.free()
             u.free()
-    tables.free()

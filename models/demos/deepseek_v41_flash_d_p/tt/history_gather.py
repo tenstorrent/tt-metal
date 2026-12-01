@@ -191,6 +191,21 @@ def _key(ckv_cache):
 STATS = {"prefetch": 0, "tail": 0, "full": 0}  # P.75: gathers by kind since load (diagnostic, tests)
 
 
+
+def _served_topology(mesh, dedup: bool) -> ttnn.TensorTopology:
+    """The topology tt/served.alloc_served gives a served slab: dim 2 sharded over both mesh axes (``dedup``), else
+    replicated. Re-applied before a gather reads it: a page copy whose source is the slab (ttnn.chunk_program,
+    POS_DYNAMIC=on, MB.2) leaves the source's topology with one axis replicated, and the full-mesh all-gather then
+    refuses the slab (and any tensor given its topology) as not sharded across every device."""
+    from .served import TP_AXIS
+
+    phys = ttnn.MeshShape(mesh.shape[0], mesh.shape[1])
+    coords = [ttnn.MeshCoordinate([c[i] for i in range(c.dims())]) for c in ttnn.MeshCoordinateRange(phys)]
+    if dedup and mesh.shape[TP_AXIS] > 1:
+        return ttnn.TensorTopology(phys, [ttnn.PlacementShard(2), ttnn.PlacementShard(2)], coords)
+    n = mesh.shape[0] * mesh.shape[1]
+    return ttnn.TensorTopology(ttnn.MeshShape([n]), [ttnn.PlacementReplicate()], coords)
+
 def gather(ckv_cache, local_rows: int, start: int) -> tuple[ttnn.Tensor, int]:
     """The first ``local_rows`` compressed rows of every owner of ``ckv_cache`` (tt/compressor.TtServedRows) ->
     the persistent buffer of its size (owner q at row q R), returns (the buffer [1, 1, owners R, WIDTH], R)."""
@@ -198,6 +213,7 @@ def gather(ckv_cache, local_rows: int, start: int) -> tuple[ttnn.Tensor, int]:
     mesh = ckv_cache.mesh
     owners, axis = owners_and_axis(mesh, ckv_cache.tp_axis is not None)
     assert owners == ckv_cache.owners, (owners, ckv_cache.owners)
+    slab.tensor.update_tensor_topology(_served_topology(mesh, ckv_cache.tp_axis is not None))
     R = slab.rows
     served_records = getattr(ckv_cache, "bfp4_served", False)  # COMPRESS_KV_SERVED=bfp4_rows: the slab is records
     if served_records:
