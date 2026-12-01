@@ -29,7 +29,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from enum import Enum
-from typing import Dict, List, Literal, Optional, Tuple, Union
+from typing import Dict, List, Literal, NamedTuple, Optional, Tuple, Union
 
 import click
 import yaml
@@ -338,6 +338,14 @@ class LaunchedJob:
         env = dict(os.environ if base is None else base)
         for key, value in MPI_INIT_PRESET_ENV.items():  # with -x on the line: both are needed (tt-metal #64717)
             env.setdefault(key, value)
+        for key in ("pml", "btl"):  # tt-run's --transport puts them on the line; the environment does not override it
+            var = f"OMPI_MCA_{key}"
+            if has_mca_param(cmd, key) and var in env:
+                logger.warning(
+                    f"{TT_RUN_PREFIX} {var}={env[var]} in the environment is ignored: the launch line sets {key} "
+                    "(tt-run --transport, or --mpi-args)"
+                )
+                env.pop(var)
         for on_line, opposite in _TCP_IF_PAIR:
             var = f"OMPI_MCA_{opposite}"
             if has_mca_param(cmd, on_line) and var in env:
@@ -1269,7 +1277,10 @@ def get_mpi_launcher() -> str:
     ``--mpi-args "--with-ft ulfm"``.
 
     Falls back to ``mpirun-ulfm`` itself when no sibling ``mpirun`` exists, and to ``mpirun`` when neither is found.
+    A separate RoCE install (--roce-home) supplies its own ``mpirun``.
     """
+    if TRANSPORT.launcher():
+        return TRANSPORT.launcher()
     ulfm_launcher = shutil.which("mpirun-ulfm")
     if not ulfm_launcher:
         logger.warning(f"{TT_RUN_PREFIX} mpirun-ulfm not found in PATH, falling back to mpirun")
@@ -2428,129 +2439,91 @@ def validate_network_interface(interface: str, verbose: bool = False) -> None:
         logger.info(f"{TT_RUN_PREFIX} Network interface '{interface}' found on local host")
 
 
-# RoCE transport (Open MPI UCX PML over RC verbs). The default source is the installed Open MPI itself:
-# dockerfile/scripts/install-openmpi.sh builds it with pml/ucx (opt-in, default pml=ob1) into
-# /opt/openmpi-<tag>-ulfm, with UCX from dockerfile/scripts/install-ucx.sh in /opt/ucx-<version>.
-# ``TT_RUN_ROCE_HOME`` / ``--roce-home`` instead name a separate install (``ompi-ucx/`` + ``ucx/`` inside it).
+# The MPI transport between the ranks (tt-run --transport), chosen once by main(): TCP is Open MPI's ob1 PML over the
+# TCP BTL; RoCE is the UCX PML over RC verbs, from the installed Open MPI when it was built with UCX
+# (dockerfile/scripts/install-openmpi.sh) or from a separate install (--roce-home / TT_RUN_ROCE_HOME: ompi-ucx/, ucx/).
+# The choice goes on the launch line, where an OMPI_MCA_pml in the environment cannot change it (launch_env drops it).
 ROCE_HOME_ENV = "TT_RUN_ROCE_HOME"
-UCX_PREFIX_GLOB = "/opt/ucx-*"
-ROCE_ENV_VARS = ("PATH", "LD_LIBRARY_PATH", "OMPI_MCA_pml", "UCX_TLS")
+ROCE_UCX_TLS = "rc,sm,self"  # RC verbs between hosts, shared memory within one
 
 
-def roce_active() -> bool:
-    """True when the UCX PML is selected in the environment (set by :func:`configure_transport` or the user)."""
-    return os.environ.get("OMPI_MCA_pml") == "ucx"
+class Transport(NamedTuple):
+    name: str = "tcp"  # "tcp" or "roce"
+    home: Optional[Path] = None  # a separate RoCE install (--roce-home)
+
+    def launcher(self) -> Optional[str]:
+        return str(self.home / "ompi-ucx" / "bin" / "mpirun") if self.home else None
+
+    def rank_env(self, ld_library_path: str) -> Dict[str, str]:
+        """What every rank needs for this transport (get_rank_environment): UCX's transports, and a separate
+        install's libraries ahead of the system's."""
+        if self.name != "roce":
+            return {}
+        env = {"UCX_TLS": ROCE_UCX_TLS}
+        if self.home:
+            env["LD_LIBRARY_PATH"] = f"{self.home}/ucx/lib:{self.home}/ompi-ucx/lib:{ld_library_path}"
+        return env
 
 
-def detect_rdma_nic(sysfs: Path = Path("/sys/class/infiniband")) -> Optional[str]:
-    """Return ``"<dev>:<port> (<link layer>)"`` for the first ACTIVE RDMA port on the local host, else ``None``."""
+TRANSPORT = Transport()
+
+
+def detect_rdma_nic(sysfs: Path = Path("/sys/class/infiniband"), dev: Path = Path("/dev/infiniband")) -> Optional[str]:
+    """``"<device>:<port> (<link layer>)"`` for the first ACTIVE RDMA port this host can use, else None. A port in
+    sysfs is not enough: a container without the verbs devices (/dev/infiniband/uverbs*) cannot open it."""
+    if not any(dev.glob("uverbs*")):
+        return None
     try:
-        for state_file in sorted(sysfs.glob("*/ports/*/state")):
-            if "ACTIVE" not in state_file.read_text():
-                continue
-            port_dir = state_file.parent
-            layer = (port_dir / "link_layer").read_text().strip() if (port_dir / "link_layer").exists() else "?"
-            return f"{port_dir.parent.parent.name}:{port_dir.name} ({layer})"
+        for state in sorted(sysfs.glob("*/ports/*/state")):
+            if "ACTIVE" in state.read_text():
+                layer = state.parent / "link_layer"
+                kind = layer.read_text().strip() if layer.exists() else "?"
+                return f"{state.parent.parent.parent.name}:{state.parent.name} ({kind})"
     except OSError:
         pass
     return None
 
 
-def _ucx_lib_dir() -> Optional[Path]:
-    """Newest ``/opt/ucx-*/lib`` (where install-ucx.sh puts libucp), else ``None``."""
-    libs = sorted(Path("/").glob(UCX_PREFIX_GLOB.lstrip("/") + "/lib"))
-    return libs[-1] if libs else None
-
-
-def launcher_has_ucx_pml() -> bool:
-    """True if the Open MPI beside the launcher on PATH was built with the UCX PML (``ompi_info``)."""
-    launcher = shutil.which("mpirun-ulfm") or shutil.which("mpirun")
-    if not launcher:
-        return False
-    root = Path(launcher).resolve().parent
-    ompi_info = root / "ompi_info"
-    if not ompi_info.exists():
-        return False
-    env = dict(os.environ)
-    env["LD_LIBRARY_PATH"] = f"{root.parent / 'lib'}:{env.get('LD_LIBRARY_PATH', '')}"
+def launcher_has_ucx_pml(launcher: str) -> bool:
+    """Whether the Open MPI of this launcher was built with the UCX PML (its ompi_info lists pml/ucx)."""
+    path = shutil.which(launcher) or launcher
+    ompi_info = Path(path).resolve().parent / "ompi_info"
     try:
-        out = subprocess.run([str(ompi_info), "--parsable"], capture_output=True, text=True, timeout=30, env=env)
+        out = subprocess.run([str(ompi_info), "--parsable"], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return False
     return "mca:pml:ucx:" in out.stdout
 
 
 def mpi_args_request_ulfm(mpi_args: Optional[List[str]]) -> bool:
-    """True if ``mpi_args`` asks for fault tolerance (``--with-ft``); pml/ucx segfaults under ULFM."""
+    """Whether --mpi-args asks for ULFM (--with-ft), which does not run over the UCX PML."""
     return any(a == "--with-ft" or a.startswith("--with-ft=") for a in (mpi_args or []))
 
 
-def configure_transport(transport: str, roce_home: Optional[Path] = None, mpi_args: Optional[List[str]] = None) -> str:
-    """Pick the MPI transport and export its environment. Returns ``"roce"`` or ``"tcp"``.
-
-    ``auto`` uses RoCE when the launch host has an ACTIVE RDMA port and a UCX-capable Open MPI is available: the
-    installed one (``ompi_info`` lists pml/ucx, as built by install-openmpi.sh), or a separate install named by
-    ``--roce-home`` / :data:`ROCE_HOME_ENV`. Otherwise TCP. ``roce`` fails instead of falling back. ``tcp`` keeps
-    tt-run's TCP defaults. ``--with-ft`` in ``mpi_args`` keeps TCP (ULFM is not supported over UCX). A user who
-    already exported ``OMPI_MCA_pml=ucx`` is left as is. The UCX PML has no fallback, so a rank whose UCX cannot
-    start fails in MPI_Init rather than silently using TCP.
-    """
-    if transport == "tcp":
+def resolve_transport(choice: str, roce_home: Optional[Path] = None, mpi_args: Optional[List[str]] = None) -> Transport:
+    """The transport for --transport auto|roce|tcp. auto takes RoCE when this host has a usable RDMA port and the
+    Open MPI has the UCX PML, else TCP and says why; roce fails instead of falling back."""
+    if choice == "tcp":
         logger.info(f"{TT_RUN_PREFIX} MPI transport: tcp (--transport tcp)")
-        return "tcp"
-    if roce_active():
-        logger.info(
-            f"{TT_RUN_PREFIX} MPI transport: roce (OMPI_MCA_pml=ucx already set; "
-            f"UCX_TLS={os.environ.get('UCX_TLS', 'default')})"
-        )
-        return "roce"
-
+        return Transport()
+    home = roce_home or (Path(os.environ[ROCE_HOME_ENV]) if os.environ.get(ROCE_HOME_ENV) else None)
     problems = []
     nic = detect_rdma_nic()
     if nic is None:
-        problems.append("no ACTIVE RDMA port in /sys/class/infiniband on the launch host")
+        problems.append("no ACTIVE RDMA port with a verbs device (/dev/infiniband) on this host")
     if mpi_args_request_ulfm(mpi_args):
-        problems.append("--with-ft (ULFM) is not supported over the UCX PML")
-
-    home: Optional[Path] = roce_home or (Path(os.environ[ROCE_HOME_ENV]) if os.environ.get(ROCE_HOME_ENV) else None)
-    if home is not None:
-        if not any((home / "ompi-ucx" / "bin" / n).exists() for n in ("mpirun-ulfm", "mpirun")):
-            problems.append(f"{home}/ompi-ucx/bin has no mpirun")
-    elif nic is not None and not launcher_has_ucx_pml():  # ompi_info only runs when a port exists
-        problems.append(
-            f"the installed Open MPI has no pml/ucx (build it with dockerfile/scripts/install-openmpi.sh, "
-            f"or set {ROCE_HOME_ENV} / --roce-home)"
-        )
-
+        problems.append("--with-ft (ULFM) does not run over the UCX PML")
+    if not problems:
+        launcher = Transport("roce", home).launcher() or get_mpi_launcher()
+        if not launcher_has_ucx_pml(launcher):
+            problems.append(f"{launcher} has no UCX PML (install-openmpi.sh builds one; or --roce-home)")
     if problems:
-        if transport == "roce":
+        if choice == "roce":
             raise click.ClickException(f"--transport roce: {'; '.join(problems)}.")
         logger.info(f"{TT_RUN_PREFIX} MPI transport: tcp (RoCE not available: {'; '.join(problems)})")
-        return "tcp"
-
-    if home is not None:
-        os.environ["PATH"] = f"{home}/ompi-ucx/bin:{os.environ.get('PATH', '')}"
-        libs = [f"{home}/ucx/lib", f"{home}/ompi-ucx/lib"]
-        source = f"install {home}"
-    else:
-        ucx_lib = _ucx_lib_dir()
-        libs = [str(ucx_lib)] if ucx_lib else []
-        source = f"installed Open MPI (UCX libs {ucx_lib or 'from the system path'})"
-    if libs:
-        os.environ["LD_LIBRARY_PATH"] = ":".join(libs + [os.environ.get("LD_LIBRARY_PATH", "")])
-    os.environ["OMPI_MCA_pml"] = "ucx"
-    os.environ.setdefault("UCX_TLS", "rc,sm,self")
-    logger.info(f"{TT_RUN_PREFIX} MPI transport: roce (port {nic}, {source}, UCX_TLS={os.environ['UCX_TLS']})")
-    return "roce"
-
-
-def roce_mpi_args() -> List[str]:
-    """``-x`` forwards so every rank loads the same MPI and UCX libraries and selects the UCX PML."""
-    args: List[str] = []
-    for var in ROCE_ENV_VARS:
-        if var in os.environ:
-            args.extend(["-x", var])
-    return args
+        return Transport()
+    logger.info(f"{TT_RUN_PREFIX} MPI transport: roce (port {nic}, {home or 'the installed Open MPI'})")
+    return Transport("roce", home)
 
 
 _LOGGED_ONCE: set = set()
@@ -2564,14 +2537,16 @@ def _log_once(log, message: str) -> None:
 
 
 def default_multihost_mpi_args(tcp_interface: Optional[str], mpi_args: Optional[List[str]] = None) -> List[str]:
-    """The MCA arguments tt-run adds for multi-host TCP, for Phase 1 and Phase 2 alike (unless --bare); the caller puts
-    them before --mpi-args. Each is added only when nothing else already chose it, in this order of precedence:
+    """The MCA arguments tt-run adds for the transport (TRANSPORT), for Phase 1 and Phase 2 alike (unless --bare); the
+    caller puts them before --mpi-args. RoCE: the UCX PML. TCP: the ob1 PML over the TCP BTL and its interface. Each is
+    added only when nothing else already chose it, in this order of precedence:
     --mpi-args, then --tcp-interface, then the environment (a site profile exporting OMPI_MCA_btl_tcp_if_include, as
     the exabox hosts do), then the default: exclude docker0 and lo. Warns when one choice replaces another."""
-    if roce_active():
-        return roce_mpi_args()
     user = list(mpi_args or [])
-    args = [] if has_mca_param(user, "btl") else ["--mca", "btl", "self,tcp"]
+    pml = [] if has_mca_param(user, "pml") else ["--mca", "pml", "ucx" if TRANSPORT.name == "roce" else "ob1"]
+    if TRANSPORT.name == "roce":
+        return pml  # the UCX PML picks its own transports (UCX_TLS, set per rank)
+    args = pml + ([] if has_mca_param(user, "btl") else ["--mca", "btl", "self,tcp"])
     if not has_mca_param(user, "btl_tcp_eager_limit"):
         args += ["--mca", "btl_tcp_eager_limit", "262144"]  # #67692: the 64 KiB default costs multi-host bandwidth
     user_chose = [k for k in ("btl_tcp_if_include", "btl_tcp_if_exclude") if has_mca_param(user, k)]
@@ -3100,6 +3075,7 @@ def get_rank_environment(
             "TT_RUN_RANK": str(binding.rank),
         }
     )
+    env.update(TRANSPORT.rank_env(env["LD_LIBRARY_PATH"]))
 
     # Pass critical shell/user environment variables.
     # HOME and USER are required by OpenMPI for process management and state files.
@@ -3409,9 +3385,13 @@ def peer_failure_mca_args(mpi_args: Optional[List[str]], rank_wrapper: Optional[
     """--mca mpi_ft_enable 1 when ranks run in the wrapper (unless set): a peer's lost socket is then an
     error the survivor sees, not an abort before the stop reaches it."""
     args = mpi_args or []
-    if rank_wrapper is None or any(
-        a in ("--mca", "-mca") and i + 2 < len(args) and args[i + 1] == "pml" and args[i + 2] != "ob1"
-        for i, a in enumerate(args)
+    if (
+        rank_wrapper is None
+        or TRANSPORT.name == "roce"  # ULFM crashes the UCX PML (a segfault in MPI_Init)
+        or any(
+            a in ("--mca", "-mca") and i + 2 < len(args) and args[i + 1] == "pml" and args[i + 2] != "ob1"
+            for i, a in enumerate(args)
+        )
     ):
         if ON_PEER_EXIT == "notify":
             _log_once(
@@ -4614,9 +4594,8 @@ def main(
     if job_timeout is not None and not math.isfinite(job_timeout):
         raise click.BadParameter("must be a finite number of seconds", param_hint="--job-timeout")
 
-    # Before any launcher lookup: the RoCE Open MPI must be first on PATH.
-    if not bare:
-        configure_transport(transport, roce_home, mpi_args)
+    global TRANSPORT
+    TRANSPORT = Transport() if bare else resolve_transport(transport, roce_home, mpi_args)
 
     if rank_binding is not None and rank_bindings_mapping is not None:
         raise click.ClickException("Specify at most one of --rank-binding and --rank-bindings-mapping (not both).")

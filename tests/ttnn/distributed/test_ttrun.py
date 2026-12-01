@@ -2314,7 +2314,8 @@ class TestJobOwnership:
         out = {}
         text = self._logged(lambda: out.setdefault("args", m.default_multihost_mpi_args(tcp_interface, mpi_args)))
         eager = ["--mca", "btl_tcp_eager_limit", "262144"]  # #67692, unless --mpi-args sets it
-        assert out["args"] == ["--mca", "btl", "self,tcp"] + eager + (["--mca"] + adds if adds else []), out["args"]
+        tcp = ["--mca", "pml", "ob1", "--mca", "btl", "self,tcp"]
+        assert out["args"] == tcp + eager + (["--mca"] + adds if adds else []), out["args"]
         if warns:
             assert warns in text, text
         else:
@@ -3050,106 +3051,97 @@ class TestJobOwnership:
 
 
 class TestRoceTransport:
-    """``configure_transport``: RoCE (Open MPI UCX PML) is chosen only when the NIC and a UCX-capable MPI exist."""
-
-    ENV_VARS = ("OMPI_MCA_pml", "UCX_TLS", "TT_RUN_ROCE_HOME")
+    """--transport: one Transport chosen in main(); RoCE is the UCX PML on the launch line, UCX_TLS in each rank's
+    environment, and no ULFM; TCP is the ob1 PML over the TCP BTL."""
 
     @pytest.fixture(autouse=True)
-    def clean_env(self, monkeypatch):
-        for var in self.ENV_VARS:
-            # setenv then delenv: registers the variable so a value set by configure_transport is undone.
-            monkeypatch.setenv(var, "")
-            monkeypatch.delenv(var)
-        monkeypatch.setenv("PATH", "/usr/bin")
-        monkeypatch.setenv("LD_LIBRARY_PATH", "")
+    def tcp_after(self, monkeypatch):
+        from ttnn.distributed import ttrun as m
+
+        monkeypatch.setattr(m, "TRANSPORT", m.Transport())
+        monkeypatch.delenv(m.ROCE_HOME_ENV, raising=False)
 
     @staticmethod
-    def _fake_roce_home(tmp_path):
-        mpirun = tmp_path / "ompi-ucx" / "bin" / "mpirun"
-        mpirun.parent.mkdir(parents=True)
-        mpirun.touch()
-        return tmp_path
+    def _rdma(m, nic="mlx5_0:1 (Ethernet)", ucx=True):
+        return patch.object(m, "detect_rdma_nic", return_value=nic), patch.object(
+            m, "launcher_has_ucx_pml", return_value=ucx
+        )
 
-    def test_tcp_forced_leaves_environment_alone(self):
-        from ttnn.distributed import ttrun
+    def test_tcp_is_ob1_over_the_tcp_btl(self):
+        from ttnn.distributed import ttrun as m
 
-        assert ttrun.configure_transport("tcp") == "tcp"
-        assert not ttrun.roce_active()
-        assert "btl" in ttrun.default_multihost_mpi_args(None)
+        assert m.resolve_transport("tcp") == m.Transport()
+        args = m.default_multihost_mpi_args(None, [])
+        assert args[:6] == ["--mca", "pml", "ob1", "--mca", "btl", "self,tcp"], args
 
-    def test_auto_without_nic_uses_tcp(self, tmp_path):
-        from ttnn.distributed import ttrun
-
-        home = self._fake_roce_home(tmp_path)
-        with patch.object(ttrun, "detect_rdma_nic", return_value=None):
-            assert ttrun.configure_transport("auto", home) == "tcp"
-        assert not ttrun.roce_active()
-
-    def test_auto_without_ucx_mpi_uses_tcp(self):
-        from ttnn.distributed import ttrun
-
-        with patch.object(ttrun, "detect_rdma_nic", return_value="mlx5_0:1 (Ethernet)"), patch.object(
-            ttrun, "launcher_has_ucx_pml", return_value=False
-        ):
-            assert ttrun.configure_transport("auto") == "tcp"
-
-    def test_roce_forced_errors_when_unavailable(self, expect_error):
+    @pytest.mark.parametrize(
+        "nic,ucx,ulfm,why",
+        [
+            (None, True, False, "no ACTIVE RDMA port"),
+            ("mlx5_0:1 (Ethernet)", False, False, "has no UCX PML"),
+            ("mlx5_0:1 (Ethernet)", True, True, "ULFM"),
+        ],
+        ids=["no_port", "no_ucx_pml", "ulfm"],
+    )
+    def test_auto_falls_back_to_tcp_and_roce_fails(self, nic, ucx, ulfm, why, expect_error):
         import click
-        from ttnn.distributed import ttrun
+        from ttnn.distributed import ttrun as m
 
-        with patch.object(ttrun, "detect_rdma_nic", return_value=None), patch.object(
-            ttrun, "launcher_has_ucx_pml", return_value=False
-        ):
-            with expect_error(click.ClickException, "no ACTIVE RDMA port"):
-                ttrun.configure_transport("roce")
+        mpi_args = ["--with-ft", "ulfm"] if ulfm else []
+        a, b = self._rdma(m, nic, ucx)
+        with a, b:
+            assert m.resolve_transport("auto", None, mpi_args) == m.Transport()
+            with expect_error(click.ClickException, why):
+                m.resolve_transport("roce", None, mpi_args)
 
-    def test_auto_with_nic_and_roce_home_enables_roce(self, tmp_path):
-        from ttnn.distributed import ttrun
+    def test_roce_puts_the_ucx_pml_on_the_line_and_ucx_tls_in_each_rank(self, monkeypatch):
+        from ttnn.distributed import ttrun as m
 
-        home = self._fake_roce_home(tmp_path)
-        with patch.object(ttrun, "detect_rdma_nic", return_value="mlx5_0:1 (Ethernet)"):
-            assert ttrun.configure_transport("auto", home) == "roce"
-        assert ttrun.roce_active()
-        assert os.environ["PATH"].startswith(f"{home}/ompi-ucx/bin:")
-        assert os.environ["UCX_TLS"] == "rc,sm,self"
-        args = ttrun.default_multihost_mpi_args(None)
-        assert "btl" not in args
-        assert args == ["-x", "PATH", "-x", "LD_LIBRARY_PATH", "-x", "OMPI_MCA_pml", "-x", "UCX_TLS"]
+        a, b = self._rdma(m)
+        with a, b:
+            t = m.resolve_transport("auto")
+        assert t == m.Transport("roce")
+        monkeypatch.setattr(m, "TRANSPORT", t)
+        assert m.default_multihost_mpi_args("eth0", []) == ["--mca", "pml", "ucx"]  # no BTL, no TCP interface
+        assert t.rank_env("/lib") == {"UCX_TLS": "rc,sm,self"}
+        assert m.peer_failure_mca_args([], "tt-run-rank") == [], "ULFM crashes the UCX PML"
 
-    def test_auto_uses_installed_mpi_with_ucx_pml(self):
-        from ttnn.distributed import ttrun
+    def test_roce_home_supplies_the_launcher_and_the_rank_libraries(self, tmp_path, monkeypatch):
+        from ttnn.distributed import ttrun as m
 
-        with patch.object(ttrun, "detect_rdma_nic", return_value="mlx5_0:1 (Ethernet)"), patch.object(
-            ttrun, "launcher_has_ucx_pml", return_value=True
-        ):
-            assert ttrun.configure_transport("auto") == "roce"
-        assert os.environ["OMPI_MCA_pml"] == "ucx"
+        monkeypatch.setenv(m.ROCE_HOME_ENV, str(tmp_path))
+        a, b = self._rdma(m)
+        with a, b:
+            t = m.resolve_transport("roce")
+        monkeypatch.setattr(m, "TRANSPORT", t)
+        assert m.get_mpi_launcher() == f"{tmp_path}/ompi-ucx/bin/mpirun"
+        assert t.rank_env("/lib")["LD_LIBRARY_PATH"] == f"{tmp_path}/ucx/lib:{tmp_path}/ompi-ucx/lib:/lib"
+        assert "PATH" not in t.rank_env("/lib") and os.environ.get("OMPI_MCA_pml") != "ucx", "no global env changes"
 
-    def test_with_ft_keeps_tcp_and_errors_when_forced(self, expect_error):
-        import click
-        from ttnn.distributed import ttrun
+    def test_the_environment_cannot_override_the_transport(self):
+        from ttnn.distributed import ttrun as m
 
-        with patch.object(ttrun, "detect_rdma_nic", return_value="mlx5_0:1 (Ethernet)"), patch.object(
-            ttrun, "launcher_has_ucx_pml", return_value=True
-        ):
-            assert ttrun.configure_transport("auto", None, ["--with-ft", "ulfm"]) == "tcp"
-            with expect_error(click.ClickException, "ULFM"):
-                ttrun.configure_transport("roce", None, ["--with-ft", "ulfm"])
+        env = {"OMPI_MCA_pml": "ucx", "OMPI_MCA_btl": "self,vader", "UCX_TLS": "tcp"}
+        line = ["mpirun", *m.default_multihost_mpi_args(None, [])]
+        launched = m.LaunchedJob.launch_env(line, env)
+        assert "OMPI_MCA_pml" not in launched and "OMPI_MCA_btl" not in launched, launched
 
-    def test_user_exported_ucx_pml_is_respected(self, monkeypatch):
-        from ttnn.distributed import ttrun
+    def test_mpi_args_still_win(self):
+        from ttnn.distributed import ttrun as m
 
-        monkeypatch.setenv("OMPI_MCA_pml", "ucx")
-        assert ttrun.configure_transport("auto") == "roce"
-        assert ttrun.roce_active()
+        args = m.default_multihost_mpi_args(None, ["--mca", "pml", "cm"])
+        assert not m.has_mca_param(args, "pml"), args
 
-    def test_detect_rdma_nic_reads_sysfs(self, tmp_path):
-        from ttnn.distributed import ttrun
+    def test_detect_rdma_nic_needs_an_active_port_and_its_verbs_device(self, tmp_path):
+        from ttnn.distributed import ttrun as m
 
-        port = tmp_path / "mlx5_0" / "ports" / "1"
+        port, dev = tmp_path / "sys" / "mlx5_0" / "ports" / "1", tmp_path / "dev"
         port.mkdir(parents=True)
+        dev.mkdir()
         (port / "state").write_text("4: ACTIVE\n")
         (port / "link_layer").write_text("Ethernet\n")
-        assert ttrun.detect_rdma_nic(tmp_path) == "mlx5_0:1 (Ethernet)"
+        assert m.detect_rdma_nic(tmp_path / "sys", dev) is None, "a port with no /dev/infiniband (a container)"
+        (dev / "uverbs0").touch()
+        assert m.detect_rdma_nic(tmp_path / "sys", dev) == "mlx5_0:1 (Ethernet)"
         (port / "state").write_text("1: DOWN\n")
-        assert ttrun.detect_rdma_nic(tmp_path) is None
+        assert m.detect_rdma_nic(tmp_path / "sys", dev) is None
