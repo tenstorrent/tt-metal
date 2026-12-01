@@ -1066,3 +1066,54 @@
   SDPA_DUMP=/tmp/sdpa_after.json SDPA_BASE=/tmp/sdpa_before.json scripts/run_safe_pytest.sh --run-all --no-precompile
   models/demos/deepseek_v41_flash_d_p/tests/test_sdpa_resync.py"` (the before dump comes from the pre-sync build with
   the old fork sources put back).
+
+## P1.6c (perf.1): re-sync ttnn.bringup.topk_large_indices to main d8954a394ca (main's LLK, #63538, #66654; keep K' 512)
+- Expected saving a chunk (written before measuring): host -0.2 to -1 ms (#66654: a new scalar valid_length rewrites
+  only the common args, not every core's runtime args; the single-request indexer passes valid_length=kv_len, which
+  changes every chunk, on ~20-40 top-k calls a chunk); device 0 +- 0.1 ms (#63538's fused join of a split row's halves
+  is one fused merge instead of the unfused one; main's LLK rework is instruction-level cleanup). Values: the selected
+  values are the same; the id ORDER of tied keys in split rows may change (#63538 joins them in the single-core order;
+  #66654 splits rows at the physical width), so downstream bits may move (DS41-170 / DS41-342: order matters).
+- Check before any full load: no full load for the op check (tests/test_topk_resync.py on the resident runner's held
+  mesh, 0 model loads); the full model only for the gate.
+- Plan's 'main since' re-checked on the rebased tree: the source moved by 5 commits since the 107f838f379 sync (its
+  source = main's merge-base b7856ed3d30's): #63538 (fused cross-core join of split rows <= 32 chunks), #66654
+  (physical-width row split, a new valid_length rewrites only common args), #63526 / #63855 / #67012 (in by hand since
+  P1.1 / af502ce8db0, merged identical). OV-95's #62411 / #62488 were already in (2026-11-05 sync) and are in main's
+  LLK. Main's LLK moved by #65764 (TopK cleanup), #64252, #63389 / #63390 (ADDR_MOD_6 / 7 invariants), #67131.
+  `git diff d8954a394ca HEAD -- <source>` empty (DS41-421: upstream copy = main).
+- Method (rebase-bringup section 3, DS41-419): git archive of the source at 107f838f379 / d8954a394ca into
+  /tmp/p16c/{base,new}, fork_op.py's rewrite / isolate_namespaces there (scripts in /tmp/p16c/scripts/mech.py), git
+  merge-file per file: 4 clean, compute.cpp 1 conflict (reduce_split_segmented_row's signature: upstream's keep_fused
+  + the fork's K 512 static_assert, both kept). Grep: no prim::bringup::, bringup::bringup,
+  experimental::topk_large_indices.
+- The LLK: `device/kernels/llk/` (4 headers, 6.4k lines) deleted; compute.cpp includes main's
+  api/compute/experimental/topk_xl.h. Main still hard-wires one routine to K 2048 (the later segment's result move,
+  static_assert K == 2048); the fork's `device/kernels/topk_segment_move.h` (~30 lines) calls main's for K 2048 and runs
+  main's body with result_tiles from K for K 512. DS41-416's SFPU config reset kept at the kernel's end.
+- No switch: an upstream sync (the old program is not kept), as P1.5a-d / P1.6a-b.
+- Op check (tests/test_topk_resync.py, new, BATCH_SHARED, held mesh, 0 model loads; before = the pre-sync build with the
+  old fork sources put back): 23 cases through the model's wrapper on mm_cores (110), rows 160 / 256 a chip, replicated
+  input: chip 0 vs torch's selection, every chip equal, 3 repeats bit-identical: all pass before and after. 13 of 23
+  bit-identical before vs after (every row past 32 chunks: the K' 512 body and its move unchanged); the 10 that differ
+  are exactly the split rows of <= 32 chunks (#63538): rows of identical tied values now list the same ids on split
+  and whole rows (one-core order); k 2048 now bit-identical with the stock op at every case. Device a call within
+  +-0.003 ms (one 3-chunk case 0.054 -> 0.062).
+- Gate P1.6c --check: PASS (determinism 0; cross_branch_compared_8192 91; 0 builds after warm-up; no_rebuild 1; walls).
+- Layer records bt_p16c_8192 vs bt_p16b_8192: 32 of 91 entries differ, the first layer_L24 (L0-L23 and every served
+  record before L25 bit-identical). Explained (DS41-426): the index sources 2 / 8 / 14 (ratio 2: 24576 keys = 48
+  chunks) and L20's own k 512 (49152 keys) are long rows, unchanged; L20's candidate pool (k 2048 over 6144 blocks = 3
+  chunks, valid_length) has split rows that are now joined fused, so a TIED block max at the 2048 cutoff can be another
+  block; L20 does not read its pool, L24 (the first re-index layer) does.
+- Ladder vs P1.6b (8192; phase1_compare): the top-k section is flat (single steady indexer_topk 1.106 -> 1.107 ms mean
+  of 7 rungs; packed 1.129 -> 1.129), the indexer section 10.013 -> 10.013. Flagged (> +0.5): single 524k +0.8 / 1M
+  +0.8, 4x2k 51k +1.0 / 524k +1.0 / 1M +0.6, 4x1792s 51k +0.6 / 131k +1.1 / 262k +0.5; the moving sections are
+  attention, experts, residuals, history_gather (none runs this op); 8 rungs moved down by as much (single 262k -0.4,
+  4x2k 262k -0.8, 4x1792s 1M -0.9). Read as noise; not re-measured.
+- Per-chunk values touched: valid_length (scalar: a common runtime arg; since #66654 a new value rewrites only the
+  common args, the per-core row assignment now from the physical width) and valid_length_tensor (device data); no
+  program-cache key gained a per-chunk value (0 builds after warm-up).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.6c --spec $BRINGUP_SPEC --check`; op check:
+  `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "TOPK_DUMP=/tmp/topk_after.json
+  TOPK_BASE=/tmp/topk_before.json scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/test_topk_resync.py"`.

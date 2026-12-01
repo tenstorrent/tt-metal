@@ -1802,3 +1802,15 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   records with MM_TUNED256 on, fast tier, ladders, no-rebuild). Rule change committed in the skill, bringup-engineer.md,
   perf_guide.md. ~/repos/tt_ops_code_gen fast-forwarded to origin/main 33466372 (owner: latest on this node).
   MB.P9 / MB.P9x drafted for model_bringup's ledger (added at the switch). validate: valid. Resume --until P1.8.
+- 08:5x OWNER asked for a MoE fork review (our deltas on Marko's base vs his work / main since; keep a fork or not). Read-only agent running (report in the session scratchpad, summary here when back). P1.7 (MoE fork rebase) held for the owner's decision: pause requested to swap order (P1.8 after P1.6c, P1.7 after P1.8).
+- 09:0x MoE fork review back (results/P1.7_fork_review.md): fork ~600 lines over Marko's 5fac00ddff4; main ~6,300 lines away.
+  All deltas used on the shipped path; only #67047 + drains are in main as is; int32 snap in main in another form (#67449);
+  split rows never merged (#64573 open; main's combine refuses 6208 B). Determinism: same mechanisms in main (snap,
+  drains); packed-vs-alone identity only ours. DECISION: keep a thin fork rebased on main (P1.7 as drafted), note OV-96
+  (keep list, re-measure x pieces, main's snap, #67450 behind an option default off: cache rebuild ~306 GB does not fit
+  /scratch, /data read-only). The P1.7/P1.8 reorder is cancelled; pause at P1.6c's end only for the notes (already in).
+- 09:1x OWNER (core rule, precise): matmuls use at most 110 cores; the whole op need not. Note OV-97 (P1.7, MB.P9): take
+  main's 12-column MoE plan if its matmul cores are <= 110, else cap only the matmul cores; drop the whole-op cap. To do at
+  the P1.6c boundary: reword the rule in SKILL.md / bringup-engineer.md / tt/settings.py / tt/cores.py ("cores running
+  matmul compute <= 110; a fused op's non-matmul roles may use the full 12x10"), add results/P1.7_fork_review.md.
+- 09:2x OWNER: keep the MoE fork for now but minimize deltas vs main (take main's mechanism wherever it exists, e.g. the int32 snap form; drains already main's). Note OV-99 (P1.7, MB.P9): final delta table with the upstream change that would retire each.

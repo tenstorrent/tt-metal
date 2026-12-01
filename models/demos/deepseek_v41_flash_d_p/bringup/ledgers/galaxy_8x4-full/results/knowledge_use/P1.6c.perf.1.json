@@ -1,0 +1,98 @@
+{
+ "used": [
+  {
+   "id": "DS41-419",
+   "how": "base / upstream copies of the source @ 107f838f379 / d8954a394ca made with fork_op.py's rewrite + isolate_namespaces on git archives under /tmp/p16c (no worktree)",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-421",
+   "how": "checked git diff d8954a394ca HEAD -- the topk source first: empty, so the upstream copy was taken at main",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-420",
+   "how": "did not trust the clean merges: read upstream's #63538 keep_fused paths against the fork's K' 512 widening (split_segments / reduce_split_segmented_row) and tested the K 512 fused join (short valid_length on long physical rows)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-416",
+   "how": "kept the SFPCONFIG reset at compute.cpp's end (main's kernel has none); determinism unit of the gate re-checks it",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-286",
+   "how": "the op check calls the fork through the model's wrapper on mm_cores (110), since the row split and the ties depend on the core count",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-342",
+   "how": "expected split rows' tie order to move and checked it directly: rows of identical tied values now list the same ids on split and whole rows (#63538)",
+   "traced": true,
+   "cited": true
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-170",
+   "evidence": "after P1.6c's sync (#63538 fused join) k 2048 is bit-identical to the stock op at every tested shape (tests/test_topk_resync.py: 7040 / 12000 / 130560 / pad, 160 and 256 rows); the 'k 2048 only the 40 pair-split rows differ' part is out of date; k 512 past 32 chunks still differs (fork body vs Classic)",
+   "cited": true
+  },
+  {
+   "id": "DS41-342",
+   "evidence": "for rows of <= 32 chunks (k 512 valid_length <= 16384, k 2048 candidate rows) the core-pair split no longer changes the tie order (#63538, tests/test_topk_resync.py '-same' cases: 256 / 256 rows equal); still true for k 512 rows past 32 chunks",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "that main's top-k LLK still hard-wires the segment-result move to K 2048 (static_assert), the one piece a K' 512 fork must keep on its own"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work added; the K 512 move is a 30-line helper with result_tiles from K, not a padded K 2048 call"
+  },
+  {
+   "id": "OV-95",
+   "answer": "done",
+   "evidence": "#62411 / #62488 were already in the fork (2026-11-05 sync) and are in main's LLK the fork now uses; #66654 and #63538 taken; DS41-416 reset kept (compute.cpp kernel_main); K' 512 body kept and checked against #62411's split bodies: it runs pack_row / split_indices<512> of main's LLK unchanged, only the result move is the fork's (K 2048 calls main's); merged with #63538's keep_fused (conflict resolved keeping both). tests/test_topk_resync.py 23 / 23 pass, long K 512 rows bit-identical before vs after"
+  }
+ ],
+ "cited_only": [
+  "DS41-426"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "P1.6c",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-01T09:23:12",
+  "head": "836b438f234",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.6c.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/P1.6c.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_topk_resync.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/topk_large_indices/CHANGELOG.md",
+   "ttnn/ttnn/bringup/topk_large_indices/README.md",
+   "ttnn/ttnn/bringup/topk_large_indices/device/kernels/compute.cpp",
+   "ttnn/ttnn/bringup/topk_large_indices/device/kernels/llk/ckernel_sfpu_topk_xl.h",
+   "ttnn/ttnn/bringup/topk_large_indices/device/kernels/llk/ckernel_sfpu_topk_xl_split.h",
+   "ttnn/ttnn/bringup/topk_large_indices/device/kernels/llk/llk_math_eltwise_unary_sfpu_topk_xl.h",
+   "ttnn/ttnn/bringup/topk_large_indices/device/kernels/llk/topk_xl.h",
+   "ttnn/ttnn/bringup/topk_large_indices/device/kernels/topk_segment_move.h",
+   "ttnn/ttnn/bringup/topk_large_indices/device/topk_large_indices_program_factory.cpp",
+   "ttnn/ttnn/bringup/topk_large_indices/device/topk_large_indices_program_factory.hpp"
+  ]
+ }
+}

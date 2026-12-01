@@ -1,14 +1,14 @@
 # ttnn.bringup.topk_large_indices
 
 ## What it does
-Fork of `ttnn.experimental.topk_large_indices` (`ttnn/cpp/ttnn/operations/experimental/topk_large_indices` @
-`df92663a019`): the k largest values' indices per row of a bf16 ROW_MAJOR tensor, uint32, descending (Blackhole only).
-It carries upstream's split LLK (#62035 / #62488 / #62411, not yet on this branch's base): the row split across MATH
-and PACK and across core pairs, fused macros at K' 1024 / 2048. And it adds the K' 512 port of the split segmented
-body: k 512 rows longer than one fused segment (32 x 512) took the Classic body; they now take the fused segmented
-body split across MATH and PACK, as K' 2048 does. The four top-k LLK headers are copied into `device/kernels/llk/`
-(verbatim, includes pointed at the copies, the K' 512 change in the copy only); the stock op and the stock LLK are
-untouched.
+Fork of `ttnn.experimental.topk_large_indices` (`ttnn/cpp/ttnn/operations/experimental/topk_large_indices`, synced
+to main `d8954a394ca`, CHANGELOG): the k largest values' indices per row of a bf16 ROW_MAJOR tensor, uint32, descending
+(Blackhole only). It runs main's own top-k LLK (`api/compute/experimental/topk_xl.h`, tt-llk `ckernel_sfpu_topk_xl*.h`:
+the row split across MATH and PACK and across core pairs, fused macros at K' 1024 / 2048, #63538's fused join) and
+adds the K' 512 port of the split segmented body: k 512 rows longer than one fused segment (32 x 512) take the fused
+segmented body split across MATH and PACK, as K' 2048 does (upstream: Classic). The one LLK routine main hard-wires to
+K 2048 (the later segment's result move) is the fork's `device/kernels/topk_segment_move.h` for K 512 (K 2048 calls
+main's). The kernel also resets SFPU_CONTROL at its end (DS41-416). The stock op and the stock LLK are untouched.
 
 ## Consider it instead of
 `ttnn.experimental.topk_large_indices` on Blackhole, any k: the same results (the k largest values, uint32 ids,
@@ -25,9 +25,11 @@ Precision only: none (exact selection).
 ## Ties
 The same values as the stock op, position by position (`tests/unit/test_stock_identity.py`: randn, 16-level tied,
 causal -inf tails, re-index -inf blocks; 8x4 and 2x2 shapes up to 1M keys). Ids differ only between keys of equal bf16
-score: neither op defines a tie order (neither keeps the lowest or highest tied ids, nor lists a tied run ascending),
-and the fork orders ties by its own row split (MATH / PACK, core pairs). On the 8x4 shapes every k 512 row lists ids in
-another order and 85-100 % of rows hold another tied id; k 2048 differs only on the pair-split rows (40 of 160).
+score. Since the P1.6c sync (#63538) a row of at most 32 chunks split over a core pair is joined fused and lists its
+tied ids as one core does (DeepSeek-V4.1 tests/test_topk_resync.py: every row of identical tied values gives the same
+ids); k 2048 is then bit-identical to the stock op at every tested shape. k 512 rows past 32 chunks take the fork's
+own body (stock: Classic), whose tie order is its own (MATH / PACK and core-pair split): every such row lists ids in
+another order than the stock op.
 
 ## Measured
 One p150b, device kernel time, stock -> fork (`tests/ttnn/unit_tests/operations/ds41_topk/test_profile_topk.py`):
