@@ -5,13 +5,13 @@
 #pragma once
 
 #include <stdint.h>
-#include <sub_device_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 #include <atomic>
 #include <memory>
 #include <variant>
 
-#include "buffer.hpp"
-#include <tt-metalium/core_coord.hpp>
+#include "tt-metalium/memory/buffer/buffer.hpp"
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt_stl/span.hpp>
 #include "dispatch/system_memory_manager.hpp"
 
@@ -141,8 +141,6 @@ void copy_interleaved_buffer_to_completion_queue(
 
 void copy_completion_queue_data_into_user_space(
     const ReadBufferDescriptor& read_buffer_descriptor,
-    ChipId mmio_device_id,
-    uint16_t channel,
     uint32_t cq_id,
     SystemMemoryManager& sysmem_manager,
     std::atomic<bool>& exit_condition);
