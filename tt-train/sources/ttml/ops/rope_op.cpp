@@ -379,11 +379,8 @@ RotaryEmbeddingParams build_rope_params(
 
             auto* device = &autograd::ctx().get_device();
             mapper = ttnn::distributed::shard_tensor_to_mesh_mapper(*device, /*dim=*/2, cp_axis.value());
-            const auto sharding = pctx.get_cp_config().sharding;
-            core::distributed::validate_cp_sequence_length(sharding, sequence_length, cp_size);
-            for (uint32_t i = 0; i < sequence_length; ++i) {
-                positions(i) = core::distributed::cp_global_position(sharding, i, sequence_length, cp_size);
-            }
+            positions = xt::adapt(
+                core::distributed::cp_token_order(pctx.get_cp_config().sharding, sequence_length, cp_size));
         }
     }
 
@@ -404,6 +401,7 @@ RotaryEmbeddingParams build_rope_params(
 
         .sequence_length = local_seq_len,
         .head_dim = head_dim,
+        .theta = theta,
 
         .rope_scaling_params = scaling_params,
     };

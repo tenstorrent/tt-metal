@@ -82,7 +82,8 @@ TEST_F(Mesh1x2ZigZagRopeTest, RopeRowsFollowTheTokenPositions) {
     constexpr uint32_t seq_len = 128U;
     constexpr uint32_t head_dim = 64U;
     constexpr uint32_t cp_size = 2U;
-    const auto params = ttml::ops::build_rope_params(seq_len, head_dim);
+    constexpr float theta = 500000.0F;
+    const auto params = ttml::ops::build_rope_params(seq_len, head_dim, theta);
     const auto [full_sin, full_cos] = ttml::ops::gen_freqs(head_dim, seq_len, params.theta, params.rope_scaling_params);
     const auto expected_sin = ttml::core::to_xtensor<float>(full_sin, ttml::core::IdentityComposer{}).front();
     const auto expected_cos = ttml::core::to_xtensor<float>(full_cos, ttml::core::IdentityComposer{}).front();
