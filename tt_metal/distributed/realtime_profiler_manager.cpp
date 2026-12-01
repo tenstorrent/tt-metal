@@ -456,6 +456,7 @@ void RealtimeProfilerManager::start_finish_syncs(std::chrono::steady_clock::time
         return;
     }
 
+    const bool force_glm_sample = glm_force_sync_requested_.exchange(false, std::memory_order_acq_rel);
     bool started = false;
     for (auto& dev_state : devices_) {
         if (dev_state.finish_sync_phase != DeviceState::FinishSyncPhase::Idle) {
@@ -463,7 +464,7 @@ void RealtimeProfilerManager::start_finish_syncs(std::chrono::steady_clock::time
         }
         const bool interval_elapsed = !dev_state.last_finish_sync_at.has_value() ||
                                       now - *dev_state.last_finish_sync_at >= kRtProfilerMinSyncInterval;
-        if (!interval_elapsed && !dev_state.pending_first_unthrottled_finish_sync) {
+        if (!force_glm_sample && !interval_elapsed && !dev_state.pending_first_unthrottled_finish_sync) {
             continue;
         }
         try {
@@ -477,6 +478,7 @@ void RealtimeProfilerManager::start_finish_syncs(std::chrono::steady_clock::time
             continue;
         }
         dev_state.finish_sync_request_at = now;
+        dev_state.glm_forced_sample = force_glm_sample;
         dev_state.finish_sync_phase = DeviceState::FinishSyncPhase::AwaitingDelay;
         started = true;
     }
@@ -1039,7 +1041,8 @@ uint32_t RealtimeProfilerManager::drain_device_pages(
             // the audit ledger. Preserve the pinned profiler's own behavior.
             if (read_ptr[2] == static_cast<uint32_t>(dev_state.sync_host_time_before)) {
                 experimental::RecordGlmProfileClock(dev_state.chip_id, device_time,
-                    dev_state.glm_sync_monotonic_before_ns, experimental::GlmProfileMonotonicNs(), "finish_handshake");
+                    dev_state.glm_sync_monotonic_before_ns, experimental::GlmProfileMonotonicNs(),
+                    dev_state.glm_forced_sample ? "forced_finish_handshake" : "finish_handshake");
             }
             tracy_handler_->CalibrateDevice(
                 dev_state.chip_id, dev_state.sync_host_time_before, device_time, dev_state.sync_frequency);
@@ -1607,7 +1610,8 @@ void RealtimeProfilerManager::notify_finish_sync_waiters() {
     finish_sync_cv_.notify_all();
 }
 
-void RealtimeProfilerManager::trigger_sync_check() {
+void RealtimeProfilerManager::trigger_sync_check(bool force_glm_sample) {
+    TT_FATAL(!force_glm_sample || experimental::IsGlmProfileAuditEnabled(), "Forced GLM clock sample requires audit mode");
     constexpr auto kFinishSyncWaitSlack = std::chrono::seconds(1);
     if (devices_.empty() || !tracy_handler_) {
         return;
@@ -1616,11 +1620,14 @@ void RealtimeProfilerManager::trigger_sync_check() {
     const auto now = std::chrono::steady_clock::now();
     const std::chrono::steady_clock::time_point last{
         std::chrono::steady_clock::duration{last_sync_request_at_.load(std::memory_order_relaxed)}};
-    if (now - last < kRtProfilerMinSyncInterval) {
+    if (!force_glm_sample && now - last < kRtProfilerMinSyncInterval) {
         return;
     }
     last_sync_request_at_.store(now.time_since_epoch().count(), std::memory_order_relaxed);
 
+    if (force_glm_sample) {
+        glm_force_sync_requested_.store(true, std::memory_order_release);
+    }
     finish_sync_requested_.store(true, std::memory_order_release);
     const auto deadline = now + kFinishSyncRequestDelay + kFinishSyncResponseTimeout + kFinishSyncWaitSlack;
     {
@@ -1637,3 +1644,13 @@ void RealtimeProfilerManager::trigger_sync_check() {
 }
 
 }  // namespace tt::tt_metal::distributed
+
+namespace tt::tt_metal::experimental {
+void SampleGlmProfileClock(distributed::MeshDevice& mesh_device) {
+    TT_FATAL(IsGlmProfileAuditEnabled(), "GLM clock sampling requires GLM_PROFILE_AUDIT=1");
+    auto* profiler = mesh_device.impl().get_realtime_profiler();
+    TT_FATAL(profiler && profiler->num_active_devices() == mesh_device.num_devices(),
+             "GLM clock sampling requires an active RT profiler on every mesh chip");
+    profiler->trigger_sync_check(true);
+}
+}  // namespace tt::tt_metal::experimental

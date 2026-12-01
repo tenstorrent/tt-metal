@@ -81,7 +81,7 @@ def test_glm_random_row_read(mesh_device, device_params, cores, rows, repeats):
         trace = ttnn.begin_trace_capture(mesh_device, cq_id=0)
         run()
         ttnn.end_trace_capture(mesh_device, trace, cq_id=0)
-        with_ledger = HostLedger(output_dir / "host.jsonl")
+        with_ledger = HostLedger(output_dir / "host.jsonl", mesh_device=mesh_device)
         try:
             for replay in range(3):
                 with_ledger.replay(lambda: ttnn.execute_trace(mesh_device,trace,cq_id=0,blocking=False),

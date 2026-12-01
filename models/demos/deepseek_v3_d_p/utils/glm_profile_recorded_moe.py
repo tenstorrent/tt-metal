@@ -29,7 +29,7 @@ def recorded_moe_pair(block, head, dispatched, weights, original, *, dims, activ
     flat=None
     traces=[]
     outputs=[]
-    ledger=HostLedger(out/'host.jsonl')
+    ledger=HostLedger(out/'host.jsonl',mesh_device=mesh)
     def experts():
         return api.flat_routed_expert(dispatched,head.counts,head.regions,
             weights.expert_ids,weights.gate_up,weights.down,done,

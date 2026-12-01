@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import queue
 import subprocess
+import sys
 import threading
 import time
 
@@ -173,11 +174,48 @@ class RealtimeCapture:
         return quality
 
 
+def calibrate_mesh_clock(mesh_device, phase):
+    """Three independent all-chip handshakes, outside measured replay windows.
+
+    These supply bracketing data, not a DVFS guarantee. Alignment still needs a
+    checked drift bound; host wall duration never enters the calibration fit.
+    """
+    if mesh_device is None or os.getenv("GLM_PROFILE_AUDIT") != "1":
+        return
+    import ttnn
+    import uuid
+    expected = Counter({int(chip): 1 for chip in mesh_device.get_device_ids()})
+    receipt = dict(phase=phase, status="FAIL", rounds=[], drift_bound_ns=None)
+    path = Path(os.environ["GLM_PROFILE_OUT"]) / ("clock-sampling-" + uuid.uuid4().hex + ".json")
+    try:
+        drain_audit()
+        for index in range(3):
+            before = time.monotonic_ns()
+            ttnn._ttnn.profiler.glm_profile_clock_sample(mesh_device)
+            after = time.monotonic_ns()
+            anchors = [row for row in drain_audit() if row["kind"] == "clock"
+                       and row["source"] == "forced_finish_handshake"]
+            counts = Counter(row["chip_id"] for row in anchors)
+            receipt["rounds"].append(dict(index=index, request_before_ns=before,
+                request_after_ns=after, received=dict(counts), expected=dict(expected)))
+            if not expected or counts != expected:
+                raise ValueError(f"clock sample missing/duplicate chips: {dict(counts)} vs {dict(expected)}")
+        receipt["status"] = "PASS"
+    except Exception as exc:
+        receipt["error"] = repr(exc)
+        raise
+    finally:
+        write_json(path, receipt)
+
+
 class HostLedger:
-    def __init__(self, path):
+    def __init__(self, path, *, mesh_device=None):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.stream = self.path.open("x")
+        self.mesh_device = mesh_device
+        self.clock_started = False
+        self.replay_failed = False
 
     def event(self, kind, **metadata):
         self.stream.write(json.dumps({"kind": kind, "monotonic_ns": time.monotonic_ns(), **metadata}) + "\n")
@@ -185,15 +223,22 @@ class HostLedger:
 
     def replay(self, submit, sync, **identity):
         # Metadata writes and telemetry sampling must happen outside this window.
+        if not self.clock_started:
+            calibrate_mesh_clock(self.mesh_device, "before:" + str(self.path))
+            self.clock_started = True
         import uuid
         window = "timed_replay:" + uuid.uuid4().hex
-        with profile_context(-1, window):
-            start = time.monotonic_ns()
-            submit()
-            submitted = time.monotonic_ns()
-            sync_entry = time.monotonic_ns()
-            sync()
-            end = time.monotonic_ns()
+        try:
+            with profile_context(-1, window):
+                start = time.monotonic_ns()
+                submit()
+                submitted = time.monotonic_ns()
+                sync_entry = time.monotonic_ns()
+                sync()
+                end = time.monotonic_ns()
+        except BaseException:
+            self.replay_failed = True
+            raise
         drain_audit()
         row = dict(kind="replay_wall", submit_start_ns=start, submit_end_ns=submitted,
                    sync_entry_ns=sync_entry, sync_return_ns=end, wall_ns=end-start, window=window, **identity)
@@ -202,7 +247,13 @@ class HostLedger:
         return row
 
     def close(self):
-        self.stream.close()
+        if self.stream.closed:
+            return
+        try:
+            if self.clock_started and not self.replay_failed and sys.exc_info()[0] is None:
+                calibrate_mesh_clock(self.mesh_device, "after:" + str(self.path))
+        finally:
+            self.stream.close()
 
 
 class Telemetry:
@@ -436,6 +487,7 @@ def timed_replay(controller, mesh_device, **identity):
     import ttnn
     import uuid
     window = "timed_replay:" + uuid.uuid4().hex
+    calibrate_mesh_clock(mesh_device, "before:" + window)
     with profile_context(-1, window):
         start = time.monotonic_ns()
         controller.replay(sync=False)
@@ -446,6 +498,7 @@ def timed_replay(controller, mesh_device, **identity):
     drain_audit()
     audit_event("replay_wall", submit_start_ns=start, submit_end_ns=submitted,
                 sync_entry_ns=sync_entry, sync_return_ns=end, wall_ns=end-start, window=window, **identity)
+    calibrate_mesh_clock(mesh_device, "after:" + window)
     return (end-start)/1e9
 
 
@@ -540,9 +593,9 @@ def selected_row_summary(shards, physical_ids, prefix, mesh_shape):
 
 
 @contextmanager
-def optional_host_ledger():
+def optional_host_ledger(mesh_device=None):
     directory = os.getenv("GLM_PROFILE_OUT")
-    ledger = HostLedger(Path(directory) / f"host-{os.getpid()}.jsonl") if directory else None
+    ledger = HostLedger(Path(directory) / f"host-{os.getpid()}.jsonl", mesh_device=mesh_device) if directory else None
     try:
         yield ledger
     finally:

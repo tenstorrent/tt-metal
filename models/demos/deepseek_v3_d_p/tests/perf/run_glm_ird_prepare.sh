@@ -26,12 +26,13 @@ export TT_METAL_CACHE=$GLM_PROFILE_PREP_CACHE_ROOT/tt-metal
 export TTNN_CONFIG_OVERRIDES
 TTNN_CONFIG_OVERRIDES=$(python3 -c 'import json,os; print(json.dumps({"cache_path":os.environ["GLM_PROFILE_PREP_CACHE_ROOT"]+"/ttnn"}))')
 export CMAKE_BUILD_PARALLEL_LEVEL=16 PYTHONDONTWRITEBYTECODE=1
+export TRACY_NO_WEB_SERVER=1
 unset DS_PERF_IGNORE_POWER PREFILL_PERF_IGNORE_POWER
 ulimit -Su "$(ulimit -Hu)"
 ulimit -St unlimited
 timeout --kill-after=30s 60m ./build_metal.sh --build-tests > "$GLM_PROFILE_PREP_OUT/build.log" 2>&1
 source python_env/bin/activate
-python -c 'import ttnn; print(ttnn.__file__); assert hasattr(ttnn._ttnn.profiler,"glm_profile_drain_audit")' \
+python -c 'import ttnn; print(ttnn.__file__); assert hasattr(ttnn._ttnn.profiler,"glm_profile_drain_audit"); assert hasattr(ttnn._ttnn.profiler,"glm_profile_clock_sample")' \
   > "$GLM_PROFILE_PREP_OUT/import.log" 2>&1
 python models/demos/deepseek_v3_d_p/utils/test_glm_profile.py > "$GLM_PROFILE_PREP_OUT/evidence-tests.log" 2>&1
 export TT_METAL_MOCK_CLUSTER_DESC_PATH=$PWD/tt_metal/third_party/tt-cluster-descriptors/blackhole/bh_galaxy_xyz_cluster_desc/bh_galaxy_xyz_cluster_desc.yaml
@@ -51,6 +52,9 @@ read='models/demos/deepseek_v3_d_p/tests/perf/test_glm_random_row_read.py::test_
 for mode in baseline rt read; do
   export GLM_PROFILE_OUT=$GLM_PROFILE_PREP_OUT/$mode
   mkdir "$GLM_PROFILE_OUT"
+  if [[ -d generated/profiler ]]; then
+    mv generated/profiler "$GLM_PROFILE_OUT/prior-profiler"
+  fi
   node=$trace
   unset GLM_PROFILE_DISABLE_RT GLM_PROFILE_AUDIT GLM_PROFILE_ZONES TT_METAL_PROFILER_SUM
   export GLM_PROFILE_RT=0 GLM_PROFILE_EXPECTED_CHIPS=1
@@ -78,9 +82,10 @@ for mode in baseline rt read; do
   rc=$?
   set -e
   echo "$rc" > "$GLM_PROFILE_OUT/exit_code"
-  mkdir "$GLM_PROFILE_OUT/profiler"
-  if [[ -d generated/profiler/reports ]]; then
-    cp -a generated/profiler/reports "$GLM_PROFILE_OUT/profiler/"
+  if [[ -d generated/profiler ]]; then
+    mv generated/profiler "$GLM_PROFILE_OUT/profiler"
+  else
+    mkdir "$GLM_PROFILE_OUT/profiler"
   fi
   if [[ $rc != 0 ]]; then
     # Do not retry device work or recover hardware in this script.

@@ -16,6 +16,7 @@
 #include "tools/profiler/op_profiler.hpp"
 #include "tt-metalium/experimental/profiler.hpp"
 #include "tt-metalium/experimental/realtime_profiler.hpp"
+#include "tt-metalium/mesh/mesh_device.hpp"
 
 namespace ttnn::profiler {
 
@@ -49,6 +50,8 @@ void ProfilerModule(nb::module_& mod) {
     }, nb::arg("layer"), nb::arg("phase"));
     mod.def("glm_profile_drain_audit", &ttm::DrainGlmProfileAudit);
     mod.def("glm_profile_monotonic_ns", &ttm::GlmProfileMonotonicNs);
+    mod.def("glm_profile_clock_sample", &ttm::SampleGlmProfileClock, nb::arg("mesh_device"),
+            nb::call_guard<nb::gil_scoped_release>());
     nb::class_<ttm::ProgramExecutionUID>(mod, "ProgramExecutionUID")
         .def(nb::init<>())
         .def_rw("runtime_id", &ttm::ProgramExecutionUID::runtime_id)

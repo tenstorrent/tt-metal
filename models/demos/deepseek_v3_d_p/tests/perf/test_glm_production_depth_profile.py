@@ -78,7 +78,7 @@ def test_glm_production_depth_profile(variant, config_only, mesh_device, device_
             num_kvpe_cache_layers=full_indexer_rank(config, 4), num_users=rt_config.cache_num_users,
             dtype=ttnn.bfloat8_b),
     )
-    ledger = HostLedger(output / "host.jsonl")
+    ledger = HostLedger(output / "host.jsonl", mesh_device=mesh_device)
     metadata = None
     try:
         runtime.compile(caches)

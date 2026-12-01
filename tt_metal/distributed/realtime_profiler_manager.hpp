@@ -62,7 +62,7 @@ public:
 
     // Requests the receiver to run a finish-path sync and blocks until it completes or times out; throttled to one
     // request per 60s and a no-op when no devices are active.
-    void trigger_sync_check();
+    void trigger_sync_check(bool force_glm_sample = false);
 
     // RT-profiler diagnostics
     uint32_t peak_fifo_pages() const { return peak_fifo_pages_.load(std::memory_order_relaxed); }
@@ -108,6 +108,7 @@ private:
         uint32_t sync_host_ts_addr = 0;
         int64_t sync_host_time_before = 0;
         uint64_t glm_sync_monotonic_before_ns = 0;
+        bool glm_forced_sample = false;
         // Updated after a successful finish-path or init SYNC_CHECK handshake; used to
         // throttle redundant finish syncs (minimum 60s between attempts per device).
         std::optional<std::chrono::steady_clock::time_point> last_finish_sync_at;
@@ -200,6 +201,7 @@ private:
     std::thread receiver_thread_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> finish_sync_requested_{false};
+    std::atomic<bool> glm_force_sync_requested_{false};
     std::atomic<bool> finish_sync_busy_{false};
     std::atomic<std::chrono::steady_clock::rep> last_sync_request_at_{0};
 

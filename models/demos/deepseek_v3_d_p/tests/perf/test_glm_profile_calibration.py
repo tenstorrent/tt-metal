@@ -53,7 +53,7 @@ def _trace_smoke(mesh_device,expected_chips):
     ttnn.add(x,x,output_tensor=y)
     ttnn.end_trace_capture(mesh_device,trace,cq_id=0)
     drain_audit()
-    ledger = HostLedger(Path(os.environ["GLM_PROFILE_OUT"])/"host.jsonl")
+    ledger = HostLedger(Path(os.environ["GLM_PROFILE_OUT"])/"host.jsonl", mesh_device=mesh_device)
     try:
         for replay in range(3):
             ledger.replay(lambda: ttnn.execute_trace(mesh_device,trace,cq_id=0,blocking=False),
@@ -105,7 +105,7 @@ def test_glm_profile_loops(mesh_device, device_params, variant, config_only, ope
     ttnn.deallocate(warm)
     trace = None
     last = None
-    ledger = HostLedger(out/"host.jsonl")
+    ledger = HostLedger(out/"host.jsonl", mesh_device=mesh_device)
     try:
         with profile_context(-1,"calibration_"+operation):
             trace = ttnn.begin_trace_capture(mesh_device,cq_id=0)

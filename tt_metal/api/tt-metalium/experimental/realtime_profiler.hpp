@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+namespace tt::tt_metal::distributed { class MeshDevice; }
+
 namespace tt::tt_metal::experimental {
 
 struct ProgramRealtimeRecord {
@@ -83,6 +85,9 @@ bool IsProgramRealtimeProfilerActive();
 // Host-only bounded records; drain outside measured replay. Overflow invalidates mapping.
 bool IsGlmProfileAuditEnabled();
 uint64_t GlmProfileMonotonicNs();
+// After device synchronization, outside timed replay. Bypasses the normal 60 s
+// throttle; requires GLM_PROFILE_AUDIT=1 and RT eligibility on every mesh chip.
+void SampleGlmProfileClock(distributed::MeshDevice& mesh_device);
 void SetGlmProfileContext(int64_t layer, std::string_view phase);
 void RecordGlmProfileOperation(uint64_t runtime_id, std::string_view operation);
 void RecordGlmProfileReplay(uint32_t trace_id, uint32_t cq_id, uint64_t mesh_id);

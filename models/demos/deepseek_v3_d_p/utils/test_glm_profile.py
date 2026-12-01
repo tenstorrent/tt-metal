@@ -3,11 +3,14 @@
 """CPU-only adversarial evidence tests: python3 path/to/test_glm_profile.py."""
 import importlib.util
 import json
+import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("glm_profile", Path(__file__).with_name("glm_profile.py"))
 p = importlib.util.module_from_spec(spec)
@@ -24,6 +27,43 @@ def batch(*records, dropped=0):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_clock_samples_bracket_a_loop_without_entering_replay_windows(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{"GLM_PROFILE_AUDIT":"0"}):
+            events=[]
+            with patch.object(p,"calibrate_mesh_clock",side_effect=lambda mesh,phase:events.append(phase.split(':')[0])):
+                ledger=p.HostLedger(Path(d)/"host.jsonl")
+                for _ in range(2):
+                    ledger.replay(lambda:events.append("submit"),lambda:events.append("sync"))
+                ledger.close()
+            self.assertEqual(events,["before","submit","sync","submit","sync","after"])
+            self.assertEqual(len((Path(d)/"host.jsonl").read_text().splitlines()),2)
+
+    def test_clock_sampling_rejects_missing_chip_and_preserves_receipt(self):
+        with tempfile.TemporaryDirectory() as d:
+            mesh=SimpleNamespace(get_device_ids=lambda:[0,1])
+            api=SimpleNamespace(_ttnn=SimpleNamespace(profiler=SimpleNamespace(glm_profile_clock_sample=lambda mesh:None)))
+            anchor=dict(kind="clock",chip_id=0,source="forced_finish_handshake")
+            with patch.dict(sys.modules,{"ttnn":api}), \
+                 patch.dict(os.environ,{"GLM_PROFILE_AUDIT":"1","GLM_PROFILE_OUT":d}), \
+                 patch.object(p,"drain_audit",return_value=[anchor]):
+                with self.assertRaisesRegex(ValueError,"missing/duplicate"):
+                    p.calibrate_mesh_clock(mesh,"before:test")
+            receipt=json.loads(next(Path(d).glob("clock-sampling-*.json")).read_text())
+            self.assertEqual(receipt["status"],"FAIL")
+            self.assertEqual(receipt["rounds"][0]["received"],{"0":1})
+
+    def test_failed_replay_does_not_request_more_device_clock_work(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{"GLM_PROFILE_AUDIT":"0"}):
+            events=[]
+            def fail():
+                raise RuntimeError("device operation failed")
+            with patch.object(p,"calibrate_mesh_clock",side_effect=lambda mesh,phase:events.append(phase.split(':')[0])):
+                ledger=p.HostLedger(Path(d)/"host.jsonl")
+                with self.assertRaises(RuntimeError):
+                    ledger.replay(fail,lambda:None)
+                ledger.close()
+            self.assertEqual(events,["before"])
+
     def test_all_chips_exact_counts_and_owned_copy(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d)/"rt.jsonl"
