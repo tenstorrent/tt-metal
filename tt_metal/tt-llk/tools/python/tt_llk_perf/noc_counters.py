@@ -14,8 +14,6 @@ from typing import Dict, List, NamedTuple
 
 from . import headers, noc_metrics, tile_launch
 
-_MASK32 = 0xFFFFFFFF
-
 
 def __getattr__(name):
     """HEADER_MARKER_ID, PAIR_MARKER_ID_BASE, MAX_PAIRS and MARKER_IDS, read from the header on first use."""
