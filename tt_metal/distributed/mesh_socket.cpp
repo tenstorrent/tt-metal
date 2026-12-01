@@ -2,13 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>
+#include <string_view>
 #include <tt_stl/reflection.hpp>
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
 #include "tt_metal/distributed/mesh_socket_utils.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/debug/inspector/inspector.hpp"
-#include <tt-metalium/distributed_context.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include <tt-metalium/experimental/fabric/topology_mapper.hpp>
 
@@ -260,7 +262,12 @@ MeshSocket::MeshSocket(const std::shared_ptr<MeshDevice>& device, const SocketCo
     //
     // create_socket_pair and mesh-scoped sockets are built by every co-owner, so lockstep buffers
     // remain correct there and are not checked.
-    if ((rank_scoped_socket_ || same_mesh) && mesh_is_coowned(*device)) {
+    // TT_METAL_SOCKET_COOWNERS_MIRROR=1: every rank co-owning the mesh builds a matching socket of the same shape in
+    // the same order (a [RING,RING] seam stage's two hosts each build one row-block D2D receiver and sender over their
+    // own rows), so lockstep socket buffers land at the same address on every co-owner and nothing is left
+    // unreserved; the caller vouches for that, and the per-core requirement below does not apply.
+    const bool coowners_mirror = device->impl().metal_env().get_rtoptions().get_socket_coowners_mirror();
+    if ((rank_scoped_socket_ || same_mesh) && mesh_is_coowned(*device) && !coowners_mirror) {
         const auto sender_cores = socket_endpoint_cores(config_, SocketEndpoint::SENDER).size();
         const auto receiver_cores = socket_endpoint_cores(config_, SocketEndpoint::RECEIVER).size();
         TT_FATAL(
@@ -432,11 +439,14 @@ DeviceAddr MeshSocket::get_config_buffer_address() const {
     if (!socket_endpoint_uses_per_core_allocation(config_, socket_endpoint_type_)) {
         return config_buffer_->address();
     }
-    // A per-core buffer's address lives on each device's Buffer, one per core; the mesh-level
-    // scalar stays 0. Per-core requires a single (device, core) for the endpoint, so resolve there.
+    // Per-core requires a single (device, core) for the endpoint, so read the buffer's address there.
     const auto cores = socket_endpoint_cores(config_, socket_endpoint_type_);
     const auto& core = *cores.begin();
     return experimental::per_core_allocation::get_per_core_address(*config_buffer_, core.device_coord, core.core_coord);
+}
+
+uint32_t MeshSocket::sender_bytes_acked_offset(uint32_t l1_alignment) {
+    return SocketSenderSize(l1_alignment).md_size_bytes;
 }
 
 const SocketConfig& MeshSocket::get_config() const { return config_; }

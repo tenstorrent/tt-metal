@@ -8,11 +8,11 @@
 #include <numeric>
 
 #include "ttnn/operations/core/work_split/work_split_tilize.hpp"
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/data_movement/reshape_view/device/hostdevcommon/common.hpp"
 
@@ -144,7 +144,11 @@ std::vector<SegmentMapData> reshape_map_output_page(
     const uint32_t ho_sz = std::min(output_shape[-2] - ho_0, tile_shape[0]);
     const uint32_t wo_sz = std::min(output_shape[-1] - wo_0, tile_shape[1]);
 
-    TT_ASSERT(co_0 < output_shape[0]);
+    TT_FATAL(
+        co_0 < output_shape[0],
+        "co_0 ({}) should be less than output_shape[0] ({}) but isn't",
+        co_0,
+        output_shape[0]);
 
     TileIterator output_tile_iterator(ho_0, wo_0, ho_sz, wo_sz);
 
@@ -155,18 +159,38 @@ std::vector<SegmentMapData> reshape_map_output_page(
         const auto [ho, wo] = *output_tile_iterator;
         const auto offset_o = tensor_idxs_to_faced_tile_offset(ho, wo, tile_shape, face_shape);
 
-        TT_ASSERT(ho < output_shape[1], "{} {}", ho, output_shape[1]);
-        TT_ASSERT(wo < output_shape[2], "{} {}", wo, output_shape[2]);
-        TT_ASSERT(offset_o < tile_shape[0] * tile_shape[1]);
+        TT_FATAL(
+            ho < output_shape[1],
+            "ho ({}) should be less than output_shape[1] ({}) but isn't",
+            ho,
+            output_shape[1]);
+        TT_FATAL(
+            wo < output_shape[2],
+            "wo ({}) should be less than output_shape[2] ({}) but isn't",
+            wo,
+            output_shape[2]);
+        TT_FATAL(
+            offset_o < tile_shape[0] * tile_shape[1],
+            "offset_o ({}) should be less than the tile size ({}x{} = {}) but isn't",
+            offset_o,
+            tile_shape[0],
+            tile_shape[1],
+            tile_shape[0] * tile_shape[1]);
 
         const auto [ci, hi, wi] = idxs_to_reshaped_idxs(co_0, ho, wo, output_shape, input_shape);
         const auto page_idx_i = tensor_idxs_to_page_idx(ci, hi, wi, input_shape, tile_shape, tile_dims_input);
         const auto offset_i = tensor_idxs_to_faced_tile_offset(hi, wi, tile_shape, face_shape);
 
-        TT_ASSERT(ci < input_shape[0]);
-        TT_ASSERT(hi < input_shape[1], "hi: {} input_shape[1]: {} ", hi, input_shape[1]);
-        TT_ASSERT(wi < input_shape[2], "wi: {} input_shape[2]: {} ", wi, input_shape[2]);
-        TT_ASSERT(offset_i < tile_shape[0] * tile_shape[1]);
+        TT_FATAL(ci < input_shape[0], "ci ({}) should be less than input_shape[0] ({}) but isn't", ci, input_shape[0]);
+        TT_FATAL(hi < input_shape[1], "hi ({}) should be less than input_shape[1] ({}) but isn't", hi, input_shape[1]);
+        TT_FATAL(wi < input_shape[2], "wi ({}) should be less than input_shape[2] ({}) but isn't", wi, input_shape[2]);
+        TT_FATAL(
+            offset_i < tile_shape[0] * tile_shape[1],
+            "offset_i ({}) should be less than the tile size ({}x{} = {}) but isn't",
+            offset_i,
+            tile_shape[0],
+            tile_shape[1],
+            tile_shape[0] * tile_shape[1]);
 
         if (map_data.contains(page_idx_i)) {
             if (page_idx_i == prev_page_idx_i && offset_i - prev_offset_i == 1 && offset_o - prev_offset_o == 1) {
@@ -275,7 +299,6 @@ Tensor compute_reshape_mapping_host_tensor(
 ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_program_artifacts(
     const ReshapeViewParams& operation_attributes, const ReshapeViewInputs& tensor_args, Tensor& tensor_return_value) {
     using namespace tt::tt_metal;
-    using namespace tt::tt_metal::experimental;
 
     const auto& input_tensor = tensor_args.input;
     auto& output_tensor = tensor_return_value;
@@ -340,7 +363,11 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_
                 ? split_work_to_cores(operation_attributes.sub_core_grid.value(), num_output_pages)
                 : split_work_to_cores(grid, num_output_pages);
 
-    TT_ASSERT(num_cores <= num_output_pages);
+    TT_FATAL(
+        num_cores <= num_output_pages,
+        "num_cores ({}) should be at most num_output_pages ({}) but isn't",
+        num_cores,
+        num_output_pages);
 
     const uint32_t max_map_entries = mapping_page_size / detail::SegmentMapData::size;
 

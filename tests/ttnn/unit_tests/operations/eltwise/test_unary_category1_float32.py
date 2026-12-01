@@ -183,6 +183,18 @@ def test_logical_not_ops(device):
     ],
 )
 def test_identity_neg_abs_sign_ops(device, ttnn_op, include_spl_values):
+    """Float32 sweep over every bfloat16 value; every output must match torch exactly.
+
+    | Op       | Special values | Reason                                                     |
+    |----------|----------------|------------------------------------------------------------|
+    | identity | excluded       | device is bit-exact on -0, ±inf and NaN, but assert_equal  |
+    | neg      |                | (torch.equal) treats NaN != NaN                            |
+    | abs      | excluded       | as above; also abs(-NaN) stays -NaN (torch gives +NaN):    |
+    |          |                | SFPABS leaves -NaN unchanged by design (Wormhole ISA)      |
+    | sign     | excluded       | sign(NaN) is ±1 (Wormhole copies the NaN's sign bit,       |
+    |          |                | Blackhole gives +1); torch gives 0. Tracked in #55827      |
+    | signbit  | included       | output is 0 or 1, so assert_equal works; matches torch     |
+    """
     input_tensor = generate_float32_bits(include_spl_values=include_spl_values)
 
     tt_in = to_float32_tt_tensor(input_tensor, device)
@@ -297,6 +309,67 @@ def test_trig_ops_out_ftz(device, ttnn_op, low, high, ulp_threshold):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Trig ops over every bfloat16 bit pattern, including -0, ±inf and NaN
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "ttnn_op, golden_fn, ulp_threshold",
+    [
+        (ttnn.asin, torch.asin, 2),
+        (ttnn.acos, torch.acos, 1),
+        (ttnn.atan, torch.atan, 2),
+        (ttnn.sinh, torch.sinh, 2),
+        (ttnn.cosh, torch.cosh, 1),
+        (ttnn.asinh, torch.asinh, 1),
+        (ttnn.acosh, torch.acosh, 1),
+        (ttnn.atanh, torch.atanh, 2),
+    ],
+    ids=["asin", "acos", "atan", "sinh", "cosh", "asinh", "acosh", "atanh"],
+)
+def test_trig_ops_all_bf16_bitpatterns(device, ttnn_op, golden_fn, ulp_threshold):
+    """Float32 sweep over every bfloat16 bit pattern, special values included.
+
+    Covers what the bounded sweeps above leave out: out-of-domain inputs, large
+    |x| and ±inf/NaN inputs.
+
+    | Op    | Finite results | Out-of-range and special inputs                     |
+    |-------|----------------|-----------------------------------------------------|
+    | asin  | ULP ≤ 2        | |x| > 1 → NaN                                       |
+    | acos  | ULP ≤ 1        | |x| > 1 → NaN                                       |
+    | atan  | ULP ≤ 2        | |x| > 100 in ULP; ±inf → ±pi/2                      |
+    | sinh  | ULP ≤ 2        | overflow to ±inf near ±89; ±inf → ±inf              |
+    | cosh  | ULP ≤ 1        | overflow to +inf near ±89; ±inf → +inf              |
+    | asinh | ULP ≤ 1        | ±inf → ±inf                                         |
+    | acosh | ULP ≤ 1        | x < 1 → NaN; +inf → +inf                            |
+    | atanh | ULP ≤ 2        | ±1 → ±inf; |x| > 1 → NaN                            |
+    | all   |                | NaN → NaN; NaN and signed inf positions match torch |
+
+    ULP bounds are the measured maxima. sin, cos and tan are not here: past
+    |x| ~ 1e4 their range reduction loses accuracy (and returns inf for some
+    large inputs), so they stay in test_trig_ops.
+
+    The golden is float64 rounded to float32: float32 torch.sinh/cosh overflow
+    at ±89 even where the rounded result is finite.
+    """
+    input_tensor = generate_float32_bits(include_spl_values=True)
+
+    tt_in = ttnn.from_torch(
+        input_tensor,
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        preserve_nan_values=True,
+    )
+
+    golden = flush_subnormal_values_to_zero(golden_fn(input_tensor.double()).to(torch.float32))
+    result = ttnn.to_torch(ttnn_op(tt_in))
+
+    # allow_nonfinite requires NaN and signed inf at the same positions as the golden.
+    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=ulp_threshold, allow_nonfinite=True)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # atanh is finite only on (-1, 1). The largest bfloat16 strictly inside that
 # interval is 1 - 2^-7. On that interval, 50 values are exactly 2 float32 ULPs
 # (two adjacent floats) and none are worse. |x| = 1 is signed inf, |x| > 1 is NaN.
@@ -385,65 +458,88 @@ def test_erfinv(device):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# erfc: the rational is fit on [0, 5] and the input is clamped there (#51137).
-#       x >= 5 is checked against torch.erfc in test_erfc_tail, which is
-#       xfailed until that clamp is removed. The constant is not the expected result.
+# erfc: x >= 5 is clamped (#51137), so the body test covers x < 5 and x >= 5 is
+#       checked against torch.erfc in test_erfc_tail, which is xfailed until the clamp is removed.
+#       Blackhole is held to 4 float32 ULP; Wormhole keeps its allclose bands.
 # ─────────────────────────────────────────────────────────────────────────────
 
-# erfc(2) ≈ 4.68e-3. Blackhole's body atol sits under that, so a zero result fails.
+# erfc(2) ≈ 4.68e-3. Wormhole's body atol (1e-4) sits well under that, so a zero result fails there;
+# on Blackhole the ULP check catches it directly.
 ERFC_BODY_END = 2.0
 ERFC_CLAMP = 5.0
+ERFC_ULP_THRESHOLD = 4
+
+
+def _erfc_golden(x, device):
+    """Blackhole: float64 erfc rounded once to float32. Wormhole: the ttnn golden function."""
+    if is_blackhole():
+        return torch.erfc(x.to(torch.float64)).to(torch.float32)
+    return ttnn.get_golden_function(ttnn.erfc)(x, device=device)
 
 
 def _assert_erfc(x, golden, result):
+    if is_blackhole():
+        assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=ERFC_ULP_THRESHOLD)
+        return
+
     body = x <= ERFC_BODY_END
     mid = (x > ERFC_BODY_END) & (x < ERFC_CLAMP)
     assert body.any() and mid.any()
 
-    if is_blackhole():
-        assert_allclose(expected_result=golden[body], actual_result=result[body], atol=3.9e-3, rtol=0)
-    else:
-        assert_allclose(expected_result=golden[body], actual_result=result[body], atol=1e-4, rtol=1e-4)
-
+    assert_allclose(expected_result=golden[body], actual_result=result[body], atol=1e-4, rtol=1e-4)
     assert_allclose(expected_result=golden[mid], actual_result=result[mid], atol=0, rtol=3.2e-1)
 
 
 def test_erfc(device):
-    """Float32 sweep on [-10, 10], for x < 5. The fit is [-5, 5]; the tail is test_erfc_tail.
+    """Float32 sweep on [-10, 10], for x < 5; the tail is test_erfc_tail.
 
-    | slice     | wormhole                  | blackhole                     |
-    |-----------|---------------------------|-------------------------------|
-    | x <= 2    | atol=1e-4, rtol=1e-4      | atol=3.9e-3, rtol=0           |
-    |           | max abs 9.70e-5 at x=-2.5 | max abs 3.883e-3 near x=-6e-8 |
-    | 2 < x < 5 | atol=0, rtol=0.32         | atol=0, rtol=0.32             |
-    |           | max rel 0.311             | max rel 0.312 at x=3.453125   |
+    Blackhole: <= 4 float32 ULP over the whole range (the kernel measures 4 over all 2^32 inputs below 5).
+    Wormhole:  atol=1e-4, rtol=1e-4 for x <= 2 (max abs 9.70e-5 at x=-2.5);
+               atol=0, rtol=0.32 for 2 < x < 5 (max rel 0.311).
     """
     input_tensor = generate_float32_bits_in_range(-10.0, 10.0)
     input_tensor = input_tensor[input_tensor < ERFC_CLAMP]
 
     tt_in = to_float32_tt_tensor(input_tensor, device)
 
-    golden_function = ttnn.get_golden_function(ttnn.erfc)
-    golden = golden_function(input_tensor, device=device)
+    golden = _erfc_golden(input_tensor, device)
 
     result = ttnn.to_torch(ttnn.erfc(tt_in))
     _assert_erfc(input_tensor, golden, result)
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="4 ULP erfc is a Blackhole kernel property")
+def test_erfc_full_mantissa(device):
+    """Float32 inputs with nonzero low mantissa bits, within 4 ULP of float64 erfc rounded once to float32."""
+    magnitudes = torch.arange(0, 0x41200000, 4099, dtype=torch.int32).view(torch.float32)  # [0, 10)
+    positive = magnitudes[magnitudes < ERFC_CLAMP]
+    input_tensor = torch.cat([positive, -magnitudes])
+    padding = (-input_tensor.numel()) % 1024
+    input_tensor = torch.cat([input_tensor, input_tensor[:padding]]).reshape(-1, 32)
+
+    tt_in = to_float32_tt_tensor(input_tensor, device)
+
+    golden = _erfc_golden(input_tensor, device)
+    result = ttnn.to_torch(ttnn.erfc(tt_in))
+    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=ERFC_ULP_THRESHOLD)
 
 
 @pytest.mark.xfail(
     reason="#51137: |x| >= 5 is clamped instead of decaying.",
 )
 def test_erfc_tail(device):
-    """x >= 5 against torch.erfc, same rtol as (2, 5). Expected to fail while the input is clamped at 5."""
+    """x >= 5 against torch.erfc: 4 ULP on Blackhole, rtol=0.32 on Wormhole. Expected to fail while the input is clamped at 5."""
     input_tensor = generate_float32_bits_in_range(ERFC_CLAMP, 10.0)
 
     tt_in = to_float32_tt_tensor(input_tensor, device)
 
-    golden_function = ttnn.get_golden_function(ttnn.erfc)
-    golden = golden_function(input_tensor, device=device)
+    golden = _erfc_golden(input_tensor, device)
 
     result = ttnn.to_torch(ttnn.erfc(tt_in))
-    assert_allclose(expected_result=golden, actual_result=result, atol=0, rtol=3.2e-1)
+    if is_blackhole():
+        assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=ERFC_ULP_THRESHOLD)
+    else:
+        assert_allclose(expected_result=golden, actual_result=result, atol=0, rtol=3.2e-1)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1069,6 +1165,24 @@ def test_lgamma_poles(device):
 
     assert torch.all(torch.isposinf(golden))
     assert torch.all(torch.isposinf(result))
+
+
+def test_lgamma_large_negative(device):
+    """Negative inputs of magnitude >= ~4e36 return +inf, matching torch.
+
+    Every float of that magnitude is an integer, so these are poles. Above ~4e36 the
+    reflection's Stirling term (z - 0.5) * log(z) also overflows to +inf, and the
+    kernel must let the pole win instead of producing inf - inf.
+    """
+    # -1e30 is a finite-Stirling control: (z - 0.5) * log(z) = 6.9e31 stays finite, so the
+    # old kernel already returned inf - finite = +inf there. The Stirling term overflows from
+    # about 4.04e36 onwards; -5e36 (4.2e38) and beyond are the lanes that need the pole override.
+    xs = torch.tensor([[-1e30, -5e36, -1e37, -3e38, -3.4e38]], dtype=torch.float32)
+    golden = ttnn.get_golden_function(ttnn.lgamma)(xs, device=device)
+    result = ttnn.to_torch(ttnn.lgamma(to_float32_tt_tensor(xs, device)))
+
+    assert torch.all(torch.isposinf(golden))
+    assert torch.all(torch.isposinf(result)), result
 
 
 # ─────────────────────────────────────────────────────────────────────────────

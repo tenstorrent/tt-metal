@@ -8,12 +8,12 @@
 #include <optional>
 #include <vector>
 
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 #include "ttnn/operations/experimental/ccl/deepseek_moe_reduce_scatter/device/deepseek_moe_reduce_scatter_device_operation_types.hpp"
 #include "ttnn/operations/experimental/ccl/deepseek_moe_reduce_scatter/device/deepseek_moe_reduce_scatter_program_factory.hpp"
@@ -143,15 +143,15 @@ ProgramDescriptor build_program_descriptor(
     const GlobalSemaphore& pre_op_barrier_semaphore,
     uint32_t num_links) {
     auto* mesh_device = input_tensors.at(0).device();
-    TT_FATAL(input_tensors.at(0).buffer() != nullptr, "deepseek_moe_reduce_scatter input tensor must have a buffer");
+    TT_FATAL(input_tensors.at(0).is_allocated(), "deepseek_moe_reduce_scatter input tensor must have a buffer");
 
     const uint32_t num_tile_elements = tt::constants::TILE_HEIGHT * tt::constants::TILE_WIDTH;
 
     const NdShardSpec& input_nd_shard_spec = input_tensors.at(0).nd_shard_spec().value();
     const uint32_t num_pages_per_shard = input_nd_shard_spec.shard_shape.volume() / num_tile_elements;
     const uint32_t num_shards = input_tensors.at(0).physical_volume() / (num_tile_elements * num_pages_per_shard);
-    const uint32_t num_pages_per_slice = static_cast<uint32_t>(input_tensors.at(0).buffer()->num_pages());
-    const uint32_t page_size = static_cast<uint32_t>(input_tensors.at(0).buffer()->page_size());
+    const uint32_t num_pages_per_slice = static_cast<uint32_t>(input_tensors.at(0).mesh_buffer().num_pages());
+    const uint32_t page_size = static_cast<uint32_t>(input_tensors.at(0).mesh_buffer().page_size());
 
     const auto [clamped_num_links, worker_core_range_set, worker_cores] =
         get_cores(mesh_device, input_nd_shard_spec, num_shards, kNumDirectionsPerLink);
@@ -255,12 +255,12 @@ ProgramDescriptor build_program_descriptor(
     };
     for (uint32_t slice = 0; slice < kRingSize; ++slice) {
         TT_FATAL(
-            intermediate_slice_tensors.at(slice).buffer() != nullptr,
+            intermediate_slice_tensors.at(slice).is_allocated(),
             "deepseek_moe_reduce_scatter intermediate slice {} must have a buffer",
             slice);
         TensorAccessorArgs(intermediate_slice_tensors.at(slice).buffer()).append_to(writer_ct_args);
     }
-    TT_FATAL(output_tensor.buffer() != nullptr, "deepseek_moe_reduce_scatter output tensor must have a buffer");
+    TT_FATAL(output_tensor.is_allocated(), "deepseek_moe_reduce_scatter output tensor must have a buffer");
     TensorAccessorArgs(output_tensor.buffer()).append_to(writer_ct_args);
 
     std::vector<uint32_t> reduce_ct_args = {
@@ -365,7 +365,14 @@ ProgramDescriptor build_program_descriptor(
             }
             KernelHandle writer_kernel_handle = kWriterKernelIdx;
             tt::tt_fabric::append_routing_plane_connection_manager_rt_args<ProgramDescriptor>(
-                sender_fabric_node_id, dst_nodes, {link}, desc, writer_kernel_handle, core, writer_fabric_args);
+                *mesh_device,
+                sender_fabric_node_id,
+                dst_nodes,
+                {link},
+                desc,
+                writer_kernel_handle,
+                core,
+                writer_fabric_args);
 
             KernelDescriptor::RTArgList writer_rt_args;
             for (uint32_t slice = 0; slice < kRingSize; ++slice) {
@@ -436,6 +443,13 @@ tt::tt_metal::WorkloadDescriptor DeepseekMoEReduceScatterMeshWorkloadFactory::cr
 
         uint32_t device_index = ttnn::ccl::get_linearized_index_from_physical_coord(
             tensor_args.input_tensors.at(0), coord, operation_attributes.cluster_axis);
+        // The writer switch only sets NoC addresses for slices 0..7. A chip id outside that range wraps
+        // once and then indexes a case that does not exist, leaving the scatter addresses uninitialized.
+        TT_FATAL(
+            device_index < kRingSize,
+            "deepseek_moe_reduce_scatter: device index {} is outside the writer slice switch (0..{})",
+            device_index,
+            kRingSize - 1);
         log_debug(tt::LogOp, "Device index for {} is {}", coord, device_index);
 
         workload_descriptor.programs.push_back(
@@ -506,16 +520,15 @@ void DeepseekMoEReduceScatterMeshWorkloadFactory::override_runtime_arguments(
             }
             for (uint32_t slice = 0; slice < kRingSize; ++slice) {
                 TT_FATAL(
-                    tensor_return_value.at(slice).buffer() != nullptr,
+                    tensor_return_value.at(slice).is_allocated(),
                     "deepseek_moe_reduce_scatter intermediate slice {} must have a buffer",
                     slice);
                 args[kWriterIntermediateArg0 + slice] =
-                    static_cast<uint32_t>(tensor_return_value.at(slice).buffer()->address());
+                    static_cast<uint32_t>(tensor_return_value.at(slice).mesh_buffer().address());
             }
             TT_FATAL(
-                tensor_return_value.back().buffer() != nullptr,
-                "deepseek_moe_reduce_scatter output must have a buffer");
-            args[kWriterOutputArg] = static_cast<uint32_t>(tensor_return_value.back().buffer()->address());
+                tensor_return_value.back().is_allocated(), "deepseek_moe_reduce_scatter output must have a buffer");
+            args[kWriterOutputArg] = static_cast<uint32_t>(tensor_return_value.back().mesh_buffer().address());
         }
     }
 }

@@ -57,6 +57,20 @@ def test_regression_is_reported():
     )
 
 
+def test_a_coverage_miss_alone_is_skipped():
+    status, reason = verdict(exit_code=2, have_baseline=True, report_written=True)
+    assert status == "skipped"
+    assert "every point" in reason
+
+
+def test_a_coverage_miss_with_regressions_still_reports_them():
+    status, reason = verdict(
+        exit_code=2, have_baseline=True, report_written=True, regressions=3
+    )
+    assert status == "regressed"
+    assert "every point" in reason
+
+
 def test_pass_needs_a_baseline_and_a_report():
     assert verdict(exit_code=0, have_baseline=True, report_written=True)[0] == "clean"
 
@@ -86,6 +100,28 @@ def test_regression_message_carries_a_reproduce_command():
     text = build_text("regressed", [_ROW], _CTX)
     assert "perf_compare_commits.sh blackhole '<perf_test_module>'" in text
     assert "--baseline abc1234" in text
+
+
+def test_regression_message_links_the_report():
+    ctx = dict(
+        _CTX,
+        report_url="https://github.com/tenstorrent/tt-metal/actions/runs/1#summary-7",
+        artifact_url="https://github.com/tenstorrent/tt-metal/actions/runs/1/artifacts/9",
+    )
+    text = build_text("regressed", [_ROW], ctx)
+    assert (
+        "<https://github.com/tenstorrent/tt-metal/actions/runs/1#summary-7|full table>"
+        in text
+    )
+    assert "/artifacts/9|download the report and CSVs>" in text
+
+
+def test_without_report_links_the_message_points_at_the_run():
+    text = build_text("regressed", [_ROW], _CTX)
+    assert (
+        "attached to the <https://github.com/tenstorrent/tt-metal/actions/runs/1|gate run>"
+        in text
+    )
 
 
 def test_skipped_message_denies_the_green_check():

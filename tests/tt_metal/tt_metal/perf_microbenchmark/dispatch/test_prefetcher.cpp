@@ -3,19 +3,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "gtest/gtest.h"
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 
 #include "tests/tt_metal/tt_metal/common/mesh_dispatch_fixture.hpp"
 #include "tt_metal/distributed/fd_mesh_command_queue.hpp"
 #include "tt_metal/impl/dispatch/device_command.hpp"
 #include "tt_metal/test_utils/stimulus.hpp"
 #include "tt_metal/impl/dispatch/kernels/cq_commands.hpp"
-#include <umd/device/types/core_coordinates.hpp>
+#include <tt-umd/types/core_coordinates.hpp>
 #include "tt_metal/impl/context/metal_context.hpp"
 #include "tt_metal/impl/context/context_types.hpp"
-#include <tt-metalium/tt_align.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "tt_metal/impl/dispatch/topology.hpp"
 #include "tt_metal/impl/host_api/temp_quasar_api.hpp"
 #include "tt_metal/impl/program/program_impl.hpp"
@@ -25,7 +25,7 @@
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include "tt_metal/impl/dispatch/host_device_transfer.hpp"
 
-#include <umd/device/io_window/io_window.hpp>
+#include <tt-umd/io_window/io_window.hpp>
 
 #include <chrono>
 #include <functional>
@@ -2920,7 +2920,7 @@ public:
         }
 
         // Semaphores
-        tt_metal::Program program = tt_metal::CreateProgram();
+        tt_metal::Program program = tt_metal::CreateProgram(*this->mesh_device_);
 
         // Semaphore slots. On WH/BH prefetch and dispatch are on different cores, so each pair of sems
         // lands at the same per-core slot id (the equality asserts below hold). On Quasar both kernels
@@ -3222,15 +3222,15 @@ private:
         return static_cast<uint8_t*>(mgr_->get_completion_queue_ptr(fdcq_->id()));
     }
 
-    // DRAM address of the completion region base, matching SystemMemoryManager::get_completion_queue_ptr.
+    // DRAM address of the completion region base.
     uint32_t completion_dram_addr() const {
         const uint8_t cq_id = fdcq_->id();
-        const SystemMemoryCQInterface& cq_iface = mgr_->get_cq_interfaces()[cq_id];
-        return mgr_->get_dram_region_base_addr() + tt::tt_metal::get_relative_cq_offset(cq_id, mgr_->get_cq_size()) +
-               cq_iface.cq_start + cq_iface.command_issue_region_size;
+        const SystemMemoryCQInterface& cq_iface = mgr_->cq(cq_id).cq_interface();
+        return mgr_->backing().cq_base_addr(cq_id, /*channel=*/0) + cq_iface.cq_start +
+               cq_iface.command_issue_region_size;
     }
     int completion_dram_channel() const {
-        return this->device_->allocator_impl()->get_dram_channel_from_bank_id(mgr_->get_dram_region_bank_id());
+        return this->device_->allocator_impl()->get_dram_channel_from_bank_id(CqBacking::kDramBankId);
     }
 
     std::vector<uint8_t> quasar_completion_buf_;
@@ -3564,7 +3564,7 @@ protected:
                 tail_bytes,
                 prefix_cmd_bytes);
 
-            const bool toggle_before = mgr_->get_cq_interfaces()[cq_id].issue_fifo_wr_toggle;
+            const bool toggle_before = mgr_->cq(cq_id).cq_interface().issue_fifo_wr_toggle;
             execute_generated_commands(
                 {make_command(prefix_payload, write_addr)},
                 device_data,
@@ -3573,7 +3573,7 @@ protected:
                 /*wait_for_completion=*/false);
 
             const uint32_t pre_wrap_write_ptr = mgr_->get_issue_queue_write_ptr(cq_id);
-            const bool pre_wrap_toggle = mgr_->get_cq_interfaces()[cq_id].issue_fifo_wr_toggle;
+            const bool pre_wrap_toggle = mgr_->cq(cq_id).cq_interface().issue_fifo_wr_toggle;
             TT_FATAL(pre_wrap_toggle == toggle_before, "Issue queue wrapped while filling the deterministic prefix");
 
             execute_generated_commands(
@@ -3584,7 +3584,7 @@ protected:
                 /*wait_for_completion=*/true);
 
             const uint32_t post_wrap_write_ptr = mgr_->get_issue_queue_write_ptr(cq_id);
-            const bool post_wrap_toggle = mgr_->get_cq_interfaces()[cq_id].issue_fifo_wr_toggle;
+            const bool post_wrap_toggle = mgr_->cq(cq_id).cq_interface().issue_fifo_wr_toggle;
             EXPECT_NE(post_wrap_toggle, pre_wrap_toggle);
             EXPECT_LT(post_wrap_write_ptr, pre_wrap_write_ptr);
         }

@@ -15,11 +15,11 @@
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-#include <tt-metalium/device.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/experimental/fabric/routing_table_generator.hpp>
-#include <umd/device/types/cluster_descriptor_types.hpp>
+#include <tt-umd/types/cluster_descriptor_types.hpp>
 #include "tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp"
-#include <tt-metalium/tt_align.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 namespace tt::tt_fabric::fabric_tests {
 
@@ -42,8 +42,65 @@ using DeviceIdentifier = std::variant<
     >;
 
 using CoreConfig = std::variant<tt::tt_metal::CoreCoord, std::string>;
+
+// Write chunks of a unicast_scatter_write without chunk options, split equally.
+inline constexpr uint32_t kDefaultScatterWriteChunks = 2;
+
+// Options of a unicast_scatter_write. The test infra defaults flush to false (the fabric header API defaults to true).
+struct ScatterWriteOptions {
+    // Relative size of each write chunk (2-4 entries, scaled to the payload size). Empty means
+    // kDefaultScatterWriteChunks equal chunks.
+    std::vector<uint32_t> chunk_weights;
+    bool atomic_inc = false;  // A semaphore increment follows the write chunks (fused scatter write + atomic inc)
+    bool flush = false;       // Flush the write chunks before the increment (requires atomic_inc)
+
+    bool operator==(const ScatterWriteOptions&) const = default;
+};
+
+// Options of a fused_atomic_inc. The test infra defaults flush to false (the fabric header API defaults to true).
+struct FusedAtomicIncOptions {
+    bool flush = false;  // Flush the write before the increment
+
+    bool operator==(const FusedAtomicIncOptions&) const = default;
+};
+
+// The options of an ntype. std::monostate stands for an ntype without options and for one whose options are all
+// defaults, so a spec parsed from a plain name compares equal to one parsed from a map that sets only defaults.
+using NocSendTypeOptions = std::variant<std::monostate, ScatterWriteOptions, FusedAtomicIncOptions>;
+
+// A YAML ntype: either a plain name ("unicast_write") or a map with the name and its options
+// ({type: unicast_scatter_write, atomic_inc: true}). The options are part of the value, so they always travel
+// (merge, parametrize, serialize) together with the type.
+struct NocSendTypeSpec {
+    NocSendType type;
+    NocSendTypeOptions options;
+
+    // The options as T, or T's defaults when none are set.
+    template <typename T>
+    T options_or_default() const {
+        const auto* set_options = std::get_if<T>(&options);
+        return set_options != nullptr ? *set_options : T{};
+    }
+
+    bool operator==(const NocSendTypeSpec&) const = default;
+};
+
+// Sizes of the write chunks of a scatter write with the given options: the chunk weights scaled to the payload,
+// each rounded down to `alignment`, with the last chunk taking the remainder.
+std::vector<uint32_t> scatter_chunk_sizes(
+    const ScatterWriteOptions& options, uint32_t payload_size_bytes, uint32_t alignment);
+
+// The non-default options of an ntype as short tags (e.g. {"atomic_inc", "flush"}, {"chunks_4"},
+// {"weights_1_2_4_1"}), for test names and result labels.
+std::vector<std::string> noc_send_type_option_tags(const NocSendTypeSpec& spec);
+
+// Label used in the results CSVs: the NocSendType name, plus each non-default option (e.g.
+// "NOC_UNICAST_SCATTER_WRITE+atomic_inc+flush").
+std::string noc_send_type_label(const NocSendTypeSpec& spec);
+
 // A map to hold various parametrization options parsed from the YAML.
-using ParametrizationValues = std::variant<std::vector<std::string>, std::vector<uint32_t>>;
+using ParametrizationValues =
+    std::variant<std::vector<std::string>, std::vector<uint32_t>, std::vector<NocSendTypeSpec>>;
 using ParametrizationOptionsMap = std::unordered_map<std::string, ParametrizationValues>;
 
 // Sentinel for a per-direction hop count of "max": resolved to (axis_dim - 1) from the global mesh
@@ -65,7 +122,7 @@ struct ParsedDestinationConfig {
 
 struct ParsedTrafficPatternConfig {
     std::optional<ChipSendType> ftype;
-    std::optional<NocSendType> ntype;
+    std::optional<NocSendTypeSpec> ntype;
     std::optional<uint32_t> size;
     std::optional<uint32_t> num_packets;
     std::optional<ParsedDestinationConfig> destination;
@@ -101,7 +158,7 @@ struct SenderCreditInfo {
 
 struct TrafficPatternConfig {
     std::optional<ChipSendType> ftype;
-    std::optional<NocSendType> ntype;
+    std::optional<NocSendTypeSpec> ntype;
     std::optional<uint32_t> size;
     std::optional<uint32_t> num_packets;
     std::optional<DestinationConfig> destination;
@@ -114,6 +171,15 @@ struct TrafficPatternConfig {
     std::optional<uint32_t> credit_return_batch_size;    // For receivers
 };
 
+// Whether the receiver of this pattern needs an atomic counter allocated.
+inline bool pattern_needs_atomic_inc(const TrafficPatternConfig& pattern) {
+    const auto& ntype = pattern.ntype.value();
+    return ntype.type == NocSendType::NOC_UNICAST_ATOMIC_INC ||
+           ntype.type == NocSendType::NOC_FUSED_UNICAST_ATOMIC_INC ||
+           (ntype.type == NocSendType::NOC_UNICAST_SCATTER_WRITE &&
+            ntype.options_or_default<ScatterWriteOptions>().atomic_inc);
+}
+
 struct SenderConfig {
     FabricNodeId device = FabricNodeId(MeshId{0}, 0);
     std::optional<tt::tt_metal::CoreCoord> core;
@@ -121,6 +187,8 @@ struct SenderConfig {
     std::vector<TrafficPatternConfig> patterns;
     uint32_t link_id = 0;          // Link ID for multi-link tests
     std::optional<uint8_t> vc_id;  // VC selection: 0=VC0 (default), 2=VC2
+    // Number of sender cores this sender's flows were split across, 1 if not split (split_senders_to_fit_core_limits).
+    uint32_t split_into = 1;
     bool use_vc2() const { return vc_id.value_or(0) == 2; }
 };
 
@@ -179,7 +247,11 @@ struct TestFabricSetup {
     //   false → capture explicitly disabled for this test (overrides trimming env vars)
     //   nullopt (key absent) → obey TT_METAL_ENABLE_CHANNEL_TRIMMING_CAPTURE / TT_METAL_FABRIC_TRIMMING_PROFILE
     std::optional<bool> enable_channel_trimming;
-    bool use_vc2 = false;                     // When true, use private VC2 connection API instead of public API
+    bool use_vc2 = false;  // When true, use private VC2 connection API instead of public API
+    // When true (set when the yaml omits topology), hand FabricConfig::MGD_DEFAULT to SetFabricConfig so the control
+    // plane resolves this rank's config from its mesh's dim_types. topology/torus_config above are still the resolved
+    // concrete values the test's own traffic logic needs (filled in by apply_mgd_default_fabric_setup).
+    bool fabric_config_from_mgd = false;
 };
 
 struct HighLevelPatternConfig {
@@ -265,8 +337,6 @@ constexpr uint32_t DEFAULT_MAX_SENDER_CONFIGS_PER_CORE = 1;
 constexpr uint32_t DEFAULT_MAX_RECEIVER_CONFIGS_PER_CORE = 2;
 constexpr uint32_t DEFAULT_SENDER_INITIAL_POOL_SIZE = 1;
 constexpr uint32_t DEFAULT_SENDER_POOL_REFILL_SIZE = 1;
-constexpr uint32_t DEFAULT_PAYLOAD_CHUNK_SIZE_BYTES = 0x80000;  // 512KB
-constexpr uint32_t DEFAULT_RECEIVER_L1_SIZE = 0x100000;
 }  // namespace detail
 
 enum class CoreType {
@@ -315,7 +385,11 @@ struct CoreAllocationConfig {
 struct AllocatorPolicies {
     CoreAllocationConfig sender_config;
     CoreAllocationConfig receiver_config;
-    uint32_t default_payload_chunk_size;
+    // Bytes of each receive config's ring. Unless the yaml sets it, the test context sizes the rings to fill the
+    // receiver core's L1 (TestContext::size_receiver_rings_to_fill_l1).
+    uint32_t default_payload_chunk_size = 0;
+    // The yaml set default_payload_chunk_size, so receive rings keep that size instead of filling the receiver's L1.
+    bool payload_chunk_size_from_yaml = false;
 
     AllocatorPolicies(
         std::optional<CoreAllocationConfig> sender_config = std::nullopt,
@@ -335,11 +409,7 @@ struct AllocatorPolicies {
 
         if (default_payload_chunk_size.has_value()) {
             this->default_payload_chunk_size = default_payload_chunk_size.value();
-        } else {
-            // derive a reasonable default based on the number of configs served per receiver core
-            auto payload_chunk_size = detail::DEFAULT_RECEIVER_L1_SIZE / this->receiver_config.max_configs_per_core;
-            // since L1 alignment is not available here, align to 64 bytes as a safe minimum
-            this->default_payload_chunk_size = tt::align(payload_chunk_size, 64);
+            this->payload_chunk_size_from_yaml = true;
         }
     }
 };

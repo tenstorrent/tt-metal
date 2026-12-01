@@ -75,25 +75,30 @@ inline SrcValidsPerTile src_valids_per_tile(const std::uint32_t num_faces)
 
 // Fakes the absent side's valids for `tiles` tiles: sets them in place of unpack, clears them in place of math.
 // COL must alternate its paired and SrcB-only valid per tile; every other type posts one kind, issued in one call.
-template <bool set_valids>
+template <bool set_valids, PerfRunType RUN_TYPE>
 inline void fake_src_valids(const std::uint32_t tiles, const std::uint32_t num_faces)
 {
-    const SrcValidsPerTile valids      = src_valids_per_tile(num_faces);
-    constexpr bool per_tile            = (BROADCAST_TYPE == ckernel::BroadcastType::COL);
-    const std::uint32_t calls          = per_tile ? tiles : 1;
-    const std::uint32_t tiles_per_call = per_tile ? 1 : tiles;
-    for (std::uint32_t call = 0; call < calls; ++call)
+    const SrcValidsPerTile valids = src_valids_per_tile(num_faces);
+    if constexpr (BROADCAST_TYPE == ckernel::BroadcastType::COL)
     {
         if constexpr (set_valids)
         {
-            _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(tiles_per_call * valids.paired /*iterations*/);
-            _perf_unpack_loop_set_valid<false /*set_a*/, true /*set_b*/>(tiles_per_call * valids.b_only /*iterations*/);
+            _perf_unpack_stream_ab_then_b<RUN_TYPE>(valids.paired, valids.b_only, tiles);
         }
         else
         {
-            _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(tiles_per_call * valids.paired /*iterations*/);
-            _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(tiles_per_call * valids.b_only /*iterations*/);
+            _perf_math_stream_ab_then_b<RUN_TYPE>(valids.paired, valids.b_only, tiles);
         }
+    }
+    else if constexpr (set_valids)
+    {
+        _perf_unpack_stream_set_valid<true /*set_a*/, true /*set_b*/, RUN_TYPE>(tiles * valids.paired /*iterations*/);
+        _perf_unpack_stream_set_valid<false /*set_a*/, true /*set_b*/, RUN_TYPE>(tiles * valids.b_only /*iterations*/);
+    }
+    else
+    {
+        _perf_math_stream_clear_valid<true /*clear_a*/, true /*clear_b*/, RUN_TYPE>(tiles * valids.paired /*iterations*/);
+        _perf_math_stream_clear_valid<false /*clear_a*/, true /*clear_b*/, RUN_TYPE>(tiles * valids.b_only /*iterations*/);
     }
 }
 
@@ -162,7 +167,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            fake_src_valids<true /*set_valids*/>(LOOP_FACTOR * num_tiles /*tiles*/, num_faces);
+            fake_src_valids<true /*set_valids*/, PERF_RUN_TYPE>(LOOP_FACTOR * num_tiles /*tiles*/, num_faces);
         }
         else
         {
@@ -198,7 +203,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_faces          = params.num_faces;
     const int NUM_BLOCKS                   = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
+    const std::uint32_t TEST_FACE_R_DIM    = params.TEST_FACE_R_DIM;
+    const std::uint32_t TEST_FACE_C_DIM    = params.TEST_FACE_C_DIM;
+    const int num_faces_r_dim_A            = params.num_faces_r_dim_A;
+    const int num_faces_c_dim_A            = params.num_faces_c_dim_A;
 #endif
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape(TEST_FACE_R_DIM, TEST_FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A);
     // Broadcasts arrive in SrcB and copy B2D; the NONE datacopy (and unpack-to-dest) copies A2D.
     constexpr DataCopyType copy_type = (BROADCAST_TYPE == BroadcastType::NONE || unpack_to_dest) ? DataCopyType::A2D : DataCopyType::B2D;
 
@@ -207,7 +217,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         _llk_math_eltwise_unary_datacopy_init_wrapper_<copy_type, is_fp32_dest_acc_en, BROADCAST_TYPE, false /*is_int_fpu_en*/, PackMode::Default>(
-            num_faces, formats.math);
+            tensor_shape, formats.math);
         PROFILER_SYNC();
     }
     {
@@ -215,7 +225,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
         }
-        else if constexpr ((PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::L1_CONGESTION) && unpack_to_dest)
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE && unpack_to_dest)
         {
             // Stand in for math's half of the unpack-to-dest handshake without copying: send the unpacker
             // each tile's Dest index through the mailbox and take the tile back through UNPACK_TO_DEST.
@@ -242,9 +252,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 }
             }
         }
-        else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::L1_CONGESTION)
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            fake_src_valids<false /*set_valids*/>(LOOP_FACTOR * NUM_BLOCKS * NUM_TILES_IN_BLOCK /*tiles*/, num_faces);
+            fake_src_valids<false /*set_valids*/, PERF_RUN_TYPE>(LOOP_FACTOR * NUM_BLOCKS * NUM_TILES_IN_BLOCK /*tiles*/, num_faces);
         }
         else
         {
@@ -264,7 +274,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             (tile_in_block < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                             "Block tile index exceeds maximum destination tiles");
                         _llk_math_eltwise_unary_datacopy_wrapper_<copy_type, dest_sync, is_fp32_dest_acc_en, BROADCAST_TYPE, unpack_to_dest>(
-                            tile_in_block, formats.math, formats.math, num_faces);
+                            tile_in_block, formats.math, formats.math, tensor_shape);
                     }
                     if constexpr (dest_sync_en)
                     {
@@ -314,7 +324,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else
         {
-            // Only L1_TO_L1 pairs pack with math through the Dest section handshake.
+            // L1_TO_L1 pairs pack with math through the Dest section handshake;
+            // Wormhole PACK_ISOLATE also releases every section to drain the packers.
             constexpr bool dest_sync_en = (PERF_RUN_TYPE == PerfRunType::L1_TO_L1);
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
@@ -332,7 +343,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(
                             tile_in_block, L1_ADDRESS(buffer_Res[(block * NUM_TILES_IN_BLOCK) + tile_in_block]) /*address*/);
                     }
-                    if constexpr (dest_sync_en)
+                    if constexpr (dest_sync_en || PERF_PACK_SECTION_RELEASE)
                     {
                         _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                     }

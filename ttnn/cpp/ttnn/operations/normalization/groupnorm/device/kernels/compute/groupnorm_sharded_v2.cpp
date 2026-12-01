@@ -392,7 +392,8 @@ void kernel_main() {
                     ckl::input(
                         dfb_ones_id, ckl::WaitPolicy::Upfront, ckl::PopPolicy::None, ckl::DataFormatReconfig::Disabled),
                     ckl::Dst::D0,
-                    ckl::DestAccumulation::WholeShape>{dfb_x, dfb_ones, ckl::StridedTileRange{0, block_w}},
+                    ckl::DestAccumulation::WholeShape>{
+                    dfb_x, dfb_ones, ckl::StridedTileRange{.base = 0, .row_stride = block_w}},
                 ckl::PackTile<ckl::output(
                     dfb_ex2pe_id,
                     ckl::ReservePolicy::OneUpfront,
@@ -532,7 +533,10 @@ void kernel_main() {
                     x_strided_block_input,
                     ckl::Dst::D0,
                     ckl::DestAccumulation::WholeShape>{
-                    dfb_x, dfb_x, ckl::StridedTileRange{0, block_w}, ckl::StridedTileRange{0, block_w}},
+                    dfb_x,
+                    dfb_x,
+                    ckl::StridedTileRange{.base = 0, .row_stride = block_w},
+                    ckl::StridedTileRange{.base = 0, .row_stride = block_w}},
                 ckl::PackTile<ckl::output(
                     dfb_ex2pe_id,
                     ckl::ReservePolicy::OneUpfront,
@@ -625,8 +629,9 @@ void kernel_main() {
             // buffers.
             if constexpr (!use_negative_mask) {
                 for (uint32_t w = 0; w < block_w_curr; ++w) {
-                    const ckl::StridedTileRange input_range{w, block_w};
-                    const ckl::StridedTileRange output_range{index_b_offset + index_g_offset + w, per_core_N};
+                    const ckl::StridedTileRange input_range{.base = w, .row_stride = block_w};
+                    const ckl::StridedTileRange output_range{
+                        .base = index_b_offset + index_g_offset + w, .row_stride = per_core_N};
                     if (copy_or_add) {
                         ckl::eltwise_chain(
                             ckl::IterationShape::col(block_h),
@@ -659,12 +664,15 @@ void kernel_main() {
                     }
                 }
             } else {
-                // zero out values in cb_tilized_in input by multiplying with negative mask for the current group
+                // in = in * negative_mask + x in one chain: the masked tile stays in DEST, so dfb_in is never
+                // unpacked while a pack to it may still be in flight. x is valid only for the current group.
                 dfb_in_negative_mask.wait_front(block_w);
-                const ckl::StridedTileRange output_range{index_b_offset + index_g_offset, per_core_N};
-                reconfig_data_format_srcb(dfb_x_id, dfb_in_negative_mask_id);
+                const ckl::StridedTileRange output_range{
+                    .base = index_b_offset + index_g_offset, .row_stride = per_core_N};
+                // srcB alternates between the mask and x, so both inputs reconfigure it and the op inits
+                // re-run per block; blocking the group's row runs them once per row instead of per tile.
                 ckl::eltwise_chain(
-                    ckl::IterationShape::grid(block_h, block_w_curr),
+                    ckl::IterationShape::grid(block_h, block_w_curr).block_size(block_w_curr),
                     ckl::BinaryFpu<
                         ckl::BinaryFpuOp::Mul,
                         in_strided_block_input,
@@ -674,17 +682,18 @@ void kernel_main() {
                             ckl::WaitPolicy::None,
                             ckl::PopPolicy::None,
                             ckl::InputTileMapping::Row,
-                            ckl::DataFormatReconfig::Disabled)>{dfb_in, dfb_in_negative_mask, output_range},
-                    ckl::PackTile<in_strided_output>{dfb_in, output_range});
-
-                // data in cb_x_id has valid data only for current group
-                // cb_in_id has cleared data for that group
-                // just add them together
-                reconfig_data_format_srcb(dfb_in_negative_mask_id, dfb_x_id);
-                ckl::eltwise_chain(
-                    ckl::IterationShape::grid(block_h, block_w_curr),
-                    ckl::BinaryFpu<ckl::BinaryFpuOp::Add, in_strided_block_input, x_strided_block_input>{
-                        dfb_in, dfb_x, output_range, ckl::StridedTileRange{0u, block_w}},
+                            ckl::DataFormatReconfig::Enabled)>{dfb_in, dfb_in_negative_mask, output_range},
+                    ckl::DestReuseBinary<
+                        ckl::BinaryFpuOp::Add,
+                        ckl::input(
+                            dfb_x_id,
+                            ckl::WaitPolicy::None,
+                            ckl::PopPolicy::None,
+                            ckl::InputTileMapping::Block,
+                            ckl::DataFormatReconfig::Enabled,
+                            ckl::TileAddressing::Strided),
+                        ckl::DestReuseType::DEST_TO_SRCA>{
+                        dfb_x, ckl::StridedTileRange{.base = 0u, .row_stride = block_w}},
                     ckl::PackTile<in_strided_output>{dfb_in, output_range});
                 dfb_in_negative_mask.pop_front(block_w);
             }

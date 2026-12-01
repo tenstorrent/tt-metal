@@ -4,10 +4,10 @@
 
 #pragma once
 
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
-#include <tt-metalium/tt_align.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <cstdint>
 
 #include <cerrno>
@@ -81,6 +81,15 @@ bool socket_endpoint_uses_per_core_allocation(const SocketConfig& config, Socket
 // Whether every buffer of this socket is per-core and so occupies L1 only on its two endpoint
 // cores, leaving nothing for a co-owning rank to reserve.
 bool socket_is_fully_per_core(const SocketConfig& config);
+
+// Allocates a per-core socket buffer on its endpoint device `device_coord` only and reports it to the Inspector, as
+// MeshBuffer::create does. TT_FATALs when this rank does not drive that device, since it could not resolve the
+// buffer's address.
+std::shared_ptr<MeshBuffer> create_per_core_socket_buffer(
+    const MeshBufferConfig& mesh_buffer_config,
+    const DeviceLocalBufferConfig& device_local_config,
+    MeshDevice& mesh_device,
+    const MeshCoordinate& device_coord);
 
 // Create send/receive socket config buffers
 std::shared_ptr<MeshBuffer> create_socket_config_buffer(

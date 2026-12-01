@@ -62,7 +62,7 @@ The following addresses are used (offsets from `RISCV_DEBUG_REGS_START_ADDR = 0x
 | `PERF_CNT_TDMA_UNPACK0..2` | 0x00C, 0x010, 0x014 | Same triplet |
 | `PERF_CNT_FPU0..2` | 0x018, 0x01C, 0x020 | Same triplet |
 | `PERF_CNT_ALL` | 0x024 | Global start/stop for FPU + INSTRN_THREAD |
-| `DBG_FEATURE_DISABLE` | 0x040 | Scrubbed to 0 by `configure_and_arm()` |
+| `DBG_FEATURE_DISABLE` | 0x040 | Scrubbed to 0 by `clear_debug_features()` |
 | `PERF_CNT_TDMA_PACK0..2` | 0x08C, 0x090, 0x094 | Same triplet |
 | `PERF_CNT_OUT_L/H_INSTRN_THREAD` | 0x098, 0x09C | Elapsed cycles, event count |
 | `PERF_CNT_OUT_L/H_TDMA_UNPACK` | 0x0A0, 0x0A4 | Same pair |
@@ -115,7 +115,7 @@ Each counter bank `<X>` (`FPU`, `TDMA_PACK`, `TDMA_UNPACK`, `L1`, `INSTRN_THREAD
 | `RISCV_DEBUG_REG_PERF_CNT_OUT_L_<X>` | `ref_cnt` (elapsed cycles between start and stop). |
 | `RISCV_DEBUG_REG_PERF_CNT_OUT_H_<X>` | `req_cnt` if control bit [16]=0, otherwise `grant_cnt`. |
 
-Because the software must toggle bit [16] and re-read to get both `req` and `grant`, each counter is read twice (the grant entries in the tables carry selects of 256 and up, which is bit [16] after the shift). Every mode-register write is followed by a readback poll (`llk::perf::select`) so the hardware has committed the new selection before the output registers are sampled; `volatile` reads alone do not provide MMIO ordering guarantees on RISC-V. The tt-llk harness bounds the poll at 1024 reads; the BRISC firmware polls without a bound because it sits a few bytes under its size limit.
+Because the software must toggle bit [16] and re-read to get both `req` and `grant`, each counter is read twice (the grant entries in the tables carry selects of 256 and up, which is bit [16] after the shift). Every mode-register write is followed by a readback poll (`llk::perf::select`) so the hardware has committed the new selection before the output registers are sampled; `volatile` reads alone do not provide MMIO ordering guarantees on RISC-V. The tt-llk harness bounds the poll at `MODE_REG_POLL_LIMIT` (1024) reads on BH/WH; on Quasar TRISCs access the local debug-register window and RISC-V store-then-load ordering guarantees the write is visible on the first read, so `SELECT_POLL_LIMIT` is 1. The BRISC firmware polls without a bound because it sits a few bytes under its size limit.
 
 ### Quasar windows
 

@@ -15,17 +15,17 @@
 #include <cstdlib>
 
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-#include <tt-metalium/device.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/system_mesh.hpp>
-#include <tt-metalium/math.hpp>
-#include "tt_align.hpp"
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/experimental/program_preparation.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "tt_metal/test_utils/env_vars.hpp"
 
 #include "tt_metal/fabric/fabric_context.hpp"
@@ -34,6 +34,8 @@
 #include "impl/context/metal_context.hpp"
 #include "tt_fabric_test_interfaces.hpp"
 #include "tt_fabric_test_common_types.hpp"
+#include "tt_fabric_test_perf_breakdown.hpp"
+#include "kernels/tt_fabric_test_pattern.hpp"
 #include "tt_metal/distributed/fd_mesh_command_queue.hpp"
 #include "tt_metal/distributed/mesh_device_impl.hpp"
 
@@ -62,6 +64,42 @@ using BufferShardingArgs = tt::tt_metal::BufferShardingArgs;
 using Topology = tt::tt_fabric::Topology;
 
 namespace tt::tt_fabric::fabric_tests {
+
+// The end of Tensix L1: the end of the HAL's DEFAULT_UNRESERVED region, which TestFixture's unreserved base and size
+// describe.
+inline uint32_t tensix_l1_end() {
+    const auto& hal = tt::tt_metal::MetalContext::instance().hal();
+    return hal.get_dev_addr(
+               tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::DEFAULT_UNRESERVED) +
+           hal.get_dev_size(
+               tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::DEFAULT_UNRESERVED);
+}
+
+// Base of a compute verifier's request and flag pages: the top of real Tensix L1, above every receive ring. Each holds
+// as many pages as the receiver may have outstanding, so the verifier can always post a verdict for every request.
+inline uint32_t sfpu_verify_control_base() {
+    return (tensix_l1_end() - SFPU_VERIFY_DEPTH * (SFPU_TILE_BYTES + SFPU_VERIFY_REQ_PAGE_BYTES)) & ~uint32_t{63};
+}
+
+// How many clients (full-size and header-only channels together) one fabric mux can serve. The mux kernel keeps each
+// channel's state in arrays on its BRISC stack: its kernel_main frame is 208 B plus 96 B per channel, of either type.
+// - Wormhole (4 KB local memory) leaves ~2048 B for kernel_main and its callees, so 18 channels keeps a margin.
+// - Blackhole (8 KB local memory, ~3.2 KB of it firmware data) leaves ~4.6 KB, so 42 keeps a margin.
+// Either way this stays below the 64 stream registers (each channel's credits stream ID is its channel index).
+// An overflow builds fine and corrupts memory at runtime, so re-measure when the mux's per-channel state changes:
+// build the mux at a few channel counts and read kernel_main's frame from the `addi sp,sp,-N` lines of
+// `objdump -d brisc.elf` (a frame over 2 KB takes two).
+inline uint32_t get_max_mux_channels() {
+    return tt::tt_metal::MetalContext::instance().hal().get_arch() == tt::ARCH::WORMHOLE_B0 ? 18 : 42;
+}
+
+// Most traffic configs a sender core runs from its hot path on this arch (HOT_STATE_MAX_CONFIGS_* in
+// kernels/tt_fabric_test_pattern.hpp).
+inline uint32_t get_max_hot_state_configs() {
+    return tt::tt_metal::MetalContext::instance().hal().get_arch() == tt::ARCH::WORMHOLE_B0
+               ? HOT_STATE_MAX_CONFIGS_WORMHOLE
+               : HOT_STATE_MAX_CONFIGS_BLACKHOLE;
+}
 
 struct pair_hash {
     template <class T1, class T2>
@@ -255,7 +293,12 @@ public:
         }
 
         FabricConfig new_fabric_config;
-        if (topology == Topology::Torus) {
+        if (fabric_setup.fabric_config_from_mgd) {
+            // No topology -- the control plane resolves this rank's config from its mesh's dim_types. We pass
+            // MGD_DEFAULT straight through and read the resolved topology back from the control plane after init
+            // (below); the yaml's topology/torus_config are unused in this mode.
+            new_fabric_config = tt::tt_fabric::FabricConfig::MGD_DEFAULT;
+        } else if (topology == Topology::Torus) {
             const auto& torus_config = fabric_setup.torus_config.value();
             auto it = torus_topology_to_fabric_config_map.find({topology, torus_config});
             TT_FATAL(
@@ -336,7 +379,19 @@ public:
                     tt::tt_metal::MetalContext::instance().rtoptions().get_fabric_trimming_profile_path());
             }
 
-            topology_ = topology;
+            if (fabric_setup.fabric_config_from_mgd) {
+                // open_devices_internal set MGD_DEFAULT and re-initialized the control plane, which resolved this
+                // rank's concrete config from its mesh's dim_types. Read it back (single source of truth) to drive
+                // the test's own traffic logic, rather than re-deriving it here.
+                const auto resolved = tt::tt_metal::MetalContext::instance().get_control_plane().get_fabric_config();
+                const bool is_torus = resolved == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_X ||
+                                      resolved == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_Y ||
+                                      resolved == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY;
+                topology_ = is_torus ? Topology::Torus : Topology::Mesh;
+                log_info(tt::LogTest, "MGD-default topology resolved to {} (topology_ = {})", resolved, topology_);
+            } else {
+                topology_ = topology;
+            }
             current_channel_trimming_ = trimming;
         } else {
             log_info(tt::LogTest, "Reusing existing device setup with fabric config: {}", current_fabric_config_);
@@ -359,6 +414,25 @@ public:
             return;
         }
 
+        if (perf_breakdown::host_detail()) {
+            // Split the enqueue: compile + finalize (kernel hashes, JIT on a cache miss, ELF reads, CB layout), then
+            // binary upload + dispatch command generation + issue.
+            {
+                perf_breakdown::ScopedDetail phase("sub_enq_prepare");
+                tt::tt_metal::experimental::program_preparation::prepare(*mesh_device_, *mesh_workload_);
+            }
+            {
+                perf_breakdown::ScopedDetail phase("sub_enq_dispatch");
+                tt::tt_metal::distributed::EnqueueMeshWorkload(
+                    mesh_device_->mesh_command_queue(), *mesh_workload_, false);
+            }
+            uint64_t kernels = 0;
+            for (auto& [_, program] : mesh_workload_->get_programs()) {
+                kernels += program.impl().num_kernels();
+            }
+            perf_breakdown::Collector::get().add_workload(mesh_workload_->get_programs().size(), kernels);
+            return;
+        }
         tt::tt_metal::distributed::EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *mesh_workload_, false);
     }
 
@@ -419,7 +493,9 @@ public:
         return mesh_device_->worker_core_from_logical_core(logical_core);
     }
 
-    tt::tt_metal::CoreCoord get_worker_grid_size() const override { return mesh_device_->compute_with_storage_grid_size(); }
+    tt::tt_metal::CoreCoord get_worker_grid_size() const override {
+        return mesh_device_->compute_with_storage_grid_size();
+    }
 
     std::vector<tt::tt_metal::CoreCoord> get_available_worker_cores() const override {
         std::vector<tt::tt_metal::CoreCoord> all_cores;
@@ -451,7 +527,10 @@ public:
             tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::DEFAULT_UNRESERVED);
     }
 
-    uint32_t get_l1_unreserved_size() const override { return tt::tt_metal::hal::get_max_worker_l1_unreserved_size(); }
+    uint32_t get_l1_unreserved_size() const override {
+        return tt::tt_metal::MetalContext::instance().hal().get_dev_size(
+            tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::DEFAULT_UNRESERVED);
+    }
 
     uint32_t get_l1_alignment() const override { return tt::tt_metal::hal::get_l1_alignment(); }
 
@@ -460,6 +539,14 @@ public:
             .get_control_plane()
             .get_fabric_context()
             .get_fabric_max_payload_size_bytes();
+    }
+
+    size_t get_channel_buffer_size_bytes() const override {
+        return tt::tt_fabric::get_tt_fabric_channel_buffer_size_bytes(*mesh_device_);
+    }
+
+    tt::tt_fabric::Topology get_fabric_topology() const override {
+        return tt::tt_fabric::get_fabric_topology(*mesh_device_);
     }
 
     bool is_2D_routing_enabled() const override {
@@ -519,6 +606,9 @@ public:
     }
 
     tt::ARCH get_arch() const { return mesh_device_->arch(); }
+
+    // Overrides IDeviceInfoProvider's const accessor with a covariant return, so TestDevice gets a mutable device.
+    tt::tt_metal::distributed::MeshDevice& get_mesh_device() const override { return *mesh_device_; }
 
     uint32_t get_max_connections_per_device() const override {
         auto arch = get_arch();
@@ -743,34 +833,55 @@ public:
         mesh_device_->mesh_command_queue().finish();
     }
 
+    // Zero out the l1 range [`address`, `address` + `size_bytes`] on every core in `cores`.
+    // NOTE: These writes are non-blocking, caller expected to post the barrier.
     void zero_out_buffer_on_cores(
         const MeshCoordinate& device_coord,
         const std::vector<tt::tt_metal::CoreCoord>& cores,
         uint32_t address,
         uint32_t size_bytes) const override {
-        auto mesh_buffer = create_mesh_buffer_helper(cores, address, size_bytes);
-
+        const auto t0 = perf_breakdown::Clock::now();
         const auto total_size = size_bytes * cores.size();
-        std::vector<uint32_t> zero_buffer(total_size / sizeof(uint32_t), 0);
-        tt::tt_metal::distributed::WriteShard(
-            mesh_device_->mesh_command_queue(), mesh_buffer, zero_buffer, device_coord, true);
+        const std::vector<uint32_t> zero_buffer(size_bytes / sizeof(uint32_t), 0);
+        for (const auto& core : cores) {
+            write_to_worker_core_non_blocking(device_coord, core, address, zero_buffer.data(), size_bytes);
+        }
+        if (perf_breakdown::enabled()) {
+            perf_breakdown::Collector::get().add_host_write(true, perf_breakdown::ms_since(t0), total_size);
+        }
     }
 
     // Local runtime args function - writes args to local args buffer instead of using SetRuntimeArgs
+    // NOTE: These writes are non-blocking, caller expected to post the barrier.
     void write_data_to_core(
         const MeshCoordinate& device_coord,
         const tt::tt_metal::CoreCoord& core,
         uint32_t local_args_address,
         const std::vector<uint32_t>& args) const override {
-        auto mesh_buffer = create_mesh_buffer_helper({core}, local_args_address, args.size() * sizeof(uint32_t));
-
+        const auto t0 = perf_breakdown::Clock::now();
         const auto total_size = args.size() * sizeof(uint32_t);
-        std::vector<uint32_t> all_args_buffer;
-        all_args_buffer.reserve(total_size / sizeof(uint32_t));
-        all_args_buffer.insert(all_args_buffer.end(), args.begin(), args.end());
+        write_to_worker_core_non_blocking(device_coord, core, local_args_address, args.data(), total_size);
+        if (perf_breakdown::enabled()) {
+            perf_breakdown::Collector::get().add_host_write(false, perf_breakdown::ms_since(t0), total_size);
+        }
+    }
 
-        tt::tt_metal::distributed::WriteShard(
-            mesh_device_->mesh_command_queue(), mesh_buffer, all_args_buffer, device_coord, true);
+    // Non-blocking write straight to a worker core's L1. The data is copied into the command queue before this
+    // returns; callers must finish() the command queue before relying on the write having landed.
+    void write_to_worker_core_non_blocking(
+        const MeshCoordinate& device_coord,
+        const tt::tt_metal::CoreCoord& logical_core,
+        uint32_t address,
+        const void* data,
+        uint32_t size_bytes) const {
+        auto* device = mesh_device_->impl().get_device(device_coord);
+        auto virtual_core = device->worker_core_from_logical_core(logical_core);
+        dynamic_cast<tt::tt_metal::distributed::FDMeshCommandQueue&>(mesh_device_->mesh_command_queue())
+            .enqueue_write_shard_to_core(
+                tt::tt_metal::distributed::DeviceMemoryAddress{device_coord, virtual_core, address},
+                data,
+                size_bytes,
+                false);
     }
 
     // ======================================================================================
@@ -778,8 +889,13 @@ public:
     // ======================================================================================
     uint32_t get_num_mesh_dims() const override { return mesh_shape_.dims(); }
 
+    // Fabric type of THIS process's own mesh: the config this process opened the fabric with.
+    tt::tt_fabric::FabricType get_local_mesh_fabric_type() const {
+        return tt::tt_fabric::get_fabric_type(current_fabric_config_, is_ubb_galaxy());
+    }
+
     bool is_degenerate_torus_axis(uint32_t dim) const override {
-        const auto fabric_type = tt::tt_fabric::get_fabric_type(current_fabric_config_, is_ubb_galaxy());
+        const auto fabric_type = get_local_mesh_fabric_type();
         return tt::tt_fabric::has_flag(fabric_type, tt::tt_fabric::torus_flag_for_axis(dim)) &&
                !tt::tt_fabric::has_genuine_torus_axis(fabric_type, mesh_shape_, dim);
     }
@@ -942,10 +1058,11 @@ public:
             hops[direction] = 0;
         }
 
+        const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
         const auto src_coord = get_device_coord(src_node_id);
-        const auto mesh_shape = tt::tt_metal::MetalContext::instance().get_control_plane().get_physical_mesh_shape(
-            src_node_id.mesh_id, MeshScope::GLOBAL);
-        auto fabric_type = tt::tt_fabric::get_fabric_type(current_fabric_config_, is_ubb_galaxy());
+        const auto mesh_shape = control_plane.get_physical_mesh_shape(src_node_id.mesh_id, MeshScope::GLOBAL);
+        // Per-mesh config via the same helper the path walker uses, so generator and walker never disagree.
+        auto fabric_type = get_local_mesh_fabric_type();
 
         if (tt::tt_fabric::has_genuine_torus_axis(fabric_type, mesh_shape, EW_DIM)) {
             // EW dimension: need to cover (mesh_shape[EW_DIM] - 1) total hops
@@ -2078,6 +2195,7 @@ private:
             router_config.max_packet_payload_size_bytes = fabric_setup.max_packet_size.value();
         }
 
+        // When no topology is specified, fabric_config is MGD_DEFAULT and the control plane resolves it per rank.
         tt::tt_fabric::SetFabricConfig(
             fabric_config,
             reliability_mode,
@@ -2193,7 +2311,7 @@ private:
 
         // If toroidal wraparound connections have been enabled, we need to check whether going in an opposite direction
         // over the wraparound link is faster
-        auto fabric_type = tt::tt_fabric::get_fabric_type(current_fabric_config_, is_ubb_galaxy());
+        auto fabric_type = get_local_mesh_fabric_type();
         // If the physical topology is a mesh, no wraparound links are present, so we can return the hops as is
         if (fabric_type == tt::tt_fabric::FabricType::MESH) {
             return hops;
@@ -2445,16 +2563,14 @@ private:
     }
 
     MeshCoordinate::BoundaryMode get_boundary_mode_for_dimension(int32_t dim, const MeshShape& mesh_shape) const {
-        if (topology_ == Topology::NeighborExchange || topology_ == Topology::Ring || topology_ == Topology::Torus) {
-            if (dim != NS_DIM && dim != EW_DIM) {
-                return MeshCoordinate::BoundaryMode::NONE;
-            }
-            const auto fabric_type = tt::tt_fabric::get_fabric_type(current_fabric_config_, is_ubb_galaxy());
-            return tt::tt_fabric::has_genuine_torus_axis(fabric_type, mesh_shape, static_cast<uint32_t>(dim))
-                       ? MeshCoordinate::BoundaryMode::WRAP
-                       : MeshCoordinate::BoundaryMode::NONE;
+        if (dim != NS_DIM && dim != EW_DIM) {
+            return MeshCoordinate::BoundaryMode::NONE;
         }
-        return MeshCoordinate::BoundaryMode::NONE;
+        // Follow this rank's local fabric config: the per-mesh config can differ per mesh.
+        const auto fabric_type = get_local_mesh_fabric_type();
+        return tt::tt_fabric::has_genuine_torus_axis(fabric_type, mesh_shape, static_cast<uint32_t>(dim))
+                   ? MeshCoordinate::BoundaryMode::WRAP
+                   : MeshCoordinate::BoundaryMode::NONE;
     }
 
     RoutingDirection get_trunk_direction(const std::unordered_map<RoutingDirection, uint32_t>& split_hops) const {

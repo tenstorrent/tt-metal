@@ -35,12 +35,12 @@ from models.demos.utils.device_sku import get_current_device_sku_name
 from models.demos.utils.llm_demo_utils import create_benchmark_data, verify_perf
 from models.demos.utils.model_targets import resolve_perf_targets
 from models.perf.benchmarking_utils import BenchmarkProfiler
-from models.tt_transformers.demo.simple_text_demo import create_tt_page_table, load_inputs
-from models.tt_transformers.tt.common import PagedAttentionConfig, get_padded_prefill_len, preprocess_inputs_prefill
+from models.ttt_compat.demo.simple_text_demo import create_tt_page_table, load_inputs
+from models.ttt_compat.tt.common import PagedAttentionConfig, get_padded_prefill_len, preprocess_inputs_prefill
 
 # Import specific utilities from tt_transformers
-from models.tt_transformers.tt.generator import Generator, create_submeshes
-from models.tt_transformers.tt.model_config import determine_device_name
+from models.ttt_compat.tt.generator import Generator, create_submeshes
+from models.ttt_compat.tt.model_config import determine_device_name
 
 # Decode steps recorded when ttnn logging (graph capture) is on -- see the cap in the demo body.
 _CAPTURE_MAX_GENERATED_TOKENS = 8
@@ -123,7 +123,8 @@ def prepare_gpt_oss_generator_args(
     # Quasar bring-up knob: build only the first N decoder layers. Each layer's experts cost
     # ~448 MB (down_proj is 32 x 2880 x 2880 at bf4 = 149 MB, gate_up twice that), so the full
     # 24-layer gpt-oss-20b needs ~10.7 GB of expert weights alone and a 1x1 mesh runs out of DRAM
-    # on the last layer. ModelArgs stamps n_layers into the weight-cache metadata
+    # on the last layer. On Quasar, where the model uses bfloat16, each layer's experts cost ~1.6 GB.
+    # ModelArgs stamps n_layers into the weight-cache metadata
     # (model_config.py:349), so a partial build cannot be mistaken for a full one. Generated text
     # is meaningless with N < n_layers -- this is for getting ops to run, not for accuracy.
     n_layers_override = os.getenv("QSR_N_LAYERS")
@@ -194,7 +195,8 @@ def prepare_gpt_oss_generator_args(
 # are kept out of CI because runner availability is limited and we only want
 # the canonical prefill_128 sanity to run on every push. Local / release
 # invocations can still target them explicitly with -k.
-@pytest.mark.timeout(7200)
+# DEMO_TIMEOUT_S overrides the 2 h limit, for slow targets such as the Quasar emulator.
+@pytest.mark.timeout(int(os.getenv("DEMO_TIMEOUT_S", "7200")))
 @pytest.mark.parametrize(
     "input_prompts, data_parallel, batch_size, repeat_batches, max_seq_len, max_generated_tokens, page_params, sampling_params, enable_decode_trace, enable_prefill_trace, warmup_prefill, users_row_sharded, long_context_mode, stop_at_eos, run_in_ci",
     [
@@ -216,7 +218,7 @@ def prepare_gpt_oss_generator_args(
             True,  # run_in_ci
         ),
         (
-            "models/tt_transformers/demo/sample_prompts/input_data_long_1k.json",  # input_prompts
+            "models/ttt_compat/demo/sample_prompts/input_data_long_1k.json",  # input_prompts
             1,  # data_parallel
             1,  # batch_size
             1,  # repeat_batches
@@ -233,7 +235,7 @@ def prepare_gpt_oss_generator_args(
             False,  # run_in_ci
         ),
         (
-            "models/tt_transformers/demo/sample_prompts/input_data_long_4k.json",  # input_prompts
+            "models/ttt_compat/demo/sample_prompts/input_data_long_4k.json",  # input_prompts
             1,  # data_parallel
             1,  # batch_size
             1,  # repeat_batches
@@ -250,7 +252,7 @@ def prepare_gpt_oss_generator_args(
             False,  # run_in_ci
         ),
         (
-            "models/tt_transformers/demo/sample_prompts/input_data_long_8k.json",  # input_prompts
+            "models/ttt_compat/demo/sample_prompts/input_data_long_8k.json",  # input_prompts
             1,  # data_parallel
             1,  # batch_size
             1,  # repeat_batches
@@ -267,7 +269,7 @@ def prepare_gpt_oss_generator_args(
             False,  # run_in_ci
         ),
         (
-            "models/tt_transformers/demo/sample_prompts/input_data_long_16k.json",  # input_prompts
+            "models/ttt_compat/demo/sample_prompts/input_data_long_16k.json",  # input_prompts
             1,  # data_parallel
             1,  # batch_size
             1,  # repeat_batches
@@ -284,7 +286,7 @@ def prepare_gpt_oss_generator_args(
             False,  # run_in_ci
         ),
         (
-            "models/tt_transformers/demo/sample_prompts/input_data_long_32k.json",  # input_prompts
+            "models/ttt_compat/demo/sample_prompts/input_data_long_32k.json",  # input_prompts
             1,  # data_parallel
             1,  # batch_size
             1,  # repeat_batches
@@ -301,7 +303,7 @@ def prepare_gpt_oss_generator_args(
             False,  # run_in_ci
         ),
         (
-            "models/tt_transformers/demo/sample_prompts/input_data_long_64k.json",  # input_prompts
+            "models/ttt_compat/demo/sample_prompts/input_data_long_64k.json",  # input_prompts
             1,  # data_parallel
             1,  # batch_size
             1,  # repeat_batches
@@ -318,7 +320,7 @@ def prepare_gpt_oss_generator_args(
             False,  # run_in_ci
         ),
         (
-            "models/tt_transformers/demo/sample_prompts/input_data_long_128k.json",  # input_prompts
+            "models/ttt_compat/demo/sample_prompts/input_data_long_128k.json",  # input_prompts
             1,  # data_parallel
             1,  # batch_size
             1,  # repeat_batches
@@ -377,7 +379,7 @@ def prepare_gpt_oss_generator_args(
         ),
         # Long-context mode: 1 user per row with 128k tokens, batch=128 for decode throughput
         (
-            "models/tt_transformers/demo/sample_prompts/input_data_long_128k.json",  # input_prompts (128k prompt)
+            "models/ttt_compat/demo/sample_prompts/input_data_long_128k.json",  # input_prompts (128k prompt)
             1,  # data_parallel
             128,  # batch_size (32 per row, but only 1 real user per row)
             1,  # repeat_batches
@@ -414,14 +416,14 @@ def prepare_gpt_oss_generator_args(
         # Seqlen sweep: 1k-128k context lengths, one step per seqlen (on single-row meshes, >64k steps are skipped)
         (
             [
-                "models/tt_transformers/demo/sample_prompts/input_data_long_1k.json",
-                "models/tt_transformers/demo/sample_prompts/input_data_long_2k.json",
-                "models/tt_transformers/demo/sample_prompts/input_data_long_4k.json",
-                "models/tt_transformers/demo/sample_prompts/input_data_long_8k.json",
-                "models/tt_transformers/demo/sample_prompts/input_data_long_16k.json",
-                "models/tt_transformers/demo/sample_prompts/input_data_long_32k.json",
-                "models/tt_transformers/demo/sample_prompts/input_data_long_64k.json",
-                "models/tt_transformers/demo/sample_prompts/input_data_long_128k.json",
+                "models/ttt_compat/demo/sample_prompts/input_data_long_1k.json",
+                "models/ttt_compat/demo/sample_prompts/input_data_long_2k.json",
+                "models/ttt_compat/demo/sample_prompts/input_data_long_4k.json",
+                "models/ttt_compat/demo/sample_prompts/input_data_long_8k.json",
+                "models/ttt_compat/demo/sample_prompts/input_data_long_16k.json",
+                "models/ttt_compat/demo/sample_prompts/input_data_long_32k.json",
+                "models/ttt_compat/demo/sample_prompts/input_data_long_64k.json",
+                "models/ttt_compat/demo/sample_prompts/input_data_long_128k.json",
             ],  # input_prompts: list of 8 files, one per sweep step
             1,  # data_parallel
             1,  # batch_size
@@ -483,6 +485,11 @@ def test_gpt_oss_demo(
     state_dict,
 ):
     """GPT-OSS demo using full tt_transformers generation pipeline"""
+    # Slow dispatch cannot record or replay a device trace: its command queue rejects trace capture and replay.
+    if os.getenv("TT_METAL_SLOW_DISPATCH_MODE") is not None and (enable_decode_trace or enable_prefill_trace):
+        logger.info("Slow dispatch mode: running without device trace capture, which slow dispatch does not support")
+        enable_decode_trace = False
+        enable_prefill_trace = False
     # ttnn logging and device trace capture are mutually exclusive: with enable_logging on, every op
     # calls ttnn.synchronize_device and the python I/O recorder reads tensors back to host, both
     # hard-fatal inside a trace region ("Event Synchronization / Reads are not supported during
@@ -506,6 +513,25 @@ def test_gpt_oss_demo(
                 f"{max_generated_tokens} to keep the capture readable"
             )
             max_generated_tokens = _CAPTURE_MAX_GENERATED_TOKENS
+
+    # DEMO_MAX_TOKENS overrides the number of generated tokens, for slow targets such as the Quasar emulator.
+    if os.getenv("DEMO_MAX_TOKENS"):
+        max_generated_tokens = int(os.getenv("DEMO_MAX_TOKENS"))
+        # The decode metrics leave out decode iteration 0 (compile) and divide by the rest.
+        if max_generated_tokens < 2:
+            raise ValueError("DEMO_MAX_TOKENS must be at least 2: the decode metrics leave out the first iteration")
+        logger.info(f"DEMO_MAX_TOKENS: generating {max_generated_tokens} tokens")
+    # DEMO_NO_PROGRAM_CACHE=1 builds every op's program again on each call. On the Quasar emulator models, DRAM
+    # above the 64 MiB each channel stores wraps around, so host-built tables that a cached program keeps in DRAM
+    # (e.g. the tiled reshape's page map) get overwritten before the next cache hit reuses them.
+    if os.getenv("DEMO_NO_PROGRAM_CACHE") == "1":
+        mesh_device.disable_and_clear_program_cache()
+        logger.info("DEMO_NO_PROGRAM_CACHE: program cache disabled")
+        # Trace capture cannot load a program that is not already in the program cache.
+        if enable_decode_trace or enable_prefill_trace:
+            logger.info("DEMO_NO_PROGRAM_CACHE: running without device trace capture, which needs the program cache")
+            enable_decode_trace = False
+            enable_prefill_trace = False
 
     mesh_shape = tuple(mesh_device.shape)
     test_id = request.node.callspec.id if hasattr(request.node, "callspec") else request.node.name
@@ -839,18 +865,25 @@ def test_gpt_oss_demo(
 
         else:
             # Standard sequential prefill (batch_size < num_rows)
-            logger.info("Starting prefill warmup...")
-            profiler.start(f"compile_prefill", iteration=batch_idx)
-            generator.prefill_forward_text(
-                input_tokens_prefill_pt[:1],
-                page_table=page_table,
-                kv_cache=tt_kv_cache,
-                prompt_lens=decoding_pos,
-                enable_trace=enable_prefill_trace,
-                warmup_prefill=warmup_prefill,
-            )
-            profiler.end(f"compile_prefill", iteration=batch_idx)
-            logger.info("Finished prefill warmup")
+            # DEMO_SKIP_COMPILE_PREFILL=1 skips the compile-only prefill, for slow targets such as the Quasar emulator.
+            # The reported prefill time then includes kernel compile time.
+            if os.environ.get("DEMO_SKIP_COMPILE_PREFILL", "0") != "1":
+                logger.info("Starting prefill warmup...")
+                profiler.start(f"compile_prefill", iteration=batch_idx)
+                generator.prefill_forward_text(
+                    input_tokens_prefill_pt[:1],
+                    page_table=page_table,
+                    kv_cache=tt_kv_cache,
+                    prompt_lens=decoding_pos,
+                    enable_trace=enable_prefill_trace,
+                    warmup_prefill=warmup_prefill,
+                )
+                profiler.end(f"compile_prefill", iteration=batch_idx)
+                logger.info("Finished prefill warmup")
+            else:
+                logger.info("Skipping compile-only prefill (DEMO_SKIP_COMPILE_PREFILL=1)")
+                profiler.start(f"compile_prefill", iteration=batch_idx)
+                profiler.end(f"compile_prefill", iteration=batch_idx)
 
             logger.info(f"Starting prefill...")
             profiler.start(f"inference_prefill", iteration=batch_idx)

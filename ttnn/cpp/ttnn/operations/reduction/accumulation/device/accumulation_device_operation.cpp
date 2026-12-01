@@ -37,7 +37,7 @@ void AccumulationDeviceOperation::validate_on_program_cache_miss(
         enchantum::to_string(input_tensor.storage_type()));
 
     TT_FATAL(
-        input_tensor.buffer() != nullptr,
+        input_tensor.is_allocated(),
         "ttnn accumulation operations (cumprod, cumsum) require to be allocated in buffers on the device. "
         "The buffer is null.");
 
@@ -77,10 +77,30 @@ void AccumulationDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             acc_dim < logical_rank - 2 ||
                 is_tile_axis_accumulation(input_tensor, acc_dim, attributes.dtype, attributes.flip, attributes.op),
-            "Accumulation along tile axis {} of a rank-{} tensor is only supported for forward bf16 cumsum and "
-            "forward bf16/fp32 cumprod on 32x32 tiles",
+            "Accumulation along tile axis {} of a rank-{} tensor is only supported for forward bf16/fp32 cumsum "
+            "and cumprod on 32x32 tiles (only bf16 cumsum on Quasar)",
             acc_dim,
             logical_rank);
+
+        // Quasar: every scan that is not a tile-axis bf16 cumsum runs the general accumulation kernel, which unpacks
+        // its accumulator straight to 32-bit Dest. tt-metal makes that routing kernel-wide on Quasar (UnpackToDestEn),
+        // so the input is unpacked straight to Dest too, and Quasar's unpacker cannot widen data narrower than 32 bits
+        // on that path (bf16 -> Float32 is not a supported unpack-to-Dest conversion), so the results are wrong. Only
+        // 32-bit inputs are safe there. Removing this limit needs per-buffer unpack routing or a float32 conversion.
+        const bool general_kernel =
+            !is_tile_axis_accumulation(input_tensor, acc_dim, attributes.dtype, attributes.flip, attributes.op);
+        const bool input_is_32_bit =
+            input_tensor.dtype() == DataType::FLOAT32 || input_tensor.dtype() == DataType::INT32;
+        TT_FATAL(
+            !(input_tensor.device()->arch() == tt::ARCH::QUASAR && general_kernel && !input_is_32_bit),
+            "ttnn accumulation operations (cumprod, cumsum) on Quasar do not support {} input for this scan. It runs "
+            "the general accumulation kernel, which keeps its running total in 32-bit Dest; on Quasar this makes every "
+            "unpack in the kernel go straight to Dest, and Quasar's unpacker cannot widen data narrower than 32 bits "
+            "on "
+            "that path, so the results would be wrong. Use a float32 or int32 input instead (for example, pass "
+            "dtype=ttnn.float32). A forward bfloat16 cumsum along one of the last two dimensions, with a bfloat16 "
+            "output and 32x32 tiles, uses a different kernel and is supported.",
+            input_tensor.dtype());
     }
 }
 
@@ -96,14 +116,14 @@ bool is_tile_axis_accumulation(
         tile.get_height() != tt::constants::TILE_HEIGHT || tile.get_width() != tt::constants::TILE_WIDTH) {
         return false;
     }
+    // cumprod_tile and the compensated cumsum scan have no Quasar port.
+    // preprocess_input_tensor also calls this on host tensors, which have no device.
+    const bool not_quasar = input_tensor.device() != nullptr && input_tensor.device()->arch() != tt::ARCH::QUASAR;
     switch (op) {
-        // fp32 cumsum keeps the permuted path for its compensated (Kahan) sum from #56811.
-        case AccumulationOp::CUMSUM: return output_dtype == DataType::BFLOAT16;
-        // There is no Quasar cumprod_tile. preprocess_input_tensor also calls this on host tensors,
-        // which have no device.
+        case AccumulationOp::CUMSUM:
+            return output_dtype == DataType::BFLOAT16 || (output_dtype == DataType::FLOAT32 && not_quasar);
         case AccumulationOp::CUMPROD:
-            return (output_dtype == DataType::BFLOAT16 || output_dtype == DataType::FLOAT32) &&
-                   input_tensor.device() != nullptr && input_tensor.device()->arch() != tt::ARCH::QUASAR;
+            return (output_dtype == DataType::BFLOAT16 || output_dtype == DataType::FLOAT32) && not_quasar;
     }
     return false;
 }
