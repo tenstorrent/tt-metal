@@ -148,7 +148,7 @@ No SUPPORTED change.
   - 308's 402.6 MB of DRAM traffic runs at ≈368 GB/s. c304 (363 GB/s) and c1978 (375 GB/s) reach the same combined read + write rate through different kernels. So the op sits at this board's DRAM ceiling for mixed reads and writes.
 - **Next**: only fewer DRAM bytes would move 308. The 128 MiB of reads is already the face-row minimum, and the 64-B page slot fixes the bytes of a run write. A block queue claimed by NoC atomic fetch-and-add would let fast cores take more blocks, but the weighted-split probe bounds its gain at ≈2–5%, so it was not built.
 
-### [ ] Refinement 5 — Close the gap on the biggest-time to_layout cases (Qwen prefill) and the decode-size cases
+### [x] Refinement 5 — Close the gap on the biggest-time to_layout cases (Qwen prefill) and the decode-size cases
 
 **Type**: perf
 
@@ -159,3 +159,16 @@ No SUPPORTED change.
 No SUPPORTED change.
 
 **Done when**: Q2031 and the decode-size cases listed above are faster than now, the golden suite is green, every case is still faster than stock ttnn, and no other case gets slower by more than 3 %.
+
+**Outcome**:
+- **Lever**: per-program NoC split patterns. Device kernel ns, same process, before → after:
+  - Q2031 96,135 → ~92,900 (stock ~106,800).
+  - Q2022 4,617 → ~2,980 (stock 14,250).
+  - Q2040 3,928 → ~3,720 (stock 4,730).
+  - Q2025 is 16 tiles (guard only): 1,670 → 1,656.
+  - F283 / F305 unchanged (300.4 / 1,182.5 µs).
+- **Bottlenecks now**:
+  - Q2031: DRAM-bound throughout (flat grid throughput while active cores drop 110 → 16), within ~2% of the 91 µs roofline.
+  - Q2040: a serial read burst then a burst of 192-B row writes.
+  - Q2022: a 786 KB whole-tile write burst.
+- **Next**: wider write segments for Q2040 (column-band ownership) and per-destination NoC choice in the to-tile writer for Q2022 (dynamic NoC). Not tried: both change the dataflow scheme of all three kernels, beyond this refinement's layout-of-the-grid lever.

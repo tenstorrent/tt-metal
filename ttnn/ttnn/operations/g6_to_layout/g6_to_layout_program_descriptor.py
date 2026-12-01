@@ -145,39 +145,48 @@ L1_ROW_READ_GRID_BYTES_PER_CYCLE = 780
 # is a split pattern over logical (x, y):
 #   NOC_SPLIT_CHECKERBOARD ("xy"): x + y odd (Perf 1, us: c37 6.50 -> 4.77, c29 3.66 -> 3.23, c272 16.2 ->
 #     10.0, c296 58.0 -> 38.3, c301 102 -> 90; c49 15.5 -> 17.4). The rule of the bfp8 regimes, of the
-#     ROW_MAJOR -> TILE programs not named below, and the measured best there: "east" / "x" were slower on
-#     c38 (+24% / +109%), c30 (+32% / +9%), c296 (+12% / +6%), c272 (+18% / +6%), c29 (+17% / +14%).
+#     ROW_MAJOR -> TILE programs not named below, and the measured best there: an east-half swap / column
+#     parity were slower on c38 (+24% / +109%), c30 (+32% / +9%), c296 (+12% / +6%), c272 (+18% / +6%),
+#     c29 (+17% / +14%) (Refinement 5).
 #   NOC_SPLIT_COLUMNS ("x"): x odd. staged_reorder with at most STAGED_COLUMN_SPLIT_MAX_CORE_TILES tiles on
 #     a core. Refinement 5, device kernel ns, same process, x + y (or no split above 4 tiles) -> x:
 #     c2040 3,931 -> 3,716; c2017 5,016 -> 4,291; c2006 2,747 -> 2,510; c2009 7,336 -> 6,696; c1998 7,386
 #     -> 6,672; c273 3,204 -> 3,004; c292 2,690 -> 2,515; c2012 -2.7%; c271 / c287 / c2003 / c2023 /
 #     c1990 / c1992 / c2038 / c2025 within +-1.5%.
-#   NOC_SPLIT_EAST ("east"): the cores at logical x >= NOC_SPLIT_EAST_X, the columns east of Blackhole's
-#     second DRAM column (physical x = 9). Their shortest paths to the two DRAM columns are on the other
-#     NoC, so swapping them takes their traffic off the links the west half loads. Refinement 5, same
-#     process:
-#       * ROW_MAJOR -> TILE from DRAM with every image shorter than one tile-row: one live row per
-#         tile-row, so the program is a burst of whole-tile DRAM writes. With x + y the NoC0 writers in
-#         the north-west ran 2x the median core, with no split the east cores 1.5x. x + y -> east:
-#         c2022 4,550 -> 3,109 (no split 3,919); c1989 6,038 -> 5,209; c2024 1,688 -> 1,513; c1991 2,484
-#         -> 2,252. NOC_SPLIT_EAST_X 5 / 6 / 8 / 9: c2022 3,687 / 3,206 / 3,279 / 3,423 vs 3,126 at 7.
-#       * staged_reorder above STAGED_COLUMN_SPLIT_MAX_CORE_TILES with bank runs of at most
-#         STAGED_EAST_SPLIT_MAX_RUN_SLOTS slots (rows over 256 B): no split -> east c2031 96,114 -> 94,373
-#         and 96,299 -> 94,323 (two sessions), c2036 25,884 -> 25,199, c2028 25,961 -> 25,229, c276
-#         40,153 -> 38,299, c274 21,197 -> 20,673; c283 flat. Column parity there: c2036 +2.4%, c2028
-#         +1.2%, c2031 flat.
-#   No split (None): the face regimes (their DRAM-bound run writes measured 1497 vs 866 us on NoC0,
+#   A band (west, east): the `west` logical columns west of Blackhole's middle DRAM column (physical x =
+#     9, between logical x = NOC_SPLIT_DRAM_X - 1 and NOC_SPLIT_DRAM_X) and the `east` columns east of it.
+#     With every write on NoC1 the cores just west of that DRAM column reach it the long way round the
+#     torus (and the east cores load the links into the west column): their kernels ran 1.4-1.5x the
+#     median core. Refinement 5, same process, device kernel ns:
+#       * NOC_SPLIT_BAND_TILE_WRITES, ROW_MAJOR -> TILE from DRAM with every image shorter than one
+#         tile-row: one live row per tile-row, so the program is a burst of whole-tile DRAM writes.
+#         x + y -> no split -> (2, 2): c2022 4,550 -> 3,919 -> 2,956; c1989 6,038 -> 6,276 -> 4,950;
+#         c2024 1,688 -> 1,821 -> 1,477; c1991 2,484 -> 2,116. Other swapped sets on c2022 / c1989:
+#         x >= 7 3,112 / 5,195, (1, 2) 3,133 / 5,075, (1, 1) 3,356 / 5,364, (2, 1) 3,104 / 5,059,
+#         (3, 2) 3,181 / 5,365, (2, 3) 3,283 / 5,465, x >= 5 3,653 / 6,039.
+#       * NOC_SPLIT_BAND_STAGED, staged_reorder above STAGED_COLUMN_SPLIT_MAX_CORE_TILES and below
+#         R1_LARGE_CORE_TILES tiles on a core, with bank runs of at most STAGED_BAND_SPLIT_MAX_RUN_SLOTS slots
+#         (rows over 256 B): no split -> (1, 2): c1987 369,086 -> 365,244; c2020 187,686 -> 183,418; c2031
+#         96,135 -> 92,916; c2036 25,884 -> 24,548; c2028 25,961 -> 24,430; c276 40,153 -> 38,013; c274
+#         21,197 -> 19,964 (Perf 2's no-split numbers are the before; same-session (2, 2) / (1, 1) / x >= 7
+#         within 1-4% of it, column parity +1..2% on c2036 / c2028). c2031 is DRAM-bound throughout:
+#         blocks finish at a flat ~120 per 10k cycles over the grid while the active cores fall from 110
+#         to 16, so the per-core imbalance left is not what binds it.
+#   No split (None): staged_reorder with at least R1_LARGE_CORE_TILES tiles on a core (its 512-B row
+#     segments): (1, 2) measured c1981 736,694 -> 760,632 and 737,296 -> 753,941, c1978 1,473,088 ->
+#     1,490,822; the face regimes (their DRAM-bound run writes measured 1497 vs 866 us on NoC0,
 #     Refinement 3); the ROW_MAJOR -> TILE programs whose L1 row reads fit one NoC (L1_SINGLE_NOC_ROW_BYTES,
 #     c49); staged_reorder with longer bank runs above STAGED_COLUMN_SPLIT_MAX_CORE_TILES (rows <= 256 B,
-#     bound by row-sized DRAM traffic): c295 10,494 -> 12,889 / 12,398 / 11,579 (x + y / x / east), c297
-#     10,355 -> 11,651 / 10,854 / 10,699.
+#     bound by row-sized DRAM traffic): c295 10,494 -> 12,889 / 12,398 / 11,778 (x + y / x / band (1, 2)),
+#     c297 10,355 -> 11,651 / 10,854 / 10,427, c283 flat.
 NOC_CHECKERBOARD = True  # False: no core swaps NoCs, whatever the regime
 NOC_SPLIT_CHECKERBOARD = "xy"
 NOC_SPLIT_COLUMNS = "x"
-NOC_SPLIT_EAST = "east"
-NOC_SPLIT_EAST_X = 7
+NOC_SPLIT_DRAM_X = 7
+NOC_SPLIT_BAND_TILE_WRITES = (2, 2)
+NOC_SPLIT_BAND_STAGED = (1, 2)
 STAGED_COLUMN_SPLIT_MAX_CORE_TILES = 8
-STAGED_EAST_SPLIT_MAX_RUN_SLOTS = 2
+STAGED_BAND_SPLIT_MAX_RUN_SLOTS = 2
 
 
 def _swapped_core(x, y, pattern):
@@ -186,9 +195,8 @@ def _swapped_core(x, y, pattern):
         return (x + y) % 2
     if pattern == NOC_SPLIT_COLUMNS:
         return x % 2
-    if pattern == NOC_SPLIT_EAST:
-        return int(x >= NOC_SPLIT_EAST_X)
-    raise ValueError(f"g6_to_layout: unknown NoC split pattern {pattern!r}")
+    west, east = pattern
+    return int(NOC_SPLIT_DRAM_X - west <= x < NOC_SPLIT_DRAM_X + east)
 
 
 # Row reads of the ROW_MAJOR -> TILE regimes, decided per program (to_tile_reads), for an L1 source with
@@ -236,8 +244,19 @@ _PIPELINED_MAX_BLOCK_ROWS = 7
 STAGE_ZONES_ENV = "G6_TO_LAYOUT_STAGE_ZONES"
 
 
+# Untilize writers' per-row writes of a full tile-row start at row (x + 3 y) % R1_WRITE_STAGGER of the
+# core's logical (x, y) and wrap, so the grid's cores do not all start each tile-row on DRAM bank 0
+# (kernels/g6_to_layout_staged_writer.cpp, define G6_WRITE_STAGGER; 0: rows in order, the define absent).
+# Refinement 5, device kernel ns, same process, 0 -> 8 / 32: c2031 94,770 -> 94,755 / 94,558, c2036
+# 25,167 -> 25,330 / 25,276 (null, like Perf 2's read-side row_bank_stagger). Parked at 0.
+R1_WRITE_STAGGER = 0
+
+
 def _kernel_defines():
-    return [("G6_STAGE_ZONES", "1")] if os.environ.get(STAGE_ZONES_ENV) == "1" else []
+    d = [("G6_STAGE_ZONES", "1")] if os.environ.get(STAGE_ZONES_ENV) == "1" else []
+    if R1_WRITE_STAGGER:
+        d.append(("G6_WRITE_STAGGER", str(R1_WRITE_STAGGER)))
+    return d
 
 
 # bfloat8_b NaN scan split (kernels/g6_to_layout_nan_split.hpp): eighths of a core's live tiles the unpack thread
@@ -859,10 +878,12 @@ def noc_split(plan, to_tile_checkerboard=True, input_in_l1=False):
         core_tiles_max = max(count for _, (_, count) in plan.core_args)
         if core_tiles_max <= STAGED_COLUMN_SPLIT_MAX_CORE_TILES:
             return NOC_SPLIT_COLUMNS
-        return NOC_SPLIT_EAST if plan.run_slots <= STAGED_EAST_SPLIT_MAX_RUN_SLOTS else None
+        if core_tiles_max >= R1_LARGE_CORE_TILES or plan.run_slots > STAGED_BAND_SPLIT_MAX_RUN_SLOTS:
+            return None
+        return NOC_SPLIT_BAND_STAGED
     if plan.regime in _TO_TILE_REGIMES:
         if not input_in_l1 and plan.geometry.height < TILE_HW:
-            return NOC_SPLIT_EAST
+            return NOC_SPLIT_BAND_TILE_WRITES
         return NOC_SPLIT_CHECKERBOARD if to_tile_checkerboard else None
     return NOC_SPLIT_CHECKERBOARD
 

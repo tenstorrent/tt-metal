@@ -1,0 +1,12 @@
+== c295
+block0: median=10496 all=[10496, 10636, 10381] cores=110
+block1: median=11778 all=[12067, 11778, 11413] cores=110
+block2: median=12157 all=[12439, 12157, 12090] cores=110
+== c297
+block0: median=10161 all=[10671, 10161, 10039] cores=110
+block1: median=10427 all=[10427, 10490, 10233] cores=110
+block2: median=10620 all=[10804, 10620, 10225] cores=110
+== c283
+block0: median=298778 all=[296307, 298778, 300725] cores=110
+block1: median=298842 all=[298842, 299213, 297780] cores=110
+block2: median=296566 all=[296566, 295424, 299117] cores=110

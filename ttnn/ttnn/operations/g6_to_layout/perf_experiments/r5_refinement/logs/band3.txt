@@ -1,0 +1,42 @@
+== c2031
+block0: median=92891 all=[92824, 92891, 94790] cores=110
+block1: median=93201 all=[92903, 93796, 93201] cores=110
+block2: median=92316 all=[94147, 92316, 91991] cores=110
+block3: median=93163 all=[93749, 93154, 93163] cores=110
+block4: median=93041 all=[92826, 93128, 93041] cores=110
+block5: median=93963 all=[93963, 94176, 93664] cores=110
+== c2036
+block0: median=24870 all=[24816, 24870, 24881] cores=110
+block1: median=24818 all=[24716, 25301, 24818] cores=110
+block2: median=25327 all=[25327, 25527, 25120] cores=110
+block3: median=24548 all=[24548, 24790, 24379] cores=110
+block4: median=24635 all=[24505, 25650, 24635] cores=110
+block5: median=25092 all=[25301, 25092, 24915] cores=110
+== c2028
+block0: median=24697 all=[24697, 25128, 24532] cores=110
+block1: median=25058 all=[25419, 25058, 24527] cores=110
+block2: median=25591 all=[25596, 24519, 25591] cores=110
+block3: median=24290 all=[24136, 24561, 24290] cores=110
+block4: median=25175 all=[25175, 25259, 24564] cores=110
+block5: median=25344 all=[25459, 25344, 25210] cores=110
+== c276
+block0: median=38087 all=[38083, 38236, 38087] cores=110
+block1: median=38041 all=[38250, 38041, 37696] cores=110
+block2: median=38100 all=[38113, 38100, 37973] cores=110
+block3: median=37956 all=[38310, 37867, 37956] cores=110
+block4: median=38340 all=[38502, 38340, 38086] cores=110
+block5: median=38318 all=[39078, 38318, 37723] cores=110
+== c274
+block0: median=20181 all=[20480, 20181, 19969] cores=110
+block1: median=19844 all=[19844, 19853, 19746] cores=110
+block2: median=19868 all=[19850, 19930, 19868] cores=110
+block3: median=20002 all=[20002, 20124, 19745] cores=110
+block4: median=20613 all=[20698, 20559, 20613] cores=110
+block5: median=21002 all=[21201, 21002, 20400] cores=110
+== c1984
+block0: median=87682 all=[87682, 88319, 86846] cores=110
+block1: median=88011 all=[88148, 88011, 87981] cores=110
+block2: median=88564 all=[88950, 88145, 88564] cores=110
+block3: median=87954 all=[87926, 88236, 87954] cores=110
+block4: median=87796 all=[87796, 88673, 87556] cores=110
+block5: median=88325 all=[88325, 88846, 87744] cores=110

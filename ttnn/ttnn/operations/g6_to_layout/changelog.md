@@ -767,3 +767,51 @@ c2017 before → after the G1 kernels, three alternating sessions: 5,314 / 5,378
   - Only the op at this round's HEAD and this round's experiment dirs were read.
   - A `diff` of `p3_coordinator/abl/kernels` against the op, run while locating the Perf 3 ablation hooks, printed a few comment lines of the Perf 3 untilize kernel. It informed nothing here.
   - The untracked `perf_experiments/{r1_dram_writes,r5_dram_reads,staged_tail}`, `perf_logs/` and `probes/zone_grid.py` were not opened and stay uncommitted.
+
+## Refinement 5 — Close the gap on the biggest-time to_layout cases (Qwen prefill) and the decode-size cases
+- Date: 2026-12-01
+- What was done: the reader/writer NoC swap (the Perf 1 checkerboard) became a per-program **NoC split pattern** (`noc_split()` in the program descriptor). Each pattern is one source of truth in module constants:
+  - **Column parity** (`x` odd) for staged_reorder (R1) with ≤ `STAGED_COLUMN_SPLIT_MAX_CORE_TILES = 8` tiles per core. It replaces x + y at ≤ 4 tiles and "no split" at 5–8.
+  - **A band of logical columns around Blackhole's middle DRAM column** (physical x = 9, between logical 6 and 7):
+    - `NOC_SPLIT_BAND_STAGED = (1, 2)` (logical 6–8) for R1 below `R1_LARGE_CORE_TILES` with bank runs of ≤ 2 slots.
+    - `NOC_SPLIT_BAND_TILE_WRITES = (2, 2)` (logical 5–8) for ROW_MAJOR→TILE from DRAM with every image shorter than a tile-row.
+  - **Unchanged**: x + y for R3/R4 and the other R5/R6 programs. No split for R2/R7, single-NoC L1 R5, R1 at ≥ 512 tiles per core, and R1 with 4/8-slot bank runs.
+  - The two NoC groups are now column-strip core ranges, not one range per core.
+  - Reused: the checkerboard's two kernel groups and runtime args. Added: `noc_split`, `_swapped_core` patterns, `_column_strips`.
+- **Why**: a zone grid showed position-bound cores.
+  - c2022 with x + y: the NoC0 writers in the north-west ran 2× the median core.
+  - c2022 with no split: the east cores ran 1.5×.
+  - With an east-half swap: the cores just west of the middle DRAM column ran 1.4× (their NoC1 writes to it go the long way round the torus).
+- Device kernel ns, BH p150b, profiled build, same process (`perf_experiments/r5_refinement/`, `bench.sh` + `tests/.../probes/test_r5_ab.py`):
+
+| case | before | after (sessions) | stock |
+|---|---:|---|---:|
+| Q2031 [1,4096,2560] | 96,135 | 92,661 / 93,206 / 92,916 | 106,832 |
+| Q2022 [8,1,1536] RM→TILE | 4,617 | 2,974 / 3,012 / 2,956 | 14,248 |
+| Q2040 [1,128,2560] | 3,928 | 3,701 / 3,766 / 3,684 | 4,733 |
+| Q2025 [1,32,512] (16 tiles, guard only) | 1,670 | 1,656 | 2,172 |
+| c2026 / c1993 / c294 | 3,202 / 6,114 / 18,046 | 2,412 / 5,082 / 15,326 | — |
+| c1989 / c2024 / c1991 | 6,038 / 1,688 / 2,484 | 5,079 / 1,520 / 2,164 | 27,326 / 21,939 / 22,793 |
+| c2017 / c2009 / c1998 | 5,016 / 7,336 / 7,386 | 4,450 / 6,842 / 6,761 | 5,313 / 8,583 / 8,475 |
+| c2036 / c2028 / c276 / c274 / c1984 | 25,884 / 25,961 / 40,153 / 21,197 / — | 24,639 / 24,640 / 37,916 / 20,150 / 87,591 | 28,907 / 28,825 / 41,617 / 22,307 / 102,499 |
+| c279 / c280 / c300 / c1995 / c1987 / c2020 | 77,662 / 296,589 / 151,790 / 49,088 / 369,086 / 187,686 | 74,188 / 293,388 / 147,764 / 47,696 / 365,244 / 183,418 | — |
+| F283 / F305 (guards, no split as before) | 299,781 / 1,193,391 | 300,411 / 1,182,535 | 398,096 / 1,628,074 |
+| c1981 (guard, no split as before) | 738,281 | 737,228 | 804,104 |
+
+- **Measured and not taken** (the reasons are in the program descriptor's comments):
+  - The band on R1 at ≥ 512 tiles per core: c1981 +2.2..3.2%, c1978 +1.2%.
+  - Any split on R1 with 4/8-slot bank runs: c295 +12..23%, c297 +3..13%, c283 flat.
+  - Band / east / column parity on L1-source or H ≥ 32 RM→TILE and on bf8b: c38 +24%, c30 +32%, c296 +12%, c272 +18%, c29 +17%.
+  - Fewer cores for small R1 (min 4–16 tiles per core): c2040 −1%..+41%, c2006 +9..74%.
+  - 1- or 2-tile-wide R1 blocks: c2040 +14..32%, c2017 +34..68%.
+  - 1-tile-wide blocks for the H < 32 RM→TILE cells: c2022 +9%.
+  - Rotating each core's first row of a tile-row (bank stagger) on the writes: c2031 / c2036 within ±0.6%.
+  - The last two are parked as live knobs at a byte-identical default: `TO_TILE_SHORT_IMAGE_BLOCK_COLS = None` and `R1_WRITE_STAGGER = 0` (define `G6_WRITE_STAGGER` absent).
+- **Remaining headroom (finding)**:
+  - Q2031 is DRAM-bound for its whole run. Block completions over the grid hold flat at ~120 per 10k cycles while the active cores fall from 110 to 16, so the per-core imbalance that remains (north rows start late) does not bind it. It moves 41.9 MB in ~92.9 µs (451 GB/s), within ~2% of the 91.0 µs roofline.
+  - Q2040 is one block per core: a DRAM-bound read burst (~1,700 cyc for the grid's 655 KB), then a write burst of 192-B row segments. Finer blocks or fewer cores measured slower, so the next lever would be a write-size change (e.g. column-band ownership with wider segments), not tried here.
+  - Q2022 is a whole-tile write burst (786 KB) after a ~1,000-cycle read + tilize. Per-destination NoC choice inside the writer (dynamic NoC) is the next lever; it was not tried because it changes the NoC ownership model of all three kernels.
+- Accuracy achieved: bit-exact (torch.equal on the int16 view) on every benched shape. Golden slice 27/27 (targets plus one representative per touched path).
+- Golden test progress: 27/27 of the slice run; the full suite is the harness's run.
+- Issues encountered: Tracy's capture sometimes loses the op names or rows (device-only CSV). The bench parses by launch order from `DEVICE KERNEL DURATION [ns]` and reruns until every block has rows.
+- Tests added: `tests/ttnn/unit_tests/operations/g6_to_layout/test_g6_to_layout_noc_split.py` (host-only: the pattern per regime and the column strips' cover); probe bench `tests/.../probes/test_r5_ab.py`.

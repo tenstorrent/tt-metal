@@ -56,6 +56,10 @@ void kernel_main() {
     const uint32_t output_addr = get_common_arg_val<uint32_t>(0);
     const auto output = TensorAccessor(output_args, output_addr);
 
+#if defined(G6_WRITE_STAGGER)
+    // Host knob R1_WRITE_STAGGER (parked at 0, the define absent): this core's first row of a full tile-row.
+    const uint32_t write_rot = ((get_absolute_logical_x() + 3 * get_absolute_logical_y()) % G6_WRITE_STAGGER);
+#endif
     G6_ZONE("g6_staged_writer");
     // bfloat8_b: tile-rows written unpatched whose NaN rows are not yet written again.
     struct Pending {
@@ -166,6 +170,30 @@ void kernel_main() {
                         continue;
                     }
                 }
+#if defined(G6_WRITE_STAGGER)
+                if (live_rows_of(g) == TILE_HW) {
+                    // Rows [rot, 32) then [0, rot): each core starts its tile-row on its own bank.
+                    const uint32_t rot = write_rot;
+                    const uint32_t src0 = stage + i * Geometry::stage_tile_row_bytes;
+                    row_issue::write_rows(
+                        output,
+                        first_row_page_of(g) + rot,
+                        TILE_HW - rot,
+                        segment_offset,
+                        segment_bytes,
+                        src0 + rot * Geometry::stage_row_bytes,
+                        Geometry::stage_row_bytes);
+                    row_issue::write_rows(
+                        output,
+                        first_row_page_of(g),
+                        rot,
+                        segment_offset,
+                        segment_bytes,
+                        src0,
+                        Geometry::stage_row_bytes);
+                    continue;
+                }
+#endif
                 row_issue::write_rows(
                     output,
                     first_row_page_of(g),
