@@ -25,7 +25,8 @@ from transformers import AutoFeatureExtractor, AutoTokenizer, UMT5EncoderModel, 
 import ttnn
 
 from ...models.transformers.longcat_avatar.transformer_longcat_avatar import LongCatAvatarTransformer
-from ...parallel.config import DiTParallelConfig
+from ...models.vae.vae_wan2_1 import WanVAEDecoderAdapter
+from ...parallel.config import DiTParallelConfig, VaeHWParallelConfig
 from ...parallel.manager import CCLManager
 from ...reference.longcat_avatar import modeling_longcat_avatar as ref
 
@@ -59,9 +60,13 @@ class LongCatAvatarPipeline:
         checkpoint_dir: str,
         base_checkpoint_dir: str,
         num_layers: int | None = None,
+        height: int = 480,
+        width: int = 832,
+        num_frames: int = 93,
     ) -> None:
         """``checkpoint_dir``: LongCat-Video-Avatar-1.6 (DiT, LoRAs, scheduler, whisper-large-v3).
-        ``base_checkpoint_dir``: LongCat-Video (umT5 text encoder, tokenizer, Wan VAE)."""
+        ``base_checkpoint_dir``: LongCat-Video (umT5 text encoder, tokenizer, Wan VAE).
+        The device VAE decoder is built for one ``height`` x ``width`` x ``num_frames`` video size."""
         self.mesh_device = mesh_device
         self.config = ref.load_config(checkpoint_dir)
         self.ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
@@ -94,6 +99,24 @@ class LongCatAvatarPipeline:
         self.vae_scale_temporal = 2 ** sum(self.vae.config.temperal_downsample)
         self.vae_scale_spatial = 2 ** len(self.vae.config.temperal_downsample)
         self.video_processor = VideoProcessor(vae_scale_factor=self.vae_scale_spatial)
+
+        t0 = time.time()
+        tp, sp = parallel_config.tensor_parallel, parallel_config.sequence_parallel
+        self.vae_ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=ttnn.Topology.Linear)
+        self.tt_vae = WanVAEDecoderAdapter(
+            checkpoint_name=base_checkpoint_dir,
+            parallel_config=VaeHWParallelConfig.from_tuples(
+                height=(tp.factor, tp.mesh_axis), width=(sp.factor, sp.mesh_axis)
+            ),
+            ccl_manager=self.vae_ccl_manager,
+            height=height,
+            width=width,
+            num_frames=num_frames,
+            vae_t_chunk_size=None,
+        )
+        self.tt_vae.reload_weights()
+        self.video_size = (height, width, num_frames)
+        logger.info(f"VAE decoder loaded in {time.time() - t0:.1f} s")
 
     # -----------------------------------------------------------------------------------------------------------------
     # encoders
@@ -157,7 +180,13 @@ class LongCatAvatarPipeline:
 
     @torch.no_grad()
     def decode(self, latents: torch.Tensor) -> np.ndarray:
-        """Normalized latents [1, 16, T, H, W] -> uint8 frames [F, H, W, 3]."""
+        """Normalized latents [1, 16, T, H, W] -> uint8 frames [F, H, W, 3], on device."""
+        with self.vae_ccl_manager.transient_ping_pong_buffers():
+            return self.tt_vae.decode(latents, output_type="uint8")[0].numpy()
+
+    @torch.no_grad()
+    def decode_host(self, latents: torch.Tensor) -> np.ndarray:
+        """Host reference for ``decode``."""
         mean, std = self._latent_stats()
         video = self.vae.decode(latents.float() * std + mean, return_dict=False)[0]
         frames = self.video_processor.postprocess_video(video, output_type="np")[0]
@@ -173,14 +202,12 @@ class LongCatAvatarPipeline:
         prompt: str,
         audio_emb: torch.Tensor,
         *,
-        height: int = 480,
-        width: int = 832,
-        num_frames: int = 93,
         num_inference_steps: int = NUM_DISTILL_STEPS,
         seed: int = 42,
         output_type: str = "np",
     ) -> np.ndarray | torch.Tensor:
         """Text + audio to video. ``audio_emb``: per-frame windows [1, num_frames, 5, 5, 1280]."""
+        height, width, num_frames = self.video_size
         assert (num_frames - 1) % self.vae_scale_temporal == 0, "num_frames - 1 must be divisible by 4"
         t0 = time.time()
         prompt_embeds, prompt_mask = self.encode_prompt(prompt)

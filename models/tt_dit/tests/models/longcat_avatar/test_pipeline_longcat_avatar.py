@@ -5,22 +5,26 @@
 import json
 import math
 import os
+import time
 
 import librosa
 import numpy as np
 import pytest
+import torch
 from loguru import logger
 
 import ttnn
 
 from ....parallel.config import DiTParallelConfig, ParallelFactor
 from ....pipelines.longcat_avatar.pipeline_longcat_avatar import LongCatAvatarPipeline
-from ....utils.test import ring_params_req_exact_devices
+from ....utils.check import assert_quality
+from ....utils.test import line_params_req_exact_devices, ring_params_req_exact_devices
 
 CHECKPOINT_DIR = os.environ.get("LONGCAT_AVATAR_DIR", "")
 BASE_CHECKPOINT_DIR = os.environ.get("LONGCAT_VIDEO_DIR", "")
 EXAMPLE_DIR = os.environ.get("LONGCAT_AVATAR_EXAMPLES", "")
 OUTPUT_DIR = os.environ.get("LONGCAT_AVATAR_OUTPUT", "longcat_avatar_out")
+CHECK_VAE = os.environ.get("LONGCAT_AVATAR_CHECK_VAE", "0") == "1"
 FPS = 25
 
 
@@ -47,6 +51,7 @@ def _write_video(path: str, frames: np.ndarray, speech: np.ndarray, sample_rate:
     ("mesh_device", "sp_axis", "tp_axis", "num_links", "device_params", "topology"),
     [
         pytest.param((4, 8), 1, 0, 2, ring_params_req_exact_devices, ttnn.Topology.Ring, id="4x8sp1tp0_ring"),
+        pytest.param((4, 8), 1, 0, 2, line_params_req_exact_devices, ttnn.Topology.Linear, id="4x8sp1tp0_line"),
     ],
     indirect=["mesh_device", "device_params"],
 )
@@ -74,6 +79,7 @@ def test_longcat_avatar_pipeline_at2v(
         topology=topology,
         checkpoint_dir=CHECKPOINT_DIR,
         base_checkpoint_dir=BASE_CHECKPOINT_DIR,
+        num_frames=num_frames,
     )
 
     with open(os.path.join(EXAMPLE_DIR, "single_example_1.json")) as f:
@@ -87,8 +93,18 @@ def test_longcat_avatar_pipeline_at2v(
     speech = np.append(speech, np.zeros(max(0, math.ceil((target - len(speech) / sample_rate) * sample_rate))))
     audio_emb = pipe.audio_windows(pipe.encode_audio(speech, fps=FPS, sample_rate=sample_rate), num_frames)
 
-    frames = pipe.generate_at2v(example["prompt"], audio_emb, num_frames=num_frames)
+    latents = pipe.generate_at2v(example["prompt"], audio_emb, output_type="latent")
+    for run in ("cold", "warm"):
+        t0 = time.time()
+        frames = pipe.decode(latents)
+        logger.info(f"VAE decode ({run}) {time.time() - t0:.1f} s")
     assert frames.shape == (num_frames, 480, 832, 3)
+
+    if CHECK_VAE:
+        t0 = time.time()
+        expected = pipe.decode_host(latents)
+        logger.info(f"host VAE decode {time.time() - t0:.1f} s")
+        assert_quality(torch.from_numpy(expected).float(), torch.from_numpy(frames).float(), pcc=0.99)
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     out = os.path.join(OUTPUT_DIR, "at2v_single_example_1.mp4")
