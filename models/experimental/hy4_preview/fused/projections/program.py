@@ -139,6 +139,9 @@ class Unit:
     # where a FIN_STAT unit's statistic tile goes, in row tiles from the program's statistic buffer (0: the buffer
     # itself, the one unit of a group that has one; a group with several such units gives each its own place)
     stat_tile: int = 0
+    # microseconds this unit's weight stream waits after the program's start, beyond the program's reader_hold_us
+    # (proj_reader.cpp hold_cycles): a unit whose tiles are not due early leaves the DRAM to the others first
+    hold_us: float = 0.0
 
     @property
     def k_tiles(self):
@@ -492,7 +495,7 @@ class ProjProgram:
                     self.bank_of[i],
                     vcs[i],
                     self.offset_of[i],
-                    int(round(self.reader_hold_us * WALL_CLOCK_MHZ)),
+                    int(round((self.reader_hold_us + u.hold_us) * WALL_CLOCK_MHZ)),
                 ]
                 consumers = []
                 if self.act_unicast and u.dst_act:
@@ -693,14 +696,15 @@ def pre_gate_units(w, gate_ct=2, gate_done=0):
     return [u for u in pre_units(w, gate_ct, gate_done) if u.name.startswith("gate")]
 
 
-def pre_row_units(shares, own, slot_tiles, first_tile, gate_ct=2, gate_done=0):
+def pre_row_units(shares, own, slot_tiles, first_tile, gate_ct=2, gate_done=0, gate_hold_us=0.0):
     """The pre group of a chip that computes Xa's payload for several chips. ``shares``: layout.chip_weights of the
     chips it stands for, in slot order; ``own``: its own share (its gate units, as on every chip). The units of slot
     k are pre_units' units of that chip: the same kinds on the same weights (a unit never sees which chip it runs
     on); only their places differ. A slot is ``slot_tiles`` row tiles of the output buffer from tile ``first_tile``
     + k * slot_tiles, in the order of Xa's staging: q_a 2 | pool 1 | - 1 | the statistic tile (FP32: 2 row tiles of
     bytes) | on full layers the index query 4. The index units of slot k use the activation tiles 4 k .. 4 k + 3
-    and counter k. The gate tiles are where pre_units puts them."""
+    and counter k. The gate tiles are where pre_units puts them. gate_hold_us: the gate units' streams wait that
+    long (Unit.hold_us): the chip reads several chips' streams at the program's start and the gate is due last."""
     units = []
     at = lambda k: first_tile + k * slot_tiles
     for k, w in enumerate(shares):
@@ -746,7 +750,10 @@ def pre_row_units(shares, own, slot_tiles, first_tile, gate_ct=2, gate_done=0):
                 )
             )
         units += first + second
-    return units + pre_gate_units(own, gate_ct, gate_done)
+    gates = pre_gate_units(own, gate_ct, gate_done)
+    for u in gates:
+        u.hold_us = float(gate_hold_us)
+    return units + gates
 
 
 Q_A_TILES = L.Q_LORA // L.TILE  # 64

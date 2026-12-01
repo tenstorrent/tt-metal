@@ -20,6 +20,14 @@
 //
 // Stamps (HY4L_TIMING): 0 start, 1 x arrived, 2 units released, 3 units done, 4 Xa handed over.
 //
+// HY4A_QA_ROW (program.py AttnLayer(qa_row) / HY4_P1_QA_ROW=1, a chip of the root's mesh row; its value: the slots,
+// HY4A_QA_SLOT: a slot's bytes): the group's units computed Xa's payload of that many chips into slots laid out as
+// Xa's staging, back to back from the "output buffer address" argument; the "statistic tile address" is slot 0's
+// statistic tile, the others' a slot's bytes apart. Steps 1, 4 and 5 are then per slot: a sentinel in every slot's
+// statistic tile, the wait for every one of them, and ONE write of all slots to the sender's staging.
+// HY4A_QA_FAR (the other chips of that form): the chip's units are its gate units only; nothing is waited for
+// behind the release and nothing is handed to the sender.
+//
 // Runtime args: 0..3 proj_hub.cpp's (x, parameter page, status, go), then: output units to wait for, the address of
 // their done word, output buffer address, statistic tile address, sender core NoC x | y << 16, Xa staging address,
 // ready word address, ready bits, whether the chip has a pool tile. Compile-time args and defines: proj_hub.cpp's,
@@ -77,7 +85,13 @@ void kernel_main() {
     }
     volatile tt_l1_ptr uint32_t* stat = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stat_addr);
     constexpr uint32_t stat_last = hy4proj::ROW_TILE_BYTES_F32 / 4 - 1;
+#if defined(HY4A_QA_ROW)
+    for (uint32_t k = 0; k < HY4A_QA_ROW; ++k) {
+        stat[k * (HY4A_QA_SLOT / 4) + stat_last] = 0xFFFFFFFFu;
+    }
+#elif !defined(HY4A_QA_FAR)
     stat[stat_last] = 0xFFFFFFFFu;
+#endif
     hy4_proj_hub_prepare();
 
 #ifdef HY4A_X_STREAM
@@ -157,6 +171,39 @@ void kernel_main() {
     hy4_proj_hub_send();
     hy4l::stamp(2);
 #endif
+#if defined(HY4A_QA_FAR)
+    // (nothing of this chip rides on Xa: its gate units count in a done group of their own)
+    (void)n_out, (void)done_addr, (void)out_addr, (void)stat, (void)stat_last;
+    (void)sender, (void)staging, (void)ready, (void)bits, (void)has_pool;
+    hy4l::stamp(3);
+#elif defined(HY4A_QA_ROW)
+    (void)has_pool;
+    hy4l::wait_address(done_addr, n_out, hy4a::ST_UNITS);
+    {
+        // every slot's statistic tile has landed (the rule of step 4, a slot at a time)
+        uint32_t seen = 0xFFFFFFFFu;
+        uint32_t k = 0;
+        for (uint32_t polls = 0; polls < HY4L_WAIT_LIMIT && k < HY4A_QA_ROW; ++polls) {
+            invalidate_l1_cache();
+            seen = stat[k * (HY4A_QA_SLOT / 4) + stat_last];
+            if (seen == 0) {
+                ++k;
+            }
+        }
+        if (k < HY4A_QA_ROW) {
+            hy4a::fail(hy4a::ST_STAT, seen);
+        }
+    }
+    hy4l::stamp(3);
+    {
+        const uint32_t sx = sender & 0xFFFF;
+        const uint32_t sy = sender >> 16;
+        noc_async_write(out_addr, get_noc_addr(sx, sy, staging), HY4A_QA_ROW * HY4A_QA_SLOT);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(sx, sy, ready), bits);
+        noc_async_atomic_barrier();
+    }
+#else
     hy4l::wait_address(done_addr, n_out, hy4a::ST_UNITS);
     {
         uint32_t seen = 0xFFFFFFFFu;
@@ -184,5 +231,6 @@ void kernel_main() {
     noc_async_write_barrier();
     noc_semaphore_inc(get_noc_addr(sx, sy, ready), bits);
     noc_async_atomic_barrier();
+#endif
     hy4l::stamp(4);
 }

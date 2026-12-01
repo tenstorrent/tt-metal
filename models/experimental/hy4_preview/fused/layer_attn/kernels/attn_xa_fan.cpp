@@ -28,6 +28,12 @@
 // Stamps (HY4L_TIMING; words 4..7 of the counter block's first 64 bytes, read by the host from the arena):
 // start, first arrival seen, last arrival's copies issued, counts added.
 //
+// HY4A_XA_ROW (program.py AttnLayer(qa_row) / HY4_P1_QA_ROW=1; its value S: the slots a source): Xa's payload of a
+// mesh column comes from ONE chip, S slots back to back in ONE op. `n` is then the number of such sources, source c
+// counts in cell c and lands at `slots` + c x S x `slot_bytes`, and the table has n x S entries, entry c x S + r for
+// the chip whose payload slot r of source c holds: as a source lands, its S slots are copied to where the chips'
+// own ops would have landed them. The counts are the same totals.
+//
 // Runtime args: sources n, slots address, slot bytes, counters address, x buffer address, lane landing address,
 // q_a bytes, pool offset, pool bytes, statistic offset, statistic bytes, idx core NoC x | y << 16 (0xFFFFFFFF: no
 // index tiles), idx landing address, index offset, index bytes, counts m;
@@ -102,6 +108,30 @@ void kernel_main() {
         invalidate_l1_cache();
         bool moved = false;
         for (uint32_t k = 0; k < n_left;) {
+#ifdef HY4A_XA_ROW
+            const uint32_t source = left[k];
+            volatile tt_l1_ptr uint32_t* cell =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(counters + CELL * source);
+            if (cell[0] == 0) {
+                ++k;
+                continue;
+            }
+            for (uint32_t r = 0; r < HY4A_XA_ROW; ++r) {
+                const uint32_t entry = source * HY4A_XA_ROW + r;
+                const uint32_t s = sources + 4 * entry;
+                const uint32_t chip = get_arg_val<uint32_t>(s);
+                const uint32_t slot = slots + entry * slot_bytes;
+                noc_async_write(slot, get_noc_addr(x_addr + chip * qa_bytes), qa_bytes);
+                noc_async_write(slot + stat_off, get_noc_addr(lanes + get_arg_val<uint32_t>(s + 1)), stat_bytes);
+                const uint32_t pool_core = get_arg_val<uint32_t>(s + 2);
+                if (pool_core != NONE) {
+                    noc_async_write(slot + pool_off, core_addr(pool_core, get_arg_val<uint32_t>(s + 3)), pool_bytes);
+                }
+                if (idx_core != NONE) {
+                    noc_async_write(slot + idx_off, core_addr(idx_core, idx_land + chip * idx_bytes), idx_bytes);
+                }
+            }
+#else
             const uint32_t s = sources + 4 * left[k];
             const uint32_t chip = get_arg_val<uint32_t>(s);
             volatile tt_l1_ptr uint32_t* cell =
@@ -120,6 +150,7 @@ void kernel_main() {
             if (idx_core != NONE) {
                 noc_async_write(slot + idx_off, core_addr(idx_core, idx_land + chip * idx_bytes), idx_bytes);
             }
+#endif
             cell[0] = 0;
 #if HY4L_TIMING
             if (stamps[1] == 0) {
@@ -145,7 +176,11 @@ void kernel_main() {
     } else {
         uint32_t missing = 0;
         for (uint32_t k = 0; k < n_left; ++k) {
+#ifdef HY4A_XA_ROW
+            missing |= 1u << (left[k] & 15u);
+#else
             missing |= 1u << (get_arg_val<uint32_t>(sources + 4 * left[k]) & 15u);
+#endif
         }
         hy4a::fail(ST_XA1, missing | (n_left << 16));
     }

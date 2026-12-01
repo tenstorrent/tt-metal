@@ -1252,12 +1252,16 @@ class AttnLayer:
         rect = PRE_ROW_RECT_FULL if lw.full else PRE_ROW_RECT_SHARED
         slot_tiles = (XA1_FULL if lw.full else XA1_SHARED) // ROW_TILE
         first_tile = (A_PRE_ROW - lay.pre_out) // ROW_TILE
+        # (HY4_P1_QA_ROW_GATE_HOLD_US: the gate units' streams of these chips wait that long after P1's start: the
+        # chip reads 8 chips' streams where a chip reads one's, and the gate is due last)
+        hold = float(os.environ.get("HY4_P1_QA_ROW_GATE_HOLD_US", "0"))
         units_of = lambda coord: P.pre_row_units(
             [self.chip_share(lw, chip) for chip in self.row_slots(coord)],
             self.chip_share(lw, topo.chip(coord)),
             slot_tiles,
             first_tile,
             gate_done=1,
+            gate_hold_us=hold,
         )
         streams = {c: P.unit_stream(units_of(c), self.fmt) for c in topo.chips if c[0] == topo.root[0]}
         zero = None
@@ -1819,6 +1823,14 @@ class AttnLayer:
                 if self.index_query
                 else []
             )
+            # (qa_row: the hub of a chip of the root's row hands its 8 slots as one write; the others hand nothing)
+            + (
+                []
+                if not self.qa_row
+                else [("HY4A_QA_ROW", f"{len(self.row_slots(coord))}u"), ("HY4A_QA_SLOT", f"{xa1_bytes}u")]
+                if row_src
+                else [("HY4A_QA_FAR", "1")]
+            )
             + t.x_defines(self.x_planes)
             + (
                 [
@@ -2010,7 +2022,12 @@ class AttnLayer:
         hub = self.noc_word(QUERY_HUB)
         n = len(topo.chips)
         totals, sources = {}, []
-        for c in topo.chips:
+        # (qa_row: a source is a chip of the root's mesh row with the 8 slots of its mesh column: the table's
+        # entries in source order, a source's slots back to back; the counts stay the chips' totals)
+        order = (
+            [(r, c) for c in range(topo.mesh_shape[1]) for r in topo.rows] if self.qa_row else list(topo.chips)
+        )
+        for c in order:
             chip = topo.chip(c)
             pool = L.pool_of(chip, self.full)
             core, where = none, 0
@@ -2031,7 +2048,7 @@ class AttnLayer:
         x, y = QUERY_HUB
         rt[x][y] = (
             [
-                n,
+                topo.mesh_shape[1] if self.qa_row else n,
                 self.at(A_XA1_SLOTS),
                 slot_bytes,
                 self.at(A_XA1_CNT),
@@ -2060,7 +2077,8 @@ class AttnLayer:
             # (HY4_ATTN_MEASURE=xa_nowait: A MEASUREMENT ONLY, kernels/attn_xa_fan.cpp HY4A_XA_NOWAIT)
             defines=(
                 [("HY4A_XA_NOWAIT", "1")] if "xa_nowait" in os.environ.get("HY4_ATTN_MEASURE", "").split(",") else []
-            ),
+            )
+            + ([("HY4A_XA_ROW", f"{len(topo.rows)}u")] if self.qa_row else []),
         )
 
     def read_xstream(self, coord, image=None):
