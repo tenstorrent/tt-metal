@@ -199,7 +199,7 @@ inline void calculate_tangent() {
     // Loop-invariant constants loaded once per call instead of per row (see TanPoly): the row leaves
     // three LRegs free on an fp32 dest (three fp32 coefficients, an SFPLOADI pair each) and four on a
     // 16-bit dest (all three coefficients and the rounding bias). One more hoisted value fails to compile
-    // ("too few lregs"); sfpi never spills.
+    // ("there are too few lregs to hold live values").
     const auto rounding_bias = sfpi::sFloat16b(0x1.8p23f);
     if constexpr (is_fp32_dest_acc_en) {
         const sfpi::vFloat c6 = TanPoly::FP32_C6;
