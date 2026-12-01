@@ -1,0 +1,36 @@
+g11 q2172 new grid=11x10 knobs= OK=1 rc=1
+g11 q2172 stock grid=11x10 knobs= OK=1 rc=1
+g11 q2172 new grid=11x10 knobs= OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=1019 first=1025 min=976 max=1059
+g11 q2172 stock grid=11x10 knobs= OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=1047 first=1045 min=1031 max=1068
+g12 q2172 new grid=12x10 knobs= OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=1183 first=1168 min=1107 max=1428
+g12 q2172 stock grid=12x10 knobs= OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=1050 first=1027 min=1038 max=1061
+g12walk q2172 new grid=12x10 knobs=ABLATE_DEFINES=G6_ABLATE_READ+G6_ABLATE_WRITE OK=0 rc=1 launches=12 mhz=1350 median_2_to_12=380 first=401 min=365 max=401
+g12base q2172 new grid=12x10 knobs= OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=1167 first=1178 min=1119 max=1447
+g12_NOC_PLAN_SEARCH q2172 new grid=12x10 knobs=NOC_PLAN_SEARCH=60 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=1075 first=1073 min=1030 max=1127
+g12_FANIN_PUSH q2172 new grid=12x10 knobs=FANIN_PUSH=1 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=1907 first=1981 min=1868 max=1946
+g12_FANIN_RUN_PIECES q2172 new grid=12x10 knobs=FANIN_RUN_PIECES=2 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=1029 first=1088 min=993 max=1038
+g12_FANIN_RUN_PIECES_2_NOC_PLAN_SEARCH_60 q2172 new grid=12x10 knobs=FANIN_RUN_PIECES=2,NOC_PLAN_SEARCH=60 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=1027 first=1070 min=1019 max=1051
+g12_FANIN_RUN_PIECES_4 q2172 new grid=12x10 knobs=FANIN_RUN_PIECES=4 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=1147 first=1181 min=1132 max=1164
+g11_NOC_PLAN_SEARCH_60 q2172 new grid=11x10 knobs=NOC_PLAN_SEARCH=60 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=1025 first=1059 min=1011 max=1044
+g11_FANIN_RUN_PIECES_2 q2172 new grid=11x10 knobs=FANIN_RUN_PIECES=2 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=996 first=1061 min=979 max=1018
+g12_p2ra q2172 new grid=12x10 knobs=FANIN_RUN_PIECES=2,RUN_ADDRESS_MAX_RUNS=32 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=953 first=1039 min=939 max=1002
+g11_p2ra q2172 new grid=11x10 knobs=FANIN_RUN_PIECES=2,RUN_ADDRESS_MAX_RUNS=32 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=963 first=1027 min=951 max=993
+g12_p2rad q2172 new grid=12x10 knobs=FANIN_RUN_PIECES=2,RUN_ADDRESS_MAX_RUNS=32,DUAL_NOC_ONE_RISC=1 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=992 first=998 min=976 max=1010
+g12_rad q2172 new grid=12x10 knobs=RUN_ADDRESS_MAX_RUNS=32,DUAL_NOC_ONE_RISC=1 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=1087 first=1047 min=1067 max=1107
+g12_ec4712 q2172 new grid=12x10 knobs=FANIN_RUN_PIECES=2,RUN_ADDRESS_MAX_RUNS=32,NOC_PLAN_EJECT_WEIGHT=2 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=1071 first=1103 min=1044 max=1125
+g12_763ddb q2172 new grid=12x10 knobs=FANIN_RUN_PIECES=2,RUN_ADDRESS_MAX_RUNS=32,NOC_PLAN_SEARCH=30 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=964 first=1035 min=936 max=1002
+g12_ra q2172 new grid=12x10 knobs=RUN_ADDRESS_MAX_RUNS=32 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=1088 first=1187 min=1074 max=1108
+sw12_base q2073 new grid=12x10 knobs= OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=1135 first=1156 min=1103 max=1299
+sw12_cand q2073 new grid=12x10 knobs=FANIN_RUN_PIECES=2,RUN_ADDRESS_MAX_RUNS=32 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=965 first=1009 min=947 max=999
+sw12_base q2070 new grid=12x10 knobs= OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=981 first=1073 min=959 max=1019
+sw12_cand q2070 new grid=12x10 knobs=FANIN_RUN_PIECES=2,RUN_ADDRESS_MAX_RUNS=32 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=968 first=1037 min=930 max=1002
+sw12_base q2163 new grid=12x10 knobs= OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=959 first=963 min=937 max=995
+sw12_cand q2163 new grid=12x10 knobs=FANIN_RUN_PIECES=2,RUN_ADDRESS_MAX_RUNS=32 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=950 first=910 min=934 max=968
+sw12_base q2067 new grid=12x10 knobs= OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=958 first=961 min=932 max=1012
+sw12_cand q2067 new grid=12x10 knobs=FANIN_RUN_PIECES=2,RUN_ADDRESS_MAX_RUNS=32 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=948 first=929 min=927 max=964
+sw11_base q2073 new grid=11x10 knobs= OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=1009 first=1030 min=990 max=1047
+sw11_cand q2073 new grid=11x10 knobs=FANIN_RUN_PIECES=2,RUN_ADDRESS_MAX_RUNS=32 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=953 first=1016 min=938 max=995
+sw11_base q2070 new grid=11x10 knobs= OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=978 first=1016 min=942 max=1067
+sw11_cand q2070 new grid=11x10 knobs=FANIN_RUN_PIECES=2,RUN_ADDRESS_MAX_RUNS=32 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=947 first=1008 min=914 max=970
+sw11_base q2163 new grid=11x10 knobs= OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=972 first=940 min=948 max=1009
+sw11_cand q2163 new grid=11x10 knobs=FANIN_RUN_PIECES=2,RUN_ADDRESS_MAX_RUNS=32 OK=1 rc=0 launches=12 mhz=1350 median_2_to_12=970 first=917 min=939 max=1006

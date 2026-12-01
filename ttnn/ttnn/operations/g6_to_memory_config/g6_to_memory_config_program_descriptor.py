@@ -94,9 +94,10 @@ STAGE_ZONES = False
 BANK_HINT = True
 # Planned L1-shard -> L1-shard pulls of at most this many runs per owner: the host hands each run's source core and
 # offset as RT args (two words per run), so the walk skips the sharded accessor's address math; 0 = always the accessor.
-# Parked: 32 trims the walk (Qwen 2163 walk-only 349 -> 299 ns) but the call is bound by source egress, not the walk
-# (2163 / 2073 / 2067 / 2070 within noise).
-RUN_ADDRESS_MAX_RUNS = 0
+# Refinement 4 measured it within noise while whole tiles moved (egress-bound). Once only valid face rows move
+# (VALID_FACE_ROWS), the walk counts: Perf 2, 11x10 / 12x10, Qwen 2172 842 -> 794 / 831 -> 784 ns, 2073 881 -> 810 /
+# 871 -> 821. Cutting fan-in runs in halves on top measured slower (2172 1032 / 1024 without the addresses).
+RUN_ADDRESS_MAX_RUNS = 32
 # Push from L1 shards into L1 interleaved, owners on at least PUSH_BANK_PLAN_MIN_ROWS core rows: True = a NoC per page
 # from the link-load plan (noc_choice over the allocator's bank map), both RISCs walking the owner's pages and writing
 # those of their NoC; False = BRISC/NoC1 alone. Measured: owners on 4 rows (Qwen 2162 / 2065) 16% / 10% faster;
