@@ -1,0 +1,898 @@
+{
+ "c0084": {
+  "call": {
+   "id": "c0084",
+   "n": 1,
+   "h": 48,
+   "w": 48,
+   "cin": 2904,
+   "cout": 2904,
+   "kh": 3,
+   "kw": 3,
+   "sh": 1,
+   "sw": 1,
+   "pad": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": true,
+   "in_dtype": "bf8",
+   "w_dtype": "bf8",
+   "out_dtype": "bf8",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "dram",
+   "activation": "none",
+   "fidelity": "HiFi4",
+   "fp32_acc": true,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/unit_tests/operations/conv/test_conv2d.py::test_conv_dram[has_bias=True-fp32_accum=True-packer_l1_acc=False-batch_size=1-input_channels=2904-output_channels=2904-input_height=48-input_width=48-weights_dtype=DataType.BFLOAT8_B-kernel=(3, 3)-stride=(1, 1)-padding=(0, 0)-dilation=(1, 1)-act_block_h_override=32-math_fidelity=MathFidelity.HiFi4-device_params={'l1_small_size': 32768}-input_layout=Layout.TILE-dtype=DataType.BFLOAT8_B]"
+  ],
+  "error": "Statically allocated circular buffers on core range [0-0 - 10-9] grow to 1671040 B which is beyond max L1 size of 15"
+ },
+ "c0152": {
+  "call": {
+   "id": "c0152",
+   "n": 2,
+   "h": 15,
+   "w": 15,
+   "cin": 4096,
+   "cout": 1280,
+   "kh": 2,
+   "kw": 2,
+   "sh": 1,
+   "sw": 1,
+   "pad": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": true,
+   "in_dtype": "bf16",
+   "w_dtype": "bf16",
+   "out_dtype": "bf16",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "dram",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv_ws[tilized-auto_shard-enable_weights_double_buffer=True-enable_act_double_buffer=True-output_dtype=DataType.BFLOAT16-weights_dtype=DataType.BFLOAT16-has_bias=True-batch_size=2-output_channels=1280-input_channels=4096-input_height=15-input_width=15-filter_height=2-filter_width=2-pad_h=1-pad_w=1-act_block_w_div=2-stride=1-device_params={'l1_small_size': 16384}]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv_ws[tilized-auto_shard-enable_weights_double_buffer=True-enable_act_double_buffer=False-output_dtype=DataType.BFLOAT16-weights_dtype=DataType.BFLOAT16-has_bias=True-batch_size=2-output_channels=1280-input_channels=4096-input_height=15-input_width=15-filter_height=2-filter_width=2-pad_h=1-pad_w=1-act_block_w_div=2-stride=1-device_params={'l1_small_size': 16384}]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv_ws[tilized-auto_shard-enable_weights_double_buffer=False-enable_act_double_buffer=True-output_dtype=DataType.BFLOAT16-weights_dtype=DataType.BFLOAT16-has_bias=True-batch_size=2-output_channels=1280-input_channels=4096-input_height=15-input_width=15-filter_height=2-filter_width=2-pad_h=1-pad_w=1-act_block_w_div=2-stride=1-device_params={'l1_small_size': 16384}]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv_ws[tilized-auto_shard-enable_weights_double_buffer=False-enable_act_double_buffer=False-output_dtype=DataType.BFLOAT16-weights_dtype=DataType.BFLOAT16-has_bias=True-batch_size=2-output_channels=1280-input_channels=4096-input_height=15-input_width=15-filter_height=2-filter_width=2-pad_h=1-pad_w=1-act_block_w_div=2-stride=1-device_params={'l1_small_size': 16384}]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv_ws[tilized-no_auto_shard-enable_weights_double_buffer=True-enable_act_double_buffer=True-output_dtype=DataType.BFLOAT16-weights_dtype=DataType.BFLOAT16-has_bias=True-batch_size=2-output_channels=1280-input_channels=4096-input_height=15-input_width=15-filter_height=2-filter_width=2-pad_h=1-pad_w=1-act_block_w_div=2-stride=1-device_params={'l1_small_size': 16384}]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv_ws[tilized-no_auto_shard-enable_weights_double_buffer=True-enable_act_double_buffer=False-output_dtype=DataType.BFLOAT16-weights_dtype=DataType.BFLOAT16-has_bias=True-batch_size=2-output_channels=1280-input_channels=4096-input_height=15-input_width=15-filter_height=2-filter_width=2-pad_h=1-pad_w=1-act_block_w_div=2-stride=1-device_params={'l1_small_size': 16384}]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv_ws[tilized-no_auto_shard-enable_weights_double_buffer=False-enable_act_double_buffer=True-output_dtype=DataType.BFLOAT16-weights_dtype=DataType.BFLOAT16-has_bias=True-batch_size=2-output_channels=1280-input_channels=4096-input_height=15-input_width=15-filter_height=2-filter_width=2-pad_h=1-pad_w=1-act_block_w_div=2-stride=1-device_params={'l1_small_size': 16384}]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv_ws[tilized-no_auto_shard-enable_weights_double_buffer=False-enable_act_double_buffer=False-output_dtype=DataType.BFLOAT16-weights_dtype=DataType.BFLOAT16-has_bias=True-batch_size=2-output_channels=1280-input_channels=4096-input_height=15-input_width=15-filter_height=2-filter_width=2-pad_h=1-pad_w=1-act_block_w_div=2-stride=1-device_params={'l1_small_size': 16384}]"
+  ],
+  "error": "Statically allocated circular buffers on core range [0-0 - 10-9] grow to 1871232 B which is beyond max L1 size of 15"
+ },
+ "c0164": {
+  "call": {
+   "id": "c0164",
+   "n": 2,
+   "h": 15,
+   "w": 15,
+   "cin": 4096,
+   "cout": 1280,
+   "kh": 2,
+   "kw": 2,
+   "sh": 1,
+   "sw": 1,
+   "pad": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": true,
+   "in_dtype": "bf16",
+   "w_dtype": "bf16",
+   "out_dtype": "bf8",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "dram",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv_ws[tilized-auto_shard-enable_weights_double_buffer=True-enable_act_double_buffer=True-output_dtype=DataType.BFLOAT8_B-weights_dtype=DataType.BFLOAT16-has_bias=True-batch_size=2-output_channels=1280-input_channels=4096-input_height=15-input_width=15-filter_height=2-filter_width=2-pad_h=1-pad_w=1-act_block_w_div=2-stride=1-device_params={'l1_small_size': 16384}]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv_ws[tilized-auto_shard-enable_weights_double_buffer=True-enable_act_double_buffer=False-output_dtype=DataType.BFLOAT8_B-weights_dtype=DataType.BFLOAT16-has_bias=True-batch_size=2-output_channels=1280-input_channels=4096-input_height=15-input_width=15-filter_height=2-filter_width=2-pad_h=1-pad_w=1-act_block_w_div=2-stride=1-device_params={'l1_small_size': 16384}]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv_ws[tilized-auto_shard-enable_weights_double_buffer=False-enable_act_double_buffer=True-output_dtype=DataType.BFLOAT8_B-weights_dtype=DataType.BFLOAT16-has_bias=True-batch_size=2-output_channels=1280-input_channels=4096-input_height=15-input_width=15-filter_height=2-filter_width=2-pad_h=1-pad_w=1-act_block_w_div=2-stride=1-device_params={'l1_small_size': 16384}]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv_ws[tilized-auto_shard-enable_weights_double_buffer=False-enable_act_double_buffer=False-output_dtype=DataType.BFLOAT8_B-weights_dtype=DataType.BFLOAT16-has_bias=True-batch_size=2-output_channels=1280-input_channels=4096-input_height=15-input_width=15-filter_height=2-filter_width=2-pad_h=1-pad_w=1-act_block_w_div=2-stride=1-device_params={'l1_small_size': 16384}]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv_ws[tilized-no_auto_shard-enable_weights_double_buffer=True-enable_act_double_buffer=True-output_dtype=DataType.BFLOAT8_B-weights_dtype=DataType.BFLOAT16-has_bias=True-batch_size=2-output_channels=1280-input_channels=4096-input_height=15-input_width=15-filter_height=2-filter_width=2-pad_h=1-pad_w=1-act_block_w_div=2-stride=1-device_params={'l1_small_size': 16384}]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv_ws[tilized-no_auto_shard-enable_weights_double_buffer=True-enable_act_double_buffer=False-output_dtype=DataType.BFLOAT8_B-weights_dtype=DataType.BFLOAT16-has_bias=True-batch_size=2-output_channels=1280-input_channels=4096-input_height=15-input_width=15-filter_height=2-filter_width=2-pad_h=1-pad_w=1-act_block_w_div=2-stride=1-device_params={'l1_small_size': 16384}]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv_ws[tilized-no_auto_shard-enable_weights_double_buffer=False-enable_act_double_buffer=True-output_dtype=DataType.BFLOAT8_B-weights_dtype=DataType.BFLOAT16-has_bias=True-batch_size=2-output_channels=1280-input_channels=4096-input_height=15-input_width=15-filter_height=2-filter_width=2-pad_h=1-pad_w=1-act_block_w_div=2-stride=1-device_params={'l1_small_size': 16384}]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv_ws[tilized-no_auto_shard-enable_weights_double_buffer=False-enable_act_double_buffer=False-output_dtype=DataType.BFLOAT8_B-weights_dtype=DataType.BFLOAT16-has_bias=True-batch_size=2-output_channels=1280-input_channels=4096-input_height=15-input_width=15-filter_height=2-filter_width=2-pad_h=1-pad_w=1-act_block_w_div=2-stride=1-device_params={'l1_small_size': 16384}]"
+  ],
+  "error": "Statically allocated circular buffers on core range [0-0 - 10-9] grow to 1863552 B which is beyond max L1 size of 15"
+ },
+ "c0391": {
+  "call": {
+   "id": "c0391",
+   "n": 1,
+   "h": 16,
+   "w": 16,
+   "cin": 1280,
+   "cout": 1280,
+   "kh": 3,
+   "kw": 3,
+   "sh": 2,
+   "sw": 2,
+   "pad": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": true,
+   "in_dtype": "bf8",
+   "w_dtype": "bf8",
+   "out_dtype": "bf8",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "BLOCK_SHARDED",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_sd_conv[no_auto_shard-enable_auto_formatting=True-math_fidelity=MathFidelity.LoFi-output_dtype=DataType.BFLOAT8_B-weights_dtype=DataType.BFLOAT8_B-batch_size=1-output_channels=1280-input_channels=1280-input_height=16-input_width=16-filter_height=3-filter_width=3-stride_h=2-stride_w=2-pad_h=1-pad_w=1-shard_layout=TensorMemoryLayout.BLOCK_SHARDED-config_override=None-device_params={'l1_small_size': 16384}]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_sd_conv[no_auto_shard-enable_auto_formatting=False-math_fidelity=MathFidelity.LoFi-output_dtype=DataType.BFLOAT8_B-weights_dtype=DataType.BFLOAT8_B-batch_size=1-output_channels=1280-input_channels=1280-input_height=16-input_width=16-filter_height=3-filter_width=3-stride_h=2-stride_w=2-pad_h=1-pad_w=1-shard_layout=TensorMemoryLayout.BLOCK_SHARDED-config_override=None-device_params={'l1_small_size': 16384}]"
+  ],
+  "error": "Statically allocated circular buffers on core range [0-0 - 10-6] grow to 1622784 B which is beyond max L1 size of 15"
+ },
+ "c0399": {
+  "call": {
+   "id": "c0399",
+   "n": 2,
+   "h": 16,
+   "w": 16,
+   "cin": 1280,
+   "cout": 1280,
+   "kh": 3,
+   "kw": 3,
+   "sh": 2,
+   "sw": 2,
+   "pad": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": true,
+   "in_dtype": "bf8",
+   "w_dtype": "bf8",
+   "out_dtype": "bf8",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "BLOCK_SHARDED",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_sd_conv[no_auto_shard-enable_auto_formatting=True-math_fidelity=MathFidelity.LoFi-output_dtype=DataType.BFLOAT8_B-weights_dtype=DataType.BFLOAT8_B-batch_size=2-output_channels=1280-input_channels=1280-input_height=16-input_width=16-filter_height=3-filter_width=3-stride_h=2-stride_w=2-pad_h=1-pad_w=1-shard_layout=TensorMemoryLayout.BLOCK_SHARDED-config_override={'act_block_h': 32}-device_params={'l1_small_size': 16384}]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_sd_conv[no_auto_shard-enable_auto_formatting=False-math_fidelity=MathFidelity.LoFi-output_dtype=DataType.BFLOAT8_B-weights_dtype=DataType.BFLOAT8_B-batch_size=2-output_channels=1280-input_channels=1280-input_height=16-input_width=16-filter_height=3-filter_width=3-stride_h=2-stride_w=2-pad_h=1-pad_w=1-shard_layout=TensorMemoryLayout.BLOCK_SHARDED-config_override={'act_block_h': 32}-device_params={'l1_small_size': 16384}]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_sd_conv_wh[math_fidelity=MathFidelity.LoFi-fp32_accum=False-output_dtype=DataType.BFLOAT8_B-output_layout=Layout.TILE-weights_dtype=DataType.BFLOAT8_B-batch_size=2-output_channels=1280-input_channels=1280-input_height=16-input_width=16-filter_height=3-filter_width=3-stride_h=2-stride_w=2-pad_h=1-pad_w=1-shard_layout=TensorMemoryLayout.BLOCK_SHARDED-config_override={'act_block_h': 32}-device_params={'l1_small_size': 16384}]"
+  ],
+  "error": "Statically allocated circular buffers on core range [0-0 - 10-6] grow to 1650560 B which is beyond max L1 size of 15"
+ },
+ "c0422": {
+  "call": {
+   "id": "c0422",
+   "n": 2,
+   "h": 8,
+   "w": 8,
+   "cin": 2560,
+   "cout": 1280,
+   "kh": 3,
+   "kw": 3,
+   "sh": 1,
+   "sw": 1,
+   "pad": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": true,
+   "in_dtype": "bf8",
+   "w_dtype": "bf8",
+   "out_dtype": "bf8",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "BLOCK_SHARDED",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_sd_conv_wh[math_fidelity=MathFidelity.LoFi-fp32_accum=False-output_dtype=DataType.BFLOAT8_B-output_layout=Layout.TILE-weights_dtype=DataType.BFLOAT8_B-batch_size=2-output_channels=1280-input_channels=2560-input_height=8-input_width=8-filter_height=3-filter_width=3-stride_h=1-stride_w=1-pad_h=1-pad_w=1-shard_layout=TensorMemoryLayout.BLOCK_SHARDED-config_override=None-device_params={'l1_small_size': 16384}]"
+  ],
+  "error": "Statically allocated circular buffers on core range [0-0 - 10-6] grow to 1886080 B which is beyond max L1 size of 15"
+ },
+ "c0423": {
+  "call": {
+   "id": "c0423",
+   "n": 2,
+   "h": 16,
+   "w": 16,
+   "cin": 2560,
+   "cout": 1280,
+   "kh": 3,
+   "kw": 3,
+   "sh": 1,
+   "sw": 1,
+   "pad": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": true,
+   "in_dtype": "bf8",
+   "w_dtype": "bf8",
+   "out_dtype": "bf8",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "BLOCK_SHARDED",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_sd_conv_wh[math_fidelity=MathFidelity.LoFi-fp32_accum=False-output_dtype=DataType.BFLOAT8_B-output_layout=Layout.TILE-weights_dtype=DataType.BFLOAT8_B-batch_size=2-output_channels=1280-input_channels=2560-input_height=16-input_width=16-filter_height=3-filter_width=3-stride_h=1-stride_w=1-pad_h=1-pad_w=1-shard_layout=TensorMemoryLayout.BLOCK_SHARDED-config_override=None-device_params={'l1_small_size': 16384}]"
+  ],
+  "error": "Statically allocated circular buffers on core range [0-0 - 10-6] grow to 1700864 B which is beyond max L1 size of 15"
+ },
+ "c0428": {
+  "call": {
+   "id": "c0428",
+   "n": 2,
+   "h": 64,
+   "w": 64,
+   "cin": 960,
+   "cout": 320,
+   "kh": 3,
+   "kw": 3,
+   "sh": 1,
+   "sw": 1,
+   "pad": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": true,
+   "in_dtype": "bf8",
+   "w_dtype": "bf8",
+   "out_dtype": "bf8",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "BLOCK_SHARDED",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_sd_conv_wh[math_fidelity=MathFidelity.LoFi-fp32_accum=False-output_dtype=DataType.BFLOAT8_B-output_layout=Layout.TILE-weights_dtype=DataType.BFLOAT8_B-batch_size=2-output_channels=320-input_channels=960-input_height=64-input_width=64-filter_height=3-filter_width=3-stride_h=1-stride_w=1-pad_h=1-pad_w=1-shard_layout=TensorMemoryLayout.BLOCK_SHARDED-config_override={'act_block_h': 32}-device_params={'l1_small_size': 16384}]"
+  ],
+  "error": "Statically allocated circular buffers in program 58 clash with L1 buffers on core range [0-0 - 10-7]. L1 buffer allo"
+ },
+ "c0892": {
+  "call": {
+   "id": "c0892",
+   "n": 1,
+   "h": 128,
+   "w": 128,
+   "cin": 960,
+   "cout": 320,
+   "kh": 3,
+   "kw": 3,
+   "sh": 1,
+   "sw": 1,
+   "pad": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": true,
+   "in_dtype": "bf16",
+   "w_dtype": "bf8",
+   "out_dtype": "bf16",
+   "in_layout": "rm",
+   "out_layout": "rm",
+   "placement": "BLOCK_SHARDED",
+   "activation": "none",
+   "fidelity": "HiFi2",
+   "fp32_acc": true,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv2d_sdxl[device_params={'l1_small_size': 32768}-batch=1-input_channels=960-output_channels=320-input_height=128-input_width=128-weights_dtype=DataType.BFLOAT8_B-output_dtype=DataType.BFLOAT16-groups=1-kernel=(3, 3)-stride=(1, 1)-padding=(1, 1)-dilation=(1, 1)-shard_layout=TensorMemoryLayout.BLOCK_SHARDED-act_block_h_override=128-act_block_w_div=1-deallocate_activation=True-math_fidelity=MathFidelity.HiFi2-fp32_accum=True-packer_l1_acc=False-act_db=True-w_db=True]"
+  ],
+  "error": "Statically allocated circular buffers in program 152 clash with L1 buffers on core range [0-0 - 10-9]. L1 buffer all"
+ },
+ "c0928": {
+  "call": {
+   "id": "c0928",
+   "n": 1,
+   "h": 128,
+   "w": 128,
+   "cin": 768,
+   "cout": 768,
+   "kh": 3,
+   "kw": 3,
+   "sh": 1,
+   "sw": 1,
+   "pad": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": true,
+   "in_dtype": "bf16",
+   "w_dtype": "bf8",
+   "out_dtype": "bf16",
+   "in_layout": "rm",
+   "out_layout": "rm",
+   "placement": "BLOCK_SHARDED",
+   "activation": "none",
+   "fidelity": "HiFi2",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv2d_sdxl_refiner[device_params={'l1_small_size': 38000}-batch=1-input_channels=768-output_channels=768-input_height=128-input_width=128-weights_dtype=DataType.BFLOAT8_B-output_dtype=DataType.BFLOAT16-groups=1-kernel=(3, 3)-stride=(1, 1)-padding=(1, 1)-dilation=(1, 1)-shard_layout=TensorMemoryLayout.BLOCK_SHARDED-act_block_h_override=128-act_block_w_div=1-deallocate_activation=False-math_fidelity=MathFidelity.HiFi2-fp32_accum=False-packer_l1_acc=False-act_db=True-w_db=True]"
+  ],
+  "error": "Statically allocated circular buffers in program 58 clash with L1 buffers on core range [0-0 - 10-8]. L1 buffer allo"
+ },
+ "c0940": {
+  "call": {
+   "id": "c0940",
+   "n": 1,
+   "h": 128,
+   "w": 128,
+   "cin": 512,
+   "cout": 512,
+   "kh": 3,
+   "kw": 3,
+   "sh": 1,
+   "sw": 1,
+   "pad": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": true,
+   "in_dtype": "bf16",
+   "w_dtype": "bf8",
+   "out_dtype": "bf16",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "BLOCK_SHARDED",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv2d_vae_sdxl[device_params={'l1_small_size': 27648}-batch=1-input_channels=512-output_channels=512-input_height=128-input_width=128-weights_dtype=DataType.BFLOAT8_B-output_dtype=DataType.BFLOAT16-groups=1-kernel=(3, 3)-stride=(1, 1)-padding=(1, 1)-dilation=(1, 1)-shard_layout=TensorMemoryLayout.BLOCK_SHARDED-deallocate_activation=False-slice_type=None-num_slices=1-act_block_h_override=512-throttle=0-auto_slice=True]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv2d_vae_sdxl[device_params={'l1_small_size': 27648}-batch=1-input_channels=512-output_channels=512-input_height=128-input_width=128-weights_dtype=DataType.BFLOAT8_B-output_dtype=DataType.BFLOAT16-groups=1-kernel=(3, 3)-stride=(1, 1)-padding=(1, 1)-dilation=(1, 1)-shard_layout=TensorMemoryLayout.BLOCK_SHARDED-deallocate_activation=False-slice_type=None-num_slices=1-act_block_h_override=512-throttle=0-auto_slice=False]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv2d_vae_sdxl[device_params={'l1_small_size': 27648}-batch=1-input_channels=512-output_channels=512-input_height=128-input_width=128-weights_dtype=DataType.BFLOAT8_B-output_dtype=DataType.BFLOAT16-groups=1-kernel=(3, 3)-stride=(1, 1)-padding=(1, 1)-dilation=(1, 1)-shard_layout=TensorMemoryLayout.BLOCK_SHARDED-deallocate_activation=False-slice_type=SliceTypeEnum.DRAMSliceWidth-num_slices=2-act_block_h_override=256-throttle=0-auto_slice=True]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv2d_vae_sdxl[device_params={'l1_small_size': 27648}-batch=1-input_channels=512-output_channels=512-input_height=128-input_width=128-weights_dtype=DataType.BFLOAT8_B-output_dtype=DataType.BFLOAT16-groups=1-kernel=(3, 3)-stride=(1, 1)-padding=(1, 1)-dilation=(1, 1)-shard_layout=TensorMemoryLayout.BLOCK_SHARDED-deallocate_activation=False-slice_type=SliceTypeEnum.DRAMSliceWidth-num_slices=2-act_block_h_override=256-throttle=0-auto_slice=False]"
+  ],
+  "error": "Statically allocated circular buffers in program 82 clash with L1 buffers on core range [0-0 - 10-8]. L1 buffer allo"
+ },
+ "c0951": {
+  "call": {
+   "id": "c0951",
+   "n": 1,
+   "h": 512,
+   "w": 512,
+   "cin": 256,
+   "cout": 256,
+   "kh": 3,
+   "kw": 3,
+   "sh": 2,
+   "sw": 2,
+   "pad": [
+    0,
+    1,
+    0,
+    1
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": true,
+   "in_dtype": "bf16",
+   "w_dtype": "bf8",
+   "out_dtype": "bf16",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "BLOCK_SHARDED",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv2d_vae_sdxl[device_params={'l1_small_size': 27648}-batch=1-input_channels=256-output_channels=256-input_height=512-input_width=512-weights_dtype=DataType.BFLOAT8_B-output_dtype=DataType.BFLOAT16-groups=1-kernel=(3, 3)-stride=(2, 2)-padding=(0, 1, 0, 1)-dilation=(1, 1)-shard_layout=TensorMemoryLayout.BLOCK_SHARDED-deallocate_activation=False-slice_type=SliceTypeEnum.DRAMSliceWidth-num_slices=4-act_block_h_override=1024-throttle=0-auto_slice=True]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv2d_vae_sdxl[device_params={'l1_small_size': 27648}-batch=1-input_channels=256-output_channels=256-input_height=512-input_width=512-weights_dtype=DataType.BFLOAT8_B-output_dtype=DataType.BFLOAT16-groups=1-kernel=(3, 3)-stride=(2, 2)-padding=(0, 1, 0, 1)-dilation=(1, 1)-shard_layout=TensorMemoryLayout.BLOCK_SHARDED-deallocate_activation=False-slice_type=SliceTypeEnum.DRAMSliceWidth-num_slices=4-act_block_h_override=1024-throttle=0-auto_slice=False]"
+  ],
+  "error": "Statically allocated circular buffers on core range [0-0 - 10-9] grow to 1601920 B which is beyond max L1 size of 15"
+ },
+ "c0955": {
+  "call": {
+   "id": "c0955",
+   "n": 1,
+   "h": 256,
+   "w": 256,
+   "cin": 256,
+   "cout": 256,
+   "kh": 3,
+   "kw": 3,
+   "sh": 1,
+   "sw": 1,
+   "pad": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": true,
+   "in_dtype": "bf16",
+   "w_dtype": "bf8",
+   "out_dtype": "bf16",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "BLOCK_SHARDED",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv2d_vae_sdxl[device_params={'l1_small_size': 27648}-batch=1-input_channels=256-output_channels=256-input_height=256-input_width=256-weights_dtype=DataType.BFLOAT8_B-output_dtype=DataType.BFLOAT16-groups=1-kernel=(3, 3)-stride=(1, 1)-padding=(1, 1)-dilation=(1, 1)-shard_layout=TensorMemoryLayout.BLOCK_SHARDED-deallocate_activation=False-slice_type=SliceTypeEnum.DRAMSliceWidth-num_slices=4-act_block_h_override=512-throttle=0-auto_slice=True]",
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv2d_vae_sdxl[device_params={'l1_small_size': 27648}-batch=1-input_channels=256-output_channels=256-input_height=256-input_width=256-weights_dtype=DataType.BFLOAT8_B-output_dtype=DataType.BFLOAT16-groups=1-kernel=(3, 3)-stride=(1, 1)-padding=(1, 1)-dilation=(1, 1)-shard_layout=TensorMemoryLayout.BLOCK_SHARDED-deallocate_activation=False-slice_type=SliceTypeEnum.DRAMSliceWidth-num_slices=4-act_block_h_override=512-throttle=0-auto_slice=False]"
+  ],
+  "error": "Statically allocated circular buffers in program 112 clash with L1 buffers on core range [0-0 - 10-9]. L1 buffer all"
+ },
+ "c1082": {
+  "call": {
+   "id": "c1082",
+   "n": 1,
+   "h": 32,
+   "w": 64,
+   "cin": 512,
+   "cout": 512,
+   "kh": 3,
+   "kw": 3,
+   "sh": 1,
+   "sw": 1,
+   "pad": [
+    8,
+    8,
+    8,
+    8
+   ],
+   "dh": 8,
+   "dw": 8,
+   "groups": 1,
+   "bias": true,
+   "in_dtype": "bf8",
+   "w_dtype": "bf8",
+   "out_dtype": "bf8",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "BLOCK_SHARDED",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py::test_conv2d_panoptic_110_cores[device_params={'l1_small_size': 4096}-batch_size=1-input_channels=512-output_channels=512-input_height=32-input_width=64-input_dtype=DataType.BFLOAT8_B-weights_dtype=DataType.BFLOAT8_B-output_dtype=DataType.BFLOAT8_B-kernel=(3, 3)-stride=(1, 1)-padding=(8, 8)-dilation=(8, 8)-groups=1-has_bias=True-frequency_in_model=1-shard_layout=TensorMemoryLayout.BLOCK_SHARDED-act_block_h_override=224-enable_weights_double_buffer=True-deallocate_activation=True]"
+  ],
+  "error": "Statically allocated circular buffers on core range [0-0 - 7-7] grow to 1889216 B which is beyond max L1 size of 157"
+ },
+ "c2737": {
+  "call": {
+   "id": "c2737",
+   "n": 1,
+   "h": 16,
+   "w": 16,
+   "cin": 1280,
+   "cout": 1280,
+   "kh": 3,
+   "kw": 3,
+   "sh": 2,
+   "sw": 2,
+   "pad": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": false,
+   "in_dtype": "bf16",
+   "w_dtype": "bf16",
+   "out_dtype": "bf16",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "dram",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d_sweeps.py::test_tt_forge_sweep[device_params={'l1_small_size': 16384}-input_spec=[1, 1280, 1280, 16, 16, 3, 3, 2, 2, 1, 1, 1, 1, 1, False, [Layout.TILE, 'dram', DataType.BFLOAT16], [Layout.ROW_MAJOR, 'system_memory', DataType.BFLOAT16], [Layout.TILE, 'dram', DataType.BFLOAT16]]]"
+  ],
+  "error": "Statically allocated circular buffers on core range [0-0 - 10-6] grow to 1695104 B which is beyond max L1 size of 15"
+ },
+ "c2742": {
+  "call": {
+   "id": "c2742",
+   "n": 1,
+   "h": 8,
+   "w": 8,
+   "cin": 1280,
+   "cout": 1280,
+   "kh": 1,
+   "kw": 1,
+   "sh": 1,
+   "sw": 1,
+   "pad": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": false,
+   "in_dtype": "bf16",
+   "w_dtype": "bf16",
+   "out_dtype": "bf16",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "dram",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d_sweeps.py::test_tt_forge_sweep[device_params={'l1_small_size': 16384}-input_spec=[1, 1280, 1280, 8, 8, 1, 1, 1, 1, 0, 0, 1, 1, 1, False, [Layout.TILE, 'dram', DataType.BFLOAT16], [Layout.ROW_MAJOR, 'system_memory', DataType.BFLOAT16], [Layout.TILE, 'dram', DataType.BFLOAT16]]]"
+  ],
+  "error": "Statically allocated circular buffers on core range [0-0 - 1-0] grow to 1587072 B which is beyond max L1 size of 157"
+ },
+ "c2807": {
+  "call": {
+   "id": "c2807",
+   "n": 1,
+   "h": 16,
+   "w": 16,
+   "cin": 1920,
+   "cout": 1280,
+   "kh": 3,
+   "kw": 3,
+   "sh": 1,
+   "sw": 1,
+   "pad": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": false,
+   "in_dtype": "bf16",
+   "w_dtype": "bf16",
+   "out_dtype": "bf16",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "dram",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d_sweeps.py::test_tt_forge_sweep[device_params={'l1_small_size': 16384}-input_spec=[1, 1280, 1920, 16, 16, 3, 3, 1, 1, 1, 1, 1, 1, 1, False, [Layout.TILE, 'dram', DataType.BFLOAT16], [Layout.ROW_MAJOR, 'system_memory', DataType.BFLOAT16], [Layout.TILE, 'dram', DataType.BFLOAT16]]]"
+  ],
+  "error": "Statically allocated circular buffers on core range [0-0 - 10-6] grow to 1591680 B which is beyond max L1 size of 15"
+ },
+ "c2822": {
+  "call": {
+   "id": "c2822",
+   "n": 1,
+   "h": 7,
+   "w": 7,
+   "cin": 2048,
+   "cout": 512,
+   "kh": 1,
+   "kw": 1,
+   "sh": 1,
+   "sw": 1,
+   "pad": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": false,
+   "in_dtype": "bf16",
+   "w_dtype": "bf16",
+   "out_dtype": "bf16",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "dram",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d_sweeps.py::test_tt_forge_sweep[device_params={'l1_small_size': 16384}-input_spec=[1, 512, 2048, 7, 7, 1, 1, 1, 1, 0, 0, 1, 1, 1, False, [Layout.TILE, 'dram', DataType.BFLOAT16], [Layout.ROW_MAJOR, 'system_memory', DataType.BFLOAT16], [Layout.TILE, 'dram', DataType.BFLOAT16]]]"
+  ],
+  "error": "Statically allocated circular buffers on core range [0-0 - 1-0] grow to 1621888 B which is beyond max L1 size of 157"
+ },
+ "c2832": {
+  "call": {
+   "id": "c2832",
+   "n": 1,
+   "h": 16,
+   "w": 16,
+   "cin": 2560,
+   "cout": 1280,
+   "kh": 3,
+   "kw": 3,
+   "sh": 1,
+   "sw": 1,
+   "pad": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": false,
+   "in_dtype": "bf16",
+   "w_dtype": "bf16",
+   "out_dtype": "bf16",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "dram",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d_sweeps.py::test_tt_forge_sweep[device_params={'l1_small_size': 16384}-input_spec=[1, 1280, 2560, 16, 16, 3, 3, 1, 1, 1, 1, 1, 1, 1, False, [Layout.TILE, 'dram', DataType.BFLOAT16], [Layout.ROW_MAJOR, 'system_memory', DataType.BFLOAT16], [Layout.TILE, 'dram', DataType.BFLOAT16]]]"
+  ],
+  "error": "Statically allocated circular buffers on core range [0-0 - 10-6] grow to 1699200 B which is beyond max L1 size of 15"
+ },
+ "c2834": {
+  "call": {
+   "id": "c2834",
+   "n": 1,
+   "h": 8,
+   "w": 8,
+   "cin": 2560,
+   "cout": 1280,
+   "kh": 3,
+   "kw": 3,
+   "sh": 1,
+   "sw": 1,
+   "pad": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": false,
+   "in_dtype": "bf16",
+   "w_dtype": "bf16",
+   "out_dtype": "bf16",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "dram",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d_sweeps.py::test_tt_forge_sweep[device_params={'l1_small_size': 16384}-input_spec=[1, 1280, 2560, 8, 8, 3, 3, 1, 1, 1, 1, 1, 1, 1, False, [Layout.TILE, 'dram', DataType.BFLOAT16], [Layout.ROW_MAJOR, 'system_memory', DataType.BFLOAT16], [Layout.TILE, 'dram', DataType.BFLOAT16]]]"
+  ],
+  "error": "Statically allocated circular buffers on core range [0-0 - 10-6] grow to 1848704 B which is beyond max L1 size of 15"
+ },
+ "c3074": {
+  "call": {
+   "id": "c3074",
+   "n": 1,
+   "h": 14,
+   "w": 14,
+   "cin": 512,
+   "cout": 512,
+   "kh": 3,
+   "kw": 3,
+   "sh": 2,
+   "sw": 2,
+   "pad": [
+    2,
+    2,
+    2,
+    2
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": false,
+   "in_dtype": "fp32",
+   "w_dtype": "fp32",
+   "out_dtype": "fp32",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "dram",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d_sweeps.py::test_tt_forge_sweep[device_params={'l1_small_size': 16384}-input_spec=[1, 512, 512, 14, 14, 3, 3, 2, 2, 2, 2, 1, 1, 1, False, [Layout.TILE, 'dram', DataType.FLOAT32], [Layout.ROW_MAJOR, 'system_memory', DataType.FLOAT32], [Layout.TILE, 'dram', DataType.FLOAT32]]]"
+  ],
+  "error": "Statically allocated circular buffers on core range [0-0 - 10-1] grow to 1574272 B which is beyond max L1 size of 15"
+ },
+ "c3079": {
+  "call": {
+   "id": "c3079",
+   "n": 1,
+   "h": 12,
+   "w": 12,
+   "cin": 384,
+   "cout": 384,
+   "kh": 3,
+   "kw": 3,
+   "sh": 2,
+   "sw": 2,
+   "pad": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": false,
+   "in_dtype": "fp32",
+   "w_dtype": "fp32",
+   "out_dtype": "fp32",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "dram",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d_sweeps.py::test_tt_forge_sweep[device_params={'l1_small_size': 16384}-input_spec=[1, 384, 384, 12, 12, 3, 3, 2, 2, 1, 1, 1, 1, 1, False, [Layout.TILE, 'dram', DataType.FLOAT32], [Layout.ROW_MAJOR, 'system_memory', DataType.FLOAT32], [Layout.TILE, 'dram', DataType.FLOAT32]]]"
+  ],
+  "error": "Statically allocated circular buffers on core range [0-0 - 1-0] grow to 1736576 B which is beyond max L1 size of 157"
+ },
+ "c3081": {
+  "call": {
+   "id": "c3081",
+   "n": 1,
+   "h": 14,
+   "w": 14,
+   "cin": 576,
+   "cout": 576,
+   "kh": 3,
+   "kw": 3,
+   "sh": 2,
+   "sw": 2,
+   "pad": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "dh": 1,
+   "dw": 1,
+   "groups": 1,
+   "bias": false,
+   "in_dtype": "fp32",
+   "w_dtype": "fp32",
+   "out_dtype": "fp32",
+   "in_layout": "tile",
+   "out_layout": "tile",
+   "placement": "dram",
+   "activation": "none",
+   "fidelity": "LoFi",
+   "fp32_acc": false,
+   "padding_mode": "zeros"
+  },
+  "tests": [
+   "tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d_sweeps.py::test_tt_forge_sweep[device_params={'l1_small_size': 16384}-input_spec=[1, 576, 576, 14, 14, 3, 3, 2, 2, 1, 1, 1, 1, 1, False, [Layout.TILE, 'dram', DataType.FLOAT32], [Layout.ROW_MAJOR, 'system_memory', DataType.FLOAT32], [Layout.TILE, 'dram', DataType.FLOAT32]]]"
+  ],
+  "error": "Statically allocated circular buffers on core range [0-0 - 10-2] grow to 1635200 B which is beyond max L1 size of 15"
+ }
+}

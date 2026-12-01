@@ -623,3 +623,7 @@ def gen_conv2d(
     desc = create_program_descriptor(g, input_tensor, weight_tensor, bias, output_tensor, cfg, fuse_relu, padding_mode)
     io = [input_tensor, weight_tensor] + ([bias] if bias is not None else []) + [output_tensor]
     return ttnn.generic_op(io, desc)
+
+
+# The op's own call form (golden suite, unit tests); the native ttnn.conv2d form replaces gen_conv2d.
+gen_conv2d_impl = gen_conv2d

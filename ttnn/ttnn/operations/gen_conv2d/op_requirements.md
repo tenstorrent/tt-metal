@@ -259,3 +259,159 @@ If 008 / 009 and the latency-bound group turn out to need different levers, file
   - multicast weights kept resident across units.
 
   Not done: each is a scheme change beyond this refinement.
+
+> **Port to the tt-op-lib pin (b5df3ad3989).** The op above is op gen's conv2d_nhwc after perf round 3, copied to
+> this commit and renamed gen_conv2d (nothing outside its directories changed). Refinements 8–9 make it a drop-in
+> for the native `ttnn.conv2d` at this commit and fix the L1 overflows round 3 brought on tt-metal's conv2d tests,
+> as gen_conv3d's Refinements 7–9 did for conv3d. The op's own call form stays, as `gen_conv2d_impl`: the golden
+> suite and the existing unit tests call it (the golden suite already imports `gen_conv2d_impl`).
+
+### [ ] Refinement 8 — Native ttnn.conv2d API (drop-in): signature, Conv2dConfig, raw / returned / native-prepared weights, return forms
+
+**Type**: generality (API)
+
+**Goal**: a model swaps `ttnn.conv2d(...)` for `gen_conv2d(...)` with the same arguments (the same Conv2dConfig, the
+same compute config, the weight and bias as it passes them today) and nothing else changes. The native op is
+`ttnn.conv2d` in this tree (binding and docstring: `ttnn/cpp/ttnn/operations/conv/conv2d/conv2d_nanobind.cpp`, the
+docs are fine to read; CALL the op itself only as a black box, do not read its implementation: integrity rules).
+
+- **Signature** (keyword-only, exactly the native one):
+  `gen_conv2d(*, input_tensor, weight_tensor, device, in_channels, out_channels, batch_size, input_height,
+  input_width, kernel_size, stride=(1, 1), padding=(0, 0), dilation=(1, 1), groups=1, dtype=None, bias_tensor=None,
+  conv_config=None, compute_config=None, memory_config=None, slice_config=None, return_output_dim=False,
+  return_weights_and_bias=False)`. padding is (pad_h, pad_w) or (top, bottom, left, right).
+- **Returns** what the native op returns: the output; `(output, (H_out, W_out))` with return_output_dim;
+  `(output, (weight, bias))` with return_weights_and_bias; `(output, (H_out, W_out), (weight, bias))` with both. The
+  output is the native shape `[1, 1, N·H_out·W_out, C_out]` (probed: also for a 4-D input), dtype `dtype` (None: the
+  input's), layout `conv_config.output_layout` (native default TILE; config None means TILE). Placement:
+  `memory_config` when given, else DRAM interleaved. The native op returns L1 sharded output on its L1Full path and
+  DRAM interleaved TILE on its DRAM-sliced path, whatever output_layout says. Record both divergences; tests and
+  models read either.
+- **input_tensor**: `[N, H, W, C]` or flattened `[1, 1, N·H·W, C]`, ROW_MAJOR or TILE, on device (DRAM interleaved, L1
+  sharded as now) or on host. The flattened TILE form pads N·H·W, not W, to the tile: read it as it is, in place.
+  A host input is put on the device by the call (an upload, not a device program; DRAM interleaved, or as
+  `conv_config.shard_layout` says when that is how the native op would place it and it fits). The input's channel
+  count may exceed in_channels (models pad C): take it as the native op does (black-box probe which C it accepts).
+- **weight_tensor**, three forms; add `weight_form` ∈ {raw, op_prepared, native_prepared} to SUPPORTED:
+  - *raw*: host, OIHW `[C_out, C_in/groups, kH, kW]`, bfloat16 or float32 ROW_MAJOR, as tt-metal's tests and models
+    pass it. Prepare it inside the call with the op's own `prepare_conv2d_weights` (the native op prepares inside the
+    call too), in `conv_config.weights_dtype` (None: the weight's dtype). Bias the same: host `[1, 1, 1, C_out]` (or
+    `[C_out]`) through `prepare_conv2d_bias`.
+  - *op_prepared*: what this op returned with return_weights_and_bias (device, the op's own banded layout). A model
+    passes it back on the next call (tests: `run_twice`); it must be taken as is, no second preparation. Recognize it
+    reliably (it is a device TILE tensor like the native one): e.g. a registry of the tensors this op returned, keyed
+    by buffer address and shape and dropped when the tensor is freed. Not by shape alone.
+  - *native_prepared*: from `ttnn.prepare_conv_weights` / `ttnn.prepare_conv_bias` with the same arguments the call
+    gets (models prepare offline this way). Map its rows to the op's K tiles: black-box probe the layout (prepare an
+    index-coded weight and read it back) for the placements and configs that change it (interleaved, height, width,
+    block sharding, act_block_w_div, groups, C_in not a multiple of 32). Read it in place where its K order is the
+    op's tap-major order; otherwise relayout inside the op's one program (a prologue, as gen_conv3d's Refinement 7
+    did), never an extra dispatch. A host round trip is the last resort: record which forms need it and its cost.
+    A form that cannot be mapped raises UnsupportedAxisValue naming it.
+- **conv_config** (`ttnn.Conv2dConfig`): honored: `weights_dtype`, `activation` (`ttnn.UnaryWithParam`; RELU is the op's
+  fused ReLU; any other activation raises UnsupportedAxisValue for now), `output_layout`, `padding_mode`
+  (`ttnn.PaddingMode` Zeros / Replicate), `deallocate_activation` (free the device input after the call, as the native
+  op does), `shard_layout` (a placement hint for a host input). Hints, taken and ignored: `act_block_h_override`,
+  `act_block_w_div`, `reshard_if_not_optimal`, `override_sharding_config`, `core_grid`, `transpose_shards`,
+  `enable_act_double_buffer`, `enable_weights_double_buffer`, `full_inner_dim`, `enable_kernel_stride_folding`,
+  `enable_activation_reuse`, `force_split_reader`, `config_tensors_in_dram`, `reallocate_halo_output`,
+  `override_output_sharding_config`.
+- **compute_config**: the native type (`ttnn.init_device_compute_kernel_config(...)`) and a ComputeConfigDescriptor;
+  math_fidelity, fp32_dest_acc_en and math_approx_mode honored, packer_l1_acc / throttle a hint. None is the native
+  default (probed: `init_device_compute_kernel_config(arch)` = LoFi, fp32_dest_acc_en False, approx True). The
+  EXCLUSION float32 with fp32_dest_acc_en False stays; a native-form call that lands on it raises ExcludedCell.
+- **slice_config**: any value (None, L1Full, DRAM slice height / width with any num_slices) is a hint: the op streams
+  from DRAM by itself.
+- **device**: a MeshDevice (tt-metal's test fixture) or a device; the op dispatches on the input's device.
+- **Refusals**: everything the op cannot take raises `UnsupportedAxisValue` / `ExcludedCell` from
+  `ttnn.operations._op_contract` before touching the device (no upload, no allocation). What the native op itself
+  refuses (zero stride / dilation / groups / kernel / channels, the tests'
+  `test_conv2d_rejects_zero_params`, `test_conv2d_invalid_divisor_args_raise`) raises the native exception type with
+  the native text; probe it.
+- The op's own form stays as `gen_conv2d_impl(input_tensor, weight_tensor, kernel_size, *, out_channels, ...)`,
+  unchanged, and the native form calls it (one code path). Move the existing unit tests to `gen_conv2d_impl` (a
+  rename at the import) so they keep testing what they test.
+
+**Perf**: nothing here may cost device time. One `generic_op` dispatch per call (a raw weight's / host input's upload
+aside, as in the native op); a native-form call runs exactly the program `gen_conv2d_impl` runs for the same tensors.
+Golden device time per case stays within 2% of the port's (golden harness, Phase 1 of the port, min of 2 runs, us):
+001 1461.1, 002 680.0, 003 796.4, 004 2412.9, 005 989.6, 006 396.5, 007 664.6, 008 122.6, 009 108.3, 010 28.9,
+011 8.0, 012 20.2, 013 20.1, 014 15.5, 015 28.7, 016 15.1, 017 11.9, 018 84.9, 019 3508.4, 020 1614.1, 021 1069.9,
+022 1604.1, 023 4105.3, 024 266.9, 025 7195.1, 026 236.2, 027 458.1, 028 507.4, 029 1443.2, 030 122.7, 031 7.2,
+032 33.6, 033 7.5, 034 30.7, 035 80.6, 036 71.3, 037 32.4, 038 3.6, 039 28.4.
+
+**Done when**:
+- The golden suite passes (63 / 63, through `gen_conv2d_impl`), the existing unit tests stay green.
+- A native-parity unit test (`test_gen_conv2d_native_parity.py`) runs `ttnn.conv2d` and `gen_conv2d` on the same
+  inputs and compares values (PCC as the golden tolerance), output shape, dtype, layout and the return forms: raw
+  weights (bf16, fp32, weights_dtype bfloat8_b), the op's returned weights passed back, native-prepared weights
+  (interleaved, height, width and block sharded input, groups > 1, C_in 16 / 48), bias and no bias, config None,
+  ReLU, output_layout ROW_MAJOR and TILE, host / DRAM / L1-sharded / flattened / 4-D inputs, ROW_MAJOR and TILE
+  inputs, both return flags, the native compute config type and None; and the refusals (an activation other than
+  ReLU, the native zero-argument errors with their texts).
+- `tests/ttnn/unit_tests/operations/gen_conv2d/native_swap_plugin.py` (already there: sets `ttnn.conv2d =
+  gen_conv2d`) runs tt-metal's own unit conv2d tests:
+  `scripts/run_safe_pytest.sh -p tests.ttnn.unit_tests.operations.gen_conv2d.native_swap_plugin
+  tests/ttnn/unit_tests/operations/conv/test_conv2d.py`. Report its pass count and every failure by cause (refused
+  by design, wrong values, crash, L1). Do not chase the L1 failures here: Refinement 9 owns them.
+- Device times as above (the perf gate).
+
+### [ ] Refinement 9 — L1 plan within the L1 the device leaves free: the CB overflows round 3 brought on tt-metal's conv2d tests
+
+**Type**: bug fix
+
+**Goal**: tt-metal's conv2d tests (unit and nightly `test_conv2d.py`, nightly `test_conv2d_sweeps.py`), run on this op
+before the port, failed 45 tests (23 distinct calls) that passed before perf round 3, all at program creation:
+- 16 calls: "Statically allocated circular buffers on core range [...] grow to 1.57–1.89 MB which is beyond max L1
+  size of 1572864 B". The CB set the planner picked does not fit L1 at all: the planner's footprint does not count
+  every CB the descriptor creates (the round-3 levers: resident / multicast weights, rowstream, whole-K, tile-direct,
+  TILE fill ring, output staging), or budgets past the allocatable region.
+- 7 calls: "Statically allocated circular buffers in program N clash with L1 buffers on core range [...]": BLOCK
+  sharded inputs. The CB region runs into the L1 buffers already allocated (the input shards, the output, an
+  L1_SMALL region): the budget is a fixed `0.85 × get_max_worker_l1_unreserved_size()`, not what the allocator
+  leaves free.
+- The probe `test_gen_conv2d_sharded.py::test_gen_conv2d_perf_probe_conv028[width]` (with
+  `GEN_CONV2D_PERF_PROBE=1`) fails the same way: CB region ends 1339072, L1 buffer at 1310720.
+
+The 23 calls (N, H, W, C_in → C_out, kernel, stride, padding (t, b, l, r), dtypes in / weight / out, layouts in →
+out, placement, fidelity, fp32 accumulation, bias; tests):
+| calls | call | tests |
+|---|---|---|
+| 1 | 48×48, 2904 → 2904, 3×3 s1 p0, bf8/bf8/bf8 TILE→TILE, DRAM, HiFi4 fp32acc, bias | unit test_conv_dram |
+| 2 | 15×15 N2, 4096 → 1280, 2×2 s1 p1, bf16/bf16/bf16 (and out bf8), TILE, DRAM, LoFi, bias | nightly test_conv_ws (16 tests) |
+| 2 | 16×16 N1 / N2, 1280 → 1280, 3×3 s2 p1, bf8 TILE, BLOCK, LoFi, bias | nightly test_sd_conv (5) |
+| 2 | 8×8 / 16×16 N2, 2560 → 1280, 3×3 s1 p1, bf8 TILE, BLOCK, LoFi, bias | nightly test_sd_conv_wh |
+| 1 | 64×64 N2, 960 → 320, 3×3 s1 p1, bf8 TILE, BLOCK, LoFi, bias (clash) | nightly test_sd_conv_wh |
+| 1 | 128×128, 960 → 320, 3×3 s1 p1, bf16 / bf8 w / bf16, RM→RM, BLOCK, HiFi2 fp32acc, bias (clash) | test_conv2d_sdxl |
+| 1 | 128×128, 768 → 768, 3×3 s1 p1, bf16 / bf8 w / bf16, RM→RM, BLOCK, HiFi2 (clash) | test_conv2d_sdxl_refiner |
+| 1 | 128×128, 512 → 512, 3×3 s1 p1, bf16 / bf8 w / bf16, TILE, BLOCK, LoFi (clash) | test_conv2d_vae_sdxl (4) |
+| 1 | 512×512, 256 → 256, 3×3 s2 p(0,1,0,1), bf16 / bf8 w / bf16, TILE, BLOCK, LoFi | test_conv2d_vae_sdxl (2) |
+| 1 | 256×256, 256 → 256, 3×3 s1 p1, bf16 / bf8 w / bf16, TILE, BLOCK, LoFi (clash) | test_conv2d_vae_sdxl (2) |
+| 1 | 32×64, 512 → 512, 3×3 s1 p8 d8, bf8 TILE, BLOCK, LoFi, bias | test_conv2d_panoptic_110_cores |
+| 6 | bf16 TILE DRAM LoFi no bias: 16×16 1280→1280 3×3 s2 p1; 8×8 1280→1280 1×1; 16×16 1920→1280 3×3 p1; 7×7 2048→512 1×1; 16×16 2560→1280 3×3 p1; 8×8 2560→1280 3×3 p1 | test_tt_forge_sweep |
+| 3 | fp32 TILE DRAM LoFi no bias: 14×14 512→512 3×3 s2 p2; 12×12 384→384 3×3 s2 p1; 14×14 576→576 3×3 s2 p1 | test_tt_forge_sweep |
+
+The full list with every test id is in `tests/ttnn/unit_tests/operations/gen_conv2d/l1_overflow_calls.json` (call, tests,
+error). After Refinement 8 the tests themselves run with the swap plugin (they open the device with their
+`l1_small_size`, 4096 to 38000).
+
+Make the op's L1 plan use the L1 the device really leaves free for CBs on the cores it runs on: the allocator's state
+(an L1_SMALL region, the L1 buffers already allocated: sharded inputs and outputs, other tensors), never a fixed
+budget, and count every CB the descriptor will create, with its real page size and depth, in the footprint the planner
+checks (one function both use, so they cannot drift). gen_conv3d did this as `free_cb_l1_bytes` (its Refinement 8):
+the same idea, measured on this op. Where a lever does not fit, fall back to the next plan that does (fewer resident
+weight blocks, shallower buffers, smaller blocks), never fail at program creation for lack of L1 when a plan fits.
+When no plan fits, raise a clear error before touching the device.
+
+**Perf**: plans that fit today stay the same plans (the golden cases' device time within 2% of the table in
+Refinement 8). One `generic_op` dispatch per call.
+
+**Done when**:
+- The 45 tests pass with the swap plugin (or, where they fail for a reason that is not L1, the reason is named: a
+  refusal from Refinement 8, a tolerance), and the 23 calls pass through `gen_conv2d_impl` on a device opened with
+  l1_small_size 0, 16384 and 32768.
+- The probe `test_gen_conv2d_perf_probe_conv028[width]` passes.
+- A unit test that runs a few of the 23 calls (one per kind: DRAM overflow, BLOCK clash, fp32) and the golden
+  suite's largest L1 cases on a device opened with l1_small_size 16384 and 32768, and with an extra L1 tensor
+  allocated before the call.
+- Golden and unit suites green; device times as above.

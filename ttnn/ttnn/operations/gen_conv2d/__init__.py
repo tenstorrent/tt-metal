@@ -7,6 +7,7 @@ from .gen_conv2d import (
     PROPERTIES,
     SUPPORTED,
     gen_conv2d,
+    gen_conv2d_impl,
     conv_geometry,
     default_compute_kernel_config,
     prepare_conv2d_bias,
@@ -16,6 +17,7 @@ from .gen_conv2d import (
 
 __all__ = [
     "gen_conv2d",
+    "gen_conv2d_impl",
     "prepare_conv2d_weights",
     "prepare_conv2d_bias",
     "default_compute_kernel_config",
