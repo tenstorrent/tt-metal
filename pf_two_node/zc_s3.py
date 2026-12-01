@@ -286,6 +286,8 @@ class S3Capture:
             cap._inner = 0.0
             n, s0, rows = cap.armed
             cap.cur_layer = i
+            if _os_env("P_ZC_LAYER_DUMP") and hasattr(h, "streams") and s0 <= n - 1 < s0 + rows and _defer():  # (pfrate 12-01 accuracy: every layer's INPUT streams at n-1, for the per-layer P-vs-D compare)
+                cap.pending.append(("lay", i, slice_copy(h.streams, [n - 1], s0, cap.sp, cap.tp, rows), n, s0, rows))
             if i in TAP_LAYERS and hasattr(h, "streams"):
                 pos = [p for p in range(n - TAP_ROWS, n) if s0 <= p < s0 + rows]  # (pfrate 11-30: the window positions inside THIS chunk; the rest come from an earlier chunk / the slot's previous request, merge_taps)
                 if pos and _defer() and not full(h):  # (a device copy now, the host read after the chunk: the forward never waits for the host)
@@ -393,6 +395,9 @@ class S3Capture:
                 elif e[0] == "head":
                     _, cs, cp, n, s0, rows = e
                     self.res["headin"] = (_read(cs, [n - 1], s0, self.sp, self.tp, rows)[0].reshape(HC, HIDDEN), _read(cp, [n - 1], s0, self.sp, self.tp, rows)[0][:HC])
+                elif e[0] == "lay":
+                    _, L, c, n, s0, rows = e
+                    self.res.setdefault("layers", {})[L] = _read(c, [n - 1], s0, self.sp, self.tp, rows)[0].reshape(HC, HIDDEN)
                 elif e[0] == "prev":
                     _, L, c, n, s0, rows = e
                     self.res.setdefault("prevcs", {})[L] = _read(c, [n - 1], s0, self.sp, self.tp, rows)[0][:1024]

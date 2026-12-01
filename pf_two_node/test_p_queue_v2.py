@@ -828,6 +828,11 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                                 _t_s3 = time.perf_counter()
                                 res_ = s3cap.take()
                                 tl[rid]["s3_prof"] = res_.pop("prof", None)  # (P_ZC_S3_PROF: host ms of the armed hooks, REQ_END "s3_prof")
+                                lay_ = res_.pop("layers", None)
+                                if lay_ and os.environ.get("P_ZC_LAYER_DUMP"):  # (pfrate 12-01: per-layer input streams at n-1 + the head input, fp32 [4, H] each)
+                                    os.makedirs(os.environ["P_ZC_LAYER_DUMP"], exist_ok=True)
+                                    hx_ = res_.get("headin")
+                                    np.savez(os.path.join(os.environ["P_ZC_LAYER_DUMP"], f"layers_{rid}.npz"), **{f"L{k}": v.float().numpy() for k, v in lay_.items()}, **({"head_x": hx_[0].float().numpy(), "head_pres": hx_[1].float().numpy()} if hx_ else {}))
                                 from pf_two_node.zc_s3 import merge_taps
 
                                 prev_ = s3_tapbuf.get(slot) if dec.kind in ("cont", "resume", "ckpt") else None  # (the slot's previous window: same conversation up to base)

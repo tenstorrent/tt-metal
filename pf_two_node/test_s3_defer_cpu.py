@@ -177,3 +177,21 @@ def test_hook_python_overhead_bench(monkeypatch, capsys):
     with capsys.disabled():
         print(f"\nS3 hooks Python overhead (fake ttnn, 40 layers, 32 chips): armed {arm * 1e3:.2f} ms - unarmed {base * 1e3:.2f} ms = {(arm - base) * 1e3:.2f} ms")
     assert arm - base < 0.036  # (well below the 36 ms measured on .45 -> the cost is in the real ttnn calls, not the Python of the hooks)
+
+
+def test_layer_dump_rows(monkeypatch):
+    """P_ZC_LAYER_DUMP: every layer's input streams at n-1 (the per-layer P-vs-D compare) = own_rows of that layer's input."""
+    monkeypatch.setenv("P_ZC_S3_DEFER", "late")
+    monkeypatch.setenv("P_ZC_S3_SLICE", "1")
+    monkeypatch.setenv("P_ZC_LAYER_DUMP", "/nonexistent")
+    torch.manual_seed(1)
+    cap, model, Out, nl = _fake_capture(monkeypatch)
+    n, s0, rows = 4000, 0, 5120
+    cap.arm(n, s0, rows)
+    h = Out()
+    ins = {}
+    for i in range(nl):
+        ins[i] = S.own_rows(h.streams, [n - 1], s0, cap.sp, cap.tp, rows)[0].reshape(S.HC, S.HIDDEN)
+        h = model.layer(i, h, s0, None)
+    r = cap.take()
+    assert set(r["layers"]) == set(range(nl)) and all(torch.equal(r["layers"][i], ins[i]) for i in range(nl))
