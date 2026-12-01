@@ -23,7 +23,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.common.utility_functions import run_for_blackhole
+from tt_py_test_utils_common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import (
     deterministic_input,
     device_mismatch_marker_is_set,

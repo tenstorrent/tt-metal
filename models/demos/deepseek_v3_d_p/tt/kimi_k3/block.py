@@ -320,8 +320,8 @@ class TtKimiK3Block(LightweightModule):
 
         on_layer_complete: ``(global layer index, k)`` once per non-empty chunk k, after its attention (and, on an
             MLA layer, its KV write and pad-zero).
-        empty: per chunk, whether it is empty. A traced forward runs every position (an empty one in a scratch
-            slot) and passes all False.
+        empty: per chunk, whether it is empty. A traced forward runs every position below its active_chunks (an
+            empty one there in a scratch slot) and passes the tail past it as empty.
         zero_pad: on an MLA layer, zero each chunk's KV pad window without acking it (the caller acks later).
         """
         n = len(ctxs)
@@ -383,16 +383,26 @@ class TtKimiK3Block(LightweightModule):
             residual.release(hidden)
             return
 
-        # An empty chunk adds zeros: its rows pass through the residual unchanged. Shaped like a real chunk's
-        # output (same rows, dtype and layout, so the concat is uniform); validate_chunks guarantees one exists.
-        template = next(out for out in outs if out is not None)
-        for k in range(n):
-            if outs[k] is None:
-                outs[k] = ttnn.zeros_like(template)
-        attn_out = outs[0] if n == 1 else ttnn.concat(outs, dim=2)
-        if n > 1:
+        # An empty chunk adds zeros: its rows pass through the residual unchanged. One zero block per layer serves
+        # every empty position, shaped like a real chunk's output (same rows, dtype and layout, so the concat is
+        # uniform); validate_chunks guarantees a real one exists. The eager and the traced form (active_chunks) build
+        # it the same way: zeros_like of a TILE bfloat16 device tensor at its own dtype is an on-device fill
+        # (full_like_impl fills on the device for bfloat8_b, bfloat16 and float32 only; integer dtypes go through the
+        # host), so a capture records it like any other op, and the warm pass of the same forward compiles its program.
+        # Built only when a position is empty, so a full forward never reaches zeros_like.
+        zero = None
+        if any(out is None for out in outs):
+            zero = ttnn.zeros_like(next(out for out in outs if out is not None))
+            outs = [zero if out is None else out for out in outs]
+        if n == 1:
+            attn_out = outs[0]  # the one chunk is real: nothing to concatenate and no zero block
+        else:
+            attn_out = ttnn.concat(outs, dim=2)
             for out in outs:
-                ttnn.deallocate(out)
+                if out is not zero:
+                    ttnn.deallocate(out)
+            if zero is not None:
+                ttnn.deallocate(zero)  # once, however many positions it filled
         residual.write(attn_out)
         residual.release(hidden)
 
