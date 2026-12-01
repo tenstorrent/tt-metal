@@ -77,6 +77,17 @@ def main():
 
         acc = defaultdict(float)
         depth = [0]
+        import gc
+
+        gc_ms, gc_t0 = [0.0], [0.0]
+
+        def on_gc(phase, info):  # (the collector's pauses, to tell them from the copies' time)
+            if phase == "start":
+                gc_t0[0] = time.perf_counter()
+            else:
+                gc_ms[0] += (time.perf_counter() - gc_t0[0]) * 1000
+
+        gc.callbacks.append(on_gc)
 
         def timed(name, f):
             def g(*args, **kwargs):
@@ -127,9 +138,17 @@ def main():
                 m.restore_slot(slot, dev, table=tables[slot])
                 ttnn.synchronize_device(mesh)
                 t2 = time.perf_counter()
-                pp.load_prefix(m, h, slot=slot, block_table=tables[slot])
+                lp_laps = []
+                gc_ms[0] = 0.0
+                pp.load_prefix(m, h, slot=slot, block_table=tables[slot], timings=lp_laps)
                 ttnn.synchronize_device(mesh)
                 t3 = time.perf_counter()
+                print(
+                    f"ctx {h} rep {rep}: load_prefix laps "
+                    + ", ".join(f"{k} {1e3 * v:.1f}" for k, v in lp_laps)
+                    + f"; GC during it {gc_ms[0]:.0f} ms",
+                    flush=True,
+                )
                 parts = dict(acc)
                 r_parts = sum(v for k, v in parts.items() if k.startswith("restore"))
                 l_parts = sum(v for k, v in parts.items() if k.startswith("load_prefix"))

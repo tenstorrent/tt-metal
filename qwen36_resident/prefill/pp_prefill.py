@@ -1293,13 +1293,25 @@ class PPPrefill:
         return T
 
     # ------------------------------------------------------------------ a cached prefix (Strata S1)
-    def load_prefix(self, model, h, slot=None, block_table=None):
+    def load_prefix(self, model, h, slot=None, block_table=None, timings=None):
         """a cached prefix into the pipeline: the decode slot's positions < h — its GDN states, conv history row and KV
         pages, e.g. just restored from a prefix-cache snapshot (model.restore_slot) — become the pipeline's state as
         if it had prefilled them, so run_from(ids, h) prefills only h .. T - 1 and handoff() then hands the whole
         prompt back. Reverse handoff jobs on the decode chips (kernels/handoff.cpp: kind 0 GDN state pages into the
         stage chips' S, kind 2 KV pool rows into their K / V scratch), the conv carries through the host (the inverse
-        of _ho_hist's packing). h: a multiple of 1,024 (every chunk size divides it)."""
+        of _ho_hist's packing). h: a multiple of 1,024 (every chunk size divides it). timings: a list -> (part,
+        seconds), each part synchronized (diagnostics)"""
+        import time
+
+        t_lap = [time.perf_counter()]
+
+        def lap(name):
+            if timings is not None:
+                ttnn.synchronize_device(self.mesh)
+                now = time.perf_counter()
+                timings.append((name, now - t_lap[0]))
+                t_lap[0] = now
+
         n, Ls, d = self.n, self.Ls, model.d
         assert 0 < h <= self.max_len and h % 1024 == 0, h
         rows_mode, slot, row, target = self._ho_target(model, slot)
@@ -1336,16 +1348,20 @@ class PPPrefill:
                         pks[c].append(torch.full((tiles,), HD // TILE if c != p else 0, dtype=torch.int64))
                 a_i += 1
             else:
+                # (one [nv, 9] block per chip: each head's 16 state pages, the rows in head order — 다-2b: built at once,
+                # not one small tensor per head)
+                hh = torch.arange(d.nv, dtype=torch.int64)
+                s_addr, d_addr = target["state"].buffer_address(), self.S[j].buffer_address()
                 for c in range(n):
-                    for hh in range(d.nv):
-                        src_page = ((g_i * d.nv + hh) * LR + row) * 16
-                        row8 = [p, target["state"].buffer_address(), src_page, 4096, 0]
-                        row8 += [self.S[j].buffer_address(), (c * d.nv + hh) * 16, 16, 0]
-                        jobs[c].append(torch.tensor([row8], dtype=torch.int64))
-                        pks[c].append(torch.tensor([16 if c != p else 0], dtype=torch.int64))
+                    r = torch.zeros(d.nv, 9, dtype=torch.int64)
+                    r[:, 0], r[:, 1], r[:, 2], r[:, 3] = p, s_addr, ((g_i * d.nv + hh) * LR + row) * 16, 4096
+                    r[:, 5], r[:, 6], r[:, 7] = d_addr, (c * d.nv + hh) * 16, 16
+                    jobs[c].append(r)
+                    pks[c].append(torch.full((d.nv,), 16 if c != p else 0, dtype=torch.int64))
                 g_i += 1
         jobs = [torch.cat(x) for x in jobs]
         pks = [torch.cat(x) for x in pks]
+        lap("setup + jobs")
         L = len(self._ho["cores"])  # (the jobs split over the handoff lanes, one fabric link each)
         for pre, jbs, pkr in self._xc_rounds(jobs, pks):  # (S0-9: V through the transcode staging)
             if pre is not None:
@@ -1355,6 +1371,7 @@ class PPPrefill:
             self._ho_copy(model, jobs_ts, lanes, slot)
             for jt in jobs_ts:
                 ttnn.deallocate(jt)
+        lap("KV + GDN states (rounds)")
         # conv carries: the slot's compact history row (hist_scatter gather) -> every GDN layer's full conv input rows
         # -> rows 0 .. 2 (oldest first) of its stage chip's carry, the rest zero (finite)
         hrows, _, hsrc = model.hist_index()
@@ -1373,6 +1390,7 @@ class PPPrefill:
             n, G, CONV_K - 1, K * TILE
         )
         ttnn.deallocate(compact_t)
+        lap("conv: history row to host")
         gq, gv = d.gq, d.gv
         full = torch.zeros(G, CONV_K - 1, CONV_CH, dtype=compact.dtype)
         for chip in range(d.n):
@@ -1386,13 +1404,17 @@ class PPPrefill:
             full[:, :, local[hsrc]] = compact[chip]
         gdn_js = [j for j in range(Ls) if not self.kinds[j]]
         order = [(p, j) for p, j in (divmod(i, Ls) for i in range(self.layers)) if not self.kinds[j]]
-        carries = {j: torch.zeros(n, 1, TILE, CONV_CH) for j in gdn_js}
+        # (bf16 on the host, the history's own dtype: the same bytes as through float32, without its conversion in
+        # from_torch — 12 carries ~19 ms -> ~2 ms on the host, 다-2b)
+        carries = {j: torch.zeros(n, 1, TILE, CONV_CH, dtype=full.dtype) for j in gdn_js}
         for g, (p, j) in enumerate(order):
-            carries[j][p, 0, : CONV_K - 1] = full[g].float()
+            carries[j][p, 0, : CONV_K - 1] = full[g]
+        lap("conv: carries built (host)")
         for j in gdn_js:
             host = ttnn.from_torch(carries[j], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=shard)
             ttnn.copy_host_to_device_tensor(host, self.carry[j])
         ttnn.synchronize_device(self.mesh)
+        lap("conv: carries up")
 
     def run_from(self, token_ids, h, chunk=None, drain=True):
         """after load_prefix(model, h, ...): prefill positions h .. T - 1 of token_ids [T] (the whole prompt; its first
