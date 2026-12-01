@@ -32,3 +32,9 @@ dashboards:
       - job: include-cleaner
         when:
           changed: [tt-metalium-api-headers, image]
+      - job: runtime-examples-n150-asan
+        when:
+          changed: [cmake, tt-metalium, image]
+      - job: ttnn-examples-n150-asan
+        when:
+          changed: [cmake, tt-metalium, tt-nn, image]
