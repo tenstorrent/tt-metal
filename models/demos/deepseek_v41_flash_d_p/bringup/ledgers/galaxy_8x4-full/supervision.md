@@ -1241,3 +1241,4 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   BATCHING STEPS 1-8 DONE. RAM: unaccounted 79.0 GiB, ~58 GB avail with 40 layers loaded. Recommended to the owner: reset
   now (natural boundary: branch switch + rebuild).
 - 13:2x batching rebuilt; P1.Z precheck false (stub deletion, note), HG.1 (owner: jitter after Phase 1) added held after P1.Zb; validate: valid. Launch --until P1.Zb.
+- 13:44 P1.Z PASS -> 92ae749ab93 (FINAL, 8192): cross-branch 0/91 vs mb_p9_8192 (tuned tables on, both branches); err_final_hidden 0.1348 / 0.2422 (last), 0.1391 / 0.2586 (from0); top-5 1.0; determinism 0.0, states 0.0; cold no-rebuild PASS on 7 layouts; prepared_program stub deleted. P1.Zb next.

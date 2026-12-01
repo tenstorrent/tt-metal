@@ -2393,6 +2393,36 @@
   },
   "waiting": null
  },
+ "P1.Zb": {
+  "attempts": 0,
+  "duration_s": 714.7,
+  "history": [
+   {
+    "s": 714.7,
+    "status": "PASS",
+    "t": "2026-12-01T13:58:21"
+   }
+  ],
+  "last_run": "2026-12-01T13:58:17",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/P1.Zb.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [],
+   "units": {
+    "P1.Zb#test_cross_branch": "b5f9a0b926ff3dc8",
+    "P1.Zb#test_determinism": "ec0ebb45a497cfbd",
+    "P1.Zb#test_skip_positions": "db4157717916fc09"
+   }
+  },
+  "started": "2026-12-01T13:46:22",
+  "status": "PASS",
+  "units": {
+   "P1.Zb#test_cross_branch": "PASS",
+   "P1.Zb#test_determinism": "PASS",
+   "P1.Zb#test_skip_positions": "PASS"
+  }
+ },
  "PB.8R": {
   "ab_pending": null,
   "agent": {

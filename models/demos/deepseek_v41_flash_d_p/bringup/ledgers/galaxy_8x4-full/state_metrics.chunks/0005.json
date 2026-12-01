@@ -997,5 +997,16 @@
   "top5_overlap_c8192_from0_limit": 0.994286,
   "top5_overlap_c8192_last": 1.0,
   "top5_overlap_c8192_last_limit": 0.994286
+ },
+ "P1.Zb": {
+  "cross_branch_compared_5120": 91,
+  "cross_branch_mismatch_5120": 0,
+  "steady_tok_s_p1024000_tagentic_cc": 65222.9,
+  "steady_tok_s_p131072_tagentic_cc": 75405.0,
+  "steady_tok_s_p139264_tagentic_cc": 76417.9,
+  "steady_tok_s_p262144_tagentic_cc": 74744.5,
+  "steady_tok_s_p51200_tagentic_cc": 78287.5,
+  "steady_tok_s_p524288_tagentic_cc": 71309.2,
+  "steady_tok_s_p786432_tagentic_cc": 66666.7
  }
 }
