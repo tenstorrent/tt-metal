@@ -1249,3 +1249,36 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   (owner: after Phase 1). RAM: ~82 GiB leaked; reset recommended before HG.1.
 - 14:1x OWNER: push. Backups first: origin dnijemcevic/model_bringup_backup_20261130 = 0ec637742fb, dnijemcevic/model_bringup_batching_backup_20261130 = d657e12bd61 (verified). Then force-pushed with lease: dnijemcevic/model_bringup 0ec637742fb -> 28c8ff38e72, dnijemcevic/model_bringup_batching cf9d416e812 -> b1823b4ca0d (verified with ls-remote). Users of the old model_bringup: git rebase --onto origin/dnijemcevic/model_bringup 0ec637742fb <branch>.
 - 14:2x Phase 1 done; box idle on the reset question -> started HG.1 (owner: jitter after Phase 1): test_section_jitter.py, 40 profiled steady chunks a case/rung (4x2k 131k / 1M, 4x1792s 786k, single 8192 512k), per-section per-chip distributions; report results/HG.1_report.md. Knowledge curation prepared offline, applied after HG.1 (no tree edits during an agent).
+
+### HAND-OFF 2026-12-01 ~14:40 UTC (overseer session eb834def; Phase 1 complete; next session: /bringup "report on deepseek_v41_flash_d_p galaxy_8x4")
+- PHASE 1 DONE (owner plan /home/dnijemcevic/handoff_20261130/PHASE1_PLAN.md): both branches on main d8954a394ca, steps
+  1-9 accepted, final check P1.Z / P1.Zb PASS. Report with before/after tables: results/PHASE1_final.md.
+- PUSHED (owner's word, 14:1x): origin dnijemcevic/model_bringup = 28c8ff38e72, dnijemcevic/model_bringup_batching =
+  b1823b4ca0d (force, with lease); backups origin dnijemcevic/model_bringup_backup_20261130 (0ec637742fb) and
+  dnijemcevic/model_bringup_batching_backup_20261130 (d657e12bd61). Later batching commits (this hand-off, HG.1, curation)
+  are fast-forwards, not pushed yet.
+- RUNNING at hand-off: HG.1 on batching (tmux orch_p1, resume --until HG.1; resident runner in tmux p1_res): history_gather
+  / indexer_keys jitter distribution, tests/perf/test_section_jitter.py, report results/HG.1_report.md. Resumable: after a
+  reset run the box check, `resident start`, `orchestrator resume --spec <spec> --until HG.1`.
+- RAM: driver leak ~82 GiB unaccounted (2.5 after the 2026-11-30 16:16 boot); owner may reset the node.
+- Tree: ~/repos/tt-metal on dnijemcevic/model_bringup_batching. A branch switch needs ./build_metal.sh (~1-8 min).
+- OPEN (priority order, all owner-visible in results/PHASE1_final.md):
+  1. HG.1 result -> decide a fix for the cross-chip gather spikes (history_gather, indexer_keys), if frequent.
+  2. Packed walls flat while packed device dropped 0.3-2.8 ms: host idle map of a packed chunk (tests/perf/
+     test_host_idle_map.py, 4x2k at 139264 / 786432) to split host work vs device gaps; then fix.
+  3. Single 5120 serving walls scatter at 512k on batching (72-102 ms; model_bringup 72); steady walls at parity.
+  4. Knowledge curation (owner asked, prepared not applied): delete the prepared-program entries DS41-131, 135, 171,
+     263, 272, 277, 352, 360, 369, 394, 404, 431 (+ known_issues_detail.md), keep / reword DS41-398, 400, 345; shrink
+     INDEX.md's retired prepared_program paragraph; promote DS41-416 (restore SFPU config at kernel end) to
+     knowledge/known_issues.md and two measurement lessons to perf_guide.md (exposed host = wall - busy misleads when
+     program counts differ; cross-chip gather sections need repeated runs); show the owner the shared-file diff.
+  5. Framework fixes (dev/BREADCRUMBS, selftests): validate should warn when a change task's precheck can pass without
+     the change; validate's one-load check misses model-config differences (P1.2b F283 refusal); document that
+     `rerun` runs gates and that an abort without a pause starts the next attempt.
+  6. Owner decisions pending, not queued: ENGRAM_DEVICE=on without host tables (~-209 GB host RAM,
+     results/ENGRAM_compress_study.md); MoE fork deltas upstream later (results/P1.7_report.md table); #67450 bank layout
+     (needs ~306 GB cache rebuild: disk).
+- RULES CHANGED today (in the skill + agents/bringup-engineer.md, both branches): Python-built programs migrate to
+  native C++ (prepared programs gone); Galaxy core rule = at most 110 cores run matmul at the same time, nothing else
+  capped. Cross-branch tool: tests/test_cross_branch.py (records under /scratch/$USER/bringup/deepseek_v41_flash_d_p/
+  cross_branch/; latest mb_p9_*, final_bt_*).
