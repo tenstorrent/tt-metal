@@ -10,7 +10,9 @@ from typing import Sequence
 
 import torch
 
+import ttnn
 from models.demos.common.prefill.chunk_layout import rotated_chunk_positions
+from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import get_sp_mesh_composer
 
 # <|media_pad|>: config.json's media_placeholder_token_id, the MoonViT-V2 encoder's default. Kimi-K3 uses the same id.
 PLACEHOLDER_TOKEN_ID = 163605
@@ -56,3 +58,13 @@ def assert_chip_major_placeholders(rows: torch.Tensor, chunks, refs, placeholder
         bad = got != placeholder_id
         if bool(bad.any()):
             raise ValueError(f"{ref} covers token {int(got[bad][0])}, not the media placeholder {placeholder_id}")
+
+
+def chip_major_ids(mesh_device, token_ids: ttnn.Tensor, sp_axis: int) -> torch.Tensor:
+    """Read the first rank's id block ``[sp, 1, n * chunk_local]`` back as ``[sp, n * chunk_local]`` int64.
+
+    The block is sharded on dim 0 over the SP mesh axis and replicated over TP (``input_prep._upload_ids``), so one
+    TP replica is read, on either mesh axis."""
+    sp = tuple(mesh_device.shape)[sp_axis]
+    host = ttnn.to_torch(token_ids, mesh_composer=get_sp_mesh_composer(mesh_device, sp_axis, concat_dim=0))
+    return host.to(torch.int64).reshape(sp, -1)

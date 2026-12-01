@@ -172,6 +172,20 @@ def test_plan_places_several_refs_including_one_that_spans_a_chunk():
             assert (int(plan.lookup[row, i]) != 0) == on
 
 
+@pytest.mark.parametrize("sp_axis", SP_AXES, ids=[f"sp{a}" for a in SP_AXES])
+def test_4x4_device_test_setup_crosses_the_chunk_boundary(sp_axis):
+    """test_media_splice_4x4.py's host setup (refs validated, chip-major ids checked) on both SP axes, and its
+    image really lands in both chunks."""
+    from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_media_splice_4x4 import PLACEHOLDER as PAD_4X4
+    from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_media_splice_4x4 import host_setup
+
+    s = host_setup(sp_axis)
+    plan = plan_media_splice(s.refs, s.chunks, _rows, s.sp, CHUNK_LOCAL, by_position=True)
+    per_chunk = plan.is_img.view(s.sp, len(s.chunks), CHUNK_LOCAL).sum(dim=(0, 2)).tolist()
+    assert per_chunk == [128 - s.lo, s.hi - 128] == [8, 12]
+    assert torch.equal(plan.is_img.view(s.sp, -1), s.chip == PAD_4X4)
+
+
 def test_stub_reader_matches_the_encoder_layout(expect_error):
     hidden = 16
     reader = StubEmbeddingReader(hidden)
