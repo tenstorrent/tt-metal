@@ -13,7 +13,8 @@ the test read at import).
 A variant is
     switches   ``--opt "switches=HY4_X=1;HY4_Y=2"``: environment set for the build only (what the model reads when it
                is BUILT; a switch read at import belongs in the form, i.e. another window)
-    kernels    the tree's kernel sources as they are NOW (``fused/*/kernels/**`` and the zero-fill op's): copied to a
+    kernels    the tree's kernel sources as they are NOW (``fused/*/kernels/**``; NOT the zero-fill micro-op's, which
+               includes files of its own tree by relative paths and stays where it is): copied to a
                snapshot named by their content; every module global of the model that names a path inside the tree's
                ``fused`` directory is pointed at the snapshot for the build, and the build runs with the snapshot as
                cwd (the relative kernel names)
@@ -49,7 +50,6 @@ import ttnn
 from .. import core
 
 FUSED = "models/experimental/hy4_preview/fused"
-ZERO = "models/demos/deepseek_v3_b1/micro_ops/dram_zero_fill"
 PKG = "models.experimental.hy4_preview.fused"
 
 
@@ -61,7 +61,7 @@ class Decode:
     name = "decode"
     profile = "mesh:decode"
     kind = "cwd"
-    bundle = (f"{FUSED}/*/kernels/**/*", f"{ZERO}/**/*.cpp", f"{ZERO}/**/*.h", f"{ZERO}/**/*.hpp")
+    bundle = (f"{FUSED}/*/kernels/**/*",)
     defaults = dict(layouts="4,4+4", passes=2, replays=20, switches="", profile=0, memo=1)
     H = None
 
@@ -139,7 +139,7 @@ class Decode:
         """Every module global of the model that is a path inside the tree's fused directory (or the zero-fill op's)
         -> the same path inside ``snap``. Returns how many were moved."""
         self._restore()
-        roots = [f"{tree()}/{FUSED}", f"{tree()}/{ZERO}"]
+        roots = [f"{tree()}/{FUSED}"]
         for name, mod in list(sys.modules.items()):
             if mod is None or not name.startswith("models."):
                 continue
@@ -159,7 +159,7 @@ class Decode:
         """The bundle's files as the tree's git HEAD has them, as a snapshot."""
         with tempfile.TemporaryDirectory(prefix="hy4fast_head_") as tmp:
             archive = subprocess.run(
-                ["git", "-C", tree(), "archive", "HEAD", "--", FUSED, ZERO], check=True, stdout=subprocess.PIPE
+                ["git", "-C", tree(), "archive", "HEAD", "--", FUSED], check=True, stdout=subprocess.PIPE
             )
             subprocess.run(["tar", "-x", "-C", tmp], input=archive.stdout, check=True)
             return core.Candidate(tmp, self.bundle)
@@ -183,10 +183,17 @@ class Decode:
                 import pstats
 
                 prof = cProfile.Profile()
-                model = prof.runcall(H.build, mesh)
-                text = io.StringIO()
-                pstats.Stats(prof, stream=text).sort_stats("cumulative").print_stats(45)
-                print(f"[fast] the build's profile ({tag}):\n{text.getvalue()[:9000]}", flush=True)
+                try:
+                    model = prof.runcall(H.build, mesh)
+                finally:
+                    text = io.StringIO()
+                    pstats.Stats(prof, stream=text).sort_stats("cumulative").print_stats(60)
+                    lines = [
+                        ln[:150]
+                        for ln in text.getvalue().split("\n")
+                        if "fused" in ln or "ttnn" in ln or "torch" in ln or "safetensors" in ln or "cumulative" in ln
+                    ]
+                    print(f"[fast] the build's profile ({tag}):\n" + "\n".join(lines[:60]), flush=True)
             else:
                 model = H.build(mesh)
             sec["build"] = time.perf_counter() - t0

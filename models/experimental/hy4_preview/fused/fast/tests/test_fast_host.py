@@ -246,29 +246,63 @@ def test_leak_ends_the_window():
 
 
 def test_yield_to_a_waiting_job():
+    """Another job has the lock file open: after the cap the window closes whatever keeps coming; then no window is
+    started for an ordinary request while that job is there, but one is for a kernel-agent request (priority 1)."""
     d = Daemon(HY4_FAST_IDLE="30")
     waiter = None
     try:
         assert d.run()["window"] == 1
         waiter = subprocess.Popen(["/bin/bash", "-c", f'exec 9>>"{d.lock}"; exec sleep 60'], start_new_session=True)
-        t0, longest, r = time.time(), 0.0, None
+        t0 = time.time()
         while time.time() - t0 < 25:
-            t1 = time.time()
-            r = d.run()  # (requests keep the window busy: it must close all the same)
-            longest = max(longest, time.time() - t1)
-            assert r["status"] == "ok", r
-            if r["window"] == 2:
+            try:  # (requests keep the window busy: it must close all the same; the one that meets it is held back)
+                assert (
+                    d.ask(timeout=3, op="run", cell="fake", root="/", mode="check", prio=2, opts={})["status"] == "ok"
+                )
+            except socket.timeout:
                 break
             time.sleep(0.2)
         st = d.status()
-        assert r["window"] == 2 and st["last_window"]["n"] == 1, (r, st)
         assert st["last_window"]["why"].startswith("yield") and st["last_window"]["rc"] == 0, st
-        assert 2.0 <= st["last_window"]["age_s"] < 14.0, st  # (cap 2 s, the scan every 5 s)
-        # the request that met the closing window was held back: nobody holds the lock here, so the hold time passed
-        assert longest >= 2.5, longest
+        assert 2.0 <= st["last_window"]["age_s"] < 14.0, st  # (cap 2 s, the look every 5 s)
+        results = {}
+        held = d.later(results, "short", prio=2)  # (an ordinary request: no window while the other job is there)
+        time.sleep(2.0)
+        assert "short" not in results and d.status()["window"] is None, d.status()
+        ka = d.run(prio=1)  # (the kernel agent's: a window all the same, the other job has waited under KA_OVER)
+        assert ka["status"] == "ok" and ka["window"] == 2, ka
+        held.join()
+        assert results["short"]["status"] == "ok" and results["short"]["window"] == 2, results["short"]
     finally:
         if waiter is not None:
             waiter.kill()
+        assert d.stop() == 0
+
+
+def test_a_blocked_waiter_ends_the_window():
+    """A request for the lock that is BLOCKED in flock (the ladder's job that has waited its limit): the window
+    closes at the next request boundary."""
+    d = Daemon(HY4_FAST_IDLE="30", HY4_FAST_CAP="600")
+    holder = waiter = None
+    try:
+        # (the stand-in window takes no lock: someone else holds it here, so that the waiter blocks)
+        holder = subprocess.Popen(
+            ["/bin/bash", "-c", f'exec 9>>"{d.lock}"; flock 9; exec sleep 60'], start_new_session=True
+        )
+        time.sleep(0.3)
+        assert d.run(prio=1)["window"] == 1  # (priority 1: started although the holder has the file open)
+        waiter = subprocess.Popen(
+            ["/bin/bash", "-c", f'exec 9>>"{d.lock}"; flock 9; exec sleep 60'], start_new_session=True
+        )
+        t0 = time.time()
+        while time.time() - t0 < 10 and d.status()["window"] is not None:
+            time.sleep(0.2)
+        st = d.status()
+        assert st["window"] is None and "blocked in flock" in st["last_window"]["why"], st
+    finally:
+        for p in (holder, waiter):
+            if p is not None:
+                p.kill()
         assert d.stop() == 0
 
 

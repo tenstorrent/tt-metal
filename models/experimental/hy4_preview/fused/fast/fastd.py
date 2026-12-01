@@ -11,9 +11,11 @@ agent's first (priority 1, then 2, then 3; in arrival order within a priority). 
 lock is released, when
 
     idle        no request for HY4_FAST_IDLE s (20)
-    yield       a job of another line has had the lock file open, waiting, for HY4_FAST_CAP s (300): the window
-                closes after the request it is in, and no new one is started before another process has held the
-                lock (or HY4_FAST_HOLD s, 45, have passed)
+    yield       another job has had the lock file open for HY4_FAST_CAP s (60), or a request for the lock is BLOCKED
+                in flock (tools/galaxy_lock.sh v2: a job that has waited its limit): the window closes after the
+                request it is in. No window is started while a job that is not the server's has the lock file open,
+                unless a kernel-agent request (priority 1) waits here and that job has been there for less than
+                HY4_FAST_KA_OVER s (300)
     life        goal50/LIFE.txt's last line is not "LIFE: none": pending requests are answered "life"
     stop        ONE SIGTERM to fastd: the request in the worker is finished, the device closed, the lock released,
                 queued requests answered "stopping", fastd exits
@@ -59,7 +61,8 @@ LIFE = os.environ.get("HY4_FAST_LIFE", "/mnt/data/zni/hy4/kernel/goal50/LIFE.txt
 DOWN = os.environ.get("HY4_FAST_DOWN", LOGS + "/g50fast.BOARD_DOWN")
 DIRTY = os.environ.get("HY4_FAST_DIRTY", LOGS + "/galaxy.kagent.dirty")
 IDLE = float(os.environ.get("HY4_FAST_IDLE", "20"))
-CAP = float(os.environ.get("HY4_FAST_CAP", "300"))
+CAP = float(os.environ.get("HY4_FAST_CAP", "60"))
+KA_OVER = float(os.environ.get("HY4_FAST_KA_OVER", "300"))
 HOLD = float(os.environ.get("HY4_FAST_HOLD", "45"))
 BUDGET = float(os.environ.get("HY4_FAST_BUDGET", "300"))
 CPUS = os.environ.get("HY4_FAST_CPUS", "48-55")
@@ -120,6 +123,17 @@ def lock_holders() -> set:
     except (OSError, ValueError):
         pass
     return out
+
+
+def lock_blocked() -> bool:
+    """True when a request for the lock is BLOCKED in flock (a "->" line of /proc/locks): the ladder's job that has
+    waited its limit (tools/galaxy_lock.sh v2) and takes the lock at the very next release."""
+    try:
+        key = lock_key()
+        with open("/proc/locks") as f:
+            return any("->" in ln.split() and "FLOCK" in ln and key in ln.split() for ln in f)
+    except OSError:
+        return False
 
 
 def session_of(pid: int) -> int:
@@ -512,8 +526,20 @@ class Fastd:
             self.flush(dict(status="busy", message=f"the Galaxy is in use by another user; log {w['log']}"))
         elif rc not in (0, 76) and not w["termed"] and w["closing"] != "hang":
             self.flush(dict(status="error", error=dict(message=f"the window did not start (rc {rc}); log {w['log']}")))
-        if w["closing"] and w["closing"].startswith("yield"):
-            self.hold_until = time.monotonic() + HOLD
+
+    def look(self, now: float, own_session: int) -> None:
+        """Who else has the lock file open (every 5 s): ``waiter_since`` = since when, None when nobody for 10 s."""
+        if now - self.scan_at < 5:
+            return
+        self.scan_at = now
+        waiters = lock_openers(own_session)
+        if waiters:
+            self.waiter_seen = now
+            if self.waiter_since is None:
+                self.waiter_since = now
+                log(f"another job has the lock file open (pids {waiters[:5]})")
+        elif self.waiter_since is not None and now - self.waiter_seen > 10:
+            self.waiter_since = None
 
     def prune(self) -> None:
         """The clean-up rule of the snapshots and the JIT cache (prune.py), detached, at most every 6 hours."""
@@ -563,18 +589,14 @@ class Fastd:
                 self.close_window(f"idle {IDLE:.0f} s")
             elif w["state"] == "locking" and not self.queue and self.empty_since and now - self.empty_since > 3:
                 self.close_window("nobody waits any more")
-            elif w["state"] == "ready" and not MOCK and now - self.scan_at > 5:
-                self.scan_at = now
-                waiters = lock_openers(session_of(w["proc"].pid))
-                if waiters:
-                    self.waiter_seen = now
-                    if self.waiter_since is None:
-                        self.waiter_since = now
-                        log(f"window {self.windows}: another job waits for the lock (pids {waiters[:5]})")
-                elif self.waiter_since is not None and now - self.waiter_seen > 10:
-                    self.waiter_since = None
-                if self.waiter_since is not None and now - self.waiter_since > CAP and self.inflight is None:
-                    self.close_window(f"yield: another job has waited {now - self.waiter_since:.0f} s")
+            elif w["state"] == "ready" and not MOCK:
+                self.look(now, session_of(w["proc"].pid))
+                if self.inflight is None and lock_blocked():
+                    self.close_window("yield: a job is blocked in flock (it has waited its limit)")
+                elif self.inflight is None and self.waiter_since is not None and now - self.waiter_since > CAP:
+                    self.close_window(
+                        f"yield: another job has had the lock file open for {now - self.waiter_since:.0f} s"
+                    )
         if self.inflight is not None and w is not None and now - self.inflight["sent"] > self.inflight["budget"]:
             if not self.inflight.get("overdue"):
                 self.inflight["overdue"] = True
@@ -608,9 +630,15 @@ class Fastd:
                 break
         # a new window
         if self.worker is None and self.queue and not self.stopping:
-            if now < self.hold_until and not (lock_holders() and not MOCK):
-                return
-            self.hold_until = 0.0
+            if not MOCK:
+                # no window while a job that is not ours has the lock file open (it runs, or it waits and would lose
+                # the board to us at every hand-over), unless a kernel-agent request waits here AND that job has
+                # been there for less than KA_OVER s (the kernel agent goes first, but nobody is starved by it)
+                self.look(now, -2)
+                if self.waiter_since is not None:
+                    ka = any(item[2]["prio"] == 1 and not item[2]["gone"] for item in self.queue)
+                    if not (ka and now - self.waiter_since < KA_OVER):
+                        return
             self.queue = [item for item in self.queue if not item[2]["gone"]]
             heapq.heapify(self.queue)
             if self.queue:
