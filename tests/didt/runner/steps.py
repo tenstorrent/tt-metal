@@ -65,6 +65,9 @@ MIN_LOOP_ENV = "DIDT_MIN_LOOP_SECONDS"
 MGD_ENV = "TT_MESH_GRAPH_DESC_PATH"
 # tests/didt/conftest.py VDD_OFFSETS_MV: what --enable-vdd-offsets runs at each clock.
 VDD_OFFSETS_MV = (0, 25, 50)
+# A sweep pass is a galaxy reset, a mesh open and the sweep itself: with less budget left than this none starts, it
+# would only be killed before it logs a summary.
+MIN_SWEEP_PASS_S = 600
 IDENTITY = ("dev", "bdf", "tray", "asic", "asic_id", "kmd")
 ND_DATA = {"failed_checks", "elements", "cores"}
 # Triage on a wedged chip can hang too; the bound keeps the hook's `kill -9 $PPID` reachable so the step ends.
@@ -243,6 +246,11 @@ def _hang_persists(fb: Fallback) -> str:
     return f"hang persists at {knob}"
 
 
+def _chip_name(d: dict) -> str:
+    """dev is run-local: the BDF names the hardware."""
+    return f"device {d['dev']}" + (f" ({d['bdf']})" if "bdf" in d else "")
+
+
 def _same_chip(d: dict, t: dict) -> bool:
     """By BDF when both name one: `dev` shifts when a reset leaves a chip off the bus."""
     return d["bdf"] == t["bdf"] if "bdf" in d and "bdf" in t else d["dev"] == t["dev"]
@@ -256,6 +264,21 @@ class ChipResult:
     warnings: list[str]
     line: str
     nd: bool = False
+
+
+@dataclass
+class SweepRun:
+    """One full-mesh pass of the vf_sweep fallback: PASS, FAIL (ND somewhere) or HANG, and the devices it named."""
+
+    status: Status
+    why: str
+    text: str
+    log: Path
+    devices: list[dict]
+    warnings: list[str]
+    dev_now: dict  # target key (BDF, or dev) -> its dev in this run, None when it is off the bus
+    devs: list[int]  # the targets' devs in this run, as passed to --vf-sweep-devices
+    opts: list[str]
 
 
 def _iterations(opts: list[str]) -> int | None:
@@ -286,6 +309,9 @@ class Runner:
         self.pin_missing: set[str] = set()
         self.aborted: str | None = None
         self.reset_failed = False
+        # vf_sweep: chip (bdf, else dev) -> the step it was swept in, and the seconds spent sweeping in this run
+        self.swept: dict = {}
+        self.sweep_spent = 0.0
 
     def save(self) -> None:
         write(self.run_dir / "status.json", self.header, self.states, self.current)
@@ -302,7 +328,8 @@ class Runner:
         missing = {s.key: gone for s in steps if s.runner == "gtest" and (gone := self._collect_gtest(s))}
         steps = [s for s in steps if s.runner != "gtest"]
         wanted = [i for s in steps for i in s.ids] + [x for s in steps for x in (s.pin_id, s.chip_id) if x]
-        found = set(self._collect(wanted, self.run_dir / "collect" / "collect.log"))
+        # a gtest-only selection: no pytest collect (with no ids it would collect the whole repo)
+        found = set(self._collect(wanted, self.run_dir / "collect" / "collect.log")) if wanted else set()
         for s in steps:
             if not missing_node_ids(s.ids, list(found)):
                 continue
@@ -720,134 +747,261 @@ class Runner:
         self.save()
 
     def vf_sweep(self, step: StepCfg, fb: Fallback, state: StepState) -> None:
-        """Each device with ND, in the first attempt or alone in a chip fallback, swept alone over fb.freqs, all at
-        once. With margin, clocks that failed run again at every VDD offset: fewer failures with more voltage is
-        MARGINAL, the same is DEFECT."""
+        """Each device with ND, in the first attempt or in a fallback before this one (a throttled rerun after a hang),
+        swept under the load it failed under: the step's own full-mesh command again with --didt-vf-sweep over
+        fb.freqs, once per load (the first attempt's, or that fallback's env and opts). AICLK and VDD are forced on
+        those devices only (fb.force "failing"; "all" forces every device), the others run at the firmware's clock and
+        voltage. With margin, the clocks that failed run again at every VDD offset: fewer failures with more voltage is
+        MARGINAL, the same is DEFECT. One fallback entry per device. A chip is swept once per run. fb.budget_s bounds
+        all sweeping in the run: no pass starts with less than MIN_SWEEP_PASS_S of it left, and a pass's timeout is
+        cut to what is left of it."""
         targets, seen = [], set()
-        chip_nd = [f for f in state.fallbacks if f.status == Status.FAIL and f.extra.get("trigger") == "hang"]
-        for a, trigger in [(state.first, "nd")] + [(f, "hang") for f in chip_nd]:
+        # A rerun's load is its fallback's env and opts. pin_core reruns the chips the first attempt already names.
+        loads = {f.name: f for f in step.fallbacks if f.kind in ("env", "chip")}
+        earlier = [f for f in state.fallbacks if f.status == Status.FAIL and f.name in loads]
+        for a, trigger in [(state.first, "nd")] + [(f, f.name) for f in earlier]:
+            load = (
+                ((), ()) if a is state.first else (tuple(sorted(loads[a.name].env.items())), tuple(loads[a.name].opts))
+            )
             for t in a.devices:
                 key = t.get("bdf", t["dev"])
                 if ND_DATA & set(t) and not t.get("hung") and key not in seen:
                     seen.add(key)
-                    targets.append((t, trigger))
+                    # ND seen only in a rerun (throttled, after a hang): swept under that rerun's load, not the load
+                    # that hung
+                    targets.append((t, trigger, load))
         if not targets:
             self._skip_pin(state, fb, "no device with ND to sweep", {})
             return
-        if step.chip_id in self.pin_missing:
-            self._skip_pin(state, fb, f"chip id does not collect: {step.chip_id}", {}, warn=True)
+        groups: dict[tuple, list] = {}
+        for t, trigger, load in targets:
+            extra = {"target": {k: t[k] for k in IDENTITY if k in t}, "trigger": trigger}
+            done_in = self.swept.get(t.get("bdf", t["dev"]))
+            if done_in:
+                self._skip_pin(state, fb, f"{_chip_name(t)} already swept in {done_in}", extra | {"swept_in": done_in})
+            else:
+                groups.setdefault(load, []).append((t, trigger))
+        for i, ((env, opts), group) in enumerate(groups.items()):
+            d = self.run_dir / f"{step.key.replace(':', '/')}_{fb.name}{'' if i == 0 else f'_{i + 1}'}"
+            self._sweep_group(step, fb, state, group, dict(env), list(opts), d)
+            if self.aborted:
+                return
+
+    def _budget_left(self, fb: Fallback) -> float | None:
+        return None if fb.budget_s is None else fb.budget_s - self.sweep_spent
+
+    def _pass_timeout(self, fb: Fallback) -> float | None:
+        left = self._budget_left(fb)
+        return fb.timeout if left is None else (left if fb.timeout is None else min(fb.timeout, left))
+
+    def _budget_spent(self, fb: Fallback) -> bool:
+        left = self._budget_left(fb)
+        return left is not None and left < MIN_SWEEP_PASS_S
+
+    def _sweep_group(
+        self, step: StepCfg, fb: Fallback, state: StepState, group: list, env: dict, load_opts: list, d: Path
+    ) -> None:
+        """One sweep (and margin) pass on the full mesh for the devices of group, which failed under env and
+        load_opts."""
+        if self._budget_spent(fb):
+            for t, trigger in group:
+                extra = {"target": {k: t[k] for k in IDENTITY if k in t}, "trigger": trigger, "budget": True}
+                why = (
+                    f"sweep budget spent: {self.sweep_spent:.0f} s of {fb.budget_s:g} s used, under the "
+                    f"{MIN_SWEEP_PASS_S} s a pass needs left; {_chip_name(t)} not swept"
+                )
+                self._skip_pin(state, fb, why, extra, warn=True)
             return
         n = fb.sweep_iterations or _iterations(step.opts) or 1000
         freqs = sorted(fb.freqs)
         # The sweep runs every clock in one test; the wall timeout is the fallback's, pytest's own is lifted.
         base_opts, skip = [], False
-        for o in step.opts:
+        for o in step.opts + load_opts:
             if skip or o.startswith("--timeout"):
                 skip = o == "--timeout"
                 continue
             base_opts.append(o)
-        sweep = lambda clocks, margin: [f"--didt-vf-sweep={','.join(map(str, clocks))}", f"--sweep-iterations={n}"] + (
-            ["--enable-vdd-offsets"] if margin else []
+        sweep = lambda clocks, margin, on: (
+            [f"--didt-vf-sweep={','.join(map(str, clocks))}", f"--sweep-iterations={n}"]
+            + (["--enable-vdd-offsets"] if margin else [])
+            + ([] if fb.force == "all" else [f"--vf-sweep-devices={','.join(map(str, on))}"])
         )
-        d = self.run_dir / f"{step.key.replace(':', '/')}_{fb.name}"
         attempts = {}
-        for t, trigger in targets:
+        for t, trigger in group:
             extra = {
                 "target": {k: t[k] for k in IDENTITY if k in t},
                 "trigger": trigger,
+                "force": fb.force,
+                "forced": [],
                 "freqs": freqs,
                 "sweep_iterations": n,
                 "points": [],
                 "margin": {},
                 "verdict": "",
             }
-            a = Attempt(
-                fb.name, {}, base_opts + sweep(freqs, False), Status.RUN, "", [], [], "", time.time(), None, extra
-            )
+            a = Attempt(fb.name, env, [], Status.RUN, "", [], [], "", time.time(), None, extra)
             state.fallbacks.append(a)
-            attempts[t["dev"]] = a
-        self.note(f"{step.key} {fb.name} start on devices {sorted(attempts)}: {freqs} MHz x {n} iterations -> {d}")
+            key = t.get("bdf", t["dev"])
+            attempts[key] = a
+            self.swept[key] = step.key
+        names = ", ".join(_chip_name(t) for t, _ in group)
+        what = names if fb.force == "failing" else f"every device (judging {names})"
+        self.note(f"{step.key} {fb.name} start, forced on {what}: {freqs} MHz x {n} iterations -> {d}")
         self.save()
 
-        cmds = {dev: "pytest " + _quote([step.chip_id] + a.opts) for dev, a in attempts.items()}
-        done = self.chip_runs(step, d / "sweep", cmds, {}, fb.timeout)
-        margin_cmds = {}
-        if done is not None:
-            results, _ = done
-            for dev, a in attempts.items():
-                failing = self._sweep_pass(a, results[dev], d / "sweep" / "chips" / f"chip{dev}", "sweep", freqs, (0,))
-                if failing and fb.margin:
-                    clocks = sorted({freqs[0], *failing})
-                    a.extra["margin_clocks"] = clocks
-                    margin_cmds[dev] = "pytest " + _quote([step.chip_id] + base_opts + sweep(clocks, True))
-        if margin_cmds and done is not None:
-            self.note(f"{step.key} {fb.name} margin on devices {sorted(margin_cmds)} at VDD +{list(VDD_OFFSETS_MV)} mV")
-            done = self.chip_runs(step, d / "margin", margin_cmds, {}, fb.timeout)
-            if done is not None:
-                results, _ = done
-                for dev in margin_cmds:
-                    a = attempts[dev]
-                    out = d / "margin" / "chips" / f"chip{dev}"
-                    self._sweep_pass(a, results[dev], out, "margin", a.extra["margin_clocks"], VDD_OFFSETS_MV)
-        for dev, a in attempts.items():
+        def one_pass(label, clocks, margin, keys):
+            began = time.monotonic()
+            run = self.sweep_run(
+                step, d / label, lambda devs: base_opts + sweep(clocks, margin, devs), keys, env, self._pass_timeout(fb)
+            )
+            self.sweep_spent += time.monotonic() - began
+            if run is not None:
+                for k in keys:
+                    attempts[k].opts = attempts[k].opts or run.opts
+                    if label == "sweep":
+                        attempts[k].extra["forced"] = run.devs if fb.force == "failing" else "all"
+            return run
+
+        run = one_pass("sweep", freqs, False, list(attempts))
+        margin_at = {}
+        if run is not None:
+            for k, a in attempts.items():
+                failing = self._sweep_pass(a, k, run, "sweep", freqs, (0,))
+                if failing and fb.margin and run.status != Status.HANG:
+                    margin_at[k] = failing
+        if margin_at and run is not None:
+            clocks = sorted({freqs[0]}.union(*margin_at.values()))
+            for k in margin_at:
+                attempts[k].extra["margin_clocks"] = clocks
+            if self._budget_spent(fb):
+                for k in margin_at:
+                    attempts[k].extra["margin_skipped"] = f"sweep budget spent ({fb.budget_s:g} s)"
+                self.note(f"WARNING {step.key} {fb.name} margin pass skipped: sweep budget spent")
+            else:
+                names = ", ".join(_chip_name(attempts[k].extra["target"]) for k in margin_at)
+                self.note(f"{step.key} {fb.name} margin on {names} at {clocks} MHz, VDD +{list(VDD_OFFSETS_MV)} mV")
+                run = one_pass("margin", clocks, True, list(margin_at))
+                for k in margin_at:
+                    if run is None:  # the sweep pass's points stand; the abort is in the reason
+                        attempts[k].extra["margin_skipped"] = "reset failed before the margin pass; run aborted"
+                    else:
+                        self._sweep_pass(attempts[k], k, run, "margin", clocks, VDD_OFFSETS_MV)
+        for k, a in attempts.items():
             a.end = time.time()
-            if done is None and not a.extra["verdict"]:
+            if run is None and not a.extra["points"] and "hung_at" not in a.extra:
                 a.status, a.reason = Status.FAIL, f"reset failed before the {fb.name} runs; run aborted"
                 continue
             self._sweep_verdict(a, fb.margin)
-            self.note(f"{step.key} {fb.name} dev {dev} result {a.status.value} {a.reason}")
-        if done is None:
+            self.note(f"{step.key} {fb.name} {_chip_name(a.extra['target'])} result {a.status.value} {a.reason}")
+        if run is None:
             self.aborted = f"reset failed before the {fb.name} runs of {step.key}"
             self.note(f"ABORT {self.aborted}")
         self.save()
 
-    def _sweep_pass(
-        self, a: Attempt, c: "ChipResult", out: Path, label: str, clocks: list[int], offsets: tuple[int, ...]
-    ) -> list[int]:
-        """Record one sweep pass on the attempt; return the clocks with ND (or the hung one) at VDD +0."""
-        log = out / "pytest.log"
+    def sweep_run(
+        self, step: StepCfg, d: Path, opts_for, keys: list, extra_env: dict, timeout: float | None
+    ) -> "SweepRun | None":
+        """Reset, then the step's ids on the full mesh with opts_for(devs), the step's env (plus extra_env) and the hang
+        triage hook. keys name the target chips (BDF, or dev when the run has no BDFs); devs are their numbers after
+        this reset, which can renumber. None when the reset failed (self.reset_failed is set)."""
+        d.mkdir(parents=True, exist_ok=True)
+        if self.reset(d, self.cfg.reset):
+            self.reset_failed = True
+            return None
+        chips, warnings = self.chips_after_reset()
+        by_bdf = {c.bdf: dev for dev, c in chips.items()}
+        dev_now = {k: by_bdf.get(k) if isinstance(k, str) else k for k in keys}
+        devs = sorted(v for v in dev_now.values() if v is not None)
+        opts = opts_for(devs)
+        log, csv = d / "log", d / "crash_triage.csv"
+        if not devs:
+            why = "no target chip on the bus after the reset"
+            return SweepRun(Status.FAIL, why, "", log, [], warnings, dev_now, devs, opts)
+        env = {**base_env(), **step.env, **extra_env}
+        rc = self.shell("pytest " + _quote(step.ids + opts), log, env | triage_env(self.cfg, csv), REPO, timeout)
+        self.shell(self.cfg.smi["cmd"], d / "tt-smi.json", base_env(), REPO, self.cfg.smi["timeout"])
         text = read_tail(log) if log.is_file() else ""
+        if csv.is_file() and csv.stat().st_size > 0:
+            hung, warn = triage_hang_devices(csv.read_text(errors="replace"), chips)
+            return SweepRun(Status.HANG, f"triage {csv}", text, log, hung, warnings + warn, dev_now, devs, opts)
+        if rc == TIMEOUT_RC:  # no triage: a slow run, not a hang (HANG only from a triage CSV)
+            why = f"timeout after {timeout:g} s" if timeout is not None else "timeout"
+            return SweepRun(Status.FAIL, why, text, log, [], warnings, dev_now, devs, opts)
+        nd, warn = nd_report_devices(text, chips)
+        why = child_failure(text, rc)
+        return SweepRun(Status.FAIL if nd else Status.PASS, why, text, log, nd, warnings + warn, dev_now, devs, opts)
+
+    def _sweep_pass(
+        self, a: Attempt, key, run: "SweepRun", label: str, clocks: list[int], offsets: tuple[int, ...]
+    ) -> list[int]:
+        """Record one sweep pass for the chip key names on its attempt; return the clocks with ND (or the hang) at VDD
+        +0."""
+        target = a.extra["target"]
+        dev = run.dev_now.get(key)
+        if dev is None:
+            why = "not on the bus after the reset" if run.devs else run.why
+            a.details.append(f"WARNING {label}: {_chip_name(target)} {why}")
+            a.extra.setdefault("no_summary", {})[label] = why
+            a.details += run.warnings
+            return []
+        me = {**target, "dev": dev}
+        mine = [x for x in run.devices if _same_chip(x, me)]
         if label == "sweep":
-            a.log, a.devices = str(log), c.devices
-            a.details += [_device_line(x, None if c.nd else c.why) for x in c.devices]
-        points = [{**p, "pass": label, "result": "ND" if p["k"] else "PASS"} for p in sweep_points(text)]
-        if c.status == Status.HANG:
+            a.log, a.devices = str(run.log), mine
+            a.details += [_device_line(x) for x in mine]
+            others = [_chip_name(x) for x in run.devices if x not in mine]
+            if others:
+                what = "hung" if run.status == Status.HANG else "ND"
+                a.details.append(f"also {what} in this run: {', '.join(others)}")
+        points = [{**p, "pass": label, "result": "ND" if p["k"] else "PASS"} for p in sweep_points(run.text, dev)]
+        if run.status == Status.HANG:
             # The killed process never logs its summary: the hang point is the last step it started.
             steps = [(m, o) for m in clocks for o in offsets]
-            last = sweep_last_step(text)
+            last = sweep_last_step(run.text)
+            hung = [x for x in run.devices if x.get("hung")]
+            h = {"pass": label, "devices": sorted(x["dev"] for x in hung)}
+            h["chips"] = [_chip_name(x) for x in sorted(hung, key=lambda x: x["dev"])]
+            # triage that names no device cannot clear this one
+            h["this_chip"] = not hung or any(_same_chip(x, me) for x in hung)
             if last and last[0] <= len(steps):
                 mhz, off = steps[last[0] - 1]
                 points.append({"mhz": mhz, "offset": off, "pass": label, "result": "HANG"})
-                a.extra["hung_at"] = {"mhz": mhz, "offset": off, "pass": label}
-            else:
-                a.extra["hung_at"] = {"pass": label}
+                h = {"mhz": mhz, "offset": off} | h
+            a.extra["hung_at"] = h
         elif not points:
-            a.details.append(f"WARNING {label}: no VF sweep summary in {log} ({c.why})")
+            a.details.append(f"WARNING {label}: no VF sweep summary for {_chip_name(me)} in {run.log} ({run.why})")
+            a.extra.setdefault("no_summary", {})[label] = run.why
         a.extra["points"] += points
-        a.details += c.warnings
+        a.details += run.warnings
         return sorted({p["mhz"] for p in points if p["offset"] == 0 and p["result"] in ("ND", "HANG")})
 
     def _sweep_verdict(self, a: Attempt, margin: bool) -> None:
         pts = a.extra["points"]
-        sweep = [p for p in pts if p["pass"] == "sweep"]
-        failing = sorted({p["mhz"] for p in sweep if p["result"] == "ND"})
-        if "hung_at" in a.extra:
-            h = a.extra["hung_at"]
-            where = f" at {h['mhz']} MHz VDD +{h['offset']} mV" if "mhz" in h else ""
+        failing = sorted({p["mhz"] for p in pts if p["pass"] == "sweep" and p["result"] == "ND"})
+        sweep = [p for p in pts if p["pass"] == "sweep" and p["result"] != "HANG"]  # measured points only
+        h = a.extra.get("hung_at")
+        where = (f" at {h['mhz']} MHz VDD +{h['offset']} mV" if "mhz" in h else "") if h else ""
+        if h and h["this_chip"]:
+            who = f" (triage: {', '.join(h['chips'])})" if h["chips"] else ""
             a.status, a.extra["verdict"] = Status.HANG, "HANG"
-            a.reason = f"hang in the {h['pass']} pass{where}" + (f"; ND at {failing} MHz" if failing else "")
+            a.reason = f"hang in the {h['pass']} pass{where}{who}" + (f"; ND at {failing} MHz" if failing else "")
             return
+        # Another chip hung the shared run: judge this one on the points it has, never as HANG
+        other = f"; the {h['pass']} pass hung{where} on {', '.join(h['chips'])}" if h else ""
+        if skipped := a.extra.get("margin_skipped"):
+            other += f"; margin pass skipped: {skipped}"
         if not sweep:
+            why = a.extra.get("no_summary", {}).get("sweep")
             a.status, a.extra["verdict"] = Status.FAIL, "NO_DATA"
-            a.reason = "no VF sweep summary in the log"
+            a.reason = "no VF sweep summary in the log" + (f" ({why})" if why else "") + other
             return
         if not failing:
             a.status, a.extra["verdict"] = Status.WARN, "NOT_REPRODUCED"
-            a.reason = f"no ND at {a.extra['freqs']} MHz on the chip alone"
+            a.reason = f"no ND at {a.extra['freqs']} MHz in the sweep{other}"
             return
         if not margin:
             a.status, a.extra["verdict"] = Status.FAIL, "ND"
-            a.reason = f"ND at {failing} MHz"
+            a.reason = f"ND at {failing} MHz{other}"
             return
         margin_pts = [p for p in pts if p["pass"] == "margin"]
         a.extra["margin"] = {str(m): margin_verdict(margin_pts, m) for m in failing}
@@ -858,8 +1012,10 @@ class Runner:
         )
         a.extra["verdict"] = verdict
         a.status = Status.WARN if verdict == "NOT_REPRODUCED" else Status.FAIL
-        a.reason = f"{verdict}: ND at {failing} MHz; VDD margin " + ", ".join(
-            f"{m} MHz {v}" for m, v in a.extra["margin"].items()
+        a.reason = (
+            f"{verdict}: ND at {failing} MHz; VDD margin "
+            + ", ".join(f"{m} MHz {v}" for m, v in a.extra["margin"].items())
+            + other
         )
 
     def _skip_pin(self, state: StepState, fb: Fallback, why: str, extra: dict, warn: bool = False) -> None:

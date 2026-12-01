@@ -273,25 +273,38 @@ def classify_gtest(report: dict | None, log_text: str, rc: int) -> Result:
     return Result(Status.PASS, f"{len(tests)} passed")
 
 
-# op_test_base._log_sweep_summary, per-device form (a one-chip run always logs it): one line per (clock, VDD offset).
+# op_test_base._log_sweep_summary: one line per (clock, VDD offset) and forced device, or on a mesh where every device
+# was forced, one "all N devices" line per point and device lines only for the devices that failed at it.
 _SWEEP_POINT = re.compile(
     r"AICLK\s+(?P<mhz>\d+) MHz VDD \+\s*(?P<offset>\d+) mV dev (?P<dev>\d+) \| ND (?P<k>\d+)/(?P<n>\d+) \[[^\]]*\] \| "
     r"VCORE set (?P<vcore>\d+) mV(?: \| during step VCORE (?P<vmin>\d+)/\d+/\d+ mV)?"
+)
+_SWEEP_ALL = re.compile(
+    r"AICLK\s+(?P<mhz>\d+) MHz VDD \+\s*(?P<offset>\d+) mV all \d+ devices \| \d+ failing of (?P<n>\d+) checks \| "
 )
 # op_test_base._start_sweep_step label, in every clock / VDD line it logs when a step starts.
 _SWEEP_STEP = re.compile(r"VF sweep: step (\d+)/(\d+) \(iterations")
 
 
-def sweep_points(log_text: str) -> list[dict]:
-    """Every (clock, VDD offset) point the sweep summary lists for device 0, in sweep order."""
-    out = []
-    for m in _SWEEP_POINT.finditer(log_text):
-        if m["dev"] != "0":
+def sweep_points(log_text: str, dev: int = 0) -> list[dict]:
+    """Every (clock, VDD offset) point the sweep summary lists for device dev, in sweep order. A point with only an
+    "all N devices" line passed on dev: no ND, and no VCORE of its own in the log."""
+    out, at = [], {}
+    for m in sorted([*_SWEEP_POINT.finditer(log_text), *_SWEEP_ALL.finditer(log_text)], key=lambda m: m.start()):
+        point = (int(m["mhz"]), int(m["offset"]))
+        if "dev" not in m.groupdict():
+            at[point] = len(out)
+            out.append({"mhz": point[0], "offset": point[1], "k": 0, "n": int(m["n"])})
+            continue
+        if int(m["dev"]) != dev:
             continue
         p = {k: int(m[k]) for k in ("mhz", "offset", "k", "n", "vcore")}
         if m["vmin"]:
             p["vcore_min"] = int(m["vmin"])
-        out.append(p)
+        if point in at:
+            out[at.pop(point)] = p
+        else:
+            out.append(p)
     return out
 
 

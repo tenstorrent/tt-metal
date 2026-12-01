@@ -15,7 +15,7 @@ RUNNERS = ("pytest", "each_chip", "gtest")
 CHECKS = ("nd_report", "run_to_run", "core_sweep", "gtest")
 TOP_FIELDS = ("version", "hang_secs", "reset", "smi", "collect", "fallbacks", "steps")
 STEP_FIELDS = ("key", "runner", "ids", "opts", "env", "timeout", "check", "fallbacks", "note")
-# chip_id: the step's one-chip test, run with TT_VISIBLE_DEVICES=<dev> by the chip and vf_sweep fallbacks.
+# chip_id: the step's one-chip test, run with TT_VISIBLE_DEVICES=<dev> by the chip fallback.
 STEP_OPTIONAL = ("pin_id", "chip_id")
 FALLBACK_FIELDS = ("env", "opts")
 # on: first-attempt statuses that run the fallback; default both.
@@ -24,10 +24,15 @@ FALLBACK_ON = ("FAIL", "HANG")
 # pin_core reruns the step's per-chip test (pin_id) on each failing device of the first attempt. Not for each_chip:
 # its first attempt already runs every chip in its own process.
 PIN_CORE_FIELDS = ("kind", "hang_reset")
-# chip: each hung device of the first attempt alone, all at once, with env. vf_sweep: each device with ND in the first
-# attempt or in a chip fallback before it, alone, all at once, swept over freqs; clocks that fail get VDD margin.
+# chip: each hung device of the first attempt alone, all at once, with env. vf_sweep: the step's own full-mesh run
+# again, swept over freqs with AICLK/VDD forced on the devices with ND in the first attempt or a fallback before it
+# (force "failing", the default) or on every device ("all"); clocks that fail get VDD margin. A chip is swept once per
+# run; budget_s: seconds of sweeping in the whole run (null: no limit). No pass starts with less than
+# steps.MIN_SWEEP_PASS_S of it left, and a pass's timeout is cut to what is left. A step with a vf_sweep has one id.
 CHIP_FIELDS = ("kind", "env", "on")
 VF_SWEEP_FIELDS = ("kind", "freqs", "sweep_iterations", "margin", "timeout")
+VF_SWEEP_OPTIONAL = ("force", "budget_s")
+VF_FORCE = ("failing", "all")
 FALLBACK_KINDS = ("env", "pin_core", "chip", "vf_sweep")
 COMMAND_FIELDS = {"reset": ("cmd", "tries", "timeout"), "smi": ("cmd", "timeout"), "collect": ("cmd", "timeout")}
 # Selection flags pick by substring (`iter2` matches `iter25`); exact node ids only.
@@ -52,6 +57,8 @@ class Fallback:
     sweep_iterations: int | None = None
     margin: bool = False
     timeout: float | None = None
+    force: str = "failing"
+    budget_s: float | None = None
 
 
 @dataclass
@@ -115,7 +122,8 @@ def _check_step(where: str, s: dict, fallback_names) -> list[str]:
         errors.append(f"{where}: check 'gtest' needs the gtest runner")
     if s.get("runner") == "each_chip":
         if "pin_id" in s or "chip_id" in s:
-            errors.append(f"{where}: 'pin_id' is for the pytest runner; each_chip reruns its own ids on the chip")
+            k = "pin_id" if "pin_id" in s else "chip_id"
+            errors.append(f"{where}: {k!r} is for the pytest runner; each_chip reruns its own ids on the chip")
         if s.get("check") != "nd_report":
             errors.append(f"{where}: each_chip runner needs check 'nd_report'")
     ids = s.get("ids", [])
@@ -134,8 +142,14 @@ def _check_step(where: str, s: dict, fallback_names) -> list[str]:
     errors += [f"{where}: unknown fallback {f!r}" for f in s.get("fallbacks", []) if f not in fallback_names]
     for f in s.get("fallbacks", []):
         kind = fallback_names[f].get("kind", "env") if isinstance(fallback_names.get(f), dict) else "env"
-        if kind in ("chip", "vf_sweep") and "chip_id" not in s:
+        if kind == "chip" and "chip_id" not in s:
             errors.append(f"{where}: fallback {f!r} ({kind}) needs the step's 'chip_id'")
+        if kind == "vf_sweep" and s.get("runner") != "pytest":
+            errors.append(
+                f"{where}: fallback {f!r} (vf_sweep) reruns the step's pytest ids; not for {s.get('runner')!r}"
+            )
+        if kind == "vf_sweep" and isinstance(s.get("ids"), list) and len(s["ids"]) != 1:
+            errors.append(f"{where}: fallback {f!r} (vf_sweep) needs exactly one id: one sweep summary per run")
     if s.get("runner") == "each_chip":
         errors += [
             f"{where}: fallback {f!r} is pin_core, for the pytest runner; each_chip already runs each chip alone"
@@ -173,7 +187,12 @@ def _validate(raw) -> list[str]:
                 errors.append(f"fallback {name}: on must be a non-empty list of {', '.join(FALLBACK_ON)}")
             continue
         if kind == "vf_sweep":
-            errors += _fields(f"fallback {name}", fb, VF_SWEEP_FIELDS)
+            errors += _fields(f"fallback {name}", fb, VF_SWEEP_FIELDS, VF_SWEEP_OPTIONAL)
+            if fb.get("force", "failing") not in VF_FORCE:
+                errors.append(f"fallback {name}: force must be one of {', '.join(VF_FORCE)}")
+            b = fb.get("budget_s")
+            if b is not None and (isinstance(b, bool) or not isinstance(b, (int, float)) or b <= 0):
+                errors.append(f"fallback {name}: budget_s must be seconds > 0 or null")
             freqs = fb.get("freqs")
             if not isinstance(freqs, list) or not freqs or not all(type(f) is int and f > 0 for f in freqs):
                 errors.append(f"fallback {name}: freqs must be a non-empty list of MHz")
@@ -229,6 +248,8 @@ def load(path: Path) -> Config:
                 sweep_iterations=f["sweep_iterations"],
                 margin=f["margin"],
                 timeout=f["timeout"],
+                force=f.get("force", "failing"),
+                budget_s=f.get("budget_s"),
             )
         return Fallback(n, dict(f["env"]), list(f["opts"]), on=tuple(f.get("on", FALLBACK_ON)))
 

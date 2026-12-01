@@ -62,3 +62,11 @@ vf_sweep_c10u08.log
 gtest_l1_ecc_k15u02.json
   bh-glx-803-k15u02, 2026-11-29 03:55, commit daf966039cb, didt_runner weekly maxutil:all-devices gtest.json: the test
   entry with its failure text as written (backtrace cut after its first frame).
+config_every_kind.json
+  tests/didt/runner_configs/install.json at 7ff002c4f73, unchanged: every runner, check and fallback kind but vf_sweep
+  (run-to-run, core-sweep, mcast-ack-duty, pin_core). install has since become a copy of weekly.
+vf_sweep_mesh_c10u14.log
+  bh-glx-110-c10u14, 2026-12-01, the full mesh with the simulated (5,3) push fault on every chip, PR head 7ff002c4f73
+  plus the working tree: runs/e2e3/LOG_2026_12_01_20_13_bh-glx-110-c10u14_7ff002c4f73/nd/minimal_vf_sweep/sweep/log,
+  test_minimal_matmul[galaxy] --didt-vf-sweep=800,1350 --sweep-iterations=20 --vf-sweep-devices=0,...,31 (every
+  device had ND). grep -E "VF sweep: step|VF sweep summary|MHz VDD \+ *[0-9]+ mV (all|dev)|failed in|passed in".

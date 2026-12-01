@@ -41,7 +41,7 @@ when the test logs it, the failing cores. A FAIL or HANG in one step never stops
 | `python tests/didt/didt_runner.py --list` | print step keys, test ids and fallbacks, then exit |
 | `python tests/didt/didt_runner.py --co` | collect gate only: every test id must still collect; no device work |
 | `python tests/didt/didt_runner.py --only nd:ff1,nd:mcast-ack` | only these step keys (comma-separated) |
-| `python tests/didt/didt_runner.py --skip nd:core-sweep` | every step except these |
+| `python tests/didt/didt_runner.py --skip maxutil:all-devices` | every step except these |
 | `python tests/didt/didt_runner.py --config daily` | a shipped tier config by name, or `--config <file.json>`; default `weekly` |
 | `python tests/didt/didt_runner.py --out <dir>` | parent of the run dir; default `generated/didt_runner` |
 
@@ -53,7 +53,7 @@ Shipped configs, in `tests/didt/runner_configs/`:
 |---|---|---|
 | `daily` | `nd:minimal` with `throttle` and `pin_core` | exabox health check `daily` |
 | `weekly` | every step | exabox health check `weekly` and `full`; the default |
-| `install` | same as `weekly` today; kept apart because the two will diverge | deployment tests `test_runner.sh` |
+| `install` | a copy of `weekly` (a test keeps them equal); kept apart because the two may diverge | deployment tests `test_runner.sh` |
 
 ### Results
 
@@ -78,10 +78,10 @@ The `status.json` fields are listed in [runner/CLAUDE.md](runner/CLAUDE.md).
 
 | attempt | chips |
 |---|---|
-| pytest step (minimal .. core-sweep), first attempt | one pytest over the full 32-chip mesh |
+| pytest step (minimal, ff1, ...), first attempt | one pytest over the full 32-chip mesh |
 | pytest step, `throttle` | the same, full mesh |
-| pytest step, `pin_core` | the per-chip test on one failing chip; failing chips one after another |
-| `each_chip` step (mcast-ack, mcast-ack-duty), first attempt | one pytest per chip, every chip at once |
+| pytest step, `pin_core` (daily) | the per-chip test on one failing chip; failing chips one after another |
+| `each_chip` step (mcast-ack), first attempt | one pytest per chip, every chip at once |
 | `each_chip` step, `throttle_hang` | the same, every chip at once |
 
 | step type | fallback | runs after | knobs | reset before it |
@@ -108,40 +108,49 @@ The `status.json` fields are listed in [runner/CLAUDE.md](runner/CLAUDE.md).
 Gap: `throttle` on a pytest step gives one verdict for the whole mesh; only the first attempt's failing chips get a
 `pin_core`.
 
-#### weekly: chip and VF-sweep fallbacks
+#### weekly and install: throttle and VF-sweep fallbacks
 
-weekly runs every pytest step first on the full galaxy (the load that causes droop), then follows each failing chip
-alone. daily and install keep `throttle` + `pin_core`.
+weekly and install (the same file) run every pytest step on the full galaxy, the load that causes droop, and every
+fallback keeps that load: a chip alone often does not reproduce what it did in the mesh. daily keeps `throttle` +
+`pin_core`.
 
 | attempt | chips |
 |---|---|
 | first | one pytest over the full 32-chip mesh; ND names chip and cores |
-| `throttle_chip` (HANG) | the step's `chip_id` test on each hung chip, `TT_VISIBLE_DEVICES=<dev>`, all hung chips at once |
-| `vf_sweep` (ND) | the `chip_id` test on each ND chip (first attempt, or ND in `throttle_chip`), all at once, over the clocks |
-| `vf_sweep` margin | chips whose sweep failed: the failing clocks again at VDD +0/+25/+50 mV, all at once |
+| `throttle` (HANG) | the same full-mesh test with `TT_MM_THROTTLE_PERF=5`; its ND chips go on to `vf_sweep` |
+| `vf_sweep` (ND) | the same full-mesh test over the clocks, AICLK/VDD forced only on the ND chips (first attempt, or ND in `throttle`); the other chips run at the firmware's clock and voltage |
+| `vf_sweep` margin | the same again at the failing clocks, VDD +0/+25/+50 mV, forced on the chips whose sweep failed |
 
-| `throttle_chip` result | status | reason |
-|---|---|---|
-| passes | PASS | `passed alone at TT_MM_THROTTLE_PERF=5` |
-| hangs | HANG | `hang persists alone at TT_MM_THROTTLE_PERF=5` |
-| ND | FAIL | `ND alone at TT_MM_THROTTLE_PERF=5`; the chip goes on to `vf_sweep` |
+`vf_sweep` passes `--didt-vf-sweep=800,1000,1200,1350 --sweep-iterations=<the step's iterations>
+--vf-sweep-devices=<ND chips>` (OpTestBase forces AICLK and VDD through ARC on those devices; reference outputs at the
+lowest clock, taken from the cross-device majority so a chip that corrupted its own reference is still judged). Clocks
+with ND at +0 get a margin pass at the lowest clock plus those clocks with `--enable-vdd-offsets` (+0/+25/+50 mV; the
+lowest clock keeps the reference clean). `"force": "all"` in the fallback forces every device instead.
 
-`vf_sweep` passes `--didt-vf-sweep=800,1000,1200,1350 --sweep-iterations=<the step's iterations>` (OpTestBase forces
-AICLK through ARC; reference outputs at the lowest clock). Clocks with ND at +0 get a margin pass at the lowest clock
-plus those clocks with `--enable-vdd-offsets` (+0/+25/+50 mV; the lowest clock keeps the reference clean).
+A chip is swept once per run: an ND chip already swept in an earlier step gets a SKIP entry with `swept_in`.
+`budget_s` (weekly: 2700 s) bounds all sweeping in a run: no pass starts with less than 600 s of it left (a reset and
+a mesh open alone take minutes), and each pass's timeout is the fallback's `timeout` (3600 s) cut to what is left. Chips it leaves out get a SKIP entry with `budget`; a
+margin pass it stops leaves `margin_skipped` and an `INCOMPLETE` verdict. A pass that reaches its timeout without a
+triage CSV is a FAIL (`no_summary`), not a hang. When triage names the hung devices, only those get the `HANG`
+verdict; the other chips of the run are judged on the points they have.
+
+Each load gets its own sweep: chips with ND in the first attempt are swept at full load, chips with ND only in a
+later fallback (the throttled rerun after a hang) under that fallback's env and opts, and `trigger` names which (`nd` or the
+fallback). The reset before each pass can drop a chip and renumber `dev`: the runner finds each target by BDF in the
+chip set after that reset, and `forced` lists the devs it passed to `--vf-sweep-devices` in that run.
 
 | `vf_sweep` verdict | status | meaning |
 |---|---|---|
 | `MARGINAL` | FAIL | at a failing clock, +25/+50 mV pooled fail less often than +0 (one-sided Fisher exact p < 0.05) |
 | `DEFECT` | FAIL | still fails at +25/+50 mV, no significant drop: more voltage does not help |
 | `INCONCLUSIVE` | FAIL | no failure at +25/+50 mV, but too few checks for p < 0.05 |
-| `NOT_REPRODUCED` | WARN | no ND on the chip alone at any clock, or +0 did not fail again in the margin pass |
-| `HANG` | HANG | the chip hung at a forced point; `hung_at` names clock and offset |
+| `NOT_REPRODUCED` | WARN | no ND on the chip at any clock of the sweep, or +0 did not fail again in the margin pass |
+| `HANG` | HANG | the sweep hung at a forced point; `hung_at` names clock, offset and the devices triage named |
 | `INCOMPLETE` | FAIL | the margin pass has no +0 or no offset point at a failing clock (VDD limit, early stop) |
 
 Each `vf_sweep` entry in `status.json` carries `points[]` (`pass`, `mhz`, `offset`, `vcore`, `vcore_min`, `k`, `n`,
-`result` PASS/ND/HANG), `margin` (clock -> verdict) and `verdict`. All per-chip runs of one fallback share one galaxy
-reset before them; a hung chip stays wedged until the next attempt's reset.
+`result` PASS/ND/HANG), `margin` (clock -> verdict), `verdict`, `force` and `forced`. Each pass is one full-mesh run
+after a galaxy reset; every swept chip of the step reads its own points from that run's summary.
 
 `maxutil:all-devices` runs `unit_tests_didt_max_util` (gtest runner, needs `--build-metal-tests`): full-grid compute
 at 92 % FPU with active-ETH DRAM streaming on every chip. It checks FPU utilization and bandwidth, not outputs, so it

@@ -62,7 +62,15 @@ Read by the tests the runner launches, never imported by `runner/`:
   `steps`. Never rename or drop a gwdt key: `build-gwdt-sweep` renders the file unchanged.
 - `chips[]`: host snapshot before the run, `dev bdf tray asic asic_id kmd`; `dev` = BDF rank on the host.
 - Step: `key status reason details log start end devices fallbacks[]`. A fallback adds `name env opts` in front,
-  plus its own kind fields (`pin_core`: `target trigger cores iterations loop`).
+  plus its own kind fields:
+  - `pin_core`: `target trigger cores iterations loop`.
+  - `chip`: `target trigger iterations`.
+  - `vf_sweep`: `target trigger force forced freqs sweep_iterations points[] margin margin_clocks verdict`, plus
+    `hung_at` (`pass mhz offset devices chips this_chip`) after a hang, `no_summary` (pass -> why) when a pass logged
+    no summary and `margin_skipped` when the budget, or a failed reset, stopped the margin pass. `trigger`: `nd` (first attempt) or the
+    fallback whose ND it is; `forced`: the devs passed to `--vf-sweep-devices` after that pass's reset.
+    `points[]`: `pass mhz offset k n result`, with `vcore vcore_min` when the device has its own summary line.
+  - A skipped `vf_sweep` entry: `target trigger` and `swept_in` (already swept in that step) or `budget`.
 - `status`: `PENDING RUN PASS WARN FAIL HANG SKIP`. `details`: one line per failing device, then GDDR lines.
 - `devices[]`: failing devices of that attempt only, empty on PASS. Fields the source does not give are left out.
 
@@ -106,8 +114,8 @@ Read by the tests the runner launches, never imported by `runner/`:
 
 ## Fallbacks and step two
 
-- Today: `throttle` (`TT_MM_THROTTLE_PERF=5`), then `pin_core` on every pytest step; `throttle_hang` on `each_chip`
-  steps.
+- Today: daily `throttle` (`TT_MM_THROTTLE_PERF=5`), then `pin_core`; weekly and install `throttle` on a hang,
+  then `vf_sweep` on every pytest step; `throttle_hang` on `each_chip` steps.
 - `pin_core`: each failing device of the first attempt (hung, or with ND data) reruns alone via the step's `pin_id`
   with `DIDT_DEVICE_ID=<dev>`, at twice the iterations and at least the original attempt's loop time
   (`DIDT_MIN_LOOP_SECONDS`, honoured by `op_test_base.run_op_test`; read from the original log's iteration debug
@@ -118,11 +126,15 @@ Read by the tests the runner launches, never imported by `runner/`:
 - Step two direction, in this order: galaxy -> chip -> core -> voltage/frequency.
   - `per_chip`: done as `pin_core`.
   - `per_core`: core sweep on that chip.
-  - `vf_sweep`: done. OpTestBase `--didt-vf-sweep` / `--sweep-iterations` / `--enable-vdd-offsets` force AICLK and
-    VDD through ARC on the chips the test opens; the fallback runs the step's `chip_id` (1-chip id) with
-    `TT_VISIBLE_DEVICES=<dev>` per ND chip, all at once, then a VDD-margin pass on the clocks that failed.
-- `chip` kind (`throttle_chip`): each hung device alone via `chip_id`, all at once, with the fallback's env. Its ND
-  devices feed `vf_sweep` (trigger `hang`).
+  - `vf_sweep`: done. The step's own full-mesh ids again with `--didt-vf-sweep` / `--sweep-iterations` /
+    `--vf-sweep-devices=<ND chips>` (OpTestBase forces AICLK and VDD through ARC on those devices only; the workload
+    still runs on every chip), then a VDD-margin pass (`--enable-vdd-offsets`) on the clocks that failed. Never a chip
+    alone: one chip often does not reproduce the mesh's ND (c07u08 dev 21). `force: "all"` forces every device. A
+    chip is swept once per run (`Runner.swept`). `budget_s` bounds the run's sweeping (`Runner.sweep_spent`): no pass
+    starts with less than `MIN_SWEEP_PASS_S` (600 s) left, each pass's timeout is cut to what is left. One sweep per
+    load (first attempt, or an `env`/`chip` fallback's env and opts; pin_core adds no load). Only one pytest id per
+    step with a `vf_sweep` (one sweep summary per run). Targets are found by BDF after each reset (`SweepRun.dev_now`).
+- `chip` kind: each hung device alone via `chip_id`, all at once, with the fallback's env. No shipped tier uses it.
 - One galaxy reset before each parallel batch; no single-chip reset while other chips run.
 - `gtest` runner: ids `<binary>::<gtest filter>`; the collect gate lists the binary; JSON report decides (skip or no
   test = FAIL). Hang = triage CSV, as pytest.

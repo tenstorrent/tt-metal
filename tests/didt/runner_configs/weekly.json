@@ -25,11 +25,11 @@
         "HANG"
       ]
     },
-    "throttle_chip": {
-      "kind": "chip",
+    "throttle": {
       "env": {
         "TT_MM_THROTTLE_PERF": "5"
       },
+      "opts": [],
       "on": [
         "HANG"
       ]
@@ -44,7 +44,9 @@
       ],
       "sweep_iterations": null,
       "margin": true,
-      "timeout": 3600
+      "timeout": 3600,
+      "force": "failing",
+      "budget_s": 2700
     },
     "util_throttle": {
       "env": {
@@ -69,11 +71,10 @@
       "timeout": null,
       "check": "nd_report",
       "fallbacks": [
-        "throttle_chip",
+        "throttle",
         "vf_sweep"
       ],
-      "note": "minimal matmul on all 32 chips; settings of the gwdt matmul:minimal step",
-      "chip_id": "tests/didt/test_minimal_matmul.py::test_minimal_matmul[blackhole-bf16_HiFi2-1chips]"
+      "note": "minimal matmul on all 32 chips; settings of the gwdt matmul:minimal step"
     },
     {
       "key": "nd:ff1",
@@ -90,11 +91,10 @@
       "timeout": null,
       "check": "nd_report",
       "fallbacks": [
-        "throttle_chip",
+        "throttle",
         "vf_sweep"
       ],
-      "note": "FF1 matmul without gelu; settings of the gwdt matmul:ff1 step",
-      "chip_id": "tests/didt/test_ff1_matmul.py::test_ff1_matmul[blackhole-1chips-without_gelu]"
+      "note": "FF1 matmul without gelu; settings of the gwdt matmul:ff1 step"
     },
     {
       "key": "nd:lm-head",
@@ -111,11 +111,10 @@
       "timeout": null,
       "check": "nd_report",
       "fallbacks": [
-        "throttle_chip",
+        "throttle",
         "vf_sweep"
       ],
-      "note": "LM head matmul; not in gwdt, iterations and interval as ff1",
-      "chip_id": "tests/didt/test_lm_head_matmul.py::test_lm_head_matmul[blackhole-1chips]"
+      "note": "LM head matmul; not in gwdt, iterations and interval as ff1"
     },
     {
       "key": "nd:duty-cycle-bursty-5",
@@ -135,15 +134,13 @@
       "timeout": null,
       "check": "nd_report",
       "fallbacks": [
-        "throttle_chip",
+        "throttle",
         "vf_sweep"
       ],
-      "note": "bursty matmul, 5 non-matmul loops per 1000 matmul reps; settings of the gwdt step",
-      "chip_id": "tests/didt/test_duty_cycle.py::test_duty_cycle[blackhole-duty-5-rep-1000x-1chips]"
+      "note": "bursty matmul, 5 non-matmul loops per 1000 matmul reps; settings of the gwdt step"
     },
     {
       "key": "nd:sdxl-conv-unet-resnet-2560x1280",
-      "chip_id": "tests/didt/test_sdxl_conv.py::test_sdxl_conv[blackhole-1chips-device_params0-unet_resnet_2560x1280]",
       "runner": "pytest",
       "ids": [
         "tests/didt/test_sdxl_conv.py::test_sdxl_conv[blackhole-galaxy-device_params0-unet_resnet_2560x1280]"
@@ -157,14 +154,13 @@
       "timeout": null,
       "check": "nd_report",
       "fallbacks": [
-        "throttle_chip",
+        "throttle",
         "vf_sweep"
       ],
       "note": "SDXL conv unet_resnet_2560x1280, same conv on all 32 chips at once (inputs replicated): highest conv FLOPs util (about 69 % HiFi2, 55 % of the chip) in 0.33 ms bursts"
     },
     {
       "key": "nd:sdxl-conv-vae-upsample-512",
-      "chip_id": "tests/didt/test_sdxl_conv.py::test_sdxl_conv[blackhole-1chips-device_params0-vae_upsample_512]",
       "runner": "pytest",
       "ids": [
         "tests/didt/test_sdxl_conv.py::test_sdxl_conv[blackhole-galaxy-device_params0-vae_upsample_512]"
@@ -178,7 +174,7 @@
       "timeout": null,
       "check": "nd_report",
       "fallbacks": [
-        "throttle_chip",
+        "throttle",
         "vf_sweep"
       ],
       "note": "SDXL conv vae_upsample_512, same conv on all 32 chips at once (inputs replicated): device busy about 96 % for 42 ms per call; sliced DRAM path (PaddedSlice, SliceWrite)"

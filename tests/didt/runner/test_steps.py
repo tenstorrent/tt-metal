@@ -17,9 +17,11 @@ from tests.didt.runner.config import load
 from tests.didt.runner.steps import INSPECTOR_PORT_BASE, base_env, double_iterations, run, sh, sh_all, triage_env
 
 TESTDATA = Path(__file__).parent / "testdata"
-SHIPPED = Path(__file__).parents[1] / "runner_configs" / "install.json"
+# The runner, check and fallback kinds the shipped tiers no longer all use, frozen (install was this file until it
+# became weekly). The gtest runner and the vf_sweep and chip fallbacks are in test_vf_sweep.py.
+EVERY_KIND = TESTDATA / "config_every_kind.json"
 TRAY_BUS_HIGH = {1: 0x0, 2: 0x4, 3: 0xC, 4: 0x8}
-CFG = load(SHIPPED)
+CFG = load(EVERY_KIND)
 KEYS = [s.key for s in CFG.steps]
 IDS = {s.key: s.ids[0] for s in CFG.steps}
 
@@ -79,7 +81,8 @@ def read_csv(name: str) -> str:
 
 class FakeShell:
     """Stands in for every command the runner launches. outcomes: attempt dir (relative to the run dir) ->
-    pass | fail | hang | timeout | raise. Collect output mimics pytest: one missing id hides the whole listing."""
+    pass | fail | hang | timeout | raise, or (log text, exit code). Collect output mimics pytest: one missing id hides
+    the whole listing."""
 
     def __init__(self, run_dir, outcomes=None, missing=(), reset_fail=(), smi=None):
         self.run_dir, self.outcomes, self.missing = run_dir, outcomes or {}, set(missing)
@@ -105,6 +108,15 @@ class FakeShell:
             log.write_text(json.dumps(self.smi.get(rel, {"device_info": []})))
             return 0
         outcome = self.outcomes.get(rel, "pass")
+        if isinstance(outcome, tuple):  # (log text, exit code); 137 is the hang hook's kill, with its triage CSV
+            text, rc = outcome
+            if rc == 137:
+                csv = re.search(r"--llm-output-path=(\S+);", env["TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE"]).group(
+                    1
+                )
+                Path(csv).write_text((TESTDATA / "crash_triage_hang.csv").read_text())
+            log.write_text(text)
+            return rc
         if outcome == "raise":
             raise OSError("disk full")
         if outcome == "interrupt":
@@ -473,7 +485,7 @@ def test_cli_unknown_only_key_exit_2(capsys):
 
 
 def test_cli_list_prints_keys(capsys):
-    assert main(["--config", "install", "--list"]) == 0
+    assert main(["--config", str(EVERY_KIND), "--list"]) == 0
     out = capsys.readouterr().out
     assert all(k in out for k in KEYS) and IDS["nd:ff1"] in out and "throttle" in out
 
@@ -486,7 +498,7 @@ def test_cli_bad_config_exit_2(tmp_path, capsys):
 
 
 def test_cli_empty_selection_exit_2(capsys):
-    assert main(["--config", "install", "--skip", ",".join(KEYS)]) == 2
+    assert main(["--config", str(EVERY_KIND), "--skip", ",".join(KEYS)]) == 2
     assert "no steps selected" in capsys.readouterr().err
 
 

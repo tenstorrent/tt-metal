@@ -11,8 +11,8 @@ import pytest
 
 from tests.didt.runner.config import ConfigError, load
 
-SHIPPED = Path(__file__).parents[1] / "runner_configs" / "install.json"
-WEEKLY = SHIPPED.parent / "weekly.json"
+CONFIGS = Path(__file__).parents[1] / "runner_configs"
+WEEKLY = CONFIGS / "weekly.json"
 
 STEP = {
     "key": "nd:x",
@@ -57,9 +57,6 @@ def _with_step(**changes):
     return cfg
 
 
-CONFIGS = SHIPPED.parent
-
-
 def test_every_shipped_tier_loads():
     assert sorted(p.stem for p in CONFIGS.glob("*.json")) == ["daily", "install", "weekly"]
     for path in CONFIGS.glob("*.json"):
@@ -67,109 +64,98 @@ def test_every_shipped_tier_loads():
 
 
 def test_daily_is_minimal_matmul_with_its_fallbacks():
-    weekly = {s.key: s for s in load(SHIPPED).steps}
+    weekly = {s.key: s for s in load(WEEKLY).steps}
     daily = load(CONFIGS / "daily.json")
     assert [s.key for s in daily.steps] == ["nd:minimal"]
     s = daily.steps[0]
     assert [f.name for f in s.fallbacks] == ["throttle", "pin_core"]
-    assert (s.ids, s.opts, s.env, s.pin_id) == (
-        weekly["nd:minimal"].ids,
-        weekly["nd:minimal"].opts,
-        weekly["nd:minimal"].env,
-        weekly["nd:minimal"].pin_id,
+    assert (s.ids, s.opts, s.env) == (weekly["nd:minimal"].ids, weekly["nd:minimal"].opts, weekly["nd:minimal"].env)
+    assert s.pin_id == (
+        "tests/didt/test_minimal_matmul.py::test_specific_chip_minimal_matmul[blackhole-bf16_HiFi2-galaxy-galaxy_chip_0]"
     )
-    assert daily.hang_secs == load(SHIPPED).hang_secs
+    assert daily.steps[0].fallbacks[0].on == ("FAIL", "HANG")
+    assert daily.steps[0].fallbacks[1].hang_reset == {"cmd": "tt-smi -r", "timeout": 600}
+    assert daily.hang_secs == load(WEEKLY).hang_secs
+
+
+def test_install_is_weekly():
+    """The deployment suite runs what the weekly health check runs."""
+    assert (CONFIGS / "install.json").read_bytes() == WEEKLY.read_bytes()
 
 
 def test_weekly_steps_and_fallbacks():
     c = load(WEEKLY)
     keys = [s.key for s in c.steps]
-    assert keys[:4] == ["nd:minimal", "nd:ff1", "nd:lm-head", "nd:duty-cycle-bursty-5"]
-    assert keys[-2:] == ["nd:mcast-ack", "maxutil:all-devices"]
-    assert not {"nd:run-to-run", "nd:core-sweep", "nd:mcast-ack-duty"} & set(keys)
-    conv = [s for s in c.steps if s.key.startswith("nd:sdxl-conv-")]
-    assert conv and all("galaxy" in s.ids[0] and "1chips" in s.chip_id for s in conv)
+    assert keys == [
+        "nd:minimal",
+        "nd:ff1",
+        "nd:lm-head",
+        "nd:duty-cycle-bursty-5",
+        "nd:sdxl-conv-unet-resnet-2560x1280",
+        "nd:sdxl-conv-vae-upsample-512",
+        "nd:mcast-ack",
+        "maxutil:all-devices",
+    ]
     for s in c.steps:
         if s.runner == "pytest":
-            assert [(f.name, f.kind) for f in s.fallbacks] == [("throttle_chip", "chip"), ("vf_sweep", "vf_sweep")]
-            assert s.chip_id and "1chips" in s.chip_id and not s.pin_id
-    sweep = c.steps[0].fallbacks[1]
+            assert ("galaxy" in s.ids[0] or "-all]" in s.ids[0]) and not s.pin_id and not s.chip_id
+            assert [(f.name, f.kind) for f in s.fallbacks] == [("throttle", "env"), ("vf_sweep", "vf_sweep")]
+    throttle, sweep = c.steps[0].fallbacks
+    assert throttle.env == {"TT_MM_THROTTLE_PERF": "5"} and throttle.on == ("HANG",)
     assert sweep.freqs == (800, 1000, 1200, 1350) and sweep.margin and sweep.sweep_iterations is None
-    chip = c.steps[0].fallbacks[0]
-    assert chip.env == {"TT_MM_THROTTLE_PERF": "5"} and chip.on == ("HANG",)
+    assert (sweep.force, sweep.budget_s, sweep.timeout) == ("failing", 2700, 3600)
+    assert c.steps[3].env == {
+        "TT_MESH_GRAPH_DESC_PATH": "tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_mesh_graph_descriptor.textproto"
+    }
+    ack = c.steps[-2]
+    assert (ack.runner, ack.env, ack.timeout) == ("each_chip", {"MATMUL_ITERS": "10"}, 1800)
+    (fb,) = ack.fallbacks
+    assert (fb.name, fb.kind, fb.on) == ("throttle_hang", "env", ("HANG",))
+    assert fb.env == {"TT_MM_THROTTLE_PERF": "5", "MATMUL_ITERS": "100"}
     mu = c.steps[-1]
     assert (mu.runner, mu.check, [f.name for f in mu.fallbacks]) == ("gtest", "gtest", ["util_throttle"])
     assert mu.ids == ["build/test/didt/unit_tests_didt_max_util::MeshDispatchFixture.MaxUtilWorkload_AllDevices"]
     assert mu.fallbacks[0].env == {"MAX_UTIL_FPU_UTILIZATION_PCT": "50"}
 
 
-def test_shipped_config_steps():
-    c = load(SHIPPED)
-    assert [s.key for s in c.steps] == [
-        "nd:minimal",
-        "nd:ff1",
-        "nd:lm-head",
-        "nd:duty-cycle-bursty-5",
-        "nd:run-to-run",
-        "nd:core-sweep",
-        "nd:mcast-ack",
-        "nd:mcast-ack-duty",
-    ]
-    pytest_steps = [s for s in c.steps if s.runner == "pytest"]
-    assert len(pytest_steps) == 6 and all(
-        [f.name for f in s.fallbacks] == ["throttle", "pin_core"] for s in pytest_steps
+def _sweep_cfg(**fb):
+    cfg = copy.deepcopy(BASE)
+    sweep = {"kind": "vf_sweep", "freqs": [800, 1350], "sweep_iterations": None, "margin": True, "timeout": 60}
+    cfg["fallbacks"]["vf_sweep"] = {**sweep, **fb}
+    cfg["steps"][0]["fallbacks"] = ["throttle", "vf_sweep"]
+    return cfg
+
+
+def test_vf_sweep_force_and_budget_load(tmp_path):
+    path = tmp_path / "c.json"
+    path.write_text(json.dumps(_sweep_cfg(force="all", budget_s=600)))
+    fb = load(path).steps[0].fallbacks[1]
+    assert (fb.force, fb.budget_s) == ("all", 600)
+    path.write_text(json.dumps(_sweep_cfg()))
+    fb = load(path).steps[0].fallbacks[1]
+    assert (fb.force, fb.budget_s) == ("failing", None)
+
+
+def test_vf_sweep_bad_force_and_budget(tmp_path):
+    errors = _errors(tmp_path, _sweep_cfg(force="one", budget_s=0))
+    assert "fallback vf_sweep: force must be one of failing, all" in errors
+    assert "fallback vf_sweep: budget_s must be seconds > 0 or null" in errors
+
+
+def test_vf_sweep_needs_a_pytest_step(tmp_path):
+    cfg = _sweep_cfg()
+    cfg["steps"][0] |= {"runner": "each_chip", "fallbacks": ["vf_sweep"]}
+    assert "nd:x: fallback 'vf_sweep' (vf_sweep) reruns the step's pytest ids; not for 'each_chip'" in _errors(
+        tmp_path, cfg
     )
-    assert c.steps[0].fallbacks[0].env == {"TT_MM_THROTTLE_PERF": "5"} and c.steps[0].fallbacks[0].on == (
-        "FAIL",
-        "HANG",
+
+
+def test_vf_sweep_needs_one_id(tmp_path):
+    cfg = _sweep_cfg()
+    cfg["steps"][0]["ids"] = ["tests/didt/x.py::t[p]", "tests/didt/x.py::t[q]"]
+    assert "nd:x: fallback 'vf_sweep' (vf_sweep) needs exactly one id: one sweep summary per run" in _errors(
+        tmp_path, cfg
     )
-    pin = c.steps[0].fallbacks[1]
-    assert pin.kind == "pin_core" and pin.hang_reset == {"cmd": "tt-smi -r", "timeout": 600}
-    for key in ("nd:mcast-ack", "nd:mcast-ack-duty"):
-        (fb,) = next(s for s in c.steps if s.key == key).fallbacks
-        assert (fb.name, fb.kind, fb.on) == ("throttle_hang", "env", ("HANG",))
-        assert fb.env == {"TT_MM_THROTTLE_PERF": "5", "MATMUL_ITERS": "100"}
-
-
-def test_shipped_pin_ids():
-    pins = {s.key: s.pin_id for s in load(SHIPPED).steps}
-    assert pins == {
-        "nd:minimal": "tests/didt/test_minimal_matmul.py::test_specific_chip_minimal_matmul"
-        "[blackhole-bf16_HiFi2-galaxy-galaxy_chip_0]",
-        "nd:ff1": "tests/didt/test_ff1_matmul.py::test_specific_chip_ff1_matmul[blackhole-galaxy_chip_0-without_gelu]",
-        "nd:lm-head": "tests/didt/test_lm_head_matmul.py::test_specific_chip_lm_head_matmul"
-        "[blackhole-galaxy-logical_chip_0_]",
-        "nd:duty-cycle-bursty-5": "tests/didt/test_duty_cycle.py::test_specific_chip_duty_cycle"
-        "[blackhole-duty-5-rep-1000x-galaxy-galaxy_chip_0]",
-        "nd:run-to-run": None,
-        "nd:core-sweep": None,
-        "nd:mcast-ack": None,
-        "nd:mcast-ack-duty": None,
-    }
-
-
-def test_shipped_config_matches_spec_table():
-    c = {s.key: s for s in load(SHIPPED).steps}
-    m = c["nd:minimal"]
-    assert m.ids == ["tests/didt/test_minimal_matmul.py::test_minimal_matmul[blackhole-bf16_HiFi2-galaxy]"]
-    assert m.opts == ["--didt-workload-iterations=1000", "--determinism-check-interval=50", "--timeout=0"]
-    assert m.timeout is None and m.check == "nd_report" and m.runner == "pytest"
-    assert c["nd:duty-cycle-bursty-5"].env == {
-        "TT_MESH_GRAPH_DESC_PATH": "tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_mesh_graph_descriptor.textproto"
-    }
-    assert c["nd:run-to-run"].env == {"TT_DET_SWEEP_ITERS": "10"}
-    assert c["nd:core-sweep"].env == {"TT_SWEEP_ITERS": "10", "TT_SWEEP_MODE": "grid", "TT_SWEEP_GRID": "11x10"}
-    ack, duty = c["nd:mcast-ack"], c["nd:mcast-ack-duty"]
-    assert ack.runner == duty.runner == "each_chip"
-    assert ack.env == duty.env == {"MATMUL_ITERS": "10"}
-    assert ack.opts == duty.opts == ["-p", "no:cacheprovider", "--timeout=0"]
-    assert ack.timeout == duty.timeout == 1800 and ack.check == duty.check == "nd_report"
-    assert ack.ids == [
-        "tests/didt/test_mm_mcast_write_ack_failure.py::test_mm_mcast_write_ack_failure_scan[blackhole-1x1]"
-    ]
-    assert duty.ids == [
-        "tests/didt/test_mm_mcast_write_ack_failure.py::test_mm_mcast_write_ack_failure_duty[blackhole-1x1]"
-    ]
 
 
 def test_config_identity(tmp_path):
