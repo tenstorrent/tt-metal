@@ -1,10 +1,88 @@
 {
-  "_how": "look by AI on stills (full-size crops at frames 40, 120, 200 beside the dense anchor and dddd, and the 8-frame sheets), 09:35 PST 12-01, after RULE.txt; 'harsher' is filled in once the learned clip of the same first pass exists",
-  "b-p4x896-s3": {"softer": false, "artifact": true, "note": "not softer; fur harder and darker than the anchor; faint second outline on the alley's meter boxes and cables (frame 200), toes read as stripes; no tile seam, no ghost frame"},
-  "b-p4x896-s2": {"softer": false, "artifact": false, "note": "not softer; fur harder and darker than the anchor; alley clean on the three crops; no tile seam, no ghost frame"},
-  "b-p4x736-s3": {"softer": false, "artifact": true, "note": "not softer; ghost double contours: an arc beside the hedgehog's ear, a doubled nose and reel edge, doubled meter boxes, cables, door frame and a halo round the pot in the alley; no tile seam"},
-  "b-p4x736-s2": {"softer": false, "artifact": true, "note": "not softer; the same ghost double contours as P4-736-S3, a little weaker (reel edge, meter boxes, cables, pot); no tile seam"},
-  "b-p4x640-s3": {"softer": false, "artifact": true, "note": "not softer; a hard-edged ring under the hedgehog's feet and a doubled reel edge; doubled cables and a ghost box in the alley; no tile seam"},
-  "b-p4x640-s2": {"softer": false, "artifact": true, "note": "not softer; a hard-edged ring under the hedgehog's feet; doubled cables in the alley; no tile seam"},
-  "b-p8x640-s3": {"softer": false, "artifact": true, "note": "not softer; a second chin line and a ring under the hedgehog's feet; doubled cables in the alley; no tile seam"}
+ "_how": "look by AI on stills (full-size crops at frames 40, 120, 200 beside the dense anchor and dddd, and the 8-frame sheets), 09:35 PST 12-01, after RULE.txt; 'harsher' is filled in once the learned clip of the same first pass exists",
+ "b-p4x896-s3": {
+  "softer": false,
+  "artifact": true,
+  "note": "not softer; fur harder and darker than the anchor; faint second outline on the alley's meter boxes and cables (frame 200), toes read as stripes; no tile seam, no ghost frame",
+  "ghost": true,
+  "ghost_frame": 200,
+  "ghost_note": "seen, strong: doubled lantern, door knocker, letterbox and scooter mirror, a pale halo round the seated woman (frames 160 and 200)"
+ },
+ "b-p4x896-s2": {
+  "softer": false,
+  "artifact": true,
+  "note": "not softer; fur harder and darker than the anchor; alley clean on the three crops; no tile seam, no ghost frame",
+  "ghost": true,
+  "ghost_frame": 200,
+  "ghost_note": "seen, faint: a pale second edge on the letterbox right of the door and above the door frame (frame 200); no halo round the woman"
+ },
+ "b-p4x736-s3": {
+  "softer": false,
+  "artifact": true,
+  "note": "not softer; ghost double contours: an arc beside the hedgehog's ear, a doubled nose and reel edge, doubled meter boxes, cables, door frame and a halo round the pot in the alley; no tile seam",
+  "ghost": true,
+  "ghost_frame": 160,
+  "ghost_note": "seen, strong: pale outline beside the door frame, the window, the lantern and round the woman (frame 160)"
+ },
+ "b-p4x736-s2": {
+  "softer": false,
+  "artifact": true,
+  "note": "not softer; the same ghost double contours as P4-736-S3, a little weaker (reel edge, meter boxes, cables, pot); no tile seam",
+  "ghost": true,
+  "ghost_frame": 160,
+  "ghost_note": "seen: pale outline beside the door, the lantern, the mirror and round the woman (frame 160), a little weaker than P4-736-S3"
+ },
+ "b-p4x640-s3": {
+  "softer": false,
+  "artifact": true,
+  "note": "not softer; a hard-edged ring under the hedgehog's feet and a doubled reel edge; doubled cables and a ghost box in the alley; no tile seam",
+  "ghost": true,
+  "ghost_frame": 160,
+  "ghost_note": "seen, strong: a pale halo round the woman and a doubled door knocker (frames 160 and 200)"
+ },
+ "b-p4x640-s2": {
+  "softer": false,
+  "artifact": true,
+  "note": "not softer; a hard-edged ring under the hedgehog's feet; doubled cables in the alley; no tile seam",
+  "ghost": true,
+  "ghost_frame": 160,
+  "ghost_note": "seen: a grey halo round the woman at frame 160, a doubled door knocker at frame 200"
+ },
+ "b-p8x640-s3": {
+  "softer": false,
+  "artifact": true,
+  "note": "not softer; a second chin line and a ring under the hedgehog's feet; doubled cables in the alley; no tile seam",
+  "ghost": true,
+  "ghost_frame": 200,
+  "ghost_note": "seen: a pale halo round the woman and a doubled door knocker (frames 160 and 200)"
+ },
+ "_ghost_how": "ghost outline (alley), the 09:31 PST order: look by AI on stills, 09:42 PST 12-01, on halo-<size>-{ctl,b}.f{120..200}.jpg (whole frames at half size) and ghost-<size>-<arm>.f{160,200}.jpg (dense anchor left, arm right, full size; full-size crops of the door, woman and letterbox for the two P4-896 arms). Learned arms: not yet looked at.",
+ "ctl-1344x768-anchor": {
+  "ghost": false,
+  "ghost_note": "not seen"
+ },
+ "ctl-1344x768-dddd": {
+  "ghost": false,
+  "ghost_note": "not seen"
+ },
+ "ctl-1344x768-l83": {
+  "ghost": false,
+  "ghost_note": "not seen"
+ },
+ "ctl-1344x768-b83": {
+  "ghost": true,
+  "ghost_note": "seen, faint: a pale frame round the blue door and a doubled door knocker at frame 200 (task 1100's bicubic 8 + 3 clip, as task 1102 found)"
+ },
+ "ctl-1024x768-anchor": {
+  "ghost": false,
+  "ghost_note": "not seen"
+ },
+ "ctl-1024x768-dddd": {
+  "ghost": false,
+  "ghost_note": "not seen"
+ },
+ "ctl-1024x768-o64": {
+  "ghost": false,
+  "ghost_note": "not seen"
+ }
 }

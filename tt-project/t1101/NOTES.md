@@ -33,6 +33,11 @@ Look by AI on stills (09:35 PST, `look.plain.draft.json`): no plain arm is softe
 anchor's; 6 of 7 show ghost double contours (strongest at P4-736, a ring under the feet at 640x480); P4-896-S2-plain was clean on
 the three crops. No tile seam, no ghost frame.
 
+Ghost outline (alley), plain clips and controls, by AI on stills (09:42 PST, in `look.plain.draft.json` as `ghost`, `ghost_frame`,
+`ghost_note`): seen in all 7 plain clips (strong at P4-896-S3, P4-736-S3, P4-640-S3; faint at P4-896-S2: only a second edge on the
+letterbox and above the door frame at frame 200) and, faint, in the existing bicubic 8 + 3 clip (`ctl-1344x768-b83`); not seen in
+the dense anchors, dddd, the learned 8 + 3 clip or the 1024x768 controls. The learned clips are not looked at yet.
+
 ## Orders taken after the spec
 
 - 09:06 PST: keep both upscale kinds; give the detail line for every clip; say for each plain clip whether it is 'harsher' than the
@@ -46,12 +51,22 @@ the three crops. No tile seam, no ghost frame.
   `ghost-<size>-<arm id>.f{160,200}.jpg` (anchor left, arm right, full size). In `look.json`: `"ghost": true|false` for every arm
   id and for the controls (`ctl-<size>-<kind>`), `"ghost_frame": 160|200` for the page's pair.
 
+## How the reports reach the user
+
+`ttp notify` writes to the calling run's folder and the daemon sends it when that run ends. The host worker `cpu1101c` belongs to
+run 3989, so its own send of `report2l.txt` after that run ended is not relied on (`report2l.posted` then only says the worker
+called notify). A live run sends it: `bash tt-project/t1101/send2l.sh` (checks the length, notifies, writes `report2l.sent`, notes).
+Plan: wake 1 (light) once `wait2l.sh` passes: run `send2l.sh`, then hand off `waiting` again, `wake_tier` standard, `retry_when`
+`/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/3989/cpu1101c.rc`.
+Wake 2 (standard) after the worker ended: the steps below. If `report2l.sent` is missing then, run `send2l.sh` first.
+
 ## Next steps (after job l and the last measures)
 
-1. Check `report2l.posted` (the worker sends it); if `report2l.draft.txt` was left, trim and send it with `ttp notify --severity normal`.
+1. `report2l.sent` must exist (see above); if only `report2l.draft.txt` was left, trim it under 800 characters and run `send2l.sh`.
 2. Look at the learned stills: `look-<size>-l-<scene>.f*.jpg`, `sheets-<size>-l-*`, `cmp-<size>-<scene>.f*.jpg` (plain beside learned:
    the 'harsher' call), `halo-<size>-{ctl,b,l}.f*.jpg` (ghost outline, every alley clip).
-3. Write `look.json` (the plain draft + learned arms + `harsher` + `ghost`) and `look.section.txt` (the look is by AI on stills).
+3. Write `look.json` (the plain draft, which already holds the plain clips' and controls' `ghost` calls, + the learned arms with
+   `softer`, `artifact`, `ghost`, `ghost_frame` + `harsher` for each plain arm) and `look.section.txt` (the look is by AI on stills).
 4. Put job l's id and times in `decisions.section.txt` (`LEARNED_JOB`).
 5. From a scratch folder: `python m1101.py page` (table, for-the-page/, index.html). Check TABLE.txt carries every required line.
 6. Report 3 (`ttp notify --severity normal`, under 800 characters), `ttp note` the verdict, `ttp obligation progress o379` (due
