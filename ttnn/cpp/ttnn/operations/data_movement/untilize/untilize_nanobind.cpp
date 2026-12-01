@@ -45,8 +45,8 @@ void bind_untilize(nb::module_& mod) {
                      - Layouts
                    * - BFLOAT16, FLOAT32, BFLOAT8_B, INT32, UINT32, UINT16, UINT8, INT8
                      - TILE
-                   * - ``ttnn.MX_DTYPES`` (Quasar only)
-                     - TILE
+
+                On Quasar, an input in an MX format (``ttnn.MX_DTYPES``) in TILE layout is also supported.
 
                 ``BFLOAT16`` input values must not be NaN.
 
