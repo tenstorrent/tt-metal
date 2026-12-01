@@ -37,6 +37,7 @@ SHORT = {"c4-s42": "hedgehog-s42", "ca-s6": "alley-s6"}
 SIZES = ("1344x768", "1024x768")
 LINE = {"1344x768": 9.3, "1024x768": 7.0}
 TARGET = 3.7
+GHOST = (120, 140, 160, 180, 200)  # frames looked at for the alley's ghost outline (09:31 PST order)
 FIRST = {  # first pass: name, its size, forwards, the second pass's size
     "p4x896": ("P4-896", "896x512", 4, "1344x768"), "p4x736": ("P4-736", "736x416", 4, "1344x768"),
     "p4x640": ("P4-640", "640x480", 4, "1024x768"), "p8x640": ("P8-640", "640x480", 8, "1024x768")}
@@ -280,9 +281,20 @@ def stills():
                 for i in range(0, len(got), per):  # the 8 frames of each clip, at most 3 clips a picture
                     grid([(f"{M}/stills/{fid(mid)}.jpg", "", small(label, 22)) for mid, _, label in got[i:i + per]],
                          f"{M}/stills/sheets-{size}-{u}-{cs}.{i // per + 1}.jpg", 1)
+                cols = got if u == "ctl" else [c for c in have if c[0].startswith((f"ctl-{size}-anchor", f"ctl-{size}-dddd"))] + got
+                if cs == "ca-s6":  # the pale ghost outline task 1102's look found: whole frames at half size, frames 120-200
+                    for n in GHOST:
+                        if out_of_time():
+                            return False
+                        grid([(clip, "scale=iw/2:-2,", small(label)) for _, clip, label in cols], f"{M}/stills/halo-{size}-{u}.f{n}.jpg", 3, n)
+                    for mid, clip, label in ([] if u == "ctl" else got):  # the anchor beside each arm, full size, for the page folder
+                        for n in (160, 200):
+                            if out_of_time():
+                                return False
+                            grid([(ctl_clip(size, "anchor", cs), "", big(f"dense anchor - frame {n}")), (clip, "", big(f"{label} - frame {n}"))],
+                                 f"{M}/stills/ghost-{size}-{mid.split('|')[0]}.f{n}.jpg", 2, n)
                 if u == "ctl":
                     continue
-                cols = [c for c in have if c[0].startswith((f"ctl-{size}-anchor", f"ctl-{size}-dddd"))] + got
                 for n in (40, 120, 200):  # full-size crops: anchor, dddd, the arms of this upscale kind
                     grid([(clip, crop, small(label)) for _, clip, label in cols], f"{M}/stills/look-{size}-{u}-{cs}.f{n}.jpg", 3, n)
             both = [(a, arm_clip(a[0], cs), arm_clip("l" + a[0][1:], cs)) for a in arms(size, "b")]
@@ -452,7 +464,7 @@ def verdicts():
             v["look"] = look.get(aid) or look.get(name)
         lk = v.get("look")
         if "keeps" in v and "swims" in v and lk and ("fits" in v or "fits_but" in v):
-            good = v["keeps"] and not v["soft_num"] and not lk.get("softer") and not v["swims"] and not lk.get("artifact")
+            good = v["keeps"] and not v["soft_num"] and not lk.get("softer") and not v["swims"] and not lk.get("artifact") and not lk.get("ghost")
             v["servable"] = good and v.get("fits", False)
             v["servable_but"] = good and v.get("fits_but", False)
         out[aid] = v
@@ -516,6 +528,8 @@ def words(v):
         w.append("stills: " + lk.get("note", ("softer" if lk.get("softer") else "not softer") + (", artifact" if lk.get("artifact") else ", no artifact")))
     else:
         w.append("stills not yet looked at")
+    if lk and lk.get("ghost") is not None:
+        w.append("ghost outline (alley): " + ("seen" if lk["ghost"] else "not seen"))
     if lk and lk.get("harsher") is not None:
         w.append("harsher than the learned clip of the same first pass on stills" if lk["harsher"] else "like the learned clip of the same first pass on stills")
     if "servable" in v:
@@ -534,6 +548,7 @@ def table():
     n_meas = sum(1 for a in arms() for cs in SCENES if f"{a[0]}|{cs}" in ms)
     n_run = sum(1 for a in arms() for cs in SCENES if os.path.exists(arm_clip(a[0], cs)))
     looked = os.path.exists(f"{HERE}/look.json")
+    lookj = json.load(open(f"{HERE}/look.json")) if looked else {}
     L.append("TABLE for task 1101: the shortened two-pass recipe for stream clips (Mystic 0.25 v1tm025, every forward dense,")
     L.append("ltx-rt ad0eadcc6592 on blx04). Words by RULE.txt (written 08:49 PST 12-01, before any clip was decoded).")
     L.append(f"Written {stamp()}. Clips rendered {n_run} of 28, measured {n_meas}. " +
@@ -577,22 +592,28 @@ def table():
                  f"alley x {WIN[size]['ca-s6'][0]} y {WIN[size]['ca-s6'][1]} {WIN[size]['ca-s6'][2]}x{WIN[size]['ca-s6'][3]}")
         ah, aa = nums(ms.get(f"ctl-{size}-anchor|c4-s42")), nums(ms.get(f"ctl-{size}-anchor|ca-s6"))
         dh, da = nums(ms.get(f"ctl-{size}-dddd|c4-s42")), nums(ms.get(f"ctl-{size}-dddd|ca-s6"))
-        L.append(f"  {'row':<22} {'hedgehog':<14} {'x anchor':<15} {'alley':<14} {'x dddd':<15} {'detail h / a':<14} {'noise h / a':<12} under dddd on both (h, a)")
+        L.append(f"  {'row':<22} {'hedgehog':<14} {'x anchor':<15} {'alley':<14} {'x dddd':<15} {'detail h / a':<14} {'noise h / a':<12} {'under dddd on both (h, a)':<26} ghost outline (alley)")
 
-        def row(label, hm, am):
+        def row(label, hm, am, gid=None):
+            gh = (lookj.get(gid) or {}).get("ghost")
+            gh = "-" if gh is None else ("seen" if gh else "not seen")
             h, a = nums(hm), nums(am)
             bt = ", ".join(("yes" if beats(n, d) else "no") if n and d else "-" for n, d in ((h, dh), (a, da)))
             bt = "(dddd itself)" if label.startswith("dddd as served") else bt
             det = " / ".join(f"{m['full']['detail']:.2f}" if m else "-" for m in (hm, am))
             noi = " / ".join(f"{m['full']['noise_rms']:.2f}" if m else "-" for m in (hm, am))
             L.append(f"  {label:<22} {pr(h) if h else '-':<14} {ratio(h, ah) if h and ah else '-':<15} {pr(a) if a else '-':<14} "
-                     f"{ratio(a, da) if a and da else '-':<15} {det:<14} {noi:<12} {bt}")
+                     f"{ratio(a, da) if a and da else '-':<15} {det:<14} {noi:<12} {bt:<26} {gh}")
         for k, _, what in CTL[size]:
             row({"anchor": "dense anchor", "dddd": "dddd as served", "l83": "8+3 learned (1094)", "b83": "8+3 bicubic (1100)",
-                 "o64": "dddd (task 1098)"}[k], ms.get(f"ctl-{size}-{k}|c4-s42"), ms.get(f"ctl-{size}-{k}|ca-s6"))
+                 "o64": "dddd (task 1098)"}[k], ms.get(f"ctl-{size}-{k}|c4-s42"), ms.get(f"ctl-{size}-{k}|ca-s6"), f"ctl-{size}-{k}")
         for a in arms(size):
             if vs[a[0]]["h"] or vs[a[0]]["a"]:
-                row(a[1], ms.get(f"{a[0]}|c4-s42"), ms.get(f"{a[0]}|ca-s6"))
+                row(a[1], ms.get(f"{a[0]}|c4-s42"), ms.get(f"{a[0]}|ca-s6"), a[0])
+        L.append("  ghost outline (alley): the pale second outline beside the door frame, the seated woman, the letterbox and the scooter")
+        L.append("    mirror in frames about 120-200 that task 1102's look found in plain-upscale alley clips; looked for by AI on whole-frame")
+        L.append("    stills at frames 120, 140, 160, 180, 200 ('-' = not yet looked at). By RULE.txt's 'no artifact' term a clip where it is")
+        L.append("    seen is not a servable arm.")
         for k, _, what in CTL[size]:
             L.append(f"    {k}: {what}")
         L.append("  The words, arm by arm:")
@@ -727,6 +748,26 @@ def report2(u="b"):
     T.append("Hedgehog; alley; " + ("clip time" if u == "b" else "device time without the upscale") + ". Whole frame / window, dense, crf 17. "
              + ("Stills not yet looked at; learned-upscale arms follow." if u == "b" else "Stills not yet looked at; the final table follows."))
     text = "\n".join(T) + "\n"
+    if u == "l":  # the compact wording, so that it goes out by itself under 800 characters
+        keep = [a for a in mine if vs[a[0]]["keeps"]]
+        nfit = sum(1 for a in keep if vs[a[0]].get(fit))
+        for win, tail in ((True, " Stills not yet looked at; the final table follows."), (True, ""), (False, " Windows: the table.")):
+            sp = (lambda n: pr(n).replace(" / ", "/")) if win else (lambda n: f"{n[0]:.3f}" if n else "not measured")
+            T = [f"Short two-pass, learned upscale, first numbers ({stamp()[:9]}): {len(keep) or 'none'} of {len(mine)} arms keep{'' if len(keep) != 1 else 's'} the shimmer fix"
+                 + (f", {nfit or 'none'} of them within a stream clip's time" if keep else "") + ". Times are without the upscale (host, minutes a clip)."]
+            for size in SIZES:
+                ah, da = nums(ms.get(f"ctl-{size}-anchor|c4-s42")), nums(ms.get(f"ctl-{size}-dddd|ca-s6"))
+                T.append(f"{size} ({LINE[size]:g} s; hedgehog anchor {sp(ah)}; alley dddd {sp(da)}):")
+                for a in mine:
+                    v = vs[a[0]]
+                    if v["size"] == size:
+                        sec = v["t"].get("device")
+                        T.append(f"{a[1][:-cut]}: {sp(v['h'])}, {sp(v['a'])}, {f'{sec:.1f} s' if sec else 'no steady time'}, "
+                                 + (("keeps, fits" if v.get(fit) else "keeps, slow") if v["keeps"] else "loses"))
+            T.append(f"Arm: hedgehog, alley ({'whole frame/window' if win else 'whole frame'}), device time." + tail)
+            text = "\n".join(T) + "\n"
+            if len(text) < 800:
+                break
     name = f"report{tag}.draft.txt" if u == "b" or len(text) >= 800 else f"report{tag}.txt"
     open(f"{HERE}/{name}", "w").write(text)
     print(f"{stamp()} report {tag} written as {name}: {len(text)} characters", flush=True)
@@ -794,6 +835,20 @@ def page():
                 name = f"{size}-still-frame-120-plain-left-learned-right-{v['name'][:-len(UPS[v['up']]) - 1]}.jpg"
                 shutil.copy2(pl, f"{OUT}/for-the-page/{SHORT[cs]}/{name}")
                 html.append(f"<h3>one still, frame 120: plain upscale left, learned upscale right (the same first pass and second pass)</h3><img style='width:100%' src='for-the-page/{SHORT[cs]}/{name}'>")
+            if cs == "ca-s6":
+                lk = json.load(open(f"{HERE}/look.json")) if os.path.exists(f"{HERE}/look.json") else {}
+                for u in UPS:
+                    seen = sorted((a for a in arms(size, u) if (lk.get(a[0]) or {}).get("ghost")), key=lambda a: a[0] != b)
+                    for a in seen[:1]:
+                        n = lk[a[0]].get("ghost_frame", 160)
+                        g = f"{M}/stills/ghost-{size}-{a[0]}.f{n}.jpg"
+                        if os.path.exists(g):
+                            name = f"{size}-still-frame-{n}-ghost-outline-dense-anchor-left-{a[1]}-right.jpg"
+                            shutil.copy2(g, f"{OUT}/for-the-page/{SHORT[cs]}/{name}")
+                            html.append(f"<h3>ghost outline, frame {n}: the dense anchor left, {a[1]} right (a pale second outline; seen by AI on stills)</h3>"
+                                        f"<img style='width:100%' src='for-the-page/{SHORT[cs]}/{name}'>")
+                            readme.append(f"{SHORT[cs]} {size}: {name}: the ghost outline as seen in {a[1]}; {UPS[u]} arms where it is seen: "
+                                          + ", ".join(x[1] for x in seen) + ".")
             mine = nums(m.get(f"{b}|{cs}"))
             readme.append(f"{SHORT[cs]} {size}: the two-pass clip is {v['name']} ({ {'servable': 'the best servable arm', 'servable_but': 'servable but for the port of the upscaler to the device', 'nearest': 'NOT servable, the nearest arm'}[kind]}): "
                           f"shimmer whole frame / window {pr(mine)} against all dense as served {pr(nums(m.get(f'ctl-{size}-dddd|{cs}')))} and the dense anchor "
@@ -824,7 +879,12 @@ if __name__ == "__main__":
         step("report 2", report2)
         step("report 2l", lambda: report2("l"))
         step("table", table)
+        if any(os.path.exists(f"{HERE}/report{r}.txt") and not os.path.exists(f"{HERE}/report{r}.posted") for r in ("2", "2l")):
+            print(f"{stamp()} a report waits to be sent: the side products are left for the next call", flush=True)
+            os.utime(os.path.abspath(__file__))
+            sys.exit(0)
         T0 = time.time()
+        BUDGET = None if os.path.exists(f"{HERE}/chain1101.done") else 240  # short calls while the device job may end
         todo = (("stills", stills),) if early else (("stills", stills), ("background", bg), ("pairs", pairs))
         left = [what for what, fn in todo if step(what, fn) is False] + (["background", "pairs"] if early else [])
         step("table", table)
