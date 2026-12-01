@@ -8,72 +8,48 @@
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/grid_sample/device/kernels/grid_sample_reader_common.hpp"
 #include "ttnn/cpp/ttnn/operations/pool/device/kernels/fixed_point_arithmetic.hpp"
 #include "ttnn/cpp/ttnn/operations/pool/device/kernels/pool_kernels_common.hpp"
+#include "experimental/kernel_args.h"
+#include "rotate_fill_stick.hpp"
 
 using namespace fixed_point_arithmetic;
 
 #define ALWI inline __attribute__((always_inline))
 
 void kernel_main() {
-    uint32_t input_addr = get_arg_val<uint32_t>(0);
-    uint32_t num_sticks = get_arg_val<uint32_t>(1);
-    uint32_t start_stick_id = get_arg_val<uint32_t>(2);
-    uint32_t cos_angle_bits = get_arg_val<uint32_t>(3);
-    uint32_t sin_angle_bits = get_arg_val<uint32_t>(4);
-    uint32_t center_x_bits = get_arg_val<uint32_t>(5);
-    uint32_t center_y_bits = get_arg_val<uint32_t>(6);
-    uint32_t fill_value_bits = get_arg_val<uint32_t>(7);
+    uint32_t num_sticks = get_arg(args::num_sticks);
+    uint32_t start_stick_id = get_arg(args::start_stick_id);
+    uint32_t cos_angle_bits = get_arg(args::cos_angle_bits);
+    uint32_t sin_angle_bits = get_arg(args::sin_angle_bits);
+    uint32_t center_x_bits = get_arg(args::center_x_bits);
+    uint32_t center_y_bits = get_arg(args::center_y_bits);
+    uint32_t fill_value_bits = get_arg(args::fill_value_bits);
 
-    constexpr uint32_t input_cb_id = get_compile_time_arg_val(0);
-    constexpr uint32_t scalar_cb_id = get_compile_time_arg_val(1);
-    constexpr uint32_t input_stick_nbytes = get_compile_time_arg_val(2);
-    constexpr uint32_t input_batch = get_compile_time_arg_val(3);
-    constexpr uint32_t input_height = get_compile_time_arg_val(4);
-    constexpr uint32_t input_width = get_compile_time_arg_val(5);
-    constexpr uint32_t fill_cb_id = get_compile_time_arg_val(6);
-    constexpr uint32_t input_channels = get_compile_time_arg_val(7);
-    constexpr bool fill_is_zero = get_compile_time_arg_val(8) != 0;
-    constexpr uint32_t element_size = get_compile_time_arg_val(9);
+    constexpr uint32_t input_stick_nbytes = get_arg(args::input_stick_nbytes);
+    constexpr uint32_t input_batch = get_arg(args::input_batch);
+    constexpr uint32_t input_height = get_arg(args::input_height);
+    constexpr uint32_t input_width = get_arg(args::input_width);
+    constexpr uint32_t input_channels = get_arg(args::input_channels);
+    constexpr uint32_t element_size = get_arg(args::element_size);
 
     const int32_t cos_angle_q16 = static_cast<int32_t>(cos_angle_bits);
     const int32_t sin_angle_q16 = static_cast<int32_t>(sin_angle_bits);
     const int32_t center_x_q16 = static_cast<int32_t>(center_x_bits);
     const int32_t center_y_q16 = static_cast<int32_t>(center_y_bits);
 
-    constexpr auto src_args = TensorAccessorArgs<10>();
-    const auto input_tensor_accessor = TensorAccessor(src_args, input_addr);
+    const auto input_tensor_accessor = TensorAccessor(tensor::input);
 
     constexpr uint32_t hw_size = input_height * input_width;
 
     const uint32_t end_stick_id = start_stick_id + num_sticks;
 
-    DataflowBuffer input_dfb(input_cb_id);
-    DataflowBuffer scalar_dfb(scalar_cb_id);
-    DataflowBuffer fill_dfb(fill_cb_id);
+    DataflowBuffer input_dfb(dfb::in);
+    DataflowBuffer scalar_dfb(dfb::scalar);
+    const Scratchpad<uint32_t> fill(scratch::fill);
     Noc noc;
 
-    uint32_t fill_stick_addr = fill_dfb.get_write_ptr();
-    if constexpr (fill_is_zero) {
-        zero_out_page(noc, fill_dfb);
-    } else {
-        volatile tt_l1_ptr uint32_t* fill_ptr32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(fill_stick_addr);
-        if constexpr (element_size == 2) {
-            const uint32_t fill_value_packed = (fill_value_bits << 16) | fill_value_bits;
-            const uint32_t num_pairs = input_channels / 2;
-            for (uint32_t c = 0; c < num_pairs; c++) {
-                fill_ptr32[c] = fill_value_packed;
-            }
-            if (input_channels & 1) {
-                volatile tt_l1_ptr uint16_t* fill_ptr16 =
-                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(fill_stick_addr);
-                fill_ptr16[input_channels - 1] = static_cast<uint16_t>(fill_value_bits);
-            }
-        } else {
-            for (uint32_t c = 0; c < input_channels; c++) {
-                fill_ptr32[c] = fill_value_bits;
-            }
-        }
-    }
-    noc.async_read_barrier();
+    write_fill_stick<element_size>(fill, fill_value_bits, input_channels);
+    // Each page carries only the 4 corner sticks; the rest must be zero (Quasar reduces the whole page).
+    zero_out_input_dfb(noc, input_dfb);
 
     uint32_t curr_batch = start_stick_id / hw_size;
     uint32_t spatial_pos_in_batch = start_stick_id % hw_size;
@@ -135,11 +111,11 @@ void kernel_main() {
             w1,
             input_height,
             input_dfb,
-            fill_stick_addr);
+            fill);
 
         scalar_dfb.reserve_back(1);
         const uint32_t l1_write_scalar_addr = scalar_dfb.get_write_ptr();
-        fill_four_val<scalar_cb_id>(l1_write_scalar_addr, weight_nw_bf, weight_ne_bf, weight_sw_bf, weight_se_bf);
+        fill_four_val<dfb::scalar>(l1_write_scalar_addr, weight_nw_bf, weight_ne_bf, weight_sw_bf, weight_se_bf);
         scalar_dfb.push_back(1);
 
         noc.async_read_barrier();

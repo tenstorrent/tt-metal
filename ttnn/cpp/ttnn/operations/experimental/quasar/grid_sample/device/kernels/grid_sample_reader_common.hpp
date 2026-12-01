@@ -22,15 +22,24 @@ constexpr uint32_t STANDARD_GRID_ELEMENTS_PER_POINT = 2;
 constexpr uint32_t DTYPE_BFLOAT16 = 0;
 constexpr uint32_t DTYPE_FLOAT32 = 1;
 
+// Zero every byte of the input DFB's ring once, before the first reserve_back. The readers write only the
+// REDUCTION_SIZE corner rows of each page, so the rest of a page must already be zero: on Quasar the reduce
+// reads each input page as a full 32x32 tile, and a page can hold several tiles (one per 32 channels).
+template <typename DFB>
+ALWI void zero_out_input_dfb(Noc noc, DFB& input_dfb) {
+    noc.async_write_zeros(input_dfb, input_dfb.get_total_size_bytes());
+    noc.write_zeros_l1_barrier();
+}
+
 // Utility functions
 ALWI bool is_coordinate_valid(int32_t coord, uint32_t max_size) {
     return (coord >= 0) && (coord < static_cast<int32_t>(max_size));
 }
 
-template <uint32_t scalar_cb_index>
+template <uint32_t scalar_dfb_id>
 ALWI void fill_four_val(uint32_t begin_addr, uint16_t val, uint16_t val1, uint16_t val2, uint16_t val3) {
     volatile tt_l1_ptr uint32_t* ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(begin_addr);
-    if constexpr (get_dataformat(scalar_cb_index) == DataFormat::Float32) {
+    if constexpr (get_dataformat(scalar_dfb_id) == DataFormat::Float32) {
         // BFLOAT16 bits are the high 16 bits of the equivalent FLOAT32 value.
         ptr[0] = static_cast<uint32_t>(val) << 16;
         ptr[1] = static_cast<uint32_t>(val1) << 16;
@@ -137,7 +146,7 @@ struct GridCoordinateReader {
 // Input data reading template - handles both tensor accessor and direct NOC reads.
 // Reads a single chunk slice of the 4 corner sticks for one grid point.
 // - read_bytes: bytes to copy per corner (chunk width)
-// - write_stride: distance between consecutive corners in the destination CB page
+// - write_stride: distance between consecutive corners in the destination DFB page
 // - src_byte_offset: byte offset within the source stick (= c_i * input_chunk_nbytes)
 template <typename TensorAccessorT, typename DFB>
 ALWI void read_four_corner_inputs(
@@ -207,7 +216,8 @@ ALWI void read_four_corner_inputs(
     }
 }
 
-template <typename TensorAccessorT, typename DFB>
+// fill is the NoC source for out-of-range corners (rotate passes its private fill-stick Scratchpad).
+template <typename TensorAccessorT, typename DFB, typename FillSrc>
 ALWI void read_four_corner_inputs_with_fill(
     Noc noc,
     const TensorAccessorT& input_tensor_accessor,
@@ -220,14 +230,12 @@ ALWI void read_four_corner_inputs_with_fill(
     int32_t w1,
     uint32_t input_height,
     DFB input_dfb,
-    uint32_t fill_stick_addr) {
+    const FillSrc& fill) {
     const bool h0_valid = is_coordinate_valid(h0, input_height);
     const bool h1_valid = is_coordinate_valid(h1, input_height);
     const bool w0_valid = is_coordinate_valid(w0, input_width);
     const bool w1_valid = is_coordinate_valid(w1, input_width);
 
-    UnicastEndpoint self_ep;
-    const auto fill_src = experimental::local_addr(fill_stick_addr, noc.get_noc_id());
     uint32_t write_offset = 0;
 
     if (h0_valid && w0_valid) {
@@ -239,7 +247,7 @@ ALWI void read_four_corner_inputs_with_fill(
             {.page_id = north_west_stick_index},
             {.offset_bytes = write_offset});
     } else {
-        noc.async_read(self_ep, input_dfb, input_stick_nbytes, fill_src, {.offset_bytes = write_offset});
+        noc.async_read(fill, input_dfb, input_stick_nbytes, {}, {.offset_bytes = write_offset});
     }
     write_offset += input_stick_nbytes;
 
@@ -252,7 +260,7 @@ ALWI void read_four_corner_inputs_with_fill(
             {.page_id = north_east_stick_index},
             {.offset_bytes = write_offset});
     } else {
-        noc.async_read(self_ep, input_dfb, input_stick_nbytes, fill_src, {.offset_bytes = write_offset});
+        noc.async_read(fill, input_dfb, input_stick_nbytes, {}, {.offset_bytes = write_offset});
     }
     write_offset += input_stick_nbytes;
 
@@ -265,7 +273,7 @@ ALWI void read_four_corner_inputs_with_fill(
             {.page_id = south_west_stick_index},
             {.offset_bytes = write_offset});
     } else {
-        noc.async_read(self_ep, input_dfb, input_stick_nbytes, fill_src, {.offset_bytes = write_offset});
+        noc.async_read(fill, input_dfb, input_stick_nbytes, {}, {.offset_bytes = write_offset});
     }
     write_offset += input_stick_nbytes;
 
@@ -278,7 +286,7 @@ ALWI void read_four_corner_inputs_with_fill(
             {.page_id = south_east_stick_index},
             {.offset_bytes = write_offset});
     } else {
-        noc.async_read(self_ep, input_dfb, input_stick_nbytes, fill_src, {.offset_bytes = write_offset});
+        noc.async_read(fill, input_dfb, input_stick_nbytes, {}, {.offset_bytes = write_offset});
     }
 }
 
@@ -286,9 +294,9 @@ ALWI void read_four_corner_inputs_with_fill(
 //
 // When in_nblocks_c > 1 the channel dimension is split into chunks of at most
 // input_chunk_nbytes bytes (= MAX_TILES_PER_REDUCTION * TILE_WIDTH * elem_size). For each chunk we
-// reserve one input CB page, NOC-read the c_i-th slice of all 4 corner sticks, and push that page
+// reserve one input DFB page, NOC-read the c_i-th slice of all 4 corner sticks, and push that page
 // to the compute kernel, which iterates over the same in_nblocks_c chunks. The scalar (bilinear
-// weights) CB is pushed once per grid point since the weights are shared across chunks.
+// weights) DFB is pushed once per grid point since the weights are shared across chunks.
 template <
     uint32_t grid_dtype,
     bool use_precomputed_grid,
@@ -299,8 +307,8 @@ template <
     uint32_t in_nblocks_c,
     uint32_t input_chunk_nbytes,
     bool last_chunk_partial,
-    uint32_t input_cb_index,
-    uint32_t scalar_cb_index,
+    uint32_t input_dfb_id,
+    uint32_t scalar_dfb_id,
     typename TensorAccessor,
     typename GridPtrType,
     typename InputDFB,
@@ -377,10 +385,10 @@ ALWI void process_grid_point(
     }
 
     // Store bilinear interpolation weights for this grid point. The same weights apply to every
-    // channel chunk, so we push the scalar CB only once.
+    // channel chunk, so we push the scalar DFB only once.
     scalar_dfb.reserve_back(1);
     const uint32_t l1_write_scalar_addr = scalar_dfb.get_write_ptr();
-    fill_four_val<scalar_cb_index>(l1_write_scalar_addr, weight_nw_bf, weight_ne_bf, weight_sw_bf, weight_se_bf);
+    fill_four_val<scalar_dfb_id>(l1_write_scalar_addr, weight_nw_bf, weight_ne_bf, weight_sw_bf, weight_se_bf);
     scalar_dfb.push_back(1);
 
     // Iterate over channel chunks. For the common case in_nblocks_c == 1 the loop runs once and the
