@@ -657,7 +657,8 @@ void expect_fw_keeps_caller_labels(
 std::vector<ttml::metal::ops::ring_sdpa_bw::q::RingSDPABwQChunk> to_q_chunks(
     const std::vector<ttml::metal::RingSDPABwChunk>& chunks) {
     std::vector<ttml::metal::ops::ring_sdpa_bw::q::RingSDPABwQChunk> q_chunks;
-    for (const auto& chunk : chunks) {
+    q_chunks.reserve(chunks.size());
+for (const auto& chunk : chunks) {
         q_chunks.push_back(
             {.grad_output = chunk.grad_output,
              .attn_output = chunk.attn_output,
