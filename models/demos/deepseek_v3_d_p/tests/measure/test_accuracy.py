@@ -299,9 +299,17 @@ def test_metrics_reject_an_out_of_range_slice_dim(metric, slice_dim: int, expect
         metric(torch.ones(2, 3), torch.ones(2, 3), slice_dim=slice_dim)
 
 
-def test_measure_accuracy_rejects_an_out_of_range_slice_dim(expect_error) -> None:
+@pytest.mark.parametrize("shape", [(2,), (0, 4)], ids=["vector", "empty"])
+def test_measure_accuracy_rejects_an_out_of_range_slice_dim(shape: tuple[int, ...], expect_error) -> None:
     with expect_error(ValueError, "slice_dim"):
-        measure_accuracy(torch.ones(2), torch.ones(2), name="t", pcc_threshold=0.9, nrmse_threshold=None, slice_dim=1)
+        measure_accuracy(
+            torch.zeros(shape),
+            torch.zeros(shape),
+            name="t",
+            pcc_threshold=0.9,
+            nrmse_threshold=None,
+            slice_dim=len(shape),
+        )
 
 
 # --- relative L-inf ------------------------------------------------------------------------------------------------
