@@ -13,7 +13,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from .attention import MiniMaxM3Attention, weights_from_hf
+from ttml.parallel import TPStrategy
+
+from .attention import MiniMaxM3Attention, query_head_order, weights_from_hf
 
 # sparse_attention_config switches for variants of M3's sparse attention that this layer does not implement.
 _SPARSE_VARIANT_SWITCHES = (
@@ -30,7 +32,8 @@ class MiniMaxM3Config:
 
     ``max_position_embeddings`` is the length of the RoPE tables, so the longest sequence a run uses, not the
     model's trained context. ``sparse_block_size`` and ``sparse_topk_blocks`` come from the checkpoint's
-    ``sparse_attention_config``: up to their product, sparse attention keeps every key block.
+    ``sparse_attention_config``: up to their product, sparse attention keeps every key block. ``tp_strategy`` is how
+    a run splits the layer across the mesh's ``tp`` axis.
     """
 
     hidden_size: int = 6144
@@ -43,6 +46,7 @@ class MiniMaxM3Config:
     max_position_embeddings: int = 2048
     sparse_block_size: int = 128
     sparse_topk_blocks: int = 16
+    tp_strategy: TPStrategy = TPStrategy.NONE
 
     @property
     def attention_bias(self) -> bool:
@@ -50,12 +54,19 @@ class MiniMaxM3Config:
         return False
 
     @classmethod
-    def from_hf_config(cls, text_config: Mapping, *, max_position_embeddings: int = 2048) -> MiniMaxM3Config:
+    def from_hf_config(
+        cls,
+        text_config: Mapping,
+        *,
+        max_position_embeddings: int = 2048,
+        tp_strategy: TPStrategy = TPStrategy.NONE,
+    ) -> MiniMaxM3Config:
         """The attention configuration of a checkpoint's text model.
 
         Args:
             text_config: The checkpoint's ``text_config`` (the whole ``config.json`` of a text-only checkpoint).
             max_position_embeddings: The length of the RoPE tables, the longest sequence a run uses.
+            tp_strategy: How a run splits the layer across the mesh's ``tp`` axis.
 
         Raises:
             NotImplementedError: The checkpoint's attention uses an option this layer does not implement.
@@ -102,11 +113,13 @@ class MiniMaxM3Config:
             max_position_embeddings=max_position_embeddings,
             sparse_block_size=sparse["sparse_block_size"],
             sparse_topk_blocks=sparse["sparse_topk_blocks"],
+            tp_strategy=tp_strategy,
         )
 
 
 __all__ = [
     "MiniMaxM3Attention",
     "MiniMaxM3Config",
+    "query_head_order",
     "weights_from_hf",
 ]
