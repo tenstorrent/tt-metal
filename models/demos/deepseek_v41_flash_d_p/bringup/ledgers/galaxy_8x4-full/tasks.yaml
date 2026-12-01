@@ -8446,3 +8446,92 @@ tasks:
   gate:
     cmd: test -s models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/C12.1_report.md
     metrics: {}
+- id: CL.1
+  title: 'OWNER 2026-12-01: cleanup of three prepared-program leftovers (code audit of both branches), one task, one gate:
+    carried-path imports on batching, the prepared_program folder on model_bringup, the duplicate ProgramSpec generic_op on
+    both branches (use main''s #63251)'
+  step: perf
+  role: perf
+  precheck: false
+  device: true
+  ab_mode: none
+  deps:
+  - GH.1
+  paths:
+  - models/demos/moe_block
+  - models/demos/deepseek_v3_d_p
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - ttnn/cpp/ttnn/operations/generic
+  - ttnn/cpp/ttnn-nanobind
+  - ttnn/cpp/ttnn/operations/experimental
+  - ttnn/ttnn
+  - tests/ttnn/unit_tests
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/CL.1_report.md
+  brief:
+    prior_work: 'P1.8 afa3196b270 (prepared programs removed on batching, Python-built programs native C++; results/P1.8_report.md);
+      MB.P9 2d013d0477a (steps 3-8 ported to model_bringup). Overseer checked 2026-12-01: git merge-base --is-ancestor 75f9b7ce8e8
+      d8954a394ca is TRUE (main #63251 "generic_op on a Metal 2.0 ProgramSpec and ProgramRunArgs" IS in our base); P1.8_report.md''s
+      claim that it is not is wrong (correct it in the report). Cross-branch records: /scratch/$USER/bringup/deepseek_v41_flash_d_p/cross_branch/
+      (final_bt_8192 = batching after Phase 1; mb_p9_5120 / mb_p9_8192 = model_bringup after MB.P9).'
+    details: 'OWNER 2026-12-01 code audit; three parts, all done in this one task, one gate. Cleanup only: no model behaviour
+      change, no perf work, single requests stay bit-identical to model_bringup.
+
+
+      (1) BATCHING (this tree): models/demos/moe_block/tt/tail_a2a.py and models/demos/deepseek_v3_d_p/tt/moe/tt_k3_token_split_moe.py
+      (and anything else: git grep prepared_program / prepare_program / run_prepared / prepared_generic_op) still import ttnn.bringup.prepared_program,
+      which P1.8 deleted; they fail at import. Only the non-default MOE_BLOCK_SRC=carried path uses them. Remove the dead carried-path
+      code (preferred when nothing shipped or tested needs it; say what you removed and why it is dead), or move what is still
+      needed to native C++ (NATIVE_PORT_RULES.md) / main''s ttnn.experimental.generic_op. Every module in the tree must import.
+
+
+      (2) MODEL_BRINGUP (branch dnijemcevic/model_bringup, local tip = origin tip + nothing): ttnn/ttnn/bringup/prepared_program
+      is still there (batching deleted it in P1.8). Delete it and everything that still references it, as on batching.
+
+
+      (3) BOTH BRANCHES: the branch''s own ProgramSpec form inside generic_op (ttnn/cpp/ttnn/operations/generic: spec_overload,
+      generic_op_spec_factory, compute_program_spec_hash, metal2 casters use; git diff d8954a394ca HEAD -- ttnn/cpp/ttnn/operations/generic
+      ttnn/cpp/ttnn-nanobind) duplicates main''s #63251. Drop the duplicate; every caller (git grep ProgramRunArgs / experimental.ProgramSpec
+      / compute_program_spec_hash: ttnn/ttnn/bringup/combine_rf/*, toy_spec_*, tests/ttnn/unit_tests/...) uses main''s ttnn.experimental.generic_op
+      as main has it (callers main itself owns stay as main has them). Keep ONLY the in-place edits main lacks that still have
+      users on the shipped or packed-gate paths (expected: one-tensor io_tensors; freeze_program_hashes), and record in results/CL.1_report.md,
+      per kept edit, who uses it and why main''s form cannot do it. Anything with no user goes.
+
+
+      HOW, model_bringup side: never switch this tree''s branch (the orchestrator lives here). Create a git worktree at /scratch/$USER/cl1/tt-metal
+      on dnijemcevic/model_bringup, build there (./build_metal.sh; ccache), do (2) and (3), run its checks there, commit on dnijemcevic/model_bringup
+      (OWNER task id in the message), then REMOVE the worktree (git worktree remove; no lingering worktree). Its device checks: a direct
+      scripts/run_safe_pytest.sh from the worktree (the resident runner steps aside; one device open; log host RAM before / after in the
+      report). model_bringup checks: every module imports; the op checks below; BRINGUP_CHUNK=5120 CROSS_LABEL=mb_cl1_5120 CROSS_REF_LABEL=mb_p9_5120
+      tests/test_cross_branch.py (mismatch 0) from the worktree. Batching side: rebuild here after C++ changes (cmake --build build --target
+      install), the same checks; the gate re-runs them.
+
+
+      Tests to add (both branches, same files): models/demos/deepseek_v41_flash_d_p/tests/test_tree_imports.py (CPU, BATCH_SHARED
+      not needed): import every .py module under models/demos/moe_block, models/demos/deepseek_v3_d_p, models/demos/deepseek_v41_flash_d_p,
+      models/demos/common/bringup and ttnn/ttnn (record tree_import_errors = modules that fail; a missing third-party package that
+      is not part of this repo is listed with its name and not counted, everything else counts); git grep on HEAD and on dnijemcevic/model_bringup
+      for prepared_program / prepare_program / run_prepared / prepared_generic_op in code (record prepared_program_refs_bt / _mb;
+      docs, CHANGELOGs and ledger history do not count); on batching it also reads /scratch/$USER/bringup/deepseek_v41_flash_d_p/cross_branch/mb_cl1_5120.json
+      and checks branch == dnijemcevic/model_bringup, HEAD == the current dnijemcevic/model_bringup tip, and every entry hash equal
+      to mb_p9_5120.json (record cl1_mb_mismatch, cl1_mb_compared; use models.demos.common.bringup.core.metrics.record). And
+      models/demos/deepseek_v41_flash_d_p/tests/test_cl1_generic_op.py (device, BATCH_SHARED = True, opens the MESH through the framework
+      like the model tests; NEVER a single-card device on this Galaxy): op-level checks of every kept edit (a one-tensor in-place
+      and a generator program through generic_op; freeze_program_hashes keeps the program cache key stable) and of every caller you
+      switched to main''s form that runs on the shipped or packed path (output equal to before on the real shapes, repeats exact).
+      No fork regression suites, no full-model load except the cross-branch unit.'
+  gate:
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_tree_imports.py && scripts/run_safe_pytest.sh --run-all
+      --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cl1_generic_op.py && BRINGUP_CHUNK=8192 CROSS_LABEL=bt_cl1_8192
+      CROSS_REF_LABEL=final_bt_8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py
+    metrics:
+      tree_import_errors: == 0
+      prepared_program_refs_bt: == 0
+      prepared_program_refs_mb: == 0
+      cl1_mb_mismatch: == 0
+      cl1_mb_compared: '> 0'
+      cross_branch_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'

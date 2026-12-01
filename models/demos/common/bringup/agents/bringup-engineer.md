@@ -217,6 +217,11 @@ You start with no memory of earlier steps. Everything you need is in the brief a
     case and must be labelled so. (d) No impractical shortcuts of any other kind: if your change would only work for
     repeated or test traffic, it is wrong; say so and fix it. Before you finish, list in BREADCRUMBS every per-chunk
     value your change touches and how it reaches the device.
+21. Python-built programs are native C++ (owner 2026-12-01; replaces the 2026-10-29 "prepared programs" rule): every
+   generic_op / ProgramDescriptor / ttnn.bringup Python program the model runs becomes a native C++ TTNN device op
+   (tt_ops_code_gen native_migrate, ~/repos/tt_ops_code_gen/native_migrate; hand port only where the tool cannot;
+   the model's NATIVE_PORT_RULES.md where it has one). Never add a ttnn.bringup.prepare_program / run_prepared or any
+   other "prepared program" (removed); a new program you write is a native op from the start.
 
 ## Roles
 

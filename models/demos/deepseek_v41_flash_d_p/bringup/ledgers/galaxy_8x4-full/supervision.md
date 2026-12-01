@@ -1312,3 +1312,20 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   config; `rerun` runs gates; an abort without a pause starts the next attempt); single 5120 serving-wall scatter at
   512k; owner decisions: ENGRAM_DEVICE=on without host tables, MoE fork deltas upstream, #67450 bank layout (disk).
 - Local commits on batching not pushed (fast-forwards over b1823b4ca0d): ledger, HG.1, curation, this hand-off.
+
+### SESSION 2026-12-01 ~15:30 UTC (new overseer after the node reset; job 248078 booted 15:18:48, HEAD f60fefa10e7)
+- 15:31 box check: chip locks free; other users: an idle ansible (mitogen) session as root from ssnimmagadda, no child
+  commands (cluster provisioning, left alone); `recover-hosts --skip-mpi-stress-test --skip-reset` OK (attempt 1/1;
+  its cluster-health store write failed: /data quota, not ours); test_box (BRINGUP_SPEC set) 1 passed in 17 s.
+- RAM baseline after boot: used 43.8 GiB = hugepage pool 34.8 GiB (Hugetlb) + process RSS 9.3 GiB; unaccounted beyond
+  the hugepages ~0 GiB. After test_box's device open: 44 GiB (+0.2). Disk: / 82 GB free, /scratch 157 GB free.
+- 15:4x OWNER (code audit of both branches): queued CL.1 after GH.1 (one task, three parts, one gate): (1) batching:
+  tail_a2a.py / tt_k3_token_split_moe.py still import the deleted ttnn.bringup.prepared_program (carried path only);
+  (2) model_bringup: ttnn/ttnn/bringup/prepared_program still there; (3) both: the branch's ProgramSpec form in
+  generic_op duplicates main #63251 (75f9b7ce8e8). Checked: #63251 IS an ancestor of d8954a394ca (P1.8_report.md is
+  wrong); both imports and the folder confirmed. model_bringup side in a temporary worktree /scratch/$USER/cl1/tt-metal
+  (removed at the end, P1.8's way); gate: tree imports + prepared_program refs on both branches (git grep), op checks of
+  the kept generic_op edits, cross-branch bt_cl1_8192 vs final_bt_8192 here and mb_cl1_5120 vs mb_p9_5120 (record checked
+  by the gate). validate: valid. Order GH.1 -> C12.1 -> CL.1; resume --until CL.1 (owner's --until C12.1 + the cleanup).
+- Framework: agents/bringup-engineer.md was missing the 2026-12-01 native C++ rule (the hand-off said it was added; only
+  the core rule was): added as rule 21.
