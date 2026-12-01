@@ -29,7 +29,7 @@ from helpers.test_variant_parameters import (
     TEST_FACE_DIMS,
     TILE_COUNT,
 )
-from helpers.tile_constants import DEFAULT_TILE_C_DIM, get_tile_params
+from helpers.tile_constants import DEFAULT_TILE_C_DIM, MAX_FACE_R_DIM, get_tile_params
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
@@ -47,7 +47,16 @@ UNPACK_REDUCE_COL_TILIZEA_STRIDED_TILE_DIMENSIONS = [
     [16, 32],
     [8, 32],
     [4, 32],
+    [1, 32],
 ]
+
+
+def unpack_reduce_col_tilizeA_strided_pool_types(tile_dimensions):
+    """Sum joins Max and Average on full-face tiles (16 rows and up); the short tiles are
+    not swept with Sum (the 1x32 Sum golden fails on Wormhole)."""
+    if tile_dimensions[0] >= MAX_FACE_R_DIM:
+        return UNPACK_REDUCE_COL_TILIZEA_STRIDED_POOL_TYPES + [ReducePool.Sum]
+    return UNPACK_REDUCE_COL_TILIZEA_STRIDED_POOL_TYPES
 
 
 def unpack_reduce_col_tilizeA_strided_dest_acc(formats):
@@ -73,7 +82,7 @@ def _math_fidelity(pool_type):
     dest_acc=unpack_reduce_col_tilizeA_strided_dest_acc,
     tile_cnt=unpack_reduce_col_tilizeA_strided_tile_cnt,
     tile_dimensions=UNPACK_REDUCE_COL_TILIZEA_STRIDED_TILE_DIMENSIONS,
-    pool_type=UNPACK_REDUCE_COL_TILIZEA_STRIDED_POOL_TYPES,
+    pool_type=unpack_reduce_col_tilizeA_strided_pool_types,
     dest_sync=UNPACK_REDUCE_COL_TILIZEA_STRIDED_DEST_SYNC,
 )
 def test_unpack_reduce_col_tilizeA_strided(
