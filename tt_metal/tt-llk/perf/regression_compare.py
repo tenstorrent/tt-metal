@@ -40,7 +40,7 @@ RUN_TYPE_PRESETS = {
 
 
 def _module_thresholds(spec):
-    """``perf_matmul=0.25,perf_math_matmul=0.25`` -> {module: threshold}."""
+    """``perf_matmul=0.25,perf_matmul_custom=0.25`` -> {module: threshold}."""
     out = {}
     for item in filter(None, (s.strip() for s in (spec or "").split(","))):
         module, sep, value = item.partition("=")
@@ -57,6 +57,9 @@ def _is_metric(col):
 
 
 MODULE_COL = "test_module"
+# The module name a frame was read under, before renames. Not part of a point's
+# identity: it tells apart two old tests that now share one name.
+SOURCE_COL = "_source_module"
 
 # Raw cycles scale with these; helpers/perf/core.py reads a missing one as 1.
 COUNT_COLUMNS = frozenset({"loop_factor", "tile_cnt"})
@@ -127,8 +130,8 @@ def _canonical_columns(frame):
 
 
 def _is_ignored(col):
-    # Not part of a point's identity: timing stats and code size.
-    return _is_metric(col) or col.startswith("TEXT_SIZE(")
+    # Not part of a point's identity: timing stats, code size, and the source module.
+    return _is_metric(col) or col.startswith("TEXT_SIZE(") or col == SOURCE_COL
 
 
 def _run_type_of(mean_col):
@@ -165,6 +168,21 @@ def _point_key(marker, config_pairs):
     )
 
 
+def _concat(frames):
+    """``(one DataFrame, its non-null config columns)``, or ``(None, [])`` for no rows."""
+    frames = [f for f in frames if not f.empty]
+    if not frames:
+        return None, []
+    df = pd.concat(frames, ignore_index=True)
+    if "marker" not in df.columns:
+        df = df.copy()
+        df["marker"] = pd.NA
+    # Drop all-null config columns so they stay out of the key, exactly as the
+    # per-row null skip did, and so groupby is not handed an empty axis.
+    config_cols = [c for c in _config_cols(df.columns) if df[c].notna().any()]
+    return df, config_cols
+
+
 def _medians(frames):
     """{(point_key, mean_col): median value} across a list of run DataFrames.
 
@@ -172,19 +190,12 @@ def _medians(frames):
     every row of every iteration. A full sweep is tens of thousands of rows and
     the gate reads both sides of it.
     """
-    frames = [f for f in frames if not f.empty]
-    if not frames:
+    df, config_cols = _concat(frames)
+    if df is None:
         return {}
-    df = pd.concat(frames, ignore_index=True)
-    if "marker" not in df.columns:
-        df = df.copy()
-        df["marker"] = pd.NA
     mean_cols = _mean_cols(df.columns)
     if not mean_cols:
         return {}
-    # Drop all-null config columns so they stay out of the key, exactly as the
-    # per-row null skip did, and so groupby is not handed an empty axis.
-    config_cols = [c for c in _config_cols(df.columns) if df[c].notna().any()]
     grouped = df.groupby(["marker", *config_cols], dropna=False, sort=False)[
         mean_cols
     ].median()
@@ -198,6 +209,28 @@ def _medians(frames):
             if pd.notna(val):
                 out[(key, col)] = float(val)
     return out
+
+
+def _ambiguous_points(frames):
+    """{point_key: source modules} for points more than one source module reports.
+
+    Two old tests renamed to one name may both have measured the same point. A
+    median over both mixes two different measurements, so the point is not compared.
+    """
+    df, config_cols = _concat(frames)
+    if df is None or SOURCE_COL not in df.columns:
+        return {}
+    sources = (
+        df.groupby(["marker", *config_cols], dropna=False, sort=False)[SOURCE_COL]
+        .agg(lambda s: tuple(sorted(s.dropna().unique())))
+        .reset_index()
+    )
+    n_id = 1 + len(config_cols)
+    return {
+        _point_key(rec[0], zip(config_cols, rec[1:n_id])): rec[n_id]
+        for rec in sources.itertuples(index=False, name=None)
+        if len(rec[n_id]) > 1
+    }
 
 
 def _module_of(path):
@@ -214,6 +247,7 @@ def _read_frames(paths):
         frame = pd.read_csv(path)
         if MODULE_COL not in frame.columns:
             frame[MODULE_COL] = _module_of(path)
+        frame[SOURCE_COL] = frame[MODULE_COL]
         frame[MODULE_COL] = frame[MODULE_COL].map(_canonical_module)
         frames.append(_canonical_columns(frame))
     return frames
@@ -296,13 +330,18 @@ def compare_runs(
     ``noise_filtered`` counts points that cleared the percentage but not the cycle
     floor — exactly the points a relative-only rule would have failed on.
 
+    ``ambiguous_points`` are points more than one source module reports, on either
+    side, after the schema catalog maps old test names to current ones. They are
+    neither compared nor counted as new or missing.
+
     If ``run_types`` is specified (comma-separated, e.g. "L1_TO_L1,MATH_ISOLATE"),
     only compare metrics for those run types.
     """
     cur_frames, base_frames = _read_frames(current_csvs), _read_frames(baseline_csvs)
     _drop_one_sided_constants(cur_frames, base_frames)
-    cur = _medians(cur_frames)
-    base = _medians(base_frames)
+    ambiguous = {**_ambiguous_points(cur_frames), **_ambiguous_points(base_frames)}
+    cur = {k: v for k, v in _medians(cur_frames).items() if k[0] not in ambiguous}
+    base = {k: v for k, v in _medians(base_frames).items() if k[0] not in ambiguous}
 
     if run_types:
         allowed = set()
@@ -359,12 +398,22 @@ def compare_runs(
                 MODULE_COL: dict(config).get(MODULE_COL, ""),
             }
         )
+    ambiguous_points = [
+        {
+            "marker": marker,
+            "config": config,
+            MODULE_COL: dict(config).get(MODULE_COL, ""),
+            "sources": sources,
+        }
+        for (marker, config), sources in ambiguous.items()
+    ]
     return {
         "records": records,
         "regressions": regressions,
         "improvements": improvements,
         "new_points": new_points,
         "missing_points": missing_points,
+        "ambiguous_points": ambiguous_points,
         "noise_filtered": noise_filtered,
     }
 
@@ -523,6 +572,14 @@ def render_report(
         f"{len(result['new_points'])} new point(s), "
         f"{len(result['missing_points'])} point(s) the baseline has and this run does not",
     ]
+    ambiguous = result.get("ambiguous_points", [])
+    if ambiguous:
+        sources = sorted({s for p in ambiguous for s in p["sources"]})
+        lines.append(
+            f"- {len(ambiguous)} point(s) are reported by more than one of "
+            f"{', '.join(f'`{s}`' for s in sources)}, which now share one test name, "
+            "so they are not compared."
+        )
     filtered = result.get("noise_filtered", 0)
     if filtered:
         lines.append(
@@ -635,7 +692,7 @@ def main(argv=None):
     ap.add_argument(
         "--module-threshold",
         default="",
-        help="per-module thresholds, e.g. perf_matmul=0.25,perf_math_matmul=0.25",
+        help="per-module thresholds, e.g. perf_matmul=0.25,perf_matmul_custom=0.25",
     )
     ap.add_argument(
         "--require-full-coverage",
@@ -718,6 +775,7 @@ def main(argv=None):
                 "points": len(result["records"]),
                 "new_points": len(result["new_points"]),
                 "missing_points": len(result["missing_points"]),
+                "ambiguous_points": len(result["ambiguous_points"]),
             },
             fh,
         )
@@ -733,11 +791,18 @@ def main(argv=None):
             "compared. A point measured for the first time cannot be a regression, and "
             "the next merge baseline holds it."
         )
-    if a.require_full_coverage and gap_missing:
-        print(
-            f"\u274c {len(gap_missing)} baseline point(s) were not measured, in modules "
-            f"both sides ran. {len(result['records'])} point(s) compared."
-        )
+    ambiguous = result["ambiguous_points"]
+    if a.require_full_coverage and (gap_missing or ambiguous):
+        if gap_missing:
+            print(
+                f"\u274c {len(gap_missing)} baseline point(s) were not measured, in "
+                f"modules both sides ran. {len(result['records'])} point(s) compared."
+            )
+        if ambiguous:
+            print(
+                f"\u274c {len(ambiguous)} point(s) are reported by more than one source "
+                "module under one test name, so they were not compared."
+            )
         raise SystemExit(2)
     # exit non-zero if regressions, so the skill/CI can gate on it
     raise SystemExit(1 if result["regressions"] else 0)

@@ -1298,14 +1298,12 @@ The LLK is correct, but the test harness never exercises the parameter point the
 **How fixes for this class went incomplete**
 
 - A promotion-collision fix was scoped to the perf sweeps that showed the symptom (duplicate averaged rows) through a helper those sweeps opt into. Functional sweeps that feed the same promotion were left running duplicate, misnamed cases. When fixing a normalization collision, fix it at the normalization point, or sweep every caller of the parameter.
-- Operand tile-size order was corrected in the tiny-tile kernels (math_matmul, unpack_matmul, tilize_polluter_tiny_matmul). Sibling matmul kernels that use full tiles were left in the opposite order, so they look correct only because both operands share a tile size and format. Fix all callers of the same LLK together, even when some are not yet exposed.
+- Operand tile-size order was corrected in the tiny-tile kernels (math_matmul, since merged into matmul_test, unpack_matmul, tilize_polluter_tiny_matmul). Sibling matmul kernels that use full tiles were left in the opposite order, so they look correct only because both operands share a tile size and format. Fix all callers of the same LLK together, even when some are not yet exposed.
 - The first diagnosis blamed the LLK's 32x32 Dest addressing for tiny tiles, and the first workaround capped dst_index and output_tile_cnt. The real cause was harness stride, layout and binding. Before changing LLK addressing, check that producer and consumer (math and packer) agree on the slot model.
 - Two separately reported symptoms (later tiles wrong, results doubled) had the same harness root cause. Look for this whenever sweep regions are carved out by format, width or dst_index. Collapse the carve-outs and retest after the fix, instead of fixing only the reported shape.
 
 **Candidate sites** (unverified leads)
 
-- tt_metal/tt-llk/tests/sources/matmul_test.cpp:111 — calls _llk_unpack_AB_matmul_ with TILE_SIZE_UNPACK_A, TILE_SIZE_UNPACK_B, the opposite order from math_matmul_test/unpack_matmul_test/tilize_polluter_tiny_matmul_test (B, A). Latent while it uses full tiles and one input format; wrong for a tiny in0 or mixed formats.
-- tt_metal/tt-llk/tests/sources/matmul_test.cpp:62 — the init call here also passes A, B (the siblings pass B, A at init), so it is the same latent swap on the init path.
 - tt_metal/tt-llk/tests/sources/matmul_custom_test.cpp:38 — init and run (line 58) both pass TILE_SIZE_UNPACK_A, TILE_SIZE_UNPACK_B, the opposite of the tiny-tile siblings. Full tiles only, so there is no current exposure.
 - tt_metal/tt-llk/tests/python_tests/test_eltwise_unary_sfpu.py:207 — _sweep_params always crosses dest_acc [No, Yes] with BROAD_FORMATS (Float16_b/Bfp8_b -> Float16) and FORMATS_BFP4_B (Bfp4_b -> Float16), with no distinct_dest_accumulation_modes filter. On WH, TestConfig (helpers/test_config.py:997) promotes the dest_acc:No case to Yes, so it reruns the Yes kernel under a misleading ID. On BH, _skip_bh_unless_fp32 / _skip_bh_unsupported_float_combo skip only some of these combinations.
 

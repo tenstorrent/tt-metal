@@ -15,14 +15,18 @@ you branched off, *not* latest main. Name any two refs and it compares those ins
 ```bash
 S=tt_metal/tt-llk/.claude/scripts/perf_compare_commits.sh
 
-$S blackhole perf_math_matmul                                   # branch vs branch point
-$S blackhole perf_math_matmul --baseline v0.60.0                # vs a tag
-$S wormhole  perf_math_matmul --baseline 1a2b3c4 --current 9f8e7d6   # two hashes
-$S blackhole perf_math_matmul --baseline HEAD~5 --dry-run       # what would it measure?
+$S blackhole perf_matmul                                   # branch vs branch point
+$S blackhole perf_matmul --baseline v0.60.0                # vs a tag
+$S wormhole  perf_matmul --baseline 1a2b3c4 --current 9f8e7d6   # two hashes
+$S blackhole perf_matmul --baseline HEAD~5 --dry-run       # what would it measure?
 ```
 
-In Claude Code, `/perf-regression-check perf_math_matmul` (or "compare perf of
-`perf_math_matmul` between abc123 and def456") drives the same script.
+In Claude Code, `/perf-regression-check perf_matmul` (or "compare perf of
+`perf_matmul` between abc123 and def456") drives the same script.
+
+A renamed or merged test is found under its old names too (`test_name_aliases` in
+`tests/python_tests/helpers/perf/test_schemas.py`): `perf_math_matmul` is accepted and
+compared as `perf_matmul`, and a commit from before the merge measures both old modules.
 
 ## Options
 | option | default | meaning |
@@ -67,10 +71,12 @@ asserts.
 - **Accounting:** a schema version or `tile_cnt` change makes points incomparable; it is not a
   regression; a rename recorded in the catalog still matches
   (`../perf-test/references/perf-facts.md`).
+- **Ambiguous points:** when two old modules now share one name, a point both report
+  is not compared, because its median would mix two measurements. The report counts them.
 
 ## Cost
 A full sweep per side per iteration, plus a build per commit — for a test like
-`perf_math_matmul` expect **~15 min** the first time. After that, any comparison involving an
+`perf_matmul` expect **~20 min** the first time. After that, any comparison involving an
 already-measured commit reuses its cached runs, so a chain of comparisons (A-vs-B, then
 B-vs-C) only pays for the new commit.
 

@@ -170,6 +170,114 @@ def test_renamed_module_compares_through_schema_alias(tmp_path):
     }
 
 
+def test_two_old_modules_merged_into_one_compare_every_point(tmp_path):
+    """perf_math_matmul folded into perf_matmul: each old module's points match the merged run."""
+    baseline = [
+        _csv(
+            tmp_path,
+            "b_long_k.csv",
+            _INIT,
+            _TILE_LOOP,
+            tile_cnt=32,
+            module="perf_matmul",
+        ),
+        _csv(
+            tmp_path,
+            "b_short_k.csv",
+            _INIT,
+            _TILE_LOOP,
+            tile_cnt=4,
+            module="perf_math_matmul",
+        ),
+    ]
+    current = [
+        _csv(
+            tmp_path,
+            "c_long_k.csv",
+            _INIT,
+            _TILE_LOOP,
+            tile_cnt=32,
+            module="perf_matmul",
+        ),
+        _csv(
+            tmp_path,
+            "c_short_k.csv",
+            _INIT,
+            _TILE_LOOP,
+            tile_cnt=4,
+            module="perf_matmul",
+        ),
+    ]
+
+    result = compare_runs(current, baseline)
+
+    assert len(result["records"]) == 4
+    assert not result["ambiguous_points"]
+    assert {r["test_module"] for r in result["records"]} == {"perf_matmul"}
+    assert coverage_gap(result) == ([], [], [], [])
+
+
+def test_a_point_two_old_modules_both_report_is_not_compared(tmp_path):
+    """Both old modules measured tile_cnt=4: their median would mix two measurements."""
+    baseline = [
+        _csv(tmp_path, "b_a.csv", _INIT, _TILE_LOOP, module="perf_matmul"),
+        _csv(tmp_path, "b_b.csv", _INIT, _TILE_LOOP + 500, module="perf_math_matmul"),
+        _csv(tmp_path, "b_c.csv", _INIT, _TILE_LOOP, tile_cnt=8, module="perf_matmul"),
+    ]
+    current = [
+        _csv(tmp_path, "c_a.csv", _INIT, _TILE_LOOP + 500, module="perf_matmul"),
+        _csv(tmp_path, "c_c.csv", _INIT, _TILE_LOOP, tile_cnt=8, module="perf_matmul"),
+    ]
+
+    result = compare_runs(current, baseline)
+
+    assert len(result["ambiguous_points"]) == 2
+    assert {p["sources"] for p in result["ambiguous_points"]} == {
+        ("perf_math_matmul", "perf_matmul")
+    }
+    assert {dict(r["config"])["tile_cnt"] for r in result["records"]} == {8}
+    assert not result["regressions"]
+    assert not result["new_points"] and not result["missing_points"]
+    text = render_report(
+        result, threshold=0.02, test="t", baseline_sha="a", current_sha="b"
+    )
+    assert "2 point(s) are reported by more than one of" in text
+
+
+def test_full_coverage_fails_on_an_ambiguous_point(tmp_path, capsys):
+    baseline = [
+        _csv(tmp_path, "b_a.csv", _INIT, _TILE_LOOP, module="perf_matmul"),
+        _csv(tmp_path, "b_b.csv", _INIT, _TILE_LOOP, module="perf_math_matmul"),
+        _csv(tmp_path, "b_c.csv", _INIT, _TILE_LOOP, tile_cnt=8, module="perf_matmul"),
+    ]
+    current = [
+        _csv(tmp_path, "c_a.csv", _INIT, _TILE_LOOP, module="perf_matmul"),
+        _csv(tmp_path, "c_c.csv", _INIT, _TILE_LOOP, tile_cnt=8, module="perf_matmul"),
+    ]
+    report = tmp_path / "r.md"
+    argv = [
+        "--current",
+        str(tmp_path / "c_*" / "*.csv"),
+        "--baseline",
+        str(tmp_path / "b_*" / "*.csv"),
+        "--report",
+        str(report),
+    ]
+
+    with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
+        SystemExit
+    ) as plain:
+        main(argv)
+    with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
+        SystemExit
+    ) as strict:
+        main([*argv, "--require-full-coverage"])
+
+    assert plain.value.code == 0
+    assert strict.value.code == 2
+    assert "reported by more than one source module" in capsys.readouterr().out
+
+
 def _column_csv(tmp_path, name, module, column, value=4):
     path = tmp_path / name / f"{module}.csv"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -701,9 +809,9 @@ def test_a_bad_module_threshold_is_refused():
     from regression_compare import _module_thresholds
 
     assert _module_thresholds("") == {}
-    assert _module_thresholds("perf_matmul=0.25, perf_math_matmul=0.25") == {
+    assert _module_thresholds("perf_matmul=0.25, perf_matmul_custom=0.25") == {
         "perf_matmul": 0.25,
-        "perf_math_matmul": 0.25,
+        "perf_matmul_custom": 0.25,
     }
     with pytest.raises(SystemExit):  # allow-pytest.raises: no expect_error in LLK suite
         _module_thresholds("perf_matmul")
