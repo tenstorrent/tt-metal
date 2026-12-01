@@ -33,7 +33,9 @@ sys.path.insert(0, str(SUITE_DIR))
 
 from diag import resets  # noqa: E402
 from tiers import (
+    BUSBAR_STEPS,
     DEPRECATED_TIER_ALIASES,
+    STEPS,
     TIERS,
     Step,
     parts_plan,
@@ -528,6 +530,13 @@ class TestStageConfig(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HSC_I2C_LOCK": "/env.lock"}):
             self.assertEqual((Bmc(False, "/x").lock, Bmc(False).lock), ("/x", "/env.lock"))
 
+    def test_end_wall_keys_are_numbers_from_zero(self):
+        cfg = stage_config('{"end_dbi_wall_s": 0, "end_noc_wall_s": 2.5}')
+        self.assertEqual((cfg["end_dbi_wall_s"], cfg["end_noc_wall_s"]), (0, 2.5))
+        for bad in ('{"end_dbi_wall_s": -1}', '{"end_noc_wall_s": "10"}', '{"end_noc_wall_s": true}'):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                stage_config(bad)
+
 
 class TestStageOrder(unittest.TestCase):
     def test_tests_and_end(self):
@@ -623,10 +632,23 @@ class TestStageOrder(unittest.TestCase):
         # A reset phase that only skipped stays SKIP (all_skip_stays_skip), not PASS.
         self.assertEqual([report["phases"][p]["status"] for p in ("reset_loop", "post_test_reset")], ["SKIP", "SKIP"])
 
+    def test_reset_only(self):
+        t = select_stages(TIERS["weekly"], "reset")
+        self.assertEqual(
+            (t.resets, t.tests, t.retest, t.post_test_resets, t.eth_status), (TIERS["weekly"].resets, (), (), (), False)
+        )
+
 
 class TestFirmwareReads(unittest.TestCase):
     def test_every_tier_from_daily_up_reads_the_firmware_once(self):
         self.assertEqual([n for n, t in TIERS.items() if t.firmware_reads], ["daily", "weekly", "full"])
+
+    def test_tests_and_stage_order_can_name_it(self):
+        cut, _ = select_tests(TIERS["daily"], "firmware_reads")
+        self.assertEqual((cut.firmware_reads, cut.tests), (True, ()))
+        self.assertFalse(select_tests(TIERS["daily"], "gddr_fast")[0].firmware_reads)
+        self.assertTrue(select_stages(TIERS["daily"], "reset,firmware_reads,end").firmware_reads)
+        self.assertFalse(select_stages(TIERS["daily"], "reset,end").firmware_reads)
 
     def test_run_diag_runs_it_in_the_tests_phase_after_the_resets(self):
         import diag_runner
@@ -668,6 +690,13 @@ class TestSelectTests(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             select_tests(TIERS["full"], "not_a_test")
         self.assertIn("not in this tier", str(cm.exception))
+
+    def test_another_modes_bus_bar_step_is_refused(self):
+        cross = next(s for s in STEPS if s not in [x.name for x in BUSBAR_STEPS["smoke"]])
+        with self.assertRaises(ValueError) as cm:
+            select_tests(TIERS["daily"], f"busbar_{cross}")
+        self.assertIn("not in this tier", str(cm.exception))
+        self.assertNotIn(f"busbar_{cross}", str(cm.exception).split("it runs:")[1])
 
 
 if __name__ == "__main__":

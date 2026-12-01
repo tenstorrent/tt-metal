@@ -750,6 +750,19 @@ class TestCpldDumpAndWrites(unittest.TestCase):
         self.assertEqual(writes, [])
         self.assertFalse((self.f.d / "out" / "captures" / "cpld").exists())
 
+    def test_each_cpld_index_is_written_back_as_read_and_the_tool_is_killed_at_90_s(self):
+        for bus in captures.HSC_BUS.values():
+            self.f.regs[f"{bus:#04x} {captures.TRAY_CPLD:#04x} 0x50"] = "07"
+        self.dump({})
+        restores = [c.split()[-1] for c in self.f.calls if c.split()[5:7] == ["0x00", "0x50"]]
+        self.assertEqual(restores, ["0x07"] * len(captures.HSC_BUS))
+        self.assertEqual(self.argv[:4], ["timeout", "-s", "KILL", "90"])
+
+    def test_at_most_four_dumps_a_run(self):
+        st = {}
+        out = [self.dump(st, trays=t) for t in ((1,), (2,), (3,), (4,), (1, 2))]
+        self.assertEqual([o.startswith("CPLD dump saved: ") for o in out], [True] * 4 + [False])
+
 
 class TestSudoListing(unittest.TestCase):
     LISTING = """Matching Defaults entries for u on h:
@@ -895,6 +908,17 @@ class TestAerRate(unittest.TestCase):
             ],
         )
 
+    def test_port_corrected_counts_the_root_port_s_own_errors(self):
+        counts = {"0000:41:00.0": {"chip correctable TOTAL_ERR_COR": 1, "root port correctable TOTAL_ERR_COR": 7}}
+        self.assertEqual(aer.port_corrected(counts, ["0000:41:00.0"], Fake(self).d / "no-port"), 8)
+
+    def test_corr_min_new_correctable_errors_warn_one_fewer_do_not(self):
+        before = {"0000:81:00.0": {"chip correctable TOTAL_ERR_COR": 10}}
+        for n, want in ((aer.CORR_MIN, ["AER WARN 81:00.0 (tray 4): corr +2 x"]), (aer.CORR_MIN - 1, [])):
+            with self.subTest(n=n):
+                after = {"0000:81:00.0": {"chip correctable TOTAL_ERR_COR": 10 + n}}
+                self.assertEqual(aer.aer_lines(before, after, 0.0, "x"), want)
+
 
 class TestJudgeBounds(unittest.TestCase):
     """The judge's thresholds at their exact edge and just past it."""
@@ -964,6 +988,72 @@ class TestJudgeBounds(unittest.TestCase):
         rows = [(192, "-"), (191, "-"), (480, "-"), (481, "-"), (384, 4000), (384, 4001)]
         (d / "vin.tsv").write_text("".join(f"100\t1\t0x40\t{v}\t{i}\n" for v, i in rows))
         self.assertEqual(captures._vin_rows(d, 0), {"1:0x40": [(6.0, None), (15.0, None), (12.0, 250.0)]})
+
+    def test_poll_keeps_the_lowest_vin_and_the_highest_iout(self):
+        stop, seq = threading.Event(), [(12.0, 100.0), (11.5, 200.0), (11.8, 150.0)]
+
+        class Bmc:
+            why = ""
+
+            def locked(self, **kw):
+                return captures.nullcontext(True)
+
+            def holder(self):
+                return ""
+
+        def read(bmc, t, a, lock=True):
+            if (t, a) != (1, 0x40):
+                return None
+            if not seq:
+                stop.set()
+                return None
+            v, i = seq.pop(0)
+            return captures.sensors.Hsc(0, 0, v, i)
+
+        poll = captures.sensors.Poll(step="busbar")
+        with mock.patch.object(captures, "read_hsc", read), mock.patch.object(captures, "log"):
+            captures.poll_hsc(Bmc(), poll, stop, period=0)
+        rec = poll.steps["busbar"]
+        self.assertEqual((rec.vin_min[(1, 0x40)], rec.peak_a[(1, 0x40)]), (11.5, 200.0))
+
+    def test_stage_start_read_clears_the_peak_registers(self):
+        f = self.fake()
+        f.run("reset", "C2")  # the run start reads READ_IOUT_PEAK too
+        f.calls.clear()
+        f.run("stage-start")
+        for code in ("0xa6", "0xaf"):
+            self.assertEqual(len([c for c in f.calls if c.endswith(f" 0x02 {code}")]), 8, code)
+
+    def test_a_power_row_exactly_reset_mask_s_from_a_reset_is_masked(self):
+        d = Fake(self).d
+        rows = [f"{t} 400 400 400 400 50 ff ff ff ff" for t in (139, 140, 141)]
+        (d / "power.tsv").write_text("\n".join(rows) + "\n")
+        self.assertEqual(captures.RESET_MASK_S, 40)
+        self.assertEqual([r[0] for r in captures._power_rows(d, 0, [100])], ["141"])
+
+    def test_load_exactly_load_judged_pct_is_judged(self):
+        for pct, want in ((captures.LOAD_JUDGED_PCT, 1), (captures.LOAD_JUDGED_PCT - 0.1, 0)):
+            with self.subTest(pct=pct):
+                f = self.fake()
+                f.run("stage-start")
+                f.set(3, 0x42, 0x88, "64 01")  # 11.125 V: under the feed floor, over VIN_MIN_V
+                out = [x for x in f.run("stage-end", load_pct=pct) if "marginal 12 V feed" in x]
+                self.assertEqual(len(out), want, out)
+
+    def test_an_implausible_oc_limit_is_not_used(self):
+        for warn, want in ((5, 0), (49, 0), (50, 1), (1000, 1)):  # A; 50-1000 A is plausible
+            with self.subTest(warn=warn):
+                f = self.fake(warn=f"{warn & 255:02x} {warn >> 8:02x}")
+                f.run("stage-start")
+                f.set(1, 0x40, 0xA6, "80 3e")  # 1000 A
+                out = [x for x in f.run("stage-end", "C9") if "IOUT_OC_WARN_LIMIT" in x]
+                self.assertEqual(len(out), want, out)
+        f = self.fake(trip="88 13")  # 5000 A
+        f.run("stage-start")
+        f.set(1, 0x40, 0xA6, "c0 0d")  # 220 A, over the 219 A warn limit
+        out = [x for x in f.run("stage-end", "C9") if "IOUT_OC_WARN_LIMIT" in x]
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("IOUT_OC_FAULT_LIMIT (46h) not read", out[0])
 
 
 class TestOnceAndFlags(unittest.TestCase):

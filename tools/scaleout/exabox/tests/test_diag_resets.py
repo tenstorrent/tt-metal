@@ -242,6 +242,17 @@ class TestResetLoop(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertEqual((taken, phases), ([], []))  # the refused round ends the loop before the snapshot
 
+    def test_each_chip_maps_to_its_root_port_and_the_only_reset_is_glx_reset(self):
+        ports = resets.chip_root_ports(self.root)
+        self.assertEqual(len(ports), 32)
+        self.assertEqual(ports["0000:44:00.0"], "0000:40:04.1")
+        # tiers.py checks every tier's resets against these flags when it loads.
+        self.assertEqual(resets.RESET_FLAGS, ("-glx_reset",))
+
+    def test_the_first_reset_takes_the_name_it_is_given(self):
+        phase = self._loop(("-glx_reset",), name="reset_end")
+        self.assertEqual([c.name for c in phase.checks], ["reset_end"])
+
 
 class TestPostTestResetOk(unittest.TestCase):
     def _ok(self, checks):

@@ -319,6 +319,18 @@ class TestVerdict(unittest.TestCase):
             )
             self.assertEqual(lines[:2], [fault, "  Repair: see the check's details and its log"])
 
+    def test_numeric_errors_at_the_quiet_clock_are_f19_and_above_it_f20(self):
+        other = "0000:47:00.0 (UBB2/U7)"
+        for mhz, want in (({CHIP: 800}, "F19"), ({CHIP: 800, other: 1350}, "F20"), ({CHIP: 801}, "F20")):
+            with self.subTest(mhz):
+                c = check("busbar_numeric", data={"aiclk_mhz": mhz, "vdd_min_mv": {CHIP: 700}}, parts=[CHIP])
+                line = verdict_lines(report(phase("busbar", c)))[0]
+                self.assertTrue(line.startswith(f"Fault 1: FAIL {want} "), line)
+
+    def test_one_chip_below_the_raised_vdd_min_still_gets_the_raise(self):
+        c = check("busbar_numeric", data={"vdd_min_mv": {CHIP: 760, "0000:c3:00.0 (UBB3/U3)": 700}}, parts=[CHIP])
+        self.assertIn("F19", verdict_lines(report(phase("busbar", c)))[0])
+
 
 class TestTrays(unittest.TestCase):
     """The per-tray lines, the stage per fault, the cap and the INCOMPLETE reasons."""

@@ -224,6 +224,13 @@ class TestFabricOpenPatterns(unittest.TestCase):
         got = [want.view(self.torch.bfloat16), bad.view(self.torch.bfloat16)]
         self.assertEqual(self.fo.wrong_chips(self.torch, want, got), {1: 3})
 
+    def test_patterns_are_seeded_and_no_word_is_a_nan_or_denormal(self):
+        a, b = self.fo.pattern_words(self.torch, 3), self.fo.pattern_words(self.torch, 3)
+        self.assertTrue(all(bool((x == y).all()) for x, y in zip(a, b)))
+        self.assertFalse(bool((a[-1] == self.fo.pattern_words(self.torch, 4)[-1]).all()))
+        exponent = (a[-1].to(self.torch.int32) >> 7) & 0xFF
+        self.assertTrue(bool(((exponent > 0) & (exponent < 255)).all()))
+
 
 if __name__ == "__main__":
     unittest.main()

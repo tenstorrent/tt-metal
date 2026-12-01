@@ -205,6 +205,14 @@ class TestTrayPower(SensorCase):
                 self.assertTrue(tp.details.startswith(details), tp.details)
                 self.assertEqual((len(self.fake.calls), causes, rest), (calls, {}, {}))
 
+    def test_latch_that_survives_the_clear_warns(self):
+        before = self.power()
+        self.fake.set(4, 0x40, 0x7C, 0x10)
+        self.fake.sticky.add((sensors.HSC_BUS[4], 0x40))
+        _, rest, _ = self.judge(before)
+        self.assertEqual(rest["hsc_latch_clear"].status, WARN)
+        self.assertIn("still set: UBB4 0x40 VIN_UV_FAULT", rest["hsc_latch_clear"].details)
+
 
 class TestLostTrayCause(SensorCase):
     @staticmethod
@@ -284,6 +292,14 @@ class TestAerDiff(unittest.TestCase):
         self.assertEqual(self.diff(aer.read_aer(self.root))[0].status, SKIP)
         self.counts(CHIP1, "correctable", RxErr=2)
         self.assertEqual(self.diff(aer.read_aer(self.root))[0].status, PASS)
+
+    def test_uncorrectable_rise_fails(self):
+        self.counts(CHIP1, "nonfatal", DLP=0)
+        before = aer.read_aer(self.root)
+        self.counts(CHIP1, "nonfatal", DLP=1)
+        (c,) = self.diff(before)
+        self.assertEqual(c.status, FAIL)
+        self.assertIn("chip nonfatal DLP +1", c.details)
 
 
 if __name__ == "__main__":

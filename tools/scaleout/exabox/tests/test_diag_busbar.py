@@ -27,7 +27,7 @@ SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
 sys.path.insert(0, str(TESTS_DIR))
 
-from diag import busbar, captures, sensors, xchip  # noqa: E402
+from diag import busbar, captures, common, sensors, xchip  # noqa: E402
 from diag.galaxy import expected_bdf, format_bdf  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Phase  # noqa: E402
 from diag.verdict import ROWS, verdict_lines  # noqa: E402
@@ -98,6 +98,17 @@ class TestSteps(unittest.TestCase):
         self.assertLessEqual(total["plain"], 1800)
         self.assertGreater(total["full"], total["plain"])
         self.assertTrue(all(s.load in busbar.LOADS for sts in BUSBAR_STEPS.values() for s in sts))
+
+    def test_modes_differ_in_length_and_in_the_full_only_walls(self):
+        total = {m: sum(s.load_s for s in parts_plan(m)) for m in BUSBAR_STEPS}
+        self.assertLess(total["smoke"], 120)
+        self.assertLess(total["smoke"], total["plain"])
+        self.assertLess(total["plain"], total["full"])
+        mix = {m: parts_plan(m)[1].argv for m in BUSBAR_STEPS}
+        self.assertIn("--l1-full", mix["full"])
+        self.assertNotIn("--l1-full", mix["plain"])
+        self.assertEqual(mix["plain"][mix["plain"].index("--chunk-min") + 1], "1,2,3,4")
+        self.assertEqual(mix["full"][mix["full"].index("--chunk-min") + 1], "1,2,3,25")
 
     def test_tiers_and_stage_order(self):
         self.assertEqual(
@@ -458,6 +469,34 @@ class TestStage(BusbarCase):
         _, by = self.run_stage((Step("power_virus", 0, "power_virus", 5, env={"RC": "3"}),), hook=str(hook))
         self.assertEqual(by["busbar_power_virus"].status, FAIL)
 
+    def test_a_hook_load_runs_by_name_with_the_step_env_and_its_rc_judges_it(self):
+        _, by = self.run_stage((Step("heavy", 0, "hook:heavy", 7),))
+        self.assertEqual(by["busbar_heavy"].status, SKIP)
+        hook = self.dir / "hook.sh"
+        hook.write_text(
+            f'#!/bin/sh\n[ "$1" = load ] || exit 0\necho "$@" "$HC_HOOK_LOAD" "$TRAYS" "$HC_MARK" > {self.dir}/hook.args\n'
+            'exit "${RC:-0}"\n'
+        )
+        hook.chmod(0o755)
+        with mock.patch.dict(os.environ, {"HC_MARK": "inherited"}):  # the process env reaches the hook too
+            _, by = self.run_stage((Step("heavy", 0, "hook:heavy", 7, env={"TRAYS": "2"}),), hook=str(hook))
+        self.assertEqual(by["busbar_heavy"].status, PASS)
+        args = (self.dir / "hook.args").read_text().split()
+        self.assertEqual(args, ["load", "heavy", "7", str(self.dir / "logs"), "heavy", "2", "inherited"])
+        _, by = self.run_stage((Step("heavy", 0, "hook:heavy", 7, env={"RC": "3"}),), hook=str(hook))
+        self.assertEqual(by["busbar_heavy"].status, FAIL)
+
+    def test_a_hook_load_may_run_its_step_length_past_the_hook_bound_and_a_hung_one_is_cut(self):
+        hook = self.dir / "hook.sh"
+        hook.write_text('#!/bin/sh\n[ "$1" = load ] || exit 0\nexec sleep "${NAP:-0}"\n')
+        hook.chmod(0o755)
+        step = lambda nap: (Step("heavy", 0, "hook:heavy", 1, env={"NAP": nap}),)  # noqa: E731
+        with mock.patch.object(common, "HOOK_TIMEOUT_S", 0.2):  # bound 0.2 s, the step's 1 s on top
+            _, by = self.run_stage(step("0.6"), hook=str(hook))
+            self.assertEqual(by["busbar_heavy"].status, PASS)  # past the bound, within bound + step length
+            _, by = self.run_stage(step("5"), hook=str(hook))
+            self.assertEqual(by["busbar_heavy"].status, FAIL)  # hung: cut at bound + step length, rc 124
+
     def test_hook_runs_before_and_after_each_step_and_before_rc_1_skips_it(self):
         hook = self.dir / "hook.sh"
         hook.write_text(f'#!/bin/sh\necho "$1 $2 $3" >> {self.dir}/hook.log\n[ "$1 $2" != "before burst1" ]\n')
@@ -513,6 +552,32 @@ class TestStage(BusbarCase):
         )
         self.assertEqual(busbar.chunk_of(rows), {"chunk": 3, "chunks": 3})
         self.assertEqual(busbar.chunk_of(self.dir / "none.jsonl"), {})
+
+    def test_a_boot_exactly_at_the_legs_end_is_still_during_it(self):
+        leg = {"leg": "chunk25m", "boot_id": "boot-old", "until": 1_000_000.0}
+        (self.dir / "leg.json").write_text(json.dumps(leg))
+        with mock.patch.object(busbar, "boot_time", lambda: 1_000_000.0):
+            c = self.run_stage(STEPS)[1]["busbar_reboot"]
+        self.assertEqual(c.status, FAIL)
+
+    def test_numeric_fault_carries_the_load_clock(self):
+        clk = self.sys / "class" / "tenstorrent" / "tenstorrent!5" / "tt_aiclk"
+        self.loads["didt"] = (
+            f"import time; open({str(clk)!r}, 'w').write('1350'); time.sleep(1.5); open({str(clk)!r}, 'w').write('800')"
+            "; print('Device 5 output differs from the other chips')"
+        )
+        _, by = self.run_stage(STEPS[:1])
+        chip = format_bdf(BDFS[5])
+        self.assertEqual(by["busbar_numeric"].data["aiclk_mhz"], {chip: 1350})
+        self.assertIn("AICLK 1350 MHz", by["busbar_numeric"].details)
+
+    def test_numeric_fault_carries_the_stored_vdd_min(self):
+        chip = format_bdf(BDFS[5])
+        self.vdd_min = {chip: 760, format_bdf(BDFS[6]): 700}
+        self.loads["didt"] = "print('Device 5 output differs from the other chips')"
+        _, by = self.run_stage(STEPS[:1])
+        self.assertEqual(by["busbar_numeric"].data["vdd_min_mv"], {chip: 760})
+        self.assertIn("vdd_min 760 mV", by["busbar_numeric"].details)
 
 
 class TestPoll(SensorCase):
