@@ -3115,6 +3115,10 @@ class TestRoceTransport:
             t = m.resolve_transport("roce")
         monkeypatch.setattr(m, "TRANSPORT", t)
         assert m.get_mpi_launcher() == f"{tmp_path}/ompi-ucx/bin/mpirun"
+        launched = m.LaunchedJob.launch_env(["mpirun"], {"LD_LIBRARY_PATH": "/opt/mpi/lib"})
+        assert (
+            launched["LD_LIBRARY_PATH"] == f"{tmp_path}/ucx/lib:{tmp_path}/ompi-ucx/lib:/opt/mpi/lib"
+        ), "the launcher too"
         assert t.rank_env("/lib")["LD_LIBRARY_PATH"] == f"{tmp_path}/ucx/lib:{tmp_path}/ompi-ucx/lib:/lib"
         assert "PATH" not in t.rank_env("/lib") and os.environ.get("OMPI_MCA_pml") != "ucx", "no global env changes"
 

@@ -311,10 +311,18 @@ MPI_TRANSPORT = {
 ROCE_HOME = os.environ.get("TT_SANITY_ROCE_HOME", "")  # a separate RoCE Open MPI (tt-run --roce-home)
 
 
+def roce_library_path() -> str:
+    """LD_LIBRARY_PATH with ROCE_HOME's libraries first (its binaries would otherwise load the host's Open MPI)."""
+    return f"{ROCE_HOME}/ucx/lib:{ROCE_HOME}/ompi-ucx/lib:{os.environ.get('LD_LIBRARY_PATH', '')}"
+
+
 def has_ucx_pml(mpirun: str) -> bool:
     info = Path(shutil.which(mpirun) or mpirun).resolve().parent / "ompi_info"
+    env = dict(os.environ, LD_LIBRARY_PATH=roce_library_path()) if ROCE_HOME and mpirun.startswith(ROCE_HOME) else None
     try:
-        return "mca:pml:ucx:" in subprocess.run([str(info), "--parsable"], capture_output=True, text=True).stdout
+        return (
+            "mca:pml:ucx:" in subprocess.run([str(info), "--parsable"], capture_output=True, text=True, env=env).stdout
+        )
     except OSError:
         return False
 
@@ -348,6 +356,8 @@ def launcher_cmd(
     if not os.access(TT_RUN_RANK, os.X_OK):
         pytest.skip("tt-run-rank is not built")
     cmd = [mpirun, *MPI_TRANSPORT[transport].split(), "-np", str(np), "--oversubscribe"]
+    if prefix:  # mpirun and the ranks run on ROCE_HOME's libraries
+        cmd = ["env", f"LD_LIBRARY_PATH={roce_library_path()}", *cmd, "-x", "LD_LIBRARY_PATH"]
     cmd += ["--bind-to", "none", "--allow-run-as-root", "--tag-output", *mpi_extra.split()]
     for v in sorted({*env, "PROBE_PIDDIR"}):
         cmd += ["-x", v] if v.startswith(("PROBE_", "TT_RUN_RANK_")) else []

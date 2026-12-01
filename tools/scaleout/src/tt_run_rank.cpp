@@ -59,6 +59,7 @@
 #include <glob.h>
 #include <pthread.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -778,6 +779,12 @@ int main(int argc, char** argv) {
         ::prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (::getppid() != wrapper) {
             ::_exit(128 + SIGKILL);  // the wrapper is already gone
+        }
+        // A rank on UCX (tt-run --transport roce sets UCX_TLS) registers its RDMA buffers in locked memory: a soft
+        // limit below the hard one (Slurm propagates the submitting shell's, often 8 MB) only makes that fail.
+        if (struct rlimit lim{}; std::getenv("UCX_TLS") != nullptr && ::getrlimit(RLIMIT_MEMLOCK, &lim) == 0) {
+            lim.rlim_cur = lim.rlim_max;
+            ::setrlimit(RLIMIT_MEMLOCK, &lim);
         }
         // Without O_CLOEXEC, so the program inherits them; never a variable inherited from outside, pointing at
         // nothing.

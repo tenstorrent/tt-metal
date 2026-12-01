@@ -338,6 +338,7 @@ class LaunchedJob:
         env = dict(os.environ if base is None else base)
         for key, value in MPI_INIT_PRESET_ENV.items():  # with -x on the line: both are needed (tt-metal #64717)
             env.setdefault(key, value)
+        env["LD_LIBRARY_PATH"] = TRANSPORT.library_path(env.get("LD_LIBRARY_PATH", ""))  # --roce-home's, for mpirun
         for key in ("pml", "btl"):  # tt-run's --transport puts them on the line; the environment does not override it
             var = f"OMPI_MCA_{key}"
             if has_mca_param(cmd, key) and var in env:
@@ -2454,14 +2455,18 @@ class Transport(NamedTuple):
     def launcher(self) -> Optional[str]:
         return str(self.home / "ompi-ucx" / "bin" / "mpirun") if self.home else None
 
+    def library_path(self, ld_library_path: str) -> str:
+        """LD_LIBRARY_PATH with a separate install's libraries first: its binaries would otherwise load the host's
+        Open MPI (they use RUNPATH, which LD_LIBRARY_PATH overrides). For the launcher and every rank alike."""
+        return f"{self.home}/ucx/lib:{self.home}/ompi-ucx/lib:{ld_library_path}" if self.home else ld_library_path
+
     def rank_env(self, ld_library_path: str) -> Dict[str, str]:
-        """What every rank needs for this transport (get_rank_environment): UCX's transports, and a separate
-        install's libraries ahead of the system's."""
+        """What every rank needs for this transport (get_rank_environment): UCX's transports and the libraries."""
         if self.name != "roce":
             return {}
         env = {"UCX_TLS": ROCE_UCX_TLS}
         if self.home:
-            env["LD_LIBRARY_PATH"] = f"{self.home}/ucx/lib:{self.home}/ompi-ucx/lib:{ld_library_path}"
+            env["LD_LIBRARY_PATH"] = self.library_path(ld_library_path)
         return env
 
 
@@ -2484,12 +2489,15 @@ def detect_rdma_nic(sysfs: Path = Path("/sys/class/infiniband"), dev: Path = Pat
     return None
 
 
-def launcher_has_ucx_pml(launcher: str) -> bool:
-    """Whether the Open MPI of this launcher was built with the UCX PML (its ompi_info lists pml/ucx)."""
+def launcher_has_ucx_pml(launcher: str, transport: Optional[Transport] = None) -> bool:
+    """Whether the Open MPI of this launcher was built with the UCX PML (its ompi_info lists pml/ucx), with the
+    libraries that launcher will run with."""
     path = shutil.which(launcher) or launcher
     ompi_info = Path(path).resolve().parent / "ompi_info"
+    env = dict(os.environ)
+    env["LD_LIBRARY_PATH"] = (transport or Transport()).library_path(env.get("LD_LIBRARY_PATH", ""))
     try:
-        out = subprocess.run([str(ompi_info), "--parsable"], capture_output=True, text=True, timeout=30)
+        out = subprocess.run([str(ompi_info), "--parsable"], capture_output=True, text=True, timeout=30, env=env)
     except (OSError, subprocess.SubprocessError):
         return False
     return "mca:pml:ucx:" in out.stdout
@@ -2515,7 +2523,7 @@ def resolve_transport(choice: str, roce_home: Optional[Path] = None, mpi_args: O
         problems.append("--with-ft (ULFM) does not run over the UCX PML")
     if not problems:
         launcher = Transport("roce", home).launcher() or get_mpi_launcher()
-        if not launcher_has_ucx_pml(launcher):
+        if not launcher_has_ucx_pml(launcher, Transport("roce", home)):
             problems.append(f"{launcher} has no UCX PML (install-openmpi.sh builds one; or --roce-home)")
     if problems:
         if choice == "roce":
