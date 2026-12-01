@@ -5,14 +5,14 @@
 
 #include <cstdint>
 
-// Circular buffers, kernel indices and argument slots of the all_to_all_matmul converse kernels (in_dim=2 -> out_dim=1;
-// migrated from a2a_wkv_b2). The kernels and the program factory index every slot through these names.
+// Circular buffers, kernel indices and argument slots of the all_to_all_matmul converse kernels (in_dim=2 ->
+// out_dim=1). The kernels and the program factory index every slot through these names.
 //
 // Worker kernels (reader, writer, compute) take no per-core runtime args: every per-core value sits in one
 // common-arg table per kernel, one word per logical core index y * grid_x + x.
 namespace all_to_all_matmul_converse {
 
-// The generic op's ids, unchanged.
+// Circular buffer ids.
 namespace cb {
 constexpr uint32_t WEIGHT = 0;
 constexpr uint32_t ATTN_RM = 1;
@@ -113,7 +113,6 @@ enum : uint32_t {
     MAX_STREAM_HEADS,
     CB_TX_META,
     POLL_STRIDE,
-    READY_ORDER,
     COUNT
 };
 }  // namespace tx_reader_ct

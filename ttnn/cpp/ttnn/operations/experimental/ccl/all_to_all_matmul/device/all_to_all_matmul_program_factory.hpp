@@ -16,8 +16,8 @@
 
 namespace ttnn::operations::experimental::ccl::all_to_all_matmul {
 
-// NoC choices of the source (compute reader NoC1, compute writer NoC0 for DRAM and L1 output, port reader NoC0,
-// port sender NoC1). The source's NOC0 is NOC::RISCV_1_default and NOC1 is NOC::RISCV_0_default.
+// The NoC each kernel issues on: the compute reader and the port sender use NOC::RISCV_0_default, the compute writer
+// (DRAM and L1 output) and the port reader NOC::RISCV_1_default.
 constexpr tt::tt_metal::NOC kComputeReaderNoc = tt::tt_metal::NOC::RISCV_0_default;
 constexpr tt::tt_metal::NOC kComputeWriterNoc = tt::tt_metal::NOC::RISCV_1_default;
 constexpr tt::tt_metal::NOC kPortReaderNoc = tt::tt_metal::NOC::RISCV_1_default;

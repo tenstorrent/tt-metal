@@ -10,14 +10,10 @@
 // packet count and, per packet, which (mt block, head, packet) it is — the tx writer looks the packet's
 // destination addresses up from that code, so it does not care about the order.
 //
-// Send order (TX_ORDER, compile-time):
-//   strict (0): mt-major, then the stream's heads in head order, then the packets of each head's block
-//               (Phase 0 / Refinement 1-2 order). A batch waits for its packets in that sequence.
-//   ready  (1): whatever is published, round-robin over the heads from a cursor (Refinement 3). Worker
-//               cores progress at very different rates (DRAM/NoC locality: a core's last block lands
-//               anywhere from ~24 to ~60 us), so a strict mt-major stream is gated by its slowest head
-//               every round and leaves the link idle; ready order keeps the link busy with the fast
-//               heads' blocks. A batch is sent as soon as a poll finds nothing more ready (partial batch).
+// Send order: whatever is published, round-robin over the heads from a cursor. Worker cores progress at
+// very different rates (DRAM/NoC locality), so a fixed mt-major order would be gated by its slowest head
+// every round and leave the link idle; taking whatever is ready keeps the link busy. A batch is sent as
+// soon as a poll finds nothing more ready (a partial batch).
 //
 // Publish check: one remote 4 B read per candidate head of its block counter on its worker (all polls of
 // one scan behind one barrier). The counter is monotonic within a call, so a cached value that already
@@ -25,14 +21,11 @@
 // address, zero at creation), not program semaphores (a program semaphore is re-initialised only when
 // its worker core launches, which can be after this core starts polling). This reader, the head's only
 // consumer, resets each head's counter to 0 after the head's last block (write barrier before exit).
-//
-// No helper: this is a one-to-one pull of one worker's block by address (the mcast helper is a
-// sender-driven multicast; the ccl helpers own fabric egress only) — op_design.md.
 
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
-#include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/converse_zone.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/zones.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/converse_args.hpp"
 
 namespace args = all_to_all_matmul_converse;
@@ -50,7 +43,6 @@ void kernel_main() {
     constexpr uint32_t cb_tx_meta = get_compile_time_arg_val(args::tx_reader_ct::CB_TX_META);
     // L1 alignment of one poll scratch word
     constexpr uint32_t poll_stride = get_compile_time_arg_val(args::tx_reader_ct::POLL_STRIDE);
-    constexpr bool ready_order = get_compile_time_arg_val(args::tx_reader_ct::READY_ORDER) != 0;
 
     constexpr uint32_t num_mt_blocks = (Mt + mt_block - 1) / mt_block;
     constexpr uint32_t packet_bytes = tiles_per_packet * tile_bytes;
@@ -79,12 +71,11 @@ void kernel_main() {
         next_p[s] = 0;
     }
     uint32_t heads_left = num_heads;
-    uint32_t cursor = 0;     // ready: round-robin start of the next scan; strict: current head
-    uint32_t strict_mb = 0;  // strict: current mt round
+    uint32_t cursor = 0;  // round-robin start of the next scan
 
     auto published = [&](uint32_t s) { return seen[s] >= next_mb[s] + 1; };
 
-    // Batches can be as small as one packet (ready order), so no per-batch zone: the marker budget
+    // Batches can be as small as one packet, so no per-batch zone: the marker budget
     // (~125 zone executions per RISC) would run out silently mid-stream.
     {
         MaybeDeviceZoneScope("tx_reader_stream");  // polls + pulls + back-pressure from the tx writer
@@ -106,7 +97,6 @@ void kernel_main() {
                 const uint32_t p = next_p[s];
                 const uint32_t chunks = (block_tiles - p) < tiles_per_packet ? (block_tiles - p) : tiles_per_packet;
                 const uint32_t first_tile = (head_arg(s, args::tx_reader_head::HEAD_IDX) * Mt + mt0) * Nt;
-#ifndef A2A_ABL_NO_PULL
                 noc_async_read(
                     get_noc_addr(
                         head_arg(s, args::tx_reader_head::WORKER_NOC_X),
@@ -114,7 +104,6 @@ void kernel_main() {
                         remote_cb_out_base + (first_tile + p) * tile_bytes),
                     base + k * packet_bytes,
                     chunks * tile_bytes);
-#endif
                 meta[1 + k] = (mb << 16) | (s << 8) | (p / tiles_per_packet);
                 ++k;
                 if (p + chunks < block_tiles) {
@@ -129,36 +118,20 @@ void kernel_main() {
             };
 
             for (;;) {
-                if constexpr (ready_order) {
-                    for (uint32_t n = 0; n < num_heads && k < tx_batch; ++n) {
-                        const uint32_t s = cursor;
-                        cursor = cursor + 1 == num_heads ? 0 : cursor + 1;
-                        while (k < tx_batch && next_mb[s] < num_mt_blocks && published(s)) {
-                            take(s);
-                        }
-                    }
-                } else {
-                    while (k < tx_batch && strict_mb < num_mt_blocks && published(cursor)) {
-                        if (take(cursor) && ++cursor == num_heads) {
-                            cursor = 0;
-                            ++strict_mb;
-                        }
+                for (uint32_t n = 0; n < num_heads && k < tx_batch; ++n) {
+                    const uint32_t s = cursor;
+                    cursor = cursor + 1 == num_heads ? 0 : cursor + 1;
+                    while (k < tx_batch && next_mb[s] < num_mt_blocks && published(s)) {
+                        take(s);
                     }
                 }
                 if (k == tx_batch || heads_left == 0) {
                     break;
                 }
-                // poll the counter of every candidate head that is short (ready: every unfinished head;
-                // strict: the heads of the rest of this batch in sequence) into scratch past the pulled slots.
+                // poll the counter of every unfinished head that is short into scratch past the pulled slots
                 const uint32_t scratch_base = base + k * packet_bytes;
-                uint32_t first = 0, count = num_heads;
-                if constexpr (!ready_order) {
-                    first = cursor;
-                    const uint32_t rest = tx_batch - k;
-                    count = rest < num_heads ? rest : num_heads;
-                }
                 uint32_t found = 0;
-                for (uint32_t n = 0, s = first; n < count; ++n, s = s + 1 == num_heads ? 0 : s + 1) {
+                for (uint32_t s = 0; s < num_heads; ++s) {
                     if (next_mb[s] < num_mt_blocks && !published(s)) {
                         noc_async_read(
                             get_noc_addr(
@@ -170,16 +143,14 @@ void kernel_main() {
                     }
                 }
                 noc_async_read_barrier();
-                for (uint32_t n = 0, s = first; n < count; ++n, s = s + 1 == num_heads ? 0 : s + 1) {
+                for (uint32_t s = 0; s < num_heads; ++s) {
                     if (next_mb[s] < num_mt_blocks && !published(s)) {
                         seen[s] = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch_base + s * poll_stride);
                         found += published(s) ? 1 : 0;
                     }
                 }
-                if constexpr (ready_order) {
-                    if (found == 0 && k > 0) {
-                        break;  // nothing more ready: send the partial batch now rather than idle the link
-                    }
+                if (found == 0 && k > 0) {
+                    break;  // nothing more ready: send the partial batch now rather than idle the link
                 }
             }
 

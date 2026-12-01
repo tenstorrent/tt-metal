@@ -19,7 +19,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reg_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
-#include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/converse_zone.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/zones.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/converse_args.hpp"
 
 namespace args = all_to_all_matmul_converse;
@@ -67,7 +67,7 @@ void kernel_main() {
 
     constexpr uint32_t num_mt_blocks = (Mt + mt_block - 1) / mt_block;
 
-    // Common runtime args only (launch gap, Perf 1): [grid_x, per logical core index: head_start | num_heads << 8]
+    // Common runtime args only (no per-core args): [grid_x, per logical core index: head_start | num_heads << 8]
     const uint32_t num_heads =
         (get_common_arg_val<uint32_t>(
              args::compute_common::TABLE +
@@ -82,21 +82,6 @@ void kernel_main() {
         for (uint32_t mb = 0; mb < num_mt_blocks; ++mb) {
             const uint32_t mt_rows = (Mt - mb * mt_block) < mt_block ? (Mt - mb * mt_block) : mt_block;
 
-#ifdef A2A_ABL_NO_COMPUTE
-            {
-                MaybeDeviceZoneScope("compute_tilize");
-                cb_wait_front(cb_attn_rm, mt_rows * Kt);
-                cb_pop_front(cb_attn_rm, mt_rows * Kt);
-            }
-            {
-                MaybeDeviceZoneScope("compute_matmul");
-                if (mb == 0) {
-                    cb_wait_front(cb_weight, Kt * Nt);
-                }
-                cb_reserve_back(cb_out, mt_rows * Nt);
-                cb_push_back(cb_out, mt_rows * Nt);
-            }
-#else
             {
                 // unpack: waits on the reader (cb_attn_rm); pack: on cb_attn_tiled space
                 MaybeDeviceZoneScope("compute_tilize");
@@ -105,10 +90,8 @@ void kernel_main() {
             {
                 // unpack: waits on W (first block of a head) + the tiled block; pack: cb_out space
                 MaybeDeviceZoneScope("compute_matmul");
-
                 matmul_head_block<Kt, Nt>(cb_attn_tiled, cb_weight, cb_out, mt_rows);
             }
-#endif
         }
         // release_weight_block
         cb_pop_front(cb_weight, Kt * Nt);

@@ -22,7 +22,8 @@ namespace {
 using tt::tt_fabric::FabricNodeId;
 using tt::tt_metal::distributed::MeshDevice;
 
-// Per-bank NoC 1 masks for the 12-wide, 8-row Blackhole worker grid (see the Python NOC1_BANK_MASKS).
+// Per-core NoC 1 masks for the 12-wide, 8-row Blackhole worker grid: bit (bank + 8 * page parity) set = that page
+// reads on NoC 1 (see kernels/converse_reader.cpp).
 constexpr uint32_t kMaskCols = 12;
 constexpr uint32_t kMaskRows = 8;
 constexpr std::array<std::array<uint32_t, kMaskCols>, kMaskRows> kNoc1BankMasks = {{
@@ -37,7 +38,7 @@ constexpr std::array<std::array<uint32_t, kMaskCols>, kMaskRows> kNoc1BankMasks 
 }};
 constexpr uint32_t kAllBanksNoc1 = 0xFFFF;
 
-// Python's ring step with a signed step (direction +-1 or an offset): (index + step) mod n, non-negative.
+// Ring step with a signed step (direction +-1 or an offset): (index + step) mod n, non-negative.
 uint32_t ring_step(uint32_t r, int step, uint32_t n, const std::vector<uint32_t>& ring) {
     const int ni = static_cast<int>(n);
     const auto s = static_cast<uint32_t>(((step % ni) + ni) % ni);
@@ -231,7 +232,7 @@ RingPlan solve_ring_plan(
     plan.streams = ring_streams(n, geom.hpc);
     const auto& mesh_shape = mesh_device.shape();
     bool straight = true;
-    for (const auto& coord : ttnn::MeshCoordinateRange(mesh_shape)) {  // row-major, as the Python's idx walk
+    for (const auto& coord : ttnn::MeshCoordinateRange(mesh_shape)) {  // row-major
         if (!straight) {
             break;
         }

@@ -1,12 +1,14 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// all_to_all_matmul port packet walk, shared by the port reader (fills the packets) and the port sender (sends them),
-// so both cut the same packets and batches.
+// all_to_all_matmul port packet walk of the port reader (which fills the packets). The port sender walks the same
+// packets over sub-entries (an entry, or a tail M-split piece of one) and must cut them identically; it does, because
+// the sub-entries of a group partition the same tile stream (pack = true), and without packing every sub-entry is a
+// whole entry (the planner never M-splits then). A change to the cut must change both kernels.
 //
 // A port's entries are walked in runs ("groups") of consecutive entries to the same destination chip. Within a group:
 //   pack = false  every entry is cut into ceil(slot_tiles / packet_tiles) packets (its last one may be short).
-//   pack = true   (TRANSPORT, Refinement 4) the group is one stream of tiles cut into full packets; a packet that
+//   pack = true   the group is one stream of tiles cut into full packets; a packet that
 //                 straddles an entry boundary carries n0 tiles of entry e and n1 of entry e + 1 (a 2-chunk fused
 //                 scatter write + increment of entry e's arrival counter). Requires packet_tiles <= slot_tiles, so a
 //                 packet straddles at most one boundary. Only the group's last packet may be short.

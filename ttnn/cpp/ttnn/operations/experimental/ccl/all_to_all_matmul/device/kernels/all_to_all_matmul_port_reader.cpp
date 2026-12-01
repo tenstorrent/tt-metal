@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// all_to_all_matmul port reader (RISCV_1 / NoC0), one per (direction, link) port core. Never waits on the fabric.
+// all_to_all_matmul port reader (RISCV_1 / NoC 1), one per (direction, link) port core. Never waits on the fabric.
 //
 // load_entry: entry (j, t) = destination chip t's quarter of source-local head j, all batches, all K, in the
 // destination slot's tile order (b, mt, k): per batch the Mq_t * Kt input pages starting at
@@ -9,7 +9,7 @@
 // are walked in groups of consecutive entries to one destination chip, cut into packets and batches by
 // all_to_all_matmul_stream.hpp (the sender walks the same way); the tiles of a group are read in order, so a packed
 // packet that straddles two entries simply holds the end of one and the start of the next.
-// Regime R1' (Mq % 32 != 0, compile-time `retile`): per image the quarter's source tile rows are staged in
+// When Mq % 32 != 0 (compile-time `retile`), per image the quarter's source tile rows are staged in
 // cb_retile_stage (one DRAM barrier), then each destination tile is re-tiled into the packet page by core-local copies
 // (all_to_all_matmul_retile.hpp), tagged with the packet's transaction id: its barrier before the push covers them.
 // Input tiles are addressed with the strides of all_to_all_matmul_args.hpp (plain: the pages above).
@@ -27,13 +27,6 @@
 
 using namespace all_to_all_matmul;
 
-#if defined(ABLATE_ZONES)
-#include "api/debug/kernel_profiler.hpp"
-#define A2AMM_ZONE(n) DeviceZoneScopedN(n)
-#else
-#define A2AMM_ZONE(n)
-#endif
-
 void kernel_main() {
     constexpr uint32_t cb_port_chunks = get_compile_time_arg_val(port_reader_ct::CB_PORT_CHUNKS);
     constexpr uint32_t tile_bytes = get_compile_time_arg_val(port_reader_ct::TILE_BYTES);
@@ -50,7 +43,7 @@ void kernel_main() {
     constexpr bool pack = get_compile_time_arg_val(port_reader_ct::PACK) != 0;
     // Reads in flight: one packet = one read unit with its own NoC transaction id (1..window); up to `window` packets
     // have their DRAM reads outstanding and the oldest is pushed as soon as its own reads land, so the reads stay
-    // queued at DRAM back to back instead of draining at a per-batch barrier (port_prefetch, Perf 2).
+    // queued at DRAM back to back instead of draining at a per-batch barrier.
     constexpr uint32_t window = get_compile_time_arg_val(port_reader_ct::WINDOW);
     constexpr uint32_t in_batch_stride = get_compile_time_arg_val(port_reader_ct::IN_BATCH_STRIDE);
     constexpr uint32_t in_head_stride = get_compile_time_arg_val(port_reader_ct::IN_HEAD_STRIDE);
@@ -76,7 +69,6 @@ void kernel_main() {
         stage = get_write_ptr(cb_retile_stage);  // scratch (never pushed)
     }
 
-    A2AMM_ZONE("prd_all");
     // tile cursor over the entries: entry ce = (j, t), image b, tile r within the image's quarter (tile rk of the
     // quarter's tile row whose page offset from base is roff)
     uint32_t ce = 0, j = 0, b = 0, r = 0, base = 0, rk = 0, roff = 0;
@@ -96,10 +88,7 @@ void kernel_main() {
     // packets whose reads are outstanding (pushed oldest first): trid slot of the oldest, count
     uint32_t oldest = 0, pend = 0;
     auto retire_oldest = [&]() {
-        {
-            A2AMM_ZONE("prd_barrier");  // the oldest packet's DRAM reads
-            noc_async_read_barrier_with_trid(1 + oldest);
-        }
+        noc_async_read_barrier_with_trid(1 + oldest);
         cb_push_back(cb_port_chunks, 1);
         oldest = (oldest + 1) % window;
         --pend;
@@ -127,15 +116,11 @@ void kernel_main() {
                 while (pend == window || (pend > 0 && !cb_pages_reservable_at_back(cb_port_chunks, pend + 1))) {
                     retire_oldest();
                 }
-                {
-                    A2AMM_ZONE("prd_resv");                     // reader a whole ring ahead of the sender
-                    cb_reserve_back(cb_port_chunks, pend + 1);  // every outstanding packet + this one
-                }
+                cb_reserve_back(cb_port_chunks, pend + 1);  // every outstanding packet + this one
                 noc_async_read_set_trid(1 + (oldest + pend) % window);
                 uint32_t n0, n1;
                 w.next(ng, n0, n1);
                 for (uint32_t tt = 0; tt < n0 + n1; ++tt) {
-#ifndef ABLATE_NOPORTREAD
                     if constexpr (retile) {
                         if (r == 0) {
                             a2amm_retile::stage_rows<tile_bytes, Kt>(in, base, qr.nsrc, stage);
@@ -144,7 +129,6 @@ void kernel_main() {
                     } else {
                         noc_async_read(in.get_noc_addr(base + roff + rk), dst, tile_bytes);
                     }
-#endif
                     dst += tile_bytes;
                     if (++rk == Kt) {
                         rk = 0;

@@ -1,24 +1,24 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// all_to_all_matmul port sender (RISCV_0 / NoC1), one per (direction, link) port core, on its own fabric
+// all_to_all_matmul port sender (RISCV_0 / NoC 0), one per (direction, link) port core, on its own fabric
 // connection (routing plane = link).
 //
 //   send_readies  header-only atomic incs of a ready counter of every port that writes into this chip (this program
 //                 running means this chip's previous call, including the compute that read its landing slots, is
 //                 done); each target port has one ready counter per destination chip it writes into.
 //   send groups   the entries are sent in groups of consecutive entries to one destination chip (the host orders
-//                 them nearest destination first). Before a group's first packet the port waits for that destination's
-//                 ready only (fence_per_dest; else every ready up front), so a 1-hop group starts after a 1-hop round
-//                 trip and the 2-hop ready is awaited behind it. Then re-arm (-1).
-//   packets       cut like all_to_all_matmul_stream.hpp (the reader's walk), over sub-entries: an entry, or one tail
-//                 M-split piece of it (a row range delivered to its own core and arrival counter; tiles in word 0's
-//                 high half). Packing makes the group one tile stream either way. From cb_port_chunks straight into the
-//                 destination compute core's landing slot (same L1 address on every chip); route by destination node
-//                 (fabric_set_unicast_route: the routing table's own route, 1 or 2 hops). A packet that ends an entry
-//                 is fused with an increment of that slot's arrival counter; a packed packet that straddles two entries
-//                 is a 2-chunk fused scatter write (end of entry e, start of entry e + 1) + entry e's increment. One
-//                 flush + pop per batch (mirrors the reader's batch rule).
+//                 them nearest destination first). Before a group's first packet the port waits for that
+//                 destination's ready only, so a 1-hop group starts after a 1-hop round trip and the 2-hop ready is
+//                 awaited behind it. Then re-arm (-1).
+//   packets       cut like all_to_all_matmul_stream.hpp (the port reader's walk; keep the two in step), over
+//                 sub-entries: an entry, or one tail M-split piece of it (a row range delivered to its own core and
+//                 arrival counter; tiles in word 0's high half). Packing makes the group one tile stream either way.
+//                 From cb_port_chunks straight into the destination compute core's landing slot (same L1 address on
+//                 every chip); route by destination node (fabric_set_unicast_route: the routing table's own route, 1 or
+//                 2 hops). A packet that ends an entry is fused with an increment of that slot's arrival counter; a
+//                 packed packet that straddles two entries is a 2-chunk fused scatter write (end of entry e, start of
+//                 entry e + 1) + entry e's increment. One flush + pop per batch (mirrors the reader's batch rule).
 // Packet headers: one ring of hdrs_per_dest pre-routed headers per destination chip; a header is rewritten only after
 // a flush.
 //
@@ -32,12 +32,6 @@
 
 #include "api/dataflow/dataflow_api.h"
 
-#if defined(ABLATE_ZONES)
-#include "api/debug/kernel_profiler.hpp"
-#define A2AMM_ZONE(n) DeviceZoneScopedN(n)
-#else
-#define A2AMM_ZONE(n)
-#endif
 #include "hostdev/fabric_edm_packet_header.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
@@ -69,7 +63,6 @@ void kernel_main() {
     constexpr uint32_t slot_tiles = get_compile_time_arg_val(port_sender_ct::SLOT_TILES);
     constexpr uint32_t max_headers = get_compile_time_arg_val(port_sender_ct::MAX_HEADERS);
     constexpr bool pack = get_compile_time_arg_val(port_sender_ct::PACK) != 0;
-    constexpr bool fence_per_dest = get_compile_time_arg_val(port_sender_ct::FENCE_PER_DEST) != 0;
     constexpr uint32_t Rt = get_compile_time_arg_val(port_sender_ct::RT);  // q-stem: rope tiles per row; 0 = off
     constexpr uint32_t RtD = Rt > 0 ? Rt : 1;  // divisor (the rope code is dead when Rt = 0)
     constexpr uint32_t rope_packet_tiles = get_compile_time_arg_val(port_sender_ct::ROPE_PACKET_TILES);
@@ -106,7 +99,6 @@ void kernel_main() {
         if constexpr (Rt > 0) {
             const uint32_t groups = get_arg_val<uint32_t>(port_sender_rt::ROPE_WAIT);
             if (groups != 0) {
-                A2AMM_ZONE("psd_rope_fence");
                 volatile tt_l1_ptr uint32_t* ctr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rope_sem_addr);
                 noc_semaphore_wait_min(ctr, groups);
                 noc_semaphore_inc(get_noc_addr(rope_sem_addr), 0u - groups);
@@ -124,10 +116,9 @@ void kernel_main() {
     // Connection handshake in flight while the headers are built; open_finish() waits for its reads.
     conn.open_start();
     {
-        A2AMM_ZONE("psd_hdr_setup");
         // One route per destination, built in BRISC local memory (stack) and stored word by word into that
-        // destination's L1 headers: fabric_set_unicast_route straight on an L1 header costs ~0.33 us (byte-wise
-        // volatile stores, bit-field read-modify-writes) and there are up to 12 headers. Only [routing_fields, end) is
+        // destination's L1 headers: fabric_set_unicast_route straight on an L1 header is slow (byte-wise volatile
+        // stores, bit-field read-modify-writes) and there are up to 12 headers. Only [routing_fields, end) is
         // stored: that is everything the route writes; the command fields before it are rewritten by to_noc_* for
         // every packet.
         constexpr uint32_t HDR_WORDS = (sizeof(PACKET_HEADER_TYPE) + 3) / 4;
@@ -153,10 +144,7 @@ void kernel_main() {
             }
         }
     }
-    {
-        A2AMM_ZONE("psd_open");
-        conn.open_finish();
-    }
+    conn.open_finish();
 
     // ---- ready fence: send every ready; the waits are per destination group (below) ----
     uint32_t awaited = 0;  // bit d: destination d's ready consumed
@@ -166,34 +154,24 @@ void kernel_main() {
             return;
         }
         awaited |= 1u << d;
-        A2AMM_ZONE("psd_wait_ready");
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr), 1);
         noc_semaphore_inc(get_noc_addr(addr), 0u - 1u);
     };
-    {
-        A2AMM_ZONE("psd_fence");
-        for (uint32_t k = 0; k < n_ready_out; ++k) {
-            const uint32_t t = ready_idx + k * READY_WORDS;
-            volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr =
-                hdrs[get_arg_val<uint32_t>(t + port_sender_ready::DEST_INDEX) * hdrs_per_dest];
-            hdr->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{
-                get_noc_addr(
-                    get_arg_val<uint32_t>(t + port_sender_ready::X),
-                    get_arg_val<uint32_t>(t + port_sender_ready::Y),
-                    get_arg_val<uint32_t>(t + port_sender_ready::ADDR)),
-                1,
-                true});
-            conn.wait_for_empty_write_slot();
-            conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
-        }
-        if constexpr (!fence_per_dest) {
-            for (uint32_t d = 0; d < n_dest; ++d) {
-                wait_ready(d);
-            }
-        }
+    for (uint32_t k = 0; k < n_ready_out; ++k) {
+        const uint32_t t = ready_idx + k * READY_WORDS;
+        volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr =
+            hdrs[get_arg_val<uint32_t>(t + port_sender_ready::DEST_INDEX) * hdrs_per_dest];
+        hdr->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{
+            get_noc_addr(
+                get_arg_val<uint32_t>(t + port_sender_ready::X),
+                get_arg_val<uint32_t>(t + port_sender_ready::Y),
+                get_arg_val<uint32_t>(t + port_sender_ready::ADDR)),
+            1,
+            true});
+        conn.wait_for_empty_write_slot();
+        conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
     }
     // ---- entries ----
-    A2AMM_ZONE("psd_send");
     uint32_t used[max_headers];  // headers of each destination used since the last flush
     for (uint32_t d = 0; d < n_dest; ++d) {
         used[d] = 0;
@@ -214,9 +192,7 @@ void kernel_main() {
                                   port_sender_sub::DEST_MASK) == d) {
             ++g1;
         }
-        if constexpr (fence_per_dest) {
-            wait_ready(d);
-        }
+        wait_ready(d);
         // Sub-entries: an entry, or a tail M-split piece of one (rows of the same entry delivered to another core,
         // own arrival counter). The tile stream of the group is the reader's (packing); without packing every
         // sub-entry is a whole entry (host rule), so the per-entry cut matches the reader's too.
@@ -239,12 +215,10 @@ void kernel_main() {
         for (uint32_t c = 0; c < packets;) {
             const uint32_t room = batch_chunks - pos % batch_chunks;
             const uint32_t need = (packets - c) < room ? (packets - c) : room;
-            // port_prefetch: wait packet by packet (the reader may push a batch packet by packet); one flush + pop
-            // per batch as before.
+            // Wait packet by packet (the reader may push a batch packet by packet); one flush + pop per batch.
             const uint32_t rp = get_read_ptr(cb_port_chunks);
             for (uint32_t i = 0; i < need; ++i) {
                 if (!cb_pages_available_at_front(cb_port_chunks, i + 1)) {
-                    A2AMM_ZONE("psd_cbwait");  // sender starved by the port reader
                     cb_wait_front(cb_port_chunks, i + 1);
                 }
                 const uint32_t rec = entry_idx + (g0 + w.e) * ENTRY_WORDS;
@@ -280,20 +254,6 @@ void kernel_main() {
                     flushed();
                 }
                 volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[d * hdrs_per_dest + used[d]++];
-#ifdef ABLATE_NOSEND
-                // ablation: no payload crosses the fabric; only the entry's arrival increment (header-only)
-                if (!ends_entry) {
-                    advance();
-                    continue;
-                }
-                hdr->to_noc_unicast_atomic_inc(
-                    NocUnicastAtomicIncCommandHeader{get_noc_addr(x, y, arrival_addr), 1, true});
-                conn.wait_for_empty_write_slot();
-                conn.send_payload_flush_blocking_from_address(
-                    reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
-                advance();
-                continue;
-#endif
                 if (ends_entry) {
                     const uint64_t arrival_noc = get_noc_addr(x, y, arrival_addr);
                     if (n1 > 0) {
@@ -325,7 +285,6 @@ void kernel_main() {
         g0 = g1;
     }
     if constexpr (Rt > 0) {
-        A2AMM_ZONE("psd_rope");
         constexpr uint32_t rope_entry_tiles = B * Mq_t * Rt;
         const auto rope =
             TensorAccessor(rope_args, get_common_arg_val<uint32_t>(port_sender_common::ROPE_ADDR), tile_bytes);
