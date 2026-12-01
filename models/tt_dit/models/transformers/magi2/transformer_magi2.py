@@ -167,12 +167,14 @@ class CoreMultiHeadMoE(Module):
     Per tier: a top-k over (routed ? n - row : 0) lists each ranked expert's tokens in row order, `ttnn.embedding`
     gathers their rows and the ranked experts' weights (stored row-major [experts * d, I], down transposed), one
     batched matmul per projection runs the tier (HiFi4, fp32 accumulate), and `post_combine_reduce` sums each token's
-    expert rows (row = its expert's region offset + the token's rank in that expert)."""
+    expert rows (row = its expert's region offset + the token's rank in that expert; unrouted pairs are not read), for
+    all local heads in one call."""
 
     ROUTER_LANES = 16  # router fp32 accumulator lanes (inputs per multiply-add op)
     CAPACITY_STEP = 128  # capacity rounding: bounds the number of distinct program shapes
     TIER_STARTS = (1, 2, 4, 8, 16)  # ranks where a tier may start (bounds the number of shapes)
     TIER_COST_ROWS = 1024  # a tier's fixed cost (op launches) in expert rows, for _plan
+    SKIP_ROW = 1 << 24  # combine row index of a (token, expert) pair that is not routed: never read (exact in fp32)
 
     def __init__(self, layout: MeshLayout, *, num_heads: int = 12, num_experts: int = 256, d: int = 256,
                  inter: int = 1280, top_k: int = 6, route_scale: float = 4.9):  # fmt: skip
@@ -293,20 +295,20 @@ class CoreMultiHeadMoE(Module):
         """From every device's expert loads [H, sp, ec] (H = tp * local heads): per local head the tiers, and per
         device and local head its experts sorted by load (ties in expert order):
         perm [1, hl, ec, ec] bf16 0/1 (column k picks the rank-k expert), offset [1, hl, 1, ec] fp32 (each expert's
-        first row in the tiers' concatenated rows), weight_rows [1, hl, 1, ec * d] uint32 row-major (rows of the
-        ranked experts in the [hl * ec * d, I] weight tables)."""
+        first row in the expert rows of all local heads, concatenated head by head and tier by tier), weight_rows
+        [1, hl, 1, ec * d] uint32 row-major (rows of the ranked experts in the [hl * ec * d, I] weight tables)."""
         lay, hl, d = self.layout, self.local_heads, self.d
         h_all, sp, ec = loads.shape
         order = torch.sort(loads.long(), dim=-1, descending=True, stable=True).indices  # [H, sp, ec] rank -> expert
-        plans, offset_rank = [], torch.zeros(h_all, sp, ec)
+        plans, offset_rank, total = [], torch.zeros(h_all, sp, ec), 0
         for hh in range(hl):
             ranked = torch.gather(loads[hh::hl].long(), -1, order[hh::hl])  # [tp, sp, ec]
             tiers = self._plan([int(c) for c in ranked.reshape(-1, ec).max(dim=0).values], n)
             plans.append(tiers)
-            off, rows = torch.zeros(ec), 0
+            off = torch.zeros(ec)
             for a, b, c in tiers:
-                off[a:b] = rows + c * torch.arange(b - a)
-                rows += (b - a) * c
+                off[a:b] = total + c * torch.arange(b - a)
+                total += (b - a) * c
             offset_rank[hh::hl] = off
         offset = torch.zeros(h_all, sp, ec).scatter_(-1, order, offset_rank)
         perm = torch.nn.functional.one_hot(order, ec).transpose(-1, -2).float()  # [H, sp, ec (expert), ec (rank)]
@@ -383,26 +385,28 @@ class CoreMultiHeadMoE(Module):
         self.stats.append((n, int(self.last_loads.max().item()), rows_run, pairs))
         if sec:
             sec.mark("select_load")
-        # Combine table: token row -> its expert's first row + its rank among the expert's tokens.
-        rank = ttnn.multiply(ttnn.subtract(ttnn.cumsum(mask, dim=2), 1.0), mask)
-        row_index = ttnn.typecast(ttnn.add(rank, offset), ttnn.uint32)
+        # Combine table: token row -> its expert's first row + its rank among the expert's tokens; SKIP_ROW (not read)
+        # where the token does not route to the expert.
+        row = ttnn.add(ttnn.subtract(ttnn.cumsum(mask, dim=2), 1.0), offset)
+        row_index = ttnn.typecast(ttnn.where(mask, row, float(self.SKIP_ROW)), ttnn.uint32)  # [1, hl, n, ec]
         row_key = self._const(("row_key", n), lambda: self.layout.replicated(
             (n - torch.arange(n, dtype=torch.float32)).view(1, 1, n, 1)))  # fmt: skip
         tables = [ttnn.reshape(w.data, [hl * ec * d, inter]) for w in (self.w_gate, self.w_up, self.w_down_t)]
         if sec:
             sec.mark("combine_index")
-        outs = []
+        # Ranked experts (column k = the rank-k expert): routing mask and weights (0/1 permutation: exact).
+        mask_r = mm(to_bf16(mask), perm)  # [1, hl, n, ec]
+        wl_r_all = mm(to_bf16(wl), perm, ttnn.bfloat16)
+        # Each ranked expert's tokens in row order: top-cap of (n - row) over its routed rows.
+        cap = max(tiers[0][2] for tiers in plans)
+        slots_all = ttnn.to_layout(self._slots(ttnn.transpose(ttnn.multiply(mask_r, row_key), -2, -1), cap),
+                                   ttnn.ROW_MAJOR_LAYOUT)  # [1, hl, ec, cap]  # fmt: skip
+        if sec:
+            sec.mark("slots")
+        ys = []  # expert rows of every local head, head by head and tier by tier (the order of `offset`)
         for hh, tiers in enumerate(plans):
             head = lambda t, w: ttnn.slice(t, [0, hh, 0, 0], [1, hh + 1, t.shape[2], w])  # noqa: E731 [1, 1, n, w]
-            p = head(perm, ec)  # [1, 1, ec, ec]
-            # Ranked experts (column k = the rank-k expert): routing mask and weights (0/1 permutation: exact).
-            mask_r = mm(to_bf16(head(mask, ec)), p)
-            wl_r = mm(to_bf16(head(wl, ec)), p, ttnn.bfloat16)
-            # Each ranked expert's tokens in row order: top-cap of (n - row) over its routed rows.
-            slots = self._slots(ttnn.transpose(ttnn.multiply(mask_r, row_key), -2, -1), tiers[0][2])  # [1, 1, ec, cap]
-            slots = ttnn.to_layout(slots, ttnn.ROW_MAJOR_LAYOUT)
-            if sec:
-                sec.mark("slots")
+            slots, wl_r = head(slots_all, cap), head(wl_r_all, ec)
             idx = [ttnn.reshape(ttnn.slice(slots, [0, 0, a, 0], [1, 1, b, c]), [1, (b - a) * c]) for a, b, c in tiers]
             idx = ttnn.concat(idx, dim=-1) if len(idx) > 1 else idx[0]
             # Gather table: this head's rows [n, d | ec ranked routing weights], bf16 row-major.
@@ -411,7 +415,7 @@ class CoreMultiHeadMoE(Module):
             g_rows = ttnn.embedding(idx, table, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)  # [1, rows, d + ec]
             if sec:
                 sec.mark("row_gather")
-            ys, start = [], 0
+            start = 0
             for a, b, c in tiers:
                 g = ttnn.reshape(ttnn.slice(g_rows, [0, start, 0], [1, start + (b - a) * c, d + ec]), [1, b - a, c, d + ec])
                 start += (b - a) * c
@@ -431,20 +435,22 @@ class CoreMultiHeadMoE(Module):
                 ys.append(ttnn.reshape(y, [(b - a) * c, d]))
                 if sec:
                     sec.mark("experts_down")
-            y = ttnn.to_layout(ttnn.concat(ys, dim=0) if len(ys) > 1 else ys[0], ttnn.ROW_MAJOR_LAYOUT)
-            if sec:
-                sec.mark("experts_concat")
-            ri = ttnn.to_layout(ttnn.slice(row_index, [0, hh, 0, 0], [1, hh + 1, n, ec]), ttnn.ROW_MAJOR_LAYOUT)
-            wt = ttnn.to_layout(to_bf16(ttnn.slice(mask, [0, hh, 0, 0], [1, hh + 1, n, ec])), ttnn.ROW_MAJOR_LAYOUT)
-            combined = ttnn.experimental.deepseek_prefill.post_combine_reduce(
-                y, wt, expert_dim=3, output_memory_config=ttnn.DRAM_MEMORY_CONFIG, combine_row_index=ri
-            )  # [1, 1, n, d]: sum of each token's local expert rows
-            if sec:
-                sec.mark("combine")
-            outs.append(lay.ccl_manager.reduce_scatter(to_bf16(combined), dim=2, mesh_axis=lay.sp_axis))  # [1, 1, R, d]
-            if sec:
-                sec.mark("reduce_scatter")
-        out = ttnn.concat(outs, dim=1) if hl > 1 else outs[0]  # [1, hl, R, d]
+        y = ttnn.to_layout(ttnn.concat(ys, dim=0) if len(ys) > 1 else ys[0], ttnn.ROW_MAJOR_LAYOUT)
+        if sec:
+            sec.mark("experts_concat")
+        # Every local head at once: (head, token) pairs as rows.
+        ri = ttnn.to_layout(ttnn.reshape(row_index, [1, 1, hl * n, ec]), ttnn.ROW_MAJOR_LAYOUT)
+        wt = ttnn.to_layout(ttnn.reshape(to_bf16(mask), [1, 1, hl * n, ec]), ttnn.ROW_MAJOR_LAYOUT)
+        combined = ttnn.experimental.deepseek_prefill.post_combine_reduce(
+            y, wt, expert_dim=3, output_memory_config=ttnn.DRAM_MEMORY_CONFIG, combine_row_index=ri,
+            skip_row=self.SKIP_ROW,
+        )  # [1, 1, hl * n, d]: sum of each (head, token)'s local expert rows  # fmt: skip
+        combined = ttnn.reshape(to_bf16(combined), [1, hl, n, d])
+        if sec:
+            sec.mark("combine")
+        out = lay.ccl_manager.reduce_scatter(combined, dim=2, mesh_axis=lay.sp_axis)  # [1, hl, R, d]
+        if sec:
+            sec.mark("reduce_scatter")
         return merge_heads(out)
 
 
