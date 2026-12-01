@@ -238,6 +238,7 @@ class CoreMultiHeadMoE(Module):
         self.pending: list = []  # (n, device loads, plan) of speculative calls since the last finish
         self.replans = self.spec_redos = 0
         self.replan_reasons: dict[str, int] = {}
+        self.prev_loads: dict[int, torch.Tensor] = {}  # n -> the previous exact call's loads
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         h, e, d, i = self.num_heads, self.num_experts, self.d, self.inter
@@ -452,8 +453,8 @@ class CoreMultiHeadMoE(Module):
     # old path); otherwise every result is exact and the loads plan the next call.
     trace_owned: set[int] = set()  # ids of load tensors owned by a captured trace (never deallocated by finish)
     finish_timing: dict[str, float] = {}  # host seconds in finish_speculative: loads read, checks + plans + upload
-    SPEC_MARGIN = 1.15  # planned load = load * margin + SPEC_SLACK
-    SPEC_SLACK = 16
+    SPEC_MARGIN = 1.25  # planned load = max(load of the last two calls) * margin + SPEC_SLACK (pipeline job 247329:
+    SPEC_SLACK = 64  # 1.15 and 16 rows overflowed at every denoising step, mostly small low-rank loads)
     REPLAN_SAVING = 1.25  # replan a kept speculative plan when it runs this many times the rows of a fresh one
 
     def _spec_state(self, loads: torch.Tensor, n: int, bounds=None, defer: bool = False) -> dict:
@@ -497,6 +498,10 @@ class CoreMultiHeadMoE(Module):
     def _update_spec(self, loads: torch.Tensor, n: int, allow_rerank: bool = True, defer: bool = False) -> dict | None:
         """After an exact call with these loads: keep the speculative plan for n if it still has headroom and is not
         much larger than a fresh one, else plan again (re-ranking if the kept ranking got too costly)."""
+        prev = self.prev_loads.get(n)
+        self.prev_loads[n] = loads
+        if prev is not None and prev.shape == loads.shape:
+            loads = torch.maximum(loads, prev)  # routing drifts between steps: plan for the larger of the last two
         state = self.spec.get(n)
         reason = "new" if state is None else "ranking"
         if state is not None and state["order"] is self.ranked["order"]:
@@ -660,7 +665,8 @@ class CoreMultiHeadMoE(Module):
         mask_r = mm(to_bf16(mask), perm)  # [1, hl, n, ec]
         wl_r_all = mm(to_bf16(wl), perm, ttnn.bfloat16)
         # Each ranked expert's tokens in row order: top-cap of (n - row) over its routed rows.
-        cap = max(tiers[0][2] for tiers in plans)
+        # (with a kept ranking the loads are not sorted by rank any more: any tier may be the widest)
+        cap = max(c for tiers in plans for _, _, c in tiers)
         slots_all = self._slots_scatter(mask_r, cap) if self.scatter_slots else None
         if slots_all is None:
             slots_all = ttnn.to_layout(self._slots(ttnn.transpose(ttnn.multiply(mask_r, row_key), -2, -1), cap),
