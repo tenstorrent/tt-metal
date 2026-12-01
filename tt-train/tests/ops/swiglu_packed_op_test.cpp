@@ -149,12 +149,13 @@ constexpr float kBf16Max = 3.3895313892515355e+38F;
 constexpr float kSmallestNormal = 1.1754943508222875e-38F;
 
 // Fixed (dL/dh, up) pairs: ordinary values, then ttnn::silu_bw's exhaustive-test extremes (the largest BF16 and
-// the smallest normal) on either operand.
+// the smallest normal) on either operand, then pairs for which up * silu'(gate) underflows or overflows while
+// dL/d(gate) is normal.
 struct GradAndUp {
     float dh;
     float up;
 };
-constexpr std::array<GradAndUp, 7> kEveryGatePairs{{
+constexpr std::array<GradAndUp, 9> kEveryGatePairs{{
     {1.0F, 1.0F},
     {-0.5F, 3.0F},
     {kBf16Max, 1.0F},
@@ -162,6 +163,8 @@ constexpr std::array<GradAndUp, 7> kEveryGatePairs{{
     {1.0F, kBf16Max},
     {kSmallestNormal, 1.0F},
     {1.0F, -kSmallestNormal},
+    {4.0F, kSmallestNormal},
+    {0.5F, kBf16Max},
 }};
 
 float bf16_bits_to_float(uint32_t bits) {

@@ -4,7 +4,7 @@
 //
 // One SFPU pass for both SwiGLU-gating gradients, from three BF16 DEST tiles: gate at idst, dL/dh at
 // idst + 1 and up at idst + 2. It overwrites gate with dL/d(gate) and dL/dh with dL/d(up):
-//   dL/d(gate) = (dL/dh * up) * silu'(gate),  silu'(x) = s(x) * (1 + x * s(-x))
+//   dL/d(gate) = dL/dh * up * silu'(gate),  silu'(x) = s(x) * (1 + x * s(-x))
 //   dL/d(up)   = dL/dh * x * s(x)
 // s(x) and s(-x) come from one exp and one reciprocal, the core of ttnn's silu_bw kernel
 // (ckernel_sfpu_silu_bw_bf16.h). Both gradients are evaluated in fp32 registers and rounded to BF16 once, so
@@ -92,12 +92,33 @@ inline void calculate_swiglu_gate_bw() {
         v_endif;
         // For |x| >= 1, x * s(x) is normal; for |x| < 1 it can fall below the smallest normal, and dL/dh * x cannot
         // overflow, so dL/dh * x is formed first.
-        vFloat dup = vFloat(dst_reg[kTile + d]) * (x * S);
+        vFloat dh = dst_reg[kTile + d];
+        vFloat dup = dh * (x * S);
         v_if(setsgn(x, 0) < 1.0f) {
-            dup = (vFloat(dst_reg[kTile + d]) * x) * S;
+            dup = (dh * x) * S;
         }
         v_endif;
-        vFloat dgate = vFloat(dst_reg[kTile + d]) * (vFloat(dst_reg[2 * kTile + d]) * (S * (1.0f + (T * x))));
+        // dL/d(gate) = dL/dh * (up * silu'(x)), unless up * silu'(x) leaves the normal range, which a normal
+        // dL/d(gate) does not rule out. The other orders keep the intermediate normal wherever dL/d(gate) is:
+        // - up * silu'(x) underflows (biased exponent 0) only for |up| < 1 and |silu'(x)| < 1, so dL/dh * silu'(x)
+        //   lies between dL/d(gate) and dL/dh in magnitude;
+        // - it overflows only for |silu'(x)| > 1 with |up| near the largest BF16, so dL/dh * up is below
+        //   dL/d(gate) and far above the smallest normal in magnitude.
+        vFloat g = S * (1.0f + (T * x));
+        vFloat up = dst_reg[2 * kTile + d];
+        vFloat first = up * g;
+        vFloat second = dh;
+        vInt q_exp = exexp(first, ExponentMode::Biased);
+        v_if(q_exp == 0 && exexp(up, ExponentMode::Biased) != 0) {
+            first = dh * g;
+            second = up;
+        }
+        v_elseif(q_exp == 255) {
+            first = dh * up;
+            second = g;
+        }
+        v_endif;
+        vFloat dgate = first * second;
         x = dst_reg[d];
         v_if(x <= -64.0f) {
             dgate = convert<vFloat16b>(dgate, RoundMode::Nearest) * 5.421010862427522e-20f;
