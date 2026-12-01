@@ -1,5 +1,0 @@
-s10.1 job=842 status=failed exit=1 rc=1 clips=0 box=blx04 01:09 PST
-s10.1 lossless copies rc=0: export1082: 0 clips, 0 bad, raw left: 0 01:09 PST
-s10 ended 1: chain stops 01:09 PST
-jobs ended (fail=1): hook all-done starts 01:09 PST
-chain done fail=1 jobs=1 01:09 PST
