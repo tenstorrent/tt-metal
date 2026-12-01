@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from loguru import logger
 
 import ttnn
-from models.demos.common.prefill.long_context_accuracy.windowed_errors import golden_floor
+from models.demos.common.prefill.long_context_accuracy.windowed_errors import nrmse_floor
 
 
 def encode_tail(rows: torch.Tensor, page_channels: int | None) -> torch.Tensor:
@@ -102,7 +102,7 @@ def nrmse(
     wrong region away, while NRMSE grows with the error's energy and sees both. It reduces over every
     dimension except ``keep_dims`` (``()`` gives one whole-tensor value), so one bad head or token is
     not averaged away. A slice whose expected norm is near zero would report its own magnitude, so each
-    denominator is floored at ``floor``; by default ``golden_floor`` of this tensor's slices, which is
+    denominator is floored at ``floor``; by default ``nrmse_floor`` of this tensor's slices, which is
     right when ``expected`` is the whole golden. Score a window of a longer golden with the whole
     golden's floor, so a slice scores the same in any window. A slice with zero expected norm and no
     floor is 0 when it matches exactly and inf otherwise.
@@ -117,7 +117,7 @@ def nrmse(
     if reduce:  # sum(dim=()) would sum the whole tensor, not nothing
         error_squared, norm_squared = error_squared.sum(dim=reduce), norm_squared.sum(dim=reduce)
     error, norm = error_squared.sqrt(), norm_squared.sqrt()
-    floor = golden_floor(norm) if floor is None else floor
+    floor = nrmse_floor(norm) if floor is None else floor
     denominator = norm.clamp_min(floor)
     return torch.where(error == 0, torch.zeros_like(error), error / denominator)
 

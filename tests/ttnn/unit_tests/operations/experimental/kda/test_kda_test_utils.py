@@ -6,7 +6,7 @@ import torch
 import ttnn
 
 from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import (
-    golden_floor,
+    nrmse_floor,
     nrmse,
     assert_accurate,
     assert_bit_identical,
@@ -278,7 +278,7 @@ def test_nrmse_keeping_every_dimension_is_per_element() -> None:
 def test_nrmse_floor_belongs_to_the_whole_golden() -> None:
     expected = torch.tensor([[3.0, 4.0], [0.0, 0.0], [6.0, 8.0], [30.0, 40.0]], dtype=torch.float64)  # 5, 0, 10, 50
     actual = expected + torch.tensor([[0.0, 0.0], [0.0, 0.01], [0.0, 0.0], [0.0, 0.0]], dtype=torch.float64)
-    floor = golden_floor(expected.norm(dim=1))
+    floor = nrmse_floor(expected.norm(dim=1))
     assert floor == pytest.approx(0.05, rel=1e-15)  # 1% of the lower median, 5
 
     whole = nrmse(expected, actual, keep_dims=(0,))
