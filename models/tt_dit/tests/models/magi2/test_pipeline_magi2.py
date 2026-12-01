@@ -488,7 +488,7 @@ def test_pipeline_magi2(mesh_device):
                                            num_inference_steps=steps, seed=SEED)  # fmt: skip
         torch.save({"video_latent": latent, "audio_latent": audio_latent, "steps": steps},
                    os.path.join(out_dir, "latents.pt"))  # fmt: skip
-        moe_stats = [m.stats[-1] for m in _moes(pipe.transformer)]
+        moe_stats = [m.stats[-1] for m in _moes(pipe.transformer) if m.stats]  # none on the fused path
         logger.info(f"MoE (rows, max expert load, rows run, pairs), last call per layer: {moe_stats}")
         regathers = [m.regathers for m in _moes(pipe.transformer)]
         logger.info(f"MoE expert re-rankings (weight gathers) per layer over {2 * steps} calls: {regathers}")
