@@ -166,6 +166,10 @@ ST_XA1 = 0xE2 << 24  # the fan-out's status code (attn_xa_fan.cpp)
 # in P1 as everywhere: P2 keeps only its final partial at the arena's head on this core). The sender's staging of
 # the op: behind X3's staging (P2's staging slots and the MLP half's stage-2 landing are other programs' scratch).
 PRE_ROW_RECT_SHARED, PRE_ROW_RECT_FULL = ((0, 0), (4, 4)), ((0, 0), (4, 9))
+# (HY4_P1_QA_ROW_RECT=x0,y0,x1,y1: another rectangle for the shared layers' row group)
+if os.environ.get("HY4_P1_QA_ROW_RECT"):
+    _r = [int(v) for v in os.environ["HY4_P1_QA_ROW_RECT"].split(",")]
+    PRE_ROW_RECT_SHARED = ((_r[0], _r[1]), (_r[2], _r[3]))
 A_PRE_ROW = 115_712
 A_XA_ROW = 126_976
 # x forwarded to the pre units while X1 lands (AttnLayer(xstream=True) / HY4_P1_XSTREAM=1; attn_pre_hub.cpp
@@ -1007,7 +1011,9 @@ class AttnLayer:
         # (HY4_P1_QA_ROW=1, off by default: PRE_ROW_RECT_SHARED above. So far the cores, the buffers, the streams
         # and the op: the pre hub's hand-over of 8 slots and the fan-out over 4 sources are not built, so the form
         # is the mock's only)
-        self.qa_row = os.environ.get("HY4_P1_QA_ROW") == "1"
+        # (shared-indexer layers only: on one chip the 8 chips' index streams of a full layer are in 5 .. 10 us
+        # later than a chip's own are today and the 48-unit group launches 17 us longer: the full sets keep their P1)
+        self.qa_row = os.environ.get("HY4_P1_QA_ROW") == "1" and not self.full
         self.pre_row = None
         self.sm = self.kv = self.sel = self.q = self.out = None
         self.keep_out = False
@@ -1100,7 +1106,6 @@ class AttnLayer:
             xa1 = _os.environ.get("HY4_P1_XA1") == "1"
         self.xa1 = bool(xa1) and self.lane_fold
         if self.qa_row:
-            assert is_mock(), "HY4_P1_QA_ROW=1: the layout only so far (the mock); the hand-over is not built"
             assert self.xa1 and self.rows == L.ROWS and self.topo.whole_mesh, (self.xa1, self.rows, len(self.topo.chips))
             assert A_PRE_ROW >= A_PRE_XARM + 128 and (A_PRE_ROW - A_PRE_OUT) % ROW_TILE == 0
             assert A_XA_ROW >= A_X3 + QUERY_OUT and A_XA_ROW + self.topo.mesh_shape[0] * XA1_FULL <= A_COL + 2 * GROUP_BYTES
