@@ -1,4 +1,4 @@
-# t1066 final message draft (timing part final; quality part to fill from cuts/TABLE.txt and look.json)
+# t1066 final message draft (timing part; superseded by ANSWER.md, which final1066.py writes from its MESSAGE text)
 
 Written 20:10 PST 11-30 so the last wake only fills the quality lines. Numbers: table1066.py over jobs 785, 788, 792, 795.
 
@@ -8,7 +8,7 @@ Written 20:10 PST 11-30 so the last wake only fills the quality lines. Numbers: 
   All dense: 17.46 s. Sol saves 2.59 s.
 - With the cuts measured here (2 dense forwards -0.24 s, VAE overlap 32 -0.12 to -0.16 s) it is about 14.5 s; with the cuts
   only sized (1 dense forward about -0.46 s more, low-res first forwards about -1.0 to -1.2 s, not built, no code path on jobs
-  with frames) about 12.7-12.9 s if they add up. It would need about 1.0 s a forward; today 1.86 s dense, 1.38 s sparse.
+  with frames) about 12.8-13.0 s if they add up. It would need about 1.0 s a forward; today 1.86 s dense, 1.38 s sparse.
 - 4 forwards with Sol is the only setting that fits: 9.29 s here (9.06 s as served, task #1065), 0.7-0.9 s spare a clip.
 
 ## Times (Mystic 0.25 v1tm025, 1344x768, warm, blx04 through its broker, ltx-rt 8f79ff9811f4, 4 clips an arm after a warm-up clip, export not included)
@@ -21,7 +21,7 @@ Start + last frame, 10 s, rung 77824 (serving's):
 - fl8-sol2 (Sol ddssssss, worker env H3_SOL_DENSE_STEPS=2): 14.62 s (14.35-14.92) = 0.49 + 0.14 + 0.15 + 2 x 1.855 + 6 x 1.395 + 0.02 + 0.38 + 1.28 + 0.08; saves 2.84 s against dense, 0.24 s against sol3
 - fl8-sol3-v32 (Sol dddsssss, worker env H3_VAE_TILE_OVERLAP=32): 14.74 s (14.69-14.80); video decode 1.28 -> 1.12 s; saves 0.12 s against fl8-sol3 (0.16 s in the decode)
 - fl4-ctl-10s (4 forwards ddds, Sol, as streamed): 9.29 s (9.22-9.36) = 0.35 + 0.12 + set-up 0.12 + 3 x 1.862 + 1 x 1.383 + 0.02 + audio 0.37 + decode 1.28 + rest 0.06
-- fl4-v32-10s (same, H3_VAE_TILE_OVERLAP=32): decode 1.28 -> 1.11 s on every clip (0.17 s saved); clip mean 9.40 s (9.12-9.75) carries two clips with one slow forward each (2.50 s against 1.86 s; not the decode)
+- fl4-v32-10s (same, H3_VAE_TILE_OVERLAP=32): decode 1.28 -> 1.11 s on every clip (0.17 s saved); clip mean 9.40 s (9.12-9.75) carries one clip with a slow forward (c4-s42: 2.50 s against 1.86 s) and one with a slow prompt encode (c1-s42: 0.70 s against 0.36 s); neither is the decode
 Start + last frame, 4 s, 4 forwards Sol ddds, rung 38912 (alley clip 36864):
 - fl4-ctl-4s: 4.23 s (4.21-4.24, n=3; its alley clip compiled programs, 10.46 s, left out) = text 0.37 + frame 0.13 + set-up 0.10 + 3 x 0.673 + 1 x 0.569 + 0.02 + audio 0.39 + decode 0.60 + rest 0.03
 - fl4-v32-4s: decode 0.60 -> 0.51 s on every clip (0.09 s saved); clips 4.95 (one forward 1.49 s against 0.67 s), 4.08, 4.12, 3.93 s

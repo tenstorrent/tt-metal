@@ -1,6 +1,33 @@
 # t1066 notes
 
-## State at 20:10 PST 11-30 (read this first)
+## State at 21:25 PST 11-30 (read this first)
+- Everything is measured and judged except VBench on 21 of 44 clips (23 scored at 21:19 PST, 3-5 min a clip, one at a
+  time on blx04: likely end 22:25-23:05 PST). The look (rule parts 8 and 9) is done, by AI on stills: look.json, commit 8d0d17b0937a.
+- Posted: result note 1 (VAE overlap 32, 21:00 PST), result note 2 (8 forwards with Sol against 8 dense, about 21:05 PST),
+  o350 progress (21:10 PST).
+- Verdicts by RULE.txt (cuts/verdict.json): s8-sol3, s8-sol2, fl8-sol3, fl8-sol2 MISS (shimmer; VBench cannot change that);
+  fl4-v32-10s and fl4-v32-4s PASS on 4 of 4 pairs (VBench in); fl8-sol3-v32 OPEN on VBench only.
+- The task ends without a model run:
+  - `tt-project/t1066/wait1066.sh` is the wait's probe: exit 0 once after1066 (the scoring pass, run 3876) has ended, or once
+    23:30 PST 11-30 has passed (the coordinator's limit for VBench); exit 4 if after1066 failed.
+  - `python3 -I tt-project/t1066/final1066.py` is the on_pass_cmd: reruns `judge` if a VBench log is newer than verdict.json,
+    checks every number the answer states against verdict.json, writes ANSWER.md (the chat message) and result-final.json
+    (the hand-off), posts result note 3 (VBench rows), files the o350 receipt, commits both files, writes $TTP_RESULT.
+    Unscored clips at the deadline are named in the answer and the summary. Markers final1066.noted and final1066.receipt
+    keep the note and the receipt from going out twice.
+  - `python3 -I tt-project/t1066/final1066.py --dry <dir>` writes both files into <dir> and does nothing else.
+- If a worker run is woken (the script printed `final1066: stop, a worker run must look: <why>`, exit 3): read the why.
+  A verdict or number that changed: read cuts/TABLE.txt, correct the EXPECT table or the MESSAGE text in final1066.py, run
+  it again by hand with TTP_RESULT=$TTP_RUN_DIR/result.json. A refused receipt: file it
+  (`ttp obligation receipt o350 "<evidence>"`), then copy tt-project/t1066/result-final.json to $TTP_RUN_DIR/result.json.
+  Then `tt-project/harness/bin/tp-commit --check`.
+- More exact than result note 1: of the three overlap-32 clips with a longer total, two had one slow forward
+  (fl4-v32-10s c4-s42 2.50 s against 1.86 s; fl4-v32-4s c4-s42 1.49 s against 0.67 s) and one a slow prompt encode
+  (fl4-v32-10s c1-s42 0.70 s against 0.36 s). Host load1 was 42-50 in both jobs; the cause was not looked for.
+- after1066's own closing note says 'the look ... is still open': that is its fixed text, written before the look was
+  done. It runs detached and is not edited; result note 3 says so.
+
+## State at 20:10 PST 11-30 (history)
 - All 4 device jobs done and posted (785, 788, 792, 795). No device job is left to run.
 - Scoring pass `after1066` (detached, run 3876) runs: measure started 20:02 PST (about 70 min), then bg, pairs, sheets, then it
   WAITS for the VBench list, judges and posts a `result:` note with the brief.
@@ -15,7 +42,7 @@
 - Test on one pair (not a verdict): fl8-sol3 against fl8-dense, hedgehog seed 42: band F window +14.8%, shimmer worst tenth
   +29.7% (over the one-clip limit of 25%: a rule 3 miss if the full pass repeats it).
 
-## Next steps on the wake
+## Next steps on the wake (history: all done by 21:10 PST except step 4, which final1066.py does)
 1. Check tt-project/state/runs/3876/looks1066b.log and after1066.log: every stage rc=0 (rerun a failed one:
    tt-project/harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t1066/score1066.py <stage>).
 2. The look (rule parts 8 and 9) by AI on /home/smarton/fasth3/private/streaming/cuts/sheets/arm_<stem>_look.png,
