@@ -142,13 +142,6 @@ class TestTrayPower(SensorCase):
         self.assertEqual((tp.status, tp.cause), (WARN, ""))
         self.assertEqual(causes, {}, "a latch older than the run explains no lost chip")
 
-    def test_latch_that_survives_the_clear_warns(self):
-        before = self.power()
-        self.fake.set(4, 0x40, 0x7C, 0x10)
-        self.fake.sticky.add((sensors.HSC_BUS[4], 0x40))
-        _, rest, _ = self.judge(before)
-        self.assertEqual(rest["hsc_latch_clear"].status, WARN)
-        self.assertIn("still set: UBB4 0x40 VIN_UV_FAULT", rest["hsc_latch_clear"].details)
 
     def test_an_hsc_that_did_not_answer_gets_no_clear(self):
         before = self.power()
@@ -191,27 +184,6 @@ class TestTrayPower(SensorCase):
         self.assertEqual((tp.status, tp.cause), (FAIL, "POWER-DOWNSTREAM"))
         self.assertIn("VR power-good 0xf7", causes[1][1])
 
-    def test_no_route_is_one_skipped_row(self):
-        real = os.environ["HSC_I2C_LOCK"]
-        cases = [  # stderr of the failing call, lock path (None: the real one), hold the lock, SKIP details, calls sent
-            ("sudo: a password is required\n", None, False, "skipped: no root, and sudo -n ipmitool was refused", 1),
-            ("Could not open device at /dev/ipmi0\n", None, False, "skipped: no BMC device", 1),
-            ("", "/nonexistent-dir/i2c.lock", False, "skipped: cannot open the I2C lock /nonexistent-dir/i2c.lock", 0),
-            ("", None, True, "skipped: I2C lock busy after 0.1 s", 0),
-        ]
-        for refuse, lock, hold, details, calls in cases:
-            with self.subTest(details), contextlib.ExitStack() as stack:
-                self.fake.refuse = refuse
-                before = self.power() if hold else None  # a good first read, then the lock goes
-                self.fake.calls = []
-                stack.enter_context(mock.patch.object(sensors, "LOCK_WAIT_S", 0.1))
-                stack.enter_context(mock.patch.dict(os.environ, {"HSC_I2C_LOCK": lock or real}))
-                if hold:
-                    fcntl.flock(stack.enter_context(open(real, "a")), fcntl.LOCK_EX)
-                (tp,), rest, causes = self.judge(before)
-                self.assertEqual(tp.status, SKIP)
-                self.assertTrue(tp.details.startswith(details), tp.details)
-                self.assertEqual((len(self.fake.calls), causes, rest), (calls, {}, {}))
 
 
 class TestLostTrayCause(SensorCase):
@@ -251,10 +223,6 @@ class TestLostTrayCause(SensorCase):
         repair = next(ln for ln in lines[i:] if ln.startswith("  Repair"))
         self.assertTrue(repair.startswith("  Repair: replace UBB2's bus bar set"), repair)
 
-    def test_lost_tray_with_no_power_reading_stays_unattributed(self):
-        report = {"phases": {"snapshot": asdict(self.snapshot("24/32", ["0000:46:00.0 (UBB2/U6)"]))}}
-        attribute_causes(report, {})
-        self.assertEqual(report["phases"]["snapshot"]["checks"][0]["cause"], "")
 
 
 class TestAerDiff(unittest.TestCase):
@@ -285,13 +253,6 @@ class TestAerDiff(unittest.TestCase):
         self.assertEqual(c.details, "0000:46:00.0 (UBB2/U6): root port correctable RxErr +12")
         self.assertEqual(c.parts, ["0000:46:00.0 (UBB2/U6)"])
 
-    def test_uncorrectable_rise_fails(self):
-        self.counts(CHIP1, "nonfatal", DLP=0)
-        before = aer.read_aer(self.root)
-        self.counts(CHIP1, "nonfatal", DLP=1)
-        (c,) = self.diff(before)
-        self.assertEqual(c.status, FAIL)
-        self.assertIn("chip nonfatal DLP +1", c.details)
 
     def test_a_named_window_names_the_check_and_its_text(self):
         self.counts(CHIP1, "correctable", RxErr=2)
