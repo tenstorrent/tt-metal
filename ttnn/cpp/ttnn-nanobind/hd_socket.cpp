@@ -420,6 +420,9 @@ void py_module_types(nb::module_& mod) {
                 queue, so every earlier write into the region must have completed first: reserve it without writing
                 it (e.g. ``ttnn.allocate_tensor_on_device``), or synchronize the device after writing it.
 
+                Construction is not collective. Only the rank owning sender_core sets up the host side and writes
+                the metadata; on other ranks the socket keeps the address and behaves as a non-owning socket.
+
                 Args:
                     mesh_device (MeshDevice): The mesh device containing the sender core.
                     sender_core (MeshCoreCoord): The Tensix core that sends data.

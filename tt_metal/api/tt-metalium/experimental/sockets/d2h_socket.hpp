@@ -157,6 +157,10 @@ public:
      * The metadata write does not go through a command queue, so every earlier write
      * into the region (e.g. a queued buffer write) must have completed before the
      * socket is constructed.
+     *
+     * Construction is not collective. Only the rank owning sender_core maps host memory
+     * and writes the metadata; on other ranks the socket keeps the address, and behaves
+     * as a non-owning standard socket.
      */
     D2HSocket(
         const std::shared_ptr<MeshDevice>& mesh_device,

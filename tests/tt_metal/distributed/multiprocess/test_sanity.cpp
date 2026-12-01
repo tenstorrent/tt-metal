@@ -4,6 +4,7 @@
 
 #include <fmt/base.h>
 #include <numeric>
+#include <optional>
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
@@ -19,6 +20,9 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/experimental/sockets/d2h_socket.hpp>
+#include <tt-metalium/experimental/sockets/h2d_socket.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "tt_metal/distributed/mesh_device_impl.hpp"
 #include "tt_metal/distributed/dummy_mesh_command_queue.hpp"
 
@@ -254,6 +258,76 @@ TEST_F(BigMeshDualRankTest2x4, SubmeshCreationMultipleSubmeshes) {
         ASSERT_NE(submesh, nullptr);
         EXPECT_EQ(submesh->shape(), MeshShape(2, 2));
     }
+}
+
+// Host sockets in caller-reserved L1 on a mesh two ranks share: every rank constructs each socket, only the rank owning
+// its chip sets up the host side, and the other keeps the addresses and refuses host I/O.
+TEST_F(BigMeshDualRankTest2x4, HostSocketsInCallerL1OnEveryRank) {
+    const auto& hal = MetalContext::instance().hal();
+    const uint32_t l1_alignment = hal.get_alignment(HalMemType::L1);
+    const uint32_t pcie_alignment = hal.get_alignment(HalMemType::HOST);
+    const CoreCoord core{0, 0};
+    const uint32_t fifo_size = 1024;
+    const uint32_t page_size = 256;
+    // One-core regions on every chip, allocated but never written.
+    auto reserve = [&](uint32_t size) {
+        const DeviceLocalBufferConfig local_config{
+            .page_size = size,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(
+                ShardSpecBuffer(CoreRangeSet(core), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1}),
+                TensorMemoryLayout::HEIGHT_SHARDED),
+            .bottom_up = false,
+        };
+        return MeshBuffer::create(ReplicatedBufferConfig{.size = size}, local_config, mesh_device_.get());
+    };
+    auto d2h_config = reserve(D2HSocket::required_config_buffer_size(l1_alignment));
+    const uint32_t h2d_config_size = H2DSocket::required_config_buffer_size(l1_alignment);
+    auto h2d_config = reserve(h2d_config_size);
+    auto h2d_fifo = reserve(fifo_size + pcie_alignment);
+    const auto fifo_base = static_cast<uint32_t>(h2d_fifo->address());
+    const uint32_t fifo_start = tt::align(fifo_base, pcie_alignment);
+    const H2DSocket::ExternalL1Buffers h2d_l1{
+        .config_buffer_address = static_cast<uint32_t>(h2d_config->address()),
+        .config_buffer_size = h2d_config_size,
+        .data_fifo_address = fifo_start,
+        .data_fifo_size = fifo_base + fifo_size + pcie_alignment - fifo_start,
+    };
+    std::vector<uint32_t> page(page_size / sizeof(uint32_t), 0);
+
+    int remote_endpoints = 0;
+    for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+        const MeshCoreCoord endpoint{coord, core};
+        const bool owner = mesh_device_->impl().is_local(coord);
+        remote_endpoints += owner ? 0 : 1;
+
+        // A failed construction is recorded, not thrown: the H2D constructor's shared-mesh check is collective, so a
+        // rank leaving the loop early would leave the other waiting in it.
+        std::optional<D2HSocket> d2h;
+        EXPECT_NO_THROW(d2h.emplace(
+            mesh_device_,
+            endpoint,
+            fifo_size,
+            D2HSocket::ExternalConfigBuffer{.address = static_cast<uint32_t>(d2h_config->address())},
+            D2HSocket::ProcessScope::InProcess))
+            << "at " << coord;
+        std::optional<H2DSocket> h2d;
+        EXPECT_NO_THROW(h2d.emplace(mesh_device_, endpoint, fifo_size, h2d_l1, H2DMode::HOST_PUSH)) << "at " << coord;
+        if (!d2h || !h2d) {
+            continue;
+        }
+        EXPECT_EQ(d2h->get_config_buffer_address(), d2h_config->address());
+        EXPECT_EQ(h2d->get_config_buffer_address(), h2d_l1.config_buffer_address);
+        d2h->set_page_size(page_size);
+        h2d->set_page_size(page_size);
+        if (!owner) {
+            EXPECT_ANY_THROW(d2h->pages_available());
+            EXPECT_ANY_THROW(h2d->write(page.data(), 1));
+        }
+    }
+    // The non-owning construction is the point of this test: a binding that gives one rank the whole mesh would pass
+    // every assertion above without exercising it.
+    EXPECT_GT(remote_endpoints, 0);
 }
 
 TEST(UnitMeshesDualRankTest2x4, UnitMeshesCreation) {
