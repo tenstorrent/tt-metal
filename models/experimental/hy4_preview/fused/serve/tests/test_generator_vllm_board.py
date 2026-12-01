@@ -1,24 +1,30 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""serve/generator_vllm_sched.py (the vLLM model class that hands every request to the serving loop's own Scheduler
-and turns that loop one iteration per engine step) on the host: no device, no vLLM.
+"""The vLLM path of the split on the host (no device, no vLLM): tt-metal's side is the ENGINE the plugin loads
+(serve/generator_vllm_board.py HYV4BoardEngine: board_engine.BoardEngine and its declaration), the plugin's side is
+the serving loop that drives it (vllm_tt_plugin.hy4: the Scheduler, and vllm_loop.ServingLoop, which turns that loop
+one iteration per engine step of vLLM).
 
 The main case: ONE request script (first turns of several lengths, second turns that continue a stored conversation,
 short answers arriving on top of long ones) through
     a. the serving loop as server.py runs it (Scheduler.start: its own thread, requests submitted to it), and
-    b. the vLLM path: ``serve_step`` called as the plugin's runner calls it from vLLM's engine step (arrivals handed
-       over between two steps, a request ended by vLLM's own count of its tokens, its id among the next step's
-       departures),
+    b. the vLLM path: ``ServingLoop.serve_step`` called as the plugin's runner calls it from vLLM's engine step
+       (arrivals handed over between two steps, a request ended by vLLM's own count of its tokens, its id among the
+       next step's departures),
+    c. the plugin's own TTModelScheduledScheduler and TTModelScheduledRunner around that loop (with vLLM installed),
 on the same engine (BoardEngine over scripted_pool.ScriptedPoolModel, whose tokens are a function of everything a
 row's frames hold) and a clock that only the engine's operations advance. Required: the same sequence of device
 operations, argument for argument (every copy, every prefill pass with its positions, every table write with its
 rows, every pass of blocks with rows, positions, tokens and drafts: so the same passes, rows and parks), and the
-model's own tokens for every request.
+model's own tokens for every request. And the same operations as BEFORE the serving loop moved to the plugin
+(``BEFORE``: recorded from the tree at 5b80ec8ea58, where scheduler.py was this directory's).
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 import time as real_time
 from types import SimpleNamespace
@@ -30,9 +36,15 @@ from models.experimental.hy4_preview.fused.serve import policy as pol
 from models.experimental.hy4_preview.fused.serve import scheduler as sched_mod
 from models.experimental.hy4_preview.fused.serve.board_engine import BoardEngine
 from models.experimental.hy4_preview.fused.serve.config import ServeConfig
-from models.experimental.hy4_preview.fused.serve.generator_vllm_sched import HYV4ScheduledForCausalLM, StepResult
+from models.experimental.hy4_preview.fused.serve.generator_vllm_board import HYV4BoardEngine
 from models.experimental.hy4_preview.fused.serve.scheduler import Request, Scheduler
 from models.experimental.hy4_preview.fused.serve.scripted_pool import ScriptedPoolModel, expected
+
+from vllm_tt_plugin.hy4.vllm_loop import (
+    SERVE_DEFAULTS,
+    ServingLoop,
+    StepResult,
+)  # (the plugin's: the path is set above)
 
 FRAME = 8192
 EOS = 7
@@ -54,6 +66,22 @@ class Clock:
 
     def __getattr__(self, name):
         return getattr(real_time, name)
+
+
+# The device operations of ``script(seed)`` through Scheduler.start BEFORE the move (tt-metal 5b80ec8ea58, the loop in
+# fused/serve/scheduler.py; goal50/vllm3/old_dump.py): form -> (operations, sha256 of them, sha256 of the texts).
+BEFORE = {
+    "r22": (850, "e4af566617778a5ac8ad13556a6d2ae9819ec9ca192fbec5fa2cfe5aca451e3b", "f1ea99eaa0887565fe39e5a8de84be814a2949587097dd83fb0d91388b99b6fd"),
+    "no_park": (823, "4234bd51444fc8b7a48d9c4c672303b8e1f417356977259592009e4f40b5a23b", "e7b7720c2858b443bd028eb5d442dbdfa8774f9dbf899c0c4e8e0580f2354852"),
+    "no_blocks": (61, "8ca3da955235bd43b5ace82728de38847428925eb8d7a67e8085ea1a66c69edb", "e7b7720c2858b443bd028eb5d442dbdfa8774f9dbf899c0c4e8e0580f2354852"),
+    "ratio_fifo": (860, "75f841aec786d02e83c3b0a7c1024fa6329a321a1a345e757d79ea4537ad52bf", "e7b7720c2858b443bd028eb5d442dbdfa8774f9dbf899c0c4e8e0580f2354852"),
+}  # fmt: skip
+FORMS = {"r22": (41, {}), "no_park": (7, dict(park_rows=0)), "no_blocks": (7, dict(block_max=1, park_rows=0)),
+         "ratio_fifo": (7, dict(policy="ratio", policy_k=4, queue="fifo"))}  # fmt: skip
+
+
+def digest(what) -> str:
+    return hashlib.sha256(json.dumps(what, default=int, separators=(",", ":")).encode()).hexdigest()
 
 
 class Recorded(BoardEngine):
@@ -92,7 +120,9 @@ class Recorded(BoardEngine):
         super().write_tables(tables)
 
     def decode_blocks(self, blocks, ahead=False):
-        self._op("blocks", tuple((b.start, tuple(b.rows), b.position, b.token, tuple(b.drafts), b.want) for b in blocks))
+        self._op(
+            "blocks", tuple((b.start, tuple(b.rows), b.position, b.token, tuple(b.drafts), b.want) for b in blocks)
+        )
         return super().decode_blocks(blocks)
 
 
@@ -178,7 +208,9 @@ def run_loop(items, cfg, clock, eos_id=None):
 
 
 def arrival(i, prompt, limit, eos_id=None):
-    return SimpleNamespace(request_id=f"cmpl-{i}", prompt_token_ids=[int(t) for t in prompt], max_tokens=int(limit), eos_token_id=eos_id)
+    return SimpleNamespace(
+        request_id=f"cmpl-{i}", prompt_token_ids=[int(t) for t in prompt], max_tokens=int(limit), eos_token_id=eos_id
+    )
 
 
 def run_vllm(items, cfg, clock, eos_id=None, stop_ids=(), probe=None, engine=None):
@@ -188,7 +220,7 @@ def run_vllm(items, cfg, clock, eos_id=None, stop_ids=(), probe=None, engine=Non
     one under vLLM's stop checks: the request's end token, another stop token, its limit; what follows a stop is
     dropped)."""
     eng = engine or Recorded(clock)
-    model = HYV4ScheduledForCausalLM(eng, cfg, eos_id=eos_id)
+    model = ServingLoop(eng, cfg, eos_id=eos_id)
     if probe is not None:
         model.set_pending_input_probe(probe)
     sent, texts, reasons, live = {}, {}, {}, {}
@@ -252,9 +284,13 @@ def clock():
         sched_mod.time = saved
 
 
-def test_the_vllm_path_runs_the_loops_device_steps(clock):
+@pytest.mark.parametrize("short", ["", "1024"])
+def test_the_vllm_path_runs_the_loops_device_steps(clock, monkeypatch, short):
     """The same script through the loop's own thread and through serve_step: the same device operations in the same
-    order with the same arguments, and every request gets the model's tokens."""
+    order with the same arguments, and every request gets the model's tokens. Also with the short prefill stack's
+    switch on (HY4_PREFILL_SHORT: the model's own choice of the stack by a pass's size; nothing of the loop reads it).
+    """
+    monkeypatch.setenv("HY4_PREFILL_SHORT", short)
     items = script()
     cfg = ServeConfig.load(**FORM)
     a = run_loop(items, cfg, clock)
@@ -271,7 +307,18 @@ def test_the_vllm_path_runs_the_loops_device_steps(clock):
     passes = [op[1] for op in a.ops if op[0] == "blocks"]
     assert kinds.count("prefill") >= 12 and kinds.count("copy_in") >= 2 and kinds.count("tables") >= 10
     assert any(len(rows) == 4 for p in passes for _, rows, *_ in p) and any(len(p) >= 6 for p in passes)
-    for key in ("parks", "park_changes", "prefill_passes", "decode_passes", "table_writes", "continued", "new", "draft_rows", "drafts_accepted", "swaps"):
+    for key in (
+        "parks",
+        "park_changes",
+        "prefill_passes",
+        "decode_passes",
+        "table_writes",
+        "continued",
+        "new",
+        "draft_rows",
+        "drafts_accepted",
+        "swaps",
+    ):
         assert a.stats[key] == b.stats[key], (key, a.stats[key], b.stats[key])
     assert a.stats["parks"] > 0 and a.stats["continued"] == 2 and a.stats["prefill_run_max"] <= cfg.prefill_cap
     # a second turn restarts on the 512 grid below what the store holds; vLLM is told what was reused
@@ -281,19 +328,25 @@ def test_the_vllm_path_runs_the_loops_device_steps(clock):
     v = b.stats["vllm"]
     assert v["arrivals"] == len(items) == v["departures"] and v["cancels"] == 0 and v["errors"] == 0 and v["live"] == 0
     assert v["steps"]["decode"] == b.stats["decode_passes"] and v["steps"]["prefill"] == b.stats["prefill_passes"]
-    print(f"\nHY4_VSCHED same steps: {len(a.ops)} device operations ({kinds.count('prefill')} prefill passes, {len(passes)} decode passes, "
-          f"{kinds.count('tables')} table writes), parks {a.stats['parks']}, set changes {a.stats['park_changes']}, engine steps {b.steps}")  # fmt: skip
+    # ... and they are the operations of the loop before it moved to the plugin
+    assert (len(a.ops), digest(a.ops), digest(sorted(a.texts.items()))) == BEFORE["r22"]
+    print(f"\nHY4_VSCHED same steps (HY4_PREFILL_SHORT={short or 'unset'}): {len(a.ops)} device operations ({kinds.count('prefill')} prefill passes, "
+          f"{len(passes)} decode passes, {kinds.count('tables')} table writes), parks {a.stats['parks']}, set changes {a.stats['park_changes']}, "
+          f"engine steps {b.steps}; equal to the loop's before the move (sha256 {BEFORE['r22'][1][:12]})")  # fmt: skip
 
 
-@pytest.mark.parametrize("form", [dict(park_rows=0), dict(block_max=1, park_rows=0), dict(policy="ratio", policy_k=4, queue="fifo")])
-def test_the_same_steps_in_other_forms(clock, form):
-    """Without the park rule, without blocks, and under another policy and queue order: still the loop's steps."""
-    items = script(seed=7)
+@pytest.mark.parametrize("name", ["no_park", "no_blocks", "ratio_fifo"])
+def test_the_same_steps_in_other_forms(clock, name):
+    """Without the park rule, without blocks, and under another policy and queue order: still the loop's steps, and
+    the steps of the loop before the move."""
+    seed, form = FORMS[name]
+    items = script(seed=seed)
     cfg = ServeConfig.load(**{**FORM, **form})
     a = run_loop(items, cfg, clock)
     clock.t = 0.0
     b = run_vllm(items, cfg, clock)
     assert a.ops == b.ops and a.texts == b.texts == {i: expected(p, m) for i, (_, p, m) in enumerate(items)}
+    assert (len(a.ops), digest(a.ops), digest(sorted(a.texts.items()))) == BEFORE[name]
 
 
 def test_end_token_ends_the_request_on_both_sides(clock):
@@ -310,7 +363,9 @@ def test_end_token_ends_the_request_on_both_sides(clock):
         b = run_vllm([(None, p, 400)], cfg, clock, eos_id=e)
         first = expected(p, 60).index(e)  # (the token may come earlier than where it was taken from)
         assert a.reasons[0] == "stop" and len(a.texts[0]) == first, "the loop does not emit the end token"
-        assert b.reasons[0] == "stop" and b.texts[0] == expected(p, first + 1), "vLLM gets the end token and stops on it"
+        assert b.reasons[0] == "stop" and b.texts[0] == expected(
+            p, first + 1
+        ), "vLLM gets the end token and stops on it"
         assert a.ops == b.ops
         assert b.stats["vllm"]["ended_by_loop"] == 1 and b.stats["vllm"]["cancels"] == 0
 
@@ -354,7 +409,15 @@ def test_the_engines_input_queue_keeps_a_pass_from_being_queued_ahead():
     from models.experimental.hy4_preview.fused.serve.tests import test_device_walk as TW
 
     def run(probe):
-        cfg = ServeConfig.load(time_scale=0.0, pass_rows=True, rows=8, block_max=4, kv_tokens=400 * FRAME, accept_seed=3, block_rule="short")
+        cfg = ServeConfig.load(
+            time_scale=0.0,
+            pass_rows=True,
+            rows=8,
+            block_max=4,
+            kv_tokens=400 * FRAME,
+            accept_seed=3,
+            block_rule="short",
+        )
         eng = TW.WalkEngine(cfg)
         rng = np.random.default_rng(3)
         items = []
@@ -378,11 +441,9 @@ def test_the_engines_input_queue_keeps_a_pass_from_being_queued_ahead():
 def test_stats_and_close(tmp_path):
     """What the server's drivers read is in stats(); the files of HY4_VLLM_OUT; release_persistent_capture closes the
     model once and leaves no request behind."""
-    import json
-
     rng = np.random.default_rng(1)
     eng = Recorded(Clock())
-    model = HYV4ScheduledForCausalLM(eng, ServeConfig.load(**FORM), out=str(tmp_path))
+    model = ServingLoop(eng, ServeConfig.load(**FORM), out=str(tmp_path))
     p = rng.integers(1000, 120000, 5000).astype(np.int32)
     got, n = [], 0
     result = model.serve_step([arrival(0, p, 40)], ())
@@ -393,18 +454,37 @@ def test_stats_and_close(tmp_path):
         result = model.serve_step([], ("cmpl-0",) if len(got) >= 40 else ())
     assert got == expected(p, 40)
     s = model.stats()
-    for key in ("park", "parks", "park_changes", "parked_now", "policy", "queue", "prefill_grid", "block_max", "kv_conversations", "blocks_by_rows", "passes_by_users_rows", "vllm"):
+    for key in (
+        "park",
+        "parks",
+        "park_changes",
+        "parked_now",
+        "policy",
+        "queue",
+        "prefill_grid",
+        "block_max",
+        "kv_conversations",
+        "blocks_by_rows",
+        "passes_by_users_rows",
+        "vllm",
+    ):
         assert key in s, key
     assert s["policy"].startswith("guard(") and s["queue"] == "sjf" and s["prefill_grid"] == 512 and s["block_max"] == 4
     assert s["vllm"]["steps"]["prefill"] == 2 and s["vllm"]["steps"]["decode"] == s["decode_passes"]
-    stuck = model.serve_step([arrival(1, rng.integers(1000, 120000, 6000).astype(np.int32), 400)], ())  # (in flight at the close)
+    stuck = model.serve_step(
+        [arrival(1, rng.integers(1000, 120000, 6000).astype(np.int32), 400)], ()
+    )  # (in flight at the close)
     model.release_persistent_capture()
     model.release_persistent_capture()
     assert eng.model.closed == 1 and model.sched._stop
     record = [json.loads(line) for line in open(tmp_path / "requests.jsonl")]
     assert record[0]["prompt"] == 5000 and record[0]["generated"] == 40 and record[0]["host"]["vllm_id"] == "cmpl-0"
     final = json.loads(open(tmp_path / "stats_final.json").read())
-    assert stuck.tokens == {} and final["vllm"]["arrivals"] == 2 and (tmp_path / "prefill_passes.log").read_text().count("prefill rid") == 3
+    assert (
+        stuck.tokens == {}
+        and final["vllm"]["arrivals"] == 2
+        and (tmp_path / "prefill_passes.log").read_text().count("prefill rid") == 3
+    )
     assert json.loads(open(tmp_path / "config.json").read())["policy"] == "guard"
 
 
@@ -413,7 +493,7 @@ def test_an_order_of_another_thread_asks_the_engine_for_a_step():
     loop, and with the plugin's request_step in place asks the engine for a step; the step's turn carries the order
     out. What the device's own thread does (submit, cancel inside serve_step) asks for nothing."""
     eng = Recorded(Clock())
-    model = HYV4ScheduledForCausalLM(eng, ServeConfig.load(**FORM))
+    model = ServingLoop(eng, ServeConfig.load(**FORM))
     asked = []
     model.set_step_request(lambda: asked.append(threading.get_ident()))
     rng = np.random.default_rng(2)
@@ -441,12 +521,24 @@ def test_an_order_of_another_thread_asks_the_engine_for_a_step():
     assert s["park"] == dict(rows=2, short=128, max_s=1.0)
 
 
-def test_the_class_declares_the_capability_and_the_defaults():
-    from models.experimental.hy4_preview.fused.serve import generator_vllm_sched as G
+def test_the_class_declares_the_engine_and_the_loop_has_the_defaults():
+    """tt-metal's class is an engine and says so; it has every step the plugin's loop drives and nothing that
+    chooses between them. The loop's defaults (the plugin's) are the serving form's."""
+    from vllm_tt_plugin.config import TT_DEVICE_STEP_ENGINE_METHODS
 
-    assert HYV4ScheduledForCausalLM.model_capabilities["schedules_device_steps"] is True
-    assert callable(HYV4ScheduledForCausalLM.serve_step)
-    cfg = ServeConfig.load(None, **G.SERVE_DEFAULTS)
+    assert HYV4BoardEngine.model_capabilities["device_step_engine"] is True
+    assert "schedules_device_steps" not in HYV4BoardEngine.model_capabilities
+    assert issubclass(HYV4BoardEngine, BoardEngine) and not hasattr(HYV4BoardEngine, "serve_step")
+    for step in TT_DEVICE_STEP_ENGINE_METHODS + (
+        "decode_blocks",
+        "drop_flight",
+        "pass_cost",
+        "work_area",
+        "model_switch",
+        "set_grid",
+    ):
+        assert callable(getattr(HYV4BoardEngine, step)), step
+    cfg = ServeConfig.load(None, **SERVE_DEFAULTS)
     assert pol.make(cfg.policy, cfg.policy_k, cfg.max_wait_s, cfg.prefill_cap).describe() == (
         "guard(no prefill while an answer of <= 256 tokens decodes, or after 7 s), at most 8 prefill passes in a row"
     )
@@ -482,8 +574,14 @@ def plugin_pair(max_model_len):
             ("vllm_tt_plugin.platform.TTPlatform._tt_vllm_config", dict(new=None)),
             ("vllm_tt_plugin.platform.register_tt_models", {}),
             ("vllm_tt_plugin.platform._resolve_standard_dp_visible_device_groups", dict(return_value=None)),
-            ("vllm.model_executor.models.registry.ModelRegistry.get_supported_archs", dict(return_value=["TTQwen2ForCausalLM"])),
-            ("vllm.model_executor.model_loader.utils.get_model_architecture", dict(return_value=(HYV4ScheduledForCausalLM, None))),
+            (
+                "vllm.model_executor.models.registry.ModelRegistry.get_supported_archs",
+                dict(return_value=["TTQwen2ForCausalLM"]),
+            ),
+            (
+                "vllm.model_executor.model_loader.utils.get_model_architecture",
+                dict(return_value=(HYV4BoardEngine, None)),
+            ),
         ):
             stack.enter_context(patch(target, **kw))
         config = VllmConfig(
@@ -503,7 +601,7 @@ def plugin_pair(max_model_len):
 
 
 def run_plugin(items, cfg, clock):
-    """c. the plugin's scheduler and runner around the class, stepped as vLLM's EngineCore.step steps them:
+    """c. the plugin's scheduler and runner around the loop over the engine, stepped as vLLM's EngineCore.step steps them:
     schedule -> execute_model -> update_from_output; requests are vLLM's own Request objects, ended by vLLM."""
     from vllm.sampling_params import SamplingParams
     from vllm.utils.hashing import sha256
@@ -513,7 +611,7 @@ def run_plugin(items, cfg, clock):
     init_none_hash(sha256)
     scheduler, runner = plugin_pair(4 * FRAME)
     eng = Recorded(clock)
-    runner.model = model = HYV4ScheduledForCausalLM(eng, cfg)
+    runner.model = model = ServingLoop(eng, cfg)
     sent, texts, reasons, cached = {}, {}, {}, {}
     steps = 0
 
@@ -523,7 +621,13 @@ def run_plugin(items, cfg, clock):
             params = SamplingParams(max_tokens=int(items[i][2]), ignore_eos=True)
             params.update_from_generation_config({}, eos_token_id=EOS)
             scheduler.add_request(
-                VRequest(request_id=f"cmpl-{i}", prompt_token_ids=[int(t) for t in items[i][1]], sampling_params=params, pooling_params=None, block_hasher=None)
+                VRequest(
+                    request_id=f"cmpl-{i}",
+                    prompt_token_ids=[int(t) for t in items[i][1]],
+                    sampling_params=params,
+                    pooling_params=None,
+                    block_hasher=None,
+                )
             )
 
     more()
@@ -547,12 +651,15 @@ def run_plugin(items, cfg, clock):
     return trace
 
 
-def test_the_plugins_scheduler_and_runner_run_the_loops_device_steps(clock):
+@pytest.mark.parametrize("short", ["", "1024"])
+def test_the_plugins_scheduler_and_runner_run_the_loops_device_steps(clock, monkeypatch, short):
     """The script of the first test through vllm_tt_plugin's own TTModelScheduledScheduler and
-    TTModelScheduledRunner: the device operations are the serving loop's, operation for operation; vLLM ends every
-    request at its limit and reports the store's reuse as the request's cached tokens."""
+    TTModelScheduledRunner: the device operations are the serving loop's, operation for operation, and those of the
+    loop before the move; vLLM ends every request at its limit and reports the store's reuse as the request's
+    cached tokens. Also with the short prefill stack's switch on."""
     pytest.importorskip("vllm")
     pytest.importorskip("vllm_tt_plugin.model_scheduled")
+    monkeypatch.setenv("HY4_PREFILL_SHORT", short)
     items = script()
     cfg = ServeConfig.load(**FORM)
     a = run_loop(items, cfg, clock)
@@ -567,4 +674,25 @@ def test_the_plugins_scheduler_and_runner_run_the_loops_device_steps(clock):
     assert c.cached[11] == 4608 and c.cached[12] == 5120 and c.cached[0] == 0
     v = c.stats["vllm"]
     assert v["arrivals"] == len(items) and v["cancels"] == 0 and v["errors"] == 0 and v["live"] == 0
-    print(f"\nHY4_VSCHED the plugin's scheduler and runner: {len(c.ops)} device operations equal to the loop's, {c.steps} engine steps")
+    assert (len(c.ops), digest(c.ops), digest(sorted(c.texts.items()))) == BEFORE["r22"]
+    print(f"\nHY4_VSCHED the plugin's scheduler and runner (HY4_PREFILL_SHORT={short or 'unset'}): {len(c.ops)} device operations equal to "
+          f"the loop's and to the loop's before the move, {c.steps} engine steps")  # fmt: skip
+
+
+def test_the_engines_own_switches_and_books():
+    """What the loop's admin port hands the engine (BoardEngine.model_switch: the model's switches, not the loop's):
+    None on a model without a decode model on a device; on one, the switch is the decode model's from its next pass
+    on. The work area's books at the loop's end are marked as said by the engine itself."""
+    eng = Recorded(Clock())
+    eng.model.dm = None
+    assert eng.model_switch({"sync_before_read": "1"}) is None
+    eng.model.dm = SimpleNamespace(sync_before_read=False, spin=None)
+    out = eng.model_switch({"sync_before_read": "1", "probe_every": "50", "probe_replays": "4"})
+    assert out == dict(sync_before_read=True, probe_every=50, spin_wait=False)
+    assert eng.model.dm.sync_before_read is True and (eng.probe_every, eng.probe_replays) == (50, 4)
+    out = eng.model_switch({"spin_wait": "1", "spin_share": "0.9", "spin_margin_ms": "1.0"})
+    assert out["spin_wait"] is True and out["spin"]["share"] == 0.9 and abs(out["spin"]["margin_ms"] - 1.0) < 1e-9
+    assert eng.model_switch({"spin_wait": "0"})["spin_wait"] is False and eng.model.dm.spin is None
+    eng.model.work_area_books = lambda when: {"when": when}
+    assert eng.work_area("asked") == {"when": "asked"} and not getattr(eng.model, "_work_area_at_close", False)
+    assert eng.work_area("shutdown") == {"when": "shutdown"} and eng.model._work_area_at_close is True

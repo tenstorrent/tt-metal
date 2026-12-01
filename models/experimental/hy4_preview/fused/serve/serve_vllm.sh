@@ -18,11 +18,12 @@
 # The log is $HY4_LOGS/<log-name>.log (appended).
 #
 # Env:
-#   HY4_VLLM_CLASS      sched: generator_vllm_sched.HYV4ScheduledForCausalLM: the serving loop's own Scheduler decides
-#                       every device pass (the plugin's model-scheduled path). HY4_VLLM_SERVE: ServeConfig fields as
-#                       JSON; HY4_VLLM_ADMIN_PORT: /stats and /admin on a second port; HY4_VLLM_OUT: the loop's
-#                       records. SEQS is then the requests vLLM hands the loop at once (default 64), and BLOCK, MNBT
-#                       and --speculative-config have no meaning.
+#   HY4_VLLM_CLASS      sched: generator_vllm_board.HYV4BoardEngine: the model is the ENGINE on the device and the
+#                       PLUGIN's serving loop (vllm_tt_plugin.hy4: the Scheduler server.py runs) decides every device
+#                       pass. HY4_VLLM_SERVE: ServeConfig fields as JSON; HY4_VLLM_ADMIN_PORT: /stats and /admin on a
+#                       second port; HY4_VLLM_OUT: the loop's records (all three read by the plugin). SEQS is then the
+#                       requests vLLM hands the loop at once (default 64), and BLOCK, MNBT and --speculative-config
+#                       have no meaning. HY4_PLUGIN must be a checkout that has the loop (vllm_tt_plugin/hy4).
 #                       engine (default): generator_vllm_engine.HYV4EngineForCausalLM (the prefill stack, the pool,
 #                       the fused decode model); topup: generator_vllm_topup.HYV4EngineTopUp (the same, and the lower
 #                       half of a freed frame copied instead of prefilled again); decode: generator_vllm.HYV4ForCausalLM
@@ -85,7 +86,7 @@ case "${HY4_VLLM_CLASS:-engine}" in
     engine) cls=models.experimental.hy4_preview.fused.serve.generator_vllm_engine:HYV4EngineForCausalLM ;;
     topup) cls=models.experimental.hy4_preview.fused.serve.generator_vllm_topup:HYV4EngineTopUp ;;
     decode) cls=models.experimental.hy4_preview.fused.serve.generator_vllm:HYV4ForCausalLM ;;
-    sched) cls=models.experimental.hy4_preview.fused.serve.generator_vllm_sched:HYV4ScheduledForCausalLM ;;
+    sched) cls=models.experimental.hy4_preview.fused.serve.generator_vllm_board:HYV4BoardEngine ;;
     *) cls=$HY4_VLLM_CLASS ;;
 esac
 export TT_MODEL_CLASS_OVERRIDES="TTHYV4ForCausalLM=$cls"
