@@ -4,6 +4,50 @@ Serves obligation o359 (user message 2011, chat c3897f6). A measure only: no cod
 Cells: stack10-ldds, stack10-ldss, stack10-ddss (10 s chain clip), stack4-dsss (4 s answer clip). Times below are PST.
 Also serves part 1 of obligation o361 (message 2074).
 
+## State at 02:35 PST 12-01 (fourth run, run folder 3942: message 2086 taken in) - read this first
+
+Done in this run:
+- Message 2086 (export crf 17, shimmer against all dense; user's words: "it's hard to judge quality with all that
+  shimmer. fix that first.") is in the tools. `/home/smarton/fasth3/private/streaming/stack/AMENDMENT.txt` (02:12 PST,
+  read-only, written before any clip was scored or opened) carries it and message 2074's changes; RULE.txt is untouched.
+- `score1082.py` (commit 0b54ddd17186): new first stage `export` makes `stack/clips/<name>.mp4` (x264 veryfast crf 17,
+  no sharpen, from the crc-checked lossless copy, the job's sound copied in) and `clips/ref-fl8-dense-<key>.mp4` (task
+  1066's all-dense 8-forward clips, same recipe); measures, bg, VBench and the stills read `clips/`; pairs are made from
+  the lossless frames and encoded once at crf 17; TABLE.txt starts with the `export:` line and has a section "Shimmer
+  against all dense"; verdict.json has `shimmer_vs_all_dense` and per cell `shimmer_from_all_dense`; `brief` prints it.
+  Tested on 4 clips in a scratch folder (export, measure, pair, judge, brief). A bug of the one-box section (a local
+  named `rows` hid the function) is fixed: judge had never run on real data before.
+- `hook1082.sh`: one run at a time (lock `data/t1082/hook.lock`), mode `early` (all stages but bg4, no judge) and
+  `all-done` (all stages, judge, brief); VBench one clip at a time; no slice and no clip starts while our own job is
+  the broker's running job.
+- 10 s job 852 (blx04, ended 01:51 PST): 32 clips, forwards as planned, no prompt reuse. control ddds 9.38 s; Ldds +
+  overlap 32 8.19 s; Ldss + overlap 32 7.70 s; ddss + overlap 32 8.60 s.
+- First shimmer_p90 on the crf 17 export, hedgehog c4-s42 at 10 s: 8 dense 0.023, ddds 0.042, ddds o32 0.044, Ldds
+  0.035, Ldds o32 0.037 (the chat agent's own readings, another export: 0.044 and 0.064).
+- Running: `score1082` (detached from run 3942, `hook1082.sh early`, log `state/runs/3942/score1082.log`) scores the
+  10 s clips; the chain of run 3930 still waits on the 4 s job 863 (4th in blx04's queue at 02:15 PST, behind task
+  1086's render), then runs `hook1082.sh all-done` (it waits for `early` on the lock), which ends with judge and brief.
+  Jobs used: 842 (failed), 852, 863 = 3 of 4; box time about 8.6 of 40 min before 863.
+
+What the next wake does (it replaces "What a wake does" below):
+1. `tail t1082/chain1082.results t1082/chain1082.hook.log`; s4: `flags_ok`, patterns as planned, cache misses 0 in
+   `data/t1082/out/ad0eadcc6592-s4/results.jsonl`. If job 863 failed: quote its last 20 log lines and first error line;
+   one job of the 4 is left (600 s, never 1200), else the cell is reported as not measured.
+2. All-dense 4-forward clips: look for task 1086's (`ttp task FastH3 show 1086`, expected under
+   `/home/smarton/fasth3/private/streaming/shimmer-dense/`, hedgehog c4-s42, c4-s43 and alley ca-s6 at 10 s). If they
+   exist with the same start and last frames: write `t1082/dense4.json` `{"10s": {"c4-s42": "<file>", ...}}`, then
+   `harness/bin/fasth3-cpu python -I t1082/score1082.py work export,measure` (a lossless source is re-exported at crf
+   17; another is measured as given, and the table's index says so). None: the table says "no such clip exists".
+3. The look, by AI on stills: pages in `stack/pairs/stills/pages/` (index.txt); write `t1082/look.json`
+   (`{"<cell>/<row>": {"note": "...", "miss": null or "text"}}`, rows arm@32 first; arm@64 and control@32 only for a
+   cell whose stack misses).
+4. `python -I t1082/score1082.py judge`, `brief`; check TABLE.txt's first line is `export:`; a cell that misses: the
+   next smaller stack is judged from its rows (VBench of it within the 24 clips: `T1082_VB_ROWS`).
+5. One `ttp note "result: ..."` a cell (PST times, env, pass = proposal, `open condition: the user's look at the
+   pairs`, and per arm how far its shimmer is from all dense, not only from ddds); `ttp obligation receipt o359` and
+   `o361`; clean-up (`data/t1082/jit`, raw frames, data under 15 G); `tp-commit`; result.json with `cells`, `message`.
+
+
 ## Where things are
 - Rule, written before any clip (23:52 PST 11-30, read-only, never rewritten):
   `/home/smarton/fasth3/private/streaming/stack/RULE.txt`.
