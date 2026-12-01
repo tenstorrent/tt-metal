@@ -382,6 +382,8 @@ class ConvGeometry:
     # L1 fallback (Refinement 9): the flat TILE output's lead map on every flat output (any whole-row block
     # start), so blocks of one output row fit where the 32-pixel-aligned row groups do not.
     out_lead: bool = False
+    # L1 fallback (Refinement 10): blocks of one output row and part of its width (narrow window).
+    narrow: bool = False
     # INTERLEAVED activation in L1 (not DRAM): the window fill reads one stick per accessor read.
     in_l1_interleaved: bool = False
 

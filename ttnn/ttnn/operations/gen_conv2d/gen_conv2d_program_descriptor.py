@@ -164,6 +164,7 @@ class L1PlanError(RuntimeError):
 FORCE_REGIME_ENV = "TT_GEN_CONV2D_FORCE_REGIME"
 KB_ZONES_ENV = "TT_GEN_CONV2D_KB_ZONES"  # perf: enable the per-K-block device-profiler zones
 LOG_PLAN_ENV = "TT_GEN_CONV2D_LOG_PLAN"  # debug: print the solved plan per call
+FORCE_NARROW_ENV = "TT_GEN_CONV2D_FORCE_NARROW"  # debug: plan with the narrow-block fallback only
 
 
 def _cdiv(a, b):
@@ -361,6 +362,21 @@ def _spatial_shape(g, regime, block_m):
         if best is None or key < best[0]:
             best = (key, bh, bw)
     return best[1], best[2]
+
+
+def _narrow_widths(g, out_tiled):
+    """Narrow-block fallback (Refinement 10): output blocks of ONE output row and bw <= W_out pixels, so the
+    window holds (kH-1)*d_h+1 rows x (bw-1)*s_w+(kW-1)*d_w+1 columns instead of whole image rows (patchify
+    kernels, wide images, wide channels). One output row of a flat TILE output is a contiguous flat range:
+    the lead map stores it (its first / last tile by row range). Widths: whole tile multiples, then halving;
+    a 4-D TILE output with W_out % 32 != 0 (per-row tiles, no flat map) only takes tile multiples."""
+    ws = {g.W_out}
+    ws.update(32 * c for c in range(1, _cdiv(g.W_out, 32)))
+    b = 16 if (not out_tiled or g.out_flat) else 0
+    while b >= 1:
+        ws.add(b)
+        b //= 2
+    return sorted((w for w in ws if w <= g.W_out), reverse=True)
 
 
 def _fill_batch(fm):
@@ -877,7 +893,10 @@ def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_bank
     m_cap = max(1, _cdiv(m_tiles_total * g.num_bands, num_cores))  # one unit per core at most
     k_real = g.K_band_tiles + has_bias
     bn_cands = sorted({_cdiv(g.N_band_tiles, d) for d in range(1, g.N_band_tiles + 1)})
-    shapes = {bm: _spatial_shape(g, regime, bm) for bm in _candidates_m(m_cap)}
+    if g.narrow:
+        shapes = {bw: (1, bw) for bw in _narrow_widths(g, fm.out_tiled)}
+    else:
+        shapes = {bm: _spatial_shape(g, regime, bm) for bm in _candidates_m(m_cap)}
     best = None
     for bm_target, (bh, bw) in shapes.items():
         bm = _block_m(g, bh, bw, fm.out_tiled)
@@ -1335,19 +1354,25 @@ def create_program_descriptor(
     used = None
     # Fallback order: the regular plan under ever smaller budgets; then the TILE-input fill rings at one
     # batch each (only an input the window fill untilizes has them); then, for a flat TILE output, the lead
-    # map (blocks of one output row instead of 32-pixel-aligned row groups); each under the same walk.
+    # map (blocks of one output row instead of 32-pixel-aligned row groups); last, narrow blocks (one output
+    # row, part of its width: the window then spans a few kernel widths, not the whole image row; Refinement
+    # 10); each under the same walk.
     out_flat = _flat_tiles(output_tensor.layout == ttnn.TILE_LAYOUT, output_tensor.shape, g.N, g.H_out, g.W_out)
-    fallbacks = [(False, False)]
+    fallbacks = [(False, False, False)]
     if g.tiled:
-        fallbacks.append((True, False))
+        fallbacks.append((True, False, False))
     if out_flat and flat_output_alignable(g):
-        fallbacks += [(False, True), (True, True)] if g.tiled else [(False, True)]
-    for shallow_fill, out_lead in fallbacks:
+        fallbacks += [(False, True, False), (True, True, False)] if g.tiled else [(False, True, False)]
+    narrow_lead = out_flat or (output_tensor.layout == ttnn.TILE_LAYOUT and g.W_out % 32 == 0)
+    fallbacks += [(False, narrow_lead, True)] + ([(True, narrow_lead, True)] if g.tiled else [])
+    if os.environ.get(FORCE_NARROW_ENV):
+        fallbacks = [f for f in fallbacks if f[2]]
+    for shallow_fill, out_lead, narrow in fallbacks:
         budget = min(int(ttnn.get_max_worker_l1_unreserved_size() * L1_BUDGET_FRACTION), free)
         while budget > 0:
             try:
                 desc = _program_descriptor(
-                    replace(g, out_lead=out_lead),
+                    replace(g, out_lead=out_lead, narrow=narrow),
                     input_tensor,
                     weight_tensor,
                     bias_tensor,
@@ -1401,7 +1426,10 @@ def _program_descriptor(
     g = replace(
         g,
         in_flat=_flat_tiles(g.tiled, input_tensor.shape, g.N, g.H, g.W),
-        out_flat=_flat_tiles(out_tiled, output_tensor.shape, g.N, g.H_out, g.W_out),
+        # Narrow blocks on a TILE output with W_out % 32 == 0: its 4-D tile map IS the flat map, through which
+        # the lead map stores a block's rows of a tile it shares with its neighbours.
+        out_flat=_flat_tiles(out_tiled, output_tensor.shape, g.N, g.H_out, g.W_out)
+        or (g.narrow and out_tiled and g.W_out % 32 == 0),
     )
     t_act, t_w, t_p, t_out = (ttnn.tile_size(d) for d in (act_dtype, w_dtype, p_dtype, out_dtype))
     e_out = 0 if out_tiled else output_tensor.element_size()

@@ -63,9 +63,12 @@ constexpr uint32_t tiles_per_row = row_pitch / 32 > 0 ? row_pitch / 32 : 1;
 // starting at a 32-aligned flat pixel, so matmul tile-row mt is output tile-row q0 / 32 + mt and no two
 // blocks (cores) share an output tile.
 constexpr bool out_flat = get_named_compile_time_arg_val("out_flat") != 0;
+// Narrow blocks (host L1 fallback): ONE output row, part of its width -- still one contiguous flat range,
+// stored through the lead map.
 static_assert(
-    !out_tiled || (out_flat ? (row_pitch == 0 && block_w_out == out_w) : (row_pitch % 32 == 0 && row_pitch > 0)),
-    "TILE output: the row-pitch map, or the flat map over whole output rows");
+    !out_tiled || (out_flat ? (row_pitch == 0 && (block_w_out == out_w || block_h_out == 1))
+                            : (row_pitch % 32 == 0 && row_pitch > 0)),
+    "TILE output: the row-pitch map, or the flat map over whole output rows (or one-row blocks)");
 
 // Flat TILE output whose images start mid-tile (CT out_lead, Refinement 8b): the reader places the block at
 // matmul row m_lead = q_start % 32 (q_start: the block's flat start), so matmul tile-row mt is still output
@@ -75,6 +78,7 @@ static_assert(
 constexpr bool out_lead = get_named_compile_time_arg_val("out_lead") != 0;
 constexpr uint32_t out_total_px = get_named_compile_time_arg_val("out_total_px");
 static_assert(!out_lead || out_flat, "lead map: flat TILE output");
+static_assert(!out_flat || block_w_out == out_w || out_lead, "narrow flat blocks: lead map");
 // Tile byte layout for a row range: four 16x16 faces (rows 0-15: faces 0 / 1, rows 16-31: faces 2 / 3).
 // bfloat8_b (1088 B): 64 B of exponents (one per face row, face-major), then 4 x 256 B of mantissas
 // (16 B per face row). 16 / 32-bit: 16 x e B per face row.

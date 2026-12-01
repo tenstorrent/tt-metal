@@ -531,3 +531,26 @@ def test_deallocate_activation_l1_only(device, placement):
         conv_config=ttnn.Conv2dConfig(deallocate_activation=True),
     )
     assert x.is_allocated() == (placement == "dram")
+
+
+# Item 4: shapes whose smallest whole-row window did not fit L1 (patchify folds, stride 16 on wide channels):
+# they plan through the narrow-block fallback (one output row, part of its width).
+@pytest.mark.parametrize(
+    "H, W, Ci, Co, k",
+    [(224, 224, 3, 32, 32), (224, 224, 320, 32, 16), (80, 80, 320, 64, 3)],
+    ids=["fold_k32_c3", "fold_k16_c320", "s16_c320"],
+)
+def test_l1_narrow_fallback(device, H, W, Ci, Co, k):
+    s = 16 if k == 3 else k
+    _run(device, H=H, W=W, Ci=Ci, Co=Co, k=k, s=s, p=0, in_layout=ttnn.TILE_LAYOUT, per_pixel=True)
+
+
+@pytest.mark.parametrize("W, bw", [(32, 2), (32, 5), (20, 1), (20, 5)])
+def test_narrow_blocks_forced(device, monkeypatch, W, bw):
+    """Narrow blocks narrower than a tile share output tiles with their neighbours (W 32: the 4-D tile map
+    is the flat map); each block stores only its own rows (lead map)."""
+    import ttnn.operations.gen_conv2d.gen_conv2d_program_descriptor as pd
+
+    monkeypatch.setenv(pd.FORCE_NARROW_ENV, "1")
+    monkeypatch.setattr(pd, "_narrow_widths", lambda g, out_tiled: [min(bw, g.W_out)])
+    _run(device, N=2, H=8, W=W, Ci=64, in_layout=ttnn.TILE_LAYOUT, per_pixel=True)
