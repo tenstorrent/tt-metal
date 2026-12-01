@@ -543,3 +543,14 @@ def test_a_fix_job_cut_off_mid_agent_restarts_its_agent_not_a_passing_gate(orch)
     o.run_agent = real
     assert main(["resume", "--spec", str(o.spec.path)]) == DONE
     assert [c for c in orch.calls() if f".{OV.FIX_ROLE}." in c]  # the job's agent ran; no passing gate stood in
+
+
+def test_the_ledger_gitignore_the_gate_writes_is_never_the_agents_change(orch):
+    """F316 (DeepSeek-V4.1 GE.1): F315's gate adds `.gate_saved/` to the ledger's .gitignore during an agent's own gate
+    run; the path check charged it to the agent and stopped a passed task."""
+    from models.demos.common.bringup.orchestrator import allowed, rel
+
+    o = orch([impl_task()], {})
+    ign = rel(o.spec, o.led.dir / ".gitignore")
+    assert allowed(ign, o.allowed_paths(o.led.task("C.1"), "implement"))
+    assert allowed(ign, o.allowed_paths(o.led.task("C.1"), "perf"))

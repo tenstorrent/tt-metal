@@ -747,6 +747,9 @@ class Orchestrator:
         # F55: the files this task's gate writes are the agent's to change too (one list: core.gate.gate_outputs), so
         # an agent that runs its own gate command is never charged for them; the gate deletes and rewrites them.
         extra += [rel(self.spec, p) for p in gate_outputs(self.led, task)]
+        # F316 (2026-12-01, DeepSeek-V4.1 GE.1): the gate itself adds `.gate_saved/` to the ledger's .gitignore (F315)
+        # when an agent runs its own gate: never the agent's change (GE.1 STOPPED after a passed gate over it)
+        extra.append(rel(self.spec, self.led.dir / ".gitignore"))
         return list(task.get("paths") or []) + extra + self.common_paths()
 
     # ---- briefs

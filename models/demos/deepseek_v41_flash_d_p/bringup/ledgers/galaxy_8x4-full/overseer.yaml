@@ -1133,6 +1133,34 @@ notes:
     CONSUMER: index keys before the indexer score, the compressed KV history only before sparse_sdpa; the indexer score
     is not a window today. Report which phases carry a window, per layer, and the share of 11x10 compute time the engine
     downloaded in.'
+- id: OV-108
+  tasks:
+  - GZ.1
+  status: open
+  t: '2026-12-01T20:38:20'
+  text: 'OWNER 2026-12-01 (decision, relaxes GE.1''s ''no lookahead past X''): deadline order stays the PRIORITY, not an
+    exclusion: when the head piece of the table is not ready (e.g. layer 2''s index keys before the index-key decode), the
+    engine sends the next READY piece in table order (e.g. layer 8''s history) instead of idling; a ready piece for layer
+    X still always goes before a ready piece for X+1, and a started quantum completes. DS41-439 (strict order idles the
+    engine; layer 8 / 14 drains 0.3-0.5 ms each at 4x2k 1M, layer 2''s history waits behind its keys). Behind a call-time
+    switch, off / on in one load (stamps per deadline: drains of 2 / 8 / 14, walls); expected -0.6 to -1.0 ms at 1M.'
+- id: OV-109
+  tasks:
+  - GZ.1
+  status: closed
+  t: '2026-12-01T20:39:26'
+  text: 'OWNER 2026-12-01 idea (measure FIRST, CPU only): layer 2''s selective remainder. The full history is still gathered
+    and hidden (the rule stands); only the part NOT arrived by layer 2''s deadline (~1 ms of sends at 4x2k 1M, the drain)
+    is replaced, after layer 2''s indexer top-k, by a send of just the selected rows inside that remainder range. Step 1,
+    no device: from the reference''s real indexer outputs at long context (config index_topk 512, candidate_topk_blocks
+    2048, layer 2 compress ratio 2), per chip (its 256 query rows) the number of distinct layer-2 compressed rows selected
+    inside the range that would still be missing at the deadline, vs the range''s size; random picks would cover ~23 % of
+    a 512k-row history. Step 2 only if the union is small enough that an index-driven send (scattered rows; measure its
+    rate at op level) beats sending the whole remainder: build it behind a call-time switch, off / on in one load (stamps
+    at layer 2''s drain, walls). It sits on the critical path by construction: keep it only for the remainder, never for
+    the whole history. Report the union table either way.'
+  closed: '2026-12-01T20:42:18'
+  why_closed: 'owner: a separate experiment, task IX.1 (pending, applied when GE.1 stops); GZ.1 keeps gather-all-and-hide'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'

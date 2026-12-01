@@ -1434,3 +1434,12 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - 20:4x OWNER approved relaxing GE.1's 'no lookahead past X': priority order with ready-skip (the engine sends the next ready piece when the head piece is not ready; DS41-439: layer 8 / 14 history waited behind layer 2's undecoded keys, drains 0.3-0.5 ms each at 1M). Note OV-108 for GZ.1 (switch, off / on in one load).
 - 20:4x OWNER idea: gather only the indexer-selected tokens for layer 2. Decided (owner silent, cheap): GZ.1 note OV-109, measure-first: the union of selected rows per chip inside layer 2's not-yet-arrived remainder (CPU, reference top-k), then an index-driven send of just those rows replaces the remainder drain only if it wins; full gather-and-hide stays.
 - 20:5x OWNER: the index-then-gather idea is a separate experiment: IX.1 (pending/IX.1.yaml; CPU union study first, then the send rate at op level, then (A) layer 2 selective / (B) remainder-only behind switches; bit-identical outputs). OV-109 closed. Order when GE.1 stops: GE.1 -> GS.1 -> IX.1 -> GZ.1 -> CL.1 (IX.1 changes what GZ.1 must solve for layer 2).
+- 21:08 GE.1 gate PASS -> 24cdf1df5c6, then STOPPED on a false path violation: the ledger's .gitignore, written by MY
+  F315 gate code. Framework F316 (selftest): allowed_paths always allows it; the change kept (committed with the gate).
+  ACCEPTED (owner's design, gate passed, walls win at long context, nothing worse, bytes identical, 0 builds; the
+  per-chunk piece table on the host is the owner's design, written once a chunk; engine chosen per chunk from the
+  chunk header: GATHER_ENGINE_MIN_HIST 655360). Gate A/B (one load, 20 walls ABBA, 8 stamped): walls 4x2k 1M 127.1 ->
+  125.0 (-2.1 ms), 786k 120.4 -> 119.7 (-0.8), 4x1792s 786k 122.2 -> 121.6 (-0.7); 131k / 262k / 524k engine off, noise
+  (+0.4 / -0.6 / -0.3; ge_wall_worse 0). Exposed gathers (stamps): 1M 5.8 -> 2.6, 786k 2.8 -> 1.3, 4x1792s 3.6 -> 1.3.
+  Regions' compute (stamps) on <= off at 786k / 1M. Column 11 (row 0 +6 % alone only). DS41-440: engram worker's host
+  upload (layer 14) stalled every sub-device -> stall group = compute during engine regions.

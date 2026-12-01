@@ -3066,3 +3066,9 @@ a test rewrote is the test's. Selftest: test_waste_fixes.py::test_an_agents_repo
   copy after its F300 restore, and every gate first restores any saved copy whose report is missing
   (gate.restore_saved_reports). A report rewritten since wins over its stale copy.
 - Selftest: selftest/test_gate_report_kill.py.
+
+## F316 (2026-12-01, DeepSeek-V4.1 GE.1): the ledger's .gitignore the gate writes is never the agent's change
+- Symptom: GE.1 passed its gate (24cdf1df5c6) and STOPPED: "changed files outside the allowed paths: the ledger's
+  .gitignore". F315's gate adds `.gate_saved/` to it when the agent runs its own gate.
+- Fix: Orchestrator.allowed_paths always allows <ledger>/.gitignore (the gate stages it anyway, gate.stage_paths).
+- Selftest: selftest/test_orchestrator.py::test_the_ledger_gitignore_the_gate_writes_is_never_the_agents_change.
