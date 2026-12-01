@@ -8,6 +8,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/fabric_mux_binding_token.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_mux.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_stream_regs.hpp"
@@ -59,6 +60,13 @@ public:
     static constexpr bool USER_DEFINED_NUM_BUFFERS = NUM_BUFFERS != 0;
 
     FabricMuxV2Sender() = default;
+
+    // Builds the sender of a Metal 2.0 fabric mux binding to a V2 mux (KernelAdvancedOptions::FabricMuxBinding), from
+    // the client args that start at the first word of the token.
+    static FabricMuxV2Sender build_from_binding(FabricMuxV2BindingToken token) {
+        std::size_t arg_idx = token.rta_word();
+        return build_from_args(arg_idx);
+    }
 
     static FabricMuxV2Sender build_from_args(std::size_t& arg_idx) {
         FabricMuxV2Sender sender;
