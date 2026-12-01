@@ -1,0 +1,64 @@
+t1065 dense-forwards arms of the Mystic stream clip: the pass rule.
+Written 19:26 PST 2026-11-30, before any clip of this task was rendered (blx04 job 787 was still waiting in the queue), opened or
+scored. Never rewritten: a later correction is added below a dated line, the text above it stays.
+
+What is compared
+Mystic 0.25 as served (v1tm025), 4 forwards, Sol attention with sulphur's worker switches, start + last frame job,
+1344x768, at 10 s (243 frames) and 4 s (107 frames), ltx-rt 9cf21b09f31b, blx04.
+- control: H3_SOL_DENSE_STEPS=3, attention mode ddds (dense, dense, dense, sparse) = what sulphur serves today.
+- arm dense2: H3_SOL_DENSE_STEPS=2, mode ddss.   - arm dense1: H3_SOL_DENSE_STEPS=1, mode dsss.
+The reference of every measure is the control clip (ddds) of the same length, prompt, seed, start frame and last
+frame. No fully dense clip (dddd) is rendered here: "against dense" in this task means against ddds.
+4 pairs a cell: hedgehog slow-camera prompt (case 4, wording s4) seeds 42 and 43, owl slow-camera prompt (case 1)
+seed 42, alley prompt (a face) seed 6. Cells: dense2-10s, dense2-4s, dense1-10s, dense1-4s.
+Start and last frame of each: frame 0 and frame 242 of our Mystic 8-forward dense 10 s clip of the same prompt and
+seed (task 1048), files /home/smarton/fasth3/data/t1065/frames/<clip>-first.png and -last.png; the 4 s clips use
+the same two frames.
+
+Exports
+- the /v1 export (x264 ultrafast crf 20, no sharpen, with sound): what a user gets. Used for the look, the pairs,
+  VBench, and a second reading of the shimmer measure.
+- lossless (x264 qp 0, yuv420p, from the decoded frames the job saved): where the rule's pixel measures are read
+  (shimmer, band measure, background stability, PSNR). Every table row names its export and its attention mode.
+
+Seed spread N (the noise floor of a measure at one length): |control hedgehog seed 42 - control hedgehog seed 43|.
+It comes from one prompt only (the only one with two seeds) and the table says so.
+"worse" on a measure where higher is worse: arm mean - control mean over the 4 pairs > N, and the arm is higher in
+at least 3 of the 4 pairs. On a measure where higher is better (VBench): the same with the signs turned.
+
+A cell passes when all of these hold, and misses when any fails:
+1. shimmer: the worst tenth (shimmer.py's shimmer_p90, whole frame, lossless) is not worse. The same number on the
+   /v1 export is given beside it and does not decide.
+2. pixel band: bandnoise.py's 1-3 px band (b1), flicker F (sig) and amount A (amp), in a 96x96 window and on the
+   whole frame, lossless: neither F nor A is worse, in the window or on the whole frame. The window is placed once
+   per prompt and seed on a still of the control clip (frame 100; fur on the hedgehog, feathers on the owl, the face
+   in the alley), before any measure is run, and then not moved; the arms use the control's window.
+3. not softer: shimmer.py's detail, mean over the 4 pairs, is not more than 5% under the control's.
+4. background: bgstab.py --pairs (control as the reference clip, arm as the arm) puts no pair outside. Outside (as
+   in tasks 990 and 1048): ratio_own - 1 over 0.5, or the arm keeps under 0.7 of the control's static_frac. A cell
+   with a pair outside swims and cannot be proposed.
+5. VBench (subject_consistency, background_consistency, imaging_quality, through fasth3-score, on the /v1
+   export): none of the three is worse than the control.
+6. sound, by its own quality (no reference needed): the arm's track has no more clipped samples than the control's
+   (|sample| >= 0.999, the track's own channels and rate), its level (RMS, dBFS) is within 3 dB of the control's on
+   every pair, and no pair has a silent track (RMS under -60 dBFS) where the control's is not.
+7. the frames a stream is cut on: PSNR of the clip's final frame against the given last frame, and of its first
+   frame against the given start frame (lossless), mean over the 4 pairs, not more than 1.0 dB under the control's.
+8. the look: on stills of control and arm at the same frame numbers (whole frame and the window at 3x), the arm
+   shows nothing the control does not: no smear, no torn or doubled edges, no deformed face or hands, no texture
+   crawling in the window, no jump at the chunk joins. This look is made by an AI on stills, not by a person on the
+   playing clips, and the note says so; the user's own look at the pairs has the last word.
+Fewer than 4 pairs in a cell: "first look", no verdict, the missing clips named.
+
+First pass, reported for every pair and never a reason to drop a pair: PSNR and PCC of the arm's frames against
+the control's (lossless, whole clip), cosine of the arm's sound against the control's.
+A chained pair per arm at 10 s (clip 2 starts on clip 1's own final frame), if the job rendered it: shown and
+described, its seam measured (PSNR of clip 2's first frame against clip 1's final frame), not part of the verdict.
+
+Seconds: render seconds a clip (the pipeline call, export apart) from the pipeline's timing log; an arm's saving =
+mean over the clips of control - arm on the same prompt and seed, each block's first clip left out of the stage
+table; beside it the gap of the clip to the 3.7 s target at 10 s.
+
+What a pass means: a proposal for a per-request preset with its pairs and its seconds a clip. This task changes no
+default and nothing users get. A miss goes to the user as a proposal too, with the playable pairs (control left,
+arm right, labelled) and the per-seed table.
