@@ -17,6 +17,7 @@ rounded to bf16 where the reference rounds; q / k norm and RoPE fp32, attention 
 
 from __future__ import annotations
 
+import itertools
 import math
 import time
 
@@ -55,6 +56,7 @@ MM_LAYERS = (0, 1, 38, 39)
 MOE_LAYERS = range(2, 38)
 _TOPK_TOO_LARGE: set[tuple[int, int]] = set()  # (k, width) pairs ttnn.topk rejected ("not enough cores or cache")
 _ZERO_ROWS: dict[tuple[int, int, int], ttnn.Tensor] = {}  # (mesh id, rows, width) -> zero bf16 rows (MoE row padding)
+_SERIAL = itertools.count()  # speculative plan serial numbers (trace signatures)
 
 
 class Sections:
@@ -436,6 +438,7 @@ class CoreMultiHeadMoE(Module):
     # combine, and `finish_speculative` (once per transformer pass) reads every layer's loads in one transfer. If any
     # expert overflowed its capacity the pass is wrong and the caller runs it again with host-read loads (exact, the
     # old path); otherwise every result is exact and the loads plan the next call.
+    trace_owned: set[int] = set()  # ids of load tensors owned by a captured trace (never deallocated by finish)
     SPEC_MARGIN = 1.15  # planned load = load * margin + SPEC_SLACK
     SPEC_SLACK = 16
     REPLAN_SAVING = 1.25  # replan a kept speculative plan when it runs this many times the rows of a fresh one
@@ -445,7 +448,15 @@ class CoreMultiHeadMoE(Module):
         margin = (loads.float() * self.SPEC_MARGIN + self.SPEC_SLACK).ceil()
         plans, rows = self._plans(margin, order, n, bounds if bounds is not None else self.ranked["bounds"])
         offset, cap = self._plan_tensors(plans, order)
-        return {"plans": plans, "rows": rows, "offset": offset, "cap": cap, "order": order}
+        return {"plans": plans, "rows": rows, "offset": offset, "cap": cap, "order": order, "serial": next(_SERIAL)}
+
+    def traceable(self, n: int) -> bool:
+        """The next call with n rows runs the speculative path with every weight already gathered (no host
+        transfer, no new persistent tensor): it can run inside a captured trace."""
+        st = self.spec.get(n)
+        return (self.speculate and st is not None and self.ranked is not None and st["order"] is self.ranked["order"]
+                and all((hh, a, b) in self.ranked["weights"] for hh, tiers in enumerate(st["plans"])
+                        for a, b, _ in tiers))  # fmt: skip
 
     def _fits(self, loads: torch.Tensor, state: dict, log: bool = False) -> bool:
         """Every device's load at every rank within its tier's capacity in `state`."""
@@ -507,7 +518,8 @@ class CoreMultiHeadMoE(Module):
             ttnn.deallocate(stacked)
         ok = all(m._fits(loads[i], st, log=True) for i, (m, _, _, st) in enumerate(calls))
         for i, (m, n, load, st) in enumerate(calls):
-            ttnn.deallocate(load)
+            if id(load) not in CoreMultiHeadMoE.trace_owned:  # a traced pass's loads are its persistent outputs
+                ttnn.deallocate(load)
             m.last_loads, m.last_plans = loads[i], st["plans"]
             m.stats.append((n, int(loads[i].max()), st["rows"], int(loads[i].sum(-1).max())))
         for m in moes:
@@ -988,6 +1000,9 @@ class Magi2PreviewTransformer(Module):
         self.rope_bands = None  # the checkpoint's pre_adapter.rope.bands, for PreviewSequence
         self.speculate = True  # MoE expert capacities from the previous call, checked once per pass (lossless)
         self.timing: dict[str, float] = {}  # host seconds per forward phase, summed over calls
+        self.trace = False  # the 40 layers as a captured trace when the MoE plans allow (_block_traced)
+        self._tracer, self._tracer_sig = None, None
+        self.trace_captures = self.traced_passes = 0
 
     def sequence(self, video_thw: tuple[int, int, int], n_audio: int, n_text: int) -> PreviewSequence:
         return PreviewSequence(self.layout, video_thw, n_audio, n_text, rope_bands=self.rope_bands)
@@ -1123,7 +1138,9 @@ class Magi2PreviewTransformer(Module):
         tm = self.timing
         while True:
             t0 = time.perf_counter()
-            s = self.block(h, seq.rope, seq.masks, logical_n)
+            s = self._block_traced(h, seq, logical_n, moes) if self.trace else None
+            if s is None:
+                s = self.block(h, seq.rope, seq.masks, logical_n)
             t1 = time.perf_counter()
             out = seq.to_host(self.post_adapter(s, seq.masks))
             t2 = time.perf_counter()
@@ -1136,6 +1153,44 @@ class Magi2PreviewTransformer(Module):
                 break
             logger.info("MoE capacity overflow in a speculative pass: running the pass again")
         return out
+
+    def _block_traced(self, h: ttnn.Tensor, seq, logical_n, moes: list[CoreMultiHeadMoE]) -> ttnn.Tensor | None:
+        """The 40 layers as a captured trace (no host dispatch per op), when every MoE layer runs speculatively with
+        its plan and weights in place; None otherwise (run untraced). One trace at a time, keyed by the sequence and
+        every MoE layer's plan: a new plan releases it and the next call captures again (an untraced preparation
+        run, then the capture). Nothing persistent is allocated while a trace is live, except by its own capture."""
+        from ....utils.tracing import Tracer
+
+        n = h.shape[2] * self.layout.sp
+        if not all(m.traceable(n) for m in moes):
+            self.release_trace()
+            return None
+        sig = (id(seq), n, tuple(m.spec[n]["serial"] for m in moes))
+        if self._tracer is None or self._tracer_sig != sig:
+            self.release_trace()
+
+            def run(x):
+                s = self.block(x, seq.rope, seq.masks, logical_n)
+                loads = []
+                for m in moes:
+                    loads.append(m.pending[-1][1])
+                    m.pending = []
+                return s, loads
+
+            self._tracer, self._tracer_sig = Tracer(run, device=self.layout.mesh_device), sig
+            self.trace_captures += 1
+        s, loads = self._tracer(h, tracer_blocking_execution=False)
+        CoreMultiHeadMoE.trace_owned = {id(t) for t in loads}
+        for m, load in zip(moes, loads):
+            m.pending = [(n, load, m.spec[n])]
+        self.traced_passes += 1
+        return s
+
+    def release_trace(self) -> None:
+        if self._tracer is not None:
+            self._tracer.release_trace()
+        self._tracer, self._tracer_sig = None, None
+        CoreMultiHeadMoE.trace_owned = set()
 
     def moes(self) -> list[CoreMultiHeadMoE]:
         return [layer.mlp.moe_mlp for layer in self.block.layers if isinstance(layer.mlp, MultiHeadMoELayer)]

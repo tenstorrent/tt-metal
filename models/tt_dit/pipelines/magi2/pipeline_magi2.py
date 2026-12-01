@@ -176,6 +176,8 @@ class Magi2Pipeline:
         from the safetensors checkpoint (about 14 min), writing the cache when `cache_dir` is given."""
         t0 = time.time()
         self.transformer = Magi2PreviewTransformer(self.layout)
+        # Trace the 40 layers when the MoE plans allow (CFG in one pass: one sequence shape per step).
+        self.transformer.trace = self.batch_cfg and os.environ.get("MAGI2_TRACE", "0") == "1"
         cached = cache_dir is not None and Magi2PreviewTransformer.cache_exists(cache_dir)
         if cached:
             self.transformer.load_cache(cache_dir)
@@ -252,6 +254,7 @@ class Magi2Pipeline:
             latent = v_sched.step(v, t, latent, return_dict=False)[0]
             audio = a_sched.step(a.unsqueeze(0), t, audio, return_dict=False)[0]
             logger.info(f"step {i + 1}/{num_inference_steps} t={int(t)}: {(time.time() - t0) / (i + 1):.1f} s/step")
+        model.release_trace()
         self.timings["preview_denoise_s"] = time.time() - t0
         self.timings["preview_s_per_step"] = self.timings["preview_denoise_s"] / num_inference_steps
         return latent, audio

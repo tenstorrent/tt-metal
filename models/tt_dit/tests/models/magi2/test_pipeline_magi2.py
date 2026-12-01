@@ -48,7 +48,8 @@ TEXT_TOKENS = (18, 429)  # PROMPT and NEGATIVE_PROMPT token counts (job 246747)
 
 MESH = pytest.mark.parametrize(
     ("mesh_device", "device_params"),
-    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "l1_small_size": 32768}, id="4x8")],
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "l1_small_size": 32768,
+                           "trace_region_size": int(os.environ.get("MAGI2_TRACE_REGION", 400_000_000))}, id="4x8")],  # fmt: skip
     indirect=True,
 )
 
@@ -166,6 +167,25 @@ def test_preview_pass_time(mesh_device):
         logger.info(f"CFG in one pass: {batched} s; max |diff| vs two passes (cond v, a, uncond v, a): {batch_diff}")
     except Exception as e:  # noqa: BLE001 - recorded; the rest of the measurements still run
         logger.warning(f"CFG in one pass failed: {type(e).__name__}: {e}")
+
+    # The batched pass with the 40 layers as a captured trace: time of replays, and the same outputs as untraced.
+    traced, traced_capture, trace_diff = None, None, None
+    if batch_diff is not None:
+        try:
+            model.trace = True
+            traced_capture = batched_pass()[0]  # captures (preparation run + capture + run)
+            traced = [batched_pass()[0] for _ in range(3)]
+            traced_out = batched_pass()[1]
+            traced_out = [tuple(t.clone() for t in o) for o in traced_out]
+            model.trace = False
+            model.release_trace()
+            untraced_out = batched_pass()[1]
+            trace_diff = [float((a - b).abs().max()) for to, uo in zip(traced_out, untraced_out) for a, b in zip(to, uo)]
+            logger.info(f"traced CFG pass: capture {traced_capture:.1f} s, replays {traced} s, max |diff| {trace_diff}; "
+                        f"captures {model.trace_captures}, traced passes {model.traced_passes}")  # fmt: skip
+        except Exception as e:  # noqa: BLE001
+            model.trace = False
+            logger.warning(f"traced CFG pass failed: {type(e).__name__}: {e}")
     stats = [m.stats[-1] for m in _moes(model)]
     # A CFG pass on new noise: routing changes as much as between two samples (more than between denoising steps).
     regathers = sum(m.regathers for m in _moes(model))
@@ -222,7 +242,8 @@ def test_preview_pass_time(mesh_device):
         "regathers_before": regathers, "spec_vs_exact_max_diff": spec_diff,
         "spec_redos": sum(m.spec_redos for m in _moes(model)), "spec_replans": sum(m.replans for m in _moes(model)),
         "batched_cfg_pass_s": batched, "batched_first_pass_s": batched_first, "batched_phase_s": batched_phase_s,
-        "batched_vs_separate_max_diff": batch_diff,
+        "batched_vs_separate_max_diff": batch_diff, "traced_cfg_pass_s": traced, "traced_capture_s": traced_capture,
+        "traced_vs_untraced_max_diff": trace_diff,
         "speculate": model.speculate, "phase_s_per_cfg_pass": phase_s, "host_read_cfg_pass_s": host_read_passes,
         "replan_reasons": {k: sum(m.replan_reasons.get(k, 0) for m in _moes(model))
                            for k in ("new", "ranking", "headroom", "smaller")},  # fmt: skip
