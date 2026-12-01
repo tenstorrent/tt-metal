@@ -11,6 +11,11 @@
 
 #include "hostdev/profiler_common.h"
 
+#if defined(PROFILE_NOC_COUNTERS) && !defined(PROFILE_STREAMING) && \
+    (defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE) || defined(ARCH_WORMHOLE_B0) || defined(ARCH_QUASAR))
+#include "perf_counters/noc_counters_inventory.h"
+#endif
+
 namespace kernel_profiler {
 
 // One TS_DATA marker: the timer marker plus two payload words.
@@ -23,7 +28,17 @@ constexpr uint32_t RISCV_PMC_HOLD_BACK_WORDS = 5 * TS_DATA_MARKER_WORDS;
 constexpr uint32_t RISCV_PMC_HOLD_BACK_WORDS = 0;
 #endif
 
+#if defined(PROFILE_NOC_COUNTERS) && !defined(PROFILE_STREAMING) && \
+    (defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE) || defined(ARCH_WORMHOLE_B0) || defined(ARCH_QUASAR))
+// A header marker and one marker per pair of counters.
+constexpr uint32_t NOC_COUNTERS_HOLD_BACK_WORDS =
+    (1 + llk::perf::noc::selected_regs<PROFILE_NOC_COUNTERS>().size() * llk::perf::noc::NIU_NOCS / 2) *
+    TS_DATA_MARKER_WORDS;
+#else
+constexpr uint32_t NOC_COUNTERS_HOLD_BACK_WORDS = 0;
+#endif
+
 // Each capture family adds its words here.
-constexpr uint32_t CAPTURE_HOLD_BACK_WORDS = RISCV_PMC_HOLD_BACK_WORDS;
+constexpr uint32_t CAPTURE_HOLD_BACK_WORDS = RISCV_PMC_HOLD_BACK_WORDS + NOC_COUNTERS_HOLD_BACK_WORDS;
 
 }  // namespace kernel_profiler

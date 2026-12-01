@@ -7,11 +7,15 @@
 
 #pragma once
 
+#include "perf_counters/noc_counters_types.h"
+
 // One launch's markers share a timestamp and the host keeps one marker per (timestamp, core, risc, id), so each pair
-// of counters has its own id.
-constexpr uint16_t NOC_COUNTERS_HEADER_PROFILER_ID = 9100;     // (noc count << 32) | group mask
-constexpr uint16_t NOC_COUNTERS_PAIR_PROFILER_ID_BASE = 9101;  // base + k: (counter[2k + 1] << 32) | counter[2k]
-constexpr uint16_t NOC_COUNTERS_MAX_PAIRS = 16;
+// of counters has its own id. The ids are in the tt-llk header the host decoder parses.
+constexpr uint16_t NOC_COUNTERS_HEADER_PROFILER_ID =
+    llk::perf::noc::MARKER_HEADER_ID;  // (noc count << 32) | group mask
+constexpr uint16_t NOC_COUNTERS_PAIR_PROFILER_ID_BASE =
+    llk::perf::noc::MARKER_PAIR_ID_BASE;  // base + k: (counter[2k + 1] << 32) | counter[2k]
+constexpr uint16_t NOC_COUNTERS_MAX_PAIRS = llk::perf::noc::MARKER_MAX_PAIRS;
 
 #if (defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)) && defined(COMPILE_FOR_BRISC) && defined(FW_BUILD)
 #define NOC_COUNTERS_OPEN 1
@@ -40,9 +44,45 @@ constexpr auto kRegs = llk::perf::noc::selected_regs<kGroups>();
 constexpr uint32_t kPerNoc = kRegs.size();
 constexpr uint32_t kTotal = kPerNoc * llk::perf::noc::NIU_NOCS;
 constexpr uint32_t kPairs = kTotal / 2;
-constexpr uint32_t kReservedWords = (1 + kPairs) * TS_DATA_MARKER_WORDS;
+constexpr uint32_t kReservedWords = NOC_COUNTERS_HOLD_BACK_WORDS;
+static_assert(kReservedWords == (1 + kPairs) * TS_DATA_MARKER_WORDS, "one header marker and one marker per pair");
 static_assert(kTotal % 2 == 0, "counters are emitted in pairs");
 static_assert(kPairs <= NOC_COUNTERS_MAX_PAIRS, "pair ids end at 9116");
+
+// The tt-llk table keeps its own copy of the status register indices; this build checks it against the metal header.
+constexpr bool regs_match_noc_parameters() {
+    using llk::perf::noc::NocCounter;
+    for (const auto& e : llk::perf::noc::noc_counters) {
+        uint32_t index = 0;
+        switch (e.counter) {
+#define NOC_COUNTERS_CHECK(name) \
+    case NocCounter::name: index = NIU_##name; break;
+            NOC_COUNTERS_CHECK(MST_RD_REQ_SENT)
+            NOC_COUNTERS_CHECK(MST_RD_DATA_WORD_RECEIVED)
+            NOC_COUNTERS_CHECK(MST_NONPOSTED_WR_REQ_SENT)
+            NOC_COUNTERS_CHECK(MST_NONPOSTED_WR_DATA_WORD_SENT)
+            NOC_COUNTERS_CHECK(MST_POSTED_WR_REQ_SENT)
+            NOC_COUNTERS_CHECK(MST_POSTED_WR_DATA_WORD_SENT)
+            NOC_COUNTERS_CHECK(MST_NONPOSTED_ATOMIC_SENT)
+            NOC_COUNTERS_CHECK(MST_POSTED_ATOMIC_SENT)
+            NOC_COUNTERS_CHECK(SLV_RD_REQ_RECEIVED)
+            NOC_COUNTERS_CHECK(SLV_RD_DATA_WORD_SENT)
+            NOC_COUNTERS_CHECK(SLV_NONPOSTED_WR_REQ_RECEIVED)
+            NOC_COUNTERS_CHECK(SLV_NONPOSTED_WR_DATA_WORD_RECEIVED)
+            NOC_COUNTERS_CHECK(SLV_POSTED_WR_REQ_RECEIVED)
+            NOC_COUNTERS_CHECK(SLV_POSTED_WR_DATA_WORD_RECEIVED)
+            NOC_COUNTERS_CHECK(SLV_NONPOSTED_ATOMIC_RECEIVED)
+            NOC_COUNTERS_CHECK(SLV_POSTED_ATOMIC_RECEIVED)
+#undef NOC_COUNTERS_CHECK
+            default: return false;
+        }
+        if (index != e.reg) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(regs_match_noc_parameters(), "noc_counters table disagrees with the NIU_ register indices");
 
 // Word offset of every counter from the NoC 0 status file, NoC 0 counters first.
 constexpr auto kOffsets = []() {
@@ -87,17 +127,13 @@ inline __attribute__((always_inline)) void reserve() { stackSize += kReservedWor
 __attribute__((noinline)) void end() {
 #if !defined(ARCH_QUASAR)
     // The window spans the launch, so the BRISC kernel waits for NCRISC and the TRISCs as the firmware does after it.
-    auto* sync = reinterpret_cast<volatile tt_l1_ptr subordinate_map_t*>(GET_MAILBOX_ADDRESS_DEV(subordinate_sync.map));
-    while (sync->all != RUN_SYNC_MSG_ALL_SUBORDINATES_DONE) {
-#if defined(ARCH_WORMHOLE)
-        asm volatile("nop; nop; nop; nop; nop");
-#endif
-        invalidate_l1_cache();
-    }
+    wait_subordinates_done(
+        reinterpret_cast<volatile tt_l1_ptr subordinate_map_t*>(GET_MAILBOX_ADDRESS_DEV(subordinate_sync.map)));
 #endif
     stackSize -= kReservedWords;
-    // The firmware marks a launch that runs no kernel on this core as invalid, and such a launch publishes nothing.
-    if (get_profiler_zone_invalid() || !bufferHasRoom(kReservedWords - 1)) {
+    // Skip when the profiler marked this iteration done (invalid launch or already finished). Accumulate mode never
+    // clears that mark after the first launch.
+    if ((!DO_ACCUMULATE && get_profiler_zone_invalid()) || !bufferHasRoom(kReservedWords - 1)) {
         return;
     }
     const TsDataStamp stamp = ts_data_stamp();

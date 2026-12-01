@@ -74,11 +74,11 @@ uint32_t _start() {
 #ifdef ALIGN_LOCAL_CBS_TO_REMOTE_CBS
     ALIGN_LOCAL_CBS_TO_REMOTE_CBS
 #endif
-    NocCountersReserve();
     wait_for_go_message();
     {
         DeviceZoneScopedMainChildN("BRISC-KERNEL");
         EARLY_RETURN_FOR_DEBUG
+        NocCountersReserve();
         WAYPOINT("K");
         RiscvPmcBegin();
         kernel_main();
