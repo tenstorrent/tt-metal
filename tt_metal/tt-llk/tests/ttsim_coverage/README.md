@@ -8,7 +8,8 @@ and renamed tests always run.
 
 1. Run the merge-gate suite (`-m "perf and not accuracy and not nightly"`, non-SoL,
    `LLK_PERF_RUN_TYPES=L1_TO_L1`) on ttsim built with coverage recording
-   (`libttsim_cov_enable` / `libttsim_cov_dump`), with `-p helpers.ttsim_coverage` and
+   (`ttsim_coverage.patch` on tenstorrent/ttsim v1.17.0: `libttsim_cov_enable` /
+   `libttsim_cov_dump`), with `-p helpers.ttsim_coverage` and
    `LLK_TTSIM_COV_DIR=<dir>`. Compile with `--run-simulator` too, so BRISC is built for ttsim.
    Each kernel launch writes the RISC-V control-flow edges of BRISC and the three TRISCs, the
    Tensix instruction words each thread executed, the config register writes, and the test's
