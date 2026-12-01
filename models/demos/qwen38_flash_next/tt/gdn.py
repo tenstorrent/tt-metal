@@ -41,7 +41,9 @@ the whole layer over all k + 1 inputs per user at once: the conv over every row 
 the conv inputs 1..k of the pass are the window's slots, _conv_ahead), then the recurrence of all inputs in one program
 (tt/fused/gdn_verify.py) that leaves the state after input t in prefix slot t (slot 0: the live state, slots 1..k:
 _row_ahead) and starts from the slot the model's GdnSlotSelection names (tt/gdn_slots.py); the layer's state then needs
-no snapshots and no commit.
+no snapshots and no commit. With QWEN38_VERIFY_GDN_ROWS_SCAN (on by default) the pass's GDN body from the projection
+to the gated rows is one program instead (tt/fused/gdn_rows_scan.py, _verify_rows_scan): only the conv window's start
+and commit (conv_window_commit) stay ttnn ops.
 """
 
 import os
@@ -55,6 +57,7 @@ from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.blackhole.qwen36.tt.gdn import fused_chunk
 from models.demos.blackhole.qwen36.tt.gdn import tp as qwen36_gdn
 from models.demos.blackhole.qwen36.tt.gdn.tp import TPGatedDeltaNet
+from models.demos.qwen38_flash_next.tt.fused import gdn_rows_scan as rows_scan
 from models.demos.qwen38_flash_next.tt.fused.gdn_verify import gdn_verify
 from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config
 from models.demos.qwen38_flash_next.tt.row_split import ROW_ALIGN, zero_
@@ -178,6 +181,7 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         self._conv_ahead = None  # conv inputs 1..k of the last verify pass [k, users, C] (the conv window's slots)
         self._selection = None  # the model's GdnSlotSelection (sel: each user's slot)
         self._settle_inputs = None  # zero q, k, v, beta, g of one token (settle_slots)
+        self._rows_scan_constants = None  # gdn_rows_scan's gate constant tiles (enable_prefix_slots, rows scan on)
         # TEN-53: experimental wider depthwise prefill convolution.
         # Disabled by default pending Galaxy validation.
         self.enable_wider_prefill_conv = os.environ.get("QWEN38_GDN_WIDE_PREFILL_CONV", "0") == "1"
@@ -602,32 +606,37 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         held = [ttnn.clone(w) for w in self._row_conv] if keep is not None and not scan else None
         self._keep = keep
         try:
-            with _fp32_g_gate():
-                x3 = ttnn.reshape(x, (1, rows, x.shape[-1]))
-                qkv, z, a, b = self._project_qkvzab(x3, rows, out_mc=_L1)
-                beta_all = ttnn.sigmoid(b, memory_config=_L1)  # [1, rows, Nv]
-                ttnn.deallocate(b)
-                g_all = ttnn.multiply(tw["neg_exp_A"], qwen36_gdn._softplus_add(a, tw["dt_bias"]), memory_config=_L1)
-                ttnn.deallocate(a)
-                if scan:
-                    out_r = self._verify_scan(qkv, beta_all, g_all, n, keep)
-                else:
-                    outs = []
-                    for t in range(n):
-                        o = self._recurrence_decode_fused(*self._verify_token_inputs(qkv, beta_all, g_all, t))
-                        outs.append(ttnn.reshape(o, (users, Nv, Dv)))
-                        record(t)
-                    out_r = ttnn.concat(outs, dim=0, memory_config=_L1)  # [rows, Nv, Dv], token-major
-                    for t in outs:
+            if scan and self.rows_scan_ready:  # the whole GDN body as one program (gdn_rows_scan)
+                gated = self._verify_rows_scan(x, n, keep)
+            else:
+                with _fp32_g_gate():
+                    x3 = ttnn.reshape(x, (1, rows, x.shape[-1]))
+                    qkv, z, a, b = self._project_qkvzab(x3, rows, out_mc=_L1)
+                    beta_all = ttnn.sigmoid(b, memory_config=_L1)  # [1, rows, Nv]
+                    ttnn.deallocate(b)
+                    g_all = ttnn.multiply(
+                        tw["neg_exp_A"], qwen36_gdn._softplus_add(a, tw["dt_bias"]), memory_config=_L1
+                    )
+                    ttnn.deallocate(a)
+                    if scan:
+                        out_r = self._verify_scan(qkv, beta_all, g_all, n, keep)
+                    else:
+                        outs = []
+                        for t in range(n):
+                            o = self._recurrence_decode_fused(*self._verify_token_inputs(qkv, beta_all, g_all, t))
+                            outs.append(ttnn.reshape(o, (users, Nv, Dv)))
+                            record(t)
+                        out_r = ttnn.concat(outs, dim=0, memory_config=_L1)  # [rows, Nv, Dv], token-major
+                        for t in outs:
+                            ttnn.deallocate(t)
+                    for t in (qkv, beta_all, g_all):
                         ttnn.deallocate(t)
-                for t in (qkv, beta_all, g_all):
-                    ttnn.deallocate(t)
-            out_n = ttnn.rms_norm(out_r, weight=tw["norm_w"], epsilon=1e-6, memory_config=_L1)  # gated norm (no +1)
-            ttnn.deallocate(out_r)
-            out_f = ttnn.reshape(out_n, (1, rows, self.value_dim_tp))
-            gated = qwen36_gdn._gate_mul(out_f, z, _L1, gate=self.out_gate)
-            ttnn.deallocate(out_n)
-            ttnn.deallocate(z)
+                out_n = ttnn.rms_norm(out_r, weight=tw["norm_w"], epsilon=1e-6, memory_config=_L1)  # gated norm (no +1)
+                ttnn.deallocate(out_r)
+                out_f = ttnn.reshape(out_n, (1, rows, self.value_dim_tp))
+                gated = qwen36_gdn._gate_mul(out_f, z, _L1, gate=self.out_gate)
+                ttnn.deallocate(out_n)
+                ttnn.deallocate(z)
             partial = self._row_proj(gated, tw["out"])
             ttnn.deallocate(gated)
             partial = ttnn.reshape(partial, (1, 1, rows, partial.shape[-1]))
@@ -696,6 +705,8 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         assert gdn_state_dtype() == ttnn.float32, "the prefix scan keeps fp32 state (gdn_decode's)"
         self._assert_settled("growing the prefix slots")
         self._selection = selection
+        if self.rows_scan_switch and self._rows_scan_constants is None:  # once, before any trace captures a pass
+            self._rows_scan_constants = rows_scan.gate_constants(ttnn, self.tw["dt_bias"], self.tw["neg_exp_A"])
         if self._row_ahead is not None and self._row_ahead.shape[0] >= ahead_blocks * self.n_users:
             return
         for t in (self._row_ahead, self._conv_ahead):
@@ -744,6 +755,95 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         for x in (q, k, v, beta, g):
             ttnn.deallocate(x)
         return ttnn.reshape(o, (n * users, self.Nv, self.Dv))
+
+    # ------------------------------------------------------------------- the verify pass as one program
+    @property
+    def rows_scan_switch(self):
+        """QWEN38_VERIFY_GDN_ROWS_SCAN (run_config.VERIFY_GDN_ROWS_SCAN_ENV, args.verify_gdn_rows_scan)."""
+        return bool(getattr(self.args, "verify_gdn_rows_scan", False))
+
+    @property
+    def rows_scan_ready(self):
+        """Whether a verify pass runs its GDN body as one program (tt/fused/gdn_rows_scan.py): switched on, the
+        prefix scan ready (the program writes its prefix slots), the fused [qkv | z | a | b] projection (it reads a
+        and b from the projection's packed tile) and its gate constants built (enable_prefix_slots)."""
+        return (
+            self.rows_scan_switch
+            and self.scan_ready
+            and bool(getattr(self, "_fuse_ab", False))
+            and self._rows_scan_constants is not None
+        )
+
+    def _rows_scan_geometry(self, n):
+        return rows_scan.Geometry(
+            users=self.n_users,
+            heads=self.Nv,
+            key_heads=self.Nk,
+            dk=self.Dk,
+            dv=self.Dv,
+            tokens=n,
+            slots=1 + self._row_ahead.shape[0] // self.n_users,
+        )
+
+    def _project_qkvzab_rows(self, x3, rows):
+        """The fused [qkv | z | a | b] projection of a verify pass's rows, unsliced, in L1: qwen36 _project_qkvzab's
+        decode matmul (S <= 32) without its five slices (the program reads q / k / v / z / a / b tiles itself)."""
+        if getattr(self.args, "proj_1d_decode", False):
+            return tpc.matmul_1d_decode(
+                x3,
+                self.tw["qkvz"],
+                self.args.gdn_qkvz_decode_1d_progcfg,
+                self.cfg,
+                out_memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
+        return self._col_proj(
+            x3, self.tw["qkvz"], self.args.gdn_qkvzab_progcfg, out_memory_config=ttnn.L1_MEMORY_CONFIG
+        )
+
+    def _verify_rows_scan(self, x, n, keep):
+        """forward_verify_row's GDN body up to the gated rows as one program: the projection (one matmul), the conv
+        window's start and commit (conv_window_commit: data moves only, held users keep their window), then
+        gdn_rows_scan (conv, gates, the recurrence into the prefix slots, the gated norm) -> gated [1, n * users,
+        value_dim] bf16 L1, token-major, the out projection's input."""
+        users, _L1 = self.n_users, ttnn.L1_MEMORY_CONFIG
+        rows = n * users
+        geometry = self._rows_scan_geometry(n)
+        assert self._selection.slots <= geometry.slots, f"sel up to {self._selection.slots - 1}, {geometry.slots} slots"
+        x3 = ttnn.reshape(x, (1, rows, x.shape[-1]))
+        qkvzab = self._project_qkvzab_rows(x3, rows)
+        qkv = ttnn.slice(qkvzab, (0, 0, 0), (1, rows, self.qkv_dim_tp), memory_config=_L1)
+        start = conv_window_commit(
+            ttnn,
+            self._row_conv,
+            self._conv_ahead,
+            self._selection.conv_select,
+            qkv,
+            n,
+            users,
+            keep=keep,
+            keep_rows=getattr(keep, "verify_rows", None),
+        )
+        ttnn.deallocate(qkv)
+        gated = rows_scan.gdn_rows_scan(
+            qkvzab,
+            start,
+            self.tw["conv_taps"],
+            self._rows_scan_constants,
+            self.tw["norm_w"],
+            None if keep is None else keep.gate,
+            self._selection.tensor,
+            self._row_rec,
+            self._row_ahead,
+            geometry,
+            scale=self.scale,
+            eps=qwen36_gdn.L2_NORM_EPS,
+            rms_eps=1e-6,
+            gate=self.out_gate,
+            memory_config=_L1,
+        )
+        ttnn.deallocate(start)
+        ttnn.deallocate(qkvzab)
+        return gated
 
     def _scan(self, q, k, v, beta, g, n):
         # Every sel the selection may hold must be a slot of this layer (review finding 1: the kernel reads it as is).
@@ -1474,6 +1574,18 @@ def conv_verify_rows(ops, live, ahead, select, qkv, taps, n, users, keep=None, m
     window = seq if n == 1 else ops.slice(seq, (0, 0, 0), (K, users, C))
     if window is not seq:
         ops.deallocate(seq)
+    _commit_conv_window(ops, window, start, live, ahead, inputs, n, users, keep, keep_rows)
+    ops.deallocate(start)
+    if inputs is not qkv:
+        ops.deallocate(inputs)
+    return out
+
+
+def _commit_conv_window(ops, window, start, live, ahead, inputs, n, users, keep, keep_rows):
+    """The conv state after a verify pass (conv_verify_rows, conv_window_commit): window [K, users, C] (the window
+    after input 0) into the live taps, held users' start window instead (keep.conv / conv_hold, x * 1 + y * 0), and
+    inputs 1 .. n - 1 ([n, users, C]) into the first ahead slots. Frees window, not start or inputs."""
+    K, C = len(live), inputs.shape[-1]
     if keep is not None:
         own_rows = keep_rows is None
         if own_rows:
@@ -1490,7 +1602,6 @@ def conv_verify_rows(ops, live, ahead, select, qkv, taps, n, users, keep=None, m
         window = ops.add(new_part, old_part)
         ops.deallocate(new_part)
         ops.deallocate(old_part)
-    ops.deallocate(start)
     write_live_window(ops, window, live, users)
     ops.deallocate(window)
     if n > 1:
@@ -1506,9 +1617,28 @@ def conv_verify_rows(ops, live, ahead, select, qkv, taps, n, users, keep=None, m
                 ops.deallocate(t)
             ops.copy(padded, ahead)
             ops.deallocate(padded)
+
+
+def conv_window_commit(ops, live, ahead, select, qkv, n, users, keep=None, keep_rows=None):
+    """conv_verify_rows' conv state work without the conv (QWEN38_VERIFY_GDN_ROWS_SCAN: gdn_rows_scan runs the conv):
+    each user's start window at its slot (conv_start_window), then the same live taps and ahead slots as
+    conv_verify_rows writes (_commit_conv_window; the window after input 0 is [start taps 1 .. K - 1; input 0]) ->
+    start [K, users, C], the program's conv history (the caller frees it). Data moves and exact selects only, so the
+    conv state is bitwise conv_verify_rows'."""
+    K, C = len(live), qkv.shape[-1]
+    start = conv_start_window(ops, live, ahead, select)
+    inputs = ops.reshape(qkv, (n, users, C))  # input t's users in [t]
+    tail = ops.slice(start, (1, 0, 0), (K, users, C))  # taps 1 .. K - 1
+    # input 0; at n = 1 that is all of inputs (a whole-range slice would share its buffer, conv_verify_rows' note)
+    first = inputs if n == 1 else ops.slice(inputs, (0, 0, 0), (1, users, C))
+    window = ops.concat([tail, first], dim=0)  # the window after input 0
+    ops.deallocate(tail)
+    if first is not inputs:
+        ops.deallocate(first)
+    _commit_conv_window(ops, window, start, live, ahead, inputs, n, users, keep, keep_rows)
     if inputs is not qkv:
         ops.deallocate(inputs)
-    return out
+    return start
 
 
 def verify_rows_inputs(

@@ -81,6 +81,7 @@ def test_defaults_without_any_variable():
         "verify_ngram_bf16": True,
         "verify_chip_rows": True,
         "verify_gdn_cast_once": True,
+        "verify_gdn_rows_scan": True,
         "ple_tap_chain": False,
         "qsa_fast_scores": True,
         "mrope_positions_factor": 4,
@@ -132,6 +133,7 @@ def test_defaults_without_any_variable():
         (rc.PLAIN_READ_CQ_ENV, "plain_read_cq"),
         (rc.VERIFY_CHIP_ROWS_ENV, "verify_chip_rows"),
         (rc.VERIFY_GDN_CAST_ONCE_ENV, "verify_gdn_cast_once"),
+        (rc.VERIFY_GDN_ROWS_SCAN_ENV, "verify_gdn_rows_scan"),
         (rc.PLE_TAP_CHAIN_ENV, "ple_tap_chain"),
         (rc.QSA_FAST_SCORES_ENV, "qsa_fast_scores"),
     ],
@@ -577,6 +579,7 @@ def test_the_line_shows_the_mtp_heads_precision(monkeypatch):
         assert config["mtp_fuse"] == fuse
         assert list(config)[-2:] == ["mtp_fuse", "tt_metal"]
         assert config["verify_inputs"] == "n/a" and config["verify_gdn_cast_once"] == "off"  # a stand-in model
+        assert config["verify_gdn_rows_scan"] == "off"
 
 
 def test_the_line_shows_the_gdn_dram_readers(monkeypatch):
