@@ -1247,3 +1247,4 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   PHASE 1 COMPLETE. Report: results/PHASE1_final.md (verdict, changes, open items, before/after tables both branches).
   Open: packed walls flat while packed device -0.3..-2.8 ms (exposed host / device gaps up on some rungs); HG.1 next
   (owner: after Phase 1). RAM: ~82 GiB leaked; reset recommended before HG.1.
+- 14:1x OWNER: push. Backups first: origin dnijemcevic/model_bringup_backup_20261130 = 0ec637742fb, dnijemcevic/model_bringup_batching_backup_20261130 = d657e12bd61 (verified). Then force-pushed with lease: dnijemcevic/model_bringup 0ec637742fb -> 28c8ff38e72, dnijemcevic/model_bringup_batching cf9d416e812 -> b1823b4ca0d (verified with ls-remote). Users of the old model_bringup: git rebase --onto origin/dnijemcevic/model_bringup 0ec637742fb <branch>.
