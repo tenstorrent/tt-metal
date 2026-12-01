@@ -59,6 +59,10 @@ Tiers:
                   + sys-triage. No resets, no tests.
   post_bmc_reboot The same as pre_bmc_reboot for now, run after the BMC reboot.
 
+Each tier's launcher timeout: daily 45 min, weekly and deploy 105, full 175; a
+tier's tests are killed at its timeout (run_health_check.py --timeout-minutes
+overrides).
+
 The old names still work and print a deprecation warning: light and medium run daily,
 deploy runs weekly, pre_reboot runs pre_bmc_reboot.
 
@@ -80,11 +84,21 @@ the reason. It never gates the run.
 
 Forwarded options (see diag_runner.py --help for details):
   --dry-run              Print intended subprocess calls without executing destructive steps
+  --skip-reset           Skip every reset, and so the retest
+  --skip-tests           Skip the tests and the retest
+  --tests LIST           Run only these tests of the tier, comma-separated
+                         (e.g. links or busbar_heavy): a test name, a bus-bar
+                         step as busbar_<step>, or 'busbar' for all of them
   --input-snapshot PATH  Use pre-captured tt-smi snapshot JSON (skip live tt-smi call)
   --tt-smi-path PATH     Override tt-smi binary location
   --tt-metal-path PATH   Override tt-metal repo root (for unit_tests_deployment binary)
   --output PATH          Write JSON report to PATH (default: ./diag_report.json)
   --triage-dir PATH      Triage scripts dir (default: \$HC_TRIAGE_DIR, else tools/scaleout/kmd_triage)
+  --heavy-s N            Galaxy load (daily, weekly, full): the heavy step's seconds, DIDT ops, seconds
+                         of extra ops and extra ops
+  --heavy-n N, --burst-gap-ms N, --trays LIST, --mm-throttle 1-5
+                         Galaxy load: heavy ops per launch, pause after each burst, load only
+                         these trays, matmul di/dt throttle. Not given: the tier's plan
   --skip-triage          Skip the post-test reset and the triage phase
   --triage-gating        Let triage FAILs gate the run (default: held at WARN)
   --skip-eth-status      Skip the ETH status read
