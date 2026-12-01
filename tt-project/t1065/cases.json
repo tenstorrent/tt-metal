@@ -1,0 +1,41 @@
+{
+ "_about": "t1065 clips: prompts from t1048/cases-lr.json (keys 4 = hedgehog slow camera at wording s4, 1 = owl slow camera, a = alley, a face). first/last: frame 0 and frame 242 of our Mystic 8-forward dense 10 s clip of the same prompt and seed (source_yuv, raw yuv420p 1344x768; its /v1 export is /home/smarton/fasth3/private/fine-noise/lowres-upscale/clips/mystic-8f-1344x768-dense-<clip>.mp4), written as PNG by ffmpeg.",
+ "clips": [
+  {
+   "name": "c4-s42",
+   "case": "4",
+   "seed": 42,
+   "video_prompt": "A bright, high-quality 3D animated commercial shot set inside the bright, spacious retail garden center. The camera frames a steady, well-lit medium shot of a wooden display counter, with only the faintest, slowest sideways drift to the right. Sitting in the center of the counter is the boxy green retractable wall-mounted hose reel. Standing on the counter to the left of the hose reel is the cute 3D animated hedgehog with a round, plump body and soft brown spiky fur. Standing on the counter to the right is the 3D animated grey and white rabbit with tall ears, a small pink nose, and large expressive blue eyes. The hedgehog gestures warmly with its small paws, looking directly at the camera with a friendly, welcoming expression, and says cheerfully: \"Welcome to Greenfield! We have the best new garden tools!\". The rabbit then leans in slightly, raising a fluffy paw with an eager, wide-eyed expression, and interrupts to asks in a curious way: \"Hold on... Does this dirt make carrots grow instantly? Asking for a friend.\". The scene features vibrant, cinematic Pixar-style lighting that highlights the lush potted green plants on the metal shelving in the softly blurred background, while the characters display smooth, lifelike micro-movements and natural breathing.",
+   "first": "/home/smarton/fasth3/data/t1065/frames/c4-s42-first.png",
+   "last": "/home/smarton/fasth3/data/t1065/frames/c4-s42-last.png",
+   "source_yuv": "/home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-1344x768-dense-c4-s42.yuv"
+  },
+  {
+   "name": "c4-s43",
+   "case": "4",
+   "seed": 43,
+   "video_prompt": "A bright, high-quality 3D animated commercial shot set inside the bright, spacious retail garden center. The camera frames a steady, well-lit medium shot of a wooden display counter, with only the faintest, slowest sideways drift to the right. Sitting in the center of the counter is the boxy green retractable wall-mounted hose reel. Standing on the counter to the left of the hose reel is the cute 3D animated hedgehog with a round, plump body and soft brown spiky fur. Standing on the counter to the right is the 3D animated grey and white rabbit with tall ears, a small pink nose, and large expressive blue eyes. The hedgehog gestures warmly with its small paws, looking directly at the camera with a friendly, welcoming expression, and says cheerfully: \"Welcome to Greenfield! We have the best new garden tools!\". The rabbit then leans in slightly, raising a fluffy paw with an eager, wide-eyed expression, and interrupts to asks in a curious way: \"Hold on... Does this dirt make carrots grow instantly? Asking for a friend.\". The scene features vibrant, cinematic Pixar-style lighting that highlights the lush potted green plants on the metal shelving in the softly blurred background, while the characters display smooth, lifelike micro-movements and natural breathing.",
+   "first": "/home/smarton/fasth3/data/t1065/frames/c4-s43-first.png",
+   "last": "/home/smarton/fasth3/data/t1065/frames/c4-s43-last.png",
+   "source_yuv": "/home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-1344x768-dense-c4-s43.yuv"
+  },
+  {
+   "name": "c1-s42",
+   "case": "1",
+   "seed": 42,
+   "video_prompt": "A bright, high-quality 3D animated commercial shot set outside a modern \"FreshMart\" grocery store exterior during a sunny day. The camera holds a steady wide shot, with only the faintest, slowest sideways drift to the right. In the foreground, standing on the grey pavement, is a cheerful 3D animated owl mascot with grey and white feathers, large expressive eyes, and a small yellow beak. The owl is dressed in a green short-sleeved polo shirt, a dark green apron featuring the FreshMart logo, and a matching green visor cap. Parked directly behind and slightly to the right of the owl is a white 5-door FreshMart delivery hatchback car with the store's leaf-and-cart logo on the side doors and a small roof sign. The store's grey facade and prominent green awning form the background, with the sliding glass entrance doors visible behind the character. The owl warmly spreads its wings outward and upward in an inviting, energetic welcoming gesture, blinking its large eyes naturally. It looks directly into the camera lens with a joyful, enthusiastic expression and opens its beak, confidently delivering its lines: \"Welcome to FreshMart, where we're always ready to help you load up with everything you need. Fresh choices, better living!\" The lighting is crisp and commercial, casting soft natural shadows on the asphalt and highlighting the clean, vibrant green accents of the store.",
+   "first": "/home/smarton/fasth3/data/t1065/frames/c1-s42-first.png",
+   "last": "/home/smarton/fasth3/data/t1065/frames/c1-s42-last.png",
+   "source_yuv": "/home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-1344x768-dense-c1-s42.yuv"
+  },
+  {
+   "name": "ca-s6",
+   "case": "a",
+   "seed": 6,
+   "video_prompt": "A slow, steady camera push-in (dolly forward) along a narrow alley of an old Mediterranean village toward a blue wooden door at its end. Whitewashed walls, terracotta flower pots, green shutters, a hanging lantern and a parked scooter slide past on both sides as the camera moves forward at an even speed. An old woman in a black shawl sits still on a chair beside the door. Nothing else moves. Cicadas and a distant dog barking.",
+   "first": "/home/smarton/fasth3/data/t1065/frames/ca-s6-first.png",
+   "last": "/home/smarton/fasth3/data/t1065/frames/ca-s6-last.png",
+   "source_yuv": "/home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-1344x768-dense-ca-s6.yuv"
+  }
+ ]
+}
