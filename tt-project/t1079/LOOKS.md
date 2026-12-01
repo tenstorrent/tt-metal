@@ -1,4 +1,4 @@
-# t1079: the blind looks (briefs fixed 22:58 PST 11-30, before any sweep clip was opened)
+# t1079: the blind looks (briefs fixed 22:50 PST 11-30, before any sweep clip was opened)
 
 Each look is a fresh subagent that sees only sheets whose tiles carry random ids (rows.json maps them; the worker does
 not read a clip's numbers before its windows are marked and checked). `RS` = /home/smarton/fasth3/private/fine-noise/render-sweep.

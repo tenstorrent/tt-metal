@@ -39,7 +39,7 @@ Risks: the base H3 converted cache (sulphur's, read only, dated 10-21) may not l
   (<clip>.mp4 = x264 veryfast crf 17, <clip>.lossless.mp4 = qp 0); driver records:
   /home/smarton/fasth3/data/t1079/out/ad0eadcc6592-{turbo-sw,base-sw}/results.jsonl
 
-## State at 23:00 PST 11-30 (run 3902) and the exact next step
+## State at 22:50 PST 11-30 (run 3902) and the exact next step
 
 - Chain `chain1079` runs detached (pid 714471, started 22:42 PST): `chain1079.results` (one PST line a label), `chain1079.log`,
   `chain1079.done` (its exit code, written when it ends). First job: turbo-sw.1 = blx04 job 821, submitted 22:42:37 PST behind
