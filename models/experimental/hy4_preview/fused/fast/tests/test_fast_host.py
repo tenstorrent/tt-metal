@@ -78,13 +78,19 @@ class Daemon:
         s.sendall((json.dumps(msg) + "\n").encode())
         s.settimeout(timeout)
         buf = b""
-        while b"\n" not in buf:
-            data = s.recv(65536)
-            if not data:
-                break
-            buf += data
-        s.close()
-        return json.loads(buf.split(b"\n", 1)[0]) if buf else None
+        try:
+            while True:
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    reply = json.loads(line)
+                    if reply.get("event") != "started":  # (fastd's note that the request left the queue)
+                        return reply
+                data = s.recv(65536)
+                if not data:
+                    return None
+                buf += data
+        finally:
+            s.close()
 
     def run(self, **opts):
         prio = opts.pop("prio", 2)
@@ -260,6 +266,35 @@ def test_a_stream_keeps_its_window():
         assert windows == [1] * 10 and "o" not in results, (windows, results)
         other.join()
         assert results["o"]["status"] == "ok" and results["o"]["window"] == 2, results
+    finally:
+        assert d.stop() == 0
+
+
+def test_the_client_says_waiting_or_running():
+    """client.py's own time limit: a request that never left the queue ends as timeout_waiting, one that was in the
+    worker as timeout_running; both exit 75 (not the candidate's fault), never 1."""
+    d = Daemon(HY4_FAST_BUDGET="30")
+    env = dict(os.environ, HY4_FAST_RUN=d.env["HY4_FAST_RUN"])
+    client = [
+        sys.executable,
+        "-B",
+        os.path.join(HERE, "..", "client.py"),
+        "--cell",
+        "fake",
+        "--root",
+        "/",
+        "--timeout",
+        "1.5",
+    ]
+    try:
+        slow = d.later({}, "slow", sleep=4.0)  # (in the worker for 4 s)
+        time.sleep(0.5)
+        waiting = subprocess.run(client, env=env, capture_output=True, text=True)  # (queued behind it)
+        assert waiting.returncode == 75 and "timeout_waiting" in waiting.stdout, (waiting.returncode, waiting.stdout)
+        slow.join()
+        running = subprocess.run(client + ["--opt", "sleep=4"], env=env, capture_output=True, text=True)
+        assert running.returncode == 75 and "timeout_running" in running.stdout, (running.returncode, running.stdout)
+        time.sleep(3.0)
     finally:
         assert d.stop() == 0
 

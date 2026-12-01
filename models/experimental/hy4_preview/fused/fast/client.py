@@ -19,7 +19,9 @@ Output, one line each (the lines a kernel-agent spec's regexes take):
     HY4_FAST PASS cell=<c> mode=<m> comparisons=<n> equal in every bit ...      exit 0
     HY4_FAST FAIL cell=<c> mode=<m> ...                                            exit 1
     HY4_FAST HANG: device hang or timeout ... unrecoverable                        exit 3
-    HY4_FAST UNAVAILABLE <life | board_down | stopping | busy | no fastd>          exit 75
+    HY4_FAST UNAVAILABLE <life | board_down | stopping | busy | no fastd |
+                          timeout_waiting (no window within --timeout: the request never ran on the device) |
+                          timeout_running (in the worker, no answer yet when --timeout ended: no verdict)>   exit 75
 ``--json FILE`` also writes the whole reply.
 
 The priority is 1 inside a kernel-agent job (TT_KAGENT_JOB is set), else 2; ``--prio`` overrides it. The client
@@ -58,7 +60,9 @@ UNAVAILABLE = 75
 
 
 def ask(msg: dict, timeout: float):
-    """The reply, or None when no fastd answers on the socket."""
+    """The reply, or None when no fastd answers on the socket. fastd says when it hands the request to the worker
+    (``{"event": "started"}``): a request that gets no reply in ``timeout`` s comes back as ``timeout_waiting`` (it
+    never ran on the device) or ``timeout_running`` (it was in the worker)."""
     s = socket.socket(socket.AF_UNIX)
     try:
         s.connect(SOCK)
@@ -66,21 +70,27 @@ def ask(msg: dict, timeout: float):
         s.close()
         return None
     s.sendall((json.dumps(msg) + "\n").encode())
-    s.settimeout(timeout)
-    buf = b""
+    deadline, buf, started = time.time() + timeout, b"", False
     try:
-        while b"\n" not in buf:
+        while True:
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                reply = json.loads(line)
+                if reply.get("event") == "started":
+                    started = True
+                    continue
+                return reply
+            s.settimeout(max(0.05, deadline - time.time()))
+            if time.time() >= deadline:
+                raise socket.timeout()
             data = s.recv(1 << 20)
             if not data:
-                break
+                return dict(status="error", error=dict(message="fastd closed the connection without an answer"))
             buf += data
     except socket.timeout:
-        return dict(status="timeout", message=f"no answer in {timeout:.0f} s (the request is dropped from the queue)")
+        return dict(status="timeout_running" if started else "timeout_waiting", waited_s=timeout)
     finally:
         s.close()
-    if b"\n" not in buf:
-        return dict(status="error", error=dict(message="fastd closed the connection without an answer"))
-    return json.loads(buf.split(b"\n", 1)[0])
 
 
 PYTHON_OF_A_TREE = (
@@ -171,6 +181,19 @@ def main() -> int:
     status = reply.get("status")
     if status in ("life", "board_down", "stopping", "busy"):
         print(f"HY4_FAST UNAVAILABLE {status}: {reply.get('message', '')}")
+        return UNAVAILABLE
+    if status == "timeout_waiting":
+        # (NOT the candidate's: it never ran. The kernel agent read the old exit 1 as the candidate's fault.)
+        print(
+            f"HY4_FAST UNAVAILABLE timeout_waiting: no window in {reply['waited_s']:.0f} s (the board was not ours in "
+            f"time): the request NEVER RAN on the device and is dropped from the queue; try again"
+        )
+        return UNAVAILABLE
+    if status == "timeout_running":
+        print(
+            f"HY4_FAST UNAVAILABLE timeout_running: the request was in the worker and had not answered after "
+            f"{reply['waited_s']:.0f} s of this client's wait: no verdict (a device timeout would be answered as HANG)"
+        )
         return UNAVAILABLE
     if not args.quiet:
         for line in reply.get("lines", []):

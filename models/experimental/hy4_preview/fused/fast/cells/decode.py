@@ -344,7 +344,9 @@ class Decode:
         timed = mode in ("perf", "both")
         head = self._head_snapshot()
         form = sorted(
-            (k, v) for k, v in os.environ.items() if k.startswith("HY4_") and k not in ("HY4_KTREE", "HY4_FAST_TREE")
+            (k, v)
+            for k, v in os.environ.items()
+            if k.startswith("HY4_") and not k.startswith("HY4_FAST_") and k != "HY4_KTREE"
         )
         spec = dict(
             layouts=opts["layouts"],

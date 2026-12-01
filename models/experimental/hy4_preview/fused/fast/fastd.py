@@ -705,6 +705,10 @@ class Fastd:
                 budget = max(BUDGET, float(req["msg"].get("budget_s", 0) or 0))
                 self.inflight = dict(req=req, sent=time.monotonic(), budget=budget)
                 self.send_worker(msg)
+                try:  # (the client learns that its request left the queue: a later time-out of its own is "running")
+                    req["client"].sock.sendall((json.dumps({"event": "started", "id": req["id"]}) + "\n").encode())
+                except OSError:
+                    pass
                 break
         # a new window
         if self.worker is None and self.queue and not self.stopping:
