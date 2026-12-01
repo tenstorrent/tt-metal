@@ -335,8 +335,17 @@ def validate(input_tensor, num_groups, *, gamma=None, beta=None, eps=1e-5, in_pl
     for exc in EXCLUSIONS:
         if all(axes.get(k) == v for k, v in exc.items()):
             raise ExcludedCell(f"groupnorm_sc_N_1_HW_C_b: unsupported combination (refinement candidate): {exc}")
-    # The plan's feasibility gate (NotImplementedError when no column-slice count fits) runs in the C++ op.
-    return axes
+    # (4) Shape-class gate: the C++ planner the op runs raises NotImplementedError when no column-slice count is
+    # feasible or the plan does not fit L1. Returns the plan's scalars.
+    return ttnn._ttnn.operations.groupnorm_sc_N_1_HW_C_b.plan(
+        input_tensor,
+        num_groups,
+        gamma=gamma,
+        beta=beta,
+        eps=eps,
+        in_place=bool(in_place),
+        memory_config=memory_config,
+    )
 
 
 # ---------------------------------------------------------------------------
