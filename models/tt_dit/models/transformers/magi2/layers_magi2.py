@@ -34,6 +34,28 @@ KCAT = os.environ.get("MAGI2_KCAT", "1") != "0"  # multi-modality linears as one
 # operands truncated in the multiplies) is not lossless (test_preview_mlp RMSE 3.6e-3 -> 5.1e-3); off = `exact`.
 FUSED_NORM = os.environ.get("MAGI2_FUSED_NORM", "0") == "1"
 _ADD_ACT_OK = True
+# Diagnostic max-precision configuration (MAGI2_MAX_PRECISION=1; off by default, slow): parts in MAGI2_MP_PARTS
+# (default all): "attn" attention as explicit fp32 softmax (HiFi4 fp32 matmuls) instead of the HiFi2 / bf16-accumulate
+# ring SDPA; "ccl" row-parallel linears out in fp32 and the TP all-reduce summed in fp32 (bf16 collectives off);
+# "moe" routed experts dense in fp32 (fp32 routing weights, fp32 expert outputs, fp32 combine and SP reduction).
+MAX_PRECISION = os.environ.get("MAGI2_MAX_PRECISION", "0") == "1"
+MP_PARTS = frozenset(os.environ.get("MAGI2_MP_PARTS", "attn,ccl,moe").split(",")) if MAX_PRECISION else frozenset()
+
+
+def gather_sum(ccl_manager, x: ttnn.Tensor, mesh_axis: int) -> ttnn.Tensor:
+    """Sum of fp32 `x` [1, B, R, C] over `mesh_axis` on every device: fp32 all-gather on the last dim, then fp32
+    adds of the slices (no bf16 collective)."""
+    x = to_f32(x)
+    k = ccl_manager.mesh_device.shape[mesh_axis]
+    if k == 1:
+        return x
+    g = ccl_manager.all_gather(x, dim=3, mesh_axis=mesh_axis, use_hyperparams=False)
+    c, shape = x.shape[-1], list(x.shape)
+    out = None
+    for i in range(k):
+        part = ttnn.slice(g, [0, 0, 0, i * c], [shape[0], shape[1], shape[2], (i + 1) * c])
+        out = part if out is None else ttnn.add(out, part)
+    return out
 
 
 def hifi4(device) -> ttnn.DeviceComputeKernelConfig:
@@ -78,6 +100,8 @@ class MeshLayout:
         """Sum of `x` [1, 1, R, C] over the tensor-parallel axis, on every device (bf16 collectives)."""
         if self.tp == 1:
             return x
+        if "ccl" in MP_PARTS:  # max precision: fp32 sum (returns fp32)
+            return gather_sum(self.ccl_manager, x, self.tp_axis)
         x = ttnn.typecast(x, ttnn.bfloat16) if x.dtype != ttnn.bfloat16 else x
         x = self.ccl_manager.reduce_scatter(x, dim=3, mesh_axis=self.tp_axis)
         return self.ccl_manager.all_gather(x, dim=3, mesh_axis=self.tp_axis, use_hyperparams=False)
@@ -347,6 +371,8 @@ class MagiLinear(Module):
         `weight`: a derived copy of the weight to use instead (the K-concatenated layout when `uses_kcat`).
         uses_kcat: y = [m_0 x | m_1 x | m_2 x] @ [W_0; W_1; W_2] with the bf16 row masks m: each row's sum holds
         only its modality's products (the rest are exact zeros), rounded once to `dtype` as before."""
+        if self.mode == "row" and "ccl" in MP_PARTS:  # max precision: partial sums stay fp32 for the all-reduce
+            dtype = ttnn.float32
         if self.uses_kcat(masks):
             xc = ttnn.concat([ttnn.multiply(x, mb) for mb in masks.bf16], dim=-1)
             y = ttnn.linear(xc, self._kcat_weight() if weight is None else weight,
@@ -393,6 +419,19 @@ def swiglu7_bf16(gate: ttnn.Tensor, up: ttnn.Tensor, alpha: float = 1.702, limit
     swish = ttnn.multiply(gate, gate, input_tensor_a_activations=[g_max],
                           input_tensor_b_activations=[g_max, act(op.MUL_UNARY_SFPU, alpha), act(op.SIGMOID)])  # fmt: skip
     return ttnn.multiply(swish, up, dtype=ttnn.bfloat16, input_tensor_b_activations=[
+        act(op.MAXIMUM, -limit), act(op.MINIMUM, limit), act(op.ADD_UNARY_SFPU, 1.0)])  # fmt: skip
+
+
+def swiglu7_f32(gate: ttnn.Tensor, up: ttnn.Tensor, scale: ttnn.Tensor | None = None, alpha: float = 1.702,
+                limit: float = 7.0) -> ttnn.Tensor:  # fmt: skip
+    """swiglu7(gate, up) [* scale] kept in fp32 (the fused input activations of `swiglu7_scaled`); gate / up fp32."""
+    op, act = ttnn.UnaryOpType, ttnn.UnaryWithParam
+    g_max = act(op.MINIMUM, limit)
+    swish = ttnn.multiply(gate, gate, input_tensor_a_activations=[g_max],
+                          input_tensor_b_activations=[g_max, act(op.MUL_UNARY_SFPU, alpha), act(op.SIGMOID)])  # fmt: skip
+    if scale is not None:
+        swish = ttnn.multiply(swish, scale)
+    return ttnn.multiply(swish, up, dtype=ttnn.float32, input_tensor_b_activations=[
         act(op.MAXIMUM, -limit), act(op.MINIMUM, limit), act(op.ADD_UNARY_SFPU, 1.0)])  # fmt: skip
 
 

@@ -233,6 +233,10 @@ class Magi2Pipeline:
             t0 = time.time()
             self.transformer.save_cache(cache_dir)
             logger.info(f"preview DiT cache written to {cache_dir} in {time.time() - t0:.0f} s")
+        from ...models.transformers.magi2.layers_magi2 import MP_PARTS
+
+        if MP_PARTS:  # MAGI2_MAX_PRECISION=1 (diagnostic): parts switched at import (layers_magi2.MP_PARTS)
+            logger.info(f"preview DiT MAX PRECISION configuration: parts {sorted(MP_PARTS)}")
         if os.environ.get("MAGI2_LOW_PRECISION", "0") == "1":  # the lossy configuration (lossless is the default)
             fidelity = getattr(ttnn.MathFidelity, os.environ.get("MAGI2_LP_FIDELITY", "HiFi2"))
             self.transformer.set_low_precision(fidelity=fidelity, bf8_weights=os.environ.get("MAGI2_LP_BF8", "1") == "1",

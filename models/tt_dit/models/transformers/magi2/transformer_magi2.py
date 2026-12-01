@@ -30,6 +30,7 @@ import ttnn
 from ....layers.module import Module, ModuleList, Parameter
 from ....utils import tensor
 from .layers_magi2 import (
+    MP_PARTS,
     MagiLinear,
     MeshLayout,
     ModalityMasks,
@@ -47,7 +48,9 @@ from .layers_magi2 import (
     sdpa_setup,
     select_rows,
     split_heads,
+    gather_sum,
     swiglu7,
+    swiglu7_f32,
     swiglu7_halves,
     swiglu7_scaled,
     to_bf16,
@@ -125,6 +128,9 @@ class PreviewAttention(Module):
         sinks = state.pop("sinks", None)
         if sinks is not None:
             self.sink = sink_tensor(sinks.float().view(-1), self.scale, self.layout.mesh_device, self.layout.tp_axis)
+            if "attn" in MP_PARTS:  # raw sink logits [1, H, 1, 1] fp32, heads over TP (explicit fp32 attention)
+                self.sink_f32 = tensor.from_torch(sinks.float().view(1, -1, 1, 1), device=self.layout.mesh_device,
+                                                  dtype=ttnn.float32, mesh_axes=[None, self.layout.tp_axis, None, None])  # fmt: skip
 
     def _qkv_weight(self, kcat: bool) -> ttnn.Tensor:
         """linear_qkv's weight with each q and k head's columns in `head_perm` order (v unchanged), made on device
@@ -190,12 +196,40 @@ class PreviewAttention(Module):
         outs = []
         for a, b, n_tokens in segments:
             part = (lambda t: t) if (a, b) == (0, r) else (lambda t: ttnn.slice(t, [0, 0, a, 0], [1, hl, b, HEAD_DIM]))
+            if "attn" in MP_PARTS:
+                outs.append(self._attend_fp32(part(q), part(k), part(v), n_tokens))
+                continue
             outs.append(ring_attention_with_sink(
                 part(q), part(k), part(v), self.sink, ccl_manager=self.layout.ccl_manager,
                 sp_axis=self.layout.sp_axis, logical_n=n_tokens, scale=self.scale, program_config=self.program_config,
                 compute_kernel_config=self.sdpa_compute, ccl_core_grid_offset=self.ccl_offset,
             ))  # fmt: skip
         return outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
+
+    def _attend_fp32(self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, n_tokens: int) -> ttnn.Tensor:
+        """Max-precision attention of one sequence (q / k / v [1, H, R, D] bf16, this device's rows; keys past
+        n_tokens are padding): K / V all-gathered over SP, softmax(scale q k^T, sink) v in fp32 with HiFi4 fp32
+        matmuls; the sink is one extra logit per head (as the reference's correct_out_lse_with_sink)."""
+        lay = self.layout
+        k_all = lay.ccl_manager.all_gather(k, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=False)
+        v_all = to_f32(lay.ccl_manager.all_gather(v, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=False))
+        n_pad = k_all.shape[2]
+        key = (n_pad, n_tokens)
+        cache = self.__dict__.setdefault("_key_bias", {})
+        if key not in cache:
+            bias = torch.zeros(1, 1, 1, n_pad)
+            bias[..., n_tokens:] = -1.0e30
+            cache[key] = lay.replicated(bias)
+        s = ttnn.matmul(q, k_all, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=self.compute)
+        s = ttnn.add(ttnn.multiply(s, self.scale), cache[key])  # [1, H, R, n_pad] fp32
+        m = ttnn.maximum(ttnn.max(s, dim=-1, keepdim=True), self.sink_f32)  # [1, H, R, 1]
+        e = ttnn.exp(ttnn.subtract(s, m))
+        ttnn.deallocate(s)
+        sink_e = ttnn.exp(ttnn.multiply(ttnn.subtract(m, self.sink_f32), -1.0))  # exp(sink - m)
+        denom = ttnn.add(ttnn.sum(e, dim=-1, keepdim=True), sink_e)
+        o = ttnn.matmul(e, v_all, dtype=ttnn.float32, compute_kernel_config=self.compute)
+        ttnn.deallocate(e)
+        return ttnn.divide(o, denom, dtype=ttnn.bfloat16)
 
     def _forward_fused(self, x: ttnn.Tensor, rope: PartialRope, masks, logical_n, fused_qk: bool) -> ttnn.Tensor:
         """`forward` in fewer ops: the norms as `MultiModalityRMSNorm.fused` (exact composite by default), q / k / v
@@ -946,6 +980,8 @@ class CoreMultiHeadMoE(Module):
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
         """x [1, 1, R, local_heads * d] bf16 (this device's head group) -> same shape bf16."""
+        if "moe" in MP_PARTS:
+            return self._forward_dense_fp32(x)
         lay, hl, d, sec = self.layout, self.local_heads, self.d, self.sections
         if sec:
             sec.start()
@@ -1079,6 +1115,48 @@ class CoreMultiHeadMoE(Module):
                 sec.mark("hot_experts")
         return merge_heads(out)
 
+    def _forward_dense_fp32(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """Max-precision MoE (diagnostic, slow): every local expert on every row of the ring, weighted by its fp32
+        routing weight (zero off the top-k), expert outputs and their sum fp32, the sum over SP in fp32 (all-gather +
+        adds, then each device's rows). x [1, 1, R, hl * d] bf16 -> [1, 1, R, hl * d] fp32."""
+        lay, hl, d, ec, inter = self.layout, self.local_heads, self.d, self.local_experts, self.inter
+        x_heads = split_heads(x, hl, d)  # [1, hl, R, d]
+        weights = self.route(x_heads)  # [1, hl, R, E] fp32
+        x_all = lay.ccl_manager.all_gather(x_heads, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=False)
+        w_all = lay.ccl_manager.all_gather(weights, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=False)
+        wl = ttnn.mesh_partition(w_all, 3, cluster_axis=lay.sp_axis)  # [1, hl, n, ec]: this device's experts
+        n = x_all.shape[2]
+        self.stats.append((n, 0, hl * ec * n, 0))
+        tables = [ttnn.reshape(w.data, [hl * ec * d, inter]) for w in (self.w_gate, self.w_up, self.w_down_t)]
+        outs = []
+        for hh in range(hl):
+            idx = self._const(("dense_rows", hh), lambda hh=hh: ttnn.reshape(ttnn.to_layout(ttnn.typecast(
+                lay.replicated(torch.arange(hh * ec * d, (hh + 1) * ec * d, dtype=torch.float32).view(1, 1, 1, -1)),
+                ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT), [1, ec * d]))  # fmt: skip
+            w_g, w_u, w_dt = [ttnn.reshape(ttnn.embedding(idx, t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16),
+                                           [1, ec, d, inter]) for t in tables]  # fmt: skip
+            x_h = ttnn.slice(x_all, [0, hh, 0, 0], [1, hh + 1, n, d])  # [1, 1, n, d] bf16
+            acc = None
+            for e in range(ec):
+                pick = lambda t: ttnn.slice(t, [0, e, 0, 0], [1, e + 1, d, inter])  # noqa: E731
+                ws = ttnn.slice(wl, [0, hh, 0, e], [1, hh + 1, n, e + 1])  # [1, 1, n, 1] fp32
+                g = ttnn.matmul(x_h, pick(w_g), dtype=ttnn.float32, compute_kernel_config=self.compute)
+                u = ttnn.matmul(x_h, pick(w_u), dtype=ttnn.float32, compute_kernel_config=self.compute)
+                hidden = swiglu7_f32(g, u, ws)
+                ttnn.deallocate(g)
+                ttnn.deallocate(u)
+                w_d = ttnn.transpose(pick(w_dt), -2, -1)  # [1, 1, I, d]
+                y = ttnn.matmul(hidden, w_d, dtype=ttnn.float32, compute_kernel_config=self.compute)
+                ttnn.deallocate(hidden)
+                acc = y if acc is None else ttnn.add(acc, y)
+            for t in (w_g, w_u, w_dt):
+                ttnn.deallocate(t)
+            outs.append(acc)
+        combined = ttnn.concat(outs, dim=1) if hl > 1 else outs[0]  # [1, hl, n, d] fp32, this device's experts
+        total = gather_sum(lay.ccl_manager, combined, lay.sp_axis)  # all experts
+        out = ttnn.mesh_partition(total, 2, cluster_axis=lay.sp_axis)  # [1, hl, R, d]: this device's rows
+        return merge_heads(out)
+
 
 class MultiHeadMoELayer(Module):
     """`MultiHeadMoELayer`: pre-norm (3 modalities), split linear -> multi-head MoE -> merge linear, plus a shared
@@ -1116,14 +1194,17 @@ class MultiHeadMoELayer(Module):
         if sec:
             sec.mark("norm_split_linear")
         moe_out = self.moe_mlp(split)
-        merged = to_bf16(self.layout.all_reduce(self.merge_linear(moe_out)))
+        rnd = to_f32 if "ccl" in MP_PARTS else to_bf16  # max precision: the three branches summed in fp32
+        merged = rnd(self.layout.all_reduce(self.merge_linear(moe_out)))
         if sec:
             sec.mark("merge_linear")
         x1 = self._swiglu(self.shared_expert_fc1(norm))
         x2 = self._swiglu(self.modality_specific_shared_expert_fc1(norm, masks))
-        y1 = to_bf16(self.layout.all_reduce(self.shared_expert_fc2(x1)))
-        y2 = to_bf16(self.layout.all_reduce(self.modality_specific_shared_expert_fc2(x2, masks)))
+        y1 = rnd(self.layout.all_reduce(self.shared_expert_fc2(x1)))
+        y2 = rnd(self.layout.all_reduce(self.modality_specific_shared_expert_fc2(x2, masks)))
         out = ttnn.add(merged, ttnn.add(y1, y2))
+        if "ccl" in MP_PARTS:
+            out = to_bf16(out)
         if sec:
             sec.mark("shared_experts")
         return out
