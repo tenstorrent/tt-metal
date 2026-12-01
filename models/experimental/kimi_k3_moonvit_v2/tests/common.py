@@ -27,7 +27,13 @@ from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import (
 )
 from models.experimental.kimi_k3_moonvit_v2.reference.kimi_k3_vision import KimiK3VisionModel, load_vision_config
 from models.experimental.kimi_k3_moonvit_v2.tt import host_prep
-from models.experimental.kimi_k3_moonvit_v2.tt.ccl import RING_FABRIC_CONFIG, RING_NUM_LINKS, ParallelFactor, TT_CCL
+from models.experimental.kimi_k3_moonvit_v2.tt.ccl import (
+    RING_FABRIC_CONFIG,
+    RING_NUM_LINKS,
+    ParallelFactor,
+    TT_CCL,
+    ring_fabric_router_config,
+)
 from models.experimental.kimi_k3_moonvit_v2.tt.device_input import sp_mesh_mapper
 from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
     RING_SIZE,
@@ -174,7 +180,7 @@ def assert_quality_parts(
 # links along the 4-long axis) it is the first row: `mesh_device` in conftest.py opens all 8 chips and
 # hands the test that row. On a Galaxy (8x4) it opens all 32 and does the same.
 LOUDBOX_SHAPE = (2, RING_SIZE)
-RING_FABRIC = {"fabric_config": RING_FABRIC_CONFIG}
+RING_FABRIC = {"fabric_config": RING_FABRIC_CONFIG, "fabric_router_config": ring_fabric_router_config()}
 
 
 def mesh_params(shape: tuple[int, int], sp_axis: int | None, num_links: int, device_params: dict, id: str):

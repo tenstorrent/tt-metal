@@ -22,3 +22,33 @@ dashboards:
         when:
           changed: [llk-wormhole, llk-blackhole, llk-common, llk-sfpi, llk-tests, llk-ci, llk-perf, llk-hardware-free,
                     llk-quasar]
+      - job: model-charts-sync
+        when:
+          changed: [model-charts]
+      - job: verify-time-budgets
+      - job: build-docs
+        when:
+          changed: [any-code, docs, image]
+      - job: include-cleaner
+        when:
+          changed: [tt-metalium-api-headers, image]
+      - job: runtime-examples-n150-asan
+        when:
+          changed: [cmake, tt-metalium, image]
+      - job: ttnn-examples-n150-asan
+        when:
+          changed: [cmake, tt-metalium, tt-nn, image]
+      # llk-quasar-tests: the sim_quasar_xl groups on ttsim.
+      - job: llk-quasar-g1
+        when:
+          changed: [llk-quasar, llk-common, llk-sfpi, llk-ci, ttsim-ci]
+      - job: llk-quasar-g2
+        when:
+          changed: [llk-quasar, llk-common, llk-sfpi, llk-ci, ttsim-ci]
+      # runtime-smoke-tests and ttnn-smoke-tests (n150 legs).
+      - job: smoke-n150-asan
+        when:
+          changed: [cmake, tt-metalium, tt-metalium-tests, tt-nn-tests, image]
+      - job: ttnn-smoke-n150-asan
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]

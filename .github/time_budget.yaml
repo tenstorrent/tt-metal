@@ -210,7 +210,7 @@ scaleout:
     cpu_medium: 10
     wh_n300_civ2: 10
   unit:
-    cpu_medium: 276
+    cpu_medium: 331
     wh_llmbox: 60
     wh_galaxy: 75
     wh_n300_civ2: 15
@@ -240,7 +240,7 @@ scaleout:
     wh_galaxy: 100
     bh_galaxy: 175
     bh_sc1: 20
-    bh_sc4: 185
+    bh_sc4: 200
     bh_sc16: 150
     bh_loudbox: 80
     bh_p300: 80
@@ -453,7 +453,9 @@ models:
     # depth 45, K3 / K3.1 KV table rows 2 (94 min, 16 of it from existing headroom).
     # +6: the Kimi-K3 KDA section bound 18 -> 24 min (18.1 min measured with an empty kernel cache).
     # +2: Kimi-K3 MoonViT-V2 module job adds full-model small-image accuracy and traced perf (10 -> 12).
-    bh_sc1: 2321
+    # +20 (PR #67237): the Kimi-K3 / K3.1 long-context accuracy 1M job (nightly and on dispatch with
+    # k3_accuracy_suite).
+    bh_sc1: 2341
     bh_sc1_high_power: 650
     bh_sc4: 60
     wh_n150: 500

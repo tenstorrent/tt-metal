@@ -345,6 +345,9 @@ def test_height_sharded_memory(device, interpolation_mode):
 @pytest.mark.parametrize("angle", [0.0, 45.0])
 def test_uneven_height_sharded_memory(device, interpolation_mode, input_shape, num_cores, shard_height, angle):
     """The last shard is only partly backed by real sticks; padding sticks must not be read or written."""
+    grid = device.compute_with_storage_grid_size()
+    if grid.x < num_cores:
+        pytest.skip(f"Needs {num_cores} cores in a row; device grid is {grid.x}x{grid.y}")
     torch.manual_seed(0)
 
     shard_spec = ttnn.ShardSpec(

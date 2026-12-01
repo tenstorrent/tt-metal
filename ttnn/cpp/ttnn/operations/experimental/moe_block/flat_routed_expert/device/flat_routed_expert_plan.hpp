@@ -11,6 +11,8 @@
 #include <utility>
 #include <vector>
 
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 
@@ -23,10 +25,26 @@ class MeshDevice;
 namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
 
 // Layout constants shared by the planner and the program factory.
-inline constexpr uint32_t kKBlk = 8;        // K tiles per gate/up weight / x block
-inline constexpr uint32_t kBf8Tile = 1088;  // bfp8 tile bytes
-inline constexpr uint32_t kRmChunks = 4;    // x relay: row-major chunks (32 rows x SBT tiles) buffered
-inline constexpr uint32_t kSbSlots = 3;     // x relay: tilized super-blocks buffered
+inline constexpr uint32_t kKBlk = 8;      // K tiles per gate/up weight / x block
+inline constexpr uint32_t kRmChunks = 4;  // x relay: row-major chunks (32 rows x SBT tiles) buffered
+inline constexpr uint32_t kSbSlots = 3;   // x relay: tilized super-blocks buffered
+// the tiles' bytes in the formats the op moves (x / h / weights / y)
+inline constexpr uint32_t kBf16TileBytes = tt::tile_size(tt::DataFormat::Float16_b);
+inline constexpr uint32_t kBfp8TileBytes = tt::tile_size(tt::DataFormat::Bfp8_b);
+inline constexpr uint32_t kBfp4TileBytes = tt::tile_size(tt::DataFormat::Bfp4_b);
+// a bf16 element (x is read row major in bf16)
+inline constexpr uint32_t kBf16Bytes = tt::datum_size(tt::DataFormat::Float16_b);
+// The per-core arena's allocation unit (offsets aligned to it, the arena sized in it: arena_tiles): the plan's own
+// granularity, not a tile size.
+inline constexpr uint32_t kArenaUnitBytes = 2048;
+// The down cores' arena keeps one arena unit past the output region (the plan's down bytes; the program factory's
+// row-major out CB stops short of it).
+inline constexpr uint32_t kDownOutMarginBytes = kArenaUnitBytes;
+// A down core's bank pattern: an entry of 4 bits a DRAM bank, a 32-bit word of them (at most 8 banks).
+inline constexpr uint32_t kBankPatternEntryBits = 4;
+// fp32 DST tiles in a half-sync DST (the gate/up compute accumulates in fp32): a gate/up sub-block, or a row pass,
+// computes at most this many tiles at once
+inline constexpr uint32_t kDstFp32HalfSyncTiles = 4;
 
 // The spatial pipeline's layout: role cores, the work split and the per-core L1 arena. A pure function of the
 // device grid and the config (the program factory, the host wrapper's scratch tensors and the weight layout all use
@@ -41,8 +59,8 @@ struct FlatRoutedExpertPlan {
     uint32_t max_tokens_per_expert = 0;                 // m: the capacity
     uint32_t hidden_tiles = 0, intermediate_tiles = 0;  // H / 32, I / 32
     uint32_t weight_tile_bytes = 0;                     // a weight tile (bfp8 1088, bfp4 576)
-    uint32_t x_tile_bytes = kBf8Tile;                   // an x tile after the tilize (bf16 2048 with layout.x_bf16)
-    uint32_t h_tile_bytes = kBf8Tile;                   // an h tile after gate/up (bf16 2048 with layout.h_bf16)
+    uint32_t x_tile_bytes = kBfp8TileBytes;             // an x tile after the tilize (bf16 with layout.x_bf16)
+    uint32_t h_tile_bytes = kBfp8TileBytes;             // an h tile after gate/up (bf16 with layout.h_bf16)
     uint32_t dram_banks = 0;
 
     // ---- the gate/up split and its sub-blocks
@@ -52,7 +70,7 @@ struct FlatRoutedExpertPlan {
     // whole gate / up tile pairs a gate/up core (0 with 16-column units: units_per_core)
     uint32_t gate_up_pairs_per_core = 1;
     uint32_t row_tiles_per_sub_block = 1;  // row tiles (32 rows) a gate/up sub-block
-    uint32_t x_ring_blocks = 24;           // the gate/up cores' x ring (K-blocks)
+    uint32_t x_ring_blocks = 24;           // the gate/up cores' x ring: K-blocks of row_tiles_per_sub_block row tiles
     uint32_t gate_up_dst_tiles = 8;        // DST tiles a gate/up sub-block may use
     bool gate_up_row_passes = false;     // gate/up runs a sub-block's K-blocks once a row tile (the x ring holds them)
     uint32_t sub_blocks_per_expert = 1;  // the capacity's sub-blocks (m rounded up to whole sub-blocks)
@@ -103,7 +121,7 @@ struct FlatRoutedExpertPlan {
     float down_weight_ring_experts = 2.0f;  // the down weight ring: experts it holds (2 pinned, else 1.5)
     std::vector<uint32_t> down_columns_per_core, down_first_columns;  // per down core: its output columns, first one
 
-    // ---- the arena (per core, 2 KB aligned offsets)
+    // ---- the arena (per core, offsets aligned to kArenaUnitBytes)
     // the gate/up cores: weight ring at 0, x ring, h_local (CB 3), the pack CB (16); the down cores: weight ring at 0,
     // h buffers, output; the helper relays: row-major chunks at 0, super-blocks, landing rings; every arena core: the
     // schedule page (CB 6) and the dynamic counts (CB 7) at one offset past every role's own bytes (one address on all
@@ -111,15 +129,25 @@ struct FlatRoutedExpertPlan {
     uint32_t x_ring_offset = 0, h_local_offset = 0, pack_cb_offset = 0;
     uint32_t down_h_offset = 0, down_output_offset = 0;
     uint32_t super_block_offset = 0, relay_landing_offset = 0;
-    uint32_t arena_tiles = 0;
+    uint32_t arena_tiles = 0;  // the arena's bytes a core in kArenaUnitBytes units
     uint32_t schedule_page_offset = 0, dynamic_counts_offset = 0;
     // arena bytes each role uses (the arena is max of them: the rest of a role core's arena is free)
     uint32_t gate_up_arena_bytes = 0, down_arena_bytes = 0, relay_arena_bytes = 0;
     // a weight slot's gate/up region (bytes per core region)
     uint32_t gate_up_weight_region_bytes = 0;
-    // the down cores' weight blocks rotate over the banks: block k of down core d in bank (d + k) % dram_banks, at
-    // d * down_weight_region_bytes + (k / dram_banks) blocks, like unified_routed_expert_ffn's one-tile-row ND shards
+    // The down weights' layout (down_weight_reader.cpp reads by it, flat_weight_regions packs by it):
+    // - bank pattern: down_bank_pattern[d] holds dram_banks entries of 4 bits; entry j is the bank holding the core's
+    //   blocks k with k % dram_banks == j. The planner names the banks nearest the core (most cores one bank in every
+    //   entry, the rest a few nearby banks).
+    // - regions: a region is the size of one entry's blocks of the widest core (down_weight_region_bytes). In each bank
+    //   it uses, a core stores its blocks of that bank consecutively, in order of k, from region
+    //   down_weight_region_base[d] on; down_weight_regions_per_bank is the regions a bank (the down weight tensor's
+    //   height).
+    // So block k sits in bank b = pattern[k % dram_banks], at region_base x region_bytes + ((k / dram_banks) x
+    // (entries naming b) + (entries naming b before k % dram_banks)) blocks.
     uint32_t down_weight_region_bytes = 0;
+    std::vector<uint32_t> down_bank_pattern, down_weight_region_base;
+    uint32_t down_weight_regions_per_bank = 0;
 
     // ---- role cores (logical)
     // each DRAM bank's anchor: its optimal worker core (gate/up cores are placed by their NOC0 hops from it)
@@ -152,6 +180,18 @@ struct FlatRoutedExpertPlan {
     // a down core's K-block (tiles) at its output columns
     static uint32_t down_k_block_tiles(uint32_t columns, uint32_t intermediate_tiles);
 };
+
+// The expert schedule's sizes, from one place for the plan (CBs 6 / 7 in its arena) and the program factory (the
+// kernels' named args schedule_page_bytes / schedule_scratch_bytes / max_experts):
+// - the local expert capacity the schedule's arrays are sized for (expert_schedule.hpp): 16, 32 or 64;
+uint32_t flat_schedule_max_experts(uint32_t experts_per_chip);
+// - the schedule page (CB 6, schedule_meta.hpp: 2 + 6 x capacity words): 32 B an expert of capacity (512 / 1024 /
+//   2048 B);
+uint32_t flat_schedule_page_bytes(uint32_t experts_per_chip);
+// - one schedule scratch buffer (CB 7 holds four, two a data-movement RISC: expert_schedule.hpp schedule_scratch): the
+//   counts row (4 B a global expert) then the ids (4 B a local expert), each rounded up to 64 B, in the first power of
+//   two from 512 B that holds both.
+uint32_t flat_schedule_scratch_bytes(uint32_t global_experts, uint32_t experts_per_chip);
 
 // Builds the plan for the mesh device's chips (all of them laid out as its first local chip, as the program is).
 FlatRoutedExpertPlan make_flat_routed_expert_plan(
