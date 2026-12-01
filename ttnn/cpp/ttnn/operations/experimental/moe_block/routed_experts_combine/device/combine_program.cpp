@@ -1132,7 +1132,7 @@ CombineHandles add_combine_program(
     lit(ISLOT);
     at(CombineBuf::Table, 0);
     at(CombineBuf::Arena, words_off);
-    lit(0);  // (the writer index: per writer)
+    lit(0);  // (the trailer writers: the flat program's y writer count, set_flat_combine_report fills it)
     lit(static_cast<uint32_t>(gate.x) | static_cast<uint32_t>(gate.y) << 16);
     at(CombineBuf::Bar, 0);
     lit(kWriterWordsRows * 64);  // (words to zero, then count in on the gate)
