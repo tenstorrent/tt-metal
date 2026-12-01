@@ -702,7 +702,8 @@ LOWRES_STEPS_ENV = "MINIMAX_H3_LOWRES_STEPS"
 LOWRES_SCALE_ENV = "MINIMAX_H3_LOWRES_SCALE"
 #: `MINIMAX_H3_LOWRES_UPSCALE`: how the low-res stage's latent is upscaled, `bicubic` or `trilinear`. Unset, a stage
 #: that ran every forward of the schedule (a refine pass follows it) hands off bicubic, any other trilinear.
-#: `learned` is the two-pass workflow's latent upscaler on the mesh, in a process that loaded its weights.
+#: `learned` is the two-pass workflow's latent upscaler on the mesh, in a process that loaded its weights, for a
+#: latent whose frames split over the mesh's columns and whose rows, low and full size, split over its rows.
 LOWRES_UPSCALE_ENV = "MINIMAX_H3_LOWRES_UPSCALE"
 #: `MINIMAX_H3_LOWRES_UPSCALER`: the learned latent upscaler's weights file (the 2D conv file). Read once, at load.
 LOWRES_UPSCALER_ENV = "MINIMAX_H3_LOWRES_UPSCALER"
@@ -3998,7 +3999,8 @@ class MiniMaxH3Pipeline:
         return video_rows
 
     def _learned_upscale(self, latents: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
-        """`latents` at `size` (latent height, width) from the learned upscaler, which works on normalised latents."""
+        """`latents` at `size` (latent height, width) from the learned upscaler. As the workflow's node does, the
+        denoiser's latent is normalised by the VAE's statistics for the net and its output brought back."""
         stats = (self.vae_config.latents_mean, self.vae_config.latents_std)
         mean, std = (torch.tensor(v, dtype=torch.float32).view(1, -1, 1, 1, 1) for v in stats)
         start = time.perf_counter()
@@ -4072,6 +4074,8 @@ class MiniMaxH3Pipeline:
         if layout.num_condition_audio_rows or (num_cond and lowres_condition_rows is None):
             self._log(f"{steps} low-res first steps do not apply to this request: all at full resolution")
             return video_rows, audio_rows, scheduler, audio_scheduler
+        if os.environ.get(LOWRES_UPSCALE_ENV) == "learned":  # refused here, not after the low-res forwards
+            LatentUpscaler.check_split(*self.mesh_device.shape, num_latent_frames, lowres_size[0], latent_height)
         patch_size = self.patch_size
         self._log(f"low-res first stage: {steps} of {total} forwards at latent {lowres_size[0]}x{lowres_size[1]}")
         video_shape = (

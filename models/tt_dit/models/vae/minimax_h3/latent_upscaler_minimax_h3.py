@@ -263,11 +263,16 @@ class LatentUpscaler(Module):
             x = temporal(x) if i % 2 == 0 else x
         return x
 
+    @staticmethod
+    def check_split(rows: int, cols: int, frames: int, height: int, target: int) -> None:
+        """Frames are sharded over the mesh's columns and the rows of both sizes over its rows: each must divide."""
+        if frames % cols or height % rows or target % rows:
+            raise ValueError(f"{frames} frames, heights {height} and {target} do not split over a {rows}x{cols} mesh")
+
     def forward(self, latent: torch.Tensor, size) -> torch.Tensor:
         mesh, (rows, cols) = self.mesh_device, tuple(self.mesh_device.shape)
         frames, height, width = latent.shape[2:]
-        if frames % cols or height % rows or size[0] % rows:
-            raise ValueError(f"{frames} frames, heights {height} and {size[0]} do not split over a {rows}x{cols} mesh")
+        self.check_split(rows, cols, frames, height, size[0])
         low, high = (frames // cols, height // rows, width), (frames // cols, size[0] // rows, size[1])
         self.bind(low, high, (size[0] / height, size[1] / width))
         x = F.pad(latent[0].permute(1, 2, 3, 0).float(), (0, PADDED_CHANNELS - LATENT_CHANNELS))[None].contiguous()
