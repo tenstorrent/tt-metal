@@ -43,6 +43,7 @@ list(
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/invariant_tests/program_spec/dfb_endpoints.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/invariant_tests/program_spec/dfbs_per_node.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/invariant_tests/program_spec/fabric_connections.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/unit_tests/invariant_tests/program_spec/fabric_muxes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/invariant_tests/program_spec/gen1_dm_placement.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/invariant_tests/program_spec/gen2_dm_core_assignment.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/invariant_tests/program_spec/prefetcher_pipe_lanes.cpp
@@ -69,6 +70,7 @@ list(
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/program/compute_config_lowering.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/program/fabric_connections_1d.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/program/fabric_connections_2d.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/unit_tests/program/fabric_muxes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/program/graph_tracking.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/program/kernel_args_layout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/program/kernel_config.cpp
@@ -106,6 +108,7 @@ list(
     ${CMAKE_CURRENT_LIST_DIR}/kernel_compilation_tests/fabric/fabric_kernel_defines.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernel_compilation_tests/fabric/fabric_connection_bindings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernel_compilation_tests/fabric/fabric_connection_constructors.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/kernel_compilation_tests/fabric/fabric_mux_bindings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/integration_tests/binding_loopbacks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/integration_tests/compute_semaphore.cpp
     ${CMAKE_CURRENT_LIST_DIR}/integration_tests/dfb_placement.cpp
