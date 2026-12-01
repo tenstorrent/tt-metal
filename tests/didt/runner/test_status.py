@@ -88,8 +88,8 @@ def test_write_is_atomic(tmp_path, monkeypatch):
 
 
 def test_status_json_readable_by_others(tmp_path):
-    # mkstemp makes the file owner-only; status.json is read by others on the shared filesystem, whatever the umask
-    old = os.umask(0o077)
+    # status.json is read by others on the shared filesystem: it follows the umask like the logs, not owner-only
+    old = os.umask(0o022)
     try:
         write(tmp_path / "status.json", HEADER, _steps(), None)
     finally:

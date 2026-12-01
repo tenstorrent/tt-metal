@@ -6,7 +6,7 @@
 
 import json
 import os
-import tempfile
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -66,14 +66,13 @@ def write(path: Path, header: dict, steps: list[StepState], current: str | None)
     """Temp file + rename: a runner killed mid-write still leaves the previous, valid status.json."""
     doc = {k: header[k] for k in HEADER_KEYS} | {"current": current, "steps": [_step(s) for s in steps]}
     path = Path(path)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".status.", suffix=".tmp")
+    # A fresh name, created exclusively. Not mkstemp: its file is owner-only, and status.json is read by others on
+    # the shared filesystem; this one gets the umask's mode, as every log the runner writes does.
+    tmp = path.parent / f".status.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     try:
-        # mkstemp creates the file owner-only; status.json is read by others on the shared filesystem: owner
-        # read-write, everyone else read-only.
-        os.fchmod(fd, 0o644)
-        with os.fdopen(fd, "w") as f:
+        with open(tmp, "x") as f:
             json.dump(doc, f, indent=1)
         os.replace(tmp, path)
     except BaseException:
-        os.unlink(tmp)
+        tmp.unlink(missing_ok=True)
         raise
