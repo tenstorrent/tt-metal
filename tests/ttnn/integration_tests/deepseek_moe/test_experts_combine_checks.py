@@ -26,7 +26,8 @@ from loguru import logger
 
 import ttnn
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tests/ttnn/unit_tests/operations/experimental/moe_block"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from block_stages import (  # noqa: E402
     CALLS,
     CASE_PARAMS,

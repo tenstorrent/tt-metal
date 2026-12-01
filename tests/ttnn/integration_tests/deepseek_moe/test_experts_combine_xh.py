@@ -19,7 +19,8 @@ from loguru import logger
 import ttnn
 from tt_py_test_utils_common.utility_functions import comp_pcc
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tests/ttnn/unit_tests/operations/experimental/moe_block"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from block_stages import (  # noqa: E402
     MESHES,
     MODELS,

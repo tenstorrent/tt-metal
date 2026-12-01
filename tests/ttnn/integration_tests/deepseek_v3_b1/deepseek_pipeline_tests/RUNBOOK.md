@@ -74,12 +74,12 @@ export TT_METAL_HOME=/path/to/your/tt-metal              # adjust to your repo
 export HOSTS="hostA hostB hostC hostD"                   # your 4-host BH Galaxy pod
 
 # First time (or after changing HOSTS): bootstrap; it resets chips at the end.
-bash $TT_METAL_HOME/tests/ttnn/unit_tests/operations/ccl/blackhole_CI/exabox/deepseek_pipeline_tests/scripts/bootstrap_pipeline_dir.sh
-bash $TT_METAL_HOME/tests/ttnn/unit_tests/operations/ccl/blackhole_CI/exabox/deepseek_pipeline_tests/scripts/run_pipeline_smoke.sh
+bash $TT_METAL_HOME/tests/ttnn/integration_tests/deepseek_v3_b1/deepseek_pipeline_tests/scripts/bootstrap_pipeline_dir.sh
+bash $TT_METAL_HOME/tests/ttnn/integration_tests/deepseek_v3_b1/deepseek_pipeline_tests/scripts/run_pipeline_smoke.sh
 
 # Re-running the same test (no re-bootstrap): reset chips first.
-bash $TT_METAL_HOME/tests/ttnn/unit_tests/operations/ccl/blackhole_CI/exabox/deepseek_pipeline_tests/scripts/reset_chips.sh
-bash $TT_METAL_HOME/tests/ttnn/unit_tests/operations/ccl/blackhole_CI/exabox/deepseek_pipeline_tests/scripts/run_pipeline_smoke.sh
+bash $TT_METAL_HOME/tests/ttnn/integration_tests/deepseek_v3_b1/deepseek_pipeline_tests/scripts/reset_chips.sh
+bash $TT_METAL_HOME/tests/ttnn/integration_tests/deepseek_v3_b1/deepseek_pipeline_tests/scripts/run_pipeline_smoke.sh
 ```
 
 Wallclock ≈ 5–10 min (slow dispatch). The runner prints a per-rank
@@ -339,7 +339,7 @@ The conftest skips cleanly if invoked without MPI:
 
 ```bash
 source $TT_METAL_HOME/python_env/bin/activate
-pytest tests/ttnn/unit_tests/operations/ccl/blackhole_CI/exabox/deepseek_pipeline_tests/ -v --no-header
+pytest tests/ttnn/integration_tests/deepseek_v3_b1/deepseek_pipeline_tests/ -v --no-header
 ```
 
 Expected: tests collected, all skipped because `num_procs != 16`.

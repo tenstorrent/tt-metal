@@ -131,9 +131,12 @@
 - id: bh-ttnn-ops-fast-unit
   name: ttnn ops fast unit tests (ccl, DRAM prefetcher)
   cmd: |
-    pytest tests/ttnn/unit_tests/operations/ccl/blackhole_CI/box/all_post_commit
+    pytest tests/ttnn/unit_tests/operations/ccl/blackhole_CI/box/all_post_commit \
+      models/demos/deepseek_v3_b1/tests/unit_tests/test_ccl_broadcast.py::test_ccl_broadcast \
+      models/demos/deepseek_v3_b1/tests/unit_tests/test_ccl_all_reduce.py::test_ccl_all_reduce \
+      models/demos/deepseek_v3_b1/tests/unit_tests/test_reduce_to_one_b1.py::test_reduce_to_one_2d
     # Disabled due to issue https://github.com/tenstorrent/tt-metal/issues/41040
-    # pytest tests/ttnn/unit_tests/operations/transformers/test_prefetcher_BH.py
+    # pytest tests/ttnn/integration_tests/prefetcher/test_prefetcher_BH.py
   skus:
     bh_loudbox:
       timeout: 15

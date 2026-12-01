@@ -1671,6 +1671,23 @@ class TestDocExample:
         check_pcc(torch_rms_norm(g_right, torch_rms_w.float()), out_op6, pcc=0.97, label="op6 RMS")
 
 
+def _sharded_rms_program_config(sharded_activation_memory_config):
+    if (
+        sharded_activation_memory_config.shard_spec is None
+        or sharded_activation_memory_config.buffer_type != ttnn.BufferType.L1
+    ):
+        return ttnn.LayerNormDefaultProgramConfig()
+    activation_grid_bounding_box_size = sharded_activation_memory_config.shard_spec.grid.bounding_box().grid_size()
+    shard_height, shard_width = sharded_activation_memory_config.shard_spec.shape
+    return ttnn.LayerNormShardedMultiCoreProgramConfig(
+        compute_with_storage_grid_size=activation_grid_bounding_box_size,
+        subblock_w=1,
+        block_h=ttnn.core.divup(shard_height, ttnn.TILE_SIZE),
+        block_w=ttnn.core.divup(shard_width, ttnn.TILE_SIZE),
+        inplace=False,
+    )
+
+
 # ===========================================================================
 # TestDeepSeekV3
 # ===========================================================================
@@ -1687,14 +1704,16 @@ class TestDeepSeekV3:
     @staticmethod
     def _setup_mla_norm_configs(device):
         """Shared setup: DeepSeek V3 MLA decode shapes, sharding, weights, configs."""
-        from models.demos.deepseek_v3.tt.rms_norm.rms_norm_base import RMSNormBase
-        from models.demos.deepseek_v3.utils.config_helpers import COMPUTE_KERNEL_CONFIG_HIFI4_NOFP32_ACC
-
         q_lora_rank = 1536
         kv_lora_rank = 512
         bsz = 32
         shard_height = ttnn.core.roundup(bsz, ttnn.TILE_SIZE)
-        cc = COMPUTE_KERNEL_CONFIG_HIFI4_NOFP32_ACC
+        cc = ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=True,
+        )
 
         q_cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 3))})
         q_mem = ttnn.MemoryConfig(
@@ -1702,7 +1721,7 @@ class TestDeepSeekV3:
             ttnn.BufferType.L1,
             ttnn.ShardSpec(q_cores, [shard_height, q_lora_rank // 16], ttnn.ShardOrientation.ROW_MAJOR),
         )
-        q_pc = RMSNormBase._get_pc(q_mem)
+        q_pc = _sharded_rms_program_config(q_mem)
 
         kv_cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(5, 0), ttnn.CoreCoord(6, 7))})
         kv_mem = ttnn.MemoryConfig(
@@ -1710,7 +1729,7 @@ class TestDeepSeekV3:
             ttnn.BufferType.L1,
             ttnn.ShardSpec(kv_cores, [shard_height, kv_lora_rank // 16], ttnn.ShardOrientation.ROW_MAJOR),
         )
-        kv_pc = RMSNormBase._get_pc(kv_mem)
+        kv_pc = _sharded_rms_program_config(kv_mem)
 
         torch_q_w = torch.rand(1, 1, 1, q_lora_rank, dtype=torch.bfloat16)
         torch_kv_w = torch.rand(1, 1, 1, kv_lora_rank, dtype=torch.bfloat16)
