@@ -2230,6 +2230,8 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_RingPrimitive_SingleDevice) {
             const auto actual_lse = core::to_xtensor(intermediates);
             EXPECT_TRUE(xt::allclose(actual, expected, 2e-2F, 2e-2F));
             EXPECT_LT(test_utils::relative_l2(actual, expected), 1e-2F);
+            // amax drops a NaN that is not the last element, so finiteness is checked on its own.
+            EXPECT_TRUE(xt::all(xt::isfinite(actual_lse))) << "non-finite LSE";
             EXPECT_LT(xt::amax(xt::abs(actual_lse - expected_lse))(), 3e-2F);
         }
     }
@@ -2381,6 +2383,8 @@ TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_LongRows_Fp64Reference) {
             cfg);
         const xt::xarray<float> out = core::to_xtensor(result[0].value());
         const xt::xarray<float> interm = core::to_xtensor(result[1].value());
+        // std::max below keeps its first argument against a NaN, so finiteness is checked on its own.
+        ASSERT_TRUE(xt::all(xt::isfinite(interm))) << "non-finite LSE at S=" << row.S;
         // The sum error is a scale error on every element of a row, so the mean ratio to the reference shows
         // it where an elementwise or L2 check would mix it with the bf16 rounding of the output.
         double ratio_sum = 0.0, lse_diff_max = 0.0;
@@ -2474,6 +2478,8 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_HoistedExpInit_MultiTilePasses) {
     constexpr double kVsSingleExpMeanAbsTol = kCrossChunkingMeanAbsTol;
     constexpr double kVsSingleExpLseAbsTol = 3e-3;
     auto check = [&](const std::string& what, const xt::xarray<float>& out, const xt::xarray<float>& lse) {
+        // std::max and amax below drop a NaN, so finiteness is checked on its own.
+        EXPECT_TRUE(xt::all(xt::isfinite(lse))) << "non-finite LSE, " << what;
         double ratio_sum = 0.0, lse_diff_max = 0.0;
         for (std::size_t h = 0; h < kQHeads; ++h) {
             const auto& [out_ref, lse_ref] = ref[h];
