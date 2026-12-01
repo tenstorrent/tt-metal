@@ -15,13 +15,12 @@ from test_sfpu_reduce import (
 )
 
 SINGLE_TILE = [32, 32]
-# Dest-full tall and wide blocks and the 2x2 square, the shapes the Quasar SFPU reduce perf
-# sweep adds to the single tile (quasar/perf_sfpu_reduce_quasar.py). Each is kept only where
-# the functional sweep's validity check accepts it for the format and reduce axis.
+# Dest-full blocks that the Quasar perf sweep also times, kept where the functional
+# validity check accepts them.
 MULTI_TILE_DIMENSIONS = [[128, 32], [32, 128], [64, 64]]
 
-# The single tile keeps the full loop-factor series; the multi-tile shapes use three points so the
-# sweep stays about a third larger instead of four times.
+# Multi-tile shapes use three loop factors, so the sweep roughly doubles instead of
+# growing fourfold.
 SINGLE_TILE_LOOP_FACTORS = list(range(10, 201, 10))
 MULTI_TILE_LOOP_FACTORS = [10, 100, 200]
 
