@@ -16,6 +16,24 @@ the GPTQ tools' pipeline output (tt-blaze `tools/k31_gptq/pipeline.py --out`), r
 
 Keys may carry any root ("language_model.model.", "model."): a tensor is matched by `layers.L.<rest>`.
 
+The directory may instead be a PACKED GPTQ checkpoint (format "k31-gptq-packed/1", tt-blaze `tools/k31_gptq/ckpt.py`;
+recognised by its <dir>/manifest.json), an overlay on the base checkpoint:
+
+    <dir>/manifest.json                       {"format": "k31-gptq-packed/1", "base": ..., "layers": [...]}
+    <dir>/layer_LL/manifest.json              one record per dense tensor: key, hf name/shape, variant, fmt, layout
+    <dir>/layer_LL/dense.safetensors          "<hf>:<variant>:exp" (uint8 [..., K, N/16], canonical block exponent) +
+                                              "<hf>:<variant>:codes" (bf8 uint8 [..., K, N]; bf4 [..., K, N/2]) in the
+                                              tensor's block layout: T (= HF transposed), kv_b1 [96, 128, 512] (per head
+                                              the HF nope rows, blocks along kv_lora), kv_b2 [96, 512, 128] (per head
+                                              the HF v rows transposed), kda_b_prefill [7168, 128] (b_proj
+                                              transposed, each TP rank's 24 heads padded to 32: prefill's grouping)
+    <dir>/layer_LL/experts/shard_*.safetensors  as above (packed bf4)
+
+Every layer with a layer_LL/manifest.json is overridden (no DONE file). Each HF tensor is rebuilt from its codes exactly
+(bf4/bf8 values are bf16 values); MLA kv_b_proj and o_proj take the bf8 variant (production) unless
+K3_WEIGHT_OVERRIDE_MLA_BF4=1; KDA b_proj takes the joint variant (the only one shipped). No tensor of a packed
+checkpoint is folded (the gammas are the checkpoint's own norms, applied by prefill at run time).
+
     K3_WEIGHT_OVERRIDE_DIR      the directory above
     K3_WEIGHT_OVERRIDE_LAYERS   comma list of layers to override (default: every layer_LL with DONE); each must have DONE
     K3_WEIGHT_OVERRIDE_VERIFY   "1": check that every bf4 / bf8 conversion made while an overridden layer is built is the
@@ -114,6 +132,51 @@ def unpack_bf4(exp: torch.Tensor, codes: torch.Tensor) -> torch.Tensor:
     return torch.where((c >> 3) != 0, -v, v)
 
 
+PACKED_FORMAT = "k31-gptq-packed/1"
+MLA_HEADS = 96
+KDA_PREFILL_TP, KDA_HEADS_PER_RANK = 4, 24  # (the joint b_proj grouping; prefill packs each rank's heads padded to 32)
+
+
+def unpack_bfp(exp: torch.Tensor, codes: torch.Tensor, fmt: str) -> torch.Tensor:
+    """Packed bf8 / bf4 (ckpt.py, any leading dims) -> float32 [..., K, N], exactly: value = (-1)^s m 2^(e - 126 - W)
+    per 16-value block of N, W = 7 (bf8) / 3 (bf4)."""
+    w = 7 if fmt == "bf8" else 3
+    c = codes.to(torch.int32)
+    if fmt == "bf4":
+        c = torch.stack([c & 0xF, c >> 4], -1).reshape(*c.shape[:-1], -1)
+    e = exp.to(torch.int32)
+    n = c.shape[-1]
+    if bool(((e > 0) & (e < w)).any()):  # (a block scale 2^(e - 126 - W) below float32's normal range: slow exact path)
+        mag = (c & ((1 << w) - 1)).to(torch.float64)
+        shift = e.to(torch.int64).repeat_interleave(16, dim=-1)[..., :n] - (126 + w)
+        v = torch.ldexp(mag, shift.to(torch.float64))
+        return torch.where((c >> w) != 0, -v, v).to(torch.float32)
+    # 2^(e - 126 - W) from its float32 bits (exponent field e + 1 - W), once per block; m < 2^W times it is exact
+    scale = ((e + 1 - w).clamp(min=0) << 23).view(torch.float32).repeat_interleave(16, dim=-1)[..., :n]
+    v = (c & ((1 << w) - 1)).to(torch.float32) * scale
+    return torch.where((c >> w) != 0, -v, v)
+
+
+def packed_hf(rec: dict, block: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+    """One packed record's float32 block layout -> its HF [out, in] tensor (kv_b parts fill their half of `out`)."""
+    lay = rec["layout"]
+    if lay == "T":
+        return block.T.contiguous()
+    if lay == "kda_b_prefill":  # [K, TP * 32] -> drop each rank's pads -> [K, H] -> [H, K]
+        k = block.shape[0]
+        return block.reshape(k, KDA_PREFILL_TP, 32)[:, :, :KDA_HEADS_PER_RANK].reshape(k, -1).T.contiguous()
+    if out is None:
+        out = torch.zeros(rec["hf_shape"], dtype=torch.float32)
+    heads = out.reshape(MLA_HEADS, 256, -1)
+    if lay == "kv_b1":  # [96, 128 nope, 512 kv_lora] = the HF rows as they are
+        heads[:, :128, :] = block
+    elif lay == "kv_b2":  # [96, 512, 128 v] = the HF v rows transposed
+        heads[:, 128:, :] = block.transpose(1, 2)
+    else:
+        raise ValueError(f"{rec['key']}: unknown layout {lay}")
+    return out
+
+
 def split_key(key: str):
     """(layer, layer-relative name) of a checkpoint key, or None for a non-layer key."""
     m = _LAYER_RE.search(key)
@@ -143,8 +206,15 @@ def has_layer(layer_idx: int) -> bool:
 
 class WeightOverride:
     def __init__(self, root: Path):
+        import json
+
         self.root = root
-        done = {int(p.parent.name.split("_")[1]) for p in root.glob("layer_*/DONE")}
+        man = root / "manifest.json"
+        self.packed = man.is_file() and json.loads(man.read_text()).get("format") == PACKED_FORMAT
+        if man.is_file() and not self.packed:
+            raise ValueError(f"{man}: format {json.loads(man.read_text()).get('format')}, expected {PACKED_FORMAT}")
+        mark = "layer_*/manifest.json" if self.packed else "layer_*/DONE"
+        done = {int(p.parent.name.split("_")[1]) for p in root.glob(mark)}
         want = [x.strip() for x in os.environ.get("K3_WEIGHT_OVERRIDE_LAYERS", "").split(",") if x.strip()]
         if want:
             layers = {int(x) for x in want}
@@ -155,6 +225,9 @@ class WeightOverride:
         self.layers = layers
         self.verify = os.environ.get("K3_WEIGHT_OVERRIDE_VERIFY", "") not in ("", "0")
         self.folded = os.environ.get("K3_WEIGHT_OVERRIDE_FOLDED", "") not in ("", "0")
+        if self.packed and self.folded:
+            raise ValueError("a packed checkpoint is unfolded: K3_WEIGHT_OVERRIDE_FOLDED does not apply")
+        self.mla_fmt = "bf4" if os.environ.get("K3_WEIGHT_OVERRIDE_MLA_BF4", "") not in ("", "0") else "bf8"
         self.checkpoint = None  # (the dequantized checkpoint: the runtime sets it; the folded router reads it)
         self._dense: dict = {}  # layer -> {rel name: bf16 tensor}
         self._experts: dict = {}  # layer -> {rel name: shard path}
@@ -175,6 +248,9 @@ class WeightOverride:
         with self._lock:
             got = self._dense.get(layer)
             if got is not None:
+                return got
+            if self.packed:
+                got = self._dense[layer] = self._packed_dense(layer)
                 return got
             got, folded = {}, set()
             d = self._layer_dir(layer)
@@ -230,6 +306,44 @@ class WeightOverride:
             logger.warning(f"K3_WEIGHT_OVERRIDE: layer {layer}: {len(got)} dense tensors")
             return got
 
+    def _packed_dense(self, layer: int) -> dict:
+        """A packed checkpoint layer's dense tensors, HF [out, in] bf16 by layer-relative name, rebuilt exactly."""
+        import json
+
+        from safetensors import safe_open
+
+        d = self._layer_dir(layer)
+        man = json.loads((d / "manifest.json").read_text())
+        if man["format"] != PACKED_FORMAT or man["layer"] != layer:
+            raise ValueError(f"{d}: format {man['format']} layer {man['layer']}")
+        recs = man["dense"]["tensors"]
+        fmts: dict = {}
+        for r in recs:
+            fmts.setdefault(r["hf"], set()).add(r["fmt"])
+        multi = {k for k, s in fmts.items() if len(s) > 1}  # (MLA kv_b_proj / o_proj in bf8 and bf4: take mla_fmt)
+        got: dict = {}
+        with safe_open(str(d / "dense.safetensors"), framework="pt", device="cpu") as h:
+            for r in recs:
+                if r["hf"] in multi and r["fmt"] != self.mla_fmt:
+                    continue
+                parts = split_key(r["hf"])
+                assert parts and parts[0] == layer, f"{d}: key {r['hf']} is not layer {layer}'s"
+                rel = parts[1]
+                block = unpack_bfp(h.get_tensor(r["key"] + ":exp"), h.get_tensor(r["key"] + ":codes"), r["fmt"])
+                assert list(block.shape) == r["block_shape"], f"{r['key']}: block shape {list(block.shape)}"
+                got[rel] = packed_hf(r, block, got.get(rel) if r["layout"] in ("kv_b1", "kv_b2") else None)
+        for rel, v in got.items():
+            b = v.to(torch.bfloat16)
+            assert torch.equal(b.float(), v), f"layer {layer} {rel}: not exact in bf16"
+            got[rel] = b
+        if LATENT_UP in got:
+            logger.warning(f"K3_WEIGHT_OVERRIDE: layer {layer} latent up: moe_tail folds its norm (re-rounds)")
+        for rel in INEXACT_IN_PREFILL:
+            if rel in got:
+                logger.warning(f"K3_WEIGHT_OVERRIDE: layer {layer} {rel} is folded on device (inexact by design)")
+        logger.warning(f"K3_WEIGHT_OVERRIDE: layer {layer}: {len(got)} dense tensors (packed, MLA {self.mla_fmt})")
+        return got
+
     def _folded_router(self, layer: int) -> torch.Tensor:
         """decode's router under the unit-gamma rule: bf16(fp32(post_attention_layernorm) x fp32(W)), W [E, hidden]."""
         import json
@@ -250,7 +364,7 @@ class WeightOverride:
         return (get(ROUTER).float() * gamma[None, :]).to(torch.bfloat16)
 
     def expert_index(self, layer: int) -> dict:
-        """{layer-relative expert key: shard file} of an override layer (empty when it has no expert shards)."""
+        """{layer-relative expert key: (shard file, full key, packed)} of an override layer (empty without shards)."""
         from safetensors import safe_open
 
         with self._lock:
@@ -264,9 +378,10 @@ class WeightOverride:
                         parts = split_key(k)
                         assert parts and parts[0] == layer, f"{path}: key {k} is not layer {layer}'s"
                         rel = parts[1]
-                        if rel.endswith((":exp", ":bf4")):  # (packed bf4: the two arrays of one expert matrix)
-                            rel = rel.rsplit(":", 1)[0]
-                        got[rel] = path
+                        if rel.endswith(":bf4"):  # (packed bf4: the codes; ":exp" is their exponents)
+                            got[rel[: -len(":bf4")]] = (path, k[: -len(":bf4")], True)
+                        elif not rel.endswith(":exp"):
+                            got[rel] = (path, k, False)  # (a bf16 carrier, HF [out, in])
             self._experts[layer] = got
             if got:
                 logger.warning(f"K3_WEIGHT_OVERRIDE: layer {layer}: {len(got)} routed expert tensors")
@@ -279,18 +394,17 @@ class WeightOverride:
         if layer not in self.layers:
             return None
         if rel.startswith("block_sparse_moe.experts."):
-            path = self.expert_index(layer).get(rel)
-            if path is None:
+            hit = self.expert_index(layer).get(rel)
+            if hit is None:
                 return None
             from safetensors import safe_open
 
+            path, key, packed = hit
             with safe_open(str(path), framework="pt", device="cpu") as h:
-                for k in h.keys():
-                    if k.endswith(f"layers.{layer}.{rel}"):
-                        return h.get_tensor(k)  # (a bf16 carrier, HF [out, in])
-                    if k.endswith(f"layers.{layer}.{rel}:exp"):  # (packed: logical [in, out] -> HF [out, in])
-                        return unpack_bf4(h.get_tensor(k), h.get_tensor(k[: -len(":exp")] + ":bf4")).T
-            return None
+                if not packed:
+                    return h.get_tensor(key)
+                # (packed: logical [in, out] -> HF [out, in]; exact)
+                return unpack_bfp(h.get_tensor(key + ":exp"), h.get_tensor(key + ":bf4"), "bf4").T
         return self.dense(layer).get(rel)
 
     # --- verification (K3_WEIGHT_OVERRIDE_VERIFY) ---
