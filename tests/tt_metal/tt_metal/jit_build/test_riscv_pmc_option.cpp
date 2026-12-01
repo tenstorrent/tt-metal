@@ -96,7 +96,7 @@ TEST_F(RiscvPmcOptionTest, DataMovementSelectsParsedAndHashed) {
     RunTimeOptions opts = with("0x10110111");
     EXPECT_EQ(opts.get_profiler_riscv_pmc_dm_event3(), 0x201u);
     EXPECT_EQ(opts.get_profiler_riscv_pmc_dm_event4(), 0x801u);
-    EXPECT_NE(opts.get_compile_hash_string().find("_dm201_801"), std::string::npos);
+    EXPECT_NE(opts.get_riscv_pmc_dm_hash_string().find("_dm201_801"), std::string::npos);
 }
 
 TEST_F(RiscvPmcOptionTest, DataMovementSelectsAlone) {
@@ -104,7 +104,7 @@ TEST_F(RiscvPmcOptionTest, DataMovementSelectsAlone) {
     RunTimeOptions opts;
     EXPECT_FALSE(opts.get_profiler_riscv_pmc_enabled());
     EXPECT_EQ(opts.get_profiler_riscv_pmc_dm_event3(), 0x201u);
-    EXPECT_EQ(opts.get_compile_hash_string().find("_dm"), std::string::npos);
+    EXPECT_TRUE(opts.get_riscv_pmc_dm_hash_string().empty());
 }
 
 TEST_F(RiscvPmcOptionTest, DataMovementInvalidRejected) {
@@ -119,7 +119,13 @@ TEST_F(RiscvPmcOptionTest, DataMovementFourSelectsParsedAndHashed) {
     EXPECT_EQ(opts.get_profiler_riscv_pmc_dm_event4(), 0x801u);
     EXPECT_EQ(opts.get_profiler_riscv_pmc_dm_event5(), 0x202u);
     EXPECT_EQ(opts.get_profiler_riscv_pmc_dm_event6(), 0x402u);
-    EXPECT_NE(opts.get_compile_hash_string().find("_dm201_801_dmu202_402"), std::string::npos);
+    EXPECT_EQ(opts.get_riscv_pmc_dm_hash_string(), "_dm201_801_dmu202_402");
+}
+
+TEST_F(RiscvPmcOptionTest, DataMovementSelectsStayOutOfTheArchitectureNeutralHash) {
+    const std::string without = with("0x10110111").get_compile_hash_string();
+    setenv(kEnvDm, "0x201,0x801", 1);
+    EXPECT_EQ(with("0x10110111").get_compile_hash_string(), without);
 }
 
 TEST_F(RiscvPmcOptionTest, DataMovementUpperSelectsDefaultToIdleAndStayOutOfTheHash) {
@@ -127,7 +133,7 @@ TEST_F(RiscvPmcOptionTest, DataMovementUpperSelectsDefaultToIdleAndStayOutOfTheH
     RunTimeOptions opts = with("0x10110111");
     EXPECT_EQ(opts.get_profiler_riscv_pmc_dm_event5(), 0u);
     EXPECT_EQ(opts.get_profiler_riscv_pmc_dm_event6(), 0u);
-    EXPECT_EQ(opts.get_compile_hash_string().find("_dmu"), std::string::npos);
+    EXPECT_EQ(opts.get_riscv_pmc_dm_hash_string().find("_dmu"), std::string::npos);
 }
 
 TEST_F(RiscvPmcOptionTest, DataMovementSelectCountAndFormatChecked) {
