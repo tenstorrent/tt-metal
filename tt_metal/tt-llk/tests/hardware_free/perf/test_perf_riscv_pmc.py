@@ -6,7 +6,7 @@
 
 import pandas as pd
 import pytest
-from helpers.perf.marker_rows import marker_row, tracy_analysis
+from helpers.perf.marker_rows import marker_row, tracy_analysis, write_device_log
 from tt_llk_perf import headers, riscv_metrics, riscv_pmc
 
 
@@ -393,20 +393,6 @@ def test_tracy_decoder_names_the_window_of_every_core():
         "QUASAR_DM2": "kernel",
         "QUASAR_TRISC_1": "kernel",
     }
-
-
-LOG_HEADER = (
-    "PCIe slot, core_x, core_y, RISC processor type, timer_id, time[cycles since reset], data, run host ID, "
-    "trace id, trace id counter, zone name, type, source line, source file, meta data"
-)
-
-
-def write_device_log(path, arch, lines):
-    path.write_text(
-        f"ARCH: {arch}, CHIP_FREQ[MHz]: 1350, Max Compute Cores: 120\n{LOG_HEADER}\n"
-        + "\n".join(lines)
-        + "\n"
-    )
 
 
 def test_ops_report_has_one_row_per_launch_and_core(tmp_path):
