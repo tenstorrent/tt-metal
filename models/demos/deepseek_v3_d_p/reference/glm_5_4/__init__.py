@@ -8,8 +8,6 @@ The schedule (``schedule``) is torch-free and imported eagerly; the ops and the 
 code that imports only the schedule (TtGlm54Transformer) does not import the CPU reference stack.
 """
 
-import importlib
-
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import LoopStep, loop_schedule
 
 _LAZY = {
@@ -27,9 +25,13 @@ _LAZY = {
 
 def __getattr__(name: str):
     module = _LAZY.get(name)
-    if module is None:
+    if module == "loop":
+        from models.demos.deepseek_v3_d_p.reference.glm_5_4 import loop as source
+    elif module == "ops":
+        from models.demos.deepseek_v3_d_p.reference.glm_5_4 import ops as source
+    else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    return getattr(importlib.import_module(f"{__name__}.{module}"), name)
+    return getattr(source, name)
 
 
 __all__ = ["LoopStep", "loop_schedule", *_LAZY]
