@@ -316,7 +316,9 @@ assert not (MTP_LEVELS and DFLASH_ENABLED), "PREFILL_MTP_LEVELS>0 and PREFILL_DF
 assert (
     not MEDIA_MAX_REFS or ADAPTER.supports_media
 ), f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: model {ADAPTER.name!r} does not take media refs"
-assert not (MEDIA_MAX_REFS and USE_TRACE), "PREFILL_MEDIA_MAX_REFS>0 does not support PREFILL_USE_TRACE=1 yet"
+assert (
+    not (MEDIA_MAX_REFS and USE_TRACE) or ADAPTER.supports_media_trace
+), f"PREFILL_MEDIA_MAX_REFS>0 with PREFILL_USE_TRACE=1: model {ADAPTER.name!r} does not splice media under trace"
 assert not (MEDIA_MAX_REFS and MTP_LEVELS), "PREFILL_MEDIA_MAX_REFS>0 does not support PREFILL_MTP_LEVELS>0"
 # The H2D metadata is its own socket transfer to a fixed L1 address, not part of the token page; it only has to fit
 # one page. The service refuses a larger one at construction, and this check names PREFILL_MEDIA_MAX_REFS first.

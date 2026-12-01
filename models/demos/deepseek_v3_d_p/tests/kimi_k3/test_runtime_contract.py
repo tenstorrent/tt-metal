@@ -103,7 +103,7 @@ def test_every_forward_call_binds_to_the_transformer():
 def _bare_transformer():
     """A TtKimiK3Transformer without __init__ (no device): only what forward reads before device work."""
     model = object.__new__(TtKimiK3Transformer)
-    model.media_refs_hook, model.is_balanced = None, False
+    model.media_refs_hook, model.is_balanced, model.traces_media = None, False, False
     return model
 
 
@@ -122,7 +122,7 @@ def test_forward_packed_rejects_traced_media(expect_error):
     model.forward_chunks = 1
     model.has_indexer = False
     model.is_first_rank = True
-    with expect_error(ValueError, "PREFILL_USE_TRACE"):
+    with expect_error(ValueError, "stage_traced_media"):
         model.forward_packed(object(), None, None, metadata=[object()], padding_config=object(), media_refs=(object(),))
 
 

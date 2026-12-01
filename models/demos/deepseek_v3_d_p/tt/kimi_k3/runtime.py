@@ -21,7 +21,7 @@ from loguru import logger
 
 import ttnn
 from models.demos.common.prefill.media.plan import warm_media_refs
-from models.demos.common.prefill.prefill_chunk import validate_chunks
+from models.demos.common.prefill.prefill_chunk import PrefillChunk, validate_chunks
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.attention import validate_kda_bounds
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
@@ -131,17 +131,25 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         if slabs is not None:
             self._check_kda_slabs(slabs, self.model.schedule.rank_kda_layer_ids())
         self.model.kda_states = slabs
+        cfg = self.config
+        if cfg.use_trace and cfg.is_first_rank and self.media_embedding_reader is not None:
+            # Before the shared compile: its warm pass compiles the splice and the capture records it.
+            self.model.enable_traced_media(cfg.forward_chunks * cfg.chunk_size)
         super().compile(kv_caches)
         self._warm_media()
 
-    def _arm_media(self, media_refs) -> bool:
-        """Publish this forward's refs on the model for its one embed. Empty refs publish nothing: returns False."""
+    def _arm_media(self, media_refs, chunks) -> bool:
+        """Publish this forward's refs on the model for its one embed. Empty refs publish nothing: returns False.
+        Traced: write them, or zeros without refs, into the captured splice's buffers instead."""
+        if self.model.traces_media:
+            self.model.stage_traced_media(chunks, media_refs)
+            return False
         if not media_refs:
             return False
         if not self.config.is_first_rank:
             raise ValueError("media is spliced on the first rank only; a non-first rank must not be given media refs")
         if self.config.use_trace:
-            raise ValueError("media refs do not support PREFILL_USE_TRACE=1; the splice runs eager")
+            raise ValueError("media refs with PREFILL_USE_TRACE=1 need the first rank's media_embedding_reader")
         if self.media_embedding_reader is None:
             raise ValueError("media refs need a media_embedding_reader")
         self.model.media_refs_hook = tuple(media_refs)
@@ -149,13 +157,12 @@ class TtKimiK3Runtime(TtPrefillRuntime):
 
     def _warm_media(self) -> None:
         """Compile every splice-table height an eager forward can reach, as MiniMax-M3's runtime does: zero rows, so
-        the store need not be reachable at compile time. Each height's tables are released once warmed. Trace
-        captures no splice, so skip it."""
+        the store need not be reachable at compile time. Each height's tables are released once warmed. A traced
+        runtime's warm pass already compiled its one splice."""
         cfg = self.config
         if self.media_embedding_reader is None or not cfg.is_first_rank:
             return
         if cfg.use_trace:
-            logger.info("Kimi media splice warm-up skipped: PREFILL_USE_TRACE=1 does not splice image rows")
             return
         warmed = []
         for height, refs in warm_media_refs(cfg.sp_factor, cfg.chunk_size, cfg.forward_chunks, True):
@@ -390,8 +397,14 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         bound = inspect.signature(TtPrefillRuntime.prefill_chunk).bind_partial(self, *args, **kwargs)
         # Validate before replaying a trace. Device-only metadata must satisfy the same
         # aligned-start, nonempty-interval contract.
-        validate_kda_bounds(bound.arguments.get("actual_start"), bound.arguments.get("actual_end"))
-        armed = self._arm_media(media_refs)
+        start, end = bound.arguments.get("actual_start"), bound.arguments.get("actual_end")
+        validate_kda_bounds(start, end)
+        if media_refs and start is None:
+            raise ValueError("media refs need the chunk's host bounds (actual_start, actual_end)")
+        chunk = PrefillChunk(
+            bound.arguments.get("slot_id") or 0, start or 0, self.config.chunk_size if end is None else end
+        )
+        armed = self._arm_media(media_refs, [chunk])
         try:
             return super().prefill_chunk(*args, **kwargs)
         finally:
@@ -418,7 +431,7 @@ class TtKimiK3Runtime(TtPrefillRuntime):
             if not c.is_empty:
                 validate_kda_bounds(c.actual_start, c.actual_end)
         media_refs = kwargs.pop("media_refs", ())
-        armed = self._arm_media(media_refs)
+        armed = self._arm_media(media_refs, chunks)
         try:
             return super().prefill_forward(input_tensor, kv_caches, chunks, *args, **kwargs)
         finally:

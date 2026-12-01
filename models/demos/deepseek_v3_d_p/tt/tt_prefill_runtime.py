@@ -1224,6 +1224,14 @@ class TtPrefillRuntime:
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
         )
 
+    def _leading_record(self, metadata_msg: ttnn.Tensor) -> ttnn.Tensor:
+        """metadata_msg's first words, as many as the persistent record holds. A first rank with media refs receives
+        its chunk records followed by the refs."""
+        width = self._trace_metadata_msg.shape[-1]
+        if metadata_msg.shape[-1] == width:
+            return metadata_msg
+        return ttnn.slice(metadata_msg, [0, 0, 0, 0], [1, 1, 1, width])
+
     def _metadata_from_msg(self, metadata_msg: ttnn.Tensor) -> None:
         """Populate the persistent metadata — packed record and per-element scalars — IN PLACE from the
         packed socket message ON DEVICE, with no device->host->device round trip.
@@ -1236,7 +1244,10 @@ class TtPrefillRuntime:
 
         The per-element slices read from the persistent copy rather than metadata_msg so both forms are
         guaranteed to carry the same chunk's words."""
-        ttnn.copy(metadata_msg, self._trace_metadata_msg)
+        record = self._leading_record(metadata_msg)
+        ttnn.copy(record, self._trace_metadata_msg)
+        if record is not metadata_msg:
+            ttnn.deallocate(record)
         # .scalars, not the whole tuple: ChunkMetadata's 4th field (Mistral's llama4_scale) is
         # persistent rather than per-chunk and has no word in the packed message.
         for i, dst in enumerate(self._trace_metadata.scalars):
@@ -1547,7 +1558,10 @@ class TtPrefillRuntime:
                     ttnn.copy(src, dst)
                     ttnn.deallocate(src)
         if metadata_msg is not None and metadata_msg is not self._trace_metadata_msg:
-            ttnn.copy(metadata_msg, self._trace_metadata_msg)
+            record = self._leading_record(metadata_msg)
+            ttnn.copy(record, self._trace_metadata_msg)
+            if record is not metadata_msg:
+                ttnn.deallocate(record)
         # A claimed top-k (claim_persistent_extras) is the persistent seed itself, which the drain filled.
         if indexer_indices is not None and not (
             self._extras_are_caller_filled and _same_buffer(indexer_indices, self._trace_indices_in)

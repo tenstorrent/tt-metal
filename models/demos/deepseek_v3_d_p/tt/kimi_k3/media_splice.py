@@ -69,6 +69,30 @@ class KimiMediaSplice:
         self.buffers: MediaSpliceBuffers | None = None
         self._s_local: int | None = None
 
+    def allocate_fixed(self, s_total: int) -> None:
+        """Buffers a trace can capture: one table tall enough for any forward of s_total positions, allocated now."""
+        self.buffers = MediaSpliceBuffers(
+            self.mesh_device,
+            sp=self.sp,
+            hidden=self.hidden,
+            s_total=s_total,
+            mesh_shape=self.mesh_shape,
+            sp_axis=self.sp_axis,
+            tp_axis=self.tp_axis,
+            by_position=True,
+            fixed_height=True,
+        )
+        self._s_local = s_total // self.sp
+
+    def stage(self, chunks, refs) -> None:
+        """Write a forward's image rows into the fixed buffers, before the replay that reads them. Without refs the
+        lookup is all zeros, so the captured splice keeps every token embedding."""
+        rows_of = media_rows_of(self.reader, self.hidden, refs) if refs else None
+        plan = plan_media_splice(
+            list(refs), list(chunks), rows_of, self.sp, self._s_local // len(chunks), by_position=True
+        )
+        self.buffers.refill(plan)
+
     def apply(self, emb: ttnn.Tensor, chunks, refs, rows_of=None) -> ttnn.Tensor:
         """``emb`` [1, 1, n * chunk_local, hidden/tp] with ``refs``' image rows written over the image positions.
 
