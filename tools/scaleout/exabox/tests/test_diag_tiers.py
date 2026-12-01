@@ -173,6 +173,14 @@ class TestStageConfig(unittest.TestCase):
         self.assertEqual(cfg["busbar_steps"], parts_plan("full", heavy_s=90, order="heavy,pv"))
         mix = next(s for s in parts_plan("plain", chunks="1,2") if s.name == "mix")
         self.assertEqual(mix.argv[mix.argv.index("--chunk-min") + 1], "1,2")
+        steps = parts_plan("plain", heavy_s=90, chunks="1,2", gap_ms=50, mm_throttle=3, order="mix,pv,heavy")
+        self.assertEqual([s.name for s in steps], ["mix", "pv", "heavy"])
+        pv, heavy = steps[1:]
+        self.assertEqual((pv.load, pv.argv, pv.load_s), ("hook:pv", (), 0))
+        self.assertEqual(parts_plan("plain", order="pv", hook_s={"pv": 240})[0].load_s, 240)
+        self.assertEqual(heavy.env, {"TT_MM_THROTTLE_PERF": "3"})
+        self.assertGreaterEqual(heavy.load_s, 90)
+        self.assertEqual(parts_plan("plain", mm_throttle=3)[-1].env or {}, {})  # code has no matmul to throttle
         for bad in (
             '{"busbar_parts": {"mode": "plain", "nope": 1}}',
             '{"busbar_parts": {"heavy_s": 9}}',
