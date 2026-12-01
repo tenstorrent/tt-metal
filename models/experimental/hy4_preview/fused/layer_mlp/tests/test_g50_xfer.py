@@ -34,6 +34,12 @@ PAIR_SUM = os.environ.get("HY4_XFER_PAIR_SUM", "0") == "1"
 # HY4_XFER_SPLIT=1 (16 rows): F written as two 8-row payloads, one per site (Transport.add_reduce(f_split=)).
 # HY4_XFER_REDUCE16=1: 16 reduce cores a head (the attention half's count at 16 rows: a part is 12 tiles).
 SPLIT = os.environ.get("HY4_XFER_SPLIT", "0") == "1"
+# (goal50/dec S4: the transport of a GROUP of chips) HY4_XFER_LAT_RUNG: the rung test_latency times (default
+# "galaxy"; "col": the 8 chips of the root's mesh column, every one a head: the broadcast to 7 chips and a one-stage
+# reduce; "row": the 4 chips of the root's mesh row). HY4_XFER_PAYLOAD: the bytes of x and of a partial (default the
+# rows' 98,304; a multiple of 2,048 B a reduce core, e.g. 24,576 with r4: a quarter of the rows' bytes).
+LAT_RUNG = os.environ.get("HY4_XFER_LAT_RUNG", "galaxy")
+PAYLOAD_BYTES = int(os.environ.get("HY4_XFER_PAYLOAD", "0"))
 
 
 def setup(mesh_device, cores, rung, timing=False):
@@ -43,7 +49,8 @@ def setup(mesh_device, cores, rung, timing=False):
     if ROWS == 16:
         assert cores == 8
         tt.REDUCE = list(REDUCE16)
-    return tt.Setup(mesh_device, rung, timing=timing, payload=tt.PAYLOAD * ROWS // 8, pair_sum=PAIR_SUM, split=SPLIT)
+    payload = PAYLOAD_BYTES or tt.PAYLOAD * ROWS // 8
+    return tt.Setup(mesh_device, rung, timing=timing, payload=payload, pair_sum=PAIR_SUM, split=SPLIT)
 
 
 @galaxy
@@ -66,7 +73,9 @@ def test_exact(mesh_device, cores, rung):
 @galaxy
 @pytest.mark.parametrize("cores", [4, 8], ids=["r4", "r8"])
 def test_latency(mesh_device, cores):
-    rung = "galaxy"
+    rung = LAT_RUNG
+    if tp.is_mock() and tt.RUNGS[rung] is not None:
+        pytest.skip("the mock runs whole-mesh programs only")
     if tp.is_mock():
         setup(mesh_device, cores, rung, timing=True).run()
         return
@@ -89,7 +98,7 @@ def test_latency(mesh_device, cores):
             x_sent = tt.us(hub[1] - hub[0])
             stage = lambda i: [round(tt.us(r[i] - r[0]), 1) for r in reds]
             logger.info(
-                f"HY4_G50 xfer {cores} reduce cores, {ROWS} rows, pair_sum {PAIR_SUM}, 8x4: {out[(False, 8)]:.1f} us per call with 8 calls per trace, "
+                f"HY4_G50 xfer {cores} reduce cores, {ROWS} rows, pair_sum {PAIR_SUM}, {'8x4' if rung == 'galaxy' else 'rung ' + rung}, payload {s.payload} B: {out[(False, 8)]:.1f} us per call with 8 calls per trace, "
                 f"{out[(False, 1)]:.1f} as a trace of its own (stamped build {out[(True, 8)]:.1f} / {out[(True, 1)]:.1f}); "
                 f"X1' sent and the root's own copy counted {x_sent:.1f}; per root reduce core, us from its start: stage 1 "
                 f"landed {stage(1)}, stage 2 landed {stage(2)}, F written {stage(3)}; X6 from the root's x to F "
