@@ -36,8 +36,8 @@ GPR_DUMP_BYTES = GPR_DUMP_WORDS * GPR_BYTES
 
 # ckernel_gpr_map.h temporaries: path-dependent intermediates, not configuration state.
 SCRATCH_GPRS = {
-    # TMP0, TMP1, TMP_LO, TMP_HI
-    TensixThread.UNPACK: frozenset({12, 13, 18, 19}),
+    # TMP0, TMP1, TMP2, TMP3 (the last two on Blackhole only), TMP_LO, TMP_HI
+    TensixThread.UNPACK: frozenset({12, 13, 14, 15, 18, 19}),
     # TMP0
     TensixThread.MATH: frozenset({60}),
     # TEMP_TILE_OFFSET, TMP0, TMP1, TMP_LO, TMP_HI

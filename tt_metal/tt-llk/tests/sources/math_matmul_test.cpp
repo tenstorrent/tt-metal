@@ -21,6 +21,7 @@ std::uint32_t math_sync_tile_dst_index = 0;
 
 #ifdef LLK_TRISC_UNPACK
 
+#include "llk_lib_unpack_wrappers.h"
 #include "llk_unpack_AB_matmul.h"
 #include "llk_unpack_common.h"
 
@@ -65,7 +66,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             num_faces_A, // in0
             TILE_SIZE_UNPACK_B,
             TILE_SIZE_UNPACK_A);
-        _llk_unpack_AB_matmul_init_<>(
+        _llk_unpack_AB_matmul_init_<0 /*kernel_broadcast_a*/, 0 /*kernel_broadcast_b*/, MATMUL_K_STREAM>(
             UNPACK_TRANSPOSE_FACES,
             CT_DIM,
             RT_DIM,
@@ -95,20 +96,31 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
-                    for (std::uint32_t j = 0; j < KT_DIM; j++)
+                    // in1 is KT_DIM rows of in1_k_stride tiles in L1, of which the block multiplies the first CT_DIM
+                    const std::uint32_t in1_k_stride = CT_DIM + MATMUL_IN1_K_PAD;
+                    if constexpr (MATMUL_K_STREAM)
                     {
-                        _llk_unpack_AB_matmul_<>(
-                            L1_ADDRESS(buffer_A[0]),
-                            L1_ADDRESS(buffer_B[0]),
-                            j,
-                            j * CT_DIM,
-                            TILE_SIZE_UNPACK_B,
-                            TILE_SIZE_UNPACK_A,
-                            PARTIAL_FACE_B,
-                            PARTIAL_FACE_A,
-                            CT_DIM,
-                            RT_DIM,
-                            KT_DIM);
+                        // K stream: the block's KT_DIM K steps in one call
+                        _llk_unpack_AB_matmul_k_stream_wrapper_<MATMUL_K_STREAM>(
+                            L1_ADDRESS(buffer_A[0]), L1_ADDRESS(buffer_B[0]), TILE_SIZE_UNPACK_B, TILE_SIZE_UNPACK_A, CT_DIM, RT_DIM, KT_DIM, in1_k_stride);
+                    }
+                    else
+                    {
+                        for (std::uint32_t j = 0; j < KT_DIM; j++)
+                        {
+                            _llk_unpack_AB_matmul_<>(
+                                L1_ADDRESS(buffer_A[0]),
+                                L1_ADDRESS(buffer_B[0]),
+                                j,
+                                j * in1_k_stride,
+                                TILE_SIZE_UNPACK_B,
+                                TILE_SIZE_UNPACK_A,
+                                PARTIAL_FACE_B,
+                                PARTIAL_FACE_A,
+                                CT_DIM,
+                                RT_DIM,
+                                KT_DIM);
+                        }
                     }
                 }
             }

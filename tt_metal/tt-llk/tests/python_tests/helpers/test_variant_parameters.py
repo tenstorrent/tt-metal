@@ -125,6 +125,26 @@ class MATMUL_ROW_MOP(TemplateParameter):
 
 
 @dataclass
+class MATMUL_K_STREAM(TemplateParameter):
+    """Blackhole matmul: unpack a block's K steps as one instruction stream instead of one unpack call per K step."""
+
+    k_stream: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool MATMUL_K_STREAM = {str(self.k_stream).lower()};"
+
+
+@dataclass
+class MATMUL_IN1_K_PAD(TemplateParameter):
+    """Matmul: tile columns in1 has in L1 beyond the ct_dim the block multiplies, so its K steps are ct_dim + in1_k_pad tiles apart."""
+
+    in1_k_pad: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr std::uint32_t MATMUL_IN1_K_PAD = {self.in1_k_pad};"
+
+
+@dataclass
 class ADDRMOD_CALLER_SCOPED(TemplateParameter):
     """Scalar-block multiply: the kernel brackets its executes with the addrmod set/restore helpers."""
 

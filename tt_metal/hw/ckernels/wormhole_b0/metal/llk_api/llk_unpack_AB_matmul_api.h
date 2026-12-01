@@ -19,6 +19,8 @@ inline void llk_unpack_AB_matmul_set_in1_column_stride(
     _llk_unpack_AB_matmul_set_in1_column_stride_(tile_size, stride_tiles);
 }
 
+// K_STREAM: must be false, see _llk_unpack_AB_matmul_init_.
+template <bool K_STREAM = false>
 __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
     const std::uint32_t operandA,
     const std::uint32_t operandB,
@@ -66,7 +68,7 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
         StateVal<Operand<Exu::Unpack>::NumFacesA>(unpA_num_faces),
         StateVal<Operand<Exu::Unpack>::NumFacesB>(unpB_num_faces)));
 
-    _llk_unpack_AB_matmul_init_(
+    _llk_unpack_AB_matmul_init_<0 /*kernel_broadcast_a*/, 0 /*kernel_broadcast_b*/, K_STREAM>(
         transpose,
         ct_dim,
         rt_dim,
