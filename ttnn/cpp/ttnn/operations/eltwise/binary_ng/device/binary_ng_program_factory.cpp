@@ -1621,16 +1621,16 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
         use_llk_bcast = false;
     }
 
-    // On Blackhole, MOVB2D into an FP32 Dst corrupts non-32-bit sources (BH Issue #449). ROW broadcasts use MOVB2D;
-    // SCALAR (ELWADD under FP32 Dst) falls back too.
+    // On Blackhole, MOVB2D into an FP32 Dst corrupts non-32-bit sources (BH Issue #449), so ROW broadcasts fall back.
+    // SCALAR takes ELWADD under an FP32 Dst, which loses NaN and -0.0, so it keeps the reader broadcast too.
     if (use_llk_bcast && fp32_dest_acc_en) {
         if (arch == tt::ARCH::BLACKHOLE) {
             auto sbt = operation_attributes.subtile_broadcast_type;
-            bool uses_movb2d =
+            bool falls_back =
                 (sbt == SubtileBroadcastType::SCALAR_A || sbt == SubtileBroadcastType::SCALAR_B ||
                  sbt == SubtileBroadcastType::ROW_A || sbt == SubtileBroadcastType::ROW_B ||
                  sbt == SubtileBroadcastType::ROW_A_COL_B || sbt == SubtileBroadcastType::ROW_B_COL_A);
-            if (uses_movb2d) {
+            if (falls_back) {
                 use_llk_bcast = false;
             }
         }

@@ -30,7 +30,11 @@ template <bool is_bcast, bool flush_zeros = false>
 ALWI void load_operand(const uint32_t dfb_id, const uint32_t dst_index) {
     if constexpr (is_bcast) {
         reconfig_data_format(dfb::in_a, dfb_id, dfb::in_a, dfb_id);
-        unary_bcast_init<BroadcastType::ROW, DST_ACCUM_MODE, false, !flush_zeros>(dfb_id);
+        unary_bcast_init<
+            BroadcastType::ROW,
+            DST_ACCUM_MODE,
+            false /*exact_col_bcast*/,
+            !flush_zeros /*keep_zero_sign*/>(dfb_id);
         unary_bcast<BroadcastType::ROW>(dfb_id, 0, dst_index);
         reconfig_data_format(dfb_id, dfb::in_a, dfb_id, dfb::in_a);
     } else {
