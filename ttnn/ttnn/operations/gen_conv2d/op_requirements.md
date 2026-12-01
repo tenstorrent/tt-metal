@@ -501,3 +501,58 @@ the free L1. The 23 calls pass through gen_conv2d_impl at l1_small_size 0 / 1638
 fp32 tt_forge_sweep tests are Refinement 8's refusal (fp32 with a 16-bit DEST, EXCLUSIONS). Their L1 plan passes with fp32
 accumulation. The probe conv028[width] passes. Plans for cells that fit are unchanged: the plan lines of the golden sharded slice are
 identical before and after, and the DRAM cells' free L1 exceeds the fixed share. Device times were therefore not re-measured.
+
+### [ ] Refinement 10 — The native parity gaps found by tt-metal's own conv2d tests
+
+**Type**: generality (API parity)
+
+**Goal**: tt-metal's own conv2d tests at this commit (unit `tests/ttnn/unit_tests/operations/conv/test_conv2d.py`,
+nightly `tests/ttnn/nightly/unit_tests/operations/conv/test_conv2d.py` and `test_conv2d_sweeps.py`: 4678 items) were
+run after Refinement 9 with the swap plugin (`ttnn.conv2d = gen_conv2d`; prepare_conv_* native). With the native op
+they give 3962 passed, 716 skipped by the tests, 0 failed. With this op: 3622 passed, 716 skipped, 340 failed. Every
+failure with its message is in `tests/ttnn/unit_tests/operations/gen_conv2d/native_swap_failures.json`. Close them:
+
+1. **float32 with fp32_dest_acc_en False** (176: `test_tt_forge_sweep` 161, `test_resnet50_conv_wh_fp32` 12,
+   `test_dram_input_mm_conv` 2, `test_conv_fp32_accum_auto_default` 1, and the 3 fp32 tests among Refinement 9's 45):
+   the native op takes float32 operands with a 16-bit DEST compute config (its default config is exactly that). In the
+   native form, take fp32_dest_acc_en as a hint for float32 operands: run them with fp32 DEST, which is at least as
+   accurate. The registry EXCLUSION stays for `gen_conv2d_impl`.
+2. **deallocate_activation with a DRAM input** (88: `test_conv2d_act_dealloc`): the native op frees only an L1 input
+   ("Has no effect if input tensor is in DRAM", its docstring); the test asserts a DRAM input stays allocated and an
+   L1 (sharded) one is freed. Do the same.
+3. **Fused activations other than ReLU** (45: `test_conv_activation` 38, `test_conv_yolov10x` 4,
+   `test_silu_auto_shard_mm_conv` 2, `test_conv_packer_l1_acc_untilize_activation_without_bias` 1): SILU, GELU,
+   SIGMOID, TANH, SQRT from `conv_config.activation` (`ttnn.UnaryWithParam`). Apply them on DEST after the bias, before
+   the final pack (SFPU), on every output path (TILE and ROW_MAJOR out, every regime). Add each to
+   `SUPPORTED["activation"]` (and the golden helpers' reference already knows only relu: test them in unit tests
+   against torch). The tests' own tolerances apply (tanh / sigmoid lower). Any activation the native op takes beyond
+   these: probe and add if it is the same mechanism, else refuse with UnsupportedAxisValue.
+4. **No L1 plan fits** (25, `L1PlanError`): the native op runs these on the same device; the op must find a plan.
+   `test_conv2d_with_fold` 12 (patchify 16×16 / 32×32 kernels, C_in 3 / 320, TILE input, 224×224 and 512×672),
+   `test_conv2d_1kX1k` 6 (1024×1024, dilation 4 / 5, bf8, `l1_small_size` 16384), `test_tt_forge_sweep` 3 (80×80
+   320 → 320 3×3 stride 16; 224×224 / 384×512 3 → 768 32×32 stride 32), `test_conv2d_panoptic_110_cores` 2 and
+   `test_conv2d_ch_split_dram_panoptic_110_cores` 1 (32×64, 2048 → 256, bf8, `l1_small_size` 4096),
+   `test_conv_dram` 1 (1016×1016, 48 → 56, 3×3). Find what binds the smallest plan's footprint for each (a K-block that
+   cannot go below a whole tap, a window that holds full rows, a whole-K weight buffer, the output staging) and give
+   the planner a smaller fallback; the plans of cells that fit today stay as they are.
+5. **COL_MAJOR shard orientation** (3: `test_conv_bs_grid_pre_sharded` with `transpose_shard`): a BLOCK-sharded input
+   whose shard grid is column-major. Take it (the grid's roles of rows and columns swap).
+6. **L1 interleaved input** (2: `test_segformer_channel_padding`, input in `ttnn.L1_MEMORY_CONFIG`): read it through
+   the same accessor as DRAM interleaved.
+7. `test_conv2d_program_cache_keys_full_inner_dim` (1) checks the native op's program cache entries for a hint this op
+   ignores. It stays failing by design; record it.
+
+ttnn.conv2d, ttnn.prepare_conv_weights and prepare_conv_bias are in this tree: CALL them as black boxes (probes, unit
+tests). Do not read their sources (integrity rules).
+
+**Perf**: nothing here may cost device time on the paths that exist. One `generic_op` dispatch per call. Golden device
+time per case stays within 2% of the table in Refinement 8.
+
+**Done when**:
+- Items 1–6 pass with the swap plugin (`scripts/run_safe_pytest.sh -p
+  tests.ttnn.unit_tests.operations.gen_conv2d.native_swap_plugin <file>::<test>`), and the rest of the three files
+  keeps passing. The whole run is long (about an hour on one chip): run the failing tests and a sample of the rest.
+- Unit tests: the native-parity test gains the new forms (fp32 with a 16-bit DEST config, the activations on TILE and
+  ROW_MAJOR output, COL_MAJOR shards, L1 interleaved input, deallocate_activation on DRAM and L1 input) and a few of
+  item 4's shapes.
+- Golden 63/63, unit suites green, device times as above.
