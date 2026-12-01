@@ -9,22 +9,28 @@ waits for the next engine call: timed apart, after the prefill — "then ... aft
 usage: python -m qwen36_resident.tests.store_cost [--lengths 12288,32768] [--reps 3]
 """
 
-import argparse
-import faulthandler
-import sys
-import time
+import os
 
-import torch
+os.environ.setdefault(
+    "RESIDENT_PREFIX_CAPTURE", "1"
+)  # (the PP's capture buffers, as the batch profile has them: the store on the way)
 
-import ttnn
-from qwen36_resident import weights as Q
-from qwen36_resident.generator_vllm import PREFILL_CHUNKS
-from qwen36_resident.model import Dims, ResidentModel, State, is_attn
-from qwen36_resident.prefill.pp_prefill import PPPrefill
-from qwen36_resident.prefix_cache import PrefixCache
-from qwen36_resident.tests.e0_bringup import shuffled_tables
-from qwen36_resident.tests.long_ctx import close_mesh, open_mesh
-from qwen36_resident.vllm_rows import RowsEngine
+import argparse  # noqa: E402
+import faulthandler  # noqa: E402
+import sys  # noqa: E402
+import time  # noqa: E402
+
+import torch  # noqa: E402
+
+import ttnn  # noqa: E402
+from qwen36_resident import weights as Q  # noqa: E402
+from qwen36_resident.generator_vllm import PREFILL_CHUNKS  # noqa: E402
+from qwen36_resident.model import Dims, ResidentModel, State, is_attn  # noqa: E402
+from qwen36_resident.prefill.pp_prefill import PPPrefill  # noqa: E402
+from qwen36_resident.prefix_cache import PrefixCache  # noqa: E402
+from qwen36_resident.tests.e0_bringup import shuffled_tables  # noqa: E402
+from qwen36_resident.tests.long_ctx import close_mesh, open_mesh  # noqa: E402
+from qwen36_resident.vllm_rows import RowsEngine  # noqa: E402
 
 B = 8
 
