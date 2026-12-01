@@ -74,7 +74,7 @@ Rule: /home/smarton/fasth3/private/streaming/cuts/RULE.txt + /home/smarton/fasth
   then remove hook.hold. (The guard refuses a kill of that pid by hand.)
 - Wait probe: tt-project/t1081/probe1081.sh (score1081.rc, or 07:05 PST: the orders' deadline is 08:00 PST).
 
-## State, 03:30 PST 12-01 (run 3952: the 03:05 PST note taken in; all device jobs done)
+## State, 03:26 PST 12-01 (run 3952: the 03:05 PST note taken in; all device jobs done)
 - The 03:05 PST note (hook1081.sh uncommitted): already committed by run 3943 (419bc356a93d, 1829ec885a3e); `tp-commit --check`
   listed nothing of t1081 at 03:19 PST. Ack note sent 03:23 PST.
 - Device jobs, all ended clean (status completed, exit 0, crc-checked lossless copies): 834 o10 431.5 s, 843 o4 286.0 s,
@@ -82,8 +82,8 @@ Rule: /home/smarton/fasth3/private/streaming/cuts/RULE.txt + /home/smarton/fasth
   4 jobs, 1375.6 s = 22.9 box-minutes (plan: 4 jobs, about 28). No further job.
 - The chain driver of run 3931 is stopped (`ttp detach --stop`, 03:21 PST) and hook.hold is removed. Only score1081
   (run 3943, pid in data/t1081/timed.pid) is alive.
-- dddd-vs-ddds 4 s note sent 02:54 PST (data/t1081/dddd-4s.note). The 10 s cell is scored by the hook as soon as a slice
-  ends (dddd10, bgd10) and sends its own note; three failures wake the probe.
+- dddd-vs-ddds 4 s note sent 02:54 PST (data/t1081/dddd-4s.note). The 10 s cell's scoring started 03:24 PST (hook log: `dddd 10s starts`;
+  stages dddd10, bgd10) and sends its own note; three failures wake the probe.
 - VBench is the long step: one clip at a time (rule: never clips in parallel; no exabox in this task), 2.2 min a 4 s
   clip, about 4.2 min a 10 s clip (t1082's rows at the same load). Order after the first list (20 o64 4 s + 1 o32 4 s,
   ends about 03:40 PST): the cells' order. Estimate: overlap 10 s rows complete about 06:30 PST, overlap 4 s about
