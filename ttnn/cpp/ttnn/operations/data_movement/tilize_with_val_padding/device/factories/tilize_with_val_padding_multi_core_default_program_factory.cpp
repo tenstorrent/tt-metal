@@ -62,7 +62,6 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
     const KernelSpecName READER{"reader"};
     const KernelSpecName WRITER{"writer"};
     const KernelSpecName COMPUTE{"compute"};
-    const KernelSpecName COMPUTE_CLIFF{"compute_cliff"};
     const TensorParamName INPUT{"input"};
     const TensorParamName OUTPUT{"output"};
 
@@ -184,31 +183,29 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
         compute_hw = compute_gen2;
     }
 
-    // One KernelSpec per legacy compute KernelDescriptor: the per-group block count stays a CTA, so
-    // the two groups keep their distinct specialization instead of collapsing onto a runtime arg.
-    auto make_compute = [&](const KernelSpecName& unique_id, uint32_t per_core_block_cnt) {
-        return KernelSpec{
-            .unique_id = unique_id,
-            .source = "ttnn/cpp/ttnn/kernel/compute/tilize_metal2.cpp",
-            // O3 explicitly: the legacy ComputeConfigDescriptor set no opt_level and so resolved to
-            // O3, but Metal 2.0's type-agnostic CompilerOptions defaults to O2. Leaving it unset
-            // would drop a level on both compute specs' compile and link.
-            .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
-            .dfb_bindings =
-                {DFBBinding{
-                     .dfb_spec_name = IN,
-                     .accessor_name = "in",
-                     .endpoint_type = DFBEndpointType::CONSUMER,
-                 },
-                 DFBBinding{
-                     .dfb_spec_name = OUT,
-                     .accessor_name = "out",
-                     .endpoint_type = DFBEndpointType::PRODUCER,
-                 }},
-            .compile_time_args =
-                {{"per_core_block_cnt", per_core_block_cnt}, {"per_core_block_tile_cnt", num_tiles_per_row}},
-            .hw_config = compute_hw,
-        };
+    // per_core_block_cnt is a runtime arg, so the full cores and the cliff core
+    // share one compute kernel.
+    KernelSpec compute{
+        .unique_id = COMPUTE,
+        .source = "ttnn/cpp/ttnn/kernel/compute/tilize_metal2.cpp",
+        // O3 explicitly: the legacy ComputeConfigDescriptor set no opt_level and so resolved to
+        // O3, but Metal 2.0's type-agnostic CompilerOptions defaults to O2. Leaving it unset
+        // would drop a level on the compute spec's compile and link.
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {DFBBinding{
+                 .dfb_spec_name = IN,
+                 .accessor_name = "in",
+                 .endpoint_type = DFBEndpointType::CONSUMER,
+             },
+             DFBBinding{
+                 .dfb_spec_name = OUT,
+                 .accessor_name = "out",
+                 .endpoint_type = DFBEndpointType::PRODUCER,
+             }},
+        .compile_time_args = {{"per_core_block_tile_cnt", num_tiles_per_row}},
+        .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
+        .hw_config = compute_hw,
     };
 
     /* RUNTIME ARGS */
@@ -228,6 +225,7 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
     ProgramRunArgs run_args;
     KernelRunArgs reader_ra{.kernel = READER};
     KernelRunArgs writer_ra{.kernel = WRITER};
+    KernelRunArgs compute_ra{.kernel = COMPUTE};
 
     const auto cores = corerange_to_cores(available_grid);
     for (uint32_t i = 0; i < ncores; ++i) {
@@ -286,29 +284,30 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
         // writer runtime args
         AddRuntimeArgsForNode(
             writer_ra.runtime_arg_values, core, {{"num_pages", num_tiles_per_core}, {"start_id", tile_start_id}});
+        AddRuntimeArgsForNode(compute_ra.runtime_arg_values, core, {{"per_core_block_cnt", nblocks_per_core_local}});
 
         tile_start_id += num_tiles_per_core;
     }
 
     spec.kernels.push_back(std::move(reader));
     spec.kernels.push_back(std::move(writer));
+    spec.kernels.push_back(std::move(compute));
     // WorkUnitSpecs may not overlap in their target nodes, so the reader and writer — which legacy
     // placed on all_cores — ride along in each compute group's work unit instead of getting one of
     // their own. The union of the two groups is exactly all_cores (see split_blocks_for_tilize), so
     // their placement is unchanged.
     if (!core_range.empty()) {
-        spec.kernels.push_back(make_compute(COMPUTE, nblocks_per_core));
         spec.work_units.push_back(
             WorkUnitSpec{.name = "main", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = core_range});
     }
     if (has_cliff) {
-        spec.kernels.push_back(make_compute(COMPUTE_CLIFF, nblocks_per_core_cliff));
-        spec.work_units.push_back(WorkUnitSpec{
-            .name = "cliff", .kernels = {READER, WRITER, COMPUTE_CLIFF}, .target_nodes = core_range_cliff});
+        spec.work_units.push_back(
+            WorkUnitSpec{.name = "cliff", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = core_range_cliff});
     }
 
     run_args.kernel_run_args.push_back(std::move(reader_ra));
     run_args.kernel_run_args.push_back(std::move(writer_ra));
+    run_args.kernel_run_args.push_back(std::move(compute_ra));
 
     run_args.tensor_args.emplace(INPUT, TensorArgument{a.mesh_tensor()});
     run_args.tensor_args.emplace(OUTPUT, TensorArgument{output.mesh_tensor()});
