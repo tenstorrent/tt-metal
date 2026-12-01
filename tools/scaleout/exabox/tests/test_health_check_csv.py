@@ -48,6 +48,22 @@ class TestTestsPhaseRows(unittest.TestCase):
         for name in ("gddr_full", "deployment_binary_present"):
             self.assertEqual((rows[name]["executed"], rows[name]["is_covered"]), (0, 0), name)
 
+    def test_the_detail_of_a_stage_check_is_kept_past_the_default_cut(self):
+        long = "x" * 200
+        phases = {
+            "busbar": Check(name="busbar_qb", status=FAIL, ip="asic", details=long),
+            "links": Check(name="links_pair", status=FAIL, ip="eth", details=long),
+            "tray_power": Check(name="tray_power", status=WARN, ip="board", details=long),
+            "snapshot": Check(name="pcie_enum_count", status=FAIL, ip="pcie", details=long),
+        }
+        built = []
+        for name, check in phases.items():
+            built.append(Phase(name=name))
+            built[-1].add(check)
+        rows, _ = _analyze(*built)
+        for check in phases.values():
+            self.assertEqual(len(rows[check.name]["details_short"]), 200, check.name)
+
 
 def _device(tray: int, asic: int, gen: int = 5) -> dict:
     board = {"bus_id": expected_bdf(tray, asic), "board_id": BOARD_ID_PREFIX_REVC + "0000", "dram_status": True}
