@@ -1,0 +1,82 @@
+RULE for "a setting of ours gives Chili's marks" (FastH3 task 1073, chat message 1948)
+Written 19:59 PST 2026-11-30, before any clip of this task was opened or measured. The numbers below come from
+task 1068's records only (size-matched/rows.jsonl, widths.json), by tt-project/t1073/ref1073.py.
+
+QUESTION
+Does any setting of ours on record draw the hedgehog the way Chili's model does: larger, darker, with coarser
+and quieter belly fur? If one does, it is the direction to debug. If none does, the answer is the list of
+model-call inputs our records never varied.
+
+CLIPS (all on record, nothing rendered)
+ours:    every text-to-video hedgehog clip (case 4) under /home/smarton/fasth3/private/fine-noise and
+         /home/smarton/fasth3/private/dense-parity-v1t, seeds 42 and 43. Wording s4 of orbit-slow.json decides;
+         clips of the same case at another camera wording are listed apart and can only give an indication.
+         Copies of one render (same sha256, or the same job's frames at another export) count once.
+Chili's: task 1068's 15 text-to-video clips, as measured there. No Chili clip is measured again.
+control: task 1068's four clips of ours (10Eros-Max v1.0 Turbo, dense, 6 and 8 forwards, seeds 42 and 43).
+A setting = model file, forwards, sampler and sigma list, attention mode, render size, code base (ltx-rt, main,
+torch), and any other switch its record names. Every row names its attention mode and its export.
+
+THE FOUR MARKS (per clip, frames 0-80, as task 1068 amendment 1)
+ W  larger: the hedgehog's width in px at its widest, spines in, arms out, frame 0. An AI look on stills with a
+    px ruler (about +-10%). For a frame not 1344 px wide: x 1344 / frame width.
+ L  darker: mean luma (0-255) of the belly-fur windows, median over the clip's windows.
+ P  coarser: strand pitch in px, task 1068's E1 and E5 (pitch1068.py), median over the clip's windows; x 1344 /
+    frame width for other frame sizes.
+ N  quieter fur, at one export and at equal brightness: bandnoise.py band 1 (1-3 px), F = flicker, A = amplitude,
+    per belly window. r_F (r_A) of a window = its F (A) / the median F (A) of Chili's text-to-video windows whose
+    luma is within 10% of the window's (at least 3 such windows from at least 2 Chili clips, else no reading).
+    The clip's r_F, r_A = median over its windows. Raw F and A are printed beside; they decide nothing.
+Belly windows: 96x96 px, only fur at frames 0, 40 and 80, marked by an AI look on stills and checked by a second
+AI look on full-size crops, both before any number of that clip is read (as task 1068).
+
+REFERENCE (per-clip medians on record)        control (4 clips)   Chili's (15 clips)   Chili's / control   half-way
+ W  width px                                       245                 345                 1.41             291
+ L  belly luma                                      98.3                86.7               0.88              92.3
+ P  pitch px, E1 / E5                               7.0 / 8.0          11.1 / 11.0         1.59 / 1.37        8.8 / 9.4
+ N  r_F / r_A at equal brightness                   1.15 / 1.28         1.00 (by construction; single clips 0.79-1.19)
+    raw F / A                                       3.05 / 4.69         2.41 / 3.24        0.79 / 0.69
+half-way = the geometric mean of the control's and Chili's value: nearer to Chili's than to ours.
+
+A MARK IS "NEAR CHILI'S" ON A CLIP WHEN
+ W  width >= 291 px
+ L  belly luma <= 92.3
+ P  E1 >= 8.8 px and E5 >= 9.4 px (both, so one stray reading does not decide)
+ N  r_F <= 1.10 and r_A <= 1.10, read only on a 1344x768 clip at the one export (below)
+Self-check on the records, before anything new is measured: the control passes none (W 0/4, L 0/4, P 0/4, N 0/4).
+Chili's own clips pass W 14/14, P 14/15, L 11/15, N 10/14 (each clip's fur against the other Chili clips).
+So W is the sharpest mark, L and N the weakest: one clip passing L or N alone is inside Chili's own spread.
+
+VERDICT, per setting
+ "gives Chili's marks"   all four marks near, on seed 42 and on seed 43.
+ "comes near" (a lead)   W near on both seeds, or any two of the four marks near on both seeds (the same two).
+ "does not"              anything else.
+ A setting with one seed on record, or at another camera wording, or measured by another export for N, can at
+ most be "an indication" of the same grade; it is named, with what is missing.
+ Seeds 44 and 45, where on record, are printed beside and decide nothing.
+ The closure of each mark is printed for every clip: ln(clip / control) / ln(Chili's / control); 0 = our control,
+ 1 = Chili's median.
+ The overall answer names every setting that "gives" or "comes near", or says "none".
+
+EXPORT (message id 1875: arms compared at one export only)
+The one export is x264 veryfast crf 17, no sharpen, encoded from lossless frames: that of the control. Chili's
+files are its own (x264 crf 17 by task 1064's reading of them; no lossless frames of Chili's exist).
+ - A render with lossless frames or a crf 17 no-sharpen file on record is read at that export (a lossless file's
+   first 81 frames are encoded with those settings in a scratch folder).
+ - A render on record only at another export (/v1: ultrafast crf 20; web: veryfast crf 17 with unsharp 1.0;
+   grain or sharpen variants) gets W, L and P only; its F / A are printed in brackets and N is not judged.
+ - Export variants of a render that is already read at the one export are not rows.
+
+OTHER FRAME SIZES
+A clip whose frame is not 1344x768 gets W and P scaled to a 1344 px wide frame and L as read. N is not judged
+(the 1-3 px band holds other detail at another pixel scale); F / A are printed in brackets.
+
+WIDTH LOOK, gate
+The look that reads W also reads, without being told their values, the 4 control clips and 4 of Chili's clips
+(chili-cals4-s42, chili-s43, chili-s44, chili-sq-slo-s42). It must read each within 10% of widths.json and the
+median of Chili's four over the control's four within 10% of 1.41. If it fails, W is read again by a second look;
+if that fails too, W is reported as "no valid width" and the verdict is taken on L, P and N alone, said so.
+
+LIMITS, said in every result
+Every look at a picture here is an AI look on stills. Nobody has watched the clips play unless a person did.
+This rule finds a direction among settings on record; it proves no cause.
