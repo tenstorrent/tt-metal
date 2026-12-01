@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""fastd.py (the dispatcher of the fast server) against a stand-in worker: no device, no ttnn, no lock of the board.
+
+    python3 test_fast_host.py        (standard library only; also collectable by pytest)
+
+Each test starts a fastd of its own in a temporary directory (socket, logs, LIFE file, lock file, marker) with short
+times: the queue's order by priority, a window's reuse and its close when idle, the answers during a serving life,
+the BOARD DOWN marker after a reported timeout / a worker that died with the device open / a worker that does not
+answer (never killed), ONE SIGTERM (the request in the worker finishes, the rest is answered "stopping"), and the
+yield to another line's job that has the lock file open.
+"""
+
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FASTD = os.path.join(HERE, "..", "fastd.py")
+RUN_BASE = f"/run/user/{os.getuid()}" if os.path.isdir(f"/run/user/{os.getuid()}") else "/tmp"
+
+
+class Daemon:
+    def __init__(self, **env):
+        self.dir = tempfile.mkdtemp(prefix="hy4fast_test_")
+        self.life = os.path.join(self.dir, "LIFE.txt")
+        self.lock = os.path.join(self.dir, "galaxy.lock")
+        self.down = os.path.join(self.dir, "BOARD_DOWN")
+        with open(self.life, "w") as f:
+            f.write("LIFE: none\n")
+        open(self.lock, "w").close()
+        window = os.path.join(self.dir, "window.sh")
+        with open(window, "w") as f:
+            f.write(f'#!/bin/bash\nexec /usr/bin/python3 {HERE}/fake_worker.py "$2"\n')
+        os.chmod(window, 0o755)
+        self.env = dict(
+            PATH=os.environ["PATH"],
+            HOME=os.environ.get("HOME", "/tmp"),
+            HY4_FAST_RUN=tempfile.mkdtemp(prefix="hy4fast_t", dir=RUN_BASE),  # (a socket path is at most 107 bytes)
+            HY4_FAST_LOGS=self.dir,
+            HY4_FAST_LOCK=self.lock,
+            HY4_FAST_LIFE=self.life,
+            HY4_FAST_DOWN=self.down,
+            HY4_FAST_DIRTY=os.path.join(self.dir, "dirty"),
+            HY4_FAST_WINDOW=window,
+            HY4_FAST_IDLE="1",
+            HY4_FAST_CAP="2",
+            HY4_FAST_HOLD="3",
+            HY4_FAST_BUDGET="2",
+            HY4_FAST_CPUS=",".join(str(c) for c in sorted(os.sched_getaffinity(0))),
+        )
+        self.env.update(env)
+        self.sock = os.path.join(self.env["HY4_FAST_RUN"], "fastd.sock")
+        self.proc = subprocess.Popen(
+            [sys.executable, FASTD], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT
+        )
+        for _ in range(100):
+            if os.path.exists(self.sock):
+                break
+            time.sleep(0.05)
+        assert os.path.exists(self.sock), "fastd did not come up"
+
+    def ask(self, timeout=30, **msg):
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(self.sock)
+        s.sendall((json.dumps(msg) + "\n").encode())
+        s.settimeout(timeout)
+        buf = b""
+        while b"\n" not in buf:
+            data = s.recv(65536)
+            if not data:
+                break
+            buf += data
+        s.close()
+        return json.loads(buf.split(b"\n", 1)[0]) if buf else None
+
+    def run(self, **opts):
+        prio = opts.pop("prio", 2)
+        return self.ask(op="run", cell="fake", root="/", mode="check", prio=prio, opts=opts)
+
+    def status(self):
+        return self.ask(op="status")
+
+    def later(self, results, key, **opts):
+        t = threading.Thread(target=lambda: results.__setitem__(key, self.run(**opts)))
+        t.start()
+        return t
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGTERM)
+        rc = self.proc.wait(timeout=20)
+        shutil.rmtree(self.env["HY4_FAST_RUN"], ignore_errors=True)
+        return rc
+
+
+def test_window_reuse_and_idle():
+    d = Daemon()
+    try:
+        a, b = d.run(tag="a"), d.run(tag="b")
+        assert a["status"] == b["status"] == "ok" and (a["window"], b["window"]) == (1, 1), (a, b)
+        assert (a["window_served"], b["window_served"]) == (1, 2)
+        time.sleep(2.0)  # (idle 1 s: the window closes)
+        st = d.status()
+        assert st["window"] is None and st["last_window"]["rc"] == 0 and st["down"] is None, st
+        c = d.run(tag="c")
+        assert c["window"] == 2 and c["window_served"] == 1, c
+    finally:
+        assert d.stop() == 0
+
+
+def test_priority_order():
+    d = Daemon()
+    try:
+        results, order = {}, []
+        first = d.later(results, "slow", sleep=1.0, tag="slow")
+        time.sleep(0.4)  # (the slow one is in the worker; the next three wait in the queue)
+        threads = []
+        for prio in (3, 2, 1):
+            threads.append(d.later(results, prio, prio=prio, tag=str(prio)))
+            time.sleep(0.1)
+        for t in [first] + threads:
+            t.join()
+        order = sorted((1, 2, 3), key=lambda p: results[p]["window_served"])
+        assert order == [1, 2, 3], {p: results[p]["window_served"] for p in (1, 2, 3)}
+    finally:
+        assert d.stop() == 0
+
+
+def test_life():
+    d = Daemon()
+    try:
+        results = {}
+        slow = d.later(results, "slow", sleep=1.0)
+        time.sleep(0.4)
+        queued = d.later(results, "queued")
+        time.sleep(0.1)
+        with open(d.life, "a") as f:
+            f.write("LIFE: a serving life\n")
+        slow.join(), queued.join()
+        assert results["slow"]["status"] == "ok", results["slow"]  # (the request in the worker is finished)
+        assert results["queued"]["status"] == "life", results["queued"]
+        assert d.run()["status"] == "life"
+        time.sleep(0.6)
+        assert d.status()["window"] is None  # (closed at once, not after the idle time)
+        with open(d.life, "a") as f:
+            f.write("LIFE: none\n")
+        assert d.run()["status"] == "ok"
+    finally:
+        assert d.stop() == 0
+
+
+def test_hang_marks_down():
+    d = Daemon()
+    try:
+        r = d.run(behave="hang")
+        assert r["status"] == "hang", r
+        time.sleep(0.5)
+        assert os.path.exists(d.down) and "device timeout in request" in open(d.down).read()
+        assert d.run()["status"] == "board_down"
+        os.unlink(d.down)
+        assert d.run()["status"] == "ok"  # (the marker is the only memory of it: removed by hand after the reset)
+    finally:
+        assert d.stop() == 0
+
+
+def test_died_with_device_open():
+    d = Daemon()
+    try:
+        r = d.run(behave="die")
+        assert r["status"] == "error" and "exited" in r["error"]["message"], r
+        assert "without closing the device" in open(d.down).read()
+        assert d.run()["status"] == "board_down"
+    finally:
+        assert d.stop() == 0
+
+
+def test_no_answer_is_not_killed():
+    d = Daemon()
+    try:
+        r = d.run(behave="stuck")  # (budget 2 s)
+        assert r["status"] == "hang", r
+        st = d.status()
+        pid = st["window"]["pid"]
+        assert "has not answered request" in open(d.down).read()
+        os.kill(pid, 0)  # (alive: fastd did not kill it)
+        assert d.stop() == 0  # (fastd leaves; the worker stays)
+        os.kill(pid, 0)
+        os.kill(pid, signal.SIGKILL)  # (the stand-in only)
+    finally:
+        d.stop()
+
+
+def test_sigterm_finishes_the_request():
+    d = Daemon()
+    results = {}
+    slow = d.later(results, "slow", sleep=1.0)
+    time.sleep(0.4)
+    queued = d.later(results, "queued")
+    time.sleep(0.1)
+    d.proc.send_signal(signal.SIGTERM)
+    slow.join(), queued.join()
+    assert results["slow"]["status"] == "ok", results["slow"]
+    assert results["queued"]["status"] == "stopping", results["queued"]
+    assert d.proc.wait(timeout=20) == 0
+    assert not os.path.exists(d.sock) and not os.path.exists(d.down)
+    d.stop()
+
+
+def test_leak_ends_the_window():
+    d = Daemon()
+    try:
+        a = d.run(behave="leak")
+        b = d.run()
+        assert a["status"] == "ok" and a["window"] == 1 and b["window"] == 2, (a, b)
+    finally:
+        assert d.stop() == 0
+
+
+def test_yield_to_a_waiting_job():
+    d = Daemon(HY4_FAST_IDLE="30")
+    waiter = None
+    try:
+        assert d.run()["window"] == 1
+        waiter = subprocess.Popen(["/bin/bash", "-c", f'exec 9>>"{d.lock}"; exec sleep 60'], start_new_session=True)
+        t0, longest, r = time.time(), 0.0, None
+        while time.time() - t0 < 25:
+            t1 = time.time()
+            r = d.run()  # (requests keep the window busy: it must close all the same)
+            longest = max(longest, time.time() - t1)
+            assert r["status"] == "ok", r
+            if r["window"] == 2:
+                break
+            time.sleep(0.2)
+        st = d.status()
+        assert r["window"] == 2 and st["last_window"]["n"] == 1, (r, st)
+        assert st["last_window"]["why"].startswith("yield") and st["last_window"]["rc"] == 0, st
+        assert 2.0 <= st["last_window"]["age_s"] < 14.0, st  # (cap 2 s, the scan every 5 s)
+        # the request that met the closing window was held back: nobody holds the lock here, so the hold time passed
+        assert longest >= 2.5, longest
+    finally:
+        if waiter is not None:
+            waiter.kill()
+        assert d.stop() == 0
+
+
+if __name__ == "__main__":
+    failed = 0
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            t0 = time.time()
+            try:
+                fn()
+                print(f"PASSED {name} ({time.time() - t0:.1f} s)")
+            except Exception as e:  # noqa: BLE001
+                failed += 1
+                import traceback
+
+                traceback.print_exc()
+                print(f"FAILED {name}: {e!r}")
+    print(f"{'FAILED' if failed else 'ALL PASSED'}: {failed} failed")
+    sys.exit(1 if failed else 0)

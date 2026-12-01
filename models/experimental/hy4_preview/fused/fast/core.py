@@ -1,0 +1,268 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""What every cell of the fast server shares: a candidate (a directory of sources and the hash of its bundle), the
+scope of a request (everything it allocated, freed whatever happens), the allocator's state as a comparable value,
+the comparison in every bit, a trace's capture and timing.
+
+A CANDIDATE is a tree's root (a kernel-agent slot, a worktree, the server's own tree). A cell names the files of that
+tree its programs are built from (the BUNDLE); their content hash decides whether the process's caches may be used.
+"""
+
+from __future__ import annotations
+
+import gc
+import glob
+import hashlib
+import importlib.util
+import os
+import statistics
+import sys
+import time
+from types import SimpleNamespace
+
+import torch
+
+import ttnn
+
+MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))
+HANG_TEXTS = (
+    "TIMEOUT: device timeout",
+    "Timed out while waiting",
+    "device hang or timeout",
+    "Timeout waiting for",
+    "failed to initialize FW",
+    "unrecoverable",
+)
+
+
+def is_hang(text: str) -> bool:
+    return any(t in text for t in HANG_TEXTS)
+
+
+# ------------------------------------------------------------------------------------------------- candidate
+class Candidate:
+    """The files ``patterns`` (globs relative to ``root``) of a tree: their sorted list and one SHA-256 over
+    (relative path, content) of each."""
+
+    _modules: dict = {}
+    _serial = 0
+
+    def __init__(self, root: str, patterns):
+        self.root = os.path.realpath(root)
+        assert os.path.isdir(self.root), f"{root}: not a directory"
+        files = set()
+        for pattern in patterns:
+            files.update(p for p in glob.glob(os.path.join(self.root, pattern), recursive=True) if os.path.isfile(p))
+        self.files = sorted(files)
+        assert self.files, f"{self.root}: none of {list(patterns)} exists there"
+        h = hashlib.sha256()
+        for path in self.files:
+            rel = os.path.relpath(path, self.root).encode()
+            with open(path, "rb") as f:
+                data = f.read()
+            h.update(len(rel).to_bytes(4, "little") + rel + len(data).to_bytes(8, "little") + data)
+        self.sha = h.hexdigest()
+
+    def path(self, rel: str) -> str:
+        return os.path.join(self.root, rel)
+
+    def module(self, rel: str):
+        """The candidate's Python file ``rel`` as a module of its own (its ``__file__`` is the candidate's, so a
+        ``Path(__file__).parent / "kernels"`` in it names the candidate's kernels). One module object per content."""
+        key = (self.root, rel, self.sha)
+        mod = Candidate._modules.get(key)
+        if mod is None:
+            Candidate._serial += 1
+            name = f"hy4_fast_candidate_{Candidate._serial}"
+            spec = importlib.util.spec_from_file_location(name, self.path(rel))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            Candidate._modules[key] = mod
+        return mod
+
+    @classmethod
+    def forget_modules(cls):
+        cls._modules.clear()
+
+
+def load_helper(name: str, path: str):
+    """A file of the SERVER's tree as a module (the cold tests' own inputs, references and comparison)."""
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ------------------------------------------------------------------------------------------------- scope
+class Scope:
+    """Everything a request allocates on the device: tensors and traces, released in ``close`` in reverse order
+    whatever happened (a tensor already freed is skipped)."""
+
+    def __init__(self, device):
+        self.device = device
+        self.tensors = []
+        self.traces = []
+
+    def keep(self, out):
+        """``out``: a tensor or a tuple / list of tensors; returned as given."""
+        for t in out if isinstance(out, (tuple, list)) else (out,):
+            if t is not None:
+                self.tensors.append(t)
+        return out
+
+    def capture(self, fn):
+        """``fn`` captured as a trace: (trace id, what ``fn`` returned). Both belong to the scope."""
+        tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+        try:
+            try:
+                outs = self.keep(fn())
+            finally:
+                ttnn.end_trace_capture(self.device, tid, cq_id=0)
+        except BaseException:
+            try:
+                ttnn.release_trace(self.device, tid)
+            except Exception:
+                pass
+            raise
+        self.traces.append(tid)
+        return tid, outs
+
+    def close(self):
+        problems = []
+        for tid in reversed(self.traces):
+            try:
+                ttnn.release_trace(self.device, tid)
+            except Exception as e:  # noqa: BLE001
+                problems.append(f"release_trace: {str(e)[:200]}")
+        self.traces.clear()
+        for t in reversed(self.tensors):
+            try:
+                if t.is_allocated():
+                    ttnn.deallocate(t)
+            except Exception as e:  # noqa: BLE001
+                problems.append(f"deallocate: {str(e)[:200]}")
+        self.tensors.clear()
+        return problems
+
+
+# ------------------------------------------------------------------------------------------------- allocator
+_BUFFER_TYPES = ("DRAM", "L1", "L1_SMALL", "TRACE")
+
+
+def memory_state(device) -> dict:
+    """The allocator's state as a value that is equal exactly when nothing was left behind: per buffer type the
+    bytes allocated a bank, the largest free block a bank and a hash of the block table (addresses and sizes)."""
+    out = {}
+    for name in _BUFFER_TYPES:
+        view = ttnn.get_memory_view(device, getattr(ttnn.BufferType, name))
+        table = hashlib.sha1(repr(view.block_table).encode()).hexdigest()[:16]
+        out[name] = [
+            int(view.total_bytes_allocated_per_bank),
+            int(view.largest_contiguous_bytes_free_per_bank),
+            table,
+        ]
+    return out
+
+
+def collect():
+    gc.collect()
+
+
+# ------------------------------------------------------------------------------------------------- comparison
+def bits(t: torch.Tensor) -> torch.Tensor:
+    """The values' bit patterns (the cold tests' ``bits``): bf16 as int16, everything else as fp32's int32."""
+    t = t.contiguous()
+    return t.view(torch.int16) if t.dtype == torch.bfloat16 else t.float().contiguous().view(torch.int32)
+
+
+def digest(t: torch.Tensor) -> str:
+    return hashlib.sha256(bits(t).numpy().tobytes()).hexdigest()
+
+
+class Ref:
+    """A reference kept on the host: the tensor as downloaded, its bit patterns and their SHA-256."""
+
+    def __init__(self, name: str, host: torch.Tensor):
+        self.name = name
+        self.host = host
+        self.bits = bits(host)
+        self.sha = hashlib.sha256(self.bits.numpy().tobytes()).hexdigest()
+
+
+def compare(ref: Ref, got: torch.Tensor, tag: str) -> dict:
+    """``got`` against the reference IN EVERY BIT. Equal: one memory compare. Not equal: how many values, how many
+    rows, the first differing place with both bit patterns, the largest difference."""
+    gb = bits(got)
+    out = {"name": ref.name, "tag": tag, "of": int(ref.bits.numel())}
+    if gb.shape != ref.bits.shape:
+        out.update(equal=False, n=out["of"], shape=[list(ref.bits.shape), list(gb.shape)])
+        out["line"] = f"{tag} {ref.name}: shape {list(gb.shape)} is not the reference's {list(ref.bits.shape)}"
+        return out
+    if torch.equal(gb, ref.bits):
+        out.update(equal=True, n=0)
+        out["line"] = f"{tag} {ref.name}: 0 of {out['of']} values differ in a bit"
+        return out
+    differ = gb != ref.bits
+    n = int(differ.sum())
+    flat = int(torch.nonzero(differ.reshape(-1))[0])
+    index = [int(v) for v in torch.unravel_index(torch.tensor(flat), differ.shape)]
+    d = (ref.host.float() - got.float()).abs()
+    d = torch.where(torch.isfinite(d), d, torch.zeros_like(d))
+    rows = int(differ.reshape(-1, differ.shape[-2], differ.shape[-1]).any(dim=-1).sum())
+    mask = (1 << (8 * gb.element_size())) - 1
+    out.update(
+        equal=False,
+        n=n,
+        rows=rows,
+        first=dict(
+            index=index,
+            want=f"{int(ref.bits.reshape(-1)[flat]) & mask:#x}",
+            got=f"{int(gb.reshape(-1)[flat]) & mask:#x}",
+        ),
+        largest=float(d.max()),
+        sha_want=ref.sha[:16],
+        sha_got=hashlib.sha256(gb.numpy().tobytes()).hexdigest()[:16],
+    )
+    out["line"] = (
+        f"{tag} {ref.name}: {n} of {out['of']} values differ in a bit ({rows} rows; largest difference "
+        f"{out['largest']:.3e}; first at {index}: want {out['first']['want']}, got {out['first']['got']})"
+    )
+    return out
+
+
+# ------------------------------------------------------------------------------------------------- timing
+def samples_us(device, tid, samples: int, replays: int):
+    """us a replay, ``samples`` times: ``replays`` replays back to back behind one wait (after one blocking replay)."""
+    ttnn.execute_trace(device, tid, cq_id=0, blocking=True)
+    ttnn.synchronize_device(device)
+    out = []
+    for _ in range(samples):
+        t0 = time.perf_counter()
+        for _ in range(replays):
+            ttnn.execute_trace(device, tid, cq_id=0, blocking=False)
+        ttnn.synchronize_device(device)
+        out.append(1e6 * (time.perf_counter() - t0) / replays)
+    return out
+
+
+def summary(times):
+    return dict(median=statistics.median(times), min=min(times), max=max(times), samples=list(times))
+
+
+class Result(SimpleNamespace):
+    """What a cell's run collects: comparisons, lines, times."""
+
+    def __init__(self):
+        super().__init__(checks=[], lines=[], times={}, build_s={}, extra={})
+
+    def check(self, entry: dict):
+        self.checks.append(entry)
+        self.lines.append(entry["line"])
+        return entry["equal"]
+
+    def note(self, line: str):
+        self.lines.append(line)

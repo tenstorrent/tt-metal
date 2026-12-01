@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The client of the Hy4 fast server. Standard library only; run it by path (it starts in a few ms).
+
+    client.py --cell ihc_site --root <tree> --mode check|perf|both [--opt rows=128,512 --opt samples=9 ...]
+    client.py --status
+
+``--root``: the candidate's tree (default: the working directory, which is a kernel-agent slot when the tool runs
+the command). The request waits in fastd's queue for the window (which may wait for the Galaxy lock behind another
+line's job), at most ``--timeout`` seconds.
+
+Output, one line each (the lines a kernel-agent spec's regexes take):
+    HY4_FAST <the cell's comparison and timing lines>
+    HY4_FAST sample us=<value>                     per sample (perf)
+    HY4_FAST metric us=<value>                     the cell's metric (perf)
+    HY4_FAST PASS cell=<c> mode=<m> comparisons=<n> equal in every bit ...      exit 0
+    HY4_FAST FAIL cell=<c> mode=<m> ...                                            exit 1
+    HY4_FAST HANG: device hang or timeout ... unrecoverable                        exit 3
+    HY4_FAST UNAVAILABLE <life | board_down | stopping | busy | no fastd>          exit 75
+``--json FILE`` also writes the whole reply.
+
+The priority is 1 inside a kernel-agent job (TT_KAGENT_JOB is set), else 2; ``--prio`` overrides it. The client
+never starts fastd inside a kernel-agent job (the tool kills a job's descendants: see fastd.py); elsewhere
+``--start`` starts it detached when none answers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MOCK = os.environ.get("HY4_MOCK", "0") == "1"
+_BASE = f"/run/user/{os.getuid()}" if os.path.isdir(f"/run/user/{os.getuid()}") else "/tmp"
+RUN = os.environ.get("HY4_FAST_RUN", f"{_BASE}/hy4-fast-{os.getuid()}" + ("-mock" if MOCK else ""))
+SOCK = os.path.join(RUN, "fastd.sock")
+UNAVAILABLE = 75
+
+
+def ask(msg: dict, timeout: float):
+    """The reply, or None when no fastd answers on the socket."""
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(SOCK)
+    except OSError:
+        s.close()
+        return None
+    s.sendall((json.dumps(msg) + "\n").encode())
+    s.settimeout(timeout)
+    buf = b""
+    try:
+        while b"\n" not in buf:
+            data = s.recv(1 << 20)
+            if not data:
+                break
+            buf += data
+    except socket.timeout:
+        return dict(status="timeout", message=f"no answer in {timeout:.0f} s (the request is dropped from the queue)")
+    finally:
+        s.close()
+    if b"\n" not in buf:
+        return dict(status="error", error=dict(message="fastd closed the connection without an answer"))
+    return json.loads(buf.split(b"\n", 1)[0])
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--cell")
+    ap.add_argument("--root", default=".")
+    ap.add_argument("--mode", default="check", choices=("check", "perf", "both"))
+    ap.add_argument("--opt", action="append", default=[], metavar="KEY=VALUE")
+    ap.add_argument("--prio", type=int, default=1 if os.environ.get("TT_KAGENT_JOB") else 2)
+    ap.add_argument("--timeout", type=float, default=1500.0)
+    ap.add_argument("--budget", type=float, default=0.0, help="seconds the worker may take for this request")
+    ap.add_argument("--json")
+    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--start", action="store_true")
+    ap.add_argument("--quiet", action="store_true", help="only the verdict and metric lines")
+    args = ap.parse_args()
+
+    if args.status:
+        reply = ask({"op": "status"}, 10)
+        print(json.dumps(reply, indent=1) if reply else f"HY4_FAST UNAVAILABLE no fastd on {SOCK}")
+        return 0 if reply else UNAVAILABLE
+    if not args.cell:
+        ap.error("--cell")
+    msg = dict(
+        op="run",
+        cell=args.cell,
+        root=os.path.realpath(args.root),
+        mode=args.mode,
+        prio=args.prio,
+        opts=dict(kv.split("=", 1) for kv in args.opt),
+        budget_s=args.budget,
+    )
+    t0 = time.time()
+    reply = ask(msg, args.timeout)
+    if reply is None and args.start and not os.environ.get("TT_KAGENT_JOB"):
+        subprocess.run([os.path.join(HERE, "fast.sh"), "start"], check=False)
+        reply = ask(msg, args.timeout)
+    if reply is None:
+        print(f"HY4_FAST UNAVAILABLE no fastd on {SOCK} (start it with {HERE}/fast.sh start)")
+        return UNAVAILABLE
+    if args.json:
+        with open(args.json, "w") as f:
+            json.dump(reply, f, indent=1)
+    status = reply.get("status")
+    if status in ("life", "board_down", "stopping", "busy"):
+        print(f"HY4_FAST UNAVAILABLE {status}: {reply.get('message', '')}")
+        return UNAVAILABLE
+    if not args.quiet:
+        for line in reply.get("lines", []):
+            print(f"HY4_FAST {line}")
+    us = reply.get("us") or {}
+    for value in us.get("samples", []):
+        print(f"HY4_FAST sample us={value:.2f}")
+    if "per" in us:
+        print("HY4_FAST us a replay: " + ", ".join(f"{k}: {v['median']:.1f}" for k, v in us["per"].items()))
+    if "metric" in us:
+        print(f"HY4_FAST metric us={us['metric']:.2f}")
+    baseline = reply.get("baseline") or {}
+    took = (
+        f"wall {reply.get('wall_s')} s (open {reply.get('open_s')}, setup {reply.get('setup_s')}, run "
+        f"{reply.get('run_s')}; first builds {reply.get('build_s')}), queued {reply.get('queued_s')} s, client "
+        f"{time.time() - t0:.2f} s; window {reply.get('window')} request {reply.get('window_served')}; bundle "
+        f"{reply.get('bundle')}; caches {reply.get('caches')}; allocator restored {baseline.get('restored')}"
+    )
+    head = f"cell={reply.get('cell')} mode={reply.get('mode')}"
+    if status == "hang":
+        err = (reply.get("error") or {}).get("message") or reply.get("message", "")
+        print(f"HY4_FAST HANG: device hang or timeout, the device is unrecoverable until a reset; {head}; {err[-500:]}")
+        return 3
+    if status == "ok" and reply.get("equal") is True:
+        print(f"HY4_FAST PASS {head} comparisons={reply.get('comparisons')} equal in every bit; {took}")
+        return 0
+    if status == "mock":
+        print(f"HY4_FAST MOCK {head} compiled and placed, nothing compared; {took}")
+        return 0
+    if status == "differ":
+        for c in reply.get("checks", []):
+            print(f"HY4_FAST DIFFERS {c.get('line')}")
+        print(
+            f"HY4_FAST FAIL {head} comparisons={reply.get('comparisons')} differing={reply.get('differing')}: "
+            f"NOT equal in every bit; {took}"
+        )
+        return 1
+    err = reply.get("error") or {}
+    print(f"HY4_FAST ERROR {err.get('message', reply.get('message', ''))}")
+    print(f"HY4_FAST FAIL {head} status={status}; {took}")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
