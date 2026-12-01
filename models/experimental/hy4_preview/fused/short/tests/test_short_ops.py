@@ -136,6 +136,42 @@ def test_host_short_twice():
     assert plan(0, 1024) == [(0, 1024, "alone")]
 
 
+def test_host_three_stacks():
+    """Two short stacks beside the long one (prefill_short "1024,2048"): a pass runs on the stack with the fewest rows
+    that holds it; HY4_SHORT_TWICE then cuts nothing (the 2,048-row stack takes 1,025 .. 2,048 tokens in one run);
+    the switch's forms, the work ranges, the trace region and its check before a later capture."""
+    from models.experimental.hy4_preview.fused.model import prefill_decode_model as M
+
+    model = M.PrefillDecodeModel.__new__(M.PrefillDecodeModel)
+    model.stacks = [{"rows": 4096, "pf": "long"}, {"rows": 1024, "pf": "short"}, {"rows": 2048, "pf": "mid"}]
+    model.short_routed, model.prefill_grid, model.twice = True, 512, 0
+    plan = lambda start, end: [(a, b, model._stack_for(b - a)) for a, b in model._pass_runs(start, end)]
+    for model.short_twice in (False, True):
+        assert plan(95744, 96768) == [(95744, 96768, "short")]  # (1,024)
+        assert plan(95744, 96769) == [(95744, 96769, "mid")]  # (1,025)
+        assert plan(94208, 96256) == [(94208, 96256, "mid")]  # (2,048)
+        assert plan(94208, 96257) == [(94208, 96257, "long")]  # (2,049)
+        assert plan(0, 4096) == [(0, 4096, "long")]
+    assert model.twice == 0 and [s["passes"] for s in model.stacks] == [4, 2, 4]
+    assert M._ints(None) == M._ints("") == M._ints(0) == [] and M._ints(1024) == M._ints("1024") == [1024]
+    assert M._ints("1024,2048") == M._ints([1024, 2048]) == [1024, 2048] and M._ints("350,700") == [350, 700]
+    # the trace region: as it was with the default programs; a stack's 64 MB and 16 with the fused ones
+    assert M.trace_region_bytes(1, False) == M.trace_region_bytes(1, True) == M.TRACE_REGION
+    assert M.trace_region_bytes(2, False) == M.TRACE_REGION_TWO
+    assert (M.trace_region_bytes(2, True) >> 20, M.trace_region_bytes(3, True) >> 20) == (144, 208)
+    with pytest.raises(AssertionError):  # allow-pytest.raises: host-only, no device error text
+        M.trace_region_bytes(3, False)
+    # before a later capture: what the first stack's trace took, an eighth more, a capture still to come, and 16 MB
+    room = M.PrefillDecodeModel._trace_room
+    room((51, 208), (51, 208), 2, 1)  # (the measured form: 51 MB a stack; 2 x 58 + 16 = 132 <= 157)
+    room((51, 208), (97, 208), 1, 2)
+    room((51, 144), (51, 144), 1, 1)
+    room(None, None, 2, 1)  # (a device that does not say: no check)
+    for first, now, captures in (((51, 144), (51, 144), 2), ((146, 320), (146, 320), 2), ((51, 208), (140, 208), 1)):
+        with pytest.raises(AssertionError):  # allow-pytest.raises: host-only, no device error text
+            room(first, now, captures, 1)
+
+
 # ------------------------------------------------------------------------------------------------ helpers
 def per_chip(mesh, host, dtype, layout, memory_config=None):
     """host [32, ...]: one slice a chip (row-major mesh order)."""
