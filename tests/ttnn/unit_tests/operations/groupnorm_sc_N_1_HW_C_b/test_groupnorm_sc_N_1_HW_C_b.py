@@ -130,6 +130,9 @@ def test_groupnorm_large(device, shape, num_groups, eps):
     _run_and_check(device, shape, num_groups, layout=ttnn.TILE_LAYOUT, affine="gamma_beta", eps=eps)
 
 
+# Wormhole's 8x8 grid and smaller L1 leave no stream plan for the 1760-channel shape at G=2; see WH_REGIME_SHAPES.
+WH_REGIME_SHAPES = {((2, 1, 4096, 1760), 2): ((2, 1, 4096, 3328), 2)}
+
 # Regime shapes are sized for the default plan on a 110-core Blackhole grid; assert_regime checks
 # that the planner still picks the intended regime.
 @pytest.mark.parametrize(
@@ -144,6 +147,8 @@ def test_groupnorm_large(device, shape, num_groups, eps):
     ],
 )
 def test_groupnorm_residency_regimes(device, assert_regime, layout, shape, num_groups, regime):
+    if device.arch() == ttnn.device.Arch.WORMHOLE_B0:
+        shape, num_groups = WH_REGIME_SHAPES.get((shape, num_groups), (shape, num_groups))
     _run_and_check(
         device, shape, num_groups, layout=layout, affine="gamma_beta", check_regime=assert_regime, regime=regime
     )

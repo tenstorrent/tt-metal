@@ -154,6 +154,9 @@ def _run_in_regime(device, assert_inputs_regime, inputs, layout, dtype, regime):
     run_groupnorm_sc_N_1_HW_C(inputs, device=device, affine="gamma_beta", **kw)
 
 
+# Wormhole's 8x8 grid leaves no stream plan for 2040 channels at G=10 in row-major; 1960 channels streams.
+WH_RESIDENCY_INPUTS = {((2, 1, 1000, 2040), 10): ((2, 1, 1000, 1960), 10)}
+
 @pytest.mark.parametrize(
     "dtype, layout, inputs, regime",
     [
@@ -168,6 +171,8 @@ def _run_in_regime(device, assert_inputs_regime, inputs, layout, dtype, regime):
     ],
 )
 def test_residency(device, assert_inputs_regime, dtype, layout, inputs, regime):
+    if device.arch() == ttnn.device.Arch.WORMHOLE_B0:
+        inputs = WH_RESIDENCY_INPUTS.get(inputs, inputs)
     """K < B: several chunks per core, the partial slice's chunks re-read in pass 2 (RM: valid bytes, re-tilized)."""
     _run_in_regime(device, assert_inputs_regime, inputs, layout, dtype, regime)
 

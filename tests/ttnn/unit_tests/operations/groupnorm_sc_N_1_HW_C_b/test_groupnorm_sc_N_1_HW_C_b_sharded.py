@@ -96,8 +96,15 @@ def test_sharded_rm_partial_residency(device, assert_inputs_regime, inputs, regi
     _run_rm_partial_residency(device, assert_inputs_regime, inputs, regime, in_place=False)
 
 
+# Wormhole's L1 cannot hold the static CBs for the 1280-channel stream shard beside the 8x8 block shards;
+# 1152 channels fits.
+WH_INPLACE_INPUTS = {((1, 1, 30720, 1280), 32, (8, 8)): ((1, 1, 30720, 1152), 32, (8, 8))}
+
+
 @pytest.mark.parametrize("inputs, regime", [RM_PARTIAL, RM_STREAM])
 def test_sharded_rm_partial_residency_inplace(device, assert_inputs_regime, inputs, regime):
     """In place with K < B: the tail is written over rows tilized in pass 1, and each head chunk is re-tilized
     from the shard right before its rows are overwritten."""
+    if device.arch() == ttnn.device.Arch.WORMHOLE_B0:
+        inputs = WH_INPLACE_INPUTS.get(inputs, inputs)
     _run_rm_partial_residency(device, assert_inputs_regime, inputs, regime, in_place=True)
