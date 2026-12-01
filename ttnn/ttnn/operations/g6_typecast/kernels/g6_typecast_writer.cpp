@@ -44,7 +44,8 @@ void kernel_main() {
     // RM only: bytes written per row (0 = one write per bank run of whole aligned slots; > 0 = one stateful
     // single-packet write of the row's leading granule per row; the rest of the slot is padding, untouched).
     constexpr uint32_t wr_granule = get_compile_time_arg_val(16);
-    constexpr auto output_args = TensorAccessorArgs<17>();
+    constexpr uint32_t cb_rm_mailbox = get_compile_time_arg_val(17);  // RM only (TILE: inert)
+    constexpr auto output_args = TensorAccessorArgs<18>();
 
     const uint32_t output_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t start_tile = get_arg_val<uint32_t>(0);
@@ -68,6 +69,8 @@ void kernel_main() {
         const uint32_t staging0 = (get_write_ptr(cb_output_staging) + staging_align - 1) & ~(staging_align - 1);
         const uint32_t staging_bytes = rows_per_block * out_page_bytes;
         const uint32_t end_row = start_tile + core_tiles;
+        const uint32_t mailbox = get_write_ptr(cb_rm_mailbox);  // Perf 2: parallel expansion (g6_typecast_rm_rows.hpp)
+        uint32_t seq = 0;
         uint32_t stage = 0;
         for (uint32_t blk = start_tile; blk < end_row; blk += rows_per_block) {
             G6_ZONE("WRITE_BLOCK");
@@ -81,7 +84,20 @@ void kernel_main() {
             if constexpr (staging_depth == 1) {
                 noc_async_writes_flushed();  // previous block's writes have left the (single) staging zone
             }
-            g6_rm::expand_block<row_bytes, out_page_bytes>(get_read_ptr(cb_output_tiles), staging, rows);
+            {
+                const uint32_t dense = get_read_ptr(cb_output_tiles);
+                constexpr uint32_t P = g6_rm::kExpandParts;
+                g6_rm::lead_block<P>(
+                    mailbox,
+                    g6_rm::kMbExpand,
+                    g6_rm::kSyncExpandGo,
+                    g6_rm::kSyncExpandDone,
+                    ++seq,
+                    rows,
+                    dense,
+                    staging,
+                    [&] { g6_rm::expand_part<row_bytes, out_page_bytes, P>(0, dense, staging, rows); });
+            }
             cb_pop_front(cb_output_tiles, block_pages);
             if constexpr (staging_depth > 1) {
                 noc_async_writes_flushed();  // block blk-1 left its slot (overlapped with the expansion above)

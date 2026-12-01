@@ -31,6 +31,10 @@
 #include "g6_typecast_zones.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 #include "g6_typecast_sfpu_elements.hpp"
+#if defined(G6_RM_MOVERS)
+#include "api/compute/cb_api.h"
+#include "g6_typecast_rm_rows.hpp"
+#endif
 
 void kernel_main() {
     constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(0);
@@ -77,11 +81,50 @@ void kernel_main() {
     copy_init(cb_input_tiles);
     decltype(element())::init();
 
+#if defined(G6_RM_MOVERS)
+    // Perf 2 (R2 only): the TRISCs move part of every block's rows (g6_typecast_rm_rows.hpp, Parallel movers).
+    // Compaction helpers: TRISC0 (part 1), TRISC1 (part 2) before converting the block; expansion helper: TRISC2
+    // (part 1) after packing it. Row geometry comes from the R2 descriptor's defines.
+    const uint32_t mailbox = get_tile_address(G6_RM_MAILBOX, 0);  // UNPACK reads it and mails it to MATH / PACK
+    uint32_t seq = 0;
+#endif
     G6_ZONE("CONVERT");
     for (uint32_t done = 0; done < core_tiles; done += block_tiles) {
         const uint32_t block_extent = (core_tiles - done < block_tiles) ? (core_tiles - done) : block_tiles;
         const auto shape = IterationShape::tiles(block_extent).block_size(block_extent);
+#if defined(G6_RM_MOVERS)
+        ++seq;
+#if defined(TRISC_UNPACK) || defined(TRISC_MATH)
+        {
+#if defined(TRISC_UNPACK)
+            constexpr uint32_t part = 1;
+#else
+            constexpr uint32_t part = 2;
+#endif
+            g6_rm::help_block(
+                mailbox,
+                g6_rm::kMbCompact,
+                g6_rm::kSyncCompactGo,
+                g6_rm::kSyncCompactDone + part - 1,
+                seq,
+                [](uint32_t rows, uint32_t staging, uint32_t dense) {
+                    g6_rm::compact_part<G6_RM_IN_ROW, G6_RM_IN_SLOT, g6_rm::kCompactParts>(part, staging, rows, dense);
+                });
+        }
+#endif
+#endif
         eltwise_chain<InitReconfigOwner::Caller>(
             shape, CopyTile<in_spec_hoisted>{dfb_in}, element(), PackTile<out_spec_hoisted>{dfb_out});
+#if defined(G6_RM_MOVERS) && defined(TRISC_PACK)
+        g6_rm::help_block(
+            mailbox,
+            g6_rm::kMbExpand,
+            g6_rm::kSyncExpandGo,
+            g6_rm::kSyncExpandDone,
+            seq,
+            [](uint32_t rows, uint32_t dense, uint32_t staging) {
+                g6_rm::expand_part<G6_RM_OUT_ROW, G6_RM_OUT_SLOT, g6_rm::kExpandParts>(1, dense, staging, rows);
+            });
+#endif
     }
 }

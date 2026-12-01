@@ -23,7 +23,7 @@
 
 #include <cstdint>
 
-#include "api/dataflow/dataflow_api.h"
+#include "internal/risc_attribs.h"  // plain L1 pointer code: also compiled into the compute kernel (TRISC helpers)
 
 namespace g6_rm {
 
@@ -184,6 +184,89 @@ FORCE_INLINE void expand_block(uint32_t dense, uint32_t staging, uint32_t rows) 
         copy_row<row_bytes>(dense + i * row_bytes, dst_slot);
         dst_slot += slot_bytes;
     }
+}
+
+// ---- Parallel movers (Perf 2, rm_faster_movers) ---------------------------------------------------------------
+// Measured (F322, Blackhole 110 cores): the movers cost the op their per-block LATENCY in the reader -> compute ->
+// writer chain, wherever they run (a busy-wait of the compaction's duration on NCRISC or on TRISC0 cost the same as
+// the compaction; two blocks of reads in flight and deeper CBs did not hide it). So each block's compaction is split
+// over NCRISC + the unpack and math TRISCs, and its expansion over BRISC + the pack TRISC (the TRISCs idle while the
+// block is in a mover: compute is ~10 us of F317's 350). Part k of P takes a contiguous row range whose bounds are
+// multiples of G (every part's dense start is word aligned); the last part takes the < G tail rows.
+// Handshake: the DM kernel writes the block's (rows, src, dst) into the mailbox CB, then bumps a GO counter; each
+// helper waits for GO == block sequence, moves its part, fences and sets its DONE counter; the DM kernel waits for
+// every DONE before it pushes (reader) / pops (writer). Counters are the tiles_received stream registers of CB ids
+// that no CB of the program uses: written by exactly one RISC each, zeroed by the TRISC firmware at every launch.
+constexpr uint32_t kCompactParts = 3;  // NCRISC, TRISC0 (unpack), TRISC1 (math)
+constexpr uint32_t kExpandParts = 2;   // BRISC, TRISC2 (pack)
+constexpr uint32_t kSyncCompactGo = 8;
+constexpr uint32_t kSyncCompactDone = 9;  // 9 .. 9 + kCompactParts - 2
+constexpr uint32_t kSyncExpandGo = 12;
+constexpr uint32_t kSyncExpandDone = 13;  // 13 .. 13 + kExpandParts - 2
+constexpr uint32_t kMbCompact = 0;        // mailbox words: rows, staging, dense
+constexpr uint32_t kMbExpand = 4;         // mailbox words: rows, dense, staging
+
+FORCE_INLINE void sync_set(uint32_t id, uint32_t seq) { *get_cb_tiles_received_ptr(id) = seq; }
+FORCE_INLINE void sync_wait(uint32_t id, uint32_t seq) {
+    volatile uint32_t* r = get_cb_tiles_received_ptr(id);
+    while (static_cast<uint16_t>(*r) != static_cast<uint16_t>(seq)) {
+    }
+}
+
+template <uint32_t row_bytes, uint32_t P>
+FORCE_INLINE uint32_t part_start(uint32_t k, uint32_t rows) {
+    constexpr uint32_t G = RowGeom<row_bytes>::group_rows;
+    return k >= P ? rows : ((rows / G) * k / P) * G;
+}
+template <uint32_t row_bytes, uint32_t slot_bytes, uint32_t P>
+FORCE_INLINE void compact_part(uint32_t k, uint32_t staging, uint32_t rows, uint32_t dense) {
+    const uint32_t a = part_start<row_bytes, P>(k, rows);
+    const uint32_t b = part_start<row_bytes, P>(k + 1, rows);
+    if (b > a) {
+        compact_block<row_bytes, slot_bytes>(staging + a * slot_bytes, b - a, dense + a * row_bytes);
+    }
+}
+template <uint32_t row_bytes, uint32_t slot_bytes, uint32_t P>
+FORCE_INLINE void expand_part(uint32_t k, uint32_t dense, uint32_t staging, uint32_t rows) {
+    const uint32_t a = part_start<row_bytes, P>(k, rows);
+    const uint32_t b = part_start<row_bytes, P>(k + 1, rows);
+    if (b > a) {
+        expand_block<row_bytes, slot_bytes>(dense + a * row_bytes, staging + a * slot_bytes, b - a);
+    }
+}
+
+// DM side of one block: post, move part 0, wait for the helpers.
+template <uint32_t P, typename Fn>
+FORCE_INLINE void lead_block(
+    uint32_t mailbox,
+    uint32_t mb,
+    uint32_t go,
+    uint32_t done,
+    uint32_t seq,
+    uint32_t rows,
+    uint32_t a,
+    uint32_t b,
+    Fn&& part0) {
+    volatile tt_l1_ptr uint32_t* m = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mailbox);
+    m[mb + 0] = rows;
+    m[mb + 1] = a;
+    m[mb + 2] = b;
+    asm volatile("fence" ::: "memory");
+    sync_set(go, seq);
+    part0();
+    for (uint32_t k = 1; k < P; ++k) {
+        sync_wait(done + k - 1, seq);
+    }
+}
+
+// TRISC side of one block: wait, move part k, fence, done.
+template <typename Fn>
+FORCE_INLINE void help_block(uint32_t mailbox, uint32_t mb, uint32_t go, uint32_t done_id, uint32_t seq, Fn&& part) {
+    sync_wait(go, seq);
+    volatile tt_l1_ptr uint32_t* m = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mailbox);
+    part(m[mb + 0], m[mb + 1], m[mb + 2]);
+    asm volatile("fence" ::: "memory");
+    sync_set(done_id, seq);
 }
 
 }  // namespace g6_rm

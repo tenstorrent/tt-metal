@@ -47,7 +47,8 @@ void kernel_main() {
     // RM only: bytes read per row (0 = one read per bank run of whole aligned slots; > 0 = one stateful
     // single-packet read of the row's leading granule per row, so DRAM moves only the granule).
     constexpr uint32_t rd_granule = get_compile_time_arg_val(17);
-    constexpr auto input_args = TensorAccessorArgs<18>();
+    constexpr uint32_t cb_rm_mailbox = get_compile_time_arg_val(18);  // RM only (TILE: inert)
+    constexpr auto input_args = TensorAccessorArgs<19>();
 
     const uint32_t input_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t start_tile = get_arg_val<uint32_t>(0);
@@ -88,6 +89,8 @@ void kernel_main() {
                 }
             });
         };
+        const uint32_t mailbox = get_write_ptr(cb_rm_mailbox);  // Perf 2: parallel compaction (g6_typecast_rm_rows.hpp)
+        uint32_t seq = 0;
         uint32_t stage = 0;
         if (start_tile < end_row) {
             issue_block(start_tile, staging0);
@@ -109,7 +112,20 @@ void kernel_main() {
                 G6_ZONE("READ_WAIT_SPACE");
                 cb_reserve_back(cb_input_tiles, block_pages);
             }
-            g6_rm::compact_block<row_bytes, in_page_bytes>(staging, rows, get_write_ptr(cb_input_tiles));
+            {
+                const uint32_t dense = get_write_ptr(cb_input_tiles);
+                constexpr uint32_t P = g6_rm::kCompactParts;
+                g6_rm::lead_block<P>(
+                    mailbox,
+                    g6_rm::kMbCompact,
+                    g6_rm::kSyncCompactGo,
+                    g6_rm::kSyncCompactDone,
+                    ++seq,
+                    rows,
+                    staging,
+                    dense,
+                    [&] { g6_rm::compact_part<row_bytes, in_page_bytes, P>(0, staging, rows, dense); });
+            }
             cb_push_back(cb_input_tiles, block_pages);
             if constexpr (staging_depth == 1) {
                 if (next_blk < end_row) {
