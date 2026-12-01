@@ -29,7 +29,10 @@ Cases (the `case` parameter):
 The eth cases need TT_METAL_SLOW_DISPATCH_MODE=1. Destinations: every Tensix core (rows limited by
 NOC_TEST_TENSIX_ROWS, which limits the tensix_all sources too), the free L1 of every Ethernet core, and every DRAM bank
 (addressed by bank through the firmware's per-NOC bank table). Each source writes to its own slot in every destination;
-when the sources' slots do not all fit in Ethernet L1, sources run in waves that reuse the slots.
+when the sources' slots do not all fit in Ethernet L1, sources run in waves that reuse the slots. Opt-in, on Blackhole:
+NOC_TEST_DRAM_ALL_NIUS=1 the other GDDR NIUs, NOC_TEST_PCIE=1 host memory through the PCIe tile, NOC_TEST_ARC=1 ARC's
+telemetry table (read only), NOC_TEST_X280=1 the X280 tiles' LIM (tt-metalium/experimental/noc_test_endpoints.hpp
+says when each can be tested safely).
 
     TT_METAL_SLOW_DISPATCH_MODE=1 pytest -sv tests/didt/test_noc_integrity.py -k "galaxy and eth" \\
       --didt-workload-iterations 20 --determinism-check-interval 5
@@ -108,6 +111,8 @@ CASES = {
 STATUS_STALE = 0xBAD0BAD0  # written over every result before a pass: a kernel that never starts cannot pass on old data
 PATTERNS = ["WalkingOnes", "WalkingZeroes", "Checkerboard", "CheckerboardInv", "Address", "PRBS"]
 DEST_DRAM_BANK = 0xFFFF
+DEST_PCIE = 0xFFFE  # x of host memory through the PCIe tile
+DEST_READ_ONLY = 0x10000  # x flag: only read, compared with golden words after the destinations (ARC)
 
 MAX_DESTS = 64  # destinations per kernel launch (Ethernet kernels are limited in runtime args)
 ALIGN = 64
@@ -175,6 +180,12 @@ class Source:
         self.eth_dests_only = eth_dests_only  # tensix_all: a non-corner Tensix source targets Ethernet cores only
         self.slot = None  # this source's slot in every destination, within its wave
         self.wave = 0
+        self.dests = []  # (Dest, address) on both NOCs
+        self.extra = [[], []]  # per NOC: (Dest, address) from ExperimentalGetNocTestEndpoints (some are NOC-specific)
+
+    def dests_for(self, noc):
+        """This source's destinations on a NOC, in the order of its result records."""
+        return self.dests + self.extra[noc]
 
     def __str__(self):
         if self.kind == "eth":
@@ -184,8 +195,8 @@ class Source:
 
 class Dest:
     def __init__(self, kind, x, y, label, channel=-1, logical=None):
-        self.kind = kind  # "eth", "tensix" or "dram"
-        self.x, self.y = x, y  # NOC coordinate, or (DEST_DRAM_BANK, bank) for DRAM
+        self.kind = kind  # "eth", "tensix", "dram", "pcie", "arc" or "x280"
+        self.x, self.y = x, y  # NOC coordinate, (DEST_DRAM_BANK, bank) for DRAM by bank, (DEST_PCIE, 0) for PCIe
         self.label = label
         self.channel = channel
         self.logical = logical
@@ -215,6 +226,10 @@ class NocIntegrityTest(OpTestBase):
             "burst": env_int("NOC_TEST_BURST", CASES[case]["burst"]),
             "vc": env_int("NOC_TEST_VC", 2),
             "tensix_rows": env_int("NOC_TEST_TENSIX_ROWS", 0),
+            "dram_all_nius": env_int("NOC_TEST_DRAM_ALL_NIUS", 0),
+            "pcie": env_int("NOC_TEST_PCIE", 0),
+            "arc": env_int("NOC_TEST_ARC", 0),
+            "x280": env_int("NOC_TEST_X280", 0),
         }
         channels = os.environ.get("NOC_TEST_ETH_CHANNELS")
         self.eth_channels = {int(c) for c in channels.split(",") if c.strip()} if channels else None
@@ -335,13 +350,24 @@ class NocIntegrityTest(OpTestBase):
             ]
             self.chips[device_id] = {"coord": coord, "sources": sources, "eth_dests": eth_dests}
 
-        self.max_dests = len(tensix_dests) + len(dram_dests) + max(len(c["eth_dests"]) for c in self.chips.values())
-        self.num_batches = math.ceil(self.max_dests / MAX_DESTS)
         slice_size = self.p["slice_size"]
+        max_sources = max(len(c["sources"]) for c in self.chips.values())
+        # The extra Blackhole destinations; their region must hold a slot per source (num_slots <= max_sources).
+        for chip in self.chips.values():
+            chip["extra"], chip["golden"] = self._extra_dests(chip["coord"], max_sources * slice_size)
+        self.max_dests = (
+            len(tensix_dests)
+            + len(dram_dests)
+            + max(
+                len(c["eth_dests"]) + sum(1 for _, nocs, _, _ in c["extra"] if nocs[noc])
+                for c in self.chips.values()
+                for noc in (0, 1)
+            )
+        )
+        self.num_batches = math.ceil(self.max_dests / MAX_DESTS)
 
         # Each source owns a slot in every destination. When they do not all fit in Ethernet L1 (the smallest
         # destination region), sources run in waves that reuse the slots.
-        max_sources = max(len(c["sources"]) for c in self.chips.values())
         capacity = (eth_end - core_layout(eth_start, self.max_dests, slice_size, 0)["dest"]) // slice_size
         assert capacity > 0, f"NOC_TEST_SLICE_SIZE {slice_size} leaves no room for a destination slot in Ethernet L1"
         self.num_slots = min(max_sources, capacity)
@@ -388,15 +414,25 @@ class NocIntegrityTest(OpTestBase):
                     for d in dram_dests:
                         dests.append((d, dram_base + s.slot * slice_size))
                 s.dests = dests
+                s.extra = [[], []]
+                if not s.eth_dests_only:
+                    for d, nocs, base, per_slot in chip["extra"]:
+                        addr = (dram_base if base is None else base) + (s.slot * slice_size if per_slot else 0)
+                        for noc in (0, 1):
+                            if nocs[noc]:
+                                s.extra[noc].append((d, addr))
 
-        first = next(iter(self.chips.values()))["sources"]
+        first_chip = next(iter(self.chips.values()))
+        first = first_chip["sources"]
         n_eth = sum(1 for s in first if s.kind == "eth")
+        extra = ", ".join(str(d) for d, _, _, _ in first_chip["extra"])
         logger.info(
             f"NOC integrity: case {self.case}, sources {self.sources_kind} ({n_eth} Ethernet + {len(first) - n_eth} "
             f"Tensix per chip, {sum(1 for s in first if s.eth_dests_only)} of them to Ethernet cores only), up to "
             f"{self.max_dests} destinations each ({len(tensix_dests)} Tensix, {len(dram_dests)} DRAM banks, "
-            f"Ethernet), {self.num_slots} slots, {self.num_waves} wave(s) x {self.num_batches} batch(es) x 2 NOCs per "
-            f"pass, slice {slice_size} B, packets {self.p['packet_size']} and {SMALL_PACKET} B, burst "
+            f"Ethernet{', ' + extra if extra else ''}), {self.num_slots} slots, {self.num_waves} wave(s) x "
+            f"{self.num_batches} batch(es) x 2 NOCs per pass, "
+            f"slice {slice_size} B, packets {self.p['packet_size']} and {SMALL_PACKET} B, burst "
             f"{self.p['burst']}, transaction types: {txns_str(self.txn_mask, self.txn_mask, self.p['packet_size'])}, "
             f"{self.p['iterations']} pattern pass(es) per pair"
         )
@@ -408,6 +444,35 @@ class NocIntegrityTest(OpTestBase):
             ]
             for noc in (0, 1)
         ]
+
+    def _extra_dests(self, coord, region_bytes):
+        """What NOC_TEST_DRAM_ALL_NIUS / _PCIE / _ARC / _X280 add for the chip at coord, as (Dest, targeted per NOC,
+        base address or None for the DRAM buffer, one slot per source), and ARC's golden words."""
+        p = self.p
+        extra, golden = [], []
+        for e in ttnn._ttnn.device.ExperimentalGetNocTestEndpoints(
+            self.mesh_device,
+            coord,
+            dram=bool(p["dram_all_nius"]),
+            pcie=bool(p["pcie"]),
+            arc=bool(p["arc"]),
+            l2cpu=bool(p["x280"]),
+            region_bytes=region_bytes,
+            packet_bytes=p["packet_size"],
+        ):
+            (x, y), (x0, y0) = e["xy"], e["noc0"]
+            if e["kind"] == "dram":  # the bank address is the same through every NIU of a channel
+                d = Dest("dram", x, y, f"dram ch {e['index']} niu {e['subchannel']} [noc0 {x0}-{y0}]")
+                extra.append((d, e["nocs"], None, True))
+            elif e["kind"] == "pcie":
+                extra.append((Dest("pcie", DEST_PCIE, 0, f"pcie [noc0 {x0}-{y0}]"), e["nocs"], e["address"], True))
+            elif e["kind"] == "arc":
+                d = Dest("arc", x | DEST_READ_ONLY, y, f"arc [noc0 {x0}-{y0}] (read-only)")
+                extra.append((d, e["nocs"], e["address"], False))
+                golden = list(e["expected"])
+            else:
+                extra.append((Dest("x280", x, y, f"x280 {e['index']} [noc0 {x0}-{y0}]"), e["nocs"], e["address"], True))
+        return extra, golden
 
     def _zeros(self, shape, memory_config):
         return ttnn.from_torch(
@@ -451,12 +516,12 @@ class NocIntegrityTest(OpTestBase):
             processor=ttnn.DataMovementProcessor.RISCV_1 if processor else ttnn.DataMovementProcessor.RISCV_0,
         )
 
-    def _batch_sources(self, chip, wave, batch):
+    def _batch_sources(self, chip, noc, wave, batch):
         """(source, its destination count in this batch) for the sources of a wave with work in this batch."""
         return [
             (s, n)
             for s in chip["sources"]
-            if s.wave == wave and (n := len(s.dests[batch * MAX_DESTS : (batch + 1) * MAX_DESTS]))
+            if s.wave == wave and (n := len(s.dests_for(noc)[batch * MAX_DESTS : (batch + 1) * MAX_DESTS]))
         ]
 
     def _mesh_program(self, noc, wave, batch):
@@ -464,7 +529,7 @@ class NocIntegrityTest(OpTestBase):
         empty = True
         for device_id, chip in self.chips.items():
             groups = {}  # one kernel per (core kind, active) group
-            for s, _ in self._batch_sources(chip, wave, batch):
+            for s, _ in self._batch_sources(chip, noc, wave, batch):
                 groups.setdefault((s.kind, s.active), []).append(s)
             if not groups:
                 continue
@@ -473,11 +538,12 @@ class NocIntegrityTest(OpTestBase):
             for (kind, active), sources in groups.items():
                 rt_args = ttnn.RuntimeArgs()
                 for s in sources:
-                    batch_dests = s.dests[batch * MAX_DESTS : (batch + 1) * MAX_DESTS]
+                    batch_dests = s.dests_for(noc)[batch * MAX_DESTS : (batch + 1) * MAX_DESTS]
                     seed = (0x9E3779B9 ^ (device_id << 24) ^ (s.slot << 8) ^ noc) & 0xFFFFFFFF
                     args = [seed, len(batch_dests)]
                     for d, addr in batch_dests:
                         args += [d.x, d.y, addr]
+                    args += chip["golden"]  # what a read-only destination must return
                     rt_args[s.logical.x][s.logical.y] = args
                 layout = self.eth_layout if kind == "eth" else self.tensix_layout
                 config = (
@@ -509,8 +575,8 @@ class NocIntegrityTest(OpTestBase):
         # Only the records each source uses, per NOC: a tensix_all source to Ethernet cores only has a few of them
         for chip in self.chips.values():
             for s in chip["sources"]:
-                stale = [STATUS_STALE] * (len(s.dests) * RESULT_WORDS)
                 for noc in (0, 1):
+                    stale = [STATUS_STALE] * (len(s.dests_for(noc)) * RESULT_WORDS)
                     ttnn.experimental.reload.write_core_l1(
                         self.mesh_device,
                         s.logical,
@@ -553,7 +619,7 @@ class NocIntegrityTest(OpTestBase):
                 chip = self.chips[device_id]
                 offset = (noc * self.max_dests + batch * MAX_DESTS) * RESULT_WORDS * 4
                 try:
-                    for s, n in self._batch_sources(chip, wave, batch)[:1]:
+                    for s, n in self._batch_sources(chip, noc, wave, batch)[:1]:
                         if self._read_l1(chip, s, self._layout(s)["results"] + offset, 4)[0] == STATUS_STALE:
                             stuck = device_id
                 except Exception:
@@ -601,7 +667,7 @@ class NocIntegrityTest(OpTestBase):
         offset = (noc * self.max_dests + batch * MAX_DESTS) * RESULT_WORDS * 4
         for device_id in self.device_ids:
             chip = self.chips[device_id]
-            pending = self._batch_sources(chip, wave, batch)
+            pending = self._batch_sources(chip, noc, wave, batch)
             logger.debug(f"NOC integrity: waiting on {self._chip(device_id)} {where}")
             deadline = time.monotonic() + self.wait_s
             started = {}  # source -> whether it has started this launch, from its last read
@@ -669,7 +735,7 @@ class NocIntegrityTest(OpTestBase):
         for k in range(n):
             record = list(words[k * RESULT_WORDS : (k + 1) * RESULT_WORDS])
             if record[0] in STATUS_TIMEOUTS:
-                d, addr = s.dests[batch * MAX_DESTS + k]
+                d, addr = s.dests_for(noc)[batch * MAX_DESTS + k]
                 logger.error(
                     f"NOC failure: {self._chip(device_id)} src {s} -> dst {d} @{addr:#x} noc {noc}: "
                     f"{self._describe(record)}"
@@ -721,8 +787,9 @@ class NocIntegrityTest(OpTestBase):
                 logger.error(f"{head}: progress unreadable: {(str(e).splitlines() or [repr(e)])[0]}")
                 return
             d_idx = batch * MAX_DESTS + d
-            if d < MAX_DESTS and d_idx < len(s.dests):
-                dest = f"dst {s.dests[d_idx][0]} @{s.dests[d_idx][1]:#x}"
+            dests = s.dests_for(noc)
+            if d < MAX_DESTS and d_idx < len(dests):
+                dest = f"dst {dests[d_idx][0]} @{dests[d_idx][1]:#x}"
             else:
                 dest = f"destination {d} of the batch (out of range)"
             logger.error(
@@ -768,7 +835,7 @@ class NocIntegrityTest(OpTestBase):
             for i, s in enumerate(chip["sources"]):
                 fresh = None
                 for noc in (0, 1):
-                    for d_idx, (d, addr) in enumerate(s.dests):
+                    for d_idx, (d, addr) in enumerate(s.dests_for(noc)):
                         record = self.latched.get((device_id, i, noc, d_idx))
                         if record is None:
                             if fresh is None:
@@ -802,7 +869,7 @@ class NocIntegrityTest(OpTestBase):
             o = 0
             for s in self.chips[device_id]["sources"]:
                 for noc in (0, 1):
-                    for d, addr in s.dests:
+                    for d, addr in s.dests_for(noc):
                         record = words[o : o + RESULT_WORDS]
                         o += RESULT_WORDS
                         if is_clean(record):
