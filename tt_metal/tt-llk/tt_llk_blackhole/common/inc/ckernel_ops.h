@@ -426,7 +426,21 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
     TT_OP(0x04, (((start_idx) << 14) + ((len) << 4) + ((execute_while_loading) << 1) + ((load_mode) << 0)))
 #define TT_REPLAY_VALID(start_idx, len, execute_while_loading, load_mode) \
     (ckernel::is_valid(start_idx, 10) && ckernel::is_valid(len, 10) && ckernel::is_valid(execute_while_loading, 3) && ckernel::is_valid(load_mode, 1))
-#if __riscv_xtttensixbh || (__clang__ && defined(ARCH_BLACKHOLE) && defined(COMPILE_FOR_TRISC))
+#if __riscv_xtttensixbh && !__clang__
+// ltx-rt: SFPI 7.95.0 hold (tt_metal/sfpi-version). 7.95's __builtin_rvtt_ttreplay takes
+// (buf, len, 0, 0, start, exec, load) and needs constant start and len; main's form below is
+// SFPI 8.x's (buf, start, len, ...). Constants go to the builtin, as 7.95's lltt::record did;
+// runtime values to a plain instruction write, as TT_REPLAY was before main's #63271.
+// Drop this block when the hold lifts.
+#define TT_REPLAY_SFPI795(ip, start_idx, len, execute_while_loading, load_mode) \
+    (__builtin_rvtt_ttreplay)((ip), (len), 0, 0, (start_idx), (execute_while_loading), (load_mode))
+#define TT_REPLAY(start_idx, len, execute_while_loading, load_mode)                                                     \
+    (__builtin_constant_p(start_idx) && __builtin_constant_p(len)                                                       \
+         ? TT_REPLAY_SFPI795(::ckernel::instrn_buffer, start_idx, len, execute_while_loading, load_mode)                \
+         : TT_INSN(TT_OP_REPLAY(start_idx, len, execute_while_loading, load_mode)))
+#define TTI_REPLAY(start_idx, len, execute_while_loading, load_mode) \
+    TT_REPLAY_SFPI795(nullptr, start_idx, len, execute_while_loading, load_mode)
+#elif __riscv_xtttensixbh || (__clang__ && defined(ARCH_BLACKHOLE) && defined(COMPILE_FOR_TRISC))
 #define TT_REPLAY(start_idx, len, execute_while_loading, load_mode) \
     (__builtin_rvtt_ttreplay)(::ckernel::instrn_buffer, (start_idx), (len), 0, 0, (execute_while_loading), (load_mode))
 #define TTI_REPLAY(start_idx, len, execute_while_loading, load_mode) \
