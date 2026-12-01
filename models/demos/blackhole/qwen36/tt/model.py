@@ -6465,6 +6465,9 @@ class Qwen36Model:
                 # variant advances: the host-sampling trace is reloaded by the host every step.
                 ttnn.plus_one(current_pos, skip_negative_entries=True)
                 ttnn.plus_one(rot_mat_idxs)
+            if len(logits.shape) == 3:
+                # Single device decodes [1, B, dim]; the sampler reduces over dim 3 of [1, 1, B, V].
+                logits = ttnn.reshape(logits, (1, 1, logits.shape[-2], logits.shape[-1]))
             # Sampler runs >=32-wide; pad B up to it (else shape mismatch). Extra slots unused.
             sampler_batch = self.sampling.tt_sampling.max_batch_size
             B = logits.shape[2]
