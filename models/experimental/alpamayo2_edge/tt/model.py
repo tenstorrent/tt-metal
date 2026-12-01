@@ -191,18 +191,20 @@ class Alpamayo2EdgeTT:
         timings["cot"] = time.perf_counter() - mark
 
         mark = time.perf_counter()
-        frame = make_expert_frame(cot, inp, ecfg=self.cfg.expert, n_waypoints=acfg.n_waypoints, device=self.device)
-        actions = sample_actions_tt(
-            self.expert,
-            self.action_in_proj,
-            self.action_out_proj,
-            cache=cot.cache,
-            frame=frame,
-            noise=noise,
-            acfg=acfg,
-        )
-        cot.cache.deallocate()
-        cot.cache = None
+        try:
+            frame = make_expert_frame(cot, inp, ecfg=self.cfg.expert, n_waypoints=acfg.n_waypoints, device=self.device)
+            actions = sample_actions_tt(
+                self.expert,
+                self.action_in_proj,
+                self.action_out_proj,
+                cache=cot.cache,
+                frame=frame,
+                noise=noise,
+                acfg=acfg,
+            )
+        finally:
+            cot.cache.deallocate()
+            cot.cache = None
         timings["flow"] = time.perf_counter() - mark
 
         xyz, rot = action_to_traj(

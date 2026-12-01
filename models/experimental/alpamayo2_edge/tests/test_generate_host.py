@@ -147,7 +147,7 @@ def test_forced_cot_without_anchor_raises(cfg, expect_error):
         _generate(cfg, lm, forced=torch.tensor([TEXT[:4]]), max_new_tokens=256)
 
 
-@pytest.mark.parametrize("num_samples", [0, 9])
+@pytest.mark.parametrize("num_samples", [0, 9, 33, 40])
 def test_unsupported_sample_counts_raise(cfg, num_samples, expect_error):
     lm = FakeLM(cfg.text.vocab, [[TEXT[0]]])
     with expect_error(ValueError, "num_samples"):
@@ -169,9 +169,11 @@ def test_image_token_mismatch_raises(cfg, expect_error):
     assert not lm.returned, "the check runs before the prefill"
 
 
-def test_decode_rope_axes_equal(sample_inputs):
-    """The decode's 1D rope at cache position + rope_deltas continues every M-RoPE axis of the prompt."""
-    inputs = sample_inputs
-    seq = inputs.input_ids.shape[1]
-    last = inputs.position_ids[:, :, -1]
-    assert torch.equal(last + 1, (seq + inputs.rope_deltas[:, 0]).expand(3, -1))
+def test_inconsistent_rope_deltas_raise(cfg, expect_error):
+    """A prompt whose last M-RoPE position is not S - 1 + rope_deltas would decode at the wrong rotation."""
+    lm = FakeLM(cfg.text.vocab, [[TEXT[0]]])
+    inputs = _inputs()
+    inputs.rope_deltas = inputs.rope_deltas + 1
+    with expect_error(ValueError, "do not continue as S - 1 \\+ rope_deltas"):
+        generate_cot(lm, inputs, NO_IMAGES, tokens=cfg.tokens, cache=FakeCache())
+    assert not lm.returned, "the check runs before the prefill"
