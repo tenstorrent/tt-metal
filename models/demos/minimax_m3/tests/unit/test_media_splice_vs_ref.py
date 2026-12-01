@@ -343,7 +343,7 @@ def test_full_size_tables_refill_in_place(mesh_device, device_params):
 
 @parametrize_mesh_with_fabric(mesh_shapes=[(1, 1), (2, 4), (4, 4), (8, 4)], linear_fabric=True)
 @pytest.mark.parametrize("shard_vocab_on_sp", [True, False], ids=["vocab_sharded_2d", "by_position_1d"])
-def test_fixed_height_buffers_stay_put(mesh_device, device_params, shard_vocab_on_sp):
+def test_fixed_height_buffers_stay_put(mesh_device, device_params, shard_vocab_on_sp, expect_error):
     """With fixed_height, the table's row 0 is zero once constructed, even over freed NaNs. No image, a whole-chunk
     image, a small one and none (twice) refill the same table, lookup and is_img between replays of one captured
     embedding and splice, and each replay gets only its own image rows. release_tables keeps the fixed table. 4x4 runs
@@ -403,6 +403,11 @@ def test_fixed_height_buffers_stay_put(mesh_device, device_params, shard_vocab_o
         assert addresses() == before, "a refill or release_tables moved a buffer the captured splice reads"
     assert mesh_device.num_program_cache_entries() == programs, "a refill or replay compiled a program"
     ttnn.release_trace(mesh_device, trace_id)
+
+    ref = MediaRef(0, 10, 15, bytes([9]) * 32)
+    float_rows = lambda r: torch.randn(r.num_tokens, hidden).numpy()
+    with expect_error(ValueError, "image rows must be 2-byte"):
+        buffers.refill(plan_media_splice([ref], chunks, float_rows, sp, chunk // sp, by_position=not shard_vocab_on_sp))
 
 
 @pytest.mark.parametrize("shard_vocab_on_sp", [True, False], ids=["vocab_sharded_2d", "by_position_1d"])

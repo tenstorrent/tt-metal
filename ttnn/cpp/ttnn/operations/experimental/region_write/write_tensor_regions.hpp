@@ -26,8 +26,9 @@ struct TensorRegionWrite {
     ttsl::Span<const std::byte> data;
 };
 
-// Copies each write's bytes into one device's shard of an interleaved device tensor, at byte_offset. The data is
-// copied into the command queue before this returns, so the host buffers can be released right after.
+// Copies each write's bytes into one device's shard of an interleaved device tensor, at byte_offset. Offset and size
+// must be whole pages (one row of a ROW_MAJOR tensor). The data is copied into the command queue before this returns,
+// so the host buffers can be released right after.
 void write_tensor_regions(
     ttnn::Tensor& device_tensor,
     const std::vector<TensorRegionWrite>& writes,

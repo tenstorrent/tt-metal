@@ -32,10 +32,10 @@ def test_copy_host_to_device_tensor_regions_writes_each_region_to_its_device(mes
     writes = []
     for r in range(rows):
         for c in range(cols):
-            first, n = 1 + r + 2 * c, 3
-            data = gen.integers(0, 1 << 15, (n, WIDTH), dtype=np.uint16)
-            writes.append((ttnn.MeshCoordinate(r, c), first * WIDTH * 2, data))
-            want[r, c, first : first + n] = torch.from_numpy(data.view(np.int16))
+            for first, n in ((1 + r + 2 * c, 3), (40, 2)):  # two regions on each device in one call
+                data = gen.integers(0, 1 << 15, (n, WIDTH), dtype=np.uint16)
+                writes.append((ttnn.MeshCoordinate(r, c), first * WIDTH * 2, data))
+                want[r, c, first : first + n] = torch.from_numpy(data.view(np.int16))
 
     ttnn.copy_host_to_device_tensor_regions(tensor, writes)
 
@@ -49,3 +49,10 @@ def test_copy_host_to_device_tensor_regions_refuses_a_region_past_the_shard(mesh
     data = np.zeros((2, WIDTH), dtype=np.uint16)
     with expect_error(RuntimeError, "exceeds the shard size"):
         ttnn.copy_host_to_device_tensor_regions(tensor, [(ttnn.MeshCoordinate(0, 0), (ROWS - 1) * WIDTH * 2, data)])
+
+
+def test_copy_host_to_device_tensor_regions_refuses_a_region_that_is_not_whole_pages(mesh_device, expect_error):
+    tensor = _zeros_on_mesh(mesh_device)
+    data = np.zeros((1, WIDTH), dtype=np.uint16)
+    with expect_error(RuntimeError, "is not whole pages"):
+        ttnn.copy_host_to_device_tensor_regions(tensor, [(ttnn.MeshCoordinate(0, 0), 2, data)])
