@@ -39,14 +39,51 @@ def _analyze(*phases: Phase) -> tuple[dict, dict]:
 
 
 class TestTestsPhaseRows(unittest.TestCase):
-    def test_a_test_that_ran_no_cases_is_still_not_executed(self):
+    def setUp(self):
         tests = Phase(name="tests")
         tests.add(Check(name="eth_link_up", status=PASS, details="filter=f rc=0 dur=1s passed=1 failed=0 skipped=0"))
         tests.add(Check(name="gddr_full", status=FAIL, details="filter=f rc=0 dur=1s passed=0 failed=0 skipped=0"))
         tests.add(Check(name="deployment_binary_present", status=FAIL, details="none found"))
-        rows, _ = _analyze(tests)
+        tests.add(Check(name="busbar_qb", status=PASS, details="qb 5 s", ip="asic"))
+        tests.add(
+            Check(
+                name="busbar_mix",
+                status=FAIL,
+                details=f"NUMERIC FAIL {'x' * 150} 0000:41:00.0",
+                ip="asic",
+            )
+        )
+        tests.add(Check(name="links_pair", status=PASS, ip="eth", details="96 linked pairs, 5 rounds"))
+        tests.add(Check(name="links_sweep", status=PASS, ip="eth", details="no sweep: no fault"))
+        tests.add(Check(name="tray_power", status=PASS, ip="board", details="4 trays clean"))
+        tests.add(Check(name="pcie_enum_count", status=PASS, ip="pcie", details="32/32 chips enumerated"))
+        self.rows, self.run = _analyze(tests)
+
+    def test_a_test_that_ran_no_cases_is_still_not_executed(self):
         for name in ("gddr_full", "deployment_binary_present"):
-            self.assertEqual((rows[name]["executed"], rows[name]["is_covered"]), (0, 0), name)
+            self.assertEqual((self.rows[name]["executed"], self.rows[name]["is_covered"]), (0, 0), name)
+
+    def test_bus_bar_steps_that_ran_are_executed_stress_tests(self):
+        for name, status in (("busbar_qb", "PASS"), ("busbar_mix", "FAIL")):
+            r = self.rows[name]
+            self.assertEqual((r["category"], r["status"], r["executed"], r["is_covered"]), ("stress_test", status, 1, 1))
+
+    def test_the_checks_around_the_tests_keep_their_own_category(self):
+        got = {n: self.rows[n]["category"] for n in ("tray_power", "pcie_enum_count")}
+        self.assertEqual(got, {"tray_power": "board", "pcie_enum_count": "pcie"})
+        self.assertEqual(self.rows["pcie_enum_count"]["executed"], 1)
+
+    def test_links_checks_are_eth(self):
+        self.assertEqual({self.rows[n]["category"] for n in ("links_pair", "links_sweep")}, {"eth"})
+
+    def test_a_failed_step_keeps_the_chip_it_names(self):
+        self.assertIn("0000:41:00.0", self.rows["busbar_mix"]["details_short"])
+
+    def test_a_chip_lost_under_the_load_is_a_pcie_failure(self):
+        tests = Phase(name="tests")
+        tests.add(Check(name="eth_link_up", status=PASS, details="filter=f rc=0 dur=1s passed=1 failed=0 skipped=0"))
+        tests.add(Check(name="pcie_enum_count", status=FAIL, ip="pcie", details="31/32 chips enumerated"))
+        self.assertEqual(_analyze(tests)[1]["top_fail_category"], "pcie")
 
 
 def _device(tray: int, asic: int, gen: int = 5) -> dict:

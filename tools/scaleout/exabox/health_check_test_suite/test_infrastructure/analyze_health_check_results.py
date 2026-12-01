@@ -46,15 +46,24 @@ IP_TO_CATEGORY = {
     "board": "board",
     "eth": "eth",
 }
-# eth deployment tests live in the "tests" phase with ip="other". Route them to
-# the eth category by name so they don't land in stress_test.
+# The eth deployment tests, the galaxy load's links test and the checks read
+# around the tests live in the "tests" phase. Route them by name so they don't
+# land in stress_test.
 CHECK_CATEGORY = {
     "post_reset_state_stable": "reset",
     "eth_bandwidth": "eth",
     "eth_link_up": "eth",
     "retest_reset_ok": "reset",
+    "links_pair": "eth",
+    "links_sweep": "eth",
+    "links_fabric": "eth",
+    "tray_power": "board",
+    "pcie_enum_count": "pcie",
 }
 STRESS_PHASES = {"tests", "retest"}
+# A stress test that ran no test cases tested nothing (executed=0). The galaxy
+# load's bus-bar steps count none: each runs one program, so a PASS or FAIL ran.
+BUSBAR_STEP_PREFIX = "busbar_"
 
 # Cause class of a WARN/FAIL row, by category. A lost chip is UNKNOWN unless the run set the row's own cause from the
 # tray's power reads (diag/sensors.py).
@@ -99,6 +108,16 @@ DETAIL_RICH = {
     "eth_status_cable_lanes",
     "eth_status_cable_trays_alike",
     "eth_status_cabling",
+    "links_fabric",
+    "busbar_qb",
+    "busbar_mix",
+    "busbar_step",
+    "busbar_heavy",
+    "busbar_code",
+    "tray_power",
+    "pcie_enum_count",
+    "pcie_aer_diff",
+    "asic_thermal_precheck",
 }
 
 # numeric forensic checks: dropped from checks_fact, folded into runs rollups.
@@ -367,7 +386,7 @@ def checks_rows(report: dict, meta: dict):
         cat = category_for(pname, c)
         tp, tf = _testcases(c)
         ran = isinstance(tp, int) and (tp + tf) > 0
-        executed = 0 if (cat == "stress_test" and not ran) else 1
+        executed = 0 if (cat == "stress_test" and not ran and not name.startswith(BUSBAR_STEP_PREFIX)) else 1
         cap = 400 if name in DETAIL_RICH else 140
         rows.append(
             {
