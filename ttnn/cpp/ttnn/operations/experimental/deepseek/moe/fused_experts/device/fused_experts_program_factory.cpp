@@ -194,7 +194,11 @@ ProgramDescriptor build_program_descriptor(
     const uint32_t num_weight_shards =
         static_cast<uint32_t>(input_tensor.logical_shape()[-1]) / (kOutTilesPerCore * tt::constants::TILE_WIDTH);
     constexpr uint32_t kParallelGridX = kParallelExperts * 2u;
-    const uint32_t serial_grid_x = num_weight_shards / kGridY;
+    // Serial path: S adjacent down shards per core when the one-shard grid (H/512 columns) is wider than the device
+    // (see fused_experts_serial_shards_per_core); S == 1 reproduces the original one-shard-per-core grid.
+    const uint32_t serial_shards = fused_experts_serial_shards_per_core(num_weight_shards, grid.x);
+    const uint32_t serial_cores = num_weight_shards / serial_shards;
+    const uint32_t serial_grid_x = serial_cores / kGridY;
     const uint32_t expert_i_tiles = static_cast<uint32_t>(tensor_args.gate_up_weights.front().logical_shape()[-1]) /
                                     (2u * tt::constants::TILE_WIDTH);
     // gate_up rows per expert group: 9 (18 cores) only when they split I/32 evenly and 16 cores do not.
@@ -222,8 +226,10 @@ ProgramDescriptor build_program_descriptor(
     const uint32_t GRID_X = parallel_experts ? kParallelGridX : serial_grid_x;
     const uint32_t GRID_Y = parallel_experts ? parallel_grid_y : kGridY;
     // gate_up cores of an expert (the whole 2-column group) and down cores (its bottom 2x8).
-    const uint32_t cores_per_expert = parallel_experts ? 2u * GRID_Y : num_weight_shards;
-    const uint32_t down_cores_per_expert = parallel_experts ? kDownCoresPerExpert : num_weight_shards;
+    const uint32_t cores_per_expert = parallel_experts ? 2u * GRID_Y : serial_cores;
+    // Serial: shards_per_core (below) is then the serial S -- core c's down block is shards [c*S, c*S + S), output
+    // tiles [c*2S, c*2S + 2S).
+    const uint32_t down_cores_per_expert = parallel_experts ? kDownCoresPerExpert : serial_cores;
     const uint32_t num_expert_groups = parallel_experts ? kParallelExperts : 1u;
     // The most experts a group runs in an iteration (FE_GROUP_EXPERTS): 1 but for several-row persistent requests.
     const uint32_t group_experts = parallel_experts ? num_active / kParallelExperts : 1u;
@@ -324,6 +330,14 @@ ProgramDescriptor build_program_descriptor(
     // Gate_up/I shards per producer: 4 at I == 2048, 1 when TP slices I to the group's core count
     // or below (I=512 -> 16 tiles on 16 cores, TP12's 6 tiles on 6 of them).
     const uint32_t i_shards_per_core = parallel_experts ? (i_tiles / num_producers) : 1u;
+    // swiglu_tiles_per_core follows the H shard count (it sets the gate_up DRAM shard width, which the weights were
+    // packed with), so with several down shards per core the producers must still fit the narrower serial grid.
+    TT_FATAL(
+        parallel_experts || num_producers <= serial_cores,
+        "fused_experts: {} SwiGLU producers (I/32 = {}) exceed the {} cores of the serial grid",
+        num_producers,
+        i_tiles,
+        serial_cores);
     TT_FATAL(
         i_tiles == (parallel_experts ? num_producers * i_shards_per_core : num_producers) * swiglu_tiles_per_core,
         "fused_experts: I/32 ({}) must equal the product of SwiGLU cores/shards ({}) and tiles_per_shard ({})",
@@ -537,7 +551,8 @@ ProgramDescriptor build_program_descriptor(
     // reused (the fetch indexes by shard id == this core's index).
     const auto& down0 = tensor_args.down_weights.front();
     auto* down0_buffer = down0.buffer();
-    const uint32_t down_slice_tiles = i_tiles * kOutTilesPerCore;  // [I, 64] = i_tiles * 2 tiles
+    // [I, 64] = i_tiles * 2 tiles per shard; a serial core reads its S adjacent shards back to back as one slice.
+    const uint32_t down_slice_tiles = i_tiles * kOutTilesPerCore * (parallel_experts ? 1u : shards_per_core);
     const uint32_t down_tile_bytes = static_cast<uint32_t>(down0_buffer->page_size());
     const uint32_t down_slice_bytes = down_slice_tiles * down_tile_bytes;
     const uint32_t down_cb_bytes = 2u * down_slice_bytes;  // double-buffered
@@ -750,7 +765,21 @@ ProgramDescriptor build_program_descriptor(
     // input_tile_hw datums per tile -- tiny at tiny input heights, full-sized at 32.
     const tt::DataFormat mm_df = expert_custom_mm ? tt::DataFormat::Float16_b : tt::DataFormat::Float32;
     const uint32_t mm_tile_bytes = input_tile_hw * (expert_custom_mm ? 2u : 4u);
-    const uint32_t mm_cb_bytes = std::max(2u * swiglu_tiles_per_core, kOutTilesPerCore) * mm_tile_bytes;
+    // Serial down block: serial_out_tiles (2S) tiles -- the core's S adjacent 64-column H slices in one DEST block.
+    const uint32_t serial_out_tiles = parallel_experts ? kOutTilesPerCore : shards_per_core * kOutTilesPerCore;
+    const uint32_t mm_cb_bytes = std::max(2u * swiglu_tiles_per_core, serial_out_tiles) * mm_tile_bytes;
+    // The serial down block's 2S tiles share one DEST acquire (4 fp32 tiles in half-sync), and only the matmul_tiles
+    // path indexes S shards; custom_mm (Blackhole), whose grid always fits S == 1, and the fused all-reduce /
+    // persistent epilogues (6-expert path) are left on one shard per core.
+    TT_FATAL(
+        parallel_experts || shards_per_core == 1u ||
+            (!expert_custom_mm && all_reduce == nullptr && serial_out_tiles <= 4u),
+        "fused_experts: {} down shards per core (H = {} on a {}x{} grid) need the fp32 matmul_tiles path without a "
+        "fused all-reduce, and at most 4 output tiles per core",
+        shards_per_core,
+        num_weight_shards * kOutTilesPerCore * tt::constants::TILE_WIDTH,
+        grid.x,
+        grid.y);
 
     // Gathered activation: ONE BLOCK of experts ([experts_block, B, I] == experts_block * i_tiles
     // tiles) per slot. Filled by the gather on {0,0} (the block's chunks) and by the block's
@@ -772,7 +801,7 @@ ProgramDescriptor build_program_descriptor(
     // Several experts per group (several-row requests): each H-slice's shared and per-expert terms apart, [shared |
     // expert 0 | ...] (see the compute kernel's per-row exact reduce).
     const uint32_t slice_block_tiles = (1u + group_experts) * kOutTilesPerCore;
-    const uint32_t down_out_tiles = !parallel_experts    ? kOutTilesPerCore
+    const uint32_t down_out_tiles = !parallel_experts    ? serial_out_tiles
                                     : group_experts > 1u ? shards_per_core * slice_block_tiles
                                                          : shards_per_core * kOutTilesPerCore;
     const uint32_t down_out_cb_bytes = (parallel_experts ? 1u : 2u) * down_out_tiles * out_tile_bytes;
@@ -787,7 +816,7 @@ ProgramDescriptor build_program_descriptor(
     const uint32_t rscalar_cb_bytes = std::max(experts_block, group_experts) * scalar_tile_bytes;
     // Per-core running accumulator for the weighted down-output sum (kOutTilesPerCore tiles),
     // double-buffered so the compute kernel can ping-pong the partial sum across experts.
-    const uint32_t acc_tiles = parallel_experts ? shards_per_core * kOutTilesPerCore : kOutTilesPerCore;
+    const uint32_t acc_tiles = parallel_experts ? shards_per_core * kOutTilesPerCore : serial_out_tiles;
     const uint32_t acc_cb_bytes = (parallel_experts ? 1u : 2u) * acc_tiles * out_tile_bytes;
     // Per-core staging for one expert's weighted down output. Serial: kOutTilesPerCore tiles,
     // double-buffered. Parallel: shards_per_core * 2 tiles for the reduce ping-pong.

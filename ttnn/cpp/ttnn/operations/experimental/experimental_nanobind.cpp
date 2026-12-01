@@ -77,9 +77,11 @@
 #include "ttnn/operations/experimental/topk_router_gpt/topk_router_gpt_nanobind.hpp"
 #include "ttnn/operations/experimental/topk_large_indices/topk_large_indices_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek/mla/matmul_wo/matmul_wo_nanobind.hpp"
+#include "ttnn/operations/experimental/deepseek/mla/qkv_decode/qkv_decode_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek/moe/deepseek_moe_gate/deepseek_moe_gate_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek/moe/generalized_moe_gate/generalized_moe_gate_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek/moe/fused_experts/fused_experts_nanobind.hpp"
+#include "ttnn/operations/experimental/deepseek/fused_lightning_select_kv/fused_lightning_select_kv_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/fused_experts_prefill/fused_experts_prefill_nanobind.hpp"
 #include "ttnn/operations/experimental/indexer_score/indexer_score_nanobind.hpp"
 #include "ttnn/operations/experimental/gemma4/sliding_ring_sdpa/sliding_ring_sdpa_nanobind.hpp"
@@ -246,9 +248,11 @@ void py_module(nb::module_& mod) {
     deepseek::moe::detail::bind_deepseek_moe_gate(mod);
     deepseek::moe::detail::bind_generalized_moe_gate(mod);
     deepseek::moe::detail::bind_fused_experts(mod);
+    deepseek::detail::bind_fused_lightning_select_kv(mod);
     topk_large_indices::detail::bind_topk_large_indices(mod);
     topk_router_gpt::detail::bind_topk_router_gpt(mod);
     deepseek::mla::detail::bind_matmul_wo(mod);
+    deepseek::mla::detail::bind_qkv_decode(mod);
     indexer_score::detail::bind_indexer_score(mod);
     ttnn::experimental::gemma4::bind_sliding_ring_sdpa(mod);
     kda::detail::bind_kda(mod);

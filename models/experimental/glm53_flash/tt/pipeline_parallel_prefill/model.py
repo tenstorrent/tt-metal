@@ -18,7 +18,9 @@ trimmed to the real tokens, so prefill and decode steps can be interleaved freel
 
 from __future__ import annotations
 
+import os
 import queue
+import time
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -26,6 +28,7 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 import torch
+from loguru import logger
 
 import ttnn
 
@@ -47,6 +50,14 @@ from .decoder_layer import DecoderLayer
 from .weights import ModelSource
 
 SEQ_ALIGN = 128  # prefill chunk rows are padded to the SDPA chunk size
+MAX_CHUNK = 2048  # the largest prefill chunk (the auto size never exceeds it)
+# prefill streams go stage to stage over device-to-device sockets (send_async / recv_async, 4 cores a chip: ~3 ms
+# for a 2048-token chunk) instead of a host download + upload (~150 ms); 0: through the host. The socket FIFO is in
+# DRAM (as fast as L1 here): prefill programs' circular buffers reach within ~20 KB of the top of L1. The pipeline-
+# filling chunk size (``auto_chunk``) puts a chunk on every stage at once
+D2D_HANDOFF = os.environ.get("GLM_PP_D2D_HANDOFF", "1") not in ("0", "", "false")
+LINK_CORES = 4
+LINK_FIFO_BYTES = 256 << 10
 DECODE_ROWS = 32  # rows of a decode step (one real)
 
 
@@ -202,6 +213,24 @@ class Stage:
         return ttnn.matmul(h, self.lm_head, dtype=ttnn.float32, compute_kernel_config=ctx.hifi4, memory_config=DRAM)
 
 
+def _link(sender_mesh, receiver_mesh):
+    """A streaming D2D socket pair between two 1 x tp stages (chip c -> chip c, LINK_CORES cores a chip)."""
+    conns = [
+        ttnn.SocketConnection(ttnn.MeshCoreCoord(c, ttnn.CoreCoord(0, k)), ttnn.MeshCoreCoord(c, ttnn.CoreCoord(1, k)))
+        for c in ttnn.MeshCoordinateRange(sender_mesh.shape)
+        for k in range(LINK_CORES)
+    ]
+    cfg = ttnn.SocketConfig(conns, ttnn.SocketMemoryConfig(ttnn.BufferType.DRAM, LINK_FIFO_BYTES))
+    return ttnn.create_socket_pair(sender_mesh, receiver_mesh, cfg)
+
+
+def auto_chunk(n_tokens: int, n_stages: int) -> int:
+    """The chunk that splits a prompt over at least ``n_stages`` chunks (every stage busy at once), in SEQ_ALIGN
+    steps, at most MAX_CHUNK."""
+    per = -(-n_tokens // n_stages)
+    return max(SEQ_ALIGN, min(MAX_CHUNK, pad_rows(per, SEQ_ALIGN)))
+
+
 class GLMPipelinePrefill:
     """``prefill(ids)`` -> last-token logits; ``decode(token, session)`` / ``generate(ids, n)`` continue a sequence.
     ``stages`` are 1 x tp submeshes in pipeline order."""
@@ -243,6 +272,12 @@ class GLMPipelinePrefill:
             self.stages = [build(s) for s in range(n)]
         self.mtp = None
         self._mtp_job = None
+        self.timeline = None  # set to a list to record each stage's chunk intervals (prefill)
+        # the prefill hand-off sockets, opened once (their config pages, ~128 B a core, at the top of L1; the FIFOs
+        # are in DRAM) and reused by every prefill: the programs that use a socket keep it alive in the program cache
+        self.links = None
+        if n > 1:
+            self.links = [_link(self.stages[s].ctx.device, self.stages[s + 1].ctx.device) for s in range(n - 1)]
         if mtp:
             from .mtp import MTPLayer
 
@@ -262,12 +297,18 @@ class GLMPipelinePrefill:
             out.append((offset + start, pad_rows(n, SEQ_ALIGN), n))
         return out
 
-    def _stage_step(self, s: int, payload, states, start, rows, n_valid, want_logits: bool):
-        """One chunk through stage ``s``. payload: token ids (first stage) or host streams [n_valid, hc * D]."""
+    def _stage_step(self, s: int, payload, states, start, rows, n_valid, want_logits: bool, links=None):
+        """One chunk through stage ``s``. payload: token ids (first stage) or host streams [n_valid, hc * D]; with
+        ``links`` (the stage-to-stage sockets) the streams come and go over them instead (payload unused)."""
         stage = self.stages[s]
         info = ChunkInfo(stage.ctx, start, rows, n_valid, self.cfg.index_kpool)
         if stage.first:
             streams = stage.embed_tokens(payload, rows)
+        elif links is not None:
+            streams = ttnn.empty(
+                (1, 1, rows, self.hc * self.hidden), ttnn.bfloat16, RM, stage.ctx.device, memory_config=DRAM
+            )
+            ttnn.experimental.recv_async(streams, links[s - 1][1])
         else:
             streams = streams_from_host(stage.ctx, payload, rows)
         streams, states = stage.run_layers(streams, states, info)
@@ -275,6 +316,9 @@ class GLMPipelinePrefill:
             self._mtp_prefill(stage, streams, start, rows, n_valid)
         if stage.last:
             out = stage.logits(streams, n_valid - 1) if want_logits else None
+        elif links is not None:
+            ttnn.experimental.send_async(streams, links[s][0])
+            out = True
         else:
             out = streams_to_host(stage.ctx, streams)[:n_valid]
         ttnn.deallocate(streams)
@@ -284,14 +328,17 @@ class GLMPipelinePrefill:
         self,
         ids,
         *,
-        chunk: int = 2048,
+        chunk: Optional[int] = None,
         pipelined: bool = True,
         all_chunk_logits: bool = False,
         session: Optional[Session] = None,
     ):
         """ids: 1-D token ids -> fp32 logits [vocab] of the last token (or one per chunk with ``all_chunk_logits``).
-        With ``session`` the tokens continue that sequence and its caches are advanced in place."""
+        With ``session`` the tokens continue that sequence and its caches are advanced in place. ``chunk`` None (or
+        0): ``auto_chunk``, so the prompt fills every pipeline stage at once."""
         ids = torch.as_tensor(ids).reshape(-1)
+        if not chunk:
+            chunk = auto_chunk(ids.numel(), len(self.stages))
         offset = session.pos if session is not None else 0
         chunks = [(start, rows, n, start - offset) for start, rows, n in self._chunks(ids.numel(), chunk, offset)]
         states = session.states if session is not None else [st.new_state() for st in self.stages]
@@ -309,8 +356,13 @@ class GLMPipelinePrefill:
 
     def _prefill_chunks(self, ids, chunks, states, pipelined, all_chunk_logits):
         """Run ``chunks`` (start, rows, n_valid, offset into ids) through the stages, advancing ``states`` in place."""
+        links = self.links if D2D_HANDOFF else None
+        return self._run_chunks(ids, chunks, states, pipelined, all_chunk_logits, links)
+
+    def _run_chunks(self, ids, chunks, states, pipelined, all_chunk_logits, links):
         n_stages = len(self.stages)
         logits = [None] * len(chunks)
+        timeline = self.timeline  # optional [(stage, chunk, t0, t1)]: each stage synchronized after each chunk
 
         def want(c):
             return all_chunk_logits or c == len(chunks) - 1
@@ -319,7 +371,7 @@ class GLMPipelinePrefill:
             for c, (start, rows, n, i0) in enumerate(chunks):
                 payload = ids[i0 : i0 + n]
                 for s in range(n_stages):
-                    payload, states[s] = self._stage_step(s, payload, states[s], start, rows, n, want(c))
+                    payload, states[s] = self._stage_step(s, payload, states[s], start, rows, n, want(c), links)
                 logits[c] = payload
             return logits if all_chunk_logits else logits[-1]
 
@@ -332,9 +384,15 @@ class GLMPipelinePrefill:
                     item = queues[s].get()
                     if item is None:
                         break
-                    out, states[s] = self._stage_step(s, item, states[s], start, rows, n, want(c))
+                    t0 = time.perf_counter()
+                    out, states[s] = self._stage_step(s, item, states[s], start, rows, n, want(c), links)
                     queues[s + 1].put(out if out is not None else False)
+                    if timeline is not None:  # after the hand-off: this stage's send completes on the next one's recv
+                        ttnn.synchronize_device(self.stages[s].ctx.device)
+                        timeline.append((s, c, t0, time.perf_counter()))
             except BaseException as e:  # surface the stage error and unblock the rest of the pipeline
+                # logged here: with the socket hand-off the other stages can stay blocked on the device
+                logger.exception(f"prefill pipeline stage {s} failed")
                 errors.append((s, e))
                 for q in queues[s + 1 :]:
                     q.put(None)
@@ -406,7 +464,7 @@ class GLMPipelinePrefill:
         ids,
         max_new_tokens: int,
         *,
-        chunk: int = 2048,
+        chunk: Optional[int] = None,
         eos_token_id=None,
         session=None,
         traced: bool = False,

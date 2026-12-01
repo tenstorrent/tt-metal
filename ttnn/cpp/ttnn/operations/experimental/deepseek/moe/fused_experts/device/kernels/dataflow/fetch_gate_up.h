@@ -1197,17 +1197,38 @@ inline void run_reader_loop(
     const uint32_t num_blocks = (num_active + experts_block - 1u) / experts_block;
 
     auto fetch_down = [&](uint32_t e) {
-        fetch_weight_one(
-            noc,
-            cb_bcast_id,
-            cb_down_w_id,
-            e,
-            down_slice_tiles,
-            down_reserve_tiles,
-            down_tile_bytes,
-            shard_id,
-            down_args,
-            ct_down_addr_base);
+        if (shards_per_core == 1u) {
+            fetch_weight_one(
+                noc,
+                cb_bcast_id,
+                cb_down_w_id,
+                e,
+                down_slice_tiles,
+                down_reserve_tiles,
+                down_tile_bytes,
+                shard_id,
+                down_args,
+                ct_down_addr_base);
+        } else {
+            // A narrow grid's core owns shards_per_core ADJACENT down shards (output tiles [core*2S, core*2S + 2S)):
+            // read shards core*S .. core*S + S - 1 back to back into the slot, through the K-shard addressing
+            // (shard (k_shard_first + s) * col_shards + shard_id with col_shards 1, shard_id 0). Each is the usual
+            // [I, 64] row-major shard, so the slot holds them one after the other (the compute indexes them so).
+            fetch_weight_one(
+                noc,
+                cb_bcast_id,
+                cb_down_w_id,
+                e,
+                down_slice_tiles,
+                down_reserve_tiles,
+                down_tile_bytes,
+                /*shard_id=*/0u,
+                down_args,
+                ct_down_addr_base,
+                /*k_shards=*/shards_per_core,
+                /*col_shards=*/1u,
+                /*k_shard_first=*/core_index * shards_per_core);
+        }
     };
 
     // The hubs gather into the slot they have reserved for the current block. Block 0's slot is

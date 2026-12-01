@@ -1,0 +1,106 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""GLM-5.3 MLA + DSA decode attention (``tt/decode/attention.py``) against HF ``GlmMoeDsaAttention``, real checkpoint
+weights, one TP4 stage.
+
+A ``full`` layer (2) and the ``shared`` layer that reuses its selection (3). The caches hold the first T - 1 tokens
+(filled on the host in the module's conventions: normalized latent + in-place RoPE, ``rope(LayerNorm(x @ wk))`` index
+keys); one device step decodes token T - 1 and is compared with HF's prefill output for that token (the shared layer
+gets the full layer's top-k via ``prev_topk_indices``). T = 200 attends every token; T = 2080 > index_topk = 2048
+exercises the sparse selection.
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+from loguru import logger
+
+from models.common.utility_functions import comp_pcc
+from models.experimental.glm53.tests.helpers import CHECKPOINT_SKIP, PP_CACHE, SNAPSHOT, fill_attention_caches
+from models.experimental.glm53.tt.common import TPContext, WeightLoader
+from models.experimental.glm53.tt.config import Glm53Config
+from models.experimental.glm53.tt.decode.attention import GLM53MLADecode, DecodeStep
+
+pytestmark = CHECKPOINT_SKIP
+
+FULL_LAYER, SHARED_LAYER = 2, 3
+MAX_SEQ = 4096
+
+
+def _hf_attention(cfg_hf, layer_idx: int, src):
+    from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaAttention
+
+    attn = GlmMoeDsaAttention(cfg_hf, layer_idx).float().eval()
+    state = {name: src[f"self_attn.{name}"].float() for name, _ in attn.named_parameters()}
+    attn.load_state_dict(state)
+    return attn
+
+
+@pytest.mark.parametrize("seq_len", [200, 2080], ids=["dense", "sparse"])
+def test_mla_decode_matches_hf(stage, seq_len) -> None:
+    from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
+    from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaRotaryEmbedding
+
+    from models.experimental.glm53.reference.checkpoint import shard_headers
+    from models.experimental.glm53.tt.weights import LayerSource
+
+    torch.manual_seed(0)
+    ctx = TPContext(stage)
+    cfg = Glm53Config.from_json(SNAPSHOT)
+    cfg_hf = GlmMoeDsaConfig.from_pretrained(str(SNAPSHOT))
+    cfg_hf._attn_implementation = "eager"
+    assert cfg.indexer_types[FULL_LAYER] == "full" and cfg.indexer_source(SHARED_LAYER) == FULL_LAYER
+    headers = shard_headers(SNAPSHOT)
+    src = {layer: LayerSource(layer, SNAPSHOT, headers) for layer in (FULL_LAYER, SHARED_LAYER)}
+    xs = {layer: torch.randn(seq_len, cfg.hidden_size).to(torch.bfloat16).float() for layer in src}
+
+    # ---- HF: prefill of all T tokens; the reference is the last token's output ----
+    rotary = GlmMoeDsaRotaryEmbedding(cfg_hf)
+    pos_ids = torch.arange(seq_len)[None]
+    cos, sin = rotary(xs[FULL_LAYER][None], pos_ids)
+    mask = torch.full((seq_len, seq_len), torch.finfo(torch.float32).min).triu(1)[None, None]
+    with torch.no_grad():
+        hf_full = _hf_attention(cfg_hf, FULL_LAYER, src[FULL_LAYER])
+        out_f, _, topk = hf_full(xs[FULL_LAYER][None], (cos, sin), mask, position_ids=pos_ids)
+        hf_shared = _hf_attention(cfg_hf, SHARED_LAYER, src[SHARED_LAYER])
+        out_s, _, _ = hf_shared(xs[SHARED_LAYER][None], (cos, sin), mask, position_ids=pos_ids, prev_topk_indices=topk)
+    expected = {FULL_LAYER: out_f[0, -1], SHARED_LAYER: out_s[0, -1]}
+    del hf_full, hf_shared
+
+    # ---- device: caches for tokens 0 .. T - 2, then one decode step for token T - 1 ----
+    full = GLM53MLADecode(ctx, cfg, src[FULL_LAYER], WeightLoader(ctx, PP_CACHE, f"L{FULL_LAYER}"), max_seq=MAX_SEQ)
+    shared = GLM53MLADecode(
+        ctx,
+        cfg,
+        src[SHARED_LAYER],
+        WeightLoader(ctx, PP_CACHE, f"L{SHARED_LAYER}"),
+        max_seq=MAX_SEQ,
+        indexer_source=full,
+    )
+    for layer, module in ((FULL_LAYER, full), (SHARED_LAYER, shared)):
+        fill_attention_caches(module, ctx, cfg, src[layer], xs[layer], seq_len - 1)
+    step = DecodeStep.make(ctx, cfg, seq_len - 1)
+    for layer, module in ((FULL_LAYER, full), (SHARED_LAYER, shared)):
+        x = torch.zeros(1, 1, 32, cfg.hidden_size)
+        x[0, 0, 0] = xs[layer][-1]
+        out = module.forward(ctx.upload(x), step)
+        got = ctx.download(out).float().reshape(-1)[: cfg.hidden_size]
+        passing, msg = comp_pcc(expected[layer], got, pcc=0.99)
+        rel = ((expected[layer] - got).norm() / expected[layer].norm()).item()
+        logger.info(f"T={seq_len} layer {layer} ({cfg.indexer_types[layer]}): pcc {msg}, rel err {rel:.3e}")
+        assert passing, f"layer {layer}: decode output diverges from HF: {msg}"
+        assert rel < 0.1, f"layer {layer}: relative error {rel:.3e}"
+
+        if seq_len > cfg.index_topk:
+            # The selection itself: map each gathered row back to its token through the device's own cache and
+            # compare with HF's top-k of the last token (the shared layer applies the full layer's selection).
+            cache = ctx.download(module.kv_cache)[0, 0, :seq_len].to(torch.bfloat16)
+            row_of = {bytes(r.view(torch.int16).numpy()): t for t, r in enumerate(cache)}
+            sel = ctx.download(module.selected)[0, 0].to(torch.bfloat16)
+            got_idx = {row_of.get(bytes(r.view(torch.int16).numpy()), -1) for r in sel}
+            hf_idx = set(topk[0, -1].tolist())
+            overlap = len(got_idx & hf_idx) / cfg.index_topk
+            logger.info(f"T={seq_len} layer {layer}: {overlap:.2%} of the selected tokens are in HF's top-k")
+            assert -1 not in got_idx, "a gathered row is not a cache row"
+            assert overlap >= 0.98, f"layer {layer}: only {overlap:.2%} of the selection matches HF's"

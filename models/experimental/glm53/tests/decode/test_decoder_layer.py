@@ -1,0 +1,191 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Full decoder-layer decode test: real GLM-5.3 layers, real checkpoint weights, a real prompt, one TP4 stage.
+
+Nothing is scaled down. Each device layer is a :class:`~models.experimental.glm53.tt.decode.decoder_layer.GLM53DecoderLayer`
+(input_layernorm -> MLA + DSA attention -> residual -> post_attention_layernorm -> MLP / MoE -> residual) built from the
+checkpoint's fp8-dequantized weights: 64-head MLA (16 per chip), the indexer, the dense SwiGLU (I = 12288) or the MoE
+(256 routed experts top-8 of I = 2048 as bfloat4_b through ``fused_experts``, plus the shared expert).
+
+Inputs are the residual streams the layers see in the model: a chat prompt is embedded and run through HF layers 0 .. 3
+on the host (fp32 on the checkpoint's values); layer L's device input is HF layer L - 1's output. The caches hold the
+prompt's tokens up to the last DECODE_STEPS (filled on the host, as the device writes them), then the device decodes
+those tokens one step at a time -- so the later steps read the cache rows and index keys the device itself wrote.
+
+Layers: 2 (dense MLP, ``full`` indexer) and 3 (MoE, ``shared``: reuses layer 2's selection, so layer 2 runs first in
+every step). The prompt is under index_topk tokens, so DSA keeps every token (the sparse selection is covered by
+``test_attention.py``).
+
+Graded on the layer's update ``out - x`` (the residual alone would dominate a PCC of ``out``), against:
+* **exact** -- the HF layer;
+* **implementation** (MoE layer) -- the HF layer with its routed experts rounded to their bfloat4_b values, what the
+  device holds: isolates the device code from the 4-bit expert storage.
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.experimental.glm53.tests.helpers import (
+    CHECKPOINT_SKIP,
+    PP_CACHE,
+    SNAPSHOT,
+    fill_attention_caches,
+    pcc,
+)
+from models.experimental.glm53.tt.common import TPContext, WeightLoader
+from models.experimental.glm53.tt.config import Glm53Config
+from models.experimental.glm53.tt.decode.attention import DecodeStep
+from models.experimental.glm53.tt.decode.decoder_layer import GLM53DecoderLayer
+
+pytestmark = CHECKPOINT_SKIP
+
+DENSE_LAYER, MOE_LAYER = 2, 3  # 2: dense MLP + its own indexer; 3: MoE + layer 2's selection
+DECODE_STEPS = 4
+MAX_SEQ = 2048  # >= index_topk: the selection buffer holds index_topk rows
+PROMPT = (
+    "You are helping a hardware team bring a large mixture-of-experts language model up on a new accelerator. "
+    "Explain, step by step, how multi-head latent attention compresses the key-value cache, why a sparse indexer "
+    "that keeps only the top two thousand tokens per query can preserve long-context quality, and what can go wrong "
+    "numerically when the expert weights are stored with four-bit block-floating-point mantissas. Finish with three "
+    "concrete tests you would write to catch a regression in the decode path."
+)
+
+
+def _bf4(t: torch.Tensor) -> torch.Tensor:
+    """The values a bfloat4_b TILE tensor holds for ``t`` (16-wide shared exponents along the last dim)."""
+    return ttnn.to_torch(ttnn.from_torch(t.contiguous(), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)).float()
+
+
+def _hf_layer(cfg_hf, layer: int, src, round_experts: bool = False):
+    """HF ``GlmMoeDsaDecoderLayer`` with the checkpoint's weights (fp32); ``round_experts``: the routed experts as the
+    device stores them (bfloat4_b, rounded in the device's [E, D, 2I] / [E, I, D] layouts)."""
+    from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaDecoderLayer
+
+    hf = GlmMoeDsaDecoderLayer(cfg_hf, layer).float().eval()
+    state = {}
+    for name in hf.state_dict():
+        if name.startswith("mlp.experts."):
+            continue
+        state[name] = src[name].float()
+    if cfg_hf.mlp_layer_types[layer] == "sparse":
+        ex = src.experts()  # gate_up [E, D, 2I] ([gate | up] columns), down [E, I, D]
+        gate_up, down = ex["gate_up"], ex["down"]
+        if round_experts:
+            gate_up = torch.stack([_bf4(gate_up[e]) for e in range(gate_up.shape[0])])
+            down = torch.stack([_bf4(down[e]) for e in range(down.shape[0])])
+        state["mlp.experts.gate_up_proj"] = gate_up.float().transpose(1, 2)
+        state["mlp.experts.down_proj"] = down.float().transpose(1, 2)
+    hf.load_state_dict(state)
+    return hf
+
+
+@pytest.fixture(scope="module")
+def host_streams():
+    """The prompt's residual streams through HF layers 0 .. MOE_LAYER: {layer: its input [T, D]}, layer MOE_LAYER's
+    exact and bf4-expert outputs, and the HF config."""
+    from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
+    from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaRotaryEmbedding
+
+    from models.experimental.glm53.reference.checkpoint import shard_headers
+    from models.experimental.glm53.tt.tokenizer_chat import load_tokenizer
+    from models.experimental.glm53.tt.weights import LayerSource, ModelSource
+
+    cfg_hf = GlmMoeDsaConfig.from_pretrained(str(SNAPSHOT))
+    cfg_hf._attn_implementation = "eager"
+    ids = load_tokenizer(SNAPSHOT).encode_chat([{"role": "user", "content": PROMPT}])
+    t = len(ids)
+    headers = shard_headers(SNAPSHOT)
+    model = ModelSource(SNAPSHOT)
+    x = model.embedding()[torch.tensor(ids)].float()[None]  # [1, T, D]
+
+    pos_ids = torch.arange(t)[None]
+    pe = GlmMoeDsaRotaryEmbedding(cfg_hf)(x, pos_ids)
+    mask = torch.full((t, t), torch.finfo(torch.float32).min).triu(1)[None, None]
+    # As GlmMoeDsaModel does: every layer gets the previous layer's top-k (a full layer ignores it, a shared one uses it).
+    inputs, topk_in, src = {}, {}, {}
+    topk = None
+    with torch.no_grad():
+        for layer in range(MOE_LAYER + 1):
+            src[layer] = LayerSource(layer, SNAPSHOT, headers)
+            inputs[layer], topk_in[layer] = x[0].clone(), topk
+            hf = _hf_layer(cfg_hf, layer, src[layer])
+            x, topk = hf(x, mask, position_ids=pos_ids, position_embeddings=pe, prev_topk_indices=topk)
+            del hf
+        exact = x[0].clone()
+        hf_impl = _hf_layer(cfg_hf, MOE_LAYER, src[MOE_LAYER], round_experts=True)
+        impl, _ = hf_impl(
+            inputs[MOE_LAYER][None],
+            mask,
+            position_ids=pos_ids,
+            position_embeddings=pe,
+            prev_topk_indices=topk_in[MOE_LAYER],
+        )
+        del hf_impl
+    outputs = {DENSE_LAYER: inputs[MOE_LAYER], MOE_LAYER: exact}
+    logger.info(f"prompt: {t} tokens; HF layers 0 .. {MOE_LAYER} done")
+    return dict(cfg_hf=cfg_hf, t=t, inputs=inputs, outputs=outputs, impl=impl[0], src=src)
+
+
+def _norm_rows(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * w
+
+
+def test_decoder_layers_decode_match_hf(stage, host_streams) -> None:
+    hs = host_streams
+    ctx = TPContext(stage)
+    cfg = Glm53Config.from_json(SNAPSHOT)
+    t, inputs, outputs, src = hs["t"], hs["inputs"], hs["outputs"], hs["src"]
+    first = t - DECODE_STEPS
+    assert cfg.indexer_source(MOE_LAYER) == DENSE_LAYER and cfg.is_moe(MOE_LAYER) and not cfg.is_moe(DENSE_LAYER)
+
+    dense = GLM53DecoderLayer(
+        ctx, cfg, DENSE_LAYER, src[DENSE_LAYER], WeightLoader(ctx, PP_CACHE, f"L{DENSE_LAYER}"), max_seq=MAX_SEQ
+    )
+    moe = GLM53DecoderLayer(
+        ctx,
+        cfg,
+        MOE_LAYER,
+        src[MOE_LAYER],
+        WeightLoader(ctx, PP_CACHE, f"L{MOE_LAYER}"),
+        max_seq=MAX_SEQ,
+        indexer_source=dense,
+    )
+    for layer, dev in ((DENSE_LAYER, dense), (MOE_LAYER, moe)):
+        a = _norm_rows(inputs[layer], src[layer]["input_layernorm.weight"].float(), cfg.rms_norm_eps)
+        fill_attention_caches(dev.attn, ctx, cfg, src[layer], a, first)
+
+    results = {DENSE_LAYER: [], MOE_LAYER: []}
+    for p in range(first, t):
+        step = DecodeStep.make(ctx, cfg, p)
+        for layer, dev in ((DENSE_LAYER, dense), (MOE_LAYER, moe)):
+            x = torch.zeros(1, 1, 32, cfg.hidden_size)
+            x[0, 0, 0] = inputs[layer][p]
+            y = ctx.download(dev.forward(ctx.upload(x), step)).float()[0, 0, 0]
+            x_p = inputs[layer][p]
+            ref = hs["impl"][p] if layer == MOE_LAYER else outputs[layer][p]  # what the device should compute
+            row = {
+                "out": pcc(y, outputs[layer][p]),
+                "delta": pcc(y - x_p, outputs[layer][p] - x_p),
+                "delta_norm_ratio": ((y - x_p).norm() / (ref - x_p).norm()).item(),
+            }
+            if layer == MOE_LAYER:
+                row["delta_impl"] = pcc(y - x_p, hs["impl"][p] - x_p)
+            results[layer].append(row)
+            logger.info(f"pos {p} layer {layer}: " + ", ".join(f"{k} {v:.5f}" for k, v in row.items()))
+
+    worst = lambda layer, key: min(r[key] for r in results[layer])
+    # Bounds sit just under the values a correct build measures (2026-12-01, WH, 4 steps of a 111-token prompt):
+    # dense delta >= 0.9998, MoE delta >= 0.9992 (exact) / 0.9994 (bf4 experts), out >= 0.99994, |delta| ratio
+    # 0.991 .. 1.003. Storage (bfloat8_b attention / MLP weights, bfloat4_b experts) is the only expected difference.
+    assert worst(DENSE_LAYER, "delta") > 0.999, results[DENSE_LAYER]
+    assert worst(MOE_LAYER, "delta_impl") > 0.998, results[MOE_LAYER]  # the device code
+    assert worst(MOE_LAYER, "delta") > 0.995, results[MOE_LAYER]  # + the 4-bit expert storage
+    for layer in results:
+        assert worst(layer, "out") > 0.9995, results[layer]
+        ratios = [r["delta_norm_ratio"] for r in results[layer]]
+        # PCC is blind to scale (a 13% too large MLP still scored 0.995+): the update's size must match too.
+        assert all(0.97 < r < 1.03 for r in ratios), f"layer {layer}: |out - x| / |HF's| = {ratios}"
