@@ -134,6 +134,30 @@ class Decode:
 
         M.load_streams, PP.checkpoint_tensors = load_streams, checkpoint_tensors
 
+        # LayerWeights.fused_index_query (a [6144, 2048] x [2048, 4096] product in float64) is taken again for every
+        # chip of every group of a full layer: 297 products a 6-layer build, most of its time. It depends on q_a and
+        # idx_q alone: one product a content (the tensors' digests are kept on the tensor objects).
+        LW = importlib.import_module(f"{PKG}.projections.layout").LayerWeights
+        product = LW.fused_index_query
+
+        def digest_of(t):
+            d = getattr(t, "_hy4_fast_digest", None)
+            if d is None:
+                d = hashlib.blake2b(t.detach().contiguous().numpy().tobytes(), digest_size=16).hexdigest()
+                try:
+                    t._hy4_fast_digest = d
+                except Exception:  # noqa: BLE001
+                    pass
+            return d
+
+        def fused_index_query(lw):
+            key = ("index query", digest_of(lw.q_a), digest_of(lw.idx_q))
+            if key not in memo:
+                memo[key] = product(lw)
+            return memo[key]
+
+        LW.fused_index_query = fused_index_query
+
     # ------------------------------------------------------------------------------------------ kernels
     def _rebase(self, snap: str):
         """Every module global of the model that is a path inside the tree's fused directory (or the zero-fill op's)
@@ -174,7 +198,7 @@ class Decode:
         os.environ.update(switches)
         here = os.getcwd()
         os.chdir(snap)
-        model, out, ms, sec = None, [], {}, {}
+        model, out, ms, sec, decode_blocks = None, [], {}, {}, None
         try:
             t0 = time.perf_counter()
             if opts["profile"]:
@@ -255,15 +279,29 @@ class Decode:
                     model.close()
                 except Exception as e:  # noqa: BLE001
                     result.note(f"{tag}: close: {str(e)[:300]}")
-            model = None
+            # (nothing of this frame may hold the model when it is collected: a model that lives on keeps its L1
+            # tensors, and the next build's programs then clash with them)
+            model = decode_blocks = None
+            # merges/topk_merge.py keeps every windowed hub merge of the process in WIN_HUBS (counters for a test's
+            # statistics): they hold L1 tensors of the released model; a cold job starts with the list empty
+            hubs = getattr(sys.modules.get(f"{PKG}.merges.topk_merge"), "WIN_HUBS", None)
+            if hubs is not None:
+                del hubs[:]
             gc.collect()
             ttnn.synchronize_device(mesh)
+            sec["l1_left"] = int(ttnn.get_memory_view(mesh, ttnn.BufferType.L1).total_bytes_allocated_per_bank)
+            if sec["l1_left"]:
+                _holders(tag)
             sec["release"] = time.perf_counter() - t0
         result.note(
             f"{tag}: {moved} path globals on the snapshot; build {sec.get('build', 0):.1f} s, warm passes "
-            f"{sec.get('warm', 0):.1f} s, the run {sec.get('passes', 0):.1f} s, release {sec.get('release', 0):.1f} s"
+            f"{sec.get('warm', 0):.1f} s, the run {sec.get('passes', 0):.1f} s, release {sec.get('release', 0):.1f} s "
+            f"(L1 still allocated a bank: {sec.get('l1_left')} B)"
             + ("; ms a pass " + ", ".join(f"{k}: {v:.3f}" for k, v in ms.items()) if ms else "")
         )
+        assert not sec.get(
+            "l1_left"
+        ), f"{tag}: the released model left {sec['l1_left']} B a bank allocated in L1 (the log names holders)"
         return out, ms, sec
 
     def run(self, session, candidate, mode, opts, scope, result):
@@ -295,9 +333,11 @@ class Decode:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 torch.save(ref, path)
                 result.extra["reference_ms"] = ref_ms
+        gc.collect()
         got, ms, sec = self._run(
             session, candidate.snap, opts["switches"], opts, timed, result, f"variant {opts['switches'] or 'none'}"
         )
+        gc.collect()
         result.build_s.update({k: round(v, 2) for k, v in sec.items()})
         result.extra["kernels"] = dict(candidate=candidate.sha[:16], head=head.sha[:16], same=candidate.sha == head.sha)
         if core.MOCK:
@@ -339,3 +379,33 @@ def _plain(value):
     if isinstance(value, dict):
         return {str(k): _plain(v) for k, v in value.items()}
     return value
+
+
+def _holders(tag, limit=14):
+    """A diagnosis: device tensors in L1 that the model's modules still reach through their globals after a release."""
+    seen, found = set(), []
+
+    def walk(value, path, depth):
+        if id(value) in seen or depth > 6 or len(found) >= limit:
+            return
+        seen.add(id(value))
+        if isinstance(value, ttnn.Tensor):
+            try:
+                if value.is_allocated() and value.memory_config().buffer_type == ttnn.BufferType.L1:
+                    found.append(f"{path}: {list(value.shape)} {value.dtype}")
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        if isinstance(value, dict):
+            for k, v in list(value.items())[:4000]:
+                walk(v, f"{path}[{str(k)[:40]}]", depth + 1)
+        elif isinstance(value, (list, tuple, set)):
+            for n, v in enumerate(list(value)[:4000]):
+                walk(v, f"{path}[{n}]", depth + 1)
+        elif hasattr(value, "__dict__") and not isinstance(value, type(sys)):
+            walk(vars(value), path + ".", depth + 1)
+
+    for name, mod in list(sys.modules.items()):
+        if mod is not None and (name.startswith("models.") or name.startswith("hy4_fast")):
+            walk(dict(vars(mod)), name, 0)
+    print(f"[fast] {tag}: L1 tensors still reachable from module globals: {found or 'none found'}", flush=True)
