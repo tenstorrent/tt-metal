@@ -60,10 +60,10 @@ Serves obligation o364 (the user's shimmer order). Measurement, clips and a prop
   order lddd32-1344, lddd32-1024, dddd32-1344, dddd32-1024. Both were run on made-up rows in a scratch folder (removed).
 - The hand-off message and the final note keep that order.
 
-## Result (run 3979, 07:05 PST 12-01): finished, nothing left to do
+## Result (run 3979, 07:03 PST 12-01): finished, nothing left to do
 
 - Job 893 ended clean (exit 0, 06:04 PST; 1 of at most 2 jobs used), every hook step rc 0, `chain1098.done` 06:48 PST.
-- Final table: `/home/smarton/fasth3/private/streaming/dense-lowres/TABLE.txt` (07:02 PST), `verdict.json`, `index.html`,
+- Final table: `/home/smarton/fasth3/private/streaming/dense-lowres/TABLE.txt` (07:01 PST), `verdict.json`, `index.html`,
   12 pairs in `pairs/`, sheets in `pairs/stills/`. All four cells PASS by RULE.txt; open condition: the user's look.
   - 1344x768: Lddd + overlap 32 8.95 s as a stream clip (8.84 s measured) against dddd 10.28 s (10.14 s) in this job:
     fits 9.3 s by 0.35 s; 5.25 s over 3.7 s.
@@ -80,3 +80,4 @@ Serves obligation o364 (the user's shimmer order). Measurement, clips and a prop
 - Removed at the hand-off: `/home/smarton/fasth3/data/t1098/jit` (the kernel-cache copy) and `tmp`. Kept (4.0 G, change
   ledger #6828): the tree copy, the job's records and latents, the lossless frames, exports and measures.
 - Proposal only (no_push): nothing went to ltx-rt or to a serving box.
+- `ttp obligation receipt o364` recorded 07:03 PST.
