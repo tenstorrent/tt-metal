@@ -910,3 +910,44 @@
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.5c --spec $BRINGUP_SPEC --check`; op check:
   `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh
   --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_rope_resync.py"`.
+
+## P1.5d (perf.1): re-sync ttnn.bringup.high_bw_all_gather to main d8954a394ca (#66143; keep gathered_dim_start)
+- Expected saving a chunk (written before measuring): device 0, host 0. #66143 changes only the non-interleaved
+  (ND-sharded) input path (link workers write the own shard; no local copy cores); the model calls the fork only in
+  prefetch_gather_range on interleaved ROW_MAJOR records (PACKED_LONG_HIDE=on), which upstream left unchanged.
+  Values: bit-identical expected (a data move).
+- Check before any full load: no full load for the op check; tests/test_hbag_resync.py on the held mesh (0 model
+  loads); the full model only for the gate (cross-branch record, packed walls, no_rebuild).
+- Plan's 'main since' re-checked on the rebased tree: the source moved by 4 commits since the 6db7958e210 sync:
+  #66143 (non-interleaved input: link workers write the own shard; local copy cores, conversion path and their
+  semaphores removed; interleaved unchanged), #64389 (GetFabricConfig(mesh)), #63526 / #67012 (header moves, already
+  in the fork by hand since the rebase, af502ce8db0). `git diff d8954a394ca HEAD -- <source>` is empty, so main is the
+  upstream copy (DS41-421 n/a). The plan's "drop max_grid" is moot: the fork never had a max_grid option.
+- Method (rebase-bringup section 3, DS41-419): git archive of the source at 6db7958e210 / d8954a394ca into
+  /scratch/dnijemcevic/p15d_sync/{base,new}, fork_op.py there (GIT_DIR=<repo>/.git for its rev-parse), git merge-file
+  per file: 16 clean, the fabric factory 3 conflicts (upstream dropped the reader / copy-writer lambdas'
+  local_copy_core / blocks_converted_semaphore params beside the fork's range_defines): upstream's lambdas + the
+  fork's `.defines = range_defines`. Grep: no bringup::bringup, no ttnn::experimental::bringup alias (DS41-338), no
+  new prim::bringup:: beyond the fork's own prim namespace. Build: cmake --build build --target install, clean.
+- Kept: gathered_dim_start (HBAG_FIRST_PAGE define, geometry [+8], validation) unchanged. No switch: ab_mode none
+  (a fork sync; the old program is not kept).
+- Op check (held mesh, 0 model loads, 48 s): tests/test_hbag_resync.py (new, BATCH_SHARED: 2048 and 16,256 rows a
+  chip in 3 pieces, whole grid and gather column, 3 repeats) and tests/packed/test_range_gather_fork.py: 2 passed,
+  every chip exact vs torch (so bit-identical to the pre-sync fork, which matched torch too), default == stock prefix.
+- Fork regression / source baseline not re-run (Phase 1 rule: no fork regression suites on the 8x4).
+- Gate P1.5d --check: PASS (determinism 0; cross_branch_compared_8192 91; 0 builds after warm-up; no_rebuild 1).
+  Layer records bt_p15d_8192 vs bt_p15c_8192: 0 of 91 entries differ (bit-identical, as expected).
+- Ladder vs P1.5c (8192; phase1_compare, device ms on the slowest chip): 18 of 21 rungs within +0.5, 9 down by
+  0.5 or more. Flagged: 4x2k 524k +0.9 (attn_residual +0.6, experts +1.2), 4x2k 786k +1.6 (history_gather
+  0.55 -> 2.44, attn_residual +0.5, indexer_bmax +0.4), 4x1792s 786k +0.7 (attention +1.0, ffn_residual +0.5).
+  history_gather (the section with the fork's range gathers) swings 0.0-3.9 ms rung to rung over P1.5a-c too, which
+  did not touch the op (e.g. 4x1792s resumed 786k 3.92 / 2.04 / 0.85; steady 4x2k 1M 1.35 / 0.37 / 1.63 / 1.01 now);
+  the fork's interleaved program only gained the sender's per-chunk flag test (upstream, write_own_shard_locally off).
+  Not re-measured.
+- Quick A/B (orchestrator measure --task P1.5d, ab_mode none): skip_positions, packed_walls, no_rebuild all rc 0.
+- Per-chunk values touched: none new. gathered_dim_start stays a runtime value (geometry common arg [+8], not hashed;
+  only its presence is hashed); gathered_dim_size per piece as before.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.5d --spec $BRINGUP_SPEC --check`; op check:
+  `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh
+  --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_hbag_resync.py
+  models/demos/deepseek_v41_flash_d_p/tests/packed/test_range_gather_fork.py"`.

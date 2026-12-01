@@ -23,7 +23,8 @@ each short enough to hide beside one compute phase. Everything else is the stock
   prefixes; a range costs what a prefix of its length does): tests/packed/test_long_hide_probe.py (bench).
 
 ## Limits
-- Interleaved input only (an ND-sharded input converts its whole shard first: refused with a start).
+- Interleaved input only with a start (an ND-sharded input is read page by page by the link workers since the
+  d8954a394ca sync, #66143: refused with a start).
 - Not with the trace-safe `gathered_prefix_tensor` (refused).
 - Tested on the 8x4 Galaxy (FABRIC_2D torus, cluster_axis None and 0), ROW_MAJOR uint8 (320 B) and bf16 (1024 B) rows.
 - Source tests not carried / baseline not recorded: owner rule for the B tasks (2026-11-19: no fork regression or unit
@@ -41,4 +42,4 @@ Tests: `tests/unit/test_range_gather.py` (on the resident runner through
 deepseek_v41_flash_d_p (PB.6L: tt/history_gather.prefetch_gather_range, PACKED_LONG_HIDE=on)
 
 ## History
-CHANGELOG.md
+CHANGELOG.md (last upstream sync: d8954a394ca, 2026-12-01, P1.5d)

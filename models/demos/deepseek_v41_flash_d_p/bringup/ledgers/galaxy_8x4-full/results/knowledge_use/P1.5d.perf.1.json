@@ -1,0 +1,69 @@
+{
+ "used": [
+  {
+   "id": "DS41-419",
+   "how": "base / upstream copies made with fork_op.py on git-archives of 6db7958e210 and d8954a394ca in /scratch (GIT_DIR pointed at the repo for its rev-parse), no worktree",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-421",
+   "how": "checked git diff d8954a394ca HEAD -- the source first: empty, so the upstream copy was taken at main",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-338",
+   "how": "grepped the merged fork for the re-introduced ttnn::experimental::bringup alias: absent",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-216",
+   "how": "the new op test uses the model's per-axis semaphore pair (ccl._sems) through the fork test's _case",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the Phase 1 plan's fork table says 'drop max_grid' for high_bw_all_gather, but the fork never had a max_grid option (P1.4 or earlier did not add one); a per-fork 'options present' column would have saved the check"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "a fork re-sync; no padding or inflated work added (the merged fork moves exactly the same rows; tests/test_hbag_resync.py exact vs torch)"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "P1.5d",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-01T06:40:06",
+  "head": "580b475f177",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.5d.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/P1.5d.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_hbag_resync.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/high_bw_all_gather_ttnn/CHANGELOG.md",
+   "ttnn/ttnn/bringup/high_bw_all_gather_ttnn/README.md",
+   "ttnn/ttnn/bringup/high_bw_all_gather_ttnn/device/high_bw_all_gather_device_operation.cpp",
+   "ttnn/ttnn/bringup/high_bw_all_gather_ttnn/device/high_bw_all_gather_fabric_factory.cpp",
+   "ttnn/ttnn/bringup/high_bw_all_gather_ttnn/device/high_bw_all_gather_fabric_factory.hpp",
+   "ttnn/ttnn/bringup/high_bw_all_gather_ttnn/device/kernels/fabric/fabric_all_gather_chunk_walk.hpp",
+   "ttnn/ttnn/bringup/high_bw_all_gather_ttnn/device/kernels/fabric/fabric_all_gather_common.hpp",
+   "ttnn/ttnn/bringup/high_bw_all_gather_ttnn/device/kernels/fabric/fabric_all_gather_copy_writer.cpp",
+   "ttnn/ttnn/bringup/high_bw_all_gather_ttnn/device/kernels/fabric/fabric_all_gather_reader.cpp",
+   "ttnn/ttnn/bringup/high_bw_all_gather_ttnn/device/kernels/fabric/fabric_all_gather_sender.cpp",
+   "ttnn/ttnn/bringup/high_bw_all_gather_ttnn/high_bw_all_gather_nanobind.cpp",
+   "ttnn/ttnn/bringup/high_bw_all_gather_ttnn/tests/source.yaml"
+  ]
+ }
+}
