@@ -82,19 +82,29 @@ class TtActionInProj(Module):
         )
         self.norm = LayerNorm(out_dim, mesh_device=device)
 
-    def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
-        super()._prepare_torch_state(state)
-        # Checkpoint `encoder.trunk` indices count the SiLUs: Linear 0, SiLU 1, then block i at RMSNorm 2 + 3i,
-        # Linear 3 + 3i and (but the last) SiLU 4 + 3i.
-        renames = {"encoder.trunk.0.": "trunk_in."}
-        for i in range(len(self.linears)):
-            renames[f"encoder.trunk.{2 + 3 * i}."] = f"norms.{i}."
-            renames[f"encoder.trunk.{3 + 3 * i}."] = f"linears.{i}."
-        for key in list(state):
-            for old, new in renames.items():
-                if key.startswith(old):
-                    state[new + key[len(old) :]] = state.pop(key)
-                    break
+    @staticmethod
+    def convert_state(in_proj: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Checkpoint `expert.action_in_proj.*` tensors, prefix stripped -> our keys.
+
+        `encoder.trunk` indices count the SiLUs: Linear 0, SiLU 1, then block i at RMSNorm 2 + 3i, Linear 3 + 3i and
+        (but the last) SiLU 4 + 3i.
+        """
+        out = {}
+        for key, value in in_proj.items():
+            if not key.startswith("encoder.trunk."):
+                out[key] = value
+                continue
+            index, rest = key.removeprefix("encoder.trunk.").split(".", 1)
+            index = int(index)
+            if index == 0:
+                out[f"trunk_in.{rest}"] = value
+            elif index >= 2 and (index - 2) % 3 == 0:
+                out[f"norms.{(index - 2) // 3}.{rest}"] = value
+            elif index >= 3 and (index - 3) % 3 == 0:
+                out[f"linears.{(index - 3) // 3}.{rest}"] = value
+            else:
+                raise KeyError(f"unhandled action in-proj checkpoint key {key!r}")
+        return out
 
     def forward(self, features: ttnn.Tensor) -> ttnn.Tensor:
         """`features` `[B, N, in_features]` from `action_features` -> `[B, N, out_dim]`."""

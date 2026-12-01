@@ -44,7 +44,7 @@ def _tt_action(device, cfg, expert_weights, in_proj_weights, out_proj_weights):
     expert = TtExpert(cfg.expert, device=device)
     expert.load_torch_state_dict(TtExpert.convert_state(expert_weights))
     in_proj = TtActionInProj(cfg.action, cfg.expert.hidden, device=device)
-    in_proj.load_torch_state_dict(in_proj_weights)
+    in_proj.load_torch_state_dict(TtActionInProj.convert_state(in_proj_weights))
     out_proj = TtActionOutProj(cfg.expert.hidden, cfg.action.action_dim, device=device)
     out_proj.load_torch_state_dict(out_proj_weights)
     return expert, in_proj, out_proj
@@ -58,7 +58,7 @@ def test_in_proj(device, cfg, weights, in_proj_weights):
     torch.testing.assert_close(features, captured["features"], rtol=0, atol=1e-5)
 
     in_proj = TtActionInProj(cfg.action, cfg.expert.hidden, device=device)
-    in_proj.load_torch_state_dict(in_proj_weights)
+    in_proj.load_torch_state_dict(TtActionInProj.convert_state(in_proj_weights))
     tt_features = tensor.from_torch(features, device=device)
     out = tensor.to_torch(in_proj.forward(tt_features))
 

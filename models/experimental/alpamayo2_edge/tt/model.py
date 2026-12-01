@@ -107,7 +107,7 @@ class Alpamayo2EdgeTT:
         expert = TtExpert(cfg.expert, device=device)
         expert.load_torch_state_dict(TtExpert.convert_state(load_weights(md, "expert.expert.")))
         in_proj = TtActionInProj(cfg.action, cfg.expert.hidden, device=device)
-        in_proj.load_torch_state_dict(load_weights(md, "expert.action_in_proj."))
+        in_proj.load_torch_state_dict(TtActionInProj.convert_state(load_weights(md, "expert.action_in_proj.")))
         out_proj = TtActionOutProj(cfg.expert.hidden, cfg.action.action_dim, device=device)
         out_proj.load_torch_state_dict(load_weights(md, "expert.action_out_proj."))
 

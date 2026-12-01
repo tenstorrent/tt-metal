@@ -418,4 +418,5 @@ to re-check when tt_dit changes:
   access, `repeat_to`, `from_kv`, `deallocate`).
 - `TransformerEncoder._get_pos_embeds`, `_decode_step`, `_last_token_logits` and `_device`
   (`tt/text.py` `TtLanguageModel.prefill` and `decode_step`).
-- `Module._prepare_torch_state`, the load hook every module here overrides.
+- `Module._prepare_torch_state`, the load hook the vision tower, LM and expert override to drop the layers a depth
+  override does not build; every checkpoint-to-module key mapping is a static `convert_state`.
