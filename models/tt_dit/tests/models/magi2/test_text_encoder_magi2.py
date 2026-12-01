@@ -25,6 +25,10 @@ from models.tt_dit.tests.models.magi2.reference_shim_text_magi2 import build_ref
 NUM_LAYERS = 6
 SKIP_LAYER = 2
 SEQ_LEN = 512
+# Person-approved bar (sosborne, 2026-11-30), vs the fp32 HF reference: the error compounds through the DeltaNet
+# layers, and HF's own bf16 run is 0.99974 / 2.27 % from fp32 at this test's 4 layers (run 246725).
+ENCODER_PCC = 0.9995
+ENCODER_RMSE = 0.03
 
 
 def _capture(module, method: str, mesh_device, dim: int) -> dict:
@@ -124,8 +128,8 @@ def test_text_encoder_magi2(mesh_device, tp, tmp_path, monkeypatch, reset_seeds,
         "text_encoder_hidden_states[-3]",
         out.float(),
         ref[-(SKIP_LAYER + 1)],
-        pcc=BF16_PCC,
-        rmse=BF16_RMSE,
+        pcc=ENCODER_PCC,
+        rmse=ENCODER_RMSE,
         mesh=mesh,
         seq_len=SEQ_LEN,
     )
