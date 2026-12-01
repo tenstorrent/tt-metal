@@ -127,7 +127,7 @@ Forwarded to run_diag.sh (see its --help, and diag_runner.py --help, for detail)
       --skip-tests           Skip the tests (gtests, pytests and the galaxy load)
                              and the retest
       --tests LIST           Run only these tests of the tier, comma-separated
-                             (e.g. eth_bandwidth or busbar_heavy); passed to the diag
+                             (e.g. eth_bandwidth or busbar_burst1); passed to the diag
                              suite as its --tests
       --skip-triage          Skip the post-test reset and the triage phase
       --triage-gating        Let triage FAILs gate the run (default: held at WARN)

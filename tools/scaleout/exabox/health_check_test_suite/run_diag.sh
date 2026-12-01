@@ -98,7 +98,7 @@ Forwarded options (see diag_runner.py --help for details):
   --skip-reset           Skip every reset, and so the retest
   --skip-tests           Skip the tests and the retest
   --tests LIST           Run only these tests of the tier, comma-separated
-                         (e.g. eth_bandwidth or busbar_heavy): a test name, a bus-bar
+                         (e.g. eth_bandwidth or busbar_burst1): a test name, a bus-bar
                          step as busbar_<step>, or 'busbar' for all of them
   --input-snapshot PATH  Use pre-captured tt-smi snapshot JSON (skip live tt-smi call)
   --tt-smi-path PATH     Override tt-smi binary location

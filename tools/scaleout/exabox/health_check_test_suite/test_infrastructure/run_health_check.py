@@ -123,7 +123,7 @@ def parse_args() -> argparse.Namespace:
         "--tests",
         default=None,
         metavar="LIST",
-        help="Run only these tests of the tier, comma-separated (e.g. eth_bandwidth or busbar_heavy); "
+        help="Run only these tests of the tier, comma-separated (e.g. eth_bandwidth or busbar_burst1); "
         "passed to the diag suite as its --tests",
     )
     p.add_argument(
