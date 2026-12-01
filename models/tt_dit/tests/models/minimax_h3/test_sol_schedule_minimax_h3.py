@@ -459,6 +459,27 @@ def test_a_dense_job_flag_other_than_1_changes_nothing(monkeypatch, value, task,
     assert steps() == unset
 
 
+@pytest.mark.parametrize(
+    ("file", "env", "request_kwargs", "dense"),
+    [
+        ("v1tm025", {"H3_SOL_ATTN": "1"}, {}, [True] + [False] * 7),
+        ("v1tm025", {"H3_SOL_ATTN": "1", SOL_DENSE_JOB_ENV: "1"}, {}, [True] * 8),  # a dense job
+        ("v1tm025", {"H3_SOL_ATTN": "1"}, {"first_stage": True}, [True] * 8),  # a low-res first stage
+        ("v1tm025", {}, {"job": ("image", 8)}, [True] * 8),  # a job the default runs dense at every length
+        ("v1t", {}, {"num_latent_frames": video_latent_num_frames(362)}, [True] * 8),  # a clip over its length
+        ("v1t", {"H3_SOL_ATTN": "0"}, {}, [False] * 8),  # dense ring attention: no schedule to count in
+    ],
+)
+def test_a_jobs_dense_step_count_adds_no_sparse_step_to_a_job_that_runs_dense(
+    monkeypatch, file, env, request_kwargs, dense
+):
+    pipeline = _pipeline(monkeypatch, env)
+    pipeline.transformer_file = Path(f"/models/v1/{file}.safetensors")
+    pipeline._sol_schedule = pipeline._requested_sol_schedule()
+    request = {"num_latent_frames": video_latent_num_frames(243), "keyframes": True, **request_kwargs}
+    assert [pipeline._is_sol_dense_step(step, dense_steps=1, **request) for step in range(8)] == dense
+
+
 def test_a_dense_job_keeps_the_warm_up_schedule(monkeypatch):
     """Warm-up captures the sparse trace and the dense one whatever the request's flag says."""
     pipeline = _pipeline(monkeypatch, {"H3_SOL_ATTN": "1", SOL_DENSE_JOB_ENV: "1"})

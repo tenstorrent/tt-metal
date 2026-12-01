@@ -3,20 +3,26 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Host-only gate for the low-res first steps (`MINIMAX_H3_LOWRES_STEPS`): the schedule split, the noise and
-hand-off maths, what each of the two denoise stages is given, which requests run them by default, and where the
-full-resolution stage then starts the Sol-Attn schedule (`H3_SOL_COUNT_LOWRES`)."""
+hand-off maths, what each of the two denoise stages is given, a start or last frame job that asks for them, which
+requests run them by default, and where the full-resolution stage then starts the Sol-Attn schedule
+(`H3_SOL_COUNT_LOWRES`)."""
 
+import dataclasses
 import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+from PIL import Image
+
+import ttnn
 
 from ....models.transformers.minimax_h3 import convert_comfy_minimax_h3 as comfy_h3
 from ....pipelines.events import null_callback
 from ....pipelines.minimax_h3.packing import (
     MINIMAX_H3_AUDIO_CHANNELS,
+    MINIMAX_H3_KEYFRAME_NOISE_AUG,
     build_packed_sequence,
     patchify_video_latents,
     unpatchify_video_tokens,
@@ -26,14 +32,23 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     EROS_MAX_BETA7_FIX1,
     HYPERFLOW_V1,
     LOWRES_DEFAULTS,
+    LOWRES_SCALE_ENV,
     LOWRES_STEPS_ENV,
     MiniMaxH3Pipeline,
+    draw_request_latents,
     lowres_handoff_rows,
     lowres_noise_rows,
 )
 from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
-from ....pipelines.minimax_h3.policy import EROS_MAX_V1_TURBO, REFINE_STEPS_ENV, SolSchedule, sol_schedule
+from ....pipelines.minimax_h3.policy import (
+    EROS_MAX_V1_TURBO,
+    REFINE_STEPS_ENV,
+    SolSchedule,
+    get_num_frames,
+    sol_schedule,
+)
 from ....pipelines.minimax_h3.scheduler import MiniMaxH3Scheduler
+from .test_decode_order_minimax_h3 import PROMPT_REUSE_ENV
 from .test_decode_order_minimax_h3 import _pipeline as _decode_pipeline
 
 PATCH = (1, 2, 2)
@@ -106,11 +121,17 @@ def _stage_pipeline(calls, pdd=None):
     return pipeline
 
 
-def _run_lowres(pipeline, scheduler, audio_scheduler, layout=None, width=WIDTH, frames=FRAMES, height=HEIGHT):
+def _run_lowres(
+    pipeline, scheduler, audio_scheduler, layout=None, width=WIDTH, frames=FRAMES, height=HEIGHT, condition=None, **job
+):
+    """`_denoise_lowres` on a request's noise, behind the full-size `condition` rows of a frame job; `job` is what
+    only such a job passes."""
     layout = layout or _layout(height, width, frames=frames)
     noise = torch.randn(
         (frames * (height // 2) * (width // 2), CHANNELS * 4), generator=torch.Generator().manual_seed(2)
     )
+    if condition is not None:
+        noise = torch.cat([condition, noise])
     audio = torch.zeros((AUDIO_LATENTS * MINIMAX_H3_AUDIO_CHANNELS, 3))
     result = pipeline._denoise_lowres(
         "transformer",
@@ -125,8 +146,16 @@ def _run_lowres(pipeline, scheduler, audio_scheduler, layout=None, width=WIDTH, 
         width,
         AUDIO_LATENTS,
         None,
+        **job,
     )
     return layout, noise, audio, result
+
+
+def _condition_rows(anchors, seed=3):
+    """Stand-ins for a frame job's condition rows: at full size, and at half the height and width."""
+    generator = torch.Generator().manual_seed(seed)
+    rows = len(anchors) * (HEIGHT // 2) * (WIDTH // 2)
+    return [torch.randn((count, CHANNELS * 4), generator=generator) for count in (rows, rows // 4)]
 
 
 @pytest.mark.parametrize(
@@ -134,7 +163,16 @@ def _run_lowres(pipeline, scheduler, audio_scheduler, layout=None, width=WIDTH, 
     [
         ("8", {}),  # no full-resolution forward left
         ("2", {"width": 10}),  # 10 does not halve onto 2x2 patches
-        ("2", {"layout": _layout(anchors=("first",))}),  # keyframe rows are full resolution
+        # condition rows that came without their low-size form: ref2va, a frame job that did not ask for the stage
+        ("2", {"layout": _layout(anchors=("first",)), "keyframe_anchors": ("first",)}),
+        (
+            "2",  # a reference job's audio condition rows have no low size
+            {
+                "layout": dataclasses.replace(_layout(anchors=("first",)), num_condition_audio_rows=4),
+                "keyframe_anchors": ("first",),
+                "lowres_condition_rows": _condition_rows(("first",))[1],
+            },
+        ),
     ],
 )
 def test_requests_the_stage_does_not_apply_to_run_as_before(monkeypatch, steps, kwargs):
@@ -172,6 +210,143 @@ def test_lowres_stage_hands_off_video_and_carries_audio(monkeypatch, steps):
     # Audio: the same rows, stepped through the first `steps` of their own schedule and no further.
     assert audio_rows is audio and torch.equal(audio, torch.full_like(audio, float(steps)))
     assert torch.equal(torch.cat([audio_first.sigmas, audio_rest.sigmas[1:]]), audio_scheduler.sigmas)
+
+
+@pytest.mark.parametrize("anchors", [("first",), ("last",), ("first", "last")])
+def test_a_frame_job_runs_the_stage_on_its_lowres_condition_rows(monkeypatch, anchors):
+    monkeypatch.setenv(LOWRES_STEPS_ENV, "2")
+    calls = []
+    scheduler, audio_scheduler = _scheduler(12.0), _scheduler(3.0)
+    condition, lowres_condition = _condition_rows(anchors)
+    layout, video, _audio, result = _run_lowres(
+        _stage_pipeline(calls),
+        scheduler,
+        audio_scheduler,
+        layout=_layout(anchors=anchors),
+        condition=condition.clone(),
+        keyframe_anchors=anchors,
+        lowres_condition_rows=lowres_condition,
+    )
+    num_cond, noise = condition.shape[0], video[condition.shape[0] :]
+
+    # The low-size stage: the same anchors on the low-size grid, the low-size condition rows ahead of the noise.
+    lowres_layout, _prompt, lowres_video, _first, _audio_first, _pdd, kwargs = calls[0]
+    assert len(calls) == 1 and kwargs["first_stage"] is True and kwargs["keyframe_anchors"] == anchors
+    assert lowres_layout.digest() == _layout(HEIGHT // 2, WIDTH // 2, anchors).digest()
+    assert lowres_layout.num_condition_video_rows == lowres_condition.shape[0] == num_cond // 4
+    assert torch.equal(lowres_video, torch.cat([lowres_condition, lowres_noise_rows(noise, *SHAPE)]))
+
+    # The hand-off: the full-size condition rows as they came, and only the target rows from the low-size estimate.
+    sigma = float(scheduler.sigmas[2])
+    assert result[0].shape == video.shape and torch.equal(result[0][:num_cond], condition)
+    assert torch.allclose(result[0][num_cond:], (1.0 - sigma) * 2.0 + sigma * noise)
+    assert result[2].num_inference_steps == scheduler.num_inference_steps - 2
+
+
+def _frame_request(monkeypatch, env, last_frame=False, seed=5, weights=None):
+    """A 10 s 4-forward 1344x768 request with a start frame (and a last one) through `__call__` on a stand-in model:
+    the sizes each encode was given, the layout, rows and keyword arguments of each `_denoise` stage, and the
+    number of noise draws."""
+    monkeypatch.setattr(ttnn, "using_distributed_env", lambda: False)
+    for name in (LOWRES_STEPS_ENV, LOWRES_SCALE_ENV):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    pipeline = _decode_pipeline(False, [])
+    pipeline.task = "t2va"
+    pipeline.trace_denoise = pipeline._warming = False
+    pipeline._force_bucket = pipeline._force_pad_to = pipeline._pdd = pipeline._pdd_active = None
+    pipeline.video_shift = pipeline.audio_shift = 3.0
+    pipeline.transformer_config = {"patch_size": PATCH}
+    pipeline.vae_config = SimpleNamespace(spatial_compression_ratio=16, latent_channels=CHANNELS)
+    pipeline.audio_config["latent_channels"] = 3
+    pipeline.encode_prompt = lambda prompt, keyframes: (None, torch.ones(7, dtype=torch.long))
+    monkeypatch.setenv(PROMPT_REUSE_ENV, "0")  # the encode is a stand-in: nothing to keep
+    pipeline._lowres_weights = lambda: weights
+    encoded, stages, draws = [], [], []
+
+    def encode(vae, keyframes):
+        encoded.append([k.size for k in keyframes])
+        rows = sum(k.height * k.width for k in keyframes) // 32**2
+        return torch.full((rows, CHANNELS * 4), float(len(encoded)))
+
+    def denoise(transformer, layout, prompt, video, audio, *schedules, **kwargs):
+        stages.append((layout, video.clone(), kwargs))
+        return video, audio
+
+    pipeline._encode_keyframes, pipeline._denoise = encode, denoise
+    randn = torch.randn
+    monkeypatch.setattr(torch, "randn", lambda *args, **kwargs: draws.append(args) or randn(*args, **kwargs))
+    frame = Image.new("RGB", (1344, 768), (90, 60, 30))
+    pipeline(
+        "a prompt",
+        image=frame,
+        last_image=frame if last_frame else None,
+        num_frames=get_num_frames(10),
+        num_inference_steps=5,
+        seed=seed,
+    )
+    return encoded, stages, len(draws)
+
+
+@pytest.mark.parametrize("env", [{}, {LOWRES_STEPS_ENV: "0"}, {LOWRES_SCALE_ENV: "2/3"}])
+@pytest.mark.parametrize("last_frame", [False, True])
+def test_a_frame_request_that_does_not_ask_for_the_stage_runs_as_before(monkeypatch, env, last_frame):
+    encoded, stages, draws = _frame_request(monkeypatch, env, last_frame)
+    frames = 1 + last_frame
+
+    assert encoded == [[(1344, 768)] * frames]  # one encode, at the canvas size
+    ((layout, video, kwargs),) = stages  # one denoise, every forward at full resolution
+    assert layout.num_condition_video_rows == frames * 24 * 42 and video.shape[0] == (frames + 72) * 24 * 42
+    assert not kwargs["after_lowres"] and kwargs["sol_first_step"] == 0
+    assert draws == frames + 2  # each frame's conditioning noise, the video's, the audio's
+
+
+@pytest.mark.parametrize("last_frame", [False, True])
+def test_a_frame_request_gets_no_stage_from_the_default_table(monkeypatch, last_frame):
+    """`LOWRES_DEFAULTS` holds text cells: a frame request of a cell's weights, length, size and forwards runs whole."""
+    assert (EROS_MAX_V1_TURBO, 72, 48, 84, 4) in LOWRES_DEFAULTS
+    encoded, stages, _draws = _frame_request(monkeypatch, {}, last_frame, weights=EROS_MAX_V1_TURBO)
+
+    assert encoded == [[(1344, 768)] * (1 + last_frame)]
+    ((_layout, _video, kwargs),) = stages
+    assert not kwargs["after_lowres"] and kwargs["sol_first_step"] == 0
+
+
+@pytest.mark.parametrize("last_frame", [False, True])
+def test_a_frame_request_that_asks_for_the_stage_encodes_its_frames_at_the_low_size_too(monkeypatch, last_frame):
+    asked = {LOWRES_STEPS_ENV: "2", LOWRES_SCALE_ENV: "2/3"}
+    encoded, (lowres, full), draws = _frame_request(monkeypatch, asked, last_frame)
+    _encoded, ((_layout_, plain, _kwargs),), plain_draws = _frame_request(monkeypatch, {}, last_frame)
+    frames = 1 + last_frame
+    anchors = ("first", "last")[:frames]
+
+    assert encoded == [[(1344, 768)] * frames, [(896, 512)] * frames]
+    assert lowres[2]["first_stage"] is True and full[2]["after_lowres"] is True
+    assert lowres[2]["keyframe_anchors"] == full[2]["keyframe_anchors"] == anchors
+    assert lowres[0].num_condition_video_rows == frames * 16 * 28
+    assert lowres[1].shape[0] == (frames + 72) * 16 * 28
+    # No noise beyond the request's own draws: the low-size frames sit under the low frequencies of the
+    # conditioning noise the full-size ones got.
+    assert draws == plain_draws
+    scheduler = MiniMaxH3Scheduler(shift=3.0)
+    condition_noise, _video, _audio = draw_request_latents(
+        torch.Generator().manual_seed(5),
+        condition_latent_shapes=((1, 48, 84),) * frames,
+        latent_channels=CHANNELS,
+        num_latent_frames=72,
+        latent_height=48,
+        latent_width=84,
+        num_audio_latents=1,
+        audio_latent_channels=3,
+        patch_size=PATCH,
+    )
+    lowres_noise = lowres_noise_rows(condition_noise, frames, 48, 84, CHANNELS, PATCH, 32, 56)
+    expected = scheduler.scale_noise(torch.full_like(lowres_noise, 2.0), MINIMAX_H3_KEYFRAME_NOISE_AUG, lowres_noise)
+    assert torch.equal(lowres[1][: frames * 16 * 28], expected)
+    # The full-resolution stage: the condition rows of a request without the stage, bit for bit.
+    num_cond = frames * 24 * 42
+    assert full[0].num_condition_video_rows == num_cond and torch.equal(full[1][:num_cond], plain[:num_cond])
 
 
 def test_lowres_stage_pdd_heads(monkeypatch):
