@@ -7,10 +7,9 @@
 #pragma once
 
 #include "api/debug/kernel_profiler.hpp"
+#include "internal/profiler/capture_hold_back.hpp"
 
 namespace kernel_profiler {
-
-constexpr uint32_t TS_DATA_MARKER_WORDS = PROFILER_L1_MARKER_UINT32_SIZE + 2;
 
 struct TsDataStamp {
     uint32_t high;
