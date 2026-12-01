@@ -72,7 +72,7 @@ constexpr uint32_t l1_ecc_word_bytes = 16;
 
 // l1_ecc_halt_msg_t is an ARC tile event record. ARC forwards one with this magic to the host event ring.
 constexpr uint32_t l1_ecc_halt_record_magic = 0x54455654;  // "TEVT"
-constexpr uint16_t l1_ecc_halt_event_type = 0x0002;        // provisional: not yet reserved in ARC firmware
+constexpr uint16_t l1_ecc_halt_event_type = 0x1000;        // in 0x1000-0x1FFF, the firmware event types tt-metal assigns
 // The PMM message carries the record address shifted right by 9.
 constexpr uint32_t l1_ecc_halt_record_alignment = 512;
 
