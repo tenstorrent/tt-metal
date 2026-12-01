@@ -119,6 +119,13 @@ void validate_runtime(const Op::operation_attributes_t& args, const Op::tensor_a
             "output spec {} does not match the read's spec {}",
             tensor_args.output->tensor_spec(),
             expected);
+        // Same device and buffer type at the same address is the same allocation: cores would overwrite cache rows
+        // other cores still read.
+        TT_FATAL(
+            !(tensor_args.output->memory_config().buffer_type() == cache.memory_config().buffer_type() &&
+              tensor_args.output->mesh_buffer().address() == cache.mesh_buffer().address()),
+            "output must not alias the cache (both at address {})",
+            cache.mesh_buffer().address());
     }
 }
 

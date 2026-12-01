@@ -409,6 +409,13 @@ REJECTIONS = {
         lambda a, c: a | {"output": _output(c.mesh, NUM_READ_LAYERS * c.read_rows, c.width, ttnn.float32)},
         r"output spec .* does not match the read's spec",
     ),
+    # One slot, one layer, cache rows == the per-chip chunk: the cache's spec is the read's output spec.
+    "output-is-the-cache": (
+        lambda a, c: a
+        | {"cache": (t := _output(c.mesh, c.read_rows, c.width, ttnn.bfloat16)), "output": t}
+        | {"num_layers": 1, "first_layer": 0, "num_read_layers": 1},
+        "output must not alias the cache",
+    ),
 }
 
 
