@@ -72,3 +72,23 @@ Before it: `../t1097/NOTES.md` (attempt 1 of the run; main's reference lines).
    `workflow run` call within 24 h hands back the earlier run's URL with rc 0 and dispatches nothing) and one
    follow-up titled `upstream: gh-queue hands a repeated 'workflow run' its 24 h old answer as if it had
    dispatched` (say so on stderr, or give `gh-queue run` a way to ask for a new dispatch).
+
+## Result (read 10:18-10:22 PST 12-01). Task finished: nothing is left to run.
+
+- Attempt 2 of run 46652176674 ended 10:16 PST: completed/failure (`run.tsv`, `jobs.tsv`), head a428516beb69.
+- `[wh_n150]` job 142793593658 (runner `tt-metal-ci-vm-149`): **success**, 08:19-09:29 PST; every step passed,
+  the test step ran 08:24-09:29 PST (`job-142793593658.json`). Log: `collected 4413 items`,
+  `658 passed, 3755 skipped, 2 warnings in 3874.22s (1:04:34)`, and the 3 new tests each on a `PASSED` line
+  (`new-tests-lines.txt`). Main's same job: 655 passed, 3755 skipped. Annotations: warnings only.
+  So the 3 new shape-cache tests passed in CI on the PR's head.
+- `[bh_quietbox_2]` job 142793593309: failure as on main. Its test step ran 08:21-10:16 PST (115 min, cut);
+  its two failure annotations are the two in `../t1097/main-annotations-142393400859.tsv`: `The action has
+  timed out.` and `test_group_norm[blackhole-8-input_shape5-1-fabric1d-mesh_device0]` (`TT_FATAL` at
+  `groupnorm.cpp:322`). No other failure row. Not the change's.
+- The log read: the `Range: bytes=-100000` header was not honoured (HTTP 200, Content-Length 4590045): the one
+  read returned the whole 4.6 MB log. `log-tail-142793593658.txt` keeps its headers and last 12 KB only.
+- Description: `pr-66680-description.md` (the pass draft unchanged; 287 prose words, `bodycheck.sh` ok). Before
+  the edit the live body was word for word `../t1097/pr-66680-description.md` (`before.json`). Applied with
+  `pr edit 66680 --body-file -` at 10:20 PST (`edit.out`); read back 10:22 PST (`readback.json`): the live body
+  equals the file, head a428516beb69, draft, no review request, open.
+- No follow-up fix is needed: no failure is the change's own.

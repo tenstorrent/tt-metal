@@ -1,0 +1,140 @@
+# t1103: the Range header was not honoured (HTTP 200, Content-Length 4590045): the read returned the whole log.
+# Kept here: the response headers and the log's last 12 KB. In the whole log: 658 'PASSED' lines, 0 'FAILED'/'ERROR' lines, 'collected 4413 items'.
+HTTP/1.1 200 OK
+Accept-Ranges: bytes
+Access-Control-Allow-Origin: *
+Access-Control-Expose-Headers: x-ms-request-id,Server,x-ms-version,Content-Type,ETag,Last-Modified,x-ms-creation-time,x-ms-lease-status,x-ms-lease-state,x-ms-blob-type,x-ms-blob-committed-block-count,x-ms-server-encrypted,x-ms-blob-sealed,Accept-Ranges,Content-Length,Date,Transfer-Encoding
+Content-Length: 4590045
+Content-Type: text/plain
+Date: Tue, 01 Dec 2026 18:18:24 GMT
+Etag: "0x8DF4FD0A75ACB56"
+Last-Modified: Tue, 01 Dec 2026 17:29:28 GMT
+Server: Windows-Azure-Blob/1.0 Microsoft-HTTPAPI/2.0
+X-Ms-Blob-Committed-Block-Count: 3
+X-Ms-Blob-Sealed: true
+X-Ms-Blob-Type: AppendBlob
+X-Ms-Creation-Time: Tue, 01 Dec 2026 17:01:48 GMT
+X-Ms-Lease-State: available
+X-Ms-Lease-Status: unlocked
+X-Ms-Request-Id: 488e7fb5-001e-0031-27c0-817af9000000
+X-Ms-Server-Encrypted: true
+X-Ms-Version: 2025-11-05
+
+2026-12-01T17:29:19.9299922Z -rw-r--r--  1 1000 1000       233 Apr  1  2026 LICENSE_understanding.txt
+2026-12-01T17:29:19.9300732Z -rw-r--r--  1 1000 1000       348 Apr  1  2026 MANIFEST.in
+2026-12-01T17:29:19.9301457Z -rw-r--r--  1 1000 1000     49499 Apr  1  2026 METALIUM_GUIDE.md
+2026-12-01T17:29:19.9302159Z -rw-r--r--  1 1000 1000      3207 Apr  1  2026 NOTICE
+2026-12-01T17:29:19.9302804Z -rw-r--r--  1 1000 1000     16628 Apr  3  2026 README.md
+2026-12-01T17:29:19.9303456Z drwxr-xr-x  2 1000 1000      4096 Apr  7  2026 __pycache__
+2026-12-01T17:29:19.9304138Z drwxr-xr-x  6 1000 1000      4096 Apr  7  2026 build
+2026-12-01T17:29:19.9304853Z -rwxr-xr-x  1 1000 1000     14002 Apr  1  2026 build_metal.sh
+2026-12-01T17:29:19.9305857Z drwxr-xr-x  5 1000 1000      4096 Apr  7  2026 cmake
+2026-12-01T17:29:19.9306537Z -rw-r--r--  1 1000 1000     46905 Apr  6  2026 conftest.py
+2026-12-01T17:29:19.9307320Z drwxr-xr-x  2 1000 1000      4096 Apr  6  2026 contributing
+2026-12-01T17:29:19.9308141Z -rwxr-xr-x  1 1000 1000     16114 Apr  1  2026 create_venv.sh
+2026-12-01T17:29:19.9308974Z drwxr-xr-x  3 1000 1000      4096 Apr  6  2026 dockerfile
+2026-12-01T17:29:19.9309749Z drwxr-xr-x  3 1000 1000      4096 Apr  3  2026 docs
+2026-12-01T17:29:19.9310402Z drwxr-xr-x  5 1000 1000      4096 Apr  7  2026 generated
+2026-12-01T17:29:19.9311307Z drwxr-xr-x  4 1000 1000      4096 Apr  1  2026 infra
+2026-12-01T17:29:19.9312015Z -rwxr-xr-x  1 1000 1000     16512 Apr  7  2026 install_dependencies.sh
+2026-12-01T17:29:19.9312829Z drwxr-xr-x  3 1000 1000      4096 Apr  7  2026 model_tracer
+2026-12-01T17:29:19.9313512Z drwxr-xr-x 13 1000 1000      4096 Apr  6  2026 models
+2026-12-01T17:29:19.9314233Z -rw-r--r--  1 1000 1000      2474 Apr  1  2026 pyproject.toml
+2026-12-01T17:29:19.9314946Z -rw-r--r--  1 1000 1000      1792 Apr  1  2026 pytest.ini
+2026-12-01T17:29:19.9315620Z drwxr-xr-x  3 1000 1000      4096 Apr  1  2026 releases
+2026-12-01T17:29:19.9316273Z drwxr-xr-x  4 1000 1000      4096 Apr  7  2026 runtime
+2026-12-01T17:29:19.9316970Z -rw-r--r--  1 1000 1000    306073 Apr  6  2026 sbom.json
+2026-12-01T17:29:19.9317775Z drwxr-xr-x  8 1000 1000      4096 Apr  7  2026 scripts
+2026-12-01T17:29:19.9318435Z -rw-r--r--  1 1000 1000     16668 Apr  6  2026 setup.py
+2026-12-01T17:29:19.9319215Z drwxr-xr-x 33 1000 1000      4096 Apr  1  2026 tech_reports
+2026-12-01T17:29:19.9319951Z drwxr-xr-x 15 1000 1000      4096 Apr  7  2026 tests
+2026-12-01T17:29:19.9320587Z drwxr-xr-x  2 1000 1000      4096 Apr  6  2026 third_party
+2026-12-01T17:29:19.9321192Z drwxr-xr-x  7 1000 1000      4096 Apr  6  2026 tools
+2026-12-01T17:29:19.9321791Z drwxr-xr-x 11 1000 1000      4096 Apr  6  2026 tt-train
+2026-12-01T17:29:19.9322380Z drwxr-xr-x 24 1000 1000      4096 Apr  7  2026 tt_metal
+2026-12-01T17:29:19.9322982Z drwxr-xr-x  4 1000 1000      4096 Apr  1  2026 tt_stl
+2026-12-01T17:29:19.9323588Z -rw-r--r--  1 1000 1000 165031954 Apr  7  2026 ttm_any.tar.zst
+2026-12-01T17:29:19.9324207Z drwxr-xr-x 11 1000 1000      4096 Apr  7  2026 ttnn
+2026-12-01T17:29:19.9325042Z -rw-r--r--  1 1000 1000  60076835 Apr  7  2026 ttnn-0.1.dev958+gc0c9d26-cp310-cp310-manylinux_2_34_x86_64.whl
+2026-12-01T17:29:19.9358102Z ##[end-action id=__tenstorrent_tt-metal_4.__run;outcome=success;conclusion=success;duration_ms=116]
+2026-12-01T17:29:19.9586761Z Post job cleanup.
+2026-12-01T17:29:19.9592000Z ##[start-action display=Install uv;id=__46c00e23-e9f6-4d52-9f68-356b22ffd3c1.__astral-sh_setup-uv]
+2026-12-01T17:29:19.9672279Z Post job cleanup.
+2026-12-01T17:29:19.9683636Z ##[command]/usr/bin/docker exec  5ca287f09e18590c9077d9fe059cc053ccb35f9fdb95f5ebbb7357f97cbe157b sh -c "cat /etc/*release | grep ^ID"
+2026-12-01T17:29:20.3027316Z (node:38839) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+2026-12-01T17:29:20.3220992Z (Use `node --trace-deprecation ...` to show where the warning was created)
+2026-12-01T17:29:20.3230799Z ##[end-action id=__46c00e23-e9f6-4d52-9f68-356b22ffd3c1.__astral-sh_setup-uv;outcome=success;conclusion=success;duration_ms=363]
+2026-12-01T17:29:20.3590944Z Post job cleanup.
+2026-12-01T17:29:20.3597158Z ##[start-action display=Checkout from upstream;id=__57310902-8e79-43b7-934b-f6807701f1e7.checkout]
+2026-12-01T17:29:20.3682466Z Post job cleanup.
+2026-12-01T17:29:20.3695128Z ##[command]/usr/bin/docker exec  5ca287f09e18590c9077d9fe059cc053ccb35f9fdb95f5ebbb7357f97cbe157b sh -c "cat /etc/*release | grep ^ID"
+2026-12-01T17:29:20.6900023Z ##[end-action id=__57310902-8e79-43b7-934b-f6807701f1e7.checkout;outcome=success;conclusion=success;duration_ms=330]
+2026-12-01T17:29:20.6949910Z Stop and remove container: a6b76098335f4b4db1cb37eb144ccb29_ghcriotenstorrentttmetalprebuilttestsenvimagea428516beb69TTMetal_build_any_2204_amd64_x86_64linuxclangubuntu2204devamd640465119b_69de6c
+2026-12-01T17:29:20.6956486Z ##[command]/usr/bin/docker rm --force 5ca287f09e18590c9077d9fe059cc053ccb35f9fdb95f5ebbb7357f97cbe157b
+2026-12-01T17:29:21.1533531Z 5ca287f09e18590c9077d9fe059cc053ccb35f9fdb95f5ebbb7357f97cbe157b
+2026-12-01T17:29:21.1580213Z Remove container network: github_network_13d351d85ddc43f9a27ac7dacbf0a472
+2026-12-01T17:29:21.1585852Z ##[command]/usr/bin/docker network rm github_network_13d351d85ddc43f9a27ac7dacbf0a472
+2026-12-01T17:29:21.2846054Z github_network_13d351d85ddc43f9a27ac7dacbf0a472
+2026-12-01T17:29:21.2905322Z A job completed hook has been configured by the self-hosted runner administrator
+2026-12-01T17:29:21.2935842Z ##[group]Run '/opt/tt_metal_infra/scripts/ci/wormhole_b0/cleanup.sh'
+2026-12-01T17:29:21.2949121Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+2026-12-01T17:29:21.2949719Z ##[endgroup]
+2026-12-01T17:29:21.3023216Z Current date / time is Tue Dec  1 17:29:21 UTC 2026
+2026-12-01T17:29:21.4218641Z Checking if cards are currently in use...
+2026-12-01T17:29:21.5787702Z Deleted Volumes:
+2026-12-01T17:29:21.5788458Z ab6eee6ba344b4d145e26b313de747140081c204ad82602fef577d1c8ed6d05c
+2026-12-01T17:29:21.5789085Z 
+2026-12-01T17:29:25.6532438Z Deleted Images:
+2026-12-01T17:29:25.6534060Z untagged: ghcr.io/tenstorrent/tt-metal/prebuilt-tests-env-image:a428516beb69-TTMetal_build_any_22.04_amd64_x86_64-linux-clang-ubuntu-22.04-dev-amd64-0465119b
+2026-12-01T17:29:25.6536604Z untagged: ghcr.io/tenstorrent/tt-metal/prebuilt-tests-env-image@sha256:1a21a8e1f2a32d8cc64b87fc4ec97ba68525de820ab2d0c33792b061c8d99937
+2026-12-01T17:29:25.6538218Z deleted: sha256:5bc016b59e0920cf4e65e73087c0d41e6698f1b4f4f1dbbc19455f0a9bbacec3
+2026-12-01T17:29:25.6539402Z deleted: sha256:8d9105743a65c7d9d97a2e723a760d9fc5c13800ea7602eaa67e841f1563b66c
+2026-12-01T17:29:25.6540681Z deleted: sha256:cbca8f5b748ccdc0d7fd4588b9f3cc4a776a184d5ccbd993889265f5197e59c6
+2026-12-01T17:29:25.6541730Z deleted: sha256:f836715ea50799b24c2958dc50d065f121fc35b6e0fe34750695fb822df773c2
+2026-12-01T17:29:25.6542791Z deleted: sha256:2a4518447b6d165af709f28629aace76c887cd9d990c0ff9f3093a3356d8de4b
+2026-12-01T17:29:25.6543767Z deleted: sha256:729c15bf6dff2d6a3819222f89d748505a641de44e2042fc836ff8ed96d42ac0
+2026-12-01T17:29:25.6544765Z deleted: sha256:9522d4474c7381cb22f5891af229f273aaeb64a2ec3561d9649c7a665fbdf304
+2026-12-01T17:29:25.6545905Z deleted: sha256:09e930386be3404e491737bac951f5bd15c0c326cf4d57ee834343e03f601787
+2026-12-01T17:29:25.6546892Z deleted: sha256:3f460c637661724b5689b323a567229336eb46098affa18b583642bf64efb8d5
+2026-12-01T17:29:25.6547884Z deleted: sha256:3bdfc43437af8d8cd8ff8510e9f2e8f4f36a3917f1aebab48a5bb49dc3d7ee86
+2026-12-01T17:29:25.6548888Z deleted: sha256:5d8d09d97eb5c4ffa965e10918a4d2ab702266c8bba1e1a52d6067845126e4b1
+2026-12-01T17:29:25.6549915Z deleted: sha256:048780e7aa839ddc83291e72586776eab4df17cc221c3b4f3fe031f48e3ca054
+2026-12-01T17:29:25.6550967Z deleted: sha256:378c1980b129d1faf1d0d139f37a276df33b0086d32331cf5fcc2f0fed231697
+2026-12-01T17:29:25.6551997Z deleted: sha256:1d5536ee0d441658ac2b95122eabe04a2b174dc888c72fcf8ce310d4457d427f
+2026-12-01T17:29:25.6553003Z deleted: sha256:891b97573c2afd4bd0fdbcfb15ea96696ddcddddb27ed0df533c65c4bd5c70a3
+2026-12-01T17:29:25.6554102Z deleted: sha256:03a860420c6607223c02df54cae03392e93c9bc72ecb31e1ecee260e81d8700a
+2026-12-01T17:29:25.6555065Z deleted: sha256:135c9811da969cd29f1c84a153a5e5bf235fa5666e286f0ba1648a20133cf9f0
+2026-12-01T17:29:25.6556074Z deleted: sha256:2d5ce75ff35ccdac6136557c99fc8c155e23dfed86d673ac156961481c6efe4f
+2026-12-01T17:29:25.6557103Z deleted: sha256:e49914382d7a691e6f1751b5799fcd096a38229bba593ae06f44310c804e1eb1
+2026-12-01T17:29:25.6558068Z deleted: sha256:f133c0bef75c2301ab90ef9aff897dfbfe44867634175b5045500e8d3ac97d29
+2026-12-01T17:29:25.6559101Z deleted: sha256:5908bf6769c545e3dc4e72de50600a1807869e11aa2746db413fcfbbd10039d6
+2026-12-01T17:29:25.6560054Z deleted: sha256:064a9c061bcd73b17724941d95a18d64543fe80dadc2996d37951e55cf50afde
+2026-12-01T17:29:25.6561086Z deleted: sha256:2deb6a5bb947c79b50a83c8ed6e2f504e275839818df614def4b38e73ee599fc
+2026-12-01T17:29:25.6562061Z deleted: sha256:8b2b75d254edd13f7d78e2fe31e984004f3feb995a41d1fb67460fa2787e8a5d
+2026-12-01T17:29:25.6563214Z deleted: sha256:06a42f0e43d151d5dd801b6b2f3a702ec8dd0e0b454ce05c27bfc262aeaaf3ef
+2026-12-01T17:29:25.6564324Z deleted: sha256:a82db90949b1834c6252b4e4f8d46075cf86234164ac59a701288f6c1c0454c7
+2026-12-01T17:29:25.6565338Z deleted: sha256:dccc8c1b185a64b3221d1791256c72e5bcd07632b98beb17e39b8021dd2a300f
+2026-12-01T17:29:25.6566632Z deleted: sha256:80cdd5be3425b9642d0abd4e8eaa769210773d6749be7dc07068d4a5f15abd60
+2026-12-01T17:29:25.6567764Z deleted: sha256:f9f836da66b6495af8039414a0d45a22535b81cbd4d9425d725ace8724c5703f
+2026-12-01T17:29:25.6568793Z deleted: sha256:23ac8eec384d35e6530c4e3877c62476849816f1fc62b81beaffc2c25bae9aa5
+2026-12-01T17:29:25.6569790Z deleted: sha256:fe46e2836340f239657ada3bac5ef433b0c81b0b340d72eb5b22e17038fb7279
+2026-12-01T17:29:25.6570792Z deleted: sha256:931bde1413c6b6c961306b09cbafe088a2317683bb5d9fd9976c23f4753fbf9c
+2026-12-01T17:29:25.6571767Z deleted: sha256:cfc82e9cb8f20a1d79a9f08872579d61fe0e5321a13ee574576d08398f9b4948
+2026-12-01T17:29:25.6572795Z deleted: sha256:4d93e76fc8ba4cc1aed290fdbe844e3b55d71d28eab68e7aa1bb11c0e1e2cd66
+2026-12-01T17:29:25.6573816Z deleted: sha256:bb56b88d74b7aa5c821455f9b6504526b165b5ab809d694f64aaf0eeedb1e85a
+2026-12-01T17:29:25.6574927Z deleted: sha256:d07f5f2a2eac35157e2b7060a1e4e90d67f57f8e82ce14aab74da534e6d3389d
+2026-12-01T17:29:25.6575991Z deleted: sha256:da693c9e72ffd1addb2933761ffa6fd9d282270ecf6ce5219ab281e6ab65b417
+2026-12-01T17:29:25.6576961Z deleted: sha256:eba505e7ae86f86132505dc05724db208a33e471c0ed46f8010f8d4dce00f788
+2026-12-01T17:29:25.6577993Z deleted: sha256:c0433f7ff32bf5ed452fdaad450a694f27a6528ef40636245cac8b81a91f28a2
+2026-12-01T17:29:25.6578969Z deleted: sha256:e84fca034aff9f9c2ffe45a00aa3aa56fe58875215f629aa99ecf7e84afe146a
+2026-12-01T17:29:25.6580025Z deleted: sha256:ddfd25dfe19478d0ae7dc36cc75e6e264e87f4756b802bb283e1eeb00c452b00
+2026-12-01T17:29:25.6581172Z deleted: sha256:edf17bc75f25321d566869f3dc76a8ac2f5568bc756879eaf11eaa1536f35f1e
+2026-12-01T17:29:25.6582178Z deleted: sha256:ffe5475f719b8e955204d14bbbd485723d1be8620527fa2cd4bc904f61137130
+2026-12-01T17:29:25.6583165Z deleted: sha256:86ae3915175e737e2f251e20ae7a8245ad02a597275e542b8811303c0695ae30
+2026-12-01T17:29:25.6584141Z deleted: sha256:af272fa34b9eaf77b9456d49daa4d157829b4e27b91a79d1fe5602a1556635ad
+2026-12-01T17:29:25.6584758Z 
+2026-12-01T17:29:25.6585112Z Total reclaimed space: 9.35GB
+2026-12-01T17:29:26.9906624Z Disk usage is 15 %
+2026-12-01T17:29:26.9907993Z This is not a baremetal; skipping CPU governor setting.
+2026-12-01T17:29:27.0004196Z Cleaning up orphan processes
+2026-12-01T17:29:27.1313807Z ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: astral-sh/setup-uv@v5. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/

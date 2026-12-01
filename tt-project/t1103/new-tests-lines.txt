@@ -1,0 +1,7 @@
+# From fetch.sh's output on the whole [wh_n150] log of attempt 2 (job 142793593658), read 10:18 PST 12-01,
+# before the stored file was cut to its last 100 KB (these lines sit earlier than that tail):
+2026-12-01T17:29:04.9570934Z PASSED models/tt_dit/tests/unit/test_minimax_h3_shape_cache.py::test_layout_digest_separates_shapes
+2026-12-01T17:29:04.9572116Z PASSED models/tt_dit/tests/unit/test_minimax_h3_shape_cache.py::test_state_tensor_keeps_value_only_when_bound_before_any_trace
+2026-12-01T17:29:04.9573331Z PASSED models/tt_dit/tests/unit/test_minimax_h3_shape_cache.py::test_bucket_state_holds_only_its_own_shape
+2026-12-01T17:29:07.1276041Z ========== 658 passed, 3755 skipped, 2 warnings in 3874.22s (1:04:34) ==========
+# In the whole log: 658 'Z PASSED ' lines, 0 'Z FAILED ' or 'Z ERROR ' lines, 'collected 4413 items'.
