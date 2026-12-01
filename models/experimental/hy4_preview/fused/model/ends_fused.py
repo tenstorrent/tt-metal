@@ -142,11 +142,14 @@ class Pack:
             return False
         import numpy as np
 
-        host = torch.from_numpy(np.array(self.image(), dtype=np.uint32).view(np.int32)).reshape(1, 1, self.pages, self.page_words)
+        host = torch.from_numpy(np.array(self.image(), dtype=np.uint32).view(np.int32)).reshape(
+            1, 1, self.pages, self.page_words
+        )
         if self._mapper is None:
             self._mapper = ttnn.ReplicateTensorToMesh(self.mesh)
         ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(host, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self._mapper), self.tensor
+            ttnn.from_torch(host, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self._mapper),
+            self.tensor,
         )
         self.dirty = False
         self.writes += 1
@@ -256,7 +259,9 @@ class EndsIn:
         if self.sharded:
             self.per_chip = self.vocab // chips
             self.table = self.table_shards(self.mesh, table)
-            assert stack.mt is not None and stack.alias_hub, "sharded: the Stack's MLP transport and hub ranges (a layer first)"
+            assert (
+                stack.mt is not None and stack.alias_hub
+            ), "sharded: the Stack's MLP transport and hub ranges (a layer first)"
             assert stack.mt.parts == ROWS, "sharded: a part of the reduce's payload is one token row (8 reduce cores)"
             assert stack.mt.payload_bytes == ROWS * self.row_bytes and site.px * PAGE >= self.row_bytes
         else:
@@ -294,7 +299,9 @@ class EndsIn:
         per = int(table.shape[0]) // chips
         assert per * chips == int(table.shape[0])
         hosts = [
-            ttnn.from_torch(table[c * per : (c + 1) * per].contiguous(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+            ttnn.from_torch(
+                table[c * per : (c + 1) * per].contiguous(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT
+            )
             for c in range(chips)
         ]
         host = ttnn.from_host_shards(hosts, mesh_device.shape)
@@ -376,7 +383,9 @@ class EndsIn:
                 assert step is not None and coord in steps and isinstance(ids, PageView) and ids.slot == 0
                 assert ids.pack.slots >= 5 and ids.pack.page_words == ID_WORDS, "the read pack with its fifth page"
                 dev = lambda t: (
-                    t.buffer_address(chip) if isinstance(t, PageView) else ttnn.get_device_tensors(t)[chip].buffer_address()
+                    t.buffer_address(chip)
+                    if isinstance(t, PageView)
+                    else ttnn.get_device_tensors(t)[chip].buffer_address()
                 )
                 pages = [dev(step.page)] + [dev(t) for t in walk["steps"]]
                 assert len(pages) <= 3 and all(v % 64 == 0 for v in pages)
@@ -430,7 +439,13 @@ class EndsIn:
                 # (the walk: the step kernel waits for its hub's count in the transport's word on its own core)
                 step.append_to(desc, coord, wait=None if walk is None else (mt.defines, mt.include_paths))
             mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
-        io = list(mt.io()) + [self.table, real(ids), real(force), self.consts, a.xn.io if hasattr(a.xn, "offset") else a.xn]
+        io = list(mt.io()) + [
+            self.table,
+            real(ids),
+            real(force),
+            self.consts,
+            a.xn.io if hasattr(a.xn, "offset") else a.xn,
+        ]
         io += step.io() if step is not None else []
         if walk is not None:
             io += [real(walk["page"])] + [real(t) for t in walk["steps"]]
@@ -628,7 +643,11 @@ class StepInputs:
         waits for its hub's count before it reads its page."""
         chip = self._all_chips().index(tuple(coord))
         dev = lambda t: (
-            0 if t is None else t.buffer_address(chip) if isinstance(t, PageView) else ttnn.get_device_tensors(t)[chip].buffer_address()
+            0
+            if t is None
+            else t.buffer_address(chip)
+            if isinstance(t, PageView)
+            else ttnn.get_device_tensors(t)[chip].buffer_address()
         )
         for t in (self.page, self.positions, self.cs, self.step, self.table):
             assert t is None or dev(t) % 64 == 0, "DRAM reads and writes on whole 64-byte words"
@@ -657,7 +676,9 @@ class StepInputs:
         return desc
 
     def io(self):
-        return [real(t) for t in (self.table, self.page, self.positions, self.cs, self.step, self.rope) if t is not None]
+        return [
+            real(t) for t in (self.table, self.page, self.positions, self.cs, self.step, self.rope) if t is not None
+        ]
 
     def program(self):
         """(io tensors, MeshProgramDescriptor) of the kernel alone on its chips (bring-up; in a step it is part of
@@ -864,10 +885,16 @@ def head_site(fn: torch.Tensor, base: torch.Tensor, scale: torch.Tensor):
     )
 
 
-def head_stream_host(shard: torch.Tensor):
+# bytes of a streamed weight tile by the stream's format (EndsHead reads the format off the stream it is given)
+W_TILE = {ttnn.bfloat16: BF16_TILE, ttnn.bfloat8_b: 1088}
+
+
+def head_stream_host(shard: torch.Tensor, dtype=ttnn.bfloat16):
     """One chip's shard of the head [ids <= 3,776, hidden] -> its host stream tensor: [15 x 6144, 256] BF16 tiles,
     bank b's columns [32 b, 32 b + 32): the tile columns b * 15 + i of W^T, i = 0..14, one after the other (each
-    192 K tiles: one streamed item)."""
+    192 K tiles: one streamed item). ``dtype`` ttnn.bfloat8_b: the same tiles as BFP8 (1,088 B; converted here on
+    the host: nearest, ties to even), half the stream's bytes: for a head whose ids are only DRAFTS."""
+    assert dtype in W_TILE, dtype
     ids, hidden = shard.shape
     assert hidden == HIDDEN and ids <= COLS * 32
     wt = torch.zeros(HIDDEN, COLS * 32, dtype=shard.dtype)
@@ -875,17 +902,18 @@ def head_stream_host(shard: torch.Tensor):
     stream = (
         wt.reshape(HIDDEN, BANKS, COLS_PER_BANK, 32).permute(2, 0, 1, 3).reshape(COLS_PER_BANK * HIDDEN, BANKS * 32)
     )
-    return ttnn.from_torch(stream.contiguous()[None, None], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    return ttnn.from_torch(stream.contiguous()[None, None], dtype=dtype, layout=ttnn.TILE_LAYOUT)
 
 
-def head_stream(mesh_device, shards):
-    """shards: one [ids, hidden] tensor (every chip the same: bring-up) or a function chip -> [ids, hidden]."""
+def head_stream(mesh_device, shards, dtype=ttnn.bfloat16):
+    """shards: one [ids, hidden] tensor (every chip the same: bring-up) or a function chip -> [ids, hidden].
+    ``dtype``: head_stream_host's."""
     rows = COLS_PER_BANK * HIDDEN
     if callable(shards):
-        hosts = [head_stream_host(shards(c)) for c in range(mesh_device.get_num_devices())]
+        hosts = [head_stream_host(shards(c), dtype) for c in range(mesh_device.get_num_devices())]
         host = ttnn.from_host_shards(hosts, mesh_device.shape)
         return ttnn.to_device(host, mesh_device, memory_config=ML.stream_memory_config(rows))
-    one = head_stream_host(shards)
+    one = head_stream_host(shards, dtype)
     host = ttnn.from_host_shards([one] * mesh_device.get_num_devices(), mesh_device.shape)
     return ttnn.to_device(host, mesh_device, memory_config=ML.stream_memory_config(rows))
 
@@ -1016,6 +1044,11 @@ class EndsHead:
         assert st.mt is not None and st.hub is not None, "add a layer first: the HEAD uses the MLP half's transport"
         assert 1 <= K <= 16
         self.K, self.site_index, self.stream, self.virtual = int(K), int(site_index), stream, virtual
+        # the stream's tile format (head_stream(dtype=)): BF16, or BFP8 for a head of drafts: the streamer's item and
+        # block bytes and the units' weight buffer follow it; head_compute.cpp takes the format from the buffer
+        self.w_dtype = stream.dtype
+        assert self.w_dtype in W_TILE, f"the head's stream is BF16 or BFP8 tiles, not {self.w_dtype}"
+        self.w_tile = W_TILE[self.w_dtype]
         # resident (8 rows, the site chain; HY4_TAIL_HEADS=1 in fused/model DecodeModel): the site reads its entry
         # from the chain's range, where the MLP program before this one left it (its relay; that program runs with
         # MlpLayer.site_tail_off: fn^T, not terms), instead of fetching it: the caller knows that such a program is
@@ -1191,7 +1224,7 @@ class EndsHead:
             cb(CB_X, self.grid_crs, ttnn.bfloat16, ROW_TILE, K_TILES, row_tile=True),  # the same address on every core
             cb(CB_META, self.unit_crs, ttnn.uint32, 64, 1),
             cb(CB_CTL, self.unit_crs, ttnn.uint32, ctl_bytes, 1),
-            cb(CB_W, self.unit_crs, ttnn.bfloat16, BF16_TILE, 4 * KB),
+            cb(CB_W, self.unit_crs, self.w_dtype, self.w_tile, 4 * KB),
             cb(CB_OUT, self.unit_crs, ttnn.float32, ROW_TILE_F32, 2, row_tile=True),
         ]
         hx, hy = self.hub
@@ -1239,7 +1272,8 @@ class EndsHead:
         keep_like = kept if kept is not None else self._keep_like()
         unit_ct = [CB_X, CB_CTL, CB_OUT, K_TILES, hub_noc.x, hub_noc.y, self.K, VOCAB_PER_CHIP]
         unit_ct += list(ttnn.TensorAccessorArgs(keep_like).get_compile_time_args())
-        reader_ct = [CB_W, CB_CTL, CB_META, 1, ITEM, K_TILES // KB, KB, KB * BF16_TILE, 1, 4, 2, ITEM, 1, 0, 2 * ITEM]
+        item = K_TILES * self.w_tile  # (ITEM for a BF16 stream)
+        reader_ct = [CB_W, CB_CTL, CB_META, 1, item, K_TILES // KB, KB, KB * self.w_tile, 1, 4, 2, item, 1, 0, 2 * item]
 
         def kernel(source, cores, ct, rt, config, extra=()):
             names = {k for k, _ in extra}
@@ -1323,7 +1357,10 @@ class EndsHead:
                         fetch = sf.SiteFetch(self.mesh, site, st.table)
                         grid = self.mesh.compute_with_storage_grid_size()
                         busy = {(c.x, c.y) for k in desc.kernels for c in ttnn.corerange_to_cores(k.core_ranges)}
-                        busy |= {(c.x, c.y) for c in site.cores} | {tuple(mt.sender_core(coord)), tuple(self.sender_core)}
+                        busy |= {(c.x, c.y) for c in site.cores} | {
+                            tuple(mt.sender_core(coord)),
+                            tuple(self.sender_core),
+                        }
                         busy |= {tuple(c) for c in (getattr(mt, "x_sender2", None), getattr(mt, "sender2", None)) if c}
                         free = [(x, y) for x in range(grid.x) for y in range(grid.y) if (x, y) not in busy]
                         relays = sorted(free, key=lambda c: (abs(c[0] - site.cores[0].x), c[1], c[0]))[:8]
