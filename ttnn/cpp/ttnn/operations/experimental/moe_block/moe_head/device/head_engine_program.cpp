@@ -515,6 +515,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kSharedExpertHSlots, sizing.h_slots},
         {names::kSharedExpertAccumulatorPages, sizing.accumulator_pages},
         {names::kSharedExpertDestTiles, kDestTiles},
+        {names::kGateUpHoldsDest, sizing.args.gate_up_holds_dest},
         {names::kSharedExpertOwnerChunkRowTiles, owner_form ? sizing.chunk_row_tiles / sizing.shards : 0},
         {names::kSharedExpertOwnerRowTiles, owner_form ? sizing.rows / 32 / sizing.shards : 0},
         {names::kSharedExpertChunkRowTiles, owner_form ? 0 : sizing.chunk_row_tiles},
@@ -626,7 +627,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         ComputeConfigDescriptor compute_config{
             .math_fidelity = model.config.fidelity,
             .fp32_dest_acc_en = true,
-            .dst_full_sync_en = kDestTiles == 8,
+            .dst_full_sync_en = false,  // (half-sync DEST: head_sizing.hpp kDestTiles)
             .math_approx_mode = false,
         };
         compute_config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);

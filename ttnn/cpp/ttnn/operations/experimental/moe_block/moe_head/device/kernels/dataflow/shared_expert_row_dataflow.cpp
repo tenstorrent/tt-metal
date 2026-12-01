@@ -390,9 +390,6 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
                     for (uint32_t step = 0; step < steps_per_shard; ++step) {
                         // (position; its family position % 2 = step % 2: a block's rounds are even)
                         const uint32_t position = shard * steps_per_shard + step;
-                        const uint32_t round =
-                            ((chunk * shards + shard) * gate_up_passes + pass) * (steps_per_shard / 2) +
-                            step / 2;  // (the family's)
                         cb_reserve_back(cb_x, row_tiles_per_core * k_step_tiles);
                         const uint32_t x_destination = args.x_in_address + (position & 1) * row_tiles_per_core *
                                                                                k_step_tiles *
@@ -413,10 +410,11 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
                                 x_family_0_sender->send(own_address(chunk, position), x_destination, x_step_bytes);
                             }
                         } else {
+                            // (the owner to ack: its family step over the whole K)
                             if (position & 1) {
-                                x_family_1_receiver->receive(round);
+                                x_family_1_receiver->receive(position / 2);
                             } else {
-                                x_family_0_receiver->receive(round);
+                                x_family_0_receiver->receive(position / 2);
                             }
                         }
                         cb_push_back(cb_x, row_tiles_per_core * k_step_tiles);

@@ -982,7 +982,8 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
         fail("even K steps a shard");
     }
     k_steps_per_shard = num_k_steps / sizing_args.shards;
-    std::tie(family0_size, family1_size) = subsets(k_steps_per_shard / 2, engine_columns);
+    std::tie(family0_size, family1_size) =
+        subsets((sizing_args.whole_k_families ? num_k_steps : k_steps_per_shard) / 2, engine_columns);
     for (uint32_t column = 0; column < family0_size; ++column) {
         family0_columns.push_back(column);
     }
@@ -999,7 +1000,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     column_first_pair = prefix_sums(pairs);
     max_column_pairs = max_of(pairs);
     const uint32_t dest_tiles = kDestTiles;
-    gate_up_pass_width = 8 / row_tiles_per_core;
+    gate_up_pass_width = (sizing_args.gate_up_holds_dest ? kDestTiles : kWidePassTiles) / row_tiles_per_core;
     const uint32_t even_gate_up_pass_width = gate_up_pass_width / 2 * 2;
     gate_up_passes = 0;
     for (uint32_t pair_count : pairs) {
@@ -1102,7 +1103,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
                        ? int64_t(row_chunks > 1 ? sizing_args.shards : 1) * row_tiles_per_core * max_latent_column_tiles
                        : 0;
     const auto down_column_tiles = column_split(hidden_tiles, engine_columns, 1);
-    max_down_pass_width = dest_tiles / row_tiles_per_core;
+    max_down_pass_width = kWidePassTiles / row_tiles_per_core;
     down_passes = 0;
     for (uint32_t column_tiles : down_column_tiles) {
         down_passes = std::max<uint32_t>(down_passes, ceil_div(column_tiles, max_down_pass_width));
@@ -1239,7 +1240,8 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
         for (const auto& widths : gate_up_pass_widths) {
             busiest = std::max(busiest, sum_of(widths));
         }
-        accumulator_pages = int64_t(row_tiles_per_core) * busiest;
+        // (whole wide-pass slots: the down's fp32 scratch too)
+        accumulator_pages = ceil_div(int64_t(row_tiles_per_core) * busiest, int64_t(kWidePassTiles)) * kWidePassTiles;
         offsets.clear();
         arena_end = 0;
         Regions reduce_scatter_sequential = reduce_scatter_regions;
@@ -1281,8 +1283,8 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
             arena_end = align_to_64(arena_end + bytes);
         }
         if (!low_overlays.empty()) {
-            // (the room from xin up to the words, the region after acc)
-            const int64_t room = region_bytes(offsets, "words") - region_bytes(offsets, "xin");
+            // (xin's room only, not acc's: the down passes write their final-block rows' fp32 partials in acc)
+            const int64_t room = region_bytes(offsets, "acc") - region_bytes(offsets, "xin");
             const int64_t hold_bytes = region_bytes(low_overlays, "hold");
             const int64_t final_block_bytes = region_bytes(low_overlays, "finb");
             if (align_to_64(hold_bytes) + final_block_bytes <= room) {
@@ -1296,15 +1298,9 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
             }
         }
         if (!hold_overlay.empty()) {
-            const int64_t hold_bytes = region_bytes(hold_overlay, "hold");
-            // (over acc only with one row chunk: with more, the compute's deferred output finishes read the held
-            // partials after the next chunk's gate / up, whose accumulators acc is)
-            if (row_chunks == 1 && hold_bytes <= accumulator_pages * kFp32TileBytes) {
-                set_region(offsets, "hold", region_bytes(offsets, "acc"));
-            } else {
-                set_region(offsets, "hold", arena_end);
-                arena_end = align_to_64(arena_end + hold_bytes);
-            }
+            // (not over acc: the deferred output finishes read hold after the next gate / up)
+            set_region(offsets, "hold", arena_end);
+            arena_end = align_to_64(arena_end + region_bytes(hold_overlay, "hold"));
         }
         {  // the router logits on the engine
             const auto [expert_tiles, router_k_tiles] = sizing_args.router;
