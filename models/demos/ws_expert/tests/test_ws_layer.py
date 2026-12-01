@@ -43,6 +43,7 @@ from models.demos.ws_expert.ws_shared import SCfg, build_shared, shared_span_us,
 # WSY_HEAD: "router": one program, the MoE block router's structure (ws_router); "custom": router matmul + the routing
 # program (ws_head); "ttnn": ttnn ops
 HEAD = os.environ.get("WSY_HEAD", "ttnn")
+from models.demos.ws_expert.ws_fold import build_fold, fold_span_us
 from models.demos.ws_expert.ws_head import (
     build_route,
     clock_programs,
@@ -55,7 +56,68 @@ from models.demos.ws_expert.ws_head import (
     top_from_lists,
 )
 from models.demos.ws_expert.ws_router import build_router, logits_debug_tensor, router_inputs, router_span_us
-from models.demos.ws_expert.ws_fold import build_fold, fold_span_us
+
+# WS_CAPTURE=<path>: every kernel built in this process (source, defines, compile-time args) appended to <path> as
+# JSON lines - the cleanup's check that no program changes
+if os.environ.get("WS_CAPTURE"):
+    import json
+
+    _KD = ttnn.KernelDescriptor
+
+    def _captured_kd(*a, **kw):
+        with open(os.environ["WS_CAPTURE"], "a") as f:
+            f.write(
+                json.dumps(
+                    dict(
+                        src=os.path.basename(str(kw.get("kernel_source", ""))),
+                        defines=sorted([list(map(str, d)) for d in kw.get("defines", [])]),
+                        ct=[int(v) for v in kw.get("compile_time_args", [])],
+                    )
+                )
+                + "\n"
+            )
+        return _KD(*a, **kw)
+
+    ttnn.KernelDescriptor = _captured_kd
+
+    def _cores(crs):
+        return [
+            (x, y) for r in crs.ranges() for x in range(r.start.x, r.end.x + 1) for y in range(r.start.y, r.end.y + 1)
+        ]
+
+    class _CapturedMPD(ttnn.MeshProgramDescriptor):
+        """Each program as it is placed on its chips: every kernel's runtime args per core, the CBs, the semaphores."""
+
+        def __setitem__(self, rng, p):
+            prog = dict(
+                chips=str(rng),
+                kernels=[
+                    dict(
+                        src=os.path.basename(str(k.kernel_source)),
+                        rt={f"{x},{y}": [int(v) for v in k.runtime_args[x][y]] for x, y in _cores(k.core_ranges)},
+                        crt=[int(v) for v in k.common_runtime_args],
+                    )
+                    for k in p.kernels
+                ],
+                cbs=[
+                    dict(
+                        cores=_cores(c.core_ranges),
+                        size=int(c.total_size),
+                        addr=int(c.buffer_address()) if c.has_buffer() else None,
+                        fmts=[
+                            (int(f.buffer_index), int(f.page_size), int(f.data_format_as_uint8))
+                            for f in c.format_descriptors
+                        ],
+                    )
+                    for c in p.cbs
+                ],
+                sems=[dict(id=int(s.id), init=int(s.initial_value), cores=_cores(s.core_ranges)) for s in p.semaphores],
+            )
+            with open(os.environ["WS_CAPTURE"] + ".programs", "a") as f:
+                f.write(json.dumps(prog) + "\n")
+            super().__setitem__(rng, p)
+
+    ttnn.MeshProgramDescriptor = _CapturedMPD
 
 LOGITS = os.environ.get("WSY_LOGITS", "0") == "1"  # (router head: its logits written for the checks)
 FOLD = os.environ.get("WSY_FOLD", "0") == "1"  # (the shared expert folded into the end pass: ws_fold)
@@ -126,6 +188,7 @@ def stream_program(mesh, lc, st, hd):
         dest_t=hd["dest_t"],
         fence_row=lc.T * lc.S,
     )
+
 
 WARM = int(os.environ.get("WS_WARM", "20"))
 MEAS = int(os.environ.get("WS_MEAS", "5"))
@@ -531,6 +594,17 @@ def run_layer(mesh, lc: LayerCfg, routed_lc: LCfg, tag, chips, ntok, warm, meas)
             f"{', '.join(f'{k} {v:.2f}' for k, v in devm.items())}; stream output writes {out_gb:.2f} GB a chip, "
             f"{out_gb / devm['stream'] * 1e3:.0f} GB/s"
         )
+    if os.environ.get("WSY_HASH") == "1":  # (the last layer's outputs on every chip, bit for bit)
+        import hashlib
+
+        # (y on every chip; the routed rows - res_t's first T S rows, not the fence rows past them - on the checked
+        # chips: 2.9 GB a chip)
+        sha = lambda x: hashlib.sha256(x.contiguous().view(torch.int16).numpy().tobytes()).hexdigest()[:16]
+        for c, t in enumerate(ttnn.get_device_tensors(st["y_t"])):
+            logger.info(f"WSY {tag} HASH y_t chip {c} {sha(ttnn.to_torch(t))}")
+        for c in chips:
+            rows = ttnn.to_torch(ttnn.get_device_tensors(st["res_t"])[c])[: lc.T * lc.S]
+            logger.info(f"WSY {tag} HASH res_t chip {c} {sha(rows)}")
     ok = all(r["counts"] and r["lists"] and r["dests"] for r in res)
     logger.info(
         f"WSY {tag} RESULT: min y pcc {min(r['y_pcc'] for r in res):.5f}, min rows pcc "
@@ -547,8 +621,9 @@ def run_layer(mesh, lc: LayerCfg, routed_lc: LCfg, tag, chips, ntok, warm, meas)
     ids=["e64t2048", "e640t2048", "e640t31250", "e640t8192"],
 )
 def test_ws_layer_chip(mesh_device, nexp, T):
-    """One chip (TT_VISIBLE_DEVICES): the routed stream as the one-chip proxy (every expert the chip's own)."""
-    lc = LayerCfg(T=T, nexp=nexp, fold=FOLD)
+    """One chip (TT_VISIBLE_DEVICES): the routed stream as the one-chip proxy (every expert the chip's own). WSY_G: the
+    lane groups (default 4)."""
+    lc = LayerCfg(T=T, nexp=nexp, fold=FOLD, G=int(os.environ.get("WSY_G", "4")))
     small = T <= 4096
     warm = int(os.environ.get("WSY_WARM", 1 if small else WARM))
     meas = int(os.environ.get("WSY_MEAS", 1 if small else MEAS))
@@ -587,9 +662,38 @@ def test_ws_layer_glx(mesh_device):
     assert min(r["y_pcc"] for r in res) > 0.999 and min(r["rows_pcc"] for r in res) > 0.999
 
 
+QB_RING = dict(TORUS, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_X)
+QB_CYCLE = [(0, 0), (0, 1), (0, 2), (0, 3)]
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize("device_params", [QB_RING], indirect=True)
+def test_ws_layer_qb(mesh_device):
+    """The QuietBox (4 x p300c as a 1 x 4 X torus; TT_MESH_GRAPH_DESC_PATH a 1 x 4 RING descriptor, 2 links a pair):
+    T 31250 tokens a chip, 640 experts (160 a chip's own) streamed around the one ring x 2 links, G 4 as the one-chip
+    proxy's G 4 but as one-way lanes (LCfg.oneway: the ring each way on each link, a lane a link direction)."""
+    # WSY_QB_LANES: oneway (G 4, default) or bidir (G 2: the ring on each link, both directions - the tray's lanes)
+    bidir = os.environ.get("WSY_QB_LANES", "oneway") == "bidir"
+    lc = LayerCfg(T=int(os.environ.get("WSY_T", "31250")), nexp=640, fold=FOLD, G=2 if bidir else 4)
+    rlc = glx_lcfg([QB_CYCLE], ks=KS, oneway=not bidir)
+    chips = [int(c) for c in os.environ.get("WSY_CHIPS", "0,3").split(",")]
+    res = run_layer(
+        mesh_device,
+        lc,
+        rlc,
+        f"qb e640 T {lc.T}",
+        chips,
+        int(os.environ.get("WSY_TOKENS", 64)),
+        int(os.environ.get("WSY_WARM", WARM)),
+        int(os.environ.get("WSY_MEAS", MEAS)),
+    )
+    assert all(r["counts"] and r["lists"] and r["dests"] for r in res)
+    assert min(r["y_pcc"] for r in res) > 0.999 and min(r["rows_pcc"] for r in res) > 0.999
+
+
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 @pytest.mark.parametrize("device_params", [{}], indirect=True)
-def test_ws_head_overflow(mesh_device, monkeypatch):
+def test_ws_head_overflow(mesh_device, monkeypatch, expect_error):
     """The custom head with every token routed to owner 0's experts (6 x 8192 records against its 16K capacity):
     the overflow shows in the counts and the layer stops before the stream."""
     if HEAD not in ("custom", "router"):
@@ -597,7 +701,7 @@ def test_ws_head_overflow(mesh_device, monkeypatch):
     monkeypatch.setenv("WSY_SKEW", "6")
     lc = LayerCfg(T=8192, nexp=640)
     st, _ = make_layer(mesh_device, lc, proxy_lcfg(lc.G, ks=KS))
-    with pytest.raises(RuntimeError, match="overflowed"):
+    with expect_error(RuntimeError, "overflowed"):
         layer_step(mesh_device, lc, st, aiclk_mhz(first_visible()))
     logger.info("WSY head overflow: caught on the host before the stream")
 
@@ -613,10 +717,15 @@ def device_barrier(st):
     """Every chip past this point: two all-gathers of a tiny DRAM tensor, one a torus axis, the second on the first's
     output. Their first build allocates their global semaphores in L1 (kept with the cached programs): make_layer runs
     it once, so no stream is built before and after that allocation."""
-    g0 = ttnn.all_gather(st["bar_t"], 3, cluster_axis=0, num_links=1, topology=ttnn.Topology.Ring)
-    g1 = ttnn.all_gather(g0, 3, cluster_axis=1, num_links=1, topology=ttnn.Topology.Ring)
-    ttnn.deallocate(g0)
-    ttnn.deallocate(g1)
+    t = st["bar_t"]
+    for ax in (0, 1):  # (an axis of one chip - the QuietBox's 1 x 4 - has nothing to gather)
+        if tuple(t.device().shape)[ax] > 1:
+            g = ttnn.all_gather(t, 3, cluster_axis=ax, num_links=1, topology=ttnn.Topology.Ring)
+            if t is not st["bar_t"]:
+                ttnn.deallocate(t)
+            t = g
+    if t is not st["bar_t"]:
+        ttnn.deallocate(t)
 
 
 def layer_programs(mesh, lc: LayerCfg, st, phases=None, diag=None, clk=None, clocks=None):
@@ -932,7 +1041,8 @@ print(json.dumps(r))
 def telemetry_sampler(dev):
     """Samples chip dev's AICLK (MHz), power (W), temperature (C) and current (A) from sysfs every ~2 ms in a child
     process from now until the returned function is called; that function returns min / median / max of each. dev may
-    be a list of chips (PCI indices): the first as above, then every chip's AICLK median / min and power median / max."""
+    be a list of chips (PCI indices): the first as above, then every chip's AICLK median / min and power median / max.
+    """
     import subprocess
     import sys
     import tempfile
