@@ -71,6 +71,9 @@ returns 137.
 - **A rank never outlives its daemon**: if the daemon that started it dies, the rank gets SIGTERM, then SIGKILL the
   stop grace later.
 - **Ctrl-C at mpirun** is still prterun's kill (SIGTERM, then SIGKILL 250 ms later). Only tt-run makes it graceful.
+- **A UCX rank gets its locked-memory limit**: with `UCX_TLS` set (tt-run `--transport roce`), the rank's soft
+  `RLIMIT_MEMLOCK` is raised to the hard one, since RDMA buffers are registered in locked memory and Slurm hands ranks
+  the submitting shell's soft limit (often 8 MB).
 - **One more process per rank**: the rank is the wrapper's child. Tools that find a rank by its parent pid see the
   wrapper first.
 
