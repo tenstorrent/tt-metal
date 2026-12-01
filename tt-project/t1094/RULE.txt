@@ -67,3 +67,5 @@ Looks: every look in this task is by AI on stills (frames 0, 100, 242) unless a 
 The numbers above decide the verdict line; the AI look is reported beside it and decides nothing alone.
 Open condition: the user's look at the playable pairs (control left, arm right, labelled). A passing arm
 is a proposal with its exact recipe. No default of ours changes in this task.
+
+2026-12-01 03:31 PST: the header time is my estimate; the host clock read 03:30 PST when this file was written. Nothing else changed.
