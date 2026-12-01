@@ -421,8 +421,15 @@ class CoreMultiHeadMoE(Module):
             self.ranked = kept = {"order": order, "bounds": [[(a, b) for a, b, _ in tiers] for tiers in plans],
                                   "perm": perm_t, "rows": rows_t, "weights": {}}  # fmt: skip
             self.regathers += 1
-        offset_t, _ = self._plan_tensors(plans, order, with_caps=False)
-        return plans, kept["perm"], offset_t, kept["rows"]
+        # The offset table depends only on the ranking and the tiers, which repeat across calls: upload it once per
+        # (ranking, plan) (small host-to-device writes cost ~50 ms on some nodes).
+        key = (id(kept["order"]), tuple(tuple(t) for t in plans))
+        cache = kept.setdefault("offsets", {})
+        if key not in cache:
+            if len(cache) >= 64:
+                cache.clear()
+            cache[key] = self._plan_tensors(plans, order, with_caps=False)[0]
+        return plans, kept["perm"], cache[key], kept["rows"]
 
     def _plan_tensors(self, plans: list[list[tuple[int, int, int]]], order: torch.Tensor,
                       with_caps: bool = True) -> tuple[ttnn.Tensor, ttnn.Tensor | None]:  # fmt: skip
