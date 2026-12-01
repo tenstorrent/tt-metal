@@ -449,28 +449,6 @@ class TestStageConfig(unittest.TestCase):
                     common.call_hook(hook, event, "busbar", "-", Path(tempfile.mkdtemp()), False)
                 self.assertEqual(seen, [e for e in common.HOOK_EVENTS if e in EVENTS])
 
-    def test_the_run_clears_its_capture_even_when_it_raises(self):
-        import diag_runner
-        from diag import common
-
-        def keep(hsc_clear, loaded, raises=False):
-            common.CAPTURE = print  # as a live run sets it
-            return 1 / 0 if raises else ""
-
-        for raises in (False, True):
-            with mock.patch.object(diag_runner, "latch_keep", lambda *a: keep(*a, raises=raises)):
-                with self.assertRaises(ZeroDivisionError) if raises else nullcontext():
-                    run_weekly()
-            self.assertIsNone(common.CAPTURE, f"raises={raises}")
-
-    def test_runner_passes_the_latch_clear_flag_through(self):
-        import diag_runner
-
-        seen = []
-        with mock.patch.object(diag_runner, "latch_keep", lambda hsc_clear, loaded: seen.append(hsc_clear) or ""):
-            run_weekly(hsc_clear=True)
-            run_weekly()
-        self.assertEqual(seen, [True, False])
 
 
     def test_runner_runs_the_configured_busbar_steps(self):

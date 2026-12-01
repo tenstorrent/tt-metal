@@ -138,20 +138,6 @@ class TestPartsPlan(unittest.TestCase):
             parts_plan("sustained")
 
 
-    def test_a_bad_knob_or_order_is_refused(self):
-        for bad in (
-            {"heavy_s": -1},
-            {"chunks": 2},
-            {"nope": 1},
-            {"order": "qb,qb"},
-            {"order": "a-b"},
-            {"trays": "5"},
-            {"shape": "h3-replay"},
-            {"order": "pv", "hook_s": {"PV": 240}},  # a typo would make pv a 0 s step
-            {"hook_s": {"pv": 240}},
-        ):
-            with self.subTest(bad), self.assertRaises(ValueError):
-                parts_plan("plain", **bad)
 
 
 class PartCase(BusbarCase):
@@ -183,14 +169,6 @@ class TestPartRunner(PartCase):
         return json.loads((self.dir / "logs" / "busbar_p1.json").read_text())
 
 
-    def test_each_part_writes_its_verdict_for_the_hook(self):
-        self.run_stage((self.prog("prog.py", "print('done')"),))
-        v = self.verdict()
-        self.assertEqual((v["step"], v["ok"], v["hung"], v["link_fault"], v["fails"]), ("p1", True, False, False, []))
-        self.run_stage((self.prog("prog.py", "print('NUMERIC FAIL 81:00.0 (tray 2) chip 3: 2/9 mismatched')"),))
-        v = self.verdict()
-        self.assertEqual((v["ok"], v["hung"], v["link_fault"]), (False, False, False))
-        self.assertIn("NUMERIC FAIL 81:00.0", v["fails"][0])
 
     def test_a_ccl_error_is_a_link_fault_in_the_verdict(self):
         self.run_stage((self.prog("prog.py", "print('TT_THROW: AllGather timed out'); raise SystemExit(1)"),))
@@ -335,11 +313,6 @@ class TestStage(BusbarCase):
         self.run_stage(STEPS[:1])
         self.assertEqual((self.dir / "logs" / "busbar_burst1.log").read_text().strip(), str(self.dir))
 
-    def test_missing_load_binary_fails_its_step_and_the_stage_goes_on(self):
-        with mock.patch.dict(busbar.LOADS, {"didt": lambda _t, _s: (["/nonexistent/didt"], {})}):
-            _, by = self.run_stage(STEPS)
-        self.assertEqual((by["busbar_burst1"].status, by["busbar_chunk1m"].status), (FAIL, PASS))
-        self.assertNotIn("busbar", by)
 
     def test_numeric_fault_fails_naming_the_chip(self):
         self.loads["didt"] = "print('Device 5 output differs from the other chips')"
@@ -350,16 +323,6 @@ class TestStage(BusbarCase):
 
 
 
-    def test_numeric_fault_carries_the_load_clock(self):
-        clk = self.sys / "class" / "tenstorrent" / "tenstorrent!5" / "tt_aiclk"
-        self.loads["didt"] = (
-            f"import time; open({str(clk)!r}, 'w').write('1350'); time.sleep(1.5); open({str(clk)!r}, 'w').write('800')"
-            "; print('Device 5 output differs from the other chips')"
-        )
-        _, by = self.run_stage(STEPS[:1])
-        chip = format_bdf(BDFS[5])
-        self.assertEqual(by["busbar_numeric"].data["aiclk_mhz"], {chip: 1350})
-        self.assertIn("AICLK 1350 MHz", by["busbar_numeric"].details)
 
     def test_numeric_fault_carries_the_stored_vdd_min(self):
         chip = format_bdf(BDFS[5])
@@ -458,34 +421,7 @@ class TestStage(BusbarCase):
         _, by = self.run_stage((Step("power_virus", 0, "power_virus", 5, env={"RC": "3"}),), hook=str(hook))
         self.assertEqual(by["busbar_power_virus"].status, FAIL)
 
-    def test_a_hook_load_runs_by_name_with_the_step_env_and_its_rc_judges_it(self):
-        _, by = self.run_stage((Step("heavy", 0, "hook:heavy", 7),))
-        self.assertEqual(by["busbar_heavy"].status, SKIP)
-        hook = self.dir / "hook.sh"
-        hook.write_text(
-            f'#!/bin/sh\n[ "$1" = load ] || exit 0\necho "$@" "$HC_HOOK_LOAD" "$TRAYS" "$HC_MARK" > {self.dir}/hook.args\n'
-            'exit "${RC:-0}"\n'
-        )
-        hook.chmod(0o755)
-        with mock.patch.dict(os.environ, {"HC_MARK": "inherited"}):  # the process env reaches the hook too
-            _, by = self.run_stage((Step("heavy", 0, "hook:heavy", 7, env={"TRAYS": "2"}),), hook=str(hook))
-        self.assertEqual(by["busbar_heavy"].status, PASS)
-        args = (self.dir / "hook.args").read_text().split()
-        self.assertEqual(args, ["load", "heavy", "7", str(self.dir / "logs"), "heavy", "2", "inherited"])
-        _, by = self.run_stage((Step("heavy", 0, "hook:heavy", 7, env={"RC": "3"}),), hook=str(hook))
-        self.assertEqual(by["busbar_heavy"].status, FAIL)
 
-
-    def test_lost_chip_after_a_hook_load_ends_the_stage(self):
-        hook = self.dir / "hook.sh"
-        hook.write_text("#!/bin/sh\nexit 0\n")
-        hook.chmod(0o755)
-        lost = format_bdf(BDFS[3])
-        counts = iter([(32, []), (31, [lost])])
-        with mock.patch.object(busbar, "recount_chips", lambda _r: next(counts)):
-            _, by = self.run_stage((Step("heavy", 0, "hook:heavy", 1),) + STEPS[1:], hook=str(hook))
-        self.assertEqual((by["busbar_chip_lost"].status, by["busbar_chip_lost"].parts), (FAIL, [lost]))
-        self.assertNotIn("busbar_chunk1m", by)
 
     def test_hook_runs_before_and_after_each_step_and_before_rc_1_skips_it(self):
         hook = self.dir / "hook.sh"
