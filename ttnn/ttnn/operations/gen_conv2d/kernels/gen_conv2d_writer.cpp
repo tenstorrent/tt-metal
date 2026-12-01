@@ -67,6 +67,24 @@ static_assert(
     !out_tiled || (out_flat ? (row_pitch == 0 && block_w_out == out_w) : (row_pitch % 32 == 0 && row_pitch > 0)),
     "TILE output: the row-pitch map, or the flat map over whole output rows");
 
+// Flat TILE output whose images start mid-tile (CT out_lead, Refinement 8b): the reader places the block at
+// matmul row m_lead = q_start % 32 (q_start: the block's flat start), so matmul tile-row mt is still output
+// tile-row q_start / 32 + mt. A block's first / last tile is shared with the neighbouring block (often on
+// another core): each block writes only ITS rows of it (store_tile_rows), so the two writes touch disjoint
+// bytes of the tile and no merge or hand-off is needed. Rows past the tensor's last pixel go with the last tile.
+constexpr bool out_lead = get_named_compile_time_arg_val("out_lead") != 0;
+constexpr uint32_t out_total_px = get_named_compile_time_arg_val("out_total_px");
+static_assert(!out_lead || out_flat, "lead map: flat TILE output");
+// Tile byte layout for a row range: four 16x16 faces (rows 0-15: faces 0 / 1, rows 16-31: faces 2 / 3).
+// bfloat8_b (1088 B): 64 B of exponents (one per face row, face-major), then 4 x 256 B of mantissas
+// (16 B per face row). 16 / 32-bit: 16 x e B per face row.
+constexpr bool out_bfp8 = out_tile_bytes == 1088;
+static_assert(
+    !out_lead || out_bfp8 || out_tile_bytes == 2048 || out_tile_bytes == 4096, "lead map: bf8 / 16 / 32-bit tiles");
+constexpr uint32_t face_row_bytes = out_bfp8 ? 16 : out_tile_bytes / 64;
+constexpr uint32_t face_bytes = 16 * face_row_bytes;
+constexpr uint32_t face_data0 = out_bfp8 ? 64 : 0;
+
 constexpr uint32_t row_stride_bytes = block_n_tiles * 32 * e_out;  // one untilized pixel row in the CB
 constexpr bool contiguous_pixels = block_w_out == out_w;
 // Bank-run writes (gen_conv2d_common.hpp bank_group): block rows are bank-major. When a block row is
@@ -332,21 +350,52 @@ void kernel_main() {
         if constexpr (out_tiled) {
             const uint32_t ct_base = co0 / 32;
             const uint32_t nt_base = n_block * block_n_tiles;
+            const uint32_t q_start = (n * out_h + h0) * out_w + w0;  // flat map: the block's first pixel
+            const uint32_t m_lead = out_lead ? q_start % 32 : 0;
+            const uint32_t m_end = m_lead + valid_px;
             for (uint32_t mt = 0; mt < block_m_tiles; ++mt) {
                 cb_wait_front(cb_output_rows, block_n_tiles);
                 const uint32_t r = mt / tiles_per_row;
                 const uint32_t wl = mt - r * tiles_per_row;
-                if (out_flat ? mt * 32 < valid_px : (r < valid_h && wl * 32 < valid_w)) {
-                    const uint32_t tr =
-                        out_flat ? (n * out_h + h0) * out_w / 32 + mt : (n * out_h + h0 + r) * out_wt + w0 / 32 + wl;
+                if (out_flat ? mt * 32 < m_end : (r < valid_h && wl * 32 < valid_w)) {
+                    const uint32_t tr = out_flat ? q_start / 32 + mt : (n * out_h + h0 + r) * out_wt + w0 / 32 + wl;
+                    // This block's rows of the tile [lo, hi): all 32 unless it shares the tile (lead map).
+                    uint32_t lo = 0, hi = 32;
+                    if constexpr (out_lead) {
+                        lo = mt == 0 ? m_lead : 0;
+                        if (m_end - mt * 32 < 32 && q_start + valid_px != out_total_px) {
+                            hi = m_end - mt * 32;
+                        }
+                    }
                     const uint32_t l1 = get_read_ptr(cb_output_rows);
                     for (uint32_t nl = 0; nl < block_n_tiles; ++nl) {
                         const uint32_t ct = ct_base + nl;
                         if (ct >= out_ct || nt_base + nl >= n_band_tiles) {
                             break;
                         }
-                        noc_async_write(
-                            l1 + nl * out_page_bytes, out_acc.get_noc_addr(tr * out_ct + ct), out_page_bytes);
+                        const uint32_t src = l1 + nl * out_page_bytes;
+                        if (lo == 0 && hi == 32) {
+                            noc_async_write(src, out_acc.get_noc_addr(tr * out_ct + ct), out_page_bytes);
+                            continue;
+                        }
+                        // store_tile_rows: per row half, its two faces' row runs (bf8: + their exponents).
+                        for (uint32_t h = 0; h < 32; h += 16) {
+                            const uint32_t a = (lo > h ? lo : h) - h;
+                            const uint32_t b = (hi < h + 16 ? hi : h + 16);
+                            if (b <= h || a >= b - h) {
+                                continue;
+                            }
+                            const uint32_t rows = b - h - a;
+                            for (uint32_t f = h / 8; f < h / 8 + 2; ++f) {
+                                const uint32_t off = face_data0 + f * face_bytes + a * face_row_bytes;
+                                noc_async_write(
+                                    src + off, out_acc.get_noc_addr(tr * out_ct + ct, off), rows * face_row_bytes);
+                                if constexpr (out_bfp8) {
+                                    noc_async_write(
+                                        src + f * 16 + a, out_acc.get_noc_addr(tr * out_ct + ct, f * 16 + a), rows);
+                                }
+                            }
+                        }
                     }
                     noc_async_writes_flushed();
                 }

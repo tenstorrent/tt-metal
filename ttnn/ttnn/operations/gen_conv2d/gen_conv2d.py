@@ -972,8 +972,6 @@ def gen_conv2d(
     Divergences from the native op (recorded in op_requirements.md / changelog.md):
       * the output is DRAM interleaved unless `memory_config` (the native L1 path returns L1 shards);
       * the output honors conv_config.output_layout (the native DRAM path returns TILE regardless);
-      * a TILE output with W_out % 32 != 0, N > 1 and H_out*W_out % 32 != 0 is returned as
-        [N, H_out, W_out, C_out]: its flattened TILE form has output tiles shared by two images;
       * slice_config and the conv_config performance hints are accepted and ignored.
     """
     import torch
@@ -1127,15 +1125,9 @@ def gen_conv2d(
     if op_b is not None and op_b.dtype != op_w.dtype:
         raise UnsupportedAxisValue(f"gen_conv2d: bias dtype {op_b.dtype} differs from weight dtype {op_w.dtype}")
 
-    # Flat TILE output whose tiles span output rows: written in whole flat tiles when every image
-    # starts at a 32-aligned flat pixel (N == 1 or H_out*W_out % 32 == 0); otherwise [N, H_out, W_out, C].
-    flat_out = (
-        out_layout == ttnn.ROW_MAJOR_LAYOUT
-        or g.W_out % 32 == 0
-        or g.N * g.H_out == 1
-        or g.N == 1
-        or (g.H_out * g.W_out) % 32 == 0
-    )
+    # The native [1, 1, N*H_out*W_out, C_out] form for every output: a flat TILE output whose images start
+    # mid-tile is written through the lead map (Refinement 8b).
+    flat_out = True
     output = _dispatch(
         dev_input,
         op_w,

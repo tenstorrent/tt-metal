@@ -792,3 +792,29 @@ All 3 ideas were measured, with their option menus. 2 graduated:
 - Tests added: `test_gen_conv2d_native_parity.py::test_flat_tile_unaligned`, 12 cases: W 16 / 48 / 20,
   stride 2, N 2, height-sharded flat input, RM and TILE output. The parity output-shape check is narrowed to the
   remaining divergence.
+
+## Refinement 8b — Flat TILE output whose images start mid-tile (N > 1, H_out·W_out % 32 != 0)
+- Date: 2026-12-01
+- What was done:
+  - Host: `_out_lead(g)` (out_flat and not `flat_output_alignable`) sets CT `out_lead` (+ `out_total_px`).
+    `_block_m` adds up to one tile-row: `ceil((bh·bw + 31) / 32)`. `_spatial_shape` then allows any whole-row
+    block (`_flat_rows` = 1), so the M split is no coarser than for other shapes. The descriptor assert that
+    refused this case is gone, and the native form returns `[1, 1, N·H_out·W_out, C_out]` for every output.
+  - Reader: lead map. `m_lead = flat start % 32`. Every gather path maps matmul row q to local pixel
+    q − m_lead (rows below m_lead are never stored). So matmul tile-row mt is output tile-row start / 32 + mt.
+  - Writer: interior tiles are written whole, as before. A block's first tile (rows ≥ lead) and last tile (rows
+    < end) are shared with the neighbouring block, often on another core. Each block writes only its rows: per row
+    half, both faces' row runs, and for bf8 also the rows' exponent bytes. The tensor's last tile is written
+    whole. The two writers touch disjoint bytes, so this departs from the requirement's two options (L1 merge
+    with core grouping, or a semaphore hand-off): no merge, no semaphore, and full M parallelism.
+  - Reused: the flat M map, the gather loop, and the TILE writer loop. Added: one lead offset (reader), the
+    row-range tile store (writer), and two CT args.
+- Accuracy achieved: the new parity cases pass PCC ≥ 0.98 / 0.99 against torch and ttnn.conv2d, plus a
+  per-pixel relative-error bound of < 0.1. Cases: 7×7 N8 (bf8 / bf16 / fp32 out, TILE and RM input), 14×14 N4
+  C_out 96, 5×5 N3 bf8. Negative control: with the partial-tile writes dropped, all 5 fail (PCC down to NaN / 0.02).
+- Golden test progress: slice `TILE and windowed` 27/27. The flag is off on every golden case, and its code is
+  compiled out (constexpr), so device times are unchanged; not re-measured.
+- Issues encountered: None. `--dev` (watcher NoC sanitizer) passes with the sub-16 B bf8 exponent writes.
+- Tests added: `test_gen_conv2d_native_parity.py::test_flat_tile_mid_tile_images` (5 cases). The per-pixel check
+  is on `test_flat_tile_unaligned` too. `w20_n2` (out_tile) now asserts `[1, 1, N·H_out·W_out, C_out]`. The
+  parity / layouts / tile_direct files: 88 passed.

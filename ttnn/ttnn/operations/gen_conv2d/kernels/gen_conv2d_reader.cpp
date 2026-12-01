@@ -130,6 +130,10 @@ constexpr uint32_t in_tile_bytes = get_named_compile_time_arg_val("in_tile_bytes
 // Output-pixel -> matmul-row map: 0 = flat (row pitch valid_w); else every block row starts a new
 // group of row_pitch matmul rows (TILE output: one output tile-row per matmul tile-row).
 constexpr uint32_t row_pitch = get_named_compile_time_arg_val("row_pitch");
+// Flat TILE output whose images start mid-tile (CT out_lead, Refinement 8b): matmul row = m_lead + local
+// pixel, m_lead = the block's flat start % 32, so each matmul tile-row is one output tile-row.
+constexpr bool out_lead = get_named_compile_time_arg_val("out_lead") != 0;
+static_assert(!out_lead || row_pitch == 0, "lead map: flat output");
 constexpr uint32_t pad_mode = gen_conv2d::c_pad_mode;
 constexpr uint32_t rows_row_bytes = in_ct_block * 32 * e_act;  // one untilized pixel row
 // TILE-input fill handshake granularity (host knob FILL_BATCH_TILES): blocks of in_ct_block tiles per
@@ -531,7 +535,9 @@ void kernel_main() {
         // Matmul rows per block row: valid_w (flat) or the fixed row_pitch (TILE output). Rows
         // [valid_w, pitch) of a block row are padding positions no output pixel maps to.
         const uint32_t pitch = row_pitch != 0 ? row_pitch : mb.valid_w;
-        const uint32_t valid_px = mb.valid_h * pitch;
+        const uint32_t m_lead =
+            out_lead ? ((mb.n * gen_conv2d::c_out_h + mb.h0) * gen_conv2d::c_out_w + mb.w0) % 32 : 0;
+        const uint32_t valid_px = m_lead + mb.valid_h * pitch;  // matmul rows in use
         const uint32_t lead = band_lead(band);
         const uint32_t c_lo = band * band_cin;
         const uint32_t vcin = (c_in - c_lo) < band_cin ? (c_in - c_lo) : band_cin;
@@ -946,9 +952,9 @@ void kernel_main() {
                             const uint32_t j = t - i * k_w;
                             const uint32_t chunk_off = chunk * k_block_chunk_tiles * 32 * e_act;
                             const uint32_t copy_bytes = real_chunk * 32 * e_act;
-                            uint32_t q = q0;
-                            uint32_t r = q / pitch;
-                            uint32_t c = q - r * pitch;
+                            uint32_t q = q0 < m_lead ? m_lead : q0;
+                            uint32_t r = (q - m_lead) / pitch;
+                            uint32_t c = (q - m_lead) - r * pitch;
                             if (c >= mb.valid_w) {  // tile-row starts in a block row's padding
                                 q += pitch - c;
                                 c = 0;

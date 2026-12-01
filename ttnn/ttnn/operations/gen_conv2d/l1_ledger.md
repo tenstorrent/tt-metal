@@ -10,7 +10,7 @@ Schema and audits: `.claude/references/l1-footprint-discipline.md`. Block axes, 
 - `tap` (`k_block_taps`)
 - `c_in` (`k_block_chunk_tiles`)
 
-The M tile-row count `block_m_tiles = ceil(block_h_out·block_w_out/32)` (TILE output, Refinement 2: `block_h_out·ceil(block_w_out/32)`, the row-pitch map — each matmul tile-row is one output tile-row) and the K-block width `block_k_tiles = k_block_taps·k_block_chunk_tiles` are derived from these.
+The M tile-row count `block_m_tiles = ceil(block_h_out·block_w_out/32)` (TILE output, Refinement 2: `block_h_out·ceil(block_w_out/32)`, the row-pitch map — each matmul tile-row is one output tile-row); flat TILE output whose images start mid-tile (Refinement 8b, `_out_lead`): `ceil((block_h_out·block_w_out + 31)/32)`, the block placed at matmul row `lead = flat start % 32` — at most one tile-row more in every M-sized CB, no new CB and the K-block width `block_k_tiles = k_block_taps·k_block_chunk_tiles` are derived from these.
 
 Tile bytes: `T_act = ttnn.tile_size(act dtype)`, `T_w = ttnn.tile_size(weight_dtype)`, `T_p = tile_size(Float32 if fp32_dest_acc_en else bfloat16)`, `T_out = tile_size(output_dtype)`.
 

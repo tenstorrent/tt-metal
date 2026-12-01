@@ -402,7 +402,7 @@ every golden case).
   `[N, H_out, W_out, C_out]`. There, images start mid-tile, so the tile at each image boundary holds pixels of
   two blocks → Refinement 8b.
 
-### [ ] Refinement 8b — Flat TILE output whose images start mid-tile (N > 1, H_out·W_out % 32 != 0)
+### [x] Refinement 8b — Flat TILE output whose images start mid-tile (N > 1, H_out·W_out % 32 != 0)
 
 **Type**: generality (API)
 
@@ -423,6 +423,14 @@ exponents. One of these two:
 **Done when**: `test_gen_conv2d_native_parity.py::test_flat_tile_unaligned[out_tile-w20_n2]` asserts
 `[1, 1, N·H_out·W_out, C_out]`, and a 7×7 N 8 bf8 TILE output passes. Golden suite and device times are
 unchanged (the flag is off on every golden case).
+
+**Outcome**: landed with neither listed hand-off: the lead map in the reader gather (matmul row =
+lead + local pixel, `_block_m` + up to 1 tile) and the writer storing a block's shared first / last tile by its
+own row range straight to the output tensor (per row half, both faces' row runs; bf8 also the rows' exponent
+bytes). The two blocks of a boundary tile write disjoint bytes of it, so there is no L1 merge, semaphore or
+core grouping, and the M split keeps its full parallelism. Validated under `--dev` (NoC sanitizer accepts the
+sub-16 B exponent writes) and by a per-pixel check that fails when the partial writes are dropped. Native form
+now always returns `[1, 1, N·H_out·W_out, C_out]`.
 
 ### [ ] Refinement 9 — L1 plan within the L1 the device leaves free: the CB overflows round 3 brought on tt-metal's conv2d tests
 

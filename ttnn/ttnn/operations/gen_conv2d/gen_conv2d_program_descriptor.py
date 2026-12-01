@@ -245,8 +245,11 @@ class Formats:
 def _block_m(g, bh, bw, out_tiled):
     """M tiles of a (bh x bw) output block. TILE output uses the row-pitch map: every block row
     starts a fresh matmul tile-row so each matmul tile-row is one output tile-row. Flat TILE output
-    (g.out_flat) uses the flat map: its blocks are whole output rows at 32-aligned flat pixels."""
-    return bh * _cdiv(bw, 32) if (out_tiled and not g.out_flat) else _cdiv(bh * bw, 32)
+    (g.out_flat) uses the flat map over whole output rows; where blocks start mid-tile (_out_lead) their
+    matmul rows begin at the start's row in its output tile (lead < 32), so a block spans up to 31 rows more."""
+    if out_tiled and not g.out_flat:
+        return bh * _cdiv(bw, 32)
+    return _cdiv(bh * bw + (31 if _out_lead(g) else 0), 32)
 
 
 def _flat_tiles(tiled, shape, n, h, w):
@@ -261,9 +264,15 @@ def flat_output_alignable(g):
     return g.N == 1 or (g.H_out * g.W_out) % 32 == 0
 
 
+def _out_lead(g):
+    """Flat TILE output whose images start mid-tile (Refinement 8b): matmul row = lead + local pixel, lead =
+    the block's flat start % 32; the writer stores a block's first / last output tile by its own row range."""
+    return g.out_flat and not flat_output_alignable(g)
+
+
 def _flat_rows(g):
-    """Output rows per 32-aligned run of flat pixels."""
-    return 32 // math.gcd(g.W_out, 32)
+    """Output rows per 32-aligned run of flat pixels (1 with the lead map: any whole-row start)."""
+    return 1 if _out_lead(g) else 32 // math.gcd(g.W_out, 32)
 
 
 def _in_ct_block(g):
@@ -1252,7 +1261,6 @@ def create_program_descriptor(
         in_flat=_flat_tiles(g.tiled, input_tensor.shape, g.N, g.H, g.W),
         out_flat=_flat_tiles(out_tiled, output_tensor.shape, g.N, g.H_out, g.W_out),
     )
-    assert not g.out_flat or flat_output_alignable(g), "flat TILE output: images must start 32-aligned"
     t_act, t_w, t_p, t_out = (ttnn.tile_size(d) for d in (act_dtype, w_dtype, p_dtype, out_dtype))
     e_out = 0 if out_tiled else output_tensor.element_size()
     fm = Formats(
@@ -1538,6 +1546,8 @@ def create_program_descriptor(
         row_pitch=_cdiv(plan.block_w_out, 32) * 32 if (out_tiled and not g.out_flat) else 0,
         in_flat=int(g.in_flat),
         out_flat=int(g.out_flat),
+        out_lead=int(_out_lead(g)),
+        out_total_px=g.N * g.H_out * g.W_out,
         out_wt=_cdiv(g.W_out, 32),
         out_ct=_cdiv(g.C_out, 32),
         fuse_relu=1 if fuse_relu else 0,

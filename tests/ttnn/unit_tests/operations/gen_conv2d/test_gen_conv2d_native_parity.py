@@ -4,8 +4,8 @@
 
 Values (PCC against torch and against the native op), output shape / dtype / layout and the return forms,
 for raw / returned / native-prepared weights, host / DRAM / L1-sharded / flattened / 4-D inputs, and the
-refusals. Divergences checked as recorded: the output honors output_layout (native DRAM path: TILE always),
-and a TILE output with W_out % 32 != 0, N > 1 and H_out*W_out % 32 != 0 is [N, H_out, W_out, C_out].
+refusals. Divergence checked as recorded: the output honors output_layout (native DRAM path: TILE always).
+Every output is [1, 1, N*H_out*W_out, C_out] (flat TILE output: Refinements 8a / 8b).
 """
 
 import sys
@@ -84,6 +84,7 @@ def _run(
     compute="native",
     return_output_dim=True,
     return_weights_and_bias=True,
+    per_pixel=False,
 ):
     torch.manual_seed(0)
     x = torch.randn(N, H, W, Ci).to(_TORCH[in_dtype])
@@ -199,16 +200,18 @@ def _run(
     exp_layout = ttnn.TILE_LAYOUT if config_none else out_layout
     assert o_out.dtype == n_out.dtype == exp_dtype
     assert o_out.layout == exp_layout
-    if exp_layout == ttnn.TILE_LAYOUT and Wo % 32 != 0 and N > 1 and (Ho * Wo) % 32 != 0:
-        assert list(o_out.shape) == [N, Ho, Wo, Co]  # recorded divergence: output tiles shared by two images
-    else:
-        assert list(o_out.shape) == list(n_out.shape) == [1, 1, N * Ho * Wo, Co]
+    assert list(o_out.shape) == list(n_out.shape) == [1, 1, N * Ho * Wo, Co]
 
     got = _to_nhwc(o_out, N, Ho, Wo, Co)
     nat = _to_nhwc(n_out, N, Ho, Wo, Co)
     bar = 0.98 if ttnn.bfloat8_b in (in_dtype, weights_dtype, out_dtype) else 0.99
     assert _pcc(got, ref) >= bar, _pcc(got, ref)
     assert _pcc(got, nat) >= bar, _pcc(got, nat)
+    if per_pixel:  # every output pixel (a lost / misplaced row of a shared boundary tile shows here)
+        d = (got.float() - ref.float()).reshape(-1, Co).norm(dim=1)
+        rn = ref.float().reshape(-1, Co).norm(dim=1) + 1e-3 * ref.float().norm() / (N * Ho * Wo) ** 0.5
+        worst = (d / rn).max().item()
+        assert worst < 0.1, f"pixel {(d / rn).argmax().item()} rel err {worst}"
     return ow, ob
 
 
@@ -306,7 +309,48 @@ def test_inputs(device, placement, flat, in_layout):
 )
 @pytest.mark.parametrize("out_layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT], ids=["out_rm", "out_tile"])
 def test_flat_tile_unaligned(device, N, H, W, s, placement, out_layout):
-    _run(device, N=N, H=H, W=W, s=s, placement=placement, flat=True, in_layout=ttnn.TILE_LAYOUT, out_layout=out_layout)
+    _run(
+        device,
+        N=N,
+        H=H,
+        W=W,
+        s=s,
+        placement=placement,
+        flat=True,
+        in_layout=ttnn.TILE_LAYOUT,
+        out_layout=out_layout,
+        per_pixel=True,
+    )
+
+
+# Refinement 8b: flat TILE output whose images start mid-tile (N > 1, H_out*W_out % 32 != 0). Blocks start at
+# matmul row lead = flat start % 32 and the tile at each block / image boundary is written by row range from two
+# blocks (often two cores). 7x7 N 8 (bf8, bf16, fp32 out), 14x14 N 4 with C_out 96 (several n-blocks), 5x5 N 3.
+@pytest.mark.parametrize(
+    "N, H, W, Ci, Co, in_layout, out_dtype",
+    [
+        (8, 7, 7, 64, 64, ttnn.TILE_LAYOUT, ttnn.bfloat8_b),
+        (8, 7, 7, 64, 64, ttnn.ROW_MAJOR_LAYOUT, ttnn.bfloat16),
+        (8, 7, 7, 32, 64, ttnn.TILE_LAYOUT, ttnn.float32),
+        (4, 14, 14, 32, 96, ttnn.TILE_LAYOUT, ttnn.bfloat16),
+        (3, 5, 5, 32, 32, ttnn.ROW_MAJOR_LAYOUT, ttnn.bfloat8_b),
+    ],
+    ids=["7x7_n8_bf8", "7x7_n8_rm_in", "7x7_n8_fp32", "14x14_n4_co96", "5x5_n3_bf8"],
+)
+def test_flat_tile_mid_tile_images(device, N, H, W, Ci, Co, in_layout, out_dtype):
+    _run(
+        device,
+        N=N,
+        H=H,
+        W=W,
+        Ci=Ci,
+        Co=Co,
+        flat=True,
+        in_layout=in_layout,
+        out_layout=ttnn.TILE_LAYOUT,
+        out_dtype=out_dtype,
+        per_pixel=True,
+    )
 
 
 @pytest.mark.parametrize("rod, rwb", [(False, False), (True, False), (False, True), (True, True)])
