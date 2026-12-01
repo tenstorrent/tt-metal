@@ -211,7 +211,8 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
         const bool first_step = (k_step == 0U);
         cb_wait_front(cb_key, k_tiles);
 
-        reconfig_data_format(cb_query, cb_key);
+        // matmul maps: in0(query)->SrcB, in1(key)->SrcA
+        reconfig_data_format(cb_key, cb_query);
         pack_to(cb_attention_weights);
 
         // S = Q @ K^T, one qk_block_h x qk_block_w rectangle of score tiles per DST pass, packed to its
