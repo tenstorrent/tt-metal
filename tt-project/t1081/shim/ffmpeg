@@ -1,0 +1,3 @@
+#!/bin/sh
+# t1081 (as t1066's): one thread a ffmpeg the scoring tools start (fasth3-cpu: at most 4 threads a task)
+exec /usr/bin/ffmpeg -threads 1 "$@"
