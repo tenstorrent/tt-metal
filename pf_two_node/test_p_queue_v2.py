@@ -20,7 +20,7 @@ from pf_two_node import p_prefix as PP
 from pf_two_node import p_queue_order as QO
 from pf_two_node.export import Exporter, RecordReader, TtnnReader, chunk_export_events
 from pf_two_node.sender import PSender, RefReceiver
-from pf_two_node.test_p_export2 import build
+from pf_two_node.test_p_export2 import build, build_kv
 
 REQS = [int(x) for x in os.environ.get("P_REQS", "10000,10000,10000,10000").split(",")]
 MODES = os.environ.get("P_MODES", "compute,serial,pipe").split(",")
@@ -57,6 +57,8 @@ CKPT_GRID_MAX = int(os.environ.get("P_CKPT_GRID_MAX", "0"))  # NEW lever: also c
 CKPT_MAX = int(os.environ.get("P_CKPT_MAX", "64"))
 EVICT_W = float(os.environ.get("P_EVICT_W", "0"))  # cost-aware eviction (0 = LRU): victim = oldest after adding EVICT_W seconds per million cached tokens (keeps expensive-to-rebuild giants; the replay used 100 requests per M tokens = about 300 s per M at 0.3 req/s: P_EVICT_W=300; B=32 proxy 93.9 -> 94.2 %)
 XCONV = os.environ.get("P_XCONV", "0") == "1"  # NEW lever (device-untested): first turns restart from another conversation's shared prefix (host copy of rows [0, p) into the new slot)  # deltas below the exact-tail floor: off | cont (continue with the decoder on, needs T2) | ckpt (ring checkpoint at the last chunk start)
+NSMALL = int(os.environ.get("P_SLOTS_SMALL", "0"))  # (pfrate 12-01) two slot classes: P_SLOTS large slots at P_MAXSEQ + P_SLOTS_SMALL small slots at P_SMALL_SEQ (a second KV allocation; slots sized by length class)
+SMALLSEQ = int(os.environ.get("P_SMALL_SEQ", "262144"))
 NSLOT = int(os.environ.get("P_SLOTS", "4"))  # resident P slots (prefix cache): DRAM per slot at 100k is ~0.15 GiB [E]
 ACK = os.environ.get("P_ACK", "sink")  # sink: the branch's host-sink ack (device sync per layer); nosync: no sink, reads enqueued behind each chunk
 IDS = os.environ["P_IDS"]
@@ -103,6 +105,19 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
     t0 = time.time()
     runtime, kv = build(mesh_device, NSLOT, MAXSEQ, chunk)
     dram(f"after build (P_SLOTS={NSLOT}, max_seq {MAXSEQ}); engram_on={runtime.model.engram_on()}")
+    kv_small = None
+    if NSMALL:  # (pfrate 12-01) the small class: its own engine caches (slabs of SMALLSEQ positions per slot); global slot g >= NSLOT -> (kv_small, g - NSLOT)
+        assert SMALLSEQ % chunk == 0 and SMALLSEQ < MAXSEQ, (SMALLSEQ, chunk, MAXSEQ)
+        assert os.environ.get("P_TRACE", "0") != "1" and os.environ.get("P_TABLE", "0") != "1", "P_SLOTS_SMALL: the chunk tracer / the UMD table know one KV allocation only"
+        kv_small = build_kv(mesh_device, NSMALL, SMALLSEQ, chunk)
+        dram(f"after the small-slot KV (P_SLOTS_SMALL={NSMALL}, P_SMALL_SEQ {SMALLSEQ})")
+
+    def KV(g):
+        """global slot -> (engine caches, the slot inside them)"""
+        return (kv, int(g)) if int(g) < NSLOT else (kv_small, int(g) - NSLOT)
+
+    NALL = NSLOT + NSMALL
+    SLOT_CAPS = [MAXSEQ] * NSLOT + [SMALLSEQ] * NSMALL
     s3cap, s3_resident, s3_tapbuf = None, {}, {}
     S3_LATE = os.environ.get("P_ZC_S3_DEFER", "1") == "late"  # (pfrate 12-01: take() after the window sync instead of right after the last chunk: the device wait is paid once)
     if ZC_ENV and os.environ.get("P_ZC_S3", "0") == "1":  # taps / head inputs / prev_cs at n captured in the last chunk (pf_two_node/zc_s3.py)
@@ -175,7 +190,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
         rx = RefReceiver(ns=NS)
         host, port = "127.0.0.1", rx.port
     rid_counter = [1000]
-    trs = [TtnnReader(kv, s_) for s_ in range(NSLOT)]  # one per slot: the slab views are per (slot, layer)
+    trs = [TtnnReader(*KV(s_)) for s_ in range(NALL)]  # one per slot: the slab views are per (slot, layer); global slot index over both classes
     tr = trs[0]  # finalize/release do not depend on the slot
     cur = {"ex": None, "pending": [], "cap": 0, "slot": 0}
 
@@ -411,34 +426,36 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
         dh, dp = os.environ["P_DPEER"].split(":")
         hello = {"proto": 1, "node": "P", "model": "deepseek_v41_flash", "layers": 40, "first_layer": 0, "chunk": chunk, "max_seq": MAXSEQ, "record": 32,
                  "cfgs": [{"id": c, "name": F.CFG[c][0], "rec_bytes": F.CFG[c][3], "layers": LBC[c]} for c in range(5)], "modes": ["exact"], "fmt": "raw",
-                 "crc": True, "streams_wanted": NS, "checkpoint": "deepseek-v41-flash-1017", "branch": "e9d1913", "slots": NSLOT, "prefix_cache": PREFIX, "small_delta": SMALL, "ckpt_multi": CKPT_MULTI, "xconv": XCONV, "ckpt_grid_max": CKPT_GRID_MAX, "evict_w": EVICT_W, "epoch": os.urandom(4).hex()}
+                 "crc": True, "streams_wanted": NS, "checkpoint": "deepseek-v41-flash-1017", "branch": "e9d1913", "slots": NSLOT, "slots_small": NSMALL, "small_seq": SMALLSEQ, "prefix_cache": PREFIX, "small_delta": SMALL, "ckpt_multi": CKPT_MULTI, "xconv": XCONV, "ckpt_grid_max": CKPT_GRID_MAX, "evict_w": EVICT_W, "epoch": os.urandom(4).hex()}
         _qo_seen, _qo_cache = {}, {}  # P_SDF queue order state (pf_two_node/p_queue_order.py)
         _zend_saved = [None]
         idle_limit = float(os.environ.get("P_SERVE_IDLE", "3600"))
         max_serve = int(os.environ.get("P_SERVE_MAX", "1000"))
         served = 0
-        store = PP.ResidentStore(NSLOT, MAXSEQ, chunk=chunk, enabled=PREFIX, small=SMALL, allow_same=(ACK == "nosync" and SAME), multi=CKPT_MULTI, xconv=XCONV, grid_max=CKPT_GRID_MAX, ckpt_max=CKPT_MAX, evict_w=EVICT_W)  # resident prefixes (pfpc: pf_two_node/p_prefix.py); a P restart = a new epoch = empty store
+        store = PP.ResidentStore(NALL, MAXSEQ, slot_caps=SLOT_CAPS, chunk=chunk, enabled=PREFIX, small=SMALL, allow_same=(ACK == "nosync" and SAME), multi=CKPT_MULTI, xconv=XCONV, grid_max=CKPT_GRID_MAX, ckpt_max=CKPT_MAX, evict_w=EVICT_W)  # resident prefixes (pfpc: pf_two_node/p_prefix.py); a P restart = a new epoch = empty store
         last_served = None
         if WARMUP:
             # first execution of the exact tail (decoder layers 20-39) and of the export slices compiles programs (3.2 s measured): pay it here, not in a request
             tw0 = time.perf_counter()
-            for wn in (12000, 33000):
+            for wslot in [0] + ([NSLOT] if NSMALL else []):  # (P_SLOTS_SMALL: the small class's slabs have their own shapes: warm a small slot too)
+              wkv, wloc = KV(wslot)
+              for wn in (12000, 33000):
                 wend, wcap, wch = plan(wn, 512)
                 wids = prompt(0, wn)
-                cur.update(ex=None, cap=wcap, slot=0)
+                cur.update(ex=None, cap=wcap, slot=wslot)
                 ttnn.synchronize_device(mesh_device)
                 for lo, hi, last in wch:
                     winp = C.payload_tensor(mesh_device, R.server_payload(wids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
-                    runtime.prefill_chunk(winp, kv, slot_id=0, actual_start=lo, actual_end=hi, request_id=900000 + wn, last=last, global_write_start=lo, req_ids=wids)
+                    runtime.prefill_chunk(winp, wkv, slot_id=wloc, actual_start=lo, actual_end=hi, request_id=900000 + wn, last=last, global_write_start=lo, req_ids=wids)
                     ttnn.deallocate(winp)
                 ttnn.synchronize_device(mesh_device)
                 if ACK == "nosync":
                     for lo, hi, last in (wch[0], wch[-1]):
-                        hs_w = [trs[0].start_layer(layer, lo, min(hi, wcap), LBC, chunk, last and layer in VALID) for layer in range(40)]
+                        hs_w = [trs[wslot].start_layer(layer, lo, min(hi, wcap), LBC, chunk, last and layer in VALID) for layer in range(40)]
                         ttnn.synchronize_device(mesh_device)
                         for h_w in hs_w:
-                            trs[0].release(h_w)
-                print(f"PQ WARMUP N={wn} chunks={len(wch)} done at +{time.perf_counter()-tw0:.1f} s", flush=True)
+                            trs[wslot].release(h_w)
+                print(f"PQ WARMUP slot {wslot} N={wn} chunks={len(wch)} done at +{time.perf_counter()-tw0:.1f} s", flush=True)
             cur.update(ex=None, cap=0, slot=0)
         dram("after warm-up")
         t0s = time.perf_counter()
@@ -447,7 +464,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
             sids = np.load(sp_) if sp_.endswith(".npy") else np.asarray(json.load(open(sp_))["token_ids"] if sp_.endswith(".json") else [int(x) for x in open(sp_).read().split()], dtype=np.int64)
             sdec = store.begin(sids, len(sids), 512)
             assert sdec is not None and sdec.kind == "cold", "seed must start cold"
-            sst = runtime.state(kv, sdec.slot)
+            sst = runtime.state(*KV(sdec.slot))
             sck, sck_at, sextra = None, None, {}
             for lo, hi, last in sdec.chunks:
                 if CKPT_GRID_MAX and not last and 0 < lo <= CKPT_GRID_MAX and lo % chunk == 0:
@@ -457,7 +474,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     ttnn.synchronize_device(mesh_device)
                     sck, sck_at = {l_: sst.window[l_].ring_host(lo).float().clone() for l_ in range(20)}, lo
                 inp = C.payload_tensor(mesh_device, R.server_payload(sids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
-                runtime.prefill_chunk(inp, kv, slot_id=sdec.slot, actual_start=lo, actual_end=hi, request_id=0, last=last, global_write_start=lo)
+                runtime.prefill_chunk(inp, KV(sdec.slot)[0], slot_id=KV(sdec.slot)[1], actual_start=lo, actual_end=hi, request_id=0, last=last, global_write_start=lo)
                 ttnn.deallocate(inp)
             ttnn.synchronize_device(mesh_device)
             store.commit(sdec, sids, ckpt=sck, ckpt_pos=sck_at, extra=sextra or None)
@@ -577,12 +594,13 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                                 "resumed_from": v_.get("resumed_from", 0),
                                 "resident_hit": v_.get("resident_hit", False),
                                 "resume_kind": v_.get("resume_kind", "cold"),
+                                "cold_lcp": v_.get("cold_lcp"),  # (pfrate 12-01: a cold request's longest shared prefix with a resident entry + its best checkpoint: the xconv headroom)
                                 "evicted": v_.get("evicted", []),
                                 "ship_from": v_.get("ship_from", 0),
                                 "n_chunks": v_.get("chunks", 0),
                                 "p_commit": P_COMMIT,
                             })
-                            print("PQ ENDSTATS " + json.dumps({k: body_.get(k) for k in ("request_id", "cap", "resumed_from", "ship_from", "n_chunks", "queue_wait_s", "compute_s", "dispatch_s", "prep_s", "export_s", "chunk_disp_ms", "chunk_done_ms", "export_stats", "total_bytes", "s3_s", "s3_prof", "zc_window_s", "halo_m_s")}), flush=True)
+                            print("PQ ENDSTATS " + json.dumps({k: body_.get(k) for k in ("request_id", "cap", "resumed_from", "ship_from", "n_chunks", "queue_wait_s", "compute_s", "dispatch_s", "prep_s", "export_s", "chunk_disp_ms", "chunk_done_ms", "export_stats", "total_bytes", "s3_s", "s3_prof", "zc_window_s", "halo_m_s", "resume_kind", "cold_lcp")}), flush=True)
                             sender.send(F.pack_json(F.T_REQ_END, body_, rid))
                             tl[rid]["t_end_sent"] = time.perf_counter()
 
@@ -702,7 +720,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     _hm_ok = bool(ZCC[0] and ZEND[0] and zc_cfg.get("halo_m") and not meta.get("no_halo_m"))
                     halo_on = _hm_ok and _hm_mode == "1"  # (P_ZC_HALO_M, no-tail only: compute to m = floor512(n), its halo for D's import of [0, m), then ONE cont chunk [m, n))
                     if dec.kind in ("resume", "cold", "ckpt", "cont"):  # (pfrate 11-30: one planner for every computing kind; a last chunk never starts after last_start except as a cont from the resident cap)
-                        chunks, halo_m, bypass_lo = PL.plan_request(n, base, dec.kind, chunk, model.last_start, end=end, halo=halo_on, tailfit=(PLAN == "tailfit" and not meta.get("plan_classic")), max_seq=MAXSEQ)
+                        chunks, halo_m, bypass_lo = PL.plan_request(n, base, dec.kind, chunk, model.last_start, end=end, halo=halo_on, tailfit=(PLAN == "tailfit" and not meta.get("plan_classic")), max_seq=SLOT_CAPS[slot])
                     else:  # (xconv / same: the store's plan, checked the same way)
                         halo_m, bypass_lo = 0, set()
                         for lo_, hi_, last_ in chunks:
@@ -721,7 +739,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                         pt_ = int(zc_cfg.get("page_tokens", 128))
                         ship_from = PL.ship_from(d_hit, cap, pt_, int(os.environ.get("P_ZC_SF_ALIGN", "512")))  # (pfkx 12-01 piece 2a: a delta's KEYCOL starts on a whole bfp8 tile row of D's slab; D's d_hit is 512-aligned in practice: then no change)
                     print(f"PQ SERVE rid={rid} {mode_s}; d_hit={d_hit} ship_from={ship_from}", flush=True)
-                    tl[rid] = dict(n=n, cap=cap, chunks=len(chunks), resumed_from=base, ship_from=ship_from, resident_hit=bool(base), resume_kind=dec.kind, evicted=[k.hex() for k in dec.evicted])
+                    tl[rid] = dict(n=n, cap=cap, chunks=len(chunks), resumed_from=base, ship_from=ship_from, resident_hit=bool(base), resume_kind=dec.kind, evicted=[k.hex() for k in dec.evicted], cold_lcp=list(dec.lcp))
                     first = [None]
 
                     def send(fr, first=first, rid=rid, sender=sender, tl=tl):
@@ -756,7 +774,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     tl[rid]["t_start"] = time.perf_counter()
                     tl[rid]["chunk_disp"] = []
                     tl[rid]["chunk_done"] = []
-                    st_ = runtime.state(kv, slot)
+                    st_ = runtime.state(*KV(slot))
                     _pin_saved = None
                     if pin_m:
                         from pf_two_node import halo_pin as HP
@@ -764,10 +782,23 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                         _pin_saved = HP.arm([st_.window[l_] for l_ in range(40)], pin_m)
                         if _pin_saved is None:
                             raise RuntimeError("P_ZC_HALO_M=pin: a window cache has no pin (WINDOW_KV_KEEP must be snapshot128)")
-                    if dec.kind == "xconv":  # another conversation's shared prefix: device-to-device copy of the donor's served rows [0, base) (byte-exact, pf_two_node/slab_copy.py); the donor stays resident
-                        from pf_two_node.slab_copy import bump_versions, copy_prefix_d2d
+                    if dec.kind in ("xconv", "move"):  # another conversation's shared prefix (xconv, the donor stays resident) or this conversation's own outgrown small slot (move, freed at commit): device-to-device copy of the donor's served rows [0, base) (byte-exact, pf_two_node/slab_copy.py)
+                        from pf_two_node.slab_copy import bump_versions, copy_prefix_kv
 
-                        copy_prefix_d2d(kv, dec.donor_slot, slot, base, chunk)
+                        copy_prefix_kv(*KV(dec.donor_slot), *KV(slot), base, chunk)
+                        if os.environ.get("P_MOVE_VERIFY") == "1":  # (pfrate 12-01 device check of the cross-allocation copy: history rows [0, base) of the KV source layers read back from BOTH slots must be byte-equal)
+                            ttnn.synchronize_device(mesh_device)
+                            b32_ = base // 32 * 32
+                            bad_ = []
+                            for L_ in (2, 8, 14, 20):
+                                h1_ = trs[dec.donor_slot].start_layer(L_, 0, b32_, LBC, chunk, False)
+                                h2_ = trs[slot].start_layer(L_, 0, b32_, LBC, chunk, False)
+                                ttnn.synchronize_device(mesh_device)
+                                p1_, p2_ = trs[dec.donor_slot].finalize(h1_, chunk), trs[slot].finalize(h2_, chunk)
+                                for k__ in set(p1_) | set(p2_):
+                                    if bytes(p1_.get(k__, b"")) != bytes(p2_.get(k__, b"")):
+                                        bad_.append((L_, k__))
+                            print(f"PQ MOVE_VERIFY rid={rid} {dec.kind} slot {dec.donor_slot} -> {slot} base {base}: {'BYTE-EQUAL' if not bad_ else 'DIFFER ' + str(bad_[:6])}", flush=True)
                         bump_versions(st_)
                         ttnn.synchronize_device(mesh_device)
                     if base > ship_from:
@@ -775,7 +806,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     ckpt_new = None
                     ckpt_at = None
                     extra_ck = {}
-                    if dec.kind in ("ckpt", "xconv"):  # restart at the stored ring checkpoint: layers 0-19 window rows [base-128, base) + the slot's ids (Engram tails)
+                    if dec.kind in ("ckpt", "xconv", "move"):  # restart at the stored ring checkpoint: layers 0-19 window rows [base-128, base) + the slot's ids (Engram tails)
                         for l_ in range(20):
                             st_.window[l_].load_ring(dec.load_ckpt[l_], base)
                         st_.load_tokens(torch.tensor(ids[:base], dtype=torch.int64))
@@ -822,7 +853,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                         if s3on and last:  # (the split request [.., m) + [m, n): both chunks may hold positions of the tap window [n - 128, n))
                             s3cap.arm(n, lo, chunk, keep=not (k_ == 0 or not chunks[k_ - 1][2]))
                         if tracer is None or not tracer.handle(inp, kv, slot, lo, hi, last, lo, req_ids=ids):
-                            runtime.prefill_chunk(inp, kv, slot_id=slot, actual_start=lo, actual_end=hi, request_id=rid, last=last, global_write_start=lo, req_ids=ids)
+                            runtime.prefill_chunk(inp, KV(slot)[0], slot_id=KV(slot)[1], actual_start=lo, actual_end=hi, request_id=rid, last=last, global_write_start=lo, req_ids=ids)
                         if s3on and last and final:
                             def _s3_take(rid=rid, n=n, slot=slot, base=base, dec=dec):
                                 _t_s3 = time.perf_counter()

@@ -22,6 +22,27 @@ def copy_prefix_d2d(kv, src_slot, dst_slot, p, chunk=5120):
     return nrows
 
 
+def copy_prefix_kv(src_kv, src_slot, dst_kv, dst_slot, p, chunk=5120):
+    """copy_prefix_d2d across two engine-cache allocations (pfrate 12-01, two slot classes: a small slot's rows [0, p) into a large slot, or the reverse for xconv): same configs,
+    widths and per-chunk row layout; the slabs may differ in length (rows), the copied rows must fit both. -> rows copied"""
+    from models.demos.deepseek_v41_flash_d_p.tt.page_copy import page_copy
+
+    cs, cd = src_kv.contract, dst_kv.contract
+    src, dst = cs.slabs(src_slot), cd.slabs(dst_slot)
+    nrows = 0
+    for c, c2 in zip(cs.configs, cd.configs):
+        assert c["name"] == c2["name"] and c.get("snapshot") == c2.get("snapshot"), (c["name"], c2["name"])
+        if c.get("snapshot"):
+            continue
+        n = -(-int(p) // chunk) * c["stripe"] // c["ratio"]
+        for layer in c["alloc"]:
+            s, d = src[layer][c["name"]], dst[layer][c["name"]]
+            assert s.width == d.width and n <= s.rows and n <= d.rows, (layer, c["name"], n, s.rows, d.rows)
+            page_copy(s.tensor, d.tensor, s.batch * s.rows, d.batch * d.rows, n)
+            nrows += n
+    return nrows
+
+
 def bump_versions(state):
     """the slot state's caches saw a write: invalidate the indexer / attention memos keyed on the cache version"""
     for comp in state.compress.values():

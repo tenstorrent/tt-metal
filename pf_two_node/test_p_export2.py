@@ -39,6 +39,21 @@ def build(mesh_device, nslot, max_seq, chunk):
     return runtime, kv
 
 
+def build_kv(mesh_device, nslot, max_seq, chunk):
+    """(pfrate 12-01, P_SLOTS_SMALL) a second engine-cache allocation for the same runtime: ``nslot`` slots of ``max_seq`` positions (the small slot class). Same adapter / params as build()
+    except num_users and max_seq_len; the runtime's programs are shared (a slot's state binds its own slabs, adapter.state)."""
+    from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
+
+    sp, tp = tuple(mesh_device.shape)
+    adapter = get_adapter(C.adapter_name())
+    hf = adapter.load_hf_config()
+    hf.max_seq_len = max_seq
+    params = PrefillRunParams(mesh_shape=(sp, tp), num_layers=S.num_layers, first_layer_idx=0, is_first_rank=True, is_last_rank=True,
+        max_seq_len=max_seq, chunk_size=chunk, num_users=nslot, capacity_factor=8, num_links=2, gate_mode_name=adapter.default_gate_mode,
+        kv_only_last_layer=True, weight_cache_path=adapter.weight_cache_path((sp, tp)))
+    return adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf, params=params)
+
+
 @mesh_parametrize(timeout_s=6 * 3600)
 def test_p_export2(mesh_device, tmp_path, monkeypatch):
     from models.demos.deepseek_v41_flash_d_p.tt.compressor import fp8_rows_decode
