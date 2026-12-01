@@ -119,6 +119,30 @@ WorkerSeg worker_seg(const RingGeo& g, uint32_t r, uint32_t d) {
     return w;
 }
 
+McWorker mc_worker(const RingGeo& g, uint32_t r, uint32_t d) {
+    McWorker m;
+    const uint32_t n = g.n;
+    if (g.ring) {
+        const uint32_t h = n / 2;
+        m.ra = d == 0 ? h : h - 1;
+        m.rb = d == 0 ? h - 1 : h;
+        m.rr = h;
+        m.farhalf = true;
+        for (uint32_t k = 1; k <= h; ++k) {
+            m.src.push_back(d == 0 ? (r + n - k) % n : (r + k) % n);
+        }
+        return m;
+    }
+    m.ra = m.rb = m.rr = d == 0 ? n - 1 - r : r;
+    const uint32_t ns = d == 0 ? r : n - 1 - r;
+    for (uint32_t k = 1; k <= ns; ++k) {
+        m.src.push_back(d == 0 ? r - k : r + k);
+    }
+    return m;
+}
+
+bool mc_ok(const RingGeo& g) { return gen(g) && debug::get_or("CCL_MC", "1") != "0"; }
+
 std::pair<uint32_t, uint32_t> mm_grid(const RingGeo* g) {
     return g == nullptr ? GRID : std::pair<uint32_t, uint32_t>{g->fx, g->fy - 1};
 }
@@ -426,8 +450,10 @@ struct GenArr {
     std::vector<uint32_t> arr;
     uint32_t seq = 0;
 };
+// mc: the multicast gather (xag_common.h XAG_MC): every source's own packets counted on their own counter (a source's
+// count at the event, not a forwarding sequence); seq = one slice's link packets
 GenArr gate_arrivals_gen(const RingGeo& g, uint32_t r, uint32_t Ktl, uint32_t kbw, uint32_t rows0, uint32_t Mt,
-                         uint32_t L) {
+                         uint32_t L, bool mc = false) {
     const int64_t LL = L;
     auto lc = [&](int64_t b) -> int64_t { return b > 0 ? floordiv(b + LL - 1, LL) : 0; };
     const int64_t nkb = Ktl / kbw;
@@ -441,7 +467,7 @@ GenArr gate_arrivals_gen(const RingGeo& g, uint32_t r, uint32_t Ktl, uint32_t kb
     for (uint32_t d = 0; d < 2; ++d) {
         for (uint32_t nseg : {ws[d].nss, ws[d].nsr}) {
             const int64_t c = nseg == 0 ? 0 : (ws[d].half && nseg > 1 ? (nseg - 1) * na_all + nb_all : nseg * na_all);
-            out.seq = std::max<uint32_t>(out.seq, uint32_t(c));
+            out.seq = std::max<uint32_t>(out.seq, uint32_t(mc ? (nseg ? na_all : 0) : c));
         }
     }
     auto cnt = [&](int64_t na, int64_t nb, uint32_t nseg, bool half) -> int64_t {
@@ -467,7 +493,10 @@ GenArr gate_arrivals_gen(const RingGeo& g, uint32_t r, uint32_t Ktl, uint32_t kb
                 }
                 const bool hl = ws[d].half && b.seg > 0 && b.seg + 1 == ws[d].nsr;
                 int64_t v;
-                if (segk == 0) {
+                if (mc) {  // the source's own count: its sub-blocks through kb (the farthest a half)
+                    const bool far = ws[d].half && b.seg + 1 == ws[d].nsr;
+                    v = segk == 0 ? (kb + 1) * (far ? nb : na) : (far ? nb : lc((kb + 1) * nps));
+                } else if (segk == 0) {
                     v = rseq[d] + (hl ? int64_t(b.seg) * na + nb : int64_t(b.seg + 1) * na);
                 } else {
                     v = hl ? cnt(na, nb, ws[d].nsr, ws[d].half) : int64_t(b.seg) * na + lc((kb + 1) * nps);
@@ -587,11 +616,13 @@ AgPrice price_ag(
     } catch (const std::exception&) {
         t_full = INF;
     }
-    uint32_t npk = gather_stream_packets(Mt, Ktl, 2);
-    if (gn) {  // the longest worker sequence over the group's dies
-        npk = 0;
+    uint32_t npk = gather_stream_packets(Mt, Ktl, 2), npk_f = npk;
+    const bool mc = gn && mc_ok(*ring);
+    if (gn) {  // the longest worker sequence over the group's dies (split: store-and-forward; fused: multicast)
+        npk = npk_f = 0;
         for (uint32_t r = 0; r < ring->n; ++r) {
             npk = std::max(npk, gate_arrivals_gen(*ring, r, Ktl, kbw, Mt, Mt, ring->L).seq);
+            npk_f = std::max(npk_f, gate_arrivals_gen(*ring, r, Ktl, kbw, Mt, Mt, ring->L, mc).seq);
         }
     }
     double tp = T_PKT_US;  // X9: the FusedAG placement's packet time; offline T_PKT_US
@@ -620,11 +651,15 @@ AgPrice price_ag(
     const uint32_t rows0 = (chunks.size() > 1 && chunks[0].nt0 == 0 && chunks[0].mt0 == 0) ? chunks[0].Mt : Mt;
     const uint32_t nkb = Ktl / kbw;
     double stall = 0.0;
+    // GCL multicast: a source's packet also waits for the busiest link of its path, which carries every stream crossing
+    // it (ring: n / 2 - 1 full slices and a half per link; line: up to n - 1), each packet a 4 KB wire time
+    const double spl = !mc ? 0.0 : (ring->ring ? double(ring->n) / 2.0 - 0.5 : double(ring->n - 1));
+    const double tpe = mc ? pmax(tp * sc, spl * T_WIRE_US) : tp * sc;  // us per counted packet at the call's clock
     if (gn) {  // GCL: the slowest die's gates; the K loop runs n slices of nkb gather K blocks
         for (uint32_t r = 0; r < ring->n; ++r) {
-            const auto arr = gate_arrivals_gen(*ring, r, Ktl, kbw, rows0, Mt, ring->L).arr;
+            const auto arr = gate_arrivals_gen(*ring, r, Ktl, kbw, rows0, Mt, ring->L, mc).arr;
             for (size_t j = 0; j < arr.size(); ++j) {
-                const double v = (T0_US + arr[j] * tp) * sc - t0 * double(nkb + j) / double(ring->n * nkb);
+                const double v = T0_US * sc + arr[j] * tpe - t0 * double(nkb + j) / double(ring->n * nkb);
                 stall = pmax(stall, v);
             }
         }
@@ -635,7 +670,7 @@ AgPrice price_ag(
             stall = pmax(stall, v);
         }
     }
-    const double g = (T0_US + npk * tp) * sc;
+    const double g = gn ? T0_US * sc + npk_f * tpe : (T0_US + npk * tp) * sc;
     out.fused = pmax(t0 + stall, g) + (t_red - t0);
     out.amm_full = t_full;
     out.amm_grid = t_red;

@@ -133,18 +133,39 @@ struct Other {
     Sems sems;
 };
 
-// GCL: the general gather's defines of worker (rank r, direction d) (xag_common.h XAG_GEN)
-KernelDescriptor::Defines gen_defines(const RingGeo& g, uint32_t r, uint32_t d) {
+// GCL: the general gather's defines of worker (rank r, direction d) (xag_common.h XAG_GEN); mc: the multicast gather
+// (XAG_MC) with the per-rank arrival counters cnt
+KernelDescriptor::Defines gen_defines(const RingGeo& g, uint32_t r, uint32_t d, bool mc = false,
+                                      const std::vector<uint32_t>& cnt = {}) {
     const auto ws = worker_seg(g, r, d);
     auto lst = [](const std::vector<uint32_t>& v) { return v.empty() ? std::string("0") : join(v); };
+    if (!mc) {
+        return {{"XAG_GEN", "1"},
+                {"XAG_NG", std::to_string(g.n)},
+                {"XAG_NSS", std::to_string(ws.nss)},
+                {"XAG_NSR", std::to_string(ws.nsr)},
+                {"XAG_HALF", ws.half ? "1" : "0"},
+                {"XAG_DST", lst(ws.dst)},
+                {"XAG_SRC", lst(ws.src)},
+                {"XAG_LCDIR", worker_seg(g, r, 0).nss > 0 ? "0" : "1"}};
+    }
+    const auto m = mc_worker(g, r, d);
     return {{"XAG_GEN", "1"},
+            {"XAG_MC", "1"},
             {"XAG_NG", std::to_string(g.n)},
-            {"XAG_NSS", std::to_string(ws.nss)},
-            {"XAG_NSR", std::to_string(ws.nsr)},
-            {"XAG_HALF", ws.half ? "1" : "0"},
-            {"XAG_DST", lst(ws.dst)},
-            {"XAG_SRC", lst(ws.src)},
-            {"XAG_LCDIR", worker_seg(g, r, 0).nss > 0 ? "0" : "1"}};
+            {"XAG_NSS", m.ra > 0 || m.rb > 0 ? "1" : "0"},
+            {"XAG_NSR", std::to_string(m.src.size())},
+            {"XAG_HALF", "0"},
+            {"XAG_DST", "0"},
+            {"XAG_SRC", "0"},
+            {"XAG_LCDIR", mc_worker(g, r, 0).ra > 0 ? "0" : "1"},
+            {"XAG_RANK", std::to_string(r)},
+            {"XAG_RA", std::to_string(m.ra)},
+            {"XAG_RB", std::to_string(m.rb)},
+            {"XAG_RR", std::to_string(m.rr)},
+            {"XAG_SRCR", lst(m.src)},
+            {"XAG_CNT", join(cnt)},
+            {"XAG_FARHALF", m.farhalf ? "1" : "0"}};
 }
 
 // _ccl.die_programs: per die, `other` plus the 2L ring workers with the die's fabric connections
@@ -152,6 +173,7 @@ std::vector<ProgramDescriptor> die_programs(
     const Spec& s, const CclEnv& env, uint32_t xa, uint32_t ga, const std::function<Other(uint32_t)>& other) {
     TT_FATAL(s.L <= env.ring.L, "automatmul CCL: {} links requested, the ring has {}", s.L, env.ring.L);
     const auto [arr, rdy] = env.sems(s.cores);
+    const std::vector<uint32_t> cnt = s.mc ? env.sems_n(s.cores, env.ring.n) : std::vector<uint32_t>{};
     const auto crs = one_each(s.cores);
     const uint32_t slot = 64 + 2 * s.tb;
     CBs wcbs{cb_bf16(s.nslot * slot, crs, uint8_t(s.ring_cb), slot)};
@@ -182,7 +204,7 @@ std::vector<ProgramDescriptor> die_programs(
                 rd.push_back(kd(kdir + "/xag_rd.cpp", s.cores[i], s.ct_args(link, d),
                                 {xa, ga, arr, s.rd_delay, r < s.rd_skew.size() ? s.rd_skew[r] : 0u}, false, s.swap));
                 if (s.gen) {
-                    const auto gd = gen_defines(g, r, d);
+                    const auto gd = gen_defines(g, r, d, s.mc, cnt);
                     rd.back().defines.insert(rd.back().defines.end(), gd.begin(), gd.end());
                 }
                 std::vector<uint32_t> a{xa, ga, arr, s.delay, rdy, opp.first, opp.second};
@@ -199,7 +221,7 @@ std::vector<ProgramDescriptor> die_programs(
                     a.insert(a.end(), extra[i].begin(), extra[i].end());
                     v.push_back(kd(kdir + "/xag_wr.cpp", s.cores[i], s.ct_args(link, d), a, true, s.swap));
                     if (s.gen) {
-                        const auto gd = gen_defines(g, r, d);
+                        const auto gd = gen_defines(g, r, d, s.mc, cnt);
                         v.back().defines.insert(v.back().defines.end(), gd.begin(), gd.end());
                     }
                 }
@@ -219,7 +241,8 @@ std::vector<ProgramDescriptor> die_programs(
         for (uint32_t d = 0; d < 2; ++d) {
             const auto od = nbr(g, r, d);
             for (uint32_t link = 0; link < s.L; ++link) {
-                if (!od) {  // GCL: a line's end (the worker only receives: XAG_NSS 0, no connection)
+                if (!od || (s.mc && mc_worker(g, r, d).ra == 0 && mc_worker(g, r, d).rb == 0)) {
+                    // GCL: a line's end (the worker only receives: XAG_NSS 0, no connection)
                     conn.emplace_back();
                     continue;
                 }
@@ -615,6 +638,7 @@ std::vector<CclLaunch> build_fused_ag(
             Spec spec(S / 32, Ktl, L, 8, 12, 2, plan.cores, vxy, std::nullopt, WORKER_SEM_BASE, kbw, ilv,
                       plan.row_chunks);
             spec.set_group(env.ring);
+            spec.mc = mc_ok(env.ring);  // GCL: FusedAG gathers by multicast on a general group
             spec.swap = plan.noc == 0;  // X9: sender on NoC0 = xag_wr on NCRISC, xag_rd on BRISC
             const Other o{ks, prog.cbs, sems_};
             const RingGeo& g = env.ring;
@@ -635,6 +659,11 @@ std::vector<CclLaunch> build_fused_ag(
                                        {"XAG_NSR0", std::to_string(worker_seg(g, r, 0).nsr)},
                                        {"XAG_NSR1", std::to_string(worker_seg(g, r, 1).nsr)},
                                        {"XAG_SEGK1", std::to_string(segk)}});
+                if (spec.mc) {  // G in absolute slice order: this die's K order as slice ranks
+                    const auto ord = ring_order(g, r);
+                    add_defines(od.ks[0], {{"XAG_MC", "1"},
+                                           {"XAG_ORD", join(std::vector<uint32_t>(ord.begin() + 1, ord.end()))}});
+                }
                 return od;
             });
             const auto ws = worker_slots(ks.size(), spec, 0, std::nullopt);
@@ -645,6 +674,15 @@ std::vector<CclLaunch> build_fused_ag(
             pd.semaphores = sems_;
             pd.cbs = prog.cbs;
             ln.dies.assign(env.ring.n, pd);
+            if (mc_ok(env.ring)) {  // GCL: later chunks read the multicast gather's absolute G too
+                for (uint32_t r = 0; r < env.ring.n; ++r) {
+                    const auto ord = ring_order(env.ring, r);
+                    add_defines(ln.dies[r].kernels[0],
+                                {{"XAG_MC", "1"},
+                                 {"XAG_NG", std::to_string(env.ring.n)},
+                                 {"XAG_ORD", join(std::vector<uint32_t>(ord.begin() + 1, ord.end()))}});
+                }
+            }
         }
         ln.slots = slots;
         ln.weights = {{1, uint32_t(w_extent(w))}};

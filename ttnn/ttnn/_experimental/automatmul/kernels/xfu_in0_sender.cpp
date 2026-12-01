@@ -201,7 +201,21 @@ void kernel_main() {
         const bool own = blk < XKB;
         const uint32_t src_addr = own ? x_addr : in0_addr;
         const uint32_t rstride = own ? XAG_KTL : Kt;
+#ifdef XAG_MC
+        // GCL multicast gather: G holds the slices in absolute order (every die the same addresses); this die's K
+        // order reaches remote K block j as (gather K block kb, its slice XAG_ORD[sl], in-block column)
+        uint32_t col = blk * ibw;
+        if (!own) {
+            constexpr uint32_t R = XAG_KBW / ibw;
+            constexpr uint32_t ORD[] = {XAG_ORD};
+            constexpr uint32_t NB1 = XAG_NG - 1;
+            const uint32_t j = blk - XKB, jb = j / R, sl = jb % NB1, kb = jb / NB1;
+            col = (kb * XAG_NG + ORD[sl]) * XAG_KBW + (j - jb * R) * ibw;
+        }
+        uint32_t prow = (own ? row0 * XAG_KTL : tile0) + col + h0 * rstride;
+#else
         uint32_t prow = (own ? row0 * XAG_KTL : tile0) + blk * ibw + h0 * rstride;
+#endif
 #else
         const uint32_t src_addr = in0_addr;
         constexpr uint32_t rstride = Kt;

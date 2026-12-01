@@ -238,6 +238,33 @@ std::pair<uint32_t, uint32_t> sems_of(MeshDevice* mesh, const std::vector<prim::
             uint32_t(ttnn::global_semaphore::get_global_semaphore_address(it->second.second))};
 }
 
+// GCL: k global semaphores per (mesh, worker cores) beyond the (arrival, ready) pair: the multicast gather's per-rank
+// arrival counters (made once, before any trace)
+using SemNMap = std::map<std::tuple<int, std::vector<prim::Core>, uint32_t>, std::vector<GlobalSemaphore>>;
+SemNMap& g_sems_n = *new SemNMap();
+std::vector<uint32_t> sems_n_of(MeshDevice* mesh, const std::vector<prim::Core>& cores, uint32_t k) {
+    std::lock_guard<std::mutex> lock(g_ccl_mu);
+    const auto key = std::make_tuple(mesh->id(), cores, k);
+    auto it = g_sems_n.find(key);
+    if (it == g_sems_n.end()) {
+        std::vector<CoreRange> rs;
+        for (const auto& c : cores) {
+            rs.emplace_back(CoreCoord{c.first, c.second}, CoreCoord{c.first, c.second});
+        }
+        const CoreRangeSet crs(rs);
+        std::vector<GlobalSemaphore> v;
+        for (uint32_t i = 0; i < k; ++i) {
+            v.push_back(ttnn::global_semaphore::create_global_semaphore(mesh, crs, 0));
+        }
+        it = g_sems_n.emplace(key, std::move(v)).first;
+    }
+    std::vector<uint32_t> out;
+    for (const auto& g : it->second) {
+        out.push_back(uint32_t(ttnn::global_semaphore::get_global_semaphore_address(g)));
+    }
+    return out;
+}
+
 Tensor buf(MeshDevice* mesh, const std::string& key, const std::vector<uint32_t>& shape) {
     std::lock_guard<std::mutex> lock(g_ccl_mu);
     const auto k = std::make_tuple(mesh->id(), key, shape);
@@ -272,6 +299,7 @@ ccl::CclEnv env_of(MeshDevice* mesh, MeshRing& ring, uint32_t gi, const std::str
         return fabric_args(*mesh, ring.nodes[gi][r], ring.nodes[gi][o], li, pd, CoreCoord{core.first, core.second});
     };
     e.sems = [mesh](const std::vector<prim::Core>& cores) { return sems_of(mesh, cores); };
+    e.sems_n = [mesh](const std::vector<prim::Core>& cores, uint32_t k) { return sems_n_of(mesh, cores, k); };
     e.kernel_dir = kernel_dir;
     e.a_accessor_ct = accessor_ct(a);
     e.out_accessor_ct = accessor_ct(out);

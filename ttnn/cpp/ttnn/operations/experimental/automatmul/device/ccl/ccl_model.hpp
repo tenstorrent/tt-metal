@@ -40,6 +40,9 @@ inline constexpr double XRD_RD_ISSUE_US = 0.10, XRD_RD_NOC1_US = 0.11, XRD_RD_NO
 inline constexpr double XRS_SND_US = 0.19, XRS_RD_US = 0.19;
 inline constexpr std::array<double, 2> XRS_RET_US{0.021, 0.026};
 inline constexpr double T_PKT_US = 0.227, T0_US = 4.0, T_LOC_US = 0.08;
+// GCL: one 4 KB fabric packet's wire time on a 400 Gb/s Ethernet port (~52 GB/s measured line rate, X1) [A: the
+// router's own loop at the call's AICLK is not priced]
+inline constexpr double T_WIRE_US = 4160.0 / 52.0e3;
 // X9: FusedAG's workers (gather mode) priced with the gather's own loops
 inline constexpr double XAG_SND_US = 0.161, XAG_RD_US = 0.21;
 inline constexpr std::array<double, 2> XAG_RET_US{0.0, 0.0};
@@ -93,6 +96,17 @@ struct WorkerSeg {
     std::vector<uint32_t> dst, src;
 };
 WorkerSeg worker_seg(const RingGeo& g, uint32_t r, uint32_t d);
+// GCL multicast gather (FusedAG on a general group; debug hook CCL_MC=0: store-and-forward): worker (r, d)'s multicast
+// range for the first / second half of each sub-block's link packets (ring: n / 2 and n / 2 - 1 forward, the other way
+// backward; line: the hops to the end), its ready range, and its sources (ranks by distance upstream; on a ring the
+// farthest sends half)
+struct McWorker {
+    uint32_t ra = 0, rb = 0, rr = 0;
+    std::vector<uint32_t> src;
+    bool farhalf = false;
+};
+McWorker mc_worker(const RingGeo& g, uint32_t r, uint32_t d);
+bool mc_ok(const RingGeo& g);
 // the fused programs' matmul grid: the full grid less its last row (QB2 11 x 9, Galaxy 12 x 9)
 std::pair<uint32_t, uint32_t> mm_grid(const RingGeo* g);
 uint32_t default_kbw(uint32_t Ktl, uint32_t cap = 12);

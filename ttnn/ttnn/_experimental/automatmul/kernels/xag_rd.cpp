@@ -40,7 +40,11 @@ void kernel_main() {
     const uint32_t ring_end = ring + NSLOT * SLOT;
     constexpr uint32_t HSZ = sizeof(PACKET_HEADER_TYPE);
     static_assert(HSZ + 8 <= POFF, "header and local-copy words fit before the payload");
+#ifdef XAG_MC
+    const uint64_t arr_noc = safe_get_noc_addr(my_x[0], my_y[0], MC_CNT[MC_RANK], FAB_NOC);  // this rank's counter
+#else
     const uint64_t arr_noc = safe_get_noc_addr(my_x[0], my_y[0], get_arg_val<uint32_t>(2), FAB_NOC);
+#endif
     uint32_t last_inc = 0;
     auto retire_one = [&]() {
         noc_async_read_barrier_with_trid(rtrid);
@@ -114,11 +118,24 @@ void kernel_main() {
             // words 2 / 3: that balances the two RISCs, each near the per-die link rate)
             volatile PACKET_HEADER_TYPE* h = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(slot + POFF - HSZ);
             volatile tt_l1_ptr uint32_t* lc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot);
+            constexpr uint64_t a0 = 0, a1 = 0;
+#ifdef XAG_MC
+            // one multicast to the dies in range, the same absolute G pages on each; an increment at the range change
+            // too (the dies past the shorter range must not wait for a count carried by a packet that skips them)
+            lc[2] = cur.ga(MC_RANK);
+            lc[3] = c1.ga(MC_RANK);
+            const uint32_t nlow = s_nlow(si);
+            const bool first = i < nlow;
+            h->to_chip_multicast(
+                tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(first ? MC_RA : MC_RB)});
+            const bool brk = MC_RA != MC_RB && i + 1 == nlow;
+#else
             lc[2] = cur.gp(g.dst) + phoff;
             lc[3] = c1.gp(g.dst) + phoff;
-            constexpr uint64_t a0 = 0, a1 = 0;
             h->to_chip_unicast(1);
-            if ((j + 1 - last_inc) >= CH || j + 1 == seg_end) {
+            constexpr bool brk = false;
+#endif
+            if ((j + 1 - last_inc) >= CH || j + 1 == seg_end || brk) {
                 h->to_noc_fused_unicast_scatter_write_atomic_inc(
                     tt::tt_fabric::NocUnicastScatterAtomicIncFusedCommandHeader(
                         {a0, a1}, arr_noc, {static_cast<uint16_t>(TB)}, static_cast<uint16_t>(j + 1 - last_inc), true),
@@ -129,8 +146,13 @@ void kernel_main() {
                     tt::tt_fabric::NocUnicastScatterCommandHeader({a0, a1}, {static_cast<uint16_t>(TB)}), PKT);
             }
             if constexpr (LOCAL_COPY) {  // standalone gather: the forward worker also copies its own tiles to block 0
+#ifdef XAG_MC
+                lc[0] = lcopy ? cur.ga(MC_RANK) : 0xffffffffu;
+                lc[1] = c1.ga(MC_RANK);
+#else
                 lc[0] = lcopy ? cur.gp(0) : 0xffffffffu;
                 lc[1] = c1.gp(0);
+#endif
             }
             slot += SLOT;
             if (slot == ring_end) {

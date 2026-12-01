@@ -176,6 +176,42 @@ constexpr uint32_t ev_thr(uint32_t e) {
     return k * s_na(0) + link_count((kb + 1) * PPB0);
 }
 
+#ifdef XAG_MC
+// GCL multicast gather (XAG_MC, with XAG_GEN; FusedAG on a group other than the 4-die ring): no store-and-forward. A
+// worker sends only its own slice's link packets (NSS = 1), each as one fabric multicast to the next hops of its
+// direction: the routers write it on every die in range (the same G address everywhere: G in absolute slice order,
+// Cur::ga) and increment the same counter there, one global semaphore per source rank (MC_CNT[rank]: the arrivals of
+// different sources never share a count). Ring of n: range n / 2 for the forward worker's first half of each
+// sub-block's packets and n / 2 - 1 for the rest (backward: the other way round), so rank r + n / 2 gets one half from
+// each side; line: range n - 1 - r forward, r backward. The receiver of direction d counts its NSR sources
+// (distance 1..NSR upstream; MC_SRC their ranks), the farthest one a half on a ring (MC_FARHALF). Ready: one multicast
+// increment to the opposite-direction worker of every die in range (MC_RR), which writes into this die.
+constexpr uint32_t MC_RANK = XAG_RANK;
+constexpr uint32_t MC_RA = XAG_RA, MC_RB = XAG_RB, MC_RR = XAG_RR;
+constexpr uint32_t MC_SRC[] = {XAG_SRCR};
+constexpr uint32_t MC_CNT[] = {XAG_CNT};
+constexpr bool MC_FARHALF = XAG_FARHALF != 0;
+static_assert(NSS <= 1, "a multicast worker sends its own slice only");
+// packets of source k (0-based, by distance) per sub-block i on this link, and cumulative through sub-block i
+constexpr uint32_t mc_cnt(uint32_t i, uint32_t k) { return (MC_FARHALF && k + 1 == NSR) ? s_nh(i) : s_na(i); }
+constexpr uint32_t mc_cum(uint32_t i, uint32_t k) { return (i == 0 ? 0 : mc_cum(i - 1, k)) + mc_cnt(i, k); }
+constexpr uint32_t mc_total(uint32_t k) { return NSUB == 0 ? 0 : mc_cum(NSUB - 1, k); }
+// gate event e (the same order as ev_thr): (source, count on its counter that completes it)
+struct McEv {
+    uint32_t k, thr;
+};
+constexpr McEv mc_ev(uint32_t e) {
+    if (SEGK == NKB) {
+        return {e % NSR1, mc_cum(e / NSR1, e % NSR1)};
+    }
+    const uint32_t k = e / NKB, kb = e % NKB;
+    if (MC_FARHALF && k + 1 == NSR) {
+        return {k, mc_cnt(0, k)};
+    }
+    return {k, link_count((kb + 1) * PPB0)};
+}
+#endif
+
 // DRAM-interleaved page address (8 banks), NoC `noc` coordinates
 FORCE_INLINE uint64_t page_noc(uint32_t base, uint32_t page, uint8_t noc) {
     return get_noc_addr_from_bank_id<true>(page & 7u, base + (page >> 3) * TB, noc);
@@ -223,6 +259,8 @@ struct Cur {
         }
     }
     FORCE_INLINE uint32_t xp() const { return rk + XC0 + kbw + c; }
+    // GCL multicast: slice s's page in G's absolute order (row of NG slices, gather K blocks of all slices in turn)
+    FORCE_INLINE uint32_t ga(uint32_t s) const { return r4 + NG * kbw + s * W + c; }
     FORCE_INLINE uint32_t gp(uint32_t b) const {
         if constexpr (RS) {
             return r4 + GC0 + kbw + c;

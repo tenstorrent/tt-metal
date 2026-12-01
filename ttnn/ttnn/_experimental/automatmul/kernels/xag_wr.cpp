@@ -61,12 +61,24 @@ void kernel_main() {
     volatile PACKET_HEADER_TYPE* hdr2 = PacketHeaderPool::allocate_header();
 
     // 1. ready handshake
+#ifdef XAG_MC
+    // every die this worker's multicast writes into has started this call: one multicast increment to their
+    // opposite-direction workers, then wait for the MC_RR of them that write into this die
+    hdr->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(MC_RR)});
+    hdr->to_noc_unicast_atomic_inc(
+        tt::tt_fabric::NocUnicastAtomicIncCommandHeader{safe_get_noc_addr(rdy_x, rdy_y, rdy_addr, FAB_NOC), 1, true});
+    conn.wait_for_empty_write_slot();
+    conn.send_payload_flush_non_blocking_from_address((uint32_t)hdr, sizeof(PACKET_HEADER_TYPE));
+    constexpr uint32_t NRDY = MC_RR;
+#else
     fabric_unicast_noc_unicast_atomic_inc(
         &conn, hdr, tt::tt_fabric::NocUnicastAtomicIncCommandHeader{safe_get_noc_addr(rdy_x, rdy_y, rdy_addr, FAB_NOC), 1, true},
         1);
+    constexpr uint32_t NRDY = 1;
+#endif
     {
         DeviceZoneScopedN("XG_RDY");
-        while (*rdy < 1) {
+        while (*rdy < NRDY) {
         }
     }
     *rdy = 0;
@@ -88,18 +100,41 @@ void kernel_main() {
     // GCL: one gate per worker, raised once per event of its arrival order (xag_common.h ev_thr), thresholds tabled
     struct EvTab {
         uint32_t t[NEV > 0 ? NEV : 1];
-        constexpr EvTab() : t{} {
+        uint32_t k[NEV > 0 ? NEV : 1];
+        constexpr EvTab() : t{}, k{} {
             for (uint32_t e = 0; e < NEV; ++e) {
+#ifdef XAG_MC
+                t[e] = mc_ev(e).thr;
+                k[e] = mc_ev(e).k;
+#else
                 t[e] = ev_thr(e);
+#endif
             }
         }
     };
     static constexpr EvTab EVT{};
     uint32_t ev = 0;
 #endif
+#ifdef XAG_MC
+    // the counters of this worker's sources (by distance)
+    auto src_cnt = [](uint32_t k) {
+        return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(MC_CNT[MC_SRC[k]]);
+    };
+#endif
     auto poll_gates = [&]() {
 #ifdef XAG_GEN
         {
+#ifdef XAG_MC
+            while (ev < NEV && *src_cnt(EVT.k[ev]) >= EVT.t[ev]) {
+                raise(GATE_SEM_A);
+                ++ev;
+            }
+            if (ev == NEV && !gate_a) {
+                DeviceTimestampedData("XG_GATE_A", 0);
+                gate_a = gate_b = true;
+            }
+            return;
+#endif
             const uint32_t a = *arr;
             while (ev < NEV && a >= EVT.t[ev]) {
                 raise(GATE_SEM_A);
@@ -280,15 +315,30 @@ void kernel_main() {
     DeviceTimestampedData("XG_SENT", NSEQ);
     {
         DeviceZoneScopedN("XG_TAIL");
+#ifdef XAG_MC
+        for (uint32_t k = 0; k < NSR; ++k) {
+            while (*src_cnt(k) < mc_total(k)) {
+                if constexpr (GATES) {
+                    poll_gates();
+                }
+            }
+        }
+#else
         while (*arr < EXPECT) {
             if constexpr (GATES) {
                 poll_gates();
             }
         }
+#endif
     }
     if constexpr (GATES) {
         poll_gates();
     }
+#ifdef XAG_MC
+    for (uint32_t k = 0; k < NSR; ++k) {
+        *src_cnt(k) = 0;
+    }
+#endif
     *arr = 0;
 #ifndef XAG_NOSEND
     conn.close();
