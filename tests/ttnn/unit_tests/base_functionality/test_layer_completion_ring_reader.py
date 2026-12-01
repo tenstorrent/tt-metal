@@ -258,6 +258,14 @@ def test_a_failed_chunk_record_may_follow_some_of_its_layers():
     assert d.failed_chunks == 1
 
 
+def test_a_failed_chunk_is_counted_once_while_still_open():
+    ring = FakeRing([msg(0, 0, flags=CHUNK_FAILED)] * 2 + per_layer(range(2)))
+    d = LayerCompletionRingReader(ring, num_layers=NUM_LAYERS)
+    while d.step():
+        pass
+    assert (d.failed_chunks, d.completed_chunks) == (1, 0)
+
+
 def test_unknown_flags_raise():
     d = LayerCompletionRingReader(FakeRing([msg(0, 1, flags=CHUNK_FAILED + 1)]), num_layers=NUM_LAYERS)
     with pytest.raises(ValueError, match="unknown flags 2"):  # allow-pytest.raises: host-only, no device error
