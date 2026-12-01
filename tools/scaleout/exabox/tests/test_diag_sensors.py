@@ -207,20 +207,23 @@ class TestTrayPower(SensorCase):
 
     def test_only_a_sudo_refusal_ends_the_route(self):
         resolve = "sudo: unable to resolve host host1: Name or service not known\n"
-        for stderr, refused in (
-            (resolve + "Unable to send RAW command\n", False),
-            ("sudo: some other warning\nUnable to send RAW command\n", False),
-            (resolve + "sudo: a password is required\n", True),
-            ("sudo: user is not allowed to execute '/usr/bin/ipmitool raw' as root\n", True),
-            ("sudo: user is not in the sudoers file\n", True),
+        refused, no_device = "no root, and sudo -n ipmitool was refused", "no BMC device"
+        for stderr, why in (  # stderr of the failing call, why the route ends ("": it stays)
+            (resolve + "Unable to send RAW command\n", ""),
+            ("sudo: some other warning\nUnable to send RAW command\n", ""),
+            (resolve + "sudo: a password is required\n", refused),
+            ("sudo: setrlimit(RLIMIT_CORE): Operation not permitted\nsudo: a password is required\n", refused),
+            ("Sorry, user user1 is not allowed to execute '/usr/bin/ipmitool raw' as root on host1.\n", refused),
+            ("user1 is not in the sudoers file.  This incident will be reported.\n", refused),
+            (resolve + "Could not open device at /dev/ipmi0\n", no_device),
         ):
             with self.subTest(stderr):
                 self.fake.refuse, self.fake.calls = stderr, []
                 bmc = sensors.Bmc()
                 self.assertIsNone(bmc.raw(0x06, 0x52))
                 bmc.raw(0x06, 0x52)
-                self.assertEqual(bmc.why.startswith("no root, and sudo -n ipmitool was refused"), refused, bmc.why)
-                self.assertEqual(len(self.fake.calls), 1 if refused else 2)
+                self.assertEqual(bmc.why.split(" (")[0], why, bmc.why)
+                self.assertEqual(len(self.fake.calls), 1 if why else 2)
 
     def test_latch_that_survives_the_clear_warns(self):
         before = self.power()
