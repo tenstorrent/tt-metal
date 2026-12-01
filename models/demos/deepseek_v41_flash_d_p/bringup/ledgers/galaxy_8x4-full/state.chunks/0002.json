@@ -1306,7 +1306,7 @@
   },
   "attempt": 1,
   "attempts": 1,
-  "duration_s": 622.3,
+  "duration_s": 319.5,
   "history": [
    {
     "reused": [
@@ -1320,41 +1320,46 @@
     "status": "ABORTED",
     "t": "2026-12-01T01:13:46",
     "why": "ledger error (one-load rule in P1.2b's gate); fixing tasks.yaml"
+   },
+   {
+    "attempt": 1,
+    "from": "RUNNING",
+    "role": "perf",
+    "status": "RESUMED",
+    "t": "2026-12-01T01:14:32"
+   },
+   {
+    "reused": [
+     "P1.2b#test_determinism",
+     "P1.2b#test_cross_branch"
+    ],
+    "s": 319.5,
+    "status": "PASS",
+    "t": "2026-12-01T01:21:43"
    }
   ],
-  "last_run": "2026-12-01T01:13:24",
+  "last_run": "2026-12-01T01:21:39",
   "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/P1.2b.log",
-  "rc": 1,
-  "reason": [
-   "  cmd rc=1 (622s), log: /scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/P1.2b.log",
-   "  reused: same code, not run (F150): P1.2b#test_determinism",
-   "  units passed: P1.2b#test_determinism, P1.2b#test_cross_branch, P1.2b#test_mm160_offon",
-   "  units remaining: P1.2b#test_skip_positions (gate P1.2b --continue runs only these)",
-   "  device opens of P1.2b so far: 2 (0 safe-runner processes, 2 resident-runner restarts); runner model loads 2",
-   "  ok       cross_branch_mismatch_5120 = 0 (need == 0)",
-   "  ok       cross_branch_compared_5120 = 91 (need > 0)",
-   "  MISSING  steady_tok_s_p* (need > 0)",
-   "  ok       determinism_max_abs_diff = 0.0 (need == 0)"
-  ],
+  "rc": 0,
+  "reason": [],
   "role": "perf",
   "stamp": {
    "reused": [
-    "P1.2b#test_determinism"
+    "P1.2b#test_determinism",
+    "P1.2b#test_cross_branch"
    ],
    "units": {
     "P1.2b#test_cross_branch": "3e2f522633c4b748",
     "P1.2b#test_determinism": "1f23249957fa2a74",
-    "P1.2b#test_mm160_offon": "5bf18898a8450738",
     "P1.2b#test_skip_positions": "d89230065a593f53"
    }
   },
-  "started": "2026-12-01T01:02:59",
-  "status": "RUNNING",
+  "started": "2026-12-01T01:16:18",
+  "status": "PASS",
   "units": {
    "P1.2b#test_cross_branch": "PASS",
    "P1.2b#test_determinism": "PASS",
-   "P1.2b#test_mm160_offon": "PASS",
-   "P1.2b#test_skip_positions": "FAIL"
+   "P1.2b#test_skip_positions": "PASS"
   },
   "waiting": null
  },
