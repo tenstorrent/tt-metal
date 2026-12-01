@@ -1231,8 +1231,8 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ArbitraryMask_TwoTileRows) {
 // run_sdpa_test with use_gate=true additionally checks, against the kernel's own ungated output, that
 // gated == ungated * sigmoid(gate) to ~2 bf16 ULP and that the logsumexp intermediates are bit-identical.
 // The rows are NIGHTLY_ because each one compiles its own kernels. In Merge Gate, GateTest_IsElementwiseNotBroadcast
-// covers the multi-block finalize loop and the batch / head / row indexing. Both Merge Gate gate tests are causal,
-// so the gate_args offset after a DRAM mask is only checked nightly.
+// covers the multi-block finalize loop and the batch / head / row indexing, and ChunkKnobs/Smoke_Arbitrary_Gate the
+// gate_args offset after a DRAM mask, with two stacked heads.
 // =============================================================================
 
 class SDPAForwardGateTest : public ::testing::TestWithParam<SDPATestConfig> {
@@ -1638,7 +1638,9 @@ INSTANTIATE_TEST_SUITE_P(
                 .mask_type = ttml::metal::AttentionMaskType::Causal,
                 .test_name = "Smoke_Causal"},
             {{256, 256, 1}, {64, 64, 2}}},
-        // Blocking: the mask tensor shared by two stacked heads.
+        // Blocking: the mask tensor shared by two stacked heads, with the gate: what the default pick runs
+        // for GQA with a mask tensor and a gate (the gate rows stacked like the Q rows, gate_args after the
+        // mask args).
         ChunkKnobCase{
             SDPATestConfig{
                 .batch_size = 1U,
@@ -1648,7 +1650,8 @@ INSTANTIATE_TEST_SUITE_P(
                 .num_query_heads = 2U,
                 .num_key_heads = 1U,
                 .mask_type = ttml::metal::AttentionMaskType::Arbitrary,
-                .test_name = "Smoke_Arbitrary"},
+                .use_gate = true,
+                .test_name = "Smoke_Arbitrary_Gate"},
             {{64, 64, 2}}},
         // Blocking: no mask, vWt < qWt, gate.
         ChunkKnobCase{
@@ -1695,7 +1698,7 @@ INSTANTIATE_TEST_SUITE_P(
                 .test_name = "NIGHTLY_Arbitrary_NonPow2"},
             {{96, 64, 1}, {96, 96, 1}}},
         // The (1, 1, S, S) mask is read once per step and shared by the stacked heads; the blocking case of
-        // this is the {64, 64, 2} row of Smoke_Arbitrary.
+        // this is the {64, 64, 2} row of Smoke_Arbitrary_Gate.
         ChunkKnobCase{
             SDPATestConfig{
                 .batch_size = 1U,
