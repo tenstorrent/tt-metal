@@ -2516,3 +2516,60 @@
   Classic body has the same unfused init.
 - Per-chunk values: none touched (one SFPCONFIG at the end of a kernel; host binding only).
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.1 --spec $BRINGUP_SPEC --check`.
+
+## P1.2 (perf, attempt 1): single requests run model_bringup's computation; packed-only choices decided per chunk
+
+- Expected saving (written before the device runs): none. This is a correctness / separation step, not a speedup.
+  - Packed chunks: unchanged, 0 ms.
+  - Single 8192 chunk, device: about +1 to +3 ms a chunk (slower). It loses GALAXY256 / GMM256 (PB.MM256: about
+    -1.5 ms) and MHC_POST_V2 (about -0.2 ms), and gains back about 0.1 ms a layer from the source head order (no
+    se all_to_all).
+  - Block select: the 8192 single rungs between 163,840 and 262,144 keys run the plain top-k (+2 ms at 786432).
+  - Host: about 0.
+- One predicate: `tt/page_copy.packed_now()`. It is True between `begin_packed` and `end_packed` (`KIND` set by
+  PackedChunk, reset in unbind), for any segment count. Every packed-only choice reads it per call:
+  - MOE_HEAD_ORDER=packed (new default): free on packed chunks, source on single.
+    - `_BLOCKS` is keyed by the order. Each block gets its own prepared head (`_head_ws` by block).
+    - runtime.compile warms the single chunks (source) and the glued kinds (free).
+  - MM_TUNED256=packed (new default): GALAXY256 / GMM256 on packed chunks only.
+    - MM_TUNED160=on (model_bringup MB.9: GALAXY160 / GMM160, copied verbatim) on every chunk, as model_bringup.
+    - Lookup order: GALAXY256 (when tuned256), then GALAXY160, then GALAXY. No GALAXY160 key is a GALAXY256 key.
+    - `_site_config`'s memo key carries packed_now.
+  - MHC_POST_V2_SINGLE=False (new): v2 on packed chunks only. Single chunks run the P.83 fast program, as
+    model_bringup.
+  - INDEXER_BLOCK_SELECT_MIN auto = 262144 (model_bringup MB.8), the same for BMAX_COMPUTE on and off.
+    INDEXER_BLOCK_SELECT_MIN_PACKED is unchanged.
+- Kept on single requests and proven bit-identical inside the model by the cross-branch gate:
+  - RoPE / compressed RoPE rows (GluedRows vs model_bringup's pages_of_pair);
+  - window carry (page copies vs slices);
+  - COMMON_VALUE_SLOTS.
+  - All are data movement or argument passing. Keeping them keeps rule 20: no program a position.
+- wqb_bank_ok (model_bringup 3b9ca2e3f27) is ported: wqb_bank_knobs returns None for a row count that was not swept,
+  and the interleaved call then runs. attention.py has no wqb diff against model_bringup left.
+- Tests copied from model_bringup unchanged: test_cross_branch.py, cross_branch_common.py, test_mm160_offon.py,
+  test_mm160_ladder_hits.py, native/test_native_mb_qb.py. ladder_common is not needed: test_mm160_offon uses
+  test_skip_positions' `_device_split` / `_runtime`, which exist here.
+- Fast tier: its alone side already goes through runtime.prefill_packed (isolation_common), so packed_now is True
+  and it runs free order. The test is not changed.
+- Result (8192): cross_branch 0 of 91 entries differ vs mb_p1_8192 (every layer, final hidden, every served record).
+- Previous behaviour, for the A/B: DS41_MOE_HEAD_ORDER=free, DS41_MM_TUNED256=on, DS41_MHC_POST_V2_SINGLE=1 and
+  DS41_INDEXER_BLOCK_SELECT_MIN=163840.
+- Per-chunk values touched: none new. packed_now is host state from begin_packed / end_packed and only picks between
+  programs built at warm-up.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.2 --spec $BRINGUP_SPEC --check`.
+- Gate, P1.2 attempt 1: a whole-gate `--check` refuses to start (core/batch.one_load_errors).
+  - Cause: determinism and cross_branch load the full model with ENGRAM_TABLE=mmap (the pytest default).
+    test_packed_fast_tier is also a full-class unit but sets ENGRAM_TABLE=resident.
+  - The units passed in `--unit` groups: [determinism, cross_branch], [packed_fast_tier], [skip_positions,
+    packed_walls, no_rebuild].
+- packed_fast_tier in a fresh process: correctness passed, but the wall was 466 s against the 330 s bound.
+  - The timed wall included the model load (231 s) and the cold compile (142 s).
+  - The re-run on the held model passed: wall 102.7 s, compile 4.9 s.
+  - Segments vs alone: outputs, served, acks and bystanders all 0. 0 builds after warm-up.
+  - Both MoE blocks lived in one load: source order from the single warm-up chunks, free from the glued kinds.
+- Ladder vs P1.1 (phase1_compare):
+  - Single 8192: +0.1 to +2.5 ms device. q_a +0.57 and attention +0.7 to 1.0 come from GALAXY256 being off for
+    single requests; the residual sections moved with the head order and v2.
+  - Packed: -0.3 to +1.2 ms, noise; that path has no code change.
+- DS41_MHC_POST_V2_SINGLE=1 was also checked: cross_branch is again 0 of 91 vs mb_p1_8192, so v2 is bit-identical in
+  the model. The default stays False (the brief prefers model_bringup's programs). True is an owner option.

@@ -41,17 +41,31 @@ TABLE = {
         "DEST, grid), tuned's rule for any call not in it. Dtypes, compute kernel configs, memory configs and the op "
         "sequence are the same either way",
     ),
-    "MM_TUNED256": Setting(
+    "MM_TUNED160": Setting(
         "on",
         ("on", "off"),
+        "MB.9 (OWNER 2026-11-23; model_bringup 35d79c6720f, brought over by P1.2: the chunk's size picks the table, not "
+        "the branch), read per call. "
+        "on = the dense matmuls of a 5120 chunk on the 8x4 (160 rows a chip, and the 320 / 640 rows some of them pass) "
+        "take the 8x4 re-sweep's configs (tt/mm_configs.GALAXY160; GMM160 for the grouped wo_a's knobs): each faster, "
+        "deterministic and within the accuracy limits; a winner may change the fp32 summation order over K (DS41-390; "
+        "OWNER rule 3: not a criterion) (results/MB.9_ladder.md on model_bringup); off = the path before (GALAXY / the "
+        "rule; wo_a WO_A_GMM_*). Other chunk sizes make none of these keys: unchanged either way",
+    ),
+    "MM_TUNED256": Setting(
+        "packed",
+        ("packed", "on", "off"),
+        "P1.2 (OWNER 2026-11-30 Phase 1: the single-request path runs model_bringup's computation): packed = the "
+        "GALAXY256 / GMM256 configs on a packed chunk only (tt/page_copy.packed_now, decided per call); a single-request "
+        "8192 chunk takes GALAXY / the rule as model_bringup does (it has no 256-row table; GALAXY256's wq_b and wo_a "
+        "change the K order: not bit-identical). on = every 8192 chunk (the path before P1.2). "
         "PB.MM256 (OWNER 2026-11-23), read per call (CALL-TIME, bringup/hooks.py batch_call_settings / "
         "batch_call_apply). on = the dense matmuls of an 8192 chunk (256 rows a chip on the 8x4, and the 512 / 1024 "
         "rows some of them pass) take the 8x4 re-sweep's configs (tt/mm_configs.GALAXY256; GMM256 for the grouped "
         "wo_a's knobs): each faster, deterministic and within the accuracy limits; wq_b (minimal) and wo_a (block_w "
         "2) change the fp32 summation order (DS41-390; OWNER rule 3: not a criterion) (results/PB.MM256_ladder.md); "
         "off = the path before (GALAXY / the rule; wo_a "
-        "WO_A_GMM_*). A 5120 chunk (160 rows a chip) makes none of these keys: unchanged either way. Default off "
-        "until the owner accepts (brief)",
+        "WO_A_GMM_*). A 5120 chunk (160 rows a chip) makes none of these keys: unchanged either way",
     ),
     "WO_A_CONFIG": Setting(
         "tuned",
@@ -795,6 +809,14 @@ TABLE = {
         "179.7 -> 141.0 us. X', y, the feed bit-identical; stats column 24 (sum x'^2) in another fp32 order (rel "
         "<= 1e-5), so the hc within 2.4e-7. False = the P.36 program",
     ),
+    "MHC_POST_V2_SINGLE": Setting(
+        False,
+        (True, False),
+        "P1.2 (OWNER 2026-11-30 Phase 1: the single-request path runs model_bringup's programs; read per call). With "
+        "MHC_POST_V2=True: False = v2 on a packed chunk only (tt/page_copy.packed_now), a single-request chunk runs the "
+        "P.83 fast program as model_bringup does (it has no v2); True = v2 on every chunk (the path before P1.2; v2 is "
+        "bit-identical to fast per op, tests/test_mhc_post_v2.py)",
+    ),
     "MHC_POST_V2": Setting(
         True,
         (True, False),
@@ -1245,7 +1267,9 @@ TABLE = {
         None,
         "PB.BM / PB.FBM (INDEXER_BLOCK_SELECT=on): the smallest key count (the scores' kv_len: compressed keys, "
         "positions / ratio) at which a single-request indexer call takes the block path; below it the plain top-k. "
-        "auto = each block-max path's measured crossover (tt/indexer.py BSEL_MIN_AUTO): INDEXER_BMAX_COMPUTE=on 163840 "
+        "auto (P1.2, OWNER 2026-11-30 Phase 1: model_bringup's single-request computation) = 262144 either way "
+        "(model_bringup MB.8: the 8x4 5120 chunk's wall crossover; tt/indexer.py BSEL_MIN_AUTO). Before P1.2 auto was "
+        "this branch's own crossover (set the number for that path): INDEXER_BMAX_COMPUTE=on 163840 "
         "(PB.FBM, 8x4 ladder single 8192, block - plain steady device / wall ms: 135168 keys +0.6 / +1.0 (resumed -1.1 "
         "/ -1.5), 200704 keys -2.4 / -0.8, 266240 keys -2.7 / -2.1, 516096 keys -7.0 / -9.9; 73728 keys -0.2 / +1.9); "
         "off 131072 (PB.BM: the writer's block max, crossover ~111k keys). A number: that threshold on both. Call-time",
@@ -1709,9 +1733,14 @@ TABLE = {
         "always common value slots, either side)",
     ),
     "MOE_HEAD_ORDER": Setting(
-        "free",
-        ("free", "source"),
-        "PB.7 attempt 2 (overseer OV-65, DS41-339 / DS41-341; load-time: the MoE block's head plan). MOE_IMPL=block, "
+        "packed",
+        ("packed", "free", "source"),
+        "P1.2 (OWNER 2026-11-30 Phase 1: the single-request path runs model_bringup's computation): packed = free on a "
+        "packed chunk (TtDS41Model.begin_packed .. end_packed, any segment count; tt/page_copy.packed_now), source on a "
+        "single-request chunk (prefill_chunk / begin_chunk), decided per MoE call; each order its own block and prepared "
+        "head (tt/moe_block_v2_adapter._BLOCKS), both built at warm-up (runtime.compile runs single and packed chunks). "
+        "free = every chunk free (the path before P1.2). "
+        "PB.7 attempt 2 (overseer OV-65, DS41-339 / DS41-341; the MoE block's head plan). MOE_IMPL=block, "
         "MOE_BLOCK_SRC=block, OWN_ROWS=on only. free = the fused moe_head's cross-TP sums in an order that does not "
         "depend on which TP chip owns a token row (fork options MoEBlockConfig.shared_scatter_columns and "
         "router_canonical_sum): the shared expert reduced by COLUMNS (y [S/SP, H/TP], each column's partials added in "

@@ -64,6 +64,14 @@ DYN_PARTS = GLUED_PARTS | POS_PARTS
 KIND = ["any"]
 
 
+def packed_now() -> bool:
+    """P1.2 (OWNER 2026-11-30 Phase 1: the single-request path is model_bringup's): whether the chunk running now is a
+    packed chunk (TtDS41Model.begin_packed .. end_packed: tt/packed_device.PackedChunk sets KIND, unbind resets it),
+    whatever its segment count; False on the single-request path (prefill_chunk / begin_chunk). Read per call by the
+    packed-only choices (MOE_HEAD_ORDER, MM_TUNED256, MHC_POST_V2_SINGLE, INDEXER_BLOCK_SELECT_MIN_PACKED)."""
+    return KIND[0] != "any"
+
+
 def on() -> bool:
     """POS_DYNAMIC=on (read per call: a call-time switch)."""
     from .settings import settings

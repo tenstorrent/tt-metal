@@ -203,8 +203,15 @@ class TtMoEBlockV2Layer:
     def _want_cols(self) -> bool:
         """MOE_HEAD_ORDER=free (PB.7, DS41-339 / DS41-341): the head's shared expert reduced by columns and its router's
         logits summed in chip order; the OWN_ROWS path only (it adds se itself: the block's own tail takes the rows
-        scatter)."""
-        return settings.get("MOE_HEAD_ORDER") == "free" and self.own_rows
+        scatter). MOE_HEAD_ORDER=packed (P1.2, shipped): free on a packed chunk only (tt/page_copy.packed_now, decided
+        per call), the source order on the single-request path (model_bringup's computation). Each order is its own
+        block (_BLOCKS keyed by it), both built at warm-up (runtime.compile runs single and packed chunks)."""
+        mode = settings.get("MOE_HEAD_ORDER")
+        if mode == "packed":
+            from .page_copy import packed_now
+
+            mode = "free" if packed_now() else "source"
+        return mode == "free" and self.own_rows
 
     def _build_block(self, cols: bool):
         mb = _mb()
@@ -385,14 +392,20 @@ class TtMoEBlockV2Layer:
         return gidx, w_gu, w_d
 
     def _head_weights(self, blk):
-        if self.head_w is None:
+        # P1.2: one prepared head a block (MOE_HEAD_ORDER=packed holds a source-order and a free-order block of the
+        # chunk, each its own resources, so each its own prepared head weights), prepared at the block's first call
+        ws = self.__dict__.get("_head_ws")
+        if ws is None:
+            ws = self._head_ws = {}
+        hit = ws.get(id(blk))
+        if hit is None or hit[0] is not blk:
             p = f"layers.{self.layer}.ffn."
             w = self.ck.get(p + "gate.weight")
             assert w.dtype == torch.bfloat16, f"router weight stored as {w.dtype}, expected bf16"
             b = self.ck.weight(p + "gate.bias", torch.float32)
             s = {k: self.ck.weight(f"{p}shared_experts.{k}.weight", torch.float32) for k in ("w1", "w3", "w2")}
             host = lambda t: ttnn.from_torch(t.float().contiguous(), dtype=ttnn.float32)  # noqa: E731
-            self.head_w = _mb().prepare_moe_head_weights(
+            prepared = _mb().prepare_moe_head_weights(
                 host(s["w1"]),
                 host(s["w3"]),
                 host(s["w2"]),
@@ -403,9 +416,11 @@ class TtMoEBlockV2Layer:
                 dtypes=blk.dtypes,
                 accumulators=blk.accumulators,
             )
+            hit = ws[id(blk)] = (blk, prepared)
+        self.head_w = hit[1]
         from models.demos.moe_block.tt.moe_block import MoEBlockWeights
 
-        return MoEBlockWeights(head=self.head_w, expert_ids=self.gidx, gate_up=self.w_gu, down=self.w_d)
+        return MoEBlockWeights(head=hit[1], expert_ids=self.gidx, gate_up=self.w_gu, down=self.w_d)
 
     # ------------------------------------------------------------------ the model's interface (TtMoEBlockLayer's)
     def input_buffers(self):
@@ -458,6 +473,7 @@ class TtMoEBlockV2Layer:
         out = copy.copy(self)
         out.chunk = int(chunk)
         out.head_w = None
+        out._head_ws = {}
         out._can_feed = None
         blk = out.block()
         if _packing(self.lay) == _packing(out._plan(blk)):

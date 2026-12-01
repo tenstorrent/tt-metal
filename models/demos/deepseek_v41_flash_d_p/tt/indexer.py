@@ -162,9 +162,12 @@ def use_block_select(ix, kv_len: int, t: int, packed: bool = False) -> bool:
     return int(kv_len) >= bsel_min(packed)
 
 
-# PB.FBM: INDEXER_BLOCK_SELECT_MIN / _MIN_PACKED "auto" = each block-max path's measured crossover in keys (8x4 ladder):
-# (single, packed) with INDEXER_BMAX_COMPUTE on (the compute kernel's maxes) / off (PB.BM: the writer's; packed never)
-BSEL_MIN_AUTO = {"on": (163840, 196608), "off": (131072, 1 << 30)}
+# INDEXER_BLOCK_SELECT_MIN / _MIN_PACKED "auto" (single, packed) by INDEXER_BMAX_COMPUTE on / off. Single: P1.2 (OWNER
+# 2026-11-30 Phase 1: the single-request path runs model_bringup's computation) takes model_bringup's MB.8 values
+# (262144 either way: the 8x4 5120 chunk's measured wall crossover, pooled block - plain +0.35 ms at 199168 keys, -0.16
+# at 264704); this branch's PB.FBM single values were 163840 / 131072 (set INDEXER_BLOCK_SELECT_MIN to one of them for
+# the path before P1.2). Packed: PB.FBM's measured crossover of the glued one-call ring (196608; off: never)
+BSEL_MIN_AUTO = {"on": (262144, 196608), "off": (262144, 1 << 30)}
 
 
 def bsel_min(packed: bool = False) -> int:

@@ -48,6 +48,16 @@ NG = 2 * HC + NC  # 24
 SS_COL = NG
 
 
+def _v2_here() -> bool:
+    """P1.2: MHC_POST_V2 on this chunk: every chunk under MHC_POST_V2_SINGLE=True, else a packed chunk only (the
+    single-request path keeps model_bringup's P.83 fast program)."""
+    if settings.get("MHC_POST_V2_SINGLE"):
+        return True
+    from .page_copy import packed_now
+
+    return packed_now()
+
+
 class TtHcMixes:
     """One mHC coefficient block (attn_hc or ffn_hc of one layer). Call with the per-chip streams
     [1, 1, S/SP, 4 x H/TP] fp32 TILE; returns [1, 1, S/SP, 24] fp32 TILE (pre | post | comb), replicated over
@@ -152,7 +162,7 @@ class TtHcMixes:
             fast=bool(settings.get("MHC_POST_FAST")),  # P.83: the fork's pipelined program
             # PB.8: the fork's v2 on the fast program (feed landing in the ports' L1, multicast W share, SFPU hc
             # transposes); read per call
-            v2=bool(settings.get("MHC_POST_FAST")) and bool(settings.get("MHC_POST_V2")),
+            v2=bool(settings.get("MHC_POST_FAST")) and bool(settings.get("MHC_POST_V2")) and _v2_here(),
         )
 
     def feed_kwargs(self) -> dict:
