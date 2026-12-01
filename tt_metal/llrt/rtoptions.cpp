@@ -481,6 +481,12 @@ RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/ker
     TT_FATAL(
         !(get_profiler_noc_counters_enabled() && get_profiler_trace_only()),
         "TT_METAL_PROFILE_NOC_COUNTERS cannot be combined with TT_METAL_TRACE_PROFILER.");
+    if (get_profiler_noc_counters_enabled() && get_profiler_perf_counter_mode() != 0) {
+        log_warning(
+            tt::LogMetal,
+            "TT_METAL_PROFILE_NOC_COUNTERS writes its markers while the Tensix counter window of "
+            "TT_METAL_PROFILE_PERF_COUNTERS is open, which can move that window's L1 counters.");
+    }
 }
 
 const RunTimeOptions::TraceAllocationOptions& RunTimeOptions::get_trace_allocation_options() {
