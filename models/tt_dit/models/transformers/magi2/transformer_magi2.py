@@ -172,7 +172,8 @@ class CoreMultiHeadMoE(Module):
     all local heads in one call."""
 
     ROUTER_LANES = 16  # router fp32 accumulator lanes (inputs per multiply-add op)
-    CAPACITY_STEP = 128  # capacity rounding: bounds the number of distinct program shapes
+    CAPACITIES = (128, 256, 384, 512, 640, 768, 1024, 1280, 1536, 2048, 2560, 3072, 4096, 5120, 6144, 7680, 9216,
+                  12288, 16384)  # expert capacities (rows): a tier's capacity is the next one above its load  # fmt: skip
     TIER_STARTS = (1, 2, 3, 4, 6, 8, 12, 16, 24)  # ranks where a tier may start (bounds the number of shapes)
     MAX_TIERS = 5
     TIER_COST_ROWS = 4096  # a tier's fixed cost (op launches) in expert rows, for _plan
@@ -308,10 +309,10 @@ class CoreMultiHeadMoE(Module):
 
     @classmethod
     def _capacity(cls, load: int, n: int) -> int:
-        """Load rounded up to CAPACITY_STEP up to 1024 rows, to 256 up to 4096, to 512 above (bounds the number of
-        shapes), at most the n gathered rows (a multiple of 32)."""
-        step = cls.CAPACITY_STEP if load <= 1024 else 256 if load <= 4096 else 512
-        return min(n, max(cls.CAPACITY_STEP, -(-int(load) // step) * step))
+        """Load rounded up to the next of CAPACITIES (at most 25 % padding above 512 rows), at most the n gathered rows
+        (a multiple of 32). Few capacities keep the expert programs' shapes few: routing changes at every denoising
+        step, and each new shape compiles its kernels."""
+        return min(n, next((c for c in cls.CAPACITIES if c >= load), n))
 
     @classmethod
     def _plan(cls, caps: list[int], n: int) -> list[tuple[int, int, int]]:
@@ -457,6 +458,8 @@ class CoreMultiHeadMoE(Module):
         # Every device's expert loads (host sync): the tiers and each device's experts in load order.
         load = ttnn.sum(mask, dim=2, keepdim=True)  # [1, hl, 1, ec] tokens per local expert
         self.last_loads = tensor.to_torch(load, mesh_axes=[None, lay.tp_axis, lay.sp_axis, None])[0]  # [H, sp, ec]
+        if sec:
+            sec.mark("load_read")
         plans, perm, offset, weight_rows = self._rank_tensors(self.last_loads, n)
         self.last_plans = plans
         rows_run = sum((b - a) * c for tiers in plans for a, b, c in tiers)
