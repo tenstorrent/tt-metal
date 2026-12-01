@@ -48,7 +48,7 @@
 #include <exception>
 #include <string>
 #include <string_view>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <vector>
 
 #include "autograd/auto_context.hpp"

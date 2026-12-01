@@ -5,10 +5,10 @@
 #include "sdpa_fw_config.hpp"
 
 #include <algorithm>
-#include <tt-metalium/kernel_types.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 
-#include "metal/ttnn_all_includes.hpp"
 #include "metal/common/sdpa_item_math.hpp"
+#include "metal/ttnn_all_includes.hpp"
 
 namespace ttml::metal::ops::sdpa_fw::device {
 

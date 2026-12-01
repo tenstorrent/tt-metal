@@ -4,8 +4,11 @@
 
 #pragma once
 
+#include <optional>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+
 #include "metal/common/const_utils.hpp"
-#include "metal/ops/sdpa_fw/device/sdpa_fw_program_factory.hpp"
+#include "metal/ops/sdpa_fw/sdpa_fw_program_config.hpp"
 #include "metal/ttnn_all_includes.hpp"
 #include "ring_sdpa_fw_device_operation_types.hpp"
 
@@ -14,22 +17,22 @@ namespace ttml::metal::ops::ring_sdpa_fw {
 // The SDPA forward chunking every ring step runs with, for a per-device shard of seq_len rows.
 SDPAForwardProgramConfig ring_chunking(uint32_t seq_len);
 
-// Forward Program Factory: one SDPA forward program per device, so the SDPA shared variables are reused.
+// Builds one sdpa_fw program per device for this ring step, with the mask that device uses at this step. A device that
+// sits the step out gets an empty descriptor, which the framework skips.
 struct RingSDPAFwProgramFactory {
-    using shared_variables_t = sdpa_fw::device::SDPAForwardProgramFactory::shared_variables_t;
-    using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;
-
-    static cached_mesh_workload_t create_mesh_workload(
+    static tt::tt_metal::ProgramDescriptor create_descriptor(
         const operation_attributes_t& operation_attributes,
-        const ttnn::MeshCoordinateRangeSet& tensor_coords,
         const tensor_args_t& tensor_args,
-        tensor_return_value_t& tensor_return_value);
+        tensor_return_value_t& tensor_return_value,
+        const std::optional<ttnn::MeshCoordinate>& mesh_coordinate);
 
+    // Runs on every cache hit: sdpa_fw's override on the device's program.
     static void override_runtime_arguments(
-        cached_mesh_workload_t& cached_workload,
+        tt::tt_metal::Program& program,
         const operation_attributes_t& operation_attributes,
         const tensor_args_t& tensor_args,
-        tensor_return_value_t& tensor_return_value);
+        tensor_return_value_t& tensor_return_value,
+        const std::optional<ttnn::MeshCoordinate>& mesh_coordinate);
 };
 
 }  // namespace ttml::metal::ops::ring_sdpa_fw

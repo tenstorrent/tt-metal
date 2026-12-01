@@ -8,6 +8,7 @@ TESTS and PYTESTS define the steps a tier can list under ``tests`` in tiers.py.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -33,14 +34,15 @@ DEPLOYMENT_BIN_CANDIDATES = [
 # gtest filter -> test name table. Names match deployment_tests_dram_glx (outlogix).
 # The eth deployment tests are registered as TensixDeploymentEthernet<NN><Name>
 # (e.g. TensixDeploymentEthernet00LinkUp, ...Ethernet01Bandwidth), so the filters
-# need a wildcard for the two-digit index; otherwise gtest matches 0 tests, exits
-# 0, and the test is silently recorded as PASS without running.
+# need a wildcard for the two-digit index; otherwise gtest matches 0 tests.
 # eth_bandwidth keeps a trailing wildcard so it also picks up BandwidthBidir.
+# They need slow dispatch too: fast dispatch to active ethernet cores was
+# removed, and under fast dispatch each eth test skips itself and exits 0.
 # Each entry is the gtest filter plus, optionally, environment set for that run
 # only (recorded in the check as env_overrides and prefixed to its command line).
 TESTS = {
-    "eth_link_up": {"filter": "*TensixDeploymentEthernet*LinkUp"},
-    "eth_bandwidth": {"filter": "*TensixDeploymentEthernet*Bandwidth*"},
+    "eth_link_up": {"filter": "*TensixDeploymentEthernet*LinkUp", "env": {"TT_METAL_SLOW_DISPATCH_MODE": "1"}},
+    "eth_bandwidth": {"filter": "*TensixDeploymentEthernet*Bandwidth*", "env": {"TT_METAL_SLOW_DISPATCH_MODE": "1"}},
     "gddr_fast": {
         "filter": "*DramDeployment_PersistentOptimalWorkersAllDramBanks",
         "env": {"DRAM_TEST_FAST": "1"},
@@ -56,7 +58,9 @@ GTEST_ENV_KEYS = tuple(dict.fromkeys(k for spec in TESTS.values() for k in spec.
 
 # Pytest-based tests, keyed like TESTS but run through the repo venv's pytest
 # (python_env/bin/pytest, falling back to PATH) instead of the gtest binary.
-# Each entry is a pytest node id plus its extra args.
+# Each entry is a pytest node id plus its extra args and, optionally, environment
+# set for that run only ("{logs_dir}" in a value becomes the check's log
+# directory), recorded in the check as env_overrides like a gtest's.
 #
 # didt_matmul_galaxy: dI/dt worst-case matmul across the full galaxy mesh (8x4),
 # 1000 workload iterations with a determinism check every 50 (20 checks) —
@@ -88,6 +92,27 @@ PYTESTS = {
             "1200",
         ],
     },
+    # SDPA K-read mimic: ctrl 3, then all 8 ctrls, 300 s each (~10.3 min). Catches the 64 MB alias
+    # (bit 26) DramDeployment misses. A hit skips the remaining passes. Timeout is a marker on the test.
+    "gddr_act_c3": {
+        "target": "tests/dram/test_dram_act_patterns.py::test_dram_act_c3_screen",
+        "args": ["-s"],
+    },
+    # Superset of gddr_act_c3: all 8 ctrls, then corner ctrls 7, 3, 4, 0 alone, 300 s each (~25.5 min).
+    "gddr_act_all": {
+        "target": "tests/dram/test_dram_act_patterns.py::test_dram_act_all_ctrls_screen",
+        "args": ["-s"],
+    },
+    # gddr_retention: 99.9999% of each DRAM bank is written once, then read
+    # back and compared 2, 4 and 6 s later. gddr_fast/gddr_full read each
+    # chunk straight back, so they never test retention. The JSON report, with
+    # the failing addresses and their flipped bits, goes to the check's log
+    # directory.
+    "gddr_retention": {
+        "target": "tests/dram/test_dram_retention.py::test_gddr_retention",
+        "args": ["-s"],
+        "env": {"RETENTION_OUT_DIR": "{logs_dir}"},
+    },
 }
 
 
@@ -97,6 +122,7 @@ PYTESTS = {
 GTEST_RUN_RE = re.compile(r"\[\s*RUN\s*\]\s+(\S+\.\S+)")
 GTEST_OK_RE = re.compile(r"\[\s*OK\s*\]\s+(\S+\.\S+)")
 GTEST_FAIL_RE = re.compile(r"\[\s*FAILED\s*\]\s+(\S+\.\S+)")
+GTEST_SKIP_RE = re.compile(r"\[\s*SKIPPED\s*\]\s+(\S+\.\S+)")
 
 
 # pytest progress markers. Counts come from the end-of-run summary line
@@ -152,11 +178,15 @@ def run_pytest_test(
     # as an argv list (no shell).
     target = spec["target"]
     cmd = [pytest_bin, target, *spec["args"]]
-    test_env = env.copy()
+    env_overrides = {key: value.format(logs_dir=logs_dir) for key, value in spec.get("env", {}).items()}
+    test_env = {**env, **env_overrides}
     test_env.setdefault("PYTHONPATH", str(tt_metal))
     log_path = logs_dir / f"{name}.log"
+    # Only the output dir survives the container.
+    result_path = logs_dir / f"{name}.json"
+    test_env["DIAG_RESULT_JSON"] = str(result_path)
     # shlex.join keeps args with spaces (-k "galaxy and bf16_HiFi2") copy-pasteable
-    cmdline = shlex.join(cmd)
+    cmdline = shlex.join([f"{key}={value}" for key, value in env_overrides.items()] + cmd)
     log(f"--- test '{name}' (pytest) ---")
     log(f"  cmd:  {cmdline}")
     log(f"  log:  {log_path}")
@@ -174,6 +204,7 @@ def run_pytest_test(
                     "command": cmdline,
                     "rc": 0,
                     "duration_s": 0.0,
+                    "env_overrides": env_overrides,
                     "log_file": str(log_path),
                     "testcases": {"passed": 0, "failed": 0, "failures": []},
                 },
@@ -183,6 +214,7 @@ def run_pytest_test(
 
     emit_running(name)
 
+    result_path.unlink(missing_ok=True)
     t0 = time.time()
     passed = 0
     failed = 0
@@ -219,26 +251,37 @@ def run_pytest_test(
         suffix += f"  passed={passed} failed={failed}"
     emit_result(name, status, suffix=suffix)
     details = f"target={target} rc={rc} dur={dt:.1f}s " f"passed={passed} failed={failed} log={log_path}"
-    phase.add(
-        Check(
-            name=name,
-            status=status,
-            details=details,
-            data={
-                "target": target,
-                "command": cmdline,
-                "rc": rc,
-                "duration_s": dt,
-                "log_file": str(log_path),
-                "testcases": {"passed": passed, "failed": failed, "failures": failures},
-            },
-            ip="other",
-        )
-    )
+    data = {
+        "target": target,
+        "command": cmdline,
+        "rc": rc,
+        "duration_s": dt,
+        "env_overrides": env_overrides,
+        "log_file": str(log_path),
+        "testcases": {"passed": passed, "failed": failed, "failures": failures},
+    }
+    summary = read_result_summary(result_path)
+    if summary is not None:
+        data["result_file"] = str(result_path)
+        data["summary"] = summary
+        if summary.get("details"):
+            details += f" {summary['details']}"
+    phase.add(Check(name=name, status=status, details=details, data=data, ip="other"))
 
 
-def run_tests(tt_metal: Path, names: Sequence[str], phase: Phase, dry_run: bool, logs_dir: Path) -> None:
-    """Run the named TESTS / PYTESTS entries, in order."""
+def read_result_summary(path: Path) -> dict | None:
+    """``summary`` from a test's result JSON, or None. Never affects pass/fail."""
+    try:
+        summary = json.loads(path.read_text()).get("summary")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return summary if isinstance(summary, dict) else None
+
+
+def run_tests(
+    tt_metal: Path, names: Sequence[str], phase: Phase, dry_run: bool, logs_dir: Path, name_suffix: str = ""
+) -> None:
+    """Run the named TESTS / PYTESTS entries, in order. ``name_suffix`` keeps a rerun's checks and logs apart."""
     binary = next(
         (tt_metal / c for c in DEPLOYMENT_BIN_CANDIDATES if (tt_metal / c).is_file()),
         None,
@@ -264,13 +307,14 @@ def run_tests(tt_metal: Path, names: Sequence[str], phase: Phase, dry_run: bool,
 
     logs_dir.mkdir(parents=True, exist_ok=True)
 
-    for name in names:
-        if name in PYTESTS:
-            run_pytest_test(name, PYTESTS[name], tt_metal, env, phase, dry_run, logs_dir)
+    for test in names:
+        name = f"{test}{name_suffix}"
+        if test in PYTESTS:
+            run_pytest_test(name, PYTESTS[test], tt_metal, env, phase, dry_run, logs_dir)
             continue
         if binary is None:
             continue
-        spec = TESTS[name]
+        spec = TESTS[test]
         filt = spec["filter"]
         test_env = {**env, **spec.get("env", {})}
         env_overrides = {k: test_env[k] for k in GTEST_ENV_KEYS if k in test_env}
@@ -297,7 +341,7 @@ def run_tests(tt_metal: Path, names: Sequence[str], phase: Phase, dry_run: bool,
                         "duration_s": 0.0,
                         "env_overrides": env_overrides,
                         "log_file": str(log_path),
-                        "testcases": {"passed": 0, "failed": 0, "failures": []},
+                        "testcases": {"passed": 0, "failed": 0, "skipped": 0, "failures": []},
                     },
                 )
             )
@@ -308,6 +352,7 @@ def run_tests(tt_metal: Path, names: Sequence[str], phase: Phase, dry_run: bool,
         t0 = time.time()
         passed = 0
         failed = 0
+        skipped = 0
         failures: list[str] = []
         in_flight: set[str] = set()  # testcases that have started but not yet ended
         with log_path.open("w") as logf:
@@ -337,15 +382,23 @@ def run_tests(tt_metal: Path, names: Sequence[str], phase: Phase, dry_run: bool,
                         in_flight.discard(m.group(1))
                         failed += 1
                         failures.append(m.group(1))
+                elif m := GTEST_SKIP_RE.search(line):
+                    if m.group(1) in in_flight:
+                        in_flight.discard(m.group(1))
+                        skipped += 1
             rc = proc.wait()
         dt = time.time() - t0
 
-        status = PASS if rc == 0 and failed == 0 else FAIL
+        # Require passed > 0, as for pytest: a filter that matches nothing and a
+        # run whose tests all skip both exit 0 without having tested anything.
+        status = PASS if rc == 0 and failed == 0 and passed > 0 else FAIL
         suffix = f"({dt:.1f}s)"
-        if failed:
-            suffix += f"  passed={passed} failed={failed}"
+        if status == FAIL:
+            suffix += f"  passed={passed} failed={failed} skipped={skipped}"
         emit_result(name, status, suffix=suffix)
-        details = f"filter={filt} rc={rc} dur={dt:.1f}s " f"passed={passed} failed={failed} log={log_path}"
+        details = (
+            f"filter={filt} rc={rc} dur={dt:.1f}s passed={passed} failed={failed} skipped={skipped} log={log_path}"
+        )
         phase.add(
             Check(
                 name=name,
@@ -358,7 +411,7 @@ def run_tests(tt_metal: Path, names: Sequence[str], phase: Phase, dry_run: bool,
                     "duration_s": dt,
                     "env_overrides": env_overrides,
                     "log_file": str(log_path),
-                    "testcases": {"passed": passed, "failed": failed, "failures": failures},
+                    "testcases": {"passed": passed, "failed": failed, "skipped": skipped, "failures": failures},
                 },
                 ip="other",
             )
