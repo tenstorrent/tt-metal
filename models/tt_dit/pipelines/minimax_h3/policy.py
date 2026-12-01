@@ -209,6 +209,33 @@ SOL_DEFAULT_ON_T2VA = {
 }
 
 
+#: `MINIMAX_H3_FIRST_LATENT_HOLD=1` makes a request with a start image anchor latent 1 (frames 1-4) on it too: the
+#: same encoded image again, under its own noise draw, at latent 1's rotary time (anchor `first_hold`). With frame 0
+#: alone conditioned, a 4-step turbo clip held the start image for a few frames and then jumped (task #8076). Read
+#: per request; any other value, or unset, keeps the single frame-0 anchor. A request whose anchors would overflow
+#: `condition_video_rows` (a first and a last image at 1344x768) keeps its anchors without the hold.
+FIRST_LATENT_HOLD_ENV = "MINIMAX_H3_FIRST_LATENT_HOLD"
+
+
+def image_keyframe_anchors(
+    has_first: bool, has_last: bool, env: Mapping[str, str], block_rows: int = 0, cap_rows: int | None = None
+) -> tuple[str, ...]:
+    """The conditioning anchors of an image job, in packed order: `first` and/or `last`, plus `first_hold` after
+    `first` when `MINIMAX_H3_FIRST_LATENT_HOLD=1` and the blocks (`block_rows` each) fit in `cap_rows`."""
+    anchors = tuple(a for a, given in (("first", has_first), ("last", has_last)) if given)
+    if has_first and env.get(FIRST_LATENT_HOLD_ENV) == "1":
+        held = ("first", "first_hold") + anchors[1:]
+        if cap_rows is None or len(held) * block_rows <= cap_rows:
+            return held
+    return anchors
+
+
+def policy_anchors(keyframe_anchors: Sequence[str]) -> tuple[str, ...]:
+    """`keyframe_anchors` as the job-kind tables read them: a `first_hold` block conditions the same start image as
+    `first`, so a held start-frame job is the `image` kind it was without the hold."""
+    return tuple(a for a in keyframe_anchors if a != "first_hold")
+
+
 def sol_ref_job_kind(reference_kinds: Sequence[str] | None, keyframe_anchors: Sequence[str]) -> str:
     """The job kind `SOL_DEFAULT_ON_REF` is keyed by. `reference_kinds` is each reference's kind for a reference job,
     None for the others; `keyframe_anchors` is `first` or `last` per keyframe of an image job. The reference entries
@@ -219,7 +246,7 @@ def sol_ref_job_kind(reference_kinds: Sequence[str] | None, keyframe_anchors: Se
         return "reference" if all(kind == "image" for kind in reference_kinds) else "media-reference"
     if not keyframe_anchors:
         return "text"
-    return "image" if tuple(keyframe_anchors) == ("first",) else "last-frame"
+    return "image" if policy_anchors(keyframe_anchors) == ("first",) else "last-frame"
 
 
 #: `H3_SOL_DENSE_JOB=1` runs every denoise step of this request dense under the Sol-Attn schedule in force, on the
@@ -300,7 +327,7 @@ def step_cache_default(
     """MINIMAX_H3_STEP_CACHE for a clip that sets none, of the transformer file whose header digest is `weights`
     (None: the base model), text-only or with a start frame (`keyframe_anchors` is `first` or `last` per keyframe);
     "" is off."""
-    anchors = tuple(keyframe_anchors)
+    anchors = policy_anchors(keyframe_anchors)
     if num_inference_steps != MINIMAX_H3_NUM_INFERENCE_STEPS or anchors not in ((), ("first",)):
         return ""
     table = MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS if anchors else MINIMAX_H3_STEP_CACHE_DEFAULTS

@@ -323,3 +323,16 @@ def test_matches_diffusers_reference(case):
     assert torch.equal(ours.video_indices, theirs.video_indices)
     assert torch.equal(ours.audio_indices, theirs.audio_indices)
     assert ours.num_condition_video_rows == theirs.num_condition_video_rows
+
+
+def test_first_hold_anchor_sits_at_latent_one():
+    """`first_hold` repeats the start image's block at latent frame 1's rotary time (task #8076)."""
+    _, latent_height, latent_width, num_frames, _ = CANONICAL
+    layout = _layout(latent_height, latent_width, num_frames, ("first", "first_hold"))
+    rows = layout.num_condition_video_rows // 2
+    start = _text_tags().shape[0]
+    video_start = layout.sequence_length - p.video_latent_num_frames(num_frames) * rows
+    first = layout.position_ids[start : start + rows]
+    hold = layout.position_ids[start + rows : start + 2 * rows]
+    assert torch.equal(first, layout.position_ids[video_start : video_start + rows])
+    assert torch.equal(hold, layout.position_ids[video_start + rows : video_start + 2 * rows])
