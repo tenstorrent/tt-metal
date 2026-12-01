@@ -362,6 +362,69 @@ inline void with_direction(const bool ascending, Body body)
     }
 }
 
+/**
+ * @brief This thread's copy of LaneConfig.EXCHANGE_SRCB_SRCC in every lane, the swap direction state.
+ *
+ * While the bit is set, every SFPSWAP min/max compare is inverted, macro-scheduled ones included (SFPSWAP.md), so a
+ * sorting network issued in its ascending form sorts descending. The sorts of @ref direction_as_swap_state run only the
+ * ascending form of each network and set the direction here. Every topk_xl call leaves the bit clear.
+ */
+inline bool swap_inverted = false;
+
+/** @brief Flip LaneConfig.EXCHANGE_SRCB_SRCC in every lane, composing with a @ref LaneFlip, and @ref swap_inverted. */
+inline void flip_swap_direction()
+{
+    TTI_SFPCONFIG(0x0100, 0xF, 0x7); // IMM16_IS_VALUE | BITWISE_XOR
+    TTI_SFPNOP;
+    swap_inverted = !swap_inverted;
+}
+
+/** @brief Make the SFPSWAPs that follow compare for `ascending`; only a change of direction issues instructions. */
+inline void set_swap_ascending(const bool ascending)
+{
+    if (swap_inverted == ascending)
+    {
+        flip_swap_direction();
+    }
+}
+
+/**
+ * @brief Whether the fused sorts of K take their direction as swap state rather than in SFPSWAP operand order.
+ *
+ * K = 2048: a runtime direction in the instructions compiles every network twice, which the K = 2048 images have no
+ * room for. Swap state needs unique sort keys, which fused words are: a tie would be exchanged by an inverted compare.
+ */
+template <std::uint32_t K>
+constexpr bool direction_as_swap_state = K == 2048;
+
+/**
+ * @brief The `dir` to pass a sorting network. AS_STATE: sets `dir` as swap state and returns true, the ascending form;
+ * otherwise returns `dir`. Never call it inside a replay recording.
+ */
+template <bool AS_STATE>
+inline __attribute__((always_inline)) bool network_direction(const bool dir)
+{
+    if constexpr (AS_STATE)
+    {
+        set_swap_ascending(dir);
+        return true;
+    }
+    else
+    {
+        return dir;
+    }
+}
+
+/** @brief Clear the swap state that @ref network_direction<AS_STATE> may have set. */
+template <bool AS_STATE>
+inline __attribute__((always_inline)) void clear_swap_direction()
+{
+    if constexpr (AS_STATE)
+    {
+        set_swap_ascending(true);
+    }
+}
+
 // Strides 1 and 2 run after SFPTRANSP, so neighbouring positions sit in neighbouring LREGs.
 constexpr bool is_after_transpose(Stride stride)
 {
@@ -1618,15 +1681,13 @@ inline void len32_stores()
 constexpr int len32_loads_len  = 11;
 constexpr int len32_stores_len = 8;
 
-// `iterations` × (len32_loads · W32 sort from stride 8 · len32_stores) with one `dir`, from the replay buffer. Out of
-// line: the K = 2048 math image has little room.
-inline NOINLINE void len32_groups(const int iterations, const bool dir)
+// `iterations` × (len32_loads · W32 sort from stride 8 · len32_stores) from the replay buffer, in the ascending form: the
+// K = 2048 sorts that run it set the direction as swap state (`detail::network_direction`). Out of line: the K = 2048
+// math image has little room.
+inline NOINLINE void len32_groups(const int iterations)
 {
     detail::window_sort_replay_loop<detail::WindowSize::THIRTY_TWO, detail::Stride::EIGHT, detail::Stride::ONE, len32_loads_len, len32_stores_len>(
-        iterations,
-        dir,
-        [dir] { detail::with_direction(dir, [](auto direction) { len32_loads<decltype(direction)::value>(); }); },
-        [dir] { detail::with_direction(dir, [](auto direction) { len32_stores<decltype(direction)::value>(); }); });
+        iterations, true, [] { len32_loads<true>(); }, [] { len32_stores<true>(); });
 }
 
 } // namespace topk_xl_fused_macro
@@ -2111,7 +2172,7 @@ inline void canonical_big_block_with_replay_body(bool dir)
         // At K = 1024 each recording serves two groups only, too few for the macro loads to pay off.
         if constexpr (row_scale_factor >= 4)
         {
-            topk_xl_fused_macro::len32_groups(row_scale_factor, dir);
+            topk_xl_fused_macro::len32_groups(row_scale_factor);
         }
         else
 #endif
@@ -2138,18 +2199,21 @@ inline void canonical_big_block_with_replay_body(bool dir)
     }
 }
 
-// Out of line: its call sites are many, and the K = 2048 math image has little room.
-inline NOINLINE void canonical_big_block_2048(bool dir)
+// Out of line: its call sites are many, and the K = 2048 math image has little room. The ascending form: the K = 2048
+// sorts set the direction as swap state.
+inline NOINLINE void canonical_big_block_2048()
 {
-    canonical_big_block_with_replay_body<4>(dir);
+    canonical_big_block_with_replay_body<4>(true);
 }
 
+// K = 2048 (row_scale_factor 4) has the ascending form only: set `dir` as swap state with `detail::network_direction`
+// and pass what it returns.
 template <int row_scale_factor>
-inline void canonical_big_block_with_replay(bool dir)
+inline void canonical_big_block_with_replay([[maybe_unused]] bool dir)
 {
     if constexpr (row_scale_factor >= 4)
     {
-        canonical_big_block_2048(dir);
+        canonical_big_block_2048();
     }
     else
     {
@@ -2158,22 +2222,26 @@ inline void canonical_big_block_with_replay(bool dir)
 }
 
 /**
- * @brief Flip the swap direction of the lanes FLIP selects, until @ref clear_lane_flip.
+ * @brief Flip the swap direction of the lanes FLIP selects, until @ref clear_lane_flip<FLIP>.
+ *
+ * Toggles LaneConfig.EXCHANGE_SRCB_SRCC in those lanes, so it composes with the swap state (`detail::set_swap_ascending`).
  *
  * @tparam FLIP: Lanes to flip, values = <EVERY_LANE/EVERY_2_LANES/EVERY_4_LANES>
+ * @note Clobbers LREG0.
  */
 template <detail::LaneFlip FLIP>
 inline void set_lane_flip()
 {
     static_assert(FLIP != detail::LaneFlip::NONE, "nothing to flip");
     TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_USHORT, 0x0100);
-    TTI_SFPCONFIG(static_cast<std::uint32_t>(FLIP), 0xF, 8);
+    TTI_SFPCONFIG(static_cast<std::uint32_t>(FLIP), 0xF, 14); // IMM16_IS_LANE_MASK | BITWISE_XOR
 }
 
-/** @brief Restore the default SFPU config after @ref set_lane_flip. */
+/** @brief Undo @ref set_lane_flip<FLIP>. Clobbers LREG0. */
+template <detail::LaneFlip FLIP>
 inline void clear_lane_flip()
 {
-    TTI_SFPCONFIG(0x0000, 0xF, 1);
+    set_lane_flip<FLIP>();
 }
 
 /**
@@ -2230,7 +2298,8 @@ namespace detail
  * @param ascending: Direction of the first run
  * @return The direction the build phases after the head continue with
  * @note With TOPK_XL_FUSED_MACRO the step groups always run as macros: program the fused step-group macros first for
- *       K >= 1024, and for USE_LOADMACRO.
+ *       K >= 1024, and for USE_LOADMACRO. Without EARLY_EXIT, K = 2048 runs at its direction as swap state (see
+ *       @ref direction_as_swap_state), which it leaves clear.
  */
 template <std::uint32_t K, UseLoadMacro USE_LOADMACRO, EarlyExit EARLY_EXIT>
 inline bool local_sort_head(const std::uint32_t tile_offset, const bool ascending)
@@ -2242,19 +2311,22 @@ inline bool local_sort_head(const std::uint32_t tile_offset, const bool ascendin
     // Blaze, and an early exit, keep `dir` across the stride-32 and stride-16 rounds when there is only one of each
     // (K = 1024).
     constexpr bool flip_per_round = (!topk_xl_blaze_compat && !early_exit) || (row_scale_factor >> 1) > 1;
-    bool dir                      = ascending;
+    // With swap state a descending block runs the ascending form of its whole network mirrored, the W4 and W8 order
+    // included: the fused words are unique, so the result is the same sort.
+    constexpr bool as_state = direction_as_swap_state<K> && !early_exit;
+    bool dir                = ascending;
 
     for (int col = 0; col < 2; col++)
     {
         // The first block records the replay bodies, the others replay them (see `sort_32_rows`).
-        sort_32_rows<ReplayMode::RECORD>(ascending, dir);
+        sort_32_rows<ReplayMode::RECORD>(as_state || ascending, network_direction<as_state>(dir));
         if constexpr (row_scale_factor > 1)
         {
             dir = !dir;
         }
         for (int i = 1; i < row_scale_factor; i++)
         {
-            sort_32_rows<ReplayMode::REPLAY>(ascending, dir);
+            sort_32_rows<ReplayMode::REPLAY>(as_state || ascending, network_direction<as_state>(dir));
             dir = !dir;
         }
         TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
@@ -2265,15 +2337,16 @@ inline bool local_sort_head(const std::uint32_t tile_offset, const bool ascendin
             // ADDR_MOD_1 (+48).
             for (int i = 0; i < (row_scale_factor >> 1); i++)
             {
+                const bool pair_dir = network_direction<as_state>(dir);
 #if TOPK_XL_FUSED_MACRO
                 // Pipelined within the pair, which share `dir`; a prefetch's `near` offset depends on the direction,
                 // so each pair re-prologues (see `step_group_pipelined`).
-                topk_xl_fused_macro::prologue_loads_rt<32>(dir);
-                topk_xl_fused_macro::step_group_pipelined_rt<32, 16>(dir);
-                topk_xl_fused_macro::step_group_pipelined_rt<32, 48>(dir);
+                topk_xl_fused_macro::prologue_loads_rt<32>(pair_dir);
+                topk_xl_fused_macro::step_group_pipelined_rt<32, 16>(pair_dir);
+                topk_xl_fused_macro::step_group_pipelined_rt<32, 48>(pair_dir);
 #else
-                fused_step_group<32, 16>(dir);
-                fused_step_group<32, 48>(dir);
+                fused_step_group<32, 16>(pair_dir);
+                fused_step_group<32, 48>(pair_dir);
 #endif
                 if constexpr (flip_per_round)
                 {
@@ -2288,13 +2361,15 @@ inline bool local_sort_head(const std::uint32_t tile_offset, const bool ascendin
 #if TOPK_XL_FUSED_MACRO
                 if constexpr (row_scale_factor >= 4 && !early_exit)
                 {
-                    topk_xl_fused_macro::len32_groups(2 /*iterations*/, dir);
+                    static_assert(as_state, "len32_groups has the ascending form only");
+                    set_swap_ascending(dir);
+                    topk_xl_fused_macro::len32_groups(2 /*iterations*/);
                 }
                 else
 #endif
                 {
                     window_sort_rows<WindowSize::THIRTY_TWO, Stride::SIXTEEN, Stride::ONE, GroupOffset::ONE_FACE, DstAdvance::TWO_FACES, Fused::Yes>(
-                        2 /*iterations*/, dir);
+                        2 /*iterations*/, network_direction<as_state>(dir));
                 }
                 if constexpr (flip_per_round)
                 {
@@ -2307,7 +2382,7 @@ inline bool local_sort_head(const std::uint32_t tile_offset, const bool ascendin
         // Length 128.
         if constexpr (row_scale_factor >= 4 && !early_exit)
         {
-            canonical_big_block_with_replay<row_scale_factor>(dir);
+            canonical_big_block_with_replay<row_scale_factor>(network_direction<as_state>(dir));
         }
         set_dst_write_addr_offset(tile_offset + (col ? 0 : 2));
         if constexpr (!early_exit)
@@ -2322,13 +2397,14 @@ inline bool local_sort_head(const std::uint32_t tile_offset, const bool ascendin
         // Length 256: the runs span a lane's even and odd column; flipping every other lane lets one body cover both
         // halves of the merge.
         set_lane_flip<LaneFlip::EVERY_LANE>();
+        const bool merge_dir = network_direction<as_state>(dir);
 #if TOPK_XL_FUSED_MACRO
         if constexpr (USE_LOADMACRO == UseLoadMacro::Yes)
         {
             // Pipelined; see `step_group_pipelined`. The last iteration prefetches one group past the end, which only
             // writes LREGs that are dead by then.
-            topk_xl_fused_macro::prologue_loads_rt<2>(dir);
-            topk_xl_fused_macro::record_step_group_pipelined<2, 16>(dir);
+            topk_xl_fused_macro::prologue_loads_rt<2>(merge_dir);
+            topk_xl_fused_macro::record_step_group_pipelined<2, 16>(merge_dir);
             for (int i = 1; i < 2 * row_scale_factor; i++)
             {
                 TTI_REPLAY(0 /*start*/, topk_xl_fused_macro::pipelined_group_len, 0, 0);
@@ -2338,12 +2414,13 @@ inline bool local_sort_head(const std::uint32_t tile_offset, const bool ascendin
 #endif
         {
             window_sort_rows<WindowSize::THIRTY_TWO, Stride::SIXTEEN, Stride::SIXTEEN, GroupOffset::ODD_COLUMNS, DstAdvance::ONE_FACE, Fused::Yes>(
-                2 * row_scale_factor, dir);
+                2 * row_scale_factor, merge_dir);
         }
         TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
-        canonical_big_block_columns<row_scale_factor>(tile_offset, dir);
-        clear_lane_flip();
+        canonical_big_block_columns<row_scale_factor>(tile_offset, merge_dir);
+        clear_lane_flip<LaneFlip::EVERY_LANE>();
     }
+    clear_swap_direction<as_state>();
     return dir;
 }
 
@@ -2532,24 +2609,27 @@ inline void _topk_xl_local_sort_generic_(const std::uint32_t dst_index, const bo
     }
     else
     {
+        // The direction stays put from here to the end of the sort.
+        const bool network_dir = detail::network_direction<detail::direction_as_swap_state<K>>(dir);
         enter_transpose_cfg_block_after_src_drain();
 
         // len = K/4
-        sort_transposed_column_pairs<row_scale_factor, detail::WindowSize::FOUR, detail::Stride::TWO>(dir);
+        sort_transposed_column_pairs<row_scale_factor, detail::WindowSize::FOUR, detail::Stride::TWO>(network_dir);
         set_lane_flip<detail::LaneFlip::EVERY_2_LANES>();
-        canonical_big_block_columns<row_scale_factor>(tile_offset, dir);
-        clear_lane_flip();
+        canonical_big_block_columns<row_scale_factor>(tile_offset, network_dir);
+        clear_lane_flip<detail::LaneFlip::EVERY_2_LANES>();
 
         // len = K/2
-        sort_transposed_column_pairs<row_scale_factor, detail::WindowSize::EIGHT, detail::Stride::FOUR>(dir);
+        sort_transposed_column_pairs<row_scale_factor, detail::WindowSize::EIGHT, detail::Stride::FOUR>(network_dir);
         set_lane_flip<detail::LaneFlip::EVERY_4_LANES>();
-        canonical_big_block_columns<row_scale_factor>(tile_offset, dir);
-        clear_lane_flip();
+        canonical_big_block_columns<row_scale_factor>(tile_offset, network_dir);
+        clear_lane_flip<detail::LaneFlip::EVERY_4_LANES>();
 
         // len = K
-        sort_transposed_column_pairs<row_scale_factor, detail::WindowSize::THIRTY_TWO, detail::Stride::EIGHT>(dir);
+        sort_transposed_column_pairs<row_scale_factor, detail::WindowSize::THIRTY_TWO, detail::Stride::EIGHT>(network_dir);
         leave_transpose_cfg_block();
-        canonical_big_block_columns<row_scale_factor>(tile_offset, dir);
+        canonical_big_block_columns<row_scale_factor>(tile_offset, network_dir);
+        detail::clear_swap_direction<detail::direction_as_swap_state<K>>();
 
         // Clear SrcA and SrcB valids — the next caller might issue a DST transpose, which requires them invalid.
         TTI_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_ABD);
@@ -2559,8 +2639,10 @@ inline void _topk_xl_local_sort_generic_(const std::uint32_t dst_index, const bo
     }
 }
 
+// Out of line: a kernel that sorts at several call sites would otherwise carry a copy of the sort for each, and the
+// K = 2048 images have little room.
 template <std::uint32_t K>
-inline void _topk_xl_local_sort_(const std::uint32_t dst_index, const bool ascending)
+inline NOINLINE void _topk_xl_local_sort_(const std::uint32_t dst_index, const bool ascending)
 {
     _topk_xl_local_sort_generic_<K>(dst_index, ascending);
 }
@@ -2747,13 +2829,15 @@ inline void _topk_xl_rebuild_(const std::uint32_t dst_index, const bool ascendin
 
         // In the transposed faces, each body loads a lane's even column into LREG0-3 and its odd column into
         // LREG4-7 (GroupOffset::ODD_COLUMNS) and sorts both in `dir`: window 32, strides 8 down to 1.
-        sort_column_pairs_with_mop(n_iters_column_pairs, dir);
+        const bool network_dir = detail::network_direction<detail::direction_as_swap_state<K>>(dir);
+        sort_column_pairs_with_mop(n_iters_column_pairs, network_dir);
 
         TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
         transpose_faces<n_iters_column_pairs, true /* fused */, 256 /* indices_offset */>();
         leave_transpose_cfg_block();
 
-        canonical_big_block_columns<row_scale_factor>(tile_offset, dir);
+        canonical_big_block_columns<row_scale_factor>(tile_offset, network_dir);
+        detail::clear_swap_direction<detail::direction_as_swap_state<K>>();
 
         topk_mop_config<true>();
     }
@@ -3579,6 +3663,7 @@ inline void _topk_xl_split_column_pairs_(const std::uint32_t tile_offset, const 
     static_assert(sort_len == 4 || sort_len == 8 || sort_len == 16, "sort_len must be 4, 8 or 16");
     constexpr int n_iters = split_n_iters<K>;
     _topk_xl_split_begin_(tile_offset);
+    const bool network_dir = detail::network_direction<detail::direction_as_swap_state<K>>(dir);
 #if TOPK_XL_FUSED_MACRO
     if constexpr (macros && sort_len == 16)
     {
@@ -3586,14 +3671,14 @@ inline void _topk_xl_split_column_pairs_(const std::uint32_t tile_offset, const 
         // sort_len == 4 is deliberately absent: its dispatch issues an SFPTRANSP before the sort, so
         // the first thing after the load is a transpose and there is no swap for a macro to host.
         constexpr int stores_at = topk_xl_fused_macro::column_pair_len16_loads_len;
-        loadmacro_program_templates<detail::Stride::EIGHT, detail::WindowSize::THIRTY_TWO, detail::Fused::Yes>(dir);
-        topk_xl_fused_macro::record_column_pair_len16_loads(dir);
-        window_sort<detail::WindowSize::THIRTY_TWO, detail::Stride::FOUR, detail::Stride::ONE>(dir);
+        loadmacro_program_templates<detail::Stride::EIGHT, detail::WindowSize::THIRTY_TWO, detail::Fused::Yes>(network_dir);
+        topk_xl_fused_macro::record_column_pair_len16_loads(network_dir);
+        window_sort<detail::WindowSize::THIRTY_TWO, detail::Stride::FOUR, detail::Stride::ONE>(network_dir);
         load_replay_buf<Exec>(stores_at, 8, [] { store16_rows_x2<2, detail::DstAdvance::ONE_FACE>(); });
         for (int i = 1; i < n_iters; i++)
         {
             TTI_REPLAY(0, topk_xl_fused_macro::column_pair_len16_loads_len, 0, 0);
-            window_sort<detail::WindowSize::THIRTY_TWO, detail::Stride::FOUR, detail::Stride::ONE>(dir);
+            window_sort<detail::WindowSize::THIRTY_TWO, detail::Stride::FOUR, detail::Stride::ONE>(network_dir);
             TTI_REPLAY(stores_at, 8, 0, 0);
         }
         // Put the step-group configuration back for the later step groups.
@@ -3606,14 +3691,14 @@ inline void _topk_xl_split_column_pairs_(const std::uint32_t tile_offset, const 
         // load left to attach a macro to. See `column_pair_len8_loads` for the two encoding facts it
         // needs, and note the templates must be put back before the next `step_group` runs.
         constexpr int stores_at = topk_xl_fused_macro::column_pair_len8_loads_len;
-        loadmacro_program_templates<detail::Stride::FOUR, detail::WindowSize::EIGHT, detail::Fused::Yes>(dir);
-        topk_xl_fused_macro::record_column_pair_len8_loads(dir);
-        window_sort<detail::WindowSize::EIGHT, detail::Stride::TWO, detail::Stride::ONE>(dir);
+        loadmacro_program_templates<detail::Stride::FOUR, detail::WindowSize::EIGHT, detail::Fused::Yes>(network_dir);
+        topk_xl_fused_macro::record_column_pair_len8_loads(network_dir);
+        window_sort<detail::WindowSize::EIGHT, detail::Stride::TWO, detail::Stride::ONE>(network_dir);
         load_replay_buf<Exec>(stores_at, 8, [] { store16_rows_x2<2, detail::DstAdvance::ONE_FACE>(); });
         for (int i = 1; i < n_iters; i++)
         {
             TTI_REPLAY(0, topk_xl_fused_macro::column_pair_len8_loads_len, 0, 0);
-            window_sort<detail::WindowSize::EIGHT, detail::Stride::TWO, detail::Stride::ONE>(dir);
+            window_sort<detail::WindowSize::EIGHT, detail::Stride::TWO, detail::Stride::ONE>(network_dir);
             TTI_REPLAY(stores_at, 8, 0, 0);
         }
         // Put the step-group configuration back for the later step groups.
@@ -3630,9 +3715,10 @@ inline void _topk_xl_split_column_pairs_(const std::uint32_t tile_offset, const 
             detail::Stride::ONE,
             detail::GroupOffset::ODD_COLUMNS,
             detail::DstAdvance::ONE_FACE,
-            detail::Fused::Yes>(n_iters, dir);
+            detail::Fused::Yes>(n_iters, network_dir);
     }
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+    detail::clear_swap_direction<detail::direction_as_swap_state<K>>();
 }
 
 // The per-column passes between two transposes, with the lanes FLIP selects running the other way.
@@ -3644,11 +3730,12 @@ inline void _topk_xl_split_columns_(const std::uint32_t tile_offset, const bool 
     {
         set_lane_flip<FLIP>();
     }
-    canonical_big_block_columns<split_row_scale<K>>(tile_offset, dir);
+    canonical_big_block_columns<split_row_scale<K>>(tile_offset, detail::network_direction<detail::direction_as_swap_state<K>>(dir));
     if constexpr (FLIP != detail::LaneFlip::NONE)
     {
-        clear_lane_flip();
+        clear_lane_flip<FLIP>();
     }
+    detail::clear_swap_direction<detail::direction_as_swap_state<K>>();
 }
 
 // _topk_xl_merge_<K, true> of the runs at tile_offset and `distance` rows past it (mod 1024 rows), result at tile_offset.
@@ -3699,8 +3786,9 @@ template <std::uint32_t K>
 inline void _topk_xl_split_rebuild_build_(const std::uint32_t tile_offset, const bool dir)
 {
     _topk_xl_split_begin_(tile_offset);
-    sort_column_pairs_with_mop(split_n_iters<K>, dir);
+    sort_column_pairs_with_mop(split_n_iters<K>, detail::network_direction<detail::direction_as_swap_state<K>>(dir));
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+    detail::clear_swap_direction<detail::direction_as_swap_state<K>>();
 }
 
 // MATH: one transpose of the K-word run at tile_offset; the caller holds the transpose CFG block open.
