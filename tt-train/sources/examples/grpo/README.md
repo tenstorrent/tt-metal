@@ -241,5 +241,5 @@ still hangs the other rank.
 - [`tt-train/docs/GRPO_TRAINER.md`](../../../docs/GRPO_TRAINER.md)
   — model- and rank-agnostic `GRPOTrainer` API, including
   [Rollout modes](../../../docs/GRPO_TRAINER.md#rollout-modes).
-- [`tt-train/docs/LLAMA_WEIGHT_TRANSFER.md`](../../../docs/LLAMA_WEIGHT_TRANSFER.md)
+- [`tt-train/docs/WEIGHT_TRANSFER.md`](../../../docs/WEIGHT_TRANSFER.md)
   — wire format used to ship policy weights from the TTML rank to the TTT rank.

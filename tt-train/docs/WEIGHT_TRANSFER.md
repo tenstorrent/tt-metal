@@ -1,25 +1,26 @@
-# Llama weight transfer (ttml ↔ tt-transformers)
+# Weight transfer (ttml ↔ tt-transformers)
 
-Reference for two related dict formats:
+Reference for two related dict formats, for Llama and Qwen3:
 
-1. The HuggingFace `transformers` Llama state-dict (the format on the
-   HF Hub).
+1. The HuggingFace `transformers` state-dict (the format on the HF Hub).
 2. The on-device dict that
    [`weights_ref_hf_dict(model)`](../sources/ttml/ttml/trainers/grpo_trainer/grpo_ttml_model.py)
-   produces for transfer to
-   [`tt_transformers.tt.model.Transformer.update_weights`](../../models/tt_transformers/tt/model.py).
-   This same dict is also the wire format consumed by the cross-rank
-   [`WeightBridge`](../sources/ttml/ttml/trainers/grpo_trainer/remote_rollout/weight_bridge.py),
-   which ships it from a ttml rank to a tt-transformers rank over MPI.
-   It is what the GRPO BoolQ example
-   ([`tt-train/sources/examples/grpo/boolq/`](../sources/examples/grpo/boolq/))
-   uses to push the freshly-updated policy to the inference worker at a
-   generation-batch boundary once `weight_sync_every` optimizer steps have
-   passed since the last push.
+   produces for transfer to tt-transformers'
+   [`Transformer.update_weights`](../../models/ttt_compat/tt/model.py).
+   The cross-rank weight bridges carry this dict from a ttml rank to a
+   tt-transformers rank over MPI:
+   [`HostWeightBridge`](../sources/ttml/ttml/trainers/grpo_trainer/remote_rollout/weight_bridge.py)
+   for `ttt_remote_sync` and
+   [`ThreadedWeightBridge`](../sources/ttml/ttml/trainers/grpo_trainer/remote_rollout/threaded_weight_bridge.py)
+   for `ttt_remote_async`, both in the wire format of §4.
+   The GRPO examples use it to push the freshly-updated policy to the
+   inference worker at a generation-batch boundary once `weight_sync_every`
+   optimizer steps have passed since the last push.
 
-The structural rules apply to every Llama 3 / 3.1 / 3.2 / 3.3 decoder
-(only counts and dims change). The full key listing in §2.3 is for
-`meta-llama/Llama-3.2-1B-Instruct`.
+§1–§3 cover Llama: the structural rules apply to every Llama 3 / 3.1 / 3.2 /
+3.3 decoder (only counts and dims change), and the full key listing in §2.3 is
+for `meta-llama/Llama-3.2-1B-Instruct`. §4 is the wire format of both
+bridges. §5 covers what differs for Qwen3.
 
 ---
 
@@ -119,7 +120,7 @@ lm_head.weight                                   shape=(128256, 2048)
 [`weights_ref_hf_dict(model)`](../sources/ttml/ttml/trainers/grpo_trainer/grpo_ttml_model.py)
 returns a `dict[str, ttnn.Tensor]` that is the **wire format** between
 ttml and tt-transformers'
-[`Transformer.update_weights(hf_state_dict, hf_rope=False)`](../../models/tt_transformers/tt/model.py).
+[`Transformer.update_weights(hf_state_dict, hf_rope=False)`](../../models/ttt_compat/tt/model.py).
 Everything in this section is the contract — both the in-process call
 and the cross-rank bridge enforce it.
 
@@ -263,6 +264,31 @@ End-to-end smoke tests (run under tt-run, not in CI):
 
 ---
 
+## 5. Qwen3
+
+`_qwen3_weights_ref_hf_dict` exports a ttml `Qwen3` in the same format as
+§3, with these differences. Qwen3 values are always replicated: GRPO refuses
+Qwen3 with TP, so only the one-device and DDP rows of §3.1 apply.
+
+- **Key set: `3 + 11·L`** (311 keys for Qwen3-0.6B, `L = 28`). Each layer adds
+  `self_attn.q_norm.weight` and `self_attn.k_norm.weight` (QK-Norm gammas,
+  `(1, 1, 1, head_dim)`) to the 9 Llama keys.
+- **`head_dim` is explicit** (128 for every Qwen3 dense model), so
+  `q_proj` is `(1, 1, n_h·128, H)` and `o_proj` `(1, 1, H, n_h·128)`;
+  for Qwen3-0.6B that is `(1, 1, 2048, 1024)`, not `(1, 1, H, H)`.
+- **Fused `kv_proj`.** ttml stores K and V as one `kv_proj/weight` (K rows,
+  then V rows); the exporter cuts it into `k_proj` and `v_proj` with
+  `ttnn.slice`. These are the only newly allocated values; `q_proj`, the MLP
+  weights and the norms are live handles.
+- **Row order.** Q/K rows and the QK-Norm gammas are interleaved per head
+  (`[r0, i0, r1, i1, ...]`), which is what tt-transformers'
+  `reverse_permute` produces, so the consumer uses `hf_rope=False`.
+- **Tied embeddings** for Qwen3-0.6B, 1.7B and 4B (`embed_tokens` and
+  `lm_head` are the same `fc` handle); an untied model exports `tok_emb`
+  as `embed_tokens`.
+
+---
+
 ## References
 
 * HF reference implementation: `transformers.models.llama.modeling_llama`
@@ -272,6 +298,6 @@ End-to-end smoke tests (run under tt-run, not in CI):
 * ttml weight export: `weights_ref_hf_dict` in
   [`ttml/trainers/grpo_trainer/grpo_ttml_model.py`](../sources/ttml/ttml/trainers/grpo_trainer/grpo_ttml_model.py).
 * tt-transformers dispatcher:
-  [`Transformer.update_weights`](../../models/tt_transformers/tt/model.py).
+  [`Transformer.update_weights`](../../models/ttt_compat/tt/model.py).
 * Cross-rank transport: `WeightBridge` in
   [`ttml/trainers/grpo_trainer/remote_rollout/weight_bridge.py`](../sources/ttml/ttml/trainers/grpo_trainer/remote_rollout/weight_bridge.py).

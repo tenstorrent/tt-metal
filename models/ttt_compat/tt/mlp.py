@@ -125,7 +125,7 @@ class MLP(LightweightModule):
     ) -> None:
         """In-place replace the on-device MLP weights via ``ttnn.copy``.
 
-        HF-format input (see ``LLAMA_WEIGHT_TRANSFER.md``): ``gate_proj``,
+        HF-format input (see ``WEIGHT_TRANSFER.md``): ``gate_proj``,
         ``up_proj`` are ``(1, 1, I, H)`` and ``down_proj`` is ``(1, 1, H, I)``
         (HF Linear wrapped in two unit dims; ``H=args.dim``, ``I=hidden_dim``),
         bf16, TILE, DRAM-interleaved, replicated.

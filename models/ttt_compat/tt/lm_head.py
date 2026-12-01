@@ -218,7 +218,7 @@ class LMHead(LightweightModule):
     def update(self, *, weight: ttnn.Tensor) -> None:
         """In-place replace the on-device LM-head weights via ``ttnn.copy``.
 
-        HF-format input (see ``LLAMA_WEIGHT_TRANSFER.md``): ``weight`` is
+        HF-format input (see ``WEIGHT_TRANSFER.md``): ``weight`` is
         ``lm_head.weight``, shape ``(1, 1, vocab_size, hidden_size)``, bf16, TILE,
         DRAM-interleaved, replicated.
 

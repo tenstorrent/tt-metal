@@ -40,7 +40,7 @@ class Embedding(LightweightModule):
     def update(self, *, embed_tokens: ttnn.Tensor) -> None:
         """In-place replace the embedding table via ``ttnn.copy``.
 
-        HF-format input (see ``LLAMA_WEIGHT_TRANSFER.md``): ``embed_tokens`` is
+        HF-format input (see ``WEIGHT_TRANSFER.md``): ``embed_tokens`` is
         ``model.embed_tokens.weight``, shape ``(1, 1, vocab_size, hidden_size)``,
         bf16, TILE, DRAM-interleaved, replicated.
 

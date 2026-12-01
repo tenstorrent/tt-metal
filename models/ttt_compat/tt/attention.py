@@ -657,7 +657,7 @@ class Attention(LightweightModule):
     ) -> None:
         """In-place replace the on-device attention weights via ``ttnn.copy``.
 
-        HF-format input contract (see ``LLAMA_WEIGHT_TRANSFER.md``): required
+        HF-format input contract (see ``WEIGHT_TRANSFER.md``): required
         ``self_attn.{q,k,v,o}_proj.weight`` plus optional biases/QK-norm gammas,
         as HF Linear shapes wrapped in two leading unit dims, bf16, TILE,
         DRAM-interleaved, replicated.

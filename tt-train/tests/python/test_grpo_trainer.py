@@ -387,7 +387,7 @@ def _assert_same_parameters(a, b):
 
 @pytest.mark.requires_device
 def test_weights_ref_hf_dict_matches_the_transfer_format(patch_llama_weight_loading):
-    """Checks the contract in LLAMA_WEIGHT_TRANSFER.md section 3 on a tiny Llama."""
+    """Checks the contract in WEIGHT_TRANSFER.md section 3 on a tiny Llama."""
     model, _ = grpo_ttml_model.setup_ttml_model(TINY_TRANSFORMER_CONFIG, DEVICE_CONFIG, HF_MODEL_ID)
     cfg = model.config
     with torch.device("meta"):
