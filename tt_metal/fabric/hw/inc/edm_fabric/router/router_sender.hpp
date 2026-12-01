@@ -30,6 +30,7 @@
 #include "tt_metal/fabric/hw/inc/tt_fabric_utils.h"
 
 #include "router_common.hpp"
+#include "router_inter_domain_peer.hpp"
 #include "router_round.hpp"
 #include "router_telemetry.hpp"
 
@@ -173,9 +174,43 @@ template <size_t VC>
 class RemoteReceiverChannelProgress {
 public:
     // Every slot free; the next slot is the first.
-    static constexpr RemoteReceiverChannelProgress start() {
-        return RemoteReceiverChannelProgress(
-            encode(RemoteReceiverChannel<VC>::num_slots, RemoteReceiverChannel<VC>::first_slot_addr));
+    static FORCE_INLINE RemoteReceiverChannelProgress start() {
+        static_assert(
+            is_inter_domain_router || encodable(
+                                          RemoteReceiverChannel<VC>::first_slot_addr,
+                                          RemoteReceiverChannel<VC>::last_slot_addr,
+                                          RemoteReceiverChannel<VC>::num_slots));
+        return RemoteReceiverChannelProgress(encode(num_slots(), first_slot_addr()));
+    }
+
+    // The peer's receiver channel on an inter-domain router (exchanged at connect), else the remote router's
+    static FORCE_INLINE uint32_t first_slot_addr() {
+        if constexpr (is_inter_domain_router) {
+            return peer_receiver_channel.first_slot_addr;
+        } else {
+            return RemoteReceiverChannel<VC>::first_slot_addr;
+        }
+    }
+    static FORCE_INLINE uint32_t last_slot_addr() {
+        if constexpr (is_inter_domain_router) {
+            return peer_receiver_channel.last_slot_addr;
+        } else {
+            return RemoteReceiverChannel<VC>::last_slot_addr;
+        }
+    }
+    static FORCE_INLINE uint32_t num_slots() {
+        if constexpr (is_inter_domain_router) {
+            return peer_receiver_channel.num_slots;
+        } else {
+            return RemoteReceiverChannel<VC>::num_slots;
+        }
+    }
+
+    // A slot address and count the one-word progress can hold
+    static constexpr bool encodable(uint32_t first_slot_addr, uint32_t last_slot_addr, uint32_t num_slots) {
+        return (first_slot_addr & SLOT_ADDR_UNIT_MASK) == 0 && (channel_buffer_size & SLOT_ADDR_UNIT_MASK) == 0 &&
+               (last_slot_addr >> SLOT_ADDR_UNIT_BITS) < (1u << (32 - FREE_SLOTS_BITS)) && num_slots != 0 &&
+               num_slots < (1u << ADDR_SHIFT);
     }
 
     FORCE_INLINE bool has_room(uint32_t n) const { return free_slots() >= n; }
@@ -188,12 +223,13 @@ public:
     // taken, in one add. The next slot is the last one exactly when the word is at least the last slot's high half.
     FORCE_INLINE void take_slot() {
         ASSERT(has_room(1));
-        word += word >= last_slot_word ? wrap_add : advance_add;
+        const uint32_t last_slot_word = encode(0, last_slot_addr());
+        word += word >= last_slot_word ? encode(0, first_slot_addr()) - last_slot_word - 1 : advance_add;  // mod 2^32
     }
 
     // Slots the remote receiver completed: free again.
     FORCE_INLINE void add_free_slots(uint32_t n) {
-        ASSERT(free_slots() + n <= RemoteReceiverChannel<VC>::num_slots);
+        ASSERT(free_slots() + n <= num_slots());
         word += n;
     }
 
@@ -207,19 +243,8 @@ private:
     static constexpr uint32_t encode(uint32_t free_slots, uint32_t slot_addr) {
         return (slot_addr >> SLOT_ADDR_UNIT_BITS) << FREE_SLOTS_BITS | free_slots;
     }
-    static constexpr uint32_t last_slot_word = encode(0, RemoteReceiverChannel<VC>::last_slot_addr);
     static constexpr uint32_t advance_add = encode(0, channel_buffer_size) - 1;
-    static constexpr uint32_t wrap_add =
-        encode(0, RemoteReceiverChannel<VC>::first_slot_addr) - last_slot_word - 1;  // mod 2^32
     static constexpr uint32_t SLOT_ADDR_UNIT_MASK = (1u << SLOT_ADDR_UNIT_BITS) - 1;
-    static_assert(
-        (RemoteReceiverChannel<VC>::first_slot_addr & SLOT_ADDR_UNIT_MASK) == 0 &&
-        (channel_buffer_size & SLOT_ADDR_UNIT_MASK) == 0);
-    static_assert(
-        (RemoteReceiverChannel<VC>::last_slot_addr >> SLOT_ADDR_UNIT_BITS) < (1u << (32 - FREE_SLOTS_BITS)),
-        "a slot address fits in the high half");
-    static_assert(
-        RemoteReceiverChannel<VC>::num_slots < (1u << ADDR_SHIFT), "the free-slot count stays below 1 << ADDR_SHIFT");
 
     constexpr explicit RemoteReceiverChannelProgress(uint32_t w) : word(w) {}
     FORCE_INLINE uint32_t free_slots() const { return word & ((1u << FREE_SLOTS_BITS) - 1); }

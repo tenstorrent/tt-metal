@@ -86,15 +86,31 @@ FORCE_INLINE bool drain() {
     return false;
 }
 
+// The most remote slots a sender channel waits to have free before it sends (SenderChannel::remote_free_slots_to_send):
+// the peer's receiver needs that many
+constexpr uint32_t most_slots_to_send = [] {
+    uint32_t most = 1;
+    for (size_t ch = 0; ch < NUM_SENDER_CHANNELS; ch++) {
+        if (enable_deadlock_avoidance && sender_channel_is_traffic_injection_channel_all_[ch]) {
+            most = BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS;
+        }
+    }
+    return most;
+}();
+
 __attribute__((noinline, cold)) bool connect() {
     using namespace erisc::datamover::handshake;
-    using Remote = RemoteReceiverChannel<0>;
+    using Progress = RemoteReceiverChannelProgress<0>;
     auto* c = inter_domain_control();
     c->peer_marker = 0;
-    bool connected = c->peer_domain_id != c->local_domain_id && c->peer_vc2_receiver_addr == Remote::first_slot_addr &&
-                     c->peer_vc2_receiver_slots == Remote::num_slots &&
-                     c->peer_max_packet_size_bytes == channel_buffer_size;
+    // every VC sends into the peer's VC2 receiver channel, wherever its layout put it
+    const uint32_t first = c->peer_vc2_receiver_addr;
+    const uint32_t slots = c->peer_vc2_receiver_slots;
+    const uint32_t last = first + (slots - 1) * channel_buffer_size;
+    bool connected = c->peer_domain_id != c->local_domain_id && Progress::encodable(first, last, slots) &&
+                     slots >= most_slots_to_send && c->peer_max_packet_size_bytes == channel_buffer_size;
     if (connected) {
+        peer_receiver_channel = {first, last, slots};
         const auto& rt = l1_routing_table();
         const auto aborted = [] { return terminating() || inter_domain_command() == InterDomainCommand::ABORT; };
         if (c->local_domain_id < c->peer_domain_id) {
