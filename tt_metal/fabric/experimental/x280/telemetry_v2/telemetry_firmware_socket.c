@@ -6,6 +6,7 @@
 #include "rt/x280_idle.h"
 
 #include "common/heart_beat.h"
+#include "common/telemetry_protocol.h"
 #include "telemetry_helpers.h"
 
 // TODO: Put in common place so both sides can grab it.
@@ -55,19 +56,41 @@ void heart_beat() {
     }
 }
 
-// static x280_noc_coord_t g_coords;
-// static uint64_t g_fifo_addr;
-// static uint64_t g_bytes_sent_addr;
+uint32_t calculate_pages(uint32_t bytes_to_send) {
+    if (bytes_to_send <= kPageSizeBytes) {
+        return 1;
+    }
 
+    uint32_t num_pages = 0;
+    int64_t bytes_left = bytes_to_send;
+    for(;;) {
+        bytes_left -= kPageSizeBytes;
+        if (bytes_left >= 0) {
+            ++num_pages;
+        } else {
+            break;
+        }
+    }
+
+    return num_pages;
+}
 
 void wait_for_room(
-    size_t num_pages_to_send
+    uint32_t bytes_to_send
 ) {
-    if (num_pages_to_send == 0) {
+    // Nothing to send?
+    if (bytes_to_send == 0) {
         return;
     }
 
-    size_t num_bytes_required = num_pages_to_send * kPageSizeBytes;
+    // Too much to send?
+    if (bytes_to_send > g_socket_config->fifo_size) {
+        return;
+    }
+
+    // Pad to a 64-byte page.
+    uint32_t padding = bytes_to_send % kPageSizeBytes;
+    bytes_to_send += padding; 
 
     uint32_t bytes_acked = 0;
     uint32_t bytes_free = 0;
@@ -80,8 +103,7 @@ void wait_for_room(
         uint32_t bytes_sent = g_socket_config->bytes_sent;
         
         bytes_free = g_socket_config->fifo_size - (bytes_sent - bytes_acked);
-    } while (bytes_free < num_bytes_required;
-
+    } while (bytes_free < bytes_to_send);
 }
 
 void write_data_to_socket(
@@ -105,13 +127,13 @@ void write_data_to_socket(
     }
 
     heart_beat();
-    copy_memory(fifo_ptr, src_bytes, num_bytes);
+    copy_memory(fifo_ptr + g_socket_config->write_ptr, src_bytes, num_bytes);
 
     // 0 Pad any left-over data.
     uint32_t total_bytes = num_bytes;
     uint32_t pad_bytes = (64 - num_bytes % 64) % 64;
     for(int i = num_bytes; i < num_bytes + pad_bytes; ++i) {
-        *(fifo_ptr + i) = 0;
+        *(fifo_ptr + g_socket_config->write_ptr + i) = 0;
         ++total_bytes;
         heart_beat();
     }
@@ -131,11 +153,45 @@ void write_data_to_socket(
     }
 
     heart_beat();
-    *bytes_sent_ptr = total_bytes;
+    *bytes_sent_ptr = g_socket_config->bytes_sent + total_bytes;
     g_socket_config->bytes_sent += total_bytes;
+
+    // This sets up the write pointer for the next write, if we reach end wrap around.
+    g_socket_config->write_ptr += total_bytes;
+    if (g_socket_config->write_ptr >= g_socket_config->fifo_size) {
+        g_socket_config->write_ptr = 0;
+    }
     
 cleanup:
     noc_clear_tlb_2m(16);
+}
+
+
+void build_initial_metrics(MetricsInitial* initial) {
+    clear_memory(initial, sizeof(MetricsInitial));
+
+    // TODO: Put real metrics in eventually.
+    const char* name = "tt_firmware_version";
+    copy_memory(initial->metrics[0].metric_name, name, str_len(name));
+    initial->metrics[0].type = 1;
+    const char* value = "0.0.1-alpha";
+    copy_memory(initial->metrics[0].str_metric_value, value, str_len(value));
+
+    name = "tt_firmware_author";
+    copy_memory(initial->metrics[1].metric_name, name, str_len(name));
+    initial->metrics[1].type = 1;
+    value = "yzabuairTT";
+    copy_memory(initial->metrics[1].str_metric_value, value, str_len(value));
+
+    initial->num_metrics = 2;
+
+    initial->num_bytes = sizeof(Metric) * inital->num_metrics + sizeof(uint32_t) + sizeof(uint32_t);
+}
+
+void build_updated_metrics(MetricsUpdated* updated) {
+    clear_memory(updated, sizeof(MetricsUpdated));
+
+    
 }
 
 int main(uint64_t hartid) {
@@ -176,11 +232,12 @@ int main(uint64_t hartid) {
             .y = (pcie_xy_enc >> 6) & 0x3F
         };
 
-        // Send a message.
-        const char* str = "Hello World";
+        // Send the iniial message (All the telemetry).
+        MetricsInitial initial_metrics;
+        build_initial_metrics(&initial_metrics);
         write_data_to_socket(
-            (const uint8_t*) str, 
-            str_len(str) + 1,
+            (const uint8_t*) &initial_metrics, 
+            initial_metrics->num_bytes,
             &coords,
             fifo_addr,
             bytes_sent_addr
@@ -192,7 +249,7 @@ int main(uint64_t hartid) {
             if (x280_mtime() >= next_work) {
                 next_work += g_ticks_per_2s;
 
-                wait_for_room(1);
+//                wait_for_room(1);
 
             }
 

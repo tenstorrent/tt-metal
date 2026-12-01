@@ -29,9 +29,9 @@ using namespace tt::tt_metal;
 using namespace tt::tt_metal::distributed;
 
 namespace {
-constexpr uint32_t kFifoSize = 4096;          // bytes; PCIe-aligned
-constexpr uint32_t kPageSize = 64;            // bytes per message
-constexpr uint32_t kConfigAddr = 0x08133000;  // LIM; must avoid 0x08131C00 (heartbeat) and 0x08132000 (table) TODO: Put this in a common spot, both sides need this.
+constexpr uint32_t kPageSize = 64;                          // bytes per message
+constexpr uint32_t kFifoSize = kPageSize * 1000;            // bytes; PCIe-aligned
+constexpr uint32_t kConfigAddr = 0x08133000;                // LIM; must avoid 0x08131C00 (heartbeat) and 0x08132000 (table) TODO: Put this in a common spot, both sides need this.
 //constexpr auto kRunTime = std::chrono::seconds(30);
 
 std::optional<Heartbeat> read_heartbeat(
