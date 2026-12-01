@@ -139,7 +139,8 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreSubCoreGridsProgramFac
         .dfb_bindings =
             {DFBBinding{.dfb_spec_name = SRC0, .accessor_name = "src", .endpoint_type = DFBEndpointType::CONSUMER},
              DFBBinding{.dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
-        .compile_time_args = {{"per_core_block_cnt", nblocks_per_core}, {"per_core_block_tile_cnt", ntiles_per_block}},
+        .compile_time_args = {{"per_core_block_tile_cnt", ntiles_per_block}},
+        .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
         .hw_config = std::move(compute_cfg),
     };
 
@@ -158,6 +159,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreSubCoreGridsProgramFac
     // Per-core runtime args (name-first tables built from the legacy node-first loop).
     KernelRunArgs reader_run{.kernel = READER};
     KernelRunArgs writer_run{.kernel = WRITER};
+    KernelRunArgs compute_run{.kernel = COMPUTE};
 
     uint32_t tile_start_id = 0;
     uint32_t offset_within_stick = 0;
@@ -174,12 +176,13 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreSubCoreGridsProgramFac
              {"tile_width_size", static_cast<uint32_t>(TILE_WIDTH * output.element_size())},
              {"start_stick_id", 0u},
              {"offset_within_stick", offset_within_stick}});
+        AddRuntimeArgsForNode(compute_run.runtime_arg_values, core, {{"per_core_block_cnt", nblocks_per_core}});
         tile_start_id += ntiles_per_core;
         offset_within_stick += ntiles_per_core * TILE_WIDTH * output.element_size();
     }
 
     ProgramRunArgs run_args;
-    run_args.kernel_run_args = {reader_run, writer_run};
+    run_args.kernel_run_args = {reader_run, writer_run, compute_run};
     run_args.tensor_args = {
         {INPUT, TensorArgument{a.mesh_tensor()}},
         {OUTPUT, TensorArgument{output.mesh_tensor()}},
