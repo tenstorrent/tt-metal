@@ -16,7 +16,8 @@ import torch
 
 import ttnn
 from models.experimental.alpamayo2_edge.common.action import euler_sample, fourier_features
-from models.experimental.alpamayo2_edge.common.config import ActionConfig
+from models.experimental.alpamayo2_edge.common.config import ActionConfig, Alpamayo2EdgeConfig, TextConfig
+from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tt.common import single_device_ctx
 from models.experimental.alpamayo2_edge.tt.expert import ExpertFrame, TtExpert
 from models.experimental.alpamayo2_edge.tt.model_config import ACTION_WEIGHT_DTYPE, accurate_compute_config
@@ -127,43 +128,59 @@ class TtActionOutProj(Linear):
         )
 
 
-def action_velocity_tt(
-    expert: TtExpert,
-    in_proj: TtActionInProj,
-    out_proj: TtActionOutProj,
-    *,
-    cache: AlpamayoCache,
-    frame: ExpertFrame,
-    x: torch.Tensor,
-    t: torch.Tensor,
-    acfg: ActionConfig,
-) -> torch.Tensor:
-    """fp32 flow velocity [B, N, action_dim] at actions x [B, N, action_dim] and time t [B, 1, 1].
+class TtActionPath(Module):
+    """The flow's device side: the action in-proj, the expert and the out-proj, checkpoint `expert.*` (the action
+    space and the flow sampler hold no weights)."""
 
-    Destructive: the expert overwrites cache rows `[frame.p_pad, frame.p_pad + N)` of every layer; the prefix is left
-    as it was.
-    """
-    features = tensor.from_torch(action_features(x, t, acfg), device=in_proj.device)
-    hidden = expert.forward(in_proj.forward(features), cache=cache, frame=frame)
-    return tensor.to_torch(out_proj.forward(hidden)).float()
+    def __init__(self, acfg: ActionConfig, ecfg: TextConfig, *, device: ttnn.Device) -> None:
+        super().__init__()
+        self.acfg = acfg
+        self.in_proj = TtActionInProj(acfg, ecfg.hidden, device=device)
+        self.expert = TtExpert(ecfg, device=device)
+        self.out_proj = TtActionOutProj(ecfg.hidden, acfg.action_dim, device=device)
 
+    @staticmethod
+    def convert_state(
+        expert: dict[str, torch.Tensor], in_proj: dict[str, torch.Tensor], out_proj: dict[str, torch.Tensor]
+    ) -> dict[str, torch.Tensor]:
+        """Checkpoint `expert.expert.*`, `expert.action_in_proj.*` and `expert.action_out_proj.*` tensors, prefixes
+        stripped -> our keys."""
+        return {
+            **{f"expert.{k}": v for k, v in TtExpert.convert_state(expert).items()},
+            **{f"in_proj.{k}": v for k, v in TtActionInProj.convert_state(in_proj).items()},
+            **{f"out_proj.{k}": v for k, v in out_proj.items()},
+        }
 
-def sample_actions_tt(
-    expert: TtExpert,
-    in_proj: TtActionInProj,
-    out_proj: TtActionOutProj,
-    *,
-    cache: AlpamayoCache,
-    frame: ExpertFrame,
-    noise: torch.Tensor,
-    acfg: ActionConfig,
-) -> torch.Tensor:
-    """Euler-integrate the TT expert flow from `noise` [B, N, action_dim] over `acfg.steps` steps -> fp32 actions.
+    @classmethod
+    def from_checkpoint(cls, cfg: Alpamayo2EdgeConfig, *, device: ttnn.Device) -> TtActionPath:
+        path = cls(cfg.action, cfg.expert, device=device)
+        md = cfg.model_dir
+        path.load_torch_state_dict(
+            cls.convert_state(
+                load_weights(md, "expert.expert."),
+                load_weights(md, "expert.action_in_proj."),
+                load_weights(md, "expert.action_out_proj."),
+            )
+        )
+        return path
 
-    The timesteps, dt and update are the official `FlowMatching._euler`'s (`euler_sample`), in fp32 on host.
-    """
+    def forward(self, x: torch.Tensor, t: torch.Tensor, *, cache: AlpamayoCache, frame: ExpertFrame) -> torch.Tensor:
+        """fp32 flow velocity [B, N, action_dim] at actions x [B, N, action_dim] and time t [B, 1, 1].
 
-    def velocity(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-        return action_velocity_tt(expert, in_proj, out_proj, cache=cache, frame=frame, x=x, t=t, acfg=acfg)
+        Destructive: the expert overwrites cache rows `[frame.p_pad, frame.p_pad + N)` of every layer; the prefix is
+        left as it was.
+        """
+        features = tensor.from_torch(action_features(x, t, self.acfg), device=self.in_proj.device)
+        hidden = self.expert.forward(self.in_proj.forward(features), cache=cache, frame=frame)
+        return tensor.to_torch(self.out_proj.forward(hidden)).float()
 
-    return euler_sample(velocity, noise.float(), acfg.steps)
+    def sample(self, noise: torch.Tensor, *, cache: AlpamayoCache, frame: ExpertFrame) -> torch.Tensor:
+        """Euler-integrate the flow from `noise` [B, N, action_dim] over `acfg.steps` steps -> fp32 actions.
+
+        The timesteps, dt and update are the official `FlowMatching._euler`'s (`euler_sample`), in fp32 on host.
+        """
+
+        def velocity(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            return self.forward(x, t, cache=cache, frame=frame)
+
+        return euler_sample(velocity, noise.float(), self.acfg.steps)

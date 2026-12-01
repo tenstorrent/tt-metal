@@ -9,7 +9,6 @@ import torch
 from loguru import logger
 
 from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS
-from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tests._util import PCC, pcc
 from models.experimental.alpamayo2_edge.validation.forced_cot import driving_text_cot
 from models.experimental.alpamayo2_edge.tt.generate import generate_cot
@@ -32,12 +31,7 @@ def test_decode_teacher_forced(device, cfg, sample_inputs, official):
     assert torch.equal(golden["tokens"], forced)
     logger.info(f"S={seq}, {steps} forced CoT tokens, {cfg.text.layers} layers")
 
-    model = TtLanguageModel(TtLanguageModel.config_from(cfg.text), device=device)
-    model.load_torch_state_dict(
-        TtLanguageModel.convert_state(
-            load_weights(cfg.model_dir, "vlm.model.language_model."), load_weights(cfg.model_dir, "vlm.lm_head.")
-        )
-    )
+    model = TtLanguageModel.from_checkpoint(cfg, device=device)
     size = AlpamayoCache.size_for(seq, max_new_tokens=MAX_NEW_TOKENS, action_rows=cfg.action.n_waypoints)
     cache = AlpamayoCache(device=device, size=size, batch_size=1)
 

@@ -15,7 +15,8 @@ from collections.abc import Sequence
 import torch
 
 import ttnn
-from models.experimental.alpamayo2_edge.common.config import TextConfig
+from models.experimental.alpamayo2_edge.common.config import Alpamayo2EdgeConfig, TextConfig
+from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tt.common import drop_unbuilt_layers, round_up
 from models.experimental.alpamayo2_edge.tt.model_config import LM_FFN_DTYPE, LM_HEAD_DTYPE, LM_QKV_DTYPE
 from models.tt_dit.blocks.rope import RopeConfig
@@ -177,6 +178,18 @@ class TtLanguageModel(TransformerEncoder):
     def convert_state(lm: dict[str, torch.Tensor], head: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Checkpoint `vlm.model.language_model.*` and `vlm.lm_head.*` tensors, prefixes stripped -> our keys."""
         return {**STATE_CONVERSION.convert(lm), **{f"final_linear.{k}": v for k, v in head.items()}}
+
+    @classmethod
+    def from_checkpoint(
+        cls, cfg: Alpamayo2EdgeConfig, *, device: ttnn.Device, lm_head_dtype: ttnn.DataType = LM_HEAD_DTYPE
+    ) -> TtLanguageModel:
+        lm = cls(cls.config_from(cfg.text), device=device, lm_head_dtype=lm_head_dtype)
+        lm.load_torch_state_dict(
+            cls.convert_state(
+                load_weights(cfg.model_dir, "vlm.model.language_model."), load_weights(cfg.model_dir, "vlm.lm_head.")
+            )
+        )
+        return lm
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         super()._prepare_torch_state(state)
