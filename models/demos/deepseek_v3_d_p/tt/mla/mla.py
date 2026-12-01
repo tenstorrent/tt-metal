@@ -928,8 +928,12 @@ class ttMLA:
         next_layer = layer_idx + 1
         next_in_stage = self.layer_num is not None and next_layer - self._first_layer_idx < self.layer_num
         self._push_prefetch_grids = None
+        # HY4_MLA_PREFETCH=0 (an experiment's switch, goal50/pf/NOTES.md 22; on by default): no prefetch beside the
+        # attention, so no sub-device window around it (the host loads a manager and joins it in every such layer of
+        # a traced pass); the next layer then pushes every row it needs itself (SparseKvPushPart.ALL).
         if (
             self._push is not None
+            and os.environ.get("HY4_MLA_PREFETCH", "1") != "0"
             and next_in_stage
             and not next_kv_only
             and indexer_layer_is_reused(config, next_layer)
