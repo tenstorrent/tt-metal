@@ -25,3 +25,4 @@ Line numbers in the description were checked against a428516beb69 with `git show
 
 The description edit is in: the queued `gh pr edit 66680 --body-file -` returned 0 with the PR's URL at 04:02 PST. Nothing is left to do in this task.
 Left for the coordinator: a Tier 1 `model=dit-common` run on a428516beb69, if wanted, and the ask for the user's yes to take the PR out of draft.
+Read back at 04:06 PST: the live description equals `pr-66680-description.md`; the PR is an open draft at head a428516beb69, no review requests, updated 03:58:46 PST.
