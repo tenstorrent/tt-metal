@@ -4,8 +4,9 @@
 
 """Hardware-free checks of the NoC interface counter tables, decoder and metrics in tt_llk_perf."""
 
+import pandas as pd
 import pytest
-from helpers.perf.marker_rows import marker_row, tracy_analysis
+from helpers.perf.marker_rows import marker_row, tracy_analysis, write_device_log
 from tt_llk_perf import headers, noc_counters, noc_metrics
 
 ARCHES = ("blackhole", "wormhole", "quasar")
@@ -219,3 +220,35 @@ def test_tracy_decoder_quasar_has_one_noc():
         _launch_rows(1, "QUASAR_DM0", 10, flat, mask=1, nocs=1), "quasar"
     )
     assert len(df) == 1 and df["noc_issued_read_bytes"][0] == 4 * 256
+
+
+def _log_line(row):
+    return (
+        f"{row['device_id']},{row['core_x']},{row['core_y']},{row['risc_type']},{row['marker_id']},"
+        f"{row['record_time']},{row['data']},{row['run_host_id']},,,,TS_DATA,0,,"
+    )
+
+
+def test_ops_report_has_one_row_per_launch_core_and_noc(tmp_path):
+    analysis = tracy_analysis()
+    log = tmp_path / "profile_log_device.csv"
+    rows = _launch_rows(7, "BRISC", 1000, _eltwise_binary_launch())
+    write_device_log(
+        log,
+        "blackhole",
+        ["0,1,2,BRISC,1,900,0,7,,,BRISC-FW,ZONE_START,0,,"] + [_log_line(r) for r in rows],
+    )
+    assert analysis.write_noc_counters_report(log, tmp_path) == tmp_path / analysis.NOC_COUNTERS_REPORT_NAME
+    df = pd.read_csv(tmp_path / "noc_counters_report.csv")
+    assert list(df["noc"]) == [0, 1] and set(df["run host id"]) == {7} and set(df["RISC"]) == {"BRISC"}
+    assert (df["core x"][0], df["core y"][0], df["device"][0]) == (1, 2, 0)
+    assert df["MST_RD_DATA_WORD_RECEIVED"][0] == 4096 and df["noc_issued_write_bytes"][1] == 128 * 1024
+
+
+def test_ops_report_is_not_written_without_noc_markers(tmp_path):
+    analysis = tracy_analysis()
+    log = tmp_path / "profile_log_device.csv"
+    write_device_log(log, "blackhole", ["0,1,2,BRISC,1,1000,0,7,,,BRISC-FW,ZONE_START,0,,"])
+    assert analysis.write_noc_counters_report(log, tmp_path) is None
+    assert analysis.write_noc_counters_report(tmp_path / "missing.csv", tmp_path) is None
+    assert not (tmp_path / "noc_counters_report.csv").exists()

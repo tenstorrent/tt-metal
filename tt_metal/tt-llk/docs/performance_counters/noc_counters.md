@@ -105,7 +105,7 @@ noc_counters.decode_noc_launch("blackhole", launch)   # counts per NoC, bytes an
 `noc_issued_write_bytes` (this tile's own transfers), `noc_served_read_bytes`, `noc_served_write_bytes` (other
 tiles' transfers with this tile), `noc_bytes_in` (data arriving: issued reads plus served writes), `noc_bytes_out` (data leaving: issued writes plus served reads),
 the issued request counts and bytes per issued request. A metric whose group was off reads `None`.
-`perf_counter_analysis.decode_noc_counter_markers(rows, arch)` returns one row per launch and NoC.
+`perf_counter_analysis.decode_noc_counter_markers(rows, arch)` returns one row per launch and NoC. `tools/tracy/process_ops_logs.py` runs it through `perf_counter_analysis.write_noc_counters_report` and writes `noc_counters_report.csv` next to the ops report, one row per launch, core and NoC with the columns of the decoder (`device`, `run host id`, `core x`, `core y`, `RISC`, `record time`, `noc`, `word_bytes`, the named counters and the metrics above). A run without the option writes no file.
 
 For example, `metal_example_eltwise_binary` (64 tiles of 2 KiB per buffer, core 0,0) reads 2 x 128 KiB on NoC 0,
 `MST_RD_REQ_SENT` 128 and `MST_RD_DATA_WORD_RECEIVED` 4096, and writes 128 KiB on NoC 1, `MST_NONPOSTED_WR_REQ_SENT` 64
@@ -114,8 +114,7 @@ and `MST_NONPOSTED_WR_DATA_WORD_SENT` 2048.
 ## 6. Open questions
 
 - Capturing Ethernet tiles.
-- Wiring `decode_noc_counter_markers` into the ops report.
 - The ISA documentation marks reading `MST_RD_DATA_WORD_RECEIVED` as unsupported, while the register is defined in the
-  tt-metal NoC headers and counted flits on a Blackhole card. The follow-up is an issue on tt-isa-documentation, or a
-  confirmation from the NoC owners. Wormhole has not been checked, so `noc_issued_read_bytes` and what is built on it
+  tt-metal NoC headers and counted flits on a Blackhole card. The question is open as
+  [tt-isa-documentation#92](https://github.com/tenstorrent/tt-isa-documentation/issues/92). Wormhole has not been checked, so `noc_issued_read_bytes` and what is built on it
   (`noc_bytes_in` and the read ratio) are unverified there.
