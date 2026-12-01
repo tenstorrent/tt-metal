@@ -2,8 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# A TILE concat along the rows whose inputs' rows are not whole tiles: bit-exact against torch, and one
-# program for every row count.
+# A TILE concat along the rows with runtime_shapes, whose inputs' rows need not be whole tiles: bit-exact
+# against torch, zero rows past the last input, and one program for every row count at a fixed batch shape
+# and width. Without the flag, the concat keeps its previous programs.
 
 import pytest
 import torch
@@ -11,7 +12,7 @@ import torch
 import ttnn
 
 
-def _run(device, row_counts, width, batch, dtype):
+def _inputs(device, row_counts, width, batch, dtype):
     torch_dtype = torch.float32 if dtype == ttnn.float32 else torch.bfloat16
     torch.manual_seed(sum(row_counts) + width)
     torch_inputs = [torch.randn(*batch, rows, width, dtype=torch.float32).to(torch_dtype) for rows in row_counts]
@@ -19,7 +20,12 @@ def _run(device, row_counts, width, batch, dtype):
         ttnn.from_torch(t, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         for t in torch_inputs
     ]
-    output = ttnn.concat(inputs, dim=-2)
+    return torch_inputs, inputs
+
+
+def _run(device, row_counts, width, batch, dtype, runtime_shapes=True):
+    torch_inputs, inputs = _inputs(device, row_counts, width, batch, dtype)
+    output = ttnn.concat(inputs, dim=-2, runtime_shapes=runtime_shapes)
     expected = torch.cat(torch_inputs, dim=-2)
     actual = ttnn.to_torch(output)
     assert actual.shape == expected.shape
@@ -53,7 +59,21 @@ def test_concat_row_shift_batched(device, batch):
     _run(device, [45, 19], 64, batch, ttnn.bfloat16)
 
 
+@pytest.mark.parametrize("row_counts", [[17, 20], [3, 1], [40, 1, 30]])
+def test_concat_row_shift_zero_padding_rows(device, row_counts):
+    # The inputs' own padding rows hold a nonzero value, so zeros past the last input's rows come from the kernel.
+    torch_inputs, inputs = _inputs(device, row_counts, 64, [1], ttnn.bfloat16)
+    inputs = [ttnn.fill_implicit_tile_padding(t, 7.0) for t in inputs]
+    output = ttnn.concat(inputs, dim=-2, runtime_shapes=True)
+    padded = output.cpu().to_torch_with_padded_shape()
+    rows = sum(row_counts)
+    assert padded.shape[-2] > rows
+    assert torch.equal(padded[..., :rows, :], torch.cat(torch_inputs, dim=-2))
+    assert torch.count_nonzero(padded[..., rows:, :]) == 0, f"rows {row_counts}: padding rows are not zero"
+
+
 def test_concat_row_shift_one_program(device):
+    # One program for every row count at one batch shape and width; another batch shape or width is another program.
     device.enable_program_cache()
     # Warmed at whole tiles, as the pipeline is at its default size.
     _run(device, [1024, 1024], 128, [1], ttnn.bfloat16)
@@ -61,3 +81,15 @@ def test_concat_row_shift_one_program(device):
     for row_counts in [[3317, 1003], [3685, 987], [17, 15], [1, 1], [4500, 2000], [1003, 3317], [33, 64], [64, 32]]:
         _run(device, row_counts, 128, [1], ttnn.bfloat16)
     assert device.num_program_cache_entries() == entries
+
+
+@pytest.mark.parametrize("row_counts", [[17, 15], [32, 64], [3317, 1003]])
+def test_concat_row_shift_default_unchanged(device, row_counts):
+    # Without runtime_shapes the concat stays exact, and whole-tile row counts still key their programs on the
+    # rows, as ConcatProgramFactory always did.
+    device.enable_program_cache()
+    _run(device, row_counts, 64, [1], ttnn.bfloat16, runtime_shapes=False)
+    if all(rows % 32 == 0 for rows in row_counts):
+        entries = device.num_program_cache_entries()
+        _run(device, [rows + 32 for rows in row_counts], 64, [1], ttnn.bfloat16, runtime_shapes=False)
+        assert device.num_program_cache_entries() == entries + 1

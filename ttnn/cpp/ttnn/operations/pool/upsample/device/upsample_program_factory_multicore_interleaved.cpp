@@ -326,8 +326,7 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
         spec.kernels.push_back(metal2::KernelSpec{
             .unique_id = COMPUTE,
             .source = std::filesystem::path{UNTILIZE_METAL2_KERNEL},
-            .compiler_options =
-                {.defines = {{"UNTILIZE_RUNTIME_BLOCK_CNT", "1"}}, .opt_level = KernelBuildOptLevel::O3},
+            .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
             .dfb_bindings =
                 {metal2::DFBBinding{
                      .dfb_spec_name = SRC0, .accessor_name = "src", .endpoint_type = metal2::DFBEndpointType::CONSUMER},

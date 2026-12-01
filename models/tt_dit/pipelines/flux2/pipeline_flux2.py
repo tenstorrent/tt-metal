@@ -672,7 +672,7 @@ class Flux2Pipeline(PipelineAPIMixin):
         # denoising steps, so concat once here.
         def combined(spatial_rope: ttnn.Tensor, prompt_rope: ttnn.Tensor) -> ttnn.Tensor:
             parts = [prompt_rope, spatial_rope] if self.transformer.prompt_first else [spatial_rope, prompt_rope]
-            return ttnn.concat(parts, dim=2)
+            return ttnn.concat(parts, dim=2, runtime_shapes=True)
 
         state.combined_rope_cos.update(combined(state.rope_cos.data, self.ts.tt_prompt_rope_cos), traced)
         state.combined_rope_sin.update(combined(state.rope_sin.data, self.ts.tt_prompt_rope_sin), traced)

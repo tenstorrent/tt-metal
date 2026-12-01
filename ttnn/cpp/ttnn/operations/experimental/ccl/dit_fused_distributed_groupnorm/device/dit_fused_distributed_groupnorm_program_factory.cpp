@@ -900,6 +900,7 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     const tt::tt_metal::NOC reader_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch());
 
     std::vector<CoreCoord> forwarder_virtual;
+    forwarder_virtual.reserve(forwarder_cores.size());
     for (const auto& c : forwarder_cores) {
         forwarder_virtual.push_back(mesh_device->worker_core_from_logical_core(c));
     }

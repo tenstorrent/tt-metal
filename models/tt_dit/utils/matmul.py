@@ -669,8 +669,8 @@ def _lookup_nearest_blocking(M: int, K: int, N: int, grid_x: int, grid_y: int, t
 # and their row ranges follow the mesh, so one (K, N) can need different configs on different meshes
 # (on BH 2x4 (3072, 2304) is the split qkv, on BH 4x8 the SwiGLU feed-forward). The FLUX.2 klein
 # tables are the results of the config searches of its presets (`matmul_config_search.py` with
-# `matmul_search_specs/spec_klein_<arch>_<mesh>.json`), which chose them for one denoising step over
-# the preset's row range, below the L1 the pipeline leaves free.
+# `matmul_search_specs/spec_flux2_klein_4b_<arch>_<mesh>.json`), which chose them for one
+# denoising step over the preset's row range, below the L1 the pipeline leaves free.
 # Values are (M_block, K_block, N_block, subblock_h, subblock_w, transpose_core_grid); True is the
 # M > N layout. A BH Galaxy's matmul grid is clamped to 11x10.
 _ROW_INDEPENDENT_CONFIGS: dict[tuple[str, tuple[int, int]], tuple[tuple[int, int], dict[tuple[int, int], tuple]]] = {

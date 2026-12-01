@@ -322,11 +322,7 @@ UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::create_program_artifact
         KernelSpec{
             .unique_id = MCI_COMPUTE,
             .source = "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_metal2.cpp",
-            .compiler_options =
-                {
-                    .defines = {{"UNTILIZE_RUNTIME_BLOCK_CNT", "1"}},
-                    .opt_level = KernelBuildOptLevel::O3,
-                },
+            .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
             .dfb_bindings =
                 {DFBBinding{
                      .dfb_spec_name = MCI_IN,
