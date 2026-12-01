@@ -1751,18 +1751,25 @@ TEST_F(DispatchContextFixture, SDFDTransitionDrainsInFlightWorkload) {
 //       queues. This is blaze's multi-stage layout, where each stage holds its own submesh.
 // EXPECT: B's workload finishes before FD comes up, and B can still run SD work after the session.
 TEST_F(DispatchContextFixture, SDFDTransitionWaitsForSiblingSubmeshWorkload) {
-    if (auto reason = fd_preflight_skip_reason(); reason.has_value()) {
-        GTEST_SKIP() << *reason;
+    if (MetalContext::instance().rtoptions().get_fast_dispatch()) {
+        GTEST_SKIP() << "This test can only be run with Slow Dispatch mode.";
     }
     const MeshShape system_shape = MetalContext::instance().get_system_mesh().shape();
     auto mesh = MeshDevice::create(MeshDeviceConfig(system_shape));
+    auto& cluster = MetalContext::instance().get_cluster();
+    if (cluster.is_mock_or_emulated()) {
+        GTEST_SKIP() << "This test requires real hardware.";
+    }
+    if (!cluster.is_ubb_galaxy() && cluster.arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP()
+            << "Manually setting up and tearing down Fast Dispatch is only supported on Galaxy and Blackhole clusters.";
+    }
     if (mesh->num_devices() < 2) {
         GTEST_SKIP() << "This test needs at least two chips.";
     }
     auto submeshes = mesh->create_submeshes(MeshShape(1, 1));
     const auto& session_mesh = submeshes[0];
     const auto& busy_mesh = submeshes[1];
-    auto& cluster = MetalContext::instance().get_cluster();
 
     const CoreCoord core{0, 0};
     const uint32_t page_size = ::tt::tile_size(DataFormat::UInt32);
