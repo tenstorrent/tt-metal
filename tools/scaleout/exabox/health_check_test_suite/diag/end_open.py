@@ -82,10 +82,8 @@ def judge_open(rc: int, out: str, hung: bool, bound_s: float, sys_root: Path = P
     lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
     fails = [ln for ln in lines if FAIL_LINE.search(ln)]
     warns = [ln for ln in lines if WARN_LINE.search(ln)]
-    parts = sorted({m for ln in fails for m in CHIP_RE.findall(ln)})
-    timeout_chip = open_timeout_chips(out, sys_root)
-    if not parts and timeout_chip:
-        parts = timeout_chip  # the open never got far enough to read a chip; the timeout names its device id
+    parts = sorted({m for ln in fails for m in CHIP_RE.findall(ln)} | set(open_timeout_chips(out, sys_root)))
+    # the timed-out chip joins the FAIL-line chips: the open can time out after other chips already failed
     if hung:
         say = f"fabric open hung: no exit in {bound_s:.0f} s, killed"
     elif fails:

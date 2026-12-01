@@ -37,7 +37,7 @@ def root_port(bdf: str) -> str:
 
 def fake_sysfs(root: Path) -> None:
     """The 32 chips, each behind its own root port."""
-    for bdf in resets.EXPECTED_BDFS:
+    for n, bdf in enumerate(resets.EXPECTED_BDFS):
         port = root / "devices" / f"pci0000:{bdf[5]}0" / root_port(bdf)
         chip = port / bdf
         chip.mkdir(parents=True)
@@ -49,12 +49,9 @@ def fake_sysfs(root: Path) -> None:
             link.parent.mkdir(parents=True, exist_ok=True)
             link.symlink_to(dev)
         # the class entry an open-timeout device id resolves through: tenstorrent!N -> the chip
-        n = resets.EXPECTED_BDFS.index(bdf)
         cls = root / "class" / "tenstorrent" / f"tenstorrent!{n}"
         cls.mkdir(parents=True, exist_ok=True)
-        dev = cls / "device"
-        if not dev.is_symlink():  # a caller that builds its own class entry wins
-            dev.symlink_to(os.path.relpath(chip, cls))
+        (cls / "device").symlink_to(os.path.relpath(chip, cls))
 
 
 def drop_tray(root: Path, tray_nibble: str) -> None:

@@ -45,8 +45,7 @@ def wrong_chips(torch, want, got_per_chip: list) -> dict[int, int]:
 
 
 def chip_label(device_id, r: int, c: int) -> str:
-    """'<BDF> (UBBn/Un)' when the chip's PCI address reads, else 'device id D'; with its mesh position.
-    The device id is UMD's chip number, mapped to its BDF as eth_status does."""
+    """'<BDF> (UBBn/Un)' when the chip's PCI address reads, else 'device id D'; with its mesh position."""
     where = f"mesh r{r} c{c}"
     try:
         from diag.eth_status import sysfs_chip_bdfs

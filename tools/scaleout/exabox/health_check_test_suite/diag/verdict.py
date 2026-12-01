@@ -520,7 +520,7 @@ def _qsfp_peer_down(report: dict, chips: Collection[str]) -> bool:
         for c in p["checks"]
         if c["name"] == f"{ETH_STATUS}links_down" and c["status"] in (FAIL, WARN)
         # the per-item texts live in the findings; a check without them has them in its one-line details
-        for item in [f["text"] for f in (c.get("data") or {}).get("findings", ())] or [c["details"]]
+        for item in [f["text"] for f in (c.get("data") or {}).get("findings", ())]
         if "QSFP-DD port" in item
     ]
     return any(chip in text for text in down for chip in chips)

@@ -93,7 +93,13 @@ CASES = {
             parts=[CHIP],
         ),
         "QSFP-DD cable of the peer",
-        check("eth_status_links_down", FAIL, f"{CHIP} ch4, QSFP-DD port 5 down", parts=[CHIP]),
+        Check(
+            name="eth_status_links_down",
+            status=FAIL,
+            details=f"{CHIP} ch4, QSFP-DD port 5 down",
+            data={"findings": [{"status": FAIL, "text": f"{CHIP} ch4, QSFP-DD port 5 down"}]},
+            parts=[CHIP],
+        ),
     ),
     "F16": (check("end_fabric", details="fabric open hung: no exit in 370 s, killed"), "end_fabric.log"),
     "F18": (check("busbar_numeric", data={"vdd_min_mv": {CHIP: 760}}, parts=[CHIP]), "board"),
@@ -656,7 +662,13 @@ class TestEndOpen(unittest.TestCase):
         end = lambda: Check(
             name="end_fabric", status=FAIL, details=self.OPEN, data={"core_open_timeout": True}, ip="eth", parts=[CHIP]
         )
-        down = lambda chip: check("eth_status_links_down", FAIL, f"{chip} ch4, QSFP-DD port 5 down", parts=[chip])
+        down = lambda chip: Check(
+            name="eth_status_links_down",
+            status=FAIL,
+            details=f"{chip} ch4, QSFP-DD port 5 down",
+            data={"findings": [{"status": FAIL, "text": f"{chip} ch4, QSFP-DD port 5 down"}]},
+            parts=[chip],
+        )
         self.assertIn("F15", self._fault_ids(phase("p", end(), down(CHIP))))
         self.assertNotIn("F15", self._fault_ids(phase("p", end())))
         self.assertNotIn("F15", self._fault_ids(phase("p", end(), down(CHIP2))))
