@@ -95,8 +95,7 @@ Forwarded options (see diag_runner.py --help for details):
   --output PATH          Write JSON report to PATH (default: ./diag_report.json)
   --triage-dir PATH      Triage scripts dir (default: \$HC_TRIAGE_DIR, else tools/scaleout/kmd_triage)
   --stage-config FILE    The galaxy load's knobs (heavy seconds and ops, trays, throttle) as
-                         a JSON object; HEALTH_CHECK.md "Stage config" lists them. The flags
-                         --heavy-s/--heavy-n and friends are not accepted by diag_runner.py
+                         a JSON object; HEALTH_CHECK.md "Stage config" lists them
   --skip-triage          Skip the post-test reset and the triage phase
   --triage-gating        Let triage FAILs gate the run (default: held at WARN)
   --skip-eth-status      Skip the ETH status read

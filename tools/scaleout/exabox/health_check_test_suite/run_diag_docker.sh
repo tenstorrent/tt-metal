@@ -222,7 +222,7 @@ while (( $# )); do
             FORWARD+=("$1"); shift ;;
 
         # Forwarded, in-container value.
-        --tt-smi-path|--qsfp-tool-path|--sys-triage-path|--snapshot-out)
+        --tt-smi-path|--qsfp-tool-path|--sys-triage-path|--snapshot-out|--tests)
             require_value "$1" "${2:-}"; FORWARD+=("$1" "$2"); shift 2 ;;
 
         # Forwarded, host value that needs mounting.
