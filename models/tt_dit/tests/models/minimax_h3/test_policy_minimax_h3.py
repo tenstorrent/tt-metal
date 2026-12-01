@@ -677,3 +677,28 @@ def test_hold_first_keyframe_repeats_the_start_block():
     assert torch.equal(hold_first_keyframe(first, ("first", "first_hold")), torch.cat([first, first]))
     both = torch.cat([first, last])
     assert torch.equal(hold_first_keyframe(both, ("first", "first_hold", "last")), torch.cat([first, first, last]))
+
+
+def test_first_hold_keeps_the_seeds_video_and_audio_noise():
+    # A held start image draws no extra noise: the same seed gives the same video and audio latents with or without
+    # the hold (task #8076: a same-seed before/after compares the same clip).
+    from ....pipelines.minimax_h3.pipeline_minimax_h3 import draw_request_latents, hold_first_keyframe
+
+    def draw():
+        return draw_request_latents(
+            torch.Generator().manual_seed(6310),
+            condition_latent_shapes=((1, 4, 6),),
+            latent_channels=8,
+            num_latent_frames=5,
+            latent_height=4,
+            latent_width=6,
+            num_audio_latents=3,
+            audio_latent_channels=4,
+            patch_size=(1, 2, 2),
+        )
+
+    noise, video, audio = draw()
+    held, video_h, audio_h = draw()
+    held = hold_first_keyframe(held, ("first", "first_hold"))
+    assert torch.equal(video, video_h) and torch.equal(audio, audio_h)
+    assert torch.equal(held, torch.cat([noise, noise]))
