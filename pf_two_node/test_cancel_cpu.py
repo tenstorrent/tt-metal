@@ -22,9 +22,16 @@ GEOM = None
 
 
 def d_rx(credit):
-    sys.path.insert(0, D_TREE)
-    from models.demos.blackhole.deepseek_v41_flash.tt import two_node_recv as R
+    import importlib.util
+
+    if D_TREE not in sys.path:
+        sys.path.append(D_TREE)
     from models.demos.blackhole.deepseek_v41_flash.tt import two_node_zc as ZC
+
+    # (the receiver under test by FILE: another test may have imported a different D tree's package first)
+    spec = importlib.util.spec_from_file_location("two_node_recv_cr", os.path.join(D_TREE, "models/demos/blackhole/deepseek_v41_flash/tt/two_node_recv.py"))
+    R = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(R)
 
     rx = R.DReceiver(port=0, host="127.0.0.1", ns=2, credit=credit, log=lambda *_: None)
     rx.zc_geom = ZC.default_geometry(users_per_row=4, cols=8, ring_rows=288)
