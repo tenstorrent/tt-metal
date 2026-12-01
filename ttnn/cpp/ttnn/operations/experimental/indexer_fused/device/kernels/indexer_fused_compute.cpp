@@ -6,8 +6,8 @@
 //   kw_send(k)      k START rows -> cb_kw_send (exchange dtype)
 //   kw_partial(w)   re-pushed band @ weights_proj -> cb_w_partial (R x Hw fp32)
 //   kw_send(w)      w START rows
-//   relay(k)        RELAY rows FWD then BWD: partial + arrival -> cb_kw_send (early_k_relay: right after the k
-//                   STARTs, before the w partial, so the chain does not wait behind it); the partial is copied into
+//   relay(k)        RELAY rows FWD then BWD: partial + arrival -> cb_kw_send, right after the k STARTs and
+//                   before the w partial, so the chain does not wait behind it; the partial is copied into
 //                   cb_relay_acc before the arrival lands, the arrival is added in the packer (fp32 L1 accumulation)
 //   combine(k)      FIN rows, one DEST window per row: the fp32 partial (unpack-to-dest), each arrival added in DEST
 //                   as I @ arrival as soon as it lands (fewer hops first), the key LayerNorm in place (SFPU, then
@@ -79,7 +79,6 @@ constexpr uint32_t cb_trans = get_compile_time_arg_val(ct::CB_TRANS);
 constexpr uint32_t cb_rot_ext = get_compile_time_arg_val(ct::CB_ROT_EXT);
 constexpr uint32_t cb_rope_in = get_compile_time_arg_val(ct::CB_ROPE_IN);
 constexpr uint32_t cb_k_norm = get_compile_time_arg_val(ct::CB_K_NORM);
-constexpr bool early_k_relay = get_compile_time_arg_val(ct::EARLY_K_RELAY) != 0;
 constexpr uint32_t cb_relay_acc = get_compile_time_arg_val(ct::CB_RELAY_ACC);
 constexpr uint32_t num_k_blocks = Kt_a / kb_a;
 // The identity tile (I @ arrival) for the in-DEST k sum; the reader fills it.
@@ -229,9 +228,8 @@ ALWI void reuse_bcast_row_tile(uint32_t cb, uint32_t itile, uint32_t idst) {
 // * gamma and + beta on the FPU with the DEST tile as SrcA and the row-broadcast affine tile as SrcB.
 // Raw LLK: replaces ckl::reduce (x2), ckl::sub, ckl::square, ckl::mul (x2), ckl::add, i.e. seven CB round trips of
 // R x 4 fp32 tiles through cb_k_sum / cb_k_cent / cb_ln_stat, with one DEST window; no helper keeps a row in DEST
-// across a row reduce, and DestReuseBinary has no broadcast CB operand. Measured (Perf 2): FIN + LN on one core
-// 3664 -> 2549 ns; Kimi A side alone 26.14 / 27.88 -> 24.47 / 26.71 us; Kimi Linear 1 link 35.45 / 45.01 -> 34.82
-// / 43.19.
+// across a row reduce, and DestReuseBinary has no broadcast CB operand. FIN + LayerNorm on one core is about 1.4x
+// faster this way.
 ALWI void key_ln_dest() {
     MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
     MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::calculate_key_ln<eps_bits>, 0, VectorMode::RC_custom)));
@@ -269,7 +267,7 @@ ALWI void kw_partial(Buf& band, Buf& w, Buf& out, uint32_t cols, uint32_t out_cb
         ckl::NoIn0Source,
         ckl::NoIn1BaseOffset,
         true>(band, w, out, out, ckl::MatmulBlockShape::of(R, 1, 1, cols, kb_a, num_k_blocks));
-    // The Interm + packer_l1_acc path leaves the packer accumulating into L1 (matmul_block_helpers.inl:414) and the
+    // The Interm + packer_l1_acc path leaves the packer accumulating into L1 (indexer_fused_matmul_block.hpp) and the
     // helper has no reset; every later pack of this kernel must overwrite.
     pack_reconfig_l1_acc(0);
     cb_push_back(out_cb, R * cols);
@@ -283,9 +281,6 @@ void kernel_main() {
     if (rows == 0) {
         return;
     }
-#ifdef IF_ABL_A
-    return;
-#endif
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_hidden_band, cb_wk_block, cb_k_partial);
 
@@ -353,9 +348,7 @@ void kernel_main() {
             }
         }
     };
-    if constexpr (early_k_relay) {
-        k_relays();
-    }
+    k_relays();
     // ---- w partial, w STARTs ----
     {
         DeviceZoneScopedN("a_wmm");
@@ -367,9 +360,6 @@ void kernel_main() {
         }
     }
     DeviceZoneScopedN("a_comb");
-    if constexpr (!early_k_relay) {
-        k_relays();
-    }
     // ---- k FIN rows: one DEST window per row: fp32 sum, key LayerNorm, affine -> cache (rope_hadamard: cb_k_norm)
     // ----
     {

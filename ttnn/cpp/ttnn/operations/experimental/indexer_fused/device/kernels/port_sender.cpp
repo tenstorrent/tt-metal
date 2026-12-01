@@ -51,9 +51,6 @@ void kernel_main() {
     if (!active) {
         return;
     }
-#ifdef IF_ABL_A
-    return;
-#endif
     const uint32_t ready_addr = get_arg_val<uint32_t>(rt::READY_ADDR);
     const uint32_t ready_x = get_arg_val<uint32_t>(rt::READY_X);
     const uint32_t ready_y = get_arg_val<uint32_t>(rt::READY_Y);

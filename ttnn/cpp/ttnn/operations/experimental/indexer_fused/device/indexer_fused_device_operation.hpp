@@ -41,7 +41,7 @@ struct IndexerFusedDeviceOperation {
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
 };
 
-// The planner inputs of a call (everything Plan.__init__ reads except free L1).
+// The planner inputs of a call (everything its geometry depends on, without the L1 budget).
 planner::PlanInputs plan_inputs_of(
     const IndexerFusedParams& attrs,
     const Tensor& hidden_states,

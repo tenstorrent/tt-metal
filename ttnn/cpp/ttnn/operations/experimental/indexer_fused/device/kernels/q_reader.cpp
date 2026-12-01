@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Q reader: per K-block the multicast Rb x kb_q block of qr (receive credit only: a sender wrote it) and, unless the
-// Q writer streams it (wqb_on_writer), this core's kb_q x C block of wq_b from DRAM. rope_hadamard: then the
-// multicast rotation, trans_matrix and cos / sin row chunks (credit only).
+// Q reader: per K-block the multicast Rb x kb_q block of qr (receive credit only: a sender wrote it) and this core's
+// kb_q x C block of wq_b from DRAM. rope_hadamard: then the multicast rotation, trans_matrix and cos / sin row chunks
+// (credit only).
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
@@ -35,8 +35,6 @@ void kernel_main() {
     constexpr uint32_t cb_rot = get_compile_time_arg_val(ct::CB_ROT);
     constexpr uint32_t cb_trans = get_compile_time_arg_val(ct::CB_TRANS);
     constexpr uint32_t rope_rows = get_compile_time_arg_val(ct::ROPE_ROWS);
-    constexpr bool wqb_on_writer = get_compile_time_arg_val(ct::WQB_ON_WRITER) != 0;
-    constexpr uint32_t wqb_read_ahead = get_compile_time_arg_val(ct::WQB_READ_AHEAD);
     constexpr uint32_t col_stride = get_compile_time_arg_val(ct::COL_STRIDE);
     constexpr auto wqb_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto mc =
@@ -47,56 +45,18 @@ void kernel_main() {
     const uint32_t n0 = get_arg_val<uint32_t>(indexer_fused::q_core_rt::N0);
     const auto wqb = TensorAccessor(wqb_args, wqb_addr, wqb_tile_bytes);
 
-#ifdef IF_ABL_Q
-    return;
-#endif
     Noc noc;
     auto pipe = mc.receiver(noc);
     DeviceZoneScopedN("q_rd");
-    if constexpr (wqb_on_writer) {
-        for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
-            cb_reserve_back(cb_qr_block, Rb * kb_q);
-            pipe.receive(kb);
-            cb_push_back(cb_qr_block, Rb * kb_q);
-        }
-    } else if constexpr (wqb_read_ahead > 1) {
-        // wqb_read_ahead wq_b blocks in flight; each qr round is acked before (not after) the wq_b barrier
-        indexer_fused::WqbStream<
-            cb_wqb_block,
-            kb_q,
-            C,
-            Nq_t,
-            num_k_blocks,
-            wqb_tile_bytes,
-            wqb_read_ahead,
-            col_stride,
-            decltype(wqb)>
-            wq(wqb, n0);
-        wq.prime();
-        for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
-            cb_reserve_back(cb_qr_block, Rb * kb_q);
-            pipe.receive(kb);
-            cb_push_back(cb_qr_block, Rb * kb_q);
-            wq.refill();
-            wq.land(kb);
-            wq.refill();
-        }
-        wq.finish();
-    } else {
-        for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
-            cb_reserve_back(cb_wqb_block, kb_q * C);
-#ifndef IF_ABL_WQB
-            indexer_fused::issue_wqb_block<kb_q, C, Nq_t, wqb_tile_bytes, col_stride>(
-                wqb, n0, kb, get_write_ptr(cb_wqb_block));
-#endif
-            cb_reserve_back(cb_qr_block, Rb * kb_q);
-#ifndef IF_ABL_QR
-            pipe.receive(kb);
-#endif
-            cb_push_back(cb_qr_block, Rb * kb_q);
-            noc_async_read_barrier();
-            cb_push_back(cb_wqb_block, kb_q * C);
-        }
+    for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
+        cb_reserve_back(cb_wqb_block, kb_q * C);
+        indexer_fused::issue_wqb_block<kb_q, C, Nq_t, wqb_tile_bytes, col_stride>(
+            wqb, n0, kb, get_write_ptr(cb_wqb_block));
+        cb_reserve_back(cb_qr_block, Rb * kb_q);
+        pipe.receive(kb);
+        cb_push_back(cb_qr_block, Rb * kb_q);
+        noc_async_read_barrier();
+        cb_push_back(cb_wqb_block, kb_q * C);
     }
     if constexpr (rope) {
         uint32_t round = num_k_blocks;

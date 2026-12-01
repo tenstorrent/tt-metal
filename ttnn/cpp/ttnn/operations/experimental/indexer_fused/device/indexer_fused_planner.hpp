@@ -25,19 +25,15 @@ namespace ttnn::operations::experimental::indexer_fused::planner {
 
 // ---- Fixed blocking constants ----
 constexpr uint32_t kHeadDim = 128;  // D
-constexpr uint32_t kQGridX = 8;     // Q_GRID: Q rectangle at logical (0, 1)
+constexpr uint32_t kQGridX = 8;     // Q rectangle width, at logical (0, 1)
 constexpr uint32_t kQGridYMax = 8;
 constexpr uint32_t kKbQMax = 4;
 constexpr uint32_t kKbAMax = 14;
 constexpr uint32_t kDepthQ = 2;
-constexpr uint32_t kDepthWqb = 1;  // q writer's wq_b depth ct arg (WQB_ON_WRITER is off, so unused by it)
 constexpr uint32_t kDepthA = 2;
 constexpr uint32_t kDepthWpMax = 4;
 constexpr uint32_t kDepthPort = 8;
-constexpr bool kEarlyKRelay = true;  // kernel ct arg EARLY_K_RELAY; solve_blocking deepens cb_wp_block
-constexpr bool kWqbOnWriter = false;
-constexpr uint32_t kWqbReadAhead = 1;
-constexpr uint32_t kWqbNoc1Bank = 4;  // WQB_NOC1_BANKS = (4,), bank_stride map only
+constexpr uint32_t kWqbNoc1Bank = 4;  // half of this bank's Q cores read wq_b on NOC1 (bank-strided columns only)
 constexpr uint32_t kRopeRowsMax = 2;
 constexpr uint32_t kDepthRope = 2;
 constexpr uint32_t kRopeK = 6;
@@ -48,6 +44,8 @@ constexpr uint32_t kMailboxSlotBytes = 16;
 constexpr uint32_t kMetaStride = 64;
 constexpr uint32_t kDescBytes = 32;
 constexpr uint32_t kL1Reserve = 64 * 1024;
+constexpr uint32_t kQSubblockDestLimit =
+    4;  // fp32 DEST tiles of a q subblock (the Q matmul always accumulates in fp32)
 // Exchange entries travel as bf16 (EXCHANGE_DTYPE); qr and [wk | wp] multicasts and their senders on NoC1.
 constexpr tt::tt_metal::DataType kExchangeDtype = tt::tt_metal::DataType::BFLOAT16;
 constexpr tt::tt_metal::NOC kQrMcastNoc = tt::tt_metal::NOC::NOC_1;
@@ -65,7 +63,7 @@ struct CallDtypes {
     tt::tt_metal::DataType affine;
 };
 
-// Inputs of the geometry: everything Plan.__init__ reads except free L1.
+// Inputs of the geometry: everything it depends on, without the L1 budget.
 struct PlanInputs {
     uint32_t mesh_rows, mesh_cols;
     uint32_t grid_x, grid_y;  // compute_with_storage_grid_size()
@@ -126,7 +124,7 @@ struct Plan {
 constexpr uint32_t port_index(uint32_t dir, uint32_t link) { return (2 * link) + dir; }
 
 // One locally allocated CB of a group: id, dtype, pages and page size (0: one tile of dtype). The single source of
-// the CB sizes, read by the L1 budget (solve_blocking) and by the program factory (_q_cbs / _a_cbs).
+// the CB sizes, read by the L1 budget (solve_blocking) and by the program factory (q_cbs / a_cbs).
 struct CbSpec {
     uint32_t id;
     tt::tt_metal::DataType dtype;
@@ -144,7 +142,10 @@ std::vector<CbSpec> a_cbs(const Plan& plan, uint32_t depth_wp);
 // allocated): throws std::invalid_argument when the Q block or the A band does not fit.
 Blocking solve_blocking(const PlanInputs& inputs, uint64_t free_l1);
 
-// The memoized plan of (inputs, blocking); TT_FATALs where Plan.__init__ asserts.
+// Whether a solved blocking still fits `free_l1`.
+bool blocking_fits(const PlanInputs& inputs, const Blocking& blocking, uint64_t free_l1);
+
+// The memoized plan of (inputs, blocking).
 const Plan& plan_for(const PlanInputs& inputs, const Blocking& blocking);
 
 // The largest divisor of n at most cap (1 when none larger); TT_FATALs on a zero argument.
@@ -164,7 +165,7 @@ std::array<uint32_t, 2> st_of(uint32_t row, uint32_t col, uint32_t sp_axis);
 // [num_cells * scratch_tiles * 32, 32].
 tt::tt_metal::TensorSpec exchange_scratch_spec(const Plan& plan);
 
-// Tile offsets inside a cell's scratch shard (Exchange.off_send / off_land).
+// Tile offsets inside a cell's scratch shard: the send area, then the landing areas.
 constexpr uint32_t kSendOffsetTiles = 0;
 // part 0 = k, 1 = w; dir FWD / BWD.
 uint32_t landing_offset_tiles(const Plan& plan, uint32_t part, uint32_t dir);

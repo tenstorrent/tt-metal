@@ -49,7 +49,6 @@ void kernel_main() {
     constexpr uint32_t mailbox_slot_bytes = get_compile_time_arg_val(ct::MAILBOX_SLOT_BYTES);
     constexpr uint32_t meta_head_bytes = get_compile_time_arg_val(ct::META_HEAD_BYTES);
     constexpr uint32_t depth = get_compile_time_arg_val(ct::DEPTH);
-    constexpr bool early_k_relay = get_compile_time_arg_val(ct::EARLY_K_RELAY) != 0;
     constexpr auto pos_args = TensorAccessorArgs<ct::COUNT>();
     constexpr uint32_t max_entries = 2 * R;
 
@@ -77,9 +76,6 @@ void kernel_main() {
     if (!active) {
         return;
     }
-#ifdef IF_ABL_A
-    return;
-#endif
 
     cb_reserve_back(cb_port_meta, 1);
     const uint32_t meta = get_write_ptr(cb_port_meta);
@@ -122,12 +118,7 @@ void kernel_main() {
         const uint32_t r0 = c * R;
         const uint32_t rows = r0 >= S_t ? 0 : (S_t - r0 < R ? S_t - r0 : R);
         for_each_send(
-            geo,
-            r0,
-            rows,
-            Hw,
-            early_k_relay,
-            [&](uint32_t part, uint32_t i, uint32_t, uint32_t dir, uint32_t n, uint32_t o) {
+            geo, r0, rows, Hw, [&](uint32_t part, uint32_t i, uint32_t, uint32_t dir, uint32_t n, uint32_t o) {
                 if (dir != my_dir) {
                     return;
                 }

@@ -4,7 +4,11 @@
 #include "indexer_fused_device_operation.hpp"
 
 #include <array>
+#include <stdexcept>
 #include <string_view>
+#include <utility>
+
+#include <fmt/format.h>
 
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -17,35 +21,48 @@ using namespace tt::tt_metal;
 
 namespace {
 
+// A caller error: reaches Python as ValueError.
+template <typename... Args>
+void require(bool ok, fmt::format_string<Args...> message, Args&&... args) {
+    if (!ok) {
+        throw std::invalid_argument(fmt::format(message, std::forward<Args>(args)...));
+    }
+}
+
 // A given output must be exactly the tensor the op would allocate.
-void check_given_output(const std::optional<Tensor>& given, const TensorSpec& spec, std::string_view name) {
+void check_given_output(
+    const std::optional<Tensor>& given, const TensorSpec& spec, const Tensor& hidden_states, std::string_view name) {
     if (!given.has_value()) {
         return;
     }
+    require(
+        given->device() == hidden_states.device(),
+        "indexer_fused: output_tensor ({}) must be on the mesh of hidden_states",
+        name);
     const TensorSpec& g = given->tensor_spec();
-    TT_FATAL(
+    require(
         g.logical_shape() == spec.logical_shape(),
         "indexer_fused: output_tensor ({}) shape {} does not match {}",
         name,
         g.logical_shape(),
         spec.logical_shape());
-    TT_FATAL(
+    require(
         g.data_type() == spec.data_type(),
         "indexer_fused: output_tensor ({}) dtype {} does not match {}",
         name,
         g.data_type(),
         spec.data_type());
-    TT_FATAL(
+    require(
         g.layout() == spec.layout(),
         "indexer_fused: output_tensor ({}) layout {} does not match {}",
         name,
         g.layout(),
         spec.layout());
-    TT_FATAL(
+    require(
         g.tensor_layout() == spec.tensor_layout(),
         "indexer_fused: output_tensor ({}) tile does not match the op's",
         name);
-    TT_FATAL(
+    require(
         g.memory_config() == spec.memory_config(),
         "indexer_fused: output_tensor ({}) memory_config {} does not match {}",
         name,
@@ -74,10 +91,10 @@ void refuse_in_place(const IndexerFusedInputs& t, const std::optional<Tensor>& g
         &t.valid_global,
         &t.scratch};
     for (const Tensor* in : inputs) {
-        TT_FATAL(in->buffer() != out, "indexer_fused: output_tensor ({}) must not share a buffer with an input", name);
+        require(in->buffer() != out, "indexer_fused: output_tensor ({}) must not share a buffer with an input", name);
     }
     for (const auto* opt : {&t.cos_matrix, &t.sin_matrix, &t.trans_matrix, &t.rotation}) {
-        TT_FATAL(
+        require(
             !opt->has_value() || (*opt)->buffer() != out,
             "indexer_fused: output_tensor ({}) must not share a buffer with an input",
             name);
@@ -87,7 +104,7 @@ void refuse_in_place(const IndexerFusedInputs& t, const std::optional<Tensor>& g
 // The exchange scratch is the call's own memory: on the call's mesh and sharing no memory (buffer type and per-bank
 // address range) with an input or an output. Checked on every call, hits included: the key holds its spec only.
 void refuse_shared_scratch(const IndexerFusedInputs& t) {
-    TT_FATAL(
+    require(
         t.scratch.device() == t.hidden_states.device(),
         "indexer_fused: scratch_tensor must be on the mesh of hidden_states");
     const Buffer* scratch = t.scratch.buffer();
@@ -115,11 +132,11 @@ void refuse_shared_scratch(const IndexerFusedInputs& t) {
           &t.slot_idx,
           &t.kv_actual_global,
           &t.valid_global}) {
-        TT_FATAL(!overlaps(*in), "indexer_fused: scratch_tensor must not share memory with an input");
+        require(!overlaps(*in), "indexer_fused: scratch_tensor must not share memory with an input");
     }
     for (const auto* opt :
          {&t.cos_matrix, &t.sin_matrix, &t.trans_matrix, &t.rotation, &t.q_output, &t.weights_output}) {
-        TT_FATAL(
+        require(
             !opt->has_value() || !overlaps(**opt),
             "indexer_fused: scratch_tensor must not share memory with an input or an output");
     }
@@ -127,11 +144,11 @@ void refuse_shared_scratch(const IndexerFusedInputs& t) {
 
 void validate_outputs(const IndexerFusedParams& attrs, const IndexerFusedInputs& t) {
     const auto specs = IndexerFusedDeviceOperation::compute_output_specs(attrs, t);
-    check_given_output(t.q_output, specs[0], "q");
-    check_given_output(t.weights_output, specs[1], "weights");
+    check_given_output(t.q_output, specs[0], t.hidden_states, "q");
+    check_given_output(t.weights_output, specs[1], t.hidden_states, "weights");
     refuse_in_place(t, t.q_output, "q");
     refuse_in_place(t, t.weights_output, "weights");
-    TT_FATAL(
+    require(
         !t.q_output.has_value() || !t.weights_output.has_value() || t.q_output->buffer() != t.weights_output->buffer(),
         "indexer_fused: output_tensor q and weights must not share a buffer");
 }
@@ -199,7 +216,7 @@ void IndexerFusedDeviceOperation::validate_on_program_cache_miss(
     validate_outputs(attrs, t);
     refuse_shared_scratch(t);
     const TensorSpec scratch_spec = planner::exchange_scratch_spec(plan_of(attrs, t));
-    TT_FATAL(
+    require(
         t.scratch.tensor_spec() == scratch_spec,
         "indexer_fused: scratch_tensor spec {} does not match the plan's {}",
         t.scratch.tensor_spec(),
@@ -241,9 +258,7 @@ ttsl::hash::hash_t IndexerFusedDeviceOperation::compute_program_hash(
         t.slot_idx.tensor_spec(),
         t.kv_actual_global.tensor_spec(),
         t.valid_global.tensor_spec(),
-        t.scratch.tensor_spec(),
-        t.q_output.has_value(),
-        t.weights_output.has_value());
+        t.scratch.tensor_spec());
     for (const auto* opt : {&t.cos_matrix, &t.sin_matrix, &t.trans_matrix, &t.rotation}) {
         hash = ttsl::hash::hash_objects(hash, opt->has_value());
         if (opt->has_value()) {
