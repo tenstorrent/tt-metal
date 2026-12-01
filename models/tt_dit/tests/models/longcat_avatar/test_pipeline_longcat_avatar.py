@@ -5,18 +5,21 @@
 import json
 import math
 import os
+import subprocess
 import time
 
 import librosa
 import numpy as np
 import pytest
 import torch
+from diffusers.utils import load_image
 from loguru import logger
 
 import ttnn
 
 from ....parallel.config import DiTParallelConfig, ParallelFactor
-from ....pipelines.longcat_avatar.pipeline_longcat_avatar import LongCatAvatarPipeline
+from ....pipelines.longcat_avatar import pipeline_longcat_avatar as pipeline_module
+from ....pipelines.longcat_avatar.pipeline_longcat_avatar import LongCatAvatarPipeline, condition_shape
 from ....utils.check import assert_quality
 from ....utils.test import line_params_req_exact_devices, ring_params_req_exact_devices
 
@@ -25,6 +28,10 @@ BASE_CHECKPOINT_DIR = os.environ.get("LONGCAT_VIDEO_DIR", "")
 EXAMPLE_DIR = os.environ.get("LONGCAT_AVATAR_EXAMPLES", "")
 OUTPUT_DIR = os.environ.get("LONGCAT_AVATAR_OUTPUT", "longcat_avatar_out")
 CHECK_VAE = os.environ.get("LONGCAT_AVATAR_CHECK_VAE", "0") == "1"
+# python of an environment with audio-separator (see separate_vocals.py)
+SEPARATOR_PYTHON = os.environ.get("LONGCAT_AVATAR_SEPARATOR_PYTHON", "")
+# the example clip opens with about 5 s of music before the speech
+AUDIO_START = float(os.environ.get("LONGCAT_AVATAR_AUDIO_START", "5.0"))
 FPS = 25
 
 
@@ -56,16 +63,27 @@ def _write_video(path: str, frames: np.ndarray, speech: np.ndarray, sample_rate:
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize("num_frames", [93])
-def test_longcat_avatar_pipeline_at2v(
+@pytest.mark.parametrize("mode", ["at2v", "ai2v"])
+def test_longcat_avatar_pipeline(
     mesh_device: ttnn.MeshDevice,
     sp_axis: int,
     tp_axis: int,
     num_links: int,
     topology: ttnn.Topology,
     num_frames: int,
+    mode: str,
 ) -> None:
     if not (CHECKPOINT_DIR and BASE_CHECKPOINT_DIR and EXAMPLE_DIR):
         pytest.skip("set LONGCAT_AVATAR_DIR, LONGCAT_VIDEO_DIR and LONGCAT_AVATAR_EXAMPLES")
+
+    with open(os.path.join(EXAMPLE_DIR, "single_example_1.json")) as f:
+        example = json.load(f)
+    audio_path = os.path.join(EXAMPLE_DIR, "single", os.path.basename(example["cond_audio"]["person1"]))
+    image = None
+    height, width = 480, 832
+    if mode == "ai2v":
+        image = load_image(os.path.join(EXAMPLE_DIR, "single", os.path.basename(example["cond_image"])))
+        height, width = condition_shape(image)
 
     parallel_config = DiTParallelConfig(
         cfg_parallel=ParallelFactor(mesh_axis=0, factor=1),
@@ -79,26 +97,42 @@ def test_longcat_avatar_pipeline_at2v(
         topology=topology,
         checkpoint_dir=CHECKPOINT_DIR,
         base_checkpoint_dir=BASE_CHECKPOINT_DIR,
+        height=height,
+        width=width,
         num_frames=num_frames,
     )
 
-    with open(os.path.join(EXAMPLE_DIR, "single_example_1.json")) as f:
-        example = json.load(f)
-    audio_path = os.path.join(EXAMPLE_DIR, "single", os.path.basename(example["cond_audio"]["person1"]))
+    # the conditioning uses the separated vocals and the video keeps the original mix, as upstream does
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    vocals_path = audio_path
+    if SEPARATOR_PYTHON:
+        vocals_path = os.path.join(OUTPUT_DIR, os.path.splitext(os.path.basename(audio_path))[0] + "_vocals.wav")
+        if not os.path.exists(vocals_path):
+            script = os.path.join(os.path.dirname(pipeline_module.__file__), "separate_vocals.py")
+            subprocess.run([SEPARATOR_PYTHON, script, CHECKPOINT_DIR, audio_path, vocals_path], check=True)
+    else:
+        logger.warning("LONGCAT_AVATAR_SEPARATOR_PYTHON is not set, conditioning on the unseparated audio")
 
-    # upstream pads the speech to the clip length + 1 s before encoding; vocal separation is not applied here
+    # upstream pads the speech to the clip length + 1 s before encoding
     sample_rate = 16000
-    speech, _ = librosa.load(audio_path, sr=sample_rate)
     target = num_frames / FPS + 1.0
-    speech = np.append(speech, np.zeros(max(0, math.ceil((target - len(speech) / sample_rate) * sample_rate))))
+
+    def load(path: str) -> np.ndarray:
+        y, _ = librosa.load(path, sr=sample_rate, offset=AUDIO_START, duration=target)
+        return np.append(y, np.zeros(max(0, math.ceil(target * sample_rate) - len(y))))
+
+    speech, mix = load(vocals_path), load(audio_path)
     audio_emb = pipe.audio_windows(pipe.encode_audio(speech, fps=FPS, sample_rate=sample_rate), num_frames)
 
-    latents = pipe.generate_at2v(example["prompt"], audio_emb, output_type="latent")
+    if mode == "ai2v":
+        latents = pipe.generate_ai2v(example["prompt"], image, audio_emb, output_type="latent")
+    else:
+        latents = pipe.generate_at2v(example["prompt"], audio_emb, output_type="latent")
     for run in ("cold", "warm"):
         t0 = time.time()
         frames = pipe.decode(latents)
         logger.info(f"VAE decode ({run}) {time.time() - t0:.1f} s")
-    assert frames.shape == (num_frames, 480, 832, 3)
+    assert frames.shape == (num_frames, height, width, 3)
 
     if CHECK_VAE:
         t0 = time.time()
@@ -106,7 +140,6 @@ def test_longcat_avatar_pipeline_at2v(
         logger.info(f"host VAE decode {time.time() - t0:.1f} s")
         assert_quality(torch.from_numpy(expected).float(), torch.from_numpy(frames).float(), pcc=0.99)
 
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    out = os.path.join(OUTPUT_DIR, "at2v_single_example_1.mp4")
-    _write_video(out, frames, speech, sample_rate)
+    out = os.path.join(OUTPUT_DIR, f"{mode}_single_example_1.mp4")
+    _write_video(out, frames, mix, sample_rate)
     logger.info(f"wrote {out}")

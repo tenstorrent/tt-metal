@@ -15,6 +15,7 @@ import re
 import time
 
 import numpy as np
+import PIL.Image
 import torch
 import torch.nn.functional as F
 from diffusers import AutoencoderKLWan, FlowMatchEulerDiscreteScheduler
@@ -40,6 +41,23 @@ WHISPER_ENC_CHUNK = 3000
 
 def _prompt_clean(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
+
+
+# upstream ASPECT_RATIO_627 (480p buckets, longcat_video/utils/bukcet_config.py): h / w -> (h, w)
+BUCKETS_480P = {
+    0.26: (320, 1216), 0.31: (352, 1120), 0.38: (384, 1024), 0.43: (416, 960), 0.52: (448, 864),
+    0.58: (480, 832), 0.67: (512, 768), 0.74: (544, 736), 0.86: (576, 672), 0.95: (608, 640),
+    1.05: (640, 608), 1.17: (672, 576), 1.29: (704, 544), 1.35: (736, 544), 1.50: (768, 512),
+    1.67: (800, 480), 1.73: (832, 480), 2.00: (896, 448), 2.31: (960, 416), 2.58: (992, 384),
+    2.75: (1056, 384), 3.09: (1088, 352), 3.70: (1184, 320), 3.80: (1216, 320), 3.90: (1248, 320),
+    4.00: (1280, 320),
+}  # fmt: skip
+
+
+def condition_shape(image: PIL.Image.Image) -> tuple[int, int]:
+    """(height, width) of the 480p bucket closest to the image's aspect ratio (upstream ``get_condition_shape``)."""
+    ratio = image.height / image.width
+    return BUCKETS_480P[min(BUCKETS_480P, key=lambda r: abs(r - ratio))]
 
 
 def distill_sigmas(num_steps: int = NUM_DISTILL_STEPS) -> torch.Tensor:
@@ -179,6 +197,15 @@ class LongCatAvatarPipeline:
         return mean, std
 
     @torch.no_grad()
+    def encode_image(self, image: PIL.Image.Image) -> torch.Tensor:
+        """Reference image -> normalized first-frame latent [1, 16, 1, H, W] (host VAE encoder, distribution mode)."""
+        height, width, _ = self.video_size
+        pixels = self.video_processor.preprocess(image, height=height, width=width, resize_mode="crop")
+        latent = self.vae.encode(pixels.float()[:, :, None]).latent_dist.mode()
+        mean, std = self._latent_stats()
+        return (latent - mean) / std
+
+    @torch.no_grad()
     def decode(self, latents: torch.Tensor) -> np.ndarray:
         """Normalized latents [1, 16, T, H, W] -> uint8 frames [F, H, W, 3], on device."""
         with self.vae_ccl_manager.transient_ping_pong_buffers():
@@ -196,6 +223,58 @@ class LongCatAvatarPipeline:
     # sampling
     # -----------------------------------------------------------------------------------------------------------------
 
+    def _noise(self, seed: int) -> torch.Tensor:
+        height, width, num_frames = self.video_size
+        assert (num_frames - 1) % self.vae_scale_temporal == 0, "num_frames - 1 must be divisible by 4"
+        T = (num_frames - 1) // self.vae_scale_temporal + 1
+        H, W = height // self.vae_scale_spatial, width // self.vae_scale_spatial
+        generator = torch.Generator().manual_seed(seed)
+        return torch.randn((1, self.config["in_channels"], T, H, W), generator=generator, dtype=torch.float32)
+
+    def _denoise(
+        self,
+        prompt: str,
+        audio_emb: torch.Tensor,
+        latents: torch.Tensor,
+        num_cond_latents: int,
+        num_inference_steps: int,
+        output_type: str,
+    ) -> np.ndarray | torch.Tensor:
+        """Distilled sampling of ``latents``; the first ``num_cond_latents`` latent frames stay fixed (timestep 0)."""
+        t0 = time.time()
+        prompt_embeds, prompt_mask = self.encode_prompt(prompt)
+        logger.info(f"umT5 {time.time() - t0:.1f} s")
+
+        self.scheduler.set_timesteps(num_inference_steps, sigmas=distill_sigmas(num_inference_steps))
+        inputs = {}
+        for phase, model in self.transformers.items():
+            ctx = model.get_context(tuple(latents.shape[2:]), num_cond_latents)
+            prompt_tt = model.prepare_text(prompt_embeds, prompt_mask)
+            audio_tt = model.prepare_audio(audio_emb, ctx.latent_shape[0])
+            inputs[phase] = (ctx, prompt_tt, audio_tt)
+
+        t0 = time.time()
+        n = num_cond_latents
+        for i, t in enumerate(self.scheduler.timesteps):
+            phase = "mix" if i < ref.DISTILL_MIX_STEPS else "opsd"
+            model = self.transformers[phase]
+            ctx, prompt_tt, audio_tt = inputs[phase]
+            ts = time.time()
+            mods, final = model.prepare_modulation(float(t))
+            x = model._sp_tensor(model.patchify(latents.to(torch.bfloat16)))
+            out = model.forward_device(x, prompt_tt, audio_tt, mods, final, ctx)
+            noise_pred = model.unpatchify(ttnn.to_torch(ttnn.get_device_tensors(out)[0]), ctx).float()
+            latents[:, :, n:] = self.scheduler.step(-noise_pred[:, :, n:], t, latents[:, :, n:], return_dict=False)[0]
+            logger.info(f"step {i} ({phase}, t={float(t):.1f}) {time.time() - ts:.2f} s")
+        logger.info(f"denoising {time.time() - t0:.1f} s")
+
+        if output_type == "latent":
+            return latents
+        t0 = time.time()
+        frames = self.decode(latents)
+        logger.info(f"VAE decode {time.time() - t0:.1f} s")
+        return frames
+
     @torch.no_grad()
     def generate_at2v(
         self,
@@ -207,42 +286,23 @@ class LongCatAvatarPipeline:
         output_type: str = "np",
     ) -> np.ndarray | torch.Tensor:
         """Text + audio to video. ``audio_emb``: per-frame windows [1, num_frames, 5, 5, 1280]."""
-        height, width, num_frames = self.video_size
-        assert (num_frames - 1) % self.vae_scale_temporal == 0, "num_frames - 1 must be divisible by 4"
-        t0 = time.time()
-        prompt_embeds, prompt_mask = self.encode_prompt(prompt)
-        logger.info(f"umT5 {time.time() - t0:.1f} s")
+        return self._denoise(prompt, audio_emb, self._noise(seed), 0, num_inference_steps, output_type)
 
-        T = (num_frames - 1) // self.vae_scale_temporal + 1
-        H, W = height // self.vae_scale_spatial, width // self.vae_scale_spatial
-        generator = torch.Generator().manual_seed(seed)
-        latents = torch.randn((1, self.config["in_channels"], T, H, W), generator=generator, dtype=torch.float32)
-
-        self.scheduler.set_timesteps(num_inference_steps, sigmas=distill_sigmas(num_inference_steps))
-        inputs = {}
-        for phase, model in self.transformers.items():
-            ctx = model.get_context((T, H, W))
-            prompt_tt = model.prepare_text(prompt_embeds, prompt_mask)
-            audio_tt = model.prepare_audio(audio_emb, ctx.latent_shape[0])
-            inputs[phase] = (ctx, prompt_tt, audio_tt)
-
-        t0 = time.time()
-        for i, t in enumerate(self.scheduler.timesteps):
-            phase = "mix" if i < ref.DISTILL_MIX_STEPS else "opsd"
-            model = self.transformers[phase]
-            ctx, prompt_tt, audio_tt = inputs[phase]
-            ts = time.time()
-            mods, final = model.prepare_modulation(float(t))
-            x = model._sp_tensor(model.patchify(latents.to(torch.bfloat16)))
-            out = model.forward_device(x, prompt_tt, audio_tt, mods, final, ctx)
-            noise_pred = model.unpatchify(ttnn.to_torch(ttnn.get_device_tensors(out)[0]), ctx).float()
-            latents = self.scheduler.step(-noise_pred, t, latents, return_dict=False)[0]
-            logger.info(f"step {i} ({phase}, t={float(t):.1f}) {time.time() - ts:.2f} s")
-        logger.info(f"denoising {time.time() - t0:.1f} s")
-
-        if output_type == "latent":
-            return latents
-        t0 = time.time()
-        frames = self.decode(latents)
-        logger.info(f"VAE decode {time.time() - t0:.1f} s")
-        return frames
+    @torch.no_grad()
+    def generate_ai2v(
+        self,
+        prompt: str,
+        image: PIL.Image.Image,
+        audio_emb: torch.Tensor,
+        *,
+        num_inference_steps: int = NUM_DISTILL_STEPS,
+        seed: int = 42,
+        output_type: str = "np",
+    ) -> np.ndarray | torch.Tensor:
+        """Text + audio + reference image (the first frame) to video. The pipeline must be built for
+        ``condition_shape(image)``."""
+        height, width, _ = self.video_size
+        assert condition_shape(image) == (height, width), f"build the pipeline for {condition_shape(image)}"
+        latents = self._noise(seed)
+        latents[:, :, :1] = self.encode_image(image)
+        return self._denoise(prompt, audio_emb, latents, 1, num_inference_steps, output_type)
