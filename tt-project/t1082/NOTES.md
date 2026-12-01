@@ -4,7 +4,7 @@ Serves obligation o359 (user message 2011, chat c3897f6). A measure only: no cod
 Cells: stack10-ldds, stack10-ldss, stack10-ddss (10 s chain clip), stack4-dsss (4 s answer clip). Times below are PST.
 Also serves part 1 of obligation o361 (message 2074).
 
-## State at 02:35 PST 12-01 (fourth run, run folder 3942: message 2086 taken in) - read this first
+## State at 02:25 PST 12-01 (fourth run, run folder 3942: message 2086 taken in) - read this first
 
 Done in this run:
 - Message 2086 (export crf 17, shimmer against all dense; user's words: "it's hard to judge quality with all that
