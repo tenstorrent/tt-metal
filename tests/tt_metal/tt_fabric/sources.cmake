@@ -56,6 +56,7 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_data_movement/test_metal2_fabric_connection.cpp
     fabric_data_movement/test_metal2_mesh_socket.cpp
     fabric_data_movement/test_fabric_connection_rt_args.cpp
+    fabric_data_movement/test_metal2_fabric_mux.cpp
     fabric_router/test_physical_descriptor_builder.cpp
     fabric_router/test_control_plane_link_health.cpp
     fabric_router/test_fsd_host_filter.cpp

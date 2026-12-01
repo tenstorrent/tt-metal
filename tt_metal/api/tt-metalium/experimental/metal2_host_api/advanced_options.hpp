@@ -13,6 +13,7 @@
 #include <tt-metalium/vocabulary/node_coord.hpp>
 #include <tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp>
 #include <tt-metalium/experimental/metal2_host_api/mesh_socket_parameter.hpp>
+#include <tt-metalium/experimental/metal2_host_api/fabric_mux_spec.hpp>
 #include <tt-metalium/experimental/metal2_host_api/prefetcher_pipe_parameter.hpp>
 #include <tt-metalium/experimental/metal2_host_api/sram_arena_parameter.hpp>
 #include <tt-metalium/workload/utils/group.hpp>
@@ -119,6 +120,17 @@ struct ProgramAdvancedOptions {
     // Each parameter must be bound by at least one kernel (KernelAdvancedOptions::mesh_socket_bindings).
     // See mesh_socket_parameter.hpp.
     Group<MeshSocketParameter> mesh_socket_parameters;
+
+    ////////////////////////////////////////////////////////////////////////////////
+    // Fabric muxes (experimental)
+    ////////////////////////////////////////////////////////////////////////////////
+
+    // Each fabric mux is a managed service. The runtime launches it on the node of its spec, and it runs
+    // for the length of the Program. The Program gives that node to the runtime and must not place its own
+    // kernels or resources on it.
+    // A fabric mux lets many data-movement kernel instances share one fabric connection.
+    // See fabric_mux_spec.hpp.
+    Group<FabricMuxSpec> fabric_muxes;
 };
 
 using FabricConnectionAdvancedOptions = ProgramAdvancedOptions::FabricConnectionAdvancedOptions;
@@ -314,6 +326,20 @@ struct KernelAdvancedOptions {
         std::string accessor_name;                       // MeshSocket accessor name (used in the kernel source code)
     };
     Group<MeshSocketBinding> mesh_socket_bindings;
+
+    ////////////////////////////////////////////////////////////////////////////////
+    // Fabric mux bindings (experimental, data-movement kernels only)
+    ////////////////////////////////////////////////////////////////////////////////
+
+    // Declares that this kernel is a client of a fabric mux
+    // (declared in ProgramAdvancedOptions::fabric_muxes): each node of the kernel gets one channel of the mux.
+    // The kernel opens and closes its channel from the binding token fabric_mux::v1::<accessor_name> or
+    // fabric_mux::v2::<accessor_name>, after the version of the mux.
+    struct FabricMuxBinding {
+        FabricMuxSpecName fabric_mux_spec_name;  // identify the mux within the ProgramSpec
+        std::string accessor_name;               // fabric mux accessor name (used in the kernel source code)
+    };
+    Group<FabricMuxBinding> fabric_mux_bindings;
 };
 
 // Describes a resource allocation within a program's SRAM arena parameter.
@@ -668,6 +694,7 @@ struct SemaphoreAdvancedOptions {
 using PrefetcherPipeBinding = KernelAdvancedOptions::PrefetcherPipeBinding;
 using FabricConnectionBinding = KernelAdvancedOptions::FabricConnectionBinding;
 using MeshSocketBinding = KernelAdvancedOptions::MeshSocketBinding;
+using FabricMuxBinding = KernelAdvancedOptions::FabricMuxBinding;
 using PrefetcherPipeArgument = AdvancedProgramRunArgs::PrefetcherPipeArgument;
 using SRAMArenaArgument = AdvancedProgramRunArgs::SRAMArenaArgument;
 using MeshSocketArgument = AdvancedProgramRunArgs::MeshSocketArgument;
