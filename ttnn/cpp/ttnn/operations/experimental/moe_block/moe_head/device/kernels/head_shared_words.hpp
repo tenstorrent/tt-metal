@@ -106,6 +106,12 @@ inline constexpr Field kPairBlock0{0, kCountBits}, kPairCount0{kPairBlock0.end()
     kPairBlock1{kPairCount0.end(), kCountBits}, kPairCount1{kPairBlock1.end(), kCountBits};
 inline constexpr uint32_t kCountsNoBlock = kPairBlock0.mask();  // 0xFF
 
+// (a down / reduce-scatter op word: kind | a deferred relay finish << 7 | index << 8)
+inline constexpr Field kOperationKind{0, 7}, kOperationDeferred{kOperationKind.end(), 1},
+    kOperationIndex{kOperationDeferred.end(), 24};
+// (a hand-offs word: hand-offs a chunk | how many of the last are deferred relays' << 16)
+inline constexpr Field kHandoffCount{0, 16}, kHandoffsDeferred{kHandoffCount.end(), 16};
+
 // (a matmul core's arrival slot word, per direction - head_engine_program.cpp reduce_scatter_column_dataflow_args,
 // shared_expert_column_dataflow.cpp: its threshold | its zone pages << 16)
 inline constexpr Field kArrivalThreshold{0, 16}, kArrivalZonePages{kArrivalThreshold.end(), 16};

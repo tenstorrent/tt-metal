@@ -308,7 +308,8 @@ ReduceScatterPlan::ReduceScatterPlan(
     int scatter_,
     uint32_t links_,
     uint32_t max_pass_width_,
-    bool compact_reduce_scatter_zones_) :
+    bool compact_reduce_scatter_zones_,
+    bool defer_relay_finishes_) :
     tp_size(tp_size_),
     engine_columns(engine_columns_),
     engine_rows(engine_rows_),
@@ -320,6 +321,7 @@ ReduceScatterPlan::ReduceScatterPlan(
     num_cores(engine_columns_ * engine_rows_),
     scatter(scatter_),
     compact_reduce_scatter_zones(compact_reduce_scatter_zones_),
+    defer_relay_finishes(defer_relay_finishes_),
     kind(reduce_scatter_kind(tp_size_, ring)),
     transport(plan_transport(tp_size_, kind)) {
     if (scatter == -1) {
@@ -621,6 +623,41 @@ std::vector<std::pair<ReduceScatterPlan::Operation, uint32_t>> ReduceScatterPlan
     for (uint32_t entry : pending) {
         out.emplace_back(Operation::Final, entry);
     }
+    if (defer_relay_finishes) {
+        // (the trailing finishes: relays first - an output finish waits on its upstream's relay)
+        size_t run = out.size();
+        while (run > 0 && out[run - 1].first == Operation::Final) {
+            --run;
+        }
+        std::vector<std::pair<Operation, uint32_t>> relays, others;
+        for (size_t i = run; i < out.size(); ++i) {
+            const bool relay =
+                role(position, chip_entries[out[i].second], half_index).direction != ReduceScatterDirection::Final;
+            (relay ? relays : others).push_back(out[i]);
+        }
+        out.resize(run);
+        out.insert(out.end(), relays.begin(), relays.end());
+        out.insert(out.end(), others.begin(), others.end());
+    }
+    return out;
+}
+
+std::vector<bool> ReduceScatterPlan::deferred_relays(uint32_t position, uint32_t core_x, uint32_t core_y) const {
+    const auto core_operations = operations(position, core_x, core_y);
+    std::vector<bool> out(core_operations.size(), false);
+    if (!defer_relay_finishes) {
+        return out;
+    }
+    const uint32_t half_index = half(core_index(core_x, core_y));
+    const auto& chip_entries = entries(position, half_index);
+    // (the trailing finishes' relays: their hand-offs are the core's last)
+    for (size_t i = core_operations.size(); i-- > 0;) {
+        if (core_operations[i].first != Operation::Final) {
+            break;
+        }
+        out[i] = role(position, chip_entries[core_operations[i].second], half_index).direction !=
+                 ReduceScatterDirection::Final;
+    }
     return out;
 }
 
@@ -907,8 +944,13 @@ std::vector<std::pair<uint32_t, std::vector<uint32_t>>> ReduceScatterPlan::pass_
 std::vector<uint32_t> ReduceScatterPlan::compute_args(uint32_t position, uint32_t core_x, uint32_t core_y) const {
     const auto core_operations = operations(position, core_x, core_y);
     std::vector<uint32_t> out = {uint32_t(core_operations.size())};
-    for (const auto& [operation, index] : core_operations) {
-        out.push_back(static_cast<uint32_t>(operation) | (index << 8));
+    const auto deferred = deferred_relays(position, core_x, core_y);
+    for (uint32_t i = 0; i < core_operations.size(); ++i) {
+        const auto& [operation, index] = core_operations[i];
+        out.push_back(
+            moe_head_reduce_scatter_words::kOperationKind.pack(static_cast<uint32_t>(operation)) |
+            moe_head_reduce_scatter_words::kOperationDeferred.pack(deferred[i] ? 1 : 0) |
+            moe_head_reduce_scatter_words::kOperationIndex.pack(index));
     }
     for (const auto& [width, bases] : pass_bases(position, core_x, core_y)) {
         out.push_back(width);
