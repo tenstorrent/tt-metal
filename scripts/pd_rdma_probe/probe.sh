@@ -44,13 +44,19 @@ if git clone -q --depth 1 -b $RC_TAG https://github.com/linux-rdma/rdma-core.git
   echo "PROBE rdma-core $RC_TAG built"
   LD_LIBRARY_PATH=$RC/build/lib python3 $D/dmabuf_reg.py /dev/tenstorrent/$DEV $NIC 2>&1 | sed "s/^/PROBE dmabuf-$RC_TAG /"
   if [ -n "$G" ]; then
-    for SZ in 4096 1048576; do
-      LD_LIBRARY_PATH=$RC/build/lib timeout 60 $RC/build/bin/ibv_rc_pingpong -d $NIC -g $G -s $SZ -n 1000 > /tmp/pp2-srv.log 2>&1 &
+    PP="env LD_LIBRARY_PATH=$RC/build/lib timeout 60 $RC/build/bin/ibv_rc_pingpong -d $NIC -g $G"
+    for V in "-s 64 -n 10" "-s 4096 -n 10 -m 1024" "-s 4096 -n 10 -m 4096" "-s 4096 -n 10 -e"; do
+      $PP $V > /tmp/pp3-srv.log 2>&1 &
+      SP=$!
       sleep 3
-      LD_LIBRARY_PATH=$RC/build/lib timeout 60 $RC/build/bin/ibv_rc_pingpong -d $NIC -g $G -s $SZ -n 1000 127.0.0.1 > /tmp/pp2-cli.log 2>&1
-      echo "PROBE rc loopback $RC_TAG size $SZ exit $?: $(tail -3 /tmp/pp2-cli.log | tr '\n' ' ') server: $(tail -3 /tmp/pp2-srv.log | tr '\n' ' ')"
-      wait
+      $PP $V 127.0.0.1 > /tmp/pp3-cli.log 2>&1
+      E=$?
+      wait $SP; ES=$?
+      echo "PROBE rc loopback $RC_TAG [$V] client exit $E: $(tr '\n' ' ' < /tmp/pp3-cli.log)"
+      echo "PROBE rc loopback $RC_TAG [$V] server exit $ES: $(tr '\n' ' ' < /tmp/pp3-srv.log)"
     done
+    echo "PROBE devinfo-v50: $(LD_LIBRARY_PATH=$RC/build/lib $RC/build/bin/ibv_devinfo -d $NIC 2>&1 | grep -E 'fw_ver|active_mtu|max_mtu|state' | tr -s ' \t' ' ' | tr '\n' ';')"
+    echo "PROBE rdma-sysfs: $(cat /sys/class/infiniband/$NIC/ports/1/gid_attrs/ndevs/3 2>/dev/null) $(ip -br addr 2>/dev/null | tr '\n' ';')"
   fi
 else
   echo "PROBE rdma-core $RC_TAG build failed: $(tail -5 /tmp/rc-build.log | tr '\n' ' ')"
