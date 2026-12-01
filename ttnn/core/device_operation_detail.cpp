@@ -240,21 +240,20 @@ MeshCoordinateRangeSet launch_ranges_impl(
     const std::vector<std::reference_wrapper<const ttnn::Tensor>>& tensors,
     tt::tt_metal::distributed::MeshDevice* mesh_device,
     bool uniform_storage) {
+    TT_FATAL(mesh_device != nullptr, "launch_ranges_impl needs the MeshDevice the op launches on");
     // A mesh that several hosts share ([RING,RING] seam stage): every process launches on the chips it drives and
     // the co-owners launch on theirs. A tensor allocated on the whole mesh still lists every coordinate, so the remote
     // ones are dropped here; a program factory would otherwise ask for a device this process does not have.
-    const bool shared_mesh = mesh_device != nullptr && mesh_device->get_devices().size() != mesh_device->num_devices();
+    const bool shared_mesh = mesh_device->get_devices().size() != mesh_device->num_devices();
     MeshCoordinateRangeSet ranges;
-    if (uniform_storage && !shared_mesh) {
-        ranges.merge(MeshCoordinateRange(mesh_device->shape()));
-        return ranges;
-    }
-    if (tensors.empty()) {
-        // An op with no tensor among its arguments (a creation op: prim::full, RandDeviceOperation) has no tensor
-        // coordinates to launch on, so it launches on the whole mesh, as it does off a shared mesh: here, on every chip
-        // this process owns; an op whose attributes restrict its output to some chips leaves the others to its program
-        // factory. The zero coordinate that extract_tensor_coordinates_impl gives it would leave the owner's other
-        // chips out, and a co-owner without that coordinate nothing to launch.
+    if (uniform_storage || tensors.empty()) {
+        // Every tensor has a shard on every chip, or there is no tensor (a creation op such as prim::full or
+        // RandDeviceOperation; one whose attributes restrict its output to some chips leaves the others to its program
+        // factory): the op launches on the whole mesh, on a shared mesh on every chip this process owns.
+        if (!shared_mesh) {
+            ranges.merge(MeshCoordinateRange(mesh_device->shape()));
+            return ranges;
+        }
         for (const auto& coord : MeshCoordinateRange(mesh_device->shape())) {
             if (mesh_device->is_local(coord)) {
                 ranges.merge(MeshCoordinateRange(coord, coord));
