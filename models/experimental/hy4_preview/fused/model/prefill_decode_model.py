@@ -734,7 +734,14 @@ class PrefillDecodeModel:
                 f"temporaries were"
                 + (f": {decode['mb']} MB a chip, first {decode['first']}" if decode["buffers"] else "")
             )
-            + f"; {self.passes} prefill passes since the build; the host's books in {out['took_ms']} ms"
+            + f"; {self.passes} prefill passes since the build"
+            + (
+                # (which stack ran them: a stack's rows a pass -> its runs; with HY4_SHORT_TWICE a pass can be two)
+                f" (stack runs by rows a pass: { {s['rows']: s.get('passes', 0) for s in self.stacks} })"
+                if len(getattr(self, "stacks", [])) > 1
+                else ""
+            )
+            + f"; the host's books in {out['took_ms']} ms"
         )
         return out
 
