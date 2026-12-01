@@ -299,18 +299,7 @@ void h2d_as_replicate_tensor_on_1x1_mesh(
 
 std::vector<distributed::MeshCoordinate> enqueue_write_tensor(
     distributed::MeshCommandQueue& cq, const HostTensor& host_tensor, MeshTensor& device_tensor) {
-    TT_FATAL(host_tensor.logical_shape() == device_tensor.logical_shape(), "Host tensor has different shape");
-    TT_FATAL(host_tensor.dtype() == device_tensor.dtype(), "Host tensor has different dtype");
-    TT_FATAL(
-        host_tensor.tensor_spec().page_config() == device_tensor.tensor_spec().page_config(),
-        "Host tensor has different page config");
-    // The device buffer is laid out for the device tensor's padding, so host data with other padding would land at the
-    // wrong offsets.
-    TT_FATAL(
-        host_tensor.padded_shape() == device_tensor.padded_shape(),
-        "Host tensor has padded shape {}, but the device tensor has {}",
-        host_tensor.padded_shape(),
-        device_tensor.padded_shape());
+    tensor_impl::validate_host_tensor_matches(host_tensor, device_tensor);
 
     const auto& host_storage_shape = host_tensor.buffer().shape();
     const auto& dst_device_shape = device_tensor.device().shape();

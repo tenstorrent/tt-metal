@@ -7,6 +7,7 @@
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
 
 #include "tt_metal/impl/tensor/mesh_tensor_impl.hpp"
+#include "tt_metal/impl/tensor/tensor_impl.hpp"
 
 namespace tt::tt_metal::experimental::core_subset_write {
 
@@ -18,18 +19,7 @@ void enqueue_write_tensor(
     TT_FATAL(
         is_uniform_write(host_tensor, device_tensor.device()),
         "core_subset_write::enqueue_write_tensor requires a uniform host->device transfer.");
-    TT_FATAL(host_tensor.logical_shape() == device_tensor.logical_shape(), "Host tensor has different shape");
-    TT_FATAL(host_tensor.dtype() == device_tensor.dtype(), "Host tensor has different dtype");
-    TT_FATAL(
-        host_tensor.tensor_spec().page_config() == device_tensor.tensor_spec().page_config(),
-        "Host tensor has different page config");
-    // The device buffer is laid out for the device tensor's padding, so host data with other padding would land at the
-    // wrong offsets.
-    TT_FATAL(
-        host_tensor.padded_shape() == device_tensor.padded_shape(),
-        "Host tensor has padded shape {}, but the device tensor has {}",
-        host_tensor.padded_shape(),
-        device_tensor.padded_shape());
+    tensor_impl::validate_host_tensor_matches(host_tensor, device_tensor);
 
     // Pure data write into the device tensor's existing buffer; spec/topology of the device tensor
     // are intentionally not modified by a partial host->device copy.

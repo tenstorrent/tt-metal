@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt-metalium/data_formats/tilize_utils.hpp>
+#include <tt-metalium/memory/tensor/host_tensor.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/vocabulary/shape2d.hpp>
 #include <tt-metalium/data_formats/float8.hpp>
@@ -382,5 +384,18 @@ template std::vector<uint16_t> decode_tensor_data<uint16_t>(
     ttsl::Span<const uint16_t> physical_data, const TensorSpec& tensor_spec);
 template std::vector<uint8_t> decode_tensor_data<uint8_t>(
     ttsl::Span<const uint8_t> physical_data, const TensorSpec& tensor_spec);
+
+void validate_host_tensor_matches(const HostTensor& host_tensor, const MeshTensor& device_tensor) {
+    TT_FATAL(host_tensor.logical_shape() == device_tensor.logical_shape(), "Host tensor has different shape");
+    TT_FATAL(host_tensor.dtype() == device_tensor.dtype(), "Host tensor has different dtype");
+    TT_FATAL(
+        host_tensor.tensor_spec().page_config() == device_tensor.tensor_spec().page_config(),
+        "Host tensor has different page config");
+    TT_FATAL(
+        host_tensor.padded_shape() == device_tensor.padded_shape(),
+        "Host tensor has padded shape {}, but the device tensor has {}",
+        host_tensor.padded_shape(),
+        device_tensor.padded_shape());
+}
 
 }  // namespace tt::tt_metal::tensor_impl

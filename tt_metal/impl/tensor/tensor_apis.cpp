@@ -183,18 +183,7 @@ void distributed::MeshCommandQueue::enqueue_write_tensor(const HostTensor& host_
         is_uniform_write(host_tensor, device_tensor.device()),
         "Incompatible shape between source host tensor and target MeshDevice. For non-uniform transfers, use the "
         "non-uniform data movement APIs.");
-    TT_FATAL(host_tensor.logical_shape() == device_tensor.logical_shape(), "Host tensor has different shape");
-    TT_FATAL(host_tensor.dtype() == device_tensor.dtype(), "Host tensor has different dtype");
-    TT_FATAL(
-        host_tensor.tensor_spec().page_config() == device_tensor.tensor_spec().page_config(),
-        "Host tensor has different page config");
-    // The device buffer is laid out for the device tensor's padding, so host data with other padding would land at the
-    // wrong offsets.
-    TT_FATAL(
-        host_tensor.padded_shape() == device_tensor.padded_shape(),
-        "Host tensor has padded shape {}, but the device tensor has {}",
-        host_tensor.padded_shape(),
-        device_tensor.padded_shape());
+    tensor_impl::validate_host_tensor_matches(host_tensor, device_tensor);
 
     auto mesh_buffer = device_tensor.impl().raw_mesh_buffer();
     const auto& distributed_host_buffer = host_tensor.buffer();
