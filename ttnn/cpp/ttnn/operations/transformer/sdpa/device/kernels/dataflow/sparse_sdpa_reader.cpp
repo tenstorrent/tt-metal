@@ -196,9 +196,15 @@ void kernel_main() {
                 noc.async_read(
                     idx, UnicastEndpoint{}, idx_row_bytes, {.page_id = t}, {.addr = rows_l1 + ntok * idx_row_bytes});
             }
-            noc.async_read_barrier();
+            {
+                DeviceZoneScopedN("KVIDX");
+                noc.async_read_barrier();
+            }
             invalidate_l1_cache();
-            sparse_sdpa::wait_sem_at_least(plan_l1, ks::PLAN_GO);
+            {
+                DeviceZoneScopedN("KVGO");
+                sparse_sdpa::wait_sem_at_least(plan_l1, ks::PLAN_GO);
+            }
             uint32_t n = 0;
             for (uint32_t t = 0; t < ntok; ++t) {
                 n += sparse_sdpa::count_samples<topk, G>(

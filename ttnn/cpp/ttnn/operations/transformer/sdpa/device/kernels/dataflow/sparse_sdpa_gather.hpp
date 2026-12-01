@@ -227,11 +227,21 @@ struct KvStage {
             table[b] = kv_stage::NOT_STAGED;
         }
         table[kv_stage::MAX_BLOCKS - 1] = kv_stage::NOT_STAGED;
-        for (uint32_t k = 0; k < staged; ++k) {
-            const uint32_t b = list[Layout::pos(k)];
-            if (b != kv_stage::NO_BLOCK) {
-                table[b] = k;
+        // Segment by segment, two entries per (slow) L1 load.
+        const volatile tt_l1_ptr uint32_t* words = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(list);
+        uint32_t k = 0;
+        for (uint32_t s = 0; k < staged; s += Layout::SEG) {
+            for (uint32_t i = 0; i < Layout::CAP_G; i += 2) {
+                const uint32_t w = words[(s + i) / 2];
+                const uint32_t b0 = w & 0xffffu, b1 = w >> 16;
+                if (b0 != kv_stage::NO_BLOCK) {
+                    table[b0] = k + i;
+                }
+                if (i + 1 < Layout::CAP_G && b1 != kv_stage::NO_BLOCK) {
+                    table[b1] = k + i + 1;
+                }
             }
+            k += Layout::CAP_G;
         }
     }
 

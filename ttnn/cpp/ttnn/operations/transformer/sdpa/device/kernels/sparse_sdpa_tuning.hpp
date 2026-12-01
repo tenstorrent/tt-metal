@@ -18,17 +18,17 @@ constexpr uint32_t LANDED_BATCH = 8;
 
 // KV staging. Every SAMPLER_STRIDE-th core sends SAMPLES evenly spaced picks of its first token to core 0.
 constexpr uint32_t SAMPLER_STRIDE = 1;
-constexpr uint32_t SAMPLES = 16;
+constexpr uint32_t SAMPLES = 32;
 // Staged unit: 2^BLOCK_SHIFT logical rows. Smaller blocks get fewer samples each, so the plan overrates them.
-constexpr uint32_t BLOCK_SHIFT = 9;
+constexpr uint32_t BLOCK_SHIFT = 8;
 // The plan stages the hottest blocks minimizing, in 0.1 us: COPY_COST_PER_1K * rows / 1024 + MISS_COST *
 // max(0, KNEE_PCT - sampled coverage %). The copy runs before attention; misses slow attention only while fewer than
 // about KNEE_PCT of the sampled picks hit (above that the data-movement RISCs pace it).
 constexpr uint32_t COPY_COST_PER_1K = 15;
 constexpr uint32_t MISS_COST = 30;
 constexpr uint32_t KNEE_PCT = 65;
-constexpr uint32_t PLAN_LEVELS = 64;
-constexpr uint32_t PLAN_OWNERS = 8;  // cores that count and plan a share of the blocks (see PlanLayout)  // sample counts the plan tells apart (hotter blocks rank with the top one)
+constexpr uint32_t PLAN_LEVELS = 64;  // sample counts the plan tells apart (hotter blocks rank with the top one)
+constexpr uint32_t PLAN_OWNERS = 16;  // cores that count and plan a share of the blocks (see PlanLayout)
 // Copy: rows of one DRAM bank per read (fewer when a block-cyclic chunk is small), and reads in flight per RISC.
 constexpr uint32_t MAX_RUN_ROWS = 8;
 constexpr uint32_t RUN_COPY_RING = 1;

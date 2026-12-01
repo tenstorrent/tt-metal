@@ -138,7 +138,8 @@ constexpr uint32_t run_rows(bool block_cyclic, uint32_t chunk_local, uint32_t nu
     return r;
 }
 constexpr uint32_t BLOCK = 1u << tuning::BLOCK_SHIFT;  // logical rows per staged block
-constexpr uint32_t MAX_BLOCKS = 1024;                  // KvStage::table entries (a power of two)
+// KvStage::table entries (a power of two): a 512K-row cache at BLOCK_SHIFT <= 9.
+constexpr uint32_t MAX_BLOCKS = (1u << 19) >> tuning::BLOCK_SHIFT > 1024 ? (1u << 19) >> tuning::BLOCK_SHIFT : 1024;
 constexpr uint8_t NOT_STAGED = 0xff;  // table entry of a block in DRAM (NOT_STAGED * BLOCK is past any staging)
 constexpr uint32_t MAX_STAGED_BLOCKS = NOT_STAGED - 1;
 // The staging can run: whole run groups per block, and a block-cyclic chunk holds whole run groups.
