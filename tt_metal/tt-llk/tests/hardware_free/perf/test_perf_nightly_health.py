@@ -9,6 +9,7 @@ _PERF = pathlib.Path(__file__).parents[3] / "perf"
 sys.path.insert(0, str(_PERF))
 import baseline_from_warehouse
 import gate_slack_notify
+import nightly_health
 import pytest
 import yaml
 from nightly_health import (
@@ -180,6 +181,26 @@ def test_only_a_nightly_that_finishes_after_the_check_sends():
     assert not finished_after(None, check)
     late = {**RUN, "status": "in_progress", "updated_at": "2026-10-13T09:42:00Z"}
     assert not finished_after(late, check)
+
+
+@pytest.mark.parametrize("ended, sends", [("03:52", False), ("09:42", True)])
+def test_a_nightly_completion_sends_only_if_it_ended_after_the_check(
+    tmp_path, monkeypatch, ended, sends
+):
+    nightly = {**RUN, "id": 7, "updated_at": f"2026-10-13T{ended}:00Z"}
+    check = {**RUN, "id": 9, "created_at": "2026-10-13T08:03:00Z"}
+    runs = {"llk-perf.yaml": nightly, nightly_health.HEALTH: check}
+    monkeypatch.setattr(
+        nightly_health, "scheduled_run", lambda repo, wf, day: runs.get(wf)
+    )
+    monkeypatch.setattr(nightly_health, "run_jobs", lambda *a: [])
+    tests_yaml = tmp_path / "t.yaml"
+    tests_yaml.write_text("[]\n")
+    out = tmp_path / "payloads.json"
+    argv = ["--repo", "r", "--dm", "U1", "--date", DAY.isoformat()]
+    argv += ["--tests-yaml", str(tests_yaml), "--out", str(out), "--trigger-run", "7"]
+    assert nightly_health.main(argv) == 0
+    assert out.exists() == sends
 
 
 def test_gate_result_reads_the_lines_the_gate_really_prints(
