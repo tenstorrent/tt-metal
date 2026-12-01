@@ -491,8 +491,10 @@ class ttMLA2DTP(ttMLA):
         row-major, the q ttMLA's sparse core takes (as _q_stem_seq_sharded returns it)."""
         k_slice = ttnn.mesh_partition(qr, dim=3, cluster_axis=self.tp_axis)  # [S, q_lora / tp]
         ttnn.deallocate(qr)
+        self._deep("q_stem: partition of q_r", k_slice)
         q = self._mm_rs(k_slice, self.q_b_proj_weight, self.tp_axis, -1)  # [S, heads_per_chip * qk_head_dim]
         ttnn.deallocate(k_slice)
+        self._deep("q_stem: q_b matmul + reduce-scatter over TP", q)
         q_nope, q_rope = ttnn.experimental.nlp_create_q_heads_split(
             q,
             num_heads=self.heads_per_chip,
@@ -500,14 +502,18 @@ class ttMLA2DTP(ttMLA):
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         ttnn.deallocate(q)
+        self._deep("q_stem: heads split", q_nope, q_rope)
         chunk = q_nope.shape[2]
         q_lat = ttnn.linear(q_nope, self.wkv_b1_weight, **self._make_batched_mm_kwargs("wkv_b1", chunk))
         ttnn.deallocate(q_nope)
+        self._deep("q_stem: wkv_b1 matmul", q_lat)
         moved = []
-        for t in (q_lat, q_rope):
+        for what, t in (("latent", q_lat), ("rope", q_rope)):
             rows = self._all_to_all(t, 1, 2, self.sp_axis)  # [heads / tp, S / sp]
+            self._deep(f"q_stem: all-to-all over SP, {what}", t, rows, moved=True)
             ttnn.deallocate(t)
             moved.append(self._all_to_all(rows, 1, 2, self.tp_axis))  # [heads, S / (sp * tp)], core order
+            self._deep(f"q_stem: all-to-all over TP, {what}", rows, moved[-1], moved=True)
             ttnn.deallocate(rows)
         prefix, rope_seq = moved
         tt_q = self._apply_rope_padded(
@@ -522,6 +528,25 @@ class ttMLA2DTP(ttMLA):
         ttnn.deallocate(prefix)
         ttnn.deallocate(rope_seq)
         return tt_q
+
+    def _deep(self, label: str, *tensors, moved: bool = False, mark: bool = True) -> None:
+        """HY4_TTFT_MARKS=3 (measurement only): a stage mark behind ONE op of a stem, and once a line with the shapes
+        the op made (or, for a collective, took and made). ``mark=False``: the line only (a stage's LAST op: the
+        stage's own mark closes its segment, and an empty segment cannot be closed). Nothing otherwise."""
+        from models.demos.deepseek_v3_d_p.utils import sub_device_trace
+
+        if not sub_device_trace.DEEP_MARKS or self._trace_controller is None:
+            return
+        seen = self.__dict__.setdefault("_deep_seen", set())
+        if label not in seen and self.layer_idx <= 1:
+            seen.add(label)
+            shapes = [f"{tuple(t.shape)} {str(t.dtype).split('.')[-1]}" for t in tensors]
+            logger.info(
+                f"HY4_PF deep mark, layer {self.layer_idx}, {label}: "
+                + (" -> ".join(shapes) if moved else ", ".join(shapes))
+            )
+        if mark:
+            self._trace_controller.mark((label, self.layer_idx), fine=True, deep=True)
 
     def _kv_a_proj(self, hidden_states: ttnn.Tensor, seq_len_local: int) -> ttnn.Tensor:
         """x[:, K_ts] @ Wkva reduced over SP and sequence-scattered over it: [1, 1, S / sp, 576], still partial over
@@ -553,15 +578,22 @@ class ttMLA2DTP(ttMLA):
         self, attn_out: ttnn.Tensor, seq_len_local: int, hidden_states: Optional[ttnn.Tensor] = None
     ) -> ttnn.Tensor:
         v = ttnn.experimental.nlp_concat_heads(attn_out, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # [S, hpc_chip * V]
+        self._deep("o_proj: concat heads", v)
         if self._use_gate:
             g = self._output_gate(hidden_states, seq_len_local)
+            self._deep("o_proj: gate matmul + reduce-scatter over TP + sigmoid", g)
             gated = ttnn.multiply(v, g, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(g)
             ttnn.deallocate(v)
             v = gated
+            self._deep("o_proj: multiply by the gate", v)
         block = self._all_gather(v, self.tp_axis, "o_in")  # [S, heads / sp * V]: this chip's SP head block
+        self._deep("o_proj: all-gather over TP", v, block, moved=True)
         ttnn.deallocate(v)
-        return self._mm_rs(block, self.o_proj_weight, self.sp_axis, -2)  # [S / sp, hidden / tp], the residual
+        out = self._mm_rs(block, self.o_proj_weight, self.sp_axis, -2)  # [S / sp, hidden / tp], the residual
+        # (the last op: its segment ends at the block's mark "o_proj")
+        self._deep("o_proj (the rest): o matmul + reduce-scatter over SP", block, out, moved=True, mark=False)
+        return out
 
     def forward(
         self,

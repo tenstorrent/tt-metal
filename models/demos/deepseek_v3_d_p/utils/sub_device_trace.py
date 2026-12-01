@@ -40,11 +40,14 @@ import ttnn
 # Measurement only (HY4_TTFT_MARKS=1): the capture is also split at the stage marks the block, the MLA and the MoE
 # call (``mark``), so that a replay which waits for the device after every segment gives the pass by stage. Off (the
 # default) a mark does nothing and the capture is the one it always was.
-MARKS = os.environ.get("HY4_TTFT_MARKS", "0") in ("1", "2")
+MARKS = os.environ.get("HY4_TTFT_MARKS", "0") in ("1", "2", "3")
 # HY4_TTFT_MARKS=2: also the FINE marks (``mark(label, fine=True)``: the iHC reads and writes, the norms, the SP gather
 # of x, the two stems, o_proj: goal50/pf's profile). A fine mark is a segment more, so a wait more in a replay that
 # waits behind every segment: the profile subtracts that per segment.
-FINE_MARKS = os.environ.get("HY4_TTFT_MARKS", "0") == "2"
+FINE_MARKS = os.environ.get("HY4_TTFT_MARKS", "0") in ("2", "3")
+# HY4_TTFT_MARKS=3: also the DEEP marks (``mark(label, fine=True, deep=True)``: behind every op of the 2D MLA's q stem
+# and of its o_proj epilogue: goal50/pf's profile of the stages' collectives, one segment an op)
+DEEP_MARKS = os.environ.get("HY4_TTFT_MARKS", "0") == "3"
 
 
 class SubDeviceTraceController:
@@ -138,10 +141,12 @@ class SubDeviceTraceController:
             for layer_idx in layer_ids:
                 self._on_layer_complete(layer_idx)
 
-    def mark(self, label, fine=False):
+    def mark(self, label, fine=False, deep=False):
         """A stage ends here (label: (stage, layer)). Capturing with MARKS: split the capture and record the label;
-        otherwise nothing. ``fine``: only with FINE_MARKS. The caller guarantees device work since the previous split
-        (an empty segment cannot be closed)."""
+        otherwise nothing. ``fine``: only with FINE_MARKS; ``deep``: only with DEEP_MARKS. The caller guarantees device
+        work since the previous split (an empty segment cannot be closed)."""
+        if deep and not DEEP_MARKS:
+            return
         if MARKS and (FINE_MARKS or not fine) and self._capturing and self._current_tid is not None:
             self._split(self._MARK, label)
 
