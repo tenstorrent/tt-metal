@@ -133,6 +133,22 @@ DEVICE_TOP_K = _device_top_k()
 # input work (~3-5 ms per step at ISL 128, py-spy 2026-11-10) overlaps the device step instead of adding to it.
 # GLM53_STACK_ASYNC_DECODE=0: every decode reloads its inputs (no async scheduling)
 ASYNC_DECODE = DEVICE_TOP_K > 1 and os.environ.get("GLM53_STACK_ASYNC_DECODE", "1") == "1"
+# GLM53_DEVICE_GRAMMAR (default 0; tt/mk_head.device_grammar): a structured-output row is sampled on device under
+# vLLM's grammar bitmask (vllm-tt-plugin DEVICE_GRAMMAR_CONTRACT.md): decode_forward(defer_device_sampling=True) holds
+# the step, sample_deferred_decode writes the mask into the sampling head (kernels/mk/topk.hpp MK_TOPK_MASK) and runs
+# it. Needs the device sampler (top-K > 1).
+DEVICE_GRAMMAR = DEVICE_TOP_K > 1 and os.environ.get("GLM53_DEVICE_GRAMMAR", "0") == "1"
+
+
+class _DeferredDecode:
+    """a held decode_forward(defer_device_sampling=True): its rows (tokens, start_pos) and reload commands"""
+
+    __slots__ = ("args", "kw")
+
+    def __init__(self, args: tuple, kw: dict):
+        self.args, self.kw = args, kw
+
+
 # GLM53_STACK_PREFIX=1 (default off): vLLM's automatic prefix caching served from the stack's device snapshot pool
 # (StackPrefixCache) -- the adapter declares supports_prefix_caching and confirms_prefix_cache_hits (the plugin's
 # scheduler trims vLLM's block-hash hit to a position the device holds a snapshot of). Read at import: the plugin
@@ -1634,7 +1650,7 @@ class GLM53StackForCausalLM:
         "supports_sample_on_device": True,
         "max_device_top_k": DEVICE_TOP_K,
         "supports_device_penalties": False,
-        "supports_device_grammar": False,
+        "supports_device_grammar": DEVICE_GRAMMAR,
         "supports_async_decode": ASYNC_DECODE,
         "supports_async_spec_decode": SPEC_ASYNC,
         "supports_compact_host_logits": False,
@@ -1912,6 +1928,10 @@ class GLM53StackForCausalLM:
         """the plugin's prefill (``_prefill_forward``). GLM53_STACK_PREFIX: the call holds the snapshot entry of every
         new request it admits at a hit until it returns (``StackPrefixCache.holding``; the exact split's inner call is
         part of its outer call)"""
+        if self._device_grammar_failed:  # DEVICE_GRAMMAR_CONTRACT.md 2b.5
+            raise RuntimeError("a deferred decode failed earlier on this adapter: no further decode or prefill")
+        if self._deferred is not None:
+            raise RuntimeError("prefill_forward while a deferred decode is pending: sample_deferred_decode it first")
         hold = contextlib.nullcontext()
         if self.prefix is not None and start_pos is not None and not kwargs.get("_exact_inner", False):
             hold = self.prefix.holding(self._hit_rows(tokens, start_pos, empty_slots, kv_cache))
@@ -2126,6 +2146,18 @@ class GLM53StackForCausalLM:
         (model_runner.py:4239-4245)."""
         if "reset_batch" in kwargs:
             raise TypeError("legacy reset_batch keyword: this adapter declares decode_input_update_contract = 1")
+        if self._device_grammar_failed:  # DEVICE_GRAMMAR_CONTRACT.md 2b.5: a failed deferred step poisons the adapter
+            raise RuntimeError("a deferred decode failed earlier on this adapter: no further decode or prefill")
+        if kwargs.pop("defer_device_sampling", False):
+            return self._defer_decode(
+                (tokens, start_pos),
+                dict(page_table=page_table, kv_cache=kv_cache, enable_trace=enable_trace, slot_remap=slot_remap,
+                     reload_inputs=reload_inputs, reload_page_table=reload_page_table,
+                     reload_sampling_params=reload_sampling_params, reset_sampling_state=reset_sampling_state),
+                sampling_params, kwargs,
+            )  # fmt: skip
+        if self._deferred is not None:
+            raise RuntimeError("decode_forward while a deferred decode is pending: sample_deferred_decode it first")
         self._spec_settle()
         if kwargs.get("spec_mode") is not None or kwargs.get("num_valid_drafts") is not None:
             if not self.spec:
@@ -2160,14 +2192,17 @@ class GLM53StackForCausalLM:
                 page_table if reload_page_table else None,
                 enable_trace,
                 read_from_device,
+                token_mask=kwargs.get("token_mask"),
             )
         return self._reload_decode(
             self._kv(kv_cache), tokens, start_pos, page_table, enable_trace, read_from_device, sampling_params,
             slot_remap, reload_page_table, reload_sampling_params, reset_sampling_state,
+            token_mask=kwargs.get("token_mask"),
         )  # fmt: skip
 
     def _reload_decode(self, kv, tokens, start_pos, page_table, enable_trace, read_from_device, sampling_params,
-                       slot_remap, reload_page_table, reload_sampling_params, reset_sampling_state):  # fmt: skip
+                       slot_remap, reload_page_table, reload_sampling_params, reset_sampling_state,
+                       token_mask=None):  # fmt: skip
         """decode_forward's reload step (every input restaged from the host): see decode_forward"""
         tokens = torch.as_tensor(tokens).reshape(-1).to(torch.int64)
         positions = torch.as_tensor(start_pos).reshape(-1).to(torch.int64)
@@ -2193,6 +2228,8 @@ class GLM53StackForCausalLM:
             reload_sampling_params=reload_sampling_params,
             reset_sampling_state=reset_sampling_state,
         )
+        if token_mask:  # GLM53_DEVICE_GRAMMAR: {plugin row: packed words}, constrained for this step only
+            common["token_mask"] = token_mask
         if sampling_params is None:
             logits = self.gen.decode_forward(tokens, positions, sampling_params=None, read_from_device=True, **common)
             self._alias = alias
@@ -2222,19 +2259,27 @@ class GLM53StackForCausalLM:
             return out
         return self.gen.process_decode_output_host(out, is_tokens=True).to(torch.int32)
 
-    def _chain_decode(self, kv, B: int, page_table, enable_trace: bool, read_from_device: bool):
+    def _chain_decode(self, kv, B: int, page_table, enable_trace: bool, read_from_device: bool, token_mask=None):
         """A resident chain step: the last reload step's decode slots (``_chain``; a request mid-prefill holds an active
         generator slot but is not in the plugin's decode batch until a reload adds it) that are still live decode from
         their device-resident token and position (``Glm53Generator.decode_forward(reload_inputs=False, slots=...)``), in
         the generator's slot order. The plugin reads its
         rows in its own order, so the output rows are the alias (plugin row ``i`` = generator slot ``alias[i]``; the
         layout is the last reload step's: a chain step carries no remap); a page-table refresh
-        (``reload_page_table``) is reordered from plugin rows to the live slots the same way."""
+        (``reload_page_table``) is reordered from plugin rows to the live slots the same way, and so is a
+        ``token_mask`` (GLM53_DEVICE_GRAMMAR: plugin row -> its slot's index among the live slots)."""
         b = self.gen._binding(kv)
         live = [s for s in self._chain if b.slots[s].active and not b.slots[s].finished]
         if not live:
             raise ValueError("a resident chain step (reload_inputs=False) without a live decode row from a reload step")
         live.sort()
+        tm = None
+        if token_mask:
+            idx = {s: j for j, s in enumerate(live)}
+            dead = [int(i) for i in token_mask if self._alias[int(i)] not in idx]
+            if dead:
+                raise ValueError(f"token_mask rows {dead} are not live decode rows of this chain step")
+            tm = {idx[self._alias[int(i)]]: w for i, w in token_mask.items()}
         pt = None
         if page_table is not None:
             rows = trim_page_rows(page_table)
@@ -2257,6 +2302,7 @@ class GLM53StackForCausalLM:
             reload_page_table=pt is not None,
             reload_sampling_params=False,
             reset_sampling_state=False,
+            **({"token_mask": tm} if tm else {}),
         )
         order = self._alias[:B]
         if isinstance(out, DecodeOutput):
@@ -2762,6 +2808,78 @@ class GLM53StackForCausalLM:
             taken.add(lowest)
         self._alias = alias
         return [alias[s] for s in slots]
+
+    # ================================================================================= device grammar
+    # vllm-tt-plugin DEVICE_GRAMMAR_CONTRACT.md: the plugin builds the grammar bitmask after execute_model submitted the
+    # step. The stack's sampling is fused into the decode trace's head program, so instead of the contract's forward-now
+    # / sample-later split (section 2a.1) decode_forward(defer_device_sampling=True) holds the whole step and
+    # sample_deferred_decode runs it with the mask in the head's top-K scan. The plugin submits no other decode before it
+    # consumes the held step, so holding it moves only the step's start, behind the host's mask fill.
+    device_grammar_enabled = False
+    _deferred = None
+    _device_grammar_failed = False
+
+    def enable_device_grammar(self) -> None:
+        """called once at load when supports_device_grammar is declared: enabled when GLM53_DEVICE_GRAMMAR=1 and the
+        backend's sampling head carries the vocab mask, else left disabled (the plugin then keeps host sampling)"""
+        self.device_grammar_enabled = DEVICE_GRAMMAR and bool(getattr(self.gen.backend, "supports_token_mask", False))
+
+    def _defer_decode(self, args: tuple, kw: dict, sampling_params, extra: dict) -> "_DeferredDecode":
+        """decode_forward(defer_device_sampling=True): validate and hold the step (nothing reaches the device, no seed /
+        remap / sampler state changes) until sample_deferred_decode brings the sampling params and the mask. A reload
+        step and a resident chain step (reload_inputs=False, the plugin's plan when the decode layout is unchanged) are
+        both held and run as they were submitted."""
+        if not self.device_grammar_enabled:
+            raise RuntimeError("defer_device_sampling without enable_device_grammar")
+        if self._device_grammar_failed:
+            raise RuntimeError("a deferred decode failed earlier on this adapter; device grammar is disabled")
+        if self._deferred is not None:
+            raise RuntimeError("a second deferred decode while one is pending")
+        if sampling_params is not None:
+            raise ValueError("a deferred decode takes its sampling params at sample_deferred_decode")
+        if extra.get("spec_mode") is not None or extra.get("num_valid_drafts") is not None:
+            raise ValueError("a deferred decode is an ordinary decode (no verify)")
+        self._deferred = _DeferredDecode(args, kw)
+        return self._deferred
+
+    def _grammar_rows(self, grammar_bitmask, rows: int) -> dict:
+        """vLLM's packed grammar bitmask (int32 [rows, ceil(V / 32)], the padded batch in post-remap order; an
+        unconstrained row is all -1) -> {row: words} for the constrained rows; another dtype or width, or a row that
+        allows no token, raises"""
+        if grammar_bitmask is None:
+            return {}
+        bm = torch.as_tensor(grammar_bitmask)
+        nw = -(-int(self.gen.backend.vocab_size) // 32)
+        if bm.dtype != torch.int32 or bm.dim() != 2 or int(bm.shape[1]) != nw:
+            raise ValueError(f"grammar_bitmask must be int32 [rows, {nw}], got {bm.dtype} {tuple(bm.shape)}")
+        bm = bm.to(torch.int64) & 0xFFFFFFFF
+        out = {}
+        for r in range(min(rows, int(bm.shape[0]))):
+            row = bm[r]
+            if bool((row == 0xFFFFFFFF).all()):
+                continue
+            if not bool(row.any()):
+                raise ValueError(f"grammar_bitmask row {r} allows no token")
+            out[r] = row
+        return out
+
+    def sample_deferred_decode(self, payload, sampling_params=None, grammar_bitmask=None, **kw):
+        """the held step with its sampling params and grammar mask: returns what decode_forward(sampling_params=...,
+        read_from_device=False) returns (device tokens; read_decode_output / process_decode_output_host read them)"""
+        if payload is None or payload is not self._deferred:
+            raise ValueError("sample_deferred_decode: not the pending deferred decode")
+        if sampling_params is None:
+            self._device_grammar_failed = True
+            raise ValueError("sample_deferred_decode needs sampling_params")
+        self._deferred = None
+        tokens, start_pos = payload.args
+        try:
+            token_mask = self._grammar_rows(grammar_bitmask, int(torch.as_tensor(tokens).numel()))
+            return self.decode_forward(tokens, start_pos, sampling_params=sampling_params, read_from_device=False,
+                                       token_mask=token_mask or None, **payload.kw)  # fmt: skip
+        except BaseException:
+            self._device_grammar_failed = True
+            raise
 
     def read_decode_output(self, tt_out, async_read: bool = False, sample_rows=None):
         """async_decode.py:1474-1486 (the async read of a ``read_from_device=False`` submission): the generator

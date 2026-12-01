@@ -183,6 +183,7 @@ class _MockStackBackend(ModelBackend):
     width_bucketed_decode = False
     samples_in_decode_trace = True
     copy_slot_keeps_sampler_rng = True
+    supports_token_mask = True  # (StackBackend: the head built with the vocab mask, GLM53_DEVICE_GRAMMAR)
     layer_kinds = ("dense_kda",)
     mm_extra_rows = 64  # MM_ROWS
 
@@ -197,6 +198,8 @@ class _MockStackBackend(ModelBackend):
         self.releases: list = []
         self.decodes = 0
         self.prepared = (False, False)
+        self.token_mask: dict = {}  # GLM53_DEVICE_GRAMMAR: slot -> packed words for the next decode only
+        self.mask_calls: list = []
 
     # ---- state ownership
     def allocate_kv_cache(self, *, max_batch, max_seq_len, num_blocks=None):
@@ -238,6 +241,16 @@ class _MockStackBackend(ModelBackend):
 
     def release_slot(self, kv, slot):
         self.releases.append(slot)
+
+    # ---- GLM53_DEVICE_GRAMMAR (StackBackend.set_token_mask / clear_token_mask): a constrained row draws its argmax among
+    # the ids its mask allows (equal logits: the lowest id, as the device top-K's tie break)
+    def set_token_mask(self, rows):
+        self.token_mask = {int(s): torch.as_tensor(w).clone() for s, w in rows.items()}
+        self.mask_calls.append(("set", sorted(self.token_mask)))
+
+    def clear_token_mask(self):
+        self.token_mask = {}
+        self.mask_calls.append(("clear",))
 
     def stage_mm_rows(self, rows):
         assert 1 <= int(rows.shape[0]) <= self.mm_extra_rows, tuple(rows.shape)
@@ -297,6 +310,9 @@ class _MockStackBackend(ModelBackend):
             assert blk > 0, f"slot {s}: position {p} maps to block {blk} (null / unmapped)"
             st.append(int(tok[s]))
             nxt = (int(tok[s]) + 1) % VOCAB
+            if s in self.token_mask:
+                allowed = [i for i in range(VOCAB) if (int(self.token_mask[s][i // 32]) >> (i % 32)) & 1]
+                nxt = nxt if nxt in allowed else allowed[0]
             logits[s, nxt] = 1.0
             sampled[s] = nxt
         io.logits.t = logits
@@ -831,7 +847,7 @@ def test_zz_no_ttnn_was_imported_by_the_suite():
     assert "ttnn" not in sys.modules
 
 
-def test_sampled_rows_take_the_device_route():
+def test_sampled_rows_take_the_device_route(monkeypatch):
     """With the device sampler (the default construction) a sampled row -- temperature 1.0 / top-p 0.95 and no top-k,
     GLM's generation config -- is passed to the generator on the device route instead of refused. A decode layout
     change (the plugin's reset_sampling_state) re-seeds only a request not seeded yet: a continuing seeded request
@@ -866,6 +882,130 @@ def test_sampled_rows_take_the_device_route():
                       kv_cache=kv, sampling_params=rows, reload_inputs=True, reload_page_table=False,
                       reload_sampling_params=True, reset_sampling_state=True)  # fmt: skip
     assert gen.counters["seed_writes"] == w0 + 1 and gen._binding(kv).slots[0].rng_seed == (5,)
+
+    # GLM53_DEVICE_GRAMMAR (vllm-tt-plugin DEVICE_GRAMMAR_CONTRACT.md): a structured row's step is held at
+    # decode_forward(defer_device_sampling=True) -- nothing reaches the backend -- and sample_deferred_decode runs it with
+    # the row's grammar mask in the sampling head, cleared after the step; the next ordinary step is unconstrained
+    ad.enable_device_grammar()  # GLM53_DEVICE_GRAMMAR off: left disabled, the plugin keeps host sampling
+    assert ad.device_grammar_enabled is False
+    # the mask pages' layout (StackBackend.set_token_mask): chip r's page i = bitmask word 152 r + i at TP32 (W 4,864),
+    # one column per head row; the TP padding of the vocabulary (words 4,840..4,863) disallowed
+    from models.autoports.zai_org_glm_5_3_flash.tt.sampling import mask_pages_host
+
+    words = torch.arange(4840, dtype=torch.int64)  # word i = i: where each word lands is visible
+    pages, flags = mask_pages_host({3: words}, 32, 4864)
+    assert tuple(pages.shape) == (32 * 152, 32) and flags[0].tolist() == [0, 0, 0, 1] + [0] * 28
+    assert int(pages[152 * 5 + 2, 3]) == 152 * 5 + 2 and int(pages[152 * 31 + 7, 3]) == 152 * 31 + 7
+    assert int(pages[152 * 31 + 151, 3]) == 0 and int(pages[:, 0].abs().sum()) == 0
+    with expect_error(ValueError, "outside"):
+        mask_pages_host({32: words}, 32, 4864)
+    monkeypatch.setattr(gvs, "DEVICE_GRAMMAR", True)
+    ad, backend, gen, kv = _adapter()
+    p = _prompt(10, 1)
+    out = ad.prefill_forward(_history([p]), page_table=_table([_blocks(0, 10)], 1), kv_cache=kv, prompt_lens=[10],
+                             start_pos=[0], empty_slots=[0], sampling_params=_greedy(1))  # fmt: skip
+    tok = int(out[0][0, 0])
+    kw = dict(page_table=_table([_blocks(0, 14)], B), kv_cache=kv, enable_trace=True, read_from_device=False,
+              reload_inputs=True)  # fmt: skip
+    toks, pos = torch.tensor([[tok], [0], [0], [0]], dtype=torch.int32), torch.tensor([10, -1, -1, -1])
+    with expect_error(RuntimeError, "enable_device_grammar"):
+        ad.decode_forward(toks, pos, defer_device_sampling=True, **kw)
+    ad.enable_device_grammar()
+    assert ad.device_grammar_enabled is True
+    decodes = backend.decodes
+    held = ad.decode_forward(toks, pos, defer_device_sampling=True, **kw)
+    assert backend.decodes == decodes and backend.mask_calls == []  # held: nothing ran
+    with expect_error(RuntimeError, "pending"):
+        ad.decode_forward(toks, pos, sampling_params=_greedy(B), **kw)
+    with expect_error(RuntimeError, "second deferred"):
+        ad.decode_forward(toks, pos, defer_device_sampling=True, **kw)
+    allowed = (tok + 5) % VOCAB  # the grammar forbids the model's pick (tok + 1)
+    bm = torch.full((B, -(-VOCAB // 32)), -1, dtype=torch.int32)  # all -1: an unconstrained row
+    bm[0] = 0
+    bm[0, allowed // 32] = 1 << (allowed % 32)
+    ids = ad.process_decode_output_host(
+        ad.sample_deferred_decode(held, sampling_params=_greedy(B), grammar_bitmask=bm), is_tokens=True
+    )
+    assert ids.reshape(-1).tolist() == [allowed, 0, 0, 0]
+    assert backend.decodes == decodes + 1 and backend.mask_calls == [("set", [0]), ("clear",)]
+    nxt = ad.process_decode_output_host(_decode(ad, kv, [allowed, 0, 0, 0], [11, -1, -1, -1], [_blocks(0, 14)]),
+                                        is_tokens=True)  # fmt: skip
+    assert nxt.reshape(-1).tolist()[0] == (allowed + 1) % VOCAB  # unconstrained again
+    assert kv.state[0] == p + [tok, allowed]
+    # a resident chain step (reload_inputs=False: the decode layout did not change) is held and masked the same way
+    allowed2 = (allowed + 9) % VOCAB
+    held = ad.decode_forward(torch.zeros(B, 1, dtype=torch.int32), torch.full((B,), -1, dtype=torch.int32),
+                             page_table=None, kv_cache=kv, enable_trace=True, read_from_device=False,
+                             reload_inputs=False, defer_device_sampling=True)  # fmt: skip
+    bm2 = torch.full((B, -(-VOCAB // 32)), -1, dtype=torch.int32)
+    bm2[0] = 0
+    bm2[0, allowed2 // 32] = 1 << (allowed2 % 32)
+    ids = ad.process_decode_output_host(
+        ad.sample_deferred_decode(held, sampling_params=_greedy(B), grammar_bitmask=bm2), is_tokens=True
+    )
+    assert ids.reshape(-1).tolist()[0] == allowed2
+    assert backend.mask_calls[-2:] == [("set", [0]), ("clear",)]
+    assert kv.state[0] == p + [tok, allowed, (allowed + 1) % VOCAB]
+    # a constrained row that allows no token is refused, and the adapter stays failed (the plugin poisons the runner)
+    held = ad.decode_forward(torch.tensor([[allowed2], [0], [0], [0]], dtype=torch.int32),
+                             torch.tensor([13, -1, -1, -1]), defer_device_sampling=True, **kw)  # fmt: skip
+    bm[0] = 0
+    with expect_error(ValueError, "allows no token"):
+        ad.sample_deferred_decode(held, sampling_params=_greedy(B), grammar_bitmask=bm)
+    with expect_error(RuntimeError, "failed earlier"):
+        ad.decode_forward(toks, pos, defer_device_sampling=True, **kw)
+    with expect_error(RuntimeError, "failed earlier"):  # every later call, not only the deferred route
+        ad.decode_forward(toks, pos, sampling_params=_greedy(B), **kw)
+    with expect_error(RuntimeError, "failed earlier"):
+        ad.prefill_forward(_history([p]), page_table=_table([_blocks(1, 10)], 1), kv_cache=kv, prompt_lens=[10],
+                           start_pos=[0], empty_slots=[1], sampling_params=_greedy(1))  # fmt: skip
+
+    # the rows' mapping: two live requests under a 2-cycle remap (plugin row 0 -> generator slot 1): each plugin row's
+    # mask constrains its own request, on the held reload step and on the resident chain step after it (whose live
+    # slots, sorted [0, 1], differ from the plugin's row order [1, 0])
+    def bit(x):  # (bit x % 32 of an int32 word)
+        return (1 << (x % 32)) - (1 << 32 if x % 32 == 31 else 0)
+
+    ad, backend, gen, kv = _adapter()
+    ad.enable_device_grammar()
+    pa, pb = _prompt(10, 1), _prompt(20, 30)
+    out = ad.prefill_forward(_history([pa, pb]), page_table=_table([_blocks(0, 10), _blocks(1, 20)], 2), kv_cache=kv,
+                             prompt_lens=[10, 20], start_pos=[0, 0], empty_slots=[0, 1], sampling_params=_greedy(2))  # fmt: skip
+    ta, tb = int(out[0][0, 0]), int(out[0][1, 0])
+    held = ad.decode_forward(torch.tensor([[tb], [ta], [0], [0]], dtype=torch.int32), torch.tensor([20, 10, -1, -1]),
+                             page_table=_table([_blocks(1, 22), _blocks(0, 12)], B), kv_cache=kv, enable_trace=True,
+                             read_from_device=False, slot_remap=torch.tensor([1, 0, 2, 3], dtype=torch.int32),
+                             reload_inputs=True, reload_page_table=False, reload_sampling_params=True,
+                             reset_sampling_state=True, defer_device_sampling=True)  # fmt: skip
+    xa, xb = (ta + 7) % VOCAB, (tb + 11) % VOCAB  # what each request's grammar allows
+    bm = torch.full((B, -(-VOCAB // 32)), -1, dtype=torch.int32)
+    bm[0], bm[1] = 0, 0
+    bm[0, xb // 32], bm[1, xa // 32] = bit(xb), bit(xa)  # plugin row 0 = request b, row 1 = request a
+    ids = ad.process_decode_output_host(
+        ad.sample_deferred_decode(held, sampling_params=_greedy(B), grammar_bitmask=bm), is_tokens=True
+    )
+    assert ids.reshape(-1).tolist()[:2] == [xb, xa] and ad._alias[:2] == [1, 0]
+    assert kv.state[1] == pb + [tb] and kv.state[0] == pa + [ta]
+    ya, yb = (xa + 3) % VOCAB, (xb + 5) % VOCAB
+    held = ad.decode_forward(torch.zeros(B, 1, dtype=torch.int32), torch.full((B,), -1, dtype=torch.int32),
+                             page_table=None, kv_cache=kv, enable_trace=True, read_from_device=False,
+                             reload_inputs=False, defer_device_sampling=True)  # fmt: skip
+    bm = torch.full((B, -(-VOCAB // 32)), -1, dtype=torch.int32)
+    bm[0], bm[1] = 0, 0
+    bm[0, yb // 32], bm[1, ya // 32] = bit(yb), bit(ya)
+    ids = ad.process_decode_output_host(
+        ad.sample_deferred_decode(held, sampling_params=_greedy(B), grammar_bitmask=bm), is_tokens=True
+    )
+    assert ids.reshape(-1).tolist()[:2] == [yb, ya]
+    assert backend.mask_calls == [("set", [0, 1]), ("clear",), ("set", [0, 1]), ("clear",)]
+    # a bitmask of another width (or dtype) than ceil(V / 32) int32 words is refused, not cut or zero-filled
+    held = ad.decode_forward(torch.zeros(B, 1, dtype=torch.int32), torch.full((B,), -1, dtype=torch.int32),
+                             page_table=None, kv_cache=kv, enable_trace=True, read_from_device=False,
+                             reload_inputs=False, defer_device_sampling=True)  # fmt: skip
+    with expect_error(ValueError, "int32"):
+        ad.sample_deferred_decode(
+            held, sampling_params=_greedy(B), grammar_bitmask=torch.zeros(B, 3, dtype=torch.int32)
+        )
 
 
 def test_device_top_k_follows_the_head_gather(monkeypatch):

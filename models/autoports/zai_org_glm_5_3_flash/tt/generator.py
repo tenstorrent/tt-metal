@@ -2897,8 +2897,19 @@ class Glm53Generator(_ReadinessGenerator):
             mode = "greedy" if all(b.slots[s].params.is_greedy for s in want) else "sample"
         elif not read_from_device:
             raise ValueError("read_from_device=False needs sampling_params (device-resident tokens)")
+        # GLM53_DEVICE_GRAMMAR: token_mask {r: packed words} constrains row r of the decoded rows (`slots`, or their
+        # live subset under reload_inputs=False) for this step only
+        token_mask = kwargs.get("token_mask")
+        if token_mask:
+            if mode is None:
+                raise ValueError("token_mask applies to a device-sampled step (sampling_params)")
+            self.backend.set_token_mask({rows[int(r)]: w for r, w in token_mask.items()})
         live = list(want)
-        out = self._decode_step(b, live, enable_trace=enable_trace, mode=mode, read_tokens=read_from_device)
+        try:
+            out = self._decode_step(b, live, enable_trace=enable_trace, mode=mode, read_tokens=read_from_device)
+        finally:
+            if token_mask:
+                self.backend.clear_token_mask()
         mark("decode_step")
         if tm is not None:
             bc = getattr(

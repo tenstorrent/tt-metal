@@ -519,6 +519,68 @@ def _head_gather_equal(backend) -> None:
     logger.info(f"MK_HEAD_GATHER: blocking and async reads equal ({tuple(async_read.shape)})")
 
 
+def _device_grammar_check(gen, backend, ids: list[int]) -> None:
+    """GLM53_DEVICE_GRAMMAR (kernels/mk/topk.hpp MK_TOPK_MASK, StackBackend.set_token_mask): greedy steps of a real prompt
+    in slot 0 of the generator's own cache, some masked; each step's device pick is checked against the SAME step's
+    logits (the head's outputs, intact after its selection) masked on the host: the pick == the host's masked argmax
+    (ties: the lower id, as the device top-K). Allowed sets: 200 seeded random ids (the mask must move the pick), one
+    odd id (a word's high bf16 lane), the last 40 ids of the vocabulary (the last chip's tiles), then an unmasked step
+    (the mask is cleared). GLM53_HEAD_GATHER_ASYNC 0 and 1 read the same bytes."""
+    import random
+
+    import torch
+
+    from models.autoports.zai_org_glm_5_3_flash.tt.sampling import SamplingParams
+
+    V = int(backend.vocab_size)
+    rng = random.Random(1234)
+    sets = [
+        sorted(rng.sample(range(V), 200)),
+        [12345],
+        list(range(V - 40, V)),
+        None,
+    ]
+    b = gen._own_binding()
+    kv, n = b.kv_cache, len(ids)
+    row = b.identity_row(0).reshape(1, -1)
+    lg = gen.prefill_forward(torch.tensor([ids], dtype=torch.int64), page_table=row, kv_cache=kv, prompt_lens=[n],
+                             empty_slots=[0])  # fmt: skip
+    tok = int(lg.reshape(-1).argmax())
+    head = backend.head
+    try:
+        for j, allowed in enumerate(sets):
+            mask = None
+            if allowed is not None:
+                words = torch.zeros(-(-V // 32), dtype=torch.int64)
+                for t in allowed:
+                    words[t // 32] |= 1 << (t % 32)
+                mask = {0: words}
+            got = gen.decode_forward(torch.tensor([[tok]]), torch.tensor([n + j]), page_table=row, kv_cache=kv,
+                                     slots=[0], sampling_params=[SamplingParams()], read_from_device=True,
+                                     token_mask=mask)  # fmt: skip
+            pick = int(torch.as_tensor(got).reshape(-1)[0])
+            os.environ["GLM53_HEAD_GATHER_ASYNC"] = "0"
+            l0 = head.gather(head.outs)[0, :V].float()
+            os.environ["GLM53_HEAD_GATHER_ASYNC"] = "1"
+            l1 = head.gather(head.outs)[0, :V].float()
+            assert torch.equal(l0, l1), f"step {j}: GLM53_HEAD_GATHER_ASYNC 0 / 1 read different logits"
+            ref = l1.clone()
+            if allowed is not None:
+                keep = torch.full_like(ref, float("-inf"))
+                keep[torch.tensor(allowed)] = ref[torch.tensor(allowed)]
+                ref = keep
+            exp = int(ref.argmax())
+            logger.info(f"MK_DEVICE_GRAMMAR step {j}: {len(allowed) if allowed else 'no'} allowed ids, device pick "
+                        f"{pick}, host masked argmax {exp}, unmasked argmax {int(l1.argmax())}")  # fmt: skip
+            assert pick == exp, f"step {j}: the device picked {pick}, the host's masked argmax is {exp}"
+            if allowed is not None:
+                assert pick in allowed, f"step {j}: the device picked {pick} outside the allowed ids"
+            tok = pick
+    finally:
+        os.environ.pop("GLM53_HEAD_GATHER_ASYNC", None)
+        gen.release_slot(kv, 0)
+
+
 def _last_logits(gen, ids: list[int]):
     """the plain model's logits of the last position of `ids` ([V] fp32): the generator-owned slot 0 through the
     backend's per-chunk prefill (the TP prefill's head on the last row) -- the top-2 gap at a spec / plain mismatch"""
@@ -1132,6 +1194,8 @@ def test_mk_e2e(mesh_device, monkeypatch):
              1e3 / step_ms, step_ms, f"ids {_ids_sha(outs)}")  # fmt: skip
     _spec_gate(spec_r, gates, spec_why)
     _head_gather_equal(backend)
+    if getattr(backend.head, "mask_flags", None) is not None and mm_in is None:  # GLM53_DEVICE_GRAMMAR=1 builds
+        _device_grammar_check(gen, backend, list(prompts[0]))
     if PF_BENCH > 0:
         _pf_bench(backend, mesh_device, tok, PF_BENCH)
     if isinstance(source, TileCache) and not source.ready:

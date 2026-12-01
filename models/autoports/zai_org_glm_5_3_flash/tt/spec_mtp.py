@@ -527,6 +527,7 @@ def head_clone(base, t: int, *, norm_w=None, view=None, sample: bool = False):
     o.topk_out = dram_rows(mesh, torch.zeros(32, 64))
     o.sampled = dram_rows(mesh, torch.zeros(32, 64))
     o.topk_land = None  # allocated by the first (eager) call
+    o.mask_flags = o.mask_pages = None  # the decode head's vocab mask (GLM53_DEVICE_GRAMMAR) is not the clone's
     if norm_w is not None:
         o.norm_w = norm_w
     return o
