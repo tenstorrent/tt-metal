@@ -33,6 +33,7 @@ constexpr uint32_t cb_stage = get_named_compile_time_arg_val("cb_stage");
 constexpr uint32_t cb_send = get_named_compile_time_arg_val("cb_send");
 constexpr uint32_t reader_queue_cb = get_named_compile_time_arg_val("reader_queue_cb");
 constexpr uint32_t active_from = get_named_compile_time_arg_val("active_from");  // (dispatch_active.hpp)
+constexpr uint32_t chunk_start_cb = get_named_compile_time_arg_val("chunk_start_cb");
 constexpr uint32_t sem_go = get_named_compile_time_arg_val("sem_go");
 constexpr uint32_t sem_filled = get_named_compile_time_arg_val("sem_filled");
 constexpr uint32_t sem_drained = get_named_compile_time_arg_val("sem_drained");
@@ -183,7 +184,7 @@ struct PortReader {
 };
 
 void kernel_main() {
-    if (dispatch_inactive<active_from>(align64(get_write_ptr(cb_stage)))) {  // release the slot chooser to return
+    if (dispatch_inactive<active_from, chunk_start_cb>(1)) {  // release the slot chooser to return
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(align64(get_write_ptr(reader_queue_cb)))[kReaderInactive] = 1;
         cb_reserve_back(reader_queue_cb, 1);
         cb_push_back(reader_queue_cb, 1);

@@ -319,7 +319,7 @@ def test_sparse_mla_real_data_perf(request, mesh_device, device_params, variant,
     planner = case.mla._dispatch
     if planner is not None and case.mla._early_out_from is not None:
         # The model's path: a forward with a chunk at or past the cutoff runs the gated path, whose gather, plan and
-        # dispatch read the chunk start on device (metadata); it must match the host-decided path exactly.
+        # dispatch read the chunk start on device (metadata); it must match the host-decided path.
         planner.full_layers_dispatch = False
         reference = case.forward(cache)  # (no metadata: gather before the cutoff, top-k then dispatch from it)
         reference_out = _device_tensors(reference)

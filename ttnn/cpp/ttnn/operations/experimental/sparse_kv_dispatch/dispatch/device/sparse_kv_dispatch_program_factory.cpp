@@ -42,7 +42,7 @@ constexpr tt::tt_metal::KernelHandle kTxKernel = 0, kWorkerKernel = 1, kWorkerKe
 // CBs: ctrl, rank, record, stage and pool first, in this order, on the whole grid or the port cores (the same L1
 // address on every core of every chip: remote cores address them); then each role's own.
 constexpr uint32_t kCtrl = 0, kStage = 1, kPool = 2, kSend = 3, kInbox = 4, kRow = 5, kRank = 6, kRec = 7, kPlan = 8,
-                   kReaderQueue = 9, kChooserScratch = 10;
+                   kReaderQueue = 9, kChooserScratch = 10, kChunkStart = 11;
 // Program semaphores: the worker cores' planner release and NCRISC release; the TX cores' writer <-> reader words
 constexpr uint32_t kSemGo = 0, kSemTxGo = 1, kSemFilled = 2, kSemDrained = 3, kSemReaderDone = 4, kSemWorkerGo = 5;
 // Geometry defaults: workers a port, landing slots a class, staging slots a
@@ -697,8 +697,10 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
         const uint32_t stage_slots = worker_stage_slots(G, stage) + 4 * kMaxLinks * kPstage;
         const uint64_t inbox = std::max<uint64_t>(inbox_slot, uint64_t{N} * 64 * (1ull + inbox_units));
         // The common buffers come first: remote workers and ports rely on the same L1 base on every chip.
-        return std::array<DispatchBuffer, 11>{{
+        return std::array<DispatchBuffer, 12>{{
             {kCtrl, DispatchBuffer::Grid, kControlBufferBytes},
+            // active_from: each data movement RISC's read of the chunk start (dispatch_active.hpp), its own 64 B
+            {kChunkStart, DispatchBuffer::Grid, p.active_from != 0 ? uint64_t{kDataMovementRiscs} * 64 : 0u},
             {kRank, DispatchBuffer::Grid, uint64_t{rank_page_bytes} * (3 + 2 * std::max(B, kCopyBatchRows))},
             {kRec,
              DispatchBuffer::Grid,
@@ -806,6 +808,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
          {"reader_done_semaphore", kSemReaderDone},
          {"skip_exchange", p.skip_exchange},
          {"active_from", p.active_from},
+         {"chunk_start_cb", kChunkStart},
          {"sequence_stamps", seq},
          {"sequence_parallel_axis", p.sp_axis},
          {"mesh_rows", R},
@@ -857,6 +860,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
         {"rank_page_words", rank_page_words},
         {"rank_cb", kRank},
         {"active_from", p.active_from},
+        {"chunk_start_cb", kChunkStart},
         {"natural_landing", p.natural_landing}};
     auto wk = make_kernel(
         "worker.cpp",
@@ -892,7 +896,8 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
          {"sem_drained", kSemDrained},
          {"reader_done_semaphore", kSemReaderDone},
          {"sequence_stamps", seq},
-         {"active_from", p.active_from}},
+         {"active_from", p.active_from},
+         {"chunk_start_cb", kChunkStart}},
         tt::tt_metal::DataMovementProcessor::RISCV_1,
         tt::tt_metal::NOC::RISCV_0_default);
     common_args(tx, p, t);

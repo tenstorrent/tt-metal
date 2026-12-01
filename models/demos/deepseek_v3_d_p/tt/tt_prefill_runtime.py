@@ -1435,9 +1435,12 @@ class TtPrefillRuntime:
             self.model.last_indexer_indices = self._trace_indices_out if capture else None
 
     def _full_layers_planner(self):
-        """The sparse KV dispatch planner when its full layers dispatch above a cache-length cutoff, else None."""
-        planner = get_tt_ccl(self.mesh_device).sparse_kv_dispatch_planner
-        return planner if planner is not None and planner.full_layers_from is not None else None
+        """The sparse KV dispatch planner when its full layers dispatch from a cache-length cutoff some chunk of this
+        runtime can reach, else None (then no gated forward is warmed or captured)."""
+        planner = getattr(get_tt_ccl(self.mesh_device), "sparse_kv_dispatch_planner", None)
+        if planner is None or planner.full_layers_from is None:
+            return None
+        return planner if planner.full_layers_from + self.config.chunk_size <= self.config.max_seq_len else None
 
     def _dispatches_at(self, start: Optional[int]) -> bool:
         """Whether a forward whose deepest chunk starts at `start` runs its full layers' gated path (each chunk then
