@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <tt-metalium/experimental/metal2_host_api/advanced_options.hpp>
 #include <tt-metalium/workload/run_args/validation_mode.hpp>
@@ -115,6 +116,32 @@ struct ProgramRunArgs {
         // Companion to KernelAdvancedOptions on the schema side; holds
         // positional vararg values.
         experimental::AdvancedKernelRunArgs advanced_options;
+
+        //------------------------------------------------
+        // Flat runtime arguments (PROTOTYPE)
+        //------------------------------------------------
+        // An alternative to the name-keyed tables above that costs no lookups to apply: values are laid
+        // out exactly as the kernel's argument buffers hold them, so they are copied in by offset.
+        //
+        // A kernel's named section is its scalar args in schema order, then its array args at their slots
+        // (one word per element), as kernel_args_generated.h lays it out.
+        // See ArgSchema (arg_schema.hpp) for a compile-time checked way to fill these.
+        //
+        // Per-node: flat_rta_nodes[i] receives row i of flat_rta_values, which holds the kernel's whole
+        // named RTA section (W words, so flat_rta_values.size() == flat_rta_nodes.size() * W).
+        // Common: flat_crta_values holds the kernel's whole named CRTA section.
+        //
+        // Per section, a kernel uses EITHER the flat form OR the name-keyed form (runtime_arg_values +
+        // runtime_array_arg_values for RTAs, common_runtime_arg_values + common_runtime_array_arg_values
+        // for CRTAs), never both. Each supplied row is written whole.
+        //
+        // When calling Program::set_program_run_args: a flat RTA row must be given for every node the kernel
+        // runs on. When calling Program::update_program_run_args: rows may be given for any subset of nodes.
+        //
+        // Not yet supported by per-device run args, MergeProgramRunArgs, or command lists.
+        std::vector<NodeCoord> flat_rta_nodes;
+        std::vector<uint32_t> flat_rta_values;
+        std::vector<uint32_t> flat_crta_values;
     };
     // For Program::set_program_run_args, a KernelRunArgs must be specified for ALL kernels in the ProgramSpec
     //  (except for kernels that have no runtime or common runtime arguments, scalar or array).

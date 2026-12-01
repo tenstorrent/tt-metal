@@ -178,7 +178,7 @@ static_assert(reflect::size<m2::GlobalSemaphoreBinding>() == 2);
 static_assert(reflect::size<m2::KernelSpec>() == 14, "advanced_options is C++ only");
 static_assert(reflect::size<m2::WorkUnitSpec>() == 3);
 static_assert(reflect::size<m2::ProgramSpec>() == 9, "advanced_options is C++ only");
-static_assert(reflect::size<m2::KernelRunArgs>() == 6, "advanced_options is C++ only");
+static_assert(reflect::size<m2::KernelRunArgs>() == 9, "advanced_options, flat_* (prototype) are C++ only");
 static_assert(reflect::size<m2::DFBRunOverrides>() == 3);
 static_assert(reflect::size<m2::ProgramRunArgs>() == 5, "advanced_options is C++ only");
 // The same tripwires for generic_op's mesh form, which TT-NN defines rather than Metal.

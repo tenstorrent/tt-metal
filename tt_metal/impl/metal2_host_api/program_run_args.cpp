@@ -48,6 +48,73 @@ const experimental::AdvancedKernelRunArgs::Varargs& kernel_common_runtime_vararg
     return kp.advanced_options.common_runtime_varargs;
 }
 
+// Flat run args (PROTOTYPE; see KernelRunArgs::flat_rta_values).
+static bool HasFlatRtas(const ProgramRunArgs::KernelRunArgs& kp) {
+    return !kp.flat_rta_nodes.empty() || !kp.flat_rta_values.empty();
+}
+static bool HasFlatCrtas(const ProgramRunArgs::KernelRunArgs& kp) { return !kp.flat_crta_values.empty(); }
+
+// The size checks that keep the flat copies in bounds. They run in every ValidationMode, like
+// CheckArrayArgValueLength: a wrong-sized row would otherwise read or write past a buffer.
+static void CheckFlatRunArgSizes(const ProgramRunArgs::KernelRunArgs& kp, const Kernel& kernel) {
+    if (HasFlatRtas(kp)) {
+        const size_t width = kernel.get_rta_layout().num_named_words;
+        TT_FATAL(
+            kp.flat_rta_values.size() == kp.flat_rta_nodes.size() * width,
+            "Kernel '{}': flat_rta_values has {} values for {} nodes, but each node's row is {} words",
+            kp.kernel,
+            kp.flat_rta_values.size(),
+            kp.flat_rta_nodes.size(),
+            width);
+    }
+    if (HasFlatCrtas(kp)) {
+        const size_t width = kernel.get_crta_layout().num_named_words;
+        TT_FATAL(
+            kp.flat_crta_values.size() == width,
+            "Kernel '{}': flat_crta_values has {} values, but the named CRTA section is {} words",
+            kp.kernel,
+            kp.flat_crta_values.size(),
+            width);
+    }
+}
+
+// Validation of the flat forms (ValidationMode::FULL). require_all: every kernel node needs a row.
+static void ValidateFlatRunArgs(
+    const ProgramRunArgs::KernelRunArgs& kp,
+    const Kernel& kernel,
+    const std::set<CoreCoord>& kernel_nodes,
+    bool require_all) {
+    CheckFlatRunArgSizes(kp, kernel);
+    if (HasFlatRtas(kp)) {
+        TT_FATAL(
+            kp.runtime_arg_values.empty() && kp.runtime_array_arg_values.empty(),
+            "Kernel '{}' sets its RTAs both flat (flat_rta_values) and by name; use one form.",
+            kp.kernel);
+        std::unordered_set<NodeCoord> seen;
+        seen.reserve(kp.flat_rta_nodes.size());
+        for (const auto& node : kp.flat_rta_nodes) {
+            TT_FATAL(
+                kernel_nodes.contains(node),
+                "Kernel '{}' is setting flat RTAs for node {}, but the kernel does not run on that node.",
+                kp.kernel,
+                node.str());
+            TT_FATAL(seen.insert(node).second, "Kernel '{}' sets flat RTAs for node {} twice.", kp.kernel, node.str());
+        }
+        TT_FATAL(
+            !require_all || seen.size() == kernel_nodes.size(),
+            "Kernel '{}' runs on {} nodes, but flat RTAs were given for {}.",
+            kp.kernel,
+            kernel_nodes.size(),
+            seen.size());
+    }
+    if (HasFlatCrtas(kp)) {
+        TT_FATAL(
+            kp.common_runtime_arg_values.empty() && kp.common_runtime_array_arg_values.empty(),
+            "Kernel '{}' sets its CRTAs both flat (flat_crta_values) and by name; use one form.",
+            kp.kernel);
+    }
+}
+
 // Program::update_program_run_args drops the per-device values of the named args it lists (see
 // ProgramImpl::PerDeviceRunArgDrops). Tensor args, DFB overrides and varargs cannot have per-device values, so only
 // named args are recorded.
@@ -62,6 +129,10 @@ static void RecordPerDeviceRunArgDrops(detail::ProgramImpl& program_impl, const 
         if (!program_impl.tracks_per_device_run_args_of(kernel)) {
             continue;
         }
+        TT_FATAL(
+            !HasFlatRtas(kernel_params) && !HasFlatCrtas(kernel_params),
+            "Kernel '{}': flat run args are not yet supported with per-device run args.",
+            kernel_name);
         const KernelRTASchema* schema = program_impl.get_kernel_rta_schema(kernel_name);
         TT_FATAL(schema != nullptr, "Kernel '{}' has no RTA schema registered.", kernel_name);
         for (const auto& [name, per_node] : kernel_params.runtime_arg_values) {
@@ -730,49 +801,57 @@ void ValidateProgramRunArgs(const Program& program, const ProgramRunArgs& params
             schema->num_common_runtime_varargs,
             kernel_common_runtime_varargs(kernel_params).size());
 
-        // Validate named RTAs: every declared name set per-node, no extras.
-        const auto& named_rta_names = schema->runtime_arg_names;
-        const std::unordered_set<std::string> named_rta_name_set(named_rta_names.begin(), named_rta_names.end());
+        // Flat RTAs/CRTAs (PROTOTYPE) cover a whole named section, replacing the name-keyed checks below for it.
+        ValidateFlatRunArgs(kernel_params, *kernel, kernel_nodes, /*require_all=*/true);
+        const bool flat_rtas = HasFlatRtas(kernel_params);
+        const bool flat_crtas = HasFlatCrtas(kernel_params);
 
-        std::unordered_map<NodeCoord, size_t> named_rta_count_per_node;
-        for (const auto& [name, per_node] : kernel_params.runtime_arg_values) {
-            for (const auto& [node, _value] : per_node) {
-                (void)_value;
-                TT_FATAL(
-                    kernel_nodes.contains(node),
-                    "Kernel '{}' is setting runtime_arg_values for node {}, but the kernel does not run on that node.",
-                    kernel_name,
-                    node.str());
-                named_rta_count_per_node[node]++;
+        // Validate named RTAs: every declared name set per-node, no extras.
+        if (!flat_rtas) {
+            const auto& named_rta_names = schema->runtime_arg_names;
+            const std::unordered_set<std::string> named_rta_name_set(named_rta_names.begin(), named_rta_names.end());
+
+            std::unordered_map<NodeCoord, size_t> named_rta_count_per_node;
+            for (const auto& [name, per_node] : kernel_params.runtime_arg_values) {
+                for (const auto& [node, _value] : per_node) {
+                    (void)_value;
+                    TT_FATAL(
+                        kernel_nodes.contains(node),
+                        "Kernel '{}' is setting runtime_arg_values for node {}, but the kernel does not run on that "
+                        "node.",
+                        kernel_name,
+                        node.str());
+                    named_rta_count_per_node[node]++;
+                }
             }
-        }
-        for (const auto& [node, provided] : named_rta_count_per_node) {
-            TT_FATAL(
-                provided == named_rta_names.size(),
-                "Kernel '{}' node {} expects {} named RTAs, but {} were provided",
-                kernel_name,
-                node.str(),
-                named_rta_names.size(),
-                provided);
-        }
-        for (const auto& [name, per_node] : kernel_params.runtime_arg_values) {
-            for (const auto& [node, _value] : per_node) {
-                (void)_value;
+            for (const auto& [node, provided] : named_rta_count_per_node) {
                 TT_FATAL(
-                    named_rta_name_set.contains(name),
-                    "Kernel '{}' node {} sets named RTA '{}' which is not declared in the schema.",
+                    provided == named_rta_names.size(),
+                    "Kernel '{}' node {} expects {} named RTAs, but {} were provided",
                     kernel_name,
                     node.str(),
-                    name);
+                    named_rta_names.size(),
+                    provided);
             }
-        }
-        if (!named_rta_names.empty()) {
-            for (const auto& node : kernel_nodes) {
-                TT_FATAL(
-                    named_rta_count_per_node.contains(node),
-                    "Kernel '{}' has named RTAs declared but no runtime_arg_values provided for node {}.",
-                    kernel_name,
-                    node.str());
+            for (const auto& [name, per_node] : kernel_params.runtime_arg_values) {
+                for (const auto& [node, _value] : per_node) {
+                    (void)_value;
+                    TT_FATAL(
+                        named_rta_name_set.contains(name),
+                        "Kernel '{}' node {} sets named RTA '{}' which is not declared in the schema.",
+                        kernel_name,
+                        node.str(),
+                        name);
+                }
+            }
+            if (!named_rta_names.empty()) {
+                for (const auto& node : kernel_nodes) {
+                    TT_FATAL(
+                        named_rta_count_per_node.contains(node),
+                        "Kernel '{}' has named RTAs declared but no runtime_arg_values provided for node {}.",
+                        kernel_name,
+                        node.str());
+                }
             }
         }
 
@@ -780,25 +859,28 @@ void ValidateProgramRunArgs(const Program& program, const ProgramRunArgs& params
         // The TensorBinding address section lives in its own structurally-separate part of the
         // kernel's CRTA buffer and is filled from TensorArgument at enqueue.
         // (This is separate from the schema->common_runtime_arg_names.)
-        const auto& named_crta_names = schema->common_runtime_arg_names;
-        for (const auto& name : named_crta_names) {
+        if (!flat_crtas) {
+            const auto& named_crta_names = schema->common_runtime_arg_names;
+            for (const auto& name : named_crta_names) {
+                TT_FATAL(
+                    kernel_params.common_runtime_arg_values.get(name).has_value(),
+                    "Kernel '{}' is missing named CRTA '{}'.",
+                    kernel_name,
+                    name);
+            }
             TT_FATAL(
-                kernel_params.common_runtime_arg_values.get(name).has_value(),
-                "Kernel '{}' is missing named CRTA '{}'.",
+                kernel_params.common_runtime_arg_values.size() == named_crta_names.size(),
+                "Kernel '{}' expects {} user-named CRTAs, but {} were provided",
                 kernel_name,
-                name);
+                named_crta_names.size(),
+                kernel_params.common_runtime_arg_values.size());
         }
-        TT_FATAL(
-            kernel_params.common_runtime_arg_values.size() == named_crta_names.size(),
-            "Kernel '{}' expects {} user-named CRTAs, but {} were provided",
-            kernel_name,
-            named_crta_names.size(),
-            kernel_params.common_runtime_arg_values.size());
 
         // Validate array args: the supplied ones are well-formed (as on the update path), and every
         // declared array is supplied, on every node the kernel runs on for an RTA array.
+        // (A flat row carries its section's arrays.)
         ValidateSuppliedArrayArgValues(kernel_params, *schema, kernel_nodes);
-        if (const auto& rta_array_slots = schema->runtime_array_arg_slots; !rta_array_slots.empty()) {
+        if (const auto& rta_array_slots = schema->runtime_array_arg_slots; !flat_rtas && !rta_array_slots.empty()) {
             std::unordered_map<NodeCoord, size_t> rta_array_count_per_node;
             for (const auto& [name, per_node] : kernel_params.runtime_array_arg_values) {
                 for (const auto& [node, _value] : per_node) {
@@ -821,7 +903,7 @@ void ValidateProgramRunArgs(const Program& program, const ProgramRunArgs& params
         for (const auto& [name, _slots] : schema->common_runtime_array_arg_slots) {
             (void)_slots;
             TT_FATAL(
-                kernel_params.common_runtime_array_arg_values.contains(name),
+                flat_crtas || kernel_params.common_runtime_array_arg_values.contains(name),
                 "Kernel '{}' is missing CRTA array '{}'.",
                 kernel_name,
                 name);
@@ -1161,6 +1243,10 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
         const auto& slot_of = schema->runtime_arg_name_to_slot;
         const auto& array_slots_of = schema->runtime_array_arg_slots;
 
+        // Flat RTAs (PROTOTYPE): row i is node flat_rta_nodes[i]'s whole named section, copied in as is.
+        CheckFlatRunArgSizes(kernel_params, *kernel);
+        const size_t flat_rta_width = kernel->get_rta_layout().num_named_words;
+
         // RTA layout per node: [named_rta_0 ... named_rta_{N-1}, RTA arrays, per-node TensorBinding
         // addresses, fabric connection words, vararg_0 ... vararg_{M-1}].
         // Named RTAs (scalar and array) are scattered to their declaration slots via the schema's
@@ -1177,6 +1263,22 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
             // named and vararg sections are patched independently and the join is pure overhead.
             // (This is the per-node fixed cost that made Set ~5us/call slower than the otherwise
             // identical Update path, flat in N.)
+            if (flat_rta_width > 0) {
+                for (size_t i = 0; i < kernel_params.flat_rta_nodes.size(); ++i) {
+                    const NodeCoord& node = kernel_params.flat_rta_nodes[i];
+                    RuntimeArgsData& rta = kernel->runtime_args_data(node);
+                    TT_FATAL(
+                        rta.data() != nullptr,
+                        "Program::set_program_run_args fast path: kernel '{}' node {} has no allocated RTA buffer "
+                        "though the kernel reports prior runtime args. Internal invariant violation.",
+                        kernel_name,
+                        node.str());
+                    std::memcpy(
+                        rta.data(),
+                        kernel_params.flat_rta_values.data() + (i * flat_rta_width),
+                        flat_rta_width * sizeof(uint32_t));
+                }
+            }
             for (const auto& [name, per_node] : kernel_params.runtime_arg_values) {
                 const auto s = slot_of.find(name);
                 for (const auto& [node, value] : per_node) {
@@ -1271,6 +1373,13 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
             for (const auto& [node, args] : kernel_runtime_varargs(kernel_params)) {
                 varargs_by_node[node] = &args;
             }
+            std::unordered_map<NodeCoord, const uint32_t*> flat_row_by_node;
+            if (flat_rta_width > 0) {
+                for (size_t i = 0; i < kernel_params.flat_rta_nodes.size(); ++i) {
+                    flat_row_by_node[kernel_params.flat_rta_nodes[i]] =
+                        kernel_params.flat_rta_values.data() + (i * flat_rta_width);
+                }
+            }
 
             const std::set<CoreCoord>& kernel_nodes = kernel->logical_cores();
             for (const auto& node : kernel_nodes) {
@@ -1290,6 +1399,9 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
                     for (const auto& [slot, value] : named_it->second) {
                         combined[slot] = value;
                     }
+                }
+                if (const auto flat_it = flat_row_by_node.find(node); flat_it != flat_row_by_node.end()) {
+                    std::copy_n(flat_it->second, flat_rta_width, combined.begin());
                 }
                 if (has_varargs) {
                     std::copy(
@@ -1315,21 +1427,27 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
         std::vector<uint32_t> combined_crtas;
         combined_crtas.reserve(
             kernel->get_crta_layout().vararg_section_offset + kernel_common_runtime_varargs(kernel_params).size());
-        for (const auto& name : schema->common_runtime_arg_names) {
-            auto v_it = kernel_params.common_runtime_arg_values.find(name);
-            TT_FATAL(
-                v_it != kernel_params.common_runtime_arg_values.end(),
-                "Internal error: named CRTA '{}' missing for kernel '{}'.",
-                name,
-                kernel_name);
-            combined_crtas.push_back(v_it->second.to_uint32());
-        }
-        // Extend to the end of section 1, then write each array at its slots.
-        combined_crtas.resize(kernel->get_crta_layout().num_named_words, 0u);
-        for (const auto& [name, slots] : schema->common_runtime_array_arg_slots) {
-            const auto value = kernel_params.common_runtime_array_arg_values.get(name);
-            TT_FATAL(value.has_value(), "Internal error: CRTA array '{}' missing for kernel '{}'.", name, kernel_name);
-            WriteArrayArgValue(combined_crtas.data(), slots, *value, kernel_name.get(), name);
+        if (HasFlatCrtas(kernel_params)) {
+            // Flat CRTAs (PROTOTYPE): the whole named section, scalars and arrays, as given.
+            combined_crtas.assign(kernel_params.flat_crta_values.begin(), kernel_params.flat_crta_values.end());
+        } else {
+            for (const auto& name : schema->common_runtime_arg_names) {
+                auto v_it = kernel_params.common_runtime_arg_values.find(name);
+                TT_FATAL(
+                    v_it != kernel_params.common_runtime_arg_values.end(),
+                    "Internal error: named CRTA '{}' missing for kernel '{}'.",
+                    name,
+                    kernel_name);
+                combined_crtas.push_back(v_it->second.to_uint32());
+            }
+            // Extend to the end of section 1, then write each array at its slots.
+            combined_crtas.resize(kernel->get_crta_layout().num_named_words, 0u);
+            for (const auto& [name, slots] : schema->common_runtime_array_arg_slots) {
+                const auto value = kernel_params.common_runtime_array_arg_values.get(name);
+                TT_FATAL(
+                    value.has_value(), "Internal error: CRTA array '{}' missing for kernel '{}'.", name, kernel_name);
+                WriteArrayArgValue(combined_crtas.data(), slots, *value, kernel_name.get(), name);
+            }
         }
         append_binding_crtas(binding_handles, combined_crtas);
         append_scratchpad_crtas(kernel->scratchpad_binding_handles(), combined_crtas);
@@ -1505,6 +1623,10 @@ void Program::update_tensor_args(
 void MergeKernelRunArgsInto(
     ProgramRunArgs::KernelRunArgs& dst, const ProgramRunArgs::KernelRunArgs& src, ValidationMode validation) {
     const auto& kernel_name = dst.kernel;
+    TT_FATAL(
+        !HasFlatRtas(src) && !HasFlatCrtas(src) && !HasFlatRtas(dst) && !HasFlatCrtas(dst),
+        "MergeProgramRunArgs: kernel '{}': flat run args are not yet supported by MergeProgramRunArgs.",
+        kernel_name);
 
     // Named CRTAs.
     for (const auto& [name, value] : src.common_runtime_arg_values) {
@@ -1668,6 +1790,9 @@ void ValidateUpdateProgramRunArgs(const Program& program, const ProgramRunArgs& 
                 common_varargs.size());
         }
 
+        // --- Flat RTAs/CRTAs (PROTOTYPE): rows for any subset of nodes; never mixed with names. ---
+        ValidateFlatRunArgs(kernel_params, *kernel, kernel_nodes, /*require_all=*/false);
+
         // --- Named RTAs: any may be omitted. Supplied names must be declared (no extras) and their
         //     target nodes must belong to the kernel. ---
         const std::unordered_set<std::string> named_rta_name_set(
@@ -1749,6 +1874,24 @@ void Program::update_program_run_args(const ProgramRunArgs& params, ValidationMo
 
         const size_t rta_vararg_offset = kernel->get_rta_layout().vararg_section_offset;
 
+        // ---- Per-node RTA buffer: copy supplied flat rows (PROTOTYPE) over the named section ----
+        CheckFlatRunArgSizes(kernel_params, *kernel);
+        if (const size_t width = kernel->get_rta_layout().num_named_words; width > 0) {
+            for (size_t i = 0; i < kernel_params.flat_rta_nodes.size(); ++i) {
+                const NodeCoord& node = kernel_params.flat_rta_nodes[i];
+                TT_FATAL(
+                    kernel->cores_with_runtime_args().contains(node),
+                    "Program::update_program_run_args: kernel '{}' has no runtime-arg buffer for node {}. Call "
+                    "Program::set_program_run_args at least once before a partial update.",
+                    kernel_name,
+                    node.str());
+                std::memcpy(
+                    kernel->runtime_args_data(node).data(),
+                    kernel_params.flat_rta_values.data() + (i * width),
+                    width * sizeof(uint32_t));
+            }
+        }
+
         // ---- Per-node RTA buffer: patch supplied named RTAs at their declaration-order slot ----
         if (!kernel_params.runtime_arg_values.empty()) {
             const auto& rta_index = schema->runtime_arg_name_to_slot;
@@ -1811,7 +1954,8 @@ void Program::update_program_run_args(const ProgramRunArgs& params, ValidationMo
         // ---- CRTA buffer: patch supplied named CRTAs, CRTA arrays + supplied common varargs ----
         const auto& cvarargs = kernel_common_runtime_varargs(kernel_params);
         const bool touches_crta = !kernel_params.common_runtime_arg_values.empty() ||
-                                  !kernel_params.common_runtime_array_arg_values.empty() || !cvarargs.empty();
+                                  !kernel_params.common_runtime_array_arg_values.empty() || !cvarargs.empty() ||
+                                  HasFlatCrtas(kernel_params);
         if (touches_crta) {
             TT_FATAL(
                 !kernel->common_runtime_args().empty(),
@@ -1819,6 +1963,14 @@ void Program::update_program_run_args(const ProgramRunArgs& params, ValidationMo
                 "Program::set_program_run_args at least once before a partial update.",
                 kernel_name);
             RuntimeArgsData& crta = kernel->common_runtime_args_data();
+
+            if (HasFlatCrtas(kernel_params)) {
+                // Flat CRTAs (PROTOTYPE): the whole named section, copied in as is.
+                std::memcpy(
+                    crta.data(),
+                    kernel_params.flat_crta_values.data(),
+                    kernel_params.flat_crta_values.size() * sizeof(uint32_t));
+            }
 
             if (!kernel_params.common_runtime_arg_values.empty()) {
                 const auto& crta_index = schema->common_runtime_arg_name_to_slot;

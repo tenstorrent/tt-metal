@@ -8,6 +8,9 @@
 #include "ttnn/operations/eltwise/unary/common/unary_utils.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
+#include <tt-metalium/workload/run_args/arg_schema.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/work_split.hpp>
@@ -21,6 +24,19 @@ using namespace ttnn::operations::unary;
 using namespace ttnn::operations::unary::utils;
 using ttnn::operations::unary::EltwiseUnaryWithParam;
 using ttnn::operations::unary::UnaryOpType;
+
+// Per-node args, in schema order (PROTOTYPE: flat run args).
+constexpr ArgSchema<"num_pages", "start_id"> kDmRtas{};
+constexpr ArgSchema<"num_tiles"> kComputeRtas{};
+
+// PROTOTYPE A/B switch: TT_UNARY_NAMED_RTAS=1 builds per-node args by name (the old path) instead of as flat rows.
+bool use_flat_rtas() {
+    static const bool flat = [] {
+        const char* v = std::getenv("TT_UNARY_NAMED_RTAS");
+        return v == nullptr || std::string_view(v) != "1";
+    }();
+    return flat;
+}
 
 bool pack_first_op_scalars(
     const EltwiseUnaryWithParam& op, DataType input_dtype, uint32_t& packed_scalar1, uint32_t& packed_scalar2) {
@@ -421,10 +437,23 @@ tt::tt_metal::ProgramRunArgs make_run_args(
     // core, so they go once as common args. A changed split can flip a core between noop and active, so every
     // node's slots are written on every dispatch; noop cores carry all-zero CoreRtArgs.
     RmChunkConstants chunks{};
+    const bool flat = use_flat_rtas();
+    if (flat) {
+        const size_t num_cores = operation_attributes.worker_grid.num_cores();
+        kDmRtas.reserve_rows(reader_run_args, num_cores);
+        kDmRtas.reserve_rows(writer_run_args, num_cores);
+        kComputeRtas.reserve_rows(compute_run_args, num_cores);
+    }
     enumerate_core_rt_args(
         operation_attributes, tensor_args, output, plan, [&](const CoreRtArgs& w, const RmChunkConstants& kc) {
             if (!w.noop) {
                 chunks = kc;  // the same on every core
+            }
+            if (flat) {
+                kDmRtas.add_row(reader_run_args, w.core, w.in_units, w.start_id);
+                kDmRtas.add_row(writer_run_args, w.core, w.out_units, w.start_id);
+                kComputeRtas.add_row(compute_run_args, w.core, w.compute_units);
+                return;
             }
             AddRuntimeArgsForNode(
                 reader_run_args.runtime_arg_values, w.core, {{"num_pages", w.in_units}, {"start_id", w.start_id}});
@@ -646,7 +675,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     // --- Reader Kernel ---
     // Readers and writers take {num_pages, start_id} per node; interleaved ones also take the five chunk fields, the
     // same on every node, as common args.
-    Group<std::string> dm_runtime_arg_names = {"num_pages", "start_id"};
+    Group<std::string> dm_runtime_arg_names = kDmRtas.names();
     Group<std::string> dm_common_runtime_arg_names;
     if (!has_sharding) {
         dm_common_runtime_arg_names.insert(
@@ -832,7 +861,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         .dfb_bindings = std::move(compute_dfb_bindings),
         .compile_time_args = std::move(compute_compile_time_args),
         .runtime_arg_schema =
-            {.runtime_arg_names = {"num_tiles"},
+            {.runtime_arg_names = kComputeRtas.names(),
              .common_runtime_arg_names = std::move(compute_common_runtime_arg_names)},
         .hw_config = std::move(compute_hw_config),
     };
