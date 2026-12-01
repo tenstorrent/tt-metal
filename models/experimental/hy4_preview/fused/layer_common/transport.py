@@ -213,6 +213,13 @@ class Transport:
         }
         self.parts = len(reduce_cores)
         assert len(self._reduce[True]) == self.parts
+        # HY4_XFER_HALF=1: A MEASUREMENT ONLY (wrong tokens: the second half of x and of F never travels): the
+        # broadcast and the reduce move HALF the payload, the callers' buffers and kernels as they are: what a layer's
+        # two round trips cost with [4, 32] row tiles (goal50/dec/NOTES.md S6: the half-height program set's ceiling
+        # before it is built).
+        self.payload_full = int(payload_bytes)  # (what the caller's buffers and addresses are laid out for)
+        if os.environ.get("HY4_XFER_HALF") == "1":
+            payload_bytes = int(payload_bytes) // 2
         self.payload_bytes = int(payload_bytes)
         self.part_bytes = self.payload_bytes // self.parts
         assert self.part_bytes * self.parts == self.payload_bytes and self.part_bytes % TILE_BYTES == 0

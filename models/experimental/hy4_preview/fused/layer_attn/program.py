@@ -1488,7 +1488,7 @@ class AttnLayer:
             assert block is None
             sender2, staging2, ready2, bit2 = self.t.x_source2_args()
             half = len(self.site.cores) // 2
-            assert half * (self.lay.payload // len(self.site.cores)) == self.t.x_half
+            assert half * (self.lay.payload // len(self.site.cores)) == self.t.payload_full // 2
             blocks = dict(sender2=sender2, staging2=staging2, ready2=ready2, ready_bit2=bit2, split=half)
         if self.x_own:
             assert block is None and self.x_planes == 1

@@ -263,7 +263,7 @@ class EndsIn:
                 stack.mt is not None and stack.alias_hub
             ), "sharded: the Stack's MLP transport and hub ranges (a layer first)"
             assert stack.mt.parts == ROWS, "sharded: a part of the reduce's payload is one token row (8 reduce cores)"
-            assert stack.mt.payload_bytes == ROWS * self.row_bytes and site.px * PAGE >= self.row_bytes
+            assert stack.mt.payload_full == ROWS * self.row_bytes and site.px * PAGE >= self.row_bytes
         else:
             self.table = table if isinstance(table, ttnn.Tensor) else self.table_tensor(self.mesh, table)
         assert int(self.table.shape[1]) == C
@@ -1249,7 +1249,7 @@ class EndsHead:
             ids_out.buffer_address(),
         ]
         if own_slot2:  # (bring-up: the one chip as a head: its list is the sender's second op, see below)
-            hub_args[12], hub_args[14] = mt.staging_address + mt.payload_bytes, Sender.bit(1)
+            hub_args[12], hub_args[14] = mt.staging_address + mt.payload_full, Sender.bit(1)
         if force is not None:  # (head_hub.cpp HY4_HEAD_FORCE: the root clears the pass's forced ids)
             hub_args.append(force.buffer_address())
             defines.append(("HY4_HEAD_FORCE", "1"))
@@ -1406,7 +1406,7 @@ class EndsHead:
                 # bring-up: the one chip as a head: after the broadcast (its own copy of x) a second op takes its
                 # list into slot idx2 of its OWN stage-2 landing (staging behind the broadcast's)
                 op = sender.op(
-                    mt.staging_address + mt.payload_bytes,
+                    mt.staging_address + mt.payload_full,
                     self.list_bytes,
                     chunk,
                     self.hub,
