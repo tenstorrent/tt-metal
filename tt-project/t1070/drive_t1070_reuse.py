@@ -4,13 +4,18 @@
 of Mystic 0.25 (v1tm025), loaded once with sulphur's worker switches (set by run1070.sh before the load), yuv420,
 warmup=False.
 
-One request, one seed: the start and last frame of T1070_CASE with its prompt, 1344x768, 4 forwards, at 10 s (243
-frames) and then at 4 s (97 frames). At each length the arms run as blocks, the first clip of a block untimed:
-  warm  2 clips, reuse off (the first is the cold clip of the length)
-  off   4 clips, MINIMAX_H3_PROMPT_REUSE=0: the encoder runs, nothing is kept
-  miss  3 clips, reuse on, the kept encodes forgotten before each: the encoder runs and its result is read back
-  hit   4 clips, reuse on: the kept encode is uploaded
-  two   2 clips, reuse on, H3_SOL_DENSE_STEPS_JOB=2;  one  2 clips, the same at 1
+One request, one seed: the start and last frame of T1070_CASE with its prompt, 1344x768, 4 forwards, at the one
+length T1070_LENGTH names: 10s (243 frames) or 4s (97 frames). One length a job: job 793 ran 4 s after 10 s in one
+process and its first 4 s clip raised in the audio decode ("audio CCL is not prepared for this decoder/shape; warm
+before capture"), which a second length needs the pipeline's warm-up for. The arms run as blocks, the first clip of
+a block untimed:
+  warm    2 clips, reuse off (the first is the cold clip)
+  off     4 clips, MINIMAX_H3_PROMPT_REUSE=0: the encoder runs, nothing is remembered
+  first   3 clips, reuse on, the remembered requests forgotten before each: the encoder runs, nothing is read back
+  second  3 clips, reuse on, the kept encodes dropped before each and their keys left: the encoder runs and its
+          result is read back and kept
+  hit     4 clips, reuse on: the kept encode is uploaded
+  two     2 clips, reuse on, H3_SOL_DENSE_STEPS_JOB=2;  one  2 clips, the same at 1
 The switches are set in the environment around the pipeline call and restored after it, as sulphur's request_env
 does. Each clip records its section times, step end times, dense/sparse flags, the pipeline's kept log lines, program
 counts and the sha256 of the decoded frames and of the audio. At the end, outside any clip, one probe encodes the
@@ -50,13 +55,17 @@ CASE = json.loads(Path(os.environ["T1070_CASE"]).read_text())
 DEADLINE = float(os.environ["T1070_DEADLINE"])
 REUSE, SWITCH = pm._PROMPT_REUSE_ENV, policy.SOL_DENSE_STEPS_JOB_ENV
 FORWARDS, SEED, HEIGHT, WIDTH = 4, 4243, 768, 1344
-#: arm: MINIMAX_H3_PROMPT_REUSE for its clips (None: unset, the default), forget the kept encodes before each clip,
-#: H3_SOL_DENSE_STEPS_JOB (None: unset), whether the encoder must run
-ARMS = {"warm": ("0", False, None, True), "off": ("0", False, None, True), "miss": (None, True, None, True),
-        "hit": (None, False, None, False), "two": (None, False, "2", False), "one": (None, False, "1", False)}
-BLOCKS = [("warm", 2), ("off", 4), ("miss", 3), ("hit", 4), ("two", 2), ("one", 2)]
-LENGTHS = [("10s", 243), ("4s", 97)]
-SAME = ("warm", "off", "miss", "hit")  # the arms whose clips must be the same bytes
+#: arm: MINIMAX_H3_PROMPT_REUSE for its clips (None: unset, the default); what is done before each clip to the
+#: requests the pipeline remembers (None; "forget": all forgotten, so the clip is a request seen for the first time;
+#: "seen": the keys stay and the kept encodes go, so the clip is a request seen once before); H3_SOL_DENSE_STEPS_JOB
+#: (None: unset); whether the encoder must run; the readbacks of the encode a clip must do
+ARMS = {"warm": ("0", None, None, True, 0), "off": ("0", None, None, True, 0),
+        "first": (None, "forget", None, True, 0), "second": (None, "seen", None, True, 1),
+        "hit": (None, None, None, False, 0), "two": (None, None, "2", False, 0), "one": (None, None, "1", False, 0)}
+BLOCKS = [("warm", 2), ("off", 4), ("first", 3), ("second", 3), ("hit", 4), ("two", 2), ("one", 2)]
+LENGTHS = [(name, frames) for name, frames in (("10s", 243), ("4s", 97)) if name == os.environ["T1070_LENGTH"]]
+assert LENGTHS, os.environ["T1070_LENGTH"]
+SAME = ("warm", "off", "first", "second", "hit")  # the arms whose clips must be the same bytes
 KEEP = ("denoise breakdown", "program cache misses", "attention:", SWITCH, "captured", "adaLN tables",
         "prompt encode reused", "presentation tokens on device")
 
@@ -76,13 +85,26 @@ def _record_dense(self, dense):
 
 MiniMaxH3Transformer3DModel.set_sol_dense_step = _record_dense
 
+READBACKS: list[float] = []
+_read_back = pm.local_device_to_torch
+
+
+def _timed_read_back(tensor):
+    t = time.perf_counter()
+    host = _read_back(tensor)
+    READBACKS.append(round(time.perf_counter() - t, 4))
+    return host
+
+
+pm.local_device_to_torch = _timed_read_back
+
 
 def _term(*_):
     raise KeyboardInterrupt("SIGTERM")  # a preempt ends like Ctrl-C: fixtures close the mesh
 
 
 def _gen(pipeline, mesh_device, arm, num_frames, frames):
-    reuse, forget, dense, _ = ARMS[arm]
+    reuse, before, dense, _, _ = ARMS[arm]
     ev, lines = [], []
 
     def on_event(event):
@@ -90,10 +112,13 @@ def _gen(pipeline, mesh_device, arm, num_frames, frames):
 
     sink = logger.add(lambda m: lines.append(m.record["message"][:400]), level="INFO",
                       filter=lambda r: fasth3_ab.keep(r["message"]) or any(key in r["message"] for key in KEEP))
-    del FLAGS[:]
+    del FLAGS[:], READBACKS[:]
     programs = mesh_device.num_program_cache_entries()
-    if forget:
+    if before == "forget":
         pipeline._prompt_reuse.clear()
+    elif before == "seen":
+        for key in pipeline._prompt_reuse:
+            pipeline._prompt_reuse[key] = None
     was = {name: os.environ.pop(name, None) for name in (REUSE, SWITCH)}
     for name, value in ((REUSE, reuse), (SWITCH, dense)):
         if value is not None:
@@ -127,7 +152,8 @@ def _gen(pipeline, mesh_device, arm, num_frames, frames):
            "flags": "".join("d" if flag else "s" for flag in FLAGS), "log": lines,
            "encoded": any("presentation tokens on device" in line for line in lines),
            "reused": any("prompt encode reused" in line for line in lines),
-           "kept": len(pipeline._prompt_reuse),
+           "readback_s": list(READBACKS), "remembered": len(pipeline._prompt_reuse),
+           "kept": sum(kept is not None for kept in pipeline._prompt_reuse.values()),
            "cache_misses": dict(getattr(pipeline, "last_program_cache_misses", None) or {}),
            "programs_before": programs, "programs_after": mesh_device.num_program_cache_entries()}
     return out, rec
@@ -145,7 +171,7 @@ def _probe(pipeline, mesh_device, frames):
     parts = [ttnn.to_torch(part).contiguous().view(torch.uint8) for part in ttnn.get_device_tensors(embeds)]
     differ = sum(not torch.equal(parts[0], part) for part in parts[1:])
     t = time.perf_counter()
-    host = pm.local_device_to_torch(embeds)
+    host = _read_back(embeds)
     read_s = time.perf_counter() - t
     uploads = []
     for _ in range(3):
@@ -176,10 +202,11 @@ def _verdict(recs, probe):
         same = [rec for rec in rows if rec["arm"] in SAME]
         after_warm = [rec for rec in rows if rec["arm"] != "warm"]
         checks[f"{length}: every block ran"] = len(ran) == len(BLOCKS)
-        checks[f"{length}: off, miss and hit clips are the same bytes (frames and audio)"] = (
-            len({(rec["frames_sha256"], rec["audio_sha256"]) for rec in same}) == 1 and {"off", "miss", "hit"} <= ran)
-        checks[f"{length}: the encoder ran exactly where it must"] = all(
-            rec["encoded"] == ARMS[rec["arm"]][3] and rec["reused"] != ARMS[rec["arm"]][3] for rec in rows)
+        checks[f"{length}: off, first, second and hit clips are the same bytes (frames and audio)"] = (
+            len({(rec["frames_sha256"], rec["audio_sha256"]) for rec in same}) == 1 and set(SAME) <= ran)
+        checks[f"{length}: the encoder ran exactly where it must, and only a second request read its encode back"] = all(
+            rec["encoded"] == ARMS[rec["arm"]][3] and rec["reused"] != ARMS[rec["arm"]][3]
+            and len(rec["readback_s"]) == ARMS[rec["arm"]][4] for rec in rows)
         checks[f"{length}: no program compiled on a steady clip"] = all(
             rec["programs_after"] == rec["programs_before"] and not any(rec["cache_misses"].values())
             for rec in after_warm if not rec["drop"])
@@ -188,6 +215,9 @@ def _verdict(recs, probe):
             for arm in ("two", "one") if arm in ran)
         steady = {arm: [rec for rec in rows if rec["arm"] == arm and not rec["drop"]] for arm, _ in BLOCKS}
         table = {arm: {"clips": len(kept), "wall_s": _mean(kept, lambda r: r["wall_s"]),
+                       "wall_spread_s": round(max(r["wall_s"] for r in kept) - min(r["wall_s"] for r in kept), 4)
+                       if kept else None,
+                       "readback_s": _mean([r for r in kept if r["readback_s"]], lambda r: r["readback_s"][0]),
                        "encoder_s": _mean(kept, lambda r: r["sections_s"].get("encoder", 0.0)),
                        "to_first_step_s": _mean(kept, lambda r: r["to_first_step_s"]),
                        "sections_s": {key: _mean(kept, lambda r, key=key: r["sections_s"].get(key, 0.0))
@@ -203,14 +233,16 @@ def _verdict(recs, probe):
                 arm: {(rec["frames_sha256"], rec["audio_sha256"]) for rec in rows if rec["arm"] == arm} == {EARLIER[was]}
                 for arm, was in (("off", "unset_a"), ("hit", "unset_a"), ("two", "two"), ("one", "one"))
                 if arm in ran and was in EARLIER}
-        if {"off", "miss", "hit"} <= ran:
-            saves = round(table["off"]["encoder_s"] - table["hit"]["encoder_s"], 4)
-            costs = round(table["miss"]["encoder_s"] - table["off"]["encoder_s"], 4)
-            numbers[length]["hit_saves_s"], numbers[length]["miss_costs_s"] = saves, costs
-            numbers[length]["hit_saves_wall_s"] = round(table["off"]["wall_s"] - table["hit"]["wall_s"], 4)
-            checks[f"{length}: a hit saves more than a miss costs, and a miss costs at most 0.05 s"] = (
-                saves > max(costs, 0.0) and costs <= 0.05 and table["hit"]["wall_s"] < table["off"]["wall_s"])
-    checks["both lengths ran"] = len(numbers) == len(LENGTHS)
+        if set(SAME) <= ran:
+            saves = round(table["off"]["wall_s"] - table["hit"]["wall_s"], 4)
+            costs = round(table["first"]["encoder_s"] - table["off"]["encoder_s"], 4)
+            numbers[length]["hit_saves_wall_s"], numbers[length]["first_costs_s"] = saves, costs
+            numbers[length]["hit_saves_s"] = round(table["off"]["encoder_s"] - table["hit"]["encoder_s"], 4)
+            numbers[length]["second_costs_s"] = round(table["second"]["encoder_s"] - table["off"]["encoder_s"], 4)
+            checks[f"{length}: a first request's encoder section is at most 0.05 s over off's"] = costs <= 0.05
+            checks[f"{length}: a hit clip is shorter than an off clip by more than either arm's spread"] = (
+                saves > max(table["off"]["wall_spread_s"], table["hit"]["wall_spread_s"]))
+    checks["the length ran"] = len(numbers) == len(LENGTHS)
     checks["every device holds the same encode"] = bool(probe) and probe.get("devices_differing_from_first") == 0
     return {"pass": all(checks.values()), "checks": checks, "numbers": numbers, "probe": probe}
 

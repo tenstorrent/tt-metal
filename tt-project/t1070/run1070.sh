@@ -4,9 +4,9 @@
 # (ltx_server/h3.py SOL_ENV: H3_SOL_ATTN=1 H3_SOL_TAU=1.13 H3_SOL_DENSE_STEPS=3 MINIMAX_H3_ADALN_PRECOMPUTE_ROWS=160),
 # then drive_t1070.py: one start + last frame request (10 s, 1344x768, 4 forwards, one seed) six times: two warm-up
 # clips, then H3_SOL_DENSE_STEPS_JOB unset, 2, 1, unset. The switch is set by the driver per request (unset here).
-# Label reuse (drive_t1070_reuse.py, RULE-reuse.txt): the same request at 10 s and at 4 s, in blocks with
-# MINIMAX_H3_PROMPT_REUSE off, on with the kept encodes forgotten, and on; the driver sets it per request.
-#   run1070.sh <commit> sw|reuse [budget seconds, default 570 | check]
+# Labels reuse10 and reuse4 (drive_t1070_reuse.py, RULE-reuse.txt): the same request at 10 s or at 4 s, one length a
+# job, in blocks with MINIMAX_H3_PROMPT_REUSE off and on (a first request, a second, repeats); set per request.
+#   run1070.sh <commit> sw|reuse10|reuse4 [budget seconds, default 570 | check]
 #   check: the input checks only, on the host, no device (run before every submit; exit 0 = ready).
 # Python: this task's own snapshot of <commit> (/home/smarton/fasth3/data/t1070/tree-<sha12>, prep1070.sh); binaries:
 # #889's built tree, whose ttnn and tt_metal equal that commit. Converted weights: this task's folder of links
@@ -21,7 +21,8 @@ P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1070; D
 B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build)
 die() { echo "[t1070] $*"; echo "T1070_EXIT=3"; exit 3; }
 CHECK=0; [ "$BUDGET" = check ] && { CHECK=1; BUDGET=570; }
-case $LABEL in sw) DRIVE=drive_t1070.py;; reuse) DRIVE=drive_t1070_reuse.py;; *) die "label $LABEL: sw or reuse";; esac
+case $LABEL in sw) DRIVE=drive_t1070.py;; reuse10) DRIVE=drive_t1070_reuse.py; export T1070_LENGTH=10s;;
+  reuse4) DRIVE=drive_t1070_reuse.py; export T1070_LENGTH=4s;; *) die "label $LABEL: sw, reuse10 or reuse4";; esac
 W=$(ls -d $R/tree-${SHA:0:12}* 2>/dev/null | head -1); [ -n "$W" ] || die "no tree copy of $SHA under $R"
 SHA=${W##*/tree-}
 [ "$BUDGET" -le 570 ] || die "budget $BUDGET over 570"
@@ -32,7 +33,7 @@ git -C $B diff --quiet $want -- ttnn tt_metal || die "ttnn or tt_metal in $B dif
 git -C $B diff --quiet $BUILD $want -- ttnn tt_metal ':!ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels' \
   || die "the build ($BUILD) differs from $want in host code"
 grep -q '^SOL_DENSE_STEPS_JOB_ENV = "H3_SOL_DENSE_STEPS_JOB"' $W/models/tt_dit/pipelines/minimax_h3/policy.py || die "the tree copy lacks the switch"
-[ $LABEL != reuse ] || grep -q '^_PROMPT_REUSE_ENV = "MINIMAX_H3_PROMPT_REUSE"' $W/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py \
+[ $LABEL = sw ] || grep -q '^_PROMPT_REUSE_ENV = "MINIMAX_H3_PROMPT_REUSE"' $W/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py \
   || die "the tree copy lacks the prompt reuse"
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
 export LD_LIBRARY_PATH=$B/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}

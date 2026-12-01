@@ -34,3 +34,40 @@ Also recorded, not a cell: at 10 s, whether off, hit, two and one are the same b
 clips (the same request and seed on the tree without the reuse); the time to the end of the first forward per arm;
 each arm's section and forward times (the split at 10 s and at 4 s for order o350). One clip set per arm, one seed:
 a time difference under the spread of an arm's steady clips is not a finding.
+
+Round 2: the rule for the second design, written before its jobs ran (20:25 PST 2026-11-30).
+
+Job 793 under the rule above (10 s; steady clips): off 9.734 s a clip (encoder section 0.368 s), miss 9.770 s
+(0.422 s), hit 9.392 s (0.018 s); warm, off, miss and hit clips one sha256 each for frames and audio, the same as job
+784's unset clips; `two` and `one` the same bytes as job 784's. A hit saves 0.342 s a clip. A miss costs 0.054 s in
+the encoder section, over the 0.05 s limit: by the rule it does not land as it is. Its 4 s half did not run: the
+first 4 s clip raised in the audio decode ("audio CCL is not prepared for this decoder/shape; warm before capture"),
+a fault of the driver (two lengths in one process without the pipeline's warm-up), not of the reuse. No probe ran.
+
+Code: aa4c97ba9e6b (9e567e88e474 + a request keeps its encode only once it repeats: a first request encodes and
+reads nothing back, a second encodes and keeps, later ones upload). Two blx04 jobs, one length each (reuse10: 243
+frames; reuse4: 97 frames), the same request, seed and switches as above. Blocks, the first clip of each untimed:
+  warm 2 and off 4 (MINIMAX_H3_PROMPT_REUSE=0); first 3 (reuse on, the remembered requests forgotten before each
+  clip); second 3 (reuse on, the kept encodes dropped before each clip, their keys left); hit 4; two 2; one 2.
+Then the probe as above.
+
+Pass (cells), each job by itself:
+- reuse-same-bytes: every warm, off, first, second and hit clip has one sha256 for its frames and one for its audio.
+  The two `two` clips are the same bytes, and the two `one` clips.
+- reuse-skips-encoder: hit, two and one clips log the reuse and no encode; warm, off, first and second clips log the
+  encode and no reuse; only a second clip reads the encode back (once). No steady clip compiles a program.
+- reuse-first-free: over the steady clips the encoder section of `first` is at most 0.05 s over `off`'s.
+- reuse-faster: the whole `hit` clip is shorter than the `off` clip by more than the spread of either arm's steady
+  clips.
+- same-on-every-device (probe): all 32 devices hold the same bytes of the encode.
+
+What follows (decided now):
+- All cells pass in the 10 s job, and reuse-same-bytes, reuse-skips-encoder and same-on-every-device pass in the 4 s
+  job: the reuse lands on ltx-rt on by default after its review.
+- reuse-same-bytes or same-on-every-device fails in either job: nothing lands.
+- reuse-first-free or reuse-faster fails at 10 s: nothing lands; the numbers are the report. No third design here.
+- The 4 s job cannot run for a reason outside the reuse (the driver, the box): the 10 s job decides the landing (the
+  encode does not depend on the clip length), and the hand-off says 4 s was not measured.
+Also recorded, not a cell: what a second request pays over `off` (the readback); at 10 s the same bytes as job 784;
+each arm's section and forward times (the split at 10 s and at 4 s for order o350). A time difference under the
+spread of an arm's steady clips is not a finding.
