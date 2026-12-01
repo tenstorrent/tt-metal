@@ -366,7 +366,7 @@ def figures(cs):
     bg = {r["label"]: r for r in rows(DEST / "bg-rows.jsonl")}
     out = {}
     for n, c in cs.items():
-        f = {"render_s": round(total(c["rec"]), 3)}
+        f = {"render_s": round(total(c["rec"]), 3), "compiled": c["rec"].get("programs_after", 0) - c["rec"].get("programs_before", 0)}
         w, v1, wn, s, e, p = (m.get((n, k)) for k in ("whole", "v1", "win", "sound", "ends", "pass1"))
         if w:
             f.update(shimmer_p90=w["shimmer"]["shimmer_p90"], shimmer=w["shimmer"]["shimmer"], detail=w["shimmer"]["detail"],
@@ -459,12 +459,17 @@ def judge(cs, figs, look):
         checks["8 look (by AI on stills, not by a person on the playing clips)"] = (None, "not looked at yet") if not lk else (bool(lk["holds"]), lk["text"])
         held = [c[0] for c in checks.values()]
         verdict = "first look (fewer than 4 pairs)" if len(mine) < 4 else "not complete" if None in held else "pass" if all(held) else "miss"
-        save = [figs[p[4]]["render_s"] - figs[p[5]]["render_s"] for p in mine]
+        # seconds: a pair with a clip that compiled programs is no steady pair (job 787's control owl clip: the first prompt of
+        # its token length in the process, +4.8 s once); it is left out of the seconds and named, and stays in every quality check
+        timed = [p for p in mine if figs[p[4]]["compiled"] <= 0 and figs[p[5]]["compiled"] <= 0]
+        save = [figs[p[4]]["render_s"] - figs[p[5]]["render_s"] for p in timed] or [float("nan")]
         cells[cell] = {"length": LABELS[label], "mode": MODE[arm], "dense": int(arm[1]), "pairs": len(mine), "verdict": verdict,
                        "failed": [k for k, c in checks.items() if c[0] is False], "open": [k for k, c in checks.items() if c[0] is None],
                        "checks": {k: {"holds": c[0], "text": c[1]} for k, c in checks.items()},
                        "saved_s": round(mean(save), 3), "saved_s_min": round(min(save), 3), "saved_s_max": round(max(save), 3),
-                       "control_s": round(mean(col("render_s", "ctl")), 3), "arm_s": round(mean(col("render_s", "arm")), 3),
+                       "control_s": round(mean([figs[p[4]]["render_s"] for p in timed] or [float("nan")]), 3),
+                       "arm_s": round(mean([figs[p[5]]["render_s"] for p in timed] or [float("nan")]), 3),
+                       "seconds_pairs": len(timed), "seconds_left_out": [p[3] for p in mine if p not in timed],
                        "psnr": [figs[p[5]].get("psnr") for p in mine], "pcc": [figs[p[5]].get("pcc") for p in mine],
                        "sound_cos": [figs[p[5]].get("sound_cos") for p in mine], "clips": [p[3] for p in mine]}
     return cells
@@ -493,7 +498,8 @@ def page():
     for cell, c in cells.items():
         gap = f"; the 10 s clip then renders in {c['arm_s']:.2f} s, {c['arm_s'] - TARGET_S:.2f} s over the {TARGET_S} s target" if c["length"] == "10s" else ""
         txt.append(f"{cell} ({c['mode']}, {c['length']}): {c['verdict'].upper()} on {c['pairs']} pairs; saves {c['saved_s']:.2f} s a clip "
-                   f"({c['saved_s_min']:.2f}-{c['saved_s_max']:.2f}; control {c['control_s']:.2f} s, arm {c['arm_s']:.2f} s){gap}")
+                   f"({c['saved_s_min']:.2f}-{c['saved_s_max']:.2f}; control {c['control_s']:.2f} s, arm {c['arm_s']:.2f} s; {c['seconds_pairs']} pairs"
+                   + (f", {', '.join(c['seconds_left_out'])} left out of the seconds: a clip of the pair compiled programs, a one-off" if c["seconds_left_out"] else "") + f"){gap}")
         for k, ch in c["checks"].items():
             txt.append(f"  {'holds' if ch['holds'] else 'not measured' if ch['holds'] is None else 'FAILS'}: {k}: {ch['text']}")
         txt.append(f"  first pass (reported, decides nothing): PSNR {', '.join(fmt(x) for x in c['psnr'])} dB; PCC {', '.join(fmt(x) for x in c['pcc'])}; "
