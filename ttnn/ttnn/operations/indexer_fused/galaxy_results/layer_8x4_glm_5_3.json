@@ -3,16 +3,17 @@
  "mesh": "8x4",
  "chunk": 5120,
  "cache": 51200,
+ "host_clock": "governor schedutil; uclamp_min 1024 on 358/358 threads",
  "chain": {
-  "untraced_ms_min": 3.3698950428515673,
-  "traced_ms_median": 2.577771490905434,
-  "traced_ms_min": 2.5103999651037157,
+  "untraced_ms_min": 3.262159996666014,
+  "traced_ms_median": 2.5545500102452934,
+  "traced_ms_min": 2.464418997988105,
   "traced_vs_untraced_pcc": 1.0
  },
  "fused": {
-  "untraced_ms_min": 19.66982102021575,
-  "traced_ms_median": 2.4998544831760228,
-  "traced_ms_min": 2.4449420161545277,
+  "untraced_ms_min": 19.49146401602775,
+  "traced_ms_median": 2.4762714747339487,
+  "traced_ms_min": 2.409106004051864,
   "traced_vs_untraced_pcc": 1.0
  },
  "output_pcc_fused_vs_chain": 0.9878137931601546

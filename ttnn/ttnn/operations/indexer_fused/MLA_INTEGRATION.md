@@ -81,10 +81,12 @@ Whole layer, `test_indexer_layer` (2x2, warm, host ms through device sync):
 - The fused-vs-chain layer output PCC is 0.992 (K3.1) / 0.990 (GLM-5.3) on zero caches, where top-k ties make the
   selection sensitive to bf8 rounding; against the CPU reference both stems pass with the PCCs above.
 
-## Results (Galaxy 8x4, 2026-11-30)
+## Results (Galaxy 8x4, 2026-11-30 / 2026-12-01)
 
-bh-glx-110-a07u14, SP=8 x TP=4, FABRIC_2D_TORUS_XY, tested at f459f67babe; runs, logs and per-case tables in
-[`galaxy_results/README.md`](galaxy_results/README.md). The box is a low-power Galaxy (75 W TDP).
+SP=8 x TP=4, FABRIC_2D_TORUS_XY. Accuracy: bh-glx-110-a07u14 at f459f67babe. Times: bh-glx-110-a08u08 at 851df38c567
+(same op, bench holding the host CPU at full clock, `hold_full_cpu_clock`, schedutil, every thread clamped). Runs, logs
+and per-case tables in [`galaxy_results/README.md`](galaxy_results/README.md). Both boxes are low-power Galaxies
+(75 W TDP).
 
 Layer accuracy, `test_sparse_mla.py` (the 18 8x4 cases; 35 sub-mesh cases skip on a 32-chip box in both runs):
 
@@ -100,8 +102,8 @@ slowest chip):
 
 | model | chain | fused | speedup (slowest) | q / weights / cache PCC fused vs chain |
 |---|---|---|---|---|
-| Kimi-K3.1 | 99.0 / 103.8 | 26.8 / 30.3 | 3.43x | 0.99982 / 0.999996 / 0.99995 |
-| GLM-5.3 | 128.4 / 133.7 | 49.4 / 52.5 | 2.55x | 0.99978 / 0.999997 / 0.99990 |
+| Kimi-K3.1 | 99.1 / 103.8 | 26.8 / 30.3 | 3.43x | 0.99982 / 0.999996 / 0.99995 |
+| GLM-5.3 | 128.5 / 133.7 | 49.4 / 52.5 | 2.55x | 0.99978 / 0.999997 / 0.99990 |
 
 Within 1.3 µs of the QuietBox 1x4 ring (29.5 / 51.2 µs slowest): no contention between the eight rings. Same cache rows
 written by both stems.
@@ -110,18 +112,19 @@ Whole layer, `test_indexer_layer[8x4-*]` (warm 5,120-token chunk, ms):
 
 | model | chain traced | fused traced | chain untraced | fused untraced | output PCC fused vs chain |
 |---|---|---|---|---|---|
-| Kimi-K3.1 | 2.572 | 2.494 (-78 µs) | 3.15 | 26.89 | 0.9885 |
-| GLM-5.3 | 2.578 | 2.500 (-78 µs) | 3.37 | 19.67 | 0.9878 |
+| Kimi-K3.1 | 2.570 | 2.494 (-76 µs) | 3.06 | 26.17 | 0.9885 |
+| GLM-5.3 | 2.555 | 2.476 (-78 µs) | 3.26 | 19.49 | 0.9878 |
 
 - Traced, the layer saves about what the stem saves alone (73.5 / 81.2 µs).
-- Untraced, the fused layer is 16-24 ms slower, not the QuietBox's ~1.5 ms: the per-call Python rebuild of the mesh
-  program descriptor grows with the mesh (32 chips here). Traced prefill does not pay it; eager callers on a Galaxy do.
+- Untraced, the fused layer is 16-23 ms slower, not the QuietBox's ~1.5 ms, with the clock held (unheld, the first run
+  measured 0.1-0.7 ms more on each path): the per-call Python rebuild of the mesh program descriptor grows with the mesh
+  (32 chips here). Traced prefill does not pay it; eager callers on a Galaxy do.
 
-Main's perf gate (`test_sparse_mla_perf.py`) did not measure: it refuses a box below 130 W TDP (this one reports 75 W),
-for both stems alike.
+Main's perf gate (`test_sparse_mla_perf.py`) did not measure: it refuses a box below 130 W TDP (both report 75 W), for
+both stems alike.
 
 Open items:
 - The op reports an out-of-range `layer_idx` as an `index_kv_cache` shape error (`validate()`).
 - DeepSeek-V3.2 wiring (fold `_rope_perm` into the weights).
-- Host time of the eager path (cache the descriptor per plan, patch runtime args only): 16-24 ms per call on Galaxy 8x4.
+- Host time of the eager path (cache the descriptor per plan, patch runtime args only): 16-23 ms per call on Galaxy 8x4.
 - Galaxy 8x4 (production): accuracy, stem and traced layer pass (2026-11-30, `galaxy_results/`); main's perf gate still to run on a high-power (>= 130 W) Galaxy.
