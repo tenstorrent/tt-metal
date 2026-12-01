@@ -6,9 +6,15 @@
 #   arm   4 lcm forwards at the low size, learned latent upscale on the device, 2 lcm refine forwards at full size.
 #         1344x768: scale 1/2 (latent 24x42); 1024x768: scale 1/2 (latent 24x32). The sizes the task names (26x46,
 #         30x40) cannot run: see RULE.txt and its remark.
-#   up    beside, not in the rule: the nearest size above (1344x768: scale 2/3; 1024x768: scale 3/4), reference pair.
-# Order: a warm pair (hedgehog seed 1, not timed, pixels kept), the reference pair (hedgehog 42, alley 6; arm then
-# dddd), the time gate on the reference arm clips, the other seeds (arm then dddd of the same seed), the beside rows.
+#   up    the nearest size above (1344x768: scale 2/3, latent 32x56; 1024x768: scale 3/4, latent 36x48).
+# Coordinator update 11:55 PST: at 1344x768 the reference pair renders BOTH arms that run today (arm and up) beside
+# dddd; the other seeds then go to one arm (RULE.txt's dated addition: among the arms that fit the time line and are
+# not over dddd on both numbers in both scenes, the lower hedgehog whole-frame shimmer, the faster on a tie).
+# Order: the warm clips (hedgehog seed 1, not timed, pixels kept), the reference pair (hedgehog 42, alley 6; each arm,
+# then dddd), the choice, the other seeds (the chosen arm, then dddd of the same seed).
+# The choice: <root>/choice-<width>.json when the CPU step has written it (time and shimmer, m1105.py); else inside
+# the job by time alone: exactly one arm at or under the line -> that arm; both -> open, only dddd's other seeds are
+# rendered; none -> no further seed at this size (the stop condition).
 # Resumable by the <name>.ok markers; a failed request is a recorded row, never the job's end.
 import hashlib
 import json
@@ -72,18 +78,22 @@ def name_of(width, kind, case, seed):
     return f"{head}-{width}-c{case}-s{seed}"
 
 
+ARMS = {"c1344": ("arm", "up"), "c1024": ("arm",)}[LABEL]  # the arms of the reference pair
+FURTHER = {"c1344": True, "c1024": False}[LABEL]  # c1024 with scale 1/2: the reference pair only (update 11:55 PST)
+
+
 def items_of(width):
-    """(name, case, seed, width, kind, flag): the cell in the order of the header, then the beside rows."""
-    first = [("d4", "4", 1, "warm"), ("arm", "4", 1, "warm"), ("arm", "4", 42, "ref"), ("d4", "4", 42, "ref"),
-             ("arm", "a", 6, "ref"), ("d4", "a", 6, "ref")]
+    """(name, case, seed, width, kind, flag): the cell in the order of the header."""
+    first = [(k, "4", 1, "warm") for k in ("d4", *ARMS)]
+    first += [(k, c, s, "ref") for c, s in (("4", 42), ("a", 6)) for k in (*ARMS, "d4")]
     done = {(c, s) for _, c, s, _ in first}
-    rest = [(kind, c, s, "further") for c in "4ax" for s in SEEDS[c] if (c, s) not in done for kind in ("arm", "d4")]
-    beside = [("up", "4", 1, "beside"), ("up", "4", 42, "beside"), ("up", "a", 6, "beside")]
-    return [(name_of(width, k, c, s), c, s, width, k, flag) for k, c, s, flag in first + rest + beside]
+    rest = [(k, c, s, "further") for c in "4ax" for s in SEEDS[c] if (c, s) not in done for k in (*ARMS, "d4")]
+    return [(name_of(width, k, c, s), c, s, width, k, flag) for k, c, s, flag in first + (rest if FURTHER else [])]
 
 
-ITEMS = items_of({"c1344": 1344, "c1024": 1024}[LABEL])
-assert len({i[0] for i in ITEMS}) == len(ITEMS) == 33
+WIDTH = {"c1344": 1344, "c1024": 1024}[LABEL]
+ITEMS = items_of(WIDTH)
+assert len({i[0] for i in ITEMS}) == len(ITEMS)
 
 
 def _term(*_):
@@ -152,18 +162,34 @@ def test_t1105_job(mesh_device):
     calls = [0]
     gate = {}
 
-    def over_the_line(width):
-        """The rule's time gate, once a job: the median wall time of the kept steady reference arm clips."""
-        if width not in gate:
-            ref = [r["render_s"] for r in _rows("results.jsonl") if r.get("width") == width and r.get("arm") == "arm"
-                   and r.get("flag") == "ref" and not r.get("not_steady")]
-            med = round(statistics.median(ref), 3) if ref else None
-            gate[width] = bool(ref) and med > LIMIT[width]
-            _append("setup.jsonl", {"kind": "gate", "width": width, "reference_arm_render_s": ref, "median_s": med,
-                                    "limit_s": LIMIT[width], "over": gate[width]})
-            logger.info(f"t1105 gate {width}: reference arm clips {ref}, median {med} against {LIMIT[width]} s: "
-                        f"{'OVER, no further seeds at this size' if gate[width] else 'goes on'}")
-        return gate[width]
+    def choice():
+        """Which kinds render the other seeds, decided once a job: (the chosen arm or None, dddd too or not)."""
+        if "kinds" not in gate:
+            times = {}
+            for k in ARMS:
+                ref = [r["render_s"] for r in _rows("results.jsonl") if r.get("width") == WIDTH and r.get("arm") == k
+                       and r.get("flag") == "ref" and not r.get("not_steady")]
+                times[k] = {"reference_render_s": ref, "median_s": round(statistics.median(ref), 3) if ref else None}
+            file = ROOT / f"choice-{WIDTH}.json"
+            if file.exists():
+                rec = json.loads(file.read_text())
+                arm, how = rec.get("arm"), f"{file.name}: {rec.get('why', '')}"[:300]
+                gate["kinds"] = (arm, arm is not None)
+            else:
+                meds = [times[k]["median_s"] for k in ARMS]
+                fits = [k for k in ARMS if times[k]["median_s"] is not None and times[k]["median_s"] <= LIMIT[WIDTH]]
+                if None in meds:
+                    arm, how, gate["kinds"] = None, "a reference arm clip is missing or not steady: only dddd's seeds", (None, True)
+                elif not fits:
+                    arm, how, gate["kinds"] = None, "no arm at or under the time line: no further seed at this size", (None, False)
+                elif len(fits) == 1:
+                    arm, how, gate["kinds"] = fits[0], "the one arm at or under the time line (its shimmer is read after the job)", (fits[0], True)
+                else:
+                    arm, how, gate["kinds"] = None, "more than one arm fits the time line: the choice waits for the shimmer; only dddd's seeds", (None, True)
+            _append("setup.jsonl", {"kind": "gate", "width": WIDTH, "times": times, "limit_s": LIMIT[WIDTH], "arm": arm,
+                                    "dddd_seeds": gate["kinds"][1], "how": how})
+            logger.info(f"t1105 choice {WIDTH}: {times} against {LIMIT[WIDTH]} s: arm {arm}, dddd seeds {gate['kinds'][1]} ({how})")
+        return gate["kinds"]
 
     def render(name, case, seed, width, kind, flag):
         scale, lowres, _, est = LOW.get((width, kind), (None, None, None, DENSE_S[width]))
@@ -274,9 +300,11 @@ def test_t1105_job(mesh_device):
     skipped = []
     try:
         for item in todo():
-            if item[5] == "further" and over_the_line(item[3]):
-                skipped.append(item[0])
-                continue
+            if item[5] == "further":
+                arm, dense = choice()
+                if not (dense if item[4] == "d4" else item[4] == arm):
+                    skipped.append(item[0])
+                    continue
             try:
                 if not render(*item):
                     break
@@ -292,4 +320,4 @@ def test_t1105_job(mesh_device):
         (ROOT / f"{LABEL}.stopped").write_text(stopped[0] + "\n")
     (ROOT / f"{LABEL}.done").write_text(f"{JOB} left: {' '.join(left) or 'none'}\n")
     _append("setup.jsonl", {"kind": "end", "label": LABEL, "stopped": stopped[:1], "left": left, "errors": errors,
-                            "skipped_by_the_time_gate": skipped})
+                            "skipped_by_the_choice": skipped})
