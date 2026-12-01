@@ -10,5 +10,20 @@
 - Arms d3 (ddds, control), d2 (ddss), d1 (dsss) as blocks in one process; clips c4-s42, c4-s43, c1-s42, ca-s6; in s10 one
   chain clip a block (`<arm>-chain2-c4-s42`: starts on the last decoded frame of `<arm>-c4-s42`, ends on the source's
   first frame, seed 142).
-- Next: when a label is done, `post1065.py <commit12> <label> --post` posts the split note (the chain calls it); then
-  RULE.txt (before any clip is opened), measures, pairs, index.html under /home/smarton/fasth3/private/streaming/dense-steps/.
+- State 19:35 PST 11-30: chain `chain1065` runs detached; its first job is blx04 broker job 787 (s10), queued behind
+  FastH3 job 785 (t1066) and sulphur's job 786. The s4 job follows in the same chain. `chain1065.results` gets one
+  line a job (PST); `chain1065.done` at the end. The chain posts each label's split note itself (`post1065.py`,
+  marker `split-<label>.posted`, text `split-<label>.txt`). A job that failed: `chain1065.off-<label>`; read
+  `out/<..>/batch/run.last.log` (last 20 lines, first error line), fix, relaunch the same detach command.
+- The pass rule is written: `/home/smarton/fasth3/private/streaming/dense-steps/RULE.txt` (19:26 PST 11-30, before any
+  clip was rendered; copy `RULE.txt` here). Never rewrite it.
+- Next (step 4), from tt-project, `PY=/home/smarton/fasth3/tt-metal/python_env/bin/python`, each stage resumes:
+  1. `harness/bin/fasth3-cpu $PY -I t1065/measure1065.py export` (lossless clips, /v1 copies to the page folder)
+  2. `... stills`, look at `t1065/place/<len>-<clip>.png`, write `t1065/windows.json` (`{"10s-c4-s42": [x, y], ...}`, 96x96,
+     fur / feathers / the face, placed on the control still BEFORE any measure), commit it
+  3. `... measure` (about 2 min a 10 s clip), `... bgpairs` then
+     `harness/bin/fasth3-cpu $PY -I t990/bgstab.py --pairs <DEST>/bg-pairs.txt --out <DEST>/bg-rows.jsonl`
+  4. `... vblist` then `ttp detach vb1065 --idle-ok "waits on exabox Slurm jobs" -- tt-project/harness/bin/fasth3-score --list <DEST>/vb-list.txt`
+  5. `... pairs`, `... sheets`; look at the sheets; write `t1065/look.json` (`{"dense2-10s": {"holds": true, "text": "..."}}`)
+  6. `... page` (RESULT.txt, cells.json, index.html with the verdicts by RULE.txt); copy `split-*.txt` beside them.
+  Then the final `result:` note, result.json (`message` = the chat answer, both setting forms), `ttp obligation receipt o350`.
