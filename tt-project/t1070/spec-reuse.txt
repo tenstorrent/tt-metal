@@ -1,0 +1,7 @@
+ID=t1070-reuse
+TASK=t1070
+CONFIG=t1070-reuse
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1070
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1070/run1070.sh 9e567e88e474 reuse

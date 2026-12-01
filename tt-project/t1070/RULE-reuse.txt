@@ -1,0 +1,36 @@
+t1070 prompt-encode reuse job: the rule, written before the job ran (19:50 PST 2026-11-30).
+
+Code: 9e567e88e474 (origin/ltx-rt 4366b7002057 + the reuse). One blx04 job, one model load, Mystic 0.25 (v1tm025) on a
+t2va pipeline with sulphur's worker switches, one start + last frame request (cam1_s0 of task 979's fixtures-cam),
+seed 4243, 1344x768, 4 forwards, first at 10 s (243 frames), then at 4 s (97 frames). At each length the arms run as
+blocks, each block's first clip untimed (fasth3_ab's rule; the first two decodes of the process are the warm block):
+  warm  2 clips, MINIMAX_H3_PROMPT_REUSE=0
+  off   4 clips, MINIMAX_H3_PROMPT_REUSE=0 (the encoder runs, nothing is kept)
+  miss  3 clips, reuse on (unset), the kept encodes forgotten before each (the encoder runs, its result is read back)
+  hit   4 clips, reuse on (the kept encode is uploaded)
+  two   2 clips, reuse on, H3_SOL_DENSE_STEPS_JOB=2;  one  2 clips, the same at 1
+After the clips one probe, outside any clip: the prompt is encoded once more, every device's copy is read back and
+compared with the first device's, and one readback and three uploads are timed.
+
+Pass (cells), judged at each length that ran:
+- reuse-same-bytes: the decoded frames and the audio of every warm, off, miss and hit clip have one sha256 each
+  (job A: reuse on against off, one seed). The two `two` clips are the same bytes, and the two `one` clips.
+- reuse-skips-encoder: a hit clip logs "prompt encode reused" and no "encoding ... presentation tokens on device";
+  warm, off and miss clips log the encode and no reuse. No steady clip compiles a program or reports a program cache
+  miss (a block's first clip may; what it added is recorded).
+- reuse-faster: over the steady clips, the encoder section of `hit` is shorter than that of `off` by more than `miss`
+  is longer than `off`, `miss` is at most 0.05 s longer than `off`, and the whole `hit` clip is shorter than `off`.
+- same-on-every-device (probe): all 32 devices hold the same bytes of the encode, so the first device's copy stands
+  for all.
+
+What follows from the result (decided now):
+- All cells pass at 10 s (and at 4 s if it ran): the reuse lands on ltx-rt on by default after its review.
+- reuse-same-bytes or same-on-every-device fails: nothing lands; the difference is reported (PSNR is not computed
+  here: differing bytes already fail the cell).
+- Only the 0.05 s miss limit fails while a hit saves time: it does not land as it is (a request that never repeats
+  would pay the readback). The next design is to keep an encode only from the second request with the same key.
+- A hit saves no time: nothing lands; the measured encoder, readback and upload times are the report.
+Also recorded, not a cell: at 10 s, whether off, hit, two and one are the same bytes as job 784's unset, two and one
+clips (the same request and seed on the tree without the reuse); the time to the end of the first forward per arm;
+each arm's section and forward times (the split at 10 s and at 4 s for order o350). One clip set per arm, one seed:
+a time difference under the spread of an arm's steady clips is not a finding.
