@@ -182,6 +182,7 @@ constexpr uint32_t uiw_window_depth = get_named_compile_time_arg_val("tfw_window
 static_assert(
     !uiw || (tfw && in_tiled && !gen_conv2d::c_in_flat && gen_conv2d::c_pad_mode != gen_conv2d::PAD_CIRCULAR),
     "uiw domain");
+static_assert(!gen_conv2d::c_win_compact || (!tfw && !uiw), "compact window: the reader gathers from it");
 
 ALWI void untilize_into_window(uint32_t unit, uint32_t page) {
     using dispatch = compute_kernel_lib::UntilizeDispatchConfig<in_ct_block, cb_input_tiles, cb_input_rows>;

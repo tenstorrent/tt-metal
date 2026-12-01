@@ -111,7 +111,46 @@ inline bool unit_fills_window(uint32_t unit, uint32_t local_index) {
     return local_index == 0 || (unit % c_num_n_blocks) == 0;
 }
 
-// R1 window extent of an m-block: window rows [0, need_rows) map to image rows ih_base + r, of
+// Dilation-compact window (Refinement 10a, CT win_compact; host _compact_widths): for blocks whose taps share
+// no pixels (span = (block - 1) * stride + 1 <= dilation, per axis) the window holds only the pixels the
+// taps read: kernel tap i's span rows / columns sit at window offset i * span (window dilation = span) and
+// map to image offset i * dilation. Window row r <-> image row ih_base + win_row_off(r), column c <->
+// iw_base + win_col_off(c); both maps are monotone, so the in-image columns are still the one window range
+// [c_a, c_b), made of runs (win_run_end) that are contiguous in the image. Off: the identity maps.
+constexpr bool c_win_compact = get_named_compile_time_arg_val("win_compact") != 0;
+constexpr uint32_t c_span_h = (c_block_h_out - 1) * c_s_h + 1;
+constexpr uint32_t c_span_w = (c_block_w_out - 1) * c_s_w + 1;
+static_assert(!c_win_compact || (c_span_h <= c_d_h && c_span_w <= c_d_w), "compact window: taps share no pixels");
+constexpr uint32_t c_wd_h = c_win_compact ? c_span_h : c_d_h;  // window dilation the gather walks
+constexpr uint32_t c_wd_w = c_win_compact ? c_span_w : c_d_w;
+
+inline uint32_t win_row_off(uint32_t r) {
+    if constexpr (c_win_compact) {
+        return (r / c_span_h) * c_d_h + r % c_span_h;
+    } else {
+        return r;
+    }
+}
+
+inline uint32_t win_col_off(uint32_t c) {
+    if constexpr (c_win_compact) {
+        return (c / c_span_w) * c_d_w + c % c_span_w;
+    } else {
+        return c;
+    }
+}
+
+// End (exclusive, <= c_end) of the image-contiguous run of window columns starting at c.
+inline uint32_t win_run_end(uint32_t c, uint32_t c_end) {
+    if constexpr (c_win_compact) {
+        const uint32_t e = (c / c_span_w + 1) * c_span_w;
+        return e < c_end ? e : c_end;
+    } else {
+        return c_end;
+    }
+}
+
+// R1 window extent of an m-block: window rows [0, need_rows) map to image rows ih_base + win_row_off(r), of
 // which [r_a, r_b) are inside the image; window cols [c_a, c_b) are the in-image columns.
 struct FillExtent {
     int32_t ih_base, iw_base;
@@ -119,10 +158,43 @@ struct FillExtent {
     uint32_t r_a, r_b, c_a, c_b;
 };
 
+inline int32_t win_ih(const FillExtent& f, uint32_t r) { return f.ih_base + static_cast<int32_t>(win_row_off(r)); }
+inline int32_t win_iw(const FillExtent& f, uint32_t c) { return f.iw_base + static_cast<int32_t>(win_col_off(c)); }
+
 inline FillExtent fill_extent(const MBlock& mb) {
     FillExtent f;
     f.ih_base = static_cast<int32_t>(mb.h0 * c_s_h) - c_pad_t;
     f.iw_base = static_cast<int32_t>(mb.w0 * c_s_w) - c_pad_l;
+    if constexpr (c_win_compact) {
+        // Nominal extent (the window layout); the first / last in-image row and column by search.
+        f.need_rows = c_k_h * c_span_h;
+        f.need_cols = c_k_w * c_span_w;
+        f.r_a = f.need_rows;
+        f.r_b = 0;
+        for (uint32_t r = 0; r < f.need_rows; ++r) {
+            const int32_t ih = win_ih(f, r);
+            if (ih >= 0 && ih < static_cast<int32_t>(c_img_h)) {
+                f.r_a = r < f.r_a ? r : f.r_a;
+                f.r_b = r + 1;
+            }
+        }
+        f.c_a = f.need_cols;
+        f.c_b = 0;
+        for (uint32_t c = 0; c < f.need_cols; ++c) {
+            const int32_t iw = win_iw(f, c);
+            if (iw >= 0 && iw < static_cast<int32_t>(c_img_w)) {
+                f.c_a = c < f.c_a ? c : f.c_a;
+                f.c_b = c + 1;
+            }
+        }
+        if (f.r_a > f.r_b) {
+            f.r_a = f.r_b;
+        }
+        if (f.c_a > f.c_b) {
+            f.c_a = f.c_b;
+        }
+        return f;
+    }
     f.need_rows = (mb.valid_h - 1) * c_s_h + (c_k_h - 1) * c_d_h + 1;
     f.need_cols = (mb.valid_w - 1) * c_s_w + (c_k_w - 1) * c_d_w + 1;
     f.c_a = f.iw_base < 0 ? static_cast<uint32_t>(-f.iw_base) : 0;
@@ -182,21 +254,22 @@ inline FillTiles fill_tiles(const FillExtent& f, uint32_t n) {
     uint32_t rows = 0;
     if constexpr (c_pad_mode == PAD_ZEROS) {
         if (f.c_a < f.c_b && f.r_a < f.r_b) {
-            t.col_lo = static_cast<uint32_t>(f.iw_base + static_cast<int32_t>(f.c_a));
-            t.col_hi = static_cast<uint32_t>(f.iw_base + static_cast<int32_t>(f.c_b) - 1);
+            t.col_lo = static_cast<uint32_t>(win_iw(f, f.c_a));
+            t.col_hi = static_cast<uint32_t>(win_iw(f, f.c_b - 1));
             rows = f.r_b - f.r_a;
         }
     } else {
         uint32_t lo = 0xFFFFFFFFu, hi = 0;
         for (uint32_t c = 0; c < f.need_cols; ++c) {
             if (c == f.c_a && f.c_a < f.c_b) {
-                c = f.c_b - 1;  // in-image run: only its ends matter
-                const uint32_t a = static_cast<uint32_t>(f.iw_base + static_cast<int32_t>(f.c_a));
+                c = f.c_b - 1;  // in-image range: only its ends matter (the column map is monotone)
+                const uint32_t a = static_cast<uint32_t>(win_iw(f, f.c_a));
+                const uint32_t b = static_cast<uint32_t>(win_iw(f, f.c_b - 1));
                 lo = a < lo ? a : lo;
-                hi = (a + f.c_b - f.c_a - 1) > hi ? (a + f.c_b - f.c_a - 1) : hi;
+                hi = b > hi ? b : hi;
                 continue;
             }
-            const uint32_t m = map_coord(f.iw_base + static_cast<int32_t>(c), c_img_w);
+            const uint32_t m = map_coord(win_iw(f, c), c_img_w);
             lo = m < lo ? m : lo;
             hi = m > hi ? m : hi;
         }
@@ -212,7 +285,7 @@ inline FillTiles fill_tiles(const FillExtent& f, uint32_t n) {
     if constexpr (c_in_flat) {
         // Same rows, in the same order, as every walker (writer fill_tiles_of, reader placement).
         for (uint32_t r = 0; r < rows; ++r) {
-            const int32_t ih = f.ih_base + static_cast<int32_t>(c_pad_mode == PAD_ZEROS ? f.r_a + r : r);
+            const int32_t ih = win_ih(f, c_pad_mode == PAD_ZEROS ? f.r_a + r : r);
             t.count += row_span(t, n, map_coord(ih, c_img_h)).cnt;
         }
     } else {

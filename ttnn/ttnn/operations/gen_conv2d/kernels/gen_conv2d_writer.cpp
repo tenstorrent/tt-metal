@@ -229,7 +229,7 @@ void kernel_main() {
             const uint32_t half = split ? gen_conv2d::split_half(ft.count, fill_batch) : 0xFFFFFFFFu;
             uint32_t blk = 0;
             for (uint32_t r = 0; r < fx.need_rows && left > 0; ++r) {
-                const int32_t ih = fx.ih_base + static_cast<int32_t>(r);
+                const int32_t ih = gen_conv2d::win_ih(fx, r);
                 // zeros: out-of-image rows are zero slots (no tiles). Other modes: every row is mapped.
                 const bool row_in = gen_conv2d::c_pad_mode == gen_conv2d::PAD_ZEROS
                                         ? (ih >= 0 && ih < static_cast<int32_t>(img_h) && fx.c_a < fx.c_b)

@@ -165,6 +165,7 @@ FORCE_REGIME_ENV = "TT_GEN_CONV2D_FORCE_REGIME"
 KB_ZONES_ENV = "TT_GEN_CONV2D_KB_ZONES"  # perf: enable the per-K-block device-profiler zones
 LOG_PLAN_ENV = "TT_GEN_CONV2D_LOG_PLAN"  # debug: print the solved plan per call
 FORCE_NARROW_ENV = "TT_GEN_CONV2D_FORCE_NARROW"  # debug: plan with the narrow-block fallback only
+FORCE_COMPACT_ENV = "TT_GEN_CONV2D_FORCE_COMPACT"  # debug: plan with the dilation-compact window only
 
 
 def _cdiv(a, b):
@@ -324,10 +325,29 @@ def _k_split(g, block_k):
     return 1, block_k
 
 
+def _tap_span(b, s):
+    """Window rows / columns one kernel tap reads for a block of b output pixels at stride s."""
+    return (b - 1) * s + 1
+
+
 def _cache_extent(g, bh, bw):
+    """Window rows x columns of a (bh x bw) block: the dilated footprint, or (g.compact) the kH x kW tap
+    spans of the dilation-compact window (gen_conv2d_common.hpp c_win_compact)."""
+    if g.compact:
+        return g.kH * _tap_span(bh, g.s_h), g.kW * _tap_span(bw, g.s_w)
     rows = (bh - 1) * g.s_h + (g.kH - 1) * g.d_h + 1
     cols = (bw - 1) * g.s_w + (g.kW - 1) * g.d_w + 1
     return rows, cols
+
+
+def _fill_image_cols(g, cols):
+    """Image columns a window row of `cols` window columns spans (compact: the taps' dilated spread)."""
+    return (g.kW - 1) * g.d_w + cols // g.kW if g.compact else cols
+
+
+def compact_applies(g):
+    """Dilation-compact window (Refinement 10a): a dilated kernel, so one-pixel blocks' taps share no pixels."""
+    return g.d_h > 1 or g.d_w > 1
 
 
 def _spatial_shape(g, regime, block_m):
@@ -376,6 +396,8 @@ def _narrow_widths(g, out_tiled):
     while b >= 1:
         ws.add(b)
         b //= 2
+    if g.compact:  # a tap's span of block columns stays within one dilation step (taps share no pixels)
+        ws = {w for w in ws if _tap_span(w, g.s_w) <= g.d_w}
     return sorted((w for w in ws if w <= g.W_out), reverse=True)
 
 
@@ -388,12 +410,12 @@ def _fill_rows_ring(fm):
     return (1 if fm.shallow_fill else FILL_RING_BATCHES) * _fill_batch(fm)
 
 
-def _fill_tiles_ring(fm, cache_rows, cache_cols):
+def _fill_tiles_ring(g, fm, cache_rows, cache_cols):
     """cb_input_tiles blocks: a whole fill (window rows x input tile-columns its columns can span),
     capped at FILL_TILES_RING_MAX_BYTES, never below one batch."""
     if fm.shallow_fill:
         return _fill_batch(fm)
-    whole = cache_rows * (_cdiv(cache_cols - 1, 32) + 1)
+    whole = cache_rows * (_cdiv(_fill_image_cols(g, cache_cols) - 1, 32) + 1)
     cap = max(1, FILL_TILES_RING_MAX_BYTES // (fm.in_ct_block * fm.t_in))
     return max(_fill_batch(fm), min(whole, cap))
 
@@ -443,7 +465,7 @@ def _tfw_applies(g, plan, out_tiled, chunks_per_tap):
     (inexpressible, not measured): RM output whose 32-row M-tile spans two output rows — its panel rows
     are not at one uniform stride, so a single strided tilize cannot read them; those keep the gather."""
     rows_aligned = (out_tiled and not g.out_flat) or (plan.block_w_out % 32 == 0 and g.W_out % 32 == 0)
-    return bool(plan.regime == "window" and g.tap_stride % 32 == 0 and rows_aligned)
+    return bool(plan.regime == "window" and not g.compact and g.tap_stride % 32 == 0 and rows_aligned)
 
 
 # Perf 1 whole-K on tilize_from_window (measured conv2d-009 128.1 -> 115.2 us, conv2d-013 24.0 -> 21.9 us):
@@ -725,7 +747,7 @@ def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks, wei
         rows, cols = _cache_extent(g, bh, bw)
         layout[CB_WINDOW_CACHE] = (slot, WINDOW_CACHE_DEPTH * rows * cols)
         if fm.in_tiled:
-            layout[CB_INPUT_TILES] = (fm.t_in, _fill_tiles_ring(fm, rows, cols) * fm.in_ct_block)
+            layout[CB_INPUT_TILES] = (fm.t_in, _fill_tiles_ring(g, fm, rows, cols) * fm.in_ct_block)
             layout[CB_INPUT_ROWS] = (t_act, _fill_rows_ring(fm) * fm.in_ct_block)
         elif not g.sharded and not g.in_l1_interleaved:  # sharded / L1: slots are filled straight from L1
             layout[CB_WINDOW_STAGING] = (_in_page_bytes(g), WINDOW_STAGING_DEPTH * _staging_px(g, num_banks))
@@ -944,7 +966,7 @@ def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_bank
                     if best is None or key < best[0]:
                         best = (key, bh, bw, bn, bk_eff, depth)
     if best is None:
-        if os.environ.get(LOG_PLAN_ENV):
+        if os.environ.get(LOG_PLAN_ENV) and shapes:
             bh, bw = shapes[min(shapes)]
             lay = _cb_layout(g, regime, bh, bw, 1, min(_candidates_k(g)), has_bias, fm, num_banks)
             print(f"gen_conv2d solve: no {regime} plan <= {budget} B; smallest {bh}x{bw} block: {lay}")
@@ -1364,15 +1386,22 @@ def create_program_descriptor(
     if out_flat and flat_output_alignable(g):
         fallbacks += [(False, True, False), (True, True, False)] if g.tiled else [(False, True, False)]
     narrow_lead = out_flat or (output_tensor.layout == ttnn.TILE_LAYOUT and g.W_out % 32 == 0)
-    fallbacks += [(False, narrow_lead, True)] + ([(True, narrow_lead, True)] if g.tiled else [])
+    fallbacks = [f + (False,) for f in fallbacks]
+    fallbacks += [(False, narrow_lead, True, False)] + ([(True, narrow_lead, True, False)] if g.tiled else [])
+    # Refinement 10a: narrow blocks over the dilation-compact window (a dilated window that exceeds L1 even
+    # for one output pixel: it then holds kH x kW tap spans, not the (kH-1)d_h+1 x (kW-1)d_w+1 footprint).
+    if compact_applies(g):
+        fallbacks += [(False, narrow_lead, True, True)] + ([(True, narrow_lead, True, True)] if g.tiled else [])
     if os.environ.get(FORCE_NARROW_ENV):
         fallbacks = [f for f in fallbacks if f[2]]
-    for shallow_fill, out_lead, narrow in fallbacks:
+    if os.environ.get(FORCE_COMPACT_ENV):
+        fallbacks = [f for f in fallbacks if f[3]]
+    for shallow_fill, out_lead, narrow, compact in fallbacks:
         budget = min(int(ttnn.get_max_worker_l1_unreserved_size() * L1_BUDGET_FRACTION), free)
         while budget > 0:
             try:
                 desc = _program_descriptor(
-                    replace(g, out_lead=out_lead, narrow=narrow),
+                    replace(g, out_lead=out_lead, narrow=narrow, compact=compact),
                     input_tensor,
                     weight_tensor,
                     bias_tensor,
@@ -1712,12 +1741,13 @@ def _program_descriptor(
         fill_batch=_fill_batch(fm),
         fill_split=int(fill_split),
         cb_split_token=CB_SPLIT_TOKEN,
-        fill_tiles_ring=_fill_tiles_ring(fm, plan.cache_rows, plan.cache_cols) if g.tiled else 1,
+        fill_tiles_ring=_fill_tiles_ring(g, fm, plan.cache_rows, plan.cache_cols) if g.tiled else 1,
         fill_rows_ring=_fill_rows_ring(fm),
         in_tile_bytes=fm.t_in,
         out_tiled=1 if out_tiled else 0,
         row_pitch=_cdiv(plan.block_w_out, 32) * 32 if (out_tiled and not g.out_flat) else 0,
         in_flat=int(g.in_flat),
+        win_compact=int(g.compact),
         out_flat=int(g.out_flat),
         out_lead=int(_out_lead(g)),
         out_total_px=g.N * g.H_out * g.W_out,

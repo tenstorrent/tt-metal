@@ -574,7 +574,7 @@ failing by design.
 No device time changes: every existing path compiles the same code when sfpu_act == 0, and fitting plans never
 reach the new tier.
 
-### [ ] Refinement 10a — Dilated wide-channel windows that exceed L1 even for one output pixel (Panoptic ASPP)
+### [x] Refinement 10a — Dilated wide-channel windows that exceed L1 even for one output pixel (Panoptic ASPP)
 
 **Type**: generality (L1 plan)
 
@@ -590,3 +590,10 @@ and `test_conv2d_ch_split_dram_panoptic_110_cores` (dilation 18, BLOCK sharded) 
 - **Alternative.** A channel-chunked window: refill per K channel chunk, with K-blocks chunk-major.
 
 **Done when**: the two tests pass with the swap plugin, and no existing plan changes.
+
+**Outcome**: the dilation-compact window is the last L1 tier (narrow blocks with tap span <= dilation). The 3
+Panoptic swap-plugin calls pass (d 6 keeps its narrow plan; d 12 compact bw 8, d 18 compact bw 16;
+PCC 0.99973–0.999999). Measured: 1.37 ms (d 12) and 1.28 ms (d 18) device time on 110 cores. The blocks are one
+output row of 8 pixels, so each block's 2 matmul tile-rows (64 rows) carry 8 valid rows. Next lever: compact
+blocks of several output rows (span_h <= d_h, e.g. 4 x 8 = 32 pixels per M-tile); the narrow tier's flat lead
+map stores only one output row per block. Not done: the refinement asks for a fallback that fits.

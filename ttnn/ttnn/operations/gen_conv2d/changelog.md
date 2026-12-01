@@ -910,3 +910,45 @@ All 3 ideas were measured, with their option menus. 2 graduated:
   - `test_gen_conv2d_native_parity.py`: activations × 4 paths, the other native activations, fp32 dest16,
     COL_MAJOR BLOCK, L1 interleaved, deallocate on DRAM / HEIGHT, 3 item-4 shapes and forced narrow blocks.
   - `select_ids_plugin.py`: run a list of test ids from a file (ids with spaces).
+
+## Refinement 10a — Dilated wide-channel windows that exceed L1 even for one output pixel (Panoptic ASPP)
+- Date: 2026-12-01
+- What was done:
+  - **Dilation-compact window**, a new last L1 tier tried after every narrow tier fails, for a dilated kernel.
+    The window keeps only the pixels the taps read. A block's tap span is `span = (b−1)·s + 1` per axis, and
+    while `span <= d` the taps share no pixels. Window row r maps to image row `ih_base + (r / span_h)·d_h +
+    r % span_h`, and column c to `iw_base + (c / span_w)·d_w + c % span_w`. The window is `kH·span_h × kW·span_w`
+    slots instead of `((kH−1)d_h+1) × ((bw−1)s_w+(kW−1)d_w+1)`. The gather walks it at window dilation `span`.
+  - Kernels: `gen_conv2d_common.hpp` has CT `win_compact`, the maps `win_row_off` / `win_col_off` /
+    `win_run_end`, and `win_ih` / `win_iw`. `fill_extent` finds the in-image window range by search, which is
+    still one range because the maps are monotone. `fill_tiles` takes its column span through the map. Every
+    fill path walks image-contiguous runs or mapped columns:
+    - TILE placement (`place_rows`), the HEIGHT / BLOCK / WIDTH shard row gather, the RM bank-run staging and
+      the L1-interleaved stick fill walk runs;
+    - the padding-mode mapped reads use the mapped columns;
+    - the writer's tile reads and the first-fill split read rows through `win_ih`.
+    tilize_from_window / untilize_into_window are off under compact (static_assert on both kernels).
+  - Host: `ConvGeometry.compact`. `_cache_extent` gives the compact extent, `_narrow_widths` keeps widths
+    whose span is at most `d_w`, and `_fill_tiles_ring` sizes the ring by the taps' image column spread.
+    `_tfw_applies` is off under compact. The fallback walk gains `(narrow, compact)` tiers when
+    `d_h > 1 or d_w > 1`, and `TT_GEN_CONV2D_FORCE_COMPACT` is a debug knob.
+  - Reused: the narrow tier's 1-row blocks + flat lead map, every fill path, the gather. Added: the column / row
+    maps and the run split.
+- Accuracy achieved:
+  - Panoptic ASPP swap-plugin calls: d 6 PCC 0.999999 / 0.99983 (plan unchanged), d 12 0.999999 / 0.99983,
+    ch-split d 18 0.999999 / 0.99974 (threshold 0.996).
+  - Forced compact on 7 fill paths × 4 dilated geometries (zeros) and × 3 padding modes, plus TILE-output bf8:
+    51/51 within the golden tolerances.
+- Golden test progress: 7-cell slice on the edited fill paths (TILE BLOCK / HEIGHT, RM HEIGHT / BLOCK /
+  interleaved, grouped, depthwise) 7/7. Unit suite: 437 passed + 53 new. No existing plan changes: compact is
+  tried only after every earlier tier fails.
+- Device time (finding): Panoptic 2048 → 256 d 12 takes 1.37 ms and d 18 takes 1.28 ms on 110 cores. The blocks
+  are one output row of 8 pixels, so 8 of each block's 64 matmul rows are valid. The next lever is compact blocks
+  of several output rows (`span_h <= d_h`, e.g. 4 × 8). The narrow tier's lead map stores one output row per
+  block.
+- Issues encountered: a 4-D TILE output with W_out % 32 != 0 takes only whole-tile narrow widths, which a
+  compact window (span <= d) never has. Such a cell gets no compact plan. The Panoptic shapes have W_out 64 and
+  are unaffected.
+- Tests added: `test_gen_conv2d_compact_window.py`:
+  - forced compact: 28 zeros cases (7 paths × 4 geometries), 21 padding-mode cases, 2 TILE-output bf8 cases;
+  - unforced Panoptic ASPP d 12 / 18, asserting the compact plan ran.

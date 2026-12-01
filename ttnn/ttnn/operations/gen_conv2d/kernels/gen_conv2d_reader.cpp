@@ -247,6 +247,11 @@ static_assert(
     "uiw domain");
 constexpr uint32_t window_bytes = (cache_rows * win_pitch + win_origin) * slot_bytes;
 constexpr uint32_t window_pages = tfw ? get_named_compile_time_arg_val("tfw_window_depth") : 1;
+// Window dilation (gen_conv2d_common.hpp c_win_compact): d, or the tap span of a dilation-compact window,
+// which only the gather walks (tfw / untilize_into_window address the window at d).
+constexpr uint32_t wd_h = gen_conv2d::c_wd_h;
+constexpr uint32_t wd_w = gen_conv2d::c_wd_w;
+static_assert(!gen_conv2d::c_win_compact || (is_window && !tfw && !uiw), "compact window: gather path only");
 
 // Zero an L1 range over the NoC (never a RISC store loop): the first MEM_ZEROS_SIZE bytes come from
 // the hardware zero region, then the zeroed prefix is doubled with local copies (log2 steps, one
@@ -461,7 +466,7 @@ void kernel_main() {
                     ct0 + in_ct_block <= in_ct && (!is_sharded || ct0 / shard_ch == (ct0 + in_ct_block - 1) / shard_ch);
                 uint32_t idx = 0, cur = 0;
                 for (uint32_t r = 0; r < fx.need_rows; ++r) {
-                    const int32_t ih = fx.ih_base + static_cast<int32_t>(r);
+                    const int32_t ih = gen_conv2d::win_ih(fx, r);
                     const bool row_in = pad_mode == gen_conv2d::PAD_ZEROS
                                             ? (ih >= 0 && ih < static_cast<int32_t>(img_h) && fx.c_a < fx.c_b)
                                             : true;
@@ -543,7 +548,6 @@ void kernel_main() {
         const uint32_t lead = band_lead(band);
         const uint32_t c_lo = band * band_cin;
         const uint32_t vcin = (c_in - c_lo) < band_cin ? (c_in - c_lo) : band_cin;
-        const int32_t ih_base = static_cast<int32_t>(mb.h0 * s_h) - pad_t;
         const int32_t iw_base = static_cast<int32_t>(mb.w0 * s_w) - pad_l;
         const uint32_t img_page0 = mb.n * img_h * img_w;
 
@@ -623,10 +627,6 @@ void kernel_main() {
                     [[maybe_unused]] uint32_t pq_slot_row[fill_tiles_ring];
                     [[maybe_unused]] int32_t pq_t0[fill_tiles_ring];
                     [[maybe_unused]] auto place_rows = [&](uint32_t slot_row, int32_t t0, uint32_t rows_base) {
-                        const int32_t a = fx.iw_base + static_cast<int32_t>(c_a);
-                        const int32_t b = fx.iw_base + static_cast<int32_t>(c_b);
-                        const int32_t p_lo = t0 > a ? t0 : a;
-                        const int32_t p_hi = (t0 + 32) < b ? (t0 + 32) : b;
                         // One untilized pixel (tile column p - t0) -> one window slot.
                         auto place_px = [&](uint32_t col, uint32_t dst_slot) {
                             const uint32_t src = rows_base + col * rows_row_bytes;
@@ -639,20 +639,30 @@ void kernel_main() {
                                     vcin * e_act);
                             }
                         };
-                        if (p_lo < p_hi) {
-                            const uint32_t dst0 = slot_row + static_cast<uint32_t>(p_lo - fx.iw_base) * slot_bytes;
-                            if constexpr (whole_row_copy) {
-                                noc_async_read(
-                                    get_noc_addr(rows_base + static_cast<uint32_t>(p_lo - t0) * rows_row_bytes),
-                                    dst0,
-                                    static_cast<uint32_t>(p_hi - p_lo) * rows_row_bytes);
-                            } else {
-                                for (int32_t p = p_lo; p < p_hi; ++p) {
-                                    place_px(
-                                        static_cast<uint32_t>(p - t0),
-                                        dst0 + static_cast<uint32_t>(p - p_lo) * slot_bytes);
+                        // Each image-contiguous run of in-image window columns [c0, c1) (one run unless
+                        // the window is dilation-compact) intersected with this tile column.
+                        for (uint32_t c0 = c_a; c0 < c_b;) {
+                            const uint32_t c1 = gen_conv2d::win_run_end(c0, c_b);
+                            const int32_t a = gen_conv2d::win_iw(fx, c0);
+                            const int32_t b = a + static_cast<int32_t>(c1 - c0);
+                            const int32_t p_lo = t0 > a ? t0 : a;
+                            const int32_t p_hi = (t0 + 32) < b ? (t0 + 32) : b;
+                            if (p_lo < p_hi) {
+                                const uint32_t dst0 = slot_row + (c0 + static_cast<uint32_t>(p_lo - a)) * slot_bytes;
+                                if constexpr (whole_row_copy) {
+                                    noc_async_read(
+                                        get_noc_addr(rows_base + static_cast<uint32_t>(p_lo - t0) * rows_row_bytes),
+                                        dst0,
+                                        static_cast<uint32_t>(p_hi - p_lo) * rows_row_bytes);
+                                } else {
+                                    for (int32_t p = p_lo; p < p_hi; ++p) {
+                                        place_px(
+                                            static_cast<uint32_t>(p - t0),
+                                            dst0 + static_cast<uint32_t>(p - p_lo) * slot_bytes);
+                                    }
                                 }
                             }
+                            c0 = c1;
                         }
                         if constexpr (pad_mode != gen_conv2d::PAD_ZEROS) {
                             // Out-of-bounds columns whose mapped pixel lies in this tile column.
@@ -660,8 +670,8 @@ void kernel_main() {
                                 if (c >= c_a && c < c_b) {
                                     continue;
                                 }
-                                const int32_t m = static_cast<int32_t>(
-                                    gen_conv2d::map_coord(fx.iw_base + static_cast<int32_t>(c), img_w));
+                                const int32_t m =
+                                    static_cast<int32_t>(gen_conv2d::map_coord(gen_conv2d::win_iw(fx, c), img_w));
                                 if (m >= t0 && m < t0 + 32) {
                                     place_px(static_cast<uint32_t>(m - t0), slot_row + c * slot_bytes);
                                 }
@@ -711,7 +721,7 @@ void kernel_main() {
                         }
                     };
                     for (uint32_t r = 0; r < need_rows; ++r) {
-                        const int32_t ih = ih_base + static_cast<int32_t>(r);
+                        const int32_t ih = gen_conv2d::win_ih(fx, r);
                         // zeros: out-of-image rows are zero slots. Other padding modes: every window row
                         // reads its mapped image row ih_src, and out-of-image columns their mapped pixel.
                         const bool row_in = pad_mode == gen_conv2d::PAD_ZEROS
@@ -728,7 +738,7 @@ void kernel_main() {
                                 } else if constexpr (!in_tiled) {
                                     read_pixel(
                                         img_page0 + ih_src * img_w +
-                                            gen_conv2d::map_coord(iw_base + static_cast<int32_t>(c), img_w),
+                                            gen_conv2d::map_coord(gen_conv2d::win_iw(fx, c), img_w),
                                         slot_row + c * slot_bytes);
                                 }
                             }
@@ -766,56 +776,63 @@ void kernel_main() {
                             // accessor walk).
                             const uint32_t s_lo = c_lo / shard_ch;
                             const uint32_t n_sl = (c_lo + vcin - 1) / shard_ch - s_lo + 1;
-                            uint32_t px = row_page + static_cast<uint32_t>(iw_base + static_cast<int32_t>(c_a));
-                            uint32_t dst_px = slot_row + c_a * slot_bytes + (lead - c_lo) * e_act;
-                            uint32_t left = c_b - c_a;
-                            while (left > 0) {
-                                const uint32_t px_row = px / shard_px;
-                                const uint32_t px_local = px - px_row * shard_px;
-                                uint32_t run = shard_px - px_local;
-                                if (run > left) {
-                                    run = left;
-                                }
-                                for (uint32_t si = 0; si < n_sl; ++si) {
-                                    const uint32_t sl = s_lo + si;
-                                    const uint32_t ch0 = sl * shard_ch;
-                                    const uint32_t a = ch0 > c_lo ? ch0 : c_lo;
-                                    const uint32_t b =
-                                        (ch0 + shard_ch) < (c_lo + vcin) ? (ch0 + shard_ch) : (c_lo + vcin);
-                                    sl_src[si] = (px_row == own_shard_row && sl == own_slice)
-                                                     ? get_noc_addr(shard_base + px_local * in_page_bytes)
-                                                     : in_acc.get_noc_addr(px * num_slices + sl);
-                                    sl_src[si] += (a - ch0) * e_act;
-                                    sl_dst[si] = a * e_act;
-                                    sl_bytes[si] = (b - a) * e_act;
-                                }
-                                for (uint32_t k = 0; k < run; ++k) {
-                                    for (uint32_t si = 0; si < n_sl; ++si) {
-                                        noc_async_read(sl_src[si], dst_px + sl_dst[si], sl_bytes[si]);
-                                        sl_src[si] += in_page_bytes;
+                            for (uint32_t c0 = c_a; c0 < c_b;) {  // image-contiguous runs
+                                const uint32_t c1 = gen_conv2d::win_run_end(c0, c_b);
+                                uint32_t px = row_page + static_cast<uint32_t>(gen_conv2d::win_iw(fx, c0));
+                                uint32_t dst_px = slot_row + c0 * slot_bytes + (lead - c_lo) * e_act;
+                                uint32_t left = c1 - c0;
+                                c0 = c1;
+                                while (left > 0) {
+                                    const uint32_t px_row = px / shard_px;
+                                    const uint32_t px_local = px - px_row * shard_px;
+                                    uint32_t run = shard_px - px_local;
+                                    if (run > left) {
+                                        run = left;
                                     }
-                                    dst_px += slot_bytes;
+                                    for (uint32_t si = 0; si < n_sl; ++si) {
+                                        const uint32_t sl = s_lo + si;
+                                        const uint32_t ch0 = sl * shard_ch;
+                                        const uint32_t a = ch0 > c_lo ? ch0 : c_lo;
+                                        const uint32_t b =
+                                            (ch0 + shard_ch) < (c_lo + vcin) ? (ch0 + shard_ch) : (c_lo + vcin);
+                                        sl_src[si] = (px_row == own_shard_row && sl == own_slice)
+                                                         ? get_noc_addr(shard_base + px_local * in_page_bytes)
+                                                         : in_acc.get_noc_addr(px * num_slices + sl);
+                                        sl_src[si] += (a - ch0) * e_act;
+                                        sl_dst[si] = a * e_act;
+                                        sl_bytes[si] = (b - a) * e_act;
+                                    }
+                                    for (uint32_t k = 0; k < run; ++k) {
+                                        for (uint32_t si = 0; si < n_sl; ++si) {
+                                            noc_async_read(sl_src[si], dst_px + sl_dst[si], sl_bytes[si]);
+                                            sl_src[si] += in_page_bytes;
+                                        }
+                                        dst_px += slot_bytes;
+                                    }
+                                    px += run;
+                                    left -= run;
                                 }
-                                px += run;
-                                left -= run;
                             }
                             continue;
                         }
                         if constexpr (stick_fill) {
-                            const uint32_t px0 = row_page + static_cast<uint32_t>(iw_base + static_cast<int32_t>(c_a));
-                            uint32_t dst = slot_row + c_a * slot_bytes + lead * e_act;
-                            for (uint32_t k = 0; k < c_b - c_a; ++k) {
-                                noc_async_read(in_acc.get_noc_addr(px0 + k) + c_lo * e_act, dst, vcin * e_act);
-                                dst += slot_bytes;
+                            for (uint32_t c = c_a; c < c_b; ++c) {
+                                const uint32_t px = row_page + static_cast<uint32_t>(gen_conv2d::win_iw(fx, c));
+                                noc_async_read(
+                                    in_acc.get_noc_addr(px) + c_lo * e_act,
+                                    slot_row + c * slot_bytes + lead * e_act,
+                                    vcin * e_act);
                             }
                             continue;
                         }
-                        for (uint32_t seg0 = c_a; seg0 < c_b; seg0 += window_staging_px) {
-                            const uint32_t n = (c_b - seg0) < window_staging_px ? (c_b - seg0) : window_staging_px;
+                        for (uint32_t seg0 = c_a; seg0 < c_b;) {
+                            // A segment: at most window_staging_px columns of one image-contiguous run.
+                            const uint32_t run_end = gen_conv2d::win_run_end(seg0, c_b);
+                            const uint32_t n =
+                                (run_end - seg0) < window_staging_px ? (run_end - seg0) : window_staging_px;
                             const uint32_t stage = staging_base + stage_sel * staging_buf_bytes;
                             stage_sel ^= 1;
-                            const uint32_t page0 =
-                                row_page + static_cast<uint32_t>(iw_base + static_cast<int32_t>(seg0));
+                            const uint32_t page0 = row_page + static_cast<uint32_t>(gen_conv2d::win_iw(fx, seg0));
                             const uint32_t nb = n < NUM_DRAM_BANKS ? n : NUM_DRAM_BANKS;
                             for (uint32_t k = 0; k < nb; ++k) {
                                 const uint32_t cnt = (n - k + NUM_DRAM_BANKS - 1) / NUM_DRAM_BANKS;
@@ -838,6 +855,7 @@ void kernel_main() {
                                     slot_row + (seg0 + idx) * slot_bytes + lead * e_act,
                                     vcin * e_act);
                             }
+                            seg0 += n;
                         }
                     }
                     if constexpr (uiw) {
@@ -868,7 +886,7 @@ void kernel_main() {
                             // The last input tile-column's W padding was packed over columns [c_b, ...).
                             if (c_b < need_cols) {
                                 for (uint32_t r = 0; r < need_rows; ++r) {
-                                    const int32_t ih = ih_base + static_cast<int32_t>(r);
+                                    const int32_t ih = gen_conv2d::win_ih(fx, r);
                                     if (ih < 0 || ih >= static_cast<int32_t>(img_h) || c_a >= c_b) {
                                         continue;
                                     }
@@ -985,7 +1003,7 @@ void kernel_main() {
                                     }
                                     uint32_t src =
                                         win_base +
-                                        ((r * s_h + i * d_h) * cache_cols + (c * s_w + j * d_w)) * slot_bytes +
+                                        ((r * s_h + i * wd_h) * cache_cols + (c * s_w + j * wd_w)) * slot_bytes +
                                         chunk_off;
                                     uint32_t d = dst;
                                     for (uint32_t k = 0; k < run; ++k) {
@@ -996,7 +1014,7 @@ void kernel_main() {
                                     q += run;
                                     c += run;
                                 } else if constexpr (is_window) {
-                                    const uint32_t slot_idx = (r * s_h + i * d_h) * cache_cols + (c * s_w + j * d_w);
+                                    const uint32_t slot_idx = (r * s_h + i * wd_h) * cache_cols + (c * s_w + j * wd_w);
                                     const uint32_t src = win_base + slot_idx * slot_bytes + chunk_off;
                                     if constexpr (run_copy) {
                                         uint32_t run = mb.valid_w - c;

@@ -384,6 +384,9 @@ class ConvGeometry:
     out_lead: bool = False
     # L1 fallback (Refinement 10): blocks of one output row and part of its width (narrow window).
     narrow: bool = False
+    # L1 fallback (Refinement 10a): narrow blocks over a dilation-compact window (only the pixels the taps
+    # read: kH x kW tap spans, not the dilated footprint), for blocks whose taps share no pixels.
+    compact: bool = False
     # INTERLEAVED activation in L1 (not DRAM): the window fill reads one stick per accessor read.
     in_l1_interleaved: bool = False
 
