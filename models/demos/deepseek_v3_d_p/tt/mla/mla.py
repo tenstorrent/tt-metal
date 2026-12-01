@@ -14,6 +14,7 @@ from transformers.configuration_utils import PretrainedConfig
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.kda.kda import tp_gather_mux_buffers, tp_gather_resources
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
+    TOPK_TWO_LEVEL_DEFAULT_CUTOVER,
     NullIndexer,
     ReuseIndexer,
     TtIndexer,
@@ -2894,7 +2895,7 @@ class ttMLA:
         """The search length from which this layer's top-k selects in two levels, or None for single-level: always
         when the full layer dispatches (top-k alone), from the dispatch cutoff when top-k runs beside the gather."""
         if self._full_layer_dispatches():
-            return 98_304
+            return TOPK_TWO_LEVEL_DEFAULT_CUTOVER
         # Beside the gather two-level top-k costs more than single-level: only from the cutoff, where the gather stops.
         return self._early_out_from
 
@@ -3016,7 +3017,9 @@ class ttMLA:
         )
         # Forwards with a chunk at or past the cutoff (the planner's full_layers_dispatch, set per forward) run the
         # gated path; the others gather as before, launching no plan or dispatch.
-        early_out = self._early_out_from if metadata is not None and self._dispatch.full_layers_dispatch else None
+        early_out = self._early_out_from
+        if metadata is None or early_out is None or not self._dispatch.full_layers_dispatch:
+            early_out = None
         indices, kvpe_dev = self._select_and_gather_overlapped(
             selection_state=selection_state,
             kvpe_cache=kvpe_cache,
@@ -3460,8 +3463,7 @@ class ttMLA:
         # semaphores instead of owning the whole compute rectangle. None = the standalone path.
         if gathered_active_below is not None:
             assert metadata is not None, "gathered_active_below reads the chunk start from the metadata"
-            # (the full layout: each chip's rows where they always are, as attention remaps them)
-            gather_kwargs.update(gathered_active_below=gathered_active_below, gathered_active_full_layout=True)
+            gather_kwargs.update(gathered_active_below=gathered_active_below)
         if overlap_resources is not None:
             gather_kwargs.update(
                 subdevice_id=overlap_resources.gather_subdevice_id,

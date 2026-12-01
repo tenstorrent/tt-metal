@@ -84,7 +84,6 @@ Tensor high_bw_all_gather(
     // Full-mesh mode (cluster_axis == nullopt) only: the mesh axis that is OUTERMOST in the gathered
     // order. 0 = row-major (rank r*cols + c), 1 = column-major (rank c*rows + r). A caller whose shards
     // are laid out SP-major passes its sp_axis.
-    uint32_t full_mesh_outer_axis = 0,
-    bool gathered_active_full_layout = false);
+    uint32_t full_mesh_outer_axis = 0);
 
 }  // namespace ttnn::prim

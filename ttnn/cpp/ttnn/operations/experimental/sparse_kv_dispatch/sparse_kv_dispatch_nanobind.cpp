@@ -85,8 +85,7 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
                 chunk_start_tensor: Trace-safe form of ``chunk_start``: a 1-element uint32 DRAM tensor holding the
                     row, read on device. Mutually exclusive with ``chunk_start``.
                 active_from: Build the plan only for chunks starting at or after this row (default 0: always);
-                    for an earlier chunk the op returns at once and leaves its outputs as they were. Needs a chunk
-                    start.
+                    for an earlier chunk the op returns at once and its outputs stay unwritten. Needs a chunk start.
 
             Returns:
                 List[ttnn.Tensor]: ``[table, compact_indices, rank_table]``: the plan table (uint32 [1, 1, chips,
@@ -140,10 +139,10 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
                     workers a port.
                 chunk_start_tensor, active_from: Do nothing for chunks starting before ``active_from`` (default 0:
                     always run), the chunk start read on device from ``chunk_start_tensor`` (a 1-element uint32 DRAM
-                    tensor), so one captured call serves chunks on both sides.
-                natural_landing: Land each row at its own cache row of ``output_tensor`` (the layout of a gather of
-                    the whole prefix, at least ``max_rows`` rows) instead of its compact page: readers keep the
-                    natural indices, and ``rank_table`` is unused.
+                    tensor holding the same value on every chip), so one captured call serves chunks on both sides.
+                natural_landing: Land each row where a gather of the whole prefix puts it in ``output_tensor`` (of
+                    ``max_rows`` rows: owner ``o``'s local rows at ``o * max_rows / chips``) instead of at its
+                    compact page: readers keep the natural indices, and ``rank_table`` is unused. Part ALL only.
         )doc",
         &sparse_kv_dispatch,
         nb::arg("input_tensor").noconvert(),
