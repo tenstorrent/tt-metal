@@ -264,11 +264,42 @@ class Magi2Pipeline:
         video = video[0].float().mul(0.5).add(0.5).clamp(0, 1)
         return video.permute(1, 2, 3, 0).mul(255).numpy().astype(np.uint8)
 
+    def load_audio_decoder(self) -> None:
+        """Stable Audio Open 1.0's Oobleck decoder on one chip (`audio_decoder.SAAudioFeatureExtractor`)."""
+        from safetensors.torch import load_file
+
+        from ...models.audio_vae.oobleck_magi2 import OobleckDecoder
+
+        d = os.path.join(self.checkpoint_dir, "stable-audio-open-1.0")
+        with open(os.path.join(d, "model_config.json")) as f:
+            full = json.load(f)
+        self.audio_sample_rate = full["sample_rate"]
+        cfg = full["model"]["pretransform"]["config"]["decoder"]["config"]
+        keys = ("out_channels", "channels", "latent_dim", "c_mults", "strides", "final_tanh")
+        chip = self.mesh_device.create_submesh(ttnn.MeshShape(1, 1))
+        self.audio_decoder = OobleckDecoder(mesh_device=chip, **{k: cfg[k] for k in keys if k in cfg})
+        prefix = "pretransform.model.decoder."
+        state = {k[len(prefix) :]: v.float() for k, v in load_file(os.path.join(d, "model.safetensors")).items()
+                 if k.startswith(prefix)}  # fmt: skip
+        self.audio_decoder.load_torch_state_dict(state)
+
+    def decode_audio(self, audio_latent: torch.Tensor) -> np.ndarray:
+        """(1, A, 64) latent -> float32 (samples, 2) at `audio_sample_rate`, time-stretched by 441 / 512 as
+        `inference_engine.decode_audio` does (rescale mean 0, std 1)."""
+        from scipy.signal import resample
+
+        t0 = time.time()
+        wave = self.audio_decoder(audio_latent[0].T.unsqueeze(0).float())  # (1, 2, A * 2048)
+        audio = wave[0].T.numpy()
+        self.timings["audio_decode_s"] = time.time() - t0
+        return resample(audio, int(audio.shape[0] * 441 / 512)).astype(np.float32)
+
     # ------------------------------------------------------------ end to end
 
     def __call__(self, prompt: str, *, seconds: float = 10.0, width: int = 896, height: int = 512,
-                 num_inference_steps: int | None = None, seed: int = 42) -> dict:  # fmt: skip
-        """prompt -> {"video": uint8 (T, H, W, 3) at `fps`, "fps", "video_latent", "audio_latent"}."""
+                 num_inference_steps: int | None = None, seed: int = 42, decode_audio: bool = True) -> dict:  # fmt: skip
+        """prompt -> {"video": uint8 (T, H, W, 3) at `fps`, "fps", "video_latent", "audio_latent"[, "audio" float32
+        (samples, 2), "audio_sample_rate"]}."""
         steps = num_inference_steps or self.config.num_inference_steps
         text, null_text = self.encode_prompts([prompt, NEGATIVE_PROMPT])
         if self.transformer is None:
@@ -278,4 +309,9 @@ class Magi2Pipeline:
         if self.vae is None:
             self.load_vae()
         video = self.decode_video(latent)
-        return {"video": video, "fps": self.config.fps, "video_latent": latent, "audio_latent": audio}
+        result = {"video": video, "fps": self.config.fps, "video_latent": latent, "audio_latent": audio}
+        if decode_audio:
+            if getattr(self, "audio_decoder", None) is None:
+                self.load_audio_decoder()
+            result["audio"], result["audio_sample_rate"] = self.decode_audio(audio), self.audio_sample_rate
+        return result
