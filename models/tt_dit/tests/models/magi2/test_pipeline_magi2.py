@@ -138,6 +138,13 @@ def test_preview_pass_time(mesh_device):
     regathers = sum(m.regathers for m in _moes(model))
     new_noise_pass = cfg_pass(torch.randn(tv.shape, generator=gen))
     new_noise_regathers = sum(m.regathers for m in _moes(model)) - regathers
+    # Speculative MoE capacities against host-read loads on the same input: the outputs must match.
+    spec_out = model(seqs[0], rows[0], tv, ta, 500.0)
+    model.speculate = False
+    exact_out = model(seqs[0], rows[0], tv, ta, 500.0)
+    model.speculate = True
+    spec_diff = [float((a - b).abs().max()) for a, b in zip(spec_out, exact_out)]
+    logger.info(f"speculative vs host-read loads, max |diff| (video, audio): {spec_diff}")
 
     # Per layer, synchronized (slower than the free-running pass; for the split only).
     times: dict[str, list[float]] = {}
@@ -179,7 +186,9 @@ def test_preview_pass_time(mesh_device):
         "width": width, "height": height,
         "load_s": pipe.timings["preview_load_s"], "first_cfg_pass_s": warm, "cfg_pass_s": passes,
         "new_noise_cfg_pass_s": new_noise_pass, "new_noise_regathers": new_noise_regathers,
-        "regathers_before": regathers,
+        "regathers_before": regathers, "spec_vs_exact_max_diff": spec_diff,
+        "spec_redos": sum(m.spec_redos for m in _moes(model)), "spec_replans": sum(m.replans for m in _moes(model)),
+        "speculate": model.speculate,
         "layer_ms": {k: [round(1000 * min(v), 1), round(1000 * sum(v) / len(v), 1), len(v)] for k, v in times.items()},
         "moe_rows_maxload_rowsrun_pairs": stats,
         "moe_tiers": [m.last_plans for m in _moes(model)],
@@ -290,6 +299,9 @@ def test_pipeline_magi2(mesh_device):
         logger.info(f"MoE (rows, max expert load, rows run, pairs), last call per layer: {moe_stats}")
         regathers = [m.regathers for m in _moes(pipe.transformer)]
         logger.info(f"MoE expert re-rankings (weight gathers) per layer over {2 * steps} calls: {regathers}")
+        moes = _moes(pipe.transformer)
+        logger.info(f"MoE speculative capacities: {moes[0].spec_redos} passes run again after an overflow, "
+                    f"{sum(m.replans for m in moes)} replans over all layers")  # fmt: skip
         pipe.transformer.deallocate_weights()
     pipe.load_vae()
     frames = pipe.decode_video(latent)

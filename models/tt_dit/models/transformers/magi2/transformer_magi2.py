@@ -222,6 +222,10 @@ class CoreMultiHeadMoE(Module):
         self.scatter_slots = True  # slot table by scatter (_slots_scatter); False: by sort (_slots)
         self.ranked: dict | None = None  # kept expert ranking, tier bounds and gathered weights (_rank_tensors)
         self.regathers = 0
+        self.speculate = False  # speculative capacities (see finish_speculative); the whole transformer turns it on
+        self.spec: dict[int, dict] = {}  # row count n -> speculative plan
+        self.pending: list = []  # (n, device loads, plan) of speculative calls since the last finish
+        self.replans = self.spec_redos = 0
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         h, e, d, i = self.num_heads, self.num_experts, self.d, self.inter
@@ -237,6 +241,7 @@ class CoreMultiHeadMoE(Module):
             state["w_down_t"] = state.pop("W_down").view(h, e, i, d).transpose(2, 3).reshape(h, e * d, i)
 
     def deallocate_weights(self) -> None:
+        self._drop_spec()
         self._drop_ranked()
         super().deallocate_weights()
 
@@ -278,7 +283,8 @@ class CoreMultiHeadMoE(Module):
         _, h, n, ec = mask_r.shape
         try:
             rank = ttnn.subtract(ttnn.cumsum(mask_r, dim=2), 1.0)
-            dest = ttnn.where(mask_r, rank, float(capacity))  # unrouted pairs -> the spare column `capacity`
+            # unrouted pairs (and, with speculative capacities, ranks past the capacity) -> the spare column `capacity`
+            dest = ttnn.where(mask_r, ttnn.clamp(rank, min=0.0, max=float(capacity)), float(capacity))
             dest = ttnn.to_layout(ttnn.typecast(ttnn.transpose(dest, -2, -1), ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)
             tokens = self._const(("tokens", h, ec, n), lambda: self.layout.replicated(
                 torch.arange(n, dtype=torch.int32).view(1, 1, 1, n).expand(1, h, ec, n).contiguous(),
@@ -391,16 +397,113 @@ class CoreMultiHeadMoE(Module):
             self.ranked = kept = {"order": order, "bounds": [[(a, b) for a, b, _ in tiers] for tiers in plans],
                                   "perm": perm_t, "rows": rows_t, "weights": {}}  # fmt: skip
             self.regathers += 1
-        offset_rank, total = torch.zeros(h_all, sp, ec), 0
+        offset_t, _ = self._plan_tensors(plans, order, with_caps=False)
+        return plans, kept["perm"], offset_t, kept["rows"]
+
+    def _plan_tensors(self, plans: list[list[tuple[int, int, int]]], order: torch.Tensor,
+                      with_caps: bool = True) -> tuple[ttnn.Tensor, ttnn.Tensor | None]:  # fmt: skip
+        """Per device and local head, for the experts ranked by `order` [H, sp, ec] and tiered by `plans`: each
+        expert's first row in the expert rows of all local heads (offset [1, hl, 1, ec] fp32) and its tier's capacity
+        (cap [1, hl, 1, ec] fp32, `with_caps`)."""
+        lay, hl = self.layout, self.local_heads
+        h_all, sp, ec = order.shape
+        offset_rank, cap_rank, total = torch.zeros(h_all, sp, ec), torch.zeros(h_all, sp, ec), 0
         for hh, tiers in enumerate(plans):
-            off = torch.zeros(ec)
+            off, cap = torch.zeros(ec), torch.zeros(ec)
             for a, b, c in tiers:
                 off[a:b] = total + c * torch.arange(b - a)
+                cap[a:b] = c
                 total += (b - a) * c
-            offset_rank[hh::hl] = off
-        offset = torch.zeros(h_all, sp, ec).scatter_(-1, order, offset_rank)
-        offset_t = tensor.from_torch(offset.view(1, h_all, sp, ec), device=dev, dtype=ttnn.float32, mesh_axes=axes)
-        return plans, kept["perm"], offset_t, kept["rows"]
+            offset_rank[hh::hl], cap_rank[hh::hl] = off, cap
+        dev, axes = lay.mesh_device, [None, lay.tp_axis, lay.sp_axis, None]
+        up = lambda r: tensor.from_torch(torch.zeros(h_all, sp, ec).scatter_(-1, order, r).view(1, h_all, sp, ec),
+                                         device=dev, dtype=ttnn.float32, mesh_axes=axes)  # noqa: E731  # fmt: skip
+        return up(offset_rank), up(cap_rank) if with_caps else None
+
+    # ---- speculative capacities: no host read inside the layer stack
+    # With `speculate`, a call whose row count n was seen before runs with the tiers planned for the previous call
+    # (from its loads with SPEC_MARGIN headroom) instead of reading this call's loads first: the expert loads stay on
+    # device (`pending`), routed (token, expert) pairs past their expert's capacity are dropped from the slots and the
+    # combine, and `finish_speculative` (once per transformer pass) reads every layer's loads in one transfer. If any
+    # expert overflowed its capacity the pass is wrong and the caller runs it again with host-read loads (exact, the
+    # old path); otherwise every result is exact and the loads plan the next call.
+    SPEC_MARGIN = 1.15  # planned load = load * margin + SPEC_SLACK
+    SPEC_SLACK = 16
+    REPLAN_SAVING = 1.25  # replan a kept speculative plan when it runs this many times the rows of a fresh one
+
+    def _spec_state(self, loads: torch.Tensor, n: int, bounds=None) -> dict:
+        order = self.ranked["order"]
+        margin = (loads.float() * self.SPEC_MARGIN + self.SPEC_SLACK).ceil()
+        plans, rows = self._plans(margin, order, n, bounds if bounds is not None else self.ranked["bounds"])
+        offset, cap = self._plan_tensors(plans, order)
+        return {"plans": plans, "rows": rows, "offset": offset, "cap": cap, "order": order}
+
+    def _fits(self, loads: torch.Tensor, state: dict) -> bool:
+        """Every device's load at every rank within its tier's capacity in `state`."""
+        hl = self.local_heads
+        for hh, tiers in enumerate(state["plans"]):
+            ranked = torch.gather(loads[hh::hl].long(), -1, state["order"][hh::hl])  # [tp, sp, ec]
+            for a, b, c in tiers:
+                if int(ranked[..., a:b].max()) > c:
+                    return False
+        return True
+
+    def _drop_spec(self) -> None:
+        for st in self.spec.values():
+            ttnn.deallocate(st["offset"])
+            ttnn.deallocate(st["cap"])
+        self.spec = {}
+
+    def _update_spec(self, loads: torch.Tensor, n: int, allow_rerank: bool = True) -> None:
+        """After an exact call with these loads: keep the speculative plan for n if it still has headroom and is not
+        much larger than a fresh one, else plan again (re-ranking if the kept ranking got too costly)."""
+        state = self.spec.get(n)
+        if state is not None and state["order"] is self.ranked["order"]:
+            margin = (loads.float() * self.SPEC_MARGIN + self.SPEC_SLACK).ceil()
+            _, fresh = self._plans(margin, state["order"], n, self.ranked["bounds"])
+            if self._fits(margin, state) and state["rows"] <= self.REPLAN_SAVING * fresh + self.TIER_COST_ROWS:
+                return
+        order = torch.sort(loads.long(), dim=-1, descending=True, stable=True).indices
+        _, free = self._plans(loads, order, n)
+        _, kept = self._plans(loads, self.ranked["order"], n, self.ranked["bounds"])
+        if allow_rerank and kept > free + self.REGATHER_COST_ROWS:
+            self._drop_spec()
+            self._rank_tensors(loads, n)  # new ranking (and its gathered weights at the next call)
+        if n in self.spec:
+            st = self.spec.pop(n)
+            ttnn.deallocate(st["offset"])
+            ttnn.deallocate(st["cap"])
+        self.spec[n] = self._spec_state(loads, n)
+        self.replans += 1
+
+    @staticmethod
+    def finish_speculative(moes: list[CoreMultiHeadMoE]) -> bool:
+        """Reads the expert loads of every speculative call since the last finish (one transfer) and checks them
+        against their capacities. True: all fit (results exact; plans updated for the next calls). False: some expert
+        overflowed; every speculative plan is dropped, so the next pass runs with host-read loads."""
+        calls = [(m, n, load, st) for m in moes for n, load, st in m.pending]
+        if not calls:
+            return True
+        lay = moes[0].layout
+        stacked = ttnn.concat([load for _, _, load, _ in calls], dim=0) if len(calls) > 1 else calls[0][2]
+        loads = tensor.to_torch(stacked, mesh_axes=[None, lay.tp_axis, lay.sp_axis, None])  # [calls, H, sp, ec]
+        if len(calls) > 1:
+            ttnn.deallocate(stacked)
+        ok = all(m._fits(loads[i], st) for i, (m, _, _, st) in enumerate(calls))
+        for i, (m, n, load, st) in enumerate(calls):
+            ttnn.deallocate(load)
+            m.last_loads, m.last_plans = loads[i], st["plans"]
+            m.stats.append((n, int(loads[i].max()), st["rows"], int(loads[i].sum(-1).max())))
+        for m in moes:
+            m.pending = []
+        if not ok:
+            for m in moes:
+                m._drop_spec()
+                m.spec_redos += 1
+            return False
+        for i, (m, n, _, _) in enumerate(calls):
+            m._update_spec(loads[i], n)
+        return True
 
     def route(self, x_heads: ttnn.Tensor) -> ttnn.Tensor:
         """x_heads [1, h, S, d] bf16 -> dense routing weights [1, h, S, E] fp32 (zero off the top-k)."""
@@ -457,20 +560,28 @@ class CoreMultiHeadMoE(Module):
         mask = ttnn.gtz(wl)
         # Every device's expert loads (host sync): the tiers and each device's experts in load order.
         load = ttnn.sum(mask, dim=2, keepdim=True)  # [1, hl, 1, ec] tokens per local expert
-        self.last_loads = tensor.to_torch(load, mesh_axes=[None, lay.tp_axis, lay.sp_axis, None])[0]  # [H, sp, ec]
-        if sec:
-            sec.mark("load_read")
-        plans, perm, offset, weight_rows = self._rank_tensors(self.last_loads, n)
-        self.last_plans = plans
-        rows_run = sum((b - a) * c for tiers in plans for a, b, c in tiers)
-        pairs = int(self.last_loads.sum(-1).max().item())  # most routed (token, expert) pairs of one device and head
-        self.stats.append((n, int(self.last_loads.max().item()), rows_run, pairs))
+        state = self.spec.get(n) if self.speculate and self.ranked is not None else None
+        if state is not None:  # tiers from the previous call; loads checked in finish_speculative
+            self.pending.append((n, load, state))
+            plans, perm, offset, weight_rows = state["plans"], self.ranked["perm"], state["offset"], self.ranked["rows"]
+        else:
+            self.last_loads = tensor.to_torch(load, mesh_axes=[None, lay.tp_axis, lay.sp_axis, None])[0]  # [H, sp, ec]
+            if sec:
+                sec.mark("load_read")
+            plans, perm, offset, weight_rows = self._rank_tensors(self.last_loads, n)
+            self.last_plans = plans
+            rows_run = sum((b - a) * c for tiers in plans for a, b, c in tiers)
+            pairs = int(self.last_loads.sum(-1).max().item())  # most routed (token, expert) pairs of a device and head
+            self.stats.append((n, int(self.last_loads.max().item()), rows_run, pairs))
+            if self.speculate:  # (_rank_tensors just chose the ranking: no re-ranking here)
+                self._update_spec(self.last_loads, n, allow_rerank=False)
         if sec:
             sec.mark("select_load")
         # Combine table: token row -> its expert's first row + its rank among the expert's tokens; SKIP_ROW (not read)
-        # where the token does not route to the expert.
-        row = ttnn.add(ttnn.subtract(ttnn.cumsum(mask, dim=2), 1.0), offset)
-        row_index = ttnn.typecast(ttnn.where(mask, row, float(self.SKIP_ROW)), ttnn.uint32)  # [1, hl, n, ec]
+        # where the token does not route to the expert (or, speculative, its rank is past the expert's capacity).
+        rank = ttnn.subtract(ttnn.cumsum(mask, dim=2), 1.0)
+        keep = mask if state is None else ttnn.multiply(mask, ttnn.lt(rank, state["cap"]))
+        row_index = ttnn.typecast(ttnn.where(keep, ttnn.add(rank, offset), float(self.SKIP_ROW)), ttnn.uint32)
         row_key = self._const(("row_key", n), lambda: self.layout.replicated(
             (n - torch.arange(n, dtype=torch.float32)).view(1, 1, n, 1)))  # fmt: skip
         tables = [ttnn.reshape(w.data, [hl * ec * d, inter]) for w in (self.w_gate, self.w_up, self.w_down_t)]
@@ -830,6 +941,7 @@ class Magi2PreviewTransformer(Module):
         keep[..., :TIME_CHANNELS] = 0
         self.keep_cols = layout.replicated(keep)
         self.rope_bands = None  # the checkpoint's pre_adapter.rope.bands, for PreviewSequence
+        self.speculate = True  # MoE expert capacities from the previous call, checked once per pass (lossless)
 
     def sequence(self, video_thw: tuple[int, int, int], n_audio: int, n_text: int) -> PreviewSequence:
         return PreviewSequence(self.layout, video_thw, n_audio, n_text, rope_bands=self.rope_bands)
@@ -933,10 +1045,21 @@ class Magi2PreviewTransformer(Module):
         emb = torch.nn.functional.pad(emb, (0, HIDDEN * MHC_STREAMS - TIME_CHANNELS)).view(2, 1, 1, 1, -1)
         e_t, e_0 = self.layout.replicated(emb[0]), self.layout.replicated(emb[1])
         time_rows = ttnn.add(ttnn.multiply(seq.noisy_mask, e_t), ttnn.multiply(seq.masks[2], e_0))
-        h = ttnn.add(ttnn.multiply(h, self.keep_cols), time_rows)
-        s = self.block(to_bf16(h), seq.rope, seq.masks, seq.n)
-        out = seq.to_host(self.post_adapter(s, seq.masks))
+        h = to_bf16(ttnn.add(ttnn.multiply(h, self.keep_cols), time_rows))
+        moes = self.moes()
+        for m in moes:
+            m.speculate = self.speculate
+        while True:
+            s = self.block(h, seq.rope, seq.masks, seq.n)
+            out = seq.to_host(self.post_adapter(s, seq.masks))
+            # Speculative MoE capacities: if an expert overflowed, run again with host-read loads (exact).
+            if CoreMultiHeadMoE.finish_speculative(moes):
+                break
+            logger.info("MoE capacity overflow in a speculative pass: running the pass again")
         return out[:nv, :48], out[nv : nv + na, :64]
+
+    def moes(self) -> list[CoreMultiHeadMoE]:
+        return [layer.mlp.moe_mlp for layer in self.block.layers if isinstance(layer.mlp, MultiHeadMoELayer)]
 
 
 def _safetensors_weight_map(checkpoint_dir: str) -> dict[str, str]:
