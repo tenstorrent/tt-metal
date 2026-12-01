@@ -39,21 +39,13 @@ void py_module_types(nb::module_& mod) {
         h2d_socket,
         "ExternalL1Buffers",
         R"doc(
-            L1 regions on a Tensix receiver core that the caller has already reserved for an H2DSocket.
+            L1 regions on a Tensix receiver core that the caller has reserved for an H2DSocket.
 
-            Both regions must lie in the core's allocatable L1, must not overlap, and must stay reserved for the
-            life of the socket and of any connector attached to it.
+            Both regions must lie in the core's allocatable L1, must not overlap, and must stay reserved while the
+            socket or any connector attached to it lives.
         )doc")
         .def(
-            "__init__",
-            [](H2DExternalL1Buffers* self,
-               uint32_t config_buffer_address,
-               uint32_t config_buffer_size,
-               uint32_t data_fifo_address,
-               uint32_t data_fifo_size) {
-                new (self)
-                    H2DExternalL1Buffers{config_buffer_address, config_buffer_size, data_fifo_address, data_fifo_size};
-            },
+            nb::init<uint32_t, uint32_t, uint32_t, uint32_t>(),
             nb::arg("config_buffer_address"),
             nb::arg("config_buffer_size"),
             nb::arg("data_fifo_address") = 0,
@@ -146,15 +138,13 @@ void py_module_types(nb::module_& mod) {
                 Construct an H2DSocket for a Tensix receiver whose L1 the caller has reserved.
 
                 Behaves as the standard constructor, except that the config buffer and, in HOST_PUSH, the data FIFO
-                are the caller's regions in ``l1``, so nothing is allocated on the device. In DEVICE_PULL the FIFO
-                lives in pinned host memory as in the standard constructor. The socket exports like a standard one.
+                are the caller's regions in ``l1``, so nothing is allocated on the device.
 
-                The constructor writes the socket's metadata into the config region directly, not through a command
-                queue, so every earlier write into either region must have completed first: reserve the regions
-                without writing them (e.g. ``ttnn.allocate_tensor_on_device``), or synchronize the device after
-                writing them.
+                The metadata is written directly, not through a command queue, so earlier writes into the regions
+                must complete first: reserve them unwritten (e.g. ``ttnn.allocate_tensor_on_device``), or
+                synchronize the device after writing them.
 
-                All ranks sharing the mesh must construct the socket, with the same arguments. Only the rank owning
+                All ranks sharing the mesh must construct the socket with the same arguments. Only the rank owning
                 recv_core may write or export it.
 
                 Args:
@@ -168,9 +158,7 @@ void py_module_types(nb::module_& mod) {
             "required_config_buffer_size",
             &tt::tt_metal::distributed::H2DSocket::required_config_buffer_size,
             nb::arg("l1_alignment"),
-            R"doc(
-                Returns the minimum size in bytes of the config region in an ``H2DSocket.ExternalL1Buffers``.
-            )doc")
+            "Minimum size in bytes of the config region in an ``H2DSocket.ExternalL1Buffers``.")
         .def(
             "get_page_size",
             &tt::tt_metal::distributed::H2DSocket::get_page_size,
@@ -343,14 +331,11 @@ void py_module_types(nb::module_& mod) {
         d2h_socket,
         "ExternalConfigBuffer",
         R"doc(
-            An L1 region on a Tensix sender core that the caller has already reserved for a D2HSocket's config
-            buffer. It must be L1-aligned, at least ``D2HSocket.required_config_buffer_size(l1_alignment)`` bytes,
-            and stay reserved for the life of the socket.
+            An L1 region on a Tensix sender core that the caller has reserved for a D2HSocket's config buffer. It
+            must be L1-aligned, at least ``D2HSocket.required_config_buffer_size(l1_alignment)`` bytes, and stay
+            reserved while the socket lives.
         )doc")
-        .def(
-            "__init__",
-            [](D2HExternalConfigBuffer* self, uint32_t address) { new (self) D2HExternalConfigBuffer{address}; },
-            nb::arg("address"))
+        .def(nb::init<uint32_t>(), nb::arg("address"))
         .def_rw("address", &D2HExternalConfigBuffer::address);
 
     d2h_socket
@@ -413,15 +398,14 @@ void py_module_types(nb::module_& mod) {
                 Construct a D2HSocket for a Tensix sender whose config buffer L1 the caller has reserved.
 
                 Behaves as the standard constructor, except that the config buffer is the caller's region, so
-                nothing is allocated on the device. The data FIFO is pinned host memory as in the standard
-                constructor.
+                nothing is allocated on the device.
 
-                The constructor writes the socket's metadata into the config region directly, not through a command
-                queue, so every earlier write into the region must have completed first: reserve it without writing
-                it (e.g. ``ttnn.allocate_tensor_on_device``), or synchronize the device after writing it.
+                The metadata is written directly, not through a command queue, so earlier writes into the region
+                must complete first: reserve it unwritten (e.g. ``ttnn.allocate_tensor_on_device``), or synchronize
+                the device after writing it.
 
-                Construction is not collective. Only the rank owning sender_core sets up the host side and writes
-                the metadata; on other ranks the socket keeps the address and behaves as a non-owning socket.
+                Construction is not collective. Only the rank owning sender_core sets up the host side; on other
+                ranks the socket behaves as a non-owning socket.
 
                 Args:
                     mesh_device (MeshDevice): The mesh device containing the sender core.
@@ -433,9 +417,7 @@ void py_module_types(nb::module_& mod) {
             "required_config_buffer_size",
             &tt::tt_metal::distributed::D2HSocket::required_config_buffer_size,
             nb::arg("l1_alignment"),
-            R"doc(
-                Returns the minimum size in bytes of the region a ``D2HSocket.ExternalConfigBuffer`` points at.
-            )doc")
+            "Minimum size in bytes of the region a ``D2HSocket.ExternalConfigBuffer`` points at.")
         .def(
             "get_page_size",
             &tt::tt_metal::distributed::D2HSocket::get_page_size,
