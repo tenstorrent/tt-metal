@@ -131,22 +131,65 @@ SLOT_PIPELINE_BLOCKS_PER_CORE = 128
 # whatever the block's width, so narrower blocks cost the writer nothing and let the untilize of one
 # block overlap the reads of the next. c294 [1,131072]: 20.7 us at the core's whole span, 18.8 at 8.
 SHORT_IMAGE_BLOCK_COLS = 8
+# ROW_MAJOR -> TILE with every image shorter than one tile-row: column cap of a block (None: the core's
+# whole span, one block). A cap lets a core's first tiles go out while it tilizes the rest, but every
+# extra block repays the handshakes: Refinement 5, c2022 [8,1,1536] (no NoC split) 3,864 -> 4,205 ns at
+# a cap of 1, c1989 flat. Parked at None.
+TO_TILE_SHORT_IMAGE_BLOCK_COLS = None
 # Grid-wide bytes per cycle of row reads from L1 banks above which the reads congest and collapse
 # (measured: 256-B rows on 110 cores gain from a ~30-cycle issue, 512-B rows lose 30% at that rate);
 # an L1 source spaces each core's row reads to stay under it (kernels/g6_to_layout_row_issue.hpp).
 L1_ROW_READ_GRID_BYTES_PER_CYCLE = 780
-# Reader / writer NoCs swapped on every other core (checkerboard on logical x + y), so the grid's
-# all-to-all row and tile traffic is spread over both NoCs instead of every write on NoC1 (Perf 1, us:
-# c37 6.50 -> 4.77, c29 3.66 -> 3.23, c272 16.2 -> 10.0, c296 58.0 -> 38.3, c301 102 -> 90, c2006 3.45
-# -> 3.13, c2040 4.79 -> 4.45; c49 15.5 -> 17.4). Carved out where measured slower:
-#   staged_reorder with more than STAGED_CHECKERBOARD_MAX_CORE_TILES tiles on a core: its DRAM-bound
-#     bf16 reads/writes run best on reader NoC0 / writer NoC1 (c1998 at 6 tiles per core 7.54 -> 7.82,
-#     c295 11.7 -> 12.4, c283 362 -> 412, c304 2691 -> 2789, c2036 26.4 -> 27.3; c2017 at 4: flat);
-#   the face regimes: their DRAM-bound run writes measured 1497 vs 866 us on NoC0 (Refinement 3);
-#   the ROW_MAJOR -> TILE programs whose L1 row reads fit one NoC (L1_SINGLE_NOC_ROW_BYTES, c49).
-# Column or row parity instead of x + y measured slower on the L1 RM->TILE cells (c38 28.9 -> 36.6).
-NOC_CHECKERBOARD = True
-STAGED_CHECKERBOARD_MAX_CORE_TILES = 4
+# Reader / writer NoCs swapped on part of the grid (a NoC split), so the grid's all-to-all row and tile
+# traffic is spread over both NoCs instead of every read on NoC0 and every write on NoC1. Which cores swap
+# is a split pattern over logical (x, y):
+#   NOC_SPLIT_CHECKERBOARD ("xy"): x + y odd (Perf 1, us: c37 6.50 -> 4.77, c29 3.66 -> 3.23, c272 16.2 ->
+#     10.0, c296 58.0 -> 38.3, c301 102 -> 90; c49 15.5 -> 17.4). The rule of the bfp8 regimes, of the
+#     ROW_MAJOR -> TILE programs not named below, and the measured best there: "east" / "x" were slower on
+#     c38 (+24% / +109%), c30 (+32% / +9%), c296 (+12% / +6%), c272 (+18% / +6%), c29 (+17% / +14%).
+#   NOC_SPLIT_COLUMNS ("x"): x odd. staged_reorder with at most STAGED_COLUMN_SPLIT_MAX_CORE_TILES tiles on
+#     a core. Refinement 5, device kernel ns, same process, x + y (or no split above 4 tiles) -> x:
+#     c2040 3,931 -> 3,716; c2017 5,016 -> 4,291; c2006 2,747 -> 2,510; c2009 7,336 -> 6,696; c1998 7,386
+#     -> 6,672; c273 3,204 -> 3,004; c292 2,690 -> 2,515; c2012 -2.7%; c271 / c287 / c2003 / c2023 /
+#     c1990 / c1992 / c2038 / c2025 within +-1.5%.
+#   NOC_SPLIT_EAST ("east"): the cores at logical x >= NOC_SPLIT_EAST_X, the columns east of Blackhole's
+#     second DRAM column (physical x = 9). Their shortest paths to the two DRAM columns are on the other
+#     NoC, so swapping them takes their traffic off the links the west half loads. Refinement 5, same
+#     process:
+#       * ROW_MAJOR -> TILE from DRAM with every image shorter than one tile-row: one live row per
+#         tile-row, so the program is a burst of whole-tile DRAM writes. With x + y the NoC0 writers in
+#         the north-west ran 2x the median core, with no split the east cores 1.5x. x + y -> east:
+#         c2022 4,550 -> 3,109 (no split 3,919); c1989 6,038 -> 5,209; c2024 1,688 -> 1,513; c1991 2,484
+#         -> 2,252. NOC_SPLIT_EAST_X 5 / 6 / 8 / 9: c2022 3,687 / 3,206 / 3,279 / 3,423 vs 3,126 at 7.
+#       * staged_reorder above STAGED_COLUMN_SPLIT_MAX_CORE_TILES with bank runs of at most
+#         STAGED_EAST_SPLIT_MAX_RUN_SLOTS slots (rows over 256 B): no split -> east c2031 96,114 -> 94,373
+#         and 96,299 -> 94,323 (two sessions), c2036 25,884 -> 25,199, c2028 25,961 -> 25,229, c276
+#         40,153 -> 38,299, c274 21,197 -> 20,673; c283 flat. Column parity there: c2036 +2.4%, c2028
+#         +1.2%, c2031 flat.
+#   No split (None): the face regimes (their DRAM-bound run writes measured 1497 vs 866 us on NoC0,
+#     Refinement 3); the ROW_MAJOR -> TILE programs whose L1 row reads fit one NoC (L1_SINGLE_NOC_ROW_BYTES,
+#     c49); staged_reorder with longer bank runs above STAGED_COLUMN_SPLIT_MAX_CORE_TILES (rows <= 256 B,
+#     bound by row-sized DRAM traffic): c295 10,494 -> 12,889 / 12,398 / 11,579 (x + y / x / east), c297
+#     10,355 -> 11,651 / 10,854 / 10,699.
+NOC_CHECKERBOARD = True  # False: no core swaps NoCs, whatever the regime
+NOC_SPLIT_CHECKERBOARD = "xy"
+NOC_SPLIT_COLUMNS = "x"
+NOC_SPLIT_EAST = "east"
+NOC_SPLIT_EAST_X = 7
+STAGED_COLUMN_SPLIT_MAX_CORE_TILES = 8
+STAGED_EAST_SPLIT_MAX_RUN_SLOTS = 2
+
+
+def _swapped_core(x, y, pattern):
+    """1 when the core at logical (x, y) runs its reader on NoC1 and its writer on NoC0."""
+    if pattern == NOC_SPLIT_CHECKERBOARD:
+        return (x + y) % 2
+    if pattern == NOC_SPLIT_COLUMNS:
+        return x % 2
+    if pattern == NOC_SPLIT_EAST:
+        return int(x >= NOC_SPLIT_EAST_X)
+    raise ValueError(f"g6_to_layout: unknown NoC split pattern {pattern!r}")
+
 
 # Row reads of the ROW_MAJOR -> TILE regimes, decided per program (to_tile_reads), for an L1 source with
 # row segment row_bytes on num_cores cores:
@@ -687,6 +730,9 @@ def compute_plan(
             num_cores, all_cores, core_args, core_tiles_max = _tile_split(grid_x, grid_y, geometry)
         blocks_per_core = SLOT_PIPELINE_BLOCKS_PER_CORE if regime == SAME_BANK_SLOT_WRITES else PIPELINE_BLOCKS_PER_CORE
         short_images = regime in _UNTILIZE_REGIMES and geometry.height < TILE_HW
+        short_cap = SHORT_IMAGE_BLOCK_COLS if short_images else None
+        if regime in _TO_TILE_REGIMES and geometry.height < TILE_HW:
+            short_cap = TO_TILE_SHORT_IMAGE_BLOCK_COLS
         if regime == STAGED_REORDER:
             block_rows_tiles, block_cols_tiles = _r1_blocking(
                 geometry, core_tiles_max, max_block_tiles, short_images, run_slots
@@ -697,7 +743,7 @@ def compute_plan(
                 core_tiles_max,
                 max_block_tiles,
                 blocks_per_core,
-                SHORT_IMAGE_BLOCK_COLS if short_images else None,
+                short_cap,
             )
         blocks_per_core_max = None
         if regime in _TO_TILE_REGIMES and ROW_STAGE_DEPTH >= 3:
@@ -805,15 +851,36 @@ def to_tile_reads(plan, input_in_l1):
     return ToTileReads(True, 2, gap, SPLIT_L1_ROW_READ_BURST_ROWS, True)
 
 
-def _checkerboard_nocs(plan, to_tile_checkerboard=True):
-    """Whether every other core swaps its reader and writer NoCs (see NOC_CHECKERBOARD)."""
-    if plan.regime in _FACE_REGIMES:
-        return False
+def noc_split(plan, to_tile_checkerboard=True, input_in_l1=False):
+    """The NoC split pattern of a plan's program, None when no core swaps NoCs (see NOC_CHECKERBOARD)."""
+    if not NOC_CHECKERBOARD or plan.regime in _FACE_REGIMES:
+        return None
     if plan.regime == STAGED_REORDER:
-        return max(count for _, (_, count) in plan.core_args) <= STAGED_CHECKERBOARD_MAX_CORE_TILES
+        core_tiles_max = max(count for _, (_, count) in plan.core_args)
+        if core_tiles_max <= STAGED_COLUMN_SPLIT_MAX_CORE_TILES:
+            return NOC_SPLIT_COLUMNS
+        return NOC_SPLIT_EAST if plan.run_slots <= STAGED_EAST_SPLIT_MAX_RUN_SLOTS else None
     if plan.regime in _TO_TILE_REGIMES:
-        return to_tile_checkerboard
-    return True
+        if not input_in_l1 and plan.geometry.height < TILE_HW:
+            return NOC_SPLIT_EAST
+        return NOC_SPLIT_CHECKERBOARD if to_tile_checkerboard else None
+    return NOC_SPLIT_CHECKERBOARD
+
+
+def _column_strips(cores):
+    """A CoreRangeSet of logical cores as one range per contiguous run of a column."""
+    ranges = []
+    for x in sorted({x for x, _ in cores}):
+        ys = sorted(y for cx, y in cores if cx == x)
+        start = prev = ys[0]
+        for y in ys[1:] + [None]:
+            if y is not None and y == prev + 1:
+                prev = y
+                continue
+            ranges.append(ttnn.CoreRange(ttnn.CoreCoord(x, start), ttnn.CoreCoord(x, prev)))
+            if y is not None:
+                start = prev = y
+    return ttnn.CoreRangeSet(ranges)
 
 
 class G6ToLayoutProgram:
@@ -835,6 +902,7 @@ class G6ToLayoutProgram:
         ]
         block_bytes = _block_bytes(plan.regime, plan.block_rows_tiles, plan.block_cols_tiles, plan.tile_row_stage_rows)
         to_tile_checkerboard = True
+        input_in_l1 = input_tensor.memory_config().buffer_type == ttnn.BufferType.L1
         sharded = plan.regime == SHARDED_IN_PLACE
         self._sharded = sharded
         compute_ct_args = None
@@ -878,7 +946,7 @@ class G6ToLayoutProgram:
                 _cb(CB_TILE_BLOCK, plan.cb_bytes[CB_TILE_BLOCK], plan.out_tile_bytes, all_cores, out_format),
             ]
             reader_source, writer_source = "g6_to_layout_row_reader.cpp", "g6_to_layout_tile_writer.cpp"
-            reads = to_tile_reads(plan, input_tensor.memory_config().buffer_type == ttnn.BufferType.L1)
+            reads = to_tile_reads(plan, input_in_l1)
             to_tile_checkerboard = reads.checkerboard
             assert reads.blocks_in_flight in (1, 2), reads.blocks_in_flight
             assert reads.blocks_in_flight == 1 or ROW_STAGE_DEPTH >= 3, ROW_STAGE_DEPTH
@@ -942,21 +1010,20 @@ class G6ToLayoutProgram:
 
         # (core ranges, runtime args, reader config, writer config) per NoC assignment.
         noc_groups = [(all_cores, core_rt_args, ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())]
-        if NOC_CHECKERBOARD and _checkerboard_nocs(plan, to_tile_checkerboard):
+        split = noc_split(plan, to_tile_checkerboard, input_in_l1)
+        if split is not None:
             noc_groups = []
             for parity, reader_noc, writer_noc in (
                 (0, ttnn.NOC.NOC_0, ttnn.NOC.NOC_1),
                 (1, ttnn.NOC.NOC_1, ttnn.NOC.NOC_0),
             ):
-                group = [(xy, args) for xy, args in core_args if (xy[0] + xy[1]) % 2 == parity]
+                group = [(xy, args) for xy, args in core_args if _swapped_core(*xy, split) == parity]
                 if not group:
                     continue
                 group_rt_args = ttnn.RuntimeArgs()
                 for (x, y), args in group:
                     group_rt_args[x][y] = list(args)
-                ranges = ttnn.CoreRangeSet(
-                    [ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for (x, y), _ in group]
-                )
+                ranges = _column_strips([xy for xy, _ in group])
                 noc_groups.append(
                     (
                         ranges,
