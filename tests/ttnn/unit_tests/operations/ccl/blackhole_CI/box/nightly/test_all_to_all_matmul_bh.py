@@ -402,6 +402,61 @@ def test_forward_unaligned_s(mesh_device, device_params, S):
     check_forward(out, forward_reference(x, w, Hl, S), ttnn.bfloat16, f"S={S}")
 
 
+def placements(t):
+    return [repr(p) for p in t.tensor_topology().placements()]
+
+
+def a2a_chain(x_tt, in_dim, out_dim):
+    """The op the fused call replaces, for its output label."""
+    return ttnn.experimental.all_to_all_async_generic(
+        x_tt, in_dim, out_dim, num_links=2, memory_config=ttnn.DRAM_MEMORY_CONFIG, cluster_axis=CLUSTER_AXIS
+    )
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+def test_forward_output_topology(mesh_device, device_params):
+    """The output is labelled sequence-sharded along the ring, as all_to_all_async_generic labels the same exchange
+    (not the input's head sharding)."""
+    x, w = forward_inputs(1, 4, 256, 64, 128, seed=30)
+    x_tt = forward_to_mesh(x, mesh_device)
+    out = forward(x_tt, weight_to_mesh(w, mesh_device, ttnn.bfloat16))
+    want = placements(a2a_chain(x_tt, 1, 2))
+    assert placements(out) == want, f"output {placements(out)}, the exchange gives {want}"
+    assert placements(out) != placements(x_tt), "the output kept the input's label"
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+def test_forward_non_default_tiles_refused(mesh_device, device_params, expect_error):
+    """The planner and kernels count 32x32 tiles: a 16x32 tile on either operand is refused, not misread."""
+    B, Hl, S, K, N = 1, 4, 256, 64, 128
+    x, w = forward_inputs(B, Hl, S, K, N, seed=0)
+    small = ttnn.Tile([16, 32])
+    x_small = ttnn.from_torch(
+        x,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        tile=small,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH, dims=(None, 1)),
+    )
+    w_small = ttnn.from_torch(
+        w,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        tile=small,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+    with expect_error(NotImplementedError, "input_tensor tile="):
+        forward(x_small, weight_to_mesh(w, mesh_device, ttnn.bfloat16))
+    with expect_error(NotImplementedError, "weight tile="):
+        forward(forward_to_mesh(x, mesh_device), w_small)
+
+
 # --------------------------------------------------------------------------- q-stem mode
 
 
@@ -506,6 +561,18 @@ def test_qstem_cache_hits_with_resources(mesh_device, device_params, shape):
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
+def test_qstem_output_topology(mesh_device, device_params):
+    """prefix and rope_seq both carry the exchange's label (sequence-sharded along the ring), as the plain call."""
+    q, w = qstem_inputs(KIMI, seed=31)
+    q_tt = qstem_to_mesh(q, mesh_device)
+    prefix, rope_seq = qstem(q_tt, weight_to_mesh(w, mesh_device, ttnn.bfloat16), KIMI)
+    want = placements(a2a_chain(q_tt, 1, 2))
+    assert placements(prefix) == want, f"prefix {placements(prefix)}, the exchange gives {want}"
+    assert placements(rope_seq) == want, f"rope_seq {placements(rope_seq)}, the exchange gives {want}"
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
 def test_qstem_l1_placements(mesh_device, device_params):
     """The q_b_proj output in L1, prefix and rope_seq in L1."""
     q, w = qstem_inputs(KIMI, seed=5)
@@ -537,6 +604,9 @@ def test_qstem_caller_errors(mesh_device, device_params, expect_error):
     )
     with expect_error(ValueError, "rope_memory_config needs qk_rope_head_dim"):
         forward(q_tt, w_tt, rope_memory_config=ttnn.DRAM_MEMORY_CONFIG, resources=qstem_resources)
+    for in_dim, out_dim in ((1, 1), (3, 2), (2, 1)):  # q-stem mode is the forward direction only
+        with expect_error(ValueError, "q-stem mode\\) needs in_dim=1, out_dim=2"):
+            forward(q_tt, w_tt, qk_rope_head_dim=R, resources=qstem_resources, in_dim=in_dim, out_dim=out_dim)
     q_odd = torch.randn(1, G, 96, (H // G) * (K + R)).to(torch.bfloat16)  # S/G = 24: not tile-aligned
     with expect_error(ValueError, "S/G to be a multiple of 32"):
         qstem(qstem_to_mesh(q_odd, mesh_device), w_tt, KIMI)

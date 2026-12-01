@@ -48,8 +48,7 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> all_to_all_matmul_any(
     const std::optional<MemoryConfig>& rope_memory_config,
     int32_t in_dim,
     int32_t out_dim) {
-    const bool converse = in_dim == 2 && out_dim == 1;
-    if (converse && qk_rope_head_dim.has_value()) {
+    if (qk_rope_head_dim.has_value() && (in_dim != 1 || out_dim != 2)) {
         throw std::invalid_argument("all_to_all_matmul: qk_rope_head_dim (q-stem mode) needs in_dim=1, out_dim=2");
     }
     if (qk_rope_head_dim.has_value()) {

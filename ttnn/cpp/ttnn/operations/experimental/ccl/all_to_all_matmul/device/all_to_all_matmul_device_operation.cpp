@@ -13,6 +13,7 @@
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 
 #include "converse_planner.hpp"
+#include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn::operations::experimental::ccl::all_to_all_matmul {
@@ -40,6 +41,36 @@ bool shares_memory(const Tensor& scratch, const Tensor& other) {
     const uint64_t a0 = a->address();  // smuggled-rta-ok: aliasing check, not a runtime arg
     const uint64_t b0 = b->address();  // smuggled-rta-ok: aliasing check, not a runtime arg
     return a0 < b0 + b->aligned_size_per_bank() && b0 < a0 + a->aligned_size_per_bank();
+}
+
+// The planners and kernels count 32 x 32 tiles of four 16 x 16 faces in the default order.
+void refuse_unless_default_tile(const Tensor& t, std::string_view what) {
+    const Tile& tile = t.tensor_spec().tile();
+    if (tile != Tile() || tile.get_transpose_within_face() || tile.get_transpose_of_faces()) {
+        throw UnsupportedConfiguration(fmt::format(
+            "all_to_all_matmul: {} tile={} not supported; supported: [default 32x32, no transpose]", what, tile));
+    }
+}
+
+// On the input's mesh and stored on every device of it: the programs launch on the coordinates the tensors occupy,
+// and every ring group waits on all of its peers. Placement is not in the program key, so every call checks it.
+void check_on_full_mesh(const Tensor& t, const distributed::MeshDevice* mesh, std::string_view what) {
+    TT_FATAL(t.device() == mesh, "all_to_all_matmul: {} must be on the input_tensor's mesh", what);
+    TT_FATAL(
+        t.device_storage().get_coords().size() == mesh->num_devices(),
+        "all_to_all_matmul: {} must be stored on every device of the mesh ({} of {})",
+        what,
+        t.device_storage().get_coords().size(),
+        mesh->num_devices());
+}
+
+void validate_placement(const AllToAllMatmulInputs& t) {
+    const auto* mesh = t.input.device();
+    check_on_full_mesh(t.input, mesh, "input_tensor");
+    check_on_full_mesh(t.weight, mesh, "weight");
+    if (t.scratch.has_value()) {
+        check_on_full_mesh(*t.scratch, mesh, "the resources' scratch");
+    }
 }
 
 void validate_scratch_placement(const AllToAllMatmulInputs& t) {
@@ -156,6 +187,7 @@ void check_converse_support(
         !fp32_dest_acc_en, "fp32_dest_acc_en", fp32_dest_acc_en ? "True" : "False", "False (in_dim=2, out_dim=1)");
 
     check_converse_shape_contract(input, weight, cluster_axis);
+    refuse_unless_default_tile(weight, "weight (in_dim=2, out_dim=1)");
 
     const uint32_t n = input.device()->shape()[static_cast<int32_t>(cluster_axis)];
     // Streams per direction = distinct hop counts in one direction (the antipode split adds one per side).
@@ -177,6 +209,8 @@ void check_support(const AllToAllMatmulParams& attrs, const Tensor& input, const
         weight.dtype(),
         "BFLOAT16, BFLOAT8_B");
     refuse_unless(input.layout() == Layout::TILE, "layout", input.layout(), "TILE");
+    refuse_unless_default_tile(input, "input_tensor");
+    refuse_unless_default_tile(weight, "weight");
     // fp32_dest_acc_en: both values supported; alignment: both tags supported.
     const BufferType out_buffer = attrs.output_memory_config.buffer_type();
     refuse_unless(
@@ -233,6 +267,7 @@ AllToAllMatmulDeviceOperation::program_factory_t AllToAllMatmulDeviceOperation::
 
 void AllToAllMatmulDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
+    validate_placement(t);
     if (attrs.is_converse()) {
         TT_FATAL(!t.scratch.has_value(), "all_to_all_matmul (in_dim=2, out_dim=1): takes no scratch");
         check_converse_support(t.input, t.weight, attrs.cluster_axis, attrs.num_links, attrs.fp32_dest_acc_en);
@@ -260,6 +295,7 @@ void AllToAllMatmulDeviceOperation::validate_on_program_cache_miss(
 
 void AllToAllMatmulDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
+    validate_placement(t);  // not in the key
     if (attrs.is_converse()) {
         return;  // an equal key already passed the miss check: every spec and attribute is in it
     }
@@ -286,6 +322,33 @@ AllToAllMatmulDeviceOperation::spec_return_value_t AllToAllMatmulDeviceOperation
             TensorLayout(t.input.dtype(), PageConfig(Layout::TILE), attrs.rope_memory_config));
     }
     return specs;
+}
+
+std::vector<tt::tt_metal::TensorTopology> AllToAllMatmulDeviceOperation::compute_output_topologies(
+    const operation_attributes_t& attrs, const tensor_args_t& t) {
+    // The exchange along cluster_axis moves the input's in_dim sharding to out_dim, as all_to_all_async_generic does
+    // (forward: heads -> sequence; converse: sequence -> heads), so the label is composed the same way: the all_gather
+    // label for in_dim, then Shard{out_dim} on the cluster axis. q-stem's rope_seq is moved by the same exchange. With
+    // no honest label (nullopt, already reported) the outputs keep the input's label.
+    namespace ccl_common = ttnn::operations::ccl::common;
+    const auto& input_topology = t.input.tensor_topology();
+    const size_t num_outputs = attrs.qk_rope_head_dim > 0 ? 2 : 1;
+    const auto gathered =
+        ccl_common::all_gather_output_topology(t.input, attrs.cluster_axis, static_cast<int32_t>(attrs.in_dim));
+    if (!gathered.has_value()) {
+        return std::vector<tt::tt_metal::TensorTopology>(num_outputs, input_topology);
+    }
+    const auto exchanged = ccl_common::over_storage_ring_order(
+        ccl_common::all_to_all_output_topology(
+            *gathered,
+            attrs.cluster_axis,
+            t.input.device()->shape(),
+            static_cast<uint32_t>(t.input.logical_shape().rank()),
+            static_cast<int32_t>(attrs.out_dim)),
+        t.input,
+        attrs.cluster_axis,
+        "all_to_all_matmul");
+    return std::vector<tt::tt_metal::TensorTopology>(num_outputs, exchanged.value_or(input_topology));
 }
 
 AllToAllMatmulDeviceOperation::tensor_return_value_t AllToAllMatmulDeviceOperation::create_output_tensors(
