@@ -1,6 +1,6 @@
 # Task 1068: size-matched fur check (CPU only, no render)
 
-Status: done, 19:32 PST 2026-11-30. Deliverable: /home/smarton/fasth3/private/fine-noise/size-matched/
+Status: done, 19:26 PST 2026-11-30. Deliverable: /home/smarton/fasth3/private/fine-noise/size-matched/
 (RESULT.txt, RULE.txt, TABLE.txt, matched.png, LEVELS.txt, windows.json, rows.jsonl, bn.jsonl, verdict.json).
 
 Verdict by RULE.txt: the gap stays at equal size (R_F 1.50, R_A 1.51 at equal strand pitch; G_F 1.29, G_A 1.46).
