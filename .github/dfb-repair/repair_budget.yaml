@@ -122,6 +122,15 @@ suite:
   test_timeout_seconds: 300
   host_timeout_seconds: 1800
   infra_fraction: 0.6
+  # Tests that skip in slow dispatch because they need fast dispatch run once more in fast dispatch, and that result
+  # counts. ttsim has no dispatch cores, so interim Tensix dispatch cores are used; that needs ttsim v1.17.0 or later.
+  fast_dispatch:
+    enabled: true
+    min_sim_version: v1.17.0
+    skip_regex: (?i)can only be run with fast dispatch|only be run in fast dispatch mode|unsupported with slow
+      dispatch|needs fast dispatch
+    env:
+      TT_METAL_TENSIX_DISPATCH_CORES: '1'
 known_failures:
 - name: '#61940 implicit-sync BLOCKED DFB reads a whole block in one NoC transaction; ttsim has 2 interleaved DRAM banks'
   issue: https://github.com/tenstorrent/tt-metal/issues/61940

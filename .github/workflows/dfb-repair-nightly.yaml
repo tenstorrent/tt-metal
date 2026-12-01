@@ -357,8 +357,9 @@ jobs:
           print(sum(1 for g in s["groups"] if (g.get("fix") or {}).get("queued")))' "$RUN_DIR/summary.json" \
             2>/dev/null || echo 0)
           echo "queued=$queued" >> "$GITHUB_OUTPUT"
-          # 0: no new failures or all fixed; 1: failures remain (in the summary); anything else, or no summary: the
-          # night could not judge the tests. Only that fails the job, so a pending handoff does not turn nights red.
+          # 0: no new failures; 1: failures remain, with or without fixes (in the summary); anything else, or no
+          # summary: the night could not judge the tests. Only that fails the job, so a pending handoff does not turn
+          # nights red.
           case $rc in 0|1) test -f "$RUN_DIR/summary.json" ;; *) false ;; esac
 
       - name: Stop the loop's container

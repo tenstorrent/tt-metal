@@ -85,12 +85,17 @@ SIM_RX = re.compile(r"\b(Unimplemented\w*|UnpredictableValue\w*|NotImplemented\w
 FATAL_RX = re.compile(r"TT_(FATAL|THROW) @ (?:\S*/)?([\w.+-]+):(\d+): ([^\n]+)")
 EXPECT_RX = re.compile(r"^(?:\S*/)?([\w.+-]+\.(?:cpp|hpp|h)):(\d+): Failure\s*$", re.M)
 CRITICAL_RX = re.compile(r"\| critical \|[^|\n]*\| ([^\n]+)")
+MD_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")  # what a backslash escapes in markdown
 STATE_FIX_KEYS = (
     "handoff_at",
     "handoff_file",
     "fixed_at",
     "fix_dir",
     "fix_verified",
+    "fix_sha256",
+    "fix_pr",
+    "handoff_problem",
+    "handoff_found",
     "pr_branch",
     "pr_url",
     "queued_branch",
@@ -135,6 +140,8 @@ class Group:
     handed_off: bool = False
     held: bool = False  # tonight's status comes from an earlier night's fix, PR or handoff
     promote: str = ""  # a fix branch found on origin tonight, recorded as the group's PR branch
+    problem: str = ""  # from the agent's handoff notes tonight: what fails, in one sentence
+    found: str = ""  # and what it found
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -225,6 +232,130 @@ def md_cell(text: str) -> str:
     return " ".join(str(text).split()).replace("|", "\\|")
 
 
+def local_time(t: dt.datetime | None = None) -> str:
+    """A time for people: Eastern time (EST, or EDT in summer)."""
+    t = t or utc_now()
+    try:
+        from zoneinfo import ZoneInfo
+
+        return t.astimezone(ZoneInfo("America/Toronto")).strftime("%Y-%m-%d %H:%M %Z")
+    except Exception:  # noqa: BLE001 - no time zone data on this machine: Eastern standard time
+        return (t - dt.timedelta(hours=5)).strftime("%Y-%m-%d %H:%M EST")
+
+
+def read_agent_bytes(path, limit: int = 64 * 1024) -> bytes:
+    """A file the agent may have written: read only when it is a regular file (never through a link, a FIFO or a
+    device), and at most `limit` bytes."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return b""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return b""
+        chunks, left = [], limit
+        while left > 0 and (chunk := os.read(fd, min(left, 1 << 20))):
+            chunks.append(chunk)
+            left -= len(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return b""
+    finally:
+        os.close(fd)
+
+
+def read_agent_file(path, limit: int = 64 * 1024) -> str:
+    return read_agent_bytes(path, limit).decode("utf-8", "replace")
+
+
+def md_sections(text: str) -> tuple[str, dict, str]:
+    """The '# title', the '## heading' sections (any heading level from 2; keys in lower case) and the text after the
+    title, of the agent's NOTES.md or HANDOFF.md."""
+    title, sections, key, rest = "", {}, None, []
+    for line in text.splitlines():
+        m = re.match(r"\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$", line)
+        if m and len(m.group(1)) == 1 and not title and key is None:
+            title = m.group(2)
+        elif m and len(m.group(1)) > 1:
+            key = m.group(2).strip("*: ").lower()
+            sections[key] = []
+        elif key is not None:
+            sections[key].append(line)
+        else:
+            rest.append(line)
+    return title, {k: "\n".join(v).strip() for k, v in sections.items()}, "\n".join(rest).strip()
+
+
+def escape_html(text: str) -> str:
+    """'<' as '&lt;', except inside code spans, which show it as it is. Spans are found as markdown finds them: a
+    backslash escapes the character after it, and a run of backticks pairs with the next run of the same length."""
+    out, i, last, n = [], 0, 0, len(text)
+    while i < n:
+        if text[i] == "\\" and i + 1 < n and text[i + 1] in MD_PUNCT:
+            i += 2
+        elif text[i] == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            m = re.compile(rf"(?<!`){'`' * (j - i)}(?!`)").search(text, j)
+            if m:
+                out += [text[last:i].replace("<", "&lt;"), text[i : m.end()]]
+                last = i = m.end()
+            else:
+                i = j
+        else:
+            i += 1
+    return "".join(out) + text[last:].replace("<", "&lt;")
+
+
+def agent_md(text: str, limit: int) -> str:
+    """The agent's words going into the report or a PR: no control characters or HTML (outside code spans), no line
+    that starts a heading, at most `limit` characters (cut at a word), and nothing that pings people or closes issues.
+    """
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text).strip()
+    if len(text) > limit:
+        text = text[:limit].rsplit(" ", 1)[0].rstrip() + " …"
+    return sanitize(re.sub(r"^(\s{0,3})#", r"\1\\#", escape_html(text), flags=re.M))
+
+
+def first_sentence(text: str, limit: int = 300, escape: bool = True) -> str:
+    """The first sentence of the agent's text, on one line and at most `limit` characters (with escape=False: as
+    written, for text that is escaped later as a whole)."""
+    text = " ".join(text.split())
+    m = re.match(r"(.+?[.!?])(\s|$)", text)
+    return agent_md(m.group(1) if m else text, limit) if escape else (m.group(1) if m else text)
+
+
+def fenced(text: str, lang: str = "") -> list[str]:
+    """A fenced code block longer than any run of backticks in the text, so the text cannot end it."""
+    fence = "`" * max(3, 1 + max((len(m) for m in re.findall(r"`+", text)), default=0))
+    return [f"{fence}{lang}", text.rstrip("\n"), fence]
+
+
+def plain_problem(sig: str) -> str:
+    """A failure signature in plain words, for a group the agent wrote nothing about."""
+    kind, _, rest = sig.partition(" ")
+    where, _, msg = rest.partition(" ")
+    if kind == "EXPECT":  # its message is the check's own code: a short start of it is enough
+        short = msg if len(msg) <= 80 else msg[:80].rsplit(" ", 1)[0] + " …"
+        return f"A test check failed at {where}" + (f": {short}" if msg else "")
+    if kind in ("TT_FATAL", "TT_THROW"):
+        return f"A {kind} check failed at {where}: {(msg.split(' :: ', 1)[-1] or msg)[:100]}"
+    if kind == "COMPILE":
+        return f"Code does not compile at {where}: {msg[:100]}"
+    if kind == "LINK":
+        return f"The test program does not link: {rest[:100]}"
+    if kind == "SIM":
+        return f"ttsim does not support something this test needs: {rest[:100]}"
+    if kind == "CRITICAL":
+        return f"The test logged an error: {rest[:100]}"
+    if kind == "TIMEOUT":
+        return "The test ran out of time"
+    if kind == "CRASH":
+        return f"The test crashed {rest}"
+    return sig[:120]
+
+
 def kill_marked(marker: str) -> int:
     """Kill every process of ours whose start environment holds `marker` (KEY=value). Survives setsid."""
     want, me, n = marker.encode(), os.getpid(), 0
@@ -247,6 +378,9 @@ def parse_verdict(text: str, test: str, rc: int) -> str:
         # A test that passes but whose process does not exit cleanly still has a problem (teardown crash or hang).
         return "PASS" if rc == 0 else ("TIMEOUT" if rc in (124, 137, -9) else "CRASH")
     if re.search(rf"^\[\s+SKIPPED\s+\] {t}(\s|,|$)", text, re.M):
+        # googletest reports the tests of a suite whose set-up threw as skipped: that is a failure
+        if re.search(r"thrown in SetUpTestSuite\(\)|: SetUpTestSuite or TearDownTestSuite", text):
+            return "FAIL"
         return "SKIP"
     if re.search(rf"^\[\s+FAILED\s+\] {t}(\s|,|$)", text, re.M):
         return "FAIL"
@@ -365,7 +499,18 @@ def tree_fingerprint(paths) -> str:
 # ---------------------------------------------------------------------------------------------------------------------
 
 
+def version_at_least(version: str, minimum: str) -> bool:
+    """'v1.17.0' >= 'v1.17.0'; False when either is not a version."""
+    a, b = (re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", s.strip()) for s in (version or "", minimum or ""))
+    return bool(a and b) and tuple(map(int, a.groups())) >= tuple(map(int, b.groups()))
+
+
 class Loop:
+    fd_tests: frozenset = frozenset()  # the tests that run in fast dispatch, chosen from tonight's baseline
+    fd_chosen = False  # the baseline has chosen them, and the set stays the same all night
+    fd_note = ""  # why the fast-dispatch pass is off, when it is
+    fd_unjudged: frozenset = frozenset()  # tests that need fast dispatch when the pass did not run: not judged tonight
+
     def __init__(self, args):
         self.args = args
         self.root = Path(args.root).resolve()
@@ -802,6 +947,12 @@ class Loop:
             f"export DFB_BIN={json.dumps(str(self.bin))}",
             f"export DFB_TEST_TIMEOUT={int(self.cfg['suite']['test_timeout_seconds'])}",
         ]
+        if self.fd_tests:  # run_test.sh runs these with slow dispatch unset and these settings
+            fd_env = " ".join(f"{k}={v}" for k, v in sorted((self.fd_cfg().get("env") or {}).items()))
+            lines += [
+                f"export DFB_FD_TESTS={json.dumps(' '.join(sorted(self.fd_tests)))}",
+                f"export DFB_FD_ENV={json.dumps(fd_env)}",
+            ]
         (self.run_dir / "loop_env.sh").write_text("\n".join(lines) + "\n")
 
     def configure(self, log_path: Path, fresh: bool = False) -> bool:
@@ -934,7 +1085,7 @@ class Loop:
                 t1 = time.time()
                 rc, _ = self.sh(
                     ["timeout", "-k", "30", str(limit), str(self.bin), f"--gtest_filter={test}"],
-                    env=self.env(cache_root / f"w{w}"),
+                    env=self.test_env(test, cache_root / f"w{w}"),
                     timeout=limit + 120,
                     out=log,
                 )
@@ -985,12 +1136,48 @@ class Loop:
             )
         return results
 
+    def fd_cfg(self) -> dict:
+        return self.cfg["suite"].get("fast_dispatch") or {}
+
+    def test_env(self, test: str, cache: Path) -> dict:
+        """A test's environment: slow dispatch, or fast dispatch (slow dispatch unset) for the tests that need it."""
+        env = self.env(cache)
+        if test in self.fd_tests:
+            env.pop("TT_METAL_SLOW_DISPATCH_MODE", None)
+            env.update({k: str(v) for k, v in (self.fd_cfg().get("env") or {}).items()})
+        return env
+
     def run_suite(self, out_dir: Path, label: str) -> dict[str, Result]:
         cache = self.run_dir / "cache" / f"{out_dir.parent.name}-{out_dir.name}"
         res = self.run_tests(self.manifest["device"], out_dir, cache, int(self.cfg["suite"]["workers"]), label)
+        if not self.fd_chosen:  # tonight's baseline
+            self.fd_chosen = True
+            self.fast_dispatch_pass(res, out_dir / "fast_dispatch", cache, label)
         res.update(self.run_host_tests(self.manifest["host"], out_dir / "host", cache))
         shutil.rmtree(cache, ignore_errors=True)
         return res
+
+    def fast_dispatch_pass(self, res: dict[str, Result], out_dir: Path, cache: Path, label: str) -> None:
+        """Tests that skipped in slow dispatch because they need fast dispatch run once more in fast dispatch, and that
+        result replaces the skip. Chosen once, from tonight's baseline; later suites run the same tests that way."""
+        fd = self.fd_cfg()
+        rx = re.compile(str(fd.get("skip_regex") or r"(?!)"))
+        want = sorted(t for t, r in res.items() if r.verdict == "SKIP" and rx.search(read_text(r.log, 1_000_000)))
+        if not fd.get("enabled") or not want:
+            self.fd_unjudged = frozenset(want)
+            return
+        if not version_at_least(self.sim_version, str(fd.get("min_sim_version", ""))):
+            self.fd_unjudged = frozenset(want)  # their groups from earlier nights are not judged tonight
+            self.fd_note = (
+                f"off: it needs ttsim {fd.get('min_sim_version')} or later, and this run has {self.sim_version}"
+            )
+            return
+        self.fd_tests = frozenset(want)
+        fast = self.run_tests(want, out_dir, cache, int(self.cfg["suite"]["workers"]), f"{label}, fast dispatch")
+        res.update(fast)  # a test the deadline stopped counts as not run
+        self.write_loop_env()  # the agent's run_test.sh runs them in fast dispatch too
+        ran = sum(1 for r in fast.values() if r.signature != NOT_RUN)
+        self.log(f"fast dispatch: {ran} of the {len(want)} tests that need it ran in fast dispatch")
 
     # ----- classification --------------------------------------------------------------------------------------------
 
@@ -1108,18 +1295,22 @@ class Loop:
         self.log(f"could not ask GitHub for the open PR of {branch}: {error}")
         return None
 
+    def branch_links(self, branch: str) -> str:
+        """The links to open a draft PR from a fix branch or to delete it."""
+        repo, base = self.cfg["pr"]["repo"], self.cfg["target"].get("base", "main")
+        return (
+            f"[open a draft PR](https://github.com/{repo}/compare/{base}...{branch}?expand=1) or "
+            f"[delete the branch](https://github.com/{repo}/branches/all?query={branch}) (the next run then has the "
+            f"agent try again)"
+        )
+
     def proposal_status(self, branch: str) -> str:
         """The status of a group whose fix branch is on origin: its open PR, or else the branch with the links to open
         a PR from it or to delete it (the next run then gives the group to the agent again)."""
         pr = self.open_pr(branch)
         if pr:
             return f"fix proposed in an open PR: [#{pr.rstrip('/').rsplit('/', 1)[-1]}]({pr})"
-        repo, base = self.cfg["pr"]["repo"], self.cfg["target"].get("base", "main")
-        links = (
-            f"[open a draft PR](https://github.com/{repo}/compare/{base}...{branch}?expand=1) or "
-            f"[delete the branch](https://github.com/{repo}/branches/all?query={branch}) (the next run then has the "
-            f"agent try again)"
-        )
+        links = self.branch_links(branch)
         if pr is None:
             return f"waiting for a human: fix branch `{branch}` (GitHub did not say whether it has an open PR): {links}"
         return f"waiting for a human: fix branch `{branch}` has no open PR: {links}"
@@ -1818,6 +2009,7 @@ class Loop:
             title = read_text(fix_dir / "title.txt").strip()
             prefix = self.cfg["pr"]["title_prefix"]
             title = title[len(prefix) :].strip() if title.startswith(prefix) else title
+            title = re.sub(r"^\[(Bug fix|Test Only)\]\s*", "", title)  # the category is added again
             (adir / "NOTES.md").write_text(
                 f"# {title or 'Fix ' + g.signature[:60]}\n\n(Verified again tonight; the "
                 f"original notes were not kept.)\n"
@@ -1950,6 +2142,12 @@ class Loop:
         log = r.log if r else ""
         text = read_text(log, 4_000_000)
         sec = test_section(text, test) or text
+        if (
+            r
+            and r.verdict not in OK_VERDICTS
+            and re.search(rf"^\[\s+(OK|SKIPPED)\s+\] {re.escape(test)}(\s|,|$)", sec, re.M)
+        ):
+            sec = text  # it failed outside its own lines: in its suite's set-up, or after it passed (one test per log)
         lines = sec.splitlines()
         key = [ln for ln in lines if ERROR_LINE_RX.search(ln)][:max_key]
         picked, seen = [], set()
@@ -1975,7 +2173,7 @@ class Loop:
             "carried": "; ".join(self.carried) or "none",
             "signature": g.signature,
             "n_tests": str(len(g.tests)),
-            "tests": "\n".join(f"- `{t}`" for t in g.tests[:40])
+            "tests": "\n".join(f"- `{t}`" + (" (fast dispatch)" if t in self.fd_tests else "") for t in g.tests[:40])
             + (f"\n- ... and {len(g.tests) - 40} more" if len(g.tests) > 40 else ""),
             "excerpts": "\n\n".join(self.excerpt(t) for t in g.tests[:3]),
             "previous_attempts": prev,
@@ -2010,72 +2208,123 @@ class Loop:
             if public
             else f"TTSIM={self.sim_dir}"
         )
+        fd_env = " ".join(
+            ["TT_METAL_SIMULATOR_HOME=$TTSIM", "TT_METAL_SIMULATOR=$TTSIM/libttsim.so"]
+            + [
+                f"{k}={v}"
+                for k, v in sorted(((s.get("env") or {}) | (self.fd_cfg().get("env") or {})).items())
+                if k != "TT_METAL_SLOW_DISPATCH_MODE"  # fast dispatch: slow dispatch unset
+            ]
+        )
         tests_on = f"cmake -B {b['dir']} -DTT_METAL_BUILD_TESTS=ON"  # a checkout that was built without tests
         return [
             first,
             f"if [ -f {b['dir']}/CMakeCache.txt ]; then {tests_on}; else {configure}; fi",
             f"cmake --build {b['dir']} --target {b['target']}",
-        ] + [f"{env} ./{b['dir']}/test/tt_metal/{b['target']} --gtest_filter='{t}'" for t in tests]
+        ] + [
+            f"{fd_env + ' env -u TT_METAL_SLOW_DISPATCH_MODE' if t in self.fd_tests else env} "
+            f"./{b['dir']}/test/tt_metal/{b['target']} --gtest_filter='{t}'"
+            for t in tests
+        ]
 
-    def pr_title(self, notes: str, g: Group) -> str:
-        first = notes.strip().splitlines()[0] if notes.strip() else ""
-        title = first[2:].strip() if first.startswith("# ") else f"Fix DFB test failure: {g.signature[:60]}"
-        return sanitize(f"{self.cfg['pr']['title_prefix']} {title}")[:120]
+    def pr_text(self, g: Group, notes: str, diff: str, verified: bool, full, why: str) -> dict:
+        """The pull request in tt-metal's template, short: the title with its category, the agent's problem and summary,
+        its notes for reviewers, and the loop's own verification."""
+        title, sec, rest = md_sections(notes)
+        paths = re.findall(r"^diff --git a/(\S+) b/", diff, re.M)
+        category = "Test Only" if paths and all(p.startswith("tests/") for p in paths) else "Bug fix"
+        problem = first_sentence(sec.get("problem", ""), escape=False) or plain_problem(g.signature)
+        summary = sec.get("summary") or next((sec[k] for k in ("fix", "root cause") if sec.get(k)), "") or rest
+        # escaped once as a whole: a code span cut open in the problem's sentence must pair as it does on the page
+        summary = agent_md(" ".join(x for x in (problem, summary.strip()) if x), 1800)
+        problem = agent_md(problem, 300)
+        notes_for = agent_md(sec.get("notes for reviewers", ""), 800)
+        if notes_for and not notes_for.startswith(("-", "*")):  # one more bullet after the loop's own
+            notes_for = "- " + " ".join(notes_for.split())
+        base, sha = self.cfg["target"].get("base", "main"), self.base_sha[:11]
+        shown = ", ".join(f"`{t}`" + (" (fast dispatch)" if t in self.fd_tests else "") for t in g.tests[:5]) + (
+            f" and {len(g.tests) - 5} more" if len(g.tests) > 5 else ""
+        )
+        if len(g.tests) == 1:
+            failed = f"{shown} failed on ttsim on `{base}` {sha}" + (
+                " and passes with this change." if verified else "."
+            )
+        else:
+            failed = f"{len(g.tests)} tests failed on ttsim on `{base}` {sha}"
+            failed += (" and pass with this change" if verified else "") + f": {shown}."
+        verification = [failed]
+        if full:
+            c = Counter(x.verdict for x in full.values())
+            bad = sum(v for k, v in c.items() if k not in OK_VERDICTS)
+            fd = f" ({len(self.fd_tests)} of them in fast dispatch)" if self.fd_tests else ""
+            verification.append(
+                f"All {len(full)} DFB tests on ttsim {self.sim_version}{fd}: {c['PASS']} pass, {c['SKIP']} skip"
+                + (f", {bad} fail" if bad else "")
+                + ", none got worse."
+            )
+        else:
+            verification.append(f"Not fully verified: {why}.")
+        if self.carried:
+            verification.append(f"Tested with commits not on {base} yet: {'; '.join(self.carried)}.")
+        return {
+            "title": sanitize(
+                f"{self.cfg['pr']['title_prefix']}[{category}] "
+                + (
+                    " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", title).split())
+                    or "Fix DFB test failure: " + g.signature[:60]
+                )
+            )[:120],
+            "category": category,
+            "problem": problem,
+            "summary": summary or "(The agent wrote no summary.)",
+            "notes": notes_for,
+            "by": f"Opened by the DFB repair loop ({self.agent_label()}, unattended) and checked on the ttsim "
+            "simulator only. Please review it before marking it ready.",
+            "verification": [sanitize(v) for v in verification],
+        }
+
+    @staticmethod
+    def pr_body(pr: dict) -> str:
+        """The PR description: tt-metal's template sections, filled in (at most 60000 characters, like the publish
+        job's own cleaning)."""
+        lines = ["### PR Category", pr["category"], "", "### Summary", pr["summary"], "", "### Notes for reviewers"]
+        lines += [f"- {pr['by']}", *([pr["notes"]] if pr.get("notes") else []), "", "### Verification"]
+        lines += [f"- {v}" for v in pr["verification"]]
+        return sanitize("\n".join(lines))[:60000] + "\n"
+
+    @staticmethod
+    def valid_pr(pr) -> dict | None:
+        """A PR text kept in the state from an earlier night, when it has the expected shape, with every field
+        bounded."""
+        keys = ("title", "category", "problem", "summary", "notes", "by")
+        if not (isinstance(pr, dict) and all(isinstance(pr.get(k), str) for k in keys)):
+            return None
+        ver = pr.get("verification")
+        if not (isinstance(ver, list) and all(isinstance(v, str) for v in ver)):
+            return None
+        out = {k: pr[k][:2000] for k in keys} | {"verification": [v[:1000] for v in ver[:20]]}
+        out["title"] = out["title"][:120]
+        return out
 
     def save_fix(self, g: Group, adir: Path, diff: str, n: int, verified: bool, full, why: str = "") -> None:
         fdir = self.run_dir / "fixes" / g.gid
         fdir.mkdir(parents=True, exist_ok=True)
         (fdir / "patch.diff").write_text(diff)
-        notes = read_text(adir / "NOTES.md")
+        notes = read_agent_file(adir / "NOTES.md")
         if notes.strip():
             (fdir / "NOTES.md").write_text(notes)
-        body_notes = (
-            "\n".join(notes.strip().splitlines()[1:]).strip()
-            if notes.strip().startswith("# ")
-            else notes.strip() or "(The agent wrote no notes.)"
-        )
-        if full:
-            c = Counter(x.verdict for x in full.values())
-            suite_line = (
-                f"Full DFB suite on ttsim after the fix: {c['PASS']} pass, {c['SKIP']} skip, no test got "
-                f"worse ({len(full)} tests)."
-            )
-        else:
-            suite_line = f"Not fully verified: {why}."
-        lines = [
-            f"> Opened automatically by the nightly DFB repair loop ({self.agent_label()}, unattended). Checked on the ttsim "
-            "simulator only. Please review it before marking it ready.",
-            "",
-            body_notes,
-            "",
-            "## Evidence",
-            "",
-            f"- Failure signature: `{g.signature}`",
-            f"- {len(g.tests)} test(s) failed on ttsim before the fix and pass after it:",
-            *[f"  - `{t}`" for t in g.tests[:25]],
-            f"- {suite_line}",
-            f"- Tested on `origin/{self.cfg['target'].get('base', 'main')}` {self.base_sha[:11]}"
-            + (f" with carried commits not yet on main: {'; '.join(self.carried)}" if self.carried else "")
-            + f". ttsim {self.sim_version}. {self.agent_label()}"
-            + (f", attempt {n}." if n else ", from a fix verified on an earlier night."),
-            "",
-            "## Reproduce on ttsim (in a tt-metal checkout of the tested commit; up to 5 tests)",
-            "",
-            "```",
-            *self.reproduce_lines(g.tests[:5], public=True),
-            "```",
-            "",
-        ]
-        body = sanitize("\n".join(lines))
+        pr = self.pr_text(g, notes, diff, verified, full, why)
+        body = self.pr_body(pr)
+        write_json(fdir / "pr.json", pr)  # for people; later nights show the copy kept in the state
         (fdir / "pr_body.md").write_text(body)
-        title = sanitize(self.pr_title(notes, g))
-        (fdir / "title.txt").write_text(title + "\n")
+        (fdir / "title.txt").write_text(pr["title"] + "\n")
         # What gets published is kept here, not re-read from files a later attempt's agent could have edited.
         g.fix = {
             "dir": str(fdir),
             "verified": verified,
-            "title": title,
+            "title": pr["title"],
             "body": body,
+            "pr": pr,
             "attempt": n,
             "why_unverified": why,
             "sha256": hashlib.sha256((fdir / "patch.diff").read_bytes()).hexdigest(),
@@ -2088,7 +2337,7 @@ class Loop:
             f"# Needs human help: {g.signature}",
             "",
             f"{len(g.tests)} test(s) fail on ttsim with this signature:",
-            *[f"- `{t}`" for t in g.tests[:40]],
+            *[f"- `{t}`{self.mark(t)}" for t in g.tests[:40]],
             "",
             "## What the loop tried",
             "",
@@ -2098,15 +2347,15 @@ class Loop:
             parts.append(f"  Files: {a['dir']} (prompt.md, agent.jsonl, diff.patch, NOTES.md or HANDOFF.md)")
         for a in reversed(g.attempts):
             text = next(
-                (
-                    read_text(Path(a["dir"]) / nm)
-                    for nm in ("HANDOFF.md", "NOTES.md")
-                    if read_text(Path(a["dir"]) / nm).strip()
-                ),
+                (t for t in (read_agent_file(Path(a["dir"]) / nm) for nm in ("HANDOFF.md", "NOTES.md")) if t.strip()),
                 "",
             )
             if text:
                 parts += ["", f"## The agent's notes (attempt {a['attempt']})", "", text.strip()]
+                # The summary shows these on this night and on later ones (kept in the state).
+                _, sec, rest = md_sections(text)
+                g.problem = first_sentence(sec.get("problem", ""))
+                g.found = " ".join(agent_md(sec.get("summary") or sec.get("details") or rest, 1200).split())
                 break
         parts += [
             "",
@@ -2151,14 +2400,17 @@ class Loop:
         for g in self.groups:  # credit a fix with the other groups it also fixed
             if g.fixed_by:
                 fixer = next((x for x in self.groups if x.gid == g.fixed_by), None)
-                if fixer and fixer.fix:
-                    credit = sanitize(
-                        f"\nThis fix also makes these tests pass (they failed with "
-                        f"`{g.signature}`): " + ", ".join(f"`{t}`" for t in g.tests[:20]) + "\n"
+                if fixer and fixer.fix.get("pr"):
+                    pr = fixer.fix["pr"]
+                    pr["verification"].append(
+                        sanitize(
+                            f"It also makes these tests pass (they failed with `{g.signature}`): "
+                            + ", ".join(f"`{t}`" for t in g.tests[:20])
+                        )
                     )
-                    fixer.fix["body"] = fixer.fix.get("body", "") + credit
-                    with open(Path(fixer.fix["dir"]) / "pr_body.md", "a") as fh:
-                        fh.write(credit)
+                    fixer.fix["body"] = self.pr_body(pr)
+                    (Path(fixer.fix["dir"]) / "pr_body.md").write_text(fixer.fix["body"])
+                    write_json(Path(fixer.fix["dir"]) / "pr.json", pr)
         fixed = [g for g in self.groups if g.fix.get("verified")]
         if self.mode != "pr" or not fixed:
             return
@@ -2217,7 +2469,7 @@ class Loop:
         body = sanitize(g.fix.get("body") or "")
         (fdir / "pr_body.md").write_text(body)  # from memory, for gh below
         msg = fdir / "commit_message.txt"
-        msg.write_text(sanitize(g.fix["title"] + "\n\n" + body.split("## Reproduce")[0].strip()) + "\n")
+        msg.write_text(sanitize(g.fix["title"] + "\n\n" + body.strip()) + "\n")
         self.git("commit", "-q", "--no-verify", "-F", str(msg))
         fix_sha = self.git("rev-parse", "HEAD")[1]
         main_sha = self.git("rev-parse", f"origin/{base}")[1]
@@ -2336,10 +2588,17 @@ class Loop:
             )
             if g.handed_off:
                 st.update(handoff_at=now, handoff_file=str(self.run_dir / "handoff" / f"{g.gid}.md"))
+                st.update(handoff_problem=g.problem, handoff_found=g.found)  # the summary of later nights shows them
             if g.fixed_by:
                 st["fixed_by"] = g.fixed_by
             if g.fix and not dry:
-                st.update(fixed_at=now, fix_dir=g.fix["dir"], fix_verified=bool(g.fix.get("verified")))
+                st.update(
+                    fixed_at=now,
+                    fix_dir=g.fix["dir"],
+                    fix_verified=bool(g.fix.get("verified")),
+                    fix_sha256=g.fix.get("sha256", ""),
+                    fix_pr=g.fix.get("pr"),  # later nights show this copy, never one re-read from disk
+                )
             if g.fix.get("branch") and not dry:
                 st.update(pr_branch=g.fix["branch"], pr_url=g.fix.get("url", ""))
             if g.fix.get("queued") and not dry:
@@ -2352,7 +2611,18 @@ class Loop:
         if self.classified:  # only a run that judged every test can say a group went away
             current = {g.gid for g in self.groups}
             for gid, st in groups.items():
-                if gid not in current and not st.get("resolved_at"):
+                if gid in current or st.get("resolved_at"):
+                    continue
+                tests = set(st.get("tests") or [])
+                fd = tests & self.fd_tests
+                # Not judged tonight: its fast-dispatch tests did not run (the pass was off), or they all failed some
+                # other way (fast dispatch did not start). It stays open, on those tests only.
+                fam = sig_family(st.get("signature", ""))
+                hidden = bool(fd) and all(t in self.hard and sig_family(self.hard[t].signature) != fam for t in fd)
+                keep = (tests & self.fd_unjudged) or (fd if hidden else set())
+                if keep:
+                    st["tests"] = sorted(keep)
+                else:
                     st["resolved_at"] = now
         runs = self.state.setdefault("runs", [])
         runs.append(
@@ -2369,48 +2639,287 @@ class Loop:
         del runs[:-90]
         write_json(self.state_path, self.state)
 
-    def small_patch(self, g: Group) -> str:
-        """The fix's patch for the summary: only the one that was saved after verification, and only when it is no
-        longer than summary.diff_max_lines; control characters are shown as '?'."""
+    def small_patch(self, fix_dir: str, sha: str) -> str:
+        """A fix's patch for the summary: only the one that was saved after verification (this sha256), and only when
+        it is no longer than summary.diff_max_lines; control characters are shown as '?'."""
         limit = int((self.cfg.get("summary") or {}).get("diff_max_lines", 0))
-        try:
-            fd = os.open(Path(g.fix["dir"]) / "patch.diff", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except (KeyError, OSError):
-            return ""
-        with os.fdopen(fd, "rb") as f:
-            data = f.read(256 * 1024 + 1) if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else b""
-        if not data or len(data) > 256 * 1024 or hashlib.sha256(data).hexdigest() != g.fix.get("sha256"):
+        data = read_agent_bytes(Path(fix_dir) / "patch.diff", 256 * 1024 + 1) if fix_dir and sha else b""
+        if not data or len(data) > 256 * 1024 or hashlib.sha256(data).hexdigest() != sha:
             return ""
         text = data.decode("utf-8", "replace")
         if text.count("\n") > limit:
             return ""
         return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "?", text)
 
+    def own_state(self, g: Group) -> dict:
+        """The group's own entry in the state."""
+        st = self.state.get("groups", {}).get(g.gid, {})
+        return st if isinstance(st, dict) else {}
+
+    def fixed_by_other(self, g: Group) -> str:
+        """The id of the group whose fix also fixes this one, tonight or on an earlier night."""
+        return g.fixed_by or str(self.own_state(g).get("fixed_by") or "")
+
+    @staticmethod
+    def with_person(g: Group) -> bool:
+        """The agent could not fix the group, tonight or on an earlier night, so it waits for a person."""
+        return g.handed_off or g.status.startswith("handed off on")
+
+    @staticmethod
+    def dry_run(g: Group) -> bool:
+        return str(g.fix.get("url", "")).startswith("(dry run)")
+
+    def shown_fix(self, g: Group) -> tuple[str, str, dict | None, bool]:
+        """(directory, sha256, PR text, verified) of the fix shown for a group: tonight's, or the one the state kept
+        from an earlier night for its fix branch on origin or a fix waiting on disk. None for a group another fix
+        fixed."""
+        if g.fix.get("dir"):
+            return g.fix["dir"], g.fix.get("sha256", ""), g.fix.get("pr"), bool(g.fix.get("verified"))
+        if self.fixed_by_other(g) or not (g.promote or g.status.startswith("fix on disk since")):
+            return "", "", None, False
+        st = self.effective_state(g)
+        pr = self.valid_pr(st.get("fix_pr"))
+        return str(st.get("fix_dir") or ""), str(st.get("fix_sha256") or ""), pr, bool(st.get("fix_verified"))
+
+    def has_fix(self, g: Group) -> bool:
+        """The group has a verified fix that is not on main yet: tonight's, on a branch or PR, or another group's."""
+        return bool(
+            g.fix.get("verified")
+            or g.promote
+            or self.fixed_by_other(g)
+            or (g.status.startswith("fix on disk since") and self.shown_fix(g)[3])
+        )
+
+    def problem_text(self, g: Group) -> str:
+        """The group's problem in plain words: the agent's own sentence, else from the failure's signature."""
+        if g.kind == "known":
+            entry = next((k for k in self.cfg.get("known_failures") or [] if k.get("name") == g.known), {})
+            url = str(entry.get("issue") or "")
+            link = f" ([issue]({url}))" if url.startswith("https://") else ""
+            return agent_md(f"Known issue: {g.known or plain_problem(g.signature)}", 300) + link
+        text = (self.shown_fix(g)[2] or {}).get("problem") or g.problem
+        if not text and self.with_person(g):
+            text = str(self.own_state(g).get("handoff_problem") or "")
+        return agent_md(" ".join((text or plain_problem(g.signature)).split()), 300)
+
+    def short_status(self, g: Group) -> str:
+        """The group's status in a few words, for the failure table (its part under Fixes has the details)."""
+        s = g.status
+        if g.kind == "known":
+            return "Known issue, not given to the AI"
+        if g.kind == "sim_gap":
+            return "Simulator gap, not given to the AI"
+        if self.fixed_by_other(g):
+            return "Fixed by another group's fix"
+        if s.startswith("fix proposed in an open PR") or "/pull/" in str(g.fix.get("url", "")):
+            return "Fixed: PR open"
+        if self.dry_run(g):
+            return "Fixed (dry run, nothing pushed)"
+        if g.promote and "did not say" in s:
+            return "Fixed: branch ready (PR not checked)"
+        if g.promote or g.fix.get("queued") or g.fix.get("url"):
+            return "Fixed: branch ready, no PR yet"
+        if s.startswith("candidate fix"):
+            return "Fix not fully verified"
+        if s.startswith("fixed, not published"):
+            return "Fixed, not published"
+        if s.startswith("fix on disk since"):
+            return "Fixed earlier, not published" if self.shown_fix(g)[3] else "Fix not fully verified (earlier night)"
+        if s.startswith("fixed"):
+            return "Fixed"
+        if self.with_person(g):
+            return "Not fixed: needs a person"
+        for start, label in (
+            ("a person is handling it", "A person is handling it"),
+            ("report mode", "Not attempted (report mode)"),
+            ("not attempted", "Not attempted"),
+            ("not finished", "Not finished"),
+        ):
+            if s.startswith(start):
+                return label
+        return agent_md(" ".join(s.split()), 60)
+
+    def long_status(self, g: Group, branch: str) -> str:
+        """The group's status in a sentence, with its links."""
+        s, url = g.status, str(g.fix.get("url", ""))
+        fixer = self.fixed_by_other(g)
+        if fixer:
+            return f"Fixed by the [`{fixer}`](#{fixer}) fix: its part has the branch or PR"
+        if s.startswith("fix proposed in an open PR: "):
+            return "Fixed: the PR is open: " + s.split(": ", 1)[1]
+        if "/pull/" in url:
+            return f"Fixed: the PR is open: [#{url.rstrip('/').rsplit('/', 1)[-1]}]({url})"
+        if self.dry_run(g):
+            return f"Fixed. Dry run: nothing was pushed (the branch would be `{branch}`)"
+        if g.promote:
+            unsure = " (GitHub did not say whether it has an open PR)" if "did not say" in s else ", no PR yet"
+            return f"Fixed on branch `{branch}`{unsure}: {self.branch_links(branch)}"
+        if g.fix.get("queued"):
+            return (
+                f"Fixed. The publish job pushes it to branch `{branch}` right after this job; then "
+                f"{self.branch_links(branch)}"
+            )
+        if url:
+            return f"Fixed on branch `{branch}`, no PR yet: {self.branch_links(branch)}"
+        if self.with_person(g):
+            when = re.search(r"handed off on (\d{4}-\d\d-\d\d)", s)
+            how = f" (handed off on {when.group(1)})" if when else f" in {len(g.attempts)} tries"
+            return f"Not fixed: the AI could not fix it{how}, so it needs a person"
+        if s.startswith("report mode"):
+            return "Not attempted: report mode does not call the AI"
+        s = agent_md(" ".join(s.split()), 800)
+        return s[:1].upper() + s[1:]
+
+    def pr_blocks(self, pr: dict) -> list[str]:
+        """The PR text twice: as it reads, then the title and description to paste into GitHub's PR form."""
+        view = [f"**{escape_html(pr['title'])}**", "", f"**PR Category:** {pr['category']}", ""]
+        view += [f"**Summary:** {pr['summary']}", "", "**Notes for reviewers:**", f"- {pr['by']}"]
+        view += [*([pr["notes"]] if pr.get("notes") else []), "", "**Verification:**"]
+        view += [f"- {v}" for v in pr["verification"]]
+        out = ["**Pull request**, as it reads:", ""]
+        out += [f"> {line}" if line else ">" for line in "\n".join(view).splitlines()]
+        out += ["", "To open it, paste these into GitHub's PR form, which starts with tt-metal's PR template:", ""]
+        out += ["Title:", "", *fenced(pr["title"], "text"), ""]
+        return out + ["Description:", "", *fenced(self.pr_body(pr), "markdown"), ""]
+
+    def group_section(self, g: Group) -> list[str]:
+        """A failure group's part of the Fixes section: the same layout on the night of a fix and on later nights."""
+        fix_dir, sha, pr, verified = self.shown_fix(g)
+        fixer = self.fixed_by_other(g)
+        branch = "" if fixer else str(g.promote or g.fix.get("queued") or g.fix.get("branch") or "")
+        tests = ", ".join(f"`{t}`{self.mark(t)}" for t in g.tests[:10]) + (
+            f" and {len(g.tests) - 10} more" if len(g.tests) > 10 else ""
+        )
+        out = [f"### {g.gid}", "", f"- **Problem:** {self.problem_text(g)}", f"- **Failing tests:** {tests}"]
+        out += [f"- **Status:** {self.long_status(g, branch)}", ""]
+        if fixer or g.status.startswith("fix proposed in an open PR") or "/pull/" in str(g.fix.get("url", "")):
+            return out  # the open PR, or the other group's part, has the change and its description
+        tonight = bool(g.fix.get("dir"))
+        diff = self.small_patch(fix_dir, sha)
+        if diff:
+            out += ["**The change:**", "", *fenced(diff, "diff"), ""]
+        elif branch and (tonight or g.promote) and not self.dry_run(g):
+            out += [f"The change is on branch `{branch}` (not shown here).", ""]
+        elif fix_dir:
+            run = "this run's files" if tonight else "the files of the run that made it"
+            out += [f"The change is in `fixes/{g.gid}/patch.diff` in {run} (on GitHub, that run's artifact).", ""]
+        if (branch or self.dry_run(g)) and (g.promote or verified):
+            if pr:
+                out += self.pr_blocks(pr)
+            elif g.promote:
+                out += ["The loop did not keep this branch's PR text: the branch is older than the loop's memory.", ""]
+        if self.with_person(g):
+            found = g.found or agent_md(" ".join(str(self.own_state(g).get("handoff_found") or "").split()), 1200)
+            if found:
+                out += [f"**What the AI found:** {found}", ""]
+            run = "this run's files" if g.handed_off else "the files of the run that handed it off"
+            out += [f"Its full notes: `handoff/{g.gid}.md` in {run} (on GitHub, that run's artifact).", ""]
+        return out
+
+    def fast_dispatch_row(self) -> list[str]:
+        """The report's line on the fast-dispatch pass: how its tests did, or why it is off."""
+        if not self.fd_tests:
+            return [f"| Fast dispatch | {md_cell(agent_md(self.fd_note, 600))} |"] if self.fd_note else []
+        res = dict(self.baseline) | self.hard
+        c = Counter("not run" if t not in res or res[t].signature == NOT_RUN else res[t].verdict for t in self.fd_tests)
+        bad = sum(v for k, v in c.items() if k not in (*OK_VERDICTS, "not run"))
+        text = f"The {len(self.fd_tests)} tests that need it run in fast dispatch: {c['PASS']} pass, {bad} fail, "
+        text += f"{c['SKIP']} skip" + (f", {c['not run']} not run (the run stopped first)" if c["not run"] else "")
+        return [f"| Fast dispatch | {md_cell(text)} |"]
+
+    def mark(self, test: str) -> str:
+        return " (fast dispatch)" if test in self.fd_tests else ""
+
+    def summary_markdown(self, headline: str, counts: Counter, n_fail: int, minutes: int) -> str:
+        """summary.md: the headline and facts, a table of the failure groups, and one part per group under Fixes."""
+        base = self.cfg["target"].get("base", "main")
+        not_run = sum(1 for r in (dict(self.baseline) | self.hard).values() if r.signature == NOT_RUN)
+        lines = [
+            f"# DFB repair loop: {local_time()} ({self.mode} mode)",
+            "",
+            f"**{headline}**",
+            "",
+            "| | |",
+            "|---|---|",
+            f"| Tested | `{self.args.ref or 'origin/' + base}` {self.base_sha[:11]}"
+            + (f" + carried: {md_cell('; '.join(self.carried))}" if self.carried else "")
+            + f" (`{self.target_sha[:11]}`) |",
+            f"| Simulator | ttsim {self.sim_version or '?'}, Quasar, slow dispatch"
+            + (" (fast dispatch for the tests that need it)" if self.fd_tests else "")
+            + ", no watcher |",
+            f"| Tests | {sum(counts.values()) - not_run}{f' of {sum(counts.values())}' if not_run else ''} run "
+            f"({len(self.manifest['device'])} device, {len(self.manifest['host'])} host): {counts['PASS']} pass, "
+            f"{n_fail} fail, {counts['SKIP']} skip, "
+            f"{len(self.flaky)} flaky"
+            + (f"; {not_run} not run (the run's time limit was reached)" if not_run else "")
+            + " |",
+            *self.fast_dispatch_row(),
+            f"| Time | {minutes} min ({', '.join(f'{k} {v}' for k, v in self.phases.items())}) |",
+            f"| Agent | {self.agent_label()}: {self.attempts_used} attempt(s), "
+            + (
+                f"{self.ai_credits:.1f} AI credits, {self.premium_requests:g} premium requests |"
+                if self.copilot()
+                else f"${self.cost_usd:.2f} reported |"
+            ),
+            "",
+        ]
+        detailed = [g for g in self.groups if g.kind not in ("known", "sim_gap")]  # these have a part under Fixes
+        if self.groups:
+            lines += ["## Failure groups", "", "| Group | Problem | Status | Failing tests | Details |"]
+            lines.append("|---|---|---|---|---|")
+            for g in self.groups:
+                try:
+                    tests = ", ".join(f"`{t.split('.', 1)[-1]}`{self.mark(t)}" for t in g.tests[:3]) + (
+                        f" and {len(g.tests) - 3} more" if len(g.tests) > 3 else ""
+                    )
+                    details = f"[details](#{g.gid})" if g in detailed else "-"
+                    row = f"| `{g.gid}` | {md_cell(self.problem_text(g))} | {md_cell(self.short_status(g))} | {tests} "
+                    row += f"| {details} |"
+                except Exception as e:  # noqa: BLE001 - one odd group must not cost the whole report
+                    self.log(f"the summary row of {g.gid} failed: {type(e).__name__}: {e}")
+                    row = f"| `{g.gid}` | {md_cell(agent_md(g.signature, 120))} | - | - | - |"
+                lines.append(row)
+            lines.append("")
+        if detailed:
+            lines += ["## Fixes", ""]
+            for g in detailed:
+                try:
+                    lines += self.group_section(g)
+                except Exception as e:  # noqa: BLE001 - one odd group must not cost the whole report
+                    self.log(f"the summary part of {g.gid} failed: {type(e).__name__}: {e}")
+                    lines += [f"### {g.gid}", "", f"(This part could not be written: {type(e).__name__}.)", ""]
+        if self.flaky:
+            lines += ["## Flaky (failed once, passed on a rerun)", "", *[f"- `{t}`" for t in self.flaky], ""]
+        if self.notes:
+            lines += ["## Notes", "", *[f"- {agent_md(n, 2000)}" for n in self.notes], ""]
+        return "\n".join(lines)
+
     def finish(self, error: str) -> int:
         res = dict(self.baseline)
         res.update(self.hard)
         counts = Counter(r.verdict for r in res.values())
-        n_fail = sum(v for k, v in counts.items() if k not in OK_VERDICTS)
+        not_run = sum(1 for r in res.values() if r.signature == NOT_RUN)  # stopped by the time limit, not failures
+        n_fail = sum(v for k, v in counts.items() if k not in OK_VERDICTS) - not_run
         unknown = [g for g in self.groups if g.kind != "known"]
-        open_unknown = [g for g in unknown if not g.status.startswith("fixed")]
         if error:
             headline, code = f"INFRASTRUCTURE PROBLEM: {error[:300]}", EXIT_INFRA
         elif not self.groups:
-            headline, code = "GREEN: every DFB test passes or skips", EXIT_GREEN
-        elif not open_unknown:
-            headline = (
-                f"NO NEW FAILURES: {len(self.groups)} known issue group(s)"
-                if not unknown
-                else f"FIXED: {len(unknown)} failure group(s) fixed"
-            )
-            code = EXIT_GREEN
-        else:
-            waiting = sum(1 for g in open_unknown if g.promote)  # a fix branch of it is on origin
+            headline, code = f"GREEN: every DFB test{' that ran' if not_run else ''} passes or skips", EXIT_GREEN
+        elif not unknown:
+            headline, code = f"NO NEW FAILURES: {len(self.groups)} known issue group(s)", EXIT_GREEN
+        else:  # a fix stays a fix waiting until it is on main, the same on the night it is made and later
+            try:
+                with_fix = sum(1 for g in unknown if self.has_fix(g))
+            except Exception:  # noqa: BLE001 - the headline must still be written
+                with_fix = 0
             tested = self.args.ref or self.cfg["target"].get("base", "main")
-            headline = f"FAILURES: {len(open_unknown)} failure group(s) not fixed on {tested}" + (
-                f" ({waiting} with a fix waiting on a branch or PR)" if waiting else ""
+            where = "waiting on a branch or PR" if self.mode == "pr" else "ready (see Fixes)"
+            headline = f"FAILURES: {len(unknown)} failure group(s) not fixed on {tested}" + (
+                f" ({with_fix} with a fix {where})" if with_fix else ""
             )
             code = EXIT_FAILURES
+        if not_run and not error:
+            headline += f" ({not_run} test(s) not run: the time limit was reached)"
         unpublished = [
             g
             for g in self.groups
@@ -2426,77 +2935,6 @@ class Loop:
             code = EXIT_INFRA
         headline = " ".join(headline.split())  # one line: it goes into STATUS, tables and terminal banners
         minutes = round((time.time() - self.t0) / 60)
-        base = self.cfg["target"].get("base", "main")
-        lines = [
-            f"# DFB repair loop: {utc_now().strftime('%Y-%m-%d %H:%M UTC')} ({self.mode} mode)",
-            "",
-            f"**{headline}**",
-            "",
-            "| | |",
-            "|---|---|",
-            f"| Tested | `{self.args.ref or 'origin/' + base}` {self.base_sha[:11]}"
-            + (f" + carried: {md_cell('; '.join(self.carried))}" if self.carried else "")
-            + f" (`{self.target_sha[:11]}`) |",
-            f"| Simulator | ttsim {self.sim_version or '?'}, Quasar, slow dispatch, no watcher |",
-            f"| Tests | {sum(counts.values())} run ({len(self.manifest['device'])} device, "
-            f"{len(self.manifest['host'])} host): {counts['PASS']} pass, {n_fail} fail, {counts['SKIP']} skip, "
-            f"{len(self.flaky)} flaky |",
-            f"| Time | {minutes} min ({', '.join(f'{k} {v}' for k, v in self.phases.items())}) |",
-            f"| Agent | {self.agent_label()}: {self.attempts_used} attempt(s), "
-            + (
-                f"{self.ai_credits:.1f} AI credits, {self.premium_requests:g} premium requests |"
-                if self.copilot()
-                else f"${self.cost_usd:.2f} reported |"
-            ),
-            "",
-        ]
-        if self.groups:
-            lines += ["## Failure groups", "", "| Group | Kind | Tests | Status |", "|---|---|---|---|"]
-            for g in self.groups:
-                sample = ", ".join(f"`{t.split('.', 1)[1]}`" for t in g.tests[:3]) + (
-                    " ..." if len(g.tests) > 3 else ""
-                )
-                kind = g.kind + (f" ({g.known})" if g.known else "")
-                lines.append(
-                    f"| `{g.gid}` {md_cell(g.signature[:110])} | {md_cell(kind)} | {len(g.tests)}: {sample} "
-                    f"| {md_cell(g.status)} |"
-                )
-            lines.append("")
-        fixes = [g for g in self.groups if g.fix]
-        if fixes:
-            lines += ["## Fixes", ""]
-            for g in fixes:
-                where = g.fix.get("url") or f"{g.fix['dir']}/patch.diff"
-                extra = "" if g.fix.get("verified") else f" (not fully verified: {g.fix.get('why_unverified', '')})"
-                if g.status.startswith("fixed, not published"):
-                    extra += f". {g.status[:400]}"
-                lines.append(f"- `{g.gid}` {g.fix['title']}: {where}{extra}")
-                diff = self.small_patch(g)
-                if diff:  # a fence longer than any run of backticks in the patch, so the patch cannot end it
-                    fence = "`" * max(3, 1 + max((len(m) for m in re.findall(r"`+", diff)), default=0))
-                    lines += ["", f"{fence}diff", diff.rstrip("\n"), fence, ""]
-            lines.append("")
-        waiting = [g for g in self.groups if g.handed_off or "waiting for a human" in g.status]
-        if waiting:
-            lines += ["## Needs human help", ""]
-            lines += [
-                f"- `{g.gid}` {g.signature[:100]}: "
-                + (f"{self.run_dir}/handoff/{g.gid}.md" if g.handed_off else g.status)
-                for g in waiting
-            ]
-            lines.append("")
-        if self.flaky:
-            lines += ["## Flaky (failed once, passed on a rerun)", "", *[f"- `{t}`" for t in self.flaky], ""]
-        if self.notes:
-            lines += ["## Notes", "", *[f"- {n}" for n in self.notes], ""]
-        lines += [
-            "## Where things are",
-            "",
-            f"- Run directory: {self.run_dir} (orchestrator.log, build.log, manifest.json, baseline/, "
-            f"attempts/, fixes/, handoff/)",
-            "",
-        ]
-        summary_md = "\n".join(lines)
         summary = {
             "date": utc_now().isoformat(timespec="seconds"),
             "mode": self.mode,
@@ -2508,6 +2946,7 @@ class Loop:
             "carried": self.carried,
             "sim_version": self.sim_version,
             "counts": dict(counts),
+            "not_run": not_run,  # counted under NORESULT in counts: tests the time limit stopped
             "flaky": self.flaky,
             "minutes": minutes,
             "phases": self.phases,
@@ -2519,6 +2958,7 @@ class Loop:
             "notes": self.notes,
             "canary": bool(self.args.state),
             "dry_run": bool(self.args.publish_dry_run),
+            "fast_dispatch": {"tests": sorted(self.fd_tests), "note": self.fd_note},
             "groups": [
                 {
                     "gid": g.gid,
@@ -2536,11 +2976,19 @@ class Loop:
             p = self.run_dir / name
             shutil.rmtree(p) if p.is_dir() and not p.is_symlink() else p.unlink(missing_ok=True)
         write_json(self.run_dir / "summary.json", summary)  # first: CI reads the queue from it
+        try:
+            summary_md = self.summary_markdown(headline, counts, n_fail, minutes)
+        except Exception as e:  # noqa: BLE001 - the report must still say what happened
+            self.log(traceback.format_exc())
+            summary_md = f"# DFB repair loop: {local_time()} ({self.mode} mode)\n\n**{headline}**\n\n"
+            summary_md += f"The rest of this report could not be written: {type(e).__name__}.\n"
         (self.run_dir / "summary.md").write_text(summary_md)
         if not self.args.state:  # a canary or test run with its own state file leaves the nightly status alone
             status = (
-                f"{utc_now().strftime('%Y-%m-%d %H:%M')} UTC {self.mode}: {headline[:160]} "
-                f"({counts['PASS']} pass/{n_fail} fail/{counts['SKIP']} skip, {minutes} min) "
+                f"{local_time()} {self.mode}: {headline[:160]} "
+                f"({counts['PASS']} pass/{n_fail} fail/{counts['SKIP']} skip"
+                + (f"/{not_run} not run" if not_run else "")
+                + f", {minutes} min) "
                 f"- {self.run_dir}/summary.md"
             )
             (self.root / "STATUS").write_text(status + "\n")

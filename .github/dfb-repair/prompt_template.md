@@ -7,7 +7,10 @@ Tonight's run tested `origin/main` ({{base_sha}}) plus these carried commits, wh
 not on main yet: {{carried}}.
 
 Quasar DataflowBuffer (DFB) tests run on the ttsim functional simulator: Quasar, slow dispatch, 2 DRAM banks, no
-watcher (so device-side `ASSERT` is compiled out and cannot fire).
+watcher (so device-side `ASSERT` is compiled out and cannot fire). Tests that need fast dispatch, marked "(fast
+dispatch)" below, run in fast dispatch instead, and run_test.sh does that for them. ttsim has no dispatch cores, so
+fast dispatch uses interim Tensix dispatch cores (`TT_METAL_TENSIX_DISPATCH_CORES=1`); a failure caused by those
+interim dispatch cores rather than by tt-metal is a handoff, not a fix.
 
 This is attempt {{attempt}} of {{attempts_per_group}} for one group of tests that fail with the same signature:
 
@@ -37,26 +40,35 @@ Log excerpts:
 4. Rebuild if you changed host code, then run every failing test until all pass. Also run a few neighbouring tests
    from the same file. After you finish, the loop reruns the whole DFB suite and rejects any change that breaks
    another test.
-5. Write `{{attempt_dir}}/NOTES.md` in exactly this form (it becomes the pull request description):
+5. Write `{{attempt_dir}}/NOTES.md` in exactly this form. It becomes the pull request (the loop adds the test results),
+   so keep it short and plain, for a reviewer who has not seen the failure:
 
-       # <imperative title for the pull request, under 70 characters>
+       # <imperative title for the pull request, under 50 characters>
 
        ## Problem
-       <what fails and how it shows up>
+       <one sentence in plain words: what fails>
 
-       ## Root cause
-       <the actual cause, with file:line references>
+       ## Summary
+       <two or three short sentences: the cause, with a file:line reference, and what the fix changes (the pull
+       request puts your Problem sentence in front of them, so do not repeat it)>
 
-       ## Fix
-       <what you changed and why it is correct>
-
-       ## Tests run
-       <the commands you ran and their results>
+       ## Notes for reviewers
+       - <one to three short bullets: where to look, any risk, and why a test change is right if you changed a test>
 
 If you cannot find a correct fix, or the failure is a simulator limitation rather than a tt-metal bug, write
-`{{attempt_dir}}/HANDOFF.md` instead and do not write NOTES.md. Put in it: what fails, what you found, what you ruled
-out, your best hypotheses, and what a human should look at next. A clear handoff is a good outcome; a wrong or
-speculative fix is not.
+`{{attempt_dir}}/HANDOFF.md` instead and do not write NOTES.md. A clear handoff is a good outcome; a wrong or
+speculative fix is not. Use this form:
+
+       # <short title of the problem>
+
+       ## Problem
+       <one sentence in plain words: what fails>
+
+       ## Summary
+       <two or three short sentences: what you found and what a person should look at next>
+
+       ## Details
+       <what fails, what you found, what you ruled out, and your best hypotheses>
 
 ## How to build and test
 

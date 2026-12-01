@@ -76,10 +76,11 @@ To mark a failure as a known issue Add it to `known_failures` in [repair_budget.
 
 ## Results
 
-- **The run's Summary page** on GitHub: a one-line summary, test counts, each failure group and what happened to it,
-  the fixes (small ones shown in full) and what needs a person.
+- **The run's Summary page** on GitHub: a one-line summary, test counts, a table of the failure groups, and under
+  Fixes one part per group: the problem, its status and links, the change (when small) and the PR text to copy.
 - **The artifact `dfb-repair-run-<run id>`**: logs, the AI's attempts, saved fixes and handoff notes, kept for 14 days.
-- **Draft PRs** (pr mode): titled `[DFB repair bot] ...`, from branches named `dfb-repair-bot/<date>-<group id>`.
+- **Draft PRs** (pr mode): titled `[DFB repair bot][Bug fix] ...` or `[DFB repair bot][Test Only] ...`, in tt-metal's
+  PR template, from branches named `dfb-repair-bot/<date>-<group id>`.
 
 The loop's job turns red only when the run could not judge the tests (the build, the simulator or the AI service
 failed). Failing tests alone keep it green; they are listed in the summary.
@@ -95,7 +96,7 @@ failed). Failing tests alone keep it green; they are listed in the summary.
 3. **Test.** Run every DFB test, 16 at a time: about 590 device tests, one process per test, and about 290 host-only
    `CPU_` tests together in one process. That takes about 2 minutes on a 32-core machine with the loop's files on
    local disk, and about 10 minutes on a network filesystem. Each failure runs once more on its own, so one-off flakes
-   are reported as flaky instead of failing.
+   are reported as flaky instead of failing. Tests that skip in slow dispatch because they need fast dispatch then run in fast dispatch, with interim Tensix dispatch cores (ttsim v1.17.0 or later).
 4. **Group** the failures by signature: the failing check plus its message, without line numbers, so a group keeps its
    identity when code moves. Groups listed in `known_failures` (an open issue or a fix in flight) and simulator gaps
    are reported but never given to the agent.
@@ -114,8 +115,8 @@ failed). Failing tests alone keep it green; they are listed in the summary.
    included) on a later night's tree and published then, without calling the model again. With `--outbox`, the fix is
    written as a plain patch with its message, for a separate job to commit and push (CI).
 8. **Report.** Write `summary.md` (what passed, what failed, fixes, what needs a human) and `summary.json`, and update
-   the state file that stops the same failure from being retried every night. Handoff reports and PR descriptions give
-   reproduce commands for a tt-metal checkout of the tested commit.
+   the state file that stops the same failure from being retried every night. Handoff reports give reproduce commands
+   for a tt-metal checkout of the tested commit.
 
 </details>
 
