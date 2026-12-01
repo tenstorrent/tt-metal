@@ -6,8 +6,7 @@
 """
 Linear Regression with Tensor Parallelism (TP) and Data Parallelism (DP).
 
-This is a Python port of the C++ linear_regression_tp_dp example, demonstrating
-combined TP+DP training using Python bindings.
+Demonstrates combined TP+DP training using the Python bindings.
 
 The mesh is organized as:
 - DP dimension (mesh dim 0): Groups for data parallelism

@@ -41,24 +41,7 @@ tt-train is built using the `build_metal.sh` script from the tt-metal root direc
 
 # Run
 ## MNIST
-Set `training_config.num_epochs` in
-[`configs/training_configs/mnist.yaml`](configs/training_configs/mnist.yaml).
-Training and evaluation use the fixed checkpoint path `/tmp/mnist_mlp.msgpack`;
-the executable currently ignores `training_config.model_path` in the YAML.
-Run training first to create the checkpoint for evaluation.
-
-### Training
-```
-# Navigate to the root directory of the repository
-export TT_METAL_RUNTIME_ROOT="$PWD"
-./build/tt-train/sources/examples/mnist_mlp/mnist_mlp --config tt-train/configs/training_configs/mnist.yaml
-```
-### Evaluation
-```
-# Navigate to the root directory of the repository
-export TT_METAL_RUNTIME_ROOT="$PWD"
-./build/tt-train/sources/examples/mnist_mlp/mnist_mlp --config tt-train/configs/training_configs/mnist.yaml --eval 1
-```
+The MNIST example is a Python notebook: [`sources/examples/mnist_mlp/mnist_example.ipynb`](sources/examples/mnist_mlp/mnist_example.ipynb).
 
 ## NanoGPT Shakespeare
 ### Training
