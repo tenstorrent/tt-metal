@@ -5,7 +5,7 @@ import contextlib
 import math
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 from loguru import logger
@@ -2178,7 +2178,11 @@ class ttMLA:
         force_kv_only: bool = False,
         next_step: "PushStep | str | None" = SAME_CHUNK_NEXT_LAYER,
         push_new_indices: Optional[bool] = None,
+        attention: Optional[Callable] = None,
     ) -> "ttnn.Tensor | tuple[ttnn.Tensor, Optional[dict]]":
+        # attention: an attention core to run instead of the one bound at construction (self._attention), with the
+        # same keyword arguments: a model variant's own mode of this layer (GLM-5.4's loop pass 2,
+        # TtGlm54LoopMLA.pass2_attention). None: the bound core.
         # next_step: the attention step after this one, whose prefix rows this step pushes beside its attention when
         # that step is a pushed (shared) one. SAME_CHUNK_NEXT_LAYER (one chunk per forward): the next layer's step on
         # this chunk. A packed forward passes its next step (PushStep), or None for no pre-send.
@@ -2340,6 +2344,8 @@ class ttMLA:
                 selection_state=selection_state,
                 **attention_kwargs,
             )
+        elif attention is not None:
+            attn_out = attention(**attention_kwargs)
         else:
             attn_out = self._attention(**attention_kwargs)
 
@@ -2655,12 +2661,17 @@ class ttMLA:
         indices = own_indices if next_step.indices is None else next_step.indices
         plan = self._sparse_push_plan(indices, next_step.kv_actual_isl, next_step.metadata)
         self._push.prefetched[self.layer_idx + next_step.layer_offset] = (plan, parity)
-        self._push.pushes[SparseKvPushPart.PREFIX.name] += 1
         storage = kvpe_cache.storage
         output = self._push_buffer(parity)
         slot = self._sparse_push_slot_kwargs(
             storage, self._cache_batch_idx(next_step.cache_user_id, target_layer_idx), next_step.metadata
         )
+        return self._prefix_push(storage, output, plan, slot)
+
+    def _prefix_push(self, storage, output, plan, slot):
+        """A pre-send (_presend, or a model variant's own): the PREFIX push of ``plan`` from ``storage``'s slot
+        ``slot`` into ``output`` on the push sub-device, as a callable for _beside_prefetch; counted when enqueued."""
+        self._push.pushes[SparseKvPushPart.PREFIX.name] += 1
         _, push_grid = self._push_prefetch_grids
         return lambda: ttnn.experimental.sparse_kv_push(
             storage,
