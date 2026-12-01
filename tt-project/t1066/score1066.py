@@ -411,6 +411,27 @@ def sheets():
             print("seams", {k: v for k, v in rec.items() if k != "per_frame"}, flush=True)
 
 
+def looks():
+    """For the look: one image an arm of its clips' look sheets, one of its fur sheets, one of its difference maps."""
+    from PIL import Image
+
+    recs = records()
+    for stem in sorted({r["stem"] for r in recs.values() if r["stem"] in CONTROL}):
+        names = sorted(n for n, r in recs.items() if r["stem"] == stem)
+        for kind, across in (("look", 1), ("fur", 1), ("diffmap", 2)):
+            ims = [Image.open(q) for q in (DEST / "sheets" / f"{n}_{kind}.png" for n in names) if q.exists()]
+            if not ims:
+                continue
+            w, h = max(i.width for i in ims), max(i.height for i in ims)
+            down = -(-len(ims) // across)
+            sheet = Image.new("RGB", (across * w, down * h))
+            for k, im in enumerate(ims):
+                sheet.paste(im.convert("RGB"), ((k % across) * w, (k // across) * h))
+            out = DEST / "sheets" / f"arm_{stem}_{kind}.png"
+            sheet.save(out)
+            print("looks", out, sheet.size, "clips top to bottom" if across == 1 else "clips row by row", names, flush=True)
+
+
 def vbench():
     out = {}
     for p in sorted((DATA / "vb").glob("*.log")):
@@ -611,5 +632,5 @@ if __name__ == "__main__":
     (DATA / "tmp").mkdir(exist_ok=True)
     os.chdir(DATA / "tmp")
     KINDS = "whole,shimmer,sound,kept,first,win"
-    {"export": export, "grids": grids, "measure": lambda: measure((sys.argv[2] if len(sys.argv) > 2 else KINDS).split(",")),
+    {"export": export, "grids": grids, "looks": looks, "measure": lambda: measure((sys.argv[2] if len(sys.argv) > 2 else KINDS).split(",")),
      "lists": lists, "bg": bgrun, "pairs": pairs, "sheets": sheets, "judge": judge, "brief": brief}[cmd]()  # fmt: skip
