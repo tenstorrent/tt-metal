@@ -266,6 +266,7 @@ def test_preview_moe_layer(mesh_device):
     check("preview_moe_layer_fused", out_fused, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n, agreement=agreement)
     core.fused_experts = False
     # Random routing has no hot experts: force 4 per head (replicated, on each device's own rows) and check again.
+    core.hot = True  # off by default (MAGI2_HOT=0 since 174c4a0e)
     core.hot_min = 4
     core._drop_ranked()
     out_hot = tok.to_host(moe(tok.to_device(x), tok.masks))
