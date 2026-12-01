@@ -375,3 +375,77 @@ def test_glx_ccl_axis_checks(mesh_device, device_params):
     print("GCL topology axis 0 / 1:", topo)
     if device_params["fabric_config"] == ttnn.FabricConfig.FABRIC_1D:
         assert topo == ["line", "line"]
+
+
+# ------------------------------------------------------------------------------------------------ GCL: other QB2 paths
+# on the Galaxy mesh (task 5: QB2 features beyond the collectives, on the whole 8 x 4 mesh, every die checked)
+def _all_dies(t, rows, cols):
+    return [ttnn.to_torch(d).float().reshape(-1, cols)[:rows] for d in ttnn.get_device_tensors(t)]
+
+
+@pytest.mark.parametrize("mesh_device", [(R, C)], indirect=True)
+@pytest.mark.parametrize("M", [8, 32])
+@pytest.mark.parametrize("plan", ["fused", "split"])
+@pytest.mark.timeout(TIMEOUT)
+def test_glx_mesh_mlp(mesh_device, M, plan):
+    """The decode MLP (amm.mlp, fused program and split) on the mesh: replicated weights and activation."""
+    import torch.nn.functional as F
+
+    K, n = 2560, 160
+    torch.manual_seed(0)
+    Wg, Wu, Wd = torch.randn(K, n) / math.sqrt(K), torch.randn(K, n) / math.sqrt(K), torch.randn(n, K) / math.sqrt(n)
+    X = torch.randn(1, 1, M, K) * 0.5
+    wm = amm().prepare_mlp(mesh_device, Wg, Wu, Wd, dtype=ttnn.bfloat8_b, down_dtype=ttnn.bfloat8_b,
+                           math_fidelity="HiFi2")
+    x = ttnn.from_torch(X, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                        memory_config=ttnn.L1_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))
+    y = amm().mlp(x, wm, memory_config=ttnn.DRAM_MEMORY_CONFIG, plan=plan)
+    if plan == "fused":
+        assert wm.last_info["mode"] == "MLP_FUSED", wm.last_info.get("mode")
+    x32 = X[0, 0].double()
+    ref = (F.silu(x32 @ Wg.double()) * (x32 @ Wu.double())) @ Wd.double()
+    for d, got in enumerate(_all_dies(y, M, K)):
+        assert pcc(got, ref) >= 0.99, f"die {d}"
+
+
+@pytest.mark.parametrize("mesh_device", [(R, C)], indirect=True)
+@pytest.mark.parametrize("M", [1, 32, 128])
+@pytest.mark.timeout(TIMEOUT)
+def test_glx_mesh_l1_sharded(mesh_device, M):
+    """The L1-sharded activation route (GATHER or the converted plan) on the mesh: x width-sharded over 8 cores."""
+    K, N = 2560, 1536
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    w = amm().prepare_weight(mesh_device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+    crs = ttnn.num_cores_to_corerangeset(8, mesh_device.compute_with_storage_grid_size(), True)
+    mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1,
+                           ttnn.ShardSpec(crs, (-(-M // 32) * 32, K // 8), ttnn.ShardOrientation.ROW_MAJOR))
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device, memory_config=mc,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))
+    y = amm().matmul(a, w)
+    ref = a_t[0, 0].float() @ w_t
+    for d, got in enumerate(_all_dies(y, M, N)):
+        assert pcc(got, ref) >= 0.999, f"die {d}"
+
+
+@pytest.mark.parametrize("mesh_device", [(R, C)], indirect=True)
+@pytest.mark.parametrize("M", [1, 32, 512])
+@pytest.mark.timeout(TIMEOUT)
+def test_glx_mesh_dram_sharded_weight(mesh_device, M):
+    """A model's ttnn DRAM-sharded weight (WIDTH_SHARDED over the 8 banks), replicated on the mesh, read in place."""
+    K, N = 2560, 4352
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
+    wmc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM,
+                            ttnn.ShardSpec(grid, (K, N // 8), ttnn.ShardOrientation.ROW_MAJOR))
+    wt = ttnn.from_torch(w_t.reshape(1, 1, K, N), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                         memory_config=wmc, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))
+    y = amm().matmul(a, wt)
+    ref = a_t[0, 0].float() @ w_t
+    for d, got in enumerate(_all_dies(y, M, N)):
+        assert pcc(got, ref) >= 0.999, f"die {d}"
