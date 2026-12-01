@@ -502,7 +502,7 @@ fp32 tt_forge_sweep tests are Refinement 8's refusal (fp32 with a 16-bit DEST, E
 accumulation. The probe conv028[width] passes. Plans for cells that fit are unchanged: the plan lines of the golden sharded slice are
 identical before and after, and the DRAM cells' free L1 exceeds the fixed share. Device times were therefore not re-measured.
 
-### [ ] Refinement 10 — The native parity gaps found by tt-metal's own conv2d tests
+### [~] Refinement 10 — The native parity gaps found by tt-metal's own conv2d tests
 
 **Type**: generality (API parity)
 
@@ -556,3 +556,37 @@ time per case stays within 2% of the table in Refinement 8.
   ROW_MAJOR output, COL_MAJOR shards, L1 interleaved input, deallocate_activation on DRAM and L1 input) and a few of
   item 4's shapes.
 - Golden 63/63, unit suites green, device times as above.
+
+**Outcome**: 337 of the 340 swap-plugin failures pass. Items 1, 2, 3, 5 and 6 are complete. Item 4: 24 of 26
+L1PlanError calls pass, and the 2 Panoptic ASPP calls at dilation 12 / 18 go to Refinement 10a. Item 7 stays
+failing by design.
+- Item 1: the native form honors the given fp32_dest_acc_en for float32 activations instead of treating it as
+  a hint. `test_conv_fp32_accum_auto_default` asserts that an explicit False *differs* from the default, so
+  forcing fp32 DEST would fail it; the kernel runs fp32 with a 16-bit DEST at PCC 0.99995. None for
+  fp32 x fp32 = HiFi4 / approx / fp32 DEST, the native default. The EXCLUSION still binds gen_conv2d_impl.
+- Item 3: SFPU on DEST after the bias K-block, on every path (matmul helper TILE / RM, rowstream, block2d), for
+  silu, gelu, sigmoid, tanh and sqrt. The other activations the native op takes, probed and on the same
+  mechanism, are also supported: relu6, hardsigmoid, exp, log, abs, sign, recip, rsqrt and gelu_tanh.
+  HARDSWISH has no unary tile op and is refused.
+- Item 4: a narrow-block fallback (one output row, part of its width), the last tier of the Refinement 9 walk.
+- Item 7: `test_conv2d_program_cache_keys_full_inner_dim` checks the native op's program-cache entries for the
+  `full_inner_dim` hint, which this op ignores. It stays failing by design.
+No device time changes: every existing path compiles the same code when sfpu_act == 0, and fitting plans never
+reach the new tier.
+
+### [ ] Refinement 10a — Dilated wide-channel windows that exceed L1 even for one output pixel (Panoptic ASPP)
+
+**Type**: generality (L1 plan)
+
+**Goal**: `test_conv2d_panoptic_110_cores` (32×64, 2048 → 256, 3×3, dilation 12, bf8 TILE, l1_small_size 4096)
+and `test_conv2d_ch_split_dram_panoptic_110_cores` (dilation 18, BLOCK sharded) still raise L1PlanError.
+- **Blocker (measured).** The R1 window always spans the whole dilated footprint. For one output pixel it is
+  `(2d+1)²` slots × tap_stride·2 B = 625 × 4 KB = 2.5 MB at d 12 and 1369 × 4 KB = 5.6 MB at d 18, against
+  ≈ 1.4 MB of free L1. The narrow fallback already reaches that one-pixel floor.
+- **Next lever.** A dilation-compact window: a fill step of d (window row r ↔ image row ih_base + r·d_h, column
+  c ↔ iw_base + c·d_w) with window dilation 1 for blocks whose taps share no pixels. That is 9 slots × 4 KB.
+  Every fill path (RM run copies, sharded slice gather, TILE tile placement, padding modes) must map columns at
+  that stride.
+- **Alternative.** A channel-chunked window: refill per K channel chunk, with K-blocks chunk-major.
+
+**Done when**: the two tests pass with the swap plugin, and no existing plan changes.

@@ -854,3 +854,59 @@ All 3 ideas were measured, with their option menus. 2 graduated:
   - the native flat lead fallback;
   - a no-plan-fits case asserting the host error.
   The unit conftest leaves `device_params`-parametrized tests unmarked (they open their own device).
+
+## Refinement 10 — The native parity gaps found by tt-metal's own conv2d tests
+- Date: 2026-12-01
+- What was done:
+  1. **float32 with a 16-bit DEST config** (native form). The given fp32_dest_acc_en is honored and the kernel
+     runs fp32 with a 16-bit DEST (PCC 0.99995). With compute_config None, fp32 x fp32 gets the native default
+     (HiFi4, approx, fp32 DEST). The registry EXCLUSION still binds gen_conv2d_impl.
+     `_gate_cell(native=True)` gates the fp32 activation as fp32 DEST.
+  2. **deallocate_activation**: frees only an L1 input; a DRAM input stays allocated.
+  3. **Fused SFPU activations**. `kernels/gen_conv2d_activation.hpp` (CT `sfpu_act`) runs on DEST after the bias
+     K-block and before the final pack:
+     - helper TILE out: `TileOutputPackPrep`;
+     - helper RM out: the new `RmOutputPostCompute`;
+     - rowstream and block2d: before `tile_regs_commit`.
+     RM out with an SFPU activation turns packer L1 accumulation off (spill / reload), because L1 acc would
+     leave only the last K-block in DEST. Supported: silu, gelu, sigmoid, tanh, sqrt, plus relu6, hardsigmoid,
+     exp, log, abs, sign, recip, rsqrt and gelu_tanh (probed: the native op takes them). HARDSWISH is refused.
+     ReLU keeps the packer ReLU. Math-thread SFPU rather than the helper's packer Activation slot: SQRT has no
+     KernelActivation, and rowstream / block2d have no helper slot. The inits program only ADDR_MOD_7, which
+     matmul does not use.
+  4. **No L1 plan fits** (24 / 26). The binding term was the window: blocks of whole output rows (flat TILE
+     output) span `(kH−1)d_h+1` rows × the whole image width × the tap slot. That is 1.6 MB for the 1k×1k
+     images and 2–3 MB for the patchify folds. The new last fallback tier is narrow blocks: `block_h_out = 1`,
+     `block_w_out` from W_out down to 1 (`ConvGeometry.narrow`, `_narrow_widths`). One output row is a
+     contiguous flat range, which the 8b lead map stores (shared first / last tile by row range). A TILE output
+     with W_out % 32 == 0 takes the flat map under narrow blocks, since its 4-D tile map is the flat map. A
+     first version without that wrote whole shared tiles from several cores (PCC 0.01), caught by a forced-narrow
+     probe. `TT_GEN_CONV2D_FORCE_NARROW` is a debug knob.
+  5. **COL_MAJOR shard orientation**: the shard map swaps the grid's row / column roles (BLOCK) or walks the
+     cores column-major (HEIGHT / WIDTH). block2d already declines COL_MAJOR.
+  6. **L1-interleaved RM input**: one accessor read per stick into the slot (`stick_fill`). The DRAM bank-run
+     staging assumes DRAM bank interleave, so its CB is not allocated.
+  7. `test_conv2d_program_cache_keys_full_inner_dim`: failing by design (it checks the native op's
+     `full_inner_dim` cache entries).
+- Accuracy achieved:
+  - Activations vs torch on TILE / RM out and DRAM / HEIGHT / BLOCK placements: PCC ≥ 0.99, and ≥ 0.99 vs the
+    native op.
+  - fp32 with a 16-bit DEST: PCC 0.99995–0.99998, rel RMS 0.0075–0.010 (fp32 DEST: 0.0012).
+  - Narrow blocks: PCC 0.9999–1.0 (bf8 0.99994), per-pixel checked. Panoptic d6: PCC 0.99998.
+- Golden test progress: slice of 7 cells on the edited paths (rowstream conv2d-008, RM HEIGHT relu, BLOCK TILE,
+  patchify TILE, circular, WIDTH dilated) 7/7. Unit suite 437 passed / 58 skipped.
+- tt-metal tests with the swap plugin:
+  - the 340 previous failures: 337 pass;
+  - remaining: program_cache_keys (by design) and Panoptic ASPP 2048ch d12 / d18, a one-pixel window of
+    2.5 / 5.6 MB (Refinement 10a);
+  - random sample of 300 previously passing tests: 256 pass, 44 skipped by the tests, 0 failed.
+- Issues encountered:
+  - The spec's "fp32_dest_acc_en as a hint" conflicts with `test_conv_fp32_accum_auto_default`, which requires an
+    explicit False to differ from the default. The native behaviour (honor it) was implemented instead.
+  - The native op refuses HEIGHT COL_MAJOR (not tested here).
+- Tests added:
+  - `test_gen_conv2d_activation.py`: 7 cases, regime asserted (window TILE / RM, dest16, rowstream TILE and RM,
+    block2d, tiles).
+  - `test_gen_conv2d_native_parity.py`: activations × 4 paths, the other native activations, fp32 dest16,
+    COL_MAJOR BLOCK, L1 interleaved, deallocate on DRAM / HEIGHT, 3 item-4 shapes and forced narrow blocks.
+  - `select_ids_plugin.py`: run a list of test ids from a file (ids with spaces).
