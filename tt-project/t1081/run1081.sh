@@ -7,9 +7,12 @@
 #   o10:  A: 20 stream clips at 10 s (4 forwards, ddds), latents kept, each decoded by default (tile overlap 64);
 #         B (H3_VAE_TILE_OVERLAP=32): the same latents decoded again
 #   o4:   the same at 4 s
-#   lofi: A: task 1066's 8 saved control latents decoded by default, then the all-dense 8-forward 4 s clips of the
+#   lofi: A: task 1066's 8 saved control latents decoded by default, then the all-dense 4-forward 4 s clips of the
 #         24 seeds (the background reference); B (H3_VAE_DECODER_MM_FIDELITY=lofi): the 8 latents decoded again
-#   d10:  A: the all-dense 8-forward 10 s clips of the 20 seeds (the background reference); no phase B
+#   d10:  A: the all-dense 4-forward 10 s clips of the 24 seeds (the background reference); no phase B
+#   Message id 2074 (00:06 PST 12-01): no 8-forward runs (the references were planned at 8 forwards and never
+#   submitted), and every job from then on encodes each prompt (MINIMAX_H3_PROMPT_REUSE=0), as a real stream does.
+#   Jobs 834 (o10) and 843 (o4) ran before, with prompt reuse on.
 #   check: the input checks only, on the host, no device (run before every submit; exit 0 = ready).
 # Worker switches as sulphur's h3.py SOL_ENV: H3_SOL_ATTN=1 H3_SOL_TAU=1.13 H3_SOL_DENSE_STEPS=3
 # MINIMAX_H3_ADALN_PRECOMPUTE_ROWS=160. All dense is the per-request H3_SOL_DENSE_JOB=1, set by the driver.
@@ -63,6 +66,9 @@ unset CI H3_VAE_TILE_OVERLAP H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_S
 for v in $(env | sed -n 's/^\(H3_SOL_[A-Z0-9_]*\)=.*/\1/p'); do unset $v; done
 export H3_SOL_ATTN=1 H3_SOL_TAU=1.13 H3_SOL_DENSE_STEPS=3 MINIMAX_H3_ADALN_PRECOMPUTE_ROWS=160
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1
+export MINIMAX_H3_PROMPT_REUSE=0
+grep -q '^_PROMPT_REUSE_ENV = "MINIMAX_H3_PROMPT_REUSE"' $W/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py || die "the tree copy lacks MINIMAX_H3_PROMPT_REUSE"
+grep -q '"fl", 8' $D/drive_t1081.py && die "the driver still holds an 8-forward arm"
 export TT_DIT_CACHE_DIR=$R/dit_cache MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
 E=$R/dit_cache/minimax-h3
 export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/$FILE.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned

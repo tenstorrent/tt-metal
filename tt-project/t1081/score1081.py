@@ -57,6 +57,7 @@ COLS32 = ((208, 256), (416, 464), (640, 672), (864, 896), (1088, 1120))
 COLS64 = ((176, 256), (352, 432), (528, 608), (704, 784), (896, 960), (1088, 1152))
 ROWS = ((160, 256), (336, 416), (512, 592))
 SEG, K = 64, 4
+KEPT_TEXT_S = 0.1  # a text stage under this took a kept encode (prompt reuse); the encoder itself takes 0.34 s or more
 EXPORT = ("export: measures on crc-checked x264 qp 0 (lossless) copies of the frames the VAE gave, no sharpen; playable pairs are "
           "the /v1 export (x264 ultrafast crf 20, no sharpen); one export a comparison")  # fmt: skip
 T0, SLICE = time.time(), float(os.environ.get("T1081_SLICE_S", "300"))
@@ -124,11 +125,9 @@ def window(r, kind="fur"):
 
 
 def dense_of(r):
-    """The all-dense 8-forward clip of the same prompt, seed, frames and length (the 10 s lofi pairs: task 1066's)."""
-    if not long(r):
-        return EXP / f"fl8-dense-4s-{r['key']}.mp4"
-    p = EXP / f"fl8-dense-10s-{r['key']}.mp4"
-    return p if p.exists() else OLD / "exports" / f"fl8-dense-{r['key']}.mp4"
+    """The all-dense 4-forward clip of the same prompt, seed, frames and length, rendered in this task (AMENDMENT.txt,
+    amendment 2: no 8-forward clip is a reference here, task 1066's neither)."""
+    return EXP / f"fl4-dense-{'10s' if long(r) else '4s'}-{r['key']}.mp4"
 
 
 def sound_of(r):
@@ -563,7 +562,18 @@ def speed(cell):
         ren = [r for r in rows(DATA / "out" / f"{SHA}-{lab}" / "renders.jsonl") if r["name"].startswith(stem + "-")]
         src = f"this task's clips at {SHA}"
     ren = list({r["name"]: r for r in ren if not r.get("warm_up") and "error" not in r and "render_s" in r}.values())
-    return dec[a], dec[c], [s for s in map(split, ren) if s], src
+    clips = []
+    for r in ren:  # message id 2074: a stream sends a new prompt every clip; a job without prompt_reuse "0" ran with reuse on
+        s = split(r)
+        if s:
+            s["reuse_on"] = float(r.get("prompt_reuse", "on") != "0")
+            s["kept"] = float(bool(s["reuse_on"]) and s["text"] < KEPT_TEXT_S)
+            clips.append(s)
+    ran = mean([s["text"] for s in clips if not s["kept"]])  # the encoder where it ran in full, same job
+    for s in clips:
+        s["text_full"] = ran if s["kept"] and ran is not None else s["text"]
+        s["clip_full"] = s["clip"] - s["text"] + s["text_full"]
+    return dec[a], dec[c], clips, src
 
 
 def judge():
@@ -594,7 +604,13 @@ def judge():
              f"Every row: Mystic 0.25 (v1tm025), start + last frame, 1344x768, 4 forwards, attention Sol (3 dense + 1 sparse forward), warm, blx04, ltx-rt {SHA}.",
              "Each arm against the default decode of the same latents: same seeds, frames, size and export.", EXPORT + ".",
              "rule: /home/smarton/fasth3/private/streaming/cuts/RULE.txt (written 19:02 PST 11-30 before any clip existed), with the method-only "
-             f"amendment {DEST / 'AMENDMENT.txt'} (written 23:39 PST 11-30 before any clip of this task). No limit was changed.",
+             f"amendment {DEST / 'AMENDMENT.txt'} (written 23:39 PST 11-30 before any clip of this task; its amendment 2, written 01:13 PST 12-01 "
+             "before any clip was scored or any reference rendered, after message id 2074). No limit was changed.",
+             "Background reference (rule part 4): the all-dense 4-forward clip of the same prompt, seed, frames and length, not the 8-forward clip the "
+             "rule names: no 8-forward clip was rendered in this task (message id 2074). A stream clip (ddds) differs from it in its last forward only.",
+             "Whole-clip times: blx04 jobs 834 (10 s) and 843 (4 s) ran with prompt reuse on (the default then), and so did task 1066's clips; each such "
+             "time is labelled and has the time with a full text encode on every clip beside it (a stream sends a new prompt every clip). "
+             "Decode seconds are not touched by reuse.",
              "The 20 clips of a length share 4 start and last frames (3 prompts), so they vary by start noise only.",
              "The look (parts 8-9) was by AI on stills, not on playback.", ""]  # fmt: skip
     for cell, (astem, cstem, need, switch, left, right) in CELLS.items():
@@ -618,18 +634,29 @@ def judge():
         else:
             pend.append("decode seconds")
         if cm:
-            arm_clip = None if saved is None else cm["clip"] - saved
-            notes.append(f"clip as served ({src}): {span([s['clip'] for s in clips])} s over {len(clips)} clips; with the arm {fm(arm_clip)} s "
-                         "(the served clip's seconds minus the decode seconds saved)")  # fmt: skip
-            notes.append(f"reconcile (served clip, means): text {fm(cm['text'])} + frame encode {fm(cm['frame'])} + set-up {fm(cm['setup'])} + "
+            arm_clip = None if saved is None else cm["clip_full"] - saved
+            kept, on = [s for s in clips if s["kept"]], [s for s in clips if s["reuse_on"]]
+            ran = [s["text"] for s in clips if not s["kept"]]
+            how = (f"prompt reuse on: {len(kept)} of {len(clips)} clips took a kept text encode, {fm(mean([s['text'] for s in kept]))} s, the other "
+                   f"{len(ran)} ran the encoder, {span(ran)} s" if kept else
+                   "prompt reuse on, but every clip ran the encoder in full" if on else "prompt reuse off: every clip ran the encoder")  # fmt: skip
+            notes.append(f"clip as timed ({src}; {how}): {span([s['clip'] for s in clips])} s over {len(clips)} clips; with a full text encode on every "
+                         f"clip, as a stream with a new prompt a clip: {span([s['clip_full'] for s in clips])} s"
+                         + (" (each kept encode replaced by the mean of the full encodes of the same job)" if kept else "")
+                         + f"; with the arm {fm(arm_clip)} s (that time minus the decode seconds saved; the arm was not rendered again)")  # fmt: skip
+            notes.append(f"reconcile (clip as timed, means{', prompt reuse on' if on else ''}): text {fm(cm['text'])} + frame encode {fm(cm['frame'])} + "
+                         f"set-up {fm(cm['setup'])} + "
                          f"{cm['dense_n']:.0f} dense forwards x {fm(cm['dense'])} + {cm['sparse_n']:.0f} sparse x {fm(cm['sparse'])} + denoise other {fm(cm['other'])} + "
                          f"audio decode {fm(cm['audio'])} + video decode {fm(cm['vae'])} + rest {fm(cm['rest'])} = {fm(cm['clip'])} s "
-                         f"(the residue of the sections is 'rest': {fm(cm['rest'])} s)")  # fmt: skip
+                         f"(the residue of the sections is 'rest': {fm(cm['rest'])} s); with a full text encode a clip the text part is "
+                         f"{fm(cm['text_full'])} s and the clip {fm(cm['clip_full'])} s")  # fmt: skip
             if "10s" in cell:
-                notes.append(f"gap: 10 s clip {fm(cm['clip'])} s as served against the 3.7 s target; this cut {fm(saved)} s; "
+                notes.append(f"gap: 10 s clip {fm(cm['clip_full'])} s with a full text encode a clip ({fm(cm['clip'])} s as timed"
+                             f"{', prompt reuse on' if on else ''}) against the 3.7 s target; this cut {fm(saved)} s; "
                              f"gap left with it {fm(None if arm_clip is None else arm_clip - 3.7)} s" + "".join("; " + g for g in gap))  # fmt: skip
             else:
-                notes.append(f"gap: no target was set for the 4 s clip (the 3.7 s target is the 10 s clip's); this cut {fm(saved)} s of {fm(cm['clip'])} s")
+                notes.append(f"gap: no target was set for the 4 s clip (the 3.7 s target is the 10 s clip's); this cut {fm(saved)} s of "
+                             f"{fm(cm['clip_full'])} s (full text encode a clip)")  # fmt: skip
 
         def col(kind, field, who, only=None):
             return [have.get((x["name"], kind), {}).get(field) for x in ([r for r, _ in prs] if who == "arm" else [c for _, c in prs])
@@ -676,7 +703,7 @@ def judge():
         for r in nobg:
             w = whynot.get(r["name"]) or whynot.get(f"{cstem}-{r['key']}") or "not measured"
             why.setdefault(re.sub(r" \(dense.*", "", w), []).append(r["key"])
-        notes.append(f"4 background (each clip against the all-dense 8-forward clip of its prompt, seed, frames and length): {len(counted)} of {len(prs)} pairs count; "
+        notes.append(f"4 background (each clip against the all-dense 4-forward clip of its prompt, seed, frames and length; amendment 2): {len(counted)} of {len(prs)} pairs count; "
                      f"arm outside on {sum(bool(x) for x, _ in counted)}, default decode outside on {sum(bool(y) for _, y in counted)}; swims on {len(swims)}"
                      + ("; background part thin (under 5 of 20 pairs count)" if need == 20 and len(counted) < 5 else "")
                      + "".join(f"; not counted, {w}: {' '.join(ks)}" for w, ks in why.items()))  # fmt: skip
@@ -744,7 +771,8 @@ def judge():
         call = "MISS" if miss else ("PASS" if not pend and len(prs) == need else "OPEN")
         verdict[cell] = {"arm": astem, "control": cstem, "switch": switch, "n": len(prs), "need": need, "call": call, "miss": miss, "pending": pend,
                          "decode_saved_s": saved, "decode_s": mean([da[k]["decode_wall_s"] for k in both]), "control_decode_s": mean([dc[k]["decode_wall_s"] for k in both]),
-                         "clip_s": cm.get("clip"), "notes": notes}  # fmt: skip
+                         "clip_s": cm.get("clip_full"), "clip_timed_s": cm.get("clip"), "clip_reuse_on": bool(cm.get("reuse_on")),
+                         "notes": notes}  # fmt: skip
         lines += [f"cell {cell}: {switch} against the default decode, {secs}; {call} on {len(prs)} of {need} pairs"
                   + (f" (misses: {'; '.join(miss)})" if miss else "") + (f" (not yet measured: {', '.join(pend)})" if pend else ""),
                   *[f"  {x}" for x in notes],
@@ -774,7 +802,8 @@ def brief():
     v = json.loads((DEST / "verdict.json").read_text())
     for cell, x in v.items():
         print(f"- {cell} ({x['switch']}, Sol 3 dense + 1 sparse): {x['call']} on {x['n']} of {x['need']} pairs; decode {fm(x['control_decode_s'])} -> {fm(x['decode_s'])} s, "
-              f"saved {fm(x['decode_saved_s'])} s a clip of {fm(x['clip_s'])} s"
+              f"saved {fm(x['decode_saved_s'])} s a clip of {fm(x['clip_s'])} s (full text encode a clip"
+              + (f"; {fm(x.get('clip_timed_s'))} s as timed with prompt reuse on)" if x.get("clip_reuse_on") else ")")
               + (f"; misses: {'; '.join(x['miss'])}" if x["miss"] else "") + (f"; not yet measured: {', '.join(x['pending'])}" if x["pending"] else "")
               + "; " + "; ".join(n.strip() for n in x["notes"] if n[:1] in "1234567" and "not counted" not in n[:0]) + ".")  # fmt: skip
 

@@ -26,6 +26,30 @@ Rule: /home/smarton/fasth3/private/streaming/cuts/RULE.txt + /home/smarton/fasth
 - The chain's rc file (run 3913's folder) appears only after the hook ends. By hand, if the hook did not run:
   `ttp detach score1081 --idle-ok "scoring on blx04's places" -- bash tt-project/t1081/hook1081.sh all-done <sha>`.
 
+## State, 01:22 PST 12-01 (message id 2074 taken in)
+- Jobs 834 (o10, 431 s) and 843 (o4, 286 s) ended clean: 40 decodes each, lossless copies made. About 12 box-minutes.
+  Both ran with prompt reuse on (the default): 13 of 20 clips at 10 s and 14 of 20 at 4 s took a kept text encode.
+- Message id 2074 (00:06 PST 12-01): no 8-forward runs; real streams send a new prompt every clip. No 8-forward
+  clip ran in this task. Amendment 2 (01:13 PST, in AMENDMENT.txt, before any clip was opened or scored): the
+  background reference is the all-dense 4-forward clip (dddd, H3_SOL_DENSE_JOB=1) of the same prompt, seed, frames
+  and length, stems fl4-dense-4s-<key> (rendered in the lofi job) and fl4-dense-10s-<key> (job d10), for all four
+  cells. run1081.sh sets MINIMAX_H3_PROMPT_REUSE=0 for the two jobs left and refuses a driver with an 8-forward arm.
+- score1081.py: whole-clip times of jobs 834/843 are labelled 'prompt reuse on' and stand beside the time with a
+  full text encode a clip (the kept encode replaced by the mean of the full encodes of the same job); verdict.json
+  has clip_s (full encode), clip_timed_s, clip_reuse_on. Dry run (speed only): 10 s decode 1.30 -> 1.12 s, clip
+  9.16 s as timed, 9.45 s with a full encode; 4 s decode 0.65 -> 0.54 s, clip 4.03 s as timed, 4.34 s.
+- The old chain ended at the lofi input check (switched off by a skip file at 01:11 PST, removed at 01:18 PST).
+  Relaunched 01:19 PST from run 3931, same command; done labels are skipped. Its log and rc file:
+  tt-project/state/runs/3931/chain1081.log and chain1081.rc. Wait probe: tt-project/t1081/probe1081.sh (reads
+  only the results lines after the last 'relaunch' line). At 01:21 PST the lofi submit was refused and retried
+  every 60 s only because two FastH3 jobs (851 of task 1079, 852 of task 1082) already waited behind job 847.
+- Data: `du` shows data/t1081 at 20 G, but jit/ (13 G) is a reflink copy of task 1030's kernel cache and shares
+  its blocks; our own data is about 7 G. lofi adds about 2 G, d10 about 2.3 G plus about 9 G of raw frames that
+  export1081 frees after the crc-checked copies.
+- For table-end.txt at the last wake: task 1066's clip fl4-ctl-4s-ca-s6 took 10.47 s because the alley 4 s rung
+  compiled inside that counted clip (its job 788), so the lofi-4s whole-clip mean (5.79 s) is not a steady time;
+  the background reference has 4 dense forwards, not the rule's 8 (a ddds clip differs in its last forward only).
+
 ## Next
 1. When the chain ends: tt-project/t1081/chain1081.results (one line a job), chain1081.ran (job ids; box-minutes
    from `tt-device-mcp status` runtimes), chain1081.hook.log, data/t1081/judge.out, vae-cuts/TABLE.txt.

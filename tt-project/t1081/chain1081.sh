@@ -13,12 +13,17 @@
 # failed), `hook1081.sh timed-done` starts beside the rest (the scoring, if the hook is there by then); at the end
 # the chain waits for it and runs `hook1081.sh all-done`.
 # Results: <name>.results (one line a job, PST); <name>.done holds the exit code when the chain ends.
+# Message id 2074 (00:06 PST 12-01): no 8-forward job. The reference clips of lofi (4 s) and d10 (10 s) are 4 forwards
+# all dense, and every job from then on runs with prompt reuse off (run1081.sh). The first chain ended at lofi's
+# input check (the label was switched off before any submit); a relaunch writes a `relaunch` line in <name>.results
+# and skips the labels that are done.
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1081; P=/home/smarton/fasth3/tt-metal/tt-project
 SHA=${1:?commit}; LABELS=${2:-o10 o4 lofi d10}; N=${3:-chain1081}; MAXJOBS=${4:-6}
 export FH_URGENT_TASK=t1081
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; rm -f "$M"
+[ ! -s $D/$N.results ] || echo "relaunch $(TZ=America/Los_Angeles date '+%H:%M PST'): labels $LABELS (done ones are skipped)" >> $D/$N.results
 CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=1000; CHAIN_SUBMIT_WAIT=60; CHAIN_PLAN=4
 FAIL=0
 trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; echo $rc > "$M"' EXIT
@@ -81,7 +86,12 @@ for PASS in 1 2; do
     c=$(clips $O)
     say "$LABEL.$t job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT rc=$rc clips=$c box=blx04"
     T=$(timeout 120 python3 -I $D/note1081.py $O 2>> $D/$N.log) || T="(no speed lines: note1081.py failed, see $D/$N.log)"
-    ttp note "t1081 VAE cuts, blx04 job $CHAIN_JOB_ID (label $LABEL, ltx-rt ${SHA:0:12}, Mystic 0.25, 1344x768, 3 dense + 1 Sol sparse forwards) ended $(now), exit $CHAIN_JOB_EXIT, $c clips in $O. Speed only, the verdict follows the quality measures. $T" >> $D/$N.log 2>&1 || true
+    case $LABEL in
+      lofi) A="decodes of task 1066's saved stream latents (3 dense + 1 Sol sparse forwards), then the 4 s background references at 4 forwards all dense, prompt reuse off" ;;
+      d10) A="the 10 s background references at 4 forwards all dense, prompt reuse off; no clip of it is timed for the table" ;;
+      *) A="3 dense + 1 Sol sparse forwards, prompt reuse on" ;;
+    esac
+    ttp note "t1081 VAE cuts, blx04 job $CHAIN_JOB_ID (label $LABEL, ltx-rt ${SHA:0:12}, Mystic 0.25, 1344x768, $A) ended $(now), exit $CHAIN_JOB_EXIT, $c clips in $O. Speed only, the verdict follows the quality measures. $T" >> $D/$N.log 2>&1 || true
     ttp obligation progress o350 "t1081: blx04 job $CHAIN_JOB_ID (label $LABEL) ended $(now), exit $CHAIN_JOB_EXIT, $c clips in $O; one line a job in $D/$N.results" >> $D/$N.log 2>&1 || true
     k=failure; { [ "$CHAIN_JOB_EXIT" = 0 ] || [ "$CHAIN_JOB_EXIT" = 7 ]; } && k=result
     ttp progress report $k --key t1081-$LABEL "blx04 job $CHAIN_JOB_ID ($LABEL, VAE cuts at ${SHA:0:12}): exit=$CHAIN_JOB_EXIT status=$CHAIN_JOB_STATUS clips=$c" || true

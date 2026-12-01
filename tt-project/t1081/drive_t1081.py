@@ -10,9 +10,11 @@ written (raw yuv420p, and the pipeline's own export with the clip's sound) and l
         B: the same latents decoded with tile overlap 32 (fl4-o32-10s)
   o4    the same at 4 s (fl4-o64-4s, fl4-o32-4s)
   lofi  A: task 1066's 8 saved control latents (fl4-ctl, 4 at 10 s and 4 at 4 s) decoded by default (fl4-def-*), then
-           the all-dense 8-forward 4 s clips of all 24 seeds (fl8-dense-4s: the background reference, not timed)
+           the all-dense 4-forward 4 s clips of all 24 seeds (fl4-dense-4s: the background reference, not timed)
         B: the same 8 latents decoded with the decoder's matmuls at LoFi (fl4-lofi-*)
-  d10   A: the all-dense 8-forward 10 s clips of the 20 seeds (fl8-dense-10s: the background reference, not timed)
+  d10   A: the all-dense 4-forward 10 s clips of all 24 seeds (fl4-dense-10s: the background reference, not timed)
+The references were planned at 8 forwards; message id 2074 (00:06 PST 12-01) closed 8-forward runs before either
+reference job was submitted, so they are 4 forwards all dense (H3_SOL_DENSE_JOB=1): AMENDMENT.txt, amendment 2.
 A clip is kept by its mp4 (a decode) or its meta file (latents): a rerun resumes. results.jsonl: one record a kept
 video; renders.jsonl: one a rendered clip (stage times); setup.jsonl: one a model load.
 """
@@ -86,7 +88,7 @@ def sol(dense, main):
 
 
 STREAM10, STREAM4 = arm("fl", 4, 243, "sol", sol(3, 4)), arm("fl", 4, 107, "sol", sol(3, 4))
-DENSE10, DENSE4 = arm("fl", 8, 243, "dense", sol(8, 8)), arm("fl", 8, 107, "dense", sol(8, 8))
+DENSE10, DENSE4 = arm("fl", 4, 243, "dense", sol(4, 4)), arm("fl", 4, 107, "dense", sol(4, 4))
 # LATENTS: stream clips rendered in phase A, latents and sound kept; REFS: clips rendered in phase A and kept as
 # video; DECODES[phase]: (the stem of the decoded clips, the stem of the latents, where they are, the arm, seeds)
 if LABEL == "o10":
@@ -98,14 +100,14 @@ elif LABEL == "o4":
     DECODES = {"A": [("fl4-o64-4s", "fl4-4s", "own", STREAM4, SEEDS)], "B": [("fl4-o32-4s", "fl4-4s", "own", STREAM4, SEEDS)]}  # fmt: skip
     SWITCH = {"H3_VAE_TILE_OVERLAP": "32"}
 elif LABEL == "lofi":
-    LATENTS, REFS = [], [("fl8-dense-4s", DENSE4, SEEDS + OLD)]
+    LATENTS, REFS = [], [("fl4-dense-4s", DENSE4, SEEDS + OLD)]
     DECODES = {
         "A": [("fl4-def-10s", "fl4-ctl-10s", "t1066", STREAM10, OLD), ("fl4-def-4s", "fl4-ctl-4s", "t1066", STREAM4, OLD)],
         "B": [("fl4-lofi-10s", "fl4-ctl-10s", "t1066", STREAM10, OLD), ("fl4-lofi-4s", "fl4-ctl-4s", "t1066", STREAM4, OLD)],
     }  # fmt: skip
     SWITCH = {"H3_VAE_DECODER_MM_FIDELITY": "lofi"}
 elif LABEL == "d10":
-    LATENTS, REFS, DECODES, SWITCH = [], [("fl8-dense-10s", DENSE10, SEEDS)], {"A": [], "B": []}, {}
+    LATENTS, REFS, DECODES, SWITCH = [], [("fl4-dense-10s", DENSE10, SEEDS + OLD)], {"A": [], "B": []}, {}
 else:
     raise SystemExit(f"label {LABEL}: o10 | o4 | lofi | d10")
 assert PHASE in ("A", "B"), PHASE
@@ -362,6 +364,7 @@ def test_t1081(mesh_device):
             "frame_files": {k: f.name for k, f in files.items()},
             "per_request_env": per_request,
             "worker_env": {k: os.environ.get(k) for k in SERVED},
+            "prompt_reuse": os.environ.get("MINIMAX_H3_PROMPT_REUSE", "on (unset, the default)"),
             "sol_schedule": str(getattr(pipeline, "_sol_schedule", None)),
             **req,
             "flags_ok": flags[-forwards:] == a["flags"],
