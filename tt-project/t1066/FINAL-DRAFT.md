@@ -1,6 +1,6 @@
 # t1066 final message draft (timing part final; quality part to fill from cuts/TABLE.txt and look.json)
 
-Written 20:15 PST 11-30 so the last wake only fills the quality lines. Numbers: table1066.py over jobs 785, 788, 792, 795.
+Written 20:10 PST 11-30 so the last wake only fills the quality lines. Numbers: table1066.py over jobs 785, 788, 792, 795.
 
 ## Answer first
 - 8 forwards with Sol cannot keep up with a 10 s start + last-frame clip on one box: 14.86 s of device time a clip on blx04

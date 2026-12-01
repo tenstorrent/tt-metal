@@ -1,6 +1,6 @@
 # t1066 notes
 
-## State at 20:15 PST 11-30 (read this first)
+## State at 20:10 PST 11-30 (read this first)
 - All 4 device jobs done and posted (785, 788, 792, 795). No device job is left to run.
 - Scoring pass `after1066` (detached, run 3876) runs: measure started 20:02 PST (about 70 min), then bg, pairs, sheets, then it
   WAITS for the VBench list, judges and posts a `result:` note with the brief.
