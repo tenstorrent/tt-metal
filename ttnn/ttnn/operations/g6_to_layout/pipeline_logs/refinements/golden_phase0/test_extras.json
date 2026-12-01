@@ -1,0 +1,76 @@
+{
+  "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c308-1x2048x2048x3-alignment=w_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4_0]": {
+    "math_fidelity": null,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[cQ3-1x1x32x256-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT8_B-rank=4]": {
+    "input_gen": "bf8_group_scales",
+    "seed": 460,
+    "scale_seed": 461,
+    "gate": "block_step"
+  },
+  "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c308-1x2048x2048x3-alignment=w_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4_1]": {
+    "input_gen": "bf16_specials",
+    "seed": 1234,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c304-1x1024x2048x128-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4_0]": {
+    "input_gen": "bf16_specials",
+    "seed": 1234,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c1989-16x1x1536-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]": {
+    "input_gen": "bf16_specials",
+    "seed": 1234,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c29-1x32x64x256-alignment=tile_aligned-dtype=BFLOAT8_B-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]": {
+    "input_gen": "bf16_specials",
+    "seed": 1234,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c308-1x2048x2048x3-alignment=w_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4_2]": {
+    "poison_padding": 1000.0,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c308-1x2048x2048x3-alignment=w_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4_3]": {
+    "poison_padding": "nan",
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c294-1x131072-alignment=h_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=2_0]": {
+    "poison_padding": 1000.0,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c294-1x131072-alignment=h_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=2_1]": {
+    "poison_padding": "nan",
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c38-1x128x256x256-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]": {
+    "l1_free_bytes": 1347776,
+    "guard": true,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c49-1x128x256x128-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]": {
+    "l1_free_bytes": 1347776,
+    "guard": true,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c37-1x64x128x256-alignment=tile_aligned-dtype=BFLOAT8_B-layout=TILE-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-rank=4]": {
+    "l1_free_bytes": 1347776,
+    "guard": true,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c48-1x64x128x128-alignment=tile_aligned-dtype=BFLOAT8_B-layout=TILE-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-rank=4]": {
+    "l1_free_bytes": 1347776,
+    "guard": true,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c304-1x1024x2048x128-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4_1]": {
+    "math_fidelity": null,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c286-1x1024x1024x3-alignment=w_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]": {
+    "math_fidelity": null,
+    "gate": "exact"
+  }
+}

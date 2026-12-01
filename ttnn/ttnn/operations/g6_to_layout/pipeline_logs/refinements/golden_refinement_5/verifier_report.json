@@ -1,0 +1,1102 @@
+{
+  "summary": {
+    "total": 91,
+    "supported_pass": 89,
+    "supported_fail": 0,
+    "supported_marked_xfail": 0,
+    "supported_skipped": 0,
+    "supported_other": 0,
+    "xfail_expected": 0,
+    "xpass_drift": 0,
+    "xfail_wrong_mode": 0,
+    "xfail_other": 0,
+    "invalid_skipped": 0,
+    "invalid_unexpected": 0,
+    "infeasible_skipped": 0,
+    "no_axes_found": 2
+  },
+  "by_category": {
+    "supported_pass": [
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c1978-16x4096x2560-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c1981-8x4096x2560-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c1984-1x3872x2560-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c1987-16x1024x2560-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c1989-16x1x1536-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "h_non_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c1990-1x64x1536-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c1991-16x1x512-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "h_non_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c1992-1x64x512-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c1993-16x1x2560-alignment=h_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "h_non_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c1995-16x128x2560-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c1998-2x128x2560-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c2003-1x32x2560-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c2006-1x64x2560-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c2009-1x256x2560-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c2012-1x96x2560-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c2017-1x160x2560-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c2020-8x1024x2560-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c2022-8x1x1536-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "h_non_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c2023-1x32x1536-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c2024-8x1x512-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "h_non_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c2025-1x32x512-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c2026-8x1x2560-alignment=h_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "h_non_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c2028-8x128x2560-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c2031-1x4096x2560-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c2036-1x1024x2560-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c2038-1x32x2560-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c2040-1x128x2560-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c269-1x512-alignment=h_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=2]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "h_non_aligned",
+          "rank": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c270-1x1x1x512-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "h_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c271-1x2048x128-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c272-1x64x128x32-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c273-1x64x128x32-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c274-1x64x128x256-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c276-1x128x128x256-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c277-1x64x128x256-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c279-1x128x256x256-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c280-1x256x512x256-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c281-1x256x512x128-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c282-1x512x1024x128-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c283-1x512x1024x64-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c286-1x1024x1024x3-alignment=w_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "w_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c287-1x256x128-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c288-1x256-alignment=h_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=2]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "h_non_aligned",
+          "rank": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c289-1x1x1x256-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "h_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c290-1x196-alignment=w_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=2]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "w_non_aligned",
+          "rank": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c291-1x1x1x196-alignment=w_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "w_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c292-32x5120-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=2]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c293-1x1x131072-alignment=h_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "h_non_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c294-1x131072-alignment=h_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=2]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "h_non_aligned",
+          "rank": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c295-1x8192x128-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c296-1x128x256x32-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c297-1x128x256x32-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c300-1x256x256x256-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c301-1x128x256x256-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c303-1x512x1024x256-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c304-1x1024x2048x128-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c305-1x1024x2048x64-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c308-1x2048x2048x3-alignment=w_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "w_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c309-1x185-alignment=w_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=2]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "w_non_aligned",
+          "rank": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c310-1x1x1x185-alignment=w_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "w_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c311-1x207-alignment=w_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=2]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "w_non_aligned",
+          "rank": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c312-1x1x1x207-alignment=w_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "w_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c16-1x1x1x256-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT8_B-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT8_B",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "h_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c20-1x1x1x256-alignment=h_non_aligned-dtype=BFLOAT8_B-layout=TILE-memory_layout=BLOCK_SHARDED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "BLOCK_SHARDED",
+          "alignment": "h_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c21-1x32x64x256-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c29-1x32x64x256-alignment=tile_aligned-dtype=BFLOAT8_B-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c30-1x64x128x256-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c37-1x64x128x256-alignment=tile_aligned-dtype=BFLOAT8_B-layout=TILE-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "HEIGHT_SHARDED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c38-1x128x256x256-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c43-1x128x256x32-alignment=tile_aligned-dtype=BFLOAT8_B-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c45-1x32x128x256-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c48-1x64x128x128-alignment=tile_aligned-dtype=BFLOAT8_B-layout=TILE-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "HEIGHT_SHARDED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op[c49-1x128x256x128-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c308-1x2048x2048x3-alignment=w_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4_0]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "w_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[cQ3-1x1x32x256-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT8_B-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT8_B",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c308-1x2048x2048x3-alignment=w_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4_1]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "w_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c304-1x1024x2048x128-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4_0]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c1989-16x1x1536-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "h_non_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c29-1x32x64x256-alignment=tile_aligned-dtype=BFLOAT8_B-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c308-1x2048x2048x3-alignment=w_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4_2]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "w_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c308-1x2048x2048x3-alignment=w_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4_3]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "w_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c294-1x131072-alignment=h_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=2_0]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "h_non_aligned",
+          "rank": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c294-1x131072-alignment=h_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=2_1]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "h_non_aligned",
+          "rank": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c38-1x128x256x256-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c49-1x128x256x128-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c37-1x64x128x256-alignment=tile_aligned-dtype=BFLOAT8_B-layout=TILE-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "HEIGHT_SHARDED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c48-1x64x128x128-alignment=tile_aligned-dtype=BFLOAT8_B-layout=TILE-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "HEIGHT_SHARDED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c304-1x1024x2048x128-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4_1]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_golden.py::test_op_loose[c286-1x1024x1024x3-alignment=w_non_aligned-dtype=BFLOAT16-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "memory_layout": "INTERLEAVED",
+          "alignment": "w_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      }
+    ],
+    "no_axes_found": [
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_regression.py::test_repeat_bit_identity",
+        "test_name": "test_repeat_bit_identity",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_to_layout/test_regression.py::test_row_wider_than_a_core",
+        "test_name": "test_row_wider_than_a_core",
+        "status": "passed"
+      }
+    ]
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "dtype": [
+    "BFLOAT16",
+    "BFLOAT8_B"
+  ],
+  "layout": [
+    "TILE",
+    "ROW_MAJOR"
+  ],
+  "output_dtype": [
+    "BFLOAT16",
+    "BFLOAT8_B"
+  ],
+  "memory_layout": [
+    "INTERLEAVED",
+    "HEIGHT_SHARDED",
+    "BLOCK_SHARDED"
+  ],
+  "alignment": [
+    "tile_aligned",
+    "w_non_aligned",
+    "h_non_aligned"
+  ],
+  "rank": [
+    2,
+    3,
+    4
+  ]
+}
