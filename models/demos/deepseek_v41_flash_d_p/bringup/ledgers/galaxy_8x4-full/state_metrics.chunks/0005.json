@@ -137,6 +137,24 @@
   "program_builds_after_warmup_single8192": 0,
   "program_builds_after_warmup_single8192_tagentic_cc": 0
  },
+ "GS.1": {
+  "cross_branch_compared_8192": 91,
+  "cross_branch_mismatch_8192": 0,
+  "cross_branch_repeat_mismatch_8192": 0,
+  "no_rebuild_pass_single8192": 1,
+  "no_rebuild_pass_single8192_tagentic_cc": 1,
+  "program_builds_after_warmup_serving": 0,
+  "program_builds_after_warmup_serving_tagentic_cc": 0,
+  "program_builds_after_warmup_single8192": 0,
+  "program_builds_after_warmup_single8192_tagentic_cc": 0,
+  "steady_tok_s_p1024000_tagentic_cc": 72559.8,
+  "steady_tok_s_p131072_tagentic_cc": 91123.5,
+  "steady_tok_s_p139264_tagentic_cc": 90619.5,
+  "steady_tok_s_p262144_tagentic_cc": 84279.8,
+  "steady_tok_s_p51200_tagentic_cc": 88754.1,
+  "steady_tok_s_p524288_tagentic_cc": 84106.8,
+  "steady_tok_s_p786432_tagentic_cc": 75363.4
+ },
  "HG.1": {
   "jitter_runs_lanes4x1792s_p786432_tagentic_cc": 40,
   "jitter_runs_lanes4x2k_p1024000_tagentic_cc": 40,

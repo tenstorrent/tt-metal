@@ -32,13 +32,19 @@ launched by the host.
 - Placement: any core list (the plan's consts): deepseek_v41_flash_d_p uses the grid's last column (`col11`) in the
   model; `row0` (the first row, under the Ethernet row) is benched (tests/perf/test_gather_engine_ab.py).
 - Quantum: per piece (`W_Q` pages; the model sizes it from GATHER_ENGINE_QUANTUM_US).
+- Multicast (GS.1): per piece, `Engine.piece(..., mcast=True)` (flag F_MCAST): a whole-mesh piece whose every chip
+  receives the same entry is sent by each port as its direction's branch of a 2D multicast (N / S half rings with
+  E / W teeth, E / W half rows) instead of a unicast a destination. Needs a 2D torus (`Engine.mcast_ok`). Default off.
 
 ## Measured
 - 8x4 Galaxy (blackhole), a 1M slot's history (4 segments x 8 chips, 8192 rows of 320 B an owner, 81 MB a chip
   received), drain alone: column 11 2.75 ms (29.5 GB/s a chip), row 0 2.71 ms (29.9 GB/s); the owned send it
   replaces 3.20 / 3.17 ms. Outputs bit-identical to the owned send on every chip
   (models/demos/deepseek_v41_flash_d_p/tests/packed/test_gather_engine_op.py).
-- In the model: results/GE.1_report.md of deepseek_v41_flash_d_p (galaxy_8x4-full ledger).
+- 8x4 Galaxy, a 1M single request's records (16000 rows of 320 B an owner, the whole mesh, 155 MB a chip received),
+  drain alone: unicast 5.05 ms (31 MB/ms a chip), F_MCAST 2.62 ms (60 MB/ms), the serial high_bw_all_gather it
+  replaces 1.13 ms (140 MB/ms); outputs bit-identical on every chip (tests/test_single_gather_op.py).
+- In the model: results/GE.1_report.md and results/GS.1_report.md of deepseek_v41_flash_d_p (galaxy_8x4-full ledger).
 
 ## Limits
 - Every buffer a table names DRAM interleaved (one accessor config, page sizes at run time); pages multiples of 64 B,
@@ -46,6 +52,8 @@ launched by the host.
 - <= 64 chips, <= 6 entries a piece, <= 255 pieces a table (the cursor's 8-bit piece index; the model allocates 16), <= 65535 quanta a piece, <= 8 deadline
   slots, <= 32 ready bits.
 - 2D fabric only (`#error` otherwise, agent rule 4).
+- F_MCAST: the whole mesh (axis 0), one entry for every chip, a 2D torus on both axes; still X-link bound (24 of 31
+  link crossings a byte on the E / W links of an 8x4): about half the ring all-gather's rate alone.
 - No cross-chip handshake a launch: a destination buffer's previous readers must be done before any chip starts the
   next table (the model: every reader of a history / key buffer runs before its layer's MoE all-to-all).
 - Every wait is bounded (SPIN polls): a hang guard, not a result.
@@ -67,8 +75,11 @@ ttnn.bringup.gather_engine([table], splan, [(gen << 2) | 2])  # signal: ST_STOP 
 # a deadline: every piece before upto sent, then the slots' arrivals (bit mask) awaited
 ttnn.bringup.gather_engine([table], plan, [1, gen, 0, upto, slot_mask, tag, n_pieces, 0xFFFFFFFF])  # MODE_DRAIN
 ```
-Tests: `tests/unit/test_gather_engine.py`; the model's op test
-`models/demos/deepseek_v41_flash_d_p/tests/packed/test_gather_engine_op.py` (bit-identity with the owned send).
+Tests: `tests/unit/test_gather_engine.py`; the model's op tests
+`models/demos/deepseek_v41_flash_d_p/tests/packed/test_gather_engine_op.py` (batching branch: bit-identity with the
+owned send) and `models/demos/deepseek_v41_flash_d_p/tests/test_single_gather_op.py` (single-request pieces, unicast
+and F_MCAST; model_bringup's unit test runs this one).
 
 ## Used by
-deepseek_v41_flash_d_p (tt/gather_engine.py, tt/gather_hide.Hide under PACKED_GATHER_ENGINE=on).
+deepseek_v41_flash_d_p (tt/gather_engine.py, tt/gather_hide.Hide under PACKED_GATHER_ENGINE=on (batching branch only);
+tt/single_gather.py under SINGLE_GATHER_ENGINE=on, F_MCAST under SINGLE_GATHER_MCAST=on (both branches)).

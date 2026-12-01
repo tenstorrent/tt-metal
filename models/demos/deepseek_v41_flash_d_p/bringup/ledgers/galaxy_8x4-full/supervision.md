@@ -1450,3 +1450,4 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   -> committed keys after its commit and the reuse check honours it; recorded GE.1's alias (d2bde13e -> a4efb1ff) with
   the same function. `gate GE.1 --status`: all six units kept. (Side note: my kill pattern matched my own shell once;
   no harm.)
+- 22:0x OWNER: 8 users a chunk (smaller requests without padding); measure with the best gather-hiding mix at 4 (or their mix), try it at 8. Queued PK8.1 after GZ.1, before CL.1 (pending/PK8.1.yaml, applied at the next task boundary): cap 6 -> 8, DRAM per chip at 8 concurrent histories per rung (how far 8 goes), no-rebuild / leakage tests at 8, ladder 8x1k vs 4x2k with the best mix, candidates compared at 8 if they behave differently.

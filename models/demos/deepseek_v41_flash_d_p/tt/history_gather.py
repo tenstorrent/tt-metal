@@ -246,6 +246,9 @@ def gather(ckv_cache, local_rows: int, start: int) -> tuple[ttnn.Tensor, int]:
     if owned_active(ckv_cache):  # PB.HG: this segment's rows on its own chips only
         _owned_complete(ckv_cache, buf, local_rows, start)
         return buf.tensor, R
+    from . import single_gather
+
+    single_gather.before_read(ckv_cache)  # GS.1: the gather engine's deadline of this source (its rows [0, h) in)
     ready, buf.ready = buf.ready, None
     if ready is not None and ready == (id(ckv_cache), start, ckv_cache.version, local_rows):
         buf.pre = None  # PB.3H: completed ahead (tail_finish: the same rows as the tail path below)

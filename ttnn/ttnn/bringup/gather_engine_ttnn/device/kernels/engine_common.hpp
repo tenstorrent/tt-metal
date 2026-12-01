@@ -48,6 +48,11 @@ constexpr uint32_t W_HI = W_LO + NS;
 constexpr uint32_t W_MAP = W_HI + NS;
 static_assert(W_MAP + NW <= TW, "a piece's words fit a table page");
 constexpr uint32_t F_OOB = 1;
+// F_MCAST (deepseek_v41_flash_d_p GS.1): a whole-mesh piece (axis 0) whose every chip receives the same entry: each
+// port sends its runs ONCE as its direction's branch of a 2D multicast anchored at this chip (N / S: the Y half-ring
+// with E / W teeth, E / W: this row's X half-ring; a 2D torus), instead of one unicast a destination (each byte then
+// crosses each tree link once: the ring all-gather's link load, ~1 / 3 of the unicasts' on an 8x4 torus)
+constexpr uint32_t F_MCAST = 2;
 
 // common args (per call): mode, gen, ready mask, upto, drained slots (a mask), tag, pieces, oob piece
 constexpr uint32_t MODE_REGION = 0, MODE_DRAIN = 1;

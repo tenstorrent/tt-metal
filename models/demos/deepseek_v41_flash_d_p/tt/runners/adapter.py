@@ -394,6 +394,21 @@ class DS41PrefillRuntime:
             with force_block_select(False):
                 self._run(ids, kv_cache, 0, start, end, acks=False, write_start=ws)
             ttnn.deallocate(ids)
+        from .. import single_gather
+
+        if single_gather.on():
+            # GS.1 (SINGLE_GATHER_ENGINE): which attention phases run as gather-engine regions (compute on the 11 x 10
+            # sub-device) is a host decision on runtime data (the history, est), and SINGLE_GATHER_ENGINE_MIN_HIST picks
+            # the engine or the serial prefetch: every kind with a history once with every phase a region and once
+            # with the engine off, so both programs of every phase are built here
+            for start, end, ws in chunks:
+                if start < c:
+                    continue
+                for mode in ("all", False):
+                    ids = self.make_chunk_input([0] * (end - start), start)
+                    with single_gather.force(mode):
+                        self._run(ids, kv_cache, 0, start, end, acks=False, write_start=ws)
+                    ttnn.deallocate(ids)
         from ..packed_device import glued_on, packed_on, warm_glued_chunks
 
         if pos_dynamic() and packed_on() and glued_on() and self.gap_feed is None:

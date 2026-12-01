@@ -1523,3 +1523,82 @@
 - Final check `orchestrator measure --task GE.1` (a second load, switch on): wall gain 786k +1.02, 1M +0.78, 4x1792s
   786k +0.31 ms; exposed gain +1.68 / +3.32 / +2.28; ge_compute_worse 0, ge_wall_worse 0, ge_output_mismatch 0; walls
   and no_rebuild rc 0.
+
+## GS.1 (perf, attempt 1, 2026-12-01): GE.1's gather engine on single requests (SINGLE_GATHER_ENGINE)
+- Expected saving per chunk (written before any code): today the single path's three KV-source history gathers
+  (sources 2 / 8 / 14, 4-bit records, one high_bw_all_gather each) run serially at layer 1's engram wait: 0.95 ms
+  (139k) / 4.89 ms (1M) at 8192, 0.90 / 4.50 at 5120 (C12.1). With the engine (column 11) walking a 3-piece table
+  beside the attention phases (wq_b .. wo_b, ~1.2-1.4 ms a layer at 8192, ~0.8-0.9 at 5120) of layers 0-13 and a
+  drain at each source's first reader (L2 / L8 / L14): source 2 has L0 + L1 (~2.6 ms at 8192) against ~2.7 ms of
+  engine sends at 1M (the engine ~29 GB/s a chip, ~1.6x slower than the serial gather), sources 8 / 14 have 6 phases
+  each. Device critical path: -3.5 to -4.5 ms at 1M (8192), -3 to -4 (5120), ~-0.5 to -0.9 at 139k. Host: + ~0.25 ms
+  a launched region (sub-device load / clear, launch, STOP signal) + ~0.1 ms a drain + one table write: ~+1.5-2.5 ms at
+  1M (est-skip: ~6-8 regions), ~+0.8 ms at 139k (3 regions). The 1M chunk is device-bound (wall gain ~-2 to -4 ms);
+  the 139k 8192 chunk has ~10 ms of exposed host time, so the host cost shows there: expect ~0 or a loss at 139k, hence
+  a per-chunk threshold by the chunk's history (runtime data, as GE.1's GATHER_ENGINE_MIN_HIST) decided by measurement.
+- Needs the full 21-layer load (DECODER_SKIP=decode) because the engine's table spans sources 2 / 8 / 14 whose readers
+  are layers 2 / 8 / 14, the regions are layers 0-13's attention phases, and bit-identity is checked on every layer's
+  output at real 139k-1M histories; the resident runner's one load serves the smoke (one position, 1-2 rounds) and every
+  A/B side (call-time switch). The 5120 chunk needs a second load (the window tables are built for the load's chunk).
+- Built (results/GS.1_report.md):
+  - tt/single_gather.py: SingleEngine. One table a chunk, one piece a source. Regions: the attention phase of every
+    executed layer (tt/attention.py, tt/sparse_attention.py `single_gather.phase`) and the first engram wait
+    (`idle`). Drains in history_gather.gather (`before_read`); leftovers drained at the next begin_chunk (`finish`).
+  - Hooks in tt/model.py: `_sg_start`, begin in take_engram_rows (SINGLE_GATHER_AT=engram) or in _layer (layer0).
+  - Warm-up in runners/adapter.compile: force("all") / force(False).
+  - Settings SINGLE_GATHER_ENGINE / _MCAST / _AT / _IDLE / _COVER_MS / _ENGINE_MIN_HIST / _MIN_CHUNK.
+  - New op option F_MCAST in gather_engine_ttnn (engine_port.cpp, engine_common.hpp; kernel only, the flag off = GE.1).
+- First model run (unicast, begin at layer 0): bit-identical but no gain. 1M exposed 3.78 -> 3.79 ms, wall -3 ms. The
+  engine's unicasts run at 31 MB/ms a chip vs 140 for the serial high_bw_all_gather (DS41-441). So F_MCAST: 60 MB/ms,
+  byte-exact (tests/test_single_gather_op.py, three chunks in a row, so the arrival counters return to 0).
+- Begun at layer 0 the table + pack sit on the host before any device work: -3 to -5 ms wall at 1M. Begun at the
+  first engram wait with a region around it: +0.95 / +2.00 ms (DS41-442).
+- A/B (one load a chunk size, the engine at every rung): device +0.5 to +1.3 ms at 524k-1M, exposed -0.3 to -1.5 ms,
+  0 of 21 layers differ everywhere. Walls gain only at 8192 1M (+2.00). Elsewhere -0.57 to -3.08: the engine's host
+  work (~2.5-4.5 ms a chunk; ~0.3 ms a region) on a chunk with ~8 ms of host slack (wall - device). Default
+  (owner: on only where walls and device drop): SINGLE_GATHER_ENGINE_MIN_HIST=917504 and SINGLE_GATHER_MIN_CHUNK=8192.
+  Every 5120 chunk and every 8192 chunk below 896k runs the serial path as before.
+- Gotchas:
+  - A new setting is not in bringup/hooks.py batch_call_settings: in one load switch it through packed_common.switch
+    (the A/B's GS_SIDES).
+  - A settings.py or kernel change restarts the resident runner's process (a model reload, ~3 min).
+  - The A/B's stamps book an idle region's host wait as "packs" (end_own -> end_compute): the walls are what count.
+  - The table build at the engram wait competes for the GIL with the engram worker: 0.25-0.3 ms alone, up to 1.7 ms
+    contended.
+- Rule 20 (per-chunk values this change touches):
+  - The piece table: buffer addresses, h, slots, quanta, the multicast flag. Built on the host at the chunk's begin
+    from runtime data (the start), one host-to-device write into the engine's load-time table buffer.
+  - The launch values: mode, generation, ready mask, upto, slot mask, tag. Runtime args of one program a plan.
+  - Which phases launch the engine, and the engine-or-serial choice (start >= MIN_HIST, the load's chunk). Host
+    decisions on runtime data; both paths are warmed at startup.
+  - No program key holds a per-chunk value: gs_program_builds 0 in every timed round.
+- Core map: engine 9 cores of column 11 ((11, 0) home, (11, 1..8) ports), no matmul; signal (0, 0), no matmul; the
+  attention phase on 11 x 10, at most 110 matmul cores at once (rule 18).
+- Re-run: report section 5; gate `PYTHONPATH=$PWD python -m models.demos.common.bringup gate GS.1 --spec $BRINGUP_SPEC
+  --check`.
+- Op regression with F_MCAST off (bringup-fork-op skill section 3): GE.1's tests/packed/test_gather_engine_op.py
+  passes on the new kernel (col11). Engine drain 2.751 ms at R 8192, the recorded 2.75 ms; byte-equal to the owned
+  send. Also fixed the op's tests/unit/test_gather_engine.py: `parents[5]` resolved <repo>/ttnn, so GE.1's unit
+  test could not be collected from the op's folder; now `parents[6]`.
+- Engine-forced cross-branch on this branch (DS41_SINGLE_GATHER_ENGINE_MIN_HIST=0 DS41_SINGLE_GATHER_MIN_CHUNK=0,
+  bt_gs1_8192_engine vs final_bt_8192; 40 layers, DECODER_SKIP=off, four KV sources): 0 of 91 entries differ.
+- model_bringup: done in a worktree at /scratch/$USER/gs1/tt-metal; committed 9bc9342fefc on dnijemcevic/model_bringup
+  (not pushed); worktree removed.
+  - The op, F_MCAST, the Engine wrapper, single_gather (with its own Split), the cores.py region parts, the model
+    hooks and the settings, ported as files (model_bringup has no gather_hide / owned_gather / packed path).
+  - Built with build_metal.sh -c (about 25 min).
+  - Its cross_branch 5120: mb_gs1_5120 vs mb_p9_5120 0 of 91; the engine forced, mb_gs1_5120_engine 0 of 91.
+  - Its 5120 ladder at 51200 .. 1M: PASS, walls 64.6 .. 78.8 ms vs MB.P9 64.4 .. 78.0. The same serial path at 5120;
+    the differences are run-to-run.
+  - Its op test: the same rates as here.
+  - Gotchas: worktree submodules need `git -c protocol.file.allow=always submodule update --init --recursive`. Run it
+    with `PYTHONPATH=$W:$W/ttnn TT_METAL_HOME=$W BRINGUP_SPEC=$W/...spec.yaml` (the python env's ttnn points at this
+    checkout). Its safe runner waits for this checkout's resident runner until that is told to `yield`.
+- Gate (`gate GS.1 --check`, after the last code edit and the hooks): PASS.
+  - cross_branch_mismatch_8192 0 of 91, repeat 0.
+  - steady_tok_s 88.8k (51200) .. 72.6k (1M; device 101.93 ms vs P1.Z 104.02).
+  - no_rebuild_pass_single8192 1, 0 builds; determinism 0.
+- `orchestrator measure --task GS.1`: stopped at "paused before A/B on" (rc 4: the run is paused; `resume` is the
+  orchestrator's). Not forced: the gate ran the same units on this code.
+- pre-commit: clean on the changed files except check-models-do-not-import-tests (repo-wide; untouched files, as at
+  P1.Z).

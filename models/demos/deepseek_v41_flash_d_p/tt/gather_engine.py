@@ -59,8 +59,12 @@ W_OUT, W_R, W_AXIS, W_PAGE, W_K, W_Q, W_A, W_B, W_READY, W_SLOT, W_FLAGS, W_SRC 
 W_LO, W_HI = W_SRC + NS, W_SRC + 2 * NS
 W_MAP = W_SRC + 3 * NS
 F_OOB = 1
+F_MCAST = 2  # GS.1: a whole-mesh piece, every chip the same entry: each port's runs as its 2D multicast branch (torus)
 # the planning rate a chip sends at (bytes a us), for the quantum's size (tt/gather_hide.OWNED_BYTES_MS)
 SEND_BYTES_US = 24e3
+# GS.1: the multicast piece's planning rate (bytes a chip RECEIVES a us; the ring all-gather's link load, ~3x the
+# unicasts' on the 8x4 torus); a quantum's pages from it
+MCAST_BYTES_US = 72e3
 HOST_S: dict = {}  # (diagnostic) host seconds and calls by kind since load: table / region / signal / drain
 
 
@@ -137,7 +141,8 @@ class Engine:
         self.n = self.R_mesh * self.C
         assert 1 < self.n <= 8 * NW, self.n
         self.L = int(nlinks)
-        self.chips, _, _ = mesh_plan(mesh, self.L, _torus(mesh))
+        self.torus = tuple(_torus(mesh))
+        self.chips, _, _ = mesh_plan(mesh, self.L, self.torus)
         self.payload = min(int(ttnn.get_tt_fabric_max_payload_size_bytes()), 6208) // 64 * 64  # (owner: <= 6208 B)
         nports = max(len(p) for p in self.chips.values()) * self.L
         self.cores = place_cores(mesh, place, 1 + nports)
@@ -191,21 +196,27 @@ class Engine:
         slot: int,
         quantum_us: float,
         oob: bool = False,
+        mcast: bool = False,
     ) -> list:
         """One piece's words: ``entries`` [(record buffer, lo, hi)] (<= NS; pages [lo, hi) of every owner; a None
         buffer: an entry no chip receives), ``dest`` per chip (chip-linear) its entry index or None, ``ready`` its
         ready-event bit, ``slot`` its deadline slot. The quantum: the pages a chip sends in ~``quantum_us`` (every
-        destination of a group of G chips: G - 1 copies of a page), at least one packet a link."""
+        destination of a group of G chips: G - 1 copies of a page), at least one packet a link. ``mcast`` (GS.1): a
+        whole-mesh piece whose every chip receives the same entry, sent as 2D multicast branches (a torus fabric only;
+        ``mcast_ok``)."""
         assert 0 < len(entries) <= NS and len(dest) == self.n, (len(entries), len(dest))
         assert page % 64 == 0 and 0 < page <= self.payload, (page, self.payload)
         assert 0 <= ready < 32 and 0 <= slot < NSLOT, (ready, slot)
         assert _dram_interleaved(out), "gather engine: every buffer DRAM interleaved"
         k = max(1, self.payload // page)
         G = self.n if axis == 0 else self.R_mesh
-        q = max(k * self.L, int(quantum_us * SEND_BYTES_US / (page * max(1, G - 1))))
+        if mcast:
+            assert self.mcast_ok(axis, dest), ("GS.1: a multicast piece: the whole mesh, every chip one entry", dest)
+        rate = MCAST_BYTES_US if mcast else SEND_BYTES_US
+        q = max(k * self.L, int(quantum_us * rate / (page * max(1, G - 1))))
         w = [0] * TW
         w[W_OUT], w[W_R], w[W_AXIS], w[W_PAGE], w[W_K], w[W_Q] = _addr(out), int(R), int(axis), int(page), k, q
-        w[W_READY], w[W_SLOT], w[W_FLAGS] = int(ready), int(slot), F_OOB if oob else 0
+        w[W_READY], w[W_SLOT], w[W_FLAGS] = int(ready), int(slot), (F_OOB if oob else 0) | (F_MCAST if mcast else 0)
         a, b = None, 0
         for j, (t, lo, hi) in enumerate(entries):
             if t is None or int(hi) <= int(lo):
@@ -222,6 +233,11 @@ class Engine:
             assert v == NONE or 0 <= v < len(entries), (qd, e)
             w[W_MAP + qd // 8] |= v << (4 * (qd % 8))
         return w
+
+    def mcast_ok(self, axis: int, dest: list) -> bool:
+        """GS.1: a piece can be multicast: the whole mesh (axis 0), every chip a destination of one entry, on a 2D torus
+        (the branches wrap both rings: the port kernel's N / S / E / W half-rings)."""
+        return axis == 0 and all(self.torus) and len(set(dest)) == 1 and dest[0] is not None
 
     def write_table(self, pieces: list) -> None:
         """A chunk's table (every chip the same) and a new tag (every core's cursor from the start)."""

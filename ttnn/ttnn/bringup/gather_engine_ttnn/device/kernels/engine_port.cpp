@@ -64,6 +64,30 @@ void kernel_main() {
             hdst[i] = d;
         }
     };
+    // F_MCAST: this port's branch of the whole-mesh multicast (engine_common.hpp): the Y ring split N ny / S sy rows,
+    // the X ring E ex / W wx columns; N and S carry the E / W teeth (every column of their rows), E and W this row only
+    constexpr uint32_t MC = 0xFFFFFFFEu;
+    tt_l1_ptr routing_l1_info_t* rt = reinterpret_cast<tt_l1_ptr routing_l1_info_t*>(ROUTING_TABLE_BASE);
+    const uint32_t ysz = rt->mesh_y_size, xsz = rt->mesh_x_size;
+    const uint16_t me_dev = static_cast<uint16_t>(rt->my_mesh_coord_y * xsz + rt->my_mesh_coord_x);
+    const uint16_t ny = ysz / 2, sy = ysz - 1 - ysz / 2, ex = xsz / 2, wx = xsz - 1 - xsz / 2;
+    uint16_t bn = 0, bs = 0, be = 0, bw = 0;
+    if (dir == Routing2DCodec::ACTION_NORTH && ny) {
+        bn = ny, be = ex, bw = wx;
+    } else if (dir == Routing2DCodec::ACTION_SOUTH && sy) {
+        bs = sy, be = ex, bw = wx;
+    } else if (dir == Routing2DCodec::ACTION_EAST) {
+        be = ex;
+    } else if (dir == Routing2DCodec::ACTION_WEST) {
+        bw = wx;
+    }
+    const bool branch = (bn | bs | be | bw) != 0;
+    auto route_mc = [&](uint32_t i, uint32_t) {
+        if (hdst[i] != MC) {
+            (void)fabric_set_mcast_route(hdr[i], me_dev, mesh_id, be, bw, bn, bs);
+            hdst[i] = MC;
+        }
+    };
     const uint32_t base_l1 = (get_write_ptr(0) + 63) & ~63u;
     const uint32_t desc = base_l1;
     const uint32_t buf = base_l1 + TW * 4;
@@ -80,19 +104,13 @@ void kernel_main() {
         const uint32_t base = owner(axis, me) * w[W_R];
         const uint32_t slot = w[W_SLOT] < NSLOT ? w[W_SLOT] : 0;
         const uint64_t arrival = get_noc_addr(hx, hy, get_arg_val<uint32_t>(slots + slot));
-        for (uint32_t d = 0; d < N; ++d) {
-            if (d == me || !((mine >> d) & 1u) || !in_group(axis, d, me)) {
-                continue;
-            }
-            const uint32_t k = seg_of(w, d);
-            if (k == 0xFu) {
-                continue;
-            }
+        // entry k's rows of the quantum to destination d (unicast) or to this port's multicast branch (d = N)
+        auto send = [&](uint32_t d, uint32_t k, auto&& set_route) {
             const uint32_t lo = w[W_LO + k] > qa ? w[W_LO + k] : qa;
             const uint32_t hi = w[W_HI + k] < qb ? w[W_HI + k] : qb;
             const uint32_t total = n_chunks(lo, hi, nb, K);
             if (total <= link) {  // (no run of this link: no packet; the receiver counts pages)
-                continue;
+                return;
             }
             const auto S = TensorAccessor(t_args, w[W_SRC + k], page);
             const uint32_t mine_n = (total - 1 - link) / L + 1;  // this link's chunks: link, link + L, ...
@@ -117,7 +135,7 @@ void kernel_main() {
                     const uint64_t dst = tt::tt_fabric::linear::addrgen_detail::get_noc_address(O, base + first);
                     const uint32_t bytes = cnt * page;
                     pages += cnt;
-                    route(half * B + i, d);
+                    set_route(half * B + i, d);
                     volatile tt_l1_ptr PACKET_HEADER_TYPE* h = hdr[half * B + i];
                     if (j0 + i + 1 == mine_n) {
                         h->to_noc_fused_unicast_write_atomic_inc(
@@ -135,6 +153,23 @@ void kernel_main() {
                 half ^= 1;
             }
             noc_async_writes_flushed();
+        };
+        if ((w[W_FLAGS] & F_MCAST) != 0 && axis == 0) {
+            const uint32_t k = seg_of(w, me);  // (every chip a destination of this same entry)
+            if (branch && k != 0xFu) {
+                send(N, k, route_mc);
+            }
+            return;
+        }
+        for (uint32_t d = 0; d < N; ++d) {
+            if (d == me || !((mine >> d) & 1u) || !in_group(axis, d, me)) {
+                continue;
+            }
+            const uint32_t k = seg_of(w, d);
+            if (k == 0xFu) {
+                continue;
+            }
+            send(d, k, route);
         }
     });
     conn.close();
