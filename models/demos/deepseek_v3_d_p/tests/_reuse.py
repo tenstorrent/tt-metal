@@ -139,10 +139,24 @@ class _Registry:
 
 
 _REGISTRY = _Registry()
+# The mesh of a module marked @pytest.mark.use_module_device; independent of DS_PREFILL_REUSE_MODEL, caches no models.
+_MODULE = _Registry()
 
 
 def get_device(request, silicon_arch_name, device_params):
     return _REGISTRY.get_device(request, silicon_arch_name, device_params)
+
+
+def get_module_device(request, silicon_arch_name, device_params):
+    """The mesh every test of a use_module_device module shares: opened with the marker's ``device_params`` by its
+    first test, reopened only for a test that asks for another shape, closed by close_module_device() when the module
+    ends. A mesh DS_PREFILL_REUSE_MODEL kept open is closed first: the process holds one open mesh at a time."""
+    _REGISTRY.close_all()
+    return _MODULE.get_device(request, silicon_arch_name, device_params)
+
+
+def close_module_device():
+    _MODULE.close_all()
 
 
 def acquire_transformer(transformer_cls, mesh_device, variant, config, **ctor_kwargs):

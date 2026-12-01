@@ -353,12 +353,44 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.skip(reason=skip_reason))
 
 
-if _reuse.reuse_enabled():
+def _module_device_params(request) -> Optional[dict]:
+    """The device settings of a module marked @pytest.mark.use_module_device({...}) (positional or device_params=), as
+    the root `device` fixture reads them; None without the marker."""
+    marker = request.node.get_closest_marker("use_module_device")
+    if marker is None:
+        return None
+    return dict(marker.args[0] if marker.args else marker.kwargs.get("device_params", {}))
 
-    @pytest.fixture(scope="function")
-    def mesh_device(request, silicon_arch_name, device_params):
-        """Root mesh_device, kept open across tests while device_params stay the same (see _reuse)."""
-        return _reuse.get_device(request, silicon_arch_name, device_params)
+
+@pytest.fixture(scope="module", autouse=True)
+def _close_module_mesh_device():
+    yield
+    _reuse.close_module_device()
+
+
+@pytest.fixture(scope="function")
+def mesh_device(request, silicon_arch_name, device_params):
+    """Root mesh_device, with two kinds of reuse. A module marked use_module_device shares one mesh, opened with the
+    marker's settings (they are device-creation arguments, so tests cannot vary them; the root marker covers only the
+    single-chip `device`). With DS_PREFILL_REUSE_MODEL=1 the mesh stays open across tests while device_params stay the
+    same (see _reuse)."""
+    from conftest import mesh_device as root_mesh_device
+
+    module_params = _module_device_params(request)
+    if module_params is not None:
+        if device_params:
+            raise ValueError(
+                "use_module_device takes the device settings in its marker; do not also parametrize device_params "
+                "(tests that need other settings go in another module)"
+            )
+        yield _reuse.get_module_device(request, silicon_arch_name, module_params)
+    elif _reuse.reuse_enabled():
+        yield _reuse.get_device(request, silicon_arch_name, device_params)
+    else:
+        yield from root_mesh_device.__wrapped__(request, silicon_arch_name, device_params)
+
+
+if _reuse.reuse_enabled():
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_makereport(item, call):

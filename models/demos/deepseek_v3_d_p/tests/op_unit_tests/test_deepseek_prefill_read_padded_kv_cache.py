@@ -18,9 +18,14 @@ the read layers. This is how a pipeline stage forwards a chunk's stored KV rows 
 - Determinism: repeated eager reads and trace replays return identical rows (check_determinism).
 - Rejections: each validated precondition, as one mutation of a call that passes, fails with its message.
 
-The op's fabric path (one whole-mesh program with a chip table) is not reached here: these meshes open no fabric.
+The op's fabric path (one whole-mesh program with a chip table) is not reached here: these meshes open no fabric. Its
+device time at GLM-5.4's handoff read is gated in test_deepseek_prefill_read_padded_kv_cache_perf.py.
+
+All tests share one mesh per shape (use_module_device); each frees the device memory it allocates, which the autouse
+fixture below checks.
 """
 
+import gc
 from types import SimpleNamespace
 
 import pytest
@@ -42,6 +47,9 @@ CACHE_FORMATS = {
     "bf16": (MlaKvCacheFormat.BF16_RM, ttnn.bfloat16),
 }
 
+# One mesh per shape for the whole module; no fabric, traces allocated dynamically (trace_region_size 0).
+pytestmark = pytest.mark.use_module_device({"trace_region_size": 0})
+
 MESHES = pytest.mark.parametrize(
     "mesh_device",
     [
@@ -56,6 +64,26 @@ MESHES = pytest.mark.parametrize(
     ],
     indirect=True,
 )
+
+
+def _allocated_bytes_per_bank(mesh_device) -> dict:
+    return {
+        buffer_type: ttnn.get_memory_view(mesh_device, buffer_type).total_bytes_allocated_per_bank
+        for buffer_type in (ttnn.BufferType.DRAM, ttnn.BufferType.L1)
+    }
+
+
+@pytest.fixture(autouse=True)
+def _frees_what_it_allocates(mesh_device):
+    """The mesh outlives each test, so a test must leave its DRAM and L1 as it found them. Cached programs keep their
+    kernel binaries in DRAM, so both sides are counted with the program cache emptied."""
+    mesh_device.clear_program_cache()
+    before = _allocated_bytes_per_bank(mesh_device)
+    yield
+    ttnn.synchronize_device(mesh_device)
+    mesh_device.clear_program_cache()
+    after = _allocated_bytes_per_bank(mesh_device)
+    assert after == before, f"bytes allocated per bank before {before}, after {after}: the test leaked device memory"
 
 
 def _chunk(chips: int) -> int:
@@ -397,9 +425,13 @@ def test_read_padded_kv_cache_rejects_invalid_call(mesh_device, case, expect_err
 
     def other_mesh():
         # A chip's command queue serves one mesh at a time: the test mesh hands it over idle, and takes it back the
-        # same way when the submesh closes.
+        # same way. One 1x1 submesh serves every case of the module and closes with the mesh: after a test closed its
+        # submesh, the parent's next quiesce still reached it and failed ("SubDeviceManagerTracker is not
+        # initialized").
         mesh_device.quiesce_devices()
-        submeshes.append(mesh_device.create_submesh(ttnn.MeshShape(1, 1)))
+        submeshes.append(
+            next(iter(mesh_device.get_submeshes()), None) or mesh_device.create_submesh(ttnn.MeshShape(1, 1))
+        )
         return submeshes[-1]
 
     context.other_mesh = other_mesh
@@ -408,6 +440,9 @@ def test_read_padded_kv_cache_rejects_invalid_call(mesh_device, case, expect_err
         with expect_error(RuntimeError, message):
             _read(**call)
     finally:
-        del call
+        del call, valid
+        # The expected error's traceback holds this frame, and with it the call's tensors, in a reference cycle. Free
+        # them now, so the shared mesh gets its memory back when the test ends.
+        gc.collect()
         for submesh in submeshes:
             submesh.quiesce_devices()
