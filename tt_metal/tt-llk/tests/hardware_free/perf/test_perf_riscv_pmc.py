@@ -19,6 +19,13 @@ def test_enum_names_are_unique_and_start_with_undef(event_names):
     assert len(set(event_names)) == len(event_names)
 
 
+def test_event_names_describe_behaviour_not_signals(event_names):
+    for name in event_names:
+        assert not name.endswith(("_RTR", "_RTS")) and "_NO_" not in name.replace(
+            "_NO_INSTR", ""
+        ), name
+
+
 @pytest.mark.parametrize("arch", ("blackhole", "quasar"))
 def test_every_table_name_is_declared_and_selects_are_unique(arch, event_names):
     for kind, entries in headers.riscv_event_tables(arch).items():
@@ -48,8 +55,11 @@ def test_quasar_trisc_is_the_baby_table_plus_two_if_events():
     trisc = dict(headers.riscv_event_tables("quasar")["trisc"])
     assert len(trisc) == len(baby) + 2
     assert {k: v for k, v in trisc.items() if k in baby} == baby
-    assert set(trisc) - set(baby) == {"IF_STALL_NO_IF_RTS", "IF_ID_STALL_LD"}
-    assert trisc["IF_STALL_NO_IF_RTS"] == 0x70 and trisc["IF_ID_STALL_LD"] == 0x80
+    assert set(trisc) - set(baby) == {"IF_STALL_NOTHING_TO_ISSUE", "IF_STALL_LOAD_USE"}
+    assert (
+        trisc["IF_STALL_NOTHING_TO_ISSUE"] == 0x70
+        and trisc["IF_STALL_LOAD_USE"] == 0x80
+    )
 
 
 def test_known_selects_decode_to_names():
@@ -100,7 +110,7 @@ def test_events_that_share_a_select_field_combine():
 @pytest.mark.parametrize(
     "arch, kind, names",
     [
-        ("blackhole", "baby", ["BP_PC_STALL_ANY", "BP_STALL_NO_ID_RTR"]),
+        ("blackhole", "baby", ["BP_PC_STALL_ANY", "BP_STALL_DECODE_BUSY"]),
         ("quasar", "dm", ["DM_COMMIT_LOAD", "DM_PIPE_FLUSH"]),
     ],
 )
