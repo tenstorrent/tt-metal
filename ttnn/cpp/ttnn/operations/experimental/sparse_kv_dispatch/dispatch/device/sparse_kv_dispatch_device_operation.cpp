@@ -247,7 +247,6 @@ ttsl::hash::hash_t SparseKvDispatchDeviceOperation::compute_program_hash(
             p.stripe_chunk,
             p.max_rows,
             p.num_links,
-            p.single_program,
             p.core_grid,
             p.fabric_config,
             t.input_tensor.device()->shape(),
@@ -319,8 +318,7 @@ Tensor sparse_kv_dispatch(
     uint32_t sp_axis,
     uint32_t replay,
     const std::optional<Tensor>& replay_buffer,
-    uint32_t replay_generation,
-    bool single_program) {
+    uint32_t replay_generation) {
     using namespace ttnn::operations::experimental::sparse_kv_dispatch;
     auto* mesh_device = input_tensor.device();
     TT_FATAL(mesh_device != nullptr, "sparse_kv_dispatch input must be on device");
@@ -344,8 +342,7 @@ Tensor sparse_kv_dispatch(
             .skip_exchange = skip_exchange,
             .sp_axis = sp_axis,
             .replay = replay,
-            .replay_generation = replay_generation,
-            .single_program = single_program},
+            .replay_generation = replay_generation},
         SparseKvDispatchInputs{
             .input_tensor = input_tensor,
             .output_tensor = output_tensor,

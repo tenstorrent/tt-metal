@@ -121,9 +121,8 @@ class _Glm1M:
         )
         self.buffers = [self.planner.compact_buffer(parity, self.cache, **geometry) for parity in (0, 1)]
 
-    def dispatch(self, slot, part, single_program=False):
-        """Layer L + slot's rows of `part` into buffer `slot`, as the model sends them (the dispatch grid; REST after a
-        pre-send as one program)."""
+    def dispatch(self, slot, part):
+        """Layer L + slot's rows of `part` into buffer `slot`, as the model sends them (the dispatch grid)."""
         return self.planner.dispatch(
             self.cache,
             self.buffers[slot],
@@ -131,7 +130,6 @@ class _Glm1M:
             part,
             query_rows=self.query_rows,
             sp_axis=0,
-            single_program=single_program,
             batch_index=slot,
         )
 
@@ -167,7 +165,7 @@ def test_sparse_kv_dispatch_real_topk_matches_gather(mesh_device, layer):
     glm = _Glm1M(mesh_device, layer)
     glm.dispatch(0, Part.ALL)
     beside_prefix = glm.attention_beside_prefix()
-    glm.dispatch(1, Part.REST, single_program=True)
+    glm.dispatch(1, Part.REST)
 
     def dense(slot, **grid):
         out = _zero_kv_buffer(mesh_device, glm.cache_tokens)
@@ -246,7 +244,7 @@ def test_sparse_kv_dispatch_glm_perf(mesh_device, layer):
         "plan": plan,
         "dispatch all rows": lambda controller: glm.dispatch(0, Part.ALL),
         "dispatch prefix": lambda controller: glm.dispatch(1, Part.PREFIX),
-        "dispatch rest, one program": lambda controller: glm.dispatch(1, Part.REST, single_program=True),
+        "dispatch rest, one program": lambda controller: glm.dispatch(1, Part.REST),
         "attention, full grid": lambda controller: ttnn.deallocate(glm.attention(0)),
         "attention + prefix dispatch on sub-devices": lambda controller: ttnn.deallocate(
             glm.attention_beside_prefix(controller)
