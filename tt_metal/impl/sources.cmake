@@ -7,6 +7,7 @@ set(IMPL_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/disaggregation/umd_dram_reader.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/experimental/blaze/named_kernel_args.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/experimental/ethernet/ethernet_cores.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/experimental/noc/noc_test_endpoints.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/reload_table.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/host_api/temp_quasar_api.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/sub_device/sub_device.cpp
