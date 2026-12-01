@@ -12,39 +12,39 @@ Reference for the event counters of the NoC interface unit (NIU) of a tile and f
 | Wormhole, Blackhole | Ethernet | 2 | none | no |
 
 Ethernet tiles are left out: their firmware has no launch window that spans every core of the tile, and fabric
-and dispatch traffic through the NIU would swamp the kernel's own transfers. Quasar has one NoC in the register
-headers (`NIU_NOCS` is 1).
+and dispatch traffic through the NIU would swamp the kernel's own transfers.
 
 ## 2. What the counters are
 
 Each NIU has a file of 32-bit counters per NoC, read as plain loads from the tile's own register space; any core of
-the tile can read them. Nothing resets them, so a capture is a delta modulo 2^32. They count events, requests and
-data words, and never stalls: a counter that does not move says the NIU saw no such event, not how long a core
-waited.
+the tile can read them. Nothing resets them, so a capture is a delta modulo 2^32. A data word counter moves once per
+flit, so at one flit per NoC clock it wraps after 2^32 flits: about 3 s and 256 GiB on Blackhole, about 4 s and
+128 GiB on Wormhole. A longer launch aliases to a small delta without any sign of it. The counters count events,
+requests and data words, and never stalls: a counter that does not move says the NIU saw no such event, not how long
+a core waited.
 
 Master side counters (`MST_*`) count what the tile issues, slave side counters (`SLV_*`) what the tile serves for
 other tiles. A read request issued by this tile moves data in as `MST_RD_DATA_WORD_RECEIVED`; a read of this tile's
 L1 by another tile moves data out as `SLV_RD_DATA_WORD_SENT`.
 
-| Group (mask bit) | Counters |
-|---|---|
-| master (1) | `MST_RD_REQ_SENT`, `MST_RD_DATA_WORD_RECEIVED`, `MST_NONPOSTED_WR_REQ_SENT`, `MST_NONPOSTED_WR_DATA_WORD_SENT`, `MST_POSTED_WR_REQ_SENT`, `MST_POSTED_WR_DATA_WORD_SENT` |
-| slave (2) | `SLV_RD_REQ_RECEIVED`, `SLV_RD_DATA_WORD_SENT`, `SLV_NONPOSTED_WR_REQ_RECEIVED`, `SLV_NONPOSTED_WR_DATA_WORD_RECEIVED`, `SLV_POSTED_WR_REQ_RECEIVED`, `SLV_POSTED_WR_DATA_WORD_RECEIVED` |
-| atomic (4) | `MST_NONPOSTED_ATOMIC_SENT`, `MST_POSTED_ATOMIC_SENT`, `SLV_NONPOSTED_ATOMIC_RECEIVED`, `SLV_POSTED_ATOMIC_RECEIVED` |
+The counters are in three groups, master (mask bit 1), slave (2) and atomic (4); `noc_counters_types.h` lists the
+counters of each and the arch headers next to it hold the register addresses, so neither is repeated here.
 
-The register indices are the same on all three architectures; the register address is
-`NIU_STATUS_BASE + noc * NIU_NOC_STRIDE + index * 4` (`0xFFB20200` on Wormhole and Blackhole, `0x02000200` on Quasar,
-stride `0x10000`).
+When each counter moves is in the ISA documentation ([Blackhole](https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/NoC/Counters.md), [Wormhole](https://github.com/tenstorrent/tt-isa-documentation/blob/main/WormholeB0/NoC/Counters.md)). Three rules from there shape the numbers:
 
-When each counter moves is in the ISA documentation ([Blackhole](https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/NoC/Counters.md), [Wormhole](https://github.com/tenstorrent/tt-isa-documentation/blob/main/WormholeB0/NoC/Counters.md)). A data word is one
-flit at the destination: a transfer of `n` bytes to address `a` is `ceil(((a % F) + n) / F)` words, with `F` 64 bytes on
-Blackhole and 32 on Wormhole (256 on Quasar, checked on the Quasar emulator). Words times `F` is the byte count of an
-aligned transfer and an upper bound otherwise. The ISA documentation marks reading `MST_RD_DATA_WORD_RECEIVED` as
-unsupported; on a Blackhole p100a it followed the flit count exactly for aligned, unaligned and one-byte reads, eight reads
-in flight and reads from DRAM.
+- A data word is one flit at the destination: a transfer of `n` bytes to address `a` is `ceil(((a % F) + n) / F)`
+  words, with `F` 64 bytes on Blackhole and 32 on Wormhole (256 on Quasar). Words times `F` is the byte count of an
+  aligned transfer and an upper bound otherwise.
+- `*_REQ_SENT` counts request packets. The hardware splits a read or write larger than 16 KiB (Blackhole) or 8 KiB
+  (Wormhole) into several, so a request count is not the number of `noc_async_read` or `noc_async_write` calls, and
+  bytes per request saturates at the packet size.
+- An inline write (`NOC_CMD_WR_INLINE`) adds one to the issuer's write request counter and nothing to its write data
+  word counter, and one data word at each target. For kernels that use inline writes the issued write bytes are
+  therefore a lower bound, the bytes per issued write request ratio is diluted, and every inline write counts as a
+  full word of served write bytes.
 
-The metal firmware reads only the barrier counters (`RD_RESP_RECEIVED`, `NONPOSTED_WR_REQ_SENT`,
-`WR_ACK_RECEIVED`, `ATOMIC_RESP_RECEIVED`, `REQS_OUTSTANDING_ID`); this capture adds the data word counters next to them.
+The ISA documentation marks reading `MST_RD_DATA_WORD_RECEIVED` as unsupported. The issued read bytes and everything
+built on them are derived from it, see the open questions.
 
 ## 3. Where the definitions live
 
@@ -70,15 +70,27 @@ unchanged when the option is off.
 The counters belong to the tile, so one core captures once per launch. On Wormhole and Blackhole the BRISC firmware
 reads the start values before it starts the TRISCs and NCRISC, and the BRISC kernel entry closes the window once NCRISC
 and the TRISCs have finished, so it covers the whole launch; a launch in which BRISC runs no kernel, or runs a dispatch
-kernel, publishes no capture. On Quasar the DM0 firmware opens it before the other cores are started and closes it
-after they have finished. The launch message, run-time arguments and go signal arrive before the window opens; the
-profiler's own writes to DRAM when its buffer fills, and host reads of the tile during the launch, are not separated
-from the kernel's transfers.
+kernel, publishes no capture. On Quasar the DM0 firmware opens the window before the other cores are started, ahead
+of the Tensix counter window and the RISC-V monitor window, and closes it after they have finished. It also covers the
+DFB setup and the wait for the go signal, and it captures launches in which DM0 runs no kernel. Where the firmware
+reloads kernels within one launch, each round publishes its own capture under the same run host id, told apart by the
+timestamp.
+
+Everything the tile's NIU serves while the window is open is counted, not only the kernel's transfers. In fast
+dispatch every launch is preloaded: the firmware leaves its wait loop before the go signal arrives, so the go write can
+fall inside the window. The dispatcher also writes the launch message, run-time arguments and binaries of later
+programs into the tile while this one runs, and those writes count in this launch's slave write counters
+(`SLV_*_WR_*`); for a short op they can be most of them. The master counters and the slave read counters are not
+affected. The profiler's own writes to DRAM when its buffer fills, and host reads of the
+tile during the launch, are not separated from the kernel's transfers either.
+
+With `TT_METAL_PROFILE_PERF_COUNTERS` also set, the capture's marker writes land in L1 while the Tensix counter window
+is still open and can move its L1 counters; the runtime warns when both are set.
 
 Each launch emits one header marker and one marker per pair of counters, all `TS_DATA` with the payload in the
 `data` column of `profile_log_device.csv` and the same timestamp; `tools/python/tt_llk_perf/noc_counters.py` has the
 layout. The room for them is held back from the kernel's own zones, so a kernel that fills the profiler buffer still
-gets them.
+gets them, and with `TT_METAL_PROFILER_ACCUMULATE` the flush threshold keeps the same room free.
 
 ## 5. Reading the markers on the host
 
@@ -103,3 +115,7 @@ and `MST_NONPOSTED_WR_DATA_WORD_SENT` 2048.
 
 - Capturing Ethernet tiles.
 - Wiring `decode_noc_counter_markers` into the ops report.
+- The ISA documentation marks reading `MST_RD_DATA_WORD_RECEIVED` as unsupported, while the register is defined in the
+  tt-metal NoC headers and counted flits on a Blackhole card. The follow-up is an issue on tt-isa-documentation, or a
+  confirmation from the NoC owners. Wormhole has not been checked, so `noc_issued_read_bytes` and what is built on it
+  (`noc_bytes_in` and the read ratio) are unverified there.
