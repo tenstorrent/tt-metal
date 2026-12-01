@@ -393,9 +393,12 @@ Plan build_plan(const MeshTopology& topo, const PlanInputs& in) {
     const uint32_t bn_split = (num_n_blocks == 1 && block_n % 2 == 0) ? block_n / 2 : block_n;
     const uint32_t ms_sbh = planner_subblock(block_m, bn_split, in.fp32_dest_acc_en).first;
     std::vector<std::pair<uint32_t, uint32_t>> m_rows;
-    if (ms_heads > 0 && kTailMsplitPieces >= 2 && pack) {
-        const uint32_t units = block_m / ms_sbh;
-        const uint32_t pieces = std::min(kTailMsplitPieces, units);
+    const uint32_t ms_units = block_m / ms_sbh;
+    const uint32_t ms_pieces = std::min(kTailMsplitPieces, ms_units);
+    // A head's rows in one piece is no split: no helper takes any of them, so plan none (and keep block_n whole).
+    if (ms_heads > 0 && ms_pieces >= 2 && pack) {
+        const uint32_t units = ms_units;
+        const uint32_t pieces = ms_pieces;
         uint32_t u0 = 0;
         for (uint32_t i = 0; i < pieces; ++i) {
             const uint32_t u1 = u0 + (units / pieces) + (i < units % pieces ? 1 : 0);
@@ -932,69 +935,32 @@ tt::tt_metal::TensorSpec scratch_spec(const MeshTopology& topology, const Plan& 
         tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE), mc));
 }
 
-namespace {
-
-struct MeshResources {
-    std::vector<tt::tt_metal::GlobalSemaphore> arrival;
-    std::vector<tt::tt_metal::GlobalSemaphore> ready;
-    std::vector<tt::tt_metal::GlobalSemaphore> rope;  // 0 or 1
-    MeshSemaphoreAddrs addrs;
-};
-
-std::mutex& resources_mutex() {
-    static ttsl::Indestructible<std::mutex> mutex;
-    return mutex.get();
+ForwardSemaphoreCounts forward_semaphore_counts(const Plan& plan) {
+    return ForwardSemaphoreCounts{
+        .arrival = plan.slots_per_core_max,
+        .ready = static_cast<uint32_t>(plan.n_ready),
+        .rope = plan.Rt > 0 ? 1u : 0u,
+    };
 }
 
-// Keyed by the memoized topology (one per mesh id, shape, cluster_axis and num_links; never erased).
-std::map<const MeshTopology*, MeshResources>& resources_map() {
-    static ttsl::Indestructible<std::map<const MeshTopology*, MeshResources>> cache;
-    return cache.get();
-}
+tt::tt_metal::CoreRangeSet port_cores(const MeshTopology& topology) { return planner_rects(topology.port_cells); }
 
-uint32_t forward_semaphore_address(const tt::tt_metal::GlobalSemaphore& sem) {
-    return static_cast<uint32_t>(ttnn::global_semaphore::get_global_semaphore_address(sem));
-}
-
-}  // namespace
-
-void ensure_mesh_resources(MeshDevice* mesh_device, const MeshTopology& topology, const Plan& plan) {
-    const std::lock_guard lock(resources_mutex());
-    MeshResources& res = resources_map()[&topology];
-    bool changed = false;
-    while (res.ready.size() < plan.n_ready) {  // one ready counter per destination chip of a port
-        res.ready.push_back(
-            ttnn::global_semaphore::create_global_semaphore(mesh_device, planner_rects(topology.port_cells), 0));
-        res.addrs.ready_addrs.push_back(forward_semaphore_address(res.ready.back()));
-        changed = true;
-    }
-    if (plan.Rt > 0 && res.rope.empty()) {  // q-stem: the rope arrival counter of each chip (on its ports[0])
-        res.rope.push_back(
-            ttnn::global_semaphore::create_global_semaphore(mesh_device, planner_rects(topology.port_cells), 0));
-        res.addrs.rope_addr = forward_semaphore_address(res.rope[0]);
-        changed = true;
-    }
-    while (res.arrival.size() < plan.slots_per_core_max) {
-        res.arrival.push_back(ttnn::global_semaphore::create_global_semaphore(mesh_device, topology.compute_cores, 0));
-        res.addrs.arrival_addrs.push_back(forward_semaphore_address(res.arrival.back()));
-        changed = true;
-    }
-    if (changed) {
-        // every chip's counters are zero before any chip's first increment can arrive
-        tt::tt_metal::distributed::Synchronize(*mesh_device, std::nullopt);
-    }
-}
-
-MeshSemaphoreAddrs mesh_semaphore_addrs(const MeshTopology& topology, const Plan& plan) {
-    const std::lock_guard lock(resources_mutex());
-    const auto& map = resources_map();
-    const auto it = map.find(&topology);
+MeshSemaphoreAddrs forward_semaphore_addrs(const std::vector<uint32_t>& addresses, const Plan& plan) {
+    const ForwardSemaphoreCounts n = forward_semaphore_counts(plan);
     TT_FATAL(
-        it != map.end() && it->second.addrs.arrival_addrs.size() >= plan.slots_per_core_max &&
-            it->second.addrs.ready_addrs.size() >= plan.n_ready && (plan.Rt == 0 || it->second.addrs.rope_addr != 0),
-        "all_to_all_matmul: the mesh's semaphores were not set up for this plan (ensure_mesh_resources runs in the "
-        "op's entry, before the program is created)");
-    return it->second.addrs;
+        addresses.size() == static_cast<size_t>(n.arrival) + n.ready + n.rope,
+        "all_to_all_matmul: {} semaphore addresses for a plan of {} arrival + {} ready + {} rope",
+        addresses.size(),
+        n.arrival,
+        n.ready,
+        n.rope);
+    MeshSemaphoreAddrs out;
+    out.arrival_addrs.assign(addresses.begin(), addresses.begin() + n.arrival);
+    out.ready_addrs.assign(addresses.begin() + n.arrival, addresses.begin() + n.arrival + n.ready);
+    if (n.rope > 0) {
+        out.rope_addr = addresses[n.arrival + n.ready];
+    }
+    return out;
 }
 
 }  // namespace ttnn::operations::experimental::ccl::all_to_all_matmul

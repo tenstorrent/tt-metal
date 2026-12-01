@@ -32,20 +32,6 @@ FabricNodeId node_at(const MeshDevice& mesh_device, const ttnn::MeshCoordinate& 
     return mesh_device.get_fabric_node_id(coord_with(coord, axis, i));
 }
 
-void assign_slots(std::vector<Stream>& streams) {
-    for (auto& s : streams) {
-        std::vector<const Stream*> group;
-        for (const auto& t : streams) {
-            if (t.dir == s.dir && t.link == s.link) {
-                group.push_back(&t);
-            }
-        }
-        std::stable_sort(
-            group.begin(), group.end(), [](const Stream* a, const Stream* b) { return a->hops < b->hops; });
-        s.slot = static_cast<uint32_t>(std::find(group.begin(), group.end(), &s) - group.begin());
-    }
-}
-
 void sort_streams(std::vector<Stream>& streams) {
     std::stable_sort(streams.begin(), streams.end(), [](const Stream& a, const Stream& b) {
         return std::make_tuple(-a.dir, a.link, a.slot) < std::make_tuple(-b.dir, b.link, b.slot);
@@ -150,38 +136,6 @@ Geometry make_geometry(const Tensor& input_tensor, const Tensor& weight, uint32_
     return g;
 }
 
-std::vector<Stream> ring_streams(uint32_t n, uint32_t hpc) {
-    std::vector<Stream> raw;
-    for (uint32_t k = 1; k < n; ++k) {
-        if (2 * k < n) {
-            raw.push_back(Stream{.dir = 1, .hops = k, .offset = k, .heads = iota_heads(0, hpc)});
-        } else if (2 * k > n) {
-            raw.push_back(Stream{.dir = -1, .hops = n - k, .offset = k, .heads = iota_heads(0, hpc)});
-        } else {
-            const uint32_t half = hpc / 2;
-            raw.push_back(Stream{.dir = 1, .hops = k, .offset = k, .heads = iota_heads(0, half)});
-            raw.push_back(Stream{.dir = -1, .hops = k, .offset = k, .heads = iota_heads(half, hpc)});
-        }
-    }
-    std::vector<Stream> streams;
-    for (const int direction : {1, -1}) {
-        std::vector<Stream> mine;
-        for (const auto& s : raw) {
-            if (s.dir == direction) {
-                mine.push_back(s);
-            }
-        }
-        std::stable_sort(mine.begin(), mine.end(), [](const Stream& a, const Stream& b) { return a.hops < b.hops; });
-        for (uint32_t link = 0; link < mine.size(); ++link) {
-            mine[link].link = link;
-            streams.push_back(mine[link]);
-        }
-    }
-    assign_slots(streams);
-    sort_streams(streams);
-    return streams;
-}
-
 std::vector<Stream> folded_streams(uint32_t n, uint32_t hpc) {
     std::vector<Stream> streams;
     for (uint32_t k = 1; k < n; ++k) {
@@ -208,35 +162,10 @@ std::vector<Stream> folded_streams(uint32_t n, uint32_t hpc) {
     return streams;
 }
 
-RingPlan solve_ring_plan(
-    const MeshDevice& mesh_device, uint32_t cluster_axis, const Geometry& geom, uint32_t num_links) {
+RingPlan solve_ring_plan(const Geometry& geom, uint32_t num_links) {
     const uint32_t n = geom.n;
     RingPlan plan;
-    plan.streams = ring_streams(n, geom.hpc);
-    const auto& mesh_shape = mesh_device.shape();
-    bool straight = true;
-    for (const auto& coord : ttnn::MeshCoordinateRange(mesh_shape)) {  // row-major
-        if (!straight) {
-            break;
-        }
-        const uint32_t r = coord[cluster_axis];
-        const auto ring = physical_ring(mesh_device, coord, cluster_axis, n);
-        const auto me = node_at(mesh_device, coord, cluster_axis, r);
-        for (const auto& s : plan.streams) {
-            const auto via = tt::tt_fabric::get_eth_forwarding_direction(
-                mesh_device, me, node_at(mesh_device, coord, cluster_axis, ring_step(r, s.dir, n, ring)));
-            const auto to = tt::tt_fabric::get_eth_forwarding_direction(
-                mesh_device, me, node_at(mesh_device, coord, cluster_axis, ring_dst(r, s.offset, n, ring)));
-            if (via != to) {
-                straight = false;
-                break;
-            }
-        }
-    }
-    plan.folded = !straight;
-    if (plan.folded) {
-        plan.streams = folded_streams(n, geom.hpc);
-    }
+    plan.streams = folded_streams(n, geom.hpc);
     uint32_t per_dir = 0;
     for (const int d : {1, -1}) {
         std::set<uint32_t> links;
@@ -256,9 +185,6 @@ RingPlan solve_ring_plan(
 }
 
 std::tuple<int, uint32_t, uint32_t> peer_key(const Stream& s, const RingPlan& plan, uint32_t n) {
-    if (!plan.folded) {
-        return {-s.dir, s.link, s.slot};
-    }
     const uint32_t back = (n - s.offset) % n;
     const auto it =
         std::find_if(plan.streams.begin(), plan.streams.end(), [back](const Stream& t) { return t.offset == back; });
@@ -307,11 +233,6 @@ CorePlan plan_cores(const CoreCoord& grid, uint32_t num_heads, uint32_t num_stre
     return p;
 }
 
-uint32_t heads_per_core_upper_bound(const CoreCoord& grid, uint32_t num_heads, uint32_t ring_size) {
-    const auto num_streams = static_cast<uint32_t>(ring_streams(ring_size, num_heads / ring_size).size());
-    return plan_cores(grid, num_heads, num_streams).heads_per_core;
-}
-
 ChipPlan plan_chip(
     const MeshDevice& mesh_device,
     const ttnn::MeshCoordinate& coord,
@@ -325,14 +246,9 @@ ChipPlan plan_chip(
     chip.ring = physical_ring(mesh_device, coord, cluster_axis, n);
     place_heads(core_plan, head_order(chip.r, n, geom.hpc, ring_plan, chip.ring), chip);
 
+    // Each stream connects to the neighbour the fabric routes its destination through (the antipode's port is the
+    // fabric's choice), on the next link of that port by hop count.
     const auto& streams = ring_plan.streams;
-    if (!ring_plan.folded) {
-        for (const auto& s : streams) {
-            chip.connections.emplace_back(
-                node_at(mesh_device, coord, cluster_axis, ring_step(chip.r, s.dir, n, chip.ring)), s.link);
-        }
-        return chip;
-    }
     const auto me = node_at(mesh_device, coord, cluster_axis, chip.r);
     using Direction = decltype(tt::tt_fabric::get_eth_forwarding_direction(mesh_device, me, me));
     std::map<Direction, FabricNodeId> nbrs;

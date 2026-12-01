@@ -5,13 +5,13 @@
 
 The two MLA call sites of Kimi K3.1 and GLM-5.3 at production precision, the whole box as a 1x4 ring:
   qstem     forward direction in q-stem mode: the unsplit q_b_proj output (1, 1, 640, Hl*(K+R)) per device through the
-            exchange and wkv_b1 (bfloat16) in one call, persistent landing scratch, prefix in L1, rope_seq in DRAM.
+            exchange and wkv_b1 (bfloat16) in one call, the caller's resources, prefix in L1, rope_seq in DRAM.
   converse  the converse direction: sparse_sdpa's output (1, H, 160, 512) per device through wkv_b2 (bfloat8_b) and the
             exchange back to heads.
 Each case: an eager call (compile; output checked), one traced call, one discarded replay, then REPLAYS back-to-back
 replays in one real-time profiler window; the gate is the median device time of the op's program (the slowest device
-per replay) within +/- MARGIN of the case's expected time. A case faster than the band fails too: update its number,
-so the gate stays tight.
+per replay) at most MARGIN above the case's expected time. It fails only on a regression: a box faster than the one
+the numbers come from passes, and a case more than MARGIN faster is logged so its number can be tightened.
 """
 
 import statistics
@@ -107,11 +107,16 @@ def gate(label, median_ns, durations, expected_ns):
         f"{'none' if expected_ns is None else f'{expected_ns / 1e3:.2f} us'}"
     )
     assert expected_ns is not None, f"{label}: no expected device time yet; measured {median_ns:.0f} ns"
-    lower, upper = expected_ns * (1 - MARGIN), expected_ns * (1 + MARGIN)
-    assert lower <= median_ns <= upper, (
-        f"{label}: device time {median_ns:.0f} ns outside [{lower:.0f}, {upper:.0f}] ns "
-        f"(expected {expected_ns} ns +/- {MARGIN:.0%}); a faster op needs its expected time updated"
+    upper = expected_ns * (1 + MARGIN)
+    assert median_ns <= upper, (
+        f"{label}: device time {median_ns:.0f} ns above {upper:.0f} ns (expected {expected_ns} ns + {MARGIN:.0%}): "
+        "a regression"
     )
+    if median_ns < expected_ns * (1 - MARGIN):
+        logger.warning(
+            f"{label}: device time {median_ns:.0f} ns is more than {MARGIN:.0%} below the expected {expected_ns} ns; "
+            "update the expected time if this box is the reference"
+        )
 
 
 @run_for_blackhole("all_to_all_matmul perf gates are Blackhole numbers")
@@ -133,11 +138,11 @@ def test_qstem_perf(mesh_device, case_name):
         compute_kernel_config=compute_config(),
         qk_rope_head_dim=shape[2],
     )
-    scratch = ttnn.experimental.all_to_all_matmul_scratch_tensor(q_tt, w_tt, **kw)
+    resources = ttnn.experimental.all_to_all_matmul_resources(q_tt, w_tt, **kw)
 
     def run_once():
         return ttnn.experimental.all_to_all_matmul(
-            q_tt, w_tt, scratch_tensor=scratch, rope_memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw
+            q_tt, w_tt, resources=resources, rope_memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw
         )
 
     def check(prefix, rope_seq, tag):
@@ -193,10 +198,11 @@ def test_converse_perf(mesh_device, case_name):
         a = torch.cat([x[:, heads].to(torch.float64) for x in chips], dim=2)
         expected.append(torch.matmul(a, w_dev[:, heads]).to(torch.float32))
 
+    kw = dict(cluster_axis=CLUSTER_AXIS, compute_kernel_config=compute_config(), in_dim=2, out_dim=1)
+    resources = ttnn.experimental.all_to_all_matmul_resources(attn_tt, w_tt, **kw)
+
     def run_once():
-        return ttnn.experimental.all_to_all_matmul(
-            attn_tt, w_tt, cluster_axis=CLUSTER_AXIS, compute_kernel_config=compute_config(), in_dim=2, out_dim=1
-        )
+        return ttnn.experimental.all_to_all_matmul(attn_tt, w_tt, resources=resources, **kw)
 
     def check(out, tag):
         for r, t in enumerate(ttnn.get_device_tensors(out)):

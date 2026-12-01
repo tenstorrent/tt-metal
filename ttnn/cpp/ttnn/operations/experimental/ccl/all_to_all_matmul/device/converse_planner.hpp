@@ -18,9 +18,8 @@
 #include "ttnn/types.hpp"
 
 // The planner of the all_to_all_matmul converse direction (in_dim=2 -> out_dim=1): geometry, ring stream plan, worker /
-// fabric_tx core placement and the per-chip head assignment. Runs on a program-cache miss only (the ring proof walks
-// the fabric control plane), except heads_per_core_upper_bound, which the entry uses to size the per-mesh block
-// counters.
+// fabric_tx core placement and the per-chip head assignment. The ring plan walks the fabric control plane; the entry
+// plans once per call to size and check the caller's resources, the factory once per program-cache miss.
 namespace ttnn::operations::experimental::ccl::all_to_all_matmul::converse {
 
 // Block and transport constants.
@@ -70,19 +69,14 @@ struct Stream {
 
 struct RingPlan {
     std::vector<Stream> streams;  // sorted by (-dir, link, slot)
-    bool folded = false;
     uint32_t max_stream_heads = 0;
     uint32_t max_stream_packets = 0;
 };
-std::vector<Stream> ring_streams(uint32_t n, uint32_t hpc);
+// One stream per destination offset k (dir +1 for 2k <= n, else -1; one link per stream within a dir). The antipode is
+// sent whole, not split over both ports: plan_chip connects every stream to the port the fabric routes it through.
 std::vector<Stream> folded_streams(uint32_t n, uint32_t hpc);
-// ring_streams when, on every chip, the fabric routes each stream's destination out of the same port as the
-// stream's first-hop neighbour (a straight ring); else folded_streams. Checks links per direction == num_links.
-RingPlan solve_ring_plan(
-    const tt::tt_metal::distributed::MeshDevice& mesh_device,
-    uint32_t cluster_axis,
-    const Geometry& geom,
-    uint32_t num_links);
+// folded_streams, plus the per-stream maxima. Checks links per direction == num_links.
+RingPlan solve_ring_plan(const Geometry& geom, uint32_t num_links);
 // (dir, link, slot) of the destination's stream that targets this chip.
 std::tuple<int, uint32_t, uint32_t> peer_key(const Stream& s, const RingPlan& plan, uint32_t n);
 
@@ -98,9 +92,6 @@ struct CorePlan {
     uint32_t table_size = 0;  // max(y * grid.x + x) + 1 over worker cores
 };
 CorePlan plan_cores(const CoreCoord& grid, uint32_t num_heads, uint32_t num_streams);
-// heads_per_core of the straight-ring plan (the most streams, so the fewest workers): the block counters the
-// per-mesh state holds; the factory checks it covers its plan.
-uint32_t heads_per_core_upper_bound(const CoreCoord& grid, uint32_t num_heads, uint32_t ring_size);
 
 struct WorkerAssign {
     CoreCoord core;

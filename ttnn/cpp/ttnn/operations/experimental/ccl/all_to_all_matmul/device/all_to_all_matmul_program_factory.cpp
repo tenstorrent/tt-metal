@@ -80,7 +80,7 @@ ProgramDescriptor build_chip_program(
     const MeshTopology& topology = mesh_topology(mesh_device, attrs.cluster_axis, attrs.num_links);
     const PlanInputs inputs = plan_inputs_of(attrs, topology, input, weight);
     const Plan& plan = solve_plan(topology, inputs);
-    const MeshSemaphoreAddrs res = mesh_semaphore_addrs(topology, plan);
+    const MeshSemaphoreAddrs res = forward_semaphore_addrs(attrs.semaphore_addresses, plan);
     const ChipPlan& chip = plan.chips.at(coord);
     const bool qstem = plan.Rt > 0;
     TT_FATAL(

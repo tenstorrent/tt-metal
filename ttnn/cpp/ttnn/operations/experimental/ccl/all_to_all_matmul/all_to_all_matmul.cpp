@@ -7,19 +7,23 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 #include <fmt/format.h>
 
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt_stl/indestructible.hpp>
 
 #include "device/all_to_all_matmul_device_operation.hpp"
 #include "device/converse_planner.hpp"
 #include "device/converse_program_factory.hpp"
+#include "ttnn/global_semaphore.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn::experimental {
@@ -257,42 +261,166 @@ AllToAllMatmulParams resolve_params(
     return params;
 }
 
-// Plans, makes the per-mesh semaphores, and launches: [prefix] or [prefix, rope_seq].
+namespace a2a = ttnn::operations::experimental::ccl::all_to_all_matmul;
+using tt::tt_metal::GlobalSemaphore;
+
+GlobalSemaphore make_semaphore(MeshDevice* mesh, const CoreRangeSet& cores) {
+    return ttnn::global_semaphore::create_global_semaphore(mesh, cores, 0);
+}
+
+uint32_t address_of(const GlobalSemaphore& sem) {
+    return static_cast<uint32_t>(ttnn::global_semaphore::get_global_semaphore_address(sem));
+}
+
+// Creating semaphores writes to the device and synchronizes the mesh, which a trace capture cannot record.
+void check_not_capturing(MeshDevice* mesh) {
+    for (uint8_t cq = 0; cq < mesh->num_hw_cqs(); ++cq) {
+        if (mesh->mesh_command_queue(cq).trace_id().has_value()) {
+            TT_THROW(
+                "all_to_all_matmul_resources: a trace is being captured on this mesh; making the resources writes to "
+                "the "
+                "device and synchronizes it, which a capture cannot record: make them before begin_trace_capture");
+        }
+    }
+}
+
+// The caller's resources match this call: its direction, enough semaphores of each kind, made on this mesh on the cores
+// the plan uses. `kind` names the semaphores on `cores` (the plan's), [first, first + count) of resources.semaphores.
+void check_semaphores_on(
+    const ttnn::experimental::AllToAllMatmulResources& resources,
+    MeshDevice* mesh,
+    size_t first,
+    size_t count,
+    const CoreRangeSet& cores,
+    std::string_view kind) {
+    for (size_t i = first; i < first + count; ++i) {
+        const GlobalSemaphore& sem = resources.semaphores[i];
+        if (sem.device() != static_cast<tt::tt_metal::IDevice*>(mesh)) {
+            throw std::invalid_argument("all_to_all_matmul: resources were made on another mesh device");
+        }
+        if (std::get<0>(sem.attribute_values()) != cores) {
+            throw std::invalid_argument(fmt::format(
+                "all_to_all_matmul: the resources' {} semaphores are on other cores than this call uses; make the "
+                "resources with this call's arguments",
+                kind));
+        }
+    }
+}
+
+void check_direction(const ttnn::experimental::AllToAllMatmulResources& resources, uint32_t in_dim, uint32_t out_dim) {
+    if (resources.in_dim != in_dim || resources.out_dim != out_dim) {
+        throw std::invalid_argument(fmt::format(
+            "all_to_all_matmul: resources were made for in_dim={}, out_dim={}; this call is in_dim={}, out_dim={}",
+            resources.in_dim,
+            resources.out_dim,
+            in_dim,
+            out_dim));
+    }
+}
+
+// Checks the caller's resources against the plan and launches with their addresses: [prefix] or [prefix, rope_seq].
 std::vector<Tensor> launch(
     const Tensor& input_tensor,
     const Tensor& weight,
-    const AllToAllMatmulParams& params,
-    const std::optional<Tensor>& scratch_tensor) {
-    namespace a2a = ttnn::operations::experimental::ccl::all_to_all_matmul;
+    AllToAllMatmulParams params,
+    const ttnn::experimental::AllToAllMatmulResources& resources) {
     MeshDevice* mesh = input_tensor.device();
     const a2a::MeshTopology& mesh_topo = a2a::mesh_topology(mesh, params.cluster_axis, params.num_links);
     const a2a::Plan& plan = a2a::solve_plan(mesh_topo, a2a::plan_inputs_of(params, mesh_topo, input_tensor, weight));
-    // Per-mesh global semaphores first, before this call allocates any L1 tensor (scratch, output).
-    a2a::ensure_mesh_resources(mesh, mesh_topo, plan);
-    if (scratch_tensor.has_value()) {
-        return ttnn::prim::all_to_all_matmul(input_tensor, weight, scratch_tensor, params);
+    const a2a::ForwardSemaphoreCounts need = a2a::forward_semaphore_counts(plan);
+    check_direction(resources, 1, 2);
+    if (resources.num_arrival < need.arrival || resources.num_ready < need.ready || resources.num_rope < need.rope ||
+        resources.semaphores.size() !=
+            static_cast<size_t>(resources.num_arrival) + resources.num_ready + resources.num_rope) {
+        throw std::invalid_argument(fmt::format(
+            "all_to_all_matmul: resources hold {} arrival, {} ready and {} rope semaphores; this call needs {}, {} and "
+            "{}: make the resources with this call's arguments",
+            resources.num_arrival,
+            resources.num_ready,
+            resources.num_rope,
+            need.arrival,
+            need.ready,
+            need.rope));
     }
-    const std::optional<Tensor> scratch =
-        create_device_tensor(a2a::scratch_spec(mesh_topo, plan, input_tensor.dtype()), mesh);
-    return ttnn::prim::all_to_all_matmul(input_tensor, weight, scratch, params);
+    if (!resources.scratch.has_value()) {
+        throw std::invalid_argument("all_to_all_matmul: resources hold no landing scratch");
+    }
+    const CoreRangeSet ports = a2a::port_cores(mesh_topo);
+    check_semaphores_on(resources, mesh, 0, need.arrival, mesh_topo.compute_cores, "arrival");
+    check_semaphores_on(resources, mesh, resources.num_arrival, need.ready, ports, "ready");
+    const size_t rope_index = static_cast<size_t>(resources.num_arrival) + resources.num_ready;
+    check_semaphores_on(resources, mesh, rope_index, need.rope, ports, "rope");
+
+    params.semaphore_addresses.clear();
+    for (uint32_t i = 0; i < need.arrival; ++i) {
+        params.semaphore_addresses.push_back(address_of(resources.semaphores[i]));
+    }
+    for (uint32_t i = 0; i < need.ready; ++i) {
+        params.semaphore_addresses.push_back(address_of(resources.semaphores[resources.num_arrival + i]));
+    }
+    if (need.rope > 0) {
+        params.semaphore_addresses.push_back(address_of(resources.semaphores[rope_index]));
+    }
+    return ttnn::prim::all_to_all_matmul(input_tensor, weight, resources.scratch, params);
 }
 
-// The converse direction (in_dim=2, out_dim=1): caller errors, its support contract, the per-mesh semaphores (before
-// the output takes L1), then the launch.
-Tensor all_to_all_matmul_converse(
+// The forward direction's resources: the landing scratch and the semaphores the plan needs, zeroed on every chip.
+ttnn::experimental::AllToAllMatmulResources make_forward_resources(
+    const Tensor& input_tensor, const Tensor& weight, const AllToAllMatmulParams& params) {
+    MeshDevice* mesh = input_tensor.device();
+    check_not_capturing(mesh);
+    const a2a::MeshTopology& mesh_topo = a2a::mesh_topology(mesh, params.cluster_axis, params.num_links);
+    const a2a::Plan& plan = a2a::solve_plan(mesh_topo, a2a::plan_inputs_of(params, mesh_topo, input_tensor, weight));
+    const a2a::ForwardSemaphoreCounts need = a2a::forward_semaphore_counts(plan);
+    const CoreRangeSet ports = a2a::port_cores(mesh_topo);
+    ttnn::experimental::AllToAllMatmulResources resources{
+        .in_dim = 1, .out_dim = 2, .num_arrival = need.arrival, .num_ready = need.ready, .num_rope = need.rope};
+    resources.semaphores.reserve(static_cast<size_t>(need.arrival) + need.ready + need.rope);
+    for (uint32_t i = 0; i < need.arrival; ++i) {
+        resources.semaphores.push_back(make_semaphore(mesh, mesh_topo.compute_cores));
+    }
+    for (uint32_t i = 0; i < need.ready + need.rope; ++i) {
+        resources.semaphores.push_back(make_semaphore(mesh, ports));
+    }
+    // every chip's counters are zero before any chip's first increment can arrive
+    tt::tt_metal::distributed::Synchronize(*mesh, std::nullopt);
+    resources.scratch = create_device_tensor(a2a::scratch_spec(mesh_topo, plan, input_tensor.dtype()), mesh);
+    return resources;
+}
+
+// The converse direction's L1 per program core: its circular buffers and its share of the L1-interleaved output must
+// fit beside each other (they otherwise clash at program creation).
+void check_converse_l1(const a2a::ConverseMeshPlan& plan, MeshDevice* mesh) {
+    const a2a::converse::Geometry& g = plan.geom;
+    const uint64_t cb_bytes = a2a::converse_cb_bytes_per_core(plan);
+    const uint64_t out_tiles = static_cast<uint64_t>(g.hpc) * g.Mt * g.n * g.Nt;  // (1, H/G, T*G, V) per device
+    const uint64_t banks = mesh->allocator()->get_num_banks(BufferType::L1);
+    const uint64_t out_bytes = tt::div_up(out_tiles, banks) * g.out_tile_bytes;
+    const uint64_t available =
+        mesh->l1_size_per_core() - mesh->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+    if (cb_bytes + out_bytes > available) {
+        throw a2a::UnsupportedConfiguration(fmt::format(
+            "all_to_all_matmul (in_dim=2, out_dim=1): T={} needs {} B of L1 per core ({} B of circular buffers, {} B "
+            "of "
+            "the output per L1 bank), {} B available; use fewer tokens per device",
+            g.T,
+            cb_bytes + out_bytes,
+            cb_bytes,
+            out_bytes,
+            available));
+    }
+}
+
+// The converse direction's caller errors, support contract, fabric links and L1 fit; returns its attributes and plan.
+std::pair<AllToAllMatmulParams, a2a::ConverseMeshPlan> resolve_converse(
     const Tensor& input_tensor,
     const Tensor& weight,
     int32_t cluster_axis,
     tt::tt_fabric::Topology topology,
     int32_t num_links,
     const std::optional<MemoryConfig>& memory_config,
-    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
-    const std::optional<Tensor>& scratch_tensor) {
-    namespace a2a = ttnn::operations::experimental::ccl::all_to_all_matmul;
+    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config) {
     TT_FATAL(is_device_tensor(input_tensor), "all_to_all_matmul: input_tensor must be a device tensor");
-    if (scratch_tensor.has_value()) {
-        throw std::invalid_argument("all_to_all_matmul (in_dim=2, out_dim=1): takes no scratch_tensor");
-    }
     if (topology != tt::tt_fabric::Topology::Ring) {
         throw a2a::UnsupportedConfiguration(fmt::format(
             "all_to_all_matmul: topology={} not supported; supported: [Ring] (in_dim=2, out_dim=1)",
@@ -321,16 +449,44 @@ Tensor all_to_all_matmul_converse(
         params.math_approx_mode = compute_kernel_config->math_approx_mode;
     }
     a2a::check_converse_support(input_tensor, weight, cluster_axis, num_links, params.fp32_dest_acc_en);
+    check_fabric(input_tensor, cluster_axis, topology, num_links);
     params.cluster_axis = static_cast<uint32_t>(cluster_axis);
     params.num_links = static_cast<uint32_t>(num_links);
-
     MeshDevice* mesh = input_tensor.device();
-    a2a::ensure_converse_mesh_semaphores(
-        mesh,
-        a2a::converse::heads_per_core_upper_bound(
-            mesh->compute_with_storage_grid_size(),
-            input_tensor.logical_shape()[1],
-            mesh->shape()[params.cluster_axis]));
+    a2a::ConverseMeshPlan plan = a2a::plan_converse(*mesh, params.cluster_axis, params.num_links, input_tensor, weight);
+    check_converse_l1(plan, mesh);
+    return {params, std::move(plan)};
+}
+
+Tensor all_to_all_matmul_converse(
+    const Tensor& input_tensor,
+    const Tensor& weight,
+    int32_t cluster_axis,
+    const ttnn::experimental::AllToAllMatmulResources& resources,
+    tt::tt_fabric::Topology topology,
+    int32_t num_links,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config) {
+    auto [params, plan] =
+        resolve_converse(input_tensor, weight, cluster_axis, topology, num_links, memory_config, compute_kernel_config);
+    MeshDevice* mesh = input_tensor.device();
+    const uint32_t heads_per_core = plan.core_plan.heads_per_core;
+    check_direction(resources, 2, 1);
+    if (resources.scratch.has_value()) {
+        throw std::invalid_argument("all_to_all_matmul (in_dim=2, out_dim=1): resources hold a scratch tensor");
+    }
+    if (resources.num_counters < heads_per_core || resources.semaphores.size() != 2u + resources.num_counters) {
+        throw std::invalid_argument(fmt::format(
+            "all_to_all_matmul (in_dim=2, out_dim=1): resources hold {} block counters; this call needs {}: make the "
+            "resources with this call's arguments",
+            resources.num_counters,
+            heads_per_core));
+    }
+    check_semaphores_on(resources, mesh, 0, 2u + heads_per_core, a2a::converse_semaphore_cores(mesh), "handshake");
+    params.semaphore_addresses.clear();
+    for (uint32_t i = 0; i < 2u + heads_per_core; ++i) {
+        params.semaphore_addresses.push_back(address_of(resources.semaphores[i]));
+    }
     return ttnn::prim::all_to_all_matmul(input_tensor, weight, std::nullopt, params).at(0);
 }
 
@@ -340,23 +496,16 @@ Tensor all_to_all_matmul(
     const Tensor& input_tensor,
     const Tensor& weight,
     int32_t cluster_axis,
+    const AllToAllMatmulResources& resources,
     tt::tt_fabric::Topology topology,
     int32_t num_links,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
-    const std::optional<Tensor>& scratch_tensor,
     int32_t in_dim,
     int32_t out_dim) {
     if (in_dim == 2 && out_dim == 1) {
         return all_to_all_matmul_converse(
-            input_tensor,
-            weight,
-            cluster_axis,
-            topology,
-            num_links,
-            memory_config,
-            compute_kernel_config,
-            scratch_tensor);
+            input_tensor, weight, cluster_axis, resources, topology, num_links, memory_config, compute_kernel_config);
     }
     if (in_dim != 1 || out_dim != 2) {
         throw std::invalid_argument(fmt::format(
@@ -367,7 +516,7 @@ Tensor all_to_all_matmul(
     }
     const AllToAllMatmulParams params =
         resolve_params(input_tensor, weight, cluster_axis, topology, num_links, memory_config, compute_kernel_config);
-    return launch(input_tensor, weight, params, scratch_tensor).at(0);
+    return launch(input_tensor, weight, params, resources).at(0);
 }
 
 std::tuple<Tensor, Tensor> all_to_all_matmul_qstem(
@@ -375,11 +524,11 @@ std::tuple<Tensor, Tensor> all_to_all_matmul_qstem(
     const Tensor& weight,
     int32_t cluster_axis,
     int32_t qk_rope_head_dim,
+    const AllToAllMatmulResources& resources,
     tt::tt_fabric::Topology topology,
     int32_t num_links,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
-    const std::optional<Tensor>& scratch_tensor,
     const std::optional<MemoryConfig>& rope_memory_config) {
     if (qk_rope_head_dim <= 0) {
         throw std::invalid_argument(
@@ -395,11 +544,11 @@ std::tuple<Tensor, Tensor> all_to_all_matmul_qstem(
         compute_kernel_config,
         qk_rope_head_dim,
         rope_memory_config);
-    std::vector<Tensor> outs = launch(input_tensor, weight, params, scratch_tensor);
+    std::vector<Tensor> outs = launch(input_tensor, weight, params, resources);
     return {outs.at(0), outs.at(1)};
 }
 
-Tensor all_to_all_matmul_scratch_tensor(
+AllToAllMatmulResources all_to_all_matmul_resources(
     const Tensor& input_tensor,
     const Tensor& weight,
     int32_t cluster_axis,
@@ -407,19 +556,38 @@ Tensor all_to_all_matmul_scratch_tensor(
     int32_t num_links,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
-    const std::optional<int32_t>& qk_rope_head_dim) {
-    namespace a2a = ttnn::operations::experimental::ccl::all_to_all_matmul;
+    const std::optional<int32_t>& qk_rope_head_dim,
+    int32_t in_dim,
+    int32_t out_dim) {
+    if (in_dim == 2 && out_dim == 1) {
+        if (qk_rope_head_dim.has_value()) {
+            throw std::invalid_argument("all_to_all_matmul: qk_rope_head_dim (q-stem mode) needs in_dim=1, out_dim=2");
+        }
+        const auto [params, plan] = resolve_converse(
+            input_tensor, weight, cluster_axis, topology, num_links, memory_config, compute_kernel_config);
+        MeshDevice* mesh = input_tensor.device();
+        check_not_capturing(mesh);
+        const uint32_t counters = plan.core_plan.heads_per_core;
+        const CoreRangeSet cores = a2a::converse_semaphore_cores(mesh);
+        AllToAllMatmulResources resources{.in_dim = 2, .out_dim = 1, .num_counters = counters};
+        resources.semaphores.reserve(2u + counters);
+        for (uint32_t i = 0; i < 2u + counters; ++i) {  // ready, done, then the block counters
+            resources.semaphores.push_back(make_semaphore(mesh, cores));
+        }
+        tt::tt_metal::distributed::Synchronize(*mesh, std::nullopt);
+        return resources;
+    }
+    if (in_dim != 1 || out_dim != 2) {
+        throw std::invalid_argument(fmt::format(
+            "all_to_all_matmul: (in_dim, out_dim) must be (1, 2) or (2, 1), got ({}, {})", in_dim, out_dim));
+    }
     const int32_t rope = qk_rope_head_dim.value_or(0);
     if (qk_rope_head_dim.has_value() && rope <= 0) {
         throw std::invalid_argument(fmt::format("all_to_all_matmul: qk_rope_head_dim must be positive, got {}", rope));
     }
     const AllToAllMatmulParams params = resolve_params(
         input_tensor, weight, cluster_axis, topology, num_links, memory_config, compute_kernel_config, rope);
-    MeshDevice* mesh = input_tensor.device();
-    const a2a::MeshTopology& mesh_topo = a2a::mesh_topology(mesh, params.cluster_axis, params.num_links);
-    const a2a::Plan& plan = a2a::solve_plan(mesh_topo, a2a::plan_inputs_of(params, mesh_topo, input_tensor, weight));
-    a2a::ensure_mesh_resources(mesh, mesh_topo, plan);
-    return create_device_tensor(a2a::scratch_spec(mesh_topo, plan, input_tensor.dtype()), mesh);
+    return make_forward_resources(input_tensor, weight, params);
 }
 
 }  // namespace ttnn::experimental
