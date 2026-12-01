@@ -15,13 +15,14 @@ from this catalog.
 
 PERF_TEST_SCHEMAS = {
     "perf_bcast": {
-        "version": 2,
+        "version": 3,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
             "broadcast_type",
             "dest_acc",
             "dest_sync",
+            "exact_col_bcast",
             "face_c_dim",
             "face_r_dim",
             "formats.input_A",
