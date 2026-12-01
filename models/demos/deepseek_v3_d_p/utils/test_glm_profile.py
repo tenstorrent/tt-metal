@@ -27,6 +27,13 @@ def batch(*records, dropped=0):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_recorded_glm_activation_matches_native_integer_abi(self):
+        code=p.glm_flat_activation_code("silu")
+        self.assertIs(type(code),int)
+        self.assertEqual(code,0)
+        for unsupported in ("gelu","swiglu_oai",None,0):
+            with self.assertRaises(ValueError):p.glm_flat_activation_code(unsupported)
+
     def test_native_dictionary_expansion_preserves_identity(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d)/"native.jsonl"

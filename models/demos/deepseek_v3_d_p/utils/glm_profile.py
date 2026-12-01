@@ -422,6 +422,13 @@ def occupancy(intervals):
                 gaps=[[a[1], b[0]] for a, b in zip(union, union[1:])])
 
 
+def glm_flat_activation_code(name):
+    """The native flat-expert ABI takes code 0 for GLM's SiLU, not its name."""
+    if name != "silu":
+        raise ValueError(f"recorded GLM probe only supports SiLU, got {name!r}")
+    return 0
+
+
 def gate_a(wall_ns, device_span_ns=None, exposed_host_ns=None, uncertainty_ns=None, *, evidence=None):
     if wall_ns <= 0:
         raise ValueError("positive wall time required")

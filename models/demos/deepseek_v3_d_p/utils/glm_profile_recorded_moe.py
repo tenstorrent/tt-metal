@@ -9,10 +9,11 @@ import os
 from pathlib import Path
 import torch
 import ttnn
-from .glm_profile import HostLedger, profile_context, write_json
+from .glm_profile import HostLedger, profile_context, write_json, glm_flat_activation_code
 
 
 def recorded_moe_pair(block, head, dispatched, weights, original, *, dims, activation, layer, prefix):
+    activation_code=glm_flat_activation_code(activation)
     mesh=block.mesh_device
     assert tuple(mesh.shape)==(8,4) and block.splits==1 and block.resources.config.chunk_tokens==5120
     out=Path(os.environ['GLM_PROFILE_OUT'])/f'recorded-moe-L{layer}-p{prefix}'
@@ -33,7 +34,7 @@ def recorded_moe_pair(block, head, dispatched, weights, original, *, dims, activ
     def experts():
         return api.flat_routed_expert(dispatched,head.counts,head.regions,
             weights.expert_ids,weights.gate_up,weights.down,done,
-            dims.routed_expert_hidden_dim,kw['max_tokens_per_expert'],activation=activation,pin=1,
+            dims.routed_expert_hidden_dim,kw['max_tokens_per_expert'],activation=activation_code,pin=1,
             token_index=head.token_index,x_pages_per_row=dims.routed_width//dispatched.shape[-1],
             y_row_major=True,down_fp32=True,layout=kw['layout'],output=flat)
     def rec():
@@ -68,6 +69,7 @@ def recorded_moe_pair(block, head, dispatched, weights, original, *, dims, activ
             source_commit=os.environ['GLM_PROFILE_SOURCE_COMMIT'],flat_plan=plan.as_dict(),
             splits=block.splits,accumulators=block.accumulators,row_blocks=head.row_blocks,
             real_routes=True,real_weights=True,identical_buffers=True,
+            activation_name=activation,native_activation_code=activation_code,
             rec_vs_model_numerics='bitwise PASS before and after trace',
             standalone_numerics='requires separate flat accuracy tests; not proven by REC equality',
             differences=['standalone DRAM result versus fused combine handoff', 'compare actual factory plans'],
