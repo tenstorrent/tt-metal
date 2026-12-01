@@ -32,6 +32,7 @@ void bind_embedding(nb::module_& mod) {
             layout (ttnn.Layout): the layout of the output tensor. Defaults to `ttnn.ROW_MAJOR_LAYOUT`.
             embeddings_type (ttnn.EmbeddingsType): the type of embeddings. Defaults to `ttnn._ttnn.operations.embedding.EmbeddingsType.GENERIC`.
             dtype (ttnn.DataType, optional): the data type for the output tensor. Defaults to `None`.
+            runtime_rows (bool, optional): with a TILE_LAYOUT output and an interleaved output and weight table, derive the per-core rows on device so one program serves every index length and table row count (an interleaved TILE_LAYOUT table is then converted by the native untilize the same way). Defaults to `False`.
             max_grid (ttnn.CoreCoord, optional): bring-up option (ttnn/ttnn/bringup/embedding, a fork of
                 ttnn.embedding), default None (the device's whole compute grid, the source op). An interleaved
                 output's work split runs on the rectangle (0, 0) .. (max_grid - 1) of the grid
@@ -60,6 +61,7 @@ void bind_embedding(nb::module_& mod) {
         nb::arg("dtype").noconvert() = nb::none(),
         nb::arg("memory_config") = nb::none(),
         nb::arg("output_tensor").noconvert() = nb::none(),
+        nb::arg("runtime_rows") = false,
         nb::arg("max_grid") = nb::none(),
         nb::arg("server_start") = nb::none(),
         nb::arg("server_valid") = nb::none(),

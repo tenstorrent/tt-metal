@@ -18,6 +18,9 @@ struct EmbeddingParams {
     bool tilized = false;
     EmbeddingsType embeddings_type = EmbeddingsType::GENERIC;
     std::optional<uint32_t> pad_token;
+    // Fused tilized gather with an interleaved output: derive the per-core rows on device so one
+    // program serves every index length and table row count. Default: main's host split.
+    bool runtime_rows = false;
     // Bring-up option max_grid (deepseek_v41_flash_d_p FIX.15, agent rule 18: at most 110 Tensix cores an op on a
     // Galaxy): an interleaved output's work split runs on the rectangle (0, 0) .. (max_grid.x - 1, max_grid.y - 1)
     // of the device's compute grid. Default (none) = the whole grid (the source op). Part of the program hash.
@@ -32,10 +35,11 @@ struct EmbeddingParams {
     uint32_t server_start = 0;
     uint32_t server_valid = 0;
 
-    static constexpr auto attribute_names =
-        std::forward_as_tuple("output_mem_config", "tilized", "embeddings_type", "pad_token", "max_grid", "clamp_max");
+    static constexpr auto attribute_names = std::forward_as_tuple(
+        "output_mem_config", "tilized", "embeddings_type", "pad_token", "runtime_rows", "max_grid", "clamp_max");
     auto attribute_values() const {
-        return std::forward_as_tuple(output_mem_config, tilized, embeddings_type, pad_token, max_grid, clamp_max);
+        return std::forward_as_tuple(
+            output_mem_config, tilized, embeddings_type, pad_token, runtime_rows, max_grid, clamp_max);
     }
 };
 

@@ -1774,3 +1774,10 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - 02:56 RAM trend: driver-unaccounted host RAM 36.8 GiB (2.5 after boot 16:16; +34 GiB over ~20 device opens since). Used 273 / avail 99 GB with a 21-layer model resident. P1.4 agent in its packed/perf units (cross-branch 0/91 vs P1.3, determinism 0).
 - 03:12 P1.4 PASS -> 424d0b20cd7, ACCEPTED: cap-only forks retired (nlp_concat_heads, slice_write, nlp_create_qkv_heads), max_grid off data-movement ops, 11x10 kept on matmuls / fused-matmul ops, settings / cores / bringup-engineer.md 'matmuls only'; 0/91 layer records differ vs P1.3. Perf vs P1.3 -1.4..+0.8 except FLAG 4x2k p1024000 +2.7 (history_gather 0.25 -> 5.28; P1.4 touched high_bw_all_gather's grid): judged on P1.5a's ladder (same rung, P1.4's gather code); stays high -> fix task.
 - 03:26 P1.4b PASS -> ae73459b7a8: 5120 0/91 vs P1.2b; 5120 ladder device -0.1..-0.8 (data movement on 12x10). Step 4 done. P1.5a next.
+- 04:14 P1.5a PASS -> 16f97f77dbd, ACCEPTED (update_padded_kv_cache re-synced to main, tests/test_upkv_resync.py; 91 layer
+  records). P1.4's flag (4x2k p1024000) was noise: 119.95 at P1.5a (EH.L 120.86). New flags 4x1792s p131072 / p1024000
+  are history_gather again. history_gather is pre-existing jitter, not a regression: per task (median / max ms over the
+  rungs, 4x2k | 4x1792s): NC.10 0.80/4.69 | 1.40/5.08 (pre-rebase), EH.L 0.18/1.12 | 0.44/1.20 (a quiet run), P1.1..P1.5a
+  medians 0.17..0.92, max 1.0..5.3. Regression judgement from here: device ms with AND without history_gather; the final
+  table shows both.
+- 04:26 RAM trend: unaccounted 44.3 GiB (36.8 at 02:56, 2.5 after boot); avail 85 GB with a model loaded. Reboot needed when avail with a model falls toward ~40 GB (est. ~6-8 more device-open cycles at this rate); will flag to the owner before.

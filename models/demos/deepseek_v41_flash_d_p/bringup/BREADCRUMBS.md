@@ -804,3 +804,62 @@
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.5a --spec $BRINGUP_SPEC --check`; op check:
   `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh
   --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_upkv_resync.py"`.
+
+## P1.5b (perf.1): re-sync ttnn.bringup.embedding to main d8954a394ca (keep the server order; #66604, Metal 2, runtime rows)
+- Expected saving a chunk (written before measuring): device ~0 (+-0.01 ms). The model makes ~1 TILE embedding a chunk
+  (tt/model.embed, ~35 us device) and ~2-3 ROW_MAJOR server-row gathers a window / compressor layer. #66604 only saves
+  DRAM reads on runs of equal ids inside a 32-row block (real text: rare; the clamped pad tail of a short chunk: a run).
+  Host ~0 (the same programs and runtime-arg overrides; upstream's custom program hash adds no work on our paths).
+  Values: bit-identical expected (a repeated row is a local copy of the same bytes).
+- Check before any full load: needs the full model only for the gate (cross-branch record, ladder); the op itself is
+  checked at op level on the held mesh first (tests/test_emb_resync.py, 0 model loads).
+- Plan's 'main since' re-checked on the rebased tree: the source moved by 9 commits since the 107f838f379 sync, not just
+  "Metal 2, runtime rows, #66604". Also #63855 (mesh_buffer()), #66639 (dtype change on an RM output refused), #65497 /
+  #62470 (validation), #63424 / #67012 (header moves; #67012 was already in the fork by hand). All taken (full sync).
+  107f838f379 is not an ancestor of d8954a394ca, but it has no source commit that main lacks (cherry-pick left-only empty).
+- Method (rebase-bringup skill section 3, DS41-419): base / upstream copies made by fork_op.rewrite + isolate_namespaces on
+  a git archive of each SHA under /tmp/p15b (script /tmp/p15b/scripts/mk.py). git merge-file per file: 13 clean, 5 with
+  API-shaped conflicts (the factory variant, the params, the signatures: upstream's runtime_rows first, then the fork's
+  max_grid / server order). One deleted upstream (embeddings_common_metal2.hpp), 5 new (the runtime-rows factory and its
+  kernels).
+- Gotcha (DS41-420): embeddings_tilize.cpp merged CLEAN but wrong. #66604 wrapped the old token loop in `#else` (PADDED /
+  BINARY) and added a two-pass dedup branch for GENERIC. The fork's SERVER_ORDER clamp stayed only in the old loop,
+  while the server order is GENERIC. The clamp is now added before the comparison in both dedup passes, so a pad tail is
+  one fetch.
+- Gotcha: fork_op's namespace rewrite (source ns = ttnn::operations) also turned upstream's new sibling references into
+  `ttnn::operations::bringup::common::hash_spec_without_rows` and `...bringup::data_movement::detail::untilize_force_native`.
+  Restored by hand.
+- Kept: max_grid (the model passes it inside gather-hide regions, tt/cores.dm_grid; DS41-382), plus the server order.
+  max_grid also cuts the new runtime-rows factory's grid. No switch: ab_mode none; an upstream sync has no old path.
+- Hash: upstream's new compute_program_hash hashes EmbeddingParams through attribute_values() on every path but
+  runtime_rows, so server_start / server_valid stay out of the key (DS41-407). runtime_rows is added to attribute_names.
+- Op check (held mesh, 0 model loads): tests/test_emb_resync.py (new, BATCH_SHARED), every case exact vs torch on every
+  chip, 3 repeats bit-identical:
+  - server order at 8192 / 5120: 4 (start, valid) sets, ids past the vocab, runs of repeated ids, whole grid and 11 x 10.
+    Cache growth 0 on new values. Host 65-80 us a warm call.
+  - natural-order TILE.
+  - RM server-row gathers (width 512 / 128 / 32, n 1 / 4).
+  The first run failed all four srv cases (35851 bits off) because the test's server layout was wrong (g mod W). The
+  contract's layout (tt/attention.WindowGeometry.server_rows: the start row holds the head, then the chunk's last intra
+  offsets) is what the kernel reads. The test now uses it.
+- Gate P1.5b --check: PASS (determinism 0; cross_branch_compared_8192 91; 0 builds after warm-up; no_rebuild 1).
+  Layer records bt_p15b_8192 vs bt_p15a_8192: 0 of 91 entries differ (bit-identical).
+- Per-chunk values touched: none new. server_start / server_valid stay common runtime args rewritten on a cache hit
+  (override_runtime_arguments); runtime_rows is off on every model call.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.5b --spec $BRINGUP_SPEC --check`; op check:
+  `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh
+  --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_emb_resync.py"`.
+- Ladder vs P1.5a (8192; phase1_compare, device ms on the slowest chip):
+  - Gate run: 14 of 21 rungs within +-0.5. Flagged: single 524k +0.5 / 1M +0.6, 4x2k 524k +1.2 / 1M +0.7, 4x1792s
+    139k +0.7 / 262k +0.7 / 786k +1.4, all in attention / attn_residual / history_gather. Down: 4x1792s 1M -2.1,
+    single 786k -1.2.
+  - Re-measured once (same env, one process, results in /tmp/p15b/remeasure): single 524k -0.6, 1M -0.2; 4x2k 139k
+    +1.2 (history_gather 0.18 -> 1.56; not flagged in the gate run), 262k -1.1, 524k -0.2, 786k -1.2, 1M +0.6; 4x1792s
+    139k +0.1, 262k +0.9, 524k -0.8, 786k +1.4, 1M -1.8.
+  - Only 4x1792s 786k is flagged in both runs (115.5 -> 116.9; P1.3 / P1.4 115.8). In the same records its resumed
+    chunk is lower than P1.5a's (116.52 -> 115.34 / 115.66), and the move is in the attention core (steady 33.1 ->
+    34.3-34.7, resumed 33.0 -> 33.0-33.4).
+  - The sections that hold this op's calls are flat: kv (window-cache write) 0.33 -> 0.33, compressor 3.00 ->
+    2.98-3.02. The embedding does the same work at every history length, so a cost of its own would show on every rung.
+    Read as noise of the long-context attention, as in P1.5a.
+- Quick A/B (orchestrator measure --task P1.5b, ab_mode none): skip_positions, packed_walls and no_rebuild all rc 0.

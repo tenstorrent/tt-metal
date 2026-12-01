@@ -1,0 +1,85 @@
+{
+ "used": [
+  {
+   "id": "DS41-419",
+   "how": "made the base / upstream mechanical copies with fork_op.rewrite + isolate_namespaces on a git archive of each SHA (no worktree); expected and fixed fork_op's namespace move breaking upstream's new sibling-op references (hash_spec_without_rows, untilize_force_native)",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-382",
+   "how": "kept the fork's max_grid (plan said drop it): the model still passes it inside gather-hide regions via tt/cores.dm_grid",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-407",
+   "how": "checked that upstream's new compute_program_hash still hashes EmbeddingParams through attribute_values, so server_start / server_valid stay out of the key; measured 0 program-cache growth on new values",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-17",
+   "how": "server-order layout for the test's torch reference taken from tt/attention.WindowGeometry.server_rows (the start row: head, then the chunk's last intra offsets)",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "a fork's #ifdef'd kernel change can survive a clean git merge-file only in upstream's new #else, missing on upstream's new branch (added as DS41-420)",
+  "the embedding fork has no tests/cases.py model cases; the model-shape check is tests/test_emb_resync.py"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "an upstream sync; nothing padded, duplicated or inflated (the test's shapes are the model's calls)"
+  }
+ ],
+ "cited_only": [
+  "DS41-420"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "P1.5b",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-01T05:02:52",
+  "head": "16f97f77dbd",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.5b.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/P1.5b.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_emb_resync.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/embedding/CHANGELOG.md",
+   "ttnn/ttnn/bringup/embedding/README.md",
+   "ttnn/ttnn/bringup/embedding/device/embedding_device_operation.cpp",
+   "ttnn/ttnn/bringup/embedding/device/embedding_device_operation.hpp",
+   "ttnn/ttnn/bringup/embedding/device/embedding_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/embedding/device/embedding_program_factory_common.cpp",
+   "ttnn/ttnn/bringup/embedding/device/embedding_program_factory_common.hpp",
+   "ttnn/ttnn/bringup/embedding/device/embeddings_fused_program_factory.cpp",
+   "ttnn/ttnn/bringup/embedding/device/embeddings_fused_runtime_rows_program_factory.cpp",
+   "ttnn/ttnn/bringup/embedding/device/embeddings_fused_runtime_rows_program_factory.hpp",
+   "ttnn/ttnn/bringup/embedding/device/embeddings_rm_program_factory.cpp",
+   "ttnn/ttnn/bringup/embedding/device/embeddings_tilized_indices_program_factory.cpp",
+   "ttnn/ttnn/bringup/embedding/device/kernels/compute/tilize_chunked_runtime_rows.cpp",
+   "ttnn/ttnn/bringup/embedding/device/kernels/dataflow/embedding_ind_tilized.cpp",
+   "ttnn/ttnn/bringup/embedding/device/kernels/dataflow/embeddings.cpp",
+   "ttnn/ttnn/bringup/embedding/device/kernels/dataflow/embeddings_common.hpp",
+   "ttnn/ttnn/bringup/embedding/device/kernels/dataflow/embeddings_common_metal2.hpp",
+   "ttnn/ttnn/bringup/embedding/device/kernels/dataflow/embeddings_tilize.cpp",
+   "ttnn/ttnn/bringup/embedding/device/kernels/dataflow/embeddings_tilize_reader_runtime_rows.cpp",
+   "ttnn/ttnn/bringup/embedding/device/kernels/dataflow/embeddings_tilize_writer_runtime_rows.cpp",
+   "ttnn/ttnn/bringup/embedding/embedding.cpp",
+   "ttnn/ttnn/bringup/embedding/embedding.hpp",
+   "ttnn/ttnn/bringup/embedding/embedding_nanobind.cpp",
+   "ttnn/ttnn/bringup/embedding/sources.cmake"
+  ]
+ }
+}
