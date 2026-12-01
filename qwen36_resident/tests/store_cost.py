@@ -67,9 +67,9 @@ def main():
         pp.capture()
         m.reset()
         eng = RowsEngine(m, pp, emb, vocab, d.vocab_chip, B, 1024, mesh=mesh)
-        cache = PrefixCache(int(60e9))
         slot = 0
         for P in lengths:
+            cache = PrefixCache(int(60e9))  # (a fresh cache per length: a shorter run's entries are prefixes of these)
             res = {"store": [], "none": []}
             for rep in range(a.reps + 1):
                 for what in ("store", "none"):
