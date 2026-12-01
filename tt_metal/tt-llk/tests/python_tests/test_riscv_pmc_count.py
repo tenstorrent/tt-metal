@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""The RISC-V monitor of every TRISC counts a loop of known length: run with --perf-riscv-pmc."""
+"""The RISC-V monitor of every TRISC counts a loop of known length: run with --perf-riscv-pmc. The Blackhole LLK perf leg runs
+it (run_llk_perf_blackhole.sh)."""
 
 import pytest
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
@@ -84,14 +85,13 @@ def test_riscv_pmc_counts_a_known_loop(monkeypatch):
         short_wall = int(frame[frame["marker"] == "INIT"]["duration"].iloc[0])
         long_wall = int(frame[frame["marker"] == "TILE_LOOP"]["duration"].iloc[0])
         report.append(
-            f"{bank}: instructions {short_instructions}/{long_instructions}, cycles {short_cycles}/{long_cycles}, "
+            f"{bank}: instructions {short_instructions}/{long_instructions}, retired {short_retired}/{long_retired}, cycles {short_cycles}/{long_cycles}, "
             f"zone wall {short_wall}/{long_wall}"
         )
-        # The same capture code surrounds both loops, so only the extra iterations remain.
+        # The same capture code surrounds both loops, so only the extra iterations remain, in minstret and in the armed
+        # counter (one that is not zeroed at arm time would add the first zone's whole count).
         assert long_instructions - short_instructions == extra, report[-1]
-        # The armed counter samples one instruction either side of minstret depending on the thread's code, while a
-        # counter that is not zeroed at arm time would add the first zone's whole count.
-        assert abs((long_retired - short_retired) - extra) <= 1, report[-1]
+        assert long_retired - short_retired == extra, report[-1]
         assert (
             short_instructions >= SHORT_ITERATIONS * INSTRUCTIONS_PER_ITERATION
         ), report[-1]

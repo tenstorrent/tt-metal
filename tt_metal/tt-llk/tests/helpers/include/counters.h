@@ -609,11 +609,13 @@ struct riscv_window
     inline __attribute__((always_inline)) void begin()
     {
         llk::perf::riscv::arm(LLK_PERF_RISCV_EV3, LLK_PERF_RISCV_EV4);
+        llk::perf::riscv::drain();
         start = llk::perf::riscv::reference();
     }
 
     inline __attribute__((always_inline)) void end()
     {
+        llk::perf::riscv::drain();
         llk::perf::riscv::sample(start, pmc3, pmc4, cycles, instret);
     }
 
