@@ -112,13 +112,20 @@ def device_params(mesh_shape: tuple[int, ...]) -> dict:
     }
 
 
-def _text_encoder_dir(path: str) -> str:
-    """`path`, or a link to it named `TEXT_ENCODER_DIR_NAME` when it is named otherwise (a checkpoint's `text_encoder/`)."""
+def _text_encoder_dir(path: str, link_root: str | None = None) -> str:
+    """A directory named `TEXT_ENCODER_DIR_NAME` that qwen36 can read the checkpoint from and write its weight cache in
+    (it writes `<dir>/P150x8/...`): `path` itself when it has that name and is writable, else a directory under
+    `link_root` (else a temporary one) holding links to `path`'s files. A server mounts the checkpoint read-only."""
     path = os.path.abspath(path)
-    if os.path.basename(path) == TEXT_ENCODER_DIR_NAME:
+    if os.path.basename(path) == TEXT_ENCODER_DIR_NAME and os.access(path, os.W_OK):
         return path
-    link = os.path.join(tempfile.mkdtemp(prefix="magi2_text_"), TEXT_ENCODER_DIR_NAME)
-    os.symlink(path, link)
+    link = os.path.join(link_root or tempfile.mkdtemp(prefix="magi2_text_"), TEXT_ENCODER_DIR_NAME)
+    os.makedirs(link, exist_ok=True)
+    for name in os.listdir(path):
+        source, target = os.path.join(path, name), os.path.join(link, name)
+        # Files only: a weight cache left in `path` (a directory) may be another mesh's or incomplete.
+        if os.path.isfile(source) and not os.path.lexists(target):
+            os.symlink(source, target)
     return link
 
 
@@ -189,8 +196,11 @@ class Magi2Pipeline:
         weights_dir = weights_dir or os.environ.get("MAGI2_CKPT")
         if not weights_dir or not os.path.isdir(weights_dir):
             raise ValueError(f"MAGI-2 needs weights_dir= or MAGI2_CKPT set to the checkpoint directory; got {weights_dir!r}")
+        cache_dir = cache_dir or os.environ.get("MAGI2_DIT_CACHE")
         text_encoder_dir = text_encoder_dir or os.environ.get("MAGI2_TEXT_ENCODER")
-        text_encoder_dir = _text_encoder_dir(text_encoder_dir or os.path.join(weights_dir, "text_encoder"))
+        # The text encoder's weight cache goes beside the DiT's, so a server keeps it across restarts.
+        text_cache_root = os.path.join(os.path.dirname(os.path.abspath(cache_dir)), "magi2_text_encoder") if cache_dir else None
+        text_encoder_dir = _text_encoder_dir(text_encoder_dir or os.path.join(weights_dir, "text_encoder"), text_cache_root)
         preset = resolve_mesh_preset(tuple(mesh_device.shape))
         pipeline = cls(
             mesh_device,
@@ -200,7 +210,7 @@ class Magi2Pipeline:
             num_links=preset["num_links"] if num_links is None else num_links,
             text_encoder_dir=text_encoder_dir,
         )
-        pipeline.load_transformer(cache_dir or os.environ.get("MAGI2_DIT_CACHE"))
+        pipeline.load_transformer(cache_dir)
         pipeline.load_vae()
         pipeline.load_audio_decoder()
         if warmup:
