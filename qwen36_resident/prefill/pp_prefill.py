@@ -184,6 +184,20 @@ XC_CORES = int(os.environ.get("RESIDENT_PP_XC_CORES", "64"))
 XC_STAGE_TOKENS = int(os.environ.get("RESIDENT_PP_XC_STAGE_TOKENS", "16384"))
 XC_TILE_BYTES = (576, 320)  # (kernels/handoff.cpp kBfp4Tile, kBfp2Tile)
 XC_SLOT_BYTES = 8 * 4096  # (kernels/handoff.cpp kSlots x 4 KB: a transcoding job's pages in one batch)
+# (M1) a prompt's prefix-cache boundary taken on the way instead of stopping there (run / run_from / run_span
+# capture_at=H): as chip p finishes the chunk that ends at H, its GDN states and conv carries are copied chip-locally
+# (kernels/handoff.cpp kind-0 jobs on CAP_CORES cores, the other chips' programs empty) into buffers made before any
+# trace capture (~46 MB a chip: they hold the boundary across tick replays), and handoff(..., captured=True) hands
+# them over in place of the live ones. Default: on with the prefix cache (RESIDENT_PREFIX_CACHE_GB > 0, the batch
+# profile), else off (no buffers: single-user's prefill keeps its DRAM). RESIDENT_PREFIX_CAPTURE=0 / 1 forces it
+PREFIX_CAPTURE = (
+    os.environ.get(
+        "RESIDENT_PREFIX_CAPTURE", "1" if float(os.environ.get("RESIDENT_PREFIX_CACHE_GB", "0")) > 0 else "0"
+    )
+    == "1"
+)
+CAP_CORES = int(os.environ.get("RESIDENT_PP_CAP_CORES", "32"))
+CAP_JOB_PAGES = 16  # (pages a capture job: a state head's 16 tiles; the jobs spread over the cores)
 
 
 def xc_rounds(jobs, pks, stage_addr, bank_bytes, banks):
@@ -387,6 +401,15 @@ class PPPrefill:
             else:
                 self.S[j] = dev(torch.zeros(n, NV, DK, DV), ttnn.float32)
                 self.carry[j] = dev(torch.zeros(n, 1, TILE, CONV_CH), ttnn.bfloat16)
+        # (M1) the capture buffers and their copy jobs (see PREFIX_CAPTURE): here, before any trace capture
+        self._cap = None
+        if PREFIX_CAPTURE and self.S:
+            self._cap = dict(
+                S={j: device_zeros(mesh, [1, NV, DK, DV], ttnn.float32, DRAM) for j in self.S},
+                carry={j: device_zeros(mesh, [1, 1, TILE, CONV_CH], ttnn.bfloat16, DRAM) for j in self.carry},
+                at=None,
+            )
+            self._cap_jobs()
 
         # run_batch's conv-carry staging buffers: per buffer a carry-shaped tensor per GDN stage-layer. Built here, before
         # any trace capture, because they hold data across tick replays: a DRAM buffer allocated after capture can land
@@ -1220,6 +1243,8 @@ class PPPrefill:
         S 12 x 48 x 128 x 128 fp32, x_last of 4 chunk sizes, carry)"""
         self._use(self.C)
         self._span_floor = 0
+        if self._cap is not None:
+            self._cap["at"] = None  # (M1: a boundary captured before belongs to another pass)
         if not HOST_ZERO:
             zero_dram(
                 self.mesh,
@@ -1255,8 +1280,109 @@ class PPPrefill:
                 )
             self._trace_guard.check(full=True)
 
-    def run(self, token_ids, timings=None, chunk=None):
-        """prefill the prompt token_ids [T]: one tick per chunk plus the pipeline drain"""
+    # ------------------------------------------------------------------ (M1) a boundary captured on the way
+    def _cap_jobs(self):
+        """(M1) the capture copies' job table, on device once (in __init__, before any trace capture: a DRAM buffer made
+        later can land on the ticks' intermediates): every GDN stage-layer's S[j] -> its capture buffer (4 KB fp32
+        tiles) and carry[j] -> its (2 KB bf16 tiles), in CAP_JOB_PAGES-page jobs spread over CAP_CORES cores; the same
+        rows on every chip (word 0 its own id: chip-local), a chip's program given counts only when it captures"""
+        from qwen36_resident.model import page_jobs
+
+        cap, mesh, n = self._cap, self.mesh, self.n
+        copies = []
+        for j in self.S:
+            pages, cp = NV * (DK // TILE) * (DV // TILE), CONV_CH // TILE
+            copies += [
+                (self.S[j], q, cap["S"][j], q, min(CAP_JOB_PAGES, pages - q)) for q in range(0, pages, CAP_JOB_PAGES)
+            ]
+            copies += [
+                (self.carry[j], q, cap["carry"][j], q, min(CAP_JOB_PAGES, cp - q), TILE * TILE * 2)
+                for q in range(0, cp, CAP_JOB_PAGES)
+            ]
+        grid = mesh.compute_with_storage_grid_size()
+        K = min(CAP_CORES, grid.x * grid.y)
+        banks = mesh.dram_grid_size().x
+        table, most, tensors = page_jobs(copies, n, K, banks)
+        jobs_t = ttnn.from_torch(
+            torch.from_numpy(table.reshape(n * K * most, 16).copy()),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        cap.update(
+            jobs=jobs_t,
+            io=[jobs_t] + tensors,
+            cores=[ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(K)],
+            counts=[len(range(k, len(copies), K)) for k in range(K)],
+            most=most,
+            banks=banks,
+            pd={},
+        )
+
+    def _cap_copy(self, p):
+        """(M1) chip p's GDN states and conv carries into the capture buffers, queued after the tick just issued (in
+        which chip p finished the boundary's chunk; the next tick's state updates queue after it). The other chips run
+        the program with no jobs"""
+        cap = self._cap
+        pd = cap["pd"].get(p)
+        if pd is None:
+            grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cap["cores"]])
+            cb = lambda idx, total, page, fmt: ttnn.CBDescriptor(  # noqa: E731
+                total_size=total,
+                core_ranges=grid,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=fmt, page_size=page)],
+            )
+            base = cap["jobs"].buffer_address()
+            pd = ttnn.MeshProgramDescriptor()
+            for chip in range(self.n):
+                rt = ttnn.RuntimeArgs()
+                for k, core in enumerate(cap["cores"]):
+                    # (jobs table, jobs, chip, no semaphore, no packets expected, no fabric link either way)
+                    cnt = cap["counts"][k] if chip == p else 0
+                    rt[core.x][core.y] = [base + (k * cap["most"] // cap["banks"]) * 64, cnt, chip, 0, 0, 0, 0]
+                kern = ttnn.KernelDescriptor(
+                    kernel_source=KDIR + "handoff.cpp",
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=grid,
+                    compile_time_args=[],
+                    runtime_args=rt,
+                    config=ttnn.DataMovementConfigDescriptor(
+                        processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
+                    ),
+                )
+                coord = ttnn.MeshCoordinate(0, chip)
+                pd[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(
+                    kernels=[kern],
+                    semaphores=[],
+                    cbs=[cb(0, 8 * 4096, 4096, ttnn.bfloat16), cb(1, 64 * 64, 64, ttnn.uint32)],
+                )
+            cap["pd"][p] = pd
+        ttnn.generic_op(cap["io"], pd)
+
+    def _cap_plan(self, capture_at, c0, C):
+        """(M1) {tick: chips} of a pass whose tick 0 runs chunk c0 on chip 0 (chip p runs chunk c0 + t - p at tick t):
+        chip p finishes chunk capture_at / C - 1 at tick capture_at / C - 1 - c0 + p and is captured right after it"""
+        if self._cap is not None:
+            self._cap["at"] = None  # (set again by the pass that captures, once it has run)
+        if capture_at is None:
+            return {}
+        assert self._cap is not None, "capture_at: no capture buffers (RESIDENT_PREFIX_CAPTURE=0)"
+        assert capture_at % C == 0 and capture_at // C > c0, (capture_at, C, c0)
+        plan = {}
+        for p in range(self.n):
+            plan.setdefault(capture_at // C - 1 - c0 + p, []).append(p)
+        return plan
+
+    @property
+    def can_capture(self):
+        """(M1) whether run / run_from / run_span take capture_at (the buffers exist)"""
+        return self._cap is not None
+
+    def run(self, token_ids, timings=None, chunk=None, capture_at=None):
+        """prefill the prompt token_ids [T]: one tick per chunk plus the pipeline drain. capture_at: (M1) a chunk
+        boundary whose state handoff(..., captured=True) then hands over"""
         import time
 
         T = token_ids.shape[0]
@@ -1265,6 +1391,8 @@ class PPPrefill:
         self._use(chunk or self.pick_chunk(T))
         n, C = self.n, self.C
         chunks = (T + C - 1) // C
+        assert capture_at is None or capture_at < T, (capture_at, T)
+        plan = self._cap_plan(capture_at, 0, C)
         ids = torch.zeros(chunks * C, dtype=torch.int32)
         ids[:T] = token_ids.to(torch.int32)
         shard = ttnn.ShardTensorToMesh(self.mesh, dim=0)
@@ -1286,10 +1414,14 @@ class PPPrefill:
                 ttnn.execute_trace(self.mesh, self.trace_id, cq_id=0, blocking=False)
             else:
                 self._body()
+            for p in plan.get(t, ()):
+                self._cap_copy(p)
             if timings is not None:
                 ttnn.synchronize_device(self.mesh)
                 timings.append((t1 - t0, time.perf_counter() - t1))
         ttnn.synchronize_device(self.mesh)
+        if capture_at is not None:
+            self._cap["at"] = capture_at
         return T
 
     # ------------------------------------------------------------------ a cached prefix (Strata S1)
@@ -1416,12 +1548,13 @@ class PPPrefill:
         ttnn.synchronize_device(self.mesh)
         lap("conv: carries up")
 
-    def run_from(self, token_ids, h, chunk=None, drain=True):
+    def run_from(self, token_ids, h, chunk=None, drain=True, capture_at=None):
         """after load_prefix(model, h, ...): prefill positions h .. T - 1 of token_ids [T] (the whole prompt; its first
         h tokens are not read) — chip 0 starts at chunk h / C and chip p runs chunk h / C + t - p, as run() starts at
         chunk 0 (not run_span: its wavefront continues chunks already in flight). drain False: a split prompt's first
         resumed span (T a whole number of chunks) — the chunks stay in flight and run_span continues them, never
-        below chunk h / C (the floor)"""
+        below chunk h / C (the floor). capture_at: (M1) a chunk boundary past h (a draining pass) whose state
+        handoff(..., captured=True) then hands over"""
         T = token_ids.shape[0]
         assert 0 < h < T <= self.max_len
         self._check_trace_layout()
@@ -1430,6 +1563,8 @@ class PPPrefill:
         assert h % C == 0 and (drain or T % C == 0), (h, T, C)
         c0, chunks = h // C, (T + C - 1) // C
         self._span_chunk, self._span_floor = C, c0
+        assert capture_at is None or (drain and capture_at < T), (capture_at, T, drain)
+        plan = self._cap_plan(capture_at, c0, C)
         ids = torch.zeros(chunks * C, dtype=torch.int32)
         ids[:T] = token_ids.to(torch.int32)
         shard = ttnn.ShardTensorToMesh(self.mesh, dim=0)
@@ -1450,16 +1585,23 @@ class PPPrefill:
                 ttnn.execute_trace(self.mesh, self.trace_id, cq_id=0, blocking=False)
             else:
                 self._body()
+            for p in plan.get(t, ()):
+                self._cap_copy(p)
         ttnn.synchronize_device(self.mesh)
+        if capture_at is not None:
+            self._cap["at"] = capture_at
         return T
 
-    def run_span(self, token_ids, first_chunk, n_tokens, drain=True, chunk=None):
+    def run_span(self, token_ids, first_chunk, n_tokens, drain=True, chunk=None, capture_at=None):
         """resume one prompt's prefill across calls (chunked serving; reset() starts a prompt): feed token_ids,
         the prompt's tokens from position first_chunk * C, as chunks first_chunk, first_chunk + 1, .... n_tokens is
         the prompt length seen so far: until the draining call every fed chunk is full and n_tokens ends on a
         chunk. drain: also run the pipeline drain, after which the state is that of run(prompt[:n_tokens]) with the
         same chunk size. The chunk size must stay the same for the whole prompt. Between calls the pipeline holds
-        the chunks in flight (x_last), the states and the KV scratch; nothing else may use the prefill."""
+        the chunks in flight (x_last), the states and the KV scratch; nothing else may use the prefill.
+        capture_at: (M1) a chunk boundary at or past this call's first chunk (a draining call) whose state
+        handoff(..., captured=True) then hands over — a chip that finished its chunk in an earlier call (chip 0 at
+        the call's first chunk) is captured before the first tick"""
         T = token_ids.shape[0]
         C = chunk or self.C
         if C not in self._geo:
@@ -1486,6 +1628,11 @@ class PPPrefill:
         ids[:T] = token_ids.to(torch.int32)
         shard = ttnn.ShardTensorToMesh(self.mesh, dim=0)
         floor = getattr(self, "_span_floor", 0)  # (a prompt resumed from a cached prefix: no chunk below it)
+        assert capture_at is None or (drain and first_chunk * C <= capture_at < n_tokens), (capture_at, first_chunk, C)
+        plan = self._cap_plan(capture_at, 0, C)
+        for t in sorted(t for t in plan if t < first_chunk):  # (chip 0 at the first chunk: its state is the boundary's)
+            for p in plan[t]:
+                self._cap_copy(p)
         for t in range(first_chunk, chunks + n - 1 if drain else chunks):
             chunk_ids = torch.zeros(n, 1, C, dtype=torch.int32)
             if t < chunks:
@@ -1503,7 +1650,11 @@ class PPPrefill:
                 ttnn.execute_trace(self.mesh, self.trace_id, cq_id=0, blocking=False)
             else:
                 self._body()
+            for p in plan.get(t, ()):
+                self._cap_copy(p)
         ttnn.synchronize_device(self.mesh)
+        if capture_at is not None:
+            self._cap["at"] = capture_at
         return n_tokens
 
     # ------------------------------------------------------------------ several prompts in one pass
@@ -1833,7 +1984,7 @@ class PPPrefill:
         return torch.stack(out), start
 
     # ------------------------------------------------------------------ handoff
-    def handoff(self, model, n_tokens, timings=None, block_table=None, slot=None, from_tokens=0):
+    def handoff(self, model, n_tokens, timings=None, block_table=None, slot=None, from_tokens=0, captured=False):
         """move the state after n_tokens prompt tokens into the resident decode `model` (TP-sharded):
         GDN states and KV caches chip to chip on device (kernels/handoff.cpp), conv histories via the host.
         A verify model (ResidentModel verify) takes the states in slot 0 and the histories at ring step 0.
@@ -1845,6 +1996,8 @@ class PPPrefill:
         from_tokens: the target already holds this prompt's KV below it, byte for byte (a handoff at a boundary of the
         same prefill, or a prefix-cache restore the pipeline was loaded from): only the KV tiles from there are copied
         (the GDN states and conv histories always) — S0-9's V transcoding made the re-copy ~75 ms at 16K tokens.
+        captured: (M1) the GDN states and conv histories of the boundary n_tokens the last pass captured (capture_at),
+        not the live ones; no KV (from_tokens must be n_tokens: the KV below it is the pass's final handoff's).
         timings, if given, gets the seconds of each part"""
         import time
 
@@ -1858,6 +2011,18 @@ class PPPrefill:
 
         self._ho_setup(model)
         jobs, pks = zip(*(self._ho_jobs(model, p, n_tokens, block_table, slot, from_tokens) for p in range(self.n)))
+        extra, carry = (), self.carry
+        if captured:
+            cap = self._cap
+            assert cap is not None and cap["at"] == n_tokens, f"handoff: no boundary captured at {n_tokens}"
+            assert from_tokens == n_tokens, "handoff(captured): the GDN states and conv histories only"
+            remap = {self.S[j].buffer_address(): cap["S"][j].buffer_address() for j in self.S}
+            for jb in jobs:  # (_ho_jobs' rows are copies: the GDN jobs read the capture buffers instead)
+                assert bool((jb[:, 4] == 0).all()), "handoff(captured): a KV job"
+                src = jb[:, 1].clone()
+                for a, b in remap.items():
+                    jb[src == a, 1] = b
+            extra, carry = list(cap["S"].values()), cap["carry"]
         rounds = self._xc_rounds(jobs, pks)  # (S0-9: V through the transcode staging; else one round as is)
         lap("jobs")
         for pre, jb, pk in rounds:
@@ -1865,11 +2030,11 @@ class PPPrefill:
                 self._xc_run(pre)
             lanes = self._ho_lanes(jb, pk)
             jobs_ts = [self._ho_upload(j) for j, _ in lanes]
-            self._ho_copy(model, jobs_ts, lanes, slot)
+            self._ho_copy(model, jobs_ts, lanes, slot, extra_io=extra)
             for t in jobs_ts:
                 ttnn.deallocate(t)
         lap("copy")
-        self._ho_hist(model, n_tokens, slot, self.carry, lap)
+        self._ho_hist(model, n_tokens, slot, carry, lap)
 
     def _ho_lanes(self, jobs, pks):
         """per copy engine (lane) its (jobs per chip, packets per chip): every chip's job list cut into HANDOFF_LINKS

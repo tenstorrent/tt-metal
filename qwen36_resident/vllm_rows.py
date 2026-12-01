@@ -62,6 +62,13 @@ PREFIX_ALONE = int(os.environ.get("RESIDENT_PREFIX_ALONE", "32768"))
 # resumed tokens' rounding only (near ties; the hit already differs from an uncached prefill there). 0: the whole
 # prompt's chunk (A/B)
 RESUME_CHUNK = os.environ.get("RESIDENT_RESUME_CHUNK", "1") == "1"
+# (M1) a prompt that misses the cache stores its last boundary H without stopping there: one pass to the end in which
+# each chip's GDN states and conv carries are copied as it finishes the chunk ending at H (PPPrefill capture_at), then
+# that state is handed into the slot and snapshotted, the final handoff follows, and the entry is built from the
+# snapshot and the pool's KV below H (model.entry_from) — no drain at H, no reload (load_prefix), no second pipeline
+# fill; the prompt's own tokens past H attend to its prefill's KV as an uncached prefill does. Needs the PP's capture
+# buffers (RESIDENT_PREFIX_CAPTURE, default on). 0: the drain + store + reload of before (A/B)
+STORE_CAPTURE = os.environ.get("RESIDENT_STORE_CAPTURE", "1") == "1"
 # Strata S3 (GB of host memory; 0 = off): a request vLLM preempts keeps its decode state in host memory
 # (prefix_cache.SwapStore) and its resume restores it instead of prefilling prompt + output again (needs the plugin's
 # preempt_request hook, vllm-tt-plugin 0c319a7 / c0ec046)
@@ -623,7 +630,18 @@ class ResidentRowsAdapter:
         elif not final:
             eng.prefill_span(tokens[start:end], start // c, end, c)
         else:
-            if start - st["h"] >= PREFIX_CACHE_STEP and start % pc.block == 0:
+            store = start - st["h"] >= PREFIX_CACHE_STEP and start % pc.block == 0
+            if store and start < upto and getattr(eng, "can_capture", False):
+                # (M1) the final span to the end, the boundary at its start captured on the way; its entry after the
+                # final handoff
+                pp.run_span(
+                    torch.as_tensor(tokens[start:upto]), start // c, upto, drain=True, chunk=c, capture_at=start
+                )
+                state = eng._captured(r, start, blocks)
+                pp.handoff(model, upto, block_table=blocks, slot=r, from_tokens=st["h"])
+                if state is not None:
+                    eng._store(tokens, start, r, blocks, st.get("parts"), st["h"], state=state)
+            elif store:
                 # store the final span's start: drain there, hand off, snapshot, reload, on to the end
                 pp.run_span(torch.as_tensor(tokens[start:start]), start // c, start, drain=True, chunk=c)
                 pp.handoff(model, start, block_table=blocks, slot=r, from_tokens=st["h"])
@@ -972,6 +990,22 @@ class RowsEngine:
             return chunk
         return self.pp.pick_resume_chunk(T, h)
 
+    @property
+    def can_capture(self):
+        """(M1) whether a boundary is stored on the way (STORE_CAPTURE and the PP's capture buffers)"""
+        return STORE_CAPTURE and bool(getattr(self.pp, "can_capture", False))
+
+    def _captured(self, r, H, blocks):
+        """(M1) the boundary H the last pass captured, as snapshot staging (model.snapshot_slot's format, no KV): its
+        GDN states and conv history handed into slot r (the KV is the final handoff's), then snapshotted; None when a
+        device allocation fails (no entry: the request goes on uncached)"""
+        try:
+            self.pp.handoff(self.model, H, block_table=blocks, slot=r, from_tokens=H, captured=True)
+            return self.model.snapshot_state(r)
+        except RuntimeError as e:
+            logger.warning(f"prefix cache: no entry at {H} tokens ({str(e)[:160]})")
+            return None
+
     def prefill_whole(self, ids, r, blocks, chunk):
         if self.prefix_cache is not None:
             return self._prefill_cached(ids, r, blocks, chunk)
@@ -984,17 +1018,27 @@ class RowsEngine:
         if self.on_taps is not None:
             self.on_taps(r, lo, n, parts)
 
-    def _store(self, ids, H, r, blocks, parts, lo):
+    def _store(self, ids, H, r, blocks, parts, lo, state=None):
         """a prefix-cache entry of slot r's state at H tokens (its KV staged piece by piece); a device allocation that
         fails (memory) skips the entry — the request goes on uncached rather than the server dying (a 250K store on
-        batch-dflash2, ~45 MB free next to its two builds, crashed the engine before the pieces, 2026-11-24)"""
+        batch-dflash2, ~45 MB free next to its two builds, crashed the engine before the pieces, 2026-11-24).
+        state: (M1) the boundary's recurrent state as snapshot staging (_captured) — the slot has moved past H, the
+        pool's KV below H is the entry's"""
         try:
             t0 = time.perf_counter()
             parent = self._parent(r, H)
             if not self._reserve(self.prefix_cache, H, parent):
+                if state is not None:
+                    import ttnn
+
+                    for k in ("state", "hist"):
+                        ttnn.deallocate(state[k])
                 logger.info(f"prefix cache: no entry at {H} tokens (larger than its budget); {self.tier_line()}")
                 return
-            host = self.model.snapshot_to_host(self.model.snapshot_slot(r, n_tokens=H, table=blocks, parent=parent))
+            if state is not None:
+                host = self.model.entry_from(self.model.snapshot_to_host(state), blocks, H, parent=parent)
+            else:
+                host = self.model.snapshot_to_host(self.model.snapshot_slot(r, n_tokens=H, table=blocks, parent=parent))
             nb = self._entry_bytes(host, parts, lo, H)
             self._built(H, nb)
             self.prefix_cache.insert(ids, H, host, nb, shared=_kv_shared(host))
@@ -1096,6 +1140,25 @@ class RowsEngine:
                 logger.warning(f"prefix cache: restore at {h} tokens failed ({str(e)[:160]}); prefilling from 0")
                 h = h0 = 0
                 entry_parts = None
+        if H > h and H < n and self.can_capture:
+            # (M1) one pass to the end, the boundary captured on the way; its entry after the final handoff
+            if h:
+                pp.load_prefix(model, h, slot=r, block_table=blocks)
+                lap("load_prefix (hit)")
+                pp.run_from(ids_t, h, chunk=self.resume_chunk(n - h, h, chunk), capture_at=H)
+            else:
+                pp.reset()
+                pp.run(ids_t, chunk=chunk, capture_at=H)
+            lap("prefill (the boundary captured)")
+            state = self._captured(r, H, blocks)
+            lap("captured state: into the slot, snapshot")
+            pp.handoff(model, n, block_table=blocks, slot=r, from_tokens=h)  # (the slot holds KV < h: restored)
+            lap("handoff")
+            self._taps(r, h0, n, entry_parts)
+            if state is not None:
+                self._store(ids, H, r, blocks, entry_parts, h0, state=state)
+                lap("entry: to host")
+            return
         if H > h and H < n:
             if h:  # (the cached prefix, then on to the new boundary)
                 pp.load_prefix(model, h, slot=r, block_table=blocks)
