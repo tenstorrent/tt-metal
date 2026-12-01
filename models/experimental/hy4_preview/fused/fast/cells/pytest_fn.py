@@ -3,7 +3,7 @@
 
 """Cell ``pytest``: ANY one-chip test function of the candidate's tree, run as it is on the window's open device.
 
-Nothing is resident and nothing is re-implemented: the test file is loaded from the CANDIDATE's root as a fresh
+Nothing is resident and nothing is re-implemented: the test file is loaded from the CANDIDATE's snapshot as a fresh
 module at every request and its function is called with the device (and ``args``); it builds its inputs and its
 references itself, as in a cold job. What the request saves is the process: Python, the ttnn import, the device
 open and close, and every stock program the test's reference chains already put into the program cache. The verdict
@@ -81,7 +81,7 @@ class PyTest:
         try:
             for dotted in opts["modules"]:
                 rel = dotted.replace(".", "/") + ".py"
-                assert os.path.isfile(candidate.path(rel)), f"{dotted}: no {rel} under the candidate's root"
+                assert os.path.isfile(candidate.path(rel)), f"{dotted}: {rel} is not in the bundle"
                 parent, _, leaf = dotted.rpartition(".")
                 package = importlib.import_module(parent)
                 replaced.append((dotted, sys.modules.get(dotted), package, leaf, getattr(package, leaf, None)))

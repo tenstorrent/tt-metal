@@ -84,6 +84,9 @@ def main() -> int:
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--start", action="store_true")
     ap.add_argument("--quiet", action="store_true", help="only the verdict and metric lines")
+    ap.add_argument(
+        "--strict", action="store_true", help="after the request: program cache cleared, allocator against the floor"
+    )
     args = ap.parse_args()
 
     if args.status:
@@ -100,6 +103,7 @@ def main() -> int:
         prio=args.prio,
         opts=dict(kv.split("=", 1) for kv in args.opt),
         budget_s=args.budget,
+        strict=args.strict,
     )
     t0 = time.time()
     reply = ask(msg, args.timeout)

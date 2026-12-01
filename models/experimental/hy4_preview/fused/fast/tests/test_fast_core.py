@@ -21,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 def _core():
     if "hy4_fast_core_under_test" in sys.modules:
         return sys.modules["hy4_fast_core_under_test"]
+    os.environ["HY4_FAST_SNAP"] = tempfile.mkdtemp(prefix="hy4fast_snap_")
     saved = sys.modules.get("ttnn")
     sys.modules["ttnn"] = types.ModuleType("ttnn")
     try:
@@ -52,15 +53,18 @@ def test_candidate_hash_and_modules():
         _tree(a, text, "int x;")
         _tree(b, text, "int x;")
         ca, cb = core.Candidate(a, patterns), core.Candidate(b, patterns)
-        assert ca.sha == cb.sha and len(ca.files) == 2  # (the same content under another root: the same hash)
-        ma, mb = ca.module("pkg/prog.py"), cb.module("pkg/prog.py")
-        assert ma is not mb and str(ma.KERNEL_DIR).startswith(ca.root) and str(mb.KERNEL_DIR).startswith(cb.root)
-        assert core.Candidate(a, patterns).module("pkg/prog.py") is ma  # (one module object a content)
-        _tree(a, text.replace("VALUE = 1", "VALUE = 2"), "int x;")
+        # the same content under another root: the same hash, the same snapshot, the same module object
+        assert ca.sha == cb.sha and ca.snap == cb.snap and len(ca.files) == 2
+        ma = ca.module("pkg/prog.py")
+        assert cb.module("pkg/prog.py") is ma and str(ma.KERNEL_DIR) == os.path.join(ca.snap, "pkg", "kernels")
+        assert open(ca.path("pkg/kernels/k.cpp")).read() == "int x;"
+        _tree(a, text.replace("VALUE = 1", "VALUE = 2"), "int x;")  # (the root edited IN PLACE)
         c2 = core.Candidate(a, patterns)
-        assert c2.sha != ca.sha and c2.module("pkg/prog.py").VALUE == 2 and ma.VALUE == 1
+        assert c2.sha != ca.sha and c2.snap != ca.snap and c2.module("pkg/prog.py").VALUE == 2 and ma.VALUE == 1
         _tree(a, text, "int y;")  # (only a kernel changed)
-        assert core.Candidate(a, patterns).sha not in (ca.sha, c2.sha)
+        c3 = core.Candidate(a, patterns)
+        assert c3.snap not in (ca.snap, c2.snap) and open(c3.path("pkg/kernels/k.cpp")).read() == "int y;"
+        assert open(ca.path("pkg/kernels/k.cpp")).read() == "int x;"  # (the earlier snapshot is what it was)
         open(os.path.join(a, "pkg", "kernels", "extra.h"), "w").write("// a new header\n")
         assert len(core.Candidate(a, patterns).files) == 3
         try:

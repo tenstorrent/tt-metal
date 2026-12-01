@@ -75,10 +75,11 @@ class Session:
         self.device = None
         self.cells = {}
         self.home = os.getcwd()
-        self.content = {}  # (cell, root) -> the bundle hash this process last built that root's kernels from
-        self.active = {}  # "cwd" cells: cell -> (root, hash) the cached program was built from
+        self.cwd_snap = None  # the snapshot the cached STOCK programs of "cwd" cells were built under
         self.served = 0
         self.dead = None
+        self.floor = None  # the allocator's state with the resident tensors only (an EMPTY program cache)
+        self.floor_of = None  # what was resident when it was taken
 
     # -------------------------------------------------------------------------------------------- device
     def ensure(self, profile: str):
@@ -124,6 +125,15 @@ class Session:
 
         from . import core
 
+        if self.floor is not None:
+            # the window's last word on what its requests left behind: an empty program cache against the floor
+            try:
+                final = self.at_floor()
+            except Exception as e:  # noqa: BLE001
+                final = dict(restored=None, error=str(e)[:300])
+            print(f"[fast] at the window's close, program cache cleared: allocator at its floor: {final}", flush=True)
+            self.chan.send({"event": "final", "baseline": final, "served": self.served})
+            self.floor = self.floor_of = None
         for cell in self.cells.values():
             try:
                 cell.teardown()
@@ -134,8 +144,7 @@ class Session:
         core.collect()
         device, profile = self.device, self.profile
         self.device = self.profile = None
-        self.content.clear()
-        self.active.clear()
+        self.cwd_snap = None
         if profile == "mesh":
             import conftest
 
@@ -148,35 +157,64 @@ class Session:
             ttnn.close_device(device)
         self.chan.send({"event": "closed"})
 
+    def resident(self):
+        """What is resident now, as a value: per cell its sizes (and whether its weights are up)."""
+        return tuple(
+            (
+                name,
+                tuple(sorted(str(k) for k in getattr(cell, "sizes", {}))),
+                getattr(cell, "weights", None) is not None,
+            )
+            for name, cell in sorted(self.cells.items())
+        )
+
+    def take_floor(self):
+        """A cached program owns DRAM (its kernels' binaries), so "nothing left behind" is only decidable with an empty
+        program cache: the floor is the allocator's state with the resident tensors and no cached program."""
+        import ttnn
+
+        from . import core
+
+        self.device.clear_program_cache()
+        self.cwd_snap = None
+        core.collect()
+        ttnn.synchronize_device(self.device)
+        self.floor, self.floor_of = core.memory_state(self.device), self.resident()
+
+    def at_floor(self) -> dict:
+        """Clear the program cache and compare the allocator with the floor."""
+        import ttnn
+
+        from . import core
+
+        self.device.clear_program_cache()
+        self.cwd_snap = None
+        core.collect()
+        ttnn.synchronize_device(self.device)
+        now = core.memory_state(self.device)
+        out = dict(restored=now == self.floor, allocated={k: v[0] for k, v in now.items()})
+        if not out["restored"]:
+            out.update(floor=self.floor, now=now)
+        return out
+
     def programs(self) -> int:
         count = getattr(self.device, "num_program_cache_entries", None)
         return int(count()) if count is not None else -1
 
     # -------------------------------------------------------------------------------------------- caches
     def admit(self, cell, candidate) -> dict:
-        """Make the process's caches fit the candidate: what was cleared, and why."""
-        import ttnn
-
-        from . import core
-
-        slot = (cell.name, candidate.patterns)  # (a cell whose bundle depends on the request: one entry a bundle)
-        key = slot + (candidate.root,)
-        known = self.content.get(key)
-        changed = known is not None and known != candidate.sha  # (this root's files were edited in place)
-        other = cell.kind == "cwd" and self.active.get(slot) not in (None, (candidate.root, candidate.sha))
-        out = dict(program_cache_cleared=False, kernel_cache_cleared=False)
-        if changed or other:
-            self.device.clear_program_cache()
-            self.active.clear()  # (every root's programs are gone: made again from the ELFs on disk when asked for)
-            out["program_cache_cleared"] = True
-            out["why"] = "the root's files changed" if changed else "the cached program was built from another root"
-        if changed:
-            ttnn.device.ClearKernelCache()
-            core.Candidate.forget_modules()
-            out["kernel_cache_cleared"] = True
-        self.content[key] = candidate.sha
+        """Make the program cache fit the candidate. A "path" cell's programs name their kernels by absolute paths
+        inside the candidate's snapshot: nothing to do, ever. A "cwd" cell's stock ops name theirs relative to the
+        working directory, and the op's program-cache key does not contain it: the cache is cleared whenever the stock
+        programs in it were built under another snapshot. (The kernels' ELFs are per snapshot on the disk and in the
+        process: no kernel cache is ever cleared.)"""
+        out = dict(program_cache_cleared=False)
         if cell.kind == "cwd":
-            self.active[slot] = (candidate.root, candidate.sha)
+            if self.cwd_snap not in (None, candidate.snap):
+                self.device.clear_program_cache()
+                out["program_cache_cleared"] = True
+                out["why"] = "the cached stock programs were built from another snapshot"
+            self.cwd_snap = candidate.snap
         return out
 
     # -------------------------------------------------------------------------------------------- a request
@@ -197,22 +235,28 @@ class Session:
             assert mode in ("check", "perf", "both"), f"mode {mode!r}"
             opts = cls.parse(req.get("opts") or {})
             candidate = core.Candidate(req["root"], cls.bundle_for(opts) if hasattr(cls, "bundle_for") else cls.bundle)
-            reply.update(root=candidate.root, bundle=candidate.sha[:16], files=len(candidate.files))
+            reply.update(
+                root=candidate.root, bundle=candidate.sha[:16], files=len(candidate.files), snap=candidate.snap
+            )
             reply["open_s"] = round(self.ensure(cls.profile), 3)
             cell = self.cells.get(cls.name)
             if cell is None:
                 cell = self.cells[cls.name] = cls()
             t0 = time.perf_counter()
             cell.setup(self, opts)
+            if self.floor is None or self.floor_of != self.resident():
+                self.take_floor()  # (the setup's reference chains go from the program cache with it)
             reply["setup_s"] = round(time.perf_counter() - t0, 3)
+            reply["caches"] = self.admit(cell, candidate)
             ttnn.synchronize_device(self.device)
             before = core.memory_state(self.device)
             programs = self.programs()
-            reply["caches"] = self.admit(cell, candidate)
             scope = core.Scope(self.device)
             result = core.Result()
             t0 = time.perf_counter()
-            os.chdir(candidate.root)
+            # a "cwd" cell's stock ops find the candidate's kernels through the working directory (kernels the snapshot
+            # does not hold: TT_METAL_KERNEL_PATH = the server's tree, window.sh); a "path" cell stays at home
+            os.chdir(candidate.snap if cell.kind == "cwd" else self.home)
             try:
                 cell.run(self, candidate, mode, opts, scope, result)
             finally:
@@ -258,11 +302,29 @@ class Session:
             if "caches" in reply and self.device is not None:
                 ttnn.synchronize_device(self.device)
                 after = core.memory_state(self.device)
-                restored = after == before
-                reply["baseline"] = dict(restored=restored, allocated={k: v[0] for k, v in after.items()})
-                if not restored:
-                    reply["baseline"]["before"] = before
-                    reply["baseline"]["after"] = after
+                grown = self.programs() - programs
+                if after == before:
+                    reply["baseline"] = dict(restored=True, allocated={k: v[0] for k, v in after.items()})
+                elif grown > 0 and not req.get("strict"):
+                    # programs entered the cache and own DRAM: not decidable here (``strict``, a later cached
+                    # request of the same candidate, and the window's close decide it)
+                    reply["baseline"] = dict(
+                        restored=None,
+                        grew=dict(
+                            programs=grown,
+                            **{
+                                k: [after[k][0] - before[k][0], after[k][2].split(":")[0]]
+                                for k in after
+                                if after[k] != before[k]
+                            },
+                        ),
+                        allocated={k: v[0] for k, v in after.items()},
+                    )
+                else:
+                    reply["baseline"] = dict(restored=False, before=before, after=after)
+                if req.get("strict"):
+                    reply["baseline"] = dict(self.at_floor(), strict=True)
+                if reply["baseline"]["restored"] is False:
                     reply["window_end"] = "the allocator did not return to its state before the request"
             if problems:
                 reply["cleanup"] = problems

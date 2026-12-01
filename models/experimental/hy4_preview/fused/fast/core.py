@@ -6,7 +6,8 @@ scope of a request (everything it allocated, freed whatever happens), the alloca
 the comparison in every bit, a trace's capture and timing.
 
 A CANDIDATE is a tree's root (a kernel-agent slot, a worktree, the server's own tree). A cell names the files of that
-tree its programs are built from (the BUNDLE); their content hash decides whether the process's caches may be used.
+tree its programs are built from (the BUNDLE); they are copied to a directory named by their content hash and built
+from there (``Candidate``).
 """
 
 from __future__ import annotations
@@ -41,9 +42,20 @@ def is_hang(text: str) -> bool:
 
 
 # ------------------------------------------------------------------------------------------------- candidate
+SNAP = os.environ.get("HY4_FAST_SNAP", "/mnt/data/zni/hy4/kernel/fast-snap")
+
+
 class Candidate:
-    """The files ``patterns`` (globs relative to ``root``) of a tree: their sorted list and one SHA-256 over
-    (relative path, content) of each."""
+    """The files ``patterns`` (globs relative to ``root``) of a tree, as a SNAPSHOT named by their content.
+
+    A live process can never run a kernel that was edited in place: the program cache is keyed by the kernel's path,
+    the JIT build key by the path and the directory of the resolved source, and tt_metal/llrt keeps every ELF it has
+    read in a process-wide map keyed by the ELF's path that nothing clears (``binary_cache``): a kernel rebuilt under
+    the same key is read from that map, not from the disk. So the candidate's files are COPIED to
+    ``SNAP/<sha>/<relative path>`` (sha: SHA-256 over every file's relative path and content) and everything is built
+    from there: another content is another path, another key, another ELF; the same content is the same path from
+    whichever root it came, so its programs and ELFs are shared.
+    """
 
     _modules: dict = {}
     _serial = 0
@@ -55,23 +67,41 @@ class Candidate:
         files = set()
         for pattern in patterns:
             files.update(p for p in glob.glob(os.path.join(self.root, pattern), recursive=True) if os.path.isfile(p))
-        self.files = sorted(files)
-        assert self.files, f"{self.root}: none of {list(patterns)} exists there"
-        h = hashlib.sha256()
-        for path in self.files:
-            rel = os.path.relpath(path, self.root).encode()
+        assert files, f"{self.root}: none of {list(patterns)} exists there"
+        h, content = hashlib.sha256(), []
+        for path in sorted(files):
+            rel = os.path.relpath(path, self.root)
             with open(path, "rb") as f:
                 data = f.read()
-            h.update(len(rel).to_bytes(4, "little") + rel + len(data).to_bytes(8, "little") + data)
+            h.update(len(rel).to_bytes(4, "little") + rel.encode() + len(data).to_bytes(8, "little") + data)
+            content.append((rel, data))
+        self.files = [rel for rel, _ in content]
         self.sha = h.hexdigest()
+        self.snap = os.path.join(SNAP, self.sha[:24])
+        if not os.path.isdir(self.snap):
+            tmp = f"{self.snap}.tmp{os.getpid()}"
+            for rel, data in content:  # (the bytes that were hashed, not a second read)
+                dest = os.path.join(tmp, rel)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                with open(dest, "wb") as f:
+                    f.write(data)
+            try:
+                os.rename(tmp, self.snap)
+            except OSError:  # (another window made it meanwhile)
+                import shutil
+
+                shutil.rmtree(tmp, ignore_errors=True)
+                assert os.path.isdir(self.snap), self.snap
 
     def path(self, rel: str) -> str:
-        return os.path.join(self.root, rel)
+        """A bundle file IN THE SNAPSHOT."""
+        return os.path.join(self.snap, rel)
 
     def module(self, rel: str):
-        """The candidate's Python file ``rel`` as a module of its own (its ``__file__`` is the candidate's, so a
-        ``Path(__file__).parent / "kernels"`` in it names the candidate's kernels). One module object per content."""
-        key = (self.root, rel, self.sha)
+        """The candidate's Python file ``rel`` as a module of its own, loaded from the snapshot (its ``__file__`` is
+        the snapshot's, so a ``Path(__file__).parent / "kernels"`` in it names the snapshot's kernels). One module
+        object per content."""
+        key = (self.snap, rel)
         mod = Candidate._modules.get(key)
         if mod is None:
             Candidate._serial += 1

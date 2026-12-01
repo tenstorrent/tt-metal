@@ -395,6 +395,9 @@ class Fastd:
             log(f"window {self.windows}: device open ({msg.get('profile')}) in {msg.get('s')} s")
         elif event == "closed":
             w["device_open"] = False
+        elif event == "final":
+            w["final"] = msg.get("baseline")
+            log(f"window {self.windows}: at its close, program cache cleared, the allocator at its floor: {w['final']}")
         elif event == "reply" and self.inflight is not None:
             req, sent = self.inflight["req"], self.inflight["sent"]
             self.inflight = None
@@ -455,7 +458,13 @@ class Fastd:
         self.worker = None
         age = time.monotonic() - w["t0"]
         self.last_window = dict(
-            n=self.windows, rc=rc, served=w["served"], age_s=round(age, 1), why=w["closing"], log=w["log"]
+            n=self.windows,
+            rc=rc,
+            served=w["served"],
+            age_s=round(age, 1),
+            why=w["closing"],
+            log=w["log"],
+            final=w.get("final"),
         )
         log(f"window {self.windows} ended: rc {rc}, {w['served']} requests, {age:.1f} s, why: {w['closing']}")
         if self.inflight is not None:

@@ -18,6 +18,8 @@ cd "$tree" || exit 2
 source /mnt/data/zni/hy4/tt-metal/python_env/bin/activate
 export TT_METAL_HOME=$BUILD TT_METAL_RUNTIME_ROOT=$BUILD PYTHONPATH=$tree:$BUILD/ttnn:$BUILD/tools
 export TT_METAL_CACHE=${HY4_FAST_JIT:-/mnt/data/zni/hy4/kernel/jit-cache-fast}
+# kernels a candidate's snapshot does not hold are the tree's (a relative kernel path resolves: cwd, this, the root)
+export TT_METAL_KERNEL_PATH=$tree
 export ARCH_NAME=blackhole LOGURU_DIAGNOSE=NO PYTHONDONTWRITEBYTECODE=1
 export HY4_HF_MODEL=/mnt/data/zni/models/Hy4-preview HY4_GOLDEN_DIR=/mnt/data/zni/hy4/golden_interleaved
 export HY4_ROPE_PAIRING=interleaved HY4_KTREE=$tree
