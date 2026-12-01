@@ -168,8 +168,40 @@ def test_slice_dim_gates_the_worst_pcc_slice(expect_error) -> None:
     expected = torch.stack([100.0 * signal, signal])  # a large correct head next to a small one
     actual = torch.stack([100.0 * signal, -signal])  # the small head is anti-correlated
     assert measure_accuracy(expected, actual, name="t", pcc_threshold=0.999, nrmse_threshold=None).pcc > 0.999
-    with expect_error(AssertionError, "worst slice 1 along dim 0"):
+    with expect_error(AssertionError, "t PCC -1.000000 at slice 1 of 2 along dim 0 < 0.999"):
         assert_accurate(expected, actual, name="t", pcc_threshold=0.999, nrmse_threshold=None, slice_dim=0)
+
+
+def test_pcc_threshold_none_skips_the_pcc_gate() -> None:
+    expected = torch.arange(8.0)
+    result = measure_accuracy(expected, expected.flip(0), name="t", pcc_threshold=None, nrmse_threshold=None)
+    assert result.ok and result.pcc == pytest.approx(-1.0)  # still measured
+
+
+def test_two_calls_gate_pcc_and_nrmse_at_different_granularities(expect_error) -> None:
+    # PCC per row and NRMSE per (row, head): one call per granularity, each skipping the other metric.
+    expected = torch.ones(2, 4, 16)
+    expected[..., ::2] = -1.0  # every head the same pattern of +-1
+    actual = expected.clone()
+    actual[1, 3] *= 1.05  # one head of row 1 is 5% off: its row keeps PCC > 0.999
+    assert_accurate(expected, actual, name="per row", pcc_threshold=0.999, nrmse_threshold=None, slice_dim=0)
+    with expect_error(AssertionError, "per \\(row, head\\) NRMSE 5.000e-02 at slice 7 of 8 along dim 0 > 2.000e-02"):
+        assert_accurate(
+            expected.flatten(0, 1),
+            actual.flatten(0, 1),
+            name="per (row, head)",
+            pcc_threshold=None,
+            nrmse_threshold=0.02,
+            slice_dim=0,
+        )
+
+
+def test_failure_names_the_worst_slice_for_a_negative_slice_dim(expect_error) -> None:
+    expected = torch.ones(3, 4)
+    actual = expected.clone()
+    actual[:, 2] = 2.0
+    with expect_error(AssertionError, "NRMSE 1.000e\\+00 at slice 2 of 4 along dim -1"):
+        assert_accurate(expected, actual, name="t", pcc_threshold=None, nrmse_threshold=0.5, slice_dim=-1)
 
 
 # --- NRMSE -------------------------------------------------------------------------------------------------------
@@ -189,7 +221,7 @@ def test_slice_dim_gates_the_worst_nrmse_slice(expect_error) -> None:
     actual = expected.clone()
     actual[5] *= 1.2  # one head 20% off: whole-tensor NRMSE 0.2 * 8 / sqrt(8 * 64) = 0.0707
     assert_accurate(expected, actual, name="t", pcc_threshold=0.99, nrmse_threshold=0.1)
-    with expect_error(AssertionError, "NRMSE 2.000e-01 \\(worst slice 5 along dim 0\\)"):
+    with expect_error(AssertionError, "t NRMSE 2.000e-01 at slice 5 of 8 along dim 0 > 1.000e-01"):
         assert_accurate(expected, actual, name="t", pcc_threshold=0.99, nrmse_threshold=0.1, slice_dim=0)
 
 

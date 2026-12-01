@@ -163,7 +163,7 @@ def measure_accuracy(
     actual: torch.Tensor,
     *,
     name: str,
-    pcc_threshold: float,
+    pcc_threshold: float | None,
     nrmse_threshold: float | None,
     linf_threshold: float | None = None,
     slice_dim: int | None = None,
@@ -172,9 +172,12 @@ def measure_accuracy(
 
     Never raises for a failed gate: a shape or dtype mismatch or a non-finite value is a failure with NaN metrics, and
     each metric past its threshold is a failure. With ``slice_dim`` every metric is per slice and the gates apply to
-    the worst slice, so one drifting head or row is not averaged away.
+    the worst slice, so one drifting head or row is not averaged away; a failure names that slice ("at slice 117 of
+    2048 along dim 0"). One call is one granularity: to gate PCC and NRMSE on different slices, make two calls, each
+    skipping the other metric with ``None``. The whole-tensor value of a metric gated per slice is not reported here;
+    log ``nrmse(expected, actual)`` beside it when it helps interpretation.
 
-    - PCC is gated at ``pcc_threshold``. It catches a structurally wrong result but stays near 1 under a uniform scale
+    - PCC is gated at ``pcc_threshold``; ``None`` skips it explicitly. It catches a structurally wrong result but stays near 1 under a uniform scale
       error (a state decayed 5% too much keeps PCC 1.0).
     - NRMSE (``nrmse``) is gated at ``nrmse_threshold``; ``None`` skips it explicitly. It sees scale errors and
       precision regressions.
@@ -207,13 +210,15 @@ def measure_accuracy(
         linf_value, linf_slice = _worst(_relative_linf(expected, actual, slice_dim), highest=True)
 
     def where(index: int | None) -> str:
-        return "" if index is None else f" (worst slice {index} along dim {slice_dim})"
+        if index is None:
+            return ""
+        return f" at slice {index} of {expected.shape[slice_dim]} along dim {slice_dim}"
 
     logger.debug(
         f"{name}: PCC={pcc_value:.6f}{where(pcc_slice)}, NRMSE={nrmse_value:.3e}{where(nrmse_slice)}, "
         f"rel_Linf={linf_value:.3e}{where(linf_slice)}"
     )
-    if not pcc_value >= pcc_threshold:
+    if pcc_threshold is not None and not pcc_value >= pcc_threshold:
         failures.append(f"{name} PCC {pcc_value:.6f}{where(pcc_slice)} < {pcc_threshold}")
     if nrmse_threshold is not None and not nrmse_value <= nrmse_threshold:
         failures.append(f"{name} NRMSE {nrmse_value:.3e}{where(nrmse_slice)} > {nrmse_threshold:.3e}")
@@ -230,7 +235,7 @@ def assert_accurate(
     actual: torch.Tensor,
     *,
     name: str,
-    pcc_threshold: float,
+    pcc_threshold: float | None,
     nrmse_threshold: float | None,
     linf_threshold: float | None = None,
     slice_dim: int | None = None,
