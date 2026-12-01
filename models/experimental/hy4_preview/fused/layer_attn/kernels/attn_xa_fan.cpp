@@ -77,6 +77,20 @@ void kernel_main() {
     stamps[0] = get_timestamp_32b();
     stamps[1] = 0;
 #endif
+#ifdef HY4A_XA_NOWAIT
+    // HY4A_XA_NOWAIT (program.py HY4_ATTN_MEASURE=xa_nowait, A MEASUREMENT ONLY: wrong queries): the first two counts
+    // (the query hub's q_a and statistic arrivals) are added AT ONCE instead of behind the last chip's landing: the
+    // query group runs as if Xa's all-gather were not on its path. The pool and idx counts stay where they are.
+    constexpr uint32_t early = 2;
+    for (uint32_t i = 0; i < early && i < n_counts; ++i) {
+        const uint32_t c = counts + 3 * i;
+        noc_semaphore_inc(
+            core_addr(get_arg_val<uint32_t>(c), get_arg_val<uint32_t>(c + 1)), get_arg_val<uint32_t>(c + 2));
+    }
+    noc_async_atomic_barrier();
+#else
+    constexpr uint32_t early = 0;
+#endif
     // the sources still to come, as indices into the table (swap-removed as they land)
     uint8_t left[MAX_SOURCES];
     uint32_t n_left = n < MAX_SOURCES ? n : MAX_SOURCES;
@@ -122,7 +136,7 @@ void kernel_main() {
 #endif
     noc_async_write_barrier();
     if (n_left == 0) {
-        for (uint32_t i = 0; i < n_counts; ++i) {
+        for (uint32_t i = early; i < n_counts; ++i) {
             const uint32_t c = counts + 3 * i;
             noc_semaphore_inc(
                 core_addr(get_arg_val<uint32_t>(c), get_arg_val<uint32_t>(c + 1)), get_arg_val<uint32_t>(c + 2));

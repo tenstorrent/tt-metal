@@ -1950,6 +1950,10 @@ class AttnLayer:
             rt,
             ttnn.DataMovementProcessor.RISCV_1,
             ttnn.NOC.NOC_0,
+            # (HY4_ATTN_MEASURE=xa_nowait: A MEASUREMENT ONLY, kernels/attn_xa_fan.cpp HY4A_XA_NOWAIT)
+            defines=(
+                [("HY4A_XA_NOWAIT", "1")] if "xa_nowait" in os.environ.get("HY4_ATTN_MEASURE", "").split(",") else []
+            ),
         )
 
     def read_xstream(self, coord, image=None):
