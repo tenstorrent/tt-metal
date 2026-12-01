@@ -85,6 +85,9 @@ carries the newer pod driver (`launchers/disagg/e2e_v41.sh`, `disagg_sweep.sh`) 
 | `PREFILL_V41_A3_SWA` | 0 | layers 0-1 on islands; no gain (DS41F-0068) |
 | `V41_PREFILL_DECODER` | 0 | 1 = all 40 layers in the prefill and every window exported (DS41F-0073). `V41_PREFILL_DECODER_CACHE` = their weight cache (unset: converted every start); `V41_PREFILL_DECODER_EXPERT_DTYPE` = `bfp4` or `bfp8` |
 | `V41_PREFILL_EXPERT_DTYPE` | `bfp8` | `bfp4` for the routed experts |
+| `V41_PREFILL_GLUE_ROPE` | 0 | 1 = every V4.1 partial RoPE (q / window-KV stems, QTP V un-RoPE, QTP indexer q, entries, index keys) as one `rotary_embedding_indexed` (rotary_dim 64, kv_actual_global 0) instead of slice + slice + rope + concat; same compute kernel, expected bit-identical (`tests/pcc/test_v41_glue_ops.py`) |
+| `V41_PREFILL_GLUE_OPROJ` | 0 | 1 = the o-proj's per-group slice + concat as one `nlp_concat_heads` (data movement only) |
+| `V41_PREFILL_ATTN_LOFI` | 0 | 1 = LoFi for wq_a / wq_b / wkv / wo_a / wo_b (default: ttnn.linear's HiFi2, bf16 dest). Changes numerics: needs the accuracy gate |
 | `PREFILL_CSA_CAP_BUCKETS`, `PREFILL_CSA_BUCKET_STEP` | 1, 32768 | shared V4 knob: scorer-width buckets for the CSA sources' A2 islands |
 | `PREFILL_INDEXER_SCORE_COLS`, `PREFILL_INDEXER_SCORE_BLOCK_ABOVE` | 65536, 400000 | the indexer scorer runs in column blocks only above 400,000 live keys (DS41F-0066) |
 | `PREFILL_MIGRATION_ROW_BASE`, `PREFILL_MIGRATION_ROW_DIVISOR` | unset | driver: rows = base + ceil(S / div); V4.1 uses 256 / 1 |

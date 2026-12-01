@@ -23,6 +23,66 @@ import torch
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.v4.attention.swa import TtSWA
 
+# ---- ports of ssinghal's prefill "attention glue fusion" / "lower matmul fidelity" levers (review 2026-11-19, "Further
+# down"), all default OFF; with a flag unset its code path issues exactly the ops it issued before. Read at import.
+#
+# V41_PREFILL_GLUE_ROPE=1 (glue, expected bit-identical): every partial RoPE of a V4.1-owned path -- rotate a head's
+# trailing rope_head_dim (64) channels, keep the rest -- runs as ONE ``ttnn.experimental.deepseek_prefill.
+# rotary_embedding_indexed(x, cos, sin, trans_mat, 0, axis, rotary_dim=64, rotary_offset=D - 64)`` program instead of
+# slice(nope) + slice(rope) + rotary_embedding_llama + concat (theirs: DSV41_FA_QPRE / _KV / _POST / _IDXQ / _IDXK, JIT
+# kernels with their own RoPE arithmetic; ours reuses the llama RoPE's compute kernel and compute config (HiFi4, bf16
+# dest), so the rotated tiles are the same bits and the other channels are copied). kv_actual_global = 0 makes every chip
+# read rows [0, S_l) of the cos / sin it is given -- the per-chip tables ``_rope_gather`` already built -- so the
+# block-cyclic indexing of the op is not used. Covered: q stem (all V4.1 layers), window-KV stem, the QTP sparse cores'
+# V un-RoPE (sources / consumers / decoder eager path A), the QTP indexer q (encoder island + decoder fused scorer), the
+# V4.1 compressor's entries and the index keys. NOT covered (shared V4 code, eager, rare): the dense ``_attention``
+# un-RoPE of layers 0 / 1 and of chunk 0 (path B), the non-QTP ``TtCSA._sparse_core`` / ``select_indices_static``.
+GLUE_ROPE = os.environ.get("V41_PREFILL_GLUE_ROPE", "0") == "1"
+# V41_PREFILL_GLUE_OPROJ=1 (glue, bit-identical: data movement only): the o-proj's per-group slice + concat of wo_a's
+# grouped output ([1, groups/tp, S, o_lora] -> [1, 1, S, groups/tp * o_lora]) as one nlp_concat_heads.
+GLUE_OPROJ = os.environ.get("V41_PREFILL_GLUE_OPROJ", "0") == "1"
+# V41_PREFILL_ATTN_LOFI=1 (fidelity, NOT bit-identical): the attention projections wq_a, wq_b, wkv, wo_a, wo_b run LoFi.
+# Their default (no compute_kernel_config: bf16 activations x bfp8 weights -> ttnn.linear's HiFi2, bf16 dest, packer L1
+# acc) is ALREADY what ssinghal's DSV41_PFA_LIN_FID=HiFi2 lowered theirs to (from HiFi4 + fp32 dest); LoFi is the next
+# step (their decode-only DSV41_ATTN_LIN_LOFI arm). Only the fidelity changes (fp32 dest stays off, L1 acc stays on). The
+# compressor and indexer projections keep the default (they feed the exported entries and the top-k selection), as
+# theirs did (DSV41_PFA_LIN_COMP / DSV41_PFA_IDX_FID unset in their umbrella).
+ATTN_LOFI = os.environ.get("V41_PREFILL_ATTN_LOFI", "0") == "1"
+_LOFI_CKC = {}
+
+
+def _attn_lin_kw(device) -> dict:
+    """Extra ``ttnn.linear`` kwargs of an attention projection: {} (the default config) unless V41_PREFILL_ATTN_LOFI."""
+    if not ATTN_LOFI:
+        return {}
+    key = id(device)
+    if key not in _LOFI_CKC:
+        _LOFI_CKC[key] = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.LoFi,
+            math_approx_mode=False,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=True,
+        )
+    return {"compute_kernel_config": _LOFI_CKC[key]}
+
+
+def _rope_tail(x, cos, sin, trans_mat, rope_dim: int, cluster_axis: int):
+    """V41_PREFILL_GLUE_ROPE: ``x`` [B, H, S, D] bf16 TILE -> a new tensor, its last ``rope_dim`` channels rotated by the
+    per-chip ``cos`` / ``sin`` [1, 1, S, rope_dim] (as rotary_embedding_llama would), channels [0, D - rope_dim) copied.
+    ``x`` itself is not modified (the compressor keeps its pre-RoPE latent for the index keys)."""
+    D = int(x.shape[-1])
+    return ttnn.experimental.deepseek_prefill.rotary_embedding_indexed(
+        x,
+        cos,
+        sin,
+        trans_mat,
+        kv_actual_global=0,
+        cluster_axis=int(cluster_axis),
+        rotary_dim=int(rope_dim),
+        rotary_offset=D - int(rope_dim),
+    )
+
 
 def v41_hf_config(cfg, *, max_seq: int = 8192):
     """A ``DeepseekV4Config`` carrying V4.1's dimensions and RoPE, for the V4-Flash modules that read an HF config (the
@@ -85,7 +145,8 @@ class _V41QStem:
             raise ValueError(f"Expected hidden_states shape [B, 1, S, hidden], got {input_shape}")
         batch, seq_len = input_shape[0], input_shape[2]
         num_heads_local = self.num_heads // self.tp_factor
-        q = ttnn.linear(hidden_states, self.wq_a, memory_config=self.memory_config)
+        lin_kw = _attn_lin_kw(self.device)  # {} unless V41_PREFILL_ATTN_LOFI
+        q = ttnn.linear(hidden_states, self.wq_a, memory_config=self.memory_config, **lin_kw)
         if self.tp_factor > 1:
             q = ttnn.experimental.reduce_scatter_minimal_async(
                 q,
@@ -110,17 +171,98 @@ class _V41QStem:
             )
         q = ttnn.rms_norm(q, weight=self.q_a_norm_weight, epsilon=self.rms_norm_eps)
         latent = q
-        q = ttnn.linear(q, self.wq_b, memory_config=self.memory_config)
+        q = ttnn.linear(q, self.wq_b, memory_config=self.memory_config, **lin_kw)
         q, _, _ = ttnn.experimental.nlp_create_qkv_heads(
             q, num_heads=num_heads_local, num_kv_heads=0, transpose_k_heads=False, memory_config=self.memory_config
         )
         # (no per-head RMSNorm here: V4.1)
+        if GLUE_ROPE:
+            q = _rope_tail(q, cos, sin, self.trans_mat, self.rope_head_dim, self.sp_axis)
+            return (q, latent) if return_latent else q
         nope_dim = self.head_dim - self.rope_head_dim
         nope = ttnn.slice(q, [0, 0, 0, 0], [batch, num_heads_local, seq_len, nope_dim])
         rope = ttnn.slice(q, [0, 0, 0, nope_dim], [batch, num_heads_local, seq_len, self.head_dim])
         rope = ttnn.experimental.rotary_embedding_llama(rope, cos, sin, self.trans_mat, is_decode_mode=False)
         q = ttnn.concat([nope, rope], dim=-1)
         return (q, latent) if return_latent else q
+
+    def _kv_stem(self, hidden_states, cos, sin):
+        """TtHCA._kv_stem (unchanged when V41_PREFILL_GLUE_ROPE and V41_PREFILL_ATTN_LOFI are off: it is called as is); with
+        either flag, the same ops with the LoFi wkv projection and / or the fused partial RoPE."""
+        if not (GLUE_ROPE or ATTN_LOFI):
+            return super()._kv_stem(hidden_states, cos, sin)
+        input_shape = tuple(hidden_states.shape)
+        if len(input_shape) != 4 or input_shape[1] != 1:
+            raise ValueError(f"Expected hidden_states shape [B, 1, S, hidden], got {input_shape}")
+        batch, seq_len = input_shape[0], input_shape[2]
+        kv = ttnn.linear(hidden_states, self.wkv, memory_config=self.memory_config, **_attn_lin_kw(self.device))
+        if self.tp_factor > 1:
+            kv = ttnn.experimental.reduce_scatter_minimal_async(
+                kv,
+                persistent_output_buffers=None,
+                dim=3,
+                multi_device_global_semaphore=self.tt_ccl.get_and_cycle_rs_semaphore_handles(cluster_axis=self.tp_axis),
+                barrier_semaphore=self.tt_ccl.get_and_cycle_barrier_semaphore_handle(cluster_axis=self.tp_axis),
+                num_links=self.ccl_num_links,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                topology=self.tp_ccl_topology,
+                cluster_axis=self.tp_axis,
+            )
+            kv = ttnn.experimental.all_gather_async(
+                kv,
+                dim=3,
+                multi_device_global_semaphore=self.tt_ccl.get_and_cycle_ag_semaphore_handles(cluster_axis=self.tp_axis),
+                barrier_semaphore=self.tt_ccl.get_and_cycle_barrier_semaphore_handle(cluster_axis=self.tp_axis),
+                num_links=self.ccl_num_links,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                topology=self.tp_ccl_topology,
+                cluster_axis=self.tp_axis,
+            )
+        kv = ttnn.rms_norm(kv, weight=self.kv_norm_weight, epsilon=self.rms_norm_eps)
+        if GLUE_ROPE:
+            return _rope_tail(kv, cos, sin, self.trans_mat, self.rope_head_dim, self.sp_axis)
+        nope_dim = self.head_dim - self.rope_head_dim
+        nope = ttnn.slice(kv, [0, 0, 0, 0], [batch, 1, seq_len, nope_dim])
+        rope = ttnn.slice(kv, [0, 0, 0, nope_dim], [batch, 1, seq_len, self.head_dim])
+        rope = ttnn.experimental.rotary_embedding_llama(rope, cos, sin, self.trans_mat, is_decode_mode=False)
+        return ttnn.concat([nope, rope], dim=-1)
+
+    def _o_proj(self, attn):
+        """TtHCA._o_proj (called as is when V41_PREFILL_GLUE_OPROJ and V41_PREFILL_ATTN_LOFI are off); with either flag,
+        the same ops with LoFi wo_a / wo_b and / or the grouped output's per-group slice + concat as one op."""
+        if not (GLUE_OPROJ or ATTN_LOFI):
+            return super()._o_proj(attn)
+        batch, _, seq_len, _ = attn.shape
+        in_per_group = self.num_heads * self.head_dim // self.o_groups
+        groups_local = self.o_groups // self.tp_factor
+        lin_kw = _attn_lin_kw(self.device)
+        x = ttnn.reshape(attn, [groups_local, attn.shape[1] // groups_local, seq_len, self.head_dim])
+        x = ttnn.experimental.nlp_concat_heads(x, memory_config=self.memory_config)
+        x = ttnn.reshape(x, [batch, groups_local, seq_len, in_per_group])
+        grouped = ttnn.linear(x, self.wo_a, memory_config=self.memory_config, **lin_kw)  # [B, groups_local, S, o_lora]
+        o_lora_rank = grouped.shape[-1]
+        if GLUE_OPROJ:
+            # [B, g, S, o] -> [B, 1, S, g * o], group-major: the same bytes as the slice / concat below
+            grouped = ttnn.experimental.nlp_concat_heads(grouped, memory_config=self.memory_config)
+        else:
+            grouped = ttnn.concat(
+                [ttnn.slice(grouped, [0, g, 0, 0], [batch, g + 1, seq_len, o_lora_rank]) for g in range(groups_local)],
+                dim=-1,
+            )
+        out = ttnn.linear(grouped, self.wo_b, memory_config=self.memory_config, **lin_kw)  # partial-sum [B,1,S,hidden]
+        if self.tp_factor > 1:
+            out = ttnn.experimental.reduce_scatter_minimal_async(
+                out,
+                persistent_output_buffers=None,
+                dim=3,
+                multi_device_global_semaphore=self.tt_ccl.get_and_cycle_rs_semaphore_handles(cluster_axis=self.tp_axis),
+                barrier_semaphore=self.tt_ccl.get_and_cycle_barrier_semaphore_handle(cluster_axis=self.tp_axis),
+                num_links=self.ccl_num_links,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                topology=self.tp_ccl_topology,
+                cluster_axis=self.tp_axis,
+            )
+        return out
 
 
 def _common_kwargs(
@@ -316,14 +458,22 @@ class V41Compressor(TtHCACompressor):
         else:
             latent = kv
         latent = ttnn.rms_norm(latent, weight=self.kv_norm_weight, epsilon=self.rms_norm_eps)
-        nope_dim = W - self.rope_head_dim
-        nope = ttnn.slice(latent, [0, 0, 0, 0], [batch, 1, n_windows, nope_dim])
-        rope = ttnn.slice(latent, [0, 0, 0, nope_dim], [batch, 1, n_windows, W])
-        cos, sin = self._rope_gather(
-            self._entry_rope, self._rope_index(self._entry_index, first_window_position // rate)
-        )
-        rope = ttnn.experimental.rotary_embedding_llama(rope, cos, sin, self.trans_mat, is_decode_mode=False)
-        entries = self._sp_all_gather(ttnn.concat([nope, rope], dim=-1))
+        if GLUE_ROPE:  # one program; ``latent`` stays pre-RoPE (the index keys read it)
+            cos, sin = self._rope_gather(
+                self._entry_rope, self._rope_index(self._entry_index, first_window_position // rate)
+            )
+            entries = self._sp_all_gather(
+                _rope_tail(latent, cos, sin, self.trans_mat, self.rope_head_dim, self.sp_axis)
+            )
+        else:
+            nope_dim = W - self.rope_head_dim
+            nope = ttnn.slice(latent, [0, 0, 0, 0], [batch, 1, n_windows, nope_dim])
+            rope = ttnn.slice(latent, [0, 0, 0, nope_dim], [batch, 1, n_windows, W])
+            cos, sin = self._rope_gather(
+                self._entry_rope, self._rope_index(self._entry_index, first_window_position // rate)
+            )
+            rope = ttnn.experimental.rotary_embedding_llama(rope, cos, sin, self.trans_mat, is_decode_mode=False)
+            entries = self._sp_all_gather(ttnn.concat([nope, rope], dim=-1))
         self.last_latent = self._sp_all_gather(latent)  # [1, 1, n, 512] pre-RoPE, replicated
         self.last_rope = (cos, sin)  # per-chip entry positions: the index keys reuse the rotation before their gather
         self._last_latent_local = latent
@@ -416,12 +566,16 @@ class V41IndexKeys:
         lat = m._last_latent_local  # this chip's groups (pre-RoPE), the rotation of the same positions below
         k = ttnn.matmul(lat, self.wk, memory_config=m.memory_config)  # [1, 1, n_l, 128]
         k = ttnn.rms_norm(k, weight=self.k_norm, epsilon=m.rms_norm_eps)
-        n = int(k.shape[2])
-        nope = ttnn.slice(k, [0, 0, 0, 0], [1, 1, n, self.head_dim - m.rope_head_dim])
-        rope = ttnn.slice(k, [0, 0, 0, self.head_dim - m.rope_head_dim], [1, 1, n, self.head_dim])
-        cos, sin = m.last_rope
-        rope = ttnn.experimental.rotary_embedding_llama(rope, cos, sin, m.trans_mat, is_decode_mode=False)
-        k = ttnn.concat([nope, rope], dim=-1)
+        if GLUE_ROPE:
+            cos, sin = m.last_rope
+            k = _rope_tail(k, cos, sin, m.trans_mat, m.rope_head_dim, m.sp_axis)
+        else:
+            n = int(k.shape[2])
+            nope = ttnn.slice(k, [0, 0, 0, 0], [1, 1, n, self.head_dim - m.rope_head_dim])
+            rope = ttnn.slice(k, [0, 0, 0, self.head_dim - m.rope_head_dim], [1, 1, n, self.head_dim])
+            cos, sin = m.last_rope
+            rope = ttnn.experimental.rotary_embedding_llama(rope, cos, sin, m.trans_mat, is_decode_mode=False)
+            k = ttnn.concat([nope, rope], dim=-1)
         if INDEX_FP4:  # model.py: fp4_act_quant(k) after the RoPE, before the key cache
             k = fp4_act_fake_quant(k)
         keys = m._sp_all_gather(k)
@@ -643,11 +797,14 @@ def _select_static_qtp(ix, q_latent, hidden_states, cos, sin, index_k, score_mas
     q, _, _ = ttnn.experimental.nlp_create_qkv_heads(
         q, num_heads=ix.n_heads, num_kv_heads=0, transpose_k_heads=False, memory_config=ix.memory_config
     )
-    nope_dim = ix.head_dim - ix.rope_head_dim
-    nope = ttnn.slice(q, [0, 0, 0, 0], [1, ix.n_heads, S_l, nope_dim])
-    rope = ttnn.slice(q, [0, 0, 0, nope_dim], [1, ix.n_heads, S_l, ix.head_dim])
-    rope = ttnn.experimental.rotary_embedding_llama(rope, cos, sin, ix.trans_mat, is_decode_mode=False)
-    q = ttnn.concat([nope, rope], dim=-1)
+    if GLUE_ROPE:
+        q = _rope_tail(q, cos, sin, ix.trans_mat, ix.rope_head_dim, ix.sp_axis)
+    else:
+        nope_dim = ix.head_dim - ix.rope_head_dim
+        nope = ttnn.slice(q, [0, 0, 0, 0], [1, ix.n_heads, S_l, nope_dim])
+        rope = ttnn.slice(q, [0, 0, 0, nope_dim], [1, ix.n_heads, S_l, ix.head_dim])
+        rope = ttnn.experimental.rotary_embedding_llama(rope, cos, sin, ix.trans_mat, is_decode_mode=False)
+        q = ttnn.concat([nope, rope], dim=-1)
     if getattr(ix, "q_act_quant", None) is not None:  # V4.1 (DS41F-0048)
         q = ix.q_act_quant(q)
     w = ix.compressor._tp_all_reduce(ttnn.linear(hidden_states, ix.w_proj, memory_config=ix.memory_config))
@@ -852,6 +1009,8 @@ def _sparse_core_v41(self, q, topk_idx, cos, sin, slab_rm, *, seq_len: int, chun
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         cluster_axis=self.tp_axis,
     )
+    if GLUE_ROPE:  # V's un-RoPE (sin negated, as below) in one program
+        return _rope_tail(out, cos, ttnn.neg(sin), self.trans_mat, self.rope_head_dim, self.sp_axis)
     nope_dim = self.head_dim - self.rope_head_dim
     nope = ttnn.slice(out, [0, 0, 0, 0], [batch, heads_local, seq_local, nope_dim])
     rope = ttnn.slice(out, [0, 0, 0, nope_dim], [batch, heads_local, seq_local, self.head_dim])
@@ -1436,6 +1595,12 @@ def _attention_sparse_v41(self, q, sliding_kv, compressed_kv, topk_idx, cos, sin
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         cluster_axis=self.tp_axis,
     )
+    if GLUE_ROPE:  # V's un-RoPE in one program
+        return (
+            _rope_tail(out, cos, ttnn.neg(sin), self.trans_mat, self.rope_head_dim, self.sp_axis),
+            next_carry,
+            sliding_kv,
+        )
     nope_dim = self.head_dim - self.rope_head_dim
     nope = ttnn.slice(out, [0, 0, 0, 0], [batch, heads_local, seq_local, nope_dim])
     rope = ttnn.slice(out, [0, 0, 0, nope_dim], [batch, heads_local, seq_local, self.head_dim])
@@ -1503,11 +1668,14 @@ def _select_indices_fused_qtp(
     q, _, _ = ttnn.experimental.nlp_create_qkv_heads(
         q, num_heads=self.n_heads, num_kv_heads=0, transpose_k_heads=False, memory_config=self.memory_config
     )
-    nope_dim = self.head_dim - self.rope_head_dim
-    nope = ttnn.slice(q, [0, 0, 0, 0], [1, self.n_heads, S_l, nope_dim])
-    rope = ttnn.slice(q, [0, 0, 0, nope_dim], [1, self.n_heads, S_l, self.head_dim])
-    rope = ttnn.experimental.rotary_embedding_llama(rope, cos, sin, self.trans_mat, is_decode_mode=False)
-    q = ttnn.concat([nope, rope], dim=-1)
+    if GLUE_ROPE:
+        q = _rope_tail(q, cos, sin, self.trans_mat, self.rope_head_dim, self.sp_axis)
+    else:
+        nope_dim = self.head_dim - self.rope_head_dim
+        nope = ttnn.slice(q, [0, 0, 0, 0], [1, self.n_heads, S_l, nope_dim])
+        rope = ttnn.slice(q, [0, 0, 0, nope_dim], [1, self.n_heads, S_l, self.head_dim])
+        rope = ttnn.experimental.rotary_embedding_llama(rope, cos, sin, self.trans_mat, is_decode_mode=False)
+        q = ttnn.concat([nope, rope], dim=-1)
     if getattr(self, "q_act_quant", None) is not None:  # V4.1 (DS41F-0048)
         q = self.q_act_quant(q)
     w = self.compressor._tp_all_reduce(ttnn.linear(hidden_states, self.w_proj, memory_config=self.memory_config))
