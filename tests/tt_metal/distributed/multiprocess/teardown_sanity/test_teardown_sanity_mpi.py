@@ -588,12 +588,17 @@ def test_ulfm_launcher_available():
 # rank and code, the launcher returns that code, nothing is left.
 # ---------------------------------------------------------------------------------------------------------------
 LAUNCHERS = ["tt-run", "mpirun"]
+# (launcher, transport): tt-run's --transport, and a plain mpirun's own options (sanity_common.MPI_TRANSPORT)
+TRANSPORTS = [("tt-run", "tcp"), ("tt-run", "roce"), ("mpirun", "tcp"), ("mpirun", "ucx-tcp"), ("mpirun", "roce")]
+TRANSPORT_IDS = [f"{launcher}-{transport}" for launcher, transport in TRANSPORTS]
 JOB = {"PROBE_NP": "3", "PROBE_SCENARIO": "job", "PROBE_VICTIM": "1"}
 
 
-def job(name, launcher, env, deadline=DEADLINE_END, wrapper_args=(), ttrun_extra=(), mpi_extra="", **kw):
+def job(
+    name, launcher, env, deadline=DEADLINE_END, wrapper_args=(), ttrun_extra=(), mpi_extra="", transport="tcp", **kw
+):
     env = {**JOB, **env}
-    cmd = launcher_cmd(launcher, env, int(env["PROBE_NP"]), wrapper_args, ttrun_extra, mpi_extra)
+    cmd = launcher_cmd(launcher, env, int(env["PROBE_NP"]), wrapper_args, ttrun_extra, mpi_extra, transport)
     return run_case(f"{name}[{launcher}]", env, deadline, cmd=cmd, **kw)
 
 
@@ -624,8 +629,8 @@ ENDINGS = {
 
 
 @pytest.mark.parametrize("ending", list(ENDINGS))
-@pytest.mark.parametrize("launcher", LAUNCHERS)
-def test_every_ending(launcher, ending):
+@pytest.mark.parametrize("launcher,transport", TRANSPORTS, ids=TRANSPORT_IDS)
+def test_every_ending(launcher, transport, ending):
     """A: a 143 with no stop is a failure, a 143 after the launcher's stop is not. A Ctrl-C at a plain mpirun is
     prterun's own kill: that row checks only that the job ends and leaves nothing."""
     action, origin, code, live, reason = ENDINGS[ending]
@@ -634,7 +639,14 @@ def test_every_ending(launcher, ending):
         kw = {"rank_signal": (1, signal.SIGTERM, 1.0)}
     elif ending == "ctrl_c":
         kw = {"launcher_signal": signal.SIGINT, "launcher_ready": (2, "ready"), "signal_after": 1}
-    r = job(f"A_{ending}", launcher, {"PROBE_ENDING": action}, DEADLINE_HANG if kw else DEADLINE_END, **kw)
+    r = job(
+        f"A_{ending}_{transport}",
+        launcher,
+        {"PROBE_ENDING": action},
+        DEADLINE_HANG if kw else DEADLINE_END,
+        transport=transport,
+        **kw,
+    )
     if kw:
         fault_delivered(r)
     if ending == "ctrl_c" and launcher == "mpirun":
@@ -645,10 +657,15 @@ def test_every_ending(launcher, ending):
 
 
 @pytest.mark.parametrize("failure", ["sigkill", "raise"])
-@pytest.mark.parametrize("launcher", LAUNCHERS)
-def test_exit_order(launcher, failure):
+@pytest.mark.parametrize("launcher,transport", TRANSPORTS, ids=TRANSPORT_IDS)
+def test_exit_order(launcher, transport, failure):
     """B: rank 0 exits at once while rank 2 takes 3 s to close: rank 2 is never killed, the code is rank 1's."""
-    r = job(f"B_{failure}", launcher, {"PROBE_ENDING": failure, "PROBE_STOP_DELAY_MS_2": "3000"})
+    r = job(
+        f"B_{failure}_{transport}",
+        launcher,
+        {"PROBE_ENDING": failure, "PROBE_STOP_DELAY_MS_2": "3000"},
+        transport=transport,
+    )
     assert_job(r, 1, {"sigkill": 137, "raise": 1}[failure], {0, 2})
 
 
@@ -713,3 +730,12 @@ def test_32_wrappers_hold_a_tool_connection_each():
     r = job("F_scale", "mpirun", {"PROBE_NP": "32", "PROBE_VICTIM": "-1"}, DEADLINE_HANG)
     assert "cannot connect to the PMIx server" not in r.log, r.log[-3000:]
     assert_job(r, None, 0, set(range(32)))
+
+
+@pytest.mark.parametrize("launcher,transport", TRANSPORTS, ids=TRANSPORT_IDS)
+def test_data_exchange(launcher, transport):
+    """Every message from 1 B to 16 MiB arrives intact on every rank, over every transport."""
+    r = job(f"X_exchange_{transport}", launcher, {"PROBE_SCENARIO": "exchange"}, transport=transport)
+    ended(r)
+    clean(r)
+    assert marked(r, "exchange_ok") == {0, 1, 2} and r.exit == 0, r.log[-3000:]

@@ -12,6 +12,8 @@
 # holds them, where the compute nodes have no ssh keys), tt-run (TEARDOWN_TTRUN, else tt-run on PATH, else the
 # ttnn module), and mpicxx on the hosts when the build has no probe. The probe source is found under $TT_METAL_HOME
 # (falls back to the current directory). Run it from the repository root.
+# TEARDOWN_TRANSPORT=tcp|roce|auto (default tcp) is tt-run's --transport; TEARDOWN_ROCE_HOME is its --roce-home (a
+# separate UCX-capable Open MPI, whose mpicxx then builds the probe).
 set -uo pipefail
 
 # --------------------------------------------------------------------------------------------------------------
@@ -67,7 +69,9 @@ remote_sh_stdin() {
 probe="$(mktemp -d)/teardown_mpi_probe"
 probe_src="${TT_METAL_HOME:-$(pwd)}/tests/tt_metal/distributed/multiprocess/teardown_sanity/sanity_mpi_probe.cpp"
 probe_built="${TT_METAL_HOME:-$(pwd)}/build/test/tt_metal/distributed/teardown_mpi_probe"
-if [ -x "$probe_built" ]; then
+if [ -n "${TEARDOWN_ROCE_HOME:-}" ]; then
+  "$TEARDOWN_ROCE_HOME/ompi-ucx/bin/mpicxx" -O1 -o "$probe" "$probe_src" || { echo "::error::the probe did not compile"; exit 1; }
+elif [ -x "$probe_built" ]; then
   cp "$probe_built" "$probe"
 else
   mpicxx -O1 -o "$probe" "$probe_src" || { echo "::error::the probe did not compile ($probe_src)"; exit 1; }
@@ -141,10 +145,11 @@ trap 'exit 143' TERM
 # tt-run's own pid (timeout passes on only one signal).
 bound=(timeout 120)
 ttrun_opts=()  # tt-run's own options for the next ttrun_job (e.g. --job-timeout N)
+transport_opts=(--transport "${TEARDOWN_TRANSPORT:-tcp}" ${TEARDOWN_ROCE_HOME:+--roce-home "$TEARDOWN_ROCE_HOME"})
 ttrun_job() {
   local run=("${bound[@]}")
   [ -n "${exec_ttrun:-}" ] && run=(exec "${run[@]}")
-  "${run[@]}" "${ttrun_cmd[@]}" "${ttrun_opts[@]}" --rank-binding "$binding" \
+  "${run[@]}" "${ttrun_cmd[@]}" "${transport_opts[@]}" "${ttrun_opts[@]}" --rank-binding "$binding" \
     --mpi-args "--rankfile $rankfile --oversubscribe --bind-to none --tag-output -x PROBE_SCENARIO -x PROBE_VICTIM -x PROBE_NP $*" \
     "$probe"
 }
@@ -241,7 +246,7 @@ expect() {
   fi
 }
 
-echo "=== hosts: $hosts  (one rank per host, victim = rank $victim_rank on $last_host)  tt-run: ${ttrun_cmd[*]}"
+echo "=== hosts: $hosts  (one rank per host, victim = rank $victim_rank on $last_host)  tt-run: ${ttrun_cmd[*]} ${transport_opts[*]}"
 
 # --------------------------------------------------------------------------------------------------------------
 # the cases, every one launched through tt-run
@@ -250,6 +255,10 @@ echo "=== hosts: $hosts  (one rank per host, victim = rank $victim_rank on $last
 echo "--- 1. a clean job across hosts: it should just finish, exit 0, nothing left (baseline)"
 PROBE_SCENARIO=clean PROBE_VICTIM="$victim_rank" PROBE_NP="$num_hosts" ttrun_job
 expect clean "multihost_clean" $?
+
+echo "--- 1b. data across hosts: every rank sends 1 B .. 16 MiB to the next host and checks every byte, exit 0"
+PROBE_SCENARIO=exchange PROBE_VICTIM="$victim_rank" PROBE_NP="$num_hosts" ttrun_job
+expect clean "multihost_data_exchange" $?
 
 echo "--- 2. a rank dies on the remote host (P20): its tt-run-rank wrapper stops the job, tt-run returns the rank's"
 echo "       137, nothing left on any host"
@@ -342,7 +351,7 @@ else
   done
   rm -f "$grb"
   ( cd "$tree" && export TT_METAL_HOME="$tree" PROBE_SCENARIO=all_hang PROBE_VICTIM="$victim_rank" PROBE_NP="$num_hosts"
-    exec "${ttrun_cmd[@]}" --mesh-graph-descriptor "$repo/tt_metal/fabric/mesh_graph_descriptors/dual_galaxy_mesh_graph_descriptor.textproto" \
+    exec "${ttrun_cmd[@]}" "${transport_opts[@]}" --mesh-graph-descriptor "$repo/tt_metal/fabric/mesh_graph_descriptors/dual_galaxy_mesh_graph_descriptor.textproto" \
       --hosts "$hosts" --force-rediscovery \
       --mpi-args "--oversubscribe --bind-to none --tag-output -x PROBE_SCENARIO -x PROBE_VICTIM -x PROBE_NP" /bin/true ) >"$p1_log" 2>&1 &
   p1_pid=$!

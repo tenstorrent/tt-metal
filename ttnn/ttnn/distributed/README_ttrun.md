@@ -226,6 +226,24 @@ tt-run \
   --test_config path/to/test_config.yaml
 ```
 
+### Transport between hosts
+
+`tt-run --transport auto|roce|tcp` (default `auto`) picks how the ranks talk. tt-run puts the choice on the launch
+line, so an `OMPI_MCA_pml` or `OMPI_MCA_btl` in the environment cannot change it (tt-run drops them and says so);
+`--mpi-args` still wins.
+
+| `--transport` | Launch line | Each rank gets |
+|---|---|---|
+| `tcp` | `--mca pml ob1 --mca btl self,tcp` and the TCP interface (`--tcp-interface`, else the site's, else all but `docker0,lo`) | |
+| `roce` | `--mca pml ucx` | `UCX_TLS=rc,sm,self` |
+| `auto` | `roce` when this host has an ACTIVE RDMA port with its verbs device (`/dev/infiniband`) and the Open MPI has the UCX PML; otherwise `tcp`, and the log says why | |
+
+`roce` fails instead of falling back. Under RoCE tt-run does not add `--mca mpi_ft_enable 1` (ULFM crashes the UCX
+PML), and `--mpi-args "--with-ft ulfm"` keeps `auto` on TCP. The UCX PML comes from the installed Open MPI when it was
+built with UCX (`dockerfile/scripts/install-openmpi.sh`), or from a separate install: `--roce-home <dir>` (or
+`TT_RUN_ROCE_HOME`), a directory holding `ompi-ucx/` and `ucx/`, whose `mpirun` launches the job and whose libraries
+come first for every rank. `--bare` adds none of this.
+
 ---
 
 ## Additional Options

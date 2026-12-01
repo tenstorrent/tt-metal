@@ -300,17 +300,58 @@ TT_RUN_RANK = ROOT / "build/tools/scaleout/tt-run-rank"
 ULFM_DETECTOR = "--mca mpi_ft_detector true --mca mpi_ft_detector_period 0.2 --mca mpi_ft_detector_timeout 1"
 
 
-def launcher_cmd(launcher: str, env: dict, np=3, wrapper_args=(), ttrun_extra=(), mpi_extra="") -> list:
-    """The probe under tt-run, or under ``mpirun --mca mpi_ft_enable 1 ... tt-run-rank -- <probe>`` (no tt-run)."""
+# The transports a row runs over. tcp: the ob1 PML over the TCP BTL. ucx-tcp: the UCX PML over TCP and shared memory
+# (no RDMA needed: the UCX path on any host). roce: the UCX PML over RC verbs (needs an RDMA device). Under tt-run the
+# transport is --transport; a plain mpirun line carries these options itself.
+MPI_TRANSPORT = {
+    "tcp": "--mca pml ob1 --mca btl self,tcp --mca mpi_ft_enable 1",
+    "ucx-tcp": "--mca pml ucx --mca pml_ucx_tls any --mca pml_ucx_devices any -x UCX_TLS=tcp,sm,self",
+    "roce": "--mca pml ucx -x UCX_TLS=rc,sm,self",
+}
+ROCE_HOME = os.environ.get("TT_SANITY_ROCE_HOME", "")  # a separate RoCE Open MPI (tt-run --roce-home)
+
+
+def has_ucx_pml(mpirun: str) -> bool:
+    info = Path(shutil.which(mpirun) or mpirun).resolve().parent / "ompi_info"
+    try:
+        return "mca:pml:ucx:" in subprocess.run([str(info), "--parsable"], capture_output=True, text=True).stdout
+    except OSError:
+        return False
+
+
+def transport_unavailable(transport: str, mpirun: str) -> str:
+    """Why this host cannot run the transport ("" when it can)."""
+    if transport == "tcp":
+        return ""
+    if transport == "roce" and not glob.glob("/dev/infiniband/uverbs*"):
+        return "no RDMA verbs device (/dev/infiniband)"
+    if transport == "roce" and not any(
+        "ACTIVE" in Path(f).read_text() for f in glob.glob("/sys/class/infiniband/*/ports/*/state")
+    ):
+        return "no ACTIVE RDMA port"
+    return "" if has_ucx_pml(mpirun) else f"{mpirun} has no UCX PML"
+
+
+def launcher_cmd(
+    launcher: str, env: dict, np=3, wrapper_args=(), ttrun_extra=(), mpi_extra="", transport: str = "tcp"
+) -> list:
+    """The probe under tt-run (--transport), or under a plain ``mpirun <transport options> ... tt-run-rank --
+    <probe>``. Skips when this host cannot run the transport."""
+    prefix = f"{ROCE_HOME}/ompi-ucx" if transport == "roce" and ROCE_HOME else None
+    mpirun = f"{prefix}/bin/mpirun" if prefix else mpirun_path()
+    why = transport_unavailable(transport, mpirun)
+    if why:
+        pytest.skip(f"{transport}: {why}")
     if launcher == "tt-run":
-        return ttrun_mpi_cmd(mpi_extra, ttrun_extra=ttrun_extra)
+        chosen = ("--transport", transport) + (("--roce-home", ROCE_HOME) if prefix else ())
+        return ttrun_mpi_cmd(mpi_extra, mpi_prefix=prefix, ttrun_extra=(*chosen, *ttrun_extra))
     if not os.access(TT_RUN_RANK, os.X_OK):
         pytest.skip("tt-run-rank is not built")
-    cmd = [mpirun_path(), "--mca", "mpi_ft_enable", "1", "--mca", "btl", "self,tcp", "-np", str(np), "--oversubscribe"]
+    cmd = [mpirun, *MPI_TRANSPORT[transport].split(), "-np", str(np), "--oversubscribe"]
     cmd += ["--bind-to", "none", "--allow-run-as-root", "--tag-output", *mpi_extra.split()]
     for v in sorted({*env, "PROBE_PIDDIR"}):
         cmd += ["-x", v] if v.startswith(("PROBE_", "TT_RUN_RANK_")) else []
-    return cmd + [str(TT_RUN_RANK), *wrapper_args, "--", mpi_probe_path()]
+    return cmd + [str(TT_RUN_RANK), *wrapper_args, "--", mpi_probe_path(prefix)]
 
 
 STOP_LINE = re.compile(
