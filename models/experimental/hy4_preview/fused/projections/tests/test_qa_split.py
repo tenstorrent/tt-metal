@@ -12,7 +12,9 @@ chip, against the group as it is:
     test_qa_split_time   traced, HY4_QA2_CALLS calls a trace: both groups plain, as their launch floor ("empty")
                          and with the units' stamps ("timing": the hub's release, every unit's us from its release
                          to its last hand-over: the latest unit of done group 0 is what a layer's hand-over of Xa
-                         waits for)
+                         waits for) and the same without the DRAM reads ("timing noread": the units' time when their
+                         streams are in L1 before the release, as in a layer program, where x comes 20 us or more
+                         after the launch; as a program of its own the group is released while its streams are read)
 
 The layer's form: the rectangle (0, 0) .. (3, 3) with the hub at (3, 3), whole-stream rings, the fidelity of the run
 (HY4_PROJ_FIDELITY; the serving form: recommended). HY4_QA2_CHIPS: the chips whose shares are taken (default 2, 13,
@@ -159,7 +161,12 @@ def test_qa_split_time(device, full):
     w = shares_of(full)[0]
     scale, x = inputs(1)[0]
     kind = "full" if full else "shared"
-    variants = {"": [], "empty": [("HY4_EMPTY", "1")], "timing": [("HY4_TIMING", "1")]}
+    variants = {
+        "": [],
+        "empty": [("HY4_EMPTY", "1")],
+        "timing": [("HY4_TIMING", "1")],
+        "timing noread": [("HY4_TIMING", "1"), ("HY4_NO_READ", "1")],
+    }
     for split in (False, True):
         for name, defines in variants.items():
             op = group(device, w, split, SCALE_ONE + defines)
@@ -178,7 +185,7 @@ def test_qa_split_time(device, full):
                 f"{op.weight_bytes / 1e6:.2f} MB of weights, stream rows {op.stream_rows}"
             )
             op.check_status(status)
-            if name == "timing":
+            if "timing" in name:
                 us = {u.name: c * CYCLE_US for u, c in zip(op.units, op.unit_cycles(status))}
                 payload = {u.name: us[u.name] for u in op.units if not u.dst_act and u.done == 0}
                 gates = [us[u.name] for u in op.units if u.done == 1]
