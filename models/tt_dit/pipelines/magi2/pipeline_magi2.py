@@ -85,8 +85,9 @@ class Magi2Config:
     z_dim: int = 48
     audio_channels: int = 64
     audio_latent_fps: float = 25.0
-    video_guidance: float = 5.0
-    audio_guidance: float = 7.0
+    # MAGI2_VIDEO_GUIDANCE / MAGI2_AUDIO_GUIDANCE override them (guidance ablation when localizing artifacts)
+    video_guidance: float = float(os.environ.get("MAGI2_VIDEO_GUIDANCE", 5.0))
+    audio_guidance: float = float(os.environ.get("MAGI2_AUDIO_GUIDANCE", 7.0))
     num_inference_steps: int = 100
     text_skip_layer: int = 2
     text_max_length: int = 7000

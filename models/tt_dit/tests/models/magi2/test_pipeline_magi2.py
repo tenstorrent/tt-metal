@@ -39,6 +39,10 @@ from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
 
 # MAGI2_PROMPT overrides it (a second prompt for artifact localization; the CLIP score is against the prompt used).
 PROMPT = os.environ.get("MAGI2_PROMPT", "A red fox walking through fresh snow in a pine forest, soft morning light, cinematic.")
+# MAGI2_PROMPT_FILE: a prompt from a file, e.g. the reference's PE-enhanced assets/sample_001.txt (the model's own format).
+if os.environ.get("MAGI2_PROMPT_FILE"):
+    with open(os.environ["MAGI2_PROMPT_FILE"]) as _f:
+        PROMPT = _f.read().strip()
 # Floor for the mean CLIP score (x100). The reference's own score on this prompt is not measured yet (that needs
 # MAGI-2 on GPU, stage 3); 30 is the Wan2.2 text-to-video floor (typical 37), low enough to only catch a broken
 # pipeline (noise, blank, static or unrelated frames).
@@ -456,9 +460,21 @@ def test_pipeline_magi2(mesh_device):
         img.save(os.path.join(out_dir, f"frame_{i:03d}.png"))
         scores.append(clip.get_clip_score(PROMPT, img).item() * 100.0)
     mean = sum(scores) / len(scores)
+    # Per-frame health (flicker, saturation): mean RGB, fraction of clipped channels per output frame; latent std
+    # and mean per latent frame.
+    f32 = frames.astype(np.float32)
+    lat = latent.float()
+    while lat.dim() > 4:  # [C, T, H, W]
+        lat = lat[0]
+    frame_stats = {
+        "rgb_mean": f32.mean(axis=(1, 2)).round(2).tolist(),
+        "clipped_frac": ((frames == 0) | (frames == 255)).mean(axis=(1, 2, 3)).round(4).tolist(),
+        "latent_std_per_t": [round(lat[:, t].std().item(), 4) for t in range(lat.shape[1])],
+        "latent_mean_per_t": [round(lat[:, t].mean().item(), 4) for t in range(lat.shape[1])],
+    }
     summary = {"prompt": PROMPT, "seconds": seconds, "width": WIDTH, "height": HEIGHT, "steps": steps,
                "frames": list(frames.shape), "frame_indices": indices.tolist(), "clip_scores": scores,
-               "clip_mean": mean, "clip_floor": CLIP_FLOOR, "timings": pipe.timings,
+               "clip_mean": mean, "clip_floor": CLIP_FLOOR, "timings": pipe.timings, "frame_stats": frame_stats,
                "pipeline_s_after_device_open": total}  # fmt: skip
     with open(os.path.join(out_dir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
