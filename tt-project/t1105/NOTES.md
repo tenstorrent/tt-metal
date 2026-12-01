@@ -20,7 +20,13 @@ a reference report is posted), `ttp obligation receipt o379 "<evidence>"` at the
   sound.jsonl, bg/, ref-<W>.json, ref-<W>.done, rest.done, failed.jsonl), `tmp/` (scratch: remove at hand-off).
 - Give folder: `/home/smarton/fasth3/private/fine-noise/two-pass-seeds/` : `pairs/` (dddd left, arm right; full size and
   `.1280.mp4`), `clips/`, `for-the-page/<scene>-s<seed>-<W>/` (stills: `.whole.jpg`, `.whole-f120-f242.jpg`,
-  `.window.jpg`, `.ghost.jpg` for the alley, `.full-f80-f160.jpg`). TABLE.txt, index.html, README: NOT written yet.
+  `.window.jpg`, `.ghost.jpg` for the alley, `.full-f80-f160.jpg`). TABLE.txt, index.html, README.txt: written by
+  `table1105.py write` (tested on made-up data 12:45 PST; the follow-on writes a first one without the look).
+- Table writer: `python_env/bin/python table1105.py vblist <W>` -> `measures/vb-<W>.list` (chosen arm and dddd, same
+  scenes and seeds); `table1105.py write` -> TABLE.txt, index.html, README.txt in the give folder and
+  `report-cell-<W>.txt` here. It reads three hand-written files beside itself: `look-<W>.txt` (first line
+  `verdict: no artifact` or `verdict: artifact: <what>`, then what was looked at; without it the table says 'the look:
+  not done'), `notdone.txt` (the NOT DONE list), `report-extra-<W>.txt` (optional lines added to the cell report).
 - Ledger: blx04 entries #6858 (data folder) and #6859 (give folder).
 
 ## Arms (the 11:55 PST coordinator update; where it differs from the spec it wins)
@@ -42,6 +48,16 @@ a reference report is posted), `ttp obligation receipt o379 "<evidence>"` at the
 | 969 | chain1105-c1344-a (detached from run 4010) | c1344 | 131ab76fe28e | submitted 12:06 PST; expired in the queue with the host reboot (about 12:27 PST), never started: no try |
 | 983 | chain1105-c1344-a (detached from run 4019; rc file `tt-project/state/runs/4019/chain1105-c1344-a.rc`) | c1344 | 131ab76fe28e | submitted 12:31 PST behind quad job 982 (25 min limit) |
 
+Follow-on (detached from run 4019 at 12:49 PST, pid 1092358; `follow1105.sh 131ab76f...`; log
+`tt-project/state/runs/4019/follow1105.log`, rc file `.../runs/4019/follow1105.rc`, its own lines in
+`follow1105.results`, VBench and table output in `follow1105.vb.log`): waits for chain a's reference check; needs
+`report-ref-1344.posted` and a non-null arm in `out/choice-1344.json` (else it stops: the worker judges, exit 0 when the
+choice names no arm = the stop condition); then runs `chain1105.sh ... c1344 b` and `c` (one job each) while the chosen
+arm or dddd has fewer than 15 `.ok` markers in `out/`; then `table1105.py vblist 1344`, `fasth3-score --list`, and
+`table1105.py write` (no look yet). Exit codes: 31-34 no reference check / not posted / no choice, 35 device fault,
+36 a chain not clean, 37 chain a's CPU step over 2 h, 38 no VBench list, 39 cell short of 15 + 15 clips, 40 VBench or
+table failed. It does NOT start cell 1024 and does NOT post the cell report.
+
 Facts since the reboot: task #1104 landed on ltx-rt at 12:13 PST as 131ab76fe28ea8fa19f000f41df68ad349704898, the commit
 my worktree renders from: no re-render, the table names it as the landed sha. Its later head 3158c263a249 (`head1104:`
 12:21 PST) is not landed and has no device run: not used. The row-fix task is #1106 (its notes carry `rows-parity:`).
@@ -49,19 +65,20 @@ my worktree renders from: no re-render, the table names it as the landed sha. It
 (agent), the local origin/ltx-rt is 131ab76fe28e.
 
 ## Next steps (in order)
-1. When chain `a` ends (`chain1105-c1344-a.done` holds its rc; log `.results`, CPU log `.cpu.log`): read
-   `measures/ref-1344.json`, `report-ref-1344.txt` (+ `.posted`), `out/setup.jsonl` (gate and end rows),
-   `measures/failed.jsonl`. If the report was not posted (a reference clip missing), judge and post by hand.
-2. Leftover seeds: `ttp detach chain1105-c1344-b --idle-ok "waits on the blx04 broker" -- bash chain1105.sh
-   131ab76fe28ea8fa19f000f41df68ad349704898 c1344 b` (the driver resumes by `.ok`, reads `choice-1344.json`).
-3. VBench (cell 1344 first; arm and dddd on the same clips): a list file for `fasth3-score --list` with rows
-   `<clip.mp4> <tag> subject_consistency,background_consistency,imaging_quality <log>`, detached:
-   `ttp detach vb1105 --idle-ok "waits on exabox Slurm jobs" -- tt-project/harness/bin/fasth3-score --list FILE`.
-4. The look (AI, on the stills in for-the-page/): alley ghost frames 120-200, swim, softness, seams; say exactly which
-   files were looked at.
-5. TABLE.txt (per row: commit, attention mode dense, `export:` line; times by stage; shimmer per seed, mean, worst;
-   detail; bgstab; first pass; sound; VBench; task #1101's and #1104's numbers beside; reconcile; gap to 3.7 s; model
-   card table from `/home/smarton/fasth3/private/fine-noise/two-pass/TABLE.txt` + 4 instead of 8, 2 instead of 3, the
-   low first-pass size), index.html, README; `ttp notify` cell 1344's table; then cell 1024 (step above) and its report.
-6. Hand-off: delete `data/t1105/jit` and raw frames, `tmp/`; tp-commit chain records and scripts;
+1. When the follow-on ends (`ttp detach --check tt-project/state/runs/4019/follow1105.rc`): read `follow1105.results`,
+   `chain1105-c1344-*.results`, `.cpu.log`, `.done`, `measures/ref-1344.json`, `report-ref-1344.txt` (+ `.posted`; not
+   posted = a reference clip is missing: judge, post by hand with `ttp notify`), `out/setup.jsonl` (gate and end rows),
+   `measures/failed.jsonl`. Stop condition met (no arm chosen): no further seeds, table + proposal with the numbers.
+2. If seeds are missing and jobs are left (7 in all: `ls chain1105-*.ran`), one more chain launch with the next tag.
+   If VBench did not run or is short: `table1105.py vblist 1344`, then detached `fasth3-score --list measures/vb-1344.list`.
+3. The look (AI, on the stills in `for-the-page/`): alley ghost frames 120-200, swim, softness, seams; write
+   `look-1344.txt` (first line `verdict: ...`; name the files looked at; stills, not the playing clip).
+4. `notdone.txt`, `table1105.py write`, read TABLE.txt whole, `ttp notify` with `report-cell-1344.txt`,
+   `ttp obligation progress o379`.
+5. Cell 1024, only after 4: task #1106's notes for a `rows-parity:` pass line with a head (then P4-640-S2-learned from
+   that head in a worktree of my own: new label/kind in run1105.sh, drive_t1105.py, m1105.py); else the reference pair
+   only: `ttp detach chain1105-c1024-a --idle-ok "waits on the blx04 broker" -- bash chain1105.sh
+   131ab76fe28ea8fa19f000f41df68ad349704898 c1024 a` after the pre-submit reads (origin/ltx-rt, #1104's state, ledger);
+   its ref report is posted by `cpu1105.sh`; then `look-1024.txt`, `table1105.py write`, `ttp notify` report-cell-1024.
+6. Hand-off: delete `data/t1105/jit`, `dit_cache`, raw frames, `tmp/`; tp-commit chain records, reports, look files;
    `tp-commit --check`; `ttp obligation receipt o379`; result.json with `message` (the deliverable), `no_push`.
