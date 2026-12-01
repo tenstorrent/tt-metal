@@ -252,6 +252,7 @@ def _rand_config(
             "test_name": "sources/quasar/eltwise_unary_sfpu_quasar_test.cpp",
             "formats": formats,
             "templates": [
+                LOOP_FACTOR(1),
                 MATH_OP(mathop=MathOperation.Rand),
                 APPROX_MODE(ApproximationMode.No),
                 DATA_COPY_TYPE(DataCopyType.A2D),
@@ -273,7 +274,6 @@ def _rand_config(
                 NUM_FACES(MAX_NUM_FACES),
                 TEST_FACE_DIMS(),
                 DEST_INDEX(0),
-                LOOP_FACTOR(1),
             ],
             "variant_stimuli": StimuliConfig(
                 src_A,

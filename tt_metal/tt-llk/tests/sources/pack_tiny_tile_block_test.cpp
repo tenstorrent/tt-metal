@@ -51,7 +51,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_faces          = params.num_faces;
     const std::uint32_t num_tiles_in_block = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t num_blocks         = params.NUM_BLOCKS;
-    const std::uint32_t loop_factor        = params.LOOP_FACTOR;
+    constexpr std::uint32_t loop_factor    = LOOP_FACTOR;
     const Operand& buffer_A                = params.buffer_A;
 #else
     constexpr std::uint32_t face_r_dim         = TEST_FACE_R_DIM;
@@ -127,7 +127,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_faces          = params.num_faces;
     const std::uint32_t num_tiles_in_block = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t num_blocks         = params.NUM_BLOCKS;
-    const std::uint32_t loop_factor        = params.LOOP_FACTOR;
+    constexpr std::uint32_t loop_factor    = LOOP_FACTOR;
 #else
     constexpr std::uint32_t face_r_dim         = TEST_FACE_R_DIM;
     constexpr std::uint32_t num_tiles_in_block = NUM_TILES_IN_BLOCK;
@@ -220,7 +220,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_faces          = params.num_faces;
     const std::uint32_t num_tiles_in_block = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t num_blocks         = params.NUM_BLOCKS;
-    const std::uint32_t loop_factor        = params.LOOP_FACTOR;
+    constexpr std::uint32_t loop_factor    = LOOP_FACTOR;
     const int l1_acc                       = params.L1_ACC;
     const Operand& buffer_Res              = params.buffer_Res;
 #else

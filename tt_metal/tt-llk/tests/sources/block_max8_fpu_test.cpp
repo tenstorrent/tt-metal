@@ -34,7 +34,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
     const std::uint32_t FPU_CALLS   = params.FPU_CALLS;
     const Operand& buffer_A         = params.buffer_A;
@@ -157,7 +156,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR          = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT             = params.TILE_CNT;
     const std::uint32_t FPU_CALLS            = params.FPU_CALLS;
     const std::uint32_t DST_INDEX            = params.DST_INDEX;
@@ -257,7 +255,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
     const Operand& buffer_Res       = params.buffer_Res;
 #endif

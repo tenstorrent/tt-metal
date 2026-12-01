@@ -1890,6 +1890,7 @@ def build_eltwise_unary_sfpu_config(
         "test_name": test_name,
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_OP(mathop=mathop),
             APPROX_MODE(approx_mode),
             ITERATIONS(iterations),
@@ -1927,7 +1928,6 @@ def build_eltwise_unary_sfpu_config(
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
-            LOOP_FACTOR(loop_factor),
             NUM_FACES(num_faces=faces_to_generate),
             UNPACK_TRANS_FACES(Transpose.No),
             UNPACK_TRANS_WITHIN_FACE(Transpose.No),

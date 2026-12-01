@@ -84,8 +84,8 @@ def test_csa_index_remap(
         test_config_kwargs=dict(
             test_name="sources/csa_index_remap_test.cpp",
             formats=InputOutputFormat(DataFormat.UInt32, DataFormat.UInt32),
-            templates=[CSA_REMAP(row_offset), DEST_SYNC(dest_sync)],
-            runtimes=[LOOP_FACTOR(1), DEST_INDEX(dst_index), TILE_COUNT(9)],
+            templates=[LOOP_FACTOR(1), CSA_REMAP(row_offset), DEST_SYNC(dest_sync)],
+            runtimes=[DEST_INDEX(dst_index), TILE_COUNT(9)],
             variant_stimuli=StimuliConfig(
                 src,
                 DataFormat.UInt32,

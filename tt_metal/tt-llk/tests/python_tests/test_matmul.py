@@ -157,6 +157,7 @@ def test_matmul(
         "sources/matmul_test.cpp",
         formats,
         templates=[
+            LOOP_FACTOR(1),
             MATH_FIDELITY(math_fidelity),
             PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
             DEST_SYNC(),
@@ -166,7 +167,6 @@ def test_matmul(
             NUM_FACES(),
             TILE_COUNT(matmul_dims.output_tile_cnt),
             CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
-            LOOP_FACTOR(1),
             UNPACK_TRANS_FACES(Transpose.No),
         ],
         variant_stimuli=StimuliConfig(

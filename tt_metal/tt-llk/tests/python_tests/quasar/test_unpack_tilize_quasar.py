@@ -274,6 +274,7 @@ def test_unpack_tilize_quasar(
         "test_name": "sources/quasar/unpack_tilize_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(
                 input_dimensions,
                 input_dimensions,
@@ -294,7 +295,6 @@ def test_unpack_tilize_quasar(
             NUM_FACES(num_faces),
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,

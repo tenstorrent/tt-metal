@@ -69,7 +69,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
     const int num_faces              = params.num_faces;
-    const int LOOP_FACTOR            = params.LOOP_FACTOR;
     const std::uint32_t BLOCK_CT_DIM = params.BLOCK_CT_DIM;
     const std::uint32_t BLOCK_RT_DIM = params.BLOCK_RT_DIM;
     const Operand& buffer_A          = params.buffer_A;
@@ -185,7 +184,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
     const int num_faces              = params.num_faces;
-    const int LOOP_FACTOR            = params.LOOP_FACTOR;
     const std::uint32_t BLOCK_CT_DIM = params.BLOCK_CT_DIM;
     const std::uint32_t BLOCK_RT_DIM = params.BLOCK_RT_DIM;
 #endif
@@ -298,7 +296,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
     const int num_faces              = params.num_faces;
-    const int LOOP_FACTOR            = params.LOOP_FACTOR;
     const std::uint32_t BLOCK_CT_DIM = params.BLOCK_CT_DIM;
     const std::uint32_t BLOCK_RT_DIM = params.BLOCK_RT_DIM;
     const Operand& buffer_Res        = params.buffer_Res;

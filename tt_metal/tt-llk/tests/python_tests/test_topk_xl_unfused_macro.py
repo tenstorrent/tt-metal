@@ -120,6 +120,7 @@ def _variant(
         test_name="sources/topk_xl_test.cpp",
         formats=FORMATS,
         templates=[
+            LOOP_FACTOR(1),
             PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
             DEST_SYNC(DestSync.Full),
             TOPK_XL(
@@ -141,7 +142,6 @@ def _variant(
             TOPK_XL_MACRO_KNOBS(opt_out=opt_out, mutate=mutate),
         ],
         runtimes=[
-            LOOP_FACTOR(1),
             TILE_COUNT(tile_cnt=num_rows * num_chunks * tiles_per_seq),
         ],
         variant_stimuli=StimuliConfig(

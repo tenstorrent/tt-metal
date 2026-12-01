@@ -76,11 +76,10 @@ def _run_fast_tilize_perf(perf_report, formats, rt_dim, ct_dim, loop_factor):
         "sources/fast_tilize_bh_test.cpp",
         formats,
         run_types=ALL_PERF_RUN_TYPES,
-        templates=[],
+        templates=[LOOP_FACTOR(loop_factor)],
         runtimes=[
             generate_input_dim(dimensions, dimensions),
             TILE_COUNT(tile_count),
-            LOOP_FACTOR(loop_factor),
             NUM_FACES(4),
             NUM_GUARD_TILES(0),
         ],

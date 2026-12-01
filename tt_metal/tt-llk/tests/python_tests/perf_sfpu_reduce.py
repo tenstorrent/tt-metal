@@ -20,7 +20,7 @@ from test_sfpu_reduce import (
     # The WH/BH SFPU reduce perf measures a single 32x32 tile.
     input_dimensions=[[32, 32]],
     run_types=[[PerfRunType.MATH_ISOLATE]],
-    loop_factor=list(range(10, 201, 10)),
+    loop_factor=[50],
     is_perf=[True],
 )
 def test_perf_sfpu_reduce(

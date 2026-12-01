@@ -230,6 +230,7 @@ def _reduce_test_config_kwargs(
         "test_name": "sources/quasar/sfpu_reduce_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_OP(mathop=mathop, pool_type=pool_type),
             generate_input_dim(input_dimensions, input_dimensions),
             # SFPU-only op: operands reach Dest through unpack-to-dest, with no FPU
@@ -242,7 +243,6 @@ def _reduce_test_config_kwargs(
             NUM_FACES(4),
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,

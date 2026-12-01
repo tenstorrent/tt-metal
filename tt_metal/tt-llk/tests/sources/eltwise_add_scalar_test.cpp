@@ -75,7 +75,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_blocks            = params.INPUT_NUM_BLOCKS;
     const Operand& buffer_A                   = params.buffer_A;
     const Operand& buffer_B                   = params.buffer_B;
-    const std::uint32_t LOOP_FACTOR           = params.LOOP_FACTOR;
 #else
     constexpr std::uint8_t face_r_dim             = TEST_FACE_R_DIM;
     constexpr std::uint8_t face_c_dim             = TEST_FACE_C_DIM;
@@ -179,7 +178,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t input_tiles_in_block  = params.INPUT_NUM_TILES_IN_BLOCK;
     const std::uint32_t output_tiles_in_block = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const std::uint32_t num_blocks            = params.INPUT_NUM_BLOCKS;
-    const std::uint32_t LOOP_FACTOR           = params.LOOP_FACTOR;
 #else
     constexpr std::uint8_t face_r_dim             = TEST_FACE_R_DIM;
     constexpr std::uint8_t face_c_dim             = TEST_FACE_C_DIM;
@@ -295,8 +293,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint8_t face_r_dim           = static_cast<std::uint8_t>(params.TEST_FACE_R_DIM);
     const std::uint8_t face_c_dim           = static_cast<std::uint8_t>(params.TEST_FACE_C_DIM);
     const std::uint8_t num_faces_r_dim      = static_cast<std::uint8_t>(params.num_faces_r_dim_A);
-    const std::uint8_t num_faces_c_dim      = static_cast<std::uint8_t>(params.num_faces_c_dim_A);
-    const std::uint32_t LOOP_FACTOR           = params.LOOP_FACTOR;
+    const std::uint8_t num_faces_c_dim        = static_cast<std::uint8_t>(params.num_faces_c_dim_A);
     const std::uint32_t output_tiles_in_block = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const std::uint32_t output_num_blocks     = params.OUTPUT_NUM_BLOCKS;
     const Operand& buffer_Res                 = params.buffer_Res;

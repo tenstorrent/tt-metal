@@ -78,6 +78,7 @@ def setup():
         "sources/eltwise_unary_datacopy_test.cpp",
         FORMATS,
         templates=[
+            LOOP_FACTOR(1),
             generate_input_dim(TILE, TILE),
             TILIZE(Tilize.No),
             PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
@@ -88,7 +89,6 @@ def setup():
             NUM_FACES(4),
             NUM_BLOCKS(1),
             NUM_TILES_IN_BLOCK(1),
-            LOOP_FACTOR(1),
         ],
         variant_stimuli=StimuliConfig(
             src_a,
