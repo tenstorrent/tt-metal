@@ -2744,7 +2744,7 @@ class Loop:
         s, url = g.status, str(g.fix.get("url", ""))
         fixer = self.fixed_by_other(g)
         if fixer:
-            return f"Fixed by the [`{fixer}`](#{fixer}) fix: its part has the branch or PR"
+            return f"Fixed by the [`{fixer}`](#user-content-{fixer}) fix: its part has the branch or PR"
         if s.startswith("fix proposed in an open PR: "):
             return "Fixed: the PR is open: " + s.split(": ", 1)[1]
         if "/pull/" in url:
@@ -2782,6 +2782,12 @@ class Loop:
         out += ["Title:", "", *fenced(pr["title"], "text"), ""]
         return out + ["Description:", "", *fenced(self.pr_body(pr), "markdown"), ""]
 
+    @staticmethod
+    def fix_heading(gid: str) -> str:
+        """A group's heading under Fixes. Its anchor is named "user-content-<id>", and the links to it use that name:
+        GitHub's Actions summary page does not jump to a plain "#<id>" link."""
+        return f'### <a id="user-content-{gid}"></a>{gid}'
+
     def group_section(self, g: Group) -> list[str]:
         """A failure group's part of the Fixes section: the same layout on the night of a fix and on later nights."""
         fix_dir, sha, pr, verified = self.shown_fix(g)
@@ -2790,7 +2796,7 @@ class Loop:
         tests = ", ".join(f"`{t}`{self.mark(t)}" for t in g.tests[:10]) + (
             f" and {len(g.tests) - 10} more" if len(g.tests) > 10 else ""
         )
-        out = [f"### {g.gid}", "", f"- **Problem:** {self.problem_text(g)}", f"- **Failing tests:** {tests}"]
+        out = [self.fix_heading(g.gid), "", f"- **Problem:** {self.problem_text(g)}", f"- **Failing tests:** {tests}"]
         out += [f"- **Status:** {self.long_status(g, branch)}", ""]
         if fixer or g.status.startswith("fix proposed in an open PR") or "/pull/" in str(g.fix.get("url", "")):
             return out  # the open PR, or the other group's part, has the change and its description
@@ -2872,7 +2878,7 @@ class Loop:
                     tests = ", ".join(f"`{t.split('.', 1)[-1]}`{self.mark(t)}" for t in g.tests[:3]) + (
                         f" and {len(g.tests) - 3} more" if len(g.tests) > 3 else ""
                     )
-                    details = f"[details](#{g.gid})" if g in detailed else "-"
+                    details = f"[details](#user-content-{g.gid})" if g in detailed else "-"
                     row = f"| `{g.gid}` | {md_cell(self.problem_text(g))} | {md_cell(self.short_status(g))} | {tests} "
                     row += f"| {details} |"
                 except Exception as e:  # noqa: BLE001 - one odd group must not cost the whole report
@@ -2887,7 +2893,7 @@ class Loop:
                     lines += self.group_section(g)
                 except Exception as e:  # noqa: BLE001 - one odd group must not cost the whole report
                     self.log(f"the summary part of {g.gid} failed: {type(e).__name__}: {e}")
-                    lines += [f"### {g.gid}", "", f"(This part could not be written: {type(e).__name__}.)", ""]
+                    lines += [self.fix_heading(g.gid), "", f"(This part could not be written: {type(e).__name__}.)", ""]
         if self.flaky:
             lines += ["## Flaky (failed once, passed on a rerun)", "", *[f"- `{t}`" for t in self.flaky], ""]
         if self.notes:
