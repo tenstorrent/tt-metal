@@ -157,9 +157,16 @@ class ChunkInputs:
     lat_idx: ttnn.Tensor = None  # [1, C / 32 x 16] uint32 per chip
     win_idx: ttnn.Tensor = None  # GLM53_DSA_DENSE_WINDOW: [1, C / 32 x 16] uint32, the same on every chip (window_idx)
     pool_idx: ttnn.Tensor = None  # [1, C / 128 x 4] uint32 per chip
-    # GLM53_PF_KDA_SNAPSHOT (one-replay store A, doc/ttnn/09-vllm/perf/one_replay_store/design.md): [1] uint32 = the
-    # chunk's rows before the KDA checkpoint cut; 32 = no cut in this chunk (a one-chunk snapshot nobody reads)
+    # GLM53_PF_KDA_SNAPSHOT (one-replay store A, doc/ttnn/09-vllm/perf/one_replay_store/design.md): the bounded cut
+    # scan's interval per KDA sequence-parallel rank r (mesh axis 0, kda_cut_bounds): snap_start_u = r x C (fixed per
+    # bucket), snap_end_u = r x C + the chunk's rows before the KDA checkpoint cut; 32 rows = no cut in this chunk (a
+    # one-chunk snapshot nobody reads); snap_end_f [1, 1, 1, 1] fp32 = those rows (the conv history's end)
     snap_end_u: ttnn.Tensor = None
+    snap_start_u: ttnn.Tensor = None
+    snap_end_f: ttnn.Tensor = None
+    # GLM53_STACK_PREFIX_CUT (TPPrefill.ring_cut): [1, 32] uint32 = the chunk rows of the DSA ring AT the cut
+    # (dsa_ring_rows of a chunk that ended there); all C (zero rows) when this chunk carries no cut
+    cut_ring_rows: ttnn.Tensor = None
 
 
 class PrefillLayer:
@@ -1446,9 +1453,10 @@ class DsaIndexer:
     slot's pools (indexer_score_dsa, key_compression_ratio 4), keeps the top-512 visible pools per row (threshold = the
     rank-512 score: ties keep every pool at the threshold) + the open pool (tail), and gathers the selection [C, P]."""
 
-    def __init__(self, tpp: "TPPrefill", L: int, st: dict | None = None):
+    def __init__(self, tpp: "TPPrefill", L: int, st: dict | None = None, ring_cut: bool | None = None):
         """st: the decode's DSA state to write (GLM53_SPEC_MTP_SPARSE: the MTP layer's, SpecMTP.mtp_dsa_state -- layer 45
-        is no backend seq layer); None = the backend's sparse_dsa layer L's (kv.extra["dsa"])"""
+        is no backend seq layer); None = the backend's sparse_dsa layer L's (kv.extra["dsa"]). ring_cut: whether it
+        keeps a ring cut scratch (GLM53_STACK_PREFIX_CUT); None = tpp.ring_cut (a sparse_dsa layer's)"""
         mesh, src = tpp.mesh, tpp.source
         dev = lambda n: src.device(L, f"self_attn.indexer.{n}", mesh)  # noqa: E731
         row = lambda t: ttnn.reshape(t, (1, 1, 1, t.shape[-1]))  # noqa: E731
@@ -1512,6 +1520,13 @@ class DsaIndexer:
             # position 4 (L // 4) + j if < L, else of the previous pool's position 4 (L // 4) - 4 + j, after L tokens
             self.ring = ttnn.zeros((tpp.slot_rows, 1, TILE, 2 * INDEX_DIM), dtype=BF16, layout=ttnn.TILE_LAYOUT,
                                    device=mesh, memory_config=DRAM)  # fmt: skip
+        # GLM53_STACK_PREFIX_CUT (TPPrefill.ring_cut): the ring AT the request's cut [1, 1, 32, 256] bf16 (8 tiles, one
+        # ring row), written by the per-request replay (write_ring) and copied into the snapshot entry right behind it
+        # (TPPrefill._cut_dsa_ops); None when off, and for an indexer whose ring the snapshot does not move (the MTP
+        # layer's unless StackBackend.snapshot_has_mtp: TPPrefill._mtp_ring_cut) -- no scratch, so no write either
+        keep = getattr(tpp, "ring_cut", False) if ring_cut is None else ring_cut
+        self.ring_cut = (ttnn.zeros((1, 1, TILE, 2 * INDEX_DIM), dtype=BF16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                    memory_config=DRAM) if keep else None)  # fmt: skip
         # GLM53_PF_SPARSE_ATTN=sdpa: the in-flight request's latents [1, 1, max_seq, 512] bf16 ROW_MAJOR (row = token
         # position; every chunk writes its rows, dense chunks included), the sparse_sdpa key store
         self.lat_rm = None
@@ -1600,9 +1615,14 @@ class DsaIndexer:
         return pooled
 
     def write_ring(self, kg_rm, ci: ChunkInputs, c: int):
-        """the slot's ring rows 0..3 from this chunk's [k | g] rows (ci.ring_rows; row C = zeros) -> ring[slot]"""
+        """the slot's ring rows 0..3 from this chunk's [k | g] rows (ci.ring_rows; row C = zeros) -> ring[slot];
+        GLM53_STACK_PREFIX_CUT (the per-request replay: TPPrefill._ring_cut_now): also the ring AT the cut from the
+        same rows (ci.cut_ring_rows) -> the ring cut scratch"""
         ext = self._ring_src(kg_rm, c)
         self._ring_to(ext, ci.ring_rows, ci.ring_pages)
+        rc = getattr(self, "ring_cut", None)
+        if rc is not None and ci.cut_ring_rows is not None and getattr(self.tpp, "_ring_cut_now", False):
+            self._ring_to(ext, ci.cut_ring_rows, self.tpp.ring_cut_pages, dst=rc)
         ttnn.deallocate(ext)
 
     def _ring_src(self, kg_rm, c: int):
@@ -1611,10 +1631,10 @@ class DsaIndexer:
                                                                      ttnn.TILE_LAYOUT), BF16),
                                         ((0, TILE), (0, 0)), 0.0), ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)  # fmt: skip
 
-    def _ring_to(self, ext, ring_rows, ring_pages):
+    def _ring_to(self, ext, ring_rows, ring_pages, dst=None):
         rows = ttnn.reshape(ttnn.embedding(ring_rows, ext, layout=ttnn.TILE_LAYOUT, dtype=BF16),
                             (1, 1, TILE, 2 * INDEX_DIM))  # fmt: skip
-        page_gather(rows, ring_pages, self.ring, RING_TILES, 1, ncores=RING_TILES, scatter=True)
+        page_gather(rows, ring_pages, self.ring if dst is None else dst, RING_TILES, 1, ncores=RING_TILES, scatter=True)
         ttnn.deallocate(rows)
 
     def select(self, attn, h_local, ci: ChunkInputs, sp: "SparseCtx"):
@@ -1746,9 +1766,39 @@ def kda_snap_rows(snap_at, chunk_start: int, n_valid: int, c: int) -> tuple:
     return carries, rows
 
 
+def kda_cut_bounds(c: int, rows: int, ranks: int) -> tuple:
+    """GLM53_PF_KDA_SNAPSHOT: the bounded cut scan's (actual_start, actual_end) per KDA sequence-parallel rank r < ranks
+    (the mesh's axis 0, recurrent_chunk_scan's default sequence_parallel_axis; ranks = its extent). The served scans
+    run with actual_start 0 on every chip: each chip holds the WHOLE chunk (TP over heads) and, without an end, every
+    rank's interval is its full C rows (kda chronology.hpp derive). An end bound is chronological, though:
+    derive_interval places rank r's rows at [r C, (r + 1) C) after a start 0, so a replicated [0, rows) leaves every
+    rank but 0 with no valid row (its state unwritten). Rank r's own interval [r C, r C + rows) starts on its own
+    partition (first rank = r, unsplit, head C rows) -> exactly the first rows / 32 chunks of its chunk, as on rank 0.
+    """
+    if rows % 32 or not 0 < rows <= c or ranks < 1:
+        raise ValueError(f"KDA cut bounds: {rows} rows of a {c}-row chunk over {ranks} ranks")
+    return [r * c for r in range(ranks)], [r * c + rows for r in range(ranks)]
+
+
 def ci_carry_missed(chunk_start: int, n_valid: int, snap_at: int) -> bool:
     """a requested KDA snapshot cut this chunk does not cover (the caller passed snap_at with another chunk)"""
     return not chunk_start < int(snap_at) <= chunk_start + n_valid
+
+
+def dsa_ring_rows(chunk_start: int, end: int, n_valid: int, c: int) -> torch.Tensor:
+    """[1, 32] int32: the rows of a c-row chunk at chunk_start that make the decode indexer's ring after `end` tokens
+    (mk_mla DsaIndexer.state, golden_mla.dsa_state at p = end): ring row j < 4 = [k | g] of position 4 (end // 4) + j
+    if < end, else of the previous pool's position 4 (end // 4) - 4 + j; a position outside the chunk's valid rows
+    [chunk_start, chunk_start + n_valid) and rows 4..31 read row c (_ring_src's zero row). write_inputs: end =
+    chunk_start + n_valid (the ring after the chunk); GLM53_STACK_PREFIX_CUT: end = the cut P inside the chunk, n_valid
+    = P - chunk_start -- the rows a chunk that ENDED at P writes (its ring after P tokens)"""
+    rr = torch.full((1, TILE), c, dtype=torch.int32)
+    base = KPOOL * (end // KPOOL)
+    for j in range(KPOOL):
+        pos = base + j if base + j < end else base - KPOOL + j
+        if 0 <= pos - chunk_start < n_valid:
+            rr[0, j] = pos - chunk_start
+    return rr
 
 
 class TPPrefill:
@@ -1773,6 +1823,11 @@ class TPPrefill:
         # second scratch, inside the same replay; StackBackend.export_kda_state(source="snapshot") reads it
         # (kv.extra["kda_snap_stage"])
         self.kda_snapshot = os.environ.get("GLM53_PF_KDA_SNAPSHOT", "0") == "1"
+        if self.kda_snapshot and self.kda_scan != "op":
+            # the cut state is one bounded run of the plain op scan over the replay's prepared inputs: it equals the
+            # state of a prefill that ended at the cut only when that prefill's own scan is the same sequential op
+            # (grouped: affine summaries composed at TF32; loop: per-chunk ops; pmk: no in-program cut state)
+            raise ValueError(f"GLM53_PF_KDA_SNAPSHOT=1 needs GLM53_PF_KDA_SCAN=op (not {self.kda_scan!r})")
         # residual / mHC layout: "comp" = flat [1, 1, T, 16384] + Stage 3's composite mHC; "sm" = stream-major
         # [1, 4, T, 4096] + StreamMajorHyperConnection (same fp32 math, fewer / larger ops)
         self.mhc_mode = os.environ.get("GLM53_PF_MHC", "comp")
@@ -1811,6 +1866,19 @@ class TPPrefill:
         self.mtp_req = None  # "trace": dict(slot, ids, rows) of the request whose chunks fill the MTP cache
         self._mtp_taps, self._mtp_norm, self._mtp_in = {}, None, {}
         self._mtp_ix = None  # GLM53_SPEC_MTP_SPARSE: the MTP layer's prefill indexer (DsaIndexer(45, its DSA state))
+        # GLM53_STACK_PREFIX_CUT=1 (with GLM53_PF_KDA_SNAPSHOT=1: the in-pass prefix snapshot, prefill(cut_snap=)): every
+        # DSA indexer whose ring the snapshot moves (the sparse_dsa layers'; the MTP layer's when snapshot_has_mtp:
+        # _mtp_ring_cut) also writes its ring AT the cut into its ring cut scratch inside the per-request replay
+        # (forward: _ring_cut_now; ci.cut_ring_rows), and the snapshot entry takes that ring instead of the slot's --
+        # the ring after the whole pass, i.e. of positions past the cut, which differs from the ring of a prefill ended
+        # at the cut. Off: no scratch, no input, no op
+        self.ring_cut = self.kda_snapshot and os.environ.get("GLM53_STACK_PREFIX_CUT", "0") == "1"
+        self.ring_cut_pages = None  # [1, 8] int32 = 0..7: the scratch's own tiles (page_gather's scatter table)
+        if self.ring_cut and self.dsa:
+            self.ring_cut_pages = ttnn.from_torch(torch.arange(RING_TILES, dtype=torch.int32).reshape(1, -1),
+                                                  dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
+                                                  memory_config=DRAM, mesh_mapper=self.repl)  # fmt: skip
+        self._ring_cut_now = False
         # GLM53_DSA_SHARD (StackBackend.dsa_shard_owners: (C chips, local blocks per chip, blocks per 128-token unit);
         # tt/dsa_shard.py ShardMap): the latent cache and the pooled-key store are PER CHIP (unit u of a slot on chip
         # u % C at local block / page u // C); the prefill writes each unit to its owner only (ChunkInputs.lat_idx /
@@ -2083,6 +2151,23 @@ class TPPrefill:
         rep = {int(v) for v in os.environ.get("GLM53_PF_REP_BUCKETS", "").split(",") if v.strip()}
         return "sp" if self.ndev > 1 and c % (TILE * self.ndev) == 0 and c not in rep else "rep"
 
+    def _kda_sp_ranks(self) -> int:
+        """GLM53_PF_KDA_SNAPSHOT: the KDA ops' sequence-parallel extent (mesh axis 0, their default axis)"""
+        return int(self.mesh.shape[0]) if self.ndev > 1 else 1
+
+    def _kda_rank_put(self, values, dst=None):
+        """GLM53_PF_KDA_SNAPSHOT: a [1] uint32 word per KDA sequence-parallel rank (values[r] on every chip of mesh row
+        r, kda_cut_bounds) -> a new device tensor, or written into dst (the bucket's persistent input)"""
+        v = torch.tensor([int(x) for x in values], dtype=torch.int32)
+        r = int(v.numel())
+        mp = ttnn.ShardTensor2dMesh(self.mesh, (r, int(self.mesh.shape[1])), dims=(0, None)) if r > 1 else self.repl
+        if dst is None:
+            return ttnn.from_torch(v, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
+                                   memory_config=DRAM, mesh_mapper=mp)  # fmt: skip
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(v, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                                        mesh_mapper=mp), dst)  # fmt: skip
+        return dst
+
     def kda_scratch(self, kda):
         """per-layer slot-agnostic scratch state: S [1, H_r, 128, 128] fp32, C [1, 3, 1, 3 H_r 128] bf16, slot 0"""
         st = kda.allocate_state(1)
@@ -2235,7 +2320,6 @@ class TPPrefill:
                 if self.ndev > 1
                 else rm(torch.zeros(1, dtype=torch.int32), ttnn.uint32, repl)
             ),  # fmt: skip
-            snap_end_u=(rm(torch.full((1,), 32, dtype=torch.int32), ttnn.uint32, repl) if self.kda_snapshot else None),
             last_mask=ttnn.from_torch(
                 torch.zeros(1, 1, cl * (self.ndev if sp else 1), 1),
                 dtype=FP32,
@@ -2273,6 +2357,14 @@ class TPPrefill:
                     torch.full((1, c // TILE * (512 // TILE)), DSH.SKIP, dtype=torch.int64), ttnn.uint32, repl
                 )
             ci.pool_idx = rm(skip(pool_idx_tiles(c, PAGED_POOLS)), ttnn.uint32, mshard)
+        if self.kda_snapshot:  # GLM53_PF_KDA_SNAPSHOT: the bounded cut scan's interval per KDA rank (kda_cut_bounds;
+            # 32 rows = no cut in this chunk)
+            starts, ends = kda_cut_bounds(c, 32, self._kda_sp_ranks())
+            ci.snap_start_u, ci.snap_end_u = self._kda_rank_put(starts), self._kda_rank_put(ends)
+            ci.snap_end_f = ttnn.from_torch(torch.full((1, 1, 1, 1), 32.0), dtype=FP32, layout=ttnn.TILE_LAYOUT,
+                                            device=mesh, memory_config=DRAM, mesh_mapper=repl)  # fmt: skip
+        if self.ring_cut:  # GLM53_STACK_PREFIX_CUT: the ring rows at the cut (all C = zero rows: no cut in this chunk)
+            ci.cut_ring_rows = rm(torch.full((1, TILE), c, dtype=torch.int32), ttnn.uint32, repl)
         return ci
 
     # ------------------------------------------------------------------ collectives
@@ -2394,7 +2486,8 @@ class TPPrefill:
             return self._kda_pmk(pl, h, ci)
         snap = None
         if scratch is None and getattr(pl, "cut_scratch", None) is not None and ci.snap_end_u is not None:
-            snap = (ci.snap_end_u, pl.cut_scratch)  # GLM53_PF_KDA_SNAPSHOT: the state at the cut, in the same replay
+            # GLM53_PF_KDA_SNAPSHOT: the state at the cut, in the same replay
+            snap = (ci.snap_end_u, pl.cut_scratch, ci.snap_start_u, ci.snap_end_f)
         return kda_prefill_tp(pl.kda, h, pl.scratch if scratch is None else scratch, ci.valid_end, ci.valid_end_f, scan=self.kda_scan,
                               row_ids=self.row_ids(int(h.shape[-2])), snap=snap)  # fmt: skip
 
@@ -2726,6 +2819,9 @@ class TPPrefill:
         self._sparse_now = self.sparse_ctx(c, t) if t > 0 else None
         self._fresh_now = t == FRESH
         self._pad_now = self.pad_inputs(c, c)
+        # GLM53_STACK_PREFIX_CUT: the per-request program writes the DSA rings at the cut (write_ring; the batched /
+        # packed programs never carry a cut and stay as they are)
+        self._ring_cut_now = bool(getattr(self, "ring_cut", False))
         if self.sio is not None:
             self.sio.state_in()  # the slot's KDA state (or zeros: fresh request) -> every layer's scratch
         if self._sparse_now is not None:
@@ -2745,6 +2841,7 @@ class TPPrefill:
             self._mtp_fill(x, c, sp, ci)
         elif self.mtp_mode == "launch":  # Stage 17 M0: every row's final-norm hidden -> the bucket's tap (head or not)
             self._mtp_tap_write(x, c, sp)
+        self._ring_cut_now = False
         row = self.last_row(x, ci, sp) if head else None  # head=False: a non-final chunk (no last row, no head)
         if id(x) not in self.persistent:
             ttnn.deallocate(x)
@@ -3363,7 +3460,7 @@ class TPPrefill:
             ), "GLM53_SPEC_MTP_SPARSE: the TP prefill's DSA writer on the sharded pool (GLM53_PF_DSA=1, GLM53_DSA_SHARD=1)"
             from models.autoports.zai_org_glm_5_3_flash.tt.spec_mtp import MTP_L
 
-            self._mtp_ix = DsaIndexer(self, MTP_L, st=mst)
+            self._mtp_ix = DsaIndexer(self, MTP_L, st=mst, ring_cut=self._mtp_ring_cut())
         ins = self.mtp_inputs(c)
         ckc, eps = _ckc_fp32(self.mesh), self.cfg.rms_norm_eps
         h = self._mtp_h(x)
@@ -3979,7 +4076,7 @@ class TPPrefill:
 
     def prefill(self, tokens: torch.Tensor, *, slot: int, chunk_start: int, n_valid: int, head: bool = True,
                 state_src: Optional[int] = None, state_snap: Optional[int] = None,
-                snap_at: Optional[int] = None):  # fmt: skip
+                snap_at: Optional[int] = None, cut_snap: Optional[int] = None):  # fmt: skip
         """one chunk of a request: the slot's KDA state into the scratch, the chunk inputs, ONE replay (all layers +
         the head on the last valid row), the scratch back into the slot. The caller owns cur_pos / the sampler rows
         (StackBackend.prefill_chunk). head=False (a non-final chunk): the head-less trace when captured
@@ -3987,13 +4084,30 @@ class TPPrefill:
         Prefix cache: `state_src` = the snapshot pool entry whose state starts the chunk (instead of the slot's: a
         fresh request attaching at chunk_start > 0), `state_snap` = the entry that also receives the state after the
         chunk; both are virtual slots max_batch + entry of the same state_io / SlotOps programs (no extra copy inside
-        the trace: state_io reads the source and writes both destinations)."""
+        the trace: state_io reads the source and writes both destinations). `cut_snap` (GLM53_PF_KDA_SNAPSHOT, with
+        the `snap_at` this chunk carries) = the entry that receives the state AT the cut snap_at instead: the replay's
+        cut scratches (every KDA layer's recurrent state + conv history at the cut), the slot's DSA pooled keys of the
+        units below the cut (positions < snap_at, written by this replay) and every DSA indexer's ring AT the cut from
+        its ring cut scratch (GLM53_STACK_PREFIX_CUT=1, _cut_dsa_ops: the slot's ring is the pass's end), copied right
+        after the replay -- the in-pass snapshot."""
         assert chunk_start % self.start_align == 0, f"chunk start {chunk_start} not a multiple of {self.start_align}"
         src = None if state_src is None else self.max_batch + int(state_src)
         snap = None if state_snap is None else self.max_batch + int(state_snap)
-        for v in (src, snap):
+        cut = None if cut_snap is None else self.max_batch + int(cut_snap)
+        for v in (src, snap, cut):
             assert v is None or self.max_batch <= v < self.slot_rows, (v, self.max_batch, self.slot_rows)
         assert src is None or chunk_start > 0, "an attach continues a cached prefix (chunk_start > 0)"
+        if cut is not None and (not self.kda_snapshot or snap_at is None
+                                or ci_carry_missed(chunk_start, n_valid, snap_at)):  # fmt: skip
+            raise ValueError(
+                f"a snapshot at the cut {snap_at} needs GLM53_PF_KDA_SNAPSHOT=1 and the chunk [{chunk_start}, "
+                f"+{n_valid}) that carries it"
+            )
+        if cut is not None and self.has_dsa() and not self.ring_cut:
+            raise ValueError(
+                f"a snapshot at the cut {snap_at} with sparse_dsa layers needs GLM53_STACK_PREFIX_CUT=1 (their rings at "
+                "the cut, ring_cut): the slot's ring after this pass holds positions past the cut"
+            )
         c, t = self.plan(chunk_start, n_valid)
         if c != self.bucket_for(n_valid, sparse=self._sparse(chunk_start, n_valid)):  # the slice-boundary rule moved it
             self.counters["slice_larger"] = self.counters.get("slice_larger", 0) + 1
@@ -4015,6 +4129,9 @@ class TPPrefill:
             self._mtp_write(c, slot, chunk_start, n_valid)
         t1 = time.perf_counter()
         self._check_window(c, t, "prefill")
+        if self.kv.extra.get("kda_snap_at") is not None:  # every per-request replay rewrites the cut scratches: the tag
+            # names the replay that wrote them, so it goes here and is set again below when this chunk carries a cut
+            self.kv.extra["kda_snap_at"] = None
         self.replay(c, t=t, head=head)
         if carries:  # the cut scratches hold the slot's state at snap_at (export_kda_state(source="snapshot"))
             self.kv.extra["kda_snap_at"] = (int(slot), int(snap_at))
@@ -4025,6 +4142,12 @@ class TPPrefill:
         if dsa_out:
             self.b.slot_ops.run(dsa_out)
             self.counters["slot_ops"] += 1
+        if cut is not None:  # the in-pass snapshot: enqueued behind this replay, before any later replay rewrites the
+            # cut scratches (same CQ)
+            self.b.slot_ops.run(self.state_ops(cut, into_scratch=False, cut=True)
+                                + (self._cut_dsa_ops(cut, slot, int(snap_at)) if copy else []))  # fmt: skip
+            self.counters["slot_ops"] += 1
+            self.counters["kda_cut_snapshots"] = self.counters.get("kda_cut_snapshots", 0) + 1
         if os.environ.get("GLM53_PF_HOST_TIMING") == "1":
             acc = self.counters.setdefault("host_ms", {})
             acc["write_inputs"] = acc.get("write_inputs", 0.0) + (t1 - t0) * 1e3
@@ -4042,16 +4165,17 @@ class TPPrefill:
         """ci: a batched segment's inputs (seg_inputs) instead of the bucket's; its slot's KDA state I/O is the caller's.
         state_src / state_snap: VIRTUAL slots (max_batch + entry) of the prefix-cache snapshot pool, see prefill()
         snap_at (GLM53_PF_KDA_SNAPSHOT): the request's checkpoint cut (absolute position); when this chunk covers it
-        the snapshot scalar = cut - chunk_start (else 32: a no-op snapshot). Returns True when this chunk carries the
-        cut."""
+        the snapshot rows = cut - chunk_start (else 32: a no-op snapshot), written as each KDA rank's end word
+        (kda_cut_bounds) and as the conv history's fp32 end. Returns True when this chunk carries the cut."""
         seg = ci is not None
         ci = ci or self.chunk_inputs(c)
         carries = False
         if ci.snap_end_u is not None and not seg:
             carries, rows = kda_snap_rows(snap_at, chunk_start, n_valid, c)
-            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([rows], dtype=torch.int32), dtype=ttnn.uint32,
-                                                            layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.repl),
-                                            ci.snap_end_u)  # fmt: skip
+            self._kda_rank_put(kda_cut_bounds(c, rows, self._kda_sp_ranks())[1], ci.snap_end_u)
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.full((1, 1, 1, 1), float(rows)), dtype=FP32,
+                                                            layout=ttnn.TILE_LAYOUT, mesh_mapper=self.repl),
+                                            ci.snap_end_f)  # fmt: skip
         if self.sio is not None and not seg:
             self.sio.write(slot, fresh=chunk_start == 0 and state_src is None, src=state_src, snap=state_snap)
         sp = self.mode(c) == "sp"
@@ -4131,14 +4255,13 @@ class TPPrefill:
                 )
                 put(pt.reshape(1, -1), ttnn.int32, ci.pool_table, self.repl)
             put((torch.arange(pps) + slot * pps).to(torch.int32).reshape(1, -1), ttnn.int32, ci.pool_user, self.repl)
-            end = chunk_start + n_valid  # the ring after this chunk (golden_mla.dsa_state at p = end)
-            rr = torch.full((1, TILE), c, dtype=torch.int32)
-            base = KPOOL * (end // KPOOL)
-            for j in range(KPOOL):
-                pos = base + j if base + j < end else base - KPOOL + j
-                if 0 <= pos - chunk_start < n_valid:
-                    rr[0, j] = pos - chunk_start
-            put(rr, ttnn.uint32, ci.ring_rows, self.repl)
+            # the ring after this chunk (golden_mla.dsa_state at p = chunk_start + n_valid)
+            put(dsa_ring_rows(chunk_start, chunk_start + n_valid, n_valid, c), ttnn.uint32, ci.ring_rows, self.repl)
+            if ci.cut_ring_rows is not None and not seg:  # GLM53_STACK_PREFIX_CUT: the ring AT the cut = the rows a
+                # chunk that ended at snap_at writes (no cut in this chunk: zero rows, a scratch nobody reads)
+                cr = (dsa_ring_rows(chunk_start, int(snap_at), int(snap_at) - chunk_start, c) if carries
+                      else torch.full((1, TILE), c, dtype=torch.int32))  # fmt: skip
+                put(cr, ttnn.uint32, ci.cut_ring_rows, self.repl)
             put((torch.arange(RING_TILES) + slot * RING_TILES).to(torch.int32).reshape(1, -1), ttnn.int32,
                 ci.ring_pages, self.repl)  # fmt: skip
         m = torch.zeros(1, 1, c, 1)
@@ -4155,10 +4278,43 @@ class TPPrefill:
             return (torch.arange(slot * bps, (slot + 1) * bps) % self.kv.num_blocks).to(torch.int64)
         return pt[slot].to(torch.int64)
 
-    def state_ops(self, slot: int, *, into_scratch: bool) -> list:
-        """SlotOps copying slot `slot`'s KDA S rows / conv rows into (or out of) every layer's scratch"""
+    def _mtp_ring_cut(self) -> bool:
+        """GLM53_STACK_PREFIX_CUT: whether the MTP layer's indexer (GLM53_SPEC_MTP_SPARSE) keeps a ring cut scratch --
+        only when the prefix snapshot moves the MTP layer's DSA state (StackBackend.snapshot_has_mtp): only then does
+        _dsa_ops copy the MTP ring, so only then does _cut_dsa_ops read the scratch. Otherwise the per-request replay
+        neither allocates nor writes it."""
+        return bool(self.ring_cut and self.b.snapshot_has_mtp())
+
+    def _dsa_indexers(self) -> list:
+        """every prefill DSA indexer: the sparse_dsa layers' (MlaPrefill.idx) + the MTP layer's (GLM53_SPEC_MTP_SPARSE)"""
+        out = [pl.mla.idx for pl in self.layers if getattr(getattr(pl, "mla", None), "idx", None) is not None]
+        return out + ([self._mtp_ix] if getattr(self, "_mtp_ix", None) is not None else [])
+
+    def _cut_dsa_ops(self, cut: int, slot: int, snap_at: int) -> list:
+        """GLM53_STACK_PREFIX_CUT: the in-pass snapshot's DSA SlotOps, virtual slot `cut` <- `slot`: StackBackend._dsa_ops
+        up to the cut (the pooled keys of the units below it, written by this replay) with every ring a prefill indexer
+        writes taken from its ring cut scratch -- the ring AT the cut (dsa_ring_rows) -- instead of the slot's, which
+        this replay rewrote with the pass's end (positions past the cut). A ring no prefill indexer writes moves from
+        the slot, as after a prefill that ended at the cut"""
+        from models.autoports.zai_org_glm_5_3_flash.tt.stack_model import _pages
+
+        scr = {int(ix.ring.buffer_address()): ix.ring_cut for ix in self._dsa_indexers()
+               if getattr(ix, "ring_cut", None) is not None}  # fmt: skip
+        ops = []
+        for op in self.b._dsa_ops(self.kv, cut, slot, upto=int(snap_at)):
+            s = scr.get(op[1])
+            if s is not None:  # (1, ring, slot x 8, ring, entry x 8, 8 tiles, tile bytes, 0) -> from the scratch's 8
+                assert op[3] == op[1] and op[5] == RING_TILES == _pages(s), (op, _pages(s))
+                op = (op[0], int(s.buffer_address()), 0) + tuple(op[3:])
+            ops.append(op)
+        return ops
+
+    def state_ops(self, slot: int, *, into_scratch: bool, cut: bool = False) -> list:
+        """SlotOps copying slot `slot`'s KDA S rows / conv rows into (or out of) every layer's scratch; cut (out only,
+        GLM53_PF_KDA_SNAPSHOT): out of every layer's cut scratch (the state at the replay's cut, same layout)"""
         from models.autoports.zai_org_glm_5_3_flash.tt.stack_model import _pages, _rows
 
+        assert not (cut and into_scratch), "the cut scratches are written by the replay only"
         cd, rd = divmod(slot, self.b.chunk)
         ops = []
         for li, pl in enumerate(self.layers):
@@ -4166,7 +4322,7 @@ class TPPrefill:
                 continue
             S, C = self.kv.states[cd][li]
             n_s = _pages(S) // _rows(S)  # per-user pages (the pool's last chunk may be shorter)
-            sc = pl.scratch
+            sc = pl.cut_scratch if cut else pl.scratch
             assert _pages(sc.S) == n_s and _pages(sc.C) == _pages(C), (li, _pages(sc.S), n_s)
             if into_scratch:
                 ops.append((1, S.buffer_address(), rd * n_s, sc.S.buffer_address(), 0, n_s, 4096, 0))
@@ -4283,6 +4439,21 @@ def _conv_history(qkv_tile, carry, rows, end_f):
     return ttnn.reshape(ttnn.to_layout(out, ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM), (1, 3, w3))
 
 
+def _cut_history(qkv_tile, rows, end_f):
+    """GLM53_PF_KDA_SNAPSHOT: _conv_history at a checkpoint cut. A cut holds >= 32 rows of its chunk (kda_snap_rows), so
+    its 3 history rows lie inside the chunk and _conv_history's predecessor select keeps `new` exactly (end >= 3): the
+    same one-hot rows matmul alone -- bitwise its result, in a third of its ops (no idx3 / osel / carry matmul / add /
+    where, which run in every replay of the trace). -> [1, 3, 3W] bf16 ROW_MAJOR."""
+    c = int(qkv_tile.shape[-2])
+    w3 = int(qkv_tile.shape[-1])
+    rows_t = ttnn.reshape(ttnn.slice(rows, (0, 0, 0, 0), (1, 1, c, 1)), (1, 1, 1, c))  # row positions 0 .. C-1
+    sel = ttnn.concat([ttnn.eq(rows_t, ttnn.add(end_f, float(j - 3))) for j in range(3)], dim=2)  # [1,1,3,C]
+    new = ttnn.matmul(ttnn.typecast(sel, BF16), qkv_tile, memory_config=DRAM, dtype=BF16)  # [1,1,3,3W]
+    for t_ in (rows_t, sel):
+        ttnn.deallocate(t_)
+    return ttnn.reshape(ttnn.to_layout(new, ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM), (1, 3, w3))
+
+
 def _beta_logits(b, rows, end_f):
     """this tree's prepare_chunk_recurrence takes the PRE-sigmoid beta logits [1, T, H] (bf16, sigmoid in fp32 inside)
     instead of the fork's post-sigmoid [H, N, 32, 1]: rows at / past the valid end get a logit of -1e4 (sigmoid 0: no
@@ -4302,14 +4473,17 @@ def kda_prefill_tp(kda, x, state, actual_end, valid_end_f, *, scan: str = "op", 
     final_decay) or Stage 1's per-chunk op loop (scan="loop").
     x [1, 1, C, 4096] bf16 -> o_proj partial [1, 1, C, 4096] bf16. row_ids: [1, 1, >= C, 1] fp32 row positions (the
     KDA object's own table holds 2,048 rows: buckets past 2,048 pass TPPrefill.row_ids).
-    snap = (snap_end [1] uint32 device scalar, cut scratch) (GLM53_PF_KDA_SNAPSHOT, one-replay store A): the state after
-    the first snap_end rows -- one extra recurrent_chunk_scan with actual_end = snap_end over the SAME prepared inputs
-    (its state == a prefill that ended at the cut, bitwise: doc/ttnn/12-fast-start/one_replay, d0 scan_cut_unit; its y
-    rows past the cut are unspecified, so its y is dropped) and the conv history at snap_end (chronological_selections)
-    -- written into the cut scratch; the served scan and every output are unchanged."""
+    snap = (snap_end, cut scratch, snap_start, snap_end_f) (GLM53_PF_KDA_SNAPSHOT, one-replay store A; ChunkInputs
+    snap_end_u / snap_start_u per KDA rank, snap_end_f the rows R before the cut): the state after the chunk's first R
+    rows -- one extra recurrent_chunk_scan bounded to [snap_start, snap_end) = rank r's [r C, r C + R) (kda_cut_bounds:
+    the first R / 32 chunks on every rank) over the SAME prepared inputs and entry state, so its state is the served
+    scan's after those chunks, i.e. the state of a prefill that ended at the cut (the chunks past a prefill's valid end
+    are identity steps: beta 0, decay 0); its y rows past the cut are unspecified, so its y is dropped -- and the conv
+    history at R (_cut_history at snap_end_f: the served carry's selection, as at valid_end_f), written into the cut
+    scratch. The served scan and every output are unchanged. scan "op" only (TPPrefill refuses the others)."""
     from models.autoports.zai_org_glm_5_3_flash.tt.kda import CHUNK, chunk_live_masks, keep_if_dead
 
-    assert snap is None, "GLM53_PF_KDA_SNAPSHOT needs the fork's bounded (actual_end) chunk scan"
+    assert snap is None or scan == "op", f"GLM53_PF_KDA_SNAPSHOT: the cut state is the op scan's (scan {scan})"
     c = int(x.shape[-2])
     h, d, width = kda.h, kda.d, kda.width
     qkv = pf_mm(kda.ds_qkv, x)
@@ -4324,6 +4498,7 @@ def kda_prefill_tp(kda, x, state, actual_end, valid_end_f, *, scan: str = "op", 
     carry, s0 = kda.read_slot(state, 0)
     rows = ttnn.slice(kda.row_ids if row_ids is None else row_ids, (0, 0, 0, 0), (1, 1, c, 1))
     new_carry = _conv_history(qkv, carry, rows, valid_end_f)
+    cut_carry = None if snap is None else _cut_history(qkv, rows, snap[3])  # the conv history at the cut
     beta_logits = _beta_logits(b, rows, valid_end_f)  # [1, C, H] bf16: no update at / past the valid end
     qkv_rm = ttnn.to_layout(ttnn.reshape(qkv, (1, c, 3 * width)), ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)
     ttnn.deallocate(qkv)
@@ -4409,6 +4584,14 @@ def kda_prefill_tp(kda, x, state, actual_end, valid_end_f, *, scan: str = "op", 
             st = keep_if_dead(live[i], new_state, st)
         y = outs[0] if n_chunks == 1 else ttnn.concat(outs, dim=1)
         final_state = ttnn.reshape(st, (1, h, d, d))
+    cut_state = None
+    if snap is not None:  # the served scan's call, bounded to the cut (the entry state and prepared inputs unmodified)
+        y_cut, s_cut = ttnn.experimental.kda.recurrent_chunk_scan(
+            v_beta, kd, q_decay, intra, k_dec_t, chunk_decay, t_inv, state0, actual_start=snap[2],
+            tail_entry_states=state0, groups_per_head=1, memory_config=DRAM, compute_kernel_config=kda.ckc_fp32,
+            actual_end=snap[0])  # fmt: skip
+        ttnn.deallocate(y_cut)
+        cut_state = ttnn.reshape(s_cut, (1, h, d, d))
     for t_ in (v_beta, kd, q_decay, intra, k_dec_t, t_inv, chunk_decay):
         ttnn.deallocate(t_)
     o = ttnn.experimental.kda.sigmoid_gated_rms_norm(
@@ -4430,6 +4613,8 @@ def kda_prefill_tp(kda, x, state, actual_end, valid_end_f, *, scan: str = "op", 
         ttnn.deallocate(out)
         out = masked
     kda.write_slot(state, 0, new_carry, final_state)
+    if snap is not None:
+        kda.write_slot(snap[1], 0, cut_carry, cut_state)
     return out
 
 
