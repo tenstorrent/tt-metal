@@ -223,8 +223,9 @@ def _transport(members: tuple[int, ...], rank: int, size: int) -> Transport | No
     of every rank of the context duplicates it (``MPI_Comm_dup``, a collective of the context); a group of some ranks
     makes it with ``create_sub_context`` (``MPI_Comm_create_group``), in which the other ranks take no part. tt-metal
     makes the latter under tag 0, and Open MPI then exchanges on the context's own communicator with that tag: a
-    point-to-point message with tag 0 outstanding between the members can be matched by it, and the creation fails or
-    hangs. Making it is a collective of the members: one that fails is fatal, as a failed exchange is."""
+    point-to-point message with tag 0 outstanding between the members can be matched by it: the creation fails, hangs,
+    or takes that message in place of one of its own (#67864). Making it is a collective of the members: one that fails
+    is fatal, as a failed exchange is."""
     global _FATAL
     if len(members) == 1:
         return None

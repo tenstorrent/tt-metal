@@ -272,7 +272,8 @@ communicator, and listed ranks make one of their own with `create_sub_context`, 
 Other MPI traffic between the same ranks, on the world communicator or any other, never mixes with it, with one
 exception for listed ranks: when they make their communicator, on their first save or load together, no
 point-to-point message with tag 0 may be outstanding between them. tt-metal makes it under tag 0, and Open MPI matches
-that against such a message, which makes the save or load fail or hang.
+that against such a message: the save or load fails or hangs, or the creation takes that message in place of one of
+its own, so a later receive gets the wrong bytes (#67864).
 
 ```mermaid
 sequenceDiagram
