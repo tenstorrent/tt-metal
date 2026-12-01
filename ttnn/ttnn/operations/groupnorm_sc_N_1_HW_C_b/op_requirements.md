@@ -555,6 +555,125 @@ Target callers (census §1 #3, §3) and their shapes, all `[N,1,NHW,C]`:
 - **L1.** The OFT stem plans stream-free (`K = B = 1`) with 614 KB to spare in place.
 - The queue's regression tests are not in the read-only golden `test_regression.py`, so they live in `test_groupnorm_sc_N_1_HW_C_b_height_sharded.py`. `verify_supported` runs in the harness. Its inputs were checked here: no XPASS, no wrong-mode xfail. The 8 pre-existing `test_regression.py` XPASS(strict) are R11's documented golden bug.
 
+### [~] Refinement 13 — numerically stable variance at large mean (every path)
+
+**Type**: accuracy
+
+**Goal**: the op's variance stays accurate when the per-group mean is large compared with the std, and when the mean is large in absolute terms, on every path. This is the gate for dropping native's `use_welford=True` callers.
+
+**Finding** (bh-33, BH p100a, sweep `devchecks/large_mean/large_mean.md`). Rel-RMS against an fp64 GroupNorm of the bf16-quantized input, input N(mean, 1):
+
+| shape | mean 0 | 10 | 30 | 100 | 1000 |
+|---|---|---|---|---|---|
+| ours, sharded RM in place 4096x640 G32 8x8 | .0020 | .0039 | .0091 | .032 | 34.4 (broken) |
+| native welford, same | .0033 | .0038 | .0040 | .0041 | .0038 |
+| ours, DRAM TILE 512x768 G32 | .0019 | .0042 | .0119 | .041 | .405 |
+| native welford, same | .0035 | .026 | .021 | .0079 | .0068 |
+
+- Ours grows about 3.4x per mean step from mean 10 on; native welford stays flat.
+- R1 already replaced `E[x²] − mean²` with a shifted one-pass `Σ(x−k)`, `Σ(x−k)²` (per-channel pilot shift `k`, Chan-style combine). That fix held at mean/std = 10 (`offset_mean10`), but not beyond. **Find out why before changing anything.** Candidates: `k` too coarse (pilot sample, or `k` held in bf16 so the residual mean `mean − k` stays large); `x − k` formed with bf16 operands; the shift correction applied in a cancelling form at the combine; fp32 accumulation over a long reduction; a path that skips the shift. Record the cause in the changelog.
+- **Real callers** (capture `stats-bh33.md`, native ttnn.group_norm on real inputs): the worst per-group |mean|/std over every real call is 5.7. That is the SDXL VAE *encoder* mid-block, 1x1x16384x512 G32, TILE block-sharded 8x8 (shard 2048x64): |mean| up to 3e4 with std 3e3–4.5e3. So the fix must also hold for large absolute magnitudes at a moderate ratio, not only for large ratios at std 1. SDXL VAE decoder worst 2.5, U-Net 1.8, XTTS 1.1; the `use_welford=True` callers are the SDXL VAE DRAM norms (decoder ≤ 1.6, encoder ≤ 2.5).
+
+**Requirement**:
+- Compute the variance in a numerically stable form on every path: sharded RM and TILE (in place and out of place, even and ragged), L1-interleaved input, DRAM stream / partial / full residency, fp32, bf8b, hw/c non-aligned.
+  - Shifted data: subtract a per-group shift close to the group mean (for example the first tile's mean, held in fp32) before squaring, and combine with the exact shift correction.
+  - Or a centred second pass where the data is resident (sharded, DRAM full residency).
+  - Keep the variance math in one shared place (helper / one compute routine). Refinement 12 (height-sharded input) runs in parallel on another lineage and gets merged with this one; its path must pick the fix up by using the same code.
+- Do not loosen any tolerance and do not change the golden reference.
+
+**Golden-suite cases** (added pre-launch, by us; LOOSE, tolerance PERF_TOLERANCE = (0.999 PCC, 0.01 rel-RMS), fp64 reference, input N(mean, std) in bf16, id suffix `-mean<m>_std<s>`):
+- placements: sharded RM in place `((1,1,4096,640),32,(8,8))` eps 1e-5; sharded TILE out of place `((1,1,16384,512),32,(8,8))` eps 1e-6 (the VAE encoder mid-block); DRAM TILE `((1,1,512,768),32)` eps 1e-6.
+- stats: (mean 100, std 1), (mean 1000, std 1), (mean 3e4, std 4e3). 9 cases, all in SUPPORTED placements.
+- Pre-launch result on this tree (bh-33, before R13): 6 fail, 3 pass. rel-RMS / PCC:
+  - mean 100: sharded RM ip .0332 / .99946, sharded TILE .0335 / .99945, DRAM .0408 / .99918 (fail the 0.01 bar).
+  - mean 1000: sharded RM ip 51.4 / 0.166, sharded TILE 0.296 / 0.960, DRAM 99.9 / 0.120 (broken).
+  - mean 3e4, std 4e3: pass on all three (ratio 7.5 is inside what R1's shift handles). Keep them passing.
+
+**Unit test already in the op test dir**: `test_native_arg_proofs.py::test_large_mean_vs_native_welford` asserts the op's rel-RMS ≤ 1.02x native `use_welford=True` on large-mean input. It fails today and must pass.
+
+**Done when**:
+- rel-RMS ≤ 1.02x native welford for mean ∈ {0, 1, 10, 30, 100, 1000}, std 1, on both sweep shapes (sharded RM in place 4096x640 8x8, DRAM TILE 512x768), plus one shape per other path (sharded TILE, ragged, L1-interleaved, DRAM streaming, fp32, bf8b). Put the table in the changelog and add the sweep as a unit test (a few means per path is enough in the test; the full table in the changelog).
+- The 9 large-mean golden cases pass.
+- Golden suite unchanged otherwise: 0 supported fail, no new skip.
+- Perf: no golden perf case slower by more than 3% against pre-R13 (same-session A/B on this box, device time).
+
+**Outcome**: Partial (2026-11-30). Every bf16 and bfloat8_b path meets the bar; fp32 does not (Refinement 13b).
+- **Cause** (changelog Refinement 13).
+  - (A) R1's second moment `T2 = Σx(x−k)` carries a `|k|·|mean−k|` term. The collapse matmul and the root combine read it as tf32 (2⁻¹¹). The finalize's `T2/n − mean′(mean′+k)` then cancels down to that truncation: the variance error is ~2⁻¹¹·|mean|/std, so mean 1000 / std 1 went negative.
+  - (B) The folded normalize `x·a − b′` cancels two terms of size |mean|·rstd·|γ|, and `a` / `b′` reach the FPU as tf32. The output error is ~2⁻¹¹·|mean|/std: .033 at mean 100.
+- **Fix** (shared code: `moments_rows` → `moments_finish_sfpu`, `finalize_raw` → `gn_finalize_vector`, and the four pass-2 normalize routines; every path, and R12's, runs them).
+  - Pass 1 turns `T2` into `Q2 = T2 + (−k)·S1′ = Σ(x−k)²` per lane, in fp32 DEST, before the collapse. `−k` is copied exactly from the pilot by `MOVB2D`. The finalize forms `var = Q2/n − mean′²`.
+  - Stats page 1 carries `mean·rstd` (rows 0..15) and `mean′·rstd` (rows 16..31). The expand turns them into `b′` and `b″ = mean′·rstd·γ − β`.
+  - Pass 2 is centred, `(x − k)·a − b″`, when any group lane has |mean|·rstd > 4 (`centred_gate`). The pilot (CB 22) is held through pass 2.
+- **Accuracy.** rel-RMS ≤ 1.02× native `use_welford=True` at mean 0..1000 (std 1) on sharded RM in place, DRAM TILE, sharded TILE, ragged TILE / RM, L1-interleaved, DRAM streaming, hw_non_aligned and bfloat8_b. Most cells are 0.002–0.6× native; the worst is bf8b mean 0 at 0.96×.
+  - c_non_aligned (native rejects C % 32 ≠ 0) stays flat at .0016–.0025.
+  - **fp32 fails from mean 1** (1.10× at mean 1, 3.2× at 10, 12× at 100, 944× at 1000): see Refinement 13b.
+- **Golden.**
+  - The 9 large-mean LOOSE cases pass (3 / 9 before).
+  - 25 / 25 perf LOOSE cases pass.
+  - A 920-id random sample of `test_op` gave 470 supported runs, all passing; the rest are INVALID skips.
+  - `test_regression.py` is unchanged: 35 pass + the 8 pre-existing XPASS(strict).
+  - `test_native_arg_proofs.py::test_large_mean_vs_native_welford` passes.
+- **Perf** (same-process A/B against the 1f04bfa4 compute kernel, 25 golden perf cases): worst +2.34% (`unet_rm_ip_1024x1280`, 0.25 µs of fixed per-op work); DRAM −1.5…+0.5%.
+  - The centred path only runs above the gate and is not in the perf set. It costs +59% on `vae_tile_16384x512` at mean 3e4 / std 4e3, +6.8% sharded RM, +2.5% DRAM.
+
+
+
+### [x] Refinement 13b — numerically stable variance at large mean (every path) (debug: fix gate violations)
+
+**Goal**: fix the hard violation from Refinement 13 so the completion gate's three bullets hold.
+
+**Verifier notes** (mechanical, from the harness completion gate):
+
+```
+Bullet 3 FAIL: REGRESSION — prior-passing golden cells no longer pass (responsible cells 9242/9287). A prior-passing cell that failed, hung, or never ran (suite hung before reaching it) is a regression.
+```
+
+**Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
+
+**Outcome**: Done (2026-11-30). All three bullets hold (changelog "Refinement 13 — debug attempt").
+- **Cause.** The regressed cell is 1x1x32x128 G4 fp32 (gamma bfloat8_b TILE, TILE, L1 out): rel-RMS .01008 against the .01 bar. With a pilot far from its group mean, `var = Q2/n − mean′²` cancels and amplifies the tf32 truncation (2⁻¹¹) of the moments in the collapse and sender-sum matmuls.
+- **Fix: exact moment combine** (`plan.exact_moments`, a Float32 input's default; compute CT 17, tuning pin `exact_moments`).
+  - Every moment lane crosses both matmuls as hi (tf32-exact) + lo.
+  - The senders' hi / lo rows go to the root as 2 gathered rows per sender (`plan.gather_rows`), one 128 B NoC write per face.
+  - The plan falls back to 1 folded row where the pair leaves no feasible plan.
+  - bf16 / bfloat8_b keep R13's combine bit for bit.
+- **Accuracy.** The cell now measures .00878 (its 3 siblings .0072–.0086).
+  - fp32 tail-pilot tests (pilot at +3σ), hi/lo vs R13's combine: .0039 vs .0056, .0012 vs .0037, .0017 vs .0042.
+- **Golden suite (full, chunked):** 9278 pass, 0 fail, 0 hang. The only failures are the 8 pre-existing `test_regression` XPASS(strict) harness failures (missing `out_mem` axis).
+- **Perf** (same-session A/B vs pre-R13, 25 golden perf cases): worst +1.24% (`vae_dram_262144x256`, DRAM noise ±1%).
+  - The xtts L1 cases scatter ±15% run to run; their 15-rep medians are +0.01% and −3.3%.
+
+### [ ] Refinement 13b — exact-fp32 x at large mean (UnpackToDestFp32 x + DEST/SFPU centring)
+
+**Type**: accuracy
+
+**Goal**: fp32 input meets Refinement 13's bar: rel-RMS ≤ 1.02× native `use_welford=True` (fp32 DRAM, .00138 flat) for mean ∈ {0, 1, 10, 30, 100, 1000}, std 1, on DRAM TILE 512x768 (and one fp32 RM shape).
+
+**Blocker** (measured in R13, changelog Refinement 13). fp32 x reaches the FPU tf32-truncated on srcA, in both passes:
+- **Moments.** The `x·D` product (D = x − k in fp32 DEST, moved to srcB) rounds with a 2⁻¹² bias, so `Q2` carries ~2⁻¹²·|mean|·|mean−k| per element.
+  - `k` is the bf16 truncation of an fp32 sample (the reader stores the pilot as bf16), so |mean − k| is up to ulp_bf16(|mean|) = 4 at mean 1000.
+  - There `mean′²` cancels ~16× var, and some groups' variance came out 0.09×.
+- **Normalize.** x itself loses everything below the tf32 ulp: a floor of ulp_tf32(|mean|)/(√12·std), .018 at mean 100 and .146 at mean 1000, in both the folded and the centred forms.
+- Levers that did not close it:
+  - HiFi4 (no change: operand format, not fidelity).
+  - `Q += D·D` instead of `x·D`. This fixed mean 1000 (1.30 → .100) but regressed mean 0 (bf16 .0019 → .0029, fp32 .0009 → .0016), because the DEST → src moves round D to the operand format. Reverted.
+
+**Requirement** (fp32 input only; the bf16 / bf8b paths must stay bit-identical):
+- Read x with `UnpackToDestFp32`, through an alias CB index over the input ring (the CB 7 / 9 alias-group pattern). fp32 RM must tilize to DEST as well.
+- Centre in DEST: an FPU ELWADD accumulate of the pilot row (srcA zero, srcB `−k` broadcast) onto the exact fp32 x.
+- Take the moments on the SFPU in fp32: `S += d`, `Q += d²`.
+- Pass 2 is always centred for fp32.
+- Hold `k` at tf32 precision, not bf16, so |d| ~ std. This needs a Float32 pilot for fp32 input; today the pilot is Float16_b.
+- Keep the variance math in the shared routines (R12 picks it up).
+- The centred pass costs +59% on sharded TILE at real-caller ratios (`vae_tile_16384x512`, mean 3e4 / std 4e3). Making fp32 pass 2 always centred makes that cost the fp32 default, so fuse the centred normalize into one FPU program (as `moments_math_program` fuses pass 1) if it lands on a measured fp32 perf case.
+
+**Done when**:
+- fp32 rel-RMS ≤ 1.02× native welford at mean ∈ {0, 1, 10, 30, 100, 1000} on DRAM TILE 512x768. The strict xfails in `test_groupnorm_sc_N_1_HW_C_b_large_mean.py` flip to passes (remove the marks).
+- bf16 / bf8b outputs are unchanged (bit-identical on the R13 sweep shapes).
+- The golden suite is unchanged otherwise.
+- No golden perf case is more than 3% slower (they are all bf16).
+
 ### [ ] Refinement 8 — Speed up the SDXL U-Net / refiner resnet norms (block-sharded RM, in place, 8×8)
 
 **Type**: perf

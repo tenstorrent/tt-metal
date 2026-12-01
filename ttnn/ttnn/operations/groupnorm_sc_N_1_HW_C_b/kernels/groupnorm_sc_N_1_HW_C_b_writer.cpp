@@ -5,8 +5,12 @@
 // groupnorm_sc_N_1_HW_C_b writer (BRISC; NoC1, NoC0 on the DRAM odd-column cores: program descriptor "NoC pairing").
 //
 // Per block:
-//   gather   : row 0 of the 2 local partial tiles (group lanes of S1 / S2) -> row `slot` of the root's
-//              cb_gathered_partials tile pair slot/32, then a semaphore increment on the root. SHARDED: one pair
+//   gather   : rows 0 (hi) and 1 (lo) of the 2 local partial tiles (group lanes of S1 / S2), one 128 B write per
+//              face -> rows 2*slot, 2*slot + 1 of the root's cb_gathered_partials tile pair 2*slot/32
+//              (GATHER_ROWS_PER_CORE = 2; the root's sender-sum matmul adds every row, so hi + lo arrive whole:
+//              compute split_partial_vector, a Float32 input's exact plan. 1: row 0 -> row slot - a bf16 /
+//              bfloat8_b plan, or an exact plan the pair would push off L1), then a semaphore increment
+//              on the root. SHARDED: one pair
 //              per image of the unit (R pairs each); a core sends each of its image segments' partials to that
 //              image's pairs and zero rows (from MEM_ZEROS) to the unit images it holds no rows of.
 //   root     : wait for cpi arrivals, publish the gathered tiles to compute; multicast [rstd, mean] per image from
@@ -20,8 +24,8 @@
 //              credits (RM: the head-skip credits compute pushes first, then every chunk), and (RM ragged) copies
 //              each staged tile row's valid sticks from cb_rm_stage_out back into the output shard.
 //
-// Unused gather rows (slots >= cpi in the last tile pair) are zeroed once with NoC zeros; senders never
-// touch them, so they stay zero across blocks.
+// Unused gather rows (rows >= GATHER_ROWS_PER_CORE * cpi in the last tile pair) are zeroed once with NoC zeros;
+// senders never touch them, so they stay zero across blocks.
 
 #include <cstdint>
 #include <type_traits>
@@ -75,7 +79,13 @@ void kernel_main() {
     // Refinement 6 (interleaved, C % 32 != 0): the last column slice's valid channels -> its W_LAST output tiles.
     constexpr uint32_t VC_LAST = get_compile_time_arg_val(15);
     constexpr uint32_t W_LAST = (VC_LAST + 31) / 32;
-    constexpr auto out_args = TensorAccessorArgs<16>();
+    // Refinement 13 debug: gathered rows per sender (CT 16; the plan's gather_rows, which sizes R). 2: each sender's
+    // partial carries every lane as hi (row 0, tf32-exact) + lo (row 1) and fills 2 consecutive gathered rows (an
+    // exact-moments plan, a Float32 input's default); 1: row 0 alone (bf16 / bfloat8_b, or an exact plan the pair
+    // would push off L1).
+    constexpr uint32_t GATHER_ROWS_PER_CORE = get_compile_time_arg_val(16);
+    static_assert(GATHER_ROWS_PER_CORE == 1 || GATHER_ROWS_PER_CORE == 2, "gather rows per sender: 1 or 2");
+    constexpr auto out_args = TensorAccessorArgs<17>();
     constexpr auto mc = dataflow_kernel_lib::McastArgs<
         get_named_compile_time_arg_val("mcast_ct_offset"),
         get_named_compile_time_arg_val("mcast_rt_offset")>();
@@ -117,9 +127,10 @@ void kernel_main() {
     const uint32_t sem_l1 = get_semaphore(GATHER_SEMAPHORE_ID);
     const uint64_t root_sem_noc = get_noc_addr(root_x, root_y, sem_l1);
 
-    // Destination of this core's partial row inside the root's gathered tile pair slot/32 (of unit image 0; image i
-    // is R pairs further).
-    const uint32_t dst_row = gathered_base + (slot / 32) * PAIR_BYTES + face_row_lo(slot % 32);
+    // Destination of this core's partial rows inside the root's gathered tile pair (of unit image 0; image i is R
+    // pairs further): GATHER_ROWS_PER_CORE consecutive rows, which stay in one face (the first is even).
+    const uint32_t row_g = GATHER_ROWS_PER_CORE * slot;
+    const uint32_t dst_row = gathered_base + (row_g / 32) * PAIR_BYTES + face_row_lo(row_g % 32);
 
     {
         // e = 1.0 (page 2*NU of cb_group_stats; only column 0 counts, the rest must be finite). Written once: the CB
@@ -131,7 +142,7 @@ void kernel_main() {
         }
     }
     if constexpr (IS_ROOT) {
-        const uint32_t first_unused = cpi % 32;
+        const uint32_t first_unused = (GATHER_ROWS_PER_CORE * cpi) % 32;
         if (first_unused != 0) {
             // Zero rows first_unused..31 of both tiles of the last pair (the sender-sum matmul adds every row).
             // Per face: faces 0/1 hold rows 0..15, faces 2/3 rows 16..31; zero that face's rows >= first_unused.
@@ -175,8 +186,9 @@ void kernel_main() {
         }
         {
             MaybeDeviceZoneScope("w_gather_send");
-            // Row 0 of each partial tile (lanes 0..15 in face 0, 16..31 in face 1) -> row `slot` of the image's pair;
-            // zeros (MEM_ZEROS) for the unit images this core holds no rows of.
+            // Rows 0 (hi) and 1 (lo) of each partial tile's faces 0 / 1 (lanes 0..15 / 16..31), contiguous ->
+            // rows 2*slot, 2*slot + 1 of the image's pair (GATHER_ROWS_PER_CORE 1: row 0 -> row slot); zeros
+            // (MEM_ZEROS) for the unit images this core holds no rows of.
             const uint32_t src0 = get_read_ptr(cb_local_partials);
             for (uint32_t i = 0; i < n_img; ++i) {
                 const bool own = i >= seg_img0 && i < seg_img0 + n_seg;
@@ -184,7 +196,10 @@ void kernel_main() {
                 const uint32_t dst = dst_row + i * R * PAIR_BYTES;
                 for (uint32_t k = 0; k < 4; ++k) {
                     const uint32_t off = (k >> 1) * F32_TILE_BYTES + (k & 1) * F32_FACE_BYTES;
-                    noc_async_write(own ? src + off : src, get_noc_addr(root_x, root_y, dst + off), F32_FACE_ROW_BYTES);
+                    noc_async_write(
+                        own ? src + off : src,
+                        get_noc_addr(root_x, root_y, dst + off),
+                        GATHER_ROWS_PER_CORE * F32_FACE_ROW_BYTES);
                 }
             }
             noc_async_write_barrier();  // the rows must land before the root sees the increment

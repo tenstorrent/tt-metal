@@ -7,23 +7,36 @@
 // Per block (op_design.md "Block schedule"):
 //   accumulate_moments  : [RM: tilize] -> per channel tile, elementwise fp32 DEST accumulators S += x - k and
 //                         Q += x*(x - k) over every tile row of the window, one SFPU column collapse at the end
-//                         (moments_rows, raw LLK) -> S1' = Sigma (x - k), T2 = Sigma x*(x - k) in the chan CBs
-//   collapse            : matmul(chan row [1 x W], map [W x 1]) -> 2 local partial tiles (row 0 = group lanes)
+//                         (moments_rows, raw LLK), then the fp32 shift correction Q2 = Q + (-k)*S per lane
+//                         -> S1' = Sigma (x - k), Q2 = Sigma (x - k)^2 in the chan CBs; EXACT_MOMENTS (Float32
+//                         input): each lane split into a tf32-exact hi (row 0) + lo (row PARTIAL_LO_ROW) so no
+//                         matmul truncates it
+//   collapse            : matmul(chan row [1 x W], map [W x 1]) -> 2 local partial tiles; EXACT_MOMENTS: row 0 =
+//                         group lanes' hi, row PARTIAL_LO_ROW their lo, the post-compute re-splits row 0 and moves
+//                         lo to row 1 (GATHER_ROWS 2) or folds lo into row 0 (1)
 //   combine (root)      : finalize_raw (raw LLK): -k = (-1 tile) x [k row; zeros] into DEST 2 before the gather
-//                         wait, then (-1 tile) x gathered [R x 2] -> [-S1', -T2] in DEST 0/1, finalized in the same
-//                         DEST window (raw SFPU, -inv_n) -> [rstd, mean*rstd] (rows replicated)
+//                         wait, then (-1 tile) x gathered [R x 2] (GATHER_ROWS rows per sender: 2 = hi, lo; the
+//                         matmul adds every row) -> [-S1', -Q2] in DEST 0/1, finalized in the same
+//                         DEST window (raw SFPU, -inv_n) -> [rstd, (mean*rstd | mean'*rstd)] (stats page 1: rows
+//                         0..15 mean*rstd, rows 16..31 mean'*rstd, mean' = mean - k)
 //   expand              : two matmuls against the reader's gamma map (+ beta map), raw LLK (expand_matmul), in0
-//                         read from cb_group_stats = [rstd, mean*rstd, e] (e = 1.0, written once by the writer):
-//                         a = rstd x gmap, b' = [mean*rstd, e] x [gmap; bmap] = mean*rstd*gamma - beta, per
-//                         channel (rows replicated); no affine: the group map, transposed
-//   normalize           : per chunk y = x*a - b': DEST seeded with 0 - b' (raw LLK, one unpacker context per DEST
-//                         window), then DEST += x*a (ELWMUL, srcB a row broadcast); resident chunks first; sharded
-//                         RM packs untilized straight into the output shard (pack_untilize_dest)
+//                         read from cb_group_stats = [rstd, mean*rstd | mean'*rstd, e] (e = 1.0, written once by the
+//                         writer): a = rstd x gmap, b' = mean*rstd*gamma - beta (rows 0..15) and b'' =
+//                         mean'*rstd*gamma - beta (rows 16..31), per channel; no affine: the group map, transposed
+//   normalize           : per chunk, folded y = x*a - b': DEST seeded with 0 - b' (raw LLK, one unpacker context per
+//                         DEST window), then DEST += x*a (ELWMUL, srcB a row broadcast); or, when centred_gate
+//                         fires (|mean|*rstd > 4), centred y = (x - k)*a - b'' (centred_window); resident chunks
+//                         first; sharded RM packs untilized straight into the output shard (pack_untilize_dest)
 // Shift k (Refinement 1): one sample per group, x[image row 0, first channel of the group], identical on every
-// core of a unit, so the shifted sums combine with no correction. With mean' = S1'/n and T2 = Sigma x*(x - k),
-//   var = T2/n - mean'*(mean' + k) = E[(x - k)^2] - mean'^2,
-// whose cancellation scales with |k|*|mean - k| ~ |mean|*std instead of mean^2 (the one-pass E[x^2] - mean^2
-// it replaces), and the 19-bit srcA/srcB truncation hits moments of that reduced size.
+// core of a unit, so the shifted sums combine with no correction. Refinement 13: with mean' = S1'/n and
+// Q2 = Sigma (x - k)^2 (fp32, per lane, before any tf32 truncation),
+//   var = Q2/n - mean'^2,
+// whose operands carry no |k| factor (the Refinement 1 form T2/n - mean'*(mean' + k), T2 = Sigma x*(x - k), lost
+// 2^-11 * |k| * |mean - k| to the tf32 collapse; see changelog Refinement 13). Q2 / n ~ var + mean'^2 still cancels
+// by (var + mean'^2) / var for a pilot far from its group mean, so on a Float32 input (EXACT_MOMENTS) the moments
+// cross both matmuls as hi + lo (split_hi_lo_vector, Refinement 13 debug): ~2^-20 instead of 2^-10 of themselves;
+// a bf16 / bfloat8_b output's own rounding dominates that truncation (plain combine). The pilot (-k rows,
+// cb_pilot_rows) is held through pass 2 for the centred normalize.
 // Every helper keeps its default INPUT_AND_OUTPUT data-format reconfig; the one boot is the matmul
 // contract compute_kernel_hw_startup<SrcOrder::Reverse>.
 
@@ -35,6 +48,7 @@
 #pragma GCC optimize("no-ipa-cp-clone")
 #endif
 #include <cstdint>
+#include <type_traits>
 
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
@@ -80,7 +94,7 @@ constexpr uint32_t cb_local_partials = 15;
 constexpr uint32_t cb_gathered_partials = 16;
 constexpr uint32_t cb_stats_out = 19;
 constexpr uint32_t cb_group_stats = 20;
-constexpr uint32_t cb_pilot_rows = 22;   // -k per channel (row 0), held for pass 1
+constexpr uint32_t cb_pilot_rows = 22;   // -k per channel (row 0), held through pass 2 (centred normalize)
 constexpr uint32_t cb_group_shift = 24;  // root: k per group lane in row 0, rows 1..31 zero (finalize_raw)
 // Sharded RM (Refinement 3, alias group F): partial / image-mixed tile rows staged k-filled by the reader (tilized
 // in pass 1), and their normalized rows (untilized in pass 2, copied back to the output shard by the writer).
@@ -126,6 +140,17 @@ constexpr bool OPS = get_compile_time_arg_val(13) != 0;
 // Interleaved (Refinement 6): column slices per image; the last one holds VC_LAST valid channels (P when aligned).
 constexpr uint32_t GX = get_compile_time_arg_val(14);
 constexpr uint32_t VC_LAST = get_compile_time_arg_val(15);
+// Refinement 13 debug: gathered rows per sender (the plan's gather_rows; writer CT 16). 2: the partial travels as hi +
+// lo rows (exact sender sum); 1 (only plans the extra gathered rows would push off L1): lo folds back into the sums
+// row, which the root's sender sum reads as tf32 (one truncation stage, the collapse stays exact).
+constexpr uint32_t GATHER_ROWS = get_compile_time_arg_val(16);
+static_assert(GATHER_ROWS == 1 || GATHER_ROWS == 2, "gather rows per sender: 1 or 2");
+// Refinement 13 debug: the exact moment combine (CT 17; plan.exact_moments, a Float32 input's default). 1: the
+// per-channel moments are split hi / lo before the collapse (moments_finish_sfpu) and the collapse post-compute
+// re-splits (GATHER_ROWS 2) or folds (1) its partial. 0 (bf16 / bfloat8_b): neither - both matmuls read the moments
+// as tf32, which a bf16 / bfloat8_b output's own rounding (2^-9 / 2^-7) dominates.
+constexpr bool EXACT_MOMENTS = get_compile_time_arg_val(17) != 0;
+static_assert(GATHER_ROWS == 1 || EXACT_MOMENTS, "the hi / lo gathered pair needs the exact moments");
 constexpr uint32_t OP_ROWS = 0xFFFF;
 constexpr uint32_t OP_STAGED = 1u << 16;
 constexpr uint32_t OP_SEG_END = 1u << 17;
@@ -227,7 +252,8 @@ ALWI void skip_chunk(uint32_t cb) {
 //   Q  += x * d           ELWMUL (native DEST accumulate on WH/BH) at the user's fidelity. srcA = x, the same
 //                         unpacked bank. srcB = d, moved DEST -> srcB (MOVD2B, fp32 -> bf16-style srcB), exactly
 //                         the baseline chain's x*(x - k) product.
-// S ends at S1' = Sigma (x - k) and Q at T2 = Sigma x*(x - k), the moments the finalize already consumes.
+// S ends at S1' = Sigma (x - k) and Q at T2 = Sigma x*(x - k); the last window's finish step turns Q into
+// Q2 = T2 + (-k)*S1' = Sigma (x - k)^2 (Refinement 13, shift_correct_vector), the moment the finalize consumes.
 //
 // One unpack per x tile feeds all three ops. The unpacker moves the WHOLE x tile into one srcA bank (faces 0..3 ->
 // rows 0..63) and pilot faces 0 / 1 into one srcB bank (-k cols 0..15 in row 0, cols 16..31 in row 16). It uses one
@@ -262,11 +288,13 @@ ALWI void skip_chunk(uint32_t cb) {
 // copy.
 constexpr uint32_t S_DST = 0;
 constexpr uint32_t Q_DST = 1;
-static_assert(DEST_AUTO_LIMIT >= 3, "moments window needs 3 fp32 DEST tiles (S, Q, scratch D)");
+// Refinement 13: slot 3 (K) holds -k per column lane: the pilot row broadcast by MOVB2D in the last window.
+static_assert(DEST_AUTO_LIMIT >= 4, "moments window needs 4 fp32 DEST tiles (S, Q, scratch D, shift capture K)");
 // DEST rows relative to slot S_DST (fp32: 64 rows per tile slot), used as instruction DstRow immediates.
 constexpr uint32_t MOM_S_ROW = S_DST * 64;
 constexpr uint32_t MOM_Q_ROW = Q_DST * 64;
 constexpr uint32_t MOM_D_ROW = 2 * 64;
+constexpr uint32_t MOM_K_ROW = 3 * 64;
 // Address-mod slots 0..5 (the SFPU owns 6 / 7); every later stock init reprograms the slots it uses.
 constexpr uint32_t AM_MOM_NONE = 0;     // no change (D adds, moves)
 constexpr uint32_t AM_MOM_A8 = 1;       // srcA += 8
@@ -320,9 +348,17 @@ inline void moments_math_program() {
     tmp.program();
 }
 
-inline void moments_math_tile() {
+// capture (Refinement 13, once per channel tile of the last window): while srcB still holds the pilot, MOVB2D
+// broadcasts its row 0 (-k, cols 0..15) and row 16 (-k, cols 16..31) into 8 rows each of slot K (faces 0 / 1 lane
+// layout of the column sums). A move of a bf16 value is exact and independent of x. The slot is zero on entry (the
+// packer clears each DEST half after packing), as MOVB2D's DEST_NORM write of the high 16 bits requires.
+inline void moments_math_tile(const bool capture) {
     lltt::replay(0, 16);
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_AB);  // srcA ended at row 64
+    if (capture) {
+        TTI_MOVB2D(p_mov::DEST_NORM, 0, AM_MOM_NONE, p_movb2d::MOV_8_ROW_BRCST, MOM_K_ROW + 0);
+        TTI_MOVB2D(p_mov::DEST_NORM, 16, AM_MOM_NONE, p_movb2d::MOV_8_ROW_BRCST, MOM_K_ROW + 16);
+    }
     // D must be in DEST before the moves read it (the stock dest-reuse path stalls the same way; once per tile).
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH);
     TTI_MOVD2B(0, 0, AM_MOM_NONE, p_movd2b::MOV_4_ROWS, MOM_D_ROW + 0);
@@ -396,13 +432,120 @@ sfpi_inline void col_mask_vector(const int base, const int vc) {
     }
     v_endif;
 }
-sfpi_inline void col_mask_sfpu(const int base, const int vc) {
-    col_mask_vector<0, 0>(base, vc);
-    col_mask_vector<0, 1>(base, vc);
-    col_mask_vector<1, 0>(base, vc);
-    col_mask_vector<1, 1>(base, vc);
+// Refinement 13, the shift correction: Q = T2 = Sigma x*(x - k) becomes Q2 = T2 + (-k)*S1' = Sigma (x - k)^2 per
+// column lane, in fp32, BEFORE the collapse matmul truncates the moments to tf32. T2 alone is ~ n*|k|*|mean - k|:
+// its tf32 truncation (2^-11 relative) is what the old finalize's T2/n - mean'*(mean' + k) cancelled down to
+// (2^-11 * |k| * |mean - k| / var, the large-mean failure). Q2 ~ n*(var + (mean - k)^2) carries no |k| factor.
+// Row-group 0 of faces 0 / 1 (row 0: the column sums); -k comes from the slot-K capture (moments_math_tile).
+template <int F, int PAR>
+sfpi_inline void shift_correct_vector() {
+    constexpr int i = 8 * F + PAR;
+    const sfpi::vFloat nk = sfpi::dst_reg[96 + i];
+    sfpi::dst_reg[32 + i] = sfpi::vFloat(sfpi::dst_reg[32 + i]) + nk * sfpi::vFloat(sfpi::dst_reg[i]);
+}
+// Refinement 13 debug, the exact moment collapse (split_hi_lo_vector): the collapse and the root's sender sum are
+// matmuls whose operands reach the FPU as tf32 (10 mantissa bits), so every moment lane lost 2^-11..2^-10 of itself
+// at each of the two stages. var = Q2/n - mean'^2 cancels Q2/n ~ var + mean'^2 down to var, so that truncation cost
+// ~2^-10 * 3 * mean'^2 / var of the variance: 1.7% for a pilot 2.3 std from a zero-mean group (the golden
+// 1x1x32x128 G4 fp32 cell). Each moment lane is therefore carried as hi + lo: hi = v with its 13 low mantissa bits
+// cleared (tf32-exact, so the FPU reads it whole) on the sums row, lo = v - hi (exact in fp32, |lo| < 2^-10 |v|) on
+// row PARTIAL_LO_ROW. Both matmuls keep rows apart (the collapse) or add every row (the sender sum: the gathered
+// pair holds each sender's hi and lo rows, GATHER_ROWS_PER_CORE), so the sums see v to ~2^-20 whatever the pilot.
+constexpr uint32_t TF32_HI_MASK = 0xFFFFE000u;  // sign, exponent, the 10 mantissa bits srcA / srcB hold
+constexpr int PARTIAL_LO_ROW = 4;               // row-group 1 of faces 0 / 1: the same lanes as the sums row 0
+sfpi_inline sfpi::vFloat tf32_hi(const sfpi::vFloat v) {
+    return sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vUInt>(v) & sfpi::vUInt(TF32_HI_MASK));
+}
+template <int I>
+sfpi_inline void split_hi_lo_vector() {
+    const sfpi::vFloat v = sfpi::dst_reg[I];
+    const sfpi::vFloat hi = tf32_hi(v);
+    sfpi::dst_reg[I] = hi;
+    sfpi::dst_reg[I + PARTIAL_LO_ROW / 2] = v - hi;  // sfpi index: 2 per row-group of 4 rows
+}
+// The row-group-0 vectors (faces 0 / 1, both column parities) of the tile at sfpi offset OFF.
+template <int OFF>
+sfpi_inline void split_hi_lo_tile() {
+    split_hi_lo_vector<OFF + 0>();
+    split_hi_lo_vector<OFF + 1>();
+    split_hi_lo_vector<OFF + 8>();
+    split_hi_lo_vector<OFF + 9>();
+}
+// The collapse output (one partial tile at DEST 0; GATHER_ROWS == 2): its sums row holds fp32 sums of hi values, row
+// PARTIAL_LO_ROW the lo sums. Re-split the sums row (its residual joins the lo sum), then move lo to row 1: SFPTRANSP
+// makes subvector (tile row) i of the first register row 0 of register i, so rows 0 / 1 = hi / lo and the writer sends
+// each face's pair as one contiguous 128 B write (rows 2 / 3 = 0, never sent).
+template <int I>
+sfpi_inline void split_partial_vector() {
+    const sfpi::vFloat v = sfpi::dst_reg[I];
+    sfpi::vFloat hi = tf32_hi(v);
+    sfpi::vFloat lo = sfpi::vFloat(sfpi::dst_reg[I + PARTIAL_LO_ROW / 2]) + (v - hi);
+    sfpi::vFloat z2 = 0.0f, z3 = 0.0f, z4 = 0.0f, z5 = 0.0f, z6 = 0.0f, z7 = 0.0f;
+    sfpi::subvec_transp(hi, lo, z2, z3, z4, z5, z6, z7);
+    sfpi::dst_reg[I] = hi;
+}
+sfpi_inline void split_partial_sfpu() {
+    split_partial_vector<0>();
+    split_partial_vector<1>();
+    split_partial_vector<8>();
+    split_partial_vector<9>();
+}
+// GATHER_ROWS == 1: fold the lo row back into the sums row (fp32 add in DEST): the one gathered row carries v whole.
+template <int I>
+sfpi_inline void fold_lo_vector() {
+    sfpi::dst_reg[I] = sfpi::vFloat(sfpi::dst_reg[I]) + sfpi::vFloat(sfpi::dst_reg[I + PARTIAL_LO_ROW / 2]);
+}
+sfpi_inline void fold_partial_sfpu() {
+    fold_lo_vector<0>();
+    fold_lo_vector<1>();
+    fold_lo_vector<8>();
+    fold_lo_vector<9>();
+}
+
+// The end of the last window: shift correction (when the window captured -k), then the COL_MASK lane mask (which
+// also clears whatever the correction made of a padding lane's unspecified pilot value), then the hi / lo split of
+// both moments (EXACT_MOMENTS; a window with no rows holds zeros, whose split is zero: nothing to do).
+sfpi_inline void moments_finish_sfpu(const int shift, const int base, const int vc) {
+    if (shift) {
+        shift_correct_vector<0, 0>();
+        shift_correct_vector<0, 1>();
+        shift_correct_vector<1, 0>();
+        shift_correct_vector<1, 1>();
+    }
+    if constexpr (COL_MASK) {
+        if (vc < static_cast<int>(P)) {
+            col_mask_vector<0, 0>(base, vc);
+            col_mask_vector<0, 1>(base, vc);
+            col_mask_vector<1, 0>(base, vc);
+            col_mask_vector<1, 1>(base, vc);
+        }
+    }
+    if constexpr (EXACT_MOMENTS) {
+        if (shift) {
+            split_hi_lo_tile<0>();   // S at DEST 0
+            split_hi_lo_tile<32>();  // Q at DEST 1
+        }
+    }
 }
 #endif
+
+// matmul_block PostComputeFn of the collapse (runs on every thread; the SFPU work is the math thread's).
+struct SplitPartialHiLo {
+    ALWI void operator()(uint32_t /* out_subblock_num_tiles: 1 */) const {
+        MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(split_partial_sfpu, 0, ckernel::VectorMode::None)));
+    }
+};
+struct FoldPartialLo {
+    ALWI void operator()(uint32_t /* out_subblock_num_tiles: 1 */) const {
+        MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(fold_partial_sfpu, 0, ckernel::VectorMode::None)));
+    }
+};
+using CollapsePostCompute = std::conditional_t<
+    GATHER_ROWS == 2,
+    SplitPartialHiLo,
+    std::conditional_t<EXACT_MOMENTS, FoldPartialLo, gn_kernel_lib::NoPostCompute>>;
 
 // rows tile rows of W tiles from ring tile row row0 of cb_input_tiles (row r, channel tile c at (row0 + r)*W + c).
 // Channel tiles c >= w_valid (a padded TILE slice) contribute nothing (their accumulators stay at DEST's zero).
@@ -428,22 +571,24 @@ NOINLINE_BLOCK_OP void moments_rows(
         const uint32_t rows_c = c < w_valid ? rows : 0;
         for (uint32_t r = 0; r < rows_c; ++r) {
             UNPACK((llk_unpack_AB<BroadcastType::ROW>(x_cb, cb_pilot_rows, (row0 + r) * W + c, c)));
-            MATH((moments_math_tile()));
+            MATH((moments_math_tile(last && r == 0)));
         }
         MATH((math::clear_dst_reg_addr()));
         if (last) {
             sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
             sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_COL>(S_DST);
             sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_COL>(Q_DST);
-            if constexpr (COL_MASK) {
-                if (vc < P) {
-                    MATH((_llk_math_eltwise_unary_sfpu_params_(
-                        col_mask_sfpu,
-                        S_DST,
-                        ckernel::VectorMode::None,
-                        static_cast<int>((32 * c) % P),
-                        static_cast<int>(vc))));
-                }
+            // A window with no rows captured nothing; its S / Q are zero (callers give the last window rows
+            // whenever an earlier one had them), so the correction is a no-op there and is skipped.
+            const bool shift = rows_c > 0;
+            if (shift || (COL_MASK && vc < P)) {
+                MATH((_llk_math_eltwise_unary_sfpu_params_(
+                    moments_finish_sfpu,
+                    S_DST,
+                    ckernel::VectorMode::None,
+                    static_cast<int>(shift),
+                    COL_MASK ? static_cast<int>((32 * c) % P) : 0,
+                    static_cast<int>(vc))));
             }
         }
         tile_regs_commit();
@@ -493,6 +638,9 @@ static constexpr uint32_t P2_UNP_A_ZERO = TT_OP_UNPACR_NOP(
 // _llk_unpack_A_'s context protocol around per-tile (Z = 4 * (ww % 64), (b' row, zero A) x 2). The ADC Z counter is
 // 8 bits, so Z = 4 * ww only reaches b' tile 63: the context's base address is b' tile 64 * (ww / 64), and a window
 // whose tiles cross a 64-tile group opens a new context per group (W <= 64: always one context).
+// FACE0 = 0 seeds from b' (rows 0..15 of the tile: face 0 / 1 row 0); FACE0 = 2 from b'' (rows 16..31: face 2 / 3
+// row 0, the centred normalize's, Refinement 13).
+template <uint32_t FACE0 = 0>
 inline void p2_seed_unpack_window(uint32_t cnt, uint32_t ww, uint32_t wrap_at, uint32_t reset_to) {
     constexpr uint32_t Z_TILES = 64;  // tiles the 8-bit Z counter addresses at 4 faces per tile
     const uint32_t id = get_operand_id(cb_bprime);
@@ -508,7 +656,7 @@ inline void p2_seed_unpack_window(uint32_t cnt, uint32_t ww, uint32_t wrap_at, u
         semaphore_post(semaphore::UNPACK_SYNC);
         TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
         do {
-            TT_SETADC(p_setadc::UNP_B, p_setadc::CH_0, p_setadc::SET_Z, (ww % Z_TILES) << 2);
+            TT_SETADC(p_setadc::UNP_B, p_setadc::CH_0, p_setadc::SET_Z, ((ww % Z_TILES) << 2) + FACE0);
             TTI_INSN(P2_UNP_B_ROW);
             TTI_INSN(P2_UNP_A_ZERO);
             TTI_INSN(P2_UNP_B_ROW);
@@ -523,26 +671,29 @@ inline void p2_seed_unpack_window(uint32_t cnt, uint32_t ww, uint32_t wrap_at, u
 #ifdef TRISC_MATH
 // Seed math of DEST tiles 0..cnt-1: bank pair 1 (b' face-0 row) writes DEST rows 0-15 and 32-47, bank pair 2
 // (face-1 row) rows 16-31 and 48-63; srcA (zeroed) is re-read from row 0 for each face.
+// ACC (the centred normalize, Refinement 13): DEST += 0 - b'' onto the d*a products instead of seeding fresh.
+template <bool ACC = false>
 inline void p2_seed_math_window(uint32_t cnt) {
+    constexpr uint32_t acc = ACC ? 1 : 0;
     for (uint32_t k = 0; k < cnt; ++k) {
         math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(k);
-        TTI_ELWSUB(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
-        TTI_ELWSUB(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
+        TTI_ELWSUB(0, acc, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
+        TTI_ELWSUB(0, acc, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
         TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_A);
         TTI_INCRWC(0, 8, 0, 0);
         TTI_INCRWC(0, 8, 0, 0);
-        TTI_ELWSUB(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
-        TTI_ELWSUB(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
+        TTI_ELWSUB(0, acc, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
+        TTI_ELWSUB(0, acc, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
         TTI_SETRWC(p_setrwc::CLR_AB, p_setrwc::CR_AB, 0, 0, 0, p_setrwc::SET_ABD);
         TTI_INCRWC(0, 8, 0, 0);
         TTI_INCRWC(0, 8, 0, 0);
-        TTI_ELWSUB(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
-        TTI_ELWSUB(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
+        TTI_ELWSUB(0, acc, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
+        TTI_ELWSUB(0, acc, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
         TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_A);
         TTI_INCRWC(0, 8, 0, 0);
         TTI_INCRWC(0, 8, 0, 0);
-        TTI_ELWSUB(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
-        TTI_ELWSUB(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
+        TTI_ELWSUB(0, acc, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
+        TTI_ELWSUB(0, acc, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
         TTI_SETRWC(p_setrwc::CLR_AB, p_setrwc::CR_AB, 0, 0, 0, p_setrwc::SET_ABD);
     }
     math::clear_dst_reg_addr();
@@ -572,6 +723,70 @@ ALWI void p2_mul_tile(uint32_t x_cb, uint32_t xi, uint32_t w, uint32_t dst) {
           DST_ACCUM_MODE,
           MATH_FIDELITY,
           EltwiseBinaryReuseDestType::NONE>(x_cb, cb_chan_scale, dst, true)));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Refinement 13: the centred normalize, DEST = (x + (-k)) * a - b'' for the cnt tiles of one DEST window.
+// Why: the folded y = x*a - b' cancels two terms of size |mean|*rstd*|gamma| down to one of size |gamma|, and a / b'
+// reach the FPU as tf32 (2^-11), so its error is ~2^-11 * |mean| / std (0.033 at mean/std = 100, measured). Here
+// d = x - k is exact in fp32 DEST (bf16 operands), d moves to srcA as bf16 (exact while x is within 2x of k: the
+// large-mean regime), and the tf32 a / b'' multiply / offset values of size ~|x - k| / std instead of |mean| / std.
+// Three stock-or-seed FPU steps, each with its own init (once per window: this path runs only for groups whose
+// |mean| * rstd exceeds the gate, centred_gate):
+//   A  DEST[t]  = x + (-k)          add_tiles_bcast_rows (the pilot row, held through pass 2)
+//   B  DEST[t]  = DEST[t] * a       mul_reuse_dest_tiles<DEST_TO_SRCA> (DEST -> srcA, a full tile on srcB)
+//   C  DEST[t] += 0 - b''           the seed (p2_seed_*) with b'' (rows 16..31 of cb_bprime) and DEST accumulate
+// Tile t reads x tile xi (xi0, +1 per tile; when w wraps from wrap_at back to reset_to, xi skips the W - (wrap_at -
+// reset_to) tiles of the row it does not cover) and channel tile w (w0, +1, wrapping).
+NOINLINE_BLOCK_OP void centred_window(uint32_t x_cb, uint32_t cnt, uint32_t xi0, uint32_t w0, uint32_t wrap_at, uint32_t reset_to) {
+    const uint32_t skip = W - (wrap_at - reset_to);
+    reconfig_data_format(x_cb, cb_pilot_rows);
+    add_bcast_rows_init(x_cb, cb_pilot_rows);
+    uint32_t xi = xi0, w = w0;
+    for (uint32_t t = 0; t < cnt; ++t) {
+        add_tiles_bcast_rows(x_cb, cb_pilot_rows, xi, w, t);
+        if (w + 1 == wrap_at) {
+            w = reset_to;
+            xi += skip + 1;
+        } else {
+            ++w;
+            ++xi;
+        }
+    }
+    reconfig_data_format_srcb(cb_chan_scale);
+    mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_chan_scale);
+    w = w0;
+    for (uint32_t t = 0; t < cnt; ++t) {
+        mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_chan_scale, w, t);
+        w = w + 1 == wrap_at ? reset_to : w + 1;
+    }
+    p2_init(x_cb);
+    UNPACK((p2_seed_unpack_window<2>(cnt, w0, wrap_at, reset_to)));
+    MATH((p2_seed_math_window<true>(cnt)));
+}
+
+// The gate: centred when any group lane of the stats page (mean * rstd, row 0 of faces 0 / 1, Float32) has
+// |mean| * rstd above CENTRE_MR. The unpacker reads the waited page and hands the flag to the math thread (the
+// cb_api read_tile_value pattern; the packer gets it too, so all three threads take the same branches). Below the
+// gate the folded form's ~2^-11 * |mean| / std term stays under the bf16 output rounding; above it the centred
+// form wins.
+constexpr uint32_t CENTRE_MR_BITS = 0x40800000u;  // 4.0f
+ALWI bool centred_gate(uint32_t page) {
+    uint32_t flag = 0;
+    UNPACK({
+        invalidate_l1_cache();
+        volatile uint32_t* v =
+            reinterpret_cast<volatile uint32_t*>(get_tile_l1_byte_address(get_operand_id(cb_group_stats), page));
+        for (uint32_t j = 0; j < 16; ++j) {
+            flag |= static_cast<uint32_t>((v[j] & 0x7FFFFFFFu) > CENTRE_MR_BITS);
+            flag |= static_cast<uint32_t>((v[256 + j] & 0x7FFFFFFFu) > CENTRE_MR_BITS);
+        }
+        mailbox_write(ckernel::ThreadId::MathThreadId, flag);
+        mailbox_write(ckernel::ThreadId::PackThreadId, flag);
+    })
+    MATH(flag = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    PACK(flag = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    return flag != 0;
 }
 
 #ifdef TRISC_PACK
@@ -614,18 +829,27 @@ ALWI uint32_t output_cb_for([[maybe_unused]] uint32_t q) {
 
 // DEST = x*a - b' for n tiles of x_cb from tile x0 (x0 a multiple of W: tile i is channel tile i mod W) -> out_cb.
 // The caller waits x, a and b'.
-ALWI void normalize_tiles(uint32_t x_cb, uint32_t x0, uint32_t n, uint32_t out_cb) {
-    p2_init(x_cb);
+ALWI void normalize_tiles(uint32_t x_cb, uint32_t x0, uint32_t n, uint32_t out_cb, bool centred) {
+    if (!centred) {
+        p2_init(x_cb);
+    }
     pack_reconfig_data_format(out_cb);
     uint32_t w = 0;
     for (uint32_t i = 0; i < n; i += CHAIN_BLOCK) {
         const uint32_t cnt = n - i < CHAIN_BLOCK ? n - i : CHAIN_BLOCK;
         cb_reserve_back(out_cb, cnt);
         tile_regs_acquire();
-        p2_seed_window(cnt, w, W, 0);
-        for (uint32_t j = 0; j < cnt; ++j) {
-            p2_mul_tile(x_cb, x0 + i + j, w, j);
-            w = w + 1 == W ? 0 : w + 1;
+        if (centred) {
+            centred_window(x_cb, cnt, x0 + i, w, W, 0);
+            for (uint32_t j = 0; j < cnt; ++j) {
+                w = w + 1 == W ? 0 : w + 1;
+            }
+        } else {
+            p2_seed_window(cnt, w, W, 0);
+            for (uint32_t j = 0; j < cnt; ++j) {
+                p2_mul_tile(x_cb, x0 + i + j, w, j);
+                w = w + 1 == W ? 0 : w + 1;
+            }
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -637,7 +861,7 @@ ALWI void normalize_tiles(uint32_t x_cb, uint32_t x0, uint32_t n, uint32_t out_c
     }
 }
 
-ALWI void normalize_chunk(uint32_t rows_valid, uint32_t q) {
+ALWI void normalize_chunk(uint32_t rows_valid, uint32_t q, bool centred) {
     constexpr uint32_t x_cb = cb_input_keep;
     const uint32_t out_cb = output_cb_for(q);
     {
@@ -648,7 +872,7 @@ ALWI void normalize_chunk(uint32_t rows_valid, uint32_t q) {
     cb_wait_front(cb_chan_scale, W);
     cb_wait_front(cb_bprime, W);
     const uint32_t n = rows_valid * W;
-    normalize_tiles(x_cb, 0, n, out_cb);
+    normalize_tiles(x_cb, 0, n, out_cb, centred);
     push_pad(out_cb, T - n);
     cb_pop_front(x_cb, T);
 }
@@ -675,8 +899,10 @@ constexpr uint32_t UB_NB = W / UB_CT;
 // faces, face rows: 4 x 64 B) live data, which the firmware copies into local memory on every launch (+~230 ns on
 // the pack thread's kernel start, measured: perf_experiments/r3_ragged).
 template <uint32_t out_cb>
-ALWI void normalize_untilize_rows(uint32_t x_cb, uint32_t x_row0, uint32_t rows) {
-    p2_init(x_cb);
+ALWI void normalize_untilize_rows(uint32_t x_cb, uint32_t x_row0, uint32_t rows, bool centred) {
+    if (!centred) {
+        p2_init(x_cb);
+    }
     pack_untilize_dest_init<UB_CT, W>(out_cb);
     for (uint32_t r0 = 0; r0 < rows; r0 += UB_RT) {
         const uint32_t rt = rows - r0 < UB_RT ? rows - r0 : UB_RT;
@@ -684,10 +910,14 @@ ALWI void normalize_untilize_rows(uint32_t x_cb, uint32_t x_row0, uint32_t rows)
         for (uint32_t b = 0; b < UB_NB; ++b) {
             const uint32_t c0 = b * UB_CT;
             tile_regs_acquire();
-            p2_seed_window(rt * UB_CT, c0, c0 + UB_CT, c0);
-            for (uint32_t r = 0; r < rt; ++r) {
-                for (uint32_t c = 0; c < UB_CT; ++c) {
-                    p2_mul_tile(x_cb, (x_row0 + r0 + r) * W + c0 + c, c0 + c, r * UB_CT + c);
+            if (centred) {
+                centred_window(x_cb, rt * UB_CT, (x_row0 + r0) * W + c0, c0, c0 + UB_CT, c0);
+            } else {
+                p2_seed_window(rt * UB_CT, c0, c0 + UB_CT, c0);
+                for (uint32_t r = 0; r < rt; ++r) {
+                    for (uint32_t c = 0; c < UB_CT; ++c) {
+                        p2_mul_tile(x_cb, (x_row0 + r0 + r) * W + c0 + c, c0 + c, r * UB_CT + c);
+                    }
                 }
             }
             tile_regs_commit();
@@ -700,7 +930,7 @@ ALWI void normalize_untilize_rows(uint32_t x_cb, uint32_t x_row0, uint32_t rows)
     pack_untilize_uninit(out_cb);
 }
 
-ALWI void normalize_untilize_chunk(uint32_t rows_valid) {
+ALWI void normalize_untilize_chunk(uint32_t rows_valid, bool centred) {
     constexpr uint32_t x_cb = cb_input_keep;
     {
         MaybeDeviceZoneScopeIf(CHUNK_ZONES, "c_p2_wait_x");
@@ -709,11 +939,14 @@ ALWI void normalize_untilize_chunk(uint32_t rows_valid) {
     MaybeDeviceZoneScopeIf(CHUNK_ZONES, "c_p2_normalize");
     cb_wait_front(cb_chan_scale, W);
     cb_wait_front(cb_bprime, W);
-    normalize_untilize_rows<cb_output_rm>(x_cb, 0, rows_valid);
+    normalize_untilize_rows<cb_output_rm>(x_cb, 0, rows_valid, centred);
     cb_pop_front(x_cb, T);
 }
 
-// Collapse: [1 x W] per-channel row x the map [W x 1] (in1, resident, never popped) -> one tile.
+// Collapse: [1 x W] per-channel row x the map [W x 1] (in1, resident, never popped) -> one tile. The matmul keeps
+// rows apart, so the sums row adds the channel lanes' hi values and row PARTIAL_LO_ROW their lo values; the
+// post-compute re-splits the sums row for the root's tf32 sender sum (split_hi_lo_vector), or (GATHER_ROWS == 1)
+// folds the lo row back into it; without EXACT_MOMENTS the row is the plain fp32 sum of tf32 lanes (no post-compute).
 ALWI void collapse_with_map(CircularBuffer& in0, CircularBuffer& map, CircularBuffer& out) {
     matmul_block<
         false,
@@ -722,52 +955,57 @@ ALWI void collapse_with_map(CircularBuffer& in0, CircularBuffer& map, CircularBu
         OutputCBLayout::SubblockMajor,
         matmul_config::InitMode::Short,
         InputPolicy::WaitAndPopPerKBlock,
-        InputPolicy::NoWaitNoPop>(in0, map, out, out, MatmulBlockShape::of(1, 1, 1, 1, W, 1));
+        InputPolicy::NoWaitNoPop,
+        CollapsePostCompute>(in0, map, out, out, MatmulBlockShape::of(1, 1, 1, 1, W, 1));
 }
 
 #ifdef TRISC_MATH
 // One row-group-0 vector of the finalize (face F in {0, 1}, column parity P), then its results stored to every
-// vector of the same parity in faces F and F + 2 (row-groups 0..3) of the two output tiles. DEST in: tile 0 = S1',
-// tile 1 = T2 (the sender-sum matmul's rows are identical), tile 2 = k (the reader replicates its rows). DEST out:
-// tile 0 = rstd, tile 1 = mean, every row. sfpi index = 8*face + 2*row_group + parity; a tile is 32 indices.
-// Each step is the stock op's arithmetic in the stock order; the intermediates go through DEST like the stock
-// chain (store, reload) so the compiler cannot contract a mul + add into one SFPMAD (a different rounding).
-// The stock chain's ops round to bf16 when DEST is 16-bit; this path reproduces them for the op's fp32 DEST only.
-static_assert(DST_ACCUM_MODE, "gn_finalize_sfpu matches the stock finalize chain for fp32_dest_acc_en=True only");
+// vector of the same parity in faces F and F + 2 (row-groups 0..3) of the two output tiles. DEST in: tile 0 = -S1',
+// tile 1 = -Q2 (the sender-sum matmul's rows are identical), tile 2 = -k (rows replicated); inv_n arrives negated.
+// DEST out: tile 0 = rstd on every row; tile 1 = mean*rstd on rows 0..15 (faces 0 / 1) and mean'*rstd on rows
+// 16..31 (faces 2 / 3), mean' = mean - k. The expand carries the row split through: b' = mean*rstd*gamma - beta
+// (rows 0..15, the folded normalize's seed) and b'' = mean'*rstd*gamma - beta (rows 16..31, the centred one's).
+// sfpi index = 8*face + 2*row_group + parity; a tile is 32 indices.
+// Refinement 13: var = Q2/n - mean'^2 with Q2 = Sigma (x - k)^2 (shift-corrected in fp32 before the collapse,
+// moments_finish_sfpu), replacing T2/n - mean'*(mean' + k), whose T2 carried the |k| factor into the tf32 collapse.
+static_assert(DST_ACCUM_MODE, "gn_finalize_sfpu runs on the op's fp32 DEST only");
 // Register budget: the exact sqrt body needs most LREGs, so only `var` is live into it - inv_n / eps are loaded
-// (SFPLOADI) where used and mean is parked in tile 2's slot (k is dead by then) until rstd is stored.
+// (SFPLOADI) where used; mean is parked in tile 2's row-group-0 slot (k is dead by then) and mean' in its
+// row-group-1 slot (no other vector reads either) until rstd is stored.
 template <int F, int P>
 sfpi_inline void gn_finalize_vector(const uint32_t inv_n_bits, const uint32_t eps_bits) {
     constexpr int i = 8 * F + P;
+    sfpi::vFloat var;
     {
         const sfpi::vFloat inv_n = ckernel::sfpu::Converter::as_float(inv_n_bits);
-        sfpi::dst_reg[i] = sfpi::vFloat(sfpi::dst_reg[i]) * inv_n;            // mean' = S1' * inv_n   (MulUnary)
-        sfpi::dst_reg[32 + i] = sfpi::vFloat(sfpi::dst_reg[32 + i]) * inv_n;  // T2 * inv_n           (MulUnary)
+        const sfpi::vFloat mp = sfpi::vFloat(sfpi::dst_reg[i]) * inv_n;       // mean' = S1' / n
+        const sfpi::vFloat q2 = sfpi::vFloat(sfpi::dst_reg[32 + i]) * inv_n;  // E[(x - k)^2]
+        // DEST 2 holds -k: mp - (-k) rounds exactly like k + mp.
+        sfpi::dst_reg[64 + i] = mp - sfpi::vFloat(sfpi::dst_reg[64 + i]);  // mean
+        sfpi::dst_reg[64 + 2 + i] = mp;                                    // mean'
+        var = q2 - mp * mp;
     }
-    {
-        const sfpi::vFloat mp = sfpi::dst_reg[i];
-        // DEST 2 holds -k (the -1 tile's product): mp - (-k) rounds exactly like k + mp.
-        const sfpi::vFloat mean = mp - sfpi::vFloat(sfpi::dst_reg[64 + i]);
-        sfpi::dst_reg[64 + i] = mean;
-        sfpi::dst_reg[i] = mp * mean;  // mean' * mean         (MulBinary)
-    }
-    sfpi::vFloat var = sfpi::vFloat(sfpi::dst_reg[32 + i]) - sfpi::vFloat(sfpi::dst_reg[i]);  //    (SubBinary)
-    v_if(var < 0.0f) { var = 0.0f; }  //                      (Relu)
+    v_if(var < 0.0f) { var = 0.0f; }
     v_endif;
-    var = var + sfpi::vFloat(ckernel::sfpu::Converter::as_float(eps_bits));  // (AddUnary)
+    var = var + sfpi::vFloat(ckernel::sfpu::Converter::as_float(eps_bits));
     sfpi::dst_reg[i] = var;
-    const sfpi::vFloat rstd = ckernel::sfpu::_calculate_sqrt_body_<false, true, false>(sfpi::dst_reg[i]);  // (Rsqrt)
+    const sfpi::vFloat rstd = ckernel::sfpu::_calculate_sqrt_body_<false, true, false>(sfpi::dst_reg[i]);
 #pragma GCC unroll 4
     for (int rg = 0; rg < 4; ++rg) {
         sfpi::dst_reg[8 * F + 2 * rg + P] = rstd;
         sfpi::dst_reg[8 * (F + 2) + 2 * rg + P] = rstd;
     }
-    // mr = mean * rstd (one fp32 rounding; the stock expand formed it on the FPU from tf32 operands).
-    const sfpi::vFloat mean = sfpi::vFloat(sfpi::dst_reg[64 + i]) * rstd;
+    // mean*rstd and mean'*rstd: one fp32 rounding each.
+    const sfpi::vFloat mr = sfpi::vFloat(sfpi::dst_reg[64 + i]) * rstd;
 #pragma GCC unroll 4
     for (int rg = 0; rg < 4; ++rg) {
-        sfpi::dst_reg[32 + 8 * F + 2 * rg + P] = mean;
-        sfpi::dst_reg[32 + 8 * (F + 2) + 2 * rg + P] = mean;
+        sfpi::dst_reg[32 + 8 * F + 2 * rg + P] = mr;
+    }
+    const sfpi::vFloat mpr = sfpi::vFloat(sfpi::dst_reg[64 + 2 + i]) * rstd;
+#pragma GCC unroll 4
+    for (int rg = 0; rg < 4; ++rg) {
+        sfpi::dst_reg[32 + 8 * (F + 2) + 2 * rg + P] = mpr;
     }
 }
 
@@ -781,9 +1019,9 @@ sfpi_inline void gn_finalize_sfpu(const uint32_t inv_n_bits, const uint32_t eps_
 }
 #endif
 
-// gn_finalize_sfpu runs inside finalize_raw's DEST window (below): DST 0/1 hold [-S1', -T2] (the -1 tile x the
-// gathered sums, rows replicated) and DST 2 holds -k; with -inv_n the scoped finalize leaves [rstd, mean*rstd] in
-// DST 0/1 (rows replicated) for the pack.
+// gn_finalize_sfpu runs inside finalize_raw's DEST window (below): DST 0/1 hold [-S1', -Q2] (the -1 tile x the
+// gathered sums, rows replicated) and DST 2 holds -k; with -inv_n the scoped finalize leaves [rstd, mean*rstd |
+// mean'*rstd] in DST 0/1 for the pack.
 // RAW SFPU: bypasses the eltwise_chain finalize (CopyTile x3 + 8 full-tile SFPU ops + 2 PackTile, each SFPU op over
 // all 32 vectors) - the chain has no vector scope and cannot run inside a matmul's DEST window. Measured (root
 // finalize zone, perf_experiments/combine_critical_path): unet_rm_ip_1024x1280 whole op 27.1 -> 24.3 us with the
@@ -797,7 +1035,7 @@ constexpr uint32_t E_IDX = 2 * NU;             // e's page
 // itself after its input waits, so nothing can be staged in the DEST window ahead of the gathered partials; the k
 // tile had to be a fully replicated UnpackToDestFp32 copy issued after the matmul. Here the matmul init and the k
 // product (-1 tile x [k row; zero rows] = -k on every row, exact: k is a bf16 value) run before the gather wait, and
-// the sum uses the resident -1 tile as in0 (no ones tiles), so -S1' / -T2 / -k feed the finalize with -inv_n.
+// the sum uses the resident -1 tile as in0 (no ones tiles), so -S1' / -Q2 / -k feed the finalize with -inv_n.
 // One finalize per image of the unit (n_img): its R gathered pairs (image i at pair offset R*i) -> [rstd, mean*rstd]
 // in cb_stats_out (2 pages per image, image order).
 ALWI void finalize_raw(uint32_t inv_n_bits, uint32_t eps_bits, uint32_t n_img) {
@@ -964,7 +1202,7 @@ void kernel_main() {
                 }
             }
             cb_pop_front(cb_input_tiles, ring_tiles);
-            cb_pop_front(cb_pilot_rows, W);
+            // cb_pilot_rows stays: the centred normalize reads -k in pass 2 (popped at the end).
         }
         if constexpr (IS_ROOT) {
             finalize_raw(inv_n_bits, eps_bits, n_img);
@@ -982,7 +1220,7 @@ void kernel_main() {
         constexpr uint32_t x_cb = cb_input_keep;
         cb_wait_front(x_cb, ring_tiles);
         uint32_t img = seg_img0, xrow = 0;
-        bool expanded = false;
+        bool expanded = false, centred = false;
         for (uint32_t i = 0; i < n_ops; ++i) {
             const uint32_t op = get_arg_val<uint32_t>(ops_arg + i);
             if (op & OP_SKIP) {
@@ -995,6 +1233,7 @@ void kernel_main() {
                 MaybeDeviceZoneScope("c_expand");
                 expand_matmul<1, true>(cb_group_stats, 2 * img, cb_amap, cb_chan_scale);
                 expand_matmul<K_B, false>(cb_group_stats, 2 * img + 1, cb_amap, cb_chan_work);
+                centred = centred_gate(2 * img + 1);
                 cb_wait_front(cb_chan_scale, W);
                 cb_wait_front(cb_bprime, W);
                 expanded = true;
@@ -1002,12 +1241,12 @@ void kernel_main() {
             const uint32_t rows = op & OP_ROWS;
             if constexpr (IS_RM) {
                 if (HAS_STAGE && (op & OP_STAGED)) {
-                    normalize_untilize_rows<cb_rm_stage_out>(x_cb, xrow, rows);
+                    normalize_untilize_rows<cb_rm_stage_out>(x_cb, xrow, rows, centred);
                 } else {
-                    normalize_untilize_rows<cb_output_rm>(x_cb, xrow, rows);
+                    normalize_untilize_rows<cb_output_rm>(x_cb, xrow, rows, centred);
                 }
             } else {
-                normalize_tiles(x_cb, xrow * W, rows * W, cb_output_tiles);
+                normalize_tiles(x_cb, xrow * W, rows * W, cb_output_tiles, centred);
             }
             xrow += rows;
             if (op & OP_SEG_END) {
@@ -1021,6 +1260,7 @@ void kernel_main() {
             push_pad(cb_output_tiles, ring_tiles - xrow * W);  // the writer drains the reader's credit count
         }
         cb_pop_front(x_cb, ring_tiles);
+        cb_pop_front(cb_pilot_rows, W);
         cb_pop_front(cb_group_stats, N_STATS);
         if constexpr (HAS_GAMMA) {
             cb_pop_front(cb_gamma_rows, K_B * W);
@@ -1077,7 +1317,8 @@ void kernel_main() {
                     }
                 }
             }
-            cb_pop_front(cb_pilot_rows, W);
+            // cb_pilot_rows stays: the centred normalize reads -k in pass 2 (popped at the block's end; the reader
+            // builds the next block's pilot only after this block's output share is done).
         }
         if (blk == 0) {
             // The map is resident for the whole kernel (matmul in1, NoWaitNoPop). It is first read here, so the reader
@@ -1108,6 +1349,7 @@ void kernel_main() {
         }
 
         // ---------------- expand_stats_to_channels ----------------
+        bool centred = false;
         {
             // The combine round trip seen from this core: [rstd, mean] multicast back from the unit root.
             MaybeDeviceZoneScope("c_wait_stats");
@@ -1123,6 +1365,7 @@ void kernel_main() {
             // a = rstd x amap; b' = [mr, e] x [amap; bmap] (in0 tiles 1..K_B of cb_group_stats).
             expand_matmul<1, true>(cb_group_stats, 0, cb_amap, cb_chan_scale);
             expand_matmul<K_B, false>(cb_group_stats, 1, cb_amap, cb_chan_work);
+            centred = centred_gate(1);
             cb_pop_front(cb_group_stats, N_STATS);
             if constexpr (HAS_GAMMA) {
                 cb_pop_front(cb_gamma_rows, K_B * W);
@@ -1150,9 +1393,9 @@ void kernel_main() {
                 }
             }
             if constexpr (UNTILIZE_OUT) {
-                normalize_untilize_chunk(rows_valid);
+                normalize_untilize_chunk(rows_valid, centred);
             } else {
-                normalize_chunk(rows_valid, jj);
+                normalize_chunk(rows_valid, jj, centred);
             }
             if (reread) {
                 skip_chunk(cb_input_tiles);  // the pass-1 view also carried the re-read
@@ -1166,5 +1409,6 @@ void kernel_main() {
 #endif
         cb_pop_front(cb_chan_scale, W);
         cb_pop_front(cb_bprime, W);
+        cb_pop_front(cb_pilot_rows, W);
     }
 }

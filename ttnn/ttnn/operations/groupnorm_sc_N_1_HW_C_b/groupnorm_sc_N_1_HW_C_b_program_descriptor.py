@@ -86,6 +86,18 @@ BF16_TILE_BYTES = 2048  # the bf16 CBs whatever the tensors' dtypes: group map, 
 F32_TILE_BYTES = 4096  # the Float32 statistic CBs
 FACE_ROW0_READ_BYTES = 64  # a TILE pilot / gamma read: row 0 (+ row 1 for bf16) of one face, one 64 B DRAM read
 GATHER_SEMAPHORE_ID = 0
+# Exact moment combine (plan.exact_moments; compute CT 17 EXACT_MOMENTS; Refinement 13 debug). The collapse and the
+# root's sender sum are matmuls that read their fp32 moments as tf32; with a pilot far from its group mean that
+# truncation (2^-11) is amplified by the var = Q2/n - mean'^2 cancellation past a Float32 output's tolerance. Exact:
+# every moment lane crosses both matmuls as hi (tf32-exact) + lo. Default: a Float32 input only - a bf16 / bfloat8_b
+# output rounds at 2^-9 / 2^-7 and every such golden cell passes without it, while its SFPU splits and the second
+# gathered row cost +1..4 % on the short sharded bf16 perf cases (changelog). Tuning "exact_moments" pins it.
+# Gathered rows per unit core (plan.gather_rows; writer CT 16 GATHER_ROWS_PER_CORE, compute CT 16 GATHER_ROWS), exact
+# plans only: 2 = hi + lo rows, so the root's tf32 sender sum adds each lane whole; 1 = the lo row folds back into the
+# sums row (the collapse stays exact, the sender sum truncates) - only where the 2 * R extra Float32 tiles leave no
+# feasible plan. R, the gathered tile pairs per image, is ceil(gather_rows * unit cores / 32). Tried in this order;
+# tuning "gather_rows" pins one (tests of the fallback). A plain plan gathers 1 row.
+GATHER_ROWS_CHOICES = (2, 1)
 MCAST_FIRST_SEMAPHORE_ID = 1
 
 # ---------------------------------------------------------------------------
@@ -416,10 +428,14 @@ class GroupNormPlan:
     mcast_row_major: bool = False
     ring_pages: int = 0  # RM ops path: the tilized ring holds every piece's tile rows
     pilot_cols: int = 1  # sharded: core columns of a statistic unit (the RM pilot's span reads, one per column)
+    gather_rows: int = 2  # gathered rows per unit core (GATHER_ROWS_CHOICES): 2 = hi + lo, 1 = the folded sum
+    exact_moments: bool = False  # hi / lo moments through the collapse (and gather_rows 2: the sender sum)
     fmt: Formats = field(default_factory=Formats)  # page formats (Refinement 4)
 
 
-def _evaluate_gx(gx, *, N, Ht, Wt, S, span_tiles, gps, P, chunk_target, is_rm, has_gamma, has_beta, fmt, l1_budget):
+def _evaluate_gx(
+    gx, *, N, Ht, Wt, S, span_tiles, gps, P, chunk_target, is_rm, has_gamma, has_beta, fmt, l1_budget, gather_rows
+):
     # A slice is S / gx spans; C % 32 != 0 (Refinement 6): the last span (and so the last slice) is partial, and a
     # single slice (gx = 1) is just the Wt tiles the tensor has.
     W = min((S // gx) * span_tiles, Wt)
@@ -434,7 +450,7 @@ def _evaluate_gx(gx, *, N, Ht, Wt, S, span_tiles, gps, P, chunk_target, is_rm, h
     n_chunks = max(_ceil_div(rows_core_max, h), min(rows_core_max, 2))
     h = _ceil_div(rows_core_max, n_chunks)
     T = h * W
-    R = _ceil_div(cpi, 32)
+    R = _ceil_div(gather_rows * cpi, 32)
     f_fixed = footprint_bytes(
         W=W, T=T, R=R, K_alloc=0, stream=True, is_rm=is_rm, has_gamma=has_gamma, has_beta=has_beta, fmt=fmt
     )
@@ -462,7 +478,9 @@ def _evaluate_gx(gx, *, N, Ht, Wt, S, span_tiles, gps, P, chunk_target, is_rm, h
     )
 
 
-def _choose_gx(*, N, Ht, Wt, S, span_tiles, gps, P, chunk_target, is_rm, has_gamma, has_beta, fmt, l1_budget):
+def _choose_gx(
+    *, N, Ht, Wt, S, span_tiles, gps, P, chunk_target, is_rm, has_gamma, has_beta, fmt, l1_budget, gather_rows
+):
     best = None
     best_key = None
     for gx in _divisors(S):
@@ -481,6 +499,7 @@ def _choose_gx(*, N, Ht, Wt, S, span_tiles, gps, P, chunk_target, is_rm, has_gam
             has_beta=has_beta,
             fmt=fmt,
             l1_budget=l1_budget,
+            gather_rows=gather_rows,
         )
         if cand is None:
             continue
@@ -540,15 +559,55 @@ def _distribute(plan_fields, grid_x):
 def plan_or_raise(input_tensor, num_groups, *, has_gamma, has_beta, in_place=False, fmt=None, out_l1=False):
     """Build the blocking plan; NotImplementedError when no feasible column-slice count exists. fmt: the page
     formats (formats_of(input, gamma, beta)); None = the input's dtype with bf16 ROW_MAJOR gamma / beta. out_l1
-    (interleaved input only): the output will be an L1 interleaved TILE tensor, allocated after this plan."""
+    (interleaved input only): the output will be an L1 interleaved TILE tensor, allocated after this plan.
+    Exact moments (a Float32 input, or tuning "exact_moments"): the gathered rows per unit core follow
+    GATHER_ROWS_CHOICES, the first that leaves a feasible plan; otherwise 1."""
     tuning = _tuning()
     if fmt is None:
         fmt = Formats(in_dtype=input_tensor.dtype)
+    exact = tuning.get("exact_moments")
+    exact = fmt.in_dtype == ttnn.float32 if exact is None else bool(exact)
+    pinned = tuning.get("gather_rows")
+    choices = (GATHER_ROWS_CHOICES if exact else (1,)) if pinned is None else (int(pinned),)
+    assert exact or choices == (1,), "the hi / lo gathered pair needs the exact moments"
+    for i, gather_rows in enumerate(choices):
+        try:
+            plan = _plan_for(input_tensor, num_groups, has_gamma, has_beta, in_place, tuning, fmt, out_l1, gather_rows)
+            plan.exact_moments = exact
+            return plan
+        except NotImplementedError:
+            if i == len(choices) - 1:
+                raise
+
+
+def _plan_for(input_tensor, num_groups, has_gamma, has_beta, in_place, tuning, fmt, out_l1, gather_rows):
+    """The sharded / interleaved plan at gather_rows gathered rows per unit core (NotImplementedError: none)."""
     if input_tensor.is_sharded():
         assert not out_l1, "a sharded input's output keeps the input's shard spec"
         return _plan_sharded(
-            input_tensor, num_groups, has_gamma=has_gamma, has_beta=has_beta, in_place=in_place, tuning=tuning, fmt=fmt
+            input_tensor,
+            num_groups,
+            has_gamma=has_gamma,
+            has_beta=has_beta,
+            in_place=in_place,
+            tuning=tuning,
+            fmt=fmt,
+            gather_rows=gather_rows,
         )
+    return _plan_interleaved(
+        input_tensor,
+        num_groups,
+        has_gamma=has_gamma,
+        has_beta=has_beta,
+        tuning=tuning,
+        fmt=fmt,
+        out_l1=out_l1,
+        gather_rows=gather_rows,
+    )
+
+
+def _plan_interleaved(input_tensor, num_groups, *, has_gamma, has_beta, tuning, fmt, out_l1, gather_rows):
+    """plan_or_raise for an interleaved (DRAM or L1) input at gather_rows gathered rows per unit core."""
     N, _, HW, C = tuple(input_tensor.shape)
     G = num_groups
     # Refinement 5 (hw_non_aligned): an image is ceil(HW / 32) tile rows (TILE pads each image's last tile row; RM
@@ -598,6 +657,7 @@ def plan_or_raise(input_tensor, num_groups, *, has_gamma, has_beta, in_place=Fal
             has_beta=has_beta,
             fmt=fmt,
             l1_budget=l1_budget,
+            gather_rows=gather_rows,
         )
 
     best = choose(chunk_target)
@@ -678,6 +738,7 @@ def plan_or_raise(input_tensor, num_groups, *, has_gamma, has_beta, in_place=Fal
         out_writer_chunks=out_writer_chunks,
         out_l1=out_l1,
         fmt=fmt,
+        gather_rows=gather_rows,
     )
     plan.work = _distribute(fields, grid.x)
     return plan
@@ -720,7 +781,7 @@ def _rm_core_ops(segs, tr, h):
     return ops, staged
 
 
-def _plan_sharded(input_tensor, num_groups, *, has_gamma, has_beta, in_place, tuning, fmt):
+def _plan_sharded(input_tensor, num_groups, *, has_gamma, has_beta, in_place, tuning, fmt, gather_rows):
     """Blocking plan of an L1 BLOCK_SHARDED input: one block per core, the core's own shard (in_place: the output
     shard is that same buffer).
 
@@ -822,7 +883,7 @@ def _plan_sharded(input_tensor, num_groups, *, has_gamma, has_beta, in_place, tu
     if any(b - a != bh for a, b in zip(band_starts, band_starts[1:] + [gy])):
         refuse(f"image bands of unequal height (shard height {sh}, HW={HW})")
     unit_cores = bh * cl_cols
-    R = _ceil_div(unit_cores, 32)
+    R = _ceil_div(gather_rows * unit_cores, 32)
 
     def band_images(y):
         yb = y - y % bh
@@ -985,6 +1046,7 @@ def _plan_sharded(input_tensor, num_groups, *, has_gamma, has_beta, in_place, tu
         ring_pages=max(ring_rows) * W if (is_rm and ops_path) else 0,
         pilot_cols=cl_cols,
         fmt=fmt,
+        gather_rows=gather_rows,
     )
     for y in range(gy):
         yb = y - y % bh
@@ -1249,13 +1311,15 @@ def create_program_descriptor(plan, input_tensor, output_tensor, *, gamma=None, 
             int(plan.ops_path),
             plan.gx,  # Refinement 6: interleaved column slices per image (the last one holds VC_LAST channels)
             plan.vc_last or map_period,
+            plan.gather_rows,  # Refinement 13 debug: gathered rows per sender (2: hi + lo, 1: folded / plain)
+            int(plan.exact_moments),  # Refinement 13 debug: hi / lo moments through the collapse
         ]
 
     # The writer is built once per role (IS_ROOT is compile-time): each binary carries only its own mcast pipe
     # (sender on unit roots, receiver elsewhere) and only the root's gather-wait / zero-fill code.
     def writer_ct(is_root):
         ct = [W, h, R, plan.Wt, plan.Ht, plan.gx, out_page_bytes, int(is_root), int(is_rm), int(sharded), chunk_zones]
-        ct.extend([NU, int(has_stage), int(plan.ops_path), map_period, plan.vc_last or map_period])
+        ct.extend([NU, int(has_stage), int(plan.ops_path), map_period, plan.vc_last or map_period, plan.gather_rows])
         ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
         return ct
 
