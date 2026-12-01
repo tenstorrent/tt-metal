@@ -7,6 +7,17 @@ Inputs are the counts of one NoC over one launch, by counter name, and the data 
 inputs were not captured (its group was off) reads None. Directions are from the tile's point of view: "in" is data
 arriving (data read from elsewhere, data written by others), "out" is data leaving. A data word is a flit at the
 destination, so words times the word size is exact for aligned transfers and an upper bound otherwise.
+
+Two counting rules of the hardware shape the numbers (see the ISA counter pages linked from noc_counters.md). A request
+counter counts request packets: a read or write larger than 16 KiB (Blackhole) or 8 KiB (Wormhole) is several. An
+inline write (NOC_CMD_WR_INLINE) adds one to the issuer's write request counter and nothing to its write data word
+counter, and one data word at each target, so the issued write bytes are a lower bound for kernels that use inline
+writes, the bytes per issued write request ratio is diluted by them, and every inline write counts a full word of
+served write bytes.
+
+The issued read bytes are built on MST_RD_DATA_WORD_RECEIVED, which the ISA pages mark as unsupported. It followed the
+flit count on a Blackhole card; Wormhole has not been checked, so the read byte metrics (noc_issued_read_bytes and what
+is built on it: noc_bytes_in, the read ratio) are unverified there.
 """
 
 from .metrics import safe_div
@@ -20,10 +31,10 @@ NOC_METRIC_LABELS = {
     "noc_issued_write_bytes": "NoC Bytes Written by this Tile",
     "noc_served_read_bytes": "NoC Bytes Read from this Tile",
     "noc_served_write_bytes": "NoC Bytes Written to this Tile",
-    "noc_issued_read_reqs": "NoC Read Requests Issued",
-    "noc_issued_write_reqs": "NoC Write Requests Issued",
-    "noc_bytes_per_issued_read_req_ratio": "NoC Bytes per Issued Read Request",
-    "noc_bytes_per_issued_write_req_ratio": "NoC Bytes per Issued Write Request",
+    "noc_issued_read_reqs": "NoC Read Request Packets Issued",
+    "noc_issued_write_reqs": "NoC Write Request Packets Issued",
+    "noc_bytes_per_issued_read_req_ratio": "NoC Bytes per Issued Read Request Packet",
+    "noc_bytes_per_issued_write_req_ratio": "NoC Bytes per Issued Write Request Packet",
 }
 NOC_RATIO_SUFFIXES = ("_ratio",)
 
