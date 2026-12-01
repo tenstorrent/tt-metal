@@ -427,13 +427,13 @@ def test_depth_ladder_matches_golden(mesh_device, device_params, sp_axis, tp_axi
 #   key cache, the K3 manifest's knobs), run eager so the tap can read every layer. The model is too large for
 #   one galaxy, so the ladder covers layers 0-23 as the layout deploys them (`K31_DEPTH`):
 #   - 8x4: PP4 rank 0, one stage.
-#   - 4x4-sp1: 4x4 stages 0 and 1, two runtimes on one tray half. Per chunk, rank 0's output activation
+#   - 4x4-sp0: 4x4 stages 0 and 1, two runtimes on one tray half. Per chunk, rank 0's output activation
 #     (eager, the tensor the runner sends over D2D) goes straight into rank 1, as a lossless bf16 handoff.
 #     This is the K3.1 pipeline split on real weights. The cut at layer 12 is the runner's stage boundary,
 #     and the oracle is the trace. Layers 12-23 read the sealed block that crossed the cut, so a split ladder
 #     also holds K3's split check (test_transformer_pipeline_split.py): layers RECOVERY_FROM+ recover to
 #     RECOVERY_PCC on 5120-row windows, which an inherited set that never arrived would not.
-#   - 4x4-sp1-undivided: layers 0-23 as one 4x4 stack on one tray half (not a deployed stage; K3 keeps the
+#   - 4x4-sp0-undivided: layers 0-23 as one 4x4 stack on one tray half (not a deployed stage; K3 keeps the
 #     same row), the baseline that tells the cut's effect from 4x4 numerics.
 # * The prompt is the trace's 8192 prompt ids then its 2048 decoded ids, teacher-forced: two 5120-token chunks
 #   on 8x4 and four 2560-token chunks on 4x4. Each chunk's DSA layers read the earlier chunks' KV, and its KDA
@@ -470,8 +470,8 @@ def test_depth_ladder_matches_golden(mesh_device, device_params, sp_axis, tp_axi
 #     scripts/run_safe_pytest.sh \
 #         "models/demos/deepseek_v3_d_p/tests/kimi_k3/test_transformer_depth.py::test_k31_depth_ladder_matches_golden[blackhole-torus-xy-8x4]"
 #     models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh --half top -- \
-#         "models/demos/deepseek_v3_d_p/tests/kimi_k3/test_transformer_depth.py::test_k31_depth_ladder_matches_golden[blackhole-4x4-sp1]"
-#     (and [blackhole-4x4-sp1-undivided])
+#         "models/demos/deepseek_v3_d_p/tests/kimi_k3/test_transformer_depth.py::test_k31_depth_ladder_matches_golden[blackhole-4x4-sp0]"
+#     (and [blackhole-4x4-sp0-undivided])
 #
 # The ladder's depth: K3 sets per-layer bars through layer 23 only.
 K31_DEPTH = 2 * KimiK3Config.ATTN_RES_BLOCK_SIZE

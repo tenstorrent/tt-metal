@@ -17,6 +17,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.kimi_k3.k31_stage import SP_AXIS_4X4
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import build_weights
 from models.demos.deepseek_v3_d_p.tests.test_mla import run_mla_inference
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
@@ -37,6 +38,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     populate_kv_chunk_address_table_dflash,
     striped_cache_to_host,
 )
+from models.demos.deepseek_v3_d_p.utils.stage_4x4_params import GLM_SP_AXIS_4X4
 from tt_py_test_utils_common.utils_for_testing import assert_equal
 
 
@@ -396,16 +398,16 @@ _K3_STAGE_SEQ_LEN = 40_960
             pytest.param((8, 4), torus_xy_device_params(), 0, 5120, model, id=f"torus-xy-8x4-{model}")
             for model in ("kimi_k3", "kimi_k3_1")
         ),
-        # K3.1's manifest layout: one 4x4 stage (a Galaxy tray half, run_4x4_stage_tests.sh), SP on the axis-1
-        # ring, 2560-token chunks, KV TP-deduped over its 16 chips.
+        # K3.1's manifest layout: one 4x4 stage (a Galaxy tray half, run_4x4_stage_tests.sh), SP on axis 0
+        # (k31_stage.SP_AXIS_4X4), 2560-token chunks, KV TP-deduped over its 16 chips.
         pytest.param(
             (4, 4),
             torus_x_device_params(),
-            1,
+            SP_AXIS_4X4,
             2560,
             "kimi_k3_1",
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1-kimi_k3_1",
+            id=f"torus-x-4x4-sp{SP_AXIS_4X4}-kimi_k3_1",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -1046,20 +1048,20 @@ def test_glm53_tp_sharded_kv_cache_mock(
     [
         pytest.param((2, 4), fabric2d_device_params(), 0, id="fabric2d-2x4"),
         pytest.param((8, 4), torus_xy_device_params(), 0, id="torus-xy-8x4"),
-        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-1 ring.
+        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on GLM_SP_AXIS_4X4.
         pytest.param(
             (4, 4),
             torus_x_device_params(),
-            1,
+            GLM_SP_AXIS_4X4,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id=f"torus-x-4x4-sp{GLM_SP_AXIS_4X4}",
         ),
         pytest.param(
             (4, 4),
             torus_xy_device_params(),
-            1,
+            GLM_SP_AXIS_4X4,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-sp1",
+            id=f"torus-xy-4x4-sp{GLM_SP_AXIS_4X4}",
         ),
     ],
     indirect=["mesh_device", "device_params"],

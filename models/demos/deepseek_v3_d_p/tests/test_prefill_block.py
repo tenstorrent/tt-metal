@@ -56,6 +56,7 @@ from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker, mesh_cache_key
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
+from models.demos.deepseek_v3_d_p.utils.stage_4x4_params import GLM_SP_AXIS_4X4
 from models.demos.deepseek_v3_d_p.utils.transformer_helpers import (
     PROMPT_5K_PATH,
     create_hf_model,
@@ -646,8 +647,8 @@ def _glm_pretrained_weights(config, model_dir, layer_idx, is_moe):
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
         ),
-        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-1 ring, TP=4 on
-        # the axis-0 line.
+        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on GLM_SP_AXIS_4X4, TP=4 on the
+        # other axis.
         pytest.param(
             (4, 4),
             torus_x_device_params(
@@ -656,9 +657,9 @@ def _glm_pretrained_weights(config, model_dir, layer_idx, is_moe):
                 l1_small_size=GLM53Config.L1_SMALL_SIZE,
             ),
             2,
-            1,
+            GLM_SP_AXIS_4X4,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id=f"torus-x-4x4-sp{GLM_SP_AXIS_4X4}",
         ),
         # LoudBox. SP=2, TP=4 keeps 16 heads per chip, so the heads<->sequence all-to-all around sparse_sdpa
         # runs exactly as on the galaxy; a 4x2 mesh (32 heads per chip) would skip it.
@@ -680,9 +681,9 @@ def _glm_pretrained_weights(config, model_dir, layer_idx, is_moe):
                 worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
             ),
             2,
-            1,
+            GLM_SP_AXIS_4X4,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-sp1",
+            id=f"torus-xy-4x4-sp{GLM_SP_AXIS_4X4}",
         ),
     ],
     indirect=["mesh_device", "device_params"],
