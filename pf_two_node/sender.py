@@ -47,6 +47,8 @@ class PSender:
         self.events = []  # (type, rid, payload) of control frames from D
         self.arrival = {}  # request_id -> (epoch s, perf_counter) when its PREFILL_REQ frame was fully received
         self.done = {}  # request_id -> (perf_counter time REQ_DONE/REQ_NACK arrived, type)
+        self.aborted = set()  # pfrate 12-01: request ids D gave up (T_ABORT from D): their remaining frames are not sent
+        self.dropped = 0
         self.nbytes = 0
         self.err = None
         self.s0 = socket.create_connection((host, port), timeout=timeout)
@@ -83,6 +85,8 @@ class PSender:
                         self.credit += int.from_bytes(bytes(p[:8]), "little")
                     else:
                         self.events.append((t, rid, bytes(p)))
+                        if t == F.T_ABORT and rid:
+                            self.aborted.add(rid)
                         if t == F.T_PREFILL_REQ:
                             self.arrival[rid] = (time.time(), time.perf_counter())
                         if t in (F.T_REQ_DONE, F.T_REQ_NACK):
@@ -99,7 +103,17 @@ class PSender:
         if ftype == F.T_REC:
             n = len(frame) - 32
             with self.cv:
+                t_w = None
                 while self.credit < n and self.err is None:
+                    if t_w is None:
+                        t_w = time.perf_counter()
+                    elif time.perf_counter() - t_w > float(os.environ.get("P_CREDIT_STALL_S", "120")):
+                        # pfrate 12-01 (P silent 00:57Z): D stopped returning credit (its leak on cancelled requests); P waited for ever. Fail the session instead: P
+                        # reconnects with a fresh window, D re-sends what it still wants.
+                        self.err = ConnectionError(f"credit stall: {self.credit} B of credit, a {n} B frame waited {time.perf_counter() - t_w:.0f} s")
+                        print(f"PQ SERVE credit stall -> session reset: {self.err}", flush=True)
+                        self.cv.notify_all()
+                        break
                     self.cv.wait(5)
                 if self.err:
                     raise ConnectionError(self.err)

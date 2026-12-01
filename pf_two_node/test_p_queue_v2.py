@@ -655,7 +655,10 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 except TimeoutError:
                     continue
                 if typ == F.T_ABORT:
-                    print("PQ ABORT from D", payload, flush=True)
+                    with sender.cv:  # (a request D gave up before P started it: never computed)
+                        _q_before = len(sender.events)
+                        sender.events[:] = [e_ for e_ in sender.events if not (e_[0] == F.T_PREFILL_REQ and e_[1] == rid)]
+                    print(f"PQ ABORT from D rid={rid} {bytes(payload)[:120]!r}: {_q_before - len(sender.events)} queued request(s) dropped, later frames of it not sent (dropped so far {sender.dropped})", flush=True)
                     continue
                 _dec_ref, _orig_check_req = [None], model._check_last_start  # (pfrate 11-30: a failing request is aborted alone, the serve loop goes on)
                 try:
@@ -710,6 +713,9 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     first = [None]
 
                     def send(fr, first=first, rid=rid, sender=sender, tl=tl):
+                        if rid in sender.aborted:  # (pfrate 12-01: D gave this request up: its frames would only eat D's credit window)
+                            sender.dropped += 1
+                            return
                         if first[0] is None and int.from_bytes(fr[6:8], "little") == F.T_REC:
                             first[0] = time.perf_counter()
                             tl[rid]["t_first_sent"] = first[0]
