@@ -45,6 +45,7 @@ from tracy.perf_counter_analysis import (
     is_ratio_label,
     print_counter_statistics_summary,
     print_efficiency_metrics_summary,
+    write_riscv_pmc_report,
     get_device_op_data,
 )
 
@@ -1094,6 +1095,7 @@ def get_device_data_generate_report(
         os.system(f"rm -rf {outFolder}; mkdir -p {outFolder}")
         if os.path.isfile(f"{logFolder / PROFILER_DEVICE_SIDE_LOG}"):
             os.system(f"cp {logFolder / PROFILER_DEVICE_SIDE_LOG} {outFolder}")
+            write_riscv_pmc_report(logFolder / PROFILER_DEVICE_SIDE_LOG, outFolder)
 
     if os.path.isfile(deviceTimesLog):
         logger.info(f"Getting device only ops data")
@@ -1346,6 +1348,7 @@ def generate_reports(
         os.system(f"cp {logFolder / TRACY_FILE_NAME} {outFolder}")
     if os.path.isfile(f"{logFolder / PROFILER_DEVICE_SIDE_LOG}"):
         os.system(f"cp {logFolder / PROFILER_DEVICE_SIDE_LOG} {outFolder}")
+        write_riscv_pmc_report(logFolder / PROFILER_DEVICE_SIDE_LOG, outFolder)
     if os.path.isdir(f"{logFolder.parent / 'npe_viz'}"):
         os.system(f"cp -r {logFolder.parent / 'npe_viz'} {outFolder}")
 
