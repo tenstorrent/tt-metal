@@ -15,23 +15,24 @@
 
 namespace ttnn::operations::groupnorm_sc_N_1_HW_C_b {
 
-// Call order per launch: ttnn::prim allocates the output when none is given out of place (so the plan's L1 budget
-// leaves it out, as the Python's did), create_output_tensors (the output, or the input in place),
-// compute_program_hash (checks the output, then solves the plan: the key holds the plan, never the free L1 it was
-// solved from), then a hit (validate_on_program_cache_hit, override_runtime_arguments) or a miss
-// (validate_on_program_cache_miss, create_descriptor).
+// Call order per launch: the entry measures the plan's L1 budget (attrs.l1_budget, before the op's output exists,
+// as the Python's did), ttnn::prim checks a given output or allocates one out of place, create_output_tensors (the
+// output, or the input in place), compute_program_hash (solves the plan: the key holds the plan, never the free L1
+// it was solved from), then a hit (validate_on_program_cache_hit, the mesh workload factory's
+// override_runtime_arguments) or a miss (validate_on_program_cache_miss, create_mesh_workload: create_descriptor per
+// range).
 struct GroupnormScN1HwCbDeviceOperation {
     using operation_attributes_t = GroupnormScN1HwCbParams;
     using tensor_args_t = GroupnormScN1HwCbInputs;
     using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
-    using program_factory_t = std::variant<GroupnormScN1HwCbProgramFactory>;
+    using program_factory_t = std::variant<GroupnormScN1HwCbMeshWorkloadFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
-    // The key fixed the plan and checked the given output's spec; a hit only re-checks that the output does not
-    // share the input's buffer.
+    // The prim checked a given output's spec and the key fixed the plan; a hit only re-checks that the output does
+    // not share the input's buffer.
     static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&);
 
     static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);

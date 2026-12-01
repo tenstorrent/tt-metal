@@ -6,8 +6,10 @@
 #include <array>
 #include <bit>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -16,6 +18,7 @@
 #include <tt-metalium/hal.hpp>
 #include <tt-metalium/host_api.hpp>
 #include <tt-metalium/math.hpp>
+#include <tt-metalium/mesh_workload.hpp>
 #include <tt-metalium/tensor_accessor_args.hpp>
 
 #include "kernels/groupnorm_sc_N_1_HW_C_b_args.hpp"
@@ -75,11 +78,6 @@ CoreRangeSet merged(const std::vector<CoreCoord>& cores) {
     return CoreRangeSet(ranges).merge_ranges();
 }
 
-const planner::Plan*& keyed_plan_slot() {
-    thread_local const planner::Plan* plan = nullptr;
-    return plan;
-}
-
 TuningProvider& tuning_provider() {
     static TuningProvider provider = nullptr;
     return provider;
@@ -89,17 +87,20 @@ TuningProvider& tuning_provider() {
 
 void set_tuning_provider(TuningProvider provider) { tuning_provider() = provider; }
 
-void set_keyed_plan(const planner::Plan& plan) { keyed_plan_slot() = &plan; }
-
-const planner::Plan& keyed_plan() {
-    const planner::Plan* plan = keyed_plan_slot();
-    TT_FATAL(plan != nullptr, "groupnorm_sc_N_1_HW_C_b: a cache hit before any program key was computed");
-    return *plan;
-}
-
 TuningOverrides current_tuning() {
     const TuningProvider provider = tuning_provider();
     return provider != nullptr ? provider() : TuningOverrides{};
+}
+
+uint64_t l1_budget_before_output(const Tensor& input, const std::optional<Tensor>& output) {
+    // The Python measured the budget before the output existed. The entry runs before the prim allocates one, so only
+    // a caller's output_tensor exists yet: when it is an L1 buffer that is not the input, it is left out of the
+    // lowest-live-buffer scan.
+    const Buffer* exclude = nullptr;
+    if (output.has_value() && output->buffer() != input.buffer() && output->buffer()->buffer_type() == BufferType::L1) {
+        exclude = output->buffer();
+    }
+    return planner::l1_cb_budget(input.device(), exclude);
 }
 
 planner::PlanInputs plan_inputs(const GroupnormScN1HwCbParams& attrs, const GroupnormScN1HwCbInputs& t) {
@@ -107,14 +108,6 @@ planner::PlanInputs plan_inputs(const GroupnormScN1HwCbParams& attrs, const Grou
     const auto& shape = input.logical_shape();
     auto* device = input.device();
     const CoreCoord grid = device->compute_with_storage_grid_size();
-    // The Python measured the budget before the output existed: the output (the caller's, or the one the prim
-    // allocated before the launch), when it is an L1 buffer that is not the input, is left out of the
-    // lowest-live-buffer scan.
-    const Buffer* exclude = nullptr;
-    if (t.output.has_value() && t.output->buffer() != input.buffer() &&
-        t.output->buffer()->buffer_type() == BufferType::L1) {
-        exclude = t.output->buffer();
-    }
     planner::PlanInputs in{
         .N = static_cast<uint32_t>(shape[0]),
         .HW = static_cast<uint32_t>(shape[2]),
@@ -128,7 +121,7 @@ planner::PlanInputs plan_inputs(const GroupnormScN1HwCbParams& attrs, const Grou
         .fmt = planner::formats_of(input, t.gamma, t.beta),
         .grid_x = static_cast<uint32_t>(grid.x),
         .grid_y = static_cast<uint32_t>(grid.y),
-        .l1_budget = planner::l1_cb_budget(device, exclude),
+        .l1_budget = attrs.l1_budget,
         .l1_num_banks = attrs.out_l1 ? static_cast<uint32_t>(device->allocator()->get_num_banks(BufferType::L1)) : 0u,
         .tuning = attrs.tuning,
     };
@@ -539,66 +532,107 @@ ProgramDescriptor GroupnormScN1HwCbProgramFactory::create_descriptor(
     return desc;
 }
 
-void GroupnormScN1HwCbProgramFactory::override_runtime_arguments(
-    Program& program,
+GroupnormScN1HwCbMeshWorkloadFactory::cached_mesh_workload_t GroupnormScN1HwCbMeshWorkloadFactory::create_mesh_workload(
     const GroupnormScN1HwCbParams& attrs,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords,
     const GroupnormScN1HwCbInputs& t,
-    Tensor& output,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // The key pins every slot but these: the tensor address slots (reader IN / GAMMA / BETA / OUT_ADDR, writer
-    // OUT_ADDR), compute EPS_BITS (eps is left out of the key) and the shard-backed CBs' addresses. The kernel counts
-    // come from the plan this call's key was computed from: no planner code runs on a hit.
-    const planner::Plan& plan = keyed_plan();
-    const uint32_t in_addr = t.input.buffer()->address();
-    const uint32_t out_addr = output.buffer()->address();
-    const uint32_t gamma_addr = t.gamma.has_value() ? t.gamma->buffer()->address() : 0u;
-    const uint32_t beta_addr = t.beta.has_value() ? t.beta->buffer()->address() : 0u;
-    const uint32_t eps_bits = std::bit_cast<uint32_t>(static_cast<float>(attrs.eps));
-
+    Tensor& output) {
+    // The kernel counts of the plan create_descriptor builds from (the same memo entry: nothing allocates between the
+    // two solves), so each role's kernels are found by their index range (args header: kernel order).
+    const planner::Plan& plan = planner::solve_plan(plan_inputs(attrs, t));
     const uint32_t n_r = plan.n_reader_kernels, n_w = plan.n_writer_kernels, n_c = plan.n_compute_kernels;
-    for (uint32_t k = 0; k < n_r; ++k) {
-        auto& grid = GetRuntimeArgs(program, k);
-        for (auto& column : grid) {
-            for (auto& a : column) {
-                if (a.size() > 0) {
-                    a[args::reader_rt::IN_ADDR] = in_addr;
-                    a[args::reader_rt::GAMMA_ADDR] = gamma_addr;
-                    a[args::reader_rt::BETA_ADDR] = beta_addr;
-                    a[args::reader_rt::OUT_ADDR] = out_addr;
+
+    // Every placed core's args of the kernels [first, last).
+    const auto placed_args = [](Program& program, uint32_t first, uint32_t last) {
+        std::vector<std::reference_wrapper<RuntimeArgsData>> placed;
+        for (uint32_t k = first; k < last; ++k) {
+            auto& grid = GetRuntimeArgs(program, k);
+            for (auto& column : grid) {
+                for (auto& a : column) {
+                    if (a.size() > 0) {
+                        placed.emplace_back(a);
+                    }
                 }
             }
         }
-    }
-    for (uint32_t k = n_r; k < n_r + n_w; ++k) {
-        auto& grid = GetRuntimeArgs(program, k);
-        for (auto& column : grid) {
-            for (auto& a : column) {
-                if (a.size() > 0) {
-                    a[args::writer_rt::OUT_ADDR] = out_addr;
-                }
-            }
-        }
-    }
-    for (uint32_t k = n_r + n_w; k < n_r + n_w + n_c; ++k) {
-        auto& grid = GetRuntimeArgs(program, k);
-        for (auto& column : grid) {
-            for (auto& a : column) {
-                if (a.size() > 0) {
-                    a[args::compute_rt::EPS_BITS] = eps_bits;
-                }
-            }
-        }
-    }
-    if (plan.sharded) {
+        return placed;
+    };
+
+    tt::tt_metal::distributed::MeshWorkload workload;
+    std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared;
+    for (const auto& range : tensor_coords.ranges()) {
+        const ProgramDescriptor desc = GroupnormScN1HwCbProgramFactory::create_descriptor(attrs, t, output);
+        TT_FATAL(
+            desc.kernels.size() == n_r + n_w + n_c,
+            "groupnorm_sc_N_1_HW_C_b: the program has {} kernels, the plan {}",
+            desc.kernels.size(),
+            n_r + n_w + n_c);
+        Program program{desc};
+        shared_variables_t sv{
+            .reader_args = placed_args(program, 0, n_r),
+            .writer_args = placed_args(program, n_r, n_r + n_w),
+            .compute_args = placed_args(program, n_r + n_w, n_r + n_w + n_c),
+        };
         for (const auto& circular_buffer : program.circular_buffers()) {
             if (!circular_buffer->globally_allocated()) {
                 continue;
             }
             const auto& idx = circular_buffer->buffer_indices();
             const bool is_input = idx.contains(cb::INPUT_RM) || idx.contains(cb::INPUT_TILES);
-            const Tensor& backing = is_input ? t.input : output;
-            UpdateDynamicCircularBufferAddress(program, circular_buffer->id(), *backing.buffer());
+            std::optional<CBHandle>& slot = is_input ? sv.input_cb : sv.output_cb;
+            TT_FATAL(!slot.has_value(), "groupnorm_sc_N_1_HW_C_b: two shard-backed CBs over one tensor");
+            slot = circular_buffer->id();
         }
+        workload.add_program(range, std::move(program));
+        shared.emplace(range, std::move(sv));
+    }
+    return cached_mesh_workload_t{std::move(workload), std::move(shared)};
+}
+
+void GroupnormScN1HwCbMeshWorkloadFactory::override_runtime_arguments(
+    cached_mesh_workload_t& cached,
+    const GroupnormScN1HwCbParams& attrs,
+    const GroupnormScN1HwCbInputs& t,
+    Tensor& output) {
+    // The key pins every slot but these: the tensor address slots (reader IN / GAMMA / BETA / OUT_ADDR, writer
+    // OUT_ADDR), compute EPS_BITS (eps is left out of the key) and the shard-backed CBs' addresses. The call's values,
+    // once for every program.
+    const HitValues values{
+        .in_addr = static_cast<uint32_t>(t.input.buffer()->address()),
+        .gamma_addr = t.gamma.has_value() ? static_cast<uint32_t>(t.gamma->buffer()->address()) : 0u,
+        .beta_addr = t.beta.has_value() ? static_cast<uint32_t>(t.beta->buffer()->address()) : 0u,
+        .out_addr = static_cast<uint32_t>(output.buffer()->address()),
+        .eps_bits = std::bit_cast<uint32_t>(static_cast<float>(attrs.eps)),
+    };
+    for (auto& [range, program] : cached.workload.get_programs()) {
+        auto& sv = cached.shared_variables.at(range);
+        if (sv.applied == values) {
+            continue;  // the program already holds every value (a steady loop): nothing to write
+        }
+        // After a completed hit the shard-backed CBs hold that hit's addresses; with no record they are unknown.
+        const std::optional<HitValues> previous = sv.applied;
+        sv.applied.reset();  // before the first write: a throw part-way through leaves no stale match
+        for (auto& a : sv.reader_args) {
+            a.get()[args::reader_rt::IN_ADDR] = values.in_addr;
+            a.get()[args::reader_rt::GAMMA_ADDR] = values.gamma_addr;
+            a.get()[args::reader_rt::BETA_ADDR] = values.beta_addr;
+            a.get()[args::reader_rt::OUT_ADDR] = values.out_addr;
+        }
+        for (auto& a : sv.writer_args) {
+            a.get()[args::writer_rt::OUT_ADDR] = values.out_addr;
+        }
+        for (auto& a : sv.compute_args) {
+            a.get()[args::compute_rt::EPS_BITS] = values.eps_bits;
+        }
+        // A re-point validates the buffer and makes the next dispatch rebuild the CB's config words: only when the
+        // CB's buffer moved.
+        if (sv.input_cb.has_value() && !(previous.has_value() && previous->in_addr == values.in_addr)) {
+            UpdateDynamicCircularBufferAddress(program, *sv.input_cb, *t.input.buffer());
+        }
+        if (sv.output_cb.has_value() && !(previous.has_value() && previous->out_addr == values.out_addr)) {
+            UpdateDynamicCircularBufferAddress(program, *sv.output_cb, *output.buffer());
+        }
+        sv.applied = values;  // after the last write: only a completed update is recorded
     }
 }
 

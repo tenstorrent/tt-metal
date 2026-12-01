@@ -35,6 +35,9 @@ struct GroupnormScN1HwCbParams {
     // Interleaved input with an L1 interleaved output (out_mem = L1_INTERLEAVED).
     bool out_l1 = false;
     TuningOverrides tuning;
+    // planner::l1_cb_budget(), measured by the entry before the prim allocates the output, as the Python measured it
+    // (l1_budget_before_output). A plan input, never hashed: the key holds the plan.
+    uint64_t l1_budget = 0;
 };
 
 struct GroupnormScN1HwCbInputs {

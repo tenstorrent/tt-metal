@@ -744,7 +744,7 @@ Plan solve_uncached(const PlanInputs& in) {
 uint64_t l1_cb_budget(const tt::tt_metal::IDevice* device, const tt::tt_metal::Buffer* exclude) {
     const auto& allocator = device->allocator();
     // The memory view's lowest allocated L1 block, which the allocator keeps without building the block table
-    // (this runs in compute_program_hash, on every call): an absolute address, the view's offsets are from the base.
+    // (this runs in the entry, on every call): an absolute address, the view's offsets are from the base.
     const std::optional<tt::tt_metal::DeviceAddr> lowest = device->lowest_occupied_compute_l1_address();
     if (!lowest.has_value()) {
         return allocator->get_statistics(tt::tt_metal::BufferType::L1).total_allocatable_size_bytes;

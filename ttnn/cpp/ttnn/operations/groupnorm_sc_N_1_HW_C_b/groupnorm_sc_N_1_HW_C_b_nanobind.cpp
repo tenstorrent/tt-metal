@@ -41,13 +41,23 @@ void translate_support_refusal(const std::exception_ptr& exception, void* /*payl
     }
 }
 
+// The Python package, imported on the first call (it is not importable while the extension module initializes) and
+// kept for the process: the import machinery runs once, not on every call. A raw handle under the GIL, never released
+// (no destructor runs after the interpreter has gone); a second import racing the first only adds a reference.
+nb::handle op_package() {
+    static nb::handle package;
+    if (!package.is_valid()) {
+        package = nb::module_::import_("ttnn.operations.groupnorm_sc_N_1_HW_C_b").release();
+    }
+    return package;
+}
+
 // The package's TUNING_OVERRIDES as they are now (tests monkeypatch the dict in place), read on every call. One pass
 // over the dict's own entries: a None value (the default of every key) is skipped before its key is looked at, so a
 // call with no override builds and hashes no key string.
 TuningOverrides read_tuning_overrides() {
     const nb::gil_scoped_acquire gil;
-    const nb::dict overrides =
-        nb::cast<nb::dict>(nb::module_::import_("ttnn.operations.groupnorm_sc_N_1_HW_C_b").attr("TUNING_OVERRIDES"));
+    const nb::dict overrides = nb::cast<nb::dict>(op_package().attr("TUNING_OVERRIDES"));
     TuningOverrides tuning;
     for (const auto [key, item] : overrides) {
         if (item.is_none() || !nb::isinstance<nb::str>(key)) {

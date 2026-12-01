@@ -60,8 +60,8 @@ struct PlanInputs {
     bool out_l1 = false;
     Formats fmt;
     uint32_t grid_x = 0, grid_y = 0;  // device->compute_with_storage_grid_size()
-    // l1_cb_budget() measured as the Python measured it: before the output existed (the output's own L1 buffer,
-    // when it is not the input, is excluded from the lowest-live-buffer scan).
+    // l1_cb_budget() measured as the Python measured it, before the output existed: by the entry, before the prim
+    // allocates the output (a caller's L1 output_tensor, when it is not the input, is excluded from the scan).
     uint64_t l1_budget = 0;
     uint32_t l1_num_banks = 0;  // out_l1: the L1 interleaved output's bank count
     // Sharded input (shard spec of the input's memory config).
@@ -104,8 +104,8 @@ struct Plan {
     bool exact_moments = false;
     bool chunk_zones = false;  // the reader / writer / compute CHUNK_ZONES arg
     Formats fmt;
-    // Kernel counts of the descriptor (args header: kernel order), so a cache hit finds each role's kernels without
-    // the work list.
+    // Kernel counts of the descriptor (args header: kernel order), so the mesh workload factory finds each role's
+    // kernels without the work list.
     uint32_t n_reader_kernels = 0;
     uint32_t n_writer_kernels = 0;
     uint32_t n_compute_kernels = 0;
