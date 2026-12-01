@@ -250,10 +250,11 @@ MeshCoordinateRangeSet launch_ranges_impl(
         return ranges;
     }
     if (tensors.empty()) {
-        // An op without input tensors (a creation op: prim::full, rand) has no placement to follow, so it launches on
-        // the whole mesh, as it does off a shared mesh: here, on every chip this process owns. The zero coordinate
-        // that extract_tensor_coordinates_impl gives it would leave the owner's other chips out, and a co-owner
-        // without that coordinate nothing to launch.
+        // An op with no tensor among its arguments (a creation op: prim::full, RandDeviceOperation) has no tensor
+        // coordinates to launch on, so it launches on the whole mesh, as it does off a shared mesh: here, on every chip
+        // this process owns; an op whose attributes restrict its output to some chips leaves the others to its program
+        // factory. The zero coordinate that extract_tensor_coordinates_impl gives it would leave the owner's other
+        // chips out, and a co-owner without that coordinate nothing to launch.
         for (const auto& coord : MeshCoordinateRange(mesh_device->shape())) {
             if (mesh_device->is_local(coord)) {
                 ranges.merge(MeshCoordinateRange(coord, coord));

@@ -263,7 +263,7 @@
   cmd: >-
     tt-run --mesh-graph-descriptor tests/ttnn/distributed/config/bh_1x2_dual_rank_mesh_graph_descriptor.textproto --hosts "$(hostname)" --mpi-args "--allow-run-as-root --tag-output" pytest -x tests/ttnn/distributed/test_complete_host_tensor_dual_rank.py
     && tt-run --mesh-graph-descriptor tests/ttnn/distributed/config/bh_1x4_dual_rank_mesh_graph_descriptor.textproto --hosts "$(hostname)" --mpi-args "--allow-run-as-root --tag-output" pytest -x tests/ttnn/distributed/test_complete_host_tensor_nonuniform_dual_rank.py
-    && tt-run --mesh-graph-descriptor tests/ttnn/distributed/config/bh_1x4_dual_rank_mesh_graph_descriptor.textproto --hosts "$(hostname)" --mpi-args "--allow-run-as-root --tag-output" pytest -x tests/ttnn/distributed/test_tensorless_ops_dual_rank.py
+    && tt-run --mesh-graph-descriptor tests/ttnn/distributed/config/bh_1x4_dual_rank_mesh_graph_descriptor.textproto --hosts "$(hostname)" --mpi-args "--allow-run-as-root --tag-output" pytest tests/ttnn/distributed/test_tensorless_ops_dual_rank.py
   skus:
     bh_galaxy:
       timeout: 15
