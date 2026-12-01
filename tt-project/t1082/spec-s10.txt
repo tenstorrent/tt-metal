@@ -1,0 +1,7 @@
+ID=t1082-s10
+TASK=t1082
+CONFIG=t1082-s10
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1082
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1082/run1082.sh ad0eadcc659256d492a62aac3f377238979c4ea8 s10
