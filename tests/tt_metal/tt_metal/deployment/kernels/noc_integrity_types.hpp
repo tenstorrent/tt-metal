@@ -70,6 +70,15 @@ enum : uint32_t {
 // (tests/didt/test_noc_integrity.py) cannot look up DRAM endpoints per NOC from Python.
 enum : uint32_t { NOC_DEST_DRAM_BANK = 0xFFFF };
 
+// A destination whose x is NOC_DEST_PCIE is host memory through the PCIe tile (Blackhole): the address is an offset in
+// the PCIe window, where host channel 0 starts; y is unused.
+enum : uint32_t { NOC_DEST_PCIE = 0xFFFE };
+
+// A destination whose x carries NOC_DEST_READ_ONLY is never written: the kernel reads NOC_READ_ONLY_WORDS words from
+// (x without the flag, y, address) and compares them with the golden words that follow the destinations in the runtime
+// args. For memory a test must not write (ARC).
+enum : uint32_t { NOC_DEST_READ_ONLY = 0x10000, NOC_READ_ONLY_WORDS = 16 };
+
 [[maybe_unused]]
 static const char* noc_pattern_name(uint32_t pattern) {
     switch (pattern) {

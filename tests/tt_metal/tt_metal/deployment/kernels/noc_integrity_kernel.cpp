@@ -123,11 +123,19 @@ static void fill_pattern(
 // all but the last; the chain holds its VC from the first packet to the last. The last packet can't go through
 // noc_async_write either: with the watcher's linked-transaction check on, it hangs any unicast issued while the
 // previous packet left the link set.
+//
+// A PCIe (host memory) slice runs between noc_async_write_set_pcie_state and noc_async_write_clear_pcie_state, which
+// set and clear the sticky NOC_RET_ADDR_MID bits that route to PCIe: Blackhole's plain write never sets them. Unlinked
+// PCIe packets go through noc_async_write_with_state (the VC and coordinate come from that state). Linked PCIe packets
+// still go through the low-level call: it writes neither MID (the set state's value stays) nor the coordinate from
+// anything but dst, and asserts MID matches dst under the watcher.
 static void write_slice(
-    uint32_t src_addr, uint64_t dst, uint32_t slice_bytes, uint32_t packet_bytes, uint32_t vc, bool linked) {
+    uint32_t src_addr, uint64_t dst, uint32_t slice_bytes, uint32_t packet_bytes, uint32_t vc, bool linked, bool pcie) {
     for (uint32_t offset = 0; offset < slice_bytes; offset += packet_bytes) {
         const uint32_t len = slice_bytes - offset < packet_bytes ? slice_bytes - offset : packet_bytes;
-        if (linked) {
+        if (pcie && !linked) {
+            noc_async_write_with_state(src_addr + offset, (uint32_t)dst + offset, len, noc_index);
+        } else if (linked) {
             ncrisc_noc_fast_write_any_len<noc_mode>(
                 noc_index,
                 write_cmd_buf,
@@ -150,13 +158,23 @@ constexpr uint32_t NOC_DEFAULT_READ_VC = 1;
 
 // In dedicated NOC mode noc_async_read ignores its VC argument and issues on whatever VC the read command buffer
 // holds, so set it first, and put the default back after so later kernels on this core read as they expect.
-static void read_slice(uint64_t src, uint32_t dst_addr, uint32_t slice_bytes, uint32_t packet_bytes, uint32_t vc) {
+// A PCIe read goes through noc_async_read_pcie, which sets and clears its own routing (NOC_TARG_ADDR_MID) per
+// packet; the set-state calls with a PCIe src set those bits too, so they are cleared once more at the end.
+static void read_slice(
+    uint64_t src, uint32_t dst_addr, uint32_t slice_bytes, uint32_t packet_bytes, uint32_t vc, bool pcie) {
     noc_async_read_one_packet_set_state<true>(src, packet_bytes, vc, noc_index);
     for (uint32_t offset = 0; offset < slice_bytes; offset += packet_bytes) {
         const uint32_t len = slice_bytes - offset < packet_bytes ? slice_bytes - offset : packet_bytes;
-        noc_async_read(src + offset, dst_addr + offset, len, noc_index, vc);
+        if (pcie) {
+            noc_async_read_pcie(src + offset, dst_addr + offset, len, noc_index);
+        } else {
+            noc_async_read(src + offset, dst_addr + offset, len, noc_index, vc);
+        }
     }
     noc_async_read_one_packet_set_state<true>(src, packet_bytes, NOC_DEFAULT_READ_VC, noc_index);
+    if (pcie) {
+        noc_async_read_clear_pcie_state(noc_index);
+    }
 }
 
 // Records where a barrier timed out and marks the kernel aborted; the caller then returns.
@@ -198,8 +216,18 @@ void kernel_main() {
         const uint32_t x = get_arg_val<uint32_t>(2 + d * 3);
         const uint32_t y = get_arg_val<uint32_t>(3 + d * 3);
         const uint32_t dst_addr = get_arg_val<uint32_t>(4 + d * 3);
-        const uint64_t dst_noc_addr = x == NOC_DEST_DRAM_BANK ? get_noc_addr_from_bank_id<true>(y, dst_addr, noc_index)
-                                                              : get_noc_addr(x, y, dst_addr);
+        const bool pcie = x == NOC_DEST_PCIE;
+        const bool read_only = x & NOC_DEST_READ_ONLY;
+        uint64_t dst_noc_addr = x == NOC_DEST_DRAM_BANK ? get_noc_addr_from_bank_id<true>(y, dst_addr, noc_index)
+                                                        : get_noc_addr(x & ~NOC_DEST_READ_ONLY, y, dst_addr);
+        if (pcie) {
+            dst_noc_addr = uint64_t(NOC_XY_PCIE_ENCODING(PCIE_NOC_X, PCIE_NOC_Y)) | dst_addr;
+        }
+        // A read-only destination is checked against the golden words after the destinations, kept in src.
+        const uint32_t check_words = read_only ? NOC_READ_ONLY_WORDS : words;
+        for (uint32_t i = 0; read_only && i < check_words; i++) {
+            src[i] = get_arg_val<uint32_t>(2 + num_dests * 3 + i);
+        }
         volatile uint32_t* r = results + d * NOC_RESULT_WORDS;
         progress[NOC_PROGRESS_DEST] = d;
 
@@ -220,31 +248,43 @@ void kernel_main() {
                 for (uint32_t pattern = 0; pattern < NOC_PATTERN_COUNT; pattern++) {
                     progress[NOC_PROGRESS_PATTERN] = pattern;
 
-                    fill_pattern(
-                        src, words, pattern, iter, dst_addr, seed ^ (d << 16) ^ (iter << 8) ^ (txn << 3) ^ pattern);
-                    for (uint32_t i = 0; i < words; i++) {
+                    if (!read_only) {
+                        fill_pattern(
+                            src, words, pattern, iter, dst_addr, seed ^ (d << 16) ^ (iter << 8) ^ (txn << 3) ^ pattern);
+                    }
+                    for (uint32_t i = 0; i < check_words; i++) {
                         rb[i] = ~src[i];
                     }
 
                     // NOC_TEST_BURST > 1 rewrites the slice that many times before the barrier, keeping more packets in
-                    // flight, like the fabric EDM does when forwarding to local cores.
-                    for (uint32_t b = 0; b < burst; b++) {
-                        write_slice(src_addr, dst_noc_addr, slice_size, packet_bytes, vc, linked);
-                    }
-                    if (!wait_writes_flushed(timeout_cycles)) {
-                        abort_on_timeout(progress, r, NOC_STATUS_WRITE_TIMEOUT, pattern, iter, txn);
-                        return;
+                    // flight, like the fabric EDM does when forwarding to local cores. A PCIe burst sets the address
+                    // bits that route to PCIe and clears them once issued: left set, later on-chip writes from this
+                    // command buffer would go to host memory. A read-only destination is never written.
+                    if (!read_only) {
+                        if (pcie) {
+                            noc_async_write_set_pcie_state(dst_noc_addr, noc_index, vc);
+                        }
+                        for (uint32_t b = 0; b < burst; b++) {
+                            write_slice(src_addr, dst_noc_addr, slice_size, packet_bytes, vc, linked, pcie);
+                        }
+                        if (pcie) {
+                            noc_async_write_clear_pcie_state(noc_index);
+                        }
+                        if (!wait_writes_flushed(timeout_cycles)) {
+                            abort_on_timeout(progress, r, NOC_STATUS_WRITE_TIMEOUT, pattern, iter, txn);
+                            return;
+                        }
                     }
 
                     // Read back on the same VC and packet size.
-                    read_slice(dst_noc_addr, readback_addr, slice_size, packet_bytes, vc);
+                    read_slice(dst_noc_addr, readback_addr, check_words * sizeof(uint32_t), packet_bytes, vc, pcie);
                     if (!wait_reads_flushed(timeout_cycles)) {
                         abort_on_timeout(progress, r, NOC_STATUS_READ_TIMEOUT, pattern, iter, txn);
                         return;
                     }
 
                     uint32_t mismatches = 0;
-                    for (uint32_t i = 0; i < words; i++) {
+                    for (uint32_t i = 0; i < check_words; i++) {
                         const uint32_t expected = src[i];
                         const uint32_t actual = rb[i];
                         if (expected != actual) {
