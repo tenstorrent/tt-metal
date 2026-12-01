@@ -56,18 +56,18 @@ CONVERSE_CASES = {
 
 INPUT_BUFFERS = {"dram": ttnn.DRAM_MEMORY_CONFIG, "l1": ttnn.L1_MEMORY_CONFIG}
 
-# Expected device time [ns] per (pass, case, input buffer): medians of back-to-back traced replays. The dram rows were
-# measured on a QuietBox 2 by the BH ccl nightly job (one CI run, at the fabric payload ring_device_params opens); the
-# l1 rows on four chips of a LoudBox opened as the same 1x4 ring, until a QuietBox 2 run replaces them.
+# Expected device time [ns] per (pass, case, input buffer): medians of back-to-back traced replays, measured on a
+# QuietBox 2 by the Blackhole E2E job (bh-qb2-ttnn-all-to-all-matmul, one CI run, at the fabric payload
+# ring_device_params opens).
 EXPECTED_NS = {
-    ("qstem", "kimi_k31", "dram"): 78_200,
-    ("qstem", "glm_53", "dram"): 69_900,
-    ("converse", "kimi_k31", "dram"): 84_800,
-    ("converse", "glm_53", "dram"): 94_500,
-    ("qstem", "kimi_k31", "l1"): 89_900,
-    ("qstem", "glm_53", "l1"): 69_600,
-    ("converse", "kimi_k31", "l1"): 66_600,
-    ("converse", "glm_53", "l1"): 80_100,
+    ("qstem", "kimi_k31", "dram"): 77_700,
+    ("qstem", "glm_53", "dram"): 67_700,
+    ("converse", "kimi_k31", "dram"): 67_200,
+    ("converse", "glm_53", "dram"): 80_900,
+    ("qstem", "kimi_k31", "l1"): 75_800,
+    ("qstem", "glm_53", "l1"): 68_500,
+    ("converse", "kimi_k31", "l1"): 69_400,
+    ("converse", "glm_53", "l1"): 81_000,
 }
 
 
