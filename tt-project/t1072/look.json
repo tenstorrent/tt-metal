@@ -1,0 +1,34 @@
+{
+  "fl4-lr1-10s": {
+    "note": "all four clips at five frames each, fur crops, the seed-6 face crops and close crops of the store sign and the shelves: composition, fur and face like the control's; no doubled edge, seam or softer picture; the alley clip shows a brown door at frame 182 where the control shows a green one (other content mid-clip, both reach the given last frame)",
+    "miss": null
+  },
+  "fl4-lr1c-10s": {
+    "note": "same picture as Lddd on every sheet: fur, face, the store sign and the shelves like the control's; no doubled edge, seam or softer picture",
+    "miss": null
+  },
+  "fl4-lr2-10s": {
+    "note": "fur and the seed-6 face hold like the control's, but fine background structures are doubled (ghosted): sheets/close_sign_owl-c1-s42_10s_*.png and sheets/close_background_10s_*.png",
+    "miss": "doubled (ghosted) edges the control does not have: the store sign's letters on the owl clip at frames 60, 121 and 182, and the shelf posts, rails and pot edges on both hedgehog clips at frame 121"
+  },
+  "fl4-lr2c-10s": {
+    "note": "same picture as LLdd: fur and the seed-6 face hold like the control's, but fine background structures are doubled (ghosted): sheets/close_sign_owl-c1-s42_10s_*.png and sheets/close_background_10s_*.png",
+    "miss": "doubled (ghosted) edges the control does not have: the store sign's letters on the owl clip at frames 60, 121 and 182, and the shelf posts, rails and pot edges on both hedgehog clips at frame 121"
+  },
+  "fl4-lr1-4s": {
+    "note": "all four clips at five frames each, fur crops, the seed-6 face crops and close crops of the store sign and the shelves: like the control's; no doubled edge, seam or softer picture; the face is small and soft in control and arm alike",
+    "miss": null
+  },
+  "fl4-lr1c-4s": {
+    "note": "same picture as Lddd at 4 s on every sheet: like the control's; no doubled edge, seam or softer picture",
+    "miss": null
+  },
+  "fl4-lr2-4s": {
+    "note": "the store sign, fur and the seed-6 face are like the control's at 4 s, but the shelves behind the hedgehog are doubled on one clip: sheets/close_background_4s_*.png",
+    "miss": "doubled (ghosted) shelf posts and rails on the hedgehog clip c4-s43 at frame 53, which the control does not have (on c4-s42 the posts are single; a small white object sits on the shelf that the control lacks)"
+  },
+  "fl4-lr2c-4s": {
+    "note": "same picture as LLdd at 4 s: the store sign, fur and the seed-6 face are like the control's, but the shelves behind the hedgehog are doubled on one clip: sheets/close_background_4s_*.png",
+    "miss": "doubled (ghosted) shelf posts and rails on the hedgehog clip c4-s43 at frame 53, which the control does not have (on c4-s42 the posts are single; a small white object sits on the shelf that the control lacks)"
+  }
+}
