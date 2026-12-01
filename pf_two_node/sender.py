@@ -71,6 +71,9 @@ class PSender:
             s.sendall(F.pack_json(F.T_STREAM_HELLO, {"session": self.session, "stream": i}))
             self.data.append(s)
         self.s0.settimeout(None)
+        from . import ctl_relay as _CR
+
+        self.rx_src = _CR.start(self.s0) if _CR.enabled() else self.s0  # (pfrate 12-01: a child process drains D's control frames off the socket at once; P's reader thread reads the relay pipe)
         self.lock0 = threading.Lock()
         self.dlocks = [threading.Lock() for _ in self.data]
         self.th = threading.Thread(target=self._rx, daemon=True)
@@ -79,7 +82,7 @@ class PSender:
     def _rx(self):
         try:
             while True:
-                t, rid, p = F.read_frame(self.s0)
+                t, rid, p = F.read_frame(self.rx_src)
                 with self.cv:
                     if t == F.T_CREDIT:
                         self.credit += int.from_bytes(bytes(p[:8]), "little")
@@ -144,6 +147,7 @@ class PSender:
                     return self.events.pop(k)
 
     def close(self):
+        rx = getattr(self, "rx_src", None)
         for s in self.data + [self.s0]:
             try:
                 s.shutdown(socket.SHUT_RDWR)  # wakes the reader thread blocked in recv and sends the FIN (close() alone would not)
@@ -153,6 +157,8 @@ class PSender:
                 s.close()
             except OSError:
                 pass
+        if rx is not None and rx is not self.s0:
+            rx.close()
 
 
 class RefReceiver:

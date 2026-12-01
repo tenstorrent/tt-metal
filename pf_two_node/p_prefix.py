@@ -142,7 +142,7 @@ class Decision:
     move: bool = False  # kind == move (P_SLOTS_SMALL two slot classes, pfrate 12-01): an xconv-style copy of the conversation's OWN entry from a slot too small for the grown prompt into a larger one; the donor is freed at commit
 
 
-LCP_PROBE = int(os.environ.get("P_LCP_PROBE", "131072"))  # (cold-request probe length: bounded host cost, ~ entries x probe compares)
+LCP_PROBE = int(os.environ.get("P_LCP_PROBE", "65536"))  # (cold-request probe length: bounded host cost, ~ entries x probe compares)
 
 
 class ResidentStore:
