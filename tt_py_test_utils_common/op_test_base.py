@@ -2,8 +2,10 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
 import os
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 from loguru import logger
@@ -26,7 +28,11 @@ class OpParameter:
 class OpTestBase:
     # VF sweep settings for tests that do not pass them to the constructor. tests/didt/conftest.py fills these from
     # --didt-vf-sweep / --sweep-iterations for each test, so every didt test gets the sweep without signature changes.
-    vf_sweep_defaults = {"freqs": None, "sweep_iterations": None, "vdd_offsets": None}
+    vf_sweep_defaults = {"freqs": None, "sweep_iterations": None, "vdd_offsets": None, "devices": None}
+    # Every device computes the same thing on replicated inputs (ReplicateTensorToMesh), so healthy devices produce
+    # bit-identical outputs and a VF sweep takes each reference from the cross-device majority (_majority_reference).
+    # A subclass whose devices compute different things sets this to False.
+    outputs_identical_across_devices = True
     # Class-level defaults, so a subclass that does not call __init__ (the didt runner's test fakes) still runs
     vf_sweep_freqs = None
     sweep_iterations = None
@@ -47,6 +53,7 @@ class OpTestBase:
         vf_sweep_freqs=None,
         sweep_iterations=None,
         vdd_offsets=None,
+        vf_sweep_devices=None,
     ):
         self.mesh_device = mesh_device
         # This will be removed once we rebase onto new main with the new open_mesh_device API
@@ -81,10 +88,19 @@ class OpTestBase:
             sweep_iterations = OpTestBase.vf_sweep_defaults["sweep_iterations"]
         if vdd_offsets is None:
             vdd_offsets = OpTestBase.vf_sweep_defaults["vdd_offsets"]
+        if vf_sweep_devices is None:
+            vf_sweep_devices = OpTestBase.vf_sweep_defaults.get("devices")
         self.vf_sweep_freqs = list(vf_sweep_freqs) if vf_sweep_freqs else None
         self.sweep_iterations = sweep_iterations
         self.vdd_offsets = list(vdd_offsets) if vdd_offsets else [0]
+        # Devices whose AICLK and VDD the sweep forces (default every device). The workload still runs on every
+        # device; the others stay at the firmware's clock and voltage, so a failing chip is swept under the load it
+        # failed under.
+        self.vf_devices = list(vf_sweep_devices) if vf_sweep_devices else list(self.device_ids)
         if self.vf_sweep_freqs:
+            unknown = sorted(set(self.vf_devices) - set(self.device_ids))
+            if unknown:
+                raise ValueError(f"VF sweep devices {unknown} are not in this mesh ({sorted(self.device_ids)})")
             if not self.sweep_iterations or self.sweep_iterations <= 0:
                 raise ValueError("VF sweep needs a positive sweep_iterations (--sweep-iterations)")
             if any(o < 0 or o > 100 for o in self.vdd_offsets):
@@ -475,9 +491,12 @@ class OpTestBase:
         if self.vf_sweep_freqs:
             from tt_py_test_utils_common.aiclk_control import AiclkController
 
-            clock = AiclkController(self.device_ids)
+            clock = AiclkController(self.vf_devices)
+            forced = (
+                "every device" if set(self.vf_devices) == set(self.device_ids) else f"devices {sorted(self.vf_devices)}"
+            )
             logger.info(
-                f"VF sweep: AICLK {self.vf_sweep_freqs} MHz x VDD offsets {self.vdd_offsets} mV, "
+                f"VF sweep on {forced}: AICLK {self.vf_sweep_freqs} MHz x VDD offsets {self.vdd_offsets} mV, "
                 f"{self.sweep_iterations} iterations each ({self.loop_count} in total), "
                 f"determinism check every {self.determinism_check_interval}"
             )
@@ -499,7 +518,39 @@ class OpTestBase:
                     except Exception as e:
                         logger.error(f"VF sweep summary failed: {e!r}")
                 clock.release()
-                logger.info(f"VF sweep: released the forced AICLK and VDD on devices {list(self.device_ids)}")
+                logger.info(f"VF sweep: released the forced AICLK and VDD on devices {list(self.vf_devices)}")
+
+    @staticmethod
+    def _majority_reference(outputs, act):
+        """Replace the outputs that differ from the strict cross-device majority in place; return their indices.
+
+        A non-deterministic device can corrupt its own reference output, after which every later check against it
+        fails at every clock and voltage. With identical outputs expected on every device, the majority is the right
+        reference. Without a strict majority nothing is replaced."""
+        try:
+            keys = [
+                (
+                    tuple(o.shape),
+                    str(o.dtype),
+                    hashlib.sha1(o.contiguous().view(torch.uint8).numpy().tobytes()).digest(),
+                )
+                for o in outputs
+            ]
+        except Exception as e:  # outputs that are not plain tensors
+            logger.debug(f"VF sweep: no cross-device reference for output {act}: {e!r}")
+            return []
+        key, count = Counter(keys).most_common(1)[0]
+        if count * 2 <= len(outputs):
+            logger.warning(
+                f"VF sweep: reference output {act}: no majority across {len(outputs)} devices (largest group "
+                f"{count}), each device keeps its own reference"
+            )
+            return []
+        majority = outputs[keys.index(key)]
+        replaced = [i for i, k in enumerate(keys) if k != key]
+        for i in replaced:
+            outputs[i] = majority.clone()
+        return replaced
 
     def _set_sweep_clock(self, clock, mhz, label):
         """Drain the devices, hand VDD back to the firmware, force AICLK, wait until every device reports it and
@@ -555,7 +606,7 @@ class OpTestBase:
             "offset": offset,
             "checks": 0,
             "nd": [0] * num_devices,
-            "vcore": [vcore[device_idx] for device_idx in self.device_ids],
+            "vcore": [vcore.get(device_idx) for device_idx in self.device_ids],  # None: not forced
             "cores": [{} for _ in range(num_devices)],  # failing checks per core, per device
         }
         sweep_steps.append(step)
@@ -621,6 +672,12 @@ class OpTestBase:
                             logger.warning(f"ND layout of reference run {act} unknown: {e!r}")
                     reference_out[act] = list(pool.map(ttnn.to_torch, ttnn.get_device_tensors(output.cpu())))
                     output.deallocate(True)
+                    if clock is not None and self.outputs_identical_across_devices and num_devices > 2:
+                        for output_id in self._majority_reference(reference_out[act], act):
+                            logger.warning(
+                                f"VF sweep: device {self.device_ids[output_id]} reference output {act} differs from "
+                                f"the cross-device majority; checking it against the majority's"
+                            )
                     if self.activation.mem_config.buffer_type == ttnn.BufferType.L1:
                         self.deallocate_activations()
 
@@ -758,25 +815,36 @@ class OpTestBase:
             "during step = min/median/max over every telemetry update of the step, workload and host-side checks "
             "alike (the minimum VCORE and maximum TDC / temperature are the loaded values):"
         ]
-        per_device = len(self.device_ids) <= 4
+        forced = set(self.vf_devices)
+        # Every forced device gets a line at every point when they are few or a subset (the didt runner reads a swept
+        # chip's points from its lines); a device that is not forced gets one only when it failed.
+        per_device = len(self.device_ids) <= 4 or len(forced) < len(self.device_ids)
         for step in sweep_steps:
             if not per_device:
                 tels = [(step.get("tel") or {}).get(d) or {} for d in self.device_ids]
                 worst = lambda key, i: [t[key][i] for t in tels if key in t]
                 vmin, tmax, imax = worst("vcore_mv", 0), worst("temp_c", 2), worst("tdc_a", 2)
                 failed = sum(1 for k in step["nd"] if k)
+                vset = [v for v in step["vcore"] if v is not None]
                 lines.append(
                     f"  AICLK {step['mhz']:>5} MHz VDD +{step['offset']:>3} mV all {len(self.device_ids)} devices | "
-                    f"{failed} failing | VCORE set {min(step['vcore'])}-{max(step['vcore'])} mV | during step: "
+                    f"{failed} failing of {step['checks']} checks | VCORE set {min(vset)}-{max(vset)} mV | during step: "
                     f"min VCORE {min(vmin) if vmin else '-'} mV, max temp {max(tmax) if tmax else '-'} C, "
                     f"max TDC {max(imax) if imax else '-'} A"
                 )
             for o, device_idx in enumerate(self.device_ids):
-                if not per_device and not step["nd"][o]:
+                if not (per_device and device_idx in forced) and not step["nd"][o]:
                     continue
                 k, n = step["nd"][o], step["checks"]
-                tel = (step.get("tel") or {}).get(device_idx) or {}
                 fail = f"ND {k}/{n} {self._ci_text(k, n)} | " if self.determinism_check_enabled else ""
+                if device_idx not in forced:
+                    # not forced: at the firmware's clock and voltage, no telemetry sampled
+                    lines.append(
+                        f"  AICLK {step['mhz']:>5} MHz VDD +{step['offset']:>3} mV dev {device_idx} | {fail}"
+                        f"not forced (firmware clock and voltage)"
+                    )
+                    continue
+                tel = (step.get("tel") or {}).get(device_idx) or {}
                 lines.append(
                     f"  AICLK {step['mhz']:>5} MHz VDD +{step['offset']:>3} mV dev {device_idx} | {fail}"
                     f"VCORE set {step['vcore'][o]} mV | {self._step_telemetry_text(tel)}"
@@ -850,9 +918,10 @@ class OpTestBase:
                 text = f"{'FAIL' if k else 'PASS'} {k}/{n} {self._ci_text(k, n)}"
                 return text + (f" {','.join(failed)}" if failed else "")
             k = step["nd"][o]
+            at_v = "not forced" if step["vcore"][o] is None else f"@{step['vcore'][o]}mV"
             if n == 0:
-                return f"NO CHECKS @{step['vcore'][o]}mV"
-            return f"{'FAIL' if k else 'PASS'} {k}/{n} {self._ci_text(k, n)} @{step['vcore'][o]}mV"
+                return f"NO CHECKS {at_v}"
+            return f"{'FAIL' if k else 'PASS'} {k}/{n} {self._ci_text(k, n)} {at_v}"
 
         def grid(title, o=None):
             rows = [

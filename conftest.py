@@ -1015,6 +1015,14 @@ def _didt_vf_sweep_freqs(value):
     return value
 
 
+def _vf_sweep_device_ids(value):
+    """--vf-sweep-devices value: comma-separated device ids."""
+    ids = value.replace(" ", "").split(",")
+    if not ids or not all(d.isdigit() for d in ids):
+        raise argparse.ArgumentTypeError(f"expected comma-separated device ids such as 5,17, got {value!r}")
+    return value
+
+
 def pytest_addoption(parser):
     import ttnn
 
@@ -1084,6 +1092,14 @@ def pytest_addoption(parser):
         default=False,
         help="With --didt-vf-sweep: at every clock run the firmware's VCORE, then VDD forced to that VCORE +25 mV "
         "and +50 mV through ARC (without it, only the firmware's VCORE)",
+    )
+    parser.addoption(
+        "--vf-sweep-devices",
+        action="store",
+        default=None,
+        type=_vf_sweep_device_ids,
+        help="With --didt-vf-sweep: force AICLK and VDD only on these devices (comma-separated device ids). The "
+        "workload still runs on every device, the others at the firmware's clock and voltage. Default: every device",
     )
     parser.addoption(
         "--grid-size",
