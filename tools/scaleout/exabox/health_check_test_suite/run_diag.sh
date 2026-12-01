@@ -87,18 +87,16 @@ Forwarded options (see diag_runner.py --help for details):
   --skip-reset           Skip every reset, and so the retest
   --skip-tests           Skip the tests and the retest
   --tests LIST           Run only these tests of the tier, comma-separated
-                         (e.g. links or busbar_heavy): a test name, a bus-bar
+                         (e.g. eth_bandwidth or busbar_heavy): a test name, a bus-bar
                          step as busbar_<step>, or 'busbar' for all of them
   --input-snapshot PATH  Use pre-captured tt-smi snapshot JSON (skip live tt-smi call)
   --tt-smi-path PATH     Override tt-smi binary location
   --tt-metal-path PATH   Override tt-metal repo root (for unit_tests_deployment binary)
   --output PATH          Write JSON report to PATH (default: ./diag_report.json)
   --triage-dir PATH      Triage scripts dir (default: \$HC_TRIAGE_DIR, else tools/scaleout/kmd_triage)
-  --heavy-s N            Galaxy load (daily, weekly, full): the heavy step's seconds, DIDT ops, seconds
-                         of extra ops and extra ops
-  --heavy-n N, --burst-gap-ms N, --trays LIST, --mm-throttle 1-5
-                         Galaxy load: heavy ops per launch, pause after each burst, load only
-                         these trays, matmul di/dt throttle. Not given: the tier's plan
+  --stage-config FILE    The galaxy load's knobs (heavy seconds and ops, trays, throttle) as
+                         a JSON object; HEALTH_CHECK.md "Stage config" lists them. The flags
+                         --heavy-s/--heavy-n and friends are not accepted by diag_runner.py
   --skip-triage          Skip the post-test reset and the triage phase
   --triage-gating        Let triage FAILs gate the run (default: held at WARN)
   --skip-eth-status      Skip the ETH status read
