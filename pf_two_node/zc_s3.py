@@ -351,8 +351,12 @@ class S3Capture:
                     print(f"PQ ZC S3 VERIFY prev_cs L{cap.cur_layer} (vs row_split_to_host, max abs diff): {cap.check[f'prev_cs_L{cap.cur_layer}']}", flush=True)
             return orig_pool(self_c, p)
 
-        self.m.layer = layer
-        CMP.TtCompressor._pool = pool
+        import os as _os
+
+        if _os.environ.get("P_ZC_S3_HOOK_LAYER", "1") == "1":  # (pfrate 12-01 A/B: install the layer wrapper / the pool patch separately)
+            self.m.layer = layer
+        if _os.environ.get("P_ZC_S3_HOOK_POOL", "1") == "1":
+            CMP.TtCompressor._pool = pool
 
     def arm(self, n, start, rows, keep=False):
         """capture for a request ending at n in the chunk [start, start + rows); ``keep``: add to what earlier chunks of the same request captured (a split request)"""
