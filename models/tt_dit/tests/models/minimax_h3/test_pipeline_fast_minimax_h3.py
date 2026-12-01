@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""End-to-end generation under FastVideo's FastH3 4-step student with VSA on.
+"""End-to-end t2va generation under FastVideo's FastH3 4-step student with VSA on.
 
-Env: MINIMAX_H3_FAST_LORA_PATH (required; the vsa-datafree adapter, the only one carrying VSA gates),
-MINIMAX_H3_FAST_KEYFRAME (fl2va), MINIMAX_H3_FAST_TASK (fl2va|t2va). Quality is recorded, not gated.
+Env: MINIMAX_H3_FAST_LORA_PATH (required; the vsa-datafree adapter, the only one carrying VSA gates).
+Quality is recorded, not gated.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ from pathlib import Path
 import pytest
 import torch
 from loguru import logger
-from PIL import Image
 
 import ttnn
 from models.perf.benchmarking_utils import BenchmarkProfiler
@@ -64,7 +63,6 @@ DURATIONS_S = (15,)
 SEED = 0
 PROMPT = CALIBRATED_FOX_PROMPT
 SPARSITY = 0.9
-TASK = os.environ.get("MINIMAX_H3_FAST_TASK", "fl2va")
 
 # 362 LoRA pairs, 82 `.diff`/`.diff_b` and one VSA gate per transformer block.
 FASTH3_LORA_TARGETS = 362
@@ -78,19 +76,13 @@ FASTH3_GATES = 50
 @pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
 def test_fast_end_to_end(mesh_device, reset_seeds, duration_s):
     pretest_user_repl()
-    if TASK not in ("fl2va", "t2va"):
-        raise ValueError(f"MINIMAX_H3_FAST_TASK must be fl2va or t2va, got {TASK!r}")
     lora_path = os.environ.get("MINIMAX_H3_FAST_LORA_PATH")
     if not lora_path:
         pytest.skip("set MINIMAX_H3_FAST_LORA_PATH to the FastH3 vsa-datafree adapter")
-    keyframe_path = os.environ.get("MINIMAX_H3_FAST_KEYFRAME")
-    if TASK == "fl2va" and not keyframe_path:
-        pytest.skip("set MINIMAX_H3_FAST_KEYFRAME to the conditioning image for the fl2va task")
 
     weights = weights_dir("transformer", "text_encoder", "vae", "audio_vae")
-    keyframe = Image.open(keyframe_path).convert("RGB") if TASK == "fl2va" else None
     num_frames = align_num_frames(round(duration_s * MINIMAX_H3_FPS))
-    request = dict(image=keyframe, num_frames=num_frames, height=HEIGHT, width=WIDTH, seed=SEED)
+    request = dict(num_frames=num_frames, height=HEIGHT, width=WIDTH, seed=SEED)
 
     pipeline = MiniMaxH3FastPipeline.create_pipeline(
         mesh_device=mesh_device,
@@ -132,7 +124,7 @@ def test_fast_end_to_end(mesh_device, reset_seeds, duration_s):
 
     log_pipeline_perf(
         profiler,
-        label=f"{TASK}-fasth3-vsa",
+        label="t2va-fasth3-vsa",
         pipeline=pipeline,
         num_forwards=FASTH3_NUM_GRID_POINTS - 1,
         width=WIDTH,
@@ -152,7 +144,7 @@ def test_fast_end_to_end(mesh_device, reset_seeds, duration_s):
 
     if is_host():
         artifacts = artifact_dir("h3_fast_artifacts")
-        mp4 = artifacts / f"{TASK}_fasth3_vsa_{WIDTH}x{HEIGHT}_{duration_s}s.mp4"
+        mp4 = artifacts / f"t2va_fasth3_vsa_{WIDTH}x{HEIGHT}_{duration_s}s.mp4"
         export_video_audio_yuv(
             output.video,
             str(mp4),

@@ -139,3 +139,11 @@ def test_fasth3_grid_is_the_shifted_dmd_ladder():
     expected_audio = torch.tensor([2.997 / 2.998, 2.247 / 2.498, 0.75, 0.5, 0.0])
     torch.testing.assert_close(audio.sigmas, expected_audio, rtol=0, atol=1e-6)
     assert audio.num_inference_steps == 4
+
+
+@pytest.mark.parametrize("keyframe", ["image", "last_image"])
+def test_fasth3_refuses_a_keyframe(keyframe, expect_error):
+    """The student was distilled for text-to-video+audio only."""
+    stub = SimpleNamespace(_warming=False)
+    with expect_error(ValueError, "text-to-video\\+audio only"):
+        MiniMaxH3FastPipeline.__call__(stub, "prompt", **{keyframe: object()})

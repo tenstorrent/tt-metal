@@ -4,6 +4,9 @@
 """MiniMax-H3 with FastVideo's FastH3 4-step DMD student merged in: LoRA, dense diffs and, under
 `vsa_config`, the VSA gates (see `MiniMaxH3TurboPipeline._read_safetensors`).
 
+The student is text-to-video+audio only. FastVideo's model card: "This preview supports
+text-to-audio-video generation. FL2VA and Ref2VA were not distilled." A request with a keyframe is refused.
+
 The student was distilled on `dmd_denoising_steps = [999, 749, 500, 250]` of 1000. Its grid is that
 ladder plus the terminal 0, pushed through each modality's shift; the base `linspace` grid differs at
 the first two points.
@@ -31,6 +34,9 @@ class MiniMaxH3FastPipeline(MiniMaxH3TurboPipeline):
             )
 
     def __call__(self, prompt: str, *, num_inference_steps: int | None = None, **kwargs):
+        # Warmup's forced generations pass keyframes; they only compile.
+        if (kwargs.get("image") is not None or kwargs.get("last_image") is not None) and not self._warming:
+            raise ValueError("FastH3 was distilled for text-to-video+audio only; it takes no image or last_image")
         if num_inference_steps is None:
             num_inference_steps = FASTH3_NUM_GRID_POINTS
         # Warmup's forced generations run 2 grid points on the base grid; they only compile.
