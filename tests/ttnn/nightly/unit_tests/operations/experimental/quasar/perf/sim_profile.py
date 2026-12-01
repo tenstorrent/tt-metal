@@ -39,6 +39,8 @@ class OpProfile:
     riscs: dict = field(default_factory=dict)  # (core, risc) -> RiscStats
     overflow: list = field(default_factory=list)
     fw_span: int | None = None
+    busiest_cluster_span: int | None = None
+    start_spread: int | None = None
 
     def by_risc_type(self):
         """Kernel lifetime per RISC label (QUASAR_DM2, QUASAR_NEO0_TRISC2, ...) as a fraction of the program span,
@@ -108,6 +110,14 @@ def reduce_rows(rows):
             kernel_bounds.append((start, ts))
     if kernel_bounds:
         prof.span = max(e for _, e in kernel_bounds) - min(s for s, _ in kernel_bounds)
+        # The span above also counts the time between the first and the last cluster's start, which the host's
+        # launch decides, not the op. A cluster's own span, first kernel start to last kernel end on it, does not.
+        first_start, last_end = {}, {}
+        for (core, _), st in prof.riscs.items():
+            first_start[core] = min(first_start.get(core, st.first_start), st.first_start)
+            last_end[core] = max(last_end.get(core, st.last_end), st.last_end)
+        prof.busiest_cluster_span = max(last_end[c] - first_start[c] for c in first_start)
+        prof.start_spread = max(first_start.values()) - min(first_start.values())
     if fw_bounds:
         prof.fw_span = max(e for _, e in fw_bounds) - min(s for s, _ in fw_bounds)
     prof.n_cores = len({core for (core, _) in prof.riscs})
