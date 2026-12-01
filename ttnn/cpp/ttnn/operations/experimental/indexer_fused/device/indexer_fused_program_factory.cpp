@@ -751,7 +751,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         port_sender.config = dm_config(DataMovementProcessor::RISCV_0, NOC::NOC_1);
     }
     const auto self_node = mesh->get_fabric_node_id(coord);
-    // Ports in (direction, link) order, as the Python's sorted port map.
+    // Ports in (direction, link) order.
     for (uint32_t d : {pl::FWD, pl::BWD}) {
         for (uint32_t l = 0; l < plan.L; ++l) {
             const CoreCoord& core = plan.ports[pl::port_index(d, l)];

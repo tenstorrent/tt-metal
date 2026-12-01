@@ -43,7 +43,8 @@ struct Resolved {
 template <typename Value>
 void refuse_unless(bool supported, std::string_view axis, const Value& value, std::string_view allowed) {
     if (!supported) {
-        throw UnsupportedAxisValue(fmt::format("indexer_fused: {}={} not in SUPPORTED {}", axis, value, allowed));
+        throw UnsupportedAxisValue(
+            fmt::format("indexer_fused: {}={} is not supported (supported: {})", axis, value, allowed));
     }
 }
 
@@ -61,7 +62,6 @@ bool tail_equals(const ttnn::Shape& shape, const std::vector<uint32_t>& expected
     return true;
 }
 
-// A shape as the Python's list(t.shape): "[1, 2, 128, 1792]".
 std::string shape_list(const ttnn::Shape& shape) {
     return fmt::format("[{}]", fmt::join(shape.cbegin(), shape.cend(), ", "));
 }
@@ -71,8 +71,8 @@ bool dram_interleaved(const Tensor& t) {
     return mc.buffer_type() == BufferType::DRAM && mc.memory_layout() == TensorMemoryLayout::INTERLEAVED;
 }
 
-// Blocking solved against free L1 once per (mesh, call shape), as the Python _PLAN_CACHE does: the key holds the
-// solved plan, never the device state.
+// Blocking solved against free L1 once per (mesh, call shape): the cache holds the solved plan, never the device
+// state.
 planner::Blocking blocking_for(
     tt::tt_metal::distributed::MeshDevice& mesh, const planner::PlanInputs& in, uint32_t mesh_id) {
     static ttsl::Indestructible<std::map<std::vector<uint32_t>, planner::Blocking>> cache;
@@ -141,6 +141,7 @@ Resolved resolve(
                                                   .math_approx_mode = false};
 
     auto* mesh = hidden_states.device();
+    refuse_unless(mesh->arch() == tt::ARCH::BLACKHOLE, "arch", mesh->arch(), "[BLACKHOLE]");
     const auto& mesh_shape = mesh->shape();
     TT_FATAL(mesh_shape.dims() == 2, "indexer_fused: the mesh must be 2D, got {}", mesh_shape);
     const uint32_t G = mesh_shape[tp_axis];
@@ -148,7 +149,6 @@ Resolved resolve(
     const uint32_t l_disc = planner::discover_links(*mesh, static_cast<uint32_t>(sp_axis), ring);
     const int64_t links = num_links.has_value() ? *num_links : static_cast<int64_t>(l_disc);
 
-    // SUPPORTED, in the Python's axis order.
     refuse_unless(hidden_states.dtype() == DataType::BFLOAT16, "dtype", hidden_states.dtype(), "[BFLOAT16]");
     refuse_unless(
         wq_b.dtype() == DataType::BFLOAT8_B || wq_b.dtype() == DataType::BFLOAT16,
@@ -241,7 +241,6 @@ Resolved resolve(
     const bool cache_bad_before_div = index_kv_cache.dtype() != DataType::BFLOAT8_B ||
                                       index_kv_cache.layout() != Layout::TILE || cs.rank() != 4 || cs[3] != D ||
                                       cs[2] % 32 != 0;
-    // The Python divides by num_layers here (ZeroDivisionError).
     TT_FATAL(cache_bad_before_div || num_layers != 0, "indexer_fused: num_layers must not be 0");
     if (cache_bad_before_div || static_cast<int64_t>(cs[0]) % num_layers != 0 || layer_idx < 0 ||
         layer_idx >= num_layers || index_kv_cache.memory_config().buffer_type() != BufferType::DRAM) {
@@ -260,7 +259,7 @@ Resolved resolve(
         }
     }
     if (!with_plan) {
-        return r;  // the Python validate() stops here: nothing allocated, nothing planned
+        return r;  // nothing allocated, nothing planned
     }
 
     // Per-mesh persistent L1 state before any L1 tensor of this call (scratch) is allocated.

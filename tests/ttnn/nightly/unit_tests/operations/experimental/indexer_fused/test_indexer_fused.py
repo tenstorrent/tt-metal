@@ -29,8 +29,9 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_fused.indexer
     ring_mock_meshes,
     run_indexer_fused,
     sp_tp_of,
-    system_mesh_shape,
 )
+
+pytestmark = pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="indexer_fused is Blackhole-only")
 
 AXES = {
     "dtype": [ttnn.bfloat16],
@@ -274,22 +275,13 @@ def test_deterministic(sp_axis, mesh_device):
 
 
 @pytest.mark.trace_region
-def test_trace_replay(mesh_device):
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+def test_trace_replay(sp_axis, mesh_device):
     """Production prefill captures the op once and replays it for every chunk, changing only the contents of the
     hidden / qr buffers and the three position tensors. Capture on the first chunk, then replay the whole schedule:
     every chunk's q, head weights and cache write must match the reference for that chunk's positions. A position
     read on the host (frozen into the capture) writes every chunk at the first chunk's offset."""
     mesh = mesh_device
-    sp_axis = next(
-        (
-            a
-            for a in (0, 1)
-            if cell_feasible(REGRESSION_INPUTS, {**_REGRESSION_AXES, "sp_axis": a}, system_mesh_shape()) is None
-        ),
-        None,
-    )
-    if sp_axis is None:
-        pytest.skip(f"no feasible cell on mesh {system_mesh_shape()}")
     case = _regression_case(mesh, sp_axis)
     case.call()  # compile outside the capture
     tid = ttnn.begin_trace_capture(mesh, cq_id=0)

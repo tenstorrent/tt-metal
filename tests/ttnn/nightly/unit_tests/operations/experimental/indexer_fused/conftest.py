@@ -68,8 +68,7 @@ class _FabricMeshCache:
         self.fabric_open = False
 
     def get(self, mesh_shape=None, trace_region_size=0):
-        """`trace_region_size` > 0 reserves a trace region (perf_measure.py and the trace-replay test trace the op);
-        the golden tests open without one."""
+        """`trace_region_size` > 0 reserves a trace region (the trace-replay test); the other tests open without one."""
         mesh_shape = tuple(mesh_shape or system_mesh_shape())
         if self.mesh is not None and (self.mesh_shape, self.trace_region_size) == (mesh_shape, trace_region_size):
             return self.mesh
@@ -109,13 +108,15 @@ class _FabricMeshCache:
             self.fabric_open = False
 
 
-@pytest.fixture(scope="session")
-def _fabric_mesh_cache():
-    cache = _FabricMeshCache()
-    yield cache
-    cache.close()
+_CACHE = _FabricMeshCache()
 
 
 @pytest.fixture
-def mesh_device(request, _fabric_mesh_cache):
-    return _fabric_mesh_cache.get(_mesh_shape_of(request), trace_region_size=_trace_region_of(request))
+def mesh_device(request):
+    return _CACHE.get(_mesh_shape_of(request), trace_region_size=_trace_region_of(request))
+
+
+def pytest_runtest_teardown(item, nextitem):
+    # The mesh stays open across this directory's tests only: the next directory's tests open their own devices.
+    if nextitem is None or not str(nextitem.path).startswith(_HERE):
+        _CACHE.close()

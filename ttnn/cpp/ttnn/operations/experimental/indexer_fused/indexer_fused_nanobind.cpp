@@ -39,9 +39,8 @@ void translate_support_refusal(const std::exception_ptr& exception, void* /*payl
     }
 }
 
-// rope_tensors as the Python read it: rope_tensors[k] for each key, the call refused with ValueError when a read
-// failed. A key that cannot be read is left out of the map, so the C++ checks refuse it with that ValueError at the
-// same point of their order. GIL held.
+// rope_tensors[k] for each key. A key that cannot be read is left out of the map, so the C++ checks refuse the call
+// with a ValueError. GIL held.
 std::optional<std::map<std::string, Tensor>> rope_map_of(const nb::object& rope_tensors) {
     std::optional<std::map<std::string, Tensor>> rope;
     if (!rope_tensors.is_none()) {
@@ -163,7 +162,7 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             tuple[ttnn.Tensor, ttnn.Tensor]: q (1, H, S / G, 128) bfloat8_b and weights (1, 1, S / G, H) bfloat16.
 
         Raises:
-            NotImplementedError: an input outside the support contract.
+            NotImplementedError: an input outside the support contract, or a device other than Blackhole.
             ValueError: inputs that do not fit together or that the cluster cannot satisfy.
         )doc",
         ttnn::overload_t(

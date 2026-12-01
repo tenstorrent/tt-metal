@@ -20,7 +20,7 @@ namespace ttnn::operations::experimental::indexer_fused {
 // Call order (ttnn/api/ttnn/device_operation.hpp): create_output_tensors, compute_program_hash, then on a hit
 // validate_on_program_cache_hit and the factory's override_runtime_arguments, on a miss
 // validate_on_program_cache_miss and the factory's create_descriptor. The support contract and the caller
-// errors of the Python contract check are checked by the public entry before anything is allocated.
+// errors are checked by the public entry before anything is allocated.
 struct IndexerFusedDeviceOperation {
     using operation_attributes_t = IndexerFusedParams;
     using tensor_args_t = IndexerFusedInputs;

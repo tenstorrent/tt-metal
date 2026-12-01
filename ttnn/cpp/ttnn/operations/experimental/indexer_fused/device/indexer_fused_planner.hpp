@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// The planner of indexer_fused (the Python Plan, discover_links, Exchange offsets): geometry of one call shape,
+// The planner of indexer_fused: geometry of one call shape,
 // every block extent and core assignment. Memoized: the solve runs once per distinct input and the factory, the
 // hit hook and the entry read it by const&.
 #pragma once
@@ -23,7 +23,7 @@ class MeshDevice;
 
 namespace ttnn::operations::experimental::indexer_fused::planner {
 
-// ---- Blocking-model constants (the single values the Python knobs select) ----
+// ---- Fixed blocking constants ----
 constexpr uint32_t kHeadDim = 128;  // D
 constexpr uint32_t kQGridX = 8;     // Q_GRID: Q rectangle at logical (0, 1)
 constexpr uint32_t kQGridYMax = 8;
@@ -141,7 +141,7 @@ std::vector<CbSpec> q_cbs(const Plan& plan, uint32_t kb_q, uint32_t rope_rows);
 std::vector<CbSpec> a_cbs(const Plan& plan, uint32_t depth_wp);
 
 // Blocking solved against `free_l1` (largest contiguous free L1 bytes per bank, after the per-mesh resources are
-// allocated): throws std::invalid_argument with the Python's message when the Q block or the A band does not fit.
+// allocated): throws std::invalid_argument when the Q block or the A band does not fit.
 Blocking solve_blocking(const PlanInputs& inputs, uint64_t free_l1);
 
 // The memoized plan of (inputs, blocking); TT_FATALs where Plan.__init__ asserts.

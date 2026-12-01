@@ -27,7 +27,7 @@ struct IndexerFusedParams {
     uint32_t num_layers = 1;  // per call: runtime arg, out of the key
     uint32_t sp_axis = 0;
     uint32_t tp_axis = 1;
-    double epsilon = 1e-6;  // Python float; packed to fp32 bits for the A compute (compile-time)
+    double epsilon = 1e-6;  // packed to fp32 bits for the A compute (compile-time)
     bool rope = false;      // variant rope_hadamard (rope tensors + rotation given)
     bool ring = false;      // topology == Ring and G >= 3
     uint32_t num_links = 1;

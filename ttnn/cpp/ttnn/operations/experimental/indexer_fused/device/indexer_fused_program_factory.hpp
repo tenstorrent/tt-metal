@@ -16,7 +16,7 @@
 
 namespace ttnn::operations::experimental::indexer_fused {
 
-// Per-mesh persistent state (the Python MeshResources): the four arrival counters on the whole A region
+// Per-mesh persistent state: the four arrival counters on the whole A region
 // [(k, fwd), (k, bwd), (w, fwd), (w, bwd)], the port ready counter and the port mailboxes on the whole port row.
 // Created on the mesh's first call, before the call allocates any L1 tensor (scratch, outputs), zeroed and
 // synchronized once, kept in a ttsl::Indestructible map keyed by the mesh id and shape. Their addresses are
