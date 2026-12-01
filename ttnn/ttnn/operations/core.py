@@ -839,6 +839,11 @@ def verify_shards_match_topology(tensor: ttnn.Tensor, *, compare_replica_content
     ttnn._ttnn.tensor.verify_shards_match_topology(tensor, compare_replica_contents)
 
 
+def _is_default_tile(tile: ttnn.Tile) -> bool:
+    """True for the default 32x32 tile with no transpose (``Tile.__eq__`` compares the shapes only)."""
+    return tuple(tile.tile_shape) == (32, 32) and not tile.transpose_within_face and not tile.transpose_of_faces
+
+
 _as_tensor_cache_repair = True
 
 
@@ -1001,7 +1006,12 @@ def as_tensor(
         loaded_memory_config = tensor.memory_config()
         if loaded_memory_config != memory_config:
             logger.debug(f"Moving cache for {cache_file_name} from {loaded_memory_config} to {memory_config}")
-            tensor = ttnn.to_memory_config(tensor, memory_config)
+            if _is_default_tile(tensor.tile):
+                tensor = ttnn.to_memory_config(tensor, memory_config)
+            else:
+                # ttnn.to_memory_config's device copy writes the default tile: it drops a transposed tile's flags and
+                # rejects other tile shapes. So a tensor with another tile is placed again from host.
+                tensor = ttnn.from_device(tensor).to(device, memory_config)
 
     return tensor
 
