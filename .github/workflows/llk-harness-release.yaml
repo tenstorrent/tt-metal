@@ -85,10 +85,10 @@ jobs:
         id: wheel
         shell: bash
         env:
-          # A release: the push of VERSION to main, or a manual run on main that publishes.
+          # TESTPYPI-SCRATCH: a manual run that publishes is a release on any branch.
           RELEASE: >-
             ${{ github.event_name == 'push' ||
-                (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main') }}
+                (github.event_name == 'workflow_dispatch' && inputs.publish) }}
           BEFORE_VERSION: ${{ steps.before.outputs.version }}
         run: |
           set -euo pipefail
@@ -181,6 +181,7 @@ jobs:
       # Before anything is uploaded, and by status code: an answer that is neither "it is there" nor "it is not"
       # stops the release, with the answer printed.
       - name: Check the package and the version before publishing
+        if: ${{ false }}  # TESTPYPI-SCRATCH: no ghcr
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -210,6 +211,7 @@ jobs:
             *) echo "::error::Could not look up $PACKAGE:$TAG (HTTP $status): $(cat manifest.json)"; exit 1 ;;
           esac
       - name: Publish the wheel
+        if: ${{ false }}  # TESTPYPI-SCRATCH: no ghcr
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -230,6 +232,7 @@ jobs:
             requirements.txt:text/plain
           echo "Published \`$WHEEL\` as \`$PACKAGE:$TAG\`." >> "$GITHUB_STEP_SUMMARY"
       - name: Check that the package is not public
+        if: ${{ false }}  # TESTPYPI-SCRATCH: no ghcr
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -260,3 +263,4 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: pypi-dist
+          repository-url: https://test.pypi.org/legacy/  # TESTPYPI-SCRATCH
