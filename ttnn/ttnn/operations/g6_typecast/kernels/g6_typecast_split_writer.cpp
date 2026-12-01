@@ -13,6 +13,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "g6_typecast_zones.hpp"
+#include "g6_typecast_dram_endpoint.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(0);
@@ -28,6 +29,8 @@ void kernel_main() {
     const uint32_t first_face = get_arg_val<uint32_t>(1);
 
     const auto acc = TensorAccessor(output_args, output_addr, out_page_bytes);
+    g6_ep::WriteEndpointSplit ep;  // Perf 2: two DRAM endpoints per bank on NoC1 (g6_typecast_dram_endpoint.hpp)
+    ep.init();
     {
         G6_ZONE("WRITE_WAIT_DATA");
         cb_wait_front(cb_output_tiles, 1);
@@ -35,10 +38,10 @@ void kernel_main() {
     G6_ZONE("WRITE_UNIT");
     const uint32_t l1 = get_read_ptr(cb_output_tiles);
     if constexpr (hdr != 0) {
-        noc_async_write_one_packet(l1, acc.get_noc_addr(tile, 16 * first_face), 16 * NF);
-        noc_async_write_one_packet(l1 + exp_sec, acc.get_noc_addr(tile, hdr + face * first_face), face * NF);
+        noc_async_write_one_packet(l1, ep.apply(acc.get_noc_addr(tile, 16 * first_face)), 16 * NF);
+        noc_async_write_one_packet(l1 + exp_sec, ep.apply(acc.get_noc_addr(tile, hdr + face * first_face)), face * NF);
     } else {
-        noc_async_write_one_packet(l1, acc.get_noc_addr(tile, face * first_face), face * NF);
+        noc_async_write_one_packet(l1, ep.apply(acc.get_noc_addr(tile, face * first_face)), face * NF);
     }
     noc_async_write_barrier();
     cb_pop_front(cb_output_tiles, 1);

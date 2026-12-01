@@ -13,6 +13,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "g6_typecast_zones.hpp"
+#include "g6_typecast_dram_endpoint.hpp"
 #include "g6_typecast_rm_rows.hpp"
 #include "g6_typecast_tile_faces.hpp"
 
@@ -51,6 +52,10 @@ void kernel_main() {
 
     // out_page_bytes is the aligned page size (TILE: the tile; RM: the aligned row slot).
     const auto output_accessor = TensorAccessor(output_args, output_addr, out_page_bytes);
+    // Perf 2: each DRAM bank's NoC1 writes alternate between two of its NoC endpoints (raw address rewrite,
+    // justification in g6_typecast_dram_endpoint.hpp).
+    g6_ep::WriteEndpointSplit ep;
+    ep.init();
 
     if constexpr (rm_mode) {
         // start_tile / core_tiles carry start_row / core_rows here.
@@ -82,7 +87,7 @@ void kernel_main() {
                 noc_async_writes_flushed();  // block blk-1 left its slot (overlapped with the expansion above)
             }
             g6_rm::for_each_run(rows, nb, run_rot, [&](uint32_t j, uint32_t slot, uint32_t cnt) {
-                const uint64_t run_addr = output_accessor.get_noc_addr(blk + j);
+                const uint64_t run_addr = ep.apply(output_accessor.get_noc_addr(blk + j));
                 if constexpr (wr_granule == 0) {
                     noc_async_write(staging + slot * out_page_bytes, run_addr, cnt * out_page_bytes);
                 } else {
@@ -118,7 +123,7 @@ void kernel_main() {
                 const uint32_t page = block_start + t;
                 g6_faces::for_live_segments<out_page_bytes, tile_hdr_bytes, face_bytes, skip_r, skip_b, Wt, Ht>(
                     tp, [&](uint32_t off, uint32_t bytes) {
-                        noc_async_write_one_packet(l1 + off, output_accessor.get_noc_addr(page, off), bytes);
+                        noc_async_write_one_packet(l1 + off, ep.apply(output_accessor.get_noc_addr(page, off)), bytes);
                     });
                 g6_faces::advance<Wt, Ht>(tp);
                 l1 += out_page_bytes;

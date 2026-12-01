@@ -1,0 +1,38 @@
+== ep_toggle r1
+Q2218  op    ok=1 cores=110 med=8007.0 B=7966 N=7498 T0=7557 T1=4129 T2=6813
+F316   op    ok=1 cores=110 med=4939.0 B=4881 N=3351 T0=3610 T1=4400 T2=4429
+Q2203  op    ok=1 cores=64 med=1154.0 B=1153 N=707 T0=767 T1=296 T2=381
+F324   op    ok=1 cores=91 med=1457.0 B=1456 N=845 T0=948 T1=1063 T2=379
+Q2215  op    ok=1 cores=110 med=2264.0 B=2210 N=1387 T0=1498 T1=334 T2=1544
+F317   op    ok=1 cores=110 med=323747.0 B=323693 N=317211 T0=317256 T1=317876 T2=308766
+== ep_percore r1
+Q2218  op    ok=1 cores=110 med=7965.0 B=7926 N=7479 T0=7512 T1=4022 T2=6792
+F316   op    ok=1 cores=110 med=4830.0 B=4787 N=3277 T0=3545 T1=4328 T2=4342
+Q2203 op FAIL (log /tmp/g6bench.DyKl)
+2026-12-02 00:43:25.970 | ERROR    | __main__:main:466 - Tracy capture tool (tracy-capture) exited with code 3 before writing a trace. The profiling stream crashed the capture tool, so NO .tracy was produced. This is a capture-side failure -- the test itself may have passed. Re-run under a debugger/ASan build of tracy-capture to root-cause.
+========================================
+SAFE_PYTEST_RESULT: FAIL (pytest exit code: 70; wrapper exit: 1)
+========================================
+SAFE_PYTEST_TOTAL_RUNTIME: 0m09s (9s total, device-lock-acquired -> exit)
+F324   op    ok=1 cores=91 med=1440.0 B=1440 N=839 T0=939 T1=1050 T2=380
+Q2215 op FAIL (log /tmp/g6bench.CVqV)
+2026-12-02 00:44:23.991 | ERROR    | __main__:main:466 - Tracy capture tool (tracy-capture) exited with code 3 before writing a trace. The profiling stream crashed the capture tool, so NO .tracy was produced. This is a capture-side failure -- the test itself may have passed. Re-run under a debugger/ASan build of tracy-capture to root-cause.
+========================================
+SAFE_PYTEST_RESULT: FAIL (pytest exit code: 70; wrapper exit: 1)
+========================================
+SAFE_PYTEST_TOTAL_RUNTIME: 0m09s (9s total, device-lock-acquired -> exit)
+F317   op    ok=1 cores=110 med=335263.0 B=335200 N=328725 T0=328753 T1=329396 T2=320316
+== ep_toggle r2
+Q2218  op    ok=1 cores= med= B= N= T0= T1= T2=
+F316   op    ok=1 cores= med= B= N= T0= T1= T2=
+Q2203  op    ok=1 cores= med= B= N= T0= T1= T2=
+F324   op    ok=1 cores=91 med=1446.0 B=1446 N=850 T0=947 T1=1062 T2=380
+Q2215  op    ok=1 cores=110 med=2348.0 B=2302 N=1508 T0=1638 T1=334 T2=1665
+F317   op    ok=1 cores=110 med=322950.0 B=322892 N=316417 T0=316464 T1=317090 T2=307979
+== ep_percore r2
+Q2218  op    ok=1 cores=110 med=7924.0 B=7860 N=7444 T0=7480 T1=4130 T2=6760
+F316   op    ok=1 cores=110 med=4930.0 B=4891 N=3362 T0=3641 T1=4426 T2=4441
+Q2203  op    ok=1 cores=64 med=1150.0 B=1147 N=710 T0=764 T1=301 T2=386
+F324   op    ok=1 cores=91 med=1450.0 B=1442 N=844 T0=940 T1=1057 T2=376
+Q2215  op    ok=1 cores=110 med=2764.0 B=2728 N=1419 T0=1534 T1=334 T2=1569
+F317   op    ok=1 cores=110 med=334993.0 B=334933 N=328456 T0=328501 T1=329138 T2=320043

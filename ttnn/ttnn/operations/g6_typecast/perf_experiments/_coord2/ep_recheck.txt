@@ -1,0 +1,36 @@
+== base_kernels r1
+Q2218  op    ok=1 cores=110 med=7855.0 B=7810 N=7401 T0=7479 T1=4260 T2=6787
+F316   op    ok=1 cores=110 med=4818.0 B=4775 N=3299 T0=3563 T1=4353 T2=4382
+Q2186  op    ok=1 cores=110 med=8854.0 B=8820 N=8099 T0=8187 T1=6218 T2=7850
+F324   op    ok=1 cores=91 med=1413.0 B=1409 N=838 T0=941 T1=1053 T2=377
+Q2203  op    ok=1 cores=64 med=1123.0 B=1123 N=711 T0=770 T1=297 T2=383
+== cand_kernels r1
+Q2218  op    ok=1 cores=110 med=8058.0 B=8017 N=7547 T0=7627 T1=4510 T2=6930
+F316   op    ok=1 cores=110 med=4944.0 B=4896 N=3336 T0=3602 T1=4404 T2=4413
+Q2186  op    ok=1 cores=110 med=9056.0 B=9017 N=8411 T0=8486 T1=6121 T2=7905
+F324   op    ok=1 cores=91 med=1447.0 B=1447 N=847 T0=944 T1=1059 T2=379
+Q2203  op    ok=1 cores=64 med=1155.0 B=1152 N=708 T0=767 T1=298 T2=382
+== base_kernels r2
+Q2218  op    ok=1 cores=110 med=7834.0 B=7790 N=7385 T0=7460 T1=4187 T2=6873
+F316   op    ok=1 cores=110 med=4787.0 B=4737 N=3296 T0=3562 T1=4350 T2=4377
+Q2186  op    ok=1 cores=110 med=8704.0 B=8669 N=8038 T0=8078 T1=5876 T2=7737
+F324   op    ok=1 cores=91 med=1405.0 B=1401 N=838 T0=939 T1=1053 T2=379
+Q2203  op    ok=1 cores=64 med=1116.0 B=1116 N=706 T0=764 T1=304 T2=382
+== cand_kernels r2
+Q2218  op    ok=1 cores=110 med=7998.0 B=7958 N=7488 T0=7549 T1=4204 T2=6802
+F316   op    ok=1 cores=110 med=4924.0 B=4880 N=3330 T0=3584 T1=4374 T2=4392
+Q2186  op    ok=1 cores=110 med=9036.0 B=9002 N=8408 T0=8485 T1=6025 T2=7926
+F324   op    ok=1 cores=91 med=1457.0 B=1455 N=844 T0=951 T1=1060 T2=380
+Q2203  op    ok=1 cores=64 med=1150.0 B=1149 N=702 T0=764 T1=306 T2=384
+== base_kernels r3
+Q2218  op    ok=1 cores= med= B= N= T0= T1= T2=
+F316   op    ok=1 cores=110 med=4849.0 B=4794 N=3362 T0=3608 T1=4407 T2=4431
+Q2186  op    ok=1 cores=110 med=8819.0 B=8777 N=8061 T0=8136 T1=5728 T2=7761
+F324   op    ok=1 cores=91 med=1419.0 B=1410 N=846 T0=943 T1=1054 T2=380
+Q2203  op    ok=1 cores=64 med=1114.0 B=1107 N=710 T0=767 T1=301 T2=381
+== cand_kernels r3
+Q2218  op    ok=1 cores=110 med=8059.0 B=8005 N=7533 T0=7605 T1=4218 T2=6856
+F316   op    ok=1 cores=110 med=4873.0 B=4829 N=3274 T0=3546 T1=4327 T2=4364
+Q2186  op    ok=1 cores=110 med=8859.0 B=8821 N=8193 T0=8270 T1=6087 T2=7873
+F324   op    ok=1 cores=91 med=1451.0 B=1442 N=844 T0=946 T1=1064 T2=376
+Q2203  op    ok=1 cores=64 med=1153.0 B=1153 N=704 T0=764 T1=299 T2=387
