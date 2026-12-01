@@ -181,7 +181,9 @@ class Pack:
     ) -> list:
         """Pack Dest into L1, the T2 half that mirrors the unpacker.
 
-        ReLU, then rounding, then the edge mask, then the format conversion.
+        The early format conversion, then ReLU, then the edge mask, then the
+        late conversion to L1. ReLU runs *after* the early narrowing, so a
+        datum just above the threshold that narrows onto it is flushed.
 
         `dest_format` cannot be inferred from `l1_format`: Dest follows the
         *unpacker's* output, never the pack format. Use ``Unpack.dest_format_for``
