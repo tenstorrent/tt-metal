@@ -75,6 +75,15 @@ class RecordingModel:
     def capture_decode_traces(self, decode_trace):  # Qwen38FlashNextModel.capture_decode_traces: no split to release
         return decode_trace.warm_up()
 
+    def pin_kv_pads(self):  # Qwen38FlashNextModel: start-up done, no capture after it (TEN-162)
+        self.kv_pads_pinned = getattr(self, "kv_pads_pinned", 0) + 1
+        return True
+
+    def log_serving_dram(self):  # Qwen38FlashNextModel: after every start-up trace (TEN-162)
+        self.dram_logs = getattr(self, "dram_logs", 0) + 1
+        if hasattr(self, "events"):
+            self.events.append("serving_dram")
+
     def warm_up_prefill(self):
         assert not self.slots.live.any()
         self.warm_ups += 1
@@ -284,6 +293,7 @@ def test_traced_warmup_captures_the_decode_trace(traced):
     assert (
         trace.model is traced.model and trace.warm_ups == 2
     )  # one trace object; SlotDecodeTrace.warm_up skips a captured width
+    assert traced.model.dram_logs == 2, "after every traced decode warm-up's captures"
     assert not traced.model.decodes
 
 
@@ -1488,7 +1498,7 @@ def test_speculative_start_up_captures_the_split_traces_after_compiling_the_veri
         "verify_compile",
         "split_capture with 1 verify set(s) to reserve for",
     ]
-    assert events[-1] == "decode_verify_capture of 1 verify set(s)"
+    assert events[-2:] == ["decode_verify_capture of 1 verify set(s)", "serving_dram"]  # with every trace live
     assert events.count("verify_new k=3") == 1  # the decode warm-up reuses the compiled verify trace
     assert "split_release" not in events
     assert not model.slots.live.any()
@@ -1510,6 +1520,7 @@ def test_speculative_traces_that_do_not_fit_next_to_the_split_traces_release_the
         "verify_new k=3",
         "verify_compile",
         "decode_verify_capture of 1 verify set(s)",
+        "serving_dram",
     ]
 
 

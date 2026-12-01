@@ -160,6 +160,7 @@ class Qwen38FlashNextGenerator:
                 # use instead: the verify programs compile after this point).
                 report["split_traces"] = self.model.capture_split_traces()
                 report["decode"] = self.model.capture_decode_traces(self._decode_trace)
+            report["dram"] = self.model.log_serving_dram()  # every start-up trace is live: what serving starts with
             # Decode is timed / served from here on: the n-gram table in the page cache first (bounded wait).
             report["ngram_preload"] = self.model.wait_for_ngram_preload()
         except BaseException:

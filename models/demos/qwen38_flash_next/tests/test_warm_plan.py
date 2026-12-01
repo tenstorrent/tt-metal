@@ -71,6 +71,8 @@ def _model(prefill_chunk, max_seq_len, budget=2048):
     m._split_step_keys = lambda steps: Qwen38FlashNextModel._split_step_keys(m, steps)
     m.serving_split_keys = lambda: Qwen38FlashNextModel.serving_split_keys(m)
     m.serving_split_min_tokens = 2048  # run_config.RunConfig.split_min_tokens
+    m.split_input_frees = []  # _free_split_inputs calls (warm_up_prefill frees the split variants' inputs)
+    m._free_split_inputs = lambda: m.split_input_frees.append(len(m.split_input_frees))
     return m
 
 
@@ -264,6 +266,7 @@ def test_failed_warm_pass_runs_again_on_retry(expect_error):
         Qwen38FlashNextModel.warm_up_prefill(m)
     failed_qsa = runs["qsa"][0]
     assert failed_qsa not in m._warm_shapes
+    assert len(m.split_input_frees) == 1, "the split inputs are freed after a failed warm-up too"
     with expect_error(RuntimeError, "split pass failed"):
         Qwen38FlashNextModel.warm_up_prefill(m)
     assert runs["qsa"].count(failed_qsa) == 2, "the failed QSA pass must run again"
@@ -273,6 +276,7 @@ def test_failed_warm_pass_runs_again_on_retry(expect_error):
     assert runs["split"].count(failed_split) == 2, "the failed split step must run again"
     assert m.serving_prefill_keys() <= m._warm_shapes
     assert out["qsa_passes"] == 0 and out["split_passes"] >= 1
+    assert len(m.split_input_frees) == 3, "once per warm-up, failed or not"
 
 
 # ------------------------------------------------------------------------------------- decode trace capture
@@ -717,3 +721,40 @@ def test_a_split_key_capture_rewinds_the_mtp_heads_indexer_too(monkeypatch):
     tracer = SimpleNamespace(capture=lambda steps, limit=None: True, has=lambda key: True)
     assert Qwen38FlashNextModel._capture_split_key(m, tracer, ("key",), 20000, 2, None)
     assert seen == [(0, 0, 0), (18432, 18432, 18432)]
+
+
+def test_startup_split_capture_stops_before_dram_headroom(monkeypatch):
+    """TEN-162: a split key's capture leaves DRAM that a later release does not give back (8 keys took 2.1 GiB per chip
+    at the 1M context), so capture_split_traces captures only while the largest free DRAM block, less the most one
+    capture took so far, stays at or above the serving headroom plus the decode / verify traces' DRAM. Without a
+    headroom (0) DRAM is not checked."""
+    from models.demos.qwen38_flash_next.tt import model as model_module
+    from models.demos.qwen38_flash_next.tt.split_trace import DECODE_TRACE_DRAM_BYTES
+
+    mib = 1 << 20
+    per_key = 300 * mib
+    tracer = _StartupTracer(total=1 << 40, size=1 << 20)
+    monkeypatch.delenv("QWEN38_DECODE_TRACE_RESERVE_MB", raising=False)
+    m = _startup_model(monkeypatch, 204800, tracer)
+    start = 5000 * mib
+    monkeypatch.setattr(model_module, "dram_per_chip", lambda mesh: (0, 1 << 40, start - per_key * len(m.captured)))
+    m.serving_dram_headroom = 4096 * mib
+    order = m.startup_split_keys()
+    out = Qwen38FlashNextModel.capture_split_traces(m)
+    # floor 4096 + 512 = 4608: 5000 -> capture (4700 left), 4700 - 300 < 4608 -> stop
+    assert len(m.captured) == 1 and out["traced"] == [order[0][0]]
+    assert {out["eager"][k] for k, _ in order[1:]} == {"dram_headroom"}
+    assert start - per_key >= 4096 * mib + DECODE_TRACE_DRAM_BYTES
+
+    tracer2 = _StartupTracer(total=1 << 40, size=1 << 20)
+    m2 = _startup_model(monkeypatch, 204800, tracer2)
+    monkeypatch.setattr(model_module, "dram_per_chip", lambda mesh: (0, 1 << 40, 4000 * mib))
+    m2.serving_dram_headroom = 4096 * mib
+    out2 = Qwen38FlashNextModel.capture_split_traces(m2)
+    assert not m2.captured and not out2["traced"], "below the floor from the start: no key captured"
+
+    tracer3 = _StartupTracer(total=1 << 40, size=1 << 20)
+    m3 = _startup_model(monkeypatch, 204800, tracer3)
+    m3.serving_dram_headroom = 0
+    out3 = Qwen38FlashNextModel.capture_split_traces(m3)
+    assert len(out3["traced"]) == min(len(m3.startup_split_keys()), tracer3.max_traces), "no headroom: no DRAM check"

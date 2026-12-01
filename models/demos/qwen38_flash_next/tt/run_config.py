@@ -41,6 +41,8 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_SPLIT_KEEP_SNAPSHOTS_S | other chips' snapshots a hit doesn't split | 60      |
 | QWEN38_SPLIT_KEEP_MAX_EXTRA_S | most seconds a keep may add to a request   | 10      |
 | QWEN38_SPLIT_KEEP_REUSE       | expected reuses of a fresh kept snapshot   | 1.0     |
+| QWEN38_SERVING_DRAM_HEADROOM_MB | DRAM per chip split capture leaves free | 4096    |
+| QWEN38_DRAM_CENSUS            | log what each served prefill leaves in DRAM | 0       |
 | QWEN38_SPARSE_FABRIC2D        | fabric-2D dispatch / combine (sparse MoE)  | 1       |
 | QWEN38_FABRIC_PAYLOAD_BYTES   | fabric packet payload (bytes, experiments) | -       |
 | QWEN38_DECODE_MATMUL_CONFIGS  | tuned decode matmul configs (slot layout)  | 1       |
@@ -179,6 +181,10 @@ SPLIT_MIN_TOKENS_ENV = "QWEN38_SPLIT_MIN_TOKENS"
 SPLIT_KEEP_SNAPSHOTS_S_ENV = "QWEN38_SPLIT_KEEP_SNAPSHOTS_S"
 SPLIT_KEEP_MAX_EXTRA_S_ENV = "QWEN38_SPLIT_KEEP_MAX_EXTRA_S"
 SPLIT_KEEP_REUSE_ENV = "QWEN38_SPLIT_KEEP_REUSE"
+# The largest free DRAM block per chip the start-up split capture leaves for serving (RunConfig.serving_dram_headroom_mb).
+SERVING_DRAM_HEADROOM_MB_ENV = "QWEN38_SERVING_DRAM_HEADROOM_MB"
+# Diagnostic: after every served prefill, the device tensors the model holds, by attribute (RunConfig.dram_census).
+DRAM_CENSUS_ENV = "QWEN38_DRAM_CENSUS"
 TRACE_REGION_SIZE_ENV = "QWEN38_TRACE_REGION_SIZE"
 HF_OVERRIDES_ENV = "QWEN38_HF_OVERRIDES"
 # The position count the YaRN correction range is computed from, as a multiple of the override's
@@ -352,6 +358,8 @@ SWITCH_ENVS = (
     SPLIT_KEEP_SNAPSHOTS_S_ENV,
     SPLIT_KEEP_MAX_EXTRA_S_ENV,
     SPLIT_KEEP_REUSE_ENV,
+    SERVING_DRAM_HEADROOM_MB_ENV,
+    DRAM_CENSUS_ENV,
     TRACE_REGION_SIZE_ENV,
     HF_OVERRIDES_ENV,
     MROPE_POSITIONS_FACTOR_ENV,
@@ -702,6 +710,18 @@ class RunConfig:
     # reused once; the keep statistics (resumes from kept snapshots per keep, perf/prefix_cache_load/parse_log.py)
     # measure it on a load, to calibrate. 0: snapshots weigh nothing (a keep only when the resume is faster anyway).
     split_keep_reuse: float = 1.0
+    # The largest free DRAM block per chip (MiB) the start-up row-split capture leaves for serving: it stops before a
+    # key that would leave less, plus what the decode / verify traces take after it
+    # (Qwen38FlashNextModel.capture_split_traces); a captured key keeps its DRAM even once released. A served prefill
+    # allocates its buffers eagerly: a 32-user slot pass needs one ~0.9 GB block per chip for the sparse MoE's expert
+    # output alone (TEN-162, 2026-12-01, 1M context: with 8 start-up split traces 2.0 GiB was free, and the first
+    # concurrency-32 1K prefill took 1.8 GiB before that block and ran out of DRAM). At 1M this captures no key (3.7
+    # GiB free for serving); a 64K context captures them all. 0: no check.
+    serving_dram_headroom_mb: int = 4096
+    # Diagnostic (off): after every served prefill, log the device tensors the model's objects hold, grouped by
+    # attribute, and the change since the previous prefill (device_memory.device_tensor_census; walks the model's
+    # objects, ~45 ms on the full model): to name what a prefill leaves allocated.
+    dram_census: bool = False
     # The sparse prefill MoE's dispatch / combine through the fabric-2D ops (see SPARSE_FABRIC2D_ENV).
     # On: on the Galaxy with the full 48-layer model (ISL 8192, batch 32, traced) and through vLLM serving (concurrency
     # 32, ISL 8192), no hang since the combine reader's ring-deadlock fix (TEN-63). Every entry point must open the mesh
@@ -865,6 +885,10 @@ class RunConfig:
                 _environ(environ).get(SPLIT_KEEP_MAX_EXTRA_S_ENV) or cls.split_keep_max_extra_s
             ),
             split_keep_reuse=float(_environ(environ).get(SPLIT_KEEP_REUSE_ENV) or cls.split_keep_reuse),
+            dram_census=env_flag(DRAM_CENSUS_ENV, environ=environ),
+            serving_dram_headroom_mb=int(
+                _environ(environ).get(SERVING_DRAM_HEADROOM_MB_ENV) or cls.serving_dram_headroom_mb
+            ),
             sparse_fabric2d=env_flag(SPARSE_FABRIC2D_ENV, default=True, environ=environ),
             decode_matmul_configs=env_flag(DECODE_MATMUL_CONFIGS_ENV, default=True, environ=environ),
             fused_candidates=env_flag(FUSED_CANDIDATES_ENV, default=True, environ=environ),

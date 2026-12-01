@@ -323,3 +323,187 @@ def test_decode_trace_reserve(monkeypatch):
     monkeypatch.setenv("QWEN38_DECODE_TRACE_RESERVE_MB", "600")
     assert split_trace.decode_trace_reserve(10) == 600 << 20
     assert split_trace.decode_trace_reserve(10, verify_sets=1) == 600 << 20
+
+
+def test_log_serving_dram_reports_the_start_up_state(monkeypatch, env):
+    """log_serving_dram (end of serving start-up): one line with the DRAM serving starts with and the live split
+    traces -> the (allocated, total, largest free) report, or None when the device does not report DRAM."""
+    from loguru import logger
+
+    from models.demos.qwen38_flash_next.tt import model as model_module
+    from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
+
+    model, _ = env
+    tracer = SplitStepTrace(model, max_traces=8)
+    model.run(2 * ROWS * CHUNK, tracer)
+    mib = 1 << 20
+    monkeypatch.setattr(model_module, "dram_per_chip", lambda mesh: (25768 * mib, 29523 * mib, 3754 * mib))
+    monkeypatch.setattr(model_module, "dram_line", lambda mesh: "DRAM 25768 of 29523 MiB")
+    m = types.SimpleNamespace(mesh=object(), split_trace=tracer, serving_dram_headroom=4096 * mib)
+    lines = []
+    sink = logger.add(lambda msg: lines.append(str(msg)), level="INFO")
+    try:
+        assert Qwen38FlashNextModel.log_serving_dram(m) == (25768 * mib, 29523 * mib, 3754 * mib)
+    finally:
+        logger.remove(sink)
+    assert any(
+        "serving DRAM after start-up: DRAM 25768 of 29523 MiB" in s and "2 row-split trace(s) live" in s for s in lines
+    )
+    monkeypatch.setattr(model_module, "dram_per_chip", lambda mesh: None)
+    assert Qwen38FlashNextModel.log_serving_dram(m) is None
+
+
+def test_free_split_inputs_keeps_only_what_live_traces_read(env):
+    """_free_split_inputs (after the warm-up's split variants and after every served split prompt, TEN-162): with a
+    tracer, the inputs its live traces read stay; without one, every input is freed."""
+    from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
+
+    model, _ = env
+    n = 3 * ROWS * CHUNK - 70
+    for step in model.steps(n):  # eager only (no tracer): the inputs stay allocated per step shape
+        model._prefill_split_step(step)
+        step.close()
+    buffers = model._row_split.inputs.buffers
+    assert buffers
+    m = types.SimpleNamespace(_row_split=model._row_split, split_trace=None)
+    Qwen38FlashNextModel._free_split_inputs(m)
+    assert not buffers
+
+    tracer = SplitStepTrace(model, max_traces=1)
+    model.run(n, tracer)  # 3 keys captured in turn, only the last trace stays live
+    m.split_trace = tracer
+    model.run(n, tracer)  # replays the live key, the other two run eagerly and re-allocate their inputs
+    Qwen38FlashNextModel._free_split_inputs(m)
+    read = step_inputs.recorded_keys(next(iter(tracer.traces.values()))[1])
+    assert set(buffers) == read
+    Qwen38FlashNextModel._free_split_inputs(types.SimpleNamespace(_row_split=None, split_trace=None))  # no-op
+
+
+def test_dram_census_names_the_attributes_holding_device_tensors(monkeypatch):
+    """device_tensor_census (QWEN38_DRAM_CENSUS): every allocated device tensor reachable through the package's
+    objects, dicts and lists, once, by path; census_groups folds indices; census_diff_line names the changes."""
+    from models.demos.qwen38_flash_next.tt import device_memory
+
+    class Tensor:
+        def __init__(self, pages, device=True, allocated=True):
+            self.pages, self.device, self.allocated = pages, device, allocated
+
+        def storage_type(self):
+            return "device" if self.device else "host"
+
+        def is_allocated(self):
+            return self.allocated
+
+        def buffer_num_pages(self):
+            return self.pages
+
+        def buffer_aligned_page_size(self):
+            return 1 << 20
+
+    monkeypatch.setattr(
+        device_memory,
+        "ttnn",
+        types.SimpleNamespace(Tensor=Tensor, StorageType=types.SimpleNamespace(DEVICE="device")),
+    )
+
+    class Holder:  # an object of the package walked (this test module)
+        pass
+
+    shared = Tensor(5)
+    layers = []
+    for i in range(2):
+        layer = Holder()
+        layer.cache = Tensor(3)
+        layer.host = Tensor(7, device=False)
+        layer.freed = Tensor(9, allocated=False)
+        layers.append(layer)
+    model = Holder()
+    model.layers = layers
+    model.store = {"a": shared, "b": shared}  # one tensor, two paths: counted once
+    model.other = object()
+    census = device_memory.device_tensor_census(model, package=Holder.__module__)
+    assert sorted(census.values()) == [3 << 20, 3 << 20, 5 << 20]
+    groups = device_memory.census_groups(census)
+    assert groups["model.layers[*].cache"] == 6 << 20
+    layers[0].grown = Tensor(4)
+    after = device_memory.census_groups(device_memory.device_tensor_census(model, package=Holder.__module__))
+    line = device_memory.census_diff_line(groups, after)
+    assert "model.layers[*].grown +4.0 MiB" in line and "(+4.0)" in line
+
+
+def test_kv_cache_frees_the_zero_heads_a_served_prefill_made(monkeypatch):
+    """SparseKVCache._pad keeps one zero-heads tensor per query shape (a traced step may not upload them). Pinned at
+    the end of serving start-up, the shapes made after (a served prefill's: 880 MiB per chip after one 64K row split,
+    TEN-162) are freed by free_unpinned_pads; before pin_pads nothing is freed (a trace captured on first use may read
+    any)."""
+    from models.demos.qwen38_flash_next.tt import sparse_kv_cache
+
+    freed = []
+    monkeypatch.setattr(
+        sparse_kv_cache,
+        "ttnn",
+        types.SimpleNamespace(
+            zeros=lambda shape, **kw: ("zeros", shape),
+            deallocate=freed.append,
+            bfloat16="bf16",
+            TILE_LAYOUT="tile",
+            DRAM_MEMORY_CONFIG="dram",
+        ),
+    )
+    cache = object.__new__(sparse_kv_cache.SparseKVCache)
+    cache.mesh = None
+    decode, verify, prompt = (1, 7, 1, 256), (1, 7, 4, 256), (1, 7, 8192, 256)
+    cache._pad(decode)
+    cache._pad(verify)
+    assert cache.free_unpinned_pads() == 0 and not freed, "not pinned: every shape stays"
+    cache.pin_pads()
+    cache._pad(prompt)
+    assert cache._pad(decode) == ("zeros", decode)
+    assert cache.free_unpinned_pads() == 1 and freed == [("zeros", prompt)]
+    assert set(cache._pads) == {decode, verify}
+    cache._pad(prompt)  # the next prefill of that shape makes it again, and it is freed again
+    assert cache.free_unpinned_pads() == 1 and set(cache._pads) == {decode, verify}
+
+
+def test_pin_kv_pads_only_when_no_capture_can_follow():
+    """Qwen38FlashNextModel.pin_kv_pads pins every attention layer's (and the MTP head's) KV caches when no trace can
+    be captured after start-up: split traces frozen or off, no slot prefill traces."""
+    from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
+
+    class Cache:
+        def __init__(self):
+            self.pinned = 0
+
+        def pin_pads(self):
+            self.pinned += 1
+
+        def free_unpinned_pads(self):
+            return 2
+
+    def layer(linear):
+        return types.SimpleNamespace(is_linear=linear, attention=types.SimpleNamespace(kv_caches=[Cache(), Cache()]))
+
+    layers = [layer(True), layer(False)]
+    head = layer(False)
+    m = types.SimpleNamespace(
+        layers=layers,
+        mtp=types.SimpleNamespace(layer=head),
+        slot_prefill_cache_enabled=False,
+        trace_split=True,
+        split_trace=types.SimpleNamespace(frozen=True),
+        captures_split_at_startup=lambda: True,
+    )
+    m._kv_caches = lambda: Qwen38FlashNextModel._kv_caches(m)
+    caches = m._kv_caches()
+    assert len(caches) == 4, "the attention layer's and the MTP head's, not the GDN layer's"
+    assert Qwen38FlashNextModel.pin_kv_pads(m) and all(c.pinned == 1 for c in caches)
+    assert Qwen38FlashNextModel.free_served_kv_pads(m) == 8
+    m.split_trace = types.SimpleNamespace(frozen=False)  # captures on first use (the bench): nothing pinned
+    assert not Qwen38FlashNextModel.pin_kv_pads(m)
+    m.split_trace = None  # not built yet, but the server would capture split traces at first use
+    assert not Qwen38FlashNextModel.pin_kv_pads(m)
+    m.trace_split = False  # split tracing off: nothing can be captured
+    assert Qwen38FlashNextModel.pin_kv_pads(m)
+    m.slot_prefill_cache_enabled = True
+    assert not Qwen38FlashNextModel.pin_kv_pads(m)
+    assert all(c.pinned == 2 for c in caches)

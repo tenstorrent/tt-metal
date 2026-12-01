@@ -63,6 +63,8 @@ def test_defaults_without_any_variable():
         "split_keep_snapshots_s": 60.0,
         "split_keep_max_extra_s": 10.0,
         "split_keep_reuse": 1.0,
+        "serving_dram_headroom_mb": 4096,
+        "dram_census": False,
         "sparse_fabric2d": True,
         "decode_matmul_configs": True,
         "fused_candidates": True,
