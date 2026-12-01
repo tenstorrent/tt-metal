@@ -243,9 +243,8 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingSingleCoreFactory::
                  .accessor_name = "out",
                  .endpoint_type = DFBEndpointType::PRODUCER,
              }},
-        .compile_time_args =
-            {{"per_core_block_cnt", static_cast<uint32_t>(num_tiles / num_tiles_per_block)},
-             {"per_core_block_tile_cnt", static_cast<uint32_t>(num_tiles_per_block)}},
+        .compile_time_args = {{"per_core_block_tile_cnt", static_cast<uint32_t>(num_tiles_per_block)}},
+        .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
         .hw_config = compute_hw,
     });
 
@@ -253,7 +252,7 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingSingleCoreFactory::
         WorkUnitSpec{.name = "main", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = core_ranges});
 
     // ---------------------------------------------------------------------
-    // Runtime args. The compute kernel carries only CTAs, so it needs no entry.
+    // Runtime args.
     // ---------------------------------------------------------------------
     ProgramRunArgs run_args;
     run_args.kernel_run_args.push_back(KernelRunArgs{
@@ -280,6 +279,11 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingSingleCoreFactory::
         .kernel = WRITER,
         .runtime_arg_values = MakeRuntimeArgsForSingleNode(
             core.start_coord, {{"num_pages", static_cast<uint32_t>(num_tiles)}, {"start_id", 0u}}),
+    });
+    run_args.kernel_run_args.push_back(KernelRunArgs{
+        .kernel = COMPUTE,
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+            core.start_coord, {{"per_core_block_cnt", static_cast<uint32_t>(num_tiles / num_tiles_per_block)}}),
     });
 
     run_args.tensor_args.emplace(INPUT, TensorArgument{a.mesh_tensor()});
