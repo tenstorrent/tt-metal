@@ -42,7 +42,7 @@ ttnn::Tensor gdn_decode_step(
         /*default_fp32_acc=*/true,
         /*default_l1_acc=*/false);
     const float scale_value = scale.value_or(1.0f / std::sqrt(static_cast<float>(key_dim)));
-    return ttnn::experimental::prim::gdn_decode_step(
+    return ttnn::experimental::kda::prim::gdn_decode_step(
         qkv,
         beta,
         g,

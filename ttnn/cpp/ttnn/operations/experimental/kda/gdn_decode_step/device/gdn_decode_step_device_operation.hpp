@@ -9,7 +9,7 @@
 #include "gdn_decode_step_program_factory.hpp"
 #include "ttnn/operation.hpp"
 
-namespace ttnn::experimental::prim {
+namespace ttnn::experimental::kda::prim {
 
 struct GdnDecodeStepOperation {
     using operation_attributes_t = GdnDecodeStepParams;
@@ -47,4 +47,4 @@ Tensor gdn_decode_step(
     bool fp32_state = false,
     const std::optional<Tensor>& row_pos = std::nullopt);
 
-}  // namespace ttnn::experimental::prim
+}  // namespace ttnn::experimental::kda::prim

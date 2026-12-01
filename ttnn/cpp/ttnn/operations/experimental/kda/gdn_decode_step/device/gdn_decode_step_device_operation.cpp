@@ -6,14 +6,16 @@
 #include <optional>
 #include <cmath>
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/experimental/kda/factory/kda_factory_utils.hpp"
 
 using namespace tt::tt_metal;
 
-namespace ttnn::experimental::prim {
+namespace ttnn::experimental::kda::prim {
+
+namespace kda_factory_detail = ::ttnn::experimental::prim::kda_factory_detail;
 
 namespace {
 constexpr std::string_view kOp = "gdn_decode_step";
@@ -236,4 +238,4 @@ Tensor gdn_decode_step(
             .row_pos = row_pos});
 }
 
-}  // namespace ttnn::experimental::prim
+}  // namespace ttnn::experimental::kda::prim

@@ -5,12 +5,12 @@
 #include <cstdint>
 #include <optional>
 
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
-namespace ttnn::experimental::prim {
+namespace ttnn::experimental::kda::prim {
 
 struct GdnDecodeStepParams {
     uint32_t num_value_heads;
@@ -52,4 +52,4 @@ struct GdnDecodeStepInputs {
     std::optional<Tensor> row_pos;  // fused-conv: [B] int32 RM decode positions, -1 = idle row
 };
 
-}  // namespace ttnn::experimental::prim
+}  // namespace ttnn::experimental::kda::prim
