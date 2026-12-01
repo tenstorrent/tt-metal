@@ -20,6 +20,9 @@ replay, and its output against a SAVED run's in every bit.
 
 HY4_PF_CELL_OP=unit runs the UNIT program instead (``TtSlicedRoutedExperts.routed_unit``, the trim ``unit``: one core
 a slice, kernels/unit_*.cpp) on the same inputs against the SAME saved runs: its rows of the pairs are the op's.
+The unit program's circular buffers (the sum of the program descriptor's buffer sizes, read where the program is
+handed to the device) must not exceed HY4_PF_CELL_L1_CAP bytes a core (default 834,368: in the serving process a
+core's buffers start at 112,576 and the decode model's lowest L1 tensor is at 946,944); also checked on the mock.
 
 The saved runs (``<HY4_PF_CELL_GOLDEN>/routed_cell_S<S>_<case>.pt``: the output rows of the pairs as bf16 and their
 SHA-256) are written only with HY4_PF_CELL_SAVE=1 (by a run of the kernels to compare with); without it a missing
@@ -53,6 +56,7 @@ GOLDEN = os.environ.get("HY4_PF_CELL_GOLDEN", "")
 SAVE = os.environ.get("HY4_PF_CELL_SAVE", "0") == "1"
 CACHE = os.environ.get("HY4_PF_CELL_CACHE", "")
 UNIT = os.environ.get("HY4_PF_CELL_OP", "op") == "unit"
+L1_CAP = int(os.environ.get("HY4_PF_CELL_L1_CAP", "834368"))
 E, LOCAL, K, H, CH = 256, 64, 8, L.HIDDEN, L.TILE * L.BANKS  # experts, a chip's, picks a token, hidden, slice channels
 WEIGHT_SEED = 5
 
@@ -178,6 +182,15 @@ def _one_size(device, shared, views, local_ids, S):
         unit.num_routed_experts, unit.cap, unit.local_ids = E, a["cap"], local_ids
         grid = device.compute_with_storage_grid_size()
         unit.grid = (grid.x, grid.y)
+        run = unit._run
+
+        def checked(io, program):
+            total = sum(int(cb.total_size) for cb in program.cbs)
+            logger.info(f"HY4_PF_CELL {label} unit program: circular buffers {total} B a core (cap {L1_CAP})")
+            assert total <= L1_CAP, f"the unit program's circular buffers take {total} B a core: more than {L1_CAP}"
+            return run(io, program)
+
+        unit._run = checked
 
     def op():
         if unit is not None:
