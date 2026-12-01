@@ -68,6 +68,7 @@ CAP = float(os.environ.get("HY4_FAST_CAP", "60"))
 KA_OVER = float(os.environ.get("HY4_FAST_KA_OVER", "300"))
 ENTER = float(os.environ.get("HY4_FAST_ENTER", "600"))
 MAXAGE = float(os.environ.get("HY4_FAST_MAXAGE", "600"))
+SWITCH = float(os.environ.get("HY4_FAST_SWITCH", "5"))
 HOLD = float(os.environ.get("HY4_FAST_HOLD", "45"))
 BUDGET = float(os.environ.get("HY4_FAST_BUDGET", "300"))
 CPUS = os.environ.get("HY4_FAST_CPUS", "48-55")
@@ -648,10 +649,34 @@ class Fastd:
                 if self.queue[0][2]["gone"]:
                     heapq.heappop(self.queue)
                     continue
+                pick = 0
                 if self.key_of(self.queue[0][2]) != w["key"]:
-                    self.close_window("the next request needs another window (its tree, its Python or its form)")
-                    break
-                _, _, req = heapq.heappop(self.queue)
+                    # The request in front needs ANOTHER window (its tree, its Python, its form). A window is not
+                    # closed under a stream of its own requests: one of this window's key is served first unless the
+                    # one in front has a higher priority, and with none queued the window waits SWITCH s for the
+                    # stream's next (a kernel-agent burst sends one command at a time) before it gives way; a
+                    # request that has waited ENTER s gets its window at this boundary whatever comes.
+                    head = self.queue[0][2]
+                    own = [
+                        i
+                        for i, item in enumerate(self.queue)
+                        if not item[2]["gone"] and self.key_of(item[2]) == w["key"]
+                    ]
+                    own = [i for i in own if self.queue[i][2]["prio"] <= head["prio"]]
+                    waited = time.monotonic() - head["t_in"]
+                    if own and waited < ENTER:
+                        pick = min(own, key=lambda i: self.queue[i][:2])
+                    elif waited >= ENTER or now - w["last"] > SWITCH:
+                        self.close_window("the next request needs another window (its tree, its Python or its form)")
+                        break
+                    else:
+                        break
+                if pick:
+                    item = self.queue.pop(pick)
+                    heapq.heapify(self.queue)
+                    req = item[2]
+                else:
+                    _, _, req = heapq.heappop(self.queue)
                 msg = dict(req["msg"], op="run", id=req["id"])
                 budget = max(BUDGET, float(req["msg"].get("budget_s", 0) or 0))
                 self.inflight = dict(req=req, sent=time.monotonic(), budget=budget)

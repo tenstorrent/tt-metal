@@ -56,6 +56,7 @@ class Daemon:
             HY4_FAST_CAP="2",
             HY4_FAST_HOLD="3",
             HY4_FAST_BUDGET="2",
+            HY4_FAST_SWITCH="1",
             HY4_FAST_SNAP=os.path.join(self.dir, "snap"),  # (prune.py's stores: none here)
             HY4_FAST_JIT=os.path.join(self.dir, "jit"),
             HY4_FAST_CPUS=",".join(str(c) for c in sorted(os.sched_getaffinity(0))),
@@ -231,6 +232,34 @@ def test_a_window_of_its_own():
         f = ask()
         assert [r["status"] for r in (a, b, c, e, f)] == ["ok"] * 5, (a, b, c, e, f)
         assert [r["window"] for r in (a, b, c, e, f)] == [1, 1, 2, 3, 4], [r["window"] for r in (a, b, c, e, f)]
+    finally:
+        assert d.stop() == 0
+
+
+def test_a_stream_keeps_its_window():
+    """Requests of the open window's kind keep coming one at a time (a kernel-agent burst) while a request that
+    needs ANOTHER window waits: the stream is served in ONE window; the other gets its window when the stream stops."""
+    d = Daemon(HY4_FAST_IDLE="30", HY4_FAST_SWITCH="2")
+    try:
+        assert d.run(prio=1)["window"] == 1
+        results = {}
+        other = threading.Thread(
+            target=lambda: results.__setitem__(
+                "o",
+                d.ask(
+                    op="run", cell="fake", root="/", mode="check", prio=2, opts={}, window={"tree": "/tmp", "py": "1"}
+                ),
+            )
+        )
+        other.start()
+        time.sleep(0.2)
+        windows = []
+        for _ in range(10):  # (one command at a time, half a second between two)
+            windows.append(d.run(prio=1)["window"])
+            time.sleep(0.5)
+        assert windows == [1] * 10 and "o" not in results, (windows, results)
+        other.join()
+        assert results["o"]["status"] == "ok" and results["o"]["window"] == 2, results
     finally:
         assert d.stop() == 0
 
