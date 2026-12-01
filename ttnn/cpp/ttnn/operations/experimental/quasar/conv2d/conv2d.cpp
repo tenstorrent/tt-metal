@@ -684,7 +684,7 @@ Result conv2d_L1(
         input_tensor.memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED) {
         Tensor interleaved_input =
             ttnn::operations::experimental::quasar::to_memory_config(input_tensor, ttnn::DRAM_MEMORY_CONFIG);
-        if (conv_config.deallocate_activation) {
+        if (conv_config.deallocate_activation && !input_tensor.memory_config().is_dram()) {
             input_tensor.deallocate(/*force*/ true);
         }
         input_tensor = interleaved_input;
