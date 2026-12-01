@@ -1,0 +1,19 @@
+# Extract of the [bh_quietbox_2] job log (job 142665439704, run 46652176674); 6,302,262 bytes in all.
+# Read: bytes 0-1,599,999 (13:14:38-13:28:19 UTC) and 5,800,000-6,302,261 (14:32:25-15:10:39 UTC). Not read: the 4.2 MB between.
+## first part: pytest header and collection
+1730:2026-12-01T13:14:38.6717865Z platform linux -- Python 3.10.22, pytest-9.0.3, pluggy-1.7.0 -- /opt/venv/bin/python
+1733:2026-12-01T13:14:38.6718677Z rootdir: /work
+2835:2026-12-01T13:16:19.5788021Z Tensor file "/tmp/pytest-of-root/pytest-0/test_garbage_tensorbin_fails_v0/weight.tensorbin" is truncated or corrupt (header_size=7310503696657575790, file_size=12)
+## first part: outcome lines
+PASSED 225 SKIPPED 194 test-id FAILED/ERROR 0 lines naming test_minimax_h3_shape_cache 0
+## last part: test files seen (count of id lines)
+    188 models/tt_dit/tests/unit/test_ring_joint_attention.py::
+      1 models/tt_dit/tests/unit/test_normalization.py::
+PASSED 46 SKIPPED 142 lines naming test_minimax_h3_shape_cache 0
+## last part: the end of the test step
+2026-12-01T15:09:33.6841976Z [90m2026-12-01 15:09:33.684[0m | info     | [35m          Metal[0m | [37mInitializing Fabric[0m [90m(fabric_firmware_initializer.cpp:345)[0m
+2026-12-01T15:09:33.7192355Z [90m2026-12-01 15:09:33.719[0m | info     | [35m          Metal[0m | [37mFabric initialized on 4 devices[0m [90m(fabric_firmware_initializer.cpp:614)[0m
+2026-12-01T15:09:33.7193279Z [90m2026-12-01 15:09:33.719[0m | info     | [35m          Metal[0m | [37mFabric Initialized with config FabricConfig::FABRIC_1D[0m [90m(fabric_firmware_initializer.cpp:364)[0m
+2026-12-01T15:09:33.7357377Z ##[error]The action has timed out.
+2026-12-01T15:09:33.7359756Z ##[end-action id=__self_2.__run;outcome=failure;conclusion=failure;duration_ms=6900000]
+2026-12-01T15:10:33.3338528Z ### 🟠 TESTS FAILED ⚠️ timeout ([TT-DiT common unit tests, shared amongst all models. [bh_quietbox_2]](https://github.com/tenstorrent/tt-metal/actions/runs/46652176674/job/142665439704))

@@ -1,0 +1,212 @@
+﻿2026-12-01T13:13:07.0371335Z Current runner version: '2.338.2'
+2026-12-01T13:13:07.0379159Z Runner name: 'tt-metal-ci-vm-170'
+2026-12-01T13:13:07.0380284Z Runner group name: 'metal infra runners'
+2026-12-01T13:13:07.0381674Z Machine name: 'tt-metal-ci-vm-170'
+2026-12-01T13:13:07.0385798Z ##[group]GITHUB_TOKEN Permissions
+2026-12-01T13:13:07.0388744Z Contents: read
+2026-12-01T13:13:07.0389544Z Metadata: read
+2026-12-01T13:13:07.0390348Z Packages: read
+2026-12-01T13:13:07.0391142Z ##[endgroup]
+2026-12-01T13:13:07.0394029Z Secret source: Actions
+2026-12-01T13:13:07.0395307Z Cache mode: write
+2026-12-01T13:13:07.0396293Z Prepare workflow directory
+2026-12-01T13:13:08.1651721Z Prepare all required actions
+2026-12-01T13:13:08.1759920Z Getting action download info
+2026-12-01T13:13:08.5165882Z Download action repository 'tenstorrent/tt-metal@7586e1e528b173057dbaa828c9ae1fa945fd2a9f' (SHA:7586e1e528b173057dbaa828c9ae1fa945fd2a9f)
+2026-12-01T13:13:42.6777252Z Download action repository 'tenstorrent/.github@hf-oidc-token-v1.0.0' (SHA:d31c308a8c85847acb5c6f5f0a48d58ecf962d33)
+2026-12-01T13:13:43.3068630Z Download action repository 'tenstorrent/tt-metal@main' (SHA:ff4348c88eb3411a61bdad241c7ff49ce0c5e980)
+2026-12-01T13:14:41.5400410Z Download action repository 'tenstorrent/tt-github-actions@main' (SHA:5f18fe6f86d825c87924d5559ac442ac7eca534f)
+2026-12-01T13:14:42.1869256Z Getting action download info
+2026-12-01T13:14:42.4903883Z Download action repository 'actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd' (SHA:de0fac2e4500dabe0009e67214ff5f5447ce83dd)
+2026-12-01T13:14:43.0100832Z Download action repository 'actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f' (SHA:bbbca2ddaa5d8feaa63e36b76fdaad77386f024f)
+2026-12-01T13:14:43.6632479Z Download action repository 'astral-sh/setup-uv@v5' (SHA:d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86)
+2026-12-01T13:14:44.4831298Z Uses: tenstorrent/tt-metal/.github/workflows/models-unit-tests-impl.yaml@refs/heads/ttp/t711-draft-pr-to-tt-metal-main-h3-denoise-pre (a428516beb6914bfc6aa9f8e17bc8457fcc45194)
+2026-12-01T13:14:44.4838458Z ##[group] Inputs
+2026-12-01T13:14:44.4839628Z   docker-image: ghcr.io/tenstorrent/tt-metal/tt-metalium/ubuntu-22.04-dev-amd64:25ed880963fd0a95e8c02e4bc1ca7180f01899bb
+2026-12-01T13:14:44.4841863Z   prebuilt-image: ghcr.io/tenstorrent/tt-metal/prebuilt-tests-env-image:a428516beb69-TTMetal_build_any_22.04_amd64_x86_64-linux-clang-ubuntu-22.04-dev-amd64-0465119b
+2026-12-01T13:14:44.4844290Z   build-artifact-name: TTMetal_build_any_22.04_amd64_x86_64-linux-clang-20-libstdcpp_Release_a428516beb6914bfc6aa9f8e17bc8457fcc45194_46652176674
+2026-12-01T13:14:44.4846326Z   wheel-artifact-name: ttnn-dist-inplace-cp310-Release-a428516beb6914bfc6aa9f8e17bc8457fcc45194-46652176674
+2026-12-01T13:14:44.4848316Z   enabled-skus: wh_n150,wh_n300,wh_llmbox,wh_llmbox_perf,wh_galaxy,wh_galaxy_perf,bh_p150,bh_p150b_civ2,bh_p300,bh_quietbox_2,bh_galaxy,bh_sc1,bh_sc4
+2026-12-01T13:14:44.4849671Z   model: dit-common
+2026-12-01T13:14:44.4850635Z   mlperf-read-only: true
+2026-12-01T13:14:44.4851177Z   tier: 1
+2026-12-01T13:14:44.4851639Z   sku: all
+2026-12-01T13:14:44.4852091Z   platform: Ubuntu 22.04
+2026-12-01T13:14:44.4852627Z   build-type: Release
+2026-12-01T13:14:44.4853130Z   enable-lto: false
+2026-12-01T13:14:44.4853656Z   mlperf-write-access: false
+2026-12-01T13:14:44.4854271Z ##[endgroup]
+2026-12-01T13:14:44.4855383Z Complete job name: models-unit-tests / TT-DiT common unit tests, shared amongst all models. [wh_n150]
+2026-12-01T13:14:44.5791752Z A job started hook has been configured by the self-hosted runner administrator
+2026-12-01T13:14:44.5956404Z ##[group]Run '/opt/tt_metal_infra/scripts/ci/wormhole_b0/reset.sh'
+2026-12-01T13:14:44.5978066Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+2026-12-01T13:14:44.5979481Z ##[endgroup]
+2026-12-01T13:14:44.6206676Z Current date / time is Tue Dec  1 13:14:44 UTC 2026
+2026-12-01T13:14:44.6207471Z Starting tt-smi reset...
+2026-12-01T13:14:55.6820137Z tt-smi reset was successful.
+2026-12-01T13:14:55.6820982Z Checking for running Docker containers...
+2026-12-01T13:14:55.7009965Z No running Docker containers found.
+2026-12-01T13:14:56.0206946Z Cleaning up files owned by root in workspaces...
+2026-12-01T13:14:56.0207661Z Total reclaimed space: 0B
+2026-12-01T13:14:56.2501884Z Disk usage is 22 %
+2026-12-01T13:14:56.2552025Z Checking if cards are currently in use...
+2026-12-01T13:14:56.4031967Z Invoking tt-smi for logging...
+2026-12-01T13:14:56.8827816Z Printing out tt-smi information...
+2026-12-01T13:14:56.8836390Z 
+2026-12-01T13:14:56.8838487Z {
+2026-12-01T13:14:56.8839059Z     "time": "2026-12-01T13:14:56.806889",
+2026-12-01T13:14:56.8840135Z     "host_info": {
+2026-12-01T13:14:56.8840580Z         "OS": "Linux",
+2026-12-01T13:14:56.8841098Z         "Distro": "Ubuntu 20.04.6 LTS",
+2026-12-01T13:14:56.8841761Z         "Kernel": "5.4.0-216-generic",
+2026-12-01T13:14:56.8842368Z         "Hostname": "tt-metal-ci-vm-170",
+2026-12-01T13:14:56.8842977Z         "Platform": "x86_64",
+2026-12-01T13:14:56.8843502Z         "Python": "3.10.18",
+2026-12-01T13:14:56.8844065Z         "Memory": "47.14 GB",
+2026-12-01T13:14:56.8844596Z         "Driver": "TT-KMD 2.5.0"
+2026-12-01T13:14:56.8845105Z     },
+2026-12-01T13:14:56.8845501Z     "host_sw_vers": {
+2026-12-01T13:14:56.8845979Z         "tt_smi": "3.0.38",
+2026-12-01T13:14:56.8846478Z         "pyluwen": "0.7.16"
+2026-12-01T13:14:56.8846958Z     },
+2026-12-01T13:14:56.8847349Z     "device_info": [
+2026-12-01T13:14:56.8847813Z         {
+2026-12-01T13:14:56.8848265Z             "smbus_telem": {
+2026-12-01T13:14:56.8848917Z                 "BOARD_ID": "0x10001851180b358",
+2026-12-01T13:14:56.8849586Z                 "ENUM_VERSION": "0xba5e0001",
+2026-12-01T13:14:56.8850275Z                 "DEVICE_ID": "0x401e1e52",
+2026-12-01T13:14:56.8850875Z                 "ASIC_RO": "0x2e5ad",
+2026-12-01T13:14:56.8851436Z                 "ASIC_IDD": "0xa90",
+2026-12-01T13:14:56.8852015Z                 "BOARD_ID_HIGH": "0x1000185",
+2026-12-01T13:14:56.8852639Z                 "BOARD_ID_LOW": "0x1180b358",
+2026-12-01T13:14:56.8853280Z                 "ARC0_FW_VERSION": "0x2240000",
+2026-12-01T13:14:56.8853927Z                 "ARC1_FW_VERSION": "0x2240000",
+2026-12-01T13:14:56.8854547Z                 "ARC2_FW_VERSION": null,
+2026-12-01T13:14:56.8855156Z                 "ARC3_FW_VERSION": "0x2240000",
+2026-12-01T13:14:56.8855862Z                 "SPIBOOTROM_FW_VERSION": "0x30d0000",
+2026-12-01T13:14:56.8856658Z                 "ETH_FW_VERSION": "0x72000",
+2026-12-01T13:14:56.8857410Z                 "M3_BL_FW_VERSION": "0x81020000",
+2026-12-01T13:14:56.8858112Z                 "M3_APP_FW_VERSION": "0x50c0000",
+2026-12-01T13:14:56.8858966Z                 "DDR_SPEED": null,
+2026-12-01T13:14:56.8859530Z                 "DDR_STATUS": "0x2222222",
+2026-12-01T13:14:56.8860136Z                 "ETH_STATUS0": "0x11111111",
+2026-12-01T13:14:56.8860745Z                 "ETH_STATUS1": "0x11111111",
+2026-12-01T13:14:56.8861391Z                 "PCIE_STATUS": "0x11040000",
+2026-12-01T13:14:56.8861973Z                 "FAULTS": null,
+2026-12-01T13:14:56.8862519Z                 "ARC0_HEALTH": "0xa8d2",
+2026-12-01T13:14:56.8863096Z                 "ARC1_HEALTH": "0x3eef",
+2026-12-01T13:14:56.8863677Z                 "ARC2_HEALTH": null,
+2026-12-01T13:14:56.8864239Z                 "ARC3_HEALTH": "0x6b",
+2026-12-01T13:14:56.8864818Z                 "FAN_SPEED": "0xffffffff",
+2026-12-01T13:14:56.8865401Z                 "AICLK": "0x3e801f4",
+2026-12-01T13:14:56.8866890Z                 "AXICLK": "0x384",
+2026-12-01T13:14:56.8867598Z                 "ARCCLK": "0x21c",
+2026-12-01T13:14:56.8868275Z                 "THROTTLER": null,
+2026-12-01T13:14:56.8868888Z                 "VCORE": "0x31b",
+2026-12-01T13:14:56.8869456Z                 "ASIC_TEMPERATURE": "0x251024a",
+2026-12-01T13:14:56.8870103Z                 "VREG_TEMPERATURE": null,
+2026-12-01T13:14:56.8870724Z                 "BOARD_TEMPERATURE": "0x222524",
+2026-12-01T13:14:56.8871336Z                 "TDP": "0x64000d",
+2026-12-01T13:14:56.8871867Z                 "TDC": "0xf00010",
+2026-12-01T13:14:56.8872431Z                 "VDD_LIMITS": "0x3e80320",
+2026-12-01T13:14:56.8873259Z                 "THM_LIMITS": "0x53004b",
+2026-12-01T13:14:56.8873848Z                 "WH_FW_DATE": "0x5a011510",
+2026-12-01T13:14:56.8874446Z                 "ASIC_TMON0": "0x24242525",
+2026-12-01T13:14:56.8875044Z                 "ASIC_TMON1": "0x2525",
+2026-12-01T13:14:56.8875629Z                 "MVDDQ_POWER": "0x190000",
+2026-12-01T13:14:56.8876240Z                 "GDDR_TRAIN_TEMP0": null,
+2026-12-01T13:14:56.8876845Z                 "GDDR_TRAIN_TEMP1": null,
+2026-12-01T13:14:56.8877459Z                 "BOOT_DATE": "0x6c010d0e",
+2026-12-01T13:14:56.8878043Z                 "RT_SECONDS": "0xa",
+2026-12-01T13:14:56.8878608Z                 "AUX_STATUS": null,
+2026-12-01T13:14:56.8879197Z                 "ETH_DEBUG_STATUS0": "0xccddddcc",
+2026-12-01T13:14:56.8879872Z                 "ETH_DEBUG_STATUS1": "0xccdddddd",
+2026-12-01T13:14:56.8880527Z                 "TT_FLASH_VERSION": "0x30407",
+2026-12-01T13:14:56.8881171Z                 "FW_BUNDLE_VERSION": "0x13020000",
+2026-12-01T13:14:56.8881818Z                 "THERM_TRIP_COUNT": null,
+2026-12-01T13:14:56.8882430Z                 "INPUT_POWER": null,
+2026-12-01T13:14:56.8883021Z                 "BOARD_POWER_LIMIT": null,
+2026-12-01T13:14:56.8883631Z                 "TIMER_HEARTBEAT": "0xa8d2"
+2026-12-01T13:14:56.8884204Z             },
+2026-12-01T13:14:56.8884639Z             "board_info": {
+2026-12-01T13:14:56.8885181Z                 "bus_id": "0000:07:00.0",
+2026-12-01T13:14:56.8885800Z                 "board_type": "n150 L",
+2026-12-01T13:14:56.8886531Z                 "board_id": "010001851180b358",
+2026-12-01T13:14:56.8887256Z                 "coords": "(0, 0, 0, 0)",
+2026-12-01T13:14:56.8887847Z                 "dram_status": true,
+2026-12-01T13:14:56.8888409Z                 "dram_speed": "12G",
+2026-12-01T13:14:56.8888971Z                 "pcie_speed": 4,
+2026-12-01T13:14:56.8889507Z                 "pcie_width": "16"
+2026-12-01T13:14:56.8890032Z             },
+2026-12-01T13:14:56.8890462Z             "telemetry": {
+2026-12-01T13:14:56.8890952Z                 "voltage": "0.80",
+2026-12-01T13:14:56.8891486Z                 "current": " 16.0",
+2026-12-01T13:14:56.8892048Z                 "power": " 13.0",
+2026-12-01T13:14:56.8892571Z                 "aiclk": " 500",
+2026-12-01T13:14:56.8893115Z                 "asic_temperature": "36.6",
+2026-12-01T13:14:56.8893721Z                 "heartbeat": "21"
+2026-12-01T13:14:56.8894236Z             },
+2026-12-01T13:14:56.8894700Z             "firmwares": {
+2026-12-01T13:14:56.8895250Z                 "fw_bundle_version": "19.2.0.0",
+2026-12-01T13:14:56.8895906Z                 "tt_flash_version": "0.3.4.7",
+2026-12-01T13:14:56.8896560Z                 "cm_fw": "2.36.0.0",
+2026-12-01T13:14:56.8897271Z                 "cm_fw_date": "2025-10-01",
+2026-12-01T13:14:56.8898016Z                 "eth_fw": "7.2.0",
+2026-12-01T13:14:56.8898860Z                 "bm_bl_fw": "129.2.0.0",
+2026-12-01T13:14:56.8899473Z                 "bm_app_fw": "5.12.0.0"
+2026-12-01T13:14:56.8900038Z             },
+2026-12-01T13:14:56.8900475Z             "limits": {
+2026-12-01T13:14:56.8900970Z                 "vdd_min": "0.80",
+2026-12-01T13:14:56.8901536Z                 "vdd_max": "1.00",
+2026-12-01T13:14:56.8902093Z                 "tdp_limit": "100",
+2026-12-01T13:14:56.8902650Z                 "tdc_limit": "240",
+2026-12-01T13:14:56.8903386Z                 "asic_fmax": "1000",
+2026-12-01T13:14:56.8903991Z                 "therm_trip_l1_limit": "83",
+2026-12-01T13:14:56.8904638Z                 "thm_limit": "75",
+2026-12-01T13:14:56.8905222Z                 "bus_peak_limit": 0
+2026-12-01T13:14:56.8905752Z             }
+2026-12-01T13:14:56.8906233Z         }
+2026-12-01T13:14:56.8906634Z     ]
+2026-12-01T13:14:56.8907010Z }
+2026-12-01T13:14:56.8907438Z tt-smi completed successfully.
+2026-12-01T13:14:56.8908030Z Setting up MLPerf mount...
+2026-12-01T13:14:56.9522422Z ● mnt-MLPerf.mount - Mount Weka filesystem MLPerf
+2026-12-01T13:14:56.9523623Z      Loaded: loaded (/etc/systemd/system/mnt-MLPerf.mount; enabled; vendor preset: enabled)
+2026-12-01T13:14:56.9525078Z      Active: failed (Result: exit-code) since Tue 2026-12-01 10:21:49 UTC; 2h 53min ago
+2026-12-01T13:14:56.9525954Z       Where: /mnt/MLPerf
+2026-12-01T13:14:56.9526605Z        What: 172.27.36.111,172.27.36.142,172.27.36.113,172.27.36.144/MLPerf
+2026-12-01T13:14:56.9527164Z 
+2026-12-01T13:14:56.9527858Z Dec 01 10:21:49 tt-metal-ci-vm-170 weka-agent[719118]: DEBUG:  jsonrpc_client.d:120     <5>    Got response code 200
+2026-12-01T13:14:56.9529342Z Dec 01 10:21:49 tt-metal-ci-vm-170 weka-agent[719118]: DEBUG:  jsonrpc_client.d:120     <5> Response: {
+2026-12-01T13:14:56.9530452Z                                                            "id": 12291124962619981211,
+2026-12-01T13:14:56.9531238Z                                                            "jsonrpc": "2.0",
+2026-12-01T13:14:56.9532006Z                                                            "result": [
+2026-12-01T13:14:56.9532842Z                                                                "ffea5423-3940-40b8-ba06-c466fb593e6f"
+2026-12-01T13:14:56.9533666Z                                                            ]
+2026-12-01T13:14:56.9534323Z                                                        }
+2026-12-01T13:14:56.9535473Z Dec 01 10:21:49 tt-metal-ci-vm-170 weka-agent[719118]: DEBUG:  jsonrpc_client.d:120     <5> ------- JRPC END ---------
+2026-12-01T13:14:56.9537301Z Dec 01 10:21:49 tt-metal-ci-vm-170 weka-agent[719118]: DEBUG:  lock_file.d:47           <5> Releasing lock (/var/run/weka/mount-client2.flock)...
+2026-12-01T13:14:56.9539391Z Dec 01 10:21:49 tt-metal-ci-vm-170 weka-agent[719118]: DEBUG:  lock_file.d:52           <5> Released lock (/var/run/weka/mount-client2.flock)
+2026-12-01T13:14:56.9541387Z Dec 01 10:21:49 tt-metal-ci-vm-170 weka-agent[719118]: ERROR:  main.d:124               <5> error: Another client container is already attached to the target cluster
+2026-12-01T13:14:56.9543285Z Dec 01 10:21:49 tt-metal-ci-vm-170 mount[719118]: error: Another client container is already attached to the target cluster
+2026-12-01T13:14:56.9544994Z Dec 01 10:21:49 tt-metal-ci-vm-170 systemd[1]: mnt-MLPerf.mount: Mount process exited, code=exited, status=3/NOTIMPLEMENTED
+2026-12-01T13:14:56.9546577Z Dec 01 10:21:49 tt-metal-ci-vm-170 systemd[1]: mnt-MLPerf.mount: Failed with result 'exit-code'.
+2026-12-01T13:14:56.9547951Z Dec 01 10:21:49 tt-metal-ci-vm-170 systemd[1]: Failed to mount Mount Weka filesystem MLPerf.
+2026-12-01T13:14:56.9549460Z MLPerf mount service found. Command returned with exit code 3. Restarting it so we can ensure MLPerf mount is available
+2026-12-01T13:14:57.5141937Z Job failed. See "journalctl -xe" for details.
+2026-12-01T13:14:57.5198029Z ##[error]Process completed with exit code 1.
+2026-12-01T13:14:57.5455382Z ##[error]Value cannot be null. (Parameter 'ContainerId')
+2026-12-01T13:14:57.5497326Z ##[error]Value cannot be null. (Parameter 'ContainerId')
+2026-12-01T13:14:57.5652631Z ##[error]Value cannot be null. (Parameter 'ContainerId')
+2026-12-01T13:14:57.5690293Z ##[error]Value cannot be null. (Parameter 'ContainerId')
+2026-12-01T13:14:57.5903281Z ##[error]Value cannot be null. (Parameter 'ContainerId')
+2026-12-01T13:14:57.5915410Z A job completed hook has been configured by the self-hosted runner administrator
+2026-12-01T13:14:57.5945560Z ##[group]Run '/opt/tt_metal_infra/scripts/ci/wormhole_b0/cleanup.sh'
+2026-12-01T13:14:57.5958995Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+2026-12-01T13:14:57.5959577Z ##[endgroup]
+2026-12-01T13:14:57.6038845Z Current date / time is Tue Dec  1 13:14:57 UTC 2026
+2026-12-01T13:14:57.7080324Z Checking if cards are currently in use...
+2026-12-01T13:14:57.8676221Z Total reclaimed space: 0B
+2026-12-01T13:14:58.0299557Z Disk usage is 22 %
+2026-12-01T13:14:58.0300421Z This is not a baremetal; skipping CPU governor setting.
+2026-12-01T13:14:58.0442009Z Cleaning up orphan processes

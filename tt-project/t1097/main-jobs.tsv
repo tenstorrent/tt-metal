@@ -1,0 +1,2 @@
+142393400777	models-unit-tests / TT-DiT common unit tests, shared amongst all models. [wh_n150]	completed	success	2026-12-01T04:15:57Z	2026-12-01T05:27:12Z	https://github.com/tenstorrent/tt-metal/actions/runs/46573192284/job/142393400777
+142393400859	models-unit-tests / TT-DiT common unit tests, shared amongst all models. [bh_quietbox_2]	completed	failure	2026-12-01T04:45:03Z	2026-12-01T06:41:56Z	https://github.com/tenstorrent/tt-metal/actions/runs/46573192284/job/142393400859
