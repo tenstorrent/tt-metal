@@ -8,14 +8,15 @@ add, move or drop a step in one.
 The phases always run in the same order, fixed in diag_runner.run_diag():
 
     snapshot -> resets -> tests -> retest -> busbar -> pcie_aer -> post_test_resets -> tray_power -> triage -> eth_status -> qsfp_tests -> sys_triage
+        -> erisc_debug
 
 The order is load-bearing (the triage probes, the ETH status read, the QSFP
-collector and sys-triage all open every chip, so they must not overlap the tests,
-and must come after a discrete reset; see the comments on each field below), so a tier does not
-reorder phases. It only picks what each one does. A phase a tier leaves empty is
-still in the report, as a SKIP that names the tier — except retest and
-post_test_resets, whose phases are left out of the report when there is nothing
-to run.
+collector, sys-triage and the ERISC debug dump all open every chip, so they must
+not overlap the tests, and must come after a discrete reset; see the comments on
+each field below), so a tier does not reorder phases. It only picks what each
+one does. A phase a tier leaves empty is still in the report, as a SKIP that
+names the tier — except retest and post_test_resets, whose phases are left out
+of the report when there is nothing to run.
 
 Where the steps a tier can name are defined:
 
@@ -65,6 +66,11 @@ class Tier:
     retest: tuple[str, ...] = ()
     retest_reset: str = "-glx_reset"
 
+    # Boots a retest test runs on, counting the first run; a retest test not
+    # listed gets 2. Each extra boot is a round: retest_reset + snapshot, then
+    # every test that wants more boots runs again (see diag/retest.py).
+    retest_boots: tuple[tuple[str, int], ...] = ()
+
     # Reset run between the tests and the triage phase. Two reasons it sits
     # there: the triage probes open every chip read-write, so they must not
     # overlap the tests, and the tools have no SIGBUS handler — tt-kmd zaps
@@ -110,6 +116,12 @@ class Tier:
 
     # The links stage (diag/links.py): the 2-chip all-gather of each linked pair, and the sweep after a link fault.
     links: bool = False
+
+    # Dump the ETH base firmware's state on every ETH core (diag/erisc_debug.py):
+    # FW sections against the release ELF, the ERISC0 top frame, the boot
+    # postcodes. Read-only, and last, so it records the state every earlier step
+    # left, whether or not they passed.
+    erisc_debug: bool = False
 
 
 class Step(NamedTuple):
@@ -312,6 +324,7 @@ _WEEKLY = Tier(
     resets=("-glx_reset", "-glx_reset", "-glx_reset"),
     tests=(
         "gddr_full",
+        "gddr_retention",
         "gddr_act_c3",
         "eth_link_up",
         "eth_bandwidth",
@@ -321,8 +334,13 @@ _WEEKLY = Tier(
         "pcie_write",
         "didt_matmul_galaxy",
     ),
-    retest=("gddr_full", "gddr_act_c3", "eth_link_up", "eth_bandwidth", "eth_data_integrity"),
+    retest=("gddr_full", "gddr_act_c3", "eth_link_up", "eth_bandwidth", "eth_data_integrity", "gddr_retention"),
     eth_after_reset=True,
+    # Each boot trains GDDR afresh. gddr_retention gets 5, 5.5 min of weekly on a
+    # galaxy: ~42 s a run, and boots 3 to 5 each add a reset and a snapshot
+    # (~1.4 min a round; the snapshot is slower when a link to another galaxy
+    # can't finish training, see HEALTH_CHECK.md). gddr_act_c3 (~10 min) gets 2.
+    retest_boots=(("gddr_retention", 5),),
     post_test_resets=("-glx_reset",),
     triage=("host_side", "device_side"),
     qsfp_tests=True,
@@ -330,6 +348,7 @@ _WEEKLY = Tier(
     load_mode="plain",
     links=True,
     firmware_reads=True,
+    erisc_debug=True,
 )
 
 TIERS: dict[str, Tier] = {
@@ -343,6 +362,7 @@ TIERS: dict[str, Tier] = {
         eth_status=True,
         eth_summary=True,
         sys_triage=True,
+        erisc_debug=True,
     ),
     # The scheduled run.
     "daily": Tier(
@@ -355,6 +375,7 @@ TIERS: dict[str, Tier] = {
         load_mode="smoke",
         links=True,
         firmware_reads=True,
+        erisc_debug=True,
     ),
     # daily, with every test and the full GDDR pattern set.
     "weekly": _WEEKLY,
@@ -376,6 +397,7 @@ TIERS: dict[str, Tier] = {
         triage=("host_side", "device_side"),
         qsfp_tests=True,
         sys_triage=True,
+        erisc_debug=True,
     ),
     # Data collection after a BMC reboot. The same steps as pre_bmc_reboot for
     # now, as its own entry so the two can change independently.
@@ -383,6 +405,7 @@ TIERS: dict[str, Tier] = {
         triage=("host_side", "device_side"),
         qsfp_tests=True,
         sys_triage=True,
+        erisc_debug=True,
     ),
 }
 
@@ -467,6 +490,10 @@ def _validate() -> None:
         ]
         problems += [f"{name}: unknown test {t!r}" for t in tier.tests if t not in {**TESTS, **BENCHES, **PYTESTS}]
         problems += [f"{name}: retest {t!r} is not in its tests" for t in tier.retest if t not in tier.tests]
+        problems += [
+            f"{name}: retest_boots {t!r} is not in its retest" for t, _ in tier.retest_boots if t not in tier.retest
+        ]
+        problems += [f"{name}: retest_boots {t!r} needs at least 2 boots" for t, n in tier.retest_boots if n < 2]
         if tier.retest_reset not in RESET_FLAGS:
             problems.append(f"{name}: unknown retest reset flag {tier.retest_reset!r}")
         problems += [f"{name}: unknown triage tool {t!r}" for t in tier.triage if t not in TRIAGE_TOOLS]

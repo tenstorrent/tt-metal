@@ -6,7 +6,7 @@ sparse MLA overlaps the indexer top-k and the KV gather on separate sub-devices,
 don't capture.
 
 Scenarios (Galaxy sizes; LoudBox and QuietBox scale the chunk and cache by SP/8 so each chip does Galaxy's work):
-  * warm: one chunk over a 50k cache (zero-init caches; contents don't change op shapes or timing).
+  * warm: one chunk over a 50k cache.
   * cold: every chunk from an empty cache up to the warm step, with real forwards that fill the caches.
   * long: one chunk over a 500k cache.
 
@@ -14,11 +14,16 @@ Boxes and gate cases: perf_cases.py.
 
 test_sparse_mla_perf: the CI gate. Warm and long with the production scaled-FP8 KVPE cache (SPxTP-sharded), for
 GATE_CASES, each at its model's fabric packet size: K3.1 (last DSA layer's slot of 24), GLM-5.3 (last full indexer
-layer) and a GLM-5.3 shared layer (no indexer; reuses that layer's top-k). Untraced: fastest of 10 after 10 warm-up
-(tests/measure). Traced: one timed replay of the captured trace. Each (case, box, scenario, mode) is gated two-sided
-against PERF_TARGETS_MS ± MARGIN[mode] (a case without targets only reports), and the traced output must match the
-untraced one (one extra untimed run of each, for triage). GLM-5.3 layers run inside a stage, as in the model, with the
+layer) and a GLM-5.3 shared layer (no indexer; reuses that layer's top-k). On LoudBox the cache is filled with
+distinct seeded synthetic chunks before timing so that the indexer scores the historical prefix. Untraced: fastest of
+10 after 10 warm-up (tests/measure). Traced: one timed replay of the captured trace. Each (case, box, scenario, mode)
+is gated two-sided against PERF_TARGETS_MS ± MARGIN[mode] (a case without targets only reports). Traced and untraced
+outputs must match (one extra untimed run of each, for triage). GLM-5.3 layers run inside a stage, as in the model, with the
 sparse KV push plan and the next layer's prefix push where the fabric supports the push; one layer is timed.
+
+test_sparse_mla_real_data_perf: GLM-5.3 full and shared layers on a captured prompt. Galaxy 8x4 gates 64K and 512K
+and reports 128K and 256K. LoudBox reports 64K and 128K when the capture and checkpoint are available. Both use the
+same absolute prompt positions and pretrained indexer layers (median and maximum distinct KV rows on Galaxy).
 
 test_mla_chunked_perf: the exploration matrix (QuietBox, LoudBox, Galaxy; skipped on CI), reports only.
 GLM-5.3 (last full indexer layer, as a stage) and K3.1 x warm/cold/long x sparse with a BF16 or
@@ -40,11 +45,15 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     BOX,
     GATE_CASES,
     LONG_CACHE_TOKENS,
+    REAL_DATA_CASES,
+    REAL_DATA_LAYERS,
     SCENARIO_CACHE_TOKENS,
     WARM_CACHE_TOKENS,
+    RealData,
     build_sparse_perf_case,
     detect_box,
     gate_params,
+    real_data_params,
 )
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
@@ -57,29 +66,42 @@ MODES = ("untraced", "traced")
 # Host time of one chunk forward through device synchronization, in ms, per case: (warm untraced, warm traced, long
 # untraced, long traced), run as the CI jobs run them (LOGURU_LEVEL=ERROR, TT_METAL_SHM_TRACKING_DISABLED=1, one pytest
 # process per model). Each value is the mean over runs of that run's measurement: the fastest untraced sample, the
-# traced replay. Galaxy 4x4 subtorus has no CI leg: measured on a subtorus-cabled Galaxy. Galaxy 4x4 GLM-5.3
-# no-indexer long: re-centred once the sparse KV push ran on its TORUS_X fabric (the shared layer had gathered the
-# whole prefix).
+# traced replay. Galaxy 4x4: the tray-half stage on the Galaxy CI hosts; K3.1 runs there in CI, GLM-5.3 has no CI leg.
+# Galaxy 4x4 subtorus: GLM-5.3 on the GLM chunked perf leg's 14 kW CI hosts; K3.1 has no CI leg, measured on a
+# subtorus-cabled Galaxy.
 _TARGETS_MS = {
     "Galaxy": {
-        "kimi_k3_1": (2.88, 2.53, 6.34, 6.09),
-        "glm_5_3": (3.04, 2.47, 6.53, 6.08),
-        "glm_5_3-no_indexer": (2.24, 1.83, 2.26, 1.89),
+        "kimi_k3_1": (2.80, 2.38, 6.27, 5.93),
+        "glm_5_3": (2.91, 2.35, 6.44, 5.99),
+        "glm_5_3-no_indexer": (2.20, 1.80, 2.21, 1.82),
     },
     "Galaxy 4x4": {
-        "kimi_k3_1": (3.12, 2.92, 7.05, 6.80),
-        "glm_5_3": (2.85, 2.54, 6.69, 6.35),
-        "glm_5_3-no_indexer": (2.17, 2.10, 2.34, 2.30),
+        "kimi_k3_1": (3.01, 2.80, 7.00, 6.76),
+        "glm_5_3": (2.91, 2.60, 6.96, 6.59),
+        "glm_5_3-no_indexer": (2.23, 2.01, 2.15, 2.02),
     },
     "Galaxy 4x4 subtorus": {
         "kimi_k3_1": (2.97, 2.80, 6.62, 6.37),
-        "glm_5_3": (2.78, 2.52, 6.43, 6.15),
-        "glm_5_3-no_indexer": (2.14, 1.98, 2.22, 2.08),
+        "glm_5_3": (2.65, 2.31, 6.39, 6.03),
+        "glm_5_3-no_indexer": (1.94, 1.69, 1.95, 1.74),
     },
     "LoudBox": {
-        "kimi_k3_1": (2.58, 2.41, 3.78, 3.60),
-        "glm_5_3": (2.34, 2.07, 3.47, 3.21),
-        "glm_5_3-no_indexer": (1.87, 1.77, 2.56, 2.50),
+        # Mean across three runs with a populated, seeded synthetic prefix.
+        "kimi_k3_1": (2.28, 2.09, 3.40, 3.22),
+        "glm_5_3": (2.17, 1.89, 3.24, 2.95),
+        "glm_5_3-no_indexer": (1.71, 1.64, 2.40, 2.32),
+    },
+}
+# Real-data cases (Galaxy 8x4 only), per case and layer: (untraced, traced) at 64k and 512k; 128k and 256k only report.
+REAL_GATED = ("64k", "512k")
+_REAL_TARGETS_MS = {
+    "glm_5_3": {
+        "L58-median": (2.95, 2.43, 6.69, 6.18),
+        "L42-max": (3.07, 2.63, 8.34, 7.84),
+    },
+    "glm_5_3-no_indexer": {
+        "L58-median": (2.01, 1.58, 2.28, 1.88),
+        "L42-max": (2.11, 1.78, 3.88, 3.52),
     },
 }
 PERF_TARGETS_MS = {
@@ -87,6 +109,11 @@ PERF_TARGETS_MS = {
     for box, rows in _TARGETS_MS.items()
     for case, row in rows.items()
     for (scenario, mode), ms in zip([(s, m) for s in SCENARIO_CACHE_TOKENS for m in MODES], row)
+} | {
+    (case, "Galaxy", f"real_{layer}_{data}", mode): ms
+    for case, layers in _REAL_TARGETS_MS.items()
+    for layer, row in layers.items()
+    for (data, mode), ms in zip([(d, m) for d in REAL_GATED for m in MODES], row)
 }
 # Traced output must match the untraced output of the same forward.
 TRACE_PCC = 0.9999
@@ -153,15 +180,35 @@ def test_sparse_mla_perf(request, mesh_device, device_params, variant, case_name
         topology=per_axis_topology(device_params["fabric_config"]),
         shared_layer=shared_layer,
         sp_axis=BOX.sp_axis,
+        fill_synthetic_prefix=box == "LoudBox",
     )
-    start = cache
+    _measure_and_gate(
+        request,
+        mesh_device,
+        device_params,
+        variant,
+        case,
+        case_name=case_name,
+        label=label,
+        scenario=scenario,
+        cache=cache,
+        weights="random",
+    )
+
+
+def _measure_and_gate(
+    request, mesh_device, device_params, variant, case, *, case_name, label, scenario, cache, weights
+):
+    """Times the chunk after `cache` untraced and traced, reports both, and gates them against PERF_TARGETS_MS (a
+    (case, box, scenario, mode) without a target only reports) and the traced output against the untraced one."""
+    box, chunk = BOX.name, BOX.chunk
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
     print(f"{label} host: {clock.status}")
     samples = {}
     eager_repeat, traced_repeat = [], []
-    samples["untraced"], eager_out = _time_untraced(mesh_device, case, start, eager_repeat)
-    samples["traced"], traced_out = _time_traced(mesh_device, case, start, traced_repeat)
+    samples["untraced"], eager_out = _time_untraced(mesh_device, case, cache, eager_repeat)
+    samples["traced"], traced_out = _time_traced(mesh_device, case, cache, traced_repeat)
 
     def min_pcc(xs, ys):
         return min(comp_pcc(a, b, TRACE_PCC)[1] for a, b in zip(xs, ys))
@@ -185,7 +232,12 @@ def test_sparse_mla_perf(request, mesh_device, device_params, variant, case_name
                 "fabric": device_params["fabric_config"].name,
                 "fabric_payload_bytes": model_fabric_payload(variant.name),
                 "kv_cache_format": "scaled_fp8",
-                "weights": "random",
+                "weights": weights,
+                **(
+                    {"distinct_historical_rows_chip0": case.distinct_historical_rows_chip0}
+                    if case.distinct_historical_rows_chip0 is not None
+                    else {}
+                ),
                 "samples_ms": samples[mode],
                 "measured_ms": measured,
                 "target_ms": target,
@@ -202,6 +254,48 @@ def test_sparse_mla_perf(request, mesh_device, device_params, variant, case_name
             f"{min_pcc(eager_repeat[0], eager_out):.6f}, replay vs replay {min_pcc(traced_repeat[0], traced_out):.6f})"
         )
     gate(label, results, correctness=correctness)
+
+
+@skip_with_llk_assert("LLK assertions perturb kernel timing")
+@skip_with_watcher("Watcher perturbs kernel timing")
+@pytest.mark.timeout(3600)  # 512k fills its caches with 100 untraced chunk forwards first
+@pytest.mark.parametrize(
+    "mesh_device, device_params, variant, case_name, layer, data",
+    real_data_params(),
+    indirect=["mesh_device", "device_params", "variant"],
+)
+def test_sparse_mla_real_data_perf(request, mesh_device, device_params, variant, case_name, layer, data, config_only):
+    real_data = RealData(REAL_DATA_LAYERS[layer])
+    if reason := real_data.missing():
+        # Galaxy CI gates the real prompt. LoudBox always gates the filled synthetic prefix.
+        (pytest.fail if CI_RUN and BOX.name == "Galaxy" else pytest.skip)(reason)
+    cache, shared_layer = REAL_DATA_CASES[data], GATE_CASES[case_name][1]
+    label = f"{case_name} sparse MLA {BOX.name} real {layer} {data}"
+    if BOX.name == "Galaxy":
+        require_high_power(f"{label} perf")
+    case = build_sparse_perf_case(
+        mesh_device,
+        variant,
+        config_only,
+        cache=cache,
+        chunk=BOX.chunk,
+        topology=per_axis_topology(device_params["fabric_config"]),
+        shared_layer=shared_layer,
+        sp_axis=BOX.sp_axis,
+        real_data=real_data,
+    )
+    _measure_and_gate(
+        request,
+        mesh_device,
+        device_params,
+        variant,
+        case,
+        case_name=case_name,
+        label=label,
+        scenario=f"real_{layer}_{data}",
+        cache=cache,
+        weights="random, reusing a pretrained full layer's top-k" if shared_layer else "pretrained",
+    )
 
 
 # ============================================================================

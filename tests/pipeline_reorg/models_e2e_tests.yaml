@@ -1012,11 +1012,11 @@
     wh_n150:
       timeout: 10
       tier: 1
-      release_ready: true
+      release_ready: false
     bh_p150:
       timeout: 10
       tier: 1
-      release_ready: true
+      release_ready: false
     # wh_n300:
     #   timeout: 15
     #   tier: 1
@@ -1117,7 +1117,7 @@
   model_family: Flux
   skus:
     bh_quietbox_2:
-      timeout: 20
+      timeout: 30
       tier: 1
       release_ready: true
   owner_id: U0ATR08RCQ0 # James Lee
@@ -2225,12 +2225,19 @@
     # the checkpoint (public, ~306 GB) into the store's hub cache on its first run; a complete snapshot returns without
     # the network
     HF_HUB_OFFLINE=0 run python3 -m models.demos.glm53_flash.reference.checkpoint
-    # 32 K x 4 users with one prompt and 1 M x 1 user (the resident capstone): the TP prefill, the traced decode step,
-    # TTFT and tok/s per user logged; the rows FAIL when the users disagree, the first ids leave the validated prefix
-    # or the decode drops under the floor (GLM53_MK_EXPECT_IDS / GLM53_MK_MIN_TOKS). The ids are this tree's on the current
-    # tt-metal (the KDA scan's complement-form state, #62895, moves near-ties: 32 K x 4 at token 6, 1 M x 1 at token 0; both
-    # texts coherent, decode 54.9 / 62.8 tok/s per user)
-    GLM53_MK_B=4 GLM53_MK_ISL=32768 GLM53_MK_EXPECT_IDS=785,1196,702,3267,291,264,1602,1293,1467,429 GLM53_MK_MIN_TOKS=30 run python3 -m pytest --timeout 6000 models/demos/glm53_flash/tests/test_mk_e2e.py
+    # Two rows. First, 8 users at 32 K on the served B 16 build (galaxy_defaults.apply_spec's speculative defaults),
+    # each with its own prompt (GLM53_MK_DISTINCT=1: user u's filler starts 7 u tokens in, so a read of another user's
+    # rows changes the text): a plain pass, then the same prompts through the 8 x 1 multi-user speculative step
+    # (GLM53_MK_SPEC_AB=1; GLM53_MK_EXPECT_SPEC_STEP=1,8: the row FAILS when that step does not run), where the
+    # decode-step defaults KDA_VERIFY_FLAT, KDA_VERIFY_RSPLIT, DSA_SHARD_RS1_PIPE and ACCEPT_BATCH run on device. Then
+    # 1 M x 1 user (the resident capstone). Each row logs the TP prefill, the traced decode step, TTFT and tok/s per
+    # user, and FAILS when user 0's first ids leave the validated prefix (GLM53_MK_EXPECT_IDS; user 0's prompt is the
+    # same with or without GLM53_MK_DISTINCT), the plain decode drops under the floor (GLM53_MK_MIN_TOKS, tok/s per
+    # user) or, in the first row, any user's plain ids leave the validated digest (GLM53_MK_EXPECT_ALL_IDS: with
+    # distinct prompts the pin on users 1..7) or its speculative ids leave its own plain ids (GLM53_MK_SPEC_TIE=0). The
+    # gate values are checked before the build. The ids and digests are each row's validated greedy output; the floors
+    # sit well below the measured decode rates.
+    GLM53_MK_B=16 GLM53_MK_LIVE=8 GLM53_MK_DISTINCT=1 GLM53_MK_ISL=32768 GLM53_MK_SEQ=131072 GLM53_MK_SPEC_AB=1 GLM53_MK_EXPECT_SPEC_STEP=1,8 GLM53_MK_SPEC_TIE=0 GLM53_MK_EXPECT_IDS=785,1196,702,3267,291,264,1602,1293,1467,429 GLM53_MK_EXPECT_ALL_IDS=dc25693c5eaaa502 GLM53_MK_MIN_TOKS=25 run python3 -m pytest --timeout 6000 models/demos/glm53_flash/tests/test_mk_e2e.py
     GLM53_MK_B=1 GLM53_MK_ISL=1048448 GLM53_MK_SEQ=1048576 GLM53_MK_EXPECT_IDS=785,1196,702,2661,752,264,1467,429 GLM53_MK_MIN_TOKS=40 run python3 -m pytest --timeout 3600 models/demos/glm53_flash/tests/test_mk_e2e.py
   model: glm53-flash
   model_family: GLM

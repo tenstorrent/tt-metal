@@ -37,7 +37,7 @@ but the pipeline test also run on a LoudBox.
   packed forwards handed rank to rank, must match one rank, eager and traced.
 
 Mesh and chunk: each mesh runs the chunk that gives the production per-chip shape, 640 rows per SP chip
-(2x4 -> 1,280-token chunks, 8x4 -> 5,120, a 4x4 stage -> 2,560 with SP on its axis-1 ring; the pipeline test is
+(2x4 -> 1,280-token chunks, 8x4 -> 5,120, a 4x4 stage -> 2,560 with SP on stage_sp_axis; the pipeline test is
 8x4 only). On 2x4 every chip sees what a galaxy chip sees in attention
 (640 rows, 16 heads, 160 sparse_sdpa tokens) but holds 32 experts instead of 8.
 
@@ -57,7 +57,8 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotated_chunk_positions
-from models.demos.common.prefill.prefill_chunk import PrefillChunk, validate_chunks
+from models.demos.common.prefill.prefill_chunk import INVALID_SLOT, PrefillChunk, validate_chunks
+from models.demos.common.prefill.runners.runner_utils import stage_sp_axis
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
@@ -164,15 +165,16 @@ MESH_PARAMS = [
         marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
         id="torus-xy-8x4",
     ),
-    # One 4x4 stage (a galaxy tray half, GLM-5.3's serving stage): SP on the axis-1 ring at its 2,560-token chunk,
-    # TP=4 on the axis-0 line. Needs the galaxy narrowed to one tray half (TT_VISIBLE_DEVICES and the 4x4
-    # descriptor); unnarrowed, requires_mesh_topology skips it.
+    # One 4x4 stage (a galaxy tray half, GLM-5.3's serving stage) at its 2,560-token chunk: SP=4 on the axis
+    # runner_utils.stage_sp_axis gives (PREFILL_SP_AXIS when set; unset, the axis-1 ring, while the serving manifests
+    # default to axis 0), TP=4 on the other. Needs the galaxy narrowed to one tray half (TT_VISIBLE_DEVICES and the
+    # 4x4 descriptor); unnarrowed, requires_mesh_topology skips it.
     pytest.param(
         (4, 4),
         torus_x_device_params(fabric_payload_size=GLM_FABRIC_PAYLOAD, l1_small_size=TEST_L1_SMALL_SIZE),
         2,
         marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-        id="torus-x-4x4-sp1",
+        id=f"torus-x-4x4-sp{stage_sp_axis((4, 4))}",
     ),
 ]
 
@@ -187,8 +189,9 @@ def _release_moe_blocks(request):
 
 
 def _sp_axis(mesh_device):
-    """The mesh's SP axis: 1 on a 4x4 stage (SP on the tray half's ring), else 0."""
-    return 1 if tuple(mesh_device.shape) == (4, 4) else 0
+    """The mesh's SP axis: runner_utils.stage_sp_axis on a 4x4 stage (the SP-axis knob over its default), else 0."""
+    shape = tuple(mesh_device.shape)
+    return stage_sp_axis(shape) if shape == (4, 4) else 0
 
 
 def _traced_mesh_params(l1_small_extra: int = 0) -> list:
@@ -228,7 +231,7 @@ def _traced_mesh_params(l1_small_extra: int = 0) -> list:
             ),
             2,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id=f"torus-x-4x4-sp{stage_sp_axis((4, 4))}",
         )
     )
     return params
@@ -1643,8 +1646,8 @@ def test_glm_packed_pipeline_matches_one_rank(variant, config_only, mesh_device,
     layer, with the activation and every chunk's GLM-5.3 indexer indices handed from rank 0 to rank 1 the way the
     runner's D2D sockets hand them over (the same per-chip tensors).
 
-    Rank 0 acks through a real D2H service: one 12 B (slot, start, end) record per non-empty chunk per layer, each
-    chunk's records contiguous and in pack order (#63438's packed contract), all after the forward's KV writes.
+    Rank 0 acks through a real D2H service: one 12 B (slot, start, end) record per non-empty chunk per layer, layer by
+    layer in pack order, each after its chunk's KV write.
 
     Eager: the split must be bit-exact against one rank holding every layer (same programs on the same inputs).
     Traced: the ranks replay their captures (per-chunk metadata, MoE padding config, persistent input and indices
@@ -1750,6 +1753,7 @@ def test_glm_packed_pipeline_matches_one_rank(variant, config_only, mesh_device,
                 r.capture_trace(caches)
             warm = _read_d2h_records(d2h, ranks[0].warmup_ack_count())
             logger.info(f"[pipeline] drained {len(warm)} warm-up D2H records")
+            assert set(warm) == {(INVALID_SLOT, 0, 0)}, f"warm-up D2H records name a chunk: {set(warm)}"
 
         for f, chunks in enumerate(forwards):
             logger.info(f"[pipeline {'traced' if traced else 'eager'}] forward {f}: {chunks}")
@@ -1759,13 +1763,17 @@ def test_glm_packed_pipeline_matches_one_rank(variant, config_only, mesh_device,
             if not traced:
                 ttnn.deallocate(out)
             assert ranks[1].prefill_forward(act, rank_caches[1], chunks, indexer_indices=idx) is None
+            # Layer by layer in pack order. The full-capture fallback (short of trace region) sends
+            # (INVALID_SLOT, 0, 0) for empty positions; skip those as the LayerAckService does.
             want = [
                 (c.slot_id, c.actual_start, c.actual_end)
+                for _ in range(acks_per_chunk)
                 for c in chunks
                 if not c.is_empty
-                for _ in range(acks_per_chunk)
             ]
-            got = _read_d2h_records(d2h, len(want))
+            got = []
+            while len(got) < len(want):
+                got += [r for r in _read_d2h_records(d2h, len(want) - len(got)) if r != (INVALID_SLOT, 0, 0)]
             assert got == want, f"forward {f}: D2H records {got} != {want}"
         if traced:
             # Eager reference on the same two models (their host-scalar programs, not the captured ones), slots 4..7.
