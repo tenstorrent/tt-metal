@@ -6519,6 +6519,12 @@ class Qwen36Model:
                         "recurrent": ttnn.to_torch(dn.recurrent_state),
                         "conv": ttnn.to_torch(dn.fused_conv_state),
                         "conv_rows": [ttnn.to_torch(r) for r in dn.conv_state_rows or ()],
+                        # gdn_decode_step decodes from its own fp32 state + packed history, not the bf16 copies above.
+                        "step": (
+                            (ttnn.to_torch(dn.step["state"]), ttnn.to_torch(dn.step["hist"]))
+                            if getattr(dn, "step", None) is not None
+                            else None
+                        ),
                     }
                 )
         return saved
@@ -6546,4 +6552,9 @@ class Qwen36Model:
                     )
                     ttnn.copy(restored_row, row)
                     ttnn.deallocate(restored_row)
+                if saved.get("step") is not None:
+                    for t, dst, dtype in zip(saved["step"], (dn.step["state"], dn.step["hist"]), (ttnn.float32, ttnn.bfloat16)):
+                        restored_t = ttnn.from_torch(t, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+                        ttnn.copy(restored_t, dst)
+                        ttnn.deallocate(restored_t)
                 idx += 1

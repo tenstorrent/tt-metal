@@ -69,16 +69,21 @@ TT_KERNEL void reader(uint32_t head, uint32_t u0, uint32_t nu) {
         pack_head_tile_user<Kt, Vt, Nk>(qkv_acc, cur, noc, hk, h, b, 0);
         noc.async_read_barrier();
         cur.push_back(1);
-        // a[b,h], b[b,h]: row b of the a|b tile, columns h and Nv + h
+        // a[b,h], b[b,h]: row b, columns h and Nv + h of the a|b tiles
         a_s.reserve_back(1);
-        noc.async_read(qkv_acc, a_s, 2048, {.page_id = ab_page, .offset_bytes = 0}, {.offset_bytes = 0});
+        const uint32_t a_page = ab_page + h / 32, b_page = ab_page + (Nv + h) / 32;
+        noc.async_read(qkv_acc, a_s, 2048, {.page_id = a_page, .offset_bytes = 0}, {.offset_bytes = 0});
         noc.async_read_barrier();
         uint32_t a_bits, b_bits;
         {
             auto lock = a_s.scoped_write_lock(1);
             auto p16 = lock.template get_ptr<volatile uint16_t>();
-            a_bits = static_cast<uint32_t>(p16[tile_elem_index(b, h)]) << 16;
-            b_bits = static_cast<uint32_t>(p16[tile_elem_index(b, Nv + h)]) << 16;
+            a_bits = static_cast<uint32_t>(p16[tile_elem_index(b, h % 32)]) << 16;
+            if (b_page != a_page) {
+                noc.async_read(qkv_acc, a_s, 2048, {.page_id = b_page, .offset_bytes = 0}, {.offset_bytes = 0});
+                noc.async_read_barrier();
+            }
+            b_bits = static_cast<uint32_t>(p16[tile_elem_index(b, (Nv + h) % 32)]) << 16;
         }
         fill_scalar_tile(a_s, a_bits);
         a_s.push_back(1);

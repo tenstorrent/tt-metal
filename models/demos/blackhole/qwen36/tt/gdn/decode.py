@@ -98,6 +98,8 @@ def recurrent_forward(gdn, x, mode="recurrent", chunk_size=None, valid_len=None)
         ttnn.deallocate(new_fused_conv)
     if gdn.conv_state_rows is not None:
         sync_conv_state_rows(gdn)
+    if getattr(gdn, "step", None) is not None:
+        gdn.sync_step_state()
     return output
 
 

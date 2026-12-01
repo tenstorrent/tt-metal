@@ -88,9 +88,8 @@ void GdnDecodeStepOperation::validate_on_program_cache_miss(const operation_attr
             kOp,
             qs);
         TT_FATAL(
-            a.qkvz_dim == C + Nv * Dv && a.qkvz_dim % tt::constants::TILE_WIDTH == 0 &&
-                2 * Nv <= tt::constants::TILE_WIDTH,
-            "{}: fused-conv needs qkvz_dim == 2*Nk*Dk + 2*Nv*Dv (tile aligned) and 2*Nv <= 32 (a|b in one tile)",
+            a.qkvz_dim == C + Nv * Dv && a.qkvz_dim % tt::constants::TILE_WIDTH == 0,
+            "{}: fused-conv needs qkvz_dim == 2*Nk*Dk + 2*Nv*Dv (tile aligned)",
             kOp);
         TT_FATAL(
             in.conv_hist.has_value() && in.conv_taps.has_value(), "{}: fused-conv needs conv_hist and conv_taps", kOp);
