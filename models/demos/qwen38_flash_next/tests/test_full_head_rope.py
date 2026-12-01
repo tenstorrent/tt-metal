@@ -22,7 +22,7 @@ from models.demos.qwen38_flash_next.tt.attention import (
     full_head_table_host,
 )
 from models.demos.qwen38_flash_next.tt.qwen4_exp_config import register_qwen4_exp_config
-from models.demos.qwen38_flash_next.tt.rope import RopeConfig, RopeTables
+from models.demos.qwen38_flash_next.tt.rope import RopeConfig, RopeTables, hf_rope_config
 
 HEAD_DIM, ROPE_DIM = 256, 64  # Flash-Next: partial_rotary_factor 0.25
 # Positions from both ends of the trained context and the YaRN extension.
@@ -41,8 +41,9 @@ def _text_config(checkpoint, rope_parameters):
 
 
 def _hf_tables(cfg, positions):
-    """HF cos / sin [N, ROPE_DIM] in fp32 at text positions (the same id on the three M-RoPE streams)."""
-    rotary = hf.Qwen4ExpTextRotaryEmbedding(cfg)
+    """HF cos / sin [N, ROPE_DIM] in fp32 at text positions (the same id on the three M-RoPE streams), YaRN with the
+    served correction range."""
+    rotary = hf.Qwen4ExpTextRotaryEmbedding(hf_rope_config(cfg))
     cos, sin = rotary(torch.zeros(1), positions[None, None].expand(3, 1, -1))
     return cos[0], sin[0]
 

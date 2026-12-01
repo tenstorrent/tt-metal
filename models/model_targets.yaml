@@ -1337,6 +1337,49 @@ targets:
             accuracy: {}
             owner_id: U08HL8X1ECD # Aniruddha Tupe
             team: models
+  qwen3.8-flash-next:
+    aliases: ["Qwen3.8-Flash-Next", "Qwen/Qwen3.8-Flash-Next"]
+    skus:
+      # Blackhole Galaxy, 32 chips as the 8x4 torus, served through vLLM (models/demos/qwen38_flash_next).
+      # Serving measurements (AIPerf) at 8192 input and 128 output tokens, with 1 and with 32 concurrent users.
+      # TTFT (prefill_time_to_first_token) is the mean in ms; decode_t/s/u is the mean over users and
+      # decode_t/s = decode_t/s/u x batch_size.
+      bh_galaxy:
+        entries:
+          - batch_size: 1
+            seq_len: 8192
+            status: active
+            perf:
+              prefill_time_to_first_token: 1670.0
+              decode_t/s/u: 14.78
+              decode_t/s: 14.78
+            accuracy: {}
+          - batch_size: 32
+            seq_len: 8192
+            status: active
+            perf:
+              prefill_time_to_first_token: 22465.0
+              decode_t/s/u: 13.29
+              decode_t/s: 425.2
+            accuracy: {}
+      bh_galaxy_perf:
+        entries:
+          - batch_size: 1
+            seq_len: 8192
+            status: active
+            perf:
+              prefill_time_to_first_token: 1670.0
+              decode_t/s/u: 14.78
+              decode_t/s: 14.78
+            accuracy: {}
+          - batch_size: 32
+            seq_len: 8192
+            status: active
+            perf:
+              prefill_time_to_first_token: 22465.0
+              decode_t/s/u: 13.29
+              decode_t/s: 425.2
+            accuracy: {}
   qwq-32b:
     aliases: ["QwQ-32B", "Qwen/QwQ-32B"]
     skus:

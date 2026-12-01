@@ -49,6 +49,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_DEVICE_TOKEN_FEEDBACK  | greedy ids merged and fed back on device   | 1       |
 | QWEN38_DEVICE_SAMPLING        | sampled tokens drawn on device (vLLM)      | 0       |
 | QWEN38_HF_OVERRIDES           | RoPE without vLLM (none: config.json's)    | YaRN    |
+| QWEN38_MROPE_POSITIONS_FACTOR | YaRN range from N x original positions     | 4       |
 | QWEN38_PREFIX_CACHE           | prefix caching on the vLLM server          | 0       |
 | QWEN38_PREFIX_CACHE_SNAPSHOTS | GDN / PLE state snapshots per user (cache) | 4       |
 | QWEN38_SPEC_GDN_SCAN          | verify rows: GDN scan, PLE, attn proj      | 1       |
@@ -71,6 +72,10 @@ are reported, and must stay unset (bf16 state disables the fused GDN decode and 
 Without QWEN38_HF_OVERRIDES the bench, demo and tests run the model card's YaRN (DEFAULT_HF_OVERRIDES), as the serving
 spec's --hf-overrides does; QWEN38_HF_OVERRIDES=none runs config.json's plain RoPE. vLLM passes its own hf_config, which
 the model takes as it is (the default is not compared with it).
+
+The YaRN correction range is not part of those parameters: it is computed from QWEN38_MROPE_POSITIONS_FACTOR x
+original_max_position_embeddings in every entry point, the vLLM server included. 4 is what vLLM 0.30, the server of the
+GPU references, computes (dims 16-24); 1 is HF Transformers' own range (dims 14-22).
 
 The defaults are what serving runs, so the serving spec sets none of these and the bench, demo and server agree without
 any variable; a variable is for an experiment against that default.
@@ -176,6 +181,15 @@ SPLIT_KEEP_MAX_EXTRA_S_ENV = "QWEN38_SPLIT_KEEP_MAX_EXTRA_S"
 SPLIT_KEEP_REUSE_ENV = "QWEN38_SPLIT_KEEP_REUSE"
 TRACE_REGION_SIZE_ENV = "QWEN38_TRACE_REGION_SIZE"
 HF_OVERRIDES_ENV = "QWEN38_HF_OVERRIDES"
+# The position count the YaRN correction range is computed from, as a multiple of the override's
+# original_max_position_embeddings (the range: the dims whose frequency is blended between the plain one and the plain
+# one / factor). vLLM's MRotaryEmbedding enlarges the positions it is given 4 times for its cos / sin cache and its
+# YaRN reads the enlarged count, so the served override (factor 4 over 262,144) gives dims (16, 24) there. HF
+# Transformers computes the range from original_max_position_embeddings itself: (14, 22). The two differ in inv_freq of
+# dims 15-23, at every context length. 4 by default: the GPU references were served by vLLM 0.30. 1 is HF's range
+# (from 0.32 on vLLM has the multiple as mrope_positions_factor and passes 1 unless video pruning is on).
+MROPE_POSITIONS_FACTOR_ENV = "QWEN38_MROPE_POSITIONS_FACTOR"
+MROPE_POSITIONS_FACTORS = (1, 4)
 # Device token feedback: the decode step's greedy ids merged on device and fed to the next step through one token-id
 # tensor every QSA width's trace shares; the host writes ids only when they differ (RunConfig.device_token_feedback).
 DEVICE_TOKEN_FEEDBACK_ENV = "QWEN38_DEVICE_TOKEN_FEEDBACK"
@@ -340,6 +354,7 @@ SWITCH_ENVS = (
     SPLIT_KEEP_REUSE_ENV,
     TRACE_REGION_SIZE_ENV,
     HF_OVERRIDES_ENV,
+    MROPE_POSITIONS_FACTOR_ENV,
     GDN_STATE_BF16_ENV,
     GDN_DECODE_BF16_ENV,
     SPARSE_FABRIC2D_ENV,
@@ -375,6 +390,7 @@ DEFAULT_HF_OVERRIDES = (
 )
 # QWEN38_HF_OVERRIDES=none: config.json's RoPE (plain, 262,144 positions), e.g. to compare with the checkpoint as shipped.
 HF_OVERRIDES_NONE = "none"
+DEFAULT_MROPE_POSITIONS_FACTOR = 4
 
 # 700 MB: the decode traces of every QSA width a 200K context can take (75-83 MiB per width, 655 MiB for the 8 widths,
 # measured 2026-11-09), as the serving spec reserves (tt-inference-server override_tt_config trace_region_size).
@@ -563,6 +579,15 @@ def run_hf_overrides(environ=None):
     if raw.strip().lower() == HF_OVERRIDES_NONE:
         return None, "config.json"
     return raw, HF_OVERRIDES_ENV
+
+
+def mrope_positions_factor(environ=None):
+    """The multiple of original_max_position_embeddings the YaRN correction range is computed from
+    (QWEN38_MROPE_POSITIONS_FACTOR): 4 when unset, or 1; another value raises."""
+    n = env_int(MROPE_POSITIONS_FACTOR_ENV, DEFAULT_MROPE_POSITIONS_FACTOR, environ)
+    if n not in MROPE_POSITIONS_FACTORS:
+        raise ValueError(f"{MROPE_POSITIONS_FACTOR_ENV}={n}: expected 4 (vLLM's range, the default) or 1 (HF's)")
+    return n
 
 
 def trace_region_size(environ=None):
@@ -780,6 +805,8 @@ class RunConfig:
     ple_tap_chain: bool = False
     # The QSA decode / verify block scores as two width-split matmuls (QSA_FAST_SCORES_ENV).
     qsa_fast_scores: bool = True
+    # The YaRN correction range from this many times original_max_position_embeddings (MROPE_POSITIONS_FACTOR_ENV).
+    mrope_positions_factor: int = DEFAULT_MROPE_POSITIONS_FACTOR
 
     @classmethod
     def from_env(cls, environ=None):
@@ -858,6 +885,7 @@ class RunConfig:
             verify_gdn_cast_once=env_flag(VERIFY_GDN_CAST_ONCE_ENV, default=True, environ=environ),
             ple_tap_chain=env_flag(PLE_TAP_CHAIN_ENV, environ=environ),
             qsa_fast_scores=env_flag(QSA_FAST_SCORES_ENV, default=True, environ=environ),
+            mrope_positions_factor=mrope_positions_factor(environ),
         )
 
     def apply_to_args(self, args):
@@ -996,6 +1024,11 @@ def _boundary_mode(layer):
     return "off" if boundary is None else boundary.mode
 
 
+def _yarn_range(rope):
+    correction_range = getattr(rope, "correction_range", None)
+    return "n/a" if correction_range is None else "-".join(map(str, correction_range))
+
+
 def active_config(model, traced, sample_on_device=False):
     """What the built model runs, read from its layers (so a test that changes a layer shows here too).
     traced: the decode replays captured traces. sample_on_device: tokens are selected on the device."""
@@ -1095,6 +1128,8 @@ def active_config(model, traced, sample_on_device=False):
         "max_seq_len": args.max_seq_len,
         "layers": model.n_layers,
         "rope": f"{args.rope.rope_type}({getattr(args, 'rope_parameters_source', '?')})",
+        # The YaRN correction range of the built RoPE (low-high, MROPE_POSITIONS_FACTOR_ENV), n/a for plain RoPE.
+        "yarn_range": _yarn_range(args.rope),
     }
     mtp = getattr(model, "mtp", None)
     if mtp is not None:  # the draft head's fuse arithmetic (Task 143), read from the built head; only with a head

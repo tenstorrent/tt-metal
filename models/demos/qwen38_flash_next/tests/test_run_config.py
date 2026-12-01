@@ -83,6 +83,7 @@ def test_defaults_without_any_variable():
         "verify_gdn_cast_once": True,
         "ple_tap_chain": False,
         "qsa_fast_scores": True,
+        "mrope_positions_factor": 4,
     }
     assert rc.trace_region_size({}) == rc.DEFAULT_TRACE_REGION_SIZE == 700 << 20
     assert rc.hf_overrides({}) is None
@@ -311,6 +312,18 @@ def test_runs_without_vllm_default_to_the_served_yarn():
     assert rc.run_hf_overrides({rc.HF_OVERRIDES_ENV: '{"x": 1}'}) == ('{"x": 1}', rc.HF_OVERRIDES_ENV)
 
 
+def test_the_yarn_correction_range_switch(expect_error):
+    """QWEN38_MROPE_POSITIONS_FACTOR: 4 (vLLM's range, the default) or 1 (HF's); anything else raises."""
+    assert rc.MROPE_POSITIONS_FACTOR_ENV in rc.SWITCH_ENVS
+    assert rc.mrope_positions_factor({}) == RunConfig().mrope_positions_factor == 4
+    for raw, factor in (("4", 4), ("1", 1)):
+        assert rc.mrope_positions_factor({rc.MROPE_POSITIONS_FACTOR_ENV: raw}) == factor
+        assert RunConfig.from_env({rc.MROPE_POSITIONS_FACTOR_ENV: raw}).mrope_positions_factor == factor
+    for raw, message in (("2", "expected 4"), ("0", "expected 4"), ("hf", "an integer"), ("", "set but empty")):
+        with expect_error(ValueError, message):
+            RunConfig.from_env({rc.MROPE_POSITIONS_FACTOR_ENV: raw})
+
+
 def test_the_default_yarn_is_the_serving_specs():
     """DEFAULT_HF_OVERRIDES is the model card's override, the one the serving spec passes as --hf-overrides."""
     # The repos side by side (tt-metal and tt-inference-server checkouts in one directory), as in the workspace.
@@ -463,7 +476,9 @@ def _layer(linear, decode_fused=False, ple=None, kv_dtype=None, sparse_prefill=F
 
 def _model(layers, slots=True):
     args = SimpleNamespace(
-        max_seq_len=204800, rope=SimpleNamespace(rope_type="yarn"), rope_parameters_source="QWEN38_HF_OVERRIDES"
+        max_seq_len=204800,
+        rope=SimpleNamespace(rope_type="yarn", correction_range=(16, 24)),
+        rope_parameters_source="QWEN38_HF_OVERRIDES",
     )
     return SimpleNamespace(
         layers=layers,
@@ -541,9 +556,13 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "max_seq_len": 204800,
         "layers": 4,
         "rope": "yarn(QWEN38_HF_OVERRIDES)",
+        "yarn_range": "16-24",
         "tt_metal": "abc1234567",
     }
     assert rc.describe(config).startswith("Flash-Next config: traced_decode=on sample_on_device=off layout=slot ")
+    plain = _model(_cycle())
+    plain.args.rope = SimpleNamespace(rope_type="default", correction_range=None)
+    assert rc.active_config(plain, traced=True)["yarn_range"] == "n/a"
 
 
 def test_the_line_shows_the_mtp_heads_precision(monkeypatch):

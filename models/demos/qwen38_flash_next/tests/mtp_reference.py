@@ -30,6 +30,8 @@ from transformers.cache_utils import DynamicCache
 from transformers.masking_utils import create_causal_mask
 from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
 
+from models.demos.qwen38_flash_next.tt.rope import hf_rope_config
+
 VARIANTS = ("per_stream", "stream_mean", "per_stream_full_norm")
 MTP_PREFIX = "mtp."
 
@@ -58,7 +60,7 @@ class MtpHead(nn.Module):
         self.fc_hidden = nn.Linear(H, H, bias=False)
         self.layer = hf.Qwen4ExpTextDecoderLayer(cfg, 0)
         self.hyper_connection_mixer = hf.Qwen4ExpTextGatedResidual(cfg, use_combine=False)
-        self.rotary_emb = hf.Qwen4ExpTextRotaryEmbedding(cfg)
+        self.rotary_emb = hf.Qwen4ExpTextRotaryEmbedding(hf_rope_config(cfg))  # the served YaRN correction range
 
     @staticmethod
     def module_name(key):

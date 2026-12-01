@@ -47,15 +47,14 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
         max_batch_size=1,
         max_seq_len=2048,
         hf_config=None,
-        yarn_correction_max_position=None,
         run_config=None,
         **kwargs,
     ):
         """hf_config: the served config (vLLM's model_config.hf_config, --hf-overrides applied). Its text
         rope_parameters replace config.json's; without it, QWEN38_HF_OVERRIDES (same JSON as --hf-overrides) does, else the
         model card's YaRN the server runs (QWEN38_HF_OVERRIDES=none: config.json's RoPE).
-        yarn_correction_max_position: see RopeConfig.from_text_config (None: HF's correction range).
-        run_config: the switches the model is built with (tt/run_config.py); RunConfig.from_env() when None."""
+        run_config: the switches the model is built with (tt/run_config.py); RunConfig.from_env() when None. Its
+        mrope_positions_factor sets the YaRN correction range (RopeConfig.from_text_config)."""
         self.run_config = RunConfig.from_env() if run_config is None else run_config
         self._served_rope_parameters = None if hf_config is None else dict(hf_config.get_text_config().rope_parameters)
         # max_batch_size is the batch per device, i.e. users per mesh row: the qwen36 blocks size the KV cache and
@@ -98,7 +97,7 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
 
         # RoPE: Qwen36ModelArgs has read rope_theta, rope_head_dim and mrope_section from the served parameters;
         # inv_freq and the YaRN attention scaling come from here.
-        self.rope = RopeConfig.from_text_config(text_config, correction_max_position=yarn_correction_max_position)
+        self.rope = RopeConfig.from_text_config(text_config, positions_factor=self.run_config.mrope_positions_factor)
         assert self.rope.dim == self.rope_head_dim, f"rope dim {self.rope.dim} != rope_head_dim {self.rope_head_dim}"
         assert self.rope.theta == self.rope_theta, f"rope theta {self.rope.theta} != rope_theta {self.rope_theta}"
         self.rope_attention_scaling = self.rope.attention_scaling
