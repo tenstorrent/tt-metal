@@ -377,6 +377,9 @@ def test_shape_map(monkeypatch):
                                     c: [[int(pw[c][a._core_index(m)][i]) for i in (11, 19)] for m in A.MERGE]
                                     for c in st.topo.chips
                                 }
+                                # (the root's words of the MLP transport behind P2: the stamps of the fetch that
+                                # rides in P2 on the root's site cores, Stack's append_riding)
+                                stamps_all[(live, k, "p2mt")] = [[five(mt, mw, root, (x, y)) for x in range(12)] for y in range(10)]
                                 stamps_all[(live, k, "p2ops")] = {
                                     tuple(c): tuple(list(v) for v in g) for c, g in getattr(a, "col_groups", {}).items()
                                 }
