@@ -1,0 +1,59 @@
+{
+ "status": "done",
+ "summary": "VAE tile overlap 32 (H3_VAE_TILE_OVERLAP=32) passes the written rule on 20 of 20 pairs at 10 s (decode 1.30 -> 1.12 s, 0.18 s saved; shimmer +2.5% mean, worst clip +8.0%; VBench within 0.2%; no seam) and at 4 s (0.65 -> 0.54 s, 0.11 s saved; shimmer +4.4%, worst clip +12.5%); it goes to the user as a proposal for his stream workers with the open condition of his own look at the pairs. lofi misses at both lengths on the shimmer worst tenth (+12.3% / +33.3% at 10 s, +14.2% / +41.9% at 4 s; limits +10% / +25%) for 0.08 s and 0.04 s a clip; lofi VBench at 10 s: @LOFI10@ At 4 s: @LOFI4@ Added block: served ddds against all-dense dddd on the same 20 seeds has +17.6% shimmer at 10 s and +10.6% at 4 s, higher on 20 of 20 seeds. The clips were sent a clean prompt (the case's video text only). 4 blx04 jobs (834, 843, 860, 867), 22.9 box-minutes. 10 s clip 9.45 s against the 3.7 s target; with overlap 32 the gap left is 5.57 s.",
+ "no_push": "a measure only; no code change, nothing goes to ltx-rt",
+ "outcome": "kept",
+ "artifacts": [
+  "/home/smarton/fasth3/private/streaming/vae-cuts/TABLE.txt",
+  "/home/smarton/fasth3/private/streaming/vae-cuts/pairs/",
+  "/home/smarton/fasth3/private/streaming/vae-cuts/AMENDMENT.txt",
+  "/home/smarton/fasth3/private/streaming/vae-cuts/verdict.json",
+  "/home/smarton/fasth3/private/streaming/vae-cuts/dddd-vs-ddds-10s.txt",
+  "/home/smarton/fasth3/private/streaming/vae-cuts/dddd-vs-ddds-4s.txt",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1081/NOTES.md"
+ ],
+ "metrics": {
+  "overlap32_10s_decode_s": "1.30 -> 1.12",
+  "overlap32_10s_saved_s": 0.18,
+  "overlap32_10s_psnr_db": 41.39,
+  "overlap32_10s_shimmer_p90_change": "+2.5% mean, +8.0% worst clip",
+  "overlap32_4s_decode_s": "0.65 -> 0.54",
+  "overlap32_4s_saved_s": 0.11,
+  "overlap32_4s_psnr_db": 41.44,
+  "overlap32_4s_shimmer_p90_change": "+4.4% mean, +12.5% worst clip",
+  "lofi_10s_saved_s": 0.08,
+  "lofi_10s_shimmer_p90_change": "+12.3% mean, +33.3% worst clip",
+  "lofi_4s_saved_s": 0.04,
+  "lofi_4s_shimmer_p90_change": "+14.2% mean, +41.9% worst clip",
+  "ddds_vs_dddd_10s_shimmer_p90": "0.0906 against 0.0771 (+17.6%)",
+  "ddds_vs_dddd_4s_shimmer_p90": "0.0748 against 0.0677 (+10.6%)",
+  "clip_10s_s": 9.45,
+  "gap_left_to_3.7s_with_overlap32_s": 5.57,
+  "device_jobs": "834, 843, 860, 867",
+  "box_minutes": 22.9,
+  "prompt": "clean prompt"
+ },
+ "cells": {
+  "overlap32-10s-20seeds": "PASS on 20 of 20 pairs: decode 1.30 -> 1.12 s, PSNR 41.39 dB, shimmer +2.5% mean / +8.0% worst clip, VBench -0.19% at worst, background 8 of 20 count and swims on 0",
+  "overlap32-4s-20seeds": "PASS on 20 of 20 pairs: decode 0.65 -> 0.54 s, PSNR 41.44 dB, shimmer +4.4% mean / +12.5% worst clip, VBench -0.02% at worst, background 7 of 20 count and swims on 0",
+  "lofi-10s": "MISS on 4 of 4 pairs: shimmer +12.3% mean / +33.3% worst clip; decode 1.31 -> 1.23 s; VBench: @LOFI10@",
+  "lofi-4s": "MISS on 4 of 4 pairs: shimmer +14.2% mean / +41.9% worst clip; decode 0.63 -> 0.59 s; VBench: @LOFI4@",
+  "dddd-vs-ddds-10s-20seeds": "shimmer_p90 dddd 0.0771, ddds 0.0906 (+17.6%), ddds higher on 20 of 20 seeds; background 8 of 20 count, swims on 0",
+  "dddd-vs-ddds-4s-20seeds": "shimmer_p90 dddd 0.0677, ddds 0.0748 (+10.6%), ddds higher on 20 of 20 seeds; background 7 of 20 count, swims on 0"
+ },
+ "tried": [
+  {"title": "H3_VAE_TILE_OVERLAP=32, 10 s, 20 seeds", "outcome": "kept", "result": "PASS; 0.18 s saved a clip; proposal with the open condition of the user's look"},
+  {"title": "H3_VAE_TILE_OVERLAP=32, 4 s, 20 seeds", "outcome": "kept", "result": "PASS; 0.11 s saved a clip; proposal with the open condition of the user's look"},
+  {"title": "H3_VAE_DECODER_MM_FIDELITY=lofi, 10 s, 4 pairs", "outcome": "rejected", "result": "MISS on shimmer (+12.3% mean, +33.3% worst clip) for 0.08 s"},
+  {"title": "H3_VAE_DECODER_MM_FIDELITY=lofi, 4 s, 4 pairs", "outcome": "rejected", "result": "MISS on shimmer (+14.2% mean, +41.9% worst clip) for 0.04 s"}
+ ],
+ "context_gaps": [
+  "The job logs and clip meta files do not record the prompt string, so the clean-prompt answer to message id 2142 comes from the driver and the case file, not from a log."
+ ],
+ "followups": [
+  {
+   "title": "Stream workers: turn on H3_VAE_TILE_OVERLAP=32 for Mystic stream clips once the user has looked at the pairs",
+   "spec": "Default-on change named by task #1081 (FastH3): cells overlap32-10s-20seeds and overlap32-4s-20seeds passed /home/smarton/fasth3/private/streaming/cuts/RULE.txt on 20 of 20 pairs each (table /home/smarton/fasth3/private/streaming/vae-cuts/TABLE.txt; pairs /home/smarton/fasth3/private/streaming/vae-cuts/pairs/). Open condition: the user's look at the pairs. Only after his yes: set H3_VAE_TILE_OVERLAP=32 in the environment of the user's stream workers (read when the model loads; default 64; video decode 1.30 -> 1.12 s on a 10 s clip, 0.65 -> 0.54 s on a 4 s clip). Off switch: unset the variable and load the worker again. The stream path is the user's own work and sulphur sets none of these switches, so this is a setting on his workers, never a default of ours on ltx-rt. No code change, no device job. lofi stays off (missed on shimmer at both lengths)."
+  }
+ ]
+}

@@ -1,0 +1,45 @@
+VAE cuts on Mystic stream clips (task #1081), judged by /home/smarton/fasth3/private/streaming/cuts/RULE.txt: overlap 32 passes on 20 of 20 seeds at 10 s and at 4 s; lofi misses at both lengths.
+
+Every row: Mystic 0.25, start + last frame, 1344x768, 4 forwards, attention Sol (3 dense + 1 sparse forward), warm, blx04, ltx-rt ad0eadcc6592. export: x264 veryfast crf 17, no sharpen, from lossless frames. Each arm is set against the default decode of the same latents. The look was by AI on stills, not on playback.
+
+1. overlap32-10s-20seeds (H3_VAE_TILE_OVERLAP=32): PASS, judged 06:12 PST
+- Video decode 1.30 -> 1.12 s: 0.18 s saved a clip (task #1066 had 0.17 s on 4 clips).
+- PSNR 41.4 dB (a pair: 40.9 to 42.0), first pass only.
+- Shimmer worst tenth +2.5% mean, worst clip +8.0% (limits +10% / +25%). Fur-window noise +1.7%.
+- VBench: subject +0.02%, background -0.19%, imaging +0.00% (limit -1%).
+- Background measure: 8 of 20 pairs count (the other 12 have too little camera motion); swims on 0.
+- No tile seam at normal contrast or in the 8x crops (largest column step 0.59 levels). Sound identical sample for sample. Last frame 27.93 dB against 28.02 dB to the given frame.
+
+2. overlap32-4s-20seeds: PASS, judged 06:44 PST
+- Video decode 0.65 -> 0.54 s: 0.11 s saved a clip.
+- PSNR 41.4 dB (a pair: 40.6 to 42.1). Shimmer worst tenth +4.4% mean, worst clip +12.5%. Fur-window noise -1.9%.
+- VBench: subject +0.02%, background -0.02%, imaging -0.01%.
+- Background measure: 7 of 20 pairs count; swims on 0. No tile seam seen (largest column step 1.25 levels). Sound identical. Last frame 28.07 dB against 28.21 dB.
+
+Proposal for your stream workers, both lengths: set H3_VAE_TILE_OVERLAP=32 in the worker environment (read when the model loads; default 64). Off switch: unset the variable and load the worker again. Never a default of ours.
+open condition: the user's look at the pairs
+
+3. lofi-10s and lofi-4s (H3_VAE_DECODER_MM_FIDELITY=lofi, 4 pairs a length): MISS on shimmer, reported 04:36 PST
+- 10 s: shimmer worst tenth +12.3% mean, worst clip +33.3% (limits +10% / +25%); decode 1.31 -> 1.23 s, 0.08 s saved; PSNR 37.2 dB.
+- 4 s: +14.2% mean, worst clip +41.9%; decode 0.63 -> 0.59 s, 0.04 s saved.
+- VBench at 10 s: @LOFI10@
+- VBench at 4 s: @LOFI4@
+- Proposal: lofi stays off. No wider lofi check is planned: it saves under 0.1 s a clip.
+
+4. Added block (message id 2086): the served ddds clip against the all-dense 4-forward clip (dddd), same 20 seeds
+- 10 s (03:49 PST): shimmer worst tenth 0.0771 dddd against 0.0906 ddds (+17.6%); ddds is higher on 20 of 20 seeds. Background: 8 of 20 pairs count, ddds swims on 0. All dense costs 0.47 s more denoise a clip.
+- 4 s (02:54 PST): 0.0677 against 0.0748 (+10.6%); ddds higher on 20 of 20 seeds. Background: 7 of 20 pairs count, swims on 0. All dense costs 0.05 s more.
+- So the sparse last forward adds shimmer beyond the rule's limits at both lengths; overlap 32 does not.
+
+Gap: the 10 s clip takes 9.45 s with a full text encode on every clip (9.16 s as timed in job 834, which ran with prompt reuse on) against the 3.7 s target. Overlap 32 takes 0.18 s off; the gap left is 5.57 s. Other open cuts, none measured together with it: 2 dense forwards instead of 3, 0.52 s (task #1065, passed); low-res first 2 forwards, 1.59 s (task #1072, quality verdict open).
+
+Prompt: clean prompt. Every clip was sent only the case's video text, for example "A bright, high-quality 3D animated commercial shot set inside the bright, spacio" (hedgehog); no 'Reference sheet' block and no lock line. This is read from the driver (tt-project/t1081/drive_t1081.py line 338) and the case file; the job logs do not print the prompt. The lofi clips reuse task #1066's latents, which were sent the same three texts.
+
+Paths
+- Table: /home/smarton/fasth3/private/streaming/vae-cuts/TABLE.txt
+- Pairs: /home/smarton/fasth3/private/streaming/vae-cuts/pairs/ (30 playable side-by-side mp4s, default left and arm right, one fitted to 1280 px and one 1:1 centre crop per prompt and length; stills of all 48 pairs in pairs/stills/)
+- ddds against dddd: /home/smarton/fasth3/private/streaming/vae-cuts/dddd-vs-ddds-10s.txt and dddd-vs-ddds-4s.txt
+
+Jobs: blx04 834, 843, 860 and 867, 22.9 box-minutes in all, each 600 s at most and preemptable.
+
+Not done: a look by a person; overlap 32 together with the other open cuts; lofi on more than 4 clips a length; any 8-forward clip (message id 2074); the background measure on the pairs with too little camera motion (12 of 20 at 10 s, 13 of 20 at 4 s). The 20 clips of a length share 4 start and last frames and 3 prompts, so they vary by start noise only.

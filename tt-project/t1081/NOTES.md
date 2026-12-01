@@ -113,11 +113,20 @@ Rule: /home/smarton/fasth3/private/streaming/cuts/RULE.txt + /home/smarton/fasth
   40 rows each are in.
 - Overlap cells at 04:38 PST: OPEN, no miss so far, VBench on 7 of 20 pairs (10 s) and 1 of 20 (4 s; its control rows went first).
 
+## State, 07:10 PST 12-01 (run 3982)
+- cells1081 ended 06:46 PST: all six cell notes are sent (overlap32-10s-20seeds PASS 06:12 PST, overlap32-4s-20seeds PASS
+  06:44 PST, lofi-10s and lofi-4s MISS 04:36 PST, dddd-vs-ddds 4 s 02:54 PST and 10 s 03:49 PST). Texts: data/t1081/<cell>.note.
+- Left: 11 lofi VBench rows of the detached scoring (score1081 of run 3943; 85 of 96 rows at 07:03 PST, likely end 07:35 PST).
+  They change no verdict (a miss on shimmer stands whatever VBench says).
+- Message id 2142 (prompt check): clean prompt. drive_t1081.py line 338 sends CASES[case]["video_prompt"]; cases.json (the same
+  three texts as t1066's) holds no 'Reference sheet' block and no lock line. Job logs and meta files do not record the prompt.
+- data/t1081/jit removed 07:06 PST (no device job is left); the data folder is 13 G.
+- The last step is model-free: finish1081.sh (the hand-off's on_pass_cmd) judges once more, checks the four verdict lines, fills
+  the lofi VBench lines into final1081.json + final1081.msg.txt and writes the done hand-off; it posts one note and removes
+  data/t1081/tmp. Wait check: `probe1081.sh report` (the scoring's end, or 07:42 PST).
+
 ## Next
-1. Final wake: `cat data/t1081/*.sent` markers, `tail tt-project/state/runs/3962/cells1081.log`; run
-   `fasth3-cpu $PY -I tt-project/t1081/score1081.py judge` once more, read TABLE.txt's cell lines, post any cell note cells1081 did
-   not send (an interim one says so), `ttp obligation progress o350`.
-2. Cleanup: data/t1081/jit (no device job is left), data/t1081/tmp; lossless copies stay while pairs or scores may be redone
-   (data under 20 G); tp-commit --check; result.json with `message` (table path, pairs path, per-cell verdicts and numbers, proposal
-   text for each pass), `cells`, `no_push`, job ids (834, 843, 860, 867), box-minutes (22.9), follow-ups (default-on proposal for
-   each pass, wider lofi check; a `continue:` only if VBench rows are still missing).
+1. Only if finish1081.sh exits 1 (a verdict line changed or the table is missing): read its output, run
+   `fasth3-cpu python_env/bin/python -I tt-project/t1081/score1081.py judge`, read TABLE.txt's cell lines and hand off by hand
+   from final1081.json and final1081.msg.txt.
+2. Lossless copies (data/t1081/exports, 9.4 G) stay while the user's look at the pairs is open; machine change #6794 names the folder.
