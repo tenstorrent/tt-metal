@@ -136,6 +136,17 @@ inline void llk_unpack_tilizeA_B_mop_config(const ckernel::TensorShape tensor_sh
     _llk_unpack_tilizeA_B_mop_config_<neginf_srcA, reload_srcB, zero_srcA, zero_srcA_reduce>(tensor_shape);
 }
 
+// Old-argument form, kept for kernels outside this repo.
+template <
+    bool neginf_srcA = false,
+    std::uint32_t reload_srcB = false,
+    bool zero_srcA = false,
+    bool zero_srcA_reduce = false>
+inline void llk_unpack_tilizeA_B_mop_config(const std::uint32_t num_faces) {
+    llk_unpack_tilizeA_B_mop_config<neginf_srcA, reload_srcB, zero_srcA, zero_srcA_reduce>(
+        ckernel::make_tensor_shape_from_legacy(ckernel::MAX_FACE_R_DIM, num_faces));
+}
+
 /**
  * Initialize the unpacker for the combined tilize-A / unpack-B operation.
  *

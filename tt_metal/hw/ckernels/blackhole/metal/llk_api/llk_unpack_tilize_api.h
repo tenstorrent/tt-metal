@@ -51,6 +51,41 @@ inline void llk_unpack_tilize_impl(
     WAYPOINT("UPTD");
 }
 
+// Old-argument forms, kept for the experimental/2_0 callers and kernels outside this repo.
+// A narrow tile is one face wide; otherwise the flat face count maps as in make_tensor_shape_from_legacy.
+inline ckernel::TensorShape tensor_shape_from_legacy_tilize(
+    const std::uint32_t face_r_dim, const bool narrow_tile, const std::uint32_t num_faces) {
+    return narrow_tile ? ckernel::make_tensor_shape(face_r_dim, ckernel::MAX_FACE_C_DIM, num_faces, 1)
+                       : ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces);
+}
+
+inline void llk_unpack_tilize_init_impl(
+    const std::uint32_t src_format,
+    const std::uint32_t dst_format,
+    const std::uint32_t ct_dim,
+    const std::uint32_t face_r_dim,
+    const bool narrow_tile,
+    const std::uint32_t num_faces) {
+    llk_unpack_tilize_init_impl(
+        src_format, dst_format, ct_dim, tensor_shape_from_legacy_tilize(face_r_dim, narrow_tile, num_faces));
+}
+
+inline void llk_unpack_tilize_impl(
+    const std::uint32_t base_address,
+    const std::uint32_t tile_index,
+    const std::uint32_t src_format,
+    const std::uint32_t dst_format,
+    const std::uint32_t face_r_dim,
+    const std::uint32_t num_faces,
+    const bool narrow_tile) {
+    llk_unpack_tilize_impl(
+        base_address,
+        tile_index,
+        src_format,
+        dst_format,
+        tensor_shape_from_legacy_tilize(face_r_dim, narrow_tile, num_faces));
+}
+
 /**
  * Initialize the unpacker for a single-operand tilize operation.
  *
@@ -146,6 +181,13 @@ template <bool neginf_srcA = false, std::uint32_t reload_srcB = false, bool zero
 inline void llk_unpack_tilizeA_B_mop_config(const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE) {
     SAN_HOOK(unsupported());
     _llk_unpack_tilizeA_B_mop_config_<neginf_srcA, reload_srcB, zero_srcA, zero_srcA_reduce>(tensor_shape);
+}
+
+// Old-argument form, kept for kernels outside this repo.
+template <bool neginf_srcA = false, std::uint32_t reload_srcB = false, bool zero_srcA = false, bool zero_srcA_reduce = false>
+inline void llk_unpack_tilizeA_B_mop_config(const std::uint32_t num_faces) {
+    llk_unpack_tilizeA_B_mop_config<neginf_srcA, reload_srcB, zero_srcA, zero_srcA_reduce>(
+        ckernel::make_tensor_shape_from_legacy(ckernel::MAX_FACE_R_DIM, num_faces));
 }
 
 /**
