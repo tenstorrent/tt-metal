@@ -8,14 +8,11 @@ The teacher-forced tests force the same CoT and flow noise through both sides, s
 the device numerics of the vision tower, LM, expert and action projections.
 """
 
-import os
-
 import pytest
 import torch
 from loguru import logger
 from tokenizers import Tokenizer
 
-import ttnn
 from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS, TEMPERATURE
 from models.experimental.alpamayo2_edge.tests._util import PCC, full_depth_only, pcc
 from models.experimental.alpamayo2_edge.tests.capture import load
@@ -28,7 +25,6 @@ SEED = cases.SEED
 # Max Euclidean waypoint error against the official model with the same CoT and noise: about twice the worst measured
 # error (README), rounded up.
 POSITION_BOUND_M = 0.12
-LM_HEAD_DTYPES = {"bf8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16}
 
 
 def _assert_finite(**tensors: torch.Tensor) -> None:
@@ -46,13 +42,11 @@ def golden(official) -> dict:
     """The official outputs for the forced CoT on two samples, and the flow noise both sides start from."""
     return {
         "vision": official["vision"],
-        "cot_tokens": official["tokens"],
         "offsets": official["offsets"],
         "cot_logits": official["logits"][None],
         "noise": official["flow_x"][0],
         "actions": official["actions"],
         "xyz": official["xyz"],
-        "rot": official["rot"],
     }
 
 
@@ -105,7 +99,8 @@ def test_e2e_teacher_forced(device, cfg, sample_inputs, golden):
     run = model.run(inputs, forced_cot=forced, noise=noise, keep_intermediates=True)
     pred = run.prediction
 
-    _assert_finite(vision=run.vision_embeds, logits=run.cot.logits, actions=pred.actions, xyz=pred.xyz, rot=pred.rot)
+    # The PCC and position gates reject NaN in everything else.
+    _assert_finite(rot=pred.rot)
     assert torch.equal(pred.cot_tokens, forced[None])
     assert run.cot.offsets.tolist() == golden["offsets"][:1].tolist() == [seq + steps]
     assert pred.xyz.shape == (1, n, 3)
@@ -129,7 +124,7 @@ def test_e2e_teacher_forced(device, cfg, sample_inputs, golden):
         f"xyz PCC {pcc(golden['xyz'][:1], pred.xyz) * 100:.6f} %, max position error {error.max():.4f} m "
         f"at waypoint {int(error.argmax())}, final waypoint {error[-1]:.4f} m"
     )
-    _log_decode_quality("bf8 lm_head", _decode_quality(golden["cot_logits"], run.cot.logits))
+    _log_decode_quality("default lm_head", _decode_quality(golden["cot_logits"], run.cot.logits))
 
     assert_quality(golden["vision"], run.vision_embeds, pcc=PCC)
     # Step 0 is the prefill's last logits. Written so that a NaN PCC fails too.
@@ -143,33 +138,6 @@ def test_e2e_teacher_forced(device, cfg, sample_inputs, golden):
     again = model.infer(inputs, forced_cot=forced, noise=noise)
     assert torch.equal(again.actions, pred.actions)
     assert torch.equal(again.xyz, pred.xyz)
-
-
-@pytest.mark.timeout(1500)
-@pytest.mark.skipif(os.environ.get("ALPAMAYO_MEASURE") != "1", reason="a measurement; set ALPAMAYO_MEASURE=1 to run")
-@pytest.mark.parametrize("lm_head", list(LM_HEAD_DTYPES))
-def test_e2e_lm_head_decode_quality(device, cfg, sample_inputs, golden, lm_head):
-    """A measurement, not a gate: teacher-forced decode agreement and CoT time with the lm_head in bf8 or bf16.
-
-    The second run is timed, so the kernels are compiled and cached.
-    """
-    inputs = sample_inputs
-    forced = driving_text_cot(cfg)
-    noise = golden["noise"][:1]
-
-    model = Alpamayo2EdgeTT.from_pretrained(device, cfg, lm_head_dtype=LM_HEAD_DTYPES[lm_head])
-    model.run(inputs, forced_cot=forced, noise=noise, keep_intermediates=True)
-    run = model.run(inputs, forced_cot=forced, noise=noise, keep_intermediates=True)
-
-    _assert_finite(logits=run.cot.logits, xyz=run.prediction.xyz)
-    assert torch.equal(run.prediction.cot_tokens, forced[None])
-    step_pccs = torch.tensor([pcc(golden["cot_logits"][:, t], run.cot.logits[:, t]) for t in range(forced.shape[0])])
-    logger.info(
-        f"{lm_head} lm_head: warm timings "
-        + ", ".join(f"{k} {v:.2f} s" for k, v in run.timings.items())
-        + f"; decode logits PCC min {step_pccs.min() * 100:.4f} %, mean {step_pccs.mean() * 100:.4f} %"
-    )
-    _log_decode_quality(f"{lm_head} lm_head", _decode_quality(golden["cot_logits"], run.cot.logits))
 
 
 @pytest.mark.timeout(1500)

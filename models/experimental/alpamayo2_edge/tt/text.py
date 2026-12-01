@@ -33,7 +33,7 @@ from models.tt_dit.layers.linear import Linear
 from models.tt_dit.layers.module import Module
 from models.tt_dit.utils import tensor
 
-STATE_CONVERSION = StateConversion(
+COSMOS3_TEXT_STATE_CONVERSION = StateConversion(
     rename=[
         (r"^embed_tokens\.", r"token_embedding."),
         (r"^layers\.([0-9]+)\.self_attn\.([qkvo])_proj\.", r"layers.\1.attn.\2_proj."),
@@ -73,15 +73,15 @@ class AlpamayoCache(Cache):
         super().__init__(device=device, size=size, batch_size=batch_size)
 
     @staticmethod
-    def size_for(max_prompt: int, *, max_new_tokens: int, action_rows: int) -> int:
-        """Rows for a prompt of up to `max_prompt` tokens, `max_new_tokens` CoT tokens and the expert's action rows.
+    def size_for(prompt_len: int, *, max_new_tokens: int, action_rows: int) -> int:
+        """Rows for a `prompt_len`-token prompt, `max_new_tokens` CoT tokens and the expert's action rows.
 
         `Cache.prefill` writes the prompt padded to a multiple of 128 rows, and the action rows start at the CoT
         prefix rounded up to a tile.
         """
         rows = max(
-            round_up(max_prompt, MAX_CHUNK_SIZE),
-            round_up(max_prompt + max_new_tokens, ttnn.TILE_SIZE) + action_rows,
+            round_up(prompt_len, MAX_CHUNK_SIZE),
+            round_up(prompt_len + max_new_tokens, ttnn.TILE_SIZE) + action_rows,
         )
         return round_up(rows, WORKAROUND_MIN_DECODE_CHUNK_SIZE)
 
@@ -101,9 +101,6 @@ class AlpamayoCache(Cache):
 
     def repeat_to(self, batch: int) -> AlpamayoCache:
         """A copy of this single-sequence cache for `batch` samples, at the same position."""
-        if self.batch_size != 1:
-            msg = f"only a single-sequence cache can be repeated, this one holds {self.batch_size}"
-            raise ValueError(msg)
         out = AlpamayoCache(device=self._device, size=self.size, batch_size=batch)
         try:
             for layer in self._k_cache:
@@ -181,16 +178,14 @@ class TtLanguageModel(TransformerEncoder):
     @staticmethod
     def convert_state(lm: dict[str, torch.Tensor], head: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Checkpoint `vlm.model.language_model.*` and `vlm.lm_head.*` tensors, prefixes stripped -> our keys."""
-        return {**STATE_CONVERSION.convert(lm), **{f"final_linear.{k}": v for k, v in head.items()}}
+        return {**COSMOS3_TEXT_STATE_CONVERSION.convert(lm), **{f"final_linear.{k}": v for k, v in head.items()}}
 
     @classmethod
-    def from_checkpoint(
-        cls, cfg: Alpamayo2EdgeConfig, *, device: ttnn.Device, lm_head_dtype: ttnn.DataType = LM_HEAD_DTYPE
-    ) -> TtLanguageModel:
+    def from_checkpoint(cls, cfg: Alpamayo2EdgeConfig, *, device: ttnn.Device) -> TtLanguageModel:
         """The LM at `cfg.text.layers`, with `vlm.model.language_model.*` and `vlm.lm_head.*` loaded."""
         lm_state = load_weights(cfg.model_dir, "vlm.model.language_model.", num_layers=cfg.text.layers)
         head = load_weights(cfg.model_dir, "vlm.lm_head.")
-        lm = cls(cls.config_from(cfg.text), device=device, lm_head_dtype=lm_head_dtype)
+        lm = cls(cls.config_from(cfg.text), device=device)
         lm.load_torch_state_dict(cls.convert_state(lm_state, head))
         return lm
 

@@ -15,24 +15,16 @@ from loguru import logger
 
 from models.experimental.alpamayo2_edge.common.action import action_to_traj
 from models.experimental.alpamayo2_edge.common.weights import load_weights
-from models.experimental.alpamayo2_edge.tests._util import PCC, pcc
-from models.experimental.alpamayo2_edge.tests.capture import load
+from models.experimental.alpamayo2_edge.tests._util import PCC, checkpoint_only, pcc
 from models.experimental.alpamayo2_edge.tt.action import TtActionInProj
-from models.experimental.alpamayo2_edge.validation import cases
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.check import assert_quality
 
 
-@pytest.fixture(scope="module")
-def in_proj_weights(model_dir):
-    return load_weights(model_dir, "expert.action_in_proj.")
-
-
-def test_in_proj(device, cfg, weights, in_proj_weights):
-    captured = load(cases.BLOCKS, weights)["in_proj"]
-    features, golden = captured["features"], captured["out"]
+def test_in_proj(device, cfg, model_dir, blocks):
+    features, golden = blocks["in_proj"]["features"], blocks["in_proj"]["out"]
     in_proj = TtActionInProj(cfg.action, cfg.expert.hidden, device=device)
-    in_proj.load_torch_state_dict(TtActionInProj.convert_state(in_proj_weights))
+    in_proj.load_torch_state_dict(TtActionInProj.convert_state(load_weights(model_dir, "expert.action_in_proj.")))
     tt_features = tensor.from_torch(features, device=device)
     out = tensor.to_torch(in_proj.forward(tt_features))
 
@@ -42,16 +34,6 @@ def test_in_proj(device, cfg, weights, in_proj_weights):
     )
     assert out.shape == golden.shape
     assert_quality(golden, out, pcc=PCC, ccc=PCC)
-
-
-@pytest.fixture
-def checkpoint_only(weights):
-    if weights != "checkpoint":
-        pytest.skip(
-            f"the flow of random weights is chaotic: a {cases.FLOW_NOISE:.1%} per-step velocity error moves the "
-            "official model's own 10-step actions below the PCC floor on them, at every captured depth (the capture "
-            "checks it), so the closed loop would measure the weights, not the port"
-        )
 
 
 @pytest.mark.timeout(1500)
@@ -70,8 +52,12 @@ def test_velocity_every_step(action_path, expert_setup, official):
         assert_quality(golden[:1], v, pcc=PCC, ccc=PCC)
 
 
+# The flow of random weights is chaotic: a `cases.FLOW_NOISE` per-step velocity error moves the official model's own
+# 10-step actions below the PCC floor on them, at every captured depth (the capture checks it), so the closed loop
+# would measure the weights, not the port.
+@checkpoint_only
 @pytest.mark.timeout(1500)
-def test_actions_10_steps(checkpoint_only, cfg, sample_inputs, action_path, expert_setup, official):
+def test_actions_10_steps(cfg, sample_inputs, action_path, expert_setup, official):
     inputs = sample_inputs
     acfg = cfg.action
     cache, frame, prefix_len = expert_setup

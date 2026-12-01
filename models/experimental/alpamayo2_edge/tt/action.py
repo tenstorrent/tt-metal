@@ -68,8 +68,8 @@ class TtActionInProj(Module):
     def convert_state(in_proj: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Checkpoint `expert.action_in_proj.*` tensors, prefix stripped -> our keys.
 
-        `encoder.trunk` indices count the SiLUs: Linear 0, SiLU 1, then block i at RMSNorm 2 + 3i, Linear 3 + 3i and
-        (but the last) SiLU 4 + 3i.
+        `encoder.trunk` is an `nn.Sequential` whose indices include the parameter-free SiLUs: Linear 0, SiLU 1, then
+        block i at RMSNorm 2 + 3i, Linear 3 + 3i and (but the last) SiLU 4 + 3i.
         """
         out = {}
         for key, value in in_proj.items():
@@ -81,9 +81,7 @@ class TtActionInProj(Module):
                 out[f"trunk_in.{rest}"] = value
                 continue
             block, slot = divmod(int(index) - 2, 3)
-            if slot == 2:
-                raise KeyError(f"unhandled action in-proj checkpoint key {key!r}")
-            out[f"{('norms', 'linears')[slot]}.{block}.{rest}"] = value
+            out[f"{'norms' if slot == 0 else 'linears'}.{block}.{rest}"] = value
         return out
 
     def forward(self, features: ttnn.Tensor) -> ttnn.Tensor:

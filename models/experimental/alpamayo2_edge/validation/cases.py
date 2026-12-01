@@ -35,6 +35,8 @@ SAMPLE_SEED = 0
 SEED = 0
 # Samples of the teacher-forced run: the two-sample e2e test checks both, every other test sample 0.
 FORCED_SAMPLES = 2
+# Bring-up floor of every PCC gate in the tests; the capture checks its flow-sensitivity claim against it too.
+PCC = 0.99
 # Relative per-step velocity noise of the flow-sensitivity run, which the capture checks and does not store.
 FLOW_NOISE = 0.004
 # Two images whose vision windows are not tile-aligned: a 20x36 grid and a 14x26 grid.

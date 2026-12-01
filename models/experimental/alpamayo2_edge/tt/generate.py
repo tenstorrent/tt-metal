@@ -29,10 +29,9 @@ from models.tt_dit.utils import tensor
 class CotResult:
     tokens: torch.Tensor  # [B, T] generated ids; the last step is the latest row's anchor
     offsets: torch.Tensor  # [B] prompt length + index of each row's first anchor + 1
-    prefix_length: int  # rows of `cache` that hold the prompt and the CoT: the largest offset
     logits: torch.Tensor | None  # [B, T, V] fp32 raw logits that tokens[:, t] was drawn from
-    # The B-sample cache, positioned at `prefix_length`; owned by the caller, who deallocates it. The expert writes
-    # its action rows past the prefix, so the LM cannot decode from it after the flow. None once released.
+    # The B-sample cache, positioned at the largest offset; owned by the caller, who deallocates it. The expert writes
+    # its action rows past that prefix, so the LM cannot decode from it after the flow. None once released.
     cache: AlpamayoCache | None
 
 
@@ -113,8 +112,8 @@ def generate_cot(
         return_logits: Keeps the raw logits of every step.
 
     Raises:
-        ValueError: The prompt's image-token count differs from the rows of `vision_embeds`, or a row has no anchor
-            after `max_new_tokens` tokens or at the end of `forced`.
+        ValueError: Anything `check_generation_args` rejects, a `cache` too small for the padded prompt and
+            `max_new_tokens`, or a row with no anchor after `max_new_tokens` tokens or at the end of `forced`.
     """
     check_generation_args(
         inp,
@@ -127,9 +126,9 @@ def generate_cot(
     try:
         prompt_len = inp.input_ids.shape[1]
         rope_deltas = inp.rope_deltas[:, 0].repeat_interleave(num_samples)
-        # The prefill writes the prompt padded to a chunk; the last decoded row and its rope index, position + delta,
-        # must both fit the cache and its rope table.
-        needed = max(round_up(prompt_len, MAX_CHUNK_SIZE), prompt_len + max_new_tokens + max(0, int(rope_deltas.max())))
+        # The prefill writes the prompt padded to a chunk, and the decode appends up to `max_new_tokens` rows. The
+        # decode's rope index, position + rope_deltas, stays below its row: image tokens make rope_deltas <= 0.
+        needed = max(round_up(prompt_len, MAX_CHUNK_SIZE), prompt_len + max_new_tokens)
         if needed > cache.size:
             msg = f"a {cache.size}-row cache cannot hold {prompt_len} prompt and {max_new_tokens} new tokens"
             raise ValueError(msg)
@@ -161,8 +160,8 @@ def generate_cot(
         generator = torch.Generator().manual_seed(seed)
         generated, kept_logits = [], []
         found = torch.zeros(num_samples, dtype=torch.bool)
-        # Rows of the cache written so far; a drawn token is cached by the decode step that consumes it.
-        rows_cached = prompt_len
+        # A drawn token is cached by the decode step that consumes it.
+        uncached = None
         while True:
             if forced is None:
                 next_ids = sample(step_logits, tokens=tokens, generator=generator)
@@ -181,25 +180,22 @@ def generate_cot(
             found |= next_ids == anchor
             if len(generated) >= max_new_tokens:
                 # Out of budget: the token just drawn is not cached yet.
+                uncached = next_ids
                 break
             step_logits = decode(next_ids)
-            rows_cached += 1
             if found.all():
                 # The latest anchor is cached; the logits of this step are not used.
                 break
 
         generated = torch.stack(generated, dim=1)
         offsets = find_anchor_offsets(generated, anchor) + prompt_len
-        prefix_length = int(offsets.max())
-        # Stopping at `max_new_tokens` leaves the last drawn token, the latest anchor, out of the cache.
-        for column in range(rows_cached - prompt_len, prefix_length - prompt_len):
-            decode(generated[:, column])
-            rows_cached += 1
+        if uncached is not None:
+            # Every row has its anchor, and the last one was drawn on the final step: it is the latest anchor.
+            decode(uncached)
 
         return CotResult(
             tokens=generated,
             offsets=offsets,
-            prefix_length=prefix_length,
             logits=torch.stack(kept_logits, dim=1) if return_logits else None,
             cache=cache,
         )

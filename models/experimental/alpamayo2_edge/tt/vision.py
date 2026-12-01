@@ -81,10 +81,23 @@ class TtProjector(Qwen3VlVisionPatchMerger):
         self.linear_fc2 = Linear(pcfg.hidden, pcfg.out, bias=True, dtype=PROJECTOR_WEIGHT_DTYPE, mesh_device=device)
 
 
+def vision_block(vcfg: VisionConfig, *, device: ttnn.Device) -> Qwen3VlVisionBlock:
+    """One SigLIP2 encoder layer: tt_dit's Qwen3-VL vision block at the checkpoint's widths."""
+    return Qwen3VlVisionBlock(
+        hidden_size=vcfg.hidden,
+        num_heads=vcfg.heads,
+        intermediate_size=vcfg.mlp,
+        hidden_act=vcfg.hidden_act,
+        norm_eps=vcfg.eps,
+        mesh_device=device,
+    )
+
+
 class TtVisionTower(Module):
     """Patch embedding + position embedding, `vcfg.layers` SigLIP2 blocks, `post_layernorm` and the projector.
 
-    The position table `[side**2, hidden]` stays on the host (`pos_embeds`), resized to each image grid.
+    The position table `[side**2, hidden]` stays on the host; `pos_embeds` resizes it to each image-grid layout and
+    uploads the result once.
     """
 
     def __init__(
@@ -102,50 +115,39 @@ class TtVisionTower(Module):
             bias=True,
             mesh_device=device,
         )
-        self.blocks = ModuleList(
-            Qwen3VlVisionBlock(
-                hidden_size=vcfg.hidden,
-                num_heads=vcfg.heads,
-                intermediate_size=vcfg.mlp,
-                hidden_act=vcfg.hidden_act,
-                norm_eps=vcfg.eps,
-                mesh_device=device,
-            )
-            for _ in range(vcfg.layers)
-        )
+        self.blocks = ModuleList(vision_block(vcfg, device=device) for _ in range(vcfg.layers))
         self.post_layernorm = LayerNorm(vcfg.hidden, norm_eps=vcfg.eps, mesh_device=device)
         self.projector = TtProjector(vcfg, pcfg, device=device)
         self._identity_rope: dict[int, tuple[ttnn.Tensor, ttnn.Tensor]] = {}
 
     @staticmethod
-    def convert_state(visual: dict, projector: dict) -> dict:
-        """Checkpoint `vlm.model.visual.*` but the position table / `vlm.model.projector.*` tensors, prefixes stripped ->
-        this module's keys; each block's q/k/v projections are fused into `qkv`."""
+    def convert_state(visual: dict[str, torch.Tensor], projector: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Checkpoint tensors, prefixes stripped -> this module's keys; each block's q/k/v projections are fused into
+        `qkv`.
+
+        Args:
+            visual: `vlm.model.visual.*` without the position table, which the tower keeps on the host.
+            projector: `vlm.model.projector.*`.
+        """
         out = {f"projector.{k}": v for k, v in projector.items()}
         renames = {
+            "embeddings.patch_embedding.": "patch_embed.proj.",
             "layer_norm1.": "norm1.",
             "layer_norm2.": "norm2.",
             "self_attn.out_proj.": "attn.proj.",
             "mlp.fc1.": "mlp.linear_fc1.",
             "mlp.fc2.": "mlp.linear_fc2.",
         }
+        qkv = ("self_attn.q_proj.", "self_attn.k_proj.", "self_attn.v_proj.")
         for key, value in visual.items():
-            if key.startswith("embeddings.patch_embedding."):
-                out["patch_embed.proj." + key.removeprefix("embeddings.patch_embedding.")] = value
-            elif key.startswith("post_layernorm."):
-                out[key] = value
-            elif key.startswith("encoder.layers."):
-                index, rest = key.removeprefix("encoder.layers.").split(".", 1)
-                if rest.startswith(("self_attn.q_proj.", "self_attn.k_proj.", "self_attn.v_proj.")):
+            block = ""
+            if key.startswith("encoder.layers."):
+                index, key = key.removeprefix("encoder.layers.").split(".", 1)
+                block = f"blocks.{index}."
+                if key.startswith(qkv):
                     continue
-                for old, new in renames.items():
-                    if rest.startswith(old):
-                        out[f"blocks.{index}.{new}{rest.removeprefix(old)}"] = value
-                        break
-                else:
-                    raise KeyError(f"unhandled vision checkpoint key {key!r}")
-            else:
-                raise KeyError(f"unhandled vision checkpoint key {key!r}")
+            old = next((old for old in renames if key.startswith(old)), None)
+            out[block + (key if old is None else renames[old] + key.removeprefix(old))] = value
 
         layers = {key.split(".")[2] for key in visual if key.startswith("encoder.layers.")}
         for index in layers:
@@ -166,7 +168,7 @@ class TtVisionTower(Module):
         return tower
 
     def forward(self, patches: ttnn.Tensor, grid_thw: torch.Tensor) -> ttnn.Tensor:
-        """`[N, 768]` patches of the images `grid_thw` `[I, 3]` describes -> `[N // merge**2, out]` tokens.
+        """`[N, 3 * patch**2]` patches of the images `grid_thw` `[I, 3]` describes -> `[N // merge**2, out]` tokens.
 
         Each image attends within itself.
         """

@@ -23,7 +23,6 @@ from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS
 from models.experimental.alpamayo2_edge.tt.action import TtActionPath
 from models.experimental.alpamayo2_edge.tt.expert import make_expert_frame
 from models.experimental.alpamayo2_edge.tt.generate import CotResult, check_generation_args, generate_cot
-from models.experimental.alpamayo2_edge.tt.model_config import LM_HEAD_DTYPE
 from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache, TtLanguageModel
 from models.experimental.alpamayo2_edge.tt.vision import TtVisionTower
 from models.tt_dit.utils import tensor
@@ -67,26 +66,19 @@ class Alpamayo2EdgeTT:
         self.action = action
 
     @classmethod
-    def from_pretrained(
-        cls,
-        device: ttnn.Device,
-        cfg: Alpamayo2EdgeConfig | None = None,
-        *,
-        lm_head_dtype: ttnn.DataType = LM_HEAD_DTYPE,
-    ) -> Alpamayo2EdgeTT:
+    def from_pretrained(cls, device: ttnn.Device, cfg: Alpamayo2EdgeConfig | None = None) -> Alpamayo2EdgeTT:
         """Builds every block at the config's depths and loads the checkpoint into it.
 
         Args:
             cfg: As `load_config` returns it, which checks it with `validate_supported`; defaults to the
                 `nvidia/Alpamayo2-Edge` snapshot, with the `ALPAMAYO_NUM_LAYERS` override.
-            lm_head_dtype: Weight dtype of the LM's vocabulary projection.
         """
         if cfg is None:
             cfg = load_config(resolve_model_dir())
         return cls(
             cfg,
             vision=TtVisionTower.from_checkpoint(cfg, device=device),
-            lm=TtLanguageModel.from_checkpoint(cfg, device=device, lm_head_dtype=lm_head_dtype),
+            lm=TtLanguageModel.from_checkpoint(cfg, device=device),
             action=TtActionPath.from_checkpoint(cfg, device=device),
         )
 
@@ -124,6 +116,7 @@ class Alpamayo2EdgeTT:
         acfg = self.cfg.action
         if forced_cot is not None and forced_cot.ndim == 1:
             forced_cot = forced_cot.expand(num_samples, -1)
+        # Before any device work; `generate_cot` repeats the check against the vision tower's actual rows.
         check_generation_args(
             inp,
             tokens=self.cfg.tokens,

@@ -71,7 +71,6 @@ def test_num_layers_override_out_of_range_raises(monkeypatch, model_dir, layers,
         ("expert", {"head_dim": 64}, r"KV-cache geometry \(head_dim\)"),
         ("vision", {"hidden_act": "gelu"}, "tanh-approximated GELU"),
         ("action", {"n_waypoints": 48}, "multiple of 32"),
-        ("tokens", {"eos": 135084}, "EOS is the CoT anchor"),
     ],
 )
 def test_unsupported_config_rejected(cfg, part, change, message, expect_error):

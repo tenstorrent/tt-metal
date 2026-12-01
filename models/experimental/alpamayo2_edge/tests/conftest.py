@@ -28,11 +28,12 @@ def cfg(model_dir):
 
 @pytest.fixture(scope="session")
 def sample_inputs():
-    """`synthetic_sample(0)` as the official package prepared it: the input of every full-pipeline golden."""
+    """The `cases.SAMPLE_ASPECT` synthetic sample as the official package prepared it: the input of every
+    full-pipeline golden."""
     return inputs_from(load(cases.INPUTS)[cases.SAMPLE_ASPECT])
 
 
 @pytest.fixture(scope="module")
 def official(weights) -> dict:
-    """The official model on `synthetic_sample(0)` with the driving CoT teacher-forced on two samples."""
+    """The official model on the synthetic sample with the driving CoT teacher-forced on two samples."""
     return load(cases.FORCED, weights)

@@ -8,13 +8,11 @@ import pytest
 import torch
 
 from models.experimental.alpamayo2_edge.common.config import num_layers_override
+from models.experimental.alpamayo2_edge.validation.cases import PCC  # noqa: F401  (the measured values are in README)
 
-# Bring-up floor for every PCC gate; the measured values are in the README.
-PCC = 0.99
-
-# For a tests/pcc/ test whose result does not depend on the weights: tests/pcc/conftest.py deselects its random-weights
-# run, so it runs once, on the checkpoint.
-weights_agnostic = pytest.mark.weights_agnostic
+# For a tests/pcc/ test that runs on the checkpoint only: tests/pcc/conftest.py does not collect its random-weights
+# run. Each use says why.
+checkpoint_only = pytest.mark.checkpoint_only
 
 full_depth_only = pytest.mark.skipif(
     num_layers_override() is not None,

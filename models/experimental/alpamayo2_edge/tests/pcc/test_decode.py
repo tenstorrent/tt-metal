@@ -56,9 +56,8 @@ def test_decode_teacher_forced(device, cfg, sample_inputs, official):
     )
 
     assert cot.offsets.tolist() == golden["offsets"].tolist() == [seq + steps]
-    assert cot.prefix_length == seq + steps
     assert cot.cache is cache
-    assert int(tensor.to_torch(cache.position)[0]) == cot.prefix_length
+    assert int(tensor.to_torch(cache.position)[0]) == seq + steps
     # Written so that a NaN PCC fails too.
     failing = (~(pccs >= PCC)).nonzero().flatten().tolist()
     assert not failing, f"steps {failing} have logits PCC below {PCC}: {pccs[failing].tolist()}"
