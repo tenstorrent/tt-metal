@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""TT language-model prefill against the torch reference on one Blackhole P100."""
+"""TT language-model prefill against the official model's capture on one Blackhole P100."""
 
 from dataclasses import replace
 
@@ -11,21 +11,15 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.experimental.alpamayo2_edge.reference import golden_cache
-from models.experimental.alpamayo2_edge.reference.model import MAX_NEW_TOKENS, ReferenceModel
-from models.experimental.alpamayo2_edge.reference.text import (
-    MLP,
-    DecoderLayer,
-    KVCache,
-    attention_bias,
-    mrope_cos_sin,
-)
-from models.experimental.alpamayo2_edge.reference.weights import load_weights
+from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS
+from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tests._util import PCC, pcc
 from models.experimental.alpamayo2_edge.tests.conftest import P100_MESH
+from models.experimental.alpamayo2_edge.tests.capture import load
 from models.experimental.alpamayo2_edge.tt.common import round_up
 from models.experimental.alpamayo2_edge.tt.model_config import LM_FFN_DTYPE, LM_HEAD_DTYPE
 from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache, ReluSquaredFeedForward, TtLanguageModel
+from models.experimental.alpamayo2_edge.validation import cases
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.check import assert_quality
 
@@ -38,6 +32,11 @@ def lm_weights(model_dir):
 @pytest.fixture(scope="module")
 def head_weights(model_dir):
     return load_weights(model_dir, "vlm.lm_head.")
+
+
+@pytest.fixture(scope="module")
+def blocks(weights) -> dict:
+    return load(cases.BLOCKS, weights)
 
 
 @pytest.mark.parametrize("prompt", [3236, 3200, 3256, 3329])
@@ -63,12 +62,8 @@ def test_lm_head_dtype(mesh_device, cfg):
 
 
 @P100_MESH
-def test_relu2_ffn(mesh_device, cfg, lm_weights):
-    reference = MLP(lm_weights, "layers.0.mlp.", torch.float32)
-    torch.manual_seed(0)
-    x = torch.randn(1, 128, cfg.text.hidden)
-    with torch.no_grad():
-        golden = reference(x)
+def test_relu2_ffn(mesh_device, cfg, lm_weights, blocks):
+    x, golden = blocks["lm_ffn"]["x"], blocks["lm_ffn"]["out"]
 
     ffn = ReluSquaredFeedForward(cfg.text.hidden, cfg.text.mlp, mesh_device=mesh_device, dtype=LM_FFN_DTYPE)
     ffn.load_torch_state_dict(
@@ -84,18 +79,14 @@ def test_relu2_ffn(mesh_device, cfg, lm_weights):
 
 @P100_MESH
 @pytest.mark.timeout(1500)
-def test_text_layer(mesh_device, cfg, lm_weights, head_weights, sample_inputs):
-    """Layer 0 on random hidden states, fed through `forward` as all-vision rows so the real prefill path runs."""
+def test_text_layer(mesh_device, cfg, lm_weights, head_weights, sample_inputs, blocks):
+    """Layer 0 on random hidden states, fed through `forward` as all-vision rows so the real prefill path runs; the
+    official golden is its LM forward cut to layer 0, with the same causal mask and M-RoPE."""
     tcfg = replace(cfg.text, layers=1)
+    hidden, golden = blocks["lm_layer0"]["x"], blocks["lm_layer0"]["out"]
     position_ids = sample_inputs.position_ids
+    assert torch.equal(blocks["lm_layer0"]["position_ids"], position_ids)
     seq = position_ids.shape[-1]
-    torch.manual_seed(0)
-    hidden = torch.randn(1, seq, tcfg.hidden)
-
-    reference = DecoderLayer(tcfg, lm_weights, 0, torch.float32)
-    cos, sin = mrope_cos_sin(position_ids, tcfg.head_dim, tcfg.rope_theta, tcfg.mrope_section)
-    with torch.no_grad():
-        golden = reference(hidden, cos, sin, attention_bias(seq, 0, None, True, torch.float32), None)
 
     config = replace(TtLanguageModel.config_from(tcfg), final_norm=False, final_linear=False)
     model = TtLanguageModel(config, device=mesh_device)
@@ -113,43 +104,18 @@ def test_text_layer(mesh_device, cfg, lm_weights, head_weights, sample_inputs):
     assert_quality(golden, out, pcc=PCC)
 
 
-def _reference_prefill(cfg, inputs) -> dict:
-    """Last-token logits, the vision embeddings the LM consumed, and K/V of the first and last layers."""
-    model = ReferenceModel.from_pretrained(cfg)
-    captured = {}
-    model.vision.register_forward_hook(lambda _m, _a, out: captured.update(vision=out))
-
-    def progress(index):
-        return lambda *_: print(f"reference LM layer {index + 1}/{cfg.text.layers}", flush=True)
-
-    for i, layer in enumerate(model.lm.text.layers):
-        layer.register_forward_hook(progress(i))
-    logits, kv = model.prefill(inputs)
-    last = cfg.text.layers - 1
-    return {
-        "logits": logits,
-        "vision": captured["vision"],
-        "k": {0: kv.k[0], last: kv.k[last]},
-        "v": {0: kv.v[0], last: kv.v[last]},
-    }
-
-
 @P100_MESH
 @pytest.mark.timeout(1500)
-def test_prefill(mesh_device, cfg, lm_weights, head_weights, sample_inputs):
+def test_prefill(mesh_device, cfg, lm_weights, head_weights, sample_inputs, official):
     inputs = sample_inputs
-    golden = golden_cache.cached(
-        "lm_prefill",
-        {
-            "input_ids": inputs.input_ids,
-            "position_ids": inputs.position_ids,
-            "patches": inputs.patches,
-            "grid": inputs.image_grid_thw,
-        },
-        lambda: _reference_prefill(cfg, inputs),
-        cfg=cfg,
-    )
     seq = inputs.input_ids.shape[1]
+    last = cfg.text.layers - 1
+    golden = {
+        "vision": official["vision"],
+        "logits": official["logits"][:1],
+        "k": {layer: official["k"][layer][:, :, :seq] for layer in (0, last)},
+        "v": {layer: official["v"][layer][:, :, :seq] for layer in (0, last)},
+    }
     image_rows = inputs.input_ids == cfg.tokens.image
     assert int(image_rows.sum()) == golden["vision"].shape[0]
     logger.info(f"S={seq}, {golden['vision'].shape[0]} vision rows, {cfg.text.layers} layers")
@@ -185,13 +151,16 @@ def test_prefill(mesh_device, cfg, lm_weights, head_weights, sample_inputs):
             results[f"{name}{layer}"] = (expected, actual[:, :, :seq])
             logger.info(f"layer {layer} {name} PCC {pcc(expected, actual[:, :, :seq]) * 100:.4f} %")
 
-    # A cache rebuilt from the reference must look exactly like the one the prefill filled.
-    kv = KVCache(cfg.text.layers)
-    for layer in golden["k"]:
-        kv.k[layer], kv.v[layer] = golden["k"][layer], golden["v"][layer]
-    rebuilt = AlpamayoCache.from_reference(kv, size=cache.size, mesh_device=mesh_device)
-    for layer in golden["k"]:
-        for ours, theirs in zip(rebuilt.layer_kv(layer), cache.layer_kv(layer)):
+    # A cache rebuilt from host K/V must look exactly like the one the prefill filled.
+    layers = sorted(golden["k"])
+    rebuilt = AlpamayoCache.from_kv(
+        [golden["k"][layer] for layer in layers],
+        [golden["v"][layer] for layer in layers],
+        size=cache.size,
+        mesh_device=mesh_device,
+    )
+    for index, layer in enumerate(layers):
+        for ours, theirs in zip(rebuilt.layer_kv(index), cache.layer_kv(layer)):
             assert ours.shape == theirs.shape
             assert ours.dtype == theirs.dtype
             assert ours.layout == theirs.layout
@@ -202,24 +171,19 @@ def test_prefill(mesh_device, cfg, lm_weights, head_weights, sample_inputs):
 
 
 @P100_MESH
-def test_cache_from_reference(mesh_device, cfg):
+def test_cache_from_kv(mesh_device, cfg):
     tcfg = cfg.text
     rows = 100
     torch.manual_seed(0)
-    kv = KVCache(2)
-    for layer in range(2):
-        kv.append(
-            layer,
-            torch.randn(1, tcfg.kv_heads, rows, tcfg.head_dim),
-            torch.randn(1, tcfg.kv_heads, rows, tcfg.head_dim),
-        )
+    k = [torch.randn(1, tcfg.kv_heads, rows, tcfg.head_dim) for _ in range(2)]
+    v = [torch.randn(1, tcfg.kv_heads, rows, tcfg.head_dim) for _ in range(2)]
     size = AlpamayoCache.size_for(rows, max_new_tokens=MAX_NEW_TOKENS, action_rows=64)
-    cache = AlpamayoCache.from_reference(kv, size=size, mesh_device=mesh_device)
+    cache = AlpamayoCache.from_kv(k, v, size=size, mesh_device=mesh_device)
     assert cache.size == size and cache.batch_size == 1
     assert int(tensor.to_torch(cache.position)[0]) == rows
 
     for layer in range(2):
-        for actual, expected in zip(cache.layer_kv(layer), (kv.k[layer], kv.v[layer])):
+        for actual, expected in zip(cache.layer_kv(layer), (k[layer], v[layer])):
             assert actual.dtype == ttnn.bfloat16 and actual.layout == ttnn.TILE_LAYOUT
             actual = tensor.to_torch(actual)
             assert actual.shape == (1, tcfg.kv_heads, size, tcfg.head_dim)
@@ -236,10 +200,8 @@ def test_cache_from_reference(mesh_device, cfg):
 
 @P100_MESH
 def test_cache_rejects_bad_sizes(mesh_device, cfg, expect_error):
-    kv = KVCache(1)
     shape = (1, cfg.text.kv_heads, 200, cfg.text.head_dim)
-    kv.append(0, torch.zeros(shape), torch.zeros(shape))
     with expect_error(ValueError, "multiple of 64"):
         AlpamayoCache(device=mesh_device, size=100, batch_size=1)
     with expect_error(ValueError, "cannot hold"):
-        AlpamayoCache.from_reference(kv, size=192, mesh_device=mesh_device)
+        AlpamayoCache.from_kv([torch.zeros(shape)], [torch.zeros(shape)], size=192, mesh_device=mesh_device)

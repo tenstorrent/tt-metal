@@ -4,9 +4,9 @@
 
 """Chain-of-Causation generation: TT prefill and per-token TT decode, with sampling and stop logic on the host.
 
-The loop follows the reference `ReferenceModel.decode`: rows keep decoding past their own anchor
-(`<|traj_future_start|>`) until every row has one, and one more step caches the last anchor, so the cache ends
-at the longest prefix for the action expert.
+The loop follows the official `Alpamayo2Edge.sample_trajectories_from_data`: rows keep decoding past their own
+anchor (`<|traj_future_start|>`) until every row has one, and one more step caches the last anchor, so the cache
+ends at the longest prefix for the action expert.
 """
 
 from __future__ import annotations
@@ -16,9 +16,9 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
-from models.experimental.alpamayo2_edge.reference.config import TokenIds
-from models.experimental.alpamayo2_edge.reference.inputs import ModelInputs
-from models.experimental.alpamayo2_edge.reference.model import (
+from models.experimental.alpamayo2_edge.common.config import TokenIds
+from models.experimental.alpamayo2_edge.common.inputs import ModelInputs
+from models.experimental.alpamayo2_edge.common.sampling import (
     MAX_NEW_TOKENS,
     TEMPERATURE,
     TOP_P,
@@ -48,7 +48,7 @@ def sample(
     top_p: float = TOP_P,
     generator: torch.Generator,
 ) -> torch.Tensor:
-    """One id per row of the [B, V] raw logits, drawn after the upstream processors exactly as the reference draws."""
+    """One id per row of the [B, V] raw logits, drawn as the official `generate` draws it."""
     probs = torch.softmax(process_logits(logits, tokens, temperature, top_p), dim=-1)
     return torch.multinomial(probs, 1, generator=generator).squeeze(1)
 

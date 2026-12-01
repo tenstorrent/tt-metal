@@ -16,12 +16,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Pure-torch reference of the Alpamayo 2 Edge action path.
+"""Host math of the Alpamayo 2 Edge action path that the TT model runs.
 
-Ported from NVlabs alpamayo2-edge: the per-waypoint action input projection (`action_in_proj.py`), the Euler
-flow-matching sampler (`diffusion/flow_matching.py`), the expert position ids and attention mask
-(`expert_utils.py`), and the course-heading unicycle decoder
-(`action_space/unicycle_accel_curvature{,_course}.py`, `action_space/utils.py`, `geometry/rotation.py`).
+Ported from NVlabs alpamayo2-edge: the Fourier features of the per-waypoint action input projection
+(`action_in_proj.py`), the Euler flow-matching sampler (`diffusion/flow_matching.py`), the expert position ids and
+attention mask (`expert_utils.py`), and the course-heading unicycle decoder
+(`action_space/unicycle_accel_curvature{,_course}.py`, `action_space/utils.py`, `geometry/rotation.py`). The tests
+check them against the official model's captured outputs.
 """
 
 import math
@@ -30,25 +31,11 @@ from typing import Callable
 import torch
 import torch.nn as nn
 
-from models.experimental.alpamayo2_edge.reference.config import ActionConfig
+from models.experimental.alpamayo2_edge.common.config import ActionConfig
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Action input projection
 # ---------------------------------------------------------------------------------------------------------------------
-
-
-class _RMSNorm(nn.Module):
-    """Upstream `ActionInProj`'s RMSNorm: `text.RMSNorm` takes its weight at construction, this one is filled by
-    `load_state_dict` from the checkpoint's `encoder.trunk.*` keys."""
-
-    def __init__(self, dim: int, eps: float):
-        super().__init__()
-        self.eps = eps
-        self.weight = nn.Parameter(torch.ones(dim), requires_grad=False)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        output = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + self.eps)
-        return output.type_as(x) * self.weight
 
 
 class FourierEncoder(nn.Module):
@@ -66,52 +53,6 @@ class FourierEncoder(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         arg = x[..., None] * self.freqs * 2 * torch.pi
         return torch.cat([torch.sin(arg), torch.cos(arg)], -1) * math.sqrt(2)
-
-
-class ActionInProj(nn.Module):
-    """Noisy actions [B, N, action_dim] and flow time t [B, 1, 1] -> expert tokens [B, N, out_dim].
-
-    Each action dim and the timestep get their own Fourier features; the concatenation goes through the MLP
-    `encoder.trunk` and a LayerNorm. Module names match the checkpoint's `expert.action_in_proj.*`.
-    """
-
-    def __init__(self, acfg: ActionConfig, out_dim: int, weights: dict | None = None, dtype=torch.float32):
-        super().__init__()
-        self.sinus = nn.ModuleList(FourierEncoder(acfg.fourier_feats, acfg.max_freq) for _ in range(acfg.action_dim))
-        self.timestep_fourier_encoder = FourierEncoder(acfg.fourier_feats, acfg.max_freq)
-        in_features = acfg.fourier_feats * (acfg.action_dim + 1)
-        hidden = acfg.in_proj_hidden
-        layers: list[nn.Module] = [nn.Linear(in_features, hidden), nn.SiLU()]
-        for i in range(acfg.in_proj_layers):
-            last = i == acfg.in_proj_layers - 1
-            layers += [_RMSNorm(hidden, acfg.in_proj_norm_eps), nn.Linear(hidden, out_dim if last else hidden)]
-            if not last:
-                layers.append(nn.SiLU())
-        self.encoder = nn.Module()
-        self.encoder.trunk = nn.Sequential(*layers)
-        self.norm = nn.LayerNorm(out_dim)
-        if weights is not None:
-            self.load_state_dict(weights, strict=True)
-        self.to(dtype)
-        self.requires_grad_(False)
-
-    @property
-    def in_features(self) -> int:
-        return self.encoder.trunk[0].in_features
-
-    def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-        batch, n_waypoints, _ = x.shape
-        x, t = x.float(), t.float()
-        action_feats = torch.cat([encoder(x[:, :, i]) for i, encoder in enumerate(self.sinus)], dim=-1)
-        timestep_feats = self.timestep_fourier_encoder(t[..., -1]).repeat(1, n_waypoints, 1)
-        features = torch.cat((action_feats, timestep_feats), dim=-1).to(self.encoder.trunk[0].weight.dtype)
-        encoded = self.encoder.trunk(features.flatten(0, 1)).reshape(batch, n_waypoints, -1)
-        return self.norm(encoded)
-
-
-# ---------------------------------------------------------------------------------------------------------------------
-# Flow matching and expert conditioning
-# ---------------------------------------------------------------------------------------------------------------------
 
 
 def euler_sample(

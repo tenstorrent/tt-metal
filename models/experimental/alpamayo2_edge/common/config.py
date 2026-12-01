@@ -173,7 +173,7 @@ def _action_config(raw: dict) -> ActionConfig:
 
 
 def validate_supported(cfg: Alpamayo2EdgeConfig) -> None:
-    """Rejects checkpoint settings that neither the reference nor the TT path implements.
+    """Rejects checkpoint settings that the TT path does not implement.
 
     Raises:
         ValueError: The flow is guided or not Euler, the expert attends causally, the vision MLP is not tanh GELU,

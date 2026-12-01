@@ -2,9 +2,9 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""TT action expert against the torch reference on one Blackhole P100.
+"""TT action expert against the official model's capture on one Blackhole P100.
 
-The expert attends over the reference's teacher-forced prefix cache, loaded into the TT cache as is, so the TT LM
+The expert attends over the official model's teacher-forced prefix cache, loaded into the TT cache as is, so the TT LM
 plays no part and both sides see the same prefix rows.
 """
 
@@ -14,21 +14,11 @@ import pytest
 import torch
 from loguru import logger
 
-from models.experimental.alpamayo2_edge.reference.action import expert_mask, expert_position_ids
-from models.experimental.alpamayo2_edge.reference.text import DecoderLayer, TextModel, attention_bias, mrope_cos_sin
-from models.experimental.alpamayo2_edge.tests._util import PCC, pcc, reference_cache
+from models.experimental.alpamayo2_edge.tests._util import PCC, pcc
 from models.experimental.alpamayo2_edge.tests.conftest import P100_MESH
 from models.experimental.alpamayo2_edge.tt.expert import TtExpert, TtExpertLayer
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.check import assert_quality
-
-
-def _reference_conditioning(cfg, inputs, offsets: torch.Tensor, prefix_len: int):
-    """Positions [3, B, N] and additive mask exactly as `ReferenceModel.expert_velocity` builds them (B = 1)."""
-    n = cfg.action.n_waypoints
-    positions = expert_position_ids(offsets, inputs.rope_deltas, n)
-    mask = expert_mask(offsets, inputs.attention_mask, prefix_len, n)
-    return positions, mask
 
 
 def _layer0_rows(cache, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -43,25 +33,17 @@ def test_expert_depth_mismatch_raises(mesh_device, cfg, expect_error):
 
 @P100_MESH
 @pytest.mark.timeout(1500)
-def test_expert_layer(mesh_device, cfg, sample_inputs, prefix, expert_weights, expert_setup):
-    inputs = sample_inputs
+def test_expert_layer(mesh_device, cfg, official, expert_weights, expert_setup):
     ecfg = cfg.expert
     n = cfg.action.n_waypoints
     cache, frame, prefix_len = expert_setup
     logger.info(f"prefix {prefix_len} rows, p_pad {frame.p_pad}, cache {cache.size} rows")
 
-    torch.manual_seed(0)
-    # bf16-exact, so both sides start from the same input and `out - x` is the layer's update alone.
-    x = torch.randn(1, n, ecfg.hidden).bfloat16().float()
-
-    kv = reference_cache(prefix)
-    positions, mask = _reference_conditioning(cfg, inputs, prefix["offsets"], prefix_len)
-    cos, sin = mrope_cos_sin(positions, ecfg.head_dim, ecfg.rope_theta, ecfg.mrope_section)
-    bias = attention_bias(n, prefix_len, mask, False, torch.float32)
-    reference = DecoderLayer(ecfg, expert_weights, 0, torch.float32)
-    with torch.no_grad():
-        golden = reference(x, cos, sin, bias, kv)
-    golden_own_k, golden_own_v = kv.k[0][:, :, prefix_len:], kv.v[0][:, :, prefix_len:]
+    # The official layer 0 on a bf16-exact input, so both sides start from the same input and `out - x` is the
+    # layer's update alone, over sample 0's prefix as the official flow's `step_fn` calls it.
+    captured = official["expert"]
+    x, golden = captured["x"], captured["layer0"]
+    golden_own_k, golden_own_v = captured["layer0_own_k"], captured["layer0_own_v"]
 
     layer = TtExpertLayer(ecfg, mesh_device=mesh_device)
     state = TtExpert.convert_state(expert_weights)
@@ -94,22 +76,12 @@ def test_expert_layer(mesh_device, cfg, sample_inputs, prefix, expert_weights, e
 
 @P100_MESH
 @pytest.mark.timeout(1500)
-def test_expert_stack(mesh_device, cfg, sample_inputs, prefix, expert_weights, expert_setup):
-    inputs = sample_inputs
+def test_expert_stack(mesh_device, cfg, official, expert_weights, expert_setup):
     ecfg = cfg.expert
-    n = cfg.action.n_waypoints
     cache, frame, prefix_len = expert_setup
     logger.info(f"prefix {prefix_len} rows, p_pad {frame.p_pad}, {ecfg.layers} expert layers")
 
-    torch.manual_seed(0)
-    # bf16-exact, so both sides start from the same input and `out - x` is the layer's update alone.
-    x = torch.randn(1, n, ecfg.hidden).bfloat16().float()
-
-    kv = reference_cache(prefix)
-    positions, mask = _reference_conditioning(cfg, inputs, prefix["offsets"], prefix_len)
-    reference = TextModel(ecfg, expert_weights, has_embedding=False)
-    with torch.no_grad():
-        golden = reference(x, positions, cache=kv, attn_mask=mask, causal=False)
+    x, golden = official["expert"]["x"], official["expert"]["stack"]
 
     expert = TtExpert(ecfg, mesh_device=mesh_device, lm_num_layers=cfg.text.layers)
     expert.load_torch_state_dict(TtExpert.convert_state(expert_weights))

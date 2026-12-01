@@ -9,13 +9,13 @@ from pathlib import Path
 import huggingface_hub
 import pytest
 
-from models.experimental.alpamayo2_edge.reference.config import (
+from models.experimental.alpamayo2_edge.common.config import (
     MODEL_REVISION,
     load_config,
     resolve_model_dir,
     validate_supported,
 )
-from models.experimental.alpamayo2_edge.reference.weights import load_weights
+from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tests._util import full_depth_only
 
 
@@ -25,7 +25,7 @@ def test_config_matches_checkpoint(cfg):
     assert (cfg.expert.hidden, cfg.expert.layers, cfg.expert.mlp) == (512, 28, 3840)
     assert cfg.vision.layers == 27 and cfg.projector.hidden == 11520
     assert cfg.tokens.future_start == 135084
-    # Upstream constants the checkpoint does not carry (`reference/config.py`), and the vision activation it does.
+    # Upstream constants the checkpoint does not carry (`common/config.py`), and the vision activation it does.
     assert (cfg.projector.norm_eps, cfg.action.in_proj_norm_eps) == (1e-6, 1e-5)
     assert cfg.vision.hidden_act == "gelu_pytorch_tanh"
 

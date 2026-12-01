@@ -2,57 +2,33 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Teacher-forced TT CoT decode against the torch reference on one Blackhole P100."""
+"""Teacher-forced TT CoT decode against the official model's capture on one Blackhole P100."""
 
 import pytest
 import torch
 from loguru import logger
 
-from models.experimental.alpamayo2_edge.reference import golden_cache
-from models.experimental.alpamayo2_edge.reference.forced_cot import driving_text_cot
-from models.experimental.alpamayo2_edge.reference.model import MAX_NEW_TOKENS, ReferenceModel
-from models.experimental.alpamayo2_edge.reference.weights import load_weights
+from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS
+from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tests._util import PCC, pcc
 from models.experimental.alpamayo2_edge.tests.conftest import P100_MESH
+from models.experimental.alpamayo2_edge.tests.forced_cot import driving_text_cot
 from models.experimental.alpamayo2_edge.tt.generate import generate_cot
 from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache, TtLanguageModel
 from models.tt_dit.utils import tensor
 
 
-def _reference_forced_decode(cfg, inputs, forced: torch.Tensor) -> dict:
-    """The vision embeddings the LM consumed and the teacher-forced CoT with its per-step logits."""
-    model = ReferenceModel.from_pretrained(cfg)
-    captured = {}
-    model.vision.register_forward_hook(lambda _m, _a, out: captured.update(vision=out))
-    steps = []
-
-    def progress(_m, _a, _out):
-        steps.append(None)
-        print(f"reference LM forward {len(steps)}", flush=True)
-
-    model.lm.text.register_forward_hook(progress)
-    _, cache = model.prefill(inputs)
-    cot = model.decode(inputs, cache, forced=forced)
-    return {"vision": captured["vision"], "tokens": cot.tokens, "offsets": cot.offsets, "logits": cot.logits}
-
-
 @P100_MESH
 @pytest.mark.timeout(1500)
-def test_decode_teacher_forced(mesh_device, cfg, sample_inputs):
+def test_decode_teacher_forced(mesh_device, cfg, sample_inputs, official):
     inputs = sample_inputs
     forced = driving_text_cot(cfg)[None]
-    golden = golden_cache.cached(
-        "lm_forced_decode",
-        {
-            "input_ids": inputs.input_ids,
-            "position_ids": inputs.position_ids,
-            "patches": inputs.patches,
-            "grid": inputs.image_grid_thw,
-            "forced": forced,
-        },
-        lambda: _reference_forced_decode(cfg, inputs, forced),
-        cfg=cfg,
-    )
+    golden = {
+        "vision": official["vision"],
+        "tokens": official["tokens"][:1],
+        "offsets": official["offsets"][:1],
+        "logits": official["logits"][None],
+    }
     seq = inputs.input_ids.shape[1]
     steps = forced.shape[1]
     assert torch.equal(golden["tokens"], forced)

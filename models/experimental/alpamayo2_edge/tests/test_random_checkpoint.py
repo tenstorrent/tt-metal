@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""`make_random_checkpoint`: layout, seeding, init scale and golden-key separation of the random weights."""
+"""`make_random_checkpoint`: layout, seeding and init scale of the random weights."""
 
 import zlib
 from dataclasses import replace
@@ -10,9 +10,8 @@ from dataclasses import replace
 import pytest
 import torch
 
-from models.experimental.alpamayo2_edge.reference import golden_cache
-from models.experimental.alpamayo2_edge.reference.config import load_config
-from models.experimental.alpamayo2_edge.reference.weights import load_weights, make_random_checkpoint
+from models.experimental.alpamayo2_edge.common.config import load_config
+from models.experimental.alpamayo2_edge.common.weights import load_weights, make_random_checkpoint
 
 # Small tensor groups, so the layout check stays cheap.
 PREFIXES = ("vlm.model.projector.", "expert.action_in_proj.", "expert.action_out_proj.")
@@ -54,10 +53,6 @@ def test_random_weights_init_scale(random_dir):
     assert weights["linear_fc1.bias"].float().std().item() == pytest.approx(0.02, rel=0.05)
 
 
-def test_random_checkpoint_golden_key(cfg, model_dir, random_dir, tmp_path):
-    """Same config as the checkpoint, a key of its own, and the same key in every session for the same seed."""
+def test_random_checkpoint_config(cfg, model_dir, random_dir):
+    """The random checkpoint carries the checkpoint's config, so the TT model builds the same shapes."""
     assert replace(load_config(random_dir), model_dir=model_dir) == cfg
-    key = golden_cache._checkpoint_hash(random_dir)
-    assert key != golden_cache._checkpoint_hash(model_dir)
-    assert golden_cache._checkpoint_hash(make_random_checkpoint(model_dir, tmp_path / "again", seed=0)) == key
-    assert golden_cache._checkpoint_hash(make_random_checkpoint(model_dir, tmp_path / "seed1", seed=1)) != key

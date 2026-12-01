@@ -10,11 +10,12 @@ rotated K and raw V.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch
 
 import ttnn
-from models.experimental.alpamayo2_edge.reference.config import TextConfig
-from models.experimental.alpamayo2_edge.reference.text import KVCache
+from models.experimental.alpamayo2_edge.common.config import TextConfig
 from models.experimental.alpamayo2_edge.tt.common import drop_unbuilt_layers, round_up
 from models.experimental.alpamayo2_edge.tt.model_config import LM_FFN_DTYPE, LM_HEAD_DTYPE, LM_QKV_DTYPE
 from models.tt_dit.blocks.rope import RopeConfig
@@ -116,22 +117,20 @@ class AlpamayoCache(Cache):
         return out
 
     @classmethod
-    def from_reference(cls, kv: KVCache, *, size: int, mesh_device: ttnn.MeshDevice) -> AlpamayoCache:
-        """The reference cache's rows in a `size`-row cache laid out as the TT prefill leaves it.
-
-        The cache is positioned after those rows.
-        """
-        rows = kv.seq_len
+    def from_kv(
+        cls, k: Sequence[torch.Tensor], v: Sequence[torch.Tensor], *, size: int, mesh_device: ttnn.MeshDevice
+    ) -> AlpamayoCache:
+        """Host K (rotated) and V `[B, kv_heads, rows, head_dim]` of every layer in a `size`-row cache laid out as
+        the TT prefill leaves it, positioned after those rows."""
+        rows = k[0].shape[2]
         if rows > size:
-            msg = f"a {size}-row cache cannot hold the {rows} reference rows"
+            msg = f"a {size}-row cache cannot hold {rows} rows"
             raise ValueError(msg)
-        cache = cls(device=mesh_device, size=size, batch_size=kv.k[0].shape[0])
+        cache = cls(device=mesh_device, size=size, batch_size=k[0].shape[0])
         pad = (0, 0, 0, size - rows)
-        for layer, (k, v) in enumerate(zip(kv.k, kv.v)):
-            if k is None:
-                continue
-            cache._k_cache[layer] = tensor.from_torch(torch.nn.functional.pad(k, pad), device=mesh_device)
-            cache._v_cache[layer] = tensor.from_torch(torch.nn.functional.pad(v, pad), device=mesh_device)
+        for layer, (k_layer, v_layer) in enumerate(zip(k, v, strict=True)):
+            cache._k_cache[layer] = tensor.from_torch(torch.nn.functional.pad(k_layer, pad), device=mesh_device)
+            cache._v_cache[layer] = tensor.from_torch(torch.nn.functional.pad(v_layer, pad), device=mesh_device)
         cache.advance(rows)
         return cache
 
