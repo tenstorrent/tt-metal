@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt_stl/span.hpp>
-#include <device.hpp>
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include "impl/buffers/buffer_impl.hpp"
 #include <algorithm>
 #include <mutex>
@@ -15,7 +15,7 @@
 
 #include <tt_stl/assert.hpp>
 #include "allocator/allocator.hpp"
-#include "buffer_types.hpp"
+#include "tt-metalium/memory/buffer/buffer_types.hpp"
 #include "dispatch.hpp"
 #include "device/device_manager.hpp"
 #include "distributed/mesh_device_impl.hpp"
@@ -23,17 +23,17 @@
 #include "impl/context/metal_env_impl.hpp"
 #include "dispatch/kernels/cq_commands.hpp"
 #include "dispatch/dispatch_settings.hpp"
-#include <tt-metalium/hal_types.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include "math.hpp"
+#include "tt-metalium/utils/math.hpp"
 #include <tt_stl/strong_type.hpp>
-#include "sub_device_types.hpp"
+#include "tt-metalium/mesh/sub_device_types.hpp"
 #include "tt_metal/impl/dispatch/device_command.hpp"
 #include "tt_metal/impl/dispatch/device_command_calculator.hpp"
 #include "tt_metal/impl/dispatch/topology.hpp"
 #include "tt_metal/impl/event/dispatch.hpp"
 #include "tt_metal/impl/device/dispatch.hpp"
-#include <tt-metalium/graph_tracking.hpp>
+#include <tt-metalium/observability/capture_hooks.hpp>
 #include "tt_metal/tools/profiler/tracy_debug_zones.hpp"
 #include <tt_stl/overloaded.hpp>
 #include "tt_metal/api/tt-metalium/experimental/pinned_memory.hpp"
@@ -1188,11 +1188,11 @@ bool write_to_device_buffer(
             remote_chip = noc_addr_pair_opt->device_id != device_id;
             const uint64_t pinned_noc_base = noc_addr_pair_opt->addr;
             const uint8_t* pinned_host_base = static_cast<const uint8_t*>(pinned_memory->get_host_ptr());
-            const uint8_t* src_ptr = static_cast<const uint8_t*>(src);
             const uint64_t pinned_size = pinned_memory->get_buffer_size();
-            auto region = buffer.impl().root_buffer_region();
-            const uint8_t* src_region_start = src_ptr + region.offset;
-            const uint8_t* src_region_end = src_region_start + region.size;
+            // ``src`` holds this buffer's bytes only, as in the copy path: byte 0 of a view is ``src[0]``, wherever
+            // the view sits in its root buffer.
+            const uint8_t* src_region_start = static_cast<const uint8_t*>(src);
+            const uint8_t* src_region_end = src_region_start + buffer.size();
             // Check against L1 alignment because we need the copy from the prefetcher to the dispatcher to be aligned.
             const uint32_t pinned_src_alignment = hal.get_read_alignment(HalMemType::L1);
             if (reinterpret_cast<uintptr_t>(src_region_start) % pinned_src_alignment != 0) {
@@ -1641,32 +1641,8 @@ ReadBufferDescriptor generate_interleaved_buffer_read_descriptor(
         dispatch_params.total_pages_read);
 }
 
-void read_completion_queue(
-    void* dst,
-    uint32_t size_bytes,
-    ChipId device_id,
-    uint16_t channel,
-    uint32_t completion_q_read_ptr,
-    uint32_t completion_q_data_offset,
-    const SystemMemoryManager& sysmem_manager) {
-    if (sysmem_manager.is_dram_backed()) {
-        const uint32_t dram_channel = sysmem_manager.metal_context()
-                                          .device_manager()
-                                          ->get_active_device(device_id)
-                                          ->allocator_impl()
-                                          ->get_dram_channel_from_bank_id(sysmem_manager.get_dram_region_bank_id());
-        sysmem_manager.env_impl().get_cluster().read_dram_vec(
-            dst, size_bytes, device_id, dram_channel, completion_q_read_ptr + completion_q_data_offset);
-    } else {
-        sysmem_manager.env_impl().get_cluster().read_sysmem(
-            dst, size_bytes, completion_q_read_ptr + completion_q_data_offset, device_id, channel);
-    }
-}
-
 void copy_completion_queue_data_into_user_space(
     const ReadBufferDescriptor& read_buffer_descriptor,
-    ChipId mmio_device_id,
-    uint16_t channel,
     uint32_t cq_id,
     SystemMemoryManager& sysmem_manager,
     std::atomic<bool>& exit_condition) {
@@ -1722,14 +1698,8 @@ void copy_completion_queue_data_into_user_space(
             void* contiguous_dst = (void*)(uint64_t(dst) + contig_dst_offset);
             if (page_size == padded_page_size) {
                 uint32_t data_bytes_xfered = bytes_xfered - offset_in_completion_q_data;
-                read_completion_queue(
-                    contiguous_dst,
-                    data_bytes_xfered,
-                    mmio_device_id,
-                    channel,
-                    completion_q_read_ptr,
-                    offset_in_completion_q_data,
-                    sysmem_manager);
+                sysmem_manager.backing().read_cq_memory(
+                    contiguous_dst, data_bytes_xfered, completion_q_read_ptr + offset_in_completion_q_data);
                 contig_dst_offset += data_bytes_xfered;
                 offset_in_completion_q_data = 0;
             } else {
@@ -1773,14 +1743,10 @@ void copy_completion_queue_data_into_user_space(
                         num_bytes_to_copy = page_size;
                     }
 
-                    read_completion_queue(
+                    sysmem_manager.backing().read_cq_memory(
                         (char*)(uint64_t(contiguous_dst) + dst_offset_bytes),
                         num_bytes_to_copy,
-                        mmio_device_id,
-                        channel,
-                        completion_q_read_ptr,
-                        src_offset_bytes,
-                        sysmem_manager);
+                        completion_q_read_ptr + src_offset_bytes);
 
                     src_offset_bytes += src_offset_increment;
                     dst_offset_bytes += num_bytes_to_copy;
@@ -1848,14 +1814,10 @@ void copy_completion_queue_data_into_user_space(
                     }
                 }
 
-                read_completion_queue(
+                sysmem_manager.backing().read_cq_memory(
                     (char*)(uint64_t(dst) + dst_offset_bytes),
                     num_bytes_to_copy,
-                    mmio_device_id,
-                    channel,
-                    completion_q_read_ptr,
-                    src_offset_bytes,
-                    sysmem_manager);
+                    completion_q_read_ptr + src_offset_bytes);
 
                 src_offset_bytes += src_offset_increment;
             }

@@ -31,17 +31,20 @@ namespace fabric_router {
 // Downstreams of a VC
 // ---------------------------------------------------------------------------------------------------------------------
 
-// The host's downstream args exist per VC for the VCs that forward to other routers: VC0 and VC1
-// (VC<n>_DOWNSTREAM_EDM_SIZE, DOWNSTREAM_SENDER_NUM_BUFFERS_ARRAY, the runtime args' per-VC blocks).
-constexpr std::array<size_t, 2> DOWNSTREAM_EDM_COUNT_BY_VC = {VC0_DOWNSTREAM_EDM_SIZE, VC1_DOWNSTREAM_EDM_SIZE};
+// The host's downstream args exist per VC for the VCs that forward to other routers: VC0, VC1, and VC2 on inter-domain
+// fabrics (VC<n>_DOWNSTREAM_EDM_SIZE, DOWNSTREAM_SENDER_NUM_BUFFERS_ARRAY, the runtime args' per-VC blocks).
+constexpr std::array<size_t, 3> DOWNSTREAM_EDM_COUNT_BY_VC = {
+    VC0_DOWNSTREAM_EDM_SIZE, VC1_DOWNSTREAM_EDM_SIZE, VC2_DOWNSTREAM_EDM_SIZE};
 
 // The host's placement of this router's traffic on each downstream router, per VC that forwards to routers: 4 bits per
 // downstream entry (the host's compact order), holding the fabric position of the sender channel there that takes
 // traffic arriving from this router's direction (DOWNSTREAM_VC<n>_SENDER_POSITIONS). The host owns the placement:
 // routers of one fabric differ in which sender channels they have, so the router cannot derive it.
 constexpr uint32_t downstream_sender_position_bits = 4;
-constexpr std::array<uint32_t, 2> DOWNSTREAM_SENDER_POSITIONS_BY_VC = {
-    NAMED_CT_ARG("DOWNSTREAM_VC0_SENDER_POSITIONS"), NAMED_CT_ARG("DOWNSTREAM_VC1_SENDER_POSITIONS")};
+constexpr std::array<uint32_t, 3> DOWNSTREAM_SENDER_POSITIONS_BY_VC = {
+    NAMED_CT_ARG("DOWNSTREAM_VC0_SENDER_POSITIONS"),
+    NAMED_CT_ARG("DOWNSTREAM_VC1_SENDER_POSITIONS"),
+    NAMED_CT_ARG("DOWNSTREAM_VC2_SENDER_POSITIONS")};
 static_assert(
     MAX_NUM_SENDER_CHANNELS <= (1u << downstream_sender_position_bits),
     "a fabric position does not fit in a DOWNSTREAM_VC<n>_SENDER_POSITIONS field");
@@ -49,8 +52,10 @@ static_assert(
 // The downstreams this router can forward to, per VC that forwards to routers, one bit per name
 // (VC<n>_LIVE_DOWNSTREAMS). The host owns the choice: it knows the fabric's routes, so which downstreams a packet can
 // be turned onto here.
-constexpr std::array<uint32_t, 2> LIVE_DOWNSTREAMS_BY_VC = {
-    NAMED_CT_ARG("VC0_LIVE_DOWNSTREAMS"), NAMED_CT_ARG("VC1_LIVE_DOWNSTREAMS")};
+constexpr std::array<uint32_t, 3> LIVE_DOWNSTREAMS_BY_VC = {
+    NAMED_CT_ARG("VC0_LIVE_DOWNSTREAMS"),
+    NAMED_CT_ARG("VC1_LIVE_DOWNSTREAMS"),
+    NAMED_CT_ARG_OR("VC2_LIVE_DOWNSTREAMS", 0)};
 
 // Whether VC's forwards can use the destination preset of their forward buffer pair: no receiver channel here
 // forwards on VC (any_forwards_on_vc), or VC goes to the same downstreams as the VC that presets the pair (the lowest
@@ -83,7 +88,7 @@ constexpr bool pair_has_one_destination(std::index_sequence<VCs...>) {
 // The downstream routers of VC, as the host sets them.
 template <size_t VC>
 struct DownstreamTraits {
-    static_assert(VC < DOWNSTREAM_EDM_COUNT_BY_VC.size(), "the host lists downstream routers for VC0 and VC1");
+    static_assert(VC < DOWNSTREAM_EDM_COUNT_BY_VC.size(), "the host lists downstream routers for VC0, VC1 and VC2");
     static constexpr size_t count = DOWNSTREAM_EDM_COUNT_BY_VC[VC];
     static constexpr uint32_t num_slots = DOWNSTREAM_SENDER_NUM_BUFFERS_ARRAY[VC];
     // The last slot's offset from the ring's base (the ring wraps after it).
@@ -210,7 +215,7 @@ struct FullPresetForwards {
     __attribute__((noinline)) static void preset(const DownstreamArgs& args) {
         constexpr size_t entry = downstream_entry(lowest_bit(LIVE_DOWNSTREAMS_BY_VC[VC]));
         if ((args.entries >> entry) & 1u) {
-            constexpr uint8_t noc_vc = tt::tt_fabric::forward_and_local_write_noc_vc;
+            constexpr uint8_t noc_vc = tt::tt_fabric::forward_noc_vc;
             const uint32_t dense = popcount(args.entries & ((1u << entry) - 1));  // entries below it with a downstream
             const uint32_t x = dense_noc_x(args, dense);
             const uint32_t y = dense_noc_y(args, dense);
@@ -329,7 +334,7 @@ struct PartialPresetForwards {
 
 private:
     __attribute__((noinline)) static void preset_cmd_bufs() {
-        constexpr uint8_t noc_vc = tt::tt_fabric::forward_and_local_write_noc_vc;
+        constexpr uint8_t noc_vc = tt::tt_fabric::forward_noc_vc;
         noc_async_write_one_packet_with_trid_set_state</*posted=*/true>(0, Traits::data_cmd_buf, Traits::noc, noc_vc);
         noc_inline_dw_write_set_state</*posted=*/true, /*set_val=*/true>(
             0,
@@ -473,11 +478,12 @@ private:
 };
 
 // The receiver's downstream connections: the downstream routers of each VC a receiver channel here forwards on
-// (any_forwards_on_vc: VC0's, VC1's), and UDM's relay, each where this router has it. In memory (the receiver loop
-// takes them by reference): only forwards touch them, so they stay out of the registers every packet needs.
+// (any_forwards_on_vc: VC0's, VC1's, VC2's), and UDM's relay, each where this router has it. In memory (the receiver
+// loop takes them by reference): only forwards touch them, so they stay out of the registers every packet needs.
 struct DownstreamConnections {
     [[no_unique_address]] Present<any_forwards_on_vc(0), Downstreams<0>, 0> vc0;
     [[no_unique_address]] Present<any_forwards_on_vc(1), Downstreams<1>, 1> vc1;
+    [[no_unique_address]] Present<any_forwards_on_vc(2), Downstreams<2>, 3> vc2;
     [[no_unique_address]] Present<udm_mode, Relay, 2> relay;
 
     // VC's downstream routers.
@@ -486,8 +492,10 @@ struct DownstreamConnections {
         static_assert(any_forwards_on_vc(VC));
         if constexpr (VC == 0) {
             return vc0;
-        } else {
+        } else if constexpr (VC == 1) {
             return vc1;
+        } else {
+            return vc2;
         }
     }
 };

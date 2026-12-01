@@ -21,7 +21,7 @@ namespace {
 std::map<FabricNodeId, PerDirectionCapabilities> chip_capabilities(const LogicalGraph& g) {
     std::map<FabricNodeId, PerDirectionCapabilities> chips;
     for (const auto& r : g.routers) {
-        chips[r.port.node].at(*r.port.direction) = r.port.capability;
+        chips[r.port.node].at(*r.port.direction) = stock_capability(r.port.capability);
     }
     return chips;
 }
@@ -72,9 +72,13 @@ ChannelGraph lower_to_channels(LogicalGraph logical, Topology topology) {
     cg.sender_counts.assign(logical.routers.size(), std::vector<uint32_t>(num_vcs, 0));
     for (const auto& [key, in_stock_order] : groups) {
         const auto& [router, vc, kind] = key;
+        // VC2 keeps the stock positions: where it forwards it has no worker, and its senders stay clear of the
+        // worker's slot.
+        const bool dense = vc != 2;
         uint32_t slot = 0;
         for (const auto& [stock_index, c] : in_stock_order) {
-            cg.index_in_vc[c] = slot++;
+            cg.index_in_vc[c] = dense ? slot : stock_index;
+            slot = cg.index_in_vc[c] + 1;
         }
         if (kind == ChannelKind::Sender) {
             cg.sender_counts[router][vc] = slot;

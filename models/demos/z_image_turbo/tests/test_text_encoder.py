@@ -60,10 +60,10 @@ def test_text_encoder_vs_pytorch(mesh_device):
     # --- PyTorch reference ---
     pt_model = model_pt.load_model()
     pt_result = model_pt.forward(pt_model, input_ids)
-    del pt_model
 
     # --- TTNN ---
-    tt_model = TextEncoderTTNN(mesh_device, seq_len=CAP_TOKENS)
+    tt_model = TextEncoderTTNN(mesh_device, pt_model=pt_model, seq_len=CAP_TOKENS)
+    del pt_model
 
     # Compile run
     tt_ids = _to_device_int32(input_ids, mesh_device)

@@ -25,7 +25,8 @@ struct ChannelGraph {
 };
 
 // A router gets the senders it uses (at least one per fabric VC, so the kernel sees every VC). Its slots on a VC are
-// numbered from 0 with no gaps: the worker first, then the producers in the stock direction order.
+// numbered from 0 with no gaps on VC0 and VC1: the worker first, then the producers in the stock direction order.
+// VC2 slots keep their stock positions.
 ChannelGraph lower_to_channels(LogicalGraph logical, Topology topology);
 
 // The chip's protected-ring queries, for express meshes. On device: make_protected_ring_queries.
