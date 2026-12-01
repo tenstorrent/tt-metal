@@ -806,10 +806,8 @@ two is then clamped differently.
 
 > This duplicates the encoding in `PackGolden` **on purpose**. Heavyweight owns
 > its own model of the packer so the old golden can be retired without stranding
-> it. The two were bit-identical across every format and threshold swept when
-> this was written, and **nothing enforces that they stay so**. There is no test
-> comparing them, deliberately, since one would reintroduce the dependency.
-> Treat the agreement as a fact about that moment, not a guarantee.
+> it. **Nothing enforces that the two agree** -- there is no test comparing
+> them, deliberately, since one would reintroduce the dependency.
 
 ## `PackEdgeMask(masks, select, mode)`
 
