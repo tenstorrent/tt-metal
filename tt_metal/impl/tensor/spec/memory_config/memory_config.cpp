@@ -171,6 +171,23 @@ MemoryConfig MemoryConfig::with_nd_shard_spec(NdShardSpec nd_shard_spec) const {
     return config;
 }
 
+MemoryConfig MemoryConfig::with_shard_spec(ShardSpec shard_spec) const {
+    const auto layout = memory_layout();
+    TT_FATAL(
+        layout == TensorMemoryLayout::HEIGHT_SHARDED || layout == TensorMemoryLayout::WIDTH_SHARDED ||
+            layout == TensorMemoryLayout::BLOCK_SHARDED,
+        "with_shard_spec needs a height, width or block sharded config, but the config is {}",
+        layout);
+    MemoryConfig config(layout, buffer_type(), std::move(shard_spec));
+    if (experimental::per_core_allocation::is_per_core_allocation(*this)) {
+        experimental::per_core_allocation::set_per_core_allocation(config, true);
+    }
+    if (experimental::range_lockstep_allocation::is_range_lockstep_allocation(*this)) {
+        experimental::range_lockstep_allocation::set_range_lockstep_allocation(config, true);
+    }
+    return config;
+}
+
 std::ostream& operator<<(std::ostream& os, const MemoryConfig& config) {
     ttsl::reflection::operator<<(os, config);
     return os;

@@ -31,6 +31,9 @@ struct PrepopulatedShardSpecs;
 class MemoryConfig final {
 public:
     MemoryConfig();  // Interleaved DRAM
+
+    /// Creates a config with the given layout, buffer type and shard spec, and default other settings. To change only
+    /// the shard spec of an existing config, use with_shard_spec, which keeps its other settings.
     explicit MemoryConfig(
         TensorMemoryLayout memory_layout,
         BufferType buffer_type = BufferType::DRAM,
@@ -59,6 +62,11 @@ public:
     /// Returns a copy of this config with `nd_shard_spec` in place of its shard spec, keeping its other settings.
     /// Throws if one of those settings isn't supported with an NdShardSpec.
     MemoryConfig with_nd_shard_spec(NdShardSpec nd_shard_spec) const;
+
+    /// Returns a copy of this config with `shard_spec` in place of its shard spec, keeping its 2D sharded layout and
+    /// other settings. Throws if the config isn't height, width or block sharded, since a shard spec needs one of those
+    /// layouts.
+    MemoryConfig with_shard_spec(ShardSpec shard_spec) const;
 
     static constexpr auto attribute_names = std::forward_as_tuple(
         "memory_layout",
