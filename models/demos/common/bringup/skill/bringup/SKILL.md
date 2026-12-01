@@ -468,8 +468,11 @@ Standing owner decisions (moved here from private memory, 2026-10-30):
   on memory; also one that only removes work by construction (fewer ops, cached programs, work off the main thread)
   with identical accuracy, even inside the wall noise. Anything that misses a limit, is measurably slower without a
   memory or precision reason, or departs from an owner rule goes to the owner with the A/B table and a recommendation.
-- No Python-built op stays non-prepared (owner, 2026-10-29): every generic_op / ProgramDescriptor / ttnn.bringup
-  Python fork the model calls goes through ttnn.bringup.prepare_program / run_prepared; say so in every perf / fix brief.
+- Python-built programs migrate to native C++ (owner, 2026-12-01; replaces the 2026-10-29 "prepared programs" rule):
+  every generic_op / ProgramDescriptor / ttnn.bringup Python program the model runs becomes a native C++ TTNN device
+  op (tt_ops_code_gen native_migrate, ~/repos/tt_ops_code_gen/native_migrate; hand port only where the tool cannot),
+  never a new ttnn.bringup.prepare_program / run_prepared ("prepared programs" were a stopgap; no time on them). Say so
+  in every perf / fix brief. DeepSeek-V4.1's port rules: models/demos/deepseek_v41_flash_d_p/bringup/NATIVE_PORT_RULES.md.
 - DeepSeek-V4.1 galaxy_8x4 (branch dnijemcevic/model_bringup; owner, 2026-10-28): work autonomously; push after each
   milestone (a gate PASS such as Paris, a published profile, an accepted pick or fix job) with a hand-off-quality
   supervision.md entry (/scratch is node-local: only what is pushed survives a move). Other branches still need the

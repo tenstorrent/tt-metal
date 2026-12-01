@@ -1795,3 +1795,10 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   #63251". Off-by-default weighted_combine / engram_device keep plain ttnn.generic_op (main API); not ported unless the
   owner says. Rule change (skill + bringup-engineer.md): Python-built programs migrate to native C++; no new prepared
   programs. Pause requested (applies after P1.6b); then P1.8 rewrite, rule edits, MB.P9, P1.Z; resume.
+- 08:40 P1.6b PASS -> c6811f77b14, ACCEPTED (sparse_sdpa re-synced, 72 files; no rung regresses; single long context
+  -0.7..-0.9 ms device). Paused before P1.6c and applied: P1.8 rewritten (native C++ ports via native_migrate per
+  NATIVE_PORT_RULES.md, its own checkout created and removed; then drop prepare_program / run_prepared and the generic_op
+  edits only they need), P1.Z / P1.Zb added (final check: 40-layer accuracy, determinism, cross-branch vs MB.P9's
+  records with MM_TUNED256 on, fast tier, ladders, no-rebuild). Rule change committed in the skill, bringup-engineer.md,
+  perf_guide.md. ~/repos/tt_ops_code_gen fast-forwarded to origin/main 33466372 (owner: latest on this node).
+  MB.P9 / MB.P9x drafted for model_bringup's ledger (added at the switch). validate: valid. Resume --until P1.8.

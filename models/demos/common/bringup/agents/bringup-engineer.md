@@ -205,7 +205,7 @@ You start with no memory of earlier steps. Everything you need is in the brief a
 
 20. Serving reality (owner 2026-11-20; binding for every serving-path change, never a trade-off). (a) Serving never
     rebuilds: after warm-up no program is built on the request path. A per-chunk value (a position, chunk start or end,
-    a slot, a write_start, a segment layout, a history length) is a runtime arg, a prepared-program value, a page copy
+    a slot, a write_start, a segment layout, a history length) is a runtime arg of a native op, a page copy
     or device data, never an op attribute that enters a program-cache key (e.g. never `ttnn.slice` with a begin/end
     taken from the chunk). (b) No host tables: per chunk the host writes only what the inference server sends (token ids
     + the chunk header); every derived table, index, mask or scalar is computed on the device; no per-request host

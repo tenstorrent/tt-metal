@@ -60,7 +60,7 @@ a single-program op 30-80 us, an op built per chip 100-200 us, a Python-built pr
 
 | lever | when it pays | example |
 |---|---|---|
-| Prepared programs for every Python-built op (`ttnn.bringup.prepare_program` / `run_prepared`; owner rule) | always; a `generic_op` / descriptor op that rebuilds per call | -79 ms and -50 ms wall a chunk for two sites |
+| A native C++ op for every Python-built program (tt_ops_code_gen `native_migrate`; owner rule 2026-12-01, replaces `prepare_program` / `run_prepared`) | always; a `generic_op` / descriptor op built or patched from Python per call | prepared programs gave -79 / -50 ms wall a chunk at two sites (2026-10); native ports another 20-89 us host a call (NC.5-NC.7) |
 | One program for the mesh instead of one per chip | the per-chip difference is a constant the kernel can read (its chip id from the routing table, a common-arg table) | 101 -> 52 us, 336 -> 110 us a call ([DS41-147], [DS41-225]) |
 | Common runtime args instead of per-core args | many cores, same values | 150-210 -> ~60 us a call ([DS41-145]) |
 | Outputs written into buffers allocated at load | fixed-shape intermediates; each output alloc + free costs tens of us on a big mesh | ~1/3 of a fork's host time, -13.5 ms a chunk ([DS41-172], [DS41-174]) |
