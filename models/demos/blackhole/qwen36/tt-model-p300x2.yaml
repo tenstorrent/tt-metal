@@ -226,7 +226,22 @@ card:
       decoding at bf16 near-ties.
     - DFlash2 helps most on short and medium prompts. On long, hard-to-predict text the gain shrinks to about 1.3x over
       plain decoding; it stayed faster at every length measured (32K to 250K).
-    - New in this release (2026-12-01): `batch` restores a cached prefix faster, so a chat's next turn gets its first
+    - New in this release (2026-12-01, second): `batch` gets a prompt's first token out sooner. A prompt that misses
+      the cache stores its cache entry on the way through its prefill (the pipeline copies the boundary's state as it
+      passes it) instead of stopping at the boundary and reloading, and the host work around the first token (the
+      entry's copy to host memory, the drafter's window, the answer cache's snapshot) waits until that token has gone
+      out. Served medians vs the previous release: prompts that miss the cache 1.47 vs 1.87 s at 12K tokens, 3.70 vs
+      4.23 s at 32K and 0.88 vs 1.22 s at 6K; uncached 2K / 8K prompts 0.45 / 1.07 vs 0.78 / 1.47 s; a chat's next
+      turn after a cached prefix 0.36 vs 0.43 s at 12K (6K 0.36 vs 0.41, 32K 0.73 vs 0.79); a 128-token prompt 0.20 s.
+      Storing a prompt now adds +8 ms before its first token at 12K tokens and +34 ms at 32K (was +0.36 / +0.57 s).
+      Decode speed is unchanged, but a long prompt's answer pauses once right after its first token while its entry is
+      copied to host memory (~0.15 s at 32K tokens, ~0.6 s at 250K): the 1-user 32K / 250K rows below show 50.5 / 37.0
+      t/s/u vs 54.6 / 46.5 for that pause (their median time between tokens is unchanged, 16.6 / 22.4 ms), and their
+      answers still finish sooner (6.3 vs 6.7 s, 56.6 vs 58.3 s). Past the boundary a missed prompt now attends to its
+      own prefill's KV, so its output equals an uncached prefill's bit for bit; the previous release's could differ
+      from it at bf16 near-ties, so this release's can differ from the previous one's there (24 long chats under load:
+      32 of 72 answers word-for-word the previous release's; the rest diverge at some token, as near-ties do).
+    - 2026-12-01: `batch` restores a cached prefix faster, so a chat's next turn gets its first
       token sooner: 3-turn chats with reasoning (served, medians) 0.43 s vs 0.71 s at 12K tokens, 0.41 vs 0.49 s at 6K
       and 0.79 vs 1.05 s at 32K (the greedy 12K chat under Prefix caching: 0.54 vs 0.71 s). The prompt's part past the
       cached prefix is prefilled in the pieces that finish it soonest (256 or 512 tokens instead of 1,024 where that is
@@ -383,36 +398,38 @@ card:
     | `single-user` | 1 | 128 / 128 | 124.0 | 142.1 | 0.14 s |
     | `single-user` | 1 | 8192 / 128 | 73.5 | 175.2 | 1.02 s |
     | `single-user` | 1 | 32768 / 128 | 29.8 | 209.0 | 3.69 s |
-    | `batch` | 1 | 128 / 128 | 54.9 | 61.3 | 0.26 s |
-    | `batch` | 8 | 128 / 128 | 326.8 | 53.4 | 0.76 s |
-    | `batch` | 16 | 128 / 128 | 466.9 | 39.2 | 1.15 s |
-    | `batch` | 32 | 128 / 128 | 580.9 | 24.7 | 1.91 s |
-    | `batch` | 32 | 128 / 1024 | 755.7 | 24.7 | 1.91 s |
-    | `batch` | 32 | 2048 / 128 | 297.1 | 24.6 | 8.63 s |
-    | `batch` | 32 | 8192 / 1024 | 428.1 | 20.3 | 26.16 s |
-    | `batch` | 1 | 32768 / 128 | 19.0 | 54.6 | 4.41 s |
-    | `batch` | 1 | 250000 / 128 | 2.2 | 46.5 | 55.55 s |
-    | `batch`, greedy | 1 | 128 / 128 | 73.2 | 85.0 | 0.25 s |
-    | `batch`, greedy | 2 | 128 / 128 | 97.5 | 57.4 | 0.35 s |
-    | `batch`, greedy | 4 | 128 / 128 | 144.8 | 44.4 | 0.46 s |
-    | `batch`, greedy | 8 | 128 / 128 | 325.9 | 53.4 | 0.76 s |
-    | `batch`, greedy | 8 | 2048 / 128 | 199.3 | 52.6 | 2.73 s |
-    | `batch`, greedy | 1 | 8192 / 128 | 37.3 | 65.9 | 1.51 s |
-    | `batch`, greedy | 1 | 32768 / 128 | 18.8 | 53.4 | 4.43 s |
-    | `batch`, greedy | 1 | 250000 / 128 | 2.2 | 45.0 | 55.52 s |
+    | `batch` | 1 | 128 / 128 | 64.9 | 71.8 | 0.21 s |
+    | `batch` | 8 | 128 / 128 | 329.4 | 53.4 | 0.73 s |
+    | `batch` | 16 | 128 / 128 | 470.8 | 39.2 | 1.11 s |
+    | `batch` | 32 | 128 / 128 | 581.4 | 24.7 | 1.91 s |
+    | `batch` | 32 | 128 / 1024 | 755.1 | 24.7 | 1.91 s |
+    | `batch` | 32 | 2048 / 128 | 301.9 | 24.7 | 8.42 s |
+    | `batch` | 32 | 8192 / 1024 | 429.7 | 20.3 | 25.93 s |
+    | `batch` | 1 | 32768 / 128 | 20.3 | 50.5 | 3.79 s |
+    | `batch` | 1 | 250000 / 128 | 2.3 | 37.0 | 53.15 s |
+    | `batch`, greedy | 1 | 128 / 128 | 72.1 | 81.2 | 0.21 s |
+    | `batch`, greedy | 2 | 128 / 128 | 97.9 | 56.6 | 0.31 s |
+    | `batch`, greedy | 4 | 128 / 128 | 155.6 | 44.7 | 0.33 s |
+    | `batch`, greedy | 8 | 128 / 128 | 327.4 | 53.4 | 0.75 s |
+    | `batch`, greedy | 8 | 2048 / 128 | 199.7 | 50.2 | 2.60 s |
+    | `batch`, greedy | 1 | 8192 / 128 | 41.5 | 64.3 | 1.11 s |
+    | `batch`, greedy | 1 | 32768 / 128 | 20.3 | 50.6 | 3.78 s |
+    | `batch`, greedy | 1 | 250000 / 128 | 2.3 | 36.6 | 53.22 s |
 
     `batch` rows use the model's default sampling (temperature > 0), which now speculates where it pays too; the
     greedy rows run greedy. Both use random-token prompts, on which drafts are accepted much less than on natural text
     (see the table above): such requests are probed and then decoded plainly or speculating, as the measured
-    acceptance says (the 1-user 128-token sampled row 61.3 t/s/u here, 61.2 in the previous release, vs 60.5 plain;
-    the 32K sampled row 54.6 here, 51.5 in the previous release, 87.2, 60.9 and 56.2 in earlier runs), and the
-    long-context rows vary run to run with how much of each request ends up speculating. The greedy rows of one or two
+    acceptance says (the 1-user 128-token sampled row 71.8 t/s/u here, 61.3 in the previous release, vs 60.5 plain;
+    the 32K sampled row 50.5 here, 54.6 in the previous release, 87.2, 60.9 and 56.2 in earlier runs), and the
+    long-context rows vary run to run with how much of each request ends up speculating. The 1-user 32K and 250K rows
+    (sampled and greedy) include the one pause after the first token described above. The greedy rows of one or two
     requests follow where each random-prompt continuation goes, which changes whenever a step's numerics do (another
     build, or the speed policy switching between plain and speculating steps at another point): the 1-user row was
-    85.0 here (81.5 in the previous release), and the 4-user row 44.4 (43.5). The 8K, 32K and 250K rows'
-    continuations went into text the drafts rarely predict here (1.6-2.0 tokens a verify step) and were decoded
-    plainly (65.9, 53.4 and 45.0; the previous release's speculated: 95.0, 69.3 and 56.2; in earlier release checks
-    the 8K row ranged 53-97). On natural text the drafts are accepted as before (the table above).
+    81.2 here (85.0 in the previous release), and the 4-user row 44.7 (44.4). The 8K, 32K and 250K rows'
+    continuations went into text the drafts rarely predict (1.5-2.0 tokens a verify step) and were decoded plainly,
+    here as in the previous release (64.3, 50.6 and 36.6 vs 65.9, 53.4 and 45.0; release checks before it speculated:
+    95.0, 69.3 and 56.2; the 8K row has ranged 53-97). On natural text the drafts are accepted as before (the table
+    above).
 
   performance: |
     | profile | ISL | OSL | concurrency | N | TTFT (ms) | prefill tok/s/u | decode tok/s/u | E2EL (s) |
@@ -421,26 +438,26 @@ card:
     | `single-user` | 8,192 | 128 | 1 | 2 | 1,015 | 8,070 | 175.2 | 1.7 |
     | `single-user` | 32,768 | 128 | 1 | 1 | 3,685 | 8,891 | 209.0 | 4.3 |
     | `single-user` | 131,072 | 128 | 1 | 1 | 21,710 | 6,037 | 93.9 | 23.1 |
-    | `batch` | 128 | 128 | 1 | 4 | 260 | 492 | 61.3 | 2.3 |
-    | `batch` | 128 | 128 | 8 | 32 | 756 | 169 | 53.4 | 3.1 |
-    | `batch` | 128 | 128 | 16 | 64 | 1,149 | 111 | 39.2 | 4.4 |
-    | `batch` | 128 | 128 | 32 | 128 | 1,911 | 67 | 24.7 | 7.1 |
-    | `batch` | 128 | 1,024 | 32 | 64 | 1,911 | 67 | 24.7 | 43.4 |
-    | `batch` | 2,048 | 128 | 32 | 64 | 8,629 | 237 | 24.6 | 13.8 |
-    | `batch` | 8,192 | 1,024 | 32 | 64 | 26,157 | 313 | 20.3 | 76.5 |
-    | `batch` | 32,768 | 128 | 1 | 1 | 4,409 | 7,433 | 54.6 | 6.7 |
-    | `batch` | 250,000 | 128 | 1 | 1 | 55,548 | 4,501 | 46.5 | 58.3 |
-    | `batch`, greedy | 128 | 128 | 1 | 4 | 254 | 503 | 85.0 | 1.7 |
-    | `batch`, greedy | 128 | 128 | 4 | 16 | 465 | 275 | 44.4 | 3.3 |
-    | `batch`, greedy | 128 | 128 | 8 | 32 | 762 | 168 | 53.4 | 3.1 |
-    | `batch`, greedy | 2,048 | 128 | 8 | 16 | 2,725 | 751 | 52.6 | 5.1 |
-    | `batch`, greedy | 8,192 | 128 | 1 | 2 | 1,507 | 5,436 | 65.9 | 3.4 |
-    | `batch`, greedy | 32,768 | 128 | 1 | 1 | 4,430 | 7,398 | 53.4 | 6.8 |
+    | `batch` | 128 | 128 | 1 | 4 | 205 | 624 | 71.8 | 2.0 |
+    | `batch` | 128 | 128 | 8 | 32 | 732 | 175 | 53.4 | 3.1 |
+    | `batch` | 128 | 128 | 16 | 64 | 1,114 | 115 | 39.2 | 4.3 |
+    | `batch` | 128 | 128 | 32 | 128 | 1,905 | 67 | 24.7 | 7.0 |
+    | `batch` | 128 | 1,024 | 32 | 64 | 1,910 | 67 | 24.7 | 43.4 |
+    | `batch` | 2,048 | 128 | 32 | 64 | 8,424 | 243 | 24.7 | 13.6 |
+    | `batch` | 8,192 | 1,024 | 32 | 64 | 25,931 | 316 | 20.3 | 76.2 |
+    | `batch` | 32,768 | 128 | 1 | 1 | 3,790 | 8,647 | 50.5 | 6.3 |
+    | `batch` | 250,000 | 128 | 1 | 1 | 53,153 | 4,703 | 37.0 | 56.6 |
+    | `batch`, greedy | 128 | 128 | 1 | 4 | 211 | 606 | 81.2 | 1.8 |
+    | `batch`, greedy | 128 | 128 | 4 | 16 | 332 | 385 | 44.7 | 3.2 |
+    | `batch`, greedy | 128 | 128 | 8 | 32 | 748 | 171 | 53.4 | 3.1 |
+    | `batch`, greedy | 2,048 | 128 | 8 | 16 | 2,598 | 788 | 50.2 | 5.1 |
+    | `batch`, greedy | 8,192 | 128 | 1 | 2 | 1,108 | 7,396 | 64.3 | 3.1 |
+    | `batch`, greedy | 32,768 | 128 | 1 | 1 | 3,779 | 8,670 | 50.6 | 6.3 |
 
     Means of `vllm bench serve` runs (random prompts, ignore_eos; `single-user` greedy) on a P300x2:
     `single-user` 2026-11-20 (chip clocks logged: median 1350 MHz), `batch` 2026-12-01 (prefix cache on, a different
-    random prompt per row; clocks not logged in this run, the same day's TTFT run on the same build: median 1350 MHz,
-    at most 57 °C). `single-user` and the greedy `batch` rows follow how predictable the
+    random prompt per row; chip clocks logged: median 1350 MHz, at most 71 °C; the 250K rows ran at a median 1,253-1,281
+    MHz). `single-user` and the greedy `batch` rows follow how predictable the
     text is (DFlash2 acceptance), so they vary by prompt. Accuracy: teacher-forced on natural text, `batch`'s
     next-token NLL with V in 4-bit matched 8-bit V within noise (+0.02% at 8K tokens, -0.14% at 32K), K and V in 4-bit
     gave +0.26% at 8K (1.4144 vs 1.4107; top-1 0.658 vs 0.663), V in 2-bit (since 2026-11-29) +0.64% at 8K and +0.19% at
@@ -450,10 +467,11 @@ card:
     Prefix caching (`batch`, on by default within the host budget below; `RESIDENT_PREFIX_CACHE_GB` 0 turns it off): a
     prompt's state at its last 1,024-token boundary is kept in host memory (for the speculating build also the
     drafter's taps), and a later prompt that starts with it restores it instead of prefilling it. A 3-turn chat over
-    a 12,021-token document (greedy, served, 2026-12-01): TTFT 1.86 / 0.54 / 0.54 s (the previous release 2.03 / 0.71
-    / 0.70 s) vs 1.42 / 1.38 / 1.37 s without the cache (2026-11-22). Storing a prompt that misses the cache costs its
-    own prefill about +0.36 s at 12K tokens and +0.57 s at 32K (the same prompt with and without the cache, on the
-    engine). Prompts of 32K tokens or more are stored also when
+    a 12,021-token document (greedy, served, 2026-12-01, second): TTFT 1.47 / 0.50 / 0.48 s (the previous release 1.86
+    / 0.54 / 0.54 s) vs 1.42 / 1.38 / 1.37 s without the cache (2026-11-22). Storing a prompt that misses the cache adds
+    about 8 ms before its first token at 12K tokens and 34 ms at 32K (the same prompt with and without the cache, on
+    the engine), and its copy to host memory then takes 60 / 115 ms of host time after the first token (served, one
+    pause in the answer's stream: ~0.15 s at 32K, ~0.6 s at 250K). Prompts of 32K tokens or more are stored also when
     several arrive together (shorter ones that arrive together are prefilled in one pass and not stored).
     Since 2026-11-28 a finished answer is cached too (`RESIDENT_ANSWER_CACHE`, on): while a request decodes, its state
     is copied to host memory at each 1,024-token boundary, and when it finishes the cache keeps it at the answer's last
@@ -503,15 +521,18 @@ card:
       near-ties (fluent alternatives; accuracy unchanged).
     - `batch`: a greedy request's move into speculation fills the drafter from its prefill's taps (~20 ms); after a
       prefill of several prompts in one pass, or a long stretch of plain steps, it re-runs the drafter's 2,048-token
-      window (~0.35 s a user, every live user waits). Keeping those taps adds ~10-40 ms to TTFT (128-token c1 0.25 vs
-      0.21 s, 2K-prompt c32 8.2 vs 8.0 s on the morning's plain `batch`).
+      window (~0.35 s a user, every live user waits). Keeping those taps costs ~10-40 ms a prompt, since 2026-12-01
+      (second) after its first token has gone out (it added that to TTFT before: 128-token c1 0.25 vs 0.21 s, 2K-prompt
+      c32 8.2 vs 8.0 s on 2026-11-24's plain `batch`).
     - `batch` fits the users' contexts in a 3,300,000-token KV pool; past it vLLM preempts a request, which resumes from
       host RAM (within the host budget; past it, it re-prefills).
     - `batch` stores V in 2-bit: a prompt that continues a cached prefix (a chat's next turn, a re-sent document)
       attends to the stored 2-bit V where an uncached prefill uses 4-bit, so its output can differ from an uncached
       run's beyond bf16 near-ties (at the accuracy of decoding; next-token NLL +0.64% at 8K tokens vs 4-bit V).
-    - Prefix caching is at 1,024-token boundaries, and the first prompt that stores a prefix pays for it (about +0.36 s
-      at 12K tokens, +0.57 s at 32K); answers are cached only while at most 8 users are live (a boundary's state copy
+    - Prefix caching is at 1,024-token boundaries, and the first prompt that stores a prefix pays for it: a little
+      before its first token (+8 ms at 12K tokens, +34 ms at 32K) and one pause right after it while the entry is copied
+      to host memory (~0.15 s at 32K, ~0.6 s at 250K; every live user's stream waits for it); answers are cached only
+      while at most 8 users are live (a boundary's state copy
       takes ~20-40 ms, which at 32 users crossing together cost ~3% of throughput); `single-user` prefills a repeated
       long prompt again (131,072 tokens: about 21 s).
     - On an earlier test machine with a failed fan, one card dropped off PCIe under heavy 32-request prefill;
