@@ -495,3 +495,36 @@ def test_converse_too_large_for_l1_refused(mesh_device, device_params, expect_er
     with expect_error(NotImplementedError, "use fewer tokens per device"):
         converse(case.attn_tt, case.w_tt)
     assert mesh_device.num_program_cache_entries() == before, "a refused call compiled a program"
+
+
+@_blackhole
+@_mesh
+def test_converse_output_topology(mesh_device, device_params):
+    """The output is labelled head-sharded along the ring, as all_to_all_async_generic labels the same exchange
+    (not the input's sequence sharding)."""
+    case = Case(mesh_device, 91)
+    out = converse(case.attn_tt, case.w_tt)
+    chain = ttnn.experimental.all_to_all_async_generic(
+        case.attn_tt, 2, 1, num_links=NUM_LINKS, memory_config=ttnn.DRAM_MEMORY_CONFIG, cluster_axis=CLUSTER_AXIS
+    )
+    got = [repr(p) for p in out.tensor_topology().placements()]
+    want = [repr(p) for p in chain.tensor_topology().placements()]
+    assert got == want, f"output {got}, the exchange gives {want}"
+
+
+@_blackhole
+@_mesh
+def test_converse_non_default_weight_tile_refused(mesh_device, device_params, expect_error):
+    """The converse counts 32x32 bfloat8_b weight tiles: a 16x32-tile weight is refused, not misread."""
+    case = Case(mesh_device, 92)
+    w_small = ttnn.from_torch(
+        case.w,
+        dtype=ttnn.bfloat8_b,
+        layout=ttnn.TILE_LAYOUT,
+        tile=ttnn.Tile([16, 32]),
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+    with expect_error(NotImplementedError, "weight \\(in_dim=2, out_dim=1\\) tile="):
+        converse(case.attn_tt, w_small)
