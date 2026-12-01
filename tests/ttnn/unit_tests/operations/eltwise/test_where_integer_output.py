@@ -106,3 +106,31 @@ def test_where_scalar_float_values_integer_output(
     if output_dtype == ttnn.int32:
         assert torch.equal(converted, torch.trunc(expected).to(torch.int32))
     assert torch.equal(ttnn.to_torch(result).to(torch.int32), converted)
+
+
+@pytest.mark.parametrize("output_dtype", [ttnn.uint32, ttnn.int32])
+@pytest.mark.parametrize("value_dtype", [ttnn.float32, ttnn.bfloat8_b])
+@pytest.mark.parametrize("shape", [(32, 32), (33, 45)])
+@pytest.mark.parametrize("variant", ["TTS", "TST"])
+def test_where_scalar_integer_output_dtypes_and_shapes(device, output_dtype, value_dtype, shape, variant):
+    # A UINT32 output, a block-float value tensor (cast up to FLOAT32 first) and a shape with tile padding all go
+    # through the select-in-FLOAT32-then-cast path.
+    z = torch.arange(shape[0] * shape[1]).reshape(shape)
+    predicate = (z % 3 != 0).to(torch.int32)
+    # Multiples of 0.5 below 32: exact in bfloat8_b too.
+    a = (z % 7 + 15).float() + 0.5
+    scalar = 3.0
+    p = ttnn.from_torch(predicate, dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=device)
+    x = ttnn.from_torch(a, dtype=value_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.from_torch(
+        torch.zeros(shape, dtype=torch.int32), dtype=output_dtype, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    args = (x, scalar) if variant == "TTS" else (scalar, x)
+    expected = (
+        torch.where(predicate.bool(), a, scalar) if variant == "TTS" else torch.where(predicate.bool(), scalar, a)
+    )
+
+    result = ttnn.where(p, *args, output_tensor=out)
+    assert result.buffer_address() == out.buffer_address()
+    assert result.dtype == output_dtype
+    assert torch.equal(ttnn.to_torch(result).to(torch.int64), torch.trunc(expected).to(torch.int64))
