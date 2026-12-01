@@ -23,6 +23,7 @@ stage() {
   $P/harness/bin/fasth3-cpu $PY -I $D/score1072.py "$@" || rc=$?
   echo "== $* rc=$rc $(now)"
   [ $rc = 0 ] || FAIL=1
+  ttp progress report $([ $rc = 0 ] && echo result || echo failure) --key t1072-score-$1 "t1072 quality stage $1 ended rc=$rc $(now)" > /dev/null 2>&1 || true
 }
 stage export
 stage lists
