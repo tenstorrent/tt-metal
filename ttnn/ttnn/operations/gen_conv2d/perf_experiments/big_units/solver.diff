@@ -1,0 +1,154 @@
+--- gen_conv2d_program_descriptor.py	2026-12-01 14:54:31.651362136 +0000
++++ perf_experiments/big_units/gen_conv2d_program_descriptor.py	2026-12-01 15:52:24.648424600 +0000
+@@ -24,7 +24,7 @@
+
+ import ttnn
+
+-from .gen_conv2d import window_dtype
++from ttnn.operations.gen_conv2d.gen_conv2d import window_dtype
+
+ KERNEL_DIR = Path(__file__).parent / "kernels"
+
+@@ -350,20 +350,44 @@
+     return g.d_h > 1 or g.d_w > 1
+
+
+-def _spatial_shape(g, regime, block_m):
+-    """Step 3 of the extent selection: (block_h_out, block_w_out) for a target block_m."""
++def _tile_fill(g):
++    """The window fill reads whole input tiles (4-D TILE input, plain window): its cost is tile-granular."""
++    return bool(g.tiled and not g.in_flat and not g.compact)
++
++
++def _fill_tiles_total(g, bh, bw):
++    """TILE-input window fill: input tiles every (m_block, band) fill reads, summed over the whole output.
++    A fill reads each in-image window row's whole input tiles: the 32-column tile-columns its columns
++    span (x the band's channel tiles); padding rows / columns are not read."""
++    rows = 0
++    for h0 in range(0, g.H_out, bh):
++        vh = min(bh, g.H_out - h0)
++        ih = h0 * g.s_h - g.pt
++        rows += max(0, min(g.H, ih + (vh - 1) * g.s_h + (g.kH - 1) * g.d_h + 1) - max(0, ih))
++    tcols = 0
++    for w0 in range(0, g.W_out, bw):
++        vw = min(bw, g.W_out - w0)
++        iw = w0 * g.s_w - g.pl
++        lo, hi = max(0, iw), min(g.W, iw + (vw - 1) * g.s_w + (g.kW - 1) * g.d_w + 1)
++        tcols += (hi - 1) // 32 - lo // 32 + 1 if hi > lo else 0
++    return g.N * rows * tcols * g.num_bands * _in_ct_block(g)
++
++
++def _spatial_shapes(g, regime, block_m):
++    """Step 3 of the extent selection: candidate (block_h_out, block_w_out) for a target block_m: the
++    fewest window pixels per output pixel, plus (TILE-input fill) the fewest input tiles the fills read."""
+     px = 32 * block_m
+     if g.out_flat:  # whole output rows, a block start every _flat_rows rows (or the whole image)
+         rr = _flat_rows(g)
+         bh = max(rr, px // g.W_out // rr * rr)
+-        return min(bh, g.H_out), g.W_out
++        return [(min(bh, g.H_out), g.W_out)]
+     if regime == "tiles":  # whole input tile-rows: bw is a multiple of 32 (W_out % 32 == 0)
+         bw = min(g.W_out, px)
+-        return max(1, min(g.H_out, px // bw)), bw
++        return [(max(1, min(g.H_out, px // bw)), bw)]
+     if regime == "direct":
+         bw = min(g.W_out, px)
+         bh = max(1, min(g.H_out, px // bw))
+-        return bh, bw
++        return [(bh, bw)]
+     cands = []
+     if g.W_out <= px:
+         cands.append(g.W_out)
+@@ -373,7 +397,7 @@
+         c += 1
+     if not cands:
+         cands.append(min(g.W_out, 32))
+-    best = None
++    best, best_tile = None, None
+     for bw in cands:
+         bh = max(1, min(g.H_out, px // bw))
+         rows, cols = _cache_extent(g, bh, bw)
+@@ -381,7 +405,14 @@
+         key = (rows * cols / npx, -npx)
+         if best is None or key < best[0]:
+             best = (key, bh, bw)
+-    return best[1], best[2]
++        if _tile_fill(g):  # whole input tiles per fill: the tile-columns a block's window spans, not its pixels
++            tkey = (_fill_tiles_total(g, bh, bw), -npx)
++            if best_tile is None or tkey < best_tile[0]:
++                best_tile = (tkey, bh, bw)
++    shapes = [(best[1], best[2])]
++    if best_tile is not None and (best_tile[1], best_tile[2]) != shapes[0]:
++        shapes.append((best_tile[1], best_tile[2]))
++    return shapes
+
+
+ def _narrow_widths(g, out_tiled):
+@@ -599,7 +630,8 @@
+     """RsPlan when rowstream applies and fits the budget, else None (the K-blocked plan is kept)."""
+     if not _tfw_applies(g, plan, out_tiled, 0) or not fm.fp32_dest or g.num_bands != 1:
+         return None
+-    if _rowstream_carved_out(g, kblocked, has_bias, num_cores):
++    _force = os.environ.get("BU_RS")  # experiment knob: 0 = never, 1 = ignore the carve-outs
++    if _force == "0" or (_force != "1" and _rowstream_carved_out(g, kblocked, has_bias, num_cores)):
+         return None
+     K, bn = g.K_band_tiles, g.N_band_tiles
+     cand = replace(
+@@ -772,6 +804,7 @@
+ FP32_SPILL_FACTOR = 2.0  # fp32 partials: 2x bytes (4.0 was measured: no plan change, no device-ns change)
+ UNTILIZE_COST = 1.0  # per output tile
+ DRAM_BYTES_PER_UNIT = 4096.0  # chip-wide DRAM bytes moved per cost unit
++FILL_TILE_COST = float(os.environ.get("BU_FILL_COST", "8"))  # per TILE-input fill tile: NoC read + untilize
+ # Mcast-aware solve only (R4): with the weight re-read gone, block_m no longer pays for itself through
+ # the weight term, so this model also prices what a small block costs — the activation DRAM traffic
+ # (window halo per fill / direct re-gather per unit) and a fixed per-unit pipeline fill + drain, and
+@@ -916,13 +949,23 @@
+     k_real = g.K_band_tiles + has_bias
+     bn_cands = sorted({_cdiv(g.N_band_tiles, d) for d in range(1, g.N_band_tiles + 1)})
+     if g.narrow:
+-        shapes = {bw: (1, bw) for bw in _narrow_widths(g, fm.out_tiled)}
++        shapes = [(1, bw) for bw in _narrow_widths(g, fm.out_tiled)]
+     else:
+-        shapes = {bm: _spatial_shape(g, regime, bm) for bm in _candidates_m(m_cap)}
++        shapes = list(dict.fromkeys(sh for bm in _candidates_m(m_cap) for sh in _spatial_shapes(g, regime, bm)))
++    if os.environ.get("BU_SHAPE") and regime == "window" and not g.narrow:  # experiment knob
++        _bh, _bw = (int(v) for v in os.environ["BU_SHAPE"].split(","))
++        shapes = [(_bh, _bw)]
+     best = None
+-    for bm_target, (bh, bw) in shapes.items():
++    for bh, bw in shapes:
+         bm = _block_m(g, bh, bw, fm.out_tiled)
+         m_blocks = g.N * _cdiv(g.H_out, bh) * _cdiv(g.W_out, bw)
++        per_fill = _fill_tiles_total(g, bh, bw) / (m_blocks * g.num_bands) if regime == "window" and _tile_fill(g) else 0
++
++        def fill_cost(upc, nnb):
++            # TILE-input fill: each (m_block, band) fill's whole input tiles are read (NoC) and untilized
++            # (compute), shared by its n-block units (a core's units are n-block fastest).
++            return (_cdiv(upc, nnb) + (nnb > 1)) * per_fill * FILL_TILE_COST
++
+         for bn in bn_cands:
+             nnb = _cdiv(g.N_band_tiles, bn)
+             units = m_blocks * g.num_bands * nnb
+@@ -961,13 +1004,21 @@
+                             compute += upc * UNIT_OVERHEAD_COST
+                         dram = w_blocks * bk_eff * bn * fm.t_w / DRAM_BYTES_PER_UNIT
+                         tail = 0.0
++                    compute += fill_cost(upc, nnb)
++                    if per_fill and not mcast and os.environ.get("BU_UNIT_OH", "1") == "1":
++                        # The per-unit pipeline fill + drain the mcast model already prices (UNIT_OVERHEAD_COST):
++                        # a TILE-input fill is a fill + untilize per unit, not overlapped with its own compute.
++                        compute += upc * UNIT_OVERHEAD_COST
+                     cost = max(compute, dram) + 0.25 * min(compute, dram) + tail
+                     key = (cost, -bm * bn * bk_eff, depth)
++                    if os.environ.get("BU_DUMP"):
++                        print(f"BU_CAND mcast={int(mcast)} bh={bh} bw={bw} bm={bm} bn={bn} bk={bk_eff} upc={upc} "
++                              f"cost={cost:.0f} compute={compute:.0f} dram={dram:.0f} l1={l1}")
+                     if best is None or key < best[0]:
+                         best = (key, bh, bw, bn, bk_eff, depth)
+     if best is None:
+         if os.environ.get(LOG_PLAN_ENV) and shapes:
+-            bh, bw = shapes[min(shapes)]
++            bh, bw = min(shapes, key=lambda sh: sh[0] * sh[1])
+             lay = _cb_layout(g, regime, bh, bw, 1, min(_candidates_k(g)), has_bias, fm, num_banks)
+             print(f"gen_conv2d solve: no {regime} plan <= {budget} B; smallest {bh}x{bw} block: {lay}")
+         return None

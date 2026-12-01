@@ -967,3 +967,160 @@ All 3 ideas were measured, with their option menus. 2 graduated:
 - Golden test progress: 63/63 passing
 - Issues encountered: None. Paths that were right (interleaved / TILE / HEIGHT output) compile to identical code.
 - Tests added: none (the queued repro `test_gen_conv2d_sharded_output.py` now passes 20/20).
+
+## Perf 1 (tournament 4 — conv2d-009 focus, round 1 of 1)
+- Date: 2026-12-01. HEAD 4c8b4f1. `SUPPORTED` is unchanged.
+- **Focus:** conv2d-009 (PERF FOCUS priority 1): (1,256,512,64) → 128, 3×3, s1, p1; bf8 act / weight / out; TILE in and out; HEIGHT_SHARDED input, DRAM-interleaved output; fp32 DEST, LoFi, ReLU, no bias. Bar 41.6 µs. Every knob is in `SUPPORTED`, so the flagged config was measured as-is.
+- **Result:** conv2d-009 went **106.7 → 80.0 µs (−25%)**, from 3 alternating HEAD / final pairs on chip 2 (HEAD 103.9 / 106.7 / 110.1; final 79.5 / 80.0 / 80.2). PCC 0.99976, rel-RMS 0.0243 (HEAD 0.0242). The bar is still not met.
+- **Measurement:** device kernel ns via `--profile` and the golden-runner perf probe, one fresh run per point, chip 2. Tools are in `perf_experiments/_p4_tools/`:
+  - `prof.sh`, `zones.py`, `percore.py`;
+  - `ab.sh`, which alternates HEAD and the working tree;
+  - `ablation.patch`, temporary payload stubs, never part of the op;
+  - the ablation probe `tests/.../probes/test_abl_probe.py`.
+
+### Measured breakdown (conv2d-009, HEAD, 105.9–107.9 µs)
+- **Plan:** window regime, 13×32-px units (bm=13), bn=4, whole-K (nkb=1), tfw + uiw, 320 units on 110 cores (3 per core). Rowstream was off because carve-out (2) fired.
+- **Unit order:** h-block fastest, so each core's fills hit about 17 different shards.
+- **Zones, p50 / max (µs):**
+
+  | Zone | p50 | max |
+  |---|---|---|
+  | compute_unit | 84 | 105 |
+  | compute_untilize_fill (includes the wait on fill reads) | 24.6 | 45.6 |
+  | compute_tilize (opt-in KB zones) | 22.7 | 23.4 |
+  | writer_fill_reads | 34 | 54 |
+  | writer_unit | 70 | 92 |
+  | reader_uiw_token | 29 | 50 |
+  | reader_w_bcast | 4.4 | — |
+
+  The slow cores (x = 13–15, y = 5–10) are the ones waiting longest on the writer's fill reads.
+- **Cumulative peel** (payload stubbed, synchronization kept), µs: full 107.9 → −output write 94.0 → −fill reads 76.2 → −untilize 68.9 → −tilize 54.9 → −matmul 20.9.
+- **The 20.9 µs floor:** `writer_fill_reads` still takes 16.4 µs with no NoC reads issued (the fill loop's own instructions), plus the 4 µs weight broadcast.
+- **Ranked by measured headroom:**
+  1. Fill reads, 17.8 µs plus the loop.
+  2. Tilize, 14 µs.
+  3. Output write, 13.9 µs.
+  4. Untilize, 7.3 µs.
+  5. Matmul, 34 µs, already at the LoFi FPU peak: 3 × 936 tile-matmuls × 16 cycles ≈ 33 µs. No idea targeted it.
+- **Data-movement ceiling, by hand:**
+  - Fill: ~294 KB per core of L1-to-L1 reads, a few µs at NoC rate, so it is bound by overhead and contention, not bandwidth.
+  - Output: 17.8 MB to DRAM, ~35 µs at ~512 GB/s, which hides under compute.
+
+### Portfolio and verdicts (009, HEAD → candidate, µs; chip 2)
+
+| Idea | Verdict | 009 | Domain / notes |
+|---|---|---|---|
+| **big_units**: solver prices the tile-granular TILE-input fill and offers the fewest-fill-tiles shape | **WIN** | 108.8 → 83.1 (3 runs) | Host only. Picks 5×128 (2 units per core); carve-out (2) no longer fires, so rowstream applies. Of the golden cells, only 009's plan changes (all 47 plans diffed). Option menu below. |
+| shard_local: unit placement for local HEIGHT-shard reads | **NULL** (locality) | column-major vs w-fastest within ~3% once fills are decoupled | Found the slow-core cause: the writer issues the next fill only after draining the previous output on the same NoC1. Side win: the reader takes fills ≥ 1 plus the rowstream waiver, 107.9 → 76.5–77.4. Conflicts with out_drain (same stage) and not graduated (see aggregation). |
+| fill_loop: cut the writer fill loop's RISC cost | **NULL / REGRESSION** | segment walk 108.4 → 115 (+5%); +TRID +14%; GB=1 −2.6% | Issuing the background fills faster deepens the NoC-contention tail. GB=1 regressed 041 by +5.4%. Not graduated. |
+| **out_drain**: drain on the reader on NoC1; writer reads fills on NoC0 | **WIN** | 107.3 → 92.5 | 043 −14.8%, 047 −15.7%, 045 +3.2%. Drain on the reader but on NoC0: 152 µs. Forced onto fill-less plans: 003 +45%, 005 +50%, 002 +18%, so those keep the writer drain. |
+| centre_tap: centre-tap A tiles taken straight from input tiles | **NULL / REGRESSION** | K-blocked 107.9 → 115.9; forced rowstream flat (118.6 → 119.1) | compute_tilize 22.7 → 16.1, but the fill-read tail grew. 008 flat (122.9 → 122.3). Bit-identical. Not graduated. |
+
+**big_units option menu (009)**, units per core in brackets; K-blocked whole-K vs rowstream, µs:
+
+| Shape | K-blocked whole-K | rowstream |
+|---|---|---|
+| 13×32 [3] (HEAD) | 108.8 | carved out |
+| **5×128 [2]** | 83.5–84.4 | **83.1** |
+| 10×64 [2] | 85.0 | 94.7 |
+| 20×32 [2] | 90.5 | 91.7 |
+| 10×128 [1] | 194 (whole K does not fit) | 85.6 |
+| 5×256 [1] | — | 101.8 |
+| 5×64 [4] | 113–116 | 107 |
+
+**shard_local option menu (009)**, with the reader doing fills ≥ 1 and the rowstream waiver:
+
+| Variant | µs |
+|---|---|
+| 13×32 | 76.9 / 77.4 |
+| 5×64, forced | 72.6 |
+| 4×64, forced | 73.1 |
+| 7×32 | 78.4 |
+| 6×64 | 79.8 |
+| 5×128 | 81.6 |
+| Reader does every fill | 91.7 |
+| Fills ≥ 2 on the reader | 95–96 |
+
+**Precision:** no option trades precision. The compute config is the user's (fp32 DEST, LoFi, bf8). out_drain, fill_loop and centre_tap are bit-identical. big_units / rowstream gives PCC 0.99976 and rel-RMS 0.0243 vs 0.0242.
+
+### Aggregation (combinations measured in the op, 009, µs)
+- big_units alone: 82.8.
+- **big_units + out_drain: 79.4 / 79.9, then 79.5–80.2 on the final A/B.**
+- out_drain + rowstream waiver at the HEAD shape: 13×32 81.7, 4×64 81.3, 13×32 without rowstream 92.3.
+- shard_local (fills ≥ 1 on the reader + waiver) at 13×32: 76.9 / 77.4, and 72.6–73.1 at forced shapes the solver does not choose.
+- shard_local's reader fill at big_units' 5×128: 81.6 (flat vs 82.8).
+
+**Choice.** shard_local and out_drain rewrite the same stage, which RISC and NoC carry the fills vs the drain, so only one can be the path.
+- shard_local is ~3% faster on 009 alone (the noise edge). Its domain is narrow: TILE uiw plans with ≥ 3 units per core, so 009 alone among the golden cells.
+- out_drain also wins 043 and 047 by 15–16%.
+- So big_units + out_drain graduated. shard_local's measured 72.6–77.4 is the lead for a next round: re-split fills and drain under the big_units solver.
+
+### What graduated (one path each)
+
+**big_units (extent solve)** — `gen_conv2d_program_descriptor.py`
+- **New:** `_tile_fill` and `_fill_tiles_total` (:358), the whole input tiles each fill reads.
+- **`_spatial_shape` → `_spatial_shapes`** (:376) returns the pixel-metric shape plus, for TILE-input window plans, the fewest-fill-tiles shape.
+- **`_solve`** adds the fill term and, for non-multicast TILE-fill plans, the per-unit `UNIT_OVERHEAD_COST` term:
+  - fill term = fills per core × tiles per fill × `FILL_TILE_COST` (8.0, :814; from zones, ~85 ns per fill tile vs 12.6 ns per tile-matmul);
+  - without the per-unit term, the pick flips back to 13×32 between `FILL_TILE_COST` 4 and 8.
+- **Domain:** every window solve. The two shapes are candidates, and the cost model decides. No carve-out.
+- **Plan changes:** on the golden cells only 009's plan changes. 008 keeps 5×32 because the pixel shape stays a candidate; wider shapes there measured 151–197 vs 123.7 µs.
+- **Unit-test plans that changed** (all correct): three tiny TILE layout cells moved off the weight multicast, and one L1-overflow case moved bk 5 → 10.
+- **Deleted:** the single-shape `_spatial_shape`.
+- **Thin margin:** the solve still prices a per-unit weight re-read that later becomes resident. With that term at zero, 5×128 still wins, by about 1%.
+
+**out_drain (output drain placement)**
+- **Kernels:** the writer's per-unit drain body moved verbatim into `kernels/gen_conv2d_drain.hpp` (`out_drain::drain_unit`). Both RISCs call it, selected by CT `drain_on_reader`:
+  - writer: `gen_conv2d_writer.cpp:340`;
+  - reader: `gen_conv2d_reader.cpp:346`, with the `reader_drain` zone.
+- **Rule** (host, `gen_conv2d_program_descriptor.py` "Output drain placement"), for TILE-input window plans (the writer reads fills there):
+  - with uiw: the reader drains each unit after its K-blocks (1);
+  - without uiw but with a whole-unit output CB: the reader drains unit u−1 after unit u's first K-block (2);
+  - in both cases reader and writer swap NoCs (reader NoC1, writer NoC0), and the weight multicast follows the reader's NoC (`_weight_mcast_cfg`).
+- **Everything else** keeps the writer drain. Plans without fill reads have nothing to separate; moving the drain there measured 003 +45%, 005 +50%, 002 +18%.
+- **Inexpressible:** the streamed reader drain without uiw deadlocks (hung on 047), so order (2) is used. With neither uiw nor a whole-unit output CB there is no reader-drain order; no golden cell hits this.
+- **Carve-out, measured regression:** plans whose reader re-reads non-resident weights from DRAM every unit, with no multicast (`reader_reads_weights`, :1704). conv2d-041 (depthwise, 200 bands, nkb=2) went 18.8 → 28.0 µs (+49%) with the reader drain. It is back to HEAD after the carve-out: 20.5 / 20.6 / 20.8 → 19.9 / 20.5 / 20.6.
+- **Not carved out:** conv2d-045, +3.0% (40.0 / 40.0 vs 41.2 / 41.2 / 41.3). This is at the stated 2–3% noise band and is not a material regression. The out_drain agent saw +3.2%; it is recorded here as an honest small cost.
+- **Instrumentation:** the new `reader_drain` zone. `writer_first_wait` stays on the writer-drain path, and the other zones are unchanged.
+
+### Whole op and guard set
+All 47 golden cells, one profiled run each on chip 2, HEAD vs final before the 041 carve-out. The carve-out returns those plans to HEAD's drain. Changes beyond ±2.5%, µs:
+
+| Cell | HEAD | Final | Change | Re-measure |
+|---|---|---|---|---|
+| 009 (focus) | 99.1 | 80.6 | −18.6% | A/B: 106.7 → 80.0 |
+| 047 | 36.7 | 30.7 | −16.5% | A/B: 36.6 → 30.6 |
+| 043 | 80.7 | 69.2 | −14.2% | A/B: 80.6 → 68.9 |
+| 024 | 281 | 267 | −5.1% | untouched plan, noise |
+| 012 | 20.6 | 19.7 | −4.3% | tiles regime, known jitter |
+| 020 | 1643 | 1583 | −3.6% | — |
+| 030 | 130.2 | 126.8 | −2.6% | — |
+| 041 | 18.8 | 28.0 | +48.8% | carved out, now flat (above) |
+| 040 | 29.2 | 30.4 | +4.3% | A/B medians 29.37 vs 29.81, one 34.6 outlier; noise |
+| 029 | 1470 | 1529 | +4.1% | A/B 1482 vs 1474 medians; noise |
+| 045 | 40.0 | 41.3 | +3.3% | A/B +3.0%, at the noise band (above) |
+
+- Every other cell over 32 tiles moved within ±2.5%.
+- 008 stayed at 123.2, flat. It is on rowstream and uiw, so it takes reader drain (1), which is neutral there.
+
+**Golden and unit tests:** golden 63/63 after the graduation and again after the 041 carve-out. The unit directory, including `test_gen_conv2d_l1_plan.py` and `test_gen_conv2d_native_parity.py`, gave 510 passed, 58 skipped both times.
+
+### Remaining headroom on 009 (80 µs vs the 41.6 µs bar)
+- **Zones** (final, 5×128, 2 units per core):
+  - compute_unit p50 68 / max 79;
+  - compute_rs_matmul 37 µs on every core, so the matmul is at peak;
+  - compute_rs_tilize p50 15 / max 28; TRISC0 is a flat 10.4, so the slow cores' math/pack wait;
+  - reader_drain p50 53 / max 66.
+- **Leads:**
+  - the shard_local fill/drain split under the big_units solve (72.6–77.4 measured on the old shape);
+  - an extent model that prices the fill/drain topology;
+  - the output drain to DRAM: ~35 µs of the aggregate DRAM floor, now on the reader.
+
+### Helper bypasses — none
+Both graduations are host planning plus dataflow-RISC re-placement of existing code. No helper was bypassed and no raw LLK was added. The NoC choice is an explicit `DataMovementConfigDescriptor`; its measured reason is that the drain on NoC0 took 152 vs 92.5 µs.
+
+### Summary
+All 5 ideas were measured.
+- **Graduated (2):** big_units (the extent solve prices the TILE-input fill) and out_drain (the reader drains on NoC1, fills on NoC0), with one measured carve-out (041).
+- **Null (3):** fill_loop and centre_tap, plus shard_local's locality hypothesis. shard_local's reader-fill finding was a win superseded by out_drain on the same stage.
+- **Results:** conv2d-009 106.7 → 80.0 µs (−25%), 043 −14.5%, 047 −16.4%. No guard-set regression beyond 045's +3.0% at the noise band.

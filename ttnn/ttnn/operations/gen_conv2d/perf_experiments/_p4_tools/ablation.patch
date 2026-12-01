@@ -1,0 +1,103 @@
+diff --git a/ttnn/ttnn/operations/gen_conv2d/gen_conv2d_program_descriptor.py b/ttnn/ttnn/operations/gen_conv2d/gen_conv2d_program_descriptor.py
+index 3d3268122de..19678548bf7 100644
+--- a/ttnn/ttnn/operations/gen_conv2d/gen_conv2d_program_descriptor.py
++++ b/ttnn/ttnn/operations/gen_conv2d/gen_conv2d_program_descriptor.py
+@@ -1836,6 +1836,7 @@ def _program_descriptor(
+ 
+     # Opt-in per-K-block stage zones (kernels/gen_conv2d_common.hpp ConvKBlockZone).
+     zone_defines = [("GEN_CONV2D_KB_ZONES", "1")] if os.environ.get(KB_ZONES_ENV) else []
++    zone_defines += [(f"ABL_{x}", "1") for x in os.environ.get("TT_GEN_CONV2D_ABL", "").split(",") if x]
+     reader = ttnn.KernelDescriptor(
+         kernel_source=str(KERNEL_DIR / "gen_conv2d_reader.cpp"),
+         core_ranges=all_cores,
+diff --git a/ttnn/ttnn/operations/gen_conv2d/kernels/gen_conv2d_common.hpp b/ttnn/ttnn/operations/gen_conv2d/kernels/gen_conv2d_common.hpp
+index 869a298cbfe..6ed5504657e 100644
+--- a/ttnn/ttnn/operations/gen_conv2d/kernels/gen_conv2d_common.hpp
++++ b/ttnn/ttnn/operations/gen_conv2d/kernels/gen_conv2d_common.hpp
+@@ -304,3 +304,30 @@ constexpr bool c_fill_split = get_named_compile_time_arg_val("fill_split") != 0;
+ inline uint32_t split_half(uint32_t count, uint32_t batch) { return (count / 2 / batch) * batch; }
+ 
+ }  // namespace gen_conv2d
++
++// TEMP ablation stubs (perf tournament 4; reverted before commit)
++#ifdef ABL_FILL
++#define ABL_FILL_OP(x)
++#else
++#define ABL_FILL_OP(x) x
++#endif
++#ifdef ABL_WRITE
++#define ABL_WRITE_OP(x)
++#else
++#define ABL_WRITE_OP(x) x
++#endif
++#ifdef ABL_TIL
++#define ABL_TIL_OP(x)
++#else
++#define ABL_TIL_OP(x) x
++#endif
++#ifdef ABL_UNT
++#define ABL_UNT_SHORT { cb_wait_front(cb_input_tiles, in_ct_block); cb_pop_front(cb_input_tiles, in_ct_block); continue; }
++#else
++#define ABL_UNT_SHORT
++#endif
++#ifdef ABL_MM
++#define ABL_MM_RET return 0;
++#else
++#define ABL_MM_RET
++#endif
+diff --git a/ttnn/ttnn/operations/gen_conv2d/kernels/gen_conv2d_compute.cpp b/ttnn/ttnn/operations/gen_conv2d/kernels/gen_conv2d_compute.cpp
+index f193cf9a42e..84c4f4bc78a 100644
+--- a/ttnn/ttnn/operations/gen_conv2d/kernels/gen_conv2d_compute.cpp
++++ b/ttnn/ttnn/operations/gen_conv2d/kernels/gen_conv2d_compute.cpp
+@@ -149,9 +149,9 @@ ALWI void tilize_from_window_block(uint32_t block, const TfwUnit& wu) {
+             UNPACK((get_local_cb_interface(cb_window_cache).fifo_rd_ptr = src16));
+             const uint32_t out_idx = (mt * k_block_taps + lt) * k_block_chunk_tiles;
+             if constexpr (use_fast) {
+-                fast_tilize_block(cb_window_cache, k_block_chunk_tiles, cb_im2col_tiles, 0, out_idx);
++                ABL_TIL_OP(fast_tilize_block(cb_window_cache, k_block_chunk_tiles, cb_im2col_tiles, 0, out_idx));
+             } else {
+-                tilize_block(cb_window_cache, k_block_chunk_tiles, cb_im2col_tiles, 0, out_idx);
++                ABL_TIL_OP(tilize_block(cb_window_cache, k_block_chunk_tiles, cb_im2col_tiles, 0, out_idx));
+             }
+         }
+     }
+@@ -207,7 +207,7 @@ ALWI void untilize_into_window(uint32_t unit, uint32_t page) {
+                 !(ih >= 0 && ih < static_cast<int32_t>(gen_conv2d::c_img_h) && fx.c_a < fx.c_b)) {
+                 continue;
+             }
+-            for (uint32_t wt = ft.wt_lo; wt <= ft.wt_hi; ++wt) {
++            for (uint32_t wt = ft.wt_lo; wt <= ft.wt_hi; ++wt) { ABL_UNT_SHORT
+                 [[maybe_unused]] const uint32_t slot = static_cast<uint32_t>(
+                     static_cast<int32_t>(r * tfw_win_pitch + tfw_win_origin + wt * 32) - fx.iw_base);
+                 PACK((get_local_cb_interface(cb_input_rows).fifo_wr_ptr = page16 + slot * tfw_slot16));
+@@ -334,7 +334,7 @@ static_assert(!(packer_l1_acc && !out_tiled && sfpu_act != gen_conv2d::ACT_NONE)
+ // Real FMA steps of K-block `block`: ragged last tap group / last chunk; 1 for the bias block.
+ struct ConvKBlockInnerDim {
+     ALWI uint32_t operator()(uint32_t block, uint32_t /*block_k*/) const {
+-        if (block >= num_main_k_blocks) {
++        ABL_MM_RET if (block >= num_main_k_blocks) {
+             return 1;  // bias K-block: ones column x bias tile-row
+         }
+         const uint32_t tap_group = block / chunks_per_tap;
+diff --git a/ttnn/ttnn/operations/gen_conv2d/kernels/gen_conv2d_writer.cpp b/ttnn/ttnn/operations/gen_conv2d/kernels/gen_conv2d_writer.cpp
+index ce7f326fa0f..829560bab9c 100644
+--- a/ttnn/ttnn/operations/gen_conv2d/kernels/gen_conv2d_writer.cpp
++++ b/ttnn/ttnn/operations/gen_conv2d/kernels/gen_conv2d_writer.cpp
+@@ -188,7 +188,7 @@ void kernel_main() {
+     [[maybe_unused]] uint32_t run_dst = 0, run_bytes = 0, run_shard = 0, run_next = 0;
+     auto flush_run = [&]() {
+         if (run_bytes != 0) {
+-            noc_async_read(run_src, run_dst, run_bytes);
++            ABL_FILL_OP(noc_async_read(run_src, run_dst, run_bytes));
+             run_bytes = 0;
+         }
+     };
+@@ -386,7 +386,7 @@ void kernel_main() {
+                         }
+                         const uint32_t src = l1 + nl * out_page_bytes;
+                         if (lo == 0 && hi == 32) {
+-                            noc_async_write(src, out_acc.get_noc_addr(tr * out_ct + ct), out_page_bytes);
++                            ABL_WRITE_OP(noc_async_write(src, out_acc.get_noc_addr(tr * out_ct + ct), out_page_bytes));
+                             continue;
+                         }
+                         // store_tile_rows: per row half, its two faces' row runs (bf8: + their exponents).

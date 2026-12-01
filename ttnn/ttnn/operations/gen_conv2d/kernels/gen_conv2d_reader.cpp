@@ -46,6 +46,7 @@
 #include "hostdevcommon/common_values.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 #include "ttnn/ttnn/operations/gen_conv2d/kernels/gen_conv2d_common.hpp"
+#include "ttnn/ttnn/operations/gen_conv2d/kernels/gen_conv2d_drain.hpp"
 
 namespace {
 
@@ -334,6 +335,17 @@ void kernel_main() {
     const auto in_acc = TensorAccessor(in_args, in_addr);
     const auto w_acc = TensorAccessor(w_args, w_addr, w_tile_bytes);
     [[maybe_unused]] const auto b_acc = TensorAccessor(b_args, b_addr, w_tile_bytes);
+    // CT drain_on_reader (host: Output drain placement): 1 = drain unit u after its K-blocks (streamed);
+    // 2 = drain unit u - 1 after unit u's first K-block is pushed (whole-unit output CB), the last unit after the loop.
+    constexpr uint32_t drain_on_reader = get_named_compile_time_arg_val("drain_on_reader");
+    constexpr auto o_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
+    [[maybe_unused]] const auto o_acc = TensorAccessor(o_args, drain_on_reader != 0 ? get_arg_val<uint32_t>(7) : 0);
+    auto drain = [&](uint32_t local) {
+        if constexpr (drain_on_reader != 0) {
+            MaybeDeviceZoneScope("reader_drain");
+            out_drain::drain_unit(o_acc, first_unit + local);
+        }
+    };
 
     // Weight multicast channel (absent unless weight_mcast): attached after the reader's own args.
     constexpr auto w_mcast = dataflow_kernel_lib::McastArgs<
@@ -1119,6 +1131,19 @@ void kernel_main() {
             if constexpr (!tfw) {
                 cb_push_back(cb_a_block, k_block_pages);
             }
+            if constexpr (drain_on_reader == 2) {
+                if (kb == 0 && u > 0) {
+                    drain(u - 1);
+                }
+            }
+        }
+        if constexpr (drain_on_reader == 1) {
+            drain(u);
+        }
+    }
+    if constexpr (drain_on_reader == 2) {
+        if (num_units > 0) {
+            drain(num_units - 1);
         }
     }
 
@@ -1147,5 +1172,8 @@ void kernel_main() {
                 finish_weight_step(w_step, w_base);
             }
         }
+    }
+    if constexpr (drain_on_reader != 0) {
+        noc_async_write_barrier();
     }
 }

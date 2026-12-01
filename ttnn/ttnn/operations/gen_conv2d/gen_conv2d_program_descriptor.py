@@ -350,20 +350,44 @@ def compact_applies(g):
     return g.d_h > 1 or g.d_w > 1
 
 
-def _spatial_shape(g, regime, block_m):
-    """Step 3 of the extent selection: (block_h_out, block_w_out) for a target block_m."""
+def _tile_fill(g):
+    """The window fill reads whole input tiles (4-D TILE input, plain window): its cost is tile-granular."""
+    return bool(g.tiled and not g.in_flat and not g.compact)
+
+
+def _fill_tiles_total(g, bh, bw):
+    """TILE-input window fill: input tiles every (m_block, band) fill reads, summed over the whole output.
+    A fill reads each in-image window row's whole input tiles: the 32-column tile-columns its columns
+    span (x the band's channel tiles); padding rows / columns are not read."""
+    rows = 0
+    for h0 in range(0, g.H_out, bh):
+        vh = min(bh, g.H_out - h0)
+        ih = h0 * g.s_h - g.pt
+        rows += max(0, min(g.H, ih + (vh - 1) * g.s_h + (g.kH - 1) * g.d_h + 1) - max(0, ih))
+    tcols = 0
+    for w0 in range(0, g.W_out, bw):
+        vw = min(bw, g.W_out - w0)
+        iw = w0 * g.s_w - g.pl
+        lo, hi = max(0, iw), min(g.W, iw + (vw - 1) * g.s_w + (g.kW - 1) * g.d_w + 1)
+        tcols += (hi - 1) // 32 - lo // 32 + 1 if hi > lo else 0
+    return g.N * rows * tcols * g.num_bands * _in_ct_block(g)
+
+
+def _spatial_shapes(g, regime, block_m):
+    """Step 3 of the extent selection: candidate (block_h_out, block_w_out) for a target block_m: the
+    fewest window pixels per output pixel, plus (TILE-input fill) the fewest input tiles the fills read."""
     px = 32 * block_m
     if g.out_flat:  # whole output rows, a block start every _flat_rows rows (or the whole image)
         rr = _flat_rows(g)
         bh = max(rr, px // g.W_out // rr * rr)
-        return min(bh, g.H_out), g.W_out
+        return [(min(bh, g.H_out), g.W_out)]
     if regime == "tiles":  # whole input tile-rows: bw is a multiple of 32 (W_out % 32 == 0)
         bw = min(g.W_out, px)
-        return max(1, min(g.H_out, px // bw)), bw
+        return [(max(1, min(g.H_out, px // bw)), bw)]
     if regime == "direct":
         bw = min(g.W_out, px)
         bh = max(1, min(g.H_out, px // bw))
-        return bh, bw
+        return [(bh, bw)]
     cands = []
     if g.W_out <= px:
         cands.append(g.W_out)
@@ -373,7 +397,7 @@ def _spatial_shape(g, regime, block_m):
         c += 1
     if not cands:
         cands.append(min(g.W_out, 32))
-    best = None
+    best, best_tile = None, None
     for bw in cands:
         bh = max(1, min(g.H_out, px // bw))
         rows, cols = _cache_extent(g, bh, bw)
@@ -381,7 +405,14 @@ def _spatial_shape(g, regime, block_m):
         key = (rows * cols / npx, -npx)
         if best is None or key < best[0]:
             best = (key, bh, bw)
-    return best[1], best[2]
+        if _tile_fill(g):  # whole input tiles per fill: the tile-columns a block's window spans, not its pixels
+            tkey = (_fill_tiles_total(g, bh, bw), -npx)
+            if best_tile is None or tkey < best_tile[0]:
+                best_tile = (tkey, bh, bw)
+    shapes = [(best[1], best[2])]
+    if best_tile is not None and (best_tile[1], best_tile[2]) != shapes[0]:
+        shapes.append((best_tile[1], best_tile[2]))
+    return shapes
 
 
 def _narrow_widths(g, out_tiled):
@@ -399,6 +430,14 @@ def _narrow_widths(g, out_tiled):
     if g.compact:  # a tap's span of block columns stays within one dilation step (taps share no pixels)
         ws = {w for w in ws if _tap_span(w, g.s_w) <= g.d_w}
     return sorted((w for w in ws if w <= g.W_out), reverse=True)
+
+
+def _weight_mcast_cfg(swap):
+    """Weight multicast config on the reader's NoC (the adapter requires it to match the kernel's NoC)."""
+    c = ttnn.McastConfig(handshake=True)
+    if swap:
+        c.noc = ttnn.NOC.NOC_1
+    return c
 
 
 def _fill_batch(fm):
@@ -772,6 +811,9 @@ SPILL_COST = 1.0  # per partial tile packed+reloaded (x FP32_SPILL_FACTOR for fp
 FP32_SPILL_FACTOR = 2.0  # fp32 partials: 2x bytes (4.0 was measured: no plan change, no device-ns change)
 UNTILIZE_COST = 1.0  # per output tile
 DRAM_BYTES_PER_UNIT = 4096.0  # chip-wide DRAM bytes moved per cost unit
+FILL_TILE_COST = (
+    8.0  # per TILE-input fill tile: NoC read + untilize (zones: ~85 ns / fill tile vs 12.6 ns / tile-matmul)
+)
 # Mcast-aware solve only (R4): with the weight re-read gone, block_m no longer pays for itself through
 # the weight term, so this model also prices what a small block costs — the activation DRAM traffic
 # (window halo per fill / direct re-gather per unit) and a fixed per-unit pipeline fill + drain, and
@@ -916,13 +958,22 @@ def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_bank
     k_real = g.K_band_tiles + has_bias
     bn_cands = sorted({_cdiv(g.N_band_tiles, d) for d in range(1, g.N_band_tiles + 1)})
     if g.narrow:
-        shapes = {bw: (1, bw) for bw in _narrow_widths(g, fm.out_tiled)}
+        shapes = [(1, bw) for bw in _narrow_widths(g, fm.out_tiled)]
     else:
-        shapes = {bm: _spatial_shape(g, regime, bm) for bm in _candidates_m(m_cap)}
+        shapes = list(dict.fromkeys(sh for bm in _candidates_m(m_cap) for sh in _spatial_shapes(g, regime, bm)))
     best = None
-    for bm_target, (bh, bw) in shapes.items():
+    for bh, bw in shapes:
         bm = _block_m(g, bh, bw, fm.out_tiled)
         m_blocks = g.N * _cdiv(g.H_out, bh) * _cdiv(g.W_out, bw)
+        per_fill = (
+            _fill_tiles_total(g, bh, bw) / (m_blocks * g.num_bands) if regime == "window" and _tile_fill(g) else 0
+        )
+
+        def fill_cost(upc, nnb):
+            # TILE-input fill: each (m_block, band) fill's whole input tiles are read (NoC) and untilized
+            # (compute), shared by its n-block units (a core's units are n-block fastest).
+            return (_cdiv(upc, nnb) + (nnb > 1)) * per_fill * FILL_TILE_COST
+
         for bn in bn_cands:
             nnb = _cdiv(g.N_band_tiles, bn)
             units = m_blocks * g.num_bands * nnb
@@ -961,13 +1012,18 @@ def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_bank
                             compute += upc * UNIT_OVERHEAD_COST
                         dram = w_blocks * bk_eff * bn * fm.t_w / DRAM_BYTES_PER_UNIT
                         tail = 0.0
+                    compute += fill_cost(upc, nnb)
+                    if per_fill and not mcast:
+                        # The per-unit pipeline fill + drain the mcast model already prices (UNIT_OVERHEAD_COST):
+                        # a TILE-input fill is a fill + untilize per unit, not overlapped with its own compute.
+                        compute += upc * UNIT_OVERHEAD_COST
                     cost = max(compute, dram) + 0.25 * min(compute, dram) + tail
                     key = (cost, -bm * bn * bk_eff, depth)
                     if best is None or key < best[0]:
                         best = (key, bh, bw, bn, bk_eff, depth)
     if best is None:
         if os.environ.get(LOG_PLAN_ENV) and shapes:
-            bh, bw = shapes[min(shapes)]
+            bh, bw = min(shapes, key=lambda sh: sh[0] * sh[1])
             lay = _cb_layout(g, regime, bh, bw, 1, min(_candidates_k(g)), has_bias, fm, num_banks)
             print(f"gen_conv2d solve: no {regime} plan <= {budget} B; smallest {bh}x{bw} block: {lay}")
         return None
@@ -1638,6 +1694,28 @@ def _program_descriptor(
     out_page, out_pages = layout[CB_OUTPUT_ROWS]
     if bm * bn > out_pages and sum(p * n for p, n in layout.values()) + (bm * bn - out_pages) * out_page <= budget:
         layout[CB_OUTPUT_ROWS] = (out_page, bm * bn)
+    # Output drain placement (Perf tournament 4, out_drain). When the writer reads TILE-input window fills,
+    # the reader drains cb_output_rows and the two data-movement RISCs swap NoCs: fill reads on NoC0 (writer),
+    # output writes stay on NoC1 (reader). Measured conv2d-009 107 -> 92.5 us, 043 -15%, 047 -16%; the drain on
+    # NoC0 measured 152 us. drain_on_reader: 0 = writer drain; 1 = reader drains each unit after its K-blocks
+    # (untilize_into_window plans); 2 = reader drains unit u-1 after unit u's first K-block (whole-unit output
+    # CB): without untilize_into_window the streamed order deadlocks (conv2d-047: the reader, blocked on unit u's
+    # output, no longer places the next fill's rows compute untilizes first). Plans without fill reads keep the
+    # writer drain (moving it there measured 003 +45%, 005 +50%, 002 +18%). Carve-out (measured regression):
+    # plans whose reader re-reads non-resident weights from DRAM every unit (no multicast) keep the writer
+    # drain: the drain then sits on the reader's weight stream (conv2d-041, depthwise: 18.8 -> 28.0 us).
+    weight_resident = _weight_resident(g, num_n_blocks, num_k_blocks, plan.weight_depth, weight_mcast)
+    reader_reads_weights = not weight_resident and not weight_mcast
+    od_fill = bool(g.tiled and plan.regime == "window") and not reader_reads_weights
+    if od_fill and uiw:
+        od_variant = 1
+    elif od_fill and layout[CB_OUTPUT_ROWS][1] >= bm * bn:
+        od_variant = 2
+    else:
+        od_variant = 0
+    od_swap = od_variant != 0
+    if os.environ.get(LOG_PLAN_ENV):
+        print(f"gen_conv2d drain_on_reader={od_variant} noc_swap={int(od_swap)}")
     cbs = [
         ttnn.CBDescriptor(
             total_size=page_size * num_pages,
@@ -1649,7 +1727,6 @@ def _program_descriptor(
         for index, (page_size, num_pages) in sorted(layout.items())
     ]
 
-    weight_resident = _weight_resident(g, num_n_blocks, num_k_blocks, plan.weight_depth, weight_mcast)
     single_tile_weight = num_k_blocks * bk * bn == 1
     weight_bcast = bool(WEIGHT_BCAST_RESIDENT and weight_resident and len(assignment) >= 2 and not single_tile_weight)
     bank_run = _bank_run_applies(g, plan, fm, input_tensor, output_tensor, num_n_blocks)
@@ -1668,6 +1745,7 @@ def _program_descriptor(
     weight_wl = bool(weight_mcast and wp_wl and not has_bias and mcast_units * num_k_blocks <= plan.weight_depth)
     common = dict(
         weight_wl=1 if weight_wl else 0,
+        drain_on_reader=od_variant,
         cb_wl_token=CB_WL_TOKEN,
         cb_window_cache=CB_WINDOW_CACHE,
         cb_fill_constants=CB_FILL_CONSTANTS,
@@ -1797,6 +1875,7 @@ def _program_descriptor(
         if bias_tensor is not None
         else ttnn.TensorAccessorArgs().get_compile_time_args()
     )
+    reader_ct += ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args()  # reader-side output drain
     writer_ct = list(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
     # TILE-input window fill: the writer reads the fill tiles (input accessor after the output's).
     writer_ct += ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args()
@@ -1812,7 +1891,7 @@ def _program_descriptor(
     wl_cores = [(c.x, c.y) for c in ttnn.corerange_to_cores(all_cores, None, True)]
     for core, first, count in assignment:
         own_row, own_slice = shard.own.get((core.x, core.y), (NO_SHARD, NO_SHARD))
-        reader_rt[core.x][core.y] = [in_addr, w_addr, b_addr, first, count, own_row, own_slice]
+        reader_rt[core.x][core.y] = [in_addr, w_addr, b_addr, first, count, own_row, own_slice, out_addr]
         # writer RT 6/7: weight address; 1 on the multicast injector (the first core) when it reads the weights.
         wl_injector = 1 if (weight_wl and (core.x, core.y) == wl_cores[0]) else 0
         writer_rt[core.x][core.y] = [out_addr, first, count, in_addr, own_row, own_slice, w_addr, wl_injector]
@@ -1842,7 +1921,11 @@ def _program_descriptor(
         compile_time_args=reader_ct,
         named_compile_time_args=named,
         runtime_args=reader_rt,
-        config=ttnn.ReaderConfigDescriptor(),
+        config=(
+            ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1)
+            if od_swap
+            else ttnn.ReaderConfigDescriptor()
+        ),
         defines=zone_defines,
     )
     writer = ttnn.KernelDescriptor(
@@ -1851,7 +1934,11 @@ def _program_descriptor(
         compile_time_args=writer_ct,
         named_compile_time_args=named,
         runtime_args=writer_rt,
-        config=ttnn.WriterConfigDescriptor(),
+        config=(
+            ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0)
+            if od_swap
+            else ttnn.WriterConfigDescriptor()
+        ),
         defines=zone_defines,
     )
     compute = ttnn.KernelDescriptor(
@@ -1899,13 +1986,13 @@ def _program_descriptor(
             sender_cfg = ttnn.McastRotatingSenderConfig()
         else:
             sender_cfg = ttnn.McastExplicitFixedSenderConfig([cores[k * group_size] for k in range(groups)])
-        w_mcast = ttnn.Mcast(device, ttnn.McastConfig(handshake=True), all_cores, group_size, sender_cfg)
+        w_mcast = ttnn.Mcast(device, _weight_mcast_cfg(od_swap), all_cores, group_size, sender_cfg)
         w_mcast.attach(descriptor, "weight_mcast", [reader], 0)
     elif weight_bcast:
         # Resident-weight broadcast: one fixed injector (the first core) for the whole receiver set.
         cores = ttnn.corerange_to_cores(all_cores, None, True)
         sender_cfg = ttnn.McastExplicitFixedSenderConfig([cores[0]])
-        w_mcast = ttnn.Mcast(device, ttnn.McastConfig(handshake=True), all_cores, len(cores), sender_cfg)
+        w_mcast = ttnn.Mcast(device, _weight_mcast_cfg(od_swap), all_cores, len(cores), sender_cfg)
         w_mcast.attach(descriptor, "weight_mcast", [reader], 0)
     else:
         ttnn.attach_absent_mcast(reader, "weight_mcast")
