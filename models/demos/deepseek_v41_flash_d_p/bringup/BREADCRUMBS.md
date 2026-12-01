@@ -1388,3 +1388,33 @@
   no program-cache key gained a per-chunk value (probe: 0 program builds during every side's rounds).
 - Re-run: report results/GH.1_report.md ("Re-run"); gate `PYTHONPATH=$PWD python -m models.demos.common.bringup gate
   GH.1 --spec $BRINGUP_SPEC --check`.
+
+## C12.1 (perf, CPU only, 2026-12-01): the idle 12th column, sized from the kept profiles
+
+- Expected (written before the analysis): matmul-only programs (column 11 idle, 110 cores on matmul) ~12-16 ms of a
+  ~80-105 ms single 8192 chunk, position-independent (projections only); column-11-idle time including the capped
+  fused ops (sparse_sdpa, rope, rms_norm, mhc_post with stats, top-k) ~35-40 ms. Movable CCL / data movement with no
+  dependency on the matmul beside it: mainly the single request's serial history all-gather (the engram_rows section)
+  plus the compressor's gathers and engram_kv's all_to_all: upper bound ~2 ms (139k) to ~6 ms (1M) device a chunk;
+  packed: what GH.1 left exposed (~4.3 ms at 1M, ~0.5 at 131k). Host: 0 (no model change in this step).
+- No device, no model load: everything comes from kept files (needs no full load: the question is answered by the
+  per-op rows already recorded).
+- Done: tests/perf/c12_idle_column.py classifies the newest kept per-op rows (X.8 single 8192 / X.7 single 5120,
+  2026-11-19; none newer exist) by P1.6d's core map. Its MM rows take today's per-call times (QB.1 wq_b, WA.4 / 5
+  wo_a, WB.1 wo_b). The other classes are scaled to P1.Z / P1.Zb's sections at 139264 / 1024000. Its candidates
+  follow reference/ds41_ref.block_steps' dependencies, with the packed regions from results/GH.1_report.md.
+  results/C12.1_report.md: MM 12.7 ms (8192), 10.0 (5120), 12.8 (4x2k); idle column 37.5-38.8 / 26.5 / 43.8-70.9;
+  saving a chunk upper bound 4.3-8.8 ms, realistic 1.8-7.1 ms (table in the report).
+- Versus the expectation: MM as expected (12.7). The single-request history gather at 1M (4.9 ms, DS41-434) is the
+  largest movable item. Data movement on 10 cores (assumed 12x) pays little.
+- Gotchas: the per-op rows predate P1.x, so their non-matmul shares are only scaled. The engram_rows split over the
+  sources is assumed even. Per-candidate covers are allocated per layer first, then to history sources (no double
+  counting). Run the unit test as plain Python functions or through the safe runner; it needs no device.
+- Rule 20: no model change, no per-chunk value touched.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.deepseek_v41_flash_d_p.tests.perf.c12_idle_column --md /tmp/t.md`;
+  gate `PYTHONPATH=$PWD python -m models.demos.common.bringup gate C12.1 --spec $BRINGUP_SPEC --check`.
+- Gate (DS41-435): `gate C12.1 --check` FAILs as defined. The gate unlinks results/C12.1_*.md before
+  `test -s results/C12.1_report.md` and restores it afterwards (F292 / F300). So the report text now lives in
+  tests/perf/c12_report.md, and test_c12_idle_column.py::test_kept_profiles writes the report (as WA.5 does).
+  Gate command that works: `scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_c12_idle_column.py && test -s <report>` (CPU only).

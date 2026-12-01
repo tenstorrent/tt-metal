@@ -1,0 +1,90 @@
+{
+ "used": [
+  {
+   "id": "DS41-337",
+   "how": "realistic estimate: a high_bw_all_gather moved to column 11 counted 2.4x slower (K_HBAG in c12_idle_column.py)",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-331",
+   "how": "cost / risk: in-order dispatch across sub-devices and the rt profiler's blindness to overlap; report says judge by stamps",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-382",
+   "how": "excluded fabric ops (MoE dispatch / combine, engram_kv all_to_all) from region compute; listed the grid constraint as a cost",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-418",
+   "how": "same constraint for stock ops without a grid option, in the cost / risk section",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-286",
+   "how": "bit-identity condition (compute keeps its core count) in the cost / risk section",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-427",
+   "how": "classified topk_large_indices as capped at 110 (column idle) in classify()",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-433",
+   "how": "took GH.1's per-region b tables (results/GH.1_report.md) as the packed chunk's exposed sends and gather-carrying regions",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-432",
+   "how": "used stamp-based exposure (GH.1 tables), not the rt history_gather section, for the packed candidates",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "that the single request's engram_rows section is the history all-gather of the KV sources (grows with position); found from X.6 rows (now DS41-434)",
+  "that no per-op profile has been kept since X.8 (2026-11-19): every per-op question after P1.x needs a new BRINGUP_PROFILE_OPS run",
+  "that a gate whose only command is `test -s results/<task>_report.md` always fails: the gate unlinks results/<task>_*.md before its command and restores it after (core/gate.py F292 / F300); now DS41-435"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "CPU-only analysis step: no kernel, no padding, no model change"
+  }
+ ],
+ "cited_only": [
+  "DS41-405",
+  "DS41-434",
+  "DS41-435"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "C12.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-01T16:56:44",
+  "head": "cb4c0fdce73",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/C12.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/C12.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/c12_idle_column.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/c12_report.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_c12_idle_column.py"
+  ]
+ }
+}

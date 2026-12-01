@@ -880,7 +880,8 @@ tasks:
       / risk (sub-device regions, in-order dispatch). Report results/C12.1_report.md; no model change. Write a small parser
       under tests/perf if needed; the gate runs its unit test.'
   gate:
-    cmd: test -s models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/C12.1_report.md
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_c12_idle_column.py
+      && test -s models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/C12.1_report.md
     metrics: {}
 - id: GE.1
   title: 'OWNER 2026-12-01: device-side gather engine for packed chunks: one persistent gather kernel a chunk walks a static
