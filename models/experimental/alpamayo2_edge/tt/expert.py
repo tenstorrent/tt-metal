@@ -123,12 +123,6 @@ class TtExpertAttention(Module):
         self._device = device
         self._compute_kernel_config = accurate_compute_config(device)
 
-    def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
-        super()._prepare_torch_state(state)
-        if all(f"{p}_proj.weight" in state for p in "qkv"):
-            # nlp_create_qkv_heads splits the fused width as [Q heads | K heads | V heads].
-            state["qkv.weight"] = torch.cat([state.pop(f"{p}_proj.weight") for p in "qkv"], dim=0)
-
     def forward(self, x: ttnn.Tensor, *, layer_kv: tuple[ttnn.Tensor, ttnn.Tensor], frame: ExpertFrame) -> ttnn.Tensor:
         """`x` `[B, N, hidden]` -> `[B, N, hidden]`; overwrites rows `[frame.p_pad, frame.p_pad + N)` of `layer_kv`."""
         batch, seq, _ = x.shape
@@ -196,7 +190,13 @@ class TtExpert(Module):
     @staticmethod
     def convert_state(expert: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Checkpoint `expert.expert.*` tensors, prefix stripped -> our keys."""
-        return STATE_CONVERSION.convert(expert)
+        state = STATE_CONVERSION.convert(expert)
+        layers = {key.split(".")[1] for key in state if key.startswith("layers.")}
+        for index in layers:
+            prefix = f"layers.{index}.attn."
+            # nlp_create_qkv_heads splits the fused width as [Q heads | K heads | V heads].
+            state[f"{prefix}qkv.weight"] = torch.cat([state.pop(f"{prefix}{p}_proj.weight") for p in "qkv"], dim=0)
+        return state
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         super()._prepare_torch_state(state)
