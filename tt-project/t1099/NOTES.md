@@ -1,6 +1,6 @@
 # t1099: prompt check of the finished shimmer tables (message id 2142)
 
-Done 06:45 PST 2026-12-01. Records, frame sheets and notes only: no render, no device job, no code change.
+Done 06:37 PST 2026-12-01. Records, frame sheets and notes only: no render, no device job, no code change.
 
 Verdict: all six tables stand (dense-table-1086, anchor-1066, stack-1082, lowres-frames-1072, inputs-1079,
 turbo-file-1092). Every clip was sent only its case's plain video prompt (hedgehog 1276 characters / 270 tokens,
