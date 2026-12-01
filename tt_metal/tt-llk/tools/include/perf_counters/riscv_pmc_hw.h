@@ -66,4 +66,11 @@ inline void zero_counters_upper()
     write_csr<CSR_MHPMCOUNTER6>(0);
 }
 
+// Retires the loads and stores still in flight before the next CSR access, so a window edge does not depend on them: without
+// it the retired-instruction counter and the minstret delta disagree by a count that follows the surrounding code.
+__attribute__((always_inline)) inline void drain()
+{
+    asm volatile("fence" ::: "memory");
+}
+
 } // namespace llk::perf::riscv
