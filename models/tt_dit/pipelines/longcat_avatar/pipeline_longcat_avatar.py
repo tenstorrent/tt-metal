@@ -5,7 +5,7 @@
 """LongCat-Video-Avatar 1.6 audio-driven video generation (8-step distilled sampling).
 
 The DiT runs on device as two resident copies, one per distillation LoRA phase (``ref.distill_loras``). The Whisper
-encoder and the Wan VAE decoder run on device; umT5 and the Wan VAE encoder run on host.
+encoder, umT5 and the Wan VAE run on device.
 """
 
 from __future__ import annotations
@@ -22,16 +22,19 @@ import torch.nn.functional as F
 from diffusers import AutoencoderKLWan, FlowMatchEulerDiscreteScheduler
 from diffusers.video_processor import VideoProcessor
 from loguru import logger
-from transformers import AutoFeatureExtractor, AutoTokenizer, UMT5EncoderModel, WhisperModel
+from transformers import AutoFeatureExtractor, AutoTokenizer, WhisperModel
 
 import ttnn
 
 from ...models.transformers.longcat_avatar.transformer_longcat_avatar import LongCatAvatarTransformer
-from ...models.vae.vae_wan2_1 import WanVAEDecoderAdapter
-from ...parallel.config import DiTParallelConfig, VaeHWParallelConfig
+from ...models.vae.vae_wan2_1 import WanEncoder, WanVAEDecoderAdapter
+from ...parallel.config import DiTParallelConfig, EncoderParallelConfig, VaeHWParallelConfig
 from ...parallel.manager import CCLManager
 from ...reference.longcat_avatar import modeling_longcat_avatar as ref
+from ...utils.conv3d import aligned_channels, conv_pad_height, conv_pad_width
+from ...utils.tensor import bf16_tensor_2dshard, fast_device_to_host
 from ...utils.tracing import StateTensor, Tracer
+from ..wan.text_encoder import TextEncoder
 from .whisper_encoder import WhisperGroupedEncoder
 
 NUM_TRAIN_TIMESTEPS = 1000
@@ -121,9 +124,6 @@ class LongCatAvatarPipeline:
             logger.info(f"DiT ({phase}) loaded in {time.time() - t0:.1f} s")
 
         self.tokenizer = AutoTokenizer.from_pretrained(os.path.join(base_checkpoint_dir, "tokenizer"))
-        self.text_encoder = UMT5EncoderModel.from_pretrained(
-            os.path.join(base_checkpoint_dir, "text_encoder"), torch_dtype=torch.bfloat16
-        ).eval()
         whisper_dir = os.path.join(checkpoint_dir, "whisper-large-v3")
         self.audio_feature_extractor = AutoFeatureExtractor.from_pretrained(whisper_dir)
         self.audio_encoder = WhisperModel.from_pretrained(whisper_dir).eval()
@@ -141,11 +141,12 @@ class LongCatAvatarPipeline:
         t0 = time.time()
         tp, sp = parallel_config.tensor_parallel, parallel_config.sequence_parallel
         self.vae_ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=ttnn.Topology.Linear)
+        self.vae_parallel_config = VaeHWParallelConfig.from_tuples(
+            height=(tp.factor, tp.mesh_axis), width=(sp.factor, sp.mesh_axis)
+        )
         self.tt_vae = WanVAEDecoderAdapter(
             checkpoint_name=base_checkpoint_dir,
-            parallel_config=VaeHWParallelConfig.from_tuples(
-                height=(tp.factor, tp.mesh_axis), width=(sp.factor, sp.mesh_axis)
-            ),
+            parallel_config=self.vae_parallel_config,
             ccl_manager=self.vae_ccl_manager,
             height=height,
             width=width,
@@ -153,6 +154,33 @@ class LongCatAvatarPipeline:
             vae_t_chunk_size=None,
         )
         self.tt_vae.reload_weights()
+        # a single reference frame is encoded in one unchunked pass, with the fallback conv3d blockings
+        vae_config = self.vae.config
+        self.tt_vae_encoder = WanEncoder(
+            base_dim=vae_config.base_dim,
+            in_channels=vae_config.in_channels,
+            z_dim=vae_config.z_dim,
+            dim_mult=vae_config.dim_mult,
+            num_res_blocks=vae_config.num_res_blocks,
+            attn_scales=vae_config.attn_scales,
+            temperal_downsample=vae_config.temperal_downsample,
+            is_residual=vae_config.is_residual,
+            mesh_device=mesh_device,
+            ccl_manager=self.vae_ccl_manager,
+            parallel_config=self.vae_parallel_config,
+            latents_mean=vae_config.latents_mean,
+            latents_std=vae_config.latents_std,
+        )
+        self.tt_vae_encoder.load_torch_state_dict(self.vae.state_dict())
+        self.text_encoder = TextEncoder(
+            checkpoint_name=base_checkpoint_dir,
+            device=mesh_device,
+            ccl_manager=self.vae_ccl_manager,
+            encoder_parallel_config=EncoderParallelConfig.from_tuple((tp.factor, tp.mesh_axis)),
+            dit_parallel_config=parallel_config,
+            max_sequence_length=self.config["model_max_length"],
+        )
+        self.text_encoder.prepare()
         self.video_size = (height, width, num_frames)
         self._modulation: dict[tuple[str, float], tuple[list[dict], dict]] = {}
         self._tracers: dict[tuple, Tracer] = {}
@@ -164,7 +192,7 @@ class LongCatAvatarPipeline:
     # -----------------------------------------------------------------------------------------------------------------
 
     @torch.no_grad()
-    def encode_prompt(self, prompt: str) -> tuple[torch.Tensor, torch.Tensor]:
+    def encode_prompt(self, prompt: str, on_device: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
         """-> umT5 embeddings [1, 1, L, 4096] and attention mask [1, L]."""
         inputs = self.tokenizer(
             [_prompt_clean(prompt)],
@@ -175,8 +203,13 @@ class LongCatAvatarPipeline:
             return_attention_mask=True,
             return_tensors="pt",
         )
-        embeds = self.text_encoder(inputs.input_ids, inputs.attention_mask).last_hidden_state
-        return embeds[:, None].to(torch.bfloat16), inputs.attention_mask
+        if on_device:
+            embeds, _ = self.text_encoder.encode_cfg([prompt], [], cfg_enabled=False)
+            embeds = ttnn.to_torch(ttnn.get_device_tensors(embeds)[0])[:, :1]
+        else:
+            host_encoder = self.text_encoder._torch_text_encoder
+            embeds = host_encoder(inputs.input_ids, inputs.attention_mask).last_hidden_state[:, None]
+        return embeds.to(torch.bfloat16), inputs.attention_mask
 
     @torch.no_grad()
     def encode_audio(
@@ -224,13 +257,32 @@ class LongCatAvatarPipeline:
         return mean, std
 
     @torch.no_grad()
-    def encode_image(self, image: PIL.Image.Image) -> torch.Tensor:
-        """Reference image -> normalized first-frame latent [1, 16, 1, H, W] (host VAE encoder, distribution mode)."""
+    def encode_image(self, image: PIL.Image.Image, on_device: bool = True) -> torch.Tensor:
+        """Reference image -> normalized first-frame latent [1, 16, 1, H, W] (VAE encoder, distribution mode)."""
         height, width, _ = self.video_size
-        pixels = self.video_processor.preprocess(image, height=height, width=width, resize_mode="crop")
-        latent = self.vae.encode(pixels.float()[:, :, None]).latent_dist.mode()
-        mean, std = self._latent_stats()
-        return (latent - mean) / std
+        pixels = self.video_processor.preprocess(image, height=height, width=width, resize_mode="crop").float()
+        if not on_device:
+            latent = self.vae.encode(pixels[:, :, None]).latent_dist.mode()
+            mean, std = self._latent_stats()
+            return (latent - mean) / std
+
+        hp, wp = self.vae_parallel_config.height_parallel, self.vae_parallel_config.width_parallel
+        frame = pixels[:, None].permute(0, 1, 3, 4, 2)  # B, T, H, W, C
+        frame, logical_h = conv_pad_height(frame, hp.factor * self.vae_scale_spatial)
+        frame, logical_w = conv_pad_width(frame, wp.factor * self.vae_scale_spatial)
+        channels = frame.shape[-1]
+        frame = F.pad(frame, (0, aligned_channels(channels) - channels))
+        tt_frame = bf16_tensor_2dshard(
+            frame, self.mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT, shard_mapping={hp.mesh_axis: 2, wp.mesh_axis: 3}
+        )
+        with self.vae_ccl_manager.transient_ping_pong_buffers():
+            latent, latent_h, latent_w = self.tt_vae_encoder(
+                tt_frame, logical_h, logical_w=logical_w, encoder_t_chunk_size=None
+            )
+            concat_dims = [None, None]
+            concat_dims[hp.mesh_axis], concat_dims[wp.mesh_axis] = 3, 4
+            latent = fast_device_to_host(latent, self.mesh_device, concat_dims, ccl_manager=self.vae_ccl_manager)
+        return latent[:, :, :, :latent_h, :latent_w].float()
 
     @torch.no_grad()
     def decode(self, latents: torch.Tensor) -> np.ndarray:

@@ -34,6 +34,7 @@ SEPARATOR_PYTHON = os.environ.get("LONGCAT_AVATAR_SEPARATOR_PYTHON", "")
 AUDIO_START = float(os.environ.get("LONGCAT_AVATAR_AUDIO_START", "5.0"))
 CHECK_TRACE = os.environ.get("LONGCAT_AVATAR_CHECK_TRACE", "0") == "1"
 CHECK_WHISPER = os.environ.get("LONGCAT_AVATAR_CHECK_WHISPER", "0") == "1"
+CHECK_UMT5 = os.environ.get("LONGCAT_AVATAR_CHECK_UMT5", "0") == "1"
 FPS = 25
 TRACE_REGION_SIZE = 1024 * 1024 * 1024  # two traced DiT phases
 
@@ -123,14 +124,13 @@ def test_longcat_avatar_pipeline(
 
     # the conditioning uses the separated vocals and the video keeps the original mix, as upstream does
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    vocals_path = audio_path
-    if SEPARATOR_PYTHON:
-        vocals_path = os.path.join(OUTPUT_DIR, os.path.splitext(os.path.basename(audio_path))[0] + "_vocals.wav")
-        if not os.path.exists(vocals_path):
-            script = os.path.join(os.path.dirname(pipeline_module.__file__), "separate_vocals.py")
-            subprocess.run([SEPARATOR_PYTHON, script, CHECKPOINT_DIR, audio_path, vocals_path], check=True)
-    else:
+    vocals_path = os.path.join(OUTPUT_DIR, os.path.splitext(os.path.basename(audio_path))[0] + "_vocals.wav")
+    if not os.path.exists(vocals_path) and SEPARATOR_PYTHON:
+        script = os.path.join(os.path.dirname(pipeline_module.__file__), "separate_vocals.py")
+        subprocess.run([SEPARATOR_PYTHON, script, CHECKPOINT_DIR, audio_path, vocals_path], check=True)
+    if not os.path.exists(vocals_path):
         logger.warning("LONGCAT_AVATAR_SEPARATOR_PYTHON is not set, conditioning on the unseparated audio")
+        vocals_path = audio_path
 
     # upstream pads the speech to the clip length + 1 s before encoding
     sample_rate = 16000
@@ -145,6 +145,25 @@ def test_longcat_avatar_pipeline(
         t0 = time.time()
         audio_emb = pipe.audio_windows(pipe.encode_audio(speech, fps=FPS, sample_rate=sample_rate), num_frames)
         logger.info(f"Whisper encode ({run}) {time.time() - t0:.2f} s")
+
+    for run in ("cold", "warm"):
+        t0 = time.time()
+        prompt_embeds, prompt_mask = pipe.encode_prompt(example["prompt"])
+        logger.info(f"umT5 encode ({run}) {time.time() - t0:.2f} s")
+    if CHECK_UMT5:
+        host_embeds, _ = pipe.encode_prompt(example["prompt"], on_device=False)
+        valid = prompt_mask[0].bool()
+        logger.info("prompt embedding, device vs host umT5:")
+        assert_quality(host_embeds[:, :, valid].float(), prompt_embeds[:, :, valid].float(), pcc=0.99)
+
+    if image is not None:
+        for run in ("cold", "warm"):
+            t0 = time.time()
+            image_latent = pipe.encode_image(image)
+            logger.info(f"VAE encode ({run}) {time.time() - t0:.2f} s")
+        if CHECK_VAE:
+            logger.info("image latent, device vs host VAE encoder:")
+            assert_quality(pipe.encode_image(image, on_device=False), image_latent, pcc=0.99)
 
     def generate(traced: bool, audio_emb: torch.Tensor = audio_emb) -> torch.Tensor:
         if mode == "ai2v":
