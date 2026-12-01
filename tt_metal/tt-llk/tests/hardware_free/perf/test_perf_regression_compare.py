@@ -29,6 +29,7 @@ from regression_compare import (  # noqa: E402
     coverage_gap,
     main,
     render_report,
+    unverified_modules,
 )
 
 # Magnitudes are realistic cycle counts, not toy numbers: the verdict depends on
@@ -717,3 +718,29 @@ def test_a_run_type_preset_selects_its_run_types(tmp_path):
         iso[0] + l1[0], iso[1] + l1[1], run_types="ALL_ISOLATION_MODES"
     )
     assert {r["run_type"] for r in result["regressions"]} == {"PACK_ISOLATE"}
+
+
+# --- loop_factor changes and the coverage guard ------------------------------
+
+
+def test_a_module_that_lost_every_match_is_unverified(tmp_path):
+    baseline = [_csv(tmp_path, "b.csv", _INIT, _TILE_LOOP, tile_cnt=4)]
+    current = [_csv(tmp_path, "c.csv", _INIT, _TILE_LOOP, tile_cnt=8)]  # different key
+
+    result = compare_runs(current, baseline)
+
+    assert unverified_modules(result) == [("perf_x", 0, 2)]
+    assert "INCONCLUSIVE" in render_report(
+        result,
+        threshold=0.02,
+        min_cycles=30,
+        test="t",
+        baseline_sha="a",
+        current_sha="b",
+    )
+
+
+def test_a_fully_matched_module_is_verified(tmp_path):
+    current, baseline = _sides(tmp_path, (_INIT, _TILE_LOOP), (_INIT, _TILE_LOOP))
+
+    assert unverified_modules(compare_runs(current, baseline)) == []

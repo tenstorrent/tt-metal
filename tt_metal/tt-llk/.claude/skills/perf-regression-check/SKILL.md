@@ -86,6 +86,8 @@ Show the verdict, the top regressions, and the improvements if any. Point at
   become the new pinned baseline.
   `tests/hardware_free/perf/test_perf_regression_compare.py` (old header against
   new header) shows how to pin a rename.
+- A module on both sides where fewer than 80% of its baseline points matched is reported as
+  **UNVERIFIED** and the headline reads INCONCLUSIVE (`verdict.json` status `inconclusive`). Do not read it as a pass.
 - Cleanest when only **kernel/LLK code** differs between the commits. If the test's sweep
   changed, expect "new points" — those are reported, never counted as regressions.
 - **Noise:** 3 iterations + median reduces run-to-run noise, but deltas near the threshold

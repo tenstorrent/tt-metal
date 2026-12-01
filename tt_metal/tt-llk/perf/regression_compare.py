@@ -388,6 +388,26 @@ def coverage_gap(result):
     )
 
 
+# A module whose baseline points mostly found no partner is not verified, whatever the verdict says.
+MIN_MATCH = 0.8
+
+
+def unverified_modules(result, min_match=MIN_MATCH):
+    """``[(module, matched, baseline points)]`` for modules on both sides that matched too little."""
+    matched, total = {}, {}
+    for r in result["records"]:
+        matched[r[MODULE_COL]] = matched.get(r[MODULE_COL], 0) + 1
+        total[r[MODULE_COL]] = total.get(r[MODULE_COL], 0) + 1
+    for p in result["missing_points"]:
+        total[p[MODULE_COL]] = total.get(p[MODULE_COL], 0) + 1
+    current = set(matched) | {p[MODULE_COL] for p in result["new_points"]}
+    return sorted(
+        (m, matched.get(m, 0), n)
+        for m, n in total.items()
+        if m in current and matched.get(m, 0) < min_match * n
+    )
+
+
 _TOP_N = 25
 
 
@@ -495,7 +515,16 @@ def render_report(
     regs = sorted(result["regressions"], key=lambda r: -r["delta"])
     imps = sorted(result.get("improvements", []), key=lambda r: r["delta"])
     reg_groups, imp_groups = _findings(regs), _findings(imps)
-    verdict = "❌ REGRESSIONS FOUND" if regs else "✅ no regressions"
+    unverified = unverified_modules(result)
+    verdict = (
+        "❌ REGRESSIONS FOUND"
+        if regs
+        else (
+            f"⚠️ INCONCLUSIVE: {len(unverified)} module(s) mostly unmatched"
+            if unverified
+            else "✅ no regressions"
+        )
+    )
     name = arch.capitalize() if arch else None
     lines = [
         f"# Perf compare — {test}" + (f" — {name}" if name else ""),
@@ -523,6 +552,11 @@ def render_report(
         f"{len(result['new_points'])} new point(s), "
         f"{len(result['missing_points'])} point(s) the baseline has and this run does not",
     ]
+    for module, got, total in unverified_modules(result):
+        lines.append(
+            f"- \u26a0\ufe0f **UNVERIFIED: {module}** matched {got} of {total} baseline points, "
+            "so a clean verdict says nothing about the rest of it."
+        )
     filtered = result.get("noise_filtered", 0)
     if filtered:
         lines.append(
@@ -713,7 +747,12 @@ def main(argv=None):
     with open(f"{stem}.verdict.json", "w") as fh:
         json.dump(
             {
-                "status": "regressed" if result["regressions"] else "clean",
+                "status": (
+                    "regressed"
+                    if result["regressions"]
+                    else "inconclusive" if unverified_modules(result) else "clean"
+                ),
+                "unverified": [m for m, _, _ in unverified_modules(result)],
                 "regressions": len(result["regressions"]),
                 "points": len(result["records"]),
                 "new_points": len(result["new_points"]),
