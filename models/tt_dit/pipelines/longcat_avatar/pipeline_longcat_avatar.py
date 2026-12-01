@@ -10,6 +10,7 @@ Whisper and the Wan VAE run on host.
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import time
@@ -30,6 +31,7 @@ from ...models.vae.vae_wan2_1 import WanVAEDecoderAdapter
 from ...parallel.config import DiTParallelConfig, VaeHWParallelConfig
 from ...parallel.manager import CCLManager
 from ...reference.longcat_avatar import modeling_longcat_avatar as ref
+from ...utils.tracing import StateTensor, Tracer
 
 NUM_TRAIN_TIMESTEPS = 1000
 NUM_DISTILL_STEPS = 8
@@ -65,6 +67,20 @@ def distill_sigmas(num_steps: int = NUM_DISTILL_STEPS) -> torch.Tensor:
     indices = (torch.arange(1, NUM_DISTILL_STEPS + 1) * (NUM_TRAIN_TIMESTEPS // NUM_DISTILL_STEPS)).long()
     inference = np.floor(np.linspace(0, NUM_DISTILL_STEPS, num=num_steps, endpoint=False)).astype(np.int64)
     return (torch.flip(indices, [0])[inference].float() / NUM_TRAIN_TIMESTEPS).to(torch.float32)
+
+
+def _clone_tensors(tree):
+    if isinstance(tree, ttnn.Tensor):
+        return ttnn.clone(tree)
+    if isinstance(tree, dict):
+        return {k: _clone_tensors(v) for k, v in tree.items()}
+    if isinstance(tree, (list, tuple)):
+        return type(tree)(_clone_tensors(v) for v in tree)
+    return tree
+
+
+def _forward_conditioned(model, ctx, prompt: StateTensor, audio: StateTensor, x, mods, final):
+    return model.forward_device(x, prompt.data, audio.data, mods, final, ctx)
 
 
 class LongCatAvatarPipeline:
@@ -134,6 +150,9 @@ class LongCatAvatarPipeline:
         )
         self.tt_vae.reload_weights()
         self.video_size = (height, width, num_frames)
+        self._modulation: dict[tuple[str, float], tuple[list[dict], dict]] = {}
+        self._tracers: dict[tuple, Tracer] = {}
+        self._conditioning: dict[tuple, tuple[StateTensor, StateTensor]] = {}
         logger.info(f"VAE decoder loaded in {time.time() - t0:.1f} s")
 
     # -----------------------------------------------------------------------------------------------------------------
@@ -239,6 +258,7 @@ class LongCatAvatarPipeline:
         num_cond_latents: int,
         num_inference_steps: int,
         output_type: str,
+        traced: bool,
     ) -> np.ndarray | torch.Tensor:
         """Distilled sampling of ``latents``; the first ``num_cond_latents`` latent frames stay fixed (timestep 0)."""
         t0 = time.time()
@@ -246,27 +266,51 @@ class LongCatAvatarPipeline:
         logger.info(f"umT5 {time.time() - t0:.1f} s")
 
         self.scheduler.set_timesteps(num_inference_steps, sigmas=distill_sigmas(num_inference_steps))
+        phases = ["mix" if i < ref.DISTILL_MIX_STEPS else "opsd" for i in range(len(self.scheduler.timesteps))]
+        latent_shape = tuple(latents.shape[2:])
+        # prompt and audio live in persistent buffers allocated before any trace capture, since they are read by
+        # every step and later device allocations may be overwritten by trace execution
         inputs = {}
         for phase, model in self.transformers.items():
-            ctx = model.get_context(tuple(latents.shape[2:]), num_cond_latents)
-            prompt_tt = model.prepare_text(prompt_embeds, prompt_mask)
-            audio_tt = model.prepare_audio(audio_emb, ctx.latent_shape[0])
-            inputs[phase] = (ctx, prompt_tt, audio_tt)
+            ctx = model.get_context(latent_shape, num_cond_latents)
+            key = (phase, latent_shape, num_cond_latents)
+            prompt_state, audio_state = self._conditioning.setdefault(key, (StateTensor(), StateTensor()))
+            prompt_state.update(model.prepare_text(prompt_embeds, prompt_mask), traced=traced)
+            audio_state.update(model.prepare_audio(audio_emb, ctx.latent_shape[0]), traced=traced)
+            inputs[phase] = (key, ctx, prompt_state, audio_state)
+
+        # all modulation is uploaded before the first trace capture, since later device allocations may be
+        # overwritten by trace execution
+        t0 = time.time()
+        for phase, t in zip(phases, self.scheduler.timesteps):
+            if (phase, float(t)) not in self._modulation:
+                self._modulation[phase, float(t)] = self.transformers[phase].prepare_modulation(float(t))
+        logger.info(f"modulation {time.time() - t0:.1f} s")
 
         t0 = time.time()
         n = num_cond_latents
-        for i, t in enumerate(self.scheduler.timesteps):
-            phase = "mix" if i < ref.DISTILL_MIX_STEPS else "opsd"
+        for i, (phase, t) in enumerate(zip(phases, self.scheduler.timesteps)):
             model = self.transformers[phase]
-            ctx, prompt_tt, audio_tt = inputs[phase]
+            key, ctx, prompt_state, audio_state = inputs[phase]
+            mods, final = self._modulation[phase, float(t)]
             ts = time.time()
-            mods, final = model.prepare_modulation(float(t))
             x = model._sp_tensor(model.patchify(latents.to(torch.bfloat16)))
-            out = model.forward_device(x, prompt_tt, audio_tt, mods, final, ctx)
+            if traced:
+                if key not in self._tracers:
+                    self._tracers[key] = Tracer(
+                        functools.partial(_forward_conditioned, model, ctx, prompt_state, audio_state),
+                        device=self.mesh_device,
+                    )
+                    # the tracer keeps its first inputs as the slots it copies later inputs into, so the cached
+                    # modulation must not be one of them
+                    mods, final = _clone_tensors((mods, final))
+                out = self._tracers[key](x, mods, final)
+            else:
+                out = model.forward_device(x, prompt_state.data, audio_state.data, mods, final, ctx)
             noise_pred = model.unpatchify(ttnn.to_torch(ttnn.get_device_tensors(out)[0]), ctx).float()
             latents[:, :, n:] = self.scheduler.step(-noise_pred[:, :, n:], t, latents[:, :, n:], return_dict=False)[0]
             logger.info(f"step {i} ({phase}, t={float(t):.1f}) {time.time() - ts:.2f} s")
-        logger.info(f"denoising {time.time() - t0:.1f} s")
+        logger.info(f"denoising {time.time() - t0:.1f} s ({'traced' if traced else 'untraced'})")
 
         if output_type == "latent":
             return latents
@@ -284,9 +328,10 @@ class LongCatAvatarPipeline:
         num_inference_steps: int = NUM_DISTILL_STEPS,
         seed: int = 42,
         output_type: str = "np",
+        traced: bool = True,
     ) -> np.ndarray | torch.Tensor:
         """Text + audio to video. ``audio_emb``: per-frame windows [1, num_frames, 5, 5, 1280]."""
-        return self._denoise(prompt, audio_emb, self._noise(seed), 0, num_inference_steps, output_type)
+        return self._denoise(prompt, audio_emb, self._noise(seed), 0, num_inference_steps, output_type, traced)
 
     @torch.no_grad()
     def generate_ai2v(
@@ -298,6 +343,7 @@ class LongCatAvatarPipeline:
         num_inference_steps: int = NUM_DISTILL_STEPS,
         seed: int = 42,
         output_type: str = "np",
+        traced: bool = True,
     ) -> np.ndarray | torch.Tensor:
         """Text + audio + reference image (the first frame) to video. The pipeline must be built for
         ``condition_shape(image)``."""
@@ -305,4 +351,10 @@ class LongCatAvatarPipeline:
         assert condition_shape(image) == (height, width), f"build the pipeline for {condition_shape(image)}"
         latents = self._noise(seed)
         latents[:, :, :1] = self.encode_image(image)
-        return self._denoise(prompt, audio_emb, latents, 1, num_inference_steps, output_type)
+        return self._denoise(prompt, audio_emb, latents, 1, num_inference_steps, output_type, traced)
+
+    def release_traces(self) -> None:
+        for tracer in self._tracers.values():
+            tracer.release_trace()
+        self._tracers.clear()
+        self._conditioning.clear()

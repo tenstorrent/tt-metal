@@ -32,7 +32,9 @@ CHECK_VAE = os.environ.get("LONGCAT_AVATAR_CHECK_VAE", "0") == "1"
 SEPARATOR_PYTHON = os.environ.get("LONGCAT_AVATAR_SEPARATOR_PYTHON", "")
 # the example clip opens with about 5 s of music before the speech
 AUDIO_START = float(os.environ.get("LONGCAT_AVATAR_AUDIO_START", "5.0"))
+CHECK_TRACE = os.environ.get("LONGCAT_AVATAR_CHECK_TRACE", "0") == "1"
 FPS = 25
+TRACE_REGION_SIZE = 1024 * 1024 * 1024  # two traced DiT phases
 
 
 def _write_video(path: str, frames: np.ndarray, speech: np.ndarray, sample_rate: int) -> None:
@@ -57,8 +59,24 @@ def _write_video(path: str, frames: np.ndarray, speech: np.ndarray, sample_rate:
 @pytest.mark.parametrize(
     ("mesh_device", "sp_axis", "tp_axis", "num_links", "device_params", "topology"),
     [
-        pytest.param((4, 8), 1, 0, 2, ring_params_req_exact_devices, ttnn.Topology.Ring, id="4x8sp1tp0_ring"),
-        pytest.param((4, 8), 1, 0, 2, line_params_req_exact_devices, ttnn.Topology.Linear, id="4x8sp1tp0_line"),
+        pytest.param(
+            (4, 8),
+            1,
+            0,
+            2,
+            {**ring_params_req_exact_devices, "trace_region_size": TRACE_REGION_SIZE},
+            ttnn.Topology.Ring,
+            id="4x8sp1tp0_ring",
+        ),
+        pytest.param(
+            (4, 8),
+            1,
+            0,
+            2,
+            {**line_params_req_exact_devices, "trace_region_size": TRACE_REGION_SIZE},
+            ttnn.Topology.Linear,
+            id="4x8sp1tp0_line",
+        ),
     ],
     indirect=["mesh_device", "device_params"],
 )
@@ -124,10 +142,16 @@ def test_longcat_avatar_pipeline(
     speech, mix = load(vocals_path), load(audio_path)
     audio_emb = pipe.audio_windows(pipe.encode_audio(speech, fps=FPS, sample_rate=sample_rate), num_frames)
 
-    if mode == "ai2v":
-        latents = pipe.generate_ai2v(example["prompt"], image, audio_emb, output_type="latent")
-    else:
-        latents = pipe.generate_at2v(example["prompt"], audio_emb, output_type="latent")
+    def generate(traced: bool) -> torch.Tensor:
+        if mode == "ai2v":
+            return pipe.generate_ai2v(example["prompt"], image, audio_emb, output_type="latent", traced=traced)
+        return pipe.generate_at2v(example["prompt"], audio_emb, output_type="latent", traced=traced)
+
+    untraced = generate(traced=False) if CHECK_TRACE else None
+    for _ in range(2):  # capture, then replay
+        latents = generate(traced=True)
+    if untraced is not None:
+        assert_quality(untraced, latents, pcc=0.999)
     for run in ("cold", "warm"):
         t0 = time.time()
         frames = pipe.decode(latents)
@@ -143,3 +167,4 @@ def test_longcat_avatar_pipeline(
     out = os.path.join(OUTPUT_DIR, f"{mode}_single_example_1.mp4")
     _write_video(out, frames, mix, sample_rate)
     logger.info(f"wrote {out}")
+    pipe.release_traces()
