@@ -792,3 +792,4 @@
   P1.6d, the thin MoE fork, the 8192 tables keyed by chunk; gate: record mb_p9_5120 vs mb_p1_5120, accuracy rung last,
   5120 ladder, cold no-rebuild) and MB.P9x (record mb_p9_8192). Note with the batching decisions. validate: valid.
 - 12:4x MB.P9 launched (resume --until MB.P9x) while the owner decides on the reset (MB.P9 starts with agent coding; pause / abort cleanly if the owner resets).
+- 13:03 MB.P9 PASS -> 2d013d0477a, ACCEPTED: steps 3-8 + P1.6d + 8192 tables ported (425 files). err_final_hidden 0.1334 / 0.2422, top-5 1.0, determinism 0.0, 0 builds; records vs MB.P1 88/91 differ (expected: main's MoE snap #67449 + head engine columns; batching P1.7 changed the same 88); device vs MB.P1 -1.0..-2.9 ms every rung, walls -1.5..-4.8. prepared_program stub left (cleanup job, both branches). MB.P9x next.

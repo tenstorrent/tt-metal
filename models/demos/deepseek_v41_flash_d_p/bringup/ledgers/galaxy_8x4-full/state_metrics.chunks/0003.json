@@ -3579,6 +3579,10 @@
   "top5_overlap": 1.0,
   "top5_overlap_limit": 0.994286
  },
+ "MB.P9x": {
+  "cross_branch_compared_8192": 91,
+  "cross_branch_repeat_mismatch_8192": 0
+ },
  "MB.QB": {
   "native_cache_growth_emb5120": 0,
   "native_cache_growth_rot_ckv5120": 0,

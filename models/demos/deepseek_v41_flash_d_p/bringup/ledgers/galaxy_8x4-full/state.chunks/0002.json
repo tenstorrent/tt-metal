@@ -72,6 +72,10 @@
   "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/MB.P9.log",
   "rc": 0,
   "reason": [],
+  "review": [
+   "bring-up ops: ttnn/ttnn/bringup/prepared_program/README.md: missing sections ['## What it does', '## Consider it instead of', '## Options', '## Measured', '## Limits', '## How to call', '## Used by']",
+   "bring-up ops: ttnn/ttnn/bringup/prepared_program: no INDEX.md entry (`- \\`ttnn.bringup.<op>\\` (prepared_program): ...` + `Consider instead of:`)"
+  ],
   "role": "perf",
   "stamp": {
    "reused": [
@@ -99,6 +103,34 @@
    "MB.P9#test_skip_positions": "PASS"
   },
   "waiting": null
+ },
+ "MB.P9x": {
+  "attempts": 0,
+  "duration_s": 455.0,
+  "history": [
+   {
+    "s": 455.0,
+    "status": "PASS",
+    "t": "2026-12-01T13:11:50"
+   }
+  ],
+  "last_run": "2026-12-01T13:11:47",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/MB.P9x.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [],
+   "units": {
+    "MB.P9x": "1f4a47e8de5fa59b",
+    "MB.P9x#test_determinism": "521453f11cd6033f"
+   }
+  },
+  "started": "2026-12-01T13:04:12",
+  "status": "PASS",
+  "units": {
+   "MB.P9x": "PASS",
+   "MB.P9x#test_determinism": "PASS"
+  }
  },
  "X.6": {
   "agent": {
