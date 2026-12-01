@@ -330,7 +330,7 @@ def test_full_size_tables_refill_in_place(mesh_device, device_params):
 
 @parametrize_mesh_with_fabric(mesh_shapes=[(1, 1), (2, 4), (4, 4), (8, 4)], linear_fabric=True)
 @pytest.mark.parametrize("shard_vocab_on_sp", [True, False], ids=["vocab_sharded_2d", "by_position_1d"])
-def test_fixed_height_buffers_stay_put(mesh_device, device_params, shard_vocab_on_sp):
+def test_fixed_height_buffers_stay_put(mesh_device, device_params, shard_vocab_on_sp, expect_error):
     """With fixed_height, a whole-chunk image, a small one and none refill the same table, lookup and is_img, as a
     captured splice needs, and each forward gets only its own image rows. 4x4 runs at Kimi K3's hidden and chunk."""
     mesh_shape = tuple(mesh_device.shape)
@@ -357,6 +357,7 @@ def test_fixed_height_buffers_stay_put(mesh_device, device_params, shard_vocab_o
         refs = [MediaRef(0, s, s + n, bytes([i + 1]) * 32) for i, (s, n) in enumerate(images)]
         embs = {r.media_key: torch.randn(r.num_tokens, hidden).to(torch.bfloat16) for r in refs}
         rows_of = lambda r: embs[r.media_key].view(torch.int16).numpy()
+        buffers.release_tables()
         buffers.refill(plan_media_splice(refs, chunks, rows_of, sp, chunk // sp, by_position=not shard_vocab_on_sp))
         tokens = torch.randint(0, VOCAB, (chunk,), dtype=torch.int32)
         want = F.embedding(tokens.long(), table)
@@ -370,7 +371,12 @@ def test_fixed_height_buffers_stay_put(mesh_device, device_params, shard_vocab_o
             x, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=mesh_shape, dims=(2, 3))
         ).reshape(chunk, -1)[:, :hidden]
         assert torch.equal(got, want), f"images {images}"
-        assert addresses() == before, "a refill moved a buffer a captured splice reads"
+        assert addresses() == before, "a refill or release_tables moved a buffer a captured splice reads"
+
+    ref = MediaRef(0, 10, 15, bytes([9]) * 32)
+    float_rows = lambda r: torch.randn(r.num_tokens, hidden).numpy()
+    with expect_error(ValueError, "image rows must be 2-byte"):
+        buffers.refill(plan_media_splice([ref], chunks, float_rows, sp, chunk // sp, by_position=not shard_vocab_on_sp))
 
 
 @pytest.mark.parametrize("shard_vocab_on_sp", [True, False], ids=["vocab_sharded_2d", "by_position_1d"])
