@@ -71,5 +71,7 @@ inline constexpr const char CONTROLLER_HEADER[] = "device_id,program_id,launch_s
 inline constexpr std::uint32_t FLAG_UNSETTLED        = 1u << 1; // write counters were still moving when the settle loop gave up
 inline constexpr std::uint32_t FLAG_INTERVAL_WRAPPED = 1u << 2; // the window was long enough for the controller interval to run out
 inline constexpr std::uint32_t FLAG_WORDS_MAY_HAVE_WRAPPED = 1u << 5; // the window was long enough for a 32-bit tile counter to wrap more than once
+inline constexpr std::uint32_t FLAG_CONTROLLER_PREEMPTED =
+    1u << 6; // the firmware set its own interval during the window, the controller counts are not the capture's
 
 } // namespace llk::perf::dram

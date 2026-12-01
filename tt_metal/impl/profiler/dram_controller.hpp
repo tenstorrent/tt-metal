@@ -63,6 +63,15 @@ void write_private_file(const std::filesystem::path& path, const std::string& by
 // The bytes of path when it is a regular file of the caller that nobody else can write and is at most max_bytes long.
 std::optional<std::string> read_private_file(const std::filesystem::path& path, size_t max_bytes);
 
+// The AXI control word to write back: the saved clock gating bits on top of what the controller holds now, so a change
+// the firmware made to any other bit in the meantime stays.
+inline uint32_t axi_control_to_restore(uint32_t saved, uint32_t current, const ControllerLayout& l) {
+    return (current & ~l.axi_dynamic_gate_bits) | (saved & l.axi_dynamic_gate_bits);
+}
+
+// The interval values the capture itself writes; anything else means the firmware reprogrammed the controller.
+inline bool capture_owns_interval(uint32_t interval) { return interval == CONTROLLER_INTERVAL || interval == 0; }
+
 // A DRAM tile of a channel, in translated coordinates.
 struct ChannelTile {
     uint32_t channel;
@@ -112,6 +121,7 @@ private:
     void write(MetalContext& ctx, ChipId chip, const Controller& c, uint64_t addr, uint32_t value) const;
     void save_state(const std::string& header) const;
     void forget_state() const;
+    // Writes back the saved interval unless the firmware has set its own, and the saved gating bits.
     void restore(MetalContext& ctx, ChipId chip, const ControllerLayout& l, Controller& c) const;
 
     std::vector<Controller> controllers_;

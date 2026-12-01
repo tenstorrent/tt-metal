@@ -20,6 +20,7 @@ FLAG_OVERLAPPED = _CAPTURE["FLAG_OVERLAPPED"]
 FLAG_UNSETTLED = _CAPTURE["FLAG_UNSETTLED"]
 FLAG_INTERVAL_WRAPPED = _CAPTURE["FLAG_INTERVAL_WRAPPED"]
 FLAG_NOT_FINISHED = _CAPTURE["FLAG_NOT_FINISHED"]
+FLAG_CONTROLLER_PREEMPTED = _CAPTURE["FLAG_CONTROLLER_PREEMPTED"]
 FLAG_WORDS_MAY_HAVE_WRAPPED = _CAPTURE["FLAG_WORDS_MAY_HAVE_WRAPPED"]
 FLAG_SERVICE_ACTIVE = _CAPTURE["FLAG_SERVICE_ACTIVE"]
 
@@ -250,6 +251,11 @@ class ControllerTraffic(NamedTuple):
     @property
     def wrapped(self) -> bool:
         return bool(self.flags & FLAG_INTERVAL_WRAPPED)
+
+    @property
+    def preempted(self) -> bool:
+        """The firmware set its own interval during the window on some channel, so its counts are not the capture's."""
+        return bool(self.flags & FLAG_CONTROLLER_PREEMPTED)
 
     @property
     def row_hit_rate(self) -> float:

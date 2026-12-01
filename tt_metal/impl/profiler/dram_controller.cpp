@@ -297,8 +297,11 @@ void ControllerCapture::open(MetalContext& ctx, ChipId chip, dc::Arch arch) {
 
 void ControllerCapture::restore(MetalContext& ctx, ChipId chip, const ControllerLayout& l, Controller& c) const {
     c.open = false;
-    write(ctx, chip, c, l.register_window | l.interval, c.saved_interval);
-    write(ctx, chip, c, l.register_window | l.axi_control, c.saved_axi_control);
+    if (capture_owns_interval(read(ctx, chip, c, l.register_window | l.interval))) {
+        write(ctx, chip, c, l.register_window | l.interval, c.saved_interval);
+    }
+    const uint32_t axi_now = read(ctx, chip, c, l.register_window | l.axi_control);
+    write(ctx, chip, c, l.register_window | l.axi_control, axi_control_to_restore(c.saved_axi_control, axi_now, l));
 }
 
 void ControllerCapture::abandon(MetalContext& ctx, ChipId chip, dc::Arch arch) {
@@ -344,29 +347,38 @@ void ControllerCapture::close(
     }
     const ControllerLayout l = *controller_layout(arch);
     const std::vector<ControllerEntry> table = controller_table(arch);
-    const uint32_t row_flags = flags | (elapsed_ns >= CONTROLLER_INTERVAL_MIN_NS ? FLAG_INTERVAL_WRAPPED : 0u);
-    std::vector<std::pair<const Controller*, std::vector<uint32_t>>> counts;
+    const uint32_t window_flags = flags | (elapsed_ns >= CONTROLLER_INTERVAL_MIN_NS ? FLAG_INTERVAL_WRAPPED : 0u);
+    struct Counts {
+        const Controller* controller;
+        uint32_t flags;
+        std::vector<uint32_t> values;
+    };
+    std::vector<Counts> counts;
     for (Controller& c : controllers_) {
         if (!c.open) {
             continue;
         }
-        write(ctx, chip, c, l.register_window | l.interval, 0);
+        // The firmware set its own interval during the window: leave it and flag the counts as not the capture's.
+        const bool preempted = read(ctx, chip, c, l.register_window | l.interval) != CONTROLLER_INTERVAL;
+        if (!preempted) {
+            write(ctx, chip, c, l.register_window | l.interval, 0);
+        }
         std::vector<uint32_t> values(table.size());
         for (size_t i = 0; i < table.size(); i++) {
             values[i] = read(ctx, chip, c, l.register_window | table[i].address);
         }
         restore(ctx, chip, l, c);
-        counts.emplace_back(&c, std::move(values));
+        counts.push_back({&c, window_flags | (preempted ? dc::FLAG_CONTROLLER_PREEMPTED : 0u), std::move(values)});
     }
     open_ = false;
     forget_state();
     host_capture::write_log(CONTROLLER_LOG, dc::CONTROLLER_HEADER, [&](std::ostream& out) {
-        for (const auto& [c, values] : counts) {
+        for (const Counts& c : counts) {
             for (size_t i = 0; i < table.size(); i++) {
-                if (values[i] != 0) {
-                    out << chip << "," << program_id << "," << seq << "," << row_flags << "," << elapsed_ns << ","
-                        << c->tile.channel << "," << c->tile.x << "," << c->tile.y << "," << table[i].name << ","
-                        << values[i] << "\n";
+                if (c.values[i] != 0) {
+                    out << chip << "," << program_id << "," << seq << "," << c.flags << "," << elapsed_ns << ","
+                        << c.controller->tile.channel << "," << c.controller->tile.x << "," << c.controller->tile.y
+                        << "," << table[i].name << "," << c.values[i] << "\n";
                 }
             }
         }
