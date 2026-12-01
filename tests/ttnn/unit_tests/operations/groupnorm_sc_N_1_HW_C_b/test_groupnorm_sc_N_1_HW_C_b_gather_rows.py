@@ -84,7 +84,12 @@ def _run(
     x_tt = ttnn.from_torch(x, dtype=dtype, layout=layout, device=device, memory_config=mem)
     with _Tuning(gather_rows=gather_rows, exact_moments=exact):
         plan = plan_or_raise(
-            x_tt, G, has_gamma=gamma is not None, has_beta=beta is not None, in_place=in_place, fmt=formats_of(x_tt, gamma, beta)
+            x_tt,
+            G,
+            has_gamma=gamma is not None,
+            has_beta=beta is not None,
+            in_place=in_place,
+            fmt=formats_of(x_tt, gamma, beta),
         )
         out = groupnorm_sc_N_1_HW_C_b(x_tt, G, gamma=gamma, beta=beta, eps=EPS, in_place=in_place)
     return plan, ttnn.to_torch(out).float()
@@ -140,10 +145,21 @@ def test_exact_paths(device, shape, G, dtype, layout, grid, in_place, gather_row
     tg = ttnn.from_torch(g, dtype=BF16, layout=RM, device=device, memory_config=DRAM)
     tb = ttnn.from_torch(b, dtype=BF16, layout=RM, device=device, memory_config=DRAM)
     xq = ttnn.to_torch(ttnn.from_torch(x, dtype=dtype, layout=TILE)).float()  # the device-quantized input
-    ref = pytorch_groupnorm_sc_N_1_HW_C(xq.double(), G, gamma=g.double(), beta=b.double(), eps=EPS, compute_dtype=torch.float64)
+    ref = pytorch_groupnorm_sc_N_1_HW_C(
+        xq.double(), G, gamma=g.double(), beta=b.double(), eps=EPS, compute_dtype=torch.float64
+    )
     plan, out = _run(
-        device, x, G, dtype=dtype, layout=layout, grid=grid, in_place=in_place, gamma=tg, beta=tb,
-        gather_rows=gather_rows, exact=True,
+        device,
+        x,
+        G,
+        dtype=dtype,
+        layout=layout,
+        grid=grid,
+        in_place=in_place,
+        gamma=tg,
+        beta=tb,
+        gather_rows=gather_rows,
+        exact=True,
     )
     assert plan.exact_moments and plan.gather_rows == gather_rows
     pcc_min, rms_max = TOLERANCES[dtype]
@@ -151,7 +167,7 @@ def test_exact_paths(device, shape, G, dtype, layout, grid, in_place, gather_row
     assert pcc >= pcc_min and rms <= rms_max, f"pcc {pcc:.6f} (>= {pcc_min}), rel rms {rms:.6f} (<= {rms_max})"
 
 
-def test_gather_rows_choice(device):
+def test_gather_rows_choice(device, expect_error):
     def plan_for(shape, G, dtype, aff_dtype, exact=None):
         C = shape[-1]
         x = ttnn.from_torch(torch.zeros(shape), dtype=dtype, layout=TILE, device=device, memory_config=DRAM)
@@ -162,9 +178,17 @@ def test_gather_rows_choice(device):
 
     for shape, G in [((1, 1, 32, 128), 4), ((1, 1, 4096, 320), 32), ((2, 1, 1024, 640), 32)]:
         assert plan_for(shape, G, F32, F32)[:2] == (True, 2), shape
-    for shape, G, dtype in [((1, 1, 4096, 320), 32, BF16), ((2, 1, 1024, 2080), 4, B8)]:
+    wormhole = device.arch() == ttnn.device.Arch.WORMHOLE_B0
+    wide_b8 = ((2, 1, 1024, 2048), 4) if wormhole else ((2, 1, 1024, 2080), 4)
+    for shape, G, dtype in [((1, 1, 4096, 320), 32, BF16), (*wide_b8, B8)]:
         assert plan_for(shape, G, dtype, dtype)[:2] == (False, 1), shape
         assert plan_for(shape, G, dtype, dtype, exact=True)[:2] == (True, 2), shape
+    if wormhole:
+        # Wormhole's smaller L1 leaves no column-slice plan for 65+ channel tiles on one core: the op refuses.
+        for shape, G in [((2, 1, 1024, 2080), 4), ((2, 1, 4096, 2112), 1)]:
+            with expect_error(NotImplementedError, r"no feasible column-slice count"):
+                plan_for(shape, G, B8, B8)
+        return
     # 66 channel tiles on one core, bfloat8_b everything, exact pinned: the hi / lo pair's 2 * R extra Float32 tiles
     # leave no plan, so the exact plan folds to 1 row (plain needs no extra tiles: 1 row anyway).
     assert plan_for((2, 1, 4096, 2112), 1, B8, B8, exact=True) == (True, 1, 66)
