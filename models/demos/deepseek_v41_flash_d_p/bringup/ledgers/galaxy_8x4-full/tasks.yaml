@@ -8362,3 +8362,87 @@ tasks:
       --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_section_jitter.py
     metrics:
       jitter_runs_*: '> 0'
+- id: GH.1
+  title: 'OWNER 2026-12-01: the exposed history gathers of a packed chunk (5-8 ms at 786k-1M, HG.1): measure the plan per
+    region, then fix (budget beside-DRAM regions at the real rate / move layer 1''s pieces / gather overruns serially)'
+  step: perf
+  role: perf
+  precheck: false
+  device: true
+  ab_mode: none
+  deps:
+  - HG.1
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GH.1_report.md
+  brief:
+    prior_work: 'results/HG.1_report.md (2026-12-01): exposed gathers by device-clock stamps (test_section_jitter, test_packed_walls
+      method): worst chip 7.8 ms a chunk at 4x2k 1M, 5.8 at 4x1792s 786k, 1.0 at 131k, steady; by region L1 ~3.0, L5 1.2-1.4,
+      L2 0.8-1.1, L9 0.9, L3 0.6-0.8; L1 / L3 / L5 / L9 are the regions beside the DRAM-bound index-key work; worst chip of
+      L1 mostly 31 / 15. tt/gather_hide.py (PB.3H design, PACKED_LONG_HIDE planning comment: a gather beside a DRAM-bound
+      step runs ~2x slower than alone; an overrun costs ~2.4x the same rows gathered serially). K-83: judge on walls and stamps,
+      never on the rt history_gather section or wall - busy.'
+    details: 'Packed path only (single requests never use gather_hide: the cross-branch unit proves the single path unchanged).
+      (1) Measure: dump gather_hide.LAST_PLAN per region (which (source, segment) pieces, bytes, planned cover) next to the
+      stamps per region (exposed = stalls + overrun), at 4x2k 131k / 1M and 4x1792s 786k; say per region why it is exposed.
+      (2) Fix, each behind a call-time switch measured in ONE load (off vs on, stamps + walls, median of >= 10 runs): (a)
+      plan regions beside DRAM-bound steps at the measured beside-DRAM gather rate; (b) move source 2 (layer 1''s region)
+      pieces to regions with room (earlier / attention-only regions) or split them; (c) gather an overrun''s remainder serially
+      at the table instead of overrunning; also (d) whether the gather column can take more work now that only matmul cores
+      are capped (OWNER rule 2026-12-01: at most 110 cores run matmul at the same time). Keep the best combination on by default
+      if it lowers the exposed gathers and the packed walls without raising device time; same bytes (the gate''s cross-branch
+      / fast-tier identity). Report results/GH.1_report.md: per region before / after, walls per rung, the default chosen
+      and why.'
+  gate:
+    cmd: BRINGUP_CHUNK=8192 CROSS_LABEL=bt_gh1_8192 CROSS_REF_LABEL=final_bt_8192 scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on
+      DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident
+      BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_section_jitter.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,139264,262144,524288,786432,1024000
+      LADDER_CASES=4x2k,4x1792s scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+    metrics:
+      cross_branch_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+      jitter_runs_*: '> 0'
+      ladder_lanes4x2k_tok_s_p*: '> 0'
+      ladder_lanes4x1792s_tok_s_p*: '> 0'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+- id: C12.1
+  title: 'OWNER 2026-12-01: size the idle 12th column (10 cores a chip idle while matmuls run on 11x10): how much matmul-only
+    time a chunk, and which CCL / data movement could overlap it (CPU analysis of existing profiles)'
+  step: perf
+  role: perf
+  precheck: false
+  device: false
+  ab_mode: none
+  deps:
+  - GH.1
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/perf
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/C12.1_report.md
+  brief:
+    prior_work: OWNER rule 2026-12-01 (at most 110 cores run matmul at the same time; 110 on matmul + the rest on CCL is fine);
+      P1.6d results/P1.6d_report.md (core map per program); gather_hide.py (the sub-device split already used for the history
+      gathers); GH.1.
+    details: 'CPU only (no device): from the profiles the ladders already recorded (results/*.json per-section and per-op
+      rows; the latest P1.Z / GH.1 runs; run a parser over the kept realtime-profiler rows if needed), compute per chunk (single
+      8192, single 5120, packed 4x2k) at 139264 and 1024000: the time when only matmul programs run (column 12 idle), per
+      layer and in total; list the CCL / data-movement programs that have no data dependency on the matmul beside them and
+      could run on the gather column then (with their ms); estimate the possible saving per chunk (upper bound) and the cost
+      / risk (sub-device regions, in-order dispatch). Report results/C12.1_report.md; no model change. Write a small parser
+      under tests/perf if needed; the gate runs its unit test.'
+  gate:
+    cmd: test -s models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/C12.1_report.md
+    metrics: {}

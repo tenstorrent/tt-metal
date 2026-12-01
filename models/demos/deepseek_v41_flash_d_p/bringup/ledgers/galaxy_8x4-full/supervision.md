@@ -1292,3 +1292,23 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   dump gather_hide.LAST_PLAN per region next to the stamps, then A/B (a) plan beside-DRAM regions at the slower rate,
   (b) move layer 1's pieces to attention-phase regions, (c) gather the overrun serially. Runner stopped; node ready to reset.
 - 15:2x knowledge curation (owner): removed the prepared-program entries DS41-131, 135, 171, 263, 272, 277, 352, 360, 369, 394, 404, 431 (code comments still cite some ids: history); INDEX.md's retired paragraph 10 -> 3 lines; promoted K-82 (SFPU config leak, DS41-416) and K-83 (profiling under sub-devices / wall - busy; HG.1) to the shared known_issues.md (knowledge.check: no new findings; 22 pre-existing: repo_map paths, DS41-283 / 427 / 368 format). Same deletions still to apply on model_bringup at its next touch.
+
+### HAND-OFF UPDATE 2026-12-01 ~15:30 UTC (supersedes the 14:13 hand-off's "RUNNING" and "OPEN" items)
+- Nothing running. HG.1 PASS (55193dd19a4, results/HG.1_report.md): the history_gather "spikes" are a profiler booking
+  artifact under gather_hide (K-83); the real cost is EXPOSED history gathers, 5-8 ms a packed chunk at 786k-1M.
+- Knowledge curation done on batching (fc9cb5f76b1: prepared-program entries removed, K-82 / K-83 promoted). To repeat on
+  model_bringup's known_issues.md at its next touch (same 12 ids).
+- QUEUED on batching (tasks.yaml, validate: valid), to run after the owner's node reset:
+  1. GH.1 (role perf, precheck false): the exposed history gathers: dump gather_hide.LAST_PLAN per region next to the
+     stamps, then call-time A/B in one load of (a) beside-DRAM rate in the plan, (b) layer 1's pieces moved / split,
+     (c) overruns gathered serially, (d) more work on the gather column under the 2026-12-01 core rule; keep the best by
+     default if exposed gathers and packed walls drop without device time rising; gate: cross-branch vs final_bt_8192
+     (single path unchanged), test_section_jitter (stamps), packed ladders, cold no-rebuild.
+  2. C12.1 (CPU only): size the idle 12th column during matmul-only time, which CCL / data movement could overlap it.
+- After the reset: box check (HANDOFF_20261119 / 2026-11-19 section 6: chip locks, recover-hosts --skip-reset, test_box
+  with BRINGUP_SPEC set), RAM baseline into this log, `resident start`, then
+  `orchestrator resume --spec <spec> --until C12.1 --attempts 3` in tmux (tree is on model_bringup_batching, built).
+- Still open (not queued): framework notes (precheck false for change tasks; validate's one-load check misses model
+  config; `rerun` runs gates; an abort without a pause starts the next attempt); single 5120 serving-wall scatter at
+  512k; owner decisions: ENGRAM_DEVICE=on without host tables, MoE fork deltas upstream, #67450 bank layout (disk).
+- Local commits on batching not pushed (fast-forwards over b1823b4ca0d): ledger, HG.1, curation, this hand-off.
