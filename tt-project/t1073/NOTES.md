@@ -14,4 +14,4 @@
   wins-mark3.json + check3.json (the 72 emptied by check 1). Kept 71 of 226 windows; 107 rows have no checked window.
 - marks.jsonl: one line per marked window (kept or dropped), by scan1073.py (resumes per window). table1073.py re-renders TABLE.txt from these files.
 - Dropped windows are printed in [..] as an indication; their numbers have been read, so a later re-check of them cannot be blind.
-- Scratch with the stills (frames/*.npy) is deleted;  makes it again (about 4 min).
+- Scratch with the stills (frames/*.npy) is deleted; `sheets1073.py grab <dir>` makes it again (about 4 min).
