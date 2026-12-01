@@ -105,6 +105,7 @@ def test_handoff_upscales_in_space_only():
 
 def _stage_pipeline(calls, pdd=None):
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    pipeline.vsa_config = None  # main's sparse-attention config; None keeps dense attention
     pipeline.transformer_config = {"patch_size": PATCH}
     pipeline.vae_config = SimpleNamespace(latent_channels=CHANNELS)
     pipeline._pdd_active = pdd
@@ -366,6 +367,7 @@ def test_lowres_stage_pdd_heads(monkeypatch):
 
 def test_lowres_stage_never_runs_sol():
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    pipeline.vsa_config = None  # main's sparse-attention config; None keeps dense attention
     pipeline._sol_schedule = SolSchedule()
     assert all(
         pipeline._is_sol_dense_step(step, first_stage=True, num_latent_frames=1, keyframes=False) for step in range(4)
@@ -498,6 +500,7 @@ def _fullres_sol_first_step(weights, frames, forwards):
 def _runs_sparse(step, env):
     """Whether step `step` of a 10 s text clip runs sparse under the Sol-Attn schedule `env` gives 10Eros-Max."""
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    pipeline.vsa_config = None  # main's sparse-attention config; None keeps dense attention
     pipeline.task, pipeline._warming, pipeline._sol_schedule = "t2va", False, sol_schedule(env, "10eros-max")
     dense = pipeline._is_sol_dense_step(step, num_latent_frames=72, keyframes=False)
     return pipeline._sol_schedule is not None and not dense
@@ -617,6 +620,7 @@ def test_other_requests_stay_at_full_resolution_by_default(monkeypatch, weights,
 def test_lowres_default_requests_cover_every_default_cell_of_the_loaded_weights(monkeypatch, weights):
     monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    pipeline.vsa_config = None  # main's sparse-attention config; None keeps dense attention
     pipeline._lowres_weights = lambda: weights
     pipeline.vae_config = SimpleNamespace(spatial_compression_ratio=16)
     pipeline.task = "t2va"
@@ -646,6 +650,7 @@ def test_lowres_default_requests_cover_every_default_cell_of_the_loaded_weights(
 def test_a_transformer_file_is_named_by_its_header_not_its_file_name(tmp_path):
     header = b'{"__metadata__":{"merge":"beta7 fix1"}}'
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    pipeline.vsa_config = None  # main's sparse-attention config; None keeps dense attention
     assert pipeline._lowres_weights() is None  # the plain weights
 
     pipeline.transformer_file = tmp_path / "10Eros_Max.safetensors"
@@ -661,5 +666,6 @@ def test_a_transformer_file_is_named_by_its_header_not_its_file_name(tmp_path):
 )
 def test_an_adapter_names_the_weights_only_as_its_clips_were_judged(strength, transformer_file, weights):
     pipeline = MiniMaxH3TurboPipeline.__new__(MiniMaxH3TurboPipeline)
+    pipeline.vsa_config = None  # main's sparse-attention config; None keeps dense attention
     pipeline.lora_strength, pipeline.transformer_file, pipeline._lora_digest = strength, transformer_file, "adapter"
     assert pipeline._lowres_weights() == weights

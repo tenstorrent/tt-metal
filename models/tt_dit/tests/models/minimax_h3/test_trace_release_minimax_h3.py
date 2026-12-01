@@ -65,7 +65,7 @@ def _fake_pipeline(*, trace_denoise):
         _ring_matmul_lofi=lambda job_kind, num_latent_frames: job_kind == "image",
     )
 
-    def device_metadata(layout, rung):
+    def device_metadata(layout, rung, vsa_geometry=None):
         raise _ReachedMetadata
 
     fake._device_metadata = device_metadata
@@ -81,6 +81,7 @@ def _denoise_until_metadata(
     fake, monkeypatch, expect_error, *, condition_rows=0, steps=8, switch=None, stops=_REACHED_METADATA, **request
 ):
     monkeypatch.setattr(pm, "build_slot_routing", lambda layout, roles: (None, ()))
+    monkeypatch.setattr(pm, "adaln_indices", lambda token_tags, row_slot: None)
     # The sampler is chosen before `_device_metadata`: a switch left set in the shell must not reach these tests.
     monkeypatch.delenv("MINIMAX_H3_SAMPLER", raising=False)
     if switch is not None:
@@ -89,6 +90,7 @@ def _denoise_until_metadata(
         num_condition_video_rows=condition_rows,
         num_condition_audio_rows=0,
         text_indices=torch.zeros(8),
+        token_tags=torch.zeros(8),
         sequence_length=1000,
         digest=lambda: b"",
     )

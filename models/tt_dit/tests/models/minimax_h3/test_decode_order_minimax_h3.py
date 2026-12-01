@@ -22,6 +22,7 @@ from ....pipelines.minimax_h3.policy import get_num_frames
 
 def _pipeline(coresident: bool, calls: list):
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    pipeline.vsa_config = None  # main's sparse-attention config; None keeps dense attention
     pipeline.coresident = coresident
     pipeline.dynamic_length = False
     pipeline.vae_residency_mode = "keep"
