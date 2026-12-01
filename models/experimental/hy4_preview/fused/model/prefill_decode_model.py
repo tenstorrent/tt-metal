@@ -305,6 +305,15 @@ class PrefillDecodeModel:
         # (short_work_mb / HY4_SHORT_WORK_MB) is the FIRST short stack's and grows with the rows for the next
         # (350 at 1,024 rows -> 700 at 2,048); or one value a short stack, "350,700".
         work_given = _ints(short_work_mb)
+        # HY4_SHORT_WORK=shared (off by default: "own"; NOT run on the board when written, goal50/pf/NOTES.md 18.2):
+        # a later stack's capture gets NO range of its own: its temporaries land in the DRAM that is free then, which
+        # is the first stack's work area (its capture's temporaries were freed there). Only one stack runs at a time
+        # and a pass writes its temporaries before it reads them, so the stacks' work areas may be the same DRAM,
+        # PROVIDED no capture leaves a buffer there (refused at the build) and no stack keeps state in a temporary
+        # between its passes (what the rungs must show: the long stack's rows across the other stacks' passes).
+        self.short_work_shared = os.environ.get("HY4_SHORT_WORK", "own") == "shared" and len(self.prefill_shorts) > 0
+        assert os.environ.get("HY4_SHORT_WORK", "own") in ("own", "shared"), os.environ.get("HY4_SHORT_WORK")
+        assert not self.short_work_shared or (prefill_long and short_caches == "shared"), "HY4_SHORT_WORK=shared"
         assert len(work_given) in (0, 1, len(self.prefill_shorts)), (short_work_mb, self.prefill_shorts)
         if len(work_given) == 1 and len(self.prefill_shorts) > 1:
             work_given = [work_given[0] * r // self.prefill_shorts[0] for r in self.prefill_shorts]
@@ -443,6 +452,8 @@ class PrefillDecodeModel:
             # (a second stack's capture works in a range of its own, as large: the pool leaves room for both)
             later = len(stack_rows) - 1
             need_later = [need] * later if not work_given else list(work_given)
+            if self.short_work_shared:  # (no range of their own: the pool takes that DRAM)
+                need_later = []
             if self.pooled:
                 stores = self._make_pool(stores, int(max_positions), pool_frames, need + sum(need_later))
             # A later stack's work area: a ballast holds it NOW, through the first capture (whose temporaries land
@@ -479,9 +490,43 @@ class PrefillDecodeModel:
                 )
                 self.pf = self.stacks[0]["pf"] = StackPrefill(runtime, caches, mesh_device, pb.MESH, trace=True)
                 trace_first = trace_region_mb(mesh_device)  # (the first stack's trace, the only one so far)
-                for i, (stack, work) in enumerate(zip(self.stacks[1:], self.work_reserves), start=1):
+                works = self.work_reserves if not self.short_work_shared else [None] * later
+                for i, (stack, work) in enumerate(zip(self.stacks[1:], works), start=1):
                     # A trace that does not fit its region is a fatal error at the capture's end: refused here.
                     self._trace_room(trace_first, trace_region_mb(mesh_device), len(self.stacks) - i, i)
+                    if work is None:  # HY4_SHORT_WORK=shared: in the DRAM that is free now (the first work area)
+                        view = RS.dram_view(mesh_device)
+                        have = view["largest"] * banks >> 20
+                        takes = int(self.capture_peak_mb * stack["rows"] / self.stacks[0]["rows"])
+                        assert have >= int(1.5 * takes) + 64, (
+                            f"prefill stack {i} ({stack['rows']} rows a pass), HY4_SHORT_WORK=shared: the largest free "
+                            f"DRAM block is {have} MB a chip and its capture takes about {takes} MB: "
+                            f"{int(1.5 * takes) + 64} MB are asked for"
+                        )
+                        held = set(RS.buffers(mesh_device, "DRAM"))
+                        with DramPeak(mesh_device) as peak:
+                            stack["bridge"].capture()
+                            ttnn.synchronize_device(mesh_device)
+                        left = sorted(set(RS.buffers(mesh_device, "DRAM")) - held)
+                        assert not left, (
+                            f"prefill stack {i}'s capture left {len(left)} DRAM buffers allocated; with "
+                            f"HY4_SHORT_WORK=shared they lie where every stack's passes write: {left[:6]}"
+                        )
+                        stack["pf"] = StackPrefill(
+                            stack["bridge"].runtime,
+                            stack["bridge"].kv_caches,
+                            mesh_device,
+                            pb.MESH,
+                            trace=True,
+                            enter=stack["bridge"].ccl,
+                        )
+                        logger.info(
+                            f"HY4_PDM prefill stack {i} ({stack['rows']} rows a pass): captured in the FIRST stack's "
+                            f"work area (HY4_SHORT_WORK=shared; the largest free block {have} MB a chip; its "
+                            f"temporaries took at least {peak.mb} MB, {peak.samples} samples; it left nothing "
+                            f"allocated); trace region after it: {trace_region(mesh_device)}"
+                        )
+                        continue
                     # A capture that runs out of DRAM leaves the trace open and the board down (2026-11-26 00:06;
                     # 2026-11-30 18:33, rung R1: a 4,096-row second stack in a range sized by the PASS's work area,
                     # 656 MB against the 672 MB a capture took). So the range is held against what the first
