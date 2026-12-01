@@ -243,10 +243,13 @@ def merge_heads(x: ttnn.Tensor) -> ttnn.Tensor:
 # ---------------------------------------------------------------- RoPE
 
 
-def fourier_rope_table(coords: torch.Tensor, head_dim: int) -> torch.Tensor:
+def fourier_rope_table(coords: torch.Tensor, head_dim: int, bands: torch.Tensor | None = None) -> torch.Tensor:
     """MAGI's ElementWiseFourierEmbed (inverse-frequency bands, `in_pixels=False`), host: coords [L, 9] = (t, h, w,
-    T, H, W, ref_T, ref_H, ref_W) -> [L, 6 * head_dim // 8] = (sin over (t, h, w) bands | cos ...)."""
-    bands = 1.0 / (10000.0 ** (torch.arange(0, head_dim // 8, 1, dtype=torch.int64).float() / (head_dim // 8)))
+    T, H, W, ref_T, ref_H, ref_W) -> [L, 6 * head_dim // 8] = (sin over (t, h, w) bands | cos ...). `bands`: the
+    checkpoint's `rope.bands` buffer if given, else the default inverse-frequency bands."""
+    if bands is None:
+        bands = 1.0 / (10000.0 ** (torch.arange(0, head_dim // 8, 1, dtype=torch.int64).float() / (head_dim // 8)))
+    bands = bands.float()
     xyz, sizes, refs = coords[:, :3].float(), coords[:, 3:6].float(), coords[:, 6:9].float()
     scales = (refs - 1) / (sizes - 1)
     scales[(refs == 1) & (sizes == 1)] = 1

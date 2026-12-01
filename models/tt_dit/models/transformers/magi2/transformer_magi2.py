@@ -20,6 +20,7 @@ from __future__ import annotations
 import math
 
 import torch
+from loguru import logger
 
 import ttnn
 
@@ -465,7 +466,8 @@ class PreviewSequence:
     video tokens (T, H, W) in raster order, then audio, then text, padded at the end for the sequence-parallel split.
     Holds the device RoPE tables and modality masks, which only depend on the shape."""
 
-    def __init__(self, layout: MeshLayout, video_thw: tuple[int, int, int], n_audio: int, n_text: int):
+    def __init__(self, layout: MeshLayout, video_thw: tuple[int, int, int], n_audio: int, n_text: int,
+                 rope_bands: torch.Tensor | None = None):  # fmt: skip
         t, h, w = video_thw
         self.layout, self.video_thw = layout, video_thw
         self.n_video, self.n_audio, self.n_text = t * h * w, n_audio, n_text
@@ -477,7 +479,7 @@ class PreviewSequence:
             get_coords((n_audio, 1, 1), (audio_ref_t, 1, 1)),
             get_coords((n_text, 1, 1), (1, 1, 1), offset_thw=(-n_text, 0, 0)),
         ])  # fmt: skip
-        self.rope = PartialRope(self.pad(fourier_rope_table(coords, HEAD_DIM)), HEAD_DIM, layout)
+        self.rope = PartialRope(self.pad(fourier_rope_table(coords, HEAD_DIM, rope_bands)), HEAD_DIM, layout)
         modality = torch.tensor([0] * self.n_video + [1] * n_audio + [2] * n_text + [-1] * (self.padded - self.n))
         self.masks = modality_masks(modality, layout)
         self.noisy_mask = ttnn.add(self.masks[0], self.masks[1])  # video and audio rows carry the diffusion time
@@ -508,6 +510,10 @@ class Magi2PreviewTransformer(Module):
         keep = torch.ones(1, 1, 1, HIDDEN * MHC_STREAMS)
         keep[..., :TIME_CHANNELS] = 0
         self.keep_cols = layout.replicated(keep)
+        self.rope_bands = None  # the checkpoint's pre_adapter.rope.bands, for PreviewSequence
+
+    def sequence(self, video_thw: tuple[int, int, int], n_audio: int, n_text: int) -> PreviewSequence:
+        return PreviewSequence(self.layout, video_thw, n_audio, n_text, rope_bands=self.rope_bands)
 
     @staticmethod
     def remap_router_bias(state: dict[str, torch.Tensor]) -> None:
@@ -533,6 +539,11 @@ class Magi2PreviewTransformer(Module):
                 with safe_open(path, framework="pt") as f:
                     state.update({k[len(prefix) :]: f.get_tensor(k) for k in keys if weight_map[k] == path})
             self.remap_router_bias(state)
+            if "rope.bands" in state:
+                self.rope_bands = state["rope.bands"].float().clone()
+                default = 1.0 / (10000.0 ** (torch.arange(HEAD_DIM // 8).float() / (HEAD_DIM // 8)))
+                diff = (self.rope_bands - default).abs().max().item() if self.rope_bands.shape == default.shape else -1
+                logger.info(f"checkpoint rope.bands {tuple(self.rope_bands.shape)}, max |diff| to default {diff:.3g}")
             module.load_torch_state_dict(state)
             used.update(keys)
         unused = sorted(set(weight_map) - used)

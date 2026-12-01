@@ -29,7 +29,7 @@ from loguru import logger
 import ttnn
 
 from ...models.transformers.magi2.layers_magi2 import MeshLayout
-from ...models.transformers.magi2.transformer_magi2 import Magi2PreviewTransformer, PreviewSequence
+from ...models.transformers.magi2.transformer_magi2 import Magi2PreviewTransformer
 from ...models.vae.vae_turbo_magi2 import TurboVAEDDecoder
 from ...parallel.config import ParallelFactor, VaeHWParallelConfig
 from ...parallel.manager import CCLManager
@@ -211,7 +211,7 @@ class Magi2Pipeline:
         gen = torch.Generator().manual_seed(seed)
         latent = torch.randn(1, c.z_dim, t_len, h, w, generator=gen)
         audio = torch.randn(1, n_audio, c.audio_channels, generator=gen)
-        seqs = [PreviewSequence(self.layout, (t_len, h, w), n_audio, x.shape[0]) for x in (text, null_text)]
+        seqs = [model.sequence((t_len, h, w), n_audio, x.shape[0]) for x in (text, null_text)]
         text_rows = [model.prepare_text(s, x) for s, x in zip(seqs, (text, null_text))]
         logger.info(f"preview: latent {tuple(latent.shape)}, {seqs[0].n} / {seqs[1].n} tokens (cond / uncond)")
 
