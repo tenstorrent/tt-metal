@@ -3,13 +3,20 @@
 
 import pytest
 import quasar.test_eltwise_binary_sfpu_quasar as _func
+from helpers.format_config import DataFormat
 from helpers.llk_params import (
     PERF_LOOP_FACTOR_QUASAR,
     PERF_RUN_TYPES_QUASAR,
     ApproximationMode,
     MathOperation,
 )
-from helpers.param_config import parametrize
+from helpers.param_config import (
+    generate_quasar_sfpu_format_variants,
+    input_output_formats,
+    parametrize,
+    quasar_sfpu_dest_acc_modes,
+    unique_quasar_sfpu_formats,
+)
 
 _PERF_AXES = dict(
     run_types=PERF_RUN_TYPES_QUASAR,
@@ -35,8 +42,24 @@ def _perf_approx_modes(mathop):
     return [ApproximationMode.No]
 
 
+# The functional sweep keeps one route per Dest and pack-source format, so Float16_b with a
+# 32-bit Dest and the Float16_b/Float32 mixes are folded into the Float32 rows. WH/BH time
+# those (FPU route) rows, so the perf sweeps keep every valid route.
+_FLOAT_PERF_VARIANTS = generate_quasar_sfpu_format_variants(
+    MathOperation.SfpuElwadd,
+    input_output_formats([DataFormat.Float16_b, DataFormat.Float32]),
+    full_format_route_sweep=True,
+)
+_FLOAT_PERF_SWEEP_AXES = {
+    "formats": unique_quasar_sfpu_formats(_FLOAT_PERF_VARIANTS),
+    "dest_acc": lambda formats: quasar_sfpu_dest_acc_modes(
+        _FLOAT_PERF_VARIANTS, formats
+    ),
+}
+
 _FLOAT_PERF_SWEEP = {
     **_func.FLOAT_SWEEP,
+    **_FLOAT_PERF_SWEEP_AXES,
     "approx_mode": _perf_approx_modes,
 }
 
@@ -118,6 +141,7 @@ def test_perf_eltwise_binary_sfpu_bf16_rne_quasar(
 
 _BCAST_PERF_SWEEP = {
     **_func.BCAST_SWEEP,
+    **_FLOAT_PERF_SWEEP_AXES,
 }
 
 
