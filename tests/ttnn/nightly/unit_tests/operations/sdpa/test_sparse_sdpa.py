@@ -321,7 +321,7 @@ def test_sparse_sdpa_perf_scaled_fp8_production(device, H):
 # ---- Report-only perf table: logs device time (median of 5 realtime-profiler samples) and the achieved
 #      DRAM bandwidth against peak, for production per-chip shapes (T=56320, TOPK 2048, k_chunk 128, all keys
 #      valid), with q and output in L1 as the sparse MLA passes them. cols=8 is the sparse MLA's attention grid
-#      beside the sparse KV push (whole tokens at S=160); None is the full grid. Add a pytest.param to profile a
+#      beside the sparse KV dispatch (whole tokens at S=160); None is the full grid. Add a pytest.param to profile a
 #      new shape. ----
 BH_DRAM_PEAK_GBPS = 512.0  # Blackhole p150: 8 GDDR6 channels
 

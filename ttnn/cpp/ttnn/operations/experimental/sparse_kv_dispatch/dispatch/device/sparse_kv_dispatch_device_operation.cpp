@@ -15,6 +15,13 @@ namespace ttnn::operations::experimental::sparse_kv_dispatch {
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 
+// Whether two buffers share no bytes: both are interleaved or sharded at one address in every bank, so they overlap
+// exactly when their per-bank ranges do (an L1 and a DRAM buffer never overlap).
+bool disjoint(const tt::tt_metal::Buffer* a, const tt::tt_metal::Buffer* b) {
+    return a->buffer_type() != b->buffer_type() || a->address() + a->aligned_size_per_bank() <= b->address() ||
+           b->address() + b->aligned_size_per_bank() <= a->address();
+}
+
 void check_semaphores(const SparseKvDispatchParams& p, tt::tt_metal::distributed::MeshDevice* mesh_device) {
     TT_FATAL(
         p.fence_semaphore && p.arrived_semaphore && p.barrier_semaphore && p.inbox_semaphore,
@@ -66,13 +73,21 @@ void validate_runtime(const SparseKvDispatchParams& p, const SparseKvDispatchInp
         t.output_tensor.logical_shape()[3],
         t.input_tensor.logical_shape()[3]);
     // arriving slices land in the inbox while this chip's senders still read the table: they must not overlap
-    const auto* tb = t.table.buffer();
-    const auto* ib = t.inbox.buffer();
+    TT_FATAL(disjoint(t.table.buffer(), t.inbox.buffer()), "sparse_kv_dispatch table and inbox must not overlap");
+    // writers fill the output while senders read the cache and the planners read the table, rank table, inbox, batch
+    // index and replay record
+    const auto* out = t.output_tensor.buffer();
+    TT_FATAL(disjoint(out, t.input_tensor.buffer()), "sparse_kv_dispatch output must not overlap the cache it reads");
+    for (const Tensor* x : {&t.table, &t.rank_table, &t.inbox}) {
+        TT_FATAL(
+            disjoint(out, x->buffer()), "sparse_kv_dispatch output must not overlap its table, rank table or inbox");
+    }
     TT_FATAL(
-        tb->buffer_type() != ib->buffer_type() ||  // (an L1 inbox and a DRAM table cannot overlap)
-            tb->address() + tb->aligned_size_per_bank() <= ib->address() ||
-            ib->address() + ib->aligned_size_per_bank() <= tb->address(),
-        "sparse_kv_dispatch table and inbox must not overlap");
+        !t.batch_index_tensor.has_value() || disjoint(out, t.batch_index_tensor->buffer()),
+        "sparse_kv_dispatch output must not overlap its batch_index_tensor");
+    TT_FATAL(
+        p.replay == 0 || disjoint(out, t.replay_buffer->buffer()),
+        "sparse_kv_dispatch output must not overlap its replay_buffer");
     const uint32_t cache_batch = t.input_tensor.padded_shape()[0];
     if (t.batch_index_tensor.has_value()) {
         TT_FATAL(

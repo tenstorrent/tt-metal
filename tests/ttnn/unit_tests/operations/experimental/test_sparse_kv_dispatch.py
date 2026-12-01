@@ -634,6 +634,21 @@ def test_dispatch_after_reshape(mesh_device, expect_error):
     _case_parts(mesh_device, "torus_xy", split_slabs=3, replay="no_replay", slabs=8, sp_axis=0)
 
 
+@run_for_blackhole()
+@pytest.mark.parametrize("device_params", [_TORUS_XY], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+def test_dispatch_rejects_overlap(mesh_device, expect_error):
+    """Writers fill the output while senders read the cache: an output aliasing the cache is refused on the host."""
+    n = mesh_device.get_num_devices()
+    max_rows = 4 * n * STRIPE
+    cache, width, dtype = _cache(mesh_device, 1, max_rows, "bf16", seed=1)
+    d = Dispatch(mesh_device, max_rows, width, dtype)
+    natural = np.full((n, STRIPE, TOPK), max_rows)
+    plan = d.plan(_indices(mesh_device, natural), chunk_start=max_rows - n * STRIPE)
+    with expect_error(RuntimeError, "output must not overlap the cache it reads"):
+        d(cache, plan, output_tensor=cache)
+
+
 def _traced_us(mesh_device, fn, n=10):
     fn()
     ttnn.synchronize_device(mesh_device)
