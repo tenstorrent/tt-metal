@@ -5222,6 +5222,28 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   measured). g_wo 768 x 5120 M=2048 DRAM 0.84 likewise. Re-measure the 2D writers' DRAM write rate (row 0 / column 0
   on NoC0, interior NoC1) and price it per writer class.
 
+- **NOC-Q1 (closed, no change).** BANDS activation sender in row 0: priced offline (live planner + `_cost_bands`, p02t03
+  and p01t01, 9 points; `fp_model/noc_answers/q1_row0.py`). Row 0 on NoC1 (west = old `far`, east end) +0..+64 % (one
+  group +0-3 %, two groups +1..+64 % from wrapped routes crossing the other tree); row 0 on NoC0 = the priced swap
+  +22..+104 % (NoC1 weights path-capped); a dedicated idle NoC0 sender (the only K1-legal NoC0 form) is bounded below by
+  its page path through the weight doors (P7 150 vs 35.4 cycles per page: d_q >= 17.9 µs vs 14.07 call). No candidate.
+  W1's measured 4-48 % (start vs far) agrees. Keep `AMM_ACT_CORNER=start`.
+- **BSM5-1 (narrowed): GDDR bank conflicts ruled out for qsa_qg c3.** Command-level GDDR6 model (2 x 16-bit channels, 16
+  banks / 4 BG, 4 KB page, JESD250 / K4Z80325BC timing; `fp_model/noc_answers/gddr_bank.py`) over mapping and look-ahead
+  families: every family that runs the measured bf16_hifi2 M=128 P1c1 (4 strips 512 KB apart, 16 KB, served evenly, full
+  rate on every door, 239569) at its measured rate serves qsa c3 even at 46.9-47.3 B/clk (<= 1 % loss vs the slow doors'
+  10-16 %). Families that would split qsa c3 (no hash, <= 8 KB look-ahead) would also run that c1 ~9 % slow: refuted. The
+  2 KB-stagger probe would not discriminate (needs >= 8-16 KB) and is not needed. Remaining lead: service-order-dependent
+  NoC terms (one response at a time per door, `DOOR_KRESP`; request FIFOs, N10); next step a `_noc.Sim` replay of one
+  qsa c3 door with even vs parking-lot service.
+- **NOC-Q3 (record).** Flow control and deadlock, from the ISA: VC held until the tail crosses; 8-flit buffers (X9) so a
+  66-flit packet holds ~8-9 links; same-VC packets wait whole packets even on idle links, different VCs interleave;
+  dimension order removes cross-axis cycles and the dateline bit (README "Virtual channels", NOC_NODE_ID bits 26 / 27)
+  breaks ring cycles; flip points not documented for BH (inferred rule N10). Request / response classes keep protocol
+  deadlock out of routers; BH-76 is the endpoint case. Hangs classified: K17 malformed request, BH-76 endpoint protocol
+  deadlock, X9-4 suspected BH-76 class, K2 NIU self-deadlock, K3 / K5 software-owned hold / broadcast deadlock, K6 flit
+  loss; M1 slowdowns drain. Animated in the Atlas "Stalls and deadlock" section.
+
 ## 5. Contradictions between sources (latest state)
 
 | # | Topic | Conflict | Latest / resolution |
