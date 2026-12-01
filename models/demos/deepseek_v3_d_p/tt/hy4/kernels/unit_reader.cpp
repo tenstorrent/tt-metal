@@ -84,6 +84,9 @@ void kernel_main() {
         noc_async_read(get_noc_addr_from_bank_id<true>(0, regions_addr), l1 + experts_page, experts_page);
         noc_async_read(get_noc_addr_from_bank_id<true>(0, table_addr), l1 + 2 * experts_page, 64);
         noc_async_read_barrier();
+        // (this processor reads the three pages itself, at the same L1 address every launch: what it cached of the
+        // previous launch's pages must go, as in the module's other kernels that read NoC-written L1)
+        invalidate_l1_cache();
         volatile tt_l1_ptr uint32_t* counts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1);
         volatile tt_l1_ptr uint32_t* regions = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1 + experts_page);
         const uint32_t base = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1 + 2 * experts_page);
