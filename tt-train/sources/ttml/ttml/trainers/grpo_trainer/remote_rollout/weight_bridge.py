@@ -18,7 +18,8 @@ import ttnn
 from ttnn import distributed_context_recv_bytes as _mpi_recv_bytes
 from ttnn import distributed_context_send_bytes as _mpi_send_bytes
 
-from .transport import recv_frame, recv_weight_dict, send_frame, send_weight_dict
+from .transport import recv_frame, send_frame
+from .weight_wire import build_manifest, entry_messages, read_manifest, receive_entries
 
 
 SENDER_RANK: int = 0
@@ -71,80 +72,8 @@ def _handshake(role: str, peer_rank: int) -> None:
         _mpi_send_bytes(_HANDSHAKE_PAYLOAD, peer_rank, _HANDSHAKE_TAG_FROM_RECEIVER)
 
 
-def _shape_to_list(shape) -> List[int]:
-    return [int(d) for d in shape]
-
-
-def _is_fully_replicated(tensor: "ttnn.Tensor") -> bool:
-    placements = tensor.tensor_topology().placements()
-    return all(isinstance(p, ttnn.PlacementReplicate) for p in placements)
-
-
-def _validate_source_tensor(key: str, tensor: "ttnn.Tensor") -> None:
-    """Enforce the ``Transformer.update_weights`` input contract before the wire."""
-    if tensor.dtype != ttnn.bfloat16:
-        raise ValueError(
-            f"WeightBridge: tensor {key!r} has dtype={tensor.dtype}, expected ttnn.bfloat16 "
-            "(Transformer.update_weights requires bfloat16)."
-        )
-    if tensor.layout != ttnn.TILE_LAYOUT:
-        raise ValueError(f"WeightBridge: tensor {key!r} has layout={tensor.layout}, expected ttnn.TILE_LAYOUT.")
-    if tensor.memory_config() != ttnn.DRAM_MEMORY_CONFIG:
-        raise ValueError(
-            f"WeightBridge: tensor {key!r} is not in DRAM_MEMORY_CONFIG "
-            f"(memory_config={tensor.memory_config()}). Move the parameter to DRAM-interleaved before "
-            "sending; sharded L1 is not supported."
-        )
-    if not _is_fully_replicated(tensor):
-        placements = tensor.tensor_topology().placements()
-        raise ValueError(
-            f"WeightBridge: tensor {key!r} is not fully replicated across the mesh (placements={placements}). "
-            "The bridge only supports replicated weights; on the sender this typically means TP/CP is enabled -- "
-            "use DDP-only (line topology like [1, N])."
-        )
-
-
-def _manifest_entries(weights: dict, keys: List[str]) -> List[dict]:
-    return [
-        {
-            "key": k,
-            "shape": _shape_to_list(weights[k].shape),
-            "dtype": weights[k].dtype.name,
-            "layout": weights[k].layout.name,
-        }
-        for k in keys
-    ]
-
-
-def _send_manifest(peer_rank: int, weights: dict, keys: List[str]) -> None:
-    """Send a length-prefixed JSON manifest (per-key shape/dtype/layout)."""
-    body = json.dumps({"version": 1, "entries": _manifest_entries(weights, keys)}).encode("utf-8")
-    send_frame(_mpi_send_bytes, body, peer_rank, _MANIFEST_LEN_TAG, _MANIFEST_BODY_TAG)
-
-
-def _recv_manifest(peer_rank: int) -> dict:
-    return json.loads(recv_frame(_mpi_recv_bytes, peer_rank, _MANIFEST_LEN_TAG, _MANIFEST_BODY_TAG).decode("utf-8"))
-
-
-def _device0_to_host(tensor: "ttnn.Tensor", cq_id: Optional[int] = None):
-    """Bring device 0's (replicated) copy of ``tensor`` to host as torch."""
-    return ttnn.to_torch(ttnn.get_device_tensors(tensor)[0], cq_id=cq_id)
-
-
-def _replicate_from_host(host_tensor, device: "ttnn.MeshDevice") -> "ttnn.Tensor":
-    """Materialise ``host_tensor`` replicated across ``device`` (bf16/TILE/DRAM)."""
-    return ttnn.from_torch(
-        host_tensor,
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.replicate_tensor_to_mesh_mapper(device),
-    )
-
-
 class WeightBridge(ABC):
-    """Cross-rank transport for a replicated HF-keyed weight dict.
+    """Cross-rank transport for an HF-keyed weight dict in the format of WEIGHT_TRANSFER.md §4.
 
     Lifecycle: construct -> ``connect()`` (both ranks) -> ``send_weights``
     (sender) / ``receive_weights`` (receiver), paired the same number of
@@ -157,7 +86,7 @@ class WeightBridge(ABC):
 
     @abstractmethod
     def send_weights(self, weights: dict[str, "ttnn.Tensor"]) -> None:
-        """Sender only: send the replicated weight dict to the receiver."""
+        """Sender only: send the weight dict to the receiver."""
 
     @abstractmethod
     def receive_weights(self) -> List[dict[str, "ttnn.Tensor"]]:
@@ -213,21 +142,23 @@ class HostWeightBridge(WeightBridge):
     def send_weights(self, weights: dict[str, "ttnn.Tensor"]) -> None:
         if self._role != _ROLE_SENDER:
             raise RuntimeError("HostWeightBridge.send_weights called on a receiver.")
-        keys = sorted(weights.keys())
-        _send_manifest(self._peer_rank, weights, keys)
-        send_weight_dict(_mpi_send_bytes, weights, _device0_to_host, self._peer_rank, _WEIGHT_LEN_TAG, _WEIGHT_BLOB_TAG)
+        manifest = build_manifest(weights, self._mesh.shape)
+        body = json.dumps(manifest).encode("utf-8")
+        send_frame(_mpi_send_bytes, body, self._peer_rank, _MANIFEST_LEN_TAG, _MANIFEST_BODY_TAG)
+        for entry in manifest["entries"]:
+            for blob in entry_messages(weights[entry["key"]], entry):
+                send_frame(_mpi_send_bytes, blob, self._peer_rank, _WEIGHT_LEN_TAG, _WEIGHT_BLOB_TAG)
 
     def receive_weights(self) -> List[dict[str, "ttnn.Tensor"]]:
         if self._role != _ROLE_RECEIVER:
             raise RuntimeError("HostWeightBridge.receive_weights called on a sender.")
-        manifest = _recv_manifest(self._peer_rank)
+        body = recv_frame(_mpi_recv_bytes, self._peer_rank, _MANIFEST_LEN_TAG, _MANIFEST_BODY_TAG)
+        manifest = read_manifest(body, self._targets)
+        recv = lambda: recv_frame(_mpi_recv_bytes, self._peer_rank, _WEIGHT_LEN_TAG, _WEIGHT_BLOB_TAG)
         dicts: List[dict[str, ttnn.Tensor]] = [{} for _ in self._targets]
-        entries = recv_weight_dict(
-            _mpi_recv_bytes, manifest["entries"], self._peer_rank, _WEIGHT_LEN_TAG, _WEIGHT_BLOB_TAG
-        )
-        for entry, host_tensor in entries:
-            for i, target in enumerate(self._targets):
-                dicts[i][entry["key"]] = _replicate_from_host(host_tensor, target)
+        for entry, hosts in receive_entries(manifest, recv, self._targets):
+            for d, host, target in zip(dicts, hosts, self._targets):
+                d[entry["key"]] = host.to(target, ttnn.DRAM_MEMORY_CONFIG)
         return dicts
 
     def barrier(self) -> None:

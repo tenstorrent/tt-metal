@@ -33,13 +33,8 @@ from ttnn import distributed_context_send_bytes as _mpi_send_bytes
 from ..distributed import exit_on_error
 from ..grpo_trainer import RolloutSampler
 from ..rollout_batch_source import encode_rollout
-from .weight_bridge import (
-    TTML_RANK,
-    TTT_RANK,
-    WeightBridge,
-    _require_distributed_context,
-    _validate_source_tensor,
-)
+from .weight_bridge import TTML_RANK, TTT_RANK, WeightBridge, _require_distributed_context
+from .weight_wire import validate_source_tensor
 
 OP_GENERATE: int = 22001
 OP_SHUTDOWN: int = 22002
@@ -186,7 +181,7 @@ class MPIRolloutClient:
         if not 0 <= version < 2**32:
             raise ValueError(f"weight version {version} must be in [0, 2**32) to fit the u32 header field")
         for k in sorted(hf_dict):
-            _validate_source_tensor(k, hf_dict[k])
+            validate_source_tensor(k, hf_dict[k])
         hdr = struct.pack(_HEADER_FMT, OP_REQUEST_TRANSFER, 0, version)
         with exit_on_error():
             _mpi_send_bytes(hdr, self.peer_rank, _INFER_REQ_HDR_TAG)

@@ -17,6 +17,7 @@ from ttml.parallel import TPStrategy
 from ttml.trainers.grpo_trainer.distributed import resolve_batch_layout
 from ttml.trainers.grpo_trainer.grpo_trainer import policy_nlog_probs
 from ttml.trainers.grpo_trainer.grpo_ttml_model import weights_ref_hf_dict
+from ttml.trainers.grpo_trainer.remote_rollout import weight_wire
 
 pytestmark = pytest.mark.requires_device
 
@@ -153,4 +154,59 @@ def test_export_shards_are_hf_chunks(tp_mesh):
         assert _shard_dim(tensor) == dim, key
         for d, chunk in enumerate(np.split(full, tp, axis=dim)):
             np.testing.assert_array_equal(_device_block(tensor, d), chunk, err_msg=f"{key} device {d}")
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+
+
+def _hf_shape(key: str):
+    name = key.rsplit(".", 2)[-2]
+    shapes = {
+        "q_proj": (HIDDEN, HIDDEN),
+        "k_proj": (KV_DIM, HIDDEN),
+        "v_proj": (KV_DIM, HIDDEN),
+        "o_proj": (HIDDEN, HIDDEN),
+        "gate_proj": (INTERMEDIATE, HIDDEN),
+        "up_proj": (INTERMEDIATE, HIDDEN),
+        "down_proj": (HIDDEN, INTERMEDIATE),
+        "lm_head": (VOCAB, HIDDEN),
+        "embed_tokens": (VOCAB, HIDDEN),
+    }
+    return [1, 1, *shapes.get(name, (1, HIDDEN))]
+
+
+def test_manifest_of_the_tp_export(tp_mesh):
+    tp = tp_mesh.axis_size("tp")
+    device = ttml.autograd.AutoContext.get_instance().get_device()
+    manifest = weight_wire.build_manifest(weights_ref_hf_dict(tiny_tp_llama()), device.shape)
+
+    weight_wire.check_manifest(manifest, list(device.shape))
+    for e in manifest["entries"]:
+        want = _hf_shape(e["key"])
+        if e["placement"] == "replicated":
+            assert e["shape"] == want, e["key"]
+            continue
+        want[e["shard_dim"]] //= tp
+        assert e["shard_shape"] == want, e["key"]
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+
+
+def test_wire_round_trip_on_one_mesh(tp_mesh):
+    """The messages of the TP export, received as HostWeightBridge (``to``) and ThreadedWeightBridge (pads) do."""
+    device = ttml.autograd.AutoContext.get_instance().get_device()
+    exported = weights_ref_hf_dict(tiny_tp_llama())
+    manifest = weight_wire.build_manifest(exported, device.shape)
+    messages = iter([m for e in manifest["entries"] for m in weight_wire.entry_messages(exported[e["key"]], e)])
+
+    for e, (host,) in weight_wire.receive_entries(manifest, lambda: next(messages), [device]):
+        moved = host.to(device, ttnn.DRAM_MEMORY_CONFIG)
+        pad = ttnn.allocate_tensor_on_device(
+            ttnn.Shape(weight_wire.local_shape(e)), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+        )
+        ttnn.copy_host_to_device_tensor(host, pad)
+        source = exported[e["key"]]
+        for received in (moved, pad):
+            assert _shard_dim(received) == _shard_dim(source), e["key"]
+            for d in range(device.get_num_devices()):
+                np.testing.assert_array_equal(
+                    _device_block(received, d), _device_block(source, d), err_msg=f"{e['key']} device {d}"
+                )
     ttml.autograd.AutoContext.get_instance().reset_graph()

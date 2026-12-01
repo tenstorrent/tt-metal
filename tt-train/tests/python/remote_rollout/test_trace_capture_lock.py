@@ -19,7 +19,8 @@ import ttnn
 
 from _loopback import LoopbackContext
 from ttml.trainers.grpo_trainer.remote_rollout import threaded_weight_bridge as twb
-from ttml.trainers.grpo_trainer.remote_rollout.transport import _torch_save_bytes, send_frame
+from ttml.trainers.grpo_trainer.remote_rollout.transport import send_frame
+from ttml.trainers.grpo_trainer.remote_rollout.weight_wire import torch_save_bytes
 from ttml.trainers.grpo_trainer.remote_rollout.weight_bridge import TTML_RANK, TTT_RANK
 
 pytestmark = pytest.mark.requires_device
@@ -53,7 +54,7 @@ def test_receiver_writes_wait_for_trace_capture(monkeypatch):
         entry = {"key": "w", "shape": SHAPE, "dtype": "BFLOAT16", "layout": "TILE"}
         manifest = json.dumps({"weight_version": 1, "entries": [entry]}).encode()
         send(manifest, twb._TAG_MANIFEST_LEN, twb._TAG_MANIFEST_BODY)
-        weight = _torch_save_bytes(torch.full(SHAPE, 2.0, dtype=torch.bfloat16))
+        weight = torch_save_bytes(torch.full(SHAPE, 2.0, dtype=torch.bfloat16))
         send(weight, twb._TAG_WEIGHT_LEN, twb._TAG_WEIGHT_BODY)
         deadline = time.monotonic() + 60
         while not twb._capture_lock._waiters:
