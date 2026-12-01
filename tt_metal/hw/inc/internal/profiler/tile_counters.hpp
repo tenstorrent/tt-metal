@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "api/debug/waypoint.h"
 #include "internal/profiler/noc_counters.hpp"
 #include "internal/profiler/router_counters.hpp"
 
@@ -28,12 +29,14 @@
 // The window spans the launch, so the BRISC kernel waits for NCRISC and the TRISCs as the firmware does after it.
 inline __attribute__((always_inline)) void tile_counters_wait_for_launch() {
     auto* sync = reinterpret_cast<volatile tt_l1_ptr subordinate_map_t*>(GET_MAILBOX_ADDRESS_DEV(subordinate_sync.map));
+    WAYPOINT("NTW");
     while (sync->all != RUN_SYNC_MSG_ALL_SUBORDINATES_DONE) {
 #if defined(ARCH_WORMHOLE)
         asm volatile("nop; nop; nop; nop; nop");
 #endif
         invalidate_l1_cache();
     }
+    WAYPOINT("NTD");
 }
 #define TileCountersWaitForLaunch() tile_counters_wait_for_launch()
 #else
