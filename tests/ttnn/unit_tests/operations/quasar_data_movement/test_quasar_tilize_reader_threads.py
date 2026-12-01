@@ -8,15 +8,17 @@ Edge-path coverage for `ttnn.tilize` on Quasar (interleaved input, default multi
 WHAT IT COVERS
 --------------
 On Quasar this program spreads the row reads of a block (one block = one row of tiles across the tensor width)
-over 1, 2 or 4 data-movement cores, and writes each finished block with one barrier. The reader count is the
-smaller of two limits: what the blocks held in flight leave of L1, and how many blocks a core has to read.
-The cases walk both limits:
+over 1, 2 or 4 data-movement cores, each waiting on its own NoC transaction ID, and writes each finished block
+with one barrier. The reader count is the smallest of three limits: what the blocks held in flight leave of L1,
+how many blocks a core has to read, and 2 when the input is in DRAM. The cases walk the limits:
 
-  - 1, 2, 3, 4 and 8 blocks per core, which ask for 1, 2, 2, 4 and 4 readers;
-  - a last core that holds 3 blocks while the program runs 4 readers;
+  - 1, 2, 3, 4 and 8 blocks per core, which ask for 1, 2, 2, 4 and 4 readers from L1 and 1, 2, 2, 2 and 2 from
+    DRAM;
+  - a last core that holds 3 blocks while the other cores hold 4;
   - rows wide enough that L1 allows only 2 readers, or only 1, however many blocks there are;
-  - float32 and int32, whose tiles are twice the size of bfloat16 tiles;
-  - input and output in L1 instead of DRAM.
+  - float32 and int32, whose tiles are twice the size of bfloat16 tiles.
+
+The block-count and data-type cases run with the tensors in DRAM and in L1, so both reader limits are reached.
 
 Tensor heights follow the device grid, so every case gives each core the stated number of blocks on the
 2-cluster CI grid (TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2") and on a full grid alike.
@@ -72,8 +74,11 @@ def _run_tilize(device, blocks_per_core, last_core_blocks, width_tiles, dtype, m
 
 
 # (blocks on every core but the last, blocks on the last core, block width in tiles)
-_FOUR_READERS = (4, 4, 4)
+_FOUR_BLOCKS = (4, 4, 4)
 _LAST_CORE_SHORT = (4, 3, 8)
+_MEMORY_CONFIGS = pytest.mark.parametrize(
+    "memory_config", [ttnn.DRAM_MEMORY_CONFIG, L1_INTERLEAVED], ids=["dram", "l1"]
+)
 
 
 @pytest.mark.parametrize(
@@ -82,13 +87,14 @@ _LAST_CORE_SHORT = (4, 3, 8)
         pytest.param(1, 1, 2, id="1_block_per_core"),
         pytest.param(2, 2, 4, id="2_blocks_per_core"),
         pytest.param(3, 3, 4, id="3_blocks_per_core"),
-        pytest.param(*_FOUR_READERS, id="4_blocks_per_core"),
+        pytest.param(*_FOUR_BLOCKS, id="4_blocks_per_core"),
         pytest.param(8, 8, 2, id="8_blocks_per_core"),
         pytest.param(*_LAST_CORE_SHORT, id="last_core_3_blocks_of_4"),
     ],
 )
-def test_quasar_tilize_blocks_per_core(device, blocks_per_core, last_core_blocks, width_tiles):
-    _run_tilize(device, blocks_per_core, last_core_blocks, width_tiles, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG)
+@_MEMORY_CONFIGS
+def test_quasar_tilize_blocks_per_core(device, blocks_per_core, last_core_blocks, width_tiles, memory_config):
+    _run_tilize(device, blocks_per_core, last_core_blocks, width_tiles, ttnn.bfloat16, memory_config)
 
 
 @pytest.mark.parametrize(
@@ -106,20 +112,10 @@ def test_quasar_tilize_wide_rows(device, width_tiles):
 @pytest.mark.parametrize(
     "blocks_per_core, last_core_blocks, width_tiles",
     [
-        pytest.param(*_FOUR_READERS, id="4_blocks_per_core"),
+        pytest.param(*_FOUR_BLOCKS, id="4_blocks_per_core"),
         pytest.param(*_LAST_CORE_SHORT, id="last_core_3_blocks_of_4"),
     ],
 )
-def test_quasar_tilize_32bit(device, blocks_per_core, last_core_blocks, width_tiles, dtype):
-    _run_tilize(device, blocks_per_core, last_core_blocks, width_tiles, dtype, ttnn.DRAM_MEMORY_CONFIG)
-
-
-@pytest.mark.parametrize(
-    "blocks_per_core, last_core_blocks, width_tiles",
-    [
-        pytest.param(1, 1, 2, id="1_block_per_core"),
-        pytest.param(*_LAST_CORE_SHORT, id="last_core_3_blocks_of_4"),
-    ],
-)
-def test_quasar_tilize_l1(device, blocks_per_core, last_core_blocks, width_tiles):
-    _run_tilize(device, blocks_per_core, last_core_blocks, width_tiles, ttnn.bfloat16, L1_INTERLEAVED)
+@_MEMORY_CONFIGS
+def test_quasar_tilize_32bit(device, blocks_per_core, last_core_blocks, width_tiles, dtype, memory_config):
+    _run_tilize(device, blocks_per_core, last_core_blocks, width_tiles, dtype, memory_config)

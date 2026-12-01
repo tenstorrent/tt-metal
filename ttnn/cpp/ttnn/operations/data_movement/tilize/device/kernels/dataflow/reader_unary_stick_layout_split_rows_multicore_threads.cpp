@@ -33,6 +33,13 @@ void kernel_main() {
     const uint32_t my_thread = get_my_thread_id();
     const uint32_t num_threads = get_num_threads();
 
+    // Every DM hart of a cluster starts with transaction ID 0, and a read barrier waits until the cluster's NIU
+    // has acknowledged every ID-0 request, whichever hart issued it. Each reader thread therefore tags its reads
+    // with an ID of its own and waits on that ID only, so one thread's barrier does not wait for the others'
+    // blocks. The ID register is sticky, so it is put back to 0 before the kernel returns.
+    const uint32_t trid = my_thread + 1;
+    noc_async_read_set_trid(trid);
+
     const auto s = TensorAccessor(tensor::src);
 
     Noc noc;
@@ -55,7 +62,8 @@ void kernel_main() {
                 l1_write_addr += width_size;
             }
         }
-        noc.async_read_barrier();
+        noc.async_read_barrier<NocOptions::TXN_ID>({.trid = trid});
         dfb_in0.push_back(num_tiles_per_block);
     }
+    noc_async_read_set_trid(0);
 }
