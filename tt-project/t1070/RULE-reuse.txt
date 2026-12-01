@@ -71,3 +71,24 @@ What follows (decided now):
 Also recorded, not a cell: what a second request pays over `off` (the readback); at 10 s the same bytes as job 784;
 each arm's section and forward times (the split at 10 s and at 4 s for order o350). A time difference under the
 spread of an arm's steady clips is not a finding.
+
+Round 2 outcome (written 20:17 PST 2026-11-30, after jobs 799 and 802 ended).
+
+Job 799 (reuse10, 292 s) and job 802 (reuse4, 170 s) each ran all 20 clips, exit 0. Each job's verdict.json says
+"pass": false on one check of the driver, "the encoder ran exactly where it must, and only a second request read its
+encode back"; every other check is true in both. That check was miscoded: the driver counted every
+`local_device_to_torch` call of a clip and compared the count with 0 (1 for a `second` clip), but the pipeline itself
+makes two such calls at the end of every clip (the video and the audio latents). So it failed on every clip, the
+`off` clips too, where MINIMAX_H3_PROMPT_REUSE=0 returns before any readback of the encode. The recorded rows decide
+the cell as the rule words it: every warm, off, first, hit, two and one clip made 2 calls, every `second` clip 3 (the
+extra one first, 0.040-0.046 s at 10 s, 0.039-0.056 s at 4 s); the pipeline held no kept encode after warm, off and
+first clips and one from the first `second` clip on; the encode and reuse flags are as the rule says.
+`rejudge_reuse.py <job folder>` recomputes that one check from results.jsonl and writes verdict-rejudged.json beside
+the untouched verdict.json: "pass": true for both jobs.
+
+Cells: 10 s: reuse-same-bytes pass, reuse-skips-encoder pass (re-judged, above), reuse-first-free pass (+0.020 s,
+limit 0.05), reuse-faster pass (0.290 s against spreads of 0.042 and 0.077 s), same-on-every-device pass (32 devices,
+0 differ). 4 s: the same five pass (first -0.001 s; hit 0.354 s shorter against spreads of 0.059 and 0.100 s).
+By the rule: the reuse lands on ltx-rt on by default after its review (review of aa4c97ba9e6b: pass).
+Not a cell: a second request pays 0.051 s (10 s) and 0.045 s (4 s) over off; at 10 s off, hit, two and one are the
+same bytes as job 784's clips.
