@@ -560,10 +560,11 @@ class RouterBank(NamedTuple):
 class RouterTable(NamedTuple):
     banks: List[RouterBank]
     num_nocs: int
-    counter_bits: int
-    count_kind: (
-        str  # NONE, HEAD_FLIT (a packet per count) or ALL_FLIT (a flit per count)
-    )
+    counter_bits: int  # width of one captured counter value
+    count_kind: str  # NONE, HEAD_FLIT (a packet per count) or UNKNOWN (not measured)
+    regs_base: int  # ROUTER_REGS_BASE, the NoC register space of the tile
+    noc_stride: int  # ROUTER_NOC_STRIDE, bytes between NoC 0 and NoC 1
+    vc_stride: int  # ROUTER_VC_STRIDE, bytes between two virtual channels of a bank
 
 
 class RouterOption(NamedTuple):
@@ -621,9 +622,23 @@ def router_counter_table(arch, include_dir=None) -> RouterTable:
     kind = re.search(r"\bCOUNT_KIND\s*=\s*CountKind::(\w+)", text)
     if kind is None:
         raise ValueError(f"{header}: COUNT_KIND not found")
-    bits = _noc_constant(text, "COUNTER_BITS", header) if banks else 0
+    const = {
+        n: _noc_constant(text, n, header) if banks else 0
+        for n in (
+            "COUNTER_BITS",
+            "ROUTER_REGS_BASE",
+            "ROUTER_NOC_STRIDE",
+            "ROUTER_VC_STRIDE",
+        )
+    }
     return RouterTable(
-        banks, _noc_constant(text, "ROUTER_NOCS", header), bits, kind.group(1)
+        banks,
+        _noc_constant(text, "ROUTER_NOCS", header),
+        const["COUNTER_BITS"],
+        kind.group(1),
+        const["ROUTER_REGS_BASE"],
+        const["ROUTER_NOC_STRIDE"],
+        const["ROUTER_VC_STRIDE"],
     )
 
 

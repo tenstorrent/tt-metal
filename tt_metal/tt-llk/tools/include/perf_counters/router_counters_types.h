@@ -29,8 +29,8 @@ enum class RouterPort : std::uint8_t
 enum class CountKind : std::uint8_t
 {
     NONE = 0,
-    HEAD_FLIT, // one count per packet (a 2 KiB write counted once)
-    ALL_FLIT,  // one count per flit of any type; not measured
+    HEAD_FLIT, // one count per packet
+    UNKNOWN,   // not measured, so a count is not known to be flits, packets or anything else
 };
 
 // One bank is the 16 virtual channel counters of one port.

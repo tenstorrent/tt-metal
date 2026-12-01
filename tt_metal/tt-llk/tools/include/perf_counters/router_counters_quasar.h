@@ -11,6 +11,7 @@
 #include "perf_counters/router_counters_types.h"
 
 // Quasar: 32-bit counters on four output and four input ports. Not measured on silicon.
+// noc_parameters.h is authoritative for these values; test_registers_match_the_metal_noc_headers guards this copy.
 
 namespace llk::perf::router
 {
@@ -20,7 +21,7 @@ inline constexpr std::uint32_t ROUTER_NOC_STRIDE = 0x10000;
 inline constexpr std::uint32_t ROUTER_NOCS       = 1;
 inline constexpr std::uint32_t ROUTER_VC_STRIDE  = 4;
 inline constexpr std::uint32_t COUNTER_BITS      = 32;
-inline constexpr CountKind COUNT_KIND            = CountKind::ALL_FLIT;
+inline constexpr CountKind COUNT_KIND            = CountKind::UNKNOWN;
 
 // clang-format off
 inline constexpr std::array<Bank, 8> router_banks = {
