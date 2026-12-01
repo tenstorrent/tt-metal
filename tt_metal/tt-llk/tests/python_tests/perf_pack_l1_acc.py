@@ -6,17 +6,10 @@ from helpers.param_config import parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES
 from test_pack_l1_acc import PACK_L1_ACC_SWEEP, _run_pack_l1_acc_test
 
-# The Quasar pack-L1-accumulate perf sweep runs [512, 64] and [192, 512] (quasar/test_pack_l1_acc_quasar.py).
-# WH/BH add them to the functional sizes so both architectures launch a common point.
-PERF_PACK_L1_ACC_SWEEP = {
-    **PACK_L1_ACC_SWEEP,
-    "input_dimensions": [*PACK_L1_ACC_SWEEP["input_dimensions"], [512, 64], [192, 512]],
-}
-
 
 @pytest.mark.perf
 @parametrize(
-    **PERF_PACK_L1_ACC_SWEEP,
+    **PACK_L1_ACC_SWEEP,
     run_types=[ALL_PERF_RUN_TYPES],
     loop_factor=[32],
 )

@@ -13,13 +13,10 @@ from test_eltwise_unary_datacopy import (
 
 
 def _perf_input_dimensions(dest_acc, tile_dimensions):
-    """The functional sizes plus, for 32x32 tiles, the dest-full tall and wide blocks.
+    """The functional sizes plus the dest-full blocks for 32x32 tiles, as on Quasar.
 
-    The Quasar datacopy perf sweep launches the dest-full blocks
-    (quasar/perf_eltwise_unary_datacopy_quasar.py), so adding them here gives both
-    architectures common input_dimensions. The functional sizes stay for the multi-block case.
-    The partial tiles (16x16, 16x32) keep the functional sizes: the kernel's block count
-    divides by zero for the 16-wide dest-full blocks.
+    The 16-wide partial tiles keep the functional sizes: the kernel's block count
+    divides by zero for their dest-full blocks.
     """
     if list(tile_dimensions) != [32, 32]:
         return DATACOPY_SWEEP["input_dimensions"]
