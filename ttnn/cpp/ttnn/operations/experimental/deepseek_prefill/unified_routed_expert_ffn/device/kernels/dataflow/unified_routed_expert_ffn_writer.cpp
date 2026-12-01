@@ -146,6 +146,20 @@ void kernel_main() {
     constexpr uint32_t d_out_subblock_w_tail = get_compile_time_arg_val(32);
     using GuRuns = unified_routed_expert_ffn::WeightRuns<GU_SHARD_W>;
     using DRuns = unified_routed_expert_ffn::WeightRuns<D_SHARD_W>;
+    // The K-block of a core's ONE interleaved gate / up tile column as one NoC transaction (weights DRAM-interleaved
+    // with as many tile columns as DRAM banks: tile (k, n) is page (N * k + n) = bank n at k * tile bytes, so the
+    // block's tiles are consecutive in one bank in the order the L1 block wants them; the reads are issue-bound).
+    // GU_K_RUNS: the program factory's define (HY4_URE_K_RUNS; it checks the layout). kGuKRunsAuto: the EXPERIMENT
+    // of goal50/pf (2026-12-01): the kernel takes the path itself from its own compile-time shape, for a build
+    // whose factory does not know the switch; only the Hy4 sliced layers have this shape (N = 8 tiles, one a core).
+    constexpr bool kGuKRunsAuto = true;
+#ifdef GU_K_RUNS
+    static_assert(GU_SHARD_W == 0 && per_core_N_gu == 1, "GU_K_RUNS: one interleaved tile column a core");
+    constexpr bool gu_k_runs = true;
+#else
+    constexpr bool gu_k_runs =
+        kGuKRunsAuto && GU_SHARD_W == 0 && per_core_N_gu == 1 && N_gate_tiles_full == NUM_DRAM_BANKS;
+#endif
 
     // This core's weight tile-column window, clipped to the tensor's real N. Both weight reads
     // below walk the same window on every K-row, so it is computed once.
@@ -286,34 +300,31 @@ void kernel_main() {
                         // N-OOB hidden padding columns left UNWRITTEN: their up output lands on
                         // a down K position the down matmul never reduces (the compute bounds
                         // its K-loop by real_k_tiles), so stale L1 is dropped.
-#ifdef GU_K_RUNS
-                        // HY4_URE_K_RUNS: the K-block's tiles of this core's one `up` column are consecutive in
-                        // one DRAM bank (see the reader's gate read): one transaction a block.
-                        static_assert(
-                            GU_SHARD_W == 0 && per_core_N_gu == 1, "GU_K_RUNS: one interleaved tile column a core");
-                        if (up_col0 < up_col_end) {
-                            noc_up.async_read(
-                                up_acc,
-                                CoreLocalMem<uint32_t>(l1_w_up),
-                                in0_block_w_gu * up_tile_bytes,
-                                {.page_id = kb * in0_block_w_gu * N_gate_tiles_full + up_col0},
-                                {});
+                        if constexpr (gu_k_runs) {
+                            // one transaction a K-block (see gu_k_runs)
+                            if (up_col0 < up_col_end) {
+                                noc_up.async_read(
+                                    up_acc,
+                                    CoreLocalMem<uint32_t>(l1_w_up),
+                                    in0_block_w_gu * up_tile_bytes,
+                                    {.page_id = kb * in0_block_w_gu * N_gate_tiles_full + up_col0},
+                                    {});
+                            }
+                            l1_w_up += in0_block_w_gu * per_core_N_gu * up_tile_bytes;
+                        } else {
+                            for (uint32_t k = 0; k < in0_block_w_gu; ++k) {
+                                GuRuns::read(
+                                    noc_up,
+                                    up_acc,
+                                    kb * in0_block_w_gu + k,
+                                    N_gate_tiles_full,
+                                    up_col0,
+                                    up_col_end,
+                                    l1_w_up,
+                                    up_tile_bytes);
+                                l1_w_up += per_core_N_gu * up_tile_bytes;
+                            }
                         }
-                        l1_w_up += in0_block_w_gu * per_core_N_gu * up_tile_bytes;
-#else
-                        for (uint32_t k = 0; k < in0_block_w_gu; ++k) {
-                            GuRuns::read(
-                                noc_up,
-                                up_acc,
-                                kb * in0_block_w_gu + k,
-                                N_gate_tiles_full,
-                                up_col0,
-                                up_col_end,
-                                l1_w_up,
-                                up_tile_bytes);
-                            l1_w_up += per_core_N_gu * up_tile_bytes;
-                        }
-#endif
                         noc_up.async_read_barrier();
                         up_done_sem.set(up_seq);
 

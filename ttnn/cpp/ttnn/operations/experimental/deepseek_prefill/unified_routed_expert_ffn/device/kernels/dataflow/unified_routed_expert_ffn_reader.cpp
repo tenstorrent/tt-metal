@@ -177,6 +177,20 @@ void kernel_main() {
     constexpr uint32_t D_SHARD_W = get_compile_time_arg_val(35);
     using GuRuns = unified_routed_expert_ffn::WeightRuns<GU_SHARD_W>;
     using DRuns = unified_routed_expert_ffn::WeightRuns<D_SHARD_W>;
+    // The K-block of a core's ONE interleaved gate / up tile column as one NoC transaction (weights DRAM-interleaved
+    // with as many tile columns as DRAM banks: tile (k, n) is page (N * k + n) = bank n at k * tile bytes, so the
+    // block's tiles are consecutive in one bank in the order the L1 block wants them; the reads are issue-bound).
+    // GU_K_RUNS: the program factory's define (HY4_URE_K_RUNS; it checks the layout). kGuKRunsAuto: the EXPERIMENT
+    // of goal50/pf (2026-12-01): the kernel takes the path itself from its own compile-time shape, for a build
+    // whose factory does not know the switch; only the Hy4 sliced layers have this shape (N = 8 tiles, one a core).
+    constexpr bool kGuKRunsAuto = true;
+#ifdef GU_K_RUNS
+    static_assert(GU_SHARD_W == 0 && per_core_N_gu == 1, "GU_K_RUNS: one interleaved tile column a core");
+    constexpr bool gu_k_runs = true;
+#else
+    constexpr bool gu_k_runs =
+        kGuKRunsAuto && GU_SHARD_W == 0 && per_core_N_gu == 1 && N_gate_tiles_full == NUM_DRAM_BANKS;
+#endif
 
     constexpr uint32_t x_accessor_offset = 36;
     constexpr auto x_args = TensorAccessorArgs<x_accessor_offset>();
@@ -818,35 +832,31 @@ void kernel_main() {
                 const uint32_t gate_col0 = my_nt_gu * per_core_N_gu;
                 const uint32_t gate_col_end =
                     (gate_col0 + per_core_N_gu < N_gate_tiles_full) ? gate_col0 + per_core_N_gu : N_gate_tiles_full;
-#ifdef GU_K_RUNS
-                // HY4_URE_K_RUNS (the program factory sets the define only for a DRAM-interleaved gate with as
-                // many tile columns as DRAM banks and one column a core): tile (k, n) is page (N * k + n) = bank
-                // n at k * tile bytes, so the K-block's tiles of this core's ONE column are consecutive in one
-                // bank, in the order this block wants them: one transaction instead of in0_block_w_gu.
-                static_assert(GU_SHARD_W == 0 && per_core_N_gu == 1, "GU_K_RUNS: one interleaved tile column a core");
-                if (gate_col0 < gate_col_end) {
-                    noc_read.async_read(
-                        gate_acc,
-                        CoreLocalMem<uint32_t>(l1_w_gate),
-                        in0_block_w_gu * gate_tile_bytes,
-                        {.page_id = kb * in0_block_w_gu * N_gate_tiles_full + gate_col0},
-                        {});
+                if constexpr (gu_k_runs) {
+                    // one transaction a K-block (see gu_k_runs)
+                    if (gate_col0 < gate_col_end) {
+                        noc_read.async_read(
+                            gate_acc,
+                            CoreLocalMem<uint32_t>(l1_w_gate),
+                            in0_block_w_gu * gate_tile_bytes,
+                            {.page_id = kb * in0_block_w_gu * N_gate_tiles_full + gate_col0},
+                            {});
+                    }
+                    l1_w_gate += in0_block_w_gu * per_core_N_gu * gate_tile_bytes;
+                } else {
+                    for (uint32_t k = 0; k < in0_block_w_gu; ++k) {
+                        GuRuns::read(
+                            noc_read,
+                            gate_acc,
+                            kb * in0_block_w_gu + k,
+                            N_gate_tiles_full,
+                            gate_col0,
+                            gate_col_end,
+                            l1_w_gate,
+                            gate_tile_bytes);
+                        l1_w_gate += per_core_N_gu * gate_tile_bytes;
+                    }
                 }
-                l1_w_gate += in0_block_w_gu * per_core_N_gu * gate_tile_bytes;
-#else
-                for (uint32_t k = 0; k < in0_block_w_gu; ++k) {
-                    GuRuns::read(
-                        noc_read,
-                        gate_acc,
-                        kb * in0_block_w_gu + k,
-                        N_gate_tiles_full,
-                        gate_col0,
-                        gate_col_end,
-                        l1_w_gate,
-                        gate_tile_bytes);
-                    l1_w_gate += per_core_N_gu * gate_tile_bytes;
-                }
-#endif
                 // `up` slot. LEGACY: reader reads it on NoC 0. UP_SPLIT: writer
                 // already read it on NoC 1; reader just takes the L1 start and
                 // waits on up_done (below) before mcasting.
