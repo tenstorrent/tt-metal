@@ -106,16 +106,12 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
     runtime, kv = build(mesh_device, NSLOT, MAXSEQ, chunk)
     dram(f"after build (P_SLOTS={NSLOT}, max_seq {MAXSEQ}); engram_on={runtime.model.engram_on()}")
     kv_small = None
-    if NSMALL:  # (pfrate 12-01) the small class: its own engine caches (slabs of SMALLSEQ positions per slot); global slot g >= NSLOT -> (kv_small, g - NSLOT)
-        assert SMALLSEQ % (2 * chunk) == 0 and SMALLSEQ < MAXSEQ, ("P_SMALL_SEQ must be an even number of chunks", SMALLSEQ, chunk, MAXSEQ)
+    if NSMALL:  # (pfrate 12-01) the small class: its own engine caches (slabs of SMALLSEQ positions per slot) + states built with SMALLSEQ; global slot g >= NSLOT -> (kv_small, g - NSLOT)
         assert os.environ.get("P_TRACE", "0") != "1" and os.environ.get("P_TABLE", "0") != "1", "P_SLOTS_SMALL: the chunk tracer / the UMD table know one KV allocation only"
-        kv_small = build_kv(mesh_device, NSMALL, SMALLSEQ, chunk)
-        # (.45 12-01 [M]: runtime.state() builds a slot's DS41DeviceState with the RUNTIME's max_seq (1M): its compressor asserts slab rows == max_seq's rows (4080 vs 16320).
-        # The small slots' states are built here with SMALLSEQ and cached where runtime.state() looks them up: key (id(kv), slot))
-        assert hasattr(runtime, "_states") and hasattr(runtime.model, "new_state"), "P_SLOTS_SMALL needs the adapter's state cache (runners/adapter.py state())"
-        for j_ in range(NSMALL):
-            runtime._states[(id(kv_small), j_)] = runtime.model.new_state(SMALLSEQ, slabs=kv_small.contract.slabs(j_), keep_history=False)
-        dram(f"after the small-slot KV (P_SLOTS_SMALL={NSMALL}, P_SMALL_SEQ {SMALLSEQ})")
+        from pf_two_node.slots2_setup import setup_small_slots
+
+        kv_small = setup_small_slots(runtime, build_kv, mesh_device, NSMALL, SMALLSEQ, chunk, MAXSEQ, nbig=NSLOT, log=lambda m_: print(m_, flush=True))
+        dram(f"after the small-slot KV + states (P_SLOTS_SMALL={NSMALL}, P_SMALL_SEQ {SMALLSEQ})")
 
     def KV(g):
         """global slot -> (engine caches, the slot inside them)"""
