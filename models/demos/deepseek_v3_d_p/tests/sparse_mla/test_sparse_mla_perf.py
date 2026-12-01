@@ -68,13 +68,13 @@ MODES = ("untraced", "traced")
 # process per model). Each value is the mean over runs of that run's measurement: the fastest untraced sample, the
 # traced replay. Galaxy 4x4: the tray-half stage on the Galaxy CI hosts; K3.1 runs there in CI, GLM-5.3 has no CI leg.
 # Galaxy 4x4 subtorus: GLM-5.3 on the GLM chunked perf leg's 14 kW CI hosts; K3.1 has no CI leg, measured on a
-# subtorus-cabled Galaxy. GLM-5.3 entries the sparse KV dispatch runs faster than their band: scaled by the measured
-# main -> dispatch ratio.
+# subtorus-cabled Galaxy. GLM-5.3 Galaxy and Galaxy 4x4 subtorus entries: the GLM chunked perf leg of dispatch run
+# 46690757306 (sparse KV dispatch).
 _TARGETS_MS = {
     "Galaxy": {
         "kimi_k3_1": (2.80, 2.38, 6.27, 5.93),
-        "glm_5_3": (2.91, 2.35, 6.44, 5.99),
-        "glm_5_3-no_indexer": (2.04, 1.67, 2.10, 1.74),
+        "glm_5_3": (2.88, 2.33, 6.35, 5.92),
+        "glm_5_3-no_indexer": (2.07, 1.70, 2.10, 1.76),
     },
     "Galaxy 4x4": {
         "kimi_k3_1": (3.01, 2.80, 7.00, 6.76),
@@ -83,8 +83,8 @@ _TARGETS_MS = {
     },
     "Galaxy 4x4 subtorus": {
         "kimi_k3_1": (2.97, 2.80, 6.62, 6.37),
-        "glm_5_3": (2.65, 2.24, 6.39, 6.03),
-        "glm_5_3-no_indexer": (1.84, 1.60, 1.82, 1.66),
+        "glm_5_3": (2.60, 2.28, 6.25, 5.90),
+        "glm_5_3-no_indexer": (1.88, 1.63, 1.90, 1.67),
     },
     "LoudBox": {
         # Mean across three runs with a populated, seeded synthetic prefix.
@@ -94,16 +94,16 @@ _TARGETS_MS = {
     },
 }
 # Real-data cases (Galaxy 8x4 only), per case and layer: (untraced, traced) at 64k and 512k; 128k and 256k only report.
-# Measured on CI, then scaled by the measured main -> dispatch ratio.
+# GLM-5.3: the GLM chunked perf leg of dispatch run 46690757306 (sparse KV dispatch).
 REAL_GATED = ("64k", "512k")
 _REAL_TARGETS_MS = {
     "glm_5_3": {
-        "L58-median": (2.88, 2.36, 6.49, 5.96),
-        "L42-max": (2.98, 2.50, 7.04, 6.61),
+        "L58-median": (2.90, 2.41, 6.37, 5.90),
+        "L42-max": (2.92, 2.43, 7.00, 6.51),
     },
     "glm_5_3-no_indexer": {
-        "L58-median": (1.93, 1.52, 2.13, 1.75),
-        "L42-max": (1.99, 1.70, 2.68, 2.29),
+        "L58-median": (2.04, 1.58, 2.03, 1.62),
+        "L42-max": (1.99, 1.61, 2.69, 2.25),
     },
 }
 PERF_TARGETS_MS = {
