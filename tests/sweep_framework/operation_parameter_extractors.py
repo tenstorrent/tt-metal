@@ -3403,122 +3403,79 @@ OperationParameterExtractors.register_extractor("repeat", extract_func=_extract_
 OperationParameterExtractors.register_extractor("ttnn::repeat", extract_func=_extract_repeat_parameters)
 
 
-# TODO(group_norm generated op): arg indices below follow the deleted native ttnn::group_norm signature
-# (input_mask at arg3, num_out_blocks at arg11, use_welford at arg14). Re-map them to the generated op's
-# signature once it is bound; traces captured before the switch keep the native layout.
+# Positional slots of ttnn::group_norm. Traces captured from the deleted native op have 15 args (input_mask at
+# arg3, inplace at arg9, num_out_blocks at arg11, use_welford at arg14); the current op has 9, so any arg index above
+# 8 marks a native trace.
+_GROUP_NORM_NATIVE_ARGS = {
+    "epsilon": 2,
+    "input_mask": 3,
+    "weight": 4,
+    "bias": 5,
+    "memory_config": 6,
+    "inplace": 9,
+    "num_out_blocks": 11,
+    "use_welford": 14,
+}
+_GROUP_NORM_ARGS = {"epsilon": 2, "weight": 3, "bias": 4, "inplace": 5, "memory_config": 6}
+
+
 def _extract_group_norm_parameters(config: List) -> Optional[Dict]:
     """Extract parameters for group_norm operation."""
     try:
-        params = {}
-        tensor_config = None
-        num_groups = 32  # default
-        epsilon = 1e-6  # default
-        input_mask_config = None
-        weight_config = None
-        bias_config = None
-        output_memory_config = None
-        inplace = False
-        num_out_blocks = None
-        use_welford = False
-
+        args = {}
         for arg in config:
             if isinstance(arg, dict):
-                # arg0: Extract input tensor config
-                if "arg0" in arg and isinstance(arg["arg0"], dict) and "Tensor" in arg["arg0"]:
-                    tensor_config = OperationParameterExtractors.extract_tensor_config(arg["arg0"])
+                for key, value in arg.items():
+                    if key.startswith("arg") and key[3:].isdigit():
+                        args[int(key[3:])] = value
+        if not isinstance(args.get(0), dict) or "Tensor" not in args[0]:
+            return None
+        tensor_config = OperationParameterExtractors.extract_tensor_config(args[0])
+        if not tensor_config:
+            return None
+        slots = _GROUP_NORM_NATIVE_ARGS if max(args) > 8 else _GROUP_NORM_ARGS
 
-                # arg1: num_groups
-                elif "arg1" in arg:
-                    try:
-                        num_groups = int(str(arg["arg1"]))
-                    except ValueError:
-                        num_groups = 32
+        def tensor_at(name):
+            value = args.get(slots.get(name, -1))
+            if isinstance(value, dict) and "Tensor" in value:
+                return OperationParameterExtractors.extract_tensor_config(value)
+            return None
 
-                # arg2: epsilon
-                elif "arg2" in arg:
-                    try:
-                        epsilon = float(str(arg["arg2"]))
-                    except ValueError:
-                        epsilon = 1e-6
+        def scalar_at(name, convert, default):
+            value = args.get(slots.get(name, -1))
+            try:
+                return convert(str(value)) if value is not None else default
+            except (ValueError, TypeError):
+                return default
 
-                # arg3: input_mask tensor
-                elif "arg3" in arg and isinstance(arg["arg3"], dict) and "Tensor" in arg["arg3"]:
-                    input_mask_config = OperationParameterExtractors.extract_tensor_config(arg["arg3"])
-
-                # arg4: weight tensor
-                elif "arg4" in arg and isinstance(arg["arg4"], dict) and "Tensor" in arg["arg4"]:
-                    weight_config = OperationParameterExtractors.extract_tensor_config(arg["arg4"])
-
-                # arg5: bias tensor
-                elif "arg5" in arg and isinstance(arg["arg5"], dict) and "Tensor" in arg["arg5"]:
-                    bias_config = OperationParameterExtractors.extract_tensor_config(arg["arg5"])
-
-                # arg6: output memory_config
-                elif "arg6" in arg:
-                    arg_value = arg["arg6"]
-                    if isinstance(arg_value, dict) and "MemoryConfig" in arg_value:
-                        output_memory_config = arg_value["MemoryConfig"]
-
-                # arg9: inplace
-                elif "arg9" in arg:
-                    try:
-                        inplace = bool(int(str(arg["arg9"])))
-                    except (ValueError, TypeError):
-                        inplace = False
-
-                # arg11: num_out_blocks
-                elif "arg11" in arg:
-                    try:
-                        val = str(arg["arg11"])
-                        if val != "nullopt":
-                            num_out_blocks = int(val)
-                    except (ValueError, TypeError):
-                        pass
-
-                # arg14: use_welford
-                elif "arg14" in arg:
-                    try:
-                        use_welford = bool(int(str(arg["arg14"])))
-                    except (ValueError, TypeError):
-                        use_welford = False
-
-        if tensor_config:
-            params["input_shape"] = tensor_config.shape
-            params["input_a_dtype"] = tensor_config.dtype
-            params["input_a_layout"] = tensor_config.layout
-            params["input_a_memory_config"] = tensor_config.memory_config
-            params["num_groups"] = num_groups
-            params["epsilon"] = epsilon
-            params["output_memory_config"] = (
-                output_memory_config if output_memory_config else tensor_config.memory_config
-            )
-            params["inplace"] = inplace
-            params["use_welford"] = use_welford
-
-            # Add optional tensor configs
-            if input_mask_config:
-                params["input_mask_shape"] = input_mask_config.shape
-                params["input_mask_dtype"] = input_mask_config.dtype
-                params["input_mask_layout"] = input_mask_config.layout
-                params["input_mask_memory_config"] = input_mask_config.memory_config
-
-            if weight_config:
-                params["weight_shape"] = weight_config.shape
-                params["weight_dtype"] = weight_config.dtype
-                params["weight_layout"] = weight_config.layout
-                params["weight_memory_config"] = weight_config.memory_config
-
-            if bias_config:
-                params["bias_shape"] = bias_config.shape
-                params["bias_dtype"] = bias_config.dtype
-                params["bias_layout"] = bias_config.layout
-                params["bias_memory_config"] = bias_config.memory_config
-
-            if num_out_blocks is not None:
-                params["num_out_blocks"] = num_out_blocks
-
-            return params
-        return None
+        memory_config_arg = args.get(slots["memory_config"])
+        output_memory_config = (
+            memory_config_arg["MemoryConfig"]
+            if isinstance(memory_config_arg, dict) and "MemoryConfig" in memory_config_arg
+            else None
+        )
+        params = {
+            "input_shape": tensor_config.shape,
+            "input_a_dtype": tensor_config.dtype,
+            "input_a_layout": tensor_config.layout,
+            "input_a_memory_config": tensor_config.memory_config,
+            "num_groups": int(str(args[1])) if 1 in args and str(args[1]).isdigit() else 32,
+            "epsilon": scalar_at("epsilon", float, 1e-6),
+            "output_memory_config": output_memory_config if output_memory_config else tensor_config.memory_config,
+            "inplace": scalar_at("inplace", lambda v: bool(int(v)), False),
+            "use_welford": scalar_at("use_welford", lambda v: bool(int(v)), False),
+        }
+        for name in ("input_mask", "weight", "bias"):
+            config_of = tensor_at(name)
+            if config_of:
+                params[f"{name}_shape"] = config_of.shape
+                params[f"{name}_dtype"] = config_of.dtype
+                params[f"{name}_layout"] = config_of.layout
+                params[f"{name}_memory_config"] = config_of.memory_config
+        num_out_blocks = scalar_at("num_out_blocks", lambda v: None if v == "nullopt" else int(v), None)
+        if num_out_blocks is not None:
+            params["num_out_blocks"] = num_out_blocks
+        return params
     except Exception:
         return None
 

@@ -122,8 +122,8 @@ def test_dram_group_norm_vae_two_pass_performance():
     command = f'pytest "models/demos/stable_diffusion_xl_base/tests/test_sdxl_op_unit_test_perf.py::test_dram_group_norm_two_pass_vae" -v'
     subdir = f"dram_group_norm_vae_two_pass_perf"
     cols = ["DEVICE KERNEL"]
-    # TODO(group_norm generated op): set to the generated op's device-operation name and re-baseline
-    # expected_duration_ns below (current values were measured on the deleted native group_norm).
+    # TODO(group_norm generated op): re-baseline expected_duration_ns below on device (current values were
+    # measured on the deleted native group_norm).
     op_name = "GroupNormDeviceOperation"
 
     # Run the performance test and get detailed results
@@ -161,8 +161,8 @@ def test_block_sharded_group_norm_sdxl_performance():
     command = f'pytest "models/demos/stable_diffusion_xl_base/tests/test_sdxl_op_unit_test_perf.py::test_block_sharded_group_norm_sdxl" -v'
     subdir = f"block_sharded_group_norm_sdxl_perf"
     cols = ["DEVICE KERNEL"]
-    # TODO(group_norm generated op): set to the generated op's device-operation name and re-baseline
-    # expected_duration_ns below (current values were measured on the deleted native group_norm).
+    # TODO(group_norm generated op): re-baseline expected_duration_ns below on device (current values were
+    # measured on the deleted native group_norm).
     op_name = "GroupNormDeviceOperation"
 
     # Run the performance test and get detailed results
@@ -204,8 +204,8 @@ def test_block_sharded_group_norm_negative_mask_sdxl_performance():
     command = f'pytest "models/demos/stable_diffusion_xl_base/tests/test_sdxl_op_unit_test_perf.py::test_block_sharded_group_norm_negative_mask_sdxl" -v'
     subdir = f"block_sharded_group_norm_negative_mask_sdxl_perf"
     cols = ["DEVICE KERNEL"]
-    # TODO(group_norm generated op): set to the generated op's device-operation name and re-baseline
-    # expected_duration_ns below (current values were measured on the deleted native group_norm).
+    # TODO(group_norm generated op): re-baseline expected_duration_ns below on device (current values were
+    # measured on the deleted native group_norm).
     op_name = "GroupNormDeviceOperation"
 
     # Run the performance test and get detailed results

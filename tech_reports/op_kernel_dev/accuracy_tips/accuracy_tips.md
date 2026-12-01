@@ -179,8 +179,7 @@ program_config = ttnn.LayerNormDefaultProgramConfig(<other configs>, use_welford
 program_config=ttnn.LayerNormShardedMultiCoreProgramConfig(<other configs>, use_welford=True)
 ```
 
-GroupNorm: `ttnn.group_norm` takes no `use_welford` argument; the op chooses its statistics path itself.
-<!-- TODO(group_norm generated op): describe the generated op's statistics path once it is bound. -->
+GroupNorm: `ttnn.group_norm` takes no `use_welford` argument; it always uses shifted two-pass statistics. The shift is one sample per group (the group's first channel in the first image row), shared by every core working on that group, so per-core partial sums combine without correction. Each core accumulates Σ(x − k) and Σ(x − k)² in fp32 Dest, and the variance is formed as Q/n − mean′², with mean′ = mean − k, so no term carries the magnitude of k. For float32 inputs the partial moments cross the reduction matmuls as a tf32-exact high part plus a low remainder, so the matmul's tf32 source registers do not truncate them. When |mean|·rstd is large (> 4), the normalize step applies the centred form (x − k)·a − b″ instead of the folded x·a − b′.
 
 LayerNorm's blockwise SFPU kernels also combine statistics from successive blocks: they look up reciprocals for the block population, the accumulated population (including a partial final block) and the final width. Distributed LayerNorm additionally uses reciprocals for online Welford updates. These LayerNorm kernels retain the lookup table to avoid runtime division; the compact interleaved SFPU kernel and the tile-reduction kernels do not consume it. Replacing the blockwise lookups with compile-time merge weights would require a separate kernel change, rather than simply removing the tensor. Callers selecting a kernel that consumes the table must supply it as follows:
 
