@@ -103,6 +103,8 @@ ProgramResources RegisterResources(
         !spec.advanced_options.fabric_connection_options.disable_exclusive_fabric_link_check);
     resources.fabric_connections =
         RegisterFabricConnections(mesh_device, devices, spec, fabric_link_usage, program_impl);
+    resources.fabric_muxes =
+        RegisterFabricMuxes(mesh_device, devices, spec, collected, fabric_link_usage, program_impl);
     resources.watcher_node_ranges = MakeWatcherNodeRanges(mesh_device, spec, collected, metal_env);
     return resources;
 }

@@ -265,7 +265,7 @@ std::unordered_map<std::string, uint32_t> FabricMuxV2Config::get_fabric_mux_v2_n
         {"fabric_mux_v2_per_channel_scalar_region_stride_bytes",
          to_uint32_checked(per_channel_scalar_region_stride_bytes_, "per_channel_scalar_region_stride_bytes")},
         {"fabric_mux_v2_forwarder_service_burst_size", forwarder_service_burst_size_},
-        {"fabric_mux_v2_in_program_local_l1", static_cast<uint32_t>(in_program_local_l1_)},
+        {"fabric_mux_v2_in_program_local_l1", l1_placement_compile_time_arg()},
         {"fabric_mux_v2_program_local_l1_cb_index", program_local_l1_cb_index_},
         {"fabric_mux_v2_l1_base_semaphore_id", l1_base_semaphore_id_}};
 }
@@ -278,6 +278,21 @@ uint32_t FabricMuxV2Config::validate_program_local_l1_placement() const {
         "offsets into the map, but its map starts at {}",
         status_region_.base_address);
     return to_uint32_checked(memory_map_end_address_, "memory_map_end_address");
+}
+
+uint32_t FabricMuxV2Config::place_in_caller_reserved_l1(uint32_t l1_base_semaphore_id) {
+    const uint32_t map_size = validate_program_local_l1_placement();
+    in_program_local_l1_ = true;
+    l1_base_in_common_runtime_arg_ = true;
+    l1_base_semaphore_id_ = l1_base_semaphore_id;
+    return map_size;
+}
+
+uint32_t FabricMuxV2Config::l1_placement_compile_time_arg() const {
+    if (!in_program_local_l1_) {
+        return 0;
+    }
+    return l1_base_in_common_runtime_arg_ ? 2 : 1;
 }
 
 void FabricMuxV2Config::place_in_program_local_l1(

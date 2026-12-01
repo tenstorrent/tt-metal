@@ -139,9 +139,10 @@ struct KernelCrtaLayout {
 };
 
 // Metal 2.0: layout of each node's runtime-args (RTA) buffer, the per-node counterpart of KernelCrtaLayout:
-//   [ user-named RTAs | per-node TensorBinding section | fabric connection section | vararg RTAs ]
+//   [ user-named RTAs | per-node TensorBinding section | fabric connection section | fabric mux section | vararg RTAs ]
 // Section 2 holds one base-address word per per-node tensor binding.
 // Section 3 holds the words of each fabric connection binding (see FabricConnectionBindingHandle).
+// Section 4 holds the words of each fabric mux binding (see FabricMuxBindingHandle).
 struct KernelRtaLayout {
     // Section 1 size, in words. The user-named RTAs: one word per scalar, then the RTA arrays
     // (see KernelArrayArgs), in declaration order.
@@ -150,7 +151,9 @@ struct KernelRtaLayout {
     uint32_t binding_section_words = 0;
     // Section 3 size, in words. Equals the sum over fabric connection bindings of their words.
     uint32_t fabric_connection_section_words = 0;
-    // Start offset of section 4 (varargs), in words.
+    // Section 4 size, in words. Equals the sum over fabric mux bindings of their words.
+    uint32_t fabric_mux_section_words = 0;
+    // Start offset of section 5 (varargs), in words.
     uint32_t vararg_section_offset = 0;
 };
 
@@ -308,6 +311,18 @@ public:
     virtual void process_fabric_connection_binding_handles(
         // NOLINTNEXTLINE(performance-unnecessary-value-param)
         std::function<void(const std::string& accessor_name, uint32_t rta_word, uint32_t num_targets)>) const {}
+
+    // Fabric mux binding callback (Metal 2.0):
+    //  - accessor_name: kernel-side identifier, used as the symbol name in the `fabric_mux::v<version>::` namespace
+    //  - version: the version of the bound FabricMuxSpec, 1 or 2
+    //  - rta_word: word index, within each node's RTA buffer, of the binding's first word
+    //  - num_buffers_per_channel: the bound FabricMuxSpec's num_buffers_per_channel
+    virtual void process_fabric_mux_binding_handles(
+        // NOLINTBEGIN(performance-unnecessary-value-param)
+        std::function<void(
+            const std::string& accessor_name, uint32_t version, uint32_t rta_word, uint32_t num_buffers_per_channel)>)
+        // NOLINTEND(performance-unnecessary-value-param)
+        const {}
 
     // PrefetcherPipe binding callback (Metal 2.0):
     //  - accessor_name: kernel-side identifier, used as the symbol name in the `pipe::` namespace

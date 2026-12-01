@@ -338,6 +338,14 @@ public:
     void place_in_program_local_l1(tt::tt_metal::ProgramDescriptor& desc, const tt::tt_metal::CoreRangeSet& mux_cores);
     void place_in_program_local_l1(tt::tt_metal::Program& program, const tt::tt_metal::CoreRangeSet& mux_cores);
 
+    // Places the mux's L1 map in program-local L1 that the caller reserves on the mux core, instead of at the fixed
+    // base_l1_address: the mux reads the map's address from its first common runtime arg, and publishes it in
+    // semaphore `l1_base_semaphore_id` of the mux core once it is ready for traffic. Returns the number of bytes that
+    // the caller reserves. Clients connect as they do to a mux placed with place_in_program_local_l1.
+    // The config must be built with base_l1_address = 0. Worker muxes only. Call before
+    // get_fabric_mux_compile_time_args().
+    uint32_t place_in_caller_reserved_l1(uint32_t l1_base_semaphore_id);
+
     bool is_in_program_local_l1() const;
 
     // Semaphore, the same id on every mux core, in which a mux placed in program-local L1 publishes the L1 address of
@@ -427,10 +435,15 @@ private:
 
     MemoryMap memory_map_{};
 
-    // Set by place_in_program_local_l1.
+    // Set by place_in_program_local_l1 or place_in_caller_reserved_l1.
     bool in_program_local_l1_ = false;
     uint8_t program_local_l1_cb_index_ = 0;
     uint32_t l1_base_semaphore_id_ = 0;
+    // Set by place_in_caller_reserved_l1: the mux reads its map's address from its first common runtime arg.
+    bool l1_base_in_common_runtime_arg_ = false;
+
+    // The compile-time arg that tells the mux kernel where its map is.
+    uint32_t l1_placement_compile_time_arg() const;
 };
 
 /*
@@ -485,6 +498,13 @@ public:
     // any of `mux_cores`.
     void place_in_program_local_l1(tt::tt_metal::ProgramDescriptor& desc, const tt::tt_metal::CoreRangeSet& mux_cores);
     void place_in_program_local_l1(tt::tt_metal::Program& program, const tt::tt_metal::CoreRangeSet& mux_cores);
+
+    // Places the mux's L1 map in program-local L1 that the caller reserves on the mux core, instead of at the fixed
+    // base_l1_address: the forwarder and the manager read the map's address from their first common runtime arg, and
+    // the mux publishes it in semaphore `l1_base_semaphore_id` of the mux core when it starts. Returns the number of
+    // bytes that the caller reserves. Clients connect as they do to a mux placed with place_in_program_local_l1.
+    // The config must be built with base_l1_address = 0.
+    uint32_t place_in_caller_reserved_l1(uint32_t l1_base_semaphore_id);
 
     // The named compile-time args of the mux's forwarder and manager kernels, without the ids of the two mux-core
     // semaphores that add_fabric_mux_v2_to_program adds.
@@ -556,10 +576,15 @@ private:
 
     size_t memory_map_end_address_ = 0;
 
-    // Set by place_in_program_local_l1.
+    // Set by place_in_program_local_l1 or place_in_caller_reserved_l1.
     bool in_program_local_l1_ = false;
     uint8_t program_local_l1_cb_index_ = 0;
     uint32_t l1_base_semaphore_id_ = 0;
+    // Set by place_in_caller_reserved_l1: the mux reads its map's address from its first common runtime arg.
+    bool l1_base_in_common_runtime_arg_ = false;
+
+    // The compile-time arg that tells the mux kernels where their map is.
+    uint32_t l1_placement_compile_time_arg() const;
 };
 
 void add_fabric_mux_v2_to_program(
