@@ -1,0 +1,61 @@
+{
+ "used": [
+  {
+   "id": "DS41-339",
+   "how": "MOE_HEAD_ORDER=packed: the shared expert's rows reduce-scatter (source order) is kept on single requests; the columns scatter only on packed chunks, where TP placement independence is needed",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-341",
+   "how": "router_canonical_sum on packed chunks only (part of the free block), so the single path's router matches model_bringup's",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "P1.2's gate units mix two full-model configurations: DS41_ENGRAM_TABLE is mmap (the pytest default) in determinism / cross_branch and resident in test_packed_fast_tier. A whole-gate --check therefore refuses (core/batch.one_load_errors). The units pass when run in --unit groups",
+  "Which batching-only switches change single-request bits: MM_TUNED256 (K order) and the free head order do; GluedRows RoPE rows, page-copy window carry and COMMON_VALUE_SLOTS do not (P1.2 cross-branch: 0 of 91 entries differ at 8192)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: the change selects between existing programs per chunk (tt/page_copy.packed_now)"
+  }
+ ],
+ "cited_only": [
+  "DS41-417"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "P1.2",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-01T00:10:10",
+  "head": "04a7c9d5470",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.2_cross_branch.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/P1.2.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/cross_branch_common.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/native/test_native_mb_qb.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_mm160_ladder_hits.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_mm160_offon.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/attention.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/indexer.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/mhc.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/mm_configs.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/moe_block_v2_adapter.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/page_copy.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

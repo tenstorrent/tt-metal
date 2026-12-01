@@ -943,6 +943,38 @@ notes:
   closed: '2026-11-30T21:51:07'
   why_closed: 'Disagreement accepted: syncs after the readback, after every layer and around every MoE stage left it nondeterministic
     (probes 20261130-202552/-203104/-204229/-204321); compute, first differing layer a re-index layer (24/28).'
+- id: OV-90
+  tasks:
+  - P1.2
+  status: closed
+  t: '2026-12-01T00:11:09'
+  text: 'The overseer stopped attempt 2 (perf): gate failure was a ledger error (one-load rule: fast tier ran with ENGRAM_TABLE=resident);
+    fixing tasks.yaml; plus the MM_TUNED256 decision in the note'
+  closed: '2026-12-01T00:14:20'
+  why_closed: superseded by OV-92
+- id: OV-91
+  tasks:
+  - P1.2
+  status: closed
+  t: '2026-12-01T00:13:18'
+  text: 'The overseer stopped attempt 3 (perf): pausing to fix the ledger (one-load rule) and the MM_TUNED256 decision;
+    see notes'
+  closed: '2026-12-01T00:14:20'
+  why_closed: superseded by OV-92
+- id: OV-92
+  tasks:
+  - P1.2*
+  status: open
+  t: '2026-12-01T00:14:21'
+  text: 'Overseer decision on attempt 1''s MM_TUNED256=packed (your work otherwise stands; every gate unit passed): the
+    plan keys the matmul configs BY CHUNK SIZE, not by packed/single. Restore MM_TUNED256 to apply to EVERY 256-rows-a-chip
+    chunk (single 8192 and packed), default on, so the single 8192 ladder is no worse than P1.1 (attempt 1 cost single 8192
+    0.1-2.5 ms device). Bit-identity with model_bringup at 8192 is checked with DS41_MM_TUNED256=off on this side (the gate''s
+    cross-branch unit now sets it), because model_bringup has no 256-row table yet; it gets GALAXY256 / GMM256 in step 9
+    (MB.P9), and the final check compares with the tables on. Keep everything else from attempt 1 (MOE_HEAD_ORDER=packed,
+    MM_TUNED160 for 160 rows, single block-select 262,144, MHC_POST_V2_SINGLE off, wqb_bank_ok, 5120 tests). The earlier
+    gate FAIL was a ledger error (one-load rule: the fast tier ran with ENGRAM_TABLE=resident; fixed in tasks.yaml), not
+    your code.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'

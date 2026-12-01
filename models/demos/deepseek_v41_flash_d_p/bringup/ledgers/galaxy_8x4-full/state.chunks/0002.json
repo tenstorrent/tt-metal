@@ -1116,6 +1116,84 @@
    "P1.1b#test_determinism": "PASS"
   }
  },
+ "P1.2": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "628f0d7f358fe3d2f590d08789272f6c76673794",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "e6413c1d49e3d144b0349ea968e1ea4d7d941470",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "6cfe0c71-de1e-48eb-8ca7-0e8bfd785799"
+  },
+  "attempt": 3,
+  "attempts": 1,
+  "duration_s": 16.6,
+  "history": [
+   {
+    "reused": [
+     "P1.2#test_determinism"
+    ],
+    "s": 16.6,
+    "status": "FAIL",
+    "t": "2026-11-30T23:17:37"
+   },
+   {
+    "status": "FAIL",
+    "t": "2026-12-01T00:10:12"
+   },
+   {
+    "status": "ABORTED",
+    "t": "2026-12-01T00:11:10",
+    "why": "gate failure was a ledger error (one-load rule: fast tier ran with ENGRAM_TABLE=resident); fixing tasks.yaml; plus the MM_TUNED256 decision in the note"
+   },
+   {
+    "status": "ABORTED",
+    "t": "2026-12-01T00:13:19",
+    "why": "pausing to fix the ledger (one-load rule) and the MM_TUNED256 decision; see notes"
+   }
+  ],
+  "last_run": "2026-12-01T00:10:12",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/P1.2.log",
+  "rc": 3,
+  "reason": [
+   "  the gate needs 2 full-layer model loads, one per process group [P1.2#test_determinism, P1.2#test_cross_branch] [P1.2#test_packed_fast_tier]: they differ in DS41_ENGRAM_TABLE. Owner rule (2026-11-19, spec tests.one_load): one full-model load for the accuracy units (with the determinism check) and one executed-layers load for the performance units per gate; make the units of a class share one model configuration"
+  ],
+  "role": "perf",
+  "stamp": {
+   "reused": [
+    "P1.2#test_determinism"
+   ],
+   "units": {
+    "P1.2#test_cross_branch": "5da970ac7eda7402",
+    "P1.2#test_determinism": "fcbdd44686dae417",
+    "P1.2#test_no_rebuild": "18fbc3f0a9b3e5d4",
+    "P1.2#test_packed_fast_tier": "b1f2a67ca89db7d2",
+    "P1.2#test_packed_walls": "4336d809276bd7bf",
+    "P1.2#test_skip_positions": "a6a682786aa52528"
+   }
+  },
+  "started": "2026-11-30T23:17:14",
+  "status": "RUNNING",
+  "units": {
+   "P1.2#test_cross_branch": "FAIL",
+   "P1.2#test_determinism": "PASS",
+   "P1.2#test_no_rebuild": "not run",
+   "P1.2#test_packed_fast_tier": "not run",
+   "P1.2#test_packed_walls": "not run",
+   "P1.2#test_skip_positions": "not run"
+  },
+  "waiting": null
+ },
  "PB.8R": {
   "ab_pending": null,
   "agent": {

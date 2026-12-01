@@ -1738,3 +1738,11 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   (from0); top-5 1.0; cold no-rebuild PASS. Perf vs EH.L (results/P1.1_vs_EH.L.md): device ms within +-1.5 at 20 of 21
   rungs; FLAG 4x1792s p786432 +1.9 ms (history_gather 1.20 -> 3.95; 4x2k same rung -1.5): re-measured by P1.2's ladder.
 - 22:0x P1.1b PASS -> acc2f8dd102 (5120 ladder, batching untuned 5120 configs): device vs model_bringup's pre-rebase MB.EHL +0.1..+0.5 ms at every rung (step 2 brings MM_TUNED160). Step 1 done on batching. Switching to model_bringup: MB.P1A (port a4a2644508b's kernel fixes; DS41-416 hits this branch too), MB.P1 (baseline + cross-branch tool), MB.P1x (8192 record).
+- 23:2x batching rebuilt; resident runner + orchestrator resume --until P1.8 (tmux orch_p1).
+- 00:1x P1.2 attempt 1: every unit PASSED (single 8192 bit-identical to model_bringup: MOE_HEAD_ORDER=packed, MM_TUNED160
+  for 160 rows, single block-select 262,144, MHC_POST_V2_SINGLE off, wqb_bank_ok + 5120 tests) but the gate FAILED on my
+  ledger error (one-load rule: fast tier with ENGRAM_TABLE=resident vs cross-branch with mmap; P1.3 / P1.7 had it too).
+  Agent's trade-off overridden: it made MM_TUNED256 packed-only to match model_bringup at 8192 (single 8192 device
+  +0.1..+2.5 ms). Decision: configs keyed by chunk (plan), tuned on for every 8192 chunk; the batching 8192 cross-branch
+  units run DS41_MM_TUNED256=off until model_bringup gets GALAXY256 in MB.P9. Attempts 2-3 aborted (pause first: an abort
+  alone starts the next attempt), tasks.yaml regenerated (validate: valid), note OV-92. Resume --until P1.8.
