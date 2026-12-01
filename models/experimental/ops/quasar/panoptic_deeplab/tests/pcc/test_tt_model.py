@@ -111,7 +111,13 @@ def test_model_panoptic_deeplab(device, model_category, pcc_values, skip_check, 
     # PDL_INPUT_SIZE="H,W" runs at a smaller image size (e.g. 128,256 for the 2x1 simulator grid).
     if os.environ.get("PDL_INPUT_SIZE"):
         train_size = tuple(int(v) for v in os.environ["PDL_INPUT_SIZE"].split(","))
+        # Flattened conv outputs are reshaped assuming W == 2 * H (reshape_flattened_conv_output).
+        if len(train_size) != 2 or train_size[1] != 2 * train_size[0]:
+            raise ValueError(f"PDL_INPUT_SIZE must be H,W with W == 2 * H; got {train_size}")
     reduced_size = tuple(train_size) != tuple(config["train_size"])
+    if reduced_size and skip_check is not skip_if_not_quasar_any_grid:
+        # The 20- and 110-core profiles (and their final upsample matmul configs) are tuned for 512x1024.
+        pytest.skip("PDL_INPUT_SIZE is only supported with the any-grid profile")
 
     input_height, input_width = train_size[0], train_size[1]
     input_channels = 3
