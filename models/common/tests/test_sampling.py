@@ -1802,7 +1802,10 @@ def test_log_probs_returns_none_when_disabled(shape, mesh_device):
     log_probs_calculator.set_log_probs_mode(True)
     num_devices = mesh_device.get_num_devices()
     result = log_probs_calculator.calculate_log_probs(logits_tensor, ttnn_indices_tensor)
-    if num_devices == 1 or (num_devices in (8, 32) and log_probs_calculator.num_devices_for_sharding >= 2):
+    line_mesh = 1 in log_probs_calculator.cluster_shape
+    if num_devices == 1 or (
+        (num_devices in (8, 32) or line_mesh) and log_probs_calculator.num_devices_for_sharding >= 2
+    ):
         assert result is not None, "Expected tensor when log_probs enabled on supported device"
     else:
         assert result is None, "Expected None on unsupported device count"
