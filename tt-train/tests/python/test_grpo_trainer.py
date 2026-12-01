@@ -1569,6 +1569,29 @@ def test_validate_remote_inputs_checks_the_rollout_tp_size(
         grpo_trainer_module._validate_remote_inputs(*args)
 
 
+@pytest.mark.parametrize(
+    ("key", "dim", "message"),
+    [
+        ("model.layers.0.self_attn.q_proj.weight", 2, None),
+        ("model.layers.0.mlp.down_proj.weight", 3, None),
+        ("model.norm.weight", None, None),
+        ("model.layers.0.self_attn.o_proj.weight", 2, "'model.layers.0.self_attn.o_proj.weight' is sharded on dim 2"),
+        ("model.layers.0.self_attn.q_proj.weight", None, "is replicated, expected sharded on dim 2"),
+        ("model.layers.0.input_layernorm.weight", 3, "is sharded on dim 3, expected replicated"),
+    ],
+)
+def test_check_tp_placements_refuses_wrong_placement(expect_error, key, dim, message):
+    from ttml.trainers.grpo_trainer.remote_rollout import ttt_rollout_sampler
+
+    placements = [ttnn.PlacementReplicate()] + ([] if dim is None else [ttnn.PlacementShard(dim)])
+    tensor = SimpleNamespace(tensor_topology=lambda: SimpleNamespace(placements=lambda: placements))
+    if message is None:
+        ttt_rollout_sampler._check_tp_placements({key: tensor})
+        return
+    with expect_error(ValueError, message):
+        ttt_rollout_sampler._check_tp_placements({key: tensor})
+
+
 def test_register_hub_config_downloads_only_unregistered_names(monkeypatch, tmp_path):
     from ttml.trainers.grpo_trainer.remote_rollout import ttt_rollout_sampler
 

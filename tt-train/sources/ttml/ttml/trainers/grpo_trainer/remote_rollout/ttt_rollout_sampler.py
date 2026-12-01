@@ -28,8 +28,36 @@ from ttml.common.utils import repeat_interleave
 
 from ..grpo_trainer import RolloutBatch, RolloutSampler
 from ..rollout_batch_source import pad_logprobs, validate_rollout_batch
+from .weight_wire import shard_dim
 
 OptimizationsFn = Callable[[int, str], Any]
+
+# The tensor dim tensor parallelism shards for each HF weight name; every other weight is replicated.
+_TP_SHARD_DIM = {
+    "q_proj": 2,
+    "k_proj": 2,
+    "v_proj": 2,
+    "gate_proj": 2,
+    "up_proj": 2,
+    "lm_head": 2,
+    "embed_tokens": 2,
+    "o_proj": 3,
+    "down_proj": 3,
+}
+
+
+def _placement_name(dim: Optional[int]) -> str:
+    return "replicated" if dim is None else f"sharded on dim {dim}"
+
+
+def _check_tp_placements(hf_dict: dict) -> None:
+    for key, tensor in hf_dict.items():
+        want = _TP_SHARD_DIM.get(key.rsplit(".", 2)[-2])
+        got = shard_dim(key, tensor)
+        if got != want:
+            raise ValueError(
+                f"TTTRolloutSampler.update_weights: {key!r} is {_placement_name(got)}, expected {_placement_name(want)}"
+            )
 
 
 def _register_hub_config(model_source: str) -> None:
@@ -481,6 +509,9 @@ class TTTRolloutSampler(RolloutSampler):
             )
         if len(weights) != len(self.models):
             raise RuntimeError(f"update_weights got {len(weights)} dicts but sampler has {len(self.models)} submeshes")
+        if self._tensor_parallel > 1:
+            for hf_dict in weights:
+                _check_tp_placements(hf_dict)
         for model, hf_dict in zip(self.models, weights):
             model.update_weights(hf_dict)
         self._weight_version = version
