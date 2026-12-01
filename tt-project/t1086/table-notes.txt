@@ -1,0 +1,18 @@
+8. Which switch makes the last forward sparse on the stream's clips, and the env that makes every forward dense
+  (code read only; nothing was run on, logged into or read from a serving box)
+  - The sparse last forward comes from the worker's env, not from a table in the tree: sulphur's server starts its
+    Mystic worker with H3_SOL_ATTN=1 H3_SOL_TAU=1.13 H3_SOL_DENSE_STEPS=3 (SOL_ENV in ltx-server/ltx_server/h3.py).
+    With 4 forwards that is 3 dense and the 4th sparse (ddds).
+  - The server can turn one request all dense: request_env() sets H3_SOL_DENSE_JOB=1 around that job's render and
+    takes it away after. Whether it does is decided by sol_dense(mode, kind, num_frames, forwards, stream): for a
+    stream clip it returns False ("Never a stream clip: a stream is paced by its clip time, and the user asked for
+    Sol on Mystic stream clips at 4 and at 8 steps (2026-11-30)."). So today every stream clip runs ddds.
+  - Exact per-request env for every forward dense on the served tree 9cf21b09f31b: H3_SOL_DENSE_JOB=1 in the worker
+    process's env while the request renders. Nothing else changes; no recompile, no restart, the worker's Sol env
+    stays as it is. Honoured there for 4-forward start + last-frame jobs: 9cf21b09f31b is the commit that added the
+    switch, and pipeline_minimax_h3.py `_is_sol_dense_step` returns True on `os.environ.get("H3_SOL_DENSE_JOB") ==
+    "1"` before it looks at the job kind or the number of forwards. This task's dddd clips set it the same way (ltx-rt
+    ad0eadcc6592, which holds 9cf21b09f31b), and each clip's log shows the mode every forward ran in (the table's
+    "ran" column).
+  - Turning it back: do not set H3_SOL_DENSE_JOB for the request (the server's request_env already removes it after
+    each job). The next request runs ddds again.

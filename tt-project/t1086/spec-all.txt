@@ -1,0 +1,7 @@
+ID=t1086-all
+TASK=t1086
+CONFIG=t1086-all
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1086
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1086/run1086.sh ad0eadcc659256d492a62aac3f377238979c4ea8 all
