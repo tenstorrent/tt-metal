@@ -19,6 +19,7 @@ from __future__ import annotations
 import gc
 import json
 import os
+import tempfile
 import time
 from dataclasses import dataclass
 
@@ -71,6 +72,56 @@ LATENT_STD = [
 ]  # fmt: skip
 
 
+# Per-mesh-shape defaults, as `pipelines/minimax_h3/pipeline_minimax_h3.py`'s `_PRESETS_BH`. Only the 4x8 Blackhole
+# Galaxy is measured (stage 2): SP over the 8 columns (ring attention), TP over the 4 rows. An unlisted shape raises.
+# `device_params` are what the mesh must be opened with (the pipeline test's): ring fabric with 8 KB packets.
+_PRESETS_BH: dict[tuple[int, ...], dict] = {
+    (4, 8): {
+        "sp_axis": 1,
+        "tp_axis": 0,
+        "num_links": 2,
+        "fabric_config": "FABRIC_1D_RING",
+        "max_packet_payload_size_bytes": 8192,
+        "l1_small_size": 32768,
+    },
+}
+
+#: Server defaults: the shortest clip (13 frames = 4 latent frames) at the trained 896x512, the only size measured.
+DEFAULT_SECONDS, DEFAULT_WIDTH, DEFAULT_HEIGHT = 1.0, 896, 512
+WARMUP_PROMPT, WARMUP_STEPS = "Sunrise on a beach", 2
+# qwen36 derives the model name from the text encoder's directory name.
+TEXT_ENCODER_DIR_NAME = "Qwen3.5-27B"
+
+
+def resolve_mesh_preset(mesh_shape: tuple[int, ...]) -> dict:
+    preset = _PRESETS_BH.get(tuple(mesh_shape))
+    if preset is None:
+        raise ValueError(f"no MAGI-2 preset for mesh shape {tuple(mesh_shape)}; known: {list(_PRESETS_BH)}")
+    return preset
+
+
+def device_params(mesh_shape: tuple[int, ...]) -> dict:
+    """`ttnn` mesh-open parameters for this shape's preset (what a server passes when it opens the mesh)."""
+    preset = resolve_mesh_preset(mesh_shape)
+    router = ttnn.FabricRouterConfig()
+    router.max_packet_payload_size_bytes = preset["max_packet_payload_size_bytes"]
+    return {
+        "fabric_config": getattr(ttnn.FabricConfig, preset["fabric_config"]),
+        "fabric_router_config": router,
+        "l1_small_size": preset["l1_small_size"],
+    }
+
+
+def _text_encoder_dir(path: str) -> str:
+    """`path`, or a link to it named `TEXT_ENCODER_DIR_NAME` when it is named otherwise (a checkpoint's `text_encoder/`)."""
+    path = os.path.abspath(path)
+    if os.path.basename(path) == TEXT_ENCODER_DIR_NAME:
+        return path
+    link = os.path.join(tempfile.mkdtemp(prefix="magi2_text_"), TEXT_ENCODER_DIR_NAME)
+    os.symlink(path, link)
+    return link
+
+
 @dataclass
 class Magi2Config:
     """configs/magi2_preview.json `evaluation_config` values the pipeline uses."""
@@ -121,6 +172,46 @@ class Magi2Pipeline:
         self.transformer = None
         self.vae = None
         self.timings: dict[str, float] = {}
+
+    @classmethod
+    def create_pipeline(cls, *, mesh_device: ttnn.MeshDevice, weights_dir: str | None = None,
+                        text_encoder_dir: str | None = None, cache_dir: str | None = None, sp_axis: int | None = None,
+                        tp_axis: int | None = None, num_links: int | None = None,
+                        warmup: bool = True) -> Magi2Pipeline:  # fmt: skip
+        """A pipeline with every model loaded, ready to serve, on a mesh opened with `device_params(mesh shape)`.
+
+        `weights_dir` (else `MAGI2_CKPT`): the `sand-ai/MAGI-2-preview` directory. `text_encoder_dir` (else
+        `MAGI2_TEXT_ENCODER`, else `<weights_dir>/text_encoder`). `cache_dir` (else `MAGI2_DIT_CACHE`): the DiT's tensorbin
+        cache, read when complete, else written after the ~14 min checkpoint load. The parallel settings default to the
+        mesh shape's preset. `warmup` runs one short request (`WARMUP_STEPS` steps at the default size) so the programs a
+        request uses are compiled before the first one; the text encoder is built per request (see `encode_prompts`).
+        """
+        weights_dir = weights_dir or os.environ.get("MAGI2_CKPT")
+        if not weights_dir or not os.path.isdir(weights_dir):
+            raise ValueError(f"MAGI-2 needs weights_dir= or MAGI2_CKPT set to the checkpoint directory; got {weights_dir!r}")
+        text_encoder_dir = text_encoder_dir or os.environ.get("MAGI2_TEXT_ENCODER")
+        text_encoder_dir = _text_encoder_dir(text_encoder_dir or os.path.join(weights_dir, "text_encoder"))
+        preset = resolve_mesh_preset(tuple(mesh_device.shape))
+        pipeline = cls(
+            mesh_device,
+            weights_dir,
+            sp_axis=preset["sp_axis"] if sp_axis is None else sp_axis,
+            tp_axis=preset["tp_axis"] if tp_axis is None else tp_axis,
+            num_links=preset["num_links"] if num_links is None else num_links,
+            text_encoder_dir=text_encoder_dir,
+        )
+        pipeline.load_transformer(cache_dir or os.environ.get("MAGI2_DIT_CACHE"))
+        pipeline.load_vae()
+        pipeline.load_audio_decoder()
+        if warmup:
+            pipeline.warmup()
+        return pipeline
+
+    def warmup(self) -> None:
+        t0 = time.time()
+        self(WARMUP_PROMPT, num_inference_steps=WARMUP_STEPS)
+        self.timings["warmup_s"] = time.time() - t0
+        logger.info(f"warmup done in {self.timings['warmup_s']:.0f} s")
 
     # ------------------------------------------------------------ text
 
@@ -305,6 +396,8 @@ class Magi2Pipeline:
         from scipy.signal import resample
 
         t0 = time.time()
+        # The DiT and VAE ran on the mesh since the decoder was loaded: hand the command queues back to the chip.
+        self.mesh_device.quiesce_devices()
         wave = self.audio_decoder(audio_latent[0].T.unsqueeze(0).float())  # (1, 2, A * 2048)
         audio = wave[0].T.numpy()
         self.audio_chip.quiesce_devices()
@@ -313,7 +406,8 @@ class Magi2Pipeline:
 
     # ------------------------------------------------------------ end to end
 
-    def __call__(self, prompt: str, *, seconds: float = 10.0, width: int = 896, height: int = 512,
+    def __call__(self, prompt: str, *, seconds: float = DEFAULT_SECONDS, width: int = DEFAULT_WIDTH,
+                 height: int = DEFAULT_HEIGHT,
                  num_inference_steps: int | None = None, seed: int = 42, decode_audio: bool = True) -> dict:  # fmt: skip
         """prompt -> {"video": uint8 (T, H, W, 3) at `fps`, "fps", "video_latent", "audio_latent"[, "audio" float32
         (samples, 2), "audio_sample_rate"]}."""
