@@ -48,7 +48,7 @@ void kernel_main() {
         for (uint32_t k = 0; k < WT; k += BLOCK) {
             cbx.wait_front(BLOCK);
             for (uint32_t b = 0; b < BLOCK; ++b) {
-                copy_tile_to_dst_init_short(CB_X);
+                copy_init(CB_X);
                 copy_tile(CB_X, b, D_X);
                 if (k + b == 0) {
                     mul_binary_tile_init();
