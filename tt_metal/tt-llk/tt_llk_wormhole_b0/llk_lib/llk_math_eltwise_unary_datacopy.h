@@ -21,20 +21,20 @@ using namespace ckernel;
 // local function declarations
 inline void eltwise_unary_configure_addrmod(const std::uint32_t dst_format);
 
-// MOVB2D keeps the -0.0 and NaN that ELWADD's 0 + x loses; ELWADD stays for FP32 Dst and acc_to_dest.
-// COL takes MOVB2D only with exact_col_bcast: it moves 4 rows per op against ELWADD's 8.
+// MOVB2D keeps the -0.0 and NaN that ELWADD's 0 + x loses; ELWADD stays for FP32 Dst, acc_to_dest and 8-bit
+// integers. COL takes MOVB2D only with exact_col_bcast: it moves 4 rows per op against ELWADD's 8.
 template <BroadcastType bcast_type, bool is_fp32_dest_acc_en, bool acc_to_dest, bool exact_col_bcast>
 inline bool eltwise_unary_b2d_uses_movb2d(const std::uint32_t dst_format)
 {
+    const bool int8 = (dst_format == to_underlying(DataFormat::UInt8)) || (dst_format == to_underlying(DataFormat::Int8));
     return (dst_format == to_underlying(DataFormat::UInt16)) ||
-           (!is_fp32_dest_acc_en && !acc_to_dest && (bcast_type == BroadcastType::SCALAR || (bcast_type == BroadcastType::COL && exact_col_bcast)));
+           (!is_fp32_dest_acc_en && !acc_to_dest && !int8 && (bcast_type == BroadcastType::SCALAR || (bcast_type == BroadcastType::COL && exact_col_bcast)));
 }
 
 // WH MOVB2D takes its exponent width from SrcA, so SrcA must hold the broadcast operand's format, not TF32.
-// 0xff: SrcA format not tracked yet (no hw_configure/reconfig on this thread).
 inline bool eltwise_unary_movb2d_srca_format_ok(const std::uint32_t dst_format)
 {
-    return dst_format == to_underlying(DataFormat::UInt16) || math::src_zero_flag_srca_fmt == 0xff ||
+    return dst_format == to_underlying(DataFormat::UInt16) || math::src_zero_flag_srca_fmt == math::src_zero_flag_fmt_untracked ||
            (masked_data_format(math::src_zero_flag_srca_fmt) != to_underlying(DataFormat::Tf32) &&
             IS_A_FORMAT(math::src_zero_flag_srca_fmt) == IS_A_FORMAT(dst_format));
 }
@@ -252,11 +252,16 @@ inline void _llk_math_eltwise_unary_datacopy_(
         }
         else if constexpr (type == DataCopyType::B2D)
         {
-            if constexpr (src_b_bcast_type == BroadcastType::SCALAR)
+            if constexpr (src_b_bcast_type == BroadcastType::SCALAR || src_b_bcast_type == BroadcastType::ROW)
             {
+                // ROW moves with MOVB2D unless acc_to_dest. Only a 16-bit Dst is checked: with an FP32 Dst, SrcA
+                // selects TF32 to write 32-bit datums, a different rule.
+                const bool movb2d_16b_dst =
+                    !is_fp32_dest_acc_en && !acc_to_dest &&
+                    (src_b_bcast_type == BroadcastType::ROW ||
+                     eltwise_unary_b2d_uses_movb2d<src_b_bcast_type, is_fp32_dest_acc_en, acc_to_dest, false /*exact_col_bcast*/>(dst_format));
                 LLK_ASSERT(
-                    (!eltwise_unary_b2d_uses_movb2d<src_b_bcast_type, is_fp32_dest_acc_en, acc_to_dest, false /*exact_col_bcast*/>(dst_format) ||
-                     eltwise_unary_movb2d_srca_format_ok(dst_format)),
+                    (!movb2d_16b_dst || eltwise_unary_movb2d_srca_format_ok(dst_format)),
                     "MOVB2D broadcast needs SrcA configured with the broadcast operand's exponent width, not TF32");
             }
             if constexpr (src_b_bcast_type == BroadcastType::COL)

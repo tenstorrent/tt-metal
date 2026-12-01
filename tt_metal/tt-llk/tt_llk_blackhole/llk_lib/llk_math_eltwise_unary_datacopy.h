@@ -21,13 +21,16 @@ using namespace ckernel;
 // local function declarations
 inline void eltwise_unary_configure_addrmod(const std::uint32_t dst_format);
 
-// MOVB2D keeps the -0.0 and NaN that ELWADD's 0 + x loses; ELWADD stays for FP32 Dst and acc_to_dest.
-// COL takes MOVB2D only with exact_col_bcast: it moves 4 rows per op against ELWADD's 8.
+// MOVB2D keeps the -0.0 and NaN that ELWADD's 0 + x loses; ELWADD stays for FP32 Dst, acc_to_dest and 8-bit
+// integers. COL takes MOVB2D only with exact_col_bcast: it moves 4 rows per op against ELWADD's 8.
+// Unlike WH, BH MOVB2D needs no SrcA reconfig: it takes SrcA's format from the SrcB bank's implied format
+// (DISABLE_IMPLIED_SRCA_FMT_Base is 0 outside a few experimental kernels, which restore it).
 template <BroadcastType bcast_type, bool is_fp32_dest_acc_en, bool acc_to_dest, bool exact_col_bcast>
 inline bool eltwise_unary_b2d_uses_movb2d(const std::uint32_t dst_format)
 {
+    const bool int8 = (dst_format == to_underlying(DataFormat::UInt8)) || (dst_format == to_underlying(DataFormat::Int8));
     return (dst_format == to_underlying(DataFormat::UInt16)) ||
-           (!is_fp32_dest_acc_en && !acc_to_dest && (bcast_type == BroadcastType::SCALAR || (bcast_type == BroadcastType::COL && exact_col_bcast)));
+           (!is_fp32_dest_acc_en && !acc_to_dest && !int8 && (bcast_type == BroadcastType::SCALAR || (bcast_type == BroadcastType::COL && exact_col_bcast)));
 }
 
 /**
