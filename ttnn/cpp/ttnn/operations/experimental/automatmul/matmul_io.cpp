@@ -214,6 +214,16 @@ Tensor io_impl(
         // tiny tiles serve M <= 32 of one batch only (the planner's tiny-tile plans); other tiles go through row-major
         const bool tile_ok = tw == 32 && (th == 32 || ((th == 8 || th == 16) && M <= 32 && lead1 && !transpose_a));
         if (!tile_ok) {
+            if (!(th == 16 && tw == 32)) {
+                // the device retile goes through untilize, which returns wrong data for 8x32 and 32x16 tiles in this
+                // tt-metal (main 21a3626, measured on BH 2026-12-01: to_layout(ROW_MAJOR) of an 8x32 / 32x16-tile
+                // tensor differs from its contents; 16x32 is exact). Refused rather than computed wrong.
+                refuse("input in " + std::to_string(th) + "x" + std::to_string(tw) + " tiles " +
+                       (tw == 32 ? "at M = " + std::to_string(M) + (lead1 ? "" : " with batch dims") +
+                                       " (8-row tiles are read natively only by the decode plans, M <= 32)"
+                                 : std::string("(tile width must be 32)")) +
+                       "; ttnn cannot retile it on device correctly: pass 32x32 or 16x32 tiles");
+            }
             if (a.dtype() != DataType::BFLOAT16 && a.dtype() != DataType::FLOAT32) {
                 a = keep(ttnn::typecast(a, DataType::BFLOAT16));
                 io.push_back(std::string("in0: ") + dt_name(a_dt0) + " -> bfloat16 (typecast)");
@@ -342,6 +352,11 @@ Tensor io_impl(
     } catch (const std::invalid_argument&) {
         if (th == 32 || !allow_tiny || force.has_value()) {
             throw;
+        }
+        if (th != 16) {  // 8-row tiles: no correct device retile (see above)
+            refuse("no plan reads 8x32-tile inputs at M = " + std::to_string(M) +
+                   " for this weight (8-row tiles need M / 8 x the widest weight strip <= 8 tiles), and ttnn cannot "
+                   "retile 8x32 tiles on device correctly: pass 16x32 or 32x32 tiles");
         }
         // 8/16-row tiles the planner has no plan for at this M and weight (shape5: 8-row tiles need Mt x the widest
         // strip <= 8 tiles, and no K split): the same call on 32x32 tiles (nothing ran yet)

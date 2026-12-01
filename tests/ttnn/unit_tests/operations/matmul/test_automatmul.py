@@ -321,8 +321,8 @@ def test_automatmul_output_tensor_checked(device):
 
 def test_automatmul_tile_width_checked(device):
     """FIX-5: the call cache keys on the whole input tile shape: after a 32x32-tile call is memoized, an input of the
-    same shape in 32x16 tiles must not replay the 32x32 programs over 32x16 tiles. IO (2026-12-01): it is converted to
-    32x32 tiles (to_layout through row-major) and computed correctly, not refused."""
+    same shape in 32x16 tiles must not replay the 32x32 programs over 32x16 tiles: it is refused (IO, 2026-12-01: not
+    converted either, since ttnn's device untilize returns wrong data for 32x16 tiles)."""
     amm = ttnn.experimental.automatmul
     torch.manual_seed(0)
     M, K, N = 32, 2560, 1024
@@ -336,6 +336,5 @@ def test_automatmul_tile_width_checked(device):
         a16 = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, tile=ttnn.Tile((32, 16)))
     except Exception as e:  # noqa: BLE001
         pytest.skip(f"no 32x16 bf16 tiles in this tt-metal: {e}")
-    y = amm.matmul(a16, w)
-    assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= PCC["bf8"]
-    assert any("tiles -> 32x32" in s for s in w.last_info["io"])
+    with pytest.raises(ValueError, match="tile width must be 32"):
+        amm.matmul(a16, w)

@@ -192,21 +192,29 @@ def test_io_row_major_input(device, M, mc, idt):
     check(f"layout:row_major:{mc}:{idt}:M{M}", w, y, a_q @ w_t, out_dt=idt, shape=[1, 1, M, N0])
 
 
-@pytest.mark.parametrize("tile, M, native", [((32, 32), 32, True), ((16, 32), 16, True), ((8, 32), 8, True),
-                                             ((16, 32), 32, True), ((16, 32), 64, False), ((8, 32), 128, False),
-                                             ((32, 16), 32, False)])
-def test_io_tiles(device, tile, M, native):
-    """8/16-row tiles are native at M <= 32 (BANDS tiny-tile plans); above, and other tile widths, they are converted
-    to 32x32 through row-major (to_layout x 2)."""
+@pytest.mark.parametrize("tile, M, status", [((32, 32), 32, "native"), ((16, 32), 16, "native"), ((8, 32), 8, "native"),
+                                             ((16, 32), 32, "native"), ((16, 32), 64, "converted"),
+                                             ((16, 32), 128, "converted"), ((8, 32), 128, "refused"),
+                                             ((32, 16), 32, "refused")])
+def test_io_tiles(device, tile, M, status):
+    """8/16-row tiles are native at M <= 32 (BANDS tiny-tile plans). 16x32 tiles above are converted to 32x32 through
+    row-major (to_layout x 2). 8x32 above M = 32 and tile widths other than 32 are refused: ttnn's device untilize
+    returns wrong data for those tiles (measured: to_layout(ROW_MAJOR) of an 8x32 / 32x16-tile tensor differs from
+    its contents; fp_model/io/dbg_tiles.py)."""
     w_t, w = weight(device, K0, N0)
     try:
         a, a_q = act(device, (1, 1, M, K0), tile=tile)
     except Exception as e:  # noqa: BLE001
         pytest.skip(f"this tt-metal cannot make {tile} bf16 tiles: {e}")
+    if status == "refused":
+        with pytest.raises(ValueError, match="retile"):
+            amm.matmul(a, w)
+        log_cell(f"tile:{tile[0]}x{tile[1]}:M{M}", w, 1.0, refused=True)
+        return
     y = amm.matmul(a, w)
     io = [s for s in w.last_info["io"] if not s.startswith("route:")]
-    assert (io == []) == native, io
-    assert list(y.tile.tile_shape) == ([tile[0], 32] if native else [32, 32])
+    assert (io == []) == (status == "native"), io
+    assert list(y.tile.tile_shape) == ([tile[0], 32] if status == "native" else [32, 32])
     check(f"tile:{tile[0]}x{tile[1]}:M{M}", w, y, a_q @ w_t, shape=[1, 1, M, N0])
 
 
