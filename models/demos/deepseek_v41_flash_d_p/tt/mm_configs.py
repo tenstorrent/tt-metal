@@ -801,9 +801,9 @@ def tuned160() -> bool:
 
 
 def tuned256() -> bool:
-    """MM_TUNED256 (call-time, PB.MM256): GALAXY256 / GMM256 entries first. on: every chunk; packed (P1.2, shipped):
-    a packed chunk only (tt/page_copy.packed_now), so a single-request 8192 chunk runs model_bringup's configs
-    (GALAXY / the rule: model_bringup has no 256-row table); off: never."""
+    """MM_TUNED256 (call-time, PB.MM256): GALAXY256 / GMM256 entries first. on (shipped, FIX.45): every chunk;
+    packed (P1.2): a packed chunk only (tt/page_copy.packed_now), so a single-request 8192 chunk runs model_bringup's
+    configs (GALAXY / the rule: model_bringup has no 256-row table); off: never."""
     v = settings.get("MM_TUNED256")
     if v == "packed":
         from .page_copy import packed_now

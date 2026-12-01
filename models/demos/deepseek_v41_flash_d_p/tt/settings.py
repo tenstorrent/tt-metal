@@ -53,8 +53,11 @@ TABLE = {
         "rule; wo_a WO_A_GMM_*). Other chunk sizes make none of these keys: unchanged either way",
     ),
     "MM_TUNED256": Setting(
-        "packed",
+        "on",
         ("packed", "on", "off"),
+        "FIX.45 (overseer, owner Phase 1 plan: configs keyed by chunk size): default on = every 256-rows-a-chip chunk, "
+        "single and packed, takes GALAXY256 / GMM256 (P1.2's packed default cost single 8192 +0.6 ms q_a, +0.7..1.0 "
+        "attention); packed = the P1.2 path, kept selectable. "
         "P1.2 (OWNER 2026-11-30 Phase 1: the single-request path runs model_bringup's computation): packed = the "
         "GALAXY256 / GMM256 configs on a packed chunk only (tt/page_copy.packed_now, decided per call); a single-request "
         "8192 chunk takes GALAXY / the rule as model_bringup does (it has no 256-row table; GALAXY256's wq_b and wo_a "
@@ -810,8 +813,11 @@ TABLE = {
         "<= 1e-5), so the hc within 2.4e-7. False = the P.36 program",
     ),
     "MHC_POST_V2_SINGLE": Setting(
-        False,
+        True,
         (True, False),
+        "FIX.45 (overseer): default True, v2 on single requests too: the cross-branch single-request records stay "
+        "bit-identical to model_bringup's (mb_p1_8192 and mb_p1_5120, results/P1.2_cross_branch.md); False = the P1.2 "
+        "path, kept selectable. "
         "P1.2 (OWNER 2026-11-30 Phase 1: the single-request path runs model_bringup's programs; read per call). With "
         "MHC_POST_V2=True: False = v2 on a packed chunk only (tt/page_copy.packed_now), a single-request chunk runs the "
         "P.83 fast program as model_bringup does (it has no v2); True = v2 on every chunk (the path before P1.2; v2 is "

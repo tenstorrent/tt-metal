@@ -7165,6 +7165,62 @@ tasks:
       ladder_lanes4x1792s_tok_s_p*: '> 0'
       no_rebuild_pass_*: == 1
       program_builds_after_warmup_*: == 0
+- id: FIX.45
+  title: 'Overseer (Phase 1 rule: the ladder no worse than the previous step; P1.2 made single 8192 +0.1..+2.5'
+  step: overseer_fix
+  role: overseer
+  precheck: false
+  deps:
+  - P1.2
+  gate:
+    cmd: BRINGUP_TASK=P1.2 BRINGUP_CHUNK=8192 DS41_MM_TUNED256=off CROSS_LABEL=bt_p12_8192 CROSS_REF_LABEL=mb_p1_8192 scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_TASK=P1.2 BRINGUP_CHUNK=8192
+      DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on
+      BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py
+      && BRINGUP_TASK=P1.2 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      SKIP_POS=51200,131072,139264,262144,524288,786432,1024000 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+      && BRINGUP_TASK=P1.2 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      LADDER_POS=51200,131072,139264,262144,524288,786432,1024000 LADDER_CASES=4x2k,4x1792s scripts/run_safe_pytest.sh --run-all
+      --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py && BRINGUP_TASK=P1.2 NO_REBUILD_PACKED_STRICT=1
+      BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+    metrics:
+      cross_branch_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+      steady_tok_s_p*: '> 0'
+      ladder_lanes4x2k_tok_s_p*: '> 0'
+      ladder_lanes4x1792s_tok_s_p*: '> 0'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+  device: true
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.2_cross_branch.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.2_report.md
+  brief:
+    details: 'Overseer (Phase 1 rule: the ladder no worse than the previous step; P1.2 made single 8192 +0.1..+2.5 ms device
+      vs P1.1, results/P1.2.json vs P1.1.json: attention +0.7..+1.0, ffn_residual +1.4, q_a +0.6). Two changes, each kept
+      only if the cross-branch unit stays bit-identical (cross_branch_mismatch == 0; it runs with DS41_MM_TUNED256=off at
+      8192 because model_bringup has no 256-row table until MB.P9): (1) MM_TUNED256 default ''packed'' -> ''on'' (configs
+      keyed by chunk size, the owner plan: every 256-rows-a-chip chunk, single and packed, uses GALAXY256 / GMM256); (2) MHC_POST_V2_SINGLE
+      False -> True if mhc_post v2 is bit-identical inside the model for single requests (PB.8R: bit-identical per op): run
+      the cross-branch unit at 8192 AND 5120 with it on vs model_bringup''s records mb_p1_8192 / mb_p1_5120; keep it on only
+      if both match, else leave it off and record the evidence. Do the same check for any other packed-only program P1.2 switched
+      off for single requests that was bit-identical per op (COMMON_VALUE_SLOTS, RoPE GluedRows, window carry): on for single
+      only if the cross-branch records still match. Report device ms per rung before / after (single 8192 ladder) in results/FIX_P12_ladder.md.'
+    gate_tasks:
+    - P1.2
 - step: perf
   role: perf
   device: true
@@ -7176,6 +7232,7 @@ tasks:
     GATE'
   deps:
   - P1.2
+  - FIX.45
   paths:
   - models/demos/deepseek_v41_flash_d_p/tt
   - models/demos/deepseek_v41_flash_d_p/tests

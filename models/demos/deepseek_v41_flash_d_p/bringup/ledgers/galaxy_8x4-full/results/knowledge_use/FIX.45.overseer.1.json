@@ -1,0 +1,69 @@
+{
+ "used": [
+  {
+   "id": "DS41-417",
+   "how": "Only MM_TUNED256, MOE_HEAD_ORDER and mhc_post v2 were candidates; MOE_HEAD_ORDER (changes bits) stays packed-only, GluedRows / window carry / COMMON_VALUE_SLOTS were already on for single. Entry updated for FIX.45.",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-243",
+   "how": "Every model run went through the resident runner / gate units on the one load path; the 5120 cross-branch run went through resident submit (one fresh load).",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-417",
+   "evidence": "Out of date after FIX.45: MM_TUNED256 is now on for every 8192 chunk (tt/settings.py), and mhc_post v2 is proven bit-identical in the model at 8192 and 5120 (test_cross_branch 0/91 vs mb_p1_8192, mb_p1_5120). Entry rewritten.",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "The brief's output file results/FIX_P12_ladder.md is not on its allowed paths; the table went to results/P1.2_report.md (FIX.45 section)."
+ ],
+ "overseer": [
+  {
+   "id": "FIX.45",
+   "answer": "done",
+   "evidence": "MM_TUNED256 default on, MHC_POST_V2_SINGLE default True (tt/settings.py). test_cross_branch with v2 on single requests: 8192 gate unit 0/91 differ vs mb_p1_8192, 5120 bt_fix45_5120 0/91 differ vs mb_p1_5120. No other packed-only bit-identical program was left (GluedRows, window carry, COMMON_VALUE_SLOTS on since P1.2). Single 8192 device ms -1.1..-2.5 per rung vs P1.2 (q_a 2.39->1.82, attention -0.5..-1.8). Table in results/P1.2_report.md, because FIX_P12_ladder.md is not an allowed path."
+  },
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "No padding or inflated work: only default switches flipped."
+  },
+  {
+   "id": "OV-23",
+   "answer": "n/a",
+   "evidence": "No Python-built op added or touched; v2 and GALAXY256 are the existing prepared programs and configs."
+  },
+  {
+   "id": "OV-25",
+   "answer": "done",
+   "evidence": "No fork suites run; only the gate units and one 5120 cross-branch model check."
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "FIX.45",
+  "role": "overseer",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-01T01:00:15",
+  "head": "30c782a7fc6",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/FIX.45.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.2_cross_branch.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/FIX.45.overseer.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tt/mm_configs.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

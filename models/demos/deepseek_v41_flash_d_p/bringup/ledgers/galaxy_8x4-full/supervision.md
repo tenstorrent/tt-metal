@@ -1746,3 +1746,10 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   +0.1..+2.5 ms). Decision: configs keyed by chunk (plan), tuned on for every 8192 chunk; the batching 8192 cross-branch
   units run DS41_MM_TUNED256=off until model_bringup gets GALAXY256 in MB.P9. Attempts 2-3 aborted (pause first: an abort
   alone starts the next attempt), tasks.yaml regenerated (validate: valid), note OV-92. Resume --until P1.8.
+- 00:24 P1.2 PASS -> 30c782a7fc6 (attempt 1's code gated on resume), ACCEPTED: single 8192 bit-identical to model_bringup
+  (with MM_TUNED256=off on both sides); MOE_HEAD_ORDER=packed, MM_TUNED160 for 160 rows, single block-select 262,144,
+  MHC_POST_V2_SINGLE off, wqb_bank_ok + model_bringup's 5120 tests, cross-branch tool. Perf vs P1.1: packed flat
+  (-0.3..+1.2); single 8192 +0.1..+2.5 ms device (untuned 256 tables for single, mhc_post v1 for single: ffn_residual +1.4).
+  QUEUED FIX.45 (gate P1.2): MM_TUNED256 default packed -> on (keyed by chunk, the plan); MHC_POST_V2_SINGLE (and other
+  per-op bit-identical packed-only programs) on for single only if the cross-branch records still match.
+  The P1.1 flag (4x1792s p786432 history_gather 3.95) was noise: 1.62 at P1.2 (EH.L 1.20).

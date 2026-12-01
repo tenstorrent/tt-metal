@@ -2573,3 +2573,30 @@
   - Packed: -0.3 to +1.2 ms, noise; that path has no code change.
 - DS41_MHC_POST_V2_SINGLE=1 was also checked: cross_branch is again 0 of 91 vs mb_p1_8192, so v2 is bit-identical in
   the model. The default stays False (the brief prefers model_bringup's programs). True is an owner option.
+
+## FIX.45 (overseer fix after P1.2): GALAXY256 and mhc_post v2 back on single requests
+- What changed (tt/settings.py defaults only; the P1.2 path stays selectable):
+  - MM_TUNED256: packed -> on. Every 256-rows-a-chip chunk, single or packed, takes GALAXY256 / GMM256 (configs keyed
+    by chunk size, as the owner plan says). A 5120 chunk makes no 256-row key.
+  - MHC_POST_V2_SINGLE: False -> True. v2 runs on single requests too.
+  - tt/mm_configs.tuned256 docstring updated.
+- Evidence that v2 is bit-identical inside the model (test_cross_branch, 40 layers, prefix 40960, DECODER_SKIP=off):
+  - 8192, gate unit P1.2#test_cross_branch (DS41_MM_TUNED256=off): 0 of 91 differ vs mb_p1_8192.
+  - 5120, label bt_fix45_5120: 0 of 91 differ vs mb_p1_5120.
+  - Command for 5120: `BRINGUP_CHUNK=5120 CROSS_LABEL=bt_fix45_5120 CROSS_REF_LABEL=mb_p1_5120 ... test_cross_branch.py`,
+    through the resident runner.
+- Other packed-only programs: none left to turn on.
+  - GluedRows RoPE rows, the window carry and COMMON_VALUE_SLOTS were already on for single requests since P1.2, and
+    the records above prove them.
+  - MOE_HEAD_ORDER=free stays packed-only: it changes the bits (DS41-417).
+- Single 8192 ladder, device ms, slowest chip (P1.2 -> FIX.45; phase1_compare, results/P1.2_report.md):
+  - 51200: 82.7 -> 81.5; 131072: 84.9 -> 83.8; 139264: 84.9 -> 82.9; 262144: 89.3 -> 88.2.
+  - 524288: 95.1 -> 93.7; 786432: 104.1 -> 102.9; 1024000: 108.4 -> 106.0.
+  - Sections: q_a 2.39 -> 1.82 ms (P1.1's value); attention -0.5 to -1.8 ms.
+  - ffn_residual stays about +1.0 to +1.6 ms above P1.1 (5.3-5.9 vs 3.9-4.3). v2 is on, so this is the source
+    head order (MOE_HEAD_ORDER, packed-only by P1.2 because it changes the bits), not v2.
+- Per-chunk values touched: none. Both switches pick between programs built at warm-up; packed_now is host state set
+  by begin_packed / end_packed.
+- Results-path note: the brief asked for results/FIX_P12_ladder.md, which is not on this step's allowed paths. The
+  table is in results/P1.2_report.md (FIX.45 section).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate FIX.45 --spec $BRINGUP_SPEC --check`.
