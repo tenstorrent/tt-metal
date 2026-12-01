@@ -33,8 +33,10 @@ WHBH_EXTENSION_FORMATS = SHARED_EXTENSION_FORMATS + [
     InputOutputFormat(DataFormat.Bfp8_b, DataFormat.Bfp8_b),
     InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp8_b),
 ]
-# Quasar picks its tile shapes per format in reduce_tile_dimensions (32x16 included).
-WHBH_EXTENSION_TILE_DIMENSIONS = [(32, 16)]
+# Quasar picks its tile shapes per format in reduce_tile_dimensions (32x16, 16x16 and
+# 1x32 included). The WH/BH functional test already runs all three on this kernel, so
+# the perf sweep carries them too and those rows pair with Quasar.
+WHBH_EXTENSION_TILE_DIMENSIONS = [(32, 16), (16, 16), (1, 32)]
 EXTENSION_POOL_TYPES = [ReducePool.Average]
 
 PERF_POOL_TYPES = CORE_POOL_TYPES + EXTENSION_POOL_TYPES
