@@ -1256,10 +1256,6 @@ if run_group "teardown-sanity-ttmetal"; then
 
 TT_FABRIC_TEST_TIMEOUT=1080s run_test python3 -m pytest tests/ttnn/distributed/teardown_sanity/test_teardown_sanity.py -v -p no:cacheprovider -p no:benchmark
 
-# tt-run --transport with tt-metal ranks: two ranks on the mock galaxy exchange data through the distributed context
-# (roce is skipped on hosts without an RDMA device).
-TT_FABRIC_TEST_TIMEOUT=600s run_test python3 -m pytest tests/ttnn/distributed/test_ttrun_transport.py -v -p no:cacheprovider -p no:benchmark
-
 fi # teardown-sanity-ttmetal
 
 # Fabric builder: routers built (kernels compiled) on a QuietBox 2 mock, graph builder and stock

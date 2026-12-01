@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""A rank program for test_ttrun_transport.py: tt-metal ranks exchange data through ttnn's distributed context.
+"""A rank program for test_ttrun.py (TestRoceTransport): tt-metal ranks exchange data through ttnn's distributed context.
 
 Every rank checks allgather_int, then each pair (0-1, 2-3, ...) sends 1 B .. 16 MiB both ways and checks every byte,
 then all ranks meet at a barrier. Prints "[transport r=R] ok" on success; any mismatch raises.
