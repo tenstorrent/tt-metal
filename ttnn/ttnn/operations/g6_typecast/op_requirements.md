@@ -155,3 +155,14 @@ Measured and not kept:
   core starts already fall on spread-out banks.
 Next to try: on P39, pace the reads, for example by striding each core's walk across banks to reduce hot spots. On
 Q2185, nothing short of fewer bytes.
+
+### [ ] Refinement 5 — Speed up the uint8 ROW_MAJOR cases (F317, F322) and the decode-size typecasts
+
+**Type**: perf
+
+**Goal**: close the largest gaps to the roofline in the Every-case table (device kernel ns, BH, 110 cores, stock ttnn is the baseline of every comparison):
+- F322 `[1, 2048, 2048, 3]` bfloat16 ROW_MAJOR DRAM -> UINT8: 1 528.6 us against a roofline of 81.9 us (19x); F317 `[1, 1024, 1024, 3]` same dtypes: 360.3 us against 20.5 us (17x). Refinement 3 measured about 344 GB/s of physical traffic because every W=3 row occupies a 32 B slot; "read only the needed granule, write only a partial slot" was left untried because per-row transactions looked too expensive. Re-check that with a different access pattern: whole pages read in bulk, converted in L1, the uint8 rows packed and written as a few large contiguous transactions.
+- Q2218 `[1, 1, 4096, 256]` bfloat16 TILE -> BFLOAT8_B: 8.2 us against 7.0 us, 5 120 calls in the Qwen pass (the largest typecast time in the model). Q2232 `[1, 1, 128, 256]` -> BFLOAT8_B: 1.0 us against 0.2 us, 4 672 calls. Remove fixed per-launch cost (runtime-argument count, core range count, kernel groups) where it is a visible part of the time.
+No SUPPORTED change.
+
+**Done when**: F322, F317, Q2218 and Q2232 are faster than their current numbers with every other case of the golden suite still passing and every case still faster than stock ttnn; the golden suite is green; no case in the config-spanning guard set (TILE DRAM/L1, ROW_MAJOR DRAM, decode shapes) gets slower by more than 3 %.
