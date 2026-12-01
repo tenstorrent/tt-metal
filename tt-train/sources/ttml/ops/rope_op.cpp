@@ -278,11 +278,11 @@ namespace {
 
 std::pair<ttnn::Tensor, ttnn::Tensor> gen_freqs_at(
     uint32_t head_dim,
-    xt::xarray<float> pos,
+    const xt::xarray<uint32_t>& positions,
     float theta,
     const RopeScalingParams& p,
     const ttnn::distributed::TensorToMesh* mesh_mapper) {
-    const auto sequence_length = static_cast<uint32_t>(pos.size());
+    const auto sequence_length = static_cast<uint32_t>(positions.size());
     // pair indices: 0,0,1,1,2,2,... size=head_dim
     xt::xarray<uint32_t> pair_idx_u = xt::arange<uint32_t>(head_dim) / 2u;  // integer divide
     xt::xarray<float> pair_idx = xt::cast<float>(pair_idx_u);
@@ -299,6 +299,7 @@ std::pair<ttnn::Tensor, ttnn::Tensor> gen_freqs_at(
     }
 
     // positions column vector [L,1]
+    xt::xarray<float> pos = xt::cast<float>(positions);
     pos.reshape({sequence_length, 1u});  // member reshape
 
     // θ = pos * inv_freq  -> broadcast to [L,D]
@@ -329,7 +330,7 @@ std::pair<ttnn::Tensor, ttnn::Tensor> gen_freqs(
     float theta,
     const RopeScalingParams& p,
     const ttnn::distributed::TensorToMesh* mesh_mapper) {
-    return gen_freqs_at(head_dim, xt::arange<float>(static_cast<float>(sequence_length)), theta, p, mesh_mapper);
+    return gen_freqs_at(head_dim, xt::arange<uint32_t>(sequence_length), theta, p, mesh_mapper);
 }
 
 ttnn::Tensor gen_trans_mat() {
@@ -361,7 +362,7 @@ RotaryEmbeddingParams build_rope_params(
     // If ParallelismContext is initialized and CP is enabled, shard freqs across the CP axis.
     std::shared_ptr<ttnn::distributed::TensorToMesh> mapper;
     uint32_t local_seq_len = sequence_length;
-    xt::xarray<float> positions = xt::arange<float>(static_cast<float>(sequence_length));
+    xt::xarray<uint32_t> positions = xt::arange<uint32_t>(sequence_length);
 
     if (autograd::ctx().is_parallelism_context_initialized()) {
         auto& pctx = autograd::ctx().get_parallelism_context();
@@ -381,8 +382,7 @@ RotaryEmbeddingParams build_rope_params(
             const auto sharding = pctx.get_cp_config().sharding;
             core::distributed::validate_cp_sequence_length(sharding, sequence_length, cp_size);
             for (uint32_t i = 0; i < sequence_length; ++i) {
-                positions(i) =
-                    static_cast<float>(core::distributed::cp_global_position(sharding, i, sequence_length, cp_size));
+                positions(i) = core::distributed::cp_global_position(sharding, i, sequence_length, cp_size);
             }
         }
     }
