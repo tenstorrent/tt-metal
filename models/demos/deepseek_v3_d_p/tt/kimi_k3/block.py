@@ -19,6 +19,7 @@ answers `writes_kv`, and a residual it talks to rather than carries.
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import ttnn
@@ -73,9 +74,14 @@ class TtKimiK3Block(LightweightModule):
         moe_impl: Optional[str] = None,  # tt/moe_impl.py: "block" (K3's default) / "ttmoe"
     ):
         super().__init__()
-        # The attention and FFN norms as one fused distributed op (USE_FUSED_PREFILL_RMSNORM), as GLM-5.3 and K2.7.
+        # The attention and FFN norms as one fused distributed op (USE_FUSED_PREFILL_RMSNORM), as GLM-5.3 and K2.7;
+        # PREFILL_FUSED_RMSNORM=0 opts out (a [RING,RING] seam stage, whose host cannot resolve every chip of the mesh).
         if use_fused_rmsnorm is None:
-            use_fused_rmsnorm = getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False) and is_blackhole()
+            use_fused_rmsnorm = (
+                getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False)
+                and is_blackhole()
+                and os.environ.get("PREFILL_FUSED_RMSNORM", "1") != "0"
+            )
         # Packed forward (forward_packed): `forward_chunks` chunks of `seq_len` tokens back to back. The
         # attention runs per chunk at the per-chunk size; the FFN (ffn_norm, MoE / dense FFN) runs once over
         # all forward_chunks * seq_len tokens, so the MoE is sized for them.
