@@ -2510,8 +2510,8 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_HoistedExpInit_MultiTilePasses) {
 // ---------------------------------------------------------------------------
 // Program-cache hits on fresh tensors. A launch on new tensors of the same shapes reuses the program, so its outputs
 // must match a cache miss on the same tensors bit for bit, and the earlier launch's outputs must stay as they were. One
-// case per work split: light/heavy pairs for causal attention, a row split over two core groups, and a mask read from
-// DRAM.
+// case per work split: light/heavy chunk pairs for causal attention, a contiguous item split where some cores take one
+// item more, and a mask read from DRAM.
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -2595,13 +2595,15 @@ void expect_cache_hit_on_fresh_tensors_matches_miss(
 }  // namespace
 
 TEST_F(SDPAForwardTest, ProgramCacheHit_CausalBalancedPairs) {
-    // 2 * 8 heads of 32 tile rows: 256 light/heavy pairs, at least one per core on any grid.
+    // 2 * 8 heads of 32 tile rows: the pick shrinks the Q chunk until every core has a light/heavy pair, to 128
+    // two-row pairs on grids of up to 128 cores and 256 one-row pairs on 130.
     expect_cache_hit_on_fresh_tensors_matches_miss(
         2U, 8U, 1024U, 64U, ttml::metal::AttentionMaskType::Causal, "causal balanced pairs");
 }
 
 TEST_F(SDPAForwardTest, ProgramCacheHit_RowSplitOverTwoCoreGroups) {
-    // One tile row per head and 2 * cores + 3 heads: three cores take three rows and the others two.
+    // One tile row per head and 2 * cores + 3 heads, one item each: three cores take three items and the others two
+    // (split_work_to_cores' two core groups; here one compute kernel walks each core's item list).
     expect_cache_hit_on_fresh_tensors_matches_miss(
         1U,
         ttml::test_utils::two_core_group_units(3U),
@@ -2612,7 +2614,8 @@ TEST_F(SDPAForwardTest, ProgramCacheHit_RowSplitOverTwoCoreGroups) {
 }
 
 TEST_F(SDPAForwardTest, ProgramCacheHit_ArbitraryMask) {
-    // Two tile rows per head and cores + 3 heads: six cores take three rows and the others two.
+    // Two tile rows per head and cores + 3 heads: the pick makes one two-row item per head (no K/V group to stack),
+    // so three cores take two items and the others one.
     expect_cache_hit_on_fresh_tensors_matches_miss(
         1U,
         ttml::test_utils::num_worker_cores() + 3U,
