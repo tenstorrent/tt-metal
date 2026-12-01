@@ -28,6 +28,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_FUSED_PROJ             | fused attention / GDN input projections    | 1       |
 | QWEN38_NGRAM_PRELOAD          | n-gram table into the page cache at start  | 1       |
 | QWEN38_NGRAM_PRELOAD_WAIT_S   | most seconds startup waits for the preload | 300     |
+| QWEN38_NGRAM_LOOKUP_AHEAD     | prefill n-gram lookups one pass ahead      | 1       |
 | QWEN38_FUSED_BOUNDARY         | decode block boundaries (needs FUSED_HC)   | 0       |
 | QWEN38_ASYNC_TP_REDUCE        | async TP all-reduce in decode (row layout) | 0       |
 | QWEN38_ROW_SPLIT              | row-split prefill at concurrency 1 (vLLM)  | 1       |
@@ -145,6 +146,10 @@ NGRAM_PRELOAD_ENV = "QWEN38_NGRAM_PRELOAD"
 # at most this long for the preload to finish (Qwen38FlashNextModel.wait_for_ngram_preload); 0: no wait. A preload still
 # running then only warns: lookups of rows not read yet go to the disk.
 NGRAM_PRELOAD_WAIT_ENV = "QWEN38_NGRAM_PRELOAD_WAIT_S"
+# A prefill's PLE n-gram lookups started one pass (slot prefill) or one step (row split) ahead on a thread, while the
+# pass before is issued: the prompt's tokens are known before its passes run (Qwen38FlashNextModel._ngram_ahead). Off:
+# every lookup when its layer asks for it.
+NGRAM_LOOKUP_AHEAD_ENV = "QWEN38_NGRAM_LOOKUP_AHEAD"
 # The decode block boundaries (TP reduce + hyper-connection write + next read) through tt/fused/boundary.py
 # (DecodeBoundary); it composes the fused hyper-connection programs, so it needs QWEN38_FUSED_HC=1.
 FUSED_BOUNDARY_ENV = "QWEN38_FUSED_BOUNDARY"
@@ -310,6 +315,7 @@ SWITCH_ENVS = (
     FUSED_PROJ_ENV,
     NGRAM_PRELOAD_ENV,
     NGRAM_PRELOAD_WAIT_ENV,
+    NGRAM_LOOKUP_AHEAD_ENV,
     FUSED_BOUNDARY_ENV,
     ASYNC_TP_REDUCE_ENV,
     ROW_SPLIT_ENV,
@@ -625,6 +631,7 @@ class RunConfig:
     fused_projections: bool = True
     ngram_preload: bool = True
     ngram_preload_wait_s: int = DEFAULT_NGRAM_PRELOAD_WAIT_S
+    ngram_lookup_ahead: bool = True
     # Off: the fused_write stage (tt/fused/boundary.py) is checked at boundary level only (match, trace replay); its
     # boundary profile (test_profile_boundary.py) and the 48-layer fused vs staged model test
     # (test_galaxy_boundary_model.py) have not run, so neither the gain nor how its 1-ulp residual rounding spreads over
@@ -798,6 +805,7 @@ class RunConfig:
             fused_projections=env_flag(FUSED_PROJ_ENV, default=True, environ=environ),
             ngram_preload=env_flag(NGRAM_PRELOAD_ENV, default=True, environ=environ),
             ngram_preload_wait_s=int(_environ(environ).get(NGRAM_PRELOAD_WAIT_ENV) or cls.ngram_preload_wait_s),
+            ngram_lookup_ahead=env_flag(NGRAM_LOOKUP_AHEAD_ENV, default=True, environ=environ),
             fused_boundary=fused_boundary,
             async_tp_reduce=env_flag(ASYNC_TP_REDUCE_ENV, environ=environ),
             row_split=env_flag(ROW_SPLIT_ENV, default=True, environ=environ),
@@ -849,6 +857,7 @@ class RunConfig:
         args.fused_input_proj = self.fused_projections
         args.ngram_preload = self.ngram_preload
         args.ngram_preload_wait_s = self.ngram_preload_wait_s
+        args.ngram_lookup_ahead = self.ngram_lookup_ahead
         args.gdn_dram_readers = self.gdn_dram_readers
         args.moe_sparse_prefill = self.sparse_prefill
         args.moe_sparse_min_tokens = self.sparse_min_tokens
@@ -1028,6 +1037,7 @@ def active_config(model, traced, sample_on_device=False):
         # Whether a preload was started (its progress: model.ngram_preload, wait_for_ngram_preload), not whether it
         # is done: the line stays the same while it runs.
         "ngram_preload": _on_off(getattr(model, "ngram_preload", None) is not None),
+        "ngram_lookup_ahead": _on_off(getattr(model, "ngram_lookup_ahead", False)),
         # The DecodeBoundary mode the layers run (staged / fused), off without one.
         "fused_boundary": _same(_boundary_mode(layer) for layer in layers) or "n/a",
         "decode_matmul_configs": _on_off(_same(c.decode_matmul_configs for c in moe)),

@@ -2,11 +2,17 @@
 """Exact host-side Qwen4Exp n-gram indices and sparse mmap row lookup."""
 
 import math
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
 import numpy as np
 import torch
+
+# Lookups started ahead that may wait for their caller (Qwen38NGramEmbedding.prefetch): two prefill passes of a mesh
+# with up to 8 user columns.
+PREFETCH_PENDING = 16
 
 MASK64 = (1 << 64) - 1
 GAMMA = 0x9E3779B97F4A7C15
@@ -312,6 +318,12 @@ class Qwen38NGramEmbedding:
         self._pread_fd = None
         self._executor = None
         self._table = None
+        # Lookups started ahead (prefetch): [(ids, context or None, future)], oldest first; their thread.
+        self._prefetched = []
+        self._prefetch_lock = threading.Lock()
+        self._prefetch_executor = None
+        # Host seconds the callers waited (stats): the lookups, the ones started ahead among them, the uploads.
+        self._stats = {"lookups": 0, "lookup_s": 0.0, "ahead": 0, "uploads": 0, "upload_s": 0.0}
         self.startup_seconds = None
         self.resident_table_bytes = 0
 
@@ -472,6 +484,11 @@ class Qwen38NGramEmbedding:
         if executor is not None:
             executor.shutdown(wait=True)
             self._executor = None
+        self.drop_prefetched()
+        executor = getattr(self, "_prefetch_executor", None)
+        if executor is not None:
+            executor.shutdown(wait=True)
+            self._prefetch_executor = None
 
         fd = getattr(self, "_pread_fd", None)
         if fd is not None:
@@ -513,48 +530,9 @@ class Qwen38NGramEmbedding:
         if batch_size != dp_size:
             raise ValueError(f"Expected {dp_size} token streams, got {batch_size}")
 
+        start = time.perf_counter()
         host = host.reshape(batch_size, 1, seq_len, embed_dim).contiguous()
 
-        return ttnn.as_tensor(
-            host,
-            device=self.mesh,
-            dtype=self.dtype if self.dtype is not None else ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ShardTensor2dMesh(
-                self.mesh,
-                dims=(0, None),
-                mesh_shape=tuple(self.mesh.shape),
-            ),
-        )
-
-    def forward_host(self, input_ids, previous_context=None):
-        ids = torch.as_tensor(input_ids, dtype=torch.long, device="cpu")
-        if ids.ndim != 2:
-            raise ValueError("Expected input_ids [B,T]")
-        indices = self.indices(ids, previous_context)
-        embeddings = self.lookup(indices)
-        context_len = self.cfg.ngram_size - 1
-        if previous_context is None:
-            previous_context = torch.full((ids.shape[0], context_len), self.cfg.eos_token_id, dtype=torch.long)
-        else:
-            previous_context = torch.as_tensor(previous_context, dtype=torch.long, device="cpu")
-        next_context = torch.cat([previous_context, ids], dim=1)[:, -context_len:].clone()
-        return embeddings, next_context
-
-    def forward(self, input_ids, previous_context=None):
-        import ttnn  # Optional for host-only hash/lookup tests.
-
-        host, next_context = self.forward_host(input_ids, previous_context)
-        dp_size = self.mesh.shape[0]
-        batch_size, seq_len, embed_dim = host.shape
-
-        if batch_size != dp_size:
-            raise ValueError(f"Expected {dp_size} token streams (one per DP row), " f"got {batch_size}")
-
-        # Shard across DP rows, replicate across TP columns.
-        # Global [DP,1,T,E] -> local [1,1,T,E] per chip.
-        host = host.reshape(batch_size, 1, seq_len, embed_dim).contiguous()
         embedding = ttnn.as_tensor(
             host,
             device=self.mesh,
@@ -567,4 +545,90 @@ class Qwen38NGramEmbedding:
                 mesh_shape=tuple(self.mesh.shape),
             ),
         )
-        return embedding, next_context
+        self._stats["uploads"] += 1
+        self._stats["upload_s"] += time.perf_counter() - start
+        return embedding
+
+    def prefetch(self, input_ids, previous_context=None):
+        """Start forward_host(input_ids, previous_context) on a thread now. The next forward_host (or forward) call
+        with equal ids and context takes that result instead of looking the rows up; every other call looks its rows
+        up as before, so a lookup started for inputs nobody asks for only costs its work. For a prefill, whose tokens
+        are known before its passes run: the lookup of pass k + 1 goes on while pass k is issued. At most
+        PREFETCH_PENDING results wait (42 MB each at 8 x 1024 tokens); the oldest is dropped past that."""
+        ids = torch.as_tensor(input_ids, dtype=torch.long, device="cpu").clone()
+        context = (
+            None
+            if previous_context is None
+            else torch.as_tensor(previous_context, dtype=torch.long, device="cpu").clone()
+        )
+        if self._prefetch_executor is None:
+            self._prefetch_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ngram-ahead")
+        future = self._prefetch_executor.submit(self._lookup_host, ids, context)
+        with self._prefetch_lock:
+            self._prefetched.append((ids, context, future))
+            dropped = self._prefetched[:-PREFETCH_PENDING]
+            del self._prefetched[:-PREFETCH_PENDING]
+        for _, _, old in dropped:
+            old.cancel()
+
+    def drop_prefetched(self):
+        """Forget the lookups started ahead that nobody took (the end of a prefill, or one that failed)."""
+        with self._prefetch_lock:
+            dropped, self._prefetched = self._prefetched, []
+        for _, _, future in dropped:
+            future.cancel()
+
+    def _take_prefetched(self, ids, previous_context):
+        """The lookup started ahead for exactly these ids and context (removed from the waiting ones), or None."""
+        if not self._prefetched:
+            return None
+        context = None if previous_context is None else torch.as_tensor(previous_context, dtype=torch.long)
+        with self._prefetch_lock:
+            for i, (ahead_ids, ahead_context, future) in enumerate(self._prefetched):
+                same_context = (
+                    ahead_context is None
+                    if context is None
+                    else ahead_context is not None and torch.equal(ahead_context, context)
+                )
+                if same_context and torch.equal(ahead_ids, ids):
+                    del self._prefetched[i]
+                    return future
+        return None
+
+    def stats(self):
+        """Host time the callers of this embedding waited so far: {"lookups": calls, "lookup_s": their seconds (a
+        lookup started ahead counts what was left to wait), "ahead": the calls that took a lookup started ahead,
+        "uploads", "upload_s": the host-to-device writes of forward / finish_lookup}."""
+        return dict(self._stats)
+
+    def forward_host(self, input_ids, previous_context=None):
+        """Token ids [B, T] after the contexts previous_context [B, ngram_size - 1] (EOS when None) -> (bf16
+        embeddings [B, T, embed_dim], the contexts after the ids [B, ngram_size - 1])."""
+        start = time.perf_counter()
+        ids = torch.as_tensor(input_ids, dtype=torch.long, device="cpu")
+        if ids.ndim != 2:
+            raise ValueError("Expected input_ids [B,T]")
+        ahead = self._take_prefetched(ids, previous_context)
+        result = ahead.result() if ahead is not None else self._lookup_host(ids, previous_context)
+        self._stats["lookups"] += 1
+        self._stats["ahead"] += ahead is not None
+        self._stats["lookup_s"] += time.perf_counter() - start
+        return result
+
+    def _lookup_host(self, ids, previous_context):
+        """forward_host's hash and row lookup (no lookup started ahead is taken: its thread runs this)."""
+        indices = self.indices(ids, previous_context)
+        embeddings = self.lookup(indices)
+        context_len = self.cfg.ngram_size - 1
+        if previous_context is None:
+            previous_context = torch.full((ids.shape[0], context_len), self.cfg.eos_token_id, dtype=torch.long)
+        else:
+            previous_context = torch.as_tensor(previous_context, dtype=torch.long, device="cpu")
+        next_context = torch.cat([previous_context, ids], dim=1)[:, -context_len:].clone()
+        return embeddings, next_context
+
+    def forward(self, input_ids, previous_context=None):
+        """forward_host, uploaded: -> (embeddings on the mesh, [1, 1, T, embed_dim] per chip, the row's on every chip
+        of a mesh row; the contexts after the ids)."""
+        host, next_context = self.forward_host(input_ids, previous_context)
+        return self._upload(host), next_context

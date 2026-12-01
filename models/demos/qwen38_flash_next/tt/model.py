@@ -563,6 +563,9 @@ class Qwen38FlashNextModel:
         # TEN-39: overlap host N-gram lookup with preceding decoder layers.
         # Set False for synchronous baseline measurements and debugging.
         self.enable_ngram_overlap = True
+        # A prefill's n-gram lookups started one pass (slot prefill) or one step (row split) ahead, on a thread
+        # (_slot_pass_inputs, _ngram_ahead_split). False: every lookup when its layer asks for it, for a comparison.
+        self.ngram_lookup_ahead = getattr(args, "ngram_lookup_ahead", True)
         self.slots = SlotTable(self.rows, self.cols) if slot_users else None
         # Traced decode (tt/slot_trace.py): the program variants run so far (ensure_warm), and the decode traces, while
         # which no variant that has never run may run.
@@ -2217,8 +2220,13 @@ class Qwen38FlashNextModel:
         tracer: SplitStepTrace (prefill_slot_split with trace_split): a step whose key has a trace replays it."""
         self._row_split_mesh()
         logits = None
+        ngram_before = self._ngram_stats()
         try:
-            for step in self._split_steps(tokens, steps):
+            split_steps = self._split_steps(tokens, steps)
+            for i, step in enumerate(split_steps):
+                # The n-gram lookups of the next step while this one runs (the first step's before its other inputs).
+                for upcoming in ([step] if i == 0 else []) + split_steps[i + 1 : i + 2]:
+                    self._ngram_ahead_split(upcoming)
                 try:
                     traced = tracer is not None and tracer.has(step.key)
                     h = tracer.replay(step) if traced else self._prefill_split_step(step)
@@ -2234,6 +2242,7 @@ class Qwen38FlashNextModel:
             # As prefill_slots: a decode trace replayed after the split may overwrite what the indexers keep (a split
             # step's own tails and RoPE are its persistent step inputs, not these caches).
             _free_prefill_caches(self._split_attention())
+            self._end_ngram_prefill("row-split prefill", ngram_before)
         return logits
 
     def _split_last_token(self, h, step):
@@ -2464,16 +2473,13 @@ class Qwen38FlashNextModel:
         # The host's part of the prefill: until the layers of every pass are enqueued (the logits readback waits for
         # the device). Close to the whole prefill time when the host issuing ops is the limit (perf/bench.py prints it).
         issue_s = 0.0
+        ngram_before = self._ngram_stats()
+        pass_inputs = self._slot_pass_inputs(prompts, lengths, new, passes)
         try:
             for begin, n in passes:
                 issue_t0 = time.perf_counter()
-                valid = (lengths - begin).clamp(0, n) * new
+                ids, valid = next(pass_inputs)  # (with lookups ahead: the next pass's start here)
                 ends = new & (lengths > begin) & (lengths <= begin + n)
-                ids = torch.zeros(self.rows, self.cols, n, dtype=torch.long)
-                for s, p in prompts.items():
-                    r, c = table.chip(s)
-                    v = int(valid[r, c])
-                    ids[r, c, :v] = p[begin : begin + v]
                 chunk = PrefillChunk.build(self.mesh, begin, n, valid, ends, ratio)
                 cos, sin = self.args.rope_tables.prefill(self.mesh, n, start=begin)
                 step = SlotPass("prefill", ids, valid, cos=cos, sin=sin, chunk=chunk)
@@ -2507,6 +2513,7 @@ class Qwen38FlashNextModel:
         finally:
             _free_prefill_caches(attention)
             self.last_prefill_issue_s = issue_s
+            self._end_ngram_prefill("prefill_slots", ngram_before)
         table.position[new] = lengths[new]
         self._mark_warm(keys)
         if index is not None:
@@ -2606,6 +2613,103 @@ class Qwen38FlashNextModel:
             ngram=ngram or None,
             keep=keep,
         )
+
+    def _slot_pass_tokens(self, prompts, lengths, new, begin, n):
+        """The tokens of the slot prefill pass (begin, n) -> (ids int64 [rows, cols, n], 0 past a user's tokens;
+        valid [rows, cols]: each new user's tokens in the pass)."""
+        valid = (lengths - begin).clamp(0, n) * new
+        ids = torch.zeros(self.rows, self.cols, n, dtype=torch.long)
+        for s, p in prompts.items():
+            r, c = self.slots.chip(s)
+            v = int(valid[r, c])
+            ids[r, c, :v] = p[begin : begin + v]
+        return ids, valid
+
+    def _slot_pass_inputs(self, prompts, lengths, new, passes):
+        """The tokens of the slot prefill passes, one pass per next() -> (ids, valid) as _slot_pass_tokens, each
+        pass's built once. With ngram_lookup_ahead, handing out a pass first starts the n-gram lookups of the pass
+        after it (_ngram_ahead; before the first pass its own too), so they run while the pass handed out is issued.
+        Without it nothing is built or started ahead."""
+        if not self.ngram_lookup_ahead:
+            for begin, n in passes:
+                yield self._slot_pass_tokens(prompts, lengths, new, begin, n)
+            return
+        tokens = contexts = None
+        for k, (begin, n) in enumerate(passes):
+            if k == 0:
+                tokens = self._slot_pass_tokens(prompts, lengths, new, begin, n)
+                contexts = self._ngram_ahead(*tokens)
+            upcoming = None
+            if k + 1 < len(passes):
+                upcoming = self._slot_pass_tokens(prompts, lengths, new, *passes[k + 1])
+                contexts = self._ngram_ahead(*upcoming, contexts)
+            yield tokens
+            tokens = upcoming
+
+    def _ngram_ahead(self, ids, valid, contexts=None):
+        """Start the PLE n-gram lookups of a slot prefill pass on the lookup thread (Qwen38NGramEmbedding.prefetch),
+        with the inputs its layers will ask for: per PLE layer, the ids [rows, n] of every column with a valid row,
+        after the column's contexts. contexts: {(layer index, column): [rows, ngram_size - 1]}, what the last call
+        returned (default: the layers' contexts now, for the first pass) -> the contexts after this pass, each row
+        after its valid tokens (PLEUserState.ngram_forward_rows). A pass whose inputs turn out different looks its
+        rows up as without this: the result of a lookup is only taken for equal ids and contexts."""
+        after = {}
+        for layer in self._ple_layers():
+            prefetch = getattr(layer.ngram, "prefetch", None)
+            if prefetch is None:
+                continue
+            for c, state in enumerate(layer.ple_states):
+                key = (layer.layer_idx, c)
+                before = contexts[key] if contexts and key in contexts else state.token_context.clone()
+                if bool(valid[:, c].any()):
+                    prefetch(ids[:, c], before)
+                    width = before.shape[1]
+                    before = torch.stack(
+                        [torch.cat([before[r], ids[r, c, : int(valid[r, c])]])[-width:] for r in range(ids.shape[0])]
+                    )
+                after[key] = before
+        return after
+
+    def _ngram_ahead_split(self, step):
+        """_ngram_ahead for a row-split step: its rows' ids after the tokens before each row's chunk (_ple_split)."""
+        if not self.ngram_lookup_ahead:
+            return
+        for layer in self._ple_layers():
+            prefetch = getattr(layer.ngram, "prefetch", None)
+            if prefetch is not None:
+                cfg = layer.ngram.cfg
+                prefetch(step.row_ids(), step.row_context(cfg.ngram_size - 1, cfg.eos_token_id))
+
+    def _ngram_stats(self):
+        """The PLE layers' n-gram host times so far, summed (Qwen38NGramEmbedding.stats). The uploads include the
+        row split's writes of its n-gram step inputs (MeshInputs.write; eager steps and trace replays)."""
+        total = {}
+        for layer in self._ple_layers():
+            stats = getattr(layer.ngram, "stats", None)
+            for name, value in (stats() if stats is not None else {}).items():
+                total[name] = total.get(name, 0) + value
+        split = getattr(self, "_row_split", None)
+        written = getattr(getattr(split, "inputs", None), "written", {})
+        for layer in self._ple_layers():
+            writes, seconds = written.get(("ngram", layer.layer_idx), (0, 0.0))
+            total["uploads"] = total.get("uploads", 0) + writes
+            total["upload_s"] = total.get("upload_s", 0.0) + seconds
+        return total
+
+    def _end_ngram_prefill(self, what, before):
+        """The end of a prefill: forget the lookups started ahead that nobody took, and log the host time its n-gram
+        lookups and uploads took (before: _ngram_stats at its start)."""
+        for layer in self._ple_layers():
+            drop = getattr(layer.ngram, "drop_prefetched", None)
+            if drop is not None:
+                drop()
+        now = self._ngram_stats()
+        d = {name: value - before.get(name, 0) for name, value in now.items()}
+        if d.get("lookups"):
+            logger.info(
+                f"{what}: n-gram lookups {d['lookups']} ({d['ahead']} started ahead), {1e3 * d['lookup_s']:.1f} ms "
+                f"waited; uploads {d['uploads']}, {1e3 * d['upload_s']:.1f} ms"
+            )
 
     def _slot_passes(self, start, total):
         """(begin, n) of every prefill pass from `start` (a multiple of prefill_chunk) to `total` tokens: the passes of
@@ -2788,15 +2892,12 @@ class Qwen38FlashNextModel:
         persistent_chunks = {}
         persistent_gdn = {}
         persistent_ple = {}
+        ngram_before = self._ngram_stats()
+        pass_inputs = self._slot_pass_inputs(prompts, lengths, new, passes)
         try:
             for start, n in passes:
-                valid = (lengths - start).clamp(0, n) * new
+                ids, valid = next(pass_inputs)  # (with lookups ahead: the next pass's start here)
                 ends = new & (lengths > start) & (lengths <= start + n)
-                ids = torch.zeros(self.rows, self.cols, n, dtype=torch.long)
-                for s, p in prompts.items():
-                    r, c = table.chip(s)
-                    v = int(valid[r, c])
-                    ids[r, c, :v] = p[start : start + v]
                 # Persistent inputs are reused across compatible chunk shapes.
                 # Host-to-device copies happen before layer execution.
                 ids_host = ids.reshape(self.rows, self.cols * n)
@@ -3168,6 +3269,7 @@ class Qwen38FlashNextModel:
             for persistent in persistent_inputs.values():
                 persistent.free()
             _free_prefill_caches(attention)
+            self._end_ngram_prefill("prefill_slots (cached)", ngram_before)
         table.position[new] = lengths[new]
         self._mark_warm(keys)
 
