@@ -1,6 +1,6 @@
 # RISC-V performance counters
 
-Reference for the performance monitor inside the RISC-V cores of a Tensix tile and for `TT_METAL_PROFILE_RISCV_PMC`, the tt-metal runtime option that captures it in the device profiler. [hardware_reference.md](hardware_reference.md) covers the Tensix MMIO counters, this file the monitor that sits inside the cores themselves; section 9 compares the two.
+Reference for the performance monitor inside the RISC-V cores of a Tensix tile and for `TT_METAL_PROFILE_RISCV_PMC`, the tt-metal runtime option that captures it in the device profiler. [hardware_reference.md](hardware_reference.md) covers the Tensix MMIO counters, this file the monitor that sits inside the cores themselves. Section 9 compares the two.
 
 ## 1. Support matrix
 
@@ -10,7 +10,7 @@ Reference for the performance monitor inside the RISC-V cores of a Tensix tile a
 | Blackhole | active ethernet tile ERISC0 | yes: same core and CSRs as the baby cores | yes | `kernel_main()` |
 | Quasar | TRISC0..3 of each Neo | yes: same CSR set, two extra events (section 6) | yes | `run_kernel()` |
 | Quasar | DM2..DM7 (the DMs that run a kernel) | yes: `mcycle`, `minstret`, `mhpmcounter3..6` (section 7) | yes | `kernel_main()` |
-| Quasar | DM0 | yes, as above | yes | the launch: TRISC release to the end of the dataflow-buffer drain; DM0 runs no kernel |
+| Quasar | DM0 | yes, as above | yes | the launch: TRISC release to the end of the dataflow-buffer drain. DM0 runs no kernel |
 | Quasar | DM1 | yes, as above | no | none |
 | Wormhole | all RISC-V cores | no: the cores implement no performance counter CSRs | no | none |
 | Blackhole | idle ethernet tile, subordinate ERISC1, DRAM tile RISC | same core design | not captured | none |
@@ -19,7 +19,7 @@ Every window is entered after the CRT init and the go message, so rows of differ
 
 The Blackhole baby-core CSR list in the public ISA documentation
 ([BlackholeA0/TensixTile/BabyRISCV/CSRs.md](https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/TensixTile/BabyRISCV/CSRs.md))
-contains `mcycle`, `minstret`, `mhpmcounter3/4`, `mhpmevent3/4` and `mcountinhibit` at the addresses used here. Quasar TRISCs use the same core design with the same CSR addresses; the Quasar data-movement cores are 64-bit cores with the standard counter CSRs. Both Quasar families run in machine mode.
+contains `mcycle`, `minstret`, `mhpmcounter3/4`, `mhpmevent3/4` and `mcountinhibit` at the addresses used here. Quasar TRISCs use the same core design with the same CSR addresses. The Quasar data-movement cores are 64-bit cores with the standard counter CSRs. Both Quasar families run in machine mode.
 
 Wormhole RISC-V cores have no `mcycle`, `minstret` or `mhpm*` CSRs, so the option fails the JIT build on Wormhole instead of producing empty data.
 
@@ -33,7 +33,7 @@ The headers are in tt-llk next to the Tensix counter headers (`tools/include/per
 export TT_METAL_PROFILE_RISCV_PMC=0x10110111,0xA0000000   # mhpmevent3, mhpmevent4
 ```
 
-One or two selects, hex or decimal, comma separated; `mhpmevent4` defaults to 0. The selects use the nibble layout of section 5 and apply to every core except the Quasar data-movement cores, which take their own one to four selects in `TT_METAL_PROFILE_RISCV_PMC_DM` (section 7); without it their counters stay idle and only `mcycle` and `minstret` are captured. `TT_METAL_PROFILE_RISCV_PMC_DM` alone does nothing and logs a warning. Setting the option forces the device profiler on. The selects are compile-time constants of the kernel and firmware builds and are part of the build key (the DM selects only on Quasar), so changing them rebuilds. Both selects zero is rejected, as are trace-only and streaming profiling.
+One or two selects, hex or decimal, comma separated. `mhpmevent4` defaults to 0. The selects use the nibble layout of section 5 and apply to every core except the Quasar data-movement cores, which take their own one to four selects in `TT_METAL_PROFILE_RISCV_PMC_DM` (section 7). Without it their counters stay idle and only `mcycle` and `minstret` are captured. `TT_METAL_PROFILE_RISCV_PMC_DM` alone does nothing and logs a warning. Setting the option forces the device profiler on. The selects are compile-time constants of the kernel and firmware builds and are part of the build key (the DM selects only on Quasar), so changing them rebuilds. Both selects zero is rejected, as are trace-only and streaming profiling.
 
 Each core emits three `TS_DATA` markers per launch (five on a Quasar data-movement core with counter 5 or 6 armed), payload in the `data` column of `profile_log_device.csv`: the counter deltas, the `mcycle` and `minstret` deltas and the selects. `tools/python/tt_llk_perf/riscv_pmc.py` has the layout. The selects are re-emitted every launch so each capture says which events it counted. A core that runs no kernel in a launch publishes nothing for it, and dispatch kernels are not captured.
 
@@ -48,7 +48,7 @@ The monitor is read twice per launch: `begin()` writes four CSRs and reads two, 
 | Address | CSR | Notes |
 |---|---|---|
 | `0xB00` / `0xB80` | `mcycle` / `mcycleh` | Free-running, writable, not gated by `mcountinhibit`. `0xC00` is a read/write alias. |
-| `0xB02` / `0xB82` | `minstret` / `minstreth` | Instructions retired; not gated by `mcountinhibit`. `0xC02` is an alias. |
+| `0xB02` / `0xB82` | `minstret` / `minstreth` | Instructions retired. Not gated by `mcountinhibit`. `0xC02` is an alias. |
 | `0xB03` / `0xB83` | `mhpmcounter3` / `3h` | Programmable counter. |
 | `0xB04` / `0xB84` | `mhpmcounter4` / `4h` | Programmable counter. |
 | `0xB05`, `0xB06` | `mhpmcounter5`, `mhpmcounter6` | Programmable counters of the Quasar data-movement cores only. |
@@ -80,18 +80,18 @@ Examples: `0x10110111` selects stall-any in BP, IF, DE, EX, LS and MEM, a union 
 
 ## 6. Events
 
-`riscv_pmc_blackhole.h` lists every event of the baby cores with its select and a one-line meaning; Quasar TRISCs have the same events plus the two in `trisc_extra_events` of `riscv_pmc_quasar.h` (IF 7 and 8). The select of an event is its group index shifted into the group's nibble.
+`riscv_pmc_blackhole.h` lists every event of the baby cores with its select and a one-line meaning. Quasar TRISCs have the same events plus the two in `trisc_extra_events` of `riscv_pmc_quasar.h` (IF 7 and 8). The select of an event is its group index shifted into the group's nibble.
 
 ## 7. Quasar data-movement cores
 
-The DM cores use the standard 64-bit counters at the same CSR addresses as above, four programmable counters instead of two. Counters 3 and 4 use markers 9092 and 9094 like every other core; counters 5 and 6 use markers 9095 and 9096, emitted only when select 5 or 6 is non-zero. The select encoding is not in the public ISA and differs from the baby cores:
+The DM cores use the standard 64-bit counters at the same CSR addresses as above, four programmable counters instead of two. Counters 3 and 4 use markers 9092 and 9094 like every other core. Counters 5 and 6 use markers 9095 and 9096, emitted only when select 5 or 6 is non-zero. The select encoding is not in the public ISA and differs from the baby cores:
 
 - `mhpmevent` is `(event mask << 8) | event set`. The counter advances when any masked event of the set fires. Set them with `TT_METAL_PROFILE_RISCV_PMC_DM=<mhpmevent3>[,<mhpmevent4>[,<mhpmevent5>[,<mhpmevent6>]]]`. A missing select leaves its counter idle.
 - `mcycle` does not count while the core waits in WFI.
 - The HPM counters are 40 bits and are not reset, so the capture zeroes them at the start of each launch.
 - A counter increments one cycle after its event.
 
-The select of one event is `((1 << bit) << 8) | set`; OR the masks of events of the same set. `dm_events` in `riscv_pmc_quasar.h` lists the events of sets 0 (commits by class), 1 (pipeline interlocks and flushes) and 2 (cache misses and releases). Examples: `0x201` counts long-latency stalls, `0x801` instruction cache blocked cycles, `0x1001` data cache blocked cycles, `0x202` data cache misses. Four counters read two event sets at once, for example `0x201,0x801,0x202,0x402`.
+The select of one event is `((1 << bit) << 8) | set`. OR the masks of events of the same set. `dm_events` in `riscv_pmc_quasar.h` lists the events of sets 0 (commits by class), 1 (pipeline interlocks and flushes) and 2 (cache misses and releases). Examples: `0x201` counts long-latency stalls, `0x801` instruction cache blocked cycles, `0x1001` data cache blocked cycles, `0x202` data cache misses. Four counters read two event sets at once, for example `0x201,0x801,0x202,0x402`.
 
 ## 8. Semantics and traps
 
@@ -123,7 +123,7 @@ kind = riscv_pmc.core_kind("blackhole", "TRISC_1")        # "baby"
 riscv_pmc.decode_launch("blackhole", kind, launch)         # event names, mcycle, minstret, derived metrics
 ```
 
-`unpack_launch` takes the two upper payloads as optional fourth and fifth arguments and `decode_launch` then also names `event5` and `event6` on data-movement cores. `riscv_metrics.compute_riscv_metrics(cycles, instret, counts)` gives `riscv_ipc_ratio`, `riscv_stall_pct`, `riscv_mem_stall_per_tti_push_ratio` and, per armed event, `riscv_<event>_pct` (per cycle) and `riscv_<event>_per_instr_ratio`. Absent inputs read `None`; `riscv_stall_pct` needs the stall union of section 5 armed on one counter. `perf_counter_analysis.decode_riscv_pmc_markers(rows, arch)` pairs the marker streams of every core on every device and returns a dataframe with the `window` and `wrapped` columns; it takes marker rows from a device log with the `PCIe slot` column as `device_id`, optionally with the `zone_name` and `type` columns for the wrap check, and is not part of the ops report.
+`unpack_launch` takes the two upper payloads as optional fourth and fifth arguments and `decode_launch` then also names `event5` and `event6` on data-movement cores. `riscv_metrics.compute_riscv_metrics(cycles, instret, counts)` gives `riscv_ipc_ratio`, `riscv_stall_pct`, `riscv_mem_stall_per_tti_push_ratio` and, per armed event, `riscv_<event>_pct` (per cycle) and `riscv_<event>_per_instr_ratio`. Absent inputs read `None`. `riscv_stall_pct` needs the stall union of section 5 armed on one counter. `perf_counter_analysis.decode_riscv_pmc_markers(rows, arch)` pairs the marker streams of every core on every device and returns a dataframe with the `window` and `wrapped` columns. It takes marker rows from a device log with the `PCIe slot` column as `device_id`, optionally with the `zone_name` and `type` columns for the wrap check, and is not part of the ops report.
 
 ### Interpreting the counts
 
@@ -144,7 +144,7 @@ Worth arming: `MEM_INS_BUF_WRITE` and `MEM_STALL_ANY` on TRISCs, the stall union
 
 ## 11. Known limitations
 
-- Quasar capture on silicon is not covered; the validation evidence is in the pull request description.
+- Quasar capture on silicon is not covered. The validation evidence is in the pull request description.
 - Idle ethernet and ERISC1 capture need the host profiler to read those cores first.
 - The capture relies on counters 5 and 6 reading zero on the baby cores and on `mcountinhibit` leaving the counters running at reset, neither of which the public ISA states.
 - The MEM L1 read request and local cache hit events do not follow the core's own L1 reads while the L0 data cache is disabled, which is the firmware default.
