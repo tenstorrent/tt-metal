@@ -96,6 +96,26 @@ class _TraceCalls:
         self.live.remove(trace_id)
 
 
+@pytest.mark.parametrize("n", [1, ROWS * CHUNK, ROWS * CHUNK + 1, 5 * ROWS * CHUNK - 7])
+def test_a_step_copies_only_its_own_tokens(n):
+    """RowSplitStep.row_ids / mtp_row_ids: every row's ids (the next token's for the MTP head) with pad_id past the
+    prompt, in a tensor of the step's size (not a view into a copy of the whole prompt)."""
+    plans = plan_row_split(n, ROWS, CHUNK)
+    tokens = torch.arange(1, n + 1)
+    for i, plan in enumerate(plans):
+        step = RowSplitStep(None, plan, n, i == 0, i == len(plans) - 1, tokens)
+        want = torch.full((max(plan.end, n),), -1, dtype=torch.long)
+        want[:n] = tokens
+        ids = step.row_ids(pad_id=-1)
+        assert torch.equal(ids, want[plan.start : plan.end].reshape(plan.rows, plan.chunk))
+        assert ids.untyped_storage().nbytes() == plan.rows * plan.chunk * ids.element_size()
+        want_mtp = torch.full((max(plan.end, n) + 1,), -1, dtype=torch.long)
+        want_mtp[: n - 1] = tokens[1:n]
+        mtp = step.mtp_row_ids(pad_id=-1)
+        assert torch.equal(mtp, want_mtp[plan.start : plan.end].reshape(plan.rows, plan.chunk))
+        assert mtp.untyped_storage().nbytes() == plan.rows * plan.chunk * mtp.element_size()
+
+
 @pytest.fixture
 def env(monkeypatch):
     uploads = _Uploads()
@@ -132,6 +152,9 @@ def test_eager_then_capture_then_replay(env):
     for layer in model.layers:  # the captures left the host state as the eager run did
         assert layer.attention.indexer._pos == n and int(layer.ple_state.token_context[0, 0]) == n
 
+    written = model._row_split.inputs.written
+    assert written["token_ids"][0] == 3, "eager steps write, captures only look up"
+
     model.runs.clear()
     m = 3 * ROWS * CHUNK - 5  # the same keys, another prompt end: every step replays
     model.run(m, tracer)
@@ -139,6 +162,7 @@ def test_eager_then_capture_then_replay(env):
     for layer in model.layers:
         assert layer.host_effects[-3:] == keys
         assert layer.attention.indexer._pos == m and int(layer.ple_state.token_context[0, 0]) == m
+    assert written["token_ids"][0] == 6 and written["token_ids"][1] > 0, "a replay's writes are counted too"
     assert tracer.events() == {"captures": 3, "replays": 3, "releases": 0, "failures": 0, "live": 3}
 
 

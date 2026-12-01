@@ -241,3 +241,200 @@ def test_a_preload_populates_the_page_tables_after_it_is_done(tmp_path):
     preload = NgramPreload(table.byte_ranges(), after=broken).start(background=False)
     assert preload.after_ok is False and preload.state() == "ready"
     assert table.preload(background=False).after_ok is True  # the table's own preload populates
+
+
+@pytest.mark.parametrize("shards", [1, 3])
+def test_one_gather_reads_the_rows_of_every_shard_in_the_order_asked(tmp_path, shards):
+    """NgramTable.rows: unsorted ids with repeats, the first and last row of every shard among them."""
+    table, _, values = _table(tmp_path, shards=shards)
+    edges = [s * ROWS + r for s in range(shards) for r in (0, ROWS - 1)]
+    ids = np.array(edges + [5, 5, table.num_rows - 1, 0, ROWS // 2], dtype=np.int64)
+    got = table.rows(ids)
+    assert got.dtype == np.uint16 and got.flags.writeable
+    assert np.array_equal(got, np.concatenate(values)[ids])
+
+
+@pytest.mark.parametrize("users, n", [(32, 1), (32, 4), (3, 70)])
+@pytest.mark.parametrize("ple_layer_index", [0, 1])
+def test_the_numpy_hash_is_the_torch_hash(users, n, ple_layer_index):
+    """hash_rows == hash_indices: random ids with EOS tokens in the inputs and in the contexts (a segment restarts
+    after each), over several steps of carried context."""
+    from models.demos.qwen38_flash_next.tt.ngram_embedding import hash_indices, hash_rows
+
+    eos = 7
+    kwargs = dict(
+        vocab_size=248320,
+        ngram_size=3,
+        heads_per_ngram=8,
+        ngram_vocab_size_base=20000000,
+        seed=42,
+        eos_token_id=eos,
+        ple_layer_index=ple_layer_index,
+    )
+    g = torch.Generator().manual_seed(users * n + ple_layer_index)
+    prev = torch.full((users, 2), eos, dtype=torch.long)
+    for _ in range(6):
+        ids = torch.randint(0, 248320, (users, n), generator=g)
+        ids[torch.rand(users, n, generator=g) < 0.2] = eos
+        want = hash_indices(ids, previous_context=prev, **kwargs)
+        got = hash_rows(ids.numpy(), prev.numpy(), **kwargs)
+        assert got.dtype == np.int64 and np.array_equal(got, want.numpy())
+        prev = torch.cat([prev, ids], dim=1)[:, -2:]
+
+
+def test_the_lookup_of_a_mapped_table_is_the_sparse_lookup(tmp_path):
+    """Qwen38NGramEmbedding over an NgramTable (hash_rows + one gather, no unique) returns the bits of hash_indices +
+    sparse_rows, repeated rows included; without a context it starts from EOS."""
+    from models.demos.qwen38_flash_next.tt.ngram_embedding import hash_indices, sparse_rows
+
+    cfg = NGramConfig(vocab_size=64, ngram_vocab_size_base=5, seed=3, eos_token_id=2, embed_dim=16 * DIM)
+    _, sizes, offsets = _hash_constants(cfg.vocab_size, cfg.ngram_size, cfg.heads_per_ngram, 5, cfg.seed, 0)
+    rows = int(offsets[-1] + sizes[-1])
+    table, _, _ = _table(tmp_path, shards=-(-rows // ROWS))
+    ngram = Qwen38NGramEmbedding(None, cfg, _Checkpoint(table))
+    ids = torch.randint(0, 64, (5, 9), generator=torch.Generator().manual_seed(1))
+    ids[:, 3:5] = ids[:, 0:2]  # repeated n-grams: repeated rows
+    for prev in (None, torch.tensor([[1, 2]] * 5)):
+        kwargs = dict(vocab_size=64, ngram_size=3, heads_per_ngram=8, ngram_vocab_size_base=5, seed=3, eos_token_id=2)
+        indices = hash_indices(ids, previous_context=prev, **kwargs)
+        want = sparse_rows(lambda unique: table[unique], indices, row_width=DIM, heads=16)
+        got, context = ngram.forward_host(ids, previous_context=prev)
+        assert torch.equal(ngram.indices(ids, prev), indices)
+        assert got.dtype == torch.bfloat16 and torch.equal(got.view(torch.int16), want.view(torch.int16))
+        assert torch.equal(context, ids[:, -2:])
+
+
+def test_a_large_gather_in_threads_returns_the_same_rows(tmp_path, monkeypatch):
+    """At GATHER_THREAD_ROWS rows and more the gather runs in parts on threads: the rows of the one-call gather, in
+    order, whatever the split (a last part shorter than the others)."""
+    from models.demos.qwen38_flash_next.tt import weight_mapping
+
+    table, _, values = _table(tmp_path, shards=3)
+    ids = np.random.default_rng(2).integers(0, table.num_rows, 1001)
+    want = table.rows(ids)
+    monkeypatch.setattr(weight_mapping, "GATHER_THREAD_ROWS", 64)
+    got = table.rows(ids)
+    assert np.array_equal(got, want) and np.array_equal(got, np.concatenate(values)[ids])
+
+
+def _small_ngram():
+    """A Qwen38NGramEmbedding over an in-memory table that covers every row of its small hash."""
+    cfg = NGramConfig(vocab_size=64, ngram_vocab_size_base=5, seed=3, eos_token_id=2, embed_dim=16 * DIM)
+    _, sizes, offsets = _hash_constants(cfg.vocab_size, cfg.ngram_size, cfg.heads_per_ngram, 5, cfg.seed, 0)
+    table = torch.randn(int(offsets[-1] + sizes[-1]), DIM, generator=torch.Generator().manual_seed(4)).bfloat16()
+    return Qwen38NGramEmbedding(None, cfg, _Checkpoint(table))
+
+
+def test_a_lookup_started_ahead_is_taken_only_for_equal_inputs():
+    """prefetch: the next forward_host with equal ids and context returns the thread's result (the bits of a plain
+    lookup); other ids, another context or no context look their rows up; drop_prefetched forgets what is left."""
+    ngram = _small_ngram()
+    g = torch.Generator().manual_seed(6)
+    ids, other = torch.randint(0, 64, (4, 12), generator=g), torch.randint(0, 64, (4, 12), generator=g)
+    context = torch.randint(0, 64, (4, 2), generator=g)
+    want, want_context = ngram._lookup_host(ids, context)
+
+    ngram.prefetch(ids, context)
+    ids_then = ids.clone()
+    for asked_ids, asked_context in ((other, context), (ids, context + 1), (ids, None)):
+        ngram.forward_host(asked_ids, previous_context=asked_context)
+    assert ngram.stats()["ahead"] == 0 and len(ngram._prefetched) == 1
+    ids += 1  # the caller's tensors may change after the call: the lookup holds its own
+    got, got_context = ngram.forward_host(ids_then, previous_context=context)
+    assert ngram.stats()["ahead"] == 1 and ngram.stats()["lookups"] == 4 and not ngram._prefetched
+    assert torch.equal(got.view(torch.int16), want.view(torch.int16)) and torch.equal(got_context, want_context)
+
+    ngram.prefetch(ids, None)  # without a context: from EOS, taken by a call without one
+    got, _ = ngram.forward_host(ids)
+    assert ngram.stats()["ahead"] == 2
+    assert torch.equal(got.view(torch.int16), ngram._lookup_host(ids, None)[0].view(torch.int16))
+
+    ngram.prefetch(other, context)
+    ngram.drop_prefetched()
+    ngram.forward_host(other, previous_context=context)
+    assert ngram.stats()["ahead"] == 2 and not ngram._prefetched
+    ngram.close()
+
+
+def test_lookups_started_ahead_are_bounded(monkeypatch):
+    from models.demos.qwen38_flash_next.tt import ngram_embedding
+
+    monkeypatch.setattr(ngram_embedding, "PREFETCH_PENDING", 2)
+    ngram = _small_ngram()
+    batches = [torch.full((1, 3), i) for i in range(4)]
+    for ids in batches:
+        ngram.prefetch(ids)
+    assert [int(ids[0, 0]) for ids, _, _ in ngram._prefetched] == [2, 3]  # the oldest are dropped
+    ngram.close()
+
+
+@pytest.mark.parametrize("ahead", [True, False])
+def test_a_slot_prefill_starts_every_pass_lookup_ahead(ahead):
+    """Qwen38FlashNextModel._slot_pass_inputs as the slot prefill loops use it (the first pass's lookups, then one
+    pass ahead): the contexts it predicts are the ones PLEUserState.ngram_forward_rows leaves, so every lookup of
+    every pass is taken from the thread: users of different lengths (one ends inside a pass, one before the last
+    pass, a column whose users all ended, a row without a user), and a context kept from before for the row that
+    does not prefill. The embeddings and the contexts are those of the lookups without it. Every pass's tokens are
+    built once; without the lookups ahead none before its own pass."""
+    from models.demos.qwen38_flash_next.tt.ple_state import PLEUserState
+
+    rows, cols, n = 3, 2, 8
+    lengths = torch.tensor([[20, 16], [13, 3], [0, 5]])
+    new = lengths > 0
+    g = torch.Generator().manual_seed(9)
+    prompts = {
+        r * cols + c: torch.randint(0, 64, (int(lengths[r, c]),), generator=g) for r, c in new.nonzero().tolist()
+    }
+
+    def run(lookup_ahead):
+        ngram = _small_ngram()
+        ngram._upload = lambda host: host  # no device: forward returns the host values
+        states = [PLEUserState.empty(2, batch_size=rows) for _ in range(cols)]
+        states[0].token_context[2] = torch.tensor([7, 9])  # a live user that does not prefill keeps its context
+        layer = SimpleNamespace(ple=object(), layer_idx=1, ngram=ngram, ple_states=states)
+        model = Qwen38FlashNextModel.__new__(Qwen38FlashNextModel)
+        model.rows, model.cols, model.layers, model.ngram_lookup_ahead = rows, cols, [layer], lookup_ahead
+        model.slots = SimpleNamespace(chip=lambda s: divmod(s, cols))
+        passes = [(0, n), (n, n), (2 * n, n)]
+        built, built_at_pass = [], []
+        pass_tokens = model._slot_pass_tokens
+        model._slot_pass_tokens = lambda *args: built.append(args[3:]) or pass_tokens(*args)
+        before, embeddings = model._ngram_stats(), []
+        for ids, valid in model._slot_pass_inputs(prompts, lengths, new, passes):
+            built_at_pass.append(len(built))
+            for c, state in enumerate(states):  # the PLE layer of the pass (decoder_layer._ple_slots)
+                if valid[:, c].any():
+                    embeddings.append(state.ngram_forward_rows(ngram, ids[:, c], valid[:, c]))
+        assert built == passes and built_at_pass == ([2, 3, 3] if lookup_ahead else [1, 2, 3])
+        stats = model._ngram_stats()
+        model._end_ngram_prefill("test", before)
+        assert not ngram._prefetched
+        ngram.close()
+        return stats, embeddings, [state.token_context.clone() for state in states]
+
+    stats, embeddings, contexts = run(ahead)
+    assert stats["lookups"] == 5 and stats["ahead"] == (5 if ahead else 0)  # column 1 has no token in the last pass
+    _, want_embeddings, want_contexts = run(False)
+    assert all(torch.equal(a.view(torch.int16), b.view(torch.int16)) for a, b in zip(embeddings, want_embeddings))
+    assert all(torch.equal(a, b) for a, b in zip(contexts, want_contexts))
+    assert torch.equal(contexts[0][2], torch.tensor([7, 9]))
+
+
+def test_the_prefill_log_counts_the_row_split_embedding_writes():
+    """_ngram_stats adds the row split's writes of each PLE layer's n-gram step input (MeshInputs.written) to the
+    uploads, so the row-split prefill line does not report 0 uploads."""
+    ngram = _small_ngram()
+    layer = SimpleNamespace(ple=object(), layer_idx=1, ngram=ngram, ple_states=[])
+    model = Qwen38FlashNextModel.__new__(Qwen38FlashNextModel)
+    model.layers = [layer]
+    written = {("ngram", 1): [0, 0.0], ("ngram", 5): [7, 9.0], "token_ids": [7, 9.0]}  # layer 5 is no PLE layer
+    model._row_split = SimpleNamespace(inputs=SimpleNamespace(written=written))
+    before = model._ngram_stats()
+    ngram.forward_host(torch.zeros(2, 4, dtype=torch.long))
+    written[("ngram", 1)] = [2, 0.004]
+    after = model._ngram_stats()
+    assert after["lookups"] - before["lookups"] == 1
+    assert after["uploads"] - before["uploads"] == 2 and after["upload_s"] - before["upload_s"] == pytest.approx(0.004)
+    ngram.close()
+    del model._row_split  # a model without a row split (a stand-in, or never split): no writes to add
+    assert model._ngram_stats()["uploads"] == 0

@@ -238,19 +238,22 @@ class RowSplitStep(StepInputs):
         )
 
     def row_ids(self, pad_id=0):
-        """Host token ids [rows, chunk] of every row's tokens (pad_id past the prompt)."""
-        padded = torch.full((max(self.plan.end, self.n),), int(pad_id), dtype=torch.long)  # whole prompt + padding
-        padded[: self.n] = self.tokens[: self.n]
-        return padded[self.start : self.plan.end].reshape(self.rows, self.chunk)
+        """Host token ids [rows, chunk] of every row's tokens (pad_id past the prompt). Only the step's tokens are
+        copied: a long prompt has tens of steps, and each asks for its ids several times."""
+        ids = torch.full((self.plan.end - self.start,), int(pad_id), dtype=torch.long)
+        real = self.tokens[self.start : min(self.plan.end, self.n)]
+        ids[: real.numel()] = real
+        return ids.reshape(self.rows, self.chunk)
 
     def mtp_row_ids(self, pad_id=0):
         """Host token ids [rows, chunk] of the MTP head's pairs at every row's positions: the token after each one
         (position t pairs the main model's residual h_t with token t + 1, tt/mtp.py). The prompt's last position has no
         next token yet (the first output token comes from the step's logits): it takes pad_id, as the padding past the
-        prompt (Qwen38MtpHead.prefill_split)."""
-        padded = torch.full((max(self.plan.end, self.n) + 1,), int(pad_id), dtype=torch.long)
-        padded[: self.n - 1] = self.tokens[1 : self.n]
-        return padded[self.start : self.plan.end].reshape(self.rows, self.chunk)
+        prompt (Qwen38MtpHead.prefill_split). Only the step's tokens are copied, as row_ids."""
+        ids = torch.full((self.plan.end - self.start,), int(pad_id), dtype=torch.long)
+        real = self.tokens[self.start + 1 : min(self.plan.end, self.n - 1) + 1]
+        ids[: real.numel()] = real
+        return ids.reshape(self.rows, self.chunk)
 
     def _context_before(self, p, k, eos):
         ctx = torch.full((k,), int(eos), dtype=torch.long)

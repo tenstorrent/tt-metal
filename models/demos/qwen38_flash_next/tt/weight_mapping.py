@@ -203,7 +203,7 @@ class NgramTable:
         self.dim = self._maps[0].shape[1]
         assert all(m.shape == self._maps[0].shape for m in self._maps), "n-gram shards differ in shape"
         self.num_rows = self.rows_per_shard * len(self._maps)
-        self._views = [m.view(np.ndarray) for m in self._maps]  # plain ndarrays: no np.memmap per-index overhead
+        self._byte_rows, self._shard_starts = _byte_rows(self._maps)
 
     def byte_ranges(self):
         """(file, byte offset, bytes) of every shard's rows in its safetensors file."""
@@ -222,23 +222,31 @@ class NgramTable:
         is not available. A preload that completed does not keep them there: the kernel may evict them."""
         return resident_fraction(self._maps)
 
-    def __getitem__(self, ids):
-        """ids: integer tensor of global row indices, any shape -> bf16 tensor [*ids.shape, dim].
+    def rows(self, ids):
+        """ids: int64 ndarray [n] of global row indices, in any order, repeats allowed -> uint16 [n, dim], the rows'
+        bits in that order. One gather for every shard: the row at its byte offset in the address range the maps span
+        (_byte_rows), ~0.11 us per row from the page cache. A slice per shard hit costs ~6 us, and a decode step's
+        rows touch nearly all 128 shards."""
+        if ids.size:
+            assert int(ids.min()) >= 0 and int(ids.max()) < self.num_rows, "n-gram row index out of range"
+        shard = ids // self.rows_per_shard
+        offsets = self._shard_starts[shard] + (ids - shard * self.rows_per_shard) * (2 * self.dim)
+        if ids.size < GATHER_THREAD_ROWS:
+            return self._byte_rows[offsets].view(np.uint16).reshape(ids.size, self.dim)
+        # A prefill pass's rows (8 x 1024 tokens: 131072): the gather waits on memory, and numpy releases the GIL in
+        # it, so parts in threads. A decode step's few thousand rows are faster in one call.
+        out = np.empty((ids.size,), dtype=self._byte_rows.dtype)
+        part = max(-(-ids.size // GATHER_THREADS), GATHER_THREAD_ROWS // 2)
 
-        The ids sorted (sparse_rows passes them sorted already), each shard's run found by its boundaries, one slice
-        per shard hit on plain ndarray views of the maps: a decode step's ~500 rows touch ~126 of the 128 shards, and
-        a per-shard nonzero / np.memmap index cost ~12 us each (~1.5 ms per call, 2026-11-26 CPU profile)."""
-        flat = ids.reshape(-1).long().numpy()
-        out = np.empty((flat.size, self.dim), dtype=np.uint16)
-        if flat.size:
-            assert int(flat.min()) >= 0 and int(flat.max()) < self.num_rows, "n-gram row index out of range"
-            order = np.argsort(flat, kind="stable")
-            ordered = flat[order]
-            shard = ordered // self.rows_per_shard
-            row = ordered - shard * self.rows_per_shard
-            bounds = np.flatnonzero(np.diff(shard)) + 1
-            for a, b in zip(np.concatenate(([0], bounds)).tolist(), np.concatenate((bounds, [flat.size])).tolist()):
-                out[order[a:b]] = self._views[int(shard[a])][row[a:b]]
+        def gather(lo):
+            out[lo : lo + part] = self._byte_rows[offsets[lo : lo + part]]
+
+        list(_gather_pool().map(gather, range(0, ids.size, part)))
+        return out.view(np.uint16).reshape(ids.size, self.dim)
+
+    def __getitem__(self, ids):
+        """ids: integer tensor of global row indices, any shape -> bf16 tensor [*ids.shape, dim] (rows)."""
+        out = self.rows(ids.reshape(-1).long().numpy())
         return torch.from_numpy(out).view(torch.bfloat16).reshape(*ids.shape, self.dim)
 
     def populate_page_tables(self):
@@ -501,6 +509,41 @@ def _memmap(path, key, writable=False):
     assert end - start == np.dtype(np_dtype).itemsize * int(np.prod(shape)), f"{key}: size does not match its shape"
     bits = np.memmap(path, dtype=np_dtype, mode="c" if writable else "r", offset=8 + header_len + start, shape=shape)
     return torch_dtype, bits
+
+
+# NgramTable.rows gathers this many rows or more in parts on threads (at most GATHER_THREADS, each part at least half
+# of this): below it the threads' hand-over costs more than the gather.
+GATHER_THREAD_ROWS = 16384
+GATHER_THREADS = 8
+_GATHER_POOL = None
+
+
+def _gather_pool():
+    """The threads of the large gathers, shared by every table and started at the first one."""
+    global _GATHER_POOL
+    if _GATHER_POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _GATHER_POOL = ThreadPoolExecutor(max_workers=GATHER_THREADS, thread_name_prefix="ngram-gather")
+    return _GATHER_POOL
+
+
+def _byte_rows(maps):
+    """Every row of the [rows, cols] uint16 maps of a sharded table through one array -> (byte_rows, starts):
+    byte_rows[starts[s] + r * row_bytes] is row r of maps[s] as one item of row_bytes bytes. The array covers the
+    address range from the lowest map to the end of the highest with an item starting at every byte (stride 1), so a
+    gather over any shards is one fancy index. The range also holds whatever lies between the maps: only offsets of
+    rows may be read (NgramTable.rows checks its ids). It reads the maps' memory without owning it: keep the maps."""
+    import ctypes
+
+    row_bytes = maps[0].shape[1] * maps[0].itemsize
+    addresses = np.array([m.ctypes.data for m in maps], dtype=np.int64)
+    base = int(addresses.min())
+    span = max(int(a) + m.nbytes for a, m in zip(addresses, maps)) - base
+    buffer = (ctypes.c_char * span).from_address(base)
+    items = max(span - row_bytes + 1, 0)
+    byte_rows = np.ndarray(shape=(items,), dtype=np.dtype((np.void, row_bytes)), buffer=buffer, strides=(1,))
+    return byte_rows, addresses - base
 
 
 def _memmap_bf16(path, key):

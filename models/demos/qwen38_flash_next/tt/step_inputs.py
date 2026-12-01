@@ -17,6 +17,8 @@ Placements (the host value's leading dims -> each chip's tensor):
 - "replicate": host [*shape] -> every chip holds it.
 """
 
+import time
+
 import torch
 
 import ttnn
@@ -26,6 +28,7 @@ class MeshInputs:
     def __init__(self, mesh):
         self.mesh = mesh
         self.buffers = {}  # (name, shape, dtype, layout, placement) -> persistent device buffer
+        self.written = {}  # name -> [writes, host seconds]: the host -> device writes (write(), not the look-ups)
 
     def mapper(self, placement):
         shape = tuple(self.mesh.shape)
@@ -50,10 +53,15 @@ class MeshInputs:
         buf = self.buffers.get(key)
         if not write:
             assert buf is not None, f"step input {key} captured before an eager run wrote it"
-        elif buf is None:
+            return buf, key
+        start = time.perf_counter()
+        if buf is None:
             buf = self.buffers[key] = self.upload(host, dtype, layout, placement)
         else:
             ttnn.copy_host_to_device_tensor(self.upload(host, dtype, layout, placement, device=False), buf)
+        count = self.written.setdefault(name, [0, 0.0])
+        count[0] += 1
+        count[1] += time.perf_counter() - start
         return buf, key
 
     def retain(self, keys):
