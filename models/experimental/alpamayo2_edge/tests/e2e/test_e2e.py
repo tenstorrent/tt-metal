@@ -14,14 +14,14 @@ from loguru import logger
 from tokenizers import Tokenizer
 
 from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS, TEMPERATURE
-from models.experimental.alpamayo2_edge.tests._util import PCC, full_depth_only, pcc
+from models.experimental.alpamayo2_edge.tests._util import full_depth_only, pcc
+from models.experimental.alpamayo2_edge.validation.cases import PCC
 from models.experimental.alpamayo2_edge.tests.capture import load
 from models.experimental.alpamayo2_edge.validation.forced_cot import driving_text_cot
 from models.experimental.alpamayo2_edge.tt.model import Alpamayo2EdgeTT
 from models.experimental.alpamayo2_edge.validation import cases
 from models.tt_dit.utils.check import assert_quality
 
-SEED = cases.SEED
 # Max Euclidean waypoint error against the official model with the same CoT and noise: about twice the worst measured
 # error (README), rounded up.
 POSITION_BOUND_M = 0.12
@@ -50,41 +50,24 @@ def golden(official) -> dict:
     }
 
 
-def _decode_quality(golden_logits: torch.Tensor, logits: torch.Tensor) -> dict:
-    """Agreement of the per-step [1, T, V] logits with the official ones, at the sampling temperature."""
+def _log_decode_quality(golden_logits: torch.Tensor, logits: torch.Tensor) -> None:
+    """Logs the argmax agreement and KL of the per-step [1, T, V] logits against the official ones, at the sampling
+    temperature, and for each disagreeing step how close the official top two are and how far TT is off."""
     golden_logits, logits = golden_logits[0].double(), logits[0].double()
     golden_ids, ids = golden_logits.argmax(-1), logits.argmax(-1)
     disagree = (golden_ids != ids).nonzero().flatten().tolist()
-    top2 = golden_logits.topk(2, dim=-1).values
     log_p = torch.log_softmax(golden_logits / TEMPERATURE, dim=-1)
     log_q = torch.log_softmax(logits / TEMPERATURE, dim=-1)
     kl = (log_p.exp() * (log_p - log_q)).sum(-1)
-    return {
-        "agreement": 1 - len(disagree) / golden_logits.shape[0],
-        # Per disagreeing step: the official top-1 minus top-2 logit, and how far the TT logit of the official
-        # choice falls below the TT argmax.
-        "disagreements": [
-            (
-                t,
-                float(top2[t, 0] - top2[t, 1]),
-                float(logits[t, ids[t]] - logits[t, golden_ids[t]]),
-            )
-            for t in disagree
-        ],
-        "kl_mean": float(kl.mean()),
-        "kl_max": float(kl.max()),
-    }
-
-
-def _log_decode_quality(label: str, quality: dict) -> None:
     logger.info(
-        f"{label}: argmax agreement {quality['agreement'] * 100:.1f} %, "
-        f"KL(official, tt) at T={TEMPERATURE} mean {quality['kl_mean']:.3e} max {quality['kl_max']:.3e} nats"
+        f"decode: argmax agreement {(1 - len(disagree) / golden_logits.shape[0]) * 100:.1f} %, "
+        f"KL(official, tt) at T={TEMPERATURE} mean {kl.mean():.3e} max {kl.max():.3e} nats"
     )
-    for step, official_margin, tt_margin in quality["disagreements"]:
+    top2 = golden_logits.topk(2, dim=-1).values
+    for t in disagree:
         logger.info(
-            f"{label}: step {step:3d} disagrees: official top-1 - top-2 margin {official_margin:.4f}, "
-            f"TT argmax - TT logit of the official choice {tt_margin:.4f}"
+            f"decode: step {t:3d} disagrees: official top-1 - top-2 margin {top2[t, 0] - top2[t, 1]:.4f}, "
+            f"TT argmax - TT logit of the official choice {logits[t, ids[t]] - logits[t, golden_ids[t]]:.4f}"
         )
 
 
@@ -124,7 +107,7 @@ def test_e2e_teacher_forced(device, cfg, sample_inputs, golden):
         f"xyz PCC {pcc(golden['xyz'][:1], pred.xyz) * 100:.6f} %, max position error {error.max():.4f} m "
         f"at waypoint {int(error.argmax())}, final waypoint {error[-1]:.4f} m"
     )
-    _log_decode_quality("default lm_head", _decode_quality(golden["cot_logits"], run.cot.logits))
+    _log_decode_quality(golden["cot_logits"], run.cot.logits)
 
     assert_quality(golden["vision"], run.vision_embeds, pcc=PCC)
     # Step 0 is the prefill's last logits. Written so that a NaN PCC fails too.
@@ -152,7 +135,7 @@ def test_e2e_free_running_smoke(device, cfg, sample_inputs):
     model = Alpamayo2EdgeTT.from_pretrained(device, cfg)
 
     try:
-        pred = model.infer(inputs, seed=SEED)
+        pred = model.infer(inputs, seed=cases.SEED)
     except ValueError as error:
         pytest.fail(
             f"expected a trajectory with the CoT {official_cot}, got no anchor in {MAX_NEW_TOKENS} tokens: {error}"
@@ -181,7 +164,8 @@ def test_e2e_two_samples_smoke(device, cfg, sample_inputs, golden):
     assert pred.xyz.shape == (2, n, 3)
     assert pred.rot.shape == (2, n, 3, 3)
     assert torch.equal(pred.cot_tokens, forced.expand(2, -1))
-    _assert_finite(actions=pred.actions, xyz=pred.xyz, rot=pred.rot)
+    # The position gates below reject NaN in the actions and xyz.
+    _assert_finite(rot=pred.rot)
     for row in range(2):
         own = _position_error(golden["xyz"][row], pred.xyz[row]).max()
         other = _position_error(golden["xyz"][1 - row], pred.xyz[row]).max()

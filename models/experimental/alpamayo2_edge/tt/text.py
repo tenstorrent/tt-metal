@@ -18,10 +18,9 @@ import ttnn
 from models.experimental.alpamayo2_edge.common.config import Alpamayo2EdgeConfig, TextConfig
 from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tt.utils import round_up
-from models.experimental.alpamayo2_edge.tt.model_config import LM_FFN_DTYPE, LM_HEAD_DTYPE, LM_QKV_DTYPE
+from models.experimental.alpamayo2_edge.tt.model_config import LM_FFN_DTYPE, LM_QKV_DTYPE
 from models.tt_dit.blocks.rope import RopeConfig
 from models.tt_dit.encoders.transformer import (
-    LINEAR_DTYPE,
     MAX_CHUNK_SIZE,
     WORKAROUND_MIN_DECODE_CHUNK_SIZE,
     Cache,
@@ -134,26 +133,11 @@ class AlpamayoCache(Cache):
 class TtLanguageModel(TransformerEncoder):
     """The Cosmos3 Edge LM: tt_dit's encoder with each layer's gated-SiLU feed-forward replaced by ReLU²."""
 
-    def __init__(
-        self,
-        config: TransformerEncoderConfig,
-        *,
-        device: ttnn.Device,
-        lm_head_dtype: ttnn.DataType = LM_HEAD_DTYPE,
-    ) -> None:
-        """
-        Args:
-            lm_head_dtype: Weight dtype of the vocabulary projection.
-        """
+    def __init__(self, config: TransformerEncoderConfig, *, device: ttnn.Device) -> None:
         super().__init__(config, device=device)
         # Parameters are allocated when loaded, so the replaced modules cost nothing.
         for layer in self.layers:
             layer.ff = ReluSquaredFeedForward(config.embed_size, config.ff_size, device=device, dtype=LM_FFN_DTYPE)
-        # The encoder builds its head at LINEAR_DTYPE; another dtype needs a head of its own.
-        if self.final_linear is not None and lm_head_dtype != LINEAR_DTYPE:
-            self.final_linear = Linear(
-                config.embed_size, config.vocab_size, bias=False, mesh_device=device, dtype=lm_head_dtype
-            )
 
     @staticmethod
     def config_from(tcfg: TextConfig) -> TransformerEncoderConfig:

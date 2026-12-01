@@ -47,7 +47,7 @@ class TtRun:
 class Alpamayo2EdgeTT:
     """The Alpamayo 2 Edge driving model on one device.
 
-    Build it with `from_pretrained(device)` and call `infer` once per frame on prepared inputs (`common/inputs.py`
+    Build it with `from_pretrained(device)` and call `infer` once per prepared sample (one prompt; `common/inputs.py`
     `load_inputs`). Every call allocates its KV cache and frees it before returning.
     """
 

@@ -62,7 +62,7 @@ class TtActionInProj(Module):
             )
             for i in range(layers)
         )
-        self.norm = LayerNorm(out_dim, mesh_device=device)
+        self.norm = LayerNorm(out_dim, norm_eps=acfg.in_proj_out_norm_eps, mesh_device=device)
 
     @staticmethod
     def convert_state(in_proj: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:

@@ -65,8 +65,9 @@ class ActionConfig:
     expert_non_causal_attention: bool
     action_dim: int = 2
     steps: int = 10
-    # Upstream `ActionInProj`'s RMSNorm default; the checkpoint does not carry it.
+    # Upstream `ActionInProj`'s trunk RMSNorm and final LayerNorm defaults; the checkpoint carries neither.
     in_proj_norm_eps: float = 1e-5
+    in_proj_out_norm_eps: float = 1e-5
 
 
 @dataclass(frozen=True)
