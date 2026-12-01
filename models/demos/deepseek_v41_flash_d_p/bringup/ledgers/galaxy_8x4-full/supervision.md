@@ -1760,3 +1760,12 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   config / layer set a test loads; to fix with a selftest at a quiet moment). Paused, agent attempt aborted (OV-93,
   closed), mm160_offon dropped from P1.2b (passed; the cross-branch identity covers MM_TUNED160). Resume.
 - 01:21 P1.2b PASS -> c2cc3c9631c: single 5120 bit-identical to model_bringup; 5120 ladder device vs P1.1b -1.1..0.0 (MM_TUNED160), vs MB.EHL -0.6..+0.1. Step 2 done. P1.3 next.
+- 01:29 P1.3 "PASS" 58b30843088 WITHOUT AN AGENT: its gate (layer hashes, fast tier, ladder) passed on the precheck and
+  nothing checks that the cherry-picks exist (commit = records only; the MoE fork untouched). My ledger error: change
+  tasks need `precheck: false` (agent first, as fix jobs). Paused before P1.4; precheck: false on P1.3 .. P1.8
+  (validate: valid); rerun --from P1.3.
+- 01:4x my misuse: `rerun --from P1.3` also RUNS the gates (no agent): it re-passed P1.3 and P1.4 (state only, no commit)
+  before I killed it; reset with `rerun --from P1.3 --no-run`, stray results/P1.4*.json removed. P1.3 .. P1.8 TODO with
+  precheck: false. Framework notes for the end-of-run curation: (a) a change task whose gate does not test the change
+  passes empty on its precheck (use precheck: false; validate could warn for role tasks whose brief asks for a change);
+  (b) `rerun` without --no-run gates every reset task.

@@ -1,0 +1,105 @@
+{
+ "metrics": {
+  "determinism_chunk_max_abs_diff_code": {
+   "t": "2026-12-01T00:56:44",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunk_max_abs_diff_novel": {
+   "t": "2026-12-01T00:56:43",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunks": {
+   "t": "2026-12-01T00:56:44",
+   "value": 4
+  },
+  "determinism_elements_differ": {
+   "t": "2026-12-01T00:56:44",
+   "value": 0
+  },
+  "determinism_max_abs_diff": {
+   "t": "2026-12-01T00:56:44",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_code": {
+   "t": "2026-12-01T00:56:43",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_novel": {
+   "t": "2026-12-01T00:56:43",
+   "value": 0.0
+  },
+  "determinism_rows_code": {
+   "t": "2026-12-01T00:56:44",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_rows_novel": {
+   "t": "2026-12-01T00:56:43",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_runs": {
+   "t": "2026-12-01T00:56:44",
+   "value": 3
+  },
+  "determinism_s": {
+   "t": "2026-12-01T00:56:44",
+   "value": 96.9
+  },
+  "determinism_state_max_abs_diff": {
+   "t": "2026-12-01T00:56:44",
+   "value": 0.0
+  },
+  "gate_model_loads": {
+   "t": "2026-12-01T00:59:12",
+   "value": 1
+  },
+  "model_loads": {
+   "by": "run0",
+   "ns": 1796089252644905531,
+   "pid": 1702705,
+   "t": "2026-12-01T01:40:52",
+   "total": 2,
+   "value": 1
+  },
+  "model_shared": {
+   "t": "2026-12-01T01:40:52",
+   "value": 0
+  },
+  "resident_first_chunk_s": {
+   "t": "2026-12-01T00:56:46",
+   "value": 169.39
+  },
+  "resident_model_loaded": {
+   "t": "2026-12-01T00:56:46",
+   "value": 1
+  },
+  "resident_model_s": {
+   "t": "2026-12-01T00:56:46",
+   "value": 168.31
+  },
+  "resident_request_first_chunk_s": {
+   "t": "2026-12-01T00:56:46",
+   "value": 169.58
+  }
+ },
+ "task": "P1.5a"
+}
