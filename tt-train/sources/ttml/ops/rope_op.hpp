@@ -5,6 +5,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 
 #include "autograd/tensor.hpp"
 
@@ -39,6 +40,8 @@ struct RotaryEmbeddingParams {
 
     uint32_t sequence_length = 0U;
     uint32_t head_dim = 0U;
+    // Channels [0, rotary_dim) of each head rotate; channels [rotary_dim, head_dim) pass through unchanged.
+    uint32_t rotary_dim = 0U;
     float theta = 10000.0F;
 
     RopeScalingParams rope_scaling_params;
@@ -70,20 +73,27 @@ autograd::TensorPtr rope(
     const RotaryEmbeddingParams& rope_params,
     const RotaryEmbeddingPositions& rope_positions);
 
+// rotary_dim: the leading channels of each head that rotate, in pairs (2j, 2j + 1) with frequencies spread over
+// rotary_dim; the remaining channels get cos 1 and sin 0, so they pass through unchanged. Defaults to head_dim.
+// Must be even, non-zero and at most head_dim.
 std::pair<ttnn::Tensor, ttnn::Tensor> gen_freqs(
     uint32_t head_dim,
     uint32_t sequence_length,
     float theta,
     const RopeScalingParams& rope_scaling_params,
-    const ttnn::distributed::TensorToMesh* mesh_mapper = nullptr);
+    const ttnn::distributed::TensorToMesh* mesh_mapper = nullptr,
+    std::optional<uint32_t> rotary_dim = std::nullopt);
 
 ttnn::Tensor gen_trans_mat();
 
+// rotary_dim: see gen_freqs. Every table in the result (the caches, the per-row tables and their context-parallel
+// shards) follows it.
 RotaryEmbeddingParams build_rope_params(
     uint32_t sequence_length,
     uint32_t head_dim,
     float theta = 10000.0F,
-    RopeScalingParams rope_scaling_params = RopeScalingParams{});
+    RopeScalingParams rope_scaling_params = RopeScalingParams{},
+    std::optional<uint32_t> rotary_dim = std::nullopt);
 // Throws an exception if the input is bad, parameters are bad, or the two are
 // incompatible with one another.
 void validate_rope_input_and_params(const autograd::TensorPtr& input, const RotaryEmbeddingParams& rope_params);
