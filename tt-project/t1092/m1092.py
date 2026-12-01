@@ -6,12 +6,20 @@
   m1092.py bg [rec|new]        bgstab.py of every clip against the Turbo control of its seed -> bg.jsonl
   m1092.py pairs [rec|new]     playable side-by-side pairs (Turbo control left, the row right) -> pairs/
   m1092.py table               the numbers of every row read so far, as text (stdout)
+  m1092.py psnr [rec|new]      PSNR of every row against the Turbo control of its seed (record only) -> psnr.jsonl
+  m1092.py stills [rec|new]    frames 0, 100, 242 as PNG, frame 100 with a grid (for placing the fur window) -> stills/
+  m1092.py boxes [rec|new]     the fur window of windows.json drawn on frames 0, 100, 242 (the check before fur) -> stills/
+  m1092.py fur [rec|new]       bandnoise.py whole frame and in the 128x128 fur window of windows.json -> fur.jsonl
+  m1092.py looks [rec|new]     frame 100 and the fur crop of each row beside the control's -> stills/look-*.png
 `rec`: the clips on record (tasks 1048 and 1079); `new`: this task's own rows in file-or-forwards/clips.
+windows.json ({key: {"fur": [x, y]}}) is written by hand from one still (frame 100), by the window rule of task 1048
+(lowres-upscale/LOWRES-RULE.txt), before `fur` runs on that clip, and a window is never moved afterwards.
 Every clip is 1344x768, 243 frames, one export: x264 veryfast crf 17 yuv420p, no sharpen. The tools are read only
 (/home/smarton/chat-run, tt-project/t990, tt-project/t1079) and run with -I from a scratch folder.
 """
 import json
 import os
+import re
 import statistics as st
 import subprocess
 import sys
@@ -131,6 +139,130 @@ def pairs(which):
         print(out, flush=True)
 
 
+def psnr(which):
+    done = {d["key"] for d in load("psnr.jsonl")}
+    for r in rows(which):
+        if r["key"] in done or r["clip"] == control(r["seed"]):
+            continue
+        p = subprocess.run([FF, "-v", "info", "-nostats", "-threads", "4", "-i", r["clip"], "-i", control(r["seed"]), "-lavfi", "psnr",
+                            "-f", "null", "-"], capture_output=True, text=True)
+        m = re.search(r"PSNR.*average:(\S+)", p.stderr)
+        if p.returncode or not m:
+            sys.exit(f"psnr failed for {r['key']}: {p.stderr[-400:]}")
+        with open(f"{OUT}/psnr.jsonl", "a") as f:
+            f.write(json.dumps({"key": r["key"], "against": os.path.basename(control(r["seed"])), "psnr_db": float(m.group(1)),
+                                "at": stamp()}) + "\n")
+        print(r["key"], m.group(1), flush=True)
+
+
+def still_rows(which):
+    return [r for r in rows(which) if r["set"] == "new" or r["clip"] == control(r["seed"]) or r["key"].startswith("base-49f")]
+
+
+def still(r, n):
+    o = f"{OUT}/stills/{r['key']}-f{n}.png"
+    if not os.path.exists(o):
+        os.makedirs(f"{OUT}/stills", exist_ok=True)
+        subprocess.run([FF, "-v", "error", "-y", "-i", r["clip"], "-vf", f"select=eq(n\\,{n})", "-frames:v", "1", o], check=True)
+    return o
+
+
+def stills(which):
+    from PIL import Image, ImageDraw
+    for r in still_rows(which):
+        for n in (0, 100, 242):
+            still(r, n)
+        g = f"{OUT}/stills/{r['key']}-f100-grid.png"
+        if os.path.exists(g):
+            continue
+        im = Image.open(still(r, 100)).convert("RGB")
+        d = ImageDraw.Draw(im)
+        for x in range(64, im.width, 64):
+            d.line([(x, 0), (x, im.height)], fill=(255, 255, 0) if x % 128 == 0 else (150, 150, 0), width=1)
+            if x % 128 == 0:
+                d.text((x + 3, 2), str(x), fill=(255, 255, 0))
+        for y in range(64, im.height, 64):
+            d.line([(0, y), (im.width, y)], fill=(255, 255, 0) if y % 128 == 0 else (150, 150, 0), width=1)
+            if y % 128 == 0:
+                d.text((3, y + 2), str(y), fill=(255, 255, 0))
+        im.save(g)
+        print(g, flush=True)
+
+
+def windows():
+    p = f"{OUT}/windows.json"
+    return json.load(open(p)) if os.path.exists(p) else {}
+
+
+def boxes(which):
+    from PIL import Image, ImageDraw
+    w = windows()
+    for r in still_rows(which):
+        if r["key"] not in w:
+            continue
+        x, y = w[r["key"]]["fur"]
+        o = f"{OUT}/stills/{r['key']}-window-{x}-{y}.png"
+        if os.path.exists(o):
+            continue
+        tiles = []
+        for n in (0, 100, 242):
+            im = Image.open(still(r, n)).convert("RGB")
+            ImageDraw.Draw(im).rectangle([x, y, x + 127, y + 127], outline=(255, 255, 0), width=2)
+            tiles.append(im.crop((max(0, x - 256), max(0, y - 192), min(im.width, x + 384), min(im.height, y + 320))))
+        sheet = Image.new("RGB", (sum(t.width for t in tiles), max(t.height for t in tiles)))
+        at = 0
+        for t in tiles:
+            sheet.paste(t, (at, 0))
+            at += t.width
+        sheet.save(o)
+        print(o, flush=True)
+
+
+def fur(which):
+    w = windows()
+    done = {d["key"] for d in load("fur.jsonl")}
+    with tempfile.TemporaryDirectory(dir="/home/smarton/fasth3/data/t1092/tmp") as scr:
+        for r in still_rows(which):
+            if r["key"] in done or r["key"] not in w:
+                continue
+            x, y = w[r["key"]]["fur"]
+            win = tool(scr, f"{TOOLS}/bandnoise.py", f"{r['clip']}@{x}:{y}:128:128")
+            whole = tool(scr, f"{TOOLS}/bandnoise.py", r["clip"])
+
+            def b1(d):
+                f, a = d["b1"].split("=")[0].split("/")
+                return {"flicker": float(f), "amount": float(a)}
+            row = {"key": r["key"], "window": [x, y, 128, 128], "fur_b1": b1(win), "whole_b1": b1(whole), "fur_bands": win,
+                   "whole_bands": whole, "at": stamp()}
+            with open(f"{OUT}/fur.jsonl", "a") as f:
+                f.write(json.dumps(row) + "\n")
+            print(r["key"], row["fur_b1"], row["whole_b1"], flush=True)
+
+
+def looks(which):
+    """Frame 100 of the control (left) and the row (right) at half size; below, the two fur crops at 3x. An AI look reads these."""
+    from PIL import Image
+    w = windows()
+    for r in still_rows(which):
+        if r["clip"] == control(r["seed"]):
+            continue
+        o = f"{OUT}/stills/look-{r['key']}.png"
+        if os.path.exists(o):
+            continue
+        c = next(x for x in rows() if x["clip"] == control(r["seed"]))
+        a, b = Image.open(still(c, 100)).convert("RGB"), Image.open(still(r, 100)).convert("RGB")
+        half = (a.width // 2, a.height // 2)
+        sheet = Image.new("RGB", (half[0] * 2, half[1] + 384))
+        sheet.paste(a.resize(half, Image.LANCZOS), (0, 0))
+        sheet.paste(b.resize(half, Image.LANCZOS), (half[0], 0))
+        for im, key, at in ((a, c["key"], 0), (b, r["key"], half[0])):
+            if key in w:
+                x, y = w[key]["fur"]
+                sheet.paste(im.crop((x, y, x + 128, y + 128)).resize((384, 384), Image.NEAREST), (at, half[1]))
+        sheet.save(o)
+        print(o, flush=True)
+
+
 def table():
     m = {d["key"]: d for d in load("measures.jsonl")}
     b = {d["label"]: d for d in load("bg.jsonl")}
@@ -164,4 +296,5 @@ def table():
 if __name__ == "__main__":
     step = sys.argv[1]
     which = sys.argv[2] if len(sys.argv) > 2 else "all"
-    {"measure": measure, "bg": bg, "pairs": pairs}.get(step, lambda w: table())(which)
+    {"measure": measure, "bg": bg, "pairs": pairs, "psnr": psnr, "stills": stills, "boxes": boxes, "fur": fur,
+     "looks": looks}.get(step, lambda w: table())(which)
