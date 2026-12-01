@@ -1086,6 +1086,293 @@ def test_preview_real_step(mesh_device):
         torch.save(vel, vel_path)
 
 
+# ---------------------------------------------------------------- CFG difference: size and bias (rules step 6)
+
+
+def _cmp(a: torch.Tensor, b: torch.Tensor) -> dict:
+    """`a` vs reference `b`: norm ratio, least-squares gain <a,b>/<b,b>, PCC, mean signed error and RMSE (both
+    relative to rms(b))."""
+    a, b = a.detach().flatten().double(), b.detach().flatten().double()
+    nb, n = b.norm(), b.numel()
+    ac, bc = a - a.mean(), b - b.mean()
+    return {"ratio": round((a.norm() / nb).item(), 5), "gain": round(((a * b).sum() / (b * b).sum()).item(), 5),
+            "pcc": round(((ac * bc).sum() / (ac.norm() * bc.norm())).item(), 6),
+            "mse": round(((a - b).mean() / (nb / math.sqrt(n))).item(), 5),
+            "rmse": round(((a - b).norm() / nb).item(), 5)}  # fmt: skip
+
+
+def _vel_report(c: dict, u: dict, pairs, mod: str, thw, guidance: float) -> list[dict]:
+    """Velocity size / bias report for one modality: for each (device-ish, reference) chain pair and each of cond,
+    uncond, d = cond - uncond and CFG-combined u + g d: _cmp, non-finite counts, |error| percentiles (relative to
+    rms(ref)), the largest error's place, per-channel and per-frame norm ratio and mean signed error, and where the
+    top 0.1 % errors sit (frames, channels). Video rows are (t, h, w) ordered; audio "frames" are 8 equal chunks."""
+    out = []
+    for a_name, b_name in pairs:
+        for q in ("cond", "uncond", "d", "cfg"):
+            def pick(name):
+                cc, uu = c[name].float(), u[name].float()
+                return {"cond": cc, "uncond": uu, "d": cc - uu, "cfg": uu + guidance * (cc - uu)}[q]
+
+            a, b = pick(a_name), pick(b_name)
+            rec = {"mod": mod, "pair": f"{a_name}/{b_name}", "q": q, **_cmp(a, b)}
+            rec["nonfinite"] = [int((~torch.isfinite(a)).sum()), int((~torch.isfinite(b)).sum())]
+            rms = b.pow(2).mean().sqrt()
+            err = a - b
+            rel = (err.abs() / rms).flatten()
+            qs = torch.quantile(rel[torch.randperm(rel.numel())[:1_000_000]], torch.tensor([0.5, 0.9, 0.99, 0.999]))
+            rec["err_pct"] = {"p50": round(qs[0].item(), 4), "p90": round(qs[1].item(), 4),
+                              "p99": round(qs[2].item(), 4), "p999": round(qs[3].item(), 4),
+                              "max": round(rel.max().item(), 3)}  # fmt: skip
+            tok, ch = divmod(int(rel.argmax()), a.shape[1])
+            n_tok = a.shape[0]
+            if mod == "video":
+                t_len, h, w = thw
+                frame = torch.arange(n_tok) // (h * w)
+                rec["max_at"] = {"token": tok, "frame": tok // (h * w), "h": (tok // w) % h, "w": tok % w, "ch": ch,
+                                 "a": round(a[tok, ch].item(), 4), "b": round(b[tok, ch].item(), 4)}  # fmt: skip
+            else:
+                frame = torch.arange(n_tok) * 8 // n_tok
+                rec["max_at"] = {"token": tok, "ch": ch, "a": round(a[tok, ch].item(), 4),
+                                 "b": round(b[tok, ch].item(), 4)}  # fmt: skip
+            rec["max_abs"] = [round(a.abs().max().item(), 3), round(b.abs().max().item(), 3)]
+            ch_ratio = (a.norm(dim=0) / b.norm(dim=0)).tolist()
+            ch_bias = (err.mean(0) / b.pow(2).mean(0).sqrt()).tolist()
+            rec["ch_ratio"] = [round(v, 4) for v in ch_ratio]
+            rec["ch_mse"] = [round(v, 4) for v in ch_bias]
+            n_fr = int(frame.max()) + 1
+            rec["fr_ratio"] = [round((a[frame == f].norm() / b[frame == f].norm()).item(), 4) for f in range(n_fr)]
+            rec["fr_mse"] = [round((err[frame == f].mean() / b[frame == f].pow(2).mean().sqrt()).item(), 4)
+                             for f in range(n_fr)]  # fmt: skip
+            top = rel.topk(max(1, rel.numel() // 1000)).indices
+            rec["top_frames"] = torch.bincount(frame[top // a.shape[1]], minlength=n_fr).tolist()
+            rec["top_channels"] = torch.bincount(top % a.shape[1], minlength=a.shape[1]).topk(5).indices.tolist()
+            out.append(rec)
+    return out
+
+
+def _log_vel_report(recs: list[dict], path: str | None, **tags) -> None:
+    import json
+
+    for r in recs:
+        r = {**tags, **r}
+        logger.info(f"CFG VEL {json.dumps({k: v for k, v in r.items() if k not in ('ch_ratio', 'ch_mse')})}")
+        if path:
+            with open(path, "a") as f:
+                f.write(json.dumps(r) + "\n")
+
+
+def test_cfg_velocity_stats():
+    """Size / bias report (_vel_report) of saved test_preview_real_step velocities (no device). Opt-in:
+    MAGI2_CFG_VEL="<dir>:<step>,..." (velocity_cond<step>.pt + velocity_uncond<step>.pt: device chain vs reference),
+    MAGI2_CFG_OUT = jsonl."""
+    spec = os.environ.get("MAGI2_CFG_VEL")
+    if not spec:
+        pytest.skip("set MAGI2_CFG_VEL")
+    for item in spec.split(","):
+        d, step = item.rsplit(":", 1)
+        c, u = torch.load(os.path.join(d, f"velocity_cond{step}.pt")), torch.load(os.path.join(d, f"velocity_uncond{step}.pt"))
+        thw = c["inputs"]["thw"]
+        for mod, g in (("video", 5.0), ("audio", 7.0)):
+            cc = {"dev": c[f"{mod}_chain"], "r16": c[f"{mod}_ref"]}
+            uu = {"dev": u[f"{mod}_chain"], "r16": u[f"{mod}_ref"]}
+            _log_vel_report(_vel_report(cc, uu, [("dev", "r16")], mod, thw, g), os.environ.get("MAGI2_CFG_OUT"),
+                            step=int(step), t=c["inputs"]["t"], src=d)  # fmt: skip
+
+
+class _Fp32Everywhere:
+    """Context: the reference's explicit bf16 casts (`.to(torch.bfloat16)`, `.bfloat16()`) become fp32, so a
+    module converted with `.float()` runs in fp32 throughout (its weights are the checkpoint's bf16 values)."""
+
+    def __enter__(self):
+        self.to, self.bf = torch.Tensor.to, torch.Tensor.bfloat16
+        orig = self.to
+
+        def to(t, *a, **k):
+            a = tuple(torch.float32 if x is torch.bfloat16 else x for x in a)
+            if k.get("dtype") is torch.bfloat16:
+                k["dtype"] = torch.float32
+            return orig(t, *a, **k)
+
+        torch.Tensor.to = to
+        torch.Tensor.bfloat16 = lambda t, *a, **k: orig(t, torch.float32)
+        return self
+
+    def __exit__(self, *exc):
+        torch.Tensor.to, torch.Tensor.bfloat16 = self.to, self.bf
+
+
+@GALAXY
+@pytest.mark.timeout(7200)
+def test_preview_real_cfg_diff(mesh_device):
+    """Size and bias of d = cond - uncond (what guidance multiplies) along the layer chain, at the real checkpoint,
+    real text and the pipeline test's size / noise: three chains per pass, run layer by layer together for cond and
+    uncond: the device ("dev"), the CPU reference as the model runs it (bf16 between layers, "r16") and the same
+    reference in fp32 throughout ("r32", the normal level: r16 vs r32). Per layer and modality (video / audio rows of
+    the hidden state): _cmp of cond, uncond and d for dev/r16, r16/r32, dev/r32. Then the velocities (PostAdapter)
+    and _vel_report. Opt-in:
+      MAGI2_REAL_DIR, MAGI2_CKPT, MAGI2_REAL_TEXT_COND / _UNCOND, MAGI2_REAL_X0 as test_preview_real_step
+      MAGI2_CFG_STEPS   e.g. "95,0" (step indices of the 100-step schedule, in order)
+      MAGI2_REAL_BUDGET seconds per run (stops after the layer that crosses it, saving state; the next run resumes)
+    Recorded, not asserted."""
+    import json
+    import time
+
+    out_dir, ckpt = os.environ.get("MAGI2_REAL_DIR"), os.environ.get("MAGI2_CKPT")
+    if not out_dir or not ckpt:
+        pytest.skip("set MAGI2_CKPT and MAGI2_REAL_DIR")
+    os.makedirs(out_dir, exist_ok=True)
+    steps = [int(s) for s in os.environ.get("MAGI2_CFG_STEPS", "95").split(",") if s]
+    budget = float(os.environ.get("MAGI2_REAL_BUDGET", "1e9"))
+    t_start = time.time()
+    torch.set_num_threads(max(torch.get_num_threads(), os.cpu_count() or 1))
+
+    P, _ = shim.load()
+    P._mh_moe_fwd = _fast_mh_moe_fwd
+    ckpt = os.path.join(ckpt, "preview")
+    weight_map = tm._safetensors_weight_map(ckpt)
+    layout = _layout(mesh_device)
+    model = tm.Magi2PreviewTransformer(layout, num_layers=0)
+    model.load_group(weight_map, "pre_adapter.", model.pre_adapter)
+    model.load_group(weight_map, "post_adapter.", model.post_adapter)
+    cfg = shim.preview_config()
+    acfg = P.AdapterConfig(hidden_size=tm.HIDDEN, num_attention_heads=tm.HEADS, text_in_channels=5120,
+                           video_in_channels=48, audio_in_channels=64, virtual_width_factor=tm.MHC_STREAMS)  # fmt: skip
+    ref_pre, ref_post = P.PreAdapter(acfg).eval(), P.PostAdapter(acfg).eval()
+    _ref_layer_state(ref_pre, tm.Magi2PreviewTransformer.read_group(weight_map, "pre_adapter."))
+    _ref_layer_state(ref_post, tm.Magi2PreviewTransformer.read_group(weight_map, "post_adapter."))
+    texts = {k: _text_features(os.environ[f"MAGI2_REAL_TEXT_{k.upper()}"]) for k in ("cond", "uncond")}
+    chains, kinds = ("dev", "r16", "r32"), ("cond", "uncond")
+    pairs = [("dev", "r16"), ("r16", "r32"), ("dev", "r32")]
+
+    for step in steps:
+        vel_path = os.path.join(out_dir, f"cfgvel_{step}.pt")
+        if os.path.exists(vel_path):
+            logger.info(f"step {step} done already")
+            continue
+        state_path, jl = os.path.join(out_dir, f"cfgstate_{step}.pt"), os.path.join(out_dir, f"cfg_layers_{step}.jsonl")
+        thw, n_audio, video, audio, t_step, sigma = _real_step_inputs(step, os.environ.get("MAGI2_REAL_X0"))
+        g = {}  # per pass: geometry, device sequence, reference inputs
+        for kind in kinds:
+            text = texts[kind]
+            n_text = text.shape[0]
+            seq = model.sequence(thw, n_audio, n_text)
+            nv, n = seq.n_video, seq.n
+            coords = torch.cat([
+                P.get_coords(thw, thw),
+                P.get_coords((n_audio, 1, 1), ((n_audio - 1) // 8 + 1, 1, 1)),
+                P.get_coords((n_text, 1, 1), (1, 1, 1), offset_thw=(-n_text, 0, 0)),
+            ])  # fmt: skip
+            dispatcher = P.ModalityDispatcher(torch.tensor([0] * nv + [1] * n_audio + [2] * n_text), 3)
+            varlen = SimpleNamespace(cu_seqlens_q=torch.tensor([0, n]), cu_seqlens_k=torch.tensor([0, n]),
+                                     max_seqlen_q=n, max_seqlen_k=n)  # fmt: skip
+            video_idx, audio_idx, text_idx = torch.arange(nv), torch.arange(nv, nv + n_audio), torch.arange(nv + n_audio, n)
+            x_in = torch.zeros(n, 5120)
+            x_in[video_idx, :48], x_in[audio_idx, :64], x_in[text_idx] = video, audio, text
+            time_seq = P.sinusoidal_embedding_1d(64, torch.cat([torch.full((nv + n_audio,), t_step / 1000.0),
+                                                                torch.zeros(n_text)]))  # fmt: skip
+            with torch.no_grad():
+                h_ref, rope_ref = ref_pre(x_in, coords, video_idx, audio_idx, text_idx, torch.zeros(0, dtype=torch.long))
+                h_ref[:, :64] = time_seq
+            h_dev = seq.to_host(model.embed(seq, seq.rows(model._noisy_rows(seq, video, audio)),
+                                            model.prepare_text(seq, text), t_step))  # fmt: skip
+            g[kind] = SimpleNamespace(seq=seq, n=n, nv=nv, dispatcher=dispatcher, varlen=varlen, rope_ref=rope_ref,
+                                      video_idx=video_idx, audio_idx=audio_idx, h_ref=h_ref, h_dev=h_dev)  # fmt: skip
+        logger.info(f"CFG DIFF step {step}: t={t_step} sigma={sigma:.4f} video {thw} audio {n_audio}, tokens "
+                    f"cond {g['cond'].n} uncond {g['uncond'].n}")  # fmt: skip
+        rows = {"video": g["cond"].video_idx, "audio": g["cond"].audio_idx}
+
+        def run_ref(layer, s, k):
+            p = g[k]
+            perm, inv = p.dispatcher.permute_mapping, p.dispatcher.inv_permute_mapping
+            with torch.no_grad():
+                return layer(s[perm], p.rope_ref, p.varlen, p.dispatcher, torch.tensor([p.n]))[inv]
+
+        if os.path.exists(state_path):
+            saved = torch.load(state_path)
+            s, first = saved["s"], saved["layer"] + 1
+            logger.info(f"step {step}: resumed after layer {saved['layer']}")
+        else:
+            s = {(k, "dev"): g[k].h_dev.bfloat16() for k in kinds}
+            s.update({(k, "r16"): g[k].h_ref.bfloat16() for k in kinds})
+            s.update({(k, "r32"): g[k].h_ref.float() for k in kinds})
+            first = 0
+            open(jl, "w").close()
+
+        def layer_record(i, extra):
+            rec = {"step": step, "layer": i, **extra}
+            for mod, r in rows.items():
+                for a_name, b_name in pairs:
+                    for q in ("cond", "uncond", "d"):
+                        def get(ch):
+                            cc, uu = s[("cond", ch)][r].float(), s[("uncond", ch)][r].float()
+                            return {"cond": cc, "uncond": uu, "d": cc - uu}[q]
+
+                        rec[f"{mod}.{a_name}/{b_name}.{q}"] = _cmp(get(a_name), get(b_name))
+                rec[f"{mod}.d_rms"] = {ch: round((s[("cond", ch)][r].float() - s[("uncond", ch)][r].float())
+                                                 .pow(2).mean().sqrt().item(), 5) for ch in chains}  # fmt: skip
+            rec["nonfinite"] = {f"{k}.{ch}": int((~torch.isfinite(s[(k, ch)].float())).sum()) for k in kinds for ch in chains}
+            return rec
+
+        for i in range(first, 40):
+            if time.time() - t_start > budget:
+                if i > first:
+                    torch.save({"s": s, "layer": i - 1}, state_path + ".tmp")
+                    os.replace(state_path + ".tmp", state_path)
+                logger.info(f"CFG DIFF budget {budget:.0f} s reached before layer {i} of step {step}: stopping")
+                return
+            t0 = time.time()
+            prefix = f"block.layers.{i}."
+            ref_layer = P.TransformerLayer(cfg, i).eval()
+            _ref_layer_state(ref_layer, tm.Magi2PreviewTransformer.read_group(weight_map, prefix))
+            dev_layer = tm.PreviewLayer(layout, i)
+            model.load_group(weight_map, prefix, dev_layer)
+            t1 = time.time()
+            new = {}
+            for k in kinds:
+                seq = g[k].seq
+                new[(k, "dev")] = seq.to_host(dev_layer(seq.rows(s[(k, "dev")], dtype=ttnn.bfloat16), seq.rope,
+                                                        seq.masks, g[k].n)).bfloat16()  # fmt: skip
+            t2 = time.time()
+            for k in kinds:
+                new[(k, "r16")] = run_ref(ref_layer, s[(k, "r16")], k).bfloat16()
+            t3 = time.time()
+            ref_layer.float()
+            left16 = [n for n, p in ref_layer.named_parameters() if p.dtype != torch.float32]
+            with _Fp32Everywhere():
+                for k in kinds:
+                    new[(k, "r32")] = run_ref(ref_layer, s[(k, "r32")], k)
+            out_dtype = str(new[("cond", "r32")].dtype)
+            P._magi2_moe_registry.clear()
+            del ref_layer, dev_layer
+            s = new
+            rec = layer_record(i, {"r32_dtype": out_dtype, "non_fp32_params": left16[:3],
+                                   "secs": {"load": round(t1 - t0), "dev": round(t2 - t1), "r16": round(t3 - t2),
+                                            "r32": round(time.time() - t3)}})  # fmt: skip
+            logger.info(f"CFG DIFF {json.dumps(rec)}")
+            with open(jl, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+            if i % 10 == 9 and i < 39:
+                torch.save({"s": s, "layer": i}, state_path + ".tmp")
+                os.replace(state_path + ".tmp", state_path)
+
+        vel = {"inputs": {"t": t_step, "sigma": sigma, "thw": thw}}
+        for k in kinds:
+            p = g[k]
+            v = {"dev": p.seq.to_host(model.post_adapter(p.seq.rows(s[(k, "dev")], dtype=ttnn.bfloat16), p.seq.masks))[:, :64]}
+            with torch.no_grad():
+                v["r16"] = ref_post(s[(k, "r16")], p.video_idx, p.audio_idx)[:, :64].float()
+                with _Fp32Everywhere():
+                    v["r32"] = ref_post(s[(k, "r32")], p.video_idx, p.audio_idx)[:, :64].float()
+            vel[k] = {f"video_{ch}": v[ch][p.video_idx, :48] for ch in chains}
+            vel[k].update({f"audio_{ch}": v[ch][p.audio_idx] for ch in chains})
+        torch.save(vel, vel_path)
+        vjl = os.path.join(out_dir, f"cfg_vel_{step}.jsonl")
+        for mod, gs in (("video", 5.0), ("audio", 7.0)):
+            cc = {ch: vel["cond"][f"{mod}_{ch}"] for ch in chains}
+            uu = {ch: vel["uncond"][f"{mod}_{ch}"] for ch in chains}
+            _log_vel_report(_vel_report(cc, uu, pairs, mod, thw, gs), vjl, step=step, t=t_step)
+
+
 # ---------------------------------------------------------------- refiner
 
 
