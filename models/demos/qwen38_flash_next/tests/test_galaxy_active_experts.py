@@ -414,7 +414,7 @@ def test_active_expert_matmuls_verify_rows(mesh_device, m):
     full_gate, full_down = DECODE_MATMULS["routed_gate_bfp4"], DECODE_MATMULS["routed_down_bfp4"]
     epd, inter, hidden = full_down.batch, full_down.k, full_gate.k
     gate_config = verify_gate_config(m, hidden, epd * inter, full_gate.weight_dtype, grid)
-    down_config = verify_down_config(m, inter, hidden, epd, grid)
+    down_config = verify_down_config(m, inter, hidden, epd, grid, full_down.weight_dtype)
     assert gate_config is not None and down_config is not None
 
     torch.manual_seed(0)

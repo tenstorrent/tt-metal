@@ -92,7 +92,9 @@ def test_moe_verify_rows(mesh_device, target, k):
     calls.update({t: (lambda: moe._routed_partial(x, indices, weights)) for t in ("routed", *ROUTED_VARIANTS)})
     ms = replay_ms(mesh_device, calls[target])
     path = "l1" if moe._routed_memory_config(m) == ttnn.L1_MEMORY_CONFIG else "dram"
-    tuned = verify_down_config(m, cfg.moe_intermediate_size, cfg.hidden_size, moe.experts_per_device, moe.grid)
+    tuned = verify_down_config(
+        m, cfg.moe_intermediate_size, cfg.hidden_size, moe.experts_per_device, moe.grid, moe.cfg.expert_down_dtype
+    )
     down = target.removeprefix("routed-") if target in ROUTED_VARIANTS else ("whole-tuned" if tuned else "decode")
     print(
         f"MOE_VERIFY_ROWS target={target} k={k} tokens_per_row={n} dispatched_rows={m} routed_intermediates={path} "

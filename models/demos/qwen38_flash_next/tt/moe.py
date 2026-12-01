@@ -109,13 +109,17 @@ MAX_SUBBLOCK_TILES = 4  # out_subblock_h * out_subblock_w limit with fp32 dest a
 VERIFY_DOWN_MAX_ROWS = L1_ROUTED_MAX_ROWS  # the swept verify widths
 
 
-def verify_down_config(m, inter, hidden, experts_per_device, device_grid):
-    """The tuned routed_down 1D program over m dispatched rows of a verify step (2 .. VERIFY_DOWN_MAX_ROWS / 32 whole
-    tile rows), or None outside that range or when it fails matmul_configs.check on this device."""
+def verify_down_config(m, inter, hidden, experts_per_device, device_grid, weight_dtype):
+    """The tuned routed_down 1D program for weight_dtype (matmul_configs DECODE_CONFIGS: routed_down_bfp4 on bfloat4_b
+    weights, else routed_down) over m dispatched rows of a verify step (2 .. VERIFY_DOWN_MAX_ROWS / 32 whole tile
+    rows), or None outside that range or when it fails matmul_configs.check on this device. On bfp4 weights the bfp4
+    entry is bit-identical to the bf8 one and faster (one chip, traced): 83.3 -> 69.0 / 100.1 -> 77.0 / 120.3 -> 95.6
+    us per call at 64 / 96 / 128 rows."""
     if not (m % ttnn.TILE_SIZE == 0 and ttnn.TILE_SIZE < m <= VERIFY_DOWN_MAX_ROWS):
         return None
-    mm = replace(DECODE_MATMULS["routed_down"], m=m, k=inter, n=hidden, batch=experts_per_device)
-    grid, in0_block_w = DECODE_CONFIGS["routed_down"]
+    key = config_key("routed_down", weight_dtype)
+    mm = replace(DECODE_MATMULS[key], m=m, k=inter, n=hidden, batch=experts_per_device)
+    grid, in0_block_w = DECODE_CONFIGS[key]
     config = mcast_1d_config(mm, grid, in0_block_w)
     return None if check(mm, config, device_grid) else config
 
@@ -1083,7 +1087,11 @@ class Qwen38MoE:
         return (
             down_program_config(n, m, cfg.inter, cfg.hidden, self.grid)
             or self._decode_config("routed_down", per_expert_act, self.w_down, batch=epd)
-            or (verify_down_config(m, cfg.inter, cfg.hidden, epd, self.grid) if cfg.decode_matmul_configs else None)
+            or (
+                verify_down_config(m, cfg.inter, cfg.hidden, epd, self.grid, cfg.expert_down_dtype)
+                if cfg.decode_matmul_configs
+                else None
+            )
         )
 
     def _routed_down(self, act, n, m, mem, mask=None):
