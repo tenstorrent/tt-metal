@@ -73,6 +73,7 @@
 #include "ttnn/operations/experimental/minimal_matmul/minimal_matmul_nanobind.hpp"
 #include "ttnn/operations/experimental/ozaki_matmul/ozaki_matmul_nanobind.hpp"
 #include "ttnn/operations/experimental/isin/isin_nanobind.hpp"
+#include "ttnn/operations/experimental/isunique/isunique_nanobind.hpp"
 #include "ttnn/operations/experimental/diagnostics/tile_hash/tile_hash_nanobind.hpp"
 #include "ttnn/operations/experimental/minimal_matmul/minimal_matmul_split_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek/moe/moe_gate_mm/moe_gate_mm_nanobind.hpp"
@@ -237,6 +238,7 @@ void py_module(nb::module_& mod) {
     ozaki_matmul::detail::bind_ozaki_matmul(mod);
 
     isin::detail::bind_isin_operation(mod);
+    isunique::detail::bind_isunique_operation(mod);
     diagnostics::detail::bind_tile_hash(mod);
     deepseek::moe::detail::bind_moe_gate_mm(mod);
     deepseek::moe::detail::bind_deepseek_moe_gate(mod);

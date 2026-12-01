@@ -1,0 +1,270 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+import pytest
+import torch
+import ttnn
+
+TRUE = 0xFFFFFFFF
+
+TORCH_DTYPE = {
+    ttnn.bfloat16: torch.bfloat16,
+    ttnn.float32: torch.float32,
+    ttnn.int32: torch.int64,
+    ttnn.uint32: torch.int64,
+    ttnn.uint16: torch.int64,
+    ttnn.uint8: torch.int64,
+}
+ALL_DTYPES = list(TORCH_DTYPE)
+
+
+def reference(x, dim, keepdim):
+    # Unique iff no two neighbours are equal after sorting; NaN != NaN and -0.0 == 0.0 as in torch.
+    x = x.to(torch.float32) if x.is_floating_point() else x.to(torch.int64)
+    if dim is None:
+        s = x.flatten().sort().values
+        unique = ~(s[1:] == s[:-1]).any()
+        return unique.reshape([1] * x.dim()) if keepdim else unique
+    s = x.sort(dim).values
+    n = s.shape[dim]
+    if n < 2:
+        shape = list(x.shape)
+        shape[dim] = 1
+        unique = torch.ones(shape, dtype=torch.bool)
+        return unique if keepdim else unique.squeeze(dim)
+    return ~(s.narrow(dim, 1, n - 1) == s.narrow(dim, 0, n - 1)).any(dim, keepdim=keepdim)
+
+
+def value_pool(dtype, include_subnormals=False):
+    """Distinct values exactly representable in dtype."""
+    if dtype == ttnn.bfloat16 and include_subnormals:
+        bits = torch.cat([torch.arange(0x0001, 0x7F80), torch.arange(0x8001, 0xFF80) - 0x10000]).to(torch.int16)
+        return bits.view(torch.bfloat16)
+    if dtype == ttnn.uint8:
+        return torch.arange(256)
+    if dtype == ttnn.uint16:
+        return torch.arange(65536)
+    if dtype == ttnn.uint32:
+        return torch.arange(1 << 16) * 65521 + 3
+    if dtype == ttnn.int32:
+        return torch.arange(1 << 16) * 32749 - (1 << 30)
+    if dtype == ttnn.bfloat16:
+        bits = torch.cat([torch.arange(0x3F80, 0x7F80), torch.arange(0xBF80, 0xFF80) - 0x10000]).to(torch.int16)
+        return bits.view(torch.bfloat16)
+    return torch.arange(1 << 16, dtype=torch.float32) * 0.5 - 1000.0
+
+
+def make_input(shape, dim, dtype, seed=0):
+    """Each slice along dim gets distinct values, then about half the slices get one duplicated value."""
+    gen = torch.Generator().manual_seed(seed)
+    pool = value_pool(dtype)
+    work_dim = -1 if dim is None else dim
+    x = torch.empty(shape, dtype=pool.dtype)
+    moved = x.reshape(-1) if dim is None else x.movedim(work_dim, -1)
+    rows = moved.reshape(-1, moved.shape[-1]) if moved.numel() else moved.reshape(0, 1)
+    n, k, p = rows.shape[0], rows.shape[-1], len(pool)
+    if k <= p:
+        # A cyclic shift of one set of distinct indices stays distinct within each row.
+        base = torch.randperm(p, generator=gen)[:k]
+        idx = (base + torch.randint(p, (n, 1), generator=gen)) % p
+    else:
+        idx = torch.randint(p, (n, k), generator=gen)
+    rows[:] = pool[idx]
+    if k > 1:
+        picked = torch.nonzero(torch.rand(n, generator=gen) < 0.5).flatten()
+        src = torch.randint(k, (len(picked),), generator=gen)
+        dst = (src + torch.randint(1, k, (len(picked),), generator=gen)) % k
+        rows[picked, dst] = rows[picked, src]
+    out = rows.reshape(moved.shape)
+    return out.reshape(shape) if dim is None else out.movedim(-1, work_dim).contiguous()
+
+
+def run(x, dtype, device, dim, keepdim=False, layout=ttnn.ROW_MAJOR_LAYOUT, **kwargs):
+    x_tt = ttnn.from_torch(x.to(TORCH_DTYPE[dtype]), dtype=dtype, layout=layout, device=device)
+    out = ttnn.experimental.isunique(x_tt, dim, keepdim=keepdim, **kwargs)
+    return out
+
+
+def check(out, expected):
+    assert out.dtype == ttnn.uint32
+    assert out.layout == ttnn.ROW_MAJOR_LAYOUT
+    result = ttnn.to_torch(out).to(torch.int64)
+    assert list(result.shape) == list(expected.shape)
+    assert ((result == 0) | (result == TRUE)).all()
+    assert torch.equal(result == TRUE, expected)
+
+
+SHAPE_DIMS = [
+    ((37,), None),
+    ((37,), 0),
+    ((5, 19), None),
+    ((5, 19), 0),
+    ((5, 19), 1),
+    ((1000, 16), -1),  # tosa_scatter index shape, uniqueness along axis 1
+    ((3, 7, 50), 1),
+    ((3, 7, 50), 0),
+    ((300, 70), 0),  # more than one block of k along a non-last dim
+    ((2, 3, 4, 70), 1),
+    ((2, 3, 4, 70), 2),
+    ((2, 3, 4, 70), -1),
+]
+
+
+@pytest.mark.parametrize("dtype", ALL_DTYPES)
+@pytest.mark.parametrize("shape, dim", SHAPE_DIMS)
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_isunique_matches_torch(shape, dim, keepdim, dtype, device):
+    x = make_input(shape, dim, dtype)
+    check(run(x, dtype, device, dim, keepdim), reference(x, dim, keepdim))
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32, ttnn.int32, ttnn.uint32])
+@pytest.mark.parametrize("shape, dim", [((5, 19), 1), ((3, 7, 50), 1), ((64, 40), None)])
+def test_isunique_tile_input(shape, dim, dtype, device):
+    x = make_input(shape, dim, dtype)
+    check(run(x, dtype, device, dim, layout=ttnn.TILE_LAYOUT), reference(x, dim, False))
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_isunique_signed_zero_and_nan(dtype, transpose, device):
+    nan, inf = float("nan"), float("inf")
+    x = torch.tensor(
+        [
+            [0.0, -0.0, 1.0, 2.0],  # +0 and -0 are equal
+            [nan, nan, 1.0, 2.0],  # NaN is never a duplicate
+            [inf, nan, -inf, 2.0],
+            [inf, inf, 1.0, 2.0],
+            [-0.0, nan, -inf, 0.5],
+        ]
+    )
+    dim = 1
+    if transpose:
+        x, dim = x.T.contiguous(), 0
+    check(run(x, dtype, device, dim), torch.tensor([False, True, True, False, True]))
+
+
+@pytest.mark.parametrize("dtype, element_size", [(ttnn.int32, 4), (ttnn.float32, 4), (ttnn.bfloat16, 2)])
+def test_isunique_duplicate_in_another_chunk(dtype, element_size, device):
+    # One comparison buffer holds 64 KB of values, so these rows span two buffers.
+    k = 64 * 1024 // element_size + 100
+    pool = value_pool(dtype, include_subnormals=True)
+    x = pool[torch.randperm(len(pool), generator=torch.Generator().manual_seed(1))[:k]].repeat(2, 1)
+    x[1, k - 50] = x[1, 5]
+    check(run(x, dtype, device, -1), torch.tensor([True, False]))
+
+
+@pytest.mark.parametrize(
+    "shape, dim, keepdim",
+    [((3, 0), 1, False), ((3, 0), None, False), ((0, 4), 0, False), ((0, 4), 1, False), ((3, 0), 1, True)],
+)
+def test_isunique_empty(shape, dim, keepdim, device):
+    x = torch.zeros(shape, dtype=torch.int64)
+    check(run(x, ttnn.int32, device, dim, keepdim), reference(x, dim, keepdim))
+
+
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_isunique_scalar(keepdim, device):
+    x = torch.tensor(5)
+    check(run(x, ttnn.int32, device, None, keepdim), reference(x, None, keepdim))
+
+
+def test_isunique_program_cache(device):
+    shape, dim = (64, 33), 1
+    x0 = make_input(shape, dim, ttnn.int32, seed=0)
+    check(run(x0, ttnn.int32, device, dim), reference(x0, dim, False))
+    entries = device.num_program_cache_entries()
+    x1 = make_input(shape, dim, ttnn.int32, seed=1)
+    check(run(x1, ttnn.int32, device, dim), reference(x1, dim, False))
+    assert device.num_program_cache_entries() == entries
+
+
+def test_isunique_l1_input_and_output(device):
+    x = make_input((40, 33), 0, ttnn.int32)
+    x_tt = ttnn.from_torch(
+        x, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    out = ttnn.experimental.isunique(x_tt, 0, memory_config=ttnn.L1_MEMORY_CONFIG)
+    assert out.memory_config().buffer_type == ttnn.BufferType.L1
+    check(out, reference(x, 0, False))
+
+
+def test_isunique_preallocated_out(device):
+    x = make_input((8, 21), 1, ttnn.uint16)
+    out = ttnn.from_torch(
+        torch.zeros(8, dtype=torch.int64), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+    result = run(x, ttnn.uint16, device, 1, out=out)
+    check(out, reference(x, 1, False))
+    check(result, reference(x, 1, False))
+
+
+@pytest.mark.parametrize(
+    "out_shape, out_dtype, out_layout, message",
+    [
+        ((7,), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, "isunique: out shape must be"),
+        ((1, 8), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, "isunique: out shape must be"),
+        ((8,), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, "isunique: out dtype must be UINT32"),
+        ((8,), ttnn.uint32, ttnn.TILE_LAYOUT, "isunique: out must be ROW_MAJOR"),
+    ],
+)
+def test_isunique_rejects_wrong_out(out_shape, out_dtype, out_layout, message, device, expect_error):
+    x = make_input((8, 21), 1, ttnn.int32)
+    out = ttnn.from_torch(torch.zeros(out_shape, dtype=torch.int64), dtype=out_dtype, layout=out_layout, device=device)
+    with expect_error(RuntimeError, message):
+        run(x, ttnn.int32, device, 1, out=out)
+
+
+def test_isunique_rejects_bfloat8_b(device, expect_error):
+    x = ttnn.from_torch(torch.rand(32, 32), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "isunique: input dtype must be"):
+        ttnn.experimental.isunique(x, 1)
+
+
+@pytest.mark.parametrize("tile", [(16, 32), (32, 16)])
+def test_isunique_rejects_non_32x32_tiles(tile, device, expect_error):
+    x = ttnn.from_torch(
+        torch.rand(40, 24), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, tile=ttnn.Tile(tile)
+    )
+    with expect_error(RuntimeError, "isunique: TILE input must use 32x32 tiles"):
+        ttnn.experimental.isunique(x, 1)
+
+
+def test_isunique_rejects_host_tensor(expect_error):
+    x = ttnn.from_torch(torch.zeros(4, 4, dtype=torch.int64), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    with expect_error(RuntimeError, "isunique: input tensor must be on a device"):
+        ttnn.experimental.isunique(x, 1)
+
+
+def test_isunique_rejects_deallocated_input(device, expect_error):
+    x = ttnn.from_torch(
+        torch.zeros(4, 4, dtype=torch.int64), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+    ttnn.deallocate(x)
+    with expect_error(RuntimeError, "isunique: input tensor must be allocated"):
+        ttnn.experimental.isunique(x, 1)
+
+
+@pytest.mark.parametrize("dim", [2, -3])
+def test_isunique_rejects_dim_out_of_range(dim, device, expect_error):
+    x = ttnn.from_torch(
+        torch.zeros(4, 4, dtype=torch.int64), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, "isunique: dim .* out of range"):
+        ttnn.experimental.isunique(x, dim)
+
+
+def test_isunique_rejects_sharded_input(device, expect_error):
+    memory_config = ttnn.create_sharded_memory_config(
+        (32, 32), ttnn.CoreGrid(y=1, x=1), ttnn.ShardStrategy.HEIGHT, use_height_and_width_as_shard_shape=True
+    )
+    x = ttnn.from_torch(
+        torch.zeros(32, 32, dtype=torch.int64),
+        dtype=ttnn.int32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=memory_config,
+    )
+    with expect_error(RuntimeError, "isunique: sharded input is not supported"):
+        ttnn.experimental.isunique(x, 1)

@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "isunique.hpp"
+
+#include "device/isunique_device_operation.hpp"
+
+#include "ttnn/operations/core/core.hpp"
+
+#include <enchantum/enchantum.hpp>
+
+namespace ttnn::experimental {
+
+Tensor isunique(
+    const Tensor& input,
+    std::optional<int32_t> dim,
+    bool keepdim,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& out) {
+    // Checked before to_layout, which would otherwise fail first with an unrelated message.
+    TT_FATAL(input.storage_type() == StorageType::DEVICE, "isunique: input tensor must be on a device");
+    TT_FATAL(input.is_allocated(), "isunique: input tensor must be allocated");
+    const auto dtype = input.dtype();
+    TT_FATAL(
+        dtype == DataType::BFLOAT16 || dtype == DataType::FLOAT32 || dtype == DataType::INT32 ||
+            dtype == DataType::UINT32 || dtype == DataType::UINT16 || dtype == DataType::UINT8,
+        "isunique: input dtype must be BFLOAT16, FLOAT32, INT32, UINT32, UINT16 or UINT8, got {}",
+        enchantum::to_string(dtype));
+    TT_FATAL(!input.is_sharded(), "isunique: sharded input is not supported");
+    if (input.layout() == Layout::TILE) {
+        // to_layout(ROW_MAJOR) gives wrong values or fails for other tile shapes.
+        const auto& tile = input.tensor_spec().tile();
+        TT_FATAL(
+            tile.get_height() == 32 && tile.get_width() == 32,
+            "isunique: TILE input must use 32x32 tiles, got {}x{}",
+            tile.get_height(),
+            tile.get_width());
+    }
+
+    const auto rank = static_cast<int32_t>(input.logical_shape().rank());
+    std::optional<int32_t> normalized_dim;
+    if (dim.has_value()) {
+        const int32_t bound = std::max(rank, 1);
+        TT_FATAL(*dim >= -bound && *dim < bound, "isunique: dim {} out of range for rank {}", *dim, rank);
+        if (rank > 0) {
+            normalized_dim = *dim < 0 ? *dim + rank : *dim;
+        }
+    }
+
+    const Tensor row_major = input.layout() == Layout::ROW_MAJOR ? input : ttnn::to_layout(input, Layout::ROW_MAJOR);
+    const auto output_memory_config =
+        memory_config.value_or(out.has_value() ? out->memory_config() : input.memory_config());
+    return prim::isunique(row_major, normalized_dim, keepdim, output_memory_config, out);
+}
+
+}  // namespace ttnn::experimental
