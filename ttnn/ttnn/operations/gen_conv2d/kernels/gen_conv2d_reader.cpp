@@ -113,6 +113,8 @@ constexpr bool weight_prefetch = weight_mcast && get_named_compile_time_arg_val(
 static_assert(!weight_prefetch || weight_depth >= 2, "weight prefetch needs a second weight slot");
 constexpr uint32_t cb_input_shard = get_named_compile_time_arg_val("cb_input_shard");
 constexpr bool is_sharded = get_named_compile_time_arg_val("is_sharded") != 0;
+// L1-interleaved RM input: one accessor read per stick (the bank-run staging assumes DRAM bank interleave).
+constexpr bool stick_fill = get_named_compile_time_arg_val("stick_fill") != 0;
 constexpr uint32_t shard_px = get_named_compile_time_arg_val("shard_px");
 constexpr uint32_t shard_ch = get_named_compile_time_arg_val("shard_ch");
 constexpr uint32_t num_slices = get_named_compile_time_arg_val("num_slices");
@@ -403,7 +405,7 @@ void kernel_main() {
         if (own_shard_row != 0xFFFFFFFFu) {
             shard_base = get_read_ptr(cb_input_shard);
         }
-    } else if constexpr (is_window) {
+    } else if constexpr (is_window && !stick_fill) {
         staging_base = get_write_ptr(cb_window_staging);
         ASSERT(staging_base % 64 == 0);
     }
@@ -796,6 +798,15 @@ void kernel_main() {
                                 }
                                 px += run;
                                 left -= run;
+                            }
+                            continue;
+                        }
+                        if constexpr (stick_fill) {
+                            const uint32_t px0 = row_page + static_cast<uint32_t>(iw_base + static_cast<int32_t>(c_a));
+                            uint32_t dst = slot_row + c_a * slot_bytes + lead * e_act;
+                            for (uint32_t k = 0; k < c_b - c_a; ++k) {
+                                noc_async_read(in_acc.get_noc_addr(px0 + k) + c_lo * e_act, dst, vcin * e_act);
+                                dst += slot_bytes;
                             }
                             continue;
                         }

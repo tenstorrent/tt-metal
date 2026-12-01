@@ -242,6 +242,7 @@ def _gate_cell(
     output_layout,
     compute_kernel_config,
     weight_form=None,
+    native=False,
 ):
     """The registry gate on the call's properties (not its tensors), so the native form can refuse a
     host input / raw weight before it uploads anything."""
@@ -259,6 +260,10 @@ def _gate_cell(
         "activation": "none" if activation is None else str(activation).lower(),
     }
     _tag(axes, geom)
+    if native and axes["dtype"] == ttnn.float32:
+        # The native op runs float32 activations with a 16-bit DEST config as given (its tests compare
+        # explicit fp32_dest_acc_en False against True); the registry EXCLUSION binds gen_conv2d_impl only.
+        axes["fp32_dest_acc_en"] = True
     _check_axes(axes)
     if weight_form is not None and weight_form not in NATIVE_SUPPORTED["weight_form"]:
         raise UnsupportedAxisValue(
@@ -270,15 +275,11 @@ def _gate_cell(
     ):
         if dt in _BLOCK_FLOAT and lay != ttnn.TILE_LAYOUT:
             raise UnsupportedAxisValue(f"gen_conv2d: block-float {what} dtype {dt} requires TILE layout")
-    if mem.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED:
-        if mem.buffer_type != ttnn.BufferType.DRAM:
-            raise UnsupportedAxisValue("gen_conv2d: INTERLEAVED activations are read from DRAM only")
-    else:
-        # Shards (HEIGHT R7, BLOCK / WIDTH R8 / R9 option A) are consumed from L1 in place.
+    if mem.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+        # Shards (HEIGHT R7, BLOCK / WIDTH R8 / R9 option A; ROW_MAJOR or COL_MAJOR grid) are consumed
+        # from L1 in place. INTERLEAVED activations (DRAM or L1) are read through the accessor.
         if mem.buffer_type != ttnn.BufferType.L1 or mem.shard_spec is None:
             raise UnsupportedAxisValue("gen_conv2d: sharded activations must be L1 shards with a shard spec")
-        if mem.shard_spec.orientation != ttnn.ShardOrientation.ROW_MAJOR:
-            raise UnsupportedAxisValue("gen_conv2d: only ROW_MAJOR shard orientation is supported")
 
 
 def _validate_prepare(
@@ -364,6 +365,8 @@ class ConvGeometry:
     # L1 fallback (Refinement 9): the flat TILE output's lead map on every flat output (any whole-row block
     # start), so blocks of one output row fit where the 32-pixel-aligned row groups do not.
     out_lead: bool = False
+    # INTERLEAVED activation in L1 (not DRAM): the window fill reads one stick per accessor read.
+    in_l1_interleaved: bool = False
 
 
 def conv_geometry(
@@ -452,6 +455,8 @@ def conv_geometry(
         N_band_tiles=-(-band_cout // 32),
         sharded=input_memory_config.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED,
         tiled=tiled,
+        in_l1_interleaved=input_memory_config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+        and input_memory_config.buffer_type == ttnn.BufferType.L1,
     )
 
 
@@ -1032,6 +1037,9 @@ def gen_conv2d(
         raise UnsupportedAxisValue("gen_conv2d: weight and bias must both be raw (host) or both prepared")
 
     out_dtype = dtype if dtype is not None else input_tensor.dtype
+    if compute_config is None and input_tensor.dtype == ttnn.float32 and w_dtype == ttnn.float32:
+        # The native default for float32 x float32 (get_conv_default_compute_kernel_config).
+        cfg.math_fidelity, cfg.math_approx_mode, cfg.fp32_dest_acc_en = ttnn.MathFidelity.HiFi4, True, True
     geom = _geometry_tuple((N, H, W, C), out_channels, (kH, kW), stride, padding, dilation, G)
     _gate_cell(
         input_tensor.dtype,
@@ -1046,6 +1054,7 @@ def gen_conv2d(
         output_layout=out_layout,
         compute_kernel_config=cfg,
         weight_form=weight_form,
+        native=True,
     )
 
     # --- device work starts here (every refusal above)
@@ -1152,8 +1161,8 @@ def gen_conv2d(
     )
     if not on_device:
         ttnn.deallocate(dev_input)
-    elif cc is not None and cc.deallocate_activation:
-        ttnn.deallocate(input_tensor)
+    elif cc is not None and cc.deallocate_activation and in_mem.buffer_type == ttnn.BufferType.L1:
+        ttnn.deallocate(input_tensor)  # the native op frees only an L1 input (no effect on a DRAM one)
 
     result = [output]
     if return_output_dim:

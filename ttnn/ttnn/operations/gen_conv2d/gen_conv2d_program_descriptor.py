@@ -188,22 +188,27 @@ def _shard_map(g, input_tensor):
         num_rows = _cdiv(g.N * g.H * g.W, shard_px)
     own = {}
     ml = input_tensor.memory_config().memory_layout
+    # COL_MAJOR orientation: the grid's roles of rows and columns swap (BLOCK: pixel-row shards along x,
+    # channel slices along y; HEIGHT / WIDTH: shards over the cores in column-major order).
+    row_wise = spec.orientation == ttnn.ShardOrientation.ROW_MAJOR
     if ml == ttnn.TensorMemoryLayout.BLOCK_SHARDED:
         start = spec.grid.bounding_box().start
         for core in ttnn.corerange_to_cores(spec.grid, None, True):
             row, sl = core.y - start.y, core.x - start.x
+            if not row_wise:
+                row, sl = sl, row
             if row < num_rows and sl < num_slices:
                 own[(core.x, core.y)] = (row, sl)
     elif ml == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
         # HEIGHT_SHARDED (R7) = the one-column instance: one channel slice holding every channel,
         # pixel-row shards over the grid cores in row-major order.
         assert num_slices == 1
-        for row, core in enumerate(ttnn.corerange_to_cores(spec.grid, None, True)):
+        for row, core in enumerate(ttnn.corerange_to_cores(spec.grid, None, row_wise)):
             if row < num_rows:
                 own[(core.x, core.y)] = (row, 0)
     else:  # WIDTH_SHARDED: one pixel-row shard, slices over the grid cores in row-major order
         assert num_rows == 1
-        for sl, core in enumerate(ttnn.corerange_to_cores(spec.grid, None, True)):
+        for sl, core in enumerate(ttnn.corerange_to_cores(spec.grid, None, row_wise)):
             if sl < num_slices:
                 own[(core.x, core.y)] = (0, sl)
     return ShardMap(
@@ -687,7 +692,7 @@ def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks, wei
         if fm.in_tiled:
             layout[CB_INPUT_TILES] = (fm.t_in, _fill_tiles_ring(fm, rows, cols) * fm.in_ct_block)
             layout[CB_INPUT_ROWS] = (t_act, _fill_rows_ring(fm) * fm.in_ct_block)
-        elif not g.sharded:  # sharded: slots are filled straight from the L1 shards, no DRAM staging
+        elif not g.sharded and not g.in_l1_interleaved:  # sharded / L1: slots are filled straight from L1
             layout[CB_WINDOW_STAGING] = (_in_page_bytes(g), WINDOW_STAGING_DEPTH * _staging_px(g, num_banks))
     return layout
 
@@ -1582,6 +1587,7 @@ def _program_descriptor(
         cb_window_staging=CB_WINDOW_STAGING,
         cb_input_shard=CB_INPUT_SHARD,
         is_sharded=1 if g.sharded else 0,
+        stick_fill=1 if g.in_l1_interleaved else 0,
         shard_px=shard.shard_px,
         shard_ch=shard.shard_ch,
         num_slices=shard.num_slices,
