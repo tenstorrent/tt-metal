@@ -1291,3 +1291,4 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   DRAM-bound index-key work: the likely reason packed walls did not take Phase 1's device gains. NEXT (after the reset):
   dump gather_hide.LAST_PLAN per region next to the stamps, then A/B (a) plan beside-DRAM regions at the slower rate,
   (b) move layer 1's pieces to attention-phase regions, (c) gather the overrun serially. Runner stopped; node ready to reset.
+- 15:2x knowledge curation (owner): removed the prepared-program entries DS41-131, 135, 171, 263, 272, 277, 352, 360, 369, 394, 404, 431 (code comments still cite some ids: history); INDEX.md's retired paragraph 10 -> 3 lines; promoted K-82 (SFPU config leak, DS41-416) and K-83 (profiling under sub-devices / wall - busy; HG.1) to the shared known_issues.md (knowledge.check: no new findings; 22 pre-existing: repo_map paths, DS41-283 / 427 / 368 format). Same deletions still to apply on model_bringup at its next touch.
