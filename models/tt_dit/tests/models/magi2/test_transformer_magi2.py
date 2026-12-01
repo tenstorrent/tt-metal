@@ -295,15 +295,21 @@ def test_moe_router_logits(mesh_device):
 
     results = {}
     first = {}
-    for lanes, l1 in ((16, False), (16, True), (8, True)):
-        mode = f"lanes{lanes}{'_l1' if l1 else ''}"
-        moe.router_lanes, moe.router_l1 = lanes, l1
+    identical = {}
+    for lanes, l1, kernel in ((16, False, False), (16, True, False), (8, True, False), (16, True, True),
+                              (8, True, True)):  # fmt: skip
+        mode = f"lanes{lanes}{'_l1' if l1 else ''}{'_kernel' if kernel else ''}"
+        moe.router_lanes, moe.router_l1, moe.router_kernel = lanes, l1, kernel
         logits = tensor.to_torch(moe.router_logits(x_dev), mesh_axes=axes)[0].double()
+        if kernel:
+            assert moe.router_kernel, "router logits kernel fell back to the ttnn ops"
         if l1 and not moe.router_l1:
             logger.info(f"router {mode}: L1 fell back to DRAM")
             continue
         if lanes in first:
-            logger.info(f"router {mode}: logits identical to {first[lanes][0]}: {torch.equal(logits, first[lanes][1])}")
+            identical[mode] = torch.equal(logits, first[lanes][1])
+            diff = (logits - first[lanes][1]).abs().max().item()
+            logger.info(f"router {mode}: logits identical to {first[lanes][0]}: {identical[mode]} (max |diff| {diff:.3g})")
         else:
             first[lanes] = (mode, logits)
         err = (logits - ref).abs()
@@ -328,7 +334,7 @@ def test_moe_router_logits(mesh_device):
     logger.info(f"router modes: {results}")
     # Top-k mask by scatter vs comparisons: routing weights must be identical.
     weights = {}
-    moe.router_lanes, moe.router_l1, mode = 16, True, "lanes16_l1"
+    moe.router_lanes, moe.router_l1, moe.router_kernel, mode = 16, True, False, "lanes16_l1"
     for scatter in (False, True):
         moe.scatter_mask = scatter
         weights[scatter] = tensor.to_torch(moe.route(x_dev), mesh_axes=axes)
@@ -343,10 +349,12 @@ def test_moe_router_logits(mesh_device):
     logger.info(f"router scatter mask: weights identical {same}, "
                 f"max |diff| {(weights[False] - weights[True]).abs().max().item():.3g}")  # fmt: skip
     moe.scatter_mask = True
-    moe.router_lanes = tm.CoreMultiHeadMoE.ROUTER_LANES
+    moe.router_lanes, moe.router_kernel = tm.CoreMultiHeadMoE.ROUTER_LANES, True
     assert same
     for mode, r in results.items():
         assert r["max_rel"] <= 1e-6 and r["top6_vs_fp64"] >= 0.9999, (mode, r)
+    # the kernel is the lanes ops' arithmetic: bit-identical logits
+    assert all(identical[m] for m in identical if m.endswith("_kernel")), identical
 
 
 def _round_mantissa(t: torch.Tensor, bits: int) -> torch.Tensor:

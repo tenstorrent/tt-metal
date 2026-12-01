@@ -1,0 +1,104 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""MAGI-2 MoE router logits as one `ttnn.generic_op` (kernels mhc_kernels/*_router*.cpp):
+
+    logits[h, t, e] = sum_j x[h, t, j] * g[h, j, e]      x bf16 [1, H, R, d], g fp32 [H, d, E] -> fp32 [1, H, R, E]
+
+with the same fp32 arithmetic as CoreMultiHeadMoE._router_lanes' ~45 ttnn ops (permute, slices, multiply, addcmuls,
+pairwise lane sums): `lanes` accumulator lanes, lane l sums j = l, l + lanes, ... (SFPU multiply, then SFPU addcmul),
+then the lanes summed pairwise; so the logits are bit-identical. The work unit is one output tile (head, row-tile,
+expert-tile), dealt over the compute grid; the two data-movement kernels build each step's broadcast source tiles
+(x column j, g row j) and the compute kernel broadcasts them into dest with the exact fp32 unpack-to-dest broadcasts.
+"""
+
+from __future__ import annotations
+
+import os
+import zlib
+
+import ttnn
+
+from .mhc_mix import KERNEL_DIR, TILE, _plan
+
+CB_GRAW, CB_GB, CB_XRAW, CB_XB, CB_OUT = 0, 1, 2, 3, 16
+F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
+SOURCE_PAGES = 8  # broadcast source tiles in flight per operand
+
+_PROGRAMS: dict[tuple, tuple] = {}
+
+
+def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16) -> ttnn.Tensor:
+    """x_heads [1, H, R, d] bf16, gate [H, d, E] fp32 (both TILE, interleaved) -> logits [1, H, R, E] fp32 in DRAM."""
+    assert x_heads.dtype == ttnn.bfloat16 and gate.dtype == ttnn.float32, (x_heads.dtype, gate.dtype)
+    for t in (x_heads, gate):
+        assert t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded()
+    assert lanes in (1, 2, 4, 8, 16, 32), lanes
+    _, h, r, d = x_heads.shape
+    e = gate.shape[-1]
+    rp = x_heads.padded_shape[2]
+    assert list(gate.shape) == [h, d, e] and d % (TILE * 1) == 0 and e % TILE == 0 and rp % TILE == 0, (gate.shape, d, e)
+    assert (d // lanes) >= 1 and d % lanes == 0
+    device = x_heads.device()
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, h, r, e]), ttnn.float32, ttnn.TILE_LAYOUT, device,
+                                         ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+    assert out.padded_shape[2] == rp, (out.padded_shape, rp)
+    io = [x_heads, gate, out]
+    key = (id(device), h, rp, d, e, lanes) + tuple(t.memory_config().buffer_type for t in io)
+    kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, x_heads, gate, out, h, rp, d, e, lanes)
+    kernels[0].common_runtime_args = [gate.buffer_address()]
+    kernels[1].common_runtime_args = [x_heads.buffer_address(), out.buffer_address()]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    return ttnn.generic_op(io, program)
+
+
+def _build(key, x, gate, out, h, rp, d, e, lanes):
+    device = x.device()
+    dt, et, rt = d // TILE, e // TILE, rp // TILE
+    log_lanes = lanes.bit_length() - 1
+    total = h * rt * et
+    grid = device.compute_with_storage_grid_size()
+    _, cores = _plan(total, grid)
+    ncores = min(total, grid.x * grid.y)
+    wd = [("RT_TOTAL", str(total)), ("RT_NCORES", str(ncores)), ("RT_GRID_Y", str(grid.y))]
+
+    def cb(index, tiles, dtype, page):
+        return ttnn.CBDescriptor(
+            total_size=tiles * page,
+            core_ranges=cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)],
+        )
+
+    cbs = [
+        cb(CB_GRAW, dt, ttnn.float32, F32_TILE),
+        cb(CB_GB, SOURCE_PAGES, ttnn.float32, F32_TILE),
+        cb(CB_XRAW, dt, ttnn.bfloat16, BF16_TILE),
+        cb(CB_XB, SOURCE_PAGES, ttnn.float32, F32_TILE),
+        cb(CB_OUT, 2, ttnn.float32, F32_TILE),
+    ]
+    reader_ct = [CB_GRAW, CB_GB, dt, et, rt, lanes, log_lanes] + ttnn.TensorAccessorArgs(gate).get_compile_time_args()
+    writer_ct = [CB_XRAW, CB_XB, CB_OUT, dt, et, lanes, log_lanes]
+    writer_ct += ttnn.TensorAccessorArgs(x).get_compile_time_args() + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+    compute_ct = [CB_GB, CB_XB, CB_OUT, dt, lanes]
+    compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    compute_cfg.dst_full_sync_en = True  # 8 fp32 dest tiles: operands + the lane-sum stack
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    for index in (CB_GB, CB_XB):
+        modes[index] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    compute_cfg.unpack_to_dest_mode = modes
+    kernels = [
+        ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_router_gate.cpp"), core_ranges=cores,
+                              compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[0],
+                              config=ttnn.ReaderConfigDescriptor(), defines=wd),
+        ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_router_x.cpp"), core_ranges=cores,
+                              compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[0, 0],
+                              config=ttnn.WriterConfigDescriptor(), defines=wd),
+        ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_router.cpp"), core_ranges=cores,
+                              compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=compute_cfg,
+                              defines=wd),
+    ]  # fmt: skip
+    phash = zlib.crc32(repr(("magi2_router",) + key[1:]).encode()) | (0x6D686302 << 32)
+    _PROGRAMS[key] = (kernels, cbs, phash)
+    return _PROGRAMS[key]
