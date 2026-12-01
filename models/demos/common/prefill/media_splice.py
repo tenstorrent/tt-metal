@@ -18,7 +18,8 @@ class MediaSpliceBuffers:
 
     Per chip: a ROW_MAJOR table [h, hidden/tp] (ttnn.embedding's weight layout) with row 0 zeros, and a lookup
     (0 = not this SP row's). With the vocab sharded over SP, lookup [1,1,s_total] and is_img [1,1,s_total,1] cover
-    every gathered position and are replicated; by_position, they cover the chip's own s_local and are SP-sharded.
+    every gathered position: lookup is SP-sharded (each SP row has its own slots) and TP-replicated, is_img is
+    replicated. By position, both cover the chip's own s_local and are SP-sharded.
 
     lookup and is_img are allocated once. Each table height's device table and host table are allocated on first
     use and kept; refill writes the rows into the host table's shards in place, which is safe because
