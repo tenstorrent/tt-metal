@@ -515,8 +515,10 @@ def test_sh_starts_only_the_runners_programs(tmp_path):
     gtest = steps_mod.GTEST_DIR / "didt" / "unit_tests_x"
     assert steps_mod._argv(f"{gtest} --gtest_list_tests") == [str(gtest.resolve()), "--gtest_list_tests"]
     assert steps_mod._argv("pytest -q a.py::t") == ["pytest", "-q", "a.py::t"]
-    with pytest.raises(ValueError):
-        steps_mod._argv(f"{steps_mod.GTEST_DIR}/../../../bin/sh -c x")
+    # a path that leaves build/test is refused like any other program
+    escape = f"{steps_mod.GTEST_DIR}/../../../bin/sh -c x"
+    assert sh(escape, tmp_path / "log2", dict(os.environ), tmp_path, None) == 127
+    assert "not a program the runner starts" in (tmp_path / "log2").read_text()
 
 
 def test_cli_unknown_only_key_exit_2(capsys):
