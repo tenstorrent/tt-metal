@@ -35,7 +35,9 @@ import ttnn
 
 from .. import core
 
-TESTS = Path(__file__).resolve().parents[6] / "models/demos/deepseek_v3_d_p/tests/hy4"
+TESTS = (
+    Path(os.environ.get("HY4_KTREE") or Path(__file__).resolve().parents[6]) / "models/demos/deepseek_v3_d_p/tests/hy4"
+)
 KERNELS = "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/unified_routed_expert_ffn/device/kernels"
 
 
@@ -146,6 +148,7 @@ class Routed:
     def _one(self, session, candidate, s, scope, result, samples, replays):
         device, h = session.device, self.h
         label = f"[{s.S} tokens, buffer {s.cap} rows]"
+        self._put(s, "A")  # (the cold cell runs and times case A first, always: the cases' times differ)
         op = self._op(session, candidate, s)
 
         def rows(y, which):

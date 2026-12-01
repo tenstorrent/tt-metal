@@ -35,7 +35,9 @@ import ttnn
 
 from .. import core
 
-TESTS = Path(__file__).resolve().parents[6] / "models/demos/deepseek_v3_d_p/tests/hy4"
+TESTS = (
+    Path(os.environ.get("HY4_KTREE") or Path(__file__).resolve().parents[6]) / "models/demos/deepseek_v3_d_p/tests/hy4"
+)
 MODULE = "models/demos/deepseek_v3_d_p/tt/hy4/ihc_fused.py"
 NAMES = ("coefficients (fp32)", "broadcast (fp32)", "mix (bf16)", "post (fp32)")
 
@@ -170,6 +172,7 @@ class IhcSite:
     def _perf(self, session, mod, s, scope, result, samples, replays, parts):
         device, N, TP = session.device, self.h.N, self.h.TP
         label = f"[{s.rows} rows]"
+        self._put(s, "A")  # (the cold cell times set A, always)
         consts = self._consts(mod, s, scope)
 
         def site():

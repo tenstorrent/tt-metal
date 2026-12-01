@@ -139,6 +139,7 @@ class Sliced:
 
     def _one(self, session, candidate, s, scope, result, samples, replays):
         device, h = session.device, self.h
+        self._put(s, "A")  # (the cold cell runs and times case A first, always: the cases' times differ)
         op = object.__new__(candidate.module(self.MODULE).TtSlicedRoutedExperts)
         op.mesh_device, op.sp, op.local, op.topk, op.chunk, op.tokens, op.emb_dim = (
             device,
