@@ -38,3 +38,20 @@ Risks: the base H3 converted cache (sulphur's, read only, dated 10-21) may not l
 - results: tt-project/t1079/chain1079.results; end: chain1079.done (exit code); clips: render-sweep/clips
   (<clip>.mp4 = x264 veryfast crf 17, <clip>.lossless.mp4 = qp 0); driver records:
   /home/smarton/fasth3/data/t1079/out/ad0eadcc6592-{turbo-sw,base-sw}/results.jsonl
+
+## State at 23:00 PST 11-30 (run 3902) and the exact next step
+
+- Chain `chain1079` runs detached (pid 714471, started 22:42 PST): `chain1079.results` (one PST line a label), `chain1079.log`,
+  `chain1079.done` (its exit code, written when it ends). First job: turbo-sw.1 = blx04 job 821, submitted 22:42:37 PST behind
+  another project's job 819 and sulphur's 820. It runs turbo-sw (18 clips, up to 3 jobs), then base-sw (2 clips, up to 3 jobs),
+  and exports after every job (`export1079.py`: lossless + crf 17 into render-sweep/clips, raw frames deleted).
+- Measuring is one round once the clips are on disk: `m1079.py` (wrapper over t1073's tools; its head lists the steps) and
+  `LOOKS.md` (the four blind-look briefs, fixed before any sweep clip was opened, and the order of steps).
+  Already read: tex_ratio of Chili's own files (render-sweep/tex.jsonl: cals4 s42 0.447, slo s42 0.447, slo s43 0.433).
+- Next step when the chain has ended (or turbo-sw has and base-sw is stuck in the queue):
+  1. `cat chain1079.results`; per out dir check `results.jsonl` (arm applied: packed rows, sigma list, positions, noise hash),
+     `failed-*.txt`, `exported`/`BAD` lines in chain1079.log; job ids, device seconds and box-minutes from `tt-device-mcp status`
+     and the broker logs. A failed job: its last 20 log lines and first error line in the hand-off.
+  2. `SCR=$(mktemp -d /tmp/t1079.XXXXXX)`; follow LOOKS.md's order (subagents for the looks; tight briefs).
+  3. `m1079.py table` writes render-sweep/TABLE.txt; one `result:` note an input; side-by-sides only for a near arm.
+  4. result.json: `cells`, `no_push`, `message` (the deliverable); remove the scratch folder; `tp-commit --check`.
