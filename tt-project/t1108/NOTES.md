@@ -15,11 +15,21 @@ rewritten; clips/, strips/, TABLE.txt). Data: /home/smarton/fasth3/data/t1108/ (
   sulphur's yield job. Cap: 5 started jobs in all (chain1108.jobs). Order and picking rule: head of chain1108.sh.
 - The first Mystic job compiles kernels cold and is expected to be cut (exit 7); the next one continues.
 
+## State at 15:56 PST 12-01 (run 4040, woken by the 15:32 PST update)
+- Job 007 (m025.1, submitted 15:42 PST) left queued: no sweep job of #1109 in the queue or run today at 15:55 PST; 007
+  sits behind quad's 005 and sulphur's 006, so it starts after the 20-minute mark (16:02 PST) anyway. t1110's job 008
+  is behind it. Said in the 15:56 PST note.
+- The relayer's served-API cells (15:18-15:22 PST, /home/smarton/chat-run/drift2/, read only) are in table1108.py as
+  existing cells; bgkept.relayer.jsonl is our own bgkept.py run on those six files (kept_min Mystic 0.38 / 0.59 / 0.25,
+  Turbo 0.56 / 0.56 / 0.86: the relayer's line). Their export is the served crf 17; Sol off by their rows.
+- For the look: the relayer's strips of those six (drift2/*.strip.jpg, mystic8d-sheet.jpg, today-sheet.jpg) show what
+  'repainted' and 'kept' look like on the served tree; read one pair beside our own strips.
+
 ## Files
 - run1108.sh (job), drive_t1108.py (pytest driver, copied into the main worktree for a job and removed), repack1108.py,
   chain1108.sh, blx04-submit.sh, spec-<label>.txt, post1108.sh + post1108.py (export crf 17, bgkept, strips, sheets, note).
 - chain1108.results (one line a job, PST), chain1108.state, chain1108.jobs, chain1108.done (exit code at the end),
-  post1108.<label>.posted, bgkept.<label>.jsonl, post1108.<label>.log.
+  post1108.<label>.posted, bgkept.<label>.jsonl, bgkept.relayer.jsonl, post1108.<label>.log.
 
 ## Next step (a standard wake: it looks at stills)
 1. `cat tt-project/t1108/chain1108.results`; a failed job: read $R/out/<sha12>-<label>/batch/run.last.log (last 20

@@ -86,6 +86,28 @@ def main(sha, dest):
             top = max(("kept", "repainted", "unclear"), key=words.count)
             verdicts.append(f"{name} ({cell}): " + (f"{WORD[top]} ({words.count(top)} of {len(words)} seeds read)" if words.count(top) >= 2 else f"no arm verdict (seeds differ: {', '.join(words)})"))
     out += ["", "Per arm (at least 2 of its seeds, by RULE.txt; the stills decide where the measure differs):"] + ["  " + v for v in verdicts]
+    # existing cells carried on the coordinator's order (15:32 PST update): the relayer's served-API clips, not ours
+    rel = {r["clip"]: r for r in lines(D / "bgkept.relayer.jsonl")}
+    if rel:
+        out += [
+            "",
+            "Existing cells, NOT rendered by us: 'relayer, served API, 15:18-15:22 PST 12-01' (served ltx-rt tree on a serving box; clips and",
+            "  strips read only: /home/smarton/chat-run/drift2/). Same case, start frame only, 10 s, 1344x768 (245 frames), 8 forwards, Sol off by",
+            "  the rows' own field (all dense). export: the served stream's own x264 crf 17 (me=hex subme=2 in the file header; whether the web",
+            "  path's sharpen is on cannot be read from the file), so not the same export run as our rows. The relayer's line: Mystic 0.38 / 0.59 /",
+            "  0.25 (repainted on 42 and 44), Turbo 0.56 / 0.56 / 0.86 (kept). Numbers below: our own bgkept.py run on those six files (they match).",
+            "  Stills of these six were read by the relayer, not by this task.",
+            "model | seed | tree | forwards | attention | new | kept_50 | kept_100 | kept_min | measure says | strip",
+        ]
+        for stem, name in (("mystic8d", "Mystic 0.25"), ("turbo8", "10Eros-Max Turbo")):
+            for seed in (42, 43, 44):
+                k = rel.get(f"{stem}-ex4-i2v-10s_{seed}.mp4")
+                if k:
+                    out.append(
+                        f"{name} | {seed} | served ltx-rt | 8 | all dense (Sol off) | existing (relayer, served API, 15:18-15:22 PST 12-01) | "
+                        f"{k['kept_50']:.2f} | {k['kept_100']:.2f} | {k['kept_min']:.2f} | {'repainted' if k['kept_min'] < 0.4 else 'kept'} | "
+                        f"/home/smarton/chat-run/drift2/{stem}-ex4-i2v-10s_{seed}.strip.jpg"
+                    )
     notes = D / "TABLE-notes.txt"
     if notes.exists():
         out += ["", notes.read_text().rstrip()]

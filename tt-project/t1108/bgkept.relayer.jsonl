@@ -1,0 +1,6 @@
+{"clip": "mystic8d-ex4-i2v-10s_42.mp4", "frames": 245, "kept_25": 0.891, "kept_50": 0.536, "kept_75": 0.381, "kept_100": 0.388, "kept_min": 0.381}
+{"clip": "mystic8d-ex4-i2v-10s_43.mp4", "frames": 245, "kept_25": 0.748, "kept_50": 0.667, "kept_75": 0.651, "kept_100": 0.593, "kept_min": 0.593}
+{"clip": "mystic8d-ex4-i2v-10s_44.mp4", "frames": 245, "kept_25": 0.346, "kept_50": 0.292, "kept_75": 0.273, "kept_100": 0.247, "kept_min": 0.247}
+{"clip": "turbo8-ex4-i2v-10s_42.mp4", "frames": 245, "kept_25": 0.858, "kept_50": 0.686, "kept_75": 0.558, "kept_100": 0.591, "kept_min": 0.558}
+{"clip": "turbo8-ex4-i2v-10s_43.mp4", "frames": 245, "kept_25": 0.838, "kept_50": 0.734, "kept_75": 0.597, "kept_100": 0.556, "kept_min": 0.556}
+{"clip": "turbo8-ex4-i2v-10s_44.mp4", "frames": 245, "kept_25": 0.97, "kept_50": 0.879, "kept_75": 0.857, "kept_100": 0.862, "kept_min": 0.857}
