@@ -507,6 +507,18 @@ class PPPrefill:
 
         return min(self.chunks, key=est)
 
+    def pick_resume_chunk(self, T, h):
+        """(다-1) the chunk for run_from(ids, h) of T new tokens after load_prefix(h) (a fresh pipeline: its own chunk,
+        not the whole prompt's): the shortest estimated run, (chunks + n - 1) ticks of TICK_MS at the run's mean
+        context h + T / 2. A cache hit's tail of a few hundred tokens then runs at 256 instead of the whole prompt's
+        1,024 (12K hit: ~200 vs ~400 ms est.)"""
+
+        def est(C):
+            base, slope = TICK_MS.get(C, (TICK_MS[512][0] * C / 512, TICK_MS[512][1]))
+            return ((T + C - 1) // C + self.n - 1) * (base + slope * (h + T / 2) / 2048)
+
+        return min((c for c in self.chunks if h % c == 0), key=est)
+
     # ------------------------------------------------------------------ pipeline shift
     def _shift_program(self):
         mesh, n = self.mesh, self.n

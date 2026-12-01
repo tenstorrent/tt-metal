@@ -56,6 +56,12 @@ PREFIX_CACHE_STEP = int(os.environ.get("RESIDENT_PREFIX_CACHE_STEP", "4096"))
 # unique prompts one by one through the cache vs batched (tests/batch_vs_alone.py, 2026-11-28): 32K wall 1.27x, median
 # ready 0.79x; 16K 1.46x / 0.91x; 8K 1.75x / 1.10x (a store costs ~0.5-0.8 s: the snapshot, the reload, a pipeline fill)
 PREFIX_ALONE = int(os.environ.get("RESIDENT_PREFIX_ALONE", "32768"))
+# (다-1) a cached prefix's resumed prefill (load_prefix + run_from: a fresh pipeline) runs at the PP chunk fastest for
+# its own tokens and context (PPPrefill.pick_resume_chunk), not the whole prompt's: a chat turn's hit resumes a few
+# hundred tokens past a 12K prefix, one 1,024 chunk through the 4 stages ~380 ms vs ~200 at 256 (est.). Changes the
+# resumed tokens' rounding only (near ties; the hit already differs from an uncached prefill there). 0: the whole
+# prompt's chunk (A/B)
+RESUME_CHUNK = os.environ.get("RESIDENT_RESUME_CHUNK", "1") == "1"
 # Strata S3 (GB of host memory; 0 = off): a request vLLM preempts keeps its decode state in host memory
 # (prefix_cache.SwapStore) and its resume restores it instead of prefilling prompt + output again (needs the plugin's
 # preempt_request hook, vllm-tt-plugin 0c319a7 / c0ec046)
@@ -602,7 +608,9 @@ class ResidentRowsAdapter:
             if h:
                 if h < upto:
                     pp.load_prefix(model, h, slot=r, block_table=blocks)
-                    pp.run_from(torch.as_tensor(tokens[:upto]), h, chunk=c, drain=final)
+                    # (a final span: a fresh pipeline to the end, its own chunk; else later spans continue it at c)
+                    rc = eng.resume_chunk(upto - h, h, c) if final and hasattr(eng, "resume_chunk") else c
+                    pp.run_from(torch.as_tensor(tokens[:upto]), h, chunk=rc, drain=final)
                     if final:
                         pp.handoff(model, upto, block_table=blocks, slot=r, from_tokens=h)
             elif final:
@@ -622,7 +630,8 @@ class ResidentRowsAdapter:
                 eng._store(tokens, start, r, blocks, st.get("parts"), st["h"])
                 if start < upto:
                     pp.load_prefix(model, start, slot=r, block_table=blocks)
-                    pp.run_from(torch.as_tensor(tokens[:upto]), start, chunk=c)
+                    rc = eng.resume_chunk(upto - start, start, c) if hasattr(eng, "resume_chunk") else c
+                    pp.run_from(torch.as_tensor(tokens[:upto]), start, chunk=rc)
                     pp.handoff(model, upto, block_table=blocks, slot=r, from_tokens=start)
             else:
                 eng.prefill_end(tokens[start:upto], start // c, upto, r, blocks, c, taps=False)
@@ -956,6 +965,13 @@ class RowsEngine:
         """the PP chunk for a prefill of n_tokens (its fastest; the adapter keeps it for every span of the sequence)"""
         return self.pp.pick_chunk(n_tokens)
 
+    def resume_chunk(self, T, h, chunk):
+        """(다-1) the PP chunk of run_from(ids, h) after load_prefix(h), T new tokens: the fastest for that run
+        (RESUME_CHUNK, PPPrefill.pick_resume_chunk), else `chunk`, the whole prompt's"""
+        if not RESUME_CHUNK or not hasattr(self.pp, "pick_resume_chunk"):
+            return chunk
+        return self.pp.pick_resume_chunk(T, h)
+
     def prefill_whole(self, ids, r, blocks, chunk):
         if self.prefix_cache is not None:
             return self._prefill_cached(ids, r, blocks, chunk)
@@ -1084,7 +1100,7 @@ class RowsEngine:
             if h:  # (the cached prefix, then on to the new boundary)
                 pp.load_prefix(model, h, slot=r, block_table=blocks)
                 lap("load_prefix (hit)")
-                pp.run_from(ids_t[:H], h, chunk=chunk)
+                pp.run_from(ids_t[:H], h, chunk=self.resume_chunk(H - h, h, chunk))
             else:
                 pp.reset()
                 pp.run(ids_t[:H], chunk=chunk)
@@ -1097,7 +1113,7 @@ class RowsEngine:
         if h:
             pp.load_prefix(model, h, slot=r, block_table=blocks)
             lap("load_prefix")
-            pp.run_from(ids_t, h, chunk=chunk)
+            pp.run_from(ids_t, h, chunk=self.resume_chunk(n - h, h, chunk))
         else:
             pp.reset()
             pp.run(ids_t, chunk=chunk)
