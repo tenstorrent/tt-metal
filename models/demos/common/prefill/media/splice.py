@@ -23,7 +23,7 @@ class MediaSpliceBuffers:
 
     lookup and is_img are allocated once and refilled in place. Each height's staging table is allocated on first
     use and kept; refill writes each run of image rows straight from the fetched value into it, one region write
-    per chip. The writes are queued in order with the device work, and their data is copied before refill returns.
+    per run and chip of its SP row. The writes are queued in order with the device work, and their data is copied before refill returns.
 
     fixed_height: one staging table, allocated here, tall enough for any forward of s_total positions, so a trace
     can capture splice_media: refill then only writes into buffers that never move, and release_tables keeps it.
@@ -109,6 +109,8 @@ class MediaSpliceBuffers:
         self.staging = self.staging_for(self._fixed_height or plan.height)
         writes = []
         for sp_row, slot, rows in plan.runs:
+            if rows.itemsize != 2 or rows.shape[1] != self.hidden:
+                raise ValueError(f"image rows must be 2-byte and {self.hidden} wide, got {rows.dtype} {rows.shape}")
             for t in range(self.tp):
                 coord = [0, 0]
                 coord[self._sp_axis], coord[self.tp_axis] = sp_row, t

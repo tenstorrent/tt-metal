@@ -24,10 +24,17 @@ void write_tensor_regions(
 
     auto& mesh_buffer = const_cast<MeshBuffer&>(device_tensor.mesh_buffer());
     const MeshCoordinateRange mesh_range(device_tensor.device()->shape());
+    const uint64_t page_size = mesh_buffer.page_size();
     std::vector<ShardDataTransfer> transfers;
     transfers.reserve(writes.size());
     for (const auto& w : writes) {
         TT_FATAL(mesh_range.contains(w.coord), "Coordinate {} is outside the mesh", w.coord);
+        TT_FATAL(
+            w.byte_offset % page_size == 0 && w.data.size() % page_size == 0,
+            "Region [{}, {}) is not whole pages of {} bytes",
+            w.byte_offset,
+            w.byte_offset + w.data.size(),
+            page_size);
         TT_FATAL(
             w.byte_offset + w.data.size() <= mesh_buffer.device_local_size(),
             "Region [{}, {}) exceeds the shard size {}",

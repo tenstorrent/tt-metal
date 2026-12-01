@@ -411,9 +411,10 @@ void py_module(nb::module_& mod) {
         nb::arg("cq_id") = nb::none(),
         nb::call_guard<nb::gil_scoped_release>(),
         R"doc(
-        Copies host buffers into byte regions of an interleaved device tensor's shards, one region per write:
+        Copies host buffers into whole pages of an interleaved device tensor's shards, one region per write:
         ``writes`` is a list of ``(mesh_coordinate, byte_offset, buffer)``, where ``buffer`` is a contiguous CPU
-        array (numpy or torch) whose bytes go to that device's shard at ``byte_offset``. The buffers are copied into
+        array (numpy or torch) whose bytes go to that device's shard at ``byte_offset``. Offset and size must be
+        multiples of the page size (one row of a ROW_MAJOR tensor). The buffers are copied into
         the command queue before this returns, so they can be released right after, also when ``blocking`` is false.
         )doc");
 
