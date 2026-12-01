@@ -186,6 +186,7 @@ class CoreMultiHeadMoE(Module):
     all local heads in one call."""
 
     ROUTER_LANES = 16  # router fp32 accumulator lanes (inputs per multiply-add op)
+    ROUTER_L1_MAX_BYTES: dict[int, int] = {}  # rows -> largest lane set tried in L1 (0 after a failure; default 64 MB)
     CAPACITIES = (128, 256, 384, 512, 640, 768, 1024, 1280, 1536, 2048, 2560, 3072, 4096, 5120, 6144, 7680, 9216,
                   12288, 16384)  # expert capacities (rows): a tier's capacity is the next one above its load  # fmt: skip
     TIER_STARTS = (1, 2, 3, 4, 6, 8, 12, 16, 24)  # ranks where a tier may start (bounds the number of shapes)
@@ -609,13 +610,17 @@ class CoreMultiHeadMoE(Module):
                 p = ttnn.matmul(x_heads, g, dtype=ttnn.float32, compute_kernel_config=self.compute)
                 out = p if out is None else ttnn.add(out, p)
             return out
-        if self.router_l1:
+        h, s = x_heads.shape[1], x_heads.shape[2]
+        lane_bytes = self.router_lanes * h * s * self.num_experts * 4
+        if self.router_l1 and lane_bytes <= self.ROUTER_L1_MAX_BYTES.get(s, 64 << 20):
+            fused = self.fused_fma
             try:
                 return ttnn.to_memory_config(self._router_lanes(x_heads, ttnn.L1_MEMORY_CONFIG),
                                              ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
-            except Exception as e:  # noqa: BLE001 - e.g. out of L1: DRAM from then on
-                self.router_l1 = False
-                logger.warning(f"router accumulators in L1 failed, using DRAM: {e}")
+            except Exception as e:  # noqa: BLE001 - e.g. out of L1: DRAM for this row count from then on
+                self.fused_fma = fused  # (an L1 allocation failure is not addcmul's fault)
+                self.ROUTER_L1_MAX_BYTES[s] = 0
+                logger.warning(f"router accumulators in L1 failed for {s} rows, using DRAM: {e}")
         return self._router_lanes(x_heads, None)
 
     @staticmethod
