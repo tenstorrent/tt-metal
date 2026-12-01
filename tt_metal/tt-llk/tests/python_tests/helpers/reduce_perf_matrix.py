@@ -8,7 +8,7 @@ compare_test_and_perf.py --cross-arch lines the reports up axis by axis. Rows pa
 where both architectures accept the config; the rest stay one-sided:
 
 - Blackhole only: the Bfp8_b formats.
-- Quasar only: the 1x32 and 16x16 tiles, and MxFp4.
+- Quasar only: MxFp4.
 """
 
 from .format_config import DataFormat, InputOutputFormat
@@ -33,9 +33,8 @@ WHBH_EXTENSION_FORMATS = SHARED_EXTENSION_FORMATS + [
     InputOutputFormat(DataFormat.Bfp8_b, DataFormat.Bfp8_b),
     InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp8_b),
 ]
-# Quasar picks its tile shapes per format in reduce_tile_dimensions (32x16, 16x16 and
-# 1x32 included). The WH/BH functional test already runs all three on this kernel, so
-# the perf sweep carries them too and those rows pair with Quasar.
+# The WH/BH functional test already runs these tiles, and Quasar sweeps them too, so
+# the perf rows pair.
 WHBH_EXTENSION_TILE_DIMENSIONS = [(32, 16), (16, 16), (1, 32)]
 EXTENSION_POOL_TYPES = [ReducePool.Average]
 
