@@ -161,9 +161,8 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreShardedProgramFactory::c
                  .accessor_name = "out",
                  .endpoint_type = DFBEndpointType::PRODUCER,
              }},
-        .compile_time_args =
-            {{"per_core_block_cnt", num_tiles_per_shard / num_tiles_per_row},
-             {"per_core_block_tile_cnt", num_tiles_per_row}},
+        .compile_time_args = {{"per_core_block_tile_cnt", num_tiles_per_row}},
+        .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
         .hw_config = std::move(compute_hw),
     };
 
@@ -201,8 +200,13 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreShardedProgramFactory::c
             AddRuntimeArgsForNode(writer_ra.runtime_arg_values, core, {{"num_units", num_tiles_per_shard}});
         }
     }
+    KernelRunArgs compute_ra{.kernel = COMPUTE};
+    for (const auto& core : corerange_to_cores(all_cores)) {
+        AddRuntimeArgsForNode(
+            compute_ra.runtime_arg_values, core, {{"per_core_block_cnt", num_tiles_per_shard / num_tiles_per_row}});
+    }
 
-    run_args.kernel_run_args = {std::move(reader_ra), std::move(writer_ra)};
+    run_args.kernel_run_args = {std::move(reader_ra), std::move(writer_ra), std::move(compute_ra)};
     run_args.tensor_args = {{INPUT, input.mesh_tensor()}, {OUTPUT, output.mesh_tensor()}};
 
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
