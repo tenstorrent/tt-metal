@@ -35,6 +35,31 @@ def test_transpose_rejects_non_default_tile(device, dims, tile, expect_error):
 
 
 @pytest.mark.parametrize("tile", TILES, ids=lambda t: f"{t[0]}x{t[1]}")
+@pytest.mark.parametrize("shape, dims", [((64, 128, 64), (0, 1)), ((2, 2, 2, 64, 128), (1, 4))], ids=["rank3", "rank5"])
+def test_transpose_other_ranks_reject_non_default_tile(device, shape, dims, tile, expect_error):
+    # Rank 3 is unsqueezed to 4-D and rank 5 goes through permute; both report ttnn.transpose.
+    x = ttnn.from_torch(
+        torch.zeros(shape, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, tile=ttnn.Tile(tile), device=device
+    )
+    with expect_error(
+        RuntimeError, f"ttnn.transpose supports only 32x32 tiles, but the input has a {tile[0]}x{tile[1]}"
+    ):
+        ttnn.transpose(x, *dims)
+
+
+@pytest.mark.parametrize("tile", TILES, ids=lambda t: f"{t[0]}x{t[1]}")
+def test_transpose_block_float_rejects_before_typecast(device, tile, expect_error):
+    # An HC transpose casts bfloat8_b to bfloat16 first; the tile is rejected before that cast runs.
+    x = ttnn.from_torch(
+        torch.zeros((2, 2, 64, 128)), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, tile=ttnn.Tile(tile), device=device
+    )
+    with expect_error(
+        RuntimeError, f"ttnn.transpose supports only 32x32 tiles, but the input has a {tile[0]}x{tile[1]}"
+    ):
+        ttnn.transpose(x, 1, 2)
+
+
+@pytest.mark.parametrize("tile", TILES, ids=lambda t: f"{t[0]}x{t[1]}")
 def test_permute_and_transpose_nop_keep_non_default_tile(device, tile):
     x_host, x = _input(device, tile)
     assert torch.equal(ttnn.to_torch(ttnn.permute(x, (0, 1, 2, 3))), x_host)
