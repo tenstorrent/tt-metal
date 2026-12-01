@@ -85,19 +85,6 @@ void kernel_main() {
     const uint32_t cs_addr = get_arg_val<uint32_t>(3);
 
     hy4l::stamp(0);
-#ifdef HY4A_APPEND_NOP
-    // HY4A_APPEND_NOP (program.py HY4_ATTN_APPEND_NOP=1, A MEASUREMENT ONLY: the pass's rows are NOT written): the
-    // append's three kernels do nothing but take the pool tiles' count, so that P1 ends with its sender on every
-    // chip: what a layer would gain at most if the append ran in P2.
-    (void)weight_addr;
-    (void)cs_addr;
-    (void)landing;
-    if (hy4a::wait_word(hy4a::A_POOL, n_pool, hy4a::ST_POOL)) {
-        hy4a::take_word(hy4a::A_POOL, n_pool);
-    }
-    hy4l::stamp(2);
-    return;
-#endif
     // the scalers: the value in row 0 of each of the 4 faces, zero elsewhere
     cb_reserve_back(cb_mean, 1);
     zero(cb_mean, 1, TILE16);

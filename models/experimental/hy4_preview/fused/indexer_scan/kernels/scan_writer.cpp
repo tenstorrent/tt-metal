@@ -18,14 +18,6 @@
 #include "api/dataflow/dataflow_api.h"
 #include "scan_common.hpp"
 
-#ifdef HY4_SCAN_PAD
-// indexer_scan.py (the environment's HY4_SCAN_PAD, bytes, a multiple of 16; unset: no pad): text that does nothing: the
-// size of the scan cores' kernel group, i.e. of the scan's (or, with HY4_SEL_ONE=1, the one selection program's) entry
-// in the kernel-config ring (fused/model/tests/test_launch_ring.py: with every entry of a pass the same size no launch
-// is held back until the program before has ended).
-__attribute__((used, section(".text"))) const uint8_t hy4_scan_pad[HY4_SCAN_PAD] = {1};
-#endif
-
 namespace {
 
 using namespace hy4_scan;

@@ -63,9 +63,6 @@ constexpr uint32_t KEEP_TILES = PASS, SCALE_TILES = BLOCKS, CAST_PAGES = BLOCKS 
 }  // namespace
 
 void kernel_main() {
-#ifdef HY4A_APPEND_NOP
-    return;  // (attn_append_dm.cpp HY4A_APPEND_NOP: a measurement only)
-#endif
     const uint32_t chip = get_arg_val<uint32_t>(0);
     const uint32_t pos_addr = get_arg_val<uint32_t>(1);
     const uint32_t kv_addr = get_arg_val<uint32_t>(2);

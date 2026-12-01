@@ -2017,13 +2017,6 @@ class AttnLayer:
         rows_def = [] if self.rows == L.ROWS else [("HY4A_APPEND_ROWS", str(self.rows))]
         stack_def = [("HY4A_APPEND_STACK", "1")] if self.append_stack else []
         stack_ct = [AP_STK, AP_WSTK] if self.append_stack else []
-        # HY4_ATTN_APPEND_NOP=1: A MEASUREMENT ONLY (the pass's latent rows are NOT written: wrong tokens from the
-        # next step on): the append's kernels only take the pool tiles' count, P1 ends with its sender on every chip
-        # (what a layer would gain at most with the append as a resident of P2).
-        import os as _os
-
-        if _os.environ.get("HY4_ATTN_APPEND_NOP") == "1":
-            stack_def = stack_def + [("HY4A_APPEND_NOP", "1")]
         kernels = [
             self._dm(
                 "attn_append_dm.cpp",

@@ -127,9 +127,6 @@ inline void e4m3_half_step_tile(uint32_t idst) {
 #endif
 
 void kernel_main() {
-#ifdef HY4A_APPEND_NOP
-    return;  // (attn_append_dm.cpp HY4A_APPEND_NOP: a measurement only)
-#endif
     constexpr uint32_t cb_raw = get_compile_time_arg_val(0);
     constexpr uint32_t cb_w = get_compile_time_arg_val(1);
     constexpr uint32_t cb_cs = get_compile_time_arg_val(2);

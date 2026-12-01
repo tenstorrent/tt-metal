@@ -605,9 +605,7 @@ class Scan:
                 compile_time_args=[scores_only, cfg.score_tiles, semaphore_base, cfg.ablate],
                 runtime_args=writer_rt,
                 defines=([("HY4_SEL_STAMPS", f"{int(self.stamps)}u")] if self.stamps is not None else [])
-                + ([("HY4_SEL_ONE", "1")] if handover is not None else [])
-                # (HY4_SCAN_PAD=<bytes>: kernels/scan_writer.cpp: the scan group's size in the kernel-config ring)
-                + ([("HY4_SCAN_PAD", str(int(os.environ["HY4_SCAN_PAD"])))] if os.environ.get("HY4_SCAN_PAD") else []),
+                + ([("HY4_SEL_ONE", "1")] if handover is not None else []),
                 config=ttnn.WriterConfigDescriptor(),
                 compiler_include_paths=[str(KERNEL_DIR)],
             ),
