@@ -1,4 +1,4 @@
-CHILI.txt. Task 1064: what Chili runs between prompt and file, beside ours. Written 2026-11-30, 18:15 PST.
+CHILI.txt. Task 1064: what Chili runs between prompt and file, beside ours. Written 2026-11-30, 18:10 PST.
 CPU only: 0 device jobs, nothing rendered, nothing lands, no served default changed.
 Case: the hedgehog slow-camera prompt, seeds 42 and 43, 10 s, 243 frames at 24 a second, 1344x768.
 Ours: 10Eros-Max v1.0 Turbo, 8 model calls, all 8 dense, exact math, Euler (the control frames of task 1062).
@@ -6,7 +6,8 @@ Chili's: its own files of the same prompt and seeds (/home/smarton/chat-run/ref/
 export: every row of ours is x264 qp 0 (lossless), no sharpen; Chili's rows are Chili's own files (x264 crf 17).
         Each table says its export; the spread table of step 1 is not one export and says so.
 F / A: frame-to-frame flicker and amount of the 1-3 px detail band (the chat agent's bandnoise.py). fur: a 128x128
-window on the fur. Rule written before any measure: RULE.txt. Page with every clip playing on its own: index.html.
+window on the fur. Rule written before any measure: RULE.txt. Page with every clip playing on its own: index.html
+(its clips of ours are playable copies at the /v1 export, x264 ultrafast crf 20, no sharpen; no number is from them).
 Every look at a picture here is an AI look on stills. Nobody has watched the clips play.
 
 THE ANSWER
@@ -28,9 +29,10 @@ THE ANSWER
      would not pick prompts.
    - Chili's fur holds less fine detail, not steadier detail. Fur F / A: Chili 2.13 / 3.27 and 2.00 / 3.03, ours
      3.29 / 5.82 and 2.99 / 5.25. Flicker per unit of detail (F/A) is higher in Chili's fur: 0.65 and 0.66 against
-     0.57 and 0.57. Above 0.3 cycles per pixel Chili's fur has 0.20-0.27 of our power, and of that power the share
-     that changes inside 3 frames is 0.57 and 0.52 in Chili's fur, 0.48 and 0.42 in ours.
-   - On the whole frame the 1-3 px flicker is already equal: F 1.90 and 2.04 (Chili) against 2.05 and 2.06 (ours).
+     0.57 and 0.57 (its picture also moves about twice as fast, which raises F). Above 0.3 cycles per pixel
+     Chili's fur has 0.20-0.27 of our power, and of that power the share that changes inside 3 frames is 0.57 and
+     0.52 in Chili's fur, 0.48 and 0.42 in ours.
+   - On the whole frame the 1-3 px flicker is already nearly equal: F 1.90 and 2.04 (Chili), 2.05 and 2.06 (ours).
      The shimmer measure's worst tenth is higher in ours: 0.047 and 0.045 against 0.032 and 0.028. The shelf edge
      was not measured on its own in this task.
    - Chili does not soften by a fixed amount: on the owl prompt its clips hold more fine detail and more flicker
