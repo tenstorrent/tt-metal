@@ -1,0 +1,7 @@
+ID=t1071-after
+TASK=t1071
+CONFIG=t1071-after
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1071
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1071/run1071.sh a851b7656b8b after
