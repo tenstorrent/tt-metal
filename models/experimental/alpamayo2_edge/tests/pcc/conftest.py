@@ -54,7 +54,7 @@ def expert_weights(model_dir):
 
 
 @pytest.fixture
-def expert_setup(mesh_device, cfg, sample_inputs, official) -> tuple[AlpamayoCache, ExpertFrame, int]:
+def expert_setup(device, cfg, sample_inputs, official) -> tuple[AlpamayoCache, ExpertFrame, int]:
     """The official prefix of sample 0 in a TT cache with rows [prefix_len, p_pad) poisoned, the frame built over it,
     and prefix_len."""
     inputs = sample_inputs
@@ -69,10 +69,10 @@ def expert_setup(mesh_device, cfg, sample_inputs, official) -> tuple[AlpamayoCac
     pad = (0, 0, 0, p_pad - prefix_len)
     k = [torch.nn.functional.pad(k.float(), pad, value=POISON) for k in official["k"]]
     v = [torch.nn.functional.pad(v.float(), pad, value=POISON) for v in official["v"]]
-    cache = AlpamayoCache.from_kv(k, v, size=size, mesh_device=mesh_device)
+    cache = AlpamayoCache.from_kv(k, v, size=size, device=device)
     tokens = official["tokens"][:1]
     cot = CotResult(tokens=tokens, offsets=offsets, prefix_length=prefix_len, logits=None, cache=cache)
-    frame = make_expert_frame(cot, inputs, ecfg=cfg.expert, n_waypoints=n, mesh_device=mesh_device)
+    frame = make_expert_frame(cot, inputs, ecfg=cfg.expert, n_waypoints=n, device=device)
 
     assert frame.p_pad == p_pad
     mask = tensor.to_torch(frame.mask).bfloat16()

@@ -19,7 +19,6 @@ import ttnn
 from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS, TEMPERATURE
 from models.experimental.alpamayo2_edge.tests._util import PCC, full_depth_only, pcc
 from models.experimental.alpamayo2_edge.tests.capture import load
-from models.experimental.alpamayo2_edge.tests.conftest import P100_MESH
 from models.experimental.alpamayo2_edge.tests.forced_cot import driving_text_cot
 from models.experimental.alpamayo2_edge.tt.model import Alpamayo2EdgeTT
 from models.experimental.alpamayo2_edge.validation import cases
@@ -96,15 +95,14 @@ def _log_decode_quality(label: str, quality: dict) -> None:
         )
 
 
-@P100_MESH
 @pytest.mark.timeout(1500)
-def test_e2e_teacher_forced(mesh_device, cfg, sample_inputs, golden):
+def test_e2e_teacher_forced(device, cfg, sample_inputs, golden):
     inputs = sample_inputs
     forced = driving_text_cot(cfg)
     noise = golden["noise"][:1]
     seq, steps, n = inputs.input_ids.shape[1], forced.shape[0], cfg.action.n_waypoints
 
-    model = Alpamayo2EdgeTT.from_pretrained(mesh_device, cfg)
+    model = Alpamayo2EdgeTT.from_pretrained(device, cfg)
     run = model.run(inputs, forced_cot=forced, noise=noise, keep_intermediates=True)
     pred = run.prediction
 
@@ -145,11 +143,10 @@ def test_e2e_teacher_forced(mesh_device, cfg, sample_inputs, golden):
     assert error.max() < POSITION_BOUND_M, f"max position error {error.max():.4f} m >= {POSITION_BOUND_M} m"
 
 
-@P100_MESH
 @pytest.mark.timeout(1500)
 @pytest.mark.skipif(os.environ.get("ALPAMAYO_MEASURE") != "1", reason="a measurement; set ALPAMAYO_MEASURE=1 to run")
 @pytest.mark.parametrize("lm_head", list(LM_HEAD_DTYPES))
-def test_e2e_lm_head_decode_quality(mesh_device, cfg, sample_inputs, golden, lm_head):
+def test_e2e_lm_head_decode_quality(device, cfg, sample_inputs, golden, lm_head):
     """A measurement, not a gate: teacher-forced decode agreement and CoT time with the lm_head in bf8 or bf16.
 
     The second run is timed, so the kernels are compiled and cached.
@@ -158,7 +155,7 @@ def test_e2e_lm_head_decode_quality(mesh_device, cfg, sample_inputs, golden, lm_
     forced = driving_text_cot(cfg)
     noise = golden["noise"][:1]
 
-    model = Alpamayo2EdgeTT.from_pretrained(mesh_device, cfg, lm_head_dtype=LM_HEAD_DTYPES[lm_head])
+    model = Alpamayo2EdgeTT.from_pretrained(device, cfg, lm_head_dtype=LM_HEAD_DTYPES[lm_head])
     model.run(inputs, forced_cot=forced, noise=noise, keep_intermediates=True)
     run = model.run(inputs, forced_cot=forced, noise=noise, keep_intermediates=True)
 
@@ -173,10 +170,9 @@ def test_e2e_lm_head_decode_quality(mesh_device, cfg, sample_inputs, golden, lm_
     _log_decode_quality(f"{lm_head} lm_head", _decode_quality(golden["cot_logits"], run.cot.logits))
 
 
-@P100_MESH
 @pytest.mark.timeout(1500)
 @full_depth_only
-def test_e2e_free_running_smoke(mesh_device, cfg, sample_inputs):
+def test_e2e_free_running_smoke(device, cfg, sample_inputs):
     """Seeded sampling to the anchor gives a trajectory and the CoT the official model samples with the same seed.
 
     Running out of tokens without an anchor is the other possible outcome of `infer`; it fails this test.
@@ -184,7 +180,7 @@ def test_e2e_free_running_smoke(mesh_device, cfg, sample_inputs):
     inputs = sample_inputs
     anchor = cfg.tokens.future_start
     official_cot = load(cases.SAMPLED, "checkpoint")["tokens"][0].tolist()
-    model = Alpamayo2EdgeTT.from_pretrained(mesh_device, cfg)
+    model = Alpamayo2EdgeTT.from_pretrained(device, cfg)
 
     try:
         pred = model.infer(inputs, seed=SEED)
@@ -203,16 +199,15 @@ def test_e2e_free_running_smoke(mesh_device, cfg, sample_inputs):
     _assert_finite(actions=pred.actions, xyz=pred.xyz, rot=pred.rot)
 
 
-@P100_MESH
 @pytest.mark.timeout(1500)
-def test_e2e_two_samples_smoke(mesh_device, cfg, sample_inputs, golden):
+def test_e2e_two_samples_smoke(device, cfg, sample_inputs, golden):
     """Two samples of one prompt: the repeated cache, two-row decode and two-row expert, one noise row each."""
     inputs = sample_inputs
     forced = driving_text_cot(cfg)
     noise = golden["noise"]
     n = cfg.action.n_waypoints
 
-    model = Alpamayo2EdgeTT.from_pretrained(mesh_device, cfg)
+    model = Alpamayo2EdgeTT.from_pretrained(device, cfg)
     pred = model.infer(inputs, num_samples=2, forced_cot=forced, noise=noise)
 
     assert pred.xyz.shape == (2, n, 3)

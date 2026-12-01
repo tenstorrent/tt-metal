@@ -56,7 +56,7 @@ class ExpertFrame:
 
 
 def make_expert_frame(
-    cot: CotResult, inp: ModelInputs, *, ecfg: TextConfig, n_waypoints: int, mesh_device: ttnn.MeshDevice
+    cot: CotResult, inp: ModelInputs, *, ecfg: TextConfig, n_waypoints: int, device: ttnn.Device
 ) -> ExpertFrame:
     """Mask and rotary tables of the `n_waypoints` action tokens for the B samples of `cot`.
 
@@ -83,16 +83,16 @@ def make_expert_frame(
     positions = expert_position_ids(cot.offsets, rope_deltas, n_waypoints)[0]
     rope = RotaryEmbedding(head_size=ecfg.head_dim, config=RopeConfig(theta=ecfg.rope_theta))
     cos, sin = rope.forward(
-        tensor.from_torch(positions.float(), device=mesh_device, dtype=ttnn.float32), dtype=EXPERT_ROPE_DTYPE
+        tensor.from_torch(positions.float(), device=device, dtype=ttnn.float32), dtype=EXPERT_ROPE_DTYPE
     )
 
     # Columns from a sample's offset to p_pad are text after its anchor, or rows no sample wrote: both masked.
     prompt_mask = inp.attention_mask.repeat_interleave(batch, dim=0)
     mask = expert_mask(cot.offsets, prompt_mask, p_pad, n_waypoints).clamp(min=MASKED)
-    return ExpertFrame(p_pad=p_pad, mask=tensor.from_torch(mask, device=mesh_device), cos=cos, sin=sin)
+    return ExpertFrame(p_pad=p_pad, mask=tensor.from_torch(mask, device=device), cos=cos, sin=sin)
 
 
-def _sdpa_program_config(device: ttnn.MeshDevice, q_len: int, kv_len: int) -> ttnn.SDPAProgramConfig:
+def _sdpa_program_config(device: ttnn.Device, q_len: int, kv_len: int) -> ttnn.SDPAProgramConfig:
     k_chunk = next(c for c in (MAX_CHUNK_SIZE, 64, ttnn.TILE_SIZE) if kv_len % c == 0)
     return ttnn.SDPAProgramConfig(
         compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
@@ -105,7 +105,7 @@ def _sdpa_program_config(device: ttnn.MeshDevice, q_len: int, kv_len: int) -> tt
 class TtExpertAttention(Module):
     """GQA attention of the action tokens over the LM prefix cache and themselves, non-causal."""
 
-    def __init__(self, ecfg: TextConfig, *, mesh_device: ttnn.MeshDevice) -> None:
+    def __init__(self, ecfg: TextConfig, *, device: ttnn.Device) -> None:
         super().__init__()
         self.num_heads = ecfg.heads
         self.num_kv_heads = ecfg.kv_heads
@@ -115,13 +115,13 @@ class TtExpertAttention(Module):
             (ecfg.heads + 2 * ecfg.kv_heads) * ecfg.head_dim,
             bias=False,
             dtype=EXPERT_WEIGHT_DTYPE,
-            mesh_device=mesh_device,
+            mesh_device=device,
         )
         self.o_proj = Linear(
-            ecfg.heads * ecfg.head_dim, ecfg.hidden, bias=False, dtype=EXPERT_WEIGHT_DTYPE, mesh_device=mesh_device
+            ecfg.heads * ecfg.head_dim, ecfg.hidden, bias=False, dtype=EXPERT_WEIGHT_DTYPE, mesh_device=device
         )
-        self._device = mesh_device
-        self._compute_kernel_config = accurate_compute_config(mesh_device)
+        self._device = device
+        self._compute_kernel_config = accurate_compute_config(device)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         super()._prepare_torch_state(state)
@@ -182,13 +182,13 @@ class TtExpertAttention(Module):
 
 
 class TtExpertLayer(Module):
-    def __init__(self, ecfg: TextConfig, *, mesh_device: ttnn.MeshDevice) -> None:
+    def __init__(self, ecfg: TextConfig, *, device: ttnn.Device) -> None:
         super().__init__()
-        ctx = single_device_ctx(mesh_device)
+        ctx = single_device_ctx(device)
         self.attn_norm = TransformerRmsNorm(ecfg.hidden, eps=ecfg.eps, ctx=ctx)
-        self.attn = TtExpertAttention(ecfg, mesh_device=mesh_device)
+        self.attn = TtExpertAttention(ecfg, device=device)
         self.ff_norm = TransformerRmsNorm(ecfg.hidden, eps=ecfg.eps, ctx=ctx)
-        self.ff = ReluSquaredFeedForward(ecfg.hidden, ecfg.mlp, mesh_device=mesh_device, dtype=EXPERT_WEIGHT_DTYPE)
+        self.ff = ReluSquaredFeedForward(ecfg.hidden, ecfg.mlp, device=device, dtype=EXPERT_WEIGHT_DTYPE)
 
     def forward(self, x: ttnn.Tensor, *, layer_kv: tuple[ttnn.Tensor, ttnn.Tensor], frame: ExpertFrame) -> ttnn.Tensor:
         x = x + self.attn.forward(self.attn_norm.forward(x), layer_kv=layer_kv, frame=frame)
@@ -196,7 +196,7 @@ class TtExpertLayer(Module):
 
 
 class TtExpert(Module):
-    def __init__(self, ecfg: TextConfig, *, mesh_device: ttnn.MeshDevice, lm_num_layers: int) -> None:
+    def __init__(self, ecfg: TextConfig, *, device: ttnn.Device, lm_num_layers: int) -> None:
         super().__init__()
         # Expert layer i attends over LM layer i's cache, so the depths must agree.
         if ecfg.layers != lm_num_layers:
@@ -204,8 +204,8 @@ class TtExpert(Module):
                 f"expert has {ecfg.layers} layers but the LM has {lm_num_layers}; each expert layer needs its LM cache"
             )
             raise ValueError(msg)
-        ctx = single_device_ctx(mesh_device)
-        self.layers = ModuleList(TtExpertLayer(ecfg, mesh_device=mesh_device) for _ in range(ecfg.layers))
+        ctx = single_device_ctx(device)
+        self.layers = ModuleList(TtExpertLayer(ecfg, device=device) for _ in range(ecfg.layers))
         self.final_norm = TransformerRmsNorm(ecfg.hidden, eps=ecfg.eps, ctx=ctx)
 
     @staticmethod

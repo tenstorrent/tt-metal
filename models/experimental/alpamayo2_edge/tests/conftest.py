@@ -9,8 +9,6 @@ from models.experimental.alpamayo2_edge.common.inputs import inputs_from
 from models.experimental.alpamayo2_edge.tests.capture import load
 from models.experimental.alpamayo2_edge.validation import cases
 
-P100_MESH = pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
-
 
 @pytest.fixture(scope="session")
 def weights() -> str:

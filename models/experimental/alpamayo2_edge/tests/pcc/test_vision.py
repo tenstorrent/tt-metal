@@ -13,7 +13,6 @@ from models.experimental.alpamayo2_edge.common.inputs import inputs_from
 from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tests._util import PCC, pcc
 from models.experimental.alpamayo2_edge.tests.capture import load
-from models.experimental.alpamayo2_edge.tests.conftest import P100_MESH
 from models.experimental.alpamayo2_edge.tt.vision import (
     POS_EMBED_KEY,
     PosEmbedCache,
@@ -42,40 +41,37 @@ def blocks(weights) -> dict:
     return load(cases.BLOCKS, weights)
 
 
-def _tt_tower(vcfg, pcfg, visual_weights, projector_weights, mesh_device) -> TtVisionTower:
-    tower = TtVisionTower(vcfg, pcfg, mesh_device=mesh_device)
+def _tt_tower(vcfg, pcfg, visual_weights, projector_weights, device) -> TtVisionTower:
+    tower = TtVisionTower(vcfg, pcfg, device=device)
     tower.load_torch_state_dict(TtVisionTower.convert_state(visual_weights, projector_weights))
     return tower
 
 
-@P100_MESH
-def test_vision_block(mesh_device, cfg, visual_weights, projector_weights, blocks):
+def test_vision_block(device, cfg, visual_weights, projector_weights, blocks):
     """Block 0 over two images whose windows are not tile-aligned: a 20x36 grid and a 14x26 grid."""
     golden = blocks["vision_block"]
     rows = cases.BLOCK_CU_SEQLENS[-1]
-    tower = _tt_tower(replace(cfg.vision, layers=1), cfg.projector, visual_weights, projector_weights, mesh_device)
+    tower = _tt_tower(replace(cfg.vision, layers=1), cfg.projector, visual_weights, projector_weights, device)
     out = tower.blocks[0].forward(
-        tensor.bf16_tensor(golden["x"], device=mesh_device),
-        pos_embeds=identity_rope(rows, mesh_device=mesh_device),
+        tensor.bf16_tensor(golden["x"], device=device),
+        pos_embeds=identity_rope(rows, device=device),
         cu_seqlens=list(cases.BLOCK_CU_SEQLENS),
     )
     assert_quality(golden["out"], tensor.to_torch(out), pcc=PCC)
 
 
-@P100_MESH
-def test_projector(mesh_device, cfg, projector_weights, blocks):
+def test_projector(device, cfg, projector_weights, blocks):
     golden = blocks["projector"]
-    projector = TtProjector(cfg.vision, cfg.projector, mesh_device=mesh_device)
+    projector = TtProjector(cfg.vision, cfg.projector, device=device)
     projector.load_torch_state_dict(projector_weights)
-    out = tensor.to_torch(projector.forward(tensor.bf16_tensor(golden["x"], device=mesh_device)))
+    out = tensor.to_torch(projector.forward(tensor.bf16_tensor(golden["x"], device=device)))
     assert out.shape == (cases.BLOCK_CU_SEQLENS[-1] // cfg.vision.merge**2, cfg.projector.out)
     assert_quality(golden["out"], out, pcc=PCC)
 
 
-@P100_MESH
 @pytest.mark.timeout(1500)
 @pytest.mark.parametrize("aspect", list(cases.ASPECTS))
-def test_vision_tower(mesh_device, cfg, weights, visual_weights, projector_weights, aspect):
+def test_vision_tower(device, cfg, weights, visual_weights, projector_weights, aspect):
     inputs = inputs_from(load(cases.INPUTS)[aspect])
     patches, grid = inputs.patches, inputs.image_grid_thw
     golden = load(cases.VISION, weights)[aspect]
@@ -86,9 +82,9 @@ def test_vision_tower(mesh_device, cfg, weights, visual_weights, projector_weigh
         f"{len(cu_seqlens) - 1} images"
     )
 
-    tower = _tt_tower(cfg.vision, cfg.projector, visual_weights, projector_weights, mesh_device)
-    pos_cache = PosEmbedCache(visual_weights[POS_EMBED_KEY], merge=cfg.vision.merge, mesh_device=mesh_device)
-    tt_patches = tensor.bf16_tensor(patches, device=mesh_device)
+    tower = _tt_tower(cfg.vision, cfg.projector, visual_weights, projector_weights, device)
+    pos_cache = PosEmbedCache(visual_weights[POS_EMBED_KEY], merge=cfg.vision.merge, device=device)
+    tt_patches = tensor.bf16_tensor(patches, device=device)
     tt_pos = pos_cache.get(grid)
     assert pos_cache.get(grid) is tt_pos, "position embeddings must be uploaded once per grid"
 

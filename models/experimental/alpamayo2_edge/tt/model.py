@@ -54,8 +54,8 @@ class TtRun:
 class Alpamayo2EdgeTT:
     """The Alpamayo 2 Edge driving model on one device.
 
-    Build it with `from_pretrained(mesh_device)` and call `infer` on prepared inputs (`common/inputs.py` `load_inputs`) once per frame. Every
-    call allocates its KV cache and frees it before returning.
+    Build it with `from_pretrained(device)` and call `infer` once per frame on prepared inputs (`common/inputs.py`
+    `load_inputs`). Every call allocates its KV cache and frees it before returning.
     """
 
     def __init__(
@@ -71,7 +71,7 @@ class Alpamayo2EdgeTT:
     ) -> None:
         validate_supported(cfg)
         self.cfg = cfg
-        self.mesh_device = lm.device
+        self.device = lm.device
         self.vision = vision
         self.pos_embeds = pos_embeds
         self.lm = lm
@@ -82,7 +82,7 @@ class Alpamayo2EdgeTT:
     @classmethod
     def from_pretrained(
         cls,
-        mesh_device: ttnn.MeshDevice,
+        device: ttnn.Device,
         cfg: Alpamayo2EdgeConfig | None = None,
         *,
         lm_head_dtype: ttnn.DataType = LM_HEAD_DTYPE,
@@ -98,23 +98,23 @@ class Alpamayo2EdgeTT:
         md = cfg.model_dir
 
         visual = load_weights(md, "vlm.model.visual.")
-        vision = TtVisionTower(cfg.vision, cfg.projector, mesh_device=mesh_device)
+        vision = TtVisionTower(cfg.vision, cfg.projector, device=device)
         vision.load_torch_state_dict(TtVisionTower.convert_state(visual, load_weights(md, "vlm.model.projector.")))
-        pos_embeds = PosEmbedCache(visual[POS_EMBED_KEY], merge=cfg.vision.merge, mesh_device=mesh_device)
+        pos_embeds = PosEmbedCache(visual[POS_EMBED_KEY], merge=cfg.vision.merge, device=device)
         del visual
 
-        lm = TtLanguageModel(TtLanguageModel.config_from(cfg.text), device=mesh_device, lm_head_dtype=lm_head_dtype)
+        lm = TtLanguageModel(TtLanguageModel.config_from(cfg.text), device=device, lm_head_dtype=lm_head_dtype)
         lm.load_torch_state_dict(
             TtLanguageModel.convert_state(
                 load_weights(md, "vlm.model.language_model."), load_weights(md, "vlm.lm_head.")
             )
         )
 
-        expert = TtExpert(cfg.expert, mesh_device=mesh_device, lm_num_layers=cfg.text.layers)
+        expert = TtExpert(cfg.expert, device=device, lm_num_layers=cfg.text.layers)
         expert.load_torch_state_dict(TtExpert.convert_state(load_weights(md, "expert.expert.")))
-        in_proj = TtActionInProj(cfg.action, cfg.expert.hidden, mesh_device=mesh_device)
+        in_proj = TtActionInProj(cfg.action, cfg.expert.hidden, device=device)
         in_proj.load_torch_state_dict(load_weights(md, "expert.action_in_proj."))
-        out_proj = TtActionOutProj(cfg.expert.hidden, cfg.action.action_dim, mesh_device=mesh_device)
+        out_proj = TtActionOutProj(cfg.expert.hidden, cfg.action.action_dim, device=device)
         out_proj.load_torch_state_dict(load_weights(md, "expert.action_out_proj."))
 
         return cls(
@@ -129,7 +129,7 @@ class Alpamayo2EdgeTT:
 
     def encode_images(self, inp: ModelInputs) -> ttnn.Tensor:
         """`[V, hidden]` device embeddings of the prompt's image tokens, in prompt order."""
-        patches = tensor.bf16_tensor(inp.patches, device=self.mesh_device)
+        patches = tensor.bf16_tensor(inp.patches, device=self.device)
         return self.vision.forward(
             patches, self.pos_embeds.get(inp.image_grid_thw), vision_cu_seqlens(inp.image_grid_thw)
         )
@@ -169,7 +169,7 @@ class Alpamayo2EdgeTT:
         start = time.perf_counter()
         vision_embeds = self.encode_images(inp)
         kept_vision = tensor.to_torch(vision_embeds) if keep_intermediates else None
-        ttnn.synchronize_device(self.mesh_device)
+        ttnn.synchronize_device(self.device)
         timings["vision"] = time.perf_counter() - start
 
         mark = time.perf_counter()
@@ -181,7 +181,7 @@ class Alpamayo2EdgeTT:
             inp,
             vision_embeds,
             tokens=self.cfg.tokens,
-            cache=AlpamayoCache(device=self.mesh_device, size=size, batch_size=1),
+            cache=AlpamayoCache(device=self.device, size=size, batch_size=1),
             num_samples=num_samples,
             forced=forced_cot,
             seed=seed,
@@ -191,9 +191,7 @@ class Alpamayo2EdgeTT:
         timings["cot"] = time.perf_counter() - mark
 
         mark = time.perf_counter()
-        frame = make_expert_frame(
-            cot, inp, ecfg=self.cfg.expert, n_waypoints=acfg.n_waypoints, mesh_device=self.mesh_device
-        )
+        frame = make_expert_frame(cot, inp, ecfg=self.cfg.expert, n_waypoints=acfg.n_waypoints, device=self.device)
         actions = sample_actions_tt(
             self.expert,
             self.action_in_proj,

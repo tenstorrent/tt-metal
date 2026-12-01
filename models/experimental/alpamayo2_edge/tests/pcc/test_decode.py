@@ -11,16 +11,14 @@ from loguru import logger
 from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS
 from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tests._util import PCC, pcc
-from models.experimental.alpamayo2_edge.tests.conftest import P100_MESH
 from models.experimental.alpamayo2_edge.tests.forced_cot import driving_text_cot
 from models.experimental.alpamayo2_edge.tt.generate import generate_cot
 from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache, TtLanguageModel
 from models.tt_dit.utils import tensor
 
 
-@P100_MESH
 @pytest.mark.timeout(1500)
-def test_decode_teacher_forced(mesh_device, cfg, sample_inputs, official):
+def test_decode_teacher_forced(device, cfg, sample_inputs, official):
     inputs = sample_inputs
     forced = driving_text_cot(cfg)[None]
     golden = {
@@ -34,19 +32,19 @@ def test_decode_teacher_forced(mesh_device, cfg, sample_inputs, official):
     assert torch.equal(golden["tokens"], forced)
     logger.info(f"S={seq}, {steps} forced CoT tokens, {cfg.text.layers} layers")
 
-    model = TtLanguageModel(TtLanguageModel.config_from(cfg.text), device=mesh_device)
+    model = TtLanguageModel(TtLanguageModel.config_from(cfg.text), device=device)
     model.load_torch_state_dict(
         TtLanguageModel.convert_state(
             load_weights(cfg.model_dir, "vlm.model.language_model."), load_weights(cfg.model_dir, "vlm.lm_head.")
         )
     )
     size = AlpamayoCache.size_for(seq, max_new_tokens=MAX_NEW_TOKENS, action_rows=cfg.action.n_waypoints)
-    cache = AlpamayoCache(device=mesh_device, size=size, batch_size=1)
+    cache = AlpamayoCache(device=device, size=size, batch_size=1)
 
     cot = generate_cot(
         model,
         inputs,
-        tensor.from_torch(golden["vision"], device=mesh_device),
+        tensor.from_torch(golden["vision"], device=device),
         tokens=cfg.tokens,
         cache=cache,
         forced=forced,

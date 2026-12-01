@@ -16,9 +16,9 @@ def round_up(x: int, multiple: int) -> int:
     return -(-x // multiple) * multiple
 
 
-def single_device_ctx(mesh_device: ttnn.MeshDevice) -> TransformerContext:
+def single_device_ctx(device: ttnn.Device) -> TransformerContext:
     """A tt_dit transformer context with no tensor, sequence or FSDP parallelism."""
-    return TransformerContext(device=mesh_device, tp_axis=None, ccl_manager=None, sp_axis=None, fsdp_axis=None)
+    return TransformerContext(device=device, tp_axis=None, ccl_manager=None, sp_axis=None, fsdp_axis=None)
 
 
 def drop_unbuilt_layers(state: dict[str, torch.Tensor], prefix: str, built: int) -> None:
