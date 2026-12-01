@@ -261,23 +261,12 @@ def _get_valid_formats(dest_acc):
         if formats.output_format != DataFormat.Float32:
             selected.append(formats)
     if dest_acc == DestAccumulation.Yes:
+        # 16-bit I/O with a 32-bit Dest; Quasar sweeps it too.
+        pair = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
+        if pair not in selected:
+            selected.append(pair)
         selected.append(INT8_FORMAT)
     return selected
-
-
-def get_base_perf_formats(dest_acc):
-    """The functional base formats, plus Float16_b -> Float16_b with a 32-bit Dest.
-
-    The functional sweep keeps only 32-bit pairs at ``dest_acc=Yes``. The perf sweep
-    also times the 16-bit pair at ``Yes``: it is the cost of a 32-bit Dest with 16-bit
-    I/O, and Quasar sweeps it too, so the rows pair.
-    """
-    formats = _get_valid_formats(dest_acc)
-    if dest_acc == DestAccumulation.Yes:
-        pair = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
-        if pair not in formats:
-            formats.append(pair)
-    return formats
 
 
 def get_bfp4_formats():
