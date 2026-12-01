@@ -42,17 +42,32 @@ inline void pick_weights(const int32_t* sq, uint32_t scale_q16, uint16_t* out) {
         }
         sum += v[j];
     }
+    // The long division above yields q = floor(v * 2^23 / sum) (v <= sum < 2^27, v < 2^24). The same q from one
+    // reciprocal a row: M = floor(2^47 / sum) by long division in 32 bits (digits 2^31 / sum, then 5, 5, 5, 1 bits),
+    // the estimate (v * M) >> 24 is q or q - 1 (its error is below v / 2^24 < 1), and one remainder test
+    // (r = v 2^23 - est sum in [0, 2 sum) < 2^28: exact modulo 2^32) fixes it. Bit for bit the long division's q.
+    uint64_t M = 0;
+    if (sum > 0) {
+        const uint32_t q1 = 0x80000000u / sum;
+        uint32_t rem = 0x80000000u - q1 * sum;
+        M = q1;
+        for (uint32_t step = 0; step < 3; ++step) {
+            rem <<= 5;
+            const uint32_t d = rem / sum;
+            M = (M << 5) | d;
+            rem -= d * sum;
+        }
+        rem <<= 1;
+        const uint32_t d = rem / sum;
+        M = (M << 1) | d;
+    }
     for (uint32_t j = 0; j < K; ++j) {
         uint32_t q = 0;
         if (sum > 0) {
-            uint32_t n = v[j] << 8;
-            q = n / sum;
-            uint32_t rem = n - q * sum;
-            for (uint32_t step = 0; step < 3; ++step) {
-                rem <<= 5;
-                const uint32_t d = rem / sum;
-                q = (q << 5) | d;
-                rem -= d * sum;
+            q = static_cast<uint32_t>((static_cast<uint64_t>(v[j]) * M) >> 24);
+            const uint32_t r = (v[j] << 23) - q * sum;
+            if (r >= sum) {
+                ++q;
             }
         }
         out[j] = pick_to_bf16(static_cast<uint64_t>(q) * scale_q16, 39);
