@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
+#include <vector>
 
 #include <tt-metalium/workload/specification/compute_modes.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
@@ -15,10 +16,8 @@
 
 namespace ttnn::operations::experimental::ccl::all_to_all_matmul {
 
-// What the caller chose and the entry resolved, as scalars. All structural: the default key hashes them with the
-// tensor specs. The plan solved from them (and from the mesh topology) is memoized in
-// device/all_to_all_matmul_planner.hpp and never an attribute; the per-mesh global semaphores' addresses are runtime
-// args, never attributes.
+// What the caller chose and the entry resolved. The default key hashes all of it with the tensor specs. The plan solved
+// from it (and from the mesh topology) is memoized in device/all_to_all_matmul_planner.hpp and never an attribute.
 struct AllToAllMatmulParams {
     uint32_t cluster_axis = 1;
     tt::tt_fabric::Topology topology = tt::tt_fabric::Topology::Ring;
@@ -37,6 +36,11 @@ struct AllToAllMatmulParams {
     // converse: the matmul first, then sequence -> heads; AllToAllMatmulConverseProgramFactory).
     uint32_t in_dim = 1;
     uint32_t out_dim = 2;
+    // L1 addresses of the caller's global semaphores (from all_to_all_matmul_resources), in the order the factory reads
+    // them: forward: arrival[slots_per_core_max], ready[n_ready], then rope (q-stem only); converse: ready, done,
+    // counters[heads_per_core]. Kernels take them as runtime args, which a program-cache hit does not refresh, so they
+    // are part of the key: resources at other addresses get their own program.
+    std::vector<uint32_t> semaphore_addresses;
 
     bool is_converse() const { return in_dim == 2 && out_dim == 1; }
 };
@@ -46,9 +50,8 @@ struct AllToAllMatmulInputs {
     // converse: (1, H, T, L) bf16 ROW_MAJOR DRAM interleaved (all heads, this chip's tokens)
     const Tensor& input;
     const Tensor& weight;  // (1, H, K, N), replicated, TILE interleaved
-    // Landing scratch (height-sharded L1 over the compute cores, scratch_spec in the planner header). Always set when
-    // launched from ttnn::experimental::all_to_all_matmul: the caller's scratch_tensor, or one the entry allocated. The
-    // converse direction takes none (nullopt).
+    // Landing scratch (height-sharded L1 over the compute cores, scratch_spec in the planner header): the caller's,
+    // from all_to_all_matmul_resources. The converse direction takes none (nullopt).
     const std::optional<Tensor>& scratch;
 };
 

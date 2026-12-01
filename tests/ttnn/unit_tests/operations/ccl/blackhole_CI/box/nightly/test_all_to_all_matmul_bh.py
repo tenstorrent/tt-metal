@@ -117,10 +117,58 @@ def forward_reference(x, w_dev, Hl, S):
     return [x[:, :, q * Mq : (q + 1) * Mq].float() @ w_dev.float() for q in range(G)]
 
 
+_RESOURCE_KWARGS = (
+    "cluster_axis",
+    "topology",
+    "num_links",
+    "memory_config",
+    "compute_kernel_config",
+    "qk_rope_head_dim",
+    "in_dim",
+    "out_dim",
+)
+_RESOURCES = {}
+
+
+def _key_value(v):
+    if isinstance(v, ttnn.ComputeConfigDescriptor):
+        return ("compute", str(v.math_fidelity), v.fp32_dest_acc_en, v.math_approx_mode)
+    return str(v)
+
+
+def resources_for(x_tt, w_tt, **kwargs):
+    """The resources of a call with these arguments: made on first use, then reused on the same mesh (as a model
+    holds them), so repeated calls share one cached program."""
+    mesh = x_tt.device()
+    kw = {k: v for k, v in kwargs.items() if k in _RESOURCE_KWARGS}
+    key = (
+        mesh.id(),
+        tuple(x_tt.shape),
+        x_tt.dtype,
+        x_tt.layout,
+        x_tt.memory_config().buffer_type,
+        tuple(w_tt.shape),
+        w_tt.dtype,
+        tuple(sorted((k, _key_value(v)) for k, v in kw.items())),
+    )
+    for stale in [k for k in _RESOURCES if k[0] != mesh.id()]:  # another test's mesh
+        del _RESOURCES[stale]
+    if key not in _RESOURCES:
+        _RESOURCES[key] = ttnn.experimental.all_to_all_matmul_resources(x_tt, w_tt, **kw)
+    return _RESOURCES[key]
+
+
+def a2amm(x_tt, w_tt, **kwargs):
+    """ttnn.experimental.all_to_all_matmul with the call's resources (resources_for) unless given."""
+    if "resources" not in kwargs:
+        kwargs["resources"] = resources_for(x_tt, w_tt, **kwargs)
+    return ttnn.experimental.all_to_all_matmul(x_tt, w_tt, **kwargs)
+
+
 def forward(x_tt, w_tt, **kwargs):
     kwargs.setdefault("cluster_axis", CLUSTER_AXIS)
     kwargs.setdefault("compute_kernel_config", compute_config())
-    return ttnn.experimental.all_to_all_matmul(x_tt, w_tt, **kwargs)
+    return a2amm(x_tt, w_tt, **kwargs)
 
 
 def check_forward(out, ref, w_dtype, tag):
@@ -156,20 +204,20 @@ def test_forward_vs_reference(mesh_device, device_params, shape, w_dtype):
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
-def test_forward_l1_output_and_cache_hits_with_scratch(mesh_device, device_params):
-    """The persistent scratch_tensor and an L1 output, three calls on one cached program with new data each time."""
+def test_forward_l1_output_and_cache_hits_with_resources(mesh_device, device_params):
+    """One resources object and an L1 output, three calls on one cached program with new data each time."""
     B, Hl, S, K, N = 1, 24, 640, 128, 512
     _, w = forward_inputs(B, Hl, S, K, N, seed=0)
     w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
     x0, _ = forward_inputs(B, Hl, S, K, N, seed=1)
     kw = dict(memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=compute_config())
-    scratch = ttnn.experimental.all_to_all_matmul_scratch_tensor(
+    resources = ttnn.experimental.all_to_all_matmul_resources(
         forward_to_mesh(x0, mesh_device), w_tt, cluster_axis=CLUSTER_AXIS, **kw
     )
     n0 = mesh_device.num_program_cache_entries()
     for seed in (1, 2, 3):
         x, _ = forward_inputs(B, Hl, S, K, N, seed=seed)
-        out = forward(forward_to_mesh(x, mesh_device), w_tt, scratch_tensor=scratch, **kw)
+        out = forward(forward_to_mesh(x, mesh_device), w_tt, resources=resources, **kw)
         assert out.memory_config().buffer_type == ttnn.BufferType.L1
         check_forward(out, forward_reference(x, w, Hl, S), ttnn.bfloat16, f"seed {seed}")
         ttnn.deallocate(out)
@@ -199,7 +247,7 @@ def test_forward_default_compute_config(mesh_device, device_params, shape):
     """No compute_kernel_config: the op's default (HiFi4, fp32 DEST: 4-tile DEST subblocks, the fp32 pack path)."""
     B, Hl, S, K, N = shape
     x, w = forward_inputs(B, Hl, S, K, N, seed=2)
-    out = ttnn.experimental.all_to_all_matmul(
+    out = a2amm(
         forward_to_mesh(x, mesh_device), weight_to_mesh(w, mesh_device, ttnn.bfloat16), cluster_axis=CLUSTER_AXIS
     )
     check_forward(out, forward_reference(x, w, Hl, S), ttnn.bfloat16, f"{shape} default config")
@@ -224,17 +272,17 @@ def test_forward_l1_input(mesh_device, device_params):
     indirect=True,
 )
 def test_forward_traced(mesh_device, device_params):
-    """A captured call replays with new input data written into the same tensors (persistent scratch)."""
+    """A captured call replays with new input data written into the same tensors (the caller's resources)."""
     B, Hl, S, K, N = 1, 24, 640, 128, 512
     x0, w = forward_inputs(B, Hl, S, K, N, seed=4)
     x_tt = forward_to_mesh(x0, mesh_device)
     w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
     kw = dict(memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=compute_config())
-    scratch = ttnn.experimental.all_to_all_matmul_scratch_tensor(x_tt, w_tt, cluster_axis=CLUSTER_AXIS, **kw)
-    ttnn.deallocate(forward(x_tt, w_tt, scratch_tensor=scratch, **kw))  # compile + program cache, outside the trace
+    resources = ttnn.experimental.all_to_all_matmul_resources(x_tt, w_tt, cluster_axis=CLUSTER_AXIS, **kw)
+    ttnn.deallocate(forward(x_tt, w_tt, resources=resources, **kw))  # compile + program cache, outside the trace
     ttnn.synchronize_device(mesh_device)
     trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-    out = forward(x_tt, w_tt, scratch_tensor=scratch, **kw)
+    out = forward(x_tt, w_tt, resources=resources, **kw)
     ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
     try:
         for seed in (5, 6):
@@ -267,7 +315,7 @@ def test_forward_refused(mesh_device, device_params, expect_error):
     with expect_error(NotImplementedError, "num_links=1 not supported"):
         forward(x_tt, w_tt, num_links=1)
     with expect_error(NotImplementedError, "dtype="):
-        ttnn.experimental.all_to_all_matmul(
+        a2amm(
             ttnn.typecast(x_tt, ttnn.float32), w_tt, cluster_axis=CLUSTER_AXIS, compute_kernel_config=compute_config()
         )
     with expect_error(ValueError, "nothing to exchange"):
@@ -276,24 +324,65 @@ def test_forward_refused(mesh_device, device_params, expect_error):
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
-def test_forward_mismatched_scratch(mesh_device, device_params, expect_error):
-    """A scratch_tensor made for another shape is refused, not silently used."""
-    _, w = forward_inputs(1, 24, 640, 128, 512, seed=0)
-    x_big, _ = forward_inputs(1, 24, 640, 128, 512, seed=0)
-    w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
-    scratch = ttnn.experimental.all_to_all_matmul_scratch_tensor(
-        forward_to_mesh(x_big, mesh_device), w_tt, cluster_axis=CLUSTER_AXIS, compute_kernel_config=compute_config()
+def test_forward_resources_for_other_arguments(mesh_device, device_params, expect_error):
+    """Resources made for other arguments (a plan with more head slots per core) are refused, not silently used. The
+    other direction's resources: test_converse_direction_and_mode_errors."""
+    x4, w4 = forward_inputs(1, 4, 256, 64, 128, seed=0)
+    x64, w64 = forward_inputs(1, 64, 256, 64, 128, seed=0)
+    x4_tt, w4_tt = forward_to_mesh(x4, mesh_device), weight_to_mesh(w4, mesh_device, ttnn.bfloat16)
+    x64_tt, w64_tt = forward_to_mesh(x64, mesh_device), weight_to_mesh(w64, mesh_device, ttnn.bfloat16)
+    small = ttnn.experimental.all_to_all_matmul_resources(
+        x4_tt, w4_tt, cluster_axis=CLUSTER_AXIS, compute_kernel_config=compute_config()
     )
-    x_small, _ = forward_inputs(1, 24, 320, 128, 512, seed=0)
-    with expect_error(RuntimeError, "scratch_tensor spec"):
-        forward(forward_to_mesh(x_small, mesh_device), w_tt, scratch_tensor=scratch)
+    with expect_error(ValueError, "make the resources with this call's arguments"):
+        forward(x64_tt, w64_tt, resources=small)
 
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
-def test_forward_semaphores_grow_across_plans(mesh_device, device_params):
-    """One mesh, a plan with one head per core, then one with several: the per-mesh arrival counters grow between
-    calls, and both plans (and the first again) stay correct."""
+def test_forward_two_resources_same_arguments(mesh_device, device_params):
+    """Two resources objects for the same arguments sit at different L1 addresses: each gets its own cached program
+    (the addresses are in the key), and alternating between them stays correct."""
+    B, Hl, S, K, N = 1, 4, 256, 64, 128
+    x, w = forward_inputs(B, Hl, S, K, N, seed=7)
+    x_tt, w_tt = forward_to_mesh(x, mesh_device), weight_to_mesh(w, mesh_device, ttnn.bfloat16)
+    kw = dict(cluster_axis=CLUSTER_AXIS, compute_kernel_config=compute_config())
+    first = ttnn.experimental.all_to_all_matmul_resources(x_tt, w_tt, **kw)
+    second = ttnn.experimental.all_to_all_matmul_resources(x_tt, w_tt, **kw)
+    n0 = mesh_device.num_program_cache_entries()
+    ref = forward_reference(x, w, Hl, S)
+    for i, resources in enumerate((first, second, first, second)):
+        out = forward(x_tt, w_tt, resources=resources)
+        check_forward(out, ref, ttnn.bfloat16, f"call {i}")
+        ttnn.deallocate(out)
+    assert mesh_device.num_program_cache_entries() - n0 == 2, "one cached program per resources object"
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [pytest.param(MESH, ring_device_params(trace_region_size=1 << 20), id="ring4")],
+    indirect=True,
+)
+def test_resources_refused_during_trace_capture(mesh_device, device_params, expect_error):
+    """Making resources writes to the device and synchronizes it: refused with a clear error while a trace is being
+    captured (they must be made before begin_trace_capture)."""
+    x, w = forward_inputs(1, 4, 256, 64, 128, seed=0)
+    x_tt, w_tt = forward_to_mesh(x, mesh_device), weight_to_mesh(w, mesh_device, ttnn.bfloat16)
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    try:
+        with expect_error(RuntimeError, "make them before begin_trace_capture"):
+            ttnn.experimental.all_to_all_matmul_resources(x_tt, w_tt, cluster_axis=CLUSTER_AXIS)
+    finally:
+        ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+        ttnn.release_trace(mesh_device, trace_id)
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+def test_forward_plans_on_one_mesh(mesh_device, device_params):
+    """One mesh, a plan with one head per core, then one with several, then the first again: each with its own
+    resources, every call correct."""
     shapes = [(1, 4, 256, 64, 128), (1, 64, 256, 64, 128), (1, 4, 256, 64, 128)]
     for i, (B, Hl, S, K, N) in enumerate(shapes):
         x, w = forward_inputs(B, Hl, S, K, N, seed=10 + i)
@@ -357,9 +446,7 @@ def qstem_to_mesh(q, mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG):
 
 def qstem(q_tt, w_tt, shape, **kwargs):
     kwargs.setdefault("compute_kernel_config", compute_config())
-    return ttnn.experimental.all_to_all_matmul(
-        q_tt, w_tt, cluster_axis=CLUSTER_AXIS, qk_rope_head_dim=shape[2], **kwargs
-    )
+    return a2amm(q_tt, w_tt, cluster_axis=CLUSTER_AXIS, qk_rope_head_dim=shape[2], **kwargs)
 
 
 def check_qstem(prefix, rope_seq, ref, w_dtype, tag):
@@ -395,12 +482,12 @@ def test_qstem_vs_reference_and_plain(mesh_device, device_params, shape, w_dtype
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
 @pytest.mark.parametrize("shape", [KIMI, GLM], ids=["kimi_k31", "glm_53"])
-def test_qstem_cache_hits_with_scratch(mesh_device, device_params, shape):
-    """MLA's call: a persistent scratch_tensor, three calls on the cached program with new data each time."""
+def test_qstem_cache_hits_with_resources(mesh_device, device_params, shape):
+    """MLA's call: one resources object, three calls on the cached program with new data each time."""
     _, w = qstem_inputs(shape, seed=0)
     w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
     q0, _ = qstem_inputs(shape, seed=1)
-    scratch = ttnn.experimental.all_to_all_matmul_scratch_tensor(
+    resources = ttnn.experimental.all_to_all_matmul_resources(
         qstem_to_mesh(q0, mesh_device),
         w_tt,
         cluster_axis=CLUSTER_AXIS,
@@ -410,7 +497,7 @@ def test_qstem_cache_hits_with_scratch(mesh_device, device_params, shape):
     n0 = mesh_device.num_program_cache_entries()
     for seed in (1, 2, 3):
         q, _ = qstem_inputs(shape, seed=seed)
-        prefix, rope_seq = qstem(qstem_to_mesh(q, mesh_device), w_tt, shape, scratch_tensor=scratch)
+        prefix, rope_seq = qstem(qstem_to_mesh(q, mesh_device), w_tt, shape, resources=resources)
         check_qstem(prefix, rope_seq, qstem_reference(q, w, shape), ttnn.bfloat16, f"seed {seed}")
         ttnn.deallocate(prefix)
         ttnn.deallocate(rope_seq)
@@ -445,8 +532,11 @@ def test_qstem_caller_errors(mesh_device, device_params, expect_error):
         qstem(q_tt, w_tt, (H, K, 2 * R, N, S))  # width != Hl*(K+R)
     with expect_error(ValueError, "multiple of 32"):
         qstem(q_tt, w_tt, (H, K, 48, N, S))
+    qstem_resources = resources_for(
+        q_tt, w_tt, cluster_axis=CLUSTER_AXIS, compute_kernel_config=compute_config(), qk_rope_head_dim=R
+    )
     with expect_error(ValueError, "rope_memory_config needs qk_rope_head_dim"):
-        forward(q_tt, w_tt, rope_memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        forward(q_tt, w_tt, rope_memory_config=ttnn.DRAM_MEMORY_CONFIG, resources=qstem_resources)
     q_odd = torch.randn(1, G, 96, (H // G) * (K + R)).to(torch.bfloat16)  # S/G = 24: not tile-aligned
     with expect_error(ValueError, "S/G to be a multiple of 32"):
         qstem(qstem_to_mesh(q_odd, mesh_device), w_tt, KIMI)

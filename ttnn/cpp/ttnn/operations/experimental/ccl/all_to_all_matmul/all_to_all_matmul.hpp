@@ -6,14 +6,33 @@
 #include <cstdint>
 #include <optional>
 #include <tuple>
+#include <vector>
 
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
 
 namespace ttnn::experimental {
+
+// What a call keeps in L1 between calls, owned by the caller: made once by all_to_all_matmul_resources for one set of
+// call arguments and passed to every such call (traced or not). The op allocates no persistent L1 of its own; freeing
+// this object frees all of it. Calls sharing one object must not run concurrently.
+struct AllToAllMatmulResources {
+    // Forward direction: the landing scratch (height-sharded L1 over the compute cores). Converse: none.
+    std::optional<Tensor> scratch;
+    // Forward: arrival[num_arrival] on the compute cores, ready[num_ready] and rope[num_rope] on the port cores.
+    // Converse: ready, done, then counters[num_counters], on the program cores.
+    std::vector<tt::tt_metal::GlobalSemaphore> semaphores;
+    uint32_t in_dim = 1;
+    uint32_t out_dim = 2;
+    uint32_t num_arrival = 0;
+    uint32_t num_ready = 0;
+    uint32_t num_rope = 0;
+    uint32_t num_counters = 0;
+};
 
 // Fused all-to-all (head-sharded -> sequence-sharded) + per-head matmul over a ring of G devices along
 // cluster_axis: device q ends with rows [q*S/G, (q+1)*S/G) of every source's chunk for all H = G*Hl heads, each
@@ -23,7 +42,7 @@ namespace ttnn::experimental {
 //   weight                 (1, H, K, N), bfloat16 or bfloat8_b, TILE, interleaved, replicated
 //   memory_config          output placement (interleaved, DRAM or L1; default DRAM)
 //   compute_kernel_config  default HiFi4, fp32 DEST, no approximation
-//   scratch_tensor         landing scratch from all_to_all_matmul_scratch_tensor; allocated per call when absent
+//   resources              from all_to_all_matmul_resources with the same arguments (required)
 //
 // Returns (B, H, S/G, N) per device, bfloat16, TILE.
 //
@@ -36,19 +55,19 @@ namespace ttnn::experimental {
 //   topology               Ring; num_links: 2 (the streams per direction of a 4-chip ring)
 //   memory_config          L1 interleaved (the default for this direction; nothing else)
 //   compute_kernel_config  default HiFi2, no fp32 DEST (fp32_dest_acc_en=True is refused), exact math
-//   scratch_tensor         none
+//   resources              from all_to_all_matmul_resources with in_dim=2, out_dim=1 (required)
 // Returns (1, H/G, T*G, V) per device, bfloat8_b, TILE, L1 interleaved. Shapes: H divisible by G, T/L/V multiples of
 // 32, V <= 256 (e.g. Kimi K3.1 (1, 96, 160, 512) x (1, 96, 512, 128), GLM-5.3 (1, 64, 160, 512) x (1, 64, 512, 256)),
-// on a 4-chip ring (straight, or folded onto a 2x2 fabric mesh).
+// on a 4-chip ring.
 Tensor all_to_all_matmul(
     const Tensor& input_tensor,
     const Tensor& weight,
     int32_t cluster_axis,
+    const AllToAllMatmulResources& resources,
     tt::tt_fabric::Topology topology = tt::tt_fabric::Topology::Ring,
     int32_t num_links = 2,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt,
-    const std::optional<Tensor>& scratch_tensor = std::nullopt,
     int32_t in_dim = 1,
     int32_t out_dim = 2);
 
@@ -65,16 +84,18 @@ std::tuple<Tensor, Tensor> all_to_all_matmul_qstem(
     const Tensor& weight,
     int32_t cluster_axis,
     int32_t qk_rope_head_dim,
+    const AllToAllMatmulResources& resources,
     tt::tt_fabric::Topology topology = tt::tt_fabric::Topology::Ring,
     int32_t num_links = 2,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt,
-    const std::optional<Tensor>& scratch_tensor = std::nullopt,
     const std::optional<MemoryConfig>& rope_memory_config = std::nullopt);
 
-// The landing scratch a call with these arguments uses; pass it back as scratch_tensor to skip the per-call
-// allocation. qk_rope_head_dim: the q-stem call's (nullopt: the plain call's).
-Tensor all_to_all_matmul_scratch_tensor(
+// The L1 a call with these arguments keeps between calls (the forward direction's landing scratch, both directions'
+// global semaphores), allocated now. Creating semaphores writes to the device and synchronizes the mesh, so it is
+// refused while a trace is being captured: make the resources before begin_trace_capture. qk_rope_head_dim: the q-stem
+// call's (nullopt: the plain call's); in_dim, out_dim: the call's direction.
+AllToAllMatmulResources all_to_all_matmul_resources(
     const Tensor& input_tensor,
     const Tensor& weight,
     int32_t cluster_axis,
@@ -82,6 +103,8 @@ Tensor all_to_all_matmul_scratch_tensor(
     int32_t num_links = 2,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt,
-    const std::optional<int32_t>& qk_rope_head_dim = std::nullopt);
+    const std::optional<int32_t>& qk_rope_head_dim = std::nullopt,
+    int32_t in_dim = 1,
+    int32_t out_dim = 2);
 
 }  // namespace ttnn::experimental

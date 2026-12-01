@@ -180,22 +180,24 @@ const Plan& solve_plan(const MeshTopology& topology, const PlanInputs& inputs);
 // (cap_tiles * TILE_HEIGHT, TILE_WIDTH), shape [n_compute * cap_tiles * TILE_HEIGHT, TILE_WIDTH], `dtype`, TILE.
 tt::tt_metal::TensorSpec scratch_spec(const MeshTopology& topology, const Plan& plan, tt::tt_metal::DataType dtype);
 
-// Per-mesh global semaphores (zero-initialised): arrival counters on the compute cores, one per head slot
-// (>= slots_per_core_max), ready counters on the port cores (>= n_ready), and (q-stem mode) one rope arrival counter
-// on the port cores. Grow-only, kept for the process per mesh_topology entry.
-//
-// Creating any writes to the device and synchronizes the mesh, which a trace capture does not allow: the entry calls
-// ensure_mesh_resources on every call, before it allocates any L1 tensor (scratch, output), so only the first call
-// that needs a semaphore creates it. Program creation only reads the addresses (mesh_semaphore_addrs).
-void ensure_mesh_resources(
-    tt::tt_metal::distributed::MeshDevice* mesh_device, const MeshTopology& topology, const Plan& plan);
+// The caller-owned global semaphores a plan needs (all_to_all_matmul_resources makes them; zero-initialised): arrival
+// counters on topology.compute_cores, one per head slot; ready counters on the port cores, one per destination of a
+// port; and, in q-stem mode, one rope arrival counter on the port cores.
+struct ForwardSemaphoreCounts {
+    uint32_t arrival = 0;
+    uint32_t ready = 0;
+    uint32_t rope = 0;
+};
+ForwardSemaphoreCounts forward_semaphore_counts(const Plan& plan);
+// The port cores of every chip (topology.port_cells as merged rectangles).
+tt::tt_metal::CoreRangeSet port_cores(const MeshTopology& topology);
 
 struct MeshSemaphoreAddrs {
     std::vector<uint32_t> arrival_addrs;
     std::vector<uint32_t> ready_addrs;
     uint32_t rope_addr = 0;
 };
-// A copy of the addresses ensure_mesh_resources made for this plan; fails if it was not called for it.
-MeshSemaphoreAddrs mesh_semaphore_addrs(const MeshTopology& topology, const Plan& plan);
+// Splits AllToAllMatmulParams::semaphore_addresses (arrival, ready, then rope) by the plan's counts.
+MeshSemaphoreAddrs forward_semaphore_addrs(const std::vector<uint32_t>& addresses, const Plan& plan);
 
 }  // namespace ttnn::operations::experimental::ccl::all_to_all_matmul

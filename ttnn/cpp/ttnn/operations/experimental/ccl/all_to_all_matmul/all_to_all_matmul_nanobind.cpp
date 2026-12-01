@@ -12,6 +12,7 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/variant.h>
+#include <nanobind/stl/vector.h>
 
 #include "ttnn/operations/experimental/ccl/all_to_all_matmul/all_to_all_matmul.hpp"
 #include "ttnn/operations/experimental/ccl/all_to_all_matmul/device/all_to_all_matmul_device_operation_types.hpp"
@@ -38,11 +39,11 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> all_to_all_matmul_any(
     const Tensor& input_tensor,
     const Tensor& weight,
     int32_t cluster_axis,
+    const ttnn::experimental::AllToAllMatmulResources& resources,
     tt::tt_fabric::Topology topology,
     int32_t num_links,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
-    const std::optional<Tensor>& scratch_tensor,
     const std::optional<int32_t>& qk_rope_head_dim,
     const std::optional<MemoryConfig>& rope_memory_config,
     int32_t in_dim,
@@ -57,11 +58,11 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> all_to_all_matmul_any(
             weight,
             cluster_axis,
             *qk_rope_head_dim,
+            resources,
             topology,
             num_links,
             memory_config,
             compute_kernel_config,
-            scratch_tensor,
             rope_memory_config);
     }
     if (rope_memory_config.has_value()) {
@@ -71,11 +72,11 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> all_to_all_matmul_any(
         input_tensor,
         weight,
         cluster_axis,
+        resources,
         topology,
         num_links,
         memory_config,
         compute_kernel_config,
-        scratch_tensor,
         in_dim,
         out_dim);
 }
@@ -90,6 +91,17 @@ void bind_all_to_all_matmul(nb::module_& mod) {
     using all_to_all_matmul::all_to_all_matmul_any;
     using all_to_all_matmul::translate_support_refusal;
     nb::register_exception_translator(&translate_support_refusal);
+
+    using Resources = ttnn::experimental::AllToAllMatmulResources;
+    nb::class_<Resources>(mod, "AllToAllMatmulResources", R"doc(
+        The L1 that calls of ``ttnn.experimental.all_to_all_matmul`` with one set of arguments keep between calls: the
+        forward direction's landing scratch and both directions' global semaphores. Made by
+        ``ttnn.experimental.all_to_all_matmul_resources``; dropping the last reference frees it.
+        )doc")
+        .def_ro("scratch", &Resources::scratch, "The landing scratch (forward direction), or None (converse).")
+        .def_ro("semaphores", &Resources::semaphores, "The global semaphores, in the order the op reads them.")
+        .def_ro("in_dim", &Resources::in_dim)
+        .def_ro("out_dim", &Resources::out_dim);
 
     ttnn::bind_function<"all_to_all_matmul", "ttnn.experimental.">(
         mod,
@@ -112,13 +124,13 @@ void bind_all_to_all_matmul(nb::module_& mod) {
 
         Keyword Args:
             cluster_axis (int): mesh axis of the ring groups.
+            resources (ttnn.experimental.AllToAllMatmulResources): from ``ttnn.experimental.all_to_all_matmul_resources``
+                with this call's arguments (required).
             topology (ttnn.Topology): fabric topology. Defaults to ``ttnn.Topology.Ring``.
             num_links (int): links per ring direction. Defaults to 2.
             memory_config (ttnn.MemoryConfig, optional): output placement (interleaved). Defaults to DRAM.
             compute_kernel_config (ttnn.ComputeConfigDescriptor, optional): defaults to HiFi4, fp32 DEST
                 accumulation, no approximation.
-            scratch_tensor (ttnn.Tensor, optional): landing scratch from ``ttnn.experimental.all_to_all_matmul_scratch_tensor``;
-                allocated per call when absent.
             qk_rope_head_dim (int, optional): q-stem mode (the MLA early-Q stem in one call). The input is then the
                 unsplit q_b_proj output (1, 1, S, Hl*(K+R)) per device, R = qk_rope_head_dim, K = weight.shape[2]:
                 head j's columns [j*(K+R), j*(K+R)+K) go through the exchange + matmul, its R rope columns through
@@ -131,7 +143,7 @@ void bind_all_to_all_matmul(nb::module_& mod) {
                 Input (1, H, T, L) per device (all heads, its own tokens), bfloat16 ROW_MAJOR DRAM interleaved;
                 weight (1, H, L, V) with ALL heads, replicated, bfloat8_b TILE DRAM interleaved. Ring topology,
                 num_links 2, output L1 interleaved, compute_kernel_config defaults to HiFi2 without fp32 DEST
-                accumulation (fp32_dest_acc_en=True is refused), no scratch_tensor, no q-stem. Returns
+                accumulation (fp32_dest_acc_en=True is refused), no q-stem. Returns
                 (1, H/G, T*G, V) per device, bfloat8_b, TILE, L1. H a multiple of G; T, L and V multiples of 32,
                 V <= 256 (e.g. Kimi K3.1 (1, 96, 160, 512) x (1, 96, 512, 128), GLM-5.3 (1, 64, 160, 512) x
                 (1, 64, 512, 256)); a 4-chip ring.
@@ -143,9 +155,9 @@ void bind_all_to_all_matmul(nb::module_& mod) {
 
         Raises:
             ValueError: inputs that do not fit together (ranks, heads, K, S % G, links, placement, a direction other
-                than (1, 2) or (2, 1)).
+                than (1, 2) or (2, 1)), or resources made for other arguments.
             NotImplementedError: an input outside what the op supports (dtype, layout, placement, ring size,
-                cluster_axis, num_links).
+                cluster_axis, num_links, a converse call too large for L1).
             RuntimeError: the fabric payload is smaller than one tile, or the plan does not fit.
         )doc",
         &all_to_all_matmul_any,
@@ -153,24 +165,28 @@ void bind_all_to_all_matmul(nb::module_& mod) {
         nb::arg("weight"),
         nb::kw_only(),
         nb::arg("cluster_axis"),
+        nb::arg("resources"),
         nb::arg("topology") = tt::tt_fabric::Topology::Ring,
         nb::arg("num_links") = 2,
         nb::arg("memory_config") = nb::none(),
         nb::arg("compute_kernel_config") = nb::none(),
-        nb::arg("scratch_tensor") = nb::none(),
         nb::arg("qk_rope_head_dim") = nb::none(),
         nb::arg("rope_memory_config") = nb::none(),
         nb::arg("in_dim") = 1,
         nb::arg("out_dim") = 2);
 
-    ttnn::bind_function<"all_to_all_matmul_scratch_tensor", "ttnn.experimental.">(
+    ttnn::bind_function<"all_to_all_matmul_resources", "ttnn.experimental.">(
         mod,
         R"doc(
-        The landing scratch tensor a call of ``ttnn.experimental.all_to_all_matmul`` with these arguments uses. Pass it as
-        ``scratch_tensor`` to skip the per-call allocation (and keep a captured trace valid while it is held).
-        Pass the call's ``qk_rope_head_dim`` for a q-stem call.
+        Allocates the L1 that ``ttnn.experimental.all_to_all_matmul`` with these arguments keeps between calls (the
+        forward direction's landing scratch, both directions' global semaphores) and returns it as an
+        ``AllToAllMatmulResources``, to pass as ``resources`` to every such call, traced or not. Make it once per set of
+        arguments, before ``begin_trace_capture`` (making it writes to the device and synchronizes the mesh, which a
+        trace capture refuses). Calls sharing one object must not run concurrently.
+
+        Takes the call's arguments: ``qk_rope_head_dim`` for a q-stem call, ``in_dim=2, out_dim=1`` for the converse.
         )doc",
-        &ttnn::experimental::all_to_all_matmul_scratch_tensor,
+        &ttnn::experimental::all_to_all_matmul_resources,
         nb::arg("input_tensor"),
         nb::arg("weight"),
         nb::kw_only(),
@@ -179,7 +195,9 @@ void bind_all_to_all_matmul(nb::module_& mod) {
         nb::arg("num_links") = 2,
         nb::arg("memory_config") = nb::none(),
         nb::arg("compute_kernel_config") = nb::none(),
-        nb::arg("qk_rope_head_dim") = nb::none());
+        nb::arg("qk_rope_head_dim") = nb::none(),
+        nb::arg("in_dim") = 1,
+        nb::arg("out_dim") = 2);
 }
 
 }  // namespace ttnn::operations::experimental::ccl

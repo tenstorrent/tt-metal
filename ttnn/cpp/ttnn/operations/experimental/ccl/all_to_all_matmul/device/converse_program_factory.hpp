@@ -15,6 +15,7 @@
 
 #include "ttnn/distributed/types.hpp"
 #include "all_to_all_matmul_device_operation_types.hpp"
+#include "converse_planner.hpp"
 
 namespace ttnn::operations::experimental::ccl::all_to_all_matmul {
 
@@ -23,29 +24,41 @@ namespace ttnn::operations::experimental::ccl::all_to_all_matmul {
 // L1-interleaved output (worker cores: reader / compute / writer; one fabric_tx core per ring stream: tx reader +
 // tx writer). See kernels/converse_*.
 
-// Per-mesh state that outlives a call: the ready / done handshake semaphores of the fabric_tx cores and one block
-// counter per worker head slot (persistent GlobalSemaphores; every kernel resets what it waited on, so the next call
-// and a trace replay start from 0). Kept for the process in a map keyed by (mesh id, mesh shape).
-//
-// Creating or growing them writes to the device and synchronizes the mesh, which a trace capture does not allow: the
-// entry calls ensure_converse_mesh_semaphores on every call, before it allocates the output, so only a mesh's first
-// call (or the first call that needs more counters) creates any. Program creation only reads their addresses.
-void ensure_converse_mesh_semaphores(tt::tt_metal::distributed::MeshDevice* mesh_device, uint32_t num_counters);
+// The caller-owned global semaphores (all_to_all_matmul_resources makes them, zero-initialised) live on every worker
+// core of the mesh's first sub-device: the ready / done handshake of the fabric_tx cores and one block counter per
+// worker head slot (heads_per_core). Every kernel resets what it waited on, so the next call and a trace replay start
+// from 0.
+tt::tt_metal::CoreRangeSet converse_semaphore_cores(tt::tt_metal::distributed::MeshDevice* mesh_device);
 
 struct ConverseSemaphoreAddrs {
     uint32_t ready_addr = 0;
     uint32_t done_addr = 0;
-    std::vector<uint32_t> counter_addrs;  // the first num_counters block counters
+    std::vector<uint32_t> counter_addrs;  // heads_per_core block counters
 };
-// The addresses of semaphores ensure_converse_mesh_semaphores made; fails if it was not called with num_counters.
-ConverseSemaphoreAddrs converse_semaphore_addrs(
-    const tt::tt_metal::distributed::MeshDevice* mesh_device, uint32_t num_counters);
+// Splits AllToAllMatmulParams::semaphore_addresses (ready, done, then the counters).
+ConverseSemaphoreAddrs converse_semaphore_addrs(const std::vector<uint32_t>& addresses, uint32_t heads_per_core);
+
+// What every chip's program shares: the geometry, the ring plan (a fabric walk over every chip) and the core plan.
+struct ConverseMeshPlan {
+    converse::Geometry geom;
+    converse::RingPlan ring_plan;
+    converse::CorePlan core_plan;
+};
+ConverseMeshPlan plan_converse(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    uint32_t cluster_axis,
+    uint32_t num_links,
+    const Tensor& input,
+    const Tensor& weight);
+// The L1 the program's circular buffers take on each program core (the same on every core and chip).
+uint64_t converse_cb_bytes_per_core(const ConverseMeshPlan& plan);
 
 // One program per mesh coordinate, merged by the framework into one program for the whole mesh with per-device
 // runtime args (ttnn/per_device_program_merge.hpp): every chip runs the same kernels on the same worker and fabric_tx
 // cores with the same circular buffers; only runtime-arg values differ (ring position, head tables, read-gate roles,
 // fabric routes and connections), and the read-gate semaphore sits on a different core per chip (merged by union).
-// The tensor addresses are buffer bindings, patched on a cache hit; the semaphore addresses are per-mesh state.
+// The tensor addresses are buffer bindings, patched on a cache hit; the semaphore addresses are attributes (part of
+// the key).
 struct AllToAllMatmulConverseProgramFactory {
     static constexpr bool merge_per_device_programs = true;
     static constexpr bool pad_per_device_runtime_args = true;
