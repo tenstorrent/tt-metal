@@ -416,7 +416,19 @@ class CoreMultiHeadMoE(Module):
         """Per device and local head, for the experts ranked by `order` [H, sp, ec] and tiered by `plans`: each
         expert's first row in the expert rows of all local heads (offset [1, hl, 1, ec] fp32) and its tier's capacity
         (cap [1, hl, 1, ec] fp32, `with_caps`)."""
-        lay, hl = self.layout, self.local_heads
+        offset, cap = self._plan_host(plans, order)
+        return self._upload(offset), self._upload(cap) if with_caps else None
+
+    def _upload(self, x: torch.Tensor) -> ttnn.Tensor:
+        """Host [k?, H, sp, ec] -> device [k or 1, hl, 1, ec] per (tp, sp) device, fp32."""
+        lay = self.layout
+        x = x if x.dim() == 4 else x.unsqueeze(0)
+        return tensor.from_torch(x.contiguous(), device=lay.mesh_device, dtype=ttnn.float32,
+                                 mesh_axes=[None, lay.tp_axis, lay.sp_axis, None])  # fmt: skip
+
+    def _plan_host(self, plans: list[list[tuple[int, int, int]]], order: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Host offset and capacity per (head, device, expert) [H, sp, ec] (see _plan_tensors)."""
+        hl = self.local_heads
         h_all, sp, ec = order.shape
         offset_rank, cap_rank, total = torch.zeros(h_all, sp, ec), torch.zeros(h_all, sp, ec), 0
         for hh, tiers in enumerate(plans):
@@ -426,10 +438,8 @@ class CoreMultiHeadMoE(Module):
                 cap[a:b] = c
                 total += (b - a) * c
             offset_rank[hh::hl], cap_rank[hh::hl] = off, cap
-        dev, axes = lay.mesh_device, [None, lay.tp_axis, lay.sp_axis, None]
-        up = lambda r: tensor.from_torch(torch.zeros(h_all, sp, ec).scatter_(-1, order, r).view(1, h_all, sp, ec),
-                                         device=dev, dtype=ttnn.float32, mesh_axes=axes)  # noqa: E731  # fmt: skip
-        return up(offset_rank), up(cap_rank) if with_caps else None
+        by_expert = lambda r: torch.zeros(h_all, sp, ec).scatter_(-1, order, r)  # noqa: E731
+        return by_expert(offset_rank), by_expert(cap_rank)
 
     # ---- speculative capacities: no host read inside the layer stack
     # With `speculate`, a call whose row count n was seen before runs with the tiers planned for the previous call
@@ -443,12 +453,17 @@ class CoreMultiHeadMoE(Module):
     SPEC_SLACK = 16
     REPLAN_SAVING = 1.25  # replan a kept speculative plan when it runs this many times the rows of a fresh one
 
-    def _spec_state(self, loads: torch.Tensor, n: int, bounds=None) -> dict:
+    def _spec_state(self, loads: torch.Tensor, n: int, bounds=None, defer: bool = False) -> dict:
         order = self.ranked["order"]
         margin = (loads.float() * self.SPEC_MARGIN + self.SPEC_SLACK).ceil().clamp(max=n)
         plans, rows = self._plans(margin, order, n, bounds if bounds is not None else self.ranked["bounds"])
-        offset, cap = self._plan_tensors(plans, order)
-        return {"plans": plans, "rows": rows, "offset": offset, "cap": cap, "order": order, "serial": next(_SERIAL)}
+        state = {"plans": plans, "rows": rows, "order": order, "serial": next(_SERIAL)}
+        if defer:  # host tables only; finish_speculative uploads every deferred plan in one transfer
+            state["host"] = self._plan_host(plans, order)
+            state["offset"] = state["cap"] = None
+        else:
+            state["offset"], state["cap"] = self._plan_tensors(plans, order)
+        return state
 
     def traceable(self, n: int) -> bool:
         """The next call with n rows runs the speculative path with every weight already gathered (no host
@@ -473,11 +488,10 @@ class CoreMultiHeadMoE(Module):
 
     def _drop_spec(self) -> None:
         for st in self.spec.values():
-            ttnn.deallocate(st["offset"])
-            ttnn.deallocate(st["cap"])
+            self._free_state(st)
         self.spec = {}
 
-    def _update_spec(self, loads: torch.Tensor, n: int, allow_rerank: bool = True) -> None:
+    def _update_spec(self, loads: torch.Tensor, n: int, allow_rerank: bool = True, defer: bool = False) -> dict | None:
         """After an exact call with these loads: keep the speculative plan for n if it still has headroom and is not
         much larger than a fresh one, else plan again (re-ranking if the kept ranking got too costly)."""
         state = self.spec.get(n)
@@ -488,7 +502,7 @@ class CoreMultiHeadMoE(Module):
             _, fresh = self._plans(margin, state["order"], n, self.ranked["bounds"])
             fits = self._fits(margin, state)
             if fits and state["rows"] <= self.REPLAN_SAVING * fresh + self.TIER_COST_ROWS:
-                return
+                return None
             reason = "headroom" if not fits else "smaller"
         self.replan_reasons[reason] = self.replan_reasons.get(reason, 0) + 1
         order = torch.sort(loads.long(), dim=-1, descending=True, stable=True).indices
@@ -498,11 +512,16 @@ class CoreMultiHeadMoE(Module):
             self._drop_spec()
             self._rank_tensors(loads, n)  # new ranking (and its gathered weights at the next call)
         if n in self.spec:
-            st = self.spec.pop(n)
-            ttnn.deallocate(st["offset"])
-            ttnn.deallocate(st["cap"])
-        self.spec[n] = self._spec_state(loads, n)
+            self._free_state(self.spec.pop(n))
+        self.spec[n] = self._spec_state(loads, n, defer=defer)
         self.replans += 1
+        return self.spec[n]
+
+    @staticmethod
+    def _free_state(st: dict) -> None:
+        for key in ("offset", "cap"):
+            if st.get(key) is not None:
+                ttnn.deallocate(st[key])
 
     @staticmethod
     def finish_speculative(moes: list[CoreMultiHeadMoE]) -> bool:
@@ -530,8 +549,16 @@ class CoreMultiHeadMoE(Module):
                 m._drop_spec()
                 m.spec_redos += 1
             return False
-        for i, (m, n, _, _) in enumerate(calls):
-            m._update_spec(loads[i], n)
+        deferred = [(m, st) for i, (m, n, _, _) in enumerate(calls)
+                    if (st := m._update_spec(loads[i], n, defer=True)) is not None]  # fmt: skip
+        if deferred:  # every new plan's tables in one upload per kind, then sliced per layer on device
+            for j, key in enumerate(("offset", "cap")):
+                stacked = moes[0]._upload(torch.stack([st["host"][j] for _, st in deferred]))
+                for i, (_, st) in enumerate(deferred):
+                    st[key] = ttnn.slice(stacked, [i, 0, 0, 0], [i + 1, *stacked.shape[1:]])
+                ttnn.deallocate(stacked)
+            for _, st in deferred:
+                del st["host"]
         return True
 
     def route(self, x_heads: ttnn.Tensor) -> ttnn.Tensor:
