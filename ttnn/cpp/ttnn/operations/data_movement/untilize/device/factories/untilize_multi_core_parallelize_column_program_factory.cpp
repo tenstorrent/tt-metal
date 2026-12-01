@@ -33,8 +33,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreParallelizeColumnProgr
     const TensorParamName OUTPUT{"output"};
     const KernelSpecName READER{"reader"};
     const KernelSpecName WRITER{"writer"};
-    const KernelSpecName COMPUTE_FULL{"compute_full"};
-    const KernelSpecName COMPUTE_CLIFF{"compute_cliff"};
+    const KernelSpecName COMPUTE{"compute"};
 
     constexpr const char* READER_SRC =
         "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/reader_unary_interleaved_start_id_metal2.cpp";
@@ -131,25 +130,22 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreParallelizeColumnProgr
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
-    KernelSpec::CompilerOptions::Defines compute_defines;
-    // One KernelSpec per legacy compute KernelDescriptor (full + cliff), preserving the per-group
-    // block-count multiplicity across disjoint WorkUnitSpecs.
-    auto make_compute = [&](const KernelSpecName& id, uint32_t per_core_block_cnt) {
-        ComputeHardwareConfig compute_cfg{.enable_32_bit_dest = fp32_dest_acc_en};
-        if (operations::data_movement::needs_fp32_unpack_to_dest(fp32_dest_acc_en, a.dtype())) {
-            compute_cfg.unpack_modes.insert({SRC0, UnpackMode::UnpackToDest});
-        }
-        return KernelSpec{
-            .unique_id = id,
-            .source = std::filesystem::path{COMPUTE_SRC},
-            .compiler_options = {.defines = compute_defines, .opt_level = KernelBuildOptLevel::O3},
-            .dfb_bindings =
-                {DFBBinding{.dfb_spec_name = SRC0, .accessor_name = "src", .endpoint_type = DFBEndpointType::CONSUMER},
-                 DFBBinding{.dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
-            .compile_time_args =
-                {{"per_core_block_cnt", per_core_block_cnt}, {"per_core_block_tile_cnt", ntiles_per_block}},
-            .hw_config = std::move(compute_cfg),
-        };
+    // per_core_block_cnt is a runtime arg, so the full cores and the cliff core
+    // share one compute kernel.
+    ComputeHardwareConfig compute_cfg{.enable_32_bit_dest = fp32_dest_acc_en};
+    if (operations::data_movement::needs_fp32_unpack_to_dest(fp32_dest_acc_en, a.dtype())) {
+        compute_cfg.unpack_modes.insert({SRC0, UnpackMode::UnpackToDest});
+    }
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = std::filesystem::path{COMPUTE_SRC},
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {DFBBinding{.dfb_spec_name = SRC0, .accessor_name = "src", .endpoint_type = DFBEndpointType::CONSUMER},
+             DFBBinding{.dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
+        .compile_time_args = {{"per_core_block_tile_cnt", ntiles_per_block}},
+        .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
+        .hw_config = std::move(compute_cfg),
     };
 
     const bool full_present = !core_range.ranges().empty();
@@ -157,24 +153,29 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreParallelizeColumnProgr
 
     ProgramSpec spec{
         .name = "untilize_multi_core_parallelize_column",
-        .kernels = {reader_spec, writer_spec},
+        .kernels = {reader_spec, writer_spec, compute_spec},
         .dataflow_buffers = {src0_dfb, out_dfb},
         .tensor_parameters = {input_param, output_param},
     };
     if (full_present) {
-        spec.kernels.push_back(make_compute(COMPUTE_FULL, nblocks_per_core));
         spec.work_units.push_back(
-            WorkUnitSpec{.name = "wu_full", .kernels = {READER, WRITER, COMPUTE_FULL}, .target_nodes = core_range});
+            WorkUnitSpec{.name = "wu_full", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = core_range});
     }
     if (cliff_present) {
-        spec.kernels.push_back(make_compute(COMPUTE_CLIFF, nblocks_per_core_cliff));
-        spec.work_units.push_back(WorkUnitSpec{
-            .name = "wu_cliff", .kernels = {READER, WRITER, COMPUTE_CLIFF}, .target_nodes = core_range_cliff});
+        spec.work_units.push_back(
+            WorkUnitSpec{.name = "wu_cliff", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = core_range_cliff});
     }
 
     // Per-core runtime args (name-first tables built from the legacy node-first loop).
     KernelRunArgs reader_run{.kernel = READER};
     KernelRunArgs writer_run{.kernel = WRITER};
+    KernelRunArgs compute_run{.kernel = COMPUTE};
+    for (const auto& core : corerange_to_cores(core_range)) {
+        AddRuntimeArgsForNode(compute_run.runtime_arg_values, core, {{"per_core_block_cnt", nblocks_per_core}});
+    }
+    for (const auto& core : corerange_to_cores(core_range_cliff)) {
+        AddRuntimeArgsForNode(compute_run.runtime_arg_values, core, {{"per_core_block_cnt", nblocks_per_core_cliff}});
+    }
 
     uint32_t ncores_full = ncores;
     auto full_cores = all_cores;
@@ -230,7 +231,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreParallelizeColumnProgr
     }
 
     ProgramRunArgs run_args;
-    run_args.kernel_run_args = {reader_run, writer_run};
+    run_args.kernel_run_args = {reader_run, writer_run, compute_run};
     run_args.tensor_args = {
         {INPUT, TensorArgument{a.mesh_tensor()}},
         {OUTPUT, TensorArgument{output.mesh_tensor()}},
