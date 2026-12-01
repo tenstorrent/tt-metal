@@ -60,6 +60,7 @@ The monitor is read twice per launch: `begin()` writes four CSRs and reads two, 
 ## 5. Programming model
 
 **Not in the public ISA.** The public ISA lists `mhpmevent3/4` with no notes. Everything about the event select in this document is a gap there: the layout below, the meaning of the individual events in `riscv_pmc_blackhole.h`, and the Quasar data-movement encoding of section 7. The tables describe each event by its observable behaviour.
+The gaps are reported in [tt-isa-documentation#92](https://github.com/tenstorrent/tt-isa-documentation/issues/92).
 
 An `mhpmevent` value on the baby cores and Quasar TRISCs is eight 4-bit nibbles, one per pipeline stage group. Each nibble selects one event index of that group.
 
