@@ -1055,6 +1055,19 @@ def select_plan(g, num_cores, budget, has_bias, fm, fidelity_phases, num_banks):
     return plan
 
 
+def _out_page_ch(g, out_tensor):
+    """Channels per ROW_MAJOR output page: a shard's width when the output is sharded along channels
+    (BLOCK / WIDTH: a row of C_out spans several pages on different cores), else the whole row."""
+    mc = out_tensor.memory_config()
+    if (
+        out_tensor.layout == ttnn.ROW_MAJOR_LAYOUT
+        and mc.is_sharded()
+        and mc.memory_layout != (ttnn.TensorMemoryLayout.HEIGHT_SHARDED)
+    ):
+        return min(int(mc.shard_spec.shape[1]), g.C_out)
+    return g.C_out
+
+
 def _bank_run_applies(g, plan, fm, in_tensor, out_tensor, num_n_blocks):
     """BANK_RUN_GATHER gate: pointwise direct gather whose block pixels are consecutive DRAM pages and
     one panel row per whole input page."""
@@ -1696,6 +1709,7 @@ def _program_descriptor(
         band_cout=g.band_cout,
         e_act=g.e_act,
         e_out=e_out,
+        out_page_ch=_out_page_ch(g, output_tensor),
         gather_align=g.gather_align,
         tap_stride=g.tap_stride,
         tap_tiles=g.tap_tiles,

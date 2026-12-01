@@ -598,7 +598,7 @@ output row of 8 pixels, so each block's 2 matmul tile-rows (64 rows) carry 8 val
 blocks of several output rows (span_h <= d_h, e.g. 4 x 8 = 32 pixels per M-tile); the narrow tier's flat lead
 map stores only one output row per block. Not done: the refinement asks for a fallback that fits.
 
-### [ ] Refinement 11 — Row-major output sharded along channels (BLOCK / WIDTH sharded memory_config)
+### [x] Refinement 11 — Row-major output sharded along channels (BLOCK / WIDTH sharded memory_config)
 
 **Type**: bug fix
 
@@ -621,3 +621,5 @@ golden cases' device time within 2%. One `generic_op` dispatch per call.
 **Done when**:
 - `test_gen_conv2d_sharded_output.py` passes (all 20).
 - Golden 63/63, unit suites green.
+
+**Outcome**: fixed in the RM writer: CT `out_page_ch` (= shard width for BLOCK / WIDTH sharded ROW_MAJOR output, else C_out) splits each pixel's channel run into per-page pieces at page `pixel * pages_per_row + co / out_page_ch`; the TensorAccessor resolves each piece's shard core (unused grid cores get nothing). Every other path compiles to the same code (`out_ch_paged` constexpr false), so no device-time change there. 20/20 repro, golden 63/63.

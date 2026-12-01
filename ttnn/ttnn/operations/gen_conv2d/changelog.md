@@ -952,3 +952,18 @@ All 3 ideas were measured, with their option menus. 2 graduated:
 - Tests added: `test_gen_conv2d_compact_window.py`:
   - forced compact: 28 zeros cases (7 paths × 4 geometries), 21 padding-mode cases, 2 TILE-output bf8 cases;
   - unforced Panoptic ASPP d 12 / 18, asserting the compact plan ran.
+
+## Refinement 11 — Row-major output sharded along channels (BLOCK / WIDTH sharded memory_config)
+- Date: 2026-12-01
+- What was done: the ROW_MAJOR writer path treated an output row as one page of C_out elements. For a BLOCK
+  (>1 channel shard) / WIDTH sharded RM output a page is one row of one shard. New CT arg `out_page_ch`
+  (host `_out_page_ch`: shard width for channel-sharded RM output, else C_out); when it is below C_out the writer
+  (`out_ch_paged`) stores each pixel's channel run as per-page pieces at page `pixel * pages_per_row + co / out_page_ch`,
+  offset `co % out_page_ch`, and skips the `write_sticks_after_untilize` whole-row store. The bank-run writes are DRAM
+  interleaved only (static_assert keeps them disjoint). Reused: the existing per-pixel RM run writer + output
+  TensorAccessor. Added: one CT arg, one constexpr branch.
+- Accuracy achieved: PCC >= 0.99 (0.98 for bf8 weights, bench 021) and per-pixel relative error < 0.1 on all 20
+  repro cases (16x16 N=1 / N=2 16x16 1920->1280).
+- Golden test progress: 63/63 passing
+- Issues encountered: None. Paths that were right (interleaved / TILE / HEIGHT output) compile to identical code.
+- Tests added: none (the queued repro `test_gen_conv2d_sharded_output.py` now passes 20/20).

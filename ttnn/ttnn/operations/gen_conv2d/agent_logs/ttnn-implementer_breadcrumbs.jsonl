@@ -3,3 +3,4 @@
 {"event":"test_run","refinement":9,"result":"pass","detail":"23 calls x 3 l1_small pass; swap 42/45 (3 fp32 EXCLUSIONS); unit dir green; golden sharded plans identical","ts":"2026-12-01T04:30:39+00:00"}
 {"event":"test_run","refinement":10,"status":"partial","swap_plugin_prev_failures":"337/340","remaining":["program_cache_keys (by design)","panoptic ASPP 2048ch d12/d18: one-pixel window > L1"],"unit":"437 passed","golden_slice":"7/7","ts":"2026-12-01T06:11:19+00:00"}
 {"event":"test_run","refinement":"10a","status":"pass","detail":"Panoptic swap-plugin 3/3 (d12 compact bw8, d18 compact bw16); forced compact 51/51; unit suite green; golden slice 7/7; d12 1.37 ms, d18 1.28 ms device","ts":"2026-12-01T06:32:01+00:00"}
+{"event":"test_run","refinement":11,"status":"pass","tests":"test_gen_conv2d_sharded_output.py 20/20; sharded+layouts+native_parity 156 pass; golden 63/63","ts":"2026-12-01T13:40:38+00:00"}

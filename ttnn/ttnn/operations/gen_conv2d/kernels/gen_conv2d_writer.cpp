@@ -89,6 +89,13 @@ constexpr uint32_t face_row_bytes = out_bfp8 ? 16 : out_tile_bytes / 64;
 constexpr uint32_t face_bytes = 16 * face_row_bytes;
 constexpr uint32_t face_data0 = out_bfp8 ? 64 : 0;
 
+// ROW_MAJOR output sharded along channels (BLOCK / WIDTH, CT out_page_ch < c_out): a page is one row of ONE
+// shard (out_page_ch channels), so an output pixel's C_out spans out_pages_per_row pages on different cores;
+// a pixel's channel run is stored as its per-page pieces (store_px).
+constexpr uint32_t out_page_ch = get_named_compile_time_arg_val("out_page_ch");
+constexpr uint32_t out_pages_per_row = (c_out + out_page_ch - 1) / out_page_ch;
+constexpr bool out_ch_paged = out_pages_per_row > 1;
+static_assert(!out_ch_paged || (!out_tiled && !gen_conv2d::c_bank_run), "channel-paged: RM sharded output");
 constexpr uint32_t row_stride_bytes = block_n_tiles * 32 * e_out;  // one untilized pixel row in the CB
 constexpr bool contiguous_pixels = block_w_out == out_w;
 // Bank-run writes (gen_conv2d_common.hpp bank_group): block rows are bank-major. When a block row is
@@ -442,7 +449,7 @@ void kernel_main() {
             }
             continue;
         }
-        if (contiguous_pixels && valid_ch == block_n_tiles * 32) {
+        if (!out_ch_paged && contiguous_pixels && valid_ch == block_n_tiles * 32) {
             dataflow_kernel_lib::write_sticks_after_untilize<cb_output_rows>(
                 out_acc, valid_px, valid_bytes, pix_page0, co0 * e_out);
             written_tile_rows = (valid_px + 31) / 32;
@@ -456,7 +463,21 @@ void kernel_main() {
             uint32_t c = q0 - r * valid_w;
             for (uint32_t q = q0; q < q1; ++q) {
                 const uint32_t page = pix_page0 + r * out_w + c;
-                noc_async_write(l1, out_acc.get_noc_addr(page, co0 * e_out), valid_bytes);
+                if constexpr (out_ch_paged) {
+                    uint32_t src = l1, co = co0, left = valid_ch;
+                    while (left > 0) {
+                        const uint32_t pg = co / out_page_ch;
+                        const uint32_t off = co - pg * out_page_ch;
+                        const uint32_t n = (out_page_ch - off) < left ? (out_page_ch - off) : left;
+                        noc_async_write(
+                            src, out_acc.get_noc_addr(page * out_pages_per_row + pg, off * e_out), n * e_out);
+                        src += n * e_out;
+                        co += n;
+                        left -= n;
+                    }
+                } else {
+                    noc_async_write(l1, out_acc.get_noc_addr(page, co0 * e_out), valid_bytes);
+                }
                 l1 += row_stride_bytes;
                 if (++c == valid_w) {
                     c = 0;
