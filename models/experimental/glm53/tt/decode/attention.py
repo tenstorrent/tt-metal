@@ -34,7 +34,7 @@ from typing import Optional
 import torch
 
 import ttnn
-from models.experimental.glm53.tt.common import DRAM, RM, TL, TPContext, WeightLoader
+from models.experimental.glm53.tt.common import DRAM, RM, TL, DecodeLinear, TPContext, WeightLoader
 
 TILE = 32
 KV_BLOCK = 64  # rows per page of the latent cache as fused_lightning_select_kv reads it
@@ -248,6 +248,7 @@ class GLM53MLADecode:
         self.w_uk = load("attn.w_uk", lambda: kv_b()[:, :nope, :][None], shard_dim=1)  # [1, H, nope, kv_lora]
         self.w_uv = load("attn.w_uv", lambda: kv_b()[:, nope:, :].transpose(1, 2)[None], shard_dim=1)  # [1,H,kvl,vd]
         self.w_o = load("attn.w_o", lambda: a("o_proj.weight").t(), dtype=ttnn.bfloat8_b, shard_dim=0)  # [H*vd, D]
+        self.o_mm = DecodeLinear(ctx, self.w_o, ckc=ctx.hifi2, free_src=True)  # bf8 weight: HiFi2 is exact for it
 
         # ---- caches (replicated: every chip attends the same latent rows) ----
         self.kv_cache = ctx.upload(torch.zeros(1, 1, max_seq, kvl + rope), ttnn.bfloat16, RM)
@@ -276,6 +277,8 @@ class GLM53MLADecode:
                 "idx.wk_weights",
                 lambda: torch.cat([a("indexer.wk.weight").t(), a("indexer.weights_proj.weight").t() * w_scale], 1),
             )  # [D, di + hi]
+            self.idx_kw_mm = DecodeLinear(ctx, self.w_idx_kw, ckc=ctx.hifi4, free_src=True)
+            self.idx_q_mm = DecodeLinear(ctx, self.w_idx_q, ckc=ctx.hifi4, free_src=True)
             self.k_norm_w = load("idx.k_norm_w", lambda: a("indexer.k_norm.weight").reshape(1, 1, 1, -1))
             self.k_norm_b = load("idx.k_norm_b", lambda: a("indexer.k_norm.bias").reshape(1, 1, 1, -1))
             self.trans_idx = load("idx.trans_bd", lambda: torch.block_diag(*[trans_mat()] * (rope // TILE)))
@@ -299,7 +302,7 @@ class GLM53MLADecode:
         """This step's indexer: appends the token's key to the key cache and leaves the query / head-weight replicas
         ``fused_lightning_select_kv`` reads in ``self.q_replica`` / ``self.w_replica``."""
         ctx, hi, di = self.ctx, self.idx_heads, self.idx_dim
-        kw = ttnn.matmul(x, self.w_idx_kw, compute_kernel_config=ctx.hifi4, memory_config=DRAM)  # [1,1,32,di+hi]
+        kw = self.idx_kw_mm(x)  # [1,1,32,di+hi]
         k = ttnn.slice(kw, (0, 0, 0, 0), (1, 1, TILE, di))
         k = ttnn.layer_norm(k, epsilon=1e-6, weight=self.k_norm_w, bias=self.k_norm_b, compute_kernel_config=ctx.hifi4)
         k = self._rope_cols(k, step)  # row 0 the token's key
@@ -308,7 +311,7 @@ class GLM53MLADecode:
         w = ttnn.to_layout(ttnn.slice(kw, (0, 0, 0, di), (1, 1, 1, di + hi)), RM)  # [1,1,1,hi]
 
         q_a_tile = ttnn.to_layout(q_a, TL)  # [1,1,1(32),q_lora]
-        q_idx = ttnn.matmul(q_a_tile, self.w_idx_q, compute_kernel_config=ctx.hifi4, memory_config=DRAM)
+        q_idx = self.idx_q_mm(q_a_tile)
         q_idx = ttnn.reshape(ttnn.slice(q_idx, (0, 0, 0, 0), (1, 1, 1, hi * di)), (1, 1, hi, di))  # heads as rows
         q_idx = self._rope_cols(q_idx, step)
         q_idx = ttnn.reshape(ttnn.to_layout(q_idx, RM), (1, hi, 1, di))
@@ -332,10 +335,15 @@ class GLM53MLADecode:
         )
         return ttnn.to_layout(self.selected, TL)  # [1, 1, topk, kv_lora + rope]
 
-    def forward(self, x: ttnn.Tensor, step: DecodeStep) -> ttnn.Tensor:
-        """x [1, 1, 32, D] bf16 TILE (row 0 the token) -> attention output [1, 1, 32, D] (row 0), all-reduced."""
+    def forward(self, x: ttnn.Tensor, step: DecodeStep, reduce: bool = True) -> ttnn.Tensor:
+        """x the normed token: [1, 1, 32, D] bf16 TILE (row 0), or the [1, 1, 1, D] ROW_MAJOR row ``sharded_rmsnorm``
+        writes -> attention output [1, 1, 32, D] TILE (row 0), all-reduced (``reduce``) or this chip's partial."""
         ctx, h = self.ctx, self.heads
-        x_row = ttnn.to_layout(ttnn.slice(x, (0, 0, 0, 0), (1, 1, 1, x.shape[-1])), RM)  # [1,1,1,D]
+        if x.layout == RM:
+            x_row = x  # qkv_decode's input as is; the indexer (full layers only) takes it as a tile row
+            x = ttnn.to_layout(x, TL, memory_config=DRAM) if self.own_indexer else None
+        else:
+            x_row = ttnn.to_layout(ttnn.slice(x, (0, 0, 0, 0), (1, 1, 1, x.shape[-1])), RM)  # [1,1,1,D]
         q, q_a = ttnn.experimental.deepseek.mla.qkv_decode(
             x_row,
             self.w_qkv_a,
@@ -377,5 +385,5 @@ class GLM53MLADecode:
         o_lat = ttnn.permute(ttnn.slice(o_lat, (0, 0, 0, 0), (1, 1, h, self.kvl)), (0, 2, 1, 3))  # [1,h,1,kvl]
         o = ttnn.matmul(o_lat, self.w_uv, compute_kernel_config=ctx.hifi4, memory_config=DRAM)  # [1,h,1,vd]
         o = ttnn.reshape(ttnn.permute(o, (0, 2, 1, 3)), (1, 1, 1, h * self.vd))  # this chip's heads, row 0
-        out = ttnn.matmul(o, self.w_o, compute_kernel_config=ctx.hifi4, memory_config=DRAM)  # partial [1,1,1,D]
-        return ctx.all_reduce(out)
+        out = self.o_mm(o)  # partial [1,1,1(32),D]
+        return ctx.all_reduce(out) if reduce else out

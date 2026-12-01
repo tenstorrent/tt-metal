@@ -16,7 +16,16 @@ from __future__ import annotations
 from typing import Optional
 
 import ttnn
-from models.experimental.glm53.tt.common import DRAM, TPContext, WeightLoader
+from models.experimental.glm53.tt.common import (
+    DRAM,
+    TL,
+    TPContext,
+    WeightLoader,
+    row_all_reduce,
+    row_norm,
+    row_tile_mem,
+    to_row,
+)
 from models.experimental.glm53.tt.decode.attention import DecodeStep, GLM53MLADecode, IndexerState
 from models.experimental.glm53.tt.decode.mlp import GLM53MLP
 from models.experimental.glm53.tt.decode.moe import GLM53MoE
@@ -43,6 +52,7 @@ class GLM53DecoderLayer:
             layer_idx
         )
         self.eps = cfg.rms_norm_eps
+        # [1, 1, 1, D] bf16 TILE gains, as sharded_rmsnorm reads them
         norm = lambda name: load(name, lambda: src[f"{name}.weight"].reshape(1, 1, 1, -1))
         self.input_norm = norm("input_layernorm")
         self.post_norm = norm("post_attention_layernorm")
@@ -60,11 +70,34 @@ class GLM53DecoderLayer:
         else:
             self.mlp = GLM53MLP(ctx, src, "mlp", load, cfg.swiglu_limit, "mlp")
 
+    def forward_row(
+        self, x: ttnn.Tensor, pending: Optional[ttnn.Tensor], step: DecodeStep
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """The decode step on the residual row (DeepSeek V4.1's layout, :func:`~..common.row_mem`).
+
+        ``x`` is the residual row; ``pending`` the previous sublayer's all-reduced output not yet added to it (None at
+        the start). Each norm is ``sharded_rmsnorm`` with that output as its fused residual add (``x += pending`` in
+        place), so the stream never leaves L1 and never pads to 32 rows. Returns ``(x, pending)``: this layer's MLP
+        output is still pending -- the next layer's input norm (or ``flush`` / the final norm) adds it."""
+        ctx, d = self.ctx, x.shape[-1]
+        a = row_norm(x, self.input_norm, self.eps, residual=pending)  # RM row, DRAM: qkv_decode's input
+        r1 = row_all_reduce(ctx, self.attn.forward(a, step, reduce=False))
+        if self.is_moe:
+            m = row_norm(x, self.post_norm, self.eps, residual=r1, layout=TL)  # TILE DRAM, the MoE's input
+        else:  # the DRAM-sharded gate_up's activation spec, in place
+            m = row_norm(x, self.post_norm, self.eps, residual=r1, memory_config=row_tile_mem(ctx, d), layout=TL)
+        return x, row_all_reduce(ctx, self.mlp.decode_partial(m))
+
     def forward(self, x: ttnn.Tensor, step: DecodeStep) -> ttnn.Tensor:
-        """x [1, 1, 32, D] (row 0 the token) -> the layer's output, same layout."""
-        ctx = self.ctx
-        a = ttnn.rms_norm(x, epsilon=self.eps, weight=self.input_norm, compute_kernel_config=ctx.hifi4)
-        h = ttnn.add(x, self.attn.forward(a, step), memory_config=DRAM)  # attn's [1, 1, 1, D] row broadcasts
-        m = ttnn.rms_norm(h, epsilon=self.eps, weight=self.post_norm, compute_kernel_config=ctx.hifi4)
-        y = self.mlp.decode_forward(m, None) if self.is_moe else self.mlp.decode_forward(m)
-        return ttnn.add(h, y, memory_config=DRAM)
+        """x [1, 1, 32, D] TILE (row 0 the token) -> the layer's output, same layout (``forward_row`` on its row)."""
+        xr = to_row(self.ctx, x)
+        xr, pending = self.forward_row(xr, None, step)
+        flush(xr, pending, self.input_norm, self.eps)
+        out = ttnn.to_layout(ttnn.to_memory_config(xr, DRAM), TL, memory_config=DRAM)
+        return out
+
+
+def flush(x: ttnn.Tensor, pending: Optional[ttnn.Tensor], gamma: ttnn.Tensor, eps: float) -> None:
+    """``x += pending`` in place (a fused-residual ``sharded_rmsnorm`` whose norm is discarded)."""
+    if pending is not None:
+        ttnn.deallocate(row_norm(x, gamma, eps, residual=pending))
