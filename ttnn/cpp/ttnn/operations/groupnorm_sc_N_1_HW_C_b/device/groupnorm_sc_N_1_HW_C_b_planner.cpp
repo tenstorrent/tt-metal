@@ -187,7 +187,6 @@ std::optional<GxCandidate> choose_gx(const InterleavedGeom& g, int64_t chunk_tar
 }
 
 Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows) {
-    const auto& tuning = in.tuning;
     const auto& fmt = in.fmt;
     const int64_t N = in.N, HW = in.HW, C = in.C, G = in.G;
     TT_FATAL(HW > 0 && C > 0 && N > 0, "groupnorm_sc_N_1_HW_C_b: empty input (N={}, HW={}, C={})", N, HW, C);
@@ -198,12 +197,8 @@ Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows) {
     const int64_t span_tiles = L / GN_TILE_DIM;
     const int64_t gps = L / Cg;
     const int64_t S = tt::div_up(C, L);
-    int64_t P = static_cast<int64_t>(in.grid_x) * in.grid_y;
-    if (tuning.max_cores.has_value()) {
-        P = std::max<int64_t>(1, std::min<int64_t>(P, *tuning.max_cores));
-    }
-    int64_t chunk_target = tuning.chunk_tiles_target.has_value() ? *tuning.chunk_tiles_target : CHUNK_TILES_TARGET;
-    chunk_target = std::max<int64_t>(1, chunk_target);
+    const int64_t P = static_cast<int64_t>(in.grid_x) * in.grid_y;
+    int64_t chunk_target = CHUNK_TILES_TARGET;
     auto l1_budget = static_cast<int64_t>(in.l1_budget);
     if (in.out_l1) {
         TT_FATAL(in.l1_num_banks > 0, "groupnorm_sc_N_1_HW_C_b: the device reports no L1 banks");
@@ -244,12 +239,7 @@ Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows) {
     if (gn_floor_div(l1_budget - f_resident, chunk_bytes) >= B_max) {
         K_max = std::max(K_max, B_max);
     }
-    int64_t K_alloc = 0;
-    if (!tuning.max_resident_chunks.has_value()) {
-        K_alloc = std::min(B_max, K_max);
-    } else {
-        K_alloc = std::max<int64_t>(0, std::min({static_cast<int64_t>(*tuning.max_resident_chunks), K_max, B_max}));
-    }
+    const int64_t K_alloc = std::min(B_max, K_max);
     const bool stream = B_max > K_alloc;
     f.K_alloc = K_alloc;
     f.stream = stream;
@@ -517,28 +507,13 @@ ShardGeom shard_geom(const PlanInputs& in) {
     return s;
 }
 
-int64_t chunk_cap(const PlanInputs& in, int64_t rows_nominal, int64_t W) {
-    if (!in.tuning.chunk_tiles_target.has_value()) {
-        return rows_nominal;
-    }
-    const int64_t cap = std::max<int64_t>(1, *in.tuning.chunk_tiles_target) / W;
-    TT_FATAL(
-        cap >= 1,
-        "groupnorm_sc_N_1_HW_C_b: chunk_tiles_target {} is below one tile row of {} tiles",
-        *in.tuning.chunk_tiles_target,
-        W);
-    return cap;
-}
-
 Plan plan_sharded(const PlanInputs& in, int64_t gather_rows) {
     const ShardGeom s = shard_geom(in);
     const auto& fmt = in.fmt;
-    const auto& tuning = in.tuning;
     const int64_t R = tt::div_up(gather_rows * s.unit_cores, GN_TILE_DIM);
     const int64_t out_shard_bytes = in.in_place ? 0 : tt::round_up(s.sh * s.sw * fmt.in_elem, L1_BANK_ALIGN);
     const int64_t l1_budget = static_cast<int64_t>(in.l1_budget) - out_shard_bytes;
     const int64_t rows_nominal = tt::div_up(s.sh, s.tr);
-    const int64_t cap = chunk_cap(in, rows_nominal, s.W);
 
     Footprint common;
     common.W = s.W;
@@ -555,7 +530,7 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows) {
 
     int64_t h_ops = 0, max_ring_rows = 0, stage_pages_rm = 0, fp_ops = 0;
     if (s.is_rm) {
-        h_ops = std::min(cap, rows_nominal);
+        h_ops = rows_nominal;
         size_t n_staged = 0;
         for (int64_t y = 0; y < s.gy; ++y) {
             const auto pieces = rm_core_ops(s.seg_rows[y], s.tr, h_ops);
@@ -585,9 +560,9 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows) {
     int64_t rows_core = rows_nominal, h = 0, T = 0, B = 0, K_max = 0, K_alloc = 0, stage_pages = 0, footprint = 0;
     bool ops_path = false;
     if (!s.is_rm) {
-        h = gn_largest_divisor_at_most(rows_core, std::min(cap, rows_core));
+        h = rows_core;
         T = h * s.W;
-        B = rows_core / h;
+        B = 1;
         K_max = K_alloc = B;
         Footprint f = common;
         f.T = T;
@@ -611,8 +586,7 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows) {
                 fmt::format("the static CBs ({} B) exceed the L1 left beside the shards ({} B)", f_fixed, l1_budget));
         }
         K_max = K_part;
-        const auto& ov = tuning.max_resident_chunks;
-        K_alloc = std::min(ov.has_value() ? std::max<int64_t>(0, *ov) : K_part, B);
+        K_alloc = std::min(K_part, B);
         f.K_alloc = K_alloc;
         f.stream = B > K_alloc;
         footprint = footprint_bytes(f, fmt);
@@ -631,24 +605,6 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows) {
         footprint = fp_ops;
         stage_pages = stage_pages_rm;
         ops_path = true;
-        const auto& ov = tuning.max_resident_chunks;
-        const int64_t h_l = gn_largest_divisor_at_most(rows_core, std::min(cap, rows_core));
-        if (ov.has_value() && s.simple && *ov < rows_core / h_l) {
-            h = h_l;
-            T = h * s.W;
-            B = rows_core / h;
-            Footprint f = common;
-            f.T = T;
-            f.K_alloc = 0;
-            f.stream = true;
-            const int64_t K_part = gn_floor_div(l1_budget - footprint_bytes(f, fmt), fmt.in_tile * T);
-            K_max = K_part;
-            K_alloc = std::max<int64_t>(0, std::min<int64_t>(*ov, K_part));
-            stage_pages = 0;
-            f.K_alloc = K_alloc;
-            footprint = footprint_bytes(f, fmt);
-            ops_path = false;
-        }
     }
     if (footprint > l1_budget) {
         refuse(fmt::format("the static CBs ({} B) exceed the L1 left beside the shards ({} B)", footprint, l1_budget));
@@ -711,19 +667,10 @@ Plan plan_for(const PlanInputs& in, int64_t gather_rows) {
 }
 
 Plan solve_uncached(const PlanInputs& in) {
-    const bool exact =
-        in.tuning.exact_moments.has_value() ? *in.tuning.exact_moments : in.fmt.in_dtype == DataType::FLOAT32;
-    std::vector<int64_t> choices;
-    if (in.tuning.gather_rows.has_value()) {
-        choices = {*in.tuning.gather_rows};
-    } else if (exact) {
-        choices = {2, 1};  // GATHER_ROWS_CHOICES
-    } else {
-        choices = {1};
-    }
-    TT_FATAL(
-        exact || (choices.size() == 1 && choices[0] == 1),
-        "groupnorm_sc_N_1_HW_C_b: the hi / lo gathered pair needs the exact moments");
+    // The hi / lo moment combine runs for a Float32 input only; its gathered pair (2 rows per unit core) falls back
+    // to 1 row when the pair does not fit.
+    const bool exact = in.fmt.in_dtype == DataType::FLOAT32;
+    const std::vector<int64_t> choices = exact ? std::vector<int64_t>{2, 1} : std::vector<int64_t>{1};
     for (size_t i = 0; i < choices.size(); ++i) {
         try {
             Plan p = plan_for(in, choices[i]);
@@ -821,8 +768,6 @@ const Plan& solve_plan(const PlanInputs& inputs) {
         }
     }
     Plan plan = solve_uncached(inputs);
-    plan.chunk_zones = inputs.tuning.chunk_zones.value_or(false) &&
-                       plan.B_max + (plan.B_max - std::min(plan.K_alloc, plan.B_max)) <= CHUNK_ZONE_MAX_STEPS;
 
     const std::lock_guard<std::mutex> lock(mutex);
     if (const Plan* cached = find_and_promote(); cached != nullptr) {
@@ -875,8 +820,7 @@ std::vector<CoreWork> distribute_work(const Plan& plan, const PlanInputs& inputs
 
     const ShardGeom s = shard_geom(inputs);
     const auto W = static_cast<int64_t>(plan.W);
-    const int64_t h_ops =
-        plan.is_rm ? std::min(chunk_cap(inputs, tt::div_up(s.sh, s.tr), W), tt::div_up(s.sh, s.tr)) : 0;
+    const int64_t h_ops = plan.is_rm ? tt::div_up(s.sh, s.tr) : 0;
     work.reserve(static_cast<size_t>(s.gx * s.gy));
     for (int64_t y = 0; y < s.gy; ++y) {
         const int64_t yb = y - (y % s.bh);

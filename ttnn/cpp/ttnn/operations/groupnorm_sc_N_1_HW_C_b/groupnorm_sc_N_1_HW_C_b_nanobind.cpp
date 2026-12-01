@@ -10,7 +10,6 @@
 
 #include <cstdint>
 #include <optional>
-#include <string_view>
 
 #include "device/groupnorm_sc_N_1_HW_C_b_device_operation.hpp"
 #include "device/groupnorm_sc_N_1_HW_C_b_device_operation_types.hpp"
@@ -43,47 +42,6 @@ void translate_support_refusal(const std::exception_ptr& exception, void* /*payl
     }
 }
 
-// The Python package, imported on the first call (it is not importable while the extension module initializes) and
-// kept for the process: the import machinery runs once, not on every call. A raw handle under the GIL, never released
-// (no destructor runs after the interpreter has gone); a second import racing the first only adds a reference.
-nb::handle op_package() {
-    static nb::handle package;
-    if (!package.is_valid()) {
-        package = nb::module_::import_("ttnn.operations.groupnorm_sc_N_1_HW_C_b").release();
-    }
-    return package;
-}
-
-// The package's TUNING_OVERRIDES as they are now (tests monkeypatch the dict in place), read on every call. One pass
-// over the dict's own entries: a None value (the default of every key) is skipped before its key is looked at, so a
-// call with no override builds and hashes no key string.
-TuningOverrides read_tuning_overrides() {
-    const nb::gil_scoped_acquire gil;
-    const nb::dict overrides = nb::cast<nb::dict>(op_package().attr("TUNING_OVERRIDES"));
-    TuningOverrides tuning;
-    for (const auto [key, item] : overrides) {
-        if (item.is_none() || !nb::isinstance<nb::str>(key)) {
-            continue;
-        }
-        const std::string_view name = nb::borrow<nb::str>(key).c_str();
-        const nb::object value = nb::borrow(item);
-        if (name == "max_resident_chunks") {
-            tuning.max_resident_chunks = nb::cast<int64_t>(nb::int_(value));
-        } else if (name == "chunk_tiles_target") {
-            tuning.chunk_tiles_target = nb::cast<int64_t>(nb::int_(value));
-        } else if (name == "max_cores") {
-            tuning.max_cores = nb::cast<int64_t>(nb::int_(value));
-        } else if (name == "exact_moments") {
-            tuning.exact_moments = PyObject_IsTrue(value.ptr()) == 1;
-        } else if (name == "gather_rows") {
-            tuning.gather_rows = nb::cast<int64_t>(nb::int_(value));
-        } else if (name == "chunk_zones") {
-            tuning.chunk_zones = PyObject_IsTrue(value.ptr()) == 1;
-        }
-    }
-    return tuning;
-}
-
 // validate()'s shape-class gate: the planner the op runs, without a launch. Raises the op's refusals; returns the
 // solved plan's scalars.
 nb::dict plan_groupnorm(
@@ -94,8 +52,7 @@ nb::dict plan_groupnorm(
     double eps,
     bool in_place,
     const std::optional<MemoryConfig>& memory_config) {
-    GroupnormScN1HwCbParams params =
-        check_support(input_tensor, num_groups, gamma, beta, eps, in_place, memory_config);
+    GroupnormScN1HwCbParams params = check_support(input_tensor, num_groups, gamma, beta, eps, in_place, memory_config);
     const std::optional<Tensor> no_output;
     params.l1_budget = l1_budget_before_output(input_tensor, no_output);
     const GroupnormScN1HwCbInputs tensors{.input = input_tensor, .gamma = gamma, .beta = beta, .output = no_output};
@@ -156,7 +113,6 @@ nb::dict plan_groupnorm(
 
 void bind_groupnorm_sc_N_1_HW_C_b_operation(nb::module_& mod) {
     nb::register_exception_translator(&translate_support_refusal);
-    set_tuning_provider(&read_tuning_overrides);
 
     ttnn::bind_function<"groupnorm_sc_N_1_HW_C_b">(
         mod,

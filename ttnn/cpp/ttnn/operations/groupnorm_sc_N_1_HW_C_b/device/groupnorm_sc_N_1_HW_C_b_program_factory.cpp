@@ -78,19 +78,7 @@ CoreRangeSet merged(const std::vector<CoreCoord>& cores) {
     return CoreRangeSet(ranges).merge_ranges();
 }
 
-TuningProvider& tuning_provider() {
-    static TuningProvider provider = nullptr;
-    return provider;
-}
-
 }  // namespace
-
-void set_tuning_provider(TuningProvider provider) { tuning_provider() = provider; }
-
-TuningOverrides current_tuning() {
-    const TuningProvider provider = tuning_provider();
-    return provider != nullptr ? provider() : TuningOverrides{};
-}
 
 uint64_t l1_budget_before_output(const Tensor& input, const std::optional<Tensor>& output) {
     // The Python measured the budget before the output existed. The entry runs before the prim allocates one, so only
@@ -123,7 +111,6 @@ planner::PlanInputs plan_inputs(const GroupnormScN1HwCbParams& attrs, const Grou
         .grid_y = static_cast<uint32_t>(grid.y),
         .l1_budget = attrs.l1_budget,
         .l1_num_banks = attrs.out_l1 ? static_cast<uint32_t>(device->allocator()->get_num_banks(BufferType::L1)) : 0u,
-        .tuning = attrs.tuning,
     };
     const auto& mc = input.memory_config();
     if (input.is_sharded() && mc.shard_spec().has_value()) {
@@ -261,7 +248,6 @@ ProgramDescriptor GroupnormScN1HwCbProgramFactory::create_descriptor(
     Buffer* gamma_buf = t.gamma.has_value() ? t.gamma->buffer() : nullptr;
     Buffer* beta_buf = t.beta.has_value() ? t.beta->buffer() : nullptr;
     const uint32_t vc_last = plan.vc_last != 0 ? plan.vc_last : map_period;
-    const uint32_t chunk_zones = plan.chunk_zones ? 1 : 0;
 
     std::vector<uint32_t> reader_ct(args::reader_ct::COUNT);
     reader_ct[args::reader_ct::W] = W;
@@ -277,7 +263,6 @@ ProgramDescriptor GroupnormScN1HwCbProgramFactory::create_descriptor(
     reader_ct[args::reader_ct::IN_PAGE_BYTES] = in_page_bytes;
     reader_ct[args::reader_ct::MAP_PERIOD] = map_period;
     reader_ct[args::reader_ct::SHARDED] = sharded ? 1 : 0;
-    reader_ct[args::reader_ct::CHUNK_ZONES] = chunk_zones;
     reader_ct[args::reader_ct::HAS_STAGE] = has_stage ? 1 : 0;
     reader_ct[args::reader_ct::OPS] = plan.ops_path ? 1 : 0;
     reader_ct[args::reader_ct::IN_TILE_BYTES] = in_tile;
@@ -304,7 +289,6 @@ ProgramDescriptor GroupnormScN1HwCbProgramFactory::create_descriptor(
         ct[args::compute_ct::R] = R;
         ct[args::compute_ct::SHARDED] = sharded ? 1 : 0;
         ct[args::compute_ct::IS_ROOT] = is_root ? 1 : 0;
-        ct[args::compute_ct::CHUNK_ZONES] = chunk_zones;
         ct[args::compute_ct::NU] = NU;
         ct[args::compute_ct::MAP_PERIOD] = map_period;
         ct[args::compute_ct::COL_MASK] = plan.col_mask ? 1 : 0;
@@ -328,7 +312,6 @@ ProgramDescriptor GroupnormScN1HwCbProgramFactory::create_descriptor(
         ct[args::writer_ct::IS_ROOT] = is_root ? 1 : 0;
         ct[args::writer_ct::IS_RM] = is_rm ? 1 : 0;
         ct[args::writer_ct::SHARDED] = sharded ? 1 : 0;
-        ct[args::writer_ct::CHUNK_ZONES] = chunk_zones;
         ct[args::writer_ct::NU] = NU;
         ct[args::writer_ct::HAS_STAGE] = has_stage ? 1 : 0;
         ct[args::writer_ct::OPS] = plan.ops_path ? 1 : 0;

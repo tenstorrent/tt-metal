@@ -19,7 +19,7 @@ import torch
 import ttnn
 
 from eval.golden_tests.groupnorm_sc_N_1_HW_C_b.helpers import block_shard_memory_config
-from ttnn.operations.groupnorm_sc_N_1_HW_C_b import TUNING_OVERRIDES, groupnorm_sc_N_1_HW_C_b
+from ttnn.operations.groupnorm_sc_N_1_HW_C_b import groupnorm_sc_N_1_HW_C_b
 
 BF16, F32, B8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
 TILE, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
@@ -75,15 +75,24 @@ def _native_sharded(device, x, G, gamma, beta, grid_xy, layout, inplace):
     gx, gy = grid_xy
     grid = ttnn.CoreGrid(y=gy, x=gx)
     mask = ttnn.from_torch(
-        _to_torch(ttnn.create_group_norm_input_mask(C, G, grid.y)), dtype=B8, layout=TILE, device=device,
+        _to_torch(ttnn.create_group_norm_input_mask(C, G, grid.y)),
+        dtype=B8,
+        layout=TILE,
+        device=device,
         memory_config=DRAM,
     )
     tg = ttnn.from_torch(
-        _to_torch(ttnn.create_group_norm_weight_bias_rm(gamma, C, grid.y)), dtype=BF16, layout=RM, device=device,
+        _to_torch(ttnn.create_group_norm_weight_bias_rm(gamma, C, grid.y)),
+        dtype=BF16,
+        layout=RM,
+        device=device,
         memory_config=DRAM,
     )
     tb = ttnn.from_torch(
-        _to_torch(ttnn.create_group_norm_weight_bias_rm(beta, C, grid.y)), dtype=BF16, layout=RM, device=device,
+        _to_torch(ttnn.create_group_norm_weight_bias_rm(beta, C, grid.y)),
+        dtype=BF16,
+        layout=RM,
+        device=device,
         memory_config=DRAM,
     )
     cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
@@ -117,20 +126,16 @@ def _quantize(x, dtype):
     return x.to(torch.bfloat16).float()
 
 
-def _generated(device, x, G, gamma, beta, *, dtype, layout, mem, grid, in_place, tuning):
+def _generated(device, x, G, gamma, beta, *, dtype, layout, mem, grid, in_place, check_regime=None, regime=()):
     C = x.shape[-1]
     tg = ttnn.from_torch(gamma.reshape(1, 1, 1, C), dtype=BF16, layout=RM, device=device, memory_config=DRAM)
     tb = ttnn.from_torch(beta.reshape(1, 1, 1, C), dtype=BF16, layout=RM, device=device, memory_config=DRAM)
     if grid is not None:
         mem = block_shard_memory_config(tuple(x.shape), grid, layout=layout, dtype=dtype, device=device)
     x_tt = ttnn.from_torch(x, dtype=dtype, layout=layout, device=device, memory_config=mem)
-    saved = dict(TUNING_OVERRIDES)
-    TUNING_OVERRIDES.update(tuning)
-    try:
-        out = groupnorm_sc_N_1_HW_C_b(x_tt, G, gamma=tg, beta=tb, eps=EPS, in_place=in_place)
-    finally:
-        TUNING_OVERRIDES.clear()
-        TUNING_OVERRIDES.update(saved)
+    if check_regime is not None:
+        check_regime(regime, x_tt, G, gamma=tg, beta=tb, eps=EPS, in_place=in_place)
+    out = groupnorm_sc_N_1_HW_C_b(x_tt, G, gamma=tg, beta=tb, eps=EPS, in_place=in_place)
     return ttnn.to_torch(out).float()
 
 
@@ -179,11 +184,13 @@ PATHS = [
         lambda dev, x, g, b: _native_dram(dev, x, 32, g, b),
     ),
     (
-        "dram_streaming_4096x320",  # no resident tail: every chunk streamed in pass 1 and re-read in pass 2
-        (1, 1, 4096, 320),
-        32,
-        dict(tuning=dict(max_resident_chunks=0, chunk_tiles_target=10)),
-        lambda dev, x, g, b: _native_dram(dev, x, 32, g, b),
+        # No resident tail: every chunk streamed in pass 1 and re-read in pass 2. Sized for the default plan on a
+        # 110-core Blackhole grid; the test asserts the planned regime.
+        "dram_streaming_2x4096x1760",
+        (2, 1, 4096, 1760),
+        2,
+        dict(regime={"stream"}),
+        lambda dev, x, g, b: _native_dram(dev, x, 2, g, b),
     ),
     (
         "hw_non_aligned_200x1024",
@@ -222,7 +229,7 @@ def _cases():
 
 
 @pytest.mark.parametrize("shape, G, placement, native, mean", list(_cases()))
-def test_large_mean_vs_native_welford(device, shape, G, placement, native, mean):
+def test_large_mean_vs_native_welford(device, assert_regime, shape, G, placement, native, mean):
     C = shape[-1]
     torch.manual_seed(1)
     gamma = torch.randn(C).to(torch.bfloat16)
@@ -244,12 +251,15 @@ def test_large_mean_vs_native_welford(device, shape, G, placement, native, mean)
         mem=placement.get("mem", DRAM),
         grid=placement.get("grid"),
         in_place=placement.get("in_place", False),
-        tuning=placement.get("tuning", {}),
+        check_regime=assert_regime if "regime" in placement else None,
+        regime=placement.get("regime", ()),
     )
     err_generated = _rel_rms(generated, expected)
     err_native = _rel_rms(native(device, x if dtype == F32 else x.to(torch.bfloat16), gamma, beta), expected)
     print(f"\nmean={mean:g}: rel RMS generated={err_generated:.5f} native welford={err_native:.5f}")
-    assert err_generated <= err_native * SLACK, f"generated {err_generated:.5f} > {SLACK} x native welford {err_native:.5f}"
+    assert (
+        err_generated <= err_native * SLACK
+    ), f"generated {err_generated:.5f} > {SLACK} x native welford {err_native:.5f}"
 
 
 # C % 32 != 0 (the COL_MASK lane select after the shift correction): native rejects it (an assertion), so the bar is
@@ -266,9 +276,7 @@ def test_large_mean_c_non_aligned_flat(device, mean):
     for m in (0.0, mean):
         torch.manual_seed(0)
         x = (torch.randn(shape) + m).to(torch.bfloat16)
-        out = _generated(
-            device, x, G, gamma, beta, dtype=BF16, layout=TILE, mem=DRAM, grid=None, in_place=False, tuning={}
-        )
+        out = _generated(device, x, G, gamma, beta, dtype=BF16, layout=TILE, mem=DRAM, grid=None, in_place=False)
         errs[m] = _rel_rms(out, _reference(x, G, gamma, beta))
     print(f"\nc_non_aligned 512x200 G8: rel RMS mean 0 {errs[0.0]:.5f}, mean {mean:g} {errs[mean]:.5f}")
     assert errs[mean] <= 1.5 * errs[0.0], f"mean {mean:g}: {errs[mean]:.5f} > 1.5 x mean-0 {errs[0.0]:.5f}"

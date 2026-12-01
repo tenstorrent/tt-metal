@@ -26,7 +26,6 @@ constexpr uint32_t D_OUT = 2;                // output chunks at minimum (writer
 constexpr uint32_t OUT_READER_CHUNKS = 1;
 constexpr uint32_t OUT_SEQ_PAGES = 8;
 constexpr uint32_t OUT_SEQ_PAGE_BYTES = 16;
-constexpr uint32_t CHUNK_ZONE_MAX_STEPS = 16;
 constexpr uint32_t L1_BANK_ALIGN = 64;  // l1_interleaved_bank_bytes / out shard alignment
 
 // The byte layout the kernels use, from the args header they include.
@@ -52,8 +51,8 @@ struct Formats {
     bool operator==(const Formats&) const = default;
 };
 
-// Everything the solve reads: the tensors' geometry and formats, the caller's choices, the tuning and the device's
-// L1 budget. Integers only, so equal inputs memoize to one plan.
+// Everything the solve reads: the tensors' geometry and formats, the caller's choices and the device's L1 budget.
+// Integers only, so equal inputs memoize to one plan.
 struct PlanInputs {
     uint32_t N = 0, HW = 0, C = 0, G = 0;
     bool is_rm = false;
@@ -74,7 +73,6 @@ struct PlanInputs {
     uint32_t shard_h = 0, shard_w = 0;
     uint32_t shard_x0 = 0, shard_y0 = 0, shard_bw = 0, shard_bh = 0;  // bounding box of the shard grid
     uint32_t shard_num_cores = 0;                                     // spec.grid.num_cores()
-    TuningOverrides tuning;
     bool operator==(const PlanInputs&) const = default;
 };
 
@@ -104,7 +102,6 @@ struct Plan {
     uint32_t pilot_cols = 1;
     uint32_t gather_rows = 1;
     bool exact_moments = false;
-    bool chunk_zones = false;  // the reader / writer / compute CHUNK_ZONES arg
     Formats fmt;
 };
 

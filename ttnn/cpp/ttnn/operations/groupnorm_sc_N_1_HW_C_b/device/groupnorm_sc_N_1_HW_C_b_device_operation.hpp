@@ -42,7 +42,7 @@ struct GroupnormScN1HwCbDeviceOperation {
 };
 
 // Python validate() up to the planner: structural ValueErrors (std::invalid_argument), then UnsupportedAxisValue /
-// ExcludedCell. Returns the resolved attributes (output memory config, out_l1, the current tuning).
+// ExcludedCell. Returns the resolved attributes (output memory config, out_l1).
 GroupnormScN1HwCbParams check_support(
     const Tensor& input,
     int64_t num_groups,

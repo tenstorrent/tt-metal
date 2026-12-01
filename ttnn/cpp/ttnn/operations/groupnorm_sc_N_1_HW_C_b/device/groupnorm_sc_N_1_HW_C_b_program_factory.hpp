@@ -28,12 +28,6 @@ uint64_t l1_budget_before_output(const Tensor& input, const std::optional<Tensor
 // compute_program_hash, validation and create_descriptor.
 planner::PlanInputs plan_inputs(const GroupnormScN1HwCbParams& attrs, const GroupnormScN1HwCbInputs& t);
 
-// The current TUNING_OVERRIDES: the binding installs a provider that reads the Python package's dict on every call;
-// without one, every override is nullopt.
-using TuningProvider = TuningOverrides (*)();
-void set_tuning_provider(TuningProvider provider);
-TuningOverrides current_tuning();
-
 // One program for every variant (interleaved DRAM / L1, block / height sharded, TILE / RM).
 //   create_descriptor  cache miss: looks the plan up (solve_plan), builds the work list, CBs, kernels, semaphores and
 //                      the stats Mcast. Every program of the cache entry comes from it; the cache hit is the mesh

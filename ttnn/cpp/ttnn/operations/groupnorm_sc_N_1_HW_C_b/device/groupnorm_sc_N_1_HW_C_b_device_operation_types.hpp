@@ -12,18 +12,6 @@
 
 namespace ttnn::operations::groupnorm_sc_N_1_HW_C_b {
 
-// The Python package's TUNING_OVERRIDES, read by the binding on every call (tests monkeypatch it). nullopt = the
-// derived default. Every value can change the plan, so all of them are structural (hashed through the plan inputs).
-struct TuningOverrides {
-    std::optional<int64_t> max_resident_chunks;
-    std::optional<int64_t> chunk_tiles_target;
-    std::optional<int64_t> max_cores;
-    std::optional<bool> exact_moments;   // None: a Float32 input only
-    std::optional<int64_t> gather_rows;  // 1 or 2 (exact plans only)
-    std::optional<bool> chunk_zones;     // profiling: per-chunk device zones
-    bool operator==(const TuningOverrides&) const = default;
-};
-
 struct GroupnormScN1HwCbParams {
     uint32_t num_groups = 1;
     // Left out of the program key: it reaches compute as the per-core EPS_BITS slot (fp32 bits of the double), which
@@ -34,7 +22,6 @@ struct GroupnormScN1HwCbParams {
     tt::tt_metal::MemoryConfig output_memory_config;
     // Interleaved input with an L1 interleaved output (out_mem = L1_INTERLEAVED).
     bool out_l1 = false;
-    TuningOverrides tuning;
     // planner::l1_cb_budget(), measured by the entry before the prim allocates the output, as the Python measured it
     // (l1_budget_before_output). A plan input, never hashed: the key holds the plan.
     uint64_t l1_budget = 0;

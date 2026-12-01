@@ -24,26 +24,6 @@ import ttnn
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
 # ---------------------------------------------------------------------------
-# Tuning overrides (module-level, mutated in place; never rebound)
-# ---------------------------------------------------------------------------
-#
-# None = use the derived default. The C++ op reads this dict on every call (its binding's tuning provider) and
-# folds it into the plan and the program key, so a monkeypatched value always takes effect.
-TUNING_OVERRIDES = {
-    "max_resident_chunks": None,
-    "chunk_tiles_target": None,
-    "max_cores": None,
-    # Exact (hi / lo) moment combine, Refinement 13 debug; None = a Float32 input only (program descriptor
-    # GATHER_ROWS_CHOICES comment). Gathered rows per unit core (1 or 2; exact plans only); None = 2 where it fits,
-    # else 1. Tests of the precision paths and the fallback.
-    "exact_moments": None,
-    "gather_rows": None,
-    # Profiling only: compile the per-chunk device zones in (perf_instrumentation.hpp). No effect without the profiler.
-    "chunk_zones": None,
-}
-
-
-# ---------------------------------------------------------------------------
 # 1. INPUT_TAGGERS (verbatim from the task statement)
 # ---------------------------------------------------------------------------
 
@@ -350,7 +330,7 @@ def validate(input_tensor, num_groups, *, gamma=None, beta=None, eps=1e-5, in_pl
 
 # ---------------------------------------------------------------------------
 # Public entry point: the registered C++ operation (ttnn/cpp/ttnn/operations/groupnorm_sc_N_1_HW_C_b). It checks
-# this contract, plans, and reads TUNING_OVERRIDES on every call.
+# this contract and plans.
 # ---------------------------------------------------------------------------
 
 groupnorm_sc_N_1_HW_C_b = ttnn.groupnorm_sc_N_1_HW_C_b
