@@ -418,7 +418,7 @@ def log_stamps(st, head, what):
     for coord in sorted(stamps):
         s = stamps[coord] + [int(head.mt.core_words(words[coord], head.hub)[15])]
         d = [((v - s[0]) & 0xFFFFFFFF) / 1000.0 for v in s]
-        mb = EF.COLS * EF.ITEM / 1e6
+        mb = EF.COLS * EF.K_TILES * head.w_tile / 1e6  # (the stream's bytes a chip: 47.2 MB as BF16, 25.1 as BFP8)
         units = d[3] - d[2]
         logger.info(
             f"HY4_MK11 fused ends HEAD {what} stamps chip {coord}: x arrived {d[1]:.1f} us, units released {d[2]:.1f}, every list in "

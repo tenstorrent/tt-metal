@@ -445,7 +445,7 @@ class DecodeModel:
             self.mtp_state = st.layers[self.layers]
             assert len(st.layers) == self.layers + 1 and not self.mtp_state.full
             self.mtp_state.head_next = self.heads_resident
-            # HY4_DRAFT_HEAD_BFP8=1 (off by default): the DRAFT head streams a BFP8 copy of the LM head (23.6 MB a
+            # HY4_DRAFT_HEAD_BFP8=1 (off by default): the DRAFT head streams a BFP8 copy of the LM head (25.1 MB a
             # chip beside the BF16 stream's 47.2; converted on the host: nearest, ties to even) instead of the BF16
             # stream: half the bytes of the stage that takes a draft head's time (the lists: the stream at the DRAM's
             # rate). Only drafts come from it: a draft is verified by the next pass's HEAD on the BF16 stream, so no
