@@ -1,0 +1,536 @@
+{
+ "file": "/home/smarton/fasth3/data/t1037/dl-weights/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
+ "prefix": "",
+ "metadata_keys": [],
+ "tensors": 262,
+ "dtypes": {
+  "F16": 262
+ },
+ "params": 182140312,
+ "bytes_fp16": 364280624,
+ "in_blocks": [
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb"
+ ],
+ "out_blocks": [
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb",
+  "ResBlockEmb"
+ ],
+ "temporal_kernels": [
+  1,
+  5
+ ],
+ "temporal_calls": [
+  6,
+  6
+ ],
+ "temporal_every_assumed": 2,
+ "context_frames_each_side": 24,
+ "in_hw": [
+  32,
+  56
+ ],
+ "out_hw": [
+  48,
+  84
+ ],
+ "frames": 72,
+ "chunk": 32,
+ "chunks_start_end_lo_hi": [
+  [
+   0,
+   32,
+   0,
+   56
+  ],
+  [
+   32,
+   64,
+   8,
+   72
+  ],
+  [
+   64,
+   72,
+   40,
+   72
+  ]
+ ],
+ "frame_passes": 152,
+ "frame_passes_per_frame": 2.111,
+ "gmac_a_frame_pass": 530.5,
+ "gmac_a_clip_chunked": 80636.0,
+ "gmac_a_clip_single_pass": 38196.0,
+ "share_by_kind": [
+  {
+   "kind": "resizer.conv_in",
+   "stage": "first-pass size",
+   "gmac_a_frame": 0.25,
+   "share": 0.0005
+  },
+  {
+   "kind": "resizer.conv_out",
+   "stage": "full size",
+   "gmac_a_frame": 0.56,
+   "share": 0.0011
+  },
+  {
+   "kind": "ResBlockEmb",
+   "stage": "first-pass size",
+   "gmac_a_frame": 158.54,
+   "share": 0.2989
+  },
+  {
+   "kind": "ResBlockEmb",
+   "stage": "full size",
+   "gmac_a_frame": 356.73,
+   "share": 0.6724
+  },
+  {
+   "kind": "TemporalConv",
+   "stage": "first-pass size",
+   "gmac_a_frame": 4.44,
+   "share": 0.0084
+  },
+  {
+   "kind": "TemporalConv",
+   "stage": "full size",
+   "gmac_a_frame": 9.99,
+   "share": 0.0188
+  }
+ ],
+ "rows": [
+  {
+   "group": "resizer.conv_in",
+   "kind": "",
+   "tensors": 2,
+   "params": 138880,
+   "convs": [
+    "640x24x3x3"
+   ],
+   "positions": 1792,
+   "calls_a_frame": 1,
+   "stage": "first-pass size",
+   "gmac_a_frame": 0.248
+  },
+  {
+   "group": "resizer.conv_out",
+   "kind": "",
+   "tensors": 2,
+   "params": 138264,
+   "convs": [
+    "24x640x3x3"
+   ],
+   "positions": 4032,
+   "calls_a_frame": 1,
+   "stage": "full size",
+   "gmac_a_frame": 0.557
+  },
+  {
+   "group": "resizer.embed",
+   "kind": "",
+   "tensors": 4,
+   "params": 28928,
+   "convs": [],
+   "positions": 0,
+   "calls_a_frame": 1,
+   "stage": "once a call",
+   "gmac_a_frame": 0.0
+  },
+  {
+   "group": "in_blocks.00",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 1792,
+   "calls_a_frame": 1,
+   "stage": "first-pass size",
+   "gmac_a_frame": 13.212
+  },
+  {
+   "group": "in_blocks.01",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 1792,
+   "calls_a_frame": 1,
+   "stage": "first-pass size",
+   "gmac_a_frame": 13.212
+  },
+  {
+   "group": "in_blocks.10",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 1792,
+   "calls_a_frame": 1,
+   "stage": "first-pass size",
+   "gmac_a_frame": 13.212
+  },
+  {
+   "group": "in_blocks.11",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 1792,
+   "calls_a_frame": 1,
+   "stage": "first-pass size",
+   "gmac_a_frame": 13.212
+  },
+  {
+   "group": "in_blocks.02",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 1792,
+   "calls_a_frame": 1,
+   "stage": "first-pass size",
+   "gmac_a_frame": 13.212
+  },
+  {
+   "group": "in_blocks.03",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 1792,
+   "calls_a_frame": 1,
+   "stage": "first-pass size",
+   "gmac_a_frame": 13.212
+  },
+  {
+   "group": "in_blocks.04",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 1792,
+   "calls_a_frame": 1,
+   "stage": "first-pass size",
+   "gmac_a_frame": 13.212
+  },
+  {
+   "group": "in_blocks.05",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 1792,
+   "calls_a_frame": 1,
+   "stage": "first-pass size",
+   "gmac_a_frame": 13.212
+  },
+  {
+   "group": "in_blocks.06",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 1792,
+   "calls_a_frame": 1,
+   "stage": "first-pass size",
+   "gmac_a_frame": 13.212
+  },
+  {
+   "group": "in_blocks.07",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 1792,
+   "calls_a_frame": 1,
+   "stage": "first-pass size",
+   "gmac_a_frame": 13.212
+  },
+  {
+   "group": "in_blocks.08",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 1792,
+   "calls_a_frame": 1,
+   "stage": "first-pass size",
+   "gmac_a_frame": 13.212
+  },
+  {
+   "group": "in_blocks.09",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 1792,
+   "calls_a_frame": 1,
+   "stage": "first-pass size",
+   "gmac_a_frame": 13.212
+  },
+  {
+   "group": "resizer.norm_out",
+   "kind": "",
+   "tensors": 2,
+   "params": 1280,
+   "convs": [],
+   "positions": 4032,
+   "calls_a_frame": 1,
+   "stage": "full size",
+   "gmac_a_frame": 0.0
+  },
+  {
+   "group": "out_blocks.00",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 4032,
+   "calls_a_frame": 1,
+   "stage": "full size",
+   "gmac_a_frame": 29.727
+  },
+  {
+   "group": "out_blocks.01",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 4032,
+   "calls_a_frame": 1,
+   "stage": "full size",
+   "gmac_a_frame": 29.727
+  },
+  {
+   "group": "out_blocks.10",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 4032,
+   "calls_a_frame": 1,
+   "stage": "full size",
+   "gmac_a_frame": 29.727
+  },
+  {
+   "group": "out_blocks.11",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 4032,
+   "calls_a_frame": 1,
+   "stage": "full size",
+   "gmac_a_frame": 29.727
+  },
+  {
+   "group": "out_blocks.02",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 4032,
+   "calls_a_frame": 1,
+   "stage": "full size",
+   "gmac_a_frame": 29.727
+  },
+  {
+   "group": "out_blocks.03",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 4032,
+   "calls_a_frame": 1,
+   "stage": "full size",
+   "gmac_a_frame": 29.727
+  },
+  {
+   "group": "out_blocks.04",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 4032,
+   "calls_a_frame": 1,
+   "stage": "full size",
+   "gmac_a_frame": 29.727
+  },
+  {
+   "group": "out_blocks.05",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 4032,
+   "calls_a_frame": 1,
+   "stage": "full size",
+   "gmac_a_frame": 29.727
+  },
+  {
+   "group": "out_blocks.06",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 4032,
+   "calls_a_frame": 1,
+   "stage": "full size",
+   "gmac_a_frame": 29.727
+  },
+  {
+   "group": "out_blocks.07",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 4032,
+   "calls_a_frame": 1,
+   "stage": "full size",
+   "gmac_a_frame": 29.727
+  },
+  {
+   "group": "out_blocks.08",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 4032,
+   "calls_a_frame": 1,
+   "stage": "full size",
+   "gmac_a_frame": 29.727
+  },
+  {
+   "group": "out_blocks.09",
+   "kind": "ResBlockEmb",
+   "tensors": 10,
+   "params": 7541760,
+   "convs": [
+    "640x640x3x3",
+    "640x640x3x3"
+   ],
+   "positions": 4032,
+   "calls_a_frame": 1,
+   "stage": "full size",
+   "gmac_a_frame": 29.727
+  },
+  {
+   "group": "temporal_blocks.0",
+   "kind": "TemporalConv",
+   "tensors": 6,
+   "params": 415360,
+   "convs": [
+    "640x1x5x1x1",
+    "640x640x1x1x1"
+   ],
+   "positions": 1792,
+   "calls_a_frame": 6,
+   "stage": "first-pass size",
+   "gmac_a_frame": 4.438
+  },
+  {
+   "group": "temporal_blocks.1",
+   "kind": "TemporalConv",
+   "tensors": 6,
+   "params": 415360,
+   "convs": [
+    "640x1x5x1x1",
+    "640x640x1x1x1"
+   ],
+   "positions": 4032,
+   "calls_a_frame": 6,
+   "stage": "full size",
+   "gmac_a_frame": 9.986
+  }
+ ]
+}

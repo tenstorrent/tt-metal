@@ -1,0 +1,6 @@
+12-01 08:29 PST worker starts
+12-01 08:34 PST export starts
+12-01 08:34 PST export ended: {"id": "v1tm025-2p-tri-fl-ca-s6", "name": "2p-tri-fl-ca-s6", "file": "v1tm025", "frames": 243, "width": 1344, "height": 768, "fps": 24.0, "crc32": "11ceb999", "job": "917", "lossless": "/home/smarton/fasth3/data/t1100/exports/v1tm025-2p-tri-fl-ca-s6.qp0.mp4", "clip": "/home/smarton/fasth3/data/t1100
+12-01 08:34 PST measures start
+12-01 08:43 PST measures ended: bicubic: THE LEARNED UPSCALER IS NEEDED trilinear: THE LEARNED UPSCALER IS NEEDED 
+12-01 08:43 PST worker ends: 0 (done)
