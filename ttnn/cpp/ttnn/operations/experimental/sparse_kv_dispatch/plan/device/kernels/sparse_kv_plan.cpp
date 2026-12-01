@@ -42,6 +42,9 @@ constexpr uint32_t cores = get_named_compile_time_arg_val("cores");
 constexpr uint32_t total_chunks = get_named_compile_time_arg_val("total_chunks");  // 512-row chunks of the bitmap
 constexpr auto split_source = static_cast<PlanSplitSource>(get_named_compile_time_arg_val("split_source"));
 constexpr bool has_split = split_source != kPlanNoSplit;
+// The plan runs only for chunks starting at or after this row (0: always), read from the chunk start.
+constexpr uint32_t active_from = get_named_compile_time_arg_val("active_from");
+static_assert(active_from == 0 || has_split, "active_from needs the chunk start");
 constexpr uint32_t bitmap_words = get_named_compile_time_arg_val("bitmap_words");
 constexpr uint32_t bucket_cap = get_named_compile_time_arg_val("bucket_cap");  // indices per (from, to) scatter bucket
 constexpr uint32_t range_blocks =
@@ -297,6 +300,9 @@ struct PlanWorker {
 
         // 1. Scatter, map the dirty chunks and push the second half of the dirty copies.
         wait_for_step(kStepScatter);
+        if (plan_skipped(sem_step)) {
+            return;
+        }
         scatter_and_map(worker);
         push(brisc_reducers, cores);
         post(sem_done(worker), kPushed);  // report only: BRISC waits for it
@@ -401,6 +407,20 @@ struct PlanWorker {
     // BRISC (worker 0): drives the steps, the NoC loads, the cross-core exchanges and the table writes.
     void run_driver() {
         constexpr uint32_t worker = 0;
+        if constexpr (active_from != 0) {
+            // A chunk before active_from needs no plan: release the workers to return.
+            uint32_t start = split_arg;
+            if constexpr (split_source == kPlanSplitTensor) {
+                const auto split = TensorAccessor(split_args, split_arg);
+                noc_async_read(split.get_noc_addr(0), misc_l1 + kPlanMiscSplit * word_bytes, sizeof(uint32_t));
+                noc_async_read_barrier();
+                start = *reinterpret_cast<volatile uint32_t*>(misc_l1 + kPlanMiscSplit * word_bytes);
+            }
+            if (start < active_from) {
+                post(sem_step, kStepSkip);
+                return;
+            }
+        }
         // Load indices while the NoC clears the bitmap. Workers can bucket indices before the clears finish.
         for_each_run([&](uint32_t index_row, uint32_t col, uint32_t pos, uint32_t len) {
             noc_async_read(

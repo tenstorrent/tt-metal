@@ -91,6 +91,9 @@ void SparseKvPlanDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         !(attrs.chunk_start.has_value() && args.chunk_start_tensor.has_value()),
         "sparse_kv_plan takes chunk_start or chunk_start_tensor, not both");
+    TT_FATAL(
+        attrs.active_from == 0 || attrs.chunk_start.has_value() || args.chunk_start_tensor.has_value(),
+        "sparse_kv_plan active_from needs chunk_start or chunk_start_tensor");
     if (args.chunk_start_tensor.has_value()) {
         const auto& start = *args.chunk_start_tensor;
         TT_FATAL(
@@ -109,7 +112,7 @@ ttsl::hash::hash_t SparseKvPlanDeviceOperation::compute_program_hash(
     const operation_attributes_t& attrs, const tensor_args_t& args) {
     // A host chunk start is a runtime arg: only whether there is one, and in which form, shapes the program.
     return tt::tt_metal::operation::hash_operation<SparseKvPlanDeviceOperation>(
-        attrs.stripe_chunk, attrs.max_rows, attrs.chunk_start.has_value(), args);
+        attrs.stripe_chunk, attrs.max_rows, attrs.chunk_start.has_value(), attrs.active_from, args);
 }
 
 SparseKvPlanDeviceOperation::spec_return_value_t SparseKvPlanDeviceOperation::compute_output_specs(
@@ -151,10 +154,12 @@ std::vector<Tensor> sparse_kv_plan(
     uint32_t stripe_chunk,
     uint32_t max_rows,
     std::optional<uint32_t> chunk_start,
-    const std::optional<Tensor>& chunk_start_tensor) {
+    const std::optional<Tensor>& chunk_start_tensor,
+    uint32_t active_from) {
     using Op = ttnn::operations::experimental::sparse_kv_dispatch::SparseKvPlanDeviceOperation;
     return ttnn::device_operation::launch<Op>(
-        Op::operation_attributes_t{.stripe_chunk = stripe_chunk, .max_rows = max_rows, .chunk_start = chunk_start},
+        Op::operation_attributes_t{
+            .stripe_chunk = stripe_chunk, .max_rows = max_rows, .chunk_start = chunk_start, .active_from = active_from},
         Op::tensor_args_t{.indices = indices, .chunk_start_tensor = chunk_start_tensor});
 }
 

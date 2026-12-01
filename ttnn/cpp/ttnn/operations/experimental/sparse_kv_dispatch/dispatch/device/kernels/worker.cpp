@@ -22,6 +22,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "api/debug/assert.h"
+#include "dispatch_active.hpp"
 #include "dispatch_common.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/local_semaphore.hpp"
 #include "worker_origin.hpp"
@@ -84,7 +85,13 @@ constexpr uint32_t cb_stage = get_named_compile_time_arg_val("cb_stage");
 constexpr uint32_t cb_pool = get_named_compile_time_arg_val("cb_pool");
 constexpr uint32_t idle_flush =
     get_named_compile_time_arg_val("idle_flush");  // idle spins before partial slots are published
-constexpr uint32_t class_parity = get_named_compile_time_arg_val("class_parity");  // the class parity this RISC serves
+constexpr uint32_t class_parity = get_named_compile_time_arg_val("class_parity");
+// The call does nothing for chunks starting before this row (0: always runs).
+constexpr uint32_t active_from = get_named_compile_time_arg_val("active_from");
+// Land each row where a gather of the whole prefix puts it, instead of at its compact page, so readers keep the natural
+// indices (and remap them block-cyclically, as sparse_sdpa does); the rank table is then unused. That layout is
+// owner-major: owner o's local rows at o * (output_rows / chip_count), in its local order.
+constexpr bool natural_landing = get_named_compile_time_arg_val("natural_landing") != 0;  // the class parity this RISC serves
 constexpr uint32_t worker_go_semaphore =
     get_named_compile_time_arg_val("worker_go_semaphore");  // BRISC releases NCRISC after the chip barrier
 constexpr auto output_args = TensorAccessorArgs<0>();
@@ -366,6 +373,9 @@ struct ForwardedPackets {
                 uint32_t last_blk = ~0u;
                 uint32_t pages = 0;
                 for (uint32_t i = 0; i < n; ++i) {
+                    if (natural_landing) {
+                        break;  // (rows land at their own row: no rank pages)
+                    }
                     if (e_m[i] & buffers.local_chip_mask) {
                         const uint32_t blk = entry_row(e_w0[i]) / stripe;
                         if (blk != last_blk) {
@@ -407,10 +417,16 @@ struct ForwardedPackets {
             for (uint32_t i = 0; i < n; ++i) {
                 if (e_m[i] & buffers.local_chip_mask) {
                     const uint32_t g = entry_row(e_w0[i]);
-                    const auto* rp = addr_to_l1_ptr(buffers.rank_l1 + landing_pages[i] * rank_page_bytes);
-                    const uint32_t w = (g % stripe) / 32;
-                    const uint32_t rank = rp[w] + __builtin_popcount(rp[stripe / 32 + w] & ((1u << (g % 32)) - 1u));
-                    const uint32_t page = buffers.run_bases[(g / stripe) % chip_count] + rank;
+                    const uint32_t blk = g / stripe;
+                    uint32_t page = (blk % chip_count) * (output_rows / chip_count) + (blk / chip_count) * stripe +
+                                    g % stripe;  // natural_landing
+                    if constexpr (!natural_landing) {
+                        const auto* rp = addr_to_l1_ptr(buffers.rank_l1 + landing_pages[i] * rank_page_bytes);
+                        const uint32_t w = (g % stripe) / 32;
+                        const uint32_t rank =
+                            rp[w] + __builtin_popcount(rp[stripe / 32 + w] & ((1u << (g % 32)) - 1u));
+                        page = buffers.run_bases[(g / stripe) % chip_count] + rank;
+                    }
                     if (page < output_rows) {
                         noc_async_write(
                             slot_l1 + row_data_offset + i * row_bytes, buffers.output.get_noc_addr(page), row_bytes);
@@ -548,7 +564,7 @@ struct OriginRows {
         for (uint32_t i = 0; i < copies; ++i) {
             noc_async_read(input.get_noc_addr(slot_base + copy_rows[i]), row_buffer_address + i * row_bytes, row_bytes);
             // (local row lb * stripe + r is global row (local_owner + lb * N) * stripe + r; one rank page read a block)
-            if (copy_rows[i] / stripe != last_lb) {
+            if (!natural_landing && copy_rows[i] / stripe != last_lb) {
                 last_lb = copy_rows[i] / stripe;
                 ++pages;
                 noc_async_read(
@@ -560,11 +576,14 @@ struct OriginRows {
         }
         noc_async_read_barrier();
         for (uint32_t i = 0; i < copies; ++i) {
-            const auto* rp = addr_to_l1_ptr(buffers.rank_l1 + c_pg[i] * rank_page_bytes);
             const uint32_t r = copy_rows[i] % stripe;
-            const uint32_t w = r / 32;
-            const uint32_t page = buffers.run_bases[local_owner] + rp[w] +
-                                  __builtin_popcount(rp[stripe / 32 + w] & ((1u << (r % 32)) - 1u));
+            uint32_t page = local_owner * (output_rows / chip_count) + copy_rows[i];  // natural_landing
+            if constexpr (!natural_landing) {
+                const auto* rp = addr_to_l1_ptr(buffers.rank_l1 + c_pg[i] * rank_page_bytes);
+                const uint32_t w = r / 32;
+                page = buffers.run_bases[local_owner] + rp[w] +
+                       __builtin_popcount(rp[stripe / 32 + w] & ((1u << (r % 32)) - 1u));
+            }
             if (page < output_rows) {  // (a buffer too small for the plan loses rows, never writes past itself)
                 noc_async_write(row_buffer_address + i * row_bytes, buffers.output.get_noc_addr(page), row_bytes);
             }
@@ -1174,6 +1193,14 @@ struct OriginRows {
 };
 
 void kernel_main() {
+    if (dispatch_inactive<active_from>(align64(get_write_ptr(row_cb)) + class_parity * 64)) {
+        if constexpr (class_parity == 0) {  // the TRISCs' release, only to return
+            reinterpret_cast<volatile tt_l1_ptr WorkerControl*>(get_write_ptr(cb_ctrl))->inactive = 1;
+            cb_reserve_back(worker_plan_cb, 1);
+            cb_push_back(worker_plan_cb, 1);
+        }
+        return;
+    }
     initialize_worker();
     WorkerBuffers buffers;
     buffers.load_run_bases();
