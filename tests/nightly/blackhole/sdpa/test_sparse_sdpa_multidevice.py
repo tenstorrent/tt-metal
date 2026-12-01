@@ -94,3 +94,72 @@ def test_sparse_sdpa_block_cyclic_sp_multi(mesh_device, nv_fn, nv_id):
     )
     p = pcc(out, ref)
     assert p >= 0.99, f"PCC {p:.5f} (sp={sp}, {nv_id})"
+
+
+# KV staging over a block-cyclic cache (sp>1): staged blocks are in natural rows and copied in DRAM bank runs, so a
+# run group must stay inside one chunk_local block (chunk_local = 32 here: smaller than a full 64-row group). Half the
+# picks cluster in the newest rows (staged), half are spread over the older ones (mostly read from DRAM); staging must
+# not change a single output bit.
+@run_for_blackhole()
+@pytest.mark.parametrize("mesh_device", [(2, 1), (4, 1)], indirect=True, ids=["sp2", "sp4"])
+def test_sparse_sdpa_block_cyclic_staging_exact(mesh_device):
+    sp = tuple(mesh_device.shape)[0]
+    H, T, TOPK, kc, scale_block = 32, 4096, 256, 128, 128
+    chunk_local = 32
+    chunk_size_global = sp * chunk_local
+    Sq = sp * chunk_local
+    gen = torch.Generator().manual_seed(7 + sp)
+    q = torch.randn(1, H, Sq, K_DIM, generator=gen)
+    # Distinct per query row: half from the newest 1024 rows, half from the rest.
+    indices = torch.stack(
+        [
+            torch.cat(
+                [
+                    T - 1 - torch.randperm(1024, generator=gen)[: TOPK // 2],
+                    torch.randperm(T - 1024, generator=gen)[: TOPK // 2],
+                ]
+            )
+            for _ in range(Sq)
+        ]
+    ).reshape(1, 1, Sq, TOPK)
+    latent = torch.randn(T, V_DIM, generator=gen) * torch.logspace(-3, 0, steps=V_DIM // scale_block).repeat_interleave(
+        scale_block
+    )
+    rope = torch.randn(T, K_DIM - V_DIM, generator=gen)
+    p = _blockcyclic_positions(sp, chunk_size_global, T)
+    mesh_shape = tuple(mesh_device.shape)
+    shard_seq = ttnn.ShardTensor2dMesh(mesh_device, dims=(2, None), mesh_shape=mesh_shape)
+    rep = ttnn.ReplicateTensorToMesh(mesh_device)
+    common = dict(layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    tt_latent = ttnn.from_torch(
+        latent[p].reshape(1, 1, T, V_DIM).to(torch.bfloat16), dtype=ttnn.bfloat16, mesh_mapper=rep, **common
+    )
+    tt_rope = ttnn.from_torch(
+        rope[p].reshape(1, 1, T, K_DIM - V_DIM).to(torch.bfloat16), dtype=ttnn.bfloat16, mesh_mapper=rep, **common
+    )
+    tt_fp8, tt_scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
+        tt_latent, round_scale_to_power_of_two=True
+    )
+    tt_kv = ttnn.experimental.deepseek_prefill.pack_scaled_fp8_kv_cache(tt_fp8, tt_scales, tt_rope)
+    tt_q = ttnn.from_torch(q.to(torch.bfloat16), dtype=ttnn.bfloat16, mesh_mapper=shard_seq, **common)
+    tt_idx = ttnn.from_torch(indices.to(torch.int32), dtype=ttnn.uint32, mesh_mapper=shard_seq, **common)
+
+    def run(stage_kv):
+        out = ttnn.transformer.sparse_sdpa(
+            tt_q,
+            tt_kv,
+            tt_idx,
+            V_DIM,
+            kv_format=ttnn.transformer.SparseKVFormat.SCALED_FP8,
+            scale=K_DIM**-0.5,
+            k_chunk_size=kc,
+            block_cyclic_sp_axis=0,
+            block_cyclic_chunk_local=chunk_local,
+            stage_kv=stage_kv,
+        )
+        return ttnn.to_torch(
+            out, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(2, 1), mesh_shape=mesh_shape)
+        )
+
+    staged, unstaged = run(True), run(False)
+    assert torch.equal(staged, unstaged), f"staging changed the output (sp={sp})"

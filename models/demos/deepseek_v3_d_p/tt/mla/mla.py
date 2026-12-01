@@ -3125,8 +3125,10 @@ class ttMLA:
             f"indexer indices carry {idx.shape[2]} query rows but q has {q_rm.shape[2]}; "
             "the indexer's output_tp_sequence_sharded must match this layer's reshard decision"
         )
-        # k_chunk_size must be a multiple of 32 that divides TOPK (prod TOPK=2048 → 128).
-        k_chunk = next((c for c in (128, 64, 32) if idx.shape[-1] % c == 0), 32)
+        # k_chunk_size must be a multiple of 32 that divides TOPK. Each chunk ends in a flash rescale, so scaled-FP8
+        # KV (staged in L1, see sparse_sdpa stage_kv) takes 256-key chunks: 3-7% faster than 128 on GLM-5.3.
+        chunks = (256, 128, 64, 32) if kvpe.format == MlaKvCacheFormat.SCALED_FP8 else (128, 64, 32)
+        k_chunk = next((c for c in chunks if idx.shape[-1] % c == 0), 32)
         # A compact (pushed) buffer is addressed by slot directly, with no block-cyclic remap.
         block_cyclic = (
             {}
