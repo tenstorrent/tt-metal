@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 """The NoC interface and router counters count the host's polls of a long launch: run with --perf-noc-counters (and
---perf-router-counters on Blackhole)."""
+--perf-router-counters on Blackhole). The Wormhole and Blackhole LLK perf legs run it (run_llk_perf_*.sh).
+"""
 
 import pytest
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture

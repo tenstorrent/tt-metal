@@ -1003,6 +1003,8 @@ class PerfConfig(TestConfig):
             zones=self.counted_zones,
             token=self.launch_token,
             run_type=self.current_run_type,
+            # The launch rows are read once per run, in the TILE_LOOP launch the timing comes from.
+            tile_counters=bool(self.counted_zones & COUNT_TILE_LOOP),
         )
         if not family_results.empty:
             family_results["run_index"] = run_index

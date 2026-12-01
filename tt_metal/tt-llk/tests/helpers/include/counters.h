@@ -22,9 +22,6 @@
 // Optional families next to PERF_COUNTERS_COMPILED: LLK_PERF_RISCV_PMC (per zone, each TRISC), LLK_PERF_NOC_GROUPS and
 // LLK_PERF_ROUTER_OPTION (per launch, BRISC); the arch checks below follow what each arch has.
 #if defined(LLK_PERF_RISCV_PMC)
-#if defined(ARCH_WORMHOLE)
-#error "LLK_PERF_RISCV_PMC: Wormhole RISC-V cores have no performance counter CSRs"
-#endif
 #ifndef LLK_PERF_RISCV_EV3
 #define LLK_PERF_RISCV_EV3 0
 #endif
@@ -42,9 +39,6 @@
 #include "perf_counters/noc_counters_hw.h"
 #endif
 #if defined(LLK_PERF_ROUTER_OPTION)
-#if defined(ARCH_WORMHOLE)
-#error "LLK_PERF_ROUTER_OPTION: Wormhole has no router counters"
-#endif
 #include "perf_counters/router_counters_hw.h"
 #endif
 
@@ -72,9 +66,9 @@ constexpr std::uint32_t SYNC_ZONE_COMPLETE      = 0xFFu; // written after readou
 
 // A zone block: the Tensix bank cycles and counts, 40 bytes of sync, then one RISC-V monitor block per thread.
 constexpr std::uint32_t PERF_COUNTERS_ZONE_DATA_BYTES   = (PERF_COUNTERS_BANK_CYCLES_WORDS + PERF_COUNTERS_DATA_WORDS) * 4;
-constexpr std::uint32_t PERF_COUNTERS_RISCV_BYTES       = PERF_COUNTERS_RISCV_THREADS * PERF_COUNTERS_RISCV_THREAD_WORDS * 4;
-constexpr std::uint32_t PERF_COUNTERS_ZONE_SIZE         = PERF_COUNTERS_ZONE_DATA_BYTES + 40 + PERF_COUNTERS_RISCV_BYTES;
 constexpr std::uint32_t PERF_COUNTERS_RISCV_ZONE_OFFSET = PERF_COUNTERS_ZONE_DATA_BYTES + 40;
+constexpr std::uint32_t PERF_COUNTERS_RISCV_BYTES       = PERF_COUNTERS_RISCV_THREADS * PERF_COUNTERS_RISCV_THREAD_WORDS * 4;
+constexpr std::uint32_t PERF_COUNTERS_ZONE_SIZE         = PERF_COUNTERS_RISCV_ZONE_OFFSET + PERF_COUNTERS_RISCV_BYTES;
 
 // A thread's RISC-V monitor block in words; cycles and instret hold the window start until it ends, then the deltas.
 constexpr std::uint32_t RISCV_WORD_FLAG    = 0;
@@ -239,6 +233,7 @@ constexpr auto BUILTIN_COUNTER_CONFIG         = build_builtin_config();
 constexpr std::uint32_t BUILTIN_COUNTER_COUNT = BUILTIN_COUNTER_CONFIG.size();
 
 static_assert(BUILTIN_COUNTER_COUNT <= COUNTER_SLOT_COUNT, "Counter inventory overflows the shared config region into zone 0 data");
+static_assert(COUNTER_SLOT_COUNT <= PERF_COUNTERS_DATA_WORDS, "A zone holds fewer counter counts than the shared config has slots");
 
 // The host's word for a launch, written before it (test_config.py _write_launch_word): the zones it counts (a bit per
 // zone id, 0 for none), and above them a token the readouts store with the results (at the same shift in the sync word).
@@ -342,7 +337,7 @@ inline void configure_hardware()
 }
 
 #if defined(LLK_PERF_NOC_GROUPS)
-constexpr std::uint32_t NOC_VALUE_COUNT = llk::perf::noc::NIU_NOCS * llk::perf::noc::selected_regs<LLK_PERF_NOC_GROUPS>().size();
+constexpr std::uint32_t NOC_VALUE_COUNT = llk::perf::noc::value_count<LLK_PERF_NOC_GROUPS>();
 static_assert(NOC_VALUE_COUNT != 0, "LLK_PERF_NOC_GROUPS selects no NoC counter");
 static_assert(NOC_VALUE_COUNT <= PERF_COUNTERS_TILE_VALUE_WORDS, "LLK_PERF_NOC_GROUPS selects more NoC counters than the launch block holds");
 #endif
@@ -351,6 +346,7 @@ constexpr std::uint32_t ROUTER_VALUE_COUNT = llk::perf::router::value_count(LLK_
 static_assert((LLK_PERF_ROUTER_OPTION & ~llk::perf::router::OPTION_VALID) == 0, "LLK_PERF_ROUTER_OPTION has bits outside the router option mask");
 static_assert(ROUTER_VALUE_COUNT != 0, "LLK_PERF_ROUTER_OPTION selects no router bank or virtual channel this architecture has");
 static_assert(ROUTER_VALUE_COUNT <= PERF_COUNTERS_TILE_VALUE_WORDS, "LLK_PERF_ROUTER_OPTION selects more router values than the launch block holds");
+static_assert(PERF_COUNTERS_TILE_VALUE_WORDS >= llk::perf::router::MAX_VALUES, "the launch block holds fewer values than the host accepts for a router option");
 #endif
 
 #if defined(LLK_PERF_NOC_GROUPS) || defined(LLK_PERF_ROUTER_OPTION)
@@ -600,7 +596,7 @@ inline __attribute__((always_inline)) void read_all_counters([[maybe_unused]] st
 
 #if defined(LLK_PERF_RISCV_PMC)
 // One thread's window of a zone. The start and the sample stay in registers and the stack (local memory), and the block
-// is stored only after the zone's Tensix counters are frozen, so the window adds no L1 access to the Tensix L1 counters.
+// is stored only after the zone's Tensix counters are frozen, so the window adds no L1 data access to the Tensix L1 counters.
 struct riscv_window
 {
     llk::perf::riscv::Reference start;

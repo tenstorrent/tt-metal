@@ -6,13 +6,10 @@
 parsing, the compile defines, the L1 layout shared with counters.h and the decoding of the blocks the device writes.
 """
 
-import re
-
 import pandas as pd
 import pytest
-from helpers import counters
+from helpers import counters, device_layout
 from helpers.counters import (
-    LLK_COUNTERS_HEADER,
     CounterReadoutMissing,
     decode_riscv_block,
     decode_tile_block,
@@ -24,7 +21,7 @@ from helpers.counters import (
 from helpers.llk_params import PerfRunType
 from helpers.metrics import export_counters
 from helpers.test_config import TestConfig
-from tt_llk_perf import headers
+from tt_llk_perf import headers, noc_metrics
 
 TOKEN = 0x1234
 FLAG = 0xFF | TOKEN << 8
@@ -169,54 +166,29 @@ def test_defines_and_artefact_suffix(families_off, monkeypatch):
     assert "riscv10-a0000000" in suffix and "noc5" in suffix and "router10001" in suffix
 
 
-# --- L1 layout shared with counters.h -------------------------------------------------------------------------------
+# --- L1 layout shared with the device headers -----------------------------------------------------------------------
 
 
-def _header_value(text, name):
-    match = re.search(rf"{name}\s*=\s*([^;]+);", text)
-    assert match is not None, name
-    return match.group(1)
-
-
-def test_zone_layout_follows_the_device_header():
-    perf_h = (LLK_COUNTERS_HEADER.parent / "perf.h").read_text()
-    # the launch block is the NoC and router flags and selects, then two value arrays
-    assert re.search(
-        r"PERF_COUNTERS_LAUNCH_BLOCK_WORDS\s+\(4 \+ 2 \* PERF_COUNTERS_TILE_VALUE_WORDS\)",
-        perf_h,
+def test_the_layout_evaluator_resolves_names_and_expressions():
+    table = device_layout.parse_constants(
+        "#define SIZE 8\n"
+        "constexpr std::uint32_t BASE = 0x10u;\n"
+        "constexpr std::uint32_t END = BASE + SIZE * (1u + 2); // two blocks\n"
+        "constexpr std::uint32_t BAD = helper(BASE);\n"
     )
-    header = LLK_COUNTERS_HEADER.read_text()
-    assert "PERF_COUNTERS_ZONE_DATA_BYTES + 40 + PERF_COUNTERS_RISCV_BYTES" in header
-    assert (
-        TestConfig.PERF_COUNTERS_ZONE_SIZE
-        == TestConfig._PERF_COUNTERS_ZONE_DATA_BYTES
-        + 40
-        + TestConfig._PERF_COUNTERS_RISCV_BYTES
-    )
+    assert device_layout.evaluate("END", table) == 0x10 + 8 * 3
+    with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
+        RuntimeError, match="unsupported expression"
+    ):
+        device_layout.evaluate("BAD", table)
+    with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
+        RuntimeError, match="not found"
+    ):
+        device_layout.evaluate("MISSING", table)
 
 
-def test_layout_fits_below_the_profiler_region():
-    end = (
-        TestConfig.PERF_COUNTERS_LAUNCH_BLOCK_ADDR
-        + (4 + 2 * TestConfig._PERF_COUNTERS_TILE_VALUE_WORDS) * 4
-    )
-    assert end <= 0x16AFF0
-    assert TestConfig.PERF_COUNTERS_LAUNCH_BLOCK_ADDR == (
-        TestConfig.PERF_COUNTERS_ZONES_BASE
-        + TestConfig.PERF_COUNTERS_MAX_ZONES * TestConfig.PERF_COUNTERS_ZONE_SIZE
-        + 4
-    )
-
-
-@pytest.mark.parametrize("arch", ("blackhole", "wormhole", "quasar"))
-def test_the_tensix_inventory_fits_the_slots(arch):
-    tables = headers.bank_tables(arch)
-    l1 = max(
-        (sum(1 for e in tables["L1"] if e.l1_mux == mux) for mux in range(8)), default=0
-    )
-    total = sum(len(v) for bank, v in tables.items() if bank != "L1") + max(l1, 1)
-    assert total <= TestConfig._PERF_COUNTERS_CONFIG_WORDS
-    assert total <= TestConfig._PERF_COUNTERS_DATA_WORDS
+def test_the_noc_byte_metrics_are_metrics_of_the_engine():
+    assert set(counters.NOC_BYTE_METRICS) <= set(noc_metrics.NOC_METRIC_LABELS)
 
 
 # --- decoding -------------------------------------------------------------------------------------------------------
@@ -302,7 +274,7 @@ def test_tile_block_names_noc_and_router_values():
     assert noc0[selected[-1].name] == len(selected)
     noc1 = {r["counter_name"]: r["count"] for r in rows if r["bank"] == "NOC1"}
     assert noc1[selected[0].name] == len(selected) + 1
-    assert any(name.endswith("bytes") or "bytes" in name for name in noc0)
+    assert set(noc0) & set(counters.NOC_BYTE_METRICS)
     router = {
         (r["bank"], r["counter_name"]): r["count"]
         for r in rows
@@ -343,13 +315,16 @@ def test_a_launch_that_counts_no_zone_reads_no_tile_block(families_off, monkeypa
     assert counters.read_tile_counters("0,0", 0, TOKEN, 0b001, 0x10001) == []
 
 
-def test_tile_counters_warn_about_polls_and_the_wormhole_shift():
-    assert counters.family_warnings(None, None, "blackhole") == []
-    blackhole = counters.family_warnings(0b001, None, "blackhole")
+def test_families_warn_about_what_they_do_to_the_other_counters():
+    assert counters.family_warnings(None, None, None, "blackhole") == []
+    blackhole = counters.family_warnings(None, 0b001, None, "blackhole")
     assert len(blackhole) == 1 and "polls" in blackhole[0]
-    wormhole = counters.family_warnings(0b001, None, "wormhole")
+    wormhole = counters.family_warnings(None, 0b001, None, "wormhole")
     assert len(wormhole) == 2 and "Tensix" in wormhole[1]
-    assert len(counters.family_warnings(None, 0x10001, "blackhole")) == 1
+    assert len(counters.family_warnings(None, None, 0x10001, "blackhole")) == 1
+    riscv = counters.family_warnings((0x10, 0), None, None, "blackhole")
+    assert len(riscv) == 1 and "TDMA_BUNDLE" in riscv[0]
+    assert len(counters.family_warnings((0x10, 0), 0b001, 0x10001, "blackhole")) == 2
 
 
 def test_a_family_that_is_off_reads_nothing(families_off, monkeypatch):
@@ -399,6 +374,9 @@ def test_read_family_counters_reads_blocks_from_the_layout(families_off, monkeyp
     )
     assert (frame[frame["bank"] == "NOC0"]["count"] == 3).any()
     assert (frame["zone"].isin(["ZONE_1", "LAUNCH"])).all()
+    # A launch that is not the reported one leaves the launch rows out.
+    frame = read_family_counters("0,0", 0b10, TOKEN, tile_counters=False)
+    assert set(frame["zone"]) == {"ZONE_1"}
 
 
 def test_an_isolate_run_type_reads_its_measured_thread_only(families_off, monkeypatch):
