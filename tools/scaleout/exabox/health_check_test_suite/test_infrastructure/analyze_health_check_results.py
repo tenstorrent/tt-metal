@@ -101,17 +101,16 @@ DETAIL_RICH = {
     "eth_status_cabling",
     "links_pair",
     "links_sweep",
-    "busbar_qb",
-    "busbar_mix",
-    "busbar_step",
-    "busbar_heavy",
-    "busbar_code",
     "tray_power",
     "pcie_enum_count",
     "pcie_aer_diff",
     "asic_thermal_precheck",
     "erisc_debug",
 }
+
+# every bus-bar check (diag/busbar.py BUSBAR: a step's own check, its hang/numeric/link faults) names its chips
+# or step; a prefix, since the step names come from the tier's BUSBAR_STEPS or busbar_parts.
+BUSBAR_PREFIX = "busbar_"
 
 # numeric forensic checks: dropped from checks_fact, folded into runs rollups.
 GDDR_INFO_PREFIX = "gddr_info_"
@@ -380,7 +379,7 @@ def checks_rows(report: dict, meta: dict):
         tp, tf = _testcases(c)
         ran = isinstance(tp, int) and (tp + tf) > 0
         executed = 0 if (cat == "stress_test" and not ran) else 1
-        cap = 400 if name in DETAIL_RICH else 140
+        cap = 400 if name in DETAIL_RICH or name.startswith(BUSBAR_PREFIX) else 140
         rows.append(
             {
                 "schema_version": meta["schema_version"],
