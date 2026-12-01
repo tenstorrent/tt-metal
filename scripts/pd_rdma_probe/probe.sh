@@ -27,9 +27,23 @@ if [ -n "$G" ]; then
   timeout 30 ibv_rc_pingpong -d $NIC -g $G -n 1000 > /tmp/pp-srv.log 2>&1 &
   sleep 2
   timeout 30 ibv_rc_pingpong -d $NIC -g $G -n 1000 localhost > /tmp/pp-cli.log 2>&1
-  echo "PROBE rc loopback exit $?: $(tail -2 /tmp/pp-cli.log | tr '\n' ' ')"
+  echo "PROBE rc loopback exit $?: $(tail -2 /tmp/pp-cli.log | tr '\n' ' ') server: $(tail -2 /tmp/pp-srv.log | tr '\n' ' ')"
   wait
 fi
+echo "PROBE kernel $(uname -r) bnxt_re srcversion $(cat /sys/module/bnxt_re/srcversion 2>/dev/null) version $(cat /sys/module/bnxt_re/version 2>/dev/null)"
 DEV=$(ls /dev/tenstorrent/ | sort -n | head -1)
 python3 $D/dmabuf_reg.py /dev/tenstorrent/$DEV $NIC 2>&1 | sed 's/^/PROBE dmabuf /'
+# Repeat with a newer rdma-core user space built in the container. If registration then works, the
+# Ubuntu 22.04 bnxt_re provider (rdma-core 39) was the cause; if it still fails, the kernel driver is.
+RC_TAG=${RC_TAG:-v50.0}
+RC=/tmp/rdma-core
+$SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends cmake ninja-build pkg-config \
+  libnl-3-dev libnl-route-3-dev libudev-dev python3 git > /dev/null 2>&1
+if git clone -q --depth 1 -b $RC_TAG https://github.com/linux-rdma/rdma-core.git $RC > /tmp/rc-build.log 2>&1 \
+  && (cd $RC && EXTRA_CMAKE_FLAGS="-DNO_PYVERBS=1 -DNO_MAN_PAGES=1" bash build.sh) >> /tmp/rc-build.log 2>&1; then
+  echo "PROBE rdma-core $RC_TAG built"
+  LD_LIBRARY_PATH=$RC/build/lib python3 $D/dmabuf_reg.py /dev/tenstorrent/$DEV $NIC 2>&1 | sed "s/^/PROBE dmabuf-$RC_TAG /"
+else
+  echo "PROBE rdma-core $RC_TAG build failed: $(tail -5 /tmp/rc-build.log | tr '\n' ' ')"
+fi
 true
