@@ -975,6 +975,14 @@ notes:
     MM_TUNED160 for 160 rows, single block-select 262,144, MHC_POST_V2_SINGLE off, wqb_bank_ok, 5120 tests). The earlier
     gate FAIL was a ledger error (one-load rule: the fast tier ran with ENGRAM_TABLE=resident; fixed in tasks.yaml), not
     your code.'
+- id: OV-93
+  tasks:
+  - P1.2b
+  status: closed
+  t: '2026-12-01T01:13:46'
+  text: 'The overseer stopped attempt 1 (perf): ledger error (one-load rule in P1.2b''s gate); fixing tasks.yaml'
+  closed: '2026-12-01T01:14:31'
+  why_closed: ledger fixed (mm160_offon unit dropped from P1.2b; it passed); nothing for an agent
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
@@ -1815,6 +1823,25 @@ fixes:
   paths:
   - models/demos/deepseek_v41_flash_d_p/tt
   placed: '2026-11-28T11:35:08'
+- id: FIX.45
+  title: 'Overseer (Phase 1 rule: the ladder no worse than the previous step; P1.2 made single 8192 +0.1..+2.5'
+  gate:
+  - P1.2
+  status: placed
+  t: '2026-12-01T00:24:56'
+  text: 'Overseer (Phase 1 rule: the ladder no worse than the previous step; P1.2 made single 8192 +0.1..+2.5 ms device
+    vs P1.1, results/P1.2.json vs P1.1.json: attention +0.7..+1.0, ffn_residual +1.4, q_a +0.6). Two changes, each kept
+    only if the cross-branch unit stays bit-identical (cross_branch_mismatch == 0; it runs with DS41_MM_TUNED256=off at
+    8192 because model_bringup has no 256-row table until MB.P9): (1) MM_TUNED256 default ''packed'' -> ''on'' (configs
+    keyed by chunk size, the owner plan: every 256-rows-a-chip chunk, single and packed, uses GALAXY256 / GMM256); (2) MHC_POST_V2_SINGLE
+    False -> True if mhc_post v2 is bit-identical inside the model for single requests (PB.8R: bit-identical per op): run
+    the cross-branch unit at 8192 AND 5120 with it on vs model_bringup''s records mb_p1_8192 / mb_p1_5120; keep it on only
+    if both match, else leave it off and record the evidence. Do the same check for any other packed-only program P1.2 switched
+    off for single requests that was bit-identical per op (COMMON_VALUE_SLOTS, RoPE GluedRows, window carry): on for single
+    only if the cross-branch records still match. Report device ms per rung before / after (single 8192 ladder) in results/FIX_P12_ladder.md.'
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tt
+  placed: '2026-12-01T00:25:48'
 classified:
   L.smoke:
     kind: framework

@@ -1285,6 +1285,79 @@
   },
   "waiting": null
  },
+ "P1.2b": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "628f0d7f358fe3d2f590d08789272f6c76673794",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "e6413c1d49e3d144b0349ea968e1ea4d7d941470",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "cea56bc2-3a5b-4462-8008-8b3d481d4eed"
+  },
+  "attempt": 1,
+  "attempts": 1,
+  "duration_s": 622.3,
+  "history": [
+   {
+    "reused": [
+     "P1.2b#test_determinism"
+    ],
+    "s": 622.3,
+    "status": "FAIL",
+    "t": "2026-12-01T01:13:27"
+   },
+   {
+    "status": "ABORTED",
+    "t": "2026-12-01T01:13:46",
+    "why": "ledger error (one-load rule in P1.2b's gate); fixing tasks.yaml"
+   }
+  ],
+  "last_run": "2026-12-01T01:13:24",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/P1.2b.log",
+  "rc": 1,
+  "reason": [
+   "  cmd rc=1 (622s), log: /scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/P1.2b.log",
+   "  reused: same code, not run (F150): P1.2b#test_determinism",
+   "  units passed: P1.2b#test_determinism, P1.2b#test_cross_branch, P1.2b#test_mm160_offon",
+   "  units remaining: P1.2b#test_skip_positions (gate P1.2b --continue runs only these)",
+   "  device opens of P1.2b so far: 2 (0 safe-runner processes, 2 resident-runner restarts); runner model loads 2",
+   "  ok       cross_branch_mismatch_5120 = 0 (need == 0)",
+   "  ok       cross_branch_compared_5120 = 91 (need > 0)",
+   "  MISSING  steady_tok_s_p* (need > 0)",
+   "  ok       determinism_max_abs_diff = 0.0 (need == 0)"
+  ],
+  "role": "perf",
+  "stamp": {
+   "reused": [
+    "P1.2b#test_determinism"
+   ],
+   "units": {
+    "P1.2b#test_cross_branch": "3e2f522633c4b748",
+    "P1.2b#test_determinism": "1f23249957fa2a74",
+    "P1.2b#test_mm160_offon": "5bf18898a8450738",
+    "P1.2b#test_skip_positions": "d89230065a593f53"
+   }
+  },
+  "started": "2026-12-01T01:02:59",
+  "status": "RUNNING",
+  "units": {
+   "P1.2b#test_cross_branch": "PASS",
+   "P1.2b#test_determinism": "PASS",
+   "P1.2b#test_mm160_offon": "PASS",
+   "P1.2b#test_skip_positions": "FAIL"
+  },
+  "waiting": null
+ },
  "PB.8R": {
   "ab_pending": null,
   "agent": {

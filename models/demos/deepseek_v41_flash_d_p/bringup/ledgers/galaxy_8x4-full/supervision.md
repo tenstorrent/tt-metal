@@ -1753,3 +1753,9 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   QUEUED FIX.45 (gate P1.2): MM_TUNED256 default packed -> on (keyed by chunk, the plan); MHC_POST_V2_SINGLE (and other
   per-op bit-identical packed-only programs) on for single only if the cross-branch records still match.
   The P1.1 flag (4x1792s p786432 history_gather 3.95) was noise: 1.62 at P1.2 (EH.L 1.20).
+- 01:01 FIX.45 PASS -> 40ab3d44ae1, ACCEPTED: MM_TUNED256 on for every 8192 chunk; MHC_POST_V2_SINGLE on (cross-branch 0/91 at 8192 and 5120 vs model_bringup). Single 8192 device vs P1.1 -2.1..+1.1 (back); flag 4x2k p1024000 +1.9 vs P1.1 = noise (P1.1 low: EH.L 120.9, P1.2 119.9, now 120.6). P1.2b next.
+- 01:13 P1.2b: cross-branch at 5120 PASS (bit-identical to model_bringup mb_p1_5120), mm160_offon PASS; the 5120 ladder
+  unit refused by F283 (one model load per gate: mm160_offon and skip_positions need different models). My ledger error;
+  validate did not catch it (framework gap: the static one-load check sees env differences only, not the model
+  config / layer set a test loads; to fix with a selftest at a quiet moment). Paused, agent attempt aborted (OV-93,
+  closed), mm160_offon dropped from P1.2b (passed; the cross-branch identity covers MM_TUNED160). Resume.

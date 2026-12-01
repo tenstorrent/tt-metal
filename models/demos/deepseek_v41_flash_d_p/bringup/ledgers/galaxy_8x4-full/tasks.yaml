@@ -7294,9 +7294,8 @@ tasks:
   gate:
     cmd: BRINGUP_CHUNK=5120 CROSS_LABEL=bt_p12_5120 CROSS_REF_LABEL=mb_p1_5120 scripts/run_safe_pytest.sh --run-all --no-precompile
       models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_CHUNK=5120 DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc
-      DS41_DECODER_SKIP=decode DS41_MM_TUNED160=on scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_mm160_offon.py
-      && BRINGUP_CHUNK=5120 DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode SKIP_POS=51200,131072,139264,262144,524288,786432,1024000
-      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+      DS41_DECODER_SKIP=decode SKIP_POS=51200,131072,139264,262144,524288,786432,1024000 scripts/run_safe_pytest.sh --run-all
+      --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
     metrics:
       cross_branch_mismatch_*: == 0
       cross_branch_compared_*: '> 0'
