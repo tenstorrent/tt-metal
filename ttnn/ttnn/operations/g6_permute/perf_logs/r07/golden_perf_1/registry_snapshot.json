@@ -1,0 +1,59 @@
+{
+  "supported": {
+    "dtype": [
+      "BFLOAT16",
+      "BFLOAT8_B"
+    ],
+    "layout": [
+      "TILE",
+      "ROW_MAJOR"
+    ],
+    "buffer": [
+      "dram",
+      "l1"
+    ],
+    "rank": [
+      4,
+      6
+    ],
+    "alignment": [
+      "tile_aligned",
+      "w_non_aligned",
+      "h_non_aligned"
+    ],
+    "dims": [
+      "(0, 2, 1, 3)",
+      "(0, 1, 4, 2, 5, 3)",
+      "(0, 3, 1, 2)"
+    ]
+  },
+  "exclusions": [
+    {
+      "layout": "TILE",
+      "dims": "(0, 1, 4, 2, 5, 3)"
+    },
+    {
+      "layout": "ROW_MAJOR",
+      "dims": "(0, 2, 1, 3)"
+    },
+    {
+      "dtype": "BFLOAT8_B",
+      "dims": "(0, 2, 1, 3)"
+    },
+    {
+      "dtype": "BFLOAT8_B",
+      "dims": "(0, 1, 4, 2, 5, 3)"
+    },
+    {
+      "dtype": "BFLOAT16",
+      "layout": "TILE",
+      "dims": "(0, 3, 1, 2)"
+    }
+  ],
+  "invalid": [
+    {
+      "dtype": "BFLOAT8_B",
+      "layout": "ROW_MAJOR"
+    }
+  ]
+}
