@@ -122,11 +122,18 @@ class PreviewAttention(Module):
                    for i in range(3))  # fmt: skip
         q = to_bf16(rope(self.q_norm(q, m)))
         k = to_bf16(rope(self.k_norm(k, m)))
-        out = ring_attention_with_sink(
-            q, k, v, self.sink, ccl_manager=self.layout.ccl_manager, sp_axis=self.layout.sp_axis, logical_n=logical_n,
-            scale=self.scale, program_config=self.program_config, compute_kernel_config=self.sdpa_compute,
-            ccl_core_grid_offset=self.ccl_offset,
-        )  # fmt: skip
+        # logical_n: one sequence's token count, or (first row, end row, token count) per sequence when several
+        # sequences (CFG cond and uncond) share the rows; they never attend to each other.
+        segments = logical_n if isinstance(logical_n, (list, tuple)) else [(0, r, logical_n)]
+        outs = []
+        for a, b, n_tokens in segments:
+            part = (lambda t: t) if (a, b) == (0, r) else (lambda t: ttnn.slice(t, [0, 0, a, 0], [1, hl, b, HEAD_DIM]))
+            outs.append(ring_attention_with_sink(
+                part(q), part(k), part(v), self.sink, ccl_manager=self.layout.ccl_manager,
+                sp_axis=self.layout.sp_axis, logical_n=n_tokens, scale=self.scale, program_config=self.program_config,
+                compute_kernel_config=self.sdpa_compute, ccl_core_grid_offset=self.ccl_offset,
+            ))  # fmt: skip
+        out = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
         gate = ttnn.matmul(g, self.gate_expand, dtype=ttnn.float32, compute_kernel_config=self.compute)
         out = to_bf16(ttnn.multiply(to_f32(merge_heads(out)), ttnn.sigmoid(gate)))
         return to_bf16(self.layout.all_reduce(self.linear_proj(out, m)))
@@ -936,6 +943,33 @@ class PreviewSequence:
         return self.layout.rows_to_torch(x).float().view(self.padded, -1)[: self.n]
 
 
+class PreviewSequencePair:
+    """Two sequences (CFG cond and uncond) in one set of rows: each device holds its rows of the first sequence then
+    its rows of the second. Every op but attention is per row; attention runs per sequence (`segments`)."""
+
+    def __init__(self, first: PreviewSequence, second: PreviewSequence):
+        self.seqs, self.layout = (first, second), first.layout
+        sp = first.layout.sp
+        self.local = (first.padded // sp, second.padded // sp)
+        r0, r1 = self.local
+        self.segments = [(0, r0, first.n), (r0, r0 + r1, second.n)]
+        cat = lambda a, b: ttnn.concat([a, b], dim=2)  # noqa: E731  (per device: its rows of each)
+        self.masks = [cat(a, b) for a, b in zip(first.masks, second.masks)]
+        self.noisy_mask = cat(first.noisy_mask, second.noisy_mask)
+        self.rope = PartialRope.__new__(PartialRope)
+        self.rope.cos, self.rope.sin = cat(first.rope.cos, second.rope.cos), cat(first.rope.sin, second.rope.sin)
+        self.rope.rot, self.rope.compute = first.rope.rot, first.rope.compute
+        self.n = first.n + second.n
+
+    def rows(self, xs: list[torch.Tensor]) -> ttnn.Tensor:
+        return ttnn.concat([s.rows(x) for s, x in zip(self.seqs, xs)], dim=2)
+
+    def to_host(self, x: ttnn.Tensor) -> list[torch.Tensor]:
+        sp, (r0, r1) = self.layout.sp, self.local
+        t = self.layout.rows_to_torch(x).float().view(sp, r0 + r1, -1)
+        return [t[:, :r0].reshape(sp * r0, -1)[: self.seqs[0].n], t[:, r0:].reshape(sp * r1, -1)[: self.seqs[1].n]]
+
+
 class Magi2PreviewTransformer(Module):
     """`magi2_preview.Transformer`: PreAdapter (+ per-token time channels), 40 mHC layers, PostAdapter. One call
     runs one sequence (CFG cond and uncond are separate calls; the reference packs them as two varlen sequences, which
@@ -1042,11 +1076,36 @@ class Magi2PreviewTransformer(Module):
                 audio_tokens: torch.Tensor, t: float) -> tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
         """video_tokens [T*H*W, 48], audio_tokens [A, 64] (host, fp32), t the scheduler timestep (0..1000) ->
         velocity (video [T*H*W, 48], audio [A, 64]) fp32 on host."""
+        out = self._run(seq, seq.rows(self._noisy_rows(seq, video_tokens, audio_tokens)), text_rows, t, seq.n)
+        return self._split(seq, out)
+
+    def forward_cfg(self, pair: PreviewSequencePair, text_rows: ttnn.Tensor, video_tokens: torch.Tensor,
+                    audio_tokens: torch.Tensor, t: float) -> list[tuple[torch.Tensor, torch.Tensor]]:  # fmt: skip
+        """Both CFG sequences of `pair` in one pass (same noisy tokens, text_rows = both sequences' prepare_text rows
+        concatenated per device: `pair_text_rows`) -> [(video, audio) of the first, (video, audio) of the second]."""
+        x = pair.rows([self._noisy_rows(s, video_tokens, audio_tokens) for s in pair.seqs])
+        outs = self._run(pair, x, text_rows, t, pair.segments)
+        return [self._split(s, o) for s, o in zip(pair.seqs, outs)]
+
+    @staticmethod
+    def pair_text_rows(rows: list[ttnn.Tensor]) -> ttnn.Tensor:
+        return ttnn.concat(rows, dim=2)
+
+    def _noisy_rows(self, seq: PreviewSequence, video_tokens: torch.Tensor, audio_tokens: torch.Tensor) -> torch.Tensor:
         nv, na = seq.n_video, seq.n_audio
         x = torch.zeros(nv + na, self.pre_adapter.channels[0])
         x[:nv, : video_tokens.shape[-1]] = video_tokens
         x[nv:, : audio_tokens.shape[-1]] = audio_tokens
-        x = seq.rows(x)
+        return x
+
+    @staticmethod
+    def _split(seq: PreviewSequence, out: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        nv, na = seq.n_video, seq.n_audio
+        return out[:nv, :48], out[nv : nv + na, :64]
+
+    def _run(self, seq, x: ttnn.Tensor, text_rows: ttnn.Tensor, t: float, logical_n):
+        """PreAdapter + time channels, the 40 layers and the PostAdapter on device rows x; `seq` a PreviewSequence
+        or PreviewSequencePair (its masks, RoPE and to_host)."""
         pa = self.pre_adapter
         v = pa.video_embedder(x, dtype=ttnn.float32)
         a = pa.audio_embedder(x, dtype=ttnn.float32)
@@ -1064,19 +1123,19 @@ class Magi2PreviewTransformer(Module):
         tm = self.timing
         while True:
             t0 = time.perf_counter()
-            s = self.block(h, seq.rope, seq.masks, seq.n)
+            s = self.block(h, seq.rope, seq.masks, logical_n)
             t1 = time.perf_counter()
             out = seq.to_host(self.post_adapter(s, seq.masks))
             t2 = time.perf_counter()
             # Speculative MoE capacities: if an expert overflowed, run again with host-read loads (exact).
             ok = CoreMultiHeadMoE.finish_speculative(moes)
             t3 = time.perf_counter()
-            for k, v in (("block_issue", t1 - t0), ("output_read", t2 - t1), ("finish_moe", t3 - t2)):
-                tm[k] = tm.get(k, 0.0) + v
+            for k, dt in (("block_issue", t1 - t0), ("output_read", t2 - t1), ("finish_moe", t3 - t2)):
+                tm[k] = tm.get(k, 0.0) + dt
             if ok:
                 break
             logger.info("MoE capacity overflow in a speculative pass: running the pass again")
-        return out[:nv, :48], out[nv : nv + na, :64]
+        return out
 
     def moes(self) -> list[CoreMultiHeadMoE]:
         return [layer.mlp.moe_mlp for layer in self.block.layers if isinstance(layer.mlp, MultiHeadMoELayer)]

@@ -29,7 +29,11 @@ from loguru import logger
 from PIL import Image
 
 import ttnn
-from models.tt_dit.models.transformers.magi2.transformer_magi2 import MultiHeadMoELayer, Sections
+from models.tt_dit.models.transformers.magi2.transformer_magi2 import (
+    MultiHeadMoELayer,
+    PreviewSequencePair,
+    Sections,
+)
 from models.tt_dit.pipelines.magi2.pipeline_magi2 import NEGATIVE_PROMPT, Magi2Pipeline
 from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
 
@@ -139,6 +143,29 @@ def test_preview_pass_time(mesh_device):
     host_read_passes = [cfg_pass() for _ in range(2)]  # MoE loads read per layer (stage 2's path), same node
     model.speculate = True
     cfg_pass()  # plans again for the speculative path
+
+    # CFG cond + uncond in one pass (PreviewSequencePair): time, and the same outputs as two passes.
+    pair, pair_rows = PreviewSequencePair(*seqs), model.pair_text_rows(rows)
+
+    def batched_pass(video=tv):
+        t0 = time.time()
+        out = model.forward_cfg(pair, pair_rows, video, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+        return time.time() - t0, out
+
+    batched_first, batched, batched_phase_s, batch_diff = None, None, None, None
+    try:
+        batched_first = batched_pass()[0]
+        batched_pass()
+        model.timing.clear()
+        batched = [batched_pass()[0] for _ in range(3)]
+        batched_phase_s = {k: round(v / 3, 3) for k, v in model.timing.items()}
+        batched_out = batched_pass()[1]
+        separate_out = [model(s, r, tv, ta, 500.0) for s, r in zip(seqs, rows)]
+        batch_diff = [float((a - b).abs().max()) for bo, so in zip(batched_out, separate_out) for a, b in zip(bo, so)]
+        logger.info(f"CFG in one pass: {batched} s; max |diff| vs two passes (cond v, a, uncond v, a): {batch_diff}")
+    except Exception as e:  # noqa: BLE001 - recorded; the rest of the measurements still run
+        logger.warning(f"CFG in one pass failed: {type(e).__name__}: {e}")
     stats = [m.stats[-1] for m in _moes(model)]
     # A CFG pass on new noise: routing changes as much as between two samples (more than between denoising steps).
     regathers = sum(m.regathers for m in _moes(model))
@@ -194,6 +221,8 @@ def test_preview_pass_time(mesh_device):
         "new_noise_cfg_pass_s": new_noise_pass, "new_noise_regathers": new_noise_regathers,
         "regathers_before": regathers, "spec_vs_exact_max_diff": spec_diff,
         "spec_redos": sum(m.spec_redos for m in _moes(model)), "spec_replans": sum(m.replans for m in _moes(model)),
+        "batched_cfg_pass_s": batched, "batched_first_pass_s": batched_first, "batched_phase_s": batched_phase_s,
+        "batched_vs_separate_max_diff": batch_diff,
         "speculate": model.speculate, "phase_s_per_cfg_pass": phase_s, "host_read_cfg_pass_s": host_read_passes,
         "replan_reasons": {k: sum(m.replan_reasons.get(k, 0) for m in _moes(model))
                            for k in ("new", "ranking", "headroom", "smaller")},  # fmt: skip

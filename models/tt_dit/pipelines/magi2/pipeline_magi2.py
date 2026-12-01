@@ -29,7 +29,7 @@ from loguru import logger
 import ttnn
 
 from ...models.transformers.magi2.layers_magi2 import MeshLayout
-from ...models.transformers.magi2.transformer_magi2 import Magi2PreviewTransformer
+from ...models.transformers.magi2.transformer_magi2 import Magi2PreviewTransformer, PreviewSequencePair
 from ...models.vae.vae_turbo_magi2 import TurboVAEDDecoder
 from ...parallel.config import ParallelFactor, VaeHWParallelConfig
 from ...parallel.manager import CCLManager
@@ -121,6 +121,8 @@ class Magi2Pipeline:
         self.transformer = None
         self.vae = None
         self.timings: dict[str, float] = {}
+        # CFG cond and uncond in one transformer pass (rows of both on every device; same results as two passes).
+        self.batch_cfg = os.environ.get("MAGI2_BATCH_CFG", "1") == "1"
 
     # ------------------------------------------------------------ text
 
@@ -227,7 +229,11 @@ class Magi2Pipeline:
         audio = torch.randn(1, n_audio, c.audio_channels, generator=gen)
         seqs = [model.sequence((t_len, h, w), n_audio, x.shape[0]) for x in (text, null_text)]
         text_rows = [model.prepare_text(s, x) for s, x in zip(seqs, (text, null_text))]
-        logger.info(f"preview: latent {tuple(latent.shape)}, {seqs[0].n} / {seqs[1].n} tokens (cond / uncond)")
+        if self.batch_cfg:
+            pair = PreviewSequencePair(*seqs)
+            pair_rows = model.pair_text_rows(text_rows)
+        logger.info(f"preview: latent {tuple(latent.shape)}, {seqs[0].n} / {seqs[1].n} tokens (cond / uncond), "
+                    f"CFG {'in one pass' if self.batch_cfg else 'as two passes'}")  # fmt: skip
 
         v_sched, a_sched = flow_unipc_scheduler(c.shift), flow_unipc_scheduler(c.shift)
         v_sched.set_timesteps(num_inference_steps)
@@ -236,7 +242,10 @@ class Magi2Pipeline:
         for i, t in enumerate(v_sched.timesteps):
             tv = latent[0].permute(1, 2, 3, 0).reshape(-1, c.z_dim)
             ta = audio[0]
-            (vc, ac), (vu, au) = (model(s, r, tv, ta, float(t)) for s, r in zip(seqs, text_rows))
+            if self.batch_cfg:
+                (vc, ac), (vu, au) = model.forward_cfg(pair, pair_rows, tv, ta, float(t))
+            else:
+                (vc, ac), (vu, au) = (model(s, r, tv, ta, float(t)) for s, r in zip(seqs, text_rows))
             v = vu + c.video_guidance * (vc - vu)
             a = au + c.audio_guidance * (ac - au)
             v = v.reshape(t_len, h, w, c.z_dim).permute(3, 0, 1, 2).unsqueeze(0)
