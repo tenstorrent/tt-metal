@@ -451,6 +451,8 @@ ttnn::device_operation::ProgramArtifacts PaddedSliceTileProgramFactory::create_p
     KernelSpec compute{
         .unique_id = PST_COMPUTE,
         .source = "ttnn/cpp/ttnn/operations/sliding_window/halo/device/kernels/compute/pack_untilize_metal2.cpp",
+        // The old ComputeConfig built at O3, while a KernelSpec defaults to O2, so the level is stated explicitly.
+        .compiler_options = {.opt_level = tt::tt_metal::KernelBuildOptLevel::O3},
         .dfb_bindings =
             {DFBBinding{.dfb_spec_name = PST_IN, .accessor_name = "src", .endpoint_type = DFBEndpointType::CONSUMER},
              DFBBinding{

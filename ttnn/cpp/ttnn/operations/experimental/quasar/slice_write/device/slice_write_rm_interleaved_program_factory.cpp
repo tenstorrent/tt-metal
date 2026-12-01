@@ -270,10 +270,23 @@ ttnn::device_operation::ProgramArtifacts SliceWriteRMInterleavedProgramFactory::
     // Output rows read back for a strided last dim. The writer both fills and drains them, so they live in a
     // scratchpad rather than a dataflow buffer. Declared unconditionally because the kernel names
     // `scratch::rows` in both `if constexpr` branches; tiny when the last dim isn't strided.
+    // The writer reads up to its own per-core `num_read_per_barrier` rows into it, which
+    // get_slice_write_runtime_args_rm works out from the row size without the alignment padding and can exceed
+    // the value above, so size it from the largest per-core value.
+    uint32_t max_core_reads_per_barrier = 1;
+    for (const uint32_t num_sticks : {num_sticks_per_core_group_1, num_sticks_per_core_group_2}) {
+        if (num_sticks != 0) {
+            const uint32_t num_sticks_pad32 = tt::round_up(num_sticks, 32);
+            const uint32_t per_core_reads =
+                num_sticks_pad32 /
+                tt::tt_metal::merge_num_sticks_to_read(num_sticks_pad32, input_row_size_bytes, max_read_size);
+            max_core_reads_per_barrier = std::max(max_core_reads_per_barrier, per_core_reads);
+        }
+    }
     spec.scratchpads.push_back(ScratchpadSpec{
         .unique_id = SWI_ROWS,
-        .size_per_node = last_dim_strided ? std::max(num_read_per_barrier, 1u) * row_scratch_stride
-                                          : static_cast<uint32_t>(alignment)});
+        .size_per_node =
+            last_dim_strided ? max_core_reads_per_barrier * row_scratch_stride : static_cast<uint32_t>(alignment)});
 
     KernelSpec reader{
         .unique_id = SWI_READER,
