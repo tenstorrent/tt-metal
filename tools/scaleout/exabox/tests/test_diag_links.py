@@ -120,6 +120,11 @@ class TestUmdIndex(unittest.TestCase):
         self.assertIsNone(umd_index(["0000:01:00.0", "0000:02:00.0"], root))
 
 
+    def test_the_index_is_the_rank_among_tt_kmd_nodes_by_address(self):
+        root = fake_sys(["0000:04:00.0", "0000:01:00.0", "0000:03:00.0"])
+        self.assertEqual(umd_index(["0000:03:00.0", "04:00.0"], root), [1, 2])
+
+
 class TestPairTest(unittest.TestCase):
     def setUp(self):
         self.out = Path(tempfile.mkdtemp())

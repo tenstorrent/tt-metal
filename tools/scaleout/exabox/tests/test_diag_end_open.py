@@ -97,6 +97,12 @@ class TestJudgeOpen(unittest.TestCase):
         with mock.patch.object(fabric_open, "SYS", root):
             self.assertEqual(fabric_open.chip_label(2, 0, 1), f"{format_bdf('0000:43:00.0')}, mesh r0 c1")
 
+    def test_a_wall_that_stopped_early_warns_and_does_not_fail(self):
+        c = judge_open(0, "NUMERIC WARN DRAM wall stopped: RuntimeError: x\n" + OK, False, 370)
+        self.assertEqual(c.status, WARN)
+        self.assertIn("NUMERIC WARN DRAM wall stopped", c.details)
+        self.assertEqual(c.data["warn_lines"], ["NUMERIC WARN DRAM wall stopped: RuntimeError: x"])
+
 
 class TestOpenCmd(unittest.TestCase):
     def test_walls_come_from_the_stage_config_and_bound_the_run(self):

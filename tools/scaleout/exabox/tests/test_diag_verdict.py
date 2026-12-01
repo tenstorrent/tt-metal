@@ -196,6 +196,11 @@ class TestRows(unittest.TestCase):
             with self.subTest(src):
                 self.assertEqual(_emitted([src]), want)
 
+    def test_links_stage_checks_land_on_their_rows(self):
+        def lines(name, ip, details="link a <-> b"):
+            check = Check(name=name, status=FAIL, details=details, ip=ip, parts=[CHIP])
+            return "\n".join(verdict_lines(report(phase("tests", check))))
+
 
 class TestVerdict(unittest.TestCase):
     def test_pass(self):
@@ -267,6 +272,35 @@ class TestVerdict(unittest.TestCase):
         )
         self.assertEqual(lines[-2], "Final verdict: FAIL: 2 fault(s) (CHIP/BOARD 2), 1 warning(s)")
 
+    def test_non_gating_phases_are_evidence_only(self):
+        lines = body(
+            verdict_lines(
+                report(
+                    phase("snapshot", check("pcie_enum_count", PASS, "32/32")),
+                    phase("captures", check("kernel_events", WARN, "AER on 46:00.0"), gates=False),
+                    phase("sys_triage", check("sys_triage", WARN, "1 section"), gates=False),
+                )
+            )
+        )
+        self.assertEqual(
+            lines, ["Evidence: kernel_events: AER on 46:00.0", "Final verdict: PASS", "Repair recommendation: none"]
+        )
+
+    def test_root_port_findings_name_the_chip_and_its_tray(self):
+        ports = {"0000:40:01.4": "0000:44:00.0", "0000:40:01.1": "0000:41:00.0"}
+        bridge = check("triage_hostside_bridge_aer", WARN, "31/32 clean; bridge 0000:40:01.4: 1 correctable", ip="pcie")
+        clean = check("triage_hostside_bridge_aer", PASS, "32/32 bridge(s) clean 0000:40:01.4")
+        for c in (bridge, clean):
+            name_root_ports(c, ports)
+        named = "31/32 clean; bridge 0000:40:01.4 (root port of 0000:44:00.0 (UBB2/U4)): 1 correctable"
+        self.assertEqual((bridge.details, bridge.parts), (named, ["0000:44:00.0 (UBB2/U4)"]))
+        self.assertEqual(
+            (clean.details, clean.parts), ("32/32 bridge(s) clean 0000:40:01.4", [])
+        )  # a PASS is left as written
+        lines = verdict_lines(report(phase("triage", bridge)))
+        self.assertTrue(lines[0].endswith(" | 0000:44:00.0 (UBB2/U4) | stage triage"), lines[0])
+        self.assertIn("reseat UBB2's host PCIe cable;", lines[1])
+
 
 class TestTrays(unittest.TestCase):
     """The per-tray lines, the stage per fault, the cap and the INCOMPLETE reasons."""
@@ -333,6 +367,35 @@ class TestTrays(unittest.TestCase):
         self.assertIn("replace UBB2's bus bar set", next(l for l in lines[fail:] if l.startswith("  Repair")))
         self.assertIn("  ... 2 more fault(s) on UBB2: all are in the report's checks", lines)
         self.assertFalse([x for x in lines if x.startswith(("Fault 10:", "Fault 11:"))])
+
+    def test_a_known_dropped_tray_is_not_tested_and_its_unread_hsc_is_not_counted(self):
+        gone = check("pcie_enum_count", parts=TRAY2)
+        self.assertEqual(
+            self.trays(phase("snapshot", gone), known=[2])[1], "Tray 2: KNOWN-DROP (known down, not tested)"
+        )
+        self.assertEqual(self.final(phase("snapshot", gone), known=[2]), "Final verdict: PASS")
+        both = check("pcie_enum_count", parts=TRAY2 + [f"0000:c{u}:00.0 (UBB3/U{u})" for u in range(1, 9)])
+        shown = self.trays(phase("snapshot", both), known=[2])  # a fault that reaches a second tray stays a fault
+        self.assertEqual(shown[1], "Tray 2: KNOWN-DROP (known down, not tested)")
+        self.assertTrue(shown[2].startswith("Tray 3: FAIL "), shown[2])
+        own = check("tray_power", WARN, "HSC 0x40 did not answer", parts=TRAY2)
+        other = check(
+            "tray_power", WARN, "HSC 0x41 did not answer", parts=[f"0000:c{u}:00.0 (UBB3/U{u})" for u in range(1, 9)]
+        )
+        self.assertEqual(self.final(phase("busbar", own), known=[2]), "Final verdict: PASS")
+        self.assertEqual(self.trays(phase("busbar", own, other), known=[2])[2][:25], "Tray 3: INCOMPLETE (HSC n")
+        self.assertEqual(
+            self.final(phase("busbar", own, other), known=[2]), "Final verdict: INCOMPLETE (not a fault): HSC not read"
+        )
+
+    def test_a_run_where_no_check_ran_is_not_run(self):
+        p = phase("tests", check("gddr_full", SKIP))
+        self.assertEqual(self.trays(p), [f"Tray {t}: NOT RUN" for t in (1, 2, 3, 4)])
+        self.assertEqual(self.final(p), "Final verdict: NOT RUN: no check ran")
+
+    def test_a_phase_that_did_not_finish_leaves_the_trays_incomplete(self):
+        p = phase("eth_status", check("eth_status_read", WARN, "Boom()"), error="Boom()")
+        self.assertEqual(self.trays(p)[0], "Tray 1: INCOMPLETE (eth_status did not finish)")
 
 
 class TestCauses(unittest.TestCase):
