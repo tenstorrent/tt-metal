@@ -6,10 +6,14 @@
 
 #include <cstdint>
 #include <optional>
+#include <set>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 
 #include "impl/context/metal_env_impl.hpp"
@@ -222,6 +226,73 @@ ScratchpadBindingsForKernel ResolveScratchpadBindingsForKernel(
     size_t scratchpad_base_crta_word);
 
 // ----------------------------------------------------------------------------
+// Fabric devices, targets and links (fabric_connection.cpp)
+// ----------------------------------------------------------------------------
+
+// The devices that a Program's fabric resources resolve on, with the fabric node of each.
+struct FabricDevices {
+    const tt::tt_fabric::ControlPlane* control_plane = nullptr;
+    bool is_2d_fabric = false;
+    std::vector<distributed::MeshCoordinate> coords;  // in range order
+    std::vector<tt::tt_fabric::FabricNodeId> srcs;    // the fabric node of each device in coords
+};
+
+// The fabric devices of `devices` of `mesh_device`, for a Program with `what` (for example "fabric connections").
+// precondition: `devices` is in the shape of `mesh_device`.
+FabricDevices ResolveFabricDevices(
+    distributed::MeshDevice& mesh_device, const distributed::MeshCoordinateRange& devices, std::string_view what);
+
+// Where one fabric target goes on a device: the direction of the first hop, and the fabric node that the packets go
+// to (the neighbour for a direction target, the peer for a peer target).
+struct ResolvedFabricTarget {
+    tt::tt_fabric::RoutingDirection direction;
+    tt::tt_fabric::FabricNodeId dst;
+};
+
+// Direction target `direction` of `owner` resolved on the device of `src`.
+ResolvedFabricTarget ResolveDirectionTarget(
+    const tt::tt_fabric::ControlPlane& control_plane,
+    const tt::tt_fabric::FabricNodeId& src,
+    tt::tt_fabric::RoutingDirection direction,
+    std::string_view owner);
+
+// Peer target `peer` of `owner` resolved on the device of `src`.
+ResolvedFabricTarget ResolvePeerTarget(
+    const tt::tt_fabric::ControlPlane& control_plane,
+    const tt::tt_fabric::FabricNodeId& src,
+    const tt::tt_fabric::FabricNodeId& peer,
+    std::string_view owner);
+
+// Checks that `src` has link `link` in `direction`, which `owner` uses on `node`.
+void CheckFabricLinkExists(
+    const tt::tt_fabric::ControlPlane& control_plane,
+    const tt::tt_fabric::FabricNodeId& src,
+    tt::tt_fabric::RoutingDirection direction,
+    uint32_t link,
+    const NodeCoord& node,
+    std::string_view owner);
+
+// The (direction, link) pairs that a Program's fabric resources use on each device that the Program runs on.
+class FabricLinkUsage {
+public:
+    // `exclusive`: whether each (direction, link) of a device may have at most one user.
+    FabricLinkUsage(size_t num_devices, bool exclusive);
+
+    // Records that `owner` uses (direction, link) of the device at `device_index`, whose fabric node is `src`.
+    // precondition: with exclusive use, no other user has that (direction, link) of the device.
+    void claim(
+        size_t device_index,
+        const tt::tt_fabric::FabricNodeId& src,
+        tt::tt_fabric::RoutingDirection direction,
+        uint32_t link,
+        std::string_view owner);
+
+private:
+    bool exclusive_;
+    std::vector<std::set<std::pair<tt::tt_fabric::RoutingDirection, uint32_t>>> used_by_device_;
+};
+
+// ----------------------------------------------------------------------------
 // Fabric connections (fabric_connection.cpp)
 // ----------------------------------------------------------------------------
 
@@ -238,11 +309,12 @@ using FabricConnectionsBySpec = std::unordered_map<experimental::FabricConnectio
 // Resolve each fabric connection of `spec` on each device of `devices`, check its links, and allocate the two
 // semaphores of each (node, target).
 // precondition: the spec passed ValidateProgramSpec, and `devices` is in the shape of `mesh_device`.
-// side-effect: adds the connection semaphores to `program_impl`.
+// side-effect: adds the connection semaphores to `program_impl`, and claims their links in `link_usage`.
 FabricConnectionsBySpec RegisterFabricConnections(
     distributed::MeshDevice& mesh_device,
     const distributed::MeshCoordinateRange& devices,
     const ProgramSpec& spec,
+    FabricLinkUsage& link_usage,
     detail::ProgramImpl& program_impl);
 
 // Per-kernel resolved fabric connection bindings: one section of per-node RTA words, one block per binding in

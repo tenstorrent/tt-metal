@@ -19,6 +19,7 @@
 #include "impl/context/metal_env_impl.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/fabric_mux_program_local_l1.hpp"
+#include "tt_metal/fabric/fabric_mux_v2_kernels.hpp"
 
 namespace tt::tt_fabric {
 namespace {
@@ -297,37 +298,59 @@ void FabricMuxV2Config::place_in_program_local_l1(
     l1_base_semaphore_id_ = placement.l1_base_semaphore_id;
 }
 
+namespace detail {
+
+FabricMuxV2Kernels describe_fabric_mux_v2_kernels(
+    const FabricMuxV2Config& config,
+    uint32_t forwarder_ready_semaphore_id,
+    uint32_t manager_init_done_semaphore_id,
+    tt::tt_metal::NOC forwarder_noc) {
+    auto named_compile_args = config.get_fabric_mux_v2_named_compile_time_args();
+    named_compile_args["fabric_mux_v2_forwarder_ready_sem_id"] = forwarder_ready_semaphore_id;
+    named_compile_args["fabric_mux_v2_manager_init_done_sem_id"] = manager_init_done_semaphore_id;
+    FabricMuxV2Kernels kernels{
+        .kernel_source = kFabricMuxV2KernelPath,
+        .named_compile_time_args = {named_compile_args.begin(), named_compile_args.end()},
+        .forwarder_noc = forwarder_noc,
+        .manager_noc = get_manager_noc_from_forwarder_noc(forwarder_noc)};
+    // Sorted so a descriptor (and with it the program hash) does not depend on unordered_map iteration order.
+    std::sort(kernels.named_compile_time_args.begin(), kernels.named_compile_time_args.end());
+    return kernels;
+}
+
+}  // namespace detail
+
 void add_fabric_mux_v2_to_program(
     tt::tt_metal::Program& program,
     const FabricMuxV2Config& config,
     const tt::tt_metal::CoreCoord& mux_logical_core,
     const std::vector<uint32_t>& downstream_sender_rt_args,
     tt::tt_metal::NOC forwarder_noc) {
-    const auto manager_noc = get_manager_noc_from_forwarder_noc(forwarder_noc);
-    auto named_compile_args = config.get_fabric_mux_v2_named_compile_time_args();
     const auto forwarder_ready_sem_id = tt::tt_metal::CreateSemaphore(program, mux_logical_core, 0);
     const auto manager_init_done_sem_id = tt::tt_metal::CreateSemaphore(program, mux_logical_core, 0);
-    named_compile_args["fabric_mux_v2_forwarder_ready_sem_id"] = forwarder_ready_sem_id;
-    named_compile_args["fabric_mux_v2_manager_init_done_sem_id"] = manager_init_done_sem_id;
+    const detail::FabricMuxV2Kernels kernels =
+        detail::describe_fabric_mux_v2_kernels(config, forwarder_ready_sem_id, manager_init_done_sem_id, forwarder_noc);
+    const std::unordered_map<std::string, uint32_t> named_compile_args(
+        kernels.named_compile_time_args.begin(), kernels.named_compile_time_args.end());
 
     auto forwarder_kernel = tt::tt_metal::CreateKernel(
         program,
-        kFabricMuxV2KernelPath,
+        kernels.kernel_source,
         mux_logical_core,
         tt::tt_metal::DataMovementConfig{
             .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = forwarder_noc,
+            .noc = kernels.forwarder_noc,
             .named_compile_args = named_compile_args,
             .opt_level = tt::tt_metal::KernelBuildOptLevel::O3});
     tt::tt_metal::SetRuntimeArgs(program, forwarder_kernel, mux_logical_core, downstream_sender_rt_args);
 
     tt::tt_metal::CreateKernel(
         program,
-        kFabricMuxV2KernelPath,
+        kernels.kernel_source,
         mux_logical_core,
         tt::tt_metal::DataMovementConfig{
             .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = manager_noc,
+            .noc = kernels.manager_noc,
             .named_compile_args = named_compile_args,
             .opt_level = tt::tt_metal::KernelBuildOptLevel::O3});
 }
@@ -375,33 +398,29 @@ void add_fabric_mux_v2_to_program(
     const tt::tt_metal::CoreCoord& mux_logical_core,
     const std::vector<uint32_t>& downstream_sender_rt_args,
     tt::tt_metal::NOC forwarder_noc) {
-    const auto manager_noc = get_manager_noc_from_forwarder_noc(forwarder_noc);
-    auto named_compile_args = config.get_fabric_mux_v2_named_compile_time_args();
-    named_compile_args["fabric_mux_v2_forwarder_ready_sem_id"] = add_mux_local_semaphore(desc, mux_logical_core);
-    named_compile_args["fabric_mux_v2_manager_init_done_sem_id"] = add_mux_local_semaphore(desc, mux_logical_core);
-    // Sorted so the descriptor (and with it the program hash) does not depend on unordered_map iteration order.
-    tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs named_args(
-        named_compile_args.begin(), named_compile_args.end());
-    std::sort(named_args.begin(), named_args.end());
+    const uint32_t forwarder_ready_sem_id = add_mux_local_semaphore(desc, mux_logical_core);
+    const uint32_t manager_init_done_sem_id = add_mux_local_semaphore(desc, mux_logical_core);
+    detail::FabricMuxV2Kernels kernels =
+        detail::describe_fabric_mux_v2_kernels(config, forwarder_ready_sem_id, manager_init_done_sem_id, forwarder_noc);
     const tt::tt_metal::CoreRangeSet mux_core_range(tt::tt_metal::CoreRange(mux_logical_core, mux_logical_core));
 
     tt::tt_metal::KernelDescriptor forwarder;
-    forwarder.kernel_source = kFabricMuxV2KernelPath;
+    forwarder.kernel_source = kernels.kernel_source;
     forwarder.core_ranges = mux_core_range;
-    forwarder.named_compile_time_args = named_args;
+    forwarder.named_compile_time_args = kernels.named_compile_time_args;
     forwarder.opt_level = tt::tt_metal::KernelBuildOptLevel::O3;
     forwarder.config = tt::tt_metal::DataMovementConfigDescriptor{
-        .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = forwarder_noc};
+        .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = kernels.forwarder_noc};
     forwarder.runtime_args.emplace_back(mux_logical_core, downstream_sender_rt_args);
     desc.kernels.push_back(std::move(forwarder));
 
     tt::tt_metal::KernelDescriptor manager;
-    manager.kernel_source = kFabricMuxV2KernelPath;
+    manager.kernel_source = kernels.kernel_source;
     manager.core_ranges = mux_core_range;
-    manager.named_compile_time_args = std::move(named_args);
+    manager.named_compile_time_args = std::move(kernels.named_compile_time_args);
     manager.opt_level = tt::tt_metal::KernelBuildOptLevel::O3;
     manager.config = tt::tt_metal::DataMovementConfigDescriptor{
-        .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = manager_noc};
+        .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = kernels.manager_noc};
     desc.kernels.push_back(std::move(manager));
 }
 
