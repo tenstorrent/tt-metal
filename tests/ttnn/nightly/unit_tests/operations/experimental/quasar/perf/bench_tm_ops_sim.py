@@ -19,8 +19,8 @@ waits included, not a busy figure.
 
 import argparse
 import json
+import multiprocessing
 import os
-import subprocess
 import sys
 import time
 
@@ -46,6 +46,15 @@ def tile_count(shape):
 
 
 # ---------------------------------------------------------------- child ----------------------------------------------
+def child_main(case, out_path, log_path, cwd):
+    """Entry point of the spawned interpreter of one case: its output goes to the case's log, as a command's would."""
+    log = open(log_path, "w")
+    os.dup2(log.fileno(), 1)
+    os.dup2(log.fileno(), 2)
+    os.chdir(cwd)
+    run_child(case, out_path)
+
+
 def run_child(case, out_path):
     import torch
     import ttnn
@@ -226,14 +235,7 @@ def main():
     ap.add_argument("--memcfg", default="DRAM", help="comma list of DRAM and L1 (default: DRAM)")
     ap.add_argument("--list", action="store_true", help="print the cases the options select and exit")
     ap.add_argument("--timeout", type=int, default=1800)
-    ap.add_argument("--child", default=None, help=argparse.SUPPRESS)
-    ap.add_argument("--child-out", default=None, help=argparse.SUPPRESS)
     args = ap.parse_args()
-
-    if args.child:
-        with open(args.child) as f:
-            run_child(json.load(f), args.child_out)
-        return
 
     with open(args.manifest) as f:
         cases = expand_cases(json.load(f), args.dtypes, args.memcfg)
@@ -246,6 +248,13 @@ def main():
     out_dir = os.path.dirname(os.path.abspath(args.out)) or "."
     os.makedirs(out_dir, exist_ok=True)
     tt_metal_home = os.environ["TT_METAL_HOME"]
+    # Each case runs in a freshly spawned interpreter, which takes its environment and module path from this
+    # process at start. Nothing here imports ttnn, so these settings only ever reach the children.
+    spawn = multiprocessing.get_context("spawn")
+    for path in (HERE, tt_metal_home):
+        if path not in sys.path:
+            sys.path.insert(0, path)
+    base_env = dict(os.environ)
     all_results = []
     for i, case in enumerate(cases):
         tag = f"{i:03d}_{case['op']}_{case.get('variant', 'mainline')}_{case['dtype']}_{case['memcfg'].lower()}"
@@ -253,7 +262,7 @@ def main():
         os.makedirs(case_dir, exist_ok=True)
         case_path = os.path.join(case_dir, "case.json")
         json.dump(case, open(case_path, "w"))
-        env = dict(os.environ)
+        env = dict(base_env)
         env.update(PINNED_ENV)
         env["TT_METAL_SIMULATOR"] = os.path.join(args.sim_dir, "libttsim.so")
         env["TT_METAL_SIMULATOR_HOME"] = args.sim_dir
@@ -273,37 +282,24 @@ def main():
             )
             os.makedirs(env["TTSIM_PERF_TRACE_OUT"], exist_ok=True)
         child_out = os.path.join(case_dir, "results.jsonl")
-        log = open(os.path.join(case_dir, "run.log"), "w")
         with open(os.path.join(case_dir, "env.txt"), "w") as f:
             for k in sorted(env):
                 if k.startswith(("TT_METAL", "TTSIM", "ARCH_NAME", "CHIP_ARCH")):
                     f.write(f"{k}={env[k]}\n")
         t0 = time.time()
-        try:
-            rc = subprocess.run(
-                [
-                    sys.executable,
-                    os.path.abspath(__file__),
-                    "--sim-dir",
-                    args.sim_dir,
-                    "--manifest",
-                    args.manifest,
-                    "--out",
-                    args.out,
-                    "--child",
-                    case_path,
-                    "--child-out",
-                    child_out,
-                ],
-                env=env,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                timeout=args.timeout,
-                cwd=tt_metal_home,
-            ).returncode
-        except subprocess.TimeoutExpired:
+        os.environ.clear()
+        os.environ.update(env)
+        child = spawn.Process(
+            target=child_main, args=(case, child_out, os.path.join(case_dir, "run.log"), tt_metal_home)
+        )
+        child.start()
+        child.join(args.timeout)
+        if child.is_alive():
+            child.kill()
+            child.join()
             rc = "timeout"
-        log.close()
+        else:
+            rc = child.exitcode
         status = "ok" if rc == 0 else f"fail({rc})"
         print(f"[{tag}] {status} {time.time() - t0:.0f}s", flush=True)
         if os.path.exists(child_out):
