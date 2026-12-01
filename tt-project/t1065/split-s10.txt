@@ -1,0 +1,81 @@
+t1065: time split of the stream clip, 10 s (243 frames), 1344x768
+Mystic 0.25 (v1tm025) at ltx-rt 9cf21b09f31b, 4 forwards, Sol attention (tau 1.13), start + last frame, warm; blx04 job(s) 787.
+Serving's 2048-row ladder: 77704 packed rows run in the 77824-row rung. Denoise untraced, audio decode traced, yuv420 frames.
+Model load 45 s; audio trace capture 3.0 s. Host load 33-47, free memory 446-450 GB over the counted clips.
+
+Control: 3 dense forwards then 1 sparse (ddds, what serving runs), mean of 3 clips (c4-s42, c4-s43, ca-s6)
+| stage | s | min-max |
+|---|---|---|
+| prompt encode (text + both frames' vision tokens) | 0.42 | 0.35-0.54 |
+| start- and last-frame VAE encode | 0.14 | 0.12-0.19 |
+| forward 1 (dense, set-up inside) | 1.98 | 1.96-2.03 |
+| forward 2 (dense) | 1.86 | 1.85-1.86 |
+| forward 3 (dense) | 1.86 | 1.85-1.86 |
+| forward 4 (sparse) | 1.38 | 1.38 |
+| denoise, outside the forwards | 0.01 | 0.01-0.02 |
+| audio decode | 0.06 | 0.06 |
+| video VAE decode: device | 0.72 | 0.71-0.74 |
+| video VAE decode: joining the chunks (host) | 0.01 | 0.01 |
+| video VAE decode: other | 0.56 | 0.54-0.57 |
+| rest (between the sections, and the wait for the frames) | 0.05 | 0.04-0.06 |
+| pipeline call, start to frames in hand (the device is busy) | 9.06 | 8.98-9.20 |
+reconcile: the stages sum to 9.06 s; the clip is 9.06 s; the residue is the row `rest`.
+Left out of every mean here, a one-off: ddds c1-s42 took 13.89 s, with 21 programs compiled inside it (prompt encode 5.23 s against 0.42 s steady: +4.81 s). It was the first prompt of its token length in the process; the same prompt in the later arms compiled nothing.
+Inside the prompt encode: building the prompt on the host 0.02 s, the vision model's forwards 0.10 s. Inside the frame encode: the encode call 0.14 s.
+After the call, on the host, not in the total: the /v1 export (x264 ultrafast crf 20, no sharpen) 0.27-0.37 s.
+Steady dense forward 1.861 s (forwards 2 and 3); set-up inside forward 1 about 0.12 s.
+Steady sparse forward 1.381 s (the last forward of the ddss and dsss clips): a dense forward made sparse saves 0.48 s.
+
+Arms (export of every clip: the /v1 export; times are of the pipeline call; a saving is the mean over the clips both arms have as steady clips)
+| arm | H3_SOL_DENSE_STEPS | clips | clip s | min-max | forwards 1 / 2 / 3 / 4 s | saved against ddds s (same clips) | per clip |
+|---|---|---|---|---|---|---|---|
+| ddds | 3 | 3 | 9.06 | 8.98-9.20 | 1.98 / 1.86 / 1.86 / 1.38 | - | - |
+| ddss | 2 | 4 | 8.57 | 8.53-8.67 | 2.05 / 1.86 / 1.38 / 1.38 | 0.52 | c4-s42 0.47, c4-s43 0.67, ca-s6 0.42 |
+| dsss | 1 | 4 | 8.10 | 8.05-8.20 | 2.04 / 1.38 / 1.38 / 1.38 | 0.95 | c4-s42 0.94, c4-s43 0.99, ca-s6 0.92 |
+reconcile ddss against ddds: the forwards and set-up explain the clip change within 0.1 s
+reconcile dsss against ddds: the forwards and set-up explain the clip change within 0.1 s
+
+A change of the dense-forward count between two requests (the first clip of a block against the same clip later in the block)
+- ddds -> ddss: first clip 8.54 s against 8.53 s, +0.01 s (forward 1 -0.01 s, first sparse forward -0.00 s); AdaLN rows written 0; programs compiled 0
+- ddss -> dsss: first clip 8.05 s against 8.05 s, -0.00 s (forward 1 -0.00 s, first sparse forward +0.00 s); AdaLN rows written 0; programs compiled 0
+
+Second clip of a chained pair (starts on the last decoded frame of the arm's hedgehog seed-42 clip, ends on the source's first frame, seed 142)
+- ddds: 9.03 s (forwards 2.05 / 1.85 / 1.85 / 1.38)
+- ddss: 8.54 s (forwards 2.04 / 1.85 / 1.38 / 1.38)
+- dsss: 8.41 s (forwards 2.10 / 1.38 / 1.38 / 1.38)
+
+Beside the earlier numbers
+- run 3723 (10 s, 4 forwards ddds, start frame only): 8.70 s = text encode 0.37 + start-frame encode 0.07 + forward 1 1.92 + 2 x 1.811 dense + 1.291 sparse + video VAE decode 1.28 + audio decode 0.06 + rest 0.08; a dense forward made sparse saved about 0.52 s.
+- FastH3 task #979, job 338 (10 s, start + last frame, the tree's own ladder: 82688 rows, host load 39): 9.84 s.
+- the chat agent on f302: a 10 s clip holds the device 9.2-9.4 s, a 4 s clip 4.1-4.3 s.
+gap: the 10 s clip takes 9.06 s against the 3.7 s target, 5.36 s over; open cuts measured here: ddss -0.52 s, dsss -0.95 s; with dsss 4.40 s over. Quality of the arms is not judged yet.
+
+Per clip (every record, in run order)
+| kind | arm | clip | seed | clip s | forwards s | encode | frame encode | audio | decode | export | load | free GB | programs |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| warm | ddds | c4-s42 | 42 | 40.37 | 11.71 / 1.84 / 1.84 / 5.21 | 5.67 | 2.83 | 6.49 | 4.67 | - | 60.4 | 456.1 | 600 |
+| warm | ddds | c4-s42 | 42 | 8.91 | 1.94 / 1.85 / 1.85 / 1.38 | 0.36 | 0.12 | 0.06 | 1.28 | - | 45.7 | 451.3 | 0 |
+| timed | ddds | c4-s42 | 42 | 9.00 | 1.96 / 1.86 / 1.86 / 1.38 | 0.38 | 0.12 | 0.06 | 1.30 | 0.37 | 47.4 | 447.4 | 0 |
+| timed | ddds | c4-s43 | 43 | 9.20 | 1.96 / 1.86 / 1.86 / 1.38 | 0.54 | 0.19 | 0.06 | 1.29 | 0.27 | 44.6 | 450.5 | 0 |
+| timed | ddds | c1-s42 | 42 | 13.89 | 2.04 / 1.85 / 1.85 / 1.38 | 5.23 | 0.14 | 0.06 | 1.28 | 0.25 | 43.9 | 448.4 | 21 |
+| timed | ddds | ca-s6 | 6 | 8.98 | 2.03 / 1.85 / 1.85 / 1.38 | 0.35 | 0.12 | 0.06 | 1.29 | 0.28 | 41.3 | 449.0 | 0 |
+| chain | ddds | chain2-c4-s42 | 142 | 9.03 | 2.05 / 1.85 / 1.85 / 1.38 | 0.36 | 0.14 | 0.06 | 1.29 | 0.29 | 40.2 | 449.0 | 0 |
+| warm | ddss | c4-s42 | 42 | 8.54 | 2.03 / 1.86 / 1.38 / 1.38 | 0.37 | 0.12 | 0.06 | 1.29 | - | 39.2 | 448.9 | 0 |
+| timed | ddss | c4-s42 | 42 | 8.53 | 2.04 / 1.86 / 1.38 / 1.38 | 0.35 | 0.13 | 0.06 | 1.28 | 0.28 | 37.8 | 448.4 | 0 |
+| timed | ddss | c4-s43 | 43 | 8.53 | 2.03 / 1.85 / 1.38 / 1.38 | 0.36 | 0.14 | 0.06 | 1.28 | 0.28 | 35.9 | 448.7 | 0 |
+| timed | ddss | c1-s42 | 42 | 8.67 | 2.08 / 1.86 / 1.39 / 1.38 | 0.38 | 0.18 | 0.06 | 1.29 | 0.27 | 37.4 | 448.5 | 0 |
+| timed | ddss | ca-s6 | 6 | 8.57 | 2.05 / 1.86 / 1.38 / 1.38 | 0.36 | 0.14 | 0.06 | 1.29 | 0.30 | 36.8 | 447.7 | 0 |
+| chain | ddss | chain2-c4-s42 | 142 | 8.54 | 2.04 / 1.85 / 1.38 / 1.38 | 0.37 | 0.13 | 0.06 | 1.28 | 0.28 | 36.2 | 448.0 | 0 |
+| warm | dsss | c4-s42 | 42 | 8.05 | 2.04 / 1.38 / 1.38 / 1.38 | 0.36 | 0.12 | 0.06 | 1.28 | - | 34.8 | 447.6 | 0 |
+| timed | dsss | c4-s42 | 42 | 8.05 | 2.04 / 1.38 / 1.38 / 1.38 | 0.35 | 0.12 | 0.06 | 1.28 | 0.30 | 33.2 | 447.9 | 0 |
+| timed | dsss | c4-s43 | 43 | 8.20 | 2.02 / 1.38 / 1.38 / 1.38 | 0.51 | 0.13 | 0.06 | 1.29 | 0.28 | 35.9 | 448.1 | 0 |
+| timed | dsss | c1-s42 | 42 | 8.08 | 2.06 / 1.38 / 1.38 / 1.38 | 0.35 | 0.13 | 0.06 | 1.29 | 0.26 | 37.1 | 447.9 | 0 |
+| timed | dsss | ca-s6 | 6 | 8.06 | 2.02 / 1.38 / 1.39 / 1.38 | 0.36 | 0.13 | 0.06 | 1.28 | 0.34 | 36.4 | 446.3 | 0 |
+| chain | dsss | chain2-c4-s42 | 142 | 8.41 | 2.10 / 1.38 / 1.38 / 1.38 | 0.58 | 0.18 | 0.06 | 1.29 | 0.32 | 41.8 | 447.7 | 0 |
+
+fasth3_ab.py table (the project's own split over the same clips)
+| arm | clips | encoder s | vae_encode s | audio s | set-up s | forwards s | denoise other s | decode device s | decode joining s | decode other s | other s | clip s | ms per forward | load | free GB |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| d3 | 3 | 0.42 | 0.14 | 0.06 | 0.12 (0.09-0.18) | 6.96 | 0.01 | 0.72 | 0.01 (0.01-0.01) | 0.56 | 0.05 | 9.06 | 1861 / - | 41-47 | 447-450 |
+| d2 | 4 | 0.36 | 0.15 | 0.06 | 0.20 (0.18-0.22) | 6.48 | 0.01 | 0.71 | 0.01 (0.01-0.01) | 0.57 | 0.04 | 8.57 | 1857 / 1380 | 36-38 | 448-449 |
+| d1 | 4 | 0.39 | 0.13 | 0.06 | -0.00 (-0.00-0.00) | 6.18 | 0.01 | 0.73 | 0.01 (0.01-0.01) | 0.55 | 0.04 | 8.10 | - / 1382 | 33-37 | 446-448 |

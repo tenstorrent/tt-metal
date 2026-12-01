@@ -13,6 +13,7 @@ import os
 import statistics
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -97,7 +98,11 @@ def main():
     root = DATA / ("%s-%s" % (sha, label))
     recs = [json.loads(line) for line in (root / "results.jsonl").read_text().splitlines() if line.strip()]
     events = [json.loads(line) for line in (root / "events.jsonl").read_text().splitlines() if line.strip()] if (root / "events.jsonl").exists() else []
-    steady = fasth3_ab.steady(recs)
+    counted = fasth3_ab.steady(recs)
+    # A counted clip that compiled programs is no steady clip (job 787: the first prompt of a new token length in the
+    # process compiled 21 programs in its prompt encode, 4.9 s once). It is left out of every mean and named below.
+    oneoff = [r for r in counted if r["programs_after"] - r["programs_before"] > 0]
+    steady = [r for r in counted if r["programs_after"] - r["programs_before"] <= 0]
     by = {}
     for r in steady:
         by.setdefault(r["arm"], {})[r["clip"]] = r  # a clip measured twice (a resumed job): the later one
@@ -129,6 +134,10 @@ def main():
         out.append("| %s | %.2f | %s |" % (name, ctrl[name], rng(stages(r).get(name, 0.0) for r in base.values())))
     out.append("| pipeline call, start to frames in hand (the device is busy) | %.2f | %s |" % (ctrl_total, rng(total(r) for r in base.values())))
     out.append("reconcile: the stages sum to %.2f s; the clip is %.2f s; the residue is the row `rest`." % (sum(ctrl.values()), ctrl_total))
+    enc = SECTION["encoder"]
+    for r in oneoff:
+        out.append("Left out of every mean here, a one-off: %s %s took %.2f s, with %d programs compiled inside it (prompt encode %.2f s against %.2f s steady: +%.2f s). It was the first prompt of its token length in the process; the same prompt in the later arms compiled nothing." % (
+            MODE[r["arm"]], r["clip"], total(r), r["programs_after"] - r["programs_before"], stages(r).get(enc, 0.0), ctrl.get(enc, 0.0), stages(r).get(enc, 0.0) - ctrl.get(enc, 0.0)))
     parts = [r.get("encode_parts_s", {}) for r in base.values()]
     out.append("Inside the prompt encode: building the prompt on the host %.2f s, the vision model's forwards %.2f s. Inside the frame encode: the encode call %.2f s." % (
         mean(p.get("presentation_s", 0.0) for p in parts), mean(p.get("vision_forward_s", 0.0) for p in parts), mean(p.get("keyframe_encode_s", 0.0) for p in parts)))
@@ -141,10 +150,12 @@ def main():
         out.append("Steady sparse forward %.3f s (the last forward of the ddss and dsss clips): a dense forward made sparse saves %.2f s." % (
             statistics.median(sparse), statistics.median(dense) - statistics.median(sparse)))
     out.append("")
-    out.append("Arms (export of every clip: the /v1 export; times are of the pipeline call)")
+    out.append("Arms (export of every clip: the /v1 export; times are of the pipeline call; a saving is the mean over the clips both arms have as steady clips)")
     out.append("| arm | H3_SOL_DENSE_STEPS | clips | clip s | min-max | forwards 1 / 2 / 3 / 4 s | saved against ddds s (same clips) | per clip |")
     out.append("|---|---|---|---|---|---|---|---|")
-    saved = {}
+    saved, saved_fw = {}, {}
+    clean = Path(tempfile.mkdtemp(prefix="t1065-post-")) / "results.jsonl"  # the records without the one-off clips, for the reconcile
+    clean.write_text("".join(json.dumps(r) + "\n" for r in recs if r not in oneoff))
     for arm in ("d3", "d2", "d1"):
         rs = by.get(arm)
         if not rs:
@@ -155,13 +166,14 @@ def main():
         diffs = [total(base[c]) - total(rs[c]) for c in both]
         if arm != "d3" and diffs:
             saved[arm] = mean(diffs)
+            saved_fw[arm] = mean(sum(forwards(base[c])) - sum(forwards(rs[c])) for c in both)
         out.append("| %s | %s | %d | %.2f | %s | %s | %s | %s |" % (
             MODE[arm], arm[1], len(rs), mean(total(r) for r in rs.values()), rng(total(r) for r in rs.values()),
             " / ".join("%.2f" % f for f in fw), "-" if arm == "d3" or not diffs else "%.2f" % mean(diffs),
             "-" if arm == "d3" else ", ".join("%s %.2f" % (c, d) for c, d in zip(both, diffs))))
     for arm in ("d2", "d1"):
         if arm in by:
-            out.append("reconcile %s against ddds: %s" % (MODE[arm], reconcile(root / "results.jsonl", arm)))
+            out.append("reconcile %s against ddds: %s" % (MODE[arm], reconcile(clean, arm)))
     out.append("")
     out.append("A change of the dense-forward count between two requests (the first clip of a block against the same clip later in the block)")
     switch = {}
@@ -209,7 +221,7 @@ def main():
             r["programs_after"] - r["programs_before"]))
     out.append("")
     out.append("fasth3_ab.py table (the project's own split over the same clips)")
-    out.append(fasth3_ab.table(recs))
+    out.append(fasth3_ab.table([r for r in recs if r not in oneoff]))
     text = "\n".join(out) + "\n"
     (SPLIT / ("split-%s.txt" % label)).write_text(text)
 
@@ -227,13 +239,16 @@ def main():
     for arm in ("d2", "d1"):
         if arm in by:
             rs = by[arm]
-            note += "H3_SOL_DENSE_STEPS=%s (%s): %.2f s, saves %.2f s a clip%s. " % (
-                arm[1], MODE[arm], mean(total(r) for r in rs.values()), saved.get(arm, float("nan")),
+            note += "H3_SOL_DENSE_STEPS=%s (%s): %.2f s, saves %.2f s a clip on the same clips (%.2f s of it in the forwards)%s. " % (
+                arm[1], MODE[arm], mean(total(r) for r in rs.values()), saved.get(arm, float("nan")), saved_fw.get(arm, float("nan")),
                 "; the first clip after the change costs %+.2f s" % switch[arm] if arm in switch else "")
     if sparse:
         note += "Steady forwards: dense %.2f s, sparse %.2f s. " % (statistics.median(dense), statistics.median(sparse))
     if chain:
         note += "Chained second clip (starts on the first clip's last frame): %s. " % ", ".join("%s %.2f s" % (MODE[r["arm"]], total(r)) for r in chain)
+    for r in oneoff:
+        note += "Not in these means, a one-off: %s %s took %.2f s because its prompt encode compiled %d programs (%.2f s): the first prompt of its token length in the process. " % (
+            MODE[r["arm"]], r["clip"], total(r), r["programs_after"] - r["programs_before"], stages(r).get(enc, 0.0))
     note += "Beside: run 3723's record 8.70 s (10 s, start frame only, 0.52 s a dense forward made sparse); the chat agent's 9.2-9.4 s (10 s) and 4.1-4.3 s (4 s) on f302. "
     note += gap + " Full table: %s" % (SPLIT / ("split-%s.txt" % label))
     print(note)
