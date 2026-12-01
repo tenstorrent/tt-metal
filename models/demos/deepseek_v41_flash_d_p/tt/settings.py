@@ -1373,9 +1373,10 @@ TABLE = {
         "8x4) through the fork ttnn.bringup.rotary_embedding_indexed: ONE program for the whole mesh instead of one "
         "per chip (the stock op bakes my_sp_coord per coordinate; with per-chip pre-sliced cos / sin and "
         "kv_actual_global 0 every chip reads row 0, so the programs are identical; the fork's opt-in uniform option "
-        "until P1.4, automatic since). Same kernels, same values. off = the stock "
-        "ttnn.experimental.deepseek_prefill.rotary_embedding_indexed (32 programs a call on 8x4; the fork inside a "
-        "gather-hide region, where only it takes a grid)",
+        "until P1.4, automatic since; since the P1.5c re-sync both the fork and the stock op take main #64703's chip "
+        "table: one program a mesh either way, the fork keeps output_tensor / max_grid). Same kernels, same values. "
+        "off = the stock ttnn.experimental.deepseek_prefill.rotary_embedding_indexed (the fork inside a gather-hide "
+        "region, where only it takes a grid)",
     ),
     "ROPE_CHAINS": Setting(
         "on",

@@ -1,25 +1,22 @@
 # ttnn.bringup.rotary_embedding_indexed
 
 ## What it does
-Fork of `ttnn.experimental.deepseek_prefill.rotary_embedding_indexed`. It builds ONE program for the whole mesh
-range instead of one per mesh coordinate whenever the program does not depend on the coordinate (the opt-in
-`uniform=True` until P1.4; automatic since, the option removed: main #64703 makes every call one program, taken when
-this fork is re-synced). The stock op bakes each chip's `my_sp_coord` as a
-compile-time arg, so a 32-chip mesh gets 32 programs per call and every cache hit re-applies the run args to all 32.
-With per-chip pre-sliced cos / sin (`kv_actual_global == 0`, no `seq_subshard_axis`), the reader's cos / sin row offset is
-0 on every chip, so the programs are identical and one is enough. The kernels, args and values are the same as the
-stock op's. Everything else is unchanged from the stock op.
+Fork of `ttnn.experimental.deepseek_prefill.rotary_embedding_indexed`, synced with it @ `d8954a394ca`. Like the source
+since #64703, it builds ONE program per mesh coordinate range whenever fabric is up (1D / 2D routing tables): each chip's
+SP / query-subshard index comes from a compile-time table indexed by the fabric chip id (chip_position.hpp), for every
+call (scalar or metadata kv_actual_global, any subshard axis). Without fabric, one program per chip. The fork adds
+`output_tensor`, `max_grid` and chain mode (below); everything else is the source op. (Before the sync: the fork's own
+`uniform` path, opt-in until P1.4, then automatic for kv_actual_global 0; replaced by #64703's table.)
 
 ## Consider it instead of
-`ttnn.experimental.deepseek_prefill.rotary_embedding_indexed`, when each chip passes its own cos / sin rows (pre-sliced
-per chip) with `kv_actual_global` 0. That is the natural-block layout, where every chip reads from row 0.
+`ttnn.experimental.deepseek_prefill.rotary_embedding_indexed` when a call needs `output_tensor`, `max_grid` (a
+sub-device region) or a chain-mode fold (split / to_layout / concat / cast around the RoPE). Without those, the two
+are the same program since the d8954a394ca sync.
 
 ## Options
 - `max_grid` (ttnn.CoreCoord, default None) on `ttnn.bringup.rotary_embedding_indexed`: the op's cores inside that rectangle of the grid; default the whole grid. Since P1.4 (main's convention: matmuls only are capped) deepseek_v41_flash_d_p passes it only inside a gather-hide region (a sub-device of 11 x 10), where the whole grid would span two sub-devices.
-- One program per mesh coordinate range (no option since P1.4; `uniform=True` before): taken automatically on the
-  scalar form with `kv_actual_global == 0` and no `seq_subshard_axis`; otherwise the stock op's per-coordinate
-  programs. The choice is in the program hash (a call with `kv_actual_global != 0` never hits a one-program workload)
-  and re-checked on every call (miss and hit).
+- One program per mesh coordinate range: no option (upstream #64703's chip table since the d8954a394ca sync; the
+  fork's `uniform` before).
 
 - `output_tensor=` (scalar form only, default None = the op allocates its output, unchanged): the op writes that tensor, whose spec must be exactly the output spec (checked on every call, miss and hit), and returns a tensor of its buffer. Not the input. (CHANGELOG: output_tensor, deepseek_v41_flash_d_p P.16.)
 
@@ -59,13 +56,17 @@ per chip) with `kv_actual_global` 0. That is the natural-block layout, where eve
   alternating (`deepseek_v41_flash_d_p/tt/perf_rope_uniform.py`): warm wall median 438.6 ms (stock) -> 399.7 ms
   (uniform), n 6 each. Final hidden state bit-identical.
 - Output byte-identical to the stock op on every chip: 6 model shapes, a miss and a hit (`test_uniform_matches_stock`).
+- After the d8954a394ca sync (8x4, deepseek_v41_flash_d_p tests/test_rope_resync.py, chunk 8192 and 5120 rows): every
+  rope_stock site and chain case exact vs the stock op / the unfused chain, repeats bit-identical; warm host a cached
+  call (q with prefix, 256 rows) fork 40.1 us, stock 39.5 us (both one program; upstream's override skips a repeated
+  patch).
 
 ## Limits
 - Chain mode: bf16 input / cos / sin / trans_mat, interleaved tensors, rows a multiple of 32, tile-aligned head width
   and rotary region; a ROW_MAJOR output is bf16 without group_heads; cos / sin [1, 1, >= S, R] read from row 0
   (per-chip pre-sliced). The bfloat4_b rule is exact for groups whose max is >= 2^-124 (ckv_round_bfp4.hpp).
-- The one-program path needs the scalar form, `kv_actual_global == 0` and no `seq_subshard_axis`; other calls build one
-  program per coordinate (per-chip offsets).
+- The one-program path needs fabric routing tables (1D / 2D fabric) and a mesh within one fabric mesh; else one
+  program per chip (the source's rule, #64703).
 - Tested on 8x4 only (test_uniform has 2x4 / 2x2 cases for those boxes). Source tests carried: the 8x4 and
   single-device cases (18, `tests/source.yaml`). The 2x2 / 2x4 upstream cases are not carried from the Galaxy.
 

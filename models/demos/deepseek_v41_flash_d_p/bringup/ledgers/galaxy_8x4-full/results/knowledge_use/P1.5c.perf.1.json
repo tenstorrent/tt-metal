@@ -1,0 +1,72 @@
+{
+ "used": [
+  {
+   "id": "DS41-419",
+   "how": "made base / upstream copies with fork_op.rewrite + isolate_namespaces on git archives (no worktree); qualified upstream's unqualified chip_lookup_table / chip_mapping_hash with ::ttnn::operations::experimental::deepseek_prefill::",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-420",
+   "how": "after the clean reader merge, checked for fork #ifdefs that upstream's new code paths could bypass (none in the reader; chain kernels untouched)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-382",
+   "how": "kept max_grid (the plan said drop it): the model passes dm_grid() inside gather-hide regions",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-147",
+   "how": "the fork's per-chip -> one-program rationale; replaced the fork's uniform path with #64703's chip table and re-measured the host time (40 us a cached call)",
+   "traced": true,
+   "cited": true
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-147",
+   "evidence": "after the rebase onto d8954a394ca (#64703) the stock ttnn.experimental.deepseek_prefill.rotary_embedding_indexed is itself one program a mesh: 39.5 us host a cached call on 8x4 (tests/test_rope_resync.py, P1.5c), not 101 us with 32 programs; the fork's uniform option no longer exists (dropped in this sync)",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "when the branch carries a cherry-pick on a fork's source that main dropped (#55962 here), the sync's upstream copy must come from HEAD, not main (added as DS41-421)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: an upstream sync of the same op, same shapes; layer records bit-identical (bt_p15c_8192 vs bt_p15b_8192, 0 of 91 differ)"
+  }
+ ],
+ "cited_only": [
+  "DS41-421"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "P1.5c",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-01T06:00:18",
+  "head": "e6ab3789db6",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.5c.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/P1.5c.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_rope_resync.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/rotary_embedding_indexed/CHANGELOG.md",
+   "ttnn/ttnn/bringup/rotary_embedding_indexed/README.md",
+   "ttnn/ttnn/bringup/rotary_embedding_indexed/device/kernels/dataflow/reader_rotary_embedding_indexed_interleaved_start_id.cpp",
+   "ttnn/ttnn/bringup/rotary_embedding_indexed/device/rotary_embedding_indexed_device_operation.cpp",
+   "ttnn/ttnn/bringup/rotary_embedding_indexed/device/rotary_embedding_indexed_device_operation.hpp"
+  ]
+ }
+}

@@ -114,3 +114,37 @@ Mechanical fork changes (fork_op.py): namespace `ttnn::operations::bringup`, CMa
 - Files: rotary_embedding_indexed.{hpp,cpp}, rotary_embedding_indexed_nanobind.cpp,
   device/rotary_embedding_indexed_device_operation.{hpp,cpp}, tests/unit/{test_uniform,test_output_tensor,
   test_chain}.py, README.md, ../INDEX.md.
+
+### Upstream sync to source @ `d8954a394ca` (2026-12-01, deepseek_v41_flash_d_p P1.5c): full sync, #64703
+- Method (rebase-bringup skill section 3): base = fork_op.py's mechanical copy (rewrite + isolate_namespaces on a
+  `git archive`, DS41-419) of the source @ `107f838f379` (the last sync, no skipped commits); upstream = the same copy
+  of the source @ the rebased HEAD = `d8954a394ca` + the branch's carried #55962 cherry-pick (`b684f532c7d`: main lost
+  the up-front-compile defer when #65553 rewrote the call; the branch re-applies it, and the fork already had it).
+  `107f838f379` is not an ancestor of main; its only source commit main lacks is that #55962. 3 files changed upstream.
+- Taken: `9e451790929` #64703 (one program for the whole mesh: the reader's SP / subshard index from a compile-time
+  chip table indexed by the fabric chip id, `chip_position.hpp`; `chip_lookup_table` / `chip_mapping_hash` in
+  create_mesh_workload and the hash; `override_runtime_arguments` skips the patch when the addresses and
+  kv_actual_global repeat, kept on the first program's SharedVariables::applied_run_args, never while recording a
+  command list); `738fbb8b221` #65553 (Metal 2.0 program API stable: `Program(mesh, spec, defer)`,
+  `update_program_run_args(ValidationMode)`, already ported by hand in P1.1); `7c5d6b064ea` #63424 / `eaaac823501`
+  #67012 (header moves; already in the fork by hand, the merge added `workload/mesh_workload.hpp`).
+- Merge: reader kernel and device_operation.hpp clean; device_operation.cpp 4 conflicts, resolved: includes (both),
+  hash (the fork's max_grid term and upstream's chip_mapping_hash), create_mesh_workload (upstream's chip table in place
+  of the fork's `uniform` branch), a comment (upstream's).
+- Dropped: the fork's `uniform` attribute (automatic since P1.4) and its validation / hash term: #64703 covers every
+  call (also metadata / kv_actual_global != 0 / seq_subshard_axis) with one program when fabric is up. Without fabric
+  routing tables, one program per chip (upstream's rule).
+- By hand (DS41-419): `chip_lookup_table` / `chip_mapping_hash` qualified `::ttnn::operations::experimental::
+  deepseek_prefill::` (fork_op moves the op's namespace). Grep after the merge: no new `prim::bringup::` (the 3 hits are
+  the fork's own `ttnn::prim::bringup` prims, as before) and no `bringup::bringup`; no fork `#ifdef` in the merged
+  reader (DS41-420 checked).
+- Kept: chain mode (rope_chain_device_operation + device/kernels/chain/, untouched: its own descriptor op, one program
+  per range, no chip-dependent args), `output_tensor`, `max_grid` (the model passes it inside gather-hide regions,
+  DS41-382), `row_major_output`.
+- Behaviour: values unchanged (my_sp_coord only offsets the cos / sin rows when kv_actual_global != 0; the model passes
+  0). Calls that had per-chip programs (kv_actual_global != 0, metadata, subshard) now get one; no model call does.
+- Tests: deepseek_v41_flash_d_p tests/test_rope_resync.py on the 8x4 (the unit tests' bodies at chunk 8192 / 5120 rows):
+  every rope_stock site == the stock op and the torch reference, repeats / max_grid 11 x 10 / output_tensor
+  bit-identical, chain mode == the unfused chains; host a cached call 40.1 us (P1.4's automatic uniform: ~52 us).
+- Files: device/rotary_embedding_indexed_device_operation.{hpp,cpp},
+  device/kernels/dataflow/reader_rotary_embedding_indexed_interleaved_start_id.cpp, README.md, ../INDEX.md.

@@ -863,3 +863,50 @@
     2.98-3.02. The embedding does the same work at every history length, so a cost of its own would show on every rung.
     Read as noise of the long-context attention, as in P1.5a.
 - Quick A/B (orchestrator measure --task P1.5b, ab_mode none): skip_positions, packed_walls and no_rebuild all rc 0.
+
+## P1.5c (perf.1): re-sync ttnn.bringup.rotary_embedding_indexed to main d8954a394ca (#64703; keep chain mode)
+- Expected saving a chunk (written before measuring): device ~0 (+-0.01 ms; the reader now takes its SP index from a
+  compile-time chip table entry picked by the fabric chip id instead of a compile-time scalar: a few cycles a core).
+  Host ~0 to -2 ms: the one program per mesh was already automatic since P1.4 for every model call (kv_actual_global
+  0); upstream's override_runtime_arguments also skips the patch when the addresses and kv_actual_global repeat
+  (output_tensor sites with load-time buffers), ~136 calls a chunk. Values: bit-identical expected.
+- Check before any full load: the full model only for the gate (cross-branch record, ladder); the op is checked at op
+  level on the held mesh first (tests/test_rope_resync.py, 0 model loads).
+- Plan's 'main since' re-checked on the rebased tree: the source moved by 4 commits since the 107f838f379 sync: #64703
+  (one program per mesh from a fabric-chip-id table, plus an override skip on repeated addresses), #65553 / #63424 /
+  #67012 (Metal 2 API stable and header moves; already in the fork by hand since P1.1). 107f838f379 is not an
+  ancestor of main; its one source commit main lacks is #55962 (the up-front-compile defer), which #65553 dropped on
+  main and the branch re-applies (b684f532c7d). So the upstream copy was taken at HEAD, not at d8954a394ca, to keep
+  the defer (DS41-421).
+- Method (rebase-bringup skill section 3, DS41-419): base / upstream copies by fork_op.rewrite + isolate_namespaces on a
+  git archive of 107f838f379 / HEAD under /tmp/p15c (script /tmp/p15c/scripts/mk.py). git merge-file: reader and .hpp
+  clean, .cpp 4 conflicts (includes, hash, create_mesh_workload, a comment), resolved as upstream's code plus the
+  fork's max_grid hash term. By hand: chip_lookup_table / chip_mapping_hash qualified (DS41-419). The fork's `uniform`
+  attribute was dropped (its validation, hash term and prim setter): #64703's table covers every call. Grep: no new
+  prim::bringup:: / bringup::bringup. DS41-420: no fork #ifdef in the merged reader.
+- Kept: chain mode (its own descriptor op and kernels, untouched by the merge), output_tensor, max_grid (the model
+  passes dm_grid() inside gather-hide regions, DS41-382), row_major_output. No switch: ab_mode none. ROPE_UNIFORM_PROGRAM
+  text updated (since the rebase the stock op is one program a mesh too).
+- Op check (held mesh, 0 model loads): tests/test_rope_resync.py (new, BATCH_SHARED), 1 passed in 96 s: the 6 rope_stock
+  sites at 8192 (256 / 512 rows) and 5120 (160 / 320 rows): fork == stock on every chip (miss + hit), rotated columns
+  vs torch, copied columns exact; 3 repeats, max_grid 11 x 10, output_tensor all bit-identical; chain mode (q RM at both
+  chunks, indexer q bfp4, out bfp8 grouped / plain, tile + output_tensor) == the unfused chains. Host a cached call (q
+  with prefix, 256 rows): fork 40.1 us, stock 39.5 us (P1.4's automatic uniform: ~52 us, README).
+- Fork regression / source baseline not re-run (Phase 1 rule: no fork regression suites on the 8x4).
+- Gate P1.5c --check: PASS (determinism 0; cross_branch_compared_8192 91; 0 builds after warm-up; no_rebuild 1).
+  Layer records bt_p15c_8192 vs bt_p15b_8192: 0 of 91 entries differ (bit-identical, as expected).
+- Ladder vs P1.5b (8192; phase1_compare, device ms on the slowest chip): 18 of 21 rungs within +0.5; 8 of them down by
+  more than 0.5 (single 1M -1.6, 4x2k 524k -1.5, 4x1792s 786k -1.1, ...). Flagged: single 786k +0.9 (attention +0.34,
+  attn_residual +0.17), 4x2k 131k +1.1 (history_gather 0.17 -> 1.07), 4x2k 139k +0.7 (history_gather +0.25, experts
+  +0.22). The sections that hold the op's calls are flat (kv 0.39 -> 0.40, compressor 2.09 -> 2.05 / 2.79 -> 2.75).
+  The flags are the same pattern P1.5a / P1.5b re-measured as noise (history_gather, long-context attention). Not
+  re-measured.
+- Quick A/B (orchestrator measure --task P1.5c, ab_mode none): skip_positions, packed_walls, no_rebuild all rc 0.
+  (By mistake a second measure was started while the first was still running: a duplicate request of the same plan
+  was queued on the resident runner.)
+- Per-chunk values touched: none new. kv_actual_global stays a common runtime arg (0 on every model call), patched on
+  a hit only when it or an address changed (upstream's skip); the chip table is per mesh (compile-time, hashed via
+  chip_mapping_hash), not per chunk.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.5c --spec $BRINGUP_SPEC --check`; op check:
+  `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh
+  --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_rope_resync.py"`.

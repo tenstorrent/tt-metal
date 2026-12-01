@@ -1781,3 +1781,5 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   medians 0.17..0.92, max 1.0..5.3. Regression judgement from here: device ms with AND without history_gather; the final
   table shows both.
 - 04:26 RAM trend: unaccounted 44.3 GiB (36.8 at 02:56, 2.5 after boot); avail 85 GB with a model loaded. Reboot needed when avail with a model falls toward ~40 GB (est. ~6-8 more device-open cycles at this rate); will flag to the owner before.
+- 05:04 P1.5b PASS -> e6ab3789db6, ACCEPTED (embedding re-synced to main incl. runtime-rows reader / writer; server order kept); no rung regresses vs P1.5a.
+- 05:4x OWNER: just keep going (no pause for a reboot at P1.6c). Continuing; RAM watched each guard (unaccounted 51.1 GiB at 05:41).
