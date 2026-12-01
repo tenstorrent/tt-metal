@@ -16,6 +16,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -33,6 +34,7 @@
 #include "test_utils/bf16_ulp.hpp"
 #include "test_utils/program_cache.hpp"
 #include "test_utils/random_data.hpp"
+#include "tt-metalium/data_formats/bfloat16.hpp"
 
 class SwigluPackedOpTest : public ttml::test_utils::DeviceSuiteTest {};
 
@@ -167,10 +169,6 @@ constexpr std::array<GradAndUp, 9> kEveryGatePairs{{
     {0.5F, kBf16Max},
 }};
 
-float bf16_bits_to_float(uint32_t bits) {
-    return std::bit_cast<float>(bits << 16U);
-}
-
 // float64 correctly rounded to BF16: round to odd into float32, then to nearest even, overflowing to infinity.
 float round_to_bf16(double value) {
     if (std::isnan(value)) {
@@ -268,8 +266,8 @@ TEST_F(SwigluPackedOpTest, Backward_MatchesReference_2x64x512) {
 
 // Every one of the 65536 BF16 bit patterns as the gate, with each pair in kEveryGatePairs. This reaches what the
 // random gates above do not: the clamp of the exponent, the underflow of exp(-|gate|), the 2^64-scaled products for
-// gate <= -64, overflow to infinity, and infinite gates. The reference takes the gates as stored, where a NaN gate is
-// +inf, and a subnormal gate may be read as zero.
+// gate <= -64, overflow to infinity, and infinite and NaN gates. The gates go to the device as raw BF16 bits, since
+// core::from_vector stores a NaN as +inf; a subnormal gate may be read as zero.
 TEST_F(SwigluPackedOpTest, Backward_EveryBf16Gate) {
     using namespace ttml;
     constexpr uint32_t kGates = 65536U;
@@ -277,24 +275,34 @@ TEST_F(SwigluPackedOpTest, Backward_EveryBf16Gate) {
     constexpr uint32_t kRowsPerPair = kGates / kInner;
     const uint32_t rows = kRowsPerPair * static_cast<uint32_t>(kEveryGatePairs.size());
 
-    std::vector<float> packed_host(static_cast<size_t>(rows) * 2U * kInner);
+    std::vector<bfloat16> packed_host(static_cast<size_t>(rows) * 2U * kInner);
     std::vector<float> dh_host(static_cast<size_t>(rows) * kInner);
     for (size_t pair = 0; pair < kEveryGatePairs.size(); ++pair) {
         for (uint32_t gate_bits = 0; gate_bits < kGates; ++gate_bits) {
             const size_t row = pair * kRowsPerPair + gate_bits / kInner;
             const size_t column = gate_bits % kInner;
-            packed_host[row * 2U * kInner + column] = bf16_bits_to_float(gate_bits);
-            packed_host[row * 2U * kInner + kInner + column] = kEveryGatePairs[pair].up;
+            packed_host[row * 2U * kInner + column] = std::bit_cast<bfloat16>(static_cast<uint16_t>(gate_bits));
+            packed_host[row * 2U * kInner + kInner + column] = bfloat16(kEveryGatePairs[pair].up);
             dh_host[row * kInner + column] = kEveryGatePairs[pair].dh;
         }
     }
     auto* device = &autograd::ctx().get_device();
-    const auto packed = core::from_vector(packed_host, ttnn::Shape({1U, 1U, rows, 2U * kInner}), device);
+    // Tilized on the host, which keeps every bit pattern.
+    const auto packed = ttnn::Tensor::from_vector(
+        packed_host,
+        tt::tt_metal::TensorSpec(
+            ttnn::Shape({1U, 1U, rows, 2U * kInner}),
+            tt::tt_metal::TensorLayout(ttnn::DataType::BFLOAT16, ttnn::Layout::TILE, ttnn::DRAM_MEMORY_CONFIG)),
+        device);
     const auto dL_dh = core::from_vector(dh_host, ttnn::Shape({1U, 1U, rows, kInner}), device);
     const auto got = core::to_vector(metal::swiglu_packed_bw(packed, dL_dh));
     const auto packed_stored = core::to_vector(packed);
     const auto dh_stored = core::to_vector(dL_dh);
     ASSERT_EQ(got.size(), packed_stored.size());
+    const auto stored_nan_gates =
+        std::count_if(packed_stored.begin(), packed_stored.end(), [](float value) { return std::isnan(value); });
+    ASSERT_EQ(stored_nan_gates, 2 * 127 * static_cast<int>(kEveryGatePairs.size()))
+        << "every NaN bit pattern must reach the device as a NaN gate";
 
     size_t mismatches = 0;
     std::ostringstream first_mismatches;
