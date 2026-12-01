@@ -1,7 +1,7 @@
 Case name,Senders,Payload bytes,Num packets,Buffers per channel,Forwarder NOC,Bytes per cycle,Throughput GB/s
 buffer_sweep_1s_max_buf1_r0,1,4352,10000,1,RISCV_0_default,7.498278342226,10.122675762005
-buffer_sweep_1s_max_buf2_r0,1,4352,10000,2,RISCV_0_default,14.567485920384,19.666105992519
-buffer_sweep_1s_max_buf4_r0,1,4352,10000,4,RISCV_0_default,29.005772495303,39.157792868659
+buffer_sweep_1s_max_buf2_r0,1,4352,10000,2,RISCV_0_default,15.049000000000,20.316150000000
+buffer_sweep_1s_max_buf4_r0,1,4352,10000,4,RISCV_0_default,29.792000000000,40.219200000000
 buffer_sweep_1s_max_buf8_r0,1,4352,10000,8,RISCV_0_default,38.967957987670,52.606743283355
 buffer_sweep_1s_max_buf16_r0,1,4352,10000,16,RISCV_0_default,38.987297773549,52.632851994292
 payload_sweep_1s_64B_buf8_r0,1,64,10000,8,RISCV_0_default,0.596344038330,0.805064451746
@@ -29,7 +29,7 @@ payload_sweep_1s_4096B_buf8_r1,1,4096,10000,8,RISCV_1_default,37.419515154173,50
 payload_sweep_1s_max_buf8_r1,1,4352,10000,8,RISCV_1_default,39.576480730564,53.428248986262
 sender_sweep_1s_max_buf8_r1,1,4352,10000,8,RISCV_1_default,39.578244333818,53.430629850654
 sender_sweep_2s_max_buf8_r1,2,4352,10000,8,RISCV_1_default,35.079531472232,47.357367487513
-sender_sweep_4s_max_buf8_r1,4,4352,10000,8,RISCV_1_default,35.492298652361,47.914603180687
+sender_sweep_4s_max_buf8_r1,4,4352,10000,8,RISCV_1_default,36.815000000000,49.700250000000
 sender_sweep_8s_max_buf8_r1,8,4352,10000,8,RISCV_1_default,39.654286964872,53.533287402577
 sender_sweep_16s_max_buf8_r1,16,4352,10000,8,RISCV_1_default,39.704322765946,53.600835734027
 sender_sweep_32s_max_buf8_r1,32,4352,10000,8,RISCV_1_default,40.118057663082,54.159377845161
