@@ -307,7 +307,7 @@ def test_legacy_fused_bias_fp32_dest_acc(device, family):
     _run_legacy(device, family, ttnn.mxint8, ttnn.mxint8, ttnn.bfloat16, bias=True, fp32_dest_acc_en=True)
 
 
-@pytest.mark.parametrize("family", [f for f in LEGACY_FAMILIES if f != "reuse"])
+@pytest.mark.parametrize("family", LEGACY_FAMILIES)
 @pytest.mark.parametrize("small_block", [3, 1], ids=["small_in_last_block", "small_in_middle_block"])
 def test_legacy_fp32_dest_acc_partials_precision(device, family, small_block):
     # Four K blocks (in0_block_w=1). in0 is all ones; in1 makes block 0 sum to 1.0 and adds 2^-12 in one later
