@@ -221,9 +221,9 @@ class TestConfig:
     EXTRA_INCLUDE_APPEND: ClassVar[List[str]] = []
     # Extra -I dirs for #include <foo.cpp> (tests/helpers/src style).
     EXTRA_SRC_INCLUDE_PREPEND: ClassVar[List[str]] = []
+    EXTRA_SRC_INCLUDE_APPEND: ClassVar[List[str]] = []
     # ``<tree>/ld`` of the trees from add_helpers_tree(), first wins; see linker_script().
     EXTRA_LINKER_SCRIPT_DIRS: ClassVar[List[Path]] = []
-    EXTRA_SRC_INCLUDE_APPEND: ClassVar[List[str]] = []
     # Truncated sha256 in _safe_artefact_key — on-disk name only, not a variant id.
     ARTEFACT_KEY_HASH_CHARS: ClassVar[int] = 12
     WITH_COVERAGE: ClassVar[bool] = False
@@ -1056,9 +1056,10 @@ class TestConfig:
 
     @staticmethod
     def require_toolchain() -> None:
-        """Fail with the places looked in when there is no SFPI compiler; called where compiling starts."""
+        """Fail when there is no SFPI compiler the harness builds with; called where compiling starts."""
         if not Path(TestConfig.GXX).is_file():
             raise RuntimeError(toolchain.missing_sfpi_message(TestConfig.LLK_ROOT))
+        toolchain.usable_sfpi_version(TestConfig.SFPI_ROOT)
 
     @staticmethod
     def check_toolchain() -> None:
@@ -1067,19 +1068,32 @@ class TestConfig:
         Also says so when it is not the release ``LLK_HOME`` pins or, when
         consuming, not the release the ELFs were built with: consuming never
         rebuilds, so ELFs of an earlier toolchain would otherwise run unnoticed.
+
+        A compiler the harness cannot build with stops a producer here. Any
+        other session may never compile (a consumer, host-only tests), so it
+        is told and stopped by require_toolchain() if it does.
         """
         if not Path(TestConfig.GXX).is_file():
+            return
+        try:
+            toolchain.usable_sfpi_version(TestConfig.SFPI_ROOT)
+        except RuntimeError as error:
+            if TestConfig.BUILD_MODE == BuildMode.PRODUCE:
+                raise
+            toolchain.report_unusable_sfpi(error)
             return
         version = toolchain.check_sfpi(TestConfig.SFPI_ROOT, TestConfig.LLK_ROOT)
         logger.info("SFPI {} at {}", version, TestConfig.SFPI_ROOT)
         built_with = TestConfig.ARTEFACTS_DIR / "sfpi.version"
         if TestConfig.BUILD_MODE != BuildMode.CONSUME:
             built_with.write_text(f"{version}\n")
-        elif built_with.is_file() and built_with.read_text().strip() != str(version):
-            toolchain.report_sfpi_drift(
-                f"The ELFs in {TestConfig.ARTEFACTS_DIR} were built with SFPI {built_with.read_text().strip()}, "
-                f"not with the installed {version}; run the compile producer again to rebuild them."
-            )
+        elif built_with.is_file():
+            built_version = built_with.read_text().strip()
+            if built_version != str(version):
+                toolchain.report_sfpi_drift(
+                    f"The ELFs in {TestConfig.ARTEFACTS_DIR} were built with SFPI {built_version}, "
+                    f"not with the installed {version}; run the compile producer again to rebuild them."
+                )
 
     @staticmethod
     def setup_mode(

@@ -25,9 +25,10 @@ SFPI_STRICT_ENV = "LLK_SFPI_STRICT"
 # Where the SFPI deb and rpm packages install; tt-metal's JIT falls back to it as well (jit_build/build.cpp).
 SYSTEM_SFPI_ROOT = Path("/opt/tenstorrent/sfpi")
 
-# The release tt-metal pinned when the newest toolchain flag the harness passes was added (Quasar's
-# -march=..._xttzbkb, TestConfig.QUASAR_VECTOR_MARCH). What an LLK tree's own sources need is its pin, often newer.
-MIN_SFPI_VERSION = (7, 84, 0)
+# The first release that knows every flag the harness passes: the newest is Quasar's
+# -mcpu=tt-qsr32-vector-tensix (TestConfig.QUASAR_VECTOR_MCPU), which 8.1.0 rejects as an unknown CPU.
+# What an LLK tree's own sources need is its pin, often newer.
+MIN_SFPI_VERSION = (8, 2, 0)
 
 _COMPILER = Path("compiler") / "bin" / "riscv-tt-elf-g++"
 # ``riscv-tt-elf-g++ --version`` starts ``riscv-tt-elf-g++ (tenstorrent/sfpi:7.95.0[1101]) 15.1.0``.
@@ -147,9 +148,26 @@ def report_sfpi_drift(message: str) -> None:
     logger.warning("{}", message)
 
 
+def usable_sfpi_version(root: Path) -> SfpiVersion:
+    """The release of the toolchain at ``root``; refused when it cannot be run or is older than the minimum."""
+    version = installed_sfpi_version(root)
+    if version.release is not None and version.release < MIN_SFPI_VERSION:
+        minimum = ".".join(str(number) for number in MIN_SFPI_VERSION)
+        raise RuntimeError(
+            f"SFPI {version} at {root} is older than {minimum}, the oldest release this harness builds with. "
+            f"Install a newer one, or point {SFPI_ROOT_ENV} at one."
+        )
+    return version
+
+
+def report_unusable_sfpi(error: RuntimeError) -> None:
+    """A toolchain the harness cannot build with, in a session that may never compile: a warning."""
+    logger.warning("{} This session fails where it first compiles.", error)
+
+
 def check_sfpi(root: Path, llk_home: Path) -> SfpiVersion:
     """The toolchain at ``root`` is new enough for the harness; say so when it is not the one ``llk_home`` pins."""
-    version = installed_sfpi_version(root)
+    version = usable_sfpi_version(root)
     if version.release is None:
         logger.warning(
             "SFPI {} at {} is not a numbered release; it is not checked against the minimum or the pin.",
@@ -157,12 +175,6 @@ def check_sfpi(root: Path, llk_home: Path) -> SfpiVersion:
             root,
         )
         return version
-    if version.release < MIN_SFPI_VERSION:
-        minimum = ".".join(str(number) for number in MIN_SFPI_VERSION)
-        raise RuntimeError(
-            f"SFPI {version} at {root} is older than {minimum}, the oldest release this harness builds with. "
-            f"Install a newer one, or point {SFPI_ROOT_ENV} at one."
-        )
     pinned = pinned_sfpi_release(llk_home)
     if pinned is not None and pinned != version.release:
         pin = ".".join(str(number) for number in pinned)

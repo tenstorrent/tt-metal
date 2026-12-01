@@ -368,25 +368,43 @@ def test_a_helpers_tree_replaces_the_linker_scripts_it_has(
     )
 
 
-def test_a_checkout_harness_builds_with_the_helpers_of_llk_home(tmp_path):
+def test_a_checkout_harness_builds_with_the_helpers_of_llk_home(tmp_path, monkeypatch):
     """The SFPU report tool runs one harness checkout on two trees; each side's device code must be its own."""
     assert not harness_files.harness_is_installed()
     assert harness_files.build_helpers_tree(tmp_path) == tmp_path / "tests/helpers"
 
+    # The call, not only the function: setup_paths is where a session's device code is chosen. It assigns
+    # class attributes only, so the session's own are put back whatever it set.
+    for name, value in list(vars(TestConfig).items()):
+        if name.isupper():
+            monkeypatch.setattr(TestConfig, name, value)
+    TestConfig.setup_paths(tmp_path)
 
-def test_linker_script_dirs_change_the_variant_id(isolated_search_dirs, tmp_path):
+    helpers = tmp_path / "tests/helpers"
+    assert TestConfig.HELPERS == helpers
+    assert TestConfig.RISCV_SOURCES == helpers / "src"
+    assert TestConfig.LINKER_SCRIPTS == helpers / "ld"
+
+
+@_IN_TREE_REGIMES
+def test_linker_script_dirs_change_the_variant_id(
+    isolated_search_dirs, tmp_path, in_tree
+):
     """The same headers and sources with and without the tree's ``ld/`` link differently.
 
     CONSUME mode finds its ELF by the id, so the two must not share one.
     """
+    clear_search_dirs(in_tree)
     TestConfig.add_include_dirs(tmp_path / "include")
     TestConfig.add_src_include_dirs(tmp_path / "src")
     without_linker_scripts = variant_id()
 
-    clear_search_dirs(False)
+    # The same two dirs again, so the tree's ld/ is the only thing that differs.
     TestConfig.add_helpers_tree(tmp_path)
 
     assert variant_id() != without_linker_scripts
+    TestConfig.EXTRA_LINKER_SCRIPT_DIRS.clear()
+    assert variant_id() == without_linker_scripts
 
 
 @_IN_TREE_REGIMES

@@ -25,6 +25,11 @@ _spec = importlib.util.spec_from_file_location("build_wheel", _BUILDER)
 build_wheel = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(build_wheel)
 
+_NEWEST = _BUILDER.with_name("newest_release.py")
+_spec = importlib.util.spec_from_file_location("newest_release", _NEWEST)
+newest_release = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(newest_release)
+
 VERSION = build_wheel.Version(number=(1, 2, 3), committed=0, commit=0xABC << 148)
 DIST_INFO = f"tt_llk_harness-{VERSION}.dist-info"
 
@@ -179,3 +184,33 @@ def test_wheel_requires_what_its_python_imports(files):
     assert sorted(declared - third_party) == [], "required, but no longer imported"
     # No import shows this one: the plugin's report fixtures take pytest-xdist's ``worker_id``.
     assert "pytest-xdist" in requirements
+
+
+def test_the_newest_release_is_the_greatest_number_published():
+    """What ``--after`` is given: by number, not by spelling, and only what is a release of the harness."""
+    versions = ["0.0.9", "0.0.10", "0.1.0rc1", "0.0.10.post1", "1"]
+
+    assert newest_release.newest_release(versions) == (0, 0, 10)
+    assert newest_release.newest_release([]) is None
+
+
+def test_a_project_pypi_does_not_have_yet_has_no_release(tmp_path, monkeypatch):
+    """The first release; any other failed lookup must stop one."""
+    document = tmp_path / "project.json"
+    document.write_text('{"releases": {"0.0.1": [], "0.0.2": []}}')
+    assert newest_release.published_versions(document.as_uri()) == ["0.0.1", "0.0.2"]
+
+    def answer(status):
+        def urlopen(url, timeout):
+            raise newest_release.urllib.error.HTTPError(url, status, "", None, None)
+
+        return urlopen
+
+    monkeypatch.setattr(newest_release.urllib.request, "urlopen", answer(404))
+    assert newest_release.published_versions() == []
+
+    monkeypatch.setattr(newest_release.urllib.request, "urlopen", answer(503))
+    with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
+        newest_release.urllib.error.HTTPError
+    ):
+        newest_release.published_versions()
