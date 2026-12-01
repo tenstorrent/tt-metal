@@ -54,3 +54,11 @@ def plan_request(n, base, kind, chunk, last_start, end=None, halo=False, tailfit
         if lo not in (base, m) or (lo == base and kind not in ("cont", "resume")):
             raise ValueError(f"plan: cont bypass at {lo} needs the resident cap (kind {kind}, base {base})")
     return chunks, halo_m, bypass
+
+
+def ship_from(d_hit, cap, page_tokens=128, align=512):
+    """P_ZC delta start: D's hit, clamped to the state, rounded DOWN to whole pages and to ``align`` tokens (pfkx 12-01 piece 2a: a delta's KEYCOL then starts
+    on a whole bfp8 tile row of D's decode slab, 512 tokens = 256 entries at ratio 2 / 512 at ratio 1 = 32 slab rows of 8 columns). Re-ships < align tokens."""
+    pt = int(page_tokens)
+    al = max(pt, int(align)) // pt * pt or pt
+    return min(int(d_hit), int(cap)) // al * al

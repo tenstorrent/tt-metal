@@ -76,3 +76,15 @@ def test_no_split_near_max_seq():
     for n in range(1000000, 1044224, 997):
         chunks, m, _ = PL.plan_request(n, 0, "cold", C, LS, end=n, halo=True, max_seq=MS)
         assert all(lo + C <= MS for lo, _h, _l in chunks), n
+
+
+def test_ship_from_alignment():
+    assert PL.ship_from(12288, 14300) == 12288
+    assert PL.ship_from(12416, 14300) == 12288  # a page-aligned, not 512-aligned hit: re-ship 128 tokens
+    assert PL.ship_from(12300, 12000) == 11776  # clamped to the state, then aligned
+    assert PL.ship_from(700, 900, align=0) == 640  # align below the page -> whole pages only
+    for d in range(0, 40000, 37):
+        s = PL.ship_from(d, 10**6)
+        assert s % 512 == 0 and d - 512 < s <= d
+        for r, cols in ((2, 8), (1, 8)):
+            assert (s // r // cols) % 32 == 0  # first key slab row is a whole bfp8 tile row

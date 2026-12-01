@@ -108,7 +108,7 @@ def row_split_row(t, p, start, sp, tp, rows_total):
 def _defer():
     import os as _os
 
-    return _os.environ.get("P_ZC_S3_DEFER", "1") == "1"
+    return _os.environ.get("P_ZC_S3_DEFER", "1") in ("1", "late")
 
 
 def _ttnn():

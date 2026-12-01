@@ -104,6 +104,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
     runtime, kv = build(mesh_device, NSLOT, MAXSEQ, chunk)
     dram(f"after build (P_SLOTS={NSLOT}, max_seq {MAXSEQ}); engram_on={runtime.model.engram_on()}")
     s3cap, s3_resident, s3_tapbuf = None, {}, {}
+    S3_LATE = os.environ.get("P_ZC_S3_DEFER", "1") == "late"  # (pfrate 12-01: take() after the window sync instead of right after the last chunk: the device wait is paid once)
     if ZC_ENV and os.environ.get("P_ZC_S3", "0") == "1":  # taps / head inputs / prev_cs at n captured in the last chunk (pf_two_node/zc_s3.py)
         from pf_two_node.zc_s3 import S3Capture
 
@@ -708,6 +709,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                             if last_ and lo_ > model.last_start(hi_):
                                 raise ValueError(f"plan ({dec.kind}): last chunk [{lo_}, {hi_}) starts after last_start {model.last_start(hi_)}")
                     pin_m = 0
+                    _s3_late = [None]  # (P_ZC_S3_DEFER=late: the S3 read-back of this request, run after the window sync)
                     if _hm_ok and _hm_mode == "pin" and n % 512 and n // 512 * 512 >= 512 and chunks:
                         m_ = n // 512 * 512  # (the window rows [m - 128, m) must be written by THIS request's exact last chunk: it starts at or below m - 128)
                         if base <= m_ - 128 and chunks[-1][2] and chunks[-1][0] <= m_ - 128 and chunks[-1][1] == n:
@@ -717,7 +719,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     ship_from = min(d_hit, cap)
                     if ZCC[0]:
                         pt_ = int(zc_cfg.get("page_tokens", 128))
-                        ship_from = ship_from // pt_ * pt_  # whole pages of D's page geometry (D's d_hit is 512-aligned in practice)
+                        ship_from = PL.ship_from(d_hit, cap, pt_, int(os.environ.get("P_ZC_SF_ALIGN", "512")))  # (pfkx 12-01 piece 2a: a delta's KEYCOL starts on a whole bfp8 tile row of D's slab; D's d_hit is 512-aligned in practice: then no change)
                     print(f"PQ SERVE rid={rid} {mode_s}; d_hit={d_hit} ship_from={ship_from}", flush=True)
                     tl[rid] = dict(n=n, cap=cap, chunks=len(chunks), resumed_from=base, ship_from=ship_from, resident_hit=bool(base), resume_kind=dec.kind, evicted=[k.hex() for k in dec.evicted])
                     first = [None]
@@ -821,20 +823,25 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                         if tracer is None or not tracer.handle(inp, kv, slot, lo, hi, last, lo, req_ids=ids):
                             runtime.prefill_chunk(inp, kv, slot_id=slot, actual_start=lo, actual_end=hi, request_id=rid, last=last, global_write_start=lo, req_ids=ids)
                         if s3on and last and final:
-                            _t_s3 = time.perf_counter()
-                            res_ = s3cap.take()
-                            from pf_two_node.zc_s3 import merge_taps
+                            def _s3_take(rid=rid, n=n, slot=slot, base=base, dec=dec):
+                                _t_s3 = time.perf_counter()
+                                res_ = s3cap.take()
+                                from pf_two_node.zc_s3 import merge_taps
 
-                            prev_ = s3_tapbuf.get(slot) if dec.kind in ("cont", "resume", "ckpt") else None  # (the slot's previous window: same conversation up to base)
-                            taps_ = merge_taps(res_, n, prev_, prev_below=base)
-                            if taps_ is not None:
-                                res_["taps"] = taps_
-                                s3_tapbuf[slot] = (n, taps_)
+                                prev_ = s3_tapbuf.get(slot) if dec.kind in ("cont", "resume", "ckpt") else None  # (the slot's previous window: same conversation up to base)
+                                taps_ = merge_taps(res_, n, prev_, prev_below=base)
+                                if taps_ is not None:
+                                    res_["taps"] = taps_
+                                    s3_tapbuf[slot] = (n, taps_)
+                                else:
+                                    res_.pop("taps", None)
+                                    print(f"PQ ZC S3: tap window [{n - 128}, {n}) not complete for rid={rid} (base {base}): no S3 records", flush=True)
+                                s3_resident[slot] = (n, res_)
+                                tl[rid]["s3_s"] = round(time.perf_counter() - _t_s3, 4)
+                            if S3_LATE:  # (P_ZC_S3_DEFER=late: read the copies after the window sync below, which waits for the device anyway)
+                                _s3_late[0] = _s3_take
                             else:
-                                res_.pop("taps", None)
-                                print(f"PQ ZC S3: tap window [{n - 128}, {n}) not complete for rid={rid} (base {base}): no S3 records", flush=True)
-                            s3_resident[slot] = (n, res_)
-                            tl[rid]["s3_s"] = round(time.perf_counter() - _t_s3, 4)
+                                _s3_take()
                         ttnn.deallocate(inp)
                         if ACK == "nosync":
                             after_chunk(ex, lo, hi, last, rid, last and final)
@@ -856,6 +863,9 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                         ttnn.synchronize_device(mesh_device)
                         rings_ = {l_: st_.window[l_].ring_host(zn).to(torch.bfloat16) for l_ in range(40)}
                         tl[rid]["zc_window_s"] = time.perf_counter() - t_w0
+                        if _s3_late[0] is not None:
+                            _s3_late[0]()
+                            _s3_late[0] = None
                         jobs.put(("zcwin", ex, rings_))
                         if pin_m:  # the halo at m from the pins (same computation as the resident state; no grid change)
                             t_h0 = time.perf_counter()
