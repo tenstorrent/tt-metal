@@ -35,7 +35,7 @@ clips (the same request and seed on the tree without the reuse); the time to the
 each arm's section and forward times (the split at 10 s and at 4 s for order o350). One clip set per arm, one seed:
 a time difference under the spread of an arm's steady clips is not a finding.
 
-Round 2: the rule for the second design, written before its jobs ran (20:25 PST 2026-11-30).
+Round 2: the rule for the second design, written before its jobs ran (20:03 PST 2026-11-30).
 
 Job 793 under the rule above (10 s; steady clips): off 9.734 s a clip (encoder section 0.368 s), miss 9.770 s
 (0.422 s), hit 9.392 s (0.018 s); warm, off, miss and hit clips one sha256 each for frames and audio, the same as job
