@@ -488,11 +488,13 @@ extern "C" uint32_t _start1() {
                     mailboxes->shared_globals_ready[i] = SHARED_GLOBALS_READY_WAIT;
                 }
 
+                // The NoC window opens first so its register reads fall in neither the Tensix counter window nor the
+                // RISC-V monitor window.
+                NocCountersBegin();
+                NocCountersReserve();
                 // The counter window runs from here to StopPerfCounters after wait_subordinates.
                 StartPerfCounters();
                 RiscvPmcBegin();
-                NocCountersBegin();
-                NocCountersReserve();
                 run_triscs(enables);
 
                 // noc_index = launch_msg_address->kernel_config.brisc_noc_id;
