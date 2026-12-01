@@ -51,4 +51,34 @@ State at 2026-11-30 19:54 PST (run 3882).
   tree's own ladder (`packed sequence 77527 -> bucket 82688`, run.log of `aa4c97ba9e6b-reuse10`), task #1065's used
   serving's 2048-row ladder (`77704 -> bucket 77824`). Forwards 2.19 / 2.09 / 2.09 / 1.44 against 1.98 / 1.86 / 1.86 /
   1.38 s. The reuse saving is the encoder's (0.36 -> 0.02 s) and does not depend on the rung.
-- Hand-off of run 3888: status done, nothing pushed (`no_push`), obligation o350 receipted.
+- Decision "no device job ran in this task" above is superseded by the coordinator's update of 20:36 PST (below).
+
+## Run 3888, state at 2026-11-30 20:55 PST: the before/after timing the coordinator ordered (update of 20:36 PST)
+
+- The reuse is on ltx-rt as a851b7656b8b (task #1070, landed 20:17 PST; blx04 jobs 799 and 802). a798f72908fa on this
+  task's branch is never pushed. The hand-off check asked for the 4 reuse tests failing on the base: run on
+  4366b7002057's sources, 4 failed (AttributeError: policy has no PromptReuse / PROMPT_REUSE_KEEP / prompt_reuse_key),
+  log `/tmp/t1071_out/base-fail.log`; 4 passed on a798f72908fa.
+- Ordered: time a first-seen prompt length and a first-seen rung, before and after a fix, on a head that holds
+  a851b7656b8b. Head: a851b7656b8b itself (snapshot `/home/smarton/fasth3/data/t1071/tree-a851b7656b8b`, binaries of
+  task #889's built tree, kernel cache `/home/smarton/fasth3/data/t1030/jit`).
+- Jobs (files in this folder, commit 1fec0ed4570b on fasth3-opt): `run1071.sh a851b7656b8b before|after` runs
+  `drive_t1071.py`: 10 s, 1344x768, start + last frame, 4 forwards, Mystic 0.25, serving's 2048-row ladder, every clip
+  a first-seen request (the kept encodings are cleared before each clip). Blocks by prompt tokens: short 60 x2 and
+  long 350 x2 (what serving's load warm covers: buckets 2304 and 2560, rung 77824), then rung 460 x3 (bucket 2560,
+  rung 79872: first clip = first-seen rung) and len 700 x3 (bucket 2816: first clip = first-seen prompt bucket).
+  Arm `after` adds one warm clip `fix` (650 tokens: bucket 2816 and rung 79872) before `rung` and `len`: its wall time
+  is the fix's load cost with kernels on disk, its DRAM delta the memory cost; the first `rung` and `len` clips should
+  then add no programs.
+- Chain: `chain1071.sh`, detached as chain1071 (pid 107374) at 20:52 PST; state `chain1071.state`, log
+  `chain1071.log`, done marker `chain1071.done` (holds its exit code), table `chain1071.table.txt` and
+  `/home/smarton/fasth3/data/t1071/out/a851b7656b8b-table.{json,md}` (from `measure1071.py`). Job `before` = blx04
+  broker job 811 (queued at 20:52 PST); `after` is submitted by the chain when 811 ends. A job that ends 7 (out of
+  time, preempted) is submitted once more.
+- Next step when the chain is done: read `chain1071.table.txt` and both `results.jsonl`
+  (`/home/smarton/fasth3/data/t1071/out/a851b7656b8b-before/` and `-after/`); check `as_planned`, bytes equal in each
+  block and across arms, stall by section and per program (about 0.25-0.3 s a program = kernels built, about 0.024 s =
+  kernels on disk); post the `result:` note with the PST time; update the proposal numbers for sulphur (note
+  372809d752e13194 carried estimates) if they differ; write the final message. A failed job: quote its last 20 log
+  lines and first error line (`/var/log/tt-device-broker/*_<job>.log`, `out/<sha>-<arm>/batch/run.log`).
+- No pipeline change lands from this task: the fix is a warm clip at load, which serving's worker runs.
