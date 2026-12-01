@@ -99,6 +99,30 @@ def test_the_models_side_imports_only_the_interface():
     assert not (SERVE / "generator_vllm_sched.py").exists(), "the class that held the Scheduler here is gone"
 
 
+def top_level_imports(path: Path) -> set:
+    out = set()
+    for node in ast.parse(path.read_text()).body:
+        if isinstance(node, ast.ImportFrom) and node.module:
+            out |= {f"{node.module}.{a.name}" for a in node.names} | {node.module}
+        elif isinstance(node, ast.Import):
+            out |= {a.name for a in node.names}
+    return out
+
+
+def test_the_model_builds_without_the_plugin():
+    """What the model itself imports (fused/model, fused/mtp, and the kv_store modules it reaches: engine.py for
+    StackPrefill, device.py, copy.py, frames.py) names none of the modules that moved, at module level or inside a
+    function: tt-metal's model is built with no plugin on the path. (board_engine.py is the one place the two meet.)"""
+    fused = SERVE.parent
+    moved = [f"fused.serve.{m}" for m in MOVED] + ["fused.kv_store.manager", "fused.serve._plugin", "vllm_tt_plugin"]
+    files = [p for d in ("model", "mtp") for p in (fused / d).glob("*.py")]
+    files += [fused / "kv_store" / n for n in ("engine.py", "device.py", "copy.py", "frames.py", "patch.py")]
+    for path in files:
+        names = top_level_imports(path) if path.name == "engine.py" else imports_of(path)
+        bad = sorted(i for i in names if any(m in i for m in moved))
+        assert not bad, (str(path.relative_to(fused)), bad)
+
+
 def test_the_board_engine_has_the_interfaces_steps():
     from models.experimental.hy4_preview.fused.serve.board_engine import BoardEngine
     from vllm_tt_plugin.config import TT_DEVICE_STEP_ENGINE_METHODS

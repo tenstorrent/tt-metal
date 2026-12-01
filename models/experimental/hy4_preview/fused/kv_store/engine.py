@@ -23,6 +23,7 @@ What decode needs from this later is in README.md ("Decode on the store").
 from __future__ import annotations
 
 import time
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -30,7 +31,10 @@ import ttnn
 from models.experimental.hy4_preview.fused.kv_store import frames as fr
 from models.experimental.hy4_preview.fused.kv_store.copy import KvCompare, KvCopy
 from models.experimental.hy4_preview.fused.kv_store.device import FrameTables, allocate, check_layout
-from models.experimental.hy4_preview.fused.kv_store.manager import KvStore
+
+if TYPE_CHECKING:  # (the store's books are the plugin's: the MODEL reaches this module for StackPrefill and must not
+    # need them; ``Engine`` below is handed a store by whoever keeps one)
+    from models.experimental.hy4_preview.fused.kv_store.manager import KvStore
 
 CHUNK = fr.PERIOD  # a prefill pass: 4096 token rows, the stripe period
 
@@ -93,8 +97,15 @@ class StackPrefill:
             cfg = self.runtime.config
             extra = dict(
                 mtp_tokens=prepare_prefill_mtp_tokens(
-                    stream, self.mesh, self.sp, self.mesh_shape, cfg.sp_axis, num_mtp_tokens=n, num_levels=levels,
-                    chunk_start=start, chunk_end=end,
+                    stream,
+                    self.mesh,
+                    self.sp,
+                    self.mesh_shape,
+                    cfg.sp_axis,
+                    num_mtp_tokens=n,
+                    num_levels=levels,
+                    chunk_start=start,
+                    chunk_end=end,
                 ),
                 provided_levels=levels,
             )
