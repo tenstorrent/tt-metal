@@ -5,7 +5,7 @@
 # Launch: ttp detach chain1104-<label> --idle-ok "waits on the blx04 broker" -- bash chain1104.sh <commit> <label>
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1104; P=/home/smarton/fasth3/tt-metal/tt-project
-SHA=${1:?commit}; LABEL=${2:?label}; N=chain1104-$LABEL; MAXJOBS=2
+SHA=${1:?commit}; LABEL=${2:?label}; N=chain1104-$LABEL; MAXJOBS=${T1104_MAXJOBS:-2}
 export FH_URGENT_TASK=t1104
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; rm -f "$M"
