@@ -385,6 +385,24 @@ class TestHscJudge(unittest.TestCase):
             [x for x in said if "UV not judged there: 1:0x40 STATUS_INPUT" in x or "1:0x40 STATUS_INPUT" in x]
         )
 
+    def test_clear_faults_opt_in_once_and_never_with_an_hsc_off(self):
+        self.f.run("stage-start")
+        self.assertFalse(self.f.clears())  # off by default
+        f2 = Fake(self)
+        f2.run("reset", "C2", hsc_clear=True)
+        f2.run("stage-start", hsc_clear=True)
+        self.assertEqual(len(f2.clears()), 8)
+        f3 = Fake(self)
+        f3.set(2, 0x40, 0x79, "40 00")
+        f3.run("reset", "C2", hsc_clear=True)
+        self.assertFalse(f3.clears())
+
+    def test_no_route_reads_nothing(self):
+        a = _args(ipmitool="/nonexistent/ipmitool")
+        with tempfile.TemporaryDirectory() as t:
+            self.assertEqual(captures.run_event("stage-start", "busbar", "-", t, a), [])
+            self.assertEqual(captures.run_event("stage-end", "busbar", "-", t, a), [])
+
 
 class TestBricks(unittest.TestCase):
     def test_vout_by_each_bricks_own_mode_and_the_mux_restored(self):
@@ -481,6 +499,33 @@ class TestBricks(unittest.TestCase):
         )  # by brick name
         mux = [c.split()[-1] for c in f.calls if c.startswith("raw 0x06 0x52 0x09 0xec 0x00")]
         self.assertEqual(mux[-1], "0x05")  # restored, also when the stop came mid-pass
+
+    def test_poller_says_a_failing_brick_read_once_per_stage(self):
+        f = Fake(self)
+        f.regs["0x09 0xec 0x01"] = None  # the mux cannot be read, on every pass
+        site, d = f.d / "site.tsv", f.d / "out" / "captures"
+        site.write_text("brick_mux * every box\n")
+        d.mkdir(parents=True)
+        a = _args(ipmitool=str(f.ipmi), i2c_lock=str(f.d / "lock"), brick_mux=True, site_data=str(site))
+        backstop = threading.Timer(30, (d / "poll.stop").touch)  # only if the second pass never comes
+        backstop.start()
+        self.addCleanup(backstop.cancel)
+        passes, real_brick_pass = [], captures.brick_pass
+
+        def brick_pass_then_stop(*args, **kwargs):
+            passes.append(1)
+            out = real_brick_pass(*args, **kwargs)
+            if len(passes) == 2:  # stop once the second pass is done, however slow the host is
+                (d / "poll.stop").touch()
+            return out
+
+        with mock.patch.object(captures, "PCI", f.pci), mock.patch.object(captures, "BRICK_LOAD_S", 0.2), f.raw_patch():
+            with mock.patch.object(captures.signal, "signal"), mock.patch.object(captures, "log") as log:
+                with mock.patch.object(captures, "brick_pass", brick_pass_then_stop):
+                    captures.poll(d, os.getpgrp(), a, "busbar")
+        said = [c.args[0] for c in log.call_args_list if c.args[0].startswith("brick mux read or select failed")]
+        self.assertGreaterEqual(len(passes), 2)
+        self.assertEqual(len(said), 4)  # one line per channel from the first pass, none from the later ones
 
     def test_run_start_pass_reads_every_brick_once_idle_with_one_line_each(self):
         f = Fake(self)
@@ -665,6 +710,15 @@ class TestCpldDumpAndWrites(unittest.TestCase):
         self.assertEqual(self.dump({}, pin="0" * 64), f"CPLD dump: not installed ({self.tool} missing)")
         self.assertEqual((self.ran, self.f.calls), ([], []))
 
+    def test_no_dump_while_another_holds_the_lock(self):
+        with open(self.bmc.lock, "a") as other, mock.patch.object(captures, "LOCK_WAIT_S", 0), mock.patch.object(
+            captures.sensors, "LOCK_WAIT_S", 0
+        ):
+            fcntl.flock(other, fcntl.LOCK_EX)
+            out = self.dump({})
+        self.assertIn("CPLD dump not run: the I2C lock", out)
+        self.assertEqual((self.ran, self.f.calls), ([], []))
+
     def test_no_dump_without_root_or_a_bmc_route(self):
         self.assertTrue(self.dump({}, root=lambda c: (None, "")).startswith("CPLD dump not run: no root"))
         self.bmc = captures.Bmc("/nonexistent/ipmitool", str(self.f.d / "lock"))
@@ -783,6 +837,32 @@ class TestVcore(unittest.TestCase):
                 "VCORE HIGH 81:00.0 (tray 4): mean 830 mV under load, 45 mV over the box median 785 mV (flag at +30 mV), "
                 "AICLK 1350; report only",
             ],
+        )
+
+    def test_two_writers_on_one_file_are_counted_in_a_warn_line(self):
+        d = Path(tempfile.mkdtemp()) / "captures"
+        d.mkdir()
+        a, b = "1.0\t0000:01:00.0\t790\t1350\n", "1.0\t0000:02:00.0\t800\t1350\n"
+        # two samplers appending to one file: rows cut mid-line and glued to the next one
+        (d / "vcore.tsv").write_text(a + b[:12] + a + b[12:] + b[:20] + "\n" + a + b)
+        out = captures.vcore_lines(d)
+        self.assertEqual(
+            out[-1],
+            "VCORE WARN: 3 vcore.tsv row(s) skipped, torn by a duplicate writer (two vcore samplers on one file)",
+        )
+        (d / "vcore.tsv").write_text(a + b)
+        self.assertFalse([x for x in captures.vcore_lines(d) if "WARN" in x], "a clean file: no WARN")
+        # a row cut short is skipped, the rows around it count
+        rows = [
+            "1.0\t0000:01:00.0\t790\t1350",
+            "1.1\t0000:01:00.0\t0000:01:00.0\t",
+            "1.2\t0000:01:00.",
+            "1.3\t0000:01:00.0\t800\t",
+        ]
+        (d / "vcore.tsv").write_text("\n".join(rows) + "\n")
+        self.assertIn(
+            "VCORE tray 1 under load (heavy chunk; mean [min-max] mV @ AICLK MHz): 01:00.0 795 [790-800] @1350",
+            captures.vcore_lines(d),
         )
 
 
@@ -965,6 +1045,21 @@ class TestOnceAndFlags(unittest.TestCase):
         f.run("stage-start", hsc_clear=True)
         bus = f"{captures.HSC_BUS[2]:#04x} 0x40 "
         self.assertEqual((len(f.clears()), [c for c in f.clears() if bus in c]), (7, []))
+
+    def test_the_guard_drops_a_chip_the_poller_saw_mid_reset_once_it_answers_again(self):
+        f = Fake(self)
+        for b in ("0000:02:00.0", "0000:03:00.0"):
+            f.chip(b)  # 04:00.0 was taken off PCIe by the guard: no chip, no config space
+        (f.pci / "0000:02:00.0" / "config").write_bytes(b"\x52\x1e\x00\xb1")  # was ffffffff in the reset, answers now
+        (f.pci / "0000:03:00.0" / "config").write_bytes(b"\xff" * 6)  # still hung after the reset
+        rows = (f"1700000000\t0000:{b}\tnot removed (--hang-guard off)\n" for b in ("02:00.0", "03:00.0", "04:00.0"))
+        (f.d / "hung.tsv").write_text("".join(rows))
+        with mock.patch.object(captures, "PCI", f.pci), mock.patch.object(captures, "log") as log:
+            captures._guard({}, f.d, "mix", _args())
+        said = " ".join(c.args[0] for c in log.call_args_list)
+        self.assertEqual(
+            [b for b in ("02:00.0", "03:00.0", "04:00.0") if f"hang guard: 0000:{b}" in said], ["03:00.0", "04:00.0"]
+        )
 
     def test_a_drops_evidence_comes_once_and_before_the_guard_takes_a_chip_off_pcie(self):
         f = Fake(self)

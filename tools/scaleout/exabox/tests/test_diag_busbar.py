@@ -283,6 +283,10 @@ class TestParse(unittest.TestCase):
         self.assertEqual(warned, ["Device 12 output differs from the other chips"])
         self.assertEqual(list(pool.map(str, [1])), ["1"])
 
+    def test_cross_chip_outliers(self):
+        for outputs, want in (([1, 1, 2, 1], [2]), ([1, 1, 1], []), ([1, 3, 1, 3, 3], [0, 2])):
+            self.assertEqual(xchip.cross_chip_outliers(outputs, lambda a, b: a == b), want)
+
     def test_hung_chip_is_the_open_sync(self):
         text = "Start sync device id: 3\nEnd sync device id: 3\nStart sync device id: 7\n"
         self.assertEqual(busbar.hung_chip(text, self.bdfs), format_bdf(BDFS[7]))
@@ -493,6 +497,22 @@ class TestStage(BusbarCase):
         self.assertEqual(r.call_count, 2)
         with mock.patch.object(busbar.subprocess, "run", side_effect=OSError):
             self.assertEqual(busbar.numeric_pinpoint(self.dir, {"0000:46:00.0": "bad"}, self.dir / "pin"), [])
+
+    def test_chunk_of_reads_the_chunk_from_the_rows(self):
+        rows = self.dir / "rows.jsonl"
+        rows.write_text(
+            "".join(
+                json.dumps(r) + "\n"
+                for r in (
+                    {"event": "setup", "chunks": 3},
+                    {"event": "chunk", "k": 0},
+                    {"event": "chunk", "k": 1},
+                    {"event": "chunk", "k": 2},
+                )
+            )
+        )
+        self.assertEqual(busbar.chunk_of(rows), {"chunk": 3, "chunks": 3})
+        self.assertEqual(busbar.chunk_of(self.dir / "none.jsonl"), {})
 
 
 class TestPoll(SensorCase):

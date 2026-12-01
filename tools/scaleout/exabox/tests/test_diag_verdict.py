@@ -196,11 +196,6 @@ class TestRows(unittest.TestCase):
             with self.subTest(src):
                 self.assertEqual(_emitted([src]), want)
 
-    def test_links_stage_checks_land_on_their_rows(self):
-        def lines(name, ip, details="link a <-> b"):
-            check = Check(name=name, status=FAIL, details=details, ip=ip, parts=[CHIP])
-            return "\n".join(verdict_lines(report(phase("tests", check))))
-
 
 class TestVerdict(unittest.TestCase):
     def test_pass(self):

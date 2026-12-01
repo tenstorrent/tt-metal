@@ -171,6 +171,8 @@ class TestStageConfig(unittest.TestCase):
             self.assertEqual(stage_config('{"busbar_parts": "%s"}' % mode), {"busbar_steps": parts_plan(mode)})
         cfg = stage_config('{"busbar_parts": {"mode": "full", "heavy_s": 90, "order": "heavy,pv"}}')
         self.assertEqual(cfg["busbar_steps"], parts_plan("full", heavy_s=90, order="heavy,pv"))
+        mix = next(s for s in parts_plan("plain", chunks="1,2") if s.name == "mix")
+        self.assertEqual(mix.argv[mix.argv.index("--chunk-min") + 1], "1,2")
         for bad in (
             '{"busbar_parts": {"mode": "plain", "nope": 1}}',
             '{"busbar_parts": {"heavy_s": 9}}',
@@ -533,6 +535,26 @@ class TestStageOrder(unittest.TestCase):
         self.assertTrue({"eth_data_integrity", "noc_integrity"} <= set(TIERS["weekly"].tests))
         self.assertEqual(TIERS["full"].retest[1], "gddr_act_all")
         self.assertFalse(TIERS["flash"].eth_after_reset)
+
+    def test_runner_fires_stage_hooks_around_the_eth_stage(self):
+        import diag_runner
+
+        calls = []
+        hook = lambda h, event, step, status, *a, **k: calls.append((event, step)) or 0  # noqa: E731
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            d = Path(tmp)
+            with mock.patch.object(diag_runner, "call_hook", hook), mock.patch.object(diag_runner, "run_eth_status"):
+                diag_runner.run_diag(
+                    "flash",
+                    input_snapshot=d / "snap.json",
+                    output=d / "r.json",
+                    snapshot_out=d / "s.json",
+                    dry_run=True,
+                    hook="h",
+                )
+        self.assertEqual(
+            [c for c in calls if c[0].startswith("stage-")], [("stage-start", "eth"), ("stage-end", "eth")]
+        )
 
     def test_unknown_or_out_of_order_is_refused(self):
         for order in ("bogus", "end,reset", "eth_link_up,gddr_full"):
