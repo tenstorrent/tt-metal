@@ -1,6 +1,6 @@
 # Task 1067: can clip N's decode overlap clip N+1's forwards on one 4x8 box?
 
-Answer: **no**. Read from the code on 2026-11-30, 18:44-19:15 PST. Nothing was measured and no device was
+Answer: **no**. Read from the code on 2026-11-30, 18:44-19:00 PST. Nothing was measured and no device was
 used; every number is from a record or sized from one.
 
 Sources
