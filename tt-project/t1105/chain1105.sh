@@ -16,7 +16,8 @@ FAIL=0
 trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; echo $rc > "$M"' EXIT
 now() { TZ=America/Los_Angeles date '+%H:%M PST'; }
 say() { echo "$* $(now)" >> $D/$N.results; }
-state() { echo "$(ls $R/out/*-${LABEL#c}-c*.ok 2>/dev/null | grep -c . || true) clips of 33 kept at ${LABEL#c}x768"; }
+OUTD=$R/out; OF=33; case $LABEL in r*) OUTD=$R/out-landed; OF=2 ;; esac  # r labels: the reference arm clips on the landed commit, no CPU step
+state() { echo "$(ls $OUTD/*-${LABEL#?}-c*.ok 2>/dev/null | grep -c . || true) clips of $OF kept at ${LABEL#?}x768"; }
 ran_all() { cat $D/chain1105-*.ran 2>/dev/null | sort -u | grep -c . || true; }
 device_fault_after() {
   local id=$1 L; sleep ${2:-20}
@@ -88,7 +89,7 @@ while :; do
 done
 say "jobs done fail=$FAIL jobs=$(ran_all): $(state)"
 # the CPU step: whatever clips the job kept are exported and measured (the reference pair first)
-if [ -x $D/cpu1105.sh ] && ls $R/out/*.ok > /dev/null 2>&1; then
+if [ "${LABEL#c}" != "$LABEL" ] && [ -x $D/cpu1105.sh ] && ls $R/out/*.ok > /dev/null 2>&1; then
   crc=0; bash $D/cpu1105.sh >> $D/$N.cpu.log 2>&1 || crc=$?
   say "cpu step rc=$crc"
   [ $crc = 0 ] || [ $FAIL != 0 ] || FAIL=21

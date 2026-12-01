@@ -1,7 +1,8 @@
 #!/bin/bash
 # t1105 device job, one model load. Usage: run1105.sh <commit> <label> [<budget s>|check]
 #   label c1344: the 1344x768 cell; label c1024: the 1024x768 cell (drive_t1105.py; both resume by the .ok markers).
-# Tree: this task's own detached worktree at <commit> (task 1104's head; read only from task 1104), on task 889's
+# Tree: this task's own detached worktree at <commit> (c1344: task 1104's landing 131ab76fe28e; c1024: task 1106's
+# head 1e65a37d3ef8, whose rows-parity line says pass; read only from those tasks), on task 889's
 # build. Every forward dense (H3_SOL_ATTN=0), the learned upscaler's weights at load. Ends itself before its limit:
 # 600 s, never more (user msg #945). Made from tt-project/t1104/run1104.sh.
 set -o pipefail
@@ -12,7 +13,7 @@ B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build)
 W=$P/worktrees/t1105
 DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1105_job.py
 [ "$BUDGET" = check ] || [ "$BUDGET" -le 570 ] || { echo "T1105_INPUT budget $BUDGET over 570"; exit 2; }
-case $LABEL in c1344|c1024) ;; *) echo "T1105_INPUT unknown label $LABEL"; exit 2 ;; esac
+case $LABEL in c1344|c1024|r1344|r1024) ;; *) echo "T1105_INPUT unknown label $LABEL"; exit 2 ;; esac
 [ "$BUDGET" = check ] || rm -f $DRV  # a killed job's copy of the driver
 want=$(git -C $W rev-parse HEAD 2>/dev/null); [ -n "$want" ] && [ "$want" = "$SHA" ] || { echo "T1105_INPUT worktree $W is at ${want:-nothing}, not $SHA"; exit 3; }
 [ -z "$(git -C $W status --porcelain --untracked-files=all 2>/dev/null | grep -v 'drive_t1105_job.py$' | head -1)" ] || { echo "T1105_INPUT worktree $W is not clean"; exit 3; }
@@ -40,7 +41,8 @@ export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_
   MINIMAX_H3_PROMPT_REUSE=0 TT_DIT_CACHE_DIR=$R/dit_cache MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
 export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/v1tm025.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned
 export MINIMAX_H3_LOWRES_UPSCALER=/home/smarton/fasth3/data/t1104/ref/upscaler.safetensors
-E=$R/dit_cache/minimax-h3; O=$R/out; F=$R/frames/${LABEL#c}x768
+E=$R/dit_cache/minimax-h3; O=$R/out; F=$R/frames/${LABEL#?}x768
+[ "${LABEL#r}" = "$LABEL" ] || O=$R/out-landed  # the re-render on the landed commit keeps its own records
 export T1105_ROOT=$O T1105_CASES=$P/t1094/cases.json T1105_FRAMES=$R/frames T1105_DIR=$D T1105_LABEL=$LABEL T1105_SHA=$SHA
 DRIVER=$D/drive_t1105.py; KEY=test_t1105_job
 LEAF=$E/comfy_pruned_v1tm025_$(stat -Lc %s $H3_TRANSFORMER_FILE 2>/dev/null)_resident_adaln

@@ -1,0 +1,4 @@
+verdict: no artifact on the one sheet looked at (the alley pair's ghost crop); the cell stopped at the reference pair
+An AI on one still sheet, not on the playing clip: alley seed 6, the ghost crop at frames 120 to 200 (dddd left, P4-640-S2-learned
+right). Both show the scooter passing at the right and its mirror solid at lower right at frame 200; no ghost outline, seam or
+softness in the arm. The hedgehog pair's sheets were not looked at. No person has looked.

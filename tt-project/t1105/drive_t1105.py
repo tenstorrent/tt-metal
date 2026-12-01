@@ -4,8 +4,9 @@
 #   (H3_SOL_ATTN=0 at load), the case's clean video prompt.
 #   d4    dddd: 4 dense forwards at full size, one pass (num_inference_steps=5, no other setting).
 #   arm   4 lcm forwards at the low size, learned latent upscale on the device, 2 lcm refine forwards at full size.
-#         1344x768: scale 1/2 (latent 24x42); 1024x768: scale 1/2 (latent 24x32). The sizes the task names (26x46,
-#         30x40) cannot run: see RULE.txt and its remark.
+#         1344x768: scale 1/2 (latent 24x42; the task's 26x46 cannot run on 131ab76fe28e: RULE.txt and its remark).
+#         1024x768: scale 5/8 (first pass 640x480, latent 30x40), from task 1106's head 1e65a37d3ef8, whose
+#         `rows-parity:` line says pass (coordinator update 13:45 PST; RULE.txt addition 12:10 PST, point 5).
 #   up    the nearest size above (1344x768: scale 2/3, latent 32x56; 1024x768: scale 3/4, latent 36x48).
 # Coordinator update 11:55 PST: at 1344x768 the reference pair renders BOTH arms that run today (arm and up) beside
 # dddd; the other seeds then go to one arm (RULE.txt's dated addition: among the arms that fit the time line and are
@@ -61,7 +62,7 @@ TWO = {"MINIMAX_H3_SAMPLER": "lcm", "MINIMAX_H3_LOWRES_STEPS": "4", "MINIMAX_H3_
        "MINIMAX_H3_LOWRES_UPSCALE": "learned"}
 # (width, kind): scale, low latent, low width in the clip's name, expected seconds a steady request
 LOW = {(1344, "arm"): ("1/2", "24x42", 672, 8.6), (1344, "up"): ("2/3", "32x56", 896, 9.9),
-       (1024, "arm"): ("1/2", "24x32", 512, 6.4), (1024, "up"): ("3/4", "36x48", 768, 7.7)}
+       (1024, "arm"): ("5/8", "30x40", 640, 7.2), (1024, "up"): ("3/4", "36x48", 768, 7.7)}
 DENSE_S = {1344: 9.9, 1024: 7.4}
 LIMIT = {1344: 9.3, 1024: 7.0}  # the rule's 'fits' line a size
 FRAME_KEY = {"4": "c4-s42", "a": "ca-s6", "x": "cx-s42"}  # the scene's start and last frame, the same for every seed
@@ -78,20 +79,22 @@ def name_of(width, kind, case, seed):
     return f"{head}-{width}-c{case}-s{seed}"
 
 
-ARMS = {"c1344": ("arm", "up"), "c1024": ("arm",)}[LABEL]  # the arms of the reference pair
-FURTHER = {"c1344": True, "c1024": False}[LABEL]  # c1024 with scale 1/2: the reference pair only (update 11:55 PST)
+# r1344, r1024: the two reference arm clips again on the landed commit (update 13:45 PST item 3), in out-landed
+ARMS = {"c1344": ("arm", "up"), "c1024": ("arm",), "r1344": ("arm",), "r1024": ("arm",)}[LABEL]  # the arms of the reference pair
+FURTHER = {"c1344": True, "c1024": True, "r1344": False, "r1024": False}[LABEL]  # c1024: scale 5/8 runs since task 1106's head (update 13:45 PST)
 
 
 def items_of(width):
     """(name, case, seed, width, kind, flag): the cell in the order of the header."""
-    first = [(k, "4", 1, "warm") for k in ("d4", *ARMS)]
-    first += [(k, c, s, "ref") for c, s in (("4", 42), ("a", 6)) for k in (*ARMS, "d4")]
+    first = [] if LABEL.startswith("r") else [(k, "4", 1, "warm") for k in ("d4", *ARMS)]
+    first += [(k, c, s, "ref") for c, s in (("4", 42), ("a", 6)) for k in (ARMS if LABEL.startswith("r") else (*ARMS, "d4"))]
     done = {(c, s) for _, c, s, _ in first}
     rest = [(k, c, s, "further") for c in "4ax" for s in SEEDS[c] if (c, s) not in done for k in (*ARMS, "d4")]
     return [(name_of(width, k, c, s), c, s, width, k, flag) for k, c, s, flag in first + (rest if FURTHER else [])]
 
 
-WIDTH = {"c1344": 1344, "c1024": 1024}[LABEL]
+WIDTH = int(LABEL[1:])
+assert WIDTH in (1344, 1024)
 ITEMS = items_of(WIDTH)
 assert len({i[0] for i in ITEMS}) == len(ITEMS)
 

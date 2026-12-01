@@ -64,21 +64,34 @@ my worktree renders from: no re-render, the table names it as the landed sha. It
 `m1105.py` and `cpu1105.sh` passed a dry run on made-up clips (12:37 PST); `git fetch` over ssh fails since the reboot
 (agent), the local origin/ltx-rt is 131ab76fe28e.
 
+## State at 14:25 PST (run 4028)
+- Cell 1344 (job 983, commit 131ab76fe28e): P4-672-S2-learned 8.43 s (fits; dddd 9.73 s; P4-896 9.59 s over). Hedgehog keeps
+  (0.56x / 0.35x, clearly), alley keeps (0.85x / 0.77x), ex1 does NOT keep (1.74x / 1.45x; worst seed 1 at 3.34x). Not
+  servable by the rule. `report-cell-1344.txt` queued for the user 14:21 PST (`report-cell-1344.posted`); its VBench count
+  was 8 of 15 pairs then.
+- Why ex1 misses: `series1105.py` (per frame pair) -> `series1105.jsonl`, `series1105-more.jsonl`: on seeds 1, 2, 3 the arm is
+  still for 80-120 frames, then one fast camera move (up to 10 px a frame); dddd moves steadily. In `look-1344.txt`
+  (`verdict: artifact: ...`) and `report-extra-1344.txt`.
+- Cell 1024 (job 995, commit 1e65a37d3ef8): P4-640-S2-learned 7.51 s against 7.0 s: stop condition, no further seeds;
+  `report-ref-1024.txt` queued 14:05 PST. `look-1024.txt` (one sheet), `notdone.txt` written.
+- Task #1106 landed 13:57 PST: origin/ltx-rt = 2c54fa19e0ee180289df918657bcdc39161b0286; it changes
+  `latent_upscaler_minimax_h3.py` after both render commits. Update 13:45 PST item 3: `landed1105.sh <tip>` (detached as
+  `landed1105` in run 4028) renders the two reference arm clips of each size again (labels r1024, r1344; records in
+  `data/t1105/out-landed/results.jsonl`; `landed1105.results` gets `<name> sound samples: same|differ` and `landed done`).
+  The worktree `tt-project/worktrees/t1105` is at that tip. Jobs used: 983, 995 of 6; the landed chain takes up to 2 more.
+- The table writer has `landed_lines()` (section ON THE LANDED COMMIT) and `landed_word(w)` (one sentence in each report);
+  both say "not rendered again yet" until out-landed has the clip.
+- The follow-on of cell 1344 (run 4019, `follow1105`) is still scoring VBench (17 of 30 clips at 14:20 PST, about 3 min a
+  clip); it runs `table1105.py write` at its end. Do not stop, restart or edit it.
+
 ## Next steps (in order)
-1. When the follow-on ends (`ttp detach --check tt-project/state/runs/4019/follow1105.rc`): read `follow1105.results`,
-   `chain1105-c1344-*.results`, `.cpu.log`, `.done`, `measures/ref-1344.json`, `report-ref-1344.txt` (+ `.posted`; not
-   posted = a reference clip is missing: judge, post by hand with `ttp notify`), `out/setup.jsonl` (gate and end rows),
-   `measures/failed.jsonl`. Stop condition met (no arm chosen): no further seeds, table + proposal with the numbers.
-2. If seeds are missing and jobs are left (7 in all: `ls chain1105-*.ran`), one more chain launch with the next tag.
-   If VBench did not run or is short: `table1105.py vblist 1344`, then detached `fasth3-score --list measures/vb-1344.list`.
-3. The look (AI, on the stills in `for-the-page/`): alley ghost frames 120-200, swim, softness, seams; write
-   `look-1344.txt` (first line `verdict: ...`; name the files looked at; stills, not the playing clip).
-4. `notdone.txt`, `table1105.py write`, read TABLE.txt whole, `ttp notify` with `report-cell-1344.txt`,
-   `ttp obligation progress o379`.
-5. Cell 1024, only after 4: task #1106's notes for a `rows-parity:` pass line with a head (then P4-640-S2-learned from
-   that head in a worktree of my own: new label/kind in run1105.sh, drive_t1105.py, m1105.py); else the reference pair
-   only: `ttp detach chain1105-c1024-a --idle-ok "waits on the blx04 broker" -- bash chain1105.sh
-   131ab76fe28ea8fa19f000f41df68ad349704898 c1024 a` after the pre-submit reads (origin/ltx-rt, #1104's state, ledger);
-   its ref report is posted by `cpu1105.sh`; then `look-1024.txt`, `table1105.py write`, `ttp notify` report-cell-1024.
-6. Hand-off: delete `data/t1105/jit`, `dit_cache`, raw frames, `tmp/`; tp-commit chain records, reports, look files;
-   `tp-commit --check`; `ttp obligation receipt o379`; result.json with `message` (the deliverable), `no_push`.
+1. Both detached jobs ended? `ttp detach --check tt-project/state/runs/4019/follow1105.rc` and
+   `ttp detach --check tt-project/state/runs/4028/landed1105.rc`.
+2. `cat landed1105.results`; a chain rc not 0: the last 20 lines and first error line of that job's log
+   (`chain1105-r<W>-a.log` names it) before any cause is named. NOT byte-equal: export and measure the new clip
+   (`m1105.py` works on `out/`; give it `T1105_R` or copy the record) and say the difference in shimmer_p90.
+3. `../harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python table1105.py write`; read TABLE.txt whole
+   (VBench: 15 pairs, worse on any dimension?).
+4. Final hand-off: result.json `message` (short: per size fits / keeps / VBench / look / settings / what was not done / the
+   folder), `ttp obligation receipt o379`, clean-up (`.scratch1105` dir and file; `data/t1105/{jit,dit_cache,tmp}`, raw
+   frames, `out-landed/*.yuv`), `tp-commit` of this folder, `tp-commit --check`.

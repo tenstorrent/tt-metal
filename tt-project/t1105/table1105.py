@@ -21,11 +21,17 @@ import m1105 as M  # noqa: E402
 SEEDS = {"4": (42, 1, 2, 3, 4), "a": (6, 1, 2, 3, 4), "x": (42, 1, 2, 3, 4)}
 DIMS = ("subject_consistency", "background_consistency", "imaging_quality")
 LATENT = {1344: "48x84", 1024: "48x64"}
-SCALE = {(1344, "arm"): "0.5", (1344, "up"): "0.6667 (2/3)", (1024, "arm"): "0.5", (1024, "up"): "0.75"}
+SCALE = {(1344, "arm"): "0.5", (1344, "up"): "0.6667 (2/3)", (1024, "arm"): "0.625 (5/8)", (1024, "up"): "0.75"}
 UPFILE = "/home/smarton/fasth3/data/t1104/ref/upscaler.safetensors"
 LANDED = "131ab76fe28ea8fa19f000f41df68ad349704898"
+NEWTIP = "2c54fa19e0ee180289df918657bcdc39161b0286"  # what ltx-rt holds since 13:57 PST 12-01 (task 1106 landed)
 TARGET = 3.7
 # task 1104's shimmer table (/home/smarton/fasth3/data/t1104/measures/shimmer-table.txt): device, host, bicubic, anchor
+# task 1106's shimmer table (/home/smarton/fasth3/data/t1106/measures/shimmer-table.txt, 13:34 PST 12-01): its job 990 rendered
+# P4-640-S2-learned as one request at 1024x768 on the same head: device upscaler, two calls with the host upscaler
+T1106 = {"4": ("0.017 / 0.007", "0.018 / 0.007"), "a": ("0.117 / 0.185", "0.110 / 0.147")}
+LIKE_T = {1344: "another first-pass size and one request in place of two calls: not like for like",
+          1024: "the same first-pass size 640x480 and seed; one request with the device upscaler here, two calls with the host upscaler there"}
 T1104 = {"4": ("0.012 / 0.007", "0.011 / 0.008", "0.011 / 0.004", "0.023 / 0.023"), "a": ("0.153 / 0.160", "0.126 / 0.156", "0.192 / 0.218", "0.153 / 0.175")}
 
 
@@ -178,7 +184,7 @@ def cell_lines(c):
     w, L = c.w, []
     com, jobs = commits_of(c)
     L.append(f"CELL {w}x768 (latent {LATENT[w]}), limit {M.LIMIT[w]} s; written {M.stamp()}")
-    L.append(f"  rendered from commit {', '.join(com)} (task #1104's landing on ltx-rt is {LANDED[:12]}), blx04 job {', '.join(jobs)}; "
+    L.append(f"  rendered from commit {', '.join(com)}: {M.HEAD_IS[w]}{'' if w == 1344 else ' (task 1104 landed ' + LANDED[:12] + ')'}, blx04 job {', '.join(jobs)}; "
              f"arm and dddd in the same job, one request a clip.")
     L.append("  attention: every row dense (H3_SOL_ATTN=0 at model load). export: x264 veryfast crf 17, no sharpen, from the job's "
              "lossless frames; every number below is measured on that export.")
@@ -246,8 +252,11 @@ def cell_lines(c):
                     an = c.p90(k, case, rs)
                     if an:
                         gaps.append(f"{M.label(w, k)} here {fmt2(an)} against its arm {fmt2(t11[0])} ({an[0] / t11[0][0]:.2f}x / {an[1] / t11[0][1]:.2f}x; "
-                                    f"another first-pass size and one request in place of two calls: not like for like)")
+                                    f"{LIKE_T[w]})")
                 L.append("        gap to it: " + "; ".join(gaps))
+            if w == 1024 and case in T1106:
+                L.append(f"      beside: task #1106's blx04 job 990 (13:34 PST 12-01), the same arm as one request on the same head 1e65a37d3ef8, seed {rs}: "
+                         f"{T1106[case][0]} (its two-call clip with the host upscaler {T1106[case][1]})")
             if w == 1344 and case in T1104:
                 L.append(f"      beside: task #1104 (11:35 PST 12-01), 8 + 3 forwards with an 896x512 first pass, one request, seed {rs}: device upscaler {T1104[case][0]}, "
                          f"host upscaler {T1104[case][1]}, bicubic {T1104[case][2]}, its one-pass anchor {T1104[case][3]}")
@@ -404,9 +413,11 @@ workflow's own values are task #1094's reading, /home/smarton/fasth3/private/fin
   differs (new in this task and task #1101)
                   first pass 4 forwards in place of the card's 8-12 (the workflow's 8);
                   second pass 2 forwards in place of the workflow's 3 (0.861111, 0.536111, 0);
-                  first-pass size 672x384 (0.26 MP) or 896x512 (0.46 MP) at 1344x768 and 512x384 (0.20 MP) at 1024x768, in place of
-                  the workflow's 736x416 / 640x480 (0.31 MP) and under the card's 0.4-0.6 MP except 896x512: the device upscaler
-                  takes only latent heights that split over the 4 mesh rows, so 736x416 and 640x480 do not run on this commit;
+                  first-pass size at 1344x768: 672x384 (0.26 MP) or 896x512 (0.46 MP) in place of the workflow's 736x416
+                  (0.31 MP): on task #1104's landing the device upscaler takes only latent heights that split over the 4 mesh
+                  rows, so 736x416 (latent 26x46) does not run there; 0.26 MP is under the card's 0.4-0.6 MP;
+                  first-pass size at 1024x768: 640x480 (0.31 MP), the workflow's own scale 5/8, on task #1106's head with the
+                  row fix (parity passed, not landed yet); also under the card's 0.4-0.6 MP;
                   the upscaler runs on the device inside the one request (task #1104's port), not as a ComfyUI node on the host;
                   target 1024x768 beside the card's 1344x768.
   differs (as task #1094's table, restated)
@@ -419,6 +430,28 @@ workflow's own values are task #1094's reading, /home/smarton/fasth3/private/fin
                   file: Mystic 0.25 (v1tm025.safetensors), what we serve; the card's Turbo file was run with this recipe by
                   task #1037 on 11-30: no gain.
 
+ONE REQUEST AGAINST TWO CALLS (task #1101's driver tt-project/t1101/drive_t1101.py beside the request's low-size path in
+models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py at the rendered commits; read on the host CPU, nothing run)
+  same            the prompt text, no CFG, both step lists (below), the lcm noise between first-pass steps (generator seed+1,
+                  same shapes), the LANCZOS resize of the start and last frame to the low size, the latent normalisation
+                  around the upscaler, sound from the first pass.
+  first pass      (1) noise: the request draws frame-conditioning, video and sound noise once at FULL size from
+                  Generator(seed) and gives the low-size pass the low frequencies of that video noise (an FFT crop,
+                  lowres_noise_rows); the driver's first call draws all three straight at the low size. Same seed, another
+                  noise: video, conditioning and sound.
+                  (2) prompt tokens: with a start and last frame the prompt carries image tokens, and their count follows
+                  the frame size. The request encodes the prompt once with the FULL-size frames and reuses those tokens
+                  in the low-size pass; the driver's first call encodes with the low-size frames. (Text-only jobs: equal.)
+  second pass     re-noise from Generator(seed+1000) and lcm noise from seed+1001 in the request; the driver's second call
+                  uses seed and seed+1 again. Same formula and step list.
+  so              it is more than another noise draw: the low-size pass also sees the full-size frames' image tokens.
+                  Which of the two the ComfyUI workflow does for the image tokens was not read. A change that would make
+                  the request equal to the two-call driver: draw the low-size noise directly, encode the prompt a second
+                  time with the low-size frames for the first pass, reuse seed / seed+1 in the second pass: about 30-40
+                  lines in the pipeline (an estimate from reading; not built, not ordered). Whether the difference costs
+                  the gain is what the 5-seed means above measure; the one-seed gaps to task #1101 are in each scene's
+                  'beside' lines.
+
 SOURCES
   The recipe is the community ComfyUI workflow's and the 10Eros-Max card's as task #1094 read them (fine-noise/two-pass/
   TABLE.txt, SIGMAS.txt, ENHANCER.txt; tt-project/t1094/NOTES.md); the card page was read again today (above), the workflow
@@ -429,6 +462,51 @@ SOURCES
   file's own module (its parity job 951 passed). No paper is in scope. Vendor claims used: none (the card's lines above are
   quoted as its words; none was relied on).
 """
+
+
+def landed_lines():
+    """Update of 13:45 PST, item 3: the two reference arm clips of each size again on the commit ltx-rt holds now."""
+    old = M.kept()
+    new = {r["name"]: r for r in M.load(f"{M.R}/out-landed/results.jsonl") if r.get("kept")}
+    snd = {}
+    p = f"{HERE}/landed1105.results"
+    for ln in (open(p).read().splitlines() if os.path.exists(p) else []):
+        if " sound samples: " in ln:
+            n, v = ln.split(" sound samples: ")
+            snd[n.strip()] = v.strip()
+    L = ["ON THE LANDED COMMIT (update of 13:45 PST: are the clips the same on what ltx-rt holds now?)",
+         f"  ltx-rt holds {NEWTIP[:12]} since 13:57 PST 12-01 (task #1106 landed). Above task #1104's landing {LANDED[:12]} it has three commits:",
+         "  069ae7806ea3 and 1e65a37d3ef8 (the row fix) and 2c54fa19e0ee (the upscaler module without a dtype path nothing reached, its",
+         "  output read back by the mesh composer: 50 lines of latent_upscaler_minimax_h3.py).",
+         f"  Commit of each row: every 1344x768 row {LANDED[:12]} (job 983), every 1024x768 row 1e65a37d3ef8 (job 995). Neither is the tip,",
+         "  so the two reference arm clips of each size were rendered again on the tip: same request, seeds and frames. Compared are",
+         "  the raw decoded frames (crc32 over all 243) and the sound's samples:"]
+    for w in (1344, 1024):
+        for case, seed in M.REF:
+            n = M.name_of(w, "arm", case, seed)
+            a, b = old.get(n), new.get(n)
+            if not a or not b:
+                L.append(f"    {n}: not rendered again yet")
+                continue
+            same = a.get("crc32") == b.get("crc32")
+            L.append(f"    {n}: frames {'BYTE-EQUAL' if same else 'NOT byte-equal'} (crc32 {a.get('crc32')} on {a['commit'][:12]}, {b.get('crc32')} on "
+                     f"{b['commit'][:12]}, job {b['job']}); sound {snd.get(n, 'not compared')}; time there {b['render_s']:.2f} s"
+                     + (" (not steady: " + str(b["not_steady"]) + ")" if b.get("not_steady") else ""))
+    return L
+
+
+def landed_word(w):
+    """One sentence for the report: the two reference arm clips of a size on the commit ltx-rt holds now."""
+    old = M.kept()
+    new = {r["name"]: r for r in M.load(f"{M.R}/out-landed/results.jsonl") if r.get("kept")}
+    p = f"{HERE}/landed1105.results"
+    txt = open(p).read() if os.path.exists(p) else ""
+    names = [M.name_of(w, "arm", case, seed) for case, seed in M.REF]
+    head = f"On the commit ltx-rt holds now ({NEWTIP[:12]}: task #1106 landed 13:57 PST, and the upscaler module changed after these rows' commit) "
+    if any(n not in new or n not in old for n in names):
+        return head + "the two reference arm clips are not rendered again yet (the job waits its turn on blx04)."
+    diff = [n for n in names if old[n].get("crc32") != new[n].get("crc32") or f"{n} sound samples: same" not in txt]
+    return head + "the two reference arm clips, rendered again, are " + ("byte-equal, frames and sound." if not diff else "NOT byte-equal: " + ", ".join(diff) + ".")
 
 
 def table():
@@ -459,7 +537,7 @@ def table():
             head.append(f"  {w}x768: not run yet")
     head.append("")
     nd = f"{HERE}/notdone.txt"
-    tail = gap_lines(cells) + [""] + STATIC.splitlines() + ["", "NOT DONE"] + (
+    tail = gap_lines(cells) + [""] + landed_lines() + [""] + STATIC.splitlines() + ["", "NOT DONE"] + (
         ["  " + ln for ln in open(nd).read().strip().splitlines()] if os.path.exists(nd) else ["  (list not written yet)"])
     text = "\n".join(L + head + body + tail) + "\n"
     open(f"{M.GIVE}/TABLE.txt.part", "w").write(text)
@@ -475,7 +553,7 @@ def report(c):
     w, k, wd = c.w, c.chosen, getattr(c, "words", {})
     com, jobs = commits_of(c)
     L = [f"Shimmer fix, short two-pass as ONE request with the upscaler on the device (task #1105): the {w}x768 table ({M.stamp()}; blx04 job {', '.join(jobs)}, "
-         f"commit {', '.join(com)}, task #1104's landing; Mystic 0.25, 10 s with sound, every forward dense; export x264 veryfast crf 17, no sharpen)."]
+         f"commit {', '.join(com)}, {M.HEAD_IS[w]}; Mystic 0.25, 10 s with sound, every forward dense; export x264 veryfast crf 17, no sharpen)."]
     if not k or not c.times.get(k):
         L.append(f"Stop condition: {c.ref.get('why', 'no arm qualifies')}. No further seeds at this size.")
     else:
@@ -499,12 +577,13 @@ def report(c):
         bg = c.background(k)
         L.append("Background: " + ("OUTSIDE on " + ", ".join(wd["bg_out"]) if wd.get("bg_out") else f"no pair outside ({len(bg)} pairs)") + ". Detail: "
                  + ("softer on " + ", ".join(wd["soft"]) if wd.get("soft") else "not softer") + ". VBench: "
-                 + ("not run" if not vm else ("worse on " + ", ".join(vm["worse"]) if vm["worse"] else f"not worse than dddd ({vm['n']} pairs)")) + ".")
+                 + ("not run" if not vm else ("worse on " + ", ".join(vm["worse"]) if vm["worse"] else f"not worse than dddd ({vm['n']} of 15 pairs{'' if vm['n'] >= 15 else ' scored so far, the rest follows in the table'})")) + ".")
         L.append("The look (an AI on stills and crops, not on the playing clip): " + (c.look.splitlines()[0].split(":", 1)[1].strip() if c.look else "not done") + ".")
         L.append(f"Settings: {settings(w, k)}.")
     extra = f"{HERE}/report-extra-{w}.txt"
     if os.path.exists(extra):
         L.append(open(extra).read().strip())
+    L.append(landed_word(w))
     L.append(f"Pairs to play (dddd left, the arm right): {M.GIVE}/index.html ; table: {M.GIVE}/TABLE.txt . Your look at the pairs is the open condition; nothing changes in serving.")
     open(f"{M.REP}/report-cell-{w}.txt", "w").write("\n".join(L) + "\n")
 

@@ -40,13 +40,15 @@ SCENE = {"4": "hedgehog", "a": "alley", "x": "ex1"}
 REF = (("4", 42), ("a", 6))
 LIMIT = {1344: 9.3, 1024: 7.0}
 ARMS = {1344: ("arm", "up"), 1024: ("arm",)}
-LOW = {(1344, "arm"): 672, (1344, "up"): 896, (1024, "arm"): 512, (1024, "up"): 768}
+LOW = {(1344, "arm"): 672, (1344, "up"): 896, (1024, "arm"): 640, (1024, "up"): 768}
 FIRST = {(1344, "arm"): "672x384, latent 24x42", (1344, "up"): "896x512, latent 32x56",
-         (1024, "arm"): "512x384, latent 24x32", (1024, "up"): "768x576, latent 36x48"}
+         (1024, "arm"): "640x480, latent 30x40", (1024, "up"): "768x576, latent 36x48"}
 WINDOWS = {(1344, "4"): (160, 0, 512, 256), (1344, "a"): (864, 64, 320, 384), (1344, "x"): (768, 384, 576, 320),
            (1024, "4"): (0, 0, 512, 256), (1024, "a"): (704, 64, 320, 384), (1024, "x"): (608, 384, 416, 320)}
 BOX = {120: (560, 320), 140: (580, 330), 160: (590, 340), 180: (620, 370), 200: (640, 384)}  # 448x384 at 1344x768
 LOOK = (0, 40, 80, 100, 120, 160, 200, 242)
+HEAD_IS = {1344: "task #1104's landing on ltx-rt", 1024: "task #1106's head with the row fix (on ltx-rt since 13:57 PST 12-01, with one more upscaler commit above it)"}
+LIKE = {1344: "another first-pass size, so not like for like", 1024: "the same first-pass size; one request here, two calls there"}
 # task 1101: one seed, two calls, the learned upscale on the host CPU; shimmer_p90 whole frame / window
 T1101 = {1344: {"recipe": "P4-736-S2-learned (first pass 736x416)", "stages_s": 8.13,
                 "4": ((0.014, 0.009), (0.028, 0.025)), "a": ((0.146, 0.164), (0.168, 0.195))},
@@ -231,14 +233,14 @@ def ref(width):
     jobs = sorted({str(rows[n].get("job")) for n in names.values() if n in rows})
     commits = sorted({str(rows[n].get("commit"))[:12] for n in names.values() if n in rows})
     L = [f"Shimmer fix, short two-pass as ONE request with the upscaler on the device (task #1105), {width}x{HEIGHT}: the reference "
-         f"pair is measured ({stamp()}; blx04 job {', '.join(jobs)}, commit {', '.join(commits)}, task #1104's landing on ltx-rt; Mystic 0.25, "
+         f"pair is measured ({stamp()}; blx04 job {', '.join(jobs)}, commit {', '.join(commits)}, {HEAD_IS[width]}; Mystic 0.25, "
          f"10 s with sound, start and last frame, every forward dense (H3_SOL_ATTN=0 at load); export x264 veryfast crf 17, no sharpen)."]
     if width == 1344:
         L.append("Not rendered: task #1101's first pass 736x416 (latent 26x46). The device upscaler takes only latent heights that split "
                  "over the 4 mesh rows, and one scale gives no 26x46. Rendered instead: the size below it (672x384) and the one above (896x512).")
     else:
-        L.append("Not rendered: task #1101's first pass 640x480 (latent 30x40): the device upscaler refuses a height that does not split "
-                 "over the 4 mesh rows; that arm waits for the row fix. Rendered instead: the size below it, 512x384, named P4-512-S2-learned.")
+        L.append("The arm is the task's own, task #1101's first-pass size 640x480 (latent 30x40): task #1106's row fix lets the device "
+                 "upscaler take a height that does not split over the 4 mesh rows (its parity check passed, blx04 job 990).")
     L.append(f"Time of one request, steady clips, by stage (limit {lim} s):")
     fits = {}
     for k in kinds:
@@ -271,8 +273,7 @@ def ref(width):
         gap = "; ".join(f"{label(width, k)} {sh[(k, c)][0] - a[0]:+.3f} / {sh[(k, c)][1] - a[1]:+.3f}" for k in ARMS[width] if (k, c) in sh)
         gap += f", dddd {d[0] - b[0]:+.3f} / {d[1] - b[1]:+.3f}" if d else ""
         L.append(", ".join(row).replace(":,", ":") + f". Task #1101, {t11['recipe']}, two calls with the host upscaler, one seed: "
-                 f"{a[0]:.3f} / {a[1]:.3f} beside its dddd {b[0]:.3f} / {b[1]:.3f}. Gap to task #1101's arm (another first-pass size, "
-                 f"so not like for like): {gap}.")
+                 f"{a[0]:.3f} / {a[1]:.3f} beside its dddd {b[0]:.3f} / {b[1]:.3f}. Gap to task #1101's arm ({LIKE[width]}): {gap}.")
     # the choice (addition 12:10 PST, point 3): fits, and not over dddd on both numbers in both scenes
     cand = [k for k in ARMS[width] if fits.get(k) and len(over[k]) == len(REF) and not all(over[k])]
     arm, why = None, ""
@@ -301,9 +302,11 @@ def ref(width):
                  if arm else "Next: the proposal with these numbers and the playable pairs.")
     else:
         t = times.get("arm")
-        L.append("This size has the reference pair only (rule addition 12:10 PST, point 5): no further seeds until the 640x480 arm can run."
-                 + (f" Its time is {'inside' if fits.get('arm') else 'over'} the {lim} s limit"
-                    + (f" by {abs(t['median'] - lim):.2f} s." if t else ".")))
+        L.append((f"Stop condition (time at or under {lim} s; not over dddd on both numbers in both scenes): not met, the other seeds of "
+                  f"{label(width, arm)} and of dddd count ({why})." if arm else why[:1].upper() + why[1:])
+                 + (f" Its time is {'inside' if fits.get('arm') else 'over'} the {lim} s limit by {abs(t['median'] - lim):.2f} s." if t else ""))
+        L.append("Next: the other seeds (hedgehog, alley, ex1; 5 seeds a scene) were rendered in the same job where its time gate let them; "
+                 "then the table of this size." if arm else "Next: the proposal with these numbers and the playable pairs; no further seeds at this size.")
     L.append("These are two clips a kind, measured by a program; no person and no AI has looked at them yet. Nothing changes in serving.")
     L.append(f"Rule, written first: {GIVE}/RULE.txt")
     rec = {"width": width, "at": stamp(), "jobs": jobs, "commits": commits, "times": times, "shimmer": {f"{k}-c{c}": v for (k, c), v in sh.items()},
@@ -314,7 +317,7 @@ def ref(width):
     print("\n".join(L), flush=True)
     if missing:
         return False
-    if width == 1344:
+    if True:  # both sizes: a later job of the same cell reads the choice
         open(f"{O}/choice-{width}.json.tmp", "w").write(json.dumps({"arm": arm, "why": why, "at": stamp()}) + "\n")
         os.replace(f"{O}/choice-{width}.json.tmp", f"{O}/choice-{width}.json")
     open(f"{OUT}/ref-{width}.done", "w").write(stamp() + "\n")

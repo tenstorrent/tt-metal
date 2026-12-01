@@ -1,0 +1,14 @@
+1024x768: the further seeds (4 a scene, and ex1) were not rendered: the reference arm clips were over the 7.0 s line (7.51 s), and
+  the rule's stop condition ends the cell there. So there is no 5-seed shimmer table, no VBench and no full look at 1024x768: only
+  the two reference pairs (hedgehog seed 42, alley seed 6) with their shimmer numbers and one still sheet.
+1344x768: P4-896-S2-learned (scale 2/3) has only its two reference clips: it was over the 9.3 s line, so the 5 seeds went to
+  P4-672-S2-learned (scale 1/2) by the rule's 12:10 PST addition.
+No person has looked at any clip. The look is an AI's, on stills, crops and the per-frame series, not on the playing clips.
+VBench ran on blx04's 4 scoring places (exabox was not reachable), three dimensions: subject_consistency, background_consistency,
+  imaging_quality. motion_smoothness and dynamic_degree were not scored.
+The model card's own workflow file was not read again in this task: the differences listed above come from tasks #1101 and #1104's
+  records of it. The change that would make the one-request path equal to the card's two calls is named above, not built.
+The clips on the commit ltx-rt holds now: only the two reference arm clips of each size were rendered again (see ON THE LANDED
+  COMMIT); the other rows keep the commit they were rendered on.
+No host-upscaler clip was rendered here (update of 11:55 PST): task #1101's and task #1106's numbers stand beside ours instead.
+Sparse attention was not tried: every row is dense. Nothing was changed in serving, in any default or on ltx-rt.
