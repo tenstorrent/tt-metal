@@ -1,0 +1,89 @@
+# Weight-streaming MoE layer
+
+A MoE layer for very long prefill chunks (about 1M tokens over a 32-chip Galaxy: T = 31,250 tokens a chip).
+Instead of moving tokens to the chips that hold their experts, **every chip keeps its tokens and the expert
+weights travel**: each chip computes every routed expert on its own tokens while the experts stream around the
+mesh. With 640 experts of 4.15 MB (bfp4) and ~586 routed rows per expert per chip, moving the weights (2.6 GB a
+chip) is far cheaper than moving the tokens' activations, and the chips never wait on each other's tokens.
+
+Model shape (the defaults): H 3840, 640 routed experts with I 640, top-12 routing (softmax), one shared expert with
+IS 2944. Weights bfp4, activations bf16 / bfp8.
+
+## The layer
+
+Three programs a chip, back to back (`layer.py`); each chip works on its own T tokens, and only the expert stream
+crosses chips. The phases meet in DRAM.
+
+| phase | file | what it does | Galaxy (traced, ms) |
+|---|---|---|---|
+| head | `head.py`, `kernels/head_*` | router logits x W_r, each token's top 12 and gate weights w, and per expert its token list, result-row list and count | 2.7 |
+| stream | `stream.py`, `kernels/stream_*` | every routed expert on the chip's tokens: gate/up, SwiGLU, down; each down row written straight to its token's result row | 28.6 |
+| fold | `fold.py`, `kernels/shared_*`, `kernels/fold_*` | the shared expert, and y[t] = sum_k w[t, k] row[t, k] + shared(x[t]) | 9.4 |
+
+The result buffer is row-major `[T * 12 + 16, H]` bf16: row `t * 12 + k` holds token t's k-th routed expert's output
+(the 16 spare rows absorb the posted writes' fence).
+
+### The stream (`stream.py`)
+
+- **Groups and lanes.** A chip's routed-expert cores form G = 4 groups of 20 cores (two columns x ten rows). Group g
+  serves lane g: one Hamiltonian cycle through every chip on one link. On the Galaxy torus two edge-disjoint cycles x
+  2 links give 4 bidirectional lanes; on a 4-chip ring, one cycle x 2 links x 2 directions gives 4 one-way lanes.
+  Lane g carries experts g, g + 4, g + 8, ...
+- **Weights.** Each chip holds 1 / N of the experts in DRAM (`weights.py`: each expert sliced per group core).
+  Core j of a group holds slice j of an expert in one of 4 weight slots (the same L1 address on every core and
+  chip). A chip's own experts are read from DRAM into a slot; every expert is forwarded on by the group cores
+  themselves, packet by packet (24 tiles, 13.8 KB), into the same core and slot of the next chip, through the group's
+  fabric mux.
+- **Schedule** (`schedule.py`). A static schedule, computed on the host by a lock-step model of a lane, fixes per
+  chip and slot the experts it holds in turn and the compute order. A slot's next occupant is only sent once the slot
+  has freed its previous one (a credit back one hop); every wait is on an earlier event in the model, so the lanes
+  cannot deadlock. The kernels follow per-chip tables built from it.
+- **Compute: K-split groups.** Core (c, r) holds the gate/up weights' K tiles [12 r, 12 (r + 1)) of its column's 10
+  pairs and computes partials; x rows go partner to partner; partials are reduce-scattered down the column to each
+  pair's owner, which folds them into its h tile; the h row is chained to every core of the group; each core computes
+  its 6 down columns and writes its part of each down row straight to the token's result row (posted, fenced at
+  the end).
+
+### Tracing
+
+The traced layer (`layer.layer_programs`, `TRACED_PHASES`) has no host writes: the programs' L1 state words are zeroed
+on device (`common.DEVICE_ZERO`). The stream is built once to zero its state, the chips pass a device barrier (two
+tiny all-gathers, so no stream's fabric writes land on a chip before that chip's zeros), and it is built again - at
+the same addresses, which is asserted - and run.
+
+## Running
+
+Device tests on this repo go through `./scripts/run_safe_pytest.sh`.
+
+| machine | test | notes |
+|---|---|---|
+| Galaxy (8 x 4) | `test_layer_galaxy`, `test_layer_trace_galaxy`, `test_layer_soak_galaxy` | FABRIC_2D_TORUS_XY |
+| QuietBox (4 x p300c) | `test_layer_qb`, `test_layer_trace_qb` | a 1 x 4 RING mesh graph descriptor in `TT_MESH_GRAPH_DESC_PATH` (2 channels a pair); `WS_QB_LANES=bidir` for 2 bidirectional lanes (G 2). The stream's 12 x 10 grid needs `TT_METAL_SLOW_DISPATCH_MODE=1` on p300c (fast dispatch leaves 11 x 10), so no traces there |
+| one chip | `test_layer_chip`, `test_layer_trace_chip` | the proxy: no fabric, every expert the chip's own (on a multi-chip box: `TT_VISIBLE_DEVICES=0` and a 1 x 1 mesh graph descriptor) |
+| host only | `test_schedule` | the Galaxy and QuietBox schedules replayed with random step costs (no deadlock) |
+
+Environment: `WS_WARM` / `WS_MEAS` (layers or replays), `WS_TOKENS` (tokens a chip checked against torch),
+`WS_CHIPS` (chips checked), `WS_T` (tokens a chip), `WS_HASH=1` (output hashes logged), `WS_G` (one chip: groups),
+`WS_CAPTURE=<path>` (every kernel build and program's arguments captured: the no-change check used when this
+package was cleaned up).
+
+## Where things stand
+
+| | head | stream | fold | layer |
+|---|---|---|---|---|
+| Galaxy, traced (WORKLOG stage 19) | 2.69 | 28.63 | 9.44 | 41.9 |
+| one p300c chip, eager device times | 3.50 | 27.6 | 9.85 | 41.0 |
+| QuietBox ring, G 4 one-way, eager device times | 3.55 | 34.0-34.5 | 9.87 | |
+| targets (WORKLOG) | | 14.8 | 7.5 | |
+
+The stream is bound inside the chip (the one-chip proxy matches the Galaxy), at about 46% of the K-split groups'
+compute peak; on the QuietBox ring each chip takes in 480 experts over 4 link directions (1.6 x the Galaxy's load
+per link) and the fabric costs ~7 ms (unchanged at 400G links: not bandwidth). Under load the chips sit at their
+power limit (~122 W of 125 on a p300c) and AICLK drops from 1350 to ~1300-1325 MHz.
+
+## History
+
+`models/demos/ws_expert/` holds the experiments that led here (`WORKLOG.md`: 19 stages, the numbers and the dead
+ends; `FABRIC_FINDINGS.md`: fabric bandwidth findings) and the EP-4 work, which still uses it. This package is the
+weight-streaming layer only, in the configuration the Galaxy runs; its kernels compile to the same binaries as
+`ws_expert`'s did for that configuration.
