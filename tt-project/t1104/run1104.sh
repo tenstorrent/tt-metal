@@ -1,6 +1,8 @@
 #!/bin/bash
 # t1104 device job. Usage: run1104.sh <commit> <label> [<budget s>|check]
 #   label spike: spike1104.py, one block and one conv over frames of the learned latent upscaler (no model load).
+#   label port: drive_t1104.py with the upscaler loaded (parity, time, the two-pass request with kind learned).
+#   label default: drive_t1104.py with the switch unset (the requests whose bytes task 1102 has).
 # Tree: the copy of <commit> under the task's data folder (for the spike: plus this task's module file), on task 889's
 # build. Ends itself before its limit: 600 s, never more (user msg #945).
 set -o pipefail
@@ -27,6 +29,41 @@ spike)
     $R/ref/tc_lo.npy $W/models/tt_dit/models/vae/minimax_h3/latent_upscaler_minimax_h3.py; do
     [ -e "$f" ] || { echo "T1104_INPUT missing $f"; exit 3; }
   done ;;
+port|default)
+  # the pipeline, one model load: task 1102's job environment. port: plus the learned upscaler's weights file.
+  unset H3_VAE_TILE_OVERLAP H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEPS H3_SOL_DENSE_LAYERS H3_SOL_SINKS \
+    H3_TRANSFORMER_FILE H3_TRANSFORMER_LAYOUT H3_STEPS MINIMAX_H3_SDPA_MM_FIDELITY MINIMAX_H3_RECAPTURE_KEEPS_AUDIO \
+    MINIMAX_H3_DIT_FSDP MINIMAX_H3_ADALN_PRECOMPUTE MINIMAX_H3_ADALN_PRECOMPUTE_ROWS \
+    H3_VAE_ASSEMBLE_BESIDE_DECODE H3_SOL_COUNT_LOWRES MINIMAX_H3_LOWRES_STEPS MINIMAX_H3_LOWRES_SCALE \
+    TT_DIT_HOST_BUFFER_POOL_MB TT_DIT_HOST_BUFFER_SPARES MINIMAX_H3_LORA_PATH MINIMAX_H3_LORA_STRENGTH \
+    MINIMAX_H3_VIDEO_SHIFT MINIMAX_H3_AUDIO_SHIFT MINIMAX_H3_AGMM_MODE MINIMAX_H3_FF_UP_MM_FIDELITY \
+    MINIMAX_H3_QKV_MM_FIDELITY MINIMAX_H3_AGMM_PIN_5376_5376 MINIMAX_H3_AGMM_PIN_5376_7168 MINIMAX_H3_AGMM_PIN_7168_1344 \
+    MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS MINIMAX_H3_STEP_CACHE TT_DIT_CACHE_VERIFY TT_DIT_CACHE_RECLAIM_SUPERSEDED \
+    H3_VAE_DECODER_MM_FIDELITY MINIMAX_H3_FOLD_NORM_WEIGHT LTX_EXPORT_PRESET LTX_EXPORT_CRF LTX_EXPORT_LOSSLESS \
+    MINIMAX_H3_SAMPLER H3_SOL_DENSE_JOB H3_SOL_DENSE_STEPS_JOB MINIMAX_H3_REFINE_STEPS MINIMAX_H3_REFINE_DENOISE \
+    MINIMAX_H3_LOWRES_UPSCALE MINIMAX_H3_LOWRES_UPSCALER
+  export H3_SOL_ATTN=0 MINIMAX_H3_ADALN_PRECOMPUTE_ROWS=160  # every forward dense; AdaLN rows as task 1102's job
+  export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 \
+    MINIMAX_H3_PROMPT_REUSE=0 TT_DIT_CACHE_DIR=$R/dit_cache MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
+  export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/v1tm025.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned
+  [ $LABEL != port ] || export MINIMAX_H3_LOWRES_UPSCALER=$R/ref/upscaler.safetensors
+  R94=/home/smarton/fasth3/data/t1094; E=$R/dit_cache/minimax-h3; L94=$R94/out/ad0eadcc6592-v1tm025
+  export T1104_ROOT=$R/$LABEL T1104_CASES=$P/t1094/cases.json T1104_FRAMES=$R94/frames
+  DRIVER=$D/drive_t1104.py; KEY=test_t1104_job; O=$R/$LABEL
+  LEAF=$E/comfy_pruned_v1tm025_$(stat -Lc %s $H3_TRANSFORMER_FILE 2>/dev/null)_resident_adaln
+  for f in $DRIVER $H3_TRANSFORMER_FILE $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer \
+    $E/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP $E/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de \
+    $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32 $E/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1 \
+    $E/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44/TP1_0_mesh4x8_fp32_c438824acc5c7 \
+    $LEAF/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json $T1104_CASES $TT_METAL_CACHE \
+    $R94/frames/1344x768/c4-s42-f0.png $R94/frames/1344x768/c4-s42-f242.png $R94/frames/1344x768/ca-s6-f0.png \
+    $R94/frames/1344x768/ca-s6-f242.png $L94/p1-046-fl-c4-s42.safetensors $L94/p1-046-fl-ca-s6.safetensors \
+    $L94/up-046-fl-c4-s42.safetensors $L94/up-046-fl-ca-s6.safetensors $R/ref/up-unchunked-c4-s42.safetensors \
+    $R/ref/up-unchunked-ca-s6.safetensors $R/ref/upscaler.safetensors \
+    $W/models/tt_dit/models/vae/minimax_h3/latent_upscaler_minimax_h3.py; do
+    [ -e "$f" ] || { echo "T1104_INPUT missing $f"; exit 3; }
+  done
+  [ -z "$(find $R/dit_cache -maxdepth 4 -xtype l 2>/dev/null | head -1)" ] || { echo "T1104_INPUT broken link under $R/dit_cache"; exit 3; } ;;
 *) echo "T1104_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 [ "$BUDGET" != check ] || { echo "T1104 check ok: $LABEL on $SHA, build $BUILD"; exit 0; }
