@@ -413,6 +413,9 @@ def build_sparse_perf_case(
     del case, mla, kvpe_cache, index_kv_cache
     gc.collect()
     # The shared layer after the full layer, in the same stage extended by one layer, so it has a shared successor.
+    # SPARSE_MLA_PERF_LAST_SHARED=1: the stage ends at it instead, as the last shared layer before the next full one
+    # (no successor pre-send: its sparse SDPA takes the whole grid).
+    last_shared = os.environ.get("SPARSE_MLA_PERF_LAST_SHARED") == "1"
     assert config.indexer_types[mla_layer_idx + 1 : mla_layer_idx + 3] == ["shared"] * 2
     shared = ttMLA(
         config,
@@ -425,7 +428,7 @@ def build_sparse_perf_case(
         tp_axis=tp_axis,
         is_chunked=True,
         active_seq_len=chunk,
-        layer_num=mla_layer_num + 1,
+        layer_num=mla_layer_num if last_shared else mla_layer_num + 1,
         first_layer_idx=first_layer_idx,
         has_indexer=True,
         sparse_kv_cache_format=kv_cache_format,
@@ -437,7 +440,7 @@ def build_sparse_perf_case(
         seq_len=total,
         mesh_shape=list(mesh_device.shape),
         sp_axis=sp_axis,
-        num_kvpe_cache_layers=mla_layer_num + 1,
+        num_kvpe_cache_layers=mla_layer_num if last_shared else mla_layer_num + 1,
         tp_axis=kv_tp_axis,
     )
     if fill_synthetic_prefix:
