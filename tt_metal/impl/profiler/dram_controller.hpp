@@ -36,7 +36,7 @@ struct ControllerLayout {
     uint32_t interval;               // interval length in memory clocks; 0 stops counting and latches the counts
     uint32_t axi_control;            // AXI port resets and clock gating of the controller
     uint32_t axi_reset_bits;         // all set on a controller whose registers answer through a tile
-    uint32_t axi_dynamic_gate_bits;  // a dynamically gated port's monitor stops counting with its clock
+    uint32_t axi_dynamic_gate_bits;  // AXI control bits the capture clears for the window
     uint32_t command_bytes;          // bytes a full read or write command moves
 };
 
