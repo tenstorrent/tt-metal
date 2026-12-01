@@ -122,9 +122,9 @@ class Routed:
             s.cur = which
 
     # ------------------------------------------------------------------------------------------ a request
-    def _one(self, session, s, scope, result, samples, replays):
-        device, h, w = session.device, self.h, self.weights
-        label = f"[{s.S} tokens, buffer {s.cap} rows]"
+    def _op(self, session, candidate, s):
+        """The program under test on the resident tensors of a token count, as a callable."""
+        h, w = self.h, self.weights
         g_views, u_views, d_views = w.views
 
         def op():
@@ -140,6 +140,13 @@ class Routed:
                 compute_kernel_config=h.COMPUTE_KERNEL_CONFIG_LOFI,
                 activation=ttnn.RoutedExpertActivation.ClampedSiluGlu,
             )
+
+        return op
+
+    def _one(self, session, candidate, s, scope, result, samples, replays):
+        device, h = session.device, self.h
+        label = f"[{s.S} tokens, buffer {s.cap} rows]"
+        op = self._op(session, candidate, s)
 
         def rows(y, which):
             return h._rows(device, y, s.cases[which])
@@ -177,7 +184,9 @@ class Routed:
         per_size = []
         for S in opts["tokens"]:
             per_size.append(
-                self._one(session, self.sizes[S], scope, result, opts["samples"] if timed else 0, opts["replays"])
+                self._one(
+                    session, candidate, self.sizes[S], scope, result, opts["samples"] if timed else 0, opts["replays"]
+                )
             )
             for problem in scope.close():
                 result.note(f"[{S} tokens] cleanup: {problem}")
@@ -199,3 +208,31 @@ class Routed:
             out[key] = int(out[key])
         assert out["tokens"], "no token count"
         return out
+
+
+class Unit(Routed):
+    """Cell ``unit``: the UNIT program of the sliced routed experts (``TtSlicedRoutedExperts.routed_unit``: one program
+    of the module, kernels/unit_*.cpp; the cold cell with HY4_PF_CELL_OP=unit) on the SAME resident inputs and against
+    the SAME saved runs as ``routed``: its rows of the pairs are the op's. The candidate's ``shared_experts.py`` is
+    loaded from its snapshot, so its kernels are the snapshot's by absolute path (``kind = "path"``). HY4_UNIT_M /
+    HY4_UNIT_P / HY4_UNIT_SPLIT are read by the module from the WINDOW's environment (unset: its defaults)."""
+
+    name = "unit"
+    kind = "path"
+    MODULE = "models/demos/deepseek_v3_d_p/tt/hy4/shared_experts.py"
+    bundle = (
+        MODULE,
+        "models/demos/deepseek_v3_d_p/tt/hy4/kernels/unit_*.cpp",
+        "models/demos/deepseek_v3_d_p/tt/hy4/kernels/*.h",
+        "models/demos/deepseek_v3_d_p/tt/hy4/kernels/*.hpp",
+    )
+
+    def _op(self, session, candidate, s):
+        h, w, device = self.h, self.weights, session.device
+        cls = candidate.module(self.MODULE).TtSlicedRoutedExperts
+        unit = object.__new__(cls)
+        unit.mesh_device, unit.shared, unit.local, unit.emb_dim, unit.tokens = device, w.shared, h.LOCAL, h.H, s.S
+        unit.num_routed_experts, unit.cap, unit.local_ids = h.E, s.cap, w.local_ids
+        grid = device.compute_with_storage_grid_size()
+        unit.grid = (grid.x, grid.y)
+        return lambda: unit.routed_unit(s.buffer, s.regions, s.counts)

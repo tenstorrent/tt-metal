@@ -133,7 +133,9 @@ def main() -> int:
     if "metric" in us:
         print(f"HY4_FAST metric us={us['metric']:.2f}")
         # the cold cells' own metric lines, for a spec whose regexes are theirs
-        name = {"ihc_site": "site", "ihc_site32": "site", "routed": "routed"}.get(reply.get("cell"))
+        name = {"ihc_site": "site", "ihc_site32": "site", "routed": "routed", "unit": "routed", "sliced": "sliced"}.get(
+            reply.get("cell")
+        )
         if name:
             for value in us.get("samples", []):
                 print(f"HY4_PF_CELL sample us={value:.2f}")

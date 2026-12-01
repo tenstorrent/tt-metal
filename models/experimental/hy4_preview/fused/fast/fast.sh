@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# fast.sh start | stop | status      the dispatcher of the Hy4 fast server (fastd.py), detached.
+# fast.sh start | stop | status | prune [--dry]      the dispatcher of the Hy4 fast server (fastd.py), detached.
 #   start   refuses when one already answers; survives the caller (setsid nohup), cwd /, a clean environment
 #   stop    ONE SIGTERM: the request in the worker is finished, the device closed, the Galaxy lock released;
 #           waits for fastd to go (no second signal, never a kill)
@@ -40,5 +40,7 @@ case "${1:-status}" in
         echo "fastd is gone" ;;
     status)
         HY4_MOCK=$mock /usr/bin/python3 "$here/client.py" --status ;;
-    *) echo "usage: fast.sh start|stop|status"; exit 2 ;;
+    prune)
+        shift; /usr/bin/python3 "$here/prune.py" "$@" ;;
+    *) echo "usage: fast.sh start|stop|status|prune [--dry]"; exit 2 ;;
 esac

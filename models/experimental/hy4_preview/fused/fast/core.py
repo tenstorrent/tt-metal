@@ -92,6 +92,11 @@ class Candidate:
 
                 shutil.rmtree(tmp, ignore_errors=True)
                 assert os.path.isdir(self.snap), self.snap
+        else:
+            try:
+                os.utime(self.snap)  # (its last use: prune.py's rule)
+            except OSError:
+                pass
 
     def path(self, rel: str) -> str:
         """A bundle file IN THE SNAPSHOT."""
@@ -108,7 +113,12 @@ class Candidate:
             name = f"hy4_fast_candidate_{Candidate._serial}"
             spec = importlib.util.spec_from_file_location(name, self.path(rel))
             mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
+            sys.modules[name] = mod  # (a @dataclass in it looks its module up there)
+            try:
+                spec.loader.exec_module(mod)
+            except BaseException:
+                sys.modules.pop(name, None)
+                raise
             Candidate._modules[key] = mod
         return mod
 

@@ -180,6 +180,7 @@ class Fastd:
         self.scan_at = 0.0
         self.empty_since = time.monotonic()
         self.last_window = {}
+        self.pruned = 0.0
 
     # ------------------------------------------------------------------------------------------- clients
     def reply(self, client: Client, obj: dict) -> None:
@@ -467,6 +468,7 @@ class Fastd:
             final=w.get("final"),
         )
         log(f"window {self.windows} ended: rc {rc}, {w['served']} requests, {age:.1f} s, why: {w['closing']}")
+        self.prune()
         if self.inflight is not None:
             req, self.inflight = self.inflight["req"], None
             if not req["gone"]:
@@ -495,6 +497,26 @@ class Fastd:
             self.flush(dict(status="error", error=dict(message=f"the window did not start (rc {rc}); log {w['log']}")))
         if w["closing"] and w["closing"].startswith("yield"):
             self.hold_until = time.monotonic() + HOLD
+
+    def prune(self) -> None:
+        """The clean-up rule of the snapshots and the JIT cache (prune.py), detached, at most every 6 hours."""
+        if time.monotonic() - self.pruned < 6 * 3600 and self.pruned:
+            return
+        self.pruned = time.monotonic()
+        env = {k: v for k, v in os.environ.items() if k in PASS_ENV or k.startswith("HY4_FAST_")}
+        try:
+            with open(os.path.join(LOGS, NAME + "_prune.log"), "ab") as out:
+                subprocess.Popen(
+                    ["nice", "-n", "19", sys.executable, os.path.join(HERE, "prune.py")],
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    cwd="/",
+                    env=env,
+                )
+        except OSError as e:
+            log(f"prune: {e}")
 
     # ------------------------------------------------------------------------------------------- the loop
     def tick(self) -> None:
@@ -603,6 +625,7 @@ class Fastd:
         os.chdir("/")
         log(f"fastd up: pid {os.getpid()}, socket {SOCK}, mock {MOCK}, idle {IDLE:.0f} s, cap {CAP:.0f} s, cpus {CPUS}")
         said = False
+        self.prune()
         while True:
             for key, _ in self.sel.select(timeout=0.2):
                 kind, client = key.data

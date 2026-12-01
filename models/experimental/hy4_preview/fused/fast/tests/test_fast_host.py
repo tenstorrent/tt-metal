@@ -56,6 +56,8 @@ class Daemon:
             HY4_FAST_CAP="2",
             HY4_FAST_HOLD="3",
             HY4_FAST_BUDGET="2",
+            HY4_FAST_SNAP=os.path.join(self.dir, "snap"),  # (prune.py's stores: none here)
+            HY4_FAST_JIT=os.path.join(self.dir, "jit"),
             HY4_FAST_CPUS=",".join(str(c) for c in sorted(os.sched_getaffinity(0))),
         )
         self.env.update(env)
