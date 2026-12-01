@@ -425,7 +425,6 @@ _BAD_INPUTS = [
     ("cluster_axis_2", {}, {"cluster_axis": 2}, ValueError, "cluster_axis"),
     ("cluster_axis_neg1", {}, {"cluster_axis": -1}, ValueError, "cluster_axis"),
     ("ring_axis_not_4", {}, {"cluster_axis": 1 - CLUSTER_AXIS}, ValueError, "(?i)4 chips|ring|axis"),
-    ("attn_in_l1", {"attn_kw": {"mem": ttnn.L1_MEMORY_CONFIG}}, {}, ValueError, "(?i)attn.*DRAM|DRAM"),
     ("w_in_l1", {"w_kw": {"mem": ttnn.L1_MEMORY_CONFIG}}, {}, ValueError, "(?i)DRAM"),
     ("num_links_1", {}, {"num_links": 1}, NotImplementedError, "num_links"),
     ("num_links_3", {}, {"num_links": 3}, NotImplementedError, "num_links"),
@@ -528,3 +527,23 @@ def test_converse_non_default_weight_tile_refused(mesh_device, device_params, ex
     )
     with expect_error(NotImplementedError, "weight \\(in_dim=2, out_dim=1\\) tile="):
         converse(case.attn_tt, w_small)
+
+
+@_blackhole
+@_mesh
+@pytest.mark.parametrize(
+    "attn_shape, w_shape",
+    [((1, 96, 160, 512), (1, 96, 512, 128)), ((1, 64, 160, 512), (1, 64, 512, 256))],
+    ids=["kimi_k31", "glm_53"],
+)
+def test_converse_attn_in_l1(mesh_device, device_params, attn_shape, w_shape):
+    """sparse_sdpa's output in interleaved L1 (as the model writes it when it fits): correct, and bit-identical to the
+    same call with the attn in DRAM."""
+    in_l1 = Case(mesh_device, 93, attn_shape=attn_shape, w_shape=w_shape, attn_kw={"mem": ttnn.L1_MEMORY_CONFIG})
+    assert in_l1.attn_tt.memory_config().buffer_type == ttnn.BufferType.L1
+    out_l1 = converse(in_l1.attn_tt, in_l1.w_tt)
+    got_l1 = check_output(out_l1, in_l1, tag="attn in L1")
+    in_dram = attn_to_mesh(in_l1.chips, mesh_device)
+    out_dram = converse(in_dram, in_l1.w_tt)
+    for chip, (a, b) in enumerate(zip(read_back(out_dram), got_l1)):
+        assert torch.equal(a, b), f"chip {chip}: attn in L1 differs from attn in DRAM"

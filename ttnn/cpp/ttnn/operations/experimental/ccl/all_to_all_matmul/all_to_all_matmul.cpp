@@ -390,23 +390,28 @@ ttnn::experimental::AllToAllMatmulResources make_forward_resources(
 
 // The converse direction's L1 per program core: its circular buffers and its share of the L1-interleaved output must
 // fit beside each other (they otherwise clash at program creation).
-void check_converse_l1(const a2a::ConverseMeshPlan& plan, MeshDevice* mesh) {
+void check_converse_l1(const a2a::ConverseMeshPlan& plan, MeshDevice* mesh, const Tensor& input) {
     const a2a::converse::Geometry& g = plan.geom;
     const uint64_t cb_bytes = a2a::converse_cb_bytes_per_core(plan);
     const uint64_t out_tiles = static_cast<uint64_t>(g.hpc) * g.Mt * g.n * g.Nt;  // (1, H/G, T*G, V) per device
     const uint64_t banks = mesh->allocator()->get_num_banks(BufferType::L1);
     const uint64_t out_bytes = tt::div_up(out_tiles, banks) * g.out_tile_bytes;
+    // An input in L1 is live during the call too: its share of each L1 bank.
+    const uint64_t in_bytes = input.memory_config().buffer_type() == BufferType::L1
+                                  ? static_cast<uint64_t>(input.buffer()->aligned_size_per_bank())
+                                  : 0;
     const uint64_t available =
         mesh->l1_size_per_core() - mesh->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
-    if (cb_bytes + out_bytes > available) {
+    if (cb_bytes + out_bytes + in_bytes > available) {
         throw a2a::UnsupportedConfiguration(fmt::format(
             "all_to_all_matmul (in_dim=2, out_dim=1): T={} needs {} B of L1 per core ({} B of circular buffers, {} B "
             "of "
-            "the output per L1 bank), {} B available; use fewer tokens per device",
+            "the output and {} B of the input per L1 bank), {} B available; use fewer tokens per device",
             g.T,
-            cb_bytes + out_bytes,
+            cb_bytes + out_bytes + in_bytes,
             cb_bytes,
             out_bytes,
+            in_bytes,
             available));
     }
 }
@@ -454,7 +459,7 @@ std::pair<AllToAllMatmulParams, a2a::ConverseMeshPlan> resolve_converse(
     params.num_links = static_cast<uint32_t>(num_links);
     MeshDevice* mesh = input_tensor.device();
     a2a::ConverseMeshPlan plan = a2a::plan_converse(*mesh, params.cluster_axis, params.num_links, input_tensor, weight);
-    check_converse_l1(plan, mesh);
+    check_converse_l1(plan, mesh, input_tensor);
     return {params, std::move(plan)};
 }
 

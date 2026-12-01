@@ -139,7 +139,7 @@ void bind_all_to_all_matmul(nb::module_& mod) {
             in_dim (int): 1 (default) or 2. With ``out_dim``: (1, 2) is the op above; (2, 1) the converse, for the
                 chip at ring position r with attn_j the input of ring chip j:
                 ``out_r[0, h, T*j + t, :] = attn_j[0, H/G*r + h, t, :] @ weight[0, H/G*r + h, :, :]``.
-                Input (1, H, T, L) per device (all heads, its own tokens), bfloat16 ROW_MAJOR DRAM interleaved;
+                Input (1, H, T, L) per device (all heads, its own tokens), bfloat16 ROW_MAJOR, DRAM or L1 interleaved;
                 weight (1, H, L, V) with ALL heads, replicated, bfloat8_b TILE DRAM interleaved. Ring topology,
                 num_links 2, output L1 interleaved, compute_kernel_config defaults to HiFi2 without fp32 DEST
                 accumulation (fp32_dest_acc_en=True is refused), no q-stem. Returns

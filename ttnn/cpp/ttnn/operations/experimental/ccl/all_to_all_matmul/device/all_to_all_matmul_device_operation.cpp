@@ -86,6 +86,13 @@ void validate_scratch_placement(const AllToAllMatmulInputs& t) {
         "all_to_all_matmul: the resources' scratch shares memory with an input");
 }
 
+// Interleaved in DRAM or L1: the reader fetches the attn rows through a TensorAccessor, which addresses either.
+bool is_interleaved_dram_or_l1(const Tensor& t) {
+    const MemoryConfig& mc = t.memory_config();
+    return (mc.buffer_type() == BufferType::DRAM || mc.buffer_type() == BufferType::L1) &&
+           mc.memory_layout() == TensorMemoryLayout::INTERLEAVED;
+}
+
 bool is_dram_interleaved(const Tensor& t) {
     const auto& mc = t.memory_config();
     return mc.buffer_type() == BufferType::DRAM && mc.memory_layout() == TensorMemoryLayout::INTERLEAVED;
@@ -153,8 +160,9 @@ void check_converse_shape_contract(const Tensor& input, const Tensor& weight, in
         throw std::invalid_argument(
             fmt::format("all_to_all_matmul (in_dim=2, out_dim=1): heads ({}) must divide by the ring size ({})", H, n));
     }
-    if (!is_dram_interleaved(input)) {
-        throw std::invalid_argument("all_to_all_matmul (in_dim=2, out_dim=1): input (attn) must be DRAM interleaved");
+    if (!is_interleaved_dram_or_l1(input)) {
+        throw std::invalid_argument(
+            "all_to_all_matmul (in_dim=2, out_dim=1): input (attn) must be DRAM or L1 interleaved");
     }
     if (!is_dram_interleaved(weight)) {
         throw std::invalid_argument("all_to_all_matmul (in_dim=2, out_dim=1): weight (W) must be DRAM interleaved");

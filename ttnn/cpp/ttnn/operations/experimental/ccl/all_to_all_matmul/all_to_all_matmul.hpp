@@ -50,7 +50,8 @@ struct AllToAllMatmulResources {
 // first and then sequence -> heads (MLA's sparse_sdpa output through wkv_b2), for the chip at ring position r with
 // attn_j the input of ring chip j:
 //     out_r[0, h, T*j + t, :] = attn_j[0, H/G*r + h, t, :] @ W[0, H/G*r + h, :, :]
-//   input_tensor           (1, H, T, L) per device: all heads, this chip's tokens; bfloat16 ROW_MAJOR DRAM interleaved
+//   input_tensor           (1, H, T, L) per device: all heads, this chip's tokens; bfloat16 ROW_MAJOR, DRAM or L1
+//                          interleaved
 //   weight                 (1, H, L, V) replicated: ALL heads; bfloat8_b TILE DRAM interleaved
 //   topology               Ring; num_links: 2 (the streams per direction of a 4-chip ring)
 //   memory_config          L1 interleaved (the default for this direction; nothing else)
