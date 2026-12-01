@@ -21,14 +21,14 @@ Readings so far (hedgehog seed 42, full frame, existing files):
 - Export alone, the same ddds frames of task 1066: lossless 0.093, ultrafast crf 20 0.066, veryfast crf 17 0.042.
 - Anchor (8 forwards all dense, veryfast crf 17): 0.023 full, 0.023 window; seed 43 0.023 / 0.027; alley 0.153 / 0.175.
 
-State at 03:58 PST 2026-12-01 (run 3951): everything but VBench is finished.
+State at 03:55 PST 2026-12-01 (run 3951): everything but VBench is finished.
 - One device job only: blx04 job 866 (308.9 s on the box), all 15 clips. No device job runs or is queued.
 - `post1086.measured` = 0 (03:42 PST): share, sound, background, pairs, stills. 24 pairs + picks.json in
   /home/smarton/fasth3/private/streaming/shimmer-dense/pairs/, 15 clips + 3 anchor8-dense clips in clips/.
 - First pass (`firstpass1086.py`, data/t1086/meas/firstpass.json), the AI look, the split, the proposal, the gap line
   and the reconcile with task 1087's export figures are in `table-notes.txt` (sections 8-14 of TABLE.txt).
   TABLE.txt was last written 03:48 PST with the "In short" block at the top; section 7 (VBench) is partial.
-- Result notes sent: one a cell (5), the interim note 03:27 PST, the note of what is new 03:52 PST. The interim rows
+- Result notes sent: one a cell (5), the interim note 03:27 PST, the note of what is new 03:52 PST (its text says 03:57 PST and 7 of 15 clips: it was 03:52 PST and 6 scored, the 7th running). The interim rows
   went to chat c3897f6 at about 03:40 PST (coordinator update 03:42 PST): the final message gives only what is new.
 - The job `post1086` (detached from run 3937) still runs VBench, one clip after another (253-323 s a clip; 6 of 15
   at 03:54 PST, the last at about 04:35 PST). At its end it rewrites the table and writes `post1086.done`.
