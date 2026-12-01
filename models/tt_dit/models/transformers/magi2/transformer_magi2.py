@@ -43,6 +43,7 @@ from .layers_magi2 import (
     select_rows,
     split_heads,
     swiglu7,
+    swiglu7_scaled,
     to_bf16,
     to_f32,
 )
@@ -56,17 +57,20 @@ _TOPK_TOO_LARGE: set[tuple[int, int]] = set()  # (k, width) pairs ttnn.topk reje
 
 
 class Sections:
-    """Opt-in device time per named section of a forward (synchronizes the mesh at each mark: profiling only)."""
+    """Opt-in time per named section of a forward: with `sync` the mesh is synchronized at each mark (device time plus
+    dispatch; profiling only), without it the host's time to issue the section's ops."""
 
-    def __init__(self, mesh_device: ttnn.MeshDevice):
-        self.mesh_device, self.ms, self.t = mesh_device, {}, 0.0
+    def __init__(self, mesh_device: ttnn.MeshDevice, sync: bool = True):
+        self.mesh_device, self.sync, self.ms, self.t = mesh_device, sync, {}, 0.0
 
     def start(self) -> None:
-        ttnn.synchronize_device(self.mesh_device)
+        if self.sync:
+            ttnn.synchronize_device(self.mesh_device)
         self.t = time.perf_counter()
 
     def mark(self, name: str) -> None:
-        ttnn.synchronize_device(self.mesh_device)
+        if self.sync:
+            ttnn.synchronize_device(self.mesh_device)
         now = time.perf_counter()
         self.ms[name] = self.ms.get(name, 0.0) + 1000 * (now - self.t)
         self.t = now
@@ -153,8 +157,8 @@ class PreviewMLP(Module):
 class CoreMultiHeadMoE(Module):
     """`CoreMultiHeadMoE`: 12 heads x 256 experts (256 -> 1280 -> 256), sigmoid router with expert bias, top-6,
     L1-normalised, x4.9. Heads over the TP axis, each head's experts over the SP axis (see the module docstring).
-    Router logits as an exact fp32 multiply-accumulate (stage 1b: ttnn.matmul's ~2^-12 rounding flips top-6 choices),
-    `ROUTER_BLOCK` inputs at a time.
+    Router logits as an fp32 elementwise multiply-accumulate (stage 1b: ttnn.matmul's ~2^-12 rounding flips top-6
+    choices) in `ROUTER_LANES` accumulator lanes.
 
     Experts are routed: each local expert runs only on its own tokens. Real routing is very uneven (a few experts take
     most rows of a noisy latent), and every device runs the same shapes, so per head the host reads every device's
@@ -165,7 +169,7 @@ class CoreMultiHeadMoE(Module):
     batched matmul per projection runs the tier (HiFi4, fp32 accumulate), and `post_combine_reduce` sums each token's
     expert rows (row = its expert's region offset + the token's rank in that expert)."""
 
-    ROUTER_BLOCK = 32  # router inputs multiplied per op before the fp32 sums
+    ROUTER_LANES = 16  # router fp32 accumulator lanes (inputs per multiply-add op)
     CAPACITY_STEP = 128  # capacity rounding: bounds the number of distinct program shapes
     TIER_STARTS = (1, 2, 4, 8, 16)  # ranks where a tier may start (bounds the number of shapes)
     TIER_COST_ROWS = 1024  # a tier's fixed cost (op launches) in expert rows, for _plan
@@ -206,6 +210,8 @@ class CoreMultiHeadMoE(Module):
         self._consts: dict = {}
         self.stats: list[tuple[int, int, int, int]] = []  # (rows, max expert load, capacity, most pairs) per call
         self.sections: Sections | None = None  # set by profiling tests
+        self.fused_swiglu = True  # swiglu7_scaled (fused input activations); False: the unfused chain
+        self.fused_fma = True  # router multiply-adds as addcmul; False: multiply + add
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         h, e, d, i = self.num_heads, self.num_experts, self.d, self.inter
@@ -224,6 +230,26 @@ class CoreMultiHeadMoE(Module):
         if key not in self._consts:
             self._consts[key] = make()
         return self._consts[key]
+
+    def _fma(self, acc: ttnn.Tensor, a: ttnn.Tensor, b: ttnn.Tensor) -> ttnn.Tensor:
+        """acc + a * b (fp32, a broadcast over the last dim, b over rows): addcmul, else multiply and add."""
+        if self.fused_fma:
+            try:
+                return ttnn.addcmul(acc, a, b)
+            except Exception as e:  # noqa: BLE001 - any rejection falls back to the unfused ops
+                self.fused_fma = False
+                logger.warning(f"addcmul not supported here, using multiply + add: {e}")
+        return ttnn.add(acc, ttnn.multiply(a, b))
+
+    def _swiglu_scaled(self, g: ttnn.Tensor, u: ttnn.Tensor, ws: ttnn.Tensor) -> ttnn.Tensor:
+        """swiglu7(g, u) * ws -> bf16: fused input activations (3 ops), else the unfused chain if ttnn rejects them."""
+        if self.fused_swiglu:
+            try:
+                return swiglu7_scaled(g, u, ws)
+            except Exception as e:  # noqa: BLE001 - any rejection falls back to the unfused ops
+                self.fused_swiglu = False
+                logger.warning(f"fused swiglu7 not supported, using the unfused chain: {e}")
+        return to_bf16(ttnn.multiply(swiglu7(g, u), ws))
 
     def _slots(self, key_t: ttnn.Tensor, capacity: int) -> ttnn.Tensor:
         """Row indices of the `capacity` largest keys per expert row of key_t [1, h, ec, n] -> uint32 [1, h, ec, cap]."""
@@ -296,21 +322,24 @@ class CoreMultiHeadMoE(Module):
 
     def route(self, x_heads: ttnn.Tensor) -> ttnn.Tensor:
         """x_heads [1, h, S, d] bf16 -> dense routing weights [1, h, S, E] fp32 (zero off the top-k)."""
-        h, s, d, e, b = x_heads.shape[1], x_heads.shape[2], self.d, self.num_experts, self.ROUTER_BLOCK
-        # Inputs on dim 0: x_t [d, h, S, 1], gate_t [d, h, 1, E]; each block's products [b, h, S, E] are summed
-        # pairwise over dim 0 (fp32 elementwise adds, exact products: x is bf16).
+        h, s, d, e, b = x_heads.shape[1], x_heads.shape[2], self.d, self.num_experts, self.ROUTER_LANES
+        # Inputs on dim 0: x_t [d, h, S, 1], gate_t [d, h, 1, E]. b fp32 accumulator lanes [b, h, S, E]: lane i sums
+        # x_j * g_j over j = i (mod b) with fp32 multiply-adds (addcmul), then the lanes are summed pairwise.
         x_t = ttnn.permute(to_f32(x_heads), (3, 1, 2, 0))
-        g_t = self._const("gate_t", lambda: ttnn.permute(ttnn.reshape(self.gate.data, [h, d, 1, e]), (1, 0, 2, 3)))
-        logits = None
-        for j in range(0, d, b):
-            prod = ttnn.multiply(ttnn.slice(x_t, [j, 0, 0, 0], [j + b, h, s, 1]),
-                                 ttnn.slice(g_t, [j, 0, 0, 0], [j + b, h, 1, e]))  # fmt: skip
-            k = b
-            while k > 1:
-                k //= 2
-                prod = ttnn.add(ttnn.slice(prod, [0, 0, 0, 0], [k, h, s, e]), ttnn.slice(prod, [k, 0, 0, 0], [2 * k, h, s, e]))
-            logits = prod if logits is None else ttnn.add(logits, prod)
-        logits = ttnn.reshape(logits, [1, h, s, e])
+        g_chunks = self._const("gate_chunks", lambda: [
+            ttnn.slice(ttnn.permute(ttnn.reshape(self.gate.data, [h, d, 1, e]), (1, 0, 2, 3)), [j, 0, 0, 0],
+                       [j + b, h, 1, e]) for j in range(0, d, b)])  # fmt: skip
+        acc = None
+        for i, j in enumerate(range(0, d, b)):
+            xs = ttnn.slice(x_t, [j, 0, 0, 0], [j + b, h, s, 1])
+            acc = ttnn.multiply(xs, g_chunks[i]) if acc is None else self._fma(acc, xs, g_chunks[i])
+        k = b
+        while k > 1:
+            k //= 2
+            acc = ttnn.add(ttnn.slice(acc, [0, 0, 0, 0], [k, h, s, e]), ttnn.slice(acc, [k, 0, 0, 0], [2 * k, h, s, e]))
+        logits = ttnn.reshape(acc, [1, h, s, e])
+        if self.sections:
+            self.sections.mark("route_logits")
         scores = ttnn.sigmoid(logits)
         bias = ttnn.reshape(self.expert_bias.data, [1, h, 1, self.num_experts])
         _, indices = ttnn.topk(ttnn.add(scores, bias), k=self.top_k, dim=-1, sorted=True)
@@ -334,7 +363,7 @@ class CoreMultiHeadMoE(Module):
         x_heads = split_heads(x, hl, d)  # [1, hl, R, d]
         weights = self.route(x_heads)  # [1, hl, R, E] fp32
         if sec:
-            sec.mark("route")
+            sec.mark("route_topk_weights")
         # Every row of the ring for this head group; then this device's experts on all of them.
         x_all = lay.ccl_manager.all_gather(x_heads, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=False)
         w_all = lay.ccl_manager.all_gather(to_bf16(weights), dim=2, mesh_axis=lay.sp_axis, use_hyperparams=False)
@@ -372,6 +401,8 @@ class CoreMultiHeadMoE(Module):
             # Each ranked expert's tokens in row order: top-cap of (n - row) over its routed rows.
             slots = self._slots(ttnn.transpose(ttnn.multiply(mask_r, row_key), -2, -1), tiers[0][2])  # [1, 1, ec, cap]
             slots = ttnn.to_layout(slots, ttnn.ROW_MAJOR_LAYOUT)
+            if sec:
+                sec.mark("slots")
             idx = [ttnn.reshape(ttnn.slice(slots, [0, 0, a, 0], [1, 1, b, c]), [1, (b - a) * c]) for a, b, c in tiers]
             idx = ttnn.concat(idx, dim=-1) if len(idx) > 1 else idx[0]
             # Gather table: this head's rows [n, d | ec ranked routing weights], bf16 row-major.
@@ -379,7 +410,7 @@ class CoreMultiHeadMoE(Module):
                                    ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
             g_rows = ttnn.embedding(idx, table, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)  # [1, rows, d + ec]
             if sec:
-                sec.mark("gather")
+                sec.mark("row_gather")
             ys, start = [], 0
             for a, b, c in tiers:
                 g = ttnn.reshape(ttnn.slice(g_rows, [0, start, 0], [1, start + (b - a) * c, d + ec]), [1, b - a, c, d + ec])
@@ -391,12 +422,18 @@ class CoreMultiHeadMoE(Module):
                 wr = ttnn.reshape(ttnn.slice(weight_rows, [0, hh, 0, a * d], [1, hh + 1, 1, b * d]), [1, (b - a) * d])
                 w_g, w_u, w_dt = [ttnn.reshape(ttnn.embedding(wr, t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16),
                                                [1, b - a, d, inter]) for t in tables]  # fmt: skip
-                hidden = to_bf16(ttnn.multiply(swiglu7(mm(xs, w_g), mm(xs, w_u)), to_f32(ws)))
+                if sec:
+                    sec.mark("experts_weight_gather")
+                hidden = self._swiglu_scaled(mm(xs, w_g), mm(xs, w_u), to_f32(ws))
+                if sec:
+                    sec.mark("experts_gate_up")
                 y = ttnn.matmul(hidden, w_dt, transpose_b=True, dtype=ttnn.bfloat16, compute_kernel_config=self.compute)
                 ys.append(ttnn.reshape(y, [(b - a) * c, d]))
+                if sec:
+                    sec.mark("experts_down")
             y = ttnn.to_layout(ttnn.concat(ys, dim=0) if len(ys) > 1 else ys[0], ttnn.ROW_MAJOR_LAYOUT)
             if sec:
-                sec.mark("experts")
+                sec.mark("experts_concat")
             ri = ttnn.to_layout(ttnn.slice(row_index, [0, hh, 0, 0], [1, hh + 1, n, ec]), ttnn.ROW_MAJOR_LAYOUT)
             wt = ttnn.to_layout(to_bf16(ttnn.slice(mask, [0, hh, 0, 0], [1, hh + 1, n, ec])), ttnn.ROW_MAJOR_LAYOUT)
             combined = ttnn.experimental.deepseek_prefill.post_combine_reduce(

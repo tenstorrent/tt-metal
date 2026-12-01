@@ -155,15 +155,19 @@ def test_preview_pass_time(mesh_device):
     for layer, fwd in originals:
         layer.forward = fwd
 
-    # Per section of the MoE layers (synchronized at each section), mean ms per MoE layer.
-    sections = Sections(mesh_device)
-    for m in _moes(model):
-        m.sections = sections
-    model(seqs[0], rows[0], tv, ta, 500.0)
-    for m in _moes(model):
-        m.sections = None
+    # Per section of the MoE layers, mean ms per MoE layer: synchronized at each section (device + dispatch), and
+    # unsynchronized (the host's time to issue the ops; the host read of the expert loads still waits for the device).
     n_moe = len(_moes(model))
-    moe_section_ms = {k: round(v / n_moe, 1) for k, v in sections.ms.items()}
+    moe_section_ms = {}
+    for key, sync in (("synchronized", True), ("host_issue", False)):
+        sections = Sections(mesh_device, sync=sync)
+        for m in _moes(model):
+            m.sections = sections
+        model(seqs[0], rows[0], tv, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+        for m in _moes(model):
+            m.sections = None
+        moe_section_ms[key] = {k: round(v / n_moe, 1) for k, v in sections.ms.items()}
 
     summary = {
         "seconds": seconds, "latent_thw": [t_len, h, w], "tokens": [s.n for s in seqs],
@@ -171,7 +175,8 @@ def test_preview_pass_time(mesh_device):
         "layer_ms": {k: [round(1000 * min(v), 1), round(1000 * sum(v) / len(v), 1), len(v)] for k, v in times.items()},
         "moe_rows_maxload_rowsrun_pairs": stats,
         "moe_tiers": [m.last_plans for m in _moes(model)],
-        "moe_section_ms": moe_section_ms,
+        "moe_section_ms": moe_section_ms, "fused_swiglu": _moes(model)[0].fused_swiglu,
+        "fused_fma": _moes(model)[0].fused_fma,
         "expert_rows_per_device": [_expert_rows(m.last_loads, m.local_heads) for m in _moes(model)],
         "estimate_100_steps_s": 100 * min(passes),
     }  # fmt: skip

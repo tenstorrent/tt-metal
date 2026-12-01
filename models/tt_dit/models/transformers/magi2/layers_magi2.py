@@ -223,6 +223,19 @@ def swiglu7(gate: ttnn.Tensor, up: ttnn.Tensor, alpha: float = 1.702, limit: flo
     return ttnn.multiply(ttnn.multiply(g, ttnn.sigmoid(ttnn.multiply(g, alpha))), ttnn.add(u, 1.0))
 
 
+def swiglu7_scaled(gate: ttnn.Tensor, up: ttnn.Tensor, scale: ttnn.Tensor, alpha: float = 1.702,
+                   limit: float = 7.0) -> ttnn.Tensor:  # fmt: skip
+    """swiglu7(gate, up) * scale -> bf16, the clamps, sigmoid and +1 fused into three fp32 multiplies as input
+    activations (gate / up fp32, scale fp32 broadcast over the last dim)."""
+    op, act = ttnn.UnaryOpType, ttnn.UnaryWithParam
+    g_max = act(op.MINIMUM, limit)
+    swish = ttnn.multiply(gate, gate, input_tensor_a_activations=[g_max],
+                          input_tensor_b_activations=[g_max, act(op.MUL_UNARY_SFPU, alpha), act(op.SIGMOID)])  # fmt: skip
+    swish = ttnn.multiply(swish, scale)
+    return ttnn.multiply(swish, up, dtype=ttnn.bfloat16, input_tensor_b_activations=[
+        act(op.MAXIMUM, -limit), act(op.MINIMUM, limit), act(op.ADD_UNARY_SFPU, 1.0)])  # fmt: skip
+
+
 def deinterleave_perm(n: int) -> torch.Tensor:
     """Out-feature order that turns MAGI's interleaved [g0, l0, g1, l1, ...] into [g0, g1, ... | l0, l1, ...]."""
     return torch.cat([torch.arange(0, n, 2), torch.arange(1, n, 2)])
