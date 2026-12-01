@@ -136,6 +136,9 @@ class Unit:
         0  # done group of a unit that writes the output buffer: it counts in word 1 + done of the hub's go tensor
     )
     fidelity: str = None  # a key of FIDELITY for this unit, whatever the program's setting says
+    # where a FIN_STAT unit's statistic tile goes, in row tiles from the program's statistic buffer (0: the buffer
+    # itself, the one unit of a group that has one; a group with several such units gives each its own place)
+    stat_tile: int = 0
 
     @property
     def k_tiles(self):
@@ -233,6 +236,7 @@ class ProjProgram:
         weights=None,
         rows=L.ROWS,
         act_unicast=False,
+        go=None,
     ):
         """For a caller that puts the units into a program of its own (fused/layer_attn); every default is the
         stand-alone program as it was:
@@ -341,8 +345,10 @@ class ProjProgram:
             self.x = self.out = self.stat = self.meta = self.status = None
             self.hub_addr = dict(hub_buffers)
         # the go word: 16 words per core of the rectangle at one L1 address, zero; the hub increments word 0 everywhere
+        # (go: the go tensor of another group of the caller, over a rectangle that holds this one: two groups of which
+        # a chip runs one then share their go words, and the second one adds no L1 tensor)
         n_cores = (x1 - x0 + 1) * (y1 - y0 + 1)
-        self.go = ttnn.from_torch(
+        self.go = go if go is not None else ttnn.from_torch(
             torch.zeros(n_cores, 16, dtype=torch.int32),
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
@@ -503,7 +509,7 @@ class ProjProgram:
                     u.wait[0],
                     u.wait[1],
                     u.ctr,
-                    stat_addr,
+                    stat_addr + u.stat_tile * self.row_tile,
                     go_addr,
                     1 + u.done,
                     len(consumers),
@@ -681,6 +687,68 @@ def pre_out_tiles(w):
     return PRE_IDX + (IDX_TILES if "idx_q" in w else 0)
 
 
+def pre_gate_units(w, gate_ct=2, gate_done=0):
+    """The pre group's gate units alone (pre_units' own, at their output tiles): the group of a chip whose share of
+    Xa's payload another chip computes (pre_row_units)."""
+    return [u for u in pre_units(w, gate_ct, gate_done) if u.name.startswith("gate")]
+
+
+def pre_row_units(shares, own, slot_tiles, first_tile, gate_ct=2, gate_done=0):
+    """The pre group of a chip that computes Xa's payload for several chips. ``shares``: layout.chip_weights of the
+    chips it stands for, in slot order; ``own``: its own share (its gate units, as on every chip). The units of slot
+    k are pre_units' units of that chip: the same kinds on the same weights (a unit never sees which chip it runs
+    on); only their places differ. A slot is ``slot_tiles`` row tiles of the output buffer from tile ``first_tile``
+    + k * slot_tiles, in the order of Xa's staging: q_a 2 | pool 1 | - 1 | the statistic tile (FP32: 2 row tiles of
+    bytes) | on full layers the index query 4. The index units of slot k use the activation tiles 4 k .. 4 k + 3
+    and counter k. The gate tiles are where pre_units puts them."""
+    units = []
+    at = lambda k: first_tile + k * slot_tiles
+    for k, w in enumerate(shares):
+        units.append(
+            Unit(f"q_a.{k}", w["q_a"], 2, fin=L.FIN_STAT, rnd=RND_7, out_tile=at(k), stat_tile=k * slot_tiles)
+        )
+    for k, w in enumerate(shares):
+        if "pool" in w:
+            units.append(Unit(f"pool.{k}", w["pool"], 1, fin=L.FIN_SCALE, out_tile=at(k) + 2))
+    if "idx_q" in own:
+        assert slot_tiles >= 6 + IDX_TILES and len(shares) <= 16, (slot_tiles, len(shares))
+        sign, magnitude = L.hadamard_sign()
+        first, second = [], []
+        for k, w in enumerate(shares):
+            assert w["idx_q"].shape[0] == L.HIDDEN, "the pre group takes the fused index-query weight"
+            rope, rest = w["idx_q"][:, : L.ROPE], w["idx_q"][:, L.ROPE :]
+            first += [
+                Unit(
+                    f"idx.rope.{k}",
+                    rope,
+                    2,
+                    fin=L.FIN_SCALE_ROPE,
+                    rnd=RND_7,
+                    dst_act=True,
+                    out_tile=IDX_TILES * k,
+                    aux=PRE_HIDDEN_TILES,
+                    ctr=k,
+                ),
+                Unit(f"idx.pass.{k}", rest, 2, fin=L.FIN_SCALE, rnd=RND_7, dst_act=True, out_tile=IDX_TILES * k + 2, ctr=k),
+            ]
+            second.append(
+                Unit(
+                    f"idx.hadamard.{k}",
+                    sign,
+                    IDX_TILES,
+                    fin=L.FIN_CONST,
+                    src_act=True,
+                    in_first=IDX_TILES * k,
+                    out_tile=at(k) + 6,
+                    wait=(k, 2),
+                    param=f32_bits(magnitude),
+                    left7=True,
+                )
+            )
+        units += first + second
+    return units + pre_gate_units(own, gate_ct, gate_done)
+
+
 Q_A_TILES = L.Q_LORA // L.TILE  # 64
 QUERY_X_TILES = Q_A_TILES + 2  # q_a | cos | sin
 NOPE_TILES, ROPE_TILES, ABS_TILES = L.NOPE // L.TILE, L.ROPE // L.TILE, L.KV_LORA // L.TILE  # 6, 2, 16
@@ -801,6 +869,12 @@ def pre_program(device, w, gate_ct=2, gate_done=0, **kw):
     stay on the chip for the post group."""
     act_tiles = IDX_TILES if "idx_q" in w else 0
     return ProjProgram(device, pre_units(w, gate_ct, gate_done), PRE_X_TILES, pre_out_tiles(w), act_tiles, **kw)
+
+
+def pre_gate_program(device, w, gate_ct=2, gate_done=0, **kw):
+    """The pre group of a chip that keeps its gate units only (pre_gate_units): pre_program's buffers, the gate
+    tiles where the post group reads them."""
+    return ProjProgram(device, pre_gate_units(w, gate_ct, gate_done), PRE_X_TILES, PRE_IDX, 0, **kw)
 
 
 def combine(programs):

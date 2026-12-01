@@ -157,6 +157,17 @@ XA1_IDX_TILE = 6  # where the index-query tiles sit in Xa's staging then (XA_IDX
 assert A_Q_LANES + (CHIPS // 4) * 4096 <= A_XA1_SLOTS and A_XA1_SLOTS + CHIPS * XA1_FULL <= A_XA1_CNT
 assert A_XA1_CNT + CHIPS * 64 <= ARENA_BYTES
 ST_XA1 = 0xE2 << 24  # the fan-out's status code (attn_xa_fan.cpp)
+# Xa's payload computed on the root's mesh row (AttnLayer(qa_row=True) / HY4_P1_QA_ROW=1; with xa1): the chip of the
+# root's row in mesh column c runs the pre units of the 8 chips of that column (q_a and its statistic tile, the pool
+# tile, on full layers the index-query units) beside its own gate units, in a pre rectangle grown over cores that
+# idle in P1 (the sparse attention's, the scan's, the post group's and the MoE's are other programs' cores), and
+# hands ONE op of 8 slots in Xa's slot layout; the other 28 chips keep their gate units and hand nothing.
+# The hub's 8 slots, as its units write them: a range of the pre hub core's arena copy behind its arm cell (scratch
+# in P1 as everywhere: P2 keeps only its final partial at the arena's head on this core). The sender's staging of
+# the op: behind X3's staging (P2's staging slots and the MLP half's stage-2 landing are other programs' scratch).
+PRE_ROW_RECT_SHARED, PRE_ROW_RECT_FULL = ((0, 0), (4, 4)), ((0, 0), (4, 9))
+A_PRE_ROW = 115_712
+A_XA_ROW = 126_976
 # x forwarded to the pre units while X1 lands (AttnLayer(xstream=True) / HY4_P1_XSTREAM=1; attn_pre_hub.cpp
 # HY4A_X_STREAM): a 128-byte cell of the pre hub core behind its status words: word 0 the arm word, word 1 the ranges
 # the last launch forwarded before the count, words 2..31 the words of x the sentinels of the next launch replaced
@@ -579,6 +590,7 @@ class LayerSet:
     # (key_wb, key_rank: a full layer's key LayerNorm tensor and its rank among the key store's layer slots)
     FIELDS = (
         "pre",
+        "pre_row",
         "query",
         "post",
         "sink",
@@ -992,6 +1004,11 @@ class AttnLayer:
         if fidelity != "custom_mm":
             self.proj_kw["fidelity"] = fidelity
         self.pre = self.query = self.post = None
+        # (HY4_P1_QA_ROW=1, off by default: PRE_ROW_RECT_SHARED above. So far the cores, the buffers, the streams
+        # and the op: the pre hub's hand-over of 8 slots and the fan-out over 4 sources are not built, so the form
+        # is the mock's only)
+        self.qa_row = os.environ.get("HY4_P1_QA_ROW") == "1"
+        self.pre_row = None
         self.sm = self.kv = self.sel = self.q = self.out = None
         self.keep_out = False
         # the sink peer, [max / sum tile | O = 0], per merge core (not with sink_args)
@@ -1082,6 +1099,11 @@ class AttnLayer:
         if xa1 is None:
             xa1 = _os.environ.get("HY4_P1_XA1") == "1"
         self.xa1 = bool(xa1) and self.lane_fold
+        if self.qa_row:
+            assert is_mock(), "HY4_P1_QA_ROW=1: the layout only so far (the mock); the hand-over is not built"
+            assert self.xa1 and self.rows == L.ROWS and self.topo.whole_mesh, (self.xa1, self.rows, len(self.topo.chips))
+            assert A_PRE_ROW >= A_PRE_XARM + 128 and (A_PRE_ROW - A_PRE_OUT) % ROW_TILE == 0
+            assert A_XA_ROW >= A_X3 + QUERY_OUT and A_XA_ROW + self.topo.mesh_shape[0] * XA1_FULL <= A_COL + 2 * GROUP_BYTES
         # xstream (8 rows on an 8-row layout, the broadcast as one op; HY4_P1_XSTREAM=1 where the argument is not
         # given): the pre hub forwards x to its units packet by packet WHILE X1 lands instead of multicasting the
         # 98 KB after the last packet (2.4 us on every chip, on P1's critical path). A packet's range is known to
@@ -1217,6 +1239,62 @@ class AttnLayer:
         prog.offsets = dict(offsets)
         return prog
 
+    def row_slots(self, coord):
+        """HY4_P1_QA_ROW: the chips whose share of Xa's payload the chip at ``coord`` (of the root's mesh row)
+        computes, in slot order: the chips of its mesh column, by mesh row."""
+        return [self.topo.chip((r, coord[1])) for r in self.topo.rows]
+
+    def _pre_row(self, lw):
+        """The pre group of the chips of the root's mesh row (HY4_P1_QA_ROW=1; PRE_ROW_RECT_SHARED above): for the
+        whole mesh as every group (one descriptor), its stream a mesh tensor that holds the 8 chips' unit streams
+        on the 4 chips of that row and zeros on the others (a mesh tensor has one shape)."""
+        lay, topo = self.lay, self.topo
+        rect = PRE_ROW_RECT_FULL if lw.full else PRE_ROW_RECT_SHARED
+        slot_tiles = (XA1_FULL if lw.full else XA1_SHARED) // ROW_TILE
+        first_tile = (A_PRE_ROW - lay.pre_out) // ROW_TILE
+        units_of = lambda coord: P.pre_row_units(
+            [self.chip_share(lw, chip) for chip in self.row_slots(coord)],
+            self.chip_share(lw, topo.chip(coord)),
+            slot_tiles,
+            first_tile,
+            gate_done=1,
+        )
+        streams = {c: P.unit_stream(units_of(c), self.fmt) for c in topo.chips if c[0] == topo.root[0]}
+        zero = None
+        shards = []
+        for c in topo.chips:
+            if c in streams:
+                shards.append(P.host_shard(streams[c], self.fmt))
+            else:
+                zero = P.host_shard(torch.zeros_like(streams[topo.root]), self.fmt) if zero is None else zero
+                shards.append(zero)
+        units = units_of(topo.root)
+        (x0, y0), (x1, y1) = rect
+        cores = [c for c in rect_cores(rect) if c != tuple(PRE_HUB)]
+        assert len(units) <= len(cores), f"{len(units)} units, {len(cores)} cores beside the hub in {rect}"
+        prog = P.ProjProgram(
+            self.mesh,
+            units,
+            P.PRE_X_TILES,
+            first_tile + len(self.row_slots(topo.root)) * slot_tiles,
+            P.IDX_TILES * len(self.row_slots(topo.root)) if lw.full else 0,
+            cores=cores[: len(units)],
+            hub=tuple(PRE_HUB),
+            rect=(x0, y0, x1, y1),
+            hub_buffers=dict(
+                x=self.at(lay.pre_x),
+                out=self.at(lay.pre_out),
+                stat=self.at(A_PRE_ROW) + 4 * ROW_TILE,
+                meta=self.at(lay.pre_meta),
+                status=self.at(lay.pre_status),
+            ),
+            weights=P.mesh_stream(self.mesh, shards),
+            act_unicast=True,
+            **self.proj_kw,
+        )
+        prog.rect_cores = rect
+        return prog
+
     def _check_cores(self):
         site = {(c.x, c.y) for c in self.site.cores}
         roles = {
@@ -1273,15 +1351,21 @@ class AttnLayer:
         rows_kw = {} if self.rows == L.ROWS else dict(rows=self.rows)
         # (a second program set reads the streams the host's groups hold: the same weights, the same stream format)
         held = (lambda name: getattr(self.host, name).weights) if self.shared_streams else (lambda name: None)
+        if self.qa_row:
+            if free and self.pre_row is not None:
+                ttnn.deallocate(self.pre_row.weights)
+            self.pre_row = self._pre_row(lw)
         self.pre = self._group(
-            P.pre_program,
-            lambda w: P.pre_units(w, gate_done=1),
+            P.pre_gate_program if self.qa_row else P.pre_program,
+            (lambda w: P.pre_gate_units(w, gate_done=1)) if self.qa_row else (lambda w: P.pre_units(w, gate_done=1)),
             lw,
             PRE_RECT,
             PRE_HUB,
             dict(x=lay.pre_x, out=lay.pre_out, stat=lay.pre_stat, meta=lay.pre_meta, status=lay.pre_status),
             gate_done=1,
             stream=held("pre"),
+            # (the two pre groups of the form share their go words: a chip runs one of them)
+            **(dict(go=self.pre_row.go) if self.qa_row else {}),
             # (HY4_ATTN_MEASURE=pre_nomath: A MEASUREMENT ONLY (wrong q_a): the pre units without their matmul
             # blocks, proj_compute_hifi.cpp HY4_NO_MATH: what a layer gains at most from a faster q_a unit)
             extra_defines=(
@@ -1447,6 +1531,8 @@ class AttnLayer:
         for prog in (layer.pre, layer.query, layer.post):
             if prog is not None and prog not in (self.pre, self.query, self.post):
                 tensors += [prog.weights, prog.go]
+        if layer.pre_row is not None and layer.pre_row is not self.pre_row:  # (its go words are the pre group's)
+            tensors += [layer.pre_row.weights]
         for tensor in tensors:
             if tensor is not None and tensor is not self.gamma:
                 ttnn.deallocate(tensor)
@@ -1556,7 +1642,27 @@ class AttnLayer:
         row_tile, query_out = lay.row_tile, lay.query_out
         assert self.rows != L.ROWS or (4 * row_tile, query_out) == (2048, QUERY_OUT)
         xa1 = self.xa1
-        if xa1:
+        # (qa_row: this chip of the root's mesh row computes Xa's payload of its mesh column: one op of 8 slots
+        # into that column's 8 slots on the query hub core, counted in the column's cell; the other chips: no op)
+        row_src = self.qa_row and coord[0] == topo.root[0]
+        pre = self.pre_row if row_src else self.pre
+        if self.qa_row:
+            xa1_bytes = XA1_FULL if self.index_query else XA1_SHARED
+            xa_bits = 0
+            if row_src:
+                n_slots = len(self.row_slots(coord))
+                op_xa = sender.op(
+                    self.at(A_XA_ROW),
+                    n_slots * xa1_bytes,
+                    min(t.chunk, n_slots * xa1_bytes),
+                    QUERY_HUB,
+                    self.at(A_XA1_SLOTS) + coord[1] * n_slots * xa1_bytes,
+                    self.at(A_XA1_CNT + 64 * coord[1]),
+                    routes,
+                    own=True,
+                )
+                xa_bits = Sender.bit(op_xa)
+        elif xa1:
             # ONE op: the head of the staging as the pre hub fills it, into the chip's slot on the query hub core,
             # counted in the chip's own word there (attn_xa_fan.cpp)
             xa1_bytes = XA1_FULL if self.index_query else XA1_SHARED
@@ -1625,7 +1731,8 @@ class AttnLayer:
                 own=True,
             )
             x3_args = [self.noc_word(SENDER2), self.at(A_S2_X3), Sender.bit(op_x3b), x3_first]
-        xa_bits = Sender.bit(op_xa) if xa1 else Sender.bit(op_qa) | Sender.bit(op_stat)
+        if not self.qa_row:
+            xa_bits = Sender.bit(op_xa) if xa1 else Sender.bit(op_qa) | Sender.bit(op_stat)
         # the chip's pool tile: a tile column of the raw latent row to the append core of every chip, or (full
         # layers, chips 18..21) of the raw index key to the key core of every chip. (Chip 22's tile, the head
         # weights, has no op yet: PLAN.md section 21.)
@@ -1689,19 +1796,19 @@ class AttnLayer:
         )
         # the pre group (the root's unit streams wait while its site fetches; a resident site fetches nothing and
         # hands x over about 15 us earlier, so nothing is held then)
-        self.pre.reader_hold_us = self.query.reader_hold_us = self.root_hold_us if root and not resident else 0.0
-        d, _ = self.pre.descriptor()
+        pre.reader_hold_us = self.query.reader_hold_us = self.root_hold_us if root and not resident else 0.0
+        d, _ = pre.descriptor()
         self._wrap_hub(
-            self.pre,
+            pre,
             d,
             "attn_pre_hub.cpp",
             [
-                self.pre.done_units(0),
-                self.pre.done_address(0),
-                self.at(lay.pre_out),
-                self.at(lay.pre_stat),
+                pre.done_units(0),
+                pre.done_address(0),
+                self.at(A_PRE_ROW if row_src else lay.pre_out),
+                self.at(A_PRE_ROW) + 4 * ROW_TILE if row_src else self.at(lay.pre_stat),
                 self.noc_word(SENDER),
-                self.at(lay.xa),
+                self.at(A_XA_ROW if row_src else lay.xa),
                 ready,
                 xa_bits,
                 int(has_pool),
@@ -1725,7 +1832,7 @@ class AttnLayer:
         )
         desc.kernels = list(desc.kernels) + list(d.kernels)
         desc.cbs = list(desc.cbs) + list(d.cbs)
-        io += [self.pre.weights, self.pre.go]
+        io += [pre.weights, pre.go]
         # the query group, and the lane sum on its hub core
         land_pages = CHIPS // 4 if self.lane_fold else CHIPS
         d, _ = self.query.descriptor()
@@ -3545,7 +3652,8 @@ class AttnLayer:
         self.t.reset()
         zeros = torch.zeros(self.grid[0] * self.grid[1], self.n_words, dtype=torch.int32)
         ttnn.copy_host_to_device_tensor(self._replicated(zeros, ttnn.uint32), self.words)
-        for prog, rect in ((self.pre, PRE_RECT), (self.query, QUERY_RECT), (self.post, POST_RECT)):
+        pre_rect = PRE_RECT if self.pre_row is None else self.pre_row.rect_cores
+        for prog, rect in ((self.pre, pre_rect), (self.query, QUERY_RECT), (self.post, POST_RECT)):
             (x0, y0), (x1, y1) = rect
             go = torch.zeros((x1 - x0 + 1) * (y1 - y0 + 1), 16, dtype=torch.int32)
             ttnn.copy_host_to_device_tensor(self._replicated(go, ttnn.uint32), prog.go)
@@ -3799,6 +3907,7 @@ class AttnLayer:
         for prog in (self.pre, self.query, self.post):
             if prog is not None:
                 tensors += [prog.go] + ([] if getattr(self, "shared_streams", False) else [prog.weights])
+        tensors += [self.pre_row.weights] if self.pre_row is not None else []
         for tensor in tensors:
             if tensor is not None:
                 ttnn.deallocate(tensor)

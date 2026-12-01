@@ -598,6 +598,8 @@ class Stack:
                     prog.go = self._go[(full, name)]
                 else:
                     self._go[(full, name)] = prog.go
+            if getattr(a, "pre_row", None) is not None:  # (HY4_P1_QA_ROW: its go words are the pre group's)
+                a.pre_row.go = a.pre.go
         if full:
             assert rank < self.full_layers, f"the key store has {self.full_layers} layer slots a user"
             a.set_key_rank(rank)
