@@ -273,6 +273,7 @@ void directed_ideal_test(
     CoreCoord mst_grid_size,
     bool read,
     bool write) {
+    mst_grid_size = unit_tests::dm::fit_grid_size(mesh_device, mst_start_coord, mst_grid_size);
     // Physical Constraints
     auto [flit_size_bytes, max_transmittable_bytes, max_transmittable_flits] =
         tt::tt_metal::unit_tests::dm::compute_physical_constraints(mesh_device);
@@ -310,6 +311,7 @@ void packet_sizes_test(
     CoreCoord mst_grid_size,
     bool read,
     bool write) {
+    mst_grid_size = unit_tests::dm::fit_grid_size(mesh_device, mst_start_coord, mst_grid_size);
     // Physical Constraints
     auto [flit_size_bytes, max_transmittable_bytes, max_transmittable_flits] =
         tt::tt_metal::unit_tests::dm::compute_physical_constraints(mesh_device);
@@ -360,7 +362,7 @@ void grid_packet_sizes_test(distributed::MeshDevice& mesh_device, uint32_t test_
     uint32_t max_num_pages = 256;
 
     CoreCoord full_grid = mesh_device.compute_with_storage_grid_size();
-    std::vector<CoreCoord> grid_sizes = {{2, 2}, {6, 6}, full_grid};
+    std::vector<CoreCoord> grid_sizes = {{2, 2}, unit_tests::dm::fit_grid_size(mesh_device, {0, 0}, {6, 6}), full_grid};
 
     for (auto& grid_size : grid_sizes) {
         CoreCoord start_coord = {0, 0};
