@@ -274,7 +274,7 @@ def flat_output_alignable(g):
 def _out_lead(g):
     """Flat TILE output whose images start mid-tile (Refinement 8b): matmul row = lead + local pixel, lead =
     the block's flat start % 32; the writer stores a block's first / last output tile by its own row range."""
-    return g.out_flat and not flat_output_alignable(g)
+    return g.out_flat and (g.out_lead or not flat_output_alignable(g))
 
 
 def _flat_rows(g):
@@ -901,6 +901,10 @@ def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_bank
                     if best is None or key < best[0]:
                         best = (key, bh, bw, bn, bk_eff, depth)
     if best is None:
+        if os.environ.get(LOG_PLAN_ENV):
+            bh, bw = shapes[min(shapes)]
+            lay = _cb_layout(g, regime, bh, bw, 1, min(_candidates_k(g)), has_bias, fm, num_banks)
+            print(f"gen_conv2d solve: no {regime} plan <= {budget} B; smallest {bh}x{bw} block: {lay}")
         return None
     _, bh, bw, block_n, block_k, depth = best
     taps, chunk = _k_split(g, block_k)
@@ -1304,14 +1308,21 @@ def create_program_descriptor(
     none fits, a clear error is raised before anything is dispatched."""
     free = free_cb_l1_bytes(input_tensor.device())
     used = None
-    # Fallback order: the regular buffers under ever smaller budgets, then the TILE-input fill rings at
-    # one batch each (only an input the window fill untilizes has them) under the same walk.
-    for shallow_fill in (False, True) if g.tiled else (False,):
+    # Fallback order: the regular plan under ever smaller budgets; then the TILE-input fill rings at one
+    # batch each (only an input the window fill untilizes has them); then, for a flat TILE output, the lead
+    # map (blocks of one output row instead of 32-pixel-aligned row groups); each under the same walk.
+    out_flat = _flat_tiles(output_tensor.layout == ttnn.TILE_LAYOUT, output_tensor.shape, g.N, g.H_out, g.W_out)
+    fallbacks = [(False, False)]
+    if g.tiled:
+        fallbacks.append((True, False))
+    if out_flat and flat_output_alignable(g):
+        fallbacks += [(False, True), (True, True)] if g.tiled else [(False, True)]
+    for shallow_fill, out_lead in fallbacks:
         budget = min(int(ttnn.get_max_worker_l1_unreserved_size() * L1_BUDGET_FRACTION), free)
         while budget > 0:
             try:
                 desc = _program_descriptor(
-                    g,
+                    replace(g, out_lead=out_lead),
                     input_tensor,
                     weight_tensor,
                     bias_tensor,

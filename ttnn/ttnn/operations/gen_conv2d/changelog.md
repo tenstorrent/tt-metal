@@ -818,3 +818,39 @@ All 3 ideas were measured, with their option menus. 2 graduated:
 - Tests added: `test_gen_conv2d_native_parity.py::test_flat_tile_mid_tile_images` (5 cases). The per-pixel check
   is on `test_flat_tile_unaligned` too. `w20_n2` (out_tile) now asserts `[1, 1, N·H_out·W_out, C_out]`. The
   parity / layouts / tile_direct files: 88 passed.
+
+## Refinement 9 — L1 plan within the L1 the device leaves free: the CB overflows round 3 brought on tt-metal's conv2d tests
+- Date: 2026-12-01
+- What was done:
+  - `free_cb_l1_bytes(device)` (`ttnn.get_memory_view(L1)`): measures from the CB base up to the lowest allocated L1
+    address, within the L1 bank, which excludes L1_SMALL. Sharded inputs / outputs and any other L1 tensor count
+    against it. The budget is `min(0.85 × unreserved, free)`, so every plan that fit before keeps its budget decisions.
+  - `cb_l1_bytes(desc.cbs)`: the built descriptor's whole static CB set, at aligned sizes (the zero-copy shard CB
+    takes none). `create_program_descriptor` checks it against the free L1 and re-plans when it does not fit:
+    1. the same solve under a budget lowered by the overshoot (≥ 1/16 per step);
+    2. one-batch TILE-fill rings (`Formats.shallow_fill`);
+    3. for a flat TILE output, the 8b lead map on every flat output (`ConvGeometry.out_lead`: one-row blocks).
+    If no plan fits, `L1PlanError` is raised on the host, before any dispatch.
+  - Root cause of the 16 overflows: untilize_into_window's window page, `rows·(cols+31)+31` slots. With
+    C_in 1280–4096 it reaches 1.2–1.4 MB, and it was never in the solve's footprint. It now applies only while
+    its one-page CB set fits the free L1 (`_tfw_window_cbs(uiw_limit=free)`). Otherwise the plain tfw window is
+    used; its footprint is the solved one minus cb_im2col_rows. The 7 clashes were the fixed budget ignoring
+    the input shards.
+  - Reused: the solve, `_tfw_window_cbs`, the fill-ring helpers, and the 8b lead map. Added: the free-L1 query, the
+    CB-set measure, the fallback loop, `uiw_limit`, `shallow_fill`, `out_lead`, and an `L1PlanError` class.
+- Accuracy achieved: the 23 calls pass check_output at their golden tolerances (bf8 / LoFi PCC-gated) at
+  l1_small_size 0 / 16384 / 32768. The native c0084 flat form has PCC ≥ 0.99 vs torch.
+- Golden test progress: sharded slice 33/33, interleaved slice 14/14. Plan lines of the sharded slice are identical
+  to the pre-refinement code. Device times are unchanged (same programs), not re-measured.
+- tt-metal tests with the swap plugin: 42/45. The 3 failures are the fp32 tt_forge_sweep calls with
+  fp32_dest_acc_en=False, which hit Refinement 8's EXCLUSIONS refusal. Their L1 plan passes with fp32 accumulation
+  (unit test). Probe `test_gen_conv2d_perf_probe_conv028[width]`: passes.
+- Issues encountered: the native test_conv_dram (c0084) uses the flat TILE form with W_out 46. Its 32-pixel-aligned
+  blocks are 16 output rows, a 5 MB window. Only the lead-map fallback with one-batch rings fits there.
+- Tests added: `test_gen_conv2d_l1_plan.py`:
+  - all 23 calls × l1_small 0 / 16384 / 32768;
+  - 3 kinds (DRAM overflow, BLOCK clash, fp32) and golden conv2d-024 / -002 / -008, each with a 256 KB extra L1
+    tensor at l1_small 16384 / 32768;
+  - the native flat lead fallback;
+  - a no-plan-fits case asserting the host error.
+  The unit conftest leaves `device_params`-parametrized tests unmarked (they open their own device).

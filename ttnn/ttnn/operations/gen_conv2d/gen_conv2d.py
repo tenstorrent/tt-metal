@@ -361,6 +361,9 @@ class ConvGeometry:
     # from the tensors' shapes): input / output tiles hold flat pixels (n*H + h)*W + w.
     in_flat: bool = False
     out_flat: bool = False
+    # L1 fallback (Refinement 9): the flat TILE output's lead map on every flat output (any whole-row block
+    # start), so blocks of one output row fit where the 32-pixel-aligned row groups do not.
+    out_lead: bool = False
 
 
 def conv_geometry(

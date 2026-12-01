@@ -432,7 +432,7 @@ core grouping, and the M split keeps its full parallelism. Validated under `--de
 sub-16 B exponent writes) and by a per-pixel check that fails when the partial writes are dropped. Native form
 now always returns `[1, 1, N·H_out·W_out, C_out]`.
 
-### [ ] Refinement 9 — L1 plan within the L1 the device leaves free: the CB overflows round 3 brought on tt-metal's conv2d tests
+### [x] Refinement 9 — L1 plan within the L1 the device leaves free: the CB overflows round 3 brought on tt-metal's conv2d tests
 
 **Type**: bug fix
 
@@ -491,3 +491,13 @@ Refinement 8). One `generic_op` dispatch per call.
   suite's largest L1 cases on a device opened with l1_small_size 16384 and 32768, and with an extra L1 tensor
   allocated before the call.
 - Golden and unit suites green; device times as above.
+
+**Outcome**: the budget is `min(0.85 × unreserved, free_cb_l1_bytes(device))`, with free_cb_l1_bytes = L1 allocator base → lowest
+allocated L1 address within the L1 bank (excludes L1_SMALL). Every built descriptor's whole static CB set (`cb_l1_bytes`) is checked
+against the free L1. A plan that does not fit is re-solved: a smaller budget, then one-batch TILE-fill rings, then (flat TILE output)
+the lead map's one-row blocks. If nothing fits, `L1PlanError` is raised on the host. untilize_into_window, whose window page is
+`rows·(cols+31)+31` slots and was never in the solve's footprint, the cause of most of the 16 overflows, is kept only while it fits
+the free L1. The 23 calls pass through gen_conv2d_impl at l1_small_size 0 / 16384 / 32768. 42/45 swap-plugin tests pass; the 3
+fp32 tt_forge_sweep tests are Refinement 8's refusal (fp32 with a 16-bit DEST, EXCLUSIONS). Their L1 plan passes with fp32
+accumulation. The probe conv028[width] passes. Plans for cells that fit are unchanged: the plan lines of the golden sharded slice are
+identical before and after, and the DRAM cells' free L1 exceeds the fixed share. Device times were therefore not re-measured.

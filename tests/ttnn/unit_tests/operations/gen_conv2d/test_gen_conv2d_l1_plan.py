@@ -23,7 +23,11 @@ CALLS = json.loads((Path(__file__).parent / "l1_overflow_calls.json").read_text(
 
 _DT = {"bf16": ttnn.bfloat16, "bf8": ttnn.bfloat8_b, "fp32": ttnn.float32}
 _LAYOUT = {"tile": ttnn.TILE_LAYOUT, "rm": ttnn.ROW_MAJOR_LAYOUT}
-_PLACEMENT = {"dram": ttnn.TensorMemoryLayout.INTERLEAVED, "BLOCK_SHARDED": ttnn.TensorMemoryLayout.BLOCK_SHARDED}
+_PLACEMENT = {
+    "dram": ttnn.TensorMemoryLayout.INTERLEAVED,
+    "BLOCK_SHARDED": ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+    "HEIGHT_SHARDED": ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+}
 _FIDELITY = {
     "LoFi": ttnn.MathFidelity.LoFi,
     "HiFi2": ttnn.MathFidelity.HiFi2,
@@ -148,8 +152,24 @@ def test_l1_overflow_call(device, cid, expect_error):
     run_call(device, CALLS[cid]["call"], expect_error)
 
 
-# One call per kind (DRAM overflow, BLOCK clash, fp32), each with an extra L1 tensor allocated first.
-KINDS = ["c0084", "c0940", "c3081"]
+def _golden(n, h, w, cin, cout, k, pad, in_dtype, w_dtype, out_dtype, layout, placement, fp32_acc, fidelity):
+    return dict(
+        n=n, h=h, w=w, cin=cin, cout=cout, kh=k, kw=k, sh=1, sw=1, pad=list(pad), dh=1, dw=1, groups=1, bias=False,
+        in_dtype=in_dtype, w_dtype=w_dtype, out_dtype=out_dtype, in_layout=layout, out_layout=layout,
+        placement=placement, fp32_acc=fp32_acc, fidelity=fidelity,
+    )  # fmt: skip
+
+
+# The golden suite's largest L1-sharded activations (HEIGHT_SHARDED, golden's own shard builder).
+GOLDEN_L1 = {
+    "conv2d-024": _golden(6, 184, 320, 64, 64, 3, (1, 1, 1, 1), "bf16", "bf8", "bf16", "rm", "HEIGHT_SHARDED", False, "HiFi2"),
+    "conv2d-002": _golden(1, 130, 256, 256, 512, 3, (0, 0, 1, 1), "bf16", "bf16", "bf16", "rm", "HEIGHT_SHARDED", True, "HiFi4"),
+    "conv2d-008": _golden(1, 128, 256, 256, 256, 3, (1, 1, 1, 1), "bf8", "bf8", "bf8", "tile", "HEIGHT_SHARDED", True, "LoFi"),
+}  # fmt: skip
+
+# One call per kind (DRAM overflow, BLOCK clash, fp32) and the golden L1 cases, each with an extra L1 tensor
+# allocated first.
+KINDS = {cid: CALLS[cid]["call"] for cid in ("c0084", "c0940", "c3081")} | GOLDEN_L1
 
 
 @pytest.mark.parametrize(
@@ -158,6 +178,73 @@ KINDS = ["c0084", "c0940", "c3081"]
     ids=lambda p: f"l1s{p['l1_small_size']}",
     indirect=True,
 )
-@pytest.mark.parametrize("cid", KINDS)
+@pytest.mark.parametrize("cid", sorted(KINDS))
 def test_l1_with_extra_l1_tensor(device, cid, expect_error):
-    run_call(device, CALLS[cid]["call"], expect_error, extra_l1_bytes=256 * 1024)
+    run_call(device, KINDS[cid], expect_error, extra_l1_bytes=256 * 1024)
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], ids=["l1s32768"], indirect=True)
+def test_native_flat_lead_fallback(device):
+    """c0084 in the native flattened TILE form (tt-metal's test_conv_dram): W_out = 46, so the flat output's
+    32-pixel-aligned blocks are 16 output rows (a 5 MB window); only the lead-map fallback (one-row blocks)
+    with one-batch fill rings fits the free L1."""
+    from ttnn.operations.gen_conv2d import gen_conv2d
+
+    c = CALLS["c0084"]["call"]
+    N, H, W, Ci, Co = c["n"], c["h"], c["w"], c["cin"], c["cout"]
+    torch.manual_seed(0)
+    x = torch.randn(N, H, W, Ci)
+    w = torch.randn(Co, Ci, 3, 3)
+    b = torch.randn(1, 1, 1, Co)
+    ref = torch.nn.functional.conv2d(x.permute(0, 3, 1, 2), w, b.reshape(-1)).permute(0, 2, 3, 1)
+    Ho, Wo = ref.shape[1], ref.shape[2]
+    tx = ttnn.from_torch(
+        x.reshape(1, 1, N * H * W, Ci),
+        dtype=ttnn.bfloat8_b,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    out = gen_conv2d(
+        input_tensor=tx,
+        weight_tensor=ttnn.from_torch(w, ttnn.float32),
+        bias_tensor=ttnn.from_torch(b, ttnn.float32),
+        device=device,
+        in_channels=Ci,
+        out_channels=Co,
+        batch_size=N,
+        input_height=H,
+        input_width=W,
+        kernel_size=(3, 3),
+        stride=(1, 1),
+        padding=(0, 0),
+        dtype=ttnn.bfloat8_b,
+        conv_config=ttnn.Conv2dConfig(weights_dtype=ttnn.bfloat8_b, output_layout=ttnn.TILE_LAYOUT),
+        compute_config=ttnn.init_device_compute_kernel_config(
+            device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True
+        ),
+    )
+    assert list(out.shape) == [1, 1, N * Ho * Wo, Co]
+    got = ttnn.to_torch(out).float().reshape(N, Ho, Wo, Co)
+    pcc = torch.corrcoef(torch.stack([got.flatten(), ref.flatten()]))[0, 1].item()
+    assert pcc >= 0.99, pcc
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], ids=["l1s16384"], indirect=True)
+def test_no_plan_fits_raises(device, expect_error):
+    """With all but ~32 KB of the L1 bank taken by another tensor, no plan fits: a clear host-side error."""
+    from ttnn.operations.gen_conv2d.gen_conv2d_program_descriptor import L1PlanError, free_cb_l1_bytes
+
+    grid = device.compute_with_storage_grid_size()
+    tiles_per_bank = (free_cb_l1_bytes(device) - 32 * 1024) // 2048
+    hog = ttnn.from_torch(
+        torch.zeros(1, 1, tiles_per_bank * grid.x * grid.y * 32, 32),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    assert free_cb_l1_bytes(device) <= 40 * 1024
+    with expect_error(L1PlanError, "no L1 plan fits"):
+        _run_call(device, CALLS["c2807"]["call"])
+    ttnn.deallocate(hog)
