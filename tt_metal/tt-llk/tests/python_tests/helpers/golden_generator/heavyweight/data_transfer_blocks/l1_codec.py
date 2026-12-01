@@ -126,6 +126,7 @@ def tile_dimensions_for(num_faces: int, face_r_dim: int) -> list:
     return [(num_faces // faces_c) * face_r_dim, faces_c * FACE_C_DIM]
 
 
+@functools.lru_cache(maxsize=None)
 def tile_bytes_for(
     l1_format: DataFormat,
     num_faces: int = MAX_NUM_FACES,
