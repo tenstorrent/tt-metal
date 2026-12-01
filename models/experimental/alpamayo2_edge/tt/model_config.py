@@ -4,7 +4,7 @@
 
 """Weight dtypes and compute fidelity the TT port chooses, per block.
 
-The architecture is the checkpoint's (`reference/config.py`); this module holds only what the port decides. Re-run
+The architecture is the checkpoint's (`common/config.py`); this module holds only what the port decides. Re-run
 the block PCC tests (`tests/pcc/`) after changing any of these.
 
 Not set here, because tt_dit hard-codes them: the vision blocks' and patch embedding's linears are bf16 (tt_dit

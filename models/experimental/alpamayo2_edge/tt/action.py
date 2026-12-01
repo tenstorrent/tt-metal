@@ -15,8 +15,8 @@ from __future__ import annotations
 import torch
 
 import ttnn
-from models.experimental.alpamayo2_edge.reference.action import FourierEncoder, euler_sample
-from models.experimental.alpamayo2_edge.reference.config import ActionConfig
+from models.experimental.alpamayo2_edge.common.action import FourierEncoder, euler_sample
+from models.experimental.alpamayo2_edge.common.config import ActionConfig
 from models.experimental.alpamayo2_edge.tt.common import single_device_ctx
 from models.experimental.alpamayo2_edge.tt.expert import ExpertFrame, TtExpert
 from models.experimental.alpamayo2_edge.tt.model_config import ACTION_WEIGHT_DTYPE, accurate_compute_config
@@ -31,8 +31,8 @@ from models.tt_dit.utils import tensor
 def action_features(x: torch.Tensor, t: torch.Tensor, acfg: ActionConfig) -> torch.Tensor:
     """fp32 Fourier features of actions x [B, N, action_dim] at flow time t [B, 1, 1].
 
-    Returns [B, N, (action_dim + 1) * fourier_feats], laid out as the reference `ActionInProj`'s trunk input: each
-    action dim's [sin | cos], then the timestep's.
+    Returns [B, N, (action_dim + 1) * fourier_feats], laid out as the official `PerWaypointActionInProjV2`'s trunk
+    input: each action dim's [sin | cos], then the timestep's.
     """
     batch, n, dims = x.shape
     if dims != acfg.action_dim:
@@ -47,7 +47,8 @@ def action_features(x: torch.Tensor, t: torch.Tensor, acfg: ActionConfig) -> tor
 
 
 class TtActionInProj(Module):
-    """Fourier features [B, N, 60] -> expert tokens [B, N, out_dim]: the reference trunk MLP and LayerNorm.
+    """Fourier features [B, N, 60] -> expert tokens [B, N, out_dim]: the official `PerWaypointActionInProjV2`
+    trunk MLP and LayerNorm.
 
     Trunk: Linear + SiLU, then `in_proj_layers` blocks of RMSNorm + Linear, each followed by SiLU but the last.
     """
@@ -157,7 +158,7 @@ def sample_actions_tt(
 ) -> torch.Tensor:
     """Euler-integrate the TT expert flow from `noise` [B, N, action_dim] over `acfg.steps` steps -> fp32 actions.
 
-    The timesteps, dt and update are the reference `euler_sample`'s, in fp32 on host.
+    The timesteps, dt and update are the official `FlowMatching._euler`'s (`euler_sample`), in fp32 on host.
     """
 
     def velocity(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:

@@ -6,7 +6,7 @@
 
 Expert layer i writes the K/V of its N action tokens (64 in the checkpoint) into rows `[p_pad, p_pad + N)` of LM
 layer i's cache, with `p_pad` the CoT prefix rounded up to a tile, and attends non-causally over `[prefix ; own N]`
-under an additive mask. The next call writes the same rows, which is the reference's crop back to the prefix.
+under an additive mask. The next call writes the same rows, which is the official model's crop back to the prefix.
 """
 
 from __future__ import annotations
@@ -16,9 +16,9 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
-from models.experimental.alpamayo2_edge.reference.action import expert_mask, expert_position_ids
-from models.experimental.alpamayo2_edge.reference.config import TextConfig
-from models.experimental.alpamayo2_edge.reference.inputs import ModelInputs
+from models.experimental.alpamayo2_edge.common.action import expert_mask, expert_position_ids
+from models.experimental.alpamayo2_edge.common.config import TextConfig
+from models.experimental.alpamayo2_edge.common.inputs import ModelInputs
 from models.experimental.alpamayo2_edge.tt.common import drop_unbuilt_layers, round_up, single_device_ctx
 from models.experimental.alpamayo2_edge.tt.generate import CotResult
 from models.experimental.alpamayo2_edge.tt.model_config import (
@@ -33,7 +33,7 @@ from models.tt_dit.layers.linear import Linear
 from models.tt_dit.layers.module import Module, ModuleList
 from models.tt_dit.utils import tensor
 
-# The reference masks with the fp32 minimum, which rounds to -inf in bf16; any finite value this far below the
+# The official mask uses the fp32 minimum, which rounds to -inf in bf16; any finite value this far below the
 # scores gives the same zero weight without risking inf - inf in the softmax.
 MASKED = -1e9
 

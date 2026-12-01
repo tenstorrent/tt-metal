@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""End-to-end TT pipeline against the torch reference on one Blackhole P100.
+"""End-to-end TT pipeline against the official model's capture on one Blackhole P100.
 
 The teacher-forced tests force the same CoT and flow noise through both sides, so the trajectories differ only by
 the device numerics of the vision tower, LM, expert and action projections.
@@ -16,27 +16,20 @@ from loguru import logger
 from tokenizers import Tokenizer
 
 import ttnn
-from models.experimental.alpamayo2_edge.reference import golden_cache
-from models.experimental.alpamayo2_edge.reference.action import action_to_traj
-from models.experimental.alpamayo2_edge.reference.forced_cot import driving_text_cot
-from models.experimental.alpamayo2_edge.reference.model import MAX_NEW_TOKENS, TEMPERATURE, ReferenceModel
+from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS, TEMPERATURE
 from models.experimental.alpamayo2_edge.tests._util import PCC, full_depth_only, pcc
+from models.experimental.alpamayo2_edge.tests.capture import load
 from models.experimental.alpamayo2_edge.tests.conftest import P100_MESH
+from models.experimental.alpamayo2_edge.tests.forced_cot import driving_text_cot
 from models.experimental.alpamayo2_edge.tt.model import Alpamayo2EdgeTT
+from models.experimental.alpamayo2_edge.validation import cases
 from models.tt_dit.utils.check import assert_quality
 
-SEED = 0
-# Max Euclidean waypoint error against the reference with the same CoT and noise: about twice the worst measured
+SEED = cases.SEED
+# Max Euclidean waypoint error against the official model with the same CoT and noise: about twice the worst measured
 # error (6.4 cm, at the last waypoint), rounded. Its fit on real driving data is checked in #66402.
 POSITION_BOUND_M = 0.13
 LM_HEAD_DTYPES = {"bf8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16}
-# What seed 0 samples on `synthetic_sample(0)`, the same CoT as the official stack: "<NOMINAL>\n" and the anchor.
-FREE_RUNNING_COT = [124549, 11135, 3174, 4286, 1561, 135084]
-
-
-def _noise(cfg, batch: int) -> torch.Tensor:
-    shape = (batch, cfg.action.n_waypoints, cfg.action.action_dim)
-    return torch.randn(*shape, generator=torch.Generator().manual_seed(SEED))
 
 
 def _assert_finite(**tensors: torch.Tensor) -> None:
@@ -49,84 +42,24 @@ def _position_error(golden_xyz: torch.Tensor, xyz: torch.Tensor) -> torch.Tensor
     return torch.linalg.vector_norm(xyz - golden_xyz, dim=-1)
 
 
-def _reference_e2e(cfg, inputs, forced: torch.Tensor, noise: torch.Tensor) -> dict:
-    """`ReferenceModel.infer` on noise row 0 with its stage outputs, then the flow from noise row 1 on the same CoT.
-
-    Both rows share the prompt and the forced CoT, so row 1 needs only the flow and `action_to_traj` over the same
-    prefix cache, exactly as `infer` runs them.
-    """
-    model = ReferenceModel.from_pretrained(cfg)
-    captured = {}
-
-    def progress(what):
-        count = []
-
-        def hook(_m, _a, _out):
-            count.append(None)
-            print(f"reference {what} {len(count)}", flush=True)
-
-        return hook
-
-    for block in model.vision.blocks:
-        block.register_forward_hook(progress("vision block"))
-    model.vision.register_forward_hook(lambda _m, _a, out: captured.update(vision=out))
-    model.lm.text.register_forward_hook(progress("LM forward"))
-    model.expert.register_forward_hook(progress("expert forward"))
-
-    prefill, decode = model.prefill, model.decode
-
-    def capture_prefill(inp):
-        logits, cache = prefill(inp)
-        captured.update(prefill_logits=logits, cache=cache)
-        return logits, cache
-
-    def capture_decode(*args, **kwargs):
-        captured["cot"] = decode(*args, **kwargs)
-        return captured["cot"]
-
-    model.prefill, model.decode = capture_prefill, capture_decode
-    first = model.infer(inputs, forced_cot=forced, noise=noise[:1])
-    cot = captured["cot"]
-    actions = model.sample_actions(captured["cache"], cot, inputs, noise[1:2])
-    xyz, rot = action_to_traj(actions, inputs.ego_history_xyz, inputs.ego_history_rot, cfg.action)
+@pytest.fixture(scope="module")
+def golden(official) -> dict:
+    """The official outputs for the forced CoT on two samples, and the flow noise both sides start from."""
     return {
-        "vision": captured["vision"],
-        "prefill_logits": captured["prefill_logits"],
-        "cot_tokens": cot.tokens,
-        "offsets": cot.offsets,
-        "cot_logits": cot.logits,
-        "actions": torch.cat([first.actions, actions]),
-        "xyz": torch.cat([first.xyz, xyz]),
-        "rot": torch.cat([first.rot, rot]),
+        "vision": official["vision"],
+        "prefill_logits": official["logits"][:1],
+        "cot_tokens": official["tokens"],
+        "offsets": official["offsets"],
+        "cot_logits": official["logits"][None],
+        "noise": official["flow_x"][0],
+        "actions": official["actions"],
+        "xyz": official["xyz"],
+        "rot": official["rot"],
     }
 
 
-@pytest.fixture(scope="module")
-def golden(cfg, sample_inputs):
-    """Reference outputs for the forced CoT under noise rows 0 and 1 (`_noise(cfg, 2)`)."""
-    inputs = sample_inputs
-    forced = driving_text_cot(cfg)
-    noise = _noise(cfg, 2)
-    result = golden_cache.cached(
-        "e2e_teacher_forced",
-        {
-            "input_ids": inputs.input_ids,
-            "position_ids": inputs.position_ids,
-            "patches": inputs.patches,
-            "grid": inputs.image_grid_thw,
-            "history": [inputs.ego_history_xyz, inputs.ego_history_rot],
-            "forced": forced,
-            "noise": noise,
-        },
-        lambda: _reference_e2e(cfg, inputs, forced, noise),
-        cfg=cfg,
-    )
-    assert torch.equal(result["cot_tokens"], forced[None])
-    return result
-
-
 def _decode_quality(golden_logits: torch.Tensor, logits: torch.Tensor) -> dict:
-    """Agreement of the per-step [1, T, V] logits with the reference, at the sampling temperature."""
+    """Agreement of the per-step [1, T, V] logits with the official ones, at the sampling temperature."""
     golden_logits, logits = golden_logits[0].double(), logits[0].double()
     golden_ids, ids = golden_logits.argmax(-1), logits.argmax(-1)
     disagree = (golden_ids != ids).nonzero().flatten().tolist()
@@ -136,8 +69,8 @@ def _decode_quality(golden_logits: torch.Tensor, logits: torch.Tensor) -> dict:
     kl = (log_p.exp() * (log_p - log_q)).sum(-1)
     return {
         "agreement": 1 - len(disagree) / golden_logits.shape[0],
-        # Per disagreeing step: the reference's top-1 minus top-2 logit, and how far the TT logit of the
-        # reference's choice falls below the TT argmax.
+        # Per disagreeing step: the official top-1 minus top-2 logit, and how far the TT logit of the official
+        # choice falls below the TT argmax.
         "disagreements": [
             (
                 t,
@@ -154,12 +87,12 @@ def _decode_quality(golden_logits: torch.Tensor, logits: torch.Tensor) -> dict:
 def _log_decode_quality(label: str, quality: dict) -> None:
     logger.info(
         f"{label}: argmax agreement {quality['agreement'] * 100:.1f} %, "
-        f"KL(ref, tt) at T={TEMPERATURE} mean {quality['kl_mean']:.3e} max {quality['kl_max']:.3e} nats"
+        f"KL(official, tt) at T={TEMPERATURE} mean {quality['kl_mean']:.3e} max {quality['kl_max']:.3e} nats"
     )
     for step, ref_margin, tt_margin in quality["disagreements"]:
         logger.info(
-            f"{label}: step {step:3d} disagrees: reference top-1 - top-2 margin {ref_margin:.4f}, "
-            f"TT argmax - TT logit of the reference choice {tt_margin:.4f}"
+            f"{label}: step {step:3d} disagrees: official top-1 - top-2 margin {ref_margin:.4f}, "
+            f"TT argmax - TT logit of the official choice {tt_margin:.4f}"
         )
 
 
@@ -168,7 +101,7 @@ def _log_decode_quality(label: str, quality: dict) -> None:
 def test_e2e_teacher_forced(mesh_device, cfg, sample_inputs, golden):
     inputs = sample_inputs
     forced = driving_text_cot(cfg)
-    noise = _noise(cfg, 2)[:1]
+    noise = golden["noise"][:1]
     seq, steps, n = inputs.input_ids.shape[1], forced.shape[0], cfg.action.n_waypoints
 
     model = Alpamayo2EdgeTT.from_pretrained(mesh_device, cfg)
@@ -177,7 +110,7 @@ def test_e2e_teacher_forced(mesh_device, cfg, sample_inputs, golden):
 
     _assert_finite(vision=run.vision_embeds, logits=run.cot.logits, actions=pred.actions, xyz=pred.xyz, rot=pred.rot)
     assert torch.equal(pred.cot_tokens, forced[None])
-    assert run.cot.offsets.tolist() == golden["offsets"].tolist() == [seq + steps]
+    assert run.cot.offsets.tolist() == golden["offsets"][:1].tolist() == [seq + steps]
     assert pred.xyz.shape == (1, n, 3)
     assert pred.rot.shape == (1, n, 3, 3)
     assert pred.actions.shape == (1, n, cfg.action.action_dim)
@@ -223,7 +156,7 @@ def test_e2e_lm_head_decode_quality(mesh_device, cfg, sample_inputs, golden, lm_
     """
     inputs = sample_inputs
     forced = driving_text_cot(cfg)
-    noise = _noise(cfg, 2)[:1]
+    noise = golden["noise"][:1]
 
     model = Alpamayo2EdgeTT.from_pretrained(mesh_device, cfg, lm_head_dtype=LM_HEAD_DTYPES[lm_head])
     model.run(inputs, forced_cot=forced, noise=noise, keep_intermediates=True)
@@ -244,19 +177,20 @@ def test_e2e_lm_head_decode_quality(mesh_device, cfg, sample_inputs, golden, lm_
 @pytest.mark.timeout(1500)
 @full_depth_only
 def test_e2e_free_running_smoke(mesh_device, cfg, sample_inputs):
-    """Seeded sampling to the anchor gives a trajectory and the documented short CoT.
+    """Seeded sampling to the anchor gives a trajectory and the CoT the official model samples with the same seed.
 
     Running out of tokens without an anchor is the other possible outcome of `infer`; it fails this test.
     """
     inputs = sample_inputs
     anchor = cfg.tokens.future_start
+    official_cot = load(cases.SAMPLED, "checkpoint")["tokens"][0].tolist()
     model = Alpamayo2EdgeTT.from_pretrained(mesh_device, cfg)
 
     try:
         pred = model.infer(inputs, seed=SEED)
     except ValueError as error:
         pytest.fail(
-            f"expected a trajectory with the CoT {FREE_RUNNING_COT}, got no anchor in {MAX_NEW_TOKENS} tokens: {error}"
+            f"expected a trajectory with the CoT {official_cot}, got no anchor in {MAX_NEW_TOKENS} tokens: {error}"
         )
 
     tokenizer = Tokenizer.from_file(str(cfg.model_dir / "tokenizer.json"))
@@ -264,7 +198,7 @@ def test_e2e_free_running_smoke(mesh_device, cfg, sample_inputs):
     logger.info(f"outcome: trajectory; sampled CoT ({pred.cot_tokens.shape[1]} tokens): {text!r}")
     logger.info(f"xyz waypoints 0, 31, 63: {pred.xyz[0, [0, 31, 63]].tolist()}")
     assert pred.xyz.shape == (1, cfg.action.n_waypoints, 3)
-    assert pred.cot_tokens[0].tolist() == FREE_RUNNING_COT
+    assert pred.cot_tokens[0].tolist() == official_cot
     assert int(pred.cot_tokens[0, -1]) == anchor
     _assert_finite(actions=pred.actions, xyz=pred.xyz, rot=pred.rot)
 
@@ -275,7 +209,7 @@ def test_e2e_two_samples_smoke(mesh_device, cfg, sample_inputs, golden):
     """Two samples of one prompt: the repeated cache, two-row decode and two-row expert, one noise row each."""
     inputs = sample_inputs
     forced = driving_text_cot(cfg)
-    noise = _noise(cfg, 2)
+    noise = golden["noise"]
     n = cfg.action.n_waypoints
 
     model = Alpamayo2EdgeTT.from_pretrained(mesh_device, cfg)
@@ -290,8 +224,8 @@ def test_e2e_two_samples_smoke(mesh_device, cfg, sample_inputs, golden):
         other = _position_error(golden["xyz"][1 - row], pred.xyz[row]).max()
         logger.info(
             f"sample {row}: xyz PCC {pcc(golden['xyz'][row], pred.xyz[row]) * 100:.6f} %, "
-            f"max position error {own:.4f} m (vs the other sample's reference {other:.4f} m)"
+            f"max position error {own:.4f} m (vs the other sample's official {other:.4f} m)"
         )
         # Forward motion dominates the xyz PCC, so it barely separates the two noise draws; the error does.
-        assert own < other, f"sample {row} is closer to the other sample's reference"
+        assert own < other, f"sample {row} is closer to the other sample's official trajectory"
         assert own < POSITION_BOUND_M, f"sample {row}: max position error {own:.4f} m >= {POSITION_BOUND_M} m"

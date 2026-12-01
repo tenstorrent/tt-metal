@@ -5,7 +5,7 @@
 """Alpamayo 2 Edge driving inference on device: vision tower -> LM prefill and CoT decode -> expert flow -> trajectory.
 
 Input preparation, token sampling, the Fourier features and Euler update of the flow, and `action_to_traj` run on
-the host; `reference/host_ops.md` lists every host step and why it is there.
+the host.
 """
 
 from __future__ import annotations
@@ -16,24 +16,31 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
-from models.experimental.alpamayo2_edge.reference.action import action_to_traj
-from models.experimental.alpamayo2_edge.reference.config import (
+from models.experimental.alpamayo2_edge.common.action import action_to_traj
+from models.experimental.alpamayo2_edge.common.config import (
     Alpamayo2EdgeConfig,
     load_config,
     resolve_model_dir,
     validate_supported,
 )
-from models.experimental.alpamayo2_edge.reference.inputs import ModelInputs
-from models.experimental.alpamayo2_edge.reference.model import MAX_NEW_TOKENS, Prediction
-from models.experimental.alpamayo2_edge.reference.vision import vision_cu_seqlens
-from models.experimental.alpamayo2_edge.reference.weights import load_weights
+from models.experimental.alpamayo2_edge.common.inputs import ModelInputs
+from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS
+from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tt.action import TtActionInProj, TtActionOutProj, sample_actions_tt
 from models.experimental.alpamayo2_edge.tt.expert import TtExpert, make_expert_frame
 from models.experimental.alpamayo2_edge.tt.generate import CotResult, check_generation_args, generate_cot
 from models.experimental.alpamayo2_edge.tt.model_config import LM_HEAD_DTYPE
 from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache, TtLanguageModel
-from models.experimental.alpamayo2_edge.tt.vision import POS_EMBED_KEY, PosEmbedCache, TtVisionTower
+from models.experimental.alpamayo2_edge.tt.vision import POS_EMBED_KEY, PosEmbedCache, TtVisionTower, vision_cu_seqlens
 from models.tt_dit.utils import tensor
+
+
+@dataclass
+class Prediction:
+    xyz: torch.Tensor  # [B, n_waypoints, 3]
+    rot: torch.Tensor  # [B, n_waypoints, 3, 3]
+    cot_tokens: torch.Tensor  # [B, T]
+    actions: torch.Tensor  # [B, n_waypoints, 2] normalized (accel, curvature)
 
 
 @dataclass
@@ -47,7 +54,7 @@ class TtRun:
 class Alpamayo2EdgeTT:
     """The Alpamayo 2 Edge driving model on one device.
 
-    Build it with `from_pretrained(mesh_device)` and call `infer` on `prepare_inputs` output once per frame. Every
+    Build it with `from_pretrained(mesh_device)` and call `infer` on prepared inputs (`common/inputs.py` `load_inputs`) once per frame. Every
     call allocates its KV cache and frees it before returning.
     """
 
@@ -223,7 +230,7 @@ class Alpamayo2EdgeTT:
         """`num_samples` trajectories of one prompt, each with its own sampled CoT.
 
         Args:
-            inp: A single unpadded prompt from `prepare_inputs`.
+            inp: A single unpadded prompt, as the official package prepares it.
             forced_cot: `[T]` ids for every sample, or `[num_samples, T]`, taken in place of sampling; each row must
                 contain the anchor.
             noise: `[num_samples, n_waypoints, action_dim]` flow start; drawn from `seed` when omitted.

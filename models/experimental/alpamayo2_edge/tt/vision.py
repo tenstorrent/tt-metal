@@ -12,10 +12,10 @@ The blocks are tt_dit `Qwen3VlVisionBlock`s. SigLIP2 has no rotary embedding, so
 from collections.abc import Sequence
 
 import torch
+import torch.nn.functional as F
 
 import ttnn
-from models.experimental.alpamayo2_edge.reference.config import ProjectorConfig, VisionConfig
-from models.experimental.alpamayo2_edge.reference.vision import vision_position_embeddings
+from models.experimental.alpamayo2_edge.common.config import ProjectorConfig, VisionConfig
 from models.experimental.alpamayo2_edge.tt.common import drop_unbuilt_layers, round_up
 from models.experimental.alpamayo2_edge.tt.model_config import PROJECTOR_WEIGHT_DTYPE
 from models.tt_dit.encoders.qwen3vl.vision_qwen3vl import Qwen3VlVisionBlock, Qwen3VlVisionPatchMerger
@@ -27,6 +27,32 @@ from models.tt_dit.utils.tensor import bf16_tensor
 
 # Checkpoint key of the learned position grid, which `PosEmbedCache` takes on the host.
 POS_EMBED_KEY = "embeddings.position_embedding.weight"
+
+
+def vision_cu_seqlens(grid_thw: torch.Tensor) -> list[int]:
+    """Cumulative patch counts delimiting each image or video frame in the packed sequence."""
+    cu = [0]
+    for t, h, w in grid_thw.tolist():
+        for _ in range(t):
+            cu.append(cu[-1] + h * w)
+    return cu
+
+
+def vision_position_embeddings(pos_weight: torch.Tensor, grid_thw: torch.Tensor, merge: int) -> torch.Tensor:
+    """Resize the learned square position grid to each image and pack it in block-major 2x2 order."""
+    side = int(round(pos_weight.shape[0] ** 0.5))
+    source_dtype = pos_weight.dtype
+    # antialiased bilinear is only implemented for fp32 on CPU
+    grid = pos_weight.reshape(side, side, -1).permute(2, 0, 1).unsqueeze(0).float()
+
+    chunks = []
+    for t, h, w in grid_thw.tolist():
+        resized = F.interpolate(grid, size=(h, w), mode="bilinear", align_corners=False, antialias=True)
+        resized = resized.squeeze(0).permute(1, 2, 0).to(source_dtype)
+        resized = resized.reshape(h // merge, merge, w // merge, merge, -1)
+        resized = resized.transpose(1, 2).reshape(h * w, -1)
+        chunks.append(resized.repeat(t, 1))
+    return torch.cat(chunks, dim=0)
 
 
 def identity_rope(

@@ -8,9 +8,8 @@ import pytest
 import torch
 
 import ttnn
-from models.experimental.alpamayo2_edge.reference.inputs import ModelInputs, prepare_sample_inputs, synthetic_sample
-from models.experimental.alpamayo2_edge.reference.model import process_logits
-from models.experimental.alpamayo2_edge.tt.generate import CotResult, generate_cot, sample
+from models.experimental.alpamayo2_edge.common.inputs import ModelInputs
+from models.experimental.alpamayo2_edge.tt.generate import CotResult, generate_cot
 
 PROMPT = 10
 ROPE_DELTA = -3
@@ -170,35 +169,9 @@ def test_image_token_mismatch_raises(cfg, expect_error):
     assert not lm.returned, "the check runs before the prefill"
 
 
-def test_process_logits_bans_without_warping(cfg):
-    tok = cfg.tokens
-    logits = torch.randn(2, cfg.text.vocab, generator=torch.Generator().manual_seed(0))
-    raw = logits.clone()
-    masked = process_logits(logits, tok, temperature=1.0, top_p=1.0)
-
-    assert torch.equal(logits, raw), "the raw logits must not be modified"
-    banned = torch.zeros(cfg.text.vocab, dtype=torch.bool)
-    banned[tok.history_id0 : tok.history_id0 + 1000] = True
-    banned[tok.future_id0 : tok.future_id0 + 3000] = True
-    banned[tok.eos] = tok.eos != tok.future_start
-    assert tok.history_vocab == 1000 and tok.future_vocab == 3000
-    assert torch.isneginf(masked[:, banned]).all()
-    assert torch.equal(masked[:, ~banned], logits[:, ~banned])
-    assert masked[0, tok.future_start] == logits[0, tok.future_start]
-    assert torch.equal(masked[:, TEXT], logits[:, TEXT])
-
-
-def test_sample_draws_like_the_reference(cfg):
-    logits = torch.randn(3, cfg.text.vocab, generator=torch.Generator().manual_seed(1)) * 4
-    ours = sample(logits, tokens=cfg.tokens, generator=torch.Generator().manual_seed(5))
-    probs = torch.softmax(process_logits(logits, cfg.tokens), dim=-1)
-    theirs = torch.multinomial(probs, 1, generator=torch.Generator().manual_seed(5)).squeeze(1)
-    assert ours.dtype == torch.int64 and torch.equal(ours, theirs)
-
-
-def test_decode_rope_axes_equal(cfg):
+def test_decode_rope_axes_equal(sample_inputs):
     """The decode's 1D rope at cache position + rope_deltas continues every M-RoPE axis of the prompt."""
-    inputs = prepare_sample_inputs(cfg, synthetic_sample(0))
+    inputs = sample_inputs
     seq = inputs.input_ids.shape[1]
     last = inputs.position_ids[:, :, -1]
     assert torch.equal(last + 1, (seq + inputs.rope_deltas[:, 0]).expand(3, -1))
