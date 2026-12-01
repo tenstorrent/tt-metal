@@ -445,7 +445,7 @@ class CoreMultiHeadMoE(Module):
 
     def _spec_state(self, loads: torch.Tensor, n: int, bounds=None) -> dict:
         order = self.ranked["order"]
-        margin = (loads.float() * self.SPEC_MARGIN + self.SPEC_SLACK).ceil()
+        margin = (loads.float() * self.SPEC_MARGIN + self.SPEC_SLACK).ceil().clamp(max=n)
         plans, rows = self._plans(margin, order, n, bounds if bounds is not None else self.ranked["bounds"])
         offset, cap = self._plan_tensors(plans, order)
         return {"plans": plans, "rows": rows, "offset": offset, "cap": cap, "order": order, "serial": next(_SERIAL)}
@@ -483,7 +483,8 @@ class CoreMultiHeadMoE(Module):
         state = self.spec.get(n)
         reason = "new" if state is None else "ranking"
         if state is not None and state["order"] is self.ranked["order"]:
-            margin = (loads.float() * self.SPEC_MARGIN + self.SPEC_SLACK).ceil()
+            # (an expert never gets more than the n rows: capacities stop at n)
+            margin = (loads.float() * self.SPEC_MARGIN + self.SPEC_SLACK).ceil().clamp(max=n)
             _, fresh = self._plans(margin, state["order"], n, self.ranked["bounds"])
             fits = self._fits(margin, state)
             if fits and state["rows"] <= self.REPLAN_SAVING * fresh + self.TIER_COST_ROWS:
