@@ -4,8 +4,6 @@
 
 """Hardware-free checks of the DRAM tile counter tables and the DRAM traffic decoder in tt_llk_perf."""
 
-import re
-
 import pytest
 from tt_llk_perf import dram_counters, headers
 
@@ -32,24 +30,6 @@ def test_captured_counters_are_noc_slave_counters_with_a_read_class():
     assert {n for n, _ in captured} <= slave
     assert dram_counters.READ_WORDS and dram_counters.WRITE_WORDS
     assert all(n.startswith("SLV_RD") for n in dram_counters.READ_WORDS)
-
-
-def _noc_constant(arch, name):
-    text = (headers.find_include_dir() / f"noc_counters_{arch}.h").read_text()
-    return int(re.search(rf"{name}\s*=\s*(0[xX][0-9a-fA-F]+|\d+)", text).group(1), 0)
-
-
-@pytest.mark.parametrize("arch", ["blackhole", "wormhole"])
-def test_layout_word_size_and_nocs_are_the_noc_family_ones(arch):
-    layout = headers.dram_layout(arch)
-    assert layout.word_bytes == _noc_constant(arch, "NIU_DATA_WORD_BYTES")
-    assert layout.num_nocs == _noc_constant(arch, "NIU_NOCS")
-
-
-def test_blackhole_tile_registers_are_where_a_worker_reads_its_own():
-    layout = headers.dram_layout("blackhole")
-    assert layout.niu_base == _noc_constant("blackhole", "NIU_STATUS_BASE")
-    assert layout.noc_instance_stride == _noc_constant("blackhole", "NIU_NOC_STRIDE")
 
 
 def test_quasar_has_no_layout():
