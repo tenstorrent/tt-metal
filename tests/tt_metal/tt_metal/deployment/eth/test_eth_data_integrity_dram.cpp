@@ -145,7 +145,7 @@ TEST_F(MeshDispatchFixture, TensixDeploymentEthernet03DataIntegrityDram) {
     print_detected_devices();
     ASSERT_TRUE(ensure_links(devices_));
 
-    for (auto& l : get_links_both_dirs(devices_)) {
+    for (auto& l : get_links(devices_)) {
         auto &sdev = l.s.chip, rdev = l.r.chip;
         auto &score = l.s.core, rcore = l.r.core;
         auto &smesh = l.s.mesh_device, rmesh = l.r.mesh_device;

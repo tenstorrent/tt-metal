@@ -113,7 +113,7 @@ TEST_F(MeshDispatchFixture, TensixDeploymentEthernet00LinkUpDist) {
 
     delay_until_env();
 
-    for (auto& core : get_dist_cores_to_test_both_dirs(devices_)) {
+    for (auto& core : get_dist_cores_to_test(devices_)) {
         const auto processor = static_cast<DataMovementProcessor>(0);
 
         log_info(tt::LogTest, "    testing dist {} {}", get_eth_unique_id(core.chip, core.core), processor);

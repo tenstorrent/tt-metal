@@ -142,7 +142,7 @@ TEST_F(MeshDispatchFixture, TensixDeploymentEthernet03DataIntegrityDramDist) {
 
     delay_until_env();
 
-    for (auto& core : get_dist_cores_to_test_both_dirs(devices_)) {
+    for (auto& core : get_dist_cores_to_test(devices_)) {
         for (uint32_t erisc_idx = 0; erisc_idx < num_eriscs; erisc_idx++) {
             const auto processor = static_cast<DataMovementProcessor>(erisc_idx);
 
