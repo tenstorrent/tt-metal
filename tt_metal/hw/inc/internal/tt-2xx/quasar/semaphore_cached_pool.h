@@ -27,9 +27,10 @@ struct CachedSemaphore {
 // kernel_includes.hpp lists them (sem_internal::kCachedSemaphores) and dmk.cc calls these
 // around kernel_main(). A cached semaphore's pool row must be seeded with its init value once per
 // program, by exactly one hart, before anyone touches it, and is left clean for the next
-// program. Each 8B row is [0] = the counter, [1] = a bookkeeping word: entered[15:0],
-// exited[30:16], seeded[31]. On entry, each binder hart increments `entered`; whoever got
-// there first copies the init value from the ring into the pool counter and sets `seeded`;
+// program. Each row is [0] = the counter, [1] = a bookkeeping word: entered[15:0],
+// exited[30:16], seeded[31], [2] = down()'s lock word, free whenever no down() runs. On entry,
+// each binder hart increments `entered`; whoever got there first copies the init value from
+// the ring into the pool counter and sets `seeded`;
 // everyone else waits for that bit. On exit, each hart increments `exited`; the last one
 // zeroes the bookkeeping word so the next program starts fresh. Any number of local
 // kernels/threads works.

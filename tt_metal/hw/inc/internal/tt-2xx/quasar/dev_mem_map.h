@@ -196,11 +196,12 @@
 
 // Dedicated cached-only pool for DM_LOCAL_CACHED semaphores: whole 64B cache lines that
 // nothing on the NoC/uncached path ever writes, so a cached AMO's line write-back can never
-// clobber NoC-written data. 8B rows indexed by semaphore id: [0] = counter, [1] = the seed
-// protocol word for the firmware's cached-pool entry/exit.
+// clobber NoC-written data. 16B rows indexed by semaphore id: [0] = counter, [1] = the seed
+// protocol word for the firmware's cached-pool entry/exit, [2] = down()'s lock word.
 #define MEM_DM_CACHED_SEM_BASE (MEM_NOC_SEM_LOCK_BASE + MEM_NOC_SEM_LOCK_SIZE)
-#define MEM_DM_CACHED_SEM_ROW 8
-#define MEM_DM_CACHED_SEM_SIZE 128  // keep >= NUM_SEMAPHORES * MEM_DM_CACHED_SEM_ROW
+#define MEM_DM_CACHED_SEM_ROW 16
+#define MEM_DM_CACHED_SEM_LOCK 8    // byte offset of down()'s lock word within a row
+#define MEM_DM_CACHED_SEM_SIZE 256  // keep >= NUM_SEMAPHORES * MEM_DM_CACHED_SEM_ROW
 // Guard size edits: all three regions must stay whole, 64B-aligned cache lines.
 #if (MEM_NOC_CAS_RET_SIZE % 64 != 0) || (MEM_NOC_SEM_LOCK_SIZE % 64 != 0) || (MEM_DM_CACHED_SEM_BASE % 64 != 0) || \
     (MEM_DM_CACHED_SEM_SIZE % 64 != 0)
@@ -300,6 +301,7 @@
 #define MEM_SEM_CAS_RET_SIZE MEM_NOC_CAS_RET_SIZE
 #define MEM_SEM_LOCK_SIZE MEM_NOC_SEM_LOCK_SIZE
 #define MEM_SEM_CACHED_POOL_ROW MEM_DM_CACHED_SEM_ROW
+#define MEM_SEM_CACHED_POOL_LOCK MEM_DM_CACHED_SEM_LOCK
 #define MEM_SEM_CACHED_POOL_SIZE MEM_DM_CACHED_SEM_SIZE
 
 // Span covering all three regions above, for the boot-time zeroing that treats them as one block.
