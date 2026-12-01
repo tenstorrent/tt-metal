@@ -15,6 +15,7 @@
 
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/tensor/tensor.hpp"
+#include "ttnn/types.hpp"
 
 // The planner of the all_to_all_matmul converse direction (in_dim=2 -> out_dim=1): geometry, ring stream plan, worker /
 // fabric_tx core placement and the per-chip head assignment. Runs on a program-cache miss only (the ring proof walks
