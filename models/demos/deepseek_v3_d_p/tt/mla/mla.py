@@ -835,8 +835,13 @@ class ttMLA:
         next_is_shared = next_in_stage and not next_kv_only and indexer_layer_is_reused(config, next_layer)
         own_is_shared = not self.kv_only and indexer_layer_is_reused(config, layer_idx)
         # A full layer with no shared successor (Kimi-K3.1's DSA layers) needs the planner only to dispatch its own
-        # rows from the full-layers cutoff on (_full_layer_dispatches).
-        own_is_full = self._has_indexer and not self.kv_only and not indexer_layer_is_reused(config, layer_idx)
+        # rows from the model's full-layers cutoff on (_full_layer_dispatches); with no cutoff it always gathers.
+        own_is_full = (
+            self._has_indexer
+            and not self.kv_only
+            and not indexer_layer_is_reused(config, layer_idx)
+            and getattr(config, "sparse_kv_full_layers_from", None) is not None
+        )
         if (
             self._sparse_kv_gather_buffer is not None
             and (own_is_shared or next_is_shared or own_is_full)
@@ -846,9 +851,8 @@ class ttMLA:
         ):
             dense = self._sparse_kv_gather_buffer
             self._dispatch = self.tt_ccl.get_sparse_kv_dispatch_planner(self.ccl_num_links)
-            # The model's full-layer dispatch cutoff, where its config sets one (else the planner's default).
-            if getattr(config, "sparse_kv_full_layers_from", None) is not None:
-                self._dispatch.full_layers_from = config.sparse_kv_full_layers_from
+            # The model's full-layer dispatch cutoff (None: full layers always gather).
+            self._dispatch.full_layers_from = getattr(config, "sparse_kv_full_layers_from", None)
             # A full layer switches from top-k || gather to top-k, then the dispatch at the cutoff, chunk by chunk on
             # device: the gather copies nothing from the cutoff on, and the plan and dispatch do nothing before it. The
             # dispatch lands rows where the gather would (sp_axis 0: its owner order is the gather's), so attention
