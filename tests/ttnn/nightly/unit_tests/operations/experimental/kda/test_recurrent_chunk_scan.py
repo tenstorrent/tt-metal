@@ -29,13 +29,11 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_s
     run_recurrent,
     to_device,
 )
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import (
-    assert_accurate,
-    assert_bit_identical,
-    assert_equal,
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
     collect_accuracy_and_determinism_results,
     make_actual_start,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 
 pytestmark = [
     run_for_blackhole(),
@@ -349,7 +347,9 @@ def test_recurrent_chunk_scan_default_compute_config_matches_explicit_defaults(
     explicit = run_recurrent(inputs, state, compute_kernel_config=explicit_config, actual_start=zero_actual_start)
     assert device.num_program_cache_entries() == entries
     for name, implicit_tt, explicit_tt in zip(("token_output", "final_state"), implicit, explicit, strict=True):
-        assert_bit_identical(ttnn.to_torch(implicit_tt), ttnn.to_torch(explicit_tt), name=f"{name} explicit defaults")
+        assert_equal(
+            ttnn.to_torch(implicit_tt), ttnn.to_torch(explicit_tt), name=f"{name} explicit defaults", bitwise=True
+        )
 
 
 def test_recurrent_chunk_scan_approximate_math_uses_distinct_accurate_program(
@@ -436,7 +436,7 @@ def test_recurrent_chunk_scan_keeps_fp32_state(
     inputs = device_protocol(_state_only_protocol(final_decay), device)
     state = to_device(torch.full((1, 32, 32), seed_value), device)
     _, final_state = run_recurrent(inputs, state, actual_start=zero_actual_start)
-    assert_bit_identical(torch.full((1, 32, 32), expected_value), ttnn.to_torch(final_state), name="final state")
+    assert_equal(torch.full((1, 32, 32), expected_value), ttnn.to_torch(final_state), name="final state", bitwise=True)
 
 
 def test_recurrent_chunk_scan_updates_state_in_multi_row_partial_width_blocks(

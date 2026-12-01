@@ -12,16 +12,14 @@ import torch
 from loguru import logger
 
 import ttnn
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import make_actual_start
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
+    make_actual_start,
+    collect_accuracy_and_determinism_results,
+)
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_with_llk_assert, skip_with_watcher
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda import kda_performance_model_test_utils as perf_model
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import (
-    assert_accurate,
-    assert_bit_identical,
-    assert_equal,
-    collect_accuracy_and_determinism_results,
-)
 
 pytestmark = [
     run_for_blackhole(),
@@ -452,7 +450,7 @@ def test_prepare_chunk_recurrence_unbounded_legacy_call_matches_explicit_bounds(
             *inputs, case.num_heads, actual_start=start, actual_end=bound, output_bf16_mask=output_bf16_mask
         )
         for name, unbounded, bounded in zip(OUTPUT_NAMES, legacy, explicit, strict=True):
-            assert_bit_identical(ttnn.to_torch(unbounded), ttnn.to_torch(bounded), name=name)
+            assert_equal(ttnn.to_torch(unbounded), ttnn.to_torch(bounded), name=name, bitwise=True)
         for tensor in explicit:
             ttnn.deallocate(tensor)
     for tensor in (*legacy, *inputs, start, end):
@@ -482,7 +480,9 @@ def test_prepare_chunk_recurrence_gate_scale_matches_prescaled_gate(device: ttnn
     prescaled = run(prescaled_inputs)
     scaled = run(unscaled_inputs, gate_scale=gate_scale)
     for name, expected, actual in zip(OUTPUT_NAMES, prescaled, scaled, strict=True):
-        assert_bit_identical(ttnn.to_torch(expected), ttnn.to_torch(actual), name=f"{name} gate_scale {gate_scale}")
+        assert_equal(
+            ttnn.to_torch(expected), ttnn.to_torch(actual), name=f"{name} gate_scale {gate_scale}", bitwise=True
+        )
     for tensor in (*prescaled, *scaled, *prescaled_inputs, *unscaled_inputs, start):
         ttnn.deallocate(tensor)
 
@@ -573,7 +573,9 @@ def test_prepare_chunk_recurrence_beta_logits_column_window(
     expected = run(inputs[4])
     actual = run(wide_tt, beta_logits_column_offset=beta_offset)
     for name, want, got in zip(OUTPUT_NAMES, expected, actual, strict=True):
-        assert_bit_identical(ttnn.to_torch(want), ttnn.to_torch(got), name=f"{name} beta window start {start_row}")
+        assert_equal(
+            ttnn.to_torch(want), ttnn.to_torch(got), name=f"{name} beta window start {start_row}", bitwise=True
+        )
     for tensor in (*expected, *actual, *inputs, wide_tt, start):
         ttnn.deallocate(tensor)
 
@@ -633,8 +635,11 @@ def test_prepare_chunk_recurrence_default_compute_config_matches_explicit_defaul
     explicit = _run(inputs, case.num_heads, compute_kernel_config=explicit_config)
     assert device.num_program_cache_entries() == entries
     for name, implicit_tt, explicit_tt in zip(OUTPUT_NAMES, implicit, explicit, strict=True):
-        assert_bit_identical(
-            ttnn.to_torch(implicit_tt), ttnn.to_torch(explicit_tt), name=f"{name} implicit vs explicit defaults"
+        assert_equal(
+            ttnn.to_torch(implicit_tt),
+            ttnn.to_torch(explicit_tt),
+            name=f"{name} implicit vs explicit defaults",
+            bitwise=True,
         )
 
 

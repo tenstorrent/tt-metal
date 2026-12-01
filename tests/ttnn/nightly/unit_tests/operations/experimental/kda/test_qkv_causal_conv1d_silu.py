@@ -18,21 +18,17 @@ from models.demos.deepseek_v3_d_p.tt.kda.config import KDA_HISTORY_EXCHANGE_ROWS
 from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_with_llk_assert, skip_with_watcher
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda import kda_performance_model_test_utils as perf_model
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program_merged
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import (
-    assert_accurate,
-    assert_bit_identical,
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
     collect_accuracy_and_determinism_results,
     decode_tail,
     encode_tail,
-    assert_equal,
-)
-
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import (
     make_actual_start,
     qkv_to_device,
     qkv_device_inputs,
     qkv_reference,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
+
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_scan_test_utils import to_device
 
 pytestmark = [
@@ -251,11 +247,11 @@ def test_qkv_causal_conv1d_silu_contract(
         ttnn.synchronize_device(device)
 
         for name, output, traced in zip(("q", "k", "v"), outputs, traced_outputs, strict=True):
-            assert_bit_identical(ttnn.to_torch(output), ttnn.to_torch(traced), name=f"{name} trace replay")
+            assert_equal(ttnn.to_torch(output), ttnn.to_torch(traced), name=f"{name} trace replay", bitwise=True)
         for name, before, tensor in zip(
             ("input", "history", "tap0", "tap1", "tap2", "tap3"), snapshots, input_tensors, strict=True
         ):
-            assert_bit_identical(before, ttnn.to_torch(tensor), name=f"{name} immutability")
+            assert_equal(before, ttnn.to_torch(tensor), name=f"{name} immutability", bitwise=True)
         ttnn.release_trace(device, trace_id)
 
 
@@ -392,10 +388,11 @@ def test_qkv_causal_conv1d_silu_default_compute_config_matches_explicit_defaults
     )
     assert device.num_program_cache_entries() == entries
     for name, implicit_output, explicit_output in zip(("q", "k", "v"), implicit, explicit, strict=True):
-        assert_bit_identical(
+        assert_equal(
             ttnn.to_torch(implicit_output),
             ttnn.to_torch(explicit_output),
             name=f"{name} implicit vs explicit production compute defaults",
+            bitwise=True,
         )
 
 
@@ -572,10 +569,11 @@ def test_qkv_causal_conv1d_silu_kimi_k3_performance(zero_actual_start, device: t
         assert_accurate(
             golden, ttnn.to_torch(output), name=f"Kimi-K3 {name}", pcc_threshold=0.999, nrmse_threshold=0.008
         )
-    assert_bit_identical(
+    assert_equal(
         inputs[:, -3:, :],
         decode_tail(ttnn.to_torch(carry), _K3_PAGE_CHANNELS),
         name="Kimi-K3 replacement carry",
+        bitwise=True,
     )
     logger.info(f"QKV causal Conv1D plus SiLU kimi-k3: measured_ns={duration_ns:.0f}, runtime_id={runtime_id}")
     lower = _K3_EXPECTED_DURATION_NS * (1 - _PRODUCTION_PERF_MARGIN)
@@ -991,7 +989,7 @@ def test_qkv_causal_conv1d_silu_tiled_input(
         )
     # One rank: the carry is the last three tokens.
     last_rows = inputs[:, -3:, :]
-    assert_bit_identical(last_rows, decode_tail(ttnn.to_torch(carry), page_channels), name="replacement carry")
+    assert_equal(last_rows, decode_tail(ttnn.to_torch(carry), page_channels), name="replacement carry", bitwise=True)
 
 
 def test_sp_payload_contracts(device, expect_error):
