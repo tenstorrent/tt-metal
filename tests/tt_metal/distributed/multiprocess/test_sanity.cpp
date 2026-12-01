@@ -285,13 +285,11 @@ TEST_F(BigMeshDualRankTest2x4, HostSocketsInCallerL1OnEveryRank) {
     const uint32_t h2d_config_size = H2DSocket::required_config_buffer_size(l1_alignment);
     auto h2d_config = reserve(h2d_config_size);
     auto h2d_fifo = reserve(fifo_size + pcie_alignment);
-    const auto fifo_base = static_cast<uint32_t>(h2d_fifo->address());
-    const uint32_t fifo_start = tt::align(fifo_base, pcie_alignment);
     const H2DSocket::ExternalL1Buffers h2d_l1{
         .config_buffer_address = static_cast<uint32_t>(h2d_config->address()),
         .config_buffer_size = h2d_config_size,
-        .data_fifo_address = fifo_start,
-        .data_fifo_size = fifo_base + fifo_size + pcie_alignment - fifo_start,
+        .data_fifo_address = tt::align(static_cast<uint32_t>(h2d_fifo->address()), pcie_alignment),
+        .data_fifo_size = fifo_size,
     };
     std::vector<uint32_t> page(page_size / sizeof(uint32_t), 0);
 

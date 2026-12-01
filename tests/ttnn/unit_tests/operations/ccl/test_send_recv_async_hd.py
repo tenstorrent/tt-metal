@@ -774,19 +774,18 @@ def test_send_async_d2h_external_config(mesh_device, page_size_bytes, num_pages,
     del d2h_socket
 
 
-# Runs in a second process: attaches to the exported H2D socket and writes pages first .. first + n.
+# Runs in a second process: attaches to the exported H2D socket and writes num_pages pages of 0, 1, 2, ...
 _H2D_CONNECTOR = """
 import sys
 
 import torch
 import ttnn
 
-socket_id, page_size_bytes, num_pages, first = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+socket_id, page_size_bytes, num_pages = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 page_size_datums = page_size_bytes // 4
 socket = ttnn.H2DSocket.connect(socket_id, timeout_ms=30000)
 socket.set_page_size(page_size_bytes)
-pages = torch.arange(first, first + num_pages * page_size_datums, dtype=torch.int32).reshape(num_pages, page_size_datums)
-socket.write_tensor(pages)
+socket.write_tensor(torch.arange(num_pages * page_size_datums, dtype=torch.int32).reshape(num_pages, page_size_datums))
 """
 
 
@@ -812,7 +811,7 @@ def test_recv_async_h2d_external_l1_connector(mesh_device, h2d_mode):
     h2d_socket.export_descriptor(socket_id)
 
     connector = subprocess.run(
-        [sys.executable, "-c", _H2D_CONNECTOR, socket_id, str(page_size_bytes), str(num_pages), "0"],
+        [sys.executable, "-c", _H2D_CONNECTOR, socket_id, str(page_size_bytes), str(num_pages)],
         capture_output=True,
         text=True,
         timeout=300,

@@ -98,13 +98,11 @@ void run_launcher(
         const uint32_t config_size = H2DSocket::required_config_buffer_size(hal.get_alignment(HalMemType::L1));
         h2d_config_l1 = reserve_socket_core_l1(mesh_device, config_size);
         h2d_fifo_l1 = reserve_socket_core_l1(mesh_device, cfg.fifo_size + pcie_alignment);
-        const auto fifo_base = static_cast<uint32_t>(h2d_fifo_l1->address());
-        const uint32_t fifo_start = tt::align(fifo_base, pcie_alignment);
         const H2DSocket::ExternalL1Buffers l1{
             .config_buffer_address = static_cast<uint32_t>(h2d_config_l1->address()),
             .config_buffer_size = config_size,
-            .data_fifo_address = fifo_start,
-            .data_fifo_size = static_cast<uint32_t>(fifo_base + cfg.fifo_size + pcie_alignment - fifo_start),
+            .data_fifo_address = tt::align(static_cast<uint32_t>(h2d_fifo_l1->address()), pcie_alignment),
+            .data_fifo_size = static_cast<uint32_t>(cfg.fifo_size),
         };
         h2d_socket_owner = std::make_unique<H2DSocket>(mesh_device, socket_core, cfg.fifo_size, l1, h2d_mode);
     } else {
@@ -157,8 +155,12 @@ void run_launcher(
     Finish(mesh_device->mesh_command_queue());
 }
 
-void run_launcher(const std::shared_ptr<MeshDevice>& mesh_device, H2DMode h2d_mode, const LoopbackConfig& cfg) {
-    run_launcher(mesh_device, h2d_mode, cfg, NUM_ITERATIONS, fmt::to_string(test_counter));
+void run_launcher(
+    const std::shared_ptr<MeshDevice>& mesh_device,
+    H2DMode h2d_mode,
+    const LoopbackConfig& cfg,
+    bool external_l1 = false) {
+    run_launcher(mesh_device, h2d_mode, cfg, NUM_ITERATIONS, fmt::to_string(test_counter), {}, external_l1);
 }
 
 // Drive a contiguous range of iterations [start_iter, end_iter) against an
@@ -407,14 +409,7 @@ TEST_F(MultiProcLoopbackFixture, CrossProcessLoopbackExternalL1) {
     for (auto h2d_mode : {H2DMode::HOST_PUSH, H2DMode::DEVICE_PULL}) {
         for (const auto& cfg : loopback_configs) {
             if (rank_ == 0) {
-                run_launcher(
-                    mesh_device_,
-                    h2d_mode,
-                    cfg,
-                    NUM_ITERATIONS,
-                    fmt::to_string(test_counter),
-                    /*drive_from_launcher=*/{},
-                    /*external_l1=*/true);
+                run_launcher(mesh_device_, h2d_mode, cfg, /*external_l1=*/true);
             } else {
                 run_connector(cfg);
             }

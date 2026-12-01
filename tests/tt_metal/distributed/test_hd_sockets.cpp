@@ -50,7 +50,6 @@ void drive_h2d_socket(
     H2DSocket& input_socket,
     std::size_t page_size,
     std::size_t data_size,
-    H2DMode h2d_mode,
     uint32_t num_iterations,
     const MeshCoreCoord& recv_core) {
     input_socket.set_page_size(page_size);
@@ -73,8 +72,9 @@ void drive_h2d_socket(
     auto recv_program = CreateProgram(*mesh_device);
     CreateKernel(
         recv_program,
-        h2d_mode == H2DMode::DEVICE_PULL ? "tests/tt_metal/tt_metal/test_kernels/misc/socket/pcie_socket_receiver.cpp"
-                                         : "tests/tt_metal/tt_metal/test_kernels/misc/socket/receiver_worker.cpp",
+        input_socket.get_h2d_mode() == H2DMode::DEVICE_PULL
+            ? "tests/tt_metal/tt_metal/test_kernels/misc/socket/pcie_socket_receiver.cpp"
+            : "tests/tt_metal/tt_metal/test_kernels/misc/socket/receiver_worker.cpp",
         recv_core.core_coord,
         DataMovementConfig{
             .processor = DataMovementProcessor::RISCV_0,
@@ -125,7 +125,7 @@ void test_h2d_socket(
     uint32_t num_iterations = 10,
     const MeshCoreCoord& recv_core = {MeshCoordinate(0, 0), CoreCoord(0, 0)}) {
     auto input_socket = H2DSocket(mesh_device, recv_core, BufferType::L1, socket_fifo_size, h2d_mode);
-    drive_h2d_socket(mesh_device, input_socket, page_size, data_size, h2d_mode, num_iterations, recv_core);
+    drive_h2d_socket(mesh_device, input_socket, page_size, data_size, num_iterations, recv_core);
 }
 
 // L1 on recv_core reserved for an external-L1 H2D socket: the buffers that hold it, and the regions to pass.
@@ -157,13 +157,11 @@ ReservedH2DL1 reserve_h2d_l1(
     reserved.config = on_recv_core(config_size);
     // One alignment's slack so the FIFO can start PCIe-aligned, as the allocating constructor reserves it.
     reserved.fifo = on_recv_core(fifo_size + pcie_alignment);
-    const auto fifo_base = static_cast<uint32_t>(reserved.fifo->address());
-    const uint32_t fifo_start = tt::align(fifo_base, pcie_alignment);
     reserved.l1 = {
         .config_buffer_address = static_cast<uint32_t>(reserved.config->address()),
         .config_buffer_size = config_size,
-        .data_fifo_address = fifo_start,
-        .data_fifo_size = fifo_base + fifo_size + pcie_alignment - fifo_start,
+        .data_fifo_address = tt::align(static_cast<uint32_t>(reserved.fifo->address()), pcie_alignment),
+        .data_fifo_size = fifo_size,
     };
     return reserved;
 }
@@ -183,7 +181,7 @@ void test_h2d_socket_external_l1(
     const HDSocketDescriptor desc = input_socket.populate_descriptor();
     EXPECT_EQ(desc.config_buffer_address, reserved.l1.config_buffer_address);
     EXPECT_EQ(desc.aligned_data_buf_start, h2d_mode == H2DMode::HOST_PUSH ? reserved.l1.data_fifo_address : 0u);
-    drive_h2d_socket(mesh_device, input_socket, page_size, data_size, h2d_mode, num_iterations, recv_core);
+    drive_h2d_socket(mesh_device, input_socket, page_size, data_size, num_iterations, recv_core);
 }
 
 // Read: consume the stream with read() and verify the data. Discard: drop pages with
