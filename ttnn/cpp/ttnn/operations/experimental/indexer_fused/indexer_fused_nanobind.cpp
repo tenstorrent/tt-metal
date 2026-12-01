@@ -159,9 +159,10 @@ void bind_indexer_fused_operation(nb::module_& mod) {
                 higher and fp32_dest_acc_en=True are required.
             output_tensors (list of ttnn.Tensor or None, optional): preallocated [q, weights].
             scratch_tensor (ttnn.Tensor, optional): exchange scratch of the call
-                (ttnn.experimental.indexer_fused_scratch_tensor); allocated in L1 per call when None. A traced call
-                must pass one that outlives the trace: a per-call scratch is freed when the call returns, and replays
-                would write into whatever owns that L1 next.
+                (ttnn.experimental.indexer_fused_scratch_tensor); allocated in L1 per call when None. Like any op's
+                intermediate buffers, a per-call scratch captured in a trace is reused by its replays, so nothing may
+                be allocated between capture and replay; a scratch that outlives the trace lifts that, at the cost of
+                L1 held between calls.
 
         Returns:
             tuple[ttnn.Tensor, ttnn.Tensor]: q (1, H, S / G, 128) bfloat8_b and weights (1, 1, S / G, H) bfloat16.
@@ -227,8 +228,8 @@ void bind_indexer_fused_operation(nb::module_& mod) {
         mod,
         R"doc(
         The exchange scratch tensor a call of ttnn.experimental.indexer_fused with these arguments uses (L1,
-        height-sharded on the call's A cells). Pass it as scratch_tensor to calls with the same arguments: it is
-        required when the call is traced, and saves the per-call allocation otherwise. Takes
+        height-sharded on the call's A cells). Pass it as scratch_tensor to calls with the same arguments to skip the
+        per-call allocation or to keep a traced call's scratch alive. Takes
         ttnn.experimental.indexer_fused's arguments without the three position tensors and refuses what it refuses.
         )doc",
         &ttnn::experimental::indexer_fused_scratch_tensor,
