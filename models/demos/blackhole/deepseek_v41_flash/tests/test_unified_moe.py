@@ -129,6 +129,11 @@ def test_unified_moe(mesh_device):
         assert N == 512
         d_ = torch.load(f"/mnt/tt-data/ssinghal/dsv4-prefill-s128/layer_{layer}.pt", mmap=True)["prefill"]["ffn_in"]
         x = d_.float().reshape(ROWS, N, D).to(torch.bfloat16)
+    rep = int(os.environ.get("DSV41_UM_REPEAT", "0"))
+    if (
+        rep
+    ):  # parity probe: the same P tokens in every P-row slot of the mesh row -> every slot's output must be bit-identical
+        x = x[:, :rep].repeat(1, N // rep, 1).contiguous()
     xd = ttnn.from_torch(
         x.reshape(ROWS, 1, N, D),
         device=md,
@@ -248,6 +253,28 @@ def test_unified_moe(mesh_device):
     )
     for r in range(ROWS):
         print(f"UM row {r} tokens finite: {bool(torch.isfinite(full_u[r]).all())}", flush=True)
+    if rep:
+        ns = N // rep
+
+        def slot_eq(t, name):
+            for r in range(ROWS):
+                sl = t[r].reshape(ns, rep, -1)
+                eq = [bool(torch.equal(sl[i], sl[0])) for i in range(ns)]
+                eq1 = [bool(torch.equal(sl[i], sl[1])) for i in range(ns)]
+                badrows = [int(j) for j in (sl[2] != sl[1]).any(-1).nonzero().flatten()[:12]] if ns > 2 else []
+                print(
+                    f"UM_PARITY {name} row {r}: slot==slot0 {eq} slot==slot1 {eq1}; rows of slot2 != slot1 (first) {badrows}",
+                    flush=True,
+                )
+
+        slot_eq(ix_h.float(), "route_idx")
+        slot_eq(sc_h.float(), "route_w")
+        if os.environ.get("DSV41_UM_DEBUG") == "1":
+            slot_eq(full_dbg, "host_sum_of_partials")
+            for c in (0, 1):  # pt rows are [column c'][chunk g][32]: back to natural token order
+                nat = pt[:, c].reshape(ROWS, COLS, N // 256, 32, D).permute(0, 2, 1, 3, 4).reshape(ROWS, N, D)
+                slot_eq(nat, f"partial_col{c}")
+        slot_eq(full_u, "moe_cols_out")
 
     if do_base:
         full_b = torch.zeros(ROWS, N, D)

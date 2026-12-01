@@ -442,7 +442,8 @@ class DSV41UnifiedMoE:
                     ),
                     activation=(
                         ttnn.RoutedExpertActivation.ClampedSiluGlu
-                        if os.environ.get("DSV41_UNI_HYBRID_ACT", "situ") == "clamped"  # native activation of the T16 C++ patch (moe_fused_swiglu accepts ClampedSiluGlu); default: SituGlu + kernel overlay
+                        if os.environ.get("DSV41_UNI_HYBRID_ACT", "situ")
+                        == "clamped"  # native activation of the T16 C++ patch (moe_fused_swiglu accepts ClampedSiluGlu); default: SituGlu + kernel overlay
                         else ttnn.RoutedExpertActivation.SituGlu
                     ),
                     output=out,
@@ -492,17 +493,28 @@ def reduce_scatter_tokens(part, cc, piece=None, mode=None, free=True):
     reduce-scatters corrupted a tile-row block on this build in the attention all-reduce, see DSV41PrefillAttention._allreduce).
     """
     R = part.shape[2]
-    mode = os.environ.get("DSV41_UNI_RS", "hidden") if mode is None else mode
+    mode = (
+        os.environ.get("DSV41_UNI_RS", "tokens") if mode is None else mode
+    )  # (default tokens since 11-30: the hidden-dim reduce_scatter sums the 8 columns in an order that depends on the 256-row block parity -> slot-parity dependent prefill; tokens = slot-independent and 2.6% faster)
     if mode == "hidden":
         # reduce-scatter over the HIDDEN dim (the generic ttnn.reduce_scatter the deepseek_prefill reduce module uses) + all_to_all to own tokens
+        rs_links = (
+            int(os.environ.get("DSV41_UNI_RS_LINKS", "0")) or cc.num_links
+        )  # parity probe: links of this reduce-scatter
+        rs_fp32 = os.environ.get("DSV41_UNI_RS_FP32", "0") == "1"  # parity probe: the 8-column sum in fp32
+        src = ttnn.typecast(part, ttnn.float32) if rs_fp32 else part
         r_ = ttnn.reduce_scatter(
-            part,
+            src,
             dim=3,
             cluster_axis=1,
-            num_links=cc.num_links,
+            num_links=rs_links,
             topology=cc.topology,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        if rs_fp32:
+            ttnn.deallocate(src)
+            r32, r_ = r_, ttnn.typecast(r_, ttnn.bfloat16)
+            ttnn.deallocate(r32)
         if free:
             ttnn.deallocate(part)
         out = ttnn.experimental.all_to_all_async_generic(
