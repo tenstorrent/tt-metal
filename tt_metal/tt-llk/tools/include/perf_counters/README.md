@@ -34,9 +34,9 @@ overlapped, not finished, service active.
 
 DRAM channel tile counters (read by the host, not by a core), namespace `llk::perf::dram`:
 
-- `dram_counters_types.h`: `Arch`, `Layout`, the memory controller's `ControllerEntry` = `{name, address}`,
-  `ControllerTable` and `ControllerLayout`, and the file names and flag bits of the tt-metal capture. The counters are
-  the slave side entries of `noc_counters_types.h`.
+- `dram_counters_types.h`: `Arch`, `Layout`, `CapturedCounter` (the counters the capture reads and whether they count
+  read data), and the file names and flag bits of the tt-metal capture. The counters are the slave side entries of
+  `noc_counters_types.h`.
 - `dram_counters_blackhole.h`, `dram_counters_wormhole.h`, `dram_counters_quasar.h`: `layout`, zero on Quasar because
   its register map is not known. Blackhole also has `controller_layout` and `controller_counters`.
 - `dram_counters_inventory.h`: `layout_for(arch)`, `niu_address(arch, noc, tile_noc0_y, reg)`,
