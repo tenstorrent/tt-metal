@@ -1,15 +1,17 @@
 #!/bin/bash
-# t1094 chain: at most 3 blx04 broker jobs of run1094.sh (600 s each, preemptable), one after another.
+# t1094 chain: at most 3 blx04 broker jobs of run1094.sh (600 s each, preemptable), one after another; a 4th only
+# when the first alley two-pass clip measured clearly steadier (AMENDMENT.txt; coordinator update 06:07 PST 12-01).
 #   job 1  first passes and one-pass controls (Mystic 0.25), hedgehog seed 42 first
-#   job 2  once the host has upscaled hedgehog seed 42's start-frame first passes (cpu1094.sh does the upscales):
-#          the second passes that have their up- file, then what job 1 left, then the Turbo arm's first pass
-#   job 3  once every first pass has its up- file (or 8 h passed): the rest
+#   job 2  (was job 894) first passes and controls after job 887's failed start
+#   job 3  the moment the alley seed 6 first pass has an up- file (cpu1094.sh does the upscales): the second
+#          passes whose up- file exists when the driver looks, the alley first
+#   job 4  only with t1094/alley.verdict starting 'clearly steadier', once the other upscales ended: the rest
 # The CPU worker (cpu1094.sh) makes the lossless copies, the exports, the upscales and the measures; this chain
 # only submits and waits. Launch: ttp detach chain1094 --idle-ok "waits on the blx04 broker" -- bash chain1094.sh <commit>
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1094; P=/home/smarton/fasth3/tt-metal/tt-project
-SHA=${1:?commit}; N=${2:-chain1094}; MAXJOBS=${3:-3}
-[ "$MAXJOBS" -le 3 ] || { echo "max jobs $MAXJOBS over 3"; exit 2; }
+SHA=${1:?commit}; N=${2:-chain1094}; MAXJOBS=${3:-4}
+[ "$MAXJOBS" -le 4 ] || { echo "max jobs $MAXJOBS over 4"; exit 2; }
 export FH_URGENT_TASK=t1094
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; rm -f "$M"
@@ -45,15 +47,19 @@ printf 'ID=t1094-%s\nTASK=t1094\nCONFIG=t1094-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%
 while ! all_done; do
   j=$(ran_all)
   [ "$j" -lt "$MAXJOBS" ] || { say "job cap $MAXJOBS reached: $(state)"; break; }
-  if [ "$j" -ge 1 ] && [ "$(count 'p1-*.safetensors')" -gt 0 ]; then
+  if [ "$j" -ge 2 ] && [ "$(count 'p1-*.safetensors')" -gt 0 ]; then
     n=0
-    if [ "$j" = 1 ]; then  # job 2 waits for hedgehog seed 42's start-frame upscales (both arms), 4 h at most
-      until { [ -e $OM/up-046-f-c4-s42.safetensors ] && [ -e $OM/up-030-f-c4-s42.safetensors ]; } || [ $n -ge 240 ]; do n=$((n + 1)); sleep 60; done
-    else                   # job 3 waits for every first pass to be upscaled, 8 h at most
-      until [ "$(pending_up)" = 0 ] || [ $n -ge 480 ]; do n=$((n + 1)); sleep 60; done
+    if [ "$j" = 2 ]; then  # job 3 goes the moment an alley upscale exists (it does not wait for the others), 4 h at most
+      until [ -e $OM/up-046-fl-ca-s6.safetensors ] || [ -e $OM/up-030-fl-ca-s6.safetensors ] || [ $n -ge 960 ]; do n=$((n + 1)); sleep 15; done
+      say "job 3 goes after $((n / 4)) min of waiting for the alley upscale: $(state)"
+    else                   # job 4 only when the measured alley two-pass clip is clearly steadier, after the upscales left
+      until [ -s $D/alley.verdict ] || [ $n -ge 120 ]; do n=$((n + 1)); sleep 60; done
+      v=$(head -1 $D/alley.verdict 2>/dev/null || true)
+      case "$v" in "clearly steadier"*) ;; *) say "no job 4: alley verdict is '${v:-not written after $n min}': $(state)"; break ;; esac
+      until [ "$(pending_up)" = 0 ] || [ $n -ge 240 ]; do n=$((n + 1)); sleep 60; done
+      say "job 4 goes (alley clip clearly steadier) after $n min: $(state)"
     fi
-    say "job $((j + 1)) goes after $n min of waiting for upscales: $(state)"
-    [ "$(count 'up-*.safetensors')" -gt 0 ] || { say "no upscaled latent after $n min (is cpu1094 running?): chain stops"; FAIL=15; break; }
+    [ "$(count 'up-*.safetensors')" -gt 0 ] || { say "no upscaled latent after the wait (is cpu1094 running?): chain stops"; FAIL=15; break; }
   fi
   CHAIN_JOB_EXIT=; CHAIN_JOB_STATUS=; CHAIN_JOB_ID=; started=0
   while [ $t -lt 30 ]; do  # one job that starts; a cancel or an expiry in the queue is no try
@@ -82,7 +88,7 @@ while ! all_done; do
   fi
   if [ $new = 1 ]; then
     say "$LABEL.$t job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT rc=$rc box=blx04: $(state)"
-    ttp note "task 1094 two-pass: blx04 job $CHAIN_JOB_ID (job $(ran_all) of at most 3) ended $(now), exit $CHAIN_JOB_EXIT ($CHAIN_JOB_STATUS): $(state). Mystic marker: $(cd $OM 2>/dev/null && cat done idle stopped 2>/dev/null | head -1 | cut -c1-160)" >> $D/$N.log 2>&1 || true
+    ttp note "task 1094 two-pass: blx04 job $CHAIN_JOB_ID (job $(ran_all) of at most 3; a 4th only if the alley clip is clearly steadier) ended $(now), exit $CHAIN_JOB_EXIT ($CHAIN_JOB_STATUS): $(state). Mystic marker: $(cd $OM 2>/dev/null && cat done idle stopped 2>/dev/null | head -1 | cut -c1-160)" >> $D/$N.log 2>&1 || true
     k=failure; { [ "$CHAIN_JOB_EXIT" = 0 ] || [ "$CHAIN_JOB_EXIT" = 7 ]; } && k=result
     ttp progress report $k --key t1094-$LABEL-$t "blx04 job $CHAIN_JOB_ID: exit=$CHAIN_JOB_EXIT status=$CHAIN_JOB_STATUS $(state)" >> $D/$N.log 2>&1 || true
   fi

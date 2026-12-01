@@ -98,3 +98,36 @@ RULE.txt (written 03:30 PST before any clip; never rewritten, only dated lines a
   the drivers were committed. Then only the chain ran and only RULE.txt was committed. The worker and the
   reference started at 04:43 PST; all scripts were committed right after. A correcting note went out.
 - Device job 1 of the chain is blx04 broker job 887 (submitted 04:41 PST).
+
+## Run 3974 (05:50-06:30 PST 12-01): new order (message id 2138 and the 06:07 PST update), job 894, new gates
+- Case order: alley start + last frame seed 6 (key fl-ca-s6) first, then hedgehog seed 42 (fl-c4-s42), then ex1,
+  the grocery store with a car (fl-c1-s42: our case 1 seed 42, the frames of tasks 1066/1082/1086; our prompt
+  differs from Chili's ex1 job only in the camera sentence). Hedgehog 43, the owl text rows, Turbo: left out
+  (say so in the table). Names now: kind `fl` (start + last frame); modes p1, 2p, ctl (8 dense Euler forwards),
+  d4 (4 dense forwards = dddd), 2s (trilinear path check: never exported, opened or measured).
+- AMENDMENT.txt (06:07 PST, beside RULE.txt and here; before any two-pass clip): controls are task 1066's 8-dense
+  anchor and task 1086's dddd clip in task 1086's crf 17 export
+  (/home/smarton/fasth3/private/streaming/shimmer-dense/clips/); "clearly steadier" = at or under 0.85x the
+  anchor on the whole frame and in the window; "worse" = over 1.10x on either; else "not clearly steadier".
+  Windows at 1344x768: alley 864,64 320x384; hedgehog 160,0 512x256; ex1: data/t1094/measures/shimmer-windows.json
+  {"c1": [x, y, w, h]}, placed on a still of an ex1 control (stills/<id>.f100.jpg, 64 px grid) before any ex1 clip
+  is measured (m1094.py skips ex1 clips until the file exists).
+- Job 894 (chain step all.2, 470 s, completed): all 6 first passes, the 2s path check, and both ex1 controls
+  (ctl-fl-c1-s42, d4-fl-c1-s42: ex1 had no crf 17 anchor or dddd clip on record). Jobs used: 887, 894.
+- Detached by run 3974: worker `cpu1094b` (cpu1094.sh; rc state/runs/3974/cpu1094b.rc) and chain `chain1094`
+  (rc state/runs/3974/chain1094.rc). Stop either only with `ttp detach --stop <name>`.
+  Worker: upscales one at a time in the order 046 alley, 030 alley, 046 hedgehog, 046 ex1, 030 hedgehog, 030 ex1
+  (about 9 min each; the upscaler file has no learned resize branch, so its network resizes its features
+  bilinearly in the middle, as the node does with this file: the "回退插值" line in cpu1094.log is that).
+  Exports and measures run only while t1094/measure.on exists (created 06:22 PST); they pause the upscale.
+  Chain: job 3 (all.3) is submitted the moment an alley upscale exists and renders what is upscaled at its
+  start, the alley first. Job 4 only if t1094/alley.verdict's first line starts "clearly steadier" (then after
+  the remaining upscales); else the chain ends. At most 4 jobs, 600 s each, never 1200.
+- m1094.py auto: stills of everything; shimmer of the alley controls, then the alley two-pass clips (046 first).
+  The first alley two-pass clip measured writes alley.verdict and first.ready and returns; the worker posts the
+  first-report note (`m1094.py first`: numbers, the AMENDMENT word, times, then first-look.txt if present and
+  first-extra.txt) and calls auto again for the rest (other cases' controls and Chili's clips only once that
+  case has a two-pass clip; `touch data/t1094/measures/all.on` and remove exports/.measured for everything).
+  Pairs: measures/pairs/<id>.vs-anchor.mp4 and .vs-dddd.mp4 (control left). bgstab against the anchor.
+- If the first alley clip is not clearly steadier: the note says so, the matrix is cut to clips already
+  rendered, no further job (the chain enforces it). Then: look on stills, fur windows (windows.json), TABLE.txt.

@@ -36,7 +36,7 @@ def main(out, exports):
     bad = 0
     for line in open(f"{out}/results.jsonl"):
         r = json.loads(line)
-        if not r.get("kept") or "crc32" not in r:
+        if not r.get("kept") or "crc32" not in r or r["name"].startswith("2s-"):  # 2s: the trilinear path check, not exported
             continue
         cid, raw = f"{tag}-{r['name']}", f"{out}/{r['name']}.yuv"
         if cid in have or not os.path.exists(raw):
