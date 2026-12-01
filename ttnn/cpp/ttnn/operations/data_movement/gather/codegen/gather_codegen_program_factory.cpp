@@ -38,14 +38,14 @@ constexpr const char* kReaderStreaming =
 constexpr const char* kWriterStreaming =
     "ttnn/cpp/ttnn/operations/data_movement/gather/codegen/kernels/gather_writer_streaming.cpp";
 
-// The device's STATIC per-core CB budget: the whole allocator-managed L1 window, with no regard for
+// The device's STATIC per-core DFB budget: the whole allocator-managed SRAM window, with no regard for
 // what is live in it.
 //
 // This is the only budget a routing gate may plan against. supported_by_codegen() is evaluated twice
 // in one dispatch -- ttnn::gather()'s router and
 // GatherCodegenDeviceOperation::validate_on_program_cache_miss -- with the op's own
 // create_output_tensors() in between, and those two sites are consistent with each other only
-// because the answer cannot move: budget the gate against live occupancy and an L1 output lowers the
+// because the answer cannot move: budget the gate against live occupancy and an SRAM output lowers the
 // ceiling between them, so routing admits the call and validate then TT_FATALs on the tensor it is
 // already committed to.
 uint64_t gather_static_l1(const Tensor& input_tensor) {
@@ -55,17 +55,17 @@ uint64_t gather_static_l1(const Tensor& input_tensor) {
     return ceiling > base ? ceiling - base : 0;
 }
 
-// The device's real per-core CB ceiling. Confined to the program factory, which reads it once per
+// The device's real per-core DFB ceiling. Confined to the program factory, which reads it once per
 // cache miss with nothing moving underneath it.
 //
-// L1 tensors are allocated downward from the top of L1 while static CBs stack upward from the
-// allocator base, so any live L1 buffer -- this call's own output when output_mem_config asks for
-// L1 -- is the true ceiling: Program::validate_circular_buffer_region rejects a CB region that
-// ends above the lowest occupied L1 address, so a plan built against the static budget alone would
+// SRAM tensors are allocated downward from the top of SRAM while static DFBs stack upward from the
+// allocator base, so any live SRAM buffer (this call's own output when output_mem_config asks for
+// BufferType::L1) is the true ceiling: ProgramImpl::validate_dataflow_buffer_region rejects a DFB region that
+// ends above the lowest occupied SRAM address, so a plan built against the static budget alone would
 // fail program creation instead of scaling down to one that fits.
 //
 // The frontier is read here at program-creation time and baked into the resulting program, so it
-// has to reach the program-cache key as well: validate_circular_buffer_region re-reads the frontier
+// has to reach the program-cache key as well: validate_dataflow_buffer_region re-reads the frontier
 // on every enqueue, cache hit included, and checks it against the region the cached program already
 // carries, so a plan cached under a clear frontier throws once anything lowers it.
 // GatherCodegenDeviceOperation::compute_program_hash therefore folds in the plan this budget
@@ -156,6 +156,12 @@ std::vector<std::pair<CoreCoord, uint32_t>> gather_assigned_cores(const CoreSpli
     return assigned;
 }
 
+// DataflowBufferSpec documents data_format_metadata as required only for DFBs bound to a compute
+// kernel. These DFBs are bound only to the data movement kernels, but those kernels call
+// get_tile_size(dfb::...). The value that get_tile_size returns is computed from
+// data_format_metadata when the kernels are compiled, and is stored in the kernel binary as a
+// constant. So get_tile_size needs data_format_metadata to give the real tile size, also when
+// only data movement kernels bind the DFB.
 DataflowBufferSpec make_tile_dfb(const DFBSpecName& dfb_name, const Tensor& tensor, uint32_t depth) {
     const tt::DataFormat data_format = tt::tt_metal::datatype_to_dataformat_converter(tensor.dtype());
     const uint32_t page_size = tensor.buffer()->aligned_page_size();
@@ -204,10 +210,10 @@ bool gather_interleaved_fits_l1(
     const uint64_t index_page = input_index_tensor.buffer()->aligned_page_size();
     const uint64_t output_page = input_page;
     const uint64_t footprint =
-        static_cast<uint64_t>(Wt_input) * input_page + index_page + gather_output_cb_tiles(Wt_index) * output_page;
+        static_cast<uint64_t>(Wt_input) * input_page + index_page + gather_output_dfb_tiles(Wt_index) * output_page;
     // Every term is checked, with no short-circuit for a narrow row: the gathered axis is the one
     // axis whose index extent is NOT bounded by the input extent, so a narrow row with a very wide
-    // index would clear any Wt_input floor while its gather_output_cb_tiles(Wt_index)-deep output DFB does not fit,
+    // index would clear any Wt_input floor while its gather_output_dfb_tiles(Wt_index)-deep output DFB does not fit,
     // and the row-buffered plan would fail DFB allocation instead of reaching the streaming one.
     return footprint <= gather_usable_l1(input_tensor);
 }
@@ -219,8 +225,8 @@ bool gather_min_plan_fits_l1(const Tensor& input_tensor, const Tensor& input_ind
     // native instead of failing during program creation.
     //
     // Budgeted against the STATIC window rather than the live one, because this is a routing gate
-    // (see gather_static_l1). The residual case that leaves -- a device whose live L1 cannot even
-    // seat these four pages -- has nothing to route to either: native's own CBs are fixed at
+    // (see gather_static_l1). The residual case that leaves (a device whose live SRAM cannot even
+    // seat these four pages) has nothing to route to either: native's own DFBs are fixed at
     // Wt_input input pages, so it fails the same allocation harder.
     const uint64_t input_page = input_tensor.buffer()->aligned_page_size();
     const uint64_t index_page = input_index_tensor.buffer()->aligned_page_size();
@@ -291,7 +297,7 @@ ttnn::device_operation::ProgramArtifacts GatherCodegenProgramFactoryInterleaved:
     spec.dataflow_buffers.push_back(make_tile_dfb(INPUT_DFB, in_t, geometry.Wt_input));
     spec.dataflow_buffers.push_back(make_tile_dfb(INDEX_DFB, index_t, 1));
     spec.dataflow_buffers.push_back(
-        make_tile_dfb(OUTPUT_DFB, output_tensor, gather_output_cb_tiles(geometry.Wt_index)));
+        make_tile_dfb(OUTPUT_DFB, output_tensor, gather_output_dfb_tiles(geometry.Wt_index)));
 
     spec.tensor_parameters.push_back(TensorParameter{
         .unique_id = INPUT,
@@ -306,8 +312,8 @@ ttnn::device_operation::ProgramArtifacts GatherCodegenProgramFactoryInterleaved:
         .spec = output_mesh_tensor.tensor_spec(),
     });
 
-    // The reader is the only kernel that touches the index DFB: it fills it from memory and then
-    // reads it, so it is bound as both producer and consumer.
+    // Only the reader touches the index DFB: the reader fills the index DFB from memory and then
+    // reads the index DFB, so the reader is bound to the index DFB as both producer and consumer.
     spec.kernels.push_back(KernelSpec{
         .unique_id = READER,
         .source = kReaderInterleaved,
@@ -386,7 +392,7 @@ ttnn::device_operation::ProgramArtifacts GatherCodegenProgramFactoryInterleaved:
                 {"Wt_input", geometry.Wt_input},
                 {"Wt_index", geometry.Wt_index},
                 {"num_cores", split.num_cores},
-                {"OUT_DFB_DEPTH", gather_output_cb_tiles(geometry.Wt_index)},
+                {"OUT_DFB_DEPTH", gather_output_dfb_tiles(geometry.Wt_index)},
                 {"WRITE_BATCH", kGatherWriteBatchTiles},
             },
         .runtime_arg_schema = {.runtime_arg_names = {"core_loop_count", "core_id"}},
@@ -400,8 +406,7 @@ ttnn::device_operation::ProgramArtifacts GatherCodegenProgramFactoryInterleaved:
     });
 
     // Per-core RT follows the ORDINAL convention: a sequential counter over assigned cores in
-    // gather_assigned_cores() order, NOT the per-core work offset. Kernel ABI:
-    // reader {core_loop_count = n, tile_width, tile_height, core_id}, writer {core_loop_count = n, core_id}.
+    // gather_assigned_cores() order, NOT the per-core work offset.
     KernelRunArgs reader_run_args{.kernel = READER};
     KernelRunArgs writer_run_args{.kernel = WRITER};
     uint32_t id = 0;
@@ -468,7 +473,7 @@ ttnn::device_operation::ProgramArtifacts GatherCodegenProgramFactoryTiled::creat
     spec.dataflow_buffers.push_back(make_tile_dfb(INPUT_DFB, in_t, geometry.Wt_input));
     spec.dataflow_buffers.push_back(make_tile_dfb(INDEX_DFB, index_t, 1));
     spec.dataflow_buffers.push_back(
-        make_tile_dfb(OUTPUT_DFB, output_tensor, gather_output_cb_tiles(geometry.Wt_index)));
+        make_tile_dfb(OUTPUT_DFB, output_tensor, gather_output_dfb_tiles(geometry.Wt_index)));
 
     spec.tensor_parameters.push_back(TensorParameter{
         .unique_id = INPUT,
@@ -483,8 +488,8 @@ ttnn::device_operation::ProgramArtifacts GatherCodegenProgramFactoryTiled::creat
         .spec = output_mesh_tensor.tensor_spec(),
     });
 
-    // The reader is the only kernel that touches the index DFB: it fills it from memory and then
-    // reads it, so it is bound as both producer and consumer.
+    // Only the reader touches the index DFB: the reader fills the index DFB from memory and then
+    // reads the index DFB, so the reader is bound to the index DFB as both producer and consumer.
     spec.kernels.push_back(KernelSpec{
         .unique_id = READER,
         .source = kReaderTiled,
@@ -561,7 +566,7 @@ ttnn::device_operation::ProgramArtifacts GatherCodegenProgramFactoryTiled::creat
             {
                 {"Wt_input", geometry.Wt_input},
                 {"Wt_index", geometry.Wt_index},
-                {"OUT_DFB_DEPTH", gather_output_cb_tiles(geometry.Wt_index)},
+                {"OUT_DFB_DEPTH", gather_output_dfb_tiles(geometry.Wt_index)},
                 {"WRITE_BATCH", kGatherWriteBatchTiles},
             },
         .runtime_arg_schema = {.runtime_arg_names = {"start", "n"}},
@@ -576,7 +581,6 @@ ttnn::device_operation::ProgramArtifacts GatherCodegenProgramFactoryTiled::creat
 
     // Per-core RT is the CONTIGUOUS [start, n) output-tile range, unlike Interleaved/Streaming's
     // core ordinal.
-    // Kernel ABI: reader {start, n, tile_width, tile_height}, writer {start, n}.
     KernelRunArgs reader_run_args{.kernel = READER};
     KernelRunArgs writer_run_args{.kernel = WRITER};
     uint32_t start = 0;
@@ -659,8 +663,8 @@ ttnn::device_operation::ProgramArtifacts GatherCodegenProgramFactoryStreaming::c
         .spec = output_mesh_tensor.tensor_spec(),
     });
 
-    // The reader is the only kernel that touches the index DFB: it fills it from memory and then
-    // reads it, so it is bound as both producer and consumer.
+    // Only the reader touches the index DFB: the reader fills the index DFB from memory and then
+    // reads the index DFB, so the reader is bound to the index DFB as both producer and consumer.
     spec.kernels.push_back(KernelSpec{
         .unique_id = READER,
         .source = kReaderStreaming,

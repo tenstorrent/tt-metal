@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Gather reader – streaming mode (NCRISC).
-// For large Wt_input where the full input row cannot fit in L1 alongside a
+// For large Wt_input where the full input row cannot fit in SRAM alongside a
 // Wt_index-deep output DFB (see _interleaved_fits_l1).
 //
 // Work is split by Wt_index across cores (not Ht like the row-buffered mode).
@@ -17,9 +17,9 @@
 //      - Otherwise skip
 //   3. Push completed output tile
 //
-// The scan is repeated once per block, so chunk_tiles -- as many input pages as
-// L1 affords -- is what separates this from the row-buffered reader's single
-// scan. It still trades bandwidth (re-reading the row per index tile) for L1.
+// The scan is repeated once per block, so chunk_tiles (as many input pages as
+// SRAM affords) is what separates this from the row-buffered reader's single
+// scan. It still trades bandwidth (re-reading the row per index tile) for SRAM.
 
 #include "codegen_gather_common.hpp"
 #include "api/dataflow/dataflow_api.h"

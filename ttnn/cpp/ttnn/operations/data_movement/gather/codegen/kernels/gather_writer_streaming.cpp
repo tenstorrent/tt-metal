@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Gather writer – streaming mode (BRISC).
-// For large Wt_input where the full input row cannot fit in L1 alongside a
+// For large Wt_input where the full input row cannot fit in SRAM alongside a
 // Wt_index-deep output DFB (see _interleaved_fits_l1).
 //
 // Work is split by Wt_index across cores. Each core processes a strided

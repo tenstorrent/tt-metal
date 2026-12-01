@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Gather reader (NCRISC): reads index tiles from DRAM, performs element-level
-// L1 gather from input data (already loaded by writer into dfb::input),
+// SRAM gather from input data (already loaded by writer into dfb::input),
 // and pushes output tiles to dfb::output for the writer to flush to DRAM.
 //
 // dim=-1 path: each "row" is one tile-row (Ht index). For each row the writer
@@ -99,7 +99,7 @@ void kernel_main() {
                                 const uint32_t global_index = get_value_from_tile(index_l1, count, index_df_size);
 
                                 // Bound reads to dfb::input's allocated Wt_input tiles to prevent
-                                // an out-of-bounds L1 load (#55819). Invalid-index output remains
+                                // an out-of-bounds SRAM load (#55819). Invalid-index output remains
                                 // unspecified, including reads of logical input padding. Streaming
                                 // instead skips indices that do not match the current chunk.
                                 // The pow2 form folds to a constant at Wt_input == 1, where the compare

@@ -17,13 +17,13 @@ To improve performance of both reader and writer kernels the work has been split
 save output data.
 
 Reader:
-    * Reads input index tensor data from DRAM and writes it to L1 dataflow buffer.
+    * Reads input index tensor data from DRAM and writes it to an SRAM dataflow buffer.
     * Performs calculation on indexes to get the correct value from input tensor indexes.
-    * Writes values to output L1 dataflow buffer.
+    * Writes values to the output SRAM dataflow buffer.
 
 Writer:
-    * Reads input tensor values from DRAM to L1.
-    * Write output values from L1 to DRAM.
+    * Reads input tensor values from DRAM to SRAM.
+    * Write output values from SRAM to DRAM.
 */
 void kernel_main() {
     // Runtime args

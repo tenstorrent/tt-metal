@@ -113,6 +113,12 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowSingleC
     ProgramSpec spec;
     spec.name = "gather_single_row_single_core";
 
+    // DataflowBufferSpec documents data_format_metadata as required only for DFBs bound to a compute
+    // kernel. These DFBs are bound only to the data movement kernels, but those kernels call
+    // get_tile_size(dfb::...). The value that get_tile_size returns is computed from
+    // data_format_metadata when the kernels are compiled, and is stored in the kernel binary as a
+    // constant. So get_tile_size needs data_format_metadata to give the real tile size, also when
+    // only data movement kernels bind the DFB.
     spec.dataflow_buffers.push_back(DataflowBufferSpec{
         .unique_id = INPUT_TENSOR_DFB,
         .entry_size = input_tensor_tile_size,
@@ -145,8 +151,8 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowSingleC
         .spec = output_mesh_tensor.tensor_spec(),
     });
 
-    // The reader is the only kernel that touches the index DFB: it fills it from memory and then
-    // reads it, so it is bound as both producer and consumer.
+    // Only the reader touches the index DFB: the reader fills the index DFB from memory and then
+    // reads the index DFB, so the reader is bound to the index DFB as both producer and consumer.
     spec.kernels.push_back(KernelSpec{
         .unique_id = READER,
         .source = kReaderSingle,
@@ -349,6 +355,12 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowMultiCo
     spec.name = "gather_single_row_multi_core";
     constexpr uint32_t buffer_scale_factor = 2;
 
+    // DataflowBufferSpec documents data_format_metadata as required only for DFBs bound to a compute
+    // kernel. These DFBs are bound only to the data movement kernels, but those kernels call
+    // get_tile_size(dfb::...). The value that get_tile_size returns is computed from
+    // data_format_metadata when the kernels are compiled, and is stored in the kernel binary as a
+    // constant. So get_tile_size needs data_format_metadata to give the real tile size, also when
+    // only data movement kernels bind the DFB.
     spec.dataflow_buffers.push_back(DataflowBufferSpec{
         .unique_id = INPUT_TENSOR_DFB,
         .entry_size = input_tensor_tile_size,
@@ -381,8 +393,8 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowMultiCo
         .spec = output_mesh_tensor.tensor_spec(),
     });
 
-    // The reader is the only kernel that touches the index DFB: it fills it from memory and then
-    // reads it, so it is bound as both producer and consumer.
+    // Only the reader touches the index DFB: the reader fills the index DFB from memory and then
+    // reads the index DFB, so the reader is bound to the index DFB as both producer and consumer.
     spec.kernels.push_back(KernelSpec{
         .unique_id = READER,
         .source = kReaderMulti,
@@ -604,8 +616,8 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowSingl
         .spec = output_mesh_tensor.tensor_spec(),
     });
 
-    // The reader is the only kernel that touches the index DFB: it fills it from memory and then
-    // reads it, so it is bound as both producer and consumer.
+    // Only the reader touches the index DFB: the reader fills the index DFB from memory and then
+    // reads the index DFB, so the reader is bound to the index DFB as both producer and consumer.
     spec.kernels.push_back(KernelSpec{
         .unique_id = READER,
         .source = kReaderRmSingle,
@@ -838,8 +850,8 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowMulti
         .spec = output_mesh_tensor.tensor_spec(),
     });
 
-    // The reader is the only kernel that touches the index DFB: it fills it from memory and then
-    // reads it, so it is bound as both producer and consumer.
+    // Only the reader touches the index DFB: the reader fills the index DFB from memory and then
+    // reads the index DFB, so the reader is bound to the index DFB as both producer and consumer.
     spec.kernels.push_back(KernelSpec{
         .unique_id = READER,
         .source = kReaderRmMulti,

@@ -35,7 +35,7 @@ void kernel_main() {
     // range, so no row is ever derived from a core ordinal.
     constexpr uint32_t Wt_input = get_arg(args::Wt_input);
     constexpr uint32_t Wt_index = get_arg(args::Wt_index);
-    // Both come from gather_output_cb_tiles()/kGatherWriteBatchTiles, the same values the factory
+    // Both come from gather_output_dfb_tiles()/kGatherWriteBatchTiles, the same values the factory
     // sizes dfb::output with; the Phase 2 wrap clamp below is only correct against the real depth.
     constexpr uint32_t OUT_DFB_DEPTH = get_arg(args::OUT_DFB_DEPTH);
     constexpr uint32_t WRITE_BATCH = get_arg(args::WRITE_BATCH);

@@ -16,13 +16,13 @@ To improve performance of both reader and writer kernels the work has been split
 save output data.
 
 Reader:
-    * Reads input index tensor data from DRAM and writes it to L1 dataflow buffer.
+    * Reads input index tensor data from DRAM and writes it to an SRAM dataflow buffer.
     * Performs calculation on indexes to get the correct value from input tensor indexes.
-    * Writes values to output L1 dataflow buffer.
+    * Writes values to the output SRAM dataflow buffer.
 
 Writer:
-    * Reads input tensor values from DRAM to L1.
-    * Write output values from L1 to DRAM.
+    * Reads input tensor values from DRAM to SRAM.
+    * Write output values from SRAM to DRAM.
 
 --- Algorithm description ---
 
@@ -41,11 +41,11 @@ Output_tensor will have the same shape as index.
 the input_index_tensor.
     - Wt_input represents the number of tiles in the last dimension of the input tensor.
     - Wt_index represents the number of tiles in the last dimension of the input index tensor.
-    - A full row of tiles of input tensor (size `Wt_input`) is read from DRAM into L1 memory.
+    - A full row of tiles of input tensor (size `Wt_input`) is read from DRAM into SRAM.
     - One tile in the output buffer is reserved for each tile in the input index tensor.
 
 2. **Computation mechanism**:
-    - Tiles from Wt_index are read from L1 memory one by one.
+    - Tiles from Wt_index are read from SRAM one by one.
     - For each index tile the one output tile is reserved in the output buffer.
     - Algorithm iterates over the values in the index tile (`global_index`) - these values represents the indexes of the
 values in the input tensor that should be gathered.
@@ -78,7 +78,8 @@ cores process multiple rows.
     - This ensures efficient utilization of all cores and minimizes idle time during computation.
 
 5. **Final Steps**:
-    - Once the appropriate value is read from input tensor dataflow buffer they are placed in the output tensor L1.
+    - Once the appropriate value is read from input tensor dataflow buffer they are placed in the output dataflow
+buffer in SRAM.
     - The output data is then written back to DRAM.
 
 ### Example:
@@ -107,7 +108,7 @@ Calculation of each row:
         - Read the value from the input tensor tile using the calculated local index.
         - Write the gathered value to the output tensor tile at the reserved location.
   3. **Data Saving**:
-      - Output tiles are saved from L1 to DRAM.
+      - Output tiles are saved from SRAM to DRAM.
  */
 void kernel_main() {
     // Runtime args
