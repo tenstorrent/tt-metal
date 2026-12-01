@@ -35,7 +35,10 @@ std::tuple<bool, bool> get_inner_hw_overpadded(
 // width. An ND-sharded tensor keeps the given padded width, rounded up to a multiple of the shard width: an unrelated
 // width alignment would be combined with the shard width by lcm, which can be many times either.
 void pad_row_major_width_to_shard(
-    ttsl::SmallVector<uint32_t>& values, const PageConfig& page_config, const MemoryConfig& memory_config) {
+    ttsl::SmallVector<uint32_t>& values,
+    const PageConfig& page_config,
+    const MemoryConfig& memory_config,
+    uint32_t logical_width) {
     if (page_config.get_layout() != Layout::ROW_MAJOR || !memory_config.is_sharded() || values.empty()) {
         return;
     }
@@ -44,13 +47,19 @@ void pad_row_major_width_to_shard(
         "MemoryConfig must have Shard Spec specified for sharded memory layout");
     if (memory_config.shard_spec().has_value()) {
         const uint32_t shard_width = memory_config.shard_spec()->shape[1];
-        // Padding to the shard width must not shrink the given width: that would drop the caller's padding.
-        TT_FATAL(
-            values.back() <= shard_width,
-            "The padded width {} of a 2D-sharded ROW_MAJOR tensor is wider than its shard width {}, which it is padded "
-            "to",
-            values.back(),
-            shard_width);
+        // The tensor is padded to the next multiple of the shard width, which must not drop the caller's padding. A
+        // zero shard width is rejected when the layout is validated.
+        if (shard_width != 0) {
+            const uint32_t padded_width = tt::round_up(logical_width, shard_width);
+            TT_FATAL(
+                values.back() <= padded_width,
+                "The padded width {} of a 2D-sharded ROW_MAJOR tensor is wider than {}, the next multiple of its shard "
+                "width {} after its width {}",
+                values.back(),
+                padded_width,
+                shard_width,
+                logical_width);
+        }
         values.back() = shard_width;
     } else {
         values.back() = tt::round_up(values.back(), memory_config.nd_shard_spec()->shard_shape[-1]);
@@ -96,7 +105,7 @@ Alignment legacyShapeToAlignment(
             values[alignment_size - 2] =
                 height_overpadded ? legacy_padded_shape[-2] : page_config.get_tile().get_height();
         }
-        pad_row_major_width_to_shard(values, page_config, memory_config);
+        pad_row_major_width_to_shard(values, page_config, memory_config, logical_shape[-1]);
         Alignment result(std::move(values));
         return result;
     }
@@ -121,7 +130,7 @@ Alignment legacyShapeToAlignment(
             value = 1;
         }
     }
-    pad_row_major_width_to_shard(values, page_config, memory_config);
+    pad_row_major_width_to_shard(values, page_config, memory_config, logical_shape[-1]);
 
     Alignment result(std::move(values));
     return result;
