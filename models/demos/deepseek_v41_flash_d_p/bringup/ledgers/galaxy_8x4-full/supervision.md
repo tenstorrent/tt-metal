@@ -1283,3 +1283,11 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   capped. Cross-branch tool: tests/test_cross_branch.py (records under /scratch/$USER/bringup/deepseek_v41_flash_d_p/
   cross_branch/; latest mb_p9_*, final_bt_*).
 - 14:2x OWNER: let HG.1 finish, reset after.
+- 14:59 HG.1 PASS -> 55193dd19a4 (measurement only; results/HG.1_report.md): history_gather "spikes" are the rt
+  profiler's booking of gathers on the gather_hide sub-device (DS41-331): frequent (18-30 % of profiled long-rung runs),
+  zero relation to the wall (corr -0.30..+0.29); indexer_keys 0 spikes in 320 runs; no big wall outliers in 160 timed
+  chunks (host monitor: nothing to correlate). REAL: exposed history gathers (device clock stamps) 7.8 ms a chunk at
+  4x2k 1M, 5.8 at 4x1792s 786k, 1.0 at 131k, steady; half in layer 1's region, rest L5 / L2 / L9 / L3 beside the
+  DRAM-bound index-key work: the likely reason packed walls did not take Phase 1's device gains. NEXT (after the reset):
+  dump gather_hide.LAST_PLAN per region next to the stamps, then A/B (a) plan beside-DRAM regions at the slower rate,
+  (b) move layer 1's pieces to attention-phase regions, (c) gather the overrun serially. Runner stopped; node ready to reset.
