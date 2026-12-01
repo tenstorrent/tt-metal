@@ -1300,9 +1300,12 @@ def test_riscv_pmc_more_cores(monkeypatch, tmp_path):
 
     test_riscv_pmc_more_cores launches a timestamped-events kernel twice on every idle ethernet core. Without
     TT_METAL_PROFILE_RISCV_PMC the host does not read those cores, so the log has no idle firmware zone and no
-    capture marker. With it, each idle core has one capture per launch, the selects are echoed and
-    0 < minstret <= mcycle. Active ethernet cores are ignored."""
+    capture marker. With it, each idle core has one capture per launch, the selects are echoed,
+    0 < minstret <= mcycle, counter 3 (instructions retired) tracks minstret and counter 4 (stores) is non-zero.
+    Active ethernet cores are ignored."""
     from tracy import perf_counter_analysis
+
+    sys.path.insert(0, os.path.join(str(TT_METAL_HOME), "tt_metal", "tt-llk", "tools", "python"))
     from tt_llk_perf import riscv_pmc
 
     if os.getenv("ARCH_NAME") != "blackhole":
@@ -1310,7 +1313,7 @@ def test_riscv_pmc_more_cores(monkeypatch, tmp_path):
 
     LAUNCHES = 2
     SKIP_EXIT_CODE = 77  # test_riscv_pmc_more_cores.cpp: no idle ethernet cores
-    EV3, EV4 = 0x10110111, 0xA0000000
+    EV3, EV4 = 0x80000, 0xD00000  # EX_INST_RET, LS_STORE_OP
     idle_count_file = tmp_path / "idle_cores"
 
     def run(pmc_selects):
@@ -1350,9 +1353,15 @@ def test_riscv_pmc_more_cores(monkeypatch, tmp_path):
     assert len(idle_cores) == launched, f"{len(idle_cores)} of {launched} idle ethernet cores are read"
     markers = markers[[(x, y) in idle_cores for x, y in zip(markers["core_x"], markers["core_y"])]]
     assert len(markers) == launched * LAUNCHES, "one capture per idle core and launch"
-    assert set(markers["event3"]) == {riscv_pmc.event_label("blackhole", "baby", EV3)}
-    assert set(markers["event4"]) == {riscv_pmc.event_label("blackhole", "baby", EV4)}
+    label3 = riscv_pmc.event_label("blackhole", "baby", EV3)
+    label4 = riscv_pmc.event_label("blackhole", "baby", EV4)
+    assert set(markers["event3"]) == {label3}
+    assert set(markers["event4"]) == {label4}
     assert ((markers["minstret"] > 0) & (markers["minstret"] <= markers["mcycle"])).all()
+    retired = markers[f"riscv_{label3.lower()}_per_instr_ratio"]
+    assert retired.between(0.9, 1.1).all(), f"mhpmcounter3 does not track minstret: {list(retired)}"
+    stores = markers[f"riscv_{label4.lower()}_per_instr_ratio"]
+    assert (stores > 0).all(), "mhpmcounter4 counted no stores in the kernel loop"
 
 
 def test_noc_event_profiler_linked_multicast_hang():
