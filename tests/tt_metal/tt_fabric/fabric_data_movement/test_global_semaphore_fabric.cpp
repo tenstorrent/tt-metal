@@ -17,17 +17,17 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/context/metal_env.hpp>
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/experimental/mock_device/mock_device.hpp>
-#include <tt-metalium/global_semaphore.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
@@ -154,8 +154,8 @@ tt::tt_metal::Program MakeMetal2Receiver(
     });
     args.global_semaphore_args = {{GlobalSemaphoreParamName{"remote"}, std::cref(sem)}};
 
-    Program program = tt::tt_metal::experimental::MakeProgramFromSpec(mesh_device, spec);
-    tt::tt_metal::experimental::SetProgramRunArgs(program, args);
+    Program program(mesh_device, spec);
+    program.set_program_run_args(args);
     return program;
 }
 
@@ -337,7 +337,7 @@ TEST_P(GlobalSemaphoreFabricJITTest, CPU_GlobalSemaphoreFabricJITSmoke) {
         kernel.compiler_options.defines.insert({"FABRIC_2D", "1"});
     }
     auto& mesh_device = devices_.at(0);
-    tt::tt_metal::Program program = tt::tt_metal::experimental::MakeProgramFromSpec(
+    tt::tt_metal::Program program(
         *mesh_device, MakeMetal2Spec("global_semaphore_fabric_smoke", std::move(kernel), CoreCoord{0, 0}));
     EXPECT_NO_THROW(program.impl().compile(mesh_device.get()));
 }

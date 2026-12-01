@@ -19,8 +19,10 @@ Make sweeps comparable, in this priority order:
 Never edit one architecture's sweep only to make another's comparison look
 identical. Never invent an axis or op the other ISA cannot run.
 
-Related: `perf-test` (the one-kernel, one-runner contract this skill checks),
-`quasar-test-coverage` (choose the Quasar functional sweep),
+Read `test-development` first for the overall test-change workflow. Related:
+`functional-test` (author the functional side and classify unmatched
+functions), `perf-test` (the one-kernel, one-runner contract this skill
+checks), `quasar-test-coverage` (choose the Quasar functional sweep), and
 `perf-report` (run a sweep). Cross-architecture specifics are in
 [references/bh-vs-qsr.md](references/bh-vs-qsr.md), with a worked example in
 [references/bh-vs-qsr-binary-sfpu.md](references/bh-vs-qsr-binary-sfpu.md).
@@ -42,11 +44,23 @@ fixed inside a `PerfConfig` call: read the code for those (`perf-test`,
 - Cross-architecture files: `--cross-arch LEFT RIGHT --kind perf` or
   `--kind func`. Quasar stems drop a trailing `_quasar`. Wormhole and
   Blackhole share files, which are imported once per `CHIP_ARCH`.
-- Functions: strip `test_perf_`, `test_` or `perf_`, then a trailing
-  `_quasar`. One lumped wrapper cannot pair with several functional families;
-  split it.
+- Functions: strip `test_perf_`, `perf_test_`, `test_` or `perf_`, then a
+  trailing `_quasar` and `_perf` or `_test`. One lumped wrapper cannot pair
+  with several functional families; split it.
 - `CROSS_ARCH_FUNCTION_EXCEPTIONS` pairs a function that lives in a different
-  module on the other side.
+  module on the other side. Use it only for that. Two modules of one op whose
+  stems differ (`pack_dest_bank` against `pack_l1_acc`) are a naming bug: rename
+  the module (`perf-test`, "Renames").
+- A same-architecture `perf_<stem>.py` with no `test_<stem>.py`, whose
+  measured program lives only in `test_<different_stem>.py`, is a naming
+  defect, not a comparer exception. Split or rename the functional module so
+  directory discovery pairs it. Importing a shared runner or helper from
+  another module is fine when the same-stem functional module exists.
+- An explicitly named `perf_<op>_phases.py` phase microbenchmark is outside
+  functional/perf comparison. List it as intentionally perf-only; do not add
+  a fake functional file or patch discovery to hide it.
+- `perf_block_max8.py` is the concrete paired module;
+  `perf_block_max8_phases.py` is its intentionally unmatched phase benchmark.
 
 **Axes**
 
@@ -57,9 +71,11 @@ fixed inside a `PerfConfig` call: read the code for those (`perf-test`,
   `formats_dest_acc.formats.input` and never meet. Tuples flatten to type
   names (`str`, `MathOperation`), which collide across ops. Unbundle the test
   axes; do not special-case a dataclass in the comparer.
-- The comparer joins `math_op` with `mathop`, and splits a tuple axis whose
-  name is exactly the other side's axes (`dest_sync_dest_acc`) when each slot
-  has the same type. It does not read schema `aliases`.
+- The comparer joins axes by exact name; `AXIS_ALIASES` is empty (a spelling
+  mismatch is fixed in the test, see the table below). It splits a tuple axis whose name is exactly
+  the other side's axes (`dest_sync_dest_acc`) when each slot has the same
+  type. It does not read schema `aliases`; those serve the perf gate
+  (`perf-regression-check`).
 - Ignored: only the measurement axes `run_types`, `loop_factor`,
   `iterations`, `is_perf`. Everything else is coverage.
 
@@ -80,6 +96,7 @@ and reloads already-imported modules. Pass Quasar paths as
    | Functional-only value | perf has no tilize | share the sweep (`perf-test`, "Python") |
    | Functional-only axis that changes the MOP | `num_faces` swept only in functional | share it; perf must measure each MOP functional checks |
    | Perf-only packaging | a shared sweep multiplied by the run types is too big | narrow in the perf module, as below |
+   | Same axis, different spelling | `math_op` against `mathop`, `reduce_pool` against `pool_type` | rename in the test (`perf-test`, "Canonical axis names"); never alias in the comparer |
    | Documented perf generator | Quasar `PERF_TILE_SIZES`, `DestSync.Half` | keep; it is the architecture's documented narrowing |
    | Functional-only axis | `runtime(...)` axes such as `tile_indices`, edge stimuli | keep; not a separate MOP |
 
@@ -104,6 +121,15 @@ A keyword after `**FLOAT_SWEEP` for a key the dict already holds raises
 assertion. Pin a perf axis that the kernel ignores (for example
 `approx_mode=No` for kernels that never read it) instead of multiplying
 builds by it.
+
+### Unbundling an existing generator
+
+A generator that returns a list of tuples becomes flat axes with
+`helpers.param_config.flat_axes(names, combinations)`:
+`@parametrize(**flat_axes(NAMES, COMBOS))`. The cross product equals the
+original list as a set of cases; the order can differ, because cases are grouped
+by first-seen value. Columns wrapped in `runtime()` stay runtime-only. Prefer a
+callable axis (`dest_acc=lambda formats: ...`) when the dependency is simple.
 
 ## Commands
 
