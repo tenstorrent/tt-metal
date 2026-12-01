@@ -2,10 +2,10 @@
 
 Times PST, 2026-11-30. Run folder of the first run: tt-project/state/runs/3876.
 
-## State at 19:50 PST
+## State at 20:00 PST
 
 - Rule: /home/smarton/fasth3/private/streaming/cuts/RULE.txt (19:02 PST, read-only, sha256 a804acaa...051c0a). Never rewritten.
-- Windows: tt-project/t1066/windows.json, placed 19:50 PST on the controls' frame-100 grids before any measure was computed.
+- Windows: tt-project/t1066/windows.json, placed about 19:46 PST on the controls' frame-100 grids before any measure was computed.
 - Low-res cells (lowres1-10s, lowres2-10s, lowres1-4s, lowres2-4s, sol8-lowres2-10s): not runnable: no code path
   (the pipeline skips low-res first forwards on any job with a start or last frame). Coordinator took this as the
   plan change at 19:01 PST. The build was sized in a note at 19:08 PST and is not built here.
@@ -17,15 +17,19 @@ Times PST, 2026-11-30. Run folder of the first run: tt-project/state/runs/3876.
   - b = job 788 (ended 0, 19:44 PST): on serving's rung 77824: fl8-dense 17.46 s, fl8-sol3 14.86 s (saves 2.59 s),
     fl4-ctl-10s 9.29 s, fl4-ctl-4s 4.23 s (n=3; the alley clip packed to rung 36864 and compiled programs, 10.46 s,
     left out and named).
-  - c = job 792 (queued 19:45 PST): worker env H3_SOL_DENSE_STEPS=2: s8-sol2, fl8-sol2 (ddssssss).
-  - v32 (after c): pipeline built with H3_VAE_TILE_OVERLAP=32: fl4-v32-10s, fl4-v32-4s (both 4 s rungs warmed),
+  - c = job 792 (ended 0, 19:51 PST): worker env H3_SOL_DENSE_STEPS=2 (ddssssss): s8-sol2 13.97 s (saves 2.85 s
+    against s8-dense, 0.28 s against s8-sol3), fl8-sol2 14.62 s (saves 2.84 s against fl8-dense, 0.24 s against
+    fl8-sol3).
+  - v32 = job 795 (queued 19:53 PST, running 19:57 PST): pipeline built with H3_VAE_TILE_OVERLAP=32: fl4-v32-10s, fl4-v32-4s (both 4 s rungs warmed),
     fl8-sol3-v32. Same seeds, so the decode input should equal the control's (the table says on how many clips).
 - Chain: `ttp detach` name chain1066b (rc and log in runs/3876), script chain1066.sh, labels "b c v32"; state in
   tt-project/t1066/chain1066.state (a relaunch adopts a submitted job); end marker tt-project/t1066/chain1066.done.
   After each job it posts the stage table as a `result:` note (table1066.py note).
 - Audio decode is untraced in the driver: 0.39 s a clip against 0.06 s as served. Same in every arm; totals are
   about 0.33 s above serving's.
-- Quality: after1066.sh (detached as after1066; early pass early1066 over jobs a and b to find scorer faults):
+- Quality: after1066.sh (detached as after1066; the early pass early1066 was stopped at 19:53 PST after it proved
+  export, lists and the whole-frame measure; the other stages are tested on two clips by test1066.sh, detached as
+  test1066b, into /home/smarton/fasth3/data/t1066/tmp/testdest with T1066_DEST and T1066_ONLY):
   export (lossless) -> lists -> VBench through fasth3-score -> measure -> bg -> pairs -> sheets -> judge -> a
   `result:` note. Every stage holds while a t1065 or t1066 timing job runs and resumes from disk.
   Output: /home/smarton/fasth3/private/streaming/cuts/ (TABLE.txt, verdict.json, index.html, pairs/, sheets/, clips/).

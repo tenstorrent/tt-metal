@@ -1,5 +1,5 @@
 {
- "placed": "19:50 PST 2026-11-30 on the controls' frame-100 stills under the 96 px grid (cuts/grids/grid-<control>.png, half size), before any measure of any clip was read or computed; by AI on those stills. fur = 96x96 on the hedgehog's belly (case 4) and the owl's left cheek (case 1); face = 192x192 around the person in the alley (case a seed 6), who is about 80 px tall there.",
+ "placed": "about 19:46 PST 2026-11-30 on the controls' frame-100 stills under the 96 px grid (cuts/grids/grid-<control>.png, half size), before any measure of any clip was read or computed; by AI on those stills. fur = 96x96 on the hedgehog's belly (case 4) and the owl's left cheek (case 1); face = 192x192 around the person in the alley (case a seed 6), who is about 80 px tall there.",
  "fur": {
   "s8-dense-c4-s42": [288, 480, 96, 96],
   "s8-dense-c4-s43": [288, 480, 96, 96],

@@ -38,7 +38,8 @@ if (HERE / "shim" / "ffmpeg").exists():  # every ffmpeg started below (the tools
 SHA = "8f79ff9811f4"
 DATA = Path("/home/smarton/fasth3/data/t1066")
 EXP = DATA / "exports"
-DEST = Path("/home/smarton/fasth3/private/streaming/cuts")
+DEST = Path(os.environ.get("T1066_DEST") or "/home/smarton/fasth3/private/streaming/cuts")  # T1066_DEST: a test's own folder
+VBLIST = (DEST if os.environ.get("T1066_DEST") else Path("/home/smarton/fasth3/data/t1066")) / "vbench.list"
 TOOLS = Path("/home/smarton/chat-run")
 LABELS = ("a", "b", "c", "v32", "lofi")
 W, H = 1344, 768
@@ -76,6 +77,8 @@ def records():
         for r in rows(d / "results.jsonl"):
             if r.get("warm_up") or r.get("error") or not (d / f"{r['name']}.yuv").exists():
                 continue
+            if os.environ.get("T1066_ONLY") and not re.search(os.environ["T1066_ONLY"], r["name"]):
+                continue  # a test of the stages on a few clips
             if label == "a" and r.get("kind") == "fl":
                 continue  # padded to rung 120320, not serving's 77824: label b repeats these arms and owns the names
             r["stem"], r["dir"], r["key"] = re.sub(r"-c[0-9a-z]+-s\d+$", "", r["name"]), d, f"c{r['case']}-s{r['seed']}"
@@ -302,7 +305,7 @@ def lists():
         if d is not None and d["name"] != name and r["frames"] == d["frames"] and (EXP / f"{d['name']}.mp4").exists():
             bg.append((str(EXP / f"{d['name']}.mp4"), f"{name} {EXP / (d['name'] + '.mp4')} {p}"))
     (DEST / "bg-pairs.txt").write_text("\n".join(x for _, x in sorted(bg)) + "\n")
-    (DATA / "vbench.list").write_text("\n".join(vb) + "\n")
+    VBLIST.write_text("\n".join(vb) + "\n")
     print(f"lists: {len(bg)} background pairs, {len(vb)} clips for VBench", flush=True)
 
 
