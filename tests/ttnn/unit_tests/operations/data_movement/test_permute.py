@@ -10,7 +10,7 @@ import pytest
 import torch
 
 import ttnn
-from tt_py_test_utils_common.utility_functions import is_blackhole, run_for_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole, is_quasar, run_for_blackhole
 from tests.ttnn.utils_for_testing import assert_equal, assert_with_pcc
 from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
     check_readable,
@@ -973,17 +973,17 @@ def test_permute_docstring_supported_inputs(dtype, layout, buffer_type, device):
         padded = ttnn.from_device(output).to_torch_with_padded_shape()
         assert torch.all(padded[..., 3:, :] == 7)
 
-    # (0, 1, 3, 2) moves the last dimension, which runs a compute kernel that holds BFLOAT16 zeros by value: a
-    # BFLOAT16 input leaves out NaN, as the docstring requires, and its zeros are compared by value. Values also move
-    # into new blocks, so block floats get values with one exponent.
+    # (0, 1, 3, 2) moves the last dimension, so values move into new blocks: block floats get values with one exponent.
+    # Quasar keeps BFLOAT16 on SrcA there, so its BFLOAT16 input leaves out NaN and its zeros are compared by value.
+    quasar_bfloat16 = dtype == ttnn.bfloat16 and is_quasar()
     if dtype in _BLOCK_FLOATS:
         x = _one_exponent_input((2, 3, 32, 64))
     else:
-        x = full_range_input((2, 3, 32, 64), dtype, nan=dtype != ttnn.bfloat16)
+        x = full_range_input((2, 3, 32, 64), dtype, nan=not quasar_bfloat16)
     input_tensor = ttnn.from_torch(x, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
     output = ttnn.permute(input_tensor, (0, 1, 3, 2), memory_config=memory_config)
     expected = ttnn.to_torch(input_tensor).permute(0, 1, 3, 2)
-    assert_exact(expected, ttnn.to_torch(output), signed_zeros=dtype != ttnn.bfloat16)
+    assert_exact(expected, ttnn.to_torch(output), signed_zeros=not quasar_bfloat16)
 
 
 # Row-major tensors whose rows span several shards, with a shard row that is not a multiple of the buffer alignment
@@ -1109,6 +1109,11 @@ def test_permute_rm_into_height_shards_with_unaligned_rows(device):
     assert_equal(x.permute(1, 0, 2, 3), ttnn.to_torch(output))
 
 
+def _skip_bfloat16_on_quasar(dtype):
+    if dtype == ttnn.bfloat16 and is_quasar():
+        pytest.skip("Quasar keeps BFLOAT16 on SrcA in these kernels; NaN and -0.0 there are unverified (#67719)")
+
+
 # ROW_MAJOR block shards one row high on two or more shard columns: transpose stages them through interleaved memory
 # (#67023).
 @pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
@@ -1116,33 +1121,34 @@ def test_permute_rm_into_height_shards_with_unaligned_rows(device):
 @pytest.mark.parametrize("rows", [2, 3, 4])
 @pytest.mark.parametrize("shard_h", [1, 2], ids=["one_row_shard", "two_row_shard"])
 def test_transpose_wh_rm_into_block_shard_rows(device, shard_h, rows, shard_cols, dtype):
+    _skip_bfloat16_on_quasar(dtype)
     out_rows = rows * shard_h
-    # The ROW_MAJOR WH transpose turns a BFLOAT16 NaN into inf and -0.0 into +0.0 even between interleaved tensors.
-    x = full_range_input([1, 1, 16 * shard_cols, out_rows], dtype, nan=False)
+    x = full_range_input([1, 1, 16 * shard_cols, out_rows], dtype)
     t = ttnn.from_torch(x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
 
     output = ttnn.transpose(t, -2, -1, memory_config=block_shards((shard_h, 16), rows, shard_cols))
 
-    assert_exact(x.transpose(-2, -1), ttnn.to_torch(output), signed_zeros=False)
+    assert_exact(x.transpose(-2, -1), ttnn.to_torch(output))
 
 
 @pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
 def test_transpose_wh_rm_into_folded_nd_shard_rows(device, dtype):
+    _skip_bfloat16_on_quasar(dtype)
     # [1, 1, 1, 16] ND shards of 64-wide rows fold the same way as a one-row BLOCK shard.
     config = contiguous_1d_shards([1, 1, 1, 16], num_cores=4)
-    # The ROW_MAJOR WH transpose turns a BFLOAT16 NaN into inf and -0.0 into +0.0 even between interleaved tensors.
-    x = full_range_input([1, 1, 64, 16], dtype, nan=False)
+    x = full_range_input([1, 1, 64, 16], dtype)
     t = ttnn.from_torch(x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
 
     output = ttnn.transpose(t, -2, -1, memory_config=config)
 
     assert output.memory_config() == config, "transpose changed the requested output configuration"
-    assert_exact(x.transpose(-2, -1), ttnn.to_torch(output), signed_zeros=False)
+    assert_exact(x.transpose(-2, -1), ttnn.to_torch(output))
 
 
 @pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
 def test_permute_rm_from_folded_nd_shard_rows(device, dtype):
-    x = full_range_input([1, 1, 16, 64], dtype, nan=False)
+    _skip_bfloat16_on_quasar(dtype)
+    x = full_range_input([1, 1, 16, 64], dtype)
     t = ttnn.from_torch(
         x,
         dtype=dtype,
@@ -1153,10 +1159,10 @@ def test_permute_rm_from_folded_nd_shard_rows(device, dtype):
 
     output = ttnn.permute(t, (0, 1, 3, 2), memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
-    assert_exact(x.permute(0, 1, 3, 2), ttnn.to_torch(output), signed_zeros=False)
+    assert_exact(x.permute(0, 1, 3, 2), ttnn.to_torch(output))
 
 
-# INT8 -128 regression (#67429): the Int8 CB format is sign-magnitude, so unpack/pack turned -128 into 0.
+# Permutations that reach each compute kernel of permute.
 # Tile routing (interleaved): the last-two swap (0,1,3,2) goes to ttnn::transpose, which reaches
 # TransposeWHProgramFactory; the other tile cases reach prim::permute.
 #   (0,3,1,2) moves one tile dim, so it selects MultiCoreTileRowInvariant with its transpose_wh compute kernel.
@@ -1167,29 +1173,20 @@ def test_permute_rm_from_folded_nd_shard_rows(device, dtype):
 # MultiCoreBlockedGeneric on Wormhole and Blackhole. Blackhole stages 8-bit row-major input through UINT32 only when
 # it is sharded (#61827), so these interleaved cases run the factory itself on both architectures. The 50x70 cases
 # leave partial 32x32 blocks in both dims.
-@pytest.mark.parametrize(
-    "layout, shape, dims",
-    [
-        (ttnn.TILE_LAYOUT, [1, 1, 64, 64], (0, 1, 3, 2)),
-        (ttnn.TILE_LAYOUT, [1, 2, 2, 64, 64], (0, 1, 2, 4, 3)),
-        (ttnn.TILE_LAYOUT, [2, 32, 64, 64], (0, 3, 1, 2)),
-        (ttnn.TILE_LAYOUT, [32, 32, 32, 32], (3, 2, 1, 0)),
-        (ttnn.ROW_MAJOR_LAYOUT, [1, 1, 64, 64], (0, 1, 3, 2)),
-        (ttnn.ROW_MAJOR_LAYOUT, [64, 64], (1, 0)),
-        (ttnn.ROW_MAJOR_LAYOUT, [2, 3, 50, 70], (0, 1, 3, 2)),
-        (ttnn.ROW_MAJOR_LAYOUT, [50, 70], (1, 0)),
-    ],
-    ids=[
-        "tile_wh",
-        "tile_invariant_rank5",
-        "tile_row_invariant",
-        "tile_generic",
-        "row_major_4d",
-        "row_major_2d",
-        "row_major_4d_partial_blocks",
-        "row_major_2d_partial_blocks",
-    ],
-)
+_COMPUTE_KERNEL_ROUTES = [
+    pytest.param(ttnn.TILE_LAYOUT, [1, 1, 64, 64], (0, 1, 3, 2), id="tile_wh"),
+    pytest.param(ttnn.TILE_LAYOUT, [1, 2, 2, 64, 64], (0, 1, 2, 4, 3), id="tile_invariant_rank5"),
+    pytest.param(ttnn.TILE_LAYOUT, [2, 32, 64, 64], (0, 3, 1, 2), id="tile_row_invariant"),
+    pytest.param(ttnn.TILE_LAYOUT, [32, 32, 32, 32], (3, 2, 1, 0), id="tile_generic"),
+    pytest.param(ttnn.ROW_MAJOR_LAYOUT, [1, 1, 64, 64], (0, 1, 3, 2), id="row_major_4d"),
+    pytest.param(ttnn.ROW_MAJOR_LAYOUT, [64, 64], (1, 0), id="row_major_2d"),
+    pytest.param(ttnn.ROW_MAJOR_LAYOUT, [2, 3, 50, 70], (0, 1, 3, 2), id="row_major_4d_partial_blocks"),
+    pytest.param(ttnn.ROW_MAJOR_LAYOUT, [50, 70], (1, 0), id="row_major_2d_partial_blocks"),
+]
+
+
+# INT8 -128 regression (#67429): the Int8 CB format is sign-magnitude, so unpack/pack turned -128 into 0.
+@pytest.mark.parametrize("layout, shape, dims", _COMPUTE_KERNEL_ROUTES)
 def test_permute_int8_min_value(device, layout, shape, dims):
     x = int8_with_min_value(shape)
     t = ttnn.from_torch(x, dtype=ttnn.int8, layout=layout, device=device)
@@ -1197,3 +1194,18 @@ def test_permute_int8_min_value(device, layout, shape, dims):
     got = ttnn.to_torch(ttnn.from_device(ttnn.permute(t, dims)).to(ttnn.ROW_MAJOR_LAYOUT))
 
     assert torch.equal(got, x.permute(*dims))
+
+
+# BFLOAT16 NaN and -0.0 regression (#67719): the compute kernels turned NaN into inf and -0.0 into +0.0. The output
+# is converted to ROW_MAJOR on the host, since a device untilize would change them again.
+@pytest.mark.parametrize("layout, shape, dims", _COMPUTE_KERNEL_ROUTES)
+def test_permute_bfloat16_keeps_bits(device, layout, shape, dims):
+    _skip_bfloat16_on_quasar(ttnn.bfloat16)
+    x = full_range_input(shape, ttnn.bfloat16)
+    # full_range_input already holds a canonical NaN and -0.0; add NaNs with other sign and payload bits.
+    x.view(-1)[5:7] = torch.tensor([0xFFC1, 0x7F81], dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    t = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=layout, device=device)
+
+    got = ttnn.to_torch(ttnn.from_device(ttnn.permute(t, dims)).to(ttnn.ROW_MAJOR_LAYOUT))
+
+    assert torch.equal(got.view(torch.int16), x.permute(*dims).contiguous().view(torch.int16))
