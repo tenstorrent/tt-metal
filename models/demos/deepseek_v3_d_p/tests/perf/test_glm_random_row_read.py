@@ -33,6 +33,9 @@ def expected(seed, rows):
     pytest.param((1, 1), dict(trace_region_size=16*1024*1024,
         dispatch_core_type=ttnn.DispatchCoreType.WORKER),
         1, 65536, 1, id="smoke-1chip-1core"),
+    *[pytest.param((1, 1), dict(trace_region_size=16*1024*1024,
+        dispatch_core_type=ttnn.DispatchCoreType.WORKER),
+        n, ROWS, 32, id=f"loudbox-1chip-{n}cores") for n in (80, 96, 120)],
     *[pytest.param((8, 4), torus_xy_device_params(
         fabric_payload_size=moe_fabric_payload(GLM53Config), trace_region_size=16*1024*1024),
         n, ROWS, 32, id=f"galaxy-{n}cores",
@@ -99,6 +102,8 @@ def test_glm_random_row_read(mesh_device, device_params, cores, rows, repeats):
             assert torch.equal(actual,golden), "row access/page size/final batch checksum mismatch"
         write_json(output_dir / "read-probe.json", dict(
             status="PASS", rows=rows, row_bytes=704, cores=cores, grid=[width,height], nocs_per_core=2,
+            physical_chip_ids=list(mesh_device.get_device_ids()), mesh=list(mesh_device.shape),
+            scope="Galaxy" if len(mesh_device.get_device_ids()) == 32 else "local-chip service only",
             transaction_ids_per_noc=8, distinct_generated_indices_per_noc=8192, repeats=repeats,
             requested_bytes_per_chip_per_replay=cores*2*8192*repeats*704,
             data="uniform LCG indices; row ID repeated in every 32-bit word",

@@ -47,10 +47,17 @@ def pytest_runtest_call(item):
                 mesh = item.funcargs["mesh_device"]
                 chips = list(mesh.get_device_ids())
                 expected=int(os.getenv("GLM_PROFILE_EXPECTED_CHIPS","32"))
-                if expected not in (1,32) or len(chips) != expected:
-                    pytest.fail("RT coverage does not match the explicit 1-chip prep or 32-chip Galaxy scope")
-                if expected==1 and "test_glm_ird_trace_smoke" not in item.nodeid:
-                    pytest.fail("one-chip RT exception is restricted to the IRD preparation smoke test")
+                local_node = item.nodeid.split("::")[0] in (
+                    "models/demos/deepseek_v3_d_p/tests/perf/test_glm_loudbox_profile.py",
+                    "models/demos/deepseek_v3_d_p/tests/perf/test_glm_random_row_read.py",
+                )
+                if expected not in (1, 32) or len(chips) != expected or len(set(chips)) != expected:
+                    pytest.fail("RT coverage does not match the explicit local-chip or 32-chip Galaxy scope")
+                if expected == 1 and not (local_node or "test_glm_ird_trace_smoke" in item.nodeid):
+                    pytest.fail("one-chip RT scope is restricted to explicitly local profiling harnesses")
+                write_json(output / "coverage-scope.json", dict(
+                    expected_chips=expected, physical_chip_ids=chips,
+                    scope="Galaxy" if expected == 32 else "local-chip; no distributed coverage claim"))
                 capture = NativeRealtimeCapture(output / "rt.jsonl", chips).register()
             audit_event("test_start", node_id=item.nodeid, rt_mode=mode, first_sequence=first_sequence)
             outcome = yield
