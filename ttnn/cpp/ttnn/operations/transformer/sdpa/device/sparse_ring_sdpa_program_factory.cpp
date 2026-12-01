@@ -1229,6 +1229,15 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     }
     const uint32_t balance_cap = std::min(sparse_balance::kMaxCoreUnits, num_q_passes * resident_slots);
     TT_FATAL(!balance || balance_cap >= max_q_per_core, "SparseRingSDPA: unit tables smaller than a core's units");
+    // Reader and compute split a core's Q blocks into num_q_passes passes and ASSERT each pass fits in
+    // resident_slots. With load balancing a core can hold balance_cap units; otherwise max_q_per_core.
+    const uint32_t q_units_cap = balance ? balance_cap : max_q_per_core;
+    TT_FATAL(
+        q_units_cap <= num_q_passes * resident_slots,
+        "SparseRingSDPA: a core can be given {} Q blocks, which does not fit in {} passes of {} resident slots",
+        q_units_cap,
+        num_q_passes,
+        resident_slots);
     log_debug(
         tt::LogOp,
         "SparseRingSDPA: {} Q blocks per core at most, {} pass(es) of at most {}, {} K/V pages, pair steps {} "
