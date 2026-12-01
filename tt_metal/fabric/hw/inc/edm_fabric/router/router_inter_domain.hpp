@@ -69,7 +69,7 @@ __attribute__((noinline)) void restart_worker_channels(
 FORCE_INLINE void run_routing_now_and_then(uint32_t& polls) {
     if (polls++ == POLLS_PER_ROUTING_RUN) {
         polls = 0;
-        run_routing();
+        fabric_run_routing();
     }
 }
 

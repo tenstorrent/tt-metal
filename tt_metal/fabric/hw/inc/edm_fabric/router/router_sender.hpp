@@ -1193,7 +1193,7 @@ __attribute__((noinline, cold)) void wait_for_connect_request(volatile tt_l1_ptr
         if constexpr (connect_wait_runs_routing) {
             if (polls++ == POLLS_PER_ROUTING_RUN) {
                 polls = 0;
-                run_routing();
+                fabric_run_routing();
             }
         }
     }
