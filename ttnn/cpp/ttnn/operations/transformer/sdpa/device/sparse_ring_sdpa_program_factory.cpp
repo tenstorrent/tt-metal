@@ -327,10 +327,14 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
         return c;
     }
     constexpr uint32_t kMaxScratchBytes = 512 * 1024;  // the balance core's L1 holds the cost pages and the plan
+    // Wormhole keeps the kernel's local scratch in this CB too (its local data memory is too small).
+    const uint32_t local_in_l1 = tensor_args.input_q.device()->arch() == tt::ARCH::WORMHOLE_B0
+                                     ? (sparse_balance::local_scratch_bytes(c.q_blocks, split.max_bins()) + 3) / 4 * 4
+                                     : 0u;
     const auto scratch = [&](uint32_t devices) {
         return sparse_balance::Scratch(devices, c.cores, c.cost_words, c.q_blocks, c.swappable, c.units).words *
                    sizeof(uint32_t) +
-               64;
+               64 + local_in_l1;
     };
     c.core = *core;
     c.on = scratch(1) <= kMaxScratchBytes;
