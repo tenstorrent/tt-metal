@@ -19,14 +19,31 @@ State at 2026-11-30 19:54 PST (run 3882).
   `test_prompt_reuse_minimax_h3.py` is not one of the six files `harness/checks/h3-host-tests.sh` runs.
   a798f72908fa has the fix for that test.
 
-## Next step (the wake after `tt-project/t1071/wait-reuse.sh` passes)
+## Run 3888, 2026-11-30 20:20-21:00 PST: the scope changed to the compile stalls (the spec's latest Update)
 
-1. `bash tt-project/t1071/wait-reuse.sh` says which way the wait ended.
-2. The reuse is on ltx-rt: read `ttp task FastH3 show 1070` and its run's result.json for the commit, job 793's
-   timing lines (text encode on a hit against a miss at 10 s and 4 s), the identical-output result and its note to
-   sulphur. Report them in this task's result.json `message`, then
-   `ttp obligation receipt o350 "<the commit on ltx-rt and job 793's numbers>"`. Hand off done, outcome shelved
-   (a798f72908fa not landed: a duplicate of the landed change).
-3. Task #1070 ended without it: ask for standard tier. If job 793 passed its cells, a798f72908fa is the candidate:
-   one blx04 job for it from `tt-project/t1070/` scripts (prep1070.sh, run1070.sh, spec-reuse.txt,
-   drive_t1070_reuse.py), then slop, ponytail review, `ttp checks --target origin/ltx-rt`, `ttp push --detach`.
+- The reuse is task #1070's alone and is on ltx-rt (9e567e88e474, aa4c97ba9e6b, a851b7656b8b). Its jobs
+  (`/home/smarton/fasth3/data/t1070/out/aa4c97ba9e6b-reuse10` and `-reuse4`, `verdict-rejudged.json` pass): every
+  off, first, second and hit clip the same bytes; a hit clip 9.42 s against 9.71 s at 10 s (encoder 0.02 against
+  0.36 s) and 3.57 s against 3.92 s at 4 s. a798f72908fa stays an unlanded fallback. `wait-reuse.sh` is no longer
+  anyone's `retry_when`.
+- Compile stalls, read and sized (result note of 20:50 PST; proposal to sulphur, note 372809d752e13194):
+  - Both are kernel builds for programs tied to a row count, paid when the kernels are not in the on-disk kernel
+    cache. Records: `/home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s10/results.jsonl` and `-s4` (task #1065's
+    jobs 787 and 790, one shared `TT_METAL_CACHE`).
+  - New prompt length: the presentation (prompt + 12 label tokens + 2 x 1010 vision tokens at 1344x768) is padded
+    to 256-row buckets in `_encode_prompt_device`: 2304 holds prompts up to 272 tokens, 2560 up to 528, 2816 up to
+    784. First clip in a bucket: 20 encoder programs + 1 denoising (the transformer's pad of the prompt). Job 787:
+    +4.9 s (13.89 against 9.0 s). Job 790, same bucket, kernels on disk from job 787: +0.5 s (4.39 against 3.90 s).
+  - New rung: packed rows = 34628 (4 s) or 75402 (10 s) + presentation tokens, so on serving's 2048-row ladder the
+    rung flips at 204/205 prompt tokens at 4 s (36864 / 38912) and at 390/391 at 10 s (77824 / 79872). First clip
+    in a rung: 20 denoising programs, +6.0 s (9.89 against 3.9 s, job 790).
+  - Serving (sulphur d181c3f42, read only): `h3_shape_warm` runs start + last frame at `H3_WARM_PROMPT` (49 tokens)
+    and `H3_WARM_PROMPT_LONG` (379): buckets 2304 and 2560; 10 s both in rung 77824; 4 s one in each rung.
+    `cache_warm.py` runs the kernels unit with `H3_WARM_PROMPT_ENCODER=1` (every prompt bucket to disk). A length
+    turned to at a job's turn keeps one text-only gen (`keep = 1`), so the answer length's start + last frame rungs
+    compile in the stream's warm-up render and in the first answer on the other side of 204 tokens. Nothing
+    reaches rung 79872.
+- Decision: no pipeline change. Every fix that keeps output identical is a warm-up, and when it runs is serving's
+  choice (load time, which lengths a box holds, the audio trace guard). The tree already has what it needs
+  (the warm prompts, `encode_prompt`, `_warm_prompt_encoder_envelope`). Coarser token padding is rejected: it
+  removes no rung compile, slows every encode, and identical output is unproven. No device job ran in this task.
