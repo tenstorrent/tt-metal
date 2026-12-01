@@ -30,8 +30,8 @@ from quasar.test_eltwise_binary_quasar import (
     valid_acc_to_dest,
 )
 
-# WH/BH time these too. Mixed Float16_b/Float32 pairs and Float16_b with a 32-bit Dest
-# exist in the perf sweep only; the functional sweep keeps its smaller set.
+# WH/BH time these too: the mixed Float16_b/Float32 pairs, which the functional
+# test_eltwise_binary_float32_quasar checks, and Float16_b with a 32-bit Dest.
 _FLOAT16_B_PAIR = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
 _PERF_MIXED_FORMATS = [
     InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
@@ -41,8 +41,6 @@ PERF_ELTWISE_FORMATS = ELTWISE_FORMATS + _PERF_MIXED_FORMATS
 
 
 def perf_eltwise_binary_dest_acc(formats):
-    if formats in _PERF_MIXED_FORMATS:
-        return [DestAccumulation.Yes]
     if formats == _FLOAT16_B_PAIR:
         return [DestAccumulation.No, DestAccumulation.Yes]
     return eltwise_binary_dest_acc(formats)
