@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import os
 import time
 
 import torch
@@ -168,7 +169,8 @@ class CoreMultiHeadMoE(Module):
     """`CoreMultiHeadMoE`: 12 heads x 256 experts (256 -> 1280 -> 256), sigmoid router with expert bias, top-6,
     L1-normalised, x4.9. Heads over the TP axis, each head's experts over the SP axis (see the module docstring).
     Router logits as an fp32 elementwise multiply-accumulate (stage 1b: ttnn.matmul's ~2^-12 rounding flips top-6
-    choices) in `ROUTER_LANES` accumulator lanes.
+    choices; stage 4: it accumulates below fp32 even for exact bf16 products) in `ROUTER_LANES` accumulator lanes held
+    in L1 (DRAM if L1 is too full); the top-k mask by one scatter.
 
     Experts are routed: each local expert runs only on its own tokens. Real routing is very uneven (a few experts take
     most rows of a noisy latent), and every device runs the same shapes, so per head the host reads every device's
@@ -229,7 +231,10 @@ class CoreMultiHeadMoE(Module):
         self.stats: list[tuple[int, int, int, int]] = []  # (rows, max expert load, capacity, most pairs) per call
         self.sections: Sections | None = None  # set by profiling tests
         self.fused_swiglu = True  # swiglu7_scaled (fused input activations); False: the unfused chain
-        self.fused_fma = True  # router multiply-adds as addcmul; False: multiply + add
+        self.router_lanes = int(os.environ.get("MAGI2_ROUTER_LANES", self.ROUTER_LANES))
+        self.router_l1 = os.environ.get("MAGI2_ROUTER_L1", "1") == "1"  # router accumulators in L1
+        self.scatter_mask = True  # top-k mask by one scatter; False: k comparisons with an iota
+        self.fused_fma = True  # "lanes" router multiply-adds as addcmul; False: multiply + add
         self.scatter_slots = True  # slot table by scatter (_slots_scatter); False: by sort (_slots)
         self.ranked: dict | None = None  # kept expert ranking, tier bounds and gathered weights (_rank_tensors)
         self.regathers = 0
@@ -256,6 +261,8 @@ class CoreMultiHeadMoE(Module):
     def deallocate_weights(self) -> None:
         self._drop_spec()
         self._drop_ranked()
+        for key in [k for k in self._consts if isinstance(k, tuple) and k[0] == "gate_chunks"]:  # from the gate
+            self._consts.pop(key)
         super().deallocate_weights()
 
     def _drop_ranked(self) -> None:
@@ -269,15 +276,15 @@ class CoreMultiHeadMoE(Module):
             self._consts[key] = make()
         return self._consts[key]
 
-    def _fma(self, acc: ttnn.Tensor, a: ttnn.Tensor, b: ttnn.Tensor) -> ttnn.Tensor:
+    def _fma(self, acc: ttnn.Tensor, a: ttnn.Tensor, b: ttnn.Tensor, mem=None) -> ttnn.Tensor:
         """acc + a * b (fp32, a broadcast over the last dim, b over rows): addcmul, else multiply and add."""
         if self.fused_fma:
             try:
-                return ttnn.addcmul(acc, a, b)
+                return ttnn.addcmul(acc, a, b, memory_config=mem)
             except Exception as e:  # noqa: BLE001 - any rejection falls back to the unfused ops
                 self.fused_fma = False
                 logger.warning(f"addcmul not supported here, using multiply + add: {e}")
-        return ttnn.add(acc, ttnn.multiply(a, b))
+        return ttnn.add(acc, ttnn.multiply(a, b, memory_config=mem), memory_config=mem)
 
     def _swiglu_scaled(self, g: ttnn.Tensor, u: ttnn.Tensor, ws: ttnn.Tensor) -> ttnn.Tensor:
         """swiglu7(g, u) * ws -> bf16: fused input activations (3 ops), else the unfused chain if ttnn rejects them."""
@@ -577,38 +584,75 @@ class CoreMultiHeadMoE(Module):
             ft[k] = ft.get(k, 0.0) + dt
         return True
 
-    def route(self, x_heads: ttnn.Tensor) -> ttnn.Tensor:
-        """x_heads [1, h, S, d] bf16 -> dense routing weights [1, h, S, E] fp32 (zero off the top-k)."""
-        h, s, d, e, b = x_heads.shape[1], x_heads.shape[2], self.d, self.num_experts, self.ROUTER_LANES
+    def router_logits(self, x_heads: ttnn.Tensor) -> ttnn.Tensor:
+        """x_heads [1, h, S, d] bf16 -> router logits x . g [1, h, S, E] fp32 in DRAM, by fp32 elementwise
+        multiply-adds (ttnn.matmul accumulates below fp32 precision, see test_moe_router_matmul_precision):
+        `router_lanes` accumulator lanes, held in L1 when `router_l1` (else DRAM, or if L1 is too full)."""
+        if self.router_l1:
+            try:
+                return ttnn.to_memory_config(self._router_lanes(x_heads, ttnn.L1_MEMORY_CONFIG),
+                                             ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+            except Exception as e:  # noqa: BLE001 - e.g. out of L1: DRAM from then on
+                self.router_l1 = False
+                logger.warning(f"router accumulators in L1 failed, using DRAM: {e}")
+        return self._router_lanes(x_heads, None)
+
+    def _router_lanes(self, x_heads: ttnn.Tensor, mem) -> ttnn.Tensor:
+        h, s, d, e, b = x_heads.shape[1], x_heads.shape[2], self.d, self.num_experts, self.router_lanes
         # Inputs on dim 0: x_t [d, h, S, 1], gate_t [d, h, 1, E]. b fp32 accumulator lanes [b, h, S, E]: lane i sums
         # x_j * g_j over j = i (mod b) with fp32 multiply-adds (addcmul), then the lanes are summed pairwise.
         x_t = ttnn.permute(to_f32(x_heads), (3, 1, 2, 0))
-        g_chunks = self._const("gate_chunks", lambda: [
+        g_chunks = self._const(("gate_chunks", b), lambda: [
             ttnn.slice(ttnn.permute(ttnn.reshape(self.gate.data, [h, d, 1, e]), (1, 0, 2, 3)), [j, 0, 0, 0],
                        [j + b, h, 1, e]) for j in range(0, d, b)])  # fmt: skip
         acc = None
         for i, j in enumerate(range(0, d, b)):
             xs = ttnn.slice(x_t, [j, 0, 0, 0], [j + b, h, s, 1])
-            acc = ttnn.multiply(xs, g_chunks[i]) if acc is None else self._fma(acc, xs, g_chunks[i])
+            if acc is None:
+                acc = ttnn.multiply(xs, g_chunks[i], memory_config=mem)
+            else:
+                acc = self._fma(acc, xs, g_chunks[i], mem)
         k = b
         while k > 1:
             k //= 2
-            acc = ttnn.add(ttnn.slice(acc, [0, 0, 0, 0], [k, h, s, e]), ttnn.slice(acc, [k, 0, 0, 0], [2 * k, h, s, e]))
-        logits = ttnn.reshape(acc, [1, h, s, e])
+            acc = ttnn.add(ttnn.slice(acc, [0, 0, 0, 0], [k, h, s, e]), ttnn.slice(acc, [k, 0, 0, 0], [2 * k, h, s, e]),
+                           memory_config=mem)  # fmt: skip
+        return ttnn.reshape(acc, [1, h, s, e])
+
+    def _topk_mask_scatter(self, indices: ttnn.Tensor) -> ttnn.Tensor | None:
+        """0/1 fp32 [1, h, S, E], 1 at the top-k indices [1, h, S, k], by one scatter (else 3 ops per k). None (and
+        the comparisons from then on) if ttnn rejects it."""
+        _, h, s, k = indices.shape
+        try:
+            idx = ttnn.to_layout(ttnn.typecast(indices, ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)
+            zeros, ones = self._const(("mask_consts", h, s, k), lambda: (
+                self.layout.replicated(torch.zeros(1, h, s, self.num_experts), layout=ttnn.ROW_MAJOR_LAYOUT),
+                self.layout.replicated(torch.ones(1, h, s, k), layout=ttnn.ROW_MAJOR_LAYOUT)))  # fmt: skip
+            return ttnn.to_layout(ttnn.scatter(zeros, -1, idx, ones), ttnn.TILE_LAYOUT)
+        except Exception as e:  # noqa: BLE001 - any rejection falls back to the comparisons
+            self.scatter_mask = False
+            logger.warning(f"top-k mask scatter not supported, using comparisons: {e}")
+            return None
+
+    def route(self, x_heads: ttnn.Tensor) -> ttnn.Tensor:
+        """x_heads [1, h, S, d] bf16 -> dense routing weights [1, h, S, E] fp32 (zero off the top-k)."""
+        h, s = x_heads.shape[1], x_heads.shape[2]
+        logits = self.router_logits(x_heads)
         if self.sections:
             self.sections.mark("route_logits")
         scores = ttnn.sigmoid(logits)
         bias = ttnn.reshape(self.expert_bias.data, [1, h, 1, self.num_experts])
         _, indices = ttnn.topk(ttnn.add(scores, bias), k=self.top_k, dim=-1, sorted=True)
         self.last_indices = indices  # [1, h, S, top_k], read by the tests
-        try:
-            idx_f = ttnn.typecast(indices, ttnn.float32)
-        except RuntimeError:
-            idx_f = ttnn.typecast(ttnn.typecast(indices, ttnn.uint32), ttnn.float32)
-        mask = None
-        for j in range(self.top_k):
-            hit = ttnn.eq(ttnn.slice(idx_f, [0, 0, 0, j], [1, h, s, j + 1]), self.iota)
-            mask = hit if mask is None else ttnn.add(mask, hit)
+        mask = self._topk_mask_scatter(indices) if self.scatter_mask else None
+        if mask is None:
+            try:
+                idx_f = ttnn.typecast(indices, ttnn.float32)
+            except RuntimeError:
+                idx_f = ttnn.typecast(ttnn.typecast(indices, ttnn.uint32), ttnn.float32)
+            for j in range(self.top_k):
+                hit = ttnn.eq(ttnn.slice(idx_f, [0, 0, 0, j], [1, h, s, j + 1]), self.iota)
+                mask = hit if mask is None else ttnn.add(mask, hit)
         probs = ttnn.multiply(scores, mask)
         return ttnn.multiply(ttnn.divide(probs, ttnn.sum(probs, dim=-1, keepdim=True)), self.route_scale)
 
