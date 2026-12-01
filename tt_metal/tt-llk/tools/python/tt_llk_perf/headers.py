@@ -454,9 +454,6 @@ _DRAM_ARCH_HEADER = {
 _DRAM_LAYOUT = re.compile(
     r"Layout\s+layout\s*=\s*\{" + r",".join([r"\s*(\w+)\s*"] * 7) + r"\}"
 )
-_DRAM_CONTROLLER_LAYOUT = re.compile(
-    r"ControllerLayout\s+controller_layout\s*=\s*\{([^}]*)\}"
-)
 _DRAM_STRING = re.compile(
     r'constexpr\s+const\s+char\s+(\w+)\[\]\s*=\s*((?:"[^"]*"\s*)+);'
 )
@@ -504,14 +501,22 @@ def dram_capture_constants(include_dir=None) -> Dict[str, object]:
     return out
 
 
+_GDDR_MC_REGS = ("hw", "inc", "internal", "tt-1xx", "blackhole", "gddr_mc_regs.h")
+_GDDR_MC_COMMAND_BYTES = re.compile(
+    r"#define\s+GDDR_MC_COMMAND_BYTES\s+\(?\s*(\w+)\s*\)?"
+)
+
+
 def dram_controller_command_bytes(arch, include_dir=None) -> int:
-    """Bytes a full controller command moves, 0 when the arch has no controller map."""
-    match = _DRAM_CONTROLLER_LAYOUT.search(
-        _strip_comments(_dram_header_text(arch, include_dir))
-    )
-    if match is None:
+    """Bytes a full controller command moves, from gddr_mc_regs.h of the tt_metal tree around this tt-llk checkout. 0
+    when the arch has no controller map or the checkout stands alone."""
+    if normalize_arch(arch) != "blackhole":
         return 0
-    return int(match.group(1).split(",")[-1].strip().rstrip("uUlL"), 0)
+    regs = find_include_dir(include_dir).parents[3].joinpath(*_GDDR_MC_REGS)
+    if not regs.is_file():
+        return 0
+    match = _GDDR_MC_COMMAND_BYTES.search(_strip_comments(regs.read_text()))
+    return int(match.group(1).rstrip("uUlL"), 0) if match else 0
 
 
 class DramLayout(NamedTuple):

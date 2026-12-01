@@ -34,14 +34,6 @@ uint32_t launch_flags(bool overlapped, bool settled, uint32_t extra_flags);
 // A 32-bit tile counter can have wrapped twice or more in a window this long, which the wrapped delta cannot show.
 bool words_may_have_wrapped(uint64_t elapsed_ns);
 
-// The longest controller interval, and the shortest time it can take (at a 2 GHz memory clock).
-inline constexpr uint32_t CONTROLLER_INTERVAL = 0xFFFFFFFFu;
-inline constexpr uint64_t CONTROLLER_INTERVAL_MIN_NS = CONTROLLER_INTERVAL / 2;
-
-// Index of the first tile whose controller registers answer, judged by the AXI control word read through each tile.
-std::optional<size_t> answering_port(
-    const std::vector<uint32_t>& axi_control, const llk::perf::dram::ControllerLayout& l);
-
 struct Reading {
     std::chrono::steady_clock::time_point time;
     std::vector<uint32_t> values;      // [tile][noc][captured counter], layout fixed by Plan

@@ -18,6 +18,7 @@
 #include <tt-metalium/workload/program.hpp>
 
 #include "impl/context/metal_context.hpp"
+#include "impl/profiler/dram_controller.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
 #include <tt-metalium/mesh/legacy/device.hpp>
@@ -52,20 +53,10 @@ std::optional<dc::Arch> arch_of(tt::ARCH arch) {
     }
 }
 
-struct Controller {
-    uint32_t channel = 0;
-    std::pair<uint32_t, uint32_t> tile;  // translated x, y of a tile whose controller registers answer
-    uint32_t saved_interval = 0;
-    uint32_t saved_axi_control = 0;
-    bool open = false;  // its firmware values are saved and not yet written back
-};
-
 struct DeviceState : host_capture::FamilyState {
     bool disabled = false;
     bool initialized = false;
-    std::vector<Controller> controllers;  // empty unless the controller capture is on and found its registers
-    bool controller_open = false;
-    std::filesystem::path controller_state;  // where the firmware values wait while the controllers are open
+    ControllerCapture controller;  // empty unless the controller capture is on and found its registers
     Plan plan;
     Coupling coupling;
     std::vector<std::pair<uint32_t, uint32_t>> tiles;  // translated x, y
@@ -233,203 +224,12 @@ void write_idle_log(ChipId chip, const DeviceState& st) {
     });
 }
 
-uint32_t controller_read(MetalContext& ctx, ChipId chip, const Controller& c, uint64_t addr) {
-    uint32_t value = 0;
-    ctx.get_cluster().read_reg(&value, tt_cxy_pair(chip, c.tile.first, c.tile.second), addr);
-    return value;
-}
-
-void controller_write(MetalContext& ctx, ChipId chip, const Controller& c, uint64_t addr, uint32_t value) {
-    ctx.get_cluster().write_reg(&value, tt_cxy_pair(chip, c.tile.first, c.tile.second), addr);
-}
-
-// One file per card in the temp directory, so a later process finds what a process that died with the controllers
-// open could not put back.
-std::filesystem::path controller_state_path(MetalContext& ctx, ChipId chip) {
-    const auto& ids = ctx.get_cluster().get_unique_chip_ids();
-    const auto it = ids.find(chip);
-    if (it == ids.end()) {
-        return {};
-    }
-    return std::filesystem::temp_directory_path() / fmt::format("tt_metal_dram_controller_{:016x}.state", it->second);
-}
-
-void save_controller_state(const DeviceState& st) {
-    if (st.controller_state.empty()) {
-        return;
-    }
-    std::ofstream out(st.controller_state, std::ios::trunc);
-    for (const Controller& c : st.controllers) {
-        out << c.tile.first << " " << c.tile.second << " " << c.saved_interval << " " << c.saved_axi_control << "\n";
-    }
-}
-
-// Puts back the firmware values a crashed process left in the state file. A controller whose interval is no longer
-// the capture's was reinitialized since (a card reset) and is left alone.
-void recover_controllers(MetalContext& ctx, ChipId chip, dc::Arch arch, const std::filesystem::path& path) {
-    std::error_code ec;
-    if (path.empty() || !std::filesystem::exists(path, ec)) {
-        return;
-    }
-    const dc::ControllerLayout l = dc::controller_layout_for(arch);
-    std::ifstream in(path);
-    Controller c;
-    uint32_t restored = 0;
-    while (in >> c.tile.first >> c.tile.second >> c.saved_interval >> c.saved_axi_control) {
-        if (controller_read(ctx, chip, c, l.register_window | l.interval) == CONTROLLER_INTERVAL) {
-            controller_write(ctx, chip, c, l.register_window | l.interval, c.saved_interval);
-            controller_write(ctx, chip, c, l.register_window | l.axi_control, c.saved_axi_control);
-            restored++;
-        }
-    }
-    std::filesystem::remove(path, ec);
-    if (restored != 0) {
-        log_warning(
-            tt::LogMetal,
-            "TT_METAL_PROFILE_DRAM_COUNTERS: restored {} memory controllers of device {} that an earlier process left "
-            "in the capture state",
-            restored,
-            chip);
-    }
-}
-
-// Not every tile of a channel reaches the controller registers, so each channel uses the first tile that does.
-std::vector<Controller> find_controllers(MetalContext& ctx, ChipId chip, dc::Arch arch) {
-    const dc::ControllerLayout l = dc::controller_layout_for(arch);
-    std::vector<Controller> out;
-    if (l.register_window == 0) {
-        return out;
-    }
-    const auto& soc_desc = ctx.get_cluster().get_soc_desc(chip);
-    const auto channels = soc_desc.get_dram_cores();
-    for (uint32_t channel = 0; channel < channels.size(); channel++) {
-        std::vector<Controller> ports;
-        std::vector<uint32_t> axi_control;
-        for (const auto& core : channels[channel]) {
-            const auto translated = soc_desc.translate_coord_to(core, tt::CoordSystem::TRANSLATED);
-            Controller c{channel, {translated.x, translated.y}};
-            axi_control.push_back(controller_read(ctx, chip, c, l.register_window | l.axi_control));
-            ports.push_back(c);
-        }
-        if (const auto port = answering_port(axi_control, l)) {
-            out.push_back(ports[*port]);
-        }
+std::vector<ChannelTile> channel_tiles(const DeviceState& st) {
+    std::vector<ChannelTile> out;
+    for (size_t t = 0; t < st.tiles.size(); t++) {
+        out.push_back({st.tile_channel[t], st.tiles[t].first, st.tiles[t].second});
     }
     return out;
-}
-
-void disable_controllers(DeviceState& st, const std::exception& e) {
-    log_warning(
-        tt::LogMetal,
-        "TT_METAL_PROFILE_DRAM_CONTROLLER: accessing the memory controllers failed ({}), controller capture is off",
-        e.what());
-    st.controllers.clear();
-    st.controller_open = false;
-}
-
-// Starts one interval per controller with its clock gating off. The firmware values go to the state file before
-// anything is written, and a controller is marked open once its values are saved.
-void open_controllers(MetalContext& ctx, ChipId chip, DeviceState& st) {
-    const dc::ControllerLayout l = dc::controller_layout_for(st.plan.arch);
-    for (Controller& c : st.controllers) {
-        c.saved_interval = controller_read(ctx, chip, c, l.register_window | l.interval);
-        c.saved_axi_control = controller_read(ctx, chip, c, l.register_window | l.axi_control);
-    }
-    save_controller_state(st);
-    st.controller_open = true;
-    for (Controller& c : st.controllers) {
-        c.open = true;
-        controller_write(
-            ctx, chip, c, l.register_window | l.axi_control, c.saved_axi_control & ~l.axi_dynamic_gate_bits);
-        controller_write(ctx, chip, c, l.register_window | l.interval, 0);
-        controller_write(ctx, chip, c, l.register_window | l.interval, CONTROLLER_INTERVAL);
-    }
-}
-
-void restore_controller(MetalContext& ctx, ChipId chip, const dc::ControllerLayout& l, Controller& c) {
-    c.open = false;
-    controller_write(ctx, chip, c, l.register_window | l.interval, c.saved_interval);
-    controller_write(ctx, chip, c, l.register_window | l.axi_control, c.saved_axi_control);
-}
-
-void forget_controller_state(DeviceState& st) {
-    std::error_code ec;
-    if (!st.controller_state.empty()) {
-        std::filesystem::remove(st.controller_state, ec);
-    }
-}
-
-// Puts the firmware's values back on every open controller without reading the counts, after a failure.
-void abandon_controllers(MetalContext& ctx, ChipId chip, DeviceState& st) {
-    if (!st.controller_open) {
-        return;
-    }
-    st.controller_open = false;
-    const dc::ControllerLayout l = dc::controller_layout_for(st.plan.arch);
-    bool all_restored = true;
-    for (Controller& c : st.controllers) {
-        if (!c.open) {
-            continue;
-        }
-        try {
-            restore_controller(ctx, chip, l, c);
-        } catch (const std::exception& e) {
-            all_restored = false;
-            log_warning(
-                tt::LogMetal,
-                "TT_METAL_PROFILE_DRAM_CONTROLLER: restoring memory controller {} of device {} failed ({})",
-                c.channel,
-                chip,
-                e.what());
-        }
-    }
-    if (all_restored) {
-        forget_controller_state(st);
-    }
-}
-
-// Writing a zero interval latches the counts of the interval in progress. The completion flag is the firmware's and
-// is never read; a window as long as the shortest interval is flagged as possibly wrapped.
-void close_controllers(
-    MetalContext& ctx,
-    ChipId chip,
-    DeviceState& st,
-    uint64_t program_id,
-    uint64_t seq,
-    uint32_t flags,
-    uint64_t elapsed_ns) {
-    if (!st.controller_open) {
-        return;
-    }
-    const dc::ControllerLayout l = dc::controller_layout_for(st.plan.arch);
-    const dc::ControllerTable table = dc::controller_table(st.plan.arch);
-    const uint32_t row_flags = flags | (elapsed_ns >= CONTROLLER_INTERVAL_MIN_NS ? FLAG_INTERVAL_WRAPPED : 0u);
-    std::vector<std::pair<const Controller*, std::vector<uint32_t>>> counts;
-    for (Controller& c : st.controllers) {
-        if (!c.open) {
-            continue;
-        }
-        controller_write(ctx, chip, c, l.register_window | l.interval, 0);
-        std::vector<uint32_t> values(table.size);
-        for (size_t i = 0; i < table.size; i++) {
-            values[i] = controller_read(ctx, chip, c, l.register_window | table.data[i].address);
-        }
-        restore_controller(ctx, chip, l, c);
-        counts.emplace_back(&c, std::move(values));
-    }
-    st.controller_open = false;
-    forget_controller_state(st);
-    host_capture::write_log(CONTROLLER_LOG, dc::CONTROLLER_HEADER, [&](std::ostream& out) {
-        for (const auto& [c, values] : counts) {
-            for (size_t i = 0; i < table.size; i++) {
-                if (values[i] != 0) {
-                    out << chip << "," << program_id << "," << seq << "," << row_flags << "," << elapsed_ns << ","
-                        << c->channel << "," << c->tile.first << "," << c->tile.second << "," << table.data[i].name
-                        << "," << values[i] << "\n";
-                }
-            }
-        }
-    });
 }
 
 bool prepare(MetalContext& ctx, ChipId chip, DeviceState& st) {
@@ -470,10 +270,9 @@ bool prepare(MetalContext& ctx, ChipId chip, DeviceState& st) {
     st.tile_noc0_y = std::move(noc0_y);
     st.tile_channel = std::move(channel);
     st.tile_reads.assign(st.tiles.size(), 0);
-    if (dc::controller_layout_for(st.plan.arch).register_window != 0) {
-        st.controller_state = controller_state_path(ctx, chip);
+    if (controller_layout(st.plan.arch)) {
         try {
-            recover_controllers(ctx, chip, st.plan.arch, st.controller_state);
+            st.controller.recover(ctx, chip, st.plan.arch, channel_tiles(st));
         } catch (const std::exception& e) {
             log_warning(
                 tt::LogMetal,
@@ -499,11 +298,11 @@ bool prepare(MetalContext& ctx, ChipId chip, DeviceState& st) {
     }
     if (rt.get_profiler_dram_controller_enabled()) {
         try {
-            st.controllers = find_controllers(ctx, chip, st.plan.arch);
+            st.controller.find(ctx, chip, st.plan.arch, channel_tiles(st));
         } catch (const std::exception& e) {
-            disable_controllers(st, e);
+            st.controller.disable(e);
         }
-        if (st.controllers.empty()) {
+        if (st.controller.empty()) {
             log_warning(
                 tt::LogMetal,
                 "TT_METAL_PROFILE_DRAM_CONTROLLER: no memory controller registers answer on device {}, only the DRAM "
@@ -539,10 +338,10 @@ void close_launch(
         }
     });
     try {
-        close_controllers(ctx, chip, st, launch.program_id, launch.seq, flags, elapsed_ns);
+        st.controller.close(ctx, chip, st.plan.arch, launch.program_id, launch.seq, flags, elapsed_ns);
     } catch (const std::exception& e) {
-        abandon_controllers(ctx, chip, st);
-        disable_controllers(st, e);
+        st.controller.abandon(ctx, chip, st.plan.arch);
+        st.controller.disable(e);
     }
 }
 
@@ -625,15 +424,6 @@ std::vector<Delta> diff(const Plan& plan, const Coupling& coupling, const Readin
     return out;
 }
 
-std::optional<size_t> answering_port(const std::vector<uint32_t>& axi_control, const dc::ControllerLayout& l) {
-    for (size_t i = 0; i < axi_control.size(); i++) {
-        if (l.axi_reset_bits != 0 && (axi_control[i] & l.axi_reset_bits) == l.axi_reset_bits) {
-            return i;
-        }
-    }
-    return std::nullopt;
-}
-
 IdleFit fit_idle(double tight_words, double tight_seconds, double spaced_words, double spaced_seconds) {
     IdleFit fit;
     if (spaced_seconds > tight_seconds) {
@@ -656,17 +446,17 @@ void begin(MetalContext& ctx, ChipId chip, host_capture::FamilyState& state, con
             return;
         }
         // The controller register writes go before the tile snapshot so the tile counters never see them.
-        if (!st.controllers.empty()) {
+        if (!st.controller.empty()) {
             try {
-                open_controllers(ctx, chip, st);
+                st.controller.open(ctx, chip, st.plan.arch);
             } catch (const std::exception& e) {
-                abandon_controllers(ctx, chip, st);
-                disable_controllers(st, e);
+                st.controller.abandon(ctx, chip, st.plan.arch);
+                st.controller.disable(e);
             }
         }
         st.before = read_all(ctx, chip, st);
     } catch (const std::exception& e) {
-        abandon_controllers(ctx, chip, st);
+        st.controller.abandon(ctx, chip, st.plan.arch);
         disable_after_failure(st, e);
     }
 }
@@ -700,7 +490,7 @@ void end(
         close_launch(
             ctx, chip, st, before, launch, read_all(ctx, chip, st), launch_flags(false, settled, launch.flags));
     } catch (const std::exception& e) {
-        abandon_controllers(ctx, chip, st);
+        st.controller.abandon(ctx, chip, st.plan.arch);
         disable_after_failure(st, e);
     }
 }
