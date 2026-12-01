@@ -69,6 +69,21 @@ constexpr eth_chan_directions direction_from_compact_index(eth_chan_directions f
     return static_cast<eth_chan_directions>(compact < f ? compact : compact + 1);
 }
 
+// The downstreams a router facing `facing` can forward a packet to on one VC, as the router kernel takes them
+// (VC<n>_LIVE_DOWNSTREAMS): in 2D one bit per direction, bit d for eth_chan_directions d; in 1D bit 0 for the one
+// downstream. `downstream_count` is the size of the router's downstream array on that VC (VC<n>_DOWNSTREAM_EDM_SIZE),
+// whose entries are in compact order (direction_from_compact_index).
+//
+// Every entry is live except, on an E/W-facing 2D router that does not turn packets, the N and S ones: a route
+// travels N/S before E/W. A router turns packets when it is an intermesh router (a packet landing in the mesh starts
+// its route there) or an intramesh router on an exit chip (a packet may leave the mesh in any direction).
+uint32_t live_downstream_mask(
+    eth_chan_directions facing,
+    bool is_2d_fabric,
+    uint32_t downstream_count,
+    bool is_intermesh_router,
+    bool is_intramesh_router_on_edge);
+
 // The producer slots of one router: which sender channel each non-self direction feeds, and which
 // direction feeds each channel. One rule, both directions, the VC worker offset included.
 //

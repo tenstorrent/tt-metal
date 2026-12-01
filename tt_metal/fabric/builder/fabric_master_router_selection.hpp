@@ -37,7 +37,7 @@ namespace tt::tt_fabric {
 //      Y-first function. This is the smallest decode.
 //
 // 2. Its live downstreams on each VC it forwards on: the routers it can pass a packet on to. Each one adds a copy of
-//    the per-packet forward, free-slot check and credit read code (router_downstream.hpp, live_downstreams<VC>()).
+//    the per-packet forward, free-slot check and credit read code (builder::live_downstream_mask).
 
 // What the choice needs to know about one router, taken from the compile-time arguments of the router's first RISC.
 struct MasterRouterCandidate {

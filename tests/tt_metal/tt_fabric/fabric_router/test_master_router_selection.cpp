@@ -11,6 +11,7 @@
 
 #include <vector>
 
+#include "tt_metal/fabric/builder/fabric_builder_helpers.hpp"
 #include "tt_metal/fabric/builder/fabric_master_router_selection.hpp"
 
 namespace tt::tt_fabric {
@@ -46,6 +47,31 @@ MasterRouterCandidate make_north_mesh_edge_candidate(chan_id_t eth_chan) {
     candidate.is_intramesh_router_on_edge = true;
     candidate.downstream_count_by_vc = {3, 3};
     return candidate;
+}
+
+constexpr uint32_t bit(eth_chan_directions direction) { return 1u << static_cast<uint32_t>(direction); }
+
+// The mask the router kernel takes as VC<n>_LIVE_DOWNSTREAMS.
+TEST(LiveDownstreamMaskTest, EastWestRoutersDoNotTurnOntoNorthSouth) {
+    using enum eth_chan_directions;
+    const auto mask = [](eth_chan_directions facing, uint32_t count, bool intermesh = false, bool on_edge = false) {
+        return builder::live_downstream_mask(facing, k_2d, count, intermesh, on_edge);
+    };
+    // entries are in compact order: E, W, N, S, Z without the router's own direction
+    EXPECT_EQ(mask(NORTH, 3), bit(EAST) | bit(WEST) | bit(SOUTH));
+    EXPECT_EQ(mask(SOUTH, 2), bit(EAST) | bit(WEST));
+    EXPECT_EQ(mask(EAST, 3), bit(WEST));
+    EXPECT_EQ(mask(WEST, 4), bit(EAST) | bit(Z));
+    EXPECT_EQ(mask(Z, 4), bit(EAST) | bit(WEST) | bit(NORTH) | bit(SOUTH));
+    EXPECT_EQ(mask(EAST, 0), 0u);
+    // routers that turn packets keep every entry
+    EXPECT_EQ(mask(EAST, 3, /*intermesh=*/true), bit(WEST) | bit(NORTH) | bit(SOUTH));
+    EXPECT_EQ(mask(WEST, 3, /*intermesh=*/false, /*on_edge=*/true), bit(EAST) | bit(NORTH) | bit(SOUTH));
+}
+
+TEST(LiveDownstreamMaskTest, OneDimensionalRoutersHaveOneDownstream) {
+    EXPECT_EQ(builder::live_downstream_mask(eth_chan_directions::EAST, /*is_2d_fabric=*/false, 1, false, false), 1u);
+    EXPECT_EQ(builder::live_downstream_mask(eth_chan_directions::EAST, /*is_2d_fabric=*/false, 0, false, false), 0u);
 }
 
 // Ensure that the tiebreak case isn't hit when an actual case exists (difference in forwarding downstreams).

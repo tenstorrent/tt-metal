@@ -46,19 +46,11 @@ static_assert(
     MAX_NUM_SENDER_CHANNELS <= (1u << downstream_sender_position_bits),
     "a fabric position does not fit in a DOWNSTREAM_VC<n>_SENDER_POSITIONS field");
 
-// The downstreams a router can forward to on VC, one bit per name. In 2D, the directions with an entry, but an
-// E/W-facing router inside a mesh never turns a packet onto N/S (Y first); intermesh routers (a landing decodes Y
-// first) and routers on a mesh's edge (an exit may leave in any direction) can. In 1D, downstream 0.
-template <size_t VC>
-constexpr uint32_t live_downstreams() {
-    if constexpr (is_2d) {
-        return Routing2DCodec::live_downstreams<static_cast<eth_chan_directions>(my_direction)>(
-            DOWNSTREAM_EDM_COUNT_BY_VC[VC], is_intermesh_router, is_intramesh_router_on_edge);
-    } else {
-        // In 1d, we either have one downstream or none
-        return DOWNSTREAM_EDM_COUNT_BY_VC[VC] > 0 ? 1u : 0u;
-    }
-}
+// The downstreams this router can forward to, per VC that forwards to routers, one bit per name
+// (VC<n>_LIVE_DOWNSTREAMS). The host owns the choice: it knows the fabric's routes, so which downstreams a packet can
+// be turned onto here.
+constexpr std::array<uint32_t, 2> LIVE_DOWNSTREAMS_BY_VC = {
+    NAMED_CT_ARG("VC0_LIVE_DOWNSTREAMS"), NAMED_CT_ARG("VC1_LIVE_DOWNSTREAMS")};
 
 // Whether VC's forwards can use the destination preset of their forward buffer pair: no receiver channel here
 // forwards on VC (any_forwards_on_vc), or VC goes to the same downstreams as the VC that presets the pair (the lowest
@@ -69,7 +61,7 @@ constexpr bool shares_pair_destination() {
         return true;
     } else {
         constexpr size_t owner = lowest_bit(CommandBuffers::vcs_on_forward_pair(VC));
-        return live_downstreams<VC>() == live_downstreams<owner>();
+        return LIVE_DOWNSTREAMS_BY_VC[VC] == LIVE_DOWNSTREAMS_BY_VC[owner];
     }
 }
 // Whether VC's forwards go to one live downstream, the one its pair's preset holds (true where nothing forwards on VC).
@@ -78,7 +70,7 @@ constexpr bool has_one_destination() {
     if constexpr (!any_forwards_on_vc(VC)) {
         return true;
     } else {
-        return popcount(live_downstreams<VC>()) == 1 && shares_pair_destination<VC>();
+        return popcount(LIVE_DOWNSTREAMS_BY_VC[VC]) == 1 && shares_pair_destination<VC>();
     }
 }
 // Whether every VC forwarded on VC's forward buffer pair has one destination, the same (has_one_destination).
@@ -216,7 +208,7 @@ struct FullPresetForwards {
 
     // After the opens: program the buffers with VC's one live downstream (every forwarding VC's: they share it).
     __attribute__((noinline)) static void preset(const DownstreamArgs& args) {
-        constexpr size_t entry = downstream_entry(lowest_bit(live_downstreams<VC>()));
+        constexpr size_t entry = downstream_entry(lowest_bit(LIVE_DOWNSTREAMS_BY_VC[VC]));
         if ((args.entries >> entry) & 1u) {
             constexpr uint8_t noc_vc = tt::tt_fabric::forward_and_local_write_noc_vc;
             const uint32_t dense = popcount(args.entries & ((1u << entry) - 1));  // entries below it with a downstream
@@ -395,7 +387,7 @@ struct Relay {
 template <size_t VC>
 struct Downstreams {
     using Traits = DownstreamTraits<VC>;
-    static constexpr uint32_t live = live_downstreams<VC>();
+    static constexpr uint32_t live = LIVE_DOWNSTREAMS_BY_VC[VC];
 
     std::array<DownstreamSenderChannelProgress, Traits::count> progress;  // by entry
     std::array<DownstreamLink, Traits::count> links;                      // by entry, set at init

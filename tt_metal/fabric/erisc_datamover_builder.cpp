@@ -1333,6 +1333,16 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     named_args["ENABLE_RISC_CPU_DATA_CACHE"] = enable_risc_cpu_data_cache;
     named_args["VC0_DOWNSTREAM_EDM_SIZE"] = vc0_downstream_edm_size;
     named_args["VC1_DOWNSTREAM_EDM_SIZE"] = vc1_downstream_edm_size;
+    const auto live_downstreams_of = [&](uint32_t downstream_edm_size) {
+        return builder::live_downstream_mask(
+            this->direction_,
+            fabric_context.is_2D_routing_enabled(),
+            downstream_edm_size,
+            this->is_inter_mesh,
+            is_intramesh_router_on_edge);
+    };
+    named_args["VC0_LIVE_DOWNSTREAMS"] = live_downstreams_of(vc0_downstream_edm_size);
+    named_args["VC1_LIVE_DOWNSTREAMS"] = live_downstreams_of(vc1_downstream_edm_size);
     named_args["ACTUAL_VC0_SENDER_CHANNELS"] = static_cast<uint32_t>(actual_sender_channels_vc0);
     named_args["ACTUAL_VC1_SENDER_CHANNELS"] = static_cast<uint32_t>(actual_sender_channels_vc1);
     named_args["ACTUAL_VC2_SENDER_CHANNELS"] = static_cast<uint32_t>(actual_sender_channels_vc2);

@@ -10,60 +10,22 @@
 
 #include <tt_stl/assert.hpp>
 
+#include "tt_metal/fabric/builder/fabric_builder_helpers.hpp"
+
 namespace tt::tt_fabric {
 
 namespace {
-
-// The number of live downstreams of a 2D router facing FACING.
-template <eth_chan_directions FACING>
-uint32_t count_live_2d_downstreams(
-    uint32_t downstream_count, bool is_intermesh_router, bool is_intramesh_router_on_edge) {
-    return static_cast<uint32_t>(std::popcount(
-        Routing2DCodec::live_downstreams<FACING>(downstream_count, is_intermesh_router, is_intramesh_router_on_edge)));
-}
-
-// The number of live downstreams a router facing `facing` forwards to on a VC; `downstream_count` is the size of the
-// router's downstream array for that VC. In 1D, the one downstream, if there is any.
-uint32_t count_live_downstreams(
-    eth_chan_directions facing,
-    bool is_2d_fabric,
-    uint32_t downstream_count,
-    bool is_intermesh_router,
-    bool is_intramesh_router_on_edge) {
-    if (!is_2d_fabric) {
-        return downstream_count > 0 ? 1 : 0;
-    }
-    switch (facing) {
-        case eth_chan_directions::EAST:
-            return count_live_2d_downstreams<eth_chan_directions::EAST>(
-                downstream_count, is_intermesh_router, is_intramesh_router_on_edge);
-        case eth_chan_directions::WEST:
-            return count_live_2d_downstreams<eth_chan_directions::WEST>(
-                downstream_count, is_intermesh_router, is_intramesh_router_on_edge);
-        case eth_chan_directions::NORTH:
-            return count_live_2d_downstreams<eth_chan_directions::NORTH>(
-                downstream_count, is_intermesh_router, is_intramesh_router_on_edge);
-        case eth_chan_directions::SOUTH:
-            return count_live_2d_downstreams<eth_chan_directions::SOUTH>(
-                downstream_count, is_intermesh_router, is_intramesh_router_on_edge);
-        case eth_chan_directions::Z:
-            return count_live_2d_downstreams<eth_chan_directions::Z>(
-                downstream_count, is_intermesh_router, is_intramesh_router_on_edge);
-        case eth_chan_directions::COUNT: break;
-    }
-    TT_THROW("Router facing {} has no downstream order", static_cast<uint32_t>(facing));
-}
 
 // The live downstreams of every VC the router forwards on, added up.
 uint32_t count_forwarding_downstreams(const MasterRouterCandidate& candidate) {
     uint32_t total = 0;
     for (const uint32_t downstream_count : candidate.downstream_count_by_vc) {
-        total += count_live_downstreams(
+        total += std::popcount(builder::live_downstream_mask(
             candidate.facing,
             candidate.is_2d_fabric,
             downstream_count,
             candidate.is_intermesh_router,
-            candidate.is_intramesh_router_on_edge);
+            candidate.is_intramesh_router_on_edge));
     }
     return total;
 }
