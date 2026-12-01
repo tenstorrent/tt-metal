@@ -104,7 +104,7 @@ No SUPPORTED change.
 
 **Outcome**: staged coalesced reads (one DRAM read per bank run into `cb_bounce_stage`, then an L1 reorder to page order; gated to pages under 1024 B, i.e. bf4b) plus `BOUNCE_STAGED_DEPTH = 6` take Qwen 2183 from 294.8 to 260.2 µs (1.27× the 204.8 µs roofline), 2184 233.0 → 203.2 (≤ 218.2), 2179 157.7 → 141.3 (≤ 155.5), 2182 58.8 → 52.1 (≤ 60.5), 2178 25.2 → 22.4 µs. All are medians of 3, bit-exact; bf16 / bf8b bounce paths are unchanged within noise. Measured and parked: `BOUNCE_NOC_SWAP` (every grid subset is a loss, 278–385 µs) and stage chunks below a block (noise). Not built: trid overlap of the reorder, which is off the critical path (ablating it: 274 vs 269 µs). Bottleneck now: readers finish by 150 µs; writers bind at 259 µs max vs 189 µs median. The cause is NoC arbitration unfairness that grows with each mover's distance along shared paths (writes-only into half the DRAM banks: 15 → 103 µs per core), not DRAM bandwidth (365 of 460.8 GB/s). Next: a rate-balanced or dynamic (shared-counter) bounce assignment. Not done because it changes the work split, beyond this heading's T1/T2 knobs.
 
-### [ ] Refinement 4 — Speed up the bf4b DRAM -> DRAM width-sharded cases and the decode-size conversions
+### [x] Refinement 4 — Speed up the bf4b DRAM -> DRAM width-sharded cases and the decode-size conversions
 
 **Type**: perf
 
@@ -115,3 +115,18 @@ No SUPPORTED change.
 Keep the Refinement 6 early returns (no program where stock returns its input) intact. No SUPPORTED change.
 
 **Done when**: Q2179, Q2181, Q2180, Q2177, Q2163 and Q2162 are faster than now, the golden suite is green, every case is still faster than stock ttnn, the zero-program unit test (g6_slice/test_g6_zero_program_forms.py) still passes, and no other case gets slower by more than 3 %.
+
+**Outcome**: four levers, all measured on device in the same session as their off settings.
+- Dynamic bounce split (16-page units claimed from a shared counter, ring depth 3, bf4b only): Q2179 143.5 → 124.3 µs (1.08× roofline), Q2181 63.7 → 57.8, Q2180 67.8 → 61.1, 2183 259.5 → 217.4, 2184 203.4 → 176.4.
+- Per-page NoC plan for pushes into L1 interleaved from owners on ≥ 3 rows: Q2162 1230 → 1064 ns; Panoptic 36 / 28 / 25 −33 / −25 / −17%.
+- One-page runs on fan-out L1 reshards: Q2163 993 → 951 ns.
+- Host-supplied L1 bank id for bank walks: Q2177 3274 → 3221 ns; Q2089 −10%.
+
+The guard set is within noise, and everything is bit-exact. Parked (measured losses or noise): host run addresses, bank-core pulls from L1 shards, fan-out pushes.
+
+Bottleneck now:
+- 2179: writes bind (writes alone 94.6 µs, reads alone 71.0, all-stub floor 27.3 from claim round trips and handshakes).
+- 2177: DRAM-bound plus a ~270 ns launch floor.
+- 2163 / 2162: source egress per NoC (~40 B/ns).
+
+Next: prefetch the next claim to hide ~1 µs atomic round trips on the reader. Not done because the reader is not the binding half.

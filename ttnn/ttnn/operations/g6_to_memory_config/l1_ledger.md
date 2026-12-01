@@ -7,8 +7,13 @@ Schema and audits: `.claude/references/l1-footprint-discipline.md`. Block axes (
 
 | CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
 |----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
-| `cb_bounce_pages` (bounce regime only) | `bounce_depth · bounce_block_pages`, with `bounce_depth = BOUNCE_STAGED_DEPTH` (6) for a staged read and `BOUNCE_DEPTH` (2) otherwise, and `bounce_block_pages = min(ceil(core_pages_max / bounce_depth), floor(L1_OP_BUDGET_BYTES / ((bounce_depth + [staged]) · page_size)))` | `bounce_depth · bounce_block_pages` — every slot is live at once by design (the reader fills later blocks while the writer drains earlier ones); equals capacity | `{leading: folded into tile_row, tile_row: folded into page, tile_col: folded into page, page: spans → bounce_block_pages per slot × bounce_depth}` | input dtype (`Float16_b`, `Bfp8_b`, `Bfp4_b`) — a dataflow-only byte payload that never passes through DEST, so the DEST-width rule does not apply | reader | writer | bounce kernels, the whole call | not shared with `cb_bounce_stage`: a block's slot receives the reorder while the stage still holds that block's runs, and earlier slots are still draining. Not aliased onto the input or output: in `bounce` both live in DRAM, and an L1 staging slot is the only place a DRAM→DRAM page can land (a NoC read lands only in the issuer's L1) |
+| `cb_bounce_pages` (bounce regime only) | `bounce_depth · bounce_block_pages`. Static split: `bounce_depth = BOUNCE_STAGED_DEPTH` (6) for a staged read, `BOUNCE_DEPTH` (2) otherwise, `bounce_block_pages = min(ceil(core_pages_max / bounce_depth), floor(L1_OP_BUDGET_BYTES / ((bounce_depth + [staged]) · page_size)))`. Dynamic split (staged reads, Refinement 4): `bounce_depth = BOUNCE_CLAIM_DEPTH` (3), `bounce_block_pages = BOUNCE_CLAIM_PAGES` (16, the claim unit) under the same clamp | `bounce_depth · bounce_block_pages` — every slot is live at once by design (the reader fills later blocks while the writer drains earlier ones); equals capacity | `{leading: folded into tile_row, tile_row: folded into page, tile_col: folded into page, page: spans → bounce_block_pages per slot × bounce_depth}` | input dtype (`Float16_b`, `Bfp8_b`, `Bfp4_b`) — a dataflow-only byte payload that never passes through DEST, so the DEST-width rule does not apply | reader | writer | bounce kernels, the whole call | not shared with `cb_bounce_stage`: a block's slot receives the reorder while the stage still holds that block's runs, and earlier slots are still draining. Not aliased onto the input or output: in `bounce` both live in DRAM, and an L1 staging slot is the only place a DRAM→DRAM page can land (a NoC read lands only in the issuer's L1) |
 | `cb_bounce_stage` (bounce, staged reads only: strided source, `page_size < BOUNCE_STAGE_BELOW_PAGE_BYTES`) | `bounce_stage_pages` = `bounce_block_pages` (`BOUNCE_STAGE_PAGES = 0`; N caps it at N) | the runs of one chunk; equals capacity while the chunk is reordered | `{page: spans → one block, held as per-bank runs}` | input dtype | reader (DRAM run reads) | reader (self-aimed L1 reorder) | bounce kernels, the whole call | cannot alias a `cb_bounce_pages` slot: a run lands in source order and is scattered to page order, so source and destination of the reorder overlap if they share bytes. Not allocated for 1088 B / 2048 B pages, which read per page |
+
+| `cb_bounce_ids` (bounce, dynamic split only) | `bounce_depth` pages of 16 B (`BOUNCE_ID_BYTES`) | the unit ids of the blocks in `cb_bounce_pages`, one per slot; equals capacity when the ring is full | `{page: n/a — one 32-bit unit id per block slot}` | `uint32` | reader (claimed unit id; `bounce_units` = done) | writer | bounce kernels, the whole call | not folded into `cb_bounce_pages`: a slot holds whole pages (bit-exact payload, NoC-written as runs), and a header word would break the page-aligned run writes; 48 B on 2183 |
+
+The dynamic split also adds one program semaphore (`CLAIM_SEMAPHORE`, one L1-aligned word on every bounce core; only the
+counter core's copy, logical `(G_x / 2, G_y / 2)`, is used), re-initialized to 0 by every launch.
 
 Pull and push regimes allocate **no CB**. Considered and decided per the reuse patterns: the
 phase boundary "page arrived" → "page stored" is not storage — pull packs straight into the
@@ -34,7 +39,8 @@ over the NoC). There is no transform, so patterns 2–4 have nothing to act on.
 | `nb` | L1 banks = `G` (one per compute core) | = `G` | `bank_cores_cover_grid`; otherwise bank regimes become `bounce` |
 | `core_pages_max` | `ceil(P / min(P, G))` — largest bounce assignment | ≤ 745 in INPUTS (bf4b 2183, G = 110) | `split_work_to_cores` balance |
 | `page_size` | `input_tensor.buffer_aligned_page_size()` | ∈ {2048, 1088, 576} B | TILE layout; dtype ∈ TARGET |
-| `bounce_depth` | bounce buffer depth | 2 (`BOUNCE_DEPTH`, per-page reads), 6 (`BOUNCE_STAGED_DEPTH`, staged reads) | host constants |
+| `bounce_depth` | bounce buffer depth | 2 (`BOUNCE_DEPTH`, per-page reads), 6 (`BOUNCE_STAGED_DEPTH`, staged reads, static split), 3 (`BOUNCE_CLAIM_DEPTH`, dynamic split) | host constants |
+| `bounce_units` | claim units of a dynamic bounce, `ceil(P / bounce_block_pages)` | 5120 (bf4b 2183, 16-page units) | 0 on a static split |
 | `L1_OP_BUDGET_BYTES` | L1 the model leaves the op per core | 1347776 B | model environment (BB-05) |
 | `bounce_block_pages` | bounce block | ≤ `floor(1347776 / (2 · page_size))` = 329 (bf16), 619 (bf8b) per-page; ≤ `floor(1347776 / (7 · 576))` = 334 (bf4b, staged) | the `min(...)` in its definition |
 | `bounce_stage_pages` | stage chunk | = `bounce_block_pages` when staged, else 0 | `BOUNCE_STAGE_PAGES = 0` |
@@ -51,7 +57,8 @@ Only one term is non-zero per regime: owner regimes into L1 carry the output sha
 `push_*` into DRAM carry nothing; `bounce` carries only the CB (its target is DRAM). Golden maxima:
 192512 B (`pull_bank`, Qwen 2078), 40960 B (L1-sharded targets), 429696 B
 (`bounce`, bf4b 2183 before Refinement 3: 2 · 373 · 576 B); since Refinement 3 the 2183 bounce is staged:
-`bounce_block_pages` = ceil(745 / 6) = 125, (6 · 125 + 125) · 576 B = 504000 B, as `plan_of` reports — all under 1347776 B. A shape whose `L1_op` exceeds the budget is
+`bounce_block_pages` = ceil(745 / 6) = 125, (6 · 125 + 125) · 576 B = 504000 B; since Refinement 4 the staged bounce
+uses the dynamic split, (3 · 16 + 16) · 576 + 3 · 16 B = 36912 B on every bf4b case, as `plan_of` reports — all under 1347776 B. A shape whose `L1_op` exceeds the budget is
 refused on the host before allocation (BB-05).
 
 ## Data-movement budget
@@ -71,7 +78,7 @@ Totals per tier for the chosen splits:
 |--------|-----------|------------------------|
 | `pull_shard`, `pull_bank` | `B` if the source is DRAM, else 0 | `B` (one transfer per page) |
 | `push_shard`, `push_bank` | `B` if the target is DRAM, else 0 | `B` |
-| `bounce` | `2B` (read once, write once) | `2B` — the minimum for DRAM→DRAM; a staged read adds one L1→L1 self-aimed pass of `B` on each mover (no link or DRAM bytes) |
+| `bounce` | `2B` (read once, write once) | `2B` — the minimum for DRAM→DRAM; a staged read adds one L1→L1 self-aimed pass of `B` on each mover (no link or DRAM bytes); the dynamic split adds one 4 B atomic round trip per claimed unit (`bounce_units` + one final claim per core) |
 
 > Cheapest-traffic split considered: owner moves (pull by the target's owner or push by the source's
 > owner) — one NoC transfer per page, each tensor crossing its tier once. Implemented: the owner

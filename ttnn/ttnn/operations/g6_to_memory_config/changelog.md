@@ -165,3 +165,38 @@ No kernel_lib helper applies to this op (whole pages moved as bytes, no compute 
 
 ### Experiments (committed, `perf_experiments/`)
 `owner_walk_lean/`, `reshard_l1_route/`, `push_dram_balance/`, `pull_bank_balance/`: each holds an op copy, its bench and its results.
+
+## Refinement 4 — Speed up the bf4b DRAM -> DRAM width-sharded cases and the decode-size conversions
+- Date: 2026-12-01
+- What was done: four levers, each a knob with one source of truth in the descriptor module and part of the cache key. Still one program per call. The Refinement 6 early return (no program when the target placement equals the input's) is untouched.
+  - **Dynamic bounce split** (`BOUNCE_CLAIM_PAGES = 16`, `BOUNCE_CLAIM_DEPTH = 3`; staged, i.e. bf4b, bounces only). This is the next lever Refinement 3 named: its writers on far cores bound the call under a static split.
+    - The page range is cut into 16-page units, two pages per DRAM bank.
+    - Each reader holds a free ring slot, then claims the next unit from a shared counter: a NoC atomic increment-and-get on semaphore 0 of the centre core, returning the old value at `MEM_NOC_ATOMIC_RET_VAL_ADDR`.
+    - The reader fills that one block with the existing `BounceFill` (staged coalesced read plus L1 reorder). The unit id goes to the writer through a new 16 B-page `cb_bounce_ids`, and the writer drains the unit with the existing `BounceDrain` run coalescing. A claim past the last unit ends both kernels.
+    - Every launch re-initializes the semaphore to 0. A unit test runs every variant twice on the cached program to pin this.
+    - Per-page (bf16 / bf8b) bounces keep the static split: within noise on DRAM width-sharded targets (bf16 220.5 → 222.9, bf8b 113.1 → 111.6 µs).
+  - **Bank hint** (`BANK_HINT = True`). pull_bank / push_bank cores get their L1 bank id as RT arg 0. The host reads it once per device from the allocator's map: `ttnn.reports.get_buffer_pages` over a scratch L1 interleaved tensor of `nb` pages, which is allocated and released with no program run. One firmware-table load confirms the hint; on a mismatch the core falls back to the scan.
+  - **Per-page NoC plan for pushes into L1 interleaved** (`PUSH_BANK_NOC_PLAN`, owners on ≥ `PUSH_BANK_PLAN_MIN_ROWS = 3` core rows). The Perf 1 `noc_choice` planner runs over (owner → bank core) transfers. Both RISCs walk the owner's pages and write those of their NoC, using the existing noc-mask words, now also read on the per-page owner walk.
+  - **Fan-out run cap** (`NOC_PLAN_FANOUT_RUN_PAGES = 1`). Planned L1-shard → L1-shard pulls with more target owners than source owners cap runs at one page (new CT arg `run_cap_pages`, mirrored by `shard_runs(cap=)`), so the plan splits each source's egress evenly over both NoCs.
+  - Parked, default off, measured: `RUN_ADDRESS_MAX_RUNS` gives host-computed run source addresses, skipping the sharded accessor. It trims the 2163 walk (walk-only 349 → 299 ns) but the call is egress-bound (2163 / 2073 / 2067 / 2070 within noise). `SHARDED_TO_BANK_PULL` makes bank cores pull from an L1-sharded source: 2162 1268 → 1984 ns, a loss. `FANOUT_PUSH_RATIO` makes source owners push a fan-out reshard: 2163 995 → 1201 ns with one mover, 1800 with two, a loss.
+  - Fixed a pre-existing ablation bug. `#if defined(G6_ABLATE_READ) && PULL` read the template parameter as 0 in the preprocessor, so `G6_ABLATE_READ` stubbed no owner transfer and `G6_ABLATE_WRITE` stubbed both directions. It is now `if constexpr`. Perf 1's owner "walk only" numbers were taken with both defines, so they stand.
+  - Reused: the bounce regime, `BounceFill` / `BounceDrain`, the staged read, `noc_choice` and its mask words, `owner_walk`, `find_own_bank`. Added: CT args 18–23 (`bounce_units`, counter NoC x/y, `cb_bounce_ids`, `run_address_at`, `run_cap_pages`; accessor args now from 24), `cb_bounce_ids`, one semaphore, `bank_core_map`, `bank_push_masks`, `run_address_args`. Plan fields added: `bounce_units`, `counter_core`, `run_address_at`, `run_cap_pages`.
+- Device perf: Tracy device kernel ns on chip 3 (p150, 1350 MHz). "Before" uses all four levers off (`BANK_HINT=0, PUSH_BANK_NOC_PLAN=0, NOC_PLAN_FANOUT_RUN_PAGES=0, BOUNCE_CLAIM_PAGES=0`), which reproduces the pre-refinement plans, measured in the same session. Small cells are medians of 19–20 launches after the first; bounce cells are medians of 2–3.
+  - Q2179 143.5 → 124.3 µs (1.08× its 115.2 µs roofline). Q2181 63.7 → 57.8 (54.4). Q2180 67.8 → 61.1 (57.6).
+  - Q2177 3274 → 3221 ns (an earlier session gave 3267 → 3196). Q2163 993 → 951 ns. Q2162 1230 → 1064 ns.
+  - Other bf4b bounce cells: 2183 259.5 → 217.4 µs, 2184 203.4 → 176.4, 2182 52.3 → 47.9, 2178 22.8 → 22.5 (noise).
+  - Other gains: Panoptic 36 1816 → 1221 ns, P28 1079 → 807, P25 1281 → 1059, Q2065 1170 → 1057, Q2089 983 → 886, Q2067 990 → 933, Q2130 974 → 944.
+  - Guard set (off vs on, ns), all within noise: q2074 1201/1209, q2121 896/889, q2158 301/305, q2071 2654/2616, push_bank (2064 input → DRAM) 1321/1293, p7 10047/10021, q2073 1021/1010, q2063 746/742, q2164 686/681, q2078 42646/42699, q2075 36630/36232, p34 19052/19110.
+  - Q2078 stays below its DRAM roofline (42.7 vs 45.5 µs).
+- Bottleneck now (2179 ablation, dynamic): reads alone 71.0 µs, writes alone 94.6 µs, every payload stubbed 27.3 µs (claim round trips plus CB handshakes), full 124.3 µs. The writes bind, at 1.08× the two-crossing roofline. Next: prefetch the next claim (issue unit k+1's atomic before reading unit k) to hide the ~1 µs claim round trips. Not done because the reader is not the binding half.
+  - 2177 is DRAM-bound (1.31 MB in ~2.7 µs of reads, ~485 GB/s) on top of a ~270 ns launch floor.
+  - 2163 / 2162 are bound by source-core egress per NoC (~40 B/ns per NoC, measured from per-core kernel spans).
+- Accuracy achieved: bit-exact (`torch.equal`, gate `"exact"`): PCC = 1.0, relative RMS = 0, on every bf4b bounce cell, the decode cells (2162, 2163, 2177), the knob matrix (2184, 2178, bf16 interleaved, ragged DRAM height- / block-sharded × 10 variants, each launched twice) and the golden slice.
+- Golden test progress: targeted slice `-k "BFLOAT4_B or l1_interleaved or l1_width_sharded or BFLOAT8_B"` 182 / 182. Unit directory 103 / 103. The `g6_to_memory_config` half of `g6_slice/test_g6_zero_program_forms.py` 10 / 10, run from a temporary copy: the file imports `ttnn.operations.g6_slice`, which is not in this tree, so it cannot be collected here as-is.
+- Issues encountered:
+  - On this board the device profiler records nothing for bounces into a DRAM-interleaved target: empty `profile_log_device.csv`, also with the pre-refinement kernels. Those paths keep the static split and were not timed.
+  - Tracy occasionally wrote a truncated ops CSV; the bench retries.
+- Tests added:
+  - `test_g6_to_memory_config_decode_plans.py`: plan pins plus two-launch exactness for 2162, 2063, Panoptic 36, 2163, 2073, 2177, including the bank hints.
+  - `test_g6_to_memory_config_bounce_write_runs.py`: `static_split` and `claims_small` (5-page claims, depth 2) variants; every variant now runs twice, which pins the counter reset.
+  - `probes/bench_bounce.py`: any Qwen / Panoptic case, `G6_REPEAT` with a profiler flush per launch, and `push_bank` / `bf16_interleaved_2d` scenarios.

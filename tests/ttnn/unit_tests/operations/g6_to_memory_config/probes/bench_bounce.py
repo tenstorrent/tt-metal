@@ -33,6 +33,9 @@ SCENARIOS["bf16_interleaved"] = {
 # The same 3072 bf16 pages as a 2-D tensor (the 3-D case's profiler capture comes back empty on this board).
 SCENARIOS["bf16_interleaved_2d"] = dict(SCENARIOS["bf16_interleaved"], shape=[2048, 1536])
 
+# push_bank guard: Qwen 2064's L1 interleaved input -> DRAM interleaved.
+SCENARIOS["push_bank"] = dict(CASES[("Qwen", 2064)][0], out_memory={"buffer": "dram", "scheme": "interleaved"})
+
 # 2183's volume, width-sharded over half the DRAM banks: 0-3 (one DRAM column) or 4-7 (the other).
 for name, (first, last) in {"banks0_3": (0, 3), "banks4_7": (4, 7)}.items():
     SCENARIOS[name] = {
