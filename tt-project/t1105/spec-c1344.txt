@@ -1,0 +1,7 @@
+ID=t1105-c1344
+TASK=t1105
+CONFIG=t1105-c1344
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1105
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1105/run1105.sh 131ab76fe28ea8fa19f000f41df68ad349704898 c1344
