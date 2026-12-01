@@ -87,6 +87,9 @@ class ScriptedModel:
     def capture_decode_traces(self, decode_trace):  # Qwen38FlashNextModel.capture_decode_traces: no split to release
         return decode_trace.capture_all()
 
+    def log_serving_dram(self):  # Qwen38FlashNextModel: after every start-up trace
+        self.dram_logs = getattr(self, "dram_logs", 0) + 1
+
 
 def _generate(scripts, max_new_tokens, prompts=None, **kwargs):
     """scripts: one per user, in batch order."""

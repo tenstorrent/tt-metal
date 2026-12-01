@@ -63,6 +63,12 @@ import torch
 from loguru import logger
 
 from models.demos.qwen38_flash_next.tt import run_config as rc
+from models.demos.qwen38_flash_next.tt.device_memory import (
+    census_diff_line,
+    census_groups,
+    device_tensor_census,
+    dram_line,
+)
 from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK, Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.model_config import DEFAULT_HF_MODEL, Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.prefix_cache import MIN_RECOMPUTE
@@ -284,6 +290,8 @@ class Qwen38FlashNextForCausalLM:
         self.split_keep_snapshots_s = run_config.split_keep_snapshots_s
         self.split_keep_max_extra_s = run_config.split_keep_max_extra_s
         self.split_keep_reuse = run_config.split_keep_reuse
+        self.dram_census = run_config.dram_census
+        self._last_census = None
         self.row_split = run_config.row_split
         self.path_costs = rc.PREFILL_PATH_COSTS
         self.row_split_decision = None  # RowSplitDecision of the last use_row_split
@@ -600,7 +608,15 @@ class Qwen38FlashNextForCausalLM:
             # Running totals on every prefill once a keep happened: a later resume from a kept snapshot shows here
             # (perf/prefix_cache_load/parse_log.py takes the change over a window).
             done += f"; snapshot keeping so far: {index.keeps}"
+        dram = dram_line(getattr(model, "mesh", None))
+        if dram:  # what serving leaves free (an eager prefill allocates its buffers; DRAM is tight at the 1M context)
+            done += f"; {dram}"
         logger.info(done)
+        if getattr(self, "dram_census", False):
+            groups = census_groups(device_tensor_census(model))
+            before = self._last_census if self._last_census is not None else groups
+            logger.info(f"DRAM census after the prefill: {census_diff_line(before, groups)}")
+            self._last_census = groups
         for s, cs in zip(slots, chip_slots):
             self.sampler.start(s)  # a new request: its seeded generator restarts
             if model.device_sampler is not None:  # and its device seed base (tt/device_sampling.py)
@@ -877,7 +893,11 @@ class Qwen38FlashNextForCausalLM:
                     # traces in warmup_model_decode); their SlotVerifyTrace objects also make the split capture keep
                     # room for those traces (split_trace.decode_trace_reserve).
                     self._compile_verify_steps()
+                census = census_groups(device_tensor_census(model)) if getattr(self, "dram_census", False) else None
                 model.capture_split_traces()
+                if census is not None:  # what the captured keys keep allocated, by attribute
+                    after = census_groups(device_tensor_census(model))
+                    logger.info(f"DRAM census over the start-up split capture: {census_diff_line(census, after)}")
         except BaseException:
             self._release_failed_warmup()
             raise
@@ -993,6 +1013,10 @@ class Qwen38FlashNextForCausalLM:
             else:
                 logger.info("Qwen3.8-Flash-Next warmup: capturing the decode traces of every QSA width")
                 self.model.capture_decode_traces(self._decode_trace)  # SlotDecodeTrace.warm_up, after the split traces
+            self.model.log_serving_dram()  # every start-up trace is live: the DRAM serving starts with
+            if getattr(self, "dram_census", False):  # the baseline the first served prefill is compared with
+                self._last_census = census_groups(device_tensor_census(self.model))
+                logger.info(f"DRAM census after start-up: tracked {sum(self._last_census.values()) / 2**20:.0f} MiB")
         except BaseException:
             self._release_failed_warmup()
             raise

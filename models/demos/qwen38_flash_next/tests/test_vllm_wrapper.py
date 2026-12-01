@@ -75,6 +75,11 @@ class RecordingModel:
     def capture_decode_traces(self, decode_trace):  # Qwen38FlashNextModel.capture_decode_traces: no split to release
         return decode_trace.warm_up()
 
+    def log_serving_dram(self):  # Qwen38FlashNextModel: after every start-up trace
+        self.dram_logs = getattr(self, "dram_logs", 0) + 1
+        if hasattr(self, "events"):
+            self.events.append("serving_dram")
+
     def warm_up_prefill(self):
         assert not self.slots.live.any()
         self.warm_ups += 1
@@ -284,6 +289,7 @@ def test_traced_warmup_captures_the_decode_trace(traced):
     assert (
         trace.model is traced.model and trace.warm_ups == 2
     )  # one trace object; SlotDecodeTrace.warm_up skips a captured width
+    assert traced.model.dram_logs == 2, "after every traced decode warm-up's captures"
     assert not traced.model.decodes
 
 
@@ -1488,10 +1494,37 @@ def test_speculative_start_up_captures_the_split_traces_after_compiling_the_veri
         "verify_compile",
         "split_capture with 1 verify set(s) to reserve for",
     ]
-    assert events[-1] == "decode_verify_capture of 1 verify set(s)"
+    assert events[-2:] == ["decode_verify_capture of 1 verify set(s)", "serving_dram"]  # with every trace live
     assert events.count("verify_new k=3") == 1  # the decode warm-up reuses the compiled verify trace
     assert "split_release" not in events
     assert not model.slots.live.any()
+
+
+def test_dram_census_names_what_the_start_up_split_capture_keeps(spec_startup, monkeypatch):
+    """QWEN38_DRAM_CENSUS: the start-up logs which model attributes the row-split capture left device memory in (the
+    census before and after it), then the baseline the first served prefill is compared with."""
+    from loguru import logger
+
+    wrapper, model, _ = spec_startup
+    wrapper.dram_census = True
+    mib = 1 << 20
+
+    def census(root):
+        assert root is model
+        traced = len(model.split_trace.traces)
+        return {"model.kv": 100 * mib, **{f"model.split_trace.traces[{i}][2]": 10 * mib for i in range(traced)}}
+
+    monkeypatch.setattr(qwen38_vllm, "device_tensor_census", census)
+    lines = []
+    sink = logger.add(lambda msg: lines.append(str(msg)), level="INFO")
+    try:
+        wrapper.warmup_model_prefill(enable_trace=False)
+        wrapper.warmup_model_decode(enable_trace=True)
+    finally:
+        logger.remove(sink)
+    over = [s for s in lines if "DRAM census over the start-up split capture" in s]
+    assert len(over) == 1 and "tracked 110 MiB (+10.0); model.split_trace.traces[*][*] +10.0 MiB" in over[0]
+    assert any("DRAM census after start-up: tracked 110 MiB" in s for s in lines)
 
 
 def test_speculative_traces_that_do_not_fit_next_to_the_split_traces_release_them(spec_startup):
@@ -1510,6 +1543,7 @@ def test_speculative_traces_that_do_not_fit_next_to_the_split_traces_release_the
         "verify_new k=3",
         "verify_compile",
         "decode_verify_capture of 1 verify set(s)",
+        "serving_dram",
     ]
 
 

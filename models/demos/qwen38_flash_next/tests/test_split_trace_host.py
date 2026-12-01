@@ -323,3 +323,185 @@ def test_decode_trace_reserve(monkeypatch):
     monkeypatch.setenv("QWEN38_DECODE_TRACE_RESERVE_MB", "600")
     assert split_trace.decode_trace_reserve(10) == 600 << 20
     assert split_trace.decode_trace_reserve(10, verify_sets=1) == 600 << 20
+
+
+def test_log_serving_dram_reports_the_start_up_state(monkeypatch, env):
+    """log_serving_dram (end of serving start-up): one line with the DRAM serving starts with and the live split
+    traces -> the (allocated, total, largest free) report, or None when the device does not report DRAM."""
+    from loguru import logger
+
+    from models.demos.qwen38_flash_next.tt import model as model_module
+    from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
+
+    model, _ = env
+    tracer = SplitStepTrace(model, max_traces=8)
+    model.run(2 * ROWS * CHUNK, tracer)
+    mib = 1 << 20
+    monkeypatch.setattr(model_module, "dram_per_chip", lambda mesh: (25768 * mib, 29523 * mib, 3754 * mib))
+    monkeypatch.setattr(model_module, "dram_line", lambda mesh: "DRAM 25768 of 29523 MiB")
+    m = types.SimpleNamespace(mesh=object(), split_trace=tracer, serving_dram_headroom=4096 * mib)
+    lines = []
+    sink = logger.add(lambda msg: lines.append(str(msg)), level="INFO")
+    try:
+        assert Qwen38FlashNextModel.log_serving_dram(m) == (25768 * mib, 29523 * mib, 3754 * mib)
+    finally:
+        logger.remove(sink)
+    assert any(
+        "serving DRAM after start-up: DRAM 25768 of 29523 MiB" in s and "2 row-split trace(s) live" in s for s in lines
+    )
+    monkeypatch.setattr(model_module, "dram_per_chip", lambda mesh: None)
+    assert Qwen38FlashNextModel.log_serving_dram(m) is None
+
+
+def test_free_split_inputs_keeps_only_what_live_traces_read(env):
+    """_free_split_inputs (after the warm-up's split variants and after every served split prompt): with a
+    tracer, the inputs its live traces read stay; without one, every input is freed."""
+    from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
+
+    model, _ = env
+    n = 3 * ROWS * CHUNK - 70
+    for step in model.steps(n):  # eager only (no tracer): the inputs stay allocated per step shape
+        model._prefill_split_step(step)
+        step.close()
+    buffers = model._row_split.inputs.buffers
+    assert buffers
+    m = types.SimpleNamespace(_row_split=model._row_split, split_trace=None)
+    Qwen38FlashNextModel._free_split_inputs(m)
+    assert not buffers
+
+    tracer = SplitStepTrace(model, max_traces=1)
+    model.run(n, tracer)  # 3 keys captured in turn, only the last trace stays live
+    m.split_trace = tracer
+    model.run(n, tracer)  # replays the live key, the other two run eagerly and re-allocate their inputs
+    Qwen38FlashNextModel._free_split_inputs(m)
+    read = step_inputs.recorded_keys(next(iter(tracer.traces.values()))[1])
+    assert set(buffers) == read
+    Qwen38FlashNextModel._free_split_inputs(types.SimpleNamespace(_row_split=None, split_trace=None))  # no-op
+
+
+def test_dram_census_names_the_attributes_holding_device_tensors(monkeypatch):
+    """device_tensor_census (QWEN38_DRAM_CENSUS): every allocated device tensor reachable through the package's
+    objects, dicts and lists, once, by path; census_groups folds indices; census_diff_line names the changes."""
+    from models.demos.qwen38_flash_next.tt import device_memory
+
+    class Tensor:
+        def __init__(self, pages, device=True, allocated=True):
+            self.pages, self.device, self.allocated = pages, device, allocated
+
+        def storage_type(self):
+            return "device" if self.device else "host"
+
+        def is_allocated(self):
+            return self.allocated
+
+        def buffer_num_pages(self):
+            return self.pages
+
+        def buffer_aligned_page_size(self):
+            return 1 << 20
+
+    monkeypatch.setattr(
+        device_memory,
+        "ttnn",
+        types.SimpleNamespace(Tensor=Tensor, StorageType=types.SimpleNamespace(DEVICE="device")),
+    )
+
+    class Holder:  # an object of the package walked (this test module)
+        pass
+
+    shared = Tensor(5)
+    layers = []
+    for i in range(2):
+        layer = Holder()
+        layer.cache = Tensor(3)
+        layer.host = Tensor(7, device=False)
+        layer.freed = Tensor(9, allocated=False)
+        layers.append(layer)
+    model = Holder()
+    model.layers = layers
+    model.store = {"a": shared, "b": shared}  # one tensor, two paths: counted once
+    model.other = object()
+    census = device_memory.device_tensor_census(model, package=Holder.__module__)
+    assert sorted(census.values()) == [3 << 20, 3 << 20, 5 << 20]
+    groups = device_memory.census_groups(census)
+    assert groups["model.layers[*].cache"] == 6 << 20
+    layers[0].grown = Tensor(4)
+    after = device_memory.census_groups(device_memory.device_tensor_census(model, package=Holder.__module__))
+    line = device_memory.census_diff_line(groups, after)
+    assert "model.layers[*].grown +4.0 MiB" in line and "(+4.0)" in line
+
+
+def test_kv_cache_keeps_no_zero_heads_for_a_prefill_chunk(monkeypatch):
+    """SparseKVCache.attend pads the query heads that share a KV head to a multiple of 32 with zero heads. For whole
+    tiles of rows (a prefill chunk) the pad op writes them and no tensor is kept: kept per chunk size, they held 20 KiB
+    per row in every cache (0.9 GiB per chip for one 2048-token chunk size) and every row-split trace kept its own.
+    For fewer rows (a decode or verify step) one tile-row tensor per shape is kept and concatenated, as before."""
+    from models.demos.qwen38_flash_next.tt import sparse_kv_cache
+
+    class T:
+        def __init__(self, shape, name):
+            self.shape, self.name = tuple(shape), name
+
+    ops, freed, made = [], [], []
+
+    def concat(tensors, dim, memory_config=None):
+        shape = list(tensors[0].shape)
+        shape[dim] = sum(t.shape[dim] for t in tensors)
+        ops.append(("concat", dim % 4, tuple(t.name for t in tensors)))
+        return T(shape, "concat")
+
+    def pad(t, padding, value, memory_config=None):
+        ops.append(("pad", tuple(padding), value, memory_config))
+        return T([n + before + after for n, (before, after) in zip(t.shape, padding)], "pad")
+
+    def zeros(shape, **kw):
+        made.append(tuple(shape))
+        return T(shape, "kept zeros")
+
+    def sparse_sdpa(q, rows, indices, v_dim, **kw):
+        ops.append(("sparse_sdpa", q.shape))
+        return T((*q.shape[:3], v_dim), "attended")
+
+    real = sparse_kv_cache.ttnn
+    monkeypatch.setattr(
+        sparse_kv_cache,
+        "ttnn",
+        types.SimpleNamespace(
+            TILE_SIZE=32,
+            bfloat16=real.bfloat16,
+            TILE_LAYOUT="tile",
+            ROW_MAJOR_LAYOUT="row_major",
+            DRAM_MEMORY_CONFIG="dram",
+            zeros=zeros,
+            zeros_like=lambda t: T(t.shape, "zeros_like"),
+            concat=concat,
+            pad=pad,
+            to_layout=lambda t, layout, memory_config=None: T(t.shape, t.name),
+            slice=lambda t, start, end, memory_config=None: T(end, "slice"),
+            deallocate=lambda t: freed.append(t.name),
+            transformer=types.SimpleNamespace(
+                sparse_sdpa=sparse_sdpa, SparseKVFormat=types.SimpleNamespace(BF16="BF16")
+            ),
+        ),
+    )
+    cache = object.__new__(sparse_kv_cache.SparseKVCache)
+    cache.mesh, cache.head_dim, cache.dtype, cache.rows = None, 256, real.bfloat16, T((1, 1, 4096, 512), "rows")
+
+    def attend(heads, rows):
+        del ops[:]
+        out = cache.attend(T((1, heads, rows, 256), "q"), T((1, 1, rows, 64), "indices"), 0.0625)
+        assert out.shape == (1, heads, rows, 256)
+        assert ("sparse_sdpa", (1, 32, rows, 512)) in ops, "32 query heads of [0 | q] rows"
+        return [op for op in ops if op[0] == "pad" or op[:2] == ("concat", 1)]
+
+    for chunk in (128, 2048):  # whole tiles: one pad op of 20 zero heads, nothing kept
+        assert attend(12, chunk) == [("pad", ((0, 0), (0, 20), (0, 0), (0, 0)), 0.0, "dram")]
+    assert not made and "_pads" not in vars(cache)
+
+    for rows in (1, 4, 1, 4):  # a decode step, a verify pass: the kept zero heads, made once per shape
+        assert attend(12, rows) == [("concat", 1, ("concat", "kept zeros"))]
+    assert made == [(1, 20, 1, 512), (1, 20, 4, 512)] and set(cache._pads) == set(made)
+    assert "kept zeros" not in freed
+
+    assert attend(32, 2048) == [] and attend(32, 1) == [], "a whole tile of heads needs no zero heads"
+    assert made == [(1, 20, 1, 512), (1, 20, 4, 512)]
