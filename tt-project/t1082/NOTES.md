@@ -4,7 +4,7 @@ Serves obligation o359 (user message 2011, chat c3897f6). A measure only: no cod
 Cells: stack10-ldds, stack10-ldss, stack10-ddss (10 s chain clip), stack4-dsss (4 s answer clip). Times below are PST.
 Also serves part 1 of obligation o361 (message 2074).
 
-## State at 04:20 PST 12-01 (fifth run, run folder 3958: FINISHED, hand-off done) - read this first
+## State at 04:17 PST 12-01 (fifth run, run folder 3958: FINISHED, hand-off done) - read this first
 
 Nothing is left to do. No device job ran in this run (jobs of the task: 842 failed, 852 = s10, 863 = s4: 3 of 4).
 - s4 checked: `flags_ok` true, cache misses 0, patterns as planned on all 8 kept clips.
@@ -21,7 +21,8 @@ Nothing is left to do. No device job ran in this run (jobs of the task: 842 fail
     alone, overlap 32 alone) are UNCLEAR on VBench: the 24-clip cap was used on the controls and the stacks.
   - stack4-dsss PASS (4 of 4): control 4.30 s -> 3.97 s here, about 3.59 s as served.
   A pass is a proposal for the user's own stream worker only; open condition: the user's look at the pairs.
-- Four `result:` notes sent at 04:14 PST, receipts filed for o359 and o361 (part 1 only; the rest is task 1083's).
+- Four `result:` notes sent at 04:14 PST and an addendum at 04:16 PST (whole-frame band flicker: Ldds stack +8.6%,
+  Ldss stack +8.0%, limit +10%; the notes gave the fur-window readings), receipts filed for o359 and o361 (part 1 only; the rest is task 1083's).
 - Clean-up: `data/t1082/jit`, `tmp` and `dit_cache` (a link) removed; the data folder is 4.9 G (ledger entry 6802
   ends 12-14; the result folder's entry 6803 ends 12-30).
 - Message 2109 (02:50 PST, the two-pass upscaler lead) is another task's; skipped here.
