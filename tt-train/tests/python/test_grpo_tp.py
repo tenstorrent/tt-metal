@@ -58,8 +58,8 @@ def test_batch_layout_tp(tp_mesh):
     uploaded = ttml.autograd.Tensor.from_numpy(rows, ttnn.Layout.ROW_MAJOR, ttnn.DataType.FLOAT32, layout.mapper)
     read = layout.to_torch(uploaded.get_value())
     assert tuple(read.shape) == (4, SEQ)
-    np.testing.assert_array_equal(read.numpy(), rows)
-    np.testing.assert_array_equal(ttnn.to_torch(ttnn.get_device_tensors(uploaded.get_value())[1]).numpy(), rows)
+    np.testing.assert_array_equal(read.float().numpy(), rows)
+    np.testing.assert_array_equal(ttnn.to_torch(ttnn.get_device_tensors(uploaded.get_value())[1]).float().numpy(), rows)
 
 
 def test_policy_nlog_probs_tp(tp_mesh):
