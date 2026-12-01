@@ -303,6 +303,7 @@ def test_preview_pass_time(mesh_device):
         "layer_ms": {k: [round(1000 * min(v), 1), round(1000 * sum(v) / len(v), 1), len(v)] for k, v in times.items()},
         "moe_rows_maxload_rowsrun_pairs": stats,
         "moe_tiers": [m.last_plans for m in _moes(model)],
+        "moe_hot_k": [m.ranked["k"] if m.ranked else None for m in _moes(model)],
         "moe_section_ms": moe_section_ms, "fused_swiglu": _moes(model)[0].fused_swiglu,
         "fused_fma": _moes(model)[0].fused_fma,
         "expert_rows_per_device": [_expert_rows(m.last_loads, m.local_heads) for m in _moes(model)],
