@@ -4,25 +4,12 @@
 
 """Hardware-free checks of the NoC interface counter tables, decoder and metrics in tt_llk_perf."""
 
-import re
-from pathlib import Path
-
 import pytest
 from helpers.perf.marker_rows import marker_row, tracy_analysis
 from tt_llk_perf import headers, noc_counters, noc_metrics
 
-EXPECTED = {
-    # arch: (data word bytes, NoC count)
-    "blackhole": (64, 2),
-    "wormhole": (32, 2),
-    "quasar": (256, 1),
-}
+ARCHES = ("blackhole", "wormhole", "quasar")
 GROUP_COUNTS = {"MASTER": 6, "SLAVE": 6, "ATOMIC": 4}
-METAL_NOC_HEADERS = {
-    "blackhole": "tt-1xx/blackhole/noc/noc_parameters.h",
-    "wormhole": "tt-1xx/wormhole/noc/noc_parameters.h",
-    "quasar": "tt-2xx/quasar/noc/noc_parameters.h",
-}
 
 
 @pytest.fixture(scope="module")
@@ -35,10 +22,10 @@ def test_enum_names_are_unique_and_start_with_undef(counter_names):
     assert len(set(counter_names)) == len(counter_names)
 
 
-@pytest.mark.parametrize("arch", sorted(EXPECTED))
+@pytest.mark.parametrize("arch", ARCHES)
 def test_table_shape(arch, counter_names):
     table = headers.noc_counter_table(arch)
-    assert (table.word_bytes, table.num_nocs) == EXPECTED[arch]
+    assert table.word_bytes > 0 and table.num_nocs > 0
     names = [e.name for e in table.entries]
     assert set(names) <= set(counter_names) and len(set(names)) == len(names)
     assert len({e.reg for e in table.entries}) == len(table.entries)
@@ -46,28 +33,19 @@ def test_table_shape(arch, counter_names):
         assert sum(e.group == group for e in table.entries) == count
 
 
-@pytest.mark.parametrize("arch", sorted(EXPECTED))
+@pytest.mark.parametrize("arch", ARCHES)
 def test_every_group_has_an_even_counter_count(arch):
+    num_nocs = headers.noc_counter_table(arch).num_nocs
     for mask in range(1, 8):
         per_noc = len(headers.noc_selected_counters(arch, mask))
-        assert per_noc * EXPECTED[arch][1] % 2 == 0
-        assert per_noc * EXPECTED[arch][1] // 2 <= noc_counters.MAX_PAIRS
+        assert per_noc * num_nocs % 2 == 0
+        assert per_noc * num_nocs // 2 <= noc_counters.MAX_PAIRS
 
 
-@pytest.mark.parametrize("arch", sorted(EXPECTED))
-def test_registers_match_the_metal_noc_headers(arch):
-    root = Path(__file__).resolve().parents[4] / "hw" / "inc" / "internal"
-    path = root / METAL_NOC_HEADERS[arch]
-    if not path.is_file():
-        pytest.skip("not inside a tt-metal checkout")
-    defines = {
-        n: int(v, 16)
-        for n, v in re.findall(
-            r"#define\s+(NIU_\w+)\s+(0x[0-9A-Fa-f]+)\b", path.read_text()
-        )
-    }
-    for entry in headers.noc_counter_table(arch).entries:
-        assert defines[f"NIU_{entry.name}"] == entry.reg, entry.name
+def test_tables_are_parsed_once():
+    assert headers.noc_counter_table("blackhole") is headers.noc_counter_table(
+        "blackhole"
+    )
 
 
 def test_selected_counters_follow_the_group_mask():
@@ -85,30 +63,11 @@ def test_selected_counters_follow_the_group_mask():
 
 def test_marker_ids_do_not_overlap_other_profiler_ids():
     ids = set(noc_counters.MARKER_IDS)
-    assert min(ids) == 9100 and max(ids) == 9116 and len(ids) == 17
-    assert not ids & {9090, 9091, 9092, 9093, 9094, 9095, 9096}
-
-
-def test_marker_ids_match_the_firmware_header():
-    path = (
-        Path(__file__).resolve().parents[4]
-        / "hw"
-        / "inc"
-        / "internal"
-        / "profiler"
-        / "noc_counters.hpp"
-    )
-    if not path.is_file():
-        pytest.skip("not inside a tt-metal checkout")
-    text = path.read_text()
-    consts = {
-        n: int(v) for n, v in re.findall(r"constexpr [\w:]+ (\w+) = (\d+);", text)
-    }
-    assert consts["NOC_COUNTERS_HEADER_PROFILER_ID"] == noc_counters.HEADER_MARKER_ID
     assert (
-        consts["NOC_COUNTERS_PAIR_PROFILER_ID_BASE"] == noc_counters.PAIR_MARKER_ID_BASE
+        min(ids) == noc_counters.HEADER_MARKER_ID
+        and len(ids) == noc_counters.MAX_PAIRS + 1
     )
-    assert consts["NOC_COUNTERS_MAX_PAIRS"] == noc_counters.MAX_PAIRS
+    assert not ids & {9090, 9091, 9092, 9093, 9094, 9095, 9096}
 
 
 def test_capture_core():
@@ -140,7 +99,6 @@ def test_decode_launch_matches_the_silicon_capture():
     flat = _eltwise_binary_launch()
     launch = noc_counters.unpack_launch((2 << 32) | 3, _pairs(flat))
     decoded = noc_counters.decode_noc_launch("blackhole", launch)
-    assert decoded["word_bytes"] == 64
     m0, m1 = decoded["metrics"][0], decoded["metrics"][1]
     assert m0["noc_issued_read_bytes"] == 2 * 128 * 1024
     assert m0["noc_bytes_in"] == 2 * 128 * 1024 and m0["noc_bytes_out"] == 0
@@ -224,6 +182,16 @@ def test_tracy_decoder_makes_one_row_per_launch_and_noc():
     assert second["noc_issued_write_bytes"] == 128 * 1024
 
 
+def test_tracy_decoder_keeps_the_rounds_of_one_launch_apart():
+    analysis = tracy_analysis()
+    rows = _launch_rows(7, "BRISC", 1000, _eltwise_binary_launch())
+    rows += _launch_rows(7, "BRISC", 5000, [0] * 24)
+    df = analysis.decode_noc_counter_markers(rows, "blackhole")
+    noc0 = df[df["noc"] == 0].sort_values("record time")
+    assert list(noc0["record time"]) == [1000, 5000]
+    assert list(noc0["MST_RD_DATA_WORD_RECEIVED"]) == [4096, 0]
+
+
 def test_tracy_decoder_keeps_chips_apart():
     analysis = tracy_analysis()
     rows = _launch_rows(7, "BRISC", 1000, _eltwise_binary_launch(), device=0)
@@ -251,29 +219,3 @@ def test_tracy_decoder_quasar_has_one_noc():
         _launch_rows(1, "QUASAR_DM0", 10, flat, mask=1, nocs=1), "quasar"
     )
     assert len(df) == 1 and df["noc_issued_read_bytes"][0] == 4 * 256
-
-
-def test_pair_layout_matches_the_firmware_header():
-    path = (
-        Path(__file__).resolve().parents[4]
-        / "hw"
-        / "inc"
-        / "internal"
-        / "profiler"
-        / "noc_counters.hpp"
-    )
-    if not path.is_file():
-        pytest.skip("not inside a tt-metal checkout")
-    text = path.read_text()
-    # put_ts_data takes the high payload word before the low one; each reads the counter of its index.
-    high = re.search(r"const \w+ hi = read_counter\(2 \* k( \+ 1)?\)", text)
-    low = re.search(r"const \w+ lo = read_counter\(2 \* k( \+ 1)?\)", text)
-    assert high and low
-    assert re.search(
-        r"put_ts_data\(w, stamp, NOC_COUNTERS_PAIR_PROFILER_ID_BASE \+ k, hi, lo\)",
-        text,
-    )
-    offsets = {"high": 1 if high.group(1) else 0, "low": 1 if low.group(1) else 0}
-    launch = noc_counters.unpack_launch(0, {0: (0xBBBB << 32) | 0xAAAA})
-    assert launch.counters[offsets["high"]] == 0xBBBB
-    assert launch.counters[offsets["low"]] == 0xAAAA

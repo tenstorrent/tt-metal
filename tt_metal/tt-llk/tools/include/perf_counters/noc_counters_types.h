@@ -34,6 +34,11 @@ enum class NocCounter : std::uint16_t
     SLV_POSTED_ATOMIC_RECEIVED,
 };
 
+// Profiler marker ids of one launch's capture: a header, then one marker per pair of counters.
+inline constexpr std::uint16_t MARKER_HEADER_ID    = 9100;
+inline constexpr std::uint16_t MARKER_PAIR_ID_BASE = 9101;
+inline constexpr std::uint16_t MARKER_MAX_PAIRS    = 16;
+
 // Capture groups; the bit of a group is 1 << group in the option mask.
 enum class NocGroup : std::uint8_t
 {

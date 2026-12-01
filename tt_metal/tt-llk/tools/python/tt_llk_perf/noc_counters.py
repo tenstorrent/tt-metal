@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Decoder of the metal profiler's NoC interface counter markers (ids 9100 to 9116).
-Names, capture order, NoC count and data word size come from tools/include/perf_counters/noc_counters_*.h through
-headers.py; the derived byte and request totals are in noc_metrics.py.
+Marker ids, names, capture order, NoC count and data word size come from tools/include/perf_counters/noc_counters_*.h
+through headers.py; the derived byte and request totals are in noc_metrics.py.
 
 One launch is a header marker (id 9100: noc count << 32 | group mask) and one marker per pair of counters (id 9101 + k:
 counter[2k + 1] << 32 | counter[2k]). The counters are the per-NoC deltas over the launch, NoC 0 first, in the
@@ -14,12 +14,21 @@ from typing import Dict, List, NamedTuple
 
 from . import headers, noc_metrics
 
-HEADER_MARKER_ID = 9100
-PAIR_MARKER_ID_BASE = 9101
-MAX_PAIRS = 16
-MARKER_IDS = tuple(range(HEADER_MARKER_ID, PAIR_MARKER_ID_BASE + MAX_PAIRS))
-
 _MASK32 = 0xFFFFFFFF
+
+
+def __getattr__(name):
+    """HEADER_MARKER_ID, PAIR_MARKER_ID_BASE, MAX_PAIRS and MARKER_IDS, read from the header on first use."""
+    header, pair_base, max_pairs = headers.noc_marker_ids()
+    values = {
+        "HEADER_MARKER_ID": header,
+        "PAIR_MARKER_ID_BASE": pair_base,
+        "MAX_PAIRS": max_pairs,
+        "MARKER_IDS": tuple(range(header, pair_base + max_pairs)),
+    }
+    if name not in values:
+        raise AttributeError(name)
+    return values[name]
 
 
 class Launch(NamedTuple):
@@ -91,9 +100,10 @@ def group_launches(rows) -> Dict[tuple, Dict[int, int]]:
     markers. A mesh op gives every chip one run_host_id, so launches are keyed by device too.
     """
     launches: Dict[tuple, Dict[int, Dict[int, int]]] = {}
+    marker_ids = __getattr__("MARKER_IDS")
     for row in rows:
         marker_id = int(row["marker_id"])
-        if marker_id not in MARKER_IDS:
+        if marker_id not in marker_ids:
             continue
         key = (
             row["device_id"],
