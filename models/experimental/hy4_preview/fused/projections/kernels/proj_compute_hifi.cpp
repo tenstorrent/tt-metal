@@ -166,9 +166,10 @@ void kernel_main() {
     }
 #endif
     if constexpr (late_const) {
-        cb_wait_front(cb_sc, 1);
+        // (the unpacker is set up for the page while the head unit's sums are still on their way)
         reconfig_full_operand_srca(cb_sc);
         copy_init(cb_sc);
+        cb_wait_front(cb_sc, 1);
         copy_tile(cb_sc, 0, 7);
     }
     if constexpr (has_sfpu) {
