@@ -22,6 +22,15 @@ Times PST, 2026-11-30. Run folder of the first run: tt-project/state/runs/3876.
     fl8-sol3).
   - v32 = job 795 (queued 19:53 PST, running 19:57 PST): pipeline built with H3_VAE_TILE_OVERLAP=32: fl4-v32-10s, fl4-v32-4s (both 4 s rungs warmed),
     fl8-sol3-v32. Same seeds, so the decode input should equal the control's (the table says on how many clips).
+  - v32 measured (19:59 PST, from results.jsonl): video decode 1.28 -> 1.11 s on 10 s clips (saves 0.17 s) and
+    0.60 -> 0.51 s on 4 s clips (saves 0.09 s), the same on every clip. The clip totals of fl4-v32-10s (9.40 s) and
+    fl4-v32-4s (4.27 s) carry one-off slow forwards unrelated to the decode (c4-s42 10 s: forward 3 took 2.50 s
+    against 1.86; c4-s42 4 s: forward 2 took 1.49 s against 0.67; c1-s42 10 s 9.58 s with normal forwards): report
+    the decode stage's saving, name the stalls. fl8-sol3-v32 14.70-14.80 s against fl8-sol3 14.86 s.
+  - 4 s alley clip on its own rung 36864 (warmed in v32): 3.93 s, forwards 0.62 s against 0.67 s on rung 38912.
+  - Sibling #1065 (its hand-off): 10 s stream clip 9.06 s steady as served (audio traced), dense steps 2 saves
+    0.52 s, 1 saves 0.95 s; 4 s clip 3.92 s, 2 saves 0.10 s, 1 saves 0.22 s. #1067: no useful overlap (at most
+    about 0.1 s). Use them in the gap line; do not rerun them.
 - Chain: `ttp detach` name chain1066b (rc and log in runs/3876), script chain1066.sh, labels "b c v32"; state in
   tt-project/t1066/chain1066.state (a relaunch adopts a submitted job); end marker tt-project/t1066/chain1066.done.
   After each job it posts the stage table as a `result:` note (table1066.py note).
