@@ -5,9 +5,9 @@
 #pragma once
 
 #include "hostdevcommon/fabric_common.h"
-#include <tt-metalium/cluster.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_target_device.hpp"
@@ -26,7 +26,7 @@
 
 #include <tt-umd-workload/cluster.hpp>
 #include <tt-umd/cluster_descriptor.hpp>
-#include <tt-umd/chip_helpers/sysmem_buffer.hpp>
+#include <tt-umd/system_memory/sysmem_buffer.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/io_window_config.hpp>
 #include <tt-umd/soc_descriptor.hpp>

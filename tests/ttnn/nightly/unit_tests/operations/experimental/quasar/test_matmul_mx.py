@@ -298,11 +298,6 @@ def test_legacy_packer_l1_acc(device, family):
 @pytest.mark.parametrize("family", LEGACY_FAMILIES)
 def test_legacy_fp32_dest_acc(device, family):
     # Two K blocks: the Float32 partials spill to L1 and reload through SrcA between them.
-    if family == "reuse":
-        pytest.skip(
-            "fp32_dest_acc_en fails host validation on the reuse factory for bf16 too: the compute KernelSpec gives "
-            "no unpack_modes entry for the Float32 partials DFB (hardware_config.cpp dfbs_with_entry)"
-        )
     _run_legacy(device, family, ttnn.mxint8, ttnn.mxint8, ttnn.mxint8, fp32_dest_acc_en=True)
 
 
@@ -372,6 +367,6 @@ def test_unified_accumulation_modes_mx_out(device, mode):
 
 def test_dram_sharded_factories_unreachable(device):
     pytest.skip(
-        "MatmulMultiCoreReuseMultiCastDRAMSharded / BatchedDRAMSharded throw 'Unsupported architecture for DRAM "
-        "sharded matmul' on Quasar for every dtype (matmul_utilities.cpp noc_max_page_size), so MX cannot reach them"
+        "MatmulMultiCoreReuseMultiCastDRAMSharded / BatchedDRAMSharded still build legacy DataMovementKernels "
+        "(not ported to Metal 2.0), which Quasar rejects for every dtype, so MX cannot reach them"
     )
