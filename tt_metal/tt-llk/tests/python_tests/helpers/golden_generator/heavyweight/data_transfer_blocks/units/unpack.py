@@ -43,6 +43,9 @@ class Unpack:
         *,
         to_src_formats: Optional[Mapping[DataFormat, FrozenSet[DataFormat]]] = None,
         to_dest_formats: Optional[Mapping[DataFormat, FrozenSet[DataFormat]]] = None,
+        hardware_src_formats: Optional[
+            Mapping[DataFormat, FrozenSet[DataFormat]]
+        ] = None,
         has_srcs: bool = False,
         src_mantissa_bits: Optional[Mapping[DataFormat, int]] = None,
     ) -> None:
@@ -53,6 +56,26 @@ class Unpack:
         #: Legal L1 -> Dest pairs, a different table. The unpacker does not
         #: widen, so a narrow input has no 32-bit Dest target.
         self.to_dest_formats = to_dest_formats or {}
+
+        #: What the hardware allows, from the shared tables in
+        #: ``helpers.constraints``. Nothing is decided from it -- it is here so
+        #: this model can be checked against it, and so a refusal can say
+        #: whether the pair is one the hardware rejects or one this golden
+        #: simply does not cover. A pair in here but not in ``to_src_formats``
+        #: is the second kind.
+        self.hardware_src_formats = hardware_src_formats or {}
+        for l1_format, modelled in self.to_src_formats.items():
+            allowed = self.hardware_src_formats.get(l1_format)
+            if allowed is not None and not set(modelled) <= set(allowed):
+                # Modelling less than the hardware does is fine and expected.
+                # Modelling *more* means this table claims a conversion the
+                # device will not do, which would make the golden wrong rather
+                # than narrow.
+                raise ValueError(
+                    f"{l1.name} unpack models {l1_format} as "
+                    f"{sorted(str(f) for f in set(modelled) - set(allowed))}, "
+                    f"which helpers.constraints does not list as legal."
+                )
 
         #: Whether this architecture has a SrcS register. Quasar only.
         self.has_srcs = has_srcs
@@ -232,6 +255,13 @@ class Unpack:
                         else " at all -- it reaches Dest or SrcS only. Use "
                         "l1_to_dest, or l1_to_srcS."
                     )
+                )
+            if src_format in self.hardware_src_formats.get(l1_format, frozenset()):
+                raise ValueError(
+                    f"This golden does not model {l1_format} unpacked as "
+                    f"{src_format}. The hardware does do it -- "
+                    f"helpers.constraints lists the pair -- but this model "
+                    f"covers only {legal}."
                 )
             raise ValueError(
                 f"{self.l1.name} cannot unpack {l1_format} as {src_format}. "

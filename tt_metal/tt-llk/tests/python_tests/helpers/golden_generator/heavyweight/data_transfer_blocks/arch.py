@@ -14,6 +14,10 @@ differ from Wormhole" is a diff rather than a walk through two files.
 
 from abc import ABC, abstractmethod
 
+# The shared legal-pair table, read only to check this model against and to
+# word a refusal. constraints.py keeps it private and exposes no accessor;
+# happy to swap this for one if the owners would rather export it.
+from helpers.constraints import _QUASAR_UNPACK_TO_SRCA_FORMATS
 from helpers.format_config import DataFormat
 
 from .l1_support import L1Support
@@ -99,8 +103,12 @@ class QuasarArch(ArchGolden):
 
     l1 = _QUASAR_L1
 
-    # Integers stay in their own width. Int32 unpacks to Dest or SrcS only, and
-    # MxFp4's 2x register formats are omitted.
+    # Integers stay in their own width, and Int32 unpacks to Dest or SrcS only.
+    # MxFp4's 2x register formats are omitted: the hardware produces them, but
+    # this golden has no model of their datum layout, so it refuses them rather
+    # than answering with the plain-MxFp4 one. hardware_src_formats is the
+    # shared table that says so, and it keeps this one from ever claiming more
+    # than the device does.
     unpack = Unpack(
         _QUASAR_L1,
         to_src_formats={
@@ -128,6 +136,7 @@ class QuasarArch(ArchGolden):
             DataFormat.Int8: frozenset({DataFormat.Int8}),
             DataFormat.UInt8: frozenset({DataFormat.UInt8}),
         },
+        hardware_src_formats=_QUASAR_UNPACK_TO_SRCA_FORMATS,
         has_srcs=True,
         src_mantissa_bits={DataFormat.Float16_b: SRC_MANT_BITS},
     )
