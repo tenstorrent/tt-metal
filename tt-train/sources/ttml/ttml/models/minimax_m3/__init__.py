@@ -12,7 +12,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .attention import MiniMaxM3Attention, weights_from_hf
+from ttml.parallel import TPStrategy
+
+from .attention import MiniMaxM3Attention, query_head_order, weights_from_hf
 
 
 @dataclass(frozen=True)
@@ -21,7 +23,8 @@ class MiniMaxM3Config:
 
     ``max_position_embeddings`` is the length of the RoPE tables, so the longest sequence a run uses, not the
     model's trained context. ``sparse_block_size`` and ``sparse_topk_blocks`` come from the checkpoint's
-    ``sparse_attention_config``: up to their product, sparse attention keeps every key block.
+    ``sparse_attention_config``: up to their product, sparse attention keeps every key block. ``tp_strategy`` is how
+    a run splits the layer across the mesh's ``tp`` axis.
     """
 
     hidden_size: int = 6144
@@ -34,6 +37,7 @@ class MiniMaxM3Config:
     max_position_embeddings: int = 2048
     sparse_block_size: int = 128
     sparse_topk_blocks: int = 16
+    tp_strategy: TPStrategy = TPStrategy.NONE
 
     @property
     def attention_bias(self) -> bool:
@@ -44,5 +48,6 @@ class MiniMaxM3Config:
 __all__ = [
     "MiniMaxM3Attention",
     "MiniMaxM3Config",
+    "query_head_order",
     "weights_from_hf",
 ]

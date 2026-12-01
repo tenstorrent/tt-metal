@@ -14,12 +14,12 @@ measures the device math only.
 
 from __future__ import annotations
 
-import ml_dtypes
 import numpy as np
 import pytest
 import torch
 
 import ttml
+from minimax_m3_helpers import bf16, hf_attention_weights, rope_params
 from tensor_helpers import to_device
 from ttml.common.utils import build_causal_mask, unpermute_proj_rows
 from ttml.models.minimax_m3 import MiniMaxM3Attention, MiniMaxM3Config, weights_from_hf
@@ -40,11 +40,6 @@ def reset_graph():
     ttml.autograd.AutoContext.get_instance().reset_graph()
 
 
-def _bf16(array: np.ndarray) -> np.ndarray:
-    """``array`` rounded to bf16, as fp32."""
-    return np.asarray(array, dtype=np.float32).astype(ml_dtypes.bfloat16).astype(np.float32)
-
-
 def _hf_config(hidden_size: int) -> dict:
     """The in-tree M3.1 text config with ``hidden_size`` and one layer of causal attention."""
     return with_layer_schedule(load_config(M31, hidden_size=hidden_size), moe_layer_freq=[0], sparse_attention_freq=[0])
@@ -63,33 +58,6 @@ def _ttml_config(hf: dict, max_position_embeddings: int) -> MiniMaxM3Config:
         max_position_embeddings=max_position_embeddings,
         sparse_block_size=sparse["sparse_block_size"],
         sparse_topk_blocks=sparse["sparse_topk_blocks"],
-    )
-
-
-def _hf_weights(cfg: MiniMaxM3Config, rng: np.random.Generator) -> dict[str, np.ndarray]:
-    """Random weights of one layer's ``self_attn`` under their HF names."""
-    q_out, kv_out = cfg.num_attention_heads * cfg.head_dim, cfg.num_key_value_heads * cfg.head_dim
-
-    def normal(shape, std):
-        return _bf16(rng.standard_normal(shape, dtype=np.float32) * std)
-
-    def norm_weight():
-        # w such that 1 + w is a bf16 value, the value the folded device weight holds.
-        return _bf16(1.0 + normal((cfg.head_dim,), 0.3)) - 1.0
-
-    return {
-        "q_proj.weight": normal((q_out, cfg.hidden_size), 0.02),
-        "k_proj.weight": normal((kv_out, cfg.hidden_size), 0.02),
-        "v_proj.weight": normal((kv_out, cfg.hidden_size), 0.02),
-        "o_proj.weight": normal((cfg.hidden_size, q_out), 0.02),
-        "q_norm.weight": norm_weight(),
-        "k_norm.weight": norm_weight(),
-    }
-
-
-def _rope_params(cfg: MiniMaxM3Config) -> ttml.ops.rope.RotaryEmbeddingParams:
-    return ttml.ops.rope.build_rope_params(
-        cfg.max_position_embeddings, cfg.head_dim, cfg.rope_theta, rotary_dim=cfg.rotary_dim
     )
 
 
@@ -165,8 +133,8 @@ def test_partial_rope_matches_reference(seq_len, offset):
     """RoPE with the partial tables equals the reference's partial_rope, in ttml's channel order, forward and back."""
     cfg = MiniMaxM3Config()
     rng = np.random.default_rng(SEED)
-    x = _bf16(rng.standard_normal((1, 4, seq_len, cfg.head_dim)))
-    upstream = _bf16(rng.standard_normal(x.shape))
+    x = bf16(rng.standard_normal((1, 4, seq_len, cfg.head_dim)))
+    upstream = bf16(rng.standard_normal(x.shape))
     # order[i] is the HF channel at ttml channel i.
     order = unpermute_proj_rows(np.arange(cfg.head_dim), 1, cfg.rotary_dim)
 
@@ -176,7 +144,7 @@ def test_partial_rope_matches_reference(seq_len, offset):
     (ref * torch.from_numpy(upstream)).mean().backward()
 
     x_tt = to_device(x[..., order], requires_grad=True)
-    out = ttml.ops.rope.rope(x_tt, _rope_params(cfg), offset)
+    out = ttml.ops.rope.rope(x_tt, rope_params(cfg), offset)
     ttml.ops.unary.mean(ttml.ops.binary.mul(out, to_device(upstream[..., order]))).backward(False)
     out_np = out.to_numpy()
 
@@ -205,13 +173,13 @@ def test_attention_matches_reference(hidden_size, batch, seq_len, explicit_mask)
     hf = _hf_config(hidden_size)
     cfg = _ttml_config(hf, max_position_embeddings=seq_len)
     rng = np.random.default_rng(SEED)
-    weights = _hf_weights(cfg, rng)
-    x = _bf16(rng.standard_normal((batch, seq_len, hidden_size)))
-    upstream = _bf16(rng.standard_normal(x.shape))
+    weights = hf_attention_weights(cfg, rng)
+    x = bf16(rng.standard_normal((batch, seq_len, hidden_size)))
+    upstream = bf16(rng.standard_normal(x.shape))
 
     ref_out, ref_dx, ref_grads = _reference(hf, weights, x, upstream)
 
-    attn = MiniMaxM3Attention(cfg, layer_idx=0, rope_params=_rope_params(cfg))
+    attn = MiniMaxM3Attention(cfg, layer_idx=0, rope_params=rope_params(cfg))
     params = dict(attn.named_parameters())
     assert set(params) == {"q_proj.weight", "kv_proj.weight", "o_proj.weight", "q_norm.weight", "k_norm.weight"}
     for name, array in weights_from_hf(cfg, weights).items():
