@@ -196,7 +196,8 @@ public:
     // the caller's own pinning. Not checked: it must lie below 1 << 58 and stay pinned until copies using it finish.
     Endpoint host(uint64_t device_addr) const;
 
-    // Byte `addr` of the L1 of Tensix `core`, in any coordinate system. Throws when `core` is not a Tensix.
+    // Byte `addr` of the L1 of Tensix `core`, in the coordinate system `core` names (LOGICAL, NOC0, TRANSLATED, ...).
+    // Throws when `core` is not a Tensix, or names no system: UMD's default, LITERAL, cannot be translated.
     Endpoint l1(const tt::umd::CoreCoord& core, uint64_t addr) const;
 
 private:

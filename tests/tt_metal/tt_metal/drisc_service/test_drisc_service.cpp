@@ -930,6 +930,39 @@ TEST_F(DriscService, SameBankCopyRunsAsLocal) {
     expect_all_stopped({0});
 }
 
+// A copy into a Tensix named in logical coordinates lands where UMD puts that logical core, from either seat. A core
+// left in UMD's default LITERAL system is refused.
+TEST_F(DriscService, L1EndpointTakesLogicalCoords) {
+    std::optional<Client> client;
+    attach(client, {0});
+    // The grid's last logical Tensix, whose logical and translated coordinates differ.
+    const tt::umd::CoreCoord logical = device().soc->get_cores(tt::CoreType::TENSIX, tt::CoordSystem::LOGICAL).back();
+    const tt::umd::CoreCoord translated = device().soc->translate_coord_to(logical, tt::CoordSystem::TRANSLATED);
+    ASSERT_FALSE(logical.x == translated.x && logical.y == translated.y)
+        << "the test needs a core whose coordinate systems differ";
+    constexpr uint32_t size = 4096;
+    constexpr uint64_t l1_addr = MEM_L1_SIZE / 2;
+    std::vector<uint32_t> payload(size / sizeof(uint32_t));
+    for (uint32_t i = 0; i < payload.size(); i++) {
+        payload[i] = 0x11C0FFEEu ^ i;
+    }
+    device().write_dram(0, dram_test_offset, payload.data(), size);
+    for (uint32_t noc = 0; noc < 2; noc++) {
+        const std::vector<uint32_t> zeros(payload.size(), 0);
+        device().umd.write_to_device(zeros.data(), size, chip_id, logical, l1_addr);
+        SeatClient& seat = client->seat(0, noc);
+        ASSERT_TRUE(seat.issue({client->dram(0, dram_test_offset), client->l1(logical, l1_addr), size}));
+        seat.drain(drain_timeout);
+        std::vector<uint32_t> landed(payload.size());
+        device().umd.read_from_device(landed.data(), chip_id, logical, l1_addr, size);
+        EXPECT_EQ(landed, payload) << "NoC" << noc;
+    }
+    EXPECT_ANY_THROW((void)client->l1(tt::umd::CoreCoord(logical.x, logical.y, tt::CoreType::TENSIX), l1_addr))
+        << "a core with no coordinate system";
+    client.reset();
+    expect_all_stopped({0});
+}
+
 // The control page carries the heartbeat often enough for a host watchdog, and done_count() follows completed().
 TEST_F(DriscService, ControlPageCarriesHeartbeatAndDoneCount) {
     std::optional<Client> client;
