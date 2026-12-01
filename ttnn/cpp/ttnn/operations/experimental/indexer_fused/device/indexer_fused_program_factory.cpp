@@ -127,42 +127,41 @@ NOC other_noc(NOC noc) { return noc == NOC::NOC_0 ? NOC::NOC_1 : NOC::NOC_0; }
 
 }  // namespace
 
-const MeshResources& mesh_resources(distributed::MeshDevice& mesh) {
-    using Key = std::pair<uint32_t, std::vector<uint32_t>>;
-    static ttsl::Indestructible<std::map<Key, MeshResources>> cache;
-    static std::mutex lock;
-    const std::lock_guard<std::mutex> guard(lock);
-    const auto& shape = mesh.shape();
-    Key key{static_cast<uint32_t>(mesh.id()), std::vector<uint32_t>(shape.cbegin(), shape.cend())};
-    auto& map = cache.get();
-    if (auto it = map.find(key); it != map.end()) {
-        return it->second;
-    }
+CoreRangeSet resources_a_region(const distributed::MeshDevice& mesh) {
+    const CoreCoord grid = mesh.compute_with_storage_grid_size();
+    return CoreRangeSet(CoreRange(CoreCoord(pl::kQGridX, 1), CoreCoord(grid.x - 1, grid.y - 1)));
+}
+
+CoreRangeSet resources_port_row(const distributed::MeshDevice& mesh) {
+    const CoreCoord grid = mesh.compute_with_storage_grid_size();
+    return CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(grid.x - 1, 0)));
+}
+
+TensorSpec resources_mailbox_spec(const distributed::MeshDevice& mesh) {
     const CoreCoord grid = mesh.compute_with_storage_grid_size();
     const auto gx = static_cast<uint32_t>(grid.x);
     const auto gy = static_cast<uint32_t>(grid.y);
-    const CoreRangeSet a_region(CoreRange(CoreCoord(pl::kQGridX, 1), CoreCoord(gx - 1, gy - 1)));
-    const CoreRangeSet port_row(CoreRange(CoreCoord(0, 0), CoreCoord(gx - 1, 0)));
     const uint32_t words = (gx - pl::kQGridX) * (gy - 1) * pl::kMailboxSlotBytes / sizeof(uint32_t);
     const MemoryConfig mb_mc(
         TensorMemoryLayout::HEIGHT_SHARDED,
         BufferType::L1,
-        ShardSpec(port_row, {1, words}, ShardOrientation::ROW_MAJOR));
-    const TensorSpec spec(
-        ttnn::Shape({gx, words}), TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), mb_mc));
-    Tensor mailbox = Tensor::from_vector(std::vector<uint32_t>(static_cast<size_t>(gx) * words, 0u), spec, &mesh);
+        ShardSpec(resources_port_row(mesh), {1, words}, ShardOrientation::ROW_MAJOR));
+    return TensorSpec(ttnn::Shape({gx, words}), TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), mb_mc));
+}
+
+IndexerFusedResources create_resources(distributed::MeshDevice& mesh) {
+    const TensorSpec spec = resources_mailbox_spec(mesh);
+    Tensor mailbox = Tensor::from_vector(std::vector<uint32_t>(spec.logical_shape().volume(), 0u), spec, &mesh);
+    const CoreRangeSet a_region = resources_a_region(mesh);
     std::array<GlobalSemaphore, 4> arrive{
         ttnn::global_semaphore::create_global_semaphore(&mesh, a_region, 0),
         ttnn::global_semaphore::create_global_semaphore(&mesh, a_region, 0),
         ttnn::global_semaphore::create_global_semaphore(&mesh, a_region, 0),
         ttnn::global_semaphore::create_global_semaphore(&mesh, a_region, 0)};
-    GlobalSemaphore ready = ttnn::global_semaphore::create_global_semaphore(&mesh, port_row, 0);
+    GlobalSemaphore ready = ttnn::global_semaphore::create_global_semaphore(&mesh, resources_port_row(mesh), 0);
     // Every counter is zero before any chip's first call increments a neighbour's.
     tt::tt_metal::distributed::Synchronize(&mesh, std::nullopt);
-    auto [it, inserted] = map.emplace(
-        std::move(key),
-        MeshResources{.mailbox = std::move(mailbox), .arrive = std::move(arrive), .ready = std::move(ready)});
-    return it->second;
+    return IndexerFusedResources{.mailbox = std::move(mailbox), .arrive = std::move(arrive), .ready = std::move(ready)};
 }
 
 ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
@@ -180,7 +179,6 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
 
     const pl::Plan& plan = plan_of(attrs, tensors);
     auto* mesh = tensors.hidden_states.device();
-    const MeshResources& res = mesh_resources(*mesh);
 
     const Tensor& hidden = tensors.hidden_states;
     const Tensor& qr = tensors.qr;
@@ -274,14 +272,10 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         cell_coords.push_back(static_cast<uint32_t>(v.x));
         cell_coords.push_back(static_cast<uint32_t>(v.y));
     }
-    // Persistent per-mesh semaphores: stable for the mesh's (and its program cache's) life.
-    std::array<uint32_t, 4> arrive{};
-    for (size_t i = 0; i < arrive.size(); ++i) {
-        arrive[i] = static_cast<uint32_t>(
-            ttnn::global_semaphore::get_global_semaphore_address(res.arrive[i]));  // smuggled-rta-ok: persistent
-    }
-    const uint32_t ready_addr = static_cast<uint32_t>(ttnn::global_semaphore::get_global_semaphore_address(
-        res.ready));  // smuggled-rta-ok: persistent GlobalSemaphore
+    // The caller's resources: their addresses are in the program key.
+    const std::array<uint32_t, 4> arrive{
+        attrs.arrive_k_fwd_addr, attrs.arrive_k_bwd_addr, attrs.arrive_w_fwd_addr, attrs.arrive_w_bwd_addr};
+    const uint32_t ready_addr = attrs.ready_addr;
 
     // ---- qr injector ----
     KernelDescriptor qr_inj;
@@ -613,7 +607,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         common[cm::NUM_LAYERS] = attrs.num_layers;
         common[cm::P] = t;
         common[cm::S] = s;
-        common[cm::MAILBOX_ADDR] = res.mailbox.buffer();
+        common[cm::MAILBOX_ADDR] = tensors.mailbox.buffer();
         common[cm::ARRIVE_K_FWD] = arrive[0];
         common[cm::ARRIVE_K_BWD] = arrive[1];
         common[cm::ARRIVE_W_FWD] = arrive[2];
@@ -703,7 +697,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         common[cm::KV_ADDR] = kv.buffer();
         common[cm::P] = t;
         common[cm::S] = s;
-        common[cm::MAILBOX_ADDR] = res.mailbox.buffer();
+        common[cm::MAILBOX_ADDR] = tensors.mailbox.buffer();
         common[cm::SCRATCH_ADDR] = scratch.buffer();
         common[cm::LAND_K_FWD] = xcbs[1].offset_tiles * xtile;
         common[cm::LAND_K_BWD] = xcbs[2].offset_tiles * xtile;

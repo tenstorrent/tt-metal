@@ -73,6 +73,7 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
     const Tensor& slot_idx,
     const Tensor& kv_actual_global,
     const Tensor& valid_global,
+    const ttnn::experimental::IndexerFusedResources& resources,
     int32_t layer_idx,
     int32_t num_layers,
     int32_t sp_axis,
@@ -99,6 +100,7 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
         slot_idx,
         kv_actual_global,
         valid_global,
+        resources,
         layer_idx,
         num_layers,
         sp_axis,
@@ -117,6 +119,25 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
 
 void bind_indexer_fused_operation(nb::module_& mod) {
     nb::register_exception_translator(&translate_support_refusal);
+
+    nb::class_<ttnn::experimental::IndexerFusedResources>(
+        mod,
+        "IndexerFusedResources",
+        R"doc(
+        The state ttnn.experimental.indexer_fused keeps on one mesh between calls: four arrival counters on the A region,
+        the port ready counter and the port mailboxes (L1). Every call returns the counters to zero, so one object serves
+        any number of calls on its mesh, one at a time. Created by ttnn.experimental.indexer_fused_resources; freed when
+        the last reference goes, which must be after the last call that uses it has finished.
+        )doc");
+
+    ttnn::bind_function<"indexer_fused_resources", "ttnn.experimental.">(
+        mod,
+        R"doc(
+        Creates the zeroed IndexerFusedResources of mesh_device and waits until they are on device. It writes the
+        device, so call it outside trace capture, once per mesh.
+        )doc",
+        &ttnn::experimental::indexer_fused_resources,
+        nb::arg("mesh_device"));
 
     ttnn::bind_function<"indexer_fused", "ttnn.experimental.">(
         mod,
@@ -146,6 +167,8 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             valid_global (ttnn.Tensor): global end of the chunk's valid tokens (read on device, same format).
 
         Keyword Args:
+            resources (ttnn.experimental.IndexerFusedResources): the mesh's counters and mailboxes, from
+                ttnn.experimental.indexer_fused_resources. Kept by the caller for every call on the mesh.
             layer_idx (int): layer written in the cache, 0 <= layer_idx < num_layers.
             num_layers (int): layers interleaved in the cache.
             sp_axis (int): mesh axis of sequence parallelism (0 or 1).
@@ -185,6 +208,7 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             nb::arg("kv_actual_global"),
             nb::arg("valid_global"),
             nb::kw_only(),
+            nb::arg("resources"),
             nb::arg("layer_idx"),
             nb::arg("num_layers"),
             nb::arg("sp_axis"),
@@ -211,6 +235,7 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             nb::arg("kv_actual_global"),
             nb::arg("valid_global"),
             nb::kw_only(),
+            nb::arg("resources"),
             nb::arg("layer_idx"),
             nb::arg("num_layers"),
             nb::arg("sp_axis"),

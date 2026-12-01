@@ -77,7 +77,7 @@ void refuse_in_place(const IndexerFusedInputs& t, const std::optional<Tensor>& g
         return;
     }
     const Buffer* out = given->buffer();
-    const std::array<const Tensor*, 12> inputs{
+    const std::array<const Tensor*, 13> inputs{
         &t.hidden_states,
         &t.qr,
         &t.wk,
@@ -89,7 +89,8 @@ void refuse_in_place(const IndexerFusedInputs& t, const std::optional<Tensor>& g
         &t.slot_idx,
         &t.kv_actual_global,
         &t.valid_global,
-        &t.scratch};
+        &t.scratch,
+        &t.mailbox};
     for (const Tensor* in : inputs) {
         require(in->buffer() != out, "indexer_fused: output_tensor ({}) must not share a buffer with an input", name);
     }
@@ -131,7 +132,8 @@ void refuse_shared_scratch(const IndexerFusedInputs& t) {
           &t.index_kv_cache,
           &t.slot_idx,
           &t.kv_actual_global,
-          &t.valid_global}) {
+          &t.valid_global,
+          &t.mailbox}) {
         require(!overlaps(*in), "indexer_fused: scratch_tensor must not share memory with an input");
     }
     for (const auto* opt :
@@ -247,6 +249,13 @@ ttsl::hash::hash_t IndexerFusedDeviceOperation::compute_program_hash(
         attrs.kb_q,
         attrs.rope_rows,
         attrs.depth_wp,
+        attrs.arrive_k_fwd_addr,
+        attrs.arrive_k_bwd_addr,
+        attrs.arrive_w_fwd_addr,
+        attrs.arrive_w_bwd_addr,
+        attrs.ready_addr,
+        attrs.mailbox_addr,
+        t.mailbox.tensor_spec(),
         t.hidden_states.tensor_spec(),
         t.qr.tensor_spec(),
         t.wk.tensor_spec(),
