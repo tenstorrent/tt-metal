@@ -4469,7 +4469,7 @@ Measured on exabox `bh_110a_sc16` (bh-glx-110-a07u02 / a07u08 / a07u14 / a08u08,
   or a hang. Kept.
 - Dispatch: same core type and axis as p300c (a Tensix column), so §2.18 TRC's model applies; measured replay
   boundary E for BANDS 3.26 us median at ~1.33 GHz = 4.3 k cycles (TRC: 4.5 k on QB2).
-- Fused collectives (§2.17): **QB2-only in this release.** N = 4 is built into the step schedules, the K ring order,
+- Fused collectives (§2.17): **QB2-only in this release** (superseded by GCL, §2.23: any group of either axis). N = 4 is built into the step schedules, the K ring order,
   the phase kernels (XRS_NPH = 4) and the RS slot layout, and a Galaxy's TP8 axis is a ring only with the torus mesh
   graph (`single_bh_galaxy_torus_{x,y}`), otherwise a line. `_ccl.Ring` raises NotImplementedError on a Galaxy
   (checked on a07u02). Plain `matmul` on Galaxy meshes works: `test_automatmul_glxmesh.py` (new) on the 8 x 4 mesh
@@ -5178,7 +5178,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   p01t01). N16's replay share used to hide these; the span model's door / in1 timing (N14-2 family) is the next look.
 - N16-2 closed by TRC: BANDS and 2D pay the same boundary, now from one mechanism (`_cost2d.replay_cyc`) for every mode;
   none is priced per call (model-like context).
-- **GLX-1: fused collectives on a Blackhole Galaxy** (§2.21). `all_gather_matmul` / `matmul_reduce_scatter` refuse a
+- **GLX-1 (closed by GCL, §2.23): fused collectives on a Blackhole Galaxy.** Was: `all_gather_matmul` / `matmul_reduce_scatter` refuse a
   Galaxy (NotImplementedError). Needed: N = 8 (TP8) step schedules, K ring order, XRS_NPH and RS slots generalised from
   N = 4; the TP axis as a ring needs the torus mesh graph (`single_bh_galaxy_torus_{x,y}`), else a line schedule
   (bidirectional, no wrap); links per neighbour pair and the door rules of §2.17.X7 re-checked on Galaxy routers.

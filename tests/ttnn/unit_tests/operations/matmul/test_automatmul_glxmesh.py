@@ -311,8 +311,8 @@ def test_glx_matmul_reduce_scatter(mesh_device, axis, op, S):
 @pytest.mark.parametrize("kind", ["l1", "l1_width"])
 def test_glx_matmul_reduce_scatter_x_placement(mesh_device, axis, kind):
     """FIX-1: the fused RS paths copy a non-DRAM x to DRAM interleaved; the split path takes it as it is."""
-    for path in rs_paths(mesh_device, axis, "q_down", 256):
-        check_rs(mesh_device, axis, "q_down", 256, path, calls=1, kind=kind, seed0=50)
+    for path in rs_paths(mesh_device, axis, "rsd", 256):  # K 1536: 8-core shards of whole tiles
+        check_rs(mesh_device, axis, "rsd", 256, path, calls=1, kind=kind, seed0=50)
 
 
 @GMESH

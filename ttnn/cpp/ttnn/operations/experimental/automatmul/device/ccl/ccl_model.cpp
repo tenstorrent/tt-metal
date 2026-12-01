@@ -695,8 +695,11 @@ RsPrice price_rs(
     a.min_blocks = RS1_MIN_BLOCKS;
     a.rem = false;
     a.Nt = Nbt;
-    const auto p = plan_2d(w, epi, S, a);
     RsPrice out;
+    if ((Nbt / 2) % 2) {  // GCL: the RS workers move tile pairs of each half block (Nb / 32 / 2 even; QB2's always are)
+        return out;
+    }
+    const auto p = plan_2d(w, epi, S, a);
     if (!p) {
         return out;
     }

@@ -669,7 +669,12 @@ has 12 x 10 = 120 workers (p300c 11 x 10); the planner uses the grid the device 
   75 W contour and uses it for a Galaxy chip with no cached calibration; under any other cap run
   `amm.calibrate_clock(device)` once per chip (about 2.5 min on a Galaxy chip: 1 s / 2 s probe runs, since the firmware
   takes up to ~0.6 s to settle). The cache is keyed by chip id, firmware and TDP limit.
-* **Fused collectives** (`all_gather_matmul`, `matmul_reduce_scatter`) are QB2-only (the (1, 4) ring) and raise
-  NotImplementedError on a Galaxy; use ttnn's collectives around `matmul` there.
+* **Fused collectives (GCL, 2026-12-01).** `all_gather_matmul` / `matmul_reduce_scatter` run on the 8 x 4 mesh on
+  either axis: pass `cluster_axis` to `prepare_ag_weight` / `prepare_rs_weight` (0: the four 8-die columns, the TP8
+  axis; 1: the eight 4-die rows). Weights: one per rank (the same on every group) or one per mesh die (row-major); x
+  per die [1, 1, S, K / n] (gather) or [1, 1, S, K_r] (reduce-scatter). Every group of the axis runs at once, as a ring
+  where the fabric connects its ends (FABRIC_1D_RING on a torus-cabled Galaxy) or as a line (FABRIC_1D); the kernels
+  use the 1D fabric, so open the mesh with FABRIC_1D or FABRIC_1D_RING. `_ccl.topology(mesh, axis)` says which. On a
+  line the reduce-scatter runs the split path (automatmul + tt-metal's reduce-scatter). DESIGN.md §2.23.
 * **Versus tt-metal main** (the strongest tt config per point, same chip, DESIGN.md §0.1; 35 shape-precisions x 10 M,
   exabox 75 W chips: geomean automatmul / tt 0.857 over 643 pairs, 13 tt wins with their mechanisms): see DESIGN.md §2.21.

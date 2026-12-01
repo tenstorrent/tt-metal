@@ -498,6 +498,9 @@ RsPlan plan_fused_rs(const WeightLayout& w, uint32_t Nb, uint32_t S, const RingG
 }
 
 RsPlan plan_fused_rs1(const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo& ring, const cost::Geometry& geo) {
+    if ((Nb / 32 / 2) % 2) {
+        throw std::invalid_argument("automatmul FusedRS1: the RS workers move tile pairs: Nb / 32 / 2 must be even");
+    }
     if (gen(ring) && !rs_gen_ok(ring)) {
         throw std::invalid_argument("automatmul matmul_reduce_scatter: the fused paths run on QB2's 4-die ring (GCL: split here)");
     }
