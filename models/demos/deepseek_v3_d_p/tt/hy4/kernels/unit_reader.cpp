@@ -3,8 +3,8 @@
 
 // The sliced routed experts as a UNIT program (tt/hy4/shared_experts.py routed_unit; the trim "unit"), reader.
 //
-// One core takes ONE local expert-slice (its runtime argument: the slice's index among the chip's local experts, or
-// NONE) with all of that slice's dispatched rows, and computes gate / up, the activation and down for them alone:
+// One core takes ONE unit: some tile rows of one local expert-slice (which, it works out itself from the chip's
+// counts: see "The core's task" below), and computes gate / up, the activation and down for them alone:
 // no multicast, no semaphore, nothing a core waits for from another core, no fabric. This kernel (NoC 0):
 //   - reads the chip's counts and region offsets (one page each, indexed by the global expert id) and the first
 //     word of the local-expert table (the group's first id), and tells the compute kernel and the writer the slice's
@@ -22,10 +22,8 @@
 // x: the dispatch buffer [cap, 6144] bf16 row-major, a page a row.
 //
 // compile-time args: [cb_x_rm, cb_gate, cb_down, cb_param_compute, cb_param_writer, cb_scratch, M_MAX, P, BW, NB,
-//                     N_GU, KD, ND, experts_page, row_bytes, cap_tile_rows, weight_tile_bytes]
-// runtime args (per core): [slice 0 or NONE, slice 1 or NONE, lo, hi]: the core's two tasks: of each slice the tile
-//                           rows [min(T, lo), min(T, hi)) (T: the slice's tile rows). One core a slice with all its
-//                           rows: [e, NONE, 0, 0xFFFF]
+//                     N_GU, KD, ND, experts_page, row_bytes, cap_tile_rows, weight_tile_bytes, LOCAL, N_CORES, U_MIN]
+// runtime arg (per core): [the core's index among the program's N_CORES cores]
 // common runtime args: [x, counts, region offsets, expert table, gate | up, down] addresses
 
 #include <stdint.h>
@@ -57,11 +55,18 @@ void kernel_main() {
     static_assert(N_GU == BANKS && ND % BANKS == 0 && ND % P == 0 && experts_page % 64 == 0 && row_bytes % 64 == 0);
     static_assert(row_bytes == KT * 32 * 2 && wt % 64 == 0 && strip_row_bytes % 64 == 0);
 
-    // the core's tasks: up to two slices, of each the tile rows [min(T, lo), min(T, hi)) (T: the slice's tile rows)
+    // The core's task: ONE unit = some tile rows of one slice (task 0; task 1 stays empty). The units are cut by every
+    // core in the same way from the chip's counts: a slice of T tile rows is ceil(T / U) units of at most U tile rows,
+    // with U the fewest tile rows (at least U_MIN) for which the chip's units are no more than its cores; core k takes
+    // unit k in the order of the slices. So the busiest core has U tile rows whatever one slice holds, and a slice
+    // cut into several units has its weights read once a unit.
     constexpr uint32_t TASKS = 2;
-    const uint32_t slices[TASKS] = {get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(1)};
-    const uint32_t lo = get_arg_val<uint32_t>(2);
-    const uint32_t hi = get_arg_val<uint32_t>(3);
+    constexpr uint32_t LOCAL = get_compile_time_arg_val(17);
+    constexpr uint32_t N_CORES = get_compile_time_arg_val(18);
+    constexpr uint32_t U_MIN = get_compile_time_arg_val(19);
+    static_assert(LOCAL <= N_CORES && U_MIN >= 1 && LOCAL <= 256);
+    const uint32_t core = get_arg_val<uint32_t>(0);
+    uint32_t slices[TASKS] = {NONE, NONE};
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t counts_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t regions_addr = get_common_arg_val<uint32_t>(2);
@@ -73,33 +78,58 @@ void kernel_main() {
     uint32_t start[TASKS] = {0, 0};  // its first row in the dispatch buffer (a multiple of 32)
     uint32_t row_a[TASKS] = {0, 0};  // the task's first tile row within the slice
     uint32_t rows[TASKS] = {0, 0};   // the task's tile rows
-    if (slices[0] != NONE || slices[1] != NONE) {
+    {
         // L1 scratch, 64-byte aligned: [counts page][region offsets page][expert table, first 64 bytes]
         const uint32_t l1 = (get_write_ptr(cb_scratch) + 63) & ~63u;
         noc_async_read(get_noc_addr_from_bank_id<true>(0, counts_addr), l1, experts_page);
         noc_async_read(get_noc_addr_from_bank_id<true>(0, regions_addr), l1 + experts_page, experts_page);
         noc_async_read(get_noc_addr_from_bank_id<true>(0, table_addr), l1 + 2 * experts_page, 64);
         noc_async_read_barrier();
+        invalidate_l1_cache();
         volatile tt_l1_ptr uint32_t* counts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1);
         volatile tt_l1_ptr uint32_t* regions = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1 + experts_page);
         const uint32_t base = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1 + 2 * experts_page);
-        for (uint32_t t = 0; t < TASKS; ++t) {
-            if (slices[t] == NONE || base + slices[t] >= experts_page / 4) {
-                continue;
+        // tile rows of every local slice, never past the buffer; a region that does not start on a tile row is not
+        // this program's (the routing gives every local expert a tile of alignment): nothing is done for it
+        uint16_t T[LOCAL];
+        for (uint32_t e = 0; e < LOCAL; ++e) {
+            uint32_t t = 0;
+            if (base + e < experts_page / 4) {
+                const uint32_t s0 = regions[base + e];
+                const uint32_t first_tile_row = s0 / 32;
+                t = (counts[base + e] + 31) / 32;
+                if ((s0 & 31u) != 0 || first_tile_row >= cap_tile_rows) {
+                    t = 0;
+                } else if (t > cap_tile_rows - first_tile_row) {
+                    t = cap_tile_rows - first_tile_row;
+                }
             }
-            count[t] = counts[base + slices[t]];
-            start[t] = regions[base + slices[t]];
-            // tile rows of the slice, never past the buffer; a region that does not start on a tile row is not
-            // this program's (the routing gives every local expert a tile of alignment): nothing is done for it
-            uint32_t T = (count[t] + 31) / 32;
-            const uint32_t first_tile_row = start[t] / 32;
-            if ((start[t] & 31u) != 0 || first_tile_row >= cap_tile_rows) {
-                T = 0;
-            } else if (T > cap_tile_rows - first_tile_row) {
-                T = cap_tile_rows - first_tile_row;
+            T[e] = static_cast<uint16_t>(t);
+        }
+        // U: at U = the largest slice's tile rows every slice is one unit (LOCAL <= N_CORES), so the search ends
+        uint32_t U = U_MIN;
+        for (;;) {
+            uint32_t units = 0;
+            for (uint32_t e = 0; e < LOCAL; ++e) {
+                units += (T[e] + U - 1) / U;
             }
-            row_a[t] = (T < lo) ? T : lo;
-            rows[t] = ((T < hi) ? T : hi) - row_a[t];
+            if (units <= N_CORES) {
+                break;
+            }
+            ++U;
+        }
+        uint32_t k = core;
+        for (uint32_t e = 0; e < LOCAL; ++e) {
+            const uint32_t n = (T[e] + U - 1) / U;
+            if (k < n) {
+                slices[0] = e;
+                count[0] = counts[base + e];
+                start[0] = regions[base + e];
+                row_a[0] = k * U;
+                rows[0] = (T[e] - k * U < U) ? (T[e] - k * U) : U;
+                break;
+            }
+            k -= n;
         }
     }
 
@@ -114,6 +144,7 @@ void kernel_main() {
     for (uint32_t t = 0; t < TASKS; ++t) {
         pw[2 * t] = rows[t];
         pw[2 * t + 1] = start[t] / 32 + row_a[t];  // the task's first tile row in the output
+        pw[2 * TASKS + t] = slices[t];             // its slice
     }
     cb_push_back(cb_param_writer, 1);
 

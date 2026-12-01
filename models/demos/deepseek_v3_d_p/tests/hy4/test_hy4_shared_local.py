@@ -311,13 +311,20 @@ def test_sliced_layer_chip_local(device):
         return
 
     if TRIMS:
+        # the rows of the pairs, [region, region + count) of every local expert: the rows that pad a region to a
+        # multiple of 32 are read by nobody (post_combine_reduce reads by the row index), are not reproducible on
+        # the routed op itself (they take what L1 held) and are not written by the untilize of the rows in use
+        pairs = torch.zeros(op.cap, dtype=torch.bool)
+        for e in range(base_id, base_id + LOCAL):
+            pairs[int(regions[e]) : int(regions[e]) + int(counts[e])] = True
         a, b = (
-            ttnn.to_torch(y_rm).float().reshape(op.cap, H)[:used],
-            ttnn.to_torch(y_used).float().reshape(op.cap, H)[:used],
+            ttnn.to_torch(y_rm).float().reshape(op.cap, H)[pairs],
+            ttnn.to_torch(y_used).float().reshape(op.cap, H)[pairs],
         )
         bad = int((a != b).any(dim=1).sum())
         logger.info(
-            f"HY4_G50P local untilize of the rows in use: {bad} of {used} rows differ from the stock untilize's"
+            f"HY4_G50P local untilize of the rows in use: {bad} of {int(pairs.sum())} rows of the pairs differ from "
+            f"the stock untilize's ({used} buffer rows in use with the regions' padding)"
         )
         assert bad == 0
         a, b = ttnn.to_torch(x_stock).float().reshape(S, H), ttnn.to_torch(x_new).float().reshape(S, H)
