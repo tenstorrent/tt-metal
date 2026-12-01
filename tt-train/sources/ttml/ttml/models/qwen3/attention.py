@@ -45,36 +45,30 @@ class Qwen3Attention(AbstractModuleBase):
 
         q_out = self.num_heads * self.head_dim
         kv_out = self.num_kv_heads * self.head_dim
-
-        self.q_proj = LinearLayer(
-            self.hidden_size,
-            q_out,
-            config.attention_bias,
-            weight_init=ttml.init.normal(0.0, 0.02),
-            bias_init=ttml.init.zeros(),
-        )
-        # Fused KV projection (Llama-style): a single [hidden -> 2*kv_out] matmul
-        # produces the [K | V] tensor that grouped_heads_creation consumes directly. Layout is K features
-        # first, V features second (grouped_heads_creation / nlp_create_qkv_heads
-        # splits the last dim at the midpoint into K then V). The HF loader builds
-        # this fused weight by concatenating k_proj (K rows) and v_proj (V rows).
-        self.kv_proj = LinearLayer(
-            self.hidden_size,
-            2 * kv_out,
-            config.attention_bias,
-            weight_init=ttml.init.normal(0.0, 0.02),
-            bias_init=ttml.init.zeros(),
-        )
-        self.o_proj = LinearLayer(
-            q_out,
-            self.hidden_size,
-            config.attention_bias,
-            weight_init=ttml.init.normal(0.0, 0.02),
-            bias_init=ttml.init.zeros(),
-        )
+        self.q_proj, self.kv_proj, self.o_proj = self._projections(config, q_out, kv_out)
 
         self.q_norm = _QKNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = _QKNorm(self.head_dim, eps=config.rms_norm_eps)
+
+    def _projections(self, config, q_out: int, kv_out: int):
+        """The Q, fused K|V and O projections on one device; a subclass can lay them out across devices.
+
+        The fused KV projection (Llama-style) is a single [hidden -> 2*kv_out] matmul that produces the [K | V] tensor
+        grouped_heads_creation consumes directly: K features first, V features second (grouped_heads_creation /
+        nlp_create_qkv_heads splits the last dim at the midpoint into K then V). The HF loader builds this fused weight
+        by concatenating k_proj (K rows) and v_proj (V rows).
+        """
+
+        def linear(in_features: int, out_features: int) -> LinearLayer:
+            return LinearLayer(
+                in_features,
+                out_features,
+                config.attention_bias,
+                weight_init=ttml.init.normal(0.0, 0.02),
+                bias_init=ttml.init.zeros(),
+            )
+
+        return linear(self.hidden_size, q_out), linear(self.hidden_size, 2 * kv_out), linear(q_out, self.hidden_size)
 
     def forward(
         self,
