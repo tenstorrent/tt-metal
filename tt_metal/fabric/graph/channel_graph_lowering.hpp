@@ -24,10 +24,8 @@ struct ChannelGraph {
     std::map<FabricNodeId, PerDirectionCapabilities> chips;  // each chip's port capabilities
 };
 
-// The slot the kernel expects this channel in: the worker's, or the one stock gives the producer's direction.
-uint32_t stock_channel_index(const LogicalGraph& graph, ChannelIndex channel, Topology topology);
-
-// A router gets the senders it uses (at least one per fabric VC, so the kernel sees every VC).
+// A router gets the senders it uses (at least one per fabric VC, so the kernel sees every VC). Its slots on a VC are
+// numbered from 0 with no gaps: the worker first, then the producers in the stock direction order.
 ChannelGraph lower_to_channels(LogicalGraph logical, Topology topology);
 
 // The chip's protected-ring queries, for express meshes. On device: make_protected_ring_queries.

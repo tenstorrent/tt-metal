@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <map>
-#include <set>
 #include <tuple>
 
 #include <tt_stl/assert.hpp>
@@ -27,8 +26,7 @@ std::map<FabricNodeId, PerDirectionCapabilities> chip_capabilities(const Logical
     return chips;
 }
 
-}  // namespace
-
+// Orders a router's senders on a VC: the worker, then each producer by the stock ranking of its direction.
 uint32_t stock_channel_index(const LogicalGraph& g, ChannelIndex c, Topology topology) {
     const auto& ch = g.channels[c];
     if (ch.kind == ChannelKind::Receiver) {
@@ -44,6 +42,8 @@ uint32_t stock_channel_index(const LogicalGraph& g, ChannelIndex c, Topology top
         builder::routing_direction_to_eth_direction(*g.routers[ch.router].port.direction));
 }
 
+}  // namespace
+
 ChannelGraph lower_to_channels(LogicalGraph logical, Topology topology) {
     ChannelGraph cg;
     uint32_t num_vcs = 0;
@@ -51,25 +51,33 @@ ChannelGraph lower_to_channels(LogicalGraph logical, Topology topology) {
         num_vcs = std::max(num_vcs, vc.id + 1);
     }
 
-    std::set<std::tuple<RouterIndex, uint32_t, ChannelKind, uint32_t>> taken;
-    cg.index_in_vc.resize(logical.channels.size());
-    cg.enters_ring.assign(logical.channels.size(), false);
-    cg.sender_counts.assign(logical.routers.size(), std::vector<uint32_t>(num_vcs, 0));
+    // each router's channels of one VC and kind, in stock order
+    std::map<std::tuple<RouterIndex, uint32_t, ChannelKind>, std::map<uint32_t, ChannelIndex>> groups;
     for (ChannelIndex c = 0; c < logical.channels.size(); ++c) {
         const auto& ch = logical.channels[c];
         TT_FATAL(ch.vc < num_vcs, "fabric graph: channel on vc{} but only {} VCs", ch.vc, num_vcs);
         const uint32_t idx = stock_channel_index(logical, c, topology);
+        const bool is_new = groups[std::tuple{ch.router, ch.vc, ch.kind}].emplace(idx, c).second;
         TT_FATAL(
-            taken.emplace(ch.router, ch.vc, ch.kind, idx).second,
+            is_new,
             "fabric graph: router {} has two {} channels at vc{} index {}",
             logical.routers[ch.router].id,
             ch.kind == ChannelKind::Sender ? "sender" : "receiver",
             ch.vc,
             idx);
-        cg.index_in_vc[c] = idx;
-        if (ch.kind == ChannelKind::Sender) {
-            auto& n = cg.sender_counts[ch.router][ch.vc];
-            n = std::max(n, idx + 1);
+    }
+
+    cg.index_in_vc.resize(logical.channels.size());
+    cg.enters_ring.assign(logical.channels.size(), false);
+    cg.sender_counts.assign(logical.routers.size(), std::vector<uint32_t>(num_vcs, 0));
+    for (const auto& [key, in_stock_order] : groups) {
+        const auto& [router, vc, kind] = key;
+        uint32_t slot = 0;
+        for (const auto& [stock_index, c] : in_stock_order) {
+            cg.index_in_vc[c] = slot++;
+        }
+        if (kind == ChannelKind::Sender) {
+            cg.sender_counts[router][vc] = slot;
         }
     }
     for (auto& counts : cg.sender_counts) {
