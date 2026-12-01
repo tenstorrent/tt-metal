@@ -1122,7 +1122,7 @@ def _run_train_loop_on_host(monkeypatch, num_batches=1, source=None, **config_ov
         self.model = SimpleNamespace(get_run_mode=lambda: RunMode.TRAIN)
         self.tokenizer = _IdsTokenizer()
         self._batch_layout = SimpleNamespace(
-            fsdp_enabled=False, ddp_context_enabled=False, ddp_enabled=False, composer=None
+            fsdp_enabled=False, ddp_context_enabled=False, ddp_enabled=False, composer=None, to_torch=lambda t: t
         )
         self._optimizer = optimizer
         self._lr_scheduler = SimpleNamespace(step=lambda: setattr(optimizer, "lr", optimizer.lr / 2))
@@ -1140,7 +1140,7 @@ def _run_train_loop_on_host(monkeypatch, num_batches=1, source=None, **config_ov
     monkeypatch.setattr(
         GRPOTrainer,
         "_compute_policy_nlog_probs",
-        lambda self, inputs, targets: SimpleNamespace(to_numpy=lambda *a, **k: np.zeros(inputs.shape, np.float32)),
+        lambda self, inputs, targets: SimpleNamespace(get_value=lambda: torch.zeros(inputs.shape)),
     )
     monkeypatch.setattr(grpo_trainer_module, "save_checkpoint", fake_save_checkpoint)
 
