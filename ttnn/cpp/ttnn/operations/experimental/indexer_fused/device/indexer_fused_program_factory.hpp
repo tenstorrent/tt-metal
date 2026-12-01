@@ -16,18 +16,14 @@
 
 namespace ttnn::operations::experimental::indexer_fused {
 
-// Per-mesh persistent state: the four arrival counters on the whole A region
-// [(k, fwd), (k, bwd), (w, fwd), (w, bwd)], the port ready counter and the port mailboxes on the whole port row.
-// Created on the mesh's first call, before the call allocates any L1 tensor (scratch, outputs), zeroed and
-// synchronized once, kept in a ttsl::Indestructible map keyed by the mesh id and shape. Their addresses are
-// written by create_descriptor and never rewritten on a hit.
-struct MeshResources {
-    Tensor mailbox;  // uint32 ROW_MAJOR, HEIGHT_SHARDED on row 0, (1, a_region_cells * 16 / 4) per core
-    std::array<tt::tt_metal::GlobalSemaphore, 4> arrive;
-    tt::tt_metal::GlobalSemaphore ready;
-};
+// The cores the resources live on, and the mailbox's spec ((1, a_region_cells * 16 / 4) uint32 per port-row core).
+tt::tt_metal::CoreRangeSet resources_a_region(const tt::tt_metal::distributed::MeshDevice& mesh);
+tt::tt_metal::CoreRangeSet resources_port_row(const tt::tt_metal::distributed::MeshDevice& mesh);
+tt::tt_metal::TensorSpec resources_mailbox_spec(const tt::tt_metal::distributed::MeshDevice& mesh);
 
-const MeshResources& mesh_resources(tt::tt_metal::distributed::MeshDevice& mesh);
+// Creates the zeroed resources of `mesh` and waits until they are on device (writes the device: not during trace
+// capture).
+IndexerFusedResources create_resources(tt::tt_metal::distributed::MeshDevice& mesh);
 
 // The program of one mesh coordinate (ports, peers, fabric connections and (s, t) differ per chip). The mesh
 // workload merges a range's into one program.

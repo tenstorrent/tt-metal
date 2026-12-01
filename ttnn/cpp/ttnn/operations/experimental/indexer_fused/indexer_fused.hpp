@@ -15,8 +15,15 @@
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
+#include "ttnn/operations/experimental/indexer_fused/device/indexer_fused_device_operation_types.hpp"
 
 namespace ttnn::experimental {
+
+using IndexerFusedResources = operations::experimental::indexer_fused::IndexerFusedResources;
+
+// The resources indexer_fused needs on `mesh_device` (zeroed counters and mailboxes). Writes the device: create them
+// outside trace capture, keep them for every call on that mesh.
+IndexerFusedResources indexer_fused_resources(tt::tt_metal::distributed::MeshDevice& mesh_device);
 
 // The fused DSA indexer stem. Per device (s, t), D = 128, r = S / G:
 //   k       = layer_norm(sum_t' hidden @ wk, eps) * k_norm_weight + k_norm_bias -> index_kv_cache (bf8)
@@ -24,6 +31,7 @@ namespace ttnn::experimental {
 //   q       = heads(qr @ wq_b)                                                  (1, H, r, 128) bf8
 // rope_hadamard (rope_tensors {cos_matrix, sin_matrix, trans_matrix} + rotation): interleaved RoPE then @ rotation.
 //
+// resources: the mesh's indexer_fused_resources.
 // output_tensors: preallocated [q, weights], either may be None.
 // scratch_tensor: the exchange scratch (indexer_fused_scratch_tensor); allocated per call when absent.
 // Returns (q, weights). Refusals: UnsupportedAxisValue (support contract), std::invalid_argument (ValueError).
@@ -39,6 +47,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
     const Tensor& slot_idx,
     const Tensor& kv_actual_global,
     const Tensor& valid_global,
+    const IndexerFusedResources& resources,
     int32_t layer_idx,
     int32_t num_layers,
     int32_t sp_axis,

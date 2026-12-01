@@ -16,6 +16,7 @@
 #include <tt_stl/indestructible.hpp>
 
 #include "device/indexer_fused_device_operation.hpp"
+#include "device/indexer_fused_program_factory.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn::experimental {
@@ -95,6 +96,25 @@ void check_positions(
     }
 }
 
+// The resources must be this mesh's: the mailbox's spec follows the mesh's grid, the counters sit on its A region and
+// port row.
+void check_resources(const IndexerFusedResources& res, const tt::tt_metal::distributed::MeshDevice* mesh) {
+    const auto on_mesh = [mesh](const tt::tt_metal::GlobalSemaphore& sem, const CoreRangeSet& cores) {
+        return sem.device() == static_cast<const tt::tt_metal::IDevice*>(mesh) &&
+               std::get<0>(sem.attribute_values()) == cores;
+    };
+    namespace op = operations::experimental::indexer_fused;
+    const CoreRangeSet a_region = op::resources_a_region(*mesh);
+    bool ok = res.mailbox.device() == mesh && res.mailbox.tensor_spec() == op::resources_mailbox_spec(*mesh) &&
+              on_mesh(res.ready, op::resources_port_row(*mesh));
+    for (const auto& sem : res.arrive) {
+        ok = ok && on_mesh(sem, a_region);
+    }
+    if (!ok) {
+        value_error("indexer_fused: resources must come from indexer_fused_resources on the mesh of hidden_states");
+    }
+}
+
 // Static CBs must end below the lowest occupied L1 address, so the budget runs from the allocator base up to it. The
 // blocking is solved once per (mesh, call shape) and kept while it fits that budget; it is re-solved when L1 has grown.
 planner::Blocking blocking_for(
@@ -151,6 +171,7 @@ Resolved resolve(
     Topology topology,
     std::optional<int32_t> num_links,
     const std::optional<ComputeConfigDescriptor>& compute_kernel_config,
+    const IndexerFusedResources* resources,
     bool with_plan) {
     if ((sp_axis != 0 && sp_axis != 1) || tp_axis != 1 - sp_axis) {
         value_error(
@@ -325,9 +346,6 @@ Resolved resolve(
         return r;  // nothing allocated, nothing planned
     }
 
-    // Per-mesh persistent L1 state before any L1 tensor of this call (scratch) is allocated.
-    mesh_resources(*mesh);
-
     r.mesh = mesh;
     r.params = IndexerFusedParams{
         .layer_idx = static_cast<uint32_t>(layer_idx),
@@ -343,6 +361,16 @@ Resolved resolve(
         .mesh_rows = mesh_shape[0],
         .mesh_cols = mesh_shape[1],
     };
+    if (resources != nullptr) {
+        check_resources(*resources, mesh);
+        const auto addr = [](const tt::tt_metal::GlobalSemaphore& sem) { return static_cast<uint32_t>(sem.address()); };
+        r.params.arrive_k_fwd_addr = addr(resources->arrive[0]);
+        r.params.arrive_k_bwd_addr = addr(resources->arrive[1]);
+        r.params.arrive_w_fwd_addr = addr(resources->arrive[2]);
+        r.params.arrive_w_bwd_addr = addr(resources->arrive[3]);
+        r.params.ready_addr = static_cast<uint32_t>(resources->ready.address());
+        r.params.mailbox_addr = static_cast<uint32_t>(resources->mailbox.buffer()->address());
+    }
     const planner::PlanInputs inputs =
         plan_inputs_of(r.params, hidden_states, qr, wk, wq_b, weights_proj, k_norm_weight);
     const planner::Blocking blocking = blocking_for(*mesh, inputs, static_cast<uint32_t>(mesh->id()));
@@ -374,6 +402,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
     const Tensor& slot_idx,
     const Tensor& kv_actual_global,
     const Tensor& valid_global,
+    const IndexerFusedResources& resources,
     int32_t layer_idx,
     int32_t num_layers,
     int32_t sp_axis,
@@ -405,6 +434,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
         topology,
         num_links,
         compute_kernel_config,
+        &resources,
         /*with_plan=*/true);
     std::optional<Tensor> q_output;
     std::optional<Tensor> weights_output;
@@ -439,6 +469,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
         .scratch = scratch,
         .q_output = q_output,
         .weights_output = weights_output,
+        .mailbox = resources.mailbox,
     };
     auto outputs = ttnn::prim::indexer_fused(r.params, inputs);
     return {outputs[0], outputs[1]};
@@ -482,8 +513,14 @@ Tensor indexer_fused_scratch_tensor(
         topology,
         num_links,
         compute_kernel_config,
+        nullptr,
         /*with_plan=*/true);
     return create_device_tensor(planner::exchange_scratch_spec(*r.plan), r.mesh);
+}
+
+IndexerFusedResources indexer_fused_resources(tt::tt_metal::distributed::MeshDevice& mesh_device) {
+    refuse_unless(mesh_device.arch() == tt::ARCH::BLACKHOLE, "arch", mesh_device.arch(), "[BLACKHOLE]");
+    return operations::experimental::indexer_fused::create_resources(mesh_device);
 }
 
 }  // namespace ttnn::experimental

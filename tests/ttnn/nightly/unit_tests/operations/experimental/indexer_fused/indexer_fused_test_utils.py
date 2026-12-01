@@ -725,6 +725,7 @@ class IndexerCase:
             _randn((R, C, NUM_USERS * NUM_LAYERS, 1, rows_local, D), self.seed + 500), ttnn.bfloat8_b
         )
 
+        self.resources = ttnn.experimental.indexer_fused_resources(mesh_device)
         self.hidden = self._hidden(0)
         self.qr = self._qr(0)
         with oom_guard("inputs"):
@@ -836,7 +837,7 @@ class IndexerCase:
                 self.tt_slot,
                 self.tt_kv_actual,
                 self.tt_valid,
-                **{**self._kwargs(), **overrides},
+                **{**self._kwargs(), "resources": self.resources, **overrides},
             )
 
     def scratch(self):

@@ -322,6 +322,21 @@ def test_deterministic(sp_axis, mesh_device):
 
 
 @pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+def test_resources_shared(sp_axis, mesh_device):
+    """One resources object serves calls of different shapes in any order (every call returns its counters to zero),
+    and a second resources object on the same mesh gets its own program."""
+    a = _regression_case(mesh_device, sp_axis)
+    b = IndexerCase(((1, 1, 128, 1792), (1536, 4096)), mesh_device=mesh_device, sp_axis=sp_axis, **_REGRESSION_AXES)
+    b.resources = a.resources
+    for case in (a, b, a, b):
+        before = case.read_cache()
+        case.check(case.call(), 0, before)
+    b.resources = ttnn.experimental.indexer_fused_resources(mesh_device)
+    before = b.read_cache()
+    b.check(b.call(), 0, before)
+
+
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
 def test_default_num_links(sp_axis, mesh_device):
     """num_links omitted: the op takes the usable links up to 2 and runs."""
     case = _regression_case(mesh_device, sp_axis)
