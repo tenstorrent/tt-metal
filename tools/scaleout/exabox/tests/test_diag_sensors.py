@@ -267,7 +267,6 @@ class TestAerDiff(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
-
     def test_uncorrectable_rise_fails(self):
         self.counts(CHIP1, "nonfatal", DLP=0)
         before = aer.read_aer(self.root)

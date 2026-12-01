@@ -283,7 +283,6 @@ class TestParse(unittest.TestCase):
         self.assertEqual(warned, ["Device 12 output differs from the other chips"])
         self.assertEqual(list(pool.map(str, [1])), ["1"])
 
-
     def test_hung_chip_is_the_open_sync(self):
         text = "Start sync device id: 3\nEnd sync device id: 3\nStart sync device id: 7\n"
         self.assertEqual(busbar.hung_chip(text, self.bdfs), format_bdf(BDFS[7]))
@@ -452,7 +451,6 @@ class TestStage(BusbarCase):
         self.assertEqual(by["busbar_burst1"].details, "stopped by SIGTERM at burst1")
         self.assertIs(signal.getsignal(signal.SIGTERM), outer)
         self.assertEqual(got, [1])  # passed on once the load is stopped
-
 
     def test_numeric_pinpoint_returns_only_its_pinpoint_lines(self):
         run = mock.Mock(stdout="noise\nNUMERIC-PINPOINT 0000:46:00.0 tray 1 component=dram hits 3/5 (x)\n")
