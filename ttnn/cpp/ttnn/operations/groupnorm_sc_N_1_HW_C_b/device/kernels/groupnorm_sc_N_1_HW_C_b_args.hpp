@@ -5,16 +5,23 @@
 
 #include <cstdint>
 
+// The default tile's dimensions: the device header in kernels, the host header in the program factory and planner.
+#if defined(KERNEL_BUILD) || defined(FW_BUILD)
+#include "api/tile_constants.h"
+#else
+#include <tt-metalium/constants.hpp>
+#endif
+
 // Circular buffers, argument slots and kernel order of the groupnorm_sc_N_1_HW_C_b kernels. The kernels and the
 // program factory index every slot through these names.
 //
-// Kernel order in the descriptor (and so the kernel's handle in the cached Program): the readers, then the writers,
-// then the compute kernels, each group holding only the kernels its variant creates (Plan::n_reader_kernels,
-// n_writer_kernels, n_compute_kernels in device/groupnorm_sc_N_1_HW_C_b_planner.hpp):
+// Kernel order in the descriptor (and so the kernel's handle in the cached Program): the readers (NCRISC), then the
+// writers (BRISC), then the compute kernels, each group holding only the kernels its variant creates:
 //   readers  [NoC pairing (read NOC0, write NOC1), swapped pairing (read NOC1)]
 //   writers  [root, root swapped, member, member swapped]
 //   compute  [root, member]
-// Every kernel of one role has the same per-core slot layout below, so a cache hit walks the role's index range.
+// Every kernel of one role has the same per-core slot layout below; the mesh workload factory sorts the cached
+// Program's kernels into roles by their processor once, on the miss, and a cache hit walks those lists.
 namespace groupnorm_sc_N_1_HW_C_b {
 
 // The generic op's ids, unchanged.
@@ -60,6 +67,36 @@ constexpr uint32_t OP_SKIP = 1u << 18;
 // Words per entry of the variable per-core tails.
 constexpr uint32_t PILOT_CORE_WORDS = 2;  // reader: virtual (x, y) of a pilot source core
 constexpr uint32_t STAGED_ROW_WORDS = 3;  // reader / writer: (shard stick, position in its tile row, sticks)
+
+// ---------------- Byte layout the kernels use and the planner sizes the CBs and staging by ----------------
+// One default tile of bf16 (group map, -1, pilot rows) and of fp32 (the statistics CBs).
+constexpr uint32_t BF16_BYTES = static_cast<uint32_t>(sizeof(uint16_t));
+constexpr uint32_t F32_BYTES = static_cast<uint32_t>(sizeof(uint32_t));
+constexpr uint32_t BF16_TILE_BYTES = tt::constants::TILE_HW * BF16_BYTES;
+constexpr uint32_t F32_TILE_BYTES = tt::constants::TILE_HW * F32_BYTES;
+// Group lanes of one tile row.
+constexpr uint32_t MAX_GROUP_LANES = tt::constants::TILE_WIDTH;
+// TILE pilot / gamma: one read of a face's row 0 (one fp32 face row; bf16: rows 0-1).
+constexpr uint32_t ROW0_READ_BYTES = tt::constants::FACE_WIDTH * F32_BYTES;
+// Sharded TILE pilot: one 16 B read (the L1 NoC read alignment) per group lane.
+constexpr uint32_t PILOT_SLOT_BYTES = 16;
+// Start and length alignment of the ROW_MAJOR affine staging reads: 64 B, the largest DRAM read alignment of the
+// supported architectures (Blackhole), so one staging layout serves all of them.
+constexpr uint32_t AFFINE_READ_ALIGN = 64;
+
+// Pilot / affine staging of one TILE: row 0 of faces 0 and 1, plus bfloat8_b's exponent section.
+constexpr uint32_t tile_stage_bytes(bool bfp8) { return (bfp8 ? 3 : 2) * ROW0_READ_BYTES; }
+
+// One affine tensor's staging slot. TILE: `w` tiles of `aff_tile_stage` bytes; ROW_MAJOR: the slice's `map_period`
+// channels of `aff_elem` bytes from an AFFINE_READ_ALIGN-aligned start.
+constexpr uint32_t affine_stage_bytes(
+    bool aff_tile, uint32_t w, uint32_t aff_tile_stage, uint32_t map_period, uint32_t aff_elem) {
+    if (aff_tile) {
+        return w * aff_tile_stage;
+    }
+    const uint32_t aligned = ((map_period * aff_elem + AFFINE_READ_ALIGN - 1) / AFFINE_READ_ALIGN) * AFFINE_READ_ALIGN;
+    return aligned + AFFINE_READ_ALIGN;
+}
 
 // ---------------- Compile-time args ----------------
 // Reader: these slots, then TensorAccessorArgs of input, gamma, beta (a placeholder when absent), then

@@ -70,13 +70,18 @@ constexpr uint32_t cb_output_b = gn_args::cb::OUTPUT_B;        // DRAM interleav
 constexpr uint32_t cb_out_seq_b = gn_args::cb::OUT_SEQ_B;      // pass-2 index of each chunk packed into cb_output_b
 constexpr uint32_t OUT_SEQ_END = gn_args::OUT_SEQ_END;
 
-constexpr uint32_t BF16_TILE_BYTES = 2048;  // the group map (always bf16)
-constexpr uint32_t F32_TILE_BYTES = 4096;
+// The byte layout the planner sizes the CBs and the staging by (args header).
+constexpr uint32_t BF16_TILE_BYTES = gn_args::BF16_TILE_BYTES;  // the group map (always bf16)
+constexpr uint32_t F32_TILE_BYTES = gn_args::F32_TILE_BYTES;
 constexpr uint32_t BF16_ONE = 0x3F80;
-constexpr uint32_t ALIGN = 64;             // DRAM read alignment (BH)
-constexpr uint32_t ROW0_READ_BYTES = 64;   // TILE pilot / gamma: one read of a face's row 0 (bf16: rows 0-1)
-constexpr uint32_t MAX_LANES = 32;         // group lanes in one tile row
-constexpr uint32_t PILOT_SLOT_BYTES = 16;  // sharded TILE pilot: one 16 B read per group lane
+// ROW_MAJOR affine read alignment.
+constexpr uint32_t ALIGN = gn_args::AFFINE_READ_ALIGN;
+// TILE pilot / gamma: one read of a face's row 0 (bf16: rows 0-1).
+constexpr uint32_t ROW0_READ_BYTES = gn_args::ROW0_READ_BYTES;
+// Group lanes in one tile row.
+constexpr uint32_t MAX_LANES = gn_args::MAX_GROUP_LANES;
+// Sharded TILE pilot: one read per group lane.
+constexpr uint32_t PILOT_SLOT_BYTES = gn_args::PILOT_SLOT_BYTES;
 // bfloat8_b tile (Refinement 7): a 64 B exponent section - one shared exponent byte per 16-lane face row, face-major
 // (face f row r at f * 16 + r) - then one sign | 7-bit magnitude byte per element (hidden bit at bit 6), face-major.
 constexpr uint32_t BFP8_EXP_BYTES = 64;
@@ -213,11 +218,11 @@ void kernel_main() {
     constexpr uint32_t TILE_SEGMENT_BYTES = 32 * IN_ELEM;  // 32 channels of one stick
     // Pilot staging per input tile (host: Formats.pilot_tile_stage): row-0 runs of faces 0 / 1, + bfloat8_b's
     // exponent section.
-    constexpr uint32_t PILOT_TILE_STAGE = (IN_BFP8 ? 3 : 2) * ROW0_READ_BYTES;
+    constexpr uint32_t PILOT_TILE_STAGE = gn_args::tile_stage_bytes(IN_BFP8);
     constexpr uint32_t AMAP_TILE_BYTES = 1024 * AFF_ELEM;  // one affine map tile (the map's format, bf16 for bfp8)
     constexpr uint32_t AFF_HDR_BYTES = AFF_BFP8 ? BFP8_EXP_BYTES : 0;
     constexpr uint32_t AFF_FACE_BYTES = AFF_BFP8 ? BFP8_FACE_BYTES : 256 * AFF_ELEM;
-    constexpr uint32_t AFF_TILE_STAGE = (AFF_BFP8 ? 3 : 2) * ROW0_READ_BYTES;  // host: Formats.aff_tile_stage
+    constexpr uint32_t AFF_TILE_STAGE = gn_args::tile_stage_bytes(AFF_BFP8);  // host: Formats.aff_tile_stage
     static_assert(
         IN_BFP8 ? (IN_TILE_BYTES == BFP8_EXP_BYTES + 1024 && !IS_RM && !SHARDED) : (IN_ELEM == 2 || IN_ELEM == 4),
         "bf16 or Float32 input, or bfloat8_b TILE interleaved");
@@ -235,8 +240,7 @@ void kernel_main() {
     constexpr uint32_t SLICE_BYTES = W * TILE_SEGMENT_BYTES;
     // Per-tensor affine staging (host: affine_stage_bytes). RM: the slice's P channels from a 64 B-aligned start;
     // TILE: row 0 of faces 0 / 1 of each of the slice's W channel tiles, 64 B each (+ bfloat8_b's exponents).
-    constexpr uint32_t AFFINE_STAGE_BYTES =
-        AFF_TILE ? W * AFF_TILE_STAGE : ((P * AFF_ELEM + ALIGN - 1) / ALIGN) * ALIGN + ALIGN;
+    constexpr uint32_t AFFINE_STAGE_BYTES = gn_args::affine_stage_bytes(AFF_TILE, W, AFF_TILE_STAGE, P, AFF_ELEM);
 
     const uint32_t in_addr = get_arg_val<uint32_t>(reader_rt::IN_ADDR);
     const uint32_t gamma_addr = get_arg_val<uint32_t>(reader_rt::GAMMA_ADDR);
@@ -554,8 +558,8 @@ void kernel_main() {
                     }
                     const uint32_t b0 = (kv[lc] * 2) & ~15u;
                     const uint32_t b1 = (kv[l - 1] * 2 + 2 + 15) & ~15u;
-                    const uint32_t src_x = get_arg_val<uint32_t>(cols_arg + 2 * col);
-                    const uint32_t src_y = get_arg_val<uint32_t>(cols_arg + 2 * col + 1);
+                    const uint32_t src_x = get_arg_val<uint32_t>(cols_arg + gn_args::PILOT_CORE_WORDS * col);
+                    const uint32_t src_y = get_arg_val<uint32_t>(cols_arg + gn_args::PILOT_CORE_WORDS * col + 1);
                     noc_async_read(get_noc_addr(src_x, src_y, in_addr + b0), staging + pos, b1 - b0);
                     for (uint32_t j = lc; j < l; ++j) {
                         kv[j] = (pos + kv[j] * 2 - b0) >> 1;
@@ -576,8 +580,8 @@ void kernel_main() {
                     if (col != state_col) {
                         noc_async_read_one_packet_set_state(
                             get_noc_addr(
-                                get_arg_val<uint32_t>(cols_arg + 2 * col),
-                                get_arg_val<uint32_t>(cols_arg + 2 * col + 1),
+                                get_arg_val<uint32_t>(cols_arg + gn_args::PILOT_CORE_WORDS * col),
+                                get_arg_val<uint32_t>(cols_arg + gn_args::PILOT_CORE_WORDS * col + 1),
                                 in_addr),
                             PILOT_SLOT_BYTES);
                         state_col = col;
@@ -642,9 +646,10 @@ void kernel_main() {
                 noc_async_write_barrier();
             }
             for (uint32_t i = 0; i < n_staged; ++i) {
-                const uint32_t src = get_arg_val<uint32_t>(staged_arg + 3 * i) * STICK;
-                const uint32_t pos = get_arg_val<uint32_t>(staged_arg + 3 * i + 1) * STICK;
-                const uint32_t len = get_arg_val<uint32_t>(staged_arg + 3 * i + 2) * STICK;
+                const uint32_t row_arg = staged_arg + gn_args::STAGED_ROW_WORDS * i;
+                const uint32_t src = get_arg_val<uint32_t>(row_arg) * STICK;
+                const uint32_t pos = get_arg_val<uint32_t>(row_arg + 1) * STICK;
+                const uint32_t len = get_arg_val<uint32_t>(row_arg + 2) * STICK;
                 const uint32_t dst = stage_base + i * TR_BYTES;
                 if (pos > 0) {
                     noc_async_write(tmpl, get_noc_addr(dst), pos);

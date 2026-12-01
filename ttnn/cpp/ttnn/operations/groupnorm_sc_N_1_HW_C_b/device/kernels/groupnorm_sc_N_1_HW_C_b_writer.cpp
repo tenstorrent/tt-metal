@@ -51,7 +51,7 @@ constexpr uint32_t cb_rm_stage_out = gn_args::cb::RM_STAGE_OUT;  // sharded RM: 
 constexpr uint32_t cb_out_seq_a = gn_args::cb::OUT_SEQ_A;        // DRAM interleaved: pass-2 index of each chunk
 constexpr uint32_t OUT_SEQ_END = gn_args::OUT_SEQ_END;
 
-constexpr uint32_t F32_TILE_BYTES = 4096;
+constexpr uint32_t F32_TILE_BYTES = gn_args::F32_TILE_BYTES;
 constexpr uint32_t F32_FACE_BYTES = 1024;
 constexpr uint32_t F32_FACE_ROW_BYTES = 64;  // 16 fp32 lanes
 constexpr uint32_t GATHER_SEMAPHORE_ID = gn_args::GATHER_SEMAPHORE_ID;
@@ -252,9 +252,10 @@ void kernel_main() {
                 // own tile rows); its valid sticks go back to the output shard by a local NoC copy.
                 constexpr uint32_t STICK = P * 2;
                 for (uint32_t i = 0; i < n_staged; ++i) {
-                    const uint32_t dst = get_arg_val<uint32_t>(staged_arg + 3 * i) * STICK;
-                    const uint32_t pos = get_arg_val<uint32_t>(staged_arg + 3 * i + 1) * STICK;
-                    const uint32_t len = get_arg_val<uint32_t>(staged_arg + 3 * i + 2) * STICK;
+                    const uint32_t row_arg = staged_arg + gn_args::STAGED_ROW_WORDS * i;
+                    const uint32_t dst = get_arg_val<uint32_t>(row_arg) * STICK;
+                    const uint32_t pos = get_arg_val<uint32_t>(row_arg + 1) * STICK;
+                    const uint32_t len = get_arg_val<uint32_t>(row_arg + 2) * STICK;
                     cb_wait_front(cb_rm_stage_out, W);
                     noc_async_write(get_read_ptr(cb_rm_stage_out) + pos, get_noc_addr(out_addr + dst), len);
                     noc_async_write_barrier();

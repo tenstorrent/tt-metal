@@ -344,6 +344,9 @@ ProgramDescriptor GroupnormScN1HwCbProgramFactory::create_descriptor(
         std::bit_cast<uint32_t>(static_cast<float>(1.0 / (static_cast<double>(plan.HW) * plan.Cg)));
     const uint32_t eps_bits = std::bit_cast<uint32_t>(static_cast<float>(attrs.eps));
 
+    // The staged-row tails below take their length from the work list's entry type.
+    static_assert(std::tuple_size_v<decltype(planner::CoreWork::staged)::value_type> == args::STAGED_ROW_WORDS);
+
     // Kernel groups: readers by NoC pairing (sw), writers / compute by (role, sw) / role.
     std::array<KernelDescriptor, 2> readers{};
     std::array<std::vector<CoreCoord>, 2> reader_cores;
@@ -485,16 +488,6 @@ ProgramDescriptor GroupnormScN1HwCbProgramFactory::create_descriptor(
         k.config = compute_config;
         compute_kernels.push_back(std::move(k));
     }
-    TT_FATAL(
-        reader_kernels.size() == plan.n_reader_kernels && writer_kernels.size() == plan.n_writer_kernels &&
-            compute_kernels.size() == plan.n_compute_kernels,
-        "groupnorm_sc_N_1_HW_C_b: kernel counts ({}, {}, {}) differ from the plan's ({}, {}, {})",
-        reader_kernels.size(),
-        writer_kernels.size(),
-        compute_kernels.size(),
-        plan.n_reader_kernels,
-        plan.n_writer_kernels,
-        plan.n_compute_kernels);
 
     // Gather semaphore first: its id is the writer's GATHER_SEMAPHORE_ID.
     const CoreCoord first_core = cores.ranges().front().start_coord;
@@ -537,42 +530,37 @@ GroupnormScN1HwCbMeshWorkloadFactory::cached_mesh_workload_t GroupnormScN1HwCbMe
     const ttnn::MeshCoordinateRangeSet& tensor_coords,
     const GroupnormScN1HwCbInputs& t,
     Tensor& output) {
-    // The kernel counts of the plan create_descriptor builds from (the same memo entry: nothing allocates between the
-    // two solves), so each role's kernels are found by their index range (args header: kernel order).
-    const planner::Plan& plan = planner::solve_plan(plan_inputs(attrs, t));
-    const uint32_t n_r = plan.n_reader_kernels, n_w = plan.n_writer_kernels, n_c = plan.n_compute_kernels;
-
-    // Every placed core's args of the kernels [first, last).
-    const auto placed_args = [](Program& program, uint32_t first, uint32_t last) {
-        std::vector<std::reference_wrapper<RuntimeArgsData>> placed;
-        for (uint32_t k = first; k < last; ++k) {
-            auto& grid = GetRuntimeArgs(program, k);
-            for (auto& column : grid) {
-                for (auto& a : column) {
-                    if (a.size() > 0) {
-                        placed.emplace_back(a);
-                    }
+    // Every placed core's args of kernel `k`, appended to its role's list.
+    using PlacedArgs = std::vector<std::reference_wrapper<RuntimeArgsData>>;
+    const auto append_placed_args = [](Program& program, uint32_t k, PlacedArgs& placed) {
+        auto& grid = GetRuntimeArgs(program, k);
+        for (auto& column : grid) {
+            for (auto& a : column) {
+                if (a.size() > 0) {
+                    placed.emplace_back(a);
                 }
             }
         }
-        return placed;
     };
 
     tt::tt_metal::distributed::MeshWorkload workload;
     std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared;
     for (const auto& range : tensor_coords.ranges()) {
         const ProgramDescriptor desc = GroupnormScN1HwCbProgramFactory::create_descriptor(attrs, t, output);
-        TT_FATAL(
-            desc.kernels.size() == n_r + n_w + n_c,
-            "groupnorm_sc_N_1_HW_C_b: the program has {} kernels, the plan {}",
-            desc.kernels.size(),
-            n_r + n_w + n_c);
         Program program{desc};
-        shared_variables_t sv{
-            .reader_args = placed_args(program, 0, n_r),
-            .writer_args = placed_args(program, n_r, n_r + n_w),
-            .compute_args = placed_args(program, n_r + n_w, n_r + n_w + n_c),
-        };
+        // A kernel's handle is its index in desc.kernels; its role is its processor (args header: kernel order):
+        // the readers run on NCRISC (RISCV_1), the writers on BRISC (RISCV_0), the rest are the compute kernels.
+        shared_variables_t sv;
+        for (uint32_t k = 0; k < desc.kernels.size(); ++k) {
+            const auto* dm = std::get_if<DataMovementConfigDescriptor>(&desc.kernels[k].config);
+            if (dm == nullptr) {
+                append_placed_args(program, k, sv.compute_args);
+            } else if (dm->processor == DataMovementProcessor::RISCV_1) {
+                append_placed_args(program, k, sv.reader_args);
+            } else {
+                append_placed_args(program, k, sv.writer_args);
+            }
+        }
         for (const auto& circular_buffer : program.circular_buffers()) {
             if (!circular_buffer->globally_allocated()) {
                 continue;

@@ -30,6 +30,11 @@ bool is_sharded_layout(TensorMemoryLayout layout) {
     return layout == TensorMemoryLayout::BLOCK_SHARDED || layout == TensorMemoryLayout::HEIGHT_SHARDED;
 }
 
+// An interleaved input's output config: L1 interleaved when the caller asked for it, else DRAM interleaved.
+const MemoryConfig& interleaved_output_config(bool out_l1) {
+    return out_l1 ? ttnn::L1_MEMORY_CONFIG : ttnn::DRAM_MEMORY_CONFIG;
+}
+
 // Python tag_shard_fit on the shard grid's bounding box: "none", "even", "ragged", "illegal" or "sparse".
 std::string_view shard_fit(
     uint32_t rows, uint32_t C, uint32_t grid_x, uint32_t grid_y, bool tile, bool height, bool col_major) {
@@ -88,15 +93,37 @@ void validate_output(const GroupnormScN1HwCbParams& attrs, const GroupnormScN1Hw
         out.tensor_spec() == expected, "{}: output_tensor spec {} does not match {}", kOp, out.tensor_spec(), expected);
 }
 
+// Whether two buffers share memory: the same buffer type and overlapping per-bank address ranges (a view wraps the
+// same address in a Buffer of its own, so Buffer pointers are not compared).
+bool shares_memory(const Buffer& a, const Buffer& b) {
+    if (a.buffer_type() != b.buffer_type()) {
+        return false;
+    }
+    const uint64_t a_begin = a.address();  // smuggled-rta-ok: alias check, never an argument
+    const uint64_t b_begin = b.address();  // smuggled-rta-ok: alias check, never an argument
+    return a_begin < b_begin + b.aligned_size_per_bank() && b_begin < a_begin + a.aligned_size_per_bank();
+}
+
 // In place through output_tensor is refused: members read the pilot from other cores' shards and interleaved pass 2
 // re-reads its input, so a shared buffer could be overwritten before it is read (in_place=True is the safe route).
+// gamma and beta are read by every core while others write their output, so sharing memory with them is refused too.
 void validate_no_alias(const GroupnormScN1HwCbInputs& t) {
-    if (t.output.has_value()) {
-        TT_FATAL(
-            t.output->buffer() != t.input.buffer(),
-            "{}: output_tensor must not share the input's buffer (use in_place=True on a sharded input)",
-            kOp);
+    if (!t.output.has_value()) {
+        return;
     }
+    const Buffer& out = *t.output->buffer();
+    TT_FATAL(
+        !shares_memory(out, *t.input.buffer()),
+        "{}: output_tensor must not share the input's memory (use in_place=True on a sharded input)",
+        kOp);
+    TT_FATAL(
+        !t.gamma.has_value() || !shares_memory(out, *t.gamma->buffer()),
+        "{}: output_tensor must not share gamma's memory",
+        kOp);
+    TT_FATAL(
+        !t.beta.has_value() || !shares_memory(out, *t.beta->buffer()),
+        "{}: output_tensor must not share beta's memory",
+        kOp);
 }
 
 }  // namespace
@@ -210,19 +237,16 @@ GroupnormScN1HwCbParams check_support(
     }
     // out_mem: on an interleaved input, an interleaved DRAM / L1 config; anything else is no cell.
     bool out_l1 = false;
-    MemoryConfig out_mc = in_mc;
-    if (!sharded) {
-        out_mc = ttnn::DRAM_MEMORY_CONFIG;
-        if (memory_config.has_value()) {
-            const bool interleaved = memory_config->memory_layout() == TensorMemoryLayout::INTERLEAVED;
-            if (interleaved && memory_config->buffer_type() == BufferType::L1) {
-                out_l1 = true;
-                out_mc = ttnn::L1_MEMORY_CONFIG;
-            } else if (!(interleaved && memory_config->buffer_type() == BufferType::DRAM)) {
-                refuse_axis("out_mem", "the requested memory_config", "default, L1_INTERLEAVED");
-            }
+    if (!sharded && memory_config.has_value()) {
+        const bool interleaved = memory_config->memory_layout() == TensorMemoryLayout::INTERLEAVED;
+        out_l1 = interleaved && memory_config->buffer_type() == BufferType::L1;
+        if (!out_l1 && !(interleaved && memory_config->buffer_type() == BufferType::DRAM)) {
+            refuse_axis("out_mem", "the requested memory_config", "default, L1_INTERLEAVED");
         }
     }
+    // The output's config, referenced rather than copied and reassigned: the sharded input's own, else DRAM or L1
+    // interleaved. The attributes below take their one copy of it.
+    const MemoryConfig& out_mc = sharded ? in_mc : interleaved_output_config(out_l1);
 
     // (4) EXCLUSIONS (the sharded cells), in list order.
     if (is_sharded_layout(mem_layout)) {
@@ -361,10 +385,7 @@ ttsl::hash::hash_t GroupnormScN1HwCbDeviceOperation::compute_program_hash(
         p.pilot_cols,
         p.gather_rows,
         p.exact_moments,
-        p.chunk_zones,
-        p.n_reader_kernels,
-        p.n_writer_kernels,
-        p.n_compute_kernels);
+        p.chunk_zones);
     return hash;
 }
 

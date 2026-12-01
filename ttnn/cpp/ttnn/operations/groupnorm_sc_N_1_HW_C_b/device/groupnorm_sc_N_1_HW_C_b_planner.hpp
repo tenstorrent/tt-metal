@@ -11,6 +11,7 @@
 #include <tt-metalium/core_coord.hpp>
 
 #include "groupnorm_sc_N_1_HW_C_b_device_operation_types.hpp"
+#include "kernels/groupnorm_sc_N_1_HW_C_b_args.hpp"
 
 // The blocking plan of the Python planner (plan_or_raise / _plan_interleaved / _plan_sharded / _distribute), in
 // integers. solve_plan is the cheap scalar solve the program key holds; distribute_work builds the per-core work
@@ -25,13 +26,14 @@ constexpr uint32_t D_OUT = 2;                // output chunks at minimum (writer
 constexpr uint32_t OUT_READER_CHUNKS = 1;
 constexpr uint32_t OUT_SEQ_PAGES = 8;
 constexpr uint32_t OUT_SEQ_PAGE_BYTES = 16;
-constexpr uint32_t MAX_GROUP_LANES = 32;
 constexpr uint32_t CHUNK_ZONE_MAX_STEPS = 16;
-constexpr uint32_t BF16_TILE_BYTES = 2048;
-constexpr uint32_t F32_TILE_BYTES = 4096;
-constexpr uint32_t FACE_ROW0_READ_BYTES = 64;
-constexpr uint32_t PILOT_SLOT_BYTES = 16;
 constexpr uint32_t L1_BANK_ALIGN = 64;  // l1_interleaved_bank_bytes / out shard alignment
+
+// The byte layout the kernels use, from the args header they include.
+using ::groupnorm_sc_N_1_HW_C_b::BF16_TILE_BYTES;
+using ::groupnorm_sc_N_1_HW_C_b::F32_TILE_BYTES;
+using ::groupnorm_sc_N_1_HW_C_b::MAX_GROUP_LANES;
+using ::groupnorm_sc_N_1_HW_C_b::PILOT_SLOT_BYTES;
 
 // Page formats (Python Formats), resolved once.
 struct Formats {
@@ -45,8 +47,8 @@ struct Formats {
     tt::tt_metal::DataType amap_dtype = tt::tt_metal::DataType::BFLOAT16;  // bf16 for bfloat8_b gamma / beta
     uint32_t amap_tile = 0;                                                // tile_size(amap_dtype)
     uint32_t aff_elem = 0;                                                 // element bytes of amap_dtype
-    uint32_t pilot_tile_stage = 0;                                         // (in_bfp8 ? 3 : 2) * FACE_ROW0_READ_BYTES
-    uint32_t aff_tile_stage = 0;                                           // (aff_bfp8 ? 3 : 2) * FACE_ROW0_READ_BYTES
+    uint32_t pilot_tile_stage = 0;                                         // args header tile_stage_bytes(in_bfp8)
+    uint32_t aff_tile_stage = 0;                                           // args header tile_stage_bytes(aff_bfp8)
     bool operator==(const Formats&) const = default;
 };
 
@@ -104,11 +106,6 @@ struct Plan {
     bool exact_moments = false;
     bool chunk_zones = false;  // the reader / writer / compute CHUNK_ZONES arg
     Formats fmt;
-    // Kernel counts of the descriptor (args header: kernel order), so the mesh workload factory finds each role's
-    // kernels without the work list.
-    uint32_t n_reader_kernels = 0;
-    uint32_t n_writer_kernels = 0;
-    uint32_t n_compute_kernels = 0;
 };
 
 // Python CoreWork, one per used core, in the Python's order.

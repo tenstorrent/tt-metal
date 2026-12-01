@@ -52,11 +52,10 @@ int64_t gn_largest_divisor_at_most(int64_t n, int64_t cap) {
     return 1;
 }
 
+// The reader's AFFINE_STAGE_BYTES for this slice (one formula, in the args header).
 int64_t affine_stage_bytes(int64_t W, int64_t map_period, const Formats& fmt) {
-    if (fmt.aff_tile) {
-        return W * fmt.aff_tile_stage;
-    }
-    return tt::round_up(map_period * fmt.aff_elem, L1_BANK_ALIGN) + L1_BANK_ALIGN;
+    return args::affine_stage_bytes(
+        fmt.aff_tile, static_cast<uint32_t>(W), fmt.aff_tile_stage, static_cast<uint32_t>(map_period), fmt.aff_elem);
 }
 
 int64_t gn_staging_bytes(
@@ -795,49 +794,42 @@ Formats formats_of(const Tensor& input, const std::optional<Tensor>& gamma, cons
     f.amap_dtype = f.aff_bfp8 ? DataType::BFLOAT16 : f.aff_dtype;
     f.amap_tile = tt::tt_metal::tile_size(f.amap_dtype);
     f.aff_elem = elem(f.amap_dtype);
-    f.pilot_tile_stage = (f.in_bfp8 ? 3 : 2) * FACE_ROW0_READ_BYTES;
-    f.aff_tile_stage = (f.aff_bfp8 ? 3 : 2) * FACE_ROW0_READ_BYTES;
+    f.pilot_tile_stage = args::tile_stage_bytes(f.in_bfp8);
+    f.aff_tile_stage = args::tile_stage_bytes(f.aff_bfp8);
     return f;
 }
 
 const Plan& solve_plan(const PlanInputs& inputs) {
-    // Memo of solved plans, stable references (std::list) for the life of the process.
+    // Memo of solved plans, most recently used first, so a steady loop finds its plan at the front however many L1
+    // budgets the process has seen. std::list keeps every returned reference stable for the life of the process
+    // (splice moves nodes, it does not copy them). The solve is scalar: no work split, core range or CB here.
     static std::mutex mutex;
     static std::list<std::pair<PlanInputs, Plan>> memo;
+    const auto find_and_promote = [&]() -> const Plan* {
+        for (auto it = memo.begin(); it != memo.end(); ++it) {
+            if (it->first == inputs) {
+                memo.splice(memo.begin(), memo, it);
+                return &memo.front().second;
+            }
+        }
+        return nullptr;
+    };
     {
         const std::lock_guard<std::mutex> lock(mutex);
-        for (const auto& [key, plan] : memo) {
-            if (key == inputs) {
-                return plan;
-            }
+        if (const Plan* cached = find_and_promote(); cached != nullptr) {
+            return *cached;
         }
     }
     Plan plan = solve_uncached(inputs);
     plan.chunk_zones = inputs.tuning.chunk_zones.value_or(false) &&
                        plan.B_max + (plan.B_max - std::min(plan.K_alloc, plan.B_max)) <= CHUNK_ZONE_MAX_STEPS;
-    // Kernel counts of the descriptor (args header order).
-    const auto work = distribute_work(plan, inputs);
-    bool reader_sw[2] = {false, false};
-    bool writer_grp[4] = {false, false, false, false};
-    bool compute_grp[2] = {false, false};
-    for (const auto& w : work) {
-        const bool sw = !plan.sharded && !w.is_root && w.core.x % 2 == 1;
-        reader_sw[sw ? 1 : 0] = true;
-        writer_grp[(w.is_root ? 0 : 2) + (sw ? 1 : 0)] = true;
-        compute_grp[w.is_root ? 0 : 1] = true;
-    }
-    plan.n_reader_kernels = static_cast<uint32_t>(std::count(std::begin(reader_sw), std::end(reader_sw), true));
-    plan.n_writer_kernels = static_cast<uint32_t>(std::count(std::begin(writer_grp), std::end(writer_grp), true));
-    plan.n_compute_kernels = static_cast<uint32_t>(std::count(std::begin(compute_grp), std::end(compute_grp), true));
 
     const std::lock_guard<std::mutex> lock(mutex);
-    for (const auto& [key, cached] : memo) {
-        if (key == inputs) {
-            return cached;
-        }
+    if (const Plan* cached = find_and_promote(); cached != nullptr) {
+        return *cached;
     }
-    memo.emplace_back(inputs, plan);
-    return memo.back().second;
+    memo.emplace_front(inputs, std::move(plan));
+    return memo.front().second;
 }
 
 std::vector<CoreWork> distribute_work(const Plan& plan, const PlanInputs& inputs) {
