@@ -29,6 +29,7 @@ namespace router_counters {
 
 constexpr uint32_t kOption = PROFILE_ROUTER_COUNTERS;
 constexpr auto kBanks = llk::perf::router::selected_bank_offsets<kOption>();
+constexpr auto kVcs = llk::perf::router::selected_vcs<kOption>();
 constexpr uint32_t kVcMask = kOption & llk::perf::router::VC_MASK_ALL;
 constexpr bool kPerVc = (kOption & llk::perf::router::PER_VC) != 0;
 constexpr uint32_t kTotal = llk::perf::router::value_count(kOption);
@@ -58,15 +59,9 @@ __attribute__((noinline)) void scan(bool delta) {
     uint32_t i = 0;
     for (uint32_t noc = 0; noc < llk::perf::router::ROUTER_NOCS; noc++) {
         for (uint32_t b = 0; b < kBanks.size(); b++) {
-            const uint32_t base =
-                llk::perf::router::ROUTER_REGS_BASE + noc * llk::perf::router::ROUTER_NOC_STRIDE + kBanks[b];
             uint32_t sum = 0;
-            for (uint32_t vc = 0; vc < llk::perf::router::NUM_VCS; vc++) {
-                if (((kVcMask >> vc) & 1u) == 0) {
-                    continue;
-                }
-                const uint32_t v =
-                    *reinterpret_cast<volatile uint32_t*>(base + vc * llk::perf::router::ROUTER_VC_STRIDE);
+            for (uint32_t k = 0; k < kVcs.size(); k++) {
+                const uint32_t v = llk::perf::router::read(noc, kBanks[b], kVcs[k]);
                 if (kPerVc) {
                     router_counters_values[i] = delta ? v - router_counters_values[i] : v;
                     i++;
