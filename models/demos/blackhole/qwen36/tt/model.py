@@ -17,6 +17,7 @@ from ttnn.tools import trace_allocation_tracker
 
 import ttnn
 from models.common.rmsnorm import RMSNorm
+from models.common.sampling.tt_sampling import TTSampling
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.blackhole.qwen36.tt.layer import Qwen36DecoderLayer
 from models.demos.blackhole.qwen36.tt.model_config import Qwen36ModelArgs
@@ -187,12 +188,23 @@ class Qwen36Model:
         #     replicated decode tables -- no per-step host cos/sin;
         #   * the device-sampling variant of the trace advances cur_pos (skip_negative_entries) and rope_idx once per
         #     replay, so a steady step needs no host input reload.
-        # Flag 0 (or a single-device mesh): host-packed RoPE, [B,1] token input, no feedback (every step is reloaded).
-        self._serve_device_decode = serve_device_decode_env_enabled() and self.num_devices > 1
-        self._tt_supports_decode_token_feedback = self._serve_device_decode
-        # Reuses the vocab-sharded lm_head as the sampler's shard: needs divisible vocab; 64K = top-k limit.
+        # A 1x1 mesh is resident only with on-device sampling: the in-trace position / RoPE advance lives in the
+        # device-sampling trace, so a host-sampled single-device decode still reloads every step.
+        # Flag 0: host-packed RoPE, [B,1] token input, no feedback (every step is reloaded).
         mesh_shape = tuple(int(dim) for dim in mesh_device.shape)
-        self._supports_on_device_sampling = (
+        # Single device: the full-vocab lm_head row goes to TTSampling's multi-step reduction, which cuts it into
+        # tile-aligned chunks of at most 64K (Qwen3.5's 248320 -> 4 x 62080).
+        single_device_sampling = (
+            mesh_shape == (1, 1)
+            and TTSampling.num_single_device_vocab_splits(getattr(args, "padded_vocab_size", None) or args.vocab_size)
+            is not None
+        )
+        self._serve_device_decode = serve_device_decode_env_enabled() and (
+            self.num_devices > 1 or single_device_sampling
+        )
+        self._tt_supports_decode_token_feedback = self._serve_device_decode
+        # TP: reuses the vocab-sharded lm_head as the sampler's shard: needs divisible vocab; 64K = top-k limit.
+        self._supports_on_device_sampling = single_device_sampling or (
             mesh_shape in ((1, 4), (1, 8))
             and args.vocab_size % self.num_devices == 0
             and (args.vocab_size // self.num_devices <= 64 * 1024)
@@ -201,7 +213,7 @@ class Qwen36Model:
             from models.common.sampling.generator import SamplingGenerator
 
             # vocab/num_devices isn't a power of 2; the multi-device TopK kernel needs it padded.
-            args.pad_logits_to_power_of_2 = True
+            args.pad_logits_to_power_of_2 = self.num_devices > 1
             # force_argmax (the cheap 1-all-gather greedy path) is enabled on the base
             # SAMPLING_AG_CONFIG in model_config.py and runs IN-TRACE (faster than eager). Decode
             # bucketing is made compatible with the in-trace sampler by namespacing the sampling
