@@ -54,20 +54,21 @@ TEST_F(MockDeviceAPINightlyFixture, NIGHTLY_SwitchFromMockToRealHardwareWithDevi
 }
 
 TEST_F(MockDeviceAPINightlyFixture, NIGHTLY_SwitchFromRealToMockHardware) {
-    if (std::getenv("TT_METAL_SIMULATOR") != nullptr) {
-        GTEST_SKIP() << "Needs physical hardware: TT_METAL_SIMULATOR is set so the 'Real' hardware is the simulator.";
-    }
     // Skip if no real hardware available
     tt::ARCH detected_arch = get_physical_architecture();
     if (detected_arch == tt::ARCH::Invalid) {
         GTEST_SKIP() << "No TT hardware detected - skipping real-to-mock transition test";
     }
 
+    // "Real" hardware is the simulator when TT_METAL_SIMULATOR is set (see NIGHTLY_SwitchFromMockToRealHardware above).
+    const tt::TargetDevice real_target =
+        std::getenv("TT_METAL_SIMULATOR") != nullptr ? tt::TargetDevice::Simulator : tt::TargetDevice::Silicon;
+
     // Phase 1: Create real hardware device
     {
         auto real_device = distributed::MeshDevice::create(distributed::MeshDeviceConfig(distributed::MeshShape{1, 1}));
         ASSERT_NE(real_device, nullptr);
-        EXPECT_EQ(MetalContext::instance().get_cluster().get_target_device_type(), tt::TargetDevice::Silicon);
+        EXPECT_EQ(MetalContext::instance().get_cluster().get_target_device_type(), real_target);
         real_device->close();
         real_device.reset();
     }
@@ -89,14 +90,14 @@ TEST_F(MockDeviceAPINightlyFixture, NIGHTLY_SwitchFromRealToMockHardware) {
     // Phase 4: Switch back to real hardware
     experimental::disable_mock_mode();
     EXPECT_FALSE(experimental::is_mock_mode_registered());
-    EXPECT_EQ(MetalContext::instance().get_cluster().get_target_device_type(), tt::TargetDevice::Silicon);
+    EXPECT_EQ(MetalContext::instance().get_cluster().get_target_device_type(), real_target);
 
     // Phase 5: Verify real hardware works again
     {
         auto real_device2 =
             distributed::MeshDevice::create(distributed::MeshDeviceConfig(distributed::MeshShape{1, 1}));
         ASSERT_NE(real_device2, nullptr);
-        EXPECT_EQ(MetalContext::instance().get_cluster().get_target_device_type(), tt::TargetDevice::Silicon);
+        EXPECT_EQ(MetalContext::instance().get_cluster().get_target_device_type(), real_target);
         real_device2->close();
         real_device2.reset();
     }
