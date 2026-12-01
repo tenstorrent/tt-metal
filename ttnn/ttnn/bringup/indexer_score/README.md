@@ -3,7 +3,8 @@
 ## What it does
 Fork of `ttnn.experimental.indexer_score_dsa` / `ring_indexer_score_dsa` / `indexer_score_msa` and
 `ttnn.IndexerScoreProgramConfig` (`ttnn/cpp/ttnn/operations/experimental/indexer_score`), synced to source @
-`107f838f379`. The fork adds:
+`d8954a394ca` (main; P1.6a: #65125 one program per mesh, #66265 posted score writes + fence, #67130
+round-robin ring units). The fork adds:
 - fp32 DEST for DSA scoring: `compute_kernel_config.fp32_dest_acc_en=True` accepted by `indexer_score_dsa` /
   `ring_indexer_score_dsa` (num_groups 1, block_size 0, learned gates), with the mask srcA reconfig it needs. MSA and
   block pooling still refuse it.
@@ -130,6 +131,8 @@ Precision only: per-step checks or a measured end-to-end gap (rule 7):
 - Source multi-device tests are not carried (they open FABRIC_1D / torus meshes); the ring op is covered by the
   fork's own 2x2 FABRIC_2D tests. `tests/unit/test_key_stride_ring.py` has a 2x4 case skipped on a 2x2 box.
 - Known source-test divergence: `test_indexer_score_rejects_fp32_dest_acc` fails on the fork by design (`tests/source.yaml`).
+- #65125's one program per mesh: not for `lane_rows` / `lane_ranges` calls (one program per chip, as before: their
+  override patches one device's lane values a program).
 - `lane_ranges`: fused ring + natural_query_blocks, no lane_rows / natural_query_lane / cache slot / metadata
   tensors; every buffer one capacity (k's / k_local's shape, as the lanes ring: DS41-328); ranges whole q chunks; key
   multicast off (each core reads its keys: ~8 x the K DRAM reads of a 8-row column at 8x4, small next to the gather).

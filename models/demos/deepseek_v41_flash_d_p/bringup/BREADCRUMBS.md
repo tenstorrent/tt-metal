@@ -951,3 +951,57 @@
   `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh
   --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_hbag_resync.py
   models/demos/deepseek_v41_flash_d_p/tests/packed/test_range_gather_fork.py"`.
+
+## P1.6a (perf.1): re-sync ttnn.bringup.ring_indexer_score_dsa to main d8954a394ca (#65125, #66265, #67130)
+- Expected saving a chunk (written before the change): host -0.5 to -1.5 ms (#65125: one merged program for the mesh
+  instead of 32 per-chip programs on the single-request ring calls, ~30-60 us a call x ~20 indexer calls; the lanes /
+  ranges calls of packed chunks keep per-chip programs, see below), device 0 to -0.1 ms a layer (#67130 deals ring
+  units round-robin across waves: better lane balance on partial waves; #66265 posts the score writes: less writer
+  NoC wait). Values: bit-identical expected (scheduling, write mode and program merging do not change the math).
+- Check before any full load: no full load for the op check (tests/test_indexer_resync.py on the resident runner's
+  held model, its indexer objects only); the full model only for the gate.
+- Plan's 'main since' re-checked on the rebased tree: the source moved by 12 commits since the 107f838f379 sync
+  (107f838f379 is not an ancestor of main, but llk_helper_library never touched the source: base = main's merge-base
+  b7856ed3d30's source); none of #65125 / #66265 / #67130 was in the fork. #62521 and #67012 were already in by hand
+  (P1.1 / af502ce8db0) and merged identical. Also taken: #64629 (full-mesh route on a cache miss), #61481
+  (full_mesh_outer_axis, default 0), #62458, #63855, #63829, #63526, #64389. `git diff d8954a394ca HEAD -- <source>`
+  empty (DS41-421: upstream copy = main).
+- Method (rebase-bringup section 3, DS41-419): git archive of the source at 107f838f379 / d8954a394ca into
+  /tmp/p16a_sync/{base,new} (a git-init'ed root, full SHAs), fork_op.py there, git merge-file per file: 6 clean, 7
+  with conflicts (CHANGELOG lists each and how). Grep: no prim::bringup::, bringup::bringup,
+  ttnn::experimental::bringup::ccl; fork #ifdefs re-checked on upstream's touched paths (DS41-420): no new #else.
+- Two by-hand decisions: (1) DS41-422: #65125's merged program only without lane_rows / lane_ranges (their override
+  writes one device's lane values / range table per program range), so packed calls keep per-chip programs;
+  (2) DS41-423: #66265 posts the score writes; the block epilogue's non-posted max writes now get their own flush
+  before the max scratch is reused.
+- OV-94 (block_max8): not used; main's primitive pools groups of 8 in a BF16-DEST tile and refuses fp32 accumulation,
+  the fork's block_max_compute needs 32-key blocks from the fp32-DEST scoring kernel (exact via the bf16 copy,
+  DS41-389). Reason in the indexer_score CHANGELOG.
+- No switch: a fork sync (the old program is not kept), as P1.5a-d.
+- Op check (tests/test_indexer_resync.py, new, BATCH_SHARED, the held model's indexer objects, 0 extra model loads):
+  the fork's model-case body at 8x4 / chunk 8192 (ratio 2 start 8192 and ratio 1 start 0, bfp4 q / bfp8 k, 64 heads)
+  vs float64 torch + determinism: pass before and after; check_block_max_compute on the mesh: 128 cases pass; the
+  model's own calls (single, single + block_max_compute, the ranges ring with keys_gathered; 0 / 51200 / 139264 /
+  524288): 11 of 11 hashes bit-identical before vs after (same call order), every call's repeats identical.
+  tests/packed/test_ring_ranges_ops.py (lanes vs ranges bit-identical): pass after. Host a cached call (enqueue, median
+  of 4): single 108-190 -> 50-64 us (merged program; one 143 us outlier), ranges 113-131 -> 100-125 us (per-chip
+  programs, as designed). Device a call flat (139264: 1.318 -> 1.331 ms on a 16-rep re-time; the 4-rep 8.8 ms was a
+  one-off). The re-time run's 2 cmax hash "differences" were the test hashing stale block-max columns past kv_len
+  after a different call order; fixed (hash only the valid blocks).
+- Gate P1.6a --check: PASS (determinism 0; cross_branch_compared_8192 91; 0 builds after warm-up; no_rebuild 1; walls).
+  Layer records bt_p16a_8192 vs bt_p15d_8192: 0 of 91 entries differ (bit-identical, as expected).
+- Ladder vs P1.5d (8192; phase1_compare, device ms on the slowest chip): 14 of 21 rungs within +0.5, 8 down. Flagged:
+  single 131k +0.7 / 262k +1.2 / 524k +1.1, 4x2k 262k +0.6 / 524k +0.8, 4x1792s 131k +0.8 / 262k +0.8; the moving
+  sections are experts (+0.4-0.8), history_gather (0.69 -> 2.45), attention, engram_rows, none of which runs this op.
+  The indexer section itself: single steady 10.14 -> 10.01 ms (mean of 7 rungs, -0.13), 4x2k 10.56 -> 10.48,
+  4x1792s 10.61 -> 10.64; indexer_bmax 4x2k 0.40 -> 0.28. Not re-measured.
+- Quick A/B (orchestrator measure --task P1.6a): skip_positions, packed_walls, no_rebuild all rc 0.
+- Per-chunk values touched: the causal geometry (chunk start, straddle q / jump) is now a per-device runtime arg of the
+  merged program (SetRuntimeArgsPerDevice on a hit, only when a device's value changed); kv_len, batch offsets,
+  semaphores and AG extents stay common / per-core runtime args as before; lanes / ranges tables unchanged (per-chip
+  programs, runtime args). No program-cache key gained a per-chunk value (0 builds after warm-up).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.6a --spec $BRINGUP_SPEC --check`; op check:
+  `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "<the walls env>
+  IXR_DUMP=/tmp/ixr_after.json IXR_BASE=/tmp/ixr_before.json scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/test_indexer_resync.py
+  models/demos/deepseek_v41_flash_d_p/tests/packed/test_ring_ranges_ops.py"`.

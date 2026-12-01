@@ -310,6 +310,9 @@ void bind_indexer_score(nb::module_& mod) {
                 decodes (sp*tp, block_cyclic_chunk_local/tp) while the causal geometry stays on the query
                 pair (sp, block_cyclic_chunk_local). Requires block_cyclic_sp_axis, and a per-stripe chunk
                 that is tile-aligned. k_local must hold whole stripes. See indexer_score_dsa.
+            full_mesh_outer_axis: optional int (default 0). ``cluster_axis=None`` only: the mesh axis that is
+                outermost in the K-ownership and causal rank order, ``0`` row-major, ``1`` column-major. Pass
+                the SP axis when Q, K and the cache are SP-major (e.g. a TP-deduplicated cache, SP on axis 1).
 
             natural_query_blocks: optional bool (default False; bring-up fork option). True: the queries are
                 NATURAL contiguous blocks of the chunk at any tile-aligned start -- the device at SP rank d and
@@ -416,7 +419,8 @@ void bind_indexer_score(nb::module_& mod) {
         nb::arg("lane_own_extent") = false,
         nb::arg("lane_ranges") = std::vector<uint32_t>{},
         nb::arg("keys_gathered") = false,
-        nb::arg("block_max_compute") = false);
+        nb::arg("block_max_compute") = false,
+        nb::arg("full_mesh_outer_axis") = 0);
 }
 
 }  // namespace ttnn::operations::bringup::indexer_score::detail

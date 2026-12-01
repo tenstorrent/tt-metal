@@ -1,0 +1,94 @@
+{
+ "used": [
+  {
+   "id": "DS41-419",
+   "how": "base / upstream copies made with fork_op.py on git-archives of 107f838f379 and d8954a394ca in /tmp/p16a_sync (a git-init'ed scratch root, full SHAs for its rev-parse), no worktree",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-421",
+   "how": "checked git diff d8954a394ca HEAD -- the source first: empty, so the upstream copy was taken at main",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-420",
+   "how": "after the merge, re-checked every fork #ifdef (BLOCK_EPILOGUE, BMAX_COMPUTE, RANGES, KEYS_GATHERED, FP32_DEST) on the paths upstream touched: no new #else branch",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-338",
+   "how": "grepped the merged fork for re-introduced spellings (prim::bringup::, bringup::bringup, ttnn::experimental::bringup::ccl): none",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-389",
+   "how": "OV-94: kept the fork's compute block max (reduce of the bf16 copy, exact) instead of main's block_max8, which needs BF16 DEST",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-111",
+   "how": "the op test's model calls use pre-written k buffers (load-time style), not per-call host writes before a ring call",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "#65125's merged programs (one program per mesh) need the factory's cache-hit code to set every per-device value with SetRuntimeArgsPerDevice; a fork option whose override writes one device's values per range (lanes, ranges tables) must keep per-coordinate programs. Recorded in the indexer_score CHANGELOG; a known-issues entry for fork syncs that take a merge-per-device change: DS41-422",
+  "#66265's posted writes change the meaning of the strip's flush: any other non-posted write a fork adds in the writer (the block epilogue's maxes) is no longer drained before its scratch is reused; DS41-423"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: a fork sync; programs and shapes unchanged"
+  },
+  {
+   "id": "OV-94",
+   "answer": "done",
+   "evidence": "compared block_max8.h (#59924 / #60813): groups of 8 consecutive scores in a BF16-DEST tile, FP32 accumulation unsupported; the fork's block_max_compute needs 32-key blocks from the fp32-DEST scoring kernel (exact via the bf16 copy, DS41-389). Not usable without a precision change and a second fold: kept ours, reason in indexer_score/CHANGELOG.md (P1.6a sync entry)"
+  }
+ ],
+ "cited_only": [
+  "DS41-422",
+  "DS41-423"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "P1.6a",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-01T07:52:34",
+  "head": "259c156aee6",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.6a.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/P1.6a.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_indexer_resync.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/indexer_score/CHANGELOG.md",
+   "ttnn/ttnn/bringup/indexer_score/README.md",
+   "ttnn/ttnn/bringup/indexer_score/device/indexer_score_device_operation.cpp",
+   "ttnn/ttnn/bringup/indexer_score/device/indexer_score_device_operation.hpp",
+   "ttnn/ttnn/bringup/indexer_score/device/indexer_score_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/indexer_score/device/indexer_score_host_common.hpp",
+   "ttnn/ttnn/bringup/indexer_score/device/indexer_score_program_factory.cpp",
+   "ttnn/ttnn/bringup/indexer_score/device/kernels/compute_indexer_score.cpp",
+   "ttnn/ttnn/bringup/indexer_score/device/kernels/indexer_ring_schedule.hpp",
+   "ttnn/ttnn/bringup/indexer_score/device/kernels/reader_indexer_score.cpp",
+   "ttnn/ttnn/bringup/indexer_score/device/kernels/writer_indexer_score.cpp",
+   "ttnn/ttnn/bringup/indexer_score/device/ring_indexer_score_dsa_program_factory.cpp",
+   "ttnn/ttnn/bringup/indexer_score/device/ring_indexer_score_dsa_program_factory.hpp",
+   "ttnn/ttnn/bringup/indexer_score/device/ring_indexer_score_schedule.hpp",
+   "ttnn/ttnn/bringup/indexer_score/indexer_score_nanobind.cpp"
+  ]
+ }
+}
