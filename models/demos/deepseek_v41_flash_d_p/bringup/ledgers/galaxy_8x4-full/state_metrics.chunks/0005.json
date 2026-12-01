@@ -71,12 +71,12 @@
  "P1.4b": {
   "cross_branch_compared_5120": 91,
   "cross_branch_mismatch_5120": 0,
-  "steady_tok_s_p1024000_tagentic_cc": 62745.1,
-  "steady_tok_s_p131072_tagentic_cc": 72112.7,
-  "steady_tok_s_p139264_tagentic_cc": 71608.4,
-  "steady_tok_s_p262144_tagentic_cc": 70523.4,
-  "steady_tok_s_p51200_tagentic_cc": 74202.9,
-  "steady_tok_s_p524288_tagentic_cc": 68724.8,
-  "steady_tok_s_p786432_tagentic_cc": 65057.2
+  "steady_tok_s_p1024000_tagentic_cc": 63366.3,
+  "steady_tok_s_p131072_tagentic_cc": 72521.2,
+  "steady_tok_s_p139264_tagentic_cc": 72011.3,
+  "steady_tok_s_p262144_tagentic_cc": 70233.2,
+  "steady_tok_s_p51200_tagentic_cc": 73988.4,
+  "steady_tok_s_p524288_tagentic_cc": 68085.1,
+  "steady_tok_s_p786432_tagentic_cc": 63366.3
  }
 }
