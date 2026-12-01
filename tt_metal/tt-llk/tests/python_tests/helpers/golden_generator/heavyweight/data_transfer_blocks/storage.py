@@ -172,6 +172,15 @@ def saturate_to_integer(
     return values.clamp(low, info.max).to(dtype)
 
 
+#: Per float dtype: the integer type its bits view as, its mantissa width, the
+#: mask of its exponent field once shifted down, and its exponent bias.
+_FLOAT_LAYOUT = {
+    torch.float32: (torch.int32, 23, 0xFF, 127),
+    torch.float16: (torch.int16, 10, 0x1F, 15),
+    torch.bfloat16: (torch.int16, 7, 0xFF, 127),
+}
+
+
 def flush_subnormals(
     values: torch.Tensor, dtype: Optional[torch.dtype] = None
 ) -> torch.Tensor:
@@ -183,6 +192,29 @@ def flush_subnormals(
     while still holding the wide value, needed wherever the cast rounds,
     since rounding can lift the top of the subnormal range past a later flush.
     """
+    layout = _FLOAT_LAYOUT.get(values.dtype)
+    against = _FLOAT_LAYOUT.get(dtype or values.dtype)
+    if (
+        layout is not None
+        and against is not None
+        and against[3] <= layout[3]
+        and values.ndim > 0
+        and values.device.type == "cpu"
+        and not values.requires_grad
+    ):
+        # The smallest normal of the target is 2^(1 - its bias), so a datum is
+        # below it exactly when its own biased exponent is at most the
+        # difference of the two biases. That is a subtraction on the exponent
+        # field, and its sign bit, smeared across the word, is the keep mask:
+        # all ones for a datum that stays (NaN and Inf included), zero for one
+        # that flushes, which also leaves a flushed datum as +0. In numpy, on
+        # the tensor's own memory, since these are a handful of tiny passes
+        # and torch's per-call cost is most of them at one tile.
+        int_type, mantissa_bits, exponent_mask, bias = layout
+        raw = values.contiguous().view(int_type).numpy()
+        exponent = (raw >> mantissa_bits) & exponent_mask
+        keep = ((bias - against[3]) - exponent) >> (raw.itemsize * 8 - 1)
+        return torch.from_numpy(raw & keep).view(values.dtype)
     threshold = torch.finfo(dtype or values.dtype).smallest_normal
     return torch.where(
         values.abs() < threshold,
