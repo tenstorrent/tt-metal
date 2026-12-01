@@ -47,6 +47,9 @@ constexpr uint32_t BF16_TILE_BYTES = 2048;
 constexpr uint32_t BF16_FACE_BYTES = 512;
 constexpr uint32_t BF16_FACE_ROW_BYTES = 32;
 
+// The bf16 reads take the 64-byte aligned block that holds the bytes needed, not the whole 2 KiB tile.
+constexpr uint32_t ALIGNED_READ_BYTES = 64;
+
 // fp32 tile: four 16x16 faces of 1 KiB, a face row is 64 bytes.
 constexpr uint32_t FACE_BYTES = 1024;
 constexpr uint32_t FACE_ROW_BYTES = 64;
@@ -77,7 +80,8 @@ inline void read_rows(
 }
 
 // fused_qkv: row `row` of `num_tiles` bf16 qkv tiles (pages first_page ..) into row 0 of consecutive fp32 CB tiles.
-// The bf16 tiles are read whole into cb_qkv_tiles (no sub-tile reads of qkv), then their row is widened to fp32.
+// The row is a 32-byte face row in each of the tile's two face columns. Each is read as the 64-byte aligned block that
+// holds it (two reads of 64 bytes per tile, not the 2 KiB tile) into cb_qkv_tiles, then widened to fp32.
 template <typename Accessor>
 inline void read_rows_bf16(
     const Noc& noc,
@@ -88,16 +92,24 @@ inline void read_rows_bf16(
     uint32_t row,
     uint32_t tile_bytes) {
     CircularBuffer qkv_cb(cb_qkv_tiles);
+    const uint32_t src_row = (row / 16) * 2 * BF16_FACE_BYTES + (row % 16) * BF16_FACE_ROW_BYTES;
+    const uint32_t block = src_row & ~(ALIGNED_READ_BYTES - 1);  // the aligned block that holds the face row
+    const uint32_t in_block = src_row - block;                   // 0 or 32
     for (uint32_t t = 0; t < num_tiles; t++) {
-        noc.async_read(
-            src, qkv_cb, BF16_TILE_BYTES, {.page_id = first_page + t}, {.offset_bytes = t * BF16_TILE_BYTES});
+        for (uint32_t half = 0; half < 2; half++) {
+            noc.async_read(
+                src,
+                qkv_cb,
+                ALIGNED_READ_BYTES,
+                {.page_id = first_page + t, .offset_bytes = block + half * BF16_FACE_BYTES},
+                {.offset_bytes = (2 * t + half) * ALIGNED_READ_BYTES});
+        }
     }
     noc.async_read_barrier();
-    const uint32_t src_row = (row / 16) * 2 * BF16_FACE_BYTES + (row % 16) * BF16_FACE_ROW_BYTES;
     for (uint32_t t = 0; t < num_tiles; t++) {
         for (uint32_t half = 0; half < 2; half++) {
             auto* s = reinterpret_cast<volatile uint16_t*>(
-                qkv_cb.get_write_ptr() + t * BF16_TILE_BYTES + src_row + half * BF16_FACE_BYTES);
+                qkv_cb.get_write_ptr() + (2 * t + half) * ALIGNED_READ_BYTES + in_block);
             auto* d = reinterpret_cast<volatile uint32_t*>(cb.get_write_ptr() + t * tile_bytes + half * FACE_BYTES);
             for (uint32_t c = 0; c < 16; c++) {
                 d[c] = static_cast<uint32_t>(s[c]) << 16;
@@ -131,7 +143,7 @@ inline void read_scalar(
 }
 
 // raw_gates: element [row, col] of a bf16 [1, B, H] tile (page) as fp32 at [0, 0] of the CB tile at byte offset dst.
-// The bf16 tile is read whole into cb_qkv_tiles (no sub-tile reads), as read_rows_bf16 does.
+// Only the 64-byte aligned block that holds the element is read, into cb_qkv_tiles, as read_rows_bf16 does.
 template <typename Accessor>
 inline void read_scalar_bf16(
     const Noc& noc,
@@ -142,11 +154,13 @@ inline void read_scalar_bf16(
     uint32_t col,
     uint32_t dst) {
     CircularBuffer qkv_cb(cb_qkv_tiles);
-    noc.async_read(src, qkv_cb, BF16_TILE_BYTES, {.page_id = page}, {.offset_bytes = 0});
+    const uint32_t offset = (((row / 16) * 2 + col / 16) * 256 + (row % 16) * 16 + col % 16) * sizeof(uint16_t);
+    const uint32_t block = offset & ~(ALIGNED_READ_BYTES - 1);
+    noc.async_read(src, qkv_cb, ALIGNED_READ_BYTES, {.page_id = page, .offset_bytes = block}, {.offset_bytes = 0});
     noc.async_read_barrier();
-    auto* s = reinterpret_cast<volatile uint16_t*>(qkv_cb.get_write_ptr());
+    auto* s = reinterpret_cast<volatile uint16_t*>(qkv_cb.get_write_ptr() + offset - block);
     auto* d = reinterpret_cast<volatile uint32_t*>(cb.get_write_ptr() + dst);
-    d[0] = static_cast<uint32_t>(s[((row / 16) * 2 + col / 16) * 256 + (row % 16) * 16 + col % 16]) << 16;
+    d[0] = static_cast<uint32_t>(s[0]) << 16;
 }
 
 // raw_gates: a, dt_bias, neg_exp_A and b of user b, head j into tiles 0 .. 3 of cb_gates. A template, so that without
