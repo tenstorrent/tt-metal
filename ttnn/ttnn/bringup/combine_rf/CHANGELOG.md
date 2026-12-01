@@ -225,3 +225,11 @@ imported, unchanged.
   underneath, no behaviour change.
 - Also (#61503): `ttnn.get_forwarding_link_indices(mesh_device, ...)` in `fabric_all_gather_py.py` and
   `sparse_all_gather_2d.py` (committed with the Python callers).
+
+### Plain generic_op on the descriptor-cache hit (2026-12-01, deepseek_v41_flash_d_p P1.Z, OV-101)
+- What: sparse_all_gather_2d's cache hit calls `ttnn.generic_op` directly instead of importing
+  `ttnn.bringup.prepared_program.generic_op` (an alias of it since P1.8; the stub folder is deleted). Same program,
+  same call: no behaviour change.
+- Why: the prepared-program mechanism is retired (P1.8); its stub folder failed the bring-up ops lint.
+- Needed by: deepseek_v41_flash_d_p
+- Files: sparse_all_gather_2d.py

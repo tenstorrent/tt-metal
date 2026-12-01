@@ -884,14 +884,8 @@ def sparse_all_gather_2d(
         )
         hit = _DESC_CACHE.get(dkey)
         if hit is not None and hit[0] is output.device():
-            # (prepared dispatch: only the io tensors' address slots patched per call, not every runtime arg; the
-            # prepared_program fork is not on this tree: the plain generic_op on the same cached descriptor)
-            try:
-                from ttnn.bringup.prepared_program import generic_op as prepared_generic_op
-            except ImportError:
-                prepared_generic_op = ttnn.generic_op
-
-            return prepared_generic_op([plan_tensor, output], hit[1])
+            # (the plain generic_op on the same cached descriptor; the prepared-program mechanism is retired)
+            return ttnn.generic_op([plan_tensor, output], hit[1])
     mesh_device = output.device()
     R, C = tuple(mesh_device.shape)
     N = R * C

@@ -73,7 +73,7 @@ def test_core_audit(mesh_device):
 
     def where() -> str:
         here = pathlib.Path(__file__).name
-        skip = (here, "prepared_program", "testing/profiler.py", "ttnn/ttnn/decorators.py")
+        skip = (here, "testing/profiler.py", "ttnn/ttnn/decorators.py")
         fr = [f for f in inspect.stack()[2:] if not any(k in f.filename for k in skip)]
         rel = [f for f in fr if "models/demos" in f.filename or "ttnn/ttnn/bringup" in f.filename]
         f = (rel or fr)[0]

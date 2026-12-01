@@ -1,0 +1,52 @@
+{
+ "used": [
+  {
+   "id": "DS41-417",
+   "how": "cross-branch expectation: MM_TUNED256 on for every 8192 chunk on both branches, so P1.Z vs mb_p9_8192 must be 0 differing records; no switch scoped for it",
+   "traced": false,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "which modules outside the bring-up paths import ttnn.bringup.prepared_program (tail_a2a.py, tt_k3_token_split_moe.py) and whether the shipped MOE_BLOCK_SRC=block path loads them (it does not)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work added; this step removes a stub folder only"
+  },
+  {
+   "id": "OV-101",
+   "answer": "done",
+   "evidence": "ttnn/ttnn/bringup/prepared_program deleted; importers in the allowed paths fixed: combine_rf/sparse_all_gather_2d.py calls ttnn.generic_op (the alias was exactly that), tests/native/test_native_p18.py dead python_prepared zero-fill route removed, tests/perf/test_core_audit.py skip list; INDEX.md and __init__.py tombstone messages point at INDEX.md. Kept: the prepare_program / run_prepared tombstones in ttnn/ttnn/bringup/__init__.py (gate tests test_no_rebuild / fresh_common.PrepCount and common/bringup/testing/fork_capture.py wrap them). Left for the owner (outside this step's paths): models/demos/moe_block/tt/tail_a2a.py:35 and models/demos/deepseek_v3_d_p/tt/moe/tt_k3_token_split_moe.py:59 still import ttnn.bringup.prepared_program and now fail at import; both are reached only from the carried block (MOE_BLOCK_SRC=carried, lazy imports in moe_block/moe_block.py:521,1462,1834), which already raised in run_prepared since P1.8 (moe_block/tt/fused_head.py:764,877). Fix there: import ttnn.generic_op."
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "P1.Z",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-01T13:43:34",
+  "head": "365b61ba885",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.Z.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.Z_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/P1.Z.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/native/test_native_p18.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_core_audit.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/__init__.py",
+   "ttnn/ttnn/bringup/combine_rf/CHANGELOG.md",
+   "ttnn/ttnn/bringup/combine_rf/sparse_all_gather_2d.py",
+   "ttnn/ttnn/bringup/prepared_program/CHANGELOG.md",
+   "ttnn/ttnn/bringup/prepared_program/README.md",
+   "ttnn/ttnn/bringup/prepared_program/__init__.py"
+  ]
+ }
+}

@@ -39,9 +39,11 @@ This section stays above `## Ops`: fork_op.py appends new forks at the end of th
 - retired `ttnn.bringup.prepare_program` / `run_prepared` (prepared_program; 2026-12-01, owner, deepseek_v41_flash_d_p
   P1.8) -> a native C++ op (or main's `ttnn.generic_op` off the shipped paths): Marko's mechanism that dispatched a
   Python-built MeshProgramDescriptor with only its io addresses and value slots patched. Its C++ op and binding are
-  deleted; the two names are tombstones that raise (`__init__.py`: instruments that wrap them still install), and
-  `ttnn.bringup.prepared_program.generic_op` is an alias of `ttnn.generic_op` kept for importers outside the bring-up
-  paths (prepared_program/README.md). Every program that ran through it is a native C++ op now (ttnn.grouped_matmul,
+  deleted; the two names are tombstones that raise (`__init__.py`: instruments that wrap them still install). The
+  folder and its `ttnn.bringup.prepared_program.generic_op` alias are deleted too (P1.Z, 2026-12-01; history: git log
+  of ttnn/ttnn/bringup/prepared_program): models/demos/moe_block/tt/tail_a2a.py and
+  models/demos/deepseek_v3_d_p/tt/moe/tt_k3_token_split_moe.py (the carried MoE block only, MOE_BLOCK_SRC=carried,
+  which already raised in run_prepared) must import `ttnn.generic_op` instead. Every program that ran through it is a native C++ op now (ttnn.grouped_matmul,
   ttnn.fabric_reduce_scatter, ttnn.layer_send, the low-bit and block-select ops, ttnn.chunk_program) or plain
   generic_op where it runs on no shipped path. The forks' `generic/` pre-port routes are deleted with it.
 - retired `ttnn.bringup.moe_grouped_topk` (2026-11-06, owner): the fused MoE gate fork with fp32_selection's 23-bit

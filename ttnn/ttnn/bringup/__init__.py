@@ -90,19 +90,19 @@ _stable_arg_reprs()
 
 def prepare_program(*args, **kwargs):
     """RETIRED (deepseek_v41_flash_d_p P1.8, owner 2026-12-01): the prepared-program mechanism was removed; port the
-    program to a native C++ op (prepared_program/README.md). Kept as a name only, so instruments that wrap it still
+    program to a native C++ op (INDEX.md, retired entries). Kept as a name only, so instruments that wrap it still
     install (they count 0 calls)."""
     raise RuntimeError(
         "ttnn.bringup.prepare_program was removed (P1.8, owner 2026-12-01): port the Python-built program to a native "
-        "C++ op, or run its descriptor through ttnn.generic_op (ttnn/ttnn/bringup/prepared_program/README.md)"
+        "C++ op, or run its descriptor through ttnn.generic_op (ttnn/ttnn/bringup/INDEX.md, retired entries)"
     )
 
 
 def run_prepared(*args, **kwargs):
-    """RETIRED (deepseek_v41_flash_d_p P1.8, owner 2026-12-01): removed with prepare_program (prepared_program/README.md)."""
+    """RETIRED (deepseek_v41_flash_d_p P1.8, owner 2026-12-01): removed with prepare_program (INDEX.md, retired entries)."""
     raise RuntimeError(
         "ttnn.bringup.run_prepared was removed (P1.8, owner 2026-12-01): port the Python-built program to a native C++ "
-        "op, or run its descriptor through ttnn.generic_op (ttnn/ttnn/bringup/prepared_program/README.md)"
+        "op, or run its descriptor through ttnn.generic_op (ttnn/ttnn/bringup/INDEX.md, retired entries)"
     )
 
 

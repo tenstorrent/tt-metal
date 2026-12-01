@@ -1302,3 +1302,29 @@
   queued after Phase 1). No `orchestrator measure`: ab_mode none and no switch can bring the removed mechanism back.
 - pre-commit: clean on the changed files except check-models-do-not-import-tests, which fails on files this step did
   not touch (tests/test_expert_x_pieces.py, moe_block_main/tests/test_moe_block_models.py; repo-wide hook).
+
+## P1.Z (fix attempt 1, 2026-12-01): Phase 1 final check + the prepared_program stub cleanup (OV-101)
+- No gate unit had failed (the brief carried no log); the only change is OV-101: ttnn/ttnn/bringup/prepared_program
+  (P1.8's alias-only stub: `generic_op` = `ttnn.generic_op`) deleted. Importers fixed in this step's paths:
+  combine_rf/sparse_all_gather_2d.py (cache hit calls `ttnn.generic_op`, the same call as before), tests/native/
+  test_native_p18.py (dead `python_prepared` zero-fill route: `_has_prepared()` was already False), tests/perf/
+  test_core_audit.py (skip list). INDEX.md retired entry and the `__init__.py` tombstone messages point at INDEX.md.
+- Kept: the `prepare_program` / `run_prepared` tombstones in ttnn/ttnn/bringup/__init__.py: test_no_rebuild /
+  tests/fresh_common.PrepCount and common/bringup/testing/fork_capture.py wrap them.
+- Left outside this step's paths (owner/overseer): models/demos/moe_block/tt/tail_a2a.py:35 and
+  models/demos/deepseek_v3_d_p/tt/moe/tt_k3_token_split_moe.py:59 still import `ttnn.bringup.prepared_program` and
+  now fail at import. Both are reached only from the carried block (MOE_BLOCK_SRC=carried; lazy imports in
+  moe_block/moe_block.py), which already raised in `run_prepared` since P1.8 (moe_block/tt/fused_head.py:764). The
+  shipped MOE_BLOCK_SRC=block (tt/moe_block_v2_adapter.py -> moe_block/tt/moe_block.py) imports neither. Fix: import
+  `ttnn.generic_op` there.
+- Gate `gate P1.Z --check`: PASS (1456 s, 7/7; 2 shared processes). Cross-branch vs mb_p9_8192 (model_bringup
+  2d013d0477a): 0 of 91 differ (DS41-417: MM_TUNED256 on at 8192 on both). Determinism 0. 8192 reference: final
+  hidden rel 0.139 / 0.135, top5 1.0. Packed fast tier isolation 0 diff, 0 builds in 22 serving calls. No rebuild:
+  0 builds after warm-up on every path. phase1_compare P1.8 -> P1.Z (device ms, slowest chip): single -0.6..+2.1,
+  4x2k -1.7..+1.4, 4x1792s -0.4..+0.4. No device program changed in this step, so the flagged rungs are run-to-run
+  noise (single p1024000 +2.1 = attention / experts / residual sections all +0.3-0.9; 4x2k p51200 +1.4 = the
+  history_gather spike P1.8 already noted).
+- Rule 20: no per-chunk value touched.
+- pre-commit: clean on the changed files except check-models-do-not-import-tests (repo-wide hook; fails on
+  tests/test_expert_x_pieces.py and moe_block_main/tests/test_moe_block_models.py, not touched; as at P1.8).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.Z --spec $BRINGUP_SPEC --check`.
