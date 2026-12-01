@@ -4,26 +4,18 @@
 
 """Opt-in reuse of one open mesh device and its built prefill models across tests in a process.
 
-Enabled with ``DS_PREFILL_REUSE_MODEL=1``. A conftest opts its folder in by importing the ``mesh_device``
-fixture and the ``pytest_*`` hooks at the end of this module when ``reuse_enabled()``; this directory's
-conftest and the KDA op tests' conftest do. The fixture then hands every test the same open device while
-its mesh shape and ``device_params`` stay the same, and the chunked-transformer run functions fetch an
-already built model through ``acquire_transformer`` instead of loading the weights again;
-``acquire_module`` does the same for any other device module. Everything is released at session end,
-when the mesh shape or ``device_params`` change, before a test that opens a single device through the
-``device`` fixture, and after any failed test, so a test that leaves the device in an unknown state is
-followed by a fresh open and a fresh build. Host weights from ``cached_host`` hold no device state and
-stay for the whole session.
-
-The variable is supported only for pytest runs limited to opted-in folders. The hooks act only on items
-under an opted-in conftest, so in a broader run a test outside those folders can open a device while the
-reused mesh is still held, and that open crashes.
+Enabled with ``DS_PREFILL_REUSE_MODEL=1``. The ``mesh_device`` fixture in this directory's conftest
+then hands every test the same open device while its parametrized ``device_params`` stay the same,
+and the chunked-transformer run functions fetch an already built model through
+``acquire_transformer`` instead of loading the weights again; ``acquire_module`` does the same for any
+other device module. Everything is released at session end, when ``device_params`` change, or after
+any failed test, so a test that leaves the device in an unknown state is followed by a fresh open and
+a fresh build. Host weights from ``cached_host`` hold no device state and stay for the whole session.
 """
 
 import json
 import os
 
-import pytest
 from loguru import logger
 
 REUSE_ENV = "DS_PREFILL_REUSE_MODEL"
@@ -201,32 +193,3 @@ def mark_dirty():
 def close_if_dirty():
     if _REGISTRY.dirty:
         _REGISTRY.close_all()
-
-
-@pytest.fixture(scope="function")
-def mesh_device(request, silicon_arch_name, device_params):
-    """Root mesh_device, kept open across tests while mesh shape and device_params stay the same."""
-    return get_device(request, silicon_arch_name, device_params)
-
-
-@pytest.hookimpl(hookwrapper=True)
-def pytest_runtest_makereport(item, call):
-    outcome = yield
-    rep = outcome.get_result()
-    if rep.failed:
-        logger.warning(f"{item.nodeid} {rep.when} failed; dropping the reused mesh device and models")
-        mark_dirty()
-
-
-@pytest.hookimpl(hookwrapper=True)
-def pytest_runtest_teardown(item, nextitem):
-    yield
-    if nextitem is not None and "device" in nextitem.fixturenames:
-        # The next test opens a single device; CreateDevice crashes while the mesh still holds the chips.
-        close_all()
-    else:
-        close_if_dirty()
-
-
-def pytest_sessionfinish(session, exitstatus):
-    close_all()

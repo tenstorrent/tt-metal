@@ -3,17 +3,6 @@
 
 import pytest
 
-from models.demos.deepseek_v3_d_p.tests import _reuse
-
-if _reuse.reuse_enabled():
-    # DS_PREFILL_REUSE_MODEL=1: the mesh tests here share one open mesh per process (see _reuse).
-    from models.demos.deepseek_v3_d_p.tests._reuse import (  # noqa: F401  registered by pytest from this conftest
-        mesh_device,
-        pytest_runtest_makereport,
-        pytest_runtest_teardown,
-        pytest_sessionfinish,
-    )
-
 
 @pytest.fixture
 def isolated_program_cache(device):

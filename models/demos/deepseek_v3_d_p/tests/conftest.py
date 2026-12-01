@@ -354,12 +354,27 @@ def pytest_collection_modifyitems(config, items):
 
 
 if _reuse.reuse_enabled():
-    from models.demos.deepseek_v3_d_p.tests._reuse import (  # noqa: F401  registered by pytest from this conftest
-        mesh_device,
-        pytest_runtest_makereport,
-        pytest_runtest_teardown,
-        pytest_sessionfinish,
-    )
+
+    @pytest.fixture(scope="function")
+    def mesh_device(request, silicon_arch_name, device_params):
+        """Root mesh_device, kept open across tests while device_params stay the same (see _reuse)."""
+        return _reuse.get_device(request, silicon_arch_name, device_params)
+
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_makereport(item, call):
+        outcome = yield
+        rep = outcome.get_result()
+        if rep.failed:
+            logger.warning(f"{item.nodeid} {rep.when} failed; dropping the reused mesh device and models")
+            _reuse.mark_dirty()
+
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_teardown(item, nextitem):
+        yield
+        _reuse.close_if_dirty()
+
+    def pytest_sessionfinish(session, exitstatus):
+        _reuse.close_all()
 
 
 @pytest.fixture(autouse=True)
