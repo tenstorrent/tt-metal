@@ -66,6 +66,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/generators/fill.hpp"
 #include "vendor/gn_perf_instrumentation.hpp"
 #include "api/compute/eltwise_unary/rsqrt.h"
+#include "ttnn/cpp/ttnn/operations/groupnorm_sc_N_1_HW_C_b/device/kernels/groupnorm_sc_N_1_HW_C_b_args.hpp"
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_sqrt.h"
 #include "sfpu/ckernel_sfpu_converter.h"
@@ -75,86 +76,94 @@ using namespace compute_kernel_lib;
 using namespace gn_kernel_lib;
 
 namespace {
-constexpr uint32_t cb_input_rm = 0;
-constexpr uint32_t cb_output_rm = 1;  // sharded RM: the output shard (untilized rows)
+namespace gn_args = ::groupnorm_sc_N_1_HW_C_b;
+constexpr uint32_t cb_input_rm = gn_args::cb::INPUT_RM;
+constexpr uint32_t cb_output_rm = gn_args::cb::OUTPUT_RM;  // sharded RM: the output shard (untilized rows)
 // The input ring: one allocation, two FIFO views pushed in lockstep (alias group A). Pass 1 consumes every
 // chunk through cb_input_tiles; cb_input_keep drops the streamed head chunks during pass 1 and holds the
 // resident tail for pass 2, followed by the re-read head - exactly the pass-2 order.
-constexpr uint32_t cb_input_tiles = 2;
-constexpr uint32_t cb_input_keep = 3;
-constexpr uint32_t cb_output_tiles = 5;
-constexpr uint32_t cb_neg_one = 6;  // constant -1 (bf16, compute-generated once): the root finalize's in0 (-k, -S)
-constexpr uint32_t cb_sum_acc = 7;
-constexpr uint32_t cb_sumsq_acc = 8;
-constexpr uint32_t cb_chan_scale = 9;
-constexpr uint32_t cb_chan_work = 10;
-constexpr uint32_t cb_group_map = 12;
-constexpr uint32_t cb_gamma_rows = 13;  // expand in1: gamma map (W tiles) + beta map (W, with beta)
-constexpr uint32_t cb_local_partials = 15;
-constexpr uint32_t cb_gathered_partials = 16;
-constexpr uint32_t cb_stats_out = 19;
-constexpr uint32_t cb_group_stats = 20;
-constexpr uint32_t cb_pilot_rows = 22;   // -k per channel (row 0), held through pass 2 (centred normalize)
-constexpr uint32_t cb_group_shift = 24;  // root: k per group lane in row 0, rows 1..31 zero (finalize_raw)
+constexpr uint32_t cb_input_tiles = gn_args::cb::INPUT_TILES;
+constexpr uint32_t cb_input_keep = gn_args::cb::INPUT_KEEP;
+constexpr uint32_t cb_output_tiles = gn_args::cb::OUTPUT_TILES;
+constexpr uint32_t cb_neg_one =
+    gn_args::cb::NEG_ONE;  // constant -1 (bf16, compute-generated once): the root finalize's in0 (-k, -S)
+constexpr uint32_t cb_sum_acc = gn_args::cb::SUM_ACC;
+constexpr uint32_t cb_sumsq_acc = gn_args::cb::SUMSQ_ACC;
+constexpr uint32_t cb_chan_scale = gn_args::cb::CHAN_SCALE;
+constexpr uint32_t cb_chan_work = gn_args::cb::CHAN_WORK;
+constexpr uint32_t cb_group_map = gn_args::cb::GROUP_MAP;
+constexpr uint32_t cb_gamma_rows =
+    gn_args::cb::GAMMA_ROWS;  // expand in1: gamma map (W tiles) + beta map (W, with beta)
+constexpr uint32_t cb_local_partials = gn_args::cb::LOCAL_PARTIALS;
+constexpr uint32_t cb_gathered_partials = gn_args::cb::GATHERED_PARTIALS;
+constexpr uint32_t cb_stats_out = gn_args::cb::STATS_OUT;
+constexpr uint32_t cb_group_stats = gn_args::cb::GROUP_STATS;
+constexpr uint32_t cb_pilot_rows =
+    gn_args::cb::PILOT_ROWS;  // -k per channel (row 0), held through pass 2 (centred normalize)
+constexpr uint32_t cb_group_shift =
+    gn_args::cb::GROUP_SHIFT;  // root: k per group lane in row 0, rows 1..31 zero (finalize_raw)
 // Sharded RM (Refinement 3, alias group F): partial / image-mixed tile rows staged k-filled by the reader (tilized
 // in pass 1), and their normalized rows (untilized in pass 2, copied back to the output shard by the writer).
-constexpr uint32_t cb_rm_stage_in = 25;
-constexpr uint32_t cb_rm_stage_out = 26;
+constexpr uint32_t cb_rm_stage_in = gn_args::cb::RM_STAGE_IN;
+constexpr uint32_t cb_rm_stage_out = gn_args::cb::RM_STAGE_OUT;
 // DRAM interleaved output split across both DM RISCs: per pass-2 chunk the packer takes whichever output CB has a free
 // chunk slot - the writer's cb_output_tiles first, else the reader's cb_output_b - and names the chunk's pass-2 index
 // on that consumer's sequence CB (one 16 B uint32 page per chunk; OUT_SEQ_END closes the block). Each RISC writes its
 // share on its own NoC, so a core whose writer NoC is congested hands the excess to the reader's NoC.
-constexpr uint32_t cb_output_b = 27;
-constexpr uint32_t cb_out_seq_a = 28;  // -> writer
-constexpr uint32_t cb_out_seq_b = 29;  // -> reader
-constexpr uint32_t OUT_SEQ_END = 0xFFFFFFFFu;
+constexpr uint32_t cb_output_b = gn_args::cb::OUTPUT_B;
+constexpr uint32_t cb_out_seq_a = gn_args::cb::OUT_SEQ_A;  // -> writer
+constexpr uint32_t cb_out_seq_b = gn_args::cb::OUT_SEQ_B;  // -> reader
+constexpr uint32_t OUT_SEQ_END = gn_args::OUT_SEQ_END;
+namespace compute_ct = gn_args::compute_ct;
+namespace compute_rt = gn_args::compute_rt;
 
-constexpr uint32_t W = get_compile_time_arg_val(0);
-constexpr uint32_t CHUNK_HT = get_compile_time_arg_val(1);
-constexpr bool IS_RM = get_compile_time_arg_val(2) != 0;
-constexpr bool HAS_GAMMA = get_compile_time_arg_val(3) != 0;
-constexpr bool HAS_BETA = get_compile_time_arg_val(4) != 0;
-constexpr uint32_t R = get_compile_time_arg_val(5);
+constexpr uint32_t W = get_compile_time_arg_val(compute_ct::W);
+constexpr uint32_t CHUNK_HT = get_compile_time_arg_val(compute_ct::CHUNK_HT);
+constexpr bool IS_RM = get_compile_time_arg_val(compute_ct::IS_RM) != 0;
+constexpr bool HAS_GAMMA = get_compile_time_arg_val(compute_ct::HAS_GAMMA) != 0;
+constexpr bool HAS_BETA = get_compile_time_arg_val(compute_ct::HAS_BETA) != 0;
+constexpr uint32_t R = get_compile_time_arg_val(compute_ct::R);
 // The input / output are L1 shards backing their CBs (TILE: the input ring and cb_output_tiles; RM: cb_input_rm
 // and cb_output_rm). Sharded RM untilizes each normalized chunk into the output shard.
-constexpr bool SHARDED = get_compile_time_arg_val(6) != 0;
+constexpr bool SHARDED = get_compile_time_arg_val(compute_ct::SHARDED) != 0;
 constexpr bool UNTILIZE_OUT = SHARDED && IS_RM;
 // One binary per role (the unit root combines and finalizes). Compile-time so the block loop is not unswitched on
 // it (two copies of the whole per-block body would not fit the kernel-config ring under the watcher build).
-constexpr bool IS_ROOT = get_compile_time_arg_val(7) != 0;
+constexpr bool IS_ROOT = get_compile_time_arg_val(compute_ct::IS_ROOT) != 0;
 // Per-chunk device zones (perf_instrumentation.hpp): the host enables them only when every core's chunk count keeps
 // the zone executions inside the per-RISC marker budget (a long DRAM block would silently exhaust it).
-constexpr bool CHUNK_ZONES = get_compile_time_arg_val(8) != 0;
+constexpr bool CHUNK_ZONES = get_compile_time_arg_val(compute_ct::CHUNK_ZONES) != 0;
 // Images per statistic unit (sharded: an image band of the grid; interleaved: 1). cb_group_stats holds
 // [rstd, mean*rstd] per image, then e.
-constexpr uint32_t NU = get_compile_time_arg_val(9);
-constexpr uint32_t P = get_compile_time_arg_val(10);  // MAP_PERIOD: channels per slice period (sharded: shard width)
+constexpr uint32_t NU = get_compile_time_arg_val(compute_ct::NU);
+constexpr uint32_t P =
+    get_compile_time_arg_val(compute_ct::MAP_PERIOD);  // MAP_PERIOD: channels per slice period (sharded: shard width)
 // Sharded RM with a padded last core column, or an interleaved C % 32 != 0 input (Refinement 6: its last column
 // slice is partial): lanes past the slice's valid channels are zeroed after the column collapse (shard padding bytes,
 // TILE padding and never-read RM lanes are not data, possibly not finite: a lane select, not a multiply).
-constexpr bool COL_MASK = get_compile_time_arg_val(11) != 0;
-constexpr bool HAS_STAGE = get_compile_time_arg_val(12) != 0;
+constexpr bool COL_MASK = get_compile_time_arg_val(compute_ct::COL_MASK) != 0;
+constexpr bool HAS_STAGE = get_compile_time_arg_val(compute_ct::HAS_STAGE) != 0;
 // Sharded, fully resident: the core's shard is walked as op words (descriptor _rm_core_ops / TILE segments), one
 // statistic set per image segment.
-constexpr bool OPS = get_compile_time_arg_val(13) != 0;
+constexpr bool OPS = get_compile_time_arg_val(compute_ct::OPS) != 0;
 // Interleaved (Refinement 6): column slices per image; the last one holds VC_LAST valid channels (P when aligned).
-constexpr uint32_t GX = get_compile_time_arg_val(14);
-constexpr uint32_t VC_LAST = get_compile_time_arg_val(15);
+constexpr uint32_t GX = get_compile_time_arg_val(compute_ct::GX);
+constexpr uint32_t VC_LAST = get_compile_time_arg_val(compute_ct::VC_LAST);
 // Refinement 13 debug: gathered rows per sender (the plan's gather_rows; writer CT 16). 2: the partial travels as hi +
 // lo rows (exact sender sum); 1 (only plans the extra gathered rows would push off L1): lo folds back into the sums
 // row, which the root's sender sum reads as tf32 (one truncation stage, the collapse stays exact).
-constexpr uint32_t GATHER_ROWS = get_compile_time_arg_val(16);
+constexpr uint32_t GATHER_ROWS = get_compile_time_arg_val(compute_ct::GATHER_ROWS);
 static_assert(GATHER_ROWS == 1 || GATHER_ROWS == 2, "gather rows per sender: 1 or 2");
 // Refinement 13 debug: the exact moment combine (CT 17; plan.exact_moments, a Float32 input's default). 1: the
 // per-channel moments are split hi / lo before the collapse (moments_finish_sfpu) and the collapse post-compute
 // re-splits (GATHER_ROWS 2) or folds (1) its partial. 0 (bf16 / bfloat8_b): neither - both matmuls read the moments
 // as tf32, which a bf16 / bfloat8_b output's own rounding (2^-9 / 2^-7) dominates.
-constexpr bool EXACT_MOMENTS = get_compile_time_arg_val(17) != 0;
+constexpr bool EXACT_MOMENTS = get_compile_time_arg_val(compute_ct::EXACT_MOMENTS) != 0;
 static_assert(GATHER_ROWS == 1 || EXACT_MOMENTS, "the hi / lo gathered pair needs the exact moments");
-constexpr uint32_t OP_ROWS = 0xFFFF;
-constexpr uint32_t OP_STAGED = 1u << 16;
-constexpr uint32_t OP_SEG_END = 1u << 17;
-constexpr uint32_t OP_SKIP = 1u << 18;
+constexpr uint32_t OP_ROWS = gn_args::OP_ROWS;
+constexpr uint32_t OP_STAGED = gn_args::OP_STAGED;
+constexpr uint32_t OP_SEG_END = gn_args::OP_SEG_END;
+constexpr uint32_t OP_SKIP = gn_args::OP_SKIP;
 constexpr uint32_t T = CHUNK_HT * W;
 // Tiles per DEST window of the pass-2 chain a*x - b': each element runs over the whole window, so its FPU init is paid
 // once per window, not per tile. The chain clamps it to DEST.
@@ -784,7 +793,8 @@ ALWI void p2_mul_tile(uint32_t x_cb, uint32_t xi, uint32_t w, uint32_t dst) {
 //   C  DEST[t] += 0 - b''           the seed (p2_seed_*) with b'' (rows 16..31 of cb_bprime) and DEST accumulate
 // Tile t reads x tile xi (xi0, +1 per tile; when w wraps from wrap_at back to reset_to, xi skips the W - (wrap_at -
 // reset_to) tiles of the row it does not cover) and channel tile w (w0, +1, wrapping).
-NOINLINE_BLOCK_OP void centred_window(uint32_t x_cb, uint32_t cnt, uint32_t xi0, uint32_t w0, uint32_t wrap_at, uint32_t reset_to) {
+NOINLINE_BLOCK_OP void centred_window(
+    uint32_t x_cb, uint32_t cnt, uint32_t xi0, uint32_t w0, uint32_t wrap_at, uint32_t reset_to) {
     const uint32_t skip = W - (wrap_at - reset_to);
     reconfig_data_format(x_cb, cb_pilot_rows);
     add_bcast_rows_init(x_cb, cb_pilot_rows);
@@ -1155,22 +1165,22 @@ ALWI void expand_matmul(uint32_t in0_cb, uint32_t in0_off, uint32_t in1_cb, uint
 }  // namespace
 
 void kernel_main() {
-    uint32_t arg = 0;
-    const uint32_t num_blocks = get_arg_val<uint32_t>(arg++);
-    const uint32_t rows_core = get_arg_val<uint32_t>(arg++);
-    const uint32_t resident_chunks = get_arg_val<uint32_t>(arg++);
-    const uint32_t inv_n_bits = get_arg_val<uint32_t>(arg++);
-    const uint32_t eps_bits = get_arg_val<uint32_t>(arg++);
+    const uint32_t num_blocks = get_arg_val<uint32_t>(compute_rt::NUM_BLOCKS);
+    const uint32_t rows_core = get_arg_val<uint32_t>(compute_rt::ROWS_CORE);
+    const uint32_t resident_chunks = get_arg_val<uint32_t>(compute_rt::RESIDENT_CHUNKS);
+    const uint32_t inv_n_bits = get_arg_val<uint32_t>(compute_rt::INV_N_BITS);
+    const uint32_t eps_bits = get_arg_val<uint32_t>(compute_rt::EPS_BITS);
     // NU == 1 (every unit holds one image: all even shards, DRAM) folds the per-image loops to their constant trip.
-    const uint32_t n_img_rt = get_arg_val<uint32_t>(arg++);     // images of the unit (root: statistic sets to finalize)
-    const uint32_t seg_img0_rt = get_arg_val<uint32_t>(arg++);  // unit image of this core's first segment
+    const uint32_t n_img_rt = get_arg_val<uint32_t>(compute_rt::N_IMG);  // images of the unit (root: statistic sets)
+    const uint32_t seg_img0_rt =
+        get_arg_val<uint32_t>(compute_rt::SEG_IMG0);  // unit image of this core's first segment
     const uint32_t n_img = NU == 1 ? 1 : n_img_rt;
     const uint32_t seg_img0 = NU == 1 ? 0 : seg_img0_rt;
-    const uint32_t w_valid = get_arg_val<uint32_t>(arg++);   // TILE: channel tiles holding data
-    const uint32_t vc_arg = get_arg_val<uint32_t>(arg++);    // sharded: valid channels of the slice
-    const uint32_t unit_start = get_arg_val<uint32_t>(arg++);  // interleaved: block b's unit is unit_start + b
-    const uint32_t n_ops = get_arg_val<uint32_t>(arg++);
-    const uint32_t ops_arg = arg;
+    const uint32_t w_valid = get_arg_val<uint32_t>(compute_rt::W_VALID);        // TILE: channel tiles holding data
+    const uint32_t vc_arg = get_arg_val<uint32_t>(compute_rt::VC);              // sharded: valid channels of the slice
+    const uint32_t unit_start = get_arg_val<uint32_t>(compute_rt::UNIT_START);  // interleaved: block b's unit
+    const uint32_t n_ops = get_arg_val<uint32_t>(compute_rt::N_OPS);
+    const uint32_t ops_arg = compute_rt::COUNT;
     const uint32_t vc = SHARDED ? vc_arg : P;
 
     CircularBuffer chan_scale_cb(cb_chan_scale);

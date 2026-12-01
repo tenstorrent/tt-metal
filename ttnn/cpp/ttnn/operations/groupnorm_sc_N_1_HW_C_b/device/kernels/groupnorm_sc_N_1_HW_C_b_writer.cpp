@@ -35,22 +35,26 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 #include "vendor/gn_perf_instrumentation.hpp"
+#include "ttnn/cpp/ttnn/operations/groupnorm_sc_N_1_HW_C_b/device/kernels/groupnorm_sc_N_1_HW_C_b_args.hpp"
 
 namespace {
-constexpr uint32_t cb_output_rm = 1;
-constexpr uint32_t cb_output_tiles = 5;
-constexpr uint32_t cb_local_partials = 15;
-constexpr uint32_t cb_gathered_partials = 16;
-constexpr uint32_t cb_stats_out = 19;
-constexpr uint32_t cb_group_stats = 20;
-constexpr uint32_t cb_rm_stage_out = 26;  // sharded RM: normalized staged tile rows (untilized)
-constexpr uint32_t cb_out_seq_a = 28;  // DRAM interleaved: pass-2 index of each chunk packed into cb_output_tiles
-constexpr uint32_t OUT_SEQ_END = 0xFFFFFFFFu;
+namespace gn_args = ::groupnorm_sc_N_1_HW_C_b;
+namespace writer_ct = gn_args::writer_ct;
+namespace writer_rt = gn_args::writer_rt;
+constexpr uint32_t cb_output_rm = gn_args::cb::OUTPUT_RM;
+constexpr uint32_t cb_output_tiles = gn_args::cb::OUTPUT_TILES;
+constexpr uint32_t cb_local_partials = gn_args::cb::LOCAL_PARTIALS;
+constexpr uint32_t cb_gathered_partials = gn_args::cb::GATHERED_PARTIALS;
+constexpr uint32_t cb_stats_out = gn_args::cb::STATS_OUT;
+constexpr uint32_t cb_group_stats = gn_args::cb::GROUP_STATS;
+constexpr uint32_t cb_rm_stage_out = gn_args::cb::RM_STAGE_OUT;  // sharded RM: normalized staged tile rows (untilized)
+constexpr uint32_t cb_out_seq_a = gn_args::cb::OUT_SEQ_A;        // DRAM interleaved: pass-2 index of each chunk
+constexpr uint32_t OUT_SEQ_END = gn_args::OUT_SEQ_END;
 
 constexpr uint32_t F32_TILE_BYTES = 4096;
 constexpr uint32_t F32_FACE_BYTES = 1024;
 constexpr uint32_t F32_FACE_ROW_BYTES = 64;  // 16 fp32 lanes
-constexpr uint32_t GATHER_SEMAPHORE_ID = 0;
+constexpr uint32_t GATHER_SEMAPHORE_ID = gn_args::GATHER_SEMAPHORE_ID;
 
 // Byte offset of tile row `row`'s first half (lanes 0..15) in a 32x32 fp32 tile; the second half
 // (lanes 16..31) is one face further.
@@ -60,32 +64,32 @@ FORCE_INLINE uint32_t face_row_lo(uint32_t row) {
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t W = get_compile_time_arg_val(0);
-    constexpr uint32_t CHUNK_HT = get_compile_time_arg_val(1);
-    constexpr uint32_t R = get_compile_time_arg_val(2);
-    constexpr uint32_t WT_TOTAL = get_compile_time_arg_val(3);
-    constexpr uint32_t HT = get_compile_time_arg_val(4);
-    constexpr uint32_t GX = get_compile_time_arg_val(5);
-    constexpr uint32_t OUT_PAGE_BYTES = get_compile_time_arg_val(6);
-    constexpr bool IS_ROOT = get_compile_time_arg_val(7) != 0;  // one binary per role (unit root / member)
-    constexpr bool IS_RM = get_compile_time_arg_val(8) != 0;
-    constexpr bool SHARDED = get_compile_time_arg_val(9) != 0;
+    constexpr uint32_t W = get_compile_time_arg_val(writer_ct::W);
+    constexpr uint32_t CHUNK_HT = get_compile_time_arg_val(writer_ct::CHUNK_HT);
+    constexpr uint32_t R = get_compile_time_arg_val(writer_ct::R);
+    constexpr uint32_t WT_TOTAL = get_compile_time_arg_val(writer_ct::WT_TOTAL);
+    constexpr uint32_t HT = get_compile_time_arg_val(writer_ct::HT);
+    constexpr uint32_t GX = get_compile_time_arg_val(writer_ct::GX);
+    constexpr uint32_t OUT_PAGE_BYTES = get_compile_time_arg_val(writer_ct::OUT_PAGE_BYTES);
+    constexpr bool IS_ROOT = get_compile_time_arg_val(writer_ct::IS_ROOT) != 0;  // one binary per role
+    constexpr bool IS_RM = get_compile_time_arg_val(writer_ct::IS_RM) != 0;
+    constexpr bool SHARDED = get_compile_time_arg_val(writer_ct::SHARDED) != 0;
     // Per-chunk zones only when the host found every chunk's zone executions inside the marker budget.
-    constexpr bool CHUNK_ZONES = get_compile_time_arg_val(10) != 0;
-    constexpr uint32_t NU = get_compile_time_arg_val(11);  // images per statistic unit (cb_group_stats: 2 per image)
-    constexpr bool HAS_STAGE = get_compile_time_arg_val(12) != 0;
-    constexpr bool OPS = get_compile_time_arg_val(13) != 0;  // sharded, fully resident pieces
-    constexpr uint32_t P = get_compile_time_arg_val(14);     // MAP_PERIOD (sharded RM: the stick's channels)
+    constexpr bool CHUNK_ZONES = get_compile_time_arg_val(writer_ct::CHUNK_ZONES) != 0;
+    constexpr uint32_t NU = get_compile_time_arg_val(writer_ct::NU);  // images per statistic unit
+    constexpr bool HAS_STAGE = get_compile_time_arg_val(writer_ct::HAS_STAGE) != 0;
+    constexpr bool OPS = get_compile_time_arg_val(writer_ct::OPS) != 0;      // sharded, fully resident pieces
+    constexpr uint32_t P = get_compile_time_arg_val(writer_ct::MAP_PERIOD);  // sharded RM: the stick's channels
     // Refinement 6 (interleaved, C % 32 != 0): the last column slice's valid channels -> its W_LAST output tiles.
-    constexpr uint32_t VC_LAST = get_compile_time_arg_val(15);
+    constexpr uint32_t VC_LAST = get_compile_time_arg_val(writer_ct::VC_LAST);
     constexpr uint32_t W_LAST = (VC_LAST + 31) / 32;
     // Refinement 13 debug: gathered rows per sender (CT 16; the plan's gather_rows, which sizes R). 2: each sender's
     // partial carries every lane as hi (row 0, tf32-exact) + lo (row 1) and fills 2 consecutive gathered rows (an
     // exact-moments plan, a Float32 input's default); 1: row 0 alone (bf16 / bfloat8_b, or an exact plan the pair
     // would push off L1).
-    constexpr uint32_t GATHER_ROWS_PER_CORE = get_compile_time_arg_val(16);
+    constexpr uint32_t GATHER_ROWS_PER_CORE = get_compile_time_arg_val(writer_ct::GATHER_ROWS_PER_CORE);
     static_assert(GATHER_ROWS_PER_CORE == 1 || GATHER_ROWS_PER_CORE == 2, "gather rows per sender: 1 or 2");
-    constexpr auto out_args = TensorAccessorArgs<17>();
+    constexpr auto out_args = TensorAccessorArgs<writer_ct::COUNT>();
     constexpr auto mc = dataflow_kernel_lib::McastArgs<
         get_named_compile_time_arg_val("mcast_ct_offset"),
         get_named_compile_time_arg_val("mcast_rt_offset")>();
@@ -96,27 +100,26 @@ void kernel_main() {
     // cb_group_stats pages: [rstd, mean*rstd] per image, then e; only the image pairs are multicast.
     constexpr uint32_t N_STATS = 2 * NU + 1;
 
-    uint32_t arg = 0;
-    const uint32_t out_addr = get_arg_val<uint32_t>(arg++);
-    const uint32_t unit_start = get_arg_val<uint32_t>(arg++);
-    const uint32_t num_blocks = get_arg_val<uint32_t>(arg++);
-    const uint32_t row_start = get_arg_val<uint32_t>(arg++);
-    const uint32_t rows_core = get_arg_val<uint32_t>(arg++);
-    const uint32_t resident_chunks = get_arg_val<uint32_t>(arg++);
-    const uint32_t slot = get_arg_val<uint32_t>(arg++);
-    const uint32_t root_x = get_arg_val<uint32_t>(arg++);
-    const uint32_t root_y = get_arg_val<uint32_t>(arg++);
-    const uint32_t cpi = get_arg_val<uint32_t>(arg++);
+    const uint32_t out_addr = get_arg_val<uint32_t>(writer_rt::OUT_ADDR);
+    const uint32_t unit_start = get_arg_val<uint32_t>(writer_rt::UNIT_START);
+    const uint32_t num_blocks = get_arg_val<uint32_t>(writer_rt::NUM_BLOCKS);
+    const uint32_t row_start = get_arg_val<uint32_t>(writer_rt::ROW_START);
+    const uint32_t rows_core = get_arg_val<uint32_t>(writer_rt::ROWS_CORE);
+    const uint32_t resident_chunks = get_arg_val<uint32_t>(writer_rt::RESIDENT_CHUNKS);
+    const uint32_t slot = get_arg_val<uint32_t>(writer_rt::SLOT);
+    const uint32_t root_x = get_arg_val<uint32_t>(writer_rt::ROOT_X);
+    const uint32_t root_y = get_arg_val<uint32_t>(writer_rt::ROOT_Y);
+    const uint32_t cpi = get_arg_val<uint32_t>(writer_rt::CPI);
     // NU == 1 (every unit holds one image: all even shards, DRAM) folds the per-image loops to their constant trip.
-    const uint32_t n_img_rt = get_arg_val<uint32_t>(arg++);     // images of this core's unit (<= NU)
-    const uint32_t n_seg_rt = get_arg_val<uint32_t>(arg++);     // this core's image segments (local partial pairs)
-    const uint32_t seg_img0_rt = get_arg_val<uint32_t>(arg++);  // unit image of its first segment
+    const uint32_t n_img_rt = get_arg_val<uint32_t>(writer_rt::N_IMG);        // images of this core's unit (<= NU)
+    const uint32_t n_seg_rt = get_arg_val<uint32_t>(writer_rt::N_SEG);        // this core's image segments
+    const uint32_t seg_img0_rt = get_arg_val<uint32_t>(writer_rt::SEG_IMG0);  // unit image of its first segment
     const uint32_t n_img = NU == 1 ? 1 : n_img_rt;
     const uint32_t n_seg = NU == 1 ? 1 : n_seg_rt;
     const uint32_t seg_img0 = NU == 1 ? 0 : seg_img0_rt;
-    const uint32_t rm_credit_pages = get_arg_val<uint32_t>(arg++);
-    const uint32_t n_staged = get_arg_val<uint32_t>(arg++);  // RM staged rows: (shard stick, position, sticks)
-    const uint32_t staged_arg = arg;
+    const uint32_t rm_credit_pages = get_arg_val<uint32_t>(writer_rt::RM_CREDIT_PAGES);
+    const uint32_t n_staged = get_arg_val<uint32_t>(writer_rt::N_STAGED);  // RM staged rows: (stick, position, sticks)
+    const uint32_t staged_arg = writer_rt::COUNT;
 
     const auto out_acc = TensorAccessor(out_args, out_addr, OUT_PAGE_BYTES);
     Noc noc;

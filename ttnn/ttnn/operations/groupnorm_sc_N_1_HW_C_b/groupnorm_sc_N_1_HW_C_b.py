@@ -4,7 +4,7 @@
 """
 groupnorm_sc_N_1_HW_C_b — GroupNorm over an (N, 1, HW, C) channels-last activation.
 
-One `ttnn.generic_op` dispatch per call. Two-pass statistics (shifted moments Σ(x−k), Σx(x−k) per
+The native C++ operation ttnn.groupnorm_sc_N_1_HW_C_b; this module keeps its support contract. Two-pass statistics (shifted moments Σ(x−k), Σx(x−k) per
 channel, k one sample per group) on a row-split, multi-core grid; per-core partials are collapsed to
 group lanes, gathered to a per-unit root, finalized to [rstd, mean], multicast back, expanded to
 per-channel a = rstd·γ and b' = mean·a − β, and applied as y = x·a − b'. Design: op_design.md.
@@ -27,8 +27,8 @@ from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 # Tuning overrides (module-level, mutated in place; never rebound)
 # ---------------------------------------------------------------------------
 #
-# None = use the derived default. Read at every call and folded into the program
-# descriptor (CB sizes, RT args), so a monkeypatched value always takes effect.
+# None = use the derived default. The C++ op reads this dict on every call (its binding's tuning provider) and
+# folds it into the plan and the program key, so a monkeypatched value always takes effect.
 TUNING_OVERRIDES = {
     "max_resident_chunks": None,
     "chunk_tiles_target": None,
@@ -335,56 +335,13 @@ def validate(input_tensor, num_groups, *, gamma=None, beta=None, eps=1e-5, in_pl
     for exc in EXCLUSIONS:
         if all(axes.get(k) == v for k, v in exc.items()):
             raise ExcludedCell(f"groupnorm_sc_N_1_HW_C_b: unsupported combination (refinement candidate): {exc}")
-
-    # Shape-class gate: a feasible column-slice count must exist (cross_column_group_combine regime).
-    from .groupnorm_sc_N_1_HW_C_b_program_descriptor import formats_of, plan_or_raise
-
-    return plan_or_raise(
-        input_tensor,
-        num_groups,
-        has_gamma=gamma is not None,
-        has_beta=beta is not None,
-        in_place=bool(in_place),
-        fmt=formats_of(input_tensor, gamma, beta),
-        out_l1=axes["out_mem"] == "L1_INTERLEAVED",
-    )
+    # The plan's feasibility gate (NotImplementedError when no column-slice count fits) runs in the C++ op.
+    return axes
 
 
 # ---------------------------------------------------------------------------
-# Public entry point
+# Public entry point: the registered C++ operation (ttnn/cpp/ttnn/operations/groupnorm_sc_N_1_HW_C_b). It checks
+# this contract, plans, and reads TUNING_OVERRIDES on every call.
 # ---------------------------------------------------------------------------
 
-
-def groupnorm_sc_N_1_HW_C_b(
-    input_tensor, num_groups, *, gamma=None, beta=None, eps=1e-5, in_place=False, memory_config=None
-):
-    # memory_config (Refinement 11): interleaved input -> DRAM (None / DRAM) or L1 interleaved TILE output; a sharded
-    # input admits only None or its own config (validate()).
-    plan = validate(
-        input_tensor, num_groups, gamma=gamma, beta=beta, eps=eps, in_place=in_place, memory_config=memory_config
-    )
-
-    from .groupnorm_sc_N_1_HW_C_b_program_descriptor import create_program_descriptor
-
-    if in_place:
-        # The result overwrites the input's own shard (validate() admits in_place only for a sharded input).
-        output_tensor = input_tensor
-    else:
-        sharded = input_tensor.is_sharded()
-        if sharded:
-            out_mem_config = input_tensor.memory_config()
-        else:
-            out_mem_config = ttnn.L1_MEMORY_CONFIG if plan.out_l1 else ttnn.DRAM_MEMORY_CONFIG
-        output_tensor = ttnn.allocate_tensor_on_device(
-            ttnn.Shape(list(input_tensor.shape)),
-            input_tensor.dtype,
-            input_tensor.layout if sharded else ttnn.TILE_LAYOUT,
-            input_tensor.device(),
-            out_mem_config,
-        )
-    program_descriptor = create_program_descriptor(plan, input_tensor, output_tensor, gamma=gamma, beta=beta, eps=eps)
-    # The output is the last io tensor. In place, the input *is* the output: list it once, as the output.
-    io_tensors = [] if in_place else [input_tensor]
-    io_tensors.extend(t for t in (gamma, beta) if t is not None)
-    io_tensors.append(output_tensor)
-    return ttnn.generic_op(io_tensors, program_descriptor)
+groupnorm_sc_N_1_HW_C_b = ttnn.groupnorm_sc_N_1_HW_C_b
