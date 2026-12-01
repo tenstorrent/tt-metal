@@ -7,17 +7,17 @@ Edge-path coverage for `ttnn.slice` on a TILE-layout tensor on Quasar (interleav
 
 WHAT IT COVERS
 --------------
-On Quasar this program moves up to 32 tiles per barrier once the busiest core has at least 8 output tiles;
-below that it keeps the tile-at-a-time kernels. The cases walk both sides of each limit, counted in output
-tiles per core:
+On Quasar this program moves up to 32 KB of tiles per barrier (16 bfloat16 tiles, 8 float32 or int32 tiles,
+32 uint8 tiles) once the busiest core has at least 8 output tiles; below that it keeps the tile-at-a-time
+kernels. The cases walk both sides of each limit, counted in output tiles per core:
 
   - 7 on every core: stays on the tile-at-a-time kernels;
   - 8 on one core and 7 on the rest: the smallest batched case, where most cores run one batch of 7;
   - 8 on every core: one batch of 8;
-  - 33: a full batch of 32 followed by a batch of 1;
-  - 43: a full batch followed by a short one;
-  - 64: two full batches and nothing left over;
-  - 100: three full batches and a short one.
+  - 33: full batches followed by a batch of 1;
+  - 43: full batches followed by a short one;
+  - 64: full batches and nothing left over;
+  - 100: more full batches and a short one.
 
 Further cases cut the tensor away from the origin in the channel dim, end the slice in the middle of a tile,
 use the 32-bit and 8-bit data types, and keep the tensors in L1.
@@ -89,10 +89,10 @@ def _run_even_split(device, tiles_per_core, dtype, memory_config):
     [
         pytest.param(7, id="7_tiles_below_batch_gate"),
         pytest.param(8, id="8_tiles_at_batch_gate"),
-        pytest.param(33, id="33_tiles_batch_plus_one"),
+        pytest.param(33, id="33_tiles_full_batches_plus_one"),
         pytest.param(43, id="43_tiles_short_last_batch"),
-        pytest.param(64, id="64_tiles_two_full_batches"),
-        pytest.param(100, id="100_tiles_three_batches_and_a_short_one"),
+        pytest.param(64, id="64_tiles_full_batches_only"),
+        pytest.param(100, id="100_tiles_full_batches_and_a_short_one"),
     ],
 )
 def test_quasar_slice_tile_batch_sizes(device, tiles_per_core):
