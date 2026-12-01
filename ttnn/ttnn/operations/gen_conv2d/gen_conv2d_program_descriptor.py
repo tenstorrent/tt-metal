@@ -133,8 +133,14 @@ WEIGHT_RESIDENT = 1
 # straight into the matmul's A CB instead of untilize -> window -> gather -> tilize. 0 = window path.
 TILE_DIRECT = 1
 # Share of the allocatable worker L1 the CB set may use (headroom for anything
-# else resident in L1 alongside the program).
+# else resident in L1 alongside the program). Capped by the L1 the device really leaves free
+# (free_cb_l1_bytes, Refinement 9); every plan the op was tuned on fits under this share.
 L1_BUDGET_FRACTION = 0.85
+
+
+class L1PlanError(RuntimeError):
+    """No block extents fit the L1 budget (raised on the host, before any dispatch)."""
+
 
 FORCE_REGIME_ENV = "TT_GEN_CONV2D_FORCE_REGIME"
 KB_ZONES_ENV = "TT_GEN_CONV2D_KB_ZONES"  # perf: enable the per-K-block device-profiler zones
@@ -240,6 +246,7 @@ class Formats:
     out_tiled: bool
     fp32_dest: bool
     in_ct_block: int  # TILE input: channel tiles fetched / untilized per window row x 32 columns
+    shallow_fill: bool = False  # L1 fallback (Refinement 9): TILE-fill rings of one batch each
 
 
 def _block_m(g, bh, bw, out_tiled):
@@ -338,12 +345,14 @@ def _fill_batch(fm):
 
 
 def _fill_rows_ring(fm):
-    return FILL_RING_BATCHES * _fill_batch(fm)
+    return (1 if fm.shallow_fill else FILL_RING_BATCHES) * _fill_batch(fm)
 
 
 def _fill_tiles_ring(fm, cache_rows, cache_cols):
     """cb_input_tiles blocks: a whole fill (window rows x input tile-columns its columns can span),
     capped at FILL_TILES_RING_MAX_BYTES, never below one batch."""
+    if fm.shallow_fill:
+        return _fill_batch(fm)
     whole = cache_rows * (_cdiv(cache_cols - 1, 32) + 1)
     cap = max(1, FILL_TILES_RING_MAX_BYTES // (fm.in_ct_block * fm.t_in))
     return max(_fill_batch(fm), min(whole, cap))
@@ -608,15 +617,23 @@ class TfwWindow:
     origin: int  # window row origin, slots
 
 
-def _tfw_window_cbs(g, plan, padding_mode, layout, budget, depth=None):
+def _tfw_window_cbs(g, plan, padding_mode, layout, budget, depth=None, uiw_limit=None):
     """tilize_from_window's CBs, in place on a _cb_layout: cb_im2col_rows out, whole-window pages in
     (untilize_into_window: rows at pitch cache_cols + 31 from slot 31, cb_input_rows a one-page token).
     Two pages when they fit the budget (depth=None), else one; or the given depth. Shared by the
-    descriptor and _fullk_plan, so both budget the same window."""
+    descriptor and _fullk_plan, so both budget the same window.
+    uiw_limit (Refinement 9): untilize_into_window only while its one-page CB set fits this many bytes;
+    else the plain window (pitch cache_cols, the cb_input_rows ring), whose footprint is the solved one
+    minus cb_im2col_rows. None = whenever it applies (the plan probes of _fullk_plan / _rowstream_plan)."""
     layout.pop(CB_IM2COL_ROWS)
     uiw = _uiw_applies(g, plan, padding_mode)
+    if uiw and uiw_limit is not None:
+        uiw_layout = dict(layout)
+        uiw_layout[CB_INPUT_ROWS] = (layout[CB_INPUT_ROWS][0], 1)
+        uiw_layout[CB_WINDOW_CACHE] = (_tfw_window_bytes(g, plan, True), 1)
+        uiw = sum(p * n for p, n in uiw_layout.values()) <= uiw_limit
     pitch, origin = (plan.cache_cols + UIW_ORIGIN, UIW_ORIGIN) if uiw else (plan.cache_cols, 0)
-    window_bytes = (plan.cache_rows * pitch + origin) * g.tap_stride * g.e_act
+    window_bytes = _tfw_window_bytes(g, plan, uiw)
     if uiw:
         layout[CB_INPUT_ROWS] = (layout[CB_INPUT_ROWS][0], 1)  # compute (pack) -> reader token per fill
     rest = sum(p * n for k, (p, n) in layout.items() if k != CB_WINDOW_CACHE)
@@ -624,6 +641,12 @@ def _tfw_window_cbs(g, plan, padding_mode, layout, budget, depth=None):
         depth = TFW_WINDOW_DEPTH if rest + TFW_WINDOW_DEPTH * window_bytes <= budget else 1
     layout[CB_WINDOW_CACHE] = (window_bytes, depth)
     return TfwWindow(depth, uiw, pitch, origin)
+
+
+def _tfw_window_bytes(g, plan, uiw):
+    """One whole-window page: cache_rows rows at the window pitch (+ the untilize_into_window origin)."""
+    pitch, origin = (plan.cache_cols + UIW_ORIGIN, UIW_ORIGIN) if uiw else (plan.cache_cols, 0)
+    return (plan.cache_rows * pitch + origin) * g.tap_stride * g.e_act
 
 
 def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks, weight_depth=WEIGHT_DEPTH):
@@ -948,7 +971,7 @@ def select_plan(g, num_cores, budget, has_bias, fm, fidelity_phases, num_banks):
         # TILE input (R12): pixels exist only after the on-device untilize, which feeds the window.
         plan = _solve_with_mcast(g, "window", num_cores, budget, has_bias, fm, fidelity_phases, num_banks)
         if plan is None:
-            raise RuntimeError("gen_conv2d: no window block extents fit the L1 budget (sharded / TILE input)")
+            raise L1PlanError("gen_conv2d: no window block extents fit the L1 budget (sharded / TILE input)")
         return plan
     if overlap and forced != "direct":
         min_bw = min(g.W_out, 32)
@@ -959,7 +982,7 @@ def select_plan(g, num_cores, budget, has_bias, fm, fidelity_phases, num_banks):
                 return plan
     plan = _solve_with_mcast(g, "direct", num_cores, budget, has_bias, fm, fidelity_phases, num_banks)
     if plan is None:
-        raise RuntimeError("gen_conv2d: no block extents fit the L1 budget")
+        raise L1PlanError("gen_conv2d: no block extents fit the L1 budget")
     return plan
 
 
@@ -1245,8 +1268,89 @@ def _block2d_program(g, bp, input_tensor, weight_tensor, output_tensor, compute_
     return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
 
 
+def free_cb_l1_bytes(device):
+    """L1 bytes the device leaves free for this program's CBs right now: the CB region starts at the L1
+    allocator base and must end below the lowest L1 buffer allocated (lock-step L1 banks: sharded inputs /
+    outputs and any other L1 tensor; the allocator places them top-down), within the L1 bank (which
+    excludes the L1_SMALL region)."""
+    view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
+    lowest = int(view.total_bytes_per_bank)
+    for block in view.block_table:
+        if block["allocated"] == "yes":
+            lowest = min(lowest, int(block["address"]))
+    return lowest
+
+
+def cb_l1_bytes(cbs):
+    """Bytes of the static CB region a descriptor's CB set takes (each CB at its aligned address; CBs over a
+    tensor's own buffer, e.g. the zero-copy input shard, take none)."""
+    return sum(_cdiv(cb.total_size, CB_ADDR_ALIGN) * CB_ADDR_ALIGN for cb in cbs if not cb.has_buffer())
+
+
+CB_ADDR_ALIGN = 32  # >= the L1 alignment the program's CB allocator rounds each CB address to
+# Re-plan step when a plan's CB set does not fit the free L1: the budget drops by the overshoot and by at
+# least this share of itself, so the fallback walk (fewer resident weight blocks, shallower buffers, smaller
+# blocks: whatever the solve picks under the smaller budget) takes a bounded number of host-only re-plans.
+L1_REPLAN_MIN_STEP = 1 / 16
+
+
 def create_program_descriptor(
     g, input_tensor, weight_tensor, bias_tensor, output_tensor, compute_cfg, fuse_relu=False, padding_mode="zeros"
+):
+    """The program for the L1 the device leaves free (Refinement 9). The budget is the fixed share of the
+    worker L1 every plan was tuned on, capped by `free_cb_l1_bytes`; the descriptor's whole CB set
+    (`cb_l1_bytes`: every CB it creates, with its real page size and depth) is checked against the free L1,
+    and a plan that does not fit is re-solved under a smaller budget until one fits. All host-side: when
+    none fits, a clear error is raised before anything is dispatched."""
+    free = free_cb_l1_bytes(input_tensor.device())
+    used = None
+    # Fallback order: the regular buffers under ever smaller budgets, then the TILE-input fill rings at
+    # one batch each (only an input the window fill untilizes has them) under the same walk.
+    for shallow_fill in (False, True) if g.tiled else (False,):
+        budget = min(int(ttnn.get_max_worker_l1_unreserved_size() * L1_BUDGET_FRACTION), free)
+        while budget > 0:
+            try:
+                desc = _program_descriptor(
+                    g,
+                    input_tensor,
+                    weight_tensor,
+                    bias_tensor,
+                    output_tensor,
+                    compute_cfg,
+                    fuse_relu,
+                    padding_mode,
+                    budget,
+                    free,
+                    shallow_fill,
+                )
+            except L1PlanError:
+                break
+            used = cb_l1_bytes(desc.cbs)
+            if used <= free:
+                return desc
+            if os.environ.get(LOG_PLAN_ENV):
+                sizes = {c.format_descriptors[0].buffer_index: c.total_size for c in desc.cbs if not c.has_buffer()}
+                print(f"gen_conv2d L1 re-plan: CBs {used} B > free {free} B at budget {budget}: {sizes}")
+            budget = min(budget - (used - free), budget - max(1, int(budget * L1_REPLAN_MIN_STEP)))
+    raise L1PlanError(
+        f"gen_conv2d: no L1 plan fits the {free} B of L1 the device leaves free for circular buffers"
+        + (f" (smallest plan tried needs {used} B)" if used is not None else "")
+        + "; free L1 (deallocate L1 tensors, a smaller l1_small_size) or place the tensors in DRAM"
+    )
+
+
+def _program_descriptor(
+    g,
+    input_tensor,
+    weight_tensor,
+    bias_tensor,
+    output_tensor,
+    compute_cfg,
+    fuse_relu,
+    padding_mode,
+    budget,
+    free,
+    shallow_fill=False,
 ):
     device = input_tensor.device()
     has_bias = 1 if bias_tensor is not None else 0
@@ -1273,11 +1377,11 @@ def create_program_descriptor(
         out_tiled=out_tiled,
         fp32_dest=fp32_dest,
         in_ct_block=_in_ct_block(g) if g.tiled else 1,
+        shallow_fill=shallow_fill,
     )
 
     grid = device.compute_with_storage_grid_size()
     num_cores_avail = grid.x * grid.y
-    budget = int(ttnn.get_max_worker_l1_unreserved_size() * L1_BUDGET_FRACTION)
     if _tile_direct_applies(g, has_bias, fm):
         bp = _block2d_plan(g, input_tensor, fm, budget)
         if bp is not None:
@@ -1413,7 +1517,7 @@ def create_program_descriptor(
     tfw_window_depth, uiw = 1, False
     win_pitch, win_origin = plan.cache_cols, 0
     if tfw:
-        win = _tfw_window_cbs(g, plan, padding_mode, layout, budget)
+        win = _tfw_window_cbs(g, plan, padding_mode, layout, budget, uiw_limit=free)
         tfw_window_depth, uiw, win_pitch, win_origin = win.depth, win.uiw, win.pitch, win.origin
     if os.environ.get(LOG_PLAN_ENV):
         print(
