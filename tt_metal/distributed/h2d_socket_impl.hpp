@@ -50,6 +50,14 @@ public:
         uint32_t fifo_size,
         H2DMode h2d_mode);
 
+    // Owner, worker-core receiver in caller-reserved L1. Mirrors H2DSocket's ExternalL1Buffers ctor.
+    H2DSocketImpl(
+        const std::shared_ptr<MeshDevice>& mesh_device,
+        const MeshCoreCoord& recv_core,
+        uint32_t fifo_size,
+        const H2DSocket::ExternalL1Buffers& l1,
+        H2DMode h2d_mode);
+
     // Owner, L2CPU receiver. Mirrors H2DSocket's L2CPU ctor.
     H2DSocketImpl(
         MeshDevice& mesh_device,
@@ -145,6 +153,9 @@ private:
         const PinnedBufferInfo& bytes_acked_info,
         const PinnedBufferInfo& data_info);
     void init_receiver_tlb(const std::shared_ptr<MeshDevice>& mesh_device);
+    // Owning rank of a worker-core receiver, once config_buffer_address_ and aligned_data_buf_start_ are set: pins
+    // the host buffers, writes the socket metadata, maps the receiver and stamps the connector state.
+    void init_owner_endpoint(const std::shared_ptr<MeshDevice>& mesh_device);
 
     // Mock owner only: alias bytes_acked_ptr_ to bytes_sent_ so the FIFO reads as drained.
     // Connectors remain context-free and do not use this path.

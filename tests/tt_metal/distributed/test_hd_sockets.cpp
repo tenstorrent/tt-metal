@@ -31,6 +31,7 @@
 #include "tt_metal/impl/buffers/h2d_socket_internal.hpp"
 #include <tt-metalium/experimental/sockets/h2d_socket.hpp>
 #include <tt-metalium/experimental/sockets/d2h_socket.hpp>
+#include <tt-metalium/experimental/sockets/hd_socket_descriptor.hpp>
 #include <tt-metalium/experimental/operation_timeout.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 #include <cstring>
@@ -43,15 +44,16 @@
 
 namespace tt::tt_metal::distributed {
 
-void test_h2d_socket(
+// Drains `input_socket`, whose receiver is recv_core, into L1 there with a receiver kernel and checks each
+// iteration's data in that L1.
+void drive_h2d_socket(
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh_device,
-    std::size_t socket_fifo_size,
+    H2DSocket& input_socket,
     std::size_t page_size,
     std::size_t data_size,
     H2DMode h2d_mode,
-    uint32_t num_iterations = 10,
-    const MeshCoreCoord& recv_core = {MeshCoordinate(0, 0), CoreCoord(0, 0)}) {
-    auto input_socket = H2DSocket(mesh_device, recv_core, BufferType::L1, socket_fifo_size, h2d_mode);
+    uint32_t num_iterations,
+    const MeshCoreCoord& recv_core) {
     input_socket.set_page_size(page_size);
 
     TT_FATAL(data_size % page_size == 0, "Data size must be a multiple of page size");
@@ -113,6 +115,76 @@ void test_h2d_socket(
             recv_data_buffer->address());
         EXPECT_EQ(src_vec, recv_data_readback);
     }
+}
+
+void test_h2d_socket(
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh_device,
+    std::size_t socket_fifo_size,
+    std::size_t page_size,
+    std::size_t data_size,
+    H2DMode h2d_mode,
+    uint32_t num_iterations = 10,
+    const MeshCoreCoord& recv_core = {MeshCoordinate(0, 0), CoreCoord(0, 0)}) {
+    auto input_socket = H2DSocket(mesh_device, recv_core, BufferType::L1, socket_fifo_size, h2d_mode);
+    drive_h2d_socket(mesh_device, input_socket, page_size, data_size, h2d_mode, num_iterations, recv_core);
+}
+
+// L1 on recv_core reserved for an external-L1 H2D socket: the buffers that hold it, and the regions to pass.
+struct ReservedH2DL1 {
+    std::shared_ptr<MeshBuffer> config;
+    std::shared_ptr<MeshBuffer> fifo;
+    H2DSocket::ExternalL1Buffers l1{};
+};
+
+ReservedH2DL1 reserve_h2d_l1(
+    const std::shared_ptr<MeshDevice>& mesh_device, const MeshCoreCoord& recv_core, uint32_t fifo_size) {
+    const auto& hal = MetalContext::instance().hal();
+    const uint32_t l1_alignment = hal.get_alignment(HalMemType::L1);
+    const uint32_t pcie_alignment = hal.get_alignment(HalMemType::HOST);
+    auto on_recv_core = [&](uint32_t size) {
+        const DeviceLocalBufferConfig local_config{
+            .page_size = size,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(
+                ShardSpecBuffer(
+                    CoreRangeSet(recv_core.core_coord), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1}),
+                TensorMemoryLayout::HEIGHT_SHARDED),
+            .bottom_up = false,
+        };
+        return MeshBuffer::create(ReplicatedBufferConfig{.size = size}, local_config, mesh_device.get());
+    };
+    ReservedH2DL1 reserved;
+    const uint32_t config_size = H2DSocket::required_config_buffer_size(l1_alignment);
+    reserved.config = on_recv_core(config_size);
+    // One alignment's slack so the FIFO can start PCIe-aligned, as the allocating constructor reserves it.
+    reserved.fifo = on_recv_core(fifo_size + pcie_alignment);
+    const auto fifo_base = static_cast<uint32_t>(reserved.fifo->address());
+    const uint32_t fifo_start = tt::align(fifo_base, pcie_alignment);
+    reserved.l1 = {
+        .config_buffer_address = static_cast<uint32_t>(reserved.config->address()),
+        .config_buffer_size = config_size,
+        .data_fifo_address = fifo_start,
+        .data_fifo_size = fifo_base + fifo_size + pcie_alignment - fifo_start,
+    };
+    return reserved;
+}
+
+// An H2D socket in L1 the test reserved: it must use those addresses, export them, and carry the data.
+void test_h2d_socket_external_l1(
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh_device,
+    uint32_t socket_fifo_size,
+    std::size_t page_size,
+    std::size_t data_size,
+    H2DMode h2d_mode,
+    uint32_t num_iterations,
+    const MeshCoreCoord& recv_core) {
+    const auto reserved = reserve_h2d_l1(mesh_device, recv_core, socket_fifo_size);
+    auto input_socket = H2DSocket(mesh_device, recv_core, socket_fifo_size, reserved.l1, h2d_mode);
+    EXPECT_EQ(input_socket.get_config_buffer_address(), reserved.l1.config_buffer_address);
+    const HDSocketDescriptor desc = input_socket.populate_descriptor();
+    EXPECT_EQ(desc.config_buffer_address, reserved.l1.config_buffer_address);
+    EXPECT_EQ(desc.aligned_data_buf_start, h2d_mode == H2DMode::HOST_PUSH ? reserved.l1.data_fifo_address : 0u);
+    drive_h2d_socket(mesh_device, input_socket, page_size, data_size, h2d_mode, num_iterations, recv_core);
 }
 
 // Read: consume the stream with read() and verify the data. Discard: drop pages with
@@ -678,6 +750,64 @@ TEST_F(HDSocketFixture, H2DSocket) {
                 mesh_device_, 16512, 1088, 156672, h2d_mode, 50, MeshCoreCoord(recv_coord, CoreCoord(0, 1)));
         }
     }
+}
+
+TEST_F(HDSocketFixture, H2DSocketExternalL1) {
+    if (!experimental::GetMemoryPinningParameters(*mesh_device_).can_map_to_noc) {
+        GTEST_SKIP() << "Mapping host memory to NOC is not supported on this system";
+    }
+
+    for (auto h2d_mode : {H2DMode::HOST_PUSH, H2DMode::DEVICE_PULL}) {
+        for (const auto& recv_coord : MeshCoordinateRange(mesh_device_->shape())) {
+            if (!is_device_coord_mmio_mapped(mesh_device_, recv_coord)) {
+                continue;
+            }
+            test_h2d_socket_external_l1(
+                mesh_device_, 1024, 64, 1024, h2d_mode, 50, MeshCoreCoord(recv_coord, CoreCoord(0, 0)));
+            test_h2d_socket_external_l1(
+                mesh_device_, 1024, 64, 32768, h2d_mode, 50, MeshCoreCoord(recv_coord, CoreCoord(1, 1)));
+            test_h2d_socket_external_l1(
+                mesh_device_, 4096, 1088, 78336, h2d_mode, 50, MeshCoreCoord(recv_coord, CoreCoord(0, 1)));
+            test_h2d_socket_external_l1(
+                mesh_device_, 16512, 1088, 156672, h2d_mode, 50, MeshCoreCoord(recv_coord, CoreCoord(0, 1)));
+        }
+    }
+}
+
+using H2DSocketExternalL1Fixture = MeshDevice1x1Fixture;
+TEST_F(H2DSocketExternalL1Fixture, H2DSocketExternalL1RejectsInvalidRegions) {
+    const MeshCoreCoord recv_core(MeshCoordinate(0, 0), CoreCoord(0, 0));
+    const auto& hal = MetalContext::instance().hal();
+    const uint32_t l1_alignment = hal.get_alignment(HalMemType::L1);
+    const uint32_t pcie_alignment = hal.get_alignment(HalMemType::HOST);
+    constexpr uint32_t kFifoSize = 4096;
+    const auto reserved = reserve_h2d_l1(mesh_device_, recv_core, kFifoSize);
+    const H2DSocket::ExternalL1Buffers good = reserved.l1;
+    auto make = [&](const H2DSocket::ExternalL1Buffers& l1, uint32_t fifo_size = kFifoSize) {
+        return H2DSocket(mesh_device_, recv_core, fifo_size, l1, H2DMode::HOST_PUSH);
+    };
+
+    auto with = [&](auto edit) {
+        H2DSocket::ExternalL1Buffers l1 = good;
+        edit(l1);
+        return l1;
+    };
+    // A zero or unaligned FIFO breaks the ring arithmetic.
+    EXPECT_ANY_THROW(make(good, /*fifo_size=*/0));
+    EXPECT_ANY_THROW(make(good, kFifoSize + 1));
+    // Unaligned regions would corrupt the wire struct or the PCIe writes.
+    EXPECT_ANY_THROW(make(with([&](auto& l1) { l1.config_buffer_address += l1_alignment / 2; })));
+    EXPECT_ANY_THROW(make(with([&](auto& l1) { l1.data_fifo_address += pcie_alignment / 2; })));
+    // Regions too small for the metadata or the FIFO.
+    EXPECT_ANY_THROW(make(with([&](auto& l1) { l1.config_buffer_size -= 1; })));
+    EXPECT_ANY_THROW(make(with([&](auto& l1) { l1.data_fifo_size = kFifoSize - pcie_alignment; })));
+    // Overlapping regions: FIFO writes would overwrite the socket's counters.
+    EXPECT_ANY_THROW(make(with([&](auto& l1) { l1.config_buffer_address = l1.data_fifo_address; })));
+    // Outside allocatable L1.
+    EXPECT_ANY_THROW(make(with([&](auto& l1) { l1.config_buffer_address = 0; })));
+    EXPECT_ANY_THROW(make(with([&](auto& l1) {
+        l1.data_fifo_address = tt::align(static_cast<uint32_t>(mesh_device_->l1_size_per_core()), pcie_alignment);
+    })));
 }
 
 using H2DSocketStatsFixture = MeshDevice1x1Fixture;

@@ -133,6 +133,49 @@ public:
         H2DMode h2d_mode = H2DMode::HOST_PUSH);
 
     /**
+     * @brief L1 regions on a Tensix receiver core that the caller has already reserved for the socket.
+     *
+     * For callers that own their receiver core's L1 layout, e.g. one program that holds a stage once per mesh group,
+     * with each group's socket at the same addresses on its own chip. Both regions must lie in the core's allocatable
+     * L1, must not overlap, and must stay reserved for the life of the socket and of any connector attached to it.
+     */
+    struct ExternalL1Buffers {
+        uint32_t config_buffer_address;  ///< L1-aligned start of the socket's config buffer.
+        uint32_t config_buffer_size;     ///< Bytes reserved there; at least required_config_buffer_size().
+        uint32_t data_fifo_address;      ///< HOST_PUSH: PCIe-aligned start of the data FIFO. Unused in DEVICE_PULL.
+        uint32_t data_fifo_size;  ///< HOST_PUSH: bytes reserved there; at least fifo_size. Unused in DEVICE_PULL.
+    };
+
+    /**
+     * @brief Minimum size in bytes of the config region in an ExternalL1Buffers.
+     */
+    static uint32_t required_config_buffer_size(uint32_t l1_alignment);
+
+    /**
+     * @brief Constructs an H2DSocket for a Tensix receiver whose L1 the caller has reserved.
+     *
+     * Behaves as the standard constructor, except that the config buffer and, in HOST_PUSH, the data FIFO are the
+     * caller's regions in `l1`, so nothing is allocated on the device. In DEVICE_PULL the FIFO lives in pinned host
+     * memory as in the standard constructor. The socket exports like a standard one, and a connector attaches to it
+     * through connect() or connect_from_descriptor().
+     *
+     * All ranks sharing the mesh must construct the socket, with the same arguments. Only the rank owning recv_core
+     * maps host memory and may write or export the socket.
+     *
+     * @param mesh_device The mesh device containing the target core.
+     * @param recv_core The Tensix core (device + logical core) that receives data.
+     * @param fifo_size Size of the circular FIFO buffer in bytes. Must be non-zero and PCIe-aligned.
+     * @param l1 The caller's L1 regions on recv_core.
+     * @param h2d_mode Transfer mode: HOST_PUSH or DEVICE_PULL.
+     */
+    H2DSocket(
+        const std::shared_ptr<MeshDevice>& mesh_device,
+        const MeshCoreCoord& recv_core,
+        uint32_t fifo_size,
+        const ExternalL1Buffers& l1,
+        H2DMode h2d_mode);
+
+    /**
      * @brief Connects to an existing H2DSocket from another process.
      *
      * Waits for the flatbuffer descriptor exported by the owner, opens the named
