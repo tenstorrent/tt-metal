@@ -1769,3 +1769,4 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   precheck: false. Framework notes for the end-of-run curation: (a) a change task whose gate does not test the change
   passes empty on its precheck (use precheck: false; validate could warn for role tasks whose brief asks for a change);
   (b) `rerun` without --no-run gates every reset task.
+- 02:07 P1.3 PASS -> e09eb61a743, ACCEPTED (diff: #67047 moe_head packer drain in router_compute.cpp + the two NoC write drains, ~17 lines, CHANGELOG). STOP was results/P1.5a.json (left by my killed rerun, not the agent): reverted, resume.

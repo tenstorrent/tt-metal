@@ -1384,7 +1384,7 @@
   },
   "attempt": 1,
   "attempts": 0,
-  "duration_s": 3.5,
+  "duration_s": 4.1,
   "history": [
    {
     "reused": [
@@ -1431,12 +1431,39 @@
     "s": 3.5,
     "status": "PASS",
     "t": "2026-12-01T02:07:25"
+   },
+   {
+    "status": "STOPPED",
+    "t": "2026-12-01T02:07:30"
+   },
+   {
+    "attempt": 1,
+    "from": "STOPPED",
+    "role": "fix",
+    "status": "RESUMED",
+    "t": "2026-12-01T02:07:51"
+   },
+   {
+    "reused": [
+     "P1.3#test_determinism",
+     "P1.3#test_cross_branch",
+     "P1.3#test_packed_fast_tier",
+     "P1.3#test_skip_positions",
+     "P1.3#test_packed_walls",
+     "P1.3#test_no_rebuild"
+    ],
+    "s": 4.1,
+    "status": "PASS",
+    "t": "2026-12-01T02:09:44"
    }
   ],
-  "last_run": "2026-12-01T02:07:22",
+  "last_run": "2026-12-01T02:09:41",
   "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/P1.3.log",
   "rc": 0,
   "reason": [],
+  "review": [
+   "changed files outside the allowed paths (revert them): ['models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.5a.json']"
+  ],
   "role": "fix",
   "stamp": {
    "reused": [
@@ -1456,7 +1483,7 @@
     "P1.3#test_skip_positions": "44b394f42c2d4130"
    }
   },
-  "started": "2026-12-01T02:07:18",
+  "started": "2026-12-01T02:09:37",
   "status": "PASS",
   "units": {
    "P1.3#test_cross_branch": "PASS",
