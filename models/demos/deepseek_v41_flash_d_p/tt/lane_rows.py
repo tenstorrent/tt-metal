@@ -18,9 +18,10 @@ few cores (the rows a chip are few: 1024 TILE rows of 64 columns at most).
 NC.7 (OWNER 2026-11-27, native C++ port series): GluedRows runs as the native C++ op ttnn.chunk_program (kind glued
 rows: the kernel's common-value form, moved to ttnn/cpp/ttnn/operations/chunk_program/device/kernels/glued_rows.cpp)
 and takes several tables of one geometry in ONE program (``glued_rows_many``: the RoPE cos and sin of one start, the
-same pieces): no prepare_program / run_prepared on the call path. The Python prepared route stays reachable for the op
-test only (``GluedRows.route = "python"``, tests/native/test_native_chunk_programs.py). LaneRows (fixed-lane chunks)
-is not on the shipped path (no tt/ code makes a LaneStarts; NC.7 BREADCRUMBS) and stays a prepared program."""
+same pieces). P1.8 (OWNER 2026-12-01): the Python prepared route is gone with ttnn.bringup.prepare_program /
+run_prepared (``GluedRows._build`` keeps the program's Python descriptor). LaneRows (fixed-lane chunks) is not on the
+shipped path (no tt/ code makes a LaneStarts; NC.7 BREADCRUMBS): it runs its descriptor through main's ttnn.generic_op
+(built a call, the starts in its runtime args; the program cache keys its structure only)."""
 
 from __future__ import annotations
 
@@ -29,7 +30,6 @@ import torch
 import ttnn
 
 from .common import DRAM, SP_AXIS, TP_AXIS
-from .settings import settings
 
 NCORES = 4  # cores a chip (data movement; a [NCORES, 1] row from (0, 0))
 MAX_PIECES = 4
@@ -154,7 +154,7 @@ class LaneRows:
             ttnn.Shape([1, 1, self.R, self.width]), self.dtype, self.layout, self.mesh, DRAM
         )
 
-    def _build(self, table, out):
+    def _build(self, table, out, starts=(0, 0, 0, 0)):
         crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(NCORES - 1, 0))])
         ct = [self.page, self.ppu, self.batch, NCORES]
         for t in (table, self.const, out):
@@ -169,7 +169,7 @@ class LaneRows:
         rt = ttnn.RuntimeArgs()
         addrs = [int(table.buffer_address()), int(self.const.buffer_address()), int(out.buffer_address())]
         for k in range(NCORES):
-            rt[k][0] = addrs + [k, 0, 0, 0, 0]
+            rt[k][0] = addrs + [k] + [int(v) for v in starts]
         prog.kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=_KERNEL,
@@ -196,11 +196,7 @@ class LaneRows:
             assert s % self.unit == 0 and 0 <= s and s + lr <= int(table.shape[-2]), (s, lr, table.shape)
         out = self._out()
         io = [table, self.const, out]
-        if self._pp is None:
-            self._pp = ttnn.bringup.prepare_program(self._build(table, out), io, [(0, 4 + i) for i in range(4)])
-            want = NCORES * (3 + 4)  # (table, const, out and the 4 starts a core)
-            assert self._pp.patch_count == want, f"LaneRows: {self._pp.patch_count} patched slots, {want} expected"
-        ttnn.bringup.run_prepared(self._pp, io, [v // self.unit for v in vals])
+        ttnn.generic_op(io, self._build(table, out, [v // self.unit for v in vals]))  # (P1.8: main's generic_op)
         return out
 
 
@@ -313,8 +309,6 @@ class GluedRows:
     slices and the concat of tt/rope.glued_slices are keyed on each piece's rows). The same page copies (the table's
     rows, whole pages), one program for the mesh's SP rows (each its own row index, frozen)."""
 
-    route = "native"  # NC.7: "python" = the prepared route (tests/native/test_native_chunk_programs.py only)
-
     def __init__(self, mesh, table: ttnn.Tensor, n: int):
         self.mesh = mesh
         self.sp, self.tp = int(mesh.shape[SP_AXIS]), int(mesh.shape[TP_AXIS])
@@ -409,34 +403,7 @@ class GluedRows:
         return md
 
     def __call__(self, table: ttnn.Tensor, starts) -> ttnn.Tensor:
-        if self.route == "native":
-            return self.many([table], starts)[0]
-        vals = self._values([table], starts)
-        out = self._out()
-        io = [table, out]
-        # PB.9X (COMMON_VALUE_SLOTS=on): the pieces as common value slots (one patch a program, not one a core a chip)
-        common = settings.get("COMMON_VALUE_SLOTS") == "on" and _common_slots()
-        pp = self._pp.get(common) if isinstance(self._pp, dict) else None
-        if pp is None:
-            nv = self.sp * GWORDS
-            slots = [(0, COMMON_ARG | i) for i in range(nv)] if common else [(0, 4 + i) for i in range(nv)]
-            pp = ttnn.bringup.prepare_program(self._build(table, out, common), io, slots)
-            # (table, out a core; the values a core, or once a program)
-            want = self.sp * NCORES * 2 + (self.sp * nv if common else self.sp * NCORES * nv)
-            assert pp.patch_count == want, f"GluedRows: {pp.patch_count} patched slots, {want} expected"
-            if not isinstance(self._pp, dict):
-                self._pp = {}
-            self._pp[common] = pp
-        ttnn.bringup.run_prepared(pp, io, vals)
-        return out
-
-
-COMMON_ARG = 1 << 31  # (prepare_program: a runtime-arg index with bit 31 names a COMMON runtime arg)
-
-
-def _common_slots() -> bool:
-    """prepare_program's common value slots are built (its binding's docstring names them)."""
-    return "COMMON runtime arg" in (getattr(ttnn.bringup.prepare_program, "__doc__", "") or "")
+        return self.many([table], starts)[0]
 
 
 _GBY: dict = {}  # (id(mesh), table shape, dtype, layout, n) -> (mesh, GluedRows)
@@ -466,6 +433,4 @@ def glued_rows_many(tables, starts, n: int) -> list:
     hit = _GBY.get(key)
     if hit is None or hit[0] is not mesh:
         hit = _GBY[key] = (mesh, GluedRows(mesh, t0, n))
-    if hit[1].route != "native":
-        return [hit[1](t, starts) for t in tables]
     return hit[1].many(tables, starts)

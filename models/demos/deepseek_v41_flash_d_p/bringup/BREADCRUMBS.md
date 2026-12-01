@@ -1224,3 +1224,81 @@
   (mesh only): `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh
   --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_p17_moe_block_fork.py"` (likewise
   test_p17_moe_plan.py, test_p17_x_pieces.py, test_moe_head_scatter_columns.py).
+
+## P1.8 (perf, attempt 1): the last Python prepared programs to native C++; the prepared-program mechanism removed
+
+- Expected saving a chunk (perf_guide section 2; written after the survey, before the gate): device 0, host ~0 on the
+  shipped single and packed paths. Every program that ran through prepare_program / run_prepared on them was already
+  native (NC.1-NC.9). What was left ran only in a diagnostic (gather_hide.Stamps, the packed walls' profiled run:
+  ~43 -> ~17 us a stamp) or at slot allocation (served.zero_fill). Gain: the mechanism is gone, not milliseconds.
+- Survey (brief items 1-4; settings read from tt/settings.py and the gate commands; "runs" = on the default single
+  path or under the packed gate switches):
+  - (1) tt/host_alloc._alloc_arena_kept (k3.prepared_generic_op arena zero): NOT shipped. host_alloc.install_moe is
+    called only from tt/moe_block_adapter.TtMoEBlockLayer.block (MOE_BLOCK_SRC=carried); the default block runs
+    moe_block_v2_adapter on the C++ ttnn.bringup.moe_block (DS41-401). Now main's ttnn.generic_op.
+  - (2) gather_hide: Stamps RUNS in the gate (test_packed_walls warm_stamps / stamps with history_gather.TRACE on):
+    PORTED, ttnn.chunk_program kind STAMP (kernel verbatim, kernels/stamp.cpp; consts [x, y], io [slots], values
+    [slot]). owned_gather / packed_glued GluedSend: native since NC.3 / NC.7; only their test-only Python routes left:
+    deleted. packed_glued.ChipRows: not shipped (NC.7: chip-aligned lanes, one pass, unphased): main's generic_op.
+  - (3) glued_derive: native since NC.7 on every shipped call; the Python route was test-only: deleted.
+  - (4) others: served._zero_fill_capped (prepared_generic_op of main's DRAMZeroFill descriptor) RUNS at every served
+    slab allocation (alloc_served, compressor fp8 rows), load / slot time only. On every box's default
+    (dm_grid None since P1.4) its grid is the whole grid, i.e. exactly DRAMZeroFill.op: zero_fill calls main's op now;
+    DM_GRID=capped keeps the capped descriptor on main's generic_op. Not ported to C++: it is main's own Python
+    micro-op, never per chunk (host 90 us vs 45 us prepared, once a slab). tt/tail_send (DECODER_SKIP=replay128),
+    lane_rows.LaneRows (no LaneStarts made), engram_device (ENGRAM_DEVICE=off), weighted_combine (off; already plain
+    generic_op): main's generic_op. tt/prepared_tail.py + tt/perf_prepared_all.py (MOE_BLOCK_SRC=carried,
+    PREPARED_ALL): deleted; PREPARED_ALL / TAIL_A2A_PREPARED / CKV_BFP4_PREPARED retired to their only value "off"
+    (descriptions say so). ckv_bfp4 / bfp_round (fork): not shipped (INDEX_K_SOURCE=served: no k8 / _keys round;
+    ROPE_CHAINS=on: no query round; WINDOW_KV_FORMAT=bf16_tiles: no window pack; POS_DYNAMIC=on: history packs via
+    ckv_bfp4_rows): their `prepared` option is accepted and ignored (main's generic_op). The page_copy, lane_rows
+    GluedRows, owned_gather, window_send, snapshot_send (3 forms), packed_glued GluedSend Python routes (`route =
+    "python"`): deleted; each `_build` stays as the program's Python descriptor (Stamps._build takes the slot).
+  - Proof that nothing on a gated path still uses the mechanism: ttnn.bringup.prepare_program / run_prepared are
+    tombstones that raise (below), so any remaining call fails the gate's own units (single: determinism,
+    cross_branch; packed: skip_positions, packed_walls (with stamps), no_rebuild).
+- Hand port, not native_migrate (NATIVE_PORT_RULES, "if the tool cannot"; DS41-400): Stamps is a model class with a
+  value slot and no op package; it is 1 kernel on 1 core, added as a 7th kind to the NC.7 hand-ported
+  ttnn.chunk_program. No separate checkout made (nothing to remove).
+- Removed: ttnn/ttnn/bringup/prepared_program's C++ op (prepared_program.cpp / .hpp, device/, nanobind, CMake, tests)
+  and its registration in bringup_nanobind.cpp; the forks' test-only `generic/` pre-port copies (grouped_matmul,
+  fp8_rows, pair_pool, block_select, ckv_bfp4, fabric_reduce_scatter). Left on purpose: (a) ttnn.bringup.prepare_program
+  / run_prepared as tombstones that raise (ttnn/ttnn/bringup/__init__.py), because tests/fresh_common.PrepCount (the
+  no-rebuild / skip / walls gates) and common/bringup/testing/fork_capture.py set them by name (DS41-431); they now
+  count 0; (b) ttnn.bringup.prepared_program.generic_op = main's ttnn.generic_op, an import alias for modules outside
+  this task's paths that import it at load: models/demos/deepseek_v3_d_p/tt/moe/tt_k3_token_split_moe.py (another
+  model) and models/demos/moe_block/tt/tail_a2a.py.
+- Now raise (outside the allowed paths or old probes, none on a shipped path; owner to retire): models/demos/moe_block
+  fused_head / tail_engine / tail_a2a(prepared=True) (MOE_BLOCK_SRC=carried only); flat_routed_expert_ttnn
+  tests/weighted_case.py, tests/microbench/test_gu_matmul_bench.py; tests/woa/test_woa_probe.py,
+  tests/perf/test_ckv_rows_host.py. The NC.1-NC.7 op tests' reference side is gone: tests/native/test_native_lowbit.py,
+  test_native_block_select.py, test_native_reduce_scatter.py, tests/woa/test_gmm_native_layer.py import the deleted
+  `generic/` modules; test_native_sends.py / test_native_chunk_programs.py set `route = "python"`, which no class
+  reads now (they would compare native with native). Their results stand in results/NC.*_layer.md; retire or
+  re-point them (owner).
+- generic_op (ttnn/cpp/ttnn/operations/generic, nanobind): prepared_program used only compute_program_descriptor_hash,
+  which main has; no branch edit existed for it, so none was removed. Kept edits vs main (#63251 = 75f9b7ce8e8, after
+  this branch's base d8954a394ca), each with why: results/P1.8_report.md "generic_op".
+- Op test tests/native/test_native_p18.py (BATCH_SHARED, BATCH_LAYERS none; held mesh, 0 model loads, ~2 s): stamps
+  (compute / gather core) and zero fill (snapshot slab bf16, fp8 rows uint8), mismatch / repeat / cache growth 0.
+  Host a call: stamp native 16.7-20.8 us vs 43.2-43.6 prepared (route before) vs 66-90 plain generic_op; zero fill
+  main's DRAMZeroFill.op 90-98 us vs 45 prepared (slot allocation only).
+- Cores (rule 18, no matmul): stamp 1 core ((0, 0) or (12th column, 0)), as before; zero fill the whole grid (data
+  movement), as on every box's default since P1.4.
+- Rule 20, per-chunk values touched: the stamp's slot (a runtime arg of ttnn.chunk_program, rewritten on a cache hit;
+  growth 0 over 16 new slots). ChipRows / LaneRows / TailSend / engram (off paths) now put their per-call values in
+  runtime args of a descriptor through main's generic_op (key = structure; no rebuild of a program, a descriptor
+  build on the host each call, off path). Nothing new on the host of the shipped paths.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.8 --spec $BRINGUP_SPEC --check`; op test:
+  `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh
+  --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/native/test_native_p18.py"`; build:
+  `cmake build_Release && cmake --build build --target install` (the bringup CMake globs its subfolders).
+- Gate `gate P1.8 --check`: PASS (1140 s; 2 runner model loads): cross_branch 0 of 91 records differ from P1.7
+  (bit-identical, as expected: the same programs), determinism 0.0, program builds after warm-up 0 on every path
+  (serving, single8192, one4k / one1600, lanes 4x2k / 4x1600s / 2x3k / 6mix), walls all positive; the walls'
+  profiled runs ran the native stamps. phase1_compare P1.7 -> P1.8 (device ms, slowest chip): single -1.9..+0.8, 4x2k
+  -2.8..+1.4, 4x1792s -1.1..+0.4; its two flags are not this change: single p262144 +0.8 = experts 36.74 -> 37.38
+  (untouched), 4x2k p1024000 +1.4 = history_gather 0.66 -> 3.54 (the pre-existing one-rung-a-run spike the owner
+  queued after Phase 1). No `orchestrator measure`: ab_mode none and no switch can bring the removed mechanism back.
+- pre-commit: clean on the changed files except check-models-do-not-import-tests, which fails on files this step did
+  not touch (tests/test_expert_x_pieces.py, moe_block_main/tests/test_moe_block_models.py; repo-wide hook).

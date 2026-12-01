@@ -23,9 +23,9 @@ the engram hash, owner decision).
 
 NC.7 (OWNER 2026-11-27, native C++ port series): PageCopy, IdsReorder and GluedIdsReorder run as the native C++ op
 ttnn.chunk_program (ttnn/cpp/ttnn/operations/chunk_program: the same kernels, moved verbatim to device/kernels; the
-constants of each instance made once into a plan): no prepare_program / run_prepared on the call path. The Python
-prepared route stays reachable for the op test only (``<class>.route = "python"``,
-tests/native/test_native_chunk_programs.py)."""
+constants of each instance made once into a plan). P1.8 (OWNER 2026-12-01): the Python prepared route is gone with
+ttnn.bringup.prepare_program / run_prepared; each class's ``_build`` keeps the Python descriptor of its program (the
+kernels' reference: ttnn.generic_op runs it)."""
 
 from __future__ import annotations
 
@@ -157,8 +157,6 @@ def _core_range():
 class PageCopy:
     """One (source geometry, destination geometry) pair's prepared program (``page_copy``)."""
 
-    route = "native"  # NC.7: "python" = the prepared route (tests/native/test_native_chunk_programs.py only)
-
     def __init__(self, mesh, src: ttnn.Tensor, dst: ttnn.Tensor):
         self.mesh = mesh
         self.page = _page_bytes(src)
@@ -204,17 +202,10 @@ class PageCopy:
         self, src: ttnn.Tensor, dst: ttnn.Tensor, s0: int, d0: int, n: int, nb: int = 1, ss: int = 0, ds: int = 0
     ) -> None:
         io = [src, dst]
-        if self.route == "native":
-            plan = getattr(self, "_nplan", None)  # (DS41-353: a held instance from before a reload has none)
-            if plan is None:
-                plan = self._nplan = native_plan(self.mesh, K_PAGE_COPY, [self.page, self.batch, NCORES])
-            ttnn.chunk_program(io, plan, [int(s0), int(d0), int(n), int(nb), int(ss), int(ds)])
-            return
-        if self._pp is None:
-            self._pp = ttnn.bringup.prepare_program(self._build(src, dst), io, [(0, 3 + i) for i in range(6)])
-            want = NCORES * 8  # (src, dst and the 6 values a core)
-            assert self._pp.patch_count == want, f"PageCopy: {self._pp.patch_count} patched slots, {want} expected"
-        ttnn.bringup.run_prepared(self._pp, io, [int(s0), int(d0), int(n), int(nb), int(ss), int(ds)])
+        plan = getattr(self, "_nplan", None)  # (DS41-353: a held instance from before a reload has none)
+        if plan is None:
+            plan = self._nplan = native_plan(self.mesh, K_PAGE_COPY, [self.page, self.batch, NCORES])
+        ttnn.chunk_program(io, plan, [int(s0), int(d0), int(n), int(nb), int(ss), int(ds)])
 
 
 def _geo(t: ttnn.Tensor) -> tuple:
@@ -362,8 +353,6 @@ class IdsReorder:
     """POS_DYNAMIC=on: the engine's device input -> each chip's natural-order embedding ids, on the device (module
     docstring). One gather output allocated at first use (load-time shaped), one prepared program for every start."""
 
-    route = "native"  # NC.7: "python" = the prepared route (tests/native/test_native_chunk_programs.py only)
-
     def __init__(self, mesh, chunk: int, vocab: int):
         self.mesh = mesh
         self.sp, self.tp = int(mesh.shape[SP_AXIS]), int(mesh.shape[TP_AXIS])
@@ -452,19 +441,10 @@ class IdsReorder:
         s = int(start)
         iu, cs = (s % self.w) // 32, (s // self.w) % self.sp
         vals = [iu, cs, max(0, min(int(valid), self.chunk))]
-        if self.route == "native":
-            plan = getattr(self, "_nplan", None)  # (DS41-353: a held instance from before a reload has none)
-            if plan is None:
-                plan = self._nplan = native_plan(self.mesh, K_IDS, [self.w // 32, self.sp, self.vmax])
-            ttnn.chunk_program(io, plan, vals)
-        else:
-            if self._pp is None:
-                self._pp = ttnn.bringup.prepare_program(self._build(src, out), io, [(0, 2), (0, 3), (0, 4)])
-                want = self.sp * 5  # (src, dst and the 3 values, a core a mesh row)
-                assert (
-                    self._pp.patch_count == want
-                ), f"IdsReorder: {self._pp.patch_count} patched slots, {want} expected"
-            ttnn.bringup.run_prepared(self._pp, io, vals)
+        plan = getattr(self, "_nplan", None)  # (DS41-353: a held instance from before a reload has none)
+        if plan is None:
+            plan = self._nplan = native_plan(self.mesh, K_IDS, [self.w // 32, self.sp, self.vmax])
+        ttnn.chunk_program(io, plan, vals)
         if src is not self._gat and src is not inp:
             ttnn.deallocate(src)
         return out
@@ -551,8 +531,6 @@ class GluedIdsReorder:
     the header (no per-chunk value from the host). Pad rows and ids past the vocabulary -> vocab - 1 (the host path's
     clamp, tt/model._host_emb_ids). One prepared program for every layout (a PREFILL_END value)."""
 
-    route = "native"  # NC.7: "python" = the prepared route (tests/native/test_native_chunk_programs.py only)
-
     def __init__(self, mesh, chunk: int, vocab: int, hdr: int, block: int, align: int = 0):
         self.mesh = mesh
         self.align = int(align)  # PB.9G: chip-aligned lanes (engine row = model row: no gather)
@@ -620,21 +598,13 @@ class GluedIdsReorder:
             ttnn.Shape([1, self.w]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM
         )
         io = [src, out]
-        if self.route == "native":
-            if getattr(self, "_nplans", None) is None:  # (DS41-353: a held instance from before a reload)
-                self._nplans = {}
-            plan = self._nplans.get(bool(cap))
-            if plan is None:
-                ct = [self.w, self.sp, self.vmax, self.hdr, self.block, int(bool(cap)), self.align]
-                plan = self._nplans[bool(cap)] = native_plan(self.mesh, K_GLUED_IDS, ct)
-            ttnn.chunk_program(io, plan, [])
-            if src is not self._gat and src is not inp:
-                ttnn.deallocate(src)
-            return out
-        pp = self._pps.get(bool(cap))
-        if pp is None:
-            pp = self._pps[bool(cap)] = ttnn.bringup.prepare_program(self._build(src, out, bool(cap)), io, [])
-        ttnn.bringup.run_prepared(pp, io)
+        if getattr(self, "_nplans", None) is None:  # (DS41-353: a held instance from before a reload)
+            self._nplans = {}
+        plan = self._nplans.get(bool(cap))
+        if plan is None:
+            ct = [self.w, self.sp, self.vmax, self.hdr, self.block, int(bool(cap)), self.align]
+            plan = self._nplans[bool(cap)] = native_plan(self.mesh, K_GLUED_IDS, ct)
+        ttnn.chunk_program(io, plan, [])
         if src is not self._gat and src is not inp:
             ttnn.deallocate(src)
         return out

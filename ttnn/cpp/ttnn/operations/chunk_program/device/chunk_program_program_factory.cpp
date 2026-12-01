@@ -449,6 +449,30 @@ ProgramDescriptor owned_send(
     return prog;
 }
 
+// ---------------------------------------------------------------------------------------------------------- stamp
+// P1.8 consts: [x, y] (the core); io [slots: [1, 1, SLOTS, 16] uint32 DRAM]; values [slot]: the chip's wall clock
+// (lo, hi) into slot ``slot`` (64 B pages), from core (x, y) (tt/gather_hide.Stamps._build: a 64 B CB, the kernel
+// verbatim; diagnostic)
+ProgramDescriptor stamp(
+    const ChunkPlan& p,
+    const std::vector<Tensor>& io,
+    const std::vector<uint32_t>& values,
+    std::vector<SlotRef>& slots) {
+    const uint32_t x = p.consts.at(0), y = p.consts.at(1);
+    const CoreRangeSet crs = rect(x, y, x, y);
+    ProgramDescriptor prog;
+    prog.cbs.push_back(byte_cb(64, crs));
+    std::vector<uint32_t> ct;
+    append_accessor(ct, io.at(0));
+    KernelDescriptor k = dm_kernel("stamp.cpp", crs, ct);
+    Args a{.kernel = 0, .core = CoreCoord{x, y}, .io = io, .values = values, .slots = slots, .a = {}};
+    a.io_addr(0);
+    a.value(0);
+    a.emit(k);
+    prog.kernels.push_back(std::move(k));
+    return prog;
+}
+
 }  // namespace
 
 ProgramDescriptor ChunkProgramProgramFactory::create_descriptor(
@@ -468,6 +492,7 @@ ProgramDescriptor ChunkProgramProgramFactory::create_descriptor(
         case ChunkKind::DERIVE: return derive(p, io, attrs.values, q, slots);
         case ChunkKind::OWNED_SEND: return owned_send(p, io, attrs.values, q, slots);
         case ChunkKind::PAGE_MULTI: return page_multi(p, io, attrs.values, slots);
+        case ChunkKind::STAMP: return stamp(p, io, attrs.values, slots);
     }
     TT_THROW("chunk_program: unknown kind {}", static_cast<uint32_t>(p.kind));
 }
@@ -485,6 +510,7 @@ ChunkProgramMeshWorkloadFactory::cached_mesh_workload_t ChunkProgramMeshWorkload
     switch (p.kind) {
         case ChunkKind::PAGE_COPY:
         case ChunkKind::PAGE_MULTI:
+        case ChunkKind::STAMP:
             ranges.emplace_back(ttnn::MeshCoordinate(0, 0), ttnn::MeshCoordinate(R - 1, C - 1));
             break;
         case ChunkKind::GLUED_ROWS:

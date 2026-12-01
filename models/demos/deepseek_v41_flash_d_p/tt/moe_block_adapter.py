@@ -325,10 +325,6 @@ class TtMoEBlockLayer:
                 dtypes=self.dtypes,
                 options=block_options(self.mesh, own_rows=self.own_rows, one_arena=self.one_arena),
             )
-            if settings.get("PREPARED_ALL") == "on":  # (P.14: the fused tail keyed on shapes, addresses patched)
-                from .prepared_tail import install
-
-                install(blk)
             host_alloc.install_moe(blk)  # HOST_ALLOC=on (P.15): the exchange's arena probe is the call's arena
             hit = _BLOCKS[key] = (self.mesh, blk)
             if res is not None:  # (P.31: every persistent word of this block inside the reservation, none below it)

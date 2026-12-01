@@ -14,8 +14,9 @@ rows; rows not written keep their values): piece p = rows a + 32 p .. + 32 (one 
 multiples of 32, so a piece lies on one source and one destination chip) goes from chip (a + 32 p) // R, tile row
 ((a + 32 p) % R) / 32, to chip (32 p) // Rt, tile row ((32 p) % Rt) / 32.
 
-One program a (a, pieces) pattern, built once and dispatched prepared (ttnn.bringup.prepare_program / run_prepared,
-OV-23): only the two tensors' addresses change between calls. Per chip, one core per first fabric hop its pieces take
+One program a (a, pieces) pattern; P1.8 (OWNER 2026-12-01: the prepared dispatch is gone; DECODER_SKIP=replay128 is not
+a shipped path): its descriptor goes through main's ttnn.generic_op, kept a (a, pieces, addresses) and rebuilt only
+when the two tensors' addresses change (the program cache keys the structure only). Per chip, one core per first fabric hop its pieces take
 (tt-metal's dimension-order routes, Y then X: ttnn.bringup.combine_rf.sparse_combine_l1.route; never two connections
 to one router channel, DS41-118), and one core for its local pieces (source = destination chip: NoC copies). A remote
 piece is written page by page in packets of whole 64 B lines (the fabric's payload size), its last packet carrying an
@@ -248,14 +249,10 @@ class TailSend:
             src.shape,
             dst.shape,
         )
-        key = (int(a), -(-int(n) // 32))
-        hit = self._pp.get(key)
-        io = [src, dst]
-        if hit is None:
-            md, cores = self._build(src, dst, int(a), int(n))
-            pp = ttnn.bringup.prepare_program(md, io)
-            # one source and one destination slot a core: anything else matched a frozen value
-            assert pp.patch_count == 2 * cores, f"tail send: {pp.patch_count} patched slots, {cores} cores"
-            hit = self._pp[key] = pp
-        # (looked up on ttnn.bringup at each call: the bring-up capture wraps run_prepared, F201)
-        ttnn.bringup.run_prepared(hit, io)
+        key = (int(a), -(-int(n) // 32), int(src.buffer_address()), int(dst.buffer_address()))
+        md = self._pp.get(key)
+        if md is None:
+            if len(self._pp) >= 64:
+                self._pp.pop(next(iter(self._pp)))
+            md = self._pp[key] = self._build(src, dst, int(a), int(n))[0]
+        ttnn.generic_op([src, dst], md)

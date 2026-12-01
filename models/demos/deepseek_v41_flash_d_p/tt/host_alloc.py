@@ -191,8 +191,6 @@ def tail_out(mesh, chunk: int):
 def _alloc_arena_kept(self, zero=True):
     """TtK3TokenSplitMoE.alloc_arena (models/demos/deepseek_v3_d_p/tt/moe/tt_k3_token_split_moe.py) with the arena the
     last ``arena_fits`` probe kept, when there is one; the rest of its body unchanged."""
-    from models.demos.deepseek_v3_d_p.tt.moe import tt_k3_token_split_moe as k3
-
     arena = self.__dict__.pop("_kept_probe", None)
     if arena is None:
         return type(self).alloc_arena(self, zero)
@@ -204,8 +202,8 @@ def _alloc_arena_kept(self, zero=True):
         self._desc_arena = arena
     elif not self.routed_only:
         self.desc = self.combine.rebind(arena)
-    if zero:
-        k3.prepared_generic_op([arena, self.words], self.zero_desc)
+    if zero:  # (P1.8: main's ttnn.generic_op; the prepared dispatch is gone; MOE_BLOCK_SRC=carried only)
+        ttnn.generic_op([arena, self.words], self.zero_desc)
     return arena
 
 

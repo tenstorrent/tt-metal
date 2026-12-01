@@ -75,6 +75,7 @@ STATS = {"regions": 0, "prefetch": 0, "tails": 0, "flushed": 0}  # since load (d
 LAST_PLAN: dict = {}  # PB.6L (diagnostic): the last packed chunk's piece plan (regions, unplaced, cover)
 LOG: list = []  # (diagnostic, with history_gather.TRACE on) per region: (lanes of its gathers, [(kind, slot), ...])
 
+K_STAMP = 7  # P1.8: ttnn.chunk_program's STAMP kind (chunk_program_device_operation_types.hpp)
 _STAMP_KERNEL = r"""
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -101,7 +102,9 @@ void kernel_main() {
 
 class Stamps:
     """(diagnostic) The chip wall clock into slot ``i`` of a [1, 1, SLOTS, 16] uint32 DRAM buffer, every chip, from one
-    core of sub-device 0 (``compute``) or 1 (``gather``): one prepared program each, the slot a per-run value."""
+    core of sub-device 0 (``compute``) or 1 (``gather``): one native program each (P1.8: ttnn.chunk_program kind STAMP,
+    the kernel above verbatim in chunk_program/device/kernels/stamp.cpp), the slot a runtime value. ``_build`` is the
+    Python descriptor of the same program (tests/native/test_native_p18.py's reference through ttnn.generic_op)."""
 
     SLOTS = 4096
 
@@ -114,7 +117,7 @@ class Stamps:
         self.cores = {"compute": (0, 0), "gather": (g.x - 1, 0)}
         self._pp = {}
 
-    def _build(self, core):
+    def _build(self, core, slot: int = 0):
         sp, tp = tuple(self.mesh.shape)
         crs = _rect(core[0], core[1], core[0], core[1])
         prog = ttnn.ProgramDescriptor()
@@ -124,7 +127,7 @@ class Stamps:
             )
         ]
         rt = ttnn.RuntimeArgs()
-        rt[core[0]][core[1]] = [int(self.buf.buffer_address()), 0]
+        rt[core[0]][core[1]] = [int(self.buf.buffer_address()), int(slot)]
         prog.kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=_STAMP_KERNEL,
@@ -143,12 +146,14 @@ class Stamps:
 
     def __call__(self, where: str) -> int:
         """Stamp now (in queue order) from ``where``'s core; returns the slot."""
-        pp = self._pp.get(where)
-        if pp is None:
-            pp = self._pp[where] = ttnn.bringup.prepare_program(self._build(self.cores[where]), [self.buf], [(0, 1)])
+        plan = self._pp.get(where)
+        if plan is None:
+            from .page_copy import native_plan
+
+            plan = self._pp[where] = native_plan(self.mesh, K_STAMP, list(self.cores[where]))
         i = self.n % self.SLOTS
         self.n += 1
-        ttnn.bringup.run_prepared(pp, [self.buf], [i])
+        ttnn.chunk_program([self.buf], plan, [i])
         return i
 
     def read(self) -> list:

@@ -64,24 +64,25 @@ def alloc_served(
 
 
 def zero_fill(t: ttnn.Tensor) -> None:
-    """Every page of device tensor ``t`` (ROW_MAJOR or TILE, any memory layout) zeroed: DRAMZeroFill.op; where the
-    Galaxy cap applies (FIX.15), its prepared form on dm_grid (P1.4: data movement, the whole grid; DM_GRID=capped:
-    MAX_WORKER_CORES' grid as before)."""
+    """Every page of device tensor ``t`` (ROW_MAJOR or TILE, any memory layout) zeroed: main's DRAMZeroFill.op (the
+    device's whole grid; data movement, P1.4: every box's default, the Galaxy's too, dm_grid None). DM_GRID=capped
+    (not default): the same kernel on MAX_WORKER_CORES' grid (``_zero_fill_capped``). Load / slot-allocation time
+    only (alloc_served, the compressor's buffers), never per chunk. P1.8: the prepared dispatch is gone; the program
+    is main's own Python micro-op on main's plain ttnn.generic_op."""
     from models.demos.deepseek_v3_b1.micro_ops.dram_zero_fill.op import DRAMZeroFill
 
     mesh = t.device()
-    if max_grid(mesh) is None:
+    grid = dm_grid(mesh) if max_grid(mesh) is not None else None
+    if grid is None:
         DRAMZeroFill.op(t)
     else:
-        _zero_fill_capped(t, dm_grid(mesh) or mesh.compute_with_storage_grid_size())
+        _zero_fill_capped(t, grid)
 
 
 def _zero_fill_capped(t: ttnn.Tensor, grid: ttnn.CoreCoord) -> None:
-    """DRAMZeroFill.op (models/demos/deepseek_v3_b1/micro_ops/dram_zero_fill/op.py) on ``grid`` (FIX.15,
-    MAX_WORKER_CORES: the op takes the device's whole grid, 120 cores on a Galaxy; its kernel partitions the pages over
-    whatever rectangle it is given). The same kernel, CB and arguments; dispatched prepared (OV-23)."""
-    from ttnn.bringup.prepared_program import generic_op as prepared_generic_op
-
+    """DRAMZeroFill.op (models/demos/deepseek_v3_b1/micro_ops/dram_zero_fill/op.py) on ``grid`` (DM_GRID=capped:
+    MAX_WORKER_CORES; the op takes the device's whole grid; its kernel partitions the pages over whatever rectangle it
+    is given). The same kernel, CB and arguments, through main's ttnn.generic_op (P1.8)."""
     from models.demos.deepseek_v3_b1.micro_ops.dram_zero_fill import op as zf
 
     page_size, total_pages = t.buffer_aligned_page_size(), t.buffer_num_pages()
@@ -114,7 +115,7 @@ def _zero_fill_capped(t: ttnn.Tensor, grid: ttnn.CoreCoord) -> None:
     rows, cols = tuple(t.device().shape)
     md = ttnn.MeshProgramDescriptor()
     md[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(rows - 1, cols - 1))] = desc
-    prepared_generic_op([t, t], md)
+    ttnn.generic_op([t, t], md)
 
 
 class CacheSlab:

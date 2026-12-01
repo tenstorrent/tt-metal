@@ -58,3 +58,10 @@ PB.BM (OWNER 2026-11-21: indexer top-k by exact block-max pre-selection).
   32.2; device equal (gather 246 us, strip 118 us at 256 x 16384).
 - Files: block_select.py, kernels/ -> ttnn/cpp/ttnn/operations/{block_gather,block_keys,block_max_bf16}, generic/ (new,
   test only), README.md; ../INDEX.md; ttnn/cpp/ttnn-nanobind/__init__.cpp, ttnn/cpp/ttnn/operations/CMakeLists.txt.
+
+### P1.8: the pre-port Python route removed (2026-12-01)
+- What: `generic/` (the pre-port Python prepared route, kept for the NC op tests only) deleted.
+- Why: owner 2026-12-01, deepseek_v41_flash_d_p P1.8: the prepared-program mechanism (ttnn.bringup.prepare_program /
+  run_prepared) is removed; that route ran through it. The native C++ op is unchanged.
+- Needed by: none (tests that compared against it: deepseek_v41_flash_d_p tests/native/test_native_block_select.py, tests/woa (NC.1 only)).
+- Files: generic/ (deleted), README.md

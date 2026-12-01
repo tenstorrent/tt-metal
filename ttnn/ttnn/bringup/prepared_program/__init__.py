@@ -1,31 +1,22 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""generic_op through a prepared program (ttnn.bringup.prepare_program / run_prepared, prepared_program.hpp).
+"""RETIRED (deepseek_v41_flash_d_p P1.8, owner 2026-12-01): the prepared-program mechanism (ttnn.bringup.prepare_program
+/ run_prepared, its C++ op) is removed; Python-built programs migrate to native C++ ops.
 
-generic_op(io_tensors, mesh_program_descriptor) re-applies every runtime arg of every core of every chip from the
-descriptor on each program-cache hit. A call site that keeps its descriptor object across calls (rebuilding it only
-when its structure or the addresses it embeds outside io_tensors change) can call this generic_op instead: the
-descriptor is prepared the first time this object is seen, and each call patches only the runtime args holding an
-io tensor's address and the CBs an io tensor backs. The contract is prepared_program.hpp's: every per-call tensor a
-kernel addresses is in io_tensors, at the same positions; a descriptor object is not mutated after its first call."""
+What is left is an import alias, nothing prepared: ``generic_op`` IS main's ``ttnn.generic_op``. It stays only because
+modules outside the bring-up's paths still import ``ttnn.bringup.prepared_program.generic_op`` at module load
+(models/demos/deepseek_v3_d_p/tt/moe/tt_k3_token_split_moe.py, models/demos/moe_block/tt/tail_a2a.py; and the
+combine_rf example copy): they keep importing and run on main's plain generic_op. Delete this folder when they import
+ttnn.generic_op themselves (README.md)."""
 
 import ttnn
 
-_CAP = 512  # (prepared descriptors kept: a call site that builds a new descriptor every call only cycles this)
-_prepared = {}  # id(descriptor) -> (descriptor, prepared): the descriptor kept alive so its id is not reused
-
 
 def generic_op(io_tensors, mesh_program_descriptor):
-    """ttnn.generic_op(io_tensors, mesh_program_descriptor), dispatched as a prepared program."""
-    entry = _prepared.get(id(mesh_program_descriptor))
-    if entry is None or entry[0] is not mesh_program_descriptor:
-        if len(_prepared) >= _CAP:
-            _prepared.pop(next(iter(_prepared)))
-        entry = (mesh_program_descriptor, ttnn.bringup.prepare_program(mesh_program_descriptor, io_tensors))
-        _prepared[id(mesh_program_descriptor)] = entry
-    return ttnn.bringup.run_prepared(entry[1], io_tensors)
+    """main's ttnn.generic_op(io_tensors, mesh_program_descriptor) (P1.8: no prepared dispatch any more)."""
+    return ttnn.generic_op(io_tensors, mesh_program_descriptor)
 
 
 def clear():
-    _prepared.clear()
+    """(no cache any more)"""

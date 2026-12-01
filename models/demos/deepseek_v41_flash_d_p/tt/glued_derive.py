@@ -35,8 +35,8 @@ DRAM-interleaved outputs, the section switches as defines). ``Derive.begin`` run
 header, every value-free section (keep, ckeep, idx: no per-call value) that an earlier chunk made, each on its own
 cores (the same kernel and bytes); a section first met mid-chunk (warm-up) runs alone and joins the begin program from
 the next chunk on; region and srv take per-call values from the host's chunk state (the masked carries of a layer,
-which segments write) and run alone at their call. The Python prepared route stays reachable for the op test only
-(``Derive.route = "python"``, tests/native/test_native_chunk_programs.py).
+which segments write) and run alone at their call. P1.8 (OWNER 2026-12-01): the Python prepared route is gone with
+ttnn.bringup.prepare_program / run_prepared (``Derive._build`` keeps a section's Python descriptor).
 """
 
 from __future__ import annotations
@@ -470,8 +470,6 @@ def _twin(okey: tuple):
 class Derive:
     """The per-chunk derive programs of a mesh (persistent outputs; ``begin`` a chunk, then each output on first use)."""
 
-    route = "native"  # NC.7: "python" = the prepared route (tests/native/test_native_chunk_programs.py only)
-
     def __init__(self, mesh, chunk: int, block: int, align: int = 0):
         self.mesh = mesh
         self.align = int(align)  # PB.9G: rows a chip of chip-aligned lanes (0: back to back)
@@ -513,7 +511,7 @@ class Derive:
         if getattr(self, "_fused", None) is None:  # (DS41-353: a held instance from before a reload)
             self._fused, self._nplans = [], {}
             self.stats.setdefault("begin_runs", 0)
-        if self.route == "native" and self._fused:  # NC.7: every value-free section in ONE program
+        if self._fused:  # NC.7: every value-free section in ONE program
             self._run_native(list(self._fused), [])
             for okey in self._fused:
                 self._ran[okey] = ()
@@ -694,37 +692,16 @@ class Derive:
         if self._ran.get(okey) == values:  # (made this chunk with these values; another value set rewrites it)
             return outs
         assert self.hdr is not None, "glued_derive: no chunk header (Derive.begin)"
-        if self.route == "native":
-            self._run_native([okey], list(values))
-            if kind in _VALUE_FREE and okey not in self._fused:  # (from the next chunk on: in the begin program)
-                self._fused.append(okey)
-                twin = _twin(okey)
-                if twin is not None and twin not in self._fused:
-                    # (rule 20: a plain indexer's block pre-selection is a host decision on the chunk's key count
-                    # (indexer.use_block_select); registering both forms at once keeps the begin program's section
-                    # set, and so its program, the same when a long request crosses the threshold after warm-up)
-                    self._outputs(*twin)
-                    self._fused.append(twin)
-            self._ran[okey] = values
-            self.stats["runs"] += 1
-            return outs
-        hdr_t, hoff = self.hdr
-        hpage = _page_bytes(hdr_t)
-        io = [hdr_t] + outs
-        key = (kind, params, hpage, tuple(ttnn.TensorAccessorArgs(hdr_t).get_compile_time_args()))
-        if kind == "ckeep":  # (PB.GAP: the batched ckeep kernel or the old one, PACKED_CWRITE_FAST)
-            key += (cwrite_fast(),)
-        pp = self._pps.get(key)
-        if pp is None:
-            md, slots = self._build(kind, params, hdr_t, hpage, outs)
-            pp = self._pps[key] = (ttnn.bringup.prepare_program(md, io, slots), len(slots))
-        vals = [int(hoff)]
-        if kind == "region":
-            vals.append(int(values[0]))
-        elif kind == "srv":
-            vals += list(values) + [0] * (GLUED_SEGS - len(values))
-        assert len(vals) == pp[1], (kind, vals, pp[1])
-        ttnn.bringup.run_prepared(pp[0], io, vals)
+        self._run_native([okey], list(values))
+        if kind in _VALUE_FREE and okey not in self._fused:  # (from the next chunk on: in the begin program)
+            self._fused.append(okey)
+            twin = _twin(okey)
+            if twin is not None and twin not in self._fused:
+                # (rule 20: a plain indexer's block pre-selection is a host decision on the chunk's key count
+                # (indexer.use_block_select); registering both forms at once keeps the begin program's section
+                # set, and so its program, the same when a long request crosses the threshold after warm-up)
+                self._outputs(*twin)
+                self._fused.append(twin)
         self._ran[okey] = values
         self.stats["runs"] += 1
         return outs

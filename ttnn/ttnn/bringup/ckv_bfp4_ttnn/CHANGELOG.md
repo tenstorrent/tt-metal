@@ -162,3 +162,10 @@ Source: none (new op), deepseek_v41_flash_d_p 4-bit compressed KV (owner 2026-10
   buffers with new rows / batch; host a call 58.7-62.7 -> 20.0-20.2 us; device equal (25.2 / 20.5 us).
 - Files: ckv_bfp4.py, ttnn/cpp/ttnn/operations/ckv_bfp4_rows, generic/ (new, test only), README.md; ../INDEX.md;
   ttnn/cpp/ttnn-nanobind/__init__.cpp, ttnn/cpp/ttnn/operations/CMakeLists.txt.
+
+### P1.8: the pre-port Python route removed (2026-12-01)
+- What: `generic/` (the pre-port Python prepared route, kept for the NC op tests only) deleted; ckv_bfp4 / bfp_round's `prepared` option retired (accepted and ignored: every call builds its descriptor and runs it through main's ttnn.generic_op; `dynamic_row0` needs only `compact`); `_prepared`, `_prepared_round`, `_PREPARED`, `_mg_key`, `K_WRITER` / `WR_ROW0` / `RW_PAGE0` removed. Neither op runs on deepseek_v41_flash_d_p's shipped paths (P1.8 BREADCRUMBS).
+- Why: owner 2026-12-01, deepseek_v41_flash_d_p P1.8: the prepared-program mechanism (ttnn.bringup.prepare_program /
+  run_prepared) is removed; that route ran through it. The native C++ op is unchanged.
+- Needed by: none (tests that compared against it: deepseek_v41_flash_d_p tests/native/test_native_lowbit.py, tests/woa (NC.1 only)).
+- Files: generic/ (deleted), README.md, ckv_bfp4.py

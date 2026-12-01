@@ -80,3 +80,10 @@ layout), deepseek_v41_flash_d_p P.39 (INDEX_K_SERVED=fp8_row192, owner 2026-11-0
   -> 20.4-21.4 us; device equal.
 - Files: fp8_rows.py, kernels/ -> ttnn/cpp/ttnn/operations/{pack,unpack}_fp8_rows, generic/ (new, test only),
   README.md; ../INDEX.md; ttnn/cpp/ttnn-nanobind/__init__.cpp, ttnn/cpp/ttnn/operations/CMakeLists.txt.
+
+### P1.8: the pre-port Python route removed (2026-12-01)
+- What: `generic/` (the pre-port Python prepared route, kept for the NC op tests only) deleted.
+- Why: owner 2026-12-01, deepseek_v41_flash_d_p P1.8: the prepared-program mechanism (ttnn.bringup.prepare_program /
+  run_prepared) is removed; that route ran through it. The native C++ op is unchanged.
+- Needed by: none (tests that compared against it: deepseek_v41_flash_d_p tests/native/test_native_lowbit.py, tests/woa (NC.1 only)).
+- Files: generic/ (deleted), README.md

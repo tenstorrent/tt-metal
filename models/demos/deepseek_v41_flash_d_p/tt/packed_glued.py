@@ -389,8 +389,10 @@ class ChipTables:
 
 
 class ChipRows:
-    """One prepared program: pages of ``src`` -> ``dst`` by a per-chip table of row pieces (ChipTables), every block
-    (the dims before the rows) alike. Data movement only, COPY_CORES a chip."""
+    """One program: pages of ``src`` -> ``dst`` by a per-chip table of row pieces (ChipTables), every block (the dims
+    before the rows) alike. Data movement only, COPY_CORES a chip. Not on the shipped path (PACKED_GLUED_DYNAMIC=off
+    or a phased pass, NC.7 BREADCRUMBS): P1.8 runs its descriptor through main's ttnn.generic_op (built a call, the
+    table offset and byte count in its runtime args; the program cache keys its structure only)."""
 
     def __init__(self, mesh, src: ttnn.Tensor, dst: ttnn.Tensor, cst: ttnn.Tensor):
         self.mesh = mesh
@@ -405,7 +407,7 @@ class ChipRows:
         self.cpage = int(cst.shape[-1]) * 4
         self._pp = None
 
-    def _build(self, src, cst, dst):
+    def _build(self, src, cst, dst, toff: int = 0, nb: int = 0):
         ct = [self.page, self.ppu, self.batch, len(self.cores), self.blocks, self.sstride, self.dstride, self.segb]
         for t in (src, cst, dst):
             ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
@@ -419,7 +421,7 @@ class ChipRows:
         rt = ttnn.RuntimeArgs()
         a = [int(src.buffer_address()), int(cst.buffer_address()), int(dst.buffer_address())]
         for k, (cx, cy) in enumerate(self.cores):
-            rt[cx][cy] = a + [k, 0, 0, self.cpage]
+            rt[cx][cy] = a + [k, int(toff), int(nb), self.cpage]
         prog.kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=_ROWS_KERNEL,
@@ -439,12 +441,8 @@ class ChipRows:
 
     def __call__(self, src: ttnn.Tensor, dst: ttnn.Tensor, cst: ttnn.Tensor, table: int, cbytes=None) -> None:
         io = [src, cst, dst]
-        if self._pp is None:
-            self._pp = ttnn.bringup.prepare_program(self._build(src, cst, dst), io, [(0, 4), (0, 5)])
-            want = len(self.cores) * 5  # (src, cst, dst, the table offset and the byte count a core)
-            assert self._pp.patch_count == want, f"ChipRows: {self._pp.patch_count} patched slots, {want} expected"
         nb = self.page if cbytes is None else max(64, min(self.page, -(-int(cbytes) // 64) * 64))
-        ttnn.bringup.run_prepared(self._pp, io, [int(table) * TABLE_WORDS * 4, nb])
+        ttnn.generic_op(io, self._build(src, cst, dst, int(table) * TABLE_WORDS * 4, nb))  # (P1.8: main's generic_op)
 
 
 _ROWS: dict = {}
@@ -685,7 +683,6 @@ class GluedSend:
     CORE = (0, 0)
     BATCH_BYTES = 16384
     COPY_BATCH = 8
-    route = "native"  # NC.3: ttnn.layer_send; "python" = the prepared route (tests/native/test_native_sends.py only)
 
     def __init__(self, mesh, q_rows: int):
         from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
@@ -855,23 +852,13 @@ class GluedSend:
             k += 1
         assert len(utails) == S, len(utails)
         io = [region, rows] + utails + rings
-        if self.route == "native" and getattr(self, "_hops", None) is not None:  # (DS41-353)
-            if self._nplan is None:
-                from .window_send import K_GLUED, native_plan
+        if self._nplan is None:  # (NC.3: ttnn.layer_send; P1.8: the Python prepared route is gone, ``_build`` kept)
+            from .window_send import K_GLUED, native_plan
 
-                consts = [self.page, self.seg, self.nseg, WINDOW, self.batch, self.slot, self.q_rows, S]
-                consts += [self.COPY_BATCH, RING_PIECES]
-                self._nplan = native_plan(self.mesh, K_GLUED, self._hops, consts, [self._sem_addr])
-            ttnn.layer_send(io, self._nplan, self._values(S, carries, tsel, pieces))
-            return
-        key = tuple(keys)
-        pp = self._pps.get(key)
-        if pp is None:
-            slots = [(0, 7 + S + i) for i in range(4 * S)] + [(1, 2 + S + i) for i in range(3 * RING_PIECES * S)]
-            pp = self._pps[key] = ttnn.bringup.prepare_program(self._build(region, rows, utails, rings), io, slots)
-            want = self.n * (2 + S + 4 * S + 2 + S + 3 * RING_PIECES * S)
-            assert pp.patch_count == want, f"glued send: {pp.patch_count} patched slots, {want} expected"
-        ttnn.bringup.run_prepared(pp, io, self._values(S, carries, tsel, pieces))
+            consts = [self.page, self.seg, self.nseg, WINDOW, self.batch, self.slot, self.q_rows, S]
+            consts += [self.COPY_BATCH, RING_PIECES]
+            self._nplan = native_plan(self.mesh, K_GLUED, self._hops, consts, [self._sem_addr])
+        ttnn.layer_send(io, self._nplan, self._values(S, carries, tsel, pieces))
 
     @staticmethod
     def _values(S: int, carries: list, tsel: list, pieces: list) -> list:

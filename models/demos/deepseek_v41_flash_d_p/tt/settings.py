@@ -217,7 +217,8 @@ TABLE = {
     "GENERIC_OP_PREPARED": Setting(
         "on",
         ("on", "off"),
-        "P.1 (galaxy 8x4, owner focus: host time per chunk): on = every fabric_reduce_scatter (tt/ccl.py: the attention "
+        "(P1.8: fabric_reduce_scatter is the native C++ op since NC.2; this flag only keeps its refusal checks, no "
+        "prepared program runs.) P.1 (galaxy 8x4, owner focus: host time per chunk): on = every fabric_reduce_scatter (tt/ccl.py: the attention "
         "out sum_cols, the q_a tp_sum, compressor / indexer sums; 92 a chunk on the block MoE path) dispatches its "
         "cached descriptor as a prepared program (fork option prepared=True: ttnn.bringup.prepare_program once per "
         "descriptor, ttnn.bringup.run_prepared each call, no runtime argument re-applied); needs GLUE_FOLD=on "
@@ -754,9 +755,9 @@ TABLE = {
         "benchmark (12 experts x M tokens): M 256 946 -> 744 us, 2048 6034 -> 5026; M 64 unchanged",
     ),
     "TAIL_A2A_PREPARED": Setting(
-        "on",
-        ("on", "off"),
-        "P.2 (galaxy 8x4, owner focus: host time per chunk): MOE_IMPL=block, MOE_TAIL=fused only. on = the fused tail's "
+        "off",
+        ("off",),
+        "RETIRED (P1.8, OWNER 2026-12-01: the prepared-program mechanism is removed; only off remains). P.2 (galaxy 8x4, owner focus: host time per chunk): MOE_IMPL=block, MOE_TAIL=fused only. on = the fused tail's "
         "(TailA2A, models/demos/moe_block/tt/tail_a2a.py) cached descriptors, one per (y, se, out) addresses, are each "
         "prepared once (ttnn.bringup.prepare_program, MoEOptions.tail_prepared) and dispatched with "
         "ttnn.bringup.run_prepared: no per-call hashing of the inline kernel sources, no runtime argument re-applied "
@@ -1301,9 +1302,10 @@ TABLE = {
         "the ranges ring +1.3 ms a layer at 139264, +2.6 at 1M). A number: that threshold on both. Call-time",
     ),
     "CKV_BFP4_PREPARED": Setting(
-        "on",
-        ("on", "off"),
-        "P.7 (galaxy 8x4, owner focus: host time per chunk; DS41-135): on = ttnn.bringup.ckv_bfp4 (CKV_FORMAT=bfp4_rows, "
+        "off",
+        ("off",),
+        "RETIRED (P1.8, OWNER 2026-12-01: the prepared-program mechanism is removed; the forks' prepared option is "
+        "ignored; only off remains; ckv_bfp4 / bfp_round run on no shipped path). P.7 (galaxy 8x4, owner focus: host time per chunk; DS41-135): on = ttnn.bringup.ckv_bfp4 (CKV_FORMAT=bfp4_rows, "
         "tt/compressor.AttnTable.append_tiles; WINDOW_KV_FORMAT=bfp8_blocks, tt/attention._put_blocks) and "
         "ttnn.bringup.bfp_round (INDEX_K_FORMAT / INDEX_Q_FORMAT=bfp4, tt/indexer.py) build their program once per "
         "(mesh, n, rounded) and dispatch it as a "
@@ -1402,9 +1404,9 @@ TABLE = {
         "nlp_concat_heads -> typecast, split -> rope -> bfp_round (the path before P.22)",
     ),
     "PREPARED_ALL": Setting(
-        "on",
-        ("on", "off"),
-        "P.14 (galaxy 8x4, owner 2026-10-29 / OV-23: no Python-built op stays non-prepared). Census (warm chunks, 8x4): "
+        "off",
+        ("off",),
+        "RETIRED (P1.8, OWNER 2026-12-01: the prepared-program mechanism and tt/prepared_tail.py are removed; only off remains: MOE_BLOCK_SRC=carried runs TailA2A's own address-keyed path). P.14 (galaxy 8x4, owner 2026-10-29 / OV-23: no Python-built op stays non-prepared). Census (warm chunks, 8x4): "
         "every Python-built program the model dispatches a chunk already goes through ttnn.bringup.run_prepared (fused "
         "head, fused tail, sparse_all_gather_2d, ckv_bfp4, bfp_round; no ttnn.generic_op call), the rest are C++ device "
         "ops (TTNN's program cache). on = the block MoE's fused tail (TailA2A, 40 calls a chunk) keyed on the tensors' "

@@ -50,3 +50,16 @@ fork_op.py markers (a new op, not a fork), as on Marko's branch.
 - Needed by: deepseek_v41_flash_d_p PB.9X (ttnn.bringup.unpack_fp8_rows common_values)
 - Files: prepared_program.hpp, prepared_program.cpp, device/prepared_program_device_operation.cpp,
   prepared_program_nanobind.cpp, README.md
+
+### RETIRED (2026-12-01, deepseek_v41_flash_d_p P1.8)
+- What: the C++ op (prepared_program.cpp / .hpp, device/, prepared_program_nanobind.cpp, CMakeLists.txt,
+  sources.cmake), its registration in `bringup_nanobind.cpp` and its tests deleted. `ttnn.bringup.prepare_program` /
+  `run_prepared` are tombstones that raise (ttnn/ttnn/bringup/__init__.py); `prepared_program.generic_op` is an alias of
+  main's `ttnn.generic_op`.
+- Why: owner 2026-12-01: Python-built programs migrate to native C++ ops; the prepared mechanism goes. Every program
+  that ran through it on deepseek_v41_flash_d_p's shipped and gated paths is a native C++ op (NC.1-NC.9; P1.8 ported
+  the last one, tt/gather_hide.Stamps, to ttnn.chunk_program kind STAMP) or main's generic_op (load-time zero fill,
+  off-path classes).
+- Needed by: none (the alias: deepseek_v3_d_p's tt_k3_token_split_moe.py and moe_block's tail_a2a.py imports).
+- Files: all of this folder but README.md, CHANGELOG.md, __init__.py; ttnn/ttnn/bringup/bringup_nanobind.cpp;
+  ttnn/ttnn/bringup/__init__.py; INDEX.md.

@@ -36,9 +36,8 @@ lane buffer (records are a function of each served row alone, tt/history_gather.
 
 NC.7 (OWNER 2026-11-27, native C++ port series): the program runs as the native C++ op ttnn.chunk_program (kind owned
 send: the home and port kernels moved verbatim to ttnn/cpp/ttnn/operations/chunk_program/device/kernels; the ports and
-cores of this module, made once a geometry into a plan): no prepare_program / run_prepared on the call path. The
-Python prepared route stays reachable for the op test only (``OwnedSend.route = "python"``,
-tests/native/test_native_chunk_programs.py)."""
+cores of this module, made once a geometry into a plan). P1.8 (OWNER 2026-12-01): the Python prepared route is gone
+with ttnn.bringup.prepare_program / run_prepared (``OwnedSend._build`` keeps the program's Python descriptor)."""
 
 from __future__ import annotations
 
@@ -320,8 +319,6 @@ def links() -> int:
 class OwnedSend:
     """The owned history send of one mesh (module docstring). ``__call__(out, R, axis, entries, dest)``."""
 
-    route = "native"  # NC.7: "python" = the prepared route (tests/native/test_native_chunk_programs.py only)
-
     def __init__(self, mesh, nlinks: int):
         from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
 
@@ -465,18 +462,11 @@ class OwnedSend:
             assert page % 64 == 0, page
         k = max(1, self.payload // page)
         key = (_geom(out), _geom(loc0), int(R), int(axis), page)  # (PB.KR: a page of another size, another program)
-        native = self.route == "native"
-        if native and getattr(self, "_nplans", None) is None:  # (DS41-353: a held instance from before a reload)
+        if getattr(self, "_nplans", None) is None:  # (DS41-353: a held instance from before a reload)
             self._nplans = {}
-        hit = self._nplans.get(key) if native else self._pp.get(key)
-        if hit is None and native:
-            hit = self._nplans[key] = self._native_plan(int(R), int(axis), page, k)
-        elif hit is None:
-            md, _ = self._build(out, loc0, int(R), int(axis), page, k)
-            nv = 3 * NS + self.nw
-            slots = [(kern, (1 << 31) | i) for kern in (0, 1) for i in range(nv)]
-            hit = self._pp[key] = ttnn.bringup.prepare_program(md, [out], slots)
-        pp = hit
+        pp = self._nplans.get(key)
+        if pp is None:
+            pp = self._nplans[key] = self._native_plan(int(R), int(axis), page, k)
         locs, los, his = [0] * NS, [0] * NS, [0] * NS
         for j, (t, lo, hi) in enumerate(entries):
             if t is None:
@@ -490,10 +480,7 @@ class OwnedSend:
             assert v == NONE or 0 <= v < len(entries), (q, e)
             words[q // 8] |= v << (4 * (q % 8))
         vals = locs + los + his + words
-        if native:
-            ttnn.chunk_program([out, loc0], pp, vals)
-            return
-        ttnn.bringup.run_prepared(pp, [out], vals * 2)
+        ttnn.chunk_program([out, loc0], pp, vals)
 
 
 _SEND: dict = {}

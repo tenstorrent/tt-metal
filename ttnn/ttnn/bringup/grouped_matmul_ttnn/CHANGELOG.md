@@ -142,3 +142,10 @@ Source: none (new op), deepseek_v41_flash_d_p P.81 (OWNER 2026-11-18: attention 
   device/grouped_matmul_device_operation_types.hpp,device/grouped_matmul_device_operation.cpp,
   device/grouped_matmul_program_factory.cpp,device/kernels/gmm_writer.cpp}; README.md; ../INDEX.md.
 - Used by: deepseek_v41_flash_d_p tt/attention.py `_out_wo` (ATTN_GLUE=on with the grouped_matmul wo_a).
+
+### P1.8: the pre-port Python route removed (2026-12-01)
+- What: `generic/` (the pre-port Python prepared route, kept for the NC op tests only) deleted.
+- Why: owner 2026-12-01, deepseek_v41_flash_d_p P1.8: the prepared-program mechanism (ttnn.bringup.prepare_program /
+  run_prepared) is removed; that route ran through it. The native C++ op is unchanged.
+- Needed by: none (tests that compared against it: deepseek_v41_flash_d_p tests/native/test_gmm_native_layer.py (tests/woa), tests/woa (NC.1 only)).
+- Files: generic/ (deleted), README.md

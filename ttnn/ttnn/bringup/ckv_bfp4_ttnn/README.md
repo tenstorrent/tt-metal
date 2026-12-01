@@ -3,7 +3,7 @@
 ## What it does
 `ckv_bfp4_rows` is since NC.5 (2026-11-28) the native C++ op `ttnn.ckv_bfp4_rows` (ttnn/cpp/ttnn/operations/
 ckv_bfp4_rows; same kernels, cores and arguments; program cache: host ~20 vs ~60 us a call on the 8x4,
-bit-identical, device equal; models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NC.5_layer.md); its pre-port Python route is kept for tests only in `generic/`.
+bit-identical, device equal; models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NC.5_layer.md); its pre-port Python route (`generic/`) was deleted by P1.8. P1.8 also retired ckv_bfp4 / bfp_round's `prepared` option (accepted, ignored: every call runs its descriptor through main's ttnn.generic_op; `dynamic_row0` needs only `compact`).
 `ckv_bfp4` and `bfp_round` remain the Python fork below (kernels/ here).
 
 New op (Python ProgramDescriptor, no TTNN source). bf16 TILE rows `[1, 1, n, 512]` -> 320-byte bfloat4_b row records

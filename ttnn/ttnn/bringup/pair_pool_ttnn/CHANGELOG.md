@@ -28,3 +28,10 @@ Source: none (new op), deepseek_v41_flash_d_p P.24 (TINY_KERNELS, owner 2026-10-
   buffers; host a call 73.3 -> 24.1 us (1024 rows), 60.2 -> 20.0 us (640); device equal (108.3 / 76.3 us).
 - Files: pair_pool.py, kernels/ -> ttnn/cpp/ttnn/operations/pair_pool, generic/ (new, test only), README.md;
   ../INDEX.md; ttnn/cpp/ttnn-nanobind/__init__.cpp, ttnn/cpp/ttnn/operations/CMakeLists.txt.
+
+### P1.8: the pre-port Python route removed (2026-12-01)
+- What: `generic/` (the pre-port Python prepared route, kept for the NC op tests only) deleted.
+- Why: owner 2026-12-01, deepseek_v41_flash_d_p P1.8: the prepared-program mechanism (ttnn.bringup.prepare_program /
+  run_prepared) is removed; that route ran through it. The native C++ op is unchanged.
+- Needed by: none (tests that compared against it: deepseek_v41_flash_d_p tests/native/test_native_lowbit.py, tests/woa (NC.1 only)).
+- Files: generic/ (deleted), README.md
