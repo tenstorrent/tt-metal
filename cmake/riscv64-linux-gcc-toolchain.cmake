@@ -1,11 +1,6 @@
 set(CMAKE_SYSTEM_PROCESSOR "riscv64")
 
-# Unversioned names: install_dependencies.sh installs the distribution's default g++ on
-# hosts without versioned packages, and CHECK_COMPILERS() already enforces the GCC >= 12
-# minimum. Set -DCMAKE_CXX_COMPILER explicitly to pick a specific version.
-set(CMAKE_C_COMPILER gcc CACHE INTERNAL "C compiler")
-
-set(CMAKE_CXX_COMPILER g++ CACHE INTERNAL "C++ compiler")
+# Compiler intentionally not pinned: setting it here would override -DCMAKE_CXX_COMPILER.
 
 # Use for configure time
 set(ENABLE_LIBCXX FALSE CACHE INTERNAL "Using clang's libc++")

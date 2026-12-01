@@ -185,12 +185,10 @@ RealtimeProfilerEligibility evaluate_realtime_profiler_eligibility(IDevice* devi
         return {};
     }
 
-    // Without 64-bit PCIe addressing and without an IOMMU the D2H socket falls back to the
-    // hugepage path, which relies on x86 cache-line flush instructions (see d2h_socket.cpp).
-    // Decide here rather than letting D2HSocket TT_FATAL (and log "critical") on every
-    // device open on non-x86 hosts.
-    if (!hal.get_supports_64_bit_pcie_addressing() && !cluster.is_iommu_enabled() &&
-        !D2HSocket::hugepage_fallback_supported_on_host()) {
+    // Where the D2H socket falls back to the hugepage path, that path relies on x86
+    // cache-line flush instructions (see d2h_socket.cpp). Decide here rather than letting
+    // D2HSocket TT_FATAL (and log "critical") on every device open on non-x86 hosts.
+    if (cluster.needs_d2h_hugepage_fallback() && !D2HSocket::hugepage_fallback_supported_on_host()) {
         log_debug(
             tt::LogMetal,
             "Real-time profiler disabled on device {}: the D2H socket hugepage fallback is only "

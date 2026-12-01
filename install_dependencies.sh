@@ -481,7 +481,7 @@ install_sfpi() {
     fi
     eval local $($version_file SHELL)
     if [[ -z $sfpi_hash ]] && ! has_prebuilt_toolchains; then
-	echo "[INFO] No prebuilt SFPI for $sfpi_arch $sfpi_dist; build_metal.sh will build it from source (tt_metal/sfpi-info.sh BUILD)"
+	echo "[INFO] No prebuilt SFPI for $sfpi_arch $sfpi_dist; it will be built from source at configure time (tt_metal/sfpi-info.sh BUILD)"
 	return
     fi
     if [[ -z $sfpi_pkg ]] ; then
@@ -521,6 +521,7 @@ install_sfpi() {
     if [[ -d $TEMP_DIR ]] ; then
 	rm -rf $TEMP_DIR
     fi
+    sfpi_installed=1
 }
 
 install_mpi_ulfm() {
@@ -649,6 +650,7 @@ main() {
 
     validate=0
     docker=0
+    sfpi_installed=0
     distributed=1
     hugepages=0
     sfpi_only=0
@@ -689,7 +691,11 @@ main() {
 
     if [ "$sfpi_only" -eq 1 ]; then
         install_sfpi
-        echo "[INFO] SFPI installation completed successfully!"
+        if [ "$sfpi_installed" -eq 1 ]; then
+            echo "[INFO] SFPI installation completed successfully!"
+        else
+            echo "[INFO] SFPI was not installed; build_metal.sh will build it from source at configure time."
+        fi
     elif [ "$validate" -eq 1 ]; then
         validate_packages
     else
