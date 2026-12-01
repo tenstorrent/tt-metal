@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-import torch
-
 import ttnn
 from models.tt_dit.encoders.transformer import TransformerContext
 
@@ -19,13 +17,3 @@ def round_up(x: int, multiple: int) -> int:
 def single_device_ctx(device: ttnn.Device) -> TransformerContext:
     """A tt_dit transformer context with no tensor, sequence or FSDP parallelism."""
     return TransformerContext(device=device, tp_axis=None, ccl_manager=None, sp_axis=None, fsdp_axis=None)
-
-
-def drop_unbuilt_layers(state: dict[str, torch.Tensor], prefix: str, built: int) -> None:
-    """Removes the entries of `prefix`-indexed layers at index `built` and deeper, in place.
-
-    A depth override builds fewer layers than the checkpoint holds; the deeper layers are not loaded.
-    """
-    for key in list(state):
-        if key.startswith(prefix) and int(key[len(prefix) :].split(".", 1)[0]) >= built:
-            del state[key]

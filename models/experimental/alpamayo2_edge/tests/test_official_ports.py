@@ -2,16 +2,20 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""The host code ported from the official package against the official model's capture: CoT sampling, the Euler
-integrator, the expert's positions and the action decoder."""
+"""The host code ported from the official package against the official model's capture: CoT sampling, the action
+in-proj's Fourier features, the Euler integrator, the expert's positions and the action decoder."""
 
 import pytest
 import torch
 
-from models.experimental.alpamayo2_edge.common.action import action_to_traj, euler_sample, expert_position_ids
+from models.experimental.alpamayo2_edge.common.action import (
+    action_features,
+    action_to_traj,
+    euler_sample,
+    expert_position_ids,
+)
 from models.experimental.alpamayo2_edge.common.sampling import process_logits, sample
 from models.experimental.alpamayo2_edge.tests.capture import load
-from models.experimental.alpamayo2_edge.tt.action import action_features
 from models.experimental.alpamayo2_edge.validation import cases
 
 
@@ -65,6 +69,13 @@ def test_action_to_traj_matches_official(cfg, sample_inputs, official):
     )
     torch.testing.assert_close(xyz, official["xyz"], rtol=0, atol=1e-5)
     torch.testing.assert_close(rot, official["rot"], rtol=0, atol=1e-6)
+
+
+def test_action_features_match_official(cfg):
+    """The features the official in-proj feeds its trunk, at one flow step's actions and time."""
+    captured = load(cases.BLOCKS, "checkpoint")["in_proj"]
+    features = action_features(captured["x"], captured["t"], cfg.action)
+    torch.testing.assert_close(features, captured["features"], rtol=0, atol=1e-5)
 
 
 def test_action_features_rejects_bad_shapes(cfg, expect_error):

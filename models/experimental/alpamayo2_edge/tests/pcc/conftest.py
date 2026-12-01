@@ -11,9 +11,10 @@ import ttnn
 from models.experimental.alpamayo2_edge.common.config import load_config, resolve_model_dir
 from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS
 from models.experimental.alpamayo2_edge.common.weights import load_weights, make_random_checkpoint
-from models.experimental.alpamayo2_edge.tt.common import round_up
+from models.experimental.alpamayo2_edge.tt.utils import round_up
+from models.experimental.alpamayo2_edge.tt.action import TtActionPath
 from models.experimental.alpamayo2_edge.tt.expert import MASKED, ExpertFrame, make_expert_frame
-from models.experimental.alpamayo2_edge.tt.generate import CotResult
+from models.experimental.alpamayo2_edge.tests.capture import load
 from models.experimental.alpamayo2_edge.validation import cases
 from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache
 from models.tt_dit.utils import tensor
@@ -64,8 +65,19 @@ def cfg(model_dir):
 
 
 @pytest.fixture(scope="module")
-def expert_weights(model_dir):
-    return load_weights(model_dir, "expert.expert.")
+def expert_weights(model_dir, cfg):
+    return load_weights(model_dir, "expert.expert.", num_layers=cfg.expert.layers)
+
+
+@pytest.fixture(scope="module")
+def blocks(weights) -> dict:
+    """The official single-block goldens of `weights`, with their inputs."""
+    return load(cases.BLOCKS, weights)
+
+
+@pytest.fixture
+def action_path(device, cfg) -> TtActionPath:
+    return TtActionPath.from_checkpoint(cfg, device=device)
 
 
 @pytest.fixture
@@ -85,9 +97,7 @@ def expert_setup(device, cfg, sample_inputs, official) -> tuple[AlpamayoCache, E
     k = [torch.nn.functional.pad(k.float(), pad, value=POISON) for k in official["k"]]
     v = [torch.nn.functional.pad(v.float(), pad, value=POISON) for v in official["v"]]
     cache = AlpamayoCache.from_kv(k, v, size=size, device=device)
-    tokens = official["tokens"][:1]
-    cot = CotResult(tokens=tokens, offsets=offsets, prefix_length=prefix_len, logits=None, cache=cache)
-    frame = make_expert_frame(cot, inputs, ecfg=cfg.expert, n_waypoints=n, device=device)
+    frame = make_expert_frame(offsets, inputs.rope_deltas, ecfg=cfg.expert, n_waypoints=n, device=device)
 
     assert frame.p_pad == p_pad
     mask = tensor.to_torch(frame.mask).bfloat16()

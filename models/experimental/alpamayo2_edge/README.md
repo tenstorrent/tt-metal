@@ -110,10 +110,10 @@ HF_HOME=/path/to/hf_data HF_HUB_OFFLINE=1 pytest -s \
 - `e2e/test_e2e.py`: the full pipeline: teacher-forced, free-running and two samples; the lm_head dtype
   measurement runs only with `ALPAMAYO_MEASURE=1`.
 - Host only: `test_official_ports.py` (the host code ported from the official package, against the capture: CoT
-  sampling, the Euler integrator, the expert's positions, the action decoder); `test_config.py`, `test_inputs.py`,
-  `test_samples.py` and `test_forced_cot.py` (config, the prepared inputs and their file, the demo's frame reader,
-  forced CoT); `test_generate_host.py` (CoT loop stop logic, cache sizing and host sampling);
-  `test_random_checkpoint.py` (the random-weight checkpoint).
+  sampling, the in-proj's Fourier features, the Euler integrator, the expert's positions, the action decoder);
+  `test_config.py`, `test_inputs.py`, `test_samples.py` and `test_forced_cot.py` (config, the prepared inputs and
+  their file, the input preparation's frame reader, forced CoT); `test_generate_host.py` (CoT loop stop logic, cache
+  sizing and host sampling); `test_random_checkpoint.py` (the random-weight checkpoint).
 
 The teacher-forced tests force the same 128-token CoT (`validation/forced_cot.py`: 127 tokens of driving text and
 the anchor) and the same flow noise through the TT path and the official model. The input is
@@ -218,8 +218,8 @@ with the same CoT and noise, always occurs at the last waypoint:
 | End to end, B = 2, samples 0 / 1 | 5.77 cm / 1.62 cm |
 | Expert + flow only, over the official prefix | 5.13 cm |
 
-The end-to-end tests assert a max error below **0.13 m**: about twice the 6.4 cm worst error of an earlier
-measurement, rounded.
+The end-to-end tests assert a max error below **0.12 m**: about twice the 5.77 cm worst error in the table, rounded
+up.
 
 **Decode quality and the lm_head dtype.** These numbers are from the 128-step teacher-forced run, end
 to end. KL is KL(softmax(official / 0.6) ‖ softmax(tt / 0.6)), averaged over the steps. CoT time is warm
@@ -250,12 +250,15 @@ measure.
 ```
 models/experimental/alpamayo2_edge/
 ├── common/                     # Checkpoint config and weights, the prepared-inputs file format; host code ported
-│                               # from the official package: CoT sampling and the action path's host math
+│                               # from the official package: the vision sequence layout, CoT sampling and the action
+│                               # path's host math
 ├── demo/                       # demo.py: camera frames or a synthetic smoke input -> CoT and 64 waypoints
 ├── tests/                      # Host tests, and the replay of the official capture
 │   ├── e2e/                    # The full pipeline against the official capture
 │   └── pcc/                    # Per block: vision, LM prefill and decode, expert, action
-├── tt/                         # TTNN implementation; model_config.py holds the weight dtypes and fidelities
+├── tt/                         # TTNN implementation; model_config.py holds the weight dtypes and fidelities. Each
+│                               # block's from_checkpoint reads its checkpoint prefixes at the config's depth and
+│                               # maps them to its keys with a static convert_state
 ├── validation/                 # The official capture and the demo's input preparation, which run in the capture
 │                               # environment; the official model's loading and input preparation (official.py),
 │                               # the synthetic sample and frame reader (samples.py), the forced CoT (forced_cot.py),
@@ -398,7 +401,8 @@ revision:
 ### Known limits
 
 - **Batch:** B = 1 is tested end to end, plus a two-sample smoke test (cache repeat, two-row decode,
-  two-row expert). The tt_dit decode supports B < 8 or a multiple of 8. One prompt per call.
+  two-row expert). The decode takes B < 8 or a multiple of 8, at most 32 (`nlp_create_qkv_heads_decode`). One
+  prompt per call.
 - **Host round trips:** one logits readback per decode step, and two transfers per flow step for the
   Fourier features and the velocity.
 - **Decode is untraced.** No performance work has been done yet.
@@ -418,5 +422,3 @@ to re-check when tt_dit changes:
   access, `repeat_to`, `from_kv`, `deallocate`).
 - `TransformerEncoder._get_pos_embeds`, `_decode_step`, `_last_token_logits` and `_device`
   (`tt/text.py` `TtLanguageModel.prefill` and `decode_step`).
-- `Module._prepare_torch_state`, the load hook the vision tower, LM and expert override to drop the layers a depth
-  override does not build; every checkpoint-to-module key mapping is a static `convert_state`.

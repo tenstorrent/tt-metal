@@ -13,13 +13,8 @@ from models.experimental.alpamayo2_edge.common.inputs import inputs_from
 from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tests._util import PCC, pcc
 from models.experimental.alpamayo2_edge.tests.capture import load
-from models.experimental.alpamayo2_edge.tt.vision import (
-    PosEmbedCache,
-    TtProjector,
-    TtVisionTower,
-    identity_rope,
-    vision_cu_seqlens,
-)
+from models.experimental.alpamayo2_edge.common.vision import vision_cu_seqlens
+from models.experimental.alpamayo2_edge.tt.vision import TtProjector, TtVisionTower, identity_rope
 from models.experimental.alpamayo2_edge.validation import cases
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.check import assert_quality
@@ -28,11 +23,6 @@ from models.tt_dit.utils.check import assert_quality
 @pytest.fixture(scope="module")
 def projector_weights(model_dir):
     return load_weights(model_dir, "vlm.model.projector.")
-
-
-@pytest.fixture(scope="module")
-def blocks(weights) -> dict:
-    return load(cases.BLOCKS, weights)
 
 
 def test_vision_block(device, cfg, blocks):
@@ -71,12 +61,8 @@ def test_vision_tower(device, cfg, weights, aspect):
     )
 
     tower = TtVisionTower.from_checkpoint(cfg, device=device)
-    pos_cache = PosEmbedCache.from_checkpoint(cfg, device=device)
-    tt_patches = tensor.bf16_tensor(patches, device=device)
-    tt_pos = pos_cache.get(grid)
-    assert pos_cache.get(grid) is tt_pos, "position embeddings must be uploaded once per grid"
-
-    out = tensor.to_torch(tower.forward(tt_patches, tt_pos, cu_seqlens))
+    out = tensor.to_torch(tower.forward(tensor.bf16_tensor(patches, device=device), grid))
+    assert tower.pos_embeds.get(grid) is tower.pos_embeds.get(grid), "position embeddings must be uploaded once"
     assert out.shape == golden.shape
     logger.info(f"{aspect} tower+projector PCC {pcc(golden, out) * 100:.4f} %")
     assert_quality(golden, out, pcc=PCC)

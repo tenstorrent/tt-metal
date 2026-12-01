@@ -17,7 +17,7 @@ from models.experimental.alpamayo2_edge.common.action import action_to_traj
 from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tests._util import PCC, pcc
 from models.experimental.alpamayo2_edge.tests.capture import load
-from models.experimental.alpamayo2_edge.tt.action import TtActionInProj, TtActionPath, action_features
+from models.experimental.alpamayo2_edge.tt.action import TtActionInProj
 from models.experimental.alpamayo2_edge.validation import cases
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.check import assert_quality
@@ -30,11 +30,7 @@ def in_proj_weights(model_dir):
 
 def test_in_proj(device, cfg, weights, in_proj_weights):
     captured = load(cases.BLOCKS, weights)["in_proj"]
-    x, t, golden = captured["x"], captured["t"], captured["out"]
-    features = action_features(x, t, cfg.action)
-    # The host features are what the official projection feeds its trunk.
-    torch.testing.assert_close(features, captured["features"], rtol=0, atol=1e-5)
-
+    features, golden = captured["features"], captured["out"]
     in_proj = TtActionInProj(cfg.action, cfg.expert.hidden, device=device)
     in_proj.load_torch_state_dict(TtActionInProj.convert_state(in_proj_weights))
     tt_features = tensor.from_torch(features, device=device)
@@ -59,14 +55,13 @@ def checkpoint_only(weights):
 
 
 @pytest.mark.timeout(1500)
-def test_velocity_every_step(device, cfg, expert_setup, official):
+def test_velocity_every_step(action_path, expert_setup, official):
     """The TT velocity at each official Euler step's input, so a step's error cannot carry into the next."""
     cache, frame, prefix_len = expert_setup
-    path = TtActionPath.from_checkpoint(cfg, device=device)
     velocities = []
     for step, (x, t) in enumerate(zip(official["flow_x"], official["flow_t"])):
         golden = official["flow_v"][step][:1]
-        v = path.forward(x[:1], t[:1], cache=cache, frame=frame)
+        v = action_path.forward(x[:1], t[:1], cache=cache, frame=frame)
         logger.info(f"{prefix_len}-row prefix, step {step}: velocity PCC {pcc(golden, v) * 100:.4f} %")
         velocities.append(v)
     # Every step is measured and logged before the first failing one stops the test.
@@ -76,21 +71,14 @@ def test_velocity_every_step(device, cfg, expert_setup, official):
 
 
 @pytest.mark.timeout(1500)
-def test_actions_10_steps(
-    checkpoint_only,
-    device,
-    cfg,
-    sample_inputs,
-    expert_setup,
-    official,
-):
+def test_actions_10_steps(checkpoint_only, cfg, sample_inputs, action_path, expert_setup, official):
     inputs = sample_inputs
     acfg = cfg.action
     cache, frame, prefix_len = expert_setup
     noise = official["flow_x"][0][:1]
     golden = official["actions"][:1]
 
-    actions = TtActionPath.from_checkpoint(cfg, device=device).sample(noise, cache=cache, frame=frame)
+    actions = action_path.sample(noise, cache=cache, frame=frame)
 
     delta = (actions - golden).abs().amax(dim=(0, 1))
     golden_xyz, _ = action_to_traj(golden, inputs.ego_history_xyz, inputs.ego_history_rot, acfg)

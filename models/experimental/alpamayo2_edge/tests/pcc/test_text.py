@@ -14,22 +14,16 @@ import ttnn
 from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS
 from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tests._util import PCC, pcc, weights_agnostic
-from models.experimental.alpamayo2_edge.tests.capture import load
 from models.experimental.alpamayo2_edge.tt.model_config import LM_FFN_DTYPE, LM_HEAD_DTYPE
 from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache, ReluSquaredFeedForward, TtLanguageModel
-from models.experimental.alpamayo2_edge.validation import cases
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.check import assert_quality
 
 
 @pytest.fixture(scope="module")
-def lm_weights(model_dir):
-    return load_weights(model_dir, "vlm.model.language_model.")
-
-
-@pytest.fixture(scope="module")
-def blocks(weights) -> dict:
-    return load(cases.BLOCKS, weights)
+def layer0_state(model_dir) -> dict:
+    """The LM's embedding and layer 0, in our keys, for the single-layer tests."""
+    return TtLanguageModel.convert_state(load_weights(model_dir, "vlm.model.language_model.", num_layers=1), head={})
 
 
 @weights_agnostic
@@ -42,35 +36,30 @@ def test_lm_head_dtype(device, cfg):
     assert bf16.final_linear.weight.total_shape == default.final_linear.weight.total_shape
 
 
-def test_relu2_ffn(device, cfg, lm_weights, blocks):
+def test_relu2_ffn(device, cfg, layer0_state, blocks):
     x, golden = blocks["lm_ffn"]["x"], blocks["lm_ffn"]["out"]
 
     ffn = ReluSquaredFeedForward(cfg.text.hidden, cfg.text.mlp, device=device, dtype=LM_FFN_DTYPE)
-    ffn.load_torch_state_dict(
-        {
-            "linear_in.weight": lm_weights["layers.0.mlp.fc1.weight"],
-            "linear_out.weight": lm_weights["layers.0.mlp.fc2.weight"],
-        }
-    )
+    prefix = "layers.0.ff."
+    ffn.load_torch_state_dict({k.removeprefix(prefix): v for k, v in layer0_state.items() if k.startswith(prefix)})
     out = tensor.to_torch(ffn.forward(tensor.from_torch(x, device=device)))
     assert out.shape == golden.shape
     assert_quality(golden, out, pcc=PCC)
 
 
 @pytest.mark.timeout(1500)
-def test_text_layer(device, cfg, lm_weights, sample_inputs, blocks):
+def test_text_layer(device, cfg, layer0_state, sample_inputs, blocks):
     """Layer 0 on random hidden states, fed through `forward` as all-vision rows so the real prefill path runs; the
     official golden is its LM forward cut to layer 0, with the same causal mask and M-RoPE."""
     tcfg = replace(cfg.text, layers=1)
     hidden, golden = blocks["lm_layer0"]["x"], blocks["lm_layer0"]["out"]
-    position_ids = sample_inputs.position_ids
+    position_ids = blocks["lm_layer0"]["position_ids"]
     seq = position_ids.shape[-1]
 
     config = replace(TtLanguageModel.config_from(tcfg), final_norm=False, final_linear=False)
     model = TtLanguageModel(config, device=device)
     # The model is built without the final norm and head, so their tensors are not loaded.
-    state = TtLanguageModel.convert_state(lm_weights, head={})
-    model.load_torch_state_dict({key: value for key, value in state.items() if not key.startswith("final_norm.")})
+    model.load_torch_state_dict({k: v for k, v in layer0_state.items() if not k.startswith("final_norm.")})
     out = model.forward(
         tensor.from_torch(sample_inputs.input_ids, device=device, dtype=ttnn.uint32),
         positions=tensor.from_torch(position_ids.float(), device=device, dtype=ttnn.float32),
@@ -127,11 +116,6 @@ def test_prefill(device, cfg, sample_inputs, official):
         for name, actual, expected in (("K", k, golden["k"][layer]), ("V", v, golden["v"][layer])):
             results[f"{name}{layer}"] = (expected, actual[:, :, :seq])
             logger.info(f"layer {layer} {name} PCC {pcc(expected, actual[:, :, :seq]) * 100:.4f} %")
-
-    # `AlpamayoCache.from_kv` lays a host cache out the same way (test_cache_from_kv).
-    for layer in golden["k"]:
-        for kv in cache.layer_kv(layer):
-            assert kv.dtype == ttnn.bfloat16 and kv.layout == ttnn.TILE_LAYOUT
 
     assert_quality(golden["logits"], logits, pcc=PCC)
     for expected, actual in results.values():

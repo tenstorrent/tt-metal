@@ -53,6 +53,13 @@ def test_num_layers_override(monkeypatch, model_dir):
     assert c.vision.layers == c.text.layers == c.expert.layers == 2
 
 
+@pytest.mark.parametrize("layers, message", [("0", "must be >= 1"), ("28", "deeper than the checkpoint's 27-layer")])
+def test_num_layers_override_out_of_range_raises(monkeypatch, model_dir, layers, message, expect_error):
+    monkeypatch.setenv("ALPAMAYO_NUM_LAYERS", layers)
+    with expect_error(ValueError, message):
+        load_config(model_dir)
+
+
 @pytest.mark.parametrize(
     "part, change, message",
     [
@@ -63,6 +70,8 @@ def test_num_layers_override(monkeypatch, model_dir):
         ("expert", {"kv_heads": 4}, r"KV-cache geometry \(kv_heads\)"),
         ("expert", {"head_dim": 64}, r"KV-cache geometry \(head_dim\)"),
         ("vision", {"hidden_act": "gelu"}, "tanh-approximated GELU"),
+        ("action", {"n_waypoints": 48}, "multiple of 32"),
+        ("tokens", {"eos": 135084}, "EOS is the CoT anchor"),
     ],
 )
 def test_unsupported_config_rejected(cfg, part, change, message, expect_error):

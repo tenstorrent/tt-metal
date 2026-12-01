@@ -4,6 +4,7 @@
 
 import json
 import math
+import re
 import shutil
 import zlib
 from pathlib import Path
@@ -15,12 +16,16 @@ INDEX_FILE = "model.safetensors.index.json"
 # The shard name every tensor of a random checkpoint maps to; no such file exists.
 RANDOM_SHARD = "random"
 _SAFETENSORS_DTYPES = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32}
+# The layer index in a checkpoint name: `vlm.model.visual.encoder.layers.3.`, `expert.expert.layers.3.`, ...
+_LAYER_INDEX = re.compile(r"\.layers\.(\d+)\.")
 
 
-def load_weights(model_dir: Path, prefix: str) -> dict[str, torch.Tensor]:
+def load_weights(model_dir: Path, prefix: str, *, num_layers: int | None = None) -> dict[str, torch.Tensor]:
     """Return every checkpoint tensor under `prefix`, keyed with the prefix stripped.
 
-    A checkpoint written by `make_random_checkpoint` yields its seeded random tensors instead of reading shards.
+    With `num_layers`, the tensors of layers `num_layers` and deeper are not read: a model built shallower than the
+    checkpoint loads only its own layers. A checkpoint written by `make_random_checkpoint` yields its seeded random
+    tensors instead of reading shards.
     """
     model_dir = Path(model_dir)
     with open(model_dir / INDEX_FILE) as f:
@@ -29,6 +34,8 @@ def load_weights(model_dir: Path, prefix: str) -> dict[str, torch.Tensor]:
     names = [name for name in weight_map if name.startswith(prefix)]
     if not names:
         raise KeyError(f"no checkpoint tensors under prefix {prefix!r}")
+    if num_layers is not None:
+        names = [name for name in names if (m := _LAYER_INDEX.search(name)) is None or int(m[1]) < num_layers]
 
     random_init = index.get("metadata", {}).get("random_init")
     if random_init is not None:

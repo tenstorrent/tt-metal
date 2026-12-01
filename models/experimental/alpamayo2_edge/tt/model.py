@@ -25,7 +25,7 @@ from models.experimental.alpamayo2_edge.tt.expert import make_expert_frame
 from models.experimental.alpamayo2_edge.tt.generate import CotResult, check_generation_args, generate_cot
 from models.experimental.alpamayo2_edge.tt.model_config import LM_HEAD_DTYPE
 from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache, TtLanguageModel
-from models.experimental.alpamayo2_edge.tt.vision import PosEmbedCache, TtVisionTower, vision_cu_seqlens
+from models.experimental.alpamayo2_edge.tt.vision import TtVisionTower
 from models.tt_dit.utils import tensor
 
 
@@ -57,14 +57,12 @@ class Alpamayo2EdgeTT:
         cfg: Alpamayo2EdgeConfig,
         *,
         vision: TtVisionTower,
-        pos_embeds: PosEmbedCache,
         lm: TtLanguageModel,
         action: TtActionPath,
     ) -> None:
         self.cfg = cfg
         self.device = lm.device
         self.vision = vision
-        self.pos_embeds = pos_embeds
         self.lm = lm
         self.action = action
 
@@ -79,7 +77,8 @@ class Alpamayo2EdgeTT:
         """Builds every block at the config's depths and loads the checkpoint into it.
 
         Args:
-            cfg: Defaults to the `nvidia/Alpamayo2-Edge` snapshot, with the `ALPAMAYO_NUM_LAYERS` override.
+            cfg: As `load_config` returns it, which checks it with `validate_supported`; defaults to the
+                `nvidia/Alpamayo2-Edge` snapshot, with the `ALPAMAYO_NUM_LAYERS` override.
             lm_head_dtype: Weight dtype of the LM's vocabulary projection.
         """
         if cfg is None:
@@ -87,17 +86,13 @@ class Alpamayo2EdgeTT:
         return cls(
             cfg,
             vision=TtVisionTower.from_checkpoint(cfg, device=device),
-            pos_embeds=PosEmbedCache.from_checkpoint(cfg, device=device),
             lm=TtLanguageModel.from_checkpoint(cfg, device=device, lm_head_dtype=lm_head_dtype),
             action=TtActionPath.from_checkpoint(cfg, device=device),
         )
 
     def encode_images(self, inp: ModelInputs) -> ttnn.Tensor:
         """`[V, hidden]` device embeddings of the prompt's image tokens, in prompt order."""
-        patches = tensor.bf16_tensor(inp.patches, device=self.device)
-        return self.vision.forward(
-            patches, self.pos_embeds.get(inp.image_grid_thw), vision_cu_seqlens(inp.image_grid_thw)
-        )
+        return self.vision.forward(tensor.bf16_tensor(inp.patches, device=self.device), inp.image_grid_thw)
 
     def run(
         self,
@@ -110,19 +105,33 @@ class Alpamayo2EdgeTT:
         max_new_tokens: int = MAX_NEW_TOKENS,
         keep_intermediates: bool = False,
     ) -> TtRun:
-        """`infer`, plus the CoT result and stage timings.
+        """`num_samples` trajectories of one prompt, each with its own sampled CoT, with the CoT result and stage
+        timings.
 
-        With `keep_intermediates`, the vision embeddings and every step's logits are also read back to the host.
+        Args:
+            inp: A single unpadded prompt, as the official package prepares it.
+            num_samples: Below 8 or a multiple of 8, at most 32 (the decode's limits).
+            forced_cot: `[T]` ids for every sample, or `[num_samples, T]`, taken in place of sampling; each row must
+                contain the anchor.
+            noise: `[num_samples, n_waypoints, action_dim]` flow start; drawn from `seed` when omitted.
+            seed: Seeds the CoT sampling and the default noise.
+            keep_intermediates: Also reads back the vision embeddings and every step's logits.
+
+        Raises:
+            ValueError: Arguments that do not fit the prompt (checked before any device work), or a sample has no
+                `<traj_future_start>` anchor after `max_new_tokens` tokens.
         """
         acfg = self.cfg.action
         if forced_cot is not None and forced_cot.ndim == 1:
             forced_cot = forced_cot.expand(num_samples, -1)
-        check_generation_args(inp, num_samples=num_samples, max_new_tokens=max_new_tokens, forced=forced_cot)
-        vision_rows = int(inp.image_grid_thw.prod(-1).sum()) // self.cfg.vision.merge**2
-        image_tokens = int((inp.input_ids == self.cfg.tokens.image).sum())
-        if image_tokens != vision_rows:
-            msg = f"{image_tokens} image tokens for the {vision_rows} vision embeddings of the image grids"
-            raise ValueError(msg)
+        check_generation_args(
+            inp,
+            tokens=self.cfg.tokens,
+            image_rows=int(inp.image_grid_thw.prod(-1).sum()) // self.cfg.vision.merge**2,
+            num_samples=num_samples,
+            max_new_tokens=max_new_tokens,
+            forced=forced_cot,
+        )
         noise_shape = (num_samples, acfg.n_waypoints, acfg.action_dim)
         if noise is None:
             noise = torch.randn(*noise_shape, generator=torch.Generator().manual_seed(seed))
@@ -157,7 +166,9 @@ class Alpamayo2EdgeTT:
 
         mark = time.perf_counter()
         try:
-            frame = make_expert_frame(cot, inp, ecfg=self.cfg.expert, n_waypoints=acfg.n_waypoints, device=self.device)
+            frame = make_expert_frame(
+                cot.offsets, inp.rope_deltas, ecfg=self.cfg.expert, n_waypoints=acfg.n_waypoints, device=self.device
+            )
             actions = self.action.sample(noise, cache=cot.cache, frame=frame)
         finally:
             cot.cache.deallocate()
@@ -184,19 +195,7 @@ class Alpamayo2EdgeTT:
         seed: int = 0,
         max_new_tokens: int = MAX_NEW_TOKENS,
     ) -> Prediction:
-        """`num_samples` trajectories of one prompt, each with its own sampled CoT.
-
-        Args:
-            inp: A single unpadded prompt, as the official package prepares it.
-            forced_cot: `[T]` ids for every sample, or `[num_samples, T]`, taken in place of sampling; each row must
-                contain the anchor.
-            noise: `[num_samples, n_waypoints, action_dim]` flow start; drawn from `seed` when omitted.
-            seed: Seeds the CoT sampling and the default noise.
-
-        Raises:
-            ValueError: Arguments that do not fit the prompt (checked before any device work), or a sample has no
-                `<traj_future_start>` anchor after `max_new_tokens` tokens.
-        """
+        """`run(...).prediction`."""
         return self.run(
             inp,
             num_samples=num_samples,

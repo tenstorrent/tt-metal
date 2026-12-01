@@ -18,9 +18,7 @@ import torch
 import ttnn
 from models.experimental.alpamayo2_edge.common.action import expert_mask, expert_position_ids
 from models.experimental.alpamayo2_edge.common.config import TextConfig
-from models.experimental.alpamayo2_edge.common.inputs import ModelInputs
-from models.experimental.alpamayo2_edge.tt.common import drop_unbuilt_layers, round_up, single_device_ctx
-from models.experimental.alpamayo2_edge.tt.generate import CotResult
+from models.experimental.alpamayo2_edge.tt.utils import round_up, single_device_ctx
 from models.experimental.alpamayo2_edge.tt.model_config import (
     EXPERT_ROPE_DTYPE,
     EXPERT_WEIGHT_DTYPE,
@@ -56,39 +54,24 @@ class ExpertFrame:
 
 
 def make_expert_frame(
-    cot: CotResult, inp: ModelInputs, *, ecfg: TextConfig, n_waypoints: int, device: ttnn.Device
+    offsets: torch.Tensor, rope_deltas: torch.Tensor, *, ecfg: TextConfig, n_waypoints: int, device: ttnn.Device
 ) -> ExpertFrame:
-    """Mask and rotary tables of the `n_waypoints` action tokens for the B samples of `cot`.
+    """Mask and rotary tables of the `n_waypoints` action tokens of B samples of one prompt.
 
-    `inp` is the single prompt the CoT was generated from. The action tokens continue each sample's text right after
-    its anchor, at `rope_deltas + offset + arange(n_waypoints)` on every M-RoPE axis, so the interleaved M-RoPE
-    reduces to 1D RoPE over the full frequency table.
+    Args:
+        offsets: `[B]` prompt length + index of each sample's first anchor + 1 (`CotResult.offsets`).
+        rope_deltas: `[1, 1]` the prompt's M-RoPE offset. The action tokens continue each sample's text right after
+            its anchor, at `rope_deltas + offset + arange(n_waypoints)` on every M-RoPE axis, so the interleaved
+            M-RoPE reduces to 1D RoPE over the full frequency table.
     """
-    batch = cot.tokens.shape[0]
-    if inp.input_ids.shape[0] != 1 or not bool(inp.attention_mask.all()):
-        msg = "the expert frame takes the single unpadded prompt the CoT was generated from"
-        raise ValueError(msg)
-    if n_waypoints % ttnn.TILE_SIZE != 0:
-        msg = f"fill_cache writes whole tiles, so the action token count must be a multiple of 32, got {n_waypoints}"
-        raise ValueError(msg)
-    if cot.cache is None:
-        msg = "the CoT's cache has been released"
-        raise ValueError(msg)
-    p_pad = round_up(cot.prefix_length, ttnn.TILE_SIZE)
-    if p_pad + n_waypoints > cot.cache.size:
-        msg = f"a {cot.cache.size}-row cache cannot hold the {n_waypoints} action rows after row {p_pad}"
-        raise ValueError(msg)
-
-    rope_deltas = inp.rope_deltas.repeat_interleave(batch, dim=0)
-    positions = expert_position_ids(cot.offsets, rope_deltas, n_waypoints)
+    p_pad = round_up(int(offsets.max()), ttnn.TILE_SIZE)
+    positions = expert_position_ids(offsets, rope_deltas, n_waypoints)
     rope = RotaryEmbedding(head_size=ecfg.head_dim, config=RopeConfig(theta=ecfg.rope_theta))
     cos, sin = rope.forward(
         tensor.from_torch(positions.float(), device=device, dtype=ttnn.float32), dtype=EXPERT_ROPE_DTYPE
     )
-
     # Columns from a sample's offset to p_pad are text after its anchor, or rows no sample wrote: both masked.
-    prompt_mask = inp.attention_mask.repeat_interleave(batch, dim=0)
-    mask = expert_mask(cot.offsets, prompt_mask, p_pad, n_waypoints).clamp(min=MASKED)
+    mask = expert_mask(offsets, p_pad, n_waypoints).clamp(min=MASKED)
     return ExpertFrame(p_pad=p_pad, mask=tensor.from_torch(mask, device=device), cos=cos, sin=sin)
 
 
@@ -181,6 +164,9 @@ class TtExpertLayer(Module):
 
 
 class TtExpert(Module):
+    """The expert text stack. Layer i attends over LM layer i's cache, so the depths must match (`validate_supported`
+    checks the config)."""
+
     def __init__(self, ecfg: TextConfig, *, device: ttnn.Device) -> None:
         super().__init__()
         ctx = single_device_ctx(device)
@@ -189,7 +175,8 @@ class TtExpert(Module):
 
     @staticmethod
     def convert_state(expert: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Checkpoint `expert.expert.*` tensors, prefix stripped -> our keys."""
+        """Checkpoint `expert.expert.*` tensors, prefix stripped -> our keys; each layer's q/k/v projections are fused
+        into `qkv`."""
         state = STATE_CONVERSION.convert(expert)
         layers = {key.split(".")[1] for key in state if key.startswith("layers.")}
         for index in layers:
@@ -197,10 +184,6 @@ class TtExpert(Module):
             # nlp_create_qkv_heads splits the fused width as [Q heads | K heads | V heads].
             state[f"{prefix}qkv.weight"] = torch.cat([state.pop(f"{prefix}{p}_proj.weight") for p in "qkv"], dim=0)
         return state
-
-    def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
-        super()._prepare_torch_state(state)
-        drop_unbuilt_layers(state, "layers.", len(self.layers))
 
     def forward(self, x: ttnn.Tensor, *, cache: AlpamayoCache, frame: ExpertFrame) -> ttnn.Tensor:
         """`x` `[B, N, hidden]` action embeddings -> `[B, N, hidden]` after the final norm.

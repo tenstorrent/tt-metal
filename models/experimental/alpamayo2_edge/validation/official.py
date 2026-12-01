@@ -5,7 +5,6 @@
 """The official NVlabs model and its input preparation, for the scripts that run in the capture environment."""
 
 import json
-import re
 from pathlib import Path
 
 from transformers.initialization import no_init_weights
@@ -15,8 +14,6 @@ from alpamayo2_edge.helper import prepare_model_inputs
 from alpamayo2_edge.models.alpamayo2_edge import Alpamayo2Edge
 from alpamayo2_edge.models.utils import fuse_traj_tokens
 from models.experimental.alpamayo2_edge.common.weights import load_weights
-
-_LAYER_KEY = re.compile(r"\.layers\.(\d+)\.")
 
 
 def official_config(model_dir: Path, num_layers: int | None) -> Alpamayo2EdgeConfig:
@@ -40,12 +37,7 @@ def load_official(model_dir: Path, num_layers: int | None) -> Alpamayo2Edge:
     """
     with no_init_weights():
         model = Alpamayo2Edge(official_config(model_dir, num_layers))
-    state = {
-        name: tensor
-        for name, tensor in load_weights(model_dir, "").items()
-        if num_layers is None or (match := _LAYER_KEY.search(name)) is None or int(match[1]) < num_layers
-    }
-    model.load_state_dict(state, strict=True)
+    model.load_state_dict(load_weights(model_dir, "", num_layers=num_layers), strict=True)
     return model.float().eval()
 
 

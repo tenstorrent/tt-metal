@@ -20,6 +20,8 @@ from models.experimental.alpamayo2_edge.common.config import TokenIds
 from models.experimental.alpamayo2_edge.common.inputs import ModelInputs
 from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS, find_anchor_offsets, sample
 from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache, TtLanguageModel
+from models.experimental.alpamayo2_edge.tt.utils import round_up
+from models.tt_dit.encoders.transformer import MAX_CHUNK_SIZE
 from models.tt_dit.utils import tensor
 
 
@@ -44,9 +46,19 @@ def _supported_batch(batch: int) -> bool:
 
 
 def check_generation_args(
-    inp: ModelInputs, *, num_samples: int, max_new_tokens: int, forced: torch.Tensor | None
+    inp: ModelInputs,
+    *,
+    tokens: TokenIds,
+    image_rows: int,
+    num_samples: int,
+    max_new_tokens: int,
+    forced: torch.Tensor | None,
 ) -> None:
-    """Raises `ValueError` on arguments `generate_cot` cannot run, before any device work."""
+    """Raises `ValueError` on arguments `generate_cot` cannot run, before any device work.
+
+    Args:
+        image_rows: Rows of vision embeddings the prompt's image tokens take, in order.
+    """
     if inp.input_ids.shape[0] != 1 or not bool(inp.attention_mask.all()):
         msg = "generation takes a single unpadded prompt"
         raise ValueError(msg)
@@ -58,6 +70,11 @@ def check_generation_args(
         raise ValueError(msg)
     if forced is not None and forced.shape[0] != num_samples:
         msg = f"forced CoT has {forced.shape[0]} rows for {num_samples} samples"
+        raise ValueError(msg)
+    # The device embedding scatters the vision rows into the image tokens without a bounds check.
+    image_tokens = int((inp.input_ids == tokens.image).sum())
+    if image_tokens != image_rows:
+        msg = f"{image_tokens} image tokens for {image_rows} vision embeddings"
         raise ValueError(msg)
     # The decode rotates each new token at cache position + rope_deltas with a 1D table, which continues the
     # prompt's M-RoPE only when the prompt's last token sits at S - 1 + rope_deltas on all three axes.
@@ -99,17 +116,20 @@ def generate_cot(
         ValueError: The prompt's image-token count differs from the rows of `vision_embeds`, or a row has no anchor
             after `max_new_tokens` tokens or at the end of `forced`.
     """
-    check_generation_args(inp, num_samples=num_samples, max_new_tokens=max_new_tokens, forced=forced)
+    check_generation_args(
+        inp,
+        tokens=tokens,
+        image_rows=vision_embeds.shape[0],
+        num_samples=num_samples,
+        max_new_tokens=max_new_tokens,
+        forced=forced,
+    )
     try:
         prompt_len = inp.input_ids.shape[1]
-        # The device embedding scatters the vision rows into the image tokens without a bounds check.
-        image_tokens = int((inp.input_ids == tokens.image).sum())
-        if image_tokens != vision_embeds.shape[0]:
-            msg = f"{image_tokens} image tokens for {vision_embeds.shape[0]} vision embeddings"
-            raise ValueError(msg)
         rope_deltas = inp.rope_deltas[:, 0].repeat_interleave(num_samples)
-        # The last decoded row and its rope index, position + delta, must both fit the cache and its rope table.
-        needed = prompt_len + max_new_tokens + max(0, int(rope_deltas.max()))
+        # The prefill writes the prompt padded to a chunk; the last decoded row and its rope index, position + delta,
+        # must both fit the cache and its rope table.
+        needed = max(round_up(prompt_len, MAX_CHUNK_SIZE), prompt_len + max_new_tokens + max(0, int(rope_deltas.max())))
         if needed > cache.size:
             msg = f"a {cache.size}-row cache cannot hold {prompt_len} prompt and {max_new_tokens} new tokens"
             raise ValueError(msg)
