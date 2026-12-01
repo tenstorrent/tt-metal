@@ -21,11 +21,17 @@ def _source_values(kind, shape):
     if kind == "round_up_to_max":
         # Every value rounds up to 2, past the largest mantissa, so it has to clamp. 1 + 127/128 is exact in bfloat16.
         return torch.full(shape, 1.9921875) * torch.where(torch.rand(shape) < 0.5, -1.0, 1.0)
-    if kind == "zeros_and_tiny":
+    if kind == "zeros_and_small":
         x = torch.randn(shape)
         x[torch.rand(shape) < 0.3] = 0.0
         x[torch.rand(shape) < 0.2] *= 1e-12
         return x
+    if kind == "tiny_blocks":
+        # Whole blocks near the bottom of the normal range.
+        return torch.randn(shape) * 2.0**-110
+    if kind == "huge_blocks":
+        # Whole blocks just below 2^127, the largest the device rounds.
+        return torch.randn(shape).clamp(-1.99, 1.99) * 2.0**126
     raise ValueError(kind)
 
 
@@ -39,7 +45,9 @@ def _source_values(kind, shape):
         (ttnn.bfloat8_b, ttnn.bfloat4_b),
     ],
 )
-@pytest.mark.parametrize("kind", ["randn", "wide_range", "ties", "round_up_to_max", "zeros_and_tiny"])
+@pytest.mark.parametrize(
+    "kind", ["randn", "wide_range", "ties", "round_up_to_max", "zeros_and_small", "tiny_blocks", "huge_blocks"]
+)
 @pytest.mark.parametrize("shape", [(128, 128), (2, 64, 96)])
 def test_typecast_to_block_float_matches_from_torch(device, input_dtype, output_dtype, kind, shape):
     # Quantize to the input dtype on the host first, so device and host start from the same values.
@@ -75,5 +83,17 @@ def test_typecast_to_block_float_unaligned_width_matches_from_torch(device, outp
     torch.manual_seed(0)
     x = torch.randn(64, 50)
     t = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    expected = ttnn.to_torch(ttnn.from_torch(x, dtype=output_dtype, layout=ttnn.TILE_LAYOUT)).float()
+    assert torch.equal(ttnn.to_torch(ttnn.typecast(t, output_dtype)).float(), expected)
+
+
+@pytest.mark.xfail(reason="a block whose largest value is at least 2^127 is left to the packer, which does not round")
+@pytest.mark.parametrize("output_dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b])
+def test_typecast_to_block_float_top_of_range_matches_from_torch(device, output_dtype):
+    torch.manual_seed(0)
+    x = ttnn.to_torch(
+        ttnn.from_torch(torch.randn(64, 64) * 2.0**127, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    ).float()
+    t = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     expected = ttnn.to_torch(ttnn.from_torch(x, dtype=output_dtype, layout=ttnn.TILE_LAYOUT)).float()
     assert torch.equal(ttnn.to_torch(ttnn.typecast(t, output_dtype)).float(), expected)
