@@ -386,3 +386,77 @@ Each site carries its justification in the kernel-head comment.
   - `test_g6_permute_blocks_rm_perf.py`: direct-gather, write-group and write-before-last-block variants.
   - `test_g6_permute_blocks_rm_ablation_debug.py`: FLUX_73 arms (the guards are still temporary; see its docstring).
 - Remaining headroom (finding): F73 sits ~4 µs above its 19 µs read floor (8 MiB of 64 B slots for 512 KiB of payload; the 2.3 µs roofline counts only the payload, which no read pattern of 4 B DRAM pages reaches: one request per page measured 144 µs in Refinement 5). The tail is the last block's gather plus the trailing group writes, and writing earlier slows the other cores' reads. Next to try: split the last block's gather between NCRISC (idle once its reads land) and BRISC, or give each core a smaller final block. Not done here: both change the reader/writer handshake and would save at most the ~2 µs gather tail.
+
+## Perf 2
+- Date: 2026-12-01. Blackhole p150b, 110 worker cores, 1350 MHz. Times are `DEVICE KERNEL DURATION [ns]`: the median of launches 2–12 of the case bench (`generated/meta/g6_permute/bench/bench_cases.py`) or of `tests/.../perf2/test_perf2_split.py`, unless noted. When tracy's ops CSV was missing, the same span was read from the device log. `SUPPORTED` is unchanged. Only cells above 32 tiles were measured; the Qwen cells are golden-only.
+- Focus: LOOSE_CASES[0], FLUX_74 `[1,64,128,32,2,2]` bf16 ROW_MAJOR DRAM, dims (0,1,4,2,5,3), gate exact (no precision knobs). Second target FLUX_73.
+
+### Measured breakdown (FLUX_74 DRAM, before this round)
+- Baseline (bench, this session): F74 80,492; F73 23,184.
+- Ablation (cumulative stubs, every barrier and CB handshake kept; fresh-cache, one launch per arm). The hooks `G6_ABLATE_READS/GATHER/WRITES` now sit permanently in the direct path.
+
+  | Arm | ns |
+  |---|---|
+  | full | 80,264 |
+  | no writes | 72,607 |
+  | no gather (reads + writes) | 78,300 |
+  | reads only | 70,564 |
+  | no reads (gather + writes) | 38,050 |
+  | gather only | 33,293 |
+  | writes only | 12,326 |
+  | all stubbed | 4,015 |
+
+- Ranked:
+  - Reads: 70.6 µs, 88 % of the wall. That is 32 MiB of 64 B slots against a ~66 µs bound at 376 B/cycle (`/perf-ceiling-dm` bound under the input contract; 93 % of it).
+  - Writes: +7.7 µs on top of the reads (2 MiB; ~4 µs at the DRAM rate).
+  - Gather: hidden, ~2 µs at the tail.
+  - Floor for reads plus writes is ~70 µs, so ~10 µs of headroom.
+- Finding: per-core finish times are bimodal by physical column.
+  - Reads-only arm: the 70 cores at x=1..7 end at 89–95k cycles; the 40 cores at x=11..14 end at 66–72k.
+  - Full arm: 75k–108k.
+  - The idea agents later found that the left/right medians move between runs, while the slowest core stays at ~105–108k.
+
+### Portfolio and verdicts
+| Idea | Verdict | Before → after (ns) | Domain / notes |
+|---|---|---|---|
+| `noc_route_select`: choose the NoC per (core, DRAM bank) by route (reader), and the same for writes (writer twin) | NULL | F74 80,784 → LP rule 80,895 (flat), shortest-route 85,667 (+6 %); F73 23,067 → 23,021 / 24,521 | The links are not the limit: the LP halves the model's busiest link and the time does not move. What limits it is keeping both NoC ports of every bank equally loaded; shortest-route loads them 67/43 instead of 55/55. Writer twin flat to +2.7 %. `perf_experiments/noc_route_select/` |
+| `weighted_split`: unit split proportional to run^-α, where run = worker columns in the core's run of consecutive worker NoC columns | **WIN, graduated** | F73 23,103 / 23,132 / 23,278 → **22,344 / 22,300 / 22,256** (−3.6 %, 3 alternating pairs); F74 80,761 / 80,567 / 80,514 → 78,999 / 80,233 / 79,716 (−1.2 %, flat) | α sweep (subagent, F74): 0.25 flat, 0.5 best, 0.75 +1.4 %, 1.0 +4.8 %. The F74 reads are DRAM-bound overall, so it is flat there. `perf_experiments/weighted_split/` |
+| `gather_tail` (operator candidate 1): NCRISC gathers part of the last block; smaller final block; two-way work sharing | NULL on the targets | F74 82,294 → 80,393 (−2.3 %, noise); F73 23,488 → 23,384 | Running the gather on both RISCs at once slows each down (L1 contention). The slowest cores' tail is two back-to-back gathers. Off target, `split` gave −3.6 to −4.3 % on F73 in L1, W=30 and J=3 (compact fallback): 3 runs each, non-production cells. Not graduated: production flat, and it adds two CBs and a cross-RISC handoff to the FLUX writer. `perf_experiments/gather_tail/` (`graduate.patch`) |
+| Standing idea: read once, multicast | not applicable | — | Each input page is read by exactly one core. |
+
+### What graduated
+- **DRAM unit split weighted by worker column run** (`split_units_weighted`, `SPLIT_RUN_ALPHA = 0.5` in `g6_permute_program_descriptor.py`). Each core gets a contiguous range ∝ run^-0.5.
+  - The column runs come from `device.worker_core_from_logical_core` (7 and 4 on this p150b), cached per device. They are part of the program cache key, with α, so a differently harvested chip gets its own plan.
+  - `units_g1` is now the largest per-core count, so L1 sizing and the write groups follow it.
+  - Kernels unchanged: the per-core `(start, count)` runtime args already carried the split.
+- Domain: every regime on DRAM input with at least 4 units per core, except the measured carve-outs below. This is `blocks_rm_gather` / `blocks_rm_bank_coalesced` and `nhwc_tile_bfp8_transpose` (flat: p53 shape in DRAM 10,184 → 10,233, bit-identical output).
+- Carve-outs (equal split), each with its measured reason:
+  - L1 input: FLUX_74 in L1 67.5 → 77.8 µs at α 0.5 (subagent). L1 banks sit one per worker and the equal split is already balanced. In the op, F74 L1 stays 67,555 / 67,530.
+  - `rows_tile_scatter` in DRAM: [1,64,100,256] 76,633 / 76,219 → 82,182 / 81,632 (+7 %); [1,32,256,512] 173,904 → 181,386 (+4.3 %).
+  - `nhwc_rm_transpose` in DRAM: [1,128,256,32] 43,664 / 43,424 → 45,067 / 45,136 (+3.6 %); [1,64,256,64] flat (28,701 → 28,764).
+  - Fewer than 4 units per core: the weighted share must stay ≥ 1 unit.
+- Wider check: [1,128,128,32,2,2] DRAM 163,778 → 157,810 (−3.6 %).
+- Code replaced: none deleted. `split_units` stays as the equal split that the carve-outs and the fallback call.
+- Instrumentation: `PERM-WR-LAST-GROUP` zone around the final grouped write; permanent ablation hooks on the direct path.
+- Correctness: `test_perf2_split.py` checks each case bit for bit against torch (bf16). It also checks the weighted output against the equal split's.
+
+### Guard set (after, same session; stock = ab.json)
+| Case | Before | After | Stock |
+|---|---|---|---|
+| F74 | 80,492 | 79,571 | 1,240,501 |
+| F73 | 23,184 | 22,276 | 276,857 |
+| P44 (L1, path unchanged) | 7,714 (operator) | 7,714 | 15,387 |
+| P53 (L1, path unchanged) | 8,001 (operator) | 7,996 | 35,225 |
+
+- Qwen Q301–Q308: at most 32 tiles each, so golden only. Their path is unchanged (fewer than 4 units per core, and `rows_tile_scatter` is carved out). Every case stays faster than stock.
+- Golden: 39 / 39. Unit suites (`test_g6_permute{,_blocks_rm,_nhwc_bfp8,_nhwc_rm,_alignment}.py`): 141 / 141.
+
+### Operator candidates
+- operator candidate 1: not graduated. Splitting the last block's gather between NCRISC and BRISC is flat on the production cells: F74 82,294 → 80,393 (−2.3 %, inside noise), F73 23,488 → 23,384. A smaller final block is also flat (F74 80,564, F73 23,787). Both RISCs gathering at once contend for L1 (a half block takes 1,360–1,414 cycles instead of ~920).
+- operator candidate 2 (fewer DRAM bytes): not built. No read pattern of 4 B pages in 64 B slots moves fewer bytes at a usable request rate (one request per page measured 144 µs, Refinement 5).
+
+### Helper bypasses — none
+This round adds no raw-LLK or helper-bypassing path. The weighted split is host-only; the ablation hooks and the zone sit in existing raw-dataflow kernels whose justification comments are unchanged.
+
+### Artifacts
+- `perf_experiments/{noc_route_select,weighted_split,gather_tail}/`; `tests/ttnn/unit_tests/operations/g6_permute/perf2/test_perf2_split.py`.
