@@ -15,6 +15,7 @@
 // Named compile-time args (flat_options.hpp): row_tiles_per_sub_block, intermediate_tiles (the K tiles),
 // down_k_block_tiles (K tiles per weight block), down_columns (y tile columns of this core), down_block_tiles (tiles
 // per weight block), down_weight_ring_blocks (the in1 ring's blocks)
+#include "api/debug/kernel_profiler.hpp"
 #include <cstdint>
 
 #include "api/compute/compute_kernel_api.h"
@@ -184,6 +185,10 @@ void compute_schedule() {
             read_entry();
         }
     }
+#if GLM_PROFILE_ZONES
+    // Compute/pack has finished; handoff and credit drain can still be outstanding.
+    DeviceTimestampedData("GLM-REC-expert-compute-complete", entries);
+#endif
     cb_pop_front(schedule_cb, 1);
 }
 

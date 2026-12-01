@@ -18,6 +18,7 @@ block_stages.py.
 """
 
 import sys
+import os
 from pathlib import Path
 
 import pytest
@@ -34,6 +35,9 @@ from block_stages import (  # noqa: E402
     BlockStages,
     host_weights,  # noqa: F401 (the module's host weight cache fixture)
     skip_unless_galaxy,
+    _params,
+    ARGS,
+    INDIRECT,
 )
 from op_checks import (  # noqa: E402
     BLOCK_OPS,
@@ -131,3 +135,63 @@ def test_experts_combine_perf(case, routing, mesh_device, device_params, host_we
     logger.info(f"PERF {label}: median {us:.1f} us (min {min(t) / 1e3:.1f}, max {max(t) / 1e3:.1f}) x{len(t)}")
     baseline = COMBINE_US.get(case.id, {}).get(routing)
     check_perf(label, us, baseline, case.perf_margin, where=f'COMBINE_US["{case.id}"]["{routing}"]')
+
+
+@pytest.mark.parametrize(ARGS, [p for p in _params(("uniform", "zipf"))
+                              if p.values[0].id == "glm53-8x4-5120"], indirect=INDIRECT)
+def test_glm_matched_experts_rec(case, routing, mesh_device, device_params, host_weights):
+    """Same dispatch, counts, token indices and packed weights in both paths.
+
+    Different output handoffs are intentional and logged. Excess REC time is not
+    labeled interference: expert completion, weight/credit waits and final drain
+    must discriminate it. Actual factory plans must be checked before attribution.
+    """
+    from models.demos.deepseek_v3_d_p.utils.glm_profile import HostLedger, profile_context, write_json
+    skip_unless_galaxy()
+    output = Path(os.environ["GLM_PROFILE_OUT"])
+    op = BlockStages(mesh_device, case, host_weights)
+    traces = []
+    flat_output = None
+    ledger = HostLedger(output / "host.jsonl")
+    try:
+        op.route(routing)
+        h = op.head
+        assert op.Hr % op.xg.shape[-1] == 0
+        pages = op.Hr // op.xg.shape[-1]
+        def experts():
+            return op.experts(op.xg, h.counts, h.regions, token_index=h.token_index,
+                              x_pages_per_row=pages, y_row_major=True, down_fp32=True, output=flat_output)
+        flat_output = experts()
+        op.check(op(), f"matched REC {case.id} {routing}")
+        ttnn.synchronize_device(mesh_device)
+        write_json(output / "matched-inputs.json", dict(
+            routing=routing, seed=case.seed, weights="synthetic; identical packed weights for both paths",
+            input_addresses=dict(x=op.xg.buffer_address(), counts=h.counts.buffer_address(),
+                                 regions=h.regions.buffer_address(), token_index=h.token_index.buffer_address(),
+                                 gate_up=op.experts.w_gu.buffer_address(), down=op.experts.w_d.buffer_address()),
+            flat_plan=op.experts.plan.as_dict(), accumulators=op.block.accumulators,
+            splits=op.block.splits, row_blocks=op.head.row_blocks, x_pages_per_row=pages,
+            down_fp32=True, standalone_output="BF16 row-major DRAM",
+            fused_output="weighted snapped combine via production handoff",
+            plan_match="requires comparison with actual GLM_PROFILE_REC_PLAN and flat factory records",
+            real_routes=False, inference="REC minus standalone is not evidence of interference"))
+        for label, fn in (("experts",experts),("rec",op)):
+            with profile_context(-1, "matched_"+label):
+                tid = ttnn.begin_trace_capture(mesh_device,cq_id=0)
+                fn()
+                ttnn.end_trace_capture(mesh_device,tid,cq_id=0)
+            traces.append((label,tid))
+        # Alternate paths in one process on the same Galaxy. No production ack timing here.
+        for replay in range(3):
+            for label,tid in traces:
+                ledger.replay(lambda: ttnn.execute_trace(mesh_device,tid,cq_id=0,blocking=False),
+                              lambda: ttnn.synchronize_device(mesh_device), path=label,
+                              routing=routing, replay=replay)
+        op.check(op(), f"matched REC after replay {case.id} {routing}")
+    finally:
+        ledger.close()
+        for _,tid in traces:
+            ttnn.release_trace(mesh_device,tid)
+        if flat_output is not None:
+            ttnn.deallocate(flat_output)
+        op.close()

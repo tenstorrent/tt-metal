@@ -1,0 +1,989 @@
+# Explicit mesh coordinates. Distance is a topology expectation; retain actual built routes.
+{
+  "Tests": [
+    {
+      "name": "GLM_M3_bidirectional_row_adjacent_links1_bytes4096",
+      "benchmark_mode": true,
+      "sync": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 4096,
+        "num_packets": 20000
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    1,
+                    0
+                  ]
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "device": [
+            0,
+            [
+              1,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    0,
+                    0
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GLM_M3_bidirectional_column_adjacent_links1_bytes4096",
+      "benchmark_mode": true,
+      "sync": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 4096,
+        "num_packets": 20000
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    0,
+                    1
+                  ]
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "device": [
+            0,
+            [
+              0,
+              1
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    0,
+                    0
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GLM_M3_bidirectional_row_wrap_links1_bytes4096",
+      "benchmark_mode": true,
+      "sync": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 4096,
+        "num_packets": 20000
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              7,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    0,
+                    0
+                  ]
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    7,
+                    0
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GLM_M3_bidirectional_column_wrap_links1_bytes4096",
+      "benchmark_mode": true,
+      "sync": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 4096,
+        "num_packets": 20000
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              0,
+              3
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    0,
+                    0
+                  ]
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    0,
+                    3
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GLM_M3_latency_torus_distance1_links1_bytes4096",
+      "latency_test_mode": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 4096,
+        "num_packets": 128
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    0,
+                    1
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GLM_M3_latency_torus_distance2_links1_bytes4096",
+      "latency_test_mode": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 4096,
+        "num_packets": 128
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    0,
+                    2
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GLM_M3_latency_torus_distance3_links1_bytes4096",
+      "latency_test_mode": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 4096,
+        "num_packets": 128
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    1,
+                    2
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GLM_M3_latency_torus_distance4_links1_bytes4096",
+      "latency_test_mode": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 4096,
+        "num_packets": 128
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    2,
+                    2
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GLM_M3_latency_torus_distance5_links1_bytes4096",
+      "latency_test_mode": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 4096,
+        "num_packets": 128
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    3,
+                    2
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GLM_M3_latency_torus_distance6_links1_bytes4096",
+      "latency_test_mode": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 4096,
+        "num_packets": 128
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    4,
+                    2
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GLM_M3_bidirectional_row_adjacent_links1_bytes12352",
+      "benchmark_mode": true,
+      "sync": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 12352,
+        "num_packets": 20000
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    1,
+                    0
+                  ]
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "device": [
+            0,
+            [
+              1,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    0,
+                    0
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GLM_M3_bidirectional_column_adjacent_links1_bytes12352",
+      "benchmark_mode": true,
+      "sync": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 12352,
+        "num_packets": 20000
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    0,
+                    1
+                  ]
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "device": [
+            0,
+            [
+              0,
+              1
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    0,
+                    0
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GLM_M3_bidirectional_row_wrap_links1_bytes12352",
+      "benchmark_mode": true,
+      "sync": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 12352,
+        "num_packets": 20000
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              7,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    0,
+                    0
+                  ]
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    7,
+                    0
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GLM_M3_bidirectional_column_wrap_links1_bytes12352",
+      "benchmark_mode": true,
+      "sync": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 12352,
+        "num_packets": 20000
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              0,
+              3
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    0,
+                    0
+                  ]
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    0,
+                    3
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GLM_M3_latency_torus_distance1_links1_bytes12352",
+      "latency_test_mode": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 12352,
+        "num_packets": 128
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    0,
+                    1
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GLM_M3_latency_torus_distance2_links1_bytes12352",
+      "latency_test_mode": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 12352,
+        "num_packets": 128
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    0,
+                    2
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GLM_M3_latency_torus_distance3_links1_bytes12352",
+      "latency_test_mode": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 12352,
+        "num_packets": 128
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    1,
+                    2
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GLM_M3_latency_torus_distance4_links1_bytes12352",
+      "latency_test_mode": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 12352,
+        "num_packets": 128
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    2,
+                    2
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GLM_M3_latency_torus_distance5_links1_bytes12352",
+      "latency_test_mode": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 12352,
+        "num_packets": 128
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    3,
+                    2
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GLM_M3_latency_torus_distance6_links1_bytes12352",
+      "latency_test_mode": true,
+      "fabric_setup": {
+        "topology": "Torus",
+        "torus_config": "XY",
+        "num_links": 1,
+        "max_packet_size": 12352
+      },
+      "defaults": {
+        "ftype": "unicast",
+        "ntype": "unicast_write",
+        "size": 12352,
+        "num_packets": 128
+      },
+      "senders": [
+        {
+          "device": [
+            0,
+            [
+              0,
+              0
+            ]
+          ],
+          "patterns": [
+            {
+              "destination": {
+                "device": [
+                  0,
+                  [
+                    4,
+                    2
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

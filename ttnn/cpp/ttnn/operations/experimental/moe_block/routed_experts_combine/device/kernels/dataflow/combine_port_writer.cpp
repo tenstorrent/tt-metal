@@ -35,6 +35,7 @@
 // accumulator's output writes), per_chip_accumulator_table (a home chip's accumulator cores from a DRAM table),
 // shared_landing (slot grants instead of rings), landing_on_flat_expert_cores (the slots on the flat expert cores).
 
+#include "api/debug/kernel_profiler.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -506,6 +507,9 @@ void kernel_main() {
     };
     // one row (one packet with its trailer, the header word at LASTPB) from L1 src to its home's ring (shared: its
     // grant's slot); false: not yet (the ring's layout has not arrived, or the ring is full; shared: no grant yet)
+#if GLM_PROFILE_ZONES
+    uint32_t credit_blocked_attempts = 0;
+#endif
     auto send_row = [&](uint32_t src) -> bool {
         const uint32_t hdr =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + LASTPB)[combine_formats::kTrailerHeader];
@@ -530,6 +534,9 @@ void kernel_main() {
                 return false;
             }
             if (dep + cred[ci] - u < 1) {
+#if GLM_PROFILE_ZONES
+                ++credit_blocked_attempts;  // attempts, not stall cycles: other rows may progress
+#endif
                 return false;
             }
             dst = combine_formats::ring_layout_first_slot(lw) + (u - u0[ci]) % dep;  // (my ring's slot)
@@ -599,6 +606,10 @@ void kernel_main() {
     // drain: every row this port injected is consumed (its credit snapshot landed), so nothing of this call reaches
     // this core after the program ends (the arena is per call: its L1 is another op's after this)
     // (shared: every grant snapshot addressed to this port landed - each row used a grant, so the counts reach used)
+    {
+#if GLM_PROFILE_ZONES
+    DeviceZoneScopedN("GLM-REC-credit-final-drain");
+#endif
     for (bool open_ = true; open_;) {
         invalidate_l1_cache();
         open_ = false;
@@ -606,6 +617,10 @@ void kernel_main() {
             open_ |= (shared_landing ? grec[(ci / AP) * snapshot_words + ci % AP] : cred[ci]) != used[ci];
         }
     }
+    }
+#if GLM_PROFILE_ZONES
+    DeviceTimestampedData("GLM-REC-credit-blocked-attempts", credit_blocked_attempts);
+#endif
     // fence: every ring-layout packet addressed to this port has landed before it ends. A home chip h forwards one
     // packet to this port every call (its port facing my chip on my link: send_layouts), whatever rows this port sends
     // it - exactly the homes this port returns credits to (sx[h] != 0, the same first-hop rule from my side). A home

@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>
+#include <string_view>
 #include "ring_indexer_score_dsa_program_factory.hpp"
 
 #include <algorithm>
@@ -210,6 +212,21 @@ ProgramDescriptor build_ring_program_descriptor(
 
     const CoreRange core_rect(CoreCoord{0, 0}, CoreCoord{cols_used - 1, rows_used - 1});
     const CoreRangeSet core_ranges(core_rect);
+    if (const char* required = std::getenv("GLM_PROFILE_REQUIRE_PRODUCTION");
+        required && std::string_view(required) == "1") {
+        TT_FATAL(T == 1064960 && Sq == 160 && D == 128 && Hi == 32,
+                 "GLM profiling score shape mismatch: T={} Sq={} D={} Hi={}", T, Sq, D, Hi);
+        TT_FATAL(cols_used == 11 && rows_used == 10 && num_blocks * cols_used == 22 && ring_size == 32,
+                 "GLM profiling score schedule mismatch: cols={} rows={} lanes={} ring={}",
+                 cols_used, rows_used, num_blocks * cols_used, ring_size);
+        TT_FATAL(q.dtype() == tt::tt_metal::DataType::BFLOAT8_B &&
+                 k.dtype() == tt::tt_metal::DataType::BFLOAT8_B,
+                 "GLM profiling requires production BFP8 indexer Q/K");
+    }
+    if (std::getenv("GLM_PROFILE_OUT")) {
+        log_info(tt::LogOp, "GLM_PROFILE_GEOMETRY score capacity={} queries={} cols={} rows={} lanes={} units_per_shard={} max_bands={}",
+                 T, Sq, cols_used, rows_used, num_blocks * cols_used, units_per_shard, max_bands);
+    }
 
     std::vector<std::vector<CoreCoord>> phys(rows_used, std::vector<CoreCoord>(cols_used));
     for (uint32_t row = 0; row < rows_used; ++row) {

@@ -2698,7 +2698,32 @@ class ttMLA:
         with self._sub_device_manager(self._push_prefetch_manager):
             # The push first: it waits on its start fence with the other chips, attention needs no one.
             prefetch()
+            self._profile_serial_join("push_sdpa", self._push_prefetch_manager)
             return attention()
+
+    def _profile_serial_join(self, region, manager_id):
+        """Opt-in matched control: drain the first branch, retain both original core grids.
+
+        The normal path is unchanged. Under trace this creates a segment boundary;
+        compare branch device intervals, not a difference of whole-forward wall times.
+        Both branches still execute on the original inputs and sub-devices.
+        """
+        mode = os.getenv("GLM_PROFILE_SERIAL_REGION", "none")
+        if mode not in ("none", "push_sdpa", "topk_gather"):
+            raise ValueError(f"unknown GLM profiling serial region {mode}")
+        if mode != region:
+            return
+        if not os.getenv("GLM_PROFILE_OUT"):
+            raise ValueError("serial profiling controls require GLM_PROFILE_OUT")
+        from models.demos.deepseek_v3_d_p.utils.glm_profile import audit_event
+        audit_event("serial_control_join", region=region, layer=self.layer_idx,
+                    manager=str(manager_id), grids="unchanged", first_branch_drained=True)
+        if self._trace_controller is not None:
+            self._trace_controller.sub_device_clear()
+            self._trace_controller.sub_device_load(manager_id)
+        else:
+            self.mesh_device.clear_loaded_sub_device_manager()
+            self.mesh_device.load_sub_device_manager(manager_id)
 
     def _prepare_sparse_kv_prefix(
         self,
@@ -2808,6 +2833,7 @@ class ttMLA:
                     sub_core_grids=resources.topk_core_grid,
                     dram_read_noc=ttnn.NOC.NOC_0,
                 )
+                self._profile_serial_join("topk_gather", resources.manager_id)
                 ttnn.tracy_message("`TT_SIGNPOST: SPARSE_MLA_KV_GATHER`")
                 kvpe_dev = self._gather_kvpe_prefix(
                     kvpe_cache,
@@ -3156,6 +3182,14 @@ class ttMLA:
             memory_config=out_mem,
             **block_cyclic,
         )
+        if os.getenv("GLM_PROFILE_OUT"):
+            from models.demos.deepseek_v3_d_p.utils.glm_profile import audit_event
+            audit_event("attention_class",layer=self.layer_idx,
+                        indexer_class="shared" if self._indexer_reuse else "full",
+                        presend=prefetch is not None,stage_layer_count=self.layer_num,
+                        next_layer_presend_eligible=self._push_next_layer,
+                        grid_source="actual SDPA factory GLM_PROFILE_GEOMETRY record",
+                        trace_controller_attached=self._trace_controller is not None)
         out = attention() if prefetch is None else self._beside_prefetch(prefetch, attention)
         if q_rm is not q:  # the caller owns q
             ttnn.deallocate(q_rm)
@@ -3215,8 +3249,20 @@ class ttMLA:
         The prefix is rounded to a whole block-cyclic slab; sparse SDPA only dereferences current top-k
         indices, so its unwritten suffix is never consumed."""
         storage = kvpe_cache.storage
+        if os.getenv("GLM_PROFILE_REQUIRE_PRODUCTION") == "1":
+            assert self.max_seq_len == 1_064_960 and self.sp_factor == 8 and self.tp_factor == 4
+            assert storage.shape[2] * 32 == 1_064_960 and storage.shape[3] == 656, storage.shape
+            assert storage.dtype == ttnn.fp8_e4m3 and storage.layout == ttnn.ROW_MAJOR_LAYOUT
         slot_lo = cache_batch_idx if storage.shape[0] > 1 else 0
         multi_slot = storage.shape[0] > 1
+        if os.getenv("GLM_PROFILE_OUT"):
+            from models.demos.deepseek_v3_d_p.utils.glm_profile import audit_event
+            audit_event("gather_geometry", layer=self.layer_idx, storage_shape=list(storage.shape),
+                        storage_dtype=str(storage.dtype), kv_format=str(kvpe_cache.format),
+                        capacity=self.max_seq_len, prefix_from_device_metadata=metadata is not None,
+                        logical_populated_extent=populated_global if metadata is None else None,
+                        block_cyclic_chunk_local=block_cyclic_chunk_local,
+                        note="runtime metadata extent must be checked against the requested replay prefix")
         stripes = self.sp_factor * self.tp_factor
         # Block-cyclic storage is meaningful only in whole global slabs; the slab is sp-wide because
         # block_cyclic_chunk_local is the per-SP-ROW width (each chip holds 1/tp of it).

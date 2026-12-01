@@ -27,6 +27,7 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/allocation_context.hpp>
 #include <tt-metalium/experimental/inspector.hpp>
+#include <tt-metalium/experimental/realtime_profiler.hpp>
 #include <tt-metalium/experimental/program_preparation.hpp>
 #include <internal/graph_function_abort.hpp>
 #include <type_traits>
@@ -298,6 +299,11 @@ void enqueue_mesh_workload(
 
     if (mesh_device_operation_utils::track_workload(workload, mesh_device)) {
         return;
+    }
+
+    if (tt::tt_metal::experimental::IsGlmProfileAuditEnabled()) {
+        tt::tt_metal::experimental::RecordGlmProfileOperation(
+            runtime_id, get_operation_name<mesh_device_operation_t>(operation_attributes));
     }
 
     if (is_recording_command_list()) [[unlikely]] {

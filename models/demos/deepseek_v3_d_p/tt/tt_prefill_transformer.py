@@ -15,6 +15,8 @@ but targeting the TT prefill path with SP+TP parallelism.
 from pathlib import Path
 from typing import Callable, Optional
 
+import os
+from models.demos.deepseek_v3_d_p.utils.glm_profile import profile_context
 import torch
 from loguru import logger
 from tracy import signpost
@@ -711,26 +713,27 @@ class TtPrefillTransformer(LightweightModule):
             signpost(f"forward_layer_{i}_start")
             mode = self.indexer_types[self.first_layer_idx + i] if reuse else "full"
             inject = indexer_indices if (reuse and mode == "shared") else None
-            ret = layer(
-                h,
-                rope_tensors,
-                kvpe_cache,
-                cache_layer_idx=i,
-                return_intermediates=return_intermediates,
-                d2h_service=d2h_service,
-                metadata_msg=metadata_msg,
-                on_layer_complete=on_layer_complete,
-                on_layer_hidden=on_layer_hidden,
-                actual_start=actual_start,
-                actual_end=actual_end,
-                cache_user_id=cache_user_id,
-                actual_isl=actual_isl,
-                padding_side=self.padding_side,
-                indexer_indices=inject,
-                return_indexer_indices=reuse,
-                index_kv_cache=index_kv_cache,
-                metadata=metadata,
-            )
+            with profile_context(self.first_layer_idx + i, "model_layer"):
+                ret = layer(
+                    h,
+                    rope_tensors,
+                    kvpe_cache,
+                    cache_layer_idx=i,
+                    return_intermediates=return_intermediates,
+                    d2h_service=d2h_service,
+                    metadata_msg=metadata_msg,
+                    on_layer_complete=on_layer_complete,
+                    on_layer_hidden=on_layer_hidden,
+                    actual_start=actual_start,
+                    actual_end=actual_end,
+                    cache_user_id=cache_user_id,
+                    actual_isl=actual_isl,
+                    padding_side=self.padding_side,
+                    indexer_indices=inject,
+                    return_indexer_indices=reuse,
+                    index_kv_cache=index_kv_cache,
+                    metadata=metadata,
+                )
             if reuse:
                 h, _, new_idx = ret
                 if mode == "full":
@@ -739,6 +742,11 @@ class TtPrefillTransformer(LightweightModule):
                     # consumer holds it. Gathered outputs can alias persistent scratch, so do not
                     # explicitly deallocate the old tensor (it may back new_idx as well).
                     indexer_indices = new_idx
+                    if os.getenv("GLM_PROFILE_CAPTURE_DIR") and metadata is None:
+                        from models.demos.deepseek_v3_d_p.utils.glm_profile import capture_tensor
+                        capture_tensor(new_idx, self.mesh_device, "selected_indices",
+                                       layer=self.first_layer_idx+i, prefix=actual_start,
+                                       extra=dict(indexer_class=mode, natural_key_indices=True))
             else:
                 h, _ = ret
             signpost(f"forward_layer_{i}_end")
@@ -920,23 +928,24 @@ class TtPrefillTransformer(LightweightModule):
         for i, layer in enumerate(self.layers):
             signpost(f"forward_layer_{i}_start")
             mode = self.indexer_types[self.first_layer_idx + i] if reuse else "full"
-            ret = layer.forward_packed(
-                h,
-                rope_tensors,
-                kvpe_cache,
-                chunks,
-                cache_layer_idx=i,
-                return_intermediates=return_intermediates,
-                on_layer_complete=on_layer_complete,
-                on_layer_hidden=on_layer_hidden,
-                indexer_indices=indexer_indices if (reuse and mode == "shared") else None,
-                return_indexer_indices=reuse,
-                index_kv_cache=index_kv_cache,
-                metadata=metadata,
-                padding_config=padding_config,
-                zero_pad=zero_pad,
-                active_chunks=active_chunks,
-            )
+            with profile_context(self.first_layer_idx + i, "model_layer"):
+                ret = layer.forward_packed(
+                    h,
+                    rope_tensors,
+                    kvpe_cache,
+                    chunks,
+                    cache_layer_idx=i,
+                    return_intermediates=return_intermediates,
+                    on_layer_complete=on_layer_complete,
+                    on_layer_hidden=on_layer_hidden,
+                    indexer_indices=indexer_indices if (reuse and mode == "shared") else None,
+                    return_indexer_indices=reuse,
+                    index_kv_cache=index_kv_cache,
+                    metadata=metadata,
+                    padding_config=padding_config,
+                    zero_pad=zero_pad,
+                    active_chunks=active_chunks,
+                )
             if reuse:
                 h, _, new_indices = ret
                 if mode == "full":

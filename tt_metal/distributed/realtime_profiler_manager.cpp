@@ -130,6 +130,14 @@ struct RealtimeProfilerEligibility {
 // in-grid, kernels not nullified, L1 bank fits the layout.
 RealtimeProfilerEligibility evaluate_realtime_profiler_eligibility(IDevice* device, ContextId context_id) {
     auto device_id = device->id();
+    // Keep the reserved core/worker geometry identical while disabling the D2H
+    // drainer for a matched baseline. Its unpublished NoC address also leaves
+    // dispatch_s timestamp publication disabled; the firmware code is unchanged.
+    if (const char* disabled = std::getenv("GLM_PROFILE_DISABLE_RT")) {
+        TT_FATAL(std::string(disabled) == "1", "GLM_PROFILE_DISABLE_RT must be absent or 1");
+        log_info(tt::LogMetal, "GLM matched baseline: real-time profiler disabled on device {}", device_id);
+        return {};
+    }
     auto& metal = MetalContext::instance(context_id);
     const auto& hal = metal.hal();
     const auto& cluster = metal.get_cluster();
@@ -484,6 +492,7 @@ void RealtimeProfilerManager::advance_finish_sync(DeviceState& dev_state, std::c
             if (now - dev_state.finish_sync_request_at < kFinishSyncRequestDelay) {
                 return;
             }
+            dev_state.glm_sync_monotonic_before_ns = experimental::GlmProfileMonotonicNs();
             dev_state.sync_host_time_before = rt_profiler_host_ticks();
             std::vector<uint32_t> host_time_data = {
                 static_cast<uint32_t>(dev_state.sync_host_time_before & 0xFFFFFFFF)};
@@ -1026,6 +1035,12 @@ uint32_t RealtimeProfilerManager::drain_device_pages(
                 continue;
             }
             const uint64_t device_time = (static_cast<uint64_t>(read_ptr[0]) << 32) | read_ptr[1];
+            // Only admit independently identifiable request/response pairs into
+            // the audit ledger. Preserve the pinned profiler's own behavior.
+            if (read_ptr[2] == static_cast<uint32_t>(dev_state.sync_host_time_before)) {
+                experimental::RecordGlmProfileClock(dev_state.chip_id, device_time,
+                    dev_state.glm_sync_monotonic_before_ns, experimental::GlmProfileMonotonicNs(), "finish_handshake");
+            }
             tracy_handler_->CalibrateDevice(
                 dev_state.chip_id, dev_state.sync_host_time_before, device_time, dev_state.sync_frequency);
             tracy_handler_->PushSyncCheckMarker(dev_state.chip_id, device_time, dev_state.sync_frequency);
@@ -1430,6 +1445,7 @@ void RealtimeProfilerManager::run_sync(DeviceState& dev_state, uint32_t num_samp
         std::this_thread::sleep_for(kRunSyncSampleInterval);
 
         // Send truncated 32-bit value as echo identifier for pairing.
+        const uint64_t glm_host_before_ns = experimental::GlmProfileMonotonicNs();
         int64_t host_before = rt_profiler_host_ticks() - host_start_time;
         uint32_t host_time_id = static_cast<uint32_t>(host_before);
         std::vector<uint32_t> host_time_data = {host_time_id};
@@ -1489,6 +1505,8 @@ void RealtimeProfilerManager::run_sync(DeviceState& dev_state, uint32_t num_samp
         // Use host_before (not midpoint) because H2D and D2H latencies are asymmetric;
         // host_before brackets the device-side capture within ~2µs.
         if (marker == REALTIME_PROFILER_SYNC_MARKER_ID && echoed_host_time == host_time_id) {
+            experimental::RecordGlmProfileClock(dev_state.chip_id, device_time,
+                glm_host_before_ns, experimental::GlmProfileMonotonicNs(), "init_handshake");
             samples.emplace_back(host_before, device_time);
         }
     }

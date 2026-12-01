@@ -8,6 +8,8 @@
 #include <functional>
 #include <span>
 #include <string_view>
+#include <string>
+#include <vector>
 
 namespace tt::tt_metal::experimental {
 
@@ -76,5 +78,16 @@ void UnregisterProgramRealtimeProfilerCallback(ProgramRealtimeProfilerCallbackHa
  * every RT-profiler-enabled device has been closed.
  */
 bool IsProgramRealtimeProfilerActive();
+
+// Opt-in GLM profiling audit. Fixed before device open with GLM_PROFILE_AUDIT=1.
+// Host-only bounded records; drain outside measured replay. Overflow invalidates mapping.
+bool IsGlmProfileAuditEnabled();
+uint64_t GlmProfileMonotonicNs();
+void SetGlmProfileContext(int64_t layer, std::string_view phase);
+void RecordGlmProfileOperation(uint64_t runtime_id, std::string_view operation);
+void RecordGlmProfileReplay(uint32_t trace_id, uint32_t cq_id, uint64_t mesh_id);
+void RecordGlmProfileClock(uint32_t chip, uint64_t cycles, uint64_t before_ns, uint64_t after_ns,
+                           std::string_view source);
+std::vector<std::string> DrainGlmProfileAudit();
 
 }  // namespace tt::tt_metal::experimental

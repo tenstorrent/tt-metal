@@ -216,6 +216,9 @@ def _measure_and_gate(
     results = {}
     for mode in MODES:
         measured, target = min(samples[mode]), PERF_TARGETS_MS.get((case_name, box, scenario, mode))
+        if os.getenv("GLM_PROFILE_CAPACITY") or os.getenv("GLM_PROFILE_SERIAL_REGION", "none") != "none":
+            # Altered capacity/scheduling has no historical performance gate. PCC remains enforced.
+            target = None
         results[mode] = (samples[mode], measured, target, MARGIN[mode])
         emit_perf_metrics(
             f"{case_name.replace('-', '_')}_sparse_mla_{box.lower().replace(' ', '_')}_{scenario}_{mode}",

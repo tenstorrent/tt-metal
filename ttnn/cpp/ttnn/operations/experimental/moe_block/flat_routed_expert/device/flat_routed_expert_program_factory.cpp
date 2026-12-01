@@ -2,6 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>
+#include <string_view>
+#include <nlohmann/json.hpp>
+#include <tt-logger/tt-logger.hpp>
 #include <set>
 #include <tracy/Tracy.hpp>
 #include "flat_routed_expert_program_factory.hpp"
@@ -130,6 +134,26 @@ FlatProgramHandles add_flat_routed_expert_program(
     const FlatRoutedExpertPlan& p,
     const FlatRoutedExpertInputs& t) {
     using namespace tt::tt_metal;
+    if (std::getenv("GLM_PROFILE_OUT")) {
+        const auto coordinates = [](const auto& cores) {
+            auto result = nlohmann::json::array();
+            for (const auto& c : cores) { result.push_back({c.x, c.y}); }
+            return result;
+        };
+        nlohmann::json record = {
+            {"combine_handoff", cfg.cmb_rt != 0}, {"y_l1", cfg.y_l1},
+            {"down_fp32", cfg.down_fp32}, {"y_row_major", cfg.y_row_major},
+            {"arena_bytes", p.arena_tiles * 2048}, {"h_buffers", p.down_h_buffers},
+            {"row_tiles_per_sub_block", p.row_tiles_per_sub_block},
+            {"max_tokens_per_expert", p.max_tokens_per_expert},
+            {"gate_up_cores", coordinates(p.gate_up_cores)},
+            {"down_cores", coordinates(p.down_cores)}, {"relay_cores", coordinates(p.relay_cores)},
+            {"down_columns_per_core", p.down_columns_per_core}, {"down_first_columns", p.down_first_columns},
+            {"x_tile_bytes", p.x_tile_bytes}, {"h_tile_bytes", p.h_tile_bytes},
+            {"gate_up_arena_bytes", p.gate_up_arena_bytes}, {"down_arena_bytes", p.down_arena_bytes},
+            {"relay_arena_bytes", p.relay_arena_bytes}, {"relay_landing_slots", p.relay_landing_slots}};
+        log_info(tt::LogOp, "GLM_PROFILE_FLAT_PLAN {}", record.dump());
+    }
     auto* device = &mesh_device;
     FlatProgramHandles sv;
     const auto phys = [device](const CoreCoord& c) { return device->worker_core_from_logical_core(c); };
@@ -361,6 +385,9 @@ FlatProgramHandles add_flat_routed_expert_program(
         KernelDescriptor kernel_descriptor;
         kernel_descriptor.kernel_source = std::string(KDIR) + name;
         kernel_descriptor.source_type = KernelDescriptor::SourceType::FILE_PATH;
+        if (const char* flag = std::getenv("GLM_PROFILE_ZONES"); flag && std::string_view(flag) == "1") {
+            kernel_descriptor.defines.emplace_back("GLM_PROFILE_ZONES", "1");
+        }
         kernel_descriptor.core_ranges = rect_ranges(cores);
         kernel_descriptor.compile_time_args = acc_ct;
         kernel_descriptor.named_compile_time_args = {kernel_options.begin(), kernel_options.end()};  // (sorted by name)
@@ -381,6 +408,9 @@ FlatProgramHandles add_flat_routed_expert_program(
         KernelDescriptor kernel_descriptor;
         kernel_descriptor.kernel_source = std::string(KDIR) + name;
         kernel_descriptor.source_type = KernelDescriptor::SourceType::FILE_PATH;
+        if (const char* flag = std::getenv("GLM_PROFILE_ZONES"); flag && std::string_view(flag) == "1") {
+            kernel_descriptor.defines.emplace_back("GLM_PROFILE_ZONES", "1");
+        }
         kernel_descriptor.core_ranges = rect_ranges(cores);
         kernel_descriptor.named_compile_time_args = {kernel_options.begin(), kernel_options.end()};  // (sorted by name)
         kernel_descriptor.opt_level = KernelBuildOptLevel::O3;  // (ComputeConfig's default)

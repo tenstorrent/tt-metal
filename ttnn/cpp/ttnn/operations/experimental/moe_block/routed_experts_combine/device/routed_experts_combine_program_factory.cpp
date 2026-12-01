@@ -4,6 +4,8 @@
 
 #include "routed_experts_combine_program_factory.hpp"
 #include <tracy/Tracy.hpp>
+#include <cstdlib>
+#include <tt-logger/tt-logger.hpp>
 
 #include <algorithm>
 #include <array>
@@ -237,6 +239,15 @@ RoutedExpertsCombineFactory::cached_mesh_workload_t RoutedExpertsCombineFactory:
     ZoneScopedN("routed_experts_combine: create (miss)");
     using namespace routed_experts_combine_factory_detail;
     TT_FATAL(p.plan && p.flat_plan, "routed_experts_combine: no plans (call through the host entry point)");
+    if (std::getenv("GLM_PROFILE_OUT")) {
+        log_info(tt::LogOp,
+                 "GLM_PROFILE_REC_PLAN arena={} accumulators={} landing_per_source={} h_buffers={} "
+                 "gate_up_cores={} down_cores={} relay_cores={} row_tiles_per_sub_block={}",
+                 p.plan->arena_bytes, p.plan->accumulator_count, p.plan->landing_slots_per_source,
+                 p.flat_plan->down_h_buffers, p.flat_plan->gate_up_cores.size(),
+                 p.flat_plan->down_cores.size(), p.flat_plan->relay_cores.size(),
+                 p.flat_plan->row_tiles_per_sub_block);
+    }
     auto& mesh_device = *t.out.device();
     const auto bufs = buffers_of(t, output);
     tt::tt_metal::distributed::MeshWorkload workload;

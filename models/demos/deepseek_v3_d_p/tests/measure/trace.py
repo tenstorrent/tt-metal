@@ -8,6 +8,7 @@ scratch. Leaving the `with` ends an open capture, syncs, releases and frees `out
 cleanup error never replaces the error in flight."""
 
 import time
+import os
 
 from loguru import logger
 
@@ -78,6 +79,9 @@ class TracedStep:
 def time_traced(traced):
     """Host ms of one replay through a sync (no warm-up replay), as a one-sample list."""
     ttnn.synchronize_device(traced.mesh_device)
+    if os.getenv("GLM_PROFILE_OUT"):
+        from models.demos.deepseek_v3_d_p.utils.glm_profile import timed_replay
+        return [timed_replay(traced, traced.mesh_device) * 1e3]
     t0 = time.perf_counter()
     traced.replay()
     return [(time.perf_counter() - t0) * 1e3]

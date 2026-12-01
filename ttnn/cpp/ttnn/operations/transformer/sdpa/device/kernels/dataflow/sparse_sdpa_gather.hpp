@@ -7,6 +7,7 @@
 // experimental_device_api.hpp (the reader/writer already do).
 #pragma once
 
+#include "api/debug/kernel_profiler.hpp"
 #include <stdint.h>
 #include <type_traits>
 #include "api/tile_constants.h"
@@ -93,6 +94,9 @@ FORCE_INLINE void trid_ring_gather(
     uint32_t hi,
     uint32_t k_row_bytes,
     uint32_t page_offset) {
+#if GLM_PROFILE_ZONES
+    DeviceZoneScopedSumN1("GLM-SDPA-row-service-sum");
+#endif
     constexpr uint32_t D = RingDepth;
     const UnicastEndpoint local_l1;
     const uint32_t cnt = hi - lo;

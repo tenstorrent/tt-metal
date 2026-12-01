@@ -13,6 +13,7 @@
 // degenerates to a plain single-chunk softmax (no SALAD). Split-K: a HEAD segment hands its unnormalized state
 // to the writer; a TAIL segment merges the neighbour's HEAD state before normalizing.
 
+#include "api/debug/kernel_profiler.hpp"
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/tile_move_copy.h"
@@ -225,7 +226,12 @@ void kernel_main() {
 
                 k_in_cb.reserve_back(Skt * k_in_row_tiles);
                 for (uint32_t row_tile = 0; row_tile < Skt; ++row_tile) {
-                    k_rm_cb.wait_front(tt::constants::TILE_HEIGHT);
+                    {
+#if GLM_PROFILE_ZONES
+                        DeviceZoneScopedSumN1("GLM-SDPA-K-wait-sum");
+#endif
+                        k_rm_cb.wait_front(tt::constants::TILE_HEIGHT);
+                    }
                     if constexpr (fused_dequant) {
                         scale_bcast_cb.wait_front(scale_blocks);
                         sparse_sdpa::fused_dequant::latent_slab<
@@ -314,6 +320,11 @@ void kernel_main() {
             for (uint32_t qg = 0; qg < q_groups; ++qg) {
                 const uint32_t row_base = qg * qsb;  // first query tile-row of this group
 
+#if GLM_PROFILE_ZONES
+                DeviceZoneScopedSumN2("GLM-SDPA-math-pipeline-sum");
+#endif
+                // This covers the QK/softmax/PV/SALAD pipeline, including unpack/pack waits;
+                // it is not an FPU-active counter.
                 // Set exp to the softmax scale; salad's correction below re-inits it to unit scale.
                 exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
 

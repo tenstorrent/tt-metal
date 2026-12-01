@@ -76,6 +76,14 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (std::find(input_args.begin(), input_args.end(), "--glm-profile-validate-yaml-only") != input_args.end()) {
+        // Host preparation only: exercise this binary's parser without opening a device.
+        // Physical routes, payload acceptance and frequency checks still require S0/M3 on the allocated mesh.
+        TT_FATAL(!raw_test_configs.empty(), "GLM profiling configuration contains no tests");
+        log_info(tt::LogTest, "GLM_PROFILE_YAML_VALIDATED groups={} hardware_validated=false", raw_test_configs.size());
+        return 0;
+    }
+
     log_info(tt::LogTest, "Starting Test");
 
     fixture->init(physical_mesh_config);

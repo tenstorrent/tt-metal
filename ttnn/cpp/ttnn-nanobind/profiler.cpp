@@ -15,6 +15,7 @@
 
 #include "tools/profiler/op_profiler.hpp"
 #include "tt-metalium/experimental/profiler.hpp"
+#include "tt-metalium/experimental/realtime_profiler.hpp"
 
 namespace ttnn::profiler {
 
@@ -43,6 +44,11 @@ nb::dict convert_kernel_duration_summaries_to_dict(const std::map<tt::ChipId, tt
 }
 
 void ProfilerModule(nb::module_& mod) {
+    mod.def("glm_profile_set_context", [](int64_t layer, const std::string& phase) {
+        ttm::SetGlmProfileContext(layer, phase);
+    }, nb::arg("layer"), nb::arg("phase"));
+    mod.def("glm_profile_drain_audit", &ttm::DrainGlmProfileAudit);
+    mod.def("glm_profile_monotonic_ns", &ttm::GlmProfileMonotonicNs);
     nb::class_<ttm::ProgramExecutionUID>(mod, "ProgramExecutionUID")
         .def(nb::init<>())
         .def_rw("runtime_id", &ttm::ProgramExecutionUID::runtime_id)

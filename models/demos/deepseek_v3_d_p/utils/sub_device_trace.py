@@ -34,6 +34,7 @@ referenced across the end/begin split; trace replay reproduces them at the same 
 """
 
 import ttnn
+from models.demos.deepseek_v3_d_p.utils.glm_profile import audit_event, drain_audit
 
 
 class SubDeviceTraceController:
@@ -90,6 +91,11 @@ class SubDeviceTraceController:
             self._program.append((self._TRACE, self._current_tid))
         self._current_tid = None
         self._capturing = False
+        def serial(program):
+            return [(kind, {k: serial(v) for k, v in payload.items()} if kind == self._VARIANTS
+                     else str(payload)) for kind, payload in program]
+        audit_event("trace_program", cq=self.cq_id, program=serial(self._program))
+        drain_audit()
 
     # ----------------------------------------------------- MoE-facing hooks
     def sub_device_load(self, sd_manager_id):

@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>
+#include <string_view>
 #include "combine_program.hpp"
 #include <tuple>
 #include <optional>
@@ -169,6 +171,9 @@ tt::tt_metal::KernelHandle dm_kernel(
     tt::tt_metal::KernelDescriptor kernel_descriptor;
     kernel_descriptor.kernel_source = std::string(kKernelDir) + file;
     kernel_descriptor.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
+    if (const char* flag = std::getenv("GLM_PROFILE_ZONES"); flag && std::string_view(flag) == "1") {
+        kernel_descriptor.defines.emplace_back("GLM_PROFILE_ZONES", "1");
+    }
     kernel_descriptor.core_ranges = cores;
     // (the positional compile-time args are the accessor args only; the kernel's named args, then the combine's
     // options: kernels/dataflow/combine_options.hpp)

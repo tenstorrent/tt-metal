@@ -434,6 +434,16 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         num_workers += mesh_device_->num_worker_cores(HalProgrammableCoreType::TENSIX, sub_device_id);
     }
 
+    if (experimental::IsGlmProfileAuditEnabled()) {
+        for (auto& [range, program] : mesh_workload.get_programs()) {
+            for (const auto* device : mesh_device_->impl().get_local_devices(range)) {
+                tt::RecordGlmProfileDispatch(mesh_device_->impl().get_context_id(), program.impl(), device->id(),
+                    trace_id_ ? std::optional<uint32_t>(*trace_id_.value()) : std::nullopt,
+                    this->id_, active_sub_device_manager_id, *sub_device_id,
+                    mesh_device_->num_worker_cores(HalProgrammableCoreType::TENSIX, sub_device_id), mesh_device_id);
+            }
+        }
+    }
     TracyTTMetalEnqueueMeshWorkloadTrace(mesh_device_, mesh_workload, this->trace_id());
 
     if (trace_id_.has_value()) {
@@ -1661,6 +1671,9 @@ void FDMeshCommandQueue::enqueue_trace(const MeshTraceId& trace_id, bool blockin
     auto lock = lock_api_function_();
     TT_FATAL(!trace_id_.has_value(), "Trace replay is not supported during trace capture.");
     in_use_ = true;
+    if (experimental::IsGlmProfileAuditEnabled()) {
+        experimental::RecordGlmProfileReplay(*trace_id, this->id_, mesh_device_->id());
+    }
     auto trace_inst = mesh_device_->get_mesh_trace(trace_id);
     submit_replay_buffer(trace_inst->desc->descriptors, trace_inst->desc->sub_device_ids, *trace_inst->mesh_buffer);
     if (blocking) {

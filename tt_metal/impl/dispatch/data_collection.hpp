@@ -91,6 +91,11 @@ std::optional<ProgramSubDeviceInfo> GetProgramSubDevice(
 // The returned span is valid until MetalContext teardown or reinitialization.
 std::span<const std::string_view> GetKernelSourcesForRuntimeId(tt::tt_metal::ContextId context_id, uint16_t runtime_id);
 
+void RecordGlmProfileDispatch(
+    tt_metal::ContextId context_id, tt_metal::detail::ProgramImpl& program,
+    uint32_t chip_id, std::optional<uint32_t> trace_id, uint32_t cq_id,
+    uint64_t manager_id, uint8_t sub_device_id, uint32_t worker_cores, uint64_t mesh_id);
+
 // Register a callback to be invoked when real-time profiler data arrives.
 // Multiple callbacks can be registered; each callback is called from its own thread.
 // Returns a handle that can be used to unregister the callback.

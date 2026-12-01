@@ -21,6 +21,7 @@
 // Runtime args: 0 down weights address, 1 this core's first bank, 2 byte offset of this core's run in its banks,
 // 3.. the schedule args (expert_schedule.hpp); with row-major y then the y address and this core's first y tile
 // column; running with the combine then this core's writer index, report and hand-off args (flat_program.hpp)
+#include "api/debug/kernel_profiler.hpp"
 #include <cstdint>
 #include <type_traits>
 
@@ -88,6 +89,9 @@ void kernel_main() {
     combine_progress.init(schedule, local_experts, true);
     uint32_t sub_blocks_written = 0;
     auto poll_y = [&]() {
+#if GLM_PROFILE_ZONES
+        DeviceZoneScopedSumN2("GLM-REC-handoff-poll-sum");
+#endif
         if constexpr (writes_y) {
             y_writer.issue(schedule);
             if (y_writer.retire(schedule)) {
@@ -122,14 +126,22 @@ void kernel_main() {
         for (uint32_t i = 0; i < count; ++i) {
             noc_async_read(block_source(expert_block(block + i)), landing[i], block_bytes);
         }
-        while (!ncrisc_noc_reads_flushed(noc_index)) {
-            poll_y();
+        {
+#if GLM_PROFILE_ZONES
+            DeviceZoneScopedSumN1("GLM-REC-weight-read-wait-including-handoff");
+#endif
+            while (!ncrisc_noc_reads_flushed(noc_index)) {
+                poll_y();
+            }
+            noc_async_read_barrier();
         }
-        noc_async_read_barrier();
         cb_push_back(in1_cb, count * block_tiles);
         block += count;
     }
     if constexpr (writes_y) {
+#if GLM_PROFILE_ZONES
+        DeviceZoneScopedN("GLM-REC-y-handoff-final-drain");
+#endif
         while (sub_blocks_written < schedule.total_sub_blocks) {
             invalidate_l1_cache();
             poll_y();

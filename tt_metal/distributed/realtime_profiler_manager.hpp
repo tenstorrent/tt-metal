@@ -107,6 +107,7 @@ private:
         uint32_t sync_request_addr = 0;
         uint32_t sync_host_ts_addr = 0;
         int64_t sync_host_time_before = 0;
+        uint64_t glm_sync_monotonic_before_ns = 0;
         // Updated after a successful finish-path or init SYNC_CHECK handshake; used to
         // throttle redundant finish syncs (minimum 60s between attempts per device).
         std::optional<std::chrono::steady_clock::time_point> last_finish_sync_at;

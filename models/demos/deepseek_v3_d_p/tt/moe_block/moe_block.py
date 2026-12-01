@@ -360,6 +360,11 @@ class MoEBlock:
                 **self.expert_kw,
             )
         ttnn.deallocate(arena)
+        # Optional preparation experiment on this forward's actual dispatched
+        # rows and routing. The owner installs it for one eager chunk only.
+        observer = getattr(self, "_glm_recorded_observer", None)
+        if observer is not None:
+            observer(self, head, dispatched, weights, y_own)
         # (the tail in the head's row-block layout; a padded forward's span and split, as the head's)
         with _zone("MoEBlock moe_tail"):
             return ttnn.experimental.moe_block.moe_tail(

@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>
+#include <string_view>
+#include <tt-logger/tt-logger.hpp>
 #include "ttnn/operations/transformer/sdpa/device/sparse_sdpa_device_operation.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_common.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
@@ -346,6 +349,18 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     const Plan plan = select_plan(attrs, t);
     const auto split_k = static_cast<uint32_t>(plan.split_k);
     const uint32_t num_used = plan.num_used;
+    if (const char* required = std::getenv("GLM_PROFILE_REQUIRE_PRODUCTION");
+        required && std::string_view(required) == "1") {
+        TT_FATAL(d.scaled_kv && packed_page_bytes == 704 && H == 64 && S == 160 &&
+                 topk == 2048 && k_dim == 576 && v_dim == 512 && k_chunk == 128,
+                 "GLM profiling SDPA does not match the scaled-FP8 production geometry");
+        TT_FATAL(num_cores == 80 || num_cores == 120,
+                 "GLM profiling SDPA unexpected worker grid: {}", num_cores);
+    }
+    if (std::getenv("GLM_PROFILE_OUT")) {
+        log_info(tt::LogOp, "GLM_PROFILE_GEOMETRY sdpa scaled={} page_bytes={} heads={} queries={} topk={} grid_cores={} used_cores={} split_k={}",
+                 d.scaled_kv, packed_page_bytes, H, S, topk, num_cores, num_used, plan.split_k);
+    }
     desc.cbs = make_cbs(attrs, t, output.dtype(), plan.split_k);
     if (plan.split_k) {
         desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
@@ -481,6 +496,9 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
             tt::tt_metal::KernelDescriptor k;
             k.kernel_source = std::string("ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/") + source;
             k.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
+            if (const char* flag = std::getenv("GLM_PROFILE_ZONES"); flag && std::string_view(flag) == "1") {
+                k.defines.emplace_back("GLM_PROFILE_ZONES", "1");
+            }
             k.core_ranges = core_grid;
             k.compile_time_args = std::move(ct);
             k.config = std::move(config);

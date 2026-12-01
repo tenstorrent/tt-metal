@@ -15,6 +15,7 @@ device time the op is expected to take there.
 Weights: flat_cases.weight_sets (seeded random, N_W sets round-robin over the experts)."""
 
 import importlib.util
+import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -240,7 +241,10 @@ def test_flat_expert_accuracy(device, case):
     _skip_unless_supported(device)
     md = cases.MODELS[case.model]
     op, args, (x, spans), wsets = _setup(case, device)
-    y = ttnn.to_torch(op(*args)).float()
+    profile_numeric = os.getenv("GLM_PROFILE_FLAT_NUMERIC") == "1"
+    if profile_numeric:
+        assert case.model == "glm53", "profiling numerics are scoped to GLM-5.3"
+    y = ttnn.to_torch(op(*args, **({"y_row_major": True, "down_fp32": True} if profile_numeric else {}))).float()
     q = lambda w: ttnn.to_torch(ttnn.from_torch(w, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)).float()  # noqa: E731
     wq = [tuple(q(w) for w in ws) for ws in wsets]
     worst = (1.0, None)

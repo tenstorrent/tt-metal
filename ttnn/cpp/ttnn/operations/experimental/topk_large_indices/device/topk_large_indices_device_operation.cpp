@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>
+#include <string_view>
+#include <tt-logger/tt-logger.hpp>
 #include "topk_large_indices_device_operation.hpp"
 
 #include <tt-metalium/utils/math.hpp>
@@ -175,6 +178,15 @@ ttsl::hash::hash_t TopkLargeIndicesDeviceOperation::compute_program_hash(
     const uint32_t num_rows = flattened_rows_excluding_last_dim(input.logical_shape());
     const uint32_t input_last_dim = input.logical_shape()[-1];
     const uint32_t num_cores = attrs.resolved_worker_core_grid.num_cores();
+    if (const char* required = std::getenv("GLM_PROFILE_REQUIRE_PRODUCTION");
+        required && std::string_view(required) == "1") {
+        TT_FATAL(num_rows == 160 && input_last_dim == 1064960 && num_cores == 108 && attrs.k == 2048,
+                 "GLM profiling top-k geometry mismatch: rows={} capacity={} cores={} k={}",
+                 num_rows, input_last_dim, num_cores, attrs.k);
+    }
+    if (std::getenv("GLM_PROFILE_OUT")) {
+        log_info(tt::LogOp, "GLM_PROFILE_GEOMETRY topk rows={} capacity={} cores={}", num_rows, input_last_dim, num_cores);
+    }
     return tt::tt_metal::operation::hash_operation<TopkLargeIndicesDeviceOperation>(
         // Metadata presence changes the reader/compute binaries (extra CBs + accessor args + the on-device
         // derivation) and the offset is baked in as a compile arg, so both must be hashed. The per-chunk

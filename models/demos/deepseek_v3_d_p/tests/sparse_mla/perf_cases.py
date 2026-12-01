@@ -46,6 +46,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
 from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows
+from models.demos.deepseek_v3_d_p.utils.glm_profile import profile_context, capture_tensor
 
 GALAXY_SP = 8
 # Galaxy-global scenario sizes: a 5k chunk over a 50k (warm) or 500k (long) cache. A 4x4 stage runs 2.5k chunks.
@@ -196,15 +197,27 @@ class SparsePerfCase:
         """One chunk forward at `start`; the caller owns (and deallocates) the output."""
         if self.prefix_entry is not None:  # restored each forward, so this layer pushes only the rest
             self.mla.tt_ccl.sparse_kv_push_planner.prefetched[self.mla.layer_idx] = self.prefix_entry
-        return self.mla.forward(
-            self.x,
-            self.rope,
-            self.kvpe_cache,
-            actual_start=start,
-            cache_layer_idx=self.cache_layer_idx,
-            index_kv_cache=self.index_kv_cache,
-            indexer_indices=self.indexer_indices,
-        )
+        capture = (os.getenv("GLM_PROFILE_CAPTURE_DIR") and
+                   self.mla._trace_controller is None)
+        with profile_context(self.mla.layer_idx, "sparse_perf_layer"):
+            result = self.mla.forward(
+                self.x,
+                self.rope,
+                self.kvpe_cache,
+                actual_start=start,
+                cache_layer_idx=self.cache_layer_idx,
+                index_kv_cache=self.index_kv_cache,
+                indexer_indices=self.indexer_indices,
+                return_indexer_indices=bool(capture),
+            )
+        if capture:
+            out, indices = result
+            capture_tensor(indices, self.mla.mesh_device, "selected_indices",
+                           layer=self.mla.layer_idx, prefix=start,
+                           extra=dict(sp_axis=self.mla.sp_axis, tp_axis=self.mla.tp_axis,
+                                      capacity=self.mla.max_seq_len, query_layout="tp_sequence_sharded"))
+            return out
+        return result
 
 
 def build_sparse_perf_case(
@@ -239,6 +252,12 @@ def build_sparse_perf_case(
     sp, tp = mesh_device.shape[sp_axis], mesh_device.shape[tp_axis]
     kv_tp_axis = tp_axis if tp_shard_kv else None
     total = cache + chunk
+    requested_capacity = os.getenv("GLM_PROFILE_CAPACITY")
+    if requested_capacity is not None:
+        assert variant.name == "glm_5_3" and tuple(mesh_device.shape) == (8, 4) and chunk == 5120
+        assert kv_cache_format == MlaKvCacheFormat.SCALED_FP8 and tp_shard_kv
+        assert int(requested_capacity) == 1_064_960 and total <= int(requested_capacity)
+        total = int(requested_capacity)
     # The cold loop steps by `chunk`, and the indexed rope table needs total to be a whole number of chunks.
     assert cache % chunk == 0, f"cache {cache} must be a whole number of {chunk}-token chunks"
     assert total % sp == 0 and (total // sp) % 32 == 0, f"total {total} must be tile-aligned per SP={sp} chip"

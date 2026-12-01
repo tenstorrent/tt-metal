@@ -2068,6 +2068,20 @@ def run_chunked_transformer_updated(
         logger.info(f"no-PCC: trace not found ({trace_dir}); using synthetic token ids")
 
     # --- Weights from the prebuilt TTNN cache (empty state_dict when complete). ---
+    if os.getenv("GLM_PROFILE_OUT"):
+        import hashlib
+        from models.demos.deepseek_v3_d_p.utils.glm_profile import write_json
+        identity = dict(capacity=seq_cache,chunk=chunk_size,prefix=preload_isl,layers=num_layers,
+                        chunks=n_chunks,iterations=num_iters,mesh=mesh_shape,sp_axis=sp_axis,
+                        kv_dtype=str(cache_format),traced=use_trace,ack="replay-plus-sync; no production ack",
+                        initialized_real_prefix=min(preload_isl,trace_native_len),
+                        random_prefix_tail=max(0,preload_isl-trace_native_len),
+                        prompt_source=str(trace_dir),prompt_native_tokens=trace_native_len,
+                        input_token_sha256=hashlib.sha256(token_ids_full.numpy().tobytes()).hexdigest(),
+                        kv_only_last_layer=True,mtp=False)
+        write_json(Path(os.environ["GLM_PROFILE_OUT"])/"workload-identity.json",identity)
+        if os.getenv("GLM_PROFILE_CAPTURE_DIR"):
+            assert trace_native_len >= total_len, "real captures require every input token and prefix from the golden"
     effective_cache_path = weight_cache_path / mesh_cache_key(mesh_shape, sp_axis)
     experts_per_chip = variant.model_config.NUM_ROUTED_EXPERTS // (sp * tp)
     # Build the variant's own model class. Most variants are dense and use TtPrefillTransformer;
@@ -2437,10 +2451,15 @@ def run_chunked_transformer_updated(
                     chunk_size_global=chunk_size,
                     sp_axis=sp_axis,
                 )
-                chunk_start = time.time()
-                trace_controller.replay()
-                ttnn.synchronize_device(mesh_device)
-                chunk_seconds = time.time() - chunk_start
+                if os.getenv("GLM_PROFILE_OUT"):
+                    from models.demos.deepseek_v3_d_p.utils.glm_profile import timed_replay
+                    chunk_seconds = timed_replay(trace_controller, mesh_device, iteration=it, chunk=c,
+                                                  prefix=kv_actual, layers=num_layers)
+                else:
+                    chunk_start = time.time()
+                    trace_controller.replay()
+                    ttnn.synchronize_device(mesh_device)
+                    chunk_seconds = time.time() - chunk_start
                 chunk_times.append(chunk_seconds)
                 # Per-(iter, chunk) sample. print_duration_table only reports the median over
                 # iterations[1:], so at num_iters=2 iteration 0's per-chunk times would otherwise be
@@ -3273,11 +3292,21 @@ def test_glm_prefill_transformer_chunked_no_pcc(
     use_trace,
     sp_axis,
     chunk_size,
+    monkeypatch,
 ):
     topology = per_axis_topology(device_params["fabric_config"])
     if n_chunks == CAPTURE_CHUNKS and (use_trace or num_iters > 1 or chunk_size != CHUNK):
         pytest.skip(f"chunks{CAPTURE_CHUNKS} is the real-data capture (LayerOutputCapture): untraced, once, 8x4")
     seq_cache = max(SEQ_CACHE_NOPCC, n_chunks * chunk_size)
+    profile_capacity = os.getenv("GLM_PROFILE_CAPACITY")
+    if profile_capacity is not None:
+        assert variant.name == "glm_5_3" and use_trace, "production-capacity profiling requires traced GLM"
+        assert tuple(mesh_device.shape) == (8, 4) and chunk_size == 5120
+        assert int(profile_capacity) == 1_064_960, "profiling capacity must match production"
+        assert GLM_KV_CACHE_FORMAT == MlaKvCacheFormat.SCALED_FP8
+        seq_cache = int(profile_capacity)
+        monkeypatch.setenv("GLM_PROFILE_REQUIRE_PRODUCTION", "1")
+        logger.info(f"GLM_PROFILE_CAPACITY={seq_cache}; scaled_fp8; preload={preload_isl}; real golden extent unchanged")
     if preload_isl + n_chunks * chunk_size > seq_cache:
         pytest.skip(f"preload_isl {preload_isl} + {n_chunks} chunks exceeds the {seq_cache}-token cache")
     # Only the TRACED mode is gated. Untraced resolves to None (record-only, prints the table and asserts
@@ -3286,7 +3315,7 @@ def test_glm_prefill_transformer_chunked_no_pcc(
     baseline_chunk_times_s, resolved_perf_margin = glm_chunked_perf_gate(
         use_trace, num_layers, n_chunks, num_iters, preload_isl
     )
-    if chunk_size != CHUNK:
+    if chunk_size != CHUNK or profile_capacity is not None:
         baseline_chunk_times_s, resolved_perf_margin = None, None
     run_chunked_transformer_updated(
         variant,

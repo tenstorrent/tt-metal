@@ -372,6 +372,22 @@ fi
 if [ -n "${PREFILL_SCALED_FP8_KV_CACHE:-}" ]; then
   RUNNER_OVERRIDES="${RUNNER_OVERRIDES} export PREFILL_SCALED_FP8_KV_CACHE=${PREFILL_SCALED_FP8_KV_CACHE};"
 fi
+if [[ ${GLM_PROFILE_MPI_WORKAROUND:-0} == 1 ]]; then
+  # tt-run does not forward these variables. Keep offline inputs and writable
+  # caches explicit in both roles; never fall back to a shared Weka cache.
+  : "${PREFILL_TTNN_CACHE:?profiling requires a private writable cache}"
+  : "${PREFILL_HF_MODEL:?profiling requires an explicit offline checkpoint}"
+  [[ ${PREFILL_TTNN_CACHE} == /data/ctr-apbernal/* ]] || exit 2
+  for profile_key in PREFILL_HF_MODEL GLM53_HF_MODEL PREFILL_TTNN_CACHE TT_GLM53_PREFILL_TTNN_CACHE \
+      HF_HOME HF_HUB_OFFLINE HF_DATASETS_OFFLINE TRANSFORMERS_OFFLINE \
+      XDG_CACHE_HOME TT_METAL_CACHE TTNN_CONFIG_OVERRIDES GLM_PROFILE_DISABLE_RT; do
+    if [[ -n ${!profile_key:-} ]]; then
+      printf -v profile_export 'export %s=%q; ' "${profile_key}" "${!profile_key}"
+      RUNNER_OVERRIDES+=" ${profile_export}"
+      PRODUCER_ENV+=" ${profile_export}"
+    fi
+  done
+fi
 
 # Capacity probes replace the config's request with one of their own, e.g. a full context at a probed
 # PREFILL_NUM_USERS, resolved here so the perf probes cover that request: whole chunks, within the context the
@@ -402,6 +418,14 @@ mkdir -p "${PIPELINE_DIR}"
 TTRUN_DIR="${TTRUN_DIR:-/etc/ttop}"
 TTRUN_PY="${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py"
 MPIRUN=$(command -v mpirun-ulfm || command -v mpirun)
+# Profiling runs use a fresh launcher subprocess with inherited SLURM_* cleared.
+# Keep this choice fixed for the process; the normal CI default is unchanged.
+GLM_PROFILE_MPI_ARGS=()
+GLM_PROFILE_PRODUCER_BTL_ARGS=(--mca btl self,tcp --mca btl_tcp_if_include "${TCP_INTERFACE}")
+if [[ ${GLM_PROFILE_MPI_WORKAROUND:-0} == 1 ]]; then
+  GLM_PROFILE_MPI_ARGS=(--mca btl self,sm)
+  GLM_PROFILE_PRODUCER_BTL_ARGS=()
+fi
 
 RESOLVED_HOSTS=$(awk 'NF && $1 !~ /^#/ {printf "%s,", $1}' "${TTRUN_DIR}/hostfile" | sed 's/,$//')
 TTRUN_CWD="${PIPELINE_DIR}/ttrun-cwd"
@@ -462,7 +486,7 @@ cleanup() {
   # local disk; pull it onto the shared evidence dir so the upload carries it.
   if [ -n "${RUNNER_PID:-}" ] && [ "${PROD_RC:-1}" != 0 ]; then
     IFS=, read -r -a INSPECT_HOSTS <<< "${RESOLVED_HOSTS}"
-    timeout 120 "${MPIRUN}" -np "${#INSPECT_HOSTS[@]}" --host "$(printf '%s:1,' "${INSPECT_HOSTS[@]}" | sed 's/,$//')" \
+    timeout 120 "${MPIRUN}" "${GLM_PROFILE_MPI_ARGS[@]}" -np "${#INSPECT_HOSTS[@]}" --host "$(printf '%s:1,' "${INSPECT_HOSTS[@]}" | sed 's/,$//')" \
       --map-by slot --bind-to none --allow-run-as-root \
       bash -lc "src='${TT_METAL_HOME}/generated/inspector'; \
         [ -d \"\${src}\" ] || exit 0; \
@@ -544,7 +568,7 @@ if [ "${PP_4X4_HOSTS}" -ne 0 ]; then
     CACHE_PROBE="d='${PP_CACHE_DIR}'/\$(cd '${TT_METAL_HOME}' && PYTHONPATH='${TT_METAL_HOME}' python3 -m models.demos.deepseek_v3_d_p.tt.kimi_k3.cache_layout '${PP_CACHE_CHECKPOINT}' 4 4 ${PP_CACHE_TP_AXIS}) || \
       { echo \"\$(hostname): no ${MODEL} checkpoint index at ${PP_CACHE_CHECKPOINT} to key its weight cache by (set PREFILL_HF_MODEL)\" >&2; exit 1; };"
   fi
-  "${MPIRUN}" -np "${PP_4X4_HOSTS}" --host "$(printf '%s:1,' "${HOST_LIST[@]}" | sed 's/,$//')" --map-by slot \
+  "${MPIRUN}" "${GLM_PROFILE_MPI_ARGS[@]}" -np "${PP_4X4_HOSTS}" --host "$(printf '%s:1,' "${HOST_LIST[@]}" | sed 's/,$//')" --map-by slot \
     --bind-to none --allow-run-as-root \
     bash -lc "${CACHE_PROBE} [ -n \"\$(ls -A \"\$d\" 2>/dev/null)\" ] || { echo \"\$(hostname): no 4x4 weight cache at \$d (or set PREFILL_TTNN_CACHE)\" >&2; exit 1; }; echo \"\$(hostname): 4x4 weight cache \$d\""
   TTRUN_ARGS=(--force-rediscovery --mesh-graph-descriptor "${MGD}" --hosts "${RESOLVED_HOSTS}")
@@ -561,7 +585,7 @@ elif [ "${PP_RANKS}" -ne 0 ]; then
   HOSTS="${RESOLVED_HOSTS}:${PP_RANKS}"
   EXPECTED_RANKS=${PP_RANKS}
   BINDING="${MR_DIR}/mistral4_pp4_binding.yaml"
-  "${MPIRUN}" -np 1 --host "${RESOLVED_HOSTS}:1" --bind-to none --allow-run-as-root \
+  "${MPIRUN}" "${GLM_PROFILE_MPI_ARGS[@]}" -np 1 --host "${RESOLVED_HOSTS}:1" --bind-to none --allow-run-as-root \
     bash -lc "set -e; cd '${TT_METAL_HOME}'; \
       test -r '${MISTRAL_MODEL}/config.json' || { echo 'Mistral checkpoint missing: ${MISTRAL_MODEL}' >&2; exit 1; }; \
       test -d '${MISTRAL_CACHE}/mistral_small_4_bh_8dev/8x1' || { echo 'Stage the PP4 8dev/8x1 weight cache under ${MISTRAL_CACHE} (or set PREFILL_TTNN_CACHE)' >&2; exit 1; }; \
@@ -588,7 +612,7 @@ setsid python3 "${TTRUN_PY}" \
   --skip-executable-check \
   --tcp-interface "${TCP_INTERFACE}" \
   "${TTRUN_ARGS[@]}" \
-  --mpi-args "${RUNNER_PLACEMENT} --bind-to none --tag-output --allow-run-as-root --wdir ${TT_METAL_HOME} --output-filename ${RANKLOGS}/runner -x PATH -x LD_LIBRARY_PATH" \
+  --mpi-args "${GLM_PROFILE_MPI_ARGS[*]} ${RUNNER_PLACEMENT} --bind-to none --tag-output --allow-run-as-root --wdir ${TT_METAL_HOME} --output-filename ${RANKLOGS}/runner -x PATH -x LD_LIBRARY_PATH" \
   bash -lc "cd '${TT_METAL_HOME}'; \
     export PYTHONPATH=${CHILD_PYTHONPATH}; \
     export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0; \
@@ -704,7 +728,7 @@ print(f"[dflash-ci] table configs: {len(names)} total, {len(dflash)} drafter -> 
 if not dflash:
     sys.exit("[dflash-ci] FATAL: merged table carries no dflash_* configs; the drafter half would be skipped")
 PY
-  "${MPIRUN}" -np 1 --host "${HOSTS%%,*}" --bind-to none --tag-output --allow-run-as-root \
+  "${MPIRUN}" "${GLM_PROFILE_MPI_ARGS[@]}" -np 1 --host "${HOSTS%%,*}" --bind-to none --tag-output --allow-run-as-root \
     -x PATH -x LD_LIBRARY_PATH \
     bash -lc "cd '${TT_METAL_HOME}'; export PYTHONPATH='${TT_METAL_HOME}'; exec python3 '${CHECK_PY}' '${TABLE_PATH}'"
 fi
@@ -729,7 +753,7 @@ if [ "${STALL_SECS}" -gt 0 ]; then
     log_bytes() { { find "${RANKLOGS}" "${PRODUCER_LOG}" -type f -printf '%s\n' 2>/dev/null || true; } | awk '{n += $1} END {print n + 0}'; }
     on_hosts() {
       IFS=, read -r -a STALL_HOSTS <<< "${RESOLVED_HOSTS}"
-      "${MPIRUN}" -np "${#STALL_HOSTS[@]}" --host "$(printf '%s:1,' "${STALL_HOSTS[@]}" | sed 's/,$//')" \
+      "${MPIRUN}" "${GLM_PROFILE_MPI_ARGS[@]}" -np "${#STALL_HOSTS[@]}" --host "$(printf '%s:1,' "${STALL_HOSTS[@]}" | sed 's/,$//')" \
         --map-by slot --bind-to none --tag-output --allow-run-as-root bash -lc "$1"
     }
     last=$(log_bytes)
@@ -769,10 +793,10 @@ if [ "${STALL_SECS}" -gt 0 ]; then
 fi
 
 set +e
-"${MPIRUN}" \
+"${MPIRUN}" "${GLM_PROFILE_MPI_ARGS[@]}" \
   --host "${HOSTS}" "${PRODUCER_PLACEMENT[@]}" --bind-to none --tag-output --allow-run-as-root \
   --output-filename "${RANKLOGS}/producer" \
-  --mca btl self,tcp --mca btl_tcp_if_include "${TCP_INTERFACE}" \
+  "${GLM_PROFILE_PRODUCER_BTL_ARGS[@]}" \
   -x PATH -x LD_LIBRARY_PATH \
   bash -lc "cd '${TT_METAL_HOME}'; \
     export PYTHONPATH=${CHILD_PYTHONPATH}; \
@@ -829,7 +853,7 @@ if [ "${REQUIRE_TPS}" = 1 ] || [ -n "${EXPECTED_TPS}" ] || [ -f "${PERF_BASELINE
   emit_summary
   PERF_POWER=""
   if [ -z "${EXPECTED_TPS}" ] && [ -f "${PERF_BASELINES}" ]; then
-    PERF_POWER=$("${MPIRUN}" -np 1 --host "${RESOLVED_HOSTS%%,*}:1" --bind-to none --allow-run-as-root \
+    PERF_POWER=$("${MPIRUN}" "${GLM_PROFILE_MPI_ARGS[@]}" -np 1 --host "${RESOLVED_HOSTS%%,*}:1" --bind-to none --allow-run-as-root \
       bash -lc "cd '${TT_METAL_HOME}' && PYTHONPATH='${TT_METAL_HOME}' python3 ${PERF_GATE} --print-power" | tail -n 1) || true
     case "${PERF_POWER}" in
       8kw|14kw) ;;

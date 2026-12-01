@@ -602,7 +602,40 @@ class TtMoEBlockFfn:
             else:
                 start = int(actual_start or 0)
                 span = dict(actual_start=start, actual_end=start + int(actual_isl))
-        y = block(x, weights, **span)
+        capture_profile = (os.getenv("GLM_PROFILE_CAPTURE_DIR") and metadata is None and
+                           forward_metadata is None and chunks is None)
+        if capture_profile:
+            assert F == 1 and block.splits == 1 and actual_isl == 5120, "capture requires one unsplit full chunk"
+        recorded_layers = {int(v) for v in os.getenv("GLM_PROFILE_RECORDED_LAYERS", "").split(",") if v}
+        recorded = (capture_profile and self.layer_idx in recorded_layers and
+                    actual_start == int(os.environ["GLM_PROFILE_CAPTURE_PREFIX"]) and
+                    not getattr(self, "_glm_recorded_done", False))
+        if recorded:
+            from models.demos.deepseek_v3_d_p.utils.glm_profile_recorded_moe import recorded_moe_pair
+            block._glm_recorded_observer = lambda *args: recorded_moe_pair(
+                *args, dims=self.dims, activation=self.act, layer=self.layer_idx, prefix=actual_start)
+        try:
+            y = block(x, weights, **span)
+        finally:
+            if recorded:
+                block._glm_recorded_observer = None
+        if recorded:
+            self._glm_recorded_done = True
+        if os.getenv("GLM_PROFILE_OUT"):
+            from models.demos.deepseek_v3_d_p.utils.glm_profile import audit_event
+            audit_event("moe_plan", layer=self.layer_idx, splits=block.splits,
+                        split_tokens=int(block.resources.config.split_tokens), accumulators=block.accumulators,
+                        dispatch_group=int(block.plan.l1.dispatch_group), arena_address=block.arena_address,
+                        arena_bytes_per_core=int(block.arena_spec.memory_config.shard_spec.shape[0])*64,
+                        row_blocks=block.row_blocks)
+        if capture_profile:
+            from models.demos.deepseek_v3_d_p.utils.glm_profile import capture_tensor, capture_real_routes
+            capture_real_routes(block.last_head.routing_rows, self.mesh, layer=self.layer_idx,
+                                prefix=actual_start, block_to_checkpoint=block_order_perm(
+                                    self.mesh, self.dims.num_experts//32, self.options.sp_axis).tolist(),
+                                sp_axis=self.options.sp_axis, row_blocks=block.row_blocks)
+            capture_tensor(block.last_head.route_words, self.mesh, "route_words", layer=self.layer_idx,
+                           prefix=actual_start)
         if not getattr(block, "_logged_l1_small", False):  # (the block's persistent words, all made)
             from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import l1_small_bytes
 
