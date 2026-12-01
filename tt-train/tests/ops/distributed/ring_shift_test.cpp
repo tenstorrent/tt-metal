@@ -294,12 +294,26 @@ TEST_F(GalaxyRingShiftTest, ChainedShiftsAlongRowsNoHostSync) {
 }
 
 // Ring attention's backward shifts its float32 gradient accumulators. A float32 tile is one fabric packet, where two
-// bf16 tiles share one, so the sender takes a different path. 2048 x 1024 float32 = 8 MiB per device per tensor.
+// bf16 tiles share one. 2048 x 1024 float32 = 8 MiB per device per tensor.
 TEST_F(GalaxyRingShiftTest, ChainedShiftsFloat32AlongRowsNoHostSync) {
     TestChainedRingShifts(
         1,
         16384,
         1024,
+        /*cluster_axis=*/0,
+        /*shard_dim=*/2,
+        /*num_shifts=*/19,
+        /*both_directions=*/true,
+        ttnn::DataType::FLOAT32);
+}
+
+// 1984 x 1056 float32 per device is 2046 tiles, not a multiple of the 8 DRAM banks, so the sender's last
+// bank group is partly full.
+TEST_F(GalaxyRingShiftTest, ChainedShiftsFloat32PartialBankGroupAlongRows) {
+    TestChainedRingShifts(
+        1,
+        15872,
+        1056,
         /*cluster_axis=*/0,
         /*shard_dim=*/2,
         /*num_shifts=*/19,
