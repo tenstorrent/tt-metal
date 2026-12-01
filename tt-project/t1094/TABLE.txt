@@ -1,0 +1,213 @@
+TABLE of task 1094: the 10Eros-Max card's two-pass recipe against our one-pass clips and Chili's clips
+Written 07:10 PST 2026-12-01. Rule: RULE.txt (03:31 PST, before any clip), AMENDMENT.txt (06:07 PST, before any
+two-pass clip) and AMENDMENT-ex1.txt (06:39 PST) beside this file; none was changed after a clip was read.
+
+ANSWER
+  Shimmer: the two-pass recipe lowers our background shimmer on both clips it was run on, clearly on the
+  hedgehog (0.011 against 0.023 for our 8-forward dense clip, 0.48x) and inside the "same" band on the alley
+  (0.126 against 0.153, 0.82x whole frame, 0.89x on the right wall). It does not reach Chili's level on the
+  hedgehog: 0.011 against Chili's 0.008 (1.4x; 2.7x in the shelf window).
+  Fur: unchanged. Fur band 0.56 two-pass, 0.55 our 8-forward clip, 0.57 dddd, 0.58 Chili: by this measure there
+  is no fur gap to Chili on this clip, and the recipe does not move it.
+  Clip time: 15.0 s (896x512 first pass) or 12.7 s (736x416 first pass) of device time, against 10.0 s for
+  dddd, PLUS the learned upscaler, which today runs only on the host CPU and takes 509-606 s a clip. Not
+  servable as it stands.
+  Rule's verdict (RULE.txt): MISS for both arms (details under VERDICT). No default of ours changes.
+  Only 3 two-pass clips exist. Hedgehog seed 43, ex1's two-pass clip, the owl, the text rows, the Turbo file
+  and the fp32 reference were not run or not finished (see NOT RUN).
+
+rule-first: RULE.txt was written before any clip; later lines were only appended with their time. The words
+  "clearly steadier" and the windows were fixed in AMENDMENT.txt before the first two-pass clip existed.
+export: every clip of ours, every control and every pair: x264 veryfast crf 17, yuv420p, no sharpen, no scaling,
+  1344x768, 24 fps, from crc-checked lossless frames. Chili's clips are measured as delivered, never re-encoded:
+  h264 High, 1344x768, 24 fps, x264 crf 17 (their own low-delay settings), 4.7-6.7 Mb/s. Same pixel size and
+  the same crf on both sides; the encoder settings differ.
+attention: every row of this task: dense, Sol off (H3_SOL_ATTN=0), ltx-rt ad0eadcc6592, blx04. The reused
+  controls (task 1066's anchor, task 1086's dddd) ran dense through the Sol build's dense job (H3_SOL_ATTN=1 with
+  H3_SOL_DENSE_JOB=1, ltx-rt 8f79ff9811f4). Chili's attention is not known to us.
+model: Mystic 0.25 (v1tm025.safetensors) on every row of ours. Job kind on every row: start + last frame, 10 s
+  (243 frames), with sound.
+prompts: every clip of ours was sent a clean prompt (no reference-sheet text): alley 429 characters (sha256
+  e337ddf16f0e), hedgehog 1276 characters (56e2aa09410d), ex1 1336 characters (7a25fef858ea).
+looks: every look is by AI on stills (frames 0, 100, 242 and the mid-clip frames 40, 80, 120, 160, 200), not on
+  the playing clip. Shimmer cannot be judged on stills.
+
+RECIPE (the two arms)
+  pass 1   8 lcm forwards, "simple" schedule, shift 12 video / 3 audio, no CFG.
+           arm 2p-046: 896x512 (latent 32x56). arm 2p-030: 736x416 (latent 26x46; the workflow's selector for
+           0.3 MP at this shape). 72 latent frames.
+           video sigmas 1.0, 0.988235, 0.972973, 0.952381, 0.923077, 0.878049, 0.8, 0.631579, 0
+           audio sigmas 1.0, 0.954545, 0.9, 0.833333, 0.75, 0.642857, 0.5, 0.3, 0
+  upscale  the workflow's learned 2D latent upscaler (minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors),
+           re-written in our driver (upscale1094.py), on the host CPU, to latent 48x84 (1344x768): 1.5x for
+           2p-046; 1.826 wide and 1.846 high for 2p-030. The file has no learned resize branch, so the node
+           resizes its features by interpolation to the target size (that is how it reaches a non-whole scale).
+  pass 2   3 lcm forwards at 1344x768, "linear_quadratic" at denoise 0.3: video sigmas 0.813, 0.618, 0.347, 0;
+           audio sigmas 0.520820, 0.287978, 0.117269, 0. Start = 0.813 noise + 0.187 upscaled latent.
+           The sound is pass 1's.
+  Sigma lists: SIGMAS.txt (ComfyUI commit 3b9177116cf5, script tt-project/t1094/sigmas1094.py).
+
+SHIMMER (shimmer_p90 by /home/smarton/chat-run/shimmer.py on the whole 10 s clip; whole frame / window)
+  Words by AMENDMENT.txt: clearly steadier = at or under 0.85x on the whole frame AND in the window; worse =
+  over 1.10x on either; else not clearly steadier.
+
+  Alley, seed 6 (clean prompt; window = right wall, x 864 y 64 320x384). Chili has no alley clip: not judged.
+    8 dense forwards, one pass (task 1066 anchor)   0.153 / 0.175
+    dddd, 4 dense forwards (task 1086)              0.168 / 0.195
+    2p-046                                          0.126 / 0.156   0.82x / 0.89x anchor: not clearly steadier
+                                                                    0.75x / 0.80x dddd:   clearly steadier
+    2p-030                                          0.142 / 0.158   0.93x / 0.90x anchor: not clearly steadier
+                                                                    0.85x / 0.81x dddd:   clearly steadier (whole
+                                                                    frame just at the line: 0.845x)
+    detail (shimmer.py, whole frame): anchor 7.34, dddd 7.24, 2p-046 8.06, 2p-030 7.98: the two-pass clips are
+    not softer. noise_rms: 2.18, 2.17, 2.53, 2.29.
+
+  Hedgehog, seed 42 (clean prompt; window = shelf plants, x 160 y 0 512x256)
+    8 dense forwards, one pass (task 1066 anchor)   0.023 / 0.023
+    dddd, 4 dense forwards (task 1086)              0.028 / 0.025
+    2p-046                                          0.011 / 0.008   0.48x / 0.35x anchor: clearly steadier
+                                                                    0.39x / 0.32x dddd:   clearly steadier
+    Chili, start + last frame (ex4-fl2v-10s_42)     0.008 / 0.003   two-pass is 1.4x / 2.7x Chili's
+    Chili, start frame (ex4-i2v-10s_42)             0.016 / 0.005   another job kind, shown beside
+    Chili, text (ex4-t2v-10s_42)                    0.016 / 0.008   another job kind, shown beside
+    Chili, text at our wording s4 (chat-run/ref)    0.032 / 0.028   another job kind, shown beside
+    2p-030                                          not run (its upscaled latent exists; no second pass)
+    detail: anchor 7.52, dddd 7.45, 2p-046 7.87, Chili fl2v 11.97. noise_rms: 0.95, 0.94, 0.87, 0.87.
+    The readings are small numbers rounded to 3 places by the tool: 0.011 against 0.008 is 1.2x to 1.5x.
+
+  ex1 (case x: the chat agent's owl at the grocery store, from chat-int's files), seed 42 (clean prompt;
+  window = car side window, x 768 y 384 576x320)
+    8 dense forwards, one pass (this task, job 900) 0.068 / 0.157
+    dddd, 4 dense forwards (this task, job 900)     0.074 / 0.153
+    Chili, start + last frame (ex1-fl2v-10s_42)     0.108 / 0.242   our one-pass clips are 0.63x / 0.65x Chili's:
+                                                                    no shimmer gap on this row
+    Chili, start frame (ex1-i2v-10s_42)             0.046 / 0.029   another job kind, shown beside
+    Chili, text (ex1-t2v-10s_42)                    0.005 / 0.003   another job kind, shown beside
+    Chili, text at our wording s4 (chat-run/ref)    0.020 / 0.013   another job kind, shown beside
+    2p-046, 2p-030                                  not run: both first passes exist (job 900), no second pass.
+    The old case 1 controls of job 894 are no control for case x (another prompt and other frames): they are
+    left out of every line here.
+
+FUR BAND (bandnoise.py band b1, 1-3 px, flicker / amount, one 128x128 window a clip; hedgehog seed 42)
+                                                    window              whole frame
+    2p-046                                          2.19/3.91 = 0.56    1.62/3.19 = 0.51
+    8 dense forwards (task 1066 anchor)             1.78/3.27 = 0.55    1.52/2.91 = 0.52
+    dddd (task 1086)                                1.87/3.31 = 0.57    1.51/2.84 = 0.53
+    Chili, start + last frame                       0.81/1.40 = 0.58    1.06/2.63 = 0.40
+  By RULE.txt: our control is already within 1.10x of Chili's (0.55 against 0.58), so "no fur gap on this row";
+  the two-pass clip is 1.02x the control. The recipe adds fine fur detail (amount 3.91 against 3.27) and the
+  same share of it flickers. Chili's fur has far less 1-3 px energy at all (amount 1.40): a smoother rendering
+  of another shot, which this ratio does not show.
+  Window: ours x 290 y 500 (same for all three), Chili's x 276 y 512; placed by AI on stills before any fur
+  number existed (measures/windows.txt). Departure from the rule: our camera pans, the hedgehog moves about
+  170 px, so no 128 px window stays wholly on it; the window is on the belly at frame 100 and about 32 px off
+  the body at frames 0 and 242, the same way in all three of our clips. Among our clips the comparison is like
+  for like; against Chili's still hedgehog it is weaker.
+
+background: tt-project/t990/bgstab.py on (8-dense anchor, two-pass clip), beside the speed lines below.
+    alley 2p-046      ratio_own 0.985, static_frac 0.175 against 0.170, camera 2.33 and 2.32 px a frame:
+                      not outside (swim_mean 0.143 against 0.151)
+    alley 2p-030      ratio_own 0.997, static_frac 0.172 against 0.170, camera 2.31 and 2.32 px a frame:
+                      not outside (swim_mean 0.151 against 0.151)
+    hedgehog 2p-046   background not judged: the camera moves 0.43 and 0.47 px a frame, under the rule's 0.5.
+                      Beside it: ratio_own 0.957, static_frac 0.789 against 0.817, swim_mean 0.225 against 0.218.
+  No two-pass clip makes the background swim by this measure.
+
+verdict: by RULE.txt, start + last frame rows:
+    2p-046   MISS. Hedgehog seed 42: S not met (S2 met: 0.48x the control, a 52 % drop; S1 not met: 1.4x
+             Chili's). F: no fur gap on this row. Background not judged. Hedgehog seed 43: not run, which
+             counts as not passed.
+    2p-030   MISS: no hedgehog clip (not run).
+  By AMENDMENT.txt, against our 8-dense anchor: alley 2p-046 and 2p-030 not clearly steadier; hedgehog 2p-046
+  clearly steadier. Against dddd: all three clearly steadier.
+  Looks (AI, stills): all three two-pass clips, both ex1 controls and the reused controls show their scene on
+  every mid-clip frame: no sheet content, no tile seams, no ghost frame. On stills the two-pass frames look as
+  sharp as the anchor's.
+
+TIMES (blx04, jobs 894 and 900, steady records; the box was loaded, load 32-38)
+  per stage, seconds                 prompt  frames  forwards                       audio  decode  call
+  pass 1 896x512  (8 lcm)            0.33    0.12    5.84 (0.86, 6 x 0.72, 0.63)    0.38   -       6.70
+  pass 1 736x416  (8 lcm)            0.31    0.12    3.74 (0.60, 6 x 0.46, 0.36)    0.36   -       4.53
+  pass 2 1344x768 (3 lcm), 2p-046    0.35    0.12    6.10 (2.21, 2.01, 1.87)        0.35   1.29    8.30
+  pass 2 1344x768 (3 lcm), 2p-030    0.36    0.11    5.99 (2.12, 2.00, 1.86)        0.36   1.29    8.19
+  dddd one pass (4), this driver     0.44    0.13    7.69 (2.10, 3 x 1.86)          0.37   1.28    10.00
+  8 dense one pass (8), this driver  -       -       15.00 (2.03, 7 x 1.85)         -      1.28    about 17.1
+  learned upscaler, host CPU, 4 threads: 509 s, 525 s (896x512 first pass); 606 s, 552 s (736x416).
+  (ex1's 896x512 upscale took 1098 s of wall time, about 9 min of it paused behind the measures: no timing record.)
+  whole clip, device time: 2p-046 6.70 + 8.30 = 15.0 s; 2p-030 4.53 + 8.19 = 12.7 s; each plus the upscaler.
+  Not steady, left out of the lines above: the alley's own passes (first of their size in a job: 26 s and
+  more), the hedgehog's own first pass (cold prompt encode, 14.7 s; its 8 forwards 5.93 s). The 896x512 and
+  736x416 first-pass lines are the steady records of the same sizes in job 894.
+reconcile: pass 1 896x512: 0.33 + 0.12 + 5.84 + 0.38 = 6.67 of 6.70 (0.03 unassigned). Pass 1 736x416: 4.52 of
+  4.53 (0.02). Pass 2 (2p-046): 0.35 + 0.12 + 6.10 + 0.35 + 1.29 = 8.21 of 8.30 (0.09 unassigned: call
+  overhead). Pass 2 (2p-030): 8.11 of 8.19 (0.08). dddd: 9.91 of 10.00 (0.09). The upscaler is host time
+  outside the pipeline call and is in no sum.
+  Against task 1037 (same recipe, Turbo file, text jobs, 11-30): 13.3-13.6 s of device time for 896x512 to
+  1344x768 against 15.0 s here. 0.95 s of the difference is this task's second prompt encode, two frame
+  encodes and second audio stage; the other 0.4-0.7 s is not broken down (start + last frame jobs, other file).
+gap: target 3.7 s for the 10 s clip; real-time line about 9.3 s; dddd as a stream clip 9.97 s (task 1086).
+    2p-046: 15.0 s + upscaler: 5.0 s over dddd, 5.7 s over the line, 11.3 s over the target.
+    2p-030: 12.7 s + upscaler: 2.7 s over dddd, 3.4 s over the line, 9.0 s over the target.
+  Open cuts, seconds a clip:
+    reuse pass 1's prompt encode in pass 2            0.35 measured
+    drop pass 2's audio stage (the sound is pass 1's) 0.35 measured
+    736x416 instead of 896x512 first pass             2.16 measured (already in the 12.7 s)
+    pass 2's set-up on its first two forwards         about 0.45 estimated (2.21 and 2.01 against 1.86 steady)
+    the upscaler on the device                        unknown: no port exists; 509-606 s on the host CPU today
+  With the measured and estimated cuts 2p-030 would be about 11.6 s plus the upscaler: still over dddd and the
+  9.3 s line. Gap left to 3.7 s: about 7.9 s plus the upscaler. Three full-size forwards (5.6 s) and the decode
+  (1.3 s) alone are 6.9 s.
+
+model card: the card's and workflow's settings beside ours.
+    same      8 lcm forwards "simple" shift 12/3 no CFG; the 2D latent upscaler file; 3 lcm forwards
+              "linear_quadratic" denoise 0.3; target 1344x768; first pass 0.3 MP (2p-030).
+    arm       first pass 896x512 (2p-046): the size task 1037 used, kept as the second arm.
+    differs   BlockSparseAttention in pass 1: runs only on CUDA, and the workflow's own note says bypassing it
+              is better on ErosMax v1: dense here. Our Sol is another scheme: not an arm.
+    differs   the 3D-conv upscaler file does not load without new code: not an arm.
+    differs   start image: our pipeline's own start + last frame job at each pass's size.
+    differs   noise draw order is diffusers': no bit parity with ComfyUI.
+    differs   no RTX Video Super Resolution 1.3x and no film grain 0.005 after the decode (they change the
+              pixels after the model; the shimmer measure would read them, the model would not).
+    differs   file: Mystic 0.25, what we serve; the card's Turbo file was run with this recipe by task 1037 on
+              11-30: no gain (shimmer 0.138 / 0.146 / 0.123 against 0.133 / 0.136 / 0.133 one pass).
+    prompt enhancer: ENHANCER.txt (read only, not run).
+
+sources: clips of this task /home/smarton/fasth3/private/fine-noise/two-pass/clips/ (copies of
+  /home/smarton/fasth3/data/t1094/exports/); reused controls
+  /home/smarton/fasth3/private/streaming/shimmer-dense/clips/anchor8-dense-<case>.mp4 and dddd-1344-<case>.mp4;
+  Chili's /home/smarton/chili-clips/ex4-fl2v-10s_42.mp4, ex4-i2v-10s_42.mp4, ex4-t2v-10s_42.mp4,
+  ex1-fl2v-10s_42.mp4, ex1-i2v-10s_42.mp4, ex1-t2v-10s_42.mp4 and /home/smarton/chat-run/ref/chili-cals4-*.mp4;
+  measures /home/smarton/fasth3/data/t1094/measures/ (measures.jsonl, fur.jsonl, bg/, windows.json,
+  windows.txt, stills/); times /home/smarton/fasth3/data/t1094/out/ad0eadcc6592-v1tm025/results.jsonl;
+  upscales tt-project/t1094/upscale.jsonl; tools /home/smarton/chat-run/shimmer.py and bandnoise.py
+  (unchanged, run with python -I), tt-project/t990/bgstab.py; scripts and notes tt-project/t1094/.
+  Device jobs on blx04: 887 (failed on our own Sol check, no clip), 894, 900. 3 jobs in all.
+
+CLIPS AND PAIRS (pairs: control left, two-pass right, labelled; index.html plays them)
+    clips/v1tm025-2p-046-fl-ca-s6.mp4    alley seed 6, 2p-046
+    clips/v1tm025-2p-030-fl-ca-s6.mp4    alley seed 6, 2p-030
+    clips/v1tm025-2p-046-fl-c4-s42.mp4   hedgehog seed 42, 2p-046
+    clips/v1tm025-ctl-fl-cx-s42.mp4      ex1 seed 42, 8 dense forwards one pass
+    clips/v1tm025-d4-fl-cx-s42.mp4       ex1 seed 42, dddd
+    pairs/<clip>.vs-anchor.full.mp4, pairs/<clip>.vs-dddd.full.mp4   full size (2688x768), for the look
+    pairs/<clip>.vs-anchor.mp4, pairs/<clip>.vs-dddd.mp4             half size (1280 wide), quick view only:
+                                                                     they hide fine shimmer
+  A pair is a second encode (crf 17) of both clips; every number above is read from the single clips.
+
+NOT RUN
+    hedgehog seed 43, the owl of the old case list, the text rows, the Turbo file, a sparse first pass, the
+    3D-conv upscaler: not run (case order of message id 2138; 3 jobs of 600 s).
+    ex1 two-pass and hedgehog 2p-030: first passes done, second pass not run. The order was: a fourth job only
+    if the alley seed 6 clip is clearly steadier than the 8-dense anchor; it is not (0.82x / 0.89x).
+    Kept for a later second pass: the upscaled latents of hedgehog 2p-030 and ex1 2p-046
+    (/home/smarton/fasth3/data/t1094/out/ad0eadcc6592-v1tm025/up-*.safetensors). ex1 2p-030's upscale was
+    stopped at 07:10 PST with the worker.
+    fp32 reference: not finished. A 4 s text clip of hedgehog seed 42 at 736x416 reached forward 2 of 8
+    (block 33 of 50) at 06:08 PST: 46 s a block, 38 min a forward, and each full-size forward about 11 times
+    that, so about a day for one 4 s clip. Stopped 07:10 PST; its state is kept in
+    /home/smarton/fasth3/data/t1094/ref/. The 896x512 reference was not started.
+
+open condition: the user's look at the playable pairs. No arm passes the rule, so there is no proposal to
+  change a default; nothing of ours changes in this task. The hedgehog result (0.48x our dense clip) is one
+  clip on one seed.

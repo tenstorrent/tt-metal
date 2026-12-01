@@ -155,3 +155,24 @@ RULE.txt (written 03:30 PST before any clip; never rewritten, only dated lines a
   they enter a report: each two-pass clip and the ex1 controls (stills/<id>.mid5.jpg, made by `m1094.py auto`).
 - Every report and TABLE.txt names each clip's prompt kind ("clean prompt" for all of ours).
 - Worker restarted as detached `cpu1094c` (names cpu1094, cpu1094b, chain1094 are used up in run 3974).
+
+## Run 3980, 07:15 PST 12-01: table written, worker stopped, task handed off done — read this first
+- TABLE.txt is in /home/smarton/fasth3/private/fine-noise/two-pass/ (copy here: t1094/TABLE.txt), with clips/
+  (our 5 exports), pairs/ (6 half-size from m1094.py, 6 full-size 2688x768 from pairs_full1094.sh) and index.html.
+- Result: alley seed 6 two-pass 0.126 / 0.156 (896x512 first pass) and 0.142 / 0.158 (736x416) against the 8-dense
+  anchor's 0.153 / 0.175: not clearly steadier by AMENDMENT.txt, so no job 4 (06:56 PST update: no further job).
+  Hedgehog seed 42 two-pass (896x512) 0.011 / 0.008 against 0.023 / 0.023 (anchor) and Chili's 0.008 / 0.003.
+  Fur band 0.56 against 0.55 (anchor), 0.57 (dddd), 0.58 (Chili). RULE verdict: MISS for both arms (S1 not met on
+  seed 42, seed 43 not run). Device time 15.0 s (046) and 12.7 s (030) against 10.0 s dddd, plus the upscaler on
+  the host CPU (509-606 s a clip).
+- ex1 (case x): only its controls were rendered and measured (0.068 / 0.157 and 0.074 / 0.153; Chili's start +
+  last frame clip 0.108 / 0.242). Its first passes exist; up-046-fl-cx-s42.safetensors exists; no second pass.
+- Worker `cpu1094c` stopped 07:10 PST with `ttp detach --stop cpu1094c` (the 030-fl-cx-s42 upscale and the paused
+  reference went with it). `data/t1094/ref/off` exists: a restarted worker does not start the reference.
+- fp32 reference: forward 2 of 8, block 33 of 50 at 06:08 PST, then starved: the worker pauses it while an upscale
+  runs and upscales ran back to back from 06:09 PST. 46 s a block: about 5 h for pass 1 at 736x416, about a day
+  with pass 2. Checkpoints in data/t1094/ref/p1 (resumable with ref1094.sh after removing ref/off).
+- Rank line "1094" removed from harness/bin/fasth3-blx04-ranks.json. Ledger entries 6822 (data folder) and 6823
+  (result folder) on blx04 stay until their end dates.
+- Left for a follow-up, only on a new go: second passes for hedgehog 2p-030 and ex1 2p-046 (upscaled latents
+  kept), hedgehog seed 43, a device port of the upscaler.

@@ -1,0 +1,23 @@
+12-01 04:43 PST reference started, process group 2747696
+12-01 04:43 PST worker started
+12-01 05:14 PST chain ended; nothing left to export, upscale or measure
+12-01 06:06 PST reference started, process group 3100689
+12-01 06:06 PST worker started
+12-01 06:09 PST upscale 046-fl-ca-s6 starts
+12-01 06:13 PST reference started, process group 3385063
+12-01 06:13 PST worker started
+12-01 06:13 PST upscale 046-fl-ca-s6 starts
+12-01 06:21 PST upscale 046-fl-ca-s6 done in 523 s (wall, with its pauses)
+12-01 06:21 PST upscale 030-fl-ca-s6 starts
+12-01 06:32 PST upscale 030-fl-ca-s6 done in 613 s (wall, with its pauses)
+12-01 06:32 PST upscale 046-fl-c4-s42 starts
+12-01 06:40 PST upscale 046-fl-c4-s42 done in 530 s (wall, with its pauses)
+12-01 06:40 PST upscale 030-fl-c4-s42 starts
+12-01 06:41 PST reference started, process group 1675723
+12-01 06:41 PST worker started
+12-01 06:41 PST upscale 030-fl-c4-s42 starts
+12-01 06:49 PST first alley two-pass clip measured: the first report waits for the look at its mid-clip stills
+12-01 06:50 PST upscale 030-fl-c4-s42 done in 562 s (wall, with its pauses)
+12-01 06:50 PST upscale 046-fl-cx-s42 starts
+12-01 07:08 PST upscale 046-fl-cx-s42 done in 1105 s (wall, with its pauses)
+12-01 07:08 PST upscale 030-fl-cx-s42 starts

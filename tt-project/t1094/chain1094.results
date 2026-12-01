@@ -1,0 +1,10 @@
+all.1 job=887 status=failed exit=6 rc=1 box=blx04: first passes 0 upscaled 0 clips 0 05:13 PST
+job 887 ended 6: chain stops 05:13 PST
+chain done fail=1 jobs=1: first passes 0 upscaled 0 clips 0 05:13 PST
+relaunch 05:20 PST
+all.2 job=894 status=completed exit=0 rc=0 box=blx04: first passes 6 upscaled 0 clips 3 06:12 PST
+relaunch 06:14 PST
+job 3 goes after 7 min of waiting for the alley upscale: first passes 6 upscaled 1 clips 3 06:21 PST
+all.3 job=900 status=completed exit=0 rc=0 box=blx04: first passes 8 upscaled 3 clips 8 06:49 PST
+no job 4: alley verdict is 'not clearly steadier': first passes 8 upscaled 3 clips 8 06:49 PST
+chain done fail=0 jobs=3: first passes 8 upscaled 3 clips 8 06:49 PST
