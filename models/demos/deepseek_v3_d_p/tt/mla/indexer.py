@@ -865,6 +865,14 @@ class TtIndexerBase:
         """DS_INDEXER_FUSED=1 routes write_k + the q stem + the head weights through ttnn.experimental.indexer_fused."""
         return os.environ.get("DS_INDEXER_FUSED") == "1" and self.tp_factor > 1 and not self.key_only
 
+    def _fused_resources(self, device) -> "ttnn.experimental.IndexerFusedResources":
+        """The mesh's indexer_fused counters and mailboxes, shared by every layer through the CCL state. Created on the
+        first fused call, which runs eagerly: creating them writes the device."""
+        resources = self.tt_ccl.__dict__.setdefault("indexer_fused_resources", {})
+        if device.id() not in resources:
+            resources[device.id()] = ttnn.experimental.indexer_fused_resources(device)
+        return resources[device.id()]
+
     def _fused_position(self, value: int) -> ttnn.Tensor:
         # Memoized by value: an eager call under trace capture must not write the device.
         cache = self.__dict__.setdefault("_fused_positions", {})
@@ -1023,6 +1031,7 @@ class TtIndexerBase:
             slot,
             kv,
             valid,
+            resources=self._fused_resources(h.device()),
             layer_idx=cache_layer_idx,
             num_layers=self._index_cache_layers,
             sp_axis=self.sp_axis,
