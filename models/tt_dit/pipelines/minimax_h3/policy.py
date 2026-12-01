@@ -227,6 +227,12 @@ def sol_ref_job_kind(reference_kinds: Sequence[str] | None, keyframe_anchors: Se
 #: read it: the schedule, each rung's Sol request and both denoise traces stay, so a worker switching between a
 #: dense job and a Sol job recaptures and compiles nothing. Any other value, or unset, changes nothing.
 SOL_DENSE_JOB_ENV = "H3_SOL_DENSE_JOB"
+#: `H3_SOL_DENSE_STEPS_JOB=<n>` keeps only the first n denoise steps of this request dense, for n from 1 to the
+#: `dense_steps` of the Sol-Attn schedule in force, and runs the schedule's other dense steps sparse. `sol_schedule`
+#: does not read it either, so a worker whose jobs ask for different counts recaptures and compiles nothing. It adds
+#: no sparse step to a job the schedule runs dense on every step, and `H3_SOL_DENSE_JOB=1` wins over it. Any other
+#: value is ignored, and unset changes nothing.
+SOL_DENSE_STEPS_JOB_ENV = "H3_SOL_DENSE_STEPS_JOB"
 
 
 def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_on: bool = True) -> SolSchedule | None:

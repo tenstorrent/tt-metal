@@ -61,6 +61,7 @@ def _fake_pipeline(*, trace_denoise):
         _step_endpoints=lambda scheduler, audio_scheduler: None,
         _set_sol_attention=lambda *args, **kwargs: None,
         _is_sol_dense_step=lambda *args, **kwargs: False,
+        _sol_job_dense_steps=lambda: None,
         _ring_matmul_lofi=lambda job_kind, num_latent_frames: job_kind == "image",
     )
 
@@ -210,34 +211,74 @@ def test_denoise_starts_the_sol_schedule_at_its_sol_first_step(monkeypatch, expe
     assert steps == [3, 4]
 
 
-def test_a_dense_job_between_sol_jobs_on_a_warm_rung_releases_no_trace(monkeypatch, expect_error):
-    """`H3_SOL_DENSE_JOB=1` runs a job's every step dense under the Sol-Attn schedule in force: the rung stays warm
-    and its denoise traces stay, so a worker going Sol, dense, Sol, dense recaptures nothing."""
+def _warm_sol_worker(monkeypatch):
+    """A warm 10Eros-Max worker under `H3_SOL_ATTN=1` whose denoise runs the pipeline's own Sol-Attn hookup, with
+    the steps its last denoise ran dense, each Sol request it made and its log lines."""
     monkeypatch.setenv("H3_SOL_ATTN", "1")
-    monkeypatch.delenv(pm.SOL_DENSE_JOB_ENV, raising=False)
+    for name in (pm.SOL_DENSE_JOB_ENV, pm.SOL_DENSE_STEPS_JOB_ENV):
+        monkeypatch.delenv(name, raising=False)
     fake = _fake_pipeline(trace_denoise=True)
-    schedule = pm.sol_schedule({"H3_SOL_ATTN": "1"}, "10eros-max")
-    requests, dense = [], []
+    requests, dense, log = [], [], []
+    fake._log = log.append
     fake._transformer.set_sol_request = lambda sol, **kwargs: requests.append(sol)
     fake._requested_sol_schedule = lambda: pm.sol_schedule(pm.os.environ, "10eros-max")
     fake._sol_ref_jobs, fake._sol_t2va_jobs = lambda: None, lambda: {}
-    fake._sol_schedule, fake._sol_key, fake._warming = schedule, None, False  # a warm worker's schedule
+    fake._sol_schedule, fake._sol_key, fake._warming = fake._requested_sol_schedule(), None, False
     fake._ring_matmul_lofi = lambda job_kind, num_latent_frames: False  # 10Eros-Max keeps its fidelity
     fake._set_sol_attention = lambda *args, **kwargs: pm.MiniMaxH3Pipeline._set_sol_attention(fake, *args, **kwargs)
+    fake._sol_job_dense_steps = lambda: pm.MiniMaxH3Pipeline._sol_job_dense_steps(fake)
 
     def is_dense(*args, **kwargs):
         dense.append(pm.MiniMaxH3Pipeline._is_sol_dense_step(fake, *args, **kwargs))
         return dense[-1]
 
     fake._is_sol_dense_step = is_dense
-    state = fake._request_state
-    state.warm, state.warm_lofi = True, {False}
+    fake._request_state.warm, fake._request_state.warm_lofi = True, {False}
+    return fake, dense, requests, log
+
+
+def test_a_dense_job_between_sol_jobs_on_a_warm_rung_releases_no_trace(monkeypatch, expect_error):
+    """`H3_SOL_DENSE_JOB=1` runs a job's every step dense under the Sol-Attn schedule in force: the rung stays warm
+    and its denoise traces stay, so a worker going Sol, dense, Sol, dense recaptures nothing."""
+    fake, dense, requests, _ = _warm_sol_worker(monkeypatch)
+    schedule, state = fake._sol_schedule, fake._request_state
     image = dict(condition_rows=1, keyframe_anchors=("first",))
     for flag, request in (("", {}), ("1", {}), ("", image), ("1", image)):
         monkeypatch.setenv(pm.SOL_DENSE_JOB_ENV, flag)
         dense.clear()
         _denoise_until_metadata(fake, monkeypatch, expect_error, **request)
         assert dense == ([True] * 8 if flag else [True] * 3 + [False] * 5)
+        assert fake._sol_schedule == schedule and state.warm and state.warm_lofi == {False}
+    assert fake._transformer.released == 0
+    assert requests and None not in requests  # each request kept a Sol request on its rung
+
+
+@pytest.mark.parametrize("steps", [4, 8])
+def test_a_jobs_dense_step_count_on_a_warm_rung_releases_no_trace(monkeypatch, expect_error, steps):
+    """`H3_SOL_DENSE_STEPS_JOB` keeps only a job's first steps dense under the Sol-Attn schedule in force, 3 dense
+    steps here: the rung stays warm and its denoise traces stay whatever count each job asks, a count the schedule
+    does not hold changes nothing but one log line, and a dense job stays dense."""
+    fake, dense, requests, log = _warm_sol_worker(monkeypatch)
+    schedule, state = fake._sol_schedule, fake._request_state
+    frames = dict(condition_rows=2, keyframe_anchors=("first", "last"))
+    jobs = [(None, {}, 3), ("2", frames, 2), ("1", frames, 1), (None, frames, 3), ("3", {}, 3), ("1", {}, 1)]
+    jobs += [(value, frames, 3) for value in ("0", "4", "-1", "two", "", "1.0")]
+    for value, request, count in [
+        *jobs,
+        ("1", {pm.SOL_DENSE_JOB_ENV: "1"}, steps),
+        ("9", {"first_stage": True}, steps),
+    ]:
+        request = dict(request)
+        monkeypatch.setenv(pm.SOL_DENSE_JOB_ENV, request.pop(pm.SOL_DENSE_JOB_ENV, ""))
+        if value is None:
+            monkeypatch.delenv(pm.SOL_DENSE_STEPS_JOB_ENV, raising=False)
+        else:
+            monkeypatch.setenv(pm.SOL_DENSE_STEPS_JOB_ENV, value)
+        dense.clear(), log.clear()
+        _denoise_until_metadata(fake, monkeypatch, expect_error, steps=steps, **request)
+        assert dense == [step < count for step in range(steps)], value
+        ignored = value not in (None, "1", "2", "3") and "first_stage" not in request
+        assert len([line for line in log if pm.SOL_DENSE_STEPS_JOB_ENV in line]) == ignored, value
         assert fake._sol_schedule == schedule and state.warm and state.warm_lofi == {False}
     assert fake._transformer.released == 0
     assert requests and None not in requests  # each request kept a Sol request on its rung

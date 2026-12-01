@@ -162,6 +162,7 @@ from .policy import (
     SOL_DEFAULT_ON_T2VA,
     SOL_DEFAULT_ON_WEIGHTS,
     SOL_DENSE_JOB_ENV,
+    SOL_DENSE_STEPS_JOB_ENV,
     SOL_PRESET_TASK,
     SolSchedule,
     align_num_frames,
@@ -3689,6 +3690,7 @@ class MiniMaxH3Pipeline:
         keyframes: bool,
         job: tuple[str, int] | None = None,
         after_lowres: bool = False,
+        dense_steps: int | None = None,
     ) -> bool:
         """Whether step `step` of a denoise stage runs dense under the Sol-Attn schedule in force: all of a low-res
         first stage does, and all of a clip over the schedule's `max_frames`, or its `max_frames_text` for a job with
@@ -3698,7 +3700,8 @@ class MiniMaxH3Pipeline:
         `_sol_t2va_jobs` lists runs sparse up to its length there, unless a low-res first stage took some of its
         steps (`after_lowres`): the entry was judged on the whole schedule. Warm-up runs its first step dense if a
         clip can run one (a dense step count, or a `max_frames` to exceed) and its second one sparse. A request with
-        `H3_SOL_DENSE_JOB=1` (`policy.SOL_DENSE_JOB_ENV`) runs every step dense, on the same two traces."""
+        `H3_SOL_DENSE_JOB=1` (`policy.SOL_DENSE_JOB_ENV`) runs every step dense, on the same two traces; one with
+        `dense_steps` (`_sol_job_dense_steps`) runs the schedule's dense steps from that step on sparse, on them too."""
         schedule = self._sol_schedule
         if schedule is None:
             return False
@@ -3721,7 +3724,22 @@ class MiniMaxH3Pipeline:
                 return True
         long = max_frames is not None and num_latent_frames > video_latent_num_frames(max_frames)
         one = keyframes and num_latent_frames in map(video_latent_num_frames, schedule.one_dense_step_frames)
-        return long or schedule.is_dense_step(step) and not (one and step > 0)
+        dense = schedule.is_dense_step(step) and (dense_steps is None or step < dense_steps)
+        return long or dense and not (one and step > 0)
+
+    def _sol_job_dense_steps(self) -> int | None:
+        """The dense step count `H3_SOL_DENSE_STEPS_JOB` (`policy.SOL_DENSE_STEPS_JOB_ENV`) asks of this request, from
+        1 to that of the Sol-Attn schedule in force. None, the schedule's own: unset, or any other value, logged."""
+        value, schedule = os.environ.get(SOL_DENSE_STEPS_JOB_ENV), self._sol_schedule
+        if value is None or schedule is None:
+            return None
+        if value.isdecimal() and 1 <= int(value) <= schedule.dense_steps:
+            return int(value)
+        self._log(
+            f"{SOL_DENSE_STEPS_JOB_ENV}={value!r} ignored: not a count from 1 to the schedule's "
+            f"{schedule.dense_steps} dense steps"
+        )
+        return None
 
     def _sol_preset(self) -> str | None:
         """The `policy.SOL_PRESETS` entry this pipeline's files name, if any."""
@@ -4137,6 +4155,7 @@ class MiniMaxH3Pipeline:
             first_stage=first_stage,
         )
         # The schedule is now in force for the whole denoise: which of its steps run dense.
+        dense_steps_job = None if first_stage else self._sol_job_dense_steps()
         sol_dense_steps = [
             self._is_sol_dense_step(
                 sol_first_step + i,
@@ -4145,6 +4164,7 @@ class MiniMaxH3Pipeline:
                 keyframes=num_cond > 0,
                 job=(job_kind, len(timesteps)),
                 after_lowres=after_lowres,
+                dense_steps=dense_steps_job,
             )
             for i in range(len(timesteps))
         ]
