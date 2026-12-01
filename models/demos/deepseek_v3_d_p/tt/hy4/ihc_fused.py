@@ -155,17 +155,24 @@ def broadcast(g):
         ttnn.Shape([1, 1, T, K * ttnn.TILE_SIZE]), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
     )
     cores, rt = _cores(device, (T // ttnn.TILE_SIZE) * K)
-    kernel = ttnn.KernelDescriptor(
-        kernel_source=str(KERNEL_DIR / "ihc_bcast.cpp"),
-        core_ranges=cores,
-        compile_time_args=[CB_SCRATCH, K],
-        runtime_args=rt,
-        common_runtime_args=[g.buffer_address(), out.buffer_address()],
-        config=_DM(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
-    )
-    scratch = 2 * F32_TILE_BYTES + 64  # g's tile of the row, the tile being filled
+    # one kernel a data-movement processor: half 0 = rows 0 .. 15 of every tile, half 1 = rows 16 .. 31
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "ihc_bcast.cpp"),
+            core_ranges=cores,
+            compile_time_args=[CB_SCRATCH, K, half],
+            runtime_args=rt,
+            common_runtime_args=[g.buffer_address(), out.buffer_address()],
+            config=_DM(processor=processor, noc=noc),
+        )
+        for half, processor, noc in (
+            (0, ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
+            (1, ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1),
+        )
+    ]
+    scratch = 2 * F32_TILE_BYTES + 64  # per half: g's face of the row, the face being filled (1 KB each)
     cbs = [_cb(cores, CB_SCRATCH, ttnn.uint32, scratch, 1)]
-    _run([g, out], ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs))
+    _run([g, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return out
 
 

@@ -18,6 +18,9 @@ replay, and its output against a SAVED run's in every bit.
                          4. ANOTHER case (other picks, counts, regions and rows) written by the host into the same
                             device tensors, one more replay, its output against that case's saved run.
 
+HY4_PF_CELL_OP=unit runs the UNIT program instead (``TtSlicedRoutedExperts.routed_unit``, the trim ``unit``: one core
+a slice, kernels/unit_*.cpp) on the same inputs against the SAME saved runs: its rows of the pairs are the op's.
+
 The saved runs (``<HY4_PF_CELL_GOLDEN>/routed_cell_S<S>_<case>.pt``: the output rows of the pairs as bf16 and their
 SHA-256) are written only with HY4_PF_CELL_SAVE=1 (by a run of the kernels to compare with); without it a missing
 file fails the test. The packed weights are kept under HY4_PF_CELL_CACHE when it is set (made on first use).
@@ -38,7 +41,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tt.hy4.shared_experts import SharedExpertTensors
+from models.demos.deepseek_v3_d_p.tt.hy4.shared_experts import SharedExpertTensors, TtSlicedRoutedExperts
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import COMPUTE_KERNEL_CONFIG_LOFI
 from models.experimental.hy4_preview.fused.moe import layout as L
 
@@ -49,6 +52,7 @@ SAMPLES = int(os.environ.get("HY4_PF_CELL_SAMPLES", "9"))
 GOLDEN = os.environ.get("HY4_PF_CELL_GOLDEN", "")
 SAVE = os.environ.get("HY4_PF_CELL_SAVE", "0") == "1"
 CACHE = os.environ.get("HY4_PF_CELL_CACHE", "")
+UNIT = os.environ.get("HY4_PF_CELL_OP", "op") == "unit"
 E, LOCAL, K, H, CH = 256, 64, 8, L.HIDDEN, L.TILE * L.BANKS  # experts, a chip's, picks a token, hidden, slice channels
 WEIGHT_SEED = 5
 
@@ -153,7 +157,7 @@ def _capture(device, fn):
     return tid, out
 
 
-def _one_size(device, views, local_ids, S):
+def _one_size(device, shared, views, local_ids, S):
     """(us a replay per sample, every comparison equal)."""
     a, b = host_case(S, seed=S + 1), host_case(S, seed=3 * S + 7)
     label = f"[1 chip, {S} tokens, buffer {a['cap']} rows]"
@@ -167,7 +171,17 @@ def _one_size(device, views, local_ids, S):
             f"largest expert {int(case['counts'].max())} rows"
         )
 
+    unit = None
+    if UNIT:
+        unit = object.__new__(TtSlicedRoutedExperts)
+        unit.mesh_device, unit.shared, unit.local, unit.emb_dim, unit.tokens = device, shared, LOCAL, H, S
+        unit.num_routed_experts, unit.cap, unit.local_ids = E, a["cap"], local_ids
+        grid = device.compute_with_storage_grid_size()
+        unit.grid = (grid.x, grid.y)
+
     def op():
+        if unit is not None:
+            return unit.routed_unit(buffer, regions, counts)
         return ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
             buffer,
             regions,
@@ -216,7 +230,7 @@ def _one_size(device, views, local_ids, S):
         ttnn.deallocate(y)
     if times:
         logger.info(
-            f"HY4_PF_CELL {label} the op as a trace, us a replay ({SAMPLES} samples of {REPLAYS} replays): "
+            f"HY4_PF_CELL {label} the {'unit program' if UNIT else 'op'} as a trace, us a replay ({SAMPLES} samples of {REPLAYS} replays): "
             f"min {min(times):.1f}, median {statistics.median(times):.1f}, max {max(times):.1f}"
         )
     for t in (buffer, counts, regions):
@@ -234,7 +248,7 @@ def test_routed_cell(device):
     local_ids = _rm(torch.arange(LOCAL).to(torch.int32), ttnn.uint32, device)
     per_size, ok = [], True
     for S in TOKENS:
-        times, same = _one_size(device, views, local_ids, S)
+        times, same = _one_size(device, shared, views, local_ids, S)
         per_size.append(times)
         ok = ok and same
     if MOCK:
