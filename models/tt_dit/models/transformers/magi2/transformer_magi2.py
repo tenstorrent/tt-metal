@@ -30,9 +30,12 @@ from .layers_magi2 import (
     MultiModalityRMSNorm,
     PartialRope,
     deinterleave_perm,
+    fourier_rope_table,
     head_gate_expand,
     hifi4,
     merge_heads,
+    modality_masks,
+    padded_len,
     sdpa_setup,
     select_rows,
     split_heads,
@@ -432,3 +435,153 @@ class PreviewBlock(Module):
         for layer in self.layers:
             s = layer(s, rope, masks, logical_n)
         return s
+
+
+# ---------------------------------------------------------------- whole model
+
+
+TIME_CHANNELS = 64  # data proxy `time_channel_dim`: per-token sinusoidal time written over the first 64 channels
+
+
+def get_coords(shape, ref_shape, offset_thw=(0, 0, 0)) -> torch.Tensor:
+    """`magi2_preview.get_coords`: rows (t, h, w, T, H, W, ref_T, ref_H, ref_W) over a (T, H, W) grid, fp32."""
+    rng = [torch.arange(n, dtype=torch.float32) + o for n, o in zip(shape, offset_thw)]
+    grid = torch.stack(torch.meshgrid(*rng, indexing="ij"), dim=-1).reshape(-1, 3)
+    meta = torch.tensor([*shape, *ref_shape], dtype=torch.float32).expand(grid.shape[0], -1)
+    return torch.cat([grid, meta], dim=-1)
+
+
+def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
+    """`magi2_preview.sinusoidal_embedding_1d` (positions are t / 1000; scaled back by 1000 inside)."""
+    position = position.float() * 1000.0
+    half = dim // 2
+    freqs = torch.exp(-math.log(10000) * torch.arange(half, dtype=torch.float32) / half)
+    args = position[:, None] * freqs[None]
+    return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+
+
+class PreviewSequence:
+    """Host-side geometry of one preview sequence, as the data proxy packs it (`preview_data_proxy.SingleData`):
+    video tokens (T, H, W) in raster order, then audio, then text, padded at the end for the sequence-parallel split.
+    Holds the device RoPE tables and modality masks, which only depend on the shape."""
+
+    def __init__(self, layout: MeshLayout, video_thw: tuple[int, int, int], n_audio: int, n_text: int):
+        t, h, w = video_thw
+        self.layout, self.video_thw = layout, video_thw
+        self.n_video, self.n_audio, self.n_text = t * h * w, n_audio, n_text
+        self.n = self.n_video + n_audio + n_text
+        self.padded = padded_len(self.n, layout.sp)
+        audio_ref_t = (n_audio - 1) // 8 + 1  # the proxy's "magic_audio_ref_t"
+        coords = torch.cat([
+            get_coords(video_thw, video_thw),  # spatial_rope_interpolation "extra": reference grid = own grid
+            get_coords((n_audio, 1, 1), (audio_ref_t, 1, 1)),
+            get_coords((n_text, 1, 1), (1, 1, 1), offset_thw=(-n_text, 0, 0)),
+        ])  # fmt: skip
+        self.rope = PartialRope(self.pad(fourier_rope_table(coords, HEAD_DIM)), HEAD_DIM, layout)
+        modality = torch.tensor([0] * self.n_video + [1] * n_audio + [2] * n_text + [-1] * (self.padded - self.n))
+        self.masks = modality_masks(modality, layout)
+        self.noisy_mask = ttnn.add(self.masks[0], self.masks[1])  # video and audio rows carry the diffusion time
+
+    def pad(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.pad(x, (0, 0, 0, self.padded - x.shape[0]))
+
+    def rows(self, x: torch.Tensor, dtype=ttnn.float32) -> ttnn.Tensor:
+        """Host [rows <= padded, C] in sequence order -> device rows [1, 1, padded, C] sharded over SP."""
+        return self.layout.rows(self.pad(x.float()).view(1, 1, self.padded, -1), dtype=dtype)
+
+    def to_host(self, x: ttnn.Tensor) -> torch.Tensor:
+        return self.layout.rows_to_torch(x).float().view(self.padded, -1)[: self.n]
+
+
+class Magi2PreviewTransformer(Module):
+    """`magi2_preview.Transformer`: PreAdapter (+ per-token time channels), 40 mHC layers, PostAdapter. One call
+    runs one sequence (CFG cond and uncond are separate calls; the reference packs them as two varlen sequences, which
+    never attend to each other). State dict keys are the checkpoint's (`pre_adapter.*`, `block.layers.N.*`,
+    `post_adapter.*`); the router uses `expert_bias_ema` as the reference's loader does."""
+
+    def __init__(self, layout: MeshLayout, *, num_layers: int = 40, **moe_kwargs):
+        super().__init__()
+        self.layout = layout
+        self.pre_adapter = PreAdapter(layout)
+        self.block = PreviewBlock(layout, list(range(num_layers)), **moe_kwargs)
+        self.post_adapter = PostAdapter(layout)
+        keep = torch.ones(1, 1, 1, HIDDEN * MHC_STREAMS)
+        keep[..., :TIME_CHANNELS] = 0
+        self.keep_cols = layout.replicated(keep)
+
+    @staticmethod
+    def remap_router_bias(state: dict[str, torch.Tensor]) -> None:
+        """`magi2_checkpointing._apply_router_bias_ema`: inference routes with the EMA bias."""
+        for key in [k for k in state if k.endswith("moe_mlp.router.expert_bias_ema")]:
+            state[key[: -len("_ema")]] = state.pop(key)
+
+    def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
+        self.remap_router_bias(state)
+
+    def load_checkpoint(self, checkpoint_dir: str) -> None:
+        """Loads a safetensors checkpoint directory one submodule at a time (the whole preview is 228 GB)."""
+        from safetensors import safe_open
+
+        weight_map = _safetensors_weight_map(checkpoint_dir)
+        groups = [("pre_adapter.", self.pre_adapter), ("post_adapter.", self.post_adapter)]
+        groups += [(f"block.layers.{i}.", layer) for i, layer in enumerate(self.block.layers)]
+        used = set()
+        for prefix, module in groups:
+            keys = [k for k in weight_map if k.startswith(prefix)]
+            state = {}
+            for path in sorted({weight_map[k] for k in keys}):
+                with safe_open(path, framework="pt") as f:
+                    state.update({k[len(prefix) :]: f.get_tensor(k) for k in keys if weight_map[k] == path})
+            self.remap_router_bias(state)
+            module.load_torch_state_dict(state)
+            used.update(keys)
+        unused = sorted(set(weight_map) - used)
+        assert not unused, f"checkpoint keys not loaded: {unused[:10]}"
+        self._mark_loaded()
+
+    def prepare_text(self, seq: PreviewSequence, text_feat: torch.Tensor) -> ttnn.Tensor:
+        """Text rows of the PreAdapter output (fp32 [1, 1, padded, 12288], zero on other rows), once per prompt."""
+        x = torch.zeros(seq.n_video + seq.n_audio + seq.n_text, self.pre_adapter.channels[2])
+        x[seq.n_video + seq.n_audio :, : text_feat.shape[-1]] = text_feat.float()
+        out = self.pre_adapter.text_embedder(seq.rows(x), dtype=ttnn.float32)
+        return ttnn.multiply(out, seq.masks[2])
+
+    def forward(self, seq: PreviewSequence, text_rows: ttnn.Tensor, video_tokens: torch.Tensor,
+                audio_tokens: torch.Tensor, t: float) -> tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
+        """video_tokens [T*H*W, 48], audio_tokens [A, 64] (host, fp32), t the scheduler timestep (0..1000) ->
+        velocity (video [T*H*W, 48], audio [A, 64]) fp32 on host."""
+        nv, na = seq.n_video, seq.n_audio
+        x = torch.zeros(nv + na, self.pre_adapter.channels[0])
+        x[:nv, : video_tokens.shape[-1]] = video_tokens
+        x[nv:, : audio_tokens.shape[-1]] = audio_tokens
+        x = seq.rows(x)
+        pa = self.pre_adapter
+        v = pa.video_embedder(x, dtype=ttnn.float32)
+        a = pa.audio_embedder(x, dtype=ttnn.float32)
+        h = ttnn.add(select_rows([v, a], seq.masks[:2]), text_rows)
+        # Transformer.forward: x[:, :64] = time_token_sequence (sinusoidal of t / 1000 on video / audio rows, of 0 on
+        # text rows).
+        emb = sinusoidal_embedding_1d(TIME_CHANNELS, torch.tensor([t / 1000.0, 0.0]))
+        emb = torch.nn.functional.pad(emb, (0, HIDDEN * MHC_STREAMS - TIME_CHANNELS)).view(2, 1, 1, 1, -1)
+        e_t, e_0 = self.layout.replicated(emb[0]), self.layout.replicated(emb[1])
+        time_rows = ttnn.add(ttnn.multiply(seq.noisy_mask, e_t), ttnn.multiply(seq.masks[2], e_0))
+        h = ttnn.add(ttnn.multiply(h, self.keep_cols), time_rows)
+        s = self.block(to_bf16(h), seq.rope, seq.masks, seq.n)
+        out = seq.to_host(self.post_adapter(s, seq.masks))
+        return out[:nv, :48], out[nv : nv + na, :64]
+
+
+def _safetensors_weight_map(checkpoint_dir: str) -> dict[str, str]:
+    """Tensor name -> file for a HF-style safetensors directory (index or single file)."""
+    import json
+    import os
+
+    index = os.path.join(checkpoint_dir, "model.safetensors.index.json")
+    if os.path.exists(index):
+        with open(index) as f:
+            return {k: os.path.join(checkpoint_dir, v) for k, v in json.load(f)["weight_map"].items()}
+    from safetensors import safe_open
+
+    single = os.path.join(checkpoint_dir, "model.safetensors")
+    with safe_open(single, framework="pt") as f:
+        return {k: single for k in f.keys()}
