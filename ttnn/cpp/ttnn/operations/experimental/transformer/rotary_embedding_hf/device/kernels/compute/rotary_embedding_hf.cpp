@@ -7,7 +7,8 @@
 #include "api/compute/common.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/bcast.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 
@@ -28,20 +29,20 @@ ALWI void mul_tiles_chain(DFB0& in0_cb, DFB1& in1_cb, DFB2& out_cb) {
 void kernel_main() {
     constexpr uint32_t onetile = 1;
 
-    constexpr uint32_t in_cb_id = get_compile_time_arg_val(0);
-    constexpr uint32_t rotated_in_cb_id = get_compile_time_arg_val(1);
-    constexpr uint32_t cos_cb_id = get_compile_time_arg_val(2);
-    constexpr uint32_t sin_cb_id = get_compile_time_arg_val(3);
-    constexpr uint32_t scalar_cb_id = get_compile_time_arg_val(4);
-    constexpr uint32_t rotated_in_interm_cb_id = get_compile_time_arg_val(5);
-    constexpr uint32_t cos_interm_cb_id = get_compile_time_arg_val(6);
-    constexpr uint32_t sin_interm_cb_id = get_compile_time_arg_val(7);
-    constexpr uint32_t out_cb_id = get_compile_time_arg_val(8);
-    constexpr uint32_t num_rows = get_compile_time_arg_val(9);
-    constexpr uint32_t Wt = get_compile_time_arg_val(10);
-    constexpr uint32_t half_Wt = get_compile_time_arg_val(11);
+    constexpr uint32_t in_cb_id = dfb::input;
+    constexpr uint32_t rotated_in_cb_id = dfb::rotated_input;
+    constexpr uint32_t cos_cb_id = dfb::cos;
+    constexpr uint32_t sin_cb_id = dfb::sin;
+    constexpr uint32_t scalar_cb_id = dfb::scalar;
+    constexpr uint32_t rotated_in_interm_cb_id = dfb::rotated_input_interm;
+    constexpr uint32_t cos_interm_cb_id = dfb::cos_interm;
+    constexpr uint32_t sin_interm_cb_id = dfb::sin_interm;
+    constexpr uint32_t out_cb_id = dfb::output;
+    constexpr uint32_t num_rows = get_arg(args::num_rows);
+    constexpr uint32_t Wt = get_arg(args::Wt);
+    constexpr uint32_t half_Wt = get_arg(args::half_Wt);
 
-    CircularBuffer scalar_cb(scalar_cb_id);
+    DataflowBuffer scalar_cb(scalar_cb_id);
     DataflowBuffer scalar_cb_dfb(scalar_cb_id);  // chain-side handle for the same buffer
     DataflowBuffer in_cb(in_cb_id);
     DataflowBuffer rotated_in_cb(rotated_in_cb_id);

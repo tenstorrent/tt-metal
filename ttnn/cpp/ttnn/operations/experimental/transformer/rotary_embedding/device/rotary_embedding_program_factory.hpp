@@ -8,16 +8,14 @@
 #include "ttnn/operations/experimental/transformer/rotary_embedding/device/rotary_embedding_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
-#include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::experimental::prim {
 
 struct RotaryEmbeddingProgramFactory {
-    // Contract (1): single ProgramDescriptor.  Sharded variants set CBDescriptor::buffer.  Cache-hit
-    // re-application is owned by override_runtime_arguments below, which patches the addresses and
-    // decode scalars in place -- this is a cache-miss-only path.
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    // Contract (1): single ProgramSpec.  Sharded variants set DataflowBufferSpec::borrowed_from.  Cache-hit
+    // re-application is owned by override_runtime_arguments below -- this is a cache-miss-only path.
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const RotaryEmbeddingParams& operation_attributes,
         const RotaryEmbeddingInputs& tensor_args,
         Tensor& tensor_return_value);
@@ -27,10 +25,10 @@ struct RotaryEmbeddingProgramFactory {
     // compute_program_hash so successive decode positions cache-hit the same program.  Those two
     // scalars must therefore be re-applied on every cache hit -- otherwise the cached program keeps
     // the first token's offsets and every later token reads the wrong cos/sin rows.  Declaring this
-    // hook also supersedes resolve_bindings, so it owns buffer-address re-application (runtime args and
-    // sharded CBs) too.  It patches those slots in place; it never rebuilds the descriptor.
-    static void override_runtime_arguments(
-        tt::tt_metal::Program& program,
+    // hook also supersedes the framework's tensor-binding refresh, so it owns buffer-address
+    // re-application (tensor arguments, including the sharded DFBs' backing tensors) too.  It returns
+    // only those values; it never rebuilds the program.
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
         const RotaryEmbeddingParams& operation_attributes,
         const RotaryEmbeddingInputs& tensor_args,
         Tensor& output,

@@ -8,20 +8,31 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt_stl/fmt.hpp>
 
 #include "ttnn/distributed/types.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::experimental::prim {
 
-tt::tt_metal::ProgramDescriptor FusedRMSNormPreAllGatherProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts FusedRMSNormPreAllGatherProgramFactory::create_program_artifacts(
     const FusedRmsnormPreAllGatherParams& operation_attributes,
     const FusedRmsnormPreAllGatherInputs& tensor_args,
     Tensor& output_tensor) {
     using namespace tt::constants;
     using namespace tt::tt_metal;
+
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
+    const DFBSpecName INPUT_DFB{"input"};
+    const DFBSpecName REDUCE_SCALAR_DFB{"reduce_scalar"};
+    const DFBSpecName INTERMEDIATE_DFB{"intermediate"};
+    const DFBSpecName OUTPUT_DFB{"output"};
+    const TensorParamName INPUT{"input"};
+    const TensorParamName OUTPUT{"output"};
 
     const auto& input_tensor = tensor_args.input_tensor;
     const auto& compute_kernel_config = operation_attributes.compute_kernel_config;
@@ -47,7 +58,7 @@ tt::tt_metal::ProgramDescriptor FusedRMSNormPreAllGatherProgramFactory::create_d
     const uint32_t num_cores = core_grid.size();
 
     ////////////////////////////////////////////////////////////////////////////
-    //                Circular Buffer Data Format Setup
+    //                Dataflow Buffer Data Format Setup
     //////////////////////////////////////////////////////////////////////////
     const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         get_compute_kernel_config_args(device->arch(), compute_kernel_config);
@@ -77,18 +88,18 @@ tt::tt_metal::ProgramDescriptor FusedRMSNormPreAllGatherProgramFactory::create_d
     ////////////////////////////////////////////////////////////////////////////
 
     /*
-    CB 0: input
-    CB 1: reduce scalar
-    CB 2: partial sum
-    CB 3: output
+    DFB input: input
+    DFB reduce_scalar: reduce scalar
+    DFB intermediate: partial sum
+    DFB output: output
     */
     const uint32_t output_tiles_per_row = 1;
 
     const uint32_t double_buffer_constant = 2;
-    const uint32_t input_cb_num_tiles = dst_reg_count * double_buffer_constant;
-    const uint32_t reduce_scalar_cb_num_tiles = 1;
-    const uint32_t intermediate_cb_num_tiles = 1;
-    const uint32_t output_cb_num_tiles = output_tiles_per_row * double_buffer_constant;
+    const uint32_t input_dfb_num_tiles = dst_reg_count * double_buffer_constant;
+    const uint32_t reduce_scalar_dfb_num_tiles = 1;
+    const uint32_t intermediate_dfb_num_tiles = 1;
+    const uint32_t output_dfb_num_tiles = output_tiles_per_row * double_buffer_constant;
 
     const uint32_t num_tile_rows_per_core = tt::div_up(num_tile_rows, num_cores);
 
@@ -97,31 +108,6 @@ tt::tt_metal::ProgramDescriptor FusedRMSNormPreAllGatherProgramFactory::create_d
     log_debug(tt::LogOp, "core_grid: {}", core_grid);
     log_debug(tt::LogOp, "num_tile_rows_per_core: {}", num_tile_rows_per_core);
 
-    const uint32_t input_cb_id = tt::CBIndex::c_0;
-    const uint32_t reduce_scalar_cb_id = tt::CBIndex::c_1;
-    const uint32_t intermediate_cb_id = tt::CBIndex::c_2;
-    const uint32_t output_cb_id = tt::CBIndex::c_3;
-
-    std::vector<uint32_t> reader_compile_time_args = {
-        input_cb_id,
-        reduce_scalar_cb_id,
-        num_tile_cols,
-        dst_reg_count,
-    };
-    tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_time_args);
-
-    std::vector<uint32_t> writer_compile_time_args = {output_cb_id, output_tiles_per_row};
-    tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_time_args);
-
-    std::vector<uint32_t> compute_args = {
-        input_cb_id,
-        reduce_scalar_cb_id,
-        intermediate_cb_id,
-        output_cb_id,
-        num_tile_cols,
-        dst_reg_count,
-    };
-
     const auto* compute_kernel_file =
         "ttnn/cpp/ttnn/operations/experimental/transformer/fused_distributed_rmsnorm/device/kernels/compute/"
         "rmsnorm_pre_allgather.cpp";
@@ -129,46 +115,123 @@ tt::tt_metal::ProgramDescriptor FusedRMSNormPreAllGatherProgramFactory::create_d
     const auto cores = corerange_to_cores(core_grid, num_cores, true);
 
     ////////////////////////////////////////////////////////////////////////////
-    //                      Build ProgramDescriptor
+    //                      Build ProgramSpec
     ////////////////////////////////////////////////////////////////////////////
-    ProgramDescriptor program_descriptor;
-
     // Reader kernel
-    KernelDescriptor reader_kernel_desc;
-    reader_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/fused_distributed_rmsnorm/device/kernels/dataflow/"
-        "rms_pre_allgather_reader.cpp";
-    reader_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_kernel_desc.core_ranges = core_grid_set;
-    reader_kernel_desc.compile_time_args = std::move(reader_compile_time_args);
-    reader_kernel_desc.config = ReaderConfigDescriptor{};
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/transformer/fused_distributed_rmsnorm/device/kernels/dataflow/"
+            "rms_pre_allgather_reader.cpp",
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = INPUT_DFB,
+                    .accessor_name = "input",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = REDUCE_SCALAR_DFB,
+                    .accessor_name = "reduce_scalar",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{
+                    .tensor_parameter_name = INPUT,
+                    .accessor_name = "input",
+                },
+            },
+        .compile_time_args =
+            {
+                {"num_tile_cols", num_tile_cols},
+                {"block_size", dst_reg_count},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"tile_row_start", "tile_row_end"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
 
     // Writer kernel
-    KernelDescriptor writer_kernel_desc;
-    writer_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/fused_distributed_rmsnorm/device/kernels/dataflow/"
-        "rms_pre_allgather_writer.cpp";
-    writer_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_kernel_desc.core_ranges = core_grid_set;
-    writer_kernel_desc.compile_time_args = std::move(writer_compile_time_args);
-    writer_kernel_desc.config = WriterConfigDescriptor{};
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/transformer/fused_distributed_rmsnorm/device/kernels/dataflow/"
+            "rms_pre_allgather_writer.cpp",
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = OUTPUT_DFB,
+                    .accessor_name = "output",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{
+                    .tensor_parameter_name = OUTPUT,
+                    .accessor_name = "output",
+                },
+            },
+        .compile_time_args =
+            {
+                {"output_tiles_per_row", output_tiles_per_row},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"tile_row_start", "tile_row_end"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
 
     // Compute kernel
-    KernelDescriptor compute_kernel_desc;
-    compute_kernel_desc.kernel_source = compute_kernel_file;
-    compute_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_kernel_desc.core_ranges = core_grid_set;
-    compute_kernel_desc.compile_time_args = std::move(compute_args);
-    compute_kernel_desc.config = ComputeConfigDescriptor{
-        .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en,
-        .dst_full_sync_en = dst_full_sync_en,
-        .math_approx_mode = math_approx_mode};
+    auto compute_hw_config = ttnn::to_compute_hardware_config(compute_kernel_config);
+    if (fp32_dest_acc_en) {
+        // The partial sum is Float32; it unpacks to SrcA/B as before.
+        compute_hw_config.unpack_modes.emplace(INTERMEDIATE_DFB, UnpackMode::UnpackToSrc);
+    }
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = compute_kernel_file,
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = INPUT_DFB,
+                    .accessor_name = "input",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = REDUCE_SCALAR_DFB,
+                    .accessor_name = "reduce_scalar",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = INTERMEDIATE_DFB,
+                    .accessor_name = "intermediate",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = INTERMEDIATE_DFB,
+                    .accessor_name = "intermediate",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = OUTPUT_DFB,
+                    .accessor_name = "output",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .compile_time_args =
+            {
+                {"num_tile_cols", num_tile_cols},
+                {"block_size", dst_reg_count},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"num_tile_rows_to_process"}},
+        .hw_config = compute_hw_config,
+    };
 
     // Build runtime args per core
-    reader_kernel_desc.runtime_args.reserve(num_cores);
-    writer_kernel_desc.runtime_args.reserve(num_cores);
-    compute_kernel_desc.runtime_args.reserve(num_cores);
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
 
     for (uint32_t core_id = 0; core_id < num_cores; ++core_id) {
         CoreCoord core = cores.at(core_id);
@@ -177,53 +240,83 @@ tt::tt_metal::ProgramDescriptor FusedRMSNormPreAllGatherProgramFactory::create_d
         const uint32_t tile_row_end = std::min(tile_row_start + num_tile_rows_per_core, num_tile_rows);
         const uint32_t num_tile_rows_to_process = tile_row_end - tile_row_start;
 
-        reader_kernel_desc.emplace_runtime_args(core, {input_tensor.buffer(), tile_row_start, tile_row_end});
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            core,
+            {{"tile_row_start", tile_row_start}, {"tile_row_end", tile_row_end}});
 
-        compute_kernel_desc.emplace_runtime_args(core, {num_tile_rows_to_process});
+        AddRuntimeArgsForNode(
+            compute_run_args.runtime_arg_values, core, {{"num_tile_rows_to_process", num_tile_rows_to_process}});
 
-        writer_kernel_desc.emplace_runtime_args(core, {output_tensor.buffer(), tile_row_start, tile_row_end});
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {{"tile_row_start", tile_row_start}, {"tile_row_end", tile_row_end}});
     }
 
-    program_descriptor.kernels.push_back(std::move(reader_kernel_desc));
-    program_descriptor.kernels.push_back(std::move(writer_kernel_desc));
-    program_descriptor.kernels.push_back(std::move(compute_kernel_desc));
-
     ////////////////////////////////////////////////////////////////////////////
-    //                      Build CBDescriptors
+    //                      Build DataflowBufferSpecs
     ////////////////////////////////////////////////////////////////////////////
-    program_descriptor.cbs.push_back(CBDescriptor{
-        .total_size = input_cb_num_tiles * input_tile_size,
-        .core_ranges = core_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(input_cb_id),
-            .data_format = input_data_format,
-            .page_size = input_tile_size}}}});
+    Group<DataflowBufferSpec> dataflow_buffers = {
+        DataflowBufferSpec{
+            .unique_id = INPUT_DFB,
+            .entry_size = input_tile_size,
+            .num_entries = input_dfb_num_tiles,
+            .data_format_metadata = input_data_format,
+        },
+        DataflowBufferSpec{
+            .unique_id = REDUCE_SCALAR_DFB,
+            .entry_size = reduce_scalar_tile_size,
+            .num_entries = reduce_scalar_dfb_num_tiles,
+            .data_format_metadata = reduce_scalar_data_format,
+        },
+        DataflowBufferSpec{
+            .unique_id = INTERMEDIATE_DFB,
+            .entry_size = intermediate_tile_size,
+            .num_entries = intermediate_dfb_num_tiles,
+            .data_format_metadata = intermediate_data_format,
+        },
+        DataflowBufferSpec{
+            .unique_id = OUTPUT_DFB,
+            .entry_size = output_tile_size,
+            .num_entries = output_dfb_num_tiles,
+            .data_format_metadata = output_data_format,
+        },
+    };
 
-    program_descriptor.cbs.push_back(CBDescriptor{
-        .total_size = reduce_scalar_cb_num_tiles * reduce_scalar_tile_size,
-        .core_ranges = core_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(reduce_scalar_cb_id),
-            .data_format = reduce_scalar_data_format,
-            .page_size = reduce_scalar_tile_size}}}});
+    ProgramSpec spec{
+        .name = "fused_rmsnorm_pre_all_gather",
+        .kernels = {std::move(reader_spec), std::move(writer_spec), std::move(compute_spec)},
+        .dataflow_buffers = std::move(dataflow_buffers),
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = INPUT, .spec = input_tensor.mesh_tensor().tensor_spec()},
+                TensorParameter{.unique_id = OUTPUT, .spec = output_tensor.mesh_tensor().tensor_spec()},
+            },
+        .work_units =
+            {
+                WorkUnitSpec{
+                    .name = "main",
+                    .kernels = {READER, WRITER, COMPUTE},
+                    .target_nodes = core_grid_set,
+                },
+            },
+    };
 
-    program_descriptor.cbs.push_back(CBDescriptor{
-        .total_size = intermediate_cb_num_tiles * intermediate_tile_size,
-        .core_ranges = core_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(intermediate_cb_id),
-            .data_format = intermediate_data_format,
-            .page_size = intermediate_tile_size}}}});
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args.reserve(3);
+    run_args.kernel_run_args.push_back(std::move(reader_run_args));
+    run_args.kernel_run_args.push_back(std::move(writer_run_args));
+    run_args.kernel_run_args.push_back(std::move(compute_run_args));
+    run_args.tensor_args = {
+        {INPUT, input_tensor.mesh_tensor()},
+        {OUTPUT, output_tensor.mesh_tensor()},
+    };
 
-    program_descriptor.cbs.push_back(CBDescriptor{
-        .total_size = output_cb_num_tiles * output_tile_size,
-        .core_ranges = core_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(output_cb_id),
-            .data_format = output_data_format,
-            .page_size = output_tile_size}}}});
-
-    return program_descriptor;
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 }  // namespace ttnn::experimental::prim
