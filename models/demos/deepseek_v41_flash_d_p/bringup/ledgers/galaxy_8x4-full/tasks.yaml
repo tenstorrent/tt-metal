@@ -8325,19 +8325,40 @@ tasks:
       cross_branch_compared_*: '> 0'
       steady_tok_s_p*: '> 0'
 - id: HG.1
-  title: 'OWNER 2026-12-01 (after Phase 1): history_gather / indexer_keys jitter: the distribution of the 2-5 ms spikes
-    (one rung a run) on one packed rung, profiled many times in one load'
+  title: 'OWNER 2026-12-01 (after Phase 1): the distribution of the history_gather / indexer_keys spikes (2-5 ms on one rung
+    a run): one load, many profiled steady chunks at a few packed and single rungs'
   step: perf
+  role: perf
+  precheck: false
   device: true
   ab_mode: none
   deps:
   - P1.Zb
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/perf
+  - models/demos/deepseek_v41_flash_d_p/tests/packed/ladder_common.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HG.1_report.md
   brief:
-    prior_work: 'supervision.md 2026-12-01 (history_gather per task: NC.10 max 4.69 / 5.08 pre-rebase; P1.4 5.28, P1.5a 3.01,
-      P1.5d 2.44; indexer_keys P1.1 1.25, P1.7 2.94 at 131k); results/P1.6d_report.md.'
-    details: 'Measurement only, queued by the owner for AFTER Phase 1 (held: run only with --until HG.1). The overseer writes
-      the measurement command when Phase 1 is done (one packed rung, e.g. 4x2k p1024000 and p131072, 30-50 profiled runs
-      in one load: spike frequency, size, layer, chip).'
+    prior_work: 'supervision.md 2026-12-01 and results/PHASE1_final.md (open items): history_gather per task, median 0.2-0.9
+      ms, single-run spikes 2.4-5.3 ms at random rungs (P1.4 5.28 4x2k 1M, P1.5a 3.01, P1.5d 2.44; pre-rebase NC.10 4.69 /
+      5.08); indexer_keys 0.52-0.66 at 131k, spikes 1.25 (P1.1) / 2.94 (P1.7); packed walls flat while packed device time
+      dropped 0.3-2.8 ms.'
+    details: 'Measurement and tooling only (no model change). Write tests/perf/test_section_jitter.py (BATCH_SHARED = True;
+      one model load, layers 0-20 as the ladder; reuse tests/packed/ladder_common.py / test_skip_positions.py machinery, the
+      realtime profiler sections the ladder records): for each case x rung run N = 40 steady chunks (the real previous chunk
+      before each, fresh positions as the ladder does), each one profiled, and record per run the device ms of every section
+      on every chip (at least history_gather, indexer_keys, attention, experts, the chunk total, slowest chip) and the wall.
+      Cases: packed 4x2k at 131072 and 1024000, packed 4x1792s at 786432, single 8192 at 524288. Metrics per case/rung/section:
+      median, p90, max, spike count (> 2x median), and for spikes: which layer(s), which chip(s), and whether the same chip
+      repeats. Report results/HG.1_report.md: the distributions, whether spikes are rare events or frequent, where they sit
+      (layer, chip, link), how much of the packed walls they explain, and what would fix them (with evidence; do not fix here).
+      Bounded run time: cap the test at ~25 device minutes; drop N if needed.'
   gate:
-    cmd: 'echo HG.1 not written yet; exit 1'
-    metrics: {}
+    cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_section_jitter.py
+    metrics:
+      jitter_runs_*: '> 0'
