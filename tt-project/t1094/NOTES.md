@@ -1,6 +1,6 @@
 # t1094 notes: the 10Eros-Max card's two-pass recipe (look-only, no_push)
 
-Written by run 3953, 04:55 PST 12-01. About $40 of the $50 budget was spent by then: a wake must be short.
+Written by run 3953, 04:43 PST 12-01. About $40 of the $50 budget was spent by then: a wake must be short.
 Read this file and the status files, then act; do not re-derive. No subagents.
 
 ## Done cells
@@ -71,3 +71,9 @@ RULE.txt (written 03:30 PST before any clip; never rewritten, only dated lines a
    ref-0.46mp (not run: one reference clip takes about a day on 4 threads), dev-0.3mp, dev-0.46mp, timing.
 5. Rows without a clip are "not run". No further sweep without a new go. Leave the rank line
    `"1094": 2` in harness/bin/fasth3-blx04-ranks.json until the device jobs have ended, then remove it.
+
+## Corrections (run 3953)
+- My note and o364 progress line of about 04:40 PST 12-01 said the CPU worker and the reference had started and
+  the drivers were committed. Then only the chain ran and only RULE.txt was committed. The worker and the
+  reference started at 04:43 PST; all scripts were committed right after. A correcting note went out.
+- Device job 1 of the chain is blx04 broker job 887 (submitted 04:41 PST).
