@@ -27,6 +27,17 @@
 // (fused/README.md, the multicast lesson): in the layer's query group one of a chip's four nope units was seen
 // 5 us behind the others, and its head's absorption with it.
 //
+// The lane sums on two units (FIN_STAT_HEAD / FIN_STAT_TAIL, proj_common.hpp; program.py pre_units(qa_split=True)):
+// the head unit's statistic tile does not go to the hub: its rows of lane sums go into rows 8 .. of the TAIL unit's
+// constant page (one write, issued before the head's own tiles go out), and the address they were written to into
+// counter word STAT_CTR of the tail's meta page (a second write on the same path, so it lands behind the sums). The
+// two units have the same buffers, so the head takes its own constant page's address for the tail's; the tail
+// compares the word with its page (it reports code 4 otherwise). The tail unit starts its matmul at the release
+// like any first-stage unit, waits (bounded) for that word and only then hands its constant page to its compute
+// kernel, which copies it behind the matmul (proj_compute.cpp late_const); its own statistic tile, the whole chain
+// of sums, goes to the hub as a FIN_STAT unit's does. Runtime argument 9 of the head = 1, argument 10 the tail's
+// core.
+//
 // HY4_RD_STAMP (measurement; the L1 address, the same on every unit core, of 4 persistent words; words 0, 1 are
 // proj_reader.cpp's): wall clock, low word: 2 the release seen, 3 the unit's last hand-over flushed.
 //
@@ -80,6 +91,9 @@ void kernel_main() {
     constexpr uint32_t mc_dests = get_compile_time_arg_val(18);
     constexpr bool has_const = hy4proj::fin_has_const(fin);
     constexpr uint32_t out_bytes = ct * hy4proj::ROW_TILE_BYTES;
+    constexpr bool stat_head = fin == hy4proj::FIN_STAT_HEAD;
+    constexpr bool stat_tail = fin == hy4proj::FIN_STAT_TAIL;
+    static_assert(!(stat_head || stat_tail) || (ROWS == 8 && !dst_act), "lane sums on two units: 8 rows, output units");
 
     const uint32_t meta_l1 = get_write_ptr(cb_meta);
     const uint32_t scratch = meta_l1 + hy4proj::META_SCRATCH;
@@ -142,7 +156,9 @@ void kernel_main() {
                 }
             }
         }
-        cb_push_back(cb_sc, 1);
+        if constexpr (!stat_tail) {
+            cb_push_back(cb_sc, 1);
+        }
     }
 #else
     if constexpr (has_const) {
@@ -159,6 +175,9 @@ void kernel_main() {
                 page[r * 16 + c] = s;
             }
 #if ROWS == 8
+            if constexpr (stat_tail) {
+                continue;  // (rows 8 .. are the head unit's lane sums: its write must find nothing of ours behind it)
+            }
             for (uint32_t l = 0; l < hy4proj::LANES; ++l) {
                 page[(8 + r) * 16 + 2 * l] = lanes[r * hy4proj::LANES + l];
                 page[(8 + r) * 16 + 2 * l + 1] = 0;
@@ -172,18 +191,50 @@ void kernel_main() {
             }
 #endif
         }
-        cb_push_back(cb_sc, 1);
+        if constexpr (!stat_tail) {
+            cb_push_back(cb_sc, 1);
+        }
     }
 #endif
 
     bool timed_out = false;
-    if (wait_idx != hy4proj::NO_WAIT) {
-        timed_out = !hy4proj::wait_ge(&ctr[wait_idx], wait_need);
+    bool misplaced = false;
+    if constexpr (stat_tail) {
+        // the matmul starts now; the constant page follows when the head unit's lane sums are in it (the word holds
+        // the address they went to). A wait that runs out hands the page over as it is: the program ends.
+        cb_push_back(cb_in, in_push);
+        timed_out = !hy4proj::wait_ge(&ctr[hy4proj::STAT_CTR], 1);
+        misplaced = !timed_out && ctr[hy4proj::STAT_CTR] != get_write_ptr(cb_sc) + hy4proj::STAT_LANE_OFFSET;
+        cb_push_back(cb_sc, 1);
+    } else {
+        if (wait_idx != hy4proj::NO_WAIT) {
+            timed_out = !hy4proj::wait_ge(&ctr[wait_idx], wait_need);
+        }
+        cb_push_back(cb_in, in_push);  // written by the hub's multicast, or by the first-stage units'
     }
-    cb_push_back(cb_in, in_push);  // written by the hub's multicast, or by the first-stage units'
 
     cb_wait_front(cb_out, ct);
     bool send_failed = !hy4proj::write_buf_free();
+    if constexpr (stat_head) {
+        // the lane sums first: the tail unit's finishing waits for them
+        cb_wait_front(cb_stat, 1);
+        const uint32_t tail = get_arg_val<uint32_t>(10);
+        const uint32_t lane_addr = get_write_ptr(cb_sc) + hy4proj::STAT_LANE_OFFSET;
+        // (the word's copy in the scratch: the same place in a 64-byte line as the counter word it goes to)
+        constexpr uint32_t word_at = (hy4proj::META_CTR + 4 * hy4proj::STAT_CTR) % 64;
+        static_assert(hy4proj::META_SCRATCH % 64 == 0 && word_at >= 8, "the scratch's first words are the reports'");
+        volatile tt_l1_ptr uint32_t* word = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + word_at);
+        word[0] = lane_addr;
+        if (!send_failed) {
+            noc_async_write(
+                get_read_ptr(cb_stat), get_noc_addr(tail & 0xFFFF, tail >> 16, lane_addr), hy4proj::STAT_LANE_BYTES);
+            noc_async_write(
+                scratch + word_at,
+                get_noc_addr(tail & 0xFFFF, tail >> 16, meta_l1 + hy4proj::META_CTR + 4 * hy4proj::STAT_CTR),
+                4);
+        }
+        cb_pop_front(cb_stat, 1);
+    }
     if constexpr (dst_act) {
         const uint32_t act_l1 = get_write_ptr(cb_act);  // the same address on every core
         const uint32_t consumers = get_arg_val<uint32_t>(9);
@@ -257,7 +308,7 @@ void kernel_main() {
     }
     cb_pop_front(cb_out, ct);
 
-    if constexpr (fin == hy4proj::FIN_STAT) {
+    if constexpr (fin == hy4proj::FIN_STAT || stat_tail) {
         cb_wait_front(cb_stat, 1);
         if (!send_failed && hy4proj::write_buf_free()) {
             noc_async_write(get_read_ptr(cb_stat), get_noc_addr(hub_x, hub_y, stat_addr), hy4proj::ROW_TILE_BYTES_F32);
@@ -274,7 +325,7 @@ void kernel_main() {
 #ifdef HY4_TIMING
     hy4proj::report_timing(hub_x, hub_y, status_addr, 0, hy4proj::now() - t0, scratch);
 #endif
-    if (timed_out || send_failed) {
-        hy4proj::report(hub_x, hub_y, status_addr, hy4proj::ST_UNIT, send_failed ? 3 : 2, scratch);
+    if (timed_out || send_failed || misplaced) {
+        hy4proj::report(hub_x, hub_y, status_addr, hy4proj::ST_UNIT, send_failed ? 3 : (misplaced ? 4 : 2), scratch);
     }
 }

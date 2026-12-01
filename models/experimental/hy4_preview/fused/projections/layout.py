@@ -79,10 +79,14 @@ NORM_EPS = 1e-6
 # finishing modes of a unit (kernels/proj_sfpu.hpp)
 FIN_NONE, FIN_SCALE, FIN_SIGMOID, FIN_STAT, FIN_NORM, FIN_NORM_ROPE, FIN_GATE, FIN_ROUND = range(8)
 FIN_SCALE_ROPE, FIN_CONST = 8, 9
+# FIN_STAT on two units (program.pre_units(qa_split=True)): the head unit's lane sums go to the tail unit, whose sums
+# start from them (the statistic is ONE chain of FP32 adds over the output tiles in order)
+FIN_STAT_HEAD, FIN_STAT_TAIL = 10, 11
+STAT_FINS = (FIN_STAT, FIN_STAT_HEAD, FIN_STAT_TAIL)
 
 
 def fin_has_const(fin):
-    return FIN_SCALE <= fin <= FIN_NORM_ROPE or fin == FIN_SCALE_ROPE
+    return FIN_SCALE <= fin <= FIN_NORM_ROPE or fin in (FIN_SCALE_ROPE, FIN_STAT_HEAD, FIN_STAT_TAIL)
 
 
 # meta page: where the hub's parameter words sit (kernels/proj_common.hpp)
