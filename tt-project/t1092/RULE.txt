@@ -1,0 +1,78 @@
+Task 1092: does the whole-frame fine flicker come with the 10Eros-Max Turbo file or with the low forward count?
+RULE. Written 03:10 PST 2026-12-01, after the stop check on clips on record (STOP-CHECK.txt) and before any new clip is
+rendered or opened: the chain that renders is launched only after this file is committed. Never rewritten; dated
+notes are added below the line at the end.
+
+ROWS (device, blx04, tree ad0eadcc6592; diagnostic rows, not streaming arms; nothing here is proposed for serving)
+ turbo-49   10Eros-Max v1.0 Turbo at 49 forwards, seeds 42 and 43
+ base-24    base MiniMax-H3 at 24 forwards, seeds 42 and 43
+ base-8     base MiniMax-H3 at 8 forwards, seeds 42 and 43 (the first to go if box time is short)
+ Held fixed, as the control rows of tasks 1048 and 1079: hedgehog slow-camera prompt (case 4), 1344x768, 243 frames,
+ dense attention on every forward, exact math (MINIMAX_H3_AGMM_MODE=accurate, MINIMAX_H3_QKV_MM_FIDELITY=hifi4,
+ MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4, MINIMAX_H3_SDPA_MM_FIDELITY=hifi4, H3_VAE_DECODER_MM_FIDELITY=HiFi4), Euler,
+ video shift 12 and audio shift 3, the raw prompt, one forward a step (no second guidance pass, as task 1079 ran both
+ files), step cache off, no refine, no low-resolution steps, and the control's start noise (checked by its hash).
+ A row whose start noise differs from the control's, or whose clip is not 243 frames at 1344x768, does not count.
+ Each job renders one 8-forward clip of seed 1 first and throws it away, so no kept clip is a process's first.
+ AdaLN path, the tree's own choice, named for each row in the table: 8 forwards read the resident tables, 24 and 49
+ forwards compute it on the device. On Turbo the two paths read alike (12 forwards 0.385 / 0.400, 16 forwards 0.372 / 0.425).
+
+export: one export for every row: the driver's raw frames to x264 veryfast crf 17 yuv420p, no sharpen, no grain, no
+scaling (a lossless qp 0 copy beside each clip). Every measure is read on the crf 17 file. Rows are compared only at
+this export and this pixel size. Chili's and the chat agent's clips are other exports: named, never set in a rule line.
+
+MEASURE THAT DECIDES: whole-frame tex_ratio (/home/smarton/chat-run/finenoise.py, every frame, whole frame).
+ On record, same export, same start noise:
+   Turbo at 8, 12, 16, 24 forwards: 0.372 to 0.425 (8 clips, mean 0.399, SD 0.017)
+   base H3 at 49 forwards:          0.074 and 0.173
+ HIGH (inside Turbo's spread): 0.33 or more  (Turbo's mean less 4 SD)
+ LOW  (with base H3):          0.22 or less  (base's higher clip plus 0.05, the most Turbo's two seeds differ at one count)
+ BETWEEN: the rest.
+ A row is two clips. It 'stays high' or 'rises fully' when both seeds are HIGH, 'stays low' or 'falls fully' when both
+ are LOW, and is 'part of the way' in every other case (given with both numbers).
+ A clip counts only if (a) tex_fine is 6.0 or more (the records hold 7.9 to 10.6; under 6 the picture has lost its fine
+ detail and the ratio says nothing), and (b) its coarse change (tt-project/t1079/motion1079.py, median) is between 1.0
+ and 3.2 (the records hold 1.59 to 2.11; outside, the camera is not matched). A row with a clip that does not count
+ has no reading.
+
+READING (turbo-49 / base-24 / base-8)
+ THE FILE            turbo-49 stays high, base-24 stays low, and base-8 does not rise fully (stays low, part of the way,
+                     no reading, or not run). 'Part of the way' on base-8 is said beside the word.
+ THE FORWARD COUNT   turbo-49 falls fully (more forwards cure the Turbo file), whatever base H3 does.
+ BOTH                turbo-49 stays high and base H3 rises fully at 24 or at 8 forwards: few forwards bring the flicker
+                     on base H3 and more forwards do not take it from Turbo. Reported as 'neither alone', with which.
+ NEITHER             everything else: turbo-49 part of the way, base-24 part of the way or without a reading, the
+                     seeds disagreeing, or a row missing. The half that was read is still said (for example: 'more
+                     forwards do not cure the Turbo file' from turbo-49 alone).
+ What 'the file' can mean here: the weights AND our way of loading and running that file (the comfy_pruned layout,
+ the Turbo policy). These rows cannot tell those apart; the answer says so.
+
+READ BESIDE, NEVER DECIDING THE WORD (each is in the table; where one disagrees with the word, the answer says it)
+ tex_sigma   the flicker itself in gray levels. Records: Turbo 2.73 to 3.74, base 49 forwards 0.76 and 1.33.
+ fur window  /home/smarton/chat-run/bandnoise.py band b1 (1-3 px), flicker / amount, in one 128x128 window a clip,
+             placed by task 1048's window rule: from one still, frame 100 of the clip's export, on the body fur away
+             from the outline, checked on frames 0 and 242 to stay on the animal, written to windows.json before
+             bandnoise runs on that clip, never moved. The placing is an AI look on stills and is named so.
+             Records (same export): Turbo 8 to 24 forwards flicker 2.77 to 3.45, amount 4.69 to 5.66; base 49 forwards
+             seed 42: 3.12 / 5.91 (task 1079's window). Chili's own files: 2.13 / 3.27 and 2.00 / 3.03.
+             A row's fur flicker is 'lower than Turbo's' when both seeds are under 2.45 (Turbo's lowest clip less the
+             0.32 its seeds differ by at 8 forwards), 'higher' when both are over 3.77, else 'as Turbo's'.
+             This is the measure nearest to what the user named (the fur). The whole-frame word says nothing about the
+             fur unless the fur window moves with it; the answer states both.
+ shimmer_p90 /home/smarton/chat-run/shimmer.py, the worst tenth. Records: Turbo 0.012 to 0.019, base 0.011 and 0.007.
+ flat_sigma  flicker of the flattest 40% of blocks. Records: Turbo 0.35 to 0.51, base 0.77 and 0.64.
+ background  tt-project/t990/bgstab.py, each row against the Turbo control of its seed. A pair counts only when both
+             cameras move 0.5 px a frame or more and within 3 times of each other; the control moves 0.36, so no
+             verdict is expected: camera, static share and swim are listed as read.
+ PSNR        each row against the control of its seed, for the record only: another file or forward count draws
+             another picture, so a miss is expected and reported. No VBench: no row here is proposed for serving.
+ looks       stills of each row beside the control (frame 100, and a fur crop), an AI look, named as such. A look
+             never changes the word. The playable pairs in pairs/ are for the user's own look.
+
+LIMITS KNOWN NOW
+ Two seeds, one prompt, one size. Base H3 draws another picture than Turbo. Base H3 at 8 forwards is far under the
+ count its card is made for and may fail guard (a). Turbo at 49 forwards is far over the count its card is made for.
+ Chili's files read 0.447 and 0.433 on whole-frame tex_ratio and the user sees no noise there, so a HIGH row is not
+ shown to be a row he would call noisy: the word is about the measure; the fur window and the pairs carry the rest.
+
+----- dated notes (additions only) -----

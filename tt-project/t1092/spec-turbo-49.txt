@@ -1,0 +1,7 @@
+ID=t1092-turbo-49
+TASK=t1092
+CONFIG=t1092-turbo-49
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1092
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1092/run1092.sh ad0eadcc6592 turbo-49

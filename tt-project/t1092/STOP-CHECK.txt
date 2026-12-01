@@ -1,0 +1,76 @@
+Task 1092, step 1: the stop check. CPU only, clips on record only. Written 03:10 PST 2026-12-01, before RULE.txt and before any render.
+
+QUESTION  Is base H3 at 49 forwards different from the 10Eros-Max Turbo control on whole-frame fine flicker by more
+          than Turbo's own clip-to-clip spread, at one export and one pixel size, with the camera matched?
+ANSWER    YES on whole-frame tex_ratio and tex_sigma: far outside the spread on both seeds.
+          No clear difference on shimmer_p90 and none that counts on the background-stability measure.
+          So the difference is there and the device rows go ahead (RULE.txt is written first).
+
+WHAT WAS READ
+ Every clip: hedgehog slow-camera prompt (case 4), 1344x768, 243 frames, seeds 42 and 43, exact math (the five exactness
+ switches), Euler, video shift 12. Base H3 pair and the Turbo control: task 1079. Turbo at 8, 12, 16, 24 forwards: task 1048
+ row 4 (same start noise as the control). Two more Turbo 8-forward pairs with other start noises (task 1079) for the spread.
+ tex_*      /home/smarton/chat-run/finenoise.py, whole frame: flicker of the fine-detail layer (tex_sigma, gray levels),
+            amount of fine detail (tex_fine), tex_ratio = tex_sigma / tex_fine, over the 40% most-textured 16x16 blocks;
+            flat_sigma = the same flicker over the 40% flattest blocks.
+ shim       /home/smarton/chat-run/shimmer.py: shimmer (median) and shim_p90 (the worst tenth of frame pairs).
+ coarse     tt-project/t1079/motion1079.py: median change of the 1/8-size gray picture a frame (camera and big motion).
+ cam_px, static, swim, ratio_own   tt-project/t990/bgstab.py against the Turbo control of the same seed: camera motion
+            (px a frame), share of the frame in the clip's own static-background mask, swim inside its own mask
+            (px a frame), and that swim over the control's.
+
+export: x264 veryfast crf 17 yuv420p, no sharpen, from the raw frames; 1344x768, 243 frames, 24 fps
+attention: dense on every forward in every row; exact math; hedgehog slow-camera prompt (case 4)
+row                      file  fwd seed tex_sigma tex_fine tex_ratio flat_sigma   shim shim_p90 coarse cam_px static   swim ratio_own
+base-49f-s42             base   49   42      0.76    10.58     0.074       0.77  0.008    0.011   1.73   1.06   0.44  0.125      0.54
+base-49f-s43             base   49   43      1.33    10.05     0.173       0.64  0.004    0.007   1.59   0.56   0.75  0.248      0.99
+turbo-8f-ctl-s42         turbo   8   42      3.38     8.44     0.402       0.35  0.007    0.016   1.70   0.36   0.71  0.231   (dense)
+turbo-8f-ctl-s43         turbo   8   43      3.36     8.74     0.395       0.39  0.007    0.016   1.95   0.36   0.69  0.250   (dense)
+turbo-12f-r4-s42         turbo  12   42      3.46     8.77     0.385       0.37  0.006    0.012   1.68   0.35   0.78  0.163      0.71
+turbo-12f-r4-s43         turbo  12   43      3.54     9.21     0.400       0.41  0.009    0.016   1.97   0.34   0.68  0.241      0.96
+turbo-16f-r4-s42         turbo  16   42      3.49     9.21     0.372       0.37  0.007    0.014   1.77   0.33   0.71  0.219      0.95
+turbo-16f-r4-s43         turbo  16   43      3.73     8.91     0.425       0.44  0.009    0.016   2.05   0.33   0.66  0.272      1.09
+turbo-24f-r4-s42         turbo  24   42      3.68     9.38     0.392       0.38  0.007    0.014   1.86   0.34   0.69  0.239      1.04
+turbo-24f-r4-s43         turbo  24   43      3.74     9.24     0.419       0.39  0.009    0.016   1.90   0.24   0.61  0.275      1.10
+turbo-8f-nzaudio1st-s42  turbo   8   42      2.99     8.72     0.332       0.38  0.008    0.015   1.80   0.30   0.70  0.218      0.94
+turbo-8f-nzaudio1st-s43  turbo   8   43      3.28     7.87     0.396       0.43  0.009    0.017   1.74   0.40   0.69  0.265      1.06
+turbo-8f-nzphilox-s42    turbo   8   42      3.09     8.31     0.370       0.51  0.011    0.019   2.11   0.42   0.48  0.233      1.01
+turbo-8f-nzphilox-s43    turbo   8   43      2.73     8.84     0.297       0.44  0.009    0.016   1.68   0.36   0.73  0.247      0.99
+turbo-8f-r4-s42          turbo   8   42      3.38     8.44     0.402       0.35  0.007    0.016   1.70   0.36   0.71  0.231      1.00
+turbo-8f-r4-s43          turbo   8   43      3.36     8.75     0.396       0.39  0.007    0.016   1.95   0.36   0.70  0.252      1.01
+
+READING
+ 1. tex_ratio. Base H3 at 49 forwards: 0.074 and 0.173. Turbo with the same start noise at 8, 12, 16 and 24 forwards:
+    0.372 to 0.425 (8 clips, mean 0.399, SD 0.017; the two seeds differ by 0.007 at 8 forwards and by at most 0.053 at
+    one forward count). Turbo at 8 forwards with two other start noises: 0.297 to 0.396. Base's higher clip is 0.124
+    under the lowest Turbo clip of any start noise. Outside the spread.
+ 2. tex_sigma, the flicker itself: base 0.76 and 1.33 gray levels against Turbo 2.73 to 3.74, while base holds more
+    fine detail (tex_fine 10.6 and 10.1 against 7.9 to 9.4). Base's fine detail flickers 2.5 to 4.5 times less.
+ 3. shimmer_p90: base 0.011 and 0.007 against Turbo 0.012 to 0.019. Lower on both seeds, but seed 42 sits at Turbo's
+    low edge (Turbo 12 forwards seed 42: 0.012). No clear difference; this measure does not separate the two files.
+ 4. Camera. The coarse change is matched: base 1.73 and 1.59 against Turbo 1.68 to 2.11. bgstab's camera fit reads base
+    faster: 1.06 and 0.56 px a frame against Turbo 0.24 to 0.42. tex_sigma rises with camera speed, so base's lower
+    flicker does not come from a slower camera.
+ 5. Background stability. By the measure's own rule a pair counts only when both cameras move at least 0.5 px a frame;
+    the Turbo control moves 0.36 on both seeds, so no pair counts as a verdict. As read: seed 43 the same swim (0.248
+    against 0.250, ratio 0.99, static share 0.75 against 0.69). Seed 42: base swims less inside its own mask (0.125
+    against 0.231, ratio 0.54) but keeps a smaller static background (0.44 against 0.71, under 0.7 of the control's)
+    and reads 1.74 times the control's swim inside the control's mask; the two pictures share little layout (mask
+    overlap 0.56). No finding either way.
+ 6. flat_sigma (flat areas, where grain shows): base is higher, 0.77 and 0.64 against Turbo 0.35 to 0.51.
+
+LIMITS
+ - Two seeds, one prompt. Base H3 draws another picture (a darker hedgehog), so the textured blocks are not the same things.
+ - Two things differ between these rows: the file and the forward count (49 against 8 to 24). The device rows split them.
+ - On record (task 1079, seed 42, one kept window) base H3 is NOT quieter in the belly-fur window: flicker / amount
+   3.12 / 5.91 against the control's 3.05 / 4.69. The whole-frame difference sits in background, shelf and ground.
+ - Chili's own files read 0.447 and 0.433 on whole-frame tex_ratio (task 1048's table) with a camera about twice as fast,
+   and the user sees no noise there. So a high whole-frame tex_ratio alone is not what he sees; the fur window is read beside.
+ - Nobody watched these clips play; no look was made for this check.
+
+PAIRS (Turbo control at 8 forwards left, the row right; same seed; the same export)
+ /home/smarton/fasth3/private/fine-noise/file-or-forwards/pairs/ctl8-vs-base-49f-s42.mp4
+ /home/smarton/fasth3/private/fine-noise/file-or-forwards/pairs/ctl8-vs-base-49f-s43.mp4
+ /home/smarton/fasth3/private/fine-noise/file-or-forwards/pairs/ctl8-vs-turbo-24f-r4-s42.mp4
+ /home/smarton/fasth3/private/fine-noise/file-or-forwards/pairs/ctl8-vs-turbo-24f-r4-s43.mp4
+Numbers: measures.jsonl and bg.jsonl beside this file; mask and swim pictures in bg-viz/.
