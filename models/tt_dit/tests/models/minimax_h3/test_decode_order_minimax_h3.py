@@ -15,6 +15,7 @@ import torch
 import ttnn
 
 from ....pipelines.events import null_callback
+from ....pipelines.minimax_h3.pipeline_minimax_h3 import _PROMPT_REUSE_ENV as PROMPT_REUSE_ENV
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import LOWRES_STEPS_ENV, MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.policy import get_num_frames
 
@@ -123,6 +124,7 @@ def test_a_base_10_s_text_request_hands_its_step_cache_default_only_to_a_whole_s
     pipeline.vae_config = SimpleNamespace(spatial_compression_ratio=16, latent_channels=4)
     pipeline.audio_config["latent_channels"] = 3
     pipeline.encode_prompt = lambda prompt, keyframes: (None, torch.ones(7, dtype=torch.long))
+    monkeypatch.setenv(PROMPT_REUSE_ENV, "0")  # the encode is a stand-in: nothing to keep
 
     pipeline("a prompt", num_frames=get_num_frames(10))
 
