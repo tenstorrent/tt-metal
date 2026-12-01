@@ -190,15 +190,16 @@ def belly(scr, ptsf, idsf=None):
             continue
         f = fr(scr, r["id"])
         h, w = f.shape[1:3]
-        cx0, cy0 = clampbox(p[0], p[1], 256, 224, w, h)
-        row = [crop_tile(f[k], cx0, cy0, 256, 224, 1, 32, 64, f"{r['id']} f{IDX[k]}") for k in range(3)]
+        cw, ch = (320, 288) if idsf else (256, 224)  # the second marking sees more of the belly
+        cx0, cy0 = clampbox(p[0], p[1], cw, ch, w, h)
+        row = [crop_tile(f[k], cx0, cy0, cw, ch, 1, 32, 64, f"{r['id']} f{IDX[k]}") for k in range(3)]
         t = Image.new("RGB", (sum(q.width for q in row) + 4, row[0].height), (0, 0, 0))
         x = 0
         for q in row:
             t.paste(q, (x, 0))
             x += q.width + 2
         tiles.append(t)
-    pack(tiles, (1, 5), f"{OUT}/looks/{'belly2' if idsf else 'belly'}", "b")
+    pack(tiles, (1, 4 if idsf else 5), f"{OUT}/looks/{'belly2' if idsf else 'belly'}", "b")
 
 
 def check(scr, winsf):
