@@ -391,6 +391,112 @@ def test_moe_router_matmul_precision(mesh_device):
 
 
 @GALAXY
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("mode", [0, 1], ids=["sfpu", "fpu_mac"])
+@pytest.mark.parametrize("post", [pytest.param(False, id="pre"), pytest.param(True, id="post")])
+def test_mhc_mix(mesh_device, post, mode):
+    """The fused mHC stream mix (mhc_mix.py) vs the float64 mix of the same bf16 operands rounded to bf16 once: equal
+    up to a different fp32 summation order (rare 1-ulp differences). Asserted for the model's mode (MAGI2_MHC_MODE),
+    recorded for the others."""
+    from models.tt_dit.models.transformers.magi2.mhc_mix import MODE, mhc_mix
+
+    gen = torch.Generator().manual_seed(77)
+    t, c, n = 928, tm.HIDDEN, tm.MHC_STREAMS
+    x = torch.randn(t, n * c, generator=gen).bfloat16()
+    y = (torch.randn(t, c, generator=gen) * 2).bfloat16()
+    comb = torch.rand(t, n * n if post else n, generator=gen).bfloat16()
+    hp = (2 * torch.rand(t, n, generator=gen)).bfloat16()
+
+    def dev(a):
+        return ttnn.from_torch(a.view(1, 1, *a.shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+    if post:
+        out = mhc_mix(dev(x), dev(comb), n, y=dev(y), post=dev(hp), mode=mode)
+    else:
+        out = mhc_mix(dev(x), dev(comb), n, mode=mode)
+    got = ttnn.to_torch(out, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))[0, 0].float()
+    xs = x.double().view(t, n, c)
+    if post:
+        exp = torch.einsum("toi,tic->toc", comb.double().view(t, n, n), xs) + hp.double()[:, :, None] * y.double()[:, None]
+        exp = exp.reshape(t, n * c)
+    else:
+        exp = torch.einsum("ti,tic->tc", comb.double(), xs)
+    exp = exp.float().bfloat16().float()
+    diff = (got - exp).abs()
+    ulp = exp.abs().clamp(min=1e-30) * 2.0**-7
+    mismatch = (diff > 0).float().mean().item()
+    name = f"mhc_mix[{'post' if post else 'pre'}-mode{mode}]"
+    max_ulp = (diff / ulp).max().item()
+    logger.info(f"{name}: mismatch {mismatch:.2e}, max diff/ulp {max_ulp:.3f}")
+    asserted = mode == MODE
+    check(name, got, exp, pcc=0.99999, rmse=0.001, asserted=asserted, mismatch=mismatch, max_ulp=max_ulp)
+    if asserted:
+        assert mismatch < 1e-3 and (diff <= ulp * 1.01 + 1e-30).all()
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+def test_mhc_time(mesh_device):
+    """Timing only (logged): per call, the host's time to issue and the wall time with the device (calls back to back,
+    one synchronize at the end) of the fused mixes, the eltwise post-mix, and the Sinkhorn, at the pass's rows."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix
+    from models.tt_dit.models.transformers.magi2.ops_magi2 import MHCSinkhorn
+
+    gen = torch.Generator().manual_seed(78)
+    t, c, n, calls = 960, tm.HIDDEN, tm.MHC_STREAMS, 40
+
+    def dev(a, dtype=ttnn.bfloat16):
+        return ttnn.from_torch(a.view(1, 1, *a.shape), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+    x, y = dev(torch.randn(t, n * c, generator=gen)), dev(torch.randn(t, c, generator=gen))
+    res, post = dev(torch.rand(t, n * n, generator=gen)), dev(torch.rand(t, n, generator=gen))
+    pre = dev(torch.rand(t, n, generator=gen))
+    logits = dev(torch.randn(t, n * n, generator=gen), ttnn.float32)
+    sk = MHCSinkhorn(mesh_device, 0.5, torch.randn(n * n, generator=gen), 1.0)
+
+    def eltwise_post():
+        res32, post32 = ttnn.typecast(res, ttnn.float32), ttnn.typecast(post, ttnn.float32)
+        rc = [ttnn.slice(res32, [0, 0, 0, k], [1, 1, t, k + 1]) for k in range(n * n)]
+        pc = [ttnn.slice(post32, [0, 0, 0, k], [1, 1, t, k + 1]) for k in range(n)]
+        st = [ttnn.typecast(ttnn.slice(x, [0, 0, 0, j * c], [1, 1, t, (j + 1) * c]), ttnn.float32) for j in range(n)]
+        y32 = ttnn.typecast(y, ttnn.float32)
+        new = []
+        for i in range(n):
+            acc = ttnn.multiply(y32, pc[i])
+            for j in range(n):
+                acc = ttnn.add(acc, ttnn.multiply(st[j], rc[i * n + j]))
+            new.append(ttnn.typecast(acc, ttnn.bfloat16))
+        return ttnn.concat(new, dim=-1)
+
+    cases = {
+        "mix_post": lambda: mhc_mix(x, res, n, y=y, post=post, mode=0),
+        "mix_pre": lambda: mhc_mix(x, pre, n, mode=0),
+        "eltwise_post": eltwise_post,
+        "sinkhorn": lambda: sk(logits),
+        "sinkhorn_fused": lambda: sk(logits, fused=True),
+        "one_small_op": lambda: ttnn.multiply(logits, 2.0),
+        "mix_post_fpu_mac": lambda: mhc_mix(x, res, n, y=y, post=post, mode=1),
+    }
+    out = {}
+    for name, fn in cases.items():
+        fn()
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.perf_counter()
+        for _ in range(calls):
+            fn()
+        t1 = time.perf_counter()
+        ttnn.synchronize_device(mesh_device)
+        t2 = time.perf_counter()
+        out[name] = (round(1000 * (t1 - t0) / calls, 3), round(1000 * (t2 - t0) / calls, 3))
+        logger.info(f"MHC TIME {name}: host issue {out[name][0]} ms, wall {out[name][1]} ms per call")
+    logger.info(f"MHC TIME {out}")
+
+
+@GALAXY
 @pytest.mark.timeout(2400)
 @pytest.mark.parametrize("layer_idx", [pytest.param(0, id="mm-dense"), pytest.param(2, id="moe")])
 def test_preview_layer(mesh_device, layer_idx):
@@ -429,6 +535,14 @@ def test_preview_layer(mesh_device, layer_idx):
     delta, delta_ref = out - s.float(), expected - s.float()
     check(f"preview_layer_update[{layer_idx}]", delta, delta_ref, pcc=ATTN_PCC, rmse=ATTN_RMSE, asserted=False,
           **details)  # fmt: skip
+    # The eltwise mHC path (unfused stream mixes, unfolded norm), recorded: the fast path must not move the numbers.
+    # (MoE: the eltwise run routes on its own, compared with the reference fed the fast run's expert choice.)
+    layer.fused_mix = layer.fold_norm = False
+    out_slow = tok.to_host(layer(tok.to_device(s), tok.rope, tok.masks, tok.n))
+    check(f"preview_layer_eltwise_mhc[{layer_idx}]", out_slow, expected, pcc=ATTN_PCC, rmse=ATTN_RMSE, asserted=False,
+          **details)  # fmt: skip
+    check(f"preview_layer_fast_vs_eltwise_mhc[{layer_idx}]", out, out_slow, pcc=BF16_PCC, rmse=BF16_RMSE,
+          asserted=False, tokens=tok.n)  # fmt: skip
     check(f"preview_layer[{layer_idx}]", out, expected, pcc=ATTN_PCC, rmse=ATTN_RMSE, **details)
 
 

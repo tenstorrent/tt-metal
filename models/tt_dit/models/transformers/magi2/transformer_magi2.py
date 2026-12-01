@@ -49,10 +49,13 @@ from .layers_magi2 import (
     to_bf16,
     to_f32,
 )
+from .mhc_mix import mhc_mix
 from .ops_magi2 import MHCSinkhorn, ring_attention_with_sink, sink_tensor
 
 HIDDEN, HEAD_DIM, HEADS = 3072, 128, 24
 MHC_STREAMS = 4
+FUSED_MHC_MIX = os.environ.get("MAGI2_MHC_FUSED", "1") != "0"
+FOLD_MHC_NORM = os.environ.get("MAGI2_MHC_FOLD", "1") != "0"
 MM_LAYERS = (0, 1, 38, 39)
 MOE_LAYERS = range(2, 38)
 _TOPK_TOO_LARGE: set[tuple[int, int]] = set()  # (k, width) pairs ttnn.topk rejected ("not enough cores or cache")
@@ -852,6 +855,10 @@ class PreviewLayer(Module):
         self.matmul_scale = 1.0 / math.sqrt(n * c)
         self.affine = {}
         self.compute = hifi4(dev)
+        self.fused_mix = FUSED_MHC_MIX  # stream mixes as one generic_op each (mhc_mix.py) instead of ~40 eltwise ops
+        self.fold_norm = FOLD_MHC_NORM  # mHC norm weight folded into the projection (_h)
+        self._folded: dict[int, ttnn.Tensor] = {}
+        self.sections: Sections | None = None  # opt-in time per mHC / sublayer section (profiling)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         n = MHC_STREAMS
@@ -867,9 +874,43 @@ class PreviewLayer(Module):
                 "res": MHCSinkhorn(self.layout.mesh_device, alpha["res"], res_b.float(), self.matmul_scale),
             }
 
+    def _phi_folded(self, phi: Parameter) -> ttnn.Tensor:
+        """phi with the mHC norm's weight folded in, diag(1 + w_m) phi (fp32 [12288, 24]); with 3 modalities the 3
+        products side by side, each padded to 32 columns. Made on device once per layer (the cache keeps phi)."""
+        key, norm = id(phi), self.mhc_norm
+        hit = self._folded.get(key)
+        if hit is not None and hit[0] is phi.data and hit[1] is norm.weight.data:
+            return hit[2]
+        nw = phi.data.shape[-1]
+        parts = []
+        for m in range(norm.num_modality):
+            w = ttnn.slice(norm.weight.data, [m, 0, 0, 0], [m + 1, 1, 1, norm.dim])
+            col = ttnn.reshape(ttnn.transpose(w, -2, -1), [norm.dim, 1])
+            part = ttnn.multiply(phi.data, col)
+            if norm.num_modality > 1:
+                part = ttnn.pad(part, [(0, 0), (0, 32 - nw)], 0.0)
+            parts.append(part)
+        folded = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=-1)
+        self._folded[key] = (phi.data, norm.weight.data, folded)
+        return folded
+
     def _h(self, s: ttnn.Tensor, phi: Parameter, masks) -> ttnn.Tensor:
-        y = self.mhc_norm(s, masks if self.mhc_norm.num_modality > 1 else None)
-        return ttnn.matmul(y, phi.data, dtype=ttnn.float32, compute_kernel_config=self.compute)  # [1, 1, R, 24]
+        """The mHC projection of rms(s) * (1 + w) -> [1, 1, R, 24] fp32. fold_norm: rsqrt(mean(s^2) + eps) *
+        (s @ diag(1 + w) phi) -- the same product without the fp32 [R, 12288] normalised copy (s is bf16, exact in the
+        matmul's operand registers)."""
+        norm = self.mhc_norm
+        if not self.fold_norm:
+            y = norm(s, masks if norm.num_modality > 1 else None)
+            return ttnn.matmul(y, phi.data, dtype=ttnn.float32, compute_kernel_config=self.compute)
+        x = to_f32(s)
+        ms = ttnn.multiply(ttnn.sum(ttnn.multiply(x, x), dim=-1, keepdim=True), 1.0 / norm.dim)
+        rs = ttnn.rsqrt(ttnn.add(ms, norm.eps))
+        p = ttnn.matmul(s, self._phi_folded(phi), dtype=ttnn.float32, compute_kernel_config=self.compute)
+        if norm.num_modality > 1:
+            nw, r = phi.data.shape[-1], p.shape[2]
+            p = select_rows([ttnn.slice(p, [0, 0, 0, 32 * m], [1, 1, r, 32 * m + nw]) for m in range(norm.num_modality)],
+                            masks)  # fmt: skip
+        return ttnn.multiply(p, rs)
 
     @staticmethod
     def _cols(t: ttnn.Tensor, start: int, count: int) -> list[ttnn.Tensor]:
@@ -879,11 +920,18 @@ class PreviewLayer(Module):
     def _stream(self, s: ttnn.Tensor, i: int) -> ttnn.Tensor:
         return to_f32(ttnn.slice(s, [0, 0, 0, i * HIDDEN], [1, 1, s.shape[2], (i + 1) * HIDDEN]))
 
+    def _mark(self, name: str) -> None:
+        if self.sections is not None:
+            self.sections.mark(name)
+
     def _pre(self, s: ttnn.Tensor, h: ttnn.Tensor, where: str) -> ttnn.Tensor:
         """Sublayer input sum_n h_pre_n * s_n (h_pre rounded to bf16 as the reference), bf16."""
         scale, bias = self.affine[where]["pre"]
         h_pre = ttnn.slice(h, [0, 0, 0, 0], [1, 1, h.shape[2], MHC_STREAMS])
-        h_pre = to_f32(to_bf16(ttnn.sigmoid(ttnn.add(ttnn.multiply(h_pre, scale), bias))))
+        h_pre = to_bf16(ttnn.sigmoid(ttnn.add(ttnn.multiply(h_pre, scale), bias)))
+        if self.fused_mix:
+            return mhc_mix(s, h_pre, MHC_STREAMS)
+        h_pre = to_f32(h_pre)
         out = None
         for i, col in enumerate(self._cols(h_pre, 0, MHC_STREAMS)):
             term = ttnn.multiply(self._stream(s, i), col)
@@ -895,8 +943,14 @@ class PreviewLayer(Module):
         n, r = MHC_STREAMS, h.shape[2]
         scale, bias = self.affine[where]["post"]
         h_post = ttnn.slice(h, [0, 0, 0, n], [1, 1, r, 2 * n])
-        h_post = to_f32(to_bf16(ttnn.multiply(ttnn.sigmoid(ttnn.add(ttnn.multiply(h_post, scale), bias)), 2.0)))
-        h_res = to_f32(to_bf16(self.affine[where]["res"](ttnn.slice(h, [0, 0, 0, 2 * n], [1, 1, r, 2 * n + n * n]))))
+        h_post = to_bf16(ttnn.multiply(ttnn.sigmoid(ttnn.add(ttnn.multiply(h_post, scale), bias)), 2.0))
+        h_res = to_bf16(self.affine[where]["res"](ttnn.slice(h, [0, 0, 0, 2 * n], [1, 1, r, 2 * n + n * n]),
+                                                  fused=self.fused_mix))  # fmt: skip
+        if self.fused_mix:
+            if out.memory_config().is_sharded():
+                out = ttnn.to_memory_config(out, ttnn.DRAM_MEMORY_CONFIG)
+            return mhc_mix(s, h_res, n, y=to_bf16(out), post=h_post)
+        h_post, h_res = to_f32(h_post), to_f32(h_res)
         res_cols = self._cols(h_res, 0, n * n)
         post_cols = self._cols(h_post, 0, n)
         streams = [self._stream(s, j) for j in range(n)]
@@ -912,12 +966,25 @@ class PreviewLayer(Module):
     def forward(self, s: ttnn.Tensor, rope: PartialRope, masks: list[ttnn.Tensor], logical_n: int) -> ttnn.Tensor:
         """s [1, 1, R, 12288] bf16 -> same."""
         assert self.affine, "load_torch_state_dict first"
+        if self.sections is not None:
+            self.sections.start()
         h = self._h(s, self.mhc_phi_fused_attn, masks)
-        attn_out = self.attention(self._pre(s, h, "attn"), rope, masks, logical_n)
+        self._mark("mhc_h")
+        x = self._pre(s, h, "attn")
+        self._mark("mhc_pre")
+        attn_out = self.attention(x, rope, masks, logical_n)
+        self._mark("attention")
         s = self._post(s, h, attn_out, "attn")
+        self._mark("mhc_post")
         h = self._h(s, self.mhc_phi_fused_mlp, masks)
-        mlp_out = self.mlp(self._pre(s, h, "mlp"), masks)
-        return self._post(s, h, mlp_out, "mlp")
+        self._mark("mhc_h")
+        x = self._pre(s, h, "mlp")
+        self._mark("mhc_pre")
+        mlp_out = self.mlp(x, masks)
+        self._mark("mlp")
+        s = self._post(s, h, mlp_out, "mlp")
+        self._mark("mhc_post")
+        return s
 
 
 class PreAdapter(Module):
