@@ -38,3 +38,10 @@ dashboards:
       - job: ttnn-examples-n150-asan
         when:
           changed: [cmake, tt-metalium, tt-nn, image]
+      # llk-quasar-tests: the sim_quasar_xl groups on ttsim.
+      - job: llk-quasar-g1
+        when:
+          changed: [llk-quasar, llk-common, llk-sfpi, llk-ci, ttsim-ci]
+      - job: llk-quasar-g2
+        when:
+          changed: [llk-quasar, llk-common, llk-sfpi, llk-ci, ttsim-ci]
