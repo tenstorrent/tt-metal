@@ -444,10 +444,15 @@ def test_status_written_while_running(tmp_path):
     assert (run_dir / "run.log").read_text().count("nd:minimal") >= 2
 
 
+def _bash(script: str) -> str:
+    """sh runs a command without a shell: shell syntax goes through bash -c explicitly."""
+    return shlex.join(["bash", "-c", script])
+
+
 def test_sh_timeout_kills_the_process_group(tmp_path):
     log, pid_file = tmp_path / "log", tmp_path / "pid"
     start = time.time()
-    rc = sh(f"sleep 30 & echo $! > {pid_file}; wait", log, dict(os.environ), tmp_path, 1)
+    rc = sh(_bash(f"sleep 30 & echo $! > {pid_file}; wait"), log, dict(os.environ), tmp_path, 1)
     assert rc == 124 and time.time() - start < 10
     assert "TIMEOUT after 1 s" in log.read_text()
     pid = int(pid_file.read_text())
@@ -461,22 +466,35 @@ def test_sh_timeout_kills_the_process_group(tmp_path):
 
 
 def test_sh_all_runs_jobs_at_once(tmp_path):
-    jobs = [(f"sleep 1; echo {n}; exit {n}", tmp_path / f"c{n}" / "log", dict(os.environ)) for n in (3, 4)]
+    jobs = [(_bash(f"sleep 1; echo {n}; exit {n}"), tmp_path / f"c{n}" / "log", dict(os.environ)) for n in (3, 4)]
     start = time.time()
     assert sh_all(jobs, tmp_path, None) == [3, 4] and time.time() - start < 1.9
     assert [j[1].read_text() for j in jobs] == ["3\n", "4\n"]
 
 
 def test_sh_all_timeout_kills_only_what_still_runs(tmp_path):
-    jobs = [("exit 0", tmp_path / "fast", dict(os.environ)), ("sleep 30", tmp_path / "slow", dict(os.environ))]
+    jobs = [(_bash("exit 0"), tmp_path / "fast", dict(os.environ)), ("sleep 30", tmp_path / "slow", dict(os.environ))]
     start = time.time()
     assert sh_all(jobs, tmp_path, 1) == [0, 124] and time.time() - start < 10
     assert "TIMEOUT after 1 s" in (tmp_path / "slow").read_text()
 
 
 def test_sh_returns_exit_code(tmp_path):
-    assert sh("echo hi; exit 3", tmp_path / "log", dict(os.environ), tmp_path, None) == 3
+    assert sh(_bash("echo hi; exit 3"), tmp_path / "log", dict(os.environ), tmp_path, None) == 3
     assert (tmp_path / "log").read_text() == "hi\n"
+
+
+def test_sh_runs_no_shell(tmp_path):
+    # the words reach the program as they are: no command separator, no expansion
+    assert sh("echo hi; touch $HOME/x", tmp_path / "log", dict(os.environ), tmp_path, None) == 0
+    assert (tmp_path / "log").read_text() == "hi; touch $HOME/x\n"
+
+
+def test_sh_missing_program_is_127_not_an_exception(tmp_path):
+    assert sh("no-such-program-didt --x", tmp_path / "log", dict(os.environ), tmp_path, None) == 127
+    assert "cannot run no-such-program-didt --x" in (tmp_path / "log").read_text()
+    jobs = [("no-such-program-didt", tmp_path / "a", dict(os.environ)), ("true", tmp_path / "b", dict(os.environ))]
+    assert sh_all(jobs, tmp_path, 5) == [127, 0]
 
 
 def test_cli_unknown_only_key_exit_2(capsys):
@@ -603,7 +621,7 @@ def test_sh_interrupt_kills_the_process_group(tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess.Popen, "wait", wait)
     try:
-        sh(f"sleep 30 & echo $! > {pid_file}; wait", tmp_path / "log", dict(os.environ), tmp_path, None)
+        sh(_bash(f"sleep 30 & echo $! > {pid_file}; wait"), tmp_path / "log", dict(os.environ), tmp_path, None)
     except KeyboardInterrupt:
         pass
     else:

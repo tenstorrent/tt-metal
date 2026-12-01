@@ -84,15 +84,31 @@ def _kill_group(p: subprocess.Popen) -> None:
     p.wait()
 
 
+NOT_FOUND_RC = 127  # a shell's code for a program it cannot run
+
+
+def _start(cmd: str, f, cwd: Path, env: dict) -> "subprocess.Popen | None":
+    """cmd split into words as a shell would (shlex) and started without a shell, in its own session, output to f:
+    the runner's commands are a program and its quoted arguments, never a pipeline. None (and the reason in f) when
+    the program cannot be run."""
+    try:
+        return subprocess.Popen(
+            shlex.split(cmd), cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT, start_new_session=True
+        )
+    except OSError as e:
+        f.write(f"cannot run {cmd}: {e}\n")
+        return None
+
+
 def sh(cmd: str, log: Path, env: dict, cwd: Path, timeout: float | None) -> int:
-    """Run cmd with output to log. On the wall timeout or an interrupt the whole process group dies: the workload
-    runs in its own session, so Ctrl-C reaches only the runner, and a child it left would keep the chips open into
-    the next reset."""
+    """Run cmd (see _start) with output to log. On the wall timeout or an interrupt the whole process group dies: the
+    workload runs in its own session, so Ctrl-C reaches only the runner, and a child it left would keep the chips open
+    into the next reset."""
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "w") as f:
-        p = subprocess.Popen(
-            ["bash", "-c", cmd], cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT, start_new_session=True
-        )
+        p = _start(cmd, f, cwd, env)
+        if p is None:
+            return NOT_FOUND_RC
         try:
             return p.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -112,19 +128,13 @@ def sh_all(jobs: list[tuple[str, Path, dict]], cwd: Path, timeout: float | None)
         for cmd, log, env in jobs:
             log.parent.mkdir(parents=True, exist_ok=True)
             with open(log, "w") as f:
-                procs.append(
-                    subprocess.Popen(
-                        ["bash", "-c", cmd],
-                        cwd=cwd,
-                        env=env,
-                        stdout=f,
-                        stderr=subprocess.STDOUT,
-                        start_new_session=True,
-                    )
-                )
+                procs.append(_start(cmd, f, cwd, env))
         deadline = None if timeout is None else time.monotonic() + timeout
         rcs = []
         for p, (_, log, _) in zip(procs, jobs):
+            if p is None:
+                rcs.append(NOT_FOUND_RC)
+                continue
             try:
                 rcs.append(p.wait(timeout=None if deadline is None else max(0.0, deadline - time.monotonic())))
             except subprocess.TimeoutExpired:
@@ -135,7 +145,8 @@ def sh_all(jobs: list[tuple[str, Path, dict]], cwd: Path, timeout: float | None)
         return rcs
     except BaseException:
         for p in procs:
-            _kill_group(p)
+            if p is not None:
+                _kill_group(p)
         raise
 
 
