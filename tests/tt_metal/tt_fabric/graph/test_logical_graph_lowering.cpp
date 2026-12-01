@@ -45,90 +45,15 @@ std::filesystem::path metal_mgd(const std::string& name) {
 const PortDirection kE{RoutingDirection::E};
 const PortDirection kS{RoutingDirection::S};
 
-// packet comes in on `ingress` and leaves on `egress`
-struct Transit {
-    PortDirection ingress;
-    PortDirection egress;
-    auto operator<=>(const Transit&) const = default;
-};
-
-// Next direction a packet at `at` takes toward `dst`. On device: ControlPlane::get_forwarding_direction.
-class RouteOracle {
-public:
-    virtual ~RouteOracle() = default;
-    virtual std::optional<PortDirection> next_hop(const FabricNodeId& at, const FabricNodeId& dst) const = 0;
-};
-
-// `rules` minus the VC0 transits between cardinals no route takes.
-class NarrowedRules : public WiringRules {
-public:
-    NarrowedRules(std::unique_ptr<WiringRules> base, std::set<Transit> used) :
-        base_(std::move(base)), used_(std::move(used)) {}
-
-    std::vector<Vc> vcs() const override { return base_->vcs(); }
-    bool carries(const Port& port, uint32_t vc) const override { return base_->carries(port, vc); }
-    bool has_worker(const Port& port, uint32_t vc) const override { return base_->has_worker(port, vc); }
-    bool folds_corners(MeshId mesh) const override { return base_->folds_corners(mesh); }
-    bool wires(const Port& in, const Port& out, uint32_t vc) const override {
-        const bool cardinals =
-            in.capability == EdgeCapability::INTRAMESH_CARDINAL && out.capability == EdgeCapability::INTRAMESH_CARDINAL;
-        return base_->wires(in, out, vc) &&
-               (vc != 0 || !cardinals || used_.contains(Transit{.ingress = in.direction, .egress = out.direction}));
-    }
-
-private:
-    std::unique_ptr<WiringRules> base_;
-    std::set<Transit> used_;
-};
-
-std::set<Transit> transits_from_routes(const std::vector<Port>& ports, const RouteOracle& oracle) {
-    std::map<std::pair<FabricNodeId, PortDirection>, FabricNodeId> link;
-    std::map<MeshId, std::set<FabricNodeId>> nodes;
-    for (const auto& p : ports) {
-        if (p.capability != EdgeCapability::INTRAMESH_CARDINAL) {
-            continue;
-        }
-        nodes[p.node.mesh_id].insert(p.node);
-        if (p.plane == 0) {
-            link.emplace(std::pair{p.node, p.direction}, p.peer);
-        }
-    }
-
-    std::set<Transit> transits;
-    for (const auto& [mesh, members] : nodes) {
-        for (const auto& src : members) {
-            for (const auto& dst : members) {
-                FabricNodeId at = src;
-                std::optional<PortDirection> arrived;
-                for (size_t hops = 0; at != dst; ++hops) {
-                    TT_FATAL(hops <= members.size(), "fabric graph: route {} -> {} does not converge", src, dst);
-                    const auto leave = oracle.next_hop(at, dst);
-                    TT_FATAL(leave.has_value(), "fabric graph: no next hop at {} toward {}", at, dst);
-                    if (arrived) {
-                        transits.insert(Transit{.ingress = *arrived, .egress = *leave});
-                    }
-                    const auto it = link.find({at, *leave});
-                    TT_FATAL(it != link.end(), "fabric graph: route leaves {} by a direction with no port", at);
-                    at = it->second;
-                    arrived = PortDirection{get_opposite_direction(**leave)};
-                }
-            }
-        }
-    }
-    return transits;
-}
-
-std::unique_ptr<WiringRules> narrowed_to_routes(std::unique_ptr<WiringRules> rules, std::set<Transit> used) {
-    return std::make_unique<NarrowedRules>(std::move(rules), std::move(used));
-}
-
 // Test fixture only: dimension-order routing (dim 0 before dim 1, the shorter way round a wrapped
 // axis), the rule RoutingTableGenerator applies. Product code takes routes from the control plane.
 class DimensionOrderOracle : public RouteOracle {
 public:
     DimensionOrderOracle(const MeshGraph& mesh_graph, const std::vector<Port>& ports) : mesh_graph_(mesh_graph) {
         for (const auto& p : ports) {
-            directions_[p.node].insert(p.direction);
+            if (p.capability == EdgeCapability::INTRAMESH_CARDINAL) {
+                directions_[p.node].insert(p.direction);
+            }
         }
     }
 
@@ -323,6 +248,18 @@ TEST(FabricGraphNarrowing, DimensionOrderDropsUnusedTransits) {
     EXPECT_TRUE(forwarding(g, "m0.c0.S.p0").empty());
 }
 
+TEST(FabricGraphNarrowing, GoingStraightStaysWired) {
+    MeshGraph mesh_graph(
+        tt::tt_metal::ClusterType::BLACKHOLE_GALAXY,
+        metal_mgd("single_bh_galaxy_mesh_graph_descriptor.textproto").string());
+    const auto ports = ports_from_mesh_graph(mesh_graph, {});
+    // no route at all: every turn goes, the straight transits stay
+    const auto rules = narrowed_to_routes(stock_wiring_rules(ports, k2D), {{MeshId{0}, {}}});
+    const auto g = lower_to_logical(ports, *rules);
+    EXPECT_EQ(forwarding(g, "m0.c5.E.p0"), (Names{"W"}));
+    EXPECT_EQ(forwarding(g, "m0.c5.N.p0"), (Names{"S"}));
+}
+
 // ---------------------------------------------------------------- validation
 
 TEST(FabricGraphValidation, RejectsUnwiredTransit) {
@@ -478,6 +415,16 @@ TEST(FabricGraphInterMesh, ZBoundary) {
     EXPECT_EQ(forwarding(g, "m0.c1.E.p0", 1), (Names{"S", "W"}));  // chip 1 has no Z port
 }
 
+// Only VC0 turns between two intra-mesh cardinals narrow.
+TEST(FabricGraphNarrowing, LeavesVc1AndInterMeshPortsAlone) {
+    const auto mesh_graph = dual_2x4(/*z=*/false);
+    const auto [ports, g, rules] = lower_mesh_graph(mesh_graph, kInterMesh, /*narrow=*/true);
+    // Mesh 0 chip 4 = (1, 0): N and E intra-mesh, S inter-mesh.
+    EXPECT_EQ(forwarding(g, "m0.c4.S.p0", 0), (Names{"E", "N"}));  // E turns onto the inter-mesh port
+    EXPECT_EQ(forwarding(g, "m0.c4.N.p0", 0), (Names{"S"}));       // E no longer turns onto N
+    EXPECT_EQ(forwarding(g, "m0.c4.N.p0", 1), (Names{"E", "S"}));
+}
+
 // ---------------------------------------------------------------- express and VC2
 
 // 8x4 with express chords along Y between rows 2 and 5 (start 2, step 4, LINE).
@@ -491,6 +438,16 @@ TEST(FabricGraphLowering, ExpressChordsAlongY) {
     EXPECT_EQ(forwarding(g, "m0.c9.E.p0"), (Names{"N", "S", "W", "Z"}));
     EXPECT_EQ(forwarding(g, "m0.c9.N.p0"), (Names{"S", "Z"}));
     EXPECT_FALSE(g.find_router("m0.c13.Z.p0").has_value());  // row 3: no chord
+}
+
+// A mesh with express ports keeps the wiring its rules give it.
+TEST(FabricGraphNarrowing, LeavesExpressMeshesAlone) {
+    const auto mgd = metal_path(
+        "tests/tt_metal/tt_fabric/custom_mesh_descriptors/express_links_8x4_mesh_graph_descriptor.textproto");
+    const WiringOptions options{.topology = Topology::Torus, .express_axis = {{MeshId{0}, ExpressAxis::Y}}};
+    const auto narrowed = lower(mgd, options, /*narrow=*/true);
+    EXPECT_EQ(narrowed.graph.edges.size(), lower(mgd, options).graph.edges.size());
+    EXPECT_EQ(forwarding(narrowed.graph, "m0.c9.E.p0"), (Names{"N", "S", "W", "Z"}));
 }
 
 TEST(FabricGraphLowering, Vc2IsOneHop) {
@@ -529,7 +486,7 @@ std::vector<uint32_t> max_senders(const ChannelGraph& cg) {
     return max;
 }
 
-TEST(FabricGraphChannels, StockIndexing) {
+TEST(FabricGraphChannels, StockOrderWhereEveryProducerExists) {
     const auto cg = lower_to_channels(lower(metal_mgd("single_bh_galaxy_mesh_graph_descriptor.textproto"), k2D).graph, Topology::Mesh);
     // E-facing: [worker, W, N, S]; N-facing: [worker, E, W, S] (compact rank in E, W, N, S order).
     EXPECT_EQ(index_of(cg, "m0.c5.E.p0", 0, "worker"), 0u);
@@ -540,7 +497,7 @@ TEST(FabricGraphChannels, StockIndexing) {
     EXPECT_EQ(index_of(cg, "m0.c5.N.p0", 0, "W"), 2u);
     EXPECT_EQ(index_of(cg, "m0.c5.N.p0", 0, "S"), 3u);
     EXPECT_EQ(cg.sender_counts[*cg.logical.find_router("m0.c5.E.p0")][0], 4u);  // interior: all 4
-    EXPECT_EQ(cg.sender_counts[*cg.logical.find_router("m0.c0.E.p0")][0], 4u);  // corner: S lands at 3
+    EXPECT_EQ(cg.sender_counts[*cg.logical.find_router("m0.c0.E.p0")][0], 2u);  // corner: worker + S
     EXPECT_EQ(max_senders(cg), (std::vector<uint32_t>{4}));
 }
 
@@ -553,10 +510,10 @@ TEST(FabricGraphChannels, OneDimensionalUsesSlotOne) {
 
 TEST(FabricGraphChannels, ZBoundaryMaxima) {
     const auto cg = lower_to_channels(lower_mesh_graph(dual_2x4(/*z=*/true), kInterMesh).graph, Topology::Mesh);
-    // Stock with a Z boundary: [5, 4] senders. Mesh 1's Z chips (its top row) have an S port, so
-    // their Z router uses worker + E, W, S = index 4; VC1 "from Z" sits at index 3 on cardinals.
-    EXPECT_EQ(max_senders(cg), (std::vector<uint32_t>{5, 4}));
-    EXPECT_EQ(index_of(cg, "m0.c5.E.p0", 1, "Z"), 3u);
+    // No chip of a 2-row mesh has both N and S, so a Z router has worker + E, W and one of N, S. On VC1 an E/W
+    // router has its opposite, one of N, S, and "from Z", which comes last.
+    EXPECT_EQ(max_senders(cg), (std::vector<uint32_t>{4, 3}));
+    EXPECT_EQ(index_of(cg, "m0.c5.E.p0", 1, "Z"), 2u);
 }
 
 TEST(FabricGraphChannels, ExpressAndVc2Maxima) {
@@ -575,20 +532,46 @@ TEST(FabricGraphChannels, ExpressAndVc2Maxima) {
     EXPECT_EQ(index_of(cg, "m0.c9.E.p0", 2, "worker"), 0u);
 }
 
-TEST(FabricGraphChannels, LegacyStockSenderCounts) {
-    auto cg = lower_to_channels(lower(metal_mgd("single_bh_galaxy_mesh_graph_descriptor.textproto"), k2D).graph, Topology::Mesh);
-    EXPECT_EQ(cg.sender_counts[*cg.logical.find_router("m0.c0.S.p0")][0], 2u);  // corner: worker + E
-    legacy_stock_sender_counts(cg, k2D);
-    for (const auto& counts : cg.sender_counts) {
-        EXPECT_EQ(counts, (std::vector<uint32_t>{4}));  // stock: every 2D router is 4 wide
+// A router is as wide as the senders it has: an absent producer leaves no hole, the producers after it move down.
+TEST(FabricGraphChannels, SlotsAreDense) {
+    const auto cg = lower_to_channels(
+        lower(metal_mgd("single_bh_galaxy_mesh_graph_descriptor.textproto"), k2D).graph, Topology::Mesh);
+    const auto counts = [&](const std::string& id) { return cg.sender_counts[*cg.logical.find_router(id)]; };
+    EXPECT_EQ(counts("m0.c5.S.p0"), (std::vector<uint32_t>{4}));  // interior: worker + E, W, N
+    EXPECT_EQ(counts("m0.c0.S.p0"), (std::vector<uint32_t>{2}));  // corner: worker + E
+    // top edge, no N port: on E, S moves down into N's slot
+    EXPECT_EQ(counts("m0.c1.S.p0"), (std::vector<uint32_t>{3}));
+    EXPECT_EQ(counts("m0.c1.E.p0"), (std::vector<uint32_t>{3}));
+    EXPECT_EQ(index_of(cg, "m0.c1.E.p0", 0, "W"), 1u);
+    EXPECT_EQ(index_of(cg, "m0.c1.E.p0", 0, "S"), 2u);
+    // every router: each VC0 slot below its count is taken by exactly one sender
+    for (RouterIndex r = 0; r < cg.logical.routers.size(); ++r) {
+        std::vector<uint32_t> taken(cg.sender_counts[r][0], 0);
+        for (ChannelIndex c : cg.logical.channels_of(r, ChannelKind::Sender)) {
+            ASSERT_LT(cg.index_in_vc[c], taken.size()) << cg.logical.routers[r].id;
+            ++taken[cg.index_in_vc[c]];
+        }
+        EXPECT_EQ(taken, std::vector<uint32_t>(taken.size(), 1)) << cg.logical.routers[r].id;
     }
 
-    auto zb = lower_to_channels(lower_mesh_graph(dual_2x4(/*z=*/true), kInterMesh).graph, Topology::Mesh);
-    legacy_stock_sender_counts(zb, kInterMesh);
-    const auto counts = [&](const std::string& id) { return zb.sender_counts[*zb.logical.find_router(id)]; };
-    EXPECT_EQ(counts("m0.c5.Z.p0"), (std::vector<uint32_t>{5, 4}));  // boundary, nothing on its VC1
-    EXPECT_EQ(counts("m0.c5.E.p0"), (std::vector<uint32_t>{4, 4}));  // boundary chip: + from Z on VC1
-    EXPECT_EQ(counts("m0.c1.E.p0"), (std::vector<uint32_t>{4, 3}));  // no Z port
+    const auto zb = lower_to_channels(lower_mesh_graph(dual_2x4(/*z=*/true), kInterMesh).graph, Topology::Mesh);
+    const auto zb_counts = [&](const std::string& id) { return zb.sender_counts[*zb.logical.find_router(id)]; };
+    EXPECT_EQ(zb_counts("m0.c5.Z.p0"), (std::vector<uint32_t>{4, 1}));  // boundary: nothing on its VC1 but the floor
+    EXPECT_EQ(zb_counts("m0.c5.E.p0"), (std::vector<uint32_t>{3, 3}));  // bottom row, no S port; + from Z on VC1
+    EXPECT_EQ(zb_counts("m0.c1.E.p0"), (std::vector<uint32_t>{3, 2}));  // top row, no N port; no Z port
+}
+
+// A narrowed N/S router loses the senders its E and W producers had; the rest move down.
+TEST(FabricGraphNarrowing, FreesSenderSlots) {
+    const auto cg = lower_to_channels(
+        lower(metal_mgd("single_bh_galaxy_mesh_graph_descriptor.textproto"), k2D, /*narrow=*/true).graph,
+        Topology::Mesh);
+    const auto counts = [&](const std::string& id) { return cg.sender_counts[*cg.logical.find_router(id)]; };
+    EXPECT_EQ(counts("m0.c5.N.p0"), (std::vector<uint32_t>{2}));  // worker + S
+    EXPECT_EQ(index_of(cg, "m0.c5.N.p0", 0, "S"), 1u);
+    EXPECT_EQ(counts("m0.c5.E.p0"), (std::vector<uint32_t>{4}));  // worker + W, N, S
+    EXPECT_EQ(counts("m0.c0.S.p0"), (std::vector<uint32_t>{1}));  // corner: its only producer was E
+    EXPECT_EQ(max_senders(cg), (std::vector<uint32_t>{4}));
 }
 
 // ---------------------------------------------------------------- physical
@@ -698,45 +681,32 @@ ChannelIndex channel_of(const ChannelGraph& cg, const std::string& router, uint3
     return kNone;
 }
 
-const LegacySlot* legacy_slot(const ChannelGraph& cg, const std::string& router, uint32_t vc, uint32_t index) {
-    const auto r = *cg.logical.find_router(router);
-    for (const auto& slot : cg.legacy_slots) {
-        if (slot.router == r && slot.vc == vc && slot.index == index) {
-            return &slot;
-        }
-    }
-    return nullptr;
-}
-
 const RingQueries kNoRingQueries = [](const FabricNodeId&) { return ProtectedRingQueries{}; };
 
-// 2x16 torus: X wraps, Y (2 rows) doesn't. A row-0 E router has no N producer; stock keeps its slot.
+// 2x16 torus: X wraps, Y (2 rows) doesn't. A row-0 E router has no N producer.
 TEST(FabricGraphRouterInputs, TorusRingEntries) {
     const WiringOptions torus{.topology = Topology::Torus};
     auto cg = lower_to_channels(
-        lower(metal_path("tests/tt_metal/tt_fabric/custom_mesh_descriptors/bh_galaxy_2x16_torus_xy_mesh_graph_descriptor.textproto"), torus).graph,
+        lower(
+            metal_path("tests/tt_metal/tt_fabric/custom_mesh_descriptors/"
+                       "bh_galaxy_2x16_torus_xy_mesh_graph_descriptor.textproto"),
+            torus)
+            .graph,
         Topology::Torus);
-    legacy_stock_sender_counts(cg, torus);
     mark_ring_entries(cg, torus, kNoRingQueries);
     EXPECT_TRUE(cg.enters_ring[channel_of(cg, "m0.c3.E.p0", 0, "worker")]);
     EXPECT_FALSE(cg.enters_ring[channel_of(cg, "m0.c3.E.p0", 0, "W")]);  // straight along the ring
     EXPECT_TRUE(cg.enters_ring[channel_of(cg, "m0.c3.E.p0", 0, "S")]);   // turns onto it
     EXPECT_EQ(channel_of(cg, "m0.c3.E.p0", 0, "N"), kNone);
-    const auto* n_slot = legacy_slot(cg, "m0.c3.E.p0", 0, 2);  // E-facing: [worker, W, N, S]
-    ASSERT_NE(n_slot, nullptr);
-    EXPECT_TRUE(n_slot->enters_ring);  // flagged as stock flags it
-    EXPECT_EQ(legacy_slot(cg, "m0.c3.E.p0", 0, 1), nullptr);
+    // E-facing: [worker, W, S], 3 wide.
+    EXPECT_EQ(cg.sender_counts[*cg.logical.find_router("m0.c3.E.p0")][0], 3u);
 }
 
 TEST(FabricGraphRouterInputs, MeshHasNoRingEntries) {
-    auto cg = lower_to_channels(lower(metal_mgd("single_bh_galaxy_mesh_graph_descriptor.textproto"), k2D).graph, Topology::Mesh);
-    legacy_stock_sender_counts(cg, k2D);
+    auto cg = lower_to_channels(
+        lower(metal_mgd("single_bh_galaxy_mesh_graph_descriptor.textproto"), k2D).graph, Topology::Mesh);
     mark_ring_entries(cg, k2D, kNoRingQueries);
     EXPECT_TRUE(std::none_of(cg.enters_ring.begin(), cg.enters_ring.end(), [](bool b) { return b; }));
-    // corner chip 0: S router has worker + E; stock is 4 wide, so slots 2 and 3 are legacy
-    EXPECT_NE(legacy_slot(cg, "m0.c0.S.p0", 0, 2), nullptr);
-    EXPECT_NE(legacy_slot(cg, "m0.c0.S.p0", 0, 3), nullptr);
-    EXPECT_EQ(legacy_slot(cg, "m0.c0.S.p0", 0, 0), nullptr);
 }
 
 // fake live eth channels: direction d, plane p on chip c is channel 4 * d + p
@@ -770,7 +740,6 @@ TEST(FabricGraphRouterInputs, EthChannelBinding) {
 // The layout a router hands its link peer is the peer router's, across an intermesh boundary too.
 TEST(FabricGraphRouterInputs, PeerLayoutAcrossIntermesh) {
     auto cg = lower_to_channels(lower_mesh_graph(dual_2x4(/*z=*/true), kInterMesh).graph, Topology::Mesh);
-    legacy_stock_sender_counts(cg, kInterMesh);
     const auto pg = lower_to_physical(std::move(cg), fake_allocator({{18, 16, 16, 16, 16}, {16, 16, 16, 16}}, {16, 12}));
     const auto& g = pg.logical;
     const auto z = *g.find_router("m0.c5.Z.p0");

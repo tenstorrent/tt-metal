@@ -47,4 +47,28 @@ inline EdgeCapability stock_capability(EdgeCapability c) {
 // Same routers, VCs and turns as the stock builder: the turn sets come from turn_set_for_router.
 std::unique_ptr<WiringRules> stock_wiring_rules(const std::vector<Port>& ports, const WiringOptions& options);
 
+// A packet comes in on `ingress` and leaves on `egress`.
+struct Transit {
+    PortDirection ingress;
+    PortDirection egress;
+    auto operator<=>(const Transit&) const = default;
+};
+
+// The next direction a packet at `at` takes toward `dst`, a chip of the same mesh; nullopt if there is none.
+// On device: ControlPlane::get_forwarding_direction.
+class RouteOracle {
+public:
+    virtual ~RouteOracle() = default;
+    virtual std::optional<PortDirection> next_hop(const FabricNodeId& at, const FabricNodeId& dst) const = 0;
+};
+
+// Per mesh, the transits between cardinals that the route between some two of its chips takes. A mesh with
+// express chords is left out: its turn sets already follow its routes.
+std::map<MeshId, std::set<Transit>> transits_from_routes(const std::vector<Port>& ports, const RouteOracle& oracle);
+
+// `rules` minus the VC0 turns between two intra-mesh cardinals that no route takes, in the meshes `used` has.
+// A turn changes axis: going straight on stays wired, and so does every turn that involves an inter-mesh port.
+std::unique_ptr<WiringRules> narrowed_to_routes(
+    std::unique_ptr<WiringRules> rules, std::map<MeshId, std::set<Transit>> used);
+
 }  // namespace tt::tt_fabric::graph

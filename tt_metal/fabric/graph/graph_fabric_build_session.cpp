@@ -47,6 +47,23 @@ std::set<MeshId> local_meshes(const ControlPlane& control_plane) {
     return {bound.begin(), bound.end()};
 }
 
+// routes as the control plane's routing tables give them
+class ControlPlaneRoutes : public RouteOracle {
+public:
+    explicit ControlPlaneRoutes(const ControlPlane& control_plane) : control_plane_(control_plane) {}
+
+    std::optional<PortDirection> next_hop(const FabricNodeId& at, const FabricNodeId& dst) const override {
+        const auto direction = control_plane_.get_forwarding_direction(at, dst);
+        if (!direction || *direction == RoutingDirection::C || *direction == RoutingDirection::NONE) {
+            return std::nullopt;
+        }
+        return PortDirection{*direction};
+    }
+
+private:
+    const ControlPlane& control_plane_;
+};
+
 // the graph's link peers are the control plane's, down to the eth channel
 void check_link_peers(const PhysicalGraph& graph, const ControlPlane& control_plane) {
     const auto& g = graph.logical;
@@ -134,13 +151,16 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
         .vc_config = fabric_context.get_builder_context().get_intermesh_vc_config(),
         .express_axis = express_axis,
         .wrap_around_meshes = wrap_around_meshes};
-    const auto rules = stock_wiring_rules(ports, options);
+    auto rules = stock_wiring_rules(ports, options);
+    if (is_2D_topology(topology)) {
+        // a 2D mesh routes one axis before the other, so a router never turns a packet back onto the first
+        rules = narrowed_to_routes(std::move(rules), transits_from_routes(ports, ControlPlaneRoutes(control_plane)));
+    }
     auto logical = lower_to_logical(ports, *rules);
     validate(logical, *rules, ValidationLimits{});
 
     // channel graph: each router's slots, and which senders enter a protected ring
     auto channels = lower_to_channels(std::move(logical), topology);
-    legacy_stock_sender_counts(channels, options);  // stock-sized routers until #65720
     mark_ring_entries(channels, options, [&control_plane](const FabricNodeId& node) {
         return make_protected_ring_queries(control_plane, node);
     });

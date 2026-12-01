@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <map>
-#include <set>
 #include <tuple>
 
 #include <tt_stl/assert.hpp>
@@ -27,14 +26,7 @@ std::map<FabricNodeId, PerDirectionCapabilities> chip_capabilities(const Logical
     return chips;
 }
 
-std::array<uint32_t, builder_config::MAX_NUM_VCS> counts_of(const ChannelGraph& cg, RouterIndex r) {
-    std::array<uint32_t, builder_config::MAX_NUM_VCS> counts{};
-    std::copy(cg.sender_counts[r].begin(), cg.sender_counts[r].end(), counts.begin());
-    return counts;
-}
-
-}  // namespace
-
+// Orders a router's senders on a VC: the worker, then each producer by the stock ranking of its direction.
 uint32_t stock_channel_index(const LogicalGraph& g, ChannelIndex c, Topology topology) {
     const auto& ch = g.channels[c];
     if (ch.kind == ChannelKind::Receiver) {
@@ -50,6 +42,8 @@ uint32_t stock_channel_index(const LogicalGraph& g, ChannelIndex c, Topology top
         builder::routing_direction_to_eth_direction(*g.routers[ch.router].port.direction));
 }
 
+}  // namespace
+
 ChannelGraph lower_to_channels(LogicalGraph logical, Topology topology) {
     ChannelGraph cg;
     uint32_t num_vcs = 0;
@@ -57,25 +51,37 @@ ChannelGraph lower_to_channels(LogicalGraph logical, Topology topology) {
         num_vcs = std::max(num_vcs, vc.id + 1);
     }
 
-    std::set<std::tuple<RouterIndex, uint32_t, ChannelKind, uint32_t>> taken;
-    cg.index_in_vc.resize(logical.channels.size());
-    cg.enters_ring.assign(logical.channels.size(), false);
-    cg.sender_counts.assign(logical.routers.size(), std::vector<uint32_t>(num_vcs, 0));
+    // each router's channels of one VC and kind, in stock order
+    std::map<std::tuple<RouterIndex, uint32_t, ChannelKind>, std::map<uint32_t, ChannelIndex>> groups;
     for (ChannelIndex c = 0; c < logical.channels.size(); ++c) {
         const auto& ch = logical.channels[c];
         TT_FATAL(ch.vc < num_vcs, "fabric graph: channel on vc{} but only {} VCs", ch.vc, num_vcs);
         const uint32_t idx = stock_channel_index(logical, c, topology);
+        const bool is_new = groups[std::tuple{ch.router, ch.vc, ch.kind}].emplace(idx, c).second;
         TT_FATAL(
-            taken.emplace(ch.router, ch.vc, ch.kind, idx).second,
+            is_new,
             "fabric graph: router {} has two {} channels at vc{} index {}",
             logical.routers[ch.router].id,
             ch.kind == ChannelKind::Sender ? "sender" : "receiver",
             ch.vc,
             idx);
-        cg.index_in_vc[c] = idx;
-        if (ch.kind == ChannelKind::Sender) {
-            auto& n = cg.sender_counts[ch.router][ch.vc];
-            n = std::max(n, idx + 1);
+    }
+
+    cg.index_in_vc.resize(logical.channels.size());
+    cg.enters_ring.assign(logical.channels.size(), false);
+    cg.sender_counts.assign(logical.routers.size(), std::vector<uint32_t>(num_vcs, 0));
+    for (const auto& [key, in_stock_order] : groups) {
+        const auto& [router, vc, kind] = key;
+        // VC2 keeps the stock positions: where it forwards it has no worker, and its senders stay clear of the
+        // worker's slot.
+        const bool dense = vc != 2;
+        uint32_t slot = 0;
+        for (const auto& [stock_index, c] : in_stock_order) {
+            cg.index_in_vc[c] = dense ? slot : stock_index;
+            slot = cg.index_in_vc[c] + 1;
+        }
+        if (kind == ChannelKind::Sender) {
+            cg.sender_counts[router][vc] = slot;
         }
     }
     for (auto& counts : cg.sender_counts) {
@@ -88,39 +94,8 @@ ChannelGraph lower_to_channels(LogicalGraph logical, Topology topology) {
     return cg;
 }
 
-void legacy_stock_sender_counts(ChannelGraph& cg, const WiringOptions& options) {
-    const auto& g = cg.logical;
-    for (RouterIndex r = 0; r < g.routers.size(); ++r) {
-        const auto& port = g.routers[r].port;
-        const auto axis = options.express_axis.find(port.node.mesh_id);
-        const auto shape = router_vc_shape(
-            options.topology,
-            *port.direction,
-            cg.chips.at(port.node),
-            axis == options.express_axis.end() ? ExpressAxis::NONE : axis->second,
-            &options.vc_config);
-        auto& counts = cg.sender_counts[r];
-        std::set<std::pair<uint32_t, uint32_t>> used;  // (vc, index)
-        for (ChannelIndex c : g.channels_of(r, ChannelKind::Sender)) {
-            used.emplace(g.channels[c].vc, cg.index_in_vc[c]);
-        }
-        for (uint32_t vc = 0; vc < counts.size(); ++vc) {
-            counts[vc] = std::max(counts[vc], shape.sender_counts[vc]);
-            for (uint32_t i = 0; i < counts[vc]; ++i) {
-                if (!used.contains({vc, i})) {
-                    cg.legacy_slots.push_back(LegacySlot{.router = r, .vc = vc, .index = i});
-                }
-            }
-        }
-    }
-}
-
 void mark_ring_entries(ChannelGraph& cg, const WiringOptions& options, const RingQueries& ring_queries) {
     const auto& g = cg.logical;
-    std::map<RouterIndex, std::vector<LegacySlot*>> legacy;
-    for (auto& slot : cg.legacy_slots) {
-        legacy[slot.router].push_back(&slot);
-    }
     for (RouterIndex r = 0; r < g.routers.size(); ++r) {
         const auto& port = g.routers[r].port;
         const auto& caps = cg.chips.at(port.node);
@@ -143,13 +118,6 @@ void mark_ring_entries(ChannelGraph& cg, const WiringOptions& options, const Rin
             cg.enters_ring[c] = enters_ring(
                 ch.vc,
                 ch.injection ? std::nullopt : std::optional{builder::routing_direction_to_eth_direction(**ch.from)});
-        }
-        // a legacy slot takes the producer stock names for it
-        const builder::RouterProducerSlots stock_slots(facing, counts_of(cg, r));
-        for (LegacySlot* slot : legacy[r]) {
-            const auto producer = stock_slots.producer_at(slot->vc, slot->index);
-            slot->enters_ring = (producer || stock_slots.worker_channel(slot->vc) == slot->index) &&
-                                enters_ring(slot->vc, producer);
         }
     }
 }

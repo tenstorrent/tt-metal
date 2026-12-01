@@ -38,8 +38,8 @@ constexpr std::array<size_t, 3> DOWNSTREAM_EDM_COUNT_BY_VC = {
 
 // The host's placement of this router's traffic on each downstream router, per VC that forwards to routers: 4 bits per
 // downstream entry (the host's compact order), holding the fabric position of the sender channel there that takes
-// traffic arriving from this router's direction (DOWNSTREAM_VC<n>_SENDER_POSITIONS). The host owns the placement: it
-// reads the channel off the downstream router's own producer-slot mapping, so the router does not derive it.
+// traffic arriving from this router's direction (DOWNSTREAM_VC<n>_SENDER_POSITIONS). The host owns the placement:
+// routers of one fabric differ in which sender channels they have, so the router cannot derive it.
 constexpr uint32_t downstream_sender_position_bits = 4;
 constexpr std::array<uint32_t, 3> DOWNSTREAM_SENDER_POSITIONS_BY_VC = {
     NAMED_CT_ARG("DOWNSTREAM_VC0_SENDER_POSITIONS"),
@@ -49,19 +49,13 @@ static_assert(
     MAX_NUM_SENDER_CHANNELS <= (1u << downstream_sender_position_bits),
     "a fabric position does not fit in a DOWNSTREAM_VC<n>_SENDER_POSITIONS field");
 
-// The downstreams a router can forward to on VC, one bit per name. In 2D, the directions with an entry, but an
-// E/W-facing router inside a mesh never turns a packet onto N/S (Y first); intermesh routers (a landing decodes Y
-// first) and routers on a mesh's edge (an exit may leave in any direction) can. In 1D, downstream 0.
-template <size_t VC>
-constexpr uint32_t live_downstreams() {
-    if constexpr (is_2d) {
-        return Routing2DCodec::live_downstreams<static_cast<eth_chan_directions>(my_direction)>(
-            DOWNSTREAM_EDM_COUNT_BY_VC[VC], is_intermesh_router, is_intramesh_router_on_edge);
-    } else {
-        // In 1d, we either have one downstream or none
-        return DOWNSTREAM_EDM_COUNT_BY_VC[VC] > 0 ? 1u : 0u;
-    }
-}
+// The downstreams this router can forward to, per VC that forwards to routers, one bit per name
+// (VC<n>_LIVE_DOWNSTREAMS). The host owns the choice: it knows the fabric's routes, so which downstreams a packet can
+// be turned onto here.
+constexpr std::array<uint32_t, 3> LIVE_DOWNSTREAMS_BY_VC = {
+    NAMED_CT_ARG("VC0_LIVE_DOWNSTREAMS"),
+    NAMED_CT_ARG("VC1_LIVE_DOWNSTREAMS"),
+    NAMED_CT_ARG_OR("VC2_LIVE_DOWNSTREAMS", 0)};
 
 // Whether VC's forwards can use the destination preset of their forward buffer pair: no receiver channel here
 // forwards on VC (any_forwards_on_vc), or VC goes to the same downstreams as the VC that presets the pair (the lowest
@@ -72,7 +66,7 @@ constexpr bool shares_pair_destination() {
         return true;
     } else {
         constexpr size_t owner = lowest_bit(CommandBuffers::vcs_on_forward_pair(VC));
-        return live_downstreams<VC>() == live_downstreams<owner>();
+        return LIVE_DOWNSTREAMS_BY_VC[VC] == LIVE_DOWNSTREAMS_BY_VC[owner];
     }
 }
 // Whether VC's forwards go to one live downstream, the one its pair's preset holds (true where nothing forwards on VC).
@@ -81,7 +75,7 @@ constexpr bool has_one_destination() {
     if constexpr (!any_forwards_on_vc(VC)) {
         return true;
     } else {
-        return popcount(live_downstreams<VC>()) == 1 && shares_pair_destination<VC>();
+        return popcount(LIVE_DOWNSTREAMS_BY_VC[VC]) == 1 && shares_pair_destination<VC>();
     }
 }
 // Whether every VC forwarded on VC's forward buffer pair has one destination, the same (has_one_destination).
@@ -106,33 +100,13 @@ struct DownstreamTraits {
     // This router's local copy of entry ENTRY's free-slots register (the downstream credits it as it sends).
     template <size_t ENTRY>
     static constexpr uint32_t local_credit_stream = local_downstream_credit_streams[VC][ENTRY];
-    // The position the direction ranking gives entry ENTRY's sender channel for this router's traffic: VC's first
-    // forwarding position (VC0's channel 0 is its worker channel), plus this router's direction's compact index on the
-    // downstream; a 1D downstream has one forwarding channel. Only forwarding_position's check reads it.
-    template <size_t ENTRY>
-    static constexpr size_t ranked_forwarding_position() {
-        constexpr size_t first = VC == 0 ? 1 : VC == 1 ? VC1_FABRIC_POSITION_START : VC2_FABRIC_POSITION_START + 1;
-        if constexpr (is_2d) {
-            constexpr size_t facing = static_cast<size_t>(downstream_direction(ENTRY));
-            return first + compact_index_on(facing, static_cast<size_t>(my_direction));
-        } else {
-            return first;
-        }
-    }
     // Entry ENTRY's sender channel for traffic arriving from this router's direction, by its fabric position, as the
     // host placed it (DOWNSTREAM_SENDER_POSITIONS_BY_VC).
     template <size_t ENTRY>
     static constexpr size_t forwarding_position() {
         static_assert(ENTRY * downstream_sender_position_bits < 32, "the host packs the positions in one word");
-        constexpr size_t position =
-            (DOWNSTREAM_SENDER_POSITIONS_BY_VC[VC] >> (ENTRY * downstream_sender_position_bits)) &
-            ((1u << downstream_sender_position_bits) - 1);
-        // While every router of a fabric has the same sender layout, the host's placement is the direction ranking
-        // (ranked_forwarding_position). This check holds the host to it until routers' layouts differ, when it goes.
-        static_assert(
-            position == ranked_forwarding_position<ENTRY>(),
-            "the host's downstream sender position differs from the direction ranking");
-        return position;
+        return (DOWNSTREAM_SENDER_POSITIONS_BY_VC[VC] >> (ENTRY * downstream_sender_position_bits)) &
+               ((1u << downstream_sender_position_bits) - 1);
     }
     // That channel's free-slots register, on the downstream.
     template <size_t ENTRY>
@@ -239,7 +213,7 @@ struct FullPresetForwards {
 
     // After the opens: program the buffers with VC's one live downstream (every forwarding VC's: they share it).
     __attribute__((noinline)) static void preset(const DownstreamArgs& args) {
-        constexpr size_t entry = downstream_entry(lowest_bit(live_downstreams<VC>()));
+        constexpr size_t entry = downstream_entry(lowest_bit(LIVE_DOWNSTREAMS_BY_VC[VC]));
         if ((args.entries >> entry) & 1u) {
             constexpr uint8_t noc_vc = tt::tt_fabric::forward_noc_vc;
             const uint32_t dense = popcount(args.entries & ((1u << entry) - 1));  // entries below it with a downstream
@@ -418,7 +392,7 @@ struct Relay {
 template <size_t VC>
 struct Downstreams {
     using Traits = DownstreamTraits<VC>;
-    static constexpr uint32_t live = live_downstreams<VC>();
+    static constexpr uint32_t live = LIVE_DOWNSTREAMS_BY_VC[VC];
 
     std::array<DownstreamSenderChannelProgress, Traits::count> progress;  // by entry
     std::array<DownstreamLink, Traits::count> links;                      // by entry, set at init

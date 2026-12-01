@@ -86,10 +86,91 @@ private:
     bool is_2d_ = false;
 };
 
+bool is_cardinal(const Port& p) { return p.capability == EdgeCapability::INTRAMESH_CARDINAL; }
+
+class NarrowedRules : public WiringRules {
+public:
+    NarrowedRules(std::unique_ptr<WiringRules> base, std::map<MeshId, std::set<Transit>> used) :
+        base_(std::move(base)), used_(std::move(used)) {}
+
+    std::vector<Vc> vcs() const override { return base_->vcs(); }
+    bool carries(const Port& port, uint32_t vc) const override { return base_->carries(port, vc); }
+    bool has_worker(const Port& port, uint32_t vc) const override { return base_->has_worker(port, vc); }
+    bool has_receiver(const Port& port, uint32_t vc) const override { return base_->has_receiver(port, vc); }
+    bool folds_corners(MeshId mesh) const override { return base_->folds_corners(mesh); }
+
+    bool wires(const Port& in, const Port& out, uint32_t vc) const override {
+        if (!base_->wires(in, out, vc)) {
+            return false;
+        }
+        const auto used = used_.find(in.node.mesh_id);
+        if (vc != 0 || used == used_.end() || !is_cardinal(in) || !is_cardinal(out)) {
+            return true;
+        }
+        const bool turn = *in.direction != *out.direction && *in.direction != get_opposite_direction(*out.direction);
+        return !turn || used->second.contains(Transit{.ingress = in.direction, .egress = out.direction});
+    }
+
+private:
+    std::unique_ptr<WiringRules> base_;
+    std::map<MeshId, std::set<Transit>> used_;
+};
+
 }  // namespace
 
 std::unique_ptr<WiringRules> stock_wiring_rules(const std::vector<Port>& ports, const WiringOptions& options) {
     return std::make_unique<StockWiringRules>(ports, options);
+}
+
+std::map<MeshId, std::set<Transit>> transits_from_routes(const std::vector<Port>& ports, const RouteOracle& oracle) {
+    std::map<std::pair<FabricNodeId, PortDirection>, FabricNodeId> link;  // (chip, direction) -> neighbour
+    std::map<MeshId, std::set<FabricNodeId>> nodes;
+    std::set<MeshId> express;
+    for (const auto& p : ports) {
+        if (p.capability == EdgeCapability::INTRAMESH_EXPRESS) {
+            express.insert(p.node.mesh_id);
+        }
+        if (!is_cardinal(p)) {
+            continue;
+        }
+        nodes[p.node.mesh_id].insert(p.node);
+        if (p.plane == 0) {
+            link.emplace(std::pair{p.node, p.direction}, p.peer);
+        }
+    }
+
+    std::map<MeshId, std::set<Transit>> transits;
+    for (const auto& [mesh, members] : nodes) {
+        if (express.contains(mesh)) {
+            continue;
+        }
+        auto& used = transits[mesh];
+        // routes are per destination: a packet for `dst` leaves `at` the same way wherever it came from
+        for (const auto& dst : members) {
+            for (const auto& at : members) {
+                if (at == dst) {
+                    continue;
+                }
+                const auto leave = oracle.next_hop(at, dst);
+                TT_FATAL(leave.has_value(), "fabric graph: no next hop at {} toward {}", at, dst);
+                const auto next = link.find({at, *leave});
+                TT_FATAL(
+                    next != link.end(), "fabric graph: the route to {} leaves {} by a direction with no port", dst, at);
+                if (next->second == dst) {
+                    continue;
+                }
+                const auto onward = oracle.next_hop(next->second, dst);
+                TT_FATAL(onward.has_value(), "fabric graph: no next hop at {} toward {}", next->second, dst);
+                used.insert(Transit{.ingress = PortDirection{get_opposite_direction(**leave)}, .egress = *onward});
+            }
+        }
+    }
+    return transits;
+}
+
+std::unique_ptr<WiringRules> narrowed_to_routes(
+    std::unique_ptr<WiringRules> rules, std::map<MeshId, std::set<Transit>> used) {
+    return std::make_unique<NarrowedRules>(std::move(rules), std::move(used));
 }
 
 }  // namespace tt::tt_fabric::graph

@@ -121,19 +121,13 @@ uint32_t StaticSizedChannelConnectionWriterAdapter::get_packed_downstream_sender
     const uint32_t mask = this->downstream_edms_connected_by_vc_mask.at(vc_idx);
     uint32_t packed_positions = 0;
     for (size_t entry = 0; entry < num_entries; entry++) {
+        // No downstream router at an entry: the router never forwards to it, but its kernel still names a register
+        // for it at compile time. It keeps the VC's first position.
         uint32_t vc_relative_channel = 0;
         if ((mask & (1u << entry)) != 0) {
             const auto connected_channel = this->downstream_sender_vc_relative_channel_ids.at(vc_idx).at(entry);
             TT_FATAL(connected_channel.has_value(), "Missing downstream sender channel for downstream entry {}", entry);
             vc_relative_channel = static_cast<uint32_t>(*connected_channel);
-        } else {
-            // No downstream router here: the router never forwards to this entry, but its kernel still names a
-            // register for it at compile time. Give it the channel the direction ranking assigns.
-            const auto downstream_direction = this->is_2D_routing
-                                                  ? builder::direction_from_compact_index(this->my_direction, entry)
-                                                  : this->my_direction;
-            vc_relative_channel = builder::get_downstream_sender_channel_for_vc(
-                this->is_2D_routing, vc_idx, this->my_direction, downstream_direction);
         }
         const uint32_t position = vc_fabric_position_start + vc_relative_channel;
         TT_FATAL(

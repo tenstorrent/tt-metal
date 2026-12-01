@@ -1260,12 +1260,16 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     // shape, and optionally enable a terminal-only speedy receiver when the
     // host has already proven that the exact peer on this link is the
     // matching worker-only source router.
+    const Vc0TrimFastPathInfo vc0_trim_info = vc0_trim_fast_path_info_.value_or(Vc0TrimFastPathInfo{});
+    // One VC0 sender is the speedy path's worker-only router only while its receiver delivers and never forwards. A
+    // router that no producer forwards into also has one VC0 sender, and its receiver still forwards to the routers
+    // it is wired to, unless trimming has shown otherwise.
+    const bool single_sender_receiver_forwards = actual_sender_channels_vc0 == 1 && num_vc0_downstream_edms > 0 &&
+                                                 !vc0_trim_info.worker_only_nonforwarding &&
+                                                 !vc0_trim_info.enable_terminal_speedy_rx;
     const bool enable_speedy_vc0 =
-        !express_routing_enabled &&
-        vc0_speedy_path_enabled(
-            actual_sender_channels_vc0,
-            base_enable_deadlock_avoidance,
-            vc0_trim_fast_path_info_.value_or(Vc0TrimFastPathInfo{}));
+        !express_routing_enabled && !single_sender_receiver_forwards &&
+        vc0_speedy_path_enabled(actual_sender_channels_vc0, base_enable_deadlock_avoidance, vc0_trim_info);
 
     // ===== Build named compile-time args (all non-pool/channel-mapping args) =====
     std::unordered_map<std::string, uint32_t> named_args;
@@ -1374,6 +1378,19 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     named_args["ENABLE_RISC_CPU_DATA_CACHE"] = enable_risc_cpu_data_cache;
     named_args["VC0_DOWNSTREAM_EDM_SIZE"] = vc0_downstream_edm_size;
     named_args["VC1_DOWNSTREAM_EDM_SIZE"] = vc1_downstream_edm_size;
+    const auto live_downstreams_of = [&](uint32_t downstream_edm_size) {
+        return builder::live_downstream_mask(
+            this->direction_,
+            fabric_context.is_2D_routing_enabled(),
+            downstream_edm_size,
+            this->is_inter_mesh,
+            is_intramesh_router_on_edge);
+    };
+    named_args["VC0_LIVE_DOWNSTREAMS"] = live_downstreams_of(vc0_downstream_edm_size);
+    named_args["VC1_LIVE_DOWNSTREAMS"] = live_downstreams_of(vc1_downstream_edm_size);
+    if (vc2_forwards) {
+        named_args["VC2_LIVE_DOWNSTREAMS"] = live_downstreams_of(vc2_downstream_edm_size);
+    }
     named_args["ACTUAL_VC0_SENDER_CHANNELS"] = static_cast<uint32_t>(actual_sender_channels_vc0);
     named_args["ACTUAL_VC1_SENDER_CHANNELS"] = static_cast<uint32_t>(actual_sender_channels_vc1);
     named_args["ACTUAL_VC2_SENDER_CHANNELS"] = static_cast<uint32_t>(actual_sender_channels_vc2);
