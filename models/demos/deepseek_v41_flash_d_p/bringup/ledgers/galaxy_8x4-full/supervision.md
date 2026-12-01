@@ -1397,3 +1397,36 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   projections; ~0.57 ms a layer in 3-4 programs of 0.08-0.21 ms); column 11 is idle much longer counting the other ops
   capped to 11x10 (sparse_sdpa, rope, rms_norm, mhc_post stats, top-k): 37.5-38.8 ms single 8192, 26.5 single 5120,
   43.8 / 70.9 packed at 139k / 1M (packed gather regions already use 4.3 / 25.6 ms of it). Report results/C12.1_report.md.
+- 17:1x OWNER: "there are still exposed gathers, bring this to zero". Remaining at 4x2k 1M after GH.1: 4.7 ms in regions
+  (many 0.15-0.5 ms attention overruns: pieces sized to 1.6 ms cover vs 1.29-1.45 ms real compute; the L1-L2 area
+  ~1.6 ms) + ~1.1 ms of L8 / L14 rows sent serially. GE.1 (running) targets the overruns (pacing). The deadline-bound
+  part (source 2: ~10 ms of link time needed, ~7.4 ms of compute before layer 2) needs fewer bytes before that deadline:
+  queued GZ.1 after GE.1 (pending/GZ.1.yaml, applied when GE.1 stops; CL.1 then deps GZ.1 too): feasibility table, then
+  (a) queries to the history (distributed attention partials), (b) low-bit rows as served, (c) key sends ordering.
+- 17:2x OWNER: history is already 4-bit. Checked: history moves as bfp4 records, index keys as bfloat8_b (reference's 8-bit indexer keys): GZ.1 option (b) dropped; added (d) score keys where they live, send only the top-k rows.
+- 17:4x OWNER (the download-manager intent): on every 110-core matmul the other 10 cores download what is needed next
+  until the matmul is done; a semaphore pauses it. Checked GE.1's code in progress: aligned (native op: engine on the
+  gather column walks a chunk table with persistent cursors, quantum-at-a-time, control word RUN / BACK-OFF / STOP from
+  a one-core signal program after compute steps; drain at deadlines). Gap: its windows are the gather_hide regions;
+  note OV-105 asks for every 11x10 matmul phase of every layer, MoE paused, signal cost minimal, and a per-layer
+  coverage report. Not aborted (aligned infrastructure, ~40 min in); checked at its gate. Single requests: the owner's
+  "every matmul" includes them -> GS.1 (engine on the single path, port to model_bringup) queued after GE.1, pending.
+- 18:0x OWNER: selected-rows / query sends need the indexer first, so they are on the critical path: gather all and hide. Agreed; GZ.1 rewritten (pending) around per-consumer deadlines (keys before the indexer score, history only before sparse_sdpa) and the indexer score as a window (not a gather_hide region today: only its top-k is); options (a) queries-to-history and (d) top-k rows dropped. Note OV-106 (GE.1, GZ.1).
+- 19:0x-19:3x GE.1 attempt 1 (native op ttnn.bringup.gather_engine: engine on column 11, persistent cursors, 60 us
+  quanta, RUN / BACK-OFF / STOP signal, drains at deadlines). Its agent sat ~40 min in its own wait loop (`pgrep -f
+  "gate GE.1"` matched the loop's own shell); I killed only that loop (pid 533393); the attempt then ended. Its gate
+  check (18:29, rc 1): exposed gathers off -> on 0.82 -> 0.74 (4x2k 131k), 2.85 -> 1.28 (786k), 5.51 -> 2.40 (1M),
+  3.48 -> 1.28 (4x1792s 786k); walls -0.78 (131k, worse) / +0.86 / +1.61 / +0.17 ms; outputs identical (0 of 21 layers);
+  0 builds. FAILs: ge_compute_worse = 3 (MY metric used the rt profiler: K-83 mis-booking under two sub-devices; the
+  stamps say ~+0.3 ms real compute cost at 1M, a second load +0.62 profiled) and ge_region_types_measured = 2 (row 0
+  beside a projection is not measurable: no matmul takes an offset grid). Placement: column 11 (row 0 +6 % alone, no
+  better beside compute). KNOWLEDGE CONTRADICTED DS41-286 (column 11 not slow for owned-style sends: 30.9 vs 32.9 GB/s);
+  orchestrator problem: README missing '## How to call'.
+- results/GE.1_report.md was missing: the agent's own killed `gate --check` had removed it (F300 keeps it in memory
+  only). Rebuilt byte-exact from the transcript (its Write + its one edit) and put back. Framework F315 (selftest):
+  saved reports persist on disk until restored; any gate restores a missing one.
+- Decisions (paused before attempt 2): column 11; gate ge_region_types_measured >= 2; ge_compute_worse judged on the
+  device-clock stamps (rt profile diagnostic); NEW ge_wall_worse == 0 with 262k / 524k cells: no rung may get worse
+  (131k lost 0.78 ms to the engine's host calls; if needed the engine is chosen per chunk from the longest segment's
+  history, both paths built at warm-up); README section. Wider coverage moved to GZ.1 (OV-105 / OV-106 closed -> OV-107).
+  Applied GS.1 and GZ.1 (pending files) before CL.1: GE.1 -> GS.1 -> GZ.1 -> CL.1. validate: valid.

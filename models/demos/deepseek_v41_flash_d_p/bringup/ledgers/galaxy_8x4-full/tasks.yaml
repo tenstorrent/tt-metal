@@ -971,7 +971,30 @@ tasks:
       - on), ge_compute_worse (number of cells where on''s device median exceeds off''s median by more than off''s p90 - median),
       ge_output_mismatch (layer outputs off vs on differing). Keep the engine on by default if exposed gathers and walls drop
       without the compute getting worse. Report results/GE.1_report.md: design as built, per-region before / after, placement
-      table, walls per rung, core map (cores running matmul at once <= 110), host us a chunk for the table build.'
+      table, walls per rung, core map (cores running matmul at once <= 110), host us a chunk for the table build.
+
+
+      OVERSEER 2026-12-01 after attempt 1 (its measurements stand; do not redo the design): (1) placement decided: column
+      11
+
+      (row 0 ~6 % faster alone, no faster beside compute; projections cannot run off (0, 0)); ge_region_types_measured needs
+
+      >= 2. (2) ge_compute_worse from the device-clock stamps of the regions'' compute spans (median, worst chip, on vs off,
+
+      worse = on median > off median + off p90 - median), the rt-profiled sections only as a diagnostic (K-83: two
+
+      sub-devices mis-book). (3) No rung may get worse: attempt 1 measured 4x2k 131k walls -0.78 ms (the engine''s host calls).
+
+      Add 4x2k 262144 and 524288 cells; record ge_wall_worse = cells whose on wall median exceeds off''s by more than off''s
+
+      p90 - median (gate == 0). If the engine only pays at long histories, choose it per chunk from runtime data (e.g. the
+
+      chunk''s longest segment history against a threshold setting, both paths built at warm-up, no program build per chunk)
+
+      so short histories keep GH.1''s plan. (4) README ''## How to call'' (the bring-up ops check). Wider coverage (every
+      matmul
+
+      window, per-consumer deadlines, the indexer score as a window) is GZ.1''s, not this task''s.'
   gate:
     cmd: cmake --build build --target install && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on
       DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on
@@ -997,7 +1020,125 @@ tasks:
       ge_wall_gain_ms_p1024000: '> 0'
       ge_compute_worse: == 0
       ge_output_mismatch: == 0
-      ge_region_types_measured: '>= 3'
+      ge_region_types_measured: '>= 2'
+      cross_branch_mismatch_*: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+      ladder_lanes4x2k_tok_s_p*: '> 0'
+      ladder_lanes4x1792s_tok_s_p*: '> 0'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+      ge_wall_worse: == 0
+- id: GS.1
+  title: 'OWNER 2026-12-01: the download manager on single requests too: the single path''s serial history all-gather (0.95
+    ms at 139k, 4.9 ms at 1M, 8192 chunk) runs on the 10 idle cores beside every 110-core matmul (GE.1''s engine), then the
+    same change on model_bringup'
+  step: perf
+  role: perf
+  precheck: false
+  device: true
+  ab_mode: none
+  deps:
+  - GE.1
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - ttnn/ttnn/bringup/gather_engine_ttnn
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GS.1_report.md
+  brief:
+    prior_work: 'results/C12.1_report.md (single requests: the serial history all-gather at layer 1 (engram_rows section)
+      0.95 ms at 139k, 4.89 at 1M (8192 chunk), 0.90 / 4.50 (5120); readers L2 / L8 / L14; column-idle time before them ~3.8
+      / 11.4 / 11.2 ms; realistic saving 3.2-3.9 ms at 1M, the 1M chunk is device-bound); results/GE.1_report.md (the engine,
+      its windows, signal cost); tests/test_cross_branch.py.'
+    details: 'OWNER 2026-12-01: the download manager runs on every 110-core matmul, single requests included. Use GE.1''s
+      engine (ttnn.bringup.gather_engine) for the single path''s history gather: the gather column downloads the KV sources''
+      histories beside the matmul phases before their readers (L2 / L8 / L14), pauses across full-grid steps (MoE: not touched)
+      and back-off steps, drains at each reader. Pure data movement: single requests stay BIT-IDENTICAL to model_bringup (cross-branch
+      unit, every layer output and served record). Call-time switch (e.g. SINGLE_GATHER_ENGINE), off / on in one load: single
+      8192 and 5120 at 139264, 524288, 1024000: device ms (slowest chip, median of several profiled runs), unprofiled walls
+      (median of >= 10), the history gather''s exposed time by device-clock stamps. Keep on by default if walls and device
+      time drop at long context and nothing gets worse at short context. Then the same change on model_bringup: git worktree
+      at /scratch/$USER/gs1/tt-metal on dnijemcevic/model_bringup, apply, build, its 5120 cross-branch (CROSS_LABEL=mb_gs1_5120
+      CROSS_REF_LABEL=mb_p9_5120, mismatch 0) and its 5120 ladder at the same rungs, commit on dnijemcevic/model_bringup,
+      REMOVE the worktree. Report results/GS.1_report.md: per branch and rung before / after.'
+  gate:
+    cmd: BRINGUP_CHUNK=8192 CROSS_LABEL=bt_gs1_8192 CROSS_REF_LABEL=final_bt_8192 scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_CHUNK=8192 DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident
+      BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode SKIP_POS=51200,131072,139264,262144,524288,786432,1024000 scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py && BRINGUP_CHUNK=8192 DS41_POS_DYNAMIC=on
+      DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all
+      --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+    metrics:
+      cross_branch_mismatch_*: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+      steady_tok_s_p*: '> 0'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+- id: GZ.1
+  title: 'OWNER 2026-12-01: packed exposed gathers to zero: the deadline-bound remainder (source 2 at long histories needs
+    ~10 ms of link time before layer 2, only ~7.4 ms of compute runs there): design and measure the options that move fewer
+    bytes before that deadline'
+  step: perf
+  role: perf
+  precheck: false
+  device: true
+  ab_mode: none
+  deps:
+  - GS.1
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - models/demos/deepseek_v41_flash_d_p/reference
+  - ttnn/ttnn/bringup
+  - ttnn/cpp/ttnn/operations/experimental
+  - ttnn/cpp/ttnn-nanobind
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GZ.1_report.md
+  brief:
+    prior_work: 'results/GH.1_report.md (joint plan; at 4x2k 1M: regions 4.7 ms exposed + ~1.1 ms of L8 / L14 rows sent serially;
+      source 2 (layer 2''s compressed history 7.3 ms est + its key sends 2.8 ms) needs ~10 ms of link time and only ~7.4 ms
+      of compute runs before layer 2''s reader: attn 0, the decodes, the window-only attn 1, top-k 2; the owned send is link-bound,
+      ~24 MB/ms a chip, 2 links a direction = the fabric''s maximum, as fast beside DRAM steps as alone); results/GE.1_report.md
+      (the device engine: what pacing recovered); results/C12.1_report.md. OWNER: do not touch the MoE (no MoE regions as
+      cover: heavily packed already).'
+    details: 'OWNER 2026-12-01: the packed exposed gathers go to ZERO by gathering ALL of the history and keys and hiding
+      it (nothing query-dependent: a send of selected rows or of queries needs the indexer / the queries first, so it sits
+      on the critical path and cannot be hidden; owner). What GE.1 did not hide is a deadline problem. Step 1 (CPU / analysis
+      from the stamps and plans GH.1 / GE.1 recorded): per source and rung (4x2k, 4x1792s at 262k, 524k, 786k, 1M), the bytes
+      each segment''s owned chips must receive before EACH CONSUMER (index keys before the indexer score; compressed KV history
+      only before sparse_sdpa, after the score and top-k), against the 11x10 compute that runs before that consumer (every
+      matmul / attention / indexer-score phase; MoE excluded: full grid, not touched): which deadlines are infeasible and
+      by how much. Step 2: close each gap by gathering earlier or beside more compute, e.g. (a) the indexer score as a window
+      (not a gather_hide region today; ms-scale at 1M on each source layer): keys first, the history during the score; (b)
+      the history pieces ordered by their real consumer (sparse_sdpa) so keys never wait behind history; (c) the first source''s
+      sends from the chunk''s first op (embedding, layer 0) on; (d) anything else the numbers point to that keeps all data
+      movement query-independent. No smaller formats (history already bfp4, keys bfloat8_b = the reference''s). Single requests
+      unchanged (bit-identical to model_bringup); serving rules hold (no host tables per chunk, no program builds per layout,
+      the model does not know the next chunk). Each change behind a call-time switch, off / on in one load; keep on by default
+      what brings the exposed gathers (device-clock stamps, median of >= 10) toward 0 and lowers the packed walls (median
+      of many) without the compute getting worse; outputs bit-identical (data movement only). Report results/GZ.1_report.md:
+      the feasibility table before / after, the remaining exposure per rung and why.'
+  gate:
+    cmd: BRINGUP_CHUNK=8192 CROSS_LABEL=bt_gz1_8192 CROSS_REF_LABEL=final_bt_8192 scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on
+      DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,139264,262144,524288,786432,1024000
+      LADDER_CASES=4x2k,4x1792s scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+    metrics:
       cross_branch_mismatch_*: == 0
       cross_branch_repeat_mismatch_*: == 0
       cross_branch_compared_*: '> 0'
@@ -1017,6 +1158,8 @@ tasks:
   deps:
   - GH.1
   - GE.1
+  - GS.1
+  - GZ.1
   paths:
   - models/demos/moe_block
   - models/demos/moe_block_main

@@ -1093,6 +1093,46 @@ notes:
   t: '2026-12-01T16:58:00'
   text: 'The overseer stopped attempt 2 (perf): C12.1 gate definition bug (overseer''s): the gate tested results/C12.1_report.md,
     which the gate removes before it runs (F292/F300). Attempt 1''s work stands; the overseer fixes the gate and runs it.'
+- id: OV-105
+  tasks:
+  - GE.1
+  status: closed
+  t: '2026-12-01T17:35:14'
+  text: 'OWNER 2026-12-01 (the intent of the download manager): on EVERY matmul that runs on the 110 cores, the remaining
+    10 cores download whatever is needed next until the matmul cores are done; then the compute side signals a semaphore
+    and the download pauses; it resumes at the next matmul. So the engine''s windows are every 11x10 matmul / projection
+    phase of every layer (not only the regions GH.1 happened to plan), paused across anything that needs the full grid (the
+    MoE: not touched) and across steps flagged back-off. The pause / resume signal should cost no extra host work and as
+    little dispatch as possible (fused into the compute''s end where an op allows it; else the one-core signal program).
+    Report which matmul phases carry a window, per layer, and the share of matmul time the engine actually downloaded in.'
+  closed: '2026-12-01T19:15:35'
+  why_closed: moved to GZ.1 (wider coverage after GE.1's engine); GE.1 attempt 2 is narrow
+- id: OV-106
+  tasks:
+  - GE.1
+  - GZ.1
+  status: closed
+  t: '2026-12-01T17:59:49'
+  text: 'OWNER 2026-12-01: gather ALL and hide it; nothing query-dependent (selected-rows sends, query shipping) is acceptable:
+    it sits on the critical path. Overseer lead (check it): deadlines are per CONSUMER, not per layer: a source''s index
+    keys are needed before its indexer SCORE, its compressed KV history only before its sparse_sdpa (after the score and
+    top-k). The packed indexer score (ring_indexer_score_dsa, 11x10, PB.KR; ms-scale at 1M on each source layer, C12.1 /
+    HG.1: indexer 4-24 ms a chunk) is NOT a gather_hide region today (only its top-k is), so layer 2''s history (7.3 ms
+    est at 1M) has the score''s whole duration as extra cover. Make the score a window (keys first, then history during
+    the score), measure whether the source-2 deficit at 1M (~10 ms of sends vs ~7.4 ms of cover counted today) disappears.'
+  closed: '2026-12-01T19:15:36'
+  why_closed: moved to GZ.1 as one note
+- id: OV-107
+  tasks:
+  - GZ.1
+  status: open
+  t: '2026-12-01T19:15:36'
+  text: 'OWNER 2026-12-01 (from OV-105 / OV-106): the download manager''s intent: on EVERY 11x10 matmul / projection / attention
+    / indexer-score phase of every layer the 10 gather cores download what is needed next and pause when the compute ends
+    (MoE: full grid, not touched). Gather ALL (nothing query-dependent: it would sit on the critical path). Deadlines per
+    CONSUMER: index keys before the indexer score, the compressed KV history only before sparse_sdpa; the indexer score
+    is not a window today. Report which phases carry a window, per layer, and the share of 11x10 compute time the engine
+    downloaded in.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'

@@ -3057,3 +3057,12 @@ a test rewrote is the test's. Selftest: test_waste_fixes.py::test_an_agents_repo
 - Fix: `Ledger.validate` names a not-passed task whose gate cmd mentions results/<own id>_ without running a pytest.
   The honest form: the test that writes the report, then `test -s` (C12.1 now does that).
 - Selftest: selftest/test_tasks_archive.py::test_validate_refuses_a_gate_that_only_checks_its_own_report.
+
+## F315 (2026-12-01, DeepSeek-V4.1 GE.1): a killed gate no longer loses the agent's results/<task>_*.md
+- Symptom: GE.1's agent ran `gate GE.1 --check`; F292 / F300 removed results/GE.1_report.md for the run and kept it
+  only in memory; the check was killed with the agent's shell, so the report was gone (the overseer rebuilt it from the
+  agent's transcript: its Write plus one edit).
+- Fix: run_gate also writes each saved report to <ledger>/.gate_saved/ (git-ignored) before removing it, drops the
+  copy after its F300 restore, and every gate first restores any saved copy whose report is missing
+  (gate.restore_saved_reports). A report rewritten since wins over its stale copy.
+- Selftest: selftest/test_gate_report_kill.py.

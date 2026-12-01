@@ -1391,6 +1391,42 @@ def delta_status(spec: Spec, ledger: Ledger, tid: str) -> list[tuple[str, str]]:
     return out
 
 
+# F315 (2026-12-01, DeepSeek-V4.1 GE.1): F300 keeps an agent's results/<task>_*.md in memory while the gate runs and
+# puts it back at the end; a gate killed in between (the agent's own `gate --check`, killed with its shell) lost the
+# report. The copy is also written to <ledger>/.gate_saved/ (git-ignored: under the ledger's .gitignore) and put back by
+# the next gate of any task, or by `restore_saved_reports`, whenever the report itself is missing.
+def _saved_dir(ledger: Ledger) -> Path:
+    return ledger.dir / ".gate_saved"
+
+
+def _save_report_copy(ledger: Ledger, out: Path) -> None:
+    d = _saved_dir(ledger)
+    d.mkdir(parents=True, exist_ok=True)
+    ignore = ledger.dir / ".gitignore"
+    lines = ignore.read_text().splitlines() if ignore.exists() else []
+    if ".gate_saved/" not in lines:
+        ignore.write_text("\n".join(lines + [".gate_saved/"]) + "\n")
+    (d / out.name).write_bytes(out.read_bytes())
+
+
+def _drop_report_copy(ledger: Ledger, out: Path) -> None:
+    (_saved_dir(ledger) / out.name).unlink(missing_ok=True)
+
+
+def restore_saved_reports(ledger: Ledger) -> list[Path]:
+    """F315: put back every saved report whose results file is missing (a gate was killed before its restore);
+    returns the restored paths. A report that exists (rewritten since) wins; its stale copy is dropped."""
+    d = _saved_dir(ledger)
+    out = []
+    for c in sorted(d.glob("*.md")) if d.is_dir() else []:
+        target = ledger.results_dir / c.name
+        if not target.exists():
+            target.write_bytes(c.read_bytes())
+            out.append(target)
+        c.unlink(missing_ok=True)
+    return out
+
+
 def run_gate(
     spec: Spec,
     ledger: Ledger,
@@ -1464,12 +1500,15 @@ def run_gate(
     results_dir = ledger.results_dir if (record or check) else spec.run_dir(run_name(ledger)) / "validation" / tid
     M.reset(tid, results_dir)
     saved_reports: dict[Path, bytes] = {}  # F300: an agent's report table the gate does not rewrite survives it
+    if results_dir == ledger.results_dir:
+        restore_saved_reports(ledger)  # F315: a gate killed before its F300 restore left its saved copies here
     for out in (
         gate_outputs(ledger, task) if results_dir == ledger.results_dir else ()
     ):  # F55: only what this gate writes now counts
         if out.name != f"{tid}.json":
             if out.suffix == ".md" and out.exists():
                 saved_reports[out] = out.read_bytes()
+                _save_report_copy(ledger, out)  # F315: on disk too, so a killed gate loses nothing
             out.unlink(missing_ok=True)
     if record:
         ledger.update(tid, status="RUNNING", started=now())
@@ -1540,6 +1579,7 @@ def run_gate(
     for p, b in saved_reports.items():
         if not p.exists():
             p.write_bytes(b)
+        _drop_report_copy(ledger, p)
     res = GateResult(tid, verdict, rc, head + lines + [f"  MISSING artifact {a}" for a in missing], log, None, dur)
     res.reused = reused
     if record or check:  # FIX.31: the supervisor's watch wakes on a gate's result, whoever ran it
