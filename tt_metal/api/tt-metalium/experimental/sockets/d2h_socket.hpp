@@ -153,6 +153,10 @@ public:
      * performs and writes the socket metadata directly to `external_config.address`
      * on the sender core. Intended for callers that need their sender-core L1 to
      * be off-allocator (e.g. cores not present in the L1 bank table).
+     *
+     * The metadata write does not go through a command queue, so every earlier write
+     * into the region (e.g. a queued buffer write) must have completed before the
+     * socket is constructed.
      */
     D2HSocket(
         const std::shared_ptr<MeshDevice>& mesh_device,

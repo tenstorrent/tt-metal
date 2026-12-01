@@ -159,6 +159,10 @@ public:
      * memory as in the standard constructor. The socket exports like a standard one, and a connector attaches to it
      * through connect() or connect_from_descriptor().
      *
+     * The constructor writes the socket's metadata into the config region directly, not through a command queue, so
+     * every earlier write into either region (e.g. a queued buffer write) must have completed before the socket is
+     * constructed.
+     *
      * All ranks sharing the mesh must construct the socket, with the same arguments. Only the rank owning recv_core
      * maps host memory and may write or export the socket.
      *

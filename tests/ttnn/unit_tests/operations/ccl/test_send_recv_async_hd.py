@@ -707,18 +707,19 @@ def _round_up(value, alignment):
 def _reserve_l1(mesh_device, core_coord, num_bytes):
     """Reserves ``num_bytes`` of L1 on ``core_coord`` of every device, as a one-core sharded tensor.
 
-    Returns the tensor, which keeps the region reserved while it lives, and the region's L1 address.
+    Returns the tensor, which keeps the region reserved while it lives, and the region's L1 address. The tensor is
+    allocated, not written: a queued write into the region could land after the socket's own writes there.
     """
     num_words = num_bytes // 4
     shard_spec = ttnn.ShardSpec(
         ttnn.CoreRangeSet({ttnn.CoreRange(core_coord, core_coord)}), [1, num_words], ttnn.ShardOrientation.ROW_MAJOR
     )
-    tensor = ttnn.from_torch(
-        torch.zeros((1, num_words), dtype=torch.int32),
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        device=mesh_device,
-        memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec),
+    tensor = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, num_words]),
+        ttnn.uint32,
+        ttnn.ROW_MAJOR_LAYOUT,
+        mesh_device,
+        ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec),
     )
     return tensor, tensor.buffer_address()
 

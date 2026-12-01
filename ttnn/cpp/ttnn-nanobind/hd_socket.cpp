@@ -149,6 +149,11 @@ void py_module_types(nb::module_& mod) {
                 are the caller's regions in ``l1``, so nothing is allocated on the device. In DEVICE_PULL the FIFO
                 lives in pinned host memory as in the standard constructor. The socket exports like a standard one.
 
+                The constructor writes the socket's metadata into the config region directly, not through a command
+                queue, so every earlier write into either region must have completed first: reserve the regions
+                without writing them (e.g. ``ttnn.allocate_tensor_on_device``), or synchronize the device after
+                writing them.
+
                 All ranks sharing the mesh must construct the socket, with the same arguments. Only the rank owning
                 recv_core may write or export it.
 
@@ -410,6 +415,10 @@ void py_module_types(nb::module_& mod) {
                 Behaves as the standard constructor, except that the config buffer is the caller's region, so
                 nothing is allocated on the device. The data FIFO is pinned host memory as in the standard
                 constructor.
+
+                The constructor writes the socket's metadata into the config region directly, not through a command
+                queue, so every earlier write into the region must have completed first: reserve it without writing
+                it (e.g. ``ttnn.allocate_tensor_on_device``), or synchronize the device after writing it.
 
                 Args:
                     mesh_device (MeshDevice): The mesh device containing the sender core.
