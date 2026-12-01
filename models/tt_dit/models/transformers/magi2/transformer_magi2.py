@@ -1,0 +1,434 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""MAGI-2 preview DiT modules (SandAI-org/MAGI-2-preview @ f68a0f9, `inference/model/magi2_preview.py`): attention
+with sinks and output gate, dense swiglu7 MLP, multi-head MoE layer, the 4-stream mHC residual, one transformer layer,
+and the pre / post adapters. State dicts are the reference modules' own (`load_torch_state_dict`, strict).
+
+Mesh (see `layers_magi2.py`): rows over the sequence-parallel axis, attention heads (24 -> 6 per device) and the MoE's
+12 heads (-> 3 per device) over the tensor-parallel axis, and each MoE head's 256 experts over the sequence-parallel
+axis (32 per device): every device routes its own rows, gathers its head group's rows from the ring, runs its 32
+experts densely on all of them, and a reduce-scatter sums the expert groups and returns each device its rows.
+
+Precision follows the reference: residual streams bf16; mHC norm, projections, Sinkhorn and the stream mixes in fp32
+rounded to bf16 where the reference rounds; q / k norm and RoPE fp32, attention bf16; linears bf16 in, fp32 accumulate.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+import ttnn
+
+from ....layers.module import Module, ModuleList, Parameter
+from .layers_magi2 import (
+    MagiLinear,
+    MeshLayout,
+    MultiModalityRMSNorm,
+    PartialRope,
+    deinterleave_perm,
+    head_gate_expand,
+    hifi4,
+    merge_heads,
+    sdpa_setup,
+    select_rows,
+    split_heads,
+    swiglu7,
+    to_bf16,
+    to_f32,
+)
+from .ops_magi2 import MHCSinkhorn, ring_attention_with_sink, sink_tensor
+
+HIDDEN, HEAD_DIM, HEADS = 3072, 128, 24
+MHC_STREAMS = 4
+MM_LAYERS = (0, 1, 38, 39)
+MOE_LAYERS = range(2, 38)
+
+
+class PreviewAttention(Module):
+    """`Attention`: pre-norm, q / k / v and per-head gate projections, per-head q / k RMSNorm (fp32), RoPE on dims
+    0-95, full non-causal ring attention with one sink logit per head, out * sigmoid(gate), output projection."""
+
+    def __init__(self, layout: MeshLayout, *, num_modality: int, q_chunk: int = 256, k_chunk: int = 512):
+        super().__init__()
+        self.layout, self.num_modality = layout, num_modality
+        self.local_heads = HEADS // layout.tp
+        dev = layout.mesh_device
+        self.pre_norm = MultiModalityRMSNorm(HIDDEN, num_modality=num_modality, mesh_device=dev)
+        self.linear_qkv = MagiLinear(HIDDEN, 3 * HIDDEN, layout=layout, mode="col", num_modality=num_modality,
+                                     segments=[HIDDEN] * 3)  # fmt: skip
+        self.linear_g = MagiLinear(HIDDEN, HEADS, layout=layout, mode="col", num_modality=num_modality)
+        self.linear_proj = MagiLinear(HIDDEN, HIDDEN, layout=layout, mode="row", num_modality=num_modality)
+        self.q_norm = MultiModalityRMSNorm(HEAD_DIM, num_modality=num_modality, mesh_device=dev)
+        self.k_norm = MultiModalityRMSNorm(HEAD_DIM, num_modality=num_modality, mesh_device=dev)
+        self.scale = HEAD_DIM**-0.5
+        self.sink = None
+        self.gate_expand = head_gate_expand(self.linear_g.local_out, HEAD_DIM, layout)
+        self.gate_expand = ttnn.slice(self.gate_expand, [0, 0, 0, 0], [1, 1, self.linear_g.local_out,
+                                                                        self.local_heads * HEAD_DIM])  # fmt: skip
+        self.program_config, self.sdpa_compute, self.ccl_offset = sdpa_setup(
+            dev, q_chunk=q_chunk, k_chunk=k_chunk, reserve="row"
+        )
+        self.compute = hifi4(dev)
+
+    def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
+        sinks = state.pop("sinks", None)
+        if sinks is not None:
+            self.sink = sink_tensor(sinks.float().view(-1), self.scale, self.layout.mesh_device, self.layout.tp_axis)
+
+    def forward(self, x: ttnn.Tensor, rope: PartialRope, masks: list[ttnn.Tensor], logical_n: int) -> ttnn.Tensor:
+        """x [1, 1, R, 3072] bf16 (this device's rows) -> [1, 1, R, 3072] bf16 (summed over the TP axis)."""
+        assert self.sink is not None, "load_torch_state_dict first"
+        m = masks if self.num_modality > 1 else None
+        hl = self.local_heads
+        x = to_bf16(self.pre_norm(x, m))
+        g = self.linear_g(x, m)
+        qkv = self.linear_qkv(x, m)
+        r = qkv.shape[2]
+        w = hl * HEAD_DIM
+        q, k, v = (split_heads(ttnn.slice(qkv, [0, 0, 0, i * w], [1, 1, r, (i + 1) * w]), hl, HEAD_DIM)
+                   for i in range(3))  # fmt: skip
+        q = to_bf16(rope(self.q_norm(q, m)))
+        k = to_bf16(rope(self.k_norm(k, m)))
+        out = ring_attention_with_sink(
+            q, k, v, self.sink, ccl_manager=self.layout.ccl_manager, sp_axis=self.layout.sp_axis, logical_n=logical_n,
+            scale=self.scale, program_config=self.program_config, compute_kernel_config=self.sdpa_compute,
+            ccl_core_grid_offset=self.ccl_offset,
+        )  # fmt: skip
+        gate = ttnn.matmul(g, self.gate_expand, dtype=ttnn.float32, compute_kernel_config=self.compute)
+        out = to_bf16(ttnn.multiply(to_f32(merge_heads(out)), ttnn.sigmoid(gate)))
+        return to_bf16(self.layout.all_reduce(self.linear_proj(out, m)))
+
+
+class PreviewMLP(Module):
+    """`MLP` (layers 0, 1, 38, 39): pre-norm, up/gate projection (interleaved gate / linear columns, de-interleaved at
+    load), swiglu7, down projection. Intermediate 8192 split over the TP axis."""
+
+    def __init__(self, layout: MeshLayout, *, num_modality: int, intermediate: int = 8192):
+        super().__init__()
+        self.layout, self.num_modality, self.inter = layout, num_modality, intermediate
+        self.pre_norm = MultiModalityRMSNorm(HIDDEN, num_modality=num_modality, mesh_device=layout.mesh_device)
+        self.up_gate_proj = MagiLinear(HIDDEN, 2 * intermediate, layout=layout, mode="col", num_modality=num_modality,
+                                       segments=[intermediate] * 2, out_perm=deinterleave_perm(2 * intermediate))  # fmt: skip
+        self.down_proj = MagiLinear(intermediate, HIDDEN, layout=layout, mode="row", num_modality=num_modality)
+
+    def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
+        m = masks if self.num_modality > 1 else None
+        x = to_bf16(self.pre_norm(x, m))
+        h = self.up_gate_proj(x, m)
+        half = h.shape[-1] // 2
+        g = ttnn.slice(h, [0, 0, 0, 0], [1, 1, h.shape[2], half])
+        u = ttnn.slice(h, [0, 0, 0, half], [1, 1, h.shape[2], 2 * half])
+        h = to_bf16(swiglu7(to_bf16(g), to_bf16(u)))
+        return to_bf16(self.layout.all_reduce(self.down_proj(h, m)))
+
+
+class CoreMultiHeadMoE(Module):
+    """`CoreMultiHeadMoE`: 12 heads x 256 experts (256 -> 1280 -> 256), sigmoid router with expert bias, top-6,
+    L1-normalised, x4.9. Heads over the TP axis, each head's experts over the SP axis (see the module docstring).
+    Router logits as an exact fp32 multiply-accumulate (stage 1b: ttnn.matmul's ~2^-12 rounding flips top-6 choices).
+    Experts run densely (all of a device's 32 experts on all rows of its head group), in row chunks."""
+
+    def __init__(self, layout: MeshLayout, *, num_heads: int = 12, num_experts: int = 256, d: int = 256,
+                 inter: int = 1280, top_k: int = 6, route_scale: float = 4.9, row_chunk: int = 2048):  # fmt: skip
+        super().__init__()
+        self.layout = layout
+        self.num_heads, self.num_experts, self.d, self.inter = num_heads, num_experts, d, inter
+        self.top_k, self.route_scale, self.row_chunk = top_k, route_scale, row_chunk
+        tp, sp = layout.tp, layout.sp
+        assert num_heads % tp == 0 and num_experts % sp == 0
+        self.local_heads, self.local_experts = num_heads // tp, num_experts // sp
+        dev, ta, sa = layout.mesh_device, layout.tp_axis, layout.sp_axis
+        ec = self.local_experts
+        # gate [H, d, E] per head group; expert weights [H, sp, d, ec * I] (gate, up) and [H, sp, ec * I, d] (down).
+        self.gate = Parameter(total_shape=[num_heads, d, num_experts], mesh_axes=[ta, None, None], device=dev,
+                              dtype=ttnn.float32)  # fmt: skip
+        self.expert_bias = Parameter(total_shape=[num_heads, 1, num_experts], mesh_axes=[ta, None, None],
+                                     device=dev, dtype=ttnn.float32)  # fmt: skip
+        self.w_gate = Parameter(total_shape=[num_heads, sp, d, ec * inter], mesh_axes=[ta, sa, None, None], device=dev)
+        self.w_up = Parameter(total_shape=[num_heads, sp, d, ec * inter], mesh_axes=[ta, sa, None, None], device=dev)
+        self.w_down = Parameter(total_shape=[num_heads, sp, ec * inter, d], mesh_axes=[ta, sa, None, None], device=dev)
+        # Per device: [E, ec * I] 0/1 that picks this device's ec experts' routing weights and broadcasts each over
+        # its I hidden columns.
+        sel = torch.zeros(sp, num_experts, ec * inter)
+        for s in range(sp):
+            for j in range(ec):
+                sel[s, s * ec + j, j * inter : (j + 1) * inter] = 1.0
+        mapper = [None, None]
+        mapper[sa] = 1
+        self.select = ttnn.from_torch(sel.view(1, sp, num_experts, ec * inter), dtype=ttnn.bfloat16,
+                                      layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                      mesh_mapper=ttnn.ShardTensor2dMesh(dev, mesh_shape=tuple(dev.shape), dims=mapper))  # fmt: skip
+        self.iota = layout.replicated(torch.arange(num_experts, dtype=torch.float32).view(1, 1, 1, num_experts))
+        self.compute = hifi4(dev)
+
+    def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
+        h, e, d, i, sp = self.num_heads, self.num_experts, self.d, self.inter, self.layout.sp
+        ec = self.local_experts
+        if "gate" in state:
+            state["gate"] = state["gate"].float().view(h, e, d).transpose(1, 2).contiguous()
+        if "router.expert_bias" in state:
+            state["expert_bias"] = state.pop("router.expert_bias").float().view(h, 1, e)
+        state.pop("router.expert_bias_ema", None)
+        for name, key in (("W_gate", "w_gate"), ("W_up", "w_up")):
+            if name in state:  # [H*E, d, I] -> [H, sp, d, ec*I]
+                w = state.pop(name).view(h, sp, ec, d, i).permute(0, 1, 3, 2, 4)
+                state[key] = w.reshape(h, sp, d, ec * i)
+        if "W_down" in state:  # [H*E, I, d] -> [H, sp, ec*I, d]
+            state["w_down"] = state.pop("W_down").view(h, sp, ec * i, d)
+
+    def route(self, x_heads: ttnn.Tensor) -> ttnn.Tensor:
+        """x_heads [1, h, S, d] bf16 -> dense routing weights [1, h, S, E] fp32 (zero off the top-k)."""
+        h, s, d = x_heads.shape[1], x_heads.shape[2], self.d
+        x32 = to_f32(x_heads)
+        gate = self.gate.data  # [h, d, E] on this device
+        logits = None
+        for j in range(d):
+            g_row = ttnn.reshape(ttnn.slice(gate, [0, j, 0], [h, j + 1, self.num_experts]), [1, h, 1, self.num_experts])
+            term = ttnn.multiply(ttnn.slice(x32, [0, 0, 0, j], [1, h, s, j + 1]), g_row)
+            logits = term if logits is None else ttnn.add(logits, term)
+        scores = ttnn.sigmoid(logits)
+        bias = ttnn.reshape(self.expert_bias.data, [1, h, 1, self.num_experts])
+        _, indices = ttnn.topk(ttnn.add(scores, bias), k=self.top_k, dim=-1, sorted=True)
+        self.last_indices = indices  # [1, h, S, top_k], read by the tests
+        try:
+            idx_f = ttnn.typecast(indices, ttnn.float32)
+        except RuntimeError:
+            idx_f = ttnn.typecast(ttnn.typecast(indices, ttnn.uint32), ttnn.float32)
+        mask = None
+        for j in range(self.top_k):
+            hit = ttnn.eq(ttnn.slice(idx_f, [0, 0, 0, j], [1, h, s, j + 1]), self.iota)
+            mask = hit if mask is None else ttnn.add(mask, hit)
+        probs = ttnn.multiply(scores, mask)
+        return ttnn.multiply(ttnn.divide(probs, ttnn.sum(probs, dim=-1, keepdim=True)), self.route_scale)
+
+    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """x [1, 1, R, local_heads * d] bf16 (this device's head group) -> same shape bf16."""
+        lay, hl, d = self.layout, self.local_heads, self.d
+        r = x.shape[2]
+        x_heads = split_heads(x, hl, d)  # [1, hl, R, d]
+        weights = self.route(x_heads)  # [1, hl, R, E] fp32
+        # Every row of the ring for this head group; then this device's experts on all of them.
+        x_all = lay.ccl_manager.all_gather(x_heads, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=False)
+        w_all = lay.ccl_manager.all_gather(to_bf16(weights), dim=2, mesh_axis=lay.sp_axis, use_hyperparams=False)
+        n = x_all.shape[2]
+        outs = []
+        for hh in range(hl):
+            w_g = ttnn.reshape(ttnn.slice(self.w_gate.data, [hh, 0, 0, 0], [hh + 1, 1, d, self.w_gate.local_shape[-1]]),
+                               [1, 1, d, self.w_gate.local_shape[-1]])  # fmt: skip
+            w_u = ttnn.reshape(ttnn.slice(self.w_up.data, [hh, 0, 0, 0], [hh + 1, 1, d, self.w_up.local_shape[-1]]),
+                               [1, 1, d, self.w_up.local_shape[-1]])  # fmt: skip
+            w_d = ttnn.reshape(ttnn.slice(self.w_down.data, [hh, 0, 0, 0], [hh + 1, 1, self.w_down.local_shape[-2], d]),
+                               [1, 1, self.w_down.local_shape[-2], d])  # fmt: skip
+            chunks = []
+            for a in range(0, n, self.row_chunk):
+                b = min(n, a + self.row_chunk)
+                xs = ttnn.slice(x_all, [0, hh, a, 0], [1, hh + 1, b, d])
+                ws = ttnn.slice(w_all, [0, hh, a, 0], [1, hh + 1, b, self.num_experts])
+                mm = lambda t, w: ttnn.matmul(t, w, dtype=ttnn.float32, compute_kernel_config=self.compute)  # noqa: E731
+                g, u = mm(xs, w_g), mm(xs, w_u)
+                weight = mm(ws, self.select)
+                hidden = to_bf16(ttnn.multiply(swiglu7(g, u), weight))
+                chunks.append(to_bf16(mm(hidden, w_d)))
+            y = chunks[0] if len(chunks) == 1 else ttnn.concat(chunks, dim=2)
+            outs.append(lay.ccl_manager.reduce_scatter(y, dim=2, mesh_axis=lay.sp_axis))  # [1, 1, R, d]
+        out = ttnn.concat(outs, dim=1) if hl > 1 else outs[0]  # [1, hl, R, d]
+        return merge_heads(out)
+
+
+class MultiHeadMoELayer(Module):
+    """`MultiHeadMoELayer`: pre-norm (3 modalities), split linear -> multi-head MoE -> merge linear, plus a shared
+    expert (1280) and a per-modality shared expert (1280), swiglu7 over both."""
+
+    def __init__(self, layout: MeshLayout, *, shared: int = 1280, **moe_kwargs):
+        super().__init__()
+        self.layout, self.shared = layout, shared
+        dev = layout.mesh_device
+        self.pre_norm = MultiModalityRMSNorm(HIDDEN, num_modality=3, mesh_device=dev)
+        self.split_linear = MagiLinear(HIDDEN, HIDDEN, layout=layout, mode="col")
+        self.merge_linear = MagiLinear(HIDDEN, HIDDEN, layout=layout, mode="row")
+        self.moe_mlp = CoreMultiHeadMoE(layout, **moe_kwargs)
+        kw = dict(layout=layout, mode="col", segments=[shared] * 2, out_perm=deinterleave_perm(2 * shared))
+        self.shared_expert_fc1 = MagiLinear(HIDDEN, 2 * shared, num_modality=1, **kw)
+        self.modality_specific_shared_expert_fc1 = MagiLinear(HIDDEN, 2 * shared, num_modality=3, **kw)
+        self.shared_expert_fc2 = MagiLinear(shared, HIDDEN, layout=layout, mode="row")
+        self.modality_specific_shared_expert_fc2 = MagiLinear(shared, HIDDEN, layout=layout, mode="row", num_modality=3)
+
+    @staticmethod
+    def _swiglu(h: ttnn.Tensor) -> ttnn.Tensor:
+        half = h.shape[-1] // 2
+        g = ttnn.slice(h, [0, 0, 0, 0], [1, 1, h.shape[2], half])
+        u = ttnn.slice(h, [0, 0, 0, half], [1, 1, h.shape[2], 2 * half])
+        return to_bf16(swiglu7(to_bf16(g), to_bf16(u)))
+
+    def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
+        norm = to_bf16(self.pre_norm(x, masks))
+        moe_out = self.moe_mlp(self.split_linear(norm))
+        merged = to_bf16(self.layout.all_reduce(self.merge_linear(moe_out)))
+        x1 = self._swiglu(self.shared_expert_fc1(norm))
+        x2 = self._swiglu(self.modality_specific_shared_expert_fc1(norm, masks))
+        y1 = to_bf16(self.layout.all_reduce(self.shared_expert_fc2(x1)))
+        y2 = to_bf16(self.layout.all_reduce(self.modality_specific_shared_expert_fc2(x2, masks)))
+        return ttnn.add(merged, ttnn.add(y1, y2))
+
+
+class PreviewLayer(Module):
+    """`TransformerLayer` with the mHC residual: the hidden state is 4 streams of 3072 (bf16 [1, 1, R, 12288]).
+    Before attention and before the MLP: RMSNorm over all 12288 (fp32), a projection to 24 numbers per row, then
+    h_pre = sigmoid(a * x / sqrt(12288) + b) mixes the streams into the sublayer input; after it h_post = 2 * sigmoid(..)
+    and the Sinkhorn-normalised 4x4 h_res give s'_i = sum_j h_res_ij s_j + h_post_i * out."""
+
+    def __init__(self, layout: MeshLayout, layer_idx: int, **moe_kwargs):
+        super().__init__()
+        self.layout, self.layer_idx = layout, layer_idx
+        nm = 3 if layer_idx in MM_LAYERS else 1
+        dev = layout.mesh_device
+        self.attention = PreviewAttention(layout, num_modality=nm)
+        self.mlp = MultiHeadMoELayer(layout, **moe_kwargs) if layer_idx in MOE_LAYERS else PreviewMLP(layout,
+                                                                                                    num_modality=nm)  # fmt: skip
+        n, c = MHC_STREAMS, HIDDEN
+        self.mhc_norm = MultiModalityRMSNorm(n * c, num_modality=nm, mesh_device=dev)
+        self.mhc_phi_fused_attn = Parameter(total_shape=[n * c, 2 * n + n * n], device=dev, dtype=ttnn.float32)
+        self.mhc_phi_fused_mlp = Parameter(total_shape=[n * c, 2 * n + n * n], device=dev, dtype=ttnn.float32)
+        self.matmul_scale = 1.0 / math.sqrt(n * c)
+        self.affine = {}
+        self.compute = hifi4(dev)
+
+    def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
+        n = MHC_STREAMS
+        if "mhc_alpha_pre_attn" not in state:
+            return
+        for where in ("attn", "mlp"):
+            alpha = {k: float(state.pop(f"mhc_alpha_{k}_{where}")) for k in ("pre", "post", "res")}
+            pre_b, post_b = state.pop(f"mhc_bias_pre_{where}"), state.pop(f"mhc_bias_post_{where}")
+            res_b = state.pop(f"mhc_bias_res_{where}")
+            self.affine[where] = {
+                "pre": (alpha["pre"] * self.matmul_scale, self.layout.replicated(pre_b.float().view(1, 1, 1, n))),
+                "post": (alpha["post"] * self.matmul_scale, self.layout.replicated(post_b.float().view(1, 1, 1, n))),
+                "res": MHCSinkhorn(self.layout.mesh_device, alpha["res"], res_b.float(), self.matmul_scale),
+            }
+
+    def _h(self, s: ttnn.Tensor, phi: Parameter, masks) -> ttnn.Tensor:
+        y = self.mhc_norm(s, masks if self.mhc_norm.num_modality > 1 else None)
+        return ttnn.matmul(y, phi.data, dtype=ttnn.float32, compute_kernel_config=self.compute)  # [1, 1, R, 24]
+
+    @staticmethod
+    def _cols(t: ttnn.Tensor, start: int, count: int) -> list[ttnn.Tensor]:
+        r = t.shape[2]
+        return [ttnn.slice(t, [0, 0, 0, start + i], [1, 1, r, start + i + 1]) for i in range(count)]
+
+    def _stream(self, s: ttnn.Tensor, i: int) -> ttnn.Tensor:
+        return to_f32(ttnn.slice(s, [0, 0, 0, i * HIDDEN], [1, 1, s.shape[2], (i + 1) * HIDDEN]))
+
+    def _pre(self, s: ttnn.Tensor, h: ttnn.Tensor, where: str) -> ttnn.Tensor:
+        """Sublayer input sum_n h_pre_n * s_n (h_pre rounded to bf16 as the reference), bf16."""
+        scale, bias = self.affine[where]["pre"]
+        h_pre = ttnn.slice(h, [0, 0, 0, 0], [1, 1, h.shape[2], MHC_STREAMS])
+        h_pre = to_f32(to_bf16(ttnn.sigmoid(ttnn.add(ttnn.multiply(h_pre, scale), bias))))
+        out = None
+        for i, col in enumerate(self._cols(h_pre, 0, MHC_STREAMS)):
+            term = ttnn.multiply(self._stream(s, i), col)
+            out = term if out is None else ttnn.add(out, term)
+        return to_bf16(out)
+
+    def _post(self, s: ttnn.Tensor, h: ttnn.Tensor, out: ttnn.Tensor, where: str) -> ttnn.Tensor:
+        """s'_i = sum_j h_res_ij s_j + h_post_i * out, h_post / h_res rounded to bf16; returns bf16 [1, 1, R, 12288]."""
+        n, r = MHC_STREAMS, h.shape[2]
+        scale, bias = self.affine[where]["post"]
+        h_post = ttnn.slice(h, [0, 0, 0, n], [1, 1, r, 2 * n])
+        h_post = to_f32(to_bf16(ttnn.multiply(ttnn.sigmoid(ttnn.add(ttnn.multiply(h_post, scale), bias)), 2.0)))
+        h_res = to_f32(to_bf16(self.affine[where]["res"](ttnn.slice(h, [0, 0, 0, 2 * n], [1, 1, r, 2 * n + n * n]))))
+        res_cols = self._cols(h_res, 0, n * n)
+        post_cols = self._cols(h_post, 0, n)
+        streams = [self._stream(s, j) for j in range(n)]
+        out32 = to_f32(out)
+        new = []
+        for i in range(n):
+            acc = ttnn.multiply(out32, post_cols[i])
+            for j in range(n):
+                acc = ttnn.add(acc, ttnn.multiply(streams[j], res_cols[i * n + j]))
+            new.append(to_bf16(acc))
+        return ttnn.concat(new, dim=-1)
+
+    def forward(self, s: ttnn.Tensor, rope: PartialRope, masks: list[ttnn.Tensor], logical_n: int) -> ttnn.Tensor:
+        """s [1, 1, R, 12288] bf16 -> same."""
+        assert self.affine, "load_torch_state_dict first"
+        h = self._h(s, self.mhc_phi_fused_attn, masks)
+        attn_out = self.attention(self._pre(s, h, "attn"), rope, masks, logical_n)
+        s = self._post(s, h, attn_out, "attn")
+        h = self._h(s, self.mhc_phi_fused_mlp, masks)
+        mlp_out = self.mlp(self._pre(s, h, "mlp"), masks)
+        return self._post(s, h, mlp_out, "mlp")
+
+
+class PreAdapter(Module):
+    """`PreAdapter`: per-modality fp32 linears with bias (video 48, audio 64, text 5120 -> 12288). The RoPE table
+    (the reference's `rope` output) is host work: `layers_magi2.fourier_rope_table`."""
+
+    def __init__(self, layout: MeshLayout, *, width: int = HIDDEN * MHC_STREAMS, channels=(48, 64, 5120)):
+        super().__init__()
+        # Input widths padded to whole tiles (zero weight columns), so the input slices stay tile-aligned.
+        self.channels = tuple(32 * math.ceil(c / 32) for c in channels)
+        kw = dict(layout=layout, dtype=ttnn.float32, bias=True)
+        self.video_embedder = MagiLinear(self.channels[0], width, **kw)
+        self.audio_embedder = MagiLinear(self.channels[1], width, **kw)
+        self.text_embedder = MagiLinear(self.channels[2], width, **kw)
+
+    def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
+        state.pop("rope.bands", None)
+        for name, c in zip(("video_embedder", "audio_embedder", "text_embedder"), self.channels):
+            w = state.get(f"{name}.weight")
+            if w is not None and w.shape[1] < c:
+                state[f"{name}.weight"] = torch.cat([w, w.new_zeros(w.shape[0], c - w.shape[1])], dim=1)
+
+    def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
+        """x [1, 1, R, 5120] fp32 (each row's channels at the front, zeros after) -> [1, 1, R, 12288] fp32."""
+        r = x.shape[2]
+        parts = [
+            emb(ttnn.slice(x, [0, 0, 0, 0], [1, 1, r, c]) if c < x.shape[-1] else x, dtype=ttnn.float32)
+            for emb, c in zip((self.video_embedder, self.audio_embedder, self.text_embedder), self.channels)
+        ]
+        return select_rows(parts, masks)
+
+
+class PostAdapter(Module):
+    """`PostAdapter`: per-modality fp32 RMSNorm over 12288 and linear to 48 (video) / 64 (audio); text rows 0."""
+
+    def __init__(self, layout: MeshLayout, *, width: int = HIDDEN * MHC_STREAMS, channels=(48, 64)):
+        super().__init__()
+        dev = layout.mesh_device
+        self.final_norm_video = MultiModalityRMSNorm(width, mesh_device=dev)
+        self.final_norm_audio = MultiModalityRMSNorm(width, mesh_device=dev)
+        self.out_dim = max(channels)
+        self.channels = channels
+        # Both projections write out_dim columns (the video one zero-padded), as the reference's x_out.
+        self.final_linear_video = MagiLinear(width, self.out_dim, layout=layout, dtype=ttnn.float32)
+        self.final_linear_audio = MagiLinear(width, self.out_dim, layout=layout, dtype=ttnn.float32)
+
+    def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
+        for name in ("final_linear_video.weight", "final_linear_audio.weight"):
+            if name in state:
+                w = state[name]
+                state[name] = torch.cat([w, w.new_zeros(self.out_dim - w.shape[0], w.shape[1])])
+
+    def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
+        """x [1, 1, R, 12288] -> [1, 1, R, 64] fp32 (video rows: 48 channels then zeros)."""
+        v = self.final_linear_video(self.final_norm_video(x), dtype=ttnn.float32)
+        a = self.final_linear_audio(self.final_norm_audio(x), dtype=ttnn.float32)
+        return select_rows([v, a], masks[:2])
+
+
+class PreviewBlock(Module):
+    """A stack of preview layers (`TransformerBlock`), e.g. a few layers for tests or all 40."""
+
+    def __init__(self, layout: MeshLayout, layer_ids: list[int], **moe_kwargs):
+        super().__init__()
+        self.layers = ModuleList(PreviewLayer(layout, i, **moe_kwargs) for i in layer_ids)
+
+    def forward(self, s, rope, masks, logical_n):
+        for layer in self.layers:
+            s = layer(s, rope, masks, logical_n)
+        return s
