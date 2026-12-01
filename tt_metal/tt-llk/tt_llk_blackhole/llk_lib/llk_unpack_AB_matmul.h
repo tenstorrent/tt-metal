@@ -19,7 +19,8 @@ using namespace ckernel;
 using namespace ckernel::unpacker;
 
 // The ct_dim / rt_dim the K stream MOP was built for by _llk_unpack_AB_matmul_init_, which every
-// _llk_unpack_AB_matmul_k_stream_ must pass; 0 after an init that built the per-step MOP.
+// _llk_unpack_AB_matmul_k_stream_ must pass; 0 after an init that built the per-step MOP, which
+// _llk_unpack_AB_matmul_ requires.
 // Only written through LLK_ASSERT_BLOCK and read inside LLK_ASSERT (see llk_assert_fp32_dest_acc_en).
 #ifdef ENABLE_LLK_ASSERT
 inline std::uint32_t llk_assert_matmul_k_stream_ct_dim = 0;
@@ -279,7 +280,7 @@ inline void _llk_unpack_AB_matmul_k_stream_mop_config_(const std::uint32_t t_dim
     const bool one_reuse_row            = t_dim == 1;
     const std::uint32_t row_start_len   = one_reuse_row ? 4 : 3;
     constexpr std::uint32_t tile_len    = 3;
-    const std::uint32_t k_end_len       = one_reuse_row ? 2 : 5;
+    const std::uint32_t k_end_len       = one_reuse_row ? 2 : 6;
     const std::uint32_t tile_start      = row_start_len;
     const std::uint32_t k_end_start     = tile_start + tile_len;
     const std::uint32_t replay_buf_len  = k_end_start + k_end_len;
@@ -291,7 +292,9 @@ inline void _llk_unpack_AB_matmul_k_stream_mop_config_(const std::uint32_t t_dim
         [one_reuse_row]
         {
             // Reuse row start. A CFGSHIFTMASK or WRCFG must not be directly followed by an instruction that reads the
-            // word it writes: the streamed base is read two instructions after its WRCFG, the reused base a reuse row later.
+            // word it writes. The streamed base is read two instructions after this WRCFG. The reused base is read a
+            // reuse row after its CFGSHIFTMASK, and at least two instructions (a NOP and this WRCFG) after the WRCFG
+            // that sets it for a K step: the one at a K end below, or the one the execute issues before the first MOP.
             if (one_reuse_row)
             {
                 // TMP0 took the previous K step's ADDDMAREG, which WRCFG must not read before it completes
@@ -315,6 +318,7 @@ inline void _llk_unpack_AB_matmul_k_stream_mop_config_(const std::uint32_t t_dim
                 // Both sums must be in their GPRs before this WRCFG and the next reuse row's read them
                 TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
                 TTI_WRCFG(p_gpr_unpack::TMP1, p_cfg::WRCFG_32b, reuse_base);
+                TTI_NOP;
             }
         });
 
@@ -485,6 +489,9 @@ inline void _llk_unpack_AB_matmul_(
     // In0/InA -> srcB (supports partial face)
     // In1/InB -> srcA
 
+    LLK_ASSERT(
+        llk_assert_matmul_k_stream_ct_dim == 0, "matmul: the init recorded the K stream MOP, which _llk_unpack_AB_matmul_k_stream_ runs, not this function");
+
     volatile std::uint32_t *cfg = get_cfg_pointer(); // get pointer to registers for current state ID
 
     const bool reuse_a        = ct_dim >= rt_dim;
@@ -615,7 +622,7 @@ inline void _llk_unpack_AB_matmul_k_stream_(
     // In0/InA -> srcB
     // In1/InB -> srcA
 
-    LLK_ASSERT(k_steps >= 1, "matmul K stream: k_steps must be at least 1");
+    LLK_ASSERT(ct_dim >= 1 && rt_dim >= 1 && k_steps >= 1, "matmul K stream: ct_dim, rt_dim and k_steps must be at least 1");
     LLK_ASSERT(
         ct_dim == llk_assert_matmul_k_stream_ct_dim && rt_dim == llk_assert_matmul_k_stream_rt_dim,
         "matmul K stream: ct_dim / rt_dim must match an init with K_STREAM, which set the MOP's loop counts");
@@ -678,6 +685,7 @@ inline void _llk_unpack_AB_matmul_k_stream_(
     TT_SETDMAREG(0, UPPER_HALFWORD(reuse_address), 0, HI_16(p_gpr_unpack::TMP1));
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
     TT_WRCFG(p_gpr_unpack::TMP1, p_cfg::WRCFG_32b, reuse_base);
+    TTI_NOP; // with the reuse row start's WRCFG, two instructions before the first unpack reads the reused base
 
     for (std::uint32_t k = 0; k < k_steps; k++)
     {

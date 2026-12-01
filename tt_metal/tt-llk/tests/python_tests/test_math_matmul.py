@@ -54,7 +54,7 @@ from helpers.test_variant_parameters import (
     IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
-    MATMUL_IN1_K_PAD,
+    MATMUL_K_LOOP,
     MATMUL_K_STREAM,
     MATMUL_ROW_MOP,
     NUM_BLOCKS,
@@ -355,6 +355,11 @@ K_STEPS_PADDED_SHAPES = (
 # (row_mop, k_stream): one unpack per K step into the per-tile MOP is the reference the others must match bit for bit.
 K_STEPS_MODES = ((False, False), (True, False), (False, True), (True, True))
 
+# (row_mop, k_stream) modes that also run split: the block's last K step in a K stream call of its own whose address
+# steps differ from the calls around it, so that every call rewrites them behind a stream that may still be running.
+# A block that is one whole stream call only ever finds the steps it left.
+K_STEPS_SPLIT_MODES = tuple(mode for mode in K_STEPS_MODES if mode[1])
+
 K_STEPS_AXIS_NAMES = (
     "math_fidelity",
     "rt_dim",
@@ -363,16 +368,25 @@ K_STEPS_AXIS_NAMES = (
     "in1_k_pad",
     "row_mop",
     "k_stream",
+    "k_stream_split",
 )
 
 
 def k_steps_rows(shapes, fidelities):
-    """K_STEPS_AXIS_NAMES rows of (rt_dim, ct_dim, kt_dim[, in1_k_pad]) shapes in every K_STEPS_MODES mode."""
+    """K_STEPS_AXIS_NAMES rows of (rt_dim, ct_dim, kt_dim[, in1_k_pad]) shapes: every K_STEPS_MODES mode, then the split ones."""
     return [
-        (fidelity, *shape[:3], shape[3] if len(shape) > 3 else 0, row_mop, k_stream)
+        (
+            fidelity,
+            *shape[:3],
+            shape[3] if len(shape) > 3 else 0,
+            row_mop,
+            k_stream,
+            split,
+        )
         for shape in shapes
         for fidelity in fidelities
-        for row_mop, k_stream in K_STEPS_MODES
+        for split, modes in ((False, K_STEPS_MODES), (True, K_STEPS_SPLIT_MODES))
+        for row_mop, k_stream in modes
     ]
 
 
@@ -422,6 +436,7 @@ def test_math_matmul_k_steps(
     in1_k_pad,
     row_mop,
     k_stream,
+    k_stream_split,
 ):
     if (row_mop or k_stream) and get_chip_architecture() == ChipArchitecture.WORMHOLE:
         pytest.skip("The row MOP and the K stream are Blackhole only")
@@ -432,6 +447,7 @@ def test_math_matmul_k_steps(
         row_mop,
         k_stream,
         in1_k_pad,
+        k_stream_split,
     )
 
 
@@ -442,6 +458,7 @@ def run_math_matmul(
     row_mop,
     k_stream,
     in1_k_pad=0,
+    k_stream_split=False,
 ):
     formats = matmul_config.formats
     in0_dimensions = matmul_config.tile_dimensions.in0_dimensions
@@ -569,7 +586,7 @@ def run_math_matmul(
                 THROTTLE_LEVEL(throttle),
                 MATMUL_ROW_MOP(mop_per_row),
                 MATMUL_K_STREAM(unpack_k_stream),
-                MATMUL_IN1_K_PAD(in1_k_pad),
+                MATMUL_K_LOOP(in1_k_pad, unpack_k_stream and k_stream_split),
                 DEST_SYNC(matmul_config.dest_sync),
                 PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
             ],

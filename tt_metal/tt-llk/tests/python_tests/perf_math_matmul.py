@@ -43,7 +43,7 @@ from helpers.test_variant_parameters import (
     IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
-    MATMUL_IN1_K_PAD,
+    MATMUL_K_LOOP,
     MATMUL_K_STREAM,
     MATMUL_ROW_MOP,
     NUM_BLOCKS,
@@ -376,7 +376,7 @@ def run_perf_math_matmul(
             THROTTLE_LEVEL(throttle),
             MATMUL_ROW_MOP(row_mop),
             MATMUL_K_STREAM(k_stream),
-            compile_only(MATMUL_IN1_K_PAD(0)),
+            compile_only(MATMUL_K_LOOP()),
         ],
         runtimes=[
             DEST_INDEX(matmul_config.dst_index),

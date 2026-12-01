@@ -135,13 +135,23 @@ class MATMUL_K_STREAM(TemplateParameter):
 
 
 @dataclass
-class MATMUL_IN1_K_PAD(TemplateParameter):
-    """Matmul: tile columns in1 has in L1 beyond the ct_dim the block multiplies, so its K steps are ct_dim + in1_k_pad tiles apart."""
+class MATMUL_K_LOOP(TemplateParameter):
+    """Matmul: how the test kernel lays out and unpacks a block's K loop, beyond its kt_dim.
+
+    in1_k_pad: tile columns in1 has in L1 beyond the ct_dim the block multiplies, so its K steps
+    are ct_dim + in1_k_pad tiles apart.
+    k_stream_split: with the Blackhole K stream, unpack the block's last K step in a K stream call
+    of its own, with other address steps than the calls around it.
+    """
 
     in1_k_pad: int = 0
+    k_stream_split: bool = False
 
     def convert_to_cpp(self) -> str:
-        return f"constexpr std::uint32_t MATMUL_IN1_K_PAD = {self.in1_k_pad};"
+        return (
+            f"constexpr std::uint32_t MATMUL_IN1_K_PAD = {self.in1_k_pad};\n"
+            f"constexpr bool MATMUL_K_STREAM_SPLIT = {str(self.k_stream_split).lower()};"
+        )
 
 
 @dataclass

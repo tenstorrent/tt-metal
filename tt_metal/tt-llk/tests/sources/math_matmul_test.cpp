@@ -100,9 +100,38 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     const std::uint32_t in1_k_stride = CT_DIM + MATMUL_IN1_K_PAD;
                     if constexpr (MATMUL_K_STREAM)
                     {
-                        // K stream: the block's KT_DIM K steps in one call
+                        // K stream: the block's KT_DIM K steps in one call, or all but the last with MATMUL_K_STREAM_SPLIT
+                        const std::uint32_t first_k_steps = MATMUL_K_STREAM_SPLIT ? KT_DIM - 1 : KT_DIM;
                         _llk_unpack_AB_matmul_k_stream_wrapper_<MATMUL_K_STREAM>(
-                            L1_ADDRESS(buffer_A[0]), L1_ADDRESS(buffer_B[0]), TILE_SIZE_UNPACK_B, TILE_SIZE_UNPACK_A, CT_DIM, RT_DIM, KT_DIM, in1_k_stride);
+                            L1_ADDRESS(buffer_A[0]),
+                            L1_ADDRESS(buffer_B[0]),
+                            0 /*tile_index_a*/,
+                            0 /*tile_index_b*/,
+                            TILE_SIZE_UNPACK_B,
+                            TILE_SIZE_UNPACK_A,
+                            CT_DIM,
+                            RT_DIM,
+                            KT_DIM,
+                            first_k_steps,
+                            in1_k_stride);
+                        if constexpr (MATMUL_K_STREAM_SPLIT)
+                        {
+                            // The last K step in a call of its own. A call of one K step never steps to a next one,
+                            // so the other in1 K stride it is given leaves its tiles the same, but not its address
+                            // steps: this call and the next block's first each rewrite them behind a running stream.
+                            _llk_unpack_AB_matmul_k_stream_wrapper_<MATMUL_K_STREAM>(
+                                L1_ADDRESS(buffer_A[0]),
+                                L1_ADDRESS(buffer_B[0]),
+                                first_k_steps /*tile_index_a*/,
+                                first_k_steps * in1_k_stride /*tile_index_b*/,
+                                TILE_SIZE_UNPACK_B,
+                                TILE_SIZE_UNPACK_A,
+                                CT_DIM,
+                                RT_DIM,
+                                KT_DIM,
+                                1 /*k_steps*/,
+                                in1_k_stride + 1);
+                        }
                     }
                     else
                     {

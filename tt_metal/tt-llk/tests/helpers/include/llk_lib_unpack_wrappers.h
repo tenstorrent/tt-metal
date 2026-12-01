@@ -165,32 +165,25 @@ inline void _llk_unpack_tilize_uninit_wrapper_(
     _llk_unpack_tilize_uninit_(unpack_dst_format, ckernel::tensor_shape_from_num_faces(face_r_dim, num_faces));
 }
 
-// Unpack the kt_dim K steps of a matmul block, from the first tile of each operand, as one K stream. Blackhole only:
+// Unpack k_steps K steps of a matmul block as one K stream (_llk_unpack_AB_matmul_k_stream_). Blackhole only:
 // K_STREAM = true is a build error elsewhere, so the Python side skips those variants before building the config.
 template <bool K_STREAM>
 inline void _llk_unpack_AB_matmul_k_stream_wrapper_(
     [[maybe_unused]] const std::uint32_t base_address_a,
     [[maybe_unused]] const std::uint32_t base_address_b,
+    [[maybe_unused]] const std::uint32_t tile_index_a,
+    [[maybe_unused]] const std::uint32_t tile_index_b,
     [[maybe_unused]] const std::uint32_t tile_size_a,
     [[maybe_unused]] const std::uint32_t tile_size_b,
     [[maybe_unused]] const std::uint32_t ct_dim,
     [[maybe_unused]] const std::uint32_t rt_dim,
     [[maybe_unused]] const std::uint32_t kt_dim,
+    [[maybe_unused]] const std::uint32_t k_steps,
     [[maybe_unused]] const std::uint32_t in1_k_stride)
 {
 #if defined(ARCH_BLACKHOLE)
     _llk_unpack_AB_matmul_k_stream_(
-        base_address_a,
-        base_address_b,
-        0 /*tile_index_a*/,
-        0 /*tile_index_b*/,
-        tile_size_a,
-        tile_size_b,
-        ct_dim,
-        rt_dim,
-        kt_dim,
-        kt_dim /*k_steps*/,
-        in1_k_stride);
+        base_address_a, base_address_b, tile_index_a, tile_index_b, tile_size_a, tile_size_b, ct_dim, rt_dim, kt_dim, k_steps, in1_k_stride);
 #else
     static_assert(!K_STREAM, "The matmul K stream is only implemented for Blackhole");
 #endif
