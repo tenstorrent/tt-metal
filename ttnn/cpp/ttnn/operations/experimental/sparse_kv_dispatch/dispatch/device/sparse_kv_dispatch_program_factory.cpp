@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ttnn/operations/core/program_cache_l1.hpp"
 #include "ttnn/per_device_program_merge.hpp"
 #include "sparse_kv_dispatch_program_factory.hpp"
 #include "sparse_kv_dispatch_device_operation.hpp"
@@ -602,9 +601,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
             {kRow, DispatchBuffer::Worker, uint64_t{std::max(row_bytes, 64u)} * kCopyBatchRows},
         }};
     };
-    // The L1 bank less the ops' usual margin, not what is free now: the layout then depends only on hashed arguments.
-    const uint64_t l1_budget = mesh_device->allocator()->get_bank_size(tt::tt_metal::BufferType::L1) *
-                               ttnn::operations::core::kProgramL1UsagePercent / 100;
+    const uint64_t l1_budget = sparse_kv_dispatch_l1_budget(mesh_device);
     const auto fit_units = units_of(P_fit);
     for (;;) {
         std::array<uint64_t, 4> bytes{};

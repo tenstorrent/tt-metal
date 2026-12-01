@@ -5,6 +5,7 @@
 #include "sparse_kv_dispatch_device_operation.hpp"
 
 #include "ttnn/device_operation.hpp"
+#include "ttnn/operations/core/program_cache_l1.hpp"
 #include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
 #include "ttnn/operations/experimental/sparse_kv_dispatch/common/sparse_kv_dispatch_common.hpp"
 #include "ttnn/operations/experimental/sparse_kv_dispatch/common/kernels/sparse_kv_plan_constants.hpp"
@@ -223,6 +224,11 @@ void validate_config(const SparseKvDispatchParams& p, const SparseKvDispatchInpu
 
 using namespace CMAKE_UNIQUE_NAMESPACE;
 
+uint64_t sparse_kv_dispatch_l1_budget(const tt::tt_metal::IDevice* device) {
+    constexpr uint64_t kStep = 64 * 1024;
+    return ttnn::operations::core::usable_program_l1_capacity(device) / kStep * kStep;
+}
+
 ttsl::hash::hash_t SparseKvDispatchDeviceOperation::compute_program_hash(
     const SparseKvDispatchParams& p, const SparseKvDispatchInputs& t) {
     const auto batch_spec = t.batch_index_tensor.has_value()
@@ -238,6 +244,7 @@ ttsl::hash::hash_t SparseKvDispatchDeviceOperation::compute_program_hash(
             p.fabric_config,
             t.input_tensor.device()->shape(),
             t.input_tensor.device()->get_device_ids(),  // (the chips in mesh order: placement and destinations)
+            sparse_kv_dispatch_l1_budget(t.input_tensor.device()),
             t.input_tensor.tensor_spec(),
             t.output_tensor.tensor_spec(),
             t.table.tensor_spec(),

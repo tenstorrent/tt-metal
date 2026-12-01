@@ -15,6 +15,10 @@
 
 namespace ttnn::operations::experimental::sparse_kv_dispatch {
 
+// The L1 its program may take: below the lowest occupied address less the ops' margin, in 64 KiB steps (hashed: a
+// cached layout fits every occupancy of its step)
+uint64_t sparse_kv_dispatch_l1_budget(const tt::tt_metal::IDevice* device);
+
 struct SparseKvDispatchDeviceOperation {
     using operation_attributes_t = SparseKvDispatchParams;
     using tensor_args_t = SparseKvDispatchInputs;
