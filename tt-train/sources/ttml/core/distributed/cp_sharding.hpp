@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <tt_stl/assert.hpp>
+#include <vector>
 
 namespace ttml::core::distributed {
 
@@ -41,6 +42,17 @@ inline void validate_cp_sequence_length(CpSharding sharding, uint32_t seq_len, u
             return;
     }
     TT_THROW("Unknown CP sharding {}", static_cast<int>(sharding));
+}
+
+// Global position of each token in device order: x[order] lays a naturally ordered sequence out for a contiguous
+// split over the CP devices.
+inline std::vector<uint32_t> cp_token_order(CpSharding sharding, uint32_t seq_len, uint32_t cp_size) {
+    validate_cp_sequence_length(sharding, seq_len, cp_size);
+    std::vector<uint32_t> order(seq_len);
+    for (uint32_t pos = 0; pos < seq_len; ++pos) {
+        order[pos] = cp_global_position(sharding, pos, seq_len, cp_size);
+    }
+    return order;
 }
 
 }  // namespace ttml::core::distributed

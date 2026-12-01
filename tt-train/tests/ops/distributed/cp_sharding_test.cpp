@@ -15,6 +15,7 @@ namespace {
 using ::testing::HasSubstr;
 using ::testing::ThrowsMessage;
 using ttml::core::distributed::cp_global_position;
+using ttml::core::distributed::cp_token_order;
 using ttml::core::distributed::CpSharding;
 using ttml::core::distributed::validate_cp_sequence_length;
 
@@ -45,16 +46,10 @@ TEST(CpShardingTest, ZigZagGivesDeviceItsBlockAndTheMirrorBlock) {
 
 // Global positions in device order, written out by hand: block d first, then block 2N-1-d, each in order.
 TEST(CpShardingTest, ZigZagMatchesHandWrittenLayout) {
-    const auto layout = [](uint32_t seq_len, uint32_t cp_size) {
-        std::vector<uint32_t> out;
-        out.reserve(seq_len);
-for (uint32_t pos = 0U; pos < seq_len; ++pos) {
-            out.push_back(cp_global_position(CpSharding::ZigZag, pos, seq_len, cp_size));
-        }
-        return out;
-    };
-    EXPECT_EQ(layout(8U, 2U), (std::vector<uint32_t>{0, 1, 6, 7, 2, 3, 4, 5}));
-    EXPECT_EQ(layout(16U, 4U), (std::vector<uint32_t>{0, 1, 14, 15, 2, 3, 12, 13, 4, 5, 10, 11, 6, 7, 8, 9}));
+    EXPECT_EQ(cp_token_order(CpSharding::ZigZag, 8U, 2U), (std::vector<uint32_t>{0, 1, 6, 7, 2, 3, 4, 5}));
+    EXPECT_EQ(
+        cp_token_order(CpSharding::ZigZag, 16U, 4U),
+        (std::vector<uint32_t>{0, 1, 14, 15, 2, 3, 12, 13, 4, 5, 10, 11, 6, 7, 8, 9}));
 }
 
 TEST(CpShardingTest, ZigZagRejectsSequenceNotSplitIntoWholeBlocks) {
