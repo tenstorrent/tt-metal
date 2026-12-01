@@ -324,9 +324,14 @@ format **and** this golden has a codec for it.
 Run the host tests. They are fast and need no device:
 
 ```
-CHIP_ARCH=quasar pytest test_heavyweight_data_transfer_blocks.py \
-    test_heavyweight_operations.py test_heavyweight_mismatch.py --compile-producer -q
+CHIP_ARCH=quasar pytest test_heavyweight_operations.py \
+    test_heavyweight_mismatch.py --compile-producer -q
 ```
+
+They cover the operations layer and the failure report. **The data-transfer
+blocks have no host tests of their own** -- the format conversions, the
+rounding rules and the fidelity phases are checked only by the Quasar device
+tests, so changing them needs hardware to verify.
 
 ---
 
