@@ -498,7 +498,7 @@
   },
   "attempt": 2,
   "attempts": 0,
-  "duration_s": 3.5,
+  "duration_s": 4.2,
   "history": [
    {
     "attempt": 1,
@@ -519,12 +519,46 @@
     "s": 3.5,
     "status": "PASS",
     "t": "2026-12-01T21:08:28"
+   },
+   {
+    "status": "STOPPED",
+    "t": "2026-12-01T21:08:36"
+   },
+   {
+    "attempt": 2,
+    "from": "STOPPED",
+    "role": "perf",
+    "status": "RESUMED",
+    "t": "2026-12-01T21:10:29"
+   },
+   {
+    "attempt": 2,
+    "from": "RUNNING",
+    "role": "perf",
+    "status": "RESUMED",
+    "t": "2026-12-01T21:31:50"
+   },
+   {
+    "reused": [
+     "GE.1#test_determinism",
+     "GE.1#test_gather_engine_ab",
+     "GE.1#test_cross_branch",
+     "GE.1#test_packed_fast_tier",
+     "GE.1#test_packed_walls",
+     "GE.1#test_no_rebuild"
+    ],
+    "s": 4.2,
+    "status": "PASS",
+    "t": "2026-12-01T21:34:00"
    }
   ],
-  "last_run": "2026-12-01T21:08:24",
+  "last_run": "2026-12-01T21:33:57",
   "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/GE.1.log",
   "rc": 0,
   "reason": [],
+  "review": [
+   "changed files outside the allowed paths (revert them): ['models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/.gitignore']"
+  ],
   "role": "perf",
   "stamp": {
    "reused": [
@@ -536,15 +570,15 @@
     "GE.1#test_no_rebuild"
    ],
    "units": {
-    "GE.1#test_cross_branch": "d869df812d209d4a",
-    "GE.1#test_determinism": "eed53347d3a4b410",
-    "GE.1#test_gather_engine_ab": "a4e232321f32eae2",
-    "GE.1#test_no_rebuild": "ac7aa962fd39baf4",
-    "GE.1#test_packed_fast_tier": "35192d5852e81897",
-    "GE.1#test_packed_walls": "75f10f9966a60d34"
+    "GE.1#test_cross_branch": "65d7c06c85c6cf34",
+    "GE.1#test_determinism": "810e33fe7068b2af",
+    "GE.1#test_gather_engine_ab": "4100f89b1dc12a34",
+    "GE.1#test_no_rebuild": "364b7c891a6db1fd",
+    "GE.1#test_packed_fast_tier": "a138ba01ea61119d",
+    "GE.1#test_packed_walls": "b811e51927a347e2"
    }
   },
-  "started": "2026-12-01T21:08:21",
+  "started": "2026-12-01T21:33:52",
   "status": "PASS",
   "units": {
    "GE.1#test_cross_branch": "PASS",
