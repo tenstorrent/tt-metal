@@ -128,7 +128,10 @@ def slice_copy(t, positions, start, sp, tp, rows_total):
     for (lo, hi), lst in sorted(by_range.items()):
         b, e = [0] * len(shape), list(shape)
         b[-2], e[-2] = lo, hi
-        parts.append((ttnn.slice(t, b, e, memory_config=ttnn.DRAM_MEMORY_CONFIG), lo, lst))
+        if (lo, hi) == (0, per):  # (.45 12-01 [M]: a full-range ttnn.slice gave a tensor without the per-chip list (IndexError on read, rid 9003): copy whole)
+            parts.append((ttnn.clone(t, memory_config=ttnn.DRAM_MEMORY_CONFIG), 0, lst))
+        else:
+            parts.append((ttnn.slice(t, b, e, memory_config=ttnn.DRAM_MEMORY_CONFIG), lo, lst))
     return {"per": per, "parts": parts}
 
 
@@ -144,6 +147,8 @@ def own_rows_sliced(sc, positions):
         for p, c, i in lst:
             by_chip.setdefault(c, []).append((p, i))
         for c, pl in by_chip.items():
+            if c >= len(devs):
+                raise IndexError(f"S3 slice part: chip {c} of {len(devs)} device tensors (shape {tuple(tt_.shape)}, lo {lo}, rows {len(pl)})")
             a = ttnn.to_torch(devs[c]).float()
             a = a.reshape(-1, a.shape[-1])
             for p, i in pl:
