@@ -28,6 +28,7 @@ from typing import Any, Optional, Sequence
 import torch
 
 import ttnn
+from models.autoports.zai_org_glm_5_3_flash.tt import galaxy_defaults
 from models.autoports.zai_org_glm_5_3_flash.tt.config import DENSE_KDA, SPARSE_DSA, SPARSE_KDA
 from models.autoports.zai_org_glm_5_3_flash.tt.generator import (
     BLOCK_SIZE,
@@ -269,11 +270,8 @@ def set_knobs(sparse, tp: int = 1, t: int = 1):
     if tp > 1 and pre_split == "1" and os.environ.get("GLM53_MHC_PRE_EARLY") == "1":
         os.environ["GLM53_MHC_PRE_SPLIT"] = "1"
     # GLM53_STACK_KNOB_SET="d:K=V;s:K=V;a:K=V" (dense_kda / sparse_kda / sparse_dsa; K=- drops K; ";" or ","
-    # between items when no value holds a comma): overrides (A/B)
-    spec = os.environ.get("GLM53_STACK_KNOB_SET", "")
-    for item in filter(None, spec.split(";") if ";" in spec else spec.split(",")):
-        kind, kv = item.split(":", 1)
-        k, v = kv.split("=", 1)
+    # between items when no value holds a comma): overrides (A/B), parsed by galaxy_defaults.knob_set_items
+    for kind, k, v in galaxy_defaults.knob_set_items():
         if {"d": False, "s": True, "a": "dsa"}[kind] == key:
             if v == "-":
                 os.environ.pop(k, None)
@@ -1883,8 +1881,10 @@ class StackBackend(ModelBackend):
     # KDA layer in _kda_layers order. S_t's pages [s_page0, s_page0 + n_s) hold the layer's recurrent state at the cut
     # in the live state tensor's slot-row page layout (the n_s pages one slot occupies); C_t (the live conv tensor's
     # page geometry and dtype) holds the layer's conv carry at the cut in tile row c_row. kv.extra["kda_snap_at"] =
-    # (slot, cut) is set by the host BEFORE the replay that writes them (with its snap_end). An export from the
-    # snapshot consumes the tag: one export per snapshot, so a later request in the same slot never reads a stale one.
+    # (slot, cut) is set by TPPrefill.prefill right after it enqueues the replay that writes them (with its snap_end).
+    # An export from the snapshot consumes the tag: one export per snapshot, so a later request in the same slot never
+    # reads a stale one. Every per-request replay rewrites the staging, so TPPrefill.prefill drops the tag before each
+    # replay (an in-pass cut's tag, which no export consumes, included): a tag never outlives the replay that wrote it.
     KDA_SOURCES = ("live", "snapshot")
 
     @property
@@ -2451,6 +2451,16 @@ class StackBackend(ModelBackend):
 
                 self.pmk = PmkStack(self.tpp, min(n_pmk, len(self.tpp.layers))).attach()
             self.prefill_state_io = self.tpp.sio is not None  # attach / snapshot ride inside the prefill trace
+            if self.kda_checkpoint_in_replay:  # (a grep-able knob line: the gates require it)
+                from loguru import logger  # noqa: PLC0415
+
+                logger.info(f"StackBackend: GLM53_PF_KDA_SNAPSHOT active (the KDA state at a checkpoint cut inside "
+                            f"every prefill replay: {sum(pl.kind != SPARSE_DSA for pl in self.tpp.layers)} KDA "
+                            f"layers' bounded cut scans over {self.tpp._kda_sp_ranks()} rank(s))"
+                            + (f"; GLM53_STACK_PREFIX_CUT: the DSA rings at the cut too (the "
+                               f"{sum(pl.kind == SPARSE_DSA for pl in self.tpp.layers)} sparse_dsa layers'"
+                               + (" + the MTP indexer's" if self.tpp._mtp_ring_cut() else "") + " ring cut scratches)"
+                               if getattr(self.tpp, "ring_cut", False) else ""))  # fmt: skip
             self._prep_dram("before TPPrefill.compile")
             self.tpp.compile()
             self._prep_dram("after TPPrefill.compile")
@@ -2742,19 +2752,22 @@ class StackBackend(ModelBackend):
 
     def prefill_chunk(self, tokens: torch.Tensor, *, kv_cache: StackCache, slot: int, chunk_start: int, n_valid: int,
                       logits_rows: str, sample=None, io: Optional[DecodeIO] = None, state_src: Optional[int] = None,
-                      state_snap: Optional[int] = None, snap_at: Optional[int] = None):  # fmt: skip
+                      state_snap: Optional[int] = None, snap_at: Optional[int] = None,
+                      cut_snap: Optional[int] = None):  # fmt: skip
         """prefill as decode steps of slot `slot` alone (every other row inactive: their state, positions and token rows
         are restored afterwards) -> the logits of the chunk's last position ([1, V], logits_rows "last"), of every
         position ([n, V], "all"), nothing ("none"), or with `sample` the device-sampled token of the last position
-        (left in the slot's decode token row)"""
+        (left in the slot's decode token row). cut_snap (with snap_at, GLM53_PF_KDA_SNAPSHOT): the snapshot entry that
+        receives the slot's state at the cut snap_at inside this chunk (TPPrefill.prefill)"""
         io = io or kv_cache.extra["io"]
         self._kv = kv_cache
         tpp = getattr(self, "tpp", None)
         if tpp is not None and tpp.kv is kv_cache and logits_rows != "all":
             return self._prefill_chunk_tp(tokens, kv_cache=kv_cache, slot=slot, chunk_start=chunk_start,
                                           n_valid=n_valid, logits_rows=logits_rows, sample=sample, io=io,
-                                          state_src=state_src, state_snap=state_snap, snap_at=snap_at)  # fmt: skip
-        if snap_at is not None:
+                                          state_src=state_src, state_snap=state_snap, snap_at=snap_at,
+                                          **({"cut_snap": cut_snap} if cut_snap is not None else {}))  # fmt: skip
+        if snap_at is not None or cut_snap is not None:
             raise ValueError("a KDA snapshot at a cut needs the TP prefill (GLM53_PF_KDA_SNAPSHOT)")
         # the decode-step prefill has no in-trace state I/O: a prefix attach is a plain DMA before the chunk, a
         # snapshot one after it (the generator does both itself while prefill_state_io is False; the "all" logits
@@ -2829,11 +2842,12 @@ class StackBackend(ModelBackend):
         return rows[-1] if rows else None
 
     def _prefill_chunk_tp(self, tokens, *, kv_cache, slot, chunk_start, n_valid, logits_rows, sample, io,
-                          state_src=None, state_snap=None, snap_at=None, group=None):  # fmt: skip
+                          state_src=None, state_snap=None, snap_at=None, group=None, cut_snap=None):  # fmt: skip
         """Stage 16 batched prefill of one chunk (tt/prefill_tp.py: ONE trace replay for all layers + the head on the
         chunk's last valid row). The head runs with only `slot` active at the last position; the other rows' tokens /
         positions / sampler params are restored afterwards (as the decode-step prefill does). A fresh request needs no
-        reset_slot: the trace zeroes the KDA scratch (state_io, fresh flag) and writes it back into the slot."""
+        reset_slot: the trace zeroes the KDA scratch (state_io, fresh flag) and writes it back into the slot.
+        cut_snap: the entry that receives the state at the cut snap_at (TPPrefill.prefill; never inside a group)."""
         tm = [("start", _time.perf_counter())] if os.environ.get("GLM53_PF_HOST_TIMING") == "1" else None
         if chunk_start == 0 and self.tpp.sio is None:
             self.reset_slot(kv_cache, slot)
@@ -2843,11 +2857,12 @@ class StackBackend(ModelBackend):
 
         def run(head: bool):
             if group is not None:  # a group never carries a store-A cut (the generator runs that chunk alone)
-                assert snap_at is None, "a KDA snapshot cut inside a prefill group"
+                assert snap_at is None and cut_snap is None, "a KDA snapshot cut inside a prefill group"
                 return group.prefill(tokens, slot=slot, chunk_start=chunk_start, n_valid=list(n_valid), head=head,
                                      state_src=state_src, state_snap=state_snap)  # fmt: skip
             return self.tpp.prefill(tokens, slot=slot, chunk_start=chunk_start, n_valid=n_valid, head=head,
-                                    state_src=state_src, state_snap=state_snap, snap_at=snap_at)  # fmt: skip
+                                    state_src=state_src, state_snap=state_snap, snap_at=snap_at,
+                                    **({"cut_snap": cut_snap} if cut_snap is not None else {}))  # fmt: skip
 
         nohead_ok = (group.ready(group.windows(chunk_start, list(n_valid)), head=False) if group is not None
                      else self.tpp.nohead_ready(chunk_start, n_valid))  # fmt: skip
