@@ -7,7 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from ....models.vae.minimax_h3.latent_upscaler_minimax_h3 import BLOCKS, bilinear, fold_state, scale_norms
+from ....models.vae.minimax_h3.latent_upscaler_minimax_h3 import BLOCKS, bilinear, chip_shapes, fold_state, scale_norms
 
 C = 64
 
@@ -72,7 +72,10 @@ def _folded(state, x, size, chips=4):
             p = f"{stage}_blocks.{i}."
             h = h + conv(gn(conv(gn(h, p + "norm1"), p + "conv1"), p + "norm2"), p + "conv2")
             h = h + conv(gn(h, f"{stage}_temporal.norm"), f"{stage}_temporal.conv") if i % 2 == 0 else h
-        if stage == "in":
+        if stage == "in" and h.shape[2] % chips:  # the rows whole on every chip: each takes its share of the target's
+            to_rows = bilinear(size[0], h.shape[2]).reshape(chips, -1, h.shape[2])
+            h = torch.cat([matrix @ h for matrix in to_rows], dim=2) @ bilinear(size[1], h.shape[3]).T
+        elif stage == "in":
             rows, haloed = h.shape[2] // chips, F.pad(h, (0, 0, 1, 1), mode="replicate")
             to_rows = bilinear(size[0] // chips, rows, halo=1)
             h = torch.cat([to_rows @ haloed[:, :, i * rows : (i + 1) * rows + 2] for i in range(chips)], dim=2)
@@ -80,9 +83,20 @@ def _folded(state, x, size, chips=4):
     return conv(gn(h, "norm_out"), "conv_out")[:, :24].transpose(0, 1)[None]
 
 
-@pytest.mark.parametrize("size", [(12, 18), (16, 20), (8, 12)])
-def test_the_folded_weights_and_the_resize_matrices_give_the_files_net(size):
-    state, x = _file_state(), torch.randn(1, 24, 8, 8, 12, generator=torch.Generator().manual_seed(1))
+# (8, ...): a height that splits over the four chips; 30 and 26: one that does not, the rows whole on every chip
+@pytest.mark.parametrize("rows, size", [(8, (12, 18)), (8, (16, 20)), (8, (8, 12)), (30, (48, 16)), (26, (48, 22))])
+def test_the_folded_weights_and_the_resize_matrices_give_the_files_net(rows, size):
+    state, x = _file_state(), torch.randn(1, 24, 8, rows, 12, generator=torch.Generator().manual_seed(1))
     reference, folded = _reference(state, x, size), _folded(state, x, size)
     assert folded.shape == (1, 24, 8, *size)
     assert (folded - reference).abs().max() < 1e-4 * reference.abs().max()
+
+
+def test_a_height_that_does_not_split_stays_whole_on_every_chip(expect_error):
+    """640x480 before 1024x768 and 736x416 before 1344x768; a height that splits is shared out as before."""
+    assert chip_shapes(72, 30, 40, (48, 64), (4, 8)) == ((9, 30, 40), (9, 12, 64), True)
+    assert chip_shapes(72, 26, 46, (48, 84), (4, 8)) == ((9, 26, 46), (9, 12, 84), True)
+    assert chip_shapes(72, 32, 56, (48, 84), (4, 8)) == ((9, 8, 56), (9, 12, 84), False)
+    for frames, target in ((70, 48), (72, 50)):
+        with expect_error(ValueError, "do not split"):
+            chip_shapes(frames, 30, 40, (target, 64), (4, 8))
