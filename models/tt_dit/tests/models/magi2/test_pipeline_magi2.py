@@ -132,7 +132,13 @@ def test_preview_pass_time(mesh_device):
         return time.time() - t0
 
     warm = cfg_pass()
-    passes = [cfg_pass() for _ in range(2)]
+    model.timing.clear()
+    passes = [cfg_pass() for _ in range(3)]
+    phase_s = {k: round(v / 3, 3) for k, v in model.timing.items()}  # per CFG pass
+    model.speculate = False
+    host_read_passes = [cfg_pass() for _ in range(2)]  # MoE loads read per layer (stage 2's path), same node
+    model.speculate = True
+    cfg_pass()  # plans again for the speculative path
     stats = [m.stats[-1] for m in _moes(model)]
     # A CFG pass on new noise: routing changes as much as between two samples (more than between denoising steps).
     regathers = sum(m.regathers for m in _moes(model))
@@ -188,7 +194,9 @@ def test_preview_pass_time(mesh_device):
         "new_noise_cfg_pass_s": new_noise_pass, "new_noise_regathers": new_noise_regathers,
         "regathers_before": regathers, "spec_vs_exact_max_diff": spec_diff,
         "spec_redos": sum(m.spec_redos for m in _moes(model)), "spec_replans": sum(m.replans for m in _moes(model)),
-        "speculate": model.speculate,
+        "speculate": model.speculate, "phase_s_per_cfg_pass": phase_s, "host_read_cfg_pass_s": host_read_passes,
+        "replan_reasons": {k: sum(m.replan_reasons.get(k, 0) for m in _moes(model))
+                           for k in ("new", "ranking", "headroom", "smaller")},  # fmt: skip
         "layer_ms": {k: [round(1000 * min(v), 1), round(1000 * sum(v) / len(v), 1), len(v)] for k, v in times.items()},
         "moe_rows_maxload_rowsrun_pairs": stats,
         "moe_tiers": [m.last_plans for m in _moes(model)],

@@ -226,6 +226,7 @@ class CoreMultiHeadMoE(Module):
         self.spec: dict[int, dict] = {}  # row count n -> speculative plan
         self.pending: list = []  # (n, device loads, plan) of speculative calls since the last finish
         self.replans = self.spec_redos = 0
+        self.replan_reasons: dict[str, int] = {}
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         h, e, d, i = self.num_heads, self.num_experts, self.d, self.inter
@@ -382,6 +383,7 @@ class CoreMultiHeadMoE(Module):
                 kept = None
         dev, axes = lay.mesh_device, [None, lay.tp_axis, lay.sp_axis, None]
         if kept is None:
+            self._drop_spec()  # speculative plans hold the old ranking
             self._drop_ranked()
             # perm and weight_rows built on device from the order (integers below 2^24: exact in fp32).
             order_t = tensor.from_torch(order.float().view(1, h_all, sp, ec), device=dev, dtype=ttnn.float32,
@@ -438,13 +440,16 @@ class CoreMultiHeadMoE(Module):
         offset, cap = self._plan_tensors(plans, order)
         return {"plans": plans, "rows": rows, "offset": offset, "cap": cap, "order": order}
 
-    def _fits(self, loads: torch.Tensor, state: dict) -> bool:
+    def _fits(self, loads: torch.Tensor, state: dict, log: bool = False) -> bool:
         """Every device's load at every rank within its tier's capacity in `state`."""
         hl = self.local_heads
         for hh, tiers in enumerate(state["plans"]):
             ranked = torch.gather(loads[hh::hl].long(), -1, state["order"][hh::hl])  # [tp, sp, ec]
             for a, b, c in tiers:
                 if int(ranked[..., a:b].max()) > c:
+                    if log:
+                        logger.info(f"MoE overflow: local head {hh}, ranks {a}-{b}: load {int(ranked[..., a:b].max())}"
+                                    f" > capacity {c}")  # fmt: skip
                     return False
         return True
 
@@ -458,11 +463,15 @@ class CoreMultiHeadMoE(Module):
         """After an exact call with these loads: keep the speculative plan for n if it still has headroom and is not
         much larger than a fresh one, else plan again (re-ranking if the kept ranking got too costly)."""
         state = self.spec.get(n)
+        reason = "new" if state is None else "ranking"
         if state is not None and state["order"] is self.ranked["order"]:
             margin = (loads.float() * self.SPEC_MARGIN + self.SPEC_SLACK).ceil()
             _, fresh = self._plans(margin, state["order"], n, self.ranked["bounds"])
-            if self._fits(margin, state) and state["rows"] <= self.REPLAN_SAVING * fresh + self.TIER_COST_ROWS:
+            fits = self._fits(margin, state)
+            if fits and state["rows"] <= self.REPLAN_SAVING * fresh + self.TIER_COST_ROWS:
                 return
+            reason = "headroom" if not fits else "smaller"
+        self.replan_reasons[reason] = self.replan_reasons.get(reason, 0) + 1
         order = torch.sort(loads.long(), dim=-1, descending=True, stable=True).indices
         _, free = self._plans(loads, order, n)
         _, kept = self._plans(loads, self.ranked["order"], n, self.ranked["bounds"])
@@ -489,7 +498,7 @@ class CoreMultiHeadMoE(Module):
         loads = tensor.to_torch(stacked, mesh_axes=[None, lay.tp_axis, lay.sp_axis, None])  # [calls, H, sp, ec]
         if len(calls) > 1:
             ttnn.deallocate(stacked)
-        ok = all(m._fits(loads[i], st) for i, (m, _, _, st) in enumerate(calls))
+        ok = all(m._fits(loads[i], st, log=True) for i, (m, _, _, st) in enumerate(calls))
         for i, (m, n, load, st) in enumerate(calls):
             ttnn.deallocate(load)
             m.last_loads, m.last_plans = loads[i], st["plans"]
@@ -561,6 +570,8 @@ class CoreMultiHeadMoE(Module):
         # Every device's expert loads (host sync): the tiers and each device's experts in load order.
         load = ttnn.sum(mask, dim=2, keepdim=True)  # [1, hl, 1, ec] tokens per local expert
         state = self.spec.get(n) if self.speculate and self.ranked is not None else None
+        if state is not None and state["order"] is not self.ranked["order"]:
+            state = None  # planned for another ranking
         if state is not None:  # tiers from the previous call; loads checked in finish_speculative
             self.pending.append((n, load, state))
             plans, perm, offset, weight_rows = state["plans"], self.ranked["perm"], state["offset"], self.ranked["rows"]
@@ -942,6 +953,7 @@ class Magi2PreviewTransformer(Module):
         self.keep_cols = layout.replicated(keep)
         self.rope_bands = None  # the checkpoint's pre_adapter.rope.bands, for PreviewSequence
         self.speculate = True  # MoE expert capacities from the previous call, checked once per pass (lossless)
+        self.timing: dict[str, float] = {}  # host seconds per forward phase, summed over calls
 
     def sequence(self, video_thw: tuple[int, int, int], n_audio: int, n_text: int) -> PreviewSequence:
         return PreviewSequence(self.layout, video_thw, n_audio, n_text, rope_bands=self.rope_bands)
@@ -1049,11 +1061,19 @@ class Magi2PreviewTransformer(Module):
         moes = self.moes()
         for m in moes:
             m.speculate = self.speculate
+        tm = self.timing
         while True:
+            t0 = time.perf_counter()
             s = self.block(h, seq.rope, seq.masks, seq.n)
+            t1 = time.perf_counter()
             out = seq.to_host(self.post_adapter(s, seq.masks))
+            t2 = time.perf_counter()
             # Speculative MoE capacities: if an expert overflowed, run again with host-read loads (exact).
-            if CoreMultiHeadMoE.finish_speculative(moes):
+            ok = CoreMultiHeadMoE.finish_speculative(moes)
+            t3 = time.perf_counter()
+            for k, v in (("block_issue", t1 - t0), ("output_read", t2 - t1), ("finish_moe", t3 - t2)):
+                tm[k] = tm.get(k, 0.0) + v
+            if ok:
                 break
             logger.info("MoE capacity overflow in a speculative pass: running the pass again")
         return out[:nv, :48], out[nv : nv + na, :64]
