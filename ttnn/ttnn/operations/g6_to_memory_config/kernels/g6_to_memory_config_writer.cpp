@@ -152,7 +152,11 @@ FORCE_INLINE void drain_pages(const Dst& dst, BounceDrain& drain, uint32_t begin
     for (uint32_t page = begin; page < end;) {
         const uint32_t block_end = page + drain.room();
         const uint32_t run = target_run_pages(dst, page, block_end < end ? block_end : end);
-        drain.pages(dst.get_noc_addr(page), run);
+        // The bounce target is DRAM. Each Blackhole DRAM bank has one endpoint per NoC in the firmware bank table;
+        // the writer writes through the one the OTHER NoC's table names (the readers' endpoint). The coordinates are
+        // translated, so this NoC reaches it, and it is the same bank memory. Perf 2 (bounce_write_path): Qwen 2183
+        // 220.0 -> 211.2 us, 2179 123.0 -> 119.0 us; the bank's third endpoint is not a valid write path.
+        drain.pages(dst.get_noc_addr(page, 0, 1 - noc_index), run);
         page += run;
     }
 }
