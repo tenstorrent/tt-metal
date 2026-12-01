@@ -46,7 +46,7 @@ The files go to the profiler log directory (`TT_METAL_PROFILER_DIR` or `generate
 |---|---|
 | `device_id`, `program_id` | chip and the program runtime id, the id the device profiler logs as the op identifier |
 | `launch_seq` | launch number, unique in the process |
-| `flags` | bit 0 `overlapped`: another program was in flight; bit 1 `unsettled`: write counters were still moving after 8 reads; bit 2 `interval_wrapped` (controller rows); bit 3 `not_finished`: nobody waited for the program, closed when the device closed; bit 4 `service_active`: a service workload ran on the device |
+| `flags` | bit 0 `overlapped`: another program was in flight; bit 1 `unsettled`: write counters were still moving after 8 reads; bit 2 `interval_wrapped` (controller rows); bit 3 `not_finished`: nobody waited for the program, closed when the device closed; bit 4 `service_active`: a service workload or an internal program (profiler sync, tensor prefetcher) ran on the device during the window |
 | `elapsed_ns` | host time from the start snapshot to the final snapshot |
 | `dram_x`, `dram_y`, `noc` | translated coordinates of the tile and the NoC |
 | `counter`, `delta_words`, `self_words` | counter name, its wrapped difference with the capture's own reads removed, and the words removed |

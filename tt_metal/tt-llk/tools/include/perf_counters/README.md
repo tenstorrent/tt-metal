@@ -29,6 +29,9 @@ NoC interface (NIU) event counters, namespace `llk::perf::noc`:
 
 Reference: `docs/performance_counters/noc_counters.md`.
 
+Flag bits that every tt-metal host capture family shares (`host_capture_types.h`, namespace `llk::perf::host_capture`):
+overlapped, not finished, service active.
+
 DRAM channel tile counters (read by the host, not by a core), namespace `llk::perf::dram`:
 
 - `dram_counters_types.h`: `Arch`, `Layout`, the memory controller's `ControllerEntry` = `{name, address}`,

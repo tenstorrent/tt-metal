@@ -1,0 +1,119 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <ostream>
+#include <set>
+#include <string_view>
+
+#include <tt-metalium/vocabulary/device_types.hpp>
+
+#include "perf_counters/host_capture_types.h"
+
+namespace tt::llrt {
+class RunTimeOptions;
+}
+
+namespace tt::tt_metal {
+class IDevice;
+class Program;
+class MetalContext;
+}  // namespace tt::tt_metal
+
+// Plumbing shared by the capture families that measure one slow-dispatch program at a time from the host: the per
+// (context, chip) registry, the launch sequence, which program a wait closes, the flags every family shares, the log
+// files and the hooks of the dispatch paths. A family only supplies a Family.
+namespace tt::tt_metal::host_capture {
+
+namespace hc = llk::perf::host_capture;
+using hc::FLAG_NOT_FINISHED;
+using hc::FLAG_OVERLAPPED;
+using hc::FLAG_SERVICE_ACTIVE;
+
+// Identifies one launch: the address of its Program. Unlike the runtime id, which is 0 outside ttnn, it differs
+// between two programs in flight.
+using Token = const void*;
+
+struct Launch {
+    uint64_t seq = 0;         // unique in the process; every family writes the rows of a launch under it
+    uint64_t program_id = 0;  // the program's runtime id, the op identifier the device profiler logs
+    uint32_t flags = 0;       // shared flag bits known so far; a family adds its own to its rows
+};
+
+enum class Close {
+    Waited,      // the host saw the program's cores idle
+    Overlapped,  // the next program starts on the device, the window ends at that instant
+    NotFinished  // nobody waited, the device is closing
+};
+
+// What a family keeps per (context, chip), created when the family is enabled for the device's first launch.
+class FamilyState {
+public:
+    virtual ~FamilyState() = default;
+};
+
+// Callbacks run with the device's capture lock held, one launch at a time per device.
+struct Family {
+    const char* option;  // the environment option that enables it
+    bool (*enabled)(const tt::llrt::RunTimeOptions&);
+    std::unique_ptr<FamilyState> (*make_state)();
+    void (*begin)(MetalContext&, ChipId, FamilyState&, const Launch&);  // right before the go signal
+    void (*end)(MetalContext&, ChipId, FamilyState&, const Launch&, Close);
+};
+
+// The launch in flight on one device and the internal programs, with no device access.
+class LaunchTracker {
+public:
+    struct Open {
+        Launch launch;
+        Token token = nullptr;
+        uint64_t internal_launches = 0;  // internal launches seen when it started
+    };
+
+    const std::optional<Open>& pending() const { return pending_; }
+
+    // Starts a launch; a launch still in flight is dropped, so callers take() it first.
+    void begin(const Launch& launch, Token token);
+
+    // Removes and returns the launch in flight when token is null or is the one that started it.
+    std::optional<Open> take(Token token = nullptr);
+
+    void internal_started(Token token);
+    void internal_done(Token token);
+    bool internal_active() const { return !internal_.empty(); }
+
+    // FLAG_SERVICE_ACTIVE when an internal program ran at any time of the launch's window.
+    uint32_t window_flags(const Open& open) const;
+
+private:
+    std::optional<Open> pending_;
+    std::set<Token> internal_;
+    uint64_t internal_launches_ = 0;
+};
+
+// Slow dispatch hooks. begin_program runs right before the go signal of a program, end_pending when the cores of the
+// launch in flight are idle (only that launch when a token is given), release when the context closes.
+void begin_program(MetalContext& ctx, IDevice& device, const Program& program);
+void end_pending(MetalContext& ctx, ChipId chip, Token token = nullptr);
+void release(MetalContext& ctx);
+
+// Programs launched with force_slow_dispatch (profiler sync programs, the tensor prefetcher) are never measured. Their
+// launch and the wait that ends them go through these, so a window they overlap is flagged and their wait never ends a
+// user program's window.
+void internal_launched(MetalContext& ctx, ChipId chip, const Program& program);
+void program_done(MetalContext& ctx, ChipId chip, const Program& program);
+
+// Logs once per enabled family that fast dispatch programs are not captured.
+void note_fast_dispatch(const tt::llrt::RunTimeOptions& rtoptions);
+
+// Calls write with the stream of a file in the profiler log directory. The first call of a process for a name starts
+// a fresh file with the header, later calls append. Calls are serialized.
+void write_log(std::string_view name, std::string_view header, const std::function<void(std::ostream&)>& write);
+
+}  // namespace tt::tt_metal::host_capture
