@@ -140,6 +140,8 @@ TIMES (blx04, jobs 894 and 900, steady records; the box was loaded, load 32-38)
   learned upscaler, host CPU, 4 threads: 509 s, 525 s (896x512 first pass); 606 s, 552 s (736x416).
   (ex1's 896x512 upscale took 1098 s of wall time, about 9 min of it paused behind the measures: no timing record.)
   whole clip, device time: 2p-046 6.70 + 8.30 = 15.0 s; 2p-030 4.53 + 8.19 = 12.7 s; each plus the upscaler.
+  The upscaler's seconds are host time (CPU), not device time: 2p-046 is 15.0 s on the device and 509-525 s
+  on the host; 2p-030 is 12.7 s on the device and 552-606 s on the host.
   Not steady, left out of the lines above: the alley's own passes (first of their size in a job: 26 s and
   more), the hedgehog's own first pass (cold prompt encode, 14.7 s; its 8 forwards 5.93 s). The 896x512 and
   736x416 first-pass lines are the steady records of the same sizes in job 894.
@@ -195,6 +197,8 @@ CLIPS AND PAIRS (pairs: control left, two-pass right, labelled; index.html plays
     clips/v1tm025-2p-046-fl-c4-s42.mp4   hedgehog seed 42, 2p-046
     clips/v1tm025-ctl-fl-cx-s42.mp4      ex1 seed 42, 8 dense forwards one pass
     clips/v1tm025-d4-fl-cx-s42.mp4       ex1 seed 42, dddd
+    clips/anchor8-dense-ca-s6.mp4, clips/anchor8-dense-c4-s42.mp4   copies of task 1066's 8-dense anchors
+    clips/dddd-1344-ca-s6.mp4, clips/dddd-1344-c4-s42.mp4           copies of task 1086's dddd clips
     pairs/<clip>.vs-anchor.full.mp4, pairs/<clip>.vs-dddd.full.mp4   full size (2688x768), for the look
     pairs/<clip>.vs-anchor.mp4, pairs/<clip>.vs-dddd.mp4             half size (1280 wide), quick view only:
                                                                      they hide fine shimmer
@@ -204,7 +208,9 @@ NOT RUN
     hedgehog seed 43, the owl of the old case list, the text rows, the Turbo file, a sparse first pass, the
     3D-conv upscaler: not run (case order of message id 2138; 3 jobs of 600 s).
     ex1 two-pass and hedgehog 2p-030: first passes done, second pass not run. The order was: a fourth job only
-    if the alley seed 6 clip is clearly steadier than the 8-dense anchor; it is not (0.82x / 0.89x).
+    if the alley seed 6 clip is clearly steadier than the 8-dense anchor; it is not (0.82x / 0.89x). The
+    coordinator's 07:12 PST update allowed one more clip, the hedgehog seed 42 two-pass clip, which job 900
+    had already rendered (it is the 2p-046 row above), and no job for ex1, hedgehog seed 43 or the owl.
     Kept for a later second pass: the upscaled latents of hedgehog 2p-030 and ex1 2p-046
     (/home/smarton/fasth3/data/t1094/out/ad0eadcc6592-v1tm025/up-*.safetensors). ex1 2p-030's upscale was
     stopped at 07:10 PST with the worker.

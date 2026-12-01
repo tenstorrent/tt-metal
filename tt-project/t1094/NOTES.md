@@ -176,3 +176,6 @@ RULE.txt (written 03:30 PST before any clip; never rewritten, only dated lines a
   (result folder) on blx04 stay until their end dates.
 - Left for a follow-up, only on a new go: second passes for hedgehog 2p-030 and ex1 2p-046 (upscaled latents
   kept), hedgehog seed 43, a device port of the upscaler.
+- 07:12 PST update (turn 3981.2): one more clip, the hedgehog seed 42 two-pass clip: already rendered by job 900
+  and measured, so no 4th job. Its report went out as a note at 07:20 PST; TABLE.txt names the update.
+  Reused controls copied into the result folder's clips/ (9 clips there).
