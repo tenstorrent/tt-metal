@@ -51,13 +51,13 @@ CONVERSE_CASES = {
     "glm_53": ((1, 64, 160, 512), (1, 64, 512, 256)),
 }
 
-# Expected device time [ns] per (pass, case): medians of back-to-back traced replays (three runs agreed within 1%).
-# Measured on four Blackhole chips of a LoudBox opened as the same 1x4 ring; to be confirmed on a QuietBox 2.
+# Expected device time [ns] per (pass, case): medians of back-to-back traced replays, measured on a QuietBox 2 by the
+# BH ccl nightly job (one CI run, at the fabric payload ring_device_params opens).
 EXPECTED_NS = {
-    ("qstem", "kimi_k31"): 74_900,
-    ("qstem", "glm_53"): 63_100,
-    ("converse", "kimi_k31"): 86_800,
-    ("converse", "glm_53"): 95_300,
+    ("qstem", "kimi_k31"): 78_200,
+    ("qstem", "glm_53"): 69_900,
+    ("converse", "kimi_k31"): 84_800,
+    ("converse", "glm_53"): 94_500,
 }
 
 
