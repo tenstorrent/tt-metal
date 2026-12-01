@@ -95,11 +95,13 @@ inline void llk_unpack_reconfig_data_format_srca(const std::uint32_t srca_new_op
         dim_stride_target == p_dim_stride_target::IGNORE,
         "Quasar unpack reconfig does not support stride/tile-dimension changes");
     const std::uint32_t srca_operand_id = get_operand_id(srca_new_operand);
-    // An operand unpacked to Dest has a Float32 gasket format; every other Float32 operand gets TF32 here.
+    // Only an operand unpacked to Dest has a Float32 or Int32 gasket format: a Float32 operand read through SrcA gets
+    // TF32 or narrower, and Int32 has no SrcA path.
+    const DataFormat dst_format = static_cast<DataFormat>(unpack_dst_format[srca_operand_id]);
     _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, EN_32BIT_DEST>(
         unpack_src_format[srca_operand_id],
         unpack_dst_format[srca_operand_id],
-        UnpackToDestEn && static_cast<DataFormat>(unpack_dst_format[srca_operand_id]) == DataFormat::Float32);
+        UnpackToDestEn && (dst_format == DataFormat::Float32 || dst_format == DataFormat::Int32));
 }
 
 template <bool EN_32BIT_DEST, p_dim_stride_target dim_stride_target, bool skip_int8 /*maybe_unused*/ = false>
