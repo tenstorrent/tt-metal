@@ -44,7 +44,12 @@ from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
-from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
+    MlaKvCache,
+    MlaKvCacheFormat,
+    init_kvpe_cache,
+    init_mla_kv_cache,
+)
 from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows
 
 GALAXY_SP = 8
@@ -64,7 +69,11 @@ GATE_CASES = {
 
 # Real-data cases: GLM-5.3 full layers on a real prompt (the 1M golden trace's), from a Galaxy prefill's
 # LayerOutputCapture (test_prefill_transformer_chunked.py) of rows [0, 517120). Shorter caches read a prefix.
-REAL_DATA_TRACE = Path(GLM53Adapter.prefill_trace_default).parent / "glm53-real-prompt-517k"
+REAL_DATA_TRACE = Path(
+    os.environ.get(
+        "GLM53_MLA_REAL_DATA_TRACE", Path(GLM53Adapter.prefill_trace_default).parent / "glm53-real-prompt-517k"
+    )
+)
 # name -> cache tokens; the timed chunk follows the cache.
 REAL_DATA_CASES = {"64k": 61440, "128k": 128000, "256k": 256000, "512k": LONG_CACHE_TOKENS}
 # The full layers whose top-k picks the median and the most distinct rows on this prompt. (The fewest, L2's, times like
@@ -182,7 +191,7 @@ class SparsePerfCase:
     mla: ttMLA
     x: ttnn.Tensor
     rope: dict
-    kvpe_cache: ttnn.Tensor
+    kvpe_cache: MlaKvCache
     index_kv_cache: ttnn.Tensor | None
     cache_layer_idx: int
     # ShardTensor2dMesh dims of a chunk's input: sequence over SP, hidden over TP.
@@ -191,6 +200,7 @@ class SparsePerfCase:
     indexer_indices: ttnn.Tensor | None = None
     # The previous layer's record of the prefix it pushed for this layer (timed in the full-layer case).
     prefix_entry: tuple | None = None
+    distinct_historical_rows_chip0: int | None = None
 
     def forward(self, start: int) -> ttnn.Tensor:
         """One chunk forward at `start`; the caller owns (and deallocates) the output."""
@@ -221,6 +231,7 @@ def build_sparse_perf_case(
     shared_layer: bool = False,
     sp_axis: int = 0,
     real_data: RealData | None = None,
+    fill_synthetic_prefix: bool = False,
 ) -> SparsePerfCase:
     """ttMLA, its caches and one chunk of input for forwards over a `cache + chunk` prefix.
 
@@ -233,6 +244,7 @@ def build_sparse_perf_case(
     real_data (GLM-5.3, sparse): that full layer, with its pretrained weights on the real prompt, one forward per earlier
     chunk filling its caches, so its top-k (which the shared layer reuses) is the model's. The shared layer keeps random
     weights: it runs no indexer, so they don't change which rows it reads.
+    fill_synthetic_prefix: fill the measured layer's KV and the full layer's index keys from seeded chunks before timing.
     """
     has_indexer = attn_mode == "sparse"
     tp_axis = 1 - sp_axis
@@ -258,6 +270,8 @@ def build_sparse_perf_case(
     index_cache_layers = 1
     mla_layer_idx, mla_layer_num, cache_layer_idx, first_layer_idx = 0, 1, 0, None
     assert real_data is None or full_indexer_layers, f"real_data needs a GLM-5.3 sparse layer, got {variant.name}"
+    assert not fill_synthetic_prefix or (has_indexer and real_data is None)
+    assert not shared_layer or full_indexer_layers, f"{variant.name} has no shared (indexer-reuse) layers"
     if full_indexer_layers:
         full_layer_indices = [i for i, mode in enumerate(config.indexer_types) if mode == "full"]
         assert len(full_layer_indices) == full_indexer_layers
@@ -302,8 +316,7 @@ def build_sparse_perf_case(
         num_kvpe_cache_layers=mla_layer_num if has_indexer else 1,
         tp_axis=kv_tp_axis if has_indexer else None,
     )
-    # Both caches start at zero: the ring indexer always covers the full prefix, so cache contents don't change
-    # op shapes or timing. (cold fills them with real chunk forwards.)
+    # The initial index-key contents determine which physical rows top-k will gather.
     index_kv_cache = None
     if has_indexer:
         index_kv_cache = init_kvpe_cache(
@@ -330,29 +343,44 @@ def build_sparse_perf_case(
             mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
         )
 
-    if real_data is None:
-        x = to_device(make_hidden(chunk, config.hidden_size, seed=42)[:, :chunk].unsqueeze(0))
-    else:
-        # Fill the caches the way the prompt did; the timed chunk comes next.
+    # A shared prompt direction mixed 2:1 with per-token noise reproduces the overlapping
+    # top-k sets seen on the captured GLM prompt (#67278). Seed by chunk so shared layers see identical inputs.
+    prompt_direction = (
+        torch.randn(config.hidden_size, generator=torch.Generator().manual_seed(999)) if fill_synthetic_prefix else None
+    )
+
+    def prefix_chunk(start):
+        if real_data is not None:
+            return to_device(real_data.layer_input(config, start, start + chunk))
+        generator = torch.Generator().manual_seed(1000 + start // chunk)
+        hidden = torch.randn(1, 1, chunk, config.hidden_size, generator=generator)
+        return to_device(hidden.add_(prompt_direction, alpha=2).mul_(5**-0.5).to(torch.bfloat16))
+
+    def fill_prefix(layer, kv_cache, slot, index_cache=None):
         for start in range(0, cache, chunk):
-            x = to_device(real_data.layer_input(config, start, start + chunk))
-            ttnn.deallocate(
-                mla.forward(
-                    x,
-                    rope,
-                    kvpe_cache,
-                    actual_start=start,
-                    cache_layer_idx=cache_layer_idx,
-                    index_kv_cache=index_kv_cache,
-                )
+            hidden = prefix_chunk(start)
+            out = layer.forward(
+                hidden,
+                rope,
+                kv_cache,
+                actual_start=start,
+                cache_layer_idx=slot,
+                index_kv_cache=index_cache,
+                force_kv_only=fill_synthetic_prefix,
             )
-            ttnn.deallocate(x)
-        x = to_device(real_data.layer_input(config, cache, cache + chunk))
+            if out is not None:
+                ttnn.deallocate(out)
+            ttnn.deallocate(hidden)
+
+    if fill_synthetic_prefix or real_data is not None:
+        fill_prefix(mla, kvpe_cache, cache_layer_idx, index_kv_cache)
+        x = prefix_chunk(cache)
+    else:
+        x = to_device(make_hidden(chunk, config.hidden_size, seed=42)[:, :chunk].unsqueeze(0))
     case = SparsePerfCase(mla, x, rope, kvpe_cache, index_kv_cache, cache_layer_idx, tuple(shard_dims))
-    if not shared_layer:
+    if not (shared_layer or fill_synthetic_prefix):
         return case
 
-    assert has_indexer and full_indexer_layers, f"{variant.name} has no shared (indexer-reuse) layers"
     out, indices = mla.forward(
         x,
         rope,
@@ -363,6 +391,19 @@ def build_sparse_perf_case(
         return_indexer_indices=True,
     )
     ttnn.deallocate(out)
+    historical_rows = None
+    if fill_synthetic_prefix:
+        # Sample one chip outside timing. A tied, zero-filled prefix collapses the 160 top-k lists
+        # to nearly one list of historical rows, even though every query returns 2048 valid keys.
+        sample = ttnn.to_torch(ttnn.get_device_tensors(indices)[0]).long()
+        historical_rows = sample[(sample >= 0) & (sample < cache)].unique().numel()
+        print(f"{variant.name} cache={cache} chip 0 distinct historical KV rows={historical_rows}")
+        assert historical_rows > 2 * sample.shape[-1], f"Top-k collapsed to {historical_rows} historical KV rows"
+    if not shared_layer:
+        case.distinct_historical_rows_chip0 = historical_rows
+        ttnn.deallocate(indices)
+        return case
+
     planner = mla.tt_ccl.sparse_kv_push_planner  # None where the push is off: the shared layer gathers
     prefix_entry = planner.prefetched.get(mla_layer_idx + 1) if planner is not None else None
     # Free the full layer before building the shared one: ttMLA holds reference cycles, so without a collection its
@@ -399,6 +440,8 @@ def build_sparse_perf_case(
         num_kvpe_cache_layers=mla_layer_num + 1,
         tp_axis=kv_tp_axis,
     )
+    if fill_synthetic_prefix:
+        fill_prefix(shared, shared_kvpe_cache, cache_layer_idx + 1)
     return SparsePerfCase(
         shared,
         x,
@@ -409,6 +452,7 @@ def build_sparse_perf_case(
         tuple(shard_dims),
         indexer_indices=indices,
         prefix_entry=prefix_entry,
+        distinct_historical_rows_chip0=historical_rows,
     )
 
 
@@ -438,8 +482,8 @@ def gate_params():
 
 
 def real_data_params():
-    """GLM-5.3 gate cases x REAL_DATA_LAYERS x REAL_DATA_CASES, on the Galaxy 8x4 only: the capture holds its positions."""
-    if BOX is None or BOX.name != "Galaxy":
+    """Read captured rows at their original token positions, re-sharded to the box by build_sparse_perf_case."""
+    if BOX is None or BOX.name not in ("Galaxy", "LoudBox"):
         return [
             pytest.param(
                 (8, 4),
@@ -448,13 +492,17 @@ def real_data_params():
                 "glm_5_3",
                 next(iter(REAL_DATA_LAYERS)),
                 next(iter(REAL_DATA_CASES)),
-                marks=pytest.mark.skip(reason="real-data sparse MLA perf runs on the Blackhole Galaxy 8x4 only"),
+                marks=pytest.mark.skip(
+                    reason="real-data sparse MLA perf requires a Blackhole Galaxy 8x4 or LoudBox 2x4"
+                ),
             )
         ]
+    # Keep absolute prompt positions. 128K is the long context supported by the LB gate.
+    depths = ("64k", "128k") if BOX.name == "LoudBox" else REAL_DATA_CASES
     return [
         pytest.param(*p.values, layer, data, id=f"{p.id}-{layer}-{data}")
         for p in gate_params()
         if GATE_CASES[p.values[3]][0] == "glm_5_3"
         for layer in REAL_DATA_LAYERS
-        for data in REAL_DATA_CASES
+        for data in depths
     ]

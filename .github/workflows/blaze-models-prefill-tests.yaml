@@ -326,10 +326,16 @@ jobs:
             title: "(GLM-5.3-744B) disaggregated prefill SC4 vs SC1 scaling"
           - model: glm53_mtp_kv_share
             title: "(GLM-5.3-744B) MTP KV share prefill SC4 vs SC1 scaling"
-          # sc4 alone: K3.1's sc1 leg runs 24 of 93 layers, so there is no sc1 baseline to scale from.
+          # sc4 alone: K3.1's sc1 leg runs 24 of 93 layers, so there is no sc1 baseline to scale from. Its SC4 leg
+          # runs the [RING,RING] carve (sc4_rr).
           - model: kimi_k3_1
-            title: "(Kimi-K3.1) disaggregated prefill SC4 perf"
+            title: "(Kimi-K3.1) disaggregated prefill SC4 [RING,RING] perf"
             sc4_only: true
+            ref: sc4_rr
+          - model: kimi_k3_1_packed
+            title: "(Kimi-K3.1) packed disaggregated prefill SC4 [RING,RING] perf"
+            sc4_only: true
+            ref: sc4_rr
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
         timeout-minutes: 20
@@ -345,9 +351,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MODEL: ${{ matrix.model }}
+          REF: ${{ matrix.ref || 'sc4' }}
         run: |
           id=$(gh api --paginate "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
-            --jq ".artifacts[] | select(.name == \"${MODEL}_pipeline_gantt.png\") | .id" | head -1)
+            --jq ".artifacts[] | select(.name == \"${MODEL}_${REF}_pipeline_gantt.png\") | .id" | head -1)
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           if [ -n "$id" ]; then
             echo "url=${run_url}/artifacts/${id}" >> "$GITHUB_OUTPUT"
@@ -359,7 +366,8 @@ jobs:
           python3 -m venv "${RUNNER_TEMP}/plot-venv"
           "${RUNNER_TEMP}/plot-venv/bin/pip" install --quiet matplotlib
           "${RUNNER_TEMP}/plot-venv/bin/python" models/demos/common/prefill/runners/ci/plot_chunk_time.py \
-            --metrics-dir perf_metrics --model "${{ matrix.model }}" -o "${{ matrix.model }}_chunk_time.png"
+            --metrics-dir perf_metrics --model "${{ matrix.model }}" --ref "${{ matrix.ref || 'sc4' }}" \
+            -o "${{ matrix.model }}_chunk_time.png"
           if [ -f "${{ matrix.model }}_chunk_time.png" ]; then
             echo "png=${{ matrix.model }}_chunk_time.png" >> "$GITHUB_OUTPUT"
           fi

@@ -744,6 +744,7 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
             // bf16 bits compared as a signed 16-bit integer: positive values keep their order and a sign-set word
             // (-0.0 or a tiny negative from rounding: no growth) is negative, so only positive growth above the
             // threshold rescales. (One signed compare: the riscv-tt GCC 15 crashes on the equivalent range check.)
+            // See tenstorrent/tt-metal#67162.
             rescale = static_cast<int16_t>(growth & 0xFFFFu) > static_cast<int16_t>(kLazyThrBits);
         }
 

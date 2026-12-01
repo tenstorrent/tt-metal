@@ -5,7 +5,8 @@ Pre-cluster hardware sanity check for Blackhole Galaxy 6U systems. Captures a
 invokes the `unit_tests_deployment` gtest binary, and on the longer tiers folds
 in the first-step triage tools, the QSFP tests and the sys-triage bundle. The
 `flash` tier reads every on-host ETH link twice with tt-triage instead, with no
-resets and no tests, then collects the sys-triage bundle. Emits a single JSON
+resets and no tests, then collects the sys-triage bundle. Every tier ends with
+the ERISC debug dump of the ETH firmware on every ETH core. Emits a single JSON
 report with per-check PASS/WARN/FAIL/SKIP status grouped by IP.
 
 ## Quick start
@@ -68,6 +69,10 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
 - `--bmc-api-url` / `--bmc-api-token` (default `$TT_BMC_API_URL` /
   `$TT_BMC_API_TOKEN`) feed the QSFP collector on every tier; without them it
   reads the FRU with ipmitool and collects no QSFP cages.
+- `--erisc-elf-dir` (default `/usr/local/share/exabox/eth-fw-elf`) is the host
+  directory of ETH FW release ELFs the [ERISC debug phase](#erisc-debug-phase)
+  decodes through, mounted read-only at the same path. Without it the phase
+  names the ELF each chip needs and reads nothing.
 - Tokens and credentials reach the container through a 0600 `--env-file`, never
   a command line.
 - `--output` is not forwardable — the wrapper owns the bind mount. Use
@@ -83,14 +88,15 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
 |---|---|---|---|---|---|---|---|---|
 | `flash` | none | — | — | 2 reads, 30 s apart | — | yes, if installed and BMC credentials set | snapshot + 2 triage reads + 30 s + sys-triage | Quick ETH link health, the unit read as found |
 | `daily` | `tt-smi -r`, `tt-smi -glx_reset`, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + gddr_fast (DRAM_TEST_FAST=1)                | host_side + device_side | — | yes, if installed | — | ~5 min + triage + ~7 min | The scheduled fleet run |
-| `weekly` | `tt-smi -r`, `tt-smi -glx_reset` × 2, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + full gddr matrix (3 DramDeployment tests) + gddr_act_c3 (pytest, ~10.3 min) + didt_matmul_galaxy (pytest, ~9 min); if gddr_act_c3 passed, `tt-smi -glx_reset`, a snapshot and gddr_act_c3 again (~11.3 min) | host_side + device_side | — | yes, if installed | — | ~40 min + triage + ~7 min | Every test, less often |
+| `weekly` | `tt-smi -r`, `tt-smi -glx_reset` × 2, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + full gddr matrix (3 DramDeployment tests) + gddr_retention (pytest, ~42 s) + gddr_act_c3 (pytest, ~10.3 min) + didt_matmul_galaxy (pytest, ~5 min); if gddr_act_c3 and gddr_retention passed, `tt-smi -glx_reset`, a snapshot and both again (~12 min), then 3 more rounds of `tt-smi -glx_reset`, a snapshot and gddr_retention (~1.4 min each), so gddr_retention sees 5 boots | host_side + device_side | — | yes, if installed | — | ~39 min + triage + ~7 min | Every test, less often |
 | `full` | as `weekly` | as `weekly`, with gddr_act_all (pytest, ~25.5 min) in place of gddr_act_c3, which the retest after the reset runs again too | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | `weekly` + ~30 min + sys-triage | A unit with an issue: everything, for the logs on its DIIM ticket |
 | `pre_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data before a BMC reboot |
 | `post_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data after a BMC reboot; for now the same as `pre_bmc_reboot` |
 
 The [sys-triage phase](#sys-triage-phase) runs last on `flash`, `full`,
 `pre_bmc_reboot` and `post_bmc_reboot` only; it collects a bundle for the ticket
-and never gates the run.
+and never gates the run. The [ERISC debug phase](#erisc-debug-phase) follows it on
+every tier, whatever the steps before it found, and never gates either.
 
 The old names still run, with a deprecation warning: `light` and
 `medium` as `daily`, `deploy` as `weekly`, `pre_reboot` as `pre_bmc_reboot`. The
@@ -107,9 +113,9 @@ the ETH status phase gates the run, since it is the whole of what `flash` checks
 
 What each tier runs is defined in one place, `TIERS` in
 [`tiers.py`](tiers.py): per tier, the pre-test resets, the tests, the post-test
-reset, the triage tools, and whether the ETH status read, the QSFP tests and
-sys-triage run. To add a
-step to a tier, or drop one, edit its entry there. The steps it can name are
+reset, the triage tools, and whether the ETH status read, the QSFP tests,
+sys-triage and the ERISC debug dump run. To add a step to a tier, or drop one,
+edit its entry there. The steps it can name are
 defined beside the phase that runs them: gtests in `TESTS` and pytests in
 `PYTESTS` (`diag/device_tests.py`), triage tools in `TRIAGE_TOOLS`
 (`diag/triage.py`). An unknown name fails at import. The phase order is fixed in
@@ -167,16 +173,58 @@ GDDR ACT screen (pytest, `tests/dram/test_dram_act_patterns.py`):
 - `gddr_act_c3` (`weekly`): controller 3, then all 8 controllers at once.
 - `gddr_act_all` (`full`): all 8 at once, then the corner controllers 7, 3, 4, 0 alone. Superset of `gddr_act_c3`.
 - A hit skips the remaining passes. A self-test plants the alias first, so a decode bug fails.
-- The alias is boot-dependent: a pass clears one boot. So a passing ACT test gets a `retest`:
-  `tt-smi -glx_reset`, snapshot validation, rerun as `<check>_after_reset`. The retest snapshot is the
+- The alias is boot-dependent: a pass clears one boot. So a passing ACT test gets a `retest`, if the tier's
+  other retest tests passed too (`gddr_retention` in `weekly` and `full`): `tt-smi -glx_reset`, snapshot
+  validation, rerun as `<check>_after_reset`. The last round's snapshot is the
   last `snapshot_after_*`, so the verdict uses it. `--skip-reset` / `--skip-tests` skip it;
   `Tier.retest` / `Tier.retest_reset` set the tests and the reset.
+- `Tier.retest_boots` gives a retest test more boots than 2. Each extra boot is one more round: reset,
+  snapshot validation, and a rerun of only the tests that want another boot, as `<check>_after_reset_<n>`.
+  Rounds stop at a reset that leaves the unit degraded, and after a round whose snapshot or tests failed.
+  `gddr_retention` gets 5 boots in `weekly` and `full`.
 
 Output, per hit:
 
 - `details`: `hits: chip <id> (UBB<n> ASIC<n> tray <serial> <bdf> ASIC ID <id>) <n> bad reads on <target>`
 - `diag_report.json` `data.summary.hits`: same, plus alias bits and the first bad read.
 - `logs/<check>.json`: full per-target results (the runner sets `DIAG_RESULT_JSON` for every pytest).
+
+`weekly` and `full` also run `gddr_retention`
+([`tests/dram/test_dram_retention.py`](../../../../tests/dram/test_dram_retention.py)), on 5 boots: the
+first run, then 4 retest rounds, each after `tt-smi -glx_reset` and a validated
+snapshot. The first round shares the ACT retest's reset and snapshot; the other
+three take ~1.4 min each on a galaxy (the reset 33 s, the snapshot ~6 s and the
+rerun ~42 s), so the 5 boots took 5.5 min of `weekly` through
+`run_diag_docker.sh` (2026-11-27). The snapshot after a reset waits until every
+ETH link has finished training, so it takes longer when a link to another galaxy
+can't finish: 1.0, 5.8 and 31.5 s on three galaxies. With 1 s snapshots the 5
+boots come to ~5.2 min; with 31.5 s ones they took 6.8 min.
+Each boot trains GDDR afresh. The deployment runner runs it once per iteration
+(5 by default); `daily` does not run it. It writes 99.9999% of each 4080 MiB
+bank once (all but the 64 B barrier at the bottom and the test's kernel
+binaries at the top), then reads all of it back and compares it 2, 4 and 6 s
+later. `gddr_fast` and `gddr_full` read each chunk straight back and cover
+32 MiB per bank, so they never test retention. A planted alias of address bit 26
+checks the checker on every chip first. Failing words go to
+`gddr_retention_<host>[_<Slurm job>]_<time>.json` in the logs directory, up to
+112 a slice per read (the rest are counted), each with its chip, bank, address,
+expected and read values, flipped bits, first failing read and classification:
+stale, alias of an address bit, other, or undecoded once its slice has had 4096
+bad pages in that read. On a 32-chip galaxy a run takes ~42 s, ~27 s of it
+opening the chips and loading the kernel (`run_diag_docker.sh`, 2026-11-27).
+`RETENTION_GAPS_S` sets the schedule (default `2,2,2`), `RETENTION_SECONDS=<s>`
+keeps reading at the last gap for triage, and `RETENTION_PATTERNS=2` adds the
+complement pattern so every cell holds both a 1 and a 0. The test overwrites the
+reserved bottom of DRAM, so it refuses to run with the device profiler, device
+print, watcher or DRAM-backed command queue enabled. Its kernel is
+`retention_dm.cpp` next to the ACT kernels in
+`ttnn/cpp/ttnn/operations/experimental/diagnostics/dram/kernels/`. By hand, with
+its negative test (`test_gddr_retention_detects_changes`), on every chip unless
+`RETENTION_CHIPS` lists some:
+
+```bash
+python_env/bin/pytest tests/dram/test_dram_retention.py
+```
 
 The reset cadence and test set per tier are in `tiers.py`; the gtest filters and
 pytest invocations themselves are `TESTS` / `PYTESTS` in `diag/device_tests.py`.
@@ -629,6 +677,65 @@ whose baked-in suite predates the phase has the `--skip-sys-triage` and
   `dpkg-query` sees the image's package database, not the host's. The
   `module=` version from `modinfo` is correct.
 
+## ERISC debug phase
+
+The last phase on every tier, whatever the phases before it found, dumps the ETH
+base firmware's state on every ETH core. For each ETH core of each chip it reads,
+with tt-exalens:
+
+- whether the `.init`, `.fw_version`, `.text` and `.rodata` sections in L1 match
+  the release ELF;
+- the ERISC0 PC and the function it is in, read over the debug bus while the core
+  keeps running;
+- the ETH, SerDes and MAC/PCS postcodes in `boot_results`, decoded to their names.
+
+It writes nothing to the chips and resets nothing, so it runs on `flash` and the
+BMC-reboot tiers too. It opens every chip, so it runs after everything else, and
+like the ETH status read it checks PCIe in sysfs first and opens no chip if one
+has dropped off. It is `diag/erisc_debug.py`; whether a tier runs it is
+`erisc_debug` in `tiers.py`. It never gates: what the cores were found doing is
+recorded, not judged.
+
+The dump runs as a child process, `python -m diag.erisc_debug`, under the same
+python as the ETH status read: tt-exalens comes with
+`tools/triage/requirements.txt`, which the `exabox-tools` image and
+`./create_venv.sh` install. A crash or hang in it costs this phase, not the
+report.
+
+### The ELF
+
+The dump decodes through the ELF published with the chip's ETH FW release,
+`eth_init-vX.Y.Z.elf`. Nothing downloads it: the ELFs are provisioned
+on the host, in `--erisc-elf-dir` (default `/usr/local/share/exabox/eth-fw-elf`). The
+dump reads each chip's ETH FW version, looks for `eth_init-vX.Y.Z.elf` (or
+`eth_init_vX.Y.Z.elf`) there, and uses it only if the ELF's own `.fw_version`
+section says the same version. A chip whose ELF is not there is not inspected,
+and the dump and the report say which file it needs:
+
+```
+ETH FW v1.14.0 on 32 device(s): needs eth_init-v1.14.0.elf, not found in /usr/local/share/exabox/eth-fw-elf; not inspected
+```
+
+To provision a host, copy the release's `eth_init-vX.Y.Z.elf` into that
+directory; `run_diag_docker.sh` mounts it read-only at the same path. The fleet
+launchers mount no ELF directory, so a scheduled run reports the phase as SKIP
+with the ELF each host needs.
+
+### Statuses
+
+| Status | Meaning |
+|---|---|
+| **PASS** | Every ETH core of every chip was read |
+| **WARN** | Some ETH cores were read, but not all: a chip's ELF is missing, or a core could not be read. `details` names what is missing. |
+| **SKIP** | Nothing read: the tier doesn't ask, tt-exalens is not importable, a chip dropped off PCIe, no chip's ELF is in the directory (`details` names each ELF needed), or the dump timed out (600 s backstop) or wrote no result |
+
+`details` also counts the cores whose FW sections in L1 differ from the ELF;
+`data` carries the ELFs used and missing, the cores that differ or could not be
+read, and a tally of the postcode names. The dump itself lands in
+`<output_dir>/logs/erisc_debug.txt`, beside `erisc_debug.json` (what was found,
+per core) and `erisc_debug.log` (command, exit code and stderr), so
+`collect_run_artifacts()` attaches them to the JIRA ticket with no extra wiring.
+
 ## Flags
 
 | Flag | Default | Purpose |
@@ -650,6 +757,8 @@ whose baked-in suite predates the phase has the `--skip-sys-triage` and
 | `--bmc-ip IP` | `$BMC_IP` | BMC address for sys-triage |
 | `--bmc-user USER` | `$BMC_USER` | BMC user for sys-triage |
 | `--bmc-password PASS` | `$BMC_PASSWORD` | BMC password for sys-triage. Prefer the variable: a flag value is visible in the process list. |
+| `--skip-erisc-debug` | off | Skip the ERISC debug dump entirely |
+| `--erisc-elf-dir PATH` | `/usr/local/share/exabox/eth-fw-elf` | ETH FW release ELFs (`eth_init-vX.Y.Z.elf`) for the ERISC debug dump. A chip whose ELF is not there is not inspected, and the phase names the ELF it needs. |
 | `--input-snapshot PATH` | — | Use a stored snapshot instead of calling tt-smi |
 | `--tt-smi-path PATH` | `/opt/tt_metal_infra/.../tt-smi` else `tt-smi` on PATH | Override tt-smi binary or repo path |
 | `--tt-metal-path PATH` | `$TT_METAL_HOME` | tt-metal repo root. The deployment-test binary is looked up under `build_Release/`, `build/`, `build_Debug/` and `build_RelWithDebInfo/`, in that order (`DEPLOYMENT_BIN_CANDIDATES`). |
@@ -800,6 +909,17 @@ on `bh-glx6u-37`, 320 of 384 ports were in that state, and before the
 collector's own query grew this guard it called all 208 internal links
 miscabled.
 
+## Manual runs in Snowflake
+
+The scheduled health check uploads its CSVs itself. A manual `tt-diagnose` run can't: it runs on a
+shared host that can't hold the Data team's SFTP key. `test_infrastructure/ship_manual_runs.py`
+sends those instead, from wherever the key can be kept. Every few minutes it picks up finished runs
+from the directory `tt-diagnose` writes to, writes their CSVs with `analyze()`, dated with the run's
+own time and marked `discard=1, discard_reason=manual-run` so they stay out of the fleet dashboards,
+and uploads them. Each run is sent once; a failed upload is retried. Dry runs are skipped. Its
+settings (where the runs are, the SFTP server and key, where to keep its state) come from the
+environment; the script's docstring lists them.
+
 ## Known issues
 
 - **PCIe Gen1 fallback**: host-PCIe chips occasionally train down to Gen1 instead
@@ -865,7 +985,8 @@ ninja -C build_Release unit_tests_deployment
 
 The `flash` tier needs no build, only triage's Python requirements, which
 `./create_venv.sh` installs into `python_env/` (or, into another environment,
-`uv pip install -r tools/triage/requirements.txt`).
+`uv pip install -r tools/triage/requirements.txt`). The ERISC debug dump runs on
+the same requirements.
 
 ## Repo layout
 
@@ -875,7 +996,8 @@ tools/scaleout/exabox/health_check_test_suite/
 ├── run_diag_docker.sh  # runs run_diag.sh inside the exabox-tools image; results land on the host
 ├── diag_runner.py      # CLI and the phase order. Also exposes run_diag() as a
 │                       #   programmatic entry point returning (exit_code, report_dict).
-├── tiers.py            # what each tier runs: resets, tests, triage, ETH status (+ summary), QSFP, sys-triage
+├── tiers.py            # what each tier runs: resets, tests, triage, ETH status (+ summary), QSFP, sys-triage,
+│                       #   ERISC debug
 ├── diag/               # the phases and what they share
 │   ├── model.py            # Check / Phase result model
 │   ├── common.py           # subprocess, console and path helpers
@@ -884,7 +1006,7 @@ tools/scaleout/exabox/health_check_test_suite/
 │   ├── snapshot_checks.py  # phase 1: the checks over a snapshot
 │   ├── resets.py           # phase 2: pre-test reset loop; phase 4: post-test reset
 │   ├── device_tests.py     # phase 3: deployment gtests (TESTS) and pytests (PYTESTS)
-│   ├── retest.py           # phase 3b: test -> reset -> snapshot -> test for Tier.retest
+│   ├── retest.py           # phase 3b: test -> reset -> snapshot -> test for Tier.retest, a round per extra boot
 │   ├── external.py         # ingesting checks written by external tools
 │   ├── triage.py           # phase 5: kmd_triage tools (TRIAGE_TOOLS)
 │   ├── eth_status.py       # phase 6: ETH status read: PCIe gate, two tt-triage reads, and the
@@ -893,11 +1015,13 @@ tools/scaleout/exabox/health_check_test_suite/
 │   ├── qsfp.py             # phase 7: QSFP tests, collection
 │   ├── qsfp_ingest.py      # phase 7: cluster-debug JSONL dump -> checks. No hardware in it: a stored
 │   │                       #   dump is all it needs, so it is tested at a desk. Runnable standalone.
-│   └── sys_triage.py       # phase 8: sys-triage bundle
+│   ├── sys_triage.py       # phase 8: sys-triage bundle
+│   └── erisc_debug.py      # phase 9: ERISC debug dump; the dump itself runs as `python -m diag.erisc_debug`
 ├── HEALTH_CHECK.md     # this file
 └── test_infrastructure/  # scheduled/CI harness around the diag suite
     ├── run_health_check.py              # entrypoint: run diag as a subprocess, then JIRA + CSV + SFTP
     ├── analyze_health_check_results.py  # diag_report.json -> runs/checks CSVs (Superset)
+    ├── ship_manual_runs.py              # sends manual tt-diagnose runs to Snowflake, discarded (see below)
     ├── requirements.txt                 # runtime deps (requests, paramiko, prometheus_client)
     └── utils/                           # supporting modules
         ├── diag_execution.py            # invoke diag_runner.py as a subprocess (timeout/kill aware)
@@ -914,7 +1038,7 @@ tools/scaleout/exabox/health_check_test_suite/
 
 The unit tests for the parsers and the harness live outside this directory, in
 `tools/scaleout/exabox/tests/` (e.g. `test_diag_runner_parsers.py`, `test_diag_tiers.py`,
-`test_diag_eth_status.py`).
+`test_diag_eth_status.py`, `test_diag_erisc_debug.py`).
 
 The `test_infrastructure/` harness previously lived in the `exabox-infra` repo and
 spun up a nested Docker container to run the diag suite. Now that the harness ships
