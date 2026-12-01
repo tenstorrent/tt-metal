@@ -111,6 +111,39 @@ def _expert_rows(loads: torch.Tensor, hl: int, step: int = 32) -> dict[str, int]
     return out
 
 
+def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
+    a, b = a.flatten().double(), b.flatten().double()
+    return float(torch.corrcoef(torch.stack([a, b]))[0, 1])
+
+
+def _low_precision_compare(model, batched_pass) -> dict:
+    """MAGI2_LP_COMPARE=1: one CFG-in-one-pass step lossless, then the low-precision configuration
+    (MAGI2_LP_FIDELITY / MAGI2_LP_BF8 / MAGI2_LP_ROUTER) on the same input: its time and its velocity against the
+    lossless one (PCC, relative RMSE). Changes the model, so it runs last."""
+    if os.environ.get("MAGI2_LP_COMPARE") != "1":
+        return {}
+    try:
+        model.speculate = False
+        ref = [tuple(t.clone() for t in o) for o in batched_pass()[1]]
+        lossless = [batched_pass()[0] for _ in range(2)]
+        fidelity = getattr(ttnn.MathFidelity, os.environ.get("MAGI2_LP_FIDELITY", "HiFi2"))
+        model.set_low_precision(fidelity=fidelity, bf8_weights=os.environ.get("MAGI2_LP_BF8", "1") == "1",
+                                router_matmul=os.environ.get("MAGI2_LP_ROUTER", "1") == "1")  # fmt: skip
+        batched_pass()
+        lp = [batched_pass()[0] for _ in range(2)]
+        out = batched_pass()[1]
+        names = ["cond_video", "cond_audio", "uncond_video", "uncond_audio"]
+        pairs = [(a, b) for o1, o2 in zip(ref, out) for a, b in zip(o1, o2)]
+        quality = {n: {"pcc": round(_pcc(a, b), 6), "rel_rmse": round(float((a - b).pow(2).mean().sqrt() / a.std()), 5)}
+                   for n, (a, b) in zip(names, pairs)}  # fmt: skip
+        logger.info(f"LOW PRECISION {model.low_precision}: {lp} s vs lossless {lossless} s; vs lossless {quality}")
+        return {"lp_config": model.low_precision, "lp_batched_cfg_pass_s": lp, "lossless_batched_cfg_pass_s": lossless,
+                "lp_vs_lossless_one_step": quality}  # fmt: skip
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"low-precision comparison failed: {type(e).__name__}: {e}")
+        return {"lp_error": str(e)}
+
+
 @MESH
 @pytest.mark.timeout(1200)
 def test_preview_pass_time(mesh_device):
@@ -171,9 +204,20 @@ def test_preview_pass_time(mesh_device):
         batched_out = batched_pass()[1]
         separate_out = [model(s, r, tv, ta, 500.0) for s, r in zip(seqs, rows)]
         batch_diff = [float((a - b).abs().max()) for bo, so in zip(batched_out, separate_out) for a, b in zip(bo, so)]
+        batch_diff += [round(_pcc(a, b), 6) for bo, so in zip(batched_out, separate_out) for a, b in zip(bo, so)]  # PCCs
         logger.info(f"CFG in one pass: {batched} s; max |diff| vs two passes (cond v, a, uncond v, a): {batch_diff}")
     except Exception as e:  # noqa: BLE001 - recorded; the rest of the measurements still run
         logger.warning(f"CFG in one pass failed: {type(e).__name__}: {e}")
+
+    # Repeatability of the default path (host-read loads, CFG in one pass): the same input twice, bitwise.
+    repeat_diff = None
+    if batch_diff is not None:
+        model.speculate = False
+        r1 = [tuple(t.clone() for t in o) for o in batched_pass()[1]]
+        r2 = batched_pass()[1]
+        repeat_diff = [float((a - b).abs().max()) for o1, o2 in zip(r1, r2) for a, b in zip(o1, o2)]
+        logger.info(f"default path repeated on the same input: max |diff| {repeat_diff}")
+        model.speculate = True
 
     # The batched pass with the 40 layers as a captured trace: time of replays, and the same outputs as untraced.
     traced, traced_capture, trace_diff = None, None, None
@@ -250,7 +294,8 @@ def test_preview_pass_time(mesh_device):
         "spec_redos": sum(m.spec_redos for m in _moes(model)), "spec_replans": sum(m.replans for m in _moes(model)),
         "batched_cfg_pass_s": batched, "batched_first_pass_s": batched_first, "batched_host_read_cfg_pass_s": batched_host_read, "batched_phase_s": batched_phase_s,
         "batched_vs_separate_max_diff": batch_diff, "traced_cfg_pass_s": traced, "traced_capture_s": traced_capture,
-        "traced_vs_untraced_max_diff": trace_diff,
+        "traced_vs_untraced_max_diff": trace_diff, "default_repeat_max_diff": repeat_diff,
+        **_low_precision_compare(model, batched_pass),
         "finish_timing_s_total": {k: round(v, 3) for k, v in type(_moes(model)[0]).finish_timing.items()},
         "speculate": model.speculate, "phase_s_per_cfg_pass": phase_s, "host_read_cfg_pass_s": host_read_passes,
         "replan_reasons": {k: sum(m.replan_reasons.get(k, 0) for m in _moes(model))
