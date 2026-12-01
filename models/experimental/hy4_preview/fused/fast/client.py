@@ -71,6 +71,38 @@ def ask(msg: dict, timeout: float):
     return json.loads(buf.split(b"\n", 1)[0])
 
 
+PYTHON_OF_A_TREE = (
+    "models/experimental/hy4_preview",
+    "models/demos/deepseek_v3_d_p",
+    "models/demos/deepseek_v3_b1/micro_ops",
+)
+
+
+def window_of(root: str, form: str) -> dict:
+    """The window a model cell needs: the root's tree, a hash of its Python (the *.py files under PYTHON_OF_A_TREE,
+    this package aside: another content = another window, a process cannot reload a model's package) and the
+    environment the window starts with (``form``: a file of KEY=VALUE words; what the model reads at import)."""
+    import hashlib
+    import shlex
+
+    h = hashlib.sha256()
+    for top in PYTHON_OF_A_TREE:
+        for base, dirs, files in os.walk(os.path.join(root, top)):
+            dirs[:] = sorted(d for d in dirs if d != "__pycache__" and not (d == "fast" and base.endswith("fused")))
+            for name in sorted(files):
+                if name.endswith(".py"):
+                    path = os.path.join(base, name)
+                    with open(path, "rb") as f:
+                        h.update(os.path.relpath(path, root).encode() + b"\0" + f.read() + b"\0")
+    env = {}
+    if form:
+        with open(form) as f:
+            for word in shlex.split(f.read(), comments=True):
+                key, _, value = word.partition("=")
+                env[key] = value
+    return dict(tree=root, py=h.hexdigest()[:24], env=env)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--cell")
@@ -84,6 +116,10 @@ def main() -> int:
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--start", action="store_true")
     ap.add_argument("--quiet", action="store_true", help="only the verdict and metric lines")
+    ap.add_argument(
+        "--tree", action="store_true", help="a window of the ROOT's own Python (a model cell): see window_of"
+    )
+    ap.add_argument("--form", default="", help="with --tree: a file of KEY=VALUE words, the window's environment")
     ap.add_argument(
         "--strict", action="store_true", help="after the request: program cache cleared, allocator against the floor"
     )
@@ -105,6 +141,8 @@ def main() -> int:
         budget_s=args.budget,
         strict=args.strict,
     )
+    if args.tree:
+        msg["window"] = window_of(msg["root"], args.form)
     t0 = time.time()
     reply = ask(msg, args.timeout)
     if reply is None and args.start and not os.environ.get("TT_KAGENT_JOB"):

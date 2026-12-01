@@ -82,7 +82,7 @@ class Session:
         self.floor_of = None  # what was resident when it was taken
 
     # -------------------------------------------------------------------------------------------- device
-    def ensure(self, profile: str):
+    def ensure(self, profile: str, cls=None):
         if self.profile == profile:
             return 0.0
         self.close()
@@ -96,7 +96,7 @@ class Session:
             self.device = ttnn.CreateDevice(device_id=0, **params)
             self.default_before = ttnn.GetDefaultDevice()
             ttnn.SetDefaultDevice(self.device)  # (as the ``device`` fixture of the cold cells does)
-        elif profile == "mesh":
+        elif profile.startswith("mesh"):
             # the 32 chips exactly as conftest.py's ``mesh_device`` fixture opens them for the cold tests
             # (``dict(pb.device_params(), trace_region_size=64 MB)`` on pb.MESH): its own helpers
             import conftest
@@ -104,7 +104,13 @@ class Session:
 
             from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
-            params = get_updated_device_params(dict(pb.device_params(), trace_region_size=64 << 20))
+            # (a cell with a profile "mesh:<name>" gives its test's own device parameters: ``mesh_params()``)
+            own = (
+                cls.mesh_params()
+                if hasattr(cls, "mesh_params")
+                else dict(pb.device_params(), trace_region_size=64 << 20)
+            )
+            params = get_updated_device_params(own)
             params.pop("require_exact_physical_num_devices", False)
             self.fabric_config = params.pop("fabric_config", None)
             tensix, reliability = params.pop("fabric_tensix_config", None), params.pop("reliability_mode", None)
@@ -145,7 +151,7 @@ class Session:
         device, profile = self.device, self.profile
         self.device = self.profile = None
         self.cwd_snap = None
-        if profile == "mesh":
+        if profile.startswith("mesh"):
             import conftest
 
             for submesh in device.get_submeshes():
@@ -164,6 +170,7 @@ class Session:
                 name,
                 tuple(sorted(str(k) for k in getattr(cell, "sizes", {}))),
                 getattr(cell, "weights", None) is not None,
+                cell.resident_sig() if hasattr(cell, "resident_sig") else None,
             )
             for name, cell in sorted(self.cells.items())
         )
@@ -238,7 +245,7 @@ class Session:
             reply.update(
                 root=candidate.root, bundle=candidate.sha[:16], files=len(candidate.files), snap=candidate.snap
             )
-            reply["open_s"] = round(self.ensure(cls.profile), 3)
+            reply["open_s"] = round(self.ensure(cls.profile, cls), 3)
             cell = self.cells.get(cls.name)
             if cell is None:
                 cell = self.cells[cls.name] = cls()
@@ -253,6 +260,7 @@ class Session:
             programs = self.programs()
             scope = core.Scope(self.device)
             result = core.Result()
+            reply["_resident"] = self.resident()
             t0 = time.perf_counter()
             # a "cwd" cell's stock ops find the candidate's kernels through the working directory (kernels the snapshot
             # does not hold: TT_METAL_KERNEL_PATH = the server's tree, window.sh); a "path" cell stays at home
@@ -303,7 +311,14 @@ class Session:
                 ttnn.synchronize_device(self.device)
                 after = core.memory_state(self.device)
                 grown = self.programs() - programs
-                if after == before:
+                resident = reply.pop("_resident", None)
+                if resident is not None and resident != self.resident():
+                    # the request made more RESIDENT (a model cell's weights, loaded at its first build): a new floor
+                    self.take_floor()
+                    reply["baseline"] = dict(
+                        restored=None, residents_grew=True, allocated={k: v[0] for k, v in self.floor.items()}
+                    )
+                elif after == before:
                     reply["baseline"] = dict(restored=True, allocated={k: v[0] for k, v in after.items()})
                 elif grown > 0 and not req.get("strict"):
                     # programs entered the cache and own DRAM: not decidable here (``strict``, a later cached
@@ -335,6 +350,7 @@ class Session:
             reply["cleanup_error"] = text[-2000:]
             reply["window_end"] = "the cleanup after the request failed"
             traceback.print_exc()
+        reply.pop("_resident", None)
         self.served += 1
         reply["wall_s"] = round(time.perf_counter() - t_in, 3)
         reply["served"] = self.served

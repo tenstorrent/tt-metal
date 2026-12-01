@@ -4,7 +4,8 @@
 # The lock is held on descriptor 9 for as long as the process lives (as tools/run_in_ktree.sh holds it), so the
 # window's end IS the lock's release. HY4_MOCK=1: the mock 32-chip Galaxy, no lock (kernels are JIT-compiled and
 # resources checked, nothing executes).
-# Environment as tools/run_in_ktree.sh makes it; the tree is this file's (HY4_FAST_TREE), the build tree
+# Environment as tools/run_in_ktree.sh makes it; the tree is this file's, or HY4_FAST_TREE (a request that asks for
+# a window of its own tree: that tree's Python and kernels, this directory's worker), the build tree
 # HY4_KBUILD (default the prefill stack's, tt-metal-ps), the JIT cache the server's own (HY4_FAST_JIT).
 set -u
 tier=${1:?tier}; fd=${2:?fd}
@@ -48,4 +49,4 @@ else
         exit 75
     fi
 fi
-exec python -m models.experimental.hy4_preview.fused.fast.worker "$fd"
+exec python "$here/boot.py" "$fd"

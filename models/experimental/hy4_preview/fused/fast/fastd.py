@@ -278,6 +278,13 @@ class Fastd:
             return dict(status="life", message=lf)
         return None
 
+    @staticmethod
+    def key_of(req) -> str:
+        """The window a request needs: "" = the server's own tree; else the tree, the hash of its Python and the
+        environment the window must start with (a request's ``window``), as one string."""
+        w = req["msg"].get("window")
+        return "" if not w else json.dumps([w.get("tree"), w.get("py"), sorted((w.get("env") or {}).items())])
+
     def flush(self, obj: dict) -> None:
         while self.queue:
             _, _, req = heapq.heappop(self.queue)
@@ -287,11 +294,17 @@ class Fastd:
     # ------------------------------------------------------------------------------------------- the window
     def spawn(self) -> None:
         tier = min(req["prio"] for _, _, req in self.queue)
+        head = self.queue[0][2]
+        key, want = self.key_of(head), head["msg"].get("window") or {}
         ours, theirs = socket.socketpair()
         self.windows += 1
         logname = os.path.join(LOGS, f"{NAME}_w{time.strftime('%m%d_%H%M%S', time.gmtime())}_{self.windows}.log")
         env = {k: os.environ[k] for k in PASS_ENV if k in os.environ}
         env.update({k: v for k, v in os.environ.items() if k.startswith("HY4_FAST_")})
+        if want:
+            env.update({str(k): str(v) for k, v in (want.get("env") or {}).items()})
+            env["HY4_FAST_TREE"] = str(want["tree"])
+            env["HY4_FAST_PY"] = str(want.get("py") or "")
         cmd = ["nice", "-n", "19", "taskset", "-c", CPUS, WINDOW, str(tier), str(theirs.fileno())]
         with open(logname, "ab") as out:
             proc = subprocess.Popen(
@@ -311,6 +324,7 @@ class Fastd:
             chan=ours,
             buf=b"",
             state="locking",
+            key=key,
             tier=tier,
             t0=time.monotonic(),
             t_ready=None,
@@ -324,7 +338,10 @@ class Fastd:
         )
         self.sel.register(ours, selectors.EVENT_READ, ("worker", None))
         self.waiter_since = None
-        log(f"window {self.windows} started: pid {proc.pid}, tier {tier}, log {logname}")
+        log(
+            f"window {self.windows} started: pid {proc.pid}, tier {tier}, log {logname}"
+            + (f", tree {want.get('tree')}" if want else "")
+        )
 
     def send_worker(self, obj: dict) -> None:
         try:
@@ -577,9 +594,13 @@ class Fastd:
         w = self.worker
         if w is not None and w["state"] == "ready" and not w["closing"] and self.inflight is None and not self.stopping:
             while self.queue:
-                _, _, req = heapq.heappop(self.queue)
-                if req["gone"]:
+                if self.queue[0][2]["gone"]:
+                    heapq.heappop(self.queue)
                     continue
+                if self.key_of(self.queue[0][2]) != w["key"]:
+                    self.close_window("the next request needs another window (its tree, its Python or its form)")
+                    break
+                _, _, req = heapq.heappop(self.queue)
                 msg = dict(req["msg"], op="run", id=req["id"])
                 budget = max(BUDGET, float(req["msg"].get("budget_s", 0) or 0))
                 self.inflight = dict(req=req, sent=time.monotonic(), budget=budget)

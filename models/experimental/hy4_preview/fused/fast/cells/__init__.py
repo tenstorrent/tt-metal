@@ -28,9 +28,17 @@ from __future__ import annotations
 
 
 def registry() -> dict:
-    from . import ihc_site, pytest_fn, routed, sliced
+    from . import decode, ihc_site, pytest_fn, routed, sliced
 
     return {
         cls.name: cls
-        for cls in (ihc_site.IhcSite, ihc_site.IhcSite32, routed.Routed, routed.Unit, sliced.Sliced, pytest_fn.PyTest)
+        for cls in (
+            ihc_site.IhcSite,
+            ihc_site.IhcSite32,
+            routed.Routed,
+            routed.Unit,
+            sliced.Sliced,
+            pytest_fn.PyTest,
+            decode.Decode,
+        )
     }

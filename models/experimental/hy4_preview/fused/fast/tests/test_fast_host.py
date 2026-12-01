@@ -218,6 +218,23 @@ def test_sigterm_finishes_the_request():
     d.stop()
 
 
+def test_a_window_of_its_own():
+    """A request that names a window (a tree, its Python's hash, an environment) is served only by a window started
+    for exactly that; the next request with another key closes it and gets one of its own."""
+    d = Daemon()
+    try:
+        ask = lambda **w: d.ask(op="run", cell="fake", root="/", mode="check", opts={}, **({"window": w} if w else {}))
+        a = ask(tree="/tmp", py="1", env={"HY4_X": "1"})
+        b = ask(tree="/tmp", py="1", env={"HY4_X": "1"})
+        c = ask(tree="/tmp", py="2", env={"HY4_X": "1"})
+        e = ask(tree="/tmp", py="2", env={"HY4_X": "2"})
+        f = ask()
+        assert [r["status"] for r in (a, b, c, e, f)] == ["ok"] * 5, (a, b, c, e, f)
+        assert [r["window"] for r in (a, b, c, e, f)] == [1, 1, 2, 3, 4], [r["window"] for r in (a, b, c, e, f)]
+    finally:
+        assert d.stop() == 0
+
+
 def test_leak_ends_the_window():
     d = Daemon()
     try:
