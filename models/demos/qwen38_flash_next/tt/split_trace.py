@@ -59,14 +59,21 @@ MAX_SPLIT_TRACES = int(os.environ.get("QWEN38_MAX_SPLIT_TRACES", "8"))
 # (start-up): the 10 widths of a 1M context take 45-57 MiB each (growing with the width); 72 MiB keeps a margin.
 # QWEN38_DECODE_TRACE_RESERVE_MB sets the whole reserve instead.
 DECODE_TRACE_BYTES_PER_WIDTH = 72 << 20
+# Speculative serving also captures, after the split traces, the verify traces of each step width k it serves
+# (spec_trace.SlotVerifyTrace: verify, MTP, accept, commit, chain and the sampled variant) for every QSA width. The
+# M0 sweep of 2026-11-30/12-01 (k = 3, 1M context, 10 widths) measured decode + verify at 1,604 MiB: ~110 MiB per QSA
+# width for the verify traces of one k; 128 MiB keeps a margin.
+VERIFY_TRACE_BYTES_PER_WIDTH = 128 << 20
 
 
-def decode_trace_reserve(n_widths):
-    """Trace region bytes the decode traces of n_widths QSA widths need (QWEN38_DECODE_TRACE_RESERVE_MB overrides)."""
+def decode_trace_reserve(n_widths, verify_sets=0):
+    """Trace region bytes the decode traces of n_widths QSA widths need, and the verify traces of verify_sets step
+    widths (speculative serving: spec_trace.SlotVerifyTrace objects) over the same QSA widths
+    (QWEN38_DECODE_TRACE_RESERVE_MB overrides the whole reserve)."""
     env = os.environ.get("QWEN38_DECODE_TRACE_RESERVE_MB")
     if env:
         return int(env) << 20
-    return n_widths * DECODE_TRACE_BYTES_PER_WIDTH
+    return n_widths * (DECODE_TRACE_BYTES_PER_WIDTH + verify_sets * VERIFY_TRACE_BYTES_PER_WIDTH)
 
 
 def trace_memory(mesh):

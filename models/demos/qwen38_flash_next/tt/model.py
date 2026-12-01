@@ -3684,7 +3684,7 @@ class Qwen38FlashNextModel:
         """Capture the row-split step traces serving can replay (startup_split_keys, in that order), at start-up after
         warm_up_prefill (every program variant ran, the decode widths included: captures_split_at_startup) and before
         any decode trace: at most split_trace.max_traces of them, and only while the trace region keeps the decode
-        traces' reserve (split_trace.decode_trace_reserve) free. Then the set is frozen: serving never captures a split
+        traces' reserve (split_trace.decode_trace_reserve, with speculative serving the verify traces' too) free. Then the set is frozen: serving never captures a split
         trace (a capture on first use cost that request 14-16 s), and a key without a trace runs eagerly. Logs which
         keys are traced and which are not. -> {"traced", "eager", "trace_bytes", "seconds"}, or None when the server
         does not split (captures_split_at_startup)."""
@@ -3707,7 +3707,9 @@ class Qwen38FlashNextModel:
         tracer.frozen = False  # a retried warm-up (its traces released) captures again
         tracer.over_budget.clear()
         region = trace_memory(self.mesh)
-        reserve = decode_trace_reserve(len(self.decode_widths()))
+        # the decode traces' room, and the verify traces' with speculative serving (their SlotVerifyTrace objects exist
+        # and compiled before this capture: the vLLM warmup_model_prefill)
+        reserve = decode_trace_reserve(len(self.decode_widths()), len(getattr(self, "verify_traces", ())))
         limit = region["total"] - reserve if region else None
         programs = self._program_count()
         untried = "max_traces"
@@ -3770,7 +3772,9 @@ class Qwen38FlashNextModel:
         steps = self._row_split_plan(n)
         self._row_split_mesh()
         tokens = torch.zeros(n, dtype=torch.long)
-        attention = [layer.attention for layer in self.layers if not layer.is_linear]
+        # the split's attention, the MTP head's too when the split runs it (_split_attention): every indexer the skipped
+        # steps would have advanced is set to the captured step's start, and every prefill cache is freed after
+        attention = self._split_attention()
 
         def make(j, capturing=False):
             for a in attention:  # the indexers continue from the step's start (the steps between are skipped)

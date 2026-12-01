@@ -315,5 +315,11 @@ def test_summary_names_why_a_key_is_eager(env):
 def test_decode_trace_reserve(monkeypatch):
     monkeypatch.delenv("QWEN38_DECODE_TRACE_RESERVE_MB", raising=False)
     assert split_trace.decode_trace_reserve(10) == 10 * split_trace.DECODE_TRACE_BYTES_PER_WIDTH
+    # speculative serving: the verify traces of each served step width over the same QSA widths
+    assert split_trace.decode_trace_reserve(10, verify_sets=1) == 10 * (
+        split_trace.DECODE_TRACE_BYTES_PER_WIDTH + split_trace.VERIFY_TRACE_BYTES_PER_WIDTH
+    )
+    assert split_trace.decode_trace_reserve(10, verify_sets=1) >= 1604 << 20  # measured at 1M, k = 3 (M0 sweep)
     monkeypatch.setenv("QWEN38_DECODE_TRACE_RESERVE_MB", "600")
     assert split_trace.decode_trace_reserve(10) == 600 << 20
+    assert split_trace.decode_trace_reserve(10, verify_sets=1) == 600 << 20
