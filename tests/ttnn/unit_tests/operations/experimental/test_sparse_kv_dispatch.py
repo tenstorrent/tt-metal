@@ -637,16 +637,79 @@ def test_dispatch_after_reshape(mesh_device, expect_error):
 @run_for_blackhole()
 @pytest.mark.parametrize("device_params", [_TORUS_XY], indirect=True)
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
-def test_dispatch_rejects_overlap(mesh_device, expect_error):
-    """Writers fill the output while senders read the cache: an output aliasing the cache is refused on the host."""
+def test_dispatch_rejects(mesh_device, expect_error):
+    """Each case changes one argument of a valid sparse_kv_plan or sparse_kv_dispatch call: the op must refuse it on the
+    host with its check's message, so a weakened check fails here rather than sending wrong rows."""
     n = mesh_device.get_num_devices()
     max_rows = 4 * n * STRIPE
     cache, width, dtype = _cache(mesh_device, 1, max_rows, "bf16", seed=1)
     d = Dispatch(mesh_device, max_rows, width, dtype)
-    natural = np.full((n, STRIPE, TOPK), max_rows)
-    plan = d.plan(_indices(mesh_device, natural), chunk_start=max_rows - n * STRIPE)
-    with expect_error(RuntimeError, "output must not overlap the cache it reads"):
-        d(cache, plan, output_tensor=cache)
+    idx = _indices(mesh_device, np.full((n, STRIPE, TOPK), max_rows))
+    start = max_rows - n * STRIPE
+    plan = d.plan(idx, chunk_start=start)
+    d(cache, plan)  # the valid call: cases that change only runtime arguments hit its cached program
+    replicate = dict(
+        layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device)
+    )
+
+    def words(shape, dt=ttnn.uint32, mem=ttnn.DRAM_MEMORY_CONFIG):
+        return ttnn.from_torch(torch.zeros(shape, dtype=torch.int32), dtype=dt, memory_config=mem, **replicate)
+
+    one_core = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
+    l1 = ttnn.L1_MEMORY_CONFIG
+    plan_cases = {
+        "must be below max_rows": dict(chunk_start=max_rows),
+        "indices must be allocated in DRAM": dict(indices=ttnn.to_memory_config(idx, l1)),
+        "indices must be UINT32 ROW_MAJOR": dict(indices=words((1, 1, STRIPE, TOPK), ttnn.int32)),
+        "to be a multiple of 16": dict(indices=words((1, 1, STRIPE, TOPK - 8))),
+        "its reduce chunk": dict(max_rows=max_rows + STRIPE),
+        "not both": dict(chunk_start_tensor=words((1, 1, 1, 1))),
+        "must be a 1-element UINT32 DRAM tensor": dict(chunk_start=None, chunk_start_tensor=words((1, 1, 1, 2))),
+        "must not overlap the indices": dict(chunk_start=None, chunk_start_tensor=idx),
+    }
+    for error, change in plan_cases.items():
+        kw = dict(indices=idx, stripe_chunk=STRIPE, max_rows=max_rows, chunk_start=start) | change
+        with expect_error(RuntimeError, error):
+            ttnn.experimental.sparse_kv_plan(kw.pop("indices"), **kw)
+    dispatch_cases = {
+        "positive multiple of 32": dict(stripe_chunk=100),
+        "max_rows must be whole slabs": dict(max_rows=max_rows + STRIPE),
+        "sp_axis must be 0 or 1": dict(sp_axis=2),
+        "replay must be 0": dict(replay=3),
+        "replay needs replay_buffer": dict(replay=1),
+        "replay=2 needs skip_exchange": dict(replay=2, replay_buffer=d.replay_buffer()),
+        "not a sparse_kv_dispatch_replay_spec tensor": dict(replay=1, replay_buffer=d.inbox),
+        "part must be 0": dict(part=3),
+        "core_grid has 1": dict(core_grid=one_core),
+        "input needs at least": dict(max_rows=2 * max_rows),
+        "output must be": dict(output_tensor=words((2, 1, 32, 16))),
+        "table and inbox must be": dict(inbox=plan.rank),
+        "rank table for this cache": dict(rank_table=plan.table),
+        "batch_index_tensor must be one UINT32": dict(batch_index_tensor=words((1, 1, 1, 2))),
+        "semaphores must differ": dict(arrived_semaphore=d.sems[0]),
+        "semaphores must cover its core grid": dict(
+            fence_semaphore=ttnn.create_global_semaphore(mesh_device, one_core, 0, ttnn.BufferType.L1_SMALL)
+        ),
+        "sharded over its rows across every chip": dict(input=_poison(mesh_device, cache)),
+        "output must not overlap the cache it reads": dict(output_tensor=cache),
+        "table and inbox must not overlap": dict(inbox=plan.table),
+        "batch_index 1 >= cache batch 1": dict(batch_index=1),
+        "rank_table must be DRAM interleaved": dict(rank_table=ttnn.to_memory_config(plan.rank, l1)),
+        "output rows must match the input's": dict(
+            output_tensor=ttnn.experimental.sparse_kv_dispatch_create_output_buffer(
+                mesh_device,
+                distinct_rows=STRIPE,
+                max_rows=max_rows,
+                stripe_chunk=STRIPE,
+                row_width=width + 32,
+                dtype=dtype,
+            )
+        ),
+    }
+    for error, change in dispatch_cases.items():
+        kw = dict(change)
+        with expect_error(RuntimeError, error):
+            d(kw.pop("input", cache), plan, **kw)
 
 
 def _traced_us(mesh_device, fn, n=10):

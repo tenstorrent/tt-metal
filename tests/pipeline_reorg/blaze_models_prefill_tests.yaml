@@ -923,7 +923,7 @@
         # (the plan cases on the staged 1M top-k must run too: none may skip)
         python3 -m pytest models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_sparse_kv_plan.py -vvv --tb=short -rs 2>&1 | tee /tmp/glm_kv_plan.out &&
         grep -qE "[0-9]+ passed" /tmp/glm_kv_plan.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/glm_kv_plan.out &&
-        python3 -m pytest tests/ttnn/unit_tests/operations/experimental/test_sparse_kv_dispatch.py -k "(test_dispatch_tier and 8x4 and full) or test_dispatch_unsupported or test_dispatch_after_reshape or test_dispatch_rejects_overlap" -vvv --tb=short &&
+        python3 -m pytest tests/ttnn/unit_tests/operations/experimental/test_sparse_kv_dispatch.py -k "(test_dispatch_tier and 8x4 and full) or test_dispatch_unsupported or test_dispatch_after_reshape or test_dispatch_rejects" -vvv --tb=short &&
         models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 1 tests/ttnn/unit_tests/operations/experimental/test_sparse_kv_dispatch.py -k "test_dispatch_tier and torus_xy and full" &&
         # (the staged 1M top-k must be there: both layers must run, none skip)
         python3 -m pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_kv_dispatch_glm.py::test_sparse_kv_dispatch_real_topk_matches_gather -vvv --tb=short -rs 2>&1 | tee /tmp/glm_dispatch_gather.out &&

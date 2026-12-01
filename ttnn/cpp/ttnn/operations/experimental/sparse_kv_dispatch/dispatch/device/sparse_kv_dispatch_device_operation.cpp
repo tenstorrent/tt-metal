@@ -36,6 +36,52 @@ void check_semaphores(const SparseKvDispatchParams& p, tt::tt_metal::distributed
     TT_FATAL(f != ar && f != c && f != i && ar != c && ar != i && c != i, "sparse_kv_dispatch semaphores must differ");
 }
 
+// What the tensor specs decide (they are in the program hash): checked on a program cache miss only.
+void validate_specs(const SparseKvDispatchInputs& t) {
+    // DRAM: the kernels' row and entry transfers rely on DRAM's 64 B alignment. The cache is read through a
+    // TensorAccessor and may be sharded (the model's is ND-sharded); everything else is interleaved, as the plan and
+    // the buffer helpers make it. The inbox holds only plan slices and may also be in L1.
+    TT_FATAL(
+        t.input_tensor.memory_config().buffer_type() == BufferType::DRAM,
+        "sparse_kv_dispatch input must be in DRAM, got {}",
+        t.input_tensor.memory_config());
+    auto check_dram_interleaved = [](const Tensor& x, const char* name) {
+        TT_FATAL(
+            x.memory_config().buffer_type() == BufferType::DRAM &&
+                x.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
+            "sparse_kv_dispatch {} must be DRAM interleaved, got {}",
+            name,
+            x.memory_config());
+    };
+    check_dram_interleaved(t.output_tensor, "output");
+    check_dram_interleaved(t.table, "table");
+    check_dram_interleaved(t.rank_table, "rank_table");
+    TT_FATAL(
+        (t.inbox.memory_config().buffer_type() == BufferType::DRAM ||
+         t.inbox.memory_config().buffer_type() == BufferType::L1) &&
+            t.inbox.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
+        "sparse_kv_dispatch inbox must be DRAM or L1 interleaved, got {}",
+        t.inbox.memory_config());
+    if (t.batch_index_tensor.has_value()) {
+        check_dram_interleaved(*t.batch_index_tensor, "batch_index_tensor");
+        TT_FATAL(
+            t.batch_index_tensor->layout() == Layout::ROW_MAJOR,
+            "sparse_kv_dispatch batch_index_tensor must be ROW_MAJOR (the kernel reads its first word)");
+    }
+    if (t.replay_buffer.has_value()) {
+        check_dram_interleaved(*t.replay_buffer, "replay_buffer");
+    }
+    TT_FATAL(
+        t.output_tensor.dtype() == t.input_tensor.dtype() &&
+            t.output_tensor.logical_shape()[3] == t.input_tensor.logical_shape()[3] &&
+            t.output_tensor.buffer()->aligned_page_size() == t.input_tensor.buffer()->aligned_page_size(),
+        "sparse_kv_dispatch output rows must match the input's: dtype {} vs {}, width {} vs {}",
+        t.output_tensor.dtype(),
+        t.input_tensor.dtype(),
+        t.output_tensor.logical_shape()[3],
+        t.input_tensor.logical_shape()[3]);
+}
+
 void validate_runtime(const SparseKvDispatchParams& p, const SparseKvDispatchInputs& t) {
     auto* mesh_device = t.input_tensor.device();
     for (const Tensor* x : {&t.input_tensor, &t.output_tensor, &t.table, &t.rank_table, &t.inbox}) {
@@ -52,32 +98,26 @@ void validate_runtime(const SparseKvDispatchParams& p, const SparseKvDispatchInp
             t.batch_index_tensor->buffer() != nullptr && t.batch_index_tensor->device() == mesh_device,
             "sparse_kv_dispatch batch_index_tensor must be allocated on the input's mesh device");
     }
-    // the kernels address rows as pages: one page a row, row-major
+    // the kernels address rows as pages, one a row (the page count is the buffer's: a view shares its spec)
     for (const Tensor* x : {&t.input_tensor, &t.output_tensor}) {
         TT_FATAL(
             x->layout() == Layout::ROW_MAJOR && x->buffer()->num_pages() == x->padded_shape()[0] * x->padded_shape()[2],
             "sparse_kv_dispatch input and output must be ROW_MAJOR with one page a row");
     }
-    // (on every call: the program hash has the tensor specs, not their mesh topology or row contents)
+    // (the program hash has the tensor specs, not their mesh topology)
     TT_FATAL(
         ttnn::operations::ccl::common::tensor_dim_shard_factor(t.input_tensor, 2) ==
             t.input_tensor.device()->shape().mesh_size(),
         "sparse_kv_dispatch input must be sharded over its rows across every chip");
-    TT_FATAL(
-        t.output_tensor.dtype() == t.input_tensor.dtype() &&
-            t.output_tensor.logical_shape()[3] == t.input_tensor.logical_shape()[3] &&
-            t.output_tensor.buffer()->aligned_page_size() == t.input_tensor.buffer()->aligned_page_size(),
-        "sparse_kv_dispatch output rows must match the input's: dtype {} vs {}, width {} vs {}",
-        t.output_tensor.dtype(),
-        t.input_tensor.dtype(),
-        t.output_tensor.logical_shape()[3],
-        t.input_tensor.logical_shape()[3]);
     // arriving slices land in the inbox while this chip's senders still read the table: they must not overlap
     TT_FATAL(disjoint(t.table.buffer(), t.inbox.buffer()), "sparse_kv_dispatch table and inbox must not overlap");
     // writers fill the output while senders read the cache and the planners read the table, rank table, inbox, batch
     // index and replay record
     const auto* out = t.output_tensor.buffer();
     TT_FATAL(disjoint(out, t.input_tensor.buffer()), "sparse_kv_dispatch output must not overlap the cache it reads");
+    TT_FATAL(
+        disjoint(t.inbox.buffer(), t.input_tensor.buffer()),
+        "sparse_kv_dispatch inbox must not overlap the cache it reads");
     for (const Tensor* x : {&t.table, &t.rank_table, &t.inbox}) {
         TT_FATAL(
             disjoint(out, x->buffer()), "sparse_kv_dispatch output must not overlap its table, rank table or inbox");
@@ -175,6 +215,7 @@ void validate_config(const SparseKvDispatchParams& p, const SparseKvDispatchInpu
             "sparse_kv_dispatch batch_index_tensor must be one UINT32");
     }
     validate_runtime(p, t);
+    validate_specs(t);
 }
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE

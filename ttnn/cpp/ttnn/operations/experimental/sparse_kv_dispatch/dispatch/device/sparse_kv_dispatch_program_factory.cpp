@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/core/program_cache_l1.hpp"
 #include "ttnn/per_device_program_merge.hpp"
 #include "sparse_kv_dispatch_program_factory.hpp"
 #include "sparse_kv_dispatch_device_operation.hpp"
@@ -601,11 +602,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
             {kRow, DispatchBuffer::Worker, uint64_t{std::max(row_bytes, 64u)} * kCopyBatchRows},
         }};
     };
-    const auto& allocator = mesh_device->allocator();
-    const uint64_t l1_base = allocator->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
-    const uint64_t l1_end = l1_base + allocator->get_bank_size(tt::tt_metal::BufferType::L1);
-    const uint64_t l1_top = mesh_device->lowest_occupied_compute_l1_address().value_or(l1_end);
-    const uint64_t free_l1 = std::clamp(l1_top, l1_base, l1_end) - l1_base;
+    // The L1 bank less the ops' usual margin, not what is free now: the layout then depends only on hashed arguments.
+    const uint64_t l1_budget = mesh_device->allocator()->get_bank_size(tt::tt_metal::BufferType::L1) *
+                               ttnn::operations::core::kProgramL1UsagePercent / 100;
     const auto fit_units = units_of(P_fit);
     for (;;) {
         std::array<uint64_t, 4> bytes{};
@@ -616,7 +615,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
         }
         const auto needed = bytes[DispatchBuffer::Grid] + bytes[DispatchBuffer::Active] +
                             std::max(bytes[DispatchBuffer::Port], bytes[DispatchBuffer::Worker]);
-        if (needed <= free_l1) {
+        if (needed <= l1_budget) {
             break;
         }
         // Preserve overlap as long as possible: reduce landing depth, then rows per packet, then staging depth.
@@ -625,7 +624,8 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
         } else if (B > 4) {
             B = (B + 1) / 2;
         } else {
-            TT_FATAL(stage > 1, "sparse_kv_dispatch: {} classes need {} B of L1, {} B free", G, needed, free_l1);
+            TT_FATAL(
+                stage > 1, "sparse_kv_dispatch: {} classes need {} B of L1, its budget is {} B", G, needed, l1_budget);
             --stage;
         }
     }
