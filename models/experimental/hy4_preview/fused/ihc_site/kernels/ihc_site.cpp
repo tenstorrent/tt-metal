@@ -174,6 +174,9 @@ constexpr bool empty_program = get_named_compile_time_arg_val("empty_program") =
 // tests only: leave this core's scratch page (projection, partial sums, mixes, coefficients) in the debug tensor
 constexpr bool debug = get_named_compile_time_arg_val("debug") == 1;
 
+// the unsplit form's non-root cores take the coefficient page the root multicast into the mix's first DEST section
+// (after batch 0's streams are in) instead of a section of its own
+constexpr bool defer_coef = root_exchange && !low_unpack && (stop_after == 0 || stop_after >= 4);
 constexpr uint32_t xchg_pages = (K + 7) / 8;  // 8 cores' partials per exchange page
 constexpr uint32_t PART_BYTES = 512;          // face 1, rows 0..7 of the scratch page
 constexpr uint32_t PART_OFFSET = 1024;
@@ -1199,7 +1202,7 @@ void kernel_main() {
             tile_regs_commit();
             pack_page(6, cb_coef_out);
             cb_pop_front(cb_xchg, xchg_pages);
-        } else {
+        } else if constexpr (!defer_coef) {
             // the coefficient page the root core multicast into this core's state tensor
             cb_wait_front(cb_coef2, 1);
             tile_regs_acquire();
@@ -1221,6 +1224,17 @@ void kernel_main() {
         for (uint32_t b = 0; b < py; ++b) {
             tile_regs_acquire();
             copy_streams(b);
+            if constexpr (defer_coef) {
+                if (b == 0 && !is_root) {
+                    // (batch 0's streams are in before the root's coefficient page is waited for)
+                    cb_wait_front(cb_coef2, 1);
+                    copy_from(cb_coef2);
+                    copy_tile(cb_coef2, 0, 6);
+                    cb_pop_front(cb_coef2, 1);
+                    copy_from(cb_x);
+                    unpack_pages(4);
+                }
+            }
             IHC_SFPU(ihc::mix_rows<0>);
             IHC_SFPU(ihc::mix_rows<1>);
             tile_regs_commit();
