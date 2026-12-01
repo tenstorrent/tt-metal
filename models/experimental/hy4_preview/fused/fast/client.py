@@ -208,13 +208,20 @@ def main() -> int:
     if "metric" in us:
         print(f"HY4_FAST metric us={us['metric']:.2f}")
         # the cold cells' own metric lines, for a spec whose regexes are theirs
-        name = {"ihc_site": "site", "ihc_site32": "site", "routed": "routed", "unit": "routed", "sliced": "sliced"}.get(
-            reply.get("cell")
-        )
-        if name:
+        names = {
+            "ihc_site": ("HY4_PF_CELL", "site", 2),
+            "ihc_site32": ("HY4_PF_CELL", "site", 2),
+            "routed": ("HY4_PF_CELL", "routed", 2),
+            "unit": ("HY4_PF_CELL", "routed", 2),
+            "sliced": ("HY4_PF_CELL", "sliced", 2),
+            "dec_router": ("HY4_RT_CELL", "chip", 3),
+            "dec_site": ("HY4_SITE_CELL", "pair", 3),
+        }
+        if reply.get("cell") in names:
+            prefix, name, digits = names[reply["cell"]]
             for value in us.get("samples", []):
-                print(f"HY4_PF_CELL sample us={value:.2f}")
-            print(f"HY4_PF_CELL {name} us={us['metric']:.2f}")
+                print(f"{prefix} sample us={value:.{digits}f}")
+            print(f"{prefix} {name} us={us['metric']:.{digits}f}")
     baseline = reply.get("baseline") or {}
     took = (
         f"wall {reply.get('wall_s')} s (open {reply.get('open_s')}, setup {reply.get('setup_s')}, run "

@@ -312,3 +312,87 @@ class Result(SimpleNamespace):
 
     def note(self, line: str):
         self.lines.append(line)
+
+
+# ------------------------------------------------------------------------------------------------- kernel paths
+class KernelPaths:
+    """The server's OWN modules of the fused decode side pointed at a candidate's snapshot for one build.
+
+    A decode program's Python (fused/<part>/*.py) names its kernels and include directories by module globals made
+    from ``Path(__file__)``; a candidate of a decode cell edits kernels only, so the server's modules build its
+    programs once every such global that has a twin in the snapshot (a path inside the tree's ``fused`` directory)
+    is replaced by that twin. ``import_all`` first: a module imported inside a build would still name the tree."""
+
+    FUSED = "models/experimental/hy4_preview/fused"
+    PACKAGE = "models.experimental.hy4_preview.fused"
+
+    def __init__(self, tree: str):
+        self.tree = os.path.realpath(tree)
+        self.moved = []
+        self.imported = False
+
+    def import_all(self):
+        if self.imported:
+            return
+        import importlib
+        from pathlib import Path
+
+        self.imported = True
+        for kernels in sorted((Path(self.tree) / self.FUSED).glob("*/kernels")):
+            for py in sorted(kernels.parent.glob("*.py")):
+                if py.name != "__init__.py":
+                    importlib.import_module(f"{self.PACKAGE}.{kernels.parent.name}.{py.stem}")
+
+    def _globals(self, snap: str):
+        from pathlib import Path
+
+        root = f"{self.tree}/{self.FUSED}"
+        if os.path.realpath(snap) == self.tree:
+            return
+        for name, mod in list(sys.modules.items()):
+            if mod is None or not name.startswith("models."):
+                continue
+            for attr, value in list(vars(mod).items()):
+                text = str(value) if isinstance(value, (str, Path)) else None
+                if text and text.startswith(root) and os.path.exists(snap + text[len(self.tree) :]):
+                    yield mod, attr, value
+
+    def point(self, snap: str) -> int:
+        """Every such global -> its twin in ``snap``. Returns how many."""
+        self.restore()
+        for mod, attr, value in list(self._globals(snap)):
+            self.moved.append((mod, attr, value))
+            setattr(mod, attr, type(value)(snap + str(value)[len(self.tree) :]))
+        return len(self.moved)
+
+    def restore(self, snap: str = "") -> int:
+        """Back to the tree. With ``snap``: first count the globals that still name the tree (modules imported
+        during the build: their kernels were NOT the snapshot's)."""
+        late = sum(1 for _ in self._globals(snap)) if snap else 0
+        for mod, attr, value in self.moved:
+            setattr(mod, attr, value)
+        self.moved = []
+        return late
+
+    def python_differs(self, root: str, extra=()) -> str:
+        """A cell that builds with the server's Python answers for a candidate only when the candidate's Python is
+        the same: the first file of the server's loaded modules of models/experimental/hy4_preview (and of
+        ``extra``: the cell's helper) that ``root`` does not have with the same content, or ""."""
+        root = os.path.realpath(root)
+        if root == self.tree:
+            return ""
+        scope = f"{self.tree}/models/experimental/hy4_preview/"
+        files = {os.path.realpath(p) for p in extra}
+        for name, mod in list(sys.modules.items()):
+            path = getattr(mod, "__file__", None) if name.startswith("models.") else None
+            if path and os.path.realpath(path).startswith(scope):
+                files.add(os.path.realpath(path))
+        for path in sorted(files):
+            rel = os.path.relpath(path, self.tree)
+            try:
+                with open(path, "rb") as a, open(os.path.join(root, rel), "rb") as b:
+                    if a.read() != b.read():
+                        return rel
+            except OSError:
+                return rel
+        return ""

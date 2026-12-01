@@ -28,7 +28,7 @@ from __future__ import annotations
 
 
 def registry() -> dict:
-    from . import decode, ihc_site, pytest_fn, routed, sliced
+    from . import dec_router, dec_site, decode, ihc_site, pytest_fn, routed, sliced
 
     return {
         cls.name: cls
@@ -40,5 +40,7 @@ def registry() -> dict:
             sliced.Sliced,
             pytest_fn.PyTest,
             decode.Decode,
+            dec_router.DecRouter,
+            dec_site.DecSite,
         )
     }
