@@ -7,7 +7,6 @@
 // watchers and plan.
 
 #include "moe_tail_plan.hpp"
-#include "../../common/core_grid.hpp"  // (bring-up FIX.15: set_max_grid)
 
 #include <algorithm>
 #include <numeric>
@@ -113,6 +112,7 @@ std::vector<uint32_t> column_split(uint32_t num_tiles, uint32_t columns, uint32_
     TT_FATAL(num_tiles % unit == 0, "moe_tail: {} tiles in units of {}", num_tiles, unit);
     const uint32_t base = num_tiles / unit / columns, remainder = num_tiles / unit % columns;
     std::vector<uint32_t> out;
+    out.reserve(columns);
     for (uint32_t i = 0; i < columns; ++i) {
         out.push_back((base + (i < remainder ? 1 : 0)) * unit);
     }
@@ -326,7 +326,7 @@ std::shared_ptr<const TailAllToAllPlan> make_tail_all_to_all_plan(
         directions[static_cast<size_t>(Dir::YPlus)].reset();
         directions[static_cast<size_t>(Dir::YMinus)].reset();
     }
-    const auto cores = place_ports(mesh, row_plan);
+    const auto cores = place_ports(mesh, row_plan, std::nullopt, &resources.first_hops());
     std::set<std::pair<size_t, size_t>> taken;
     std::vector<CoreRange> ranges;
     for (const auto& [key, core] : cores) {
@@ -337,7 +337,7 @@ std::shared_ptr<const TailAllToAllPlan> make_tail_all_to_all_plan(
         }
     }
     plan->port_union = CoreRangeSet(ranges);
-    const auto grid = block_grid(mesh.compute_with_storage_grid_size());
+    const auto grid = mesh.compute_with_storage_grid_size();
     for (uint32_t y = 0; y < grid.y && plan->workers.size() < geometry.num_workers; ++y) {
         for (uint32_t x = 0; x < grid.x && plan->workers.size() < geometry.num_workers; ++x) {
             if (!taken.contains({y, x})) {
@@ -543,7 +543,7 @@ std::shared_ptr<const TailEnginePlan> make_tail_engine_plan(
     uint32_t capacity_bytes) {
     auto& mesh = resources.mesh_device();
     const auto& topology = resources.topology();
-    const auto grid = block_grid(mesh.compute_with_storage_grid_size());
+    const auto grid = mesh.compute_with_storage_grid_size();
     // (the engine: every row of the grid, an even count of them, and every column but the last)
     const uint32_t engine_rows = grid.y / 2 * 2;
     TT_FATAL(

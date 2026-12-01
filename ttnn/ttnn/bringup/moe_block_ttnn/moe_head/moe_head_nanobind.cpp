@@ -30,7 +30,7 @@ void bind_head_plan(nb::module_& mod) {
         .def_ro("row_chunks", &HeadLayout::row_chunks)
         .def_ro("k_step_tiles", &HeadLayout::k_step_tiles)
         .def_ro("engine_columns", &HeadLayout::engine_columns)
-        .def(nb::self == nb::self)
+        .def(nb::self == nb::self)  // NOLINT(misc-redundant-expression): binds operator==
         .def("__repr__", [](const HeadLayout& layout) { return describe_layout(layout); });
 
     nb::class_<HeadPlanned> planned(mod, "HeadPlanned", "A sized layout and its predicted time (us).");
@@ -155,8 +155,8 @@ void bind_moe_head(nb::module_& mod) {
                 (forward_chunks > 1) takes it. Each SP row holds every chunk's rows back to back, each chunk in main's
                 rotated layout; padding rows are not routed.
 
-        The head runs the call's rows as the row blocks its planner picked from its L1 fit (1 wherever the rows fit at
-        once): one program a chip whose kernels block over the blocks.
+        The head runs the call's rows as the row blocks its planner picked (plan_moe_head): one program a chip whose
+        kernels block over the blocks.
 
         Returns:
             MoEHeadOutputs: shared_expert_output, routing_rows, dispatch_buffer, route_words and the combine

@@ -54,6 +54,6 @@ namespace ttnn::prim::bringup {
 
 Tensor moe_block_head(
     const ttnn::operations::bringup::moe_block::moe_head::MoEHeadParams& params,
-    ttnn::operations::bringup::moe_block::moe_head::MoEHeadInputs inputs);
+    const ttnn::operations::bringup::moe_block::moe_head::MoEHeadInputs& inputs);
 
 }  // namespace ttnn::prim::bringup

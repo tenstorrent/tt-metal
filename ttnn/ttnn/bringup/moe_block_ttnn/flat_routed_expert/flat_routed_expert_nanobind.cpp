@@ -36,9 +36,9 @@ struct PlanHandle {
     std::shared_ptr<const FlatRoutedExpertPlan> plan;
 };
 
-nb::list cores(const std::vector<CoreCoord>& core_list) {
+nb::list cores(const std::vector<CoreCoord>& cs) {
     nb::list l;
-    for (const auto& c : core_list) {
+    for (const auto& c : cs) {
         l.append(nb::make_tuple(c.x, c.y));
     }
     return l;
@@ -58,6 +58,19 @@ nb::dict plan_dict(const FlatRoutedExpertPlan& p) {
     d["down_first_columns"] = p.down_first_columns;
     d["dram_banks"] = p.dram_banks;
     d["down_weight_region_tiles"] = p.weight_tile_bytes ? p.down_weight_region_bytes / p.weight_tile_bytes : 0;
+    {  // per down core: its bank pattern as a list (entry j: the bank of its blocks k with k % dram_banks == j)
+        nb::list pats;
+        for (const uint32_t v : p.down_bank_pattern) {
+            nb::list l;
+            for (uint32_t j = 0; j < p.dram_banks; ++j) {
+                l.append((v >> (4 * j)) & 0xF);
+            }
+            pats.append(l);
+        }
+        d["down_bank_patterns"] = pats;
+    }
+    d["down_weight_region_bases"] = p.down_weight_region_base;
+    d["down_weight_regions_per_bank"] = p.down_weight_regions_per_bank;
     d["down_h_buffers"] = p.down_h_buffers;
     d["gate_up_block_pieces"] = p.gate_up_block_pieces;
     d["down_chains"] = p.down_chains;
@@ -87,6 +100,8 @@ void bind_flat_routed_expert(nb::module_& mod) {
             weights_nk (bool): (bring-up) the weights laid out from nn.Linear's [N, K] matrices.
             x_min_piece_bytes (int): (bring-up) the x snake's cut-through pieces: 0 = the source's (4 when aligned),
                 > 0 = the most of 4 / 2 / 1 of at least this many bytes each (8192: Marko Staletovic's 1e2ab798da1).
+            down_banks_nearest (bool): (bring-up) the down weights on each down core's nearest DRAM bank(s) (main
+                #67450's layout); False: core d's block k in bank (d + k) % banks (the layout before #67450).
     )doc")
         .def(
             "__init__",
@@ -95,25 +110,29 @@ void bind_flat_routed_expert(nb::module_& mod) {
                bool x_bf16,
                bool h_bf16,
                bool weights_nk,
-               uint32_t x_min_piece_bytes) {
+               uint32_t x_min_piece_bytes,
+               bool down_banks_nearest) {
                 new (self) FlatLayoutOptions{
                     .arena_bytes = arena_bytes,
                     .x_bf16 = x_bf16,
                     .h_bf16 = h_bf16,
                     .weights_nk = weights_nk,
-                    .x_min_piece_bytes = x_min_piece_bytes};
+                    .x_min_piece_bytes = x_min_piece_bytes,
+                    .down_banks_nearest = down_banks_nearest};
             },
             nb::kw_only(),
             nb::arg("arena_bytes") = -1,
             nb::arg("x_bf16") = false,
             nb::arg("h_bf16") = false,
             nb::arg("weights_nk") = false,
-            nb::arg("x_min_piece_bytes") = 0)
+            nb::arg("x_min_piece_bytes") = 0,
+            nb::arg("down_banks_nearest") = false)
         .def_rw("arena_bytes", &FlatLayoutOptions::arena_bytes)
         .def_rw("x_bf16", &FlatLayoutOptions::x_bf16)
         .def_rw("h_bf16", &FlatLayoutOptions::h_bf16)
         .def_rw("weights_nk", &FlatLayoutOptions::weights_nk)
         .def_rw("x_min_piece_bytes", &FlatLayoutOptions::x_min_piece_bytes)
+        .def_rw("down_banks_nearest", &FlatLayoutOptions::down_banks_nearest)
         .def("key", &FlatLayoutOptions::key)
         .def("__repr__", [](const FlatLayoutOptions& o) { return "FlatLayoutOptions(" + o.str() + ")"; })
         .def("__eq__", [](const FlatLayoutOptions& a, const FlatLayoutOptions& b) { return a == b; });

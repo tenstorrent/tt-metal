@@ -37,6 +37,6 @@ namespace ttnn::prim::bringup {
 
 Tensor moe_block_tail(
     const ttnn::operations::bringup::moe_block::moe_tail::MoETailParams& params,
-    ttnn::operations::bringup::moe_block::moe_tail::MoETailInputs inputs);
+    const ttnn::operations::bringup::moe_block::moe_tail::MoETailInputs& inputs);
 
 }  // namespace ttnn::prim::bringup

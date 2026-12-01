@@ -270,11 +270,12 @@ ReduceScatterTransport plan_transport(uint32_t tp_size, ReduceScatterKind kind) 
                 std::vector<uint32_t> arrival_blocks;
                 for (uint32_t block : chip.entries[half_index]) {
                     const auto& block_role = chip.roles.at({block, half_index});
-                    if (block_role.direction == direction && !block_role.start) {
-                        arrival_blocks.push_back(block);
-                    } else if (
-                        block_role.direction == ReduceScatterDirection::Final && upstream_position &&
-                        out.chips[*upstream_position].roles.at({block, half_index}).direction == direction) {
+                    // (a block of this direction past its start, or a final block whose upstream sent it this way)
+                    const bool arrives =
+                        (block_role.direction == direction && !block_role.start) ||
+                        (block_role.direction == ReduceScatterDirection::Final && upstream_position &&
+                         out.chips[*upstream_position].roles.at({block, half_index}).direction == direction);
+                    if (arrives) {
                         arrival_blocks.push_back(block);
                     }
                 }
@@ -592,6 +593,8 @@ std::vector<std::pair<ReduceScatterPlan::Operation, uint32_t>> ReduceScatterPlan
     }
     std::vector<std::pair<Operation, uint32_t>> out;
     std::vector<uint32_t> pending;
+    // (Pass must stay the first op: router_out_deferred relies on hall and lat being the only regions ro may overlay
+    // that are written before the first down W round)
     for (uint32_t i = 0; i < passes.size(); ++i) {
         out.emplace_back(Operation::Pass, i);
         for (uint32_t entry : piece_entries) {
@@ -955,15 +958,16 @@ std::vector<uint32_t> ReduceScatterPlan::compute_args(uint32_t position, uint32_
 // ---------------------------------------------------------------------------------------------------------------------
 // SharedExpertSizing
 
-SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) : args(sizing_args) {
-    engine_columns = sizing_args.engine_columns;
-    engine_rows = sizing_args.engine_rows;
-    row_tiles_per_core = sizing_args.row_tiles_per_core;
-    chunk_row_tiles = engine_rows * row_tiles_per_core;
-    rows = sizing_args.rows;
-    hidden_dim = sizing_args.hidden_dim;
-    shared_expert_dim = sizing_args.shared_expert_dim;
-    shards = sizing_args.shards;
+SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
+    args(sizing_args),
+    engine_columns(sizing_args.engine_columns),
+    engine_rows(sizing_args.engine_rows),
+    row_tiles_per_core(sizing_args.row_tiles_per_core),
+    chunk_row_tiles(sizing_args.engine_rows * sizing_args.row_tiles_per_core),
+    rows(sizing_args.rows),
+    hidden_dim(sizing_args.hidden_dim),
+    shared_expert_dim(sizing_args.shared_expert_dim),
+    shards(sizing_args.shards) {
     if (sizing_args.rows % (32 * chunk_row_tiles) != 0) {
         fail(
             "moe_head shared expert: " + std::to_string(sizing_args.rows) +
@@ -1011,11 +1015,76 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) : ar
     }
     for (uint32_t pair_count : pairs) {
         gate_up_pass_widths.push_back(split_units_padded(2 * pair_count, gate_up_passes, 2));
+        gate_up_pass_latent.push_back(std::vector<uint32_t>(gate_up_passes, 0));
     }
-    gate_up_passes_without_latent = gate_up_passes;
+    // (several row chunks: a column's pairs and latent tiles share passes - fewer passes, so fewer x / W rounds a chunk
+    // (a round costs at least its hand-off latency, however narrow the pass); one chunk keeps latent-only passes -
+    // there the routing chain is the tail and an earlier latent all-to-all only adds link contention to it)
     latent_tiles = sizing_args.latent.value_or(0);
     if (sizing_args.latent) {
         latent_column_tiles = column_split(*sizing_args.latent, engine_columns, 1);
+        // (mixed: a latent tile a column, the rest each to the column with the fewest tiles - the totals level; then a
+        // column's units - pairs (2 tiles), then latent tiles - fill its passes in order, leaving a unit for each pass
+        // still to come; nothing: a layout that does not fit, the latent-only passes then)
+        struct MixedPasses {
+            std::vector<uint32_t> latent_column_tiles;
+            uint32_t passes = 0;
+            std::vector<std::vector<uint32_t>> widths, latent;
+        };
+        auto mixed = [&]() -> std::optional<MixedPasses> {
+            if (row_chunks == 1 || *sizing_args.latent < engine_columns) {
+                return std::nullopt;
+            }
+            MixedPasses out;
+            out.latent_column_tiles.assign(engine_columns, 1);
+            for (uint32_t tile = engine_columns; tile < *sizing_args.latent; ++tile) {
+                uint32_t best = 0;
+                for (uint32_t column = 1; column < engine_columns; ++column) {
+                    if (2 * pairs[column] + out.latent_column_tiles[column] <
+                        2 * pairs[best] + out.latent_column_tiles[best]) {
+                        best = column;
+                    }
+                }
+                ++out.latent_column_tiles[best];
+            }
+            uint32_t most_tiles = 0;
+            for (uint32_t column = 0; column < engine_columns; ++column) {
+                most_tiles = std::max(most_tiles, 2 * pairs[column] + out.latent_column_tiles[column]);
+            }
+            out.passes = ceil_div(most_tiles, even_gate_up_pass_width);
+            for (uint32_t column = 0; column < engine_columns; ++column) {
+                uint32_t pairs_left = pairs[column], latent_left = out.latent_column_tiles[column];
+                out.widths.emplace_back(out.passes, 0);
+                out.latent.emplace_back(out.passes, 0);
+                for (uint32_t pass = 0; pass < out.passes; ++pass) {
+                    const uint32_t passes_after = out.passes - 1 - pass;
+                    uint32_t width = 0, latent_width = 0;
+                    while (pairs_left && width + 2 <= even_gate_up_pass_width &&
+                           pairs_left - 1 + latent_left >= passes_after) {
+                        width += 2;
+                        --pairs_left;
+                    }
+                    while (!pairs_left && latent_left && width < even_gate_up_pass_width &&
+                           latent_left - 1 >= passes_after) {
+                        ++width;
+                        ++latent_width;
+                        --latent_left;
+                    }
+                    if (width == 0) {
+                        return std::nullopt;
+                    }
+                    out.widths[column][pass] = width;
+                    out.latent[column][pass] = latent_width;
+                }
+                if (pairs_left || latent_left) {
+                    return std::nullopt;
+                }
+            }
+            return out;
+        }();
+        if (mixed) {
+            latent_column_tiles = mixed->latent_column_tiles;
+        }
         latent_column_first_tile = prefix_sums(latent_column_tiles);
         if (min_of(latent_column_tiles) < 1) {
             fail(
@@ -1023,12 +1092,19 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) : ar
                 " tiles leave a column of the " + std::to_string(engine_columns) + " without one");
         }
         max_latent_column_tiles = max_of(latent_column_tiles);
-        const uint32_t latent_passes = ceil_div(max_latent_column_tiles, gate_up_pass_width);
-        for (uint32_t column = 0; column < engine_columns; ++column) {
-            auto extra = split_units(latent_column_tiles[column], latent_passes, 1);
-            gate_up_pass_widths[column].insert(gate_up_pass_widths[column].end(), extra.begin(), extra.end());
+        if (mixed) {
+            gate_up_passes = mixed->passes;
+            gate_up_pass_widths = mixed->widths;
+            gate_up_pass_latent = mixed->latent;
+        } else {
+            const uint32_t latent_passes = ceil_div(max_latent_column_tiles, gate_up_pass_width);
+            for (uint32_t column = 0; column < engine_columns; ++column) {
+                auto extra = split_units(latent_column_tiles[column], latent_passes, 1);
+                gate_up_pass_widths[column].insert(gate_up_pass_widths[column].end(), extra.begin(), extra.end());
+                gate_up_pass_latent[column].insert(gate_up_pass_latent[column].end(), extra.begin(), extra.end());
+            }
+            gate_up_passes += latent_passes;
         }
-        gate_up_passes += latent_passes;
     }
     latent_pages = sizing_args.latent
                        ? int64_t(row_chunks > 1 ? sizing_args.shards : 1) * row_tiles_per_core * max_latent_column_tiles
@@ -1229,7 +1305,9 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) : ar
         }
         if (!hold_overlay.empty()) {
             const int64_t hold_bytes = region_bytes(hold_overlay, "hold");
-            if (hold_bytes <= accumulator_pages * kFp32TileBytes) {
+            // (over acc only with one row chunk: with more, the compute's deferred output finishes read the held
+            // partials after the next chunk's gate / up, whose accumulators acc is)
+            if (row_chunks == 1 && hold_bytes <= accumulator_pages * kFp32TileBytes) {
                 set_region(offsets, "hold", region_bytes(offsets, "acc"));
             } else {
                 set_region(offsets, "hold", arena_end);
@@ -1339,11 +1417,28 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) : ar
         }
     }
     router_overlay = router_overlays_zones || router_overlays_latent;
+    // (Deferred: the last iteration's ro is sent from the W loop, holding the first down W round. Safe only while,
+    // of the regions ro may overlay, gate/up writes just hall and lat, Pass is the first op of operations() and
+    // DispatchPrep (po) comes after the last down pass)
+    if (sizing_args.router_iterations > 1) {
+        const int64_t router_out_low = at("ro"),
+                      router_out_high = router_out_low + int64_t(router_expert_tiles_per_column) * row_tiles_per_core *
+                                                             row_chunks / sizing_args.router_iterations *
+                                                             kFp32TileBytes;
+        auto router_out_over = [&](int64_t low, int64_t high) {
+            return low < router_out_high && router_out_low < high;
+        };
+        router_out_deferred =
+            !router_out_over(at("hall"), at("xin")) &&
+            !(sizing_args.latent &&
+              router_out_over(
+                  at("lat"), at("lat") + int64_t(row_tiles_per_core) * max_latent_column_tiles * kBf16TileBytes));
+    }
     if (arena_end > arena_max) {
         throw ArenaTooLarge("moe_head shared expert: arena too large", arena_end, arena_max);
     }
     for (uint32_t column = 0; column < engine_columns; ++column) {
-        auto widths_key = std::make_pair(gate_up_pass_widths[column], down_pass_widths[column]);
+        auto widths_key = std::make_pair(gate_up_pass_words(column), down_pass_widths[column]);
         auto found =
             std::find_if(groups.begin(), groups.end(), [&](const auto& group) { return group.first == widths_key; });
         if (found == groups.end()) {
@@ -1509,7 +1604,10 @@ RoutingSizes routing_exchange_sizes(
     const int64_t planner_l1_bytes =
         align_to_64((tokens_per_chip / tokens_per_page) * align_to_64(int64_t(tokens_per_page) * 4 * top_k)) +
         align_to_64(4 * int64_t(instances) * num_chips) + align_to_64(4 * num_chips) +
-        num_chips * instance_block_bytes + align_to_64(4 * home_tokens_max * top_k + 16 * int64_t(num_chips)) +
+        num_chips * instance_block_bytes +
+        align_to_64(std::max(
+            4 * home_tokens_max * top_k + 16 * int64_t(num_chips),
+            int64_t(moe_head_routing_words::kStep6BlockBytes))) +  // (the staging: also step 6's hand-off block)
         num_chips * routing_header_padded_bytes +
         align_to_64(4 * entries_capacity + 128 * int64_t(num_chips) * instances) +
         align_to_64(4 * int64_t(num_chips) * instances) + align_to_64(2 * int64_t(experts_per_chip) * tokens_per_chip) +
@@ -1688,7 +1786,7 @@ std::variant<RoutingPaths, std::string> routing_paths(
         }
         const int row = source / int(mesh_columns), column = source % int(mesh_columns);
         auto directions = x_directions(row, column);
-        if (!directions.count(first_hop)) {
+        if (!directions.contains(first_hop)) {
             throw SizingError(
                 "chip " + coord_string(row, column) + ": no X port toward " + std::to_string(destination));
         }

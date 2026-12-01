@@ -686,6 +686,15 @@ TABLE = {
         "and combine send each row as two packets (the ops read the payload the mesh opened with). off = 10880 B, a "
         "row a packet, as MOE_BLOCK_SRC=main / carried",
     ),
+    "MOE_DOWN_BANKS": Setting(
+        "rotate",
+        ("rotate", "nearest"),
+        "P1.7 (overseer OV-96, 2026-12-01): MOE_BLOCK_SRC=block, the routed experts' down weights in DRAM "
+        "(ttnn.bringup.moe_block FlatLayoutOptions.down_banks_nearest). rotate = core d's block k in bank (d + k) % 8, "
+        "the layout before main #67450 (every cached .moe_blk file is laid out so). nearest = main #67450's: each "
+        "down core's blocks on its nearest bank(s) (fewer NOC0 hops a block; values identical) - a new weight layout, "
+        "so every layer's cache is rebuilt (~2.7 min and ~7.6 GB a layer): owner decision",
+    ),
     "MESH_PROGRAMS": Setting(
         "on",
         ("legacy", "on"),
@@ -735,8 +744,9 @@ TABLE = {
     "EXPERT_X_PIECES": Setting(
         "min8k",
         ("legacy", "min8k"),
-        "P.59 (owner 2026-11-14): MOE_BLOCK_SRC=main only - the flat routed expert's x snake "
-        "cut-through pieces (ttnn.bringup.moe_block_main FlatLayoutOptions.x_min_piece_bytes, "
+        "P.59 (owner 2026-11-14; re-measured on the rebased block by P1.7: -15 / -11 / -10 % of the flat op at "
+        "256 / 512 / 1024 tokens an expert, bit-identical): the flat routed expert's x snake "
+        "cut-through pieces (ttnn.bringup.moe_block / moe_block_main FlatLayoutOptions.x_min_piece_bytes, "
         "flat_routed_expert_program_factory.cpp). legacy = the source's choice (4 pieces whenever the x block splits "
         "into 4 16-byte-aligned pieces; 64-row sub-blocks: 4 x 4352 B). min8k = Marko Staletovic's 1e2ab798da1 "
         "(x-pieces hunk only): the most of 4 / 2 / 1 pieces of at least 8 KB each (64-row sub-blocks: 2 x 8704 B; "
@@ -1859,9 +1869,12 @@ TABLE = {
         "type GALAXY / TG / BLACKHOLE_GALAXY) AT MOST this many Tensix cores of a chip run MATMUL at the same time "
         "(the chassis' supply trips on a matmul's current step, di/dt); nothing else is capped. tt/cores.py: matmul "
         "programs (the program configs: worker_grid, 11 x 10 = 110 of the Galaxy's 12 x 10; grouped_matmul) and the "
-        "cores of a fused op that run its matmul phases (max_grid / mm_cores: sparse_sdpa, rms_norm, mhc_pre, "
-        "mhc_post with stats, the RoPE fork, ring_indexer_score_dsa's score cores, the MoE engines) stay within it; "
-        "the other roles of a fused op (the ring score's all-gather workers, CORE_CAPS) and every non-matmul op "
+        "cores of a fused op that run matmul compute (max_grid / mm_cores: sparse_sdpa, rms_norm, mhc_pre, "
+        "mhc_post with stats, the RoPE fork, ring_indexer_score_dsa's score cores) stay within it (11 x 10); a fused "
+        "op's non-matmul roles may use the whole 12 x 10 grid: the ring score's all-gather workers (CORE_CAPS), and "
+        "the MoE block (P1.7: no cap of its own - main's plans hold its matmul cores, the routed gate/up + down "
+        "48 + 32 and the head's shared-expert engines <= 11 x 10, while its ports, relays, injectors, movers and "
+        "accumulators take the whole grid; tests/test_p17_moe_plan.py checks the count), and every non-matmul op "
         "(NONMM_MAX_CORES, DM_GRID, CORE_CAPS) take the whole grid; inside a gather-hide region every op stays on its "
         "compute sub-device (the matmul grid). Results/P1.6d_report.md: the program-by-program map. Other boxes keep "
         "the full grid. 0 = no cap anywhere (the path before FIX.15, for comparison only; never on a Galaxy in service)",
@@ -1869,8 +1882,9 @@ TABLE = {
     "NONMM_MAX_CORES": Setting(
         0,
         None,
-        "owner 2026-11-18 / 2026-12-01 (rule 18: only matmuls stay within MAX_WORKER_CORES): the core count of the "
-        "stock NON-matmul ops (tt/cores.py sub_cores and its helpers: to_rm, to_tile, maximum, typecast) where "
+        "owner 2026-11-18 / 2026-12-01 (rule 18: only the cores running matmul compute stay within MAX_WORKER_CORES "
+        "= 11 x 10; non-matmul work, and a fused op's non-matmul roles, may use the full 12 x 10 grid): the core count "
+        "of the stock NON-matmul ops (tt/cores.py sub_cores and its helpers: to_rm, to_tile, maximum, typecast) where "
         "MAX_WORKER_CORES applies. 0 = the full grid (120 on the Galaxy; the rule). 110 = the behaviour before "
         "2026-11-18, for comparison only",
     ),

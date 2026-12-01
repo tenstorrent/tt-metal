@@ -19,10 +19,7 @@ def test_moe_head_scatter_columns(mesh_device):
         pytest.skip("device test")
     from ttnn.bringup.moe_block_ttnn.tests.test_shared_scatter_columns import check_scatter_columns
 
-    from models.demos.deepseek_v41_flash_d_p.tt.cores import max_grid
-
-    g = max_grid(mesh_device)  # (the model's core cap - MAX_WORKER_CORES - fixed at the process's first plan)
-    for r in check_scatter_columns(mesh_device, max_grid=(int(g.x), int(g.y)) if g is not None else (0, 0)):
+    for r in check_scatter_columns(mesh_device):  # (P1.7: the fork has no core cap of its own any more)
         print(
             f"PB.7 moe_head scatter columns={r['columns']} chunk {r['chunk']}: moved max abs {r['moved_max_abs_diff']}"
             f" ({r['moved_rows_differ']} rows; routing rows {r['moved_routing_rows_differ']}), determinism {r['determinism_max_abs_diff']}, padded real rows "

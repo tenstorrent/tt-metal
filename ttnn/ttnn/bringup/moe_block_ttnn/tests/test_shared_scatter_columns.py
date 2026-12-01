@@ -240,15 +240,11 @@ def check_rows_moved(mesh, chunk: int, columns: bool, shift: int = 32, seed: int
     return out
 
 
-def check_scatter_columns(mesh, chunks=(2048, 8192), max_grid=None) -> list[dict]:
+def check_scatter_columns(mesh, chunks=(2048, 8192)) -> list[dict]:
     """The regression: off reproduces (moved rows differ), on is bit-identical, deterministic, accurate, one row block;
-    on vs off within a few bf16 ulps (only the add order differs). max_grid (x, y): the block's core cap
-    (set_max_grid), set before the first plan - a process that later runs a model with a cap must get the same one
-    (the cap is fixed at a process's first plan)."""
+    on vs off within a few bf16 ulps (only the add order differs)."""
     if tuple(mesh.shape)[1] < 2:
         pytest.skip("needs TP >= 2")
-    if max_grid is not None:
-        _mb().set_max_grid(*max_grid)
     results = []
     off = check_rows_moved(mesh, chunks[0], columns=False)
     results.append(off)

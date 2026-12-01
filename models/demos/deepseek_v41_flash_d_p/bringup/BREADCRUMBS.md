@@ -1155,3 +1155,72 @@
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.6d --spec $BRINGUP_SPEC --check`; op check:
   `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh
   --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_p16d_grids.py"`.
+
+## P1.7 (perf, attempt 1): the MoE fork (ttnn.bringup.moe_block) rebased onto main's experimental/moe_block
+- Expected saving a chunk (written before the measurement; the code was merged first): device -1 to -4 ms at 8192
+  (40 MoE layers: #67449 writes a token as soon as its top-k rows are in, -1.5..-6.5 % of experts + combine on GLM /
+  K3 ~ -10..-40 us a layer; #67433 / #67454 overlap the head's reduce-scatter with the next row chunk's x gather - the
+  8192 head has 2 row chunks - ~-20..-60 us a layer; the head on 11 engine columns instead of 10 at 8192 (88 vs 80
+  matmul cores) a few us); host -3 to -10 ms (#66675: one combine program a mesh, 0.60 -> 0.33 ms enqueue a layer on K3).
+  Values change slightly (#67449's single-path snap rounds ties away from zero; the head's plan on 11 columns adds in
+  another order): cross_branch records are not expected bit-identical to P1.6d.
+- Check before any full load: no model load for the op checks (the plan, the block's dsv41_flash case on the fork, the
+  head options, the x pieces): all mesh-only on the resident runner (0 loads); the full model only for the gate.
+- Upstream: origin/main df3639eede3's moe_block (not d8954a394ca's: that lacks #67449 / #67450 / #66944, and OV-96 / OV-99
+  ask for #67449's snap and #67450 behind an option). #66944's moe_block part plans through
+  ttnn/operations/ccl/common/host/mesh_chip_exchange.hpp, which needs MeshDevice::coowner_context() - not in this tree:
+  fork-local single-host stand-in common/mesh_chip_exchange.* (DS41-429).
+- Method (scripts were in /tmp/p17_sync, not kept):
+  1. mechanical copies (a mech.py like P1.5a's: fork_op.rewrite + isolate_namespaces on `git archive` of each SHA, then
+     the fork's namespace hand fixes: tt::tt_metal::bringup::distributed -> tt::tt_metal::distributed,
+     ckernel::sfpu::bringup -> ckernel::sfpu) of 71ba9f6c9b6 (the stack without split rows and snap), 5fac00ddff4 (the
+     fork's base) and df3639eede3;
+  2. split rows as a semantic patch (DS41-428): 125b39f54bd per file, identifier renames reverted (word-diff pairs whose
+     new name is absent in the old file and whose old name's count fell by the new one's), clang-formatted, lines /
+     blocks that equal the old text after the reverse rename taken back, then hunks whose token streams differ only by
+     a rename pair dropped: 1,318 -> 89 changed lines (head payload check, dispatch + combine row_pieces); applied to
+     main with patch (no rejects, offsets only);
+  3. 3-way merge (git merge-file --diff3) base = 5fac00ddff4 copy, ours = the fork, theirs = main + split rows: 63
+     clean, 6 conflicts (formatting, set_max_grid, the weights .py's module binding), resolved to main's text;
+  4. dropped set_max_grid / block_grid / core_grid.* and the flat plan's 11-column fix (OV-97: main's matmul cores
+     <= 110, tests/test_p17_moe_plan.py); our int32 snap -> main's #67449 (OV-99); the P1.3 drains are main's code.
+- New fork option FlatLayoutOptions.down_banks_nearest (OV-96, default off): off = the pre-#67450 layout as bank patterns
+  ((d + k) % 8, base d), read by main's down_weight_reader unchanged. Setting MOE_DOWN_BANKS (rotate | nearest).
+- Weight cache (owner: no rebuild unless the layout really changed): the layout did not change. The adapter now keys the
+  files on the plan facts the layout depends on (moe_block_v2_adapter.packing_key over _ROUTED_PACKING, + the bank
+  pattern facts when not the rotation) instead of every plan fact (the cores moved: full key d6c46dc980bc ->
+  e21623754742); packing key pe43c82f09b5 before and after (test_p17_moe_plan, P17_PLAN_DUMP /tmp/p17_sync/
+  plan_{before,after}.json); _LEGACY_KEYS maps it to the existing d6c46dc980bc files (40 layers, /scratch tt_cache):
+  no file written. df -h /scratch: 157 GB free (nothing written).
+- Core map (OV-97; results/P1.7_report.md): routed experts 48 gate/up + 32 down = 80 matmul cores before (capped 11 x 10)
+  and after (12 x 10); the head's shared-expert engines 10 x 8 = 80 -> 11 x 8 = 88 (chunk 8192), 10 x 10 = 100 ->
+  11 x 10 = 110 (5120); movers in the last column (10 -> 11); ports, relays, injectors, accumulators: whole grid.
+- Op checks (resident runner, mesh only, 0 loads, 6208 B payload: rows split into 2 packets):
+  tests/test_p17_moe_block_fork.py (main's block adapter + the dsv41_flash model case on the fork; smallest first):
+  chunk 2048 / 5120 / 8192 PCC 0.99419 / 0.99415 / 0.99415 vs the fp32 host reference (floor 0.98), repeats 3/3, 5/5,
+  5/5 bit-identical, no hang. tests/test_moe_head_scatter_columns.py: off 1024 rows differ (main has no equivalent of
+  shared_scatter_columns / router_canonical_sum), on 0 rows, 0 routing rows, determinism 0. tests/test_p17_x_pieces.py
+  (x_min_piece_bytes re-measured, OV-96): min8k vs main's 4 pieces -1.2 / -15.3 / -11.3 / -10.4 % at M 64 / 256 / 512 /
+  1024, bit-identical: kept; DS41_MOE_DOWN_BANKS=nearest: -2.4 / -0.1 / -0.4 / -0.2 % (min8k) - not worth a rebuild.
+- moe_block_main_ttnn (181 files) kept: the shipped path still probes its .moe_main files as a cache fallback
+  (moe_block_v2_adapter._main_cache_paths, only on a .moe_blk miss) and MOE_BLOCK_SRC=main / tests/test_moe_block_main_parity.py
+  use it.
+- Per-chunk values touched: none on the host. The combine's #66675 one program a mesh writes per-call addresses as
+  common args; split rows' row_pieces is a compile-time arg from the mesh's payload (fixed at open); MOE_DOWN_BANKS is a
+  load-time layout choice; nothing new enters a program-cache key per chunk.
+- Gate P1.7 --check: PASS 6/6 (determinism 0; packed fast tier; cross_branch 91 compared - 88 differ from P1.6d's
+  record from layer_L00 on, expected: #67449's ties-away snap and the head on 11 engine columns; skip_positions,
+  packed_walls, no_rebuild 0 builds). The load hit every layer's pre-P1.7 weight files (_LEGACY_KEYS): no rebuild.
+- Ladder vs P1.6d (phase1_compare): the MoE section ("experts") -0.5..-1.8 ms a chunk on single, -0.4..-1.3 on packed;
+  single device -0.8..-2.2 on 6 of 7 rungs. Flagged: single p786432 +1.0 (attention / engram, not MoE) and 4x2k p131072
+  +2.4 (indexer_keys); the measure run re-sampled them at 99.18 (-0.85) and 88.66 (-0.42) vs P1.6d: noise.
+- orchestrator measure --task P1.7 (ab_mode none): skip_positions, packed_walls, no_rebuild rc 0.
+- Gotcha: the resident runner refuses `--one-process` in a submitted command (core/batch.plan_from_cmd): submit the
+  mesh-only tests one by one.
+- Gotcha: check-models-do-not-import-tests is repo-wide (pass_filenames false) and fails on two files at HEAD
+  (tests/test_expert_x_pieces.py, models/demos/moe_block_main/tests/test_moe_block_models.py), not touched here; the new
+  test takes the profiler from tt_py_test_utils_common.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.7 --spec $BRINGUP_SPEC --check`; op checks
+  (mesh only): `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh
+  --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_p17_moe_block_fork.py"` (likewise
+  test_p17_moe_plan.py, test_p17_x_pieces.py, test_moe_head_scatter_columns.py).

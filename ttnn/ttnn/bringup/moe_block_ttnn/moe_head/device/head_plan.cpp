@@ -246,7 +246,7 @@ std::string cores_check(
 }
 
 bool is_l1(const HeadPlanned& planned) {
-    return planned.note.rfind("arena", 0) == 0 || planned.note.rfind("router cores' arena", 0) == 0 ||
+    return planned.note.starts_with("arena") || planned.note.starts_with("router cores' arena") ||
            planned.note.find("of L1") != std::string::npos;
 }
 
@@ -493,6 +493,10 @@ struct HeadCost {
     double chain_us_per_expert_tile_k = 0.1852;
     double router_barrier_us = 5.0;  // (a router iteration's barrier across the TP ring: estimated, not calibrated)
     double x_multicast_gbs = 43.98;
+    // a fabric packet's cost past its bytes (link_gbs prices full packets; ~0.18 us a packet, the x gather on the
+    // GLM-5.3 4x4 carve): a K step that is not a multiple of a packet's tiles sends a partial packet each step,
+    // charged the share of a packet it leaves empty
+    double packet_us = 0.18;
 };
 
 std::pair<double, Parts> head_cost(
@@ -501,11 +505,11 @@ std::pair<double, Parts> head_cost(
     const int64_t tp_size = shape.tp_size, row_tiles_per_core = layout.row_tiles_per_core,
                   row_chunks = layout.row_chunks;
     const int64_t hidden_tiles = shape.hidden_dim / 32, shared_expert_tiles = shape.shared_expert_dim / 32;
-    int64_t gate_up_width = 0;
-    for (uint32_t pairs : sizing.column_pairs) {
-        gate_up_width = std::max<int64_t>(gate_up_width, 2 * pairs);
+    int64_t gate_up_width = 0;  // (the busiest column's gate / up and latent tiles)
+    for (uint32_t column = 0; column < sizing.column_pairs.size(); ++column) {
+        gate_up_width = std::max<int64_t>(
+            gate_up_width, 2 * sizing.column_pairs[column] + (shape.latent ? sizing.latent_column_tiles[column] : 0));
     }
-    gate_up_width += shape.latent ? sizing.max_latent_column_tiles : 0;
     int64_t down_width = 0;
     for (const auto& pass_widths : sizing.down_pass_widths) {
         int64_t sum = 0;
@@ -532,12 +536,21 @@ std::pair<double, Parts> head_cost(
         }
     } else {
         const int64_t hops = tp_size - 1;
-        x_us = double(hops * shape.rows * shape.hidden_dim / tp_size * 2) / rate;
+        const int64_t x_bytes = hops * shape.rows * shape.hidden_dim / tp_size * 2;
+        x_us = double(x_bytes) / rate;
         if (shape.latent) {
-            latent_us = double(hops * shape.rows * int64_t(*shape.latent) / tp_size / tp_size * 2) / rate;
+            const int64_t latent_bytes = hops * shape.rows * int64_t(*shape.latent) / tp_size / tp_size * 2;
+            latent_us = double(latent_bytes) / rate;
         }
     }
-    const double reduce_scatter_us = x_us;
+    const double reduce_scatter_us = x_us;  // (its packets: sub-blocks, not K steps)
+    {  // the x gather's partial packets: ceil(K step / tiles a packet) packets a row tile's K step
+        const double tiles_per_packet = double(std::max<int64_t>(1, int64_t(shape.payload) / kBf16TileBytes));
+        const double packets_per_step = std::ceil(double(layout.k_step_tiles) / tiles_per_packet);
+        const double step_units = x_us * rate / (double(layout.k_step_tiles) * kBf16TileBytes);  // (row tile x K step)
+        x_us += step_units * (packets_per_step - double(layout.k_step_tiles) / tiles_per_packet) * cost.packet_us /
+                double(shape.links);
+    }
     const int64_t w_bytes = sizing.dram_w_bytes();
     const double w_us = double(w_bytes * (sizing.w_ring_slots ? row_chunks : 1)) / (cost.dram_gbs * 1e3);
     const double w_noc_us = double(row_chunks * w_bytes) / double(layout.engine_columns) / (cost.noc_gbs * 1e3);
@@ -558,8 +571,9 @@ std::pair<double, Parts> head_cost(
     const double router_chain_us =
         cost.chain_us + cost.chain_us_per_expert_tile_k * double(expert_tiles) * double(shape.top_k);
     const int64_t expert_tiles_per_column = ceil_div(expert_tiles, layout.engine_columns);
+    const int64_t hidden_tiles_per_chip = hidden_tiles / tp_size;
     const double engine_logits_us = kEngineLogitsOverhead * double(row_chunks) * double(row_tiles_per_core) *
-                                    double(expert_tiles_per_column) * double(hidden_tiles / tp_size) *
+                                    double(expert_tiles_per_column) * double(hidden_tiles_per_chip) *
                                     cost.router_tile_cycles / cost.clock_mhz;
     shared_expert_us += engine_logits_us;  // (the logits on the matmul cores)
     // (router iterations: the router cores' chain once an iteration, a barrier across the TP ring between them)

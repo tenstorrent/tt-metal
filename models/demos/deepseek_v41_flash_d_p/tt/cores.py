@@ -2,7 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 """Agent rule 18 (OWNER 2026-12-01, replaces every earlier wording; FIX.15, P1.4, P1.6d): on a Galaxy AT MOST
-MAX_WORKER_CORES (110) Tensix cores of a chip run MATMUL at the same time. Nothing else is capped.
+MAX_WORKER_CORES (110, 11 x 10) Tensix cores of a chip run MATMUL compute at the same time. Nothing else is capped: a
+fused op's non-matmul roles may use the full 12 x 10 grid.
 
 The Galaxy chassis' power supply trips on a matmul's current step (di/dt), so on a Galaxy:
 - matmul programs stay within MAX_WORKER_CORES: the matmul program configs (tt/mm_configs.py: ``worker_grid``,
@@ -11,7 +12,9 @@ The Galaxy chassis' power supply trips on a matmul's current step (di/dt), so on
   rms_norm's combine, mhc_pre's projection, mhc_post with stats, the RoPE fork: llama's x @ trans_mat on every
   core), the op runs on ``max_grid`` / ``mm_cores``; where the roles sit on different cores (ring_indexer_score_dsa:
   the score cores vs its all-gather workers) only the matmul cores are held to max_grid (CORE_CAPS=matmul:
-  indexer.score_config's ccl_beyond_grid puts the workers in the 12th column);
+  indexer.score_config's ccl_beyond_grid puts the workers in the 12th column). The MoE block (ttnn.bringup.moe_block)
+  has no cap of its own since P1.7: main's plans keep its matmul cores within 110 (routed experts 48 gate/up + 32 down,
+  the head's shared expert <= 11 x 10 engines) and place its other roles on the whole grid;
 - everything else runs on the full grid: the stock non-matmul ops at NONMM_MAX_CORES (``sub_cores``, the full grid by
   default), the data-movement forks and the model's own data-movement ops at ``dm_grid`` (None: the op's whole grid;
   DM_GRID=capped: max_grid, the grids before P1.4), the non-matmul mHC forks at ``nonmm_grid`` (CORE_CAPS=op: max_grid,
@@ -49,8 +52,9 @@ def is_galaxy() -> bool:
 
 
 def max_worker_cores(mesh) -> int:
-    """Setting MAX_WORKER_CORES (FIX.15, agent rule 18): the most Tensix cores of a chip one op may run on. The
-    setting on a Galaxy, the full compute grid elsewhere (or with MAX_WORKER_CORES=0)."""
+    """Setting MAX_WORKER_CORES (FIX.15, agent rule 18): the most Tensix cores of a chip that may run matmul compute
+    at the same time (an op's other roles are not capped). The setting on a Galaxy, the full compute grid elsewhere (or
+    with MAX_WORKER_CORES=0)."""
     g = mesh.compute_with_storage_grid_size()
     full = g.x * g.y
     cap = int(settings.get("MAX_WORKER_CORES"))

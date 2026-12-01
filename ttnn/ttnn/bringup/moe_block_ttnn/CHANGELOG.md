@@ -1,10 +1,10 @@
 # moe_block_ttnn (fork)
 
 - Source: `ttnn/cpp/ttnn/operations/experimental/moe_block`
-- Source SHA: `5fac00ddff4353a9dd0ebf279ed44a5c45c00222`
-- Source branch: Marko Staletovic's stack as cherry-picked onto this branch (2026-11-18): `mstaletovic/moe-block-65124-split-rows`
-  (MoE block [0/6]..[6b/6], MiniMax-M3, the fabric writers' NoC fix, split rows `63f6e28f54a`) + `mstaletovic/moe-block-int32-snap`
-  `a7c1a9d78c0` (the combine's int32 snap), on main `8a317f39a8d`.
+- Source SHA: `df3639eede3` (origin/main, 2026-12-01; synced by P1.7, see the last entry) - before P1.7:
+  `5fac00ddff4353a9dd0ebf279ed44a5c45c00222`, Marko Staletovic's stack as cherry-picked onto this branch (2026-11-18):
+  `mstaletovic/moe-block-65124-split-rows` (MoE block [0/6]..[6b/6], MiniMax-M3, the fabric writers' NoC fix, split rows
+  `63f6e28f54a`) + `mstaletovic/moe-block-int32-snap` `a7c1a9d78c0` (the combine's int32 snap), on main `8a317f39a8d`.
 - Python: `ttnn.bringup.moe_block.*` (was `ttnn.experimental.moe_block.*`): one nanobind submodule, merged by ttnn/__init__.py
   as moe_block_main's. Its Python block stays `models/demos/moe_block/tt/moe_block.py` (MoEBlock), built on these ops by
   the model's adapter (it points `ttnn.experimental.moe_block` at this module while a block is constructed).
@@ -123,3 +123,62 @@ clash with the stock ops); flat_routed_expert_weights.py binds `ttnn._ttnn.opera
 - Needed by: deepseek_v41_flash_d_p P1.3 (owner Phase 1: up to date with main)
 - Files: moe_head/device/kernels/compute/router_compute.cpp, flat_routed_expert/device/kernels/{down_core_writer.cpp,
   y_row_major.hpp}
+
+### Rebased onto main's experimental/moe_block (2026-12-01, deepseek_v41_flash_d_p P1.7; overseer OV-96 / OV-97 / OV-99)
+- What: the fork is now main's `ttnn/cpp/ttnn/operations/experimental/moe_block` at origin/main `df3639eede3` (the merged
+  stack #64985-#64990, #66675 one combine program a mesh, #67047, #67012, #67433, #67454, #67650, #67449 the combine's
+  single-path int32 snap and early token write, #67450 placement, #66944's moe_block part) plus only these deltas:
+  weights_nk, x_min_piece_bytes, shared_scatter_columns, router_canonical_sum (all re-applied, defaults = main's
+  programs), split rows (re-applied, below), FlatLayoutOptions.down_banks_nearest (new, below), and a single-host
+  stand-in for #66944's mesh_chip_exchange (below). Delta table with lines and retire conditions:
+  models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.7_report.md.
+- Method: mechanical copies (fork_op.py rewrite + isolate_namespaces, with this fork's namespace hand fixes) of
+  71ba9f6c9b6 (the stack without split rows / snap), 5fac00ddff4 (the old base) and df3639eede3; split rows extracted
+  from 125b39f54bd as a semantic patch: that commit is ~3,400 changed lines but ~89 lines of logic - the rest renames
+  the stack's identifiers (cfg -> block_config, in -> inputs, ...); the renames were reverted with a word-diff pass and
+  dropped (only hunks whose tokens differ beyond a rename were kept). Then a 3-way merge of the fork's options onto
+  main + split rows (base 5fac00ddff4); 6 conflicts, all formatting or set_max_grid.
+- Split rows (kept: main's combine refuses a payload below a row + 32 B, combine_program.cpp; tt-metal#64573 open):
+  `row_pieces` in sparse_dispatch_2d_plan.hpp / combine_program.{hpp,cpp} (2 packets a row when the payload is below
+  a row + its trailer: 6208 B for DeepSeek-V4.1's 10240 B rows), the dispatch port writer's and the combine port
+  writer's piece loops (the trailer rides the last piece on the same connection and route), the head's fp32-tile
+  payload check. #66675 / #67449 / #67450 did not touch the row sends (the combine port writer's send_row is the one
+  row sender; the moe_tail and head senders already size by the payload).
+- Dropped (main has it, or the rule no longer asks for it): our int32 snap (5fac00ddff4) -> main's #67449 form (one
+  SFPU path, ties away from zero: a token's sum can differ from the old records by up to top_k x q); the P1.3
+  cherry-picks (#67047 packer drain, the two NoC write-cmd-buffer drains) are main's code now (no delta);
+  set_max_grid / block_grid (common/core_grid.{hpp,cpp}) and the 11-column flat plan fix: owner rule 18 of 2026-12-01
+  caps matmul cores only, and main's plans keep them within 110 on the 12 x 10 grid (DeepSeek-V4.1 8x4: routed experts
+  48 gate/up + 32 down = 80, the head's shared expert 11 x 8 = 88 at chunk 8192 and 11 x 10 = 110 at 5120; before,
+  capped: 80, 10 x 8, 10 x 10). Every other role (ports, relays, injectors, movers, accumulators) now takes the whole
+  grid, as main places it.
+- FlatLayoutOptions.down_banks_nearest (new, default false): #67450's nearest-bank down-weight patterns. Off = the
+  layout before #67450 written as bank patterns (core d's block k in bank (d + k) % banks, one region a bank at base d,
+  flat_routed_expert_plan.cpp), which main's down_weight_reader reads unchanged - so every cached .moe_blk weight file
+  stays valid (rebuilding them: ~1.8 h, ~306 GB). On = main's. In the key only when on.
+- common/mesh_chip_exchange.{hpp,cpp} (new): main's moe_block plans through #66944's
+  ttnn/operations/ccl/common/host/mesh_chip_exchange.hpp, which this tree's main (d8954a394ca) lacks along with
+  MeshDevice::coowner_context(); a single-host stand-in with its API (every chip local: each chip's record computed
+  here, as main's single-host path does). Retire on the next rebase onto a main with #66944.
+- Measured (8x4, FABRIC_2D_TORUS_XY, 6208 B payload, resident runner, no model load):
+  tests/test_p17_moe_block_fork.py (the block's dsv41_flash model case on the fork, rows split into 2 packets): PCC vs
+  the fp32 host reference 0.99419 / 0.99415 / 0.99415 at chunk 2048 / 5120 / 8192 (floor 0.98), 3 / 5 / 5 repeats
+  bit-identical. tests/test_moe_head_scatter_columns.py: off reproduces (1024 of 2048 moved rows differ by 1 ulp: main has
+  no equivalent), on 0 rows and 0 routing rows at 2048 / 8192, determinism 0, PCC 0.99956. tests/test_p17_x_pieces.py
+  (flat op, 12 experts x M a chip): x_min_piece_bytes 8192 vs main's 4 pieces -1.2 / -15.3 / -11.3 / -10.4 % at M 64 /
+  256 / 512 / 1024, bit-identical - kept (#67451, which reworks the x path, is not in main). down_banks_nearest on:
+  flat op -2.4 / -0.1 / -0.4 / -0.2 % (min8k), bit-identical sides. tests/test_p17_moe_plan.py: the routed-weight
+  packing facts equal before and after (packing key pe43c82f09b5): the cached files are reused.
+- Needed by: deepseek_v41_flash_d_p P1.7 (owner Phase 1 step 7: up to date with main, a thin fork)
+- Files: every file (re-synced); fork deltas in common/{moe_block_config.hpp,common_nanobind.cpp,mesh_chip_exchange.*,
+  port_placement.cpp}, flat_routed_expert/{device/flat_routed_expert_device_operation_types.hpp,
+  device/flat_routed_expert_options.cpp,device/flat_routed_expert_plan.cpp,device/flat_routed_expert_program_factory.cpp,
+  device/kernels/gate_up_compute.cpp,device/kernels/down_compute.cpp,flat_routed_expert_nanobind.cpp,
+  flat_routed_expert_weights.py}, moe_head/{moe_head.cpp,device/head_plan.{hpp,cpp},device/head_model.cpp,
+  device/head_sizing.{hpp,cpp},device/head_gather_program.cpp,device/head_router_program.cpp,
+  device/kernels/{head_named_args.hpp,x_gather.hpp,compute/router_compute.cpp}}, routed_experts_combine/{device/
+  combine_program.{hpp,cpp},device/kernels/{combine_names.hpp,dataflow/combine_port_writer.cpp}}, sparse_dispatch_2d/
+  {device/sparse_dispatch_2d_plan.hpp,device/sparse_dispatch_2d_device_operation.cpp,
+  device/sparse_dispatch_2d_program_factory.cpp,device/kernels/{sparse_dispatch_2d_names.hpp,
+  dataflow/sparse_dispatch_2d_port_writer.cpp}}, the registration prefixes in the *_nanobind.cpp files,
+  tests/test_shared_scatter_columns.py (no core cap)

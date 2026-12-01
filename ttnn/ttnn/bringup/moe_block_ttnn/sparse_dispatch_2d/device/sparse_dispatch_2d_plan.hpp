@@ -46,7 +46,7 @@ PortWiring wiring(const MeshPlan& plan, ChipCoord chip, Dir d);
 
 // One single-core range per distinct port cell of every chip, in port-map order. The port kernels, CBs and semaphore
 // words sit on the union: a cell is one address on every chip, so a port addresses its peer's.
-std::vector<CoreRange> port_cell_ranges(const PortCores& cores);
+std::vector<tt::tt_metal::CoreRange> port_cell_ranges(const PortCores& cores);
 
 // GMAX: the last END generation, (C - 1) + (R - 1) - 1.
 inline uint32_t gmax(const MeshTopology& topo) { return (topo.C - 1) + (topo.R - 1) - 1; }

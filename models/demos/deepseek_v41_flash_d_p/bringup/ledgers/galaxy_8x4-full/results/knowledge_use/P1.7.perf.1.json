@@ -1,0 +1,241 @@
+{
+ "used": [
+  {
+   "id": "DS41-419",
+   "how": "mechanical copies of each SHA via fork_op.rewrite + isolate_namespaces on a git archive (no worktree), plus this fork's namespace hand fixes, before git merge-file",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-420",
+   "how": "after the merge, grepped every fork option site (SE_W_NK, x_min_piece_bytes, reduce_scatter_columns, router_canonical_sum, row_pieces) on main's rewritten paths, not just the conflicts",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-339",
+   "how": "re-applied shared_scatter_columns on main's #67454 x_gather and checked moved rows (test_moe_head_scatter_columns: off 1024 rows differ = main has no equivalent, on 0)",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-341",
+   "how": "re-applied router_canonical_sum onto main's #67650 router_compute; slot mapping (kLogitsUnitSlot) checked unchanged; routing rows moved 0",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-35",
+   "how": "kept weights_nk ([N, K] tiles) as a fork delta: accuracy of bfp4_mse groups; main has no equivalent",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-258",
+   "how": "re-measured x_min_piece_bytes on the rebased flat op (test_p17_x_pieces): still -10..-15 % at M 256-1024, kept",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-340",
+   "how": "the old op tests passed the model's cap to set_max_grid first; with set_max_grid removed the test wrappers drop it (entry rewritten as obsolete)",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-371",
+   "how": "rebuilt (cmake --build build --target install) after every C++ change before any device run; the resident runner restarted on the changed .so",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-416",
+   "how": "repeats checked bit-identical on the rebased block at 2048 / 5120 / 8192 before the gate's determinism unit",
+   "traced": true,
+   "cited": true
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-340",
+   "evidence": "set_max_grid no longer exists in ttnn.bringup.moe_block after P1.7 (common/core_grid.* removed; main's plans keep matmul cores <= 110: tests/test_p17_moe_plan.py routed 80, head 88 / 110); the entry now says obsolete for moe_block, still true for moe_block_main",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "a fork's base commit that bundles renames with logic (125b39f54bd: ~3,400 changed lines, ~89 of logic) - how to extract the semantic patch before a 3-way merge (now DS41-428)",
+  "main's moe_block at origin/main depends on #66944's ccl mesh_chip_exchange + MeshDevice::coowner_context, not in the branch's main base (now DS41-429)",
+  "the routed-weight cache key hashed every plan fact (core positions too), so any plan change looked like a layout change (now DS41-430)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding or inflated work: split rows sends the same bytes in 2 packets; the rotation layout is the old layout, not padded"
+  },
+  {
+   "id": "OV-96",
+   "answer": "done",
+   "evidence": "thin fork on origin/main df3639eede3 (~427 changed lines + a 122-line shim, results/P1.7_report.md delta table). Kept weights_nk, shared_scatter_columns + router_canonical_sum, split rows at 6208 B (re-applied as an 89-line semantic patch, block test PCC 0.9942 at 2048/5120/8192, repeats exact), x_min_piece_bytes (re-measured: -15/-11/-10 %, kept; #67451 not in main). Took main's #67449 snap. #67450 behind FlatLayoutOptions.down_banks_nearest default off (MOE_DOWN_BANKS=rotate): packing key pe43c82f09b5 unchanged, the d6c46dc980bc cache files reused, nothing written (df /scratch 157 GB free). moe_block_main_ttnn kept: moe_block_v2_adapter._main_cache_paths still probes .moe_main files on a .moe_blk miss, and MOE_BLOCK_SRC=main / test_moe_block_main_parity use it. Note: /data/.../tt_cache accepted a touch from this user (not read-only for writes), but no push was triggered (no file written)."
+  },
+  {
+   "id": "OV-97",
+   "answer": "done",
+   "evidence": "main's matmul cores are <= 110 on 12 x 10 (tests/test_p17_moe_plan.py: routed 48 gate/up + 32 down = 80; head engines 11 x 8 = 88 at 8192, 11 x 10 = 110 at 5120; movers in column 11), so set_max_grid and the 11-column plan fix are dropped; core map before / after in results/P1.7_report.md"
+  },
+  {
+   "id": "OV-98",
+   "answer": "done",
+   "evidence": "tt/settings.py MAX_WORKER_CORES / NONMM_MAX_CORES and tt/cores.py (module docstring, max_worker_cores) reworded: cores running matmul compute <= 110 (11 x 10); a fused op's non-matmul roles may use the full 12 x 10 grid; the MoE block named as such an op"
+  },
+  {
+   "id": "OV-99",
+   "answer": "done",
+   "evidence": "int32 snap -> main's #67449 form; #67047 + the 2 drains -> main's (no delta); core cap dropped (OV-97); x_min_piece_bytes kept on a measured win; weights_nk, split rows, shared_scatter_columns + router_canonical_sum kept (main has no equivalent: the scatter-columns test's off side reproduces); FINAL DELTA TABLE in results/P1.7_report.md"
+  }
+ ],
+ "cited_only": [
+  "DS41-10",
+  "DS41-428",
+  "DS41-429",
+  "DS41-430"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "P1.7",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-01T11:36:48",
+  "head": "9babf6954a1",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.7.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.7_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/P1.7.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_moe_head_scatter_columns.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_p17_moe_block_fork.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_p17_moe_plan.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_p17_x_pieces.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/cores.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/moe_block_v2_adapter.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/moe_block_ttnn/CHANGELOG.md",
+   "ttnn/ttnn/bringup/moe_block_ttnn/CMakeLists.txt",
+   "ttnn/ttnn/bringup/moe_block_ttnn/README.md",
+   "ttnn/ttnn/bringup/moe_block_ttnn/common/args_table.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/common/chip_program.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/common/chip_program.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/common/common_nanobind.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/common/common_nanobind.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/common/core_grid.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/common/core_grid.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/common/kernels/tile_bytes.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/common/mesh_chip_exchange.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/common/mesh_chip_exchange.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/common/mesh_routing.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/common/moe_block_config.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/common/moe_block_resources.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/common/moe_block_resources.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/common/port_placement.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/common/port_placement.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/common/sources.cmake",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/README.md",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/flat_program.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/flat_routed_expert_device_operation.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/flat_routed_expert_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/flat_routed_expert_options.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/flat_routed_expert_plan.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/flat_routed_expert_plan.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/flat_routed_expert_program_factory.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/flat_routed_expert_program_factory.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/kernels/down_core_writer.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/kernels/down_weight_reader.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/kernels/expert_schedule.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/kernels/flat_accessors.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/kernels/flat_options.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/kernels/gate_up_core_reader.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/kernels/gate_up_weight_read.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/kernels/gate_up_x_forwarder.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/kernels/x_injector_helper_writer.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/kernels/x_injector_reader.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/kernels/x_injector_tilize_compute.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/kernels/x_injector_writer.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/kernels/y_row_major.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/flat_routed_expert.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/flat_routed_expert_nanobind.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/flat_routed_expert_weights.py",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/README.md",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/head_chip_program.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/head_engine_program.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/head_gather_program.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/head_model.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/head_model.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/head_plan.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/head_plan.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/head_program.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/head_program_common.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/head_router_program.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/head_sizing.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/head_sizing.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/head_weights.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/head_workload.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/kernels/compute/shared_expert_compute.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/kernels/dataflow/fabric_port_sender.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/kernels/dataflow/fabric_port_stager.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/kernels/dataflow/router_input_feeder.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/kernels/dataflow/router_output_writer.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/kernels/dataflow/shared_expert_column_dataflow.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/kernels/dataflow/shared_expert_row_dataflow.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/kernels/dataflow/x_gather_watcher.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/kernels/head_named_args.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/kernels/head_shared_words.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/kernels/routing_planner.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/kernels/row_block.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/kernels/x_gather.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/moe_head_device_operation.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/moe_head_device_operation.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/moe_head_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/moe_head.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/moe_head.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/moe_head_nanobind.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_tail/device/moe_tail_device_operation.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_tail/device/moe_tail_device_operation.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_tail/device/moe_tail_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_tail/device/moe_tail_plan.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_tail/device/moe_tail_program_factory.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_tail/moe_tail.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/README.md",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/device/combine_host.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/device/combine_host.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/device/combine_program.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/device/combine_program.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/device/kernels/combine_names.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/device/kernels/compute/accumulator_compute.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/device/kernels/dataflow/accumulator_reader.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/device/kernels/dataflow/accumulator_writer.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/device/kernels/dataflow/combine_pool.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/device/kernels/dataflow/combine_port_or_accumulator_writer.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/device/kernels/dataflow/combine_port_reader.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/device/kernels/dataflow/combine_port_writer.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/device/kernels/dataflow/combine_zero_gate.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/device/routed_experts_combine_device_operation.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/device/routed_experts_combine_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/device/routed_experts_combine_program_factory.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/device/routed_experts_combine_program_factory.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/routed_experts_combine.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/routed_experts_combine/routed_experts_combine_nanobind.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/sparse_dispatch_2d/device/kernels/dataflow/sparse_dispatch_2d_port_writer.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/sparse_dispatch_2d/device/kernels/sparse_dispatch_2d_layout.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/sparse_dispatch_2d/device/sparse_dispatch_2d_plan.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/sparse_dispatch_2d/device/sparse_dispatch_2d_plan.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/sparse_dispatch_2d/device/sparse_dispatch_2d_program_factory.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/tests/source.yaml",
+   "ttnn/ttnn/bringup/moe_block_ttnn/tests/test_shared_scatter_columns.py"
+  ]
+ }
+}

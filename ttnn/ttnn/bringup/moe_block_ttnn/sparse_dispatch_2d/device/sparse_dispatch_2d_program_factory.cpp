@@ -352,7 +352,7 @@ SparseDispatch2dProgramFactory::cached_mesh_workload_t SparseDispatch2dProgramFa
         w.programs[i].descriptor = std::move(chips[i].second);
     }
     std::string merge_why;
-    const auto one = merge_chip_workload(std::move(w), "sparse_dispatch_2d", &merge_why);
+    const auto one = merge_chip_workload(mesh, std::move(w), "sparse_dispatch_2d", &merge_why);
     TT_FATAL(
         one.workload.programs.size() == 1,
         "sparse_dispatch_2d: the chips' programs still differ with their args in DRAM: {}",

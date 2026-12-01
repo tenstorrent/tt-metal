@@ -67,6 +67,14 @@ install(
         COMPONENT tar
 )
 
+# moe_block_config.hpp (api) includes the activation's arg names, a file of the kernels set: the dev headers get it too
+install(
+    FILES
+        common/kernels/expert_activation_names.hpp
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ttnn/operations/experimental/moe_block/common/kernels
+    COMPONENT ttnn-dev
+)
+
 if(TARGET ttnn)
     target_sources(ttnn PRIVATE ${TTNN_OP_BRINGUP_MOE_BLOCK_TTNN_NANOBIND_SRCS})
 endif()
@@ -79,6 +87,7 @@ target_sources(
         common/args_table.cpp
         common/chip_program.cpp
         common/l1_budget.cpp
+        common/mesh_chip_exchange.cpp
         common/mesh_routing.cpp
         common/moe_block_config.cpp
         common/moe_block_resources.cpp
