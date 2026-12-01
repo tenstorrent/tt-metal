@@ -219,9 +219,8 @@ ttnn::device_operation::ProgramArtifacts UntilizeWithUnpaddingSingleCoreProgramF
                  .accessor_name = "out",
                  .endpoint_type = DFBEndpointType::PRODUCER,
              }},
-        .compile_time_args =
-            {{"per_core_block_cnt", uint32_t(num_tiles / num_tiles_per_block)},
-             {"per_core_block_tile_cnt", uint32_t(num_tiles_per_block)}},
+        .compile_time_args = {{"per_core_block_tile_cnt", uint32_t(num_tiles_per_block)}},
+        .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
         .hw_config = compute_hw_config,
     };
 
@@ -265,6 +264,11 @@ ttnn::device_operation::ProgramArtifacts UntilizeWithUnpaddingSingleCoreProgramF
                  {"num_blocks_w_diff", num_blocks_w_diff},
                  {"block_row_size", block_row_size},
                  {"block_row_leftover_size", block_row_leftover_size}}),
+        },
+        KernelRunArgs{
+            .kernel = SC_COMPUTE,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                core_0, {{"per_core_block_cnt", uint32_t(num_tiles / num_tiles_per_block)}}),
         },
     };
     run_args.tensor_args = {
