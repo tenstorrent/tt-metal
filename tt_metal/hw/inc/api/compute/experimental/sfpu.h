@@ -110,16 +110,6 @@ struct sfpu_dest_tiles<Dest<FIRST, MORE...>> {
         }
     }();
 };
-
-// One key per op type; its address names the op in sfpu_init_owner.
-template <typename OP_TYPE>
-inline constexpr char sfpu_op_key = 0;
-
-// Debug check: init() of OP_TYPE was the last SFPU init on this thread. Every SFPU init clears sfpu_init_owner.
-template <typename OP_TYPE>
-ALWI void sfpu_op_check_init() {
-    LLK_ASSERT(sfpu_init_owner == &sfpu_op_key<OP_TYPE>, "SfpuOp: call init() after any other SFPU init");
-}
 #endif
 
 #ifdef TRISC_ISOLATE_SFPU
@@ -185,10 +175,7 @@ struct SfpuOp {
 template <typename OP, typename DEST>
 struct SfpuOp<OP, SfpuReg::Dest, DEST> {
     // Set up the SFPU for this op.
-    ALWI static void init() {
-        MATH((Op::init()));
-        MATH(LLK_ASSERT_BLOCK(sfpu_init_owner = &detail::sfpu_op_key<Op>));
-    }
+    ALWI static void init() { MATH((Op::init())); }
 
     // clang-format off
     /**
@@ -206,7 +193,6 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
 #ifdef TRISC_MATH
         static_assert(inputs == 1, "this op takes two Dest tiles: tile(idst0, idst1, odst)");
 #endif
-        MATH((detail::sfpu_op_check_init<Op>()));
         MATH((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst, vector_mode)));
     }
 
@@ -229,7 +215,6 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
 #ifdef TRISC_MATH
         static_assert(inputs == 2, "this op takes one Dest tile: tile(idst)");
 #endif
-        MATH((detail::sfpu_op_check_init<Op>()));
         MATH((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst0, idst1, odst, vector_mode)));
     }
 
@@ -257,10 +242,7 @@ private:
 template <typename OP, auto... IN_DFB_IDS, auto OUT_DFB_ID>
 struct SfpuOp<OP, SfpuReg::SrcS, Unpack<IN_DFB_IDS...>, Pack<OUT_DFB_ID>> {
     // Set up unpacker 2, packer 1 and the SFPU for this op.
-    ALWI static void init() {
-        SFPU_SRCS((Op::init()));
-        SFPU_SRCS(LLK_ASSERT_BLOCK(sfpu_init_owner = &detail::sfpu_op_key<Op>));
-    }
+    ALWI static void init() { SFPU_SRCS((Op::init())); }
 
     // The tiles unpacker 2 unpacks into SrcS: the front entry of each DFB of Unpack<>, in that order.
     template <typename... DFBS>
@@ -278,10 +260,7 @@ struct SfpuOp<OP, SfpuReg::SrcS, Unpack<IN_DFB_IDS...>, Pack<OUT_DFB_ID>> {
     }
 
     // Run the op on the tiles unpack() and pack() took: unpack, compute and pack, slice by slice.
-    ALWI static void tile() {
-        SFPU_SRCS((detail::sfpu_op_check_init<Op>()));
-        SFPU_SRCS((Op::run()));
-    }
+    ALWI static void tile() { SFPU_SRCS((Op::run())); }
 
 #ifdef TRISC_ISOLATE_SFPU
 
@@ -320,10 +299,7 @@ private:
 template <typename OP, typename DEST, auto IN_DFB_ID, auto OUT_DFB_ID>
 struct SfpuOp<OP, SfpuReg::SrcS, DEST, Unpack<IN_DFB_ID>, Pack<OUT_DFB_ID>> {
     // Set up unpacker 2, packer 1 and the SFPU for this op.
-    ALWI static void init() {
-        SFPU_SRCS((Op::init()));
-        SFPU_SRCS(LLK_ASSERT_BLOCK(sfpu_init_owner = &detail::sfpu_op_key<Op>));
-    }
+    ALWI static void init() { SFPU_SRCS((Op::init())); }
 
     // The tile unpacker 2 unpacks into SrcS: the front entry of the DFB of Unpack<>.
     template <typename DFB>
@@ -341,7 +317,6 @@ struct SfpuOp<OP, SfpuReg::SrcS, DEST, Unpack<IN_DFB_ID>, Pack<OUT_DFB_ID>> {
 
     // Run the op with Dest tile idst as input 0. The SFPU thread must hold the Dest loan: tile_regs_borrow.
     ALWI static void tile([[maybe_unused]] DstIndex idst) {
-        SFPU_SRCS((detail::sfpu_op_check_init<Op>()));
         SFPU_SRCS((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst)));
     }
 

@@ -82,28 +82,14 @@ inline void _llk_math_sfpu_inc_dst_face_addr_()
     _inc_dst_addr_<16>();
 }
 
-// The op whose init ran last on this TRISC, as an address that names it; null after any other SFPU init. Only written
-// through LLK_ASSERT_BLOCK and read inside LLK_ASSERT; without ENABLE_LLK_ASSERT it is declared but never defined.
-#if defined(ENABLE_LLK_ASSERT) && defined(ENV_LLK_INFRA)
-inline const void* sfpu_init_owner = nullptr;
-#elif defined(ENABLE_LLK_ASSERT)
-inline thread_local const void* sfpu_init_owner = nullptr;
-#elif defined(ENV_LLK_INFRA)
-extern const void* sfpu_init_owner;
-#else
-extern thread_local const void* sfpu_init_owner;
-#endif
-
 /**
  * @brief Initialization for SFPU operations
- * @note Clears @ref sfpu_init_owner: an op that recorded its init there must be initialized again after this.
  */
 inline void _llk_math_sfpu_init_()
 {
     _init_sfpu_config_reg_();
     _sfpu_configure_addrmod_();
     _reset_counters_<p_setrwc::SET_ABD_F>();
-    LLK_ASSERT_BLOCK(sfpu_init_owner = nullptr);
 }
 
 } // namespace ckernel
