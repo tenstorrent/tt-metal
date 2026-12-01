@@ -34,7 +34,7 @@
  *       particular one that writes SrcB, SCRATCH_SEC0-2 or GPRs PERF_UNPACK_NUM_TILES_1-3.
  * @note On the math thread, pair with @ref llk_math_compressed_custom_mm_init.
  */
-template <bool transpose = false, bool clear_src = true>
+template <bool transpose, bool clear_src>
 inline void llk_unpack_AB_compressed_custom_mm_init(const std::uint32_t operand0, const std::uint32_t operand1) {
     SAN_HOOK(unsupported());
     // Swap operands, for matmul operand0 goes to SrcB and operand1 goes to SrcA

@@ -22,10 +22,7 @@
  * Uses llk_math_custom_mm.h as the low-level implementation.
  *************************************************************************/
 
-template <
-    bool transpose = false,
-    ckernel::CustomMmDestLayout layout = ckernel::CustomMmDestLayout::Default,
-    bool clear_src = true>
+template <bool transpose, ckernel::CustomMmDestLayout layout, bool clear_src>
 inline void llk_math_compressed_custom_mm_init(const std::uint32_t operand0, const std::uint32_t operand1) {
     SAN_HOOK(unsupported());
     // The math thread needs nothing from the operands: unlike plain custom_mm, it has no face-row-dependent setup.

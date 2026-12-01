@@ -244,7 +244,8 @@ inline void custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim, con
  * @tparam transpose: Transpose in1 faces during the multiply.
  * @tparam layout: DEST layout of the output tiles, see CustomMmDestLayout. Pack with the same layout through
  *                 @ref _llk_pack_custom_mm_init_.
- * @tparam clear_src: Must match the clear_src of the unpack init: give back the SrcB bank its first clear hands over.
+ * @tparam clear_src: Give back the SrcB bank the unpack init's first clear hands over. No default: it must match the
+ *                    clear_src of the unpack init.
  * @param operandB_face_r_dim: Face row count of in0 (SrcB), one of {1, 2, 4, 8}.
  * @param ct_dim: Number of output column tiles, 1 to 34.
  * @param in1_num_faces: Faces in an in1 (SrcA) tile: 4 for [32, 32], 2 for [32, 16] ([16, 32] with transpose),
@@ -253,7 +254,7 @@ inline void custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim, con
  *       under LLK asserts. Re-run this init after any math op that leaves the flag at keep (a copy init does).
  * @note On the unpack thread, pair with @ref _llk_unpack_AB_custom_mm_init_, giving it the same face count.
  */
-template <bool transpose = false, CustomMmDestLayout layout = CustomMmDestLayout::Default, bool clear_src = true>
+template <bool transpose, CustomMmDestLayout layout, bool clear_src>
 inline void _llk_math_custom_mm_init_(
     const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim = 1, const std::uint32_t in1_num_faces = TILE_NUM_FACES)
 {

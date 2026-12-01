@@ -240,7 +240,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
                 // Reuse overwrites ADDR_MOD_0..3, which custom_mm's MOP/replay
                 // use, so restore custom_mm before every producer execute.
-                _llk_math_custom_mm_init_<false /* transpose */, CustomMmDestLayout::DenseSplitAcc>(IN0_TILE_R_DIM, REUSE_KT /* producer ct_dim */);
+                _llk_math_custom_mm_init_<false /* transpose */, CustomMmDestLayout::DenseSplitAcc, true /* clear_src */>(IN0_TILE_R_DIM, REUSE_KT /* producer ct_dim */);
 
                 // Producer output starts at DEST row ISRC (dst_index is a tile slot; ISRC=0).
                 _llk_math_custom_mm_<CustomMmDestLayout::DenseSplitAcc, true /* finalize */>(

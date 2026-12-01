@@ -51,10 +51,11 @@ inline void _llk_math_compressed_custom_mm_mop_config_()
  * @tparam transpose: Transpose in1 faces during the multiply.
  * @tparam layout: DEST layout of the output tiles: Default, Dense or Compact, see CustomMmDestLayout. Pack with the
  *                 same layout through @ref _llk_pack_custom_mm_init_.
- * @tparam clear_src: Must match the clear_src of the unpack init: give back the SrcB bank its first clear hands over.
+ * @tparam clear_src: Give back the SrcB bank the unpack init's first clear hands over. No default: it must match the
+ *                    clear_src of the unpack init.
  * @note On the unpack thread, pair with @ref _llk_unpack_AB_compressed_custom_mm_init_.
  */
-template <bool transpose = false, CustomMmDestLayout layout = CustomMmDestLayout::Default, bool clear_src = true>
+template <bool transpose, CustomMmDestLayout layout, bool clear_src>
 inline void _llk_math_compressed_custom_mm_init_()
 {
     // There is no split accumulation: finalizing it after a skipped (bfp0) weight tile waits on a SrcA bank the

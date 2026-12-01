@@ -37,7 +37,7 @@
  *       that writes SrcB.
  * @note On the math thread, pair with @ref llk_math_custom_mm_init.
  */
-template <bool transpose = false, bool clear_src = true>
+template <bool transpose, bool clear_src>
 inline void llk_unpack_AB_custom_mm_init(
     const std::uint32_t operand0, const std::uint32_t operand1, const std::uint32_t ct_dim = 1) {
     SAN_HOOK(unsupported());
