@@ -228,6 +228,67 @@ def test_preview_mlp(mesh_device):
 
 
 @GALAXY
+@pytest.mark.timeout(1500)
+def test_preview_sublayer_variants(mesh_device, monkeypatch):
+    """Attention (mm, single) and the dense MLP with each fused path on / off (FAST_SUBLAYERS, the fused pre-norm,
+    the K-concatenated multi-modality linears, the batched q / k norm), against the reference. Logged only."""
+    import models.tt_dit.models.transformers.magi2.layers_magi2 as lm
+
+    P, _ = shim.load()
+    cfg = shim.preview_config()
+    layout = _layout(mesh_device)
+    tok = PreviewTokens(layout)
+    # (FAST_SUBLAYERS, FUSED_NORM, FUSED_QK, KCAT, QK_BATCHED)
+    variants = {"base": (False, False, False, False, True), "fast": (True, False, False, True, True),
+                "fast_no_kcat": (True, False, False, False, True), "fast_fused_norm": (True, True, False, True, True),
+                "fast_fused_qk": (True, False, True, True, True), "all_fused": (True, True, True, True, True),
+                "all_fused_per_head_qk": (True, True, True, True, False)}  # fmt: skip
+
+    def run(name, make, call, expected):
+        for vname, (fast, norm, fused_qk, kcat, batched) in variants.items():
+            monkeypatch.setattr(tm, "FAST_SUBLAYERS", fast)
+            monkeypatch.setattr(tm, "FUSED_QK", fused_qk)
+            monkeypatch.setattr(tm, "QK_BATCHED", batched)
+            monkeypatch.setattr(lm, "FUSED_NORM", norm)
+            monkeypatch.setattr(lm, "KCAT", kcat)
+            out = tok.to_host(call(make()))
+            check(f"variant {name} {vname}", out, expected, pcc=ATTN_PCC, rmse=ATTN_RMSE, asserted=False, tokens=tok.n)
+
+    for layer_idx in (0, 2):
+        gen = torch.Generator().manual_seed(10 + layer_idx)
+        nm = 3 if layer_idx in tm.MM_LAYERS else 1
+        torch_attn = P.TransformerLayer(cfg, layer_idx).attention.eval()
+        shim.randomize_(torch_attn, gen)
+        _tie_k_to_q(torch_attn.linear_qkv, nm, tm.HEADS, tm.HEADS, tm.HEAD_DIM, gen)
+        x = _structured_hidden(tok.n, tm.HIDDEN, gen).bfloat16()
+        expected = tok.call_ref(lambda h: torch_attn(h, tok.rope_ref, tok.varlen, tok.dispatcher, torch.tensor([tok.n])),
+                                x)  # fmt: skip
+        state = torch_attn.state_dict()
+
+        def make_attn(nm=nm, state=state):
+            attn = tm.PreviewAttention(layout, num_modality=nm)
+            attn.load_torch_state_dict(state)
+            return attn
+
+        run(f"attention[{'mm' if nm > 1 else 'single'}]", make_attn,
+            lambda a, x=x: a(tok.to_device(x), tok.rope, tok.masks, tok.n), expected)  # fmt: skip
+
+    gen = torch.Generator().manual_seed(20)
+    torch_mlp = P.TransformerLayer(cfg, 0).mlp.eval()
+    shim.randomize_(torch_mlp, gen)
+    x = torch.randn(tok.n, tm.HIDDEN, generator=gen).bfloat16()
+    expected = tok.call_ref(lambda h: torch_mlp(h, tok.dispatcher), x)
+    state = torch_mlp.state_dict()
+
+    def make_mlp():
+        mlp = tm.PreviewMLP(layout, num_modality=3)
+        mlp.load_torch_state_dict(state)
+        return mlp
+
+    run("mlp[mm]", make_mlp, lambda m: m(tok.to_device(x), tok.masks), expected)
+
+
+@GALAXY
 @pytest.mark.timeout(1800)
 def test_preview_moe_layer(mesh_device):
     """Multi-head MoE layer (layer 2): 12 heads x 256 experts, top-6, plus shared and per-modality shared experts.
@@ -605,7 +666,7 @@ class RefinerTokens:
         self.real = tor >= 0
         row_modality = torch.full((self.rows.padded_len,), -1)
         row_modality[self.real] = self.modality[tor[self.real]]
-        self.masks = modality_masks(row_modality, layout)
+        self.masks = modality_masks(row_modality, layout, extras=False)  # as RefinerSequence
         self.rope_ref = R.ElementWiseFourierEmbed(tr.HEAD_DIM, in_pixels=False, learnable=False)(self.coords)
         self.rope = PartialRope(self.to_rows(fourier_rope_table(self.coords, tr.HEAD_DIM)), tr.HEAD_DIM, layout)
         self.routing = self.rows.upload(layout.mesh_device, 4, layout.sp_axis)  # RefinerAttention heads_per_call

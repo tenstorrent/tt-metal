@@ -272,6 +272,29 @@ def test_preview_pass_time(mesh_device):
 
 @MESH
 @pytest.mark.timeout(1200)
+def test_preview_pass_time_unfused(mesh_device, monkeypatch):
+    """test_preview_pass_time with the fused sublayer paths off (the stage 4 A/B on one node)."""
+    from models.tt_dit.models.transformers.magi2 import layers_magi2, transformer_magi2
+
+    monkeypatch.setattr(transformer_magi2, "FAST_SUBLAYERS", False)
+    monkeypatch.setattr(layers_magi2, "FUSED_NORM", False)
+    monkeypatch.setattr(layers_magi2, "KCAT", False)
+    test_preview_pass_time(mesh_device)
+
+
+@MESH
+@pytest.mark.timeout(1200)
+def test_preview_pass_time_all_fused(mesh_device, monkeypatch):
+    """test_preview_pass_time with the not-lossless fused norm ops on too (fused pre-norms, fused q / k norm + RoPE)."""
+    from models.tt_dit.models.transformers.magi2 import layers_magi2, transformer_magi2
+
+    monkeypatch.setattr(transformer_magi2, "FUSED_QK", True)
+    monkeypatch.setattr(layers_magi2, "FUSED_NORM", True)
+    test_preview_pass_time(mesh_device)
+
+
+@MESH
+@pytest.mark.timeout(1200)
 def test_preview_layer_profile(mesh_device):
     """Device profile (run under tracy) of one warm dense layer (1) and one warm MoE layer (2) of the real weights at
     the test size, cond pass: a 3-layer model from the DiT cache, two warm-up forwards, then one forward with the

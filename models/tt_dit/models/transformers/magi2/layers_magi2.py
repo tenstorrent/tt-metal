@@ -17,6 +17,7 @@ row's own. That costs 3x the FLOPs of those linears; slicing per-modality row ra
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 
 import torch
@@ -25,8 +26,14 @@ import ttnn
 
 from ....layers.module import Module, Parameter
 from ....utils import tensor
+from ....utils.mochi import get_rot_transformation_mat
 
 TILE = 32
+KCAT = os.environ.get("MAGI2_KCAT", "1") != "0"  # multi-modality linears as one K-concatenated matmul
+# MultiModalityRMSNorm.fused without RoPE as one dit_fused_distributed_rmsnorm op. Off by default: its FPU math (fp32
+# operands truncated in the multiplies) is not lossless (test_preview_mlp RMSE 3.6e-3 -> 5.1e-3); off = `exact`.
+FUSED_NORM = os.environ.get("MAGI2_FUSED_NORM", "0") == "1"
+_ADD_ACT_OK = True
 
 
 def hifi4(device) -> ttnn.DeviceComputeKernelConfig:
@@ -36,6 +43,17 @@ def hifi4(device) -> ttnn.DeviceComputeKernelConfig:
         math_approx_mode=False,
         fp32_dest_acc_en=True,
         packer_l1_acc=True,
+    )
+
+
+def norm_compute(device) -> ttnn.DeviceComputeKernelConfig:
+    """The fused RMSNorm's config (as tt_dit's DistributedRMSNorm): HiFi4, fp32 dest, no packer L1 accumulation."""
+    return ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
     )
 
 
@@ -75,13 +93,31 @@ class MeshLayout:
         return tensor.to_torch(x, mesh_axes=[None, None, self.sp_axis, None])
 
 
-def modality_masks(modality_of_row: torch.Tensor, layout: MeshLayout, num_modality: int = 3) -> list[ttnn.Tensor]:
+class ModalityMasks(list):
+    """The per-modality row masks (a list, as before) plus `onehot`: [1, 1, R, 32] bf16, column p * M + m = mask m
+    for p = 0, 1, 2 (the per-row weight matmul of `MultiModalityRMSNorm.fused`); None when not built."""
+
+    onehot: ttnn.Tensor | None = None
+    bf16: list[ttnn.Tensor] | None = None  # the same masks in bf16 (MagiLinear's K-concatenated inputs)
+
+
+def modality_masks(modality_of_row: torch.Tensor, layout: MeshLayout, num_modality: int = 3,
+                   extras: bool = True) -> ModalityMasks:  # fmt: skip
     """Per-row 0/1 masks [1, 1, R, 1] fp32 (sharded over SP) from a host vector of modality ids per padded row
-    (-1 for padding)."""
-    return [
-        layout.rows((modality_of_row == m).float().view(1, 1, -1, 1), dtype=ttnn.float32)
-        for m in range(num_modality)
-    ]
+    (-1 for padding); with `extras` also their one-hot rows (`ModalityMasks.onehot`) and bf16 copies
+    (`ModalityMasks.bf16`), which switch on the fused multi-modality norms and linears."""
+    host = [(modality_of_row == m).float().view(1, 1, -1, 1) for m in range(num_modality)]
+    masks = ModalityMasks(layout.rows(h, dtype=ttnn.float32) for h in host)
+    if not extras:
+        return masks
+    masks.bf16 = [layout.rows(h, dtype=ttnn.bfloat16) for h in host]
+    if 3 * num_modality <= TILE:
+        onehot = torch.zeros(modality_of_row.shape[0], TILE)
+        for p in range(3):
+            for m in range(num_modality):
+                onehot[:, p * num_modality + m] = (modality_of_row == m).float()
+        masks.onehot = layout.rows(onehot.view(1, 1, -1, TILE), dtype=ttnn.bfloat16)
+    return masks
 
 
 def to_f32(x: ttnn.Tensor) -> ttnn.Tensor:
@@ -115,7 +151,9 @@ class MultiModalityRMSNorm(Module):
     def __init__(self, dim: int, *, num_modality: int = 1, eps: float = 1e-6, mesh_device=None):
         super().__init__()
         self.dim, self.num_modality, self.eps = dim, num_modality, eps
+        self.mesh_device = mesh_device
         self.weight = Parameter(total_shape=[num_modality, 1, 1, dim], device=mesh_device, dtype=ttnn.float32)
+        self._derived: dict = {}  # fused-norm weights made from `weight` (see fused_weight)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if "weight" in state:
@@ -130,6 +168,85 @@ class MultiModalityRMSNorm(Module):
 
     def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor] | None = None) -> ttnn.Tensor:
         return ttnn.multiply(rms(x, self.eps), self.scale(masks))
+
+    def _weight_rows(self) -> list[ttnn.Tensor]:
+        w = self.weight.data
+        if self.num_modality == 1:
+            return [w]
+        hit = self._derived.get("rows")
+        if hit is None or hit[0] is not w:
+            rows = [ttnn.slice(w, [m, 0, 0, 0], [m + 1, 1, 1, self.dim]) for m in range(self.num_modality)]
+            hit = self._derived["rows"] = (w, rows)
+        return hit[1]
+
+    def exact(self, x: ttnn.Tensor, masks=None, *, dtype=None) -> ttnn.Tensor:
+        """`forward` (rounded to `dtype`) in fewer ops with the same fp32 math: +eps as an output activation of the
+        mean, the weight rows sliced once, the rounding in the last multiply. x [..., dim] -> same shape."""
+        global _ADD_ACT_OK
+        x = to_f32(x)
+        ss = ttnn.sum(ttnn.multiply(x, x), dim=-1, keepdim=True)
+        ms = None
+        if _ADD_ACT_OK:
+            try:
+                ms = ttnn.multiply(ss, 1.0 / x.shape[-1],
+                                   activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.ADD_UNARY_SFPU, self.eps)])  # fmt: skip
+            except Exception:  # noqa: BLE001 - scalar multiply without post activations: two ops
+                _ADD_ACT_OK = False
+        if ms is None:
+            ms = ttnn.add(ttnn.multiply(ss, 1.0 / x.shape[-1]), self.eps)
+        y = ttnn.multiply(x, ttnn.rsqrt(ms))
+        rows = self._weight_rows()
+        w = rows[0] if self.num_modality == 1 else select_rows(rows, masks)
+        return ttnn.multiply(y, w, dtype=dtype or ttnn.float32)
+
+    def can_fuse(self, masks) -> bool:
+        return self.num_modality == 1 or getattr(masks, "onehot", None) is not None
+
+    def fused_weight(self, masks, *, perm: torch.Tensor | None = None, repeat: int = 1) -> ttnn.Tensor:
+        """The weight (1 + w) for `fused`: [1, 1, 1, dim * repeat] fp32 with one modality, else per row
+        [1, 1, R, dim * repeat] fp32 = masks.onehot @ (1 + w) split into three bf16 parts (exact: each row is
+        hi + mid + lo of its modality's fp32 weight). `perm` reorders the dims, `repeat` tiles them (heads)."""
+        w_dev = self.weight.data
+        if self.num_modality == 1 and perm is None and repeat == 1:
+            return w_dev
+        key = (None if perm is None else tuple(perm.tolist()), repeat)
+        hit = self._derived.get(key)
+        if hit is None or hit[0] is not w_dev:
+            w = ttnn.to_torch(ttnn.get_device_tensors(w_dev)[0]).float().reshape(self.num_modality, self.dim)
+            if perm is not None:
+                w = w[:, perm]
+            w = w.repeat(1, repeat)
+            if self.num_modality == 1:
+                dev = tensor.from_torch(w.view(1, 1, 1, -1), device=self.mesh_device, dtype=ttnn.float32)
+            else:
+                nm = self.num_modality
+                hi = w.bfloat16().float()
+                mid = (w - hi).bfloat16().float()
+                lo = (w - hi - mid).bfloat16().float()
+                rows = torch.zeros(TILE, w.shape[1])
+                rows[0:nm], rows[nm : 2 * nm], rows[2 * nm : 3 * nm] = hi, mid, lo
+                dev = tensor.from_torch(rows.view(1, 1, TILE, -1), device=self.mesh_device, dtype=ttnn.bfloat16)
+            hit = self._derived[key] = (w_dev, dev)
+        if self.num_modality == 1:
+            return hit[1]
+        return ttnn.matmul(masks.onehot, hit[1], dtype=ttnn.float32, compute_kernel_config=hifi4(self.mesh_device))
+
+    def fused(self, x: ttnn.Tensor, masks=None, *, dtype=None, rope: PartialRope | None = None,
+              perm: torch.Tensor | None = None, heads: int = 1, per_head: bool = False) -> ttnn.Tensor:  # fmt: skip
+        """`forward` (then rounded to `dtype`) as one fused op (dit_fused_distributed_rmsnorm, no collective; fp32
+        internals). `rope`: RoPE on its interleaved tables after the norm (x must be in `rope_head_perm` order, `perm`
+        the same order for the weight). heads > 1 with per_head: x [1, 1, R, heads * dim] -> [1, heads, R, dim]
+        (norm per head); else x [1, B, R, dim] -> same shape (norm per row of each B)."""
+        if not self.can_fuse(masks) or (rope is None and not FUSED_NORM):
+            assert rope is None and not per_head
+            return self.exact(x, masks if self.num_modality > 1 else None, dtype=dtype)
+        kw = {} if rope is None else dict(transformation_mat=rope.trans_mat, rope_cos=rope.cos_i, rope_sin=rope.sin_i)
+        return ttnn.experimental.dit_fused_distributed_rmsnorm(
+            x, None, self.mesh_device, [], topology=ttnn.Topology.Linear, epsilon=self.eps,
+            num_heads_per_device=heads if per_head else 1, per_head_norm=per_head,
+            weight=self.fused_weight(masks, perm=perm, repeat=heads if per_head else 1), dtype=dtype,
+            compute_kernel_config=norm_compute(self.mesh_device), **kw,
+        )  # fmt: skip
 
 
 class MagiLinear(Module):
@@ -203,9 +320,41 @@ class MagiLinear(Module):
         if "bias" in state:
             state["bias"] = self._arrange_out(state["bias"].float().view(-1, 1)).view(1, -1)
 
-    def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor] | None = None, *, dtype=ttnn.bfloat16) -> ttnn.Tensor:
-        """x [1, 1, R, in(_local)] -> [1, 1, R, local_out]. With several modalities each row keeps its own (fp32)."""
-        y = ttnn.linear(x, self.weight.data, bias=self.bias.data if self.bias is not None else None,
+    def uses_kcat(self, masks) -> bool:
+        """Several modalities by one matmul over the K-concatenated masked inputs (see `forward`)."""
+        return KCAT and self.num_modality > 1 and self.bias is None and getattr(masks, "bf16", None) is not None
+
+    @staticmethod
+    def kcat_blocks(w: ttnn.Tensor, num_modality: int) -> ttnn.Tensor:
+        """Per-device [in, M * n] (modality blocks side by side) -> [M * in, n] (stacked), on device."""
+        n = w.shape[-1] // num_modality
+        blocks = [ttnn.slice(w, [0, m * n], [w.shape[0], (m + 1) * n]) for m in range(num_modality)]
+        out = ttnn.concat(blocks, dim=0)
+        for b in blocks:
+            ttnn.deallocate(b)
+        return out
+
+    def _kcat_weight(self) -> ttnn.Tensor:
+        w = self.weight.data
+        hit = getattr(self, "_kcat", None)
+        if hit is None or hit[0] is not w:
+            hit = self._kcat = (w, self.kcat_blocks(w, self.num_modality))
+        return hit[1]
+
+    def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor] | None = None, *, dtype=ttnn.bfloat16,
+                weight: ttnn.Tensor | None = None) -> ttnn.Tensor:  # fmt: skip
+        """x [1, 1, R, in(_local)] -> [1, 1, R, local_out]. With several modalities each row keeps its own (fp32).
+        `weight`: a derived copy of the weight to use instead (the K-concatenated layout when `uses_kcat`).
+        uses_kcat: y = [m_0 x | m_1 x | m_2 x] @ [W_0; W_1; W_2] with the bf16 row masks m: each row's sum holds
+        only its modality's products (the rest are exact zeros), rounded once to `dtype` as before."""
+        if self.uses_kcat(masks):
+            xc = ttnn.concat([ttnn.multiply(x, mb) for mb in masks.bf16], dim=-1)
+            y = ttnn.linear(xc, self._kcat_weight() if weight is None else weight,
+                            compute_kernel_config=self.compute, dtype=dtype)  # fmt: skip
+            ttnn.deallocate(xc)
+            return y
+        y = ttnn.linear(x, self.weight.data if weight is None else weight,
+                        bias=self.bias.data if self.bias is not None else None,
                         compute_kernel_config=self.compute, dtype=dtype if self.num_modality == 1 else ttnn.float32)  # fmt: skip
         if self.num_modality == 1:
             return y
@@ -234,6 +383,26 @@ def swiglu7_scaled(gate: ttnn.Tensor, up: ttnn.Tensor, scale: ttnn.Tensor, alpha
     swish = ttnn.multiply(swish, scale)
     return ttnn.multiply(swish, up, dtype=ttnn.bfloat16, input_tensor_b_activations=[
         act(op.MAXIMUM, -limit), act(op.MINIMUM, limit), act(op.ADD_UNARY_SFPU, 1.0)])  # fmt: skip
+
+
+def swiglu7_bf16(gate: ttnn.Tensor, up: ttnn.Tensor, alpha: float = 1.702, limit: float = 7.0) -> ttnn.Tensor:
+    """swiglu7(gate, up) -> bf16 in two fp32 multiplies (clamps, sigmoid and +1 as input activations, as
+    `swiglu7_scaled`); gate / up fp32."""
+    op, act = ttnn.UnaryOpType, ttnn.UnaryWithParam
+    g_max = act(op.MINIMUM, limit)
+    swish = ttnn.multiply(gate, gate, input_tensor_a_activations=[g_max],
+                          input_tensor_b_activations=[g_max, act(op.MUL_UNARY_SFPU, alpha), act(op.SIGMOID)])  # fmt: skip
+    return ttnn.multiply(swish, up, dtype=ttnn.bfloat16, input_tensor_b_activations=[
+        act(op.MAXIMUM, -limit), act(op.MINIMUM, limit), act(op.ADD_UNARY_SFPU, 1.0)])  # fmt: skip
+
+
+def swiglu7_halves(h: ttnn.Tensor) -> ttnn.Tensor:
+    """[1, 1, R, 2n] bf16 (gate | up, de-interleaved) -> swiglu7 [1, 1, R, n] bf16 (fp32 math)."""
+    h = to_f32(h)
+    r, half = h.shape[2], h.shape[-1] // 2
+    g = ttnn.slice(h, [0, 0, 0, 0], [1, 1, r, half])
+    u = ttnn.slice(h, [0, 0, 0, half], [1, 1, r, 2 * half])
+    return swiglu7_bf16(g, u)
 
 
 def deinterleave_perm(n: int) -> torch.Tensor:
@@ -292,11 +461,53 @@ class PartialRope:
         p[j, j + half] = 1.0
         self.rot = layout.replicated(p.view(1, 1, head_dim, head_dim))
         self.compute = hifi4(layout.mesh_device)
+        # The same RoPE on head dims in `rope_head_perm` order (pairs (j, j + half) adjacent), the interleaved
+        # layout of the fused norm + RoPE (tt_dit's rotary_embedding_llama convention): cos / sin per pair, 1 / 0 on
+        # the pass-through dims, and the 32 x 32 pair-rotation matrix.
+        cos_i, sin_i = torch.ones(cos.shape[0], head_dim), torch.zeros(sin.shape[0], head_dim)
+        cos_i[:, 0 : 2 * half : 2], cos_i[:, 1 : 2 * half : 2] = cos, cos
+        sin_i[:, 0 : 2 * half : 2], sin_i[:, 1 : 2 * half : 2] = sin, sin
+        self.cos_i = layout.rows(cos_i.view(1, 1, -1, head_dim))
+        self.sin_i = layout.rows(sin_i.view(1, 1, -1, head_dim))
+        self.trans_mat = layout.replicated(get_rot_transformation_mat(), dtype=ttnn.bfloat16)
 
     def __call__(self, x: ttnn.Tensor) -> ttnn.Tensor:
         """x [1, H, R, D] fp32 -> fp32."""
         rotated = ttnn.matmul(x, self.rot, dtype=ttnn.float32, compute_kernel_config=self.compute)
         return ttnn.add(ttnn.multiply(x, self.cos), ttnn.multiply(rotated, self.sin))
+
+    def apply(self, x: ttnn.Tensor, *, dtype=ttnn.float32) -> ttnn.Tensor:
+        """`__call__` rounded to `dtype` in its last op."""
+        rotated = ttnn.matmul(x, self.rot, dtype=ttnn.float32, compute_kernel_config=self.compute)
+        return ttnn.add(ttnn.multiply(x, self.cos), ttnn.multiply(rotated, self.sin), dtype=dtype)
+
+    @classmethod
+    def concat_rows(cls, first: PartialRope, second: PartialRope) -> PartialRope:
+        """Each device's rows of `first` then its rows of `second` (two sequences in one set of rows)."""
+        out = cls.__new__(cls)
+        cat = lambda a, b: ttnn.concat([a, b], dim=2)  # noqa: E731
+        for name in ("cos", "sin", "cos_i", "sin_i"):
+            setattr(out, name, cat(getattr(first, name), getattr(second, name)))
+        out.rot, out.compute, out.trans_mat = first.rot, first.compute, first.trans_mat
+        return out
+
+
+def rope_head_perm(head_dim: int, rot: int) -> torch.Tensor:
+    """Head-dim order (new[i] = old[perm[i]]) that puts each RoPE pair (j, j + rot / 2), j < rot / 2, side by side
+    (2j, 2j + 1), the pass-through dims after. Applied to q and k alike it leaves q . k unchanged."""
+    half = rot // 2
+    j = torch.arange(half)
+    return torch.cat([torch.stack([j, j + half], dim=1).flatten(), torch.arange(rot, head_dim)])
+
+
+def head_perm_matrix(heads: int, head_dim: int, perm: torch.Tensor) -> torch.Tensor:
+    """0/1 [heads * head_dim]^2 P with (w @ P)[:, h * head_dim + i] = w[:, h * head_dim + perm[i]] (exact in a bf16
+    matmul: one 1 per column)."""
+    n = heads * head_dim
+    src = torch.cat([perm + h * head_dim for h in range(heads)])
+    p = torch.zeros(n, n)
+    p[src, torch.arange(n)] = 1.0
+    return p
 
 
 def head_gate_expand(heads: int, head_dim: int, layout: MeshLayout) -> ttnn.Tensor:
