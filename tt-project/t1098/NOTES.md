@@ -23,11 +23,41 @@ Serves obligation o364 (the user's shimmer order). Measurement, clips and a prop
   `ttp progress report result`) and makes the lossless copies.
 - The chain ends by writing `tt-project/t1098/chain1098.done` with its exit code.
 
-## Next step
+## Tile layout of the decode (read from the code at ad0eadcc6592, before the job)
 
-1. `python3 -I tt-project/t1098/note1098.py /home/smarton/fasth3/data/t1098/out/ad0eadcc6592-all` for the times;
-   check `flags_ok` and `pattern_ran` in `renders.jsonl` and the "low-res first stage: 1 of 4 forwards at latent
-   32x56" (1344) and "30x40" (1024) lines in `batch/run.log`.
-2. Score with `score1098.py` (stages in its header), VBench through `fasth3-score --list` (detached).
-3. Write `TABLE.txt`, pairs and `index.html` in `/home/smarton/fasth3/private/streaming/dense-lowres/`.
-4. Hand-off: result note per cell, `ttp obligation receipt o364`, remove scratch and `data/t1098/jit`.
+`split_tiles(length, tile 256, overlap, steps of 16)`, and overlap 32 also packs the spare mesh columns.
+- 1344x768: overlap 64 = 7x4 tiles, overlap 32 = 6x4 tiles (4 tiles fewer) and 2 spare columns packed.
+  Border bands along x: overlap 64 (176,256) (352,432) (528,608) (704,784) (896,960) (1088,1152);
+  overlap 32 (208,256) (416,464) (640,672) (864,896) (1088,1120).
+- 1024x768: BOTH overlaps give the same 5x4 tiles (bands (192,256) (384,448) (576,640) (768,832)), so there the
+  switch changes no tile border; its saving can only come from packing chunks into the 3 spare columns. Expect the
+  overlap-32 frames at 1024x768 to equal the overlap-64 frames by crc. The scorer checks (`canon` in `records()`), and
+  such a row takes its overlap-64 row's export and measures; the table says so. If a crc differs, it is measured.
+- Rows (768 px): 4 tiles at both overlaps, same bands.
+
+## Scoring (CPU only, starts by itself)
+
+- `hook1098.sh all-done <commit>` is run by the chain once its jobs ended (inside the detached chain). Steps and exit
+  codes, one line each: `hook1098.steps`. It runs `score1098.py work export,lists` (fasth3-cpu), then
+  `fasth3-score --list /home/smarton/fasth3/data/t1098/vbench.list` beside `score1098.py work measure,frames,bg,pairs`
+  (fasth3-cpu), then `score1098.py judge` (first without VBench if it still runs: `hook1098.judged1`), posts the
+  interim shimmer rows (`ttp note`, `ttp obligation progress o364`), waits for VBench and judges again.
+- `score1098.py` was tested on a synthetic folder (clips made from task 1066's anchors, `T1098_DATA`, `T1098_DEST`).
+  Times seen there: shimmer 26-40 s a whole clip, 4-6 s a window.
+- The chain writes `chain1098.done` after the hook.
+- RULE.txt has a dated line at its end (05:42 PST): the hedgehog and owl prompts hold spoken lines; no speech or
+  sync reading is taken.
+
+## Next step (the wake after `chain1098.done`)
+
+1. `cat tt-project/t1098/chain1098.results tt-project/t1098/hook1098.steps`; on a failed job quote the last 20 lines
+   and the first error line of `out/ad0eadcc6592-all/batch/run.log`.
+2. Check `flags_ok` and `pattern_ran` in `renders.jsonl` and the "low-res first stage: 1 of 4 forwards at latent
+   32x56" (1344) and "30x40" (1024) lines; the table's speed part prints them.
+3. The look (rule parts 8 and 9): read the sheets in `/home/smarton/fasth3/private/streaming/dense-lowres/pairs/stills/`
+   (`look_`, `win_`, `face_`, `seam_`), write `tt-project/t1098/look.json`
+   (`{"how": "...", "<cell>": {"8": {"miss": false, "note": "..."}, "9": {...}}}`) and `gap.txt` (the open cuts, as
+   task 1082's `gap.txt`), then `fasth3-cpu $PY -I tt-project/t1098/score1098.py judge` again.
+4. A step of `hook1098.steps` with rc 3 or another failure: rerun that stage (`score1098.py work <stage>`; resumable).
+5. Hand-off: result note per cell, `ttp obligation receipt o364`, remove scratch and `data/t1098/jit`,
+   `tp-commit --check`.
