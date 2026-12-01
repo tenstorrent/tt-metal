@@ -92,19 +92,32 @@ Rule: /home/smarton/fasth3/private/streaming/cuts/RULE.txt + /home/smarton/fasth
   ... ended' line), or at 06:45 PST, or when the scoring ended or a dddd note failed. `probe1081.sh end` (last wait):
   the scoring's end, or 08:20 PST.
 
+## State, 04:35 PST 12-01 (run 3962: the coordinator's 03:40 PST plan taken in)
+- End-time note sent 04:25 PST: overlap 10 s VBench rows likely 06:15 PST, overlap 4 s 06:55 PST, lofi 07:45 PST (pace 3.8 min a
+  10 s clip, 2.1 min a 4 s clip, 33 of 96 rows at 04:25 PST). Both 20-seed cells can end by 07:00 PST, so the list keeps its order.
+- score1081.py judge: a cell with 10 or more (not all) of its seeds scored by VBench is judged on those, its call labelled
+  `(interim: VBench on N of 20 seeds, the other M follow)`; a PASS of an overlap cell adds the proposal lines and
+  `open condition: the user's look at the pairs`; `brief <cell>` prints one cell. Commit bf2d8ec43142.
+- cells1081.sh (detached from run 3962 as `cells1081`): every 2 min, for each cell whose VBench rows are all in, runs judge and posts
+  the cell's `result:` note when its call is a final PASS or MISS (markers data/t1081/<cell>.sent, text in <cell>.note). It needs
+  tt-project/t1081/look.json (written in run 3962). Ends when the four are sent or at 08:30 PST.
+- Final wake: `probe1081.sh report` (the scoring's end, or 07:42 PST: the report is due 08:00 PST).
+
+## State, 04:40 PST 12-01 (run 3962, its end)
+- The look by AI on stills is done for the four cells (look.json; the single stills were read, the pages came later): nothing seen
+  in any arm that the default decode lacks.
+- lofi-10s and lofi-4s: MISS already, on the shimmer worst tenth (10 s: +12.3% mean, worst clip +33.3%; 4 s: +14.2%, +41.9%;
+  limits +10% / +25%). A miss stands whatever VBench says, so both result notes went out at 04:36 PST (markers lofi-10s.sent,
+  lofi-4s.sent; texts in data/t1081/<cell>.note). Their VBench rows are still scored and enter the table.
+- cells1081 started 04:36 PST from run 3962 (log tt-project/state/runs/3962/cells1081.log): posts the two overlap cells when their
+  40 rows each are in.
+- Overlap cells at 04:38 PST: OPEN, no miss so far, VBench on 7 of 20 pairs (10 s) and 1 of 20 (4 s; its control rows went first).
+
 ## Next
-0. Done 03:21 PST: chain stopped, hook.hold removed. Check data/t1081/dddd-10s.sent (else run
-   `fasth3-cpu $PY -I tt-project/t1081/score1081.py dddd 10s "job 867 ended 03:16 PST"` and post its output).
-1. Wake at the first probe pass (about 06:30 PST): the look by AI for all four cells: pairs/stills/pages/*.png
-   (index.txt), then single stills where a page shows something. Write tt-project/t1081/look.json:
-   {"<cell>": {"note": "...", "miss": "" or "what"}}. Finish table-end.txt (proposal text for each pass, with the line
-   `open condition: the user's look at the pairs`).
-2. `fasth3-cpu $PY -I tt-project/t1081/score1081.py judge` (TABLE.txt, verdict.json; cells with VBench rows missing
-   show `not yet measured`), then `brief`. Post the overlap 10 s cell's `ttp note "result: ..."` (PST times) at once;
-   the overlap 4 s cell's as soon as its 40 VBench rows are in (about 07:10 PST; judge again first).
-   `ttp obligation progress o350`.
-3. lofi cells: their VBench rows end about 08:00 PST. Hand off `waiting` on `probe1081.sh end` (or fold judge + the two
-   notes into the wait if nothing but that is left), then judge, the two lofi notes, final hand-off.
-4. Cleanup: data/t1081/jit (no device job is left); lossless copies stay while pairs or scores may be redone
-   (data under 20 G); tp-commit --check; result.json with `message`, `cells`, `no_push`, job ids (834, 843, 860, 867),
-   box-minutes (22.9), follow-ups (default-on proposal for each pass, wider lofi check).
+1. Final wake: `cat data/t1081/*.sent` markers, `tail tt-project/state/runs/3962/cells1081.log`; run
+   `fasth3-cpu $PY -I tt-project/t1081/score1081.py judge` once more, read TABLE.txt's cell lines, post any cell note cells1081 did
+   not send (an interim one says so), `ttp obligation progress o350`.
+2. Cleanup: data/t1081/jit (no device job is left), data/t1081/tmp; lossless copies stay while pairs or scores may be redone
+   (data under 20 G); tp-commit --check; result.json with `message` (table path, pairs path, per-cell verdicts and numbers, proposal
+   text for each pass), `cells`, `no_push`, job ids (834, 843, 860, 867), box-minutes (22.9), follow-ups (default-on proposal for
+   each pass, wider lofi check; a `continue:` only if VBench rows are still missing).

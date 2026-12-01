@@ -10,6 +10,13 @@ D=/home/smarton/fasth3/tt-metal/tt-project
 R=/home/smarton/fasth3/data/t1081
 RC=$D/state/runs/3943/score1081.rc
 vb() { local n=0 f; for f in $R/vb/$1-*.log; do grep -q '^VB ' "$f" 2>/dev/null && n=$((n + 1)); done; echo $n; }
+if [ "$1" = report ]; then  # the final wake: the scoring's end, or 07:42 PST (the report is due 08:00 PST)
+  if [ "$(date +%s)" -ge 1796139720 ]; then echo "t1081: 07:42 PST reached: report what is final"; exit 0; fi
+  echo "t1081 waits on the end of its detached scoring (score1081) or 07:42 PST: VBench rows overlap 10 s $(( $(vb fl4-o32-10s) + $(vb fl4-o64-10s) )) of 40, 4 s $(( $(vb fl4-o32-4s) + $(vb fl4-o64-4s) )) of 40, lofi $(( $(vb fl4-lofi-10s) + $(vb fl4-def-10s) + $(vb fl4-lofi-4s) + $(vb fl4-def-4s) )) of 16"
+  $D/harness/bin/ttp detach --check $RC; rc=$?
+  [ $rc != 4 ] || { echo "t1081: the scoring ended with a failure: report what is final"; exit 0; }
+  exit $rc
+fi
 if [ "$1" = end ]; then
   if [ "$(date +%s)" -ge 1796142000 ]; then echo "t1081: 08:20 PST reached: judge what is final"; exit 0; fi
   echo "t1081 waits on the end of its detached scoring (score1081): VBench rows lofi 10 s $(( $(vb fl4-lofi-10s) + $(vb fl4-def-10s) )) of 8, 4 s $(( $(vb fl4-lofi-4s) + $(vb fl4-def-4s) )) of 8"

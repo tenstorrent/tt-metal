@@ -1,0 +1,18 @@
+{
+  "overlap32-10s-20seeds": {
+    "note": "all 20 pairs' sheets read (5 frames each, default decode above overlap 32; owl s21-26, hedgehog s11-17, alley s31-37): the overlap 32 row matches the default row in every frame, no tile seam, no artifact and no change in the background seen at normal contrast. Tile-edge crops of the two pairs with the largest column step (ca-s34, 0.59 levels, edge x=643 frame 64; ca-s36, 0.53 levels, edge x=651 frame 96): no vertical line at normal contrast and none in the 8x contrast panels (mostly clipped to black and white there). Border crops of ca-s34 (x=232, 440, 880): no seam. Face crop of ca-s34 (five frames): the face is the same in both rows, small and soft in both.",
+    "miss": ""
+  },
+  "overlap32-4s-20seeds": {
+    "note": "all 20 pairs' sheets read (5 frames each, default decode above overlap 32; owl s21-26, hedgehog s11-17, alley s31-37): the overlap 32 row matches the default row in every frame, no tile seam, no artifact and no change in the background seen at normal contrast. Tile-edge crops of the two pairs with the largest column step (ca-s31, 1.25 levels, edge x=664 frame 56; ca-s34, 1.23 levels, edge x=665 frame 64): no vertical line at normal contrast and none in the 8x contrast panels (mostly clipped to black and white there). Border crops of both (x=232, 440, 880): no seam. Face crop of ca-s31 (five frames): the face is the same in both rows, small and soft in both. The alley pairs' column step at 4 s (0.86-1.25 levels) is about twice that of the other pairs (0.35-0.6): measured, not seen on the stills.",
+    "miss": ""
+  },
+  "lofi-10s": {
+    "note": "all 4 pairs' sheets read (5 frames each, default decode above lofi; c1-s42, c4-s42, c4-s43, ca-s6): the lofi row matches the default row in every frame, no artifact, no seam and no change in the background seen at normal contrast. Tile-edge crop of c1-s42 (largest column step, 0.46 levels, edge x=568 frame 208): no vertical line at normal contrast, none in the 8x contrast panels. Face crop of ca-s6 (five frames): the face is the same in both rows, soft and with the same dark marks in both.",
+    "miss": ""
+  },
+  "lofi-4s": {
+    "note": "all 4 pairs' sheets read (5 frames each, default decode above lofi; c1-s42, c4-s42, c4-s43, ca-s6): the lofi row matches the default row in every frame, no artifact, no seam and no change in the background seen at normal contrast. Fur crop of c4-s42 (five frames): the fur detail is the same in both rows, no loss seen. No tile-edge or face crop of this cell was opened.",
+    "miss": ""
+  }
+}
