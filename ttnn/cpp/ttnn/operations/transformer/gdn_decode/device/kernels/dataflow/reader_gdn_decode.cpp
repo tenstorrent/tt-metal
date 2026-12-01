@@ -13,11 +13,16 @@
 // v from tile column v_col0 + j * Vt + vt; row b of those bf16 tiles goes to row 0 of the fp32 CB tiles (exact: a
 // bf16 is the high half of its fp32), so compute sees the same tiles as from q, k, v.
 //
+// raw_gates (gdn_decode_qkv with dt_bias and neg_exp_A): g and beta are the raw projections a and b [1, B, H] bf16,
+// user b in row b. The reader puts a, dt_bias, neg_exp_A and b of the head at [0,0] of the four cb_gates tiles (fp32);
+// compute makes g and beta from them.
+//
 // Runtime args:
 //   0  q_addr   1  k_addr   2  v_addr   3  g_addr   4  beta_addr   5  h_addr
-//   6  start_unit   7  num_units
+//   6  start_unit   7  num_units   8  dt_bias_addr   9  neg_exp_A_addr (with raw_gates)
 //
-// Compile-time args: H, Ht, Kt, Vt, fused_qkv, rf, k_col0, v_col0, then TensorAccessorArgs for q, k, v, g, beta, h.
+// Compile-time args: H, Ht, Kt, Vt, fused_qkv, rf, k_col0, v_col0, raw_gates, then TensorAccessorArgs for q, k, v, g,
+// beta, h (and dt_bias, neg_exp_A, with raw_gates).
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -35,6 +40,7 @@ constexpr uint32_t cb_h = tt::CBIndex::c_6;
 constexpr uint32_t cb_h32 = tt::CBIndex::c_7;  // same L1 as cb_h
 constexpr uint32_t cb_qc = tt::CBIndex::c_8;   // q as a column, for q . q
 constexpr uint32_t cb_qkv_tiles = tt::CBIndex::c_9;  // fused_qkv: bf16 qkv tiles, before their row goes to fp32
+constexpr uint32_t cb_gates = tt::CBIndex::c_10;     // raw_gates: a, dt_bias, neg_exp_A, b at [0,0]
 
 // bf16 tile of qkv (fused_qkv): four 16x16 faces of 512 bytes, a face row is 32 bytes.
 constexpr uint32_t BF16_TILE_BYTES = 2048;
@@ -113,13 +119,54 @@ inline void row_to_column(const CircularBuffer& row_cb, const CircularBuffer& co
     }
 }
 
-// Puts element [0, col] of a [*, 1, H] tile into element [0, 0] of the CB tile.
+// Puts element [0, col] of a [*, 1, H] tile into element [0, 0] of the CB tile at byte offset dst (default the first).
 template <typename Accessor>
-inline void read_scalar(const Noc& noc, const Accessor& src, const CircularBuffer& cb, uint32_t page, uint32_t col) {
-    noc.async_read(src, cb, FACE_ROW_BYTES, {.page_id = page, .offset_bytes = (col / 16) * FACE_BYTES}, {.offset_bytes = 0});
+inline void read_scalar(
+    const Noc& noc, const Accessor& src, const CircularBuffer& cb, uint32_t page, uint32_t col, uint32_t dst = 0) {
+    noc.async_read(
+        src, cb, FACE_ROW_BYTES, {.page_id = page, .offset_bytes = (col / 16) * FACE_BYTES}, {.offset_bytes = dst});
     noc.async_read_barrier();
-    auto* p = reinterpret_cast<volatile uint32_t*>(cb.get_write_ptr());
+    auto* p = reinterpret_cast<volatile uint32_t*>(cb.get_write_ptr() + dst);
     p[0] = p[col % 16];
+}
+
+// raw_gates: element [row, col] of a bf16 [1, B, H] tile (page) as fp32 at [0, 0] of the CB tile at byte offset dst.
+// The bf16 tile is read whole into cb_qkv_tiles (no sub-tile reads), as read_rows_bf16 does.
+template <typename Accessor>
+inline void read_scalar_bf16(
+    const Noc& noc,
+    const Accessor& src,
+    const CircularBuffer& cb,
+    uint32_t page,
+    uint32_t row,
+    uint32_t col,
+    uint32_t dst) {
+    CircularBuffer qkv_cb(cb_qkv_tiles);
+    noc.async_read(src, qkv_cb, BF16_TILE_BYTES, {.page_id = page}, {.offset_bytes = 0});
+    noc.async_read_barrier();
+    auto* s = reinterpret_cast<volatile uint16_t*>(qkv_cb.get_write_ptr());
+    auto* d = reinterpret_cast<volatile uint32_t*>(cb.get_write_ptr() + dst);
+    d[0] = static_cast<uint32_t>(s[((row / 16) * 2 + col / 16) * 256 + (row % 16) * 16 + col % 16]) << 16;
+}
+
+// raw_gates: a, dt_bias, neg_exp_A and b of user b, head j into tiles 0 .. 3 of cb_gates. A template, so that without
+// raw_gates the dt_bias and neg_exp_A accessor args (which then do not exist) are never read.
+template <bool raw_gates, uint32_t gate_args_offset, typename AccessorA, typename AccessorB>
+inline void read_raw_gates(
+    const Noc& noc, const AccessorA& a, const AccessorB& b_proj, uint32_t b, uint32_t j, uint32_t tile_bytes) {
+    if constexpr (raw_gates) {
+        constexpr auto dt_bias_args = TensorAccessorArgs<gate_args_offset>();
+        constexpr auto neg_exp_a_args = TensorAccessorArgs<dt_bias_args.next_compile_time_args_offset()>();
+        const auto dt_bias = TensorAccessor(dt_bias_args, get_arg_val<uint32_t>(8), tile_bytes);
+        const auto neg_exp_a = TensorAccessor(neg_exp_a_args, get_arg_val<uint32_t>(9), tile_bytes);
+        CircularBuffer gates_cb(cb_gates);
+        gates_cb.reserve_back(4);
+        read_scalar_bf16(noc, a, gates_cb, j / 32, b, j % 32, 0);
+        read_scalar(noc, dt_bias, gates_cb, j / 32, j % 32, tile_bytes);
+        read_scalar(noc, neg_exp_a, gates_cb, j / 32, j % 32, 2 * tile_bytes);
+        read_scalar_bf16(noc, b_proj, gates_cb, j / 32, b, j % 32, 3 * tile_bytes);
+        gates_cb.push_back(4);
+    }
 }
 
 void kernel_main() {
@@ -131,6 +178,7 @@ void kernel_main() {
     constexpr uint32_t rf = get_compile_time_arg_val(5);      // value heads per key head (fused_qkv)
     constexpr uint32_t k_col0 = get_compile_time_arg_val(6);  // first k tile column of qkv (fused_qkv)
     constexpr uint32_t v_col0 = get_compile_time_arg_val(7);  // first v tile column of qkv (fused_qkv)
+    constexpr bool raw_gates = get_compile_time_arg_val(8) == 1;  // g and beta are the raw a and b, bf16
 
     const uint32_t q_addr = get_arg_val<uint32_t>(0);
     const uint32_t k_addr = get_arg_val<uint32_t>(1);
@@ -146,7 +194,7 @@ void kernel_main() {
     // q, k, v pages: fp32 tiles, or the bf16 qkv tiles with fused_qkv
     constexpr uint32_t qkv_tile_bytes = fused_qkv ? BF16_TILE_BYTES : tile_bytes;
 
-    constexpr auto q_args = TensorAccessorArgs<8>();
+    constexpr auto q_args = TensorAccessorArgs<9>();
     constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
     constexpr auto g_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
@@ -155,8 +203,9 @@ void kernel_main() {
     const auto q = TensorAccessor(q_args, q_addr, qkv_tile_bytes);
     const auto k = TensorAccessor(k_args, k_addr, qkv_tile_bytes);
     const auto v = TensorAccessor(v_args, v_addr, qkv_tile_bytes);
-    const auto g = TensorAccessor(g_args, g_addr, tile_bytes);
-    const auto beta = TensorAccessor(beta_args, beta_addr, tile_bytes);
+    constexpr uint32_t gate_tile_bytes = raw_gates ? BF16_TILE_BYTES : tile_bytes;
+    const auto g = TensorAccessor(g_args, g_addr, gate_tile_bytes);
+    const auto beta = TensorAccessor(beta_args, beta_addr, gate_tile_bytes);
     const auto h = TensorAccessor(h_args, h_addr, tile_bytes);
 
     Noc noc;
@@ -225,10 +274,14 @@ void kernel_main() {
             qc_cb.reserve_back(Kt);
             row_to_column<Kt, tile_bytes>(q_cb, qc_cb);
 
-            g_cb.reserve_back(1);
-            read_scalar(noc, g, g_cb, head_tile, row);
-            beta_cb.reserve_back(1);
-            read_scalar(noc, beta, beta_cb, head_tile, row);
+            if constexpr (raw_gates) {
+                read_raw_gates<raw_gates, h_args.next_compile_time_args_offset()>(noc, g, beta, b, j, tile_bytes);
+            } else {
+                g_cb.reserve_back(1);
+                read_scalar(noc, g, g_cb, head_tile, row);
+                beta_cb.reserve_back(1);
+                read_scalar(noc, beta, beta_cb, head_tile, row);
+            }
         }
 
         h_cb.push_back(Kt);
@@ -238,8 +291,10 @@ void kernel_main() {
             k_cb.push_back(Kt);
             kc_cb.push_back(Kt);
             qc_cb.push_back(Kt);
-            g_cb.push_back(1);
-            beta_cb.push_back(1);
+            if constexpr (!raw_gates) {
+                g_cb.push_back(1);
+                beta_cb.push_back(1);
+            }
         }
         v_cb.push_back(1);
     }

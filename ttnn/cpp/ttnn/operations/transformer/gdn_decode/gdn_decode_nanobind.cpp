@@ -76,6 +76,10 @@ void bind_gdn_decode(nb::module_& mod) {
             eps (float): l2 norm epsilon, as gdn_decode.
             memory_config (ttnn.MemoryConfig, optional): memory config of o. Defaults to qkv's.
             mask (ttnn.Tensor, optional): [B, 1, 1], FLOAT32, as gdn_decode.
+            dt_bias (ttnn.Tensor, optional): [1, 1, H], FLOAT32. With neg_exp_A: beta and g are the raw input
+                projections b and a, [1, B, H] BFLOAT16 (user b in row b), and the op makes the gates itself,
+                beta = sigmoid(b) and g = neg_exp_A * softplus(a + dt_bias).
+            neg_exp_A (ttnn.Tensor, optional): [1, 1, H], FLOAT32, -exp(A_log); given together with dt_bias.
 
         Returns:
             ttnn.Tensor: o [B, 1, H, V], FLOAT32.
@@ -93,7 +97,9 @@ void bind_gdn_decode(nb::module_& mod) {
         nb::arg("scale"),
         nb::arg("eps"),
         nb::arg("memory_config") = nb::none(),
-        nb::arg("mask") = nb::none());
+        nb::arg("mask") = nb::none(),
+        nb::arg("dt_bias") = nb::none(),
+        nb::arg("neg_exp_A") = nb::none());
 }
 
 }  // namespace ttnn::operations::transformer

@@ -184,6 +184,9 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         dt_bias = self.tw["dt_bias"]
         self.tw["dt_bias"] = ttnn.typecast(dt_bias, ttnn.float32)
         ttnn.deallocate(dt_bias)
+        # gdn_decode_qkv makes g from the raw a itself (_conv_recurrence_decode) and takes -exp(A_log) in fp32; made
+        # here, once, not in a traced step.
+        self._neg_exp_A32 = ttnn.typecast(self.tw["neg_exp_A"], ttnn.float32) if decode_fused and conv_fused else None
         # Chunked prefill: each forward_prefill continues from the recurrent and conv state the previous one left
         # (qwen36's cross-chunk carry); reset_state starts a new sequence from zeros.
         self._stable_state = True
@@ -480,10 +483,11 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         """qwen36's decode from the input projection to the recurrence; with the fused decode as two ops (TEN-106):
         gdn_conv_decode (window shift, conv and SiLU in one program; a paused user's window stays: keep.conv) and
         gdn_decode_qkv, which reads q / k / v straight from the conv output (no slices, head repeats, reshapes or
-        typecasts) and leaves a paused user's recurrent state unwritten (keep.gate)."""
+        typecasts), makes beta and g from the raw b and a (no sigmoid, softplus, multiply or typecast ops) and leaves a
+        paused user's recurrent state unwritten (keep.gate)."""
         if not (self.decode_fused and self.conv_fused and self._stable_state):
             return super()._conv_recurrence_decode(qkv, a, b)
-        tw, B, Nv = self.tw, self.B, self.Nv
+        tw = self.tw
         _L1 = ttnn.L1_MEMORY_CONFIG
         keep = self._keep
 
@@ -492,31 +496,25 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         )
         ttnn.deallocate(qkv)
 
-        beta = ttnn.reshape(ttnn.sigmoid(b, memory_config=_L1), (B, 1, Nv))
-        ttnn.deallocate(b)
-        g = ttnn.multiply(tw["neg_exp_A"], qwen36_gdn._softplus_add(a, tw["dt_bias"]), memory_config=_L1)
-        ttnn.deallocate(a)
-        g = ttnn.reshape(g, (B, 1, Nv))
-
         # The trace baked in rec_state's address, so it has to be the fp32 interleaved buffer itself (as qwen36's
         # _recurrence_decode_fused).
         assert (
             self.rec_state.dtype == ttnn.float32 and not self.rec_state.memory_config().is_sharded()
         ), "decode_fused needs the fp32 interleaved rec_state (unset QWEN35_GDN_STATE_BF16)"
-        beta32, g32 = (ttnn.typecast(t, ttnn.float32, memory_config=_L1) for t in (beta, g))
-        ttnn.deallocate(beta)
-        ttnn.deallocate(g)
+        # b and a go in raw: the op makes beta = sigmoid(b) and g = neg_exp_A * softplus(a + dt_bias) itself.
         o = ttnn.transformer.gdn_decode_qkv(
             conv,
-            beta32,
-            g32,
+            b,
+            a,
             self.rec_state,
             scale=self.scale,
             eps=qwen36_gdn.L2_NORM_EPS,
             memory_config=_L1,
             mask=None if keep is None else keep.gate,
+            dt_bias=tw["dt_bias"],
+            neg_exp_A=self._neg_exp_A32,
         )
-        for t in (conv, beta32, g32):
+        for t in (conv, a, b):
             ttnn.deallocate(t)
         return o
 

@@ -318,3 +318,73 @@ def test_gdn_decode_qkv_matches_gdn_decode(mesh_device, batch):
 
     ttnn.deallocate(h_qkv)
     ttnn.deallocate(h_split)
+
+
+def _upload_bf16(mesh_device, x):
+    return ttnn.from_torch(
+        x,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("batch", [4, 32])
+def test_gdn_decode_qkv_raw_gates(mesh_device, batch):
+    """gdn_decode_qkv with the raw b and a [1, B, H] bf16 (dt_bias, neg_exp_A given: the op makes beta = sigmoid(b)
+    and g = neg_exp_A * softplus(a + dt_bias) itself) against gdn_decode_qkv with those gates made in fp32 torch, on
+    the same qkv and state, with and without paused users (mask). a + dt_bias spans the negative range the model
+    sees (softplus small there) and the positive one."""
+    gen = torch.Generator().manual_seed(5)
+    h0 = torch.randn(batch, H, K, V, generator=gen) * 0.1
+    h_raw = _upload(mesh_device, h0, ttnn.DRAM_MEMORY_CONFIG)
+    h_ref = _upload(mesh_device, h0, ttnn.DRAM_MEMORY_CONFIG)
+    dt_bias = torch.randn(1, 1, H, generator=gen)
+    neg_exp_a = -torch.exp(torch.rand(1, 1, H, generator=gen) * 3 - 1)
+    consts = [_upload(mesh_device, x, ttnn.DRAM_MEMORY_CONFIG) for x in (dt_bias, neg_exp_a)]
+    hx_prev = h0.double()
+
+    for step in range(STEPS):
+        qkv = torch.randn(1, batch, 2 * NK * K + H * V, generator=gen).to(torch.bfloat16)
+        a = (torch.randn(1, batch, H, generator=gen) * 4 - 2).to(torch.bfloat16)
+        b = (torch.randn(1, batch, H, generator=gen) * 3).to(torch.bfloat16)
+        take = torch.rand(batch, generator=gen) < 0.5
+        take[step % batch] = True
+        mask = None if step == 0 else take.float()[:, None, None]
+
+        # The reference gates in fp32 torch, [B, 1, H] as gdn_decode takes them
+        beta = torch.sigmoid(b.float()).reshape(batch, 1, H)
+        g = (neg_exp_a * torch.nn.functional.softplus(a.float() + dt_bias)).reshape(batch, 1, H)
+
+        qkv_dev = _upload_bf16(mesh_device, qkv)
+        raw = [_upload_bf16(mesh_device, x) for x in (b, a)]
+        gates = [_upload(mesh_device, x, ttnn.L1_MEMORY_CONFIG) for x in (beta, g)]
+        mask_dev = None if mask is None else _upload(mesh_device, mask, ttnn.L1_MEMORY_CONFIG)
+
+        o_raw = ttnn.transformer.gdn_decode_qkv(
+            qkv_dev, *raw, h_raw, scale=SCALE, eps=EPS, mask=mask_dev, dt_bias=consts[0], neg_exp_A=consts[1]
+        )
+        o_ref = ttnn.transformer.gdn_decode_qkv(qkv_dev, *gates, h_ref, scale=SCALE, eps=EPS, mask=mask_dev)
+        x, y = _device0(o_raw), _device0(o_ref)
+        hx, hy = _device0(h_raw), _device0(h_ref)
+        for t in (o_raw, o_ref, qkv_dev, *raw, *gates, *([] if mask_dev is None else [mask_dev])):
+            ttnn.deallocate(t)
+
+        o_pcc, h_pcc = pcc(x, y), pcc(hx, hy)
+        print(
+            f"step {step}: o PCC {o_pcc:.7f} max|diff| {(x - y).abs().max():.3e}, "
+            f"h PCC {h_pcc:.7f} max|diff| {(hx - hy).abs().max():.3e}"
+        )
+        assert o_pcc >= PCC, f"step {step}: o PCC {o_pcc} < {PCC}"
+        assert h_pcc >= PCC, f"step {step}: state PCC {h_pcc} < {PCC}"
+        if mask is not None:  # a paused user's state is not written: it stays exactly as before the step
+            paused = ~take
+            assert torch.equal(hx[paused], hx_prev[paused]), f"step {step}: a paused user's state moved"
+        hx_prev = hx
+
+    for t in (h_raw, h_ref, *consts):
+        ttnn.deallocate(t)

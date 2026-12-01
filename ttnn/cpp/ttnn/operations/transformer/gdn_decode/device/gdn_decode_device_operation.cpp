@@ -28,8 +28,10 @@ void GdnDecodeDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(!t.memory_config().is_sharded(), "gdn_decode: {} must be interleaved", name);
         TT_FATAL(t.logical_shape().rank() == rank, "gdn_decode: {} must have rank {}", name, rank);
     };
-    check(in.beta, "beta", 3);
-    check(in.g, "g", 3);
+    if (!attrs.raw_gates) {
+        check(in.beta, "beta", 3);
+        check(in.g, "g", 3);
+    }
     check(in.state, "state", 4);
 
     const auto& ss = in.state.logical_shape();
@@ -64,13 +66,42 @@ void GdnDecodeDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(in.k.logical_shape() == qs, "gdn_decode: k shape {} must match q {}", in.k.logical_shape(), qs);
         TT_FATAL(vs == ttnn::Shape({B, 1, H, V}), "gdn_decode: v must be [B, 1, H, V], got {}", vs);
     }
-    TT_FATAL(
-        in.beta.logical_shape() == ttnn::Shape({B, 1, H}), "gdn_decode: beta must be [B, 1, H], got {}",
-        in.beta.logical_shape());
-    TT_FATAL(
-        in.g.logical_shape() == ttnn::Shape({B, 1, H}),
-        "gdn_decode: g must be [B, 1, H], got {}",
-        in.g.logical_shape());
+    if (attrs.raw_gates) {
+        // b and a straight from the input projection, user b in row b; dt_bias and -exp(A_log) per head
+        TT_FATAL(attrs.fused_qkv, "gdn_decode: raw beta and g (dt_bias, neg_exp_A) only with gdn_decode_qkv");
+        TT_FATAL(
+            in.dt_bias.has_value() && in.neg_exp_A.has_value(), "gdn_decode: raw gates need dt_bias and neg_exp_A");
+        for (const auto& [t, name] : {std::pair{&in.beta, "b"}, std::pair{&in.g, "a"}}) {
+            TT_FATAL(t->buffer() != nullptr, "gdn_decode: {} must be on device", name);
+            TT_FATAL(t->layout() == Layout::TILE, "gdn_decode: {} must be TILE layout", name);
+            TT_FATAL(t->dtype() == DataType::BFLOAT16, "gdn_decode: {} must be BFLOAT16", name);
+            TT_FATAL(!t->memory_config().is_sharded(), "gdn_decode: {} must be interleaved", name);
+            TT_FATAL(
+                t->logical_shape() == ttnn::Shape({1, B, H}),
+                "gdn_decode: {} must be [1, B, H], got {}",
+                name,
+                t->logical_shape());
+        }
+        check(*in.dt_bias, "dt_bias", 3);
+        check(*in.neg_exp_A, "neg_exp_A", 3);
+        TT_FATAL(
+            in.dt_bias->logical_shape() == ttnn::Shape({1, 1, H}),
+            "gdn_decode: dt_bias must be [1, 1, H], got {}",
+            in.dt_bias->logical_shape());
+        TT_FATAL(
+            in.neg_exp_A->logical_shape() == ttnn::Shape({1, 1, H}),
+            "gdn_decode: neg_exp_A must be [1, 1, H], got {}",
+            in.neg_exp_A->logical_shape());
+    } else {
+        TT_FATAL(
+            in.beta.logical_shape() == ttnn::Shape({B, 1, H}),
+            "gdn_decode: beta must be [B, 1, H], got {}",
+            in.beta.logical_shape());
+        TT_FATAL(
+            in.g.logical_shape() == ttnn::Shape({B, 1, H}),
+            "gdn_decode: g must be [B, 1, H], got {}",
+            in.g.logical_shape());
+    }
     if (in.mask.has_value()) {
         check(*in.mask, "mask", 3);
         TT_FATAL(
@@ -127,13 +158,27 @@ Tensor gdn_decode_qkv(
     float scale,
     float eps,
     const tt::tt_metal::MemoryConfig& output_mem_config,
-    const std::optional<Tensor>& mask) {
+    const std::optional<Tensor>& mask,
+    const std::optional<Tensor>& dt_bias,
+    const std::optional<Tensor>& neg_exp_A) {
     using OperationType = GdnDecodeDeviceOperation;
     auto attrs = OperationType::operation_attributes_t{
-        .output_mem_config = output_mem_config, .scale = scale, .eps = eps, .fused_qkv = true};
+        .output_mem_config = output_mem_config,
+        .scale = scale,
+        .eps = eps,
+        .fused_qkv = true,
+        .raw_gates = dt_bias.has_value() || neg_exp_A.has_value()};
     // q, k and v are all qkv: the reader takes each head's channels from it
-    auto tensor_args =
-        OperationType::tensor_args_t{.q = qkv, .k = qkv, .v = qkv, .beta = beta, .g = g, .state = state, .mask = mask};
+    auto tensor_args = OperationType::tensor_args_t{
+        .q = qkv,
+        .k = qkv,
+        .v = qkv,
+        .beta = beta,
+        .g = g,
+        .state = state,
+        .mask = mask,
+        .dt_bias = dt_bias,
+        .neg_exp_A = neg_exp_A};
     return ttnn::device_operation::launch<OperationType>(attrs, tensor_args);
 }
 

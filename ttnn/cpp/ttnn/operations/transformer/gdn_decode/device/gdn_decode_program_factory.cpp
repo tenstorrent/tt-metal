@@ -34,6 +34,7 @@ constexpr uint32_t h = tt::CBIndex::c_6;
 constexpr uint32_t h32 = tt::CBIndex::c_7;
 constexpr uint32_t qc = tt::CBIndex::c_8;
 constexpr uint32_t qkv_tiles = tt::CBIndex::c_9;  // fused_qkv: the reader's bf16 qkv tiles
+constexpr uint32_t gates = tt::CBIndex::c_10;     // raw_gates: a, dt_bias, neg_exp_A, b of the head at [0,0]
 constexpr uint32_t o = tt::CBIndex::c_16;
 constexpr uint32_t h_out = tt::CBIndex::c_17;
 constexpr uint32_t mask = tt::CBIndex::c_18;
@@ -106,6 +107,9 @@ tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
     }
     add_cb({cb::sqnorm}, 2);    // q . q, k . k
     add_cb({cb::inv_norm}, 3);  // rq, rk, rq * rk
+    if (params.raw_gates) {
+        add_cb({cb::gates}, 4);
+    }
     if (params.fused_qkv) {
         const uint32_t bf16_tile_bytes = tt::tile_size(tt::DataFormat::Float16_b);
         desc.cbs.push_back(CBDescriptor{
@@ -119,8 +123,22 @@ tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
 
     // Tiles the compute kernel copies or broadcasts into DST go there as fp32; the matmul operands cannot.
     std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
-    for (uint32_t idx : {cb::v, cb::g, cb::beta, cb::h32, cb::kh, cb::qh, cb::qk, cb::decay, cb::beta_f, cb::bqk,
-                         cb::sqnorm, cb::inv_norm, cb::decay_k, cb::decay_q}) {
+    for (uint32_t idx :
+         {cb::v,
+          cb::g,
+          cb::beta,
+          cb::h32,
+          cb::kh,
+          cb::qh,
+          cb::qk,
+          cb::decay,
+          cb::beta_f,
+          cb::bqk,
+          cb::sqnorm,
+          cb::inv_norm,
+          cb::decay_k,
+          cb::decay_q,
+          cb::gates}) {
         unpack_to_dest_mode[idx] = UnpackToDestMode::UnpackToDestFp32;
     }
 
@@ -128,13 +146,17 @@ tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
     const std::vector<uint32_t> dims = {H, Ht, Kt, Vt};
 
     std::vector<uint32_t> reader_ct = dims;
-    reader_ct.insert(reader_ct.end(), {params.fused_qkv ? 1u : 0u, rf, k_col0, v_col0});
+    reader_ct.insert(reader_ct.end(), {params.fused_qkv ? 1u : 0u, rf, k_col0, v_col0, params.raw_gates ? 1u : 0u});
     TensorAccessorArgs(*in.q.buffer()).append_to(reader_ct);
     TensorAccessorArgs(*in.k.buffer()).append_to(reader_ct);
     TensorAccessorArgs(*in.v.buffer()).append_to(reader_ct);
     TensorAccessorArgs(*in.g.buffer()).append_to(reader_ct);
     TensorAccessorArgs(*in.beta.buffer()).append_to(reader_ct);
     TensorAccessorArgs(*in.state.buffer()).append_to(reader_ct);
+    if (params.raw_gates) {
+        TensorAccessorArgs(*in.dt_bias->buffer()).append_to(reader_ct);
+        TensorAccessorArgs(*in.neg_exp_A->buffer()).append_to(reader_ct);
+    }
 
     std::vector<uint32_t> writer_ct = dims;
     writer_ct.push_back(has_mask ? 1 : 0);
@@ -165,7 +187,7 @@ tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
     compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
     compute.core_ranges = all_cores;
     compute.compile_time_args = {
-        Kt, std::bit_cast<uint32_t>(params.scale), std::bit_cast<uint32_t>(params.eps), Vt};
+        Kt, std::bit_cast<uint32_t>(params.scale), std::bit_cast<uint32_t>(params.eps), Vt, params.raw_gates ? 1u : 0u};
     compute.config = ComputeConfigDescriptor{
         .math_fidelity = MathFidelity::HiFi4,
         .fp32_dest_acc_en = true,
@@ -184,7 +206,22 @@ tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
     uint32_t start_unit = 0;
     for (const auto& core : corerange_to_cores(all_cores, std::nullopt)) {
         const uint32_t units = core_group_1.contains(core) ? units_per_core_1 : units_per_core_2;
-        reader.emplace_runtime_args(core, {q_buf, k_buf, v_buf, g_buf, beta_buf, h_buf, start_unit, units});
+        if (params.raw_gates) {
+            reader.emplace_runtime_args(
+                core,
+                {q_buf,
+                 k_buf,
+                 v_buf,
+                 g_buf,
+                 beta_buf,
+                 h_buf,
+                 start_unit,
+                 units,
+                 in.dt_bias->buffer(),
+                 in.neg_exp_A->buffer()});
+        } else {
+            reader.emplace_runtime_args(core, {q_buf, k_buf, v_buf, g_buf, beta_buf, h_buf, start_unit, units});
+        }
         if (has_mask) {
             writer.emplace_runtime_args(core, {o_buf, h_buf, start_unit, units, in.mask->buffer()});
         } else {

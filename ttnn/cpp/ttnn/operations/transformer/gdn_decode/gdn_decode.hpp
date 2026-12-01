@@ -46,6 +46,13 @@ ttnn::Tensor gdn_decode(
  *   qkv   [1, B, C]      bf16, C = q (Nk * K) | k (Nk * K) | v (H * V); value head j uses key head j / (H / Nk)
  *   beta, g, state, mask as gdn_decode (Nk from C, H, K and V)
  *
+ * With dt_bias and neg_exp_A, beta and g are the raw input projections b and a, and the op makes the gates itself
+ * (no sigmoid, softplus, multiply or typecast ops before it):
+ *
+ *   beta = sigmoid(b)                          b, a       [1, B, H]  bf16, user b in row b
+ *   g    = neg_exp_A * softplus(a + dt_bias)   dt_bias    [1, 1, H]  fp32
+ *                                              neg_exp_A  [1, 1, H]  fp32, -exp(A_log)
+ *
  * Returns o [B, 1, H, V] fp32 in memory_config (default: qkv's), as gdn_decode.
  */
 ttnn::Tensor gdn_decode_qkv(
@@ -56,6 +63,8 @@ ttnn::Tensor gdn_decode_qkv(
     float scale,
     float eps,
     const std::optional<ttnn::MemoryConfig>& memory_config = std::nullopt,
-    const std::optional<ttnn::Tensor>& mask = std::nullopt);
+    const std::optional<ttnn::Tensor>& mask = std::nullopt,
+    const std::optional<ttnn::Tensor>& dt_bias = std::nullopt,
+    const std::optional<ttnn::Tensor>& neg_exp_A = std::nullopt);
 
 }  // namespace ttnn::transformer
