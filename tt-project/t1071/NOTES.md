@@ -1,6 +1,6 @@
 # Task #1071: prompt-encode reuse (MINIMAX_H3_PROMPT_REUSE)
 
-State at 2026-11-30 20:00 PST (run 3882).
+State at 2026-11-30 19:54 PST (run 3882).
 
 - Premise holds: sulphur's reference stream client sends the same prompt and first/last pictures for every clip of a
   stream (`/home/smarton/sulphur/ltx-server` at d181c3f42: `tools/stream_live_client.py:213` and `:232`,
