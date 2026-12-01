@@ -4,7 +4,6 @@
 
 """TT vision tower and projector against the official model's capture on one Blackhole P100."""
 
-from dataclasses import replace
 
 import pytest
 from loguru import logger
@@ -14,34 +13,40 @@ from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tests._util import PCC, pcc
 from models.experimental.alpamayo2_edge.tests.capture import load
 from models.experimental.alpamayo2_edge.common.vision import vision_cu_seqlens
-from models.experimental.alpamayo2_edge.tt.vision import TtProjector, TtVisionTower, identity_rope
+from models.experimental.alpamayo2_edge.tt.vision import (
+    POS_EMBED_KEY,
+    TtProjector,
+    TtVisionTower,
+    identity_rope,
+    vision_block,
+)
 from models.experimental.alpamayo2_edge.validation import cases
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.check import assert_quality
 
 
-@pytest.fixture(scope="module")
-def projector_weights(model_dir):
-    return load_weights(model_dir, "vlm.model.projector.")
-
-
-def test_vision_block(device, cfg, blocks):
+def test_vision_block(device, cfg, model_dir, blocks):
     """Block 0 over two images whose windows are not tile-aligned: a 20x36 grid and a 14x26 grid."""
     golden = blocks["vision_block"]
     rows = cases.BLOCK_CU_SEQLENS[-1]
-    tower = TtVisionTower.from_checkpoint(replace(cfg, vision=replace(cfg.vision, layers=1)), device=device)
-    out = tower.blocks[0].forward(
+    visual = load_weights(model_dir, "vlm.model.visual.", num_layers=1)
+    del visual[POS_EMBED_KEY]
+    state = TtVisionTower.convert_state(visual, projector={})
+    block = vision_block(cfg.vision, device=device)
+    block.load_torch_state_dict({k.removeprefix("blocks.0."): v for k, v in state.items() if k.startswith("blocks.0.")})
+    out = block.forward(
         tensor.bf16_tensor(golden["x"], device=device),
-        pos_embeds=identity_rope(rows, device=device, head_dim=tower.head_dim),
+        pos_embeds=identity_rope(rows, device=device, head_dim=cfg.vision.hidden // cfg.vision.heads),
         cu_seqlens=list(cases.BLOCK_CU_SEQLENS),
     )
     assert_quality(golden["out"], tensor.to_torch(out), pcc=PCC)
 
 
-def test_projector(device, cfg, projector_weights, blocks):
+def test_projector(device, cfg, model_dir, blocks):
     golden = blocks["projector"]
     projector = TtProjector(cfg.vision, cfg.projector, device=device)
-    projector.load_torch_state_dict(projector_weights)
+    state = TtVisionTower.convert_state({}, projector=load_weights(model_dir, "vlm.model.projector."))
+    projector.load_torch_state_dict({k.removeprefix("projector."): v for k, v in state.items()})
     out = tensor.to_torch(projector.forward(tensor.bf16_tensor(golden["x"], device=device)))
     assert out.shape == (cases.BLOCK_CU_SEQLENS[-1] // cfg.vision.merge**2, cfg.projector.out)
     assert_quality(golden["out"], out, pcc=PCC)

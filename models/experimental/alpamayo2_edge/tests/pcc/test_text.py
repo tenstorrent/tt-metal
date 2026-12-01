@@ -2,7 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""TT language-model prefill against the official model's capture on one Blackhole P100."""
+"""TT language model (ReLU² FFN, layer 0, prefill) and its KV cache against the official model's capture on one
+Blackhole P100."""
 
 from dataclasses import replace
 
@@ -13,7 +14,7 @@ from loguru import logger
 import ttnn
 from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS
 from models.experimental.alpamayo2_edge.common.weights import load_weights
-from models.experimental.alpamayo2_edge.tests._util import PCC, pcc, weights_agnostic
+from models.experimental.alpamayo2_edge.tests._util import PCC, pcc, checkpoint_only
 from models.experimental.alpamayo2_edge.tt.model_config import LM_FFN_DTYPE, LM_HEAD_DTYPE
 from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache, ReluSquaredFeedForward, TtLanguageModel
 from models.tt_dit.utils import tensor
@@ -26,7 +27,8 @@ def layer0_state(model_dir) -> dict:
     return TtLanguageModel.convert_state(load_weights(model_dir, "vlm.model.language_model.", num_layers=1), head={})
 
 
-@weights_agnostic
+# Weight-independent.
+@checkpoint_only
 def test_lm_head_dtype(device, cfg):
     config = TtLanguageModel.config_from(replace(cfg.text, layers=1))
     default = TtLanguageModel(config, device=device)
@@ -90,7 +92,7 @@ def test_prefill(device, cfg, sample_inputs, official):
     model = TtLanguageModel.from_checkpoint(cfg, device=device)
     cache = AlpamayoCache(
         device=device,
-        size=AlpamayoCache.size_for(seq, max_new_tokens=MAX_NEW_TOKENS, action_rows=64),
+        size=AlpamayoCache.size_for(seq, max_new_tokens=MAX_NEW_TOKENS, action_rows=cfg.action.n_waypoints),
         batch_size=1,
     )
 
@@ -122,14 +124,15 @@ def test_prefill(device, cfg, sample_inputs, official):
         assert_quality(expected, actual, pcc=PCC)
 
 
-@weights_agnostic
+# Weight-independent.
+@checkpoint_only
 def test_cache_from_kv(device, cfg):
     tcfg = cfg.text
     rows = 100
     generator = torch.Generator().manual_seed(0)
     k = [torch.randn(1, tcfg.kv_heads, rows, tcfg.head_dim, generator=generator) for _ in range(2)]
     v = [torch.randn(1, tcfg.kv_heads, rows, tcfg.head_dim, generator=generator) for _ in range(2)]
-    size = AlpamayoCache.size_for(rows, max_new_tokens=MAX_NEW_TOKENS, action_rows=64)
+    size = AlpamayoCache.size_for(rows, max_new_tokens=MAX_NEW_TOKENS, action_rows=cfg.action.n_waypoints)
     cache = AlpamayoCache.from_kv(k, v, size=size, device=device)
     assert cache.size == size and cache.batch_size == 1
     assert int(tensor.to_torch(cache.position)[0]) == rows
@@ -150,7 +153,8 @@ def test_cache_from_kv(device, cfg):
             assert torch.equal(tensor.to_torch(actual), tensor.to_torch(source).expand(3, -1, -1, -1))
 
 
-@weights_agnostic
+# Weight-independent.
+@checkpoint_only
 def test_cache_rejects_bad_sizes(device, cfg, expect_error):
     shape = (1, cfg.text.kv_heads, 200, cfg.text.head_dim)
     with expect_error(ValueError, "multiple of 64"):

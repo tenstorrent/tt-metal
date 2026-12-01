@@ -24,7 +24,11 @@ from models.experimental.alpamayo2_edge.tt.model_config import (
     EXPERT_WEIGHT_DTYPE,
     accurate_compute_config,
 )
-from models.experimental.alpamayo2_edge.tt.text import STATE_CONVERSION, AlpamayoCache, ReluSquaredFeedForward
+from models.experimental.alpamayo2_edge.tt.text import (
+    COSMOS3_TEXT_STATE_CONVERSION,
+    AlpamayoCache,
+    ReluSquaredFeedForward,
+)
 from models.tt_dit.blocks.rope import RopeConfig, RotaryEmbedding
 from models.tt_dit.encoders.transformer import MAX_CHUNK_SIZE, TransformerRmsNorm
 from models.tt_dit.layers.linear import Linear
@@ -122,10 +126,6 @@ class TtExpertAttention(Module):
         )
         q = _apply_rope(q, frame.cos, frame.sin)
         k = _apply_rope(k, frame.cos, frame.sin)
-        if k.dtype != k_cache.dtype:
-            k = ttnn.typecast(k, k_cache.dtype)
-        if v.dtype != v_cache.dtype:
-            v = ttnn.typecast(v, v_cache.dtype)
 
         for b in range(batch):
             ttnn.fill_cache(k_cache, k[b : b + 1], b, update_idx=frame.p_pad)
@@ -177,7 +177,7 @@ class TtExpert(Module):
     def convert_state(expert: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Checkpoint `expert.expert.*` tensors, prefix stripped -> our keys; each layer's q/k/v projections are fused
         into `qkv`."""
-        state = STATE_CONVERSION.convert(expert)
+        state = COSMOS3_TEXT_STATE_CONVERSION.convert(expert)
         layers = {key.split(".")[1] for key in state if key.startswith("layers.")}
         for index in layers:
             prefix = f"layers.{index}.attn."

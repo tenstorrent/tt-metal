@@ -9,8 +9,9 @@ Runs in the capture environment (`requirements-capture.txt`, Python 3.12, CPU), 
     python -m models.experimental.alpamayo2_edge.validation.capture_official --out DIR
 
 The official model runs in fp32 with SDPA attention. For the checkpoint and seeded random weights of its shapes, at
-full depth and at one layer, it writes `DIR/<variant>/*.pt` (see `cases.py`), and `DIR/manifest.json` with every
-file's SHA256, the package versions and the checkpoint revision. `cases.py` pins the manifest's SHA256 for the tests
+full depth and at one layer, it writes `DIR/<variant>/*.pt` (see `cases.py`); the prepared inputs and the sampling
+processors' output, shared by every variant, go to `DIR/inputs.pt` and `DIR/processors.pt`, and `DIR/manifest.json`
+holds every file's SHA256, the package versions and the checkpoint revision. `cases.py` pins the manifest's SHA256 for the tests
 and the demo.
 """
 
@@ -44,9 +45,8 @@ from models.experimental.alpamayo2_edge.validation.official import load_official
 from models.experimental.alpamayo2_edge.validation.samples import synthetic_sample
 
 # The flow-sensitivity claim `test_actions_10_steps` skips random weights on: under `cases.FLOW_NOISE` the trained
-# flow keeps its 10-step actions above CHECKPOINT_FLOW_PCC and the random one drops below the tests' PCC floor.
+# flow keeps its 10-step actions above CHECKPOINT_FLOW_PCC and the random one drops below the tests' `cases.PCC`.
 CHECKPOINT_FLOW_PCC = 0.999
-TEST_PCC_FLOOR = 0.99
 
 
 def log(message: str) -> None:
@@ -329,7 +329,7 @@ def check_flow_sensitivity(
     log(f"{name}: {cases.FLOW_NOISE:.1%} per-step velocity noise -> 10-step actions PCC {flow_pcc:.6f}")
     if trained and flow_pcc <= CHECKPOINT_FLOW_PCC:
         raise RuntimeError(f"{name}: the trained flow no longer absorbs the velocity noise")
-    if not trained and flow_pcc >= TEST_PCC_FLOOR:
+    if not trained and flow_pcc >= cases.PCC:
         raise RuntimeError(f"{name}: the random flow is no longer chaotic; test_actions_10_steps can run on it")
 
 

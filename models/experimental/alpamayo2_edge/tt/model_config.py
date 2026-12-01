@@ -25,8 +25,8 @@ PROJECTOR_WEIGHT_DTYPE = ttnn.bfloat16
 # bf8, tt_dit's encoder default, holds every LM gate (README, "Measured accuracy").
 LM_QKV_DTYPE = LINEAR_DTYPE
 LM_FFN_DTYPE = LINEAR_DTYPE
-# bf8. A bf16 head improves the decode logits and removes the one wrong pick that is not a near-tie, for 0.26 GB of
-# DRAM (README, "Decode quality and the lm_head dtype").
+# bf8: a bf16 head tracks the official logits more closely but does not raise the argmax agreement, and costs DRAM
+# (README, "Decode quality and the lm_head dtype").
 LM_HEAD_DTYPE = LINEAR_DTYPE
 
 # --- Action expert and action projections --------------------------------------------------------------------------

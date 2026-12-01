@@ -107,8 +107,7 @@ HF_HOME=/path/to/hf_data HF_HUB_OFFLINE=1 pytest -s \
 - `pcc/test_decode.py`: a 128-step teacher-forced decode.
 - `pcc/test_expert.py`: expert layer 0 and the 28-layer stack over the official prefix cache.
 - `pcc/test_action.py`: the in-proj, the velocity at each of the 10 official steps' inputs, and the 10-step flow.
-- `e2e/test_e2e.py`: the full pipeline: teacher-forced, free-running and two samples; the lm_head dtype
-  measurement runs only with `ALPAMAYO_MEASURE=1`.
+- `e2e/test_e2e.py`: the full pipeline: teacher-forced, free-running and two samples.
 - Host only: `test_official_ports.py` (the host code ported from the official package, against the capture: CoT
   sampling, the in-proj's Fourier features, the Euler integrator, the expert's positions, the action decoder);
   `test_config.py`, `test_inputs.py`, `test_samples.py` and `test_forced_cot.py` (config, the prepared inputs and
@@ -117,7 +116,8 @@ HF_HOME=/path/to/hf_data HF_HUB_OFFLINE=1 pytest -s \
 
 The teacher-forced tests force the same 128-token CoT (`validation/forced_cot.py`: 127 tokens of driving text and
 the anchor) and the same flow noise through the TT path and the official model. The input is
-`synthetic_sample(0)`: 22 uniform-noise frames and a straight 10 m/s history, with S = 3256 prompt tokens and a
+the 16:9 synthetic sample (`validation/samples.py` `synthetic_sample`, seed `cases.SAMPLE_SEED`): 22 uniform-noise
+frames and a straight 10 m/s history, with S = 3256 prompt tokens and a
 3384-row prefix for the expert.
 
 #### The official capture
@@ -126,7 +126,9 @@ The goldens are the official model's outputs, captured once in a separate Python
 package declares Python 3.12, numpy 2 and torch 2.8, which tt-metal's environment does not take, so it never
 enters it. `validation/capture_official.py` runs the official `inference.predict` with the CoT teacher-forced on
 two samples, and the official modules on seeded inputs for the single-block tests, for the checkpoint and the
-random weights, at full depth and at one layer. It writes `.pt` files and a `manifest.json` with every file's
+random weights, at full depth and at one layer; on the checkpoint at full depth it also runs one free-running
+sample, and on every variant it checks the flow-sensitivity claim. It writes `.pt` files and a `manifest.json` with
+every file's
 SHA256; `validation/cases.py` pins the manifest's SHA256, and each file is checked before the tests or the demo's
 `--synthetic` run read it. The capture takes about 35 minutes of CPU time.
 
@@ -171,7 +173,7 @@ cannot see; the trajectory gate is the position error below.
 |---|---|---|
 | Vision block 0 | random input, two windows | 99.9984 % |
 | Projector | random input | 99.9987 % |
-| Vision tower + projector, 16:9 cameras | `synthetic_sample(0)`, 11568 patches | 99.9152 % |
+| Vision tower + projector, 16:9 cameras | the 16:9 synthetic sample, 11568 patches | 99.9152 % |
 | Vision tower + projector, 4:3 cameras | 11904 patches | 99.8806 % |
 | LM ReLU² FFN / layer 0 (S = 3256) | | 99.9989 % / 99.9997 % |
 | LM prefill, last-token logits | official vision embeddings | 99.9770 % (argmax equal) |
@@ -221,8 +223,8 @@ with the same CoT and noise, always occurs at the last waypoint:
 The end-to-end tests assert a max error below **0.12 m**: about twice the 5.77 cm worst error in the table, rounded
 up.
 
-**Decode quality and the lm_head dtype.** These numbers are from the 128-step teacher-forced run, end
-to end. KL is KL(softmax(official / 0.6) ‖ softmax(tt / 0.6)), averaged over the steps. CoT time is warm
+**Decode quality and the lm_head dtype.** These numbers were measured on the 128-step teacher-forced run, end
+to end, with the head built in each dtype. KL is KL(softmax(official / 0.6) ‖ softmax(tt / 0.6)), averaged over the steps. CoT time is warm
 and untraced: prefill plus 128 decode steps, measured on an idle host (the decode loop is host-bound).
 
 | lm_head weights | argmax agreement | decode logits PCC min / mean | KL mean / max (nats) | CoT time |
@@ -240,7 +242,8 @@ The logits come back from the device in bf16, and at these logit magnitudes a bf
   official token 0.03 to 0.13 below the TT argmax. One of them, step 115, is not a near-tie: the official
   top-1 and top-2 are 0.27 apart.
 
-The bf16 head removes the one wrong pick that is not a near-tie at no measurable CoT time, for 0.26 GB of DRAM.
+The bf16 head removes the one wrong pick that is not a near-tie at no measurable CoT time, for 0.26 GB of DRAM, but
+its argmax agreement is no higher, so bf8 stays the default.
 Free-running CoTs can drift from the official ones at near-tie steps, and sampling at temperature 0.6 makes the
 CoT stochastic anyway. Reading the logits back in fp32, or taking the argmax on the device, is the next lever to
 measure.
@@ -401,8 +404,8 @@ revision:
 ### Known limits
 
 - **Batch:** B = 1 is tested end to end, plus a two-sample smoke test (cache repeat, two-row decode,
-  two-row expert). The decode takes B < 8 or a multiple of 8, at most 32 (`nlp_create_qkv_heads_decode`). One
-  prompt per call.
+  two-row expert). The decode takes at most 32 rows (`nlp_create_qkv_heads_decode`), and below 8 or a multiple of
+  8 (the core layout of tt_dit's decode attention). One prompt per call.
 - **Host round trips:** one logits readback per decode step, and two transfers per flow step for the
   Fourier features and the velocity.
 - **Decode is untraced.** No performance work has been done yet.

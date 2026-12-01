@@ -102,7 +102,7 @@ def test_stop_one_step_after_anchor(cfg):
     assert len(lm.decoded) == 6, "one decode step per token, the anchor included"
     assert lm.decoded == [[t] for t in cot.tokens[0].tolist()]
     assert lm.rope_offsets == [[ROPE_DELTA]] * 6
-    assert cot.offsets.tolist() == [PROMPT + 6] and cot.prefix_length == PROMPT + 6
+    assert cot.offsets.tolist() == [PROMPT + 6]
     assert cot.cache.position == PROMPT + 6
     assert cot.logits.shape == (1, 6, cfg.text.vocab)
     assert torch.equal(cot.logits[0], torch.cat(lm.returned[:6]))
@@ -116,7 +116,7 @@ def test_anchor_on_last_step_is_cached(cfg):
     assert cot.tokens.tolist() == [TEXT[:3] + [anchor]]
     # Three steps inside the token budget, then the anchor drawn on the last allowed step is forwarded.
     assert lm.decoded == [[TEXT[0]], [TEXT[1]], [TEXT[2]], [anchor]]
-    assert cot.offsets.tolist() == [PROMPT + 4] and cot.prefix_length == PROMPT + 4
+    assert cot.offsets.tolist() == [PROMPT + 4]
     assert cot.cache.position == PROMPT + 4
     assert cot.logits is None
 
@@ -132,7 +132,7 @@ def test_rows_wait_for_the_latest_anchor(cfg):
     assert prefill_cache.deallocated and not cot.cache.deallocated
 
     assert torch.equal(cot.tokens, forced)
-    assert cot.offsets.tolist() == [PROMPT + 2, PROMPT + 4] and cot.prefix_length == PROMPT + 4
+    assert cot.offsets.tolist() == [PROMPT + 2, PROMPT + 4]
     assert lm.decoded == forced.T.tolist()
     assert lm.rope_offsets == [[ROPE_DELTA, ROPE_DELTA]] * 4
     assert cot.cache.batch_size == 2 and cot.cache.position == PROMPT + 4

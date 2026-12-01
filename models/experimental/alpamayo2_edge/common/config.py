@@ -170,8 +170,8 @@ def validate_supported(cfg: Alpamayo2EdgeConfig) -> None:
 
     Raises:
         ValueError: The flow is guided or not Euler, the expert attends causally, the vision MLP is not tanh GELU,
-            the expert cannot read the LM's KV cache layer for layer, the action tokens are not whole tiles of the
-            cache, or the text EOS is the CoT anchor.
+            the expert cannot read the LM's KV cache layer for layer, or the action tokens are not whole tiles of the
+            cache.
     """
     acfg = cfg.action
     if acfg.use_classifier_free_guidance or acfg.int_method != "euler":
@@ -188,9 +188,6 @@ def validate_supported(cfg: Alpamayo2EdgeConfig) -> None:
     # The expert writes its action rows into the cache with fill_cache, a whole tile at a time.
     if acfg.n_waypoints % 32 != 0:
         raise ValueError(f"the action token count must be a multiple of 32, got {acfg.n_waypoints}")
-    # The CoT sampling bans the text EOS, so the CoT can only end at the anchor.
-    if cfg.tokens.eos == cfg.tokens.future_start:
-        raise ValueError("the text EOS is the CoT anchor")
 
 
 def load_config(model_dir: Path) -> Alpamayo2EdgeConfig:
@@ -202,8 +199,8 @@ def load_config(model_dir: Path) -> Alpamayo2EdgeConfig:
     vlm = raw["vlm_config"]
     vis = vlm["vision_config"]
     llm = vlm["text_config"]
-    expert = raw["expert_config"]
-    expert_dims = expert["expert_update_cfg"]
+    # The official expert is built from `llm_config` alone; the checkpoint's `expert_update_cfg` is not read upstream.
+    expert_llm = raw["expert_config"]["llm_config"]
     ids = raw["traj_ids"]
 
     override = num_layers_override()
@@ -215,10 +212,7 @@ def load_config(model_dir: Path) -> Alpamayo2EdgeConfig:
 
     vision_layers = pick(vis["num_hidden_layers"])
     text_layers = pick(llm["num_hidden_layers"])
-    expert_layers = pick(expert_dims["num_hidden_layers"])
-
-    # The expert's llm_config is overridden by expert_update_cfg for the fields it lists.
-    expert_raw = {**expert["llm_config"], **{k: v for k, v in expert_dims.items() if k != "num_hidden_layers"}}
+    expert_layers = pick(expert_llm["num_hidden_layers"])
 
     cfg = Alpamayo2EdgeConfig(
         vision=VisionConfig(
@@ -233,7 +227,7 @@ def load_config(model_dir: Path) -> Alpamayo2EdgeConfig:
         ),
         projector=ProjectorConfig(hidden=vlm["projector_hidden_size"], out=llm["hidden_size"]),
         text=_text_config(llm, text_layers),
-        expert=_text_config(expert_raw, expert_layers),
+        expert=_text_config(expert_llm, expert_layers),
         action=_action_config(raw),
         tokens=TokenIds(
             future_start=ids["future_start"],

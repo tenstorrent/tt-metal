@@ -2,8 +2,10 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""`make_random_checkpoint`: layout, seeding and init scale of the random weights."""
+"""`make_random_checkpoint`: layout, seeding and init scale of the random weights; and `load_weights`' depth cut,
+which reads the same index."""
 
+import json
 import zlib
 from dataclasses import replace
 
@@ -11,7 +13,7 @@ import pytest
 import torch
 
 from models.experimental.alpamayo2_edge.common.config import load_config
-from models.experimental.alpamayo2_edge.common.weights import load_weights, make_random_checkpoint
+from models.experimental.alpamayo2_edge.common.weights import INDEX_FILE, load_weights, make_random_checkpoint
 
 # Small tensor groups, so the layout check stays cheap.
 PREFIXES = ("vlm.model.projector.", "expert.action_in_proj.", "expert.action_out_proj.")
@@ -56,3 +58,19 @@ def test_random_weights_init_scale(random_dir):
 def test_random_checkpoint_config(cfg, model_dir, random_dir):
     """The random checkpoint carries the checkpoint's config, so the TT model builds the same shapes."""
     assert replace(load_config(random_dir), model_dir=model_dir) == cfg
+
+
+@pytest.mark.parametrize("prefix", ["expert.expert.", "vlm.model.visual."])
+def test_load_weights_num_layers(random_dir, prefix):
+    """Only layers 0 and 1 of the stack load (layers 10 to 19 share their leading digit), and every non-layer
+    tensor still does."""
+
+    def layer(name: str) -> int | None:
+        parts = name.split(".")
+        return int(parts[parts.index("layers") + 1]) if "layers" in parts else None
+
+    names = json.loads((random_dir / INDEX_FILE).read_text())["weight_map"]
+    keep = {name.removeprefix(prefix) for name in names if name.startswith(prefix) and (layer(name) or 0) < 2}
+    loaded = load_weights(random_dir, prefix, num_layers=2)
+    assert set(loaded) == keep
+    assert any(".layers." not in f".{key}" for key in keep), "the prefix has non-layer tensors to keep"
