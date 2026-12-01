@@ -19,7 +19,7 @@
 #include "api/compute/reg_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 
-#include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/all_to_all_matmul_args.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/all_to_all_matmul/device/kernels/all_to_all_matmul_args.hpp"
 
 using namespace all_to_all_matmul;
 

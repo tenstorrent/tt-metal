@@ -22,7 +22,7 @@
 #include "converse_planner.hpp"
 #include "kernels/converse_args.hpp"
 
-namespace ttnn::operations::experimental::ccl::all_to_all_matmul {
+namespace ttnn::operations::experimental::all_to_all_matmul {
 
 using namespace tt::tt_metal;
 // The kernels' arg names, qualified: the forward factory's `using namespace ::all_to_all_matmul` shares the unity TU.
@@ -30,7 +30,7 @@ namespace cv = ::all_to_all_matmul_converse;
 
 namespace {
 
-constexpr const char* kConverseKernelDir = "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/";
+constexpr const char* kConverseKernelDir = "ttnn/cpp/ttnn/operations/experimental/all_to_all_matmul/device/kernels/";
 
 std::string converse_kernel_path(const char* name) { return std::string(kConverseKernelDir) + name; }
 
@@ -455,4 +455,4 @@ WorkloadDescriptor AllToAllMatmulConverseProgramFactory::create_workload_descrip
     return workload;
 }
 
-}  // namespace ttnn::operations::experimental::ccl::all_to_all_matmul
+}  // namespace ttnn::operations::experimental::all_to_all_matmul

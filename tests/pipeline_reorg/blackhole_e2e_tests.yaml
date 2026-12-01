@@ -106,6 +106,18 @@
   team: ttnn
   budget_type: e2e
 
+- id: bh-qb2-ttnn-all-to-all-matmul
+  name: ttnn all_to_all_matmul tests (accuracy, refusals, perf gates)
+  # The whole QuietBox 2 as a 1x4 ring (FABRIC_2D_TORUS_XY): forward, q-stem and converse vs torch references, the
+  # caller-resources contract, and the four device-time gates (real-time profiler, fails only on a regression).
+  cmd: pytest tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul -v --timeout=600
+  skus:
+    bh_quietbox_2:
+      timeout: 20
+  owner_id: U0BCCPS862F # Milan Alimpic
+  team: ttnn
+  budget_type: e2e
+
 # --- unit (fast) ---
 # Fast multi-card legs that the legacy blackhole-multi-card-unit-tests-impl.yaml
 # also runs in post-commit (fast-only: true). Kept in e2e to match the run-count

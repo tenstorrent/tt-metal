@@ -37,7 +37,7 @@
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "all_to_all_matmul_stream.hpp"
-#include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/all_to_all_matmul_args.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/all_to_all_matmul/device/kernels/all_to_all_matmul_args.hpp"
 
 using namespace tt::tt_fabric;
 using namespace all_to_all_matmul;

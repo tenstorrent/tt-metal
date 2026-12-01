@@ -5,9 +5,9 @@
 
 #include "ttnn-nanobind/nanobind_fwd.hpp"
 
-namespace ttnn::operations::experimental::ccl {
+namespace ttnn::operations::experimental {
 
 namespace nb = nanobind;
 void bind_all_to_all_matmul(nb::module_& mod);
 
-}  // namespace ttnn::operations::experimental::ccl
+}  // namespace ttnn::operations::experimental

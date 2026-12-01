@@ -25,7 +25,7 @@
 #include "kernels/all_to_all_matmul_args.hpp"
 #include "ttnn/global_semaphore.hpp"
 
-namespace ttnn::operations::experimental::ccl::all_to_all_matmul {
+namespace ttnn::operations::experimental::all_to_all_matmul {
 
 using tt::tt_metal::CoreCoord;
 using tt::tt_metal::CoreRange;
@@ -63,14 +63,17 @@ std::optional<uint32_t> planner_first_hop_dir(
     const MeshCoordinate& nxt,
     const MeshCoordinate& prv) {
     const auto src_node = mesh_device->get_fabric_node_id(src);
-    const auto dir = tt::tt_fabric::get_eth_forwarding_direction(*mesh_device, src_node, mesh_device->get_fabric_node_id(dst));
+    const auto dir =
+        tt::tt_fabric::get_eth_forwarding_direction(*mesh_device, src_node, mesh_device->get_fabric_node_id(dst));
     if (!dir.has_value()) {
         return std::nullopt;
     }
-    if (dir == tt::tt_fabric::get_eth_forwarding_direction(*mesh_device, src_node, mesh_device->get_fabric_node_id(nxt))) {
+    if (dir ==
+        tt::tt_fabric::get_eth_forwarding_direction(*mesh_device, src_node, mesh_device->get_fabric_node_id(nxt))) {
         return kFwd;
     }
-    if (dir == tt::tt_fabric::get_eth_forwarding_direction(*mesh_device, src_node, mesh_device->get_fabric_node_id(prv))) {
+    if (dir ==
+        tt::tt_fabric::get_eth_forwarding_direction(*mesh_device, src_node, mesh_device->get_fabric_node_id(prv))) {
         return kBwd;
     }
     return std::nullopt;
@@ -93,8 +96,8 @@ std::vector<CoreCoord> planner_place_ports(
             if (l >= ch.links[d].size()) {
                 throw std::out_of_range("all_to_all_matmul: missing link");
             }
-            const CoreCoord eth =
-                tt::tt_fabric::get_forwarding_eth_core(*mesh_device, src, mesh_device->get_fabric_node_id(peer), ch.links[d][l]);
+            const CoreCoord eth = tt::tt_fabric::get_forwarding_eth_core(
+                *mesh_device, src, mesh_device->get_fabric_node_id(peer), ch.links[d][l]);
             const auto closest = tt::tt_metal::experimental::Device::get_closest_worker_to_eth_core(
                 *device, eth, tt::tt_metal::NOC::NOC_1);
             std::optional<std::tuple<uint32_t, size_t, size_t>> best;
@@ -900,7 +903,8 @@ const MeshTopology& mesh_topology(MeshDevice* mesh_device, uint32_t cluster_axis
         const auto src = mesh_device->get_fabric_node_id(coord);
         for (uint32_t d : {kFwd, kBwd}) {
             const MeshCoordinate& peer = d == kFwd ? ch.next : ch.prev;
-            auto li = tt::tt_fabric::get_forwarding_link_indices(*mesh_device, src, mesh_device->get_fabric_node_id(peer));
+            auto li =
+                tt::tt_fabric::get_forwarding_link_indices(*mesh_device, src, mesh_device->get_fabric_node_id(peer));
             if (li.size() > num_links) {
                 li.resize(num_links);
             }
@@ -994,4 +998,4 @@ MeshSemaphoreAddrs forward_semaphore_addrs(const std::vector<uint32_t>& addresse
     return out;
 }
 
-}  // namespace ttnn::operations::experimental::ccl::all_to_all_matmul
+}  // namespace ttnn::operations::experimental::all_to_all_matmul
