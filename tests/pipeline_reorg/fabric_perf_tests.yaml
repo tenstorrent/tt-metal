@@ -49,7 +49,7 @@
   owner_id: U08FXFFH7L0 # Abhishek Agarwal
 
 - name: Fabric ubench - Mux V2 Throughput
-  cmd: 'FABRIC_MUX_V2_THROUGHPUT_UPDATE_GOLDEN=1 TT_METAL_DEVICE_PROFILER=0 pytest -svv tests/tt_metal/microbenchmarks/ethernet/test_fabric_mux_v2_throughput.py && for f in tests/tt_metal/microbenchmarks/ethernet/fabric_mux_v2_throughput_golden_*.csv; do echo "=== GOLDEN BEGIN $f"; cat "$f"; echo "=== GOLDEN END $f"; done'
+  cmd: TT_METAL_DEVICE_PROFILER=0 pytest -svv tests/tt_metal/microbenchmarks/ethernet/test_fabric_mux_v2_throughput.py
   skus:
     wh_llmbox_perf:
       timeout: 45
