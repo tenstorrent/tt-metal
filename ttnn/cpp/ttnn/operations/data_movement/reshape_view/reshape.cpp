@@ -94,7 +94,7 @@ static ttnn::Tensor fill_tile_padding_interleaved(const ttnn::Tensor& tensor, fl
 
 // True if the inner-2D of `shape` is not tile-aligned, i.e. the tiled output has implicit padding lanes.
 static bool has_inner_2d_tile_padding(const ttnn::Shape& shape) {
-    TT_ASSERT(shape.rank() >= 2, "has_inner_2d_tile_padding requires rank >= 2");
+    TT_FATAL(shape.rank() >= 2, "has_inner_2d_tile_padding requires rank at least 2 but rank is {}", shape.rank());
     return (shape[-1] % tt::constants::TILE_WIDTH != 0) || (shape[-2] % tt::constants::TILE_HEIGHT != 0);
 }
 
