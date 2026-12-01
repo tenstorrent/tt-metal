@@ -6643,3 +6643,87 @@ tasks:
     metrics:
       cross_branch_compared_*: '> 0'
       cross_branch_repeat_mismatch_*: == 0
+- id: MB.P9
+  title: 'OWNER 2026-11-30 Phase 1 step 9 (model_bringup): port the batching branch''s steps 3-8 as one batch (op maintenance
+    only) + the 8192 matmul tables keyed by chunk; then accuracy, determinism, the 5120 ladder, cold no-rebuild and the cross-branch
+    records'
+  step: perf
+  role: perf
+  device: true
+  ab_mode: none
+  deps:
+  - MB.P1x
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - ttnn/ttnn/bringup
+  - ttnn/cpp/ttnn/operations
+  - ttnn/cpp/ttnn-nanobind
+  - ttnn/ttnn/__init__.py
+  - ttnn/ttnn/operations
+  - models/demos/common/bringup/agents/bringup-engineer.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MB.P9_report.md
+  brief:
+    prior_work: Batching ledger P1.3-P1.8 (supervision.md 2026-12-01), MB.NC (the model_bringup port pattern), MB.P1 (records
+      mb_p1_*).
+    details: 'Bring to this branch, from dnijemcevic/model_bringup_batching (git show <commit> -- <paths>; adapt only where
+      this branch''s files differ), the op maintenance of Phase 1 steps 3-8, as one batch (as MB.NC did): P1.3 e09eb61a743
+      (MoE fork: #67047 packer drain + 2 NoC drains); P1.4 424d0b20cd7 (core cap the main way: retire nlp_concat_heads / slice_write
+      / nlp_create_qkv_heads, max_grid off data-movement ops, matmuls 11x10, settings / cores text); P1.5a 16f97f77dbd (update_padded_kv_cache
+      re-sync), P1.5b e6ab3789db6 (embedding), P1.5c 580b475f177 (rotary_embedding_indexed); P1.6a 50c8e9fac69 (ring_indexer_score_dsa),
+      P1.6b c6811f77b14 (sparse_sdpa), P1.6c 8e204ab8c6c (topk_large_indices), P1.6d 9babf6954a1 (core caps follow the matmul
+      kernels: at most 110 cores run matmul at the same time), P1.7 63a5a3cc99f (MoE fork onto main''s moe_block: this branch''s
+      fork has 3 options, take the same rebase with its own options), P1.8 afa3196b270 (native C++ ports / prepared-program
+      removal: only the programs this branch''s shipped path runs, e.g. the load-time zero-fill, via native_migrate per NATIVE_PORT_RULES.md,
+      its own checkout created and removed; the packed ones do not exist here; remove the prepared-program mechanism the same
+      way). NOT packed-serving items (no high_bw_all_gather fork here: skip P1.5d; no PACKED_* switches). ALSO: the 8192 matmul
+      tables GALAXY256 / GMM256 and MM_TUNED256 (on for 256-rows-a-chip chunks), keyed by chunk exactly as the batching branch
+      (P1.2 / FIX.45), so both branches run the same configs at 8192; this branch''s 5120 path must not change (the 5120 records
+      stay bit-identical to MB.P1''s unless a ported op change explains it). Check at op / layer level while porting (each
+      fork''s model cases, layer records); one full load in the gate.
+
+
+      Phase 1 rules (owner 2026-11-30, binding; plan: /home/dnijemcevic/handoff_20261130/PHASE1_PLAN.md): be as up to date
+      with main as possible; NO upstream PRs; forks stay forks; no di/dt or core-cap hardware measurements; the single-request
+      path must not be affected by any batching change; op maintenance only. Check correctness at op level or per layer wherever
+      possible (a model load only where the gate below needs it); every device run through the resident runner (README section
+      5) or scripts/run_safe_pytest.sh; no fork regression suites on the 8x4 (only the tests you add + the gate); new kernels:
+      bounded waits, every semaphore signalled, smallest shape first. PERFORMANCE: the ladder must not get worse than the
+      previous step (judged by device ms per rung, slowest chip; the overseer compares with models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/overseer_tools/phase1_compare.py).
+      Every Python-built op stays prepared (ttnn.bringup.prepare_program / run_prepared). Rebuild after C++ changes: cmake
+      --build build --target install.'
+  gate:
+    cmd: BRINGUP_CHUNK=5120 CROSS_LABEL=mb_p9_5120 CROSS_REF_LABEL=mb_p1_5120 scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_RUNG=last scripts/run_safe_pytest.sh --run-all
+      --no-precompile models/demos/common/bringup/tests/test_ladder.py && BRINGUP_CHUNK=5120 DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode SKIP_POS=51200,131072,139264,262144,524288,786432,1024000 scripts/run_safe_pytest.sh --run-all
+      --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py && BRINGUP_CHUNK=5120 DS41_ENGRAM_TABLE=resident
+      BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+    metrics:
+      cross_branch_compared_*: '> 0'
+      cross_branch_repeat_mismatch_*: == 0
+      err_layer_L*: <= limit
+      err_state_*_L*: <= limit
+      err_final_hidden: <= limit
+      top5_overlap: '>= limit'
+      steady_tok_s_p*: '> 0'
+      program_builds_after_warmup_serving*: == 0
+      ids_uploads_per_chunk*: == 0
+  precheck: false
+- id: MB.P9x
+  title: 'MB.P9''s 8192 half: the cross-branch record at 8192 (MM_TUNED256 on)'
+  step: perf
+  device: true
+  ab_mode: none
+  deps:
+  - MB.P9
+  brief:
+    details: 'Measurement only: the cross-branch tool at BRINGUP_CHUNK=8192 with the shipped defaults (label mb_p9_8192).'
+  gate:
+    cmd: BRINGUP_CHUNK=8192 CROSS_LABEL=mb_p9_8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py
+    metrics:
+      cross_branch_compared_*: '> 0'
+      cross_branch_repeat_mismatch_*: == 0

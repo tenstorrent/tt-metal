@@ -787,3 +787,7 @@
 - 22:4x MB.P1: my ledger error (role test may write only its tests: key, not paths) -> attempt 1 stopped with evidence, attempt 2 aborted; role -> perf (validate: valid), OV-59 closed; resume --attempts 3.
 - 23:06 MB.P1 PASS -> e4c6f32085a, ACCEPTED: 5120 baseline err_final_hidden 0.1339 / 0.2422, top-5 1.0, determinism 0.0, cold no-rebuild 0; device vs MB.EHL -0.3..+0.4 ms at every rung (no regression). tests/test_cross_branch.py: 91 entries (every layer output + served record), repeats equal; record mb_p1_5120. MB.P1x (8192 record) next.
 - 23:13 MB.P1x PASS -> b2e4ad3e2f4: 8192 record mb_p1_8192 (91 entries, repeats equal). Step 1 done on model_bringup. Switching to batching for P1.2 .. P1.8.
+- 12:4x (model_bringup) switched for step 9; rebuilt, import OK. Framework rule edits taken from batching (SKILL.md,
+  bringup-engineer.md rule 18 + native-C++ rule, perf_guide.md; identical otherwise). QUEUED MB.P9 (port P1.3-P1.8 incl.
+  P1.6d, the thin MoE fork, the 8192 tables keyed by chunk; gate: record mb_p9_5120 vs mb_p1_5120, accuracy rung last,
+  5120 ladder, cold no-rebuild) and MB.P9x (record mb_p9_8192). Note with the batching decisions. validate: valid.

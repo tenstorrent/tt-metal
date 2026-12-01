@@ -634,6 +634,21 @@ notes:
     to perf; nothing for the agent to change'
   closed: '2026-11-30T22:38:08'
   why_closed: the role was fixed in tasks.yaml (test -> perf); the agent writes the cross-branch tool as briefed
+- id: OV-60
+  tasks:
+  - MB.P9
+  status: open
+  t: '2026-12-01T12:25:00'
+  text: 'Overseer + owner decisions 2026-12-01 for this port (from the batching ledger): (1) MoE fork: keep a THIN fork
+    rebased on main''s experimental/moe_block exactly as batching P1.7 63a5a3cc99f did (results/P1.7_report.md there: final
+    delta table); minimize deltas vs main (take main''s mechanism wherever it exists: main''s int32 snap #67449, main''s
+    drains; drop the whole-op set_max_grid: main''s plan keeps matmul cores <= 110); #67450 down_banks_nearest default OFF
+    (cache rebuild would not fit /scratch); keep weights_nk, split rows 6208 B, x_min_piece_bytes if it still wins; this
+    branch''s fork has its own options: keep those it uses. (2) Core rule (owner, binding): AT MOST 110 CORES RUN MATMUL
+    AT THE SAME TIME; nothing else is capped; a fused op caps only its matmul cores (agents/bringup-engineer.md rule 18):
+    port P1.6d 9babf6954a1. (3) No prepared programs: Python-built programs become native C++ (P1.8 afa3196b270): remove
+    the prepared-program mechanism here too. (4) The 5120 single path must stay bit-identical to MB.P1''s records unless
+    a ported op change explains it (report each).'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
