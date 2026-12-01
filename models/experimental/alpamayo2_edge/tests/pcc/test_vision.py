@@ -15,6 +15,7 @@ from models.experimental.alpamayo2_edge.validation.cases import PCC
 from models.experimental.alpamayo2_edge.tests.capture import load
 from models.experimental.alpamayo2_edge.common.vision import vision_cu_seqlens
 from models.experimental.alpamayo2_edge.tt.vision import (
+    POS_EMBED_KEY,
     TtProjector,
     TtVisionTower,
     identity_rope,
@@ -30,7 +31,9 @@ def test_vision_block(device, cfg, model_dir, blocks):
     """Block 0 over two images whose windows are not tile-aligned: a 20x36 grid and a 14x26 grid."""
     golden = blocks["vision_block"]
     rows = cases.BLOCK_CU_SEQLENS[-1]
-    state = TtVisionTower.convert_state(load_weights(model_dir, "vlm.model.visual.", num_layers=1), projector={})
+    visual = load_weights(model_dir, "vlm.model.visual.", num_layers=1)
+    visual.pop(POS_EMBED_KEY)
+    state = TtVisionTower.convert_state(visual, projector={})
     block = vision_block(cfg.vision, device=device)
     block.load_torch_state_dict(substate(state, "blocks.0"))
     out = block.forward(

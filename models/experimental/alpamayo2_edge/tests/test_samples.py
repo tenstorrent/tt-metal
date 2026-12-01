@@ -2,8 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""`validation/samples.py`: the camera frames `prepare_inputs.py` reads for the demo, and the straight ego history of
-the synthetic sample and of `prepare_inputs.py`'s default."""
+"""`validation/samples.py`: the camera frames `prepare_inputs.py` reads for the demo, and the synthetic sample's
+straight ego history."""
 
 import numpy as np
 from PIL import Image

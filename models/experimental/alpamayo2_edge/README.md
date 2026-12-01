@@ -99,9 +99,9 @@ HF_HOME=/path/to/hf_data HF_HUB_OFFLINE=1 pytest -s models/experimental/alpamayo
 HF_HOME=/path/to/hf_data HF_HUB_OFFLINE=1 pytest -s \
     "models/experimental/alpamayo2_edge/tests/e2e/test_e2e.py::test_e2e_teacher_forced"
 ```
-- Every block and end-to-end test compares against a capture of the official NVlabs model (fp32, SDPA, on the host) with a PCC
-  floor of 0.99; the action-path gates also require a concordance correlation (CCC) of 0.99, and the trajectory
-  gate is a position error (see [Measured accuracy](#measured-accuracy)).
+- Every block and end-to-end test compares against a capture of the official NVlabs model (fp32, SDPA, on the
+  host) with a PCC floor of 0.99; the action-path gates also require a concordance correlation (CCC) of 0.99, and
+  the trajectory gate is a position error (see [Measured accuracy](#measured-accuracy)).
 - `pcc/test_vision.py`: vision block 0, the projector, and the tower at 16:9 and 4:3.
 - `pcc/test_text.py`: the LM's ReLU² FFN, layer 0, prefill logits and K/V, and the cache's host load, repeat and
   size checks.
