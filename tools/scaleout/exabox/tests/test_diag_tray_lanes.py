@@ -27,6 +27,7 @@ def readback(rows, cols, lanes):
     for ax in (0, 1):
         for i in chips:
             for si, sr, sc in tl.gather_senders(i, rows, cols, ax):
+                assert 0 <= sr < rows and 0 <= sc < cols
                 if chips[i - i % n + table[sr][sc]] != chips[si]:
                     raise AssertionError(f"chip {i}: sender {si} is not the chip the pattern ({sr}, {sc}) names")
                 out.append((i, si, ax))

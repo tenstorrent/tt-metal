@@ -24,13 +24,16 @@ import sys
 TRAYS = (1, 2, 3, 4)
 FULL = ("heavy", "h3", "mm", "sfpu", "dram", "pcie")
 
-# name: what it does, the evidence, chunk minutes, forced quiet after each chunk (s), hi parts, lo parts, chunk_load.py
-# argument overrides. Try order: the shape the notes point to first, the cold start (run.sh-like, H3 never dropped
-# there) last.
+# name: what it does, why it should drop a weak tray, chunk minutes, forced quiet after each chunk (s), hi parts, lo
+# parts, chunk_load.py argument overrides. Try order: the shape most like a real workload's load first, the cold start
+# (run.sh-like control) last.
 SHAPES = {
     "h3-replay": dict(
         what="each tray on its own: matmul+CCL ~1-3 s, busy-clock CCL+DRAM+PCIe ~1.5-5 s, seeded random phase per tray",
-        why="trays that swing between high and low load out of phase for minutes keep re-stepping a supply that is already loaded",
+        why=(
+            "trays that swing between high and low load out of phase for minutes keep re-stepping a supply that is "
+            "already loaded"
+        ),
         chunks="12",
         gap=10,
         hi=("heavy", "h3", "mm", "sfpu"),
@@ -48,7 +51,10 @@ SHAPES = {
     ),
     "imbalance": dict(
         what="the named tray at matmul while the other three stay at busy-clock CCL+DRAM+PCIe, swapped every 3 s",
-        why="one tray at high load while most others sit at low load stresses that tray's supply with the rest of the box unloaded",
+        why=(
+            "one tray at high load while most others sit at low load stresses that tray's supply with the rest of the "
+            "box unloaded"
+        ),
         chunks="12",
         gap=10,
         hi=("heavy", "mm", "sfpu"),
@@ -126,7 +132,7 @@ class Shape:
         return {tr: "hi" for tr in self.trays}  # weights, cold-full: one state
 
     def parts(self, t, parts=FULL):
-        """{part: None (every loaded tray) or a tuple of trays (some only)} for the parts that run on any tray at t s."""
+        """{part: None (every loaded tray) or a tuple of trays (some only)} for the parts running on any tray at t s."""
         st = self.state(t)
         out = {}
         for p in parts:
