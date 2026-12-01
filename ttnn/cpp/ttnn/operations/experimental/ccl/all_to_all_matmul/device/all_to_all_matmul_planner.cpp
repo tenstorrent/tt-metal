@@ -193,6 +193,102 @@ using Entry = std::pair<uint32_t, uint32_t>;                     // (j, t)
 using ChipCore = std::pair<MeshCoordinate, CoreCoord>;
 using ChipHead = std::pair<MeshCoordinate, uint32_t>;
 
+// Every (chip, direction, link) port's sends, ports in send_order: link l carries the heads j with j % L == l to
+// the destinations its direction routes (nearest first), `run` heads per destination at a time.
+void plan_sends(
+    const MeshTopology& topo,
+    const std::vector<MeshCoordinate>& chip_order,
+    uint32_t Hl,
+    size_t run,
+    std::map<SendKey, std::vector<Entry>>& sends,
+    std::vector<SendKey>& send_order) {
+    const uint32_t G = topo.G;
+    const uint32_t L = topo.num_links;
+    for (const auto& coord : chip_order) {
+        const ChipRoute& ch = topo.chips.at(coord);
+        const uint32_t p = ch.p;
+        for (uint32_t d : {kFwd, kBwd}) {
+            std::vector<uint32_t> dests;
+            for (uint32_t t = 0; t < G; ++t) {
+                if (ch.route[t] >= 0 && static_cast<uint32_t>(ch.route[t]) == d) {
+                    dests.push_back(t);
+                }
+            }
+            auto dest_key = [&](uint32_t t) {
+                const uint32_t hops = std::min((t + G - p) % G, (p + G - t) % G);
+                return std::make_pair(hops, t);
+            };
+            std::sort(dests.begin(), dests.end(), [&](uint32_t a, uint32_t b) { return dest_key(a) < dest_key(b); });
+            for (uint32_t l = 0; l < L; ++l) {
+                std::vector<uint32_t> heads;
+                for (uint32_t j = l; j < Hl; j += L) {
+                    heads.push_back(j);
+                }
+                std::vector<Entry> ents;
+                for (size_t r0 = 0; r0 < heads.size(); r0 += run) {
+                    const size_t r1 = std::min(heads.size(), r0 + run);
+                    for (uint32_t t : dests) {
+                        for (size_t i = r0; i < r1; ++i) {
+                            ents.emplace_back(heads[i], t);
+                        }
+                    }
+                }
+                const SendKey key{coord, d, l};
+                sends[key] = std::move(ents);
+                send_order.push_back(key);
+            }
+        }
+    }
+}
+
+// A late head's rows cut into up to kTailMsplitPieces pieces of whole ms_sbh-row subblocks: [r0, r1) per piece. None
+// when that is one piece (no helper would take any rows) or a piece holds less than one packet of tiles.
+std::vector<std::pair<uint32_t, uint32_t>> planner_msplit_rows(
+    uint32_t block_m, uint32_t ms_sbh, uint32_t Kt, uint32_t packet_tiles) {
+    std::vector<std::pair<uint32_t, uint32_t>> m_rows;
+    const uint32_t units = block_m / ms_sbh;
+    const uint32_t pieces = std::min(kTailMsplitPieces, units);
+    if (pieces < 2) {
+        return m_rows;
+    }
+    uint32_t u0 = 0;
+    for (uint32_t i = 0; i < pieces; ++i) {
+        const uint32_t u1 = u0 + (units / pieces) + (i < units % pieces ? 1 : 0);
+        m_rows.emplace_back(u0 * ms_sbh, u1 * ms_sbh);
+        u0 = u1;
+    }
+    for (const auto& [r0, r1] : m_rows) {
+        if ((r1 - r0) * Kt < packet_tiles) {
+            return {};
+        }
+    }
+    return m_rows;
+}
+
+// Ready signals: each destination g of port (coord, d, l) is told to the port on that destination that routes back
+// to coord on link l: (target coord, back, l) -> [(source coord, d, l, g)].
+std::map<SendKey, std::vector<std::tuple<MeshCoordinate, uint32_t, uint32_t, uint32_t>>> plan_readies(
+    const MeshTopology& topo,
+    const std::vector<SendKey>& send_order,
+    const std::map<SendKey, std::vector<uint32_t>>& data_dests) {
+    std::map<SendKey, std::vector<std::tuple<MeshCoordinate, uint32_t, uint32_t, uint32_t>>> ready_out;
+    for (const auto& key : send_order) {
+        ready_out[key];
+    }
+    for (const auto& key : send_order) {
+        const auto& [coord, d, l] = key;
+        const ChipRoute& ch = topo.chips.at(coord);
+        const auto& dests = data_dests.at(key);
+        for (uint32_t g = 0; g < dests.size(); ++g) {
+            const MeshCoordinate& tc = ch.grp[dests[g]];
+            const int32_t back = topo.chips.at(tc).route[ch.p];
+            TT_FATAL(back >= 0, "all_to_all_matmul: no route back to chip position {}", ch.p);
+            ready_out.at(SendKey{tc, static_cast<uint32_t>(back), l}).emplace_back(coord, d, l, g);
+        }
+    }
+    return ready_out;
+}
+
 Plan build_plan(const MeshTopology& topo, const PlanInputs& in) {
     using tt::constants::TILE_HEIGHT;
     using tt::constants::TILE_WIDTH;
@@ -279,41 +375,7 @@ Plan build_plan(const MeshTopology& topo, const PlanInputs& in) {
     // ---- sends: (coord, d, l) -> [(j, t)] ----
     std::map<SendKey, std::vector<Entry>> sends;
     std::vector<SendKey> send_order;
-    for (const auto& coord : chip_order) {
-        const ChipRoute& ch = topo.chips.at(coord);
-        const uint32_t p = ch.p;
-        for (uint32_t d : {kFwd, kBwd}) {
-            std::vector<uint32_t> dests;
-            for (uint32_t t = 0; t < G; ++t) {
-                if (ch.route[t] >= 0 && static_cast<uint32_t>(ch.route[t]) == d) {
-                    dests.push_back(t);
-                }
-            }
-            auto dest_key = [&](uint32_t t) {
-                const uint32_t hops = std::min((t + G - p) % G, (p + G - t) % G);
-                return std::make_pair(hops, t);
-            };
-            std::sort(dests.begin(), dests.end(), [&](uint32_t a, uint32_t b) { return dest_key(a) < dest_key(b); });
-            for (uint32_t l = 0; l < L; ++l) {
-                std::vector<uint32_t> heads;
-                for (uint32_t j = l; j < Hl; j += L) {
-                    heads.push_back(j);
-                }
-                std::vector<Entry> ents;
-                for (size_t r0 = 0; r0 < heads.size(); r0 += run) {
-                    const size_t r1 = std::min(heads.size(), r0 + run);
-                    for (uint32_t t : dests) {
-                        for (size_t i = r0; i < r1; ++i) {
-                            ents.emplace_back(heads[i], t);
-                        }
-                    }
-                }
-                const SendKey key{coord, d, l};
-                sends[key] = std::move(ents);
-                send_order.push_back(key);
-            }
-        }
-    }
+    plan_sends(topo, chip_order, Hl, run, sends, send_order);
 
     // ---- cores ----
     const std::vector<CoreCoord>& compute_cells = topo.compute_cells;
@@ -392,26 +454,9 @@ Plan build_plan(const MeshTopology& topo, const PlanInputs& in) {
     // ---- M-split row pieces ----
     const uint32_t bn_split = (num_n_blocks == 1 && block_n % 2 == 0) ? block_n / 2 : block_n;
     const uint32_t ms_sbh = planner_subblock(block_m, bn_split, in.fp32_dest_acc_en).first;
-    std::vector<std::pair<uint32_t, uint32_t>> m_rows;
-    const uint32_t ms_units = block_m / ms_sbh;
-    const uint32_t ms_pieces = std::min(kTailMsplitPieces, ms_units);
-    // A head's rows in one piece is no split: no helper takes any of them, so plan none (and keep block_n whole).
-    if (ms_heads > 0 && ms_pieces >= 2 && pack) {
-        const uint32_t units = ms_units;
-        const uint32_t pieces = ms_pieces;
-        uint32_t u0 = 0;
-        for (uint32_t i = 0; i < pieces; ++i) {
-            const uint32_t u1 = u0 + (units / pieces) + (i < units % pieces ? 1 : 0);
-            m_rows.emplace_back(u0 * ms_sbh, u1 * ms_sbh);
-            u0 = u1;
-        }
-        for (const auto& [r0, r1] : m_rows) {
-            if ((r1 - r0) * Kt < packet_tiles) {
-                m_rows.clear();
-                break;
-            }
-        }
-    }
+    const std::vector<std::pair<uint32_t, uint32_t>> m_rows =
+        ms_heads > 0 && pack ? planner_msplit_rows(block_m, ms_sbh, Kt, packet_tiles)
+                             : std::vector<std::pair<uint32_t, uint32_t>>{};
 
     // ---- tail split plan per chip ----
     using SplitPlan = std::vector<std::pair<uint32_t, CoreCoord>>;                               // h -> helper
@@ -640,21 +685,7 @@ Plan build_plan(const MeshTopology& topo, const PlanInputs& in) {
     plan.all_port_cores = planner_rects(topo.port_cells);
 
     // ---- readies: (target coord, back, l) -> [(source coord, (d, l), g)] ----
-    std::map<SendKey, std::vector<std::tuple<MeshCoordinate, uint32_t, uint32_t, uint32_t>>> ready_out;
-    for (const auto& key : send_order) {
-        ready_out[key];
-    }
-    for (const auto& key : send_order) {
-        const auto& [coord, d, l] = key;
-        const ChipRoute& ch = topo.chips.at(coord);
-        const auto& dests = data_dests.at(key);
-        for (uint32_t g = 0; g < dests.size(); ++g) {
-            const MeshCoordinate& tc = ch.grp[dests[g]];
-            const int32_t back = topo.chips.at(tc).route[ch.p];
-            TT_FATAL(back >= 0, "all_to_all_matmul: no route back to chip position {}", ch.p);
-            ready_out.at(SendKey{tc, static_cast<uint32_t>(back), l}).emplace_back(coord, d, l, g);
-        }
-    }
+    const auto ready_out = plan_readies(topo, send_order, data_dests);
 
     // ---- per chip ----
     std::map<MeshCoordinate, uint32_t> rope_groups_to;  // q-stem: rope groups landing on each chip
