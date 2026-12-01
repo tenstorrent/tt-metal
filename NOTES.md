@@ -1,4 +1,29 @@
-# t1104 notes (learned latent upscaler on the device)
+# Task 1104 notes
+
+## State at 12:23 PST 12-01 (run 4012): LANDED, one small fix commit not landed
+
+- Landed: 131ab76fe28e on ltx-rt at 12:13 PST 12-01 (`ttp push --detach`, marker
+  tt-project/state/pushes/t1104-20261201-200955-1094721.json). `landed:` note sent. The ONE sulphur note is sent
+  (id c51fc0c0c5c1005d, 12:14 PST): never send it again.
+- The three reports (device time and parity; shimmer by the rule; the landing) are queued with `ttp notify`.
+  o379 progress recorded 12:18 PST.
+- Result folder is complete: /home/smarton/fasth3/private/fine-noise/two-pass-upscaler/ (RULE.txt, TABLE.txt,
+  index.html, clips/, pairs/, ghost stills).
+- Fix commit 3158c263a249 on branch ttp/t1104-h3-two-pass-the-learned-latent-upscaler-land (one commit over
+  ltx-rt), the same change on this branch: a learned request the mesh cannot split (latent frames not a multiple
+  of 8, a latent height not a multiple of 4) is refused before the low-res forwards, not after them
+  (`LatentUpscaler.check_split`, asked in `_denoise_lowres`), and the `_learned_upscale` docstring is reworded.
+  77 host tests pass (the new test fails on 131ab76fe28e: the stand-in forwards run, then the upscale is reached).
+  NOT landed, and no device run on it: all three device jobs are used (942, 951, 955).
+  `ttp checks --target origin/ltx-rt` on it did NOT run: at 12:20 PST the host had a power cycle pending
+  (chip index 4 off the bus). Next step, if this fix is to land from here: run the checks, one learned request and
+  one default clip on its head (one 600 s blx04 job), then `ttp push --detach` from the -land branch.
+- The ponytail lane on 131ab76fe28e gave two block findings: (1) "normalises twice": false, task 1037 measured that
+  the workflow node normalises the denoiser's latent (tt-project/t1037/NOTES.md lines 16-24) and device parity is
+  0.9999; only the docstring was misleading. (2) the late refusal: real, fixed by 3158c263a249.
+- Not run: the like-for-like second pass on data/t1104/port/dev-up-*.npy; any 26-row or 30-row upscale (a separate
+  task lifts the row limit, based on this head); task 1101's shortened arms with the device upscaler.
+
 
 State at 10:57 PST 12-01:
 - Spike passed (blx04 job 942): block 10.17 ms at 48x84, 4.79 ms at 32x56; conv over frames 8.31 / 4.57 ms.
