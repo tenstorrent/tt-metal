@@ -17,6 +17,7 @@ struct TsDataStamp {
     uint32_t low;
 };
 
+// One clock read shared by a group of markers, so the host sees them as one capture.
 inline __attribute__((always_inline)) TsDataStamp ts_data_stamp() {
 #if defined(ARCH_QUASAR)
     const uint64_t now = quasar_read_wall_clock_64();
@@ -33,11 +34,7 @@ inline __attribute__((always_inline)) TsDataStamp ts_data_stamp() {
 inline __attribute__((always_inline)) void put_ts_data(
     uint32_t& w, TsDataStamp stamp, uint32_t id, uint32_t value_high, uint32_t value_low) {
     auto& data = profiler_data_buffer[myRiscID].data;
-    data[w] =
-        PROFILER_MARKER_VALID |
-        ((get_const_id(id, PacketTypes::TS_DATA) & PROFILER_MARKER_TIMER_ID_MASK) << PROFILER_MARKER_TIMER_ID_SHIFT) |
-        stamp.high;
-    data[w + 1] = stamp.low;
+    mark_time_at_index_with_stamp(w, get_const_id(id, PacketTypes::TS_DATA), stamp.high, stamp.low);
     data[w + 2] = value_high;
     data[w + 3] = value_low;
     w += TS_DATA_MARKER_WORDS;
