@@ -47,7 +47,7 @@ struct AllToAllMatmulParams {
 
 struct AllToAllMatmulInputs {
     // (B, Hl, S, K), bf16 TILE DRAM interleaved; q-stem mode: (1, 1, S, Hl * (K + R)), DRAM or L1 interleaved;
-    // converse: (1, H, T, L) bf16 ROW_MAJOR DRAM interleaved (all heads, this chip's tokens)
+    // converse: (1, H, T, L) bf16 ROW_MAJOR, DRAM or L1 interleaved (all heads, this chip's tokens)
     const Tensor& input;
     const Tensor& weight;  // (1, H, K, N), replicated, TILE interleaved
     // Landing scratch (height-sharded L1 over the compute cores, scratch_spec in the planner header): the caller's,
