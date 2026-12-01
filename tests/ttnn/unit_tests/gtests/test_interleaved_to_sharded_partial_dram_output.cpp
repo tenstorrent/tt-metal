@@ -59,7 +59,8 @@ TEST_F(InterleavedToShardedPartialDramOutputTest, HeightShardedDramOutputMatches
 
     const auto cache_entries_before = device_->num_program_cache_entries();
     std::vector<Tensor> outputs;
-    for (uint32_t slice_index = 0; slice_index < num_slices; ++slice_index) {
+    outputs.reserve(num_slices);
+for (uint32_t slice_index = 0; slice_index < num_slices; ++slice_index) {
         outputs.push_back(ttnn::prim::interleaved_to_sharded_partial(
             input, grid, shard_spec, num_slices, slice_index, output_mem_config, DataType::BFLOAT16));
     }
