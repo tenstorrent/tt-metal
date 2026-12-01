@@ -467,7 +467,7 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTransposeWHInt32) {
     }
 }
 
-// reconfig_data_format_srca on a to-dest DFB (#63025); the old check only halts unpack under LLK asserts.
+// reconfig_data_format_srca on a to-dest DFB; only fails through LLK_ASSERT.
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTransposeWHFloat32ReconfigSrcA) {
     for (const bool dst_full_sync_en : {false, true}) {
         SCOPED_TRACE(dst_full_sync_en ? "dst_full_sync_en=true (SyncFull)" : "dst_full_sync_en=false (SyncHalf)");

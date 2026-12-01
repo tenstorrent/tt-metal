@@ -108,7 +108,7 @@ inline void llk_unpack_A_init_route(
                     "Quasar unpack-to-dest broadcast operand width must match the DEST width");
                 _llk_unpack_unary_broadcast_operands_to_dest_init_<BType>(bfd_id);
             } else {
-                _llk_unpack_unary_broadcast_operands_init_<p_unpacr::UNP_B, BType, DST_ACCUM_MODE, false, acc_to_dest>(
+                _llk_unpack_unary_broadcast_operands_init_<p_unpacr::UNP_B, BType, DST_ACCUM_MODE, acc_to_dest>(
                     bfd_id, 1 /*num_tiles*/);
             }
         }

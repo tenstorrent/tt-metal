@@ -516,7 +516,7 @@ unit_tests_llk:
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
-  # Reconfig on a to-dest DFB (#63025) only fails through LLK_ASSERT, so run it with LLK asserts on.
+  # Reconfig on a to-dest DFB only fails through LLK_ASSERT, so run it with LLK asserts on.
   - filter: "*ReconfigSrcA"
     config: 1x3
     env:
