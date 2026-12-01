@@ -1,0 +1,138 @@
+2026-12-01 21:12:17.468 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/jameslee/.cache/ttnn,model_cache_path=/home/jameslee/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,matmul_model_config=false,matmul_model_path=,std::nullopt}
+2026-12-01 21:12:18.376 | INFO     | models.tt_dit.tests.conftest:<module>:54 - Setting torch num_threads to 64
+============================= test session starts ==============================
+platform linux -- Python 3.10.19, pytest-9.0.3, pluggy-1.6.0 -- /home/jameslee/tt-metal/python_env/bin/python3
+cachedir: .pytest_cache
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /home/jameslee/tt-metal
+configfile: pytest.ini
+plugins: dash-2.15.0, anyio-4.15.1, split-0.11.0, cov-7.0.0, benchmark-5.2.3, github-actions-annotate-failures-0.3.0, repeat-0.9.4, timeout-2.4.0
+timeout: 300.0s
+timeout method: signal
+timeout func_only: False
+collecting ... 2026-12-01 21:12:19.982 | WARNING  | tt_py_test_utils_common.perf.benchmarking_utils:<module>:19 - Skipping import of pydantic_models for benchmarking since not running in CI environment
+collected 12 items / 8 deselected / 4 selected
+
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp8-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_uc6_kernels.py[0m  [1mtest_scratch_vsa_uc6_kernels[0m  [2m(wormhole_b0, sparse_all_s0.99_qbpp8, wh4x8_fsdp1)[0m
+
+2026-12-01 21:12:20.174 | info     |          Device | Opening user mode device driver (tt_cluster.cpp:258)
+2026-12-01 21:12:20.174 | info     |             UMD | Cluster constructor started. (cluster.cpp:446)
+2026-12-01 21:12:20.189 | info     |             UMD | Creating TopologyDiscovery for architecture: wormhole_b0 (topology_discovery.cpp:145)
+2026-12-01 21:12:20.189 | info     |             UMD | Starting topology discovery. (topology_discovery.cpp:162)
+2026-12-01 21:12:23.255 | info     |             UMD | Established firmware bundle version: 19.10.0 (topology_discovery.cpp:686)
+2026-12-01 21:12:23.286 | info     |             UMD | Completed topology discovery. (topology_discovery.cpp:167)
+2026-12-01 21:12:23.365 | info     |             UMD | Opening local chip ids/PCIe ids: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}/[16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7] and remote chip ids {} (cluster.cpp:186)
+2026-12-01 21:12:23.380 | info     |             UMD | IOMMU: disabled (cluster.cpp:160)
+2026-12-01 21:12:23.380 | info     |             UMD | KMD version: 2.9.0 (cluster.cpp:163)
+2026-12-01 21:12:23.380 | info     |             UMD | Cluster constructor completed. (cluster.cpp:908)
+2026-12-01 21:12:23.398 | info     |             UMD | Starting devices in cluster (cluster.cpp:1509)
+2026-12-01 21:12:25.245 | info     |             UMD | Starting devices in cluster completed. (cluster.cpp:1518)
+2026-12-01 21:12:25.251 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:12:25.251 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:12:25.420 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 21:12:25.420 | info     |           Metal | Fabric config changed from FabricConfig::DISABLED to FabricConfig::FABRIC_1D_RING, reinitializing control plane (metal_env.cpp:495)
+2026-12-01 21:12:25.420 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:12:25.420 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:12:25.760 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 21:12:25.924 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 21:12:25.924 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 21:12:26.686 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 21:13:10.747 | info     |    BuildKernels | compiled sparse_ring_sdpa/3603580693513340816/ in 1213 ms (build.cpp:1177)
+2026-12-01 21:13:10.945 | info     |    BuildKernels | compiled sparse_ring_sdpa/3603580693513340816/ in 1410 ms (build.cpp:1177)
+2026-12-01 21:13:10.999 | info     |    BuildKernels | compiled sparse_ring_sdpa/3603580693513340816/ in 1465 ms (build.cpp:1177)
+2026-12-01 21:13:14.193 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_uc6_kernels:test_scratch_vsa_uc6_kernels:205 - RESULT variant=sparse_all_s0.99_qbpp8 op_ms=445.08 min=444.95 max=445.17 rows/dev=30080 q64k512 exempt=0 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.0102 kept_token_frac~=nan per_dev_min/max=247912/247913
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp6-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_uc6_kernels.py[0m  [1mtest_scratch_vsa_uc6_kernels[0m  [2m(wormhole_b0, sparse_all_s0.99_qbpp6, wh4x8_fsdp1)[0m
+
+2026-12-01 21:13:14.540 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 21:13:14.540 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:13:14.540 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:13:14.831 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 21:13:14.952 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 21:13:14.952 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 21:13:15.088 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 21:14:00.693 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_uc6_kernels:test_scratch_vsa_uc6_kernels:205 - RESULT variant=sparse_all_s0.99_qbpp6 op_ms=445.05 min=444.86 max=445.12 rows/dev=30080 q64k512 exempt=0 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.0102 kept_token_frac~=nan per_dev_min/max=247912/247913
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp4-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_uc6_kernels.py[0m  [1mtest_scratch_vsa_uc6_kernels[0m  [2m(wormhole_b0, sparse_all_s0.99_qbpp4, wh4x8_fsdp1)[0m
+
+2026-12-01 21:14:01.026 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 21:14:01.026 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:14:01.026 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:14:01.325 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 21:14:01.452 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 21:14:01.452 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 21:14:02.194 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 21:14:45.512 | info     |    BuildKernels | compiled sparse_ring_writer/9872855637028662982/ in 561 ms (build.cpp:1177)
+2026-12-01 21:14:45.783 | info     |    BuildKernels | compiled sparse_ring_reader/9621907048560510779/ in 832 ms (build.cpp:1177)
+2026-12-01 21:14:46.154 | info     |    BuildKernels | compiled sparse_ring_sdpa/14644980367863165124/ in 1204 ms (build.cpp:1177)
+2026-12-01 21:14:46.368 | info     |    BuildKernels | compiled sparse_ring_sdpa/14644980367863165124/ in 1418 ms (build.cpp:1177)
+2026-12-01 21:14:46.405 | info     |    BuildKernels | compiled sparse_ring_sdpa/14644980367863165124/ in 1455 ms (build.cpp:1177)
+2026-12-01 21:14:50.912 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_uc6_kernels:test_scratch_vsa_uc6_kernels:205 - RESULT variant=sparse_all_s0.99_qbpp4 op_ms=633.49 min=633.32 max=633.55 rows/dev=30080 q64k512 exempt=0 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.0102 kept_token_frac~=nan per_dev_min/max=247912/247913
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp2-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_uc6_kernels.py[0m  [1mtest_scratch_vsa_uc6_kernels[0m  [2m(wormhole_b0, sparse_all_s0.99_qbpp2, wh4x8_fsdp1)[0m
+
+2026-12-01 21:14:51.246 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 21:14:51.247 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:14:51.247 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:14:51.535 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 21:14:51.660 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 21:14:51.660 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 21:14:51.794 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 21:15:34.694 | info     |    BuildKernels | compiled sparse_ring_writer/1486692752384028279/ in 556 ms (build.cpp:1177)
+2026-12-01 21:15:34.973 | info     |    BuildKernels | compiled sparse_ring_reader/7483030366791674214/ in 834 ms (build.cpp:1177)
+2026-12-01 21:15:35.348 | info     |    BuildKernels | compiled sparse_ring_sdpa/18247808653331022423/ in 1210 ms (build.cpp:1177)
+2026-12-01 21:15:35.549 | info     |    BuildKernels | compiled sparse_ring_sdpa/18247808653331022423/ in 1410 ms (build.cpp:1177)
+2026-12-01 21:15:35.600 | info     |    BuildKernels | compiled sparse_ring_sdpa/18247808653331022423/ in 1461 ms (build.cpp:1177)
+2026-12-01 21:15:43.855 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_uc6_kernels:test_scratch_vsa_uc6_kernels:205 - RESULT variant=sparse_all_s0.99_qbpp2 op_ms=1168.89 min=1168.82 max=1168.99 rows/dev=30080 q64k512 exempt=0 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.0102 kept_token_frac~=nan per_dev_min/max=247912/247913
+PASSED
+
+=============================== warnings summary ===============================
+<frozen importlib._bootstrap>:241
+  <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyPacked has no __module__ attribute
+
+<frozen importlib._bootstrap>:241
+  <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+==================================== PASSES ====================================
+- generated xml file: /home/jameslee/tt-metal/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+52.08s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp2-wh4x8_fsdp1]
+48.73s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp4-wh4x8_fsdp1]
+47.52s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp8-wh4x8_fsdp1]
+45.62s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp6-wh4x8_fsdp1]
+6.70s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp8-wh4x8_fsdp1]
+1.37s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp4-wh4x8_fsdp1]
+0.76s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp6-wh4x8_fsdp1]
+0.75s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp2-wh4x8_fsdp1]
+0.11s teardown models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp2-wh4x8_fsdp1]
+0.11s teardown models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp4-wh4x8_fsdp1]
+0.11s teardown models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp6-wh4x8_fsdp1]
+0.11s teardown models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp8-wh4x8_fsdp1]
+=========================== short test summary info ============================
+PASSED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp8-wh4x8_fsdp1]
+PASSED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp6-wh4x8_fsdp1]
+PASSED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp4-wh4x8_fsdp1]
+PASSED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99_qbpp2-wh4x8_fsdp1]
+=========== 4 passed, 8 deselected, 2 warnings in 205.60s (0:03:25) ============
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute
+2026-12-01 21:15:45.671 | info     |    BuildKernels | JIT cache stats: 89/102 hits (87.3%) [89 cached, 4314 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:386)
+2026-12-01 21:15:45.671 | info     |    BuildKernels | JIT telemetry: 42 registered TelemetryTokens (build_cache_telemetry.cpp:599)
+2026-12-01 21:15:45.697 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:610)
+2026-12-01 21:15:45.697 | info     |             UMD | Closing devices in cluster (cluster.cpp:1523)
+2026-12-01 21:15:47.346 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1533)
+2026-12-01 21:15:47.347 | info     |             UMD | Cluster destructor started. (cluster.cpp:1244)
+2026-12-01 21:15:47.347 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1257)

@@ -1,0 +1,448 @@
+2026-12-01 21:03:38.796 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/jameslee/.cache/ttnn,model_cache_path=/home/jameslee/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,matmul_model_config=false,matmul_model_path=,std::nullopt}
+2026-12-01 21:03:39.697 | INFO     | models.tt_dit.tests.conftest:<module>:54 - Setting torch num_threads to 64
+============================= test session starts ==============================
+platform linux -- Python 3.10.19, pytest-9.0.3, pluggy-1.6.0 -- /home/jameslee/tt-metal/python_env/bin/python3
+cachedir: .pytest_cache
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /home/jameslee/tt-metal
+configfile: pytest.ini
+plugins: dash-2.15.0, anyio-4.15.1, split-0.11.0, cov-7.0.0, benchmark-5.2.3, github-actions-annotate-failures-0.3.0, repeat-0.9.4, timeout-2.4.0
+timeout: 300.0s
+timeout method: signal
+timeout func_only: False
+collecting ... 2026-12-01 21:03:41.287 | WARNING  | tt_py_test_utils_common.perf.benchmarking_utils:<module>:19 - Skipping import of pydantic_models for benchmarking since not running in CI environment
+collected 15 items
+
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.99-65280-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_floor.py[0m  [1mtest_scratch_vsa_floor[0m  [2m(wormhole_b0, sparse_s0.99, 65280, wh4x8_fsdp1)[0m
+
+2026-12-01 21:03:41.483 | info     |          Device | Opening user mode device driver (tt_cluster.cpp:258)
+2026-12-01 21:03:41.483 | info     |             UMD | Cluster constructor started. (cluster.cpp:446)
+2026-12-01 21:03:41.498 | info     |             UMD | Creating TopologyDiscovery for architecture: wormhole_b0 (topology_discovery.cpp:145)
+2026-12-01 21:03:41.498 | info     |             UMD | Starting topology discovery. (topology_discovery.cpp:162)
+2026-12-01 21:03:44.530 | info     |             UMD | Established firmware bundle version: 19.10.0 (topology_discovery.cpp:686)
+2026-12-01 21:03:44.560 | info     |             UMD | Completed topology discovery. (topology_discovery.cpp:167)
+2026-12-01 21:03:44.644 | info     |             UMD | Opening local chip ids/PCIe ids: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}/[16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7] and remote chip ids {} (cluster.cpp:186)
+2026-12-01 21:03:44.659 | info     |             UMD | IOMMU: disabled (cluster.cpp:160)
+2026-12-01 21:03:44.659 | info     |             UMD | KMD version: 2.9.0 (cluster.cpp:163)
+2026-12-01 21:03:44.659 | info     |             UMD | Cluster constructor completed. (cluster.cpp:908)
+2026-12-01 21:03:44.676 | info     |             UMD | Starting devices in cluster (cluster.cpp:1509)
+2026-12-01 21:03:46.459 | info     |             UMD | Starting devices in cluster completed. (cluster.cpp:1518)
+2026-12-01 21:03:46.462 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:03:46.462 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:03:46.601 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 21:03:46.602 | info     |           Metal | Fabric config changed from FabricConfig::DISABLED to FabricConfig::FABRIC_1D_RING, reinitializing control plane (metal_env.cpp:495)
+2026-12-01 21:03:46.602 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:03:46.602 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:03:46.932 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 21:03:47.099 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 21:03:47.099 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 21:03:47.863 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 21:03:51.541 | info     |    BuildKernels | compiled tilize_metal2/10435661120346315925/ in 375 ms (build.cpp:1177)
+2026-12-01 21:03:51.548 | info     |    BuildKernels | compiled tilize_metal2/11262665125361832055/ in 381 ms (build.cpp:1177)
+2026-12-01 21:03:51.556 | info     |    BuildKernels | compiled tilize_metal2/10435661120346315925/ in 390 ms (build.cpp:1177)
+2026-12-01 21:03:51.559 | info     |    BuildKernels | compiled tilize_metal2/11262665125361832055/ in 393 ms (build.cpp:1177)
+2026-12-01 21:03:51.575 | info     |    BuildKernels | compiled tilize_metal2/10435661120346315925/ in 408 ms (build.cpp:1177)
+2026-12-01 21:03:51.578 | info     |    BuildKernels | compiled tilize_metal2/11262665125361832055/ in 411 ms (build.cpp:1177)
+2026-12-01 21:03:52.093 | info     |    BuildKernels | compiled eltwise_typecast/16037616819265490869/ in 511 ms (build.cpp:1177)
+2026-12-01 21:03:52.101 | info     |    BuildKernels | compiled eltwise_typecast/3214696203221390614/ in 518 ms (build.cpp:1177)
+2026-12-01 21:03:52.174 | info     |    BuildKernels | compiled eltwise_typecast/3214696203221390614/ in 592 ms (build.cpp:1177)
+2026-12-01 21:03:52.175 | info     |    BuildKernels | compiled eltwise_typecast/16037616819265490869/ in 593 ms (build.cpp:1177)
+2026-12-01 21:03:52.249 | info     |    BuildKernels | compiled eltwise_typecast/3214696203221390614/ in 667 ms (build.cpp:1177)
+2026-12-01 21:03:52.259 | info     |    BuildKernels | compiled eltwise_typecast/16037616819265490869/ in 676 ms (build.cpp:1177)
+2026-12-01 21:03:59.522 | info     |    BuildKernels | compiled block_pool_queue/8818960162707497358/ in 244 ms (build.cpp:1177)
+2026-12-01 21:03:59.726 | info     |    BuildKernels | compiled block_topk_route_writer/16514652213831762624/ in 448 ms (build.cpp:1177)
+2026-12-01 21:04:00.036 | info     |    BuildKernels | compiled block_pool_send/3733081892917431302/ in 758 ms (build.cpp:1177)
+2026-12-01 21:04:00.058 | info     |    BuildKernels | compiled block_topk_route_compute/6661011222082301181/ in 779 ms (build.cpp:1177)
+2026-12-01 21:04:00.068 | info     |    BuildKernels | compiled block_topk_route_reader/3298356991485699104/ in 790 ms (build.cpp:1177)
+2026-12-01 21:04:00.160 | info     |    BuildKernels | compiled block_topk_route_compute/6661011222082301181/ in 879 ms (build.cpp:1177)
+2026-12-01 21:04:00.842 | info     |    BuildKernels | compiled block_topk_route_compute/6661011222082301181/ in 1562 ms (build.cpp:1177)
+2026-12-01 21:04:01.504 | info     |    BuildKernels | compiled sparse_ring_writer/15100931783948497042/ in 565 ms (build.cpp:1177)
+2026-12-01 21:04:01.627 | info     |    BuildKernels | compiled sparse_ring_balance/5329235257005271346/ in 687 ms (build.cpp:1177)
+2026-12-01 21:04:01.830 | info     |    BuildKernels | compiled sparse_ring_reader/2782972071771328162/ in 889 ms (build.cpp:1177)
+2026-12-01 21:04:02.148 | info     |    BuildKernels | compiled sparse_ring_sdpa/15410403421607032867/ in 1207 ms (build.cpp:1177)
+2026-12-01 21:04:02.352 | info     |    BuildKernels | compiled sparse_ring_sdpa/15410403421607032867/ in 1411 ms (build.cpp:1177)
+2026-12-01 21:04:02.406 | info     |    BuildKernels | compiled sparse_ring_sdpa/15410403421607032867/ in 1466 ms (build.cpp:1177)
+2026-12-01 21:04:02.641 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_floor:test_scratch_vsa_floor:118 - RESULT variant=sparse_s0.99 rung=65280 rows/dev=8160 op_ms=22.02 min=21.99 max=22.04 q64k256 seq=58778 kept_blocks/qblock=10 q_blocks/dev/head=127 pieces/head=256
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.99-106496-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_floor.py[0m  [1mtest_scratch_vsa_floor[0m  [2m(wormhole_b0, sparse_s0.99, 106496, wh4x8_fsdp1)[0m
+
+2026-12-01 21:04:02.983 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 21:04:02.984 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:04:02.984 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:04:03.277 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 21:04:03.406 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 21:04:03.406 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 21:04:03.543 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 21:04:09.099 | info     |    BuildKernels | compiled tilize_metal2/13069845289752129828/ in 374 ms (build.cpp:1177)
+2026-12-01 21:04:09.106 | info     |    BuildKernels | compiled tilize_metal2/2949885773712467183/ in 381 ms (build.cpp:1177)
+2026-12-01 21:04:09.122 | info     |    BuildKernels | compiled tilize_metal2/13069845289752129828/ in 397 ms (build.cpp:1177)
+2026-12-01 21:04:09.126 | info     |    BuildKernels | compiled tilize_metal2/2949885773712467183/ in 400 ms (build.cpp:1177)
+2026-12-01 21:04:09.131 | info     |    BuildKernels | compiled tilize_metal2/2949885773712467183/ in 405 ms (build.cpp:1177)
+2026-12-01 21:04:09.137 | info     |    BuildKernels | compiled tilize_metal2/13069845289752129828/ in 412 ms (build.cpp:1177)
+2026-12-01 21:04:09.651 | info     |    BuildKernels | compiled eltwise_typecast/11669840416258364970/ in 509 ms (build.cpp:1177)
+2026-12-01 21:04:09.660 | info     |    BuildKernels | compiled eltwise_typecast/6131275895854505412/ in 518 ms (build.cpp:1177)
+2026-12-01 21:04:09.735 | info     |    BuildKernels | compiled eltwise_typecast/11669840416258364970/ in 594 ms (build.cpp:1177)
+2026-12-01 21:04:09.741 | info     |    BuildKernels | compiled eltwise_typecast/6131275895854505412/ in 599 ms (build.cpp:1177)
+2026-12-01 21:04:09.810 | info     |    BuildKernels | compiled eltwise_typecast/11669840416258364970/ in 668 ms (build.cpp:1177)
+2026-12-01 21:04:09.819 | info     |    BuildKernels | compiled eltwise_typecast/6131275895854505412/ in 677 ms (build.cpp:1177)
+2026-12-01 21:04:21.255 | info     |    BuildKernels | compiled block_pool_queue/1403425818469622548/ in 242 ms (build.cpp:1177)
+2026-12-01 21:04:21.468 | info     |    BuildKernels | compiled block_topk_route_writer/2924572707449434257/ in 455 ms (build.cpp:1177)
+2026-12-01 21:04:21.765 | info     |    BuildKernels | compiled block_pool_send/12065454796741357671/ in 752 ms (build.cpp:1177)
+2026-12-01 21:04:21.781 | info     |    BuildKernels | compiled block_topk_route_compute/12824029946007297072/ in 767 ms (build.cpp:1177)
+2026-12-01 21:04:21.817 | info     |    BuildKernels | compiled block_topk_route_reader/15789929076352419746/ in 804 ms (build.cpp:1177)
+2026-12-01 21:04:21.879 | info     |    BuildKernels | compiled block_topk_route_compute/12824029946007297072/ in 865 ms (build.cpp:1177)
+2026-12-01 21:04:22.596 | info     |    BuildKernels | compiled block_topk_route_compute/12824029946007297072/ in 1582 ms (build.cpp:1177)
+2026-12-01 21:04:23.241 | info     |    BuildKernels | compiled sparse_ring_writer/7888288602968676704/ in 559 ms (build.cpp:1177)
+2026-12-01 21:04:23.371 | info     |    BuildKernels | compiled sparse_ring_balance/5316388818272412462/ in 688 ms (build.cpp:1177)
+2026-12-01 21:04:23.563 | info     |    BuildKernels | compiled sparse_ring_reader/11961535717095548447/ in 879 ms (build.cpp:1177)
+2026-12-01 21:04:23.892 | info     |    BuildKernels | compiled sparse_ring_sdpa/6493112039524262907/ in 1208 ms (build.cpp:1177)
+2026-12-01 21:04:24.112 | info     |    BuildKernels | compiled sparse_ring_sdpa/6493112039524262907/ in 1428 ms (build.cpp:1177)
+2026-12-01 21:04:24.145 | info     |    BuildKernels | compiled sparse_ring_sdpa/6493112039524262907/ in 1461 ms (build.cpp:1177)
+2026-12-01 21:04:24.561 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_floor:test_scratch_vsa_floor:118 - RESULT variant=sparse_s0.99 rung=106496 rows/dev=13312 op_ms=48.16 min=48.09 max=48.18 q64k256 seq=99098 kept_blocks/qblock=17 q_blocks/dev/head=208 pieces/head=416
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.99-147712-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_floor.py[0m  [1mtest_scratch_vsa_floor[0m  [2m(wormhole_b0, sparse_s0.99, 147712, wh4x8_fsdp1)[0m
+
+2026-12-01 21:04:24.905 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 21:04:24.905 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:04:24.905 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:04:25.209 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 21:04:25.335 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 21:04:25.335 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 21:04:25.483 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 21:04:48.309 | info     |    BuildKernels | compiled block_topk_route_writer/11614837370960701793/ in 451 ms (build.cpp:1177)
+2026-12-01 21:04:48.640 | info     |    BuildKernels | compiled block_topk_route_compute/12027211783969400631/ in 781 ms (build.cpp:1177)
+2026-12-01 21:04:48.660 | info     |    BuildKernels | compiled block_topk_route_reader/14691877450417479532/ in 801 ms (build.cpp:1177)
+2026-12-01 21:04:48.728 | info     |    BuildKernels | compiled block_topk_route_compute/12027211783969400631/ in 869 ms (build.cpp:1177)
+2026-12-01 21:04:49.430 | info     |    BuildKernels | compiled block_topk_route_compute/12027211783969400631/ in 1572 ms (build.cpp:1177)
+2026-12-01 21:04:50.261 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_floor:test_scratch_vsa_floor:118 - RESULT variant=sparse_s0.99 rung=147712 rows/dev=18464 op_ms=97.29 min=97.20 max=97.32 q64k320 seq=139418 kept_blocks/qblock=23 q_blocks/dev/head=288 pieces/head=464
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.99-204544-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_floor.py[0m  [1mtest_scratch_vsa_floor[0m  [2m(wormhole_b0, sparse_s0.99, 204544, wh4x8_fsdp1)[0m
+
+2026-12-01 21:04:50.602 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 21:04:50.602 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:04:50.602 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:04:50.893 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 21:04:51.017 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 21:04:51.017 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 21:04:51.750 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 21:05:22.832 | info     |    BuildKernels | compiled block_topk_route_writer/17033036196813928037/ in 456 ms (build.cpp:1177)
+2026-12-01 21:05:23.169 | info     |    BuildKernels | compiled block_topk_route_compute/10488316631080435754/ in 792 ms (build.cpp:1177)
+2026-12-01 21:05:23.176 | info     |    BuildKernels | compiled block_topk_route_reader/13622689102209302925/ in 799 ms (build.cpp:1177)
+2026-12-01 21:05:23.340 | info     |    BuildKernels | compiled block_topk_route_compute/10488316631080435754/ in 963 ms (build.cpp:1177)
+2026-12-01 21:05:24.051 | info     |    BuildKernels | compiled block_topk_route_compute/10488316631080435754/ in 1674 ms (build.cpp:1177)
+2026-12-01 21:05:25.969 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_floor:test_scratch_vsa_floor:118 - RESULT variant=sparse_s0.99 rung=204544 rows/dev=25568 op_ms=253.60 min=253.50 max=253.81 q64k448 seq=191834 kept_blocks/qblock=32 q_blocks/dev/head=399 pieces/head=464
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.99-240640-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_floor.py[0m  [1mtest_scratch_vsa_floor[0m  [2m(wormhole_b0, sparse_s0.99, 240640, wh4x8_fsdp1)[0m
+
+2026-12-01 21:05:26.306 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 21:05:26.306 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:05:26.306 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:05:26.600 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 21:05:26.723 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 21:05:26.723 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 21:05:26.857 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 21:06:03.508 | info     |    BuildKernels | compiled sparse_ring_reader/14477833823384518178/ in 828 ms (build.cpp:1177)
+2026-12-01 21:06:03.888 | info     |    BuildKernels | compiled sparse_ring_sdpa/3603580693513340816/ in 1208 ms (build.cpp:1177)
+2026-12-01 21:06:04.091 | info     |    BuildKernels | compiled sparse_ring_sdpa/3603580693513340816/ in 1411 ms (build.cpp:1177)
+2026-12-01 21:06:04.148 | info     |    BuildKernels | compiled sparse_ring_sdpa/3603580693513340816/ in 1468 ms (build.cpp:1177)
+2026-12-01 21:06:07.350 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_floor:test_scratch_vsa_floor:118 - RESULT variant=sparse_s0.99 rung=240640 rows/dev=30080 op_ms=446.70 min=446.60 max=446.89 q64k512 seq=228122 kept_blocks/qblock=38 q_blocks/dev/head=470 pieces/head=472
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.999-65280-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_floor.py[0m  [1mtest_scratch_vsa_floor[0m  [2m(wormhole_b0, sparse_s0.999, 65280, wh4x8_fsdp1)[0m
+
+2026-12-01 21:06:07.685 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 21:06:07.685 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:06:07.685 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:06:07.985 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 21:06:08.110 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 21:06:08.110 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 21:06:08.845 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 21:06:19.226 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_floor:test_scratch_vsa_floor:118 - RESULT variant=sparse_s0.999 rung=65280 rows/dev=8160 op_ms=21.04 min=21.01 max=21.05 q64k256 seq=58778 kept_blocks/qblock=1 q_blocks/dev/head=127 pieces/head=256
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.999-106496-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_floor.py[0m  [1mtest_scratch_vsa_floor[0m  [2m(wormhole_b0, sparse_s0.999, 106496, wh4x8_fsdp1)[0m
+
+2026-12-01 21:06:19.554 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 21:06:19.555 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:06:19.555 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:06:19.848 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 21:06:19.970 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 21:06:19.970 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 21:06:20.104 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 21:06:36.557 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_floor:test_scratch_vsa_floor:118 - RESULT variant=sparse_s0.999 rung=106496 rows/dev=13312 op_ms=44.81 min=44.80 max=44.88 q64k256 seq=99098 kept_blocks/qblock=2 q_blocks/dev/head=208 pieces/head=416
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.999-147712-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_floor.py[0m  [1mtest_scratch_vsa_floor[0m  [2m(wormhole_b0, sparse_s0.999, 147712, wh4x8_fsdp1)[0m
+
+2026-12-01 21:06:36.894 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 21:06:36.894 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:06:36.894 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:06:37.191 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 21:06:37.313 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 21:06:37.313 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 21:06:37.450 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 21:07:00.416 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_floor:test_scratch_vsa_floor:118 - RESULT variant=sparse_s0.999 rung=147712 rows/dev=18464 op_ms=88.70 min=88.59 max=88.73 q64k320 seq=139418 kept_blocks/qblock=3 q_blocks/dev/head=288 pieces/head=464
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.999-204544-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_floor.py[0m  [1mtest_scratch_vsa_floor[0m  [2m(wormhole_b0, sparse_s0.999, 204544, wh4x8_fsdp1)[0m
+
+2026-12-01 21:07:00.751 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 21:07:00.751 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:07:00.751 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:07:01.042 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 21:07:01.166 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 21:07:01.166 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 21:07:01.304 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 21:07:33.224 | info     |    BuildKernels | compiled block_topk_route_writer/67476885089130154/ in 445 ms (build.cpp:1177)
+2026-12-01 21:07:33.581 | info     |    BuildKernels | compiled block_topk_route_compute/17605814968070106940/ in 801 ms (build.cpp:1177)
+2026-12-01 21:07:33.582 | info     |    BuildKernels | compiled block_topk_route_reader/14223148491563209372/ in 803 ms (build.cpp:1177)
+2026-12-01 21:07:33.705 | info     |    BuildKernels | compiled block_topk_route_compute/17605814968070106940/ in 926 ms (build.cpp:1177)
+2026-12-01 21:07:34.389 | info     |    BuildKernels | compiled block_topk_route_compute/17605814968070106940/ in 1610 ms (build.cpp:1177)
+2026-12-01 21:07:36.112 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_floor:test_scratch_vsa_floor:118 - RESULT variant=sparse_s0.999 rung=204544 rows/dev=25568 op_ms=226.23 min=226.17 max=226.33 q64k448 seq=191834 kept_blocks/qblock=4 q_blocks/dev/head=399 pieces/head=464
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.999-240640-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_floor.py[0m  [1mtest_scratch_vsa_floor[0m  [2m(wormhole_b0, sparse_s0.999, 240640, wh4x8_fsdp1)[0m
+
+2026-12-01 21:07:36.446 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 21:07:36.446 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:07:36.446 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:07:36.738 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 21:07:36.862 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 21:07:36.862 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 21:07:37.593 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 21:08:14.097 | info     |    BuildKernels | compiled block_topk_route_writer/6068588986126584441/ in 448 ms (build.cpp:1177)
+2026-12-01 21:08:14.437 | info     |    BuildKernels | compiled block_topk_route_compute/1979788340914566414/ in 788 ms (build.cpp:1177)
+2026-12-01 21:08:14.463 | info     |    BuildKernels | compiled block_topk_route_reader/11850937143374324758/ in 815 ms (build.cpp:1177)
+2026-12-01 21:08:14.577 | info     |    BuildKernels | compiled block_topk_route_compute/1979788340914566414/ in 929 ms (build.cpp:1177)
+2026-12-01 21:08:15.248 | info     |    BuildKernels | compiled block_topk_route_compute/1979788340914566414/ in 1600 ms (build.cpp:1177)
+2026-12-01 21:08:18.156 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_floor:test_scratch_vsa_floor:118 - RESULT variant=sparse_s0.999 rung=240640 rows/dev=30080 op_ms=395.17 min=395.08 max=395.20 q64k512 seq=228122 kept_blocks/qblock=4 q_blocks/dev/head=470 pieces/head=472
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-allgather_kv-65280-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_floor.py[0m  [1mtest_scratch_vsa_floor[0m  [2m(wormhole_b0, allgather_kv, 65280, wh4x8_fsdp1)[0m
+
+2026-12-01 21:08:18.489 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 21:08:18.489 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:08:18.489 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:08:18.784 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 21:08:18.906 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 21:08:18.906 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 21:08:19.043 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 21:08:25.727 | info     |    BuildKernels | compiled tilize_metal2/2674210748441714743/ in 377 ms (build.cpp:1177)
+2026-12-01 21:08:25.729 | info     |    BuildKernels | compiled tilize_metal2/11711448215640439399/ in 378 ms (build.cpp:1177)
+2026-12-01 21:08:25.745 | info     |    BuildKernels | compiled tilize_metal2/2674210748441714743/ in 395 ms (build.cpp:1177)
+2026-12-01 21:08:25.748 | info     |    BuildKernels | compiled tilize_metal2/11711448215640439399/ in 397 ms (build.cpp:1177)
+2026-12-01 21:08:25.756 | info     |    BuildKernels | compiled tilize_metal2/11711448215640439399/ in 405 ms (build.cpp:1177)
+2026-12-01 21:08:25.760 | info     |    BuildKernels | compiled tilize_metal2/2674210748441714743/ in 409 ms (build.cpp:1177)
+2026-12-01 21:08:26.529 | info     |    BuildKernels | compiled minimal_default_reader/15962997624339632724/ in 414 ms (build.cpp:1177)
+2026-12-01 21:08:26.530 | info     |    BuildKernels | compiled minimal_default_reader/1429469820693770648/ in 416 ms (build.cpp:1177)
+2026-12-01 21:08:26.531 | info     |    BuildKernels | compiled minimal_default_reader/1147564863676505016/ in 415 ms (build.cpp:1177)
+2026-12-01 21:08:26.532 | info     |    BuildKernels | compiled minimal_default_reader/17691687721709920835/ in 416 ms (build.cpp:1177)
+2026-12-01 21:08:26.532 | info     |    BuildKernels | compiled minimal_default_reader/1137857509737140324/ in 418 ms (build.cpp:1177)
+2026-12-01 21:08:26.533 | info     |    BuildKernels | compiled minimal_default_reader/12534503010855200202/ in 418 ms (build.cpp:1177)
+2026-12-01 21:08:26.535 | info     |    BuildKernels | compiled minimal_default_reader/12663590431349387755/ in 420 ms (build.cpp:1177)
+2026-12-01 21:08:26.539 | info     |    BuildKernels | compiled minimal_default_reader/10003941947601289346/ in 424 ms (build.cpp:1177)
+2026-12-01 21:08:26.656 | info     |    BuildKernels | compiled tt_fabric_mux/17285682964971137180/ in 542 ms (build.cpp:1177)
+2026-12-01 21:08:27.437 | info     |    BuildKernels | compiled minimal_default_writer/15819575720269156644/ in 1322 ms (build.cpp:1177)
+2026-12-01 21:08:27.448 | info     |    BuildKernels | compiled minimal_default_writer/8377431479855220411/ in 1332 ms (build.cpp:1177)
+2026-12-01 21:08:27.449 | info     |    BuildKernels | compiled minimal_default_writer/4866394263496256584/ in 1333 ms (build.cpp:1177)
+2026-12-01 21:08:27.459 | info     |    BuildKernels | compiled minimal_default_writer/2575547763273101632/ in 1344 ms (build.cpp:1177)
+2026-12-01 21:08:27.465 | info     |    BuildKernels | compiled minimal_default_writer/8636111870249254884/ in 1350 ms (build.cpp:1177)
+2026-12-01 21:08:27.466 | info     |    BuildKernels | compiled minimal_default_writer/16544285083794361701/ in 1350 ms (build.cpp:1177)
+2026-12-01 21:08:27.477 | info     |    BuildKernels | compiled minimal_default_writer/8416755604987717673/ in 1362 ms (build.cpp:1177)
+2026-12-01 21:08:27.488 | info     |    BuildKernels | compiled minimal_default_writer/12538172880374451371/ in 1372 ms (build.cpp:1177)
+2026-12-01 21:08:27.620 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_floor:test_scratch_vsa_floor:118 - RESULT variant=allgather_kv rung=65280 rows/dev=8160 op_ms=6.47 min=6.44 max=6.52 gathered_MB/dev=409
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-allgather_kv-106496-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_floor.py[0m  [1mtest_scratch_vsa_floor[0m  [2m(wormhole_b0, allgather_kv, 106496, wh4x8_fsdp1)[0m
+
+2026-12-01 21:08:27.916 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 21:08:27.917 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:08:27.917 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:08:28.208 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 21:08:28.332 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 21:08:28.332 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 21:08:28.470 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 21:08:38.946 | info     |    BuildKernels | compiled tilize_metal2/803312427035985526/ in 375 ms (build.cpp:1177)
+2026-12-01 21:08:38.953 | info     |    BuildKernels | compiled tilize_metal2/1423779400390954234/ in 381 ms (build.cpp:1177)
+2026-12-01 21:08:38.965 | info     |    BuildKernels | compiled tilize_metal2/803312427035985526/ in 394 ms (build.cpp:1177)
+2026-12-01 21:08:38.970 | info     |    BuildKernels | compiled tilize_metal2/1423779400390954234/ in 398 ms (build.cpp:1177)
+2026-12-01 21:08:38.971 | info     |    BuildKernels | compiled tilize_metal2/1423779400390954234/ in 399 ms (build.cpp:1177)
+2026-12-01 21:08:38.974 | info     |    BuildKernels | compiled tilize_metal2/803312427035985526/ in 403 ms (build.cpp:1177)
+2026-12-01 21:08:39.498 | info     |    BuildKernels | compiled eltwise_typecast/18441194428792475654/ in 518 ms (build.cpp:1177)
+2026-12-01 21:08:39.499 | info     |    BuildKernels | compiled eltwise_typecast/1178570056504659203/ in 520 ms (build.cpp:1177)
+2026-12-01 21:08:39.568 | info     |    BuildKernels | compiled eltwise_typecast/18441194428792475654/ in 588 ms (build.cpp:1177)
+2026-12-01 21:08:39.581 | info     |    BuildKernels | compiled eltwise_typecast/1178570056504659203/ in 602 ms (build.cpp:1177)
+2026-12-01 21:08:39.640 | info     |    BuildKernels | compiled eltwise_typecast/1178570056504659203/ in 661 ms (build.cpp:1177)
+2026-12-01 21:08:39.648 | info     |    BuildKernels | compiled eltwise_typecast/18441194428792475654/ in 668 ms (build.cpp:1177)
+2026-12-01 21:08:40.327 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_floor:test_scratch_vsa_floor:118 - RESULT variant=allgather_kv rung=106496 rows/dev=13312 op_ms=10.41 min=10.39 max=10.48 gathered_MB/dev=668
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-allgather_kv-147712-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_floor.py[0m  [1mtest_scratch_vsa_floor[0m  [2m(wormhole_b0, allgather_kv, 147712, wh4x8_fsdp1)[0m
+
+2026-12-01 21:08:40.627 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 21:08:40.627 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:08:40.627 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:08:40.923 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 21:08:41.049 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 21:08:41.049 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 21:08:41.780 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 21:08:56.120 | info     |    BuildKernels | compiled tilize_metal2/8997618314699848716/ in 370 ms (build.cpp:1177)
+2026-12-01 21:08:56.127 | info     |    BuildKernels | compiled tilize_metal2/16472426954386850070/ in 376 ms (build.cpp:1177)
+2026-12-01 21:08:56.141 | info     |    BuildKernels | compiled tilize_metal2/8997618314699848716/ in 391 ms (build.cpp:1177)
+2026-12-01 21:08:56.145 | info     |    BuildKernels | compiled tilize_metal2/16472426954386850070/ in 394 ms (build.cpp:1177)
+2026-12-01 21:08:56.158 | info     |    BuildKernels | compiled tilize_metal2/16472426954386850070/ in 408 ms (build.cpp:1177)
+2026-12-01 21:08:56.163 | info     |    BuildKernels | compiled tilize_metal2/8997618314699848716/ in 413 ms (build.cpp:1177)
+2026-12-01 21:08:56.684 | info     |    BuildKernels | compiled eltwise_typecast/1900377342525301475/ in 516 ms (build.cpp:1177)
+2026-12-01 21:08:56.689 | info     |    BuildKernels | compiled eltwise_typecast/12018587392643070220/ in 522 ms (build.cpp:1177)
+2026-12-01 21:08:56.759 | info     |    BuildKernels | compiled eltwise_typecast/1900377342525301475/ in 592 ms (build.cpp:1177)
+2026-12-01 21:08:56.765 | info     |    BuildKernels | compiled eltwise_typecast/12018587392643070220/ in 597 ms (build.cpp:1177)
+2026-12-01 21:08:56.830 | info     |    BuildKernels | compiled eltwise_typecast/1900377342525301475/ in 662 ms (build.cpp:1177)
+2026-12-01 21:08:56.835 | info     |    BuildKernels | compiled eltwise_typecast/12018587392643070220/ in 667 ms (build.cpp:1177)
+2026-12-01 21:08:57.696 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_floor:test_scratch_vsa_floor:118 - RESULT variant=allgather_kv rung=147712 rows/dev=18464 op_ms=14.32 min=14.26 max=14.36 gathered_MB/dev=926
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-allgather_kv-204544-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_floor.py[0m  [1mtest_scratch_vsa_floor[0m  [2m(wormhole_b0, allgather_kv, 204544, wh4x8_fsdp1)[0m
+
+2026-12-01 21:08:58.009 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 21:08:58.009 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:08:58.009 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:08:58.309 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 21:08:58.433 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 21:08:58.433 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 21:08:58.569 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 21:09:18.148 | info     |    BuildKernels | compiled tilize_metal2/12780755703539273170/ in 368 ms (build.cpp:1177)
+2026-12-01 21:09:18.149 | info     |    BuildKernels | compiled tilize_metal2/12749193205972562643/ in 368 ms (build.cpp:1177)
+2026-12-01 21:09:18.166 | info     |    BuildKernels | compiled tilize_metal2/12749193205972562643/ in 386 ms (build.cpp:1177)
+2026-12-01 21:09:18.173 | info     |    BuildKernels | compiled tilize_metal2/12780755703539273170/ in 393 ms (build.cpp:1177)
+2026-12-01 21:09:18.183 | info     |    BuildKernels | compiled tilize_metal2/12780755703539273170/ in 403 ms (build.cpp:1177)
+2026-12-01 21:09:18.187 | info     |    BuildKernels | compiled tilize_metal2/12749193205972562643/ in 406 ms (build.cpp:1177)
+2026-12-01 21:09:18.695 | info     |    BuildKernels | compiled eltwise_typecast/12237899637090605867/ in 505 ms (build.cpp:1177)
+2026-12-01 21:09:18.706 | info     |    BuildKernels | compiled eltwise_typecast/15489499271627904679/ in 515 ms (build.cpp:1177)
+2026-12-01 21:09:18.785 | info     |    BuildKernels | compiled eltwise_typecast/15489499271627904679/ in 595 ms (build.cpp:1177)
+2026-12-01 21:09:18.790 | info     |    BuildKernels | compiled eltwise_typecast/12237899637090605867/ in 600 ms (build.cpp:1177)
+2026-12-01 21:09:18.857 | info     |    BuildKernels | compiled eltwise_typecast/12237899637090605867/ in 667 ms (build.cpp:1177)
+2026-12-01 21:09:18.866 | info     |    BuildKernels | compiled eltwise_typecast/15489499271627904679/ in 676 ms (build.cpp:1177)
+2026-12-01 21:09:19.928 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_floor:test_scratch_vsa_floor:118 - RESULT variant=allgather_kv rung=204544 rows/dev=25568 op_ms=19.62 min=19.55 max=19.69 gathered_MB/dev=1283
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-allgather_kv-240640-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_floor.py[0m  [1mtest_scratch_vsa_floor[0m  [2m(wormhole_b0, allgather_kv, 240640, wh4x8_fsdp1)[0m
+
+2026-12-01 21:09:20.248 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 21:09:20.248 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 21:09:20.248 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 21:09:20.539 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 21:09:20.664 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 21:09:20.664 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 21:09:20.804 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 21:09:43.700 | info     |    BuildKernels | compiled tilize_metal2/5040208053461314270/ in 369 ms (build.cpp:1177)
+2026-12-01 21:09:43.705 | info     |    BuildKernels | compiled tilize_metal2/7953773255532196701/ in 374 ms (build.cpp:1177)
+2026-12-01 21:09:43.718 | info     |    BuildKernels | compiled tilize_metal2/5040208053461314270/ in 388 ms (build.cpp:1177)
+2026-12-01 21:09:43.728 | info     |    BuildKernels | compiled tilize_metal2/7953773255532196701/ in 397 ms (build.cpp:1177)
+2026-12-01 21:09:43.730 | info     |    BuildKernels | compiled tilize_metal2/5040208053461314270/ in 400 ms (build.cpp:1177)
+2026-12-01 21:09:43.741 | info     |    BuildKernels | compiled tilize_metal2/7953773255532196701/ in 411 ms (build.cpp:1177)
+2026-12-01 21:09:44.257 | info     |    BuildKernels | compiled eltwise_typecast/3244163306736680476/ in 510 ms (build.cpp:1177)
+2026-12-01 21:09:44.260 | info     |    BuildKernels | compiled eltwise_typecast/3329749777382220112/ in 513 ms (build.cpp:1177)
+2026-12-01 21:09:44.338 | info     |    BuildKernels | compiled eltwise_typecast/3244163306736680476/ in 591 ms (build.cpp:1177)
+2026-12-01 21:09:44.340 | info     |    BuildKernels | compiled eltwise_typecast/3329749777382220112/ in 594 ms (build.cpp:1177)
+2026-12-01 21:09:44.405 | info     |    BuildKernels | compiled eltwise_typecast/3244163306736680476/ in 659 ms (build.cpp:1177)
+2026-12-01 21:09:44.414 | info     |    BuildKernels | compiled eltwise_typecast/3329749777382220112/ in 667 ms (build.cpp:1177)
+2026-12-01 21:09:45.723 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_floor:test_scratch_vsa_floor:118 - RESULT variant=allgather_kv rung=240640 rows/dev=30080 op_ms=23.07 min=23.02 max=23.19 gathered_MB/dev=1509
+PASSED
+
+=============================== warnings summary ===============================
+<frozen importlib._bootstrap>:241
+  <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyPacked has no __module__ attribute
+
+<frozen importlib._bootstrap>:241
+  <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+==================================== PASSES ====================================
+- generated xml file: /home/jameslee/tt-metal/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+40.58s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.999-240640-wh4x8_fsdp1]
+40.51s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.99-240640-wh4x8_fsdp1]
+34.82s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.999-204544-wh4x8_fsdp1]
+34.23s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.99-204544-wh4x8_fsdp1]
+24.93s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-allgather_kv-240640-wh4x8_fsdp1]
+24.79s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.99-147712-wh4x8_fsdp1]
+22.98s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.999-147712-wh4x8_fsdp1]
+21.37s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-allgather_kv-204544-wh4x8_fsdp1]
+21.03s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.99-106496-wh4x8_fsdp1]
+16.47s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.999-106496-wh4x8_fsdp1]
+15.93s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-allgather_kv-147712-wh4x8_fsdp1]
+14.79s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.99-65280-wh4x8_fsdp1]
+11.86s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-allgather_kv-106496-wh4x8_fsdp1]
+10.39s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.999-65280-wh4x8_fsdp1]
+8.58s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-allgather_kv-65280-wh4x8_fsdp1]
+6.57s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.99-65280-wh4x8_fsdp1]
+1.37s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.999-65280-wh4x8_fsdp1]
+1.36s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.99-204544-wh4x8_fsdp1]
+1.36s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.999-240640-wh4x8_fsdp1]
+1.36s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-allgather_kv-147712-wh4x8_fsdp1]
+0.79s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.99-147712-wh4x8_fsdp1]
+0.77s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.99-106496-wh4x8_fsdp1]
+0.77s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-allgather_kv-65280-wh4x8_fsdp1]
+0.76s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.999-147712-wh4x8_fsdp1]
+0.76s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-allgather_kv-204544-wh4x8_fsdp1]
+=========================== short test summary info ============================
+PASSED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.99-65280-wh4x8_fsdp1]
+PASSED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.99-106496-wh4x8_fsdp1]
+PASSED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.99-147712-wh4x8_fsdp1]
+PASSED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.99-204544-wh4x8_fsdp1]
+PASSED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.99-240640-wh4x8_fsdp1]
+PASSED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.999-65280-wh4x8_fsdp1]
+PASSED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.999-106496-wh4x8_fsdp1]
+PASSED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.999-147712-wh4x8_fsdp1]
+PASSED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.999-204544-wh4x8_fsdp1]
+PASSED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-sparse_s0.999-240640-wh4x8_fsdp1]
+PASSED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-allgather_kv-65280-wh4x8_fsdp1]
+PASSED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-allgather_kv-106496-wh4x8_fsdp1]
+PASSED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-allgather_kv-147712-wh4x8_fsdp1]
+PASSED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-allgather_kv-204544-wh4x8_fsdp1]
+PASSED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_floor.py::test_scratch_vsa_floor[wormhole_b0-allgather_kv-240640-wh4x8_fsdp1]
+================== 15 passed, 2 warnings in 366.14s (0:06:06) ==================
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute
+2026-12-01 21:09:47.529 | info     |    BuildKernels | JIT cache stats: 132/277 hits (47.7%) [132 cached, 14989 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:386)
+2026-12-01 21:09:47.529 | info     |    BuildKernels | JIT telemetry: 42 registered TelemetryTokens (build_cache_telemetry.cpp:599)
+2026-12-01 21:09:47.559 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:610)
+2026-12-01 21:09:47.559 | info     |             UMD | Closing devices in cluster (cluster.cpp:1523)
+2026-12-01 21:09:49.266 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1533)
+2026-12-01 21:09:49.267 | info     |             UMD | Cluster destructor started. (cluster.cpp:1244)
+2026-12-01 21:09:49.267 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1257)

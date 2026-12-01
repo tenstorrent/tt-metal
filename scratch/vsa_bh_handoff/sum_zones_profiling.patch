@@ -1,0 +1,63 @@
+diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sparse_ring_streaming.hpp b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sparse_ring_streaming.hpp
+index 25ac7e5f8e71..af84c7a7a5aa 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sparse_ring_streaming.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sparse_ring_streaming.hpp
+@@ -1402,6 +1402,14 @@ void sdpa_ring_resident(
+         uint8_t bias_cols[kRunStride];
+ #endif
+         uint32_t n_bias = 0;
++#if defined(PROFILE_KERNEL)
++        {
++            // Profiling only (sum zones, no-ops unless TT_METAL_PROFILER_SUM): time compute waits for the piece's K/V.
++            DeviceZoneScopedSumN1("SR_C_KV_WAIT");
++            UNPACK((CircularBuffer(cb_kt_in).wait_front(kt_entry_tiles * np)));
++            UNPACK((CircularBuffer(cb_v_in).wait_front(v_entry_tiles * np)));
++        }
++#endif
+         for (uint32_t p = 0; p < np; ++p) {
+             for (uint32_t j = 0; j < kBlocksPerPiece; ++j) {
+                 const uint32_t c = blk_count(ks[p] * kBlocksPerPiece + j);
+@@ -1465,6 +1473,7 @@ void sdpa_ring_resident(
+             step_entries = np;
+             step_bias_cols = bias_cols;
+             step_n_bias = n_bias;
++            DeviceZoneScopedSumN2("SR_C_STEPS");
+             run_groups(n_group, false);
+             step_entries = 1;
+             step_n_bias = 0;
+diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/sparse_ring_reader.cpp b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/sparse_ring_reader.cpp
+index 9cd86fdfe453..6cb4257f28b5 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/sparse_ring_reader.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/sparse_ring_reader.cpp
+@@ -889,9 +889,11 @@ void kernel_main() {
+                 CircularBuffer cb_v(cb_v_in);
+                 if (g_role == 2) {
+                     if (g_ahead == 0) {
++                        DeviceZoneScopedSumN2("SR_RD_BACKPRESSURE");
+                         g_try_grant(true);
+                     }
+                     {
++                        DeviceZoneScopedSumN1("SR_RD_KV_WAIT");
+                         Semaphore<>(head_receiver_semaphore_id).wait_min(res_group_pieces + 1);
+                     }
+                     cb_k.push_back(k_chunk_tiles);
+@@ -912,6 +914,7 @@ void kernel_main() {
+                 const uint32_t k_addr = cb_k.get_write_ptr();
+                 const uint32_t v_addr = cb_v.get_write_ptr();
+                 {
++                    DeviceZoneScopedSumN1("SR_RD_KV_WAIT");
+                     if (source_is_local) {
+                         fetch_block(local_k_generator, k_slice, end_seq_tile, cb_k_in, k_addr, k_tile_bytes, true);
+                         fetch_block(local_v_generator, v_slice, end_seq_tile, cb_v_in, v_addr, v_tile_bytes, false);
+@@ -928,7 +931,10 @@ void kernel_main() {
+                 const uint32_t n_recv = get_arg_val<uint32_t>(g_base + 3);
+                 const uint32_t n_rects = get_arg_val<uint32_t>(g_base + 4);
+                 {
+-                    Semaphore<>(head_sender_semaphore_id).wait_min(n_recv * res_group_pieces);
++                    {
++                        DeviceZoneScopedSumN2("SR_RD_BACKPRESSURE");
++                        Semaphore<>(head_sender_semaphore_id).wait_min(n_recv * res_group_pieces);
++                    }
+                     Semaphore<> count_src(head_valid_semaphore_id);
+                     count_src.set(res_group_pieces);
+                     for (uint32_t r = 0; r < n_rects; ++r) {

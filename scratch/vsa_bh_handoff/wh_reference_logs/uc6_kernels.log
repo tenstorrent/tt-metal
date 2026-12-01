@@ -1,0 +1,420 @@
+2026-12-01 19:48:28.360 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/jameslee/.cache/ttnn,model_cache_path=/home/jameslee/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,matmul_model_config=false,matmul_model_path=,std::nullopt}
+2026-12-01 19:48:29.268 | INFO     | models.tt_dit.tests.conftest:<module>:54 - Setting torch num_threads to 64
+============================= test session starts ==============================
+platform linux -- Python 3.10.19, pytest-9.0.3, pluggy-1.6.0 -- /home/jameslee/tt-metal/python_env/bin/python3
+cachedir: .pytest_cache
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /home/jameslee/tt-metal
+configfile: pytest.ini
+plugins: dash-2.15.0, anyio-4.15.1, split-0.11.0, cov-7.0.0, benchmark-5.2.3, github-actions-annotate-failures-0.3.0, repeat-0.9.4, timeout-2.4.0
+timeout: 1800.0s
+timeout method: signal
+timeout func_only: False
+collecting ... 2026-12-01 19:48:30.870 | WARNING  | tt_py_test_utils_common.perf.benchmarking_utils:<module>:19 - Skipping import of pydantic_models for benchmarking since not running in CI environment
+collected 8 items
+
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-dense_q256k512-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_uc6_kernels.py[0m  [1mtest_scratch_vsa_uc6_kernels[0m  [2m(wormhole_b0, dense_q256k512, wh4x8_fsdp1)[0m
+
+2026-12-01 19:48:31.063 | info     |          Device | Opening user mode device driver (tt_cluster.cpp:258)
+2026-12-01 19:48:31.063 | info     |             UMD | Cluster constructor started. (cluster.cpp:446)
+2026-12-01 19:48:31.078 | info     |             UMD | Creating TopologyDiscovery for architecture: wormhole_b0 (topology_discovery.cpp:145)
+2026-12-01 19:48:31.078 | info     |             UMD | Starting topology discovery. (topology_discovery.cpp:162)
+2026-12-01 19:48:34.132 | info     |             UMD | Established firmware bundle version: 19.10.0 (topology_discovery.cpp:686)
+2026-12-01 19:48:34.166 | info     |             UMD | Completed topology discovery. (topology_discovery.cpp:167)
+2026-12-01 19:48:34.270 | info     |             UMD | Opening local chip ids/PCIe ids: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}/[16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7] and remote chip ids {} (cluster.cpp:186)
+2026-12-01 19:48:34.285 | info     |             UMD | IOMMU: disabled (cluster.cpp:160)
+2026-12-01 19:48:34.285 | info     |             UMD | KMD version: 2.9.0 (cluster.cpp:163)
+2026-12-01 19:48:34.285 | info     |             UMD | Cluster constructor completed. (cluster.cpp:908)
+2026-12-01 19:48:34.302 | info     |             UMD | Starting devices in cluster (cluster.cpp:1509)
+2026-12-01 19:48:36.169 | info     |             UMD | Starting devices in cluster completed. (cluster.cpp:1518)
+2026-12-01 19:48:36.175 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 19:48:36.175 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 19:48:36.345 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 19:48:36.345 | info     |           Metal | Fabric config changed from FabricConfig::DISABLED to FabricConfig::FABRIC_1D_RING, reinitializing control plane (metal_env.cpp:495)
+2026-12-01 19:48:36.345 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 19:48:36.345 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 19:48:36.681 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 19:48:36.835 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 19:48:36.835 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 19:48:37.584 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 19:49:19.784 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_uc6_kernels:test_scratch_vsa_uc6_kernels:195 - RESULT variant=dense_q256k512 op_ms=832.57 min=831.44 max=832.89 rows/dev=30080 module_default=q256k512
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-dense_q128k512-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_uc6_kernels.py[0m  [1mtest_scratch_vsa_uc6_kernels[0m  [2m(wormhole_b0, dense_q128k512, wh4x8_fsdp1)[0m
+
+2026-12-01 19:49:20.125 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 19:49:20.125 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 19:49:20.125 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 19:49:20.415 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 19:49:20.542 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 19:49:20.542 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 19:49:20.683 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 19:49:57.497 | info     |    BuildKernels | compiled ring_joint_reader/16400877326221977764/ in 756 ms (build.cpp:1177)
+2026-12-01 19:49:57.570 | info     |    BuildKernels | compiled ring_joint_writer/16785899296194075994/ in 829 ms (build.cpp:1177)
+2026-12-01 19:49:57.976 | info     |    BuildKernels | compiled ring_joint_sdpa/10342183564458577872/ in 1235 ms (build.cpp:1177)
+2026-12-01 19:49:58.053 | info     |    BuildKernels | compiled ring_joint_sdpa/10342183564458577872/ in 1312 ms (build.cpp:1177)
+2026-12-01 19:49:58.139 | info     |    BuildKernels | compiled ring_joint_sdpa/10342183564458577872/ in 1398 ms (build.cpp:1177)
+2026-12-01 19:50:06.993 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_uc6_kernels:test_scratch_vsa_uc6_kernels:195 - RESULT variant=dense_q128k512 op_ms=1247.18 min=1246.75 max=1247.68 rows/dev=30080 module_default=q256k512
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-dense_q64k512-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_uc6_kernels.py[0m  [1mtest_scratch_vsa_uc6_kernels[0m  [2m(wormhole_b0, dense_q64k512, wh4x8_fsdp1)[0m
+
+2026-12-01 19:50:07.328 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 19:50:07.329 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 19:50:07.329 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 19:50:07.631 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 19:50:07.757 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 19:50:07.757 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 19:50:08.488 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 19:50:45.259 | info     |    BuildKernels | compiled ring_joint_reader/946630494071232207/ in 747 ms (build.cpp:1177)
+2026-12-01 19:50:45.327 | info     |    BuildKernels | compiled ring_joint_writer/6502110607897761194/ in 815 ms (build.cpp:1177)
+2026-12-01 19:50:45.580 | info     |    BuildKernels | compiled ring_joint_sdpa/8271360914095254983/ in 1069 ms (build.cpp:1177)
+2026-12-01 19:50:45.719 | info     |    BuildKernels | compiled ring_joint_sdpa/8271360914095254983/ in 1207 ms (build.cpp:1177)
+2026-12-01 19:50:45.836 | info     |    BuildKernels | compiled ring_joint_sdpa/8271360914095254983/ in 1324 ms (build.cpp:1177)
+2026-12-01 19:51:02.781 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_uc6_kernels:test_scratch_vsa_uc6_kernels:195 - RESULT variant=dense_q64k512 op_ms=2402.93 min=2402.62 max=2403.25 rows/dev=30080 module_default=q256k512
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_main_s0.9-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_uc6_kernels.py[0m  [1mtest_scratch_vsa_uc6_kernels[0m  [2m(wormhole_b0, sparse_main_s0.9, wh4x8_fsdp1)[0m
+
+2026-12-01 19:51:03.112 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 19:51:03.112 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 19:51:03.112 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 19:51:03.402 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 19:51:03.528 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 19:51:03.528 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 19:51:03.667 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 19:51:53.877 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_uc6_kernels:test_scratch_vsa_uc6_kernels:195 - RESULT variant=sparse_main_s0.9 op_ms=1092.14 min=1092.07 max=1092.26 rows/dev=30080 q64k512 exempt=1946 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.8101 kept_token_frac~=nan per_dev_min/max=19697930/19721941
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_main_s0.0-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_uc6_kernels.py[0m  [1mtest_scratch_vsa_uc6_kernels[0m  [2m(wormhole_b0, sparse_main_s0.0, wh4x8_fsdp1)[0m
+
+2026-12-01 19:51:54.209 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 19:51:54.210 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 19:51:54.210 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 19:51:54.501 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 19:51:54.624 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 19:51:54.624 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 19:51:55.363 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+FAILED2026-12-01 19:52:38.512 | INFO     | conftest:pytest_runtest_teardown:1233 - In custom teardown, open device ids: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}
+
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_ref_s0.9-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_uc6_kernels.py[0m  [1mtest_scratch_vsa_uc6_kernels[0m  [2m(wormhole_b0, sparse_ref_s0.9, wh4x8_fsdp1)[0m
+
+2026-12-01 19:52:38.701 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 19:52:38.702 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 19:52:38.702 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 19:52:39.027 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 19:52:39.150 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 19:52:39.150 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 19:52:39.290 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 19:53:26.804 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_uc6_kernels:test_scratch_vsa_uc6_kernels:195 - RESULT variant=sparse_ref_s0.9 op_ms=695.44 min=695.27 max=695.50 rows/dev=30080 q64k512 exempt=418 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.2939 kept_token_frac~=nan per_dev_min/max=7136724/7179999
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.9-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_uc6_kernels.py[0m  [1mtest_scratch_vsa_uc6_kernels[0m  [2m(wormhole_b0, sparse_all_s0.9, wh4x8_fsdp1)[0m
+
+2026-12-01 19:53:27.153 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 19:53:27.153 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 19:53:27.153 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 19:53:27.458 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 19:53:27.583 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 19:53:27.583 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 19:53:28.317 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 19:54:15.117 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_uc6_kernels:test_scratch_vsa_uc6_kernels:195 - RESULT variant=sparse_all_s0.9 op_ms=558.98 min=558.72 max=559.14 rows/dev=30080 q64k512 exempt=0 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.1001 kept_token_frac~=nan per_dev_min/max=2433452/2433453
+PASSED
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99-wh4x8_fsdp1]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_scratch_vsa_uc6_kernels.py[0m  [1mtest_scratch_vsa_uc6_kernels[0m  [2m(wormhole_b0, sparse_all_s0.99, wh4x8_fsdp1)[0m
+
+2026-12-01 19:54:15.464 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=200000000 from device_params (already set)
+2026-12-01 19:54:15.464 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:616)
+2026-12-01 19:54:15.464 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:669)
+2026-12-01 19:54:15.759 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-01 19:54:15.883 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)
+2026-12-01 19:54:15.883 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)
+2026-12-01 19:54:16.030 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created
+2026-12-01 19:54:52.652 | info     |    BuildKernels | compiled block_topk_route_writer/9359792405407154563/ in 453 ms (build.cpp:1177)
+2026-12-01 19:54:52.996 | info     |    BuildKernels | compiled block_topk_route_compute/17451767811902567345/ in 797 ms (build.cpp:1177)
+2026-12-01 19:54:53.002 | info     |    BuildKernels | compiled block_topk_route_reader/2624687971177449674/ in 803 ms (build.cpp:1177)
+2026-12-01 19:54:53.155 | info     |    BuildKernels | compiled block_topk_route_compute/17451767811902567345/ in 956 ms (build.cpp:1177)
+2026-12-01 19:54:53.885 | info     |    BuildKernels | compiled block_topk_route_compute/17451767811902567345/ in 1685 ms (build.cpp:1177)
+2026-12-01 19:55:03.548 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_uc6_kernels:test_scratch_vsa_uc6_kernels:195 - RESULT variant=sparse_all_s0.99 op_ms=445.00 min=444.91 max=445.23 rows/dev=30080 q64k512 exempt=0 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.0102 kept_token_frac~=nan per_dev_min/max=247912/247913
+PASSED
+
+=================================== FAILURES ===================================
+____ test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_main_s0.0-wh4x8_fsdp1] ____
+
+mesh_device = MeshDevice(4x8 grid, 32 devices), sp_axis = 1, tp_axis = 0
+num_links = 4, topology = Topology.Ring, is_fsdp = True
+variant = 'sparse_main_s0.0', reset_seeds = None
+
+    @WH_RING_TRACE
+    @pytest.mark.parametrize("variant", list(VARIANTS))
+    def test_scratch_vsa_uc6_kernels(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, variant, reset_seeds):
+        kind, args = VARIANTS[variant]
+        sp = tuple(mesh_device.shape)[sp_axis]
+        tp = tuple(mesh_device.shape)[tp_axis]
+        seq_len = sum(SEGMENTS) + GRID[0] * GRID[1] * GRID[2]
+        ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+        parallel_config = DiTParallelConfig(
+            tensor_parallel=ParallelFactor(mesh_axis=tp_axis, factor=tp),
+            sequence_parallel=ParallelFactor(mesh_axis=sp_axis, factor=sp),
+            cfg_parallel=None,
+        )
+        sparsity = args[1] if kind == "sparse" else 0.9
+        model = MiniMaxH3Attention(
+            hidden_size=HIDDEN_SIZE,
+            num_heads=NUM_HEADS,
+            head_dim=HEAD_DIM,
+            rotary_dim=HEAD_DIM // 2,
+            qk_norm_eps=QK_NORM_EPS,
+            mesh_device=mesh_device,
+            ccl_manager=ccl_manager,
+            parallel_config=parallel_config,
+            is_fsdp=is_fsdp,
+            vsa_config=MiniMaxH3VSAConfig(sparsity=sparsity) if kind == "sparse" else None,
+        )
+        shard = {sp_axis: 2, tp_axis: 1}
+        q, k, v = (
+            bf16_tensor_2dshard(torch.randn(1, NUM_HEADS, RUNG, HEAD_DIM), device=mesh_device, shard_mapping=shard)
+            for _ in range(3)
+        )
+        rows = RUNG // sp
+        extra = ""
+
+        if kind == "dense":
+            q_chunk, k_chunk = args
+            cfg = ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=ttnn.CoreCoord(*model.sdpa_worker_grid),
+                q_chunk_size=q_chunk,
+                k_chunk_size=k_chunk,
+                exp_approx_mode=False,
+                min_blocked_pack_tiles=2,
+            )
+            tt_logical_n = logical_length_tensor(mesh_device, seq_len)
+            default = model._ring_sdpa_program_config(rows)
+            extra = f"module_default=q{default.q_chunk_size}k{default.k_chunk_size}"
+
+            def op():
+                out, _p, _l = ttnn.transformer.ring_joint_scaled_dot_product_attention(
+                    input_tensor_q=q,
+                    input_tensor_k=k,
+                    input_tensor_v=v,
+                    joint_tensor_q=model.dummy_joint_input,
+                    joint_tensor_k=model.dummy_joint_input,
+                    joint_tensor_v=model.dummy_joint_input,
+                    persistent_output_buffer_k=ccl_manager.get_ag_ping_pong_buffer(
+                        k.shape, 2, model.sp_mesh_axis, dtype=k.dtype, capacity=model.kv_gather_capacity
+                    ),
+                    persistent_output_buffer_v=ccl_manager.get_ag_ping_pong_buffer(
+                        v.shape, 2, model.sp_mesh_axis, dtype=v.dtype, capacity=model.kv_gather_capacity
+                    ),
+                    joint_strategy="rear",
+                    logical_n=tt_logical_n,
+                    program_config=cfg,
+                    compute_kernel_config=model.sdpa_compute_kernel_config,
+                    dim=2,
+                    multi_device_global_semaphore=ccl_manager.get_ag_ping_pong_semaphore(model.sp_mesh_axis),
+                    num_links=ccl_manager.num_links,
+                    cluster_axis=model.sp_mesh_axis,
+                    mesh_device=mesh_device,
+                    topology=ccl_manager.topology,
+                    subdevice_id=ccl_manager.ccl_sub_device_id,
+                    ccl_core_grid_offset=(model.sdpa_worker_grid[0], 0),
+                    use_column_major_ccl=True,
+                    dynamic_local_n=False,
+                )
+                return out
+
+        else:
+            policy, _ = args
+            geometry = build_vsa_geometry(SEGMENTS, GRID, sp_factor=sp, padded_len=RUNG)
+            if policy == "ref":
+                _sparse_reference_videos(geometry, SEGMENTS, REF_SEGMENTS)
+            elif policy == "all":
+                geometry.is_exempt[:] = False
+                geometry.is_candidate[:] = geometry.valid_counts > 0
+            prepass = VSAPrepass(
+                rung=RUNG,
+                sp_factor=sp,
+                sparsity=sparsity,
+                num_heads=NUM_HEADS // tp,
+                head_dim=HEAD_DIM,
+                mesh_device=mesh_device,
+                ccl_manager=ccl_manager,
+                sp_axis=sp_axis,
+            )
+            prepass.update(geometry, traced=False)
+            model.set_vsa_prepass(prepass)
+>           routing = prepass(q, k, v)
+
+models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py:182:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+models/tt_dit/models/transformers/minimax_h3/vsa_prepass.py:136: in __call__
+    return self.routing(q, k, v, coarse=coarse)
+models/tt_dit/layers/block_topk_routing.py:632: in __call__
+    mask, coarse_out = self._run(q, k, v, self._q_bar, kv_g, coarse)
+models/tt_dit/layers/block_topk_routing.py:593: in _run
+    self._route_progs[coarse] = self._programs(q, q_bar, kv_g, mask, coarse_out, coarse)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <models.tt_dit.layers.block_topk_routing.BlockTopKRouting object at 0x7f355068c850>
+x = device_id: 24, MeshCoordinate([0, 0])
+ttnn.Tensor([[[[ 1.0391e+00, -9.2969e-01,  ...,  2.7344e-01, -4.4922e-01],
+     ...2,  ..., -7.3438e-01,  3.9258e-01]]]], shape=Shape([1, 14, 30080, 128]), dtype=DataType::BFLOAT16, layout=Layout::TILE)
+q_bar = device_id: 24, MeshCoordinate([0, 0])
+ttnn.Tensor([[[[-9.8978e+33, -1.7109e+00,  ...,  9.4296e+26, -8.0859e-01],
+     ...-01,  ...,  4.8195e-36, -1.8066e-01]]]], shape=Shape([1, 14, 480, 128]), dtype=DataType::BFLOAT16, layout=Layout::TILE)
+kv_g = device_id: 24, MeshCoordinate([0, 0])
+ttnn.Tensor([[[[-4.1558e-21, -5.3906e-01,  ...,  1.4979e+29, -4.1602e-01],
+     ...01,  ...,  1.9901e+14,  4.1211e-01]]]], shape=Shape([1, 28, 3840, 128]), dtype=DataType::BFLOAT16, layout=Layout::TILE)
+mask = device_id: 24, MeshCoordinate([0, 0])
+ttnn.Tensor([[[[1051745897, 3211443185,  ..., 1063878903, 1059840227],
+         ...9,  ..., 1038468393, 1067224107]]]], shape=Shape([1, 14, 480, 3840]), dtype=DataType::UINT32, layout=Layout::ROW_MAJOR)
+coarse_out = device_id: 24, MeshCoordinate([0, 0])
+ttnn.Tensor([[[[-1.0376e-19,  1.4453e+00,  ...,  5.1237e+14,  1.3281e-01],
+     ...1,  ...,  2.2972e-27,  5.4688e-01]]]], shape=Shape([1, 1, 30080, 1792]), dtype=DataType::BFLOAT16, layout=Layout::TILE)
+coarse = True
+
+    def _programs(
+        self,
+        x: ttnn.Tensor,
+        q_bar: ttnn.Tensor,
+        kv_g: ttnn.Tensor,
+        mask: ttnn.Tensor,
+        coarse_out: ttnn.Tensor,
+        coarse: bool,
+    ) -> tuple[ttnn.MeshProgramDescriptor, list[tuple[list[int], list[int], list[int], list[int]]]]:
+        """The program per ring position, or per device where the fabric connection args of a ring position's devices
+        differ, and, in the same order, the reader's common args after the addresses, the writer's after the addresses
+        and the writer's after ``q_bar`` and ``kv_g``, and the pool reader's after its addresses. Pool and route run on
+        every core but the senders, which push this device's shard to the peers."""
+        H, D, L = self.num_heads, self.head_dim, self.num_links
+        RT, DT, NBPT, NBGT, KT = self.rows // TILE, D // TILE, self.nb_pad // TILE, self.n_blocks_pad // TILE, self.kt
+        MC = min(MASK_PAGE_TILES, NBGT)
+        assert NBGT % MC == 0 and DT <= 4, (NBGT, DT)
+        nx, ny, grid = self._cores()
+        senders = self._sender_cores()
+        cores = ttnn.CoreRangeSet(
+            [
+                ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(nx - 1, ny - 2)),
+                ttnn.CoreRange(ttnn.CoreCoord(0, ny - 1), ttnn.CoreCoord(senders[0].x - 1, ny - 1)),
+            ]
+        )
+        send_cores = ttnn.CoreRangeSet([ttnn.CoreRange(senders[0], senders[-1])])
+        ncores = nx * ny - len(senders)
+        units = H * NBPT
+        pool_units, kv_units = 3 * H * NBPT, 2 * H * NBPT
+        scale = _f32_bits(1.0 / math.sqrt(D))
+        pool_ct = [H, RT, DT, NBPT, nx, ny, pool_units, ncores, NBGT]
+        ins = self._route_inputs(q_bar, kv_g)
+        outs = [mask, coarse_out, self.kth_index.value]
+        bf16, f32 = ttnn.bfloat16, ttnn.float32
+        mask_page = TILE * MC * TILE * 4
+        sizes = [
+            (0, DT, bf16),
+            (1, 2 * DT, bf16),
+            (2, N_CONST_TILES, bf16),
+            (7, 2, f32),
+            (8, 2, f32),
+            (9, 1, f32),
+            (19, 1, f32),
+            (20, 1, f32),
+            (24, NBGT, f32),
+            (25, KT, f32),
+            (26, 1, f32),
+            (28, 1, f32),
+        ]
+        if coarse:
+            sizes += [(10, 2, f32), (11, 2 * DT, bf16), (12, 1, f32), (13, 1, f32), (14, 1, f32), (15, 1, f32)]
+            sizes += [(17, 2 * DT, bf16), (18, 1, f32), (22, DT, bf16)]
+        # The pool phase's buffers: data, pooling tiles, zero tile, full-block pooling table, output.
+        sizes += [(3, 3 * 4 * DT, bf16), (4, 3 * 4, bf16), (5, 1, bf16), (27, 32, bf16), (30, 2 * DT, bf16)]
+
+        # p = exp(...) is produced and consumed in chunks of PC column tiles; between chunks the DT + 1 partial
+        # sums spill to cb 6 (on the senders, cb 6 is their packet buffer).
+        def chunk_sizes(pc: int) -> list[tuple]:
+            if not coarse:
+                return []
+            return [(29, pc, f32)] + ([(6, DT + 1, f32)] if pc < NBGT else [])
+
+        # The claimed units' pages and the end page.
+        units_bytes = (pool_units + 1) * 16
+        # The senders' page (block_pool_units.hpp SenderPage): the per-unit completion flags, the page's address in its
+        # own 16 B word, then for the queue one request word and one 16 B reply word per pool core.
+        flag_bytes = (_round_up(kv_units, 4) + 4 + _round_up(ncores, 4) + 4 * ncores) * 4
+
+        def total(pc: int) -> int:
+            cb_bytes = sum(
+                n * (TILE_BYTES_FP32 if dt == f32 else TILE_BYTES_BF16) for _, n, dt in sizes + chunk_sizes(pc)
+            )
+            return cb_bytes + 2 * mask_page + KTH_INDEX_WORDS * 4 + self.nb_pad * 4 + units_bytes + flag_bytes
+
+        chunks = [pc for pc in range(NBGT, 0, -4) if NBGT % pc == 0]
+        PC = next((pc for pc in chunks if total(pc) <= L1_CB_BUDGET), chunks[-1])
+        if total(PC) > L1_CB_BUDGET:
+>           raise ValueError(f"block_topk_route circular buffers need {total(PC)} B of L1 (> {L1_CB_BUDGET})")
+E           ValueError: block_topk_route circular buffers need 1501952 B of L1 (> 1300000)
+
+models/tt_dit/layers/block_topk_routing.py:453: ValueError
+=============================== warnings summary ===============================
+<frozen importlib._bootstrap>:241
+  <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyPacked has no __module__ attribute
+
+<frozen importlib._bootstrap>:241
+  <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+- generated xml file: /home/jameslee/tt-metal/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+54.30s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-dense_q64k512-wh4x8_fsdp1]
+50.22s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_main_s0.9-wh4x8_fsdp1]
+47.53s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99-wh4x8_fsdp1]
+47.53s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_ref_s0.9-wh4x8_fsdp1]
+46.82s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.9-wh4x8_fsdp1]
+46.33s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-dense_q128k512-wh4x8_fsdp1]
+42.21s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-dense_q256k512-wh4x8_fsdp1]
+36.10s call     models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_main_s0.0-wh4x8_fsdp1]
+6.72s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-dense_q256k512-wh4x8_fsdp1]
+1.38s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.9-wh4x8_fsdp1]
+1.37s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-dense_q64k512-wh4x8_fsdp1]
+1.36s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_main_s0.0-wh4x8_fsdp1]
+0.79s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99-wh4x8_fsdp1]
+0.78s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_ref_s0.9-wh4x8_fsdp1]
+0.77s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-dense_q128k512-wh4x8_fsdp1]
+0.76s setup    models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_main_s0.9-wh4x8_fsdp1]
+0.11s teardown models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-dense_q64k512-wh4x8_fsdp1]
+0.11s teardown models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.99-wh4x8_fsdp1]
+0.11s teardown models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_all_s0.9-wh4x8_fsdp1]
+0.11s teardown models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_ref_s0.9-wh4x8_fsdp1]
+0.11s teardown models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-dense_q128k512-wh4x8_fsdp1]
+0.11s teardown models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_main_s0.9-wh4x8_fsdp1]
+0.10s teardown models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-dense_q256k512-wh4x8_fsdp1]
+0.09s teardown models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_main_s0.0-wh4x8_fsdp1]
+=========================== short test summary info ============================
+FAILED models/tt_dit/tests/models/minimax_h3/test_scratch_vsa_uc6_kernels.py::test_scratch_vsa_uc6_kernels[wormhole_b0-sparse_main_s0.0-wh4x8_fsdp1] - ValueError: block_topk_route circular buffers need 1501952 B of L1 (> 1300000)
+============= 1 failed, 7 passed, 2 warnings in 394.40s (0:06:34) ==============
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute
+2026-12-01 19:55:05.380 | info     |    BuildKernels | JIT cache stats: 97/112 hits (86.6%) [97 cached, 7831 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:386)
+2026-12-01 19:55:05.380 | info     |    BuildKernels | JIT telemetry: 42 registered TelemetryTokens (build_cache_telemetry.cpp:599)
+2026-12-01 19:55:05.407 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:610)
+2026-12-01 19:55:05.407 | info     |             UMD | Closing devices in cluster (cluster.cpp:1523)
+2026-12-01 19:55:07.153 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1533)
+2026-12-01 19:55:07.154 | info     |             UMD | Cluster destructor started. (cluster.cpp:1244)
+2026-12-01 19:55:07.154 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1257)
