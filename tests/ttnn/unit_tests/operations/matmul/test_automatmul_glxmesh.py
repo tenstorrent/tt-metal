@@ -247,6 +247,8 @@ def test_glx_all_gather_matmul_x_placement(mesh_device, axis, path, kind):
 RS = {
     "q_down": (2176, 5120, "bf8", "HiFi2", 0.999),
     "l70_ff1": (2048, 3584, "bf4", "LoFi", 0.99),
+    # a block width the decoupled RS's bank pairs take on both axes (N / n / 32 % 8 == 0): Qwen TP8 wo-like K
+    "rsd": (1536, 4096, "bf8", "HiFi2", 0.999),
 }
 
 
@@ -294,7 +296,7 @@ def rs_paths(mesh, axis, op, S):
 @FABRICS
 @AXES
 @pytest.mark.timeout(TIMEOUT)
-@pytest.mark.parametrize("op, S", [("q_down", 512), ("l70_ff1", 128), ("q_down", 2048)])
+@pytest.mark.parametrize("op, S", [("q_down", 512), ("l70_ff1", 128), ("q_down", 2048), ("rsd", 512), ("rsd", 4096)])
 def test_glx_matmul_reduce_scatter(mesh_device, axis, op, S):
     paths = rs_paths(mesh_device, axis, op, S)
     assert "split" in paths
