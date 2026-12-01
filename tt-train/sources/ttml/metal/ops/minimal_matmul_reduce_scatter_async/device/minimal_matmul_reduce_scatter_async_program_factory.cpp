@@ -296,7 +296,7 @@ MinimalMatmulReduceScatterAsyncProgramFactory::create_at(
         tt::tt_metal::CreateSemaphore(program, core_grid, 0), tt::tt_metal::CreateSemaphore(program, core_grid, 0)};
     const std::array<uint32_t, 2> taken_semaphore_ids = {
         tt::tt_metal::CreateSemaphore(program, core_grid, 0), tt::tt_metal::CreateSemaphore(program, core_grid, 0)};
-    const bool stage_in_l1 = layout.stages_in_l1(K_tiles, max_producers);
+    const bool stage_in_l1 = layout.stages_in_l1(K_tiles, max_producers, tiles_per_packet);
 
     const bool in0_is_output_writer = !transpose_core_grid;
     const bool in1_is_output_writer = transpose_core_grid;

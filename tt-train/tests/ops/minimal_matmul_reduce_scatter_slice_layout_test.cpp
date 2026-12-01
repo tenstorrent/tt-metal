@@ -177,17 +177,19 @@ TEST(MinimalMatmulReduceScatterSliceLayoutTest, StagesInL1WhenTheMatmulOutlastsT
     const SliceLayout alternating = make_slice_layout(512, 128, 8, 10, 12, 8, 8, 2);
     ASSERT_EQ(alternating.M_blocks, 1U);
     ASSERT_GT(alternating.N_blocks, 1U);
-    EXPECT_FALSE(alternating.stages_in_l1(16, 60));
-    EXPECT_TRUE(alternating.stages_in_l1(30, 60));
+    EXPECT_FALSE(alternating.stages_in_l1(16, 60, 2));
+    EXPECT_TRUE(alternating.stages_in_l1(30, 60, 2));
+    EXPECT_FALSE(alternating.stages_in_l1(14, 60, 4));
+    EXPECT_TRUE(alternating.stages_in_l1(16, 60, 4));
 
     const SliceLayout paired = make_slice_layout(512, 128, 4, 10, 12, 8, 8, 2);
     ASSERT_EQ(paired.M_blocks, 2U);
-    EXPECT_FALSE(paired.stages_in_l1(32, 60));
-    EXPECT_TRUE(paired.stages_in_l1(60, 60));
+    EXPECT_FALSE(paired.stages_in_l1(32, 60, 2));
+    EXPECT_TRUE(paired.stages_in_l1(60, 60, 2));
 
     const SliceLayout one_way = make_slice_layout(512, 128, 8, 10, 12, 8, 8, 1);
-    EXPECT_FALSE(one_way.stages_in_l1(32, 60));
-    EXPECT_TRUE(one_way.stages_in_l1(60, 60));
+    EXPECT_FALSE(one_way.stages_in_l1(32, 60, 2));
+    EXPECT_TRUE(one_way.stages_in_l1(60, 60, 2));
 }
 
 TEST(MinimalMatmulReduceScatterSliceLayoutTest, RejectsRowsThatDoNotSplitOverTheRing) {
