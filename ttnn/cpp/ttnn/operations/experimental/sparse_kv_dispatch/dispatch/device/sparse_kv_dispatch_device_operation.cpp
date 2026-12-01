@@ -168,12 +168,17 @@ void validate_config(const SparseKvDispatchParams& p, const SparseKvDispatchInpu
     TT_FATAL(p.replay == 0 || t.replay_buffer.has_value(), "sparse_kv_dispatch replay needs replay_buffer");
     TT_FATAL(
         p.active_from == 0 || t.chunk_start_tensor.has_value(), "sparse_kv_dispatch active_from needs chunk_start_tensor");
+    // natural_landing puts owner o's rows at o * (rows / chips): the gather's layout only for an output of max_rows
+    // rows.
     TT_FATAL(
-        !p.natural_landing || (t.output_tensor.padded_shape()[2] >= p.max_rows &&
-                               t.output_tensor.padded_shape()[2] % t.input_tensor.device()->num_devices() == 0),
-        "sparse_kv_dispatch natural_landing: the output's {} rows must cover max_rows {} in equal parts per chip",
-        t.output_tensor.padded_shape()[2],
-        p.max_rows);
+        !p.natural_landing || t.output_tensor.padded_shape()[2] == p.max_rows,
+        "sparse_kv_dispatch natural_landing: the output must have max_rows {} rows (the gathered layout), got {}",
+        p.max_rows,
+        t.output_tensor.padded_shape()[2]);
+    TT_FATAL(
+        !p.natural_landing || p.part == 0,
+        "sparse_kv_dispatch natural_landing sends every needed row (part ALL), got part {}",
+        p.part);
     TT_FATAL(
         p.replay != 2 || p.skip_exchange, "sparse_kv_dispatch replay=2 needs skip_exchange (an earlier call's slices)");
     if (p.replay != 0) {

@@ -32,6 +32,9 @@ from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_du
 # DSA indexer weight names are owned by TtIndexer.WEIGHT_NAMES (single source of truth). A
 # module-level INDEXER_WEIGHT_NAMES alias is defined at the bottom of this file for back-compat.
 
+# topk_large_indices' default two-level cutover: the search length from which it selects in two levels.
+TOPK_TWO_LEVEL_DEFAULT_CUTOVER = 98_304
+
 
 # Opt-in diagnostic for the chunked-prefill end-to-end timer. The ring-indexer call is asynchronous,
 # so this measures host operation setup / program-cache handling / command submission, not device completion.

@@ -85,13 +85,14 @@ constexpr uint32_t cb_stage = get_named_compile_time_arg_val("cb_stage");
 constexpr uint32_t cb_pool = get_named_compile_time_arg_val("cb_pool");
 constexpr uint32_t idle_flush =
     get_named_compile_time_arg_val("idle_flush");  // idle spins before partial slots are published
-constexpr uint32_t class_parity = get_named_compile_time_arg_val("class_parity");
+constexpr uint32_t class_parity = get_named_compile_time_arg_val("class_parity");  // the class parity this RISC serves
 // The call does nothing for chunks starting before this row (0: always runs).
 constexpr uint32_t active_from = get_named_compile_time_arg_val("active_from");
+constexpr uint32_t chunk_start_cb = get_named_compile_time_arg_val("chunk_start_cb");
 // Land each row where a gather of the whole prefix puts it, instead of at its compact page, so readers keep the natural
 // indices (and remap them block-cyclically, as sparse_sdpa does); the rank table is then unused. That layout is
 // owner-major: owner o's local rows at o * (output_rows / chip_count), in its local order.
-constexpr bool natural_landing = get_named_compile_time_arg_val("natural_landing") != 0;  // the class parity this RISC serves
+constexpr bool natural_landing = get_named_compile_time_arg_val("natural_landing") != 0;
 constexpr uint32_t worker_go_semaphore =
     get_named_compile_time_arg_val("worker_go_semaphore");  // BRISC releases NCRISC after the chip barrier
 constexpr auto output_args = TensorAccessorArgs<0>();
@@ -369,13 +370,10 @@ struct ForwardedPackets {
             // the DRAM round trip overlaps them
             // (one read a block: a slot's rows mostly come from a few blocks; landing_pages[i]: row i's page in the CB)
             uint32_t landing_pages[rows_per_packet];
-            {
+            if constexpr (!natural_landing) {  // (natural_landing: rows land where the gather puts them, no rank pages)
                 uint32_t last_blk = ~0u;
                 uint32_t pages = 0;
                 for (uint32_t i = 0; i < n; ++i) {
-                    if (natural_landing) {
-                        break;  // (rows land at their own row: no rank pages)
-                    }
                     if (e_m[i] & buffers.local_chip_mask) {
                         const uint32_t blk = entry_row(e_w0[i]) / stripe;
                         if (blk != last_blk) {
@@ -1193,7 +1191,7 @@ struct OriginRows {
 };
 
 void kernel_main() {
-    if (dispatch_inactive<active_from>(align64(get_write_ptr(row_cb)) + class_parity * 64)) {
+    if (dispatch_inactive<active_from, chunk_start_cb>(class_parity)) {
         if constexpr (class_parity == 0) {  // the TRISCs' release, only to return
             reinterpret_cast<volatile tt_l1_ptr WorkerControl*>(get_write_ptr(cb_ctrl))->inactive = 1;
             cb_reserve_back(worker_plan_cb, 1);

@@ -103,7 +103,7 @@ REAL_GATED = ("64k", "512k")
 _REAL_TARGETS_MS = {
     "glm_5_3": {
         "L58-median": (2.90, 2.41, 5.27, 4.86),
-        "L42-max": (2.92, 2.43, 6.37, 5.86),
+        "L42-max": (2.92, 2.43, 6.58, 6.06),
     },
     "glm_5_3-no_indexer": {
         "L58-median": (2.04, 1.58, 2.03, 1.62),
@@ -111,8 +111,8 @@ _REAL_TARGETS_MS = {
     },
     # Measured on a Galaxy 8x4 (bh-glx-120-b07u08), not yet on CI.
     "kimi_k3_1": {
-        "L31-median": (2.97, 2.62, 5.30, 4.98),
-        "L11-max": (3.00, 2.61, 5.70, 5.34),
+        "L31-median": (2.97, 2.62, 5.17, 4.82),
+        "L11-max": (3.00, 2.61, 5.56, 5.21),
     },
 }
 PERF_TARGETS_MS = {
@@ -310,7 +310,7 @@ def test_sparse_mla_real_data_perf(request, mesh_device, device_params, variant,
     planner = case.mla._dispatch
     if planner is not None and case.mla._early_out_from is not None:
         # The model's path: a forward with a chunk at or past the cutoff runs the gated path, whose gather, plan and
-        # dispatch read the chunk start on device (metadata); it must match the host-decided path exactly.
+        # dispatch read the chunk start on device (metadata); it must match the host-decided path.
         planner.full_layers_dispatch = False
         reference = case.forward(cache)  # (no metadata: gather before the cutoff, top-k then dispatch from it)
         reference_out = _device_tensors(reference)

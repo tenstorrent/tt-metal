@@ -48,6 +48,7 @@ constexpr uint32_t owner_blocks_max = get_named_compile_time_arg_val("owner_bloc
 constexpr uint32_t cb_ctrl = get_named_compile_time_arg_val("cb_ctrl");
 constexpr uint32_t cb_send = get_named_compile_time_arg_val("cb_send");
 constexpr uint32_t active_from = get_named_compile_time_arg_val("active_from");  // (dispatch_active.hpp)
+constexpr uint32_t chunk_start_cb = get_named_compile_time_arg_val("chunk_start_cb");
 constexpr uint32_t sem_go =
     get_named_compile_time_arg_val("sem_go");  // the reader's release, ring counters, its done flag
 constexpr uint32_t sem_filled = get_named_compile_time_arg_val("sem_filled");
@@ -364,7 +365,7 @@ struct PortSender {
 };
 
 void kernel_main() {
-    if (dispatch_inactive<active_from>(align64(get_write_ptr(cb_send)))) {
+    if (dispatch_inactive<active_from, chunk_start_cb>(0)) {
         return;
     }
     initialize_port();
