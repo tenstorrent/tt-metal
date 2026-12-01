@@ -43,6 +43,15 @@ if git clone -q --depth 1 -b $RC_TAG https://github.com/linux-rdma/rdma-core.git
   && (cd $RC && EXTRA_CMAKE_FLAGS="-DNO_PYVERBS=1 -DNO_MAN_PAGES=1" bash build.sh) >> /tmp/rc-build.log 2>&1; then
   echo "PROBE rdma-core $RC_TAG built"
   LD_LIBRARY_PATH=$RC/build/lib python3 $D/dmabuf_reg.py /dev/tenstorrent/$DEV $NIC 2>&1 | sed "s/^/PROBE dmabuf-$RC_TAG /"
+  if [ -n "$G" ]; then
+    for SZ in 4096 1048576; do
+      LD_LIBRARY_PATH=$RC/build/lib timeout 60 $RC/build/bin/ibv_rc_pingpong -d $NIC -g $G -s $SZ -n 1000 > /tmp/pp2-srv.log 2>&1 &
+      sleep 3
+      LD_LIBRARY_PATH=$RC/build/lib timeout 60 $RC/build/bin/ibv_rc_pingpong -d $NIC -g $G -s $SZ -n 1000 127.0.0.1 > /tmp/pp2-cli.log 2>&1
+      echo "PROBE rc loopback $RC_TAG size $SZ exit $?: $(tail -3 /tmp/pp2-cli.log | tr '\n' ' ') server: $(tail -3 /tmp/pp2-srv.log | tr '\n' ' ')"
+      wait
+    done
+  fi
 else
   echo "PROBE rdma-core $RC_TAG build failed: $(tail -5 /tmp/rc-build.log | tr '\n' ' ')"
 fi
