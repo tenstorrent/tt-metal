@@ -201,8 +201,7 @@ void kernel_main() {
             PlanLayout<stage_num_cores, ks::cap_blocks(stage_pages, stage_slot_bytes, stage_num_cores, stage_run)>;
         const uint32_t core = get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::STAGE_CORE_INDEX);
         const uint32_t meta = experimental::CB(cb_stage).get_write_ptr();
-        const auto* list =
-            reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(meta);
+        const auto* list = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(meta);
         stage.slots = meta + ks::meta_bytes(stage_num_cores);
         stage.xy = reinterpret_cast<const uint32_t*>(get_common_arg_addr(stage_xy_arg));
         stage.init_coords();

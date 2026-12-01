@@ -146,7 +146,6 @@ void kernel_main() {
     using Stage = sparse_sdpa::KvStage<stage_num_cores, stage_slot_bytes, stage_num_banks, stage_run>;
     Stage stage;
     if constexpr (staging) {
-        DeviceZoneScopedN("KVSTAGE");
         namespace ks = sparse_sdpa::kv_stage;
         using Layout = sparse_sdpa::
             PlanLayout<stage_num_cores, ks::cap_blocks(stage_pages, stage_slot_bytes, stage_num_cores, stage_run)>;
@@ -186,8 +185,7 @@ void kernel_main() {
             sparse_sdpa::wait_sem_at_least(staged_sem, G);
             sparse_sdpa::broadcast_value<stage_num_cores>(plan_l1, ks::PLAN_GO, stage.xy, rect);
         }
-        {
-            DeviceZoneScopedN("KVSAMP");
+        {  // sample: read this core's first two idx rows; the reader counts the first, the writer the second
             const uint32_t first = tok_start - (head_c0 != 0 ? 1u : 0u);
             const uint32_t end = tok_start + tok_count + (tail_c1 != 0 ? 1u : 0u);
             const uint32_t rows_l1 = stage.slots + ks::SAMPLE_IDX_OFFSET;
@@ -196,32 +194,23 @@ void kernel_main() {
                 noc.async_read(
                     idx, UnicastEndpoint{}, idx_row_bytes, {.page_id = t}, {.addr = rows_l1 + ntok * idx_row_bytes});
             }
-            {
-                DeviceZoneScopedN("KVIDX");
-                noc.async_read_barrier();
-            }
+            noc.async_read_barrier();
             invalidate_l1_cache();
             // The writer samples the second token (see its staging).
             sparse_sdpa::set_local_sem(ks::IDX_SEMAPHORE_ID, 1 + ntok);
             sparse_sdpa::post_samples<G>(
                 rows_l1, idx_row_bytes, ntok < 1 ? ntok : 1, topk, owner_noc, ctr_l1, nblocks, plan_l1);
         }
+        // Owners: plan their share of the blocks once every RISC's samples landed; segments go to core 0.
         if (owner) {
-            {
-                DeviceZoneScopedN("KVWSAMP");
-                sparse_sdpa::wait_sem_at_least(get_semaphore(ks::SAMPLES_SEMAPHORE_ID), 2 * stage_num_cores);
-            }
+            sparse_sdpa::wait_sem_at_least(get_semaphore(ks::SAMPLES_SEMAPHORE_ID), 2 * stage_num_cores);
             const uint32_t seg_l1 = list_l1 + g * Layout::SEG * 2;
-            {
-                DeviceZoneScopedN("KVPLAN");
-                Plan::plan(
-                    reinterpret_cast<const uint32_t*>(ctr_l1),
-                    nblk,
-                    g,
-                    Stage::table,
-                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(seg_l1));
-            }
-            DeviceZoneScopedN("KVBC");
+            Plan::plan(
+                reinterpret_cast<const uint32_t*>(ctr_l1),
+                nblk,
+                g,
+                Stage::table,
+                reinterpret_cast<volatile tt_l1_ptr uint16_t*>(seg_l1));
             if constexpr (Layout::SEG > 0) {
                 if (core != 0) {  // the segment goes to core 0, which multicasts the whole list
                     invalidate_l1_cache();
@@ -238,33 +227,26 @@ void kernel_main() {
             }
             sparse_sdpa::broadcast_value<stage_num_cores>(plan_l1, Layout::STAGED + ks::PLAN_BASE, stage.xy, rect);
         }
-        {
-            DeviceZoneScopedN("KVWPLAN");
-            sparse_sdpa::wait_sem_at_least(plan_l1, ks::PLAN_BASE);
-        }
+        sparse_sdpa::wait_sem_at_least(plan_l1, ks::PLAN_BASE);
         const uint32_t staged = sparse_sdpa::sem_value(plan_l1) - ks::PLAN_BASE;
         if (staged > 0) {  // nothing staged skips the copy and its handshake
-            {
-                DeviceZoneScopedN("KVCOPY");
-                invalidate_l1_cache();
-                Stage::template build_table<Layout>(list, staged, nblocks);
-                sparse_sdpa::stage_copy_runs<
-                    block_cyclic,
-                    bc_chunk_local,
-                    bc_sp,
-                    bc_shard_stride_gap,
-                    bc_slab_stride_gap,
-                    stage_num_cores,
-                    Layout>(stage, kv, kv_batch_page_offset, list, staged, core, 0);
-                sparse_sdpa::wait_sem_at_least(get_semaphore(ks::WRITER_SEMAPHORE_ID), 1);
-            }
+            invalidate_l1_cache();
+            Stage::template build_table<Layout>(list, staged, nblocks);
+            sparse_sdpa::stage_copy_runs<
+                block_cyclic,
+                bc_chunk_local,
+                bc_sp,
+                bc_shard_stride_gap,
+                bc_slab_stride_gap,
+                stage_num_cores,
+                Layout>(stage, kv, kv_batch_page_offset, list, staged, core, 0);
+            sparse_sdpa::wait_sem_at_least(get_semaphore(ks::WRITER_SEMAPHORE_ID), 1);
             noc_semaphore_inc(core0 | staged_sem, 1);
             const uint32_t live_l1 = get_semaphore(ks::LIVE_SEMAPHORE_ID);
             if (core == 0) {
                 sparse_sdpa::wait_sem_at_least(staged_sem, 2 * G + stage_num_cores);
                 sparse_sdpa::broadcast_value<stage_num_cores>(live_l1, 1, stage.xy, rect);
             }
-            DeviceZoneScopedN("KVWLIVE");
             sparse_sdpa::wait_sem_at_least(live_l1, 1);
         }
         if (core == 0) {

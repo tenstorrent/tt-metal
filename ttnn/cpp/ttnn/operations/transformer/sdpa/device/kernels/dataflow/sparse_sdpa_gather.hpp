@@ -469,8 +469,8 @@ struct PlanLayout {
 // Count SAMPLES / 2 evenly spaced valid picks of one token row (topk picks) at their blocks' owners (NoC atomic
 // increments). Returns the valid picks sampled.
 template <uint32_t Owners>
-FORCE_INLINE uint32_t count_samples(
-    const uint32_t* picks, uint32_t topk, const uint64_t* owner_noc, uint32_t ctr_l1, uint32_t nblocks) {
+FORCE_INLINE uint32_t
+count_samples(const uint32_t* picks, uint32_t topk, const uint64_t* owner_noc, uint32_t ctr_l1, uint32_t nblocks) {
     constexpr uint32_t PER_TOKEN = tuning::SAMPLES / 2 > 0 ? tuning::SAMPLES / 2 : 1;
     const uint32_t step = topk / PER_TOKEN > 0 ? topk / PER_TOKEN : 1;
     uint32_t n = 0;
@@ -481,7 +481,7 @@ FORCE_INLINE uint32_t count_samples(
         }
         ++n;
         const uint32_t b = v >> tuning::BLOCK_SHIFT;
-        if (b < nblocks) {  // the partial last block is never staged
+        if (b < nblocks) {                  // the partial last block is never staged
             const uint32_t j = b / Owners;  // 16-bit counter j: half j % 2 of word 1 + j / 2
             noc_semaphore_inc(owner_noc[b - j * Owners] | (ctr_l1 + 4 * (1 + j / 2)), (j & 1) ? 0x10000u : 1u);
         }
@@ -517,13 +517,13 @@ FORCE_INLINE void post_samples(
     }
 }
 
-// An owner's plan: stage its hottest blocks, as many as minimize COPY_COST_PER_1K * rows + MISS_COST * max(0, KNEE_PCT -
-// sampled coverage) (sparse_sdpa_tuning.hpp) with its blocks standing for all (rows and coverage times Owners), at
-// most CapG. ctr: [0] all samples, then a 16-bit count per owner block (half j % 2 of word 1 + j / 2, zero up to a multiple of 8
-// blocks). The scan
-// keeps each count, saturated at LEVELS - 1, in `counts` (the RISC's zeroed block table) and how many blocks have each
-// count; whole levels are taken from the top. Lists the blocks above the cut level, then the cut level's first ones,
-// as global block numbers j * Owners + g; the rest of the CapG entries are NO_BLOCK.
+// An owner's plan: stage its hottest blocks, as many as minimize COPY_COST_PER_1K * rows + MISS_COST * max(0, KNEE_PCT
+// - sampled coverage) (sparse_sdpa_tuning.hpp) with its blocks standing for all (rows and coverage times Owners), at
+// most CapG. ctr: [0] all samples, then a 16-bit count per owner block (half j % 2 of word 1 + j / 2, zero up to a
+// multiple of 8 blocks). The scan keeps each count, saturated at LEVELS - 1, in `counts` (the RISC's zeroed block
+// table) and how many blocks have each count; whole levels are taken from the top. Lists the blocks above the cut
+// level, then the cut level's first ones, as global block numbers j * Owners + g; the rest of the CapG entries are
+// NO_BLOCK.
 template <uint32_t CapG, uint32_t Owners>
 struct BlockPlan {
     static constexpr uint32_t LEVELS = tuning::PLAN_LEVELS;

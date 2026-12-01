@@ -121,12 +121,15 @@ enum : uint32_t { TOK_START = 0, TOK_COUNT, HEAD_C0, TAIL_C1, PREV_NOC_X, PREV_N
 // 10K-110K distinct rows. Before attention the op copies the hottest BLOCK-row blocks of the picks' logical rows into
 // the free L1 of its cores and gathers the picks inside them from there; the rest still come from DRAM, so the output
 // does not depend on the staging. Knobs: sparse_sdpa_tuning.hpp.
-//   1. Every SAMPLER_STRIDE-th reader posts the blocks of SAMPLES picks of its first token to core 0 (SAMPLES_SEM).
-//   2. Core 0 picks the blocks (BlockPlan), sends the staged block list to every core, then its length + 1 (PLAN_SEM).
-//      Each RISC maps logical block -> staged block in its own local memory (KvStage::table).
-//   3. Each core's reader and writer copy its runs of the staged blocks (KvStage), then count in on core 0
-//   (STAGED_SEM),
-//      which sets LIVE_SEM on every core; attention starts after it.
+//   1. Plan owners (PlanLayout: OWNERS cores, each owning the blocks b % OWNERS == its index) zero their sample
+//      counters and count in on core 0 (STAGED_SEM), which sets PLAN_GO on every core (PLAN_SEM).
+//   2. Every core's reader and writer each sample SAMPLES / 2 picks of one of its tokens and count them at the picks'
+//      owners with NoC atomic increments, then count in on every owner (SAMPLES_SEM).
+//   3. Each owner plans its share of the blocks (BlockPlan) and sends its list segment to core 0 (STAGED_SEM), which
+//      multicasts the whole list, then PLAN_BASE + the staged block count (PLAN_SEM). Each RISC maps logical block ->
+//      staged block in its own local memory (KvStage::table).
+//   4. Each core's reader and writer copy its runs of the staged blocks (KvStage), then count in on core 0
+//      (STAGED_SEM), which sets LIVE_SEM on every core; attention starts after it.
 namespace kv_stage {
 // Rows of one DRAM bank copied per read (a run). A run group's num_banks * run logical rows must map to consecutive
 // physical pages, so in a block-cyclic cache they must lie inside one block of chunk_local rows.

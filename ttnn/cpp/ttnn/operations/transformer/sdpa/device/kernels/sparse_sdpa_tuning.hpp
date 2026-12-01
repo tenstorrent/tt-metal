@@ -16,10 +16,9 @@ constexpr uint32_t SCALED_K_TRID_RING = 8;  // scaled FP8 KV
 // Landed rows whose scales the staged gather expands per fence (the fence drains the RISC's earlier stores).
 constexpr uint32_t LANDED_BATCH = 8;
 
-// KV staging. Every SAMPLER_STRIDE-th core sends SAMPLES evenly spaced picks of its first token to core 0.
-constexpr uint32_t SAMPLER_STRIDE = 1;
+// KV staging. Every core samples SAMPLES evenly spaced picks, half of each of its (first two) tokens.
 constexpr uint32_t SAMPLES = 32;
-// Staged unit: 2^BLOCK_SHIFT logical rows. Smaller blocks get fewer samples each, so the plan overrates them.
+// Staged unit: 2^BLOCK_SHIFT logical rows (kv_stage::MAX_BLOCKS sizes the block table for a 512K-row cache).
 constexpr uint32_t BLOCK_SHIFT = 8;
 // The plan stages the hottest blocks minimizing, in 0.1 us: COPY_COST_PER_1K * rows / 1024 + MISS_COST *
 // max(0, KNEE_PCT - sampled coverage %). The copy runs before attention; misses slow attention only while fewer than
