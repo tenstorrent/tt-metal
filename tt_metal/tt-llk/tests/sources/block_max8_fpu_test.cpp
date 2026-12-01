@@ -147,9 +147,10 @@ inline void inject_denormals()
 }
 
 /**
- * @brief Populate eight DST slots, then run the FPU block max in place on FPU_CALLS slots per acquire.
+ * @brief Populate eight DST slots, then run the FPU block max on FPU_CALLS slots per acquire.
  *
  * Surrounding tiles remain occupied to detect writes outside the selected tiles.
+ * With OUT_OF_PLACE, each call pools its slot into the next slot.
  */
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -164,6 +165,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t VALID_SCORES         = params.VALID_SCORES;
     const std::uint32_t INJECT_NEGATIVE_ZERO = params.INJECT_NEGATIVE_ZERO;
     const std::uint32_t INJECT_DENORMAL      = params.INJECT_DENORMAL;
+    const std::uint32_t OUT_OF_PLACE         = params.OUT_OF_PLACE;
 #endif
     {
         START_PERF_MEASURE("INIT")
@@ -222,7 +224,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             _llk_math_eltwise_unary_sfpu_params_(inject_denormals, dst_index, VectorMode::RC_custom);
                         }
                         const std::uint32_t zero_flag = math::src_zero_flag_hw;
-                        _llk_math_block_max8_fpu_(dst_index, VALID_SCORES);
+                        if (OUT_OF_PLACE)
+                        {
+                            _llk_math_block_max8_fpu_out_of_place_(dst_index);
+                        }
+                        else
+                        {
+                            _llk_math_block_max8_fpu_(dst_index, VALID_SCORES);
+                        }
                         LLK_ASSERT(math::src_zero_flag_hw == zero_flag, "FPU block max8 changed the Src zero flag");
                         if (INJECT_NEGATIVE_ZERO || INJECT_DENORMAL)
                         {

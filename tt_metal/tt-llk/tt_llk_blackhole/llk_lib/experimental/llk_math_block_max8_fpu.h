@@ -17,6 +17,9 @@
 //      lanes b = 0, 2 and the odd-block row in lanes b = 1, 3.
 // Finally MOVD2B/MOVB2D gather the 16 pooled rows into DST rows 0..15 and four
 // SFPU instructions copy the odd lanes of rows 8..15 over rows 0..7.
+//
+// The out-of-place variant skips the lane reordering: it pools each face as is
+// and writes the maxima into the next DST tile, so the source tile is kept.
 
 #pragma once
 
@@ -95,6 +98,30 @@ inline void pool_half()
 }
 
 /**
+ * @brief Pool face G of the tile at the DST base into rows 16G (first block of each face row) and 16G + 4 (second) of the next tile.
+ *
+ * MOVD2B copies the face rows unchanged, so after TRNSPSRCB lane i of SrcB row
+ * 16 + c is column c of face row i, and lane i of each pooled row is a block of face row i.
+ *
+ * @tparam G: Face, 0 through 3.
+ */
+template <std::uint32_t G>
+inline void pool_face_out_of_place()
+{
+    constexpr std::uint32_t face = G * FACE_R_DIM;
+    constexpr std::uint32_t out  = TILE_NUM_FACES * FACE_R_DIM + face; // Same face of the next BF16 DST tile.
+    TTI_MOVD2B(p_mov::DEST_NORM, p_movd2b::SRC_ROW16_OFFSET + 0, ADDR_MOD, p_movd2b::MOV_4_ROWS, face + 0);
+    TTI_MOVD2B(p_mov::DEST_NORM, p_movd2b::SRC_ROW16_OFFSET + 4, ADDR_MOD, p_movd2b::MOV_4_ROWS, face + 4);
+    TTI_MOVD2B(p_mov::DEST_NORM, p_movd2b::SRC_ROW16_OFFSET + 8, ADDR_MOD, p_movd2b::MOV_4_ROWS, face + 8);
+    TTI_MOVD2B(p_mov::DEST_NORM, p_movd2b::SRC_ROW16_OFFSET + 12, ADDR_MOD, p_movd2b::MOV_4_ROWS, face + 12);
+    TTI_GATESRCRST(1 /*reset_srcb_gate_control*/, 1 /*reset_srca_gate_control*/);
+    TTI_TRNSPSRCB;
+    TTI_GATESRCRST(1 /*reset_srcb_gate_control*/, 1 /*reset_srca_gate_control*/);
+    pool_half<0 /*HALF*/, out>();
+    pool_half<1 /*HALF*/, out + 4>();
+}
+
+/**
  * @brief Write even-block maxima for output row P at its left-face DST row and odd-block maxima 16 rows below.
  *
  * @tparam P: Output row, 0 through 7.
@@ -129,6 +156,42 @@ inline void gather_all(std::integer_sequence<std::uint32_t, P...>)
      ...);
 }
 
+/**
+ * @brief Prepare the FPU moves on the tile at the DST base and return the caller's Src zero flag for @ref finish_moves.
+ */
+inline std::uint32_t start_moves()
+{
+    LLK_ASSERT(
+        math::src_zero_flag_srca_fmt == to_underlying(DataFormat::Float16_b) && math::src_zero_flag_srcb_fmt == to_underlying(DataFormat::Float16_b),
+        "FPU block max8 requires Float16_b SrcA and SrcB");
+    // MOVD2B does not wait for SrcB, and MOVB2A does not wait for SrcA. Drain math first so that a
+    // pending SETRWC(CLR_AB) bank flip lands before the bank-validity check.
+    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU | p_stall::MATH | p_stall::SRCA_VLD | p_stall::SRCB_VLD);
+    // Keep exponent-zero BF16 bit patterns intact through the moves, as transpose_dest does. Save the
+    // caller's flag first: a following matmul asserts the operand default, while a copy_init caller keeps it set.
+    const std::uint32_t saved_zero_flag = math::src_zero_flag_hw;
+    math::_configure_preserve_zero_flag_state_();
+    return saved_zero_flag;
+}
+
+/**
+ * @brief Release SrcA/SrcB and restore the Src zero flag that @ref start_moves returned.
+ */
+inline void finish_moves(std::uint32_t saved_zero_flag)
+{
+    // SET_ABD also returns the DST row counter to zero.
+    TTI_SETRWC(p_setrwc::CLR_AB, 0 /*rwc_cr*/, 0 /*rwc_d*/, 0 /*rwc_b*/, 0 /*rwc_a*/, p_setrwc::SET_ABD);
+    // Restore the caller's flag so the next op needs no re-init. An unknown saved value stays unknown.
+    if (saved_zero_flag == 0xff)
+    {
+        math::_invalidate_src_zero_flag_state_();
+    }
+    else
+    {
+        math::_configure_src_zero_flag_(saved_zero_flag != 0);
+    }
+}
+
 } // namespace block_max8_gmpool
 
 /**
@@ -160,10 +223,6 @@ inline void _llk_math_block_max8_fpu_(std::uint32_t dst_index, std::uint32_t val
 {
     using namespace block_max8_gmpool;
 
-    LLK_ASSERT(
-        math::src_zero_flag_srca_fmt == to_underlying(DataFormat::Float16_b) && math::src_zero_flag_srcb_fmt == to_underlying(DataFormat::Float16_b),
-        "FPU block max8 requires Float16_b SrcA and SrcB");
-
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
     math::reset_counters(p_setrwc::SET_ABD_F);
     if (valid_scores < TILE_R_DIM * TILE_C_DIM)
@@ -171,13 +230,7 @@ inline void _llk_math_block_max8_fpu_(std::uint32_t dst_index, std::uint32_t val
         TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
         sfpu::_calculate_block_max8_mask_(valid_scores);
     }
-    // MOVD2B does not wait for SrcB, and MOVB2A does not wait for SrcA. Drain math first so that a
-    // pending SETRWC(CLR_AB) bank flip lands before the bank-validity check.
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU | p_stall::MATH | p_stall::SRCA_VLD | p_stall::SRCB_VLD);
-    // Keep exponent-zero BF16 bit patterns intact through the moves, as transpose_dest does. Save the
-    // caller's flag first: a following matmul asserts the operand default, while a copy_init caller keeps it set.
-    const std::uint32_t saved_zero_flag = math::src_zero_flag_hw;
-    math::_configure_preserve_zero_flag_state_();
+    const std::uint32_t saved_zero_flag = start_moves();
 
     pool_all(std::make_integer_sequence<std::uint32_t, OUTPUT_ROWS> {});
 
@@ -187,17 +240,7 @@ inline void _llk_math_block_max8_fpu_(std::uint32_t dst_index, std::uint32_t val
     TTI_MOVB2D(p_mov::DEST_NORM, p_movb2d::SRC_ROW16_OFFSET + 4, ADDR_MOD, p_movb2d::MOV_4_ROWS, 4 /*dst*/);
     TTI_MOVB2D(p_mov::DEST_NORM, p_movb2d::SRC_ROW16_OFFSET + 8, ADDR_MOD, p_movb2d::MOV_4_ROWS, 8 /*dst*/);
     TTI_MOVB2D(p_mov::DEST_NORM, p_movb2d::SRC_ROW16_OFFSET + 12, ADDR_MOD, p_movb2d::MOV_4_ROWS, 12 /*dst*/);
-    // SET_ABD also returns the DST row counter to zero for the SFPU pass below.
-    TTI_SETRWC(p_setrwc::CLR_AB, 0 /*rwc_cr*/, 0 /*rwc_d*/, 0 /*rwc_b*/, 0 /*rwc_a*/, p_setrwc::SET_ABD);
-    // Restore the caller's flag so the next op needs no re-init. An unknown saved value stays unknown.
-    if (saved_zero_flag == 0xff)
-    {
-        math::_invalidate_src_zero_flag_state_();
-    }
-    else
-    {
-        math::_configure_src_zero_flag_(saved_zero_flag != 0);
-    }
+    finish_moves(saved_zero_flag);
 
     // Rows 0..7 hold even-block maxima in every lane; odd lanes (address + 2) come from rows 8..15.
     TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
@@ -205,6 +248,33 @@ inline void _llk_math_block_max8_fpu_(std::uint32_t dst_index, std::uint32_t val
     TTI_SFPSTORE(p_sfpu::LREG0, sfpi::SFPSTORE_MOD0_FMT_FP16B, ADDR_MOD_7, 0 + 2);
     TTI_SFPLOAD(p_sfpu::LREG0, sfpi::SFPLOAD_MOD0_FMT_FP16B, ADDR_MOD_7, ODD_ROWS + 4 + 2);
     TTI_SFPSTORE(p_sfpu::LREG0, sfpi::SFPSTORE_MOD0_FMT_FP16B, ADDR_MOD_7, 4 + 2);
+}
+
+/**
+ * @brief Pool all 1024 scores of one BF16 DST tile into the next DST tile with GMPOOL. The source tile does not change.
+ *
+ * Block h of physical face row i in face g (lanes 8h through 8h + 7) lands in
+ * lane i of physical row 16g + 4h of tile dst_index + 1. A full-tile pack puts it
+ * at offset 256g + 64h + i. All 16 lanes of those eight rows hold maxima, and
+ * the other rows of tile dst_index + 1 are scratch. No scores are masked. A
+ * block whose maximum is -0.0 or a denormal returns +0.0.
+ *
+ * @param dst_index: Source tile index in the acquired BF16 DST half. Tile dst_index + 1 must also be in that half.
+ * @note Needs no init beyond @ref _llk_math_hw_configure_, which leaves ADDR_MOD_7 at zero advance. The unpack
+ *       thread must issue @ref _llk_unpack_block_max8_fpu_ for each call. SrcA and SrcB must be configured as Float16_b.
+ */
+inline void _llk_math_block_max8_fpu_out_of_place_(std::uint32_t dst_index)
+{
+    using namespace block_max8_gmpool;
+
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+    math::reset_counters(p_setrwc::SET_ABD_F);
+    const std::uint32_t saved_zero_flag = start_moves();
+    pool_face_out_of_place<0>();
+    pool_face_out_of_place<1>();
+    pool_face_out_of_place<2>();
+    pool_face_out_of_place<3>();
+    finish_moves(saved_zero_flag);
 }
 
 } // namespace ckernel

@@ -27,6 +27,13 @@ PERF_FPU_PATTERNS = PERF_SFPU_PATTERNS + ["denormal"]
 DENORMAL_MARKERS = {0.375: 0x007F, -0.375: -0x7FFF}
 
 
+# Packed offset of block c of logical row r for the out-of-place FPU variant: face g, physical row i, half h
+# lands at 256g + 64h + i.
+_ROW = torch.arange(32)[:, None]
+_COL = torch.arange(4)[None, :]
+OUT_OF_PLACE_OFFSETS = 256 * (_ROW // 16 * 2 + _COL // 2) + 64 * (_COL % 2) + _ROW % 16
+
+
 # Call k of an acquire pools slot (dst_index + CALL_STRIDE * k) % 8, as in block_max8_fpu_test.cpp.
 CALL_STRIDE = 3
 
@@ -43,10 +50,12 @@ def _run_block_max8(
     perf_report=None,
     run_types=None,
     loop_factor=1,
+    out_of_place=False,
 ):
     """Check every pooled block and that all other tiles in both DST halves are unchanged.
 
     negative_zero_result is the expected output for a -0.0 block maximum (-1.0 keeps the sign, 0.0 flushes it).
+    With out_of_place, slot s is pooled into slot s + 1 in physical face order, and slot s must not change.
     """
     pooled = (
         [dst_index]
@@ -107,7 +116,9 @@ def _run_block_max8(
         params.DEST_INDEX(dst_index),
         params.BLOCK_MAX8_PARAMS(valid, int(pattern == "negative_zero")),
         params.BLOCK_MAX8_FPU_PARAMS(
-            0 if fpu_calls is None else fpu_calls, int(pattern == "denormal")
+            0 if fpu_calls is None else fpu_calls,
+            int(pattern == "denormal"),
+            int(out_of_place),
         ),
         params.LOOP_FACTOR(loop_factor),
     ]
@@ -141,11 +152,18 @@ def _run_block_max8(
             3, 8, 1024
         )
         for slot in pooled:
-            assert torch.equal(
-                actual[:, slot, :128].view(torch.int16),
-                expected[slot].view(torch.int16),
-            ), f"Pooled values or compacted order differ in slot {slot}"
-        untouched = [i for i in range(8) if i not in pooled]
+            if out_of_place:
+                assert torch.equal(
+                    actual[:, slot + 1, OUT_OF_PLACE_OFFSETS].view(torch.int16),
+                    expected[slot].reshape(3, 32, 4).view(torch.int16),
+                ), f"Pooled values or order differ in slot {slot + 1}"
+            else:
+                assert torch.equal(
+                    actual[:, slot, :128].view(torch.int16),
+                    expected[slot].view(torch.int16),
+                ), f"Pooled values or compacted order differ in slot {slot}"
+        written = [s + 1 for s in pooled] if out_of_place else pooled
+        untouched = [i for i in range(8) if i not in written]
         assert torch.equal(
             actual[:, untouched], src.reshape(3, 8, 1024)[:, untouched]
         ), "Another DST tile changed"
@@ -183,4 +201,24 @@ def test_block_max8_fpu(dst_index, valid, pattern, fpu_calls):
         pattern,
         negative_zero_result=0.0,
         fpu_calls=fpu_calls,
+    )
+
+
+@blackhole_only
+@pytest.mark.parametrize("dst_index", [0, 3, 6])
+@pytest.mark.parametrize("pattern", ["random", "winners", "fractional"])
+@pytest.mark.parametrize("fpu_calls", [1, 3])
+def test_block_max8_fpu_out_of_place(dst_index, pattern, fpu_calls):
+    """Out-of-place FPU variant: slot s pools into slot s + 1 without masking, and slot s keeps its scores.
+
+    With CALL_STRIDE 3, the sources and outputs of the three calls for these slots do not overlap.
+    """
+    _run_block_max8(
+        "sources/block_max8_fpu_test.cpp",
+        dst_index,
+        1024,
+        pattern,
+        negative_zero_result=0.0,
+        fpu_calls=fpu_calls,
+        out_of_place=True,
     )
