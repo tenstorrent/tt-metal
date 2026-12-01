@@ -321,19 +321,21 @@ RISCV_PMC_REPORT_IDS = ("device_id", "run_host_id", "core_x", "core_y", "risc_ty
 RISCV_PMC_REPORT_RAW = ("mcycle", "minstret", "event3", "event4", "event5", "event6")
 
 
-def write_riscv_pmc_report(device_log_path: Path, out_folder: Path) -> Optional[Path]:
-    """Write RISCV_PMC_REPORT_NAME next to the ops report: one row per launch and core, from the device log's RISC-V
-    monitor markers. Returns None and writes nothing when the log has none."""
+def _read_marker_log(device_log_path: Path, marker_ids, with_zones: bool = False):
+    """The architecture and the TS_DATA marker rows with the given timer ids of a device log, the kernel and firmware zone
+    starts too with with_zones. None when the log is missing or has no such marker."""
     device_log_path = Path(device_log_path)
     if not device_log_path.is_file():
         return None
     with device_log_path.open() as f:
         arch = f.readline().split(",")[0].replace("ARCH:", "").strip()
     log = pd.read_csv(device_log_path, skiprows=1, skipinitialspace=True, na_filter=False)
-    is_marker = (log["type"] == "TS_DATA") & log["timer_id"].isin(_riscv_pmc.MARKER_IDS + _riscv_pmc.UPPER_MARKER_IDS)
+    is_marker = (log["type"] == "TS_DATA") & log["timer_id"].isin(marker_ids)
     if not is_marker.any():
         return None
-    is_zone = (log["type"] == "ZONE_START") & log["zone name"].str.endswith(("-KERNEL", "-FW"))
+    keep = is_marker
+    if with_zones:
+        keep = keep | ((log["type"] == "ZONE_START") & log["zone name"].str.endswith(("-KERNEL", "-FW")))
     rows = [
         {
             "device_id": r["PCIe slot"],
@@ -347,8 +349,18 @@ def write_riscv_pmc_report(device_log_path: Path, out_folder: Path) -> Optional[
             "zone_name": r["zone name"],
             "type": r["type"],
         }
-        for _, r in log[is_marker | is_zone].iterrows()
+        for _, r in log[keep].iterrows()
     ]
+    return arch, rows
+
+
+def write_riscv_pmc_report(device_log_path: Path, out_folder: Path) -> Optional[Path]:
+    """Write RISCV_PMC_REPORT_NAME next to the ops report: one row per launch and core, from the device log's RISC-V
+    monitor markers. Returns None and writes nothing when the log has none."""
+    marker_log = _read_marker_log(device_log_path, _riscv_pmc.MARKER_IDS + _riscv_pmc.UPPER_MARKER_IDS, with_zones=True)
+    if marker_log is None:
+        return None
+    arch, rows = marker_log
     df = decode_riscv_pmc_markers(rows, arch)
     if df is None:
         return None
@@ -366,6 +378,7 @@ def write_riscv_pmc_report(device_log_path: Path, out_folder: Path) -> Optional[
     df.to_csv(out_path, index=False)
     logger.info(f"RISC-V PMC report generated at: {out_path}")
     return out_path
+
 
 def decode_noc_counter_markers(rows: List[Dict[str, Any]], device_arch: str) -> Optional[pd.DataFrame]:
     """One row per tile launch and NoC from the NoC interface counter markers of a device log; tt_llk_perf/noc_counters.py
@@ -406,6 +419,26 @@ def decode_noc_counter_markers(rows: List[Dict[str, Any]], device_arch: str) -> 
                 }
             )
     return pd.DataFrame(out) if out else None
+
+
+NOC_COUNTERS_REPORT_NAME = "noc_counters_report.csv"
+
+
+def write_noc_counters_report(device_log_path: Path, out_folder: Path) -> Optional[Path]:
+    """Write NOC_COUNTERS_REPORT_NAME next to the ops report: one row per launch, core and NoC, from the device log's NoC
+    counter markers. Returns None and writes nothing when the log has none."""
+    marker_log = _read_marker_log(device_log_path, _noc_counters.MARKER_IDS)
+    if marker_log is None:
+        return None
+    arch, rows = marker_log
+    df = decode_noc_counter_markers(rows, arch)
+    if df is None:
+        return None
+    names = {"device_id": "device", "run_host_id": "run host id", "core_x": "core x", "core_y": "core y"}
+    out_path = Path(out_folder) / NOC_COUNTERS_REPORT_NAME
+    df.rename(columns={**names, "risc_type": "RISC"}).to_csv(out_path, index=False)
+    logger.info(f"NoC counters report generated at: {out_path}")
+    return out_path
 
 
 def print_counter_statistics_summary(perf_counter_df: pd.DataFrame, device_id: int) -> None:
