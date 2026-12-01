@@ -605,6 +605,18 @@ class MlpLayer:
         # leaves fn^T in the chain's range, which is what an unsplit site reads. The site is then built with the
         # tail build's size options (its binaries stay inside the launch ring's entry) and its own pad.
         self.site_tail_off = False
+        # rows4 (the caller of the layer programs sets it around a build: fused/model Stack with HY4_ROWS4=1; 8 rows):
+        # the HALF-HEIGHT form of this program, for a pass whose rows in use are token rows 0..3: the chips' partial
+        # outputs and F travel as [4, 32] row tiles (X6 moves 49,152 B instead of 98,304; a part of the reduce is
+        # half). The down cores pack rows 0..3 of the output tiles their 8-row arithmetic left (fused/moe
+        # RoutedExperts.out_rows), the reduce runs on a view of the transport (layer_common Transport.reduce_view: the
+        # head of every staging and landing range, no L1 of its own) and the root's reduce cores put the sum into
+        # the site's [8, 32] row tiles (add_reduce(f_rows4=); HY4_ROWS4_F: "sfpu", spread in DEST before the pack,
+        # rows 4..7 of F zero, or "noc", a write a half face, rows 4..7 of F left as they were). x, the site, the
+        # broadcast, the router and every sum are the 8-row program's: token rows 0..3 of F are its bits. Token rows
+        # 4..7 of F are NOT this program's output.
+        self.rows4 = False
+        self.rows4_f = os.environ.get("HY4_ROWS4_F", "sfpu")
         self.chain_hold_us = CHAIN_HOLD_US
         self.fetch_stamps = None  # (measurement) an L1 address of 4 words on the root's reduce cores for the relay
         self.gamma = None
@@ -794,7 +806,15 @@ class MlpLayer:
         op = self.op_root if root else self.op
         self._group_args(op, coord)
         op.g_kernel_cores, op.d_kernel_cores = self._kernel_cores(op, head=topo.is_head(coord))
-        desc, io = op.descriptor(self.w_gate_up, self.w_down)
+        rows4 = bool(self.rows4)
+        if rows4:  # (the half-height form: the output's rows and the reduce's bytes; see __init__)
+            assert self.rows == L.ROWS and not self.out_split and hasattr(t, "reduce_view")
+            t = t.reduce_view(self.payload // 2)
+        op.out_rows = L.ROWS // 2 if rows4 else None
+        try:
+            desc, io = op.descriptor(self.w_gate_up, self.w_down)
+        finally:
+            op.out_rows = None
         hub = desc.kernels[0]
         assert str(hub.kernel_source).endswith("hub.cpp" if self.dense else "hub_router.cpp"), hub.kernel_source
         hub.kernel_source = str(KERNEL_DIR / "mlp_hub.cpp")
@@ -845,7 +865,9 @@ class MlpLayer:
                 site = [(c.x, c.y) for c in self.site.cores]
                 per = len(site) // t.parts
                 targets = [site[k * per : (k + 1) * per] for k in range(t.parts)]
-            t.add_reduce(desc, coord, targets, f_address, planes=planes)
+            t.add_reduce(
+                desc, coord, targets, f_address, planes=planes, **({"f_rows4": self.rows4_f} if rows4 else {})
+            )
         if root and self.rows != L.ROWS:
             # 16 rows: two sites side by side, one per row block (as the attention half's P1 at 16 rows). The
             # post-mix of a 16-row F (its [16, 32] tiles taken apart per block) is not built in fused/ihc_site.
@@ -1002,7 +1024,8 @@ class MlpLayer:
     def program(self, post=False):
         """(io tensors, MeshProgramDescriptor). post: the root's leading iHC pass also does the post-mix of the F in
         the site's F tensor (the sublayer before) with the coefficients of the pre before."""
-        if post not in self._programs:
+        key = (post, "rows4") if self.rows4 else post  # (the half-height form is a program of its own)
+        if key not in self._programs:
             mesh_desc = ttnn.MeshProgramDescriptor()
             io = []
             for coord in self.topo.chips:
@@ -1014,8 +1037,8 @@ class MlpLayer:
             for tensor in io:
                 if tensor is not None and not any(tensor is u for u in unique):
                     unique.append(tensor)
-            self._programs[post] = (unique, mesh_desc)
-        return self._programs[post]
+            self._programs[key] = (unique, mesh_desc)
+        return self._programs[key]
 
     def post_program(self):
         """The post-mix of the F this program left, alone, on the root: what the next program's leading iHC pass

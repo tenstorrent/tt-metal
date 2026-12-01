@@ -336,6 +336,12 @@ class Stack:
             A.ARENA_BYTES,
         )
         self.mt16 = self.mlp16 = self.dense2 = None
+        # HY4_ROWS4=1 (off by default): every layer's MLP program in its HALF-HEIGHT form (fused/layer_mlp
+        # MlpLayer.rows4): the chips' partial outputs and F travel as [4, 32] row tiles, token rows 0..3 only (X6
+        # moves half the bytes). Token rows 0..3 of every F are the 8-row program's bits; token rows 4..7 are NOT
+        # computed results from the first MLP program on: only for passes whose rows in use are 0..3 (today: the
+        # whole Stack or nothing; the choice of the set per pass is not built).
+        self.rows4 = not rows16 and os.environ.get("HY4_ROWS4") == "1"
         # the full-indexer layers' program set and the selection chain (set_indexer). None: every layer runs in the
         # shared-indexer form on a selection the host wrote.
         self.af = self.scan = self.cut = self.merge = self.keys = None
@@ -866,10 +872,12 @@ class Stack:
             # MLP program)
             m.fetch_stamps = self.a.t.word_address(tp.W_STAMP)
         m._chip_program = lambda coord, post_: self._mlp_chip(m, coord, post_)
+        m.rows4 = bool(getattr(self, "rows4", False))
         try:
             io, desc = m.program(post=bool(mlp_post))
         finally:
             del m._chip_program
+            m.rows4 = False
         return [t for t in io if not isinstance(t, Alias)], desc
 
     def selection_programs(self, state):
@@ -1026,7 +1034,11 @@ class Stack:
         )
 
     def _mlp_chip(self, m, coord, post):
-        desc, io = type(m)._chip_program(m, coord, post)
+        was, m.rows4 = m.rows4, bool(getattr(self, "rows4", False))  # (HY4_ROWS4: the half-height form)
+        try:
+            desc, io = type(m)._chip_program(m, coord, post)
+        finally:
+            m.rows4 = was
         if self._has_canary(coord):
             desc.kernels = list(desc.kernels) + [self._canary_kernel("mlp", m)]
             io = [self.canary] + io
