@@ -28,9 +28,11 @@ _MIN_LAYER_ACK_GAP_S = 0.5e-3
 _D2D_TIMING = re.compile(
     r"\[pp rank (\d+)\] D2D_TIMING c=(\d+) slot=(-|\d+) start=(-|\d+) post=([\d.]+) recv=([\d.]+) free=([\d.]+)"
 )
-# The rank's stage, as the runner prints it at startup (a looped model's pass positions first).
+# The rank's stage, as the runner prints it at startup: its pipeline stage and host within it, then a looped model's
+# pass positions, then its layers.
 _RANK_STAGE = re.compile(
-    r"\[pp rank (\d+)/\d+\] mesh=.*? ((?:passes=\[\d+, \d+\) loop_passes=\([\d, ]*\) )?layers=\[\d+, \d+\))"
+    r"\[pp rank (\d+)/\d+\] (?:stage=\d+/\d+ host_rank=\d+ )?mesh=.*? "
+    r"((?:passes=\[\d+, \d+\) loop_passes=\([\d, ]*\) )?layers=\[\d+, \d+\))"
 )
 
 # The runner's line when a rank has built its stage and entered its request loop.

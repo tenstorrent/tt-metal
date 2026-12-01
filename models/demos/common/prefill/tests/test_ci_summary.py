@@ -84,6 +84,37 @@ def test_stage_metrics_reads_each_rank_clock_and_takes_the_smaller_side_of_a_bou
     assert any(line.startswith("  0->1") for line in lines)
 
 
+# The GLM-5.4 SC4 runner's startup lines, verbatim from a CI run at the PR head (mpirun's tag kept): the stage and
+# host within it come before the mesh.
+_MERGED_RANK_LINES = (
+    "[1,0]<stdout>: [pp rank 0/4] stage=0/4 host_rank=0 mesh=(8, 4) passes=[0, 26) loop_passes=() layers=[0, 26) "
+    "is_first=True is_last=False chunk_size=5120 forward_chunks=1 max_seq_len=1064960 num_users=32",
+    "[1,1]<stdout>: [pp rank 1/4] stage=1/4 host_rank=0 mesh=(8, 4) passes=[26, 54) loop_passes=(1,) layers=[26, 54) "
+    "is_first=False is_last=False chunk_size=5120 forward_chunks=1 max_seq_len=1064960 num_users=32",
+    "[1,2]<stdout>: [pp rank 2/4] stage=2/4 host_rank=0 mesh=(8, 4) passes=[54, 82) loop_passes=(2,) layers=[26, 54) "
+    "is_first=False is_last=False chunk_size=5120 forward_chunks=1 max_seq_len=1064960 num_users=32",
+    "[1,3]<stdout>: [pp rank 3/4] stage=3/4 host_rank=0 mesh=(8, 4) passes=[82, 106) loop_passes=() layers=[54, 78) "
+    "is_first=False is_last=True chunk_size=5120 forward_chunks=1 max_seq_len=1064960 num_users=32",
+)
+
+
+def test_stage_records_read_the_stage_from_the_runner_line_with_stage_and_host(tmp_path):
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _stage_records
+
+    _write_stage_logs(tmp_path, {rank: (0.0, 0.1, 0.2) for rank in range(4)})
+    for rank, line in enumerate(_MERGED_RANK_LINES):
+        log = tmp_path / "runner" / "1" / f"rank.{rank}" / "stderr"
+        log.write_text(line + "\n" + "".join(log.read_text().splitlines(True)[1:]))
+    records, stages, notes = _stage_records(tmp_path, real_chunks=3, chunk_size=10)
+    assert notes == [] and sorted(records) == [0, 1, 2, 3]
+    assert stages == {
+        0: "passes=[0, 26) loop_passes=() layers=[0, 26)",
+        1: "passes=[26, 54) loop_passes=(1,) layers=[26, 54)",
+        2: "passes=[54, 82) loop_passes=(2,) layers=[26, 54)",
+        3: "passes=[82, 106) loop_passes=() layers=[54, 78)",
+    }
+
+
 def test_stage_records_leave_out_a_rank_without_an_end_or_with_foreign_chunks(tmp_path):
     from models.demos.common.prefill.runners.ci.summarize_ci_run import _stage_records
 
