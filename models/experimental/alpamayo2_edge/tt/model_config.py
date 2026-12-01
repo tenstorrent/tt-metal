@@ -9,8 +9,9 @@ the block PCC tests (`tests/pcc/`) after changing any of these.
 
 Not set here, because tt_dit hard-codes them: the vision blocks' and patch embedding's linears are bf16 (tt_dit
 `Linear`'s default; its Qwen3-VL vision modules take no dtype), and the LM attention output projection and the
-vocabulary head are bf8 (`LINEAR_DTYPE`). Linears built without a compute config, the LM's and the expert's included, run at tt_dit's
-linear default: HiFi2 (for bf16 and bf8 weights), fp32 dest accumulation, packer L1 accumulation.
+vocabulary head are bf8 (`LINEAR_DTYPE`). Linears built without a compute config, the LM's and the expert's
+included, run at tt_dit's linear default: HiFi2 (for bf16 and bf8 weights), fp32 dest accumulation, packer L1
+accumulation.
 """
 
 import ttnn

@@ -11,8 +11,8 @@ Runs in the capture environment (`requirements-capture.txt`, Python 3.12, CPU), 
 The official model runs in fp32 with SDPA attention. For the checkpoint and seeded random weights of its shapes, at
 full depth and at one layer, it writes `DIR/<variant>/*.pt` (see `cases.py`); the prepared inputs and the sampling
 processors' output, shared by every variant, go to `DIR/inputs.pt` and `DIR/processors.pt`, and `DIR/manifest.json`
-holds every file's SHA256, the package versions and the checkpoint revision. `cases.py` pins the manifest's SHA256 for the tests
-and the demo.
+holds every file's SHA256, the package versions and the checkpoint revision. `cases.py` pins the manifest's SHA256
+for the tests and the demo.
 """
 
 import argparse

@@ -19,7 +19,8 @@ def vision_cu_seqlens(grid_thw: torch.Tensor) -> list[int]:
 
 
 def vision_position_embeddings(pos_weight: torch.Tensor, grid_thw: torch.Tensor, merge: int) -> torch.Tensor:
-    """Resize the learned square position grid to each image and pack it in block-major `merge x merge` order, in fp32."""
+    """Resize the learned square position grid to each image and pack it in block-major `merge x merge` order, in
+    fp32."""
     side = int(round(pos_weight.shape[0] ** 0.5))
     # Antialiased bilinear is only implemented for fp32 on CPU.
     grid = pos_weight.reshape(side, side, -1).permute(2, 0, 1).unsqueeze(0).float()
