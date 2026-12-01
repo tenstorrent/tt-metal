@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -236,6 +237,69 @@ inline std::vector<uint32_t> KernelRuntimeArgsOnDeviceForTest(
 inline std::vector<uint32_t> WriterRuntimeArgsOnDeviceForTest(
     distributed::MeshWorkload& workload, const distributed::MeshCoordinate& device, const NodeCoord& node) {
     return KernelRuntimeArgsOnDeviceForTest(workload, "writer", device, node);
+}
+
+// The version-specific config of a fabric mux spec.
+using FabricMuxVersionSpecificConfigForTest = decltype(experimental::FabricMuxSpec::version_specific_config);
+
+// The nodes of kernel "client" in MakeSpecWithFabricMuxForTest: three nodes next to the mux node {0, 0}.
+inline const NodeRange kFabricMuxClientNodesForTest{NodeCoord{1, 0}, NodeCoord{3, 0}};
+
+// A V1 fabric mux config whose termination master is the first node of kernel "client" in
+// MakeSpecWithFabricMuxForTest.
+inline experimental::FabricMuxSpecV1Config MakeFabricMuxV1ConfigForTest() {
+    return experimental::FabricMuxSpecV1Config{
+        .termination_master = {.kernel = KernelSpecName{"client"}, .node = NodeCoord{1, 0}}};
+}
+
+// A fabric mux spec "mux" on node {0, 0} toward `target` over link 0, with one buffer per channel and the
+// version-specific config `config`.
+inline experimental::FabricMuxSpec MakeFabricMuxForTest(
+    experimental::FabricTarget target, FabricMuxVersionSpecificConfigForTest config = MakeFabricMuxV1ConfigForTest()) {
+    return experimental::FabricMuxSpec{
+        .unique_id = experimental::FabricMuxSpecName{"mux"},
+        .node = NodeCoord{0, 0},
+        .target = target,
+        .link = 0,
+        .num_buffers_per_channel = 1,
+        .version_specific_config = std::move(config)};
+}
+
+// A ProgramSpec whose data-movement kernel "client" runs on `client_nodes` and binds `mux` with accessor name "mux".
+inline ProgramSpec MakeSpecWithFabricMuxForTest(
+    experimental::FabricMuxSpec mux, const Nodes& client_nodes = kFabricMuxClientNodesForTest) {
+    KernelSpec client = MakeMinimalGen1DMKernel("client");
+    client.advanced_options.fabric_mux_bindings = {
+        experimental::FabricMuxBinding{.fabric_mux_spec_name = mux.unique_id, .accessor_name = "mux"}};
+    ProgramSpec spec;
+    spec.name = "fabric_mux";
+    spec.kernels = {client};
+    spec.advanced_options.fabric_muxes = {std::move(mux)};
+    spec.work_units = {MakeMinimalWorkUnit("work_unit", client_nodes, {"client"})};
+    return spec;
+}
+
+// Not a public API: the runtime args of kernel "client" on `node`, as the device reads them.
+inline std::vector<uint32_t> ClientRuntimeArgsForTest(distributed::MeshWorkload& workload, const NodeCoord& node) {
+    Program& program = workload.get_programs().begin()->second;
+    return program.impl().get_kernel_by_spec_name("client")->runtime_args(node);
+}
+
+// Not a public API: every Tensix kernel of the workload's Program that runs on `node`, including the kernels that the
+// runtime adds.
+inline std::vector<std::shared_ptr<Kernel>> KernelsOnNodeForTest(
+    distributed::MeshWorkload& workload, const NodeCoord& node) {
+    Program& program = workload.get_programs().begin()->second;
+    const uint32_t tensix = MetalContext::instance(program.impl().get_context_id())
+                                .hal()
+                                .get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
+    std::vector<std::shared_ptr<Kernel>> kernels;
+    for (const auto& [handle, kernel] : program.impl().get_kernels(tensix)) {
+        if (kernel->is_on_logical_core(node)) {
+            kernels.push_back(kernel);
+        }
+    }
+    return kernels;
 }
 
 }  // namespace tt::tt_metal::test_helpers
