@@ -701,8 +701,8 @@ def draw_request_latents(
 
 
 def hold_first_keyframe(condition_rows: torch.Tensor, keyframe_anchors: Sequence[str]) -> torch.Tensor:
-    """The encoded keyframes, one block each, laid out per anchor: a `first_hold` anchor repeats the start image's
-    block after it, so one encode serves both start-image anchors (each is noised with its own draw)."""
+    """The encoded keyframes (or their noise), one block each, laid out per anchor: a `first_hold` anchor repeats the
+    start image's block after it, so one encode and one noise draw serve both start-image anchors."""
     if "first_hold" not in keyframe_anchors:
         return condition_rows
     if tuple(keyframe_anchors[:2]) != ("first", "first_hold"):
@@ -2614,7 +2614,7 @@ class MiniMaxH3Pipeline:
         generator = torch.Generator().manual_seed(seed)
         condition_noise, video_rows, audio_rows = draw_request_latents(
             generator,
-            condition_latent_shapes=((1, latent_height, latent_width),) * len(keyframe_anchors),
+            condition_latent_shapes=((1, latent_height, latent_width),) * len(keyframes),
             latent_channels=self.vae_config.latent_channels,
             num_latent_frames=num_latent_frames,
             latent_height=latent_height,
@@ -2623,6 +2623,10 @@ class MiniMaxH3Pipeline:
             audio_latent_channels=self.audio_config["latent_channels"],
             patch_size=self.patch_size,
         )
+        if condition_noise is not None:
+            # A held start image reuses its first block's noise: no extra draw, so the seed's video and audio
+            # latents are the ones it draws without the hold.
+            condition_noise = hold_first_keyframe(condition_noise, keyframe_anchors)
 
         # 3. Keyframe VAE encode, then noise-augment to t = 0.999. The reference's `vae_encoder` block,
         # in the reference's position: before `prepare_layout`, and before the DiT exists, so the
