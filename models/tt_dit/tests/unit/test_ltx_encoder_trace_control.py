@@ -215,7 +215,7 @@ class EncoderLifecycleTests(unittest.TestCase):
         self.live = {}
         self.active = None
         self.serial = 0
-        native = SimpleNamespace(Tensor=torch.Tensor, clone=lambda x: x.clone())
+        native = SimpleNamespace(Tensor=torch.Tensor, clone=lambda x: x.clone(), copy=lambda src, dst: None)
 
         def begin(*args, **kwargs):
             self.serial += 1
@@ -229,10 +229,11 @@ class EncoderLifecycleTests(unittest.TestCase):
         native.execute_trace = lambda dev, tid, **kw: [op() for op in self.live[tid]]
         ns = definitions(
             ROOT / "utils/tracing.py",
-            {"Tracer", "_tree_map", "_verify_value", "_clone_tensor"},
+            {"Tracer", "_tree_map", "_verify_value", "_clone_tensor", "_force_copy_compile"},
             dict(
                 ttnn=native,
                 weakref=weakref,
+                _live=weakref.WeakSet(),
                 overload=overload,
                 logger=Mock(),
                 _kernel_prewarm_capturing=False,

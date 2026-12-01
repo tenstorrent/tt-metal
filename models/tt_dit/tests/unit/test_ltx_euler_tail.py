@@ -75,6 +75,9 @@ class NativeTraceFake:
         self.watch = ()
         self.fail_execute = False
 
+    def copy(self, source, destination):
+        pass
+
     def clone(self, value):
         assert self.capture is None
         return Tensor(value.value, value.device())
@@ -141,13 +144,14 @@ def load(fake):
         math=math,
         os=os,
         weakref=weakref,
+        _live=weakref.WeakSet(),
         overload=overload,
         logger=SimpleNamespace(debug=lambda *a: None, warning=lambda *a: None),
         _kernel_prewarm_capturing=False,
         trace_store=SimpleNamespace(enabled=lambda: False),
     )
     ns["_TRACER_VALID_INPUT_TYPES"] = (Tensor, int, float, str, bool, type(None))
-    definitions(ROOT / "utils/tracing.py", {"Tracer", "_verify_value", "_tree_map", "_clone_tensor"}, ns)
+    definitions(ROOT / "utils/tracing.py", {"Tracer", "_verify_value", "_tree_map", "_clone_tensor", "_force_copy_compile"}, ns)
     definitions(ROOT / "utils/ltx_euler.py", {"euler_tail", "EulerTail"}, ns)
     tree = ast.parse(PIPELINE.read_text())
     loop = next(

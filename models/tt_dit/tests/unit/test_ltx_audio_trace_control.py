@@ -119,7 +119,7 @@ def fixture(*, traced=True, independent=True, env=None):
     # Load the real decorator and Tracer, without native or torch imports.
     tracing = definitions(
         ROOT / "utils/tracing.py",
-        {"Tracer", "traced_function", "_verify_value", "_tree_map", "_clone_tensor", "_is_tracer_valid_value"},
+        {"Tracer", "traced_function", "_verify_value", "_tree_map", "_clone_tensor", "_force_copy_compile", "_is_tracer_valid_value"},
         dict(
             ttnn=native,
             overload=overload,
@@ -127,6 +127,7 @@ def fixture(*, traced=True, independent=True, env=None):
             functools=functools,
             inspect=inspect,
             weakref=weakref,
+            _live=weakref.WeakSet(),
             _TRACED_WRAPPERS=weakref.WeakSet(),
             _kernel_prewarm_capturing=False,
             trace_store=SimpleNamespace(enabled=lambda: False),
