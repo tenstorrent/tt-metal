@@ -1,0 +1,8 @@
+ops_csv: WARNING: device-only report (no OP CODE column). The host trace held no ttnn op messages:
+         the tracy capture tool recorded another process (no -t port, or the port was taken),
+         or the report was made with --device-only. Device durations are valid, op names and
+         host columns are missing. Capture again.
+# clock 1350 MHz (derived from FW cycle columns); kernel = DEVICE KERNEL DURATION [ns]; skip_first=1; medians in ns unless named
+  launches        dev      cores     sum_ns     median        min        max median_cyc         fw first2last      BRISC     NCRISC     TRISC0     TRISC1     TRISC2   core_min   core_avg   core_max  op / program hash or block
+         7          0              10380550  1673776.0    1186001    1749570    2259598    2207384       1049    1673772    1666705    1666773    1666196    1671419    1121971    1516499    1673636  (device-only report) /
+# total device kernel time of the selection: 10380550 ns = 14013742 cycles
