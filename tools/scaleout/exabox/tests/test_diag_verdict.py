@@ -132,12 +132,16 @@ class TestRows(unittest.TestCase):
                 lines = body(verdict_lines(report(phase("p", c))))
                 self.assertTrue(lines[0].startswith(f"Fault 1: {c.status} {rid} {ROWS[rid].fault}: "), lines[0])
                 cause = c.cause or ROWS[rid].cause
-                self.assertEqual(lines[1:-3], [f"  Cause: {cause}"] * bool(cause))
-                self.assertIn(repair, lines[-3])
+                expected = ([f"  Cause: {cause}"] if cause else []) + ([f"  What: {ROWS[rid].why}"] if ROWS[rid].why else [])
+                stop = next(i for i, l in enumerate(lines) if l.startswith("  Repair"))
+                self.assertEqual(lines[1:stop], expected)
+                self.assertEqual(len([l for l in lines if l.startswith("  Repair")]), 1)
+                self.assertIn(repair, next(l for l in lines if l.startswith("  Repair")))
+                do = next(l for l in lines if l.startswith("  Repair"))
                 if rid in ("F04", "F05", "F06", "F08"):  # a lost chip is reset and recounted before any repair
-                    self.assertIn("tt-smi -glx_reset and recount", lines[-3])
+                    self.assertIn("tt-smi -glx_reset and recount", do)
                 if rid == "F02":  # a latch alone is watched, not reset
-                    self.assertNotIn("glx_reset", lines[-3])
+                    self.assertNotIn("glx_reset", do)
 
     def test_every_row_check_has_an_emitter(self):
         """A row's check must be emitted: an exact name, or for "x*" a name starting with x."""
@@ -188,10 +192,13 @@ class TestVerdict(unittest.TestCase):
             f"Fault 1: FAIL F08 chip missing: PCIe link never trains: pcie_enum_count: 31/32 | {CHIP}"
             " | dropped 2 times | stage snapshot, snapshot_after_r1",
         )
-        self.assertTrue(lines[2].startswith("  Repair: tt-smi -glx_reset and recount; "), lines[2])
+        repair = next(l for l in lines if l.startswith("  Repair"))
+        self.assertTrue(repair.startswith("  Repair: tt-smi -glx_reset and recount; "), repair)
+        # The What line (B5) now sits between Cause and Repair: lines[2] is the What, [3] the Repair.
+        self.assertEqual(lines[4], "Family PCIe: 1 fault(s)")
         self.assertEqual(
-            lines[3:],
-            ["Final verdict: FAIL: 1 fault(s) (PCIE/LINK 1)", f"Repair recommendation: Fault 1: {lines[2][10:]}"],
+            lines[5:],
+            ["Final verdict: FAIL: 1 fault(s) (PCIE/LINK 1)", f"Repair recommendation: Fault 1: {lines[3][10:]}"],
         )
 
     def test_links_stage_checks_land_on_their_rows(self):
@@ -270,7 +277,7 @@ class TestVerdict(unittest.TestCase):
         lines = verdict_lines(report(phase("snapshot", check("asic_thermal_precheck", WARN, "hot", ip="thermal"))))
         self.assertEqual(lines[-2], "Final verdict: WARN: 1 warning(s)")
         dram = check("dram_status", WARN, "ch3", ip="gddr", parts=[CHIP])
-        self.assertIn("Repair: re-run", verdict_lines(report(phase("snapshot", dram)))[2])
+        self.assertIn("Repair: re-run", next(l for l in verdict_lines(report(phase("snapshot", dram))) if l.startswith("  Repair")))
 
     def test_a_test_that_did_not_run_names_no_fault_or_part(self):
         for status in (FAIL, WARN):
@@ -288,7 +295,7 @@ class TestVerdict(unittest.TestCase):
 
     def test_chips_on_several_trays_keep_that_tray(self):
         two = check("pcie_gen", WARN, "Gen4", ip="pcie", parts=[CHIP, "0000:c3:00.0 (UBB3/U3)"])
-        self.assertIn("reseat that tray's host PCIe cable", verdict_lines(report(phase("snapshot", two)))[2])
+        self.assertIn("reseat that tray's host PCIe cable", next(l for l in verdict_lines(report(phase("snapshot", two))) if l.startswith("  Repair")))
 
     def test_recommendation_puts_faults_before_warnings_and_merges_repeats(self):
         lines = verdict_lines(
@@ -455,7 +462,7 @@ class TestTrays(unittest.TestCase):
         self.assertEqual(sum(x.startswith("Fault ") for x in lines), 10)
         fail = next(i for i, x in enumerate(lines) if x.startswith("Fault 12: FAIL "))
         self.assertEqual(lines[fail + 1], "  Cause: POWER")
-        self.assertIn("replace UBB2's bus bar set", lines[fail + 2])
+        self.assertIn("replace UBB2's bus bar set", next(l for l in lines[fail:] if l.startswith("  Repair")))
         self.assertIn("  ... 2 more fault(s) on UBB2: all are in the report's checks", lines)
         self.assertFalse([x for x in lines if x.startswith(("Fault 10:", "Fault 11:"))])
 
