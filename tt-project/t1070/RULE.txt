@@ -1,0 +1,24 @@
+t1070 device job: the rule, written before the job ran (19:40 PST 2026-11-30).
+
+One blx04 job, one model load, Mystic 0.25 (v1tm025) on a t2va pipeline with sulphur's worker switches, one start +
+last frame request (cam1_s0 of task 979's fixtures-cam), seed 4243, 10 s (243 frames), 1344x768, 4 forwards. Clips in
+order: warm1, warm2 (switch unset, not judged), unset_a (unset), two (H3_SOL_DENSE_STEPS_JOB=2), one (=1), unset_b.
+
+blx04's 4x8 pipeline holds no denoise trace (trace_denoise is quad only), so "no re-capture" is judged on everything a
+re-capture or a cold rung would move: the device's program count, the count of captured traces (all modules, and this
+transformer's), each rung's warm flags, the schedule object, the pipeline's program-cache-miss counts, and the clip
+time. The base for all of them is the state after warm2.
+
+Pass (cells):
+- switch-unset: unset_a and unset_b run ddds, and their decoded frames and audio are byte-identical.
+- switch-2: `two` runs ddss (the flags the pipeline gave the transformer, observed), and its forwards 2-4 are timed
+  dense, sparse, sparse: each nearer the reference of its kind than the other's (dense = mean of unset_a's forwards
+  2-3, sparse = unset_a's forward 4; forward 1 is left out: it carries the set-up).
+- switch-1: `one` runs dsss, timed sparse, sparse, sparse the same way.
+- no-recapture: for unset_a, two, one and unset_b: program count, trace counts, warm flags and schedule equal to the
+  state after warm2, before and after each clip; no program cache miss; no "ignored" line of the switch; each clip's
+  wall time at most 1.15 x warm2's.
+Also recorded, not a cell: the frames of `two` and `one` differ from unset_a's (the switch did something), with their
+PSNR against unset_a. Their quality is task 1065's question, not this job's.
+If the two unset clips are not byte-identical the switch-unset cell fails and their PSNR is reported; warm2's frame
+hash is recorded as a third unset sample.

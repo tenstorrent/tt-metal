@@ -1,0 +1,7 @@
+ID=t1070-sw
+TASK=t1070
+CONFIG=t1070-sw
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1070
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1070/run1070.sh 4366b7002057 sw
