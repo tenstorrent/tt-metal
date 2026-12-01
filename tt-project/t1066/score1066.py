@@ -467,17 +467,21 @@ def judge():
         """Rule 4 on one clip: None when the pair does not count, else True when the clip is outside."""
         d = recs.get(f"{DENSE[r['kind']]}-{r['key']}")
         if d is None or r["frames"] != d["frames"]:
+            whynot[name] = "no dense 8-forward clip of this length in the task"
             return None
         if d["name"] == name:
             return False
         x = bg.get(name)
         if not x or not x.get("valid"):
+            whynot[name] = "no valid background row"
             return None
         cd, ca = x["dense"].get("cam_px", 0), x["arm"].get("cam_px", 0)
         if min(cd, ca) < 0.5 or max(cd, ca) > 3 * min(cd, ca):
+            whynot[name] = f"camera under 0.5 px a frame or over 3x apart (dense {cd:.2f}, clip {ca:.2f} px)"
             return None
         return bool(x.get("ratio_own", x.get("ratio_mean", 1)) - 1 > 0.5 or x["arm"]["static_frac"] < 0.7 * x["dense"]["static_frac"])
 
+    whynot = {}
     verdict, lines = {}, [EXPORT, f"rule: {DEST / 'RULE.txt'} (written 19:02 PST 11-30 before any clip existed). Judged {now()}.", ""]
     for stem in [s for s in TEXT if any(r["stem"] == s for r in recs.values())]:
         arm = sorted((r for r in recs.values() if r["stem"] == stem), key=lambda r: r["name"])
@@ -496,6 +500,8 @@ def judge():
             continue
         tc = (times.get(cs) or {}).get("mean") or {}
         saved = None if not t or not tc else round(tc["clip"] - t["clip"], 2)
+        vae_arm = "v32" in stem or "lofi" in stem
+        dsaved = round(tc["vae"] - t["vae"], 2) if vae_arm and t and tc else None
         miss, notes, per, pend = [], [], [], []
         pairs_ = [(r, recs.get(f"{cs}-{r['key']}")) for r in arm]
         pairs_ = [(r, c) for r, c in pairs_ if c is not None]
@@ -513,7 +519,7 @@ def judge():
             worst = max(pct(x, y) for x, y in both)
             if pm > up_mean or worst > up_one:
                 miss.append(f"{num} {what}: mean {pm:+.1f}%, worst clip {worst:+.1f}% (limits +{up_mean}% / +{up_one}%)")
-            return f"{what} mean {fm(mean([x for x, _ in both]), 3)} against {fm(mean([y for _, y in both]), 3)} ({pm:+.1f}%, worst clip {worst:+.1f}%)"
+            return f"{num} {what} mean {fm(mean([x for x, _ in both]), 3)} against {fm(mean([y for _, y in both]), 3)} ({pm:+.1f}%, worst clip {worst:+.1f}%)"
 
         fp = [have.get((r["name"], "first")) for r, _ in pairs_]
         fp = [x for x in fp if x]
@@ -536,7 +542,11 @@ def judge():
         counted = [(x, y) for x, y in zip(oa, oc) if x is not None and y is not None]
         swims = [r["key"] for (r, _), x, y in zip(pairs_, oa, oc) if x and y is False]
         notes.append(f"4 background: {len(counted)} of {len(pairs_)} pairs count; arm outside on {sum(bool(x) for x, _ in counted)}, control outside on {sum(bool(y) for _, y in counted)}"
-                     + ("" if counted else " (no dense reference of this length in the task, or cameras too still: not measured)"))  # fmt: skip
+                     + "".join(f"; {r['key']} not counted: {whynot.get(r['name']) or whynot.get(c['name']) or 'not measured'}"
+                               for (r, c), x, y in zip(pairs_, oa, oc) if x is None or y is None))  # fmt: skip
+        if ratios := [bg[r["name"]] for r, _ in pairs_ if (bg.get(r["name"]) or {}).get("valid")]:
+            notes.append("  bgstab rows (reported, counted or not): ratio_own " + ", ".join(fm(x.get("ratio_own", x.get("ratio_mean"))) for x in ratios)
+                         + "; static_frac clip/dense " + ", ".join(f"{fm(x['arm']['static_frac'])}/{fm(x['dense']['static_frac'])}" for x in ratios))  # fmt: skip
         if swims:
             miss.append(f"4 swims on {', '.join(swims)}")
         for d in DIMS:
@@ -586,8 +596,11 @@ def judge():
             pend.append("8-9 look")
         call = "MISS" if miss else ("PASS" if not pend and len(pairs_) == 4 else "OPEN")
         verdict[stem] = {"control": cs, "n": len(pairs_), "saved_s": saved, "clip_s": t.get("clip"), "control_clip_s": tc.get("clip"),
+                         "decode_saved_s": dsaved, "decode_s": t.get("vae") if vae_arm else None, "control_decode_s": tc.get("vae") if vae_arm else None,
                          "call": call, "miss": miss, "pending": pend, "notes": notes}  # fmt: skip
-        lines += [f"{head}; control {cs} {fm(tc.get('clip'))} s; saved {fm(saved)} s a clip; {call} on {len(pairs_)} clips"
+        dtext = "" if dsaved is None else (f"; video decode {fm(tc.get('vae'))} -> {fm(t.get('vae'))} s, {fm(dsaved)} s saved a clip in the decode "
+                                           "(the clip means also carry forwards that ran slow once in some clips and are not part of the decode)")  # fmt: skip
+        lines += [f"{head}; control {cs} {fm(tc.get('clip'))} s; saved {fm(saved)} s a clip on the clip means{dtext}; {call} on {len(pairs_)} clips"
                   + (f" (misses: {'; '.join(miss)})" if miss else "") + (f" (not yet measured: {', '.join(pend)})" if pend else ""),
                   *[f"  {x}" for x in notes], ""]  # fmt: skip
     (DEST / "verdict.json").write_text(json.dumps(verdict, indent=1))
@@ -602,7 +615,7 @@ def page(lines, verdict):
     def links(folder, pattern="*"):
         return "".join(f'<li><a href="{folder}/{p.name}">{p.name}</a></li>' for p in sorted((DEST / folder).glob(pattern)))
 
-    body = [f"<h1>Streaming cuts on Mystic stream clips (FastH3 task 1066), {now()} 11-30</h1>",
+    body = [f"<h1>Streaming cuts on Mystic stream clips (FastH3 task 1066), {now()} {time.strftime('%Y-%m-%d', time.gmtime(time.time() - 8 * 3600))}</h1>",
             "<p>Mystic 0.25 as served, 1344x768, blx04, ltx-rt 8f79ff9811f4. Control left, arm right in every pair. "
             "A pass is a proposal on 4 clips (3 prompts), never a default. The look was by AI on stills and sheets, not on playback.</p>",
             f"<p>{html.escape(EXPORT)}</p>", '<p><a href="RULE.txt">RULE.txt</a> (the pass rule, written first) | <a href="TABLE.txt">TABLE.txt</a></p>',
@@ -620,9 +633,11 @@ def brief():
     print(EXPORT + ".")
     for stem, x in v.items():
         print(f"- {stem} ({TEXT.get(stem, stem)}; attention {'dense' if 'dense' in stem else 'sol'}): clip {fm(x['clip_s'])} s against {x['control']} "
-              f"{fm(x['control_clip_s'])} s, saved {fm(x['saved_s'])} s a clip; {x['call']} on {x['n']} clips"
+              f"{fm(x['control_clip_s'])} s, saved {fm(x['saved_s'])} s a clip on the clip means"
+              + (f" (video decode {fm(x['control_decode_s'])} -> {fm(x['decode_s'])} s, {fm(x['decode_saved_s'])} s saved in the decode)" if x.get("decode_saved_s") is not None else "")
+              + f"; {x['call']} on {x['n']} clips"
               + (f"; misses: {'; '.join(x['miss'])}" if x["miss"] else "") + (f"; not yet measured: {', '.join(x['pending'])}" if x["pending"] else "")
-              + "; " + "; ".join(n.strip() for n in x["notes"] if n.lstrip()[:1] in "2345") + ".")  # fmt: skip
+              + "; " + "; ".join(n.strip() for n in x["notes"] if n[:1] in "234567") + ".")  # fmt: skip
 
 
 if __name__ == "__main__":
