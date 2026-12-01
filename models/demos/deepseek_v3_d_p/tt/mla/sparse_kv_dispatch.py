@@ -153,24 +153,24 @@ class SparseKvDispatchPlanner:
         self.presend = True
         # Sends enqueued by part name (ALL / PREFIX / REST), counted on the host as they are enqueued.
         self.dispatches = Counter()
-        # sparse_kv_dispatch: its four persistent words a program variant, made on first use
+        # sparse_kv_dispatch: its four persistent words a dispatch grid, made on first use
         self._dispatch_semaphores = {}
 
-    def dispatch_semaphores(self, grid_key):
-        """sparse_kv_dispatch's four persistent words for program variant `grid_key` (grid and placement): made on
-        first use (the warm pass, before any trace capture) and shared by every layer."""
-        # One set per program variant: the fence pairs each TX with its neighbour's TX of the same program, whose cores
-        # differ between variants. Shared words let one chip's next call (the other variant) release a neighbour's TX
-        # still in the previous call, which then sends into landing pools not yet set up (non-deterministic rows).
-        if grid_key not in self._dispatch_semaphores:
+    def dispatch_semaphores(self, query_rows):
+        """sparse_kv_dispatch's four persistent words for the dispatch grid of grids(query_rows): made on first use
+        (the warm pass, before any trace capture) and shared by every layer."""
+        # One set per grid: the fence pairs each TX with its neighbour's TX of the same program, whose cores differ
+        # between grids. Shared words let one chip's next call (on the other grid) release a neighbour's TX still in
+        # the previous call, which then sends into landing pools not yet set up (non-deterministic rows).
+        if query_rows not in self._dispatch_semaphores:
             grid = self.mesh_device.compute_with_storage_grid_size()
             cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
             l1_small = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.L1_SMALL).total_bytes_per_bank > 0
             buffer_type = ttnn.BufferType.L1_SMALL if l1_small else ttnn.BufferType.L1
-            self._dispatch_semaphores[grid_key] = [
+            self._dispatch_semaphores[query_rows] = [
                 ttnn.create_global_semaphore(self.mesh_device, cores, 0, buffer_type) for _ in range(4)
             ]
-        return self._dispatch_semaphores[grid_key]
+        return self._dispatch_semaphores[query_rows]
 
     def dispatch(
         self,
@@ -181,22 +181,17 @@ class SparseKvDispatchPlanner:
         *,
         query_rows: int,
         sp_axis: int,
-        single_program: bool = False,
         **slot,
     ) -> ttnn.Tensor:
         """Moves the rows of `plan`'s `part` from `storage` into `output` (the compact buffer) with sparse_kv_dispatch
         on the dispatch grid of grids(query_rows). Plan once, dispatch many: the first call on a plan build exchanges
-        its slices and records the routing of its own rows, later ones skip the exchange and replay the record.
-        single_program: one program for the mesh rather than one a chip (for the rest after a pre-send: its ports need
-        little bandwidth, and per-chip programs cost more host time a call). `slot`: the cache slot
-        kwargs (batch_index, or batch_index_tensor with batch_slot_num_layers / batch_slot_layer_idx)."""
+        its slices and records the routing of its own rows, later ones skip the exchange and replay the record. `slot`:
+        the cache slot kwargs (batch_index, or batch_index_tensor with batch_slot_num_layers / batch_slot_layer_idx)."""
         reuse_plan = plan.sp_axis is not None
         if reuse_plan and plan.sp_axis != sp_axis:
             raise ValueError(f"a plan exchanged for sp_axis {plan.sp_axis} cannot be dispatched with sp_axis {sp_axis}")
         _, grid = self.grids(query_rows)
-        # (one set of persistent words a program variant: the single program puts its TX cores elsewhere than the
-        # per-chip placement, so their fence words must differ)
-        sems = self.dispatch_semaphores(grid_key=(single_program, query_rows))
+        sems = self.dispatch_semaphores(query_rows)
         out = ttnn.experimental.sparse_kv_dispatch(
             storage,
             output_tensor=output,
@@ -214,7 +209,6 @@ class SparseKvDispatchPlanner:
             part=part,
             skip_exchange=reuse_plan,
             sp_axis=sp_axis,
-            single_program=single_program,
             replay=2 if reuse_plan else 1,
             replay_buffer=plan.replay_buffer,
             replay_generation=plan.generation & 0xFFFFFFFF,
