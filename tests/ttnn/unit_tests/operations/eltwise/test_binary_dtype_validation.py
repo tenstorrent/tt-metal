@@ -271,5 +271,5 @@ def test_binary_rejects_row_major_output_for_tile_inputs(device, op, shape, expe
     a = ttnn.from_torch(torch_a, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     b = ttnn.from_torch(torch_b, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     out = ttnn.from_torch(torch.zeros(shape, dtype=torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
-    with expect_error(RuntimeError, "must match input tensor A layout"):
+    with expect_error(RuntimeError, "Preallocated output tensor layout"):
         op(a, b, output_tensor=out)

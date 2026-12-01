@@ -18,6 +18,7 @@ from tt_py_test_utils_common.utility_functions import (
 from tests.ttnn.utils_for_testing import assert_with_pcc, assert_numeric_metrics
 from tests.ttnn.unit_tests.operations.matmul.test_matmul import is_tiny_tile_combo_supported
 
+
 pytestmark = pytest.mark.use_module_device
 
 
