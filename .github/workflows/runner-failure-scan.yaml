@@ -30,8 +30,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Slack channel ID for #runner-failure-vibe-alerts. Not a secret.
-  RUNNER_FAILURE_SCAN_CHANNEL: C0BHAKAULEN
+  # Slack channel ID for #runner-failure-vibe-alerts (repo variable).
+  RUNNER_FAILURE_SCAN_CHANNEL: ${{ vars.RUNNER_FAILURE_SCAN_CHANNEL }}
   RUNNER_FAILURE_SCAN_WORKFLOWS: |
     # Jobs are included unless include_exact or include_prefixes is set.
     # Exclusions are applied after inclusions.
