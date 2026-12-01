@@ -1,0 +1,7 @@
+ID=t1098-all
+TASK=t1098
+CONFIG=t1098-all
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1098
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1098/run1098.sh ad0eadcc6592 all
