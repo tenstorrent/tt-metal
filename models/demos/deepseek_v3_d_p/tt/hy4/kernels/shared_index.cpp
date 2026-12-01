@@ -41,6 +41,10 @@ void kernel_main() {
     constexpr uint32_t n = tokens / BANKS;  // pages of the chunk in a bank
     static_assert(tokens % BANKS == 0 && idx_page % 64 == 0 && out_page % 64 == 0 && off_page % 64 == 0);
     static_assert(topk * 2 <= idx_page && topk * 4 <= out_page);
+    if constexpr (inverse == 2) {
+        // deferred: untilize_gather_rows' writer computes and writes the row index (shared_scatter_writer.cpp)
+        return;
+    }
 
     const uint32_t r = get_arg_val<uint32_t>(0);
     const uint32_t idx_addr = get_common_arg_val<uint32_t>(0);

@@ -97,13 +97,16 @@ def _page(row_bytes: int) -> int:
 
 def _column_blocks(tiles_per_row: int, tile_rows: int, n_cores: int, batch: int):
     """(block, blocks, read batch): the untilize's unit of work is one tile row's column block of ``block`` tiles
-    (``blocks`` of them a row); the count that makes the busiest core's share of rows smallest (fewest on a tie)."""
+    (``blocks`` of them a row); the count that makes the busiest core's share of rows smallest (the MOST blocks on a
+    tie, segments of at least 1 KB: several units a core let its reads, untilize and writes overlap)."""
     best = None
     for b in (1, 2, 3, 4, 6, 8):
         if tiles_per_row % b or (b > 1 and (tiles_per_row // b) % 8):
             continue
+        if b > 1 and (tiles_per_row // b) * 64 < 1024:
+            continue
         load = -(-max(tile_rows, 1) * b // n_cores) / b
-        if best is None or load < best[0] - 1e-9:
+        if best is None or load < best[0] + 1e-9:
             best = (load, b)
     blocks = best[1]
     block = tiles_per_row // blocks
@@ -272,6 +275,51 @@ class TtSlicedRoutedExperts:
         )
         idx_page, out_page, off_page = _page(2 * self.topk), _page(4 * self.topk), _page(4 * self.num_routed_experts)
         n = self.chunk // BANKS
+        trims = getattr(self, "trims", frozenset())
+        deferred = (
+            not inverse
+            and "xg" in trims
+            and "xidx" not in trims
+            and not getattr(self, "x_row_major_gather", False)
+        )
+        if deferred:
+            # the row gather that follows (untilize_gather_rows) computes and writes this row index in its writer;
+            # here only a one-core launch whose kernel returns at once (the program keeps its place in a capture)
+            pending = getattr(self, "_row_index_pending", None)
+            if pending is None:
+                pending = self._row_index_pending = {}
+            pending[id(out)] = (out, indices_rm, all_offsets)
+            while len(pending) > 8:
+                pending.pop(next(iter(pending)))
+            one = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
+            rt = ttnn.RuntimeArgs()
+            rt[0][0] = [0]
+            kernel = ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "shared_index.cpp"),
+                core_ranges=one,
+                compile_time_args=[
+                    CB_SCRATCH, self.chunk, self.topk, self.local, self.cap, idx_page, out_page, off_page, 2,
+                ],  # fmt: skip
+                runtime_args=rt,
+                common_runtime_args=[
+                    indices_rm.buffer_address(),
+                    all_offsets.buffer_address(),
+                    self.local_ids.buffer_address(),
+                    out.buffer_address(),
+                    0,
+                ],
+                config=self._dm(),
+            )
+            cb = ttnn.CBDescriptor(
+                total_size=64,
+                core_ranges=one,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=CB_SCRATCH, data_format=ttnn.uint32, page_size=64)],
+            )
+            self._run(
+                [indices_rm, all_offsets, self.local_ids, out],
+                ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[cb]),
+            )
+            return out
         scratch = BANKS * n * (idx_page + out_page) + off_page + 64 + 64
         inv = None
         if inverse:
@@ -507,6 +555,17 @@ class TtSlicedRoutedExperts:
         max_units = -(-tile_rows * blocks // n_cores)
         max_span = min(tile_rows, (max_units - 1) // blocks + 2)  # tile rows a core's units can span
         experts_page = _page(4 * self.num_routed_experts)
+        # a row index from a deferred row_index(): this program's writer computes and writes it
+        pending = getattr(self, "_row_index_pending", None) or {}
+        entry = pending.get(id(row_index))
+        fused = entry is not None and entry[0] is row_index
+        pick_page, off_page = _page(2 * self.topk), _page(4 * self.num_routed_experts)
+        if fused:
+            _, picks_rm, offsets = entry
+            assert self.chunk % BANKS == 0, self.chunk
+            max_picks = self.chunk + max_span * ttnn.TILE_SIZE  # picks from a chunk start to the end of a span
+        else:
+            max_picks = 0
         rt = ttnn.RuntimeArgs()
         for y in range(gy):
             for xx in range(gx):
@@ -556,9 +615,20 @@ class TtSlicedRoutedExperts:
                 max_units,
                 blocks,
                 max_span,
+                int(fused),
+                self.chunk,
+                self.local,
+                pick_page,
+                off_page,
+                max_picks,
             ],  # fmt: skip
             runtime_args=[],
-            common_runtime_args=[row_index.buffer_address(), out.buffer_address()],
+            common_runtime_args=[row_index.buffer_address(), out.buffer_address()]
+            + (
+                [picks_rm.buffer_address(), offsets.buffer_address(), self.local_ids.buffer_address()]
+                if fused
+                else []
+            ),
             config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
         )
 
@@ -570,6 +640,8 @@ class TtSlicedRoutedExperts:
             )
 
         scratch = max_span * ttnn.TILE_SIZE * index_page + 64  # (the writer's: its tokens' row-index pages)
+        if fused:  # (+ the picks from the chunk start, an offsets page, the expert table)
+            scratch += max_picks * pick_page + off_page + 64
         cbs = [
             cb(CB_UT_IN, ttnn.bfloat16, BF16_TILE_BYTES, tiles_per_row),
             cb(CB_UT_OUT, ttnn.bfloat16, BF16_TILE_BYTES, tiles_per_row * 2),
@@ -577,7 +649,7 @@ class TtSlicedRoutedExperts:
             cb(CB_UT_PARAM_WRITER, ttnn.uint32, 64, 1),
             cb(CB_UT_SCRATCH, ttnn.uint32, scratch, 1),
         ]
-        io = [x, row_index, out]
+        io = [x, row_index, out] + ([picks_rm, offsets, self.local_ids] if fused else [])
         self._run(io, ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
         return out
 
