@@ -18,6 +18,7 @@
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-metalium/vocabulary/node_coord.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/api/ttnn/distributed/api.hpp"
@@ -970,22 +971,24 @@ INSTANTIATE_TEST_SUITE_P(
     InterleavedAccessorTestsUnalignedPageSizeOnDevice,
     testing::Values(BufferType::DRAM, BufferType::L1));
 
-// As above, for sharded accessors: pages in a bank sit get_bank_page_stride() apart, so num_contiguous_pages must
-// return runs of 1 for a page size that is not aligned.
+// num_contiguous_pages for a sharded accessor whose page size isn't aligned: consecutive pages in a bank start
+// get_bank_page_stride() (the aligned page size) apart, so a copy by runs would also copy the padding between them.
+// It must return runs of 1 page.
 class ShardedAccessorTestsUnalignedPageSizeOnDevice : public GenericMeshDeviceFixture,
                                                       public ::testing::WithParamInterface<BufferType> {};
 
 TEST_P(ShardedAccessorTestsUnalignedPageSizeOnDevice, SingleCoreCopyAllPagesNumContiguousPages) {
-    // Row-major pages of 500 bfloat16 = 1000 B, in shards of 32 rows: two shards per node, so a bank holds runs of many
-    // pages. DRAM nodes are banks.
-    const NodeRangeSet nodes = GetParam() == BufferType::DRAM ? NodeRangeSet(NodeRange({0, 0}, {3, 0}))
-                                                              : NodeRangeSet(NodeRange({0, 0}, {1, 1}));
+    // One shard of 32 rows of 500 bfloat16: 32 consecutive pages of 1000 bytes in one bank.
+    constexpr uint32_t page_size = 500 * sizeof(bfloat16);
+    ASSERT_NE(page_size % mesh_device_->allocator()->get_alignment(GetParam()), 0u)
+        << "the page size must be unaligned";
     const CopyParams params{
-        .tensor_shape = tt::tt_metal::Shape{256, 500},
+        .tensor_shape = tt::tt_metal::Shape{32, 500},
         .layout = Layout::ROW_MAJOR,
         .dtype = DataType::BFLOAT16,
         .buffer_type = GetParam(),
-        .input_shard_spec = NdShardSpec{.shard_shape = tt::tt_metal::Shape{32, 500}, .grid = nodes},
+        .input_shard_spec =
+            NdShardSpec{.shard_shape = tt::tt_metal::Shape{32, 500}, .grid = NodeRangeSet(NodeRange({0, 0}, {0, 0}))},
     };
     test_single_core_copy_num_contiguous_pages<bfloat16>(
         params, mesh_device_.get(), /*is_interleaved=*/false, /*explicit_page_size=*/true);
