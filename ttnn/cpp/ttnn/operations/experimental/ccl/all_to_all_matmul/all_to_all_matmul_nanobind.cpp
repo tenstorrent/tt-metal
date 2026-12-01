@@ -26,9 +26,7 @@ namespace {
 void translate_support_refusal(const std::exception_ptr& exception, void* /*payload*/) {
     try {
         std::rethrow_exception(exception);
-    } catch (const UnsupportedAxisValue& refusal) {
-        PyErr_SetString(PyExc_NotImplementedError, refusal.what());
-    } catch (const NumLinksNotImplemented& refusal) {
+    } catch (const UnsupportedConfiguration& refusal) {
         PyErr_SetString(PyExc_NotImplementedError, refusal.what());
     } catch (...) {
         throw;  // not a refusal: the next translator takes it

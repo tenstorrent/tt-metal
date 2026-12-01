@@ -4,7 +4,6 @@
 #include "converse_program_factory.hpp"
 
 #include <algorithm>
-#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <string>
@@ -25,7 +24,6 @@
 #include "converse_planner.hpp"
 #include "kernels/converse_args.hpp"
 #include "ttnn/global_semaphore.hpp"
-#include "ttnn/per_device_program_merge.hpp"
 
 namespace ttnn::operations::experimental::ccl::all_to_all_matmul {
 
@@ -50,6 +48,15 @@ MeshStateKey mesh_state_key(const tt::tt_metal::distributed::MeshDevice& mesh_de
     }
     return {mesh_device.id(), std::move(dims)};
 }
+
+struct ConverseMeshSemaphores {
+    GlobalSemaphore ready;
+    GlobalSemaphore done;
+    std::vector<GlobalSemaphore> counters;
+    uint32_t ready_addr = 0;
+    uint32_t done_addr = 0;
+    std::vector<uint32_t> counter_addrs;
+};
 
 std::map<MeshStateKey, ConverseMeshSemaphores>& converse_semaphore_map() {
     static ttsl::Indestructible<std::map<MeshStateKey, ConverseMeshSemaphores>> cache;
@@ -126,7 +133,7 @@ ProgramDescriptor build_converse_chip_program(
     const AllToAllMatmulInputs& tensor_args,
     Tensor& output,
     const ConverseMeshPlan& mesh_plan,
-    const ConverseMeshSemaphores& sems,
+    const ConverseSemaphoreAddrs& sems,
     const ttnn::MeshCoordinate& coord) {
     const Tensor& input = tensor_args.input;
     const Tensor& weight = tensor_args.weight;
@@ -332,7 +339,6 @@ ProgramDescriptor build_converse_chip_program(
     tx_reader.compile_time_args[cv::tx_reader_ct::MAX_STREAM_HEADS] = ring_plan.max_stream_heads;
     tx_reader.compile_time_args[cv::tx_reader_ct::CB_TX_META] = cv::cb::TX_META;
     tx_reader.compile_time_args[cv::tx_reader_ct::POLL_STRIDE] = geom.l1_alignment;
-    tx_reader.compile_time_args[cv::tx_reader_ct::READY_ORDER] = 1u;
     tx_reader.config = ReaderConfigDescriptor{};
 
     // ---------------- fabric_tx writer ----------------
@@ -429,13 +435,7 @@ ProgramDescriptor build_converse_chip_program(
 
 }  // namespace
 
-bool has_converse_mesh_semaphores(const tt::tt_metal::distributed::MeshDevice* mesh_device) {
-    const std::lock_guard lock(converse_semaphore_mutex());
-    return converse_semaphore_map().contains(mesh_state_key(*mesh_device));
-}
-
-const ConverseMeshSemaphores& converse_mesh_semaphores(
-    tt::tt_metal::distributed::MeshDevice* mesh_device, uint32_t num_counters) {
+void ensure_converse_mesh_semaphores(tt::tt_metal::distributed::MeshDevice* mesh_device, uint32_t num_counters) {
     const std::lock_guard lock(converse_semaphore_mutex());
     auto& map = converse_semaphore_map();
     const auto key = mesh_state_key(*mesh_device);
@@ -459,7 +459,24 @@ const ConverseMeshSemaphores& converse_mesh_semaphores(
         // every chip's semaphores are zero before any chip's first increment can arrive
         tt::tt_metal::distributed::Synchronize(*mesh_device, std::nullopt);
     }
-    return sems;
+}
+
+ConverseSemaphoreAddrs converse_semaphore_addrs(
+    const tt::tt_metal::distributed::MeshDevice* mesh_device, uint32_t num_counters) {
+    const std::lock_guard lock(converse_semaphore_mutex());
+    const auto& map = converse_semaphore_map();
+    const auto it = map.find(mesh_state_key(*mesh_device));
+    TT_FATAL(
+        it != map.end() && it->second.counters.size() >= num_counters,
+        "all_to_all_matmul (converse): the mesh's semaphores were not set up for {} block counters per core "
+        "(ensure_converse_mesh_semaphores runs in the op's entry, before the program is created)",
+        num_counters);
+    const auto& sems = it->second;
+    return ConverseSemaphoreAddrs{
+        .ready_addr = sems.ready_addr,
+        .done_addr = sems.done_addr,
+        .counter_addrs = std::vector<uint32_t>(sems.counter_addrs.begin(), sems.counter_addrs.begin() + num_counters),
+    };
 }
 
 WorkloadDescriptor AllToAllMatmulConverseProgramFactory::create_workload_descriptor(
@@ -484,7 +501,7 @@ WorkloadDescriptor AllToAllMatmulConverseProgramFactory::create_workload_descrip
         mesh_device->compute_with_storage_grid_size(),
         mesh_plan.geom.H,
         static_cast<uint32_t>(mesh_plan.ring_plan.streams.size()));
-    const ConverseMeshSemaphores& sems = converse_mesh_semaphores(mesh_device, mesh_plan.core_plan.heads_per_core);
+    const ConverseSemaphoreAddrs sems = converse_semaphore_addrs(mesh_device, mesh_plan.core_plan.heads_per_core);
 
     WorkloadDescriptor workload;
     workload.programs.reserve(tensor_coords.coords().size());
@@ -492,23 +509,6 @@ WorkloadDescriptor AllToAllMatmulConverseProgramFactory::create_workload_descrip
         workload.programs.push_back(
             {ttnn::MeshCoordinateRange(coord),
              build_converse_chip_program(attrs, tensor_args, outputs.at(0), mesh_plan, sems, coord)});
-    }
-    // Diagnostic (TT_A2AMM_CHECK_MERGE=1): whether the chips' programs merge into one (the framework falls back to one
-    // program per chip, silently, when they do not).
-    if (std::getenv("TT_A2AMM_CHECK_MERGE") != nullptr && workload.programs.size() > 1) {
-        std::vector<ProgramDescriptor> descriptors;
-        for (const auto& p : workload.programs) {
-            descriptors.push_back(p.descriptor);
-        }
-        const auto merged = ttnn::merge_per_device_program_descriptors(
-            descriptors, ttnn::ProgramMergeOptions{.pad_runtime_args = pad_per_device_runtime_args});
-        log_info(
-            tt::LogOp,
-            "all_to_all_matmul (converse): {} per-chip programs {}",
-            descriptors.size(),
-            merged.has_value()
-                ? fmt::format("merge into one ({} per-device fields)", merged->per_device_runtime_args.size())
-                : std::string("do NOT merge (one program per chip)"));
     }
     return workload;
 }

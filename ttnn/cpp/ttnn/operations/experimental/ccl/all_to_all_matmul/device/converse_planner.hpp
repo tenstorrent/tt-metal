@@ -16,20 +16,18 @@
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
-// The planner of the all_to_all_matmul converse direction (in_dim=2 -> out_dim=1; migrated from the code-gen
-// a2a_wkv_b2 op, whose Python program descriptor the comments below refer to): geometry, ring stream plan, worker /
+// The planner of the all_to_all_matmul converse direction (in_dim=2 -> out_dim=1): geometry, ring stream plan, worker /
 // fabric_tx core placement and the per-chip head assignment. Runs on a program-cache miss only (the ring proof walks
 // the fabric control plane), except heads_per_core_upper_bound, which the entry uses to size the per-mesh block
 // counters.
 namespace ttnn::operations::experimental::ccl::all_to_all_matmul::converse {
 
-// Block knobs (the source's only selected values; TX_ORDER "ready", HEAD_PLACEMENT "spread",
-// READ_NOC_SPLIT "halves", MUX_OVERFLOW_HEADS 0 collapse to the code paths they select).
+// Block and transport constants.
 constexpr uint32_t kMtBlock = 1;      // token tile rows per block
 constexpr uint32_t kAttnRmDepth = 2;  // cb_attn_rm depth in blocks
 constexpr uint32_t kTxBatch = 8;      // packets per fabric_tx batch
 constexpr uint32_t kTxBuffers = 2;    // cb_tx_stage depth in batches
-constexpr uint32_t kReadGateNum = 7;  // READ_GATE_FRACTION = 7 / 12 (computed in double)
+constexpr uint32_t kReadGateNum = 7;  // read gate fraction 7 / 12 (computed in double)
 constexpr uint32_t kReadGateDen = 12;
 constexpr uint32_t kMaxMatmulCores = 110;      // matmul di/dt cap
 constexpr uint32_t kScatterMaxChunks = 4;      // NOC_SCATTER_WRITE_MAX_CHUNKS
@@ -77,8 +75,8 @@ struct RingPlan {
 };
 std::vector<Stream> ring_streams(uint32_t n, uint32_t hpc);
 std::vector<Stream> folded_streams(uint32_t n, uint32_t hpc);
-// _ring_streams, then _ring_is_straight over every chip; folded plan when not straight. Checks
-// links per direction == num_links.
+// ring_streams when, on every chip, the fabric routes each stream's destination out of the same port as the
+// stream's first-hop neighbour (a straight ring); else folded_streams. Checks links per direction == num_links.
 RingPlan solve_ring_plan(
     const tt::tt_metal::distributed::MeshDevice& mesh_device,
     uint32_t cluster_axis,
@@ -134,11 +132,12 @@ std::vector<uint32_t> physical_ring(
 uint32_t ring_dst(uint32_t r, uint32_t step, uint32_t n, const std::vector<uint32_t>& ring);
 ttnn::MeshCoordinate coord_with(const ttnn::MeshCoordinate& coord, uint32_t axis, uint32_t value);
 
-// READ_NOC_SPLIT "halves": the right half of the grid reads on NoC 1.
+// The right half of the grid reads on NoC 1.
 bool reads_on_noc1(const CoreCoord& core, const CoreCoord& grid);
-// NOC1_BANK_MASKS on the 12-wide, <= 8-row grid; else the "halves" equivalent.
+// The core's per-bank NoC 1 mask: from the fixed table on the 12-wide, <= 8-row grid; else all banks on the right
+// half of the grid (reads_on_noc1) and none on the left.
 uint32_t noc1_bank_mask(const CoreCoord& core, const CoreCoord& grid, const std::vector<CoreCoord>& worker_cores);
-// gate_k = min(n_remote, round(7/12 * n_remote)) with Python's round-half-even.
+// gate_k = min(n_remote, round(7/12 * n_remote)), rounding half to even.
 uint32_t read_gate_k(uint32_t n_remote);
 
 }  // namespace ttnn::operations::experimental::ccl::all_to_all_matmul::converse
