@@ -206,9 +206,10 @@ inline void _llk_unpack_tilize_(
     const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE)
 {
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_tilize_", tensor_shape);
-    const std::uint32_t num_faces = tensor_shape.total_num_faces();
-    const bool narrow_tile        = (tensor_shape.num_faces_c_dim == 1);
-    LLK_ASSERT(num_faces == 2 || num_faces == 4, "num_faces must be 2 or 4 for tilize");
+    // Init asserts a 32-wide tile, so the tile is never narrow and has 2 or 4 faces. The checks below use
+    // num_faces_r_dim alone; reading num_faces_c_dim too would add a compare and a variable shift per tile.
+    LLK_ASSERT(tensor_shape.num_faces_c_dim == 2, "Blackhole tilize supports only 32-wide tiles");
+    const bool four_faces = (tensor_shape.num_faces_r_dim == 2);
 
     volatile std::uint32_t tt_reg_ptr* cfg = get_cfg_pointer(); // get pointer to registers for current state ID
 
@@ -220,8 +221,8 @@ inline void _llk_unpack_tilize_(
     const bool unpack_to_dest =
         (unpack_source_format == DataFormat::UInt32) || (unpack_source_format == DataFormat::Int32) || (unpack_dest_format == DataFormat::Float32);
 
-    // narrow_tile is always false past the 32-wide assert in init.
-    std::uint32_t top_face_offset_address = SCALE_DATUM_SIZE(unpack_src_format, tile_index) << (narrow_tile ? 0 : 1);
+    // A 32-wide tile spans two faces of the row, so the tile offset is twice the datum-scaled index.
+    std::uint32_t top_face_offset_address = SCALE_DATUM_SIZE(unpack_src_format, tile_index) << 1;
 
     // 8-bit path: 2-context inline UNPACR sequence. AddrMode=0b00010001 advances BOTH
     // Ch0.Z (L1 input read) and Ch1.Z (SrcA output write) so face N lands in SrcA rows
@@ -265,7 +266,7 @@ inline void _llk_unpack_tilize_(
         // Stall unpacker until pending CFG writes from Trisc have completed
         TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
 
-        if (num_faces == 4)
+        if (four_faces)
         {
             // Face 0: Ch0.Z=0, Ch1.Z=0 -> SrcA rows 0..15
             TTI_UNPACR(p_srcs::SrcA, 0b00010001 /*Ch0.Z+=1, Ch1.Z+=1*/, 0, 0, 0, 1, 0 /*no Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
