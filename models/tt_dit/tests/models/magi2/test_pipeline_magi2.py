@@ -197,6 +197,62 @@ def test_preview_pass_time(mesh_device):
 
 
 @MESH
+@pytest.mark.timeout(1200)
+def test_preview_layer_profile(mesh_device):
+    """Device profile (run under tracy) of one warm dense layer (1) and one warm MoE layer (2) of the real weights at
+    the test size, cond pass: a 3-layer model from the DiT cache, two warm-up forwards, then one forward with the
+    profiler drained after each layer (signposts `layer1` / `layer2`)."""
+    from tracy import signpost
+
+    from models.tt_dit.models.transformers.magi2.transformer_magi2 import Magi2PreviewTransformer
+
+    cache = os.environ.get("MAGI2_DIT_CACHE")
+    if not cache:
+        pytest.skip("set MAGI2_DIT_CACHE")
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    model = Magi2PreviewTransformer(pipe.layout, num_layers=3)
+    model.load_cache(cache)
+    cfg = pipe.config
+    (t_len, h, w), n_audio = pipe.latent_shape(TEST_SECONDS, WIDTH, HEIGHT)
+    gen = torch.Generator().manual_seed(SEED)
+    text = torch.randn(TEXT_TOKENS[0], 5120, generator=gen) * 0.5
+    tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
+    ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
+    seq = model.sequence((t_len, h, w), n_audio, TEXT_TOKENS[0])
+    rows = model.prepare_text(seq, text)
+    for _ in range(2):
+        model(seq, rows, tv, ta, 500.0)
+    ttnn.synchronize_device(mesh_device)
+    ttnn.ReadDeviceProfiler(mesh_device)
+
+    originals = []
+    for i, layer in enumerate(model.block.layers):
+        fwd = layer.forward
+
+        def profiled(*a, _fwd=fwd, _i=i, **k):
+            ttnn.synchronize_device(mesh_device)
+            ttnn.ReadDeviceProfiler(mesh_device)
+            if _i:
+                signpost(f"layer{_i}_start")
+            t0 = time.time()
+            out = _fwd(*a, **k)
+            ttnn.synchronize_device(mesh_device)
+            logger.info(f"PROFILED layer {_i}: {1000 * (time.time() - t0):.1f} ms (synchronized)")
+            if _i:
+                signpost(f"layer{_i}_stop")
+            ttnn.ReadDeviceProfiler(mesh_device)
+            return out
+
+        originals.append((layer, fwd))
+        layer.forward = profiled
+    model(seq, rows, tv, ta, 500.0)
+    ttnn.synchronize_device(mesh_device)
+    ttnn.ReadDeviceProfiler(mesh_device)
+    for layer, fwd in originals:
+        layer.forward = fwd
+
+
+@MESH
 @pytest.mark.timeout(900)
 def test_text_encoder_time(mesh_device):
     """Text encoder load (from its weight cache) and encode time for the test prompts: part of the pipeline test's
