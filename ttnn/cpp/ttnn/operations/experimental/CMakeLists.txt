@@ -46,6 +46,7 @@ add_subdirectory(gemma4)
 
 # metalium-developers-external-experience
 add_subdirectory(isin)
+add_subdirectory(isunique)
 
 # cglagovichTT, jonathansuTT (named individuals, not a team)
 add_subdirectory(minimal_matmul)
@@ -110,6 +111,7 @@ target_link_libraries(
         TTNN::Ops::Experimental::IndexedPageCache
         TTNN::Ops::Experimental::PagedCache
         TTNN::Ops::Experimental::IsIn
+        TTNN::Ops::Experimental::IsUnique
         TTNN::Ops::Experimental::MinimalMatmul
         TTNN::Ops::Experimental::RgbToYuv
         TTNN::Ops::Experimental::MoEBlock
@@ -168,6 +170,7 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::IndexedPageCache>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::PagedCache>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::IsIn>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::IsUnique>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::MinimalMatmul>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::RgbToYuv>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::MoEBlock>

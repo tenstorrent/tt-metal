@@ -464,6 +464,8 @@ ttnn/cpp/ttnn/operations/experimental/indexer_score/ @tenstorrent/metalium-devel
 ttnn/cpp/ttnn/operations/experimental/indexer_score/**/CMakeLists.txt @tenstorrent/metalium-developers-sdpa @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/isin/ @tenstorrent/metalium-developers-external-experience
 ttnn/cpp/ttnn/operations/experimental/isin/**/CMakeLists.txt @tenstorrent/metalium-developers-external-experience @tenstorrent/metalium-developers-infra
+ttnn/cpp/ttnn/operations/experimental/isunique/ @tenstorrent/metalium-developers-external-experience
+ttnn/cpp/ttnn/operations/experimental/isunique/**/CMakeLists.txt @tenstorrent/metalium-developers-external-experience @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/kda/ @tenstorrent/metalium-developers-sdpa
 ttnn/cpp/ttnn/operations/experimental/kda/**/CMakeLists.txt @tenstorrent/metalium-developers-sdpa @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/matmul/ @tenstorrent/metalium-developers-mmfusedreduce
