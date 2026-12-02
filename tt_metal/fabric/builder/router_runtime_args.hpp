@@ -7,7 +7,9 @@
 // The builder's side of the router's runtime args.
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include <hostdevcommon/fabric_router_runtime_args.h>
@@ -60,6 +62,62 @@ inline std::vector<uint32_t> pack_router_runtime_args(
     RouterRuntimeArgPacker packer(words);
     walk_router_runtime_args(packer, values, shape);
     return words;
+}
+
+// The walk's visitor that reads packed words back into a host struct, in turn, as the router's RuntimeArgReader reads
+// them: the reverse of RouterRuntimeArgPacker.
+class RouterRuntimeArgUnpacker {
+public:
+    explicit RouterRuntimeArgUnpacker(std::span<const uint32_t> words) : words_(words) {}
+
+    template <typename Array>
+    void array(RouterRuntimeArgLabel label, Array& values, uint32_t count) {
+        TT_FATAL(
+            count <= values.size(),
+            "router runtime arg {} (VC{}): {} values to unpack, storage holds {}",
+            static_cast<uint32_t>(label.arg),
+            label.vc,
+            count,
+            values.size());
+        for (uint32_t k = 0; k < count; k++) {
+            values[k] = take(label);
+        }
+    }
+    template <typename T>
+    void word(RouterRuntimeArgLabel label, T& value) {
+        value = take(label);
+    }
+
+    size_t num_words_read() const { return position_; }
+
+private:
+    uint32_t take(RouterRuntimeArgLabel label) {
+        TT_FATAL(
+            position_ < words_.size(),
+            "router runtime arg {} (VC{}) is word {}, but only {} words were packed",
+            static_cast<uint32_t>(label.arg),
+            label.vc,
+            position_,
+            words_.size());
+        return words_[position_++];
+    }
+
+    std::span<const uint32_t> words_;
+    size_t position_ = 0;
+};
+
+// The router's runtime args read back from `words` with the walk, as the router reads them. Fails unless the walk with
+// `shape` reads every word and no more.
+inline RouterRuntimeArgValues unpack_router_runtime_args(std::span<const uint32_t> words, const RouterShape& shape) {
+    RouterRuntimeArgValues values{};
+    RouterRuntimeArgUnpacker unpacker(words);
+    walk_router_runtime_args(unpacker, values, shape);
+    TT_FATAL(
+        unpacker.num_words_read() == words.size(),
+        "{} router runtime arg words were packed, but the walk reads {}",
+        words.size(),
+        unpacker.num_words_read());
+    return values;
 }
 
 }  // namespace tt::tt_fabric
