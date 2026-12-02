@@ -23,8 +23,9 @@
         RouterCountersReserve(); \
     } while (0)
 
-#if ((defined(NOC_COUNTERS_CAPTURE) && defined(NOC_COUNTERS_CLOSE)) || \
-     (defined(ROUTER_COUNTERS_CAPTURE) && defined(ROUTER_COUNTERS_CLOSE))) && \
+#if (                                                                        \
+    (defined(NOC_COUNTERS_CAPTURE) && defined(NOC_COUNTERS_CLOSE)) ||        \
+    (defined(ROUTER_COUNTERS_CAPTURE) && defined(ROUTER_COUNTERS_CLOSE))) && \
     !defined(ARCH_QUASAR)
 // The window spans the launch, so the BRISC kernel waits for NCRISC and the TRISCs as the firmware does after it.
 inline __attribute__((always_inline)) void tile_counters_wait_for_launch() {

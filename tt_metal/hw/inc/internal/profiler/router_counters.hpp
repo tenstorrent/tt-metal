@@ -43,7 +43,7 @@ static_assert(
     kTotal <= llk::perf::router::MAX_VALUES, "too many router counter values: select fewer banks or channels");
 
 // The tt-llk table keeps its own copy of the register map; this build checks it against the metal header.
-#define ROUTER_BANK_MATCHES(i, reg) \
+#define ROUTER_BANK_MATCHES(i, reg)                                                 \
     (llk::perf::router::router_banks[i].offset == (reg(0) - NOC_REGS_START_ADDR) && \
      (reg(1) - reg(0)) == llk::perf::router::ROUTER_VC_STRIDE)
 static_assert(
