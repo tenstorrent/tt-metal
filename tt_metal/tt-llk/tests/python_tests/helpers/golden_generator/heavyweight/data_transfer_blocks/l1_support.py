@@ -79,7 +79,9 @@ class L1Support:
     # packer need it, and both need the same support check first.
     # ------------------------------------------------------------------
 
-    def write(self, tensor: torch.Tensor, l1_format: DataFormat, **geometry) -> list:
+    def write(
+        self, tensor: torch.Tensor, l1_format: DataFormat, **geometry
+    ) -> bytearray:
         """Lay `tensor` out in L1 as `l1_format`. Where precision is lost."""
         self.check(l1_format)
         return pack_to_l1(tensor, l1_format, **_normalised_geometry(geometry))

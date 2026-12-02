@@ -163,7 +163,7 @@ class Pack:
         edge_mask: Optional[PackEdgeMask] = None,
         stoch_rnd: StochasticRounding = StochasticRounding.No,
         **geometry,
-    ) -> list:
+    ) -> bytearray:
         """Pack Dest into L1, the T2 half that mirrors the unpacker.
 
         The early format conversion, then ReLU, then the edge mask, then the

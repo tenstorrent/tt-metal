@@ -172,7 +172,7 @@ class DataTransferBlocks:
         edge_mask: Optional[PackEdgeMask] = None,
         stoch_rnd: StochasticRounding = StochasticRounding.No,
         **geometry,
-    ) -> list:
+    ) -> bytearray:
         """Pack Dest into L1, the T2 half mirroring :meth:`l1_to_srcA`."""
         return self.arch.pack.dest_to_l1(
             dest_values,
@@ -191,7 +191,7 @@ class DataTransferBlocks:
 
     def pack_to_l1(
         self, tensor: torch.Tensor, l1_format: DataFormat, **geometry
-    ) -> list:
+    ) -> bytearray:
         """Lay `tensor` out in L1 as `l1_format`. Where precision is lost."""
         return self.arch.l1.write(tensor, l1_format, **geometry)
 
