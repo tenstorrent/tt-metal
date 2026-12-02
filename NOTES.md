@@ -1,4 +1,4 @@
-# task #1140 notes (Sulphur 3 on H3) — state of 06:25 PST 2026-12-02
+# task #1140 notes (Sulphur 3 on H3) — state of 06:50 PST 2026-12-02
 
 Read this first on a wake. Drivers: `/home/smarton/fasth3/tt-metal/tt-project/t1140/` (D). Data: `/home/smarton/fasth3/data/t1140` (R).
 Results: `/home/smarton/fasth3/private/sulphur3/` (clips/, pages/index.html, TABLE.txt, RULE.txt: never rewritten).
@@ -17,18 +17,36 @@ disk freed by the cleaner, and prints `JUDGE ...` lines.
 - o425: `ttp obligation progress o425 "<evidence>"` every 2 h (last: see the end of this file); the final
   `ttp obligation receipt o425 "<evidence>"` once the main leg and the adapter rows are on the checked page.
 
-## What is running detached (state of 06:25 PST)
+## What is running detached (state of 06:50 PST)
 
-- Under run 4168 (`ttp detach --list`): chain `s3mw` (main leg, job 163: the hedgehog on seed 44 first, then the
-  alley; at most 3 jobs), chain `s3lx` (LightX2V, job 167), chain `s3sw` (cut check: seeds 42 and 43, one job: it
-  converts the s3.d weights again and keeps seed 42; it ends 16 by plan), `seq1140b` (D/seq1140b.sh, log D/seq.log:
-  started chain `s3sr` = seeds 42, 43 and `ex4so` seed 44, at most 3 jobs, log D/s3sr.out; starts `s3me` only if s3mw
-  did not keep main's hedgehog; starts `s3hf` (HyperFlow) only once both seed chains have a job in the line, and only
-  then releases the landing run), `clean1140`.
-- Under run 4159: `land1140` (waits for seq.log's s3me line and fewer than 3 chains alive, then chain `s3ln` on the
-  landing head e73131f2687c: Sulphur 3 + LightX2V at the tree's defaults; pushes nothing).
+- Under run 4168 (`ttp detach --list`): chain `s3lx` (LightX2V, job 167 in the line), chain `s3sw` (cut check: seeds
+  42 and 43, job 175: it converts the s3.d weights again and keeps seed 42; it ends 16 by plan), `seq1140b`
+  (D/seq1140b.sh, log D/seq.log), `clean1140`. `s3mw` ended 0 (job 163 kept both of main's clips; `s3me` not needed).
+- Started by seq1140b: chain `s3sr` (seeds 42, 43 and `ex4so` seed 44, job 176 in the line, at most 3 jobs, log
+  D/s3sr.out) and, at 06:32 PST, chain `s3hf` (HyperFlow: one job, plan ex4s-10-f8-d-s44,c4-10-f8-d-s42; its step is
+  named s3hf.2, the earlier launch's s3hf.1 never got a job; refused by the 3-of-one-task gate, retrying each minute,
+  log D/s3hf.out).
+- Under run 4159: `land1140` started chain `s3ln` on the landing head e73131f2687c (Sulphur 3 + LightX2V at the
+  tree's defaults; pushes nothing): refused by the same gate, retrying each minute.
 - blx04's submit gate lets 8 FastH3 jobs wait and 3 of one task run or wait; a refused chain retries each minute and
-  keeps its ticket (oldest first). s3sw's ticket is of 05:57 PST, s3sr's of 06:11 PST.
+  keeps its ticket (oldest first). So the order is: 167, 175, 176 hold the three places; s3hf and s3ln get in as they
+  end.
+
+## JUDGE A: done 06:43 PST (marker R/told/JUDGED-A)
+
+Three legs of one start noise at 49 forwards, read from stills, crops and difference frames (nobody watched motion).
+Page and TABLE.txt rebuilt with 12 clips; texts in D/seen1140.json; root commit 43cea912c5b3 (page1140.py,
+seen1140.json). Legs sheets: /home/smarton/fasth3/private/sulphur3/look/legs-{ex4s,alley}-10-f49-{d,a}-e.jpg.
+- Hedgehog (seed 44): tt-metal main follows the start picture (windows 0.131 / 0.12 grey levels a frame, luma fit
+  0.864 x + 13.6) and cuts at frame 114 (4.75 s), the same frame as our speed-defaults-off leg (tree defaults: 104).
+  So the cut is Sulphur 3's with this prompt and seed, not our tree's. Before the cut main against speed defaults
+  off: 45.9 dB at frame 0, 25-27 dB at frames 8-60 (only the animals differ); after it about 14 dB.
+- Alley (text, seed 6): the three legs show the same subject, colours and camera move with differing details from
+  frame 0 (12 dB main vs d, 14 dB main vs a, 12 dB d vs a). RULE.txt's wrong-model line is not met. The face is small
+  and smeared in all three, softest on main (521 against 727 and 824; base H3 front door 1236.5).
+- page1140.py now maps main's `ex4s` to the `ex4` row and gives the cut check's clips rows of their own
+  (`ex4s42-full`, `ex4s43-full`, `ex4o-full`); the alley crops take a face position per clip (ALLEY map).
+- The note and the o425 progress text of this step say 06:47 / 06:48 PST; the records' own time is 06:43 PST.
 
 ## The cut check (spec update s3-cut-seeds; o425 milestone s3-cut-seeds, due 09:00 PST)
 
@@ -48,12 +66,13 @@ disk freed by the cleaner, and prints `JUDGE ...` lines.
   under `integrated_multimodal_description: [Shot 1]`, speech as (S1)/(S2) in <d>[English] ...</d>,
   `overall_soundscape:` one sentence, `non_diegetic_music: N/A`.
 - `JUDGE cut` (both seed chains ended): read the stills of each clip, the method's numbers on the two windows before a
-  cut (page1140.py needs rows for `ex4so` and seeds 42/43: its title parser near line 89, CASES and PICTURE maps;
-  D/seen1140.json), say whether seeds 42 and 43, main and the base-format prompt show the cut, then
+  cut (page1140.py has the rows since 43cea912c5b3; add what I saw to D/seen1140.json under the clip names and the
+  rows `ex4s42-full`, `ex4s43-full`, `ex4o-full`, and drop the "still to come" words of its `page` text), say whether
+  seeds 42 and 43 and the base-format prompt show the cut (main does: frame 114, sent in run 4176's message), then
   `ttp obligation receipt o425 "<evidence>" --milestone s3-cut-seeds` and `touch R/told/JUDGED-cut`.
 - Time guard of drive_t1140.py: a clip needs 1.07 x the longest kept render of the same label and cell (ex4so: +15 s);
   run1140.sh's reserve is 30 s. Job sizes: the converting job keeps one 49-forward clip, a cache-read job two.
-- Root commits of this run (fasth3-opt): 4631dcd32251, d6bb1f2f25af, 23c5585e70f3.
+- Root commits (fasth3-opt): 4631dcd32251, d6bb1f2f25af, 23c5585e70f3 (run 4168), 43cea912c5b3 (run 4176).
 
 ## The code change (waits for its device run)
 
@@ -88,28 +107,33 @@ After `JUDGE land` with code 0 and a clip that reads right:
 - run1140.sh: a tree copy with BUILD.wt runs on the build worktree it names (build commit D/COMMIT.build, kernel cache
   R/jit-tip).
 - Kept clips (jobs): s3-alley-10-f49-d-s6 (140), s3-ex4s-10-f49-d-s44 (142), s3-alley-10-f49-a-s6 (154),
-  s3-ex4s-10-f49-a-s44 (156). All four are on the page with their rows and what I saw (seen1140.json).
+  s3-ex4s-10-f49-a-s44 (156), s3h-ex4s-10-f49-e-s44 and s3h-alley-10-f49-e-s6 (163, tt-metal main ef845e9eb28a). All
+  six are on the page with their rows and what I saw (seen1140.json).
 - Tree defaults against speed defaults off at 49 forwards: for this file the tree picks no sparse attention, no
   low-resolution steps and no step cache (policy.py has no entry for its digest), so the legs differ only in the
   attention matmul precision and the precomputed AdaLN table. Hedgehog: 34-42 dB before the cut, both legs cut (frames
-  104 and 114). Alley (text only): same scene, details differ from frame 0 (about 12 dB): the main leg decides which
-  is nearer the reference (JUDGE A).
+  104 and 114). Alley (text only): same scene, details differ from frame 0 (about 12 dB); main differs from both by as much
+  (JUDGE A above).
 - Looked at (stills, crops, difference frames; nobody watched motion): see D/seen1140.json and TABLE.txt.
 
 ## Tools
 
 - Page and table: `cd /tmp && tt-project/harness/bin/fasth3-cpu python_env/bin/python -I D/page1140.py` (absolute
-  paths; about 5 min; one fasth3-cpu process at a time). What I saw goes in D/seen1140.json.
+  paths; about 1 min a new clip, cached clips are instant (R/page/<name>.json: delete a clip's file to redo its
+  crops); one fasth3-cpu process at a time; longer than a few minutes: `ttp detach <name> -- bash -c '...'`, it has
+  no --step option). What I saw goes in D/seen1140.json.
 - Two legs of one noise: `fasth3-cpu python -I D/legs1140.py A.mp4 B.mp4 sheet.jpg`.
 
 ## Left
 
-Full-steps three-leg compare (after job 163), adapter clips and their rows, the landing, the CPU reference (Sulphur 3
-+ LightX2V, 448x256, 124 frames, authors' code: only with free cores of ours and 120 GB MemAvailable, after the
-references of tasks #1124 and #1135; not started), the final o425 receipt.
+JUDGE cut (seeds 42, 43 and the base-format prompt; milestone s3-cut-seeds due 09:00 PST), JUDGE BC (adapter clips
+and their rows with merged-target counts), JUDGE land and the landing, the CPU reference (Sulphur 3 + LightX2V,
+448x256, 124 frames, authors' code: only with free cores of ours and 120 GB MemAvailable, after the references of
+tasks #1124 and #1135; not started), the final o425 receipt, cleanup of regenerable data under R.
 
-o425 progress recorded: 05:03 PST, 05:42 PST, 06:22 PST; tell1140.sh records one with each new clip; next by 08:22 PST
-(R/told/DEADLINE is 08:15 PST: the probe wakes a model then if nothing came).
+o425: milestone s3-first-clips receipt filed 06:43 PST (run 4176). Progress recorded 05:03, 05:42, 06:22, 06:43 PST;
+tell1140.sh records one with each new clip; next by 08:43 PST (R/told/DEADLINE is 08:35 PST: the probe wakes a model
+then if nothing came). Milestone beside-arms is task #1123's.
 
 ## For the final hand-off (not filed yet)
 
