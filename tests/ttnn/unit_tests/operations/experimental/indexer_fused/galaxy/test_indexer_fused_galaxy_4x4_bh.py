@@ -116,12 +116,12 @@ def mesh_device(indexer_fused_mesh):
 @pytest.mark.parametrize("fabric_config,fabric_payload,mesh_shape,model,axes", _cells(refused=False))
 def test_galaxy_4x4(fabric_config, fabric_payload, mesh_shape, model, axes, mesh_device):
     assert ttnn.get_fabric_config(mesh_device) == fabric_config
-    require_realtime_profiler("indexer_fused 4x4 device times")
     case = IndexerCase(MODELS[model][0], mesh_device=mesh_device, **axes)
     for chunk in range(len(case.schedule)):
         case.load_chunk(chunk)
         before = case.read_cache()
         case.check(case.call(), chunk, before)
+    require_realtime_profiler("indexer_fused 4x4 device times")
     case.load_chunk(0)
     before = case.read_cache()
     median_ns, durations, traced = traced_device_ns(mesh_device, case.call)
