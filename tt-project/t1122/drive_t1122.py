@@ -82,11 +82,31 @@ ARMS = {
     # d at the vendor script's video shift (update of 23:50 PST 12-01). "video_shift" is the pipeline's own field, which the
     # tree reads when it builds each request's schedulers: set on the loaded pipeline for this request alone, put back after it
     "d12": {"env": {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"}, "sinks": None, "video_shift": 12.0},
+    # c and d with the same text in MiniMax's official start-frame prompt format (update of 00:25 PST 12-02, finding D6 of
+    # /home/smarton/fasth3/private/weights-setup/TABLE.txt): only the prompt differs from c or d of the same job
+    "cp": {"env": {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"}, "sinks": None, "prompt": "official"},
+    "dp": {"env": {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"}, "sinks": None, "prompt": "official"},
     "k": {"env": {}, "sinks": True},
     "l": {"env": {"MINIMAX_H3_LOWRES_STEPS": "0"}, "sinks": None},
     "j": {"env": {"H3_SOL_DENSE_JOB": "1"}, "sinks": None},
     **json.loads(os.environ.get("T1122_ARMS") or "{}"),
 }
+
+
+# MiniMax's guide docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md (huggingface.co/MiniMaxAI/MiniMax-H3, sha256 2cfebc096a6e):
+# line 19 the instruction of a request with a start frame, line 34 "The instruction must be the first line of the final
+# prompt, followed by one blank line before the core fields", line 39 the first core field. The same string opens the
+# prompt of scripts/readme/reproducible-768p-fl2va-request.sh (github.com/MiniMax-AI/MiniMax-H3). Our text has no
+# overall_soundscape or non_diegetic_music field (lines 41, 43): none is made up here.
+OFFICIAL_HEAD = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
+
+
+def prompt_of(c, text):
+    """The prompt as sent and its format: the case's text as it is, or the same text in the official start-frame format."""
+    if ARMS[c["mode"]].get("prompt") != "official":
+        return text, "plain"
+    assert c["files"], f"{c['name']}: the official format's first line names a start frame, this clip has none"
+    return f"{OFFICIAL_HEAD}\n\nintegrated_multimodal_description: [Shot 1] {text}", "official: instruction line, blank line, integrated_multimodal_description: [Shot 1] + the same text"
 
 
 def served_env(c):
@@ -306,9 +326,10 @@ def test_t1122(mesh_device):
             assert TREE and getattr(pipeline, "hyperflow", None) is None, f"{name}: a shift per request only on an adapter with no fixed grid"
             pipeline.video_shift = float(arm["video_shift"])
         shifts = (pipeline.video_shift, pipeline.audio_shift)
+        prompt, prompt_format = prompt_of(c, cases[c["case"]]["video_prompt"])
         t = clock["t0"] = time.perf_counter()
         try:
-            out = pipeline(cases[c["case"]]["video_prompt"], seed=c["seed"], on_event=on_event, num_inference_steps=asked,
+            out = pipeline(prompt, seed=c["seed"], on_event=on_event, num_inference_steps=asked,
                            num_frames=c["frames"], height=HEIGHT, width=WIDTH, **keys)
         except Exception as e:
             error = e
@@ -338,7 +359,8 @@ def test_t1122(mesh_device):
             "seed": c["seed"], "forwards": forwards, "mode": c["mode"], "arm_env": env, "load_env": base, "variant": VARIANT, "arm_sinks": arm.get("sinks"),
             "video_shift": shifts[0], "audio_shift": shifts[1], "load_video_shift": shifts0[0],
             "size": f"{WIDTH}x{HEIGHT}", "frames": c["frames"], "frame_files": {k: str(f) for k, f in c["files"].items()},
-            "prompt_sha256": cases[c["case"]]["sha256"][:12], "prompt_chars": cases[c["case"]]["chars"], "weights": weights,
+            "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()[:12], "prompt_chars": len(prompt), "prompt_format": prompt_format,
+            "text_sha256": cases[c["case"]]["sha256"][:12], "weights": weights,
             "pattern_ran": pattern, "lowres_forwards": n_low, "lowres_latent": low.group(3) if low else None,
             "sol_schedule": str(schedule), "sol_asked": str(asked_schedule), "sol_key": str(getattr(pipeline, "_sol_key", None)),
             **req, "num_inference_steps": asked, "adapter": ADAPTER or None, "ring_matmul_lofi": lofi,

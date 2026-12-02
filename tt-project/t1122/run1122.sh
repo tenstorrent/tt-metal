@@ -22,6 +22,13 @@ set -o pipefail
 SHA=${1:?commit}; LABEL=${2:?label}; BUDGET=${3:-570}; PLAN=${4:?plan}; OPT=${5:-}; [ "$OPT" != - ] || OPT=
 START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1122; D=$P/t1122
+# plan.<label> here replaces the plan of a job already queued, so it keeps its place (the update of 00:25 PST 12-02 added the
+# prompt-format clips): line 1 the plan, line 2 the optional plan or -. Read at job start; kept clips are skipped as ever.
+if [ -s "$D/plan.$LABEL" ]; then
+  PLAN=$(sed -n 1p "$D/plan.$LABEL" | tr -d ' '); OPT=$(sed -n 2p "$D/plan.$LABEL" | tr -d ' '); [ "$OPT" != - ] || OPT=
+  [ -n "$PLAN" ] || { echo "T1122_INPUT plan.$LABEL has no plan on line 1"; exit 2; }
+  echo "T1122 plan.$LABEL replaces the queued plan: $PLAN | ${OPT:-none}"
+fi
 B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build)
 W=$R/tree-${SHA:0:12}
 [ "$BUDGET" = check ] || [ "$BUDGET" -le 570 ] || { echo "T1122_INPUT budget $BUDGET over 570"; exit 2; }
