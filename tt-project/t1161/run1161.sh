@@ -1,0 +1,78 @@
+#!/bin/bash
+# run1161.sh <commit> lx.d <budget s, at most 570>|check <plan>
+# One blx04 broker job of task #1161: one model load, the plan's clips (drive_t1161.py: the LightX2V text clip c4
+# seed 42 at 448x256, 124 frames, from the start noise of the CPU reference r3, with the device's own prompt encode
+# or the authors' prompt_embeds), kept in /home/smarton/fasth3/data/t1161/out/lx.d/.
+# The tree, build, caches and switches are those of task #1124's lx.d twin (run1124.sh, blx04 job 225): ltx-rt tree
+# <commit> (data/t1124/tree-<sha12>, a git archive) on the build of worktrees/t889, with every speed default of ours
+# switched back: Sol-Attn off, no low-res first forwards, accurate matmul mode with QKV / FF-up / SDPA matmuls hifi4,
+# step cache off, AdaLN precompute off, VAE decoder matmuls HiFi4; and MINIMAX_H3_DYNAMIC_LENGTH=0, LTX_TRACED=1,
+# MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1, MINIMAX_H3_PROMPT_REUSE=0.
+# The driver is copied into the tree as an extra test file and removed again.
+# exit: 0 the plan is kept, 7 stopped by the clock or a signal (resumable), 6 the test failed, 2/3 bad input.
+set -o pipefail
+SHA=${1:?commit}; LABEL=${2:?label}; BUDGET=${3:-570}; PLAN=${4:?plan}
+START=$(date +%s)
+P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1161; S=/home/smarton/fasth3/data/t1124; D=$P/t1161
+M=/home/smarton/models/minimax-h3; A=/home/smarton/models/lightx2v-h3-turbo
+die() { echo "T1161_INPUT $*"; exit 3; }
+[ "$BUDGET" = check ] || [ "$BUDGET" -le 570 ] || { echo "T1161_INPUT budget $BUDGET over 570"; exit 2; }
+[ "$LABEL" = lx.d ] || { echo "T1161_INPUT unknown label $LABEL"; exit 2; }
+ADAPTER=$A/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
+LEAF=transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0
+source /home/smarton/fasth3/tt-metal/python_env/bin/activate || die "no python_env"
+unset CI SLURM_JOB_ID LTX_TRACED
+for v in $(env | grep -oE '^(H3_|MINIMAX_H3_|TT_DIT_|LTX_EXPORT_)[A-Za-z0-9_]*'); do unset "$v"; done
+NEED="$D/drive_t1161.py $S/c4-prompt.txt $S/ref-r3/text-state.pt $S/ref-r3/noise-video.pt $S/ref-r3/noise-audio.pt $ADAPTER
+  $M/transformer/diffusion_pytorch_model.safetensors.index.json $M/text_encoder $M/vae $M/audio_vae $M/tokenizer"
+mkdir -p $R/tmp || die "cannot write under $R"
+B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build 2>/dev/null); W=$S/tree-${SHA:0:12}; E=$S/dit_cache/minimax-h3
+[ "$(cat $W/COMMIT 2>/dev/null)" = "$SHA" ] || die "no tree of $SHA at $W"
+[ -n "$BUILD" ] || die "no build commit of worktrees/t889"
+git -C $B diff --quiet "$SHA" -- ttnn tt_metal || die "the build worktree's ttnn or tt_metal differs from $SHA"
+git -C $B diff --quiet "$BUILD" "$SHA" -- ttnn tt_metal ':!ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels' || die "the build $BUILD differs from $SHA outside the kernels"
+export TT_METAL_CACHE=$S/jit MINIMAX_H3_MODEL_PATH=$M TT_DIT_CACHE_DIR=$S/dit_cache
+export MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 MINIMAX_H3_PROMPT_REUSE=0
+export H3_SOL_ATTN=0 MINIMAX_H3_LOWRES_STEPS=0 MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_QKV_MM_FIDELITY=hifi4 \
+  MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4 MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 MINIMAX_H3_STEP_CACHE=0 MINIMAX_H3_ADALN_PRECOMPUTE=0 \
+  H3_VAE_DECODER_MM_FIDELITY=HiFi4
+NEED="$NEED $TT_METAL_CACHE $E/$LEAF/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json $E/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP
+  $E/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32"
+[ -z "$(find $S/dit_cache -xtype l 2>/dev/null | head -1)" ] || die "a broken link under $S/dit_cache"
+export LD_LIBRARY_PATH=$B/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp HF_HUB_OFFLINE=1
+for f in $NEED $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so; do [ -e "$f" ] || die "missing $f"; done
+O=$R/out/$LABEL
+export T1161_ROOT=$O T1161_LABEL=$LABEL T1161_SHA=$SHA T1161_PLAN=$PLAN
+DRIVER=$D/drive_t1161.py; TESTS=$W/models/tt_dit/tests/models/minimax_h3
+if [ "$BUDGET" = check ]; then echo "T1161 check ok: $LABEL on ltx-rt $SHA, plan $PLAN"; exit 0; fi
+if [ "${T1161_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and names, no device opened
+  DRV=$TESTS/drive_t1161_collect_${LABEL/./}.py
+  cp $DRIVER $DRV; rc=0
+  (cd $R/tmp && T1161_ROOT=$R/tmp/collect T1161_DEADLINE=0 python -m pytest -c $W/pytest.ini --rootdir=$W -q -p no:cacheprovider --collect-only "$DRV" -k test_t1161) || rc=$?
+  rm -f $DRV; exit $rc
+fi
+left=$((START + BUDGET - $(date +%s)))
+mkdir -p $O/home; cd $O || exit 3
+rm -f $O/stopped $O/done
+export HOME=$O/home T1161_DEADLINE=$((START + BUDGET - 40)) T1161_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
+printf '%s=%s\n' LABEL "$LABEL" SHA "$SHA" left "$left" job "$T1161_JOB" cache "$TT_DIT_CACHE_DIR" plan "$PLAN" \
+  switches "$(env | grep -E '^(H3_|MINIMAX_H3_|TT_DIT_|LTX_)' | sort | tr '\n' ' ')"
+DRV=$TESTS/drive_t1161_job_${LABEL/./}.py
+cp $DRIVER $DRV || die "cannot copy the driver"
+trap 'rm -f $DRV' EXIT
+timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
+  --timeout=$((left - 15)) "$DRV" -k test_t1161 2>&1 | tee run.last.log | tee -a run.log
+prc=${PIPESTATUS[0]}
+rm -f $DRV
+# pytest's own summary line only: the loader's log says "0 failed" on a clean load
+SUM=$(grep -aE '^=+ .* in [0-9.]+s' run.last.log | tail -1)
+if [ $prc = 0 ] && echo "$SUM" | grep -qE '(^|[^0-9])1 passed' && ! echo "$SUM" | grep -qE '[0-9]+ (failed|errors?|skipped)'; then
+  if [ -e $O/done ]; then echo "T1161 $LABEL: ok"; exit 0; fi
+  echo "T1161 $LABEL: the test passed but the plan is not all kept ($(cat $O/stopped 2>/dev/null)): resumable"; exit 7
+fi
+cut=0; grep -aqE 'Failed: Timeout \(>[0-9.]+s\) from pytest-timeout' run.last.log && echo "$SUM" | grep -qE '(^|[^0-9])1 failed' && ! echo "$SUM" | grep -qE '[0-9]+ errors?' && cut=1
+if [ $cut = 1 ] || [ $prc = 124 ] || [ $prc = 130 ] || [ $prc = 143 ]; then
+  echo "T1161 $LABEL: stopped by the clock or a signal (rc $prc, cut by pytest's timeout $cut): resumable"; exit 7
+fi
+echo "T1161_PYTEST_FAIL $LABEL rc=$prc first error: $(grep -anE 'Error|FAILED|Traceback|refus|T1161_INPUT' run.last.log | head -1 | cut -c1-300)"; exit 6
