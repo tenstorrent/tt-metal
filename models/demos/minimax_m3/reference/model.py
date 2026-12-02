@@ -52,12 +52,8 @@ from typing import Callable, Optional
 
 import torch
 
-from models.demos.minimax_m3.utils.checkpoint import (
-    check_supported_config,
-    check_supported_quantization,
-    checkpoint_key_for,
-    load_plain,
-)
+from models.common.quantized_checkpoint import checkpoint_key_for, load_plain
+from models.demos.minimax_m3.utils.checkpoint import check_supported_config, check_supported_quantization
 
 # -------------------------------------------------------------------------------------------------
 # Long-context memory controls. The only O(S^2) tensors in this reference are the attention scores
