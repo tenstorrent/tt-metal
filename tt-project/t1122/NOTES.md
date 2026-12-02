@@ -247,3 +247,7 @@ jN.state (job ids), jN.log, jN.exported (after its post), jN.done (rc at exit) h
   sinks-on arm), suspects-one-at-a-time and split-d (c and d look alike: the condition did not arise), sol-ladder (HyperFlow
   runs full attention by default on ltx-rt since 81d383b479ef; a sparse setting for 8 forwards is speed tuning, not this
   task's), turbo-mystic-d (the exception for user message 2377 covers the as-served and full-attention arms only).
+- End of run 4161 (05:25 PST 12-02): the detached `measure` ended 05:21 PST with rc 0; TABLE.txt has 106 lines, job 149's 4 rows in;
+  measures/first.txt has 97 rows (one a clip). Milestone receipts `t1122-folder` filed for o408, o379, o413 (they stay open).
+  Removed from the data folder: my 7.4 G copy of the ltx-rt kernel cache (`jit`); kept: `jit-main` (2.6 G, for the follow-up on
+  main from the 1344x768 start picture), `tree-9cf21b09f31b`, `frames/ex4-first.png`, `out/` (job records, no frames). The task is done.
