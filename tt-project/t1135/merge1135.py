@@ -52,6 +52,7 @@ base_dir = Path(base_dir)
 F64 = torch.float64
 LIMIT = int(os.environ.get("MERGE1135_LIMIT", "0"))  # smoke runs only
 KEEP = set(filter(None, os.environ.get("MERGE1135_KEEP", "").split(",")))  # hash mode: weights saved whole
+DUMP = set(filter(None, os.environ.get("MERGE1135_DUMP", "hyperflow").split(",")))  # hash mode: kinds saved whole
 
 
 class StopEarly(Exception):
@@ -269,6 +270,11 @@ def main():
                     keep_dir = Path(out_path + ".keep")
                     keep_dir.mkdir(exist_ok=True)
                     torch.save({"merged": merged.clone(), "base": base.clone()}, keep_dir / f"{key}.pt")
+                if kind in DUMP:  # every weight the loader hands over, for the A/B's second arm (ab1135.py)
+                    dump_dir = Path(out_path).parent / f"ours-{kind}"
+                    dump_dir.mkdir(exist_ok=True)
+                    torch.save(merged.clone(), dump_dir / f".{key}.pt.tmp")
+                    os.replace(dump_dir / f".{key}.pt.tmp", dump_dir / f"{key}.pt")
                 return
             a_key, b_key, scale = pairs[key]
             measure(key, base, merged, handle.get_tensor(a_key), handle.get_tensor(b_key), scale, out)

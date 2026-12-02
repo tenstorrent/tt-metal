@@ -38,10 +38,7 @@ def load(kind):
     path = data_dir / f"hash-{kind}.jsonl"
     if path.exists():
         second = {row["key"]: row["sha"] for row in map(json.loads, open(path)) if "key" in row}
-    cache = None
-    path = data_dir / f"cache-{kind}.json"
-    if path.exists():
-        cache = json.load(open(path))
+    cache = [json.load(open(path)) for path in sorted(data_dir.glob(f"cache-{kind}*.json"))]  # one per cache checked
     return {"rows": rows, "host": host, "summary": summary, "second": second, "cache": cache}
 
 
@@ -145,14 +142,14 @@ def rule_check(data):
             failed.append("N5")
     else:
         lines.append("N5 fp32 time embedders: does not apply (this adapter has none)" if done else "N5: pending")
-    cache = data["cache"]
-    if cache is None:
-        lines.append("N6 cached device tensors equal today's loader output: pending")
-    else:
+    if not data["cache"]:
+        lines.append("N6 cached device tensors hold today's loader output: pending")
+    for cache in data["cache"]:
         ok = cache["checked"] > 0 and cache["equal"] == cache["checked"]
-        lines.append(f"N6 cached device tensors equal today's loader output bit for bit: {'pass' if ok else 'FAIL'} "
-                     f"({cache['equal']} of {cache['checked']} sampled weights; cache {cache['cache']})")
-        if not ok:
+        lines.append(f"N6 cached device tensors hold today's loader output: {'pass' if ok else 'FAIL'} "
+                     f"({cache['equal']} of {cache['checked']} sampled files have exactly the loader's values, "
+                     f"{cache['placed']} of them also checked position by position; cache {cache['cache']})")
+        if not ok and "N6" not in failed:
             failed.append("N6")
     return lines, failed
 
