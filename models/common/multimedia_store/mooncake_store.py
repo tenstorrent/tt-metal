@@ -13,9 +13,10 @@
   reader's registered read buffer, which grows on demand, and comes back as a read-only view into it.
 - Push or pull: with a segment (PREFILL_MEDIA_STORE_BYTES > 0) writers put values on this host; with none (0) this
   host keeps nothing and reads every value from the host that holds it.
-- A missing key raises ``Missing`` and any other store failure ``StoreUnavailable``; in a batch, the first failing
-  request fails the whole batch. A malformed call (a range outside the value, or with MEDIA_STORE_KEY_TRANSFORM=none a
-  media key that is not valid UTF-8) raises ``ValueError``.
+- A missing key raises ``Missing`` and any other store failure ``StoreUnavailable`` (``StoreUnreachable`` when the
+  master is unreachable or the reader is closed); in a batch, the first failing request fails the whole batch. A
+  malformed call (a range outside the value, or with MEDIA_STORE_KEY_TRANSFORM=none a media key that is not valid
+  UTF-8) raises ``ValueError``.
 - ``stats`` counts hits, misses, errors, bytes read, fetch latency and the read buffer's size.
 
 Media keys are bytes, stored under their lowercase hex, or with MEDIA_STORE_KEY_TRANSFORM=none, as they are.
@@ -35,7 +36,7 @@ from loguru import logger
 from mooncake.store import MooncakeDistributedStore
 
 from models.common.multimedia_store.config import MediaEmbeddingStoreConfig
-from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
+from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable, StoreUnreachable
 
 # Mooncake ErrorCode the reader tells apart from other failures (mooncake-store/include/types.h).
 OBJECT_NOT_FOUND = -704
@@ -147,7 +148,7 @@ class MooncakeEmbeddingReader:
             )
         if client.health_check() != 0:
             client.close()
-            raise StoreUnavailable(f"Mooncake master {config.master} is unreachable")
+            raise StoreUnreachable(f"Mooncake master {config.master} is unreachable")
         segment = client.get_hostname()
         reader = cls(client, segment, config.key_transform)
         atexit.register(reader.close)
@@ -222,7 +223,7 @@ class MooncakeEmbeddingReader:
         """Where each value lives, from one batched lookup at the master. Raises Missing or StoreUnavailable for the
         first key that has no readable value."""
         if self._closed:
-            raise StoreUnavailable(f"the store on segment {self.segment} is closed")
+            raise StoreUnreachable(f"the store on segment {self.segment} is closed")
         # Mooncake reports failures in its results, not by raising: an unreachable master leaves keys out of the
         # lookup and gives transfers a negative code.
         found = self._client.batch_get_replica_desc(keys)
@@ -234,7 +235,7 @@ class MooncakeEmbeddingReader:
                 # client's own connection state, so telling them apart costs no second round trip.
                 if self._client.health_check() == 0:
                     raise Missing(key)
-                raise StoreUnavailable(f"{key}: Mooncake master is unreachable")
+                raise StoreUnreachable(f"{key}: Mooncake master is unreachable")
             if len(replicas) != 1:  # writers store one replica; replicated values are not supported yet
                 raise StoreUnavailable(f"{key}: {len(replicas)} replicas, expected 1")
             (replica,) = replicas
@@ -245,18 +246,21 @@ class MooncakeEmbeddingReader:
         return out
 
     def _grow_read_buffer(self, nbytes: int) -> None:
-        """Make the read buffer at least nbytes, doubling it; it never shrinks, so a long run registers a new buffer
-        only a handful of times."""
+        """Make the read buffer at least nbytes, doubling it, or exactly nbytes when the doubled size cannot be
+        registered; it never shrinks, so a long run registers a new buffer only a handful of times."""
         if nbytes <= self._read_buffer.nbytes:
             return
-        size = max(nbytes, 2 * self._read_buffer.nbytes)
+        doubled = max(nbytes, 2 * self._read_buffer.nbytes)
         if self._read_buffer.nbytes:  # views a caller still holds keep the old buffer alive; it is only unregistered
             self._client.unregister_buffer(self._read_buffer.ctypes.data)
             self._read_buffer = np.empty(0, dtype=np.uint8)
             self.stats.read_buffer_bytes = 0
-        buffer = np.empty(size, dtype=np.uint8)
-        rc = self._client.register_buffer(buffer.ctypes.data, size)
-        if rc != 0:
+        for size in dict.fromkeys((doubled, nbytes)):
+            buffer = np.empty(size, dtype=np.uint8)
+            rc = self._client.register_buffer(buffer.ctypes.data, size)
+            if rc == 0:
+                break
+        else:
             raise StoreUnavailable(f"registering a {size} B read buffer failed: {rc}")
         self._read_buffer = buffer
         self.stats.read_buffer_bytes = size

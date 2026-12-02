@@ -260,10 +260,19 @@ def _meta_from_words(words) -> dict:
     return {"slot_id": head.slot_id, "actual_start": head.actual_start, "actual_end": head.actual_end, "chunks": chunks}
 
 
+def _attach_media_failure_sink(runtime, connect):
+    """With D2H layer acks, a first rank that takes media refs reports a chunk whose media cannot be served from the
+    host, into the ring beside the device's acks. connect() opens a producer on that ring; returns it, or None."""
+    if MEDIA_MAX_REFS and runtime.config.is_first_rank and getattr(runtime, "set_chunk_failure_sink", None) is not None:
+        producer = connect()
+        runtime.set_chunk_failure_sink(LayerCompletionRingWriter(producer, is_shutdown=lambda: _shutdown))
+        return producer
+    return None
+
+
 def _decode_metadata(metadata_msg: ttnn.Tensor, with_provided_levels: bool = False, with_media: bool = False) -> dict:
     """The forward's metadata from one D2H read: the word after the chunk metadata is MTP provided_levels on D2D,
-    the media refs on H2D. A malformed ref is a protocol error and stops the runner. A missing or wrong-size
-    embedding also stops it: failing only that request needs a per-request error path to the engine."""
+    the media refs on H2D. A malformed ref is a protocol error and stops the runner."""
     m = ttnn.to_torch(ttnn.get_device_tensors(metadata_msg)[0]).view(torch.int32).flatten()
     n = CHUNK_METADATA_SIZE_BYTES // 4
     meta = _meta_from_words(m[:n].tolist())
@@ -1477,9 +1486,12 @@ def _serve_request(runtime, kv_caches, mesh_device, hf_config, rank: int, num_ra
             runtime.set_d2h_ack_service(d2h_service)
         else:
             layer_ack_service.start()
+        producer = _attach_media_failure_sink(
+            runtime, lambda: LayerCompletionQueue.connect(ring_shm_name, connect_timeout_ms=30000)
+        )
         source_desc = "D2H device records"
     else:
-        # Host-callback transport: the only one MiniMax-M3 and GPT-OSS have.
+        # Host-callback transport (PREFILL_LAYER_ACK_D2H=0).
         if getattr(runtime, "set_layer_completion_sink", None) is None:
             raise RuntimeError(
                 f"runtime {type(runtime).__name__} does not implement set_layer_completion_sink(sink), "
