@@ -1,0 +1,5 @@
+# seq1143.sh order of 10:05 PST 12-02 (after the host reboot of 09:51 PST expired jobs 207 and 208): the default-path
+# run of the fix on the landing head (4e1ea29b1714b0c15ccbcf8f19fb4981a3c03b08, rebased onto ltx-rt e50d1a29a6a1; task #1140's tip build, kernel cache
+# jit-tip started from a reflink copy of task #1140's), then base H3 full with the speed defaults off (arm E)
+tl v1nm025.t alley-10-f49-t-s6 ex4s-10-f49-t-s44 3 4e1ea29b1714b0c15ccbcf8f19fb4981a3c03b08
+e2 h3.d alley-10-f49-d-s6 ex4s-10-f49-d-s44 2
