@@ -92,7 +92,8 @@ def _install_stub():
 
 SEEN = {"window": [], "snapshot": []}
 TIMES = defaultdict(list)
-TIMING = [False]
+SYNC = os.environ.get("P1D_SYNC_OPS") == "1"
+TIMING = [SYNC]  # (P1D_SYNC_OPS: every send synced + logged from the first call)
 
 
 def _install_recorders(mesh):
@@ -105,10 +106,14 @@ def _install_recorders(mesh):
             if not TIMING[0]:
                 return f(*a, **k)
             ttnn.synchronize_device(mesh)
+            if SYNC:
+                logger.info(f"P1D_SEND BEGIN {name}")
             t = time.perf_counter()
             r = f(*a, **k)
             ttnn.synchronize_device(mesh)
             TIMES[name].append((time.perf_counter() - t) * 1e6)
+            if SYNC:
+                logger.info(f"P1D_SEND END {name}")
             return r
 
         return g
@@ -143,6 +148,68 @@ def _install_recorders(mesh):
                     setattr(HG, n, timed(f"history_gather.{n}", getattr(HG, n)))
         except Exception as e:  # noqa: BLE001
             logger.info(f"P1D_TIME: history_gather not wrapped ({e})")
+
+
+def _wrap_sync(mesh):
+    """P1D_SYNC_OPS=1 (hang localisation): every ttnn / ttnn.experimental / ttnn.bringup(.*) callable logs BEGIN, runs,
+    synchronizes the mesh and logs END (flushed), so the last BEGIN without END names the op that hangs."""
+    import inspect
+    import types
+
+    log = open(os.path.join(OUT, f"p1d_syncops_{ID}.log"), "w", buffering=1)
+    skip = {"synchronize_device", "deallocate", "get_fabric_config", "from_torch", "to_torch", "Shape", "MeshShape"}
+    sync = ttnn.synchronize_device
+    depth = [0]
+
+    def wrap(name, f):
+        def g(*a, **k):
+            if depth[0]:
+                return f(*a, **k)
+            depth[0] += 1
+            try:
+                log.write(f"BEGIN {name}\n")
+                r = f(*a, **k)
+                sync(mesh)
+                log.write(f"END {name}\n")
+                return r
+            finally:
+                depth[0] -= 1
+
+        return g
+
+    def walk(mod, prefix, level):
+        for n in dir(mod):
+            if n.startswith("_") or n in skip:
+                continue
+            try:
+                v = getattr(mod, n)
+            except Exception:
+                continue
+            if inspect.isclass(v):
+                continue
+            if isinstance(v, types.ModuleType) or type(v).__name__ == "module":
+                if level < 2 and getattr(v, "__name__", "").startswith("ttnn"):
+                    walk(v, f"{prefix}.{n}", level + 1)
+                continue
+            if callable(v):
+                try:
+                    setattr(mod, n, wrap(f"{prefix}.{n}", v))
+                except Exception:
+                    pass
+
+    walk(ttnn.experimental, "ttnn.experimental", 1)
+    walk(ttnn.bringup, "ttnn.bringup", 0)
+    for n in dir(ttnn):
+        v = getattr(ttnn, n, None)
+        if n.startswith("_") or n in skip or inspect.isclass(v) or isinstance(v, types.ModuleType):
+            continue
+        if callable(v):
+            try:
+                setattr(ttnn, n, wrap(f"ttnn.{n}", v))
+            except Exception:
+                pass
+    logger.info("P1D_SYNC_OPS: ttnn callables wrapped (log in PFAB_OUT)")
+
 
 
 def _host(mesh, t):
@@ -185,6 +252,9 @@ def test_p1d_layer(mesh_device, device_params):
     if STUB:
         _install_stub()
     _install_recorders(mesh_device)
+    if os.environ.get("P1D_SYNC_OPS") == "1":  # (hang localisation: the last BEGIN without END names the op)
+        os.makedirs(OUT, exist_ok=True)
+        _wrap_sync(mesh_device)
     t0 = time.time()
     model = TtDS41Model(mesh_device, model_path(), LAYERS, max_seq=CHUNK, chunk=CHUNK)
     logger.info(f"P1D {ID}: model loaded in {time.time() - t0:.1f} s (sp {model.sp} tp {model.tp})")

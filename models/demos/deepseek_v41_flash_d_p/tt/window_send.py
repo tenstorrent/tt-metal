@@ -102,6 +102,10 @@ void kernel_main() {
     // (px, py, sem) being the relay core's; 0 = straight into the receiver's region
     const uint32_t to_stage = get_arg_val<uint32_t>(a++);
     const uint32_t stage = get_arg_val<uint32_t>(a++);
+    // the arrival counter my last packet increments on the receiver ((px, py): the relay core's for a relayed send);
+    // ``sem`` stays MY arrival counter (the wait below). [M .32 tt-triage 09:57Z: with one shared arg the 8 row-end
+    // senders waited on the relay counter's address on their own core and hung]
+    const uint32_t dsem = get_arg_val<uint32_t>(a++);
     const auto S = TensorAccessor(r_args, stage, PAGE);
 #endif
     const auto R = TensorAccessor(r_args, region, PAGE);
@@ -112,7 +116,11 @@ void kernel_main() {
     volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = PacketHeaderPool::allocate_header();
     route_to(hdr, chip_id, mesh_id);
     conn.open();
+#if (defined(ROUTING_MODE) && ((ROUTING_MODE & ROUTING_MODE_2D) != 0))
     const uint64_t arrival = get_noc_addr(px, py, sem);
+#else
+    const uint64_t arrival = get_noc_addr(px, py, dsem);
+#endif
     constexpr uint32_t total = NP * NSEG;
     uint32_t k = 0;
     for (uint32_t p0 = 0; p0 < NP; p0 += B) {
@@ -419,7 +427,7 @@ class WindowSend:
                 (first, h) = rt1.legs[0]
                 self.routes[src] = (dst, rt1)
                 if rt1.n == 1:  # one line: straight into the receiver's region
-                    args = [0, 0, int(q == self.n - 1), sem_addr, v.x, v.y, int(dn.mesh_id), h, 0, 0]
+                    args = [0, 0, int(q == self.n - 1), sem_addr, v.x, v.y, int(dn.mesh_id), h, 0, 0, sem_addr]
                 else:  # a turn: leg 1 along src's row to the relay chip, leg 2 along its column
                     relay = tuple(rt1.turn)
                     (d2, h2) = rt1.legs[1]
@@ -427,7 +435,9 @@ class WindowSend:
                     if self.stage is None:
                         self.stage = self._stage_buffer(mesh, carry_pages, page_bytes)
                     stage_addr = int(self.stage.buffer_address())
-                    args = [0, 0, int(q == self.n - 1), rsem_addr, rv.x, rv.y, int(dn.mesh_id), h, 1, stage_addr]
+                    # (sem: MY arrival counter; the last arg: the relay core's counter leg 1 increments)
+                    args = [0, 0, int(q == self.n - 1), sem_addr, rv.x, rv.y, int(dn.mesh_id), h, 1, stage_addr]
+                    args.append(rsem_addr)
                     p2 = chips[relay][d2]
                     rlink = (node(relay), node(p2["peer"]), p2["links"][0])
                     self._relays[relay] = (rlink, [0, stage_addr, rsem_addr, v.x, v.y, sem_addr, h2])
