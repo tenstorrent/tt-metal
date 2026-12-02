@@ -887,7 +887,8 @@ void Cluster::write_dram_vec(
     ChipId device_id,
     int dram_view,
     uint64_t addr,
-    std::optional<tt::umd::IoOrdering> ordering) const {
+    std::optional<tt::umd::IoOrdering> ordering,
+    tt::umd::SysmemBuffer* pinned_src) const {
     const metal_SocDescriptor& desc_to_use = get_soc_desc(device_id);
     TT_FATAL(
         dram_view < desc_to_use.get_num_dram_views(),
@@ -898,7 +899,8 @@ void Cluster::write_dram_vec(
     tt::tt_metal::CoreCoord dram_core_coord = desc_to_use.get_preferred_worker_core_for_dram_view(dram_view, tt_metal::NOC::NOC_0);
     tt_cxy_pair dram_core = tt_cxy_pair(device_id, dram_core_coord.x, dram_core_coord.y);
     size_t offset = desc_to_use.get_address_offset(dram_view);
-    write_core(mem_ptr, sz_in_bytes, tt_cxy_pair(device_id, dram_core.x, dram_core.y), addr + offset, ordering);
+    write_core(
+        mem_ptr, sz_in_bytes, tt_cxy_pair(device_id, dram_core.x, dram_core.y), addr + offset, ordering, pinned_src);
 }
 
 void Cluster::read_dram_vec(void* mem_ptr, uint32_t sz_in_bytes, ChipId device_id, int dram_view, uint64_t addr) const {
@@ -948,7 +950,8 @@ void Cluster::write_core(
     uint32_t sz_in_bytes,
     tt_cxy_pair core,
     uint64_t addr,
-    std::optional<tt::umd::IoOrdering> ordering) const {
+    std::optional<tt::umd::IoOrdering> ordering,
+    tt::umd::SysmemBuffer* pinned_src) const {
     if (sz_in_bytes == 0) {
         return;  // nothing to write
     }
@@ -974,7 +977,31 @@ void Cluster::write_core(
         core_coord.core_type == CoreType::DRAM ? tt::umd::IoOrdering::Relaxed : tt::umd::IoOrdering::Strict);
 
     if (this->use_dma_write(chip_id, sz_in_bytes, addr, resolved_ordering)) {
-        this->driver_->dma_write_to_device(mem_ptr, sz_in_bytes, core.chip, core_coord, addr);
+        const auto* src = static_cast<const uint8_t*>(mem_ptr);
+        const auto* pinned_base = pinned_src != nullptr ? static_cast<const uint8_t*>(pinned_src->get_va()) : nullptr;
+        const bool in_pinned = pinned_base != nullptr && src >= pinned_base &&
+                               src + sz_in_bytes <= pinned_base + pinned_src->get_size();
+        const uint64_t src_iova = in_pinned ? pinned_src->get_iova(static_cast<size_t>(src - pinned_base)) : 0;
+        // The KMD maps UMD's host memory channels to the NOC from address 0 up. A zero-copy DMA whose source IOVA is
+        // below the end of those windows reads the channel instead of the caller's pages, so it takes the bounce
+        // buffer.
+        uint64_t host_channel_windows_end = 0;
+        if (in_pinned) {
+            for (uint32_t channel = 0; channel < this->get_num_host_channels(chip_id); channel++) {
+                host_channel_windows_end += this->get_host_channel_size(chip_id, channel);
+            }
+        }
+        if (in_pinned && src_iova >= host_channel_windows_end) {
+            // The DMA engine reads the caller's pinned pages directly; the call returns once the transfer is done.
+            this->driver_->get_chip(chip_id)->get_tt_device()->dma_write_zero_copy(
+                src_iova,
+                addr,
+                sz_in_bytes,
+                tt_xy_pair{core_coord.x, core_coord.y},
+                tt::umd::get_selected_noc_id());
+        } else {
+            this->driver_->dma_write_to_device(mem_ptr, sz_in_bytes, core.chip, core_coord, addr);
+        }
     } else {
         this->driver_->write_to_device(mem_ptr, sz_in_bytes, core.chip, core_coord, addr, resolved_ordering);
     }
