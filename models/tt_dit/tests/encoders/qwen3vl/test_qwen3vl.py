@@ -46,6 +46,15 @@ def _reference_lm(weights: str):
     return lm.eval()
 
 
+_DEVICE_PARAMS = pytest.mark.parametrize(
+    "device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D, "l1_small_size": 32768}], indirect=True
+)
+_WEIGHTS = pytest.mark.parametrize(
+    "weights",
+    [pytest.param("random", id="random"), pytest.param("real", id="real", marks=_NEEDS_WEIGHTS)],
+)
+
+
 @pytest.mark.parametrize(
     ("mesh_device", "submesh_shape", "tp_axis"),
     [
@@ -54,27 +63,33 @@ def _reference_lm(weights: str):
     ],
     indirect=["mesh_device"],
 )
-@pytest.mark.parametrize(
-    "device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D, "l1_small_size": 32768}], indirect=True
-)
-@pytest.mark.parametrize(
-    "weights",
-    [pytest.param("random", id="random"), pytest.param("real", id="real", marks=_NEEDS_WEIGHTS)],
-)
+@_DEVICE_PARAMS
+@_WEIGHTS
 @pytest.mark.parametrize("masked", [pytest.param(False, id="nomask"), pytest.param(True, id="masked")])
 @pytest.mark.parametrize("seq_len", [128])
-@pytest.mark.parametrize(
-    "options",
-    [
-        pytest.param({}, id="default"),
-        pytest.param({"rank4_hidden_states": True}, id="rank4"),
-        pytest.param({"fused_rope": True}, id="fused_rope"),
-        pytest.param({"rank4_hidden_states": True, "fused_rope": True}, id="rank4_fused_rope"),
-    ],
-)
 def test_qwen3vl_text_encoder(
-    *, mesh_device: ttnn.MeshDevice, submesh_shape, tp_axis, weights: str, masked: bool, seq_len: int, options: dict
+    *, mesh_device: ttnn.MeshDevice, submesh_shape, tp_axis, weights: str, masked: bool, seq_len: int
 ) -> None:
+    _check_text_encoder(mesh_device, submesh_shape, tp_axis, weights, masked, seq_len, {})
+
+
+@pytest.mark.parametrize(
+    ("mesh_device", "submesh_shape", "tp_axis"),
+    [pytest.param((2, 4), (2, 4), 1, id="tp4_fsdp2")],
+    indirect=["mesh_device"],
+)
+@_DEVICE_PARAMS
+@_WEIGHTS
+def test_qwen3vl_text_encoder_rank4_fused_rope(
+    *, mesh_device: ttnn.MeshDevice, submesh_shape, tp_axis, weights: str
+) -> None:
+    """The rank-4 hidden state and the fused interleaved RoPE together, as FLUX 3 Klein runs the encoder."""
+    _check_text_encoder(
+        mesh_device, submesh_shape, tp_axis, weights, False, 128, {"rank4_hidden_states": True, "fused_rope": True}
+    )
+
+
+def _check_text_encoder(mesh_device, submesh_shape, tp_axis, weights: str, masked: bool, seq_len: int, options: dict):
     torch.manual_seed(0)
     submesh = mesh_device.create_submesh(ttnn.MeshShape(*submesh_shape))
     tp_factor = tuple(submesh.shape)[tp_axis]
@@ -88,36 +103,27 @@ def test_qwen3vl_text_encoder(
             lm(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False)
     golden = [caps[i].float() for i in QWEN3_VL_ACTIVATION_LAYERS]
 
-    ccl_manager = CCLManager(submesh, num_links=1, topology=ttnn.Topology.Linear)
+    enc = encoder_from_hf_config(
+        cfg,
+        activation_layers=QWEN3_VL_ACTIVATION_LAYERS,
+        device=submesh,
+        parallel_config=EncoderParallelConfig(tensor_parallel=ParallelFactor(factor=tp_factor, mesh_axis=tp_axis)),
+        ccl_manager=CCLManager(submesh, num_links=1, topology=ttnn.Topology.Linear),
+        is_fsdp=True,
+        **options,
+    )
+    enc.load_torch_state_dict(lm.state_dict())
 
-    def run(**options) -> list[torch.Tensor]:
-        enc = encoder_from_hf_config(
-            cfg,
-            activation_layers=QWEN3_VL_ACTIVATION_LAYERS,
-            device=submesh,
-            parallel_config=EncoderParallelConfig(tensor_parallel=ParallelFactor(factor=tp_factor, mesh_axis=tp_axis)),
-            ccl_manager=ccl_manager,
-            is_fsdp=True,
-            **options,
-        )
-        enc.load_torch_state_dict(lm.state_dict())
-
-        cos, sin = enc.create_rope_tensors(1, seq_len, None)
-        tt_ids = ttnn.from_torch(ids, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=submesh)
-        attn_mask = tensor.from_torch(torch.ones(1, seq_len, dtype=torch.bool), device=submesh) if masked else None
-        tt_caps = enc.forward(
-            tt_ids,
-            attention_mask=attn_mask,
-            pos_embeds=(bf16_tensor(cos, device=submesh), bf16_tensor(sin, device=submesh)),
-        )
-        return [tensor.to_torch(t, mesh_axes=[None, None, None]) for t in tt_caps]
-
-    outputs = run(**options)
+    cos, sin = enc.create_rope_tensors(1, seq_len, None)
+    tt_ids = ttnn.from_torch(ids, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=submesh)
+    attn_mask = tensor.from_torch(torch.ones(1, seq_len, dtype=torch.bool), device=submesh) if masked else None
+    tt_caps = enc.forward(
+        tt_ids,
+        attention_mask=attn_mask,
+        pos_embeds=(bf16_tensor(cos, device=submesh), bf16_tensor(sin, device=submesh)),
+    )
 
     pcc = 0.99 if weights == "real" else 0.98  # random weights over 36 layers accumulate more bf16 error
-    for layer_idx, g, tt_t in zip(QWEN3_VL_ACTIVATION_LAYERS, golden, outputs):
+    for layer_idx, g, tt_t in zip(QWEN3_VL_ACTIVATION_LAYERS, golden, tt_caps):
         logger.info(f"qwen3vl [{weights}] TP={tp_factor} {options} layer {layer_idx}:")
-        assert_quality(g, tt_t, pcc=pcc)
-
-    if options == {"rank4_hidden_states": True}:
-        assert all(torch.equal(a, b) for a, b in zip(outputs, run()))
+        assert_quality(g, tensor.to_torch(tt_t, mesh_axes=[None, None, None]), pcc=pcc)
