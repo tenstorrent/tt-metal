@@ -131,13 +131,25 @@ def test_media_reader_is_closed_when_the_build_fails(monkeypatch, expect_error, 
     assert closed == ["store" if env is STORE else "stub"]
 
 
-def test_release_trace_closes_the_media_reader():
-    closed = []
+@pytest.mark.parametrize("failing", ["close", "release"])
+def test_release_trace_releases_the_managers_and_closes_the_media_reader(failing, expect_error):
+    calls = []
+
+    def step(name):
+        calls.append(name)
+        if name == failing:
+            raise RuntimeError(f"{name} failed")
+
     runtime = tt_prefill_runtime.TtPrefillRuntime.__new__(tt_prefill_runtime.TtPrefillRuntime)
-    runtime.model_built = False
-    runtime.media_embedding_reader = SimpleNamespace(close=lambda: closed.append(True))
-    runtime.release_trace()
-    assert closed == [True]
+    runtime.model_built = True
+    runtime.model = SimpleNamespace(release_sub_device_managers=lambda: step("release"))
+    runtime.media_embedding_reader = SimpleNamespace(close=lambda: step("close"))
+    if failing == "release":
+        with expect_error(RuntimeError, "release failed"):
+            runtime.release_trace()
+    else:
+        runtime.release_trace()
+    assert calls == ["release", "close"]
 
 
 def test_packed_forward_accepted():

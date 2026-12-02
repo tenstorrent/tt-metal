@@ -16,8 +16,8 @@ import pytest
 import torch
 
 from models.common.multimedia_store.reader import StoreUnavailable
-from models.demos.common.prefill.media_embedding import plan_media_splice, warm_media_refs
-from models.demos.common.prefill.media_stub import stub_media_key
+from models.demos.common.prefill.media.plan import plan_media_splice, warm_media_refs
+from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import (
     PLACEHOLDER_TOKEN_ID,

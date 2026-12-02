@@ -20,7 +20,7 @@ import inspect
 from loguru import logger
 
 import ttnn
-from models.demos.common.prefill.media_embedding import warm_media_refs
+from models.demos.common.prefill.media.plan import warm_media_refs
 from models.demos.common.prefill.prefill_chunk import validate_chunks
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.attention import validate_kda_bounds

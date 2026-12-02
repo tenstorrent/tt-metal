@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
-from models.demos.common.prefill.media_stub import stub_media_key
+from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.minimax_m3.multimodal import format as media_format
 from models.demos.minimax_m3.multimodal.media import IMAGE_END, IMAGE_START, M3Image, MiniMaxM3Media
 from models.demos.minimax_m3.multimodal.stub_reader import StubEmbeddingReader

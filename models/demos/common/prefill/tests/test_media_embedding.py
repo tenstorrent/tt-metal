@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotated_chunk_positions
-from models.demos.common.prefill.media_embedding import _positions, plan_media_splice, table_height, warm_media_refs
+from models.demos.common.prefill.media.plan import _positions, plan_media_splice, table_height, warm_media_refs
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, MediaRef, PrefillChunk
 
 SP, LOCAL, HIDDEN = 4, 32, 8
@@ -55,6 +55,7 @@ def test_positions_match_the_chunk_layout(sp, chunk_local):
 @pytest.mark.parametrize(
     "chunks,refs",
     [
+        pytest.param([PrefillChunk(0, 0, C)], [], id="no_images"),
         pytest.param([PrefillChunk(0, 0, C)], [ref(0, 10, 40, 1)], id="inside_one_chunk"),
         pytest.param([PrefillChunk(0, 0, C)], [ref(0, 3, 20, 1), ref(0, 40, 30, 2), ref(0, 100, 12, 3)], id="several"),
         pytest.param([PrefillChunk(0, 0, C)], [ref(0, 100, 300, 1)], id="image_head"),

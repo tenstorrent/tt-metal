@@ -23,8 +23,8 @@ import numpy as np
 
 import ttnn
 from models.common.multimedia_store.reader import FetchRequest
-from models.demos.common.prefill.media_embedding import plan_media_splice
-from models.demos.common.prefill.media_splice import MediaSpliceBuffers, splice_media
+from models.demos.common.prefill.media.plan import plan_media_splice
+from models.demos.common.prefill.media.splice import MediaSpliceBuffers, splice_media
 from models.experimental.kimi_k3_moonvit_v2.service.format import Header, embeddings
 
 

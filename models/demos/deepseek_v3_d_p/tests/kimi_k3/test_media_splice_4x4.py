@@ -25,7 +25,7 @@ import pytest
 import torch
 
 import ttnn
-from models.demos.common.prefill.media_stub import stub_media_key
+from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, validate_media_refs
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import (

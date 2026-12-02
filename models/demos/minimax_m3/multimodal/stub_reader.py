@@ -11,7 +11,7 @@ from collections import OrderedDict
 import torch
 
 from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
-from models.demos.common.prefill.media_stub import stub_key_tokens
+from models.demos.common.prefill.media.stub_keys import stub_key_tokens
 from models.demos.minimax_m3.multimodal import format
 
 

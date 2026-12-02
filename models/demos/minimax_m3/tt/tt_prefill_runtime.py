@@ -42,8 +42,8 @@ import ttnn
 from models.common.multimedia_store.reader import FetchRequest
 from models.common.utils import block_cyclic_reorder
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
-from models.demos.common.prefill.media_embedding import plan_media_splice, warm_media_refs
-from models.demos.common.prefill.media_splice import MediaSpliceBuffers
+from models.demos.common.prefill.media.plan import plan_media_splice, warm_media_refs
+from models.demos.common.prefill.media.splice import MediaSpliceBuffers
 from models.demos.common.prefill.prefill_chunk import PrefillChunk, validate_chunks
 from models.demos.minimax_m3.multimodal import format as media_format
 from models.demos.minimax_m3.tt.residual import activation_mapper
@@ -285,10 +285,15 @@ class TtPrefillRuntime:
 
     def release_trace(self) -> None:
         """The prefill runner's pre-close hook. M3 has no trace; this releases the sub-device managers and closes the
-        media embedding reader."""
-        if self.media_embedding_reader is not None:
-            self.media_embedding_reader.close()
-        self.release_sub_device_managers()
+        media embedding reader. A failed close is logged, not raised."""
+        try:
+            self.release_sub_device_managers()
+        finally:
+            if self.media_embedding_reader is not None:
+                try:
+                    self.media_embedding_reader.close()
+                except Exception:
+                    logger.exception("[minimax_m3] closing the media embedding reader")
 
     def make_placeholder_activation(self) -> ttnn.Tensor:
         """Zero hidden-state activation matching the decoder-layer-boundary residual and the D2D receiver
