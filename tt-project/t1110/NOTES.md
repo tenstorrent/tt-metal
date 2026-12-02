@@ -63,9 +63,9 @@ No push: a measure and a look. Serves o379 (progress every 2 h; receipt once the
 - Reference pace: forward 1 ended 17:39, forward 2 18:36, forward 3 at 49 s a block (about 41 min a forward). Expected:
   forward 8 about 22:30, `ref.done` about 22:55, `all.done` about 23:15.
 - 18:47 coordinator update: send the preview now (done: `ttp notify` normal, queued to the run's end, and a short high one at
-  18:52); task #1112's layer test at 10 s 1344x768: the attention half of the Mystic add-on repaints both seeds, the MLP half
+  18:48); task #1112's layer test at 10 s 1344x768: the attention half of the Mystic add-on repaints both seeds, the MLP half
   alone keeps both; task budget raised to $75.
-- 18:55 queue reordered (run 4063): `refturbo1110` of run 4046 stopped while it was still waiting (rc 137: ours, not a
+- 18:50 queue reordered (run 4063): `refturbo1110` of run 4046 stopped while it was still waiting (rc 137: ours, not a
   failure). New detached jobs, both in `tt-project/state/runs/4063/`: `refpre1110` (`refpre1110.sh 10s-896x512`: waits for
   the Mystic reference, then only forward 1 of the Mystic reference at 10s-896x512 seed 42 with its preview clip, strip and
   bgkept line, `T1110_LAST=1`; about 3.5 h for the forward (scaled, not measured) plus about 80 min of decode: about 04:15
@@ -80,7 +80,7 @@ No push: a measure and a look. Serves o379 (progress every 2 h; receipt once the
 - Data folder 8.9 G at 18:50 (`jit/` 6.8 G). The 896x512 forward keeps a block checkpoint of about 0.8 G while it runs.
 
 ## Next steps
-A. Done in run 4063 (18:40-19:05 PST).
+A. Done in run 4063 (18:39-18:55 PST).
 B. At `ref-10s-448x256-s44/all.done` (`wake1110.sh B`): read `strips/ref-fp32torch-mystic025-exact-10s-448x256-s44.png` and
    `strips/dev-latents-torchvae-mystic025-dense-10s-448x256-s44.png` beside `strips/dev-mystic025-dense-10s-448x256-s44.png`;
    add their rows to `ROWS.tsv`; if cheap, PCC of the device's final rows (`dev/10s-448x256-s44.rows.pt`) against the
