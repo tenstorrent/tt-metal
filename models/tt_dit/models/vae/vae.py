@@ -96,9 +96,15 @@ def zero_padding(x: ttnn.Tensor, mask: ttnn.Tensor | None) -> ttnn.Tensor:
     ([1, 1, H * W, 1]) is zero set to zero. That is the padding a decoder adds
     where an image does not split over its devices (see
     Flux2VaeDecoder.padding_masks). Every conv then reads zeros past the image's
-    edge, as with no padding, and every norm adds zeros. `where` serves every
-    size and channel count with one program, and also clears padding that is not
-    finite."""
+    edge, as with no padding. `where` serves every size and channel count with
+    one program, and also clears padding that is not finite.
+
+    The zeros still enter two computations, an accepted error. The group norms
+    count them in their mean and variance, and the mid-block attention's zero
+    keys take a share of every softmax. On a T3000, 1040x1024 and 1200x864 (1 to
+    2% padding) decode at 49.3 and 50.0 dB PSNR over the whole image against
+    diffusers in float32, and the unpadded 1056x1024 at 50.5 dB. Sizes with more
+    padding are not measured."""
     return x if mask is None else ttnn.where(mask, x, 0.0)
 
 
