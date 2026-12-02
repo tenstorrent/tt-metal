@@ -275,3 +275,50 @@ it fires). Milestone beside-arms is task #1123's. The final receipt waits for th
   4. PSNR per frame twin against reference, row and cell on the page, `touch R/told/JUDGED-ref`.
 - Still left besides: JUDGE BC's HyperFlow part (job 206, place 6 in blx04's line at 09:26 PST), the final o425
   receipt, then deleting dit_cache-s3h. o425 progress is due again by about 11:16 PST (R/told/DEADLINE).
+
+## State of 10:30 PST (run 4223, after the host reboot of 09:55 PST)
+- blx04 rebooted (up again 09:55 PST). Lost: the detached jobs of run 4203 (s3hf chain, ref1140, clean1140) and
+  broker job 206 (expired in the queue). Relaunched under run 4223 the same way (logs and rc in state/runs/4223/):
+  the s3hf chain, `ref1140` (forward 1 replayed from disk, forward 2 ended 10:18 PST, about 17-19 minutes a forward:
+  forward 4 ends about 10:56 PST, then the decode) and `clean1140`.
+- HYPERFLOW CLIPS RENDERED: blx04 job 226 (10:00-10:10 PST, exit 0, tree b6a097564b9a, four off) kept both:
+  /home/smarton/fasth3/data/t1140/out/s3hf.d/s3hf-ex4s-10-f8-d-s44.{json,yuv,aud.npy} and
+  s3hf-c4-10-f8-d-s42.{json,yuv,aud.npy} (1344x768, 243 frames, 8 forwards, video shift 12). Stills at frames 0, 8,
+  120, 242 read by me (tmp/look-s3hf-*.jpg): both coherent and sharp; in the start-frame clip the green "Greenfield
+  Home & Garden" banner cross-fades into a flower photo with other lettering by frame 120 (characters and shelf
+  stay); frame 8 looks a little lighter than frame 0 (as in the LightX2V clips: measure it). Nobody watched motion.
+- THEIR EXPORT WAITS: the chain's post step (post1140.py --export through fasth3-cpu) waits on the task's one CPU
+  place, which the reference holds until it ends (about 11:00 PST). Then it exports the two mp4s to
+  /home/smarton/fasth3/private/sulphur3/clips/, sends one notify a clip, and the chain writes t1140/s3hf.done;
+  clean1140 then frees the HyperFlow leaf in dit_cache-s3h. After that: `rm -rf
+  /home/smarton/fasth3/data/t1140/dit_cache-s3h` if nothing reads it (no s3h/s3lx/s3hf chain alive) and `ttp note`
+  the G freed.
+- DEVICE TWINS OF THE REFERENCE (JUDGE ref item 3) are built and started 10:21 PST. Files (root commit 1f55facb039d):
+  tt-project/t1140/run1140t.sh (job script; labels `s3f-lx.d` = H3_TRANSFORMER_FILE=s3.safetensors + LightX2V, the
+  device run of the landed single-file path; `s3h-lx.d` = the folder h3-layout + LightX2V, the weights the reference
+  loaded) and drive_t1140t.py (from tt-project/t1124/drive_t1124.py: 448x256, 124 frames, plan ex4-s44, start noise
+  replaced by ref-s3lx-ex4/noise-*.pt, the record says so). Both run on tree-e73131f2687c (kernel cache jit-tip),
+  four off, TT_DIT_CACHE_DIR=/home/smarton/fasth3/data/t1140/dit_cache. Job 1 of each converts and writes the merged
+  leaf and is cut by plan (exit 7), job 2 reads it and renders (job 3 if the 40 G read was slow after the reboot).
+  Chains (max 3 jobs each): `T1140_RUN=run1140t.sh T1140_SHA=e73131f2687c957020102f8e93ead747e17b0cb2
+  T1140_TREE="the landing head" T1140_NOPOST=1 T1140_OUT=/home/smarton/fasth3/data/t1140/twin/<label> ttp detach
+  --idle-ok "waits on the blx04 broker" <s3tf|s3th> -- bash tt-project/t1140/chain1140.sh <s3tf|s3th> <label>
+  ex4-s44 - 3`. At 10:21 PST both waited for a place: 8 FastH3 jobs were in blx04's line (the cap).
+  Output per twin in /home/smarton/fasth3/data/t1140/twin/<label>/: `<label>-ex4-s44.json` (the record, written
+  last), `.yuv` (448x256 yuv420p, 124 frames), `.aud.npy`, `.fwd.pt` (latents after each forward: compare with the
+  reference's forwardNN.pt), `.rows.pt`, `done`, run.log. Nothing is exported or sent for them.
+- tell1140.sh now prints `JUDGE ref` only when ref1140.done exists and both t1140/s3tf.done and s3th.done exist, or
+  the time in R/told/REF-BY (13:20 PST) has passed; a twin chain that ended non-zero prints `JUDGE chain`.
+- JUDGE ref, in order (items 1, 2 and 4 of the section above stay): the twins' records say `noise` replaced by the
+  reference's; PSNR per frame of each twin's yuv against ref-s3lx-ex4/r3.mp4 and twin against twin (tools, read
+  only: tt-project/t1124/method1124.py, look1124.py, crops1124.py, sheet1124.py; run through fasth3-cpu), beside
+  task #1124's numbers for base H3 + LightX2V (its device twin against its reference); the latents after each
+  forward against forwardNN.pt (PCC per forward). Twin against twin near bit-equal = the landed single-file path
+  gives the folder's result on the device. Then delete the two twin leaves
+  (dit_cache/minimax-h3/comfy_pruned_s3_40225724328_resident_adaln_*_merged and
+  dit_cache/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_*; about 63 G each) and note the G freed.
+- Sent in this run: o425 progress at 10:22 PST (next by 12:07 PST, R/told/DEADLINE); note 18d32b5183811d58 to
+  sulphur naming e50d1a29a6a1 (task #1155's one-hook fix, on ltx-rt since 09:41 PST) under the landing note.
+- Next wake: `bash tt-project/t1140/tell1140.sh`; JUDGE BC for the HyperFlow clips (read them, seen1140.json
+  texts through tp-commit, page1140.py through fasth3-cpu, TABLE.txt, `touch R/told/JUDGED-BC`), then JUDGE ref when
+  it prints, the final o425 receipt, dit_cache-s3h deleted, the follow-ups of "For the final hand-off".
