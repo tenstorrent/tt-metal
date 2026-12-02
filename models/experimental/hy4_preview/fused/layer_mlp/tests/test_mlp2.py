@@ -10,8 +10,8 @@ for the switches of goal50/mlp2 (option sets of test_g50.OPTIONS: "default" the 
 
 Cases: recorded router picks (HF's, every position of three texts, 77 MoE layers: HY4_TP8_PICKS) laid out as a pass:
 a conversation's block of w rows is w consecutive positions of one text, single rows are different texts in turn.
-Positions of the texts' SECOND halves only (goal50/mlp2/popular.py counts the picks of the first halves for the guesses
-of pre_slots: HY4_MLP2_PRE_TABLE). A case's guesses are those of the MoE layer its picks were recorded at.
+Positions of the texts' SECOND halves only (fused/serve/agentx/pre_table.py counts the picks of the first halves
+for the guesses of pre_slots: HY4_MLP2_PRE_TABLE). A case's guesses are those of the MoE layer its picks were recorded at.
 Per shape two cases with the median union and the median busiest group of 4,000 sampled passes: "x" where the shared
 expert's group (3, with its plain slot of two entries) is not what the busiest group's count comes from, and "s"
 where it is by the full two entries; the log gives how often each class occurs. Rows that do not decode are masked.
@@ -68,9 +68,7 @@ def shape_cases(samples=SAMPLES, seed=0):
         u_med, b_med = med([f[0] for f in found]), med([f[1] for f in found])
         shares[shape] = {k: sum(1 for f in found if f[2] == k) / len(found) for k in (0, 1, 2)}
         for cls, name in ((0, "x"), (PLAIN_ENTRIES, "s")):
-            best = min(
-                (f for f in found if f[2] == cls), key=lambda f: (abs(f[1] - b_med), abs(f[0] - u_med))
-            )
+            best = min((f for f in found if f[2] == cls), key=lambda f: (abs(f[1] - b_med), abs(f[0] - u_med)))
             out[f"{shape} {name}"] = (
                 best[3],
                 len(best[3]),
@@ -149,7 +147,8 @@ def test_latency(mesh_device, timing):
                     f"{s['router_max']:.1f}; experts root {s['experts_root']:.1f}, other chips min {eo[0]:.1f} median "
                     f"{eo[len(eo) // 2]:.1f} max {eo[-1]:.1f}; slowest chip {s['slowest'][0]} x-to-partial "
                     f"{s['slowest'][1]:.1f}; X6 from the last partial to F {s['x6']:.1f}; x-to-partial by group "
-                    f"(min / median / max): " + "; ".join(f"g{c} {v[0]:.0f} / {v[4]:.0f} / {v[-1]:.0f}" for c, v in enumerate(cols))
+                    f"(min / median / max): "
+                    + "; ".join(f"g{c} {v[0]:.0f} / {v[4]:.0f} / {v[-1]:.0f}" for c, v in enumerate(cols))
                 )
             logger.info(line)
         if mlp.row_mask:

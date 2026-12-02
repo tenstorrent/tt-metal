@@ -29,7 +29,7 @@ PREFIX = "model.mtp_layers.0."
 STREAMS_ENV = "HY4_MTP_STREAMS"  # where the layer's expert streams are (prepare_experts' --out)
 DEFAULT_STREAMS = os.environ.get(STREAMS_ENV, "generated/hy4_preview/moe_streams_mtp")
 # the layer's experts in the SHARED order (a model with expert_order="shared": fused/moe prepare.py format 2 of layer
-# 78, made by goal50/engine/r5/prepare_mtp_shared.py)
+# 78, made by fused/serve/agentx/prepare_mtp_shared.py)
 SHARED_STREAMS_ENV = "HY4_MTP_SHARED_STREAMS"
 DEFAULT_SHARED_STREAMS = os.environ.get(SHARED_STREAMS_ENV, "/mnt/data/zni/hy4/kernel/weights/moe_mtp_shared")
 
@@ -115,4 +115,7 @@ if __name__ == "__main__":
     assert os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"), "host only: set TT_METAL_MOCK_CLUSTER_DESC_PATH"
     torch.set_num_threads(16)
     info = prepare_experts(args.out, args.split)
-    print(f"HY4_G50D MTP experts [{args.split}]: {info['bytes']} B in {info['seconds_total']} s under {args.out}", flush=True)
+    print(
+        f"HY4_G50D MTP experts [{args.split}]: {info['bytes']} B in {info['seconds_total']} s under {args.out}",
+        flush=True,
+    )
