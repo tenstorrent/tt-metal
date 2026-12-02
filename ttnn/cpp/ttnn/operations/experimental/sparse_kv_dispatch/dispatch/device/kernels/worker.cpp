@@ -62,6 +62,14 @@ constexpr auto output_rows = get_named_compile_time_arg_val("output_rows");
 constexpr auto owner_blocks_max = get_named_compile_time_arg_val("owner_blocks");
 constexpr auto pages_per_slot = get_named_compile_time_arg_val("pages_per_slot");
 constexpr auto part = get_named_compile_time_arg_val("part");
+// REST (a small part on the critical path, latency-bound): a forwarded slot's landing (rank pages, DRAM writes) and its
+// credit wait until this RISC has nothing to forward, so the onward copies and the END(c) -> done(c + 1) chain are not
+// behind each slot's DRAM round trip. The pool still frees in order (credits are cumulative): landed[c] trails
+// processed[c]. KVD_DEFER_LANDING=0 restores the in-line landing.
+#ifndef KVD_DEFER_LANDING
+#define KVD_DEFER_LANDING 1
+#endif
+constexpr bool kDeferLanding = KVD_DEFER_LANDING && part == kRestRows;
 constexpr auto planner_units = get_named_compile_time_arg_val("planner_units");
 constexpr auto rank_cb = get_named_compile_time_arg_val("rank_cb");
 constexpr auto rank_page_words = get_named_compile_time_arg_val("rank_page_words");
@@ -222,6 +230,7 @@ struct ForwardedPackets {
     uint32_t published_slots[kMeshDirections][hop_class_count]{};
     uint32_t open_entry_count[kMeshDirections][hop_class_count]{};
     bool received_end[hop_class_count]{};
+    uint32_t landed[hop_class_count]{};  // slots freed (landed, stamps cleared, credit owed), in pool order
     void load_sender_coordinates() {
         for (uint32_t outgoing_direction = 0; outgoing_direction < kMeshDirections; ++outgoing_direction) {
             sender_x[outgoing_direction] = get_arg_val<uint32_t>(
@@ -343,11 +352,10 @@ struct ForwardedPackets {
                     }
                 }
                 received_end[c] = true;
-                if constexpr (sequence_stamps) {
-                    clear_sequence_stamps(slot_l1, row_data_offset, row_bytes, 0);
-                }
                 ++processed[c];
-                owe_credit(c);
+                if constexpr (!kDeferLanding) {
+                    free_slot(c, slot_l1, 0);
+                }
                 progress = true;
                 continue;
             }
@@ -359,32 +367,18 @@ struct ForwardedPackets {
             }
             uint32_t e_w0[rows_per_packet];
             uint32_t e_m[rows_per_packet];
-            for (uint32_t i = 0; i < n; ++i) {
-                e_w0[i] = ents[2 * i];
-                e_m[i] = ents[2 * i + 1];
+            if constexpr (!kDeferLanding) {  // (a deferred landing reads them again from the held slot)
+                for (uint32_t i = 0; i < n; ++i) {
+                    e_w0[i] = ents[2 * i];
+                    e_m[i] = ents[2 * i + 1];
+                }
             }
             // the rank pages of the rows this chip needs: issued now, waited for after the onward copies (below), so
             // the DRAM round trip overlaps them
             // (one read a block: a slot's rows mostly come from a few blocks; landing_pages[i]: row i's page in the CB)
             uint32_t landing_pages[rows_per_packet];
-            noc_async_read_set_trid(kRankTrid);  // (waited for by id: not behind this RISC's origin row reads)
-            {
-                uint32_t last_blk = ~0u;
-                uint32_t pages = 0;
-                for (uint32_t i = 0; i < n; ++i) {
-                    if (e_m[i] & buffers.local_chip_mask) {
-                        const uint32_t blk = entry_row(e_w0[i]) / stripe;
-                        if (blk != last_blk) {
-                            noc_async_read(
-                                buffers.rank_table.get_noc_addr(1 + blk),
-                                buffers.rank_l1 + (1 + pages) * rank_page_bytes,
-                                rank_page_bytes);
-                            last_blk = blk;
-                            ++pages;
-                        }
-                        landing_pages[i] = pages;  // (1-based: page 0 holds the run bases)
-                    }
-                }
+            if constexpr (!kDeferLanding) {
+                issue_rank_reads(e_w0, e_m, n, landing_pages);
             }
             // the rows
             noc_async_write_set_trid(kCopyTrid);  // (the copies: waited for below by their own id)
@@ -410,50 +404,132 @@ struct ForwardedPackets {
                     }
                 }
             }
-            noc_async_read_set_trid(0);
-            noc_async_read_barrier_with_trid(kRankTrid);  // the rank pages
-            noc_async_write_set_trid(kLandingTrid);
-            for (uint32_t i = 0; i < n; ++i) {
-                if (e_m[i] & buffers.local_chip_mask) {
-                    const uint32_t g = entry_row(e_w0[i]);
-                    const auto* rp = addr_to_l1_ptr(buffers.rank_l1 + landing_pages[i] * rank_page_bytes);
-                    const uint32_t w = (g % stripe) / 32;
-                    const uint32_t rank = rp[w] + __builtin_popcount(rp[stripe / 32 + w] & ((1u << (g % 32)) - 1u));
-                    const uint32_t page = buffers.run_bases[(g / stripe) % chip_count] + rank;
-                    if (page < output_rows) {
-                        noc_async_write(
-                            slot_l1 + row_data_offset + i * row_bytes, buffers.output.get_noc_addr(page), row_bytes);
-                    }
-                }
+            if constexpr (kDeferLanding) {
+                // the onward slots go to TX now; the landing waits (land_one), the slot stays held until then
+                noc_async_write_barrier_with_trid(kCopyTrid);
+                noc_async_write_set_trid(0);
+                publish_full(to_publish, c + 1);
+                ++processed[c];
+                progress = true;
+                continue;
             }
+            write_landings(slot_l1, e_w0, e_m, n, landing_pages);
             // The onward copies must land before their slots are published; the landing writes need only have left
             // this slot (it is freed next): their DRAM acks are waited for once, at the end, not once a packet.
             noc_async_write_barrier_with_trid(kCopyTrid);
             noc_async_write_flushed_with_trid(kLandingTrid);
             noc_async_write_set_trid(0);
-            for (uint32_t outgoing_direction = 0; outgoing_direction < kMeshDirections; ++outgoing_direction) {
-                if (to_publish[outgoing_direction]) {
-                    publish_signal(outgoing_direction, c + 1, to_publish[outgoing_direction]);
-                }
-            }
-            if constexpr (sequence_stamps) {
-                clear_sequence_stamps(
-                    slot_l1,
-                    row_data_offset,
-                    row_bytes,
-                    n);  // (after the write barrier: every copy out of the slot is done)
-            }
+            publish_full(to_publish, c + 1);
             ++processed[c];
-            owe_credit(c);
+            free_slot(c, slot_l1, n);  // (after the write barrier: every copy out of the slot is done)
             progress = true;
         }
         return progress;
     }
 
+    void publish_full(const uint32_t* to_publish, uint32_t c) {
+        for (uint32_t outgoing_direction = 0; outgoing_direction < kMeshDirections; ++outgoing_direction) {
+            if (to_publish[outgoing_direction]) {
+                publish_signal(outgoing_direction, c, to_publish[outgoing_direction]);
+            }
+        }
+    }
+
+    // the rank pages of the rows this chip needs (read id kRankTrid; one read a block: a slot's rows mostly come from a
+    // few blocks); landing_pages[i]: row i's page in the CB (1-based: page 0 holds the run bases)
+    void issue_rank_reads(const uint32_t* e_w0, const uint32_t* e_m, uint32_t n, uint32_t* landing_pages) const {
+        noc_async_read_set_trid(kRankTrid);  // (waited for by id: not behind this RISC's origin row reads)
+        uint32_t last_blk = ~0u;
+        uint32_t pages = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (e_m[i] & buffers.local_chip_mask) {
+                const uint32_t blk = entry_row(e_w0[i]) / stripe;
+                if (blk != last_blk) {
+                    noc_async_read(
+                        buffers.rank_table.get_noc_addr(1 + blk),
+                        buffers.rank_l1 + (1 + pages) * rank_page_bytes,
+                        rank_page_bytes);
+                    last_blk = blk;
+                    ++pages;
+                }
+                landing_pages[i] = pages;
+            }
+        }
+        noc_async_read_set_trid(0);
+    }
+
+    // wait for the rank pages, then write this chip's rows of the slot to their compact pages (write id kLandingTrid,
+    // left set: the caller flushes it)
+    void write_landings(
+        uint32_t slot_l1, const uint32_t* e_w0, const uint32_t* e_m, uint32_t n, const uint32_t* landing_pages) const {
+        noc_async_read_barrier_with_trid(kRankTrid);
+        noc_async_write_set_trid(kLandingTrid);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (e_m[i] & buffers.local_chip_mask) {
+                const uint32_t g = entry_row(e_w0[i]);
+                const auto* rp = addr_to_l1_ptr(buffers.rank_l1 + landing_pages[i] * rank_page_bytes);
+                const uint32_t w = (g % stripe) / 32;
+                const uint32_t rank = rp[w] + __builtin_popcount(rp[stripe / 32 + w] & ((1u << (g % 32)) - 1u));
+                const uint32_t page = buffers.run_bases[(g / stripe) % chip_count] + rank;
+                if (page < output_rows) {
+                    noc_async_write(
+                        slot_l1 + row_data_offset + i * row_bytes, buffers.output.get_noc_addr(page), row_bytes);
+                }
+            }
+        }
+    }
+
+    // free class c's oldest held slot (n rows; 0 for an END): its stamps, then its credit (in pool order)
+    void free_slot(uint32_t c, uint32_t slot_l1, uint32_t n) {
+        ASSERT(landed[c] < processed[c]);
+        if constexpr (sequence_stamps) {
+            clear_sequence_stamps(slot_l1, row_data_offset, row_bytes, n);
+        }
+        ++landed[c];
+        owe_credit(c);
+    }
+
+    // kDeferLanding: land and free one forwarded slot, the oldest of a class whose whole pool is held (its upstream
+    // waits for it) or, if only_full is false, of the deepest class holding one; true if one was freed
+    bool land_one(bool only_full) {
+        if constexpr (!kDeferLanding) {
+            return false;
+        }
+        for (uint32_t k = 0; k < 2 * hop_class_count; ++k) {
+            const uint32_t c = hop_class_count - 1 - k % hop_class_count;
+            const uint32_t held = processed[c] - landed[c];
+            if (!serves_class(c) || held == 0 || (k < hop_class_count ? held < pool : only_full)) {
+                continue;
+            }
+            const uint32_t slot_l1 = pool_base + pool_offset(c, landed[c] % pool, pool, packet_slot_bytes);
+            const auto* h = addr_to_l1_ptr(slot_l1);
+            uint32_t n = 0;
+            if (!h[kHeaderEndFlag]) {
+                n = h[kHeaderEntryCount];
+                ASSERT(n <= rows_per_packet);
+                const auto* ents = addr_to_l1_ptr(slot_l1 + kSlotHeaderBytes);
+                uint32_t e_w0[rows_per_packet];
+                uint32_t e_m[rows_per_packet];
+                uint32_t landing_pages[rows_per_packet];
+                for (uint32_t i = 0; i < n; ++i) {
+                    e_w0[i] = ents[2 * i];
+                    e_m[i] = ents[2 * i + 1];
+                }
+                issue_rank_reads(e_w0, e_m, n, landing_pages);
+                write_landings(slot_l1, e_w0, e_m, n, landing_pages);
+                noc_async_write_flushed_with_trid(kLandingTrid);
+                noc_async_write_set_trid(0);
+            }
+            free_slot(c, slot_l1, n);
+            return true;
+        }
+        return false;
+    }
+
     // Each assigned class must have received END and every outgoing staging slot must be back from its sender.
     bool drained() const {
         for (uint32_t c = 0; c < hop_class_count; ++c) {
-            if (!received_end[c] && serves_class(c)) {
+            if (serves_class(c) && (!received_end[c] || landed[c] != processed[c])) {
                 return false;
             }
         }
@@ -1220,7 +1296,8 @@ void kernel_main() {
 
     uint32_t idle = 0;
     while (true) {
-        const bool forwarded_packet = forwarded.forward_ready_packets();
+        bool forwarded_packet = forwarded.forward_ready_packets();
+        forwarded_packet = forwarded.land_one(forwarded_packet) || forwarded_packet;
         const bool placed_rows = origin.place_ready_rows(forwarded_packet ? kOwnRowsBusy : 32);
         if (forwarded_packet || placed_rows) {
             idle = 0;
