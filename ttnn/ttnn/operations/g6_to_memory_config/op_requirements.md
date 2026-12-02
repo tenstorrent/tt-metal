@@ -130,3 +130,15 @@ Bottleneck now:
 - 2163 / 2162: source egress per NoC (~40 B/ns).
 
 Next: prefetch the next claim to hide ~1 µs atomic round trips on the reader. Not done because the reader is not the binding half.
+
+### [ ] Refinement 5 — Beat stock on the three INTERLEAVED L1 -> WIDTH_SHARDED L1 decode cases (Q2064, Q2127, Q2161)
+
+**Type**: perf
+
+**Goal**: three single-program decode cases of Qwen3.8-27B are slower than stock ttnn in every one of 9 re-time pairs (3 profiler sessions x 61 launches, side order alternated; data `/localdev/pmilojevic/campaign/group6/ab/to_memory_config_r7/retime61/`, device kernel ns, BH, 110 cores):
+- Q2064 `[1, 1, 16, 4352]` bfloat16 TILE INTERLEAVED/L1 -> WIDTH_SHARDED/L1 (896 calls per pass): stock about 958 ns, ours about 976 ns (0.982x).
+- Q2127 `[1, 1, 8, 4352]` (1 280 calls): stock about 958 ns, ours 970 ns (0.987x).
+- Q2161 `[1, 1, 1, 4352]` (1 920 calls): stock about 958 ns, ours about 971 ns (0.986x).
+The gap is 12 to 20 ns on a call of about 1 us, so it is per-call setup (runtime arguments, number of core ranges, kernel groups, work done before the first transaction), not data movement. Find what our program does in these calls that stock's does not and remove it. Make all three clearly faster than stock (the target is at least 3 % below stock in every session). Keep the Refinement 4 gains (Q2163, Q2162, Q2179, Q2181, Q2180, Q2183, Q2177 and the Panoptic cases) and the Refinement 6 early returns; the guard is the full A/B in `/localdev/pmilojevic/campaign/group6/ab/to_memory_config_r7/` (`ab_final.json`).
+
+**Done when**: Q2064, Q2127 and Q2161 are faster than stock in a re-time of at least 3 sessions x 61 launches with alternating side order; the golden suite is green; every other case of the A/B is still faster than stock and none is more than 3 % slower than in `ab_final.json`; the zero-program unit test (tests/ttnn/unit_tests/operations/g6_slice/test_g6_zero_program_forms.py) still passes.
