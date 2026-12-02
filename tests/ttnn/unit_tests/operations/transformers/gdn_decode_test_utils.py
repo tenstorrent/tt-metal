@@ -56,7 +56,7 @@ MAX_ABS_REL = 1e-2
 class Shape:
     num_key_heads: int
     num_value_heads: int
-    supported_today: bool = True  # the current op: rank-3 g only, B * HV <= 110 cores
+    supported_today: bool = True  # the current op: rank-3 g only, B * HV <= 110 cores (one unit per core)
 
 
 # Per-device head counts of served configurations. K = V = 128 throughout.
@@ -161,7 +161,7 @@ def run_op(device, x, *, output_final_state=False, output_per_token_state=False)
 def skip_unless_fits(device, B, HV):
     grid = device.compute_with_storage_grid_size()
     if B * HV > grid.x * grid.y:
-        pytest.skip(f"B*HV = {B * HV} exceeds the {grid.x * grid.y}-core grid: one core per (b, hv) today")
+        pytest.skip(f"B*HV = {B * HV} exceeds the {grid.x * grid.y}-core grid: one unit per core today")
 
 
 def case_id(shape, B, T, with_state):

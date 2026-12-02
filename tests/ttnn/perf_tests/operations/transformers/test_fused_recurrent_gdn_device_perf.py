@@ -19,6 +19,7 @@ import re
 import zlib
 import time
 from dataclasses import dataclass
+from typing import Optional
 
 import pandas as pd
 import pytest
@@ -33,6 +34,7 @@ from models.common.utility_functions import is_blackhole
 from tests.ttnn.unit_tests.operations.transformers.gdn_decode_test_utils import SHAPES, make_inputs
 
 OP = ttnn.transformer.fused_recurrent_gated_delta_rule
+Config = ttnn.transformer.FusedRecurrentGdnProgramConfig
 OP_NAME = "FusedRecurrentGatedDeltaRuleDeviceOperation"  # the recurrence program's OP CODE in the ops report
 K = V = 128
 CALLS = 6  # calls between the signposts; launch 1 is dropped, the median of 2..CALLS is the measurement
@@ -46,16 +48,22 @@ class Row:
     shape: str  # key of SHAPES (per-device head counts)
     B: int
     T: int
+    num_slices: Optional[int] = None  # V-slices per head; None is the op's pick
     layer_inputs: bool = False  # bf16 q, k, v, g and beta, with q and k normalised in the kernel
 
 
 # The served decode shapes: single-token decode at the served head counts and batch widths, and the verify path at
-# HV 12 (T = 1 + draft tokens). b32_hv12_t1 is the batch-32 serving target; it does not fit the current op (one core
-# per (b, hv)) and is skipped until it does, so the table keeps its shape. The rows take fp32 inputs with q and k
-# normalised on the host, except b1_hv12_t1_bf16_norm, which takes the inputs as the layer has them.
+# HV 12 (T = 1 + draft tokens). Every row runs the geometry the op picks, except the two that pin the slices of a
+# head: at B 1 and HV 12 the op picks four, and the nv1 and nv2 rows are the whole head and two slices of it.
+# b32_hv12_t1 is the batch-32 serving target; it does not fit the current op (one unit per core) and is skipped until
+# it does, so the table keeps its shape.
+# The rows take fp32 inputs with q and k normalised on the host, except b1_hv12_t1_bf16_norm, which takes the inputs
+# as the layer has them.
 ROWS = {
     "b1_hv12_t1": Row("qwen27b_tp4", 1, 1),
     "b1_hv12_t1_bf16_norm": Row("qwen27b_tp4", 1, 1, layer_inputs=True),
+    "b1_hv12_t1_nv1": Row("qwen27b_tp4", 1, 1, num_slices=1),
+    "b1_hv12_t1_nv2": Row("qwen27b_tp4", 1, 1, num_slices=2),
     "b8_hv12_t1": Row("qwen27b_tp4", 8, 1),
     "b32_hv12_t1": Row("qwen27b_tp4", 32, 1),
     "b1_hv6_t1": Row("qwen27b_tp8", 1, 1),
@@ -74,18 +82,20 @@ class Expected:
     ops_per_call: int
 
 
-# Blackhole P150b, Release build with the profiler. Taken on the device-perf CI runner on 2026-12-03, with the op as
-# on main (one program per call). On a P100 b8_hv12_t1 takes 41.88, which is outside the margin.
+# Blackhole P150b, Release build with the profiler. Taken on the device-perf CI runner on 2026-12-03, with the
+# geometry the op picks (V-slices, one unit per core). On a P100 several rows are outside the margin.
 EXPECTED_BLACKHOLE = {
-    "b1_hv12_t1": Expected(program_us=18.18, chain_us=18.18, ops_per_call=1),
-    "b1_hv12_t1_bf16_norm": Expected(program_us=21.18, chain_us=21.18, ops_per_call=1),
-    "b8_hv12_t1": Expected(program_us=38.96, chain_us=38.96, ops_per_call=1),
-    "b1_hv6_t1": Expected(program_us=15.00, chain_us=15.00, ops_per_call=1),
-    "b1_hv32_t1": Expected(program_us=23.67, chain_us=23.67, ops_per_call=1),
-    "b1_hv24_t1": Expected(program_us=22.42, chain_us=22.42, ops_per_call=1),
-    "b1_hv12_t4": Expected(program_us=44.64, chain_us=44.64, ops_per_call=1),
-    "b1_hv12_t8": Expected(program_us=79.02, chain_us=79.02, ops_per_call=1),
-    "b1_hv12_t12": Expected(program_us=113.35, chain_us=113.35, ops_per_call=1),
+    "b1_hv12_t1": Expected(program_us=13.61, chain_us=13.61, ops_per_call=1),
+    "b1_hv12_t1_bf16_norm": Expected(program_us=14.55, chain_us=14.55, ops_per_call=1),
+    "b1_hv12_t1_nv1": Expected(program_us=18.06, chain_us=18.06, ops_per_call=1),
+    "b1_hv12_t1_nv2": Expected(program_us=14.66, chain_us=14.66, ops_per_call=1),
+    "b8_hv12_t1": Expected(program_us=39.18, chain_us=39.18, ops_per_call=1),
+    "b1_hv6_t1": Expected(program_us=11.18, chain_us=11.18, ops_per_call=1),
+    "b1_hv32_t1": Expected(program_us=24.45, chain_us=24.45, ops_per_call=1),
+    "b1_hv24_t1": Expected(program_us=19.22, chain_us=19.22, ops_per_call=1),
+    "b1_hv12_t4": Expected(program_us=26.23, chain_us=26.23, ops_per_call=1),
+    "b1_hv12_t8": Expected(program_us=41.75, chain_us=41.75, ops_per_call=1),
+    "b1_hv12_t12": Expected(program_us=57.27, chain_us=57.27, ops_per_call=1),
 }
 
 
@@ -93,10 +103,21 @@ def _to_device(device, t, dtype=ttnn.float32):
     return ttnn.from_torch(t, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
 
 
+def _config(row):
+    return None if row.num_slices is None else Config(num_slices=row.num_slices)
+
+
 def _fits(device, row):
-    sh = SHAPES[row.shape]
-    grid = device.compute_with_storage_grid_size()
-    return row.B * sh.num_value_heads <= grid.x * grid.y
+    """Whether the row's units run one per core on this grid."""
+    geometry = ttnn.transformer.fused_recurrent_gated_delta_rule_geometry(
+        batch_size=row.B,
+        num_value_heads=SHAPES[row.shape].num_value_heads,
+        value_dim=V,
+        grid_size=device.compute_with_storage_grid_size(),
+        num_tokens=row.T,
+        program_config=_config(row),
+    )
+    return geometry.units_per_core == 1
 
 
 def _stage(device, row, seed):
@@ -121,6 +142,7 @@ def _call(inputs, row):
         initial_state=inputs["initial_state"],
         output_final_state=not per_token,
         output_per_token_state=per_token,
+        program_config=_config(row),
         use_qk_l2norm_in_kernel=row.layer_inputs,
     )
 
@@ -131,7 +153,7 @@ def test_run_fused_recurrent_gdn(device):
         pytest.skip("fused_recurrent_gated_delta_rule is Blackhole-only")
     for name, row in ROWS.items():
         if not _fits(device, row):
-            logger.info(f"{name}: not runnable today (B * HV exceeds the grid, one core per (b, hv)); skipped")
+            logger.info(f"{name}: not runnable today (its units exceed the grid, one unit per core); skipped")
             continue
         inputs = _stage(device, row, seed=zlib.crc32(name.encode()))
         o, state = _call(inputs, row)  # warm-up: JIT and program cache
