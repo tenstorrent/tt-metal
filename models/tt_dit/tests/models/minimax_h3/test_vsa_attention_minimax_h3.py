@@ -29,6 +29,7 @@ reports three numbers:
 from __future__ import annotations
 
 import math
+import os
 import statistics
 import time
 
@@ -750,6 +751,19 @@ def test_vsa_attention(
     tt_out = run_attention()
     host_ms["warm run"] = (time.perf_counter() - t0) * 1e3
     signpost("stop")
+    # SCRATCH: SCRATCH_REPEATS=N more warm runs, each host-timed with a device sync, for a median / min / max.
+    repeats = int(os.environ.get("SCRATCH_REPEATS", "0"))
+    if repeats:
+        times = []
+        for _ in range(repeats):
+            ttnn.deallocate(tt_out)
+            t0 = time.perf_counter()
+            tt_out = run_attention()
+            times.append((time.perf_counter() - t0) * 1e3)
+        logger.info(
+            f"SCRATCH_REPEATS {attention} n={repeats} median={statistics.median(times):.3f} ms "
+            f"min={min(times):.3f} max={max(times):.3f} all={' '.join(f'{t:.2f}' for t in times)}"
+        )
     logger.info(f"{attention} host times:\n" + format_host_times(host_ms))
     if perf_only:
         return
