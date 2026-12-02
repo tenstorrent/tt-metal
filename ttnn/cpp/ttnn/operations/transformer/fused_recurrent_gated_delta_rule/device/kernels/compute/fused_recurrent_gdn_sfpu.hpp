@@ -4,14 +4,16 @@
 //
 // DEST-level compositions of the GDN decode compute kernel (fused_recurrent_gated_delta_rule, two-pass form), written
 // on the compute API only: every SFPU primitive the passes use (column broadcast on a 4-row band, the parked scalar,
-// the rows forms of the binary and copy ops, fill rows, row and band copies, the exact exp) is a compute-API op with
-// its own tests. Each composition is called between tile_regs_acquire() and tile_regs_commit() on DEST slot indices
-// (0..3 with an fp32 DEST in half-sync) and is a no-op off the MATH thread, as the ops it is made of.
+// the rows forms of the binary and copy ops, fill rows, row and band copies, the exact exp, the norm's row sum and
+// rsqrt) is a compute-API op with its own tests. Each composition is called between tile_regs_acquire() and
+// tile_regs_commit() on DEST slot indices (0..3 with an fp32 DEST in half-sync) and is a no-op off the MATH thread, as
+// the ops it is made of.
 //
 // DEST geometry the compositions rely on (the API's contract, tested in tests/tt_metal/tt_metal/llk/): a 16x32 tile
 // occupies faces 0 and 1 of its slot; the vector-mode R forms touch those two faces and the ITERATIONS = 2 forms
 // touch rows 0..3 of them, which is the band the token vectors live in (row 0 of v16 / r16 / u16, rows 0 and 2 of
-// qk16). Every op here writes whole rows, so a packed tile never carries a partially written row.
+// qk16). Every op here writes whole rows, so a packed tile never carries a partially written row; the exception is
+// the norm tile N, of which only column 0 is ever read.
 //
 // Inits: the column broadcast's init (mask, replay program) and the binary ops' init run right before their ops,
 // inside the acquire, because the broadcast init, the parked-scalar load (LREG14, and LREG6, the broadcast's mask)
@@ -29,8 +31,52 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/fill.h"
 #include "api/compute/sfpu_binary_bcast.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/compute_kernel_api.h"
 
 namespace gdn_decode_sfpu {
+
+// The in-kernel norm, in the constants pass:
+//   square_acc_rows4(acc, src, first): rows 0..3 of acc <- (first ? 0 : acc) + src * src, src overwritten (src: an
+//     exact copy of a qk16 tile, row 0 = k, row 2 = q), once per K tile, after square_acc_init;
+//   norm_scalars<Norm>(acc): column 0 of acc <- 1 / sqrt(row sum + eps) (row 0 = ik = 1/|k|, row 2 = 1/|q|), eps = 1e-6
+//     inside the root as the golden's l2_norm; without Norm, 1. Only column 0 of rows 0 and 2 is meaningful afterwards.
+//     Programs the SFPU's sqrt constants (LREG12, 13); park a scalar with sfpu_bcast_scalar_load after it.
+inline void square_acc_init() { ckernel::mul_binary_tile_init(); }  // the add's init is the same
+inline void square_acc_rows4(uint32_t acc, uint32_t src, bool first) {
+    ckernel::mul_binary_tile<DST_ACCUM_MODE, 2>(src, src, first ? acc : src, ckernel::VectorMode::R);
+    if (!first) {
+        ckernel::add_binary_tile<ckernel::DstRoundingMode::Default, true, 2>(acc, src, acc, ckernel::VectorMode::R);
+    }
+}
+template <bool Norm>
+inline void norm_scalars(uint32_t acc) {
+    if constexpr (Norm) {
+        constexpr uint32_t kEps = 0x358637BDu;  // 1e-6f
+        ckernel::sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
+        ckernel::sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(acc);
+        ckernel::binop_with_scalar_tile_init();
+        ckernel::add_unary_tile(acc, kEps, ckernel::VectorMode::None);
+        ckernel::rsqrt_tile_init();
+        ckernel::rsqrt_tile(acc, ckernel::VectorMode::None);
+    } else {
+        ckernel::fill_tile_init();
+        ckernel::fill_rows_tile<0, 4>(acc, 1.0f);
+    }
+}
+
+// build_ebc16 with a fourth band: rows 12..15 <- rows 0..3 of DEST[slot_n] (the norm tile ncol16: column 0 = ik,
+// -, s_q, -). All 16 rows are written, so slot_out may be slot_e (in place: band 0 is already e's).
+inline void build_ebcn16(uint32_t slot_e, uint32_t slot_b, uint32_t slot_c, uint32_t slot_n, uint32_t slot_out) {
+    ckernel::copy_dest_values_init();
+    if (slot_out != slot_e) {
+        ckernel::copy_dest_rows(slot_out, 0, slot_e, 0);
+    }
+    ckernel::copy_dest_rows(slot_out, 1, slot_b, 0);
+    ckernel::copy_dest_rows(slot_out, 2, slot_c, 0);
+    ckernel::copy_dest_rows(slot_out, 3, slot_n, 0);
+}
 
 // The vector pass's constants tile ebc16, built in DEST[slot_out] as a 16x32 tile ready for pack_tile:
 //   rows 0..3  <- rows 0..3 of DEST[slot_e]  (ecol32 after the exp: column 0 = e)
@@ -86,6 +132,12 @@ inline void zero_rows_from_1(uint32_t dst) { ckernel::fill_rows_tile<1, 16>(dst,
 inline void move_row2_to_row0(uint32_t dst) {
     ckernel::copy_dest_row(dst, 0, dst, 2);
     ckernel::fill_rows_tile<1, 16>(dst, 0.0f);
+}
+
+// Column 0 of rows 0..3 of DEST[dst] <- * the fp32 scalar (face 0 is scaled; only column 0 is read).
+inline void scale_col0(uint32_t dst, uint32_t scale_bits) {
+    ckernel::binop_with_scalar_tile_init();
+    ckernel::mul_unary_tile(dst, scale_bits, ckernel::VectorMode::None);
 }
 
 }  // namespace gdn_decode_sfpu

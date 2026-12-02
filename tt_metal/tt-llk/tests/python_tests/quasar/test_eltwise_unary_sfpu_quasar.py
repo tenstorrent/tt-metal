@@ -1387,9 +1387,10 @@ def assert_inverse_trig_result(
 # Int8 is swept with Int8 circular buffers, not the UInt8-declared ones WH/BH needs:
 # Quasar's Int8 is a native dest format whose datums are sign-magnitude, which is
 # exactly what the kernel's SM8 load and store decode. Sign-magnitude has no -128, so
-# the stimuli stay inside [-127, 127] (see _prepare_typecast_input).
+# the stimuli stay inside [-127, 127] (see _prepare_typecast_input). In a 32-bit Dest the datum
+# is a whole word packed as Int32 instead (see _resolve_quasar_typecast_variant).
 #
-# The functor `calculate_typecast<IN_FMT, OUT_FMT>` needs the format pair at
+# The functor `calculate_typecast<IN_FMT, OUT_FMT, EN_32BIT_DEST>` needs the format pair at
 # COMPILE time, but the unified dispatcher only carries `SfpuType` at compile time
 # and formats at runtime. We bridge that with the `TYPECAST_FORMATS` template param,
 # which bakes the pair as `constexpr DataFormat TYPECAST_IN_FORMAT / TYPECAST_OUT_FORMAT`
