@@ -135,8 +135,9 @@ python3 ../convert_ttml_ckpt_to_hf.py <run dir>/checkpoints/grpo_step_100 <out d
 [`calc_gsm8k/calc_gsm8k_grpo.py`](calc_gsm8k/calc_gsm8k_grpo.py) trains with multi-turn rollouts that call a
 calculator tool (see [Multi-turn tool calling](../../../docs/GRPO_TRAINER.md#multi-turn-tool-calling)). It starts
 from a tool-calling SFT checkpoint of `Qwen/Qwen3-1.7B-Base` (40 steps on the same data) and trains on the
-`MU-NLPC/Calc-gsm8k` train split, with a correctness reward (1.0) and a tool-use reward (0.1: the rollout called
-the calculator, no call failed, and no step was computed inline). The model writes each step as
+`MU-NLPC/Calc-gsm8k` train split, with a correctness reward (1.0), a tool-use reward (0.1: the rollout called
+the calculator, no call failed, and no step was computed inline), and two penalties: -0.3 if the final turn has no
+answer, and -0.05 for each tool call that repeats an earlier call. The model writes each step as
 `<think>…</think>` + `<tool_call>{"name": "calculator", …}</tool_call>`, and the final answer as
 `<answer>N</answer>`.
 
