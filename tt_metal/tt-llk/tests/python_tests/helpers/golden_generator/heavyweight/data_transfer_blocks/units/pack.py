@@ -30,7 +30,11 @@ from .pack_effects import (
     apply_pack_effects,
     is_deterministic,
 )
-from .warn import UnmodelledHardwareWarning, caller_stacklevel
+from .warn import (
+    UnmodelledHardwareWarning,
+    caller_stacklevel,
+    warn_dest_ties_unmodelled,
+)
 
 
 class Pack:
@@ -182,8 +186,12 @@ class Pack:
             )
         self.check_outlier_promotion(dest_format, l1_format)
         # Usually a no-op, since src_to_dest already wrote at Dest precision.
-        # It is a safety net for a caller that skipped Dest.
-        values = to_dest_storage(dest_values, dest_format, bool(self.dest_ties_away))
+        # It is a safety net for a caller that skipped Dest, which is the one
+        # path where the tie rule here is observable, so it gates like the FPU.
+        warn_dest_ties_unmodelled(
+            dest_values, dest_format, self.dest_ties_away, self.l1.name
+        )
+        values = to_dest_storage(dest_values, dest_format, self.dest_ties_away)
         pack_src = self.pack_src_format(dest_format, l1_format)
         # Don't test ``pack_src != dest_format`` here. That gives the same
         # answer today only because Float32 Dest to Float32 L1 has a no-op

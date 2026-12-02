@@ -398,13 +398,18 @@ def truncate_to_l1_lattice(
 
 
 def to_dest_storage(
-    values: torch.Tensor, dest_format: DataFormat, ties_away: bool = False
+    values: torch.Tensor,
+    dest_format: DataFormat,
+    ties_away: Optional[bool] = False,
 ) -> torch.Tensor:
     """Round `values` to what a Dest slot can hold.
 
     The FPU writes no denormal, so anything below the format's smallest normal
-    lands as zero. `ties_away` is per architecture, defaulting to the IEEE
-    ties-to-even torch gives.
+    lands as zero. `ties_away` is per architecture; ``None`` is the deliberate
+    "nobody has measured this one", and falls back to the IEEE ties-to-even
+    torch gives. Whoever holds the ``None`` warns -- see
+    :func:`.units.warn.warn_dest_ties_unmodelled` -- so this takes it rather
+    than a ``bool()`` that would lose the distinction here.
     """
     if not isinstance(values, torch.Tensor):
         values = torch.tensor(values)

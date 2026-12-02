@@ -8,7 +8,6 @@ multiplier's width, the phase decomposition, the pre-carry flush and the
 rounding on every Dest write. See `README.md`, "The FPU computes".
 """
 
-import warnings
 from typing import Optional, Tuple
 
 import torch
@@ -17,9 +16,7 @@ from helpers.llk_params import MathFidelity, MathOperation
 
 from ..l1_support import L1Support
 from ..storage import (
-    DEST_MANTISSA_BITS,
     dest_to_src_storage,
-    mantissa_ties,
     to_dest_storage,
     truncate_mantissa,
 )
@@ -32,7 +29,7 @@ from .fidelity import (
     pre_carry_dead_lanes,
     warn_unmodelled_split,
 )
-from .warn import UnmodelledHardwareWarning, caller_stacklevel
+from .warn import warn_dest_ties_unmodelled
 
 #: The element-wise operations the FPU performs on two src registers.
 _ELEMENTWISE = {
@@ -234,34 +231,10 @@ class Fpu:
         self.l1.check_dest_format(dest_format)
         if current is not None:
             values = self._accumulate(values, current)
-        if self.dest_ties_away is None:
-            self._warn_unmodelled_ties(values, dest_format)
-        return to_dest_storage(values, dest_format, bool(self.dest_ties_away))
-
-    def _warn_unmodelled_ties(
-        self, values: torch.Tensor, dest_format: DataFormat
-    ) -> None:
-        """Say so when a Dest write lands on a tie and the mode is unknown.
-
-        The two modes agree except on a datum half an ULP from both neighbours.
-        """
-        keep = DEST_MANTISSA_BITS.get(dest_format)
-        if keep is None or not values.is_floating_point():
-            return
-        # Use `any` rather than a count. `warnings` dedupes on the message
-        # text, so a count that changes with the stimuli would warn on every
-        # Dest write.
-        if not bool(mantissa_ties(values, keep).any()):
-            return
-        warnings.warn(
-            f"{self.l1.name}'s rounding mode for a {dest_format} Dest write is "
-            f"not modelled, and at least one datum landed exactly on a tie. "
-            f"Those were rounded to nearest even, which is IEEE's rule and not "
-            f"necessarily this device's (Blackhole rounds ties away from "
-            f"zero). Treat those datums as unverified.",
-            UnmodelledHardwareWarning,
-            stacklevel=caller_stacklevel(),
+        warn_dest_ties_unmodelled(
+            values, dest_format, self.dest_ties_away, self.l1.name
         )
+        return to_dest_storage(values, dest_format, self.dest_ties_away)
 
     @staticmethod
     def _accumulate(values: torch.Tensor, current: torch.Tensor) -> torch.Tensor:
