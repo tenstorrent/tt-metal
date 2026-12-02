@@ -7,7 +7,7 @@ below the line into result.json `message`. Check every figure against NOTES.md "
 ---
 **HyperFlow at 8 forwards against the authors' code: final**
 
-**In one line:** our HyperFlow loop does the same steps as the authors' code; what made it soft was ours on top: sparse attention (Sol-Attn) on 5 of the 8 forwards by default, and at 10 s the first two forwards at low resolution. Both are off for HyperFlow since [81d383b479ef](https://github.com/tenstorrent/tt-metal/commit/81d383b479ef) ([task #1129](https://github.com/tenstorrent/tt-metal/commit/81d383b479ef), on ltx-rt, sulphur told by that task). Nothing more lands from this task.
+**In one line:** our HyperFlow loop does the same steps as the authors' code; what made it soft was ours on top: sparse attention (Sol-Attn) on 5 of the 8 forwards by default, and at 10 s the first two forwards at low resolution. Both are off for HyperFlow since [81d383b479ef](https://github.com/tenstorrent/tt-metal/commit/81d383b479ef) (task #1129, on ltx-rt, sulphur told by that task). Nothing more lands from this task.
 
 **Same on both sides (10 items, file:line in DIFF.txt):** plain Euler with no fresh noise, the 9-point grid with shift 12 video / 3 audio, the endpoint r per forward, the (t, r) of video, audio and condition rows, the gate 0.25, the endpoint embedder, the unscaled timestep, adapter scale 1, no guidance, condition rows held at 0.999.
 
