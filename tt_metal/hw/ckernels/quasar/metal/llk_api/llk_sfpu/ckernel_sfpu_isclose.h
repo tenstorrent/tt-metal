@@ -15,8 +15,7 @@
 
 namespace ckernel::sfpu {
 
-// isclose math policy, out = (|a - b| <= atol + rtol * |b|) ? 1.0f : 0.0f, shared by Dest and SrcS. EQUAL_NAN as in
-// torch.isclose: false, any NaN input gives 0; true, both NaN give 1.
+// isclose math policy: out = (|a - b| <= atol + rtol * |b|) ? 1.0f : 0.0f. EQUAL_NAN as in torch.isclose.
 template <bool EQUAL_NAN>
 struct IscloseMath {
     using value_type = sfpi::vFloat;
@@ -46,7 +45,6 @@ struct IscloseMath {
         // bits must stay vInt (a vFloat against inf_bits binds to the float overload,
         // converting it to 2139095040.0f), and the mask cannot be replaced by
         // bit-casting sfpi::abs() because SFPABS float mode leaves -NaN sign-set.
-        // vConstIntPrgm0 holds 0x7FFFFFFF, programmed in init_op().
         sfpi::vInt a_bits = sfpi::as<sfpi::vInt>(a);
         sfpi::vInt b_bits = sfpi::as<sfpi::vInt>(b);
         sfpi::vInt a_abs_bits = a_bits & sfpi::vConstIntPrgm0;
@@ -99,8 +97,7 @@ struct math_for<op::Isclose<EQUAL_NAN>, LAYOUT> {
     using type = IscloseMath<EQUAL_NAN>;
 };
 
-// isclose of Dest tiles in0, in1 into out; the tolerances are fp32 bit patterns. Float tiles only: Int32 tensors are
-// typecast to Float32 before they reach this kernel. Call isclose_init first.
+// isclose of Dest float tiles in0, in1 into out; the tolerances are fp32 bit patterns. Call isclose_init first.
 template <bool APPROXIMATION_MODE, int ITERATIONS, bool EQUAL_NAN, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_sfpu_isclose(
     const std::uint32_t dst_index_in0,

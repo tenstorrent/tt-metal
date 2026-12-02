@@ -18,9 +18,8 @@
 namespace ckernel {
 namespace sfpu {
 
-// Int32 multiply math policy, shared by Dest and SrcS: the low 32 bits of a * b from 23-bit partial products.
-// sfpi::fractional_mul (SFPMUL24) multiplies the low 23 bits of each operand and returns the low or the high 23 bits of
-// the 46-bit product. SIGN_MAGNITUDE_FORMAT casts to 2's complement around the multiply.
+// Int32 multiply math policy: the low 32 bits of a * b. sfpi::fractional_mul (SFPMUL24) multiplies the low 23 bits of
+// each operand and returns the low or the high 23 bits of the 46-bit product.
 template <bool SIGN_MAGNITUDE_FORMAT>
 struct MulInt32Math {
     using value_type = sfpi::vInt;
@@ -100,10 +99,8 @@ struct SfpuDestOp<MulInt32Math<SIGN_MAGNITUDE_FORMAT>, sfpi::DataLayout::I32, IT
     }
 };
 
-// Int32 fixed-point multiply math policy, shared by Dest and SrcS: out = sign * ((|a| * |b|) >> 23), b a Q0.23 scale.
-// It keeps the middle slice of the 46-bit product, so it is not MulInt32Math followed by a shift. Exact while each
-// cross product fits in 23 bits, (|a| >> 23) * (|b| & 0x7FFFFF) < 2^23 and (|a| & 0x7FFFFF) * (|b| >> 23) < 2^23, which
-// holds whenever |out| < 2^23. A zero result is +0 in either encoding. Two's-complement INT32_MIN is not supported.
+// Int32 fixed-point multiply math policy: out = sign * ((|a| * |b|) >> 23), b a Q0.23 scale. Exact whenever
+// |out| < 2^23; two's-complement INT32_MIN is not supported.
 template <bool SIGN_MAGNITUDE_FORMAT>
 struct MulInt32SmShift23Math {
     using value_type = sfpi::vInt;
@@ -123,8 +120,7 @@ struct MulInt32SmShift23Math {
 
         sfpi::vUInt acc = sfpi::fractional_mul(b_mag, a_mag, sfpi::FractionalHalf::High);  // high23(a_lo * b_lo)
 
-        // Both cross products come before the adds: the compiler pads an add that reads the multiply
-        // right before it with an SFPNOP.
+        // Both cross products come before the adds: the compiler pads an add right after its multiply with an SFPNOP.
         const sfpi::vUInt a_hi = a_mag >> 23;
         const sfpi::vUInt cross0 = sfpi::fractional_mul(a_hi, b_mag, sfpi::FractionalHalf::Low);  // low23(a_hi * b_lo)
         const sfpi::vUInt b_hi = b_mag >> 23;

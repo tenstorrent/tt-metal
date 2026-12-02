@@ -19,9 +19,7 @@
 namespace ckernel {
 namespace sfpu {
 
-// atan2(y, x) of one row, quadrant-resolved, with the IEEE corner cases (|x| == |y|, both zero, -0.0, NaN).
-// Dest width alone picks the polynomial (7-term on 32-bit, else 3-term) and the bf16 store round (16-bit only);
-// APPROXIMATION_MODE only keeps the reciprocal at its LUT seed (two Newton steps on a precise 32-bit Dest).
+// atan2(y, x) of one row, quadrant-resolved, IEEE corner cases; 7-term polynomial on a 32-bit Dest, else 3-term.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_atan2_(sfpi::vFloat y, sfpi::vFloat x) {
     // Reciprocal only: LUT seed is bf16-accurate; two Newton steps are used solely on

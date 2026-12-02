@@ -19,19 +19,15 @@ namespace sfpu {
 // -2^31 is excluded: Quasar SFPABS saturates it to 2^31 - 1.
 constexpr std::uint32_t GCD_MAX_INPUT_BITS = 31;
 
-// a + b at least halves per step, so 30 steps suffice for 31-bit operands, with no slack:
-// (2147483645, 3) needs all 30. Also the unroll count of the step loop (`#pragma GCC unroll` needs a
-// non-dependent value).
+// a + b at least halves per step, so 30 steps suffice for 31-bit operands, with no slack: (2147483645, 3) needs
+// all 30. Also the unroll count of the step loop (`#pragma GCC unroll` needs a non-dependent value).
 constexpr int GCD_STEIN_STEPS = GCD_MAX_INPUT_BITS - 1;
 
-// x ^ (x - 1): ones from bit 0 up to the lowest set bit of x, so lz() of it is 31 - ctz(x). All ones for x == 0:
-// lz() is 0, as for a value with 31 trailing zeros.
+// x ^ (x - 1): ones from bit 0 up to the lowest set bit of x, so lz() of it is 31 - ctz(x); lz() is 0 for x == 0.
 sfpi_inline sfpi::vInt _gcd_low_ones_(const sfpi::vInt x) { return (x + (-1)) ^ x; }
 
-// Binary (Stein) gcd of two magnitudes below 2^31; the other operand where one is 0. Both operands are stripped to
-// exactly k = ctz(a | b) trailing zeros; a step is then (a, b) <- (max - min, min), with a stripped to k trailing
-// zeros again. No lane is retired: every lane runs all STEPS. A lane that reaches a == 0 holds (a, b) = (g, 0) from
-// the next step on, so the gcd is the smaller operand of the last step, or the larger one where the smaller is 0.
+// Binary (Stein) gcd of two magnitudes below 2^31; the other operand where one is 0. A step is (a, b) <- (max - min,
+// min) at k = ctz(a | b) trailing zeros. No lane is retired: a lane at a == 0 holds (g, 0) for the steps left.
 template <int STEPS>
 sfpi_inline sfpi::vInt _gcd_stein_(const sfpi::vUInt mag_a, const sfpi::vUInt mag_b) {
     static_assert(STEPS >= 1 && STEPS <= GCD_STEIN_STEPS, "the step loop is unrolled GCD_STEIN_STEPS times");
@@ -66,8 +62,7 @@ sfpi_inline sfpi::vInt _gcd_stein_(const sfpi::vUInt mag_a, const sfpi::vUInt ma
     return gcd;
 }
 
-// Int32 gcd(|a|, |b|) math policy, shared by Dest and SrcS; -2^31 is out of contract. SIGN_MAGNITUDE_FORMAT: the
-// operands are sign-magnitude. The result is not negative, so it is the same word in both encodings.
+// Int32 gcd(|a|, |b|) math policy; -2^31 is out of contract. The result is not negative: one word in both encodings.
 template <bool SIGN_MAGNITUDE_FORMAT>
 struct GcdMath {
     using value_type = sfpi::vInt;
@@ -88,13 +83,11 @@ struct math_for<op::Gcd, LAYOUT> {
     using type = GcdMath<LAYOUT == sfpi::DataLayout::SM32>;
 };
 
-// Kept for the callers of the gcd init: the gcd programs and records nothing at init time. The compiler records the
-// gcd steps into the replay buffer inside every calculate_gcd call: an op that records its own body at init time
-// must be re-initialised after a gcd.
+// Empty: the compiler records the gcd steps into the replay buffer inside every calculate_gcd call, so an op that
+// records its own body at init time must be re-initialised after a gcd.
 inline void calculate_gcd_init() {}
 
-// Elementwise Int32 gcd(|in0|, |in1|) of Dest tiles; the output tile may alias either input. SIGN_MAGNITUDE_FORMAT:
-// Dest holds sign-magnitude Int32. Own loop: the rows are walked by index, Dest does not advance.
+// Elementwise Int32 gcd(|in0|, |in1|) of Dest tiles; the output may alias either input. Rows are walked by index.
 template <
     bool SIGN_MAGNITUDE_FORMAT = false,
     int ITERATIONS = SFPU_ITERATIONS,

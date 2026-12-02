@@ -118,8 +118,7 @@ struct BinopWithScalarIntMath {
     }
 };
 
-// Math of op::BinopWithScalar on Dest and SrcS: float layouts (RSUB rounds to bf16 on a 16-bit one), and ADD / SUB on
-// I32 (two's complement) and SM32 (sign-magnitude). Values: the scalar's bits.
+// Math of op::BinopWithScalar: float layouts (RSUB rounds to bf16 on a 16-bit one), and ADD / SUB on I32 and SM32.
 template <int BINOP_MODE, sfpi::DataLayout LAYOUT>
 struct math_for<op::BinopWithScalar<BINOP_MODE>, LAYOUT> {
     using type = std::conditional_t<

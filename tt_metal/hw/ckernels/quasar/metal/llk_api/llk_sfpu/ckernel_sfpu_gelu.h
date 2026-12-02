@@ -23,22 +23,11 @@
 
 namespace ckernel::sfpu {
 
-// =============================================================================
-// Approximate GELU - 6-segment piecewise-linear LUT
-// =============================================================================
-// GELU(x) ~= 0.5 * x + f(|x|), f from the SFPU LUT unit; same table and math as Blackhole.
-// gelu_init loads the table into the LUT config registers, overwriting the SFPU constants in
-// LReg9-14, so no sfpi code that needs them may run between the init and the loop.
-//
-// Passes are pipelined (4 slots each): the next pass's load and the previous pass's store sit
-// between the MAD and the LUT. The store advances Dest through ADDR_MOD_6, set by gelu_init<true>.
-// Values carried between passes are pinned through l_reg[] so the recorded body ends in the state it
-// starts in. Quasar cannot execute while recording, so the body is recorded, then replayed per pass.
-// =============================================================================
+// Approximate GELU, 6-segment LUT: passes are pipelined (4 slots each), the store advances Dest through ADDR_MOD_6.
+// Quasar cannot execute while recording, so the body is recorded, then replayed per pass.
 
-// Approximate GELU math policy, shared by Dest and SrcS: 0.5 * x + f(|x|), f from the 6-segment SFPU LUT. init_op()
-// overwrites the SFPU constants in LReg9-14 (0.0, 1.0, -1.0 and vConstFloatPrgm0-2) with the table: no sfpi code
-// that needs them may run between it and the rows.
+// Approximate GELU math: 0.5 * x + f(|x|), f from the SFPU LUT. init_op() overwrites the SFPU constants in LReg9-14
+// with the table: no sfpi code that needs them may run between it and the rows.
 struct GeluAppxMath {
     using value_type = sfpi::vFloat;
 
@@ -72,8 +61,7 @@ inline constexpr unsigned GELU_APPX_REPLAY_START = 0;
 // Load, store, and the two instructions of GeluAppxMath::apply (LUT, MAD).
 inline constexpr unsigned GELU_APPX_REPLAY_LEN = 4;
 
-// Approximate GELU of a Dest span in place: GeluAppxMath, software-pipelined across the passes. Call gelu_init with
-// APPROXIMATION_MODE first.
+// Approximate GELU of a Dest span in place, pipelined across the passes. Call gelu_init with APPROXIMATION_MODE first.
 template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_gelu_appx() {
     static_assert(ITERATIONS >= 1, "calculate_gelu_appx needs at least one pass");
@@ -251,8 +239,7 @@ constexpr float GELU_ERF_DEN[17] = {  // even powers only (c1=0, c3=0, ..., c15=
     0.0f,
     -6.7350725691e-12f};
 
-// Accurate GELU math policy, shared by Dest and SrcS. IS_FP32: 32-bit register, the fp32 rational-erf path; a 16-bit
-// one takes the piecewise CDF and rounds the result to bf16.
+// Accurate GELU math. IS_FP32: the fp32 rational-erf path; false takes the piecewise CDF and rounds to bf16.
 template <bool IS_FP32>
 struct GeluMath {
     using value_type = sfpi::vFloat;
@@ -321,8 +308,7 @@ struct math_for<op::Gelu<APPROXIMATION_MODE>, LAYOUT> {
     using type = std::conditional_t<APPROXIMATION_MODE, GeluAppxMath, GeluMath<LAYOUT == sfpi::DataLayout::F32>>;
 };
 
-// Program the constants the selected GELU reads (and ADDR_MOD_6 for the LUT path). The surrounding
-// llk_math_eltwise_unary_sfpu_init resets the counters, so unlike the Blackhole kernel this init does not.
+// Program the constants the selected GELU reads (and ADDR_MOD_6 for the LUT path); does not reset the counters.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 inline void gelu_init() {
     if constexpr (APPROXIMATION_MODE) {

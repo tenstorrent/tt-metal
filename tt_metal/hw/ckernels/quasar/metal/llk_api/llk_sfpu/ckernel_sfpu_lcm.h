@@ -24,9 +24,8 @@ constexpr int LCM_MAX_INPUT_BITS = 15;
 // one min/max that 1-bit operands still need counts as a step.
 constexpr int lcm_gcd_steps(const int max_input_bits) { return max_input_bits < 2 ? 1 : 2 * (max_input_bits / 2); }
 
-// Int32 lcm(|a|, |b|) math policy, shared by Dest and SrcS: Stein GCD, fp32 quotient, SFPMUL24 product; |a| and |b|
-// must be <= 2^MAX_INPUT_BITS - 1. The result is not negative: the same word in both encodings. lcm(0, 0) = 0 only
-// because SFPMUL24 by |b| = 0 is 0.
+// Int32 lcm(|a|, |b|) math policy: Stein GCD, fp32 quotient, SFPMUL24 product; |a|, |b| <= 2^MAX_INPUT_BITS - 1.
+// The result is not negative: one word in both encodings. lcm(0, 0) = 0 only because SFPMUL24 by |b| = 0 is 0.
 template <bool SIGN_MAGNITUDE_FORMAT, int MAX_INPUT_BITS = LCM_MAX_INPUT_BITS>
 struct LcmMath {
     static_assert(
@@ -76,8 +75,8 @@ struct math_for<op::Lcm<MAX_INPUT_BITS>, LAYOUT> {
         NoMath>;
 };
 
-// Kept for the callers of the lcm init: the lcm programs and records nothing at init time. The compiler records the gcd
-// steps into the replay buffer inside every calculate_lcm call: re-initialise an op that records its body at init.
+// Empty: the compiler records the gcd steps into the replay buffer inside every calculate_lcm call, so an op that
+// records its body at init must be re-initialised after an lcm.
 inline void calculate_lcm_init() {}
 
 // Int32 lcm(|in0|, |in1|) over Dest, index-walked; out may alias either input. SIGN_MAGNITUDE_FORMAT: Dest holds SM32.

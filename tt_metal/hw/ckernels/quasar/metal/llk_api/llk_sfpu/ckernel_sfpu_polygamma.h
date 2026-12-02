@@ -19,9 +19,7 @@
 
 namespace ckernel::sfpu {
 
-// Polygamma math policy, shared by Dest and SrcS: (-1)^(n+1) * n! * sum over k of 1/(x+k)^(n+1), the first NUM_TERMS
-// terms exactly, the rest by the Euler-Maclaurin tail with the B2, B4, B6 corrections (trigamma: ~108 -> ~1 ULP).
-// APPROXIMATION_MODE: LUT-only reciprocals. IS_FP32 false rounds the result to bfloat16 and runs one Newton step.
+// Polygamma math: (-1)^(n+1) * n! * sum over k of 1/(x+k)^(n+1), NUM_TERMS terms exact, then the Euler-Maclaurin tail.
 template <bool APPROXIMATION_MODE, bool IS_FP32>
 struct PolygammaMath {
     using value_type = sfpi::vFloat;
@@ -142,8 +140,7 @@ struct math_for<op::Polygamma<APPROXIMATION_MODE>, LAYOUT> {
     using type = PolygammaMath<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Polygamma of a Dest span in place; n_packed and scale_packed are n and (-1)^(n+1) * n! as fp32 bit patterns. Call
-// polygamma_init first.
+// Polygamma of a Dest span in place; n_packed, scale_packed: n and (-1)^(n+1) * n! as fp32 bits. Call polygamma_init.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,

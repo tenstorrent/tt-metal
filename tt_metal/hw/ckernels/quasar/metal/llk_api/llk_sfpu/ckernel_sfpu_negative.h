@@ -49,8 +49,7 @@ inline void _calculate_negative_int_() {
     SfpuDestOp<NegativeIntMath<>, sfpi::DataLayout::I32, ITERATIONS>::calculate();
 }
 
-// Math of op::Negative on Dest and SrcS: float layouts negate a float, I32 a two's-complement Int32, SM32 a
-// sign-magnitude one.
+// Math of op::Negative: float layouts negate a float, I32 a two's-complement Int32, SM32 a sign-magnitude one.
 template <sfpi::DataLayout LAYOUT>
 struct math_for<op::Negative, LAYOUT> {
     using type = std::conditional_t<

@@ -55,13 +55,8 @@ constexpr int QUANT_CLAMP_HI = 127;
 template <QuantVariant>
 inline constexpr bool quant_unhandled_variant = false;
 
-// What the init leaves in the programmable constants for the row math. They are shared with every
-// other op that programs them, so mixing ops means re-running the matching init.
-//   vConstFloatPrgm0 = RNE_MAGIC + zp_hi of whichever zero point the bias carries
-//   vConstIntPrgm1   = upper clamp bound, bits(t) + QUANT_CLAMP_HI
-//   vConstFloatPrgm2 = the fp32 zero point added before the round (requant's input zp, or dequant's
-//                      negated zp). Quant's zero point rides the bias instead, so quant leaves this free.
-// vConstFloatPrgm3 is left alone; it holds the -1.0 SFPI reads.
+// The init leaves: vConstFloatPrgm0 = RNE_MAGIC + zp_hi, vConstIntPrgm1 = bits(t) + QUANT_CLAMP_HI, vConstFloatPrgm2 =
+// the fp32 zero point added before the round (quant leaves it free). Other ops program the same constants.
 
 // Programs one constant; nothing may issue the cycle after SFPCONFIG.
 template <typename Const, typename Value>
@@ -84,12 +79,7 @@ sfpi_inline void _rne_clamp_init_(const std::uint32_t zp_bits) {
     _quant_program_(sfpi::vConstIntPrgm1, sfpi::as<sfpi::vInt>(t) + QUANT_CLAMP_HI);
 }
 
-// Quant-family math policy (inputs: operand A, fp32 scale B), shared by Dest and SrcS; quant_family_init programs the
-// constants apply() reads. With zp the zero point and the integer result saturated to [-128, 127]:
-//   Quant   : out = round_to_nearest_even(A_fp32 * B) + zp
-//   Requant : out = round_to_nearest_even(int32_to_fp32(A) * B + zp) + out_zp
-//   Dequant : out = (int32_to_fp32(A) + zp) * B   -- the init takes the bits of -zero_point
-// SIGN_MAGNITUDE_FORMAT: Int32 values are sign-magnitude; false is two's complement, what unpack-to-dest delivers.
+// Quant-family math policy (operand A, fp32 scale B). SIGN_MAGNITUDE_FORMAT: sign-magnitude Int32, else 2's complement.
 template <QuantVariant OP, bool SIGN_MAGNITUDE_FORMAT>
 struct QuantMath {
     // Operand A: fp32 for Quant, int32 for Requant / Dequant. The result is fp32 for Dequant only.
@@ -111,8 +101,7 @@ struct QuantMath {
         }
     }
 
-    // Operand A as fp32: sign-magnitude int32 -> fp32, nearest even, after the 2's-comp -> sign-mag cast
-    // unless A is sign-magnitude.
+    // Operand A as fp32, rounded to nearest even.
     sfpi_inline static sfpi::vFloat to_fp32(sfpi::vInt a) {
         if constexpr (SIGN_MAGNITUDE_FORMAT) {
             return sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vSMag>(a), sfpi::RoundMode::NearestEven);
@@ -123,9 +112,8 @@ struct QuantMath {
 
     // Clamp of the biased fp32 value m down to a two's-complement int8.
     sfpi_inline static sfpi::vInt clamp(const Setup& setup, sfpi::vFloat m) {
-        // The lower bound, bits(t) + LO. The second swap overwrites it, so every row rebuilds it; it
-        // does not read the add's result, so it fills the slot a 2-cycle op needs before SFPSWAP
-        // (TEN-4581).
+        // Lower bound, bits(t) + LO, rebuilt every row: the second swap overwrites it. It does not read the add's
+        // result, so it fills the slot a 2-cycle op needs before SFPSWAP (TEN-4581).
         sfpi::vFloat lo = sfpi::as<sfpi::vFloat>(sfpi::vConstIntPrgm1 + (QUANT_CLAMP_LO - QUANT_CLAMP_HI));
         // min(m, hi), then max(m, lo), both compared as fp32.
         m = sfpi::min(m, sfpi::vFloat(sfpi::vConstFloatPrgm1));
@@ -161,10 +149,8 @@ struct QuantMath {
     }
 };
 
-// Math of op::Quant<TO> on Dest and SrcS: F32 operand and scale, Int32 result as TO says, I32 (two's complement) or
-// SM32 (sign-magnitude, what a SrcS slice holds); TO has no default, so a SrcS use must state SM32. Call
-// quant_family_init<QuantVariant::Quant> first: the op type's init() takes no values, so it cannot program the zero
-// point.
+// Math of op::Quant<TO>: F32 operand and scale, Int32 result in TO; a SrcS use must state SM32.
+// Call quant_family_init first: init() takes no values, so it cannot program the zero point.
 template <sfpi::DataLayout TO, sfpi::DataLayout LAYOUT>
 struct math_for<op::Quant<TO>, LAYOUT> {
     using type = std::conditional_t<
@@ -174,8 +160,7 @@ struct math_for<op::Quant<TO>, LAYOUT> {
     static constexpr sfpi::DataLayout out_layout = TO;
 };
 
-// Math of op::Requant and op::Dequant on Dest: Int32 operand as LAYOUT says (I32 or SM32), fp32 scale tile. The scale
-// has another layout than the operand, which only the Dest op type below loads; there is no SrcS form.
+// Math of op::Requant / op::Dequant, Dest only: Int32 operand (I32 or SM32), fp32 scale tile.
 template <sfpi::DataLayout LAYOUT>
 struct math_for<op::Requant, LAYOUT> {
     using type = std::conditional_t<
@@ -192,17 +177,14 @@ struct math_for<op::Dequant, LAYOUT> {
     static constexpr sfpi::DataLayout out_layout = sfpi::DataLayout::F32;
 };
 
-// Programs the constants a quant-family op reads from the fp32 bit patterns of the zero point (Dequant: of its
-// negation) and of Requant's output zero point. Call before quant_family, and again after any op that programs
-// vConstFloatPrgm0..2.
+// Programs the constants from fp32 bits (Dequant: of -zero_point); redo after any op that writes vConstFloatPrgm0..2.
 template <QuantVariant OP, bool SIGN_MAGNITUDE_FORMAT = false>
 inline void quant_family_init(const std::uint32_t zero_point, const std::uint32_t out_zero_point = 0) {
     if constexpr (OP == QuantVariant::Quant) {
         // The zero point is split into the bias, which puts it after the round: q = RNE(A*B) + zp.
         _rne_clamp_init_(zero_point);
     } else if constexpr (OP == QuantVariant::Requant) {
-        // The input zero point is added before the round. The output zero point is what gets split
-        // into the bias.
+        // The input zero point is added before the round; the output zero point is split into the bias.
         _quant_program_(sfpi::vConstFloatPrgm2, sfpi::vFloat(Converter::as_float(zero_point)));
         _rne_clamp_init_(out_zero_point);
     } else if constexpr (OP == QuantVariant::Dequant) {
@@ -212,9 +194,7 @@ inline void quant_family_init(const std::uint32_t zero_point, const std::uint32_
     }
 }
 
-// A quant-family op over Dest tiles, index-walked: operand A is loaded as fp32 for Quant and Int32 for Requant /
-// Dequant, the scale B as fp32; the result is stored as Int32 for Quant / Requant and fp32 for Dequant. Call
-// quant_family_init with the same OP first.
+// Quant-family op over Dest tiles; call quant_family_init with the same OP first.
 template <
     QuantVariant OP,
     int ITERATIONS = SFPU_ITERATIONS,
@@ -267,9 +247,8 @@ struct SfpuDestOp<QuantMath<OP, SIGN_MAGNITUDE_FORMAT>, LAYOUT, ITERATIONS, TILE
     }
 };
 
-// Compute API surface: api/compute/quantization.h names the same ckernel::sfpu functions on every architecture, so the
-// wrappers below keep the WH/BH signatures. Quasar has neither an 8-bit pack nor an int8-input unbias kernel: the
-// endpoints that need one reject the call at run time, so a portable kernel naming them still compiles.
+// Compute API wrappers with the WH/BH signatures. Quasar has no 8-bit pack and no int8-input unbias kernel: the
+// endpoints that need one reject the call at run time.
 
 template <
     bool APPROXIMATION_MODE /*unused*/,

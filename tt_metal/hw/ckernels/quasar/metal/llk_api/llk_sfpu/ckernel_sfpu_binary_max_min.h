@@ -17,8 +17,7 @@
 namespace ckernel {
 namespace sfpu {
 
-// 8-instruction recorded body: 2 SFPLOAD + SFPSWAP + 2 SFPSETCC + SFPMOV + SFPENCC + SFPSTORE. The count is
-// what the SFPI compiler emits for one BinaryMaxMinMath row; recheck it on the disassembly after an edit.
+// Replayed body: 2 SFPLOAD + SFPSWAP + 2 SFPSETCC + SFPMOV + SFPENCC + SFPSTORE. Recheck the disassembly after an edit.
 constexpr std::uint32_t BINARY_MAX_MIN_REPLAY_LEN = 8;
 
 // Programs ADDR_MOD_6 (dest.incr=2): the SFPSTORE of the replayed body advances Dest by one row pair.
@@ -31,9 +30,8 @@ inline void _init_binary_max_min_() {
         .set(ADDR_MOD_6);
 }
 
-// Element-wise max / min math policy on float or sign-magnitude Int32 (VALUE vFloat or vInt). SFPSWAP_VEC_MIN_MAX
-// with the integer immediate type compares the LReg bits as two's-complement integers, which inverts the order of
-// (neg, neg) sign-magnitude pairs (fp32 and Int32 alike); those lanes take the other value.
+// Max / min math policy on float or sign-magnitude Int32. SFPSWAP_VEC_MIN_MAX with the integer immediate type compares
+// as two's complement, which inverts the order of (neg, neg) sign-magnitude pairs; those lanes take the other value.
 template <bool IS_MAX_OP, typename VALUE>
 struct BinaryMaxMinMath {
     using value_type = VALUE;
@@ -43,9 +41,8 @@ struct BinaryMaxMinMath {
         auto [lo, hi] = sfpi::min_max(sfpi::as<sfpi::vInt>(in0), sfpi::as<sfpi::vInt>(in1));
         sfpi::vInt result = IS_MAX_OP ? hi : lo;
 
-        // Step 2: correction for (neg, neg) pairs. Successive SFPSETCC AND into the lane mask, so the move
-        // runs where lo < 0 AND hi < 0. The builtin names the sign-magnitude immediate type; a v_if sign
-        // test lowers to the integer type or to SFPGT.
+        // Step 2: (neg, neg) pairs. Successive SFPSETCC AND into the lane mask. The builtin names the sign-magnitude
+        // immediate type; a v_if sign test lowers to the integer type or to SFPGT.
         v_block {
             __builtin_rvtt_sfpsetcc(lo.get(), sfpi::SFPSETCC_MOD1_LREG_LT0, sfpi::SFPSETCC_IMM_TYPE_SMAG);
             __builtin_rvtt_sfpsetcc(hi.get(), sfpi::SFPSETCC_MOD1_LREG_LT0, sfpi::SFPSETCC_IMM_TYPE_SMAG);
@@ -56,8 +53,7 @@ struct BinaryMaxMinMath {
     }
 };
 
-// Math of op::BinaryMax / op::BinaryMin on Dest and SrcS: float layouts and SM32. Not I32: the math orders
-// sign-magnitude words.
+// Math of op::BinaryMax / op::BinaryMin: float layouts and SM32, not I32 (the math orders sign-magnitude words).
 template <bool IS_MAX_OP, sfpi::DataLayout LAYOUT>
 using _binary_max_min_math_ = std::conditional_t<
     LAYOUT == sfpi::DataLayout::SM32,
@@ -75,9 +71,8 @@ struct math_for<op::BinaryMin, LAYOUT> {
     using type = _binary_max_min_math_<false /*IS_MAX_OP*/, LAYOUT>;
 };
 
-// Max / min over two Dest tiles into a third; call _init_binary_max_min_ first. FMT Int32 loads and stores as I32,
-// the float formats with LAYOUT. The row body is recorded once and replayed per row; its ADDR_MOD_6 store advances
-// Dest, so the recorded offsets stay constant.
+// Max / min of two Dest tiles into a third; call _init_binary_max_min_ first. The row body is recorded once and
+// replayed; its ADDR_MOD_6 store advances Dest, so the recorded offsets stay constant.
 template <
     DataFormat FMT,
     bool IS_MAX_OP = true,

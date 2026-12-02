@@ -66,8 +66,7 @@ inline void sum_int_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
 }
 
-// Int32 add of the Dest tile and the tile after it, in place, with the Int32 math of op::Add (ckernel_sfpu_add.h); on
-// SrcS that op is srcs_op_t<op::Add<>, I32>. dst_offset is unused: the next tile is always read.
+// Int32 add of the Dest tile and the tile after it, in place; dst_offset is unused: the next tile is always read.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void add_int([[maybe_unused]] const std::uint32_t dst_offset) {
     using Math = AddIntMath<false /*SIGN_MAGNITUDE_FORMAT*/>;

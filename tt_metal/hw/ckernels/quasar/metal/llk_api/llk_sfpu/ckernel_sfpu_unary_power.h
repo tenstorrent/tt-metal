@@ -21,11 +21,8 @@
 namespace ckernel {
 namespace sfpu {
 
-// base ** pow by the exp_21f algorithm of Moroz et al. 2022, "Simple Multiple Precision Algorithms for Exponential
-// Functions", Section 5 (https://doi.org/10.1109/MSP.2022.3157460); the result is rounded to bf16.
-// 0 ** pow is 0 for pow > 0 and NaN for pow < 0 (IS_POSITIVE_EXPONENT says which the caller has); a negative base gives
-// a signed result for an integer pow and NaN otherwise. Reads vConstFloatPrgm0 = 1 / ln(2), vConstFloatPrgm1 = -127,
-// vConstFloatPrgm2 = NaN (UnaryPowerMath::init_op).
+// base ** pow by exp_21f of Moroz et al. 2022, Section 5 (https://doi.org/10.1109/MSP.2022.3157460), rounded to bf16.
+// Reads vConstFloatPrgm0 = 1 / ln(2), vConstFloatPrgm1 = -127, vConstFloatPrgm2 = NaN (UnaryPowerMath::init_op).
 template <bool IS_POSITIVE_EXPONENT>
 sfpi_inline sfpi::vFloat _sfpu_unary_power_21f_(sfpi::vFloat base, sfpi::vFloat pow) {
     // The algorithm works in two steps:
@@ -300,8 +297,7 @@ struct UnaryPowerSetup {
     sfpi::vFloat pow;
 };
 
-// Unary power math policy, out = base ** pow for a scalar exponent, shared by Dest and SrcS. IS_FP32: 32-bit register,
-// the 61f algorithm; a 16-bit one takes 21f. IS_POSITIVE_EXPONENT must match the sign of the exponent given to setup().
+// Unary power math: base ** pow, 61f if IS_FP32 else 21f. IS_POSITIVE_EXPONENT must match the sign of the exponent.
 template <bool IS_FP32, bool IS_POSITIVE_EXPONENT>
 struct UnaryPowerMath {
     using value_type = sfpi::vFloat;
@@ -401,9 +397,8 @@ inline void calculate_unary_power(const std::uint32_t exponent) {
     }
 }
 
-// Iterative power math policy, out = x ** exponent for a non-negative integer exponent, shared by Dest and SrcS:
-// binary exponentiation, walked on the RISC-V side. ROWS = 2 is the row pair of the Dest loop (exponent >= 1): both
-// rows walk together, so each row's multiply covers the other's latency, and only the second store may advance Dest.
+// Iterative power math: x ** exponent for a non-negative integer exponent, binary exponentiation on the RISC-V side.
+// ROWS = 2 (exponent >= 1): each row's multiply covers the other's latency; only the second store may advance Dest.
 template <int ROWS>
 struct UnaryPowerIterativeMath {
     static_assert(ROWS == 1 || ROWS == 2, "one row, or the row pair of the Dest loop");
@@ -413,8 +408,7 @@ struct UnaryPowerIterativeMath {
     // Scalars that steer the walk; no register holds them.
     struct Setup {
         std::uint32_t exponent;
-        // exponent - 1, which the walk follows. A row pair takes it here, once for its row loop; one row takes it
-        // after its x^0 test.
+        // exponent - 1, which the walk follows. A row pair takes it here; one row takes it after its x^0 test.
         std::uint32_t exp_minus_one = 0;
     };
 
@@ -480,8 +474,7 @@ struct math_for<op::UnaryPowerIterative, LAYOUT> {
     using type = UnaryPowerIterativeMath<1 /*ROWS*/>;
 };
 
-// x ** exponent over a Dest span, in place, two rows per step (ITERATIONS even), for a non-negative integer exponent.
-// Call power_init after any other SFPU init that writes ADDR_MOD_6: the row pairs advance Dest through it.
+// x ** exponent over ITERATIONS (even) Dest rows in place. Call power_init after any other init that writes ADDR_MOD_6.
 template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_unary_power_iterative(const std::uint32_t exponent) {
     static_assert(ITERATIONS % 2 == 0, "rows are processed in pairs");

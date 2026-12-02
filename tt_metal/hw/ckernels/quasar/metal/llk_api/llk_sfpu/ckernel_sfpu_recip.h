@@ -63,8 +63,7 @@ inline void _init_reciprocal_() {
     }
 }
 
-// Reciprocal math policy, shared by Dest and SrcS. The LUT is ~1 ULP in bf16, so Newton-Raphson refines it only on a
-// 32-bit register (EN_32BIT_DEST) without APPROXIMATION_MODE.
+// Reciprocal math policy; the LUT is ~1 ULP in bf16, so Newton-Raphson refines only fp32 without APPROXIMATION_MODE.
 template <bool APPROXIMATION_MODE, bool EN_32BIT_DEST>
 struct RecipMath {
     using value_type = sfpi::vFloat;

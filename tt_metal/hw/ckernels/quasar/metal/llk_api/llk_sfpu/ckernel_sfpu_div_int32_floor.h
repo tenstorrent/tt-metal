@@ -15,9 +15,7 @@
 
 namespace ckernel::sfpu {
 
-// Int32 division math policy (inputs: a, b), shared by Dest and SrcS. FLOOR rounds toward -inf, else toward zero.
-// SIGN_MAGNITUDE_FORMAT: operands and result are sign-magnitude, cast to 2's complement and back around the division.
-// apply() is the operand form: it loads b, loads a between two SFPMAD, and loads both again for the sign.
+// Int32 division math policy (inputs: a, b): FLOOR rounds toward -inf, else toward zero.
 template <bool FLOOR, bool SIGN_MAGNITUDE_FORMAT = false>
 struct DivInt32FloorTruncMath {
     using value_type = sfpi::vInt;
@@ -138,9 +136,8 @@ struct DivInt32FloorTruncMath {
 
         sfpi::vInt result = q;
 
-        // Quasar deviation: the sign is recomputed from the operands (both inputs are still there; the
-        // output is stored below) rather than held from the top of the body. Held live through the
-        // correction sequence it exceeds the LReg file at -O2, the metal JIT's level ("too few lregs").
+        // The sign is recomputed from the operands (both inputs are still there; the output is stored below): held
+        // live through the correction sequence it exceeds the LReg file at -O2, the metal JIT's level.
         sfpi::vInt a_reload = input0.load(index);
         sfpi::vInt b_reload = input1.load(index);
         if constexpr (SIGN_MAGNITUDE_FORMAT) {

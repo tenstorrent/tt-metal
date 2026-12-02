@@ -23,12 +23,8 @@ using namespace sfpi;
 namespace ckernel {
 namespace sfpu {
 
-// base ** pow by the exp_21f algorithm of Moroz et al. 2022, "Simple Multiple Precision Algorithms for Exponential
-// Functions", section 5 (https://doi.org/10.1109/MSP.2022.3157460). Reads vConstFloatPrgm0 = 1 / ln(2) and
-// vConstFloatPrgm1 = -127. Special cases: 0 ** (pow > 0) = 0, 0 ** (pow < 0) = NaN; a negative base is signed by the
-// parity of an integer pow and gives NaN for a non-integer one.
-// Parity limit: the odd / even test converts pow through vSMag16, which saturates at +-32767, so a larger |pow| reads
-// as non-integer and a negative base returns NaN where the result is finite: (-1) ** 40000 gives NaN, not 1.
+// base ** pow by exp_21f (https://doi.org/10.1109/MSP.2022.3157460); reads vConstFloatPrgm0 = 1 / ln(2), Prgm1 = -127.
+// The parity test converts pow through vSMag16 (saturates at +-32767): a negative base with a larger |pow| gives NaN.
 template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat pow) {
     // The algorithm works in two steps:
@@ -152,12 +148,8 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
     return y;
 }
 
-// base ** pow on a 32-bit register: the log2 / exp2 shape of _sfpu_binary_power_21f_ with a wider log. Also serves
-// calculate_rpow, which passes its scalar as base. Special cases: 0 ** (pow > 0) = +-0 and 0 ** (pow < 0) = +-inf, the
-// sign of the base kept only for an odd integer pow (+-inf pow: +0 / +inf); 0 ** +-0 = 1; 0 ** NaN = NaN; a negative
-// base as in the bf16 body. The zero-base block is fp32-only: the bf16 body still returns +0 for pow(0, NaN) and NaN
-// for pow(0, pow < 0) (#53922, deferred there on tt-llk#675).
-// Parity limit as in the bf16 body; here it also costs a -0 base its sign for odd pow in 32767 < |pow| < 2**24.
+// base ** pow on a 32-bit register, also for calculate_rpow (scalar as base). The zero-base block is fp32-only: the
+// bf16 body still returns +0 for pow(0, NaN) and NaN for pow(0, pow < 0) (#53922). Parity limit as in the bf16 body.
 sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat pow) {
     // The algorithm works in two steps:
     // 1) Compute log2(base)

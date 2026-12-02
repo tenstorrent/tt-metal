@@ -40,8 +40,7 @@
 namespace test_utils
 {
 
-// Op tag of a unary SfpuType, as srcs_unary_op<OP>::type; the SrcS op type is srcs_op_t<type, LAYOUT>. To add an op:
-// include its header above and add one line below.
+// Op tag of a unary SfpuType, as srcs_unary_op<OP>::type. To add an op: include its header and add one line below.
 template <SfpuType OP>
 struct srcs_unary_op;
 

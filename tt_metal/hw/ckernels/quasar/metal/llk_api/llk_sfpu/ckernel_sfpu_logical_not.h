@@ -17,8 +17,7 @@ namespace ckernel::sfpu {
 
 inline void logical_not_unary_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
-// Logical NOT math policy, out = (x == 0) ? 1 : 0 in the type of x (vFloat, vInt, vUInt); shared by Dest and SrcS.
-// SIGN_MAGNITUDE_FORMAT (Int32) casts to 2's complement before the zero test. apply() is the operand form: 0, then 1.
+// Logical NOT math: out = (x == 0) ? 1 : 0 in the type of x. SIGN_MAGNITUDE_FORMAT casts to 2's complement first.
 template <typename VALUE, bool SIGN_MAGNITUDE_FORMAT = false>
 struct LogicalNotMath {
     static_assert(
@@ -67,8 +66,7 @@ struct math_for<op::LogicalNot, LAYOUT> {
                 NoMath>>>;
 };
 
-// Logical NOT of a Dest span in place: float, Int32 or UInt16 by INSTRUCTION_MODE; LAYOUT applies to the float form
-// only. Own loop: it is not unrolled.
+// Logical NOT of a Dest span in place: float, Int32 or UInt16 by INSTRUCTION_MODE. Own loop: it is not unrolled.
 template <
     bool APPROXIMATION_MODE,
     InstrModLoadStore INSTRUCTION_MODE,

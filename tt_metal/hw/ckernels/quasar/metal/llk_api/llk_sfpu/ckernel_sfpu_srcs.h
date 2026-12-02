@@ -71,16 +71,7 @@ inline constexpr DataFormat srcs_out_format<Op, std::void_t<typename Op::OutLayo
 
 }  // namespace detail
 
-/**
- * @brief CRTP base of a SrcS op: the SFPU-thread pipeline that unpacks L1_INPUTS inputs from L1 into SrcS, runs the
- *        op and packs the result to L1. Op supplies Layout, calculate(params...) and optionally OutLayout,
- *        init_op() and hw_clears_valids.
- *
- * @tparam Op: The op type deriving from this base.
- * @tparam L1_INPUTS: Number of inputs unpacked from L1, values = <0/1/2>
- * @note The functions are defined in llk_sfpu_srcs_api.h; include it to use them. Call init() once, then unpack()
- *       and pack() to set the L1 buffers and run() for the tiles in them.
- */
+/** @brief CRTP base of a SrcS op: unpack L1_INPUTS (0/1/2) inputs from L1 into SrcS, run the op, pack to L1. */
 template <typename Op, int L1_INPUTS>
 struct SfpuSrcsOpBase {
     static_assert(L1_INPUTS >= 0 && L1_INPUTS <= 2, "SrcS has no pipeline for an SFPU op with this many L1 inputs");
@@ -127,8 +118,7 @@ struct SfpuSrcsOpBase<Op, 1> : SfpuSrcsOpCommon<Op> {
     // Set the L1 buffer unpacker 2 unpacks the input from.
     static void unpack(const std::uint32_t l1_addr_16B, const DataFormat l1_format);
 
-    // Unpack, run the op and pack num_tiles consecutive tiles of the buffers unpack() and pack() set; params are the
-    // op's run-time values.
+    // Unpack, run the op and pack num_tiles consecutive tiles; params are the op's run-time values.
     template <typename... Params>
     static void run(const std::uint32_t num_tiles = 1, const Params... params);
 };
@@ -152,19 +142,7 @@ struct SfpuSrcsOpBase<Op, 2> : SfpuSrcsOpCommon<Op> {
     static void run(const std::uint32_t num_tiles = 1, const Params... params);
 };
 
-/**
- * @brief SrcS op type: out = MATH(inputs...) over one slice, for any math policy. calculate(params...) and
- *        run(num_tiles, params...) hand the op's run-time values to MATH::setup(params...); init() calls
- *        MATH::init_op() when the math has one. An op specializes this type next to its math for a LoadMacro
- *        version and declares it with @ref srcs_has_loadmacro.
- *
- * @tparam MATH: Math policy; MATH::value_type is the vector type its inputs load into.
- * @tparam LAYOUT: SFPLOAD format of the input slices; its format is the unpack destination format.
- * @tparam IMPL: Sfpi or LoadMacro, see @ref resolve_sfpu_impl.
- * @tparam OUT_LAYOUT: SFPSTORE format of the output slice; its format is the pack source format. MATH::apply returns
- *         the vector type it stores from.
- * @note Call init() once before the first tile.
- */
+/** @brief SrcS op type: out = MATH(inputs...) over one slice; specialize it next to the math for LoadMacro. */
 template <typename MATH, sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi, sfpi::DataLayout OUT_LAYOUT = LAYOUT>
 struct SfpuSrcsOp {
     static_assert(sizeof(MATH) == 0, "This SFPU op has no SrcS implementation for the requested SfpuImpl");
@@ -209,14 +187,7 @@ inline constexpr bool srcs_has_loadmacro = false;
 template <sfpi::DataLayout LAYOUT>
 inline constexpr sfpi::DataLayout srcs_math_layout = LAYOUT == sfpi::DataLayout::I32 ? sfpi::DataLayout::SM32 : LAYOUT;
 
-/**
- * @brief The SrcS op type of an op tag on a layout. I32 slices are sign-magnitude, see @ref srcs_math_layout.
- *
- * @tparam OP: Op tag (ckernel::op).
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format of the input slices, see @ref srcs_layout.
- * @tparam IMPL: Sfpi or LoadMacro, see @ref resolve_sfpu_impl.
- * @tparam OUT_LAYOUT: SFPSTORE format of the output slice; by default @ref op_out_layout of the op.
- */
+/** @brief The SrcS op type of an op tag on a layout. I32 slices are sign-magnitude, see @ref srcs_math_layout. */
 template <
     typename OP,
     sfpi::DataLayout LAYOUT,
@@ -228,15 +199,8 @@ using srcs_op_t = SfpuSrcsOp<
     resolve_sfpu_impl<IMPL, srcs_has_loadmacro<math_for_t<OP, srcs_math_layout<LAYOUT>>>>(),
     OUT_LAYOUT>;
 
-/**
- * @brief SrcS op type whose first input is a Dest tile: out = MATH(dest, in), in from L1, out to L1.
- *
- * @tparam MATH: Two-input float math policy.
- * @tparam LAYOUT: SFPLOAD format of the SrcS input slice.
- * @tparam DEST_LAYOUT: SFPLOAD format of the Dest tile.
- * @tparam OUT_LAYOUT: SFPSTORE format of the SrcS output slice.
- * @note The SFPU thread must hold the Dest loan (_llk_tile_regs_borrow_) around run().
- */
+/** @brief SrcS op type whose first input is a Dest tile: out = MATH(dest, in), in from L1, out to L1. */
+// The SFPU thread must hold the Dest loan (_llk_tile_regs_borrow_) around run().
 template <typename MATH, sfpi::DataLayout LAYOUT, sfpi::DataLayout DEST_LAYOUT, sfpi::DataLayout OUT_LAYOUT = LAYOUT>
 struct SfpuSrcsDestOp : SfpuSrcsOpBase<SfpuSrcsDestOp<MATH, LAYOUT, DEST_LAYOUT, OUT_LAYOUT>, 1 /*L1_INPUTS*/> {
     using Layout = SrcsLayout<LAYOUT>;
@@ -265,8 +229,7 @@ struct SfpuSrcsDestOp : SfpuSrcsOpBase<SfpuSrcsDestOp<MATH, LAYOUT, DEST_LAYOUT,
             math_setup<MATH>(params...), Output{OutLayout::out}, Dest{dest_step}, Srcs{Layout::input(0)});
     }
 
-    // Run the op on Dest tile dst_index and one tile of the buffers unpack() and pack() set. DST_SYNC and DST_ACCUM
-    // (true for a 32-bit Dest) bound the Dest index; params are the op's run-time values.
+    // Run the op on Dest tile dst_index and one tile of the L1 buffers; DST_ACCUM is true for a 32-bit Dest.
     template <DstSync DST_SYNC, bool DST_ACCUM, typename... Params>
     static void run(const DstIndex dst_index, const Params... params);
 };

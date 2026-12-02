@@ -20,8 +20,7 @@ namespace sfpu {
 
 inline void left_shift_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
-// Left shift by a scalar amount math policy; an amount >= 32 gives 0. Shared by Dest and SrcS. VALUE: vInt (I32) or
-// vUInt (U16). SIGN_MAGNITUDE_FORMAT (Int32 only): sign-magnitude words, cast to two's complement around the shift.
+// Left shift by a scalar amount math policy; an amount >= 32 gives 0. SIGN_MAGNITUDE_FORMAT: sign-magnitude Int32.
 template <typename VALUE = sfpi::vInt, bool SIGN_MAGNITUDE_FORMAT = false>
 struct LeftShiftMath {
     static_assert(
@@ -29,8 +28,7 @@ struct LeftShiftMath {
 
     using value_type = VALUE;
 
-    // Scalars, not registers: the amount is the immediate of each row's shift. Both are 32-bit: with a bool
-    // member the compiler keeps the pair on the stack.
+    // Scalars, not registers: the amount is each row's shift immediate. With a bool member the pair stays on the stack.
     struct Setup {
         unsigned out_of_range;
         unsigned amt;
@@ -81,8 +79,7 @@ struct math_for<op::LeftShift, LAYOUT> {
 
 inline void right_shift_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
-// Right shift by a scalar amount math policy: arithmetic for signed data, logical for unsigned; an amount >= 32
-// saturates to 31. Shared by Dest and SrcS. VALUE and SIGN_MAGNITUDE_FORMAT as LeftShiftMath.
+// Right shift by a scalar amount math policy: arithmetic if signed, logical if unsigned; an amount >= 32 shifts by 31.
 template <typename VALUE = sfpi::vInt, bool SIGN_MAGNITUDE_FORMAT = false>
 struct RightShiftMath {
     static_assert(
@@ -90,8 +87,7 @@ struct RightShiftMath {
 
     using value_type = VALUE;
 
-    // Scalars, not registers: the amount is the immediate of each row's shift, the mask the sign fill of a
-    // negative operand.
+    // Scalars, not registers: the shift immediate and the sign-fill mask of a negative operand.
     struct Setup {
         unsigned eff;
         unsigned sign_mask;

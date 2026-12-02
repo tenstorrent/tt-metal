@@ -65,9 +65,7 @@ static const float FRAC_1_PI = 0.31830987334251404f;
 static const float FRAC_2_PI = 0.6366197466850281f;
 
 // Minimax coefficients of tan(a) = a + a * s * P(s), s = a*a, for a in [-pi/4, pi/4], highest order first.
-// None is fp16/bf16-representable, so as a literal each costs an SFPLOADI pair per row (sfpi hoists no
-// fp32 literal out of a row loop); TangentConstants holds as many as the row's free LRegs allow and TangentMath
-// passes the rest as float, which materialises at its use exactly like the literal did.
+// None is fp16/bf16-representable: as a literal each costs an SFPLOADI pair per row (sfpi hoists none out of the loop).
 struct TanPoly {
     // fp32 dest, degree 7 in s
     static constexpr float FP32_C6 = 0x1.fa9f82p-9f;
@@ -147,9 +145,8 @@ sfpi_inline sfpi::vFloat sfpu_tan_bf16(sfpi::vFloat a, sfpi::vInt i, C2 c2, C1 c
     return r;
 }
 
-// The 1.5*2^23 rounding bias and the TanPoly coefficients tangent keeps across the rows, per precision: the row leaves
-// four LRegs free on a 16-bit register (the three coefficients and the bias) and three on a 32-bit one (three fp32
-// coefficients). One more held value fails to compile ("too few lregs"); sfpi never spills.
+// The rounding bias and TanPoly coefficients tangent keeps across the rows: the row leaves four LRegs free on a 16-bit
+// register, three on a 32-bit one. One more held value fails to compile ("too few lregs"); sfpi never spills.
 template <bool IS_FP32>
 struct TangentConstants {
     sfpi::vFloat rounding_bias = sfpi::sFloat16b(0x1.8p23f);
@@ -1137,8 +1134,7 @@ struct math_for<op::SineMaclaurin<APPROXIMATION_MODE>, LAYOUT> {
     using type = SineMaclaurinMath<APPROXIMATION_MODE>;
 };
 
-// Legacy Maclaurin-series sine of a Dest span in place, over iterations SFPU passes (ITERATIONS is not used).
-// Candidate for removal, see https://github.com/tenstorrent/tt-llk/issues/225.
+// Maclaurin-series sine of a Dest span in place, over iterations SFPU passes (ITERATIONS is not used).
 template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void _calculate_sine_(const int iterations) {
     using Math = SineMaclaurinMath<APPROXIMATION_MODE>;
@@ -1177,8 +1173,7 @@ struct math_for<op::CosineMaclaurin<APPROXIMATION_MODE>, LAYOUT> {
     using type = CosineMaclaurinMath<APPROXIMATION_MODE>;
 };
 
-// Legacy Maclaurin-series cosine of a Dest span in place, over iterations SFPU passes (ITERATIONS is not used).
-// Candidate for removal, see https://github.com/tenstorrent/tt-llk/issues/225.
+// Maclaurin-series cosine of a Dest span in place, over iterations SFPU passes (ITERATIONS is not used).
 template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void _calculate_cosine_(const int iterations) {
     using Math = CosineMaclaurinMath<APPROXIMATION_MODE>;

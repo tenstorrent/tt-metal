@@ -26,10 +26,7 @@ inline void heaviside_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
 }
 
-// Heaviside math policy, shared by Dest and SrcS: `value` at v == 0 (either zero), 0.0 for a set sign bit, 1.0
-// otherwise. The sign is read from the raw bits, so infinities, denormals and NaN dispatch on their sign bit like
-// any other non-zero input. apply() is the operand form: it stores 1.0 to every lane, then 0.0 and `value` under
-// their conditions.
+// Heaviside math policy: `value` at +-0, else 0.0 for a set sign bit (NaN and infinities included), 1.0 otherwise.
 struct HeavisideMath {
     using value_type = sfpi::vFloat;
     static constexpr int arity = 1;
@@ -63,8 +60,7 @@ struct math_for<op::Heaviside, LAYOUT> {
     using type = HeavisideMath;
 };
 
-// Heaviside of a Dest span in place; value is the result at v == 0, as fp32 bits. Call heaviside_init first: the
-// last store advances Dest through the ADDR_MOD_6 it programs ({dest.incr = SFP_ROWS}).
+// Heaviside of a Dest span in place; value is the result at v == 0, as fp32 bits. Call heaviside_init first.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_heaviside(const std::uint32_t value) {
     using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;

@@ -143,8 +143,7 @@ inline constexpr sfpi::DataLayout out_layout_of<MATH_FOR, LAYOUT, std::void_t<de
 
 }  // namespace detail
 
-/** @brief SFPI vector type a register @p LAYOUT loads into and stores from: vInt for I32 and SM32, vSMag for SM16 and
- *         SM8, vUInt for U16 and U8, vFloat for every other layout (the float ones, Default, FSrcB). */
+/** @brief SFPI vector type a register @p LAYOUT loads into and stores from. */
 template <sfpi::DataLayout LAYOUT>
 using layout_value_t = std::conditional_t<
     LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32,
@@ -206,18 +205,15 @@ template <typename OP, sfpi::DataLayout LAYOUT>
 inline constexpr bool op_takes_layout =
     std::is_same_v<typename math_for_t<OP, LAYOUT>::value_type, layout_value_t<LAYOUT>>;
 
-/** @brief Math layout the result of @p OP on @p LAYOUT has: math_for<OP, LAYOUT>::out_layout when the specialization
- *         declares it (typecast, div_int32, quant), else LAYOUT. */
+/** @brief Result layout of @p OP on @p LAYOUT: math_for<OP, LAYOUT>::out_layout when declared, else LAYOUT. */
 template <typename OP, sfpi::DataLayout LAYOUT>
 inline constexpr sfpi::DataLayout op_out_layout = detail::out_layout_of<math_for<OP, LAYOUT>, LAYOUT>;
 
-/** @brief Number of inputs of a math policy: MATH::arity when declared (needed when apply is a template or has two
- *         forms), else the arguments MATH::apply takes, without the setup value. */
+/** @brief Number of inputs of a math policy: MATH::arity when declared, else the argument count of MATH::apply. */
 template <typename MATH>
 inline constexpr int math_arity = detail::math_arity_of<MATH>::value;
 
-/** @brief The value a math policy keeps for a row loop: MATH::setup(params...), or an empty value when it has no
- *         setup(). Take it once before the rows; apply() gets it as its first argument. */
+/** @brief MATH::setup(params...), or an empty value when MATH has no setup(). Take it once before the rows. */
 template <typename MATH, typename... Params>
 sfpi_inline auto math_setup(const Params... params) {
     if constexpr (detail::has_setup<MATH>) {
@@ -289,20 +285,8 @@ private:
 };
 
 /**
- * @brief output[d] = MATH::apply(inputs[d]...) for d < ITERATIONS, for any number of inputs (none for a fill). Each
- *        operand names its own register file, Dest or SrcS.
- *
- * MATH::apply has one of two forms. The value form, apply([setup,] values...), returns the row's result. The operand
- * form, apply([setup,] inputs..., output, index), loads with input.load(index) and stores with output.store(index,
- * value) itself: for a row that stores under a condition, stores more than once (output.store_noinc() for every
- * store but the last) or loads an input more than once. Note the order: this function takes the output first, the
- * operand form of apply takes it after the inputs.
- *
- * @tparam MATH: Math policy with a static apply().
- * @tparam ITERATIONS: Number of SFPI steps to walk.
- * @param setup: The value of @ref math_setup for MATH, taken by the caller before its rows.
- * @param output: Operand the results are stored to.
- * @param inputs: One operand per input of MATH, in argument order.
+ * @brief output[d] = MATH::apply(inputs[d]...) for d < ITERATIONS, any number of inputs; operands are Dest or SrcS.
+ *        Operand form, apply([setup,] inputs..., output, index): the math loads and stores the row itself.
  */
 template <typename MATH, int ITERATIONS, typename Setup, typename Output, typename... Inputs>
 sfpi_inline void calculate_operands(const Setup& setup, const Output& output, const Inputs&... inputs) {

@@ -47,8 +47,7 @@ template <bool IS_FP32>
 struct DivFloatMath {
     using value_type = sfpi::vFloat;
 
-    // The bf16 RNE constants, kept in registers across the rows (two SFPLOADI per row otherwise).
-    // Unassigned on a 32-bit register, which does not round.
+    // The bf16 RNE constants, kept in registers across the rows (two SFPLOADI per row otherwise); unset on 32-bit.
     struct Setup {
         sfpi::vUInt rne_bias;
         sfpi::vUInt rne_mask;
@@ -115,8 +114,7 @@ struct math_for<op::Div, LAYOUT> {
     using type = DivFloatMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Float ADD, SUB, RSUB, MUL or DIV over two Dest tiles into a third. dst_rounding_mode NearestEven narrows an
-// ADD / SUB / RSUB result to bf16 in software on a 16-bit Dest; DIV always rounds nearest-even there, as on BH.
+// Float ADD/SUB/RSUB/MUL/DIV of two Dest tiles into a third. 16-bit Dest: NearestEven rounds ADD/SUB/RSUB, DIV always.
 template <
     [[maybe_unused]] bool APPROXIMATION_MODE,
     BinaryOp BINOP,
@@ -181,8 +179,7 @@ inline void calculate_sfpu_binary(
     }
 }
 
-// Float compare math policy: (a OP b) ? 1.0f : 0.0f, OP one of SfpuType::eq/ne/lt/gt/le/ge. IEEE semantics: -0 and
-// +0 compare equal, a NaN operand makes every ordering and eq false and ne true.
+// Float compare math: (a OP b) ? 1.0f : 0.0f, IEEE semantics (-0 == +0; a NaN operand makes only ne true).
 template <SfpuType OP>
 struct CompFloatMath {
     static_assert(

@@ -19,8 +19,7 @@
 namespace ckernel {
 namespace sfpu {
 
-// Reverse-divide math policy, out = value / x, shared by Dest and SrcS. APPROXIMATION_MODE: LUT-only reciprocal.
-// IS_FP32: two Newton steps; false takes one and rounds the reciprocal to bf16. ROUNDING_MODE: Trunc / Floor of out.
+// Reverse-divide math: out = value / x. APPROXIMATION_MODE: LUT-only reciprocal; else two Newton steps (one for bf16).
 template <bool APPROXIMATION_MODE, bool IS_FP32, RoundingMode ROUNDING_MODE>
 struct RdivMath {
     using value_type = sfpi::vFloat;
@@ -65,8 +64,7 @@ struct math_for<op::Rdiv<APPROXIMATION_MODE, ROUNDING_MODE>, LAYOUT> {
     using type = RdivMath<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32, ROUNDING_MODE>;
 };
 
-// Reverse divide of a Dest span in place, out = value / x; value is the numerator as an fp32 bit pattern. Call
-// rdiv_init with the same APPROXIMATION_MODE first.
+// out = value / x over a Dest span in place; value is fp32 bits. Call rdiv_init with the same APPROXIMATION_MODE first.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,

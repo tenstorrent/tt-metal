@@ -17,8 +17,7 @@
 namespace ckernel {
 namespace sfpu {
 
-// The sfpi DataLayout of an InstrModLoadStore: UINT16 is U16; INT32 and INT32_2S_COMP are both raw I32 (SM32 would
-// make sfpi wrap every load and store in a sign-magnitude conversion).
+// INT32 and INT32_2S_COMP are both raw I32: SM32 would make sfpi convert sign-magnitude on every load and store.
 template <InstrModLoadStore INSTRUCTION_MODE>
 inline constexpr sfpi::DataLayout shift_layout() {
     return (INSTRUCTION_MODE == InstrModLoadStore::UINT16) ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32;
@@ -33,8 +32,7 @@ constexpr std::uint32_t dst_tile_size_sfpi = 32;
 // where `shift < 0 || shift >= 32` costs an SFPSETCC/SFPIADD/SFPCOMPC triple.
 constexpr int shift_out_of_range_mask = ~31;
 
-/** @brief Left shift math policy (inputs: value, amount), shared by Dest and SrcS. SIGN_MAGNITUDE_FORMAT
- *         (Int32 only) casts sign-magnitude operands and result around the shift. */
+/** @brief Left shift math policy (inputs: value, amount). SIGN_MAGNITUDE_FORMAT: sign-magnitude Int32 operands. */
 template <typename VALUE = sfpi::vInt, bool SIGN_MAGNITUDE_FORMAT = false>
 struct BinaryLeftShiftMath {
     static_assert(
@@ -97,8 +95,7 @@ inline void calculate_binary_left_shift(
         dst_index_in0, dst_index_in1, dst_index_out);
 }
 
-/** @brief Arithmetic right shift math policy (inputs: value, amount), shared by Dest and SrcS. SIGN_MAGNITUDE_FORMAT
- *         (Int32 only) casts sign-magnitude operands and result around the shift. */
+/** @brief Arithmetic right shift math policy (inputs: value, amount). SIGN_MAGNITUDE_FORMAT: sign-magnitude Int32. */
 template <typename VALUE = sfpi::vInt, bool SIGN_MAGNITUDE_FORMAT = false>
 struct BinaryRightShiftMath {
     static_assert(
@@ -164,8 +161,7 @@ inline void calculate_binary_right_shift(
         dst_index_in0, dst_index_in1, dst_index_out);
 }
 
-/** @brief Logical right shift math policy (inputs: value, amount), shared by Dest and SrcS. SIGN_MAGNITUDE_FORMAT
- *         (Int32 only) casts sign-magnitude operands and result around the shift. */
+/** @brief Logical right shift math policy (inputs: value, amount). SIGN_MAGNITUDE_FORMAT: sign-magnitude Int32. */
 template <typename VALUE = sfpi::vInt, bool SIGN_MAGNITUDE_FORMAT = false>
 struct LogicalRightShiftMath {
     static_assert(
@@ -231,8 +227,7 @@ inline void calculate_logical_right_shift(
         dst_index_in0, dst_index_in1, dst_index_out);
 }
 
-/** @brief Logical right shift math policy for UInt32 held as Int32 bits (inputs: value, amount); an amount outside
- *         [0, 32) shifts by 31. SIGN_MAGNITUDE_FORMAT casts sign-magnitude operands and result around the shift. */
+/** @brief Logical right shift math policy for UInt32 held as Int32 bits; an amount outside [0, 32) shifts by 31. */
 template <bool SIGN_MAGNITUDE_FORMAT = false>
 struct ClampedLogicalRightShiftMath {
     using value_type = sfpi::vInt;

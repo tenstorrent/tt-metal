@@ -18,8 +18,7 @@
 namespace ckernel {
 namespace sfpu {
 
-// Float compare with a scalar math policy, out = (x COMP value) ? 1.0 : 0.0; shared by Dest and SrcS. COMP is one of
-// SfpuType::unary_eq/ne/gt/lt/ge/le.
+// Float compare with a scalar math policy, out = (x COMP value) ? 1.0 : 0.0.
 template <SfpuType COMP>
 struct UnaryCompFloatMath {
     static_assert(

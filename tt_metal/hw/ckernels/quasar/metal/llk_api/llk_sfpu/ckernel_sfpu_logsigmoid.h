@@ -41,8 +41,7 @@ struct LogsigmoidMath {
         sfpi::vFloat d5;
     };
 
-    // d6..d8 are read from vConstFloatPrgm0..2, which other SFPU inits program too. Nothing may program
-    // them between this init and the rows (_init_reciprocal_, log_init and tanh_init do, among others).
+    // d6..d8 are in vConstFloatPrgm0..2: no init that programs them (reciprocal, log, tanh) may run before the rows.
     static void init_op() {
         sfpi::vConstFloatPrgm0 = LOGSIGMOID_D6;
         sfpi::vConstFloatPrgm1 = LOGSIGMOID_D7;
@@ -87,8 +86,7 @@ struct math_for<op::Logsigmoid, LAYOUT> {
     using type = LogsigmoidMath;
 };
 
-// Logsigmoid of Dest tile in0 = x with in1 = exp(-x). Call logsigmoid_init first, and again after any other SFPU init.
-// Own loop: it has no unroll pragma.
+// Logsigmoid of Dest tile in0 = x with in1 = exp(-x); call logsigmoid_init first, and again after any other SFPU init.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_logsigmoid(
     const std::uint32_t dst_index_in0,  // Index for input (x)

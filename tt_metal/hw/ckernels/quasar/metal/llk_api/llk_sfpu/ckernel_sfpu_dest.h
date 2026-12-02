@@ -54,13 +54,7 @@ constexpr sfpi::DataLayout dest_layout() {
     }
 }
 
-/**
- * @brief CRTP base of a Dest op with ARITY inputs: init() and run(). Op supplies calculate(), tile_shape and
- *        optionally init_op().
- *
- * @tparam Op: The op type deriving from this base.
- * @tparam ARITY: Number of inputs, values = <0/1/2>
- */
+/** @brief CRTP base of a Dest op with ARITY (0/1/2) inputs. Op has calculate(), tile_shape and optionally init_op(). */
 template <typename Op, int ARITY>
 struct SfpuDestOpBase {
     static_assert(ARITY >= 0 && ARITY <= 2, "Dest has no walk for an SFPU op with this many inputs");
@@ -80,13 +74,7 @@ struct SfpuDestOpCommon {
 /** @brief A Dest op that works on one tile: run(dst_index, vector_mode, params...). */
 template <typename Op>
 struct SfpuDestOpOneTile : SfpuDestOpCommon<Op> {
-    /**
-     * @brief Check the Dest index and vector mode, then run Op on one Dest tile, in place; vector_mode selects the
-     *        faces. params are the op's run-time values, handed to Op::calculate(params...).
-     *
-     * @tparam DST_SYNC: Dest sync mode; with DST_ACCUM it bounds the tile index.
-     * @tparam DST_ACCUM: True for a 32-bit Dest.
-     */
+    /** @brief Check the Dest index and vector mode, then run Op on one Dest tile in place. */
     template <DstSync DST_SYNC, bool DST_ACCUM, typename... Params>
     static void run(const DstIndex dst_index, const VectorMode vector_mode = VectorMode::RC, const Params... params) {
         const std::uint32_t index = static_cast<std::uint32_t>(dst_index);
@@ -112,10 +100,7 @@ struct SfpuDestOpBase<Op, 1> : SfpuDestOpOneTile<Op> {};
 
 template <typename Op>
 struct SfpuDestOpBase<Op, 2> : SfpuDestOpCommon<Op> {
-    /**
-     * @brief The two-input form of @ref SfpuDestOpOneTile<Op>::run: two Dest tiles into a third (the output may be
-     *        one of the inputs).
-     */
+    /** @brief Run Op on two Dest tiles into a third; the output may be one of the inputs. */
     template <DstSync DST_SYNC, bool DST_ACCUM, typename... Params>
     static void run(
         const DstIndex dst_index_in0,
@@ -246,21 +231,7 @@ struct DestLoop<2, MATH, LAYOUT, OUT_LAYOUT, ITERATIONS, TILE_SHAPE> {
 
 }  // namespace detail
 
-/**
- * @brief Dest op type: out = MATH(inputs...) over one face of each tile, for any math policy.
- *
- * No input and one input run on one tile: run(dst_index). Two inputs take tile indices: run(in0, in1, out). The
- * op's run-time values follow: run(..., vector_mode, params...) and calculate(..., params...) hand them to
- * MATH::setup(params...). init() calls MATH::init_op() when the math has one. An op specializes this type next to
- * its math for a tuned loop.
- *
- * @tparam MATH: Math policy; MATH::value_type is the vector type its inputs load into.
- * @tparam LAYOUT: SFPLOAD format of the input tiles.
- * @tparam ITERATIONS: Number of SFPI rows per face.
- * @tparam TILE_SHAPE: Dest tile shape the indices are measured in.
- * @tparam OUT_LAYOUT: SFPSTORE format of the result; MATH::apply returns the vector type it stores from.
- * @note Call init() once before the first run() or calculate() of the op.
- */
+/** @brief Dest op type: out = MATH(inputs...) over one face of each tile; specialize it for a tuned loop. */
 template <
     typename MATH,
     sfpi::DataLayout LAYOUT,
@@ -282,15 +253,7 @@ struct SfpuDestOp : SfpuDestOpBase<SfpuDestOp<MATH, LAYOUT, ITERATIONS, TILE_SHA
     }
 };
 
-/**
- * @brief The Dest op type of an op tag on a layout. The result is stored with @ref op_out_layout of the op.
- *
- * @tparam OP: Op tag (ckernel::op).
- * @tparam LAYOUT: Math layout of the input tiles, see @ref dest_layout.
- * @tparam ITERATIONS: Number of SFPI rows per face.
- * @tparam TILE_SHAPE: Dest tile shape the indices are measured in.
- * @note SM32 tiles are loaded and stored as I32 (raw); their math converts to and from sign-magnitude.
- */
+/** @brief The Dest op type of an op tag on a layout. SM32 tiles load and store as I32 (raw); their math converts. */
 template <
     typename OP,
     sfpi::DataLayout LAYOUT,

@@ -17,8 +17,7 @@
 
 namespace ckernel::sfpu {
 
-// Programs ADDR_MOD_6 = {dest.incr = 2 * SFP_ROWS}, two sfpi rows per body of calculate_hardshrink. ADDR_MOD_6 is
-// shared: call this after any other init that programs it.
+// Programs ADDR_MOD_6 (two sfpi rows per store). It is shared: call this after any other init that programs it.
 inline void hardshrink_init() {
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2 * ckernel::math::SFP_ROWS}}.set(ADDR_MOD_6);
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
@@ -29,10 +28,8 @@ inline constexpr std::uint32_t hardshrink_bf16_param0_bits = 0x3f000000u;
 // Whether BF16 DEST runs the generated hardshrink kernel as one call over the whole tile.
 inline constexpr bool hardshrink_bf16_whole_tile = false;
 
-// Hardshrink math policy, out = x if |x| > lambda, else 0; shared by Dest and SrcS. IN_PLACE: the output operand is
-// the input operand, so the lanes above lambda already hold x and are not stored; false stores x to every lane
-// first. ROWS: rows one apply() covers, 1 or 2; a row pair (the in-place Dest loop) is loaded before its first
-// compare and only its second store may advance Dest. apply() is the operand form: 0 is stored under the condition.
+// Hardshrink math: out = x if |x| > lambda, else 0. IN_PLACE: lanes above lambda already hold x and are not stored.
+// ROWS == 2 (in-place Dest loop): the pair is loaded before its first compare; only its second store may advance Dest.
 template <bool IN_PLACE, int ROWS>
 struct HardshrinkMath {
     static_assert(ROWS == 1 || (ROWS == 2 && IN_PLACE), "one row, or the in-place row pair of the Dest loop");
@@ -44,17 +41,12 @@ struct HardshrinkMath {
         sfpi::vFloat lambda;
     };
 
-    // param0 contains lambda as FP32 bits. For BF16 inputs, the host pre-rounds
-    // lambda to BF16 precision (then re-expands to FP32) so that FP32→FP19b
-    // truncation on SFPU preserves the BF16 value exactly. For FP32 inputs,
-    // lambda is passed as full FP32, so both input and lambda undergo the same
-    // FP32→FP19b truncation, keeping comparisons consistent.
+    // param0 is lambda as FP32 bits; for BF16 inputs the host pre-rounds it so FP32->FP19b truncation keeps it exact.
     sfpi_inline static Setup setup(const std::uint32_t param0) { return {Converter::as_float(param0)}; }
 
     template <typename Input, typename Output>
     sfpi_inline static void apply(const Setup& setup, const Input& input, const Output& output, const int index) {
-        // Hardshrink(x, λ) = x if |x| > λ, else 0
-        // Single comparison using abs: setsgn(v, 0) clears sign bit
+        // Single comparison on |x|: setsgn(v, 0) clears the sign bit.
         if constexpr (ROWS == 2) {
             sfpi::vFloat v0 = input.load(index);
             sfpi::vFloat v1 = input.load(index + 1);
@@ -82,8 +74,7 @@ struct math_for<op::Hardshrink, LAYOUT> {
     using type = HardshrinkMath<false /*IN_PLACE*/, 1 /*ROWS*/>;
 };
 
-// Hardshrink over ITERATIONS (even) Dest rows in place; param0 is lambda as an fp32 bit pattern. Call
-// hardshrink_init first: the second store of each row pair advances Dest through ADDR_MOD_6.
+// Hardshrink over ITERATIONS (even) Dest rows in place; param0 is lambda as fp32 bits. Call hardshrink_init first.
 template <
     bool APPROXIMATION_MODE,
     int ITERATIONS,

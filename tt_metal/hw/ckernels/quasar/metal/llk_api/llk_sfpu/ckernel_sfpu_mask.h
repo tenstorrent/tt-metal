@@ -22,8 +22,7 @@ namespace sfpu {
 
 inline void mask_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
-// Float mask math policy (inputs: data, mask), out = fill (+inf for POSINF, else 0) where mask == 0, else data; shared
-// by Dest and SrcS. IN_PLACE: the output is the data operand, so the data is neither loaded nor stored. Operand form.
+// Float mask math policy (inputs: data, mask): fill (+inf for POSINF, else 0) where mask == 0, else data.
 template <bool POSINF, bool IN_PLACE>
 struct MaskFloatMath {
     using value_type = sfpi::vFloat;
@@ -41,8 +40,7 @@ struct MaskFloatMath {
     }
 };
 
-// Int32 mask math policy (inputs: data, mask), out = 0 where mask == 0, else data; shared by Dest and SrcS. IN_PLACE as
-// in MaskFloatMath. SIGN_MAGNITUDE_FORMAT casts the mask to 2's complement before the zero test. Operand form.
+// Int32 mask math policy (inputs: data, mask): 0 where mask == 0, else data.
 template <bool IN_PLACE, bool SIGN_MAGNITUDE_FORMAT = false>
 struct MaskIntMath {
     using value_type = sfpi::vInt;
@@ -91,8 +89,7 @@ inline void calculate_int_mask() {
     }
 }
 
-// Math of op::Mask on Dest and SrcS (inputs: data, mask), three separate tiles: float layouts, I32 (two's complement
-// mask) and SM32 (sign-magnitude mask).
+// Math of op::Mask (inputs: data, mask): float layouts, I32 (two's-complement mask) and SM32 (sign-magnitude mask).
 template <sfpi::DataLayout LAYOUT>
 struct math_for<op::Mask, LAYOUT> {
     using type = std::conditional_t<

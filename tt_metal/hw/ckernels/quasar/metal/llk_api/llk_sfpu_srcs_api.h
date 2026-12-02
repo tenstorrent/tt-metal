@@ -15,16 +15,8 @@
 #include "llk_sfpu/ckernel_sfpu_srcs.h"
 #include "llk_srcs.h"
 
-// SrcS SFPU pipeline: UNP_S -> SrcS -> SFPU -> PACK1 -> L1, on the ISOLATE_SFPU TRISC.
-// SrcS index convention: inputs in the first slice (SFPU_SRCS_BASE_ADDR) and, for binary ops, the
-// second (SFPU_SRCS_BASE_ADDR + YDIM); result in the third (SFPU_SRCS_BASE_ADDR + 2 * YDIM), also for
-// an op with no input tile, which neither configures nor issues UNP_S. A
-// 32x32 tile spans slice_count(mode) slices, each YDIM >> 1 SFPU rows (SFP_ROWS == 2).
-//
-// Unary drives UNP_S from the auto-loop: one UNPACR2 per tile, replayed in HW. Issuing one per
-// slice instead deadlocks the instruction buffer at 16 slices (32-bit SrcS). Binary has to issue
-// per slice (auto-loop cannot alternate descriptors, tt-llk #1635) so it bakes both ids into a MOP.
-// Either way this is one UNP_S engine with two table rows, not UNP_A+UNP_B.
+// SrcS slices: inputs in the first and (binary) second, result in the third. Unary unpacks one UNPACR2 per tile by the
+// auto-loop (one per slice deadlocks the instruction buffer at 16 slices); binary issues per slice (tt-llk #1635).
 
 /** @brief Point the buffer descriptor BFD_ID of the SrcS pipeline at an L1 buffer. */
 template <std::uint8_t BFD_ID>
@@ -37,12 +29,7 @@ inline void llk_sfpu_srcs_set_l1(
     ckernel::trisc::program_bfd<BFD_ID>(slice_shape, l1_addr_16B, static_cast<std::uint32_t>(l1_format));
 }
 
-/**
- * @brief Configure the unary SrcS SFPU pipeline: unpack (UNP_S), pack (PACK1) and SFPU.
- *
- * @param srcs_in_format: SrcS format the unpacker writes; selects 32-bit SrcS mode.
- * @param srcs_out_format: SrcS format the packer reads; same width as srcs_in_format.
- */
+/** @brief Configure the unary SrcS SFPU pipeline: unpack (UNP_S), pack (PACK1) and SFPU. */
 inline void llk_sfpu_srcs_unary_configure(const DataFormat srcs_in_format, const DataFormat srcs_out_format) {
     const bool srcs_32bit_mode = ckernel::trisc::_is_srcs_32bit_mode_(srcs_in_format);
     _llk_unpack_configure_unary_<p_unpacr::UNP_S>(srcs_in_format);
@@ -52,12 +39,7 @@ inline void llk_sfpu_srcs_unary_configure(const DataFormat srcs_in_format, const
     _llk_math_eltwise_sfpu_init_();
 }
 
-/**
- * @brief Configure the binary SrcS SFPU pipeline: unpack (UNP_S), pack (PACK1) and SFPU.
- *
- * @param srcs_in_format: SrcS format the unpacker writes; selects 32-bit SrcS mode.
- * @param srcs_out_format: SrcS format the packer reads; same width as srcs_in_format.
- */
+/** @brief Configure the binary SrcS SFPU pipeline: unpack (UNP_S), pack (PACK1) and SFPU. */
 inline void llk_sfpu_srcs_binary_configure(const DataFormat srcs_in_format, const DataFormat srcs_out_format) {
     const bool srcs_32bit_mode = ckernel::trisc::_is_srcs_32bit_mode_(srcs_in_format);
     _llk_unpack_configure_unary_<p_unpacr::UNP_S>(srcs_in_format);

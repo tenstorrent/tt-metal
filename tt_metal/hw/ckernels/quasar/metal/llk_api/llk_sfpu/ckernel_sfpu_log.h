@@ -128,8 +128,8 @@ sfpi_inline sfpi::vFloat calculate_log_body(
     return result;
 }
 
-// Log math policy (natural log, log with base, log2), shared by Dest and SrcS. With HAS_BASE_SCALING, setup() programs
-// vConstFloatPrgm3, which is LREG11: it holds the base scale instead of -1.0 until _init_sfpu_config_reg_ runs again.
+// Log math (natural, with base, log2). With HAS_BASE_SCALING, setup() programs vConstFloatPrgm3 (LREG11): it holds the
+// base scale instead of -1.0 until _init_sfpu_config_reg_ runs again.
 template <bool FAST_APPROX, bool HAS_BASE_SCALING, bool IS_FP32, bool IS_BASE_TWO = false>
 struct LogMath {
     using value_type = sfpi::vFloat;
@@ -183,8 +183,7 @@ struct LogMath {
     }
 };
 
-// Math of op::Log, op::LogWithBase and op::Log2 on Dest and SrcS: the fp32 polynomial on the F32 layout, else the
-// bfloat16 one. LogWithBase and Log2 take 1 / ln(base) as an fp32 bit pattern.
+// Math of op::Log, op::LogWithBase and op::Log2: the fp32 polynomial on the F32 layout, else the bfloat16 one.
 template <bool FAST_APPROX, sfpi::DataLayout LAYOUT>
 struct math_for<op::Log<FAST_APPROX>, LAYOUT> {
     using type = LogMath<FAST_APPROX, false /*HAS_BASE_SCALING*/, LAYOUT == sfpi::DataLayout::F32>;
@@ -198,8 +197,7 @@ struct math_for<op::Log2<FAST_APPROX>, LAYOUT> {
     using type = LogMath<FAST_APPROX, true /*HAS_BASE_SCALING*/, LAYOUT == sfpi::DataLayout::F32, true /*IS_BASE_TWO*/>;
 };
 
-// Log of a Dest span in place; log_base_scale_factor is 1 / ln(base) as an fp32 bit pattern, unused without
-// HAS_BASE_SCALING. Call log_init first.
+// Log of a Dest span in place; log_base_scale_factor is 1 / ln(base) as fp32 bits. Call log_init first.
 template <
     bool APPROXIMATION_MODE,
     bool FAST_APPROX,

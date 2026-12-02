@@ -211,8 +211,7 @@ struct math_for<op::Expm1, LAYOUT> {
     using type = Expm1Math<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Expm1 of a Dest span in place; call expm1_init with the same is_fp32_dest_acc_en first. Own loop: it is not
-// unrolled, the shared Dest loop is.
+// Expm1 of a Dest span in place; call expm1_init with the same is_fp32_dest_acc_en first. Own loop: not unrolled.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,

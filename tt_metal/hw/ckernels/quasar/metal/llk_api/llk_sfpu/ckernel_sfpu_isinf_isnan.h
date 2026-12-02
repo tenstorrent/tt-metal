@@ -18,8 +18,7 @@
 
 namespace ckernel::sfpu {
 
-// Programs ADDR_MOD_6 = {dest.incr = 2}, one SFPU row pair per store of _calculate_sfpu_isinf_isnan_. ADDR_MOD_6 is
-// shared: call this after any other init that programs it.
+// Programs ADDR_MOD_6 = {dest.incr = 2}; ADDR_MOD_6 is shared, so call this after any other init that programs it.
 inline void isinf_isnan_init() {
     addr_mod_t{
         .srca = {.incr = 0},
@@ -29,8 +28,7 @@ inline void isinf_isnan_init() {
         .set(ADDR_MOD_6);
 }
 
-// isinf / isposinf / isneginf / isnan / isfinite math policy, shared by Dest and SrcS: the fp32 bits against one bound,
-// |v| == +inf, v == +inf, v == -inf, |v| > +inf, |v| <= max finite. apply() is the operand form: 0.0, then 1.0.
+// isinf / isposinf / isneginf / isnan / isfinite math policy: compares the fp32 bits against one bound.
 template <SfpuType operation>
 struct IsinfIsnanMath {
     static_assert(

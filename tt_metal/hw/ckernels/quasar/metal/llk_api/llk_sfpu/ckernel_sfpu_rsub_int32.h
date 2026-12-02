@@ -16,8 +16,7 @@
 
 namespace ckernel::sfpu {
 
-/** @brief Integer reverse-subtract math policy, out = b - a in two's complement; SIGN_MAGNITUDE_FORMAT (Int32 only)
- *         casts sign-magnitude operands and result around the subtract. Shared by Dest and SrcS. */
+/** @brief Integer reverse-subtract math policy, out = b - a in two's complement; SIGN_MAGNITUDE_FORMAT: Int32 only. */
 template <typename VALUE = sfpi::vInt, bool SIGN_MAGNITUDE_FORMAT = false>
 struct RsubIntMath {
     static_assert(
@@ -61,8 +60,7 @@ inline void calculate_rsub_int(
         dst_index_in0, dst_index_in1, dst_index_out);
 }
 
-/** @brief Int32 reverse subtract from a scalar math policy, out = scalar - x in two's complement;
- *         SIGN_MAGNITUDE_FORMAT casts a sign-magnitude operand and result, the scalar stays two's complement. */
+/** @brief Int32 reverse subtract from a scalar, out = scalar - x; the scalar is always two's complement. */
 template <bool SIGN_MAGNITUDE_FORMAT = false>
 struct RsubScalarIntMath {
     using value_type = sfpi::vInt;

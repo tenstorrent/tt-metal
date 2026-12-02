@@ -18,11 +18,7 @@
 namespace ckernel {
 namespace sfpu {
 
-/**
- * @brief Float ADD math policy, shared by Dest and SrcS.
- *
- * @tparam ROUND_TO_BF16: Round the sum to bf16 (nearest even) in software; SFPSTORE to a 16-bit register truncates.
- */
+/** @brief Float ADD math policy; ROUND_TO_BF16 rounds to nearest even in software, a 16-bit SFPSTORE truncates. */
 template <bool ROUND_TO_BF16 = false>
 struct AddFloatMath {
     using value_type = sfpi::vFloat;

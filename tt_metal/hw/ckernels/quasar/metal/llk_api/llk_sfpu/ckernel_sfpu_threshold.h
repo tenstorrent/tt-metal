@@ -27,8 +27,7 @@ inline void threshold_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
 }
 
-// Threshold math policy, out = value where x <= threshold, else x; shared by Dest and SrcS. IN_PLACE: the output is
-// the input, so only the replaced lanes are stored. ROWS = 2 is the in-place row pair of the Dest loop.
+// Threshold math policy: out = value where x <= threshold, else x. IN_PLACE stores only the replaced lanes.
 template <bool IN_PLACE, int ROWS>
 struct ThresholdMath {
     static_assert(ROWS == 1 || (ROWS == 2 && IN_PLACE), "one row, or the in-place row pair of the Dest loop");
@@ -73,8 +72,7 @@ struct math_for<op::Threshold, LAYOUT> {
     using type = ThresholdMath<false /*IN_PLACE*/, 1 /*ROWS*/>;
 };
 
-// Replaces every Dest value <= threshold with value, in place, two rows per step (ITERATIONS even); T is float or
-// fp32 bits. Call threshold_init first: the second store of a row pair advances Dest through ADDR_MOD_6.
+// Replaces every Dest value <= threshold with value, in place, two rows per step. Call threshold_init first.
 template <bool APPROXIMATION_MODE, int ITERATIONS, typename T, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void _calculate_threshold_(T threshold, T value) {
     static_assert(is_supported_threshold_type_v<T>, "Type T must be either float or uint32_t");

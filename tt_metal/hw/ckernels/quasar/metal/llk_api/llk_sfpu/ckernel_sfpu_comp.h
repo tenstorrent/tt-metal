@@ -48,13 +48,8 @@ inline constexpr bool _zero_comp_tests_negative_() {
     return COMP_MODE == SfpuType::less_than_zero || COMP_MODE == SfpuType::greater_than_equal_zero;
 }
 
-// Lanes of v (the element's raw word) that receive the written, non-default result of COMP_MODE; neg_zero is
-// 0x80000000 in every lane, read only by the strict-negative modes. gtez / ltez return their strict complement
-// (ltz / gtz): the loop defaults those lanes to 1 and writes 0.
-// Every format has its sign in bit 31, so zero is the two words +0 and -0, and -0 is INT32_MIN to an integer compare.
-// The magnitude must come from clearing the sign (SFPSETSGN), not abs(vInt): two's-complement abs leaves -0 nonzero.
-// The compares must stay integer ones: a float compare misreads an Int32 whose magnitude is a NaN pattern; a float
-// NaN is therefore signed like any other element (tt-metal#55273 tracks returning 0 for it).
+// Lanes of v (the raw word) that get the non-default result of COMP_MODE; neg_zero is 0x80000000 in every lane.
+// -0 is INT32_MIN: take the magnitude with SFPSETSGN, not abs(vInt). Integer compares: an Int32 can be a NaN pattern.
 template <SfpuType COMP_MODE>
 inline __attribute__((always_inline)) sfpi::vBool _zero_comp_pred_(sfpi::vInt v, [[maybe_unused]] sfpi::vInt neg_zero) {
     static_assert(
@@ -82,15 +77,13 @@ inline __attribute__((always_inline)) sfpi::vBool _zero_comp_pred_(sfpi::vInt v,
     }
 }
 
-// Whether COMP_MODE defaults the result to 1 and writes 0 on its predicate: gtez / ltez, the lane-wise complements
-// of ltz / gtz. One SFPU op fewer than an OR-combine; +0 and -0 are in neither strict set, so they keep the 1.
+// True for gtez / ltez: the result defaults to 1 and 0 is written on ltz / gtz, one SFPU op fewer than an OR-combine.
 template <SfpuType COMP_MODE>
 inline constexpr bool _zero_comp_writes_zero_() {
     return COMP_MODE == SfpuType::greater_than_equal_zero || COMP_MODE == SfpuType::less_than_equal_zero;
 }
 
-// Programs ADDR_MOD_6 (dest.incr=2), on which the last store of a calculate_zero_comp row advances Dest. Call once
-// after _llk_math_eltwise_sfpu_init_.
+// Programs ADDR_MOD_6 (dest.incr=2): the last store of a row advances Dest. Call after _llk_math_eltwise_sfpu_init_.
 inline void init_zero_comp() {
     addr_mod_t{
         .srca = {.incr = 0},
@@ -100,8 +93,7 @@ inline void init_zero_comp() {
         .set(ADDR_MOD_6);
 }
 
-// Comparison-to-zero math policy: 1 where the element satisfies COMP_MODE, else 0, in the encoding of VALUE (0.0f /
-// 1.0f for vFloat, integer 0 / 1 otherwise). Operand form: stores the default to every lane, then the other result.
+// Comparison-to-zero math policy: 1 where the element satisfies COMP_MODE, else 0, in the encoding of VALUE.
 template <SfpuType COMP_MODE, typename VALUE>
 struct ZeroCompMath {
     using value_type = VALUE;
@@ -143,8 +135,7 @@ struct ZeroCompMath {
     }
 };
 
-// Comparison-to-zero of a Dest span in place, written as 1 / 0 in FMT's encoding; call init_zero_comp first.
-// FMT: Int32 / Int16 / Int8 / UInt16 / UInt8, or Float32 for every float width (LAYOUT then names the width).
+// Comparison-to-zero of a Dest span in place; call init_zero_comp first. FMT is Float32 for every float width.
 template <
     bool APPROXIMATION_MODE,
     DataFormat FMT,
@@ -163,8 +154,7 @@ inline void calculate_zero_comp() {
     using traits = zero_comp_traits<FMT>;
     static_assert(LAYOUT == sfpi::DataLayout::Default || traits::is_float, "LAYOUT applies to Float32 FMT only.");
 
-    // The layout and the vector type FMT loads and stores as. The 8-bit formats have no sfpi container:
-    // UInt8 moves as vInt, the sign-magnitude Int8 as vSMag, neither converted to or from 2's complement.
+    // The 8-bit formats have no sfpi container: UInt8 moves as vInt, sign-magnitude Int8 as vSMag, neither converted.
     constexpr sfpi::DataLayout layout = FMT == DataFormat::UInt8    ? sfpi::DataLayout::U8
                                         : FMT == DataFormat::Int8   ? sfpi::DataLayout::SM8
                                         : traits::is_float          ? LAYOUT
@@ -250,8 +240,7 @@ inline __attribute__((always_inline)) sfpi::vInt _int32_scalar_comp_(sfpi::vInt 
     return result;
 }
 
-// Int32 compare against a scalar math policy: (x OP scalar) ? 1 : 0. A sign-magnitude operand is cast to two's
-// complement first; the scalar is two's complement, and the result, 0 or 1, is the same word in both encodings.
+// Int32 compare against a two's-complement scalar: (x OP scalar) ? 1 : 0; a sign-magnitude operand is cast first.
 template <SfpuType COMP_MODE, bool SIGN_MAGNITUDE_FORMAT = false>
 struct CompUnaryIntMath {
     using value_type = sfpi::vInt;
@@ -315,8 +304,7 @@ struct CompIntZeroMath {
     }
 };
 
-// Math of op::ZeroComp on Dest and SrcS: ZeroCompMath on float layouts and on SM32, whose words its predicate reads
-// as they are; two's-complement I32 takes CompIntZeroMath.
+// Math of op::ZeroComp: ZeroCompMath on float layouts and SM32, CompIntZeroMath on two's-complement I32.
 template <SfpuType COMP_MODE, sfpi::DataLayout LAYOUT>
 struct math_for<op::ZeroComp<COMP_MODE>, LAYOUT> {
     using type = std::conditional_t<
@@ -340,8 +328,7 @@ struct math_for<op::CompIntZero<COMP_MODE>, LAYOUT> {
         NoMath>;
 };
 
-// Two's-complement Int32 comparison-to-zero of a Dest span, written as 1 / 0: {eqz,nez,gtz,gez,ltz,lez}_tile_int32.
-// The counterpart of calculate_zero_comp, whose integer path reads sign-magnitude.
+// Two's-complement Int32 comparison-to-zero of a Dest span, as 1 / 0; calculate_zero_comp reads sign-magnitude.
 template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
 inline void calculate_comp_int() {
     SfpuDestOp<CompIntZeroMath<COMP_MODE>, sfpi::DataLayout::I32, ITERATIONS>::calculate();

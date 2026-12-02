@@ -46,8 +46,7 @@ struct UnaryMaxMinFloatMath {
     }
 };
 
-// Int32 max(x, value) or min(x, value) math policy, one SFPSWAP per row; shared by Dest and SrcS.
-// SIGN_MAGNITUDE_FORMAT: operand and result are sign-magnitude, cast to two's complement around the compare.
+// Int32 max / min(x, value) math, one SFPSWAP per row. SIGN_MAGNITUDE_FORMAT casts to two's complement around it.
 template <bool IS_MAX_OP, bool SIGN_MAGNITUDE_FORMAT = false>
 struct UnaryMaxMinIntMath {
     using value_type = sfpi::vInt;
@@ -102,9 +101,7 @@ struct math_for<op::UnaryMin, LAYOUT> {
         UnaryMaxMinFloatMath<false /*IS_MAX_OP*/>>;
 };
 
-// out = max(x, value) or min(x, value) over a Dest span, in place. FMT Int32 takes the integer path (value: a
-// two's-complement int32), any float format the fp32 path (value: fp32 bits); LAYOUT applies to float FMT only.
-// sfpi >= 7.83 picks the SFPSWAP compare from the vector type: fp32 for vFloat, two's-complement int32 for vInt.
+// max / min(x, value) over a Dest span in place; value is a two's-complement int32 for FMT Int32, else fp32 bits.
 // No SFPNOP after SFPSWAP: SFPSWAP always stalls the next SFPU instruction (TEN-4581).
 template <
     bool IS_MAX_OP,

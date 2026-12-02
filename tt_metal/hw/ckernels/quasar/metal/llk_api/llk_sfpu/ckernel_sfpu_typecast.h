@@ -195,8 +195,7 @@ sfpi_inline _typecast_value_t_<DST_FMT> _typecast_convert_(_typecast_value_t_<SR
     }
 }
 
-// Typecast math policy from SRC_FMT to DST_FMT, shared by Dest and SrcS. SIGN_MAGNITUDE_FORMAT: an Int32 endpoint is
-// sign-magnitude in its register (SrcS, or Dest after the FPU); otherwise it is two's complement and is cast.
+// Typecast math policy. SIGN_MAGNITUDE_FORMAT: an Int32 endpoint is sign-magnitude (SrcS, or Dest after the FPU).
 template <DataFormat SRC_FMT, DataFormat DST_FMT, bool SIGN_MAGNITUDE_FORMAT = false>
 struct TypecastMath {
     using value_type = _typecast_value_t_<SRC_FMT>;

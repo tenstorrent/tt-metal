@@ -91,8 +91,7 @@ struct FracMath {
     }
 };
 
-// The bodies for callers that wrap them in their own sfpi code (rdiv, binary fmod, binary remainder): each
-// call creates its own constant. LOAD_K23: accepted and ignored.
+// Bodies for callers that wrap them in their own sfpi code (rdiv, binary fmod, binary remainder). LOAD_K23 is ignored.
 template <bool LOAD_K23 = true>
 sfpi_inline sfpi::vFloat _trunc_body_(sfpi::vFloat val) {
     return TruncMath::apply(TruncMath::setup(), val);

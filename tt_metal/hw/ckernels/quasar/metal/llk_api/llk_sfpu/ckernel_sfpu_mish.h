@@ -64,10 +64,8 @@ sfpi_inline sfpi::vFloat _mish_exp_fp32_(const sfpi::vFloat a) {
     return y;
 }
 
-// Mish math policy, shared by Dest and SrcS: mish(x) = x * tanh(softplus(x)). With u = exp(x), n = u (u + 2) and
-// d = (1 + u)^2 + 1 = n + 2, tanh(softplus(x)) = n / d = 1 - 2 / d. x >= 0 takes x * (1 - 2 / d), which avoids
-// cancellation for large x, where the reciprocal's error would be scaled by x; x < 0 takes x * (n / d). Both forms are
-// computed and selected by sign, and x >= 8 returns x.
+// Mish math policy: x * tanh(softplus(x)) = x * n / d = x * (1 - 2 / d), with u = exp(x), n = u (u + 2), d = n + 2.
+// x >= 0 takes x * (1 - 2 / d) to avoid cancellation for large x, x < 0 takes x * (n / d); x >= 8 returns x.
 template <bool APPROXIMATION_MODE, bool IS_FP32>
 struct MishMath {
     using value_type = sfpi::vFloat;

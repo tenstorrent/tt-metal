@@ -32,10 +32,7 @@ namespace sfpu {
 // Constants 0.5 and 1.0 are exactly representable in IEEE 754.
 // Clamping to [0, 1] gives exact boundary values (0 or 1),
 // so the final multiply produces exact 0 or exact x at transitions.
-// Hardmish math policy, shared by Dest and SrcS. IS_FP32: 32-bit register, the result is stored as it is; else a
-// DEST_16BIT_FORMAT Float16_b result is rounded to bf16 nearest-even. ROWS: rows one apply() covers, 1 or 2; a row
-// pair (the Dest loop) runs its statements interleaved and only its second store may advance Dest. apply() is the
-// operand form: a row pair loads and stores two rows.
+// Hardmish math policy; a Float16_b result is rounded to bf16. ROWS == 2 (the Dest loop) interleaves a row pair.
 template <bool IS_FP32, DataFormat DEST_16BIT_FORMAT, int ROWS>
 struct HardmishMath {
     static_assert(ROWS == 1 || ROWS == 2, "one row, or the row pair of the Dest loop");
@@ -48,8 +45,7 @@ struct HardmishMath {
     template <typename Input, typename Output>
     sfpi_inline static void apply(const Input& input, const Output& output, const int index) {
         if constexpr (ROWS == 2) {
-            // Each row's MAD -> clamp (2x SFPSWAP) -> MUL chain is serial: the other row's statement fills
-            // its dependency stall.
+            // The row chain MAD -> clamp (2x SFPSWAP) -> MUL is serial: the other row's statement fills its stall.
             sfpi::vFloat x0 = input.load(index);
             sfpi::vFloat x1 = input.load(index + 1);
             sfpi::vFloat scale0 = x0 * sfpi::vConstFloatPrgm0 + 1.0f;
@@ -88,8 +84,7 @@ inline void hardmish_init() {
     HardmishMath<false /*IS_FP32*/, DataFormat::Float16_b, 1 /*ROWS*/>::init_op();
 }
 
-// hardmish(x) on ITERATIONS (even) Dest rows in place, two rows per iteration (HardmishMath with ROWS == 2). Call
-// hardmish_init first: this reads 0.5 from vConstFloatPrgm0 and advances Dest through ADDR_MOD_6.
+// hardmish(x) on Dest in place, two rows per iteration (ITERATIONS even). Call hardmish_init first.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,

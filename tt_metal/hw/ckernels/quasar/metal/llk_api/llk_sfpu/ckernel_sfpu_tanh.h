@@ -17,8 +17,7 @@
 namespace ckernel {
 namespace sfpu {
 
-// Blackhole's SFPI tanh polynomial and its init (softcap and situ_glu call them), copied from the
-// Blackhole metal ckernel_sfpu_tanh.h; Quasar's calculate_tanh is the SFPNONLINEAR one below.
+// Blackhole's SFPI tanh polynomial and its init (softcap and situ_glu call them); calculate_tanh uses SFPNONLINEAR.
 // tanh(x): t = 0.5*expm1(abs(2*x)); sgn(x) * t / (t + 1)
 // val * (0.999004364013671875 + val * (3.0897438526153564453125e-2 + val * (-0.4890659749507904052734375 + val *
 // (0.281917631626129150390625 + val * (-6.6649019718170166015625e-2 + val *

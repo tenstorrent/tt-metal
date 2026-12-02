@@ -101,8 +101,7 @@ inline void _calculate_fill_bitcast_(const std::uint32_t value_bit_mask) {
     SfpuDestOp<FillBitcastMath, LAYOUT, ITERATIONS>::calculate(value_bit_mask);
 }
 
-// Math of op::Fill on Dest and SrcS: a float value on a float layout, a two's-complement integer on I32, SM32
-// (stored sign-magnitude) and U16 (its low 16 bits).
+// Math of op::Fill: a float on a float layout, an integer on I32, SM32 (stored sign-magnitude) and U16 (low 16 bits).
 template <sfpi::DataLayout LAYOUT>
 struct math_for<op::Fill, LAYOUT> {
     using type = std::conditional_t<

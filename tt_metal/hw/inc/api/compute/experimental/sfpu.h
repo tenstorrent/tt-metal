@@ -2,10 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Quasar SFPU compute API: SfpuOp<OP, REG, TILES...> names one op, the route it runs on and the tiles it works on; its
-// functions run it. The tile formats come from TILES at compile time. Call init() before the per-tile calls, and
-// again after any other SFPU init. An op's run-time values (clamp bounds, a fill value) are the last arguments of
-// tile(), in the order the op tag lists them.
+// Quasar SFPU compute API: SfpuOp<OP, REG, TILES...> names one op, its route and its tiles; its functions run it.
 
 #pragma once
 
@@ -137,21 +134,8 @@ struct Exp;
 
 }  // namespace op
 
-// clang-format off
-/**
- * The tiles of an SfpuOp, named in its alias. DFB ids are compile-time (constexpr uint32_t id = dfb::in;).
- *
- * | Tag                      | The tiles                                                                          |
- * |--------------------------|------------------------------------------------------------------------------------|
- * | Dest<DFB_IDS...>         | Float tiles in Dest that came from these DFBs: copied (copy_tile) or left by an    |
- * |                          | FPU op that read them. Every DFB named must give the same Dest layout.             |
- * | Dest<sfpi::DataLayout>   | Tiles in Dest in this layout, stated outright. Integer tiles are always stated:    |
- * |                          | I32 is two's-complement Int32, SM32 is sign-magnitude Int32 (what the FPU leaves). |
- * | Unpack<DFB_IDS...>       | The L1 inputs of a SrcS op, one DFB per input, in the order unpack() takes them.   |
- * |                          | Unpack<> for an op with no input (a fill).                                         |
- * | Pack<DFB_ID>             | The L1 output of a SrcS op: the DFB pack() takes.                                  |
- */
-// clang-format on
+// The tiles of an SfpuOp. Dest<dfb ids...>: float Dest tiles that came from these DFBs, all giving one Dest layout.
+// Dest<sfpi::DataLayout>: the layout stated, always for integers (I32 two's complement, SM32 as the FPU leaves it).
 template <auto... TILES>
 struct Dest {};
 // TODO: Unpack<> and Pack<> will also take an LLKOperand type, so a tile from any source (not only a DFB) can be used.
@@ -278,35 +262,13 @@ struct SfpuOp {
         "Pack<output dfb id>>; Unpack<> for an op with no input");
 };
 
-// clang-format off
-/**
- * OP on Dest, on the MATH thread. Call init() before the first tile(), and again after any other SFPU init.
- *
- * | Template Parameter | Description                                                    | Type | Valid Range                               | Required |
- * |--------------------|----------------------------------------------------------------|------|-------------------------------------------|----------|
- * | DEST               | The Dest tiles: every input is in this layout, and the output  | Dest | Dest<dfb ids...>, Dest<sfpi::DataLayout>  | True     |
- * |                    | too unless the op changes it (a typecast)                      |      |                                           |          |
- */
-// clang-format on
+// OP on Dest, on the MATH thread. Call init() before the first tile(), and again after any other SFPU init.
 template <typename OP, typename DEST>
 struct SfpuOp<OP, SfpuReg::Dest, DEST> {
     // Set up the SFPU for this op.
     ALWI static void init() { MATH((Op::init())); }
 
-    // clang-format off
-    /**
-     * Run a one-input op on one Dest tile, in place, or an op with no input (a fill) into one Dest tile. DST must be
-     * acquired via *acquire_dst*.
-     *
-     * Return value: None
-     *
-     * | Argument    | Description                     | Type       | Valid Range                                    | Required |
-     * |-------------|---------------------------------|------------|------------------------------------------------|----------|
-     * | idst        | The index of the tile in DST    | DstIndex   | Must be less than the acquired size of DST REG | True     |
-     * | vector_mode | The faces to compute            | VectorMode | R, C, RC, None, RC_custom                      | False    |
-     * | values      | The run-time values of the op   | per op     | In the order the op tag lists them             | Per op   |
-     */
-    // clang-format on
+    // A one-input op on one Dest tile, in place, or a fill into it; values in the order the op tag lists them.
     template <typename... VALUES>
     ALWI static void tile(DstIndex idst, VectorMode vector_mode = VectorMode::RC, [[maybe_unused]] VALUES... values) {
 #ifdef TRISC_MATH
@@ -315,22 +277,7 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
         MATH((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst, vector_mode, values...)));
     }
 
-    // clang-format off
-    /**
-     * Run a two-input op on two Dest tiles, writing a third (odst may equal idst0 or idst1). DST must be
-     * acquired via *acquire_dst*.
-     *
-     * Return value: None
-     *
-     * | Argument    | Description                            | Type       | Valid Range                                    | Required |
-     * |-------------|----------------------------------------|------------|------------------------------------------------|----------|
-     * | idst0       | The index of the first operand in DST  | DstIndex   | Must be less than the acquired size of DST REG | True     |
-     * | idst1       | The index of the second operand in DST | DstIndex   | Must be less than the acquired size of DST REG | True     |
-     * | odst        | The index of the output tile in DST    | DstIndex   | Must be less than the acquired size of DST REG | True     |
-     * | vector_mode | The faces to compute                   | VectorMode | R, C, RC, None, RC_custom                      | False    |
-     * | values      | The run-time values of the op          | per op     | In the order the op tag lists them             | Per op   |
-     */
-    // clang-format on
+    // A two-input op on two Dest tiles into a third (odst may equal idst0 or idst1).
     template <typename... VALUES>
     ALWI static void tile(
         DstIndex idst0,
@@ -354,18 +301,8 @@ private:
 #endif
 };
 
-// clang-format off
-/**
- * OP on the SrcS pipeline, on the SFPU thread (TRISC3), every input from L1. Call init() first. Per tile: unpack() and
- * pack() take the L1 tiles, then tile(values...) runs the op on them. Int32 tiles are sign-magnitude in SrcS. An op
- * with no input (a fill) is named with Unpack<> and has no unpack(): the L1 format of Pack<> gives its SrcS format.
- *
- * | Template Parameter | Description                                                         | Type   | Valid Range                                     | Required |
- * |--------------------|---------------------------------------------------------------------|--------|-------------------------------------------------|----------|
- * | Unpack<IN_DFB_IDS> | One DFB per input of the op; their L1 format gives the SrcS format  | Unpack | DFBs of one format: Float16, Float16_b, Float32, Int32 or MX | True |
- * | Pack<OUT_DFB_ID>   | The DFB of the result                                               | Pack   | A format the packer converts the result's SrcS format to     | True |
- */
-// clang-format on
+// OP on the SrcS pipeline, on the SFPU thread (TRISC3), every input from L1; Int32 tiles are sign-magnitude in SrcS.
+// An op with no input (a fill) is named with Unpack<>: no unpack(), the L1 format of Pack<> gives its SrcS format.
 template <typename OP, auto... IN_DFB_IDS, auto OUT_DFB_ID>
 struct SfpuOp<OP, SfpuReg::SrcS, Unpack<IN_DFB_IDS...>, Pack<OUT_DFB_ID>> {
     // Set up unpacker 2, packer 1 and the SFPU for this op.
@@ -387,8 +324,7 @@ struct SfpuOp<OP, SfpuReg::SrcS, Unpack<IN_DFB_IDS...>, Pack<OUT_DFB_ID>> {
         SFPU_SRCS((Op::pack(out.get_write_ptr(), detail::sfpu_l1_out_format<OUT_DFB_ID>)));
     }
 
-    // Run the op on the tiles unpack() and pack() took: unpack, compute and pack, slice by slice. values are the
-    // run-time values of the op, in the order the op tag lists them.
+    // Run the op on the tiles unpack() and pack() took, slice by slice; values in the order the op tag lists them.
     template <typename... VALUES>
     ALWI static void tile([[maybe_unused]] VALUES... values) {
         SFPU_SRCS((Op::run(1 /*num_tiles*/, values...)));
@@ -417,18 +353,7 @@ private:
 #endif
 };
 
-// clang-format off
-/**
- * A two-input float OP on the SrcS pipeline with a Dest tile as input 0 and an L1 tile as input 1. Call init() first.
- * Per tile: unpack() and pack() take the L1 tiles, then tile(idst, values...) runs the op.
- *
- * | Template Parameter | Description                                                      | Type   | Valid Range                                     | Required |
- * |--------------------|------------------------------------------------------------------|--------|-------------------------------------------------|----------|
- * | DEST               | Input 0, the Dest tile                                           | Dest   | Dest<dfb ids...>, Dest<sfpi::DataLayout>        | True     |
- * | Unpack<IN_DFB_ID>  | Input 1, from L1; its L1 format gives the SrcS format            | Unpack | DFB of Float16, Float16_b, Float32 or MX        | True     |
- * | Pack<OUT_DFB_ID>   | The DFB of the result                                            | Pack   | A format the packer converts the SrcS format to | True     |
- */
-// clang-format on
+// A two-input float OP on the SrcS pipeline: input 0 is a Dest tile, input 1 an L1 tile.
 template <typename OP, typename DEST, auto IN_DFB_ID, auto OUT_DFB_ID>
 struct SfpuOp<OP, SfpuReg::SrcS, DEST, Unpack<IN_DFB_ID>, Pack<OUT_DFB_ID>> {
     // Set up unpacker 2, packer 1 and the SFPU for this op.
@@ -448,8 +373,7 @@ struct SfpuOp<OP, SfpuReg::SrcS, DEST, Unpack<IN_DFB_ID>, Pack<OUT_DFB_ID>> {
         SFPU_SRCS((Op::pack(out.get_write_ptr(), detail::sfpu_l1_out_format<OUT_DFB_ID>)));
     }
 
-    // Run the op with Dest tile idst as input 0. The SFPU thread must hold the Dest loan: tile_regs_borrow. values are
-    // the run-time values of the op, in the order the op tag lists them.
+    // Run the op with Dest tile idst as input 0; the SFPU thread must hold the Dest loan (tile_regs_borrow).
     template <typename... VALUES>
     ALWI static void tile([[maybe_unused]] DstIndex idst, [[maybe_unused]] VALUES... values) {
         SFPU_SRCS((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst, values...)));

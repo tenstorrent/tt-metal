@@ -103,8 +103,7 @@ struct math_for<op::SituGlu<Config>, LAYOUT> {
     using type = SituGluMath<LAYOUT == sfpi::DataLayout::F32, Config>;
 };
 
-// SiTU-GLU over the gate and up Dest tiles into a result tile; call situ_glu_init first. Own loop: the row is long
-// and the shared Dest loop would unroll it.
+// SiTU-GLU of the gate and up Dest tiles into a result tile; call situ_glu_init first. Own loop: the row is long.
 template <
     bool is_fp32_dest_acc_en,
     int ITERATIONS = 8,

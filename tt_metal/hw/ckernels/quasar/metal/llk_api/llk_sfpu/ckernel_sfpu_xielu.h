@@ -106,11 +106,8 @@ sfpi_inline sfpi::vFloat _sfpu_neg_exp_f32_(sfpi::vFloat val) {
     return result;
 }
 
-// xIELU (Expanded Integral of ELU) math policy, shared by Dest and SrcS; "Deriving Activation Functions Using
-// Integration" (https://arxiv.org/abs/2411.13010), beta = 0.5:
-//   x > 0 : alpha_p * x * x + beta * x
-//   x < 0 : alpha_n * (expm1(minimum(x, eps)) - x) + beta * x
-// IS_FP32: 32-bit register; false rounds the result to bfloat16.
+// xIELU math policy (https://arxiv.org/abs/2411.13010), beta = 0.5: x > 0: alpha_p * x * x + beta * x;
+// x < 0: alpha_n * (expm1(minimum(x, eps)) - x) + beta * x. IS_FP32 false rounds the result to bfloat16.
 template <bool IS_FP32>
 struct XieluMath {
     using value_type = sfpi::vFloat;

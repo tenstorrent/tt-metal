@@ -202,8 +202,7 @@ struct math_for<op::LgammaStirlingFp32, LAYOUT> {
     using type = LgammaStirlingFp32Math;
 };
 
-// Lgamma (Stirling, fp32) of Dest tile in0 = x with in1 = log(z), z = x < 0.5 ? 1 - x : x; call lgamma_stirling_init
-// first. Own loop: it is not unrolled.
+// Lgamma (Stirling, fp32) of Dest tile in0 = x, in1 = log(z), z = x < 0.5 ? 1 - x : x; call lgamma_stirling_init first.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_lgamma_stirling_fp32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {

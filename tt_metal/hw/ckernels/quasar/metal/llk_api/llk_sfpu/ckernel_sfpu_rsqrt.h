@@ -21,8 +21,7 @@
 namespace ckernel {
 namespace sfpu {
 
-// Full-precision 1 / sqrt(x): the SQRT_23-bits algorithm (https://doi.org/10.1007/s11075-024-01932-7), ported from
-// Blackhole. Reads the seed and the two refinement constants _init_rsqrt_ programs.
+// Full-precision 1 / sqrt(x) by SQRT_23-bits (https://doi.org/10.1007/s11075-024-01932-7), constants from _init_rsqrt_.
 sfpi_inline sfpi::vFloat _sfpu_rsqrt_body_(const sfpi::vFloat x) {
     sfpi::vInt i = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(x) >> 1);
     sfpi::vFloat y = sfpi::as<sfpi::vFloat>(sfpi::vConstIntPrgm0 - i);
@@ -63,8 +62,7 @@ inline void _init_rsqrt_() {
     }
 }
 
-/** @brief 1 / sqrt(x) math policy, shared by Dest and SrcS: full precision on a 32-bit register unless
- *         APPROXIMATION_MODE, else the hardware LUT alone (about 1 ULP in bf16). */
+/** @brief 1 / sqrt(x) math: full precision on a 32-bit register unless APPROXIMATION_MODE, else the LUT alone. */
 template <bool APPROXIMATION_MODE, bool EN_32BIT_DEST>
 struct RsqrtMath {
     using value_type = sfpi::vFloat;

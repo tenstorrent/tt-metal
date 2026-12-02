@@ -39,8 +39,7 @@ constexpr std::uint32_t SIGNBIT_MACRO_STAGING = 0x40;
 constexpr std::uint32_t SIGNBIT_MACRO_SFPSTORE = 3;
 #endif
 
-// Programs ADDR_MOD_6 (shared with the comparison-to-zero family) and the two SFPLOADMACRO sequences, integer and
-// float; the format stays on the SFPLOADMACRO itself. Call once before calculate_signbit.
+// Programs ADDR_MOD_6 (shared with the comparison-to-zero family) and the integer and float SFPLOADMACRO sequences.
 inline void init_signbit() {
     init_zero_comp();
 
@@ -90,8 +89,7 @@ inline void init_signbit() {
 #endif
 }
 
-/** @brief Sign-bit math policy, out = 1 (1.0f for vFloat) where bit 31 of the element's LREG image is set, else 0;
- *         a bit test, so -0.0 and a negative NaN give 1. Shared by Dest and SrcS. */
+/** @brief Sign-bit math policy: 1 (1.0f for vFloat) where bit 31 is set, else 0; -0.0 and a negative NaN give 1. */
 template <typename VALUE>
 struct SignbitMath {
     using value_type = VALUE;
@@ -135,11 +133,8 @@ struct signbit_format {
                 std::conditional_t<FMT == DataFormat::Int8, sfpi::vSMag, sfpi::vInt>>>>;
 };
 
-// Sign-bit test of a Dest span in place, 1 / 0 in FMT's encoding: one SFPLOADMACRO per row (logical >> 31, plus an
-// int32 -> fp32 cast on the float path); DISABLE_SFPLOADMACRO runs SignbitMath on the shared row loop.
-// FMT: Int32 / Int16 / Int8 / UInt16 / UInt8, or Float32 for ANY float width (Float16 / Float16_b are rejected:
-// zero_comp_traits treats Float32 alone as float). LAYOUT: float path only; Default takes the width from the Dest
-// format config. The store advances Dest through ADDR_MOD_6, so there is no dst_reg++. Call init_signbit first.
+// Sign-bit test of a Dest span in place, 1 / 0 in FMT's encoding: one SFPLOADMACRO per row, whose store advances Dest
+// through ADDR_MOD_6 (no dst_reg++). FMT is Float32 for any float width. Call init_signbit first.
 template <
     bool APPROXIMATION_MODE,
     DataFormat FMT,
@@ -163,9 +158,8 @@ inline void calculate_signbit() {
 #ifndef DISABLE_SFPLOADMACRO
     using traits = zero_comp_traits<FMT>;
 
-    // Float rows arrive as Float32 and load DEFAULT unless LAYOUT names the width: that mode resolves
-    // Float16/Float16_b from the dest format config. Integer rows need their own sfpmem mode; DEFAULT would
-    // reinterpret them as float. The shifted 0/1 matches in sign-magnitude and two's complement.
+    // Float rows load DEFAULT (width from the dest format config) unless LAYOUT names it. Integer rows need their own
+    // sfpmem mode: DEFAULT would reinterpret them as float. The shifted 0/1 is the same in both integer encodings.
     constexpr std::uint32_t seq = traits::is_float ? SIGNBIT_MACRO_FLOAT : SIGNBIT_MACRO_INT;
     constexpr std::uint32_t float_sfpmem = LAYOUT == sfpi::DataLayout::F32    ? p_sfpu::sfpmem::FP32
                                            : LAYOUT == sfpi::DataLayout::F16a ? p_sfpu::sfpmem::FP16A

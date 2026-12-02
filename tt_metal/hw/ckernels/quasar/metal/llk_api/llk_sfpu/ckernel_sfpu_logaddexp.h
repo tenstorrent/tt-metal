@@ -138,8 +138,7 @@ struct math_for<op::Logaddexp, LAYOUT> {
     using type = LogaddexpMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Logaddexp of Dest tiles in0, in1 into out; call calculate_sfpu_logaddexp_init first. APPROXIMATION_MODE is ignored:
-// the exponential follows the destination precision and is never the approximate body, which is not accurate enough.
+// Logaddexp of Dest tiles in0, in1 into out; call calculate_sfpu_logaddexp_init first. APPROXIMATION_MODE is ignored.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,

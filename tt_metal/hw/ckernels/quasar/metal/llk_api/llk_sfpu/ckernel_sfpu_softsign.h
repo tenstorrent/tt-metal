@@ -47,8 +47,7 @@ sfpi_inline void _softsign_x2_(sfpi::vFloat& out0, sfpi::vFloat& out1, sfpi::vFl
     out1 = y1;
 }
 
-/** @brief Softsign math policy, out = x / (1 + |x|), shared by Dest and SrcS; APPROXIMATION_MODE: LUT-only
- *         reciprocal. apply() is the operand form: with ROWS == 2 it loads and stores a row pair. */
+/** @brief Softsign math policy, out = x / (1 + |x|); APPROXIMATION_MODE: LUT-only reciprocal. */
 // ROWS == 2 (the Dest loop) runs the two rows interleaved (_softsign_x2_); only its second store may advance Dest.
 template <bool APPROXIMATION_MODE, int ROWS>
 struct SoftsignMath {

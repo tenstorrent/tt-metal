@@ -23,8 +23,7 @@ inline constexpr std::uint32_t elu_bf16_slope_bits = 0x3f800000u;
 // Whether BF16 DEST runs the generated elu kernel as one call over the whole tile.
 inline constexpr bool elu_bf16_whole_tile = false;
 
-/** @brief ELU math policy, x for x >= 0 and slope * (exp(x) - 1) below, shared by Dest and SrcS. IS_FP32: 32-bit
- *         register; false rounds the result to bfloat16. */
+/** @brief ELU math: x for x >= 0, slope * (exp(x) - 1) below. IS_FP32 false rounds the result to bfloat16. */
 template <bool IS_FP32>
 struct EluMath {
     using value_type = sfpi::vFloat;

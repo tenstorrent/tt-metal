@@ -19,8 +19,7 @@
 namespace ckernel {
 namespace sfpu {
 
-// Int32 comparison math policy (signed), out = (in0 OP in1) ? 1 : 0, shared by Dest and SrcS. The relational ops
-// reduce to LT(X, Y) with an operand swap (gt, le) and a result inversion (le, ge); ne tests X ^ Y, eq inverts it.
+// Int32 comparison math policy (signed), out = (in0 OP in1) ? 1 : 0, reduced to LT with an operand swap or inversion.
 template <SfpuType RELATIONAL_OP, bool SIGN_MAGNITUDE_FORMAT>
 struct BinaryCompIntMath {
     static_assert(

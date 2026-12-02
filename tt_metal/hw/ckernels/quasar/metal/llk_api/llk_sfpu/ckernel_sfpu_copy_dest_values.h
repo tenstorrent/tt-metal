@@ -58,9 +58,8 @@ struct math_for<op::CopyDestValue, LAYOUT> {
     using type = CopyDestValueMath<layout_value_t<LAYOUT>>;
 };
 
-// Copy one Dest tile onto another, bit-exact; the output may alias the input. DATA_FORMAT names the SFPLOAD/SFPSTORE
-// mode (_sfpu_sfpmem_type_), because DEFAULT would load a narrow-integer payload as float: it only re-derives
-// FP32/FP16A/FP16B from ALU_FORMAT_SPEC_REG. (in, out, unused) is the Blackhole argument order.
+// Bit-exact copy of one Dest tile onto another (may alias). DATA_FORMAT names the SFPLOAD/SFPSTORE mode: DEFAULT would
+// load a narrow-integer payload as float. (in, out, unused) is the Blackhole argument order.
 template <
     DataFormat DATA_FORMAT,
     [[maybe_unused]] bool APPROXIMATION_MODE,

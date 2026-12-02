@@ -17,13 +17,11 @@
 namespace ckernel {
 namespace sfpu {
 
-/** @brief Approximate sigmoid math policy, shared by Dest and SrcS: lut(x) + 0.5 with the 3-segment fp8 SFPU LUT
- *         (Blackhole coefficients). */
+/** @brief Approximate sigmoid math policy: lut(x) + 0.5 with the 3-segment fp8 SFPU LUT (Blackhole coefficients). */
 struct SigmoidAppxMath {
     using value_type = sfpi::vFloat;
 
-    // Overwrites the SFPU constants in LReg9-11 (0.0, 1.0, vConstFloatPrgm3) with the table: no sfpi code that needs
-    // them may run between this and the rows.
+    // Overwrites the SFPU constants in LReg9-11 with the table: no sfpi code that needs them may run before the rows.
     static void init_op() {
         // Load the 3 fp8 LUT coefficient pairs into the LUT config registers. Written through
         // _sfpu_load_config32_ because the assembler rejects an sfpi SFPCONFIG to CREG 9 and 10
@@ -51,8 +49,7 @@ struct math_for<op::SigmoidAppx, LAYOUT> {
     using type = SigmoidAppxMath;
 };
 
-// Approximate sigmoid of a Dest span in place: SigmoidAppxMath, pipelined across the passes. Call sigmoid_appx_init
-// first.
+// Approximate sigmoid of a Dest span in place, pipelined across the passes; call sigmoid_appx_init first.
 template <int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_sigmoid_appx() {
     static_assert(ITERATIONS >= 2 && ITERATIONS % 2 == 0, "calculate_sigmoid_appx pipelines passes in pairs");

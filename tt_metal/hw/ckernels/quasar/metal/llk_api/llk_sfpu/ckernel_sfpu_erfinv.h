@@ -75,8 +75,7 @@ struct math_for<op::Erfinv, LAYOUT> {
     using type = ErfinvMath;
 };
 
-// Erfinv of a Dest span in place, 8 SFPU passes; call erfinv_init first. Own loop: it is not unrolled, the shared
-// Dest loop is.
+// Erfinv of a Dest span in place, 8 SFPU passes; call erfinv_init first. Own loop: not unrolled, unlike the shared one.
 template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_erfinv() {
     constexpr int ITERATIONS = 8;

@@ -97,8 +97,7 @@ inline void calculate_fmod() {
     }
 }
 
-/** @brief Dest fmod op type: the loop of @ref calculate_fmod, which is not unrolled. init() does not program the
- *         divisor: call init_fmod after it. */
+/** @brief Dest fmod op type with the loop of @ref calculate_fmod (not unrolled). Call init_fmod after init(). */
 template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<FmodMath, LAYOUT, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<SfpuDestOp<FmodMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {

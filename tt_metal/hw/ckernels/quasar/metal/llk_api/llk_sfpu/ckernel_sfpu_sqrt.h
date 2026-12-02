@@ -34,8 +34,7 @@ template <
     int ITERATIONS = SFPU_ITERATIONS,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void _calculate_sqrt_() {
-    // Own loop, not SfpuDestOp: ckernel_sfpu_dest.h reaches this header (through tt-llk's ckernel_sfpu.h) before it
-    // declares SfpuDestOp.
+    // Own loop, not SfpuDestOp: ckernel_sfpu_dest.h reaches this header before it declares SfpuDestOp.
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     const auto setup = math_setup<SqrtMath>();
 #pragma GCC unroll 8

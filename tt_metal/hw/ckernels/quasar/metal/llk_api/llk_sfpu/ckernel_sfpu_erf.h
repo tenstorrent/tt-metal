@@ -131,8 +131,7 @@ sfpi_inline void erf_horner(sfpi::vFloat& numerator, sfpi::vFloat& denom, sfpi::
 // Whether BF16 DEST runs the generated erf kernel as one call over the whole tile.
 inline constexpr bool erf_bf16_whole_tile = false;
 
-/** @brief Erf math policy, shared by Dest and SrcS; APPROXIMATION_MODE: LUT-only reciprocal, false adds two Newton
- *         steps. apply() is the operand form: the row loads its input twice. */
+/** @brief Erf math. APPROXIMATION_MODE: LUT-only reciprocal; false adds two Newton steps. */
 template <bool APPROXIMATION_MODE>
 struct ErfMath {
     static_assert(ERF_NUM_TERMS >= 2 && ERF_DEN_TERMS >= 2, "Horner chains start from two coefficients");

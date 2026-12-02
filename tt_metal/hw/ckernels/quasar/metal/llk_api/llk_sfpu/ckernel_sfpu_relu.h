@@ -45,8 +45,7 @@ struct math_for<op::Relu, LAYOUT> {
 // ReLU of a Dest span in place; LAYOUT Default lets the HW derive the format from the ALU config.
 template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void _calculate_relu_() {
-    // Own loop, not SfpuDestOp: ckernel_sfpu_dest.h reaches this header (through tt-llk's ckernel_sfpu.h) before it
-    // declares SfpuDestOp.
+    // Own loop: this header is reached (via tt-llk's ckernel_sfpu.h) before ckernel_sfpu_dest.h declares SfpuDestOp.
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     const auto setup = math_setup<ReluMath>();
 #pragma GCC unroll 8
