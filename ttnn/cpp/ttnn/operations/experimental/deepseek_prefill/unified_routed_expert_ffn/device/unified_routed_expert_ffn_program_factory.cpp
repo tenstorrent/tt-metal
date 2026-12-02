@@ -591,7 +591,10 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     if (op.precise && op.one_down_block && GRID_X > 1) {
         in0_block_w_d = K_down_tiles_padded;
         const auto [one_M, one_w] = fit_config(per_core_M);
-        if (one_M != 0 && one_w == fit_w && one_M * 2 >= fit_M) {
+        // Any per_core_M that fits: on MAGI-2's shape only per_core_M 1 does (measured: the half-M rule kept the
+        // per-column blocks, whose 11 serialized activated rounds were ~2/3 of each chunk's down phase), and most of
+        // its experts fit one M=1 chunk (256 rows) anyway.
+        if (one_M != 0 && one_w == fit_w) {
             fit_M = one_M;
             one_down_block = true;
         } else {
