@@ -6,7 +6,9 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ostream>
 #include <set>
@@ -53,19 +55,46 @@ enum class Close {
     NotFinished  // nobody waited, the device is closing
 };
 
-// What a family keeps per (context, chip), created when the family is enabled for the device's first launch.
-class FamilyState {
+// The id that tells contexts apart, which can share chip ids.
+int context_id(MetalContext& ctx);
+
+// What a family keeps per (context, chip), typed, so its hooks never cast. The hooks of one device never overlap, so
+// only the map needs the mutex, and a reference stays valid until the context is released.
+template <typename State>
+class StateMap {
 public:
-    virtual ~FamilyState() = default;
+    State& of(int context, ChipId chip) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& slot = states_[{context, chip}];
+        if (slot == nullptr) {
+            slot = std::make_unique<State>();
+        }
+        return *slot;
+    }
+
+    State* find(int context, ChipId chip) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = states_.find({context, chip});
+        return it == states_.end() ? nullptr : it->second.get();
+    }
+
+    void release(int context) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::erase_if(states_, [context](const auto& entry) { return entry.first.first == context; });
+    }
+
+private:
+    std::mutex mutex_;
+    std::map<std::pair<int, ChipId>, std::unique_ptr<State>> states_;
 };
 
 // Callbacks run with the device's capture lock held, one launch at a time per device.
 struct Family {
     const char* option;  // the environment option that enables it
     bool (*enabled)(const tt::llrt::RunTimeOptions&);
-    std::unique_ptr<FamilyState> (*make_state)();
-    void (*begin)(MetalContext&, ChipId, FamilyState&, const Launch&);  // right before the go signal
-    void (*end)(MetalContext&, ChipId, FamilyState&, const Launch&, Close);
+    void (*begin)(MetalContext&, ChipId, const Launch&);       // right before the go signal
+    void (*end)(MetalContext&, ChipId, const Launch&, Close);  // nothing to do on a chip the family never began on
+    void (*release)(int context);                              // the context closes, its states go
 };
 
 // The launch in flight on one device and the internal programs, with no device access.
