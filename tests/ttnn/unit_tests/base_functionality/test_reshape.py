@@ -1393,15 +1393,17 @@ _RESHAPE_ON_DEVICE_CASES = {
 _RESHAPE_ON_DEVICE_BFLOAT16_CASES = [((1, 2, 30, 10), (1, 2, 20, 15)), ((1, 2, 30, 16), (1, 2, 40, 12))]
 
 
-def _reshape_on_device_needs_l1_input(dtype, layout, input_last_dim, output_last_dim):
+def _reshape_on_device_needs_l1_input(dtype, layout, input_last_dim, output_last_dim, device):
     """The DRAM rule of the ttnn.reshape_on_device docstring: a ROW_MAJOR input whose last dim changes, with both last
-    dims multiples of 8, can be in DRAM only with a last dim that is a multiple of 32 (BFLOAT16) or 16 (FLOAT32)."""
+    dims multiples of 8, can be in DRAM only with rows that are a multiple of 32 bytes on Wormhole, or of 64 bytes on
+    Blackhole."""
+    row_bytes = input_last_dim * (2 if dtype == ttnn.bfloat16 else 4)
     return (
         layout == ttnn.ROW_MAJOR_LAYOUT
         and input_last_dim != output_last_dim
         and input_last_dim % 8 == 0
         and output_last_dim % 8 == 0
-        and input_last_dim % (32 if dtype == ttnn.bfloat16 else 16) != 0
+        and row_bytes % (64 if ttnn.device.is_blackhole(device) else 32) != 0
     )
 
 
@@ -1419,7 +1421,7 @@ def test_reshape_on_device_docstring_supported_inputs(dtype, layout, input_buffe
     for input_shape, output_shape in cases:
         output_last_dim = torch.empty(input_shape).reshape(output_shape).shape[-1]
         if input_buffer_type == ttnn.BufferType.DRAM and _reshape_on_device_needs_l1_input(
-            dtype, layout, input_shape[-1], output_last_dim
+            dtype, layout, input_shape[-1], output_last_dim, device
         ):
             continue
         input_tensor = ttnn.from_torch(
