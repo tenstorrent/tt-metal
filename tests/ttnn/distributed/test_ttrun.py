@@ -3071,19 +3071,18 @@ class TestRoceTransport:
     def tcp_after(self, monkeypatch):
         from ttnn.distributed import ttrun as m
 
-        monkeypatch.setattr(m, "TRANSPORT", m.Transport())
-        monkeypatch.delenv(m.ROCE_HOME_ENV, raising=False)
+        monkeypatch.setattr(m, "TRANSPORT", m.TcpTransport())
 
     @staticmethod
     def _rdma(m, nic="mlx5_0:1 (Ethernet)", ucx=True):
-        return patch.object(m, "detect_rdma_nic", return_value=nic), patch.object(
-            m, "launcher_has_ucx_pml", return_value=ucx
+        return patch.object(m.RoceTransport, "detect_nic", return_value=nic), patch.object(
+            m.RoceTransport, "has_ucx_pml", return_value=ucx
         )
 
     def test_tcp_is_ob1_over_the_tcp_btl(self):
         from ttnn.distributed import ttrun as m
 
-        assert m.resolve_transport("tcp") == m.Transport()
+        assert m.Transport.resolve("tcp") == m.TcpTransport()
         args = m.default_multihost_mpi_args(None, [])
         assert args[:6] == ["--mca", "pml", "ob1", "--mca", "btl", "self,tcp"], args
 
@@ -3103,17 +3102,17 @@ class TestRoceTransport:
         mpi_args = ["--with-ft", "ulfm"] if ulfm else []
         a, b = self._rdma(m, nic, ucx)
         with a, b:
-            assert m.resolve_transport("auto", None, mpi_args) == m.Transport()
+            assert m.Transport.resolve("auto", None, mpi_args) == m.TcpTransport()
             with expect_error(click.ClickException, why):
-                m.resolve_transport("roce", None, mpi_args)
+                m.Transport.resolve("roce", None, mpi_args)
 
     def test_roce_puts_the_ucx_pml_on_the_line_and_ucx_tls_in_each_rank(self, monkeypatch):
         from ttnn.distributed import ttrun as m
 
         a, b = self._rdma(m)
         with a, b:
-            t = m.resolve_transport("auto")
-        assert t == m.Transport("roce")
+            t = m.Transport.resolve("auto")
+        assert t == m.RoceTransport()
         monkeypatch.setattr(m, "TRANSPORT", t)
         assert m.default_multihost_mpi_args("eth0", []) == ["--mca", "pml", "ucx"]  # no BTL, no TCP interface
         assert t.rank_env("/lib") == {"UCX_TLS": "rc,sm,self"}
@@ -3122,10 +3121,9 @@ class TestRoceTransport:
     def test_roce_home_supplies_the_launcher_and_the_rank_libraries(self, tmp_path, monkeypatch):
         from ttnn.distributed import ttrun as m
 
-        monkeypatch.setenv(m.ROCE_HOME_ENV, str(tmp_path))
         a, b = self._rdma(m)
         with a, b:
-            t = m.resolve_transport("roce")
+            t = m.Transport.resolve("roce", tmp_path)
         monkeypatch.setattr(m, "TRANSPORT", t)
         assert m.get_mpi_launcher() == f"{tmp_path}/ompi-ucx/bin/mpirun"
         launched = m.LaunchedJob.launch_env(["mpirun"], {"LD_LIBRARY_PATH": "/opt/mpi/lib"})
@@ -3134,6 +3132,12 @@ class TestRoceTransport:
         ), "the launcher too"
         assert t.rank_env("/lib")["LD_LIBRARY_PATH"] == f"{tmp_path}/ucx/lib:{tmp_path}/ompi-ucx/lib:/lib"
         assert "PATH" not in t.rank_env("/lib") and os.environ.get("OMPI_MCA_pml") != "ucx", "no global env changes"
+
+    def test_roce_home_defaults_to_tt_run_roce_home(self):
+        from ttnn.distributed import ttrun as m
+
+        option = next(p for p in m.main.params if p.name == "roce_home")
+        assert option.envvar == "TT_RUN_ROCE_HOME"
 
     def test_the_environment_cannot_override_the_transport(self):
         from ttnn.distributed import ttrun as m
@@ -3157,11 +3161,11 @@ class TestRoceTransport:
         dev.mkdir()
         (port / "state").write_text("4: ACTIVE\n")
         (port / "link_layer").write_text("Ethernet\n")
-        assert m.detect_rdma_nic(tmp_path / "sys", dev) is None, "a port with no /dev/infiniband (a container)"
+        assert m.RoceTransport.detect_nic(tmp_path / "sys", dev) is None, "a port with no /dev/infiniband (a container)"
         (dev / "uverbs0").touch()
-        assert m.detect_rdma_nic(tmp_path / "sys", dev) == "mlx5_0:1 (Ethernet)"
+        assert m.RoceTransport.detect_nic(tmp_path / "sys", dev) == "mlx5_0:1 (Ethernet)"
         (port / "state").write_text("1: DOWN\n")
-        assert m.detect_rdma_nic(tmp_path / "sys", dev) is None
+        assert m.RoceTransport.detect_nic(tmp_path / "sys", dev) is None
 
     @pytest.mark.parametrize("transport", ["tcp", "roce"])
     def test_tt_metal_ranks_exchange_data_over_the_transport(self, transport):
