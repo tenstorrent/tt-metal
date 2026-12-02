@@ -174,115 +174,19 @@ def full_grid(device) -> ttnn.CoreRangeSet:
     return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
 
 
-DM5 = "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/sparse_sdpa_plan5_dm.cpp"
-COMPUTE5 = "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sparse_sdpa_plan5_compute.cpp"
-
-
 def sparse_sdpa_plan5(
     indices: ttnn.Tensor,
     kv_rows: int,
-    grid: ttnn.CoreRangeSet,
+    grid: ttnn.CoreRangeSet = None,
     *,
     knee_pct: int = 60,
     owner_cap: int = 127,
     min_count: int = 2,
 ) -> SparseSdpaPlan:
-    """sparse_sdpa_plan with five workers per core (both data movement RISCs and the three TRISCs); same outputs."""
-    device = indices.device()
-    S, topk = indices.shape[2], indices.shape[3]
-    cores = _cores(grid)
-    assert len(grid.ranges()) == 1, "sparse_sdpa_plan needs a rectangular grid"
-    G = len(cores)
-    assert G <= PAGES
-    NWK = 5
-    NW = NWK * G
-    spo = PAGE_WORDS // NWK  # unused: a core's owners share its page's 127 slots by need
-    owner_cap = min(owner_cap, 127)
-    split = 1  # units small enough that every worker gets about the same picks (at most one unit more)
-    while split < 16 and S * split < 4 * NW and topk % (2 * split * 16) == 0:
-        split *= 2
-    max_units = -(-(S * split) // NW)
-    seg = topk // split
-    assert max_units * seg <= 0x10000
-    nlkeys = -(-kv_rows // NW)
-    assert nlkeys < 0x10000, f"kv_rows {kv_rows} too large to plan on {G} cores"
-    sbw = 8
-    maxd = 1024
-    cnt_stride = _align(nlkeys, 16)
-    work_bytes = _align(max(NW, 2 * 16 * 4), 16)
-    off = 0
-    o_rows = off
-    off = _align(off + NWK * max_units * seg * 4)
-    o_nv = off
-    off = _align(off + NWK * max_units * 4)
-    o_bins = off
-    off = _align(off + G * NWK * NWK * sbw * 4)  # per worker sub-bins
-    mbw = (1 + NWK * (sbw - 2) + 3) // 4 * 4
-    block = NWK * mbw * 4  # merged bins one core exchanges with another
-    o_merged = off
-    off = _align(off + G * block)
-    o_inbox = off
-    off = _align(off + G * block)
-    o_reply = off
-    off = _align(off + G * block)
-    o_cnt = off
-    off = _align(off + NWK * cnt_stride)
-    o_dist = off
-    off = _align(off + NWK * maxd * 2)
-    o_list = off
-    off = _align(off + 2 * PAGE_WORDS * 4)
-    o_work = off
-    off = _align(off + NWK * work_bytes)
-    words = off // 4
-
-    shard = ttnn.ShardSpec(grid, [1, words], ttnn.ShardOrientation.ROW_MAJOR)
-    scratch_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
-    scratch = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, G, words]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, device, scratch_mc)
-    plan_idx = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([1, 1, S, topk]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    """The plan from ttnn.transformer.sparse_sdpa_plan (five workers per core: both data movement RISCs and the three
+    TRISCs; a C++ device op with program caching)."""
+    plan_idx, staged_rows = ttnn.transformer.sparse_sdpa_plan(
+        indices, kv_rows, sub_core_grids=grid, knee_pct=knee_pct, owner_cap=owner_cap, min_count=min_count
     )
-    staged_rows = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([1, 1, PAGES, PAGE_WORDS]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
-    )
-    idx_dram = indices.memory_config().buffer_type == ttnn.BufferType.DRAM
-    xy = []
-    for c in cores:
-        p = device.worker_core_from_logical_core(c)
-        xy.append(p.x | (p.y << 16))
-    r0 = grid.ranges()[0]
-    lo = device.worker_core_from_logical_core(r0.start)
-    hi = device.worker_core_from_logical_core(r0.end)
-    common = [scratch.buffer_address(), indices.buffer_address(), plan_idx.buffer_address(), staged_rows.buffer_address()]
-    common += [lo.x, lo.y, hi.x, hi.y] + xy
-    rt = ttnn.RuntimeArgs()
-    for i, c in enumerate(cores):
-        rt[c.x][c.y] = [i]
-
-    def ct(role):
-        return [role, G, S, topk, split, max_units, knee_pct, owner_cap, min_count, sbw, nlkeys, maxd,
-                o_rows, o_nv, o_bins, o_inbox, o_reply, o_cnt, o_dist, o_list, o_work, work_bytes, int(idx_dram),
-                spo, cnt_stride, o_merged]
-
-    def kernel(src, role, config):
-        return ttnn.KernelDescriptor(
-            kernel_source=src,
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=grid,
-            compile_time_args=ct(role),
-            runtime_args=rt,
-            common_runtime_args=common,
-            config=config,
-        )
-
-    program = ttnn.ProgramDescriptor(
-        kernels=[
-            kernel(DM5, 0, ttnn.ReaderConfigDescriptor()),
-            kernel(DM5, 1, ttnn.WriterConfigDescriptor()),
-            kernel(COMPUTE5, 2, ttnn.ComputeConfigDescriptor()),
-        ],
-        semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=grid, initial_value=0) for i in range(8)],
-        cbs=[],
-    )
-    ttnn.generic_op([indices, scratch, plan_idx, staged_rows], program)
-    ttnn.deallocate(scratch)
     return SparseSdpaPlan(plan_idx, staged_rows)
+

@@ -43,7 +43,10 @@ FORCE_INLINE uint32_t valid_picks(const volatile tt_l1_ptr uint32_t* seg) {
 }  // namespace
 
 void kernel_main() {
-    const uint32_t scratch = get_common_arg_val<uint32_t>(0);
+    const uint32_t scratch = get_write_ptr(0);  // the scratch CB; the TRISCs get its address on SEM_SCRATCH
+    if constexpr (ROLE == 0) {
+        local_semaphore::post(local_semaphore::addr(SEM_SCRATCH), scratch);
+    }
     const uint32_t idx_in_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t idx_out_addr = get_common_arg_val<uint32_t>(2);
     const uint32_t rows_addr = get_common_arg_val<uint32_t>(3);

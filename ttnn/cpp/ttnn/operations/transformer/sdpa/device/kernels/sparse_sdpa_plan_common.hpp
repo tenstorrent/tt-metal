@@ -72,6 +72,7 @@ static_assert(TOPK % SPLIT == 0 && SEG_BYTES % 64 == 0 && MAX_UNITS * SEG <= 0x1
 constexpr uint32_t SEM_ARRIVE = 0;
 constexpr uint32_t SEM_GO = 1;
 constexpr uint32_t SEM_DONE0 = 2;
+constexpr uint32_t SEM_SCRATCH = 8;  // local: the scratch CB's L1 address (worker 0 posts it for the TRISCs)
 // Phases a worker reports on its DONE semaphore.
 constexpr uint32_t PHASE_BIN = 1, PHASE_MERGE = 2, PHASE_WANT = 3, PHASE_OWN = 4, PHASE_APPLY = 5;
 constexpr uint32_t POOL = kp::PAGE_WORDS - 1;  // plan slots per core, shared by its owners (indexes < 0x80)

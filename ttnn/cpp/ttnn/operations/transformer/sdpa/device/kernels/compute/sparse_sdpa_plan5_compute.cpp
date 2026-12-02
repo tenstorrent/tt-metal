@@ -22,7 +22,9 @@ constexpr uint32_t kWorker = 4;
 #endif
 
 void kernel_main() {
-    const Layout L{get_common_arg_val<uint32_t>(0), get_arg_val<uint32_t>(0)};
+    local_semaphore::wait_at_least(local_semaphore::addr(SEM_SCRATCH), 1);  // the scratch CB's address, from worker 0
+    const uint32_t scratch = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(local_semaphore::addr(SEM_SCRATCH));
+    const Layout L{scratch, get_arg_val<uint32_t>(0)};
     local_semaphore::wait_at_least(local_semaphore::addr(7), 1);  // the rows landed
     {
         DeviceZoneScopedN("PT_BIN");

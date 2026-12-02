@@ -8,6 +8,7 @@
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 namespace ttnn::transformer {
 
@@ -78,5 +79,18 @@ ttnn::Tensor sparse_sdpa(
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
     bool stage_kv = true,
     const std::optional<ttnn::Tensor>& staged_rows = std::nullopt);
+
+// The exact KV staging plan of the sparse_sdpa calls that share `indices` ([1, 1, S, TOPK] uint32): which rows of a
+// cache of kv_rows rows each plan slot holds, and the indices with every staged pick rewritten to its slot. Returns
+// {plan indices, staged-row list}; pass them as sparse_sdpa(q, kv, plan_indices, ..., staged_rows=staged_row_list) with
+// any kv of kv_rows rows. Runs on sub_core_grids (one rectangle; default the whole compute grid). Each owner stages its
+// hottest rows (picked >= min_count times) until they cover knee_pct % of its picks, at most owner_cap.
+std::vector<ttnn::Tensor> sparse_sdpa_plan(
+    const ttnn::Tensor& indices,
+    uint32_t kv_rows,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
+    uint32_t knee_pct = 60,
+    uint32_t owner_cap = 127,
+    uint32_t min_count = 2);
 
 }  // namespace ttnn::transformer

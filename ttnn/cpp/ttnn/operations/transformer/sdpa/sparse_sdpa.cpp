@@ -4,6 +4,7 @@
 
 #include "ttnn/operations/transformer/sdpa/sparse_sdpa.hpp"
 #include "ttnn/operations/transformer/sdpa/device/sparse_sdpa_device_operation.hpp"
+#include "ttnn/operations/transformer/sdpa/device/sparse_sdpa_plan_device_operation.hpp"
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <cmath>
 
@@ -103,6 +104,16 @@ ttnn::Tensor sparse_sdpa(
         memory_config,
         stage_kv,
         staged_rows);
+}
+
+std::vector<ttnn::Tensor> sparse_sdpa_plan(
+    const ttnn::Tensor& indices,
+    uint32_t kv_rows,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
+    uint32_t knee_pct,
+    uint32_t owner_cap,
+    uint32_t min_count) {
+    return ttnn::prim::sparse_sdpa_plan(indices, kv_rows, sub_core_grids, knee_pct, owner_cap, min_count);
 }
 
 }  // namespace ttnn::transformer

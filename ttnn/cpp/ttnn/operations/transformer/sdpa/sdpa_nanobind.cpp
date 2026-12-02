@@ -520,6 +520,32 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("stage_kv") = true,
         nb::arg("staged_rows") = nb::none());
 
+    ttnn::bind_function<"sparse_sdpa_plan", "ttnn.transformer.">(
+        mod,
+        R"doc(
+        The exact KV staging plan of the sparse_sdpa calls that share `indices` ([1, 1, S, TOPK] uint32 row-major):
+        returns [plan_indices, staged_rows]. Pass them as sparse_sdpa(q, kv, plan_indices, ..., staged_rows=staged_rows)
+        with any kv of kv_rows rows (the attention grid needs at least 64 cores).
+
+        Args:
+            indices (ttnn.Tensor): the top-k indices (0xFFFFFFFF = masked, a contiguous tail).
+            kv_rows (int): rows of the caches the plan serves.
+
+        Keyword args:
+            sub_core_grids (ttnn.CoreRangeSet, optional): one rectangle of cores to plan on (default: the whole grid).
+            knee_pct (int): each owner stages rows until they cover this % of its picks. Default 60.
+            owner_cap (int): rows an owner stages at most (< 128). Default 127.
+            min_count (int): rows picked fewer times stay in DRAM. Default 2.
+        )doc",
+        &ttnn::transformer::sparse_sdpa_plan,
+        nb::arg("indices").noconvert(),
+        nb::arg("kv_rows"),
+        nb::kw_only(),
+        nb::arg("sub_core_grids") = nb::none(),
+        nb::arg("knee_pct") = 60,
+        nb::arg("owner_cap") = 127,
+        nb::arg("min_count") = 2);
+
     ttnn::bind_function<"sparse_sdpa_msa", "ttnn.transformer.">(
         mod,
         R"doc(
