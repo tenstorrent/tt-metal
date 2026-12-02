@@ -165,3 +165,35 @@ jN.state (job ids), jN.log, jN.exported (after its post), jN.done (rc at exit) h
 - After that wake: chain j10 may queue a second job and chain j11 (Mystic 0.25 file) follows; wait for seqv.rc
   (tt-project/state/runs/4121/seqv.rc) and read both in one run.
 - Follow-up handed on: main rendered from the 1344x768 start picture (see the section above).
+
+## Run 4142 (03:00 to 03:35 PST 12-02): jobs 128 and 130 read; job 137 (Mystic 0.25 file) in line
+- Job 128 (j6.2, HyperFlow on main, ex1 seed 42) read: main's still windows are as quiet and sharp as c and d; a shows the
+  change. Notify look-hf-main-ex1.notify.txt. README section HYPERFLOW ON MAIN, CAR SCENE.
+- Job 130 (j10.1, ErosMax low-step file v1t) read: 10 s text arm a is arm c bit for bit (serving sends H3_SOL_DENSE_JOB=1 there);
+  6 s arm a ran dddsss / dddsssss: a little more change on still parts in 2 of 4 sets (ex1 f6, ex4s f6 sign), none seen in the
+  ex4 text sets. Notify look-v1t.notify.txt. README section EROSMAX LOW-STEP FILE.
+- DRIVER FAULT, fixed in a888e71e17d0: drive_t1122.py `served_env` ignored the job kind, so clips/v1t-ex4s-10-f6-a-s44.mp4 (start
+  frame) got the dense-job switch serving sends for text jobs only. The clip equals arm c and is NOT as served; the as-served
+  cell (dddsss at 10 s start frame) is not rendered. facts1122.py `arm_a_fault` checks every arm a clip of a variant file
+  against serving's switches by kind; table1122.py and arm1122.py take the arm label from it, so TABLE.txt marks the row and
+  the job 137 facts notify cannot repeat the wrong label. The watcher's job 130 notify (arm.j10.notify.txt, 03:04 PST) called
+  that clip 'as served': wrong; my 03:18 PST notify corrects it. Job 137 copies the driver at job start, so it has the fix.
+- With-main sheets read: lx w0_270 f0, hf w0_270 f0, lx w1150_300 f121: no row stands out. Not read: both w0_270 f121
+  sheets, hf w1150_300 f121.
+- measure1122.sh rerun (detached `measure`, run 4142, rc 0): TABLE.txt 80 rows with the job 128 and 130 clips.
+- ltx-rt tip 8b988449e157: SOL_DEFAULT_ON still lists 10eros-max up to 10 s (the tree default still runs Sol-Attn on the
+  ErosMax file; sulphur's 7e38e3a3e sends full attention a request). A default change is a code task for the coordinator.
+- blx04 line at 03:25 PST: 135 (another project) running, 136 (task #1124), then 137.
+
+## Next wake (replaces the lists above)
+1. `cat j11.state`; `cat ../state/runs/4121/seqv.rc` (0 = chain j11 ended and exported); `arm.j11.notify.txt` is the facts
+   text the watcher sent. A chain that ended exit 7 submits one more job by itself (max 2 a chain): wait for seqv.rc.
+2. Records of the v1tm025 clips (clips/index.jsonl): noise sha equal inside a set; forwards of arm a against arm c;
+   `python3 -I -c "import facts1122"`-style check with `arm_a_fault` (empty on every arm a row). Serving sends the dense-job
+   switch for this file on ("image", 8) always and on ("text", 8) over 6 s: expect a = c at 10 s text and on the start frame,
+   a with sparse forwards at 6 s text only.
+3. Read crops/look/v1tm025-*-still-*.png (a against c), `ttp detach measure -- bash tt-project/t1122/measure1122.sh` (from
+   the root), one notify under 1900 bytes with what I see, README section for the Mystic file (edit README.reading.new,
+   copy to README.reading, cat README.head README.reading > README), NOT CHECKED and JOBS lines.
+4. out/*/*.yuv gone; tp-commit; receipts for o408, o379, o413, o423, o425 once the Mystic reading is in the folder;
+   result.json `message` with the whole answer.

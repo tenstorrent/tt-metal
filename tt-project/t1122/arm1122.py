@@ -18,6 +18,13 @@ variant = label.startswith("v1t")
 if variant:  # serving's per-request switches of its release 6c2e4e1e are part of arm a (drive_t1122.py served_env)
     ARM["a"] = "as served at the user's renders: tree defaults of 9cf21b09f31b and serving's per-request switches"
     ARM["c"] = "full attention, no low-res first forwards"
+
+
+def arm_text(r, f):
+    fault = facts1122.arm_a_fault(r, f["arm_env"]) if variant and r["mode"] == "a" else ""
+    return fault or ARM.get(r["mode"], r["mode"])
+
+
 ends = [f.split("\t") for f in (D / f"{chain}.state").read_text().splitlines()]
 ends = [f for f in ends if len(f) >= 5 and f[1] == "end"]
 job, status, code = (ends[-1][2], ends[-1][3], ends[-1][4]) if ends else ("none", "no job ended", "-")
@@ -44,7 +51,7 @@ for name in names:
     others = {json.dumps(o["noise_sha256"]) for o in rows.values() if o["name"] != name and set_of(o["name"]) == set_of(name)}
     noise = "the set's only clip so far" if not others else ("start noise as the set's other clips" if others == {json.dumps(r["noise_sha256"])} else "START NOISE DIFFERS from the set's other clips")
     fmt = r.get("prompt_format")
-    out.append(f"- clips/{name}.mp4: arm {r['mode']} ({ARM.get(r['mode'], r['mode'])}); {r['case']} ({r.get('kind', 'text')}), {r['seconds']} s, seed {r['seed']}; "
+    out.append(f"- clips/{name}.mp4: arm {r['mode']} ({arm_text(r, f)}); {r['case']} ({r.get('kind', 'text')}), {r['seconds']} s, seed {r['seed']}; "
                f"forwards {r['pattern_ran']}{'; request switches ' + facts1122.kv(f['arm_env']) if variant else ''}; video/audio shift {facts1122.shift_text(f)}; prompt {fmt or 'plain'}"
                f"{', %s chars' % r['prompt_chars'] if r.get('prompt_chars') else ''}; {noise}")
     arm = r["mode"]

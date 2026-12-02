@@ -95,3 +95,35 @@ def shift_text(f):
 
 def kv(d):
     return "not recorded" if d is None else (", ".join(f"{k}={v}" for k, v in d.items()) or "none")
+
+
+# serving's per-request switches by job kind (sulphur's ltx_server/h3.py request_env at its release 6c2e4e1e; the same cells as
+# drive_t1122.py SERVED_DENSE): the ErosMax file gets the dense-job switch on text jobs only, the Mystic file on 8-forward start-frame jobs too
+_SERVED_DENSE = {"v1t": {("text", 6): 6, ("text", 8): 6},
+                 "v1tm025": {("image", 8): None, ("text", 8): 6, ("text", 4): 6}}
+
+
+def served_switches(row):
+    """What serving sends with a request of this clip's file, kind, length and forwards (a table row or record of clips/index.jsonl)."""
+    label = row["label"].partition(".")[0]
+    kind = "text" if row["kind"] == "text" else "image"
+    env = {}
+    if label == "v1t" and (kind, row["seconds"], row["forwards"]) == ("text", 10, 4):
+        env["MINIMAX_H3_LOWRES_STEPS"] = "0"
+    cells = _SERVED_DENSE.get(label, {})
+    cell = (kind, row["forwards"])
+    if cell in cells and (cells[cell] is None or row["seconds"] > cells[cell]):
+        env["H3_SOL_DENSE_JOB"] = "1"
+    return env
+
+
+NOT_AS_SERVED = ("not as served: the driver sent {sent} where serving sends {served} for a job of this kind (driver fault, fixed in a888e71e17d0); "
+                 "what ran is in the forwards column")
+
+
+def arm_a_fault(row, arm_env):
+    """Empty when an arm a clip of a variant file got serving's own switches; else the text that says it is not as served."""
+    served = served_switches(row)
+    if dict(arm_env or {}) == served:
+        return ""
+    return NOT_AS_SERVED.format(sent=kv(arm_env) or "none", served=kv(served) or "none")
