@@ -77,9 +77,13 @@ MM = {"narrow": _MM_ENV in ("1", "narrow"), "wide": _MM_ENV in ("1", "wide")}
 _MM_BAD: set = set()  # shapes a config was rejected for (auto config from then on)
 _TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088}
 _NARROW_L1 = 640 << 10  # CB budget per core of a narrow config
-# Row-parallel linears and their reduce-scatter as one fused op (MeshLayout.linear_all_reduce); opt-in
-# (MAGI2_MMRS=1) until measured; toggled by the pass test's A/B.
-MMRS = {"on": os.environ.get("MAGI2_MMRS", "0") == "1"}
+# Row-parallel linears and their reduce-scatter as one fused op (MeshLayout.linear_all_reduce, tt_dit's v2.3 MMRS rule
+# configs): -3 to -6 ms per CFG pass (jobs 251004, 251199), tests at the bars with it on; MAGI2_MMRS=0 for the
+# separate matmul + reduce-scatter. Lossless path only (bf16 weights). Toggled by the pass test's A/B.
+MMRS = {"on": os.environ.get("MAGI2_MMRS", "1") != "0"}
+# The all-gathers of the TP all-reduce and of the MoE rows with tt_dit's row-count hyperparameters (more workers per
+# link, chunked syncs) instead of the op defaults: no gain (job 251199), off; MAGI2_CCL_HYPER=1. Data movement only.
+CCL_HYPER = {"on": os.environ.get("MAGI2_CCL_HYPER", "0") == "1"}
 
 
 def _narrow_config(x: ttnn.Tensor, w: ttnn.Tensor, dtype):
@@ -209,7 +213,7 @@ class MeshLayout:
             return x
         x = ttnn.typecast(x, ttnn.bfloat16) if x.dtype != ttnn.bfloat16 else x
         x = self.ccl_manager.reduce_scatter(x, dim=3, mesh_axis=self.tp_axis)
-        return self.ccl_manager.all_gather(x, dim=3, mesh_axis=self.tp_axis, use_hyperparams=False)
+        return self.ccl_manager.all_gather(x, dim=3, mesh_axis=self.tp_axis, use_hyperparams=CCL_HYPER["on"])
 
     def linear_all_reduce(self, lin: MagiLinear, x: ttnn.Tensor, masks=None) -> ttnn.Tensor:
         """all_reduce(lin(x, masks)) (a row-parallel linear summed over TP, bf16); with MMRS the matmul and the
@@ -244,7 +248,7 @@ class MeshLayout:
             dtype=ttnn.bfloat16, mm_progress_counters=ccl.get_mm_progress_counters_buffer(),
             mm_credit_counters=ccl.get_mm_credit_counters_buffer() if l1 else None,
         )  # fmt: skip
-        return ccl.all_gather(out, dim=3, mesh_axis=self.tp_axis, use_hyperparams=False)
+        return ccl.all_gather(out, dim=3, mesh_axis=self.tp_axis, use_hyperparams=CCL_HYPER["on"])
 
     def replicated(self, x: torch.Tensor, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT) -> ttnn.Tensor:
         return tensor.from_torch(x, device=self.mesh_device, dtype=dtype, layout=layout)

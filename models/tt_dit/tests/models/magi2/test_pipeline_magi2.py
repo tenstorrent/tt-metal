@@ -325,8 +325,41 @@ def test_preview_pass_time(mesh_device):
         # fused matmul + reduce-scatter for the row-parallel linears (opt-in MAGI2_MMRS; left at its default after)
         switches["mmrs"] = (lambda on: layers_magi2.MMRS.update(on=on), lambda: layers_magi2.MMRS["on"])
         switches["moeheads"] = (lambda on: tm_mod.MOE_HEADS.update(on=on), lambda: tm_mod.MOE_HEADS["on"])
+        switches["cclhyper"] = (lambda on: layers_magi2.CCL_HYPER.update(on=on), lambda: layers_magi2.CCL_HYPER["on"])
         group23 = [switches[k] for k in ("a2a", "moekcat", "roperot", "moeheads")]
         switches["a23"] = (lambda on: [s(on) for s, _ in group23], lambda: [e() for _, e in group23])
+        from models.tt_dit.models.transformers.magi2 import mhc_mix as mix_mod
+
+        # a21, everything off (the tip: mix mode 0, row_sumsq + matmul) vs everything on (mix mode 2, mhc_stats,
+        # mhc_post_stats); "mixonly": mix mode 2 vs 0 with the stats fusions off
+        def _a21(on, mix=True, fuse=True):
+            if mix:
+                mix_mod.MIX.update(mode=2 if on else 0)
+            if fuse:
+                tm_mod.LAYERFUSE.update(on=on)
+
+        a21_state = lambda: (mix_mod.MIX["mode"], sorted(mix_mod._BAD_MODES), dict(tm_mod.LAYERFUSE))  # noqa: E731
+        switches["a21"] = (_a21, a21_state)
+        switches["mixonly"] = (lambda on: (_a21(False, mix=False), _a21(on, fuse=False)), a21_state)
+        # the lossless a21 changes (MAGI2_LAYERFUSE: mhc_stats, mhc_post_stats, head permutes), mix mode as set (0)
+        switches["mixfpu"] = (lambda on: _a21(on, mix=False), a21_state)
+        # mhc_post_stats alone (the others on)
+        switches["layerfuse"] = (lambda on: (_a21(True, mix=False), tm_mod.LAYERFUSE.update(post=on)), a21_state)
+        # SDPA chunk sizes (MAGI2_AB=sdpa_q64k256+...): off = the current config, on = q / k chunks as named
+        from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_setup
+
+        attns = [layer.attention for layer in model.block.layers]
+        sdpa_default = (attns[0].program_config, attns[0].sdpa_compute, attns[0].ccl_offset)
+        for n in ab_names.replace("+", ",").split(","):
+            if n.startswith("sdpa_q") and "k" in n[6:]:
+                qc, kc = (int(v) for v in n[6:].split("k"))
+                alt = sdpa_setup(attns[0].layout.mesh_device, q_chunk=qc, k_chunk=kc, reserve="row")
+
+                def _set_sdpa(on, alt=alt):
+                    for a in attns:
+                        a.program_config, a.sdpa_compute, a.ccl_offset = alt if on else sdpa_default
+
+                switches[n] = (_set_sdpa, lambda: str(attns[0].program_config))
         # eltwise + moesum + mhccoef together (all on vs all off)
         group = [switches[k] for k in ("eltwise", "moesum", "mhccoef")]
         switches["eltwise_all"] = (lambda on: [s(on) for s, _ in group], lambda: [e() for _, e in group])
@@ -357,6 +390,8 @@ def test_preview_pass_time(mesh_device):
             res["fused_experts"] = ab_fused
             router_ab = {**(router_ab or {}), name: res}
             logger.info(f"CFG in one pass, {name} kernel A/B: {res}")
+        for a in attns:  # the SDPA sweep ends on the default config
+            a.program_config, a.sdpa_compute, a.ccl_offset = sdpa_default
         if ab_fused:
             for m in _moes(model):
                 m.fused_experts = False
