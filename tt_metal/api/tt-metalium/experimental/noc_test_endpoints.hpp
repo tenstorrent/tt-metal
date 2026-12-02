@@ -21,11 +21,15 @@ namespace tt::tt_metal::experimental::noc_test {
 
 enum class EndpointKind : uint8_t { DRAM, PCIE, ARC, L2CPU };
 
+// How a destination kind is requested, with the values of the test settings (NOC_TEST_PCIE and so on). ON fails with
+// the reason when the kind cannot be tested safely; IF_SAFE leaves it out instead and logs why.
+enum class Use : uint8_t { OFF = 0, ON = 1, IF_SAFE = 2 };
+
 struct EndpointOptions {
     bool dram = false;          // GDDR NIUs that are not their channel's preferred endpoint for a NOC
-    bool pcie = false;          // host memory through the PCIe tile
-    bool arc = false;           // ARC's telemetry table, read only
-    bool l2cpu = false;         // X280 (L2CPU) LIM
+    Use pcie = Use::OFF;        // host memory through the PCIe tile
+    Use arc = Use::OFF;         // ARC's telemetry table, read only
+    Use l2cpu = Use::OFF;       // X280 (L2CPU) LIM
     uint32_t region_bytes = 0;  // bytes each PCIe or L2CPU endpoint must hold: sources x slice size
     uint32_t packet_bytes = 0;  // NOC write size the test uses
 };
@@ -42,7 +46,7 @@ struct NocEndpoint {
 };
 
 // The endpoints enabled in options for the chip at device_coord. Blackhole only; PCIe, ARC and L2CPU only on chips with
-// their own PCIe link. Fails with the reason when a requested kind cannot be tested safely.
+// their own PCIe link. Fails with the reason when the dram NIUs or an ON kind cannot be tested safely.
 std::vector<NocEndpoint> get_endpoints(
     const distributed::MeshDevice& mesh_device,
     const distributed::MeshCoordinate& device_coord,
