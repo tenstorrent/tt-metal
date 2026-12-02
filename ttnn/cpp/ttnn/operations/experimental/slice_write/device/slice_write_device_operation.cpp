@@ -88,6 +88,15 @@ void SliceWriteDeviceOperation::validate_on_program_cache_miss(
             output_tensor.layout() == Layout::ROW_MAJOR,
         "Slice write with a ROW_MAJOR sharded input expects output tensor to be in ROW_MAJOR layout, got {}",
         output_tensor.layout());
+    // The same factory uses the output's logical row bytes as the TensorAccessor page size, so the output's pages
+    // must be unpadded rows; a width-padded output would put rows at the wrong offsets.
+    TT_FATAL(
+        !input_tensor.is_sharded() || input_tensor.layout() != Layout::ROW_MAJOR ||
+            output_padded_shape[-1] == output_tensor.logical_shape()[-1],
+        "Slice write with a ROW_MAJOR sharded input expects the output's padded last dim to equal its logical last "
+        "dim, got padded {} vs logical {}",
+        output_padded_shape[-1],
+        output_tensor.logical_shape()[-1]);
 }
 
 ttsl::hash::hash_t SliceWriteDeviceOperation::compute_program_hash(
