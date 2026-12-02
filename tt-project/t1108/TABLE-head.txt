@@ -1,0 +1,12 @@
+ANSWER (NOT FINAL, 20:00 PST 12-01: HyperFlow seeds 43 and 44 on main are in blx04's queue, job 057; the look is an AI's on stills, nobody has watched the clips or pairs):
+  1. Mystic 0.25 and 10Eros-Max Turbo on main: NO ANSWER. Main's loader cannot read these pruned single files, and the driver-side
+     re-pack that made them loadable fails its own control: Turbo through it repaints on main on 3 of 3 seeds, while the same request on
+     ltx-rt (same seed, noise, step grid, all dense) keeps the background on 3 of 3. Both rows are VOID. So whether Mystic's repaint is
+     an ltx-rt fault cannot be told from main this way; the re-pack is not repaired (the 19:00 PST order).
+  2. LightX2V on main (main's own loader, 4 forwards): the background is KEPT on 3 of 3 seeds (kept_min 0.63 / 0.80 / 0.82; the stills
+     agree: sign, wall, shelves and price signs as in frame 0).
+  3. HyperFlow on main (main's own loader, 8 forwards): seed 42 is KEPT (kept_min 0.85; the stills agree). Seeds 43 and 44 are
+     queued (blx04 job 057, a sixth job, ordered at 19:45 PST 12-01); until they are in, by the rule there is no arm verdict.
+  4. Main beside ltx-rt on the same request, the two models main loads itself: HyperFlow seed 42 0.852 against 0.846; LightX2V seed 42
+     0.626 against 0.613 and seed 44 0.822 against 0.826 (kept_min; block 'Main beside ltx-rt, the adapters' below). The trees agree
+     within 0.02 and both keep the background: where main can be compared, nothing points to a fault that only ltx-rt has.

@@ -11,9 +11,11 @@ Jobs: blx04 job 007 (Mystic 0.25, 16:08-16:18 PST 12-01) made no clip: its first
   Job 045 (HyperFlow, 19:11-19:19 PST 12-01) gave one clip, seed 42: the load took 381 s (325 s of it the conversion of the HyperFlow
   weights for the device, which this task does not save to its cache), the first clip 85 s, and the job's own time guard stopped before
   seed 43 ('60 s left, the clip needs about 98 s'; exit 7, no fault). A second HyperFlow job would load cold again and add one clip.
-  So the 5th and last job went to LightX2V, whose device weights are cached (task #1060's leaf, linked): job 049 (HyperFlow, queued)
+  So the 5th job went to LightX2V, whose device weights are cached (task #1060's leaf, linked): job 049 (HyperFlow, queued)
   was cancelled by the task before it started (not a started job) and job 053 (LightX2V) queued at 19:27 PST. HyperFlow seeds 43 and 44
-  are not rendered: the job cap (5 started jobs) is used up.
+  were then left out: the cap of 5 started jobs was used up. The 19:45 PST 12-01 update raised the cap to 6 for them: job 057
+  (HyperFlow seeds 43 and 44, 600 s preemptable) queued at 19:55 PST. No job follows it, whatever it gives.
+  Job 053 (LightX2V, 19:27-19:43 PST 12-01) gave all 3 clips: load 121 s, first clip 54.4 s, a warm clip 16.8 s.
 Like for like with ltx-rt's own renders of this request (task #1109, blx04 job 016, ltx-rt 2c54fa19e0ee, read from its records at
   17:46 PST 12-01): the start noise is the same on both trees for the same seed (sha256 of the drawn noise, seed 42: video 8373e3a61427c5c3,
   audio 349daab088c9b032; seed 44: video 3cf73970d8b8d41b, audio 2661cf4b2d127018), so no noise was loaded from a file; the prompt is the
@@ -27,8 +29,7 @@ Clip time on main, a side note (Mystic 0.25, job 017, warm clip seed 43; nothing
   (first runs of each stage). Model load 208 s. ltx-rt's dense forward for the same request reads 1.81 s (task #1109, job 016: clip 16.7 s).
   gap: this task changes no speed; against the 3.7 s target for the 10 s clip main's all-dense clip is 17.1 s over, and it opens no cut.
 Pairs for the user's own look: pairs/ex4-s<seed>-<arm>-ltxrt-served_left-main_right.mp4 (the relayer's served ltx-rt clip left, main right,
-  labelled, 1280 px wide, main's sound; Mystic and Turbo only. HyperFlow and LightX2V on ltx-rt are task #1109's rows, labels hf and lx: the table lists them
-  once they are on record; no pair is made with them here).
+  labelled, 1280 px wide, main's sound; Mystic and Turbo only: no served ltx-rt clip of this request is on record for the adapters).
   clips/ltxrt-served-<arm>-ex4-s<seed>.mp4 are copies of those served clips beside main's.
 The look: an AI read stills of main's clips at 0/50/100% (strips/look/), not the playing clips; nobody has watched the clips or pairs.
   No VBench and no audio check were ordered or run.
@@ -75,4 +76,7 @@ Every known difference between main's render and ltx-rt's same-driver render, ea
      differ here (245 frames, the serving box's own export run).
   10. box and driver: same box (blx04), our own drivers on both (drive_t1108.py on main, drive_t1109.py on ltx-rt), not the served API.
   11. VAE decode and audio decode code: NOT CHECKED.
-Pairs with the same-driver ltx-rt clip on the left: pairs/ex4-s<seed>-<arm>-ltxrt-samedriver_left-main_right.mp4 (Mystic and Turbo).
+Pairs with the same-driver ltx-rt clip on the left: pairs/ex4-s<seed>-<arm>-ltxrt-samedriver_left-main_right.mp4 (m025 and v1t, all
+  seeds; hf seed 42; lx seeds 42 and 44: task #1109's all-dense clips). LightX2V seed 43 has no all-dense ltx-rt clip, so its pair is
+  pairs/ex4-s43-lx-ltxrt-samedriver-dsss_left-main-dense_right.mp4 (ltx-rt with Sol on 3 of 4 forwards on the left, labelled so).
+  clips/ltxrt-box-<arm>-ex4-s<seed>.mp4 are copies of those same-driver ltx-rt clips.

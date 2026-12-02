@@ -346,7 +346,9 @@ def _run(mesh_device):
                 continue
             # the first clip of a process compiles or loads every program, and what it compiles stays for the next
             # job: it starts with whatever time is left; a later clip only when it fits
-            need = 40.0 if rendered == 0 else _times().get("clip_s", 30.0 + 6.0 * M["forwards"]) + 20
+            # no warm clip of this arm on record: on main one took 20.8-26.9 s at 8 forwards (jobs 017, 036) and 16.8 s
+            # at 4 (job 053)
+            need = 40.0 if rendered == 0 else _times().get("clip_s", 10.0 + 2.25 * M["forwards"]) + 20
             if _left() < need:
                 raise OutOfTime(f"{name}: {_left():.0f} s left, the clip needs about {need:.0f} s")
             clip_s = _render(pipeline, seed, name, req, image, rendered == 0)

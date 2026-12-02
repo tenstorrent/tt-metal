@@ -153,12 +153,12 @@ def main(sha, dest):
                     continue
                 rec = Path(f"/home/smarton/fasth3/data/t1109/out/{src}/{src}-f8-d-s{seed}.json")
                 rec = json.loads(rec.read_text()) if rec.exists() else {}
-                sha = ((rec.get("noise_sha256") or [{}])[0] or {}).get("video", "-")
+                nsha = ((rec.get("noise_sha256") or [{}])[0] or {}).get("video", "-")
                 strip = f"strips/{clip}.jpg" if (dest / "strips" / f"{clip}.jpg").exists() else f"/home/smarton/fasth3/private/fine-noise/repaint-ltx-rt/strips/{src}-f8-d-s{seed}.jpg"
                 out.append(
                     f"{name} | {seed} | ltx-rt 2c54fa19e0ee | 8 | all dense (Sol off) | existing (task #1109, same driver, blx04 job {rec.get('job', '-')}) | "
                     f"{k['kept_50']:.2f} | {k['kept_100']:.2f} | {k['kept_min']:.2f} | {'repainted' if k['kept_min'] < 0.4 else 'kept'} | "
-                    f"{look['read'] + ': ' + look['note'] if look else 'not read by this task'} | {strip} | {sha}"
+                    f"{look['read'] + ': ' + look['note'] if look else 'not read by this task'} | {strip} | {nsha}"
                 )
     # the adapters on ltx-rt: task #1109's cells hyperflow-ltxrt and lightx2v-ltxrt (its records and its own bgkept run, read only)
     q = Path("/home/smarton/fasth3/private/fine-noise/repaint-ltx-rt")
@@ -184,6 +184,48 @@ def main(sha, dest):
                 f"existing (task #1109, blx04 job {r.get('job', '-')}) | {nums} | {'-' if k is None else ('repainted' if k['kept_min'] < 0.4 else 'kept')} | "
                 f"{q}/strips/{r['name']}.jpg | {((r.get('noise_sha256') or [{}])[0] or {}).get('video', '-')}"
             )
+    # main beside ltx-rt for the adapters, pairs of the same request only: same seed, same start-noise sha256, same sigmas
+    # (main records 1 - sigma per forward), every forward dense on both
+    out += [
+        "",
+        "Main beside ltx-rt, the adapters (main's own loader, no re-pack), pairs of the same request: same seed, same start-noise sha256,",
+        "  same step grid, every forward dense on both trees, same prompt text, same box, same export recipe. Both sides' numbers are one",
+        "  bgkept.py; main's stills were read by this task, the ltx-rt stills by task #1109 (its table: the adapters keep on the seeds tried).",
+        "model | seed | main kept_min | ltx-rt kept_min | difference | start noise | step grid | ltx-rt attention | pair",
+    ]
+    for label, name in (("hf", "HyperFlow"), ("lx", "LightX2V")):
+        o = R / f"{sha[:12]}-{label}"
+        kept = {Path(r["clip"]).stem: r for r in lines(D / f"bgkept.{label}.jsonl")}
+        for r in lines(o / "results.jsonl"):
+            seed, mine = r["seed"], kept.get(r["clip"])
+            theirs = [x for x in qi if x["label"] == label and x["seed"] == seed]
+            dense = [x for x in theirs if set(x.get("pattern_ran") or "s") == {"d"}]
+            if mine is None or not theirs:
+                out.append(f"{name} | {seed} | {'-' if mine is None else format(mine['kept_min'], '.2f')} | no ltx-rt clip of this seed on record | - | - | - | - | -")
+                continue
+            x = (dense or theirs)[0]
+            k = qk.get(x["name"] + ".mp4")
+            rec = Path(f"/home/smarton/fasth3/data/t1109/out/{label}/{x['name']}.json")
+            rec = json.loads(rec.read_text()) if rec.exists() else {}
+            same_noise = r["noise_sha256"]["video"].startswith(((x.get("noise_sha256") or [{}])[0] or {}).get("video", "?"))
+            grid, theirs_grid = [1 - v for v in r["sigmas"]], rec.get("video_sigmas", [])
+            same_grid = len(theirs_grid) == len(grid) + 1 and all(abs(a - b) < 2e-5 for a, b in zip(grid, theirs_grid))
+            pair = f"pairs/ex4-s{seed}-{label}-ltxrt-samedriver{'' if dense else '-dsss'}_left-main{'' if dense else '-dense'}_right.mp4"
+            out.append(
+                f"{name} | {seed} | {mine['kept_min']:.3f} | {'-' if k is None else format(k['kept_min'], '.3f')} | "
+                f"{'-' if k is None else format(mine['kept_min'] - k['kept_min'], '+.3f')} | {'same' if same_noise else 'DIFFERS'} | "
+                f"{'same' if same_grid else 'DIFFERS or not on record'} | "
+                f"{'all dense (' + x['pattern_ran'] + ')' if dense else 'NOT like for like: ' + str(x.get('pattern_ran')) + ' (Sol on the s forwards); no all-dense clip of this seed'} | "
+                f"{pair if (dest / pair).exists() else '-'}"
+            )
+    out += [
+        "  Not the same on the two sides, and not checked further: the trees' own code (attention, pipeline); ltx-rt runs LightX2V with",
+        "  LoFi ring matmuls (its record) and main has no such setting; the start frame is first.jpg on main and task #1109's PNG copy of",
+        "  it on ltx-rt (pixels not compared by this task).",
+    ]
+    head = D / "TABLE-head.txt"
+    if head.exists():
+        out[2:2] = head.read_text().rstrip("\n").split("\n") + [""]
     notes = D / "TABLE-notes.txt"
     if notes.exists():
         out += ["", notes.read_text().rstrip()]

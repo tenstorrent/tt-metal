@@ -2,7 +2,8 @@
 # t1108 chain (repainted background, the tt-metal main row): the start-frame clips of case ex4, seeds 42, 43, 44, from
 # the main build, as blx04 broker jobs of run1108.sh: one job in the queue at a time, one model load a job, a cut job
 # continued by the next one. Arm order: Mystic 0.25, 10Eros-Max Turbo, HyperFlow, LightX2V.
-# Job cap: 5 started jobs in all (4 plus one retry, 600 s each; never 1200). Which arm the next job goes to:
+# Job cap: 6 started jobs in all (4 plus one retry, plus one for HyperFlow seeds 43 and 44: the 19:45 PST 12-01 update;
+# 600 s each; never 1200). Which arm the next job goes to:
 #   0. the arm named in <name>.prefer while it has fewer than 3 clips and fewer than 2 jobs (run 4069, 19:25 PST 12-01:
 #      lx, the last job: its weights are cached, so one job can give all 3 clips; HyperFlow's load takes 381 s);
 #   1. Mystic, then Turbo, while it has no clip (at most 3 jobs each): seed 42 of this pair is the question;
@@ -14,7 +15,7 @@
 # Results: <name>.results (PST); post1108.<label>.posted once that arm's numbers are out; <name>.done = exit code.
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1108; P=/home/smarton/fasth3/tt-metal/tt-project
-SHA=${1:?commit}; N=${2:-chain1108}; CAP=5
+SHA=${1:?commit}; N=${2:-chain1108}; CAP=6
 export FH_URGENT_TASK=t1108
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; rm -f "$M"
@@ -87,7 +88,8 @@ while [ $turn -lt 16 ]; do
   if [ $known = 0 ]; then
     [ "$(started)" -lt $CAP ] || { say "job cap reached ($CAP started): $LABEL has $(clips $LABEL) of 3 clips, no further job"; break; }
     if grep -q . "$CHAIN_STATE" 2>/dev/null; then
-      if seen=$(gate); then say "$key: a task #1109 job is in blx04's queue or ran ($seen): submitting"
+      if [ "${NOGATE:-0}" = 1 ]; then say "$key: submitting at once (the 19:45 PST update: 'submit it at this wake'; task #1109 is done and has no job in blx04's queue)"
+      elif seen=$(gate); then say "$key: a task #1109 job is in blx04's queue or ran ($seen): submitting"
       else
         say "$key: no task #1109 job on blx04 in the 30 minutes after our last job ended: submitting"
         ttp note "t1108: no job of task #1109 appeared in blx04's queue in the 30 minutes after our last job ended ($(now)); submitting $(cell $LABEL) job $key now, as the 15:55 PST update says." >> $D/$N.log 2>&1 || true

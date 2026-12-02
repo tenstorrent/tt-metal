@@ -145,3 +145,32 @@ notify (normal, under 2,000 chars); `python3 table1108.py ef845e9eb28a370e7f7c19
 `ttp obligation receipt o379`; delete /home/smarton/fasth3/data/t1108/repack (re-packed files) and what else is not
 needed; remove /tmp/t1108.dNOvO5 and /tmp/t1108_*; tp-commit; result.json `done`, `no_push`, with a follow-up
 'continue: HyperFlow seeds 43 and 44 on main' (and LightX2V seeds if any are missing).
+
+## State at 20:05 PST 12-01 (run 4076): LightX2V read (kept 3 of 3), one more job for HyperFlow seeds 43 and 44
+
+- Job 053 (LightX2V): 3 clips, kept on 3 of 3 (kept_min 0.626 / 0.797 / 0.822; stills kept; looks.json; `looked.lx` = 3).
+  Notify (normal) queued, text in state/runs/4076/notify-lx-final.txt. It called the table final: that was before the
+  19:45 PST update reached this run (19:58 PST). A low notify with the correction is queued too.
+- `table1108.py`: the block 'Main beside ltx-rt, the adapters' (main's clip beside task #1109's all-dense ltx-rt clip of
+  the same seed: kept_min, noise sha, step grid, pair file); the head comes from `TABLE-head.txt` (hand-written answer).
+  A bug fixed there (an inner loop overwrote `sha`). `pairs1108box.sh hf|lx` builds the adapter pairs.
+- The 19:45 PST update: job cap 6, one more job for HyperFlow on main, seeds 43 and 44. `chain1108.sh`: CAP=6 and
+  `NOGATE=1` (submit at once). `drive_t1108.py`: a later clip of a job needs the recorded warm clip time + 20 s, or
+  10 + 2.25 x forwards + 20 s when none is on record (48 s for HyperFlow), so seed 44 is not refused on a guess.
+  Relaunched as detached job `chain1108d` of run 4076 (`chain1108.rcfile`): hf.2 = blx04 job 057, queued 19:55 PST
+  behind job 055 (another project) and job 056 (task #1115). It is started job 6 of 6: nothing follows it.
+- Risk: the HyperFlow load is cold (381 s in job 045; other tasks' leaves were written by ltx-rt trees and are not
+  used, so the row stays main's own loader). 15 s start + 381 s load + 62-85 s first clip + 21-27 s warm clip against
+  the 540 s deadline: both clips fit only if the load is no slower than in job 045. One clip: report it, no further job.
+- Deleted the 10 lossless .yuv files of the exported clips (data folder 3.3 G). Milestone receipt on o379 filed
+  (main-vs-ltx-rt) at 19:50 PST; it leaves the obligation open.
+- TABLE-head.txt says NOT FINAL and point 3 says seeds 43 and 44 are queued: rewrite both after job 057.
+
+Next step (standard wake, reads stills): `tail chain1108.results`; if job 057 failed or gave fewer than 2 clips, its
+log's last 20 lines and first error line (`tt-device-mcp logs -j 057`); read `strips/look/main-hf-ex4-s43.jpg` and
+`-s44.jpg` beside `bgkept.hf.jsonl` by RULE.txt; add `main-hf-ex4-s43` / `-s44` to looks.json; `echo <n> > looked.hf`;
+`bash pairs1108box.sh hf`; TABLE-head.txt (final; the HyperFlow arm verdict if 2 or more seeds) and the Jobs paragraph
+of TABLE-notes.txt (job 057: load time, clips); `python3 table1108.py ef845e9eb28a370e7f7c19f3cba6dd46803dddc5` and
+check main's HyperFlow rows sit beside task #1109's (same seeds), each with its strip and pair; notify (normal, under
+2,000 chars, PST); `ttp obligation progress o379`; delete the new .yuv files; tp-commit and `tp-commit --check`;
+result.json `done`, `no_push`, cells hyperflow-main-s43 / -s44 as run or as not run with the reason. No further job.
