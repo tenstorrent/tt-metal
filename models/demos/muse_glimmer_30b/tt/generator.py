@@ -10,7 +10,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.demos.muse_glimmer_30b.tt.sampling import lane_seeds, normalize_sampling
+from models.demos.muse_glimmer_30b.tt.sampling import lane_seeds, normalize_sampling, replica_lane_seeds
 
 
 class MuseGlimmerGenerator:
@@ -360,8 +360,9 @@ class MuseGlimmerGenerator:
         is_sampled = normalize_sampling(sampling, self.models[0].args.max_top_k) is not None
         if dev_sp is not None and is_sampled:
             # make the device draws reproducible from `seed`
-            for m in self.models:
-                m.sampling.seed_manager.reset_seed(dev_sp.seed, list(range(32)))
+            seeds = replica_lane_seeds(seed, len(self.models))
+            for r, m in enumerate(self.models):
+                m.sampling.seed_manager.reset_seed(seeds[r * 32 : (r + 1) * 32], list(range(32)))
         t0 = time.time()
         if dev_sp is not None:
             cur = self.prefill_tokens(prompts, dev_sp)

@@ -30,6 +30,12 @@ def normalize_sampling(sampling, max_top_k):
     return temperature, top_p, k
 
 
+def replica_lane_seeds(seed, dp, lanes=32):
+    """Seeds for dp replicas x `lanes` lanes: every (replica, lane) gets its own seed, so equal prompts in the same
+    slot of two replicas sample different continuations. Replica 0 keeps lane_seeds(seed, lanes)."""
+    return lane_seeds(seed, dp * lanes)
+
+
 def lane_seeds(seed, n=32):
     """n distinct, well-mixed seeds in [1, 2**31 - 1) derived from `seed`.
     Seeds `seed + i` correlate lanes across steps through the seed manager's (seed XOR counter) hash,
@@ -49,7 +55,15 @@ def _bf16(x):
 
 def filtered_probs(values, ids, temperature, top_p, top_k):
     """values [R, C] float logits, ids [R, C] int64 (C >= top_k, any column order), top_k already normalised.
-    Returns (probs [R, top_k] float32, ids [R, top_k] int64), rows sorted by logit descending."""
+    Returns (probs [R, top_k] float32, ids [R, top_k] int64), rows sorted by logit descending.
+
+    Relation to the device sampler (ttnn sampling op, compute/sampling.cpp): the logits, 1/temperature and top_p are
+    rounded to bf16 here as the device does, but the softmax and the cumulative sum run in float32, whereas the device
+    uses approximate exp and bf16-packed probabilities for its top-p cutoff. The two agree except when the cumulative
+    probability lies within bf16 rounding (about 2**-8 relative) of top_p: there the device may keep or drop one more
+    token than this function. The speculative path samples with this function on the host for both the draft
+    acceptance test and the bonus token, so its distribution is the float32 one; tests/test_sampling.py compares it
+    with the device sampler statistically, not bit for bit."""
     values = torch.as_tensor(values).float().to(torch.bfloat16).float()
     ids = torch.as_tensor(ids).long()
     top_values, index = torch.sort(values, dim=-1, descending=True, stable=True)
