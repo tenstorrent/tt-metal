@@ -632,7 +632,7 @@ TEST_F(DriscService, FirstClientLaunchesAndLastStops) {
     attach(client, {0});
     for (uint32_t noc = 0; noc < num_nocs; noc++) {
         const SeatClient& seat = client->seat(0, noc);
-        EXPECT_TRUE(seat.launched()) << "NoC" << noc;
+        EXPECT_TRUE(SeatClientAccess::impl(seat).launched()) << "NoC" << noc;
         EXPECT_TRUE(seat.running()) << "NoC" << noc;
         EXPECT_TRUE(heartbeat_moves(seat)) << "NoC" << noc << " kernel loop is not running";
     }
@@ -704,8 +704,11 @@ TEST_F(DriscService, SecondClientJoinsAndOutlivesTheFirst) {
     attach(first, {0});
     attach(second, {0});
     for (uint32_t noc = 0; noc < num_nocs; noc++) {
-        EXPECT_FALSE(second->seat(0, noc).launched()) << "NoC" << noc << ": a second client relaunched the kernel";
-        EXPECT_NE(second->seat(0, noc).slot(), first->seat(0, noc).slot()) << "NoC" << noc;
+        EXPECT_FALSE(SeatClientAccess::impl(second->seat(0, noc)).launched())
+            << "NoC" << noc << ": a second client relaunched the kernel";
+        EXPECT_NE(
+            SeatClientAccess::impl(second->seat(0, noc)).slot(), SeatClientAccess::impl(first->seat(0, noc)).slot())
+            << "NoC" << noc;
     }
     first.reset();
     Exerciser exerciser(device(), *second, 0, 2);
@@ -747,13 +750,15 @@ TEST_F(DriscService, StaleDetachIsIgnored) {
     attach(client, {0});
     const SeatClient& seat = client->seat(0, 0);
     const DriscCore core = device().core(seat_of(seat));
-    const uint32_t stale_gen = seat.gen() == abi::SLOT_GEN_MASK ? 1 : seat.gen() + 1;
+    const uint32_t stale_gen =
+        SeatClientAccess::impl(seat).gen() == abi::SLOT_GEN_MASK ? 1 : SeatClientAccess::impl(seat).gen() + 1;
     core.write_l1_u32(
-        abi::L1CommandBlockLayout::exit_mailbox_addr(seat.slot()), abi::slot_word(abi::SLOT_DETACH, stale_gen));
+        abi::L1CommandBlockLayout::exit_mailbox_addr(SeatClientAccess::impl(seat).slot()),
+        abi::slot_word(abi::SLOT_DETACH, stale_gen));
     std::this_thread::sleep_for(scan_wait);
     EXPECT_EQ(
-        core.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(seat.slot())),
-        abi::slot_word(abi::SLOT_ATTACH, seat.gen()))
+        core.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(SeatClientAccess::impl(seat).slot())),
+        abi::slot_word(abi::SLOT_ATTACH, SeatClientAccess::impl(seat).gen()))
         << "a DETACH of another generation detached the slot";
     EXPECT_TRUE(seat.running());
     Exerciser exerciser(device(), *client, 0, 4);
@@ -769,8 +774,8 @@ TEST_F(DriscService, DetachWaitsForTheSeatGate) {
     attach(client, {0});
     const SeatClient& seat = client->seat(0, 0);
     const DriscCore core = device().core(seat_of(seat));
-    const uint32_t ack_addr = abi::L1CommandBlockLayout::ack_addr(seat.slot());
-    const uint32_t attached = abi::slot_word(abi::SLOT_ATTACH, seat.gen());
+    const uint32_t ack_addr = abi::L1CommandBlockLayout::ack_addr(SeatClientAccess::impl(seat).slot());
+    const uint32_t attached = abi::slot_word(abi::SLOT_ATTACH, SeatClientAccess::impl(seat).gen());
     std::optional<internal::drisc_service::SeatGate> gate(
         std::in_place, seat_of(seat).id, std::chrono::milliseconds(1000));
     std::thread detach([&] { client.reset(); });
@@ -1035,7 +1040,8 @@ TEST_F(DriscService, HungKernelIsRelaunchedOnlyBySoleClient) {
 
     std::optional<Client> sole;
     attach(sole, {0});
-    EXPECT_TRUE(sole->seat(0, 0).launched()) << "the sole client did not relaunch the hung kernel";
+    EXPECT_TRUE(SeatClientAccess::impl(sole->seat(0, 0)).launched())
+        << "the sole client did not relaunch the hung kernel";
     EXPECT_TRUE(sole->seat(0, 0).running());
     EXPECT_TRUE(heartbeat_moves(sole->seat(0, 0))) << "the relaunched kernel is not running";
     Exerciser exerciser(device(), *sole, 0, 9);
@@ -1093,9 +1099,12 @@ TEST_F(DriscService, DetachWithWorkInFlight) {
 
     const DriscCore core = device().core(seat_of(seat));
     core.write_l1_u32(
-        abi::L1CommandBlockLayout::exit_mailbox_addr(seat.slot()), abi::slot_word(abi::SLOT_DETACH, seat.gen()));
-    const uint32_t freed = abi::slot_word(abi::SLOT_FREED, seat.gen());
-    const auto ack = [&] { return core.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(seat.slot())); };
+        abi::L1CommandBlockLayout::exit_mailbox_addr(SeatClientAccess::impl(seat).slot()),
+        abi::slot_word(abi::SLOT_DETACH, SeatClientAccess::impl(seat).gen()));
+    const uint32_t freed = abi::slot_word(abi::SLOT_FREED, SeatClientAccess::impl(seat).gen());
+    const auto ack = [&] {
+        return core.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(SeatClientAccess::impl(seat).slot()));
+    };
     ASSERT_TRUE(wait_until(std::chrono::milliseconds(abi::DETACH_TIMEOUT_MS), [&] { return ack() == freed; }))
         << "ack " << ack() << ", want " << freed;
     const std::vector<uint32_t> at_free(host.at(0), host.at(0) + slot_size / sizeof(uint32_t));
@@ -1223,14 +1232,17 @@ TEST_F(DriscService, DetachMidBatch) {
         }
         const SeatClient& seat = victim[v]->seat(0, 0);
         core.write_l1_u32(
-            abi::L1CommandBlockLayout::exit_mailbox_addr(seat.slot()), abi::slot_word(abi::SLOT_DETACH, seat.gen()));
+            abi::L1CommandBlockLayout::exit_mailbox_addr(SeatClientAccess::impl(seat).slot()),
+            abi::slot_word(abi::SLOT_DETACH, SeatClientAccess::impl(seat).gen()));
     }
     std::vector<std::vector<uint32_t>> at_free;
     std::vector<uint32_t> in_flight_at_free;
     for (uint32_t v = 0; v < victims; v++) {
         const SeatClient& seat = victim[v]->seat(0, 0);
-        const uint32_t freed = abi::slot_word(abi::SLOT_FREED, seat.gen());
-        const auto ack = [&] { return core.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(seat.slot())); };
+        const uint32_t freed = abi::slot_word(abi::SLOT_FREED, SeatClientAccess::impl(seat).gen());
+        const auto ack = [&] {
+            return core.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(SeatClientAccess::impl(seat).slot()));
+        };
         ASSERT_TRUE(wait_until(std::chrono::milliseconds(abi::DETACH_TIMEOUT_MS), [&] { return ack() == freed; }))
             << "victim " << v << ": ack " << ack() << ", want " << freed;
         at_free.emplace_back(hosts[v]->at(0), hosts[v]->at(0) + host_span / sizeof(uint32_t));
