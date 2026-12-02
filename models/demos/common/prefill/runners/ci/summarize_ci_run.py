@@ -23,7 +23,7 @@ _RANK_LAYERS = re.compile(r"\[pp rank (\d+)/(\d+)\] .*?layers=\[(\d+), (\d+)\)")
 _MIN_LAYER_ACK_GAP_S = 0.5e-3
 # Each runner rank's start-up line (prefill_runner.py).
 _RANK_SETUP = re.compile(
-    r"\[pp rank (?P<rank>\d+)/(?P<ranks>\d+)\] mesh=\((?P<rows>\d+), (?P<cols>\d+)\) "
+    r"\[pp rank (?P<rank>\d+)/(?P<ranks>\d+)\] (?:stage=\d+/\d+ host_rank=\d+ )?mesh=\((?P<rows>\d+), (?P<cols>\d+)\) "
     r"layers=\[(?P<lo>\d+), (?P<hi>\d+)\) .*?chunk_size=(?P<chunk>\d+) forward_chunks=(?P<cpf>\d+) "
     r"max_seq_len=\d+ num_users=(?P<users>\d+) "
     r"sp=(?P<sp>\d+) tp=(?P<tp>\d+) sp_axis=(?P<axis>\d+) traced=(?P<traced>[01])"

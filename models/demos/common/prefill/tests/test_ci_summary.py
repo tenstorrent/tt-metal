@@ -48,14 +48,15 @@ def test_perf_summary_and_gate_name_what_ran(tmp_path, monkeypatch):
     from models.demos.common.prefill.runners.ci import perf_gate
     from models.demos.common.prefill.runners.ci.summarize_ci_run import _perf_metrics, _setup_from_logs
 
-    # Each runner rank's start-up line, as mpirun tags it; the last stage is shorter.
+    # Each runner rank's start-up line, verbatim as prefill_runner.py prints it and mpirun tags it in an SC4 job
+    # (one rank per stage, so host_rank 0); the last stage is shorter.
     logs = tmp_path / "ranklogs"
     logs.mkdir()
     (logs / "stdout").write_text(
         "".join(
-            f"[1,{r}]<stdout>: [pp rank {r}/8] mesh=(4, 4) layers=[{12 * r}, {min(12 * r + 12, 93)}) is_first={r == 0} "
-            f"is_last={r == 7} chunk_size=2560 forward_chunks=4 max_seq_len=1064960 num_users=87 "
-            "sp=4 tp=4 sp_axis=1 traced=1\n"
+            f"[1,{r}]<stdout>: [pp rank {r}/8] stage={r}/8 host_rank=0 mesh=(4, 4) "
+            f"layers=[{12 * r}, {min(12 * r + 12, 93)}) is_first={r == 0} is_last={r == 7} "
+            "chunk_size=2560 forward_chunks=4 max_seq_len=1064960 num_users=87 sp=4 tp=4 sp_axis=1 traced=1\n"
             for r in range(8)
         )
     )
