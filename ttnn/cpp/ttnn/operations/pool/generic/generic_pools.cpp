@@ -936,6 +936,9 @@ enum class Pool2dExecutionPath {
 // slice configuration and input tensor properties
 Pool2dExecutionPath determine_pool2d_execution_path(
     const ttnn::Tensor& input_tensor, const std::optional<const Op2DSliceConfig>& slice_config) {
+    TT_FATAL(
+        !slice_config.has_value() || !slice_config->is_fixed(),
+        "Pool2D does not support fixed 2D DRAM slices (slice_height and slice_width)");
     bool is_l1 = input_tensor.memory_config().is_l1();
 
     // If slice config explicitly specifies L1_FULL, use L1 path
