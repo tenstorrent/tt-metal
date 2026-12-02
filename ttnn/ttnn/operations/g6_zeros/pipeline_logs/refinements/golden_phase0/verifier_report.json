@@ -1,12 +1,12 @@
 {
   "summary": {
     "total": 19,
-    "supported_pass": 13,
+    "supported_pass": 19,
     "supported_fail": 0,
     "supported_marked_xfail": 0,
     "supported_skipped": 0,
     "supported_other": 0,
-    "xfail_expected": 6,
+    "xfail_expected": 0,
     "xpass_drift": 0,
     "xfail_wrong_mode": 0,
     "xfail_other": 0,
@@ -34,6 +34,30 @@
         "status": "passed"
       },
       {
+        "nodeid": "eval/golden_tests/g6_zeros/test_golden.py::test_op[32831x1x32x256-dtype=BFLOAT8_B-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_zeros/test_golden.py::test_op[1x4x256x128-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_zeros/test_golden.py::test_op_loose[loose0-32831x1x32x256-dtype=BFLOAT8_B-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
         "nodeid": "eval/golden_tests/g6_zeros/test_golden.py::test_op_loose[loose1-16x12x128x128-dtype=FLOAT32-layout=TILE]",
         "axes": {
           "dtype": "FLOAT32",
@@ -50,6 +74,14 @@
         "status": "passed"
       },
       {
+        "nodeid": "eval/golden_tests/g6_zeros/test_golden.py::test_op_loose[loose3-1x4x256x128-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
         "nodeid": "eval/golden_tests/g6_zeros/test_golden.py::test_op_loose[loose4-8x12x128x128-dtype=FLOAT32-layout=TILE]",
         "axes": {
           "dtype": "FLOAT32",
@@ -61,6 +93,22 @@
         "nodeid": "eval/golden_tests/g6_zeros/test_golden.py::test_op_loose[loose5-16x12x128x128-dtype=FLOAT32-layout=TILE]",
         "axes": {
           "dtype": "FLOAT32",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_zeros/test_golden.py::test_op_loose[loose6-1x4x256x128-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_zeros/test_golden.py::test_op_loose[loose7-32831x1x32x256-dtype=BFLOAT8_B-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
           "layout": "TILE"
         },
         "status": "passed"
@@ -120,56 +168,6 @@
           "layout": "TILE"
         },
         "status": "passed"
-      }
-    ],
-    "xfail_expected": [
-      {
-        "nodeid": "eval/golden_tests/g6_zeros/test_golden.py::test_op[32831x1x32x256-dtype=BFLOAT8_B-layout=TILE]",
-        "axes": {
-          "dtype": "BFLOAT8_B",
-          "layout": "TILE"
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_zeros/test_golden.py::test_op[1x4x256x128-dtype=BFLOAT16-layout=TILE]",
-        "axes": {
-          "dtype": "BFLOAT16",
-          "layout": "TILE"
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_zeros/test_golden.py::test_op_loose[loose0-32831x1x32x256-dtype=BFLOAT8_B-layout=TILE]",
-        "axes": {
-          "dtype": "BFLOAT8_B",
-          "layout": "TILE"
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_zeros/test_golden.py::test_op_loose[loose3-1x4x256x128-dtype=BFLOAT16-layout=TILE]",
-        "axes": {
-          "dtype": "BFLOAT16",
-          "layout": "TILE"
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_zeros/test_golden.py::test_op_loose[loose6-1x4x256x128-dtype=BFLOAT16-layout=TILE]",
-        "axes": {
-          "dtype": "BFLOAT16",
-          "layout": "TILE"
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_zeros/test_golden.py::test_op_loose[loose7-32831x1x32x256-dtype=BFLOAT8_B-layout=TILE]",
-        "axes": {
-          "dtype": "BFLOAT8_B",
-          "layout": "TILE"
-        },
-        "status": "xfail"
       }
     ]
   }
