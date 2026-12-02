@@ -164,6 +164,15 @@ inline constexpr std::uint32_t quant_replay_len() {
     }
 }
 
+// Body length each OP's last quant_family_init recorded, so quant_family can assert it replays that length:
+// an init and a calculate_* that disagree on the Int8 output or int8 input would replay one slot too few or
+// too many. Only LLK_ASSERT_BLOCK writes it and LLK_ASSERT reads it, like llk_assert_fp32_dest_acc_en.
+#ifdef ENABLE_LLK_ASSERT
+inline std::uint32_t quant_assert_replay_len[3] = {};
+#else
+extern std::uint32_t quant_assert_replay_len[3];
+#endif
+
 __attribute__((always_inline)) inline void _quant_load_imm32_(const std::uint32_t lreg, const std::uint32_t bits) {
     TT_SFPLOADI(lreg, sfpi::SFPLOADI_MOD0_LOWER, bits & 0xFFFF);
     TT_SFPLOADI(lreg, sfpi::SFPLOADI_MOD0_UPPER, bits >> 16);
@@ -283,6 +292,7 @@ inline void quant_family_init(const std::uint32_t zero_point, const std::uint32_
 
     constexpr std::uint32_t slot = quant_replay_slot<OP>();
     constexpr std::uint32_t len = quant_replay_len<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT>();
+    LLK_ASSERT_BLOCK(quant_assert_replay_len[static_cast<std::uint32_t>(OP)] = len);
     load_replay_buf<slot, len, /*exec_while_loading=*/false>([] {
         if constexpr (INT8_INPUT) {
             TTI_SFPXOR(p_sfpu::LREG7, p_sfpu::LREG0);  // e = byte ^ 0x80 = x + 128
@@ -343,6 +353,9 @@ inline void quant_family(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     constexpr std::uint32_t slot = quant_replay_slot<OP>();
     constexpr std::uint32_t len = quant_replay_len<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT>();
+    LLK_ASSERT(
+        quant_assert_replay_len[static_cast<std::uint32_t>(OP)] == len,
+        "quant_family: OUTPUT_FORMAT / INT8_INPUT disagree with quant_family_init");
     constexpr auto A_FORMAT = (OP == QuantVariant::Quant) ? p_sfpu::sfpmem::FP32 : p_sfpu::sfpmem::INT32;
     constexpr auto OUT_FORMAT = (OP == QuantVariant::Dequant) ? p_sfpu::sfpmem::FP32 : p_sfpu::sfpmem::INT32;
 
