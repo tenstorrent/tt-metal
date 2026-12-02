@@ -5,7 +5,24 @@ clip; never rewritten). Working data: `/home/smarton/fasth3/data/t1123/` (ledger
 Tree: ltx-rt `2c54fa19e0ee180289df918657bcdc39161b0286` (copy `data/t1123/tree-2c54fa19e0ee`), build
 `637749d9365e50e6d6606036abca19e6577b39b5`.
 
-# STATE NOW (run 4204, written 09:40 PST 12-02): read this section first, then the sections below
+# AFTER THE REBOOT (run 4217, written 10:05 PST 12-02): read this first, then the run 4204 section below
+
+- blx04 rebooted at 09:51 PST: chip 18 left the PCIe bus after another task's job 200 ended (broker jobs 212-218:
+  fabric check killed, two bridge resets failed, the broker's own power cycle). No job of this task was running.
+  Job 210 (m100.3, queued 09:42 PST) expired in the queue: the chain counts that as no try.
+- The old sequence `seq1123t` (run 4149) and chain m100 died with the host. Read-only checks at 09:59 PST passed
+  (`fasth3-box-health blx04` exit 0, `ttp occupancy blx04 --step test` free, disk check 0, 565 G free, no process of
+  ours left), and the same script was relaunched at 10:00 PST as **`seq1123u`** from run 4217:
+  `ttp detach seq1123u --idle-ok "waits on the blx04 broker" -- bash .../t1123/seq1123s.sh`. It took the state from
+  `chains/` (m100 todo, m025 ended, six adapter rows todo); m100 adopted job 210 as expired and submits m100.4,
+  its third and last job (the Mystic 1.0 hedgehog clip; the leaf and the kernel cache are on disk, so the load is warm).
+- Wait probe now: `ttp detach --check .../state/runs/4217/seq1123u.rc --rows .../lightx2v-10eros/clips/index.jsonl
+  --after 3`. Nothing else changed: 3 rows read, 4 of 14 jobs ran, the verdicts of the run 4204 section stand.
+- Run 4210 (09:55 PST, a wake with nothing new): job 183's exit 7 was the driver's own time guard after the alley
+  clip, job 194 was the Mystic 0.25 row's own job. Lowering the sequence's 513 G floor to build the next base early
+  was weighed and dropped: cleanup task #1147 is open, so one model at a time stays.
+
+# STATE (run 4204, written 09:40 PST 12-02)
 
 **Read so far: 3 rows of `clips/index.jsonl`** (4 of 14 jobs ran: 160, 172, 183, 194). The next wait uses `--after 3`.
 - Result file: `/home/smarton/fasth3/private/lightx2v-10eros/TABLE.txt` (and `README.txt`). Verdicts by
