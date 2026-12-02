@@ -4438,7 +4438,13 @@ call caches key on every property their programs depend on. Handover with the ex
   - Before / after (what was refused and is accepted now): bf8 / bf4 / fp32 / row-major / other-tile / DRAM-sharded
     / block COL_MAJOR inputs, leading dims > 1, bf8 / bf4 outputs, DRAM-sharded outputs, preallocated outputs of
     another spec, bias, transpose_a / transpose_b, compute_kernel_config / program_config / core_grid / output_tile /
-    optional_output_tensor arguments. Still refused: §2.22 IO list in SUPPORT_MATRIX.md ("Refused").
+    optional_output_tensor arguments. Still refused: SUPPORT_MATRIX.md "Still refused".
+  - Verified [M] (BH Galaxy chip, TTOP bh-glx-120-d08u14 / d06u02 chip 0, 2026-12-01/02): test_automatmul_io 421
+    passed, the rest of the suite 950 passed (GLX-11's node deselected), 0 failed. QB2 run queued (no QB2 free).
+    Converted-cell cost (traced, us over the native call, `fp_model/io/io_cost.py`): bf8 out +1.6..+2.1 at M = 32,
+    +16 at M = 512 (2560 x 4096); bf8 in +4.6..+9.7 / +13; bias +2.6..+3.5 / +23; fp32 in +4.8..+20; batch fold
+    +1.1..+1.4 at decode (the padded rows). ttnn.linear (program_config None) is slower on every one of these cells
+    and refuses row-major / DRAM-sharded inputs and DRAM-sharded / block COL_MAJOR outputs.
 
 ### 2.21 Blackhole Galaxy: what differs, what was changed, how it compares with tt-metal (GLX, 2026-11-27)
 
