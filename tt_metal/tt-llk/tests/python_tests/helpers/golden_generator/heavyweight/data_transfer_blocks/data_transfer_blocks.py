@@ -16,7 +16,6 @@ architecture is a set of those units injected here.
 See `README.md` for what each block models and why.
 """
 
-from functools import partial
 from typing import FrozenSet, Optional, Tuple, Union
 
 import torch
@@ -45,16 +44,12 @@ from .l1_support import Geometry, L1Buffer, L1Support
 from .storage import (  # noqa: F401
     BF16_MANT_BITS,
     DEST_32_BIT_FORMATS,
-    DEST_STORAGE_FORMATS,
-    INT32_DEST_COMPATIBLE,
     SRC_MANT_BITS,
     SRC_STORAGE_FORMATS,
-    SRCS_STORAGE_FORMATS,
     as_dest_acc,
     flush_subnormals,
     saturate_to_integer,
     truncate_mantissa,
-    truncate_src_mantissa,
 )
 from .units.fidelity import PhaseMemo
 from .units.pack_effects import PackEdgeMask
@@ -314,20 +309,24 @@ class DataTransferBlocks:
 
 
 # Architecture factories, not subclasses: a subclass would reintroduce somewhere
-# to override a transfer. ``partial`` rather than a plain function, because one
-# assigned as a class attribute would bind as a method and pass ``self`` as the
-# architecture -- a function is a descriptor and ``partial`` is not.
+# to override a transfer. Plain functions, not ``partial``: these are module
+# globals, so nothing binds them as methods, and a function keeps the docstring,
+# the signature and the return annotation that a ``partial`` object loses.
 
-QuasarDataTransferBlocks = partial(DataTransferBlocks, QuasarArch())
-QuasarDataTransferBlocks.__doc__ = (
-    "Quasar: MX formats, no block float, and the only SrcS register."
-)
 
-WormholeDataTransferBlocks = partial(DataTransferBlocks, WormholeArch())
-WormholeDataTransferBlocks.__doc__ = "Wormhole: block float, no MX."
+def QuasarDataTransferBlocks() -> DataTransferBlocks:
+    """Quasar: MX formats, no block float, and the only SrcS register."""
+    return DataTransferBlocks(QuasarArch())
 
-BlackholeDataTransferBlocks = partial(DataTransferBlocks, BlackholeArch())
-BlackholeDataTransferBlocks.__doc__ = "Blackhole: block float, no MX, plus Fp8_e4m3."
+
+def WormholeDataTransferBlocks() -> DataTransferBlocks:
+    """Wormhole: block float, no MX."""
+    return DataTransferBlocks(WormholeArch())
+
+
+def BlackholeDataTransferBlocks() -> DataTransferBlocks:
+    """Blackhole: block float, no MX, plus Fp8_e4m3."""
+    return DataTransferBlocks(BlackholeArch())
 
 
 __all__ = [
@@ -336,9 +335,7 @@ __all__ = [
     "BlackholeArch",
     "BlackholeDataTransferBlocks",
     "DEST_32_BIT_FORMATS",
-    "DEST_STORAGE_FORMATS",
     "DataTransferBlocks",
-    "INT32_DEST_COMPATIBLE",
     "L1Buffer",
     "L1Support",
     "MX_FORMATS",
@@ -347,7 +344,6 @@ __all__ = [
     "QuasarDataTransferBlocks",
     "SRC_MANT_BITS",
     "SRC_STORAGE_FORMATS",
-    "SRCS_STORAGE_FORMATS",
     "UnmodelledHardwareWarning",
     "WormholeArch",
     "WormholeDataTransferBlocks",
@@ -355,5 +351,4 @@ __all__ = [
     "flush_subnormals",
     "saturate_to_integer",
     "truncate_mantissa",
-    "truncate_src_mantissa",
 ]
