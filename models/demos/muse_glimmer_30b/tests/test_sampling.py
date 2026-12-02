@@ -159,3 +159,12 @@ def test_device_sampling_matches_filtered_probs(mesh_device, tp):
 
     ttnn.deallocate(logits_tt)
     assert not failures, f"distribution mismatch in cases {failures}"
+
+
+def test_replica_lane_seeds_are_distinct_across_replicas():
+    from models.demos.muse_glimmer_30b.tt.sampling import replica_lane_seeds
+
+    seeds = replica_lane_seeds(123, 4)
+    assert len(seeds) == 128 and len(set(seeds)) == 128
+    assert seeds[:32] == lane_seeds(123)  # replica 0 is unchanged (reproducible against single-replica runs)
+    assert replica_lane_seeds(123, 4) == seeds and replica_lane_seeds(124, 4) != seeds

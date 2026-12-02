@@ -250,3 +250,64 @@ def test_prefill_buckets():
     assert prefill_len(20000) == 20480 and prefill_len(140000) == 140032
     assert prefill_buckets(8448)[-1] == 8448 and prefill_len(8300, 8448) == 8448
     assert prefill_len(100, 100) == 128
+
+
+def test_drafter_window_left_gap():
+    """The decode SDPA gives every block row the last row's window: bound the keys the first rows lose."""
+    from models.demos.muse_glimmer_30b.tt.dflash.drafter import TtDFlash2Drafter
+
+    gap = TtDFlash2Drafter.window_left_gap
+    assert gap(100, 16, 2048) == [0] * 16  # short context: the window starts at key 0
+    assert gap(2048 - 16, 16, 2048) == [0] * 16
+    g = gap(5000, 16, 2048)
+    assert g[0] == 15 and g[-1] == 0 and g == sorted(g, reverse=True)
+    assert max(g) <= 16 - 1
+
+    # Cross-check against the two visibility rules (reference |q-k| < w vs SDPA window of cur_pos = pos + rows - 1).
+    pos, rows, w = 5000, 16, 2048
+    for i in range(rows):
+        q = pos + i
+        ref_left = q - w + 1
+        sdpa_left = (pos + rows - 1) + 1 - w
+        assert sdpa_left - ref_left == g[i]
+
+
+def test_gemma4_paged_update_rows_importable():
+    """kv_rows.py reuses the Gemma 4 custom op; fail here, with a clear name, if that op moves."""
+    from models.demos.muse_glimmer_30b.tt.dflash.kv_rows import PagedUpdateRows
+
+    assert hasattr(PagedUpdateRows, "op")
+
+
+def test_generate_rejects_nonpositive_budget():
+    from models.demos.muse_glimmer_30b.tt.dflash.generator import DFlash2Generator
+
+    gen = object.__new__(DFlash2Generator)  # must fail before touching any device state
+    for n in (0, -1):
+        with pytest.raises(ValueError, match="max_new_tokens must be positive"):
+            gen.generate([1, 2, 3], n)
+
+
+@pytest.mark.parametrize("prompt_len,max_seq_len,done", [(250, 256, True), (100, 256, False), (240, 256, False)])
+def test_start_slot_finishes_when_verify_block_cannot_fit(monkeypatch, prompt_len, max_seq_len, done):
+    """A prefilled slot whose first verify block (p + rows) would run past max_seq_len must not stay active."""
+    from types import SimpleNamespace
+
+    import models.demos.muse_glimmer_30b.tt.dflash.batch_generator as bg
+
+    monkeypatch.setattr(bg.ttnn, "deallocate", lambda *a, **k: None)
+    args = SimpleNamespace(max_top_k=32, max_seq_len=max_seq_len)
+    model = SimpleNamespace(
+        args=args,
+        prefill_is_new=lambda n: False,
+        prefill_with_taps=lambda *a, **k: ("logits", "taps", 0, 0, prompt_len),
+        sample_on_device=lambda logits: "tok",
+        tokens_to_torch=lambda tok, n: torch.tensor([7]),
+    )
+    g = object.__new__(bg.DFlash2BatchGenerator)
+    g.model, g.drafter, g.cfg = model, SimpleNamespace(fill_table=lambda slot: None), SimpleNamespace(target_layer_ids=[0], sliding_window=2048)
+    g.max_users, g.traces, g.rows, g.stop_ids, g.slots = 8, False, 16, {2}, {}
+    g.page_table_tt = None
+    g._fill_context = lambda *a, **k: None
+    assert g.start_slot(0, list(range(prompt_len)), max_new_tokens=64) == 7
+    assert g.slots[0].done is done
