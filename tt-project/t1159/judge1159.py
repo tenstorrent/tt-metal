@@ -11,7 +11,8 @@ cross <a> <n>                          a video of |a - n| x8 (where the cached c
 numbers <a> <n>                        numbers-<a>.json: PSNR and PCC of a against n, change per frame of each arm on the
                                        fixed windows and on the whole frame (mean, and each arm's largest frame over its
                                        own median: a flash), mean U, V and luma of both, and the job records of both
-A 6 s clip has 145 frames: the rule's frame 216 does not exist, so the last look is at frame 140."""
+A 6 s clip has 158 frames (144 at 24 fps, snapped up to 17n + 5): the rule's frame 216 does not exist, so the last look
+is at frame 150."""
 import io
 import json
 import subprocess
@@ -25,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "t1143"))
 import post1143 as P  # noqa: E402
 
 J = P.OUT / "t1159"
-FRAMES = (24, 72, 120, 140)
+FRAMES = (24, 72, 120, 150)
 X8 = "lutrgb=r='clip(val*8,0,255)':g='clip(val*8,0,255)':b='clip(val*8,0,255)'"
 
 
