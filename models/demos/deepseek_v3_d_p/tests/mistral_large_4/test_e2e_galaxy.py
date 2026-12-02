@@ -890,8 +890,8 @@ def test_ctx_sweep(mesh_device):
     prompt = torch.as_tensor(json.loads(Path(meta_g["prompt"]).read_text())["token_ids"][:gseq])
     gold = _Gold(gseq // chunk, load_file)
     isls = [int(x) for x in os.environ.get("ML4_CTX_ISL", ",".join(map(str, SWEEP_ISL))).split(",")]
-    assert all(i % chunk == 0 for i in isls), isls
-    max_seq = max(isls)
+    assert all(i > rows for i in isls), isls  # (an ISL off the chunk grid ends in a partial chunk)
+    max_seq = -(-max(isls) // chunk) * chunk
     out_path = Path(os.environ.get("ML4_CTX_OUT", str(OUT)))
     res = {
         "commit": os.environ.get("ML4_COMMIT", ""),
@@ -952,7 +952,7 @@ def test_ctx_sweep(mesh_device):
     dump()
     try:
         for isl in isls:
-            n = isl // chunk
+            n = -(-isl // chunk)
             pt = {"isl": isl, "chunk_ms": [], "dram_free_mb": res["build"]["dram_free_mb"]}
             norms, finite = [], True
             digest = (
@@ -961,7 +961,8 @@ def test_ctx_sweep(mesh_device):
             every = os.environ.get("ML4_CTX_HASH") == "all"
             for c in range(n):
                 start = c * chunk
-                meta.write(0, start, start + chunk)
+                end = min(start + chunk, isl)
+                meta.write(0, start, end)
                 hc = model.embed(toks(start), start=start)
                 ttnn.copy(hc, h_in)
                 model.free(hc)
@@ -972,7 +973,7 @@ def test_ctx_sweep(mesh_device):
                 pt["chunk_ms"].append(round((time.time() - t) * 1e3, 2))
                 if c % 16 == 0:  # progress, to locate a hang
                     print(f"{time.strftime('%H:%M:%S')} ISL {isl} chunk {c}/{n}: {pt['chunk_ms'][-1]} ms", flush=True)
-                golden_chunk = c < gseq // chunk
+                golden_chunk = c < gseq // chunk and end == start + chunk
                 if golden_chunk or c == n - 1 or c % 16 == 0 or every:
                     fn = model.to_host(final)[:chunk].float()
                     digest.update(c.to_bytes(4, "little") + fn.numpy().tobytes())
@@ -980,10 +981,10 @@ def test_ctx_sweep(mesh_device):
                     if golden_chunk:
                         norms.append(_pcc(fn, gold[c]["final_norm"].float()))
                 if c == n - 1:
-                    lg = model.logits(final, list(range(chunk - rows, chunk)))
+                    lg = model.logits(final, list(range(end - start - rows, end - start)))
                     finite &= bool(lg.isfinite().all())
                     digest.update(lg.float().numpy().tobytes())
-                    nxt = prompt[(torch.arange(start + chunk - rows, start + chunk) + 1) % gseq]
+                    nxt = prompt[(torch.arange(end - rows, end) + 1) % gseq]
                     pt["next_token_rows"] = f"{int((lg.argmax(-1) == nxt).sum())}/{rows}"
                     if golden_chunk:
                         g = gold[c]
