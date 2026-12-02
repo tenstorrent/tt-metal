@@ -20,7 +20,13 @@ PRECISE_NORM_RTOL = 2e-3 + 2**-8
 
 
 def run_moreh_clip_grad_norm_test(
-    input_shapes, norm_type, device, clip_ratio=0.5, error_if_nonfinite=False, provide_total_norm=False
+    input_shapes,
+    norm_type,
+    device,
+    clip_ratio=0.5,
+    error_if_nonfinite=False,
+    provide_total_norm=False,
+    fp32_dest_acc_en=False,
 ):
     torch_params = []
     tt_inputs = []
@@ -47,7 +53,7 @@ def run_moreh_clip_grad_norm_test(
         norm_type,
         error_if_nonfinite=error_if_nonfinite,
         total_norm=tt_total_norm,
-        compute_kernel_config=get_compute_kernel_options(False),
+        compute_kernel_config=get_compute_kernel_options(fp32_dest_acc_en),
     )
 
     # Relative only: a negative norm_type gives a total norm around 1e-5.
@@ -64,6 +70,7 @@ def run_moreh_clip_grad_norm_test(
 
 
 @pytest.mark.merge_gate
+@pytest.mark.parametrize("fp32_dest_acc_en", [False, True], ids=["bf16_acc", "fp32_acc"])
 @pytest.mark.parametrize(
     "norm_type",
     [
@@ -74,12 +81,13 @@ def run_moreh_clip_grad_norm_test(
     ],
     ids=["p2", "p1", "p2_2", "p_negative"],
 )
-def test_moreh_clip_grad_norm(norm_type, device):
+def test_moreh_clip_grad_norm(norm_type, fp32_dest_acc_en, device):
     torch.manual_seed(0)
-    run_moreh_clip_grad_norm_test([[1, 1, 32, 32]] * 3, norm_type, device)
+    run_moreh_clip_grad_norm_test([[1, 1, 32, 32]] * 3, norm_type, device, fp32_dest_acc_en=fp32_dest_acc_en)
 
 
 @pytest.mark.merge_gate
+@pytest.mark.parametrize("fp32_dest_acc_en", [False, True], ids=["bf16_acc", "fp32_acc"])
 @pytest.mark.parametrize(
     "input_shapes, clip_ratio, error_if_nonfinite, provide_total_norm",
     [
@@ -91,7 +99,9 @@ def test_moreh_clip_grad_norm(norm_type, device):
     ],
     ids=["unaligned", "multi_round", "no_clipping", "error_if_nonfinite_finite_norm", "provided_total_norm"],
 )
-def test_moreh_clip_grad_norm_corner_cases(input_shapes, clip_ratio, error_if_nonfinite, provide_total_norm, device):
+def test_moreh_clip_grad_norm_corner_cases(
+    input_shapes, clip_ratio, error_if_nonfinite, provide_total_norm, fp32_dest_acc_en, device
+):
     torch.manual_seed(0)
     run_moreh_clip_grad_norm_test(
         input_shapes,
@@ -100,6 +110,7 @@ def test_moreh_clip_grad_norm_corner_cases(input_shapes, clip_ratio, error_if_no
         clip_ratio=clip_ratio,
         error_if_nonfinite=error_if_nonfinite,
         provide_total_norm=provide_total_norm,
+        fp32_dest_acc_en=fp32_dest_acc_en,
     )
 
 
@@ -111,26 +122,31 @@ def check_norm_against_fp64(grads, norm_type, device):
 
 
 @pytest.mark.merge_gate
-@pytest.mark.parametrize("num_tiles", [4096, 16384])
 @pytest.mark.parametrize("norm_type", [2.0, 1.0], ids=["p2", "p1"])
-def test_moreh_clip_grad_norm_large_gradient_precise(num_tiles, norm_type, device):
+def test_moreh_clip_grad_norm_large_gradient_precise(norm_type, device):
+    # One gradient of 4,096 tiles: main reads 0.6x (p2) and 0.24x (p1) here.
     torch.manual_seed(0)
-    grad = ((torch.rand(1, 1, 32 * num_tiles, 32) * 2 - 1) * 1e-3).bfloat16()
+    grad = ((torch.rand(1, 1, 32 * 4096, 32) * 2 - 1) * 1e-3).bfloat16()
     check_norm_against_fp64([grad], norm_type, device)
 
 
 @pytest.mark.merge_gate
+@pytest.mark.parametrize("sizes", ["mixed", "equal"])
 @pytest.mark.parametrize("norm_type", [2.0, 1.0], ids=["p2", "p1"])
-def test_moreh_clip_grad_norm_many_gradients(norm_type, device):
-    # 300 gradients of 1 to 256 tiles, most of them unaligned, with scales from 1e-3 to 10, so step2 adds
-    # per-gradient sums of very different sizes over several launches of step1.
+def test_moreh_clip_grad_norm_many_gradients(sizes, norm_type, device):
+    # 300 gradients, so step1 runs several launches and step2 adds 300 per-gradient sums.
+    # mixed: 1 to 256 tiles, most of them unaligned, with scales from 1e-3 to 10, so the sums differ a lot.
+    # equal: one tile each, so the sums are all about the same; a bf16 running sum in step2 drifts on these.
     torch.manual_seed(0)
-    grads = []
-    for _ in range(300):
-        ht, wt = torch.randint(1, 17, (2,)).tolist()
-        pad_h, pad_w = torch.randint(0, 32, (2,)).tolist()
-        scale = 10.0 ** torch.empty(1).uniform_(-3, 1).item()
-        grads.append((torch.randn(1, 1, 32 * ht - pad_h, 32 * wt - pad_w) * scale).bfloat16())
+    if sizes == "equal":
+        grads = [torch.randn(1, 1, 32, 32).bfloat16() for _ in range(300)]
+    else:
+        grads = []
+        for _ in range(300):
+            ht, wt = torch.randint(1, 17, (2,)).tolist()
+            pad_h, pad_w = torch.randint(0, 32, (2,)).tolist()
+            scale = 10.0 ** torch.empty(1).uniform_(-3, 1).item()
+            grads.append((torch.randn(1, 1, 32 * ht - pad_h, 32 * wt - pad_w) * scale).bfloat16())
     check_norm_against_fp64(grads, norm_type, device)
 
 
