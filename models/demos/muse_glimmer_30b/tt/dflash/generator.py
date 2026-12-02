@@ -432,6 +432,8 @@ class DFlash2Generator:
 
     def generate(self, prompt_ids, max_new_tokens, sampling=None, seed=0):
         """sampling: None (greedy) or a dict with temperature / top_p / top_k; seed drives the host RNG."""
+        if max_new_tokens <= 0:
+            raise ValueError("max_new_tokens must be positive")
         t0 = time.perf_counter()
         first = self.start(prompt_ids, sampling, seed)
         self._sync()
