@@ -312,6 +312,8 @@ std::pair<xt::xarray<float>, xt::xarray<float>> sdpa_split_heads_naive_with_inte
 
     const float scale = 1.0F / std::sqrt(static_cast<float>(Dh_qk));
     std::vector<float> scores_row(S);
+    std::vector<float> exp_row(S);
+    std::vector<float> out_row(Dh_v);
 
     for (std::size_t b = 0; b < B; ++b) {
         for (std::size_t h = 0; h < q_heads; ++h) {
@@ -333,20 +335,27 @@ std::pair<xt::xarray<float>, xt::xarray<float>> sdpa_split_heads_naive_with_inte
 
                 // softmax over j
                 float denom = 0.0F;
-                for (std::size_t j = 0; j < S; ++j) denom += std::exp(scores_row[j] - rmax);
+                for (std::size_t j = 0; j < S; ++j) {
+                    exp_row[j] = std::exp(scores_row[j] - rmax);
+                    denom += exp_row[j];
+                }
                 denom = std::max(denom, 1e-20F);
 
                 // Store intermediate: logsumexp = max + log(sum_exp)
                 Intermediates(b, h, i, 0) = rmax + std::log(denom);
 
-                // out_i[h] = sum_j softmax_ij * V[j] - store in SPLIT format (B, H, S, Dh_v)
-                for (std::size_t t = 0; t < Dh_v; ++t) {
-                    float acc = 0.0F;
-                    for (std::size_t j = 0; j < S; ++j) {
-                        float w = std::exp(scores_row[j] - rmax) / denom;
-                        acc += w * V_split(b, g, j, t);
+                // out_i[h] = sum_j softmax_ij * V[j] - store in SPLIT format (B, H, S, Dh_v). Each weight is
+                // computed once per row rather than once per output feature; every feature still sums over j
+                // in order, so the output is the same.
+                std::fill(out_row.begin(), out_row.end(), 0.0F);
+                for (std::size_t j = 0; j < S; ++j) {
+                    const float w = exp_row[j] / denom;
+                    for (std::size_t t = 0; t < Dh_v; ++t) {
+                        out_row[t] += w * V_split(b, g, j, t);
                     }
-                    Out(b, h, i, t) = acc;  // Store in split format (B, H, S, Dh_v)
+                }
+                for (std::size_t t = 0; t < Dh_v; ++t) {
+                    Out(b, h, i, t) = out_row[t];
                 }
             }
         }
