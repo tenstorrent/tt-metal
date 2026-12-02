@@ -1289,8 +1289,8 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         }
 
         // TT_METAL_DEVICE_PROFILER_IDLE_ETH
-        // Reads the profiler buffers of the idle ethernet cores of Blackhole, which TT_METAL_PROFILE_RISCV_PMC also does.
-        // Requires TT_METAL_DEVICE_PROFILER=1 to be effective.
+        // Reads the idle ethernet profiler buffers on Blackhole, as TT_METAL_PROFILE_RISCV_PMC also does.
+        // Other architectures log a warning and read nothing. Requires TT_METAL_DEVICE_PROFILER=1.
         // Default: 0 (idle ethernet cores are not read)
         // Usage: export TT_METAL_DEVICE_PROFILER_IDLE_ETH=1
         case EnvVarID::TT_METAL_DEVICE_PROFILER_IDLE_ETH: {

@@ -1061,8 +1061,17 @@ std::vector<CoreCoord> getVirtualCoresForProfiling(
             virtual_cores.push_back(curr_core);
         }
         // The idle ethernet firmware flushes its ERISC0 buffer like the active one, but its zones are only read
-        // when TT_METAL_DEVICE_PROFILER_IDLE_ETH or the RISC-V counter capture asks for them.
-        if (env.get_rtoptions().get_profiler_do_idle_eth_cores() || env.get_rtoptions().get_profiler_riscv_pmc_enabled()) {
+        // when TT_METAL_DEVICE_PROFILER_IDLE_ETH or the RISC-V counter capture asks for them, on Blackhole only.
+        const bool read_idle_eth = env.get_rtoptions().get_profiler_do_idle_eth_cores() ||
+                                   env.get_rtoptions().get_profiler_riscv_pmc_enabled();
+        if (read_idle_eth && env.get_hal().get_arch() != tt::ARCH::BLACKHOLE) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                log_warning(
+                    tt::LogMetal, "TT_METAL_DEVICE_PROFILER_IDLE_ETH reads idle ethernet cores on Blackhole only");
+            }
+        } else if (read_idle_eth) {
             for (const CoreCoord& core : device->get_inactive_ethernet_cores()) {
                 const CoreCoord curr_core = device->virtual_core_from_logical_core(core, CoreType::ETH);
                 virtual_cores.push_back(curr_core);
