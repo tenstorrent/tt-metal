@@ -249,3 +249,26 @@ failed label unless its safety stop file exists).
   4. Then step 4 above (table-head.txt: STATE to FINAL, point 2 gets the rate over all Turbo seeds, point 6 the
      adapters; `read1109.sh final`; receipt; remove `jit` and `tmp/`; hand off done with cells hyperflow-ltxrt,
      lightx2v-ltxrt, turbo-base-rate, strips, table).
+
+## Run 4073 (19:43 PST 12-01): the three last labels read; the task is finished
+
+- Jobs 047 (hf), 050 (lx) and 051 (s000r) ended rc 0 with every planned clip kept (3 + 5 + 10). No further device job.
+  Job count: 8 used (016, 032, 033, 035, 042, 047, 050, 051) of 9; no retry used; never 1200.
+- Stills first (READS.txt, three dated groups written before the measure), then bgkept: stills and measure agree on
+  all 18 clips.
+  - HyperFlow, 8 forwards (the tree's default ran dddddddd): KEPT 3 of 3, kept_min 0.85 / 0.83 / 0.85 (seeds 42 / 43 / 44).
+  - LightX2V, 4 forwards: tree default (dsss, LoFi) KEPT 3 of 3, kept_min 0.62 / 0.83 / 0.83; dense by request (dddd)
+    KEPT 2 of 2, 0.61 / 0.83 (seeds 42, 44). Sparse against dense: the same background, kept_min within 0.01.
+  - Plain Turbo, seeds 45-54, 8 forwards all dense: REPAINTED on 51, 53, 54 (kept_min 0.21 / 0.20 / 0.20), KEPT on the
+    other 7 (0.50 to 0.84; seed 45 at 0.50, the stills decide: kept). Turbo's rate over all its seeds: 3 of 13.
+- What this changes in the answer: it is not 'the model' by RULE 5. Plain Turbo repaints too; on seeds 42-44 Turbo
+  repaints 0 of 3 and Mystic 0.25 2 of 3, so Mystic makes it more frequent and does not create it. Mystic was not
+  rendered on seeds 45-54 (not ordered). The adapters keep seeds 42-44, as plain Turbo does on those seeds.
+- `table-head.txt`: STATE FINAL, points 2, 3, 6 and 7, the adapters' settings line, like-for-like, NOT RUN, the
+  background line. `read1109.sh final`: TABLE.txt 53 rows (40 NEW, 13 existing), 3 disputed (as before), start noise
+  the same per seed over all 40 NEW clips; sheet-s42.jpg has 14 rows (hf, lx-d and lx-t included), checked by eye.
+- Three `ttp notify --severity normal` lines sent (hf, lx, s000r). Receipt recorded on o379.
+- Removed: `/home/smarton/fasth3/data/t1109/jit` and the contents of `tmp/`. The data folder is 0.36 G, the result
+  folder 0.19 G; both stay until 2026-12-15 (blx04 changes #6875 and #6876).
+- Nothing is left to do in this task. Not run, by order: cell sweep-rest ("box time goes to the layer test and the
+  controls"), the Sol rows for Turbo and Mystic, Mystic on seeds 45-54.

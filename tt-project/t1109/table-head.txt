@@ -1,8 +1,7 @@
 TABLE.txt, task #1109: is the background of the start frame kept or repainted on ex4 start-frame clips (hedgehog and
 rabbit, the Greenfield sign), 10 s, 1344x768, on ltx-rt 2c54fa19e0ee, box blx04. A measure and a look: nothing landed,
 nothing changed in serving.
-STATE: NOT FINAL. The HyperFlow and LightX2V rows are missing: their jobs wait in blx04's queue (HyperFlow is job 047,
-in line since 18:59 PST 12-01; LightX2V follows it). Everything else below is final.
+STATE: FINAL (19:42 PST 12-01). Every row ordered and rendered is read; what did not run is under NOT RUN.
 Every look is by an AI on stills (5 stills a clip at 0 / 25 / 50 / 75 / 100% of its frames); nobody watched a clip
 play. The rule for a look is RULE.txt, written before any clip was opened; each read in strips/READS.txt was written
 before the measure was run on that clip.
@@ -12,26 +11,40 @@ ANSWER
    seeds 42 and 44 (plant shelves replace the sign and the wall from about 50%; kept_min 0.39 and 0.20) and keeps it
    on seed 43. The served API's own clips of the same seeds (the relayer's, another box) do the same: 0.38 and 0.25
    repainted, seed 43 kept (0.59). So 2 of 3 seeds, on both boxes; 3 seeds is a small sample.
-2. Turbo keeps it. Strength 0 (the served Turbo file through the same driver, same tree, same box) keeps the
-   background on 3 of 3 seeds at 8 forwards (kept_min 0.59 / 0.58 / 0.85 for seeds 42 / 43 / 44) and on seeds 42 and 44
-   at 4 forwards. At the 0% and 50% stills it is the same picture as the served Turbo clip of that seed. So our driver
-   and the tree add no repaint of their own.
-3. What decides it (RULE 5): the model. The repaint comes with the Mystic LoRA in the weights, on 2 of 3 seeds
-   (42 and 44); on seed 43 neither model repaints. The attention mode does not decide it: every repainted row on
-   this box ran all dense (H3_SOL_ATTN=0, step pattern dddddddd or dddd in the job log). Sol against all dense was
-   not rendered (NOT RUN below), so whether Sol adds a repaint of its own is not answered here.
+2. Plain Turbo repaints too, less often. The served Turbo file through the same driver, tree and box, 8 forwards all
+   dense, keeps the background on seeds 42-44 (kept_min 0.59 / 0.58 / 0.85; also at 4 forwards on seeds 42 and 44) and
+   is the same picture as the served Turbo clip of that seed at the 0% and 50% stills: our driver and the tree add no
+   repaint of their own. Over ten more seeds (45-54) it repaints on 3 (seeds 51, 53, 54: kept_min 0.21 / 0.20 / 0.20;
+   plant shelves replace the wall and the sign leaves, the same kind of repaint as Mystic's) and keeps 7 (0.50 to
+   0.84). Over all Turbo seeds: 3 of 13 repaint. Stills and measure agree on all ten; seed 45 sits at 0.50, in the
+   band where the stills decide, and its stills show the sign and wall kept.
+3. What decides it (RULE 5): the seed, and the model moves the rate. It is not 'the model' as RULE 5 defines it:
+   Mystic 0.25 keeps seed 43 and plain Turbo repaints 3 of its 13 seeds. On the same three seeds (42-44) Turbo
+   repaints 0 of 3 and Mystic 0.25 repaints 2 of 3, so the Mystic LoRA makes a repaint the Turbo weights already do
+   more frequent; it does not create it. Mystic was not rendered on seeds 45-54, so its rate over 13 seeds is not
+   known. The attention mode does not decide it: every repainted row on this box ran all dense (H3_SOL_ATTN=0, step
+   pattern dddddddd or dddd in the job log), and LightX2V's sparse rows (dsss) show the same background as their
+   dense twins (dddd) on seeds 42 and 44, kept_min within 0.01. Sol with Turbo or Mystic was not rendered (NOT RUN).
+   In the three repainted Turbo clips the camera pushes in as the shelves appear; kept clips with a push-in exist too
+   (seeds 43, 45, 50), so a push-in alone does not decide it either.
 4. Kept-strength line: NO strength keeps both seeds and still looks like Mystic. By stills, 0.05 and 0.10 keep seed
    42 and repaint seed 44; 0.15 and 0.25 repaint both. Where a clip keeps the background it is Turbo's picture, with
    nothing of Mystic's look in it; where Mystic's look shows, the background is repainted. A lower strength is not a
    fix candidate (also the coordinator's ruling, 17:55 PST 12-01).
 5. Fewer forwards repaint sooner: at 0.05, seed 42 is kept at 8 forwards and repainted at 4.
-6. HyperFlow and LightX2V: not read yet (STATE above).
+6. The adapters keep it on the seeds tried. HyperFlow (8 forwards; the tree's default ran all 8 dense: dddddddd in
+   the job log) keeps 3 of 3 seeds (kept_min 0.85 / 0.83 / 0.85 for seeds 42 / 43 / 44). LightX2V (4 forwards) keeps
+   3 of 3 with the tree's default (dsss, LoFi ring matmuls; 0.62 / 0.83 / 0.83) and 2 of 2 all dense by request
+   (seeds 42 and 44: 0.61 / 0.83). The camera hardly moves in these clips and no plant shelves appear. Two limits:
+   plain Turbo keeps these same three seeds too, so three kept seeds do not show that an adapter never repaints
+   (Turbo: 3 of 13); and an adapter row differs from a Turbo row in more than the weights (like-for-like below).
 7. The measure (bgkept, kept_min under 0.40 = repainted) is usable but not sharp. It agrees with the stills on 7 of 7
-   older clips (the check of RULE 3) and on the relayer's 6 ends. On the 22 new ex4 clips it differs on 3, where the
+   older clips (the check of RULE 3) and on the relayer's 6 ends. On the 40 new ex4 clips it differs on 3, where the
    stills decide (RULE 4): s005-f8-d-s44 and s005-f4-d-s44 (the sign is gone and the wall is a pale wall of small
    pots, yet 0.43 and 0.46) and s025-f8-d-s43 (sign and wall kept, yet 0.26: the camera tilts). Why: it compares the
    top 45% band of frame 0 with later frames; the price tag, posters and ears in that band stay when the wall is
    swapped, and a camera tilt moves the whole band. The Mystic rows of seed 42 sit close to the line (0.38-0.39).
+   Between 0.40 and 0.50 the stills decide (19:00 PST 12-01 update); one more row sits there, s000r-f8-d-s45 (0.50).
 
 HOW THE CLIPS WERE MADE
 export: every clip measured and shown is the same export: `-c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p
@@ -46,9 +59,15 @@ settings: all dense = H3_SOL_ATTN=0 at load, no sparse schedule built; Euler; no
   MINIMAX_H3_LOWRES_STEPS=0 (every step at full resolution); the prompt is serving's 1215-character ex4 text;
   serving's first-frame pin is not in the tree. Whether the served API drew the same start noise for a seed as this
   tree does was not checked (its noise digest is not visible to us).
+adapters: MiniMaxH3TurboPipeline with the adapter on the plain H3 transformer, the tree's defaults: HyperFlow
+  (minimax_h3_hyperflow_8step_v1.0) 8 forwards, shifts 12 / 3; LightX2V (minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16)
+  4 forwards, shifts 6 / 3. 'tree default' = the schedule the tree applies by itself; the pattern that ran is read
+  from the job log (HyperFlow dddddddd, LightX2V dsss with LoFi ring matmuls). 'dense by request' =
+  H3_SOL_DENSE_JOB=1 on the request (dddd; the LoFi switch stays as loaded).
 like-for-like: every NEW row is case ex4, the same start frame, prompt, size, length and export, and the same start
   noise per seed (CHECKS below). What differs is named in the row: the model (file or fuse strength), the forward
-  count, the attention mode.
+  count, the attention mode. An adapter row also differs in the pipeline and its shifts and, for LightX2V's default
+  rows, in sparse steps and LoFi: it is not a one-switch comparison with a Turbo or Mystic row.
 the attention mode of a NEW row is read from its job log; for the relayer's and the older clips it is not in a log of
   ours and is given as the clip's maker names it.
 
@@ -59,6 +78,9 @@ NOT RUN, AND WHY
   strength has 4 forwards on seed 43.
 - Sol rows (Turbo and Mystic with sparse attention): not rendered. The task was re-ordered into the strength sweep
   and the controls; Sol was optional and last. So 'Sol against all dense' is open.
+- Mystic on seeds 45-54: not rendered. The 19:00 PST 12-01 update ordered Turbo's rate on those seeds only, so the
+  rates compare on seeds 42-44 (Turbo 0 of 3, Mystic 0.25 2 of 3) and Turbo alone has the 13-seed rate.
+- LightX2V all dense on seed 43, and the adapters on seeds 45-54: not rendered (not in the order).
 - VBench, PSNR / PCC against a reference, audio checks, speed: not run and not part of this task. No time in this
   table is a speed measurement.
 - No LTX clip was rendered (LTX work is stopped); the one LTX row is an older clip, used only to check the measure.
@@ -69,9 +91,11 @@ verdict: PSNR/PCC/audio cosine are a first pass; video: VBench not worse than de
   -> here: no arm of this table is offered for landing, and none has had that verdict.
 background: the arm against dense full-resolution steps on the same seeds on the background-stability measure, beside
   the speed; a cell that swims does not land
-  -> here: every NEW row is itself dense at full-resolution steps; the rows that repaint do so with dense attention.
+  -> here: every NEW row ran dense at full-resolution steps except LightX2V's three default rows (dsss, LoFi), which
+  keep the background as their dense twins do. The rows that repaint do so with dense attention.
 
 FILES (under /home/smarton/fasth3/private/fine-noise/repaint-ltx-rt/)
 RULE.txt; strips/READS.txt and strips/existing/READS.txt (the reads); bgkept.jsonl; clips/ (the exports and
-index.jsonl); strips/ (one strip a clip; strips/sheets/ a clip between its Turbo and Mystic ends; strips/relayer/
-the served ends, with ends-s42.jpg, ends-s43.jpg, ends-s44.jpg); sheet-s42.jpg (every arm of seed 42, top to bottom).
+index.jsonl); strips/ (one strip a clip; strips/sheets/ a clip between its Turbo and Mystic ends, and s000r-1.jpg to
+s000r-4.jpg; strips/relayer/ the served ends, with ends-s42.jpg, ends-s43.jpg, ends-s44.jpg); sheet-s42.jpg (every
+arm of seed 42, top to bottom); sheet-turbo-rate.jpg (plain Turbo, seeds 45-54).
