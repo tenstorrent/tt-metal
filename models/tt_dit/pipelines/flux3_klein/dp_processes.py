@@ -8,10 +8,10 @@ default (DP4) or (2, 2) (DP8). Each process sees only its chips (TT_VISIBLE_DEVI
 processes of two (4, 2) groups), so the groups' host dispatch does not share one Python GIL. With `depth` > 1 a
 group holds that many requests and prepares the next while one runs (Flux3KleinPipeline.serve).
 
-Measured picks per Galaxy (bf16, max img/s with the Galaxy loaded, 0-10 references): DP8 at 1024 with 0, 1, 4 or 10
-references and at 2048 with 10 (Flux3KleinProcessGroups(QUARTER_PCIE_IDS, group_shape=(2, 2))), DP4 (the default) at
-every other size and reference count. For the lowest latency of one request: one SP8 x TP4 Flux3KleinPipeline on the
-whole Galaxy."""
+Measured picks per Galaxy (bf16, max img/s with the Galaxy loaded, 0-10 references): DP8 at 1024 and at 2048 with 5,
+7 or 10 references (Flux3KleinProcessGroups(QUARTER_PCIE_IDS, group_shape=(2, 2))), DP4 (the default) at every other
+size and reference count but 4096 with 3, 5 or 7 references, where only one SP8 x TP4 Flux3KleinPipeline on the whole
+Galaxy was measured. That pipeline is also the lowest latency for one request."""
 
 from __future__ import annotations
 
