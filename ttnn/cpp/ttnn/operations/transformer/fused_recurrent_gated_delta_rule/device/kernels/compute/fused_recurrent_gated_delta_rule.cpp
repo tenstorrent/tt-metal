@@ -70,7 +70,16 @@ void kernel_main() {
         const bool last = (t == T - 1);
         // decode_token pops the token's inputs and S_cur (pop_inputs = true); S_next is intentionally left in its
         // CB: the next iteration reads it as S_cur. The ring (S, then s2 / s3 alternating) is the CB header's.
+        // The update pass runs four state tiles per acquire, and one K row per acquire on the last token, so the
+        // writer starts on the final state a row earlier.
         gdn_decode::decode_token<Kt, Vs, /*FuseReadVector=*/true, norm>(
-            tcb, cb::state_cur(t), cb::state_next(t), per_token || last, scale_bits);
+            tcb,
+            cb::state_cur(t),
+            cb::state_next(t),
+            per_token || last,
+            scale_bits,
+            /*pop_inputs=*/true,
+            gdn_decode::NoHook{},
+            last ? gdn_decode::update_run_row(Vs) : gdn_decode::kUpdateGroup);
     }
 }

@@ -59,6 +59,8 @@ inline constexpr uint32_t kDstTiles = 4;
 // S tiles per acquire in the update pass: all four slots, since e is parked in an SFPU register (load_scalar) and
 // needs no resident slot.
 inline constexpr uint32_t kUpdateGroup = kDstTiles;
+// The update pass's run that is one K row of a state with Vt tile columns.
+constexpr uint32_t update_run_row(uint32_t Vt) { return Vt < kUpdateGroup ? Vt : kUpdateGroup; }
 
 // CB ids of one token (the factory's assignment; see ../fused_recurrent_gdn_cb.hpp).
 struct TokenCbs {
@@ -347,8 +349,11 @@ void read_vector_pass(
 }
 
 // Update pass: S_next[i, j] <- e * S_cur[i, j] + kT16[i] x u16[j]. First, in an acquire of its own, ecol32 is copied
-// into slot 0 and its [0, 0] parked in an SFPU register (sfpu_bcast_scalar_load) for the whole pass. Then groups of up
-// to kUpdateGroup (= 4) S tiles per acquire: the exact seeds are copied from the utd S_cur into slots 0..3, each is
+// into slot 0 and its [0, 0] parked in an SFPU register (sfpu_bcast_scalar_load) for the whole pass. Then runs of up
+// to `run` S tiles per acquire (at most kUpdateGroup = 4), over the tiles in (i, j) order. A run of 4 crosses K rows
+// when Vt < 4, so a V-slice of one or two tile columns still fills DEST; a run of one K row (update_run_row) hands
+// the writer each row as soon as it is packed, which is faster for a call's last token. The bits do not depend on the
+// run. The exact seeds are copied from the utd S_cur into slots 0..3, each is
 // decayed by the parked e (sfpu_mul_bcast_scalar, bit-identical to the column broadcast of a uniform column), then the
 // rank-1 products accumulate onto the seeded slots. With emit_state every slot is also packed to state_out. s_cur and
 // s_next are state CBs; the pass touches their utd ids only (the mm views are never pushed or popped). The outputs are
@@ -363,7 +368,8 @@ void update_pass(
     uint32_t cb_ecol32,
     StateCb s_next,
     uint32_t cb_state_out,
-    bool emit_state) {
+    bool emit_state,
+    uint32_t run = kUpdateGroup) {
     constexpr uint32_t kv = Kt * Vt;
     const uint32_t cb_s_cur = s_cur.utd;
     const uint32_t cb_s_next = s_next.utd;
@@ -387,39 +393,38 @@ void update_pass(
     tile_regs_commit();
     tile_regs_wait();
     tile_regs_release();
-    for (uint32_t i = 0; i < Kt; i++) {
-        for (uint32_t j0 = 0; j0 < Vt; j0 += kUpdateGroup) {
-            const uint32_t nn = (Vt - j0 < kUpdateGroup) ? (Vt - j0) : kUpdateGroup;
-            sn.reserve_back(nn);
+    for (uint32_t p0 = 0; p0 < kv; p0 += run) {
+        const uint32_t nn = (kv - p0 < run) ? (kv - p0) : run;
+        sn.reserve_back(nn);
+        if (emit_state) {
+            st.reserve_back(nn);
+        }
+        tile_regs_acquire();
+        copy_init(cb_s_cur);
+        for (uint32_t jj = 0; jj < nn; jj++) {
+            copy_tile(cb_s_cur, p0 + jj, jj);
+        }
+        for (uint32_t jj = 0; jj < nn; jj++) {
+            ckernel::sfpu_mul_bcast_scalar(jj);  // the decay, bit-identical to a uniform column broadcast
+        }
+        matmul_init(cb_kT16, cb_u16, 0);
+        for (uint32_t jj = 0; jj < nn; jj++) {
+            const uint32_t p = p0 + jj;  // tile (i, j) = (p / Vt, p % Vt)
+            matmul_tiles(cb_kT16, cb_u16, p / Vt, p % Vt, jj);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_init(cb_s_next);
+        for (uint32_t jj = 0; jj < nn; jj++) {
+            pack_tile<true>(jj, cb_s_next, jj);
             if (emit_state) {
-                st.reserve_back(nn);
+                pack_tile<true>(jj, cb_state_out, jj);
             }
-            tile_regs_acquire();
-            copy_init(cb_s_cur);
-            for (uint32_t jj = 0; jj < nn; jj++) {
-                copy_tile(cb_s_cur, i * Vt + j0 + jj, jj);
-            }
-            for (uint32_t jj = 0; jj < nn; jj++) {
-                ckernel::sfpu_mul_bcast_scalar(jj);  // the decay, bit-identical to a uniform column broadcast
-            }
-            matmul_init(cb_kT16, cb_u16, 0);
-            for (uint32_t jj = 0; jj < nn; jj++) {
-                matmul_tiles(cb_kT16, cb_u16, i, j0 + jj, jj);
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_init(cb_s_next);
-            for (uint32_t jj = 0; jj < nn; jj++) {
-                pack_tile<true>(jj, cb_s_next, jj);
-                if (emit_state) {
-                    pack_tile<true>(jj, cb_state_out, jj);
-                }
-            }
-            tile_regs_release();
-            sn.push_back(nn);
-            if (emit_state) {
-                st.push_back(nn);
-            }
+        }
+        tile_regs_release();
+        sn.push_back(nn);
+        if (emit_state) {
+            st.push_back(nn);
         }
     }
 }
@@ -437,7 +442,8 @@ struct NoHook {
 // compute_kernel_hw_startup once (both source orders give the same bits). FuseReadVector selects read_vector_pass
 // (one acquire per V tile for the products and the vector chain; r16 unused) instead of read_pass + vector_pass; the
 // bits are the same. `hook(p)` is called after pass p (0 constants, 1 read, 2 vector, 3 update; fused: 1 after the
-// fused pass and no 2); the gtest stamps the MATH clock there, the op passes nothing.
+// fused pass and no 2); the gtest stamps the MATH clock there, the op passes nothing. update_run is the update pass's
+// run: kUpdateGroup, or update_run_row(Vt) for a call's last token.
 template <uint32_t Kt, uint32_t Vt, bool FuseReadVector = false, bool Norm = false, typename Hook = NoHook>
 void decode_token(
     const TokenCbs& cb,
@@ -446,7 +452,8 @@ void decode_token(
     bool emit_state,
     uint32_t scale_bits,
     bool pop_inputs = true,
-    Hook&& hook = Hook{}) {
+    Hook&& hook = Hook{},
+    uint32_t update_run = kUpdateGroup) {
     constexpr uint32_t kv = Kt * Vt;
     constants_pass<Kt, Norm>(
         cb.gcol32,
@@ -470,7 +477,7 @@ void decode_token(
         vector_pass<Vt>(cb.r16, cb.v16, cb.ebc16, cb.u16, cb.out16);
         hook(2);
     }
-    update_pass<Kt, Vt>(cb.kT16, cb.u16, s_cur, cb.ecol32, s_next, cb.state_out, emit_state);
+    update_pass<Kt, Vt>(cb.kT16, cb.u16, s_cur, cb.ecol32, s_next, cb.state_out, emit_state, update_run);
     hook(3);
     CircularBuffer(cb.ecol32).pop_front(1);
     CircularBuffer(cb.ebc16).pop_front(1);
