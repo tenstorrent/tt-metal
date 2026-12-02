@@ -43,7 +43,10 @@ uint32_t align_to_part(uint32_t bytes, uint32_t dram_alignment) { return tt::ali
 
 // Consecutive parts of a layout, each at a multiple of the DRAM alignment.
 struct LayoutCursor {
-    uint32_t dram_alignment = 0;
+    explicit LayoutCursor(uint32_t alignment) : dram_alignment(alignment) {
+        TT_ASSERT(dram_alignment != 0, "LayoutCursor needs the device's DRAM alignment");
+    }
+    uint32_t dram_alignment;
     uint32_t end = 0;
     uint32_t take(uint32_t bytes) {
         const uint32_t offset = end;
@@ -63,7 +66,7 @@ RoutingLayout routing_layout(
     const uint32_t area_bytes = expert_rows::entry_area_bytes(
         expert_rows::entry_capacity(shape.tokens, shape.top_k, program_cores), l1_alignment);
     const auto block = expert_rows::table_layout(shape.tokens, shape.top_k, shape.local_experts, dram_alignment);
-    LayoutCursor cursor{.dram_alignment = dram_alignment};
+    LayoutCursor cursor{dram_alignment};
     RoutingLayout layout;
     layout.own_mapping = cursor.take(shape.global_experts * kBf16Bytes);
     layout.source_mappings = cursor.take(sources_per_core * shape.mapping_page_bytes);
@@ -247,8 +250,8 @@ struct Planner {
     uint32_t partial_tile_bytes = 0;
     const std::vector<ShardLayout>& layouts;
     const PreparedLayout& prepared;
-    uint32_t l1_alignment = 0;
-    uint32_t dram_alignment = 0;
+    uint32_t l1_alignment;
+    uint32_t dram_alignment;
 
     uint32_t grid_cores() const { return grid.x * grid.y; }
 
@@ -651,7 +654,7 @@ PlaceLayout place_layout(
     layout.e_t_entry_words = tt::align(2 * kWordBytes, l1_alignment) / kWordBytes;  // token, k (the ring's e_t entry)
     layout.e_t_page_bytes = (tokens + 1) * layout.e_t_entry_words * kWordBytes;
     layout.activation_row_bytes = tt::align((2 * local_experts + 1) * kWordBytes, l1_alignment);
-    LayoutCursor cursor{.dram_alignment = dram_alignment};
+    LayoutCursor cursor{dram_alignment};
     layout.scratch_e_t = cursor.take(layout.e_t_page_bytes);
     layout.scratch_activation = cursor.take(expert_rows::activation_buffers * layout.activation_row_bytes);
     layout.scratch_count_row = cursor.take(layout.count_words * kWordBytes);
@@ -678,7 +681,7 @@ CombineLayout combine_layout(
     layout.batch_rows = std::clamp(kStageBytes / layout.row_stride, 1u, kMaxBatchRows);
     const uint32_t slice_bytes =
         align_to_part(layout.sender_rows_max * expert_rows::u16_bytes, dram_alignment) + dram_alignment;
-    LayoutCursor cursor{.dram_alignment = dram_alignment};
+    LayoutCursor cursor{dram_alignment};
     layout.scratch_head = cursor.take(dram_alignment);
     layout.scratch_tokens = cursor.take(slice_bytes);
     layout.scratch_k = cursor.take(slice_bytes);
