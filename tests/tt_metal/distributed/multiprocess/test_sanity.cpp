@@ -20,6 +20,7 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
 #include <tt-metalium/experimental/sockets/d2h_socket.hpp>
 #include <tt-metalium/experimental/sockets/h2d_socket.hpp>
@@ -296,47 +297,70 @@ TEST_F(BigMeshDualRankTest2x4, HostSocketsInCallerL1OnEveryRank) {
     const CoreCoord core{0, 0};
     const uint32_t fifo_size = 1024;
     const uint32_t page_size = 256;
-    // One one-core buffer on every chip, allocated but never written: the D2H config buffer at offset 0, the H2D
-    // socket after it.
     const uint32_t h2d_offset =
         D2HSocket::required_config_buffer_size(MetalContext::instance().hal().get_alignment(HalMemType::L1));
     const uint32_t size = h2d_offset + H2DSocket::required_l1_size(*mesh_device_, fifo_size, H2DMode::HOST_PUSH);
-    const DeviceLocalBufferConfig local_config{
-        .page_size = size,
-        .buffer_type = BufferType::L1,
-        .sharding_args = BufferShardingArgs(
-            ShardSpecBuffer(CoreRangeSet(core), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1}),
-            TensorMemoryLayout::HEIGHT_SHARDED),
-        .bottom_up = false,
-    };
-    const auto l1 = MeshBuffer::create(ReplicatedBufferConfig{.size = size}, local_config, mesh_device_.get());
+    std::optional<MeshCoordinate> first_local;
+    for (const auto& coord : coords) {
+        if (mesh_device_->impl().is_local(coord)) {
+            first_local = coord;
+            break;
+        }
+    }
+    ASSERT_TRUE(first_local.has_value());
     std::vector<uint32_t> page(page_size / sizeof(uint32_t), 0);
 
     int remote_endpoints = 0;
-    for (const auto& coord : endpoint_coords) {
-        const MeshCoreCoord endpoint{coord, core};
-        const bool owner = mesh_device_->impl().is_local(coord);
-        remote_endpoints += owner ? 0 : 1;
-
-        // A failed construction is recorded, not thrown: the H2D constructor's shared-mesh check is collective, so a
-        // rank leaving the loop early would leave the other waiting in it.
-        std::optional<D2HSocket> d2h;
-        EXPECT_NO_THROW(
-            d2h.emplace(*mesh_device_, endpoint, fifo_size, *l1, /*l1_offset=*/0, D2HSocket::ProcessScope::InProcess))
-            << "at " << coord;
-        std::optional<H2DSocket> h2d;
-        EXPECT_NO_THROW(h2d.emplace(*mesh_device_, endpoint, fifo_size, *l1, h2d_offset, H2DMode::HOST_PUSH))
-            << "at " << coord;
-        if (!d2h || !h2d) {
+    // Lockstep, then per core where the allocator allows it (TT_METAL_ALLOCATOR_MODE_HYBRID=1): a per-core buffer has
+    // no mesh-wide address, so a rank that does not drive the endpoint's chip must take a shard on its own chips.
+    const bool hybrid = MetalContext::instance().rtoptions().get_allocator_mode_hybrid();
+    for (const bool per_core : {false, true}) {
+        if (per_core && !hybrid) {
             continue;
         }
-        EXPECT_EQ(d2h->get_config_buffer_address(), l1->address());
-        EXPECT_EQ(h2d->get_config_buffer_address(), l1->address() + h2d_offset);
-        d2h->set_page_size(page_size);
-        h2d->set_page_size(page_size);
-        if (!owner) {
-            EXPECT_ANY_THROW(d2h->pages_available());
-            EXPECT_ANY_THROW(h2d->write(page.data(), 1));
+        // One one-core buffer on every chip, allocated but never written: the D2H config buffer at offset 0, the H2D
+        // socket after it.
+        BufferShardingArgs sharding_args(
+            ShardSpecBuffer(CoreRangeSet(core), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1}),
+            TensorMemoryLayout::HEIGHT_SHARDED);
+        experimental::per_core_allocation::set_per_core_allocation(sharding_args, per_core);
+        const DeviceLocalBufferConfig local_config{
+            .page_size = size,
+            .buffer_type = BufferType::L1,
+            .sharding_args = sharding_args,
+            .bottom_up = false,
+        };
+        const auto l1 = MeshBuffer::create(ReplicatedBufferConfig{.size = size}, local_config, mesh_device_.get());
+
+        for (const auto& coord : endpoint_coords) {
+            const MeshCoreCoord endpoint{coord, core};
+            const bool owner = mesh_device_->impl().is_local(coord);
+            remote_endpoints += owner ? 0 : 1;
+            const char* mode = per_core ? " per core" : " lockstep";
+
+            // A failed construction is recorded, not thrown: the H2D constructor's shared-mesh check is collective, so
+            // a rank leaving the loop early would leave the other waiting in it.
+            std::optional<D2HSocket> d2h;
+            EXPECT_NO_THROW(d2h.emplace(
+                *mesh_device_, endpoint, fifo_size, *l1, /*l1_offset=*/0, D2HSocket::ProcessScope::InProcess))
+                << "at " << coord << mode;
+            std::optional<H2DSocket> h2d;
+            EXPECT_NO_THROW(h2d.emplace(*mesh_device_, endpoint, fifo_size, *l1, h2d_offset, H2DMode::HOST_PUSH))
+                << "at " << coord << mode;
+            if (!d2h || !h2d) {
+                continue;
+            }
+            // The endpoint chip's shard on its owner, the first local chip's elsewhere.
+            const DeviceAddr shard = experimental::per_core_allocation::get_shard_base_address(
+                *l1->get_device_buffer(owner ? coord : *first_local), core);
+            EXPECT_EQ(d2h->get_config_buffer_address(), shard) << "at " << coord << mode;
+            EXPECT_EQ(h2d->get_config_buffer_address(), shard + h2d_offset) << "at " << coord << mode;
+            d2h->set_page_size(page_size);
+            h2d->set_page_size(page_size);
+            if (!owner) {
+                EXPECT_ANY_THROW(d2h->pages_available());
+                EXPECT_ANY_THROW(h2d->write(page.data(), 1));
+            }
         }
     }
     // The non-owning construction is the point of this test, so the chips kept above must include one the peer owns.

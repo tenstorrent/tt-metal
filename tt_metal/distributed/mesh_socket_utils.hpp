@@ -37,8 +37,8 @@ void validate_host_socket_access(bool rank_owns_endpoint, const MeshCoreCoord& e
 
 // A host socket's region in a caller's L1 buffer: size bytes at offset of buffer's shard on endpoint's core. Checks
 // only the buffer's mesh-wide layout, so every rank sharing the mesh reaches the same verdict, and returns the region's
-// address: on endpoint's chip if this rank drives it, else on this rank's chips (a per-core buffer's address on a chip
-// another rank drives is unknown here), checked L1-aligned on endpoint's chip only.
+// address: on endpoint's chip if this rank drives it, else on the first chip this rank drives (a per-core buffer's
+// address on a chip another rank drives is unknown here), checked L1-aligned on endpoint's chip only.
 DeviceAddr host_socket_l1_region_address(
     const MeshDevice& mesh_device,
     const MeshCoreCoord& endpoint,

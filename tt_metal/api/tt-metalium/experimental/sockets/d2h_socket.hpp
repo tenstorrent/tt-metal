@@ -180,7 +180,8 @@ public:
      * must stay allocated while the socket or any connector attached to it lives.
      *
      * Construction is not collective, as with ExternalConfigBuffer. Only the rank owning sender_core sets up the host
-     * side and resolves the buffer's address on that chip.
+     * side and resolves the buffer's address on that chip; another rank's socket reports the buffer's address on the
+     * first chip that rank drives.
      *
      * @param mesh_device The mesh device containing the sender core; `l1_buffer`'s device.
      * @param sender_core The Tensix core (device + logical core) that sends data.

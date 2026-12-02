@@ -158,8 +158,8 @@ public:
      *
      * All ranks sharing the mesh must construct the socket. Only the rank owning recv_core maps host memory and may
      * write or export the socket; another rank cannot resolve a per-core buffer's address on that chip, so its socket
-     * reports the buffer's address on its own chips. recv_core must be a worker core: every rank refuses a claimed
-     * service core.
+     * reports the buffer's address on the first chip that rank drives. recv_core must be a worker core: every rank
+     * refuses a claimed service core.
      *
      * @param mesh_device The mesh device containing the target core; `l1_buffer`'s device.
      * @param recv_core The Tensix core (device + logical core) that receives data.

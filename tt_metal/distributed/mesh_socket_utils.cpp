@@ -95,20 +95,14 @@ DeviceAddr host_socket_l1_region_address(
         offset,
         static_cast<DeviceAddr>(offset) + size,
         shard_size);
-    if (!mesh_device.is_local(endpoint.device_coord)) {
-        return buffer.address() + offset;
-    }
-
-    // A per-core buffer places each chip's shard on its own, so read the endpoint chip's.
-    const Buffer& device_buffer = *buffer.get_device_buffer(endpoint.device_coord);
-    TT_FATAL(
-        experimental::per_core_allocation::is_per_core_allocation(device_buffer) ==
-            experimental::per_core_allocation::is_per_core_allocation(buffer),
-        "A host socket's L1 buffer has no allocation on device {}.",
-        endpoint.device_coord);
+    // A per-core buffer places each chip's shard on its own and leaves the mesh-wide address at zero, so read a chip's
+    // shard: the endpoint chip's where this rank drives it, else the reference (first local) chip's.
+    const bool owner = mesh_device.is_local(endpoint.device_coord);
+    const Buffer& device_buffer =
+        owner ? *buffer.get_device_buffer(endpoint.device_coord) : *buffer.get_reference_buffer();
     const DeviceAddr address =
         experimental::per_core_allocation::get_shard_base_address(device_buffer, endpoint.core_coord) + offset;
-    TT_FATAL(address % l1_alignment == 0, "Host socket address 0x{:x} must be L1-aligned.", address);
+    TT_FATAL(!owner || address % l1_alignment == 0, "Host socket address 0x{:x} must be L1-aligned.", address);
     return address;
 }
 
