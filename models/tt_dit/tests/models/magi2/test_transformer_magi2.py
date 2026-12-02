@@ -1237,7 +1237,8 @@ def test_preview_layer(mesh_device, layer_idx):
 
 @GALAXY
 @pytest.mark.timeout(2400)
-@pytest.mark.parametrize("layer_ids", [pytest.param([0], id="mm-dense"), pytest.param([1, 2], id="mm-moe")])
+@pytest.mark.parametrize("layer_ids", [pytest.param([0], id="mm-dense"), pytest.param([2], id="moe"),
+                                       pytest.param([1, 2], id="mm-moe")])  # fmt: skip
 def test_preview_block_colsplit(mesh_device, layer_ids):
     """MAGI2_COLSPLIT (the mHC streams split by columns over TP, PreviewLayer._forward_colsplit) vs the replicated
     streams: same weights, same input, at the bf16 bars (lossless: only the fp32 summation order of the row statistics
@@ -1260,23 +1261,49 @@ def test_preview_block_colsplit(mesh_device, layer_ids):
     n = tm.MHC_STREAMS
     rt = tok.to_host(layout.cols_full(layout.cols_local(s_dev, n), n))
     assert torch.equal(rt, s.float()), "cols_local -> cols_full is not the identity"
+    moes = [layer.mlp.moe_mlp for layer in block.layers if isinstance(layer.mlp, tm.MultiHeadMoELayer)]
+
+    def run():  # the block's output and each MoE layer's expert choice [heads, n, k]
+        o = tok.to_host(block(s_dev, tok.rope, tok.masks, tok.n))
+        return o, [_device_topk(m, tok.n) for m in moes]
+
     saved = tm.COLSPLIT["on"]
     try:
+        # replicated first, twice: a MoE layer's first call ranks its experts (later calls may run hot experts in
+        # another fp32 order), so the reference is a warm call; ref2 after the column-split calls shows the drift
         tm.COLSPLIT["on"] = False
-        ref = tok.to_host(block(s_dev, tok.rope, tok.masks, tok.n))
+        run()
+        ref, ref_idx = run()
         tm.COLSPLIT["on"] = True
         assert all(layer.colsplit_ok() for layer in block.layers), "column-split path not applicable"
-        out = tok.to_host(block(s_dev, tok.rope, tok.masks, tok.n))
+        out, out_idx = run()
         assert tm.COLSPLIT["on"], "the column-split path failed and fell back (see the warning above)"
-        again = tok.to_host(block(s_dev, tok.rope, tok.masks, tok.n))
+        again, _ = run()
+        tm.COLSPLIT["on"] = False
+        ref2, _ = run()
     finally:
         tm.COLSPLIT["on"] = saved
     logger.info(f"COLSPLIT {layer_ids}: {(out != ref).float().mean().item():.3e} of outputs differ from the replicated "
-                f"path, max {(out - ref).abs().max().item():.3e}; deterministic: {torch.equal(out, again)}")  # fmt: skip
+                f"path, max {(out - ref).abs().max().item():.3e}; deterministic: {torch.equal(out, again)}; replicated "
+                f"warm calls equal: {torch.equal(ref, ref2)}")  # fmt: skip
     details = {"tokens": tok.n, "layers": str(layer_ids)}
-    check(f"preview_block_colsplit_update{layer_ids}", out - s.float(), ref - s.float(), pcc=BF16_PCC, rmse=BF16_RMSE,
-          asserted=False, **details)  # fmt: skip
-    check(f"preview_block_colsplit{layer_ids}", out, ref, pcc=BF16_PCC, rmse=BF16_RMSE, **details)
+    # A MoE layer's expert choice is discrete: an input change of an ulp (the fp32 summation order of the row
+    # statistics) can flip a near-tie, which changes that token's row only (MoE, merge and post mix are per row).
+    # So: the expert-choice agreement is recorded, and the outputs are asserted on the tokens with the same choice in
+    # every MoE layer and head (all of them without MoE layers); all tokens recorded.
+    same = torch.ones(tok.n, dtype=torch.bool)
+    for i, (a, b) in enumerate(zip(ref_idx, out_idx)):
+        tok_same = (a.sort(-1).values == b.sort(-1).values).all(-1).all(0)  # [n]
+        logger.info(f"COLSPLIT {layer_ids}: MoE {i} expert choice agreement {tok_same.float().mean().item():.5f} of "
+                    f"tokens, {_agreement(a, b):.5f} of (head, token) pairs")  # fmt: skip
+        same &= tok_same
+    details["same_routing_tokens"] = int(same.sum())
+    check(f"preview_block_colsplit_all_tokens{layer_ids}", out, ref, pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False,
+          **details)  # fmt: skip
+    check(f"preview_block_colsplit_update{layer_ids}", (out - s.float())[same], (ref - s.float())[same], pcc=BF16_PCC,
+          rmse=BF16_RMSE, asserted=False, **details)  # fmt: skip
+    assert same.float().mean().item() >= 0.9, f"expert choice agrees on only {same.float().mean().item():.3f} of tokens"
+    check(f"preview_block_colsplit{layer_ids}", out[same], ref[same], pcc=BF16_PCC, rmse=BF16_RMSE, **details)
 
 
 @GALAXY
