@@ -10,6 +10,8 @@
 #           HiFi2 (what base H3 runs on Blackhole; a comfy_pruned file defaults to LoFi and balanced), step cache off,
 #           AdaLN precompute off. d with one default put back (the bisect, one job each): dg AGMM mode, dq to_qkv
 #           fidelity, df FF-up fidelity, dx ring SDPA fidelity.
+#           t = no load-time switch: the default path of a later head (the landing head of the fix), its clips kept
+#           apart in out/<model>.t from the same clips of the tree before it.
 # As served: no Sol, low-res, step-cache, fidelity or prompt-reuse switch is set at load (T1143_LOAD_KEYS tells the
 # driver which request switches the load holds); an arm sets its own on its request only. Set here for every arm
 # alike: MINIMAX_H3_DYNAMIC_LENGTH=0 (serving's worker default), LTX_TRACED=1 (serving's env; the pipeline does not
@@ -36,15 +38,19 @@ if [ -s "$D/plan.$LABEL" ]; then
   [ -n "$PLAN" ] || { echo "T1143_INPUT plan.$LABEL has no plan on line 1"; exit 2; }
   echo "T1143 plan.$LABEL replaces the queued plan: $PLAN | ${OPT:-none}"
 fi
-B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build)
+B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build); JIT=$R/jit
 W=$R/tree-${SHA:0:12}
+# A tree copy with a BUILD.wt file runs on the build worktree that file names (task #1140's build of the ltx-rt tip
+# after the weekly main merge 0a817e50a13a; its build commit: t1140/COMMIT.build), with a kernel cache of its own (jit-tip).
+if [ -s $W/BUILD.wt ]; then B=$(cat $W/BUILD.wt); BUILD=$(cat $P/t1140/COMMIT.build 2>/dev/null); JIT=$R/jit-tip; mkdir -p $JIT
+  [ -n "$BUILD" ] && [ -d "$B" ] || { echo "T1143_INPUT no recorded build for $B"; exit 3; }; fi
 [ "$BUDGET" = check ] || [ "$BUDGET" -le 570 ] || { echo "T1143_INPUT budget $BUDGET over 570"; exit 2; }
 want=$(cat $W/COMMIT 2>/dev/null); [ -n "$want" ] && [ "${want:0:12}" = "${SHA:0:12}" ] || { echo "T1143_INPUT no tree copy of $SHA at $W"; exit 3; }
 git -C $B diff --quiet $want -- ttnn tt_metal || { echo "T1143_INPUT build worktree sources differ from $want"; exit 3; }
 git -C $B diff --quiet $BUILD $want -- ttnn tt_metal ':!ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels' || { echo "T1143_INPUT the build $BUILD differs from $want outside kernels"; exit 3; }
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
 export LD_LIBRARY_PATH=$B/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
-export TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp HF_HUB_OFFLINE=1 TT_METAL_CACHE=$R/jit
+export TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp HF_HUB_OFFLINE=1 TT_METAL_CACHE=$JIT
 unset CI SLURM_JOB_ID MINIMAX_H3_TOPOLOGY MINIMAX_H3_LINE_FABRIC
 unset H3_VAE_TILE_OVERLAP H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEPS H3_SOL_DENSE_LAYERS H3_SOL_SINKS H3_SOL_POOLED \
   H3_TRANSFORMER_FILE H3_TRANSFORMER_LAYOUT H3_STEPS MINIMAX_H3_SDPA_MM_FIDELITY MINIMAX_H3_RECAPTURE_KEEPS_AUDIO \
@@ -72,7 +78,7 @@ h3) LEAF=transformer_resident_adaln ;;
 *) echo "T1143_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 case $VARIANT in
-'') ;;
+''|t) ;;
 d|dg|dq|df|dx)
   [ $VARIANT = dg ] || export MINIMAX_H3_AGMM_MODE=accurate
   [ $VARIANT = dq ] || export MINIMAX_H3_QKV_MM_FIDELITY=HiFi2

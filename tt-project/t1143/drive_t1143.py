@@ -72,6 +72,7 @@ SOL_KEYS = ("H3_SOL_ATTN", "H3_SOL_TAU", "H3_SOL_DENSE_STEPS", "H3_SOL_POOLED", 
 ARMS = {
     "a": {"env": {}, "sinks": None},
     "n": {"env": {"MINIMAX_H3_STEP_CACHE": "0"}, "sinks": None},
+    "t": {"env": {}, "sinks": None},  # arm a on a later head (label <model>.t), so the two clips keep their own names
     **{x: {"env": {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"}, "sinks": None} for x in ("d", "dg", "dq", "df", "dx")},
     **json.loads(os.environ.get("T1143_ARMS") or "{}"),
 }
@@ -106,25 +107,24 @@ KEEP = ("packed sequence", "adaLN tables", "program cache misses", "denoise brea
 
 
 def _applied(pipeline):
-    """The fidelity and matmul-mode fields the first transformer block holds after the load (best effort)."""
-    out, seen = {}, set()
-
-    def walk(obj, path, depth):
-        if id(obj) in seen or depth > 4:
-            return
-        seen.add(id(obj))
-        items = obj.items() if isinstance(obj, dict) else getattr(obj, "__dict__", {}).items()
-        for k, v in list(items):
-            k = str(k)
-            if "fidelity" in k or "agmm" in k:
-                out[f"{path}.{k}"] = str(v)[:160]
-            elif isinstance(v, dict) or (hasattr(v, "__dict__") and not callable(v) and not isinstance(v, type)):
-                walk(v, f"{path}.{k}", depth + 1)
-
+    """The matmul fidelities and all-gather matmul mode the first transformer block holds after the load (best effort)."""
+    out = {}
     try:
-        walk(pipeline._transformer.transformer_blocks[0], "block0", 0)
+        b = pipeline._transformer.transformer_blocks[0]
     except Exception as e:
-        out["error"] = f"{type(e).__name__}: {e}"[:200]
+        return {"error": f"{type(e).__name__}: {e}"[:200]}
+    for key, read in (
+        ("agmm_pins", lambda: b._ff1_pins is not None),
+        ("use_fused_agmm", lambda: b.use_fused_agmm),
+        ("ff1_fidelity", lambda: b.ff1_compute_kernel_config.math_fidelity),
+        ("ff1_pin_fidelity", lambda: next(iter(b._ff1_pins.values())).compute_kernel_config.math_fidelity if b._ff1_pins else None),
+        ("qkv_fidelity", lambda: b.attn.qkv_compute_kernel_config.math_fidelity),
+        ("sdpa_fidelity", lambda: b.attn.sdpa_matmul_fidelity),
+    ):
+        try:
+            out[key] = str(read())[:80]
+        except Exception as e:
+            out[key] = f"unread ({type(e).__name__}: {e})"[:120]
     return out
 
 
