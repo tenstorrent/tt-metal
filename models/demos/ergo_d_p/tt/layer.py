@@ -39,7 +39,6 @@ class ErgoDecoderLayer:
         seq_len_per_chip,
         cache_path,
         expert_dtype=ttnn.bfloat4_b,
-        attention_dtype=ttnn.bfloat8_b,
     ):
         self.config = config
         self.layer_idx = layer_idx
@@ -85,7 +84,6 @@ class ErgoDecoderLayer:
             ccl_manager,
             mesh_config,
             get_cache_file_name(cache_path, "attn"),
-            attention_dtype,
         )
         if config.is_dense(layer_idx):
             up = down = None
@@ -115,36 +113,23 @@ class ErgoDecoderLayer:
             x, weight=weight, epsilon=self.config.rms_norm_eps, compute_kernel_config=self.norm_compute
         )
 
-    def _branch_input(self, x, weight):
-        """The normed residual in bf16, the branches' activation dtype."""
-        h = self._norm(x, weight)
-        if h.dtype == ttnn.bfloat16:
-            return h
-        h_bf16 = ttnn.typecast(h, ttnn.bfloat16)
-        h.deallocate(True)
-        return h_bf16
-
     def _gate(self, branch, post_norm, residual_scale, residual):
-        """``post_norm(branch) + c * residual`` in the residual's dtype; ``post_norm`` carries the branch gate."""
-        if branch.dtype != residual.dtype:
-            cast = ttnn.typecast(branch, residual.dtype)
-            branch.deallocate(True)
-            branch = cast
+        """``post_norm(branch) + c * residual``; ``post_norm`` carries the branch gate in its gamma."""
         normed = self._norm(branch, post_norm)
         branch.deallocate(True)
-        scaled = ttnn.multiply(residual, residual_scale, dtype=residual.dtype)
-        out = ttnn.add(normed, scaled, dtype=residual.dtype)
+        scaled = ttnn.multiply(residual, residual_scale)
+        out = ttnn.add(normed, scaled)
         normed.deallocate(True)
         scaled.deallocate(True)
         return out
 
     def __call__(self, x, rope_mats, transformation_mat, kv_cache, slot, cache_layer, actual_start, actual_end):
         """One SP chunk of the residual stream [1, 1, chunk/SP, hidden] -> the layer output."""
-        h = self._branch_input(x, self.attention_norm)
+        h = self._norm(x, self.attention_norm)
         attn = self.attention(h, rope_mats, transformation_mat, kv_cache, slot, cache_layer, actual_start)
         h.deallocate(True)
         x_attn = self._gate(attn, self.post_attention_norm, self.attention_residual, x)
-        h = self._branch_input(x_attn, self.ffn_norm)
+        h = self._norm(x_attn, self.ffn_norm)
         if self.config.is_dense(self.layer_idx):
             ffn = self.ffn(h)
         else:

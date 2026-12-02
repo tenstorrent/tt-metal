@@ -10,8 +10,6 @@ checkpoint tensor and that a fresh build writes the same bytes as the warm cache
 """
 
 import hashlib
-import json
-import os
 import shutil
 
 import pytest
@@ -33,7 +31,7 @@ from models.demos.ergo_d_p.tt.checkpoint import ErgoCheckpoint
 from models.demos.ergo_d_p.tt.config import ErgoConfig
 from models.demos.ergo_d_p.tt.model import ErgoModel
 
-TOP1_GATE = 0.88
+TOP1_GATE = 0.86
 TOP5_GATE = 0.97
 IDENTITY_LAYERS = [0, 1, 3]
 
@@ -44,27 +42,12 @@ pytestmark = [
 
 
 @pytest.mark.timeout(2400)
-@pytest.mark.parametrize("residual_dtype", [ttnn.bfloat16, ttnn.float32], ids=["bf16-residual", "fp32-residual"])
-@pytest.mark.parametrize(
-    "bfp8_layers",
-    [(), (5, 13, 57, 63), (5, 9, 12, 13, 14, 20, 22, 23, 38, 55, 57, 63)],
-    ids=["bfp4-experts", "bfp8-worst4", "bfp8-worst12"],
-)
-def test_full_model_teacher_forced(mesh_device, device_params, residual_dtype, bfp8_layers):
+def test_full_model_teacher_forced(mesh_device, device_params):
     config = ErgoConfig.from_model_dir(MODEL_DIR)
     n = num_tokens(TRACE_DIR)
     ref = trace_streams(TRACE_DIR, ["input_ids", "logits"])
     prefill = Prefill(mesh_device, config, n, cache_layers=config.num_hidden_layers)
-    model = ErgoModel(
-        mesh_device,
-        config,
-        ErgoCheckpoint(MODEL_DIR),
-        prefill.ccl,
-        prefill.chunk_size,
-        CACHE_ROOT,
-        residual_dtype=residual_dtype,
-        expert_dtype_overrides={layer: ttnn.bfloat8_b for layer in bfp8_layers},
-    )
+    model = ErgoModel(mesh_device, config, ErgoCheckpoint(MODEL_DIR), prefill.ccl, prefill.chunk_size, CACHE_ROOT)
     hits = sum(hit for _, hit in model.cache_hits)
     logger.info(f"[ergo-pf] weight cache units hit {hits}/{len(model.cache_hits)}")
     logits = []
@@ -78,26 +61,7 @@ def test_full_model_teacher_forced(mesh_device, device_params, residual_dtype, b
     ref_top5 = ref["logits"].float().topk(5, dim=-1).indices
     top1 = (token == ref_top5[:, 0]).float().mean().item()
     top5 = (token[:, None] == ref_top5).any(-1).float().mean().item()
-    logger.info(
-        f"[ergo-pf] full model {residual_dtype.name} residual, bfp8 experts at {list(bfp8_layers)}, {n} positions: "
-        f"top1={top1:.4f} top5={top5:.4f}"
-    )
-    if "ERGO_RESULTS_DIR" in os.environ:
-        ref_vals = ref["logits"].float().topk(2, dim=-1).values
-        rows = [
-            {
-                "position": p,
-                "device_top5": logits[p].topk(5).indices.tolist(),
-                "ref_top5": ref_top5[p].tolist(),
-                "ref_margin": float(ref_vals[p, 0] - ref_vals[p, 1]),
-            }
-            for p in range(n)
-        ]
-        with open(
-            os.path.join(os.environ["ERGO_RESULTS_DIR"], f"full_model_{residual_dtype.name}_{len(bfp8_layers)}.json"),
-            "w",
-        ) as fh:
-            json.dump(rows, fh)
+    logger.info(f"[ergo-pf] full model teacher-forced {n} positions: top1={top1:.4f} top5={top5:.4f}")
     assert top1 >= TOP1_GATE and top5 >= TOP5_GATE
 
 

@@ -27,7 +27,7 @@ def _norm_weight(weight: torch.Tensor) -> torch.Tensor:
 
 
 class ErgoAttention:
-    def __init__(self, mesh_device, config, state_dict, layer_idx, ccl_manager, mesh_config, cache_path, weight_dtype):
+    def __init__(self, mesh_device, config, state_dict, layer_idx, ccl_manager, mesh_config, cache_path):
         self.mesh_device = mesh_device
         self.config = config
         self.layer_idx = layer_idx
@@ -54,7 +54,7 @@ class ErgoAttention:
         self.wqkv = ttnn.as_tensor(
             wqkv,
             device=mesh_device,
-            dtype=weight_dtype,
+            dtype=ttnn.bfloat8_b,
             layout=ttnn.TILE_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=mesh_config.column_parallel(mesh_device),
@@ -63,7 +63,7 @@ class ErgoAttention:
         self.wo = ttnn.as_tensor(
             wo,
             device=mesh_device,
-            dtype=weight_dtype,
+            dtype=ttnn.bfloat8_b,
             layout=ttnn.TILE_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=mesh_config.row_parallel(mesh_device),

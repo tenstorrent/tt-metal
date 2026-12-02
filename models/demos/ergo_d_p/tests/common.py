@@ -96,7 +96,7 @@ class Prefill:
         """``(start, end)`` of each chunk's real tokens."""
         return [(a, min(a + self.chunk_size, n_tokens)) for a in range(0, n_tokens, self.chunk_size)]
 
-    def shard_rows(self, x: torch.Tensor, start: int, dtype=ttnn.bfloat16) -> ttnn.Tensor:
+    def shard_rows(self, x: torch.Tensor, start: int) -> ttnn.Tensor:
         """Rows ``[start, start + chunk)`` of ``x`` [T, H] (zero-padded) split over the SP rows, on every column."""
         chunk = torch.zeros(self.chunk_size, x.shape[-1])
         rows = x[start : start + self.chunk_size]
@@ -104,7 +104,7 @@ class Prefill:
         return ttnn.from_torch(
             chunk.reshape(self.rows, 1, self.chunk_size // self.rows, -1),
             device=self.mesh_device,
-            dtype=dtype,
+            dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=(self.rows, self.cols), dims=(0, None)),
