@@ -4,10 +4,12 @@
 """Device-time perf gates for ttnn.experimental.all_to_all_matmul on a Blackhole QuietBox 2.
 
 The two MLA call sites of Kimi K3.1 and GLM-5.3 at production precision, the whole box as a 1x4 ring:
-  qstem     forward direction in q-stem mode: the unsplit q_b_proj output (1, 1, 640, Hl*(K+R)) per device through the
+  qstem     forward direction in q-stem mode: the unsplit q_b_proj output (1, 1, S, Hl*(K+R)) per device through the
             exchange and wkv_b1 (bfloat16) in one call, the caller's resources, prefix in L1, rope_seq in DRAM.
-  converse  the converse direction: sparse_sdpa's output (1, H, 160, 512) per device through wkv_b2 (bfloat8_b) and the
+  converse  the converse direction: sparse_sdpa's output (1, H, T, 512) per device through wkv_b2 (bfloat8_b) and the
             exchange back to heads.
+At the per-device shapes of three 4x4-stage chunks: 2560 tokens (S = 640, T = 160: also the 8x4 at 5120), 10240 (S =
+2560, T = 640) and 512 (S = 128, T = 32).
 Each with its input interleaved in DRAM or in L1, on a ring (FABRIC_2D_TORUS_XY, topology=Ring) and on a line (the 1x4
 [LINE, LINE] descriptor under FABRIC_2D, topology=Linear; see test_all_to_all_matmul_line_bh.py: a separate pytest
 process with TT_MESH_GRAPH_DESC_PATH set, where the ring cases skip, as the line cases do without it). The model places both inputs in interleaved L1 whenever they fit (the
@@ -53,11 +55,20 @@ TRACE_REGION_BYTES = 1 << 20
 QSTEM_KERNEL = "all_to_all_matmul/device/kernels/all_to_all_matmul_reader.cpp"
 CONVERSE_KERNEL = "all_to_all_matmul/device/kernels/converse_reader.cpp"
 
-QSTEM_CASES = {"kimi_k31": KIMI, "glm_53": GLM}
+# Per-chip shapes of a 4x4 prefill stage's chunk: 2560 tokens (the default case names, S = 640 rows per device into
+# the q-stem, T = 160 into the converse), 10240 tokens (_10k: S = 2560, T = 640) and 512 tokens (_512: S = 128, T = 32).
+# The 8x4 Galaxy at 5120 tokens runs the default shapes too.
+CHUNK_ROWS = {"": 640, "_10k": 2560, "_512": 128}  # q-stem rows per device in; the converse takes a quarter
+QSTEM_CASES = {
+    f"{name}{suffix}": shape[:4] + (rows,)
+    for name, shape in (("kimi_k31", KIMI), ("glm_53", GLM))
+    for suffix, rows in CHUNK_ROWS.items()
+}
 # (attn per device, W with all heads)
 CONVERSE_CASES = {
-    "kimi_k31": ((1, 96, 160, 512), (1, 96, 512, 128)),
-    "glm_53": ((1, 64, 160, 512), (1, 64, 512, 256)),
+    f"{name}{suffix}": ((1, heads, rows // G, 512), (1, heads, 512, v))
+    for name, heads, v in (("kimi_k31", 96, 128), ("glm_53", 64, 256))
+    for suffix, rows in CHUNK_ROWS.items()
 }
 
 INPUT_BUFFERS = {"dram": ttnn.DRAM_MEMORY_CONFIG, "l1": ttnn.L1_MEMORY_CONFIG}
