@@ -5,7 +5,7 @@
 
 The adapter is a plain low-rank delta over the attention and feed-forward weights, so the generation
 path is the base pipeline's: same packing, schedulers, VAE and audio decode. What changes is the
-transformer's weights, the step count the caller asks for, and for the 768p files the video shift.
+transformer's weights, the step count the caller asks for, and for some files the video shift.
 Those three travel together here rather than as switches on the base class.
 
 The adapter is merged on host in float32 and rounded to bfloat16 stochastically: its deltas are mostly
@@ -13,8 +13,8 @@ below half a bfloat16 ulp of the weights, so a round-to-nearest merge would drop
 
 A Turbo file publishes no sampling contract in its header. The caller supplies the step count, and
 `num_inference_steps` counts sigma grid points, so a 4-forward adapter runs at 5 and an 8-forward one
-at 9. The model card's shift for the file goes in `video_shift`; the 768p variants were distilled at
-6 against the checkpoint's 12, and a wrong shift is a valid schedule over the wrong grid.
+at 9. `video_shift` defaults to the file's (`weights_minimax_h3.ADAPTER_VIDEO_SHIFTS`: 6 for the files listed
+there against the checkpoint's 12): a wrong shift is a valid schedule over the wrong grid.
 
 A HyperFlow file does publish a contract (see `hyperflow_minimax_h3`): its own sigma grid, and
 interval `(t, r)` conditioning through a second, adapted time embedder. The step count then comes
@@ -107,12 +107,15 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         lora_strength: float = 1.0,
         **kwargs,
     ) -> None:
-        self.lora_path: Path = resolve_adapter_settings(
+        settings = resolve_adapter_settings(
             lora_path=lora_path,
             lora_strength=lora_strength,
+            video_shift=kwargs.get("video_shift"),
+            audio_shift=kwargs.get("audio_shift"),
             default_video_shift=VIDEO_SHIFT,
             default_audio_shift=AUDIO_SHIFT,
-        ).lora_path
+        )
+        self.lora_path: Path = settings.lora_path
         self.lora_strength = float(lora_strength)
         self._lora_digest = _file_digest(self.lora_path)
         # Stays None when the transformer loads from the weight cache, which skips `_read_safetensors`.
@@ -120,11 +123,9 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         self._time_embedder_states: dict[str, dict[str, torch.Tensor]] | None = None
         with safe_open(str(self.lora_path), framework="pt", device="cpu") as handle:
             metadata = handle.metadata()
-        video_shift, audio_shift = kwargs.get("video_shift"), kwargs.get("audio_shift")
+        kwargs["video_shift"], kwargs["audio_shift"] = settings.video_shift, settings.audio_shift
         self.hyperflow = MiniMaxH3HyperFlow.from_adapter_metadata(
-            metadata,
-            video_shift=VIDEO_SHIFT if video_shift is None else float(video_shift),
-            audio_shift=AUDIO_SHIFT if audio_shift is None else float(audio_shift),
+            metadata, video_shift=settings.video_shift, audio_shift=settings.audio_shift
         )
         super().__init__(**kwargs)
 

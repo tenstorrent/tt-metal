@@ -157,6 +157,19 @@ LORA_STRENGTH_ENV = "MINIMAX_H3_LORA_STRENGTH"
 VIDEO_SHIFT_ENV = "MINIMAX_H3_VIDEO_SHIFT"
 AUDIO_SHIFT_ENV = "MINIMAX_H3_AUDIO_SHIFT"
 
+#: The video shift an adapter runs at where it is not the checkpoint's, by file stem. LightX2V's fl2v 4-step 768p
+#: files and its 8-step v1.1: its vendor's recommendation. Its ref2v 4-step 768p file, for which the vendor names
+#: none: the shift it is served at, which `streaming_pipeline` checks for. Its 8-step v1.2 and every file not listed
+#: run at the checkpoint's.
+ADAPTER_VIDEO_SHIFTS = {
+    "minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16": 6.0,
+    "minimax_h3_fl2v_turbo_4step_v1.1_768p_bf16": 6.0,
+    "minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16": 6.0,
+    "minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16": 6.0,
+    "minimax_h3_fl2v_turbo_8step_v1.1_768p_bf16": 6.0,
+    "minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16": 6.0,
+}
+
 
 @dataclass(frozen=True)
 class AdapterSettings:
@@ -181,7 +194,8 @@ def resolve_adapter_settings(
     default_video_shift: float,
     default_audio_shift: float,
 ) -> AdapterSettings:
-    """Explicit arguments win, then the environment, then the checkpoint's defaults.
+    """Explicit arguments win, then the environment, then the adapter file's video shift (`ADAPTER_VIDEO_SHIFTS`),
+    then the checkpoint's defaults.
 
     Shifts travel with the adapter: a wrong one is a valid schedule over the wrong grid, so nothing catches it.
     """
@@ -190,6 +204,8 @@ def resolve_adapter_settings(
     strength = float(env.get(LORA_STRENGTH_ENV, 1.0)) if lora_strength is None else float(lora_strength)
     if strength <= 0:
         raise ValueError(f"lora_strength must be positive, got {strength}")
+    if path is not None:
+        default_video_shift = ADAPTER_VIDEO_SHIFTS.get(Path(path).stem, default_video_shift)
     video = float(env.get(VIDEO_SHIFT_ENV, default_video_shift)) if video_shift is None else float(video_shift)
     audio = float(env.get(AUDIO_SHIFT_ENV, default_audio_shift)) if audio_shift is None else float(audio_shift)
     for name, value in (("video_shift", video), ("audio_shift", audio)):
