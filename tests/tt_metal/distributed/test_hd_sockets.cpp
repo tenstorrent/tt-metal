@@ -1030,6 +1030,23 @@ TEST_F(H2DSocketStatsFixture, H2DSocketHostPushOrderingStress) {
     test_h2d_host_push_ordering_stress(mesh_device_, 16 * 384, 384, 100000, socket_core);
 }
 
+// DEVICE_PULL keeps its FIFO in host memory and writes only bytes_sent into the receiver's L1, so a FIFO larger than a
+// 2 MiB TLB window still leaves the socket a window of its own.
+TEST_F(H2DSocketStatsFixture, H2DSocketDevicePullLargeFifoWritesThroughWindow) {
+    if (!experimental::GetMemoryPinningParameters(*mesh_device_).can_map_to_noc) {
+        GTEST_SKIP() << "Mapping host memory to NOC is not supported on this system";
+    }
+    if (mesh_device_->arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "Only Blackhole gives an H2D socket a window of its own";
+    }
+    const MeshCoreCoord recv_core(MeshCoordinate(0, 0), CoreCoord(0, 0));
+    constexpr uint32_t fifo_size = 4 * 1024 * 1024;
+    auto input_socket = H2DSocket(mesh_device_, recv_core, BufferType::L1, fifo_size, H2DMode::DEVICE_PULL);
+    EXPECT_TRUE(experimental::detail::writes_through_window(input_socket));
+    // 30 x 144 pages of 1088 B wrap the FIFO once, which holds no whole number of them.
+    drive_h2d_socket(mesh_device_, input_socket, 1088, 144 * 1088, 30, recv_core);
+}
+
 TEST_F(HDSocketFixture, H2DSocketLoopbackMultiThreadedStress) {
     // Skip if mapping to NOC isn't supported on this system
     if (!experimental::GetMemoryPinningParameters(*mesh_device_).can_map_to_noc) {

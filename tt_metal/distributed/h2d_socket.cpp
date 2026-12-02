@@ -373,15 +373,17 @@ void H2DSocketImpl::init_receiver_tlb(const std::shared_ptr<MeshDevice>& mesh_de
         return;
     }
 
-    // Writes go through a window of the socket's own where one reaches the config buffer and the FIFO, anchored where
-    // the receiver's L1 starts in its NOC address space (0 for a Tensix/Eth core, l1_offset for a DRAM core); else
-    // through cluster.write_core (CoreWriter). A plain store per write through the window, where cluster.write_core may
-    // reconfigure a driver window on every write, which costs the Tensor prefetcher's request sockets microseconds per
-    // page.
-    const uint64_t fifo_end = static_cast<uint64_t>(aligned_data_buf_start_) + fifo_size_;
+    // Writes go through a window of the socket's own where one reaches the config buffer and, in HOST_PUSH, the FIFO
+    // (DEVICE_PULL's FIFO is in host memory), anchored where the receiver's L1 starts in its NOC address space (0 for a
+    // Tensix/Eth core, l1_offset for a DRAM core); else through cluster.write_core (CoreWriter). A plain store per
+    // write through the window, where cluster.write_core may reconfigure a driver window on every write, which costs
+    // the Tensor prefetcher's request sockets microseconds per page.
     const uint64_t config_end = static_cast<uint64_t>(config_buffer_address_) + sizeof(receiver_socket_md);
-    core_writer_ = std::make_unique<CoreWriter>(
-        cluster, recv_device_id, recv_virtual_core, std::max(fifo_end, config_end), l1_offset, "H2DSocket");
+    const uint64_t end = h2d_mode_ == H2DMode::HOST_PUSH
+                             ? std::max(static_cast<uint64_t>(aligned_data_buf_start_) + fifo_size_, config_end)
+                             : config_end;
+    core_writer_ =
+        std::make_unique<CoreWriter>(cluster, recv_device_id, recv_virtual_core, end, l1_offset, "H2DSocket");
     pcie_writer = [this](void* data, uint32_t num_bytes, uint64_t device_addr) {
         core_writer_->write(data, num_bytes, device_addr);
     };
