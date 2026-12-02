@@ -167,6 +167,8 @@ enum : uint32_t {
     K_STAGE_ROWS,   // unscaled KV: key rows per gather (a step's chunks, k_chunk, or fewer at the L1 floor)
     Q_VIA_K_RM,     // Q rows go through cb_k_rm (same row format; no cb_q_rm), ahead of the token's K rows
     Q_STAGE_TILES,  // Q tile rows the reader reads per push (one read barrier each)
+    PAGED_POOL,     // paged TILE cache (SparsePagedKV): tokens per pool; 0 = row-major kv
+    PAGED_BLOCKS,   // paged TILE cache: the user's blocks (ids past them read as zero keys)
     END,
 };
 }  // namespace reader_ct_arg
@@ -192,6 +194,9 @@ enum : uint32_t {
     Q_TILES,
     PASSES,
     FP32_STATE,  // the recipe's state maxima are FP32 tiles (BALANCED, ACCURATE), else BF16
+    PAGED_POOL,    // as reader_ct_arg::PAGED_POOL
+    PAGED_BLOCKS,  // as reader_ct_arg::PAGED_BLOCKS
+    K_CHUNK,       // keys per gathered chunk (the paged gather's K^T layout)
     END,
 };
 }  // namespace writer_ct_arg

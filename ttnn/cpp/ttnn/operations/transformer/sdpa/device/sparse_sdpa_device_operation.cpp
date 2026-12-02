@@ -75,11 +75,30 @@ void validate_non_hashed(const SparseSDPAParams& attrs, const SparseSDPAInputs& 
     // kv: ROW_MAJOR and unpadded; may be interleaved OR ND-sharded DRAM (the accessor resolves the per-page
     // bank/shard either way — kv's DRAM/shard layout is pinned via the hashed kv.memory_config(), its
     // ROW_MAJOR layout and padding are not).
-    TT_FATAL(kv.layout() == Layout::ROW_MAJOR, "sparse_sdpa KV cache must be ROW_MAJOR");
-    TT_FATAL(kv.padded_shape() == kv.logical_shape(), "sparse_sdpa KV cache must not be padded");
     TT_FATAL(kv.memory_config().buffer_type() == BufferType::DRAM, "sparse_sdpa KV cache must be in DRAM");
     const uint32_t K_DIM = q.logical_shape()[3];
     const auto kvs = kv.logical_shape();
+    if (attrs.has_paged_kv()) {
+        // Paged latent cache: [max_blocks, 1, 32, K_DIM] BF16 TILE, one 32-token block per tile row; the user's blocks
+        // [slot_block0, slot_block0 + blocks_per_seq) must lie inside it (slot_block0 changes without a recompile).
+        const auto& paged = attrs.paged_kv.value();
+        TT_FATAL(kv.layout() == Layout::TILE, "sparse_sdpa paged_kv: the cache must be TILE");
+        TT_FATAL(
+            kvs.rank() == 4 && kvs[1] == 1 && kvs[2] == tt::constants::TILE_HEIGHT && kvs[3] == K_DIM,
+            "sparse_sdpa paged_kv: the cache must be [max_blocks, 1, {}, {}] (got {})",
+            tt::constants::TILE_HEIGHT,
+            K_DIM,
+            kvs);
+        TT_FATAL(
+            paged.blocks_per_seq > 0 && paged.slot_block0 + paged.blocks_per_seq <= kvs[0],
+            "sparse_sdpa paged_kv: blocks [{}, {}) outside the cache's {} blocks",
+            paged.slot_block0,
+            paged.slot_block0 + paged.blocks_per_seq,
+            kvs[0]);
+        return;
+    }
+    TT_FATAL(kv.layout() == Layout::ROW_MAJOR, "sparse_sdpa KV cache must be ROW_MAJOR");
+    TT_FATAL(kv.padded_shape() == kv.logical_shape(), "sparse_sdpa KV cache must not be padded");
     // kv is [B,1,T,K_DIM]: B == 1 normally; when indexed (cache_batch_idx set) B is the cache's batch slots
     // and cache_batch_idx selects one. q is always batch-1, so the selected slot serves the whole query.
     const uint32_t expected_kv_width =
@@ -144,6 +163,21 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
             attrs.v_dim);
     }
     TT_FATAL(idx.dtype() == DataType::UINT32, "indices must be uint32");
+    if (attrs.has_paged_kv()) {
+        const auto& paged = attrs.paged_kv.value();
+        TT_FATAL(
+            attrs.kv_format == transformer::SparseKVFormat::BF16 && q.dtype() == DataType::BFLOAT16,
+            "sparse_sdpa paged_kv: BF16 q and cache only");
+        TT_FATAL(
+            !attrs.has_indexed_kv_cache() && !attrs.has_block_cyclic() && !t.attention_sink.has_value(),
+            "sparse_sdpa paged_kv: no cache_batch_idx, block-cyclic layout or attention sink");
+        TT_FATAL(
+            paged.pool > 0 && tt::constants::FACE_HEIGHT % paged.pool == 0 && attrs.k_chunk_size % paged.pool == 0,
+            "sparse_sdpa paged_kv: pool ({}) must divide a {}-row tile face and k_chunk_size ({})",
+            paged.pool,
+            tt::constants::FACE_HEIGHT,
+            attrs.k_chunk_size);
+    }
 
     const auto qs = q.logical_shape();
     const auto is = idx.logical_shape();
@@ -305,7 +339,11 @@ ttsl::hash::hash_t SparseSDPAOperation::SparseSDPAProgramFactory::input_hash(
         t.attention_sink,
         attrs.worker_core_grid,
         // The writer's output accessor differs between DRAM and L1.
-        attrs.output_mem_config);
+        attrs.output_mem_config,
+        // Paged cache: the gather's form, the user's block count and the pool; slot_block0 is a runtime value.
+        attrs.has_paged_kv(),
+        attrs.has_paged_kv() ? attrs.paged_kv->blocks_per_seq : 0u,
+        attrs.has_paged_kv() ? attrs.paged_kv->pool : 0u);
 }
 
 Tensor sparse_sdpa(
@@ -321,7 +359,8 @@ Tensor sparse_sdpa(
     std::optional<BlockCyclicLayout> block_cyclic,
     const std::optional<Tensor>& attention_sink,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
-    const std::optional<tt::tt_metal::MemoryConfig>& memory_config) {
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    std::optional<transformer::SparsePagedKV> paged_kv) {
     using OperationType = ttnn::prim::SparseSDPAOperation;
     // Validated (non-empty, inside the first subdevice) in validate_non_hashed, on every dispatch.
     auto* device = q.device();
@@ -339,6 +378,7 @@ Tensor sparse_sdpa(
             .worker_core_grid = worker_core_grid,
             .output_mem_config = memory_config.value_or(tt::tt_metal::MemoryConfig{
                 tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM}),
+            .paged_kv = paged_kv,
         },
         OperationType::tensor_args_t{
             .q = q,

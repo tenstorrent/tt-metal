@@ -18,6 +18,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 #include "sparse_sdpa_gather.hpp"  // dual-NoC trid-ring gather helper (shared with the writer)
+#include "ttnn/operations/transformer/sdpa/device/kernels/recipe_ring_cbs.hpp"
 
 constexpr uint32_t sentinel = 0xFFFFFFFFu;
 
@@ -78,6 +79,11 @@ void kernel_main() {
     constexpr uint32_t latent_width = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::LATENT_WIDTH);
     constexpr uint32_t packed_row_bytes = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::PACKED_ROW_BYTES);
     static_assert(!scaled_kv || stage_chunks == 1);
+    // Paged TILE cache (SparsePagedKV): the gather writes the chunk's tiles straight into the recipe K CB (no row CB, no
+    // tilize), one chunk per step.
+    constexpr uint32_t paged_pool = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::PAGED_POOL);
+    constexpr uint32_t paged_blocks = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::PAGED_BLOCKS);
+    static_assert(paged_pool == 0 || (!scaled_kv && stage_chunks == 1 && !block_cyclic));
 
     // kv carries a RUNTIME tensor shape (its T dim is common runtime args, not compile-time), so its accessor
     // spans both the compile-time AND common-runtime arg streams. Thread both offsets through all three.
@@ -210,7 +216,34 @@ void kernel_main() {
                 // The writer drains a pass's output after the pass's last gather request.
                 const bool last_of_pass = chunk * k_chunk + span == seg_hi * k_chunk;
 
-                if constexpr (scaled_kv) {
+                if constexpr (paged_pool != 0) {
+                    // The chunk's pools into the K CB's K^T layout: this NoC gathers the even head-dim tiles, the
+                    // writer the odd ones on its NoC into the same reserved tiles; then zero the masked rows.
+                    constexpr uint32_t d_tiles = k_dim / tt::constants::TILE_WIDTH;
+                    constexpr uint32_t k_tiles = k_chunk / tt::constants::TILE_HEIGHT;
+                    experimental::CB kt_cb(recipe_ring_cb::k);
+                    kt_cb.reserve_back(k_tiles * d_tiles);
+                    const uint32_t dst = kt_cb.get_write_ptr();
+                    const uint32_t n_pools = (valid + paged_pool - 1) / paged_pool;
+                    kreq_cb.reserve_back(1);
+                    {
+                        volatile tt_l1_ptr uint32_t* request =
+                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kreq_cb.get_write_ptr());
+                        request[sparse_sdpa::gather_request::BASE] = base;
+                        request[sparse_sdpa::gather_request::SPLIT] = n_pools;
+                        request[sparse_sdpa::gather_request::IS_LAST] = last_of_pass;
+                        request[sparse_sdpa::gather_request::DST_L1] = dst;
+                        request[sparse_sdpa::gather_request::EMPTY] = 0;
+                    }
+                    kreq_cb.push_back(1);
+                    sparse_sdpa::paged_pool_gather<paged_pool, d_tiles, k_tiles, paged_blocks>(
+                        noc, kv, dst, idx_ptr, base, n_pools, kv_batch_page_offset, 0, 2);
+                    noc.async_read_barrier();
+                    kack_cb.wait_front(1);  // the writer's tiles landed
+                    kack_cb.pop_front(1);
+                    sparse_sdpa::paged_zero_rows<paged_pool, d_tiles, k_tiles, paged_blocks>(dst, idx_ptr, base, valid);
+                    kt_cb.push_back(k_tiles * d_tiles);
+                } else if constexpr (scaled_kv) {
                     // Stream one 32-row compressed slab at a time. cb_k_rm owns the double-buffered packed FIFO;
                     // cb_k_rope_rm is a format-only BF16 view whose read pointer is derived by compute.
                     constexpr uint32_t row_tiles = k_chunk / tt::constants::TILE_HEIGHT;

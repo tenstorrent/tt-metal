@@ -30,6 +30,7 @@ SDPAProgramConfig = ttnn._ttnn.operations.transformer.SDPAProgramConfig
 PagedCacheGeometryOverride = ttnn._ttnn.operations.transformer.PagedCacheGeometryOverride
 SDPAPrecision = ttnn._ttnn.operations.transformer.SDPAPrecision
 SparseKVFormat = ttnn._ttnn.operations.transformer.SparseKVFormat
+SparsePagedKV = ttnn._ttnn.operations.transformer.SparsePagedKV
 ChunkGdnMonoProgramConfig = ttnn._ttnn.operations.transformer.ChunkGdnMonoProgramConfig
 ChunkGdnPhasedProgramConfig = ttnn._ttnn.operations.transformer.ChunkGdnPhasedProgramConfig
 ChunkGdnFusedProgramConfig = ttnn._ttnn.operations.transformer.ChunkGdnFusedProgramConfig
