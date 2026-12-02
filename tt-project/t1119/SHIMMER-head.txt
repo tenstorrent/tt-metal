@@ -1,0 +1,40 @@
+t1119: is the shimmer on tt-metal main? shimmer_p90 of the main / ltx-rt pairs already on disk (task 1119 continues task 1108).
+written 2026-12-01 21:10 PST. Rule: RULE.txt in this folder, the task 1119 addendum (20:44 PST) and its dated lines (20:47, 21:02 PST).
+CPU only, no device job. Every clip measured here is 1344x768, 243 frames at 24 fps, yuv420p (ffprobe, 21:09 PST), so every
+pair compares one pixel size at one export. Nobody has watched the playing clips or pairs: these are numbers, and the camera notes below come from
+task 1108's stills (an AI's look).
+
+ANSWER
+  1. Mystic on main: STILL NO ANSWER, and this task does not give one. The Mystic 0.25 cells on main (start + last frame,
+     hedgehog seed 42 and alley seed 6, at 4 and 8 dense forwards) were not rendered: the coordinator took them off this task
+     (its update of 20:56 PST), and main's Mystic and Turbo rows are void. Main's loader cannot read the Mystic 0.25 file or
+     the Turbo file (both are pruned files), the driver-side re-pack that made them loadable failed its Turbo control (the
+     19:00 PST 12-01 decision: no repair), and main's files are not edited.
+  2. The two models main loads itself, HyperFlow (8 forwards) and LightX2V (4 forwards), every forward dense on both trees:
+     main and ltx-rt read THE SAME on all 9 counted pairs (5 start-frame pairs of case ex4, 4 text-only pairs of case c4).
+     Every number is 0.000 to 0.005 on both trees and no pair differs by more than 0.002, inside the measure's grain. By the
+     rule both models are "on main too" (HyperFlow 4 of 5 pairs; the fifth is "less on main" on 0.004 against 0.005).
+     Nothing here points to a fault that only ltx-rt has.
+  3. But this is weak evidence, because these clips hardly shimmer on either tree. The ltx-rt Mystic stream rows read 0.023 to
+     0.028 on the hedgehog and 0.153 to 0.195 on the alley (point 5). Most of the adapter clips have a still camera; the one
+     start-frame pair with a slow zoom (LightX2V seed 42) reads 0.005 on both trees.
+  4. Scale rows (ltx-rt only, read after the table, not counted): the same ex4 start-frame request with the stream's models, same
+     box, driver, seeds, start noise, all dense, reads whole frame / window
+       Mystic 0.25        0.029 / 0.044   0.022 / 0.031   0.011 / 0.008   (seeds 42, 43, 44; these clips repaint the background:
+                                                                           kept_min 0.39 / 0.26 / 0.20, task 1109)
+       10Eros-Max Turbo   0.015 / 0.006   0.018 / 0.018   0.004 / 0.001   (seeds 42 and 43 zoom in slowly; seed 44 does not)
+     against 0.001 for HyperFlow and 0.000 to 0.005 for LightX2V. So this scene does shimmer on ltx-rt with Turbo and Mystic,
+     about as much as the hedgehog stream rows, on the clips where the camera or the background moves; the ex4 clips with a
+     still camera and a kept background (HyperFlow's, LightX2V seeds 43 and 44, Turbo seed 44) read 0.004 or less. Turbo and
+     Mystic are the two models main cannot load, so the adapter pairs neither clear ltx-rt nor blame it for that shimmer.
+     These rows were measured at 21:02 to 21:06 PST, before the 20:56 PST update reached this run; they are context only.
+  5. For scale, the ltx-rt Mystic 0.25 stream rows on record (start + last frame, all dense, crf 17, whole frame / window): hedgehog
+     seed 42 0.028 / 0.025 at 4 forwards and 0.023 / 0.023 at 8; alley seed 6 0.168 / 0.195 at 4 and 0.153 / 0.175 at 8 (the
+     hedgehog window there is the same x160 y0 512x256; the alley's is x864 y64 320x384). Nothing rendered on main is on the
+     alley, the scene that shimmers most.
+  6. Beside, not counted: ltx-rt's LightX2V arm at served math reads 0.009 on both c4 seeds, against 0.004 and 0.005 at exact
+     math and 0.005 on main (main ran its default math). The gap is 0.004, just inside the grain line of 0.005, and HyperFlow
+     shows none (0.005 / 0.005 and 0.003 / 0.003). A weak lead on the math setting, not on the tree.
+  A lead for later, not run and not queued here: the pairs would say more on a scene that shimmers (the alley), with the two
+  adapters main loads.
+

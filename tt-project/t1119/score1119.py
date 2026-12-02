@@ -52,6 +52,13 @@ def rows():
     return out
 
 
+def scale():
+    """Scale rows (RULE.txt, the 21:02 PST line): ltx-rt only, case ex4, the stream's two models. No pair, no word."""
+    return [dict(pair=f"S-{m}-s{s}", side="scale", tree=LTX_A + " same driver", attn="all dense", set="S", model=name,
+                 forwards=8, seed=s, counted=False, clip=F / "clips" / f"ltxrt-box-{m}-ex4-s{s}.mp4")
+            for m, name in (("m025", "Mystic 0.25"), ("v1t", "10Eros-Max Turbo")) for s in (42, 43, 44)]
+
+
 def ff(*args):
     subprocess.run(["/usr/bin/ffmpeg", "-v", "error", "-y", *map(str, args)], check=True)
 
@@ -81,7 +88,7 @@ def measure(scratch):
     cwd = scratch / "cwd"
     cwd.mkdir(parents=True, exist_ok=True)
     have = done()
-    for r in rows():
+    for r in rows() + scale():
         clip = r["clip"]
         if "src" in r and not clip.exists():
             part = clip.with_suffix(".part.mp4")
@@ -171,6 +178,9 @@ def table():
         n = vs.count(top)
         verdicts.append(f"{model}: {top if n * 2 > len(vs) else 'mixed'} ({n} of {len(vs)} counted pairs"
                         + ("" if n == len(vs) else "; the others: " + ", ".join(v for v in vs if v != top)) + ")")
+    sc = [f"{r['pair']:<11} {r['model']:<16} {r['forwards']} fwd  seed {r['seed']}  start frame, ex4  ltx-rt "
+          + " / ".join(fmt(have[(r['clip'].name, g)]['shimmer_p90']) for g in ("whole", "window"))
+          for r in scale() if (r["clip"].name, "whole") in have and (r["clip"].name, "window") in have]
     body = [
         "export: x264 veryfast crf 17, yuv420p, no sharpen, no scaling, on every clip of this table (one export; no arm at another)",
         "measure: shimmer_p90 of /home/smarton/chat-run/shimmer.py (3 decimals), whole frame / window x160 y0 512x256 (cut lossless from",
@@ -185,6 +195,10 @@ def table():
         *lines,
         "",
         "verdict per model: " + "; ".join(verdicts),
+        "",
+        f"scale rows, {LTX_A} only (same driver, all dense, the same export and window; read after the table above, not",
+        "  counted, no word): the scene of pairs A with the stream's two models",
+        *sc,
         "",
     ]
     head, tail = ((HERE / n).read_text() if (HERE / n).exists() else "" for n in ("SHIMMER-head.txt", "SHIMMER-tail.txt"))

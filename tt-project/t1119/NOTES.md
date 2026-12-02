@@ -1,6 +1,6 @@
 # t1119: the cells task #1108 left without a valid result (is the shimmer on tt-metal main?)
 
-Run 4085, 2026-12-01 PST. No device job. Nothing for ltx-rt (`no_push`).
+Runs 4085 and 4089, 2026-12-01 PST. Finished at 21:12 PST. No device job. Nothing for ltx-rt (`no_push`).
 
 ## What was asked
 cells: hedgehog-4, hedgehog-8, alley-4, alley-8, clips-folder: Mystic 0.25, start + last frame, hedgehog seed 42 and
@@ -34,21 +34,32 @@ appended before shimmer.py ran on any of these clips (the clips themselves were 
   clips `clips/*-c4-s4[23].mp4` with `clips/index-1119.jsonl`.
 - Run as `tt-project/harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t1119/score1119.py ...`.
 
-## State at the first hand-off (run 4085, 20:48 PST 12-01): waiting on the detached measure
-- Detached job `score1119` (pid 3741266), started 20:45 PST, about 17 s a reading, 48 readings and 12 exports: likely
-  done about 21:02 PST. Log `tt-project/state/runs/4085/score1119.log`, exit code `.../score1119.rc`; its last line is
-  `score1119: measure done`. A rerun of the same command resumes (it skips what `shimmer1119.jsonl` holds).
-- Scratch folder `/tmp/t1119.n0az1f` (window cuts, two still sheets): remove it at the last hand-off.
-- First readings: HyperFlow ex4 seeds 42 and 43 read 0.001 whole frame and 0.000 window on both trees: a scene that
-  hardly shimmers at all. Two dated lines for such numbers were added to RULE.txt at 20:47 PST.
-- clips-folder cell: checked at 20:45 PST with ffprobe: 30 clips in clips/ and 18 pairs in pairs/, all h264 with aac
-  sound, 10.125 s (243 frames; the 6 served stream clips are fragmented files with no frame count in the header).
+## Coordinator update (written about 20:56 PST, read by run 4089 at 21:08 PST)
+It replaced the cell list with `adapter-shimmer-pairs, table`: render none of task #1108's missing cells, finish the
+on-disk reading of the adapter pairs, add the rows to the table in the result folder, one notify with the table path,
+then done. The four Mystic cells were taken off this task; main's Mystic and Turbo rows stay void.
 
-## Next steps (in order)
-1. `tt-project/harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t1119/score1119.py table` and read it.
-2. Write `SHIMMER-head.txt` (the answer in plain words: what the pairs say, what they cannot say, the four cells not
-   rendered and why, the ltx-rt Mystic stream rows for scale: hedgehog 0.028 / 0.025 and 0.023 / 0.023, alley
-   0.168 / 0.195 and 0.153 / 0.175, the look) and rerun `table`; add one dated pointer line at the end of TABLE.txt.
-3. `ttp obligation progress o379 "<evidence>"`, one `ttp notify` (normal, PST times, task links), `ttp note`.
-4. `tp-commit` the t1119 files, `tp-commit --check`, `rm -rf /tmp/t1119.n0az1f`, result.json: status done,
-   `cells` clips-folder, `cells_unrunnable` hedgehog-4, hedgehog-8, alley-4, alley-8, `no_push`.
+## Result (run 4089)
+- 30 clips measured, all 1344x768, 243 frames at 24 fps, yuv420p, one export (ffprobe at 21:09 PST). 60 readings in
+  `shimmer1119.jsonl` (whole frame and window of each clip).
+- HyperFlow and LightX2V, all dense on both trees: 0.000 to 0.005 on both trees on all 9 counted pairs, no pair apart by
+  more than 0.002, every pair inside the measure's grain. By the rule: HyperFlow "on main too" (4 of 5 pairs; one "less
+  on main", 0.004 against 0.005), LightX2V "on main too" (4 of 4). Read plainly: no difference between the trees on
+  clips that hardly shimmer; nothing points to a fault only ltx-rt has. Weak evidence, for the same reason.
+- Scale rows, ltx-rt 2c54fa19e0ee only, not counted (RULE.txt's 21:02 PST line, measured 21:02 to 21:06 PST, before
+  the update was read): the same ex4 request with Mystic 0.25 reads 0.029 / 0.044, 0.022 / 0.031, 0.011 / 0.008 (seeds
+  42, 43, 44; those clips repaint the background) and with 10Eros-Max Turbo 0.015 / 0.006, 0.018 / 0.018, 0.004 / 0.001
+  (seeds 42 and 43 zoom in slowly, seed 44 does not), against 0.001 for HyperFlow. So that scene shimmers on ltx-rt with
+  the two models main cannot load, about as much as the hedgehog stream rows (0.023 to 0.028).
+- Beside, not counted: ltx-rt's served-math LightX2V arm reads 0.009 on both c4 seeds against 0.004 and 0.005 at exact
+  math and 0.005 on main; 0.004 apart, just inside the grain line; HyperFlow shows no such gap. A weak lead on the math
+  setting, not on the tree. Not followed here.
+- Mystic on main: still no answer.
+- Written: `SHIMMER.txt` (answer, rule words, rows, files) and a dated section at the end of `TABLE.txt`
+  ("added 2026-12-01 21:10 PST by task 1119") in the result folder. Head and tail of SHIMMER.txt are
+  `SHIMMER-head.txt` and `SHIMMER-tail.txt` here.
+- clips-folder: checked at 20:45 PST with ffprobe: 30 clips in clips/ and 18 pairs in pairs/ from task #1108, all h264
+  with aac sound, 10.125 s (243 frames; the 6 served stream clips are fragmented files with no frame count in the
+  header); plus this task's 12 crf 17 exports of task #1060's c4 clips (`clips/index-1119.jsonl`). No new pair built.
+- Not done: nobody watched a clip or a pair playing; no VBench; no new still read; no device job.
+- Scratch folder `/tmp/t1119.n0az1f` removed at the hand-off. Nothing of this task is left running.
