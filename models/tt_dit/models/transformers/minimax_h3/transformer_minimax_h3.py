@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 import time
 from dataclasses import dataclass
 
@@ -239,8 +240,12 @@ class MiniMaxH3Transformer3DModel(Module):
         ff1_output_dtype: ttnn.DataType | None = None,
         # VSA: when set, bind a geometry's pre-pass with `set_vsa_prepass` and feed the sequence in its tile order.
         vsa_config: MiniMaxH3VSAConfig | None = None,
+        host_modulation: bool = False,
     ) -> None:
-        """`dynamic_length`: every length-keyed program choice is frozen at construction and the fused norms
+        """`host_modulation`: the blocks hold no adaLN projections (13B params; 6.5 GB per chip at TP=4); every
+        forward takes a `modulation_key` whose tables the host supplied (`set_modulation`, `HostModulation`).
+
+        `dynamic_length`: every length-keyed program choice is frozen at construction and the fused norms
         are sized for `kv_gather_capacity / sp` rows per device. Defaults to the legacy, length-keyed behaviour.
         `agmm_mode` picks that path's all-gather matmul pins (`resolve_agmm_mode`); `matmul_profile="image"`: the
         blocks take the image-tuned all-gather-matmul pins where there are any. `ff1_output_dtype` is the blocks'
@@ -264,7 +269,11 @@ class MiniMaxH3Transformer3DModel(Module):
         if dynamic_length and kv_gather_capacity is not None:
             norm_row_capacity = kv_gather_capacity // parallel_config.sequence_parallel.factor
         self._temb_state = StateTensor()
-        self._modulation_cache: dict = {}  # precompute_modulation: key -> per-block modulation tables
+        # Step key -> per-block modulation tables, from the host (`set_modulation`). Device state owned with the
+        # weights: evicting the model frees them too, and they are re-uploaded on their next use.
+        self._modulation_cache: dict = {}
+        self.host_modulation = host_modulation
+        self.register_eviction_hook(self.clear_modulation_cache)
         self.refine_at_input_length = False  # see prepare_static_sources
         self._timestep_idx_state: dict[int, StateTensor] = {}  # traced path only, keyed by padded length
         self._eye_states: dict[int, StateTensor] = {}
@@ -364,6 +373,7 @@ class MiniMaxH3Transformer3DModel(Module):
                     matmul_profile=matmul_profile,
                     ff1_output_dtype=ff1_output_dtype,
                     vsa_config=vsa_config,
+                    host_modulation=host_modulation,
                 )
                 for _ in range(num_layers)
             ]
@@ -538,7 +548,6 @@ class MiniMaxH3Transformer3DModel(Module):
         adaln_expanded_indices: ttnn.Tensor | None = None,
         output_head: int = 0,
         modulation_key=None,
-        modulation_row_indices: ttnn.Tensor | None = None,
     ) -> tuple[ttnn.Tensor, ttnn.Tensor | None]:
         """
         Audio-free (`audio_enabled=False`): pass `audio_1BAC=None, audio_out_indices=None`; the source table is
@@ -562,12 +571,9 @@ class MiniMaxH3Transformer3DModel(Module):
             capture per `(pad_to, map present)`).
         adaln_tile_map / adaln_expanded_indices: `adaln_tilerow.tilerow_remap` tables, sharded on SP; the norms read
             their modulation through the tile-row map. `None` (no map for this request) means the per-token gather.
-        modulation_key: a key passed to `precompute_modulation` with this same `timestep`; the blocks then reuse
-            those finished modulation tables instead of running their adaLN projections (every block's 2688 -> 96768
-            linear, 13B params read per forward) or splitting them. The caller guarantees the timestep matches the key.
-        modulation_row_indices: [1, 1, 1, num_slots] uint32, this step's rows of `prepare_modulation`'s projection, one
-            per slot: the blocks take their adaLN tables from there instead of projecting `temb`. Ignored when
-            `modulation_key` supplies the tables.
+        modulation_key: a key whose tables `set_modulation` holds, for this same `timestep`: the blocks use those
+            finished tables instead of projecting `temb` (every block's 2688 -> 96768 linear, 13B params read per
+            forward) and splitting it. Required with `host_modulation`.
 
         Returns `(video_velocity, audio_velocity)` as [1, 1, V_cap, .] / [1, 1, A_cap, .], target rows only.
         """
@@ -585,8 +591,10 @@ class MiniMaxH3Transformer3DModel(Module):
         block_tables = None
         if modulation_key is not None:
             if modulation_key not in self._modulation_cache:
-                raise KeyError(f"no precomputed modulation for key {modulation_key!r}; call precompute_modulation")
+                raise KeyError(f"no modulation tables for key {modulation_key!r}; call set_modulation")
             block_tables = self._modulation_cache[modulation_key]
+        elif self.host_modulation:
+            raise ValueError("host_modulation: the blocks have no adaLN projections, so forward needs a modulation_key")
         tile = ttnn.TILE_SIZE
         alignment = self.sp_factor * tile
         if pad_to % alignment:
@@ -697,9 +705,6 @@ class MiniMaxH3Transformer3DModel(Module):
             block_tables=block_tables,
             traced=traced,
             tracer_trace_key=(pad_to, adaln_tile_map is not None),
-            **(
-                {} if modulation_row_indices is None else {"modulation_row_indices": as_indices(modulation_row_indices)}
-            ),
         )
         mark("blocks")
 
@@ -763,36 +768,6 @@ class MiniMaxH3Transformer3DModel(Module):
             temb = ttnn.add(temb, ttnn.multiply(ttnn.subtract(endpoint, temb), self.two_time.gate))
         return temb
 
-    def prepare_modulation(self, timesteps: ttnn.Tensor, endpoint_timesteps: ttnn.Tensor | None = None) -> None:
-        """Project every block's adaLN tables for a whole denoise at once (see the block's `prepare_modulation`).
-
-        timesteps / endpoint_timesteps: [1, 1, rows, 1] float32, replicated: the `timestep` (and
-        `endpoint_timestep`) forward inputs of every step stacked, plus any padding rows. A forward then passes
-        the row numbers of its step as `modulation_row_indices`. Release with `release_modulation`.
-        """
-        # temb a tile row at a time: the fp32 time-embedder linears are configured for a step's few rows (at 256 rows
-        # their buffers overflow L1), and a step's own shape keeps each row's temb that of the step's forward.
-        tile = ttnn.TILE_SIZE
-        chunks = []
-        for r in range(0, timesteps.shape[2], tile):
-            end = min(r + tile, timesteps.shape[2])
-            ts = ttnn.slice(timesteps, [0, 0, r, 0], [1, 1, end, 1])
-            ep = None if endpoint_timesteps is None else ttnn.slice(endpoint_timesteps, [0, 0, r, 0], [1, 1, end, 1])
-            chunks.append(self._temb(ts, ep))
-        temb = ttnn.concat(chunks, dim=2) if len(chunks) > 1 else chunks[0]
-        try:
-            for block in self.transformer_blocks:
-                block.prepare_modulation(temb)
-        except BaseException:
-            self.release_modulation()
-            raise
-        finally:
-            ttnn.deallocate(temb)
-
-    def release_modulation(self) -> None:
-        for block in self.transformer_blocks:
-            block.release_modulation()
-
     @traced_function(device=lambda self: self.mesh_device, clone_prep_inputs=False, prep_run=False)
     def run_blocks(
         self,
@@ -806,7 +781,6 @@ class MiniMaxH3Transformer3DModel(Module):
         adaln_tile_map: ttnn.Tensor | None = None,
         adaln_expanded_indices: ttnn.Tensor | None = None,
         block_tables: list[list[ttnn.Tensor]] | None = None,
-        modulation_row_indices: ttnn.Tensor | None = None,
     ) -> ttnn.Tensor:
         onehot = self.transformer_blocks[0].onehot_table(adaln_indices, temb.shape[2], eye)
         tilerow = self.transformer_blocks[0].tilerow_tables(adaln_tile_map, adaln_expanded_indices, temb.shape[2], eye)
@@ -814,47 +788,49 @@ class MiniMaxH3Transformer3DModel(Module):
             hidden = block(
                 hidden,
                 logical_n,
-                temb=temb if modulation_row_indices is None else None,
+                temb=temb if block_tables is None else None,
                 adaln_indices=adaln_indices,
                 rope_cos=rope_cos,
                 rope_sin=rope_sin,
                 onehot=onehot,
                 tilerow=tilerow,
                 tables=block_tables[i] if block_tables is not None else None,
-                modulation_row_indices=modulation_row_indices,
             )
         ttnn.deallocate(onehot)
         if tilerow is not None:
             ttnn.deallocate(tilerow[1])
         return hidden
 
-    def precompute_modulation(self, key, timestep: ttnn.Tensor) -> None:
-        """Compute every block's modulation tables for `timestep` once and keep them under `key`.
+    def has_modulation(self, key) -> bool:
+        return key in self._modulation_cache
 
-        A sampler with a fixed schedule (H3-Image's 6 PDD steps) then passes `modulation_key=key` to `forward`,
-        which skips the per-block adaLN projections: 13B params streamed from DRAM per forward for a handful of
-        rows. Costs `6 tables x 32 rows x hidden_local` bf16 per block per key (about 0.5 MB at TP=4).
+    def modulation_keys(self) -> list:
+        """The keys holding tables, oldest first."""
+        return list(self._modulation_cache)
 
-        A key already held is kept as is (the caller guarantees a key always means the same timestep), so calling
-        this every step costs nothing after the first and never leaks the tables it would otherwise replace. The
-        tables live until `clear_modulation_cache`; nothing tears this model down, so a long-lived owner that
-        changes schedules should call it.
-        """
+    def set_modulation(self, key, block_tables: Sequence[Sequence[torch.Tensor]]) -> None:
+        """Keep host-computed modulation tables under `key` (`HostAdaLN.tables`): per block, the six
+        [num_slots * MODALITY_NUM, hidden] tables in canonical hidden order; each TP device gets its slice. A key
+        already held is kept (a key always means the same timesteps)."""
         if key in self._modulation_cache:
             return
-        if self.two_time is not None:
-            raise NotImplementedError("precomputed modulation does not cover two-time conditioning")
-        temb = self.time_embedder(self.time_proj(timestep))
-        self._modulation_cache[key] = [block.modulation_tables(temb) for block in self.transformer_blocks]
-        ttnn.deallocate(temb)
+        if len(block_tables) != len(self.transformer_blocks):
+            raise ValueError(f"{len(block_tables)} block tables for {len(self.transformer_blocks)} blocks")
+        self._modulation_cache[key] = [
+            [from_torch(t, device=self.mesh_device, mesh_axes=[None, self.tp_mesh_axis]) for t in tables]
+            for tables in block_tables
+        ]
+
+    def discard_modulation(self, key) -> None:
+        """Deallocate one key's tables (no-op for a key not held)."""
+        for block_tables in self._modulation_cache.pop(key, []):
+            for table in block_tables:
+                ttnn.deallocate(table)
 
     def clear_modulation_cache(self) -> None:
-        """Deallocate every `precompute_modulation` table and forget their keys."""
-        for tables in self._modulation_cache.values():
-            for block_tables in tables:
-                for table in block_tables:
-                    ttnn.deallocate(table)
-        self._modulation_cache.clear()
+        """Deallocate every key's tables."""
+        for key in list(self._modulation_cache):
+            self.discard_modulation(key)
 
     def set_vsa_prepass(self, prepass: VSAPrepass | None) -> None:
         """Bind one geometry's VSA pre-pass to every block (its constants are shared across layers); None is dense."""

@@ -18,8 +18,9 @@ Device flow per request:
   VAE decode_clip (tiled ViT2D) -> ImageNet de-norm -> clamp -> uint8 (truncate) -> LANCZOS to the request size
 
 On a ring fabric the DiT runs dynamic length: the packed length is a runtime argument and a request pads only to
-SP * TILE rows, so once one request has run, no request size compiles a new program. Each fixed schedule step's adaLN
-modulation tables are computed once and reused (`precompute_adaln`). Without a ring the pipeline falls back to the
+SP * TILE rows, so once one request has run, no request size compiles a new program. The adaLN modulation of the
+fixed 6-step schedule is computed once on the host in fp32 (`precompute_adaln`, `host_adaln_minimax_h3`) and the DiT
+is built without its adaLN projections. Without a ring the pipeline falls back to the
 `IMAGE_BUCKET_LADDER_4X8` rungs, warmed once each; its reference limit then shrinks to what the top rung holds.
 """
 
@@ -281,8 +282,10 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
         self.schedule = host.PddSchedule.from_pretrained(self.weights_dir)
         # The release runs the per-step output heads in fp32; H3_IMAGE_PDD_FP32=1 does the same on device.
         self.pdd_head_fp32 = os.environ.get("H3_IMAGE_PDD_FP32", "0") == "1"
-        # Per-step adaLN tables computed once (the 6-step schedule is fixed) instead of every forward.
+        # The 6-step schedule is fixed, so every step's adaLN tables are computed on the host once, at construction.
         self.precompute_adaln = precompute_adaln
+        self.host_adaln = precompute_adaln  # read by `_dit_weight_mode` (the cache key) and `_build_transformer`
+        self._host_modulation = None  # HostModulation, built with the transformer
         # Once here: `_prepare_request` calls `_prepare_transformer` on every request, and hashing the weight files
         # there would re-read the config and index each time.
         self._dit_cache_subfolder = (
@@ -306,6 +309,8 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
         # Prompts arrive padded to a warmed presentation rung, so the token refiner runs at that rung rather than
         # at the 32768-row prompt arena (0.25 s a request at the cap).
         self._transformer.refine_at_input_length = True
+        if self.host_adaln:
+            self._host_modulation = self._build_host_modulation()
         self._vae = MiniMaxH3Vae(
             self.vae_config,
             task="image",
@@ -344,6 +349,7 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
             # The image-tuned all-gather-matmul pins (agmm_config.IMAGE_AGMM_PINS); H3_IMAGE_MATMUL_PROFILE=video
             # takes the video pins instead, for an A/B.
             matmul_profile=None if os.environ.get("H3_IMAGE_MATMUL_PROFILE") == "video" else "image",
+            host_modulation=self.host_adaln,
         )
 
     def _select_bucket(self, seq_len: int) -> int:
@@ -392,6 +398,42 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
             get_torch_state_dict=self._dit_state,
         )
         return self._transformer
+
+    def _step_timestep(self, k: int) -> torch.Tensor:
+        """Step k's timestep slots `[1 - sigma_k, 0.999]` (fp32)."""
+        return torch.tensor([self.schedule.timestep(k), host.REFERENCE_TIMESTEP], dtype=torch.float32)
+
+    def _modulation_key(self, k: int) -> tuple:
+        """Step k's modulation key: its slots' exact (fp32) noise levels."""
+        from ...models.transformers.minimax_h3.host_adaln_minimax_h3 import step_key
+
+        return step_key(self._step_timestep(k))
+
+    def _build_host_modulation(self):
+        """Every schedule step's noise levels from one fp32 pass over the checkpoint's adaLN projections (~26 GB read,
+        used and freed here; ~58 MB of rows kept), served to the device by a `HostModulation`."""
+        from ...models.transformers.minimax_h3.host_adaln_minimax_h3 import (
+            HostAdaLN,
+            HostModulation,
+            default_budget_bytes,
+        )
+
+        started = time.perf_counter()
+        blocks = self._transformer.transformer_blocks
+        adaln = HostAdaLN.from_checkpoint(
+            self.weights_dir / "transformer", num_layers=len(blocks), fold_norm_weight=blocks[0]._fold_norm_weight
+        )
+        keys = [self._modulation_key(k) for k in range(self.schedule.num_steps)]
+        adaln.compute(lv for key in keys for lv in key)
+        adaln.release_weights()  # the schedule is fixed: every level it asks for is cached
+        budget = default_budget_bytes(
+            num_layers=len(blocks),
+            hidden_size=adaln.hidden_size,
+            time_embed_dim=self.transformer_config["time_embed_dim"],
+            weight_shards=self.tp_factor * (self.sp_factor if self.dit_fsdp else 1),
+        )
+        self._host_log(f"host adaLN: {len(keys)} steps x {len(blocks)} blocks in {time.perf_counter() - started:.1f}s")
+        return HostModulation(adaln, self._transformer, budget_bytes=budget)
 
     def _prepare_text_encoder(self):
         """The Qwen3-VL conditioner, loaded once and kept: H3-Image keeps every stage resident, so it needs none of
@@ -737,7 +779,7 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
         readback: bool = True,
     ) -> torch.Tensor | ttnn.Tensor:
         """One DiT forward at step k (timestep slots `[1 - sigma_k, 0.999]`, PDD head k): the target velocity, fp32."""
-        timestep = torch.tensor([self.schedule.timestep(k), host.REFERENCE_TIMESTEP], dtype=torch.float32)
+        timestep = self._step_timestep(k)
         tt_t = ttnn.from_torch(
             timestep.reshape(1, 1, 2, 1),
             dtype=ttnn.float32,
@@ -746,13 +788,10 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
         )
         transformer = request["transformer"]
+        # Step k always conditions on the same `[t_k, 0.999]`: its tables upload on the first request and stay.
         modulation_key = None
-        if self.precompute_adaln:
-            # The schedule is fixed, so step k always conditions on the same `[t_k, 0.999]`: its modulation tables
-            # are computed on the first request and reused by every later one (keyed by the exact timestep pair;
-            # `precompute_modulation` is a no-op for a key it already holds).
-            modulation_key = (k, *timestep.tolist())
-            transformer.precompute_modulation(modulation_key, tt_t)
+        if self._host_modulation is not None:
+            modulation_key = self._host_modulation.acquire(self._modulation_key(k))
         rope_cos, rope_sin = request["rope"]
         # Diagnostics, off by default. H3_IMAGE_STEP_TIMING=1 splits each step into host enqueue / device wait /
         # readback (enqueue close to the step time means the step is host-dispatch bound). H3_IMAGE_PROFILE_STEP=k
@@ -784,6 +823,8 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
             modulation_key=modulation_key,
             **request.get("tilerow", {}),
         )
+        if self._host_modulation is not None:
+            self._host_modulation.release(modulation_key)  # frees a streamed key's tables; resident ones stay
         enqueued = time.perf_counter()
         if timing or profile:
             ttnn.synchronize_device(self.mesh_device)
