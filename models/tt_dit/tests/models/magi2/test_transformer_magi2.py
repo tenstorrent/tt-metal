@@ -318,10 +318,12 @@ def test_expert_kernel_time(mesh_device):
     expert-parallel kernel (expert_kernel.py) vs unified_routed_expert_moe on the same inputs. Per-call time of the
     routed rows alone and of the whole routed part with the combine (synchronized, mean of 10 calls), and the combined
     outputs on vs off. Routing: top-6 of 256 per head with Zipf expert popularity (s in MAGI2_EXPK_ZIPF, default
-    "1.2,0"), random weights at trained scale."""
+    "1.2,0"), random weights at trained scale. A timing run, not a unit test: opt-in (MAGI2_EXPK_TIME=1)."""
     import json
     import time
 
+    if os.environ.get("MAGI2_EXPK_TIME") != "1":
+        pytest.skip("timing run: MAGI2_EXPK_TIME=1")
     layout = _layout(mesh_device)
     core = tm.CoreMultiHeadMoE(layout)
     h, e, d, inter, hl, ec = core.num_heads, core.num_experts, core.d, core.inter, core.local_heads, core.local_experts
