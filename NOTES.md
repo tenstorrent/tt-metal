@@ -59,3 +59,14 @@ back to the variants (state/user-restart-variants).
    and LCM; main cannot load the Turbo file (task 1108). Compare the clean estimate after each forward with ComfyUI's.
 3. Sheet rule into RULE.txt before the reference clip is opened; then the sheet, the 10 s rows of job 097's plan
    (spec-j1.txt), Mystic 0.25, and a fix only if a candidate holds by RULE.txt.
+
+## Run of 01:42 PST 12-02 (attempt 2): still held, nothing run
+- The spec's update of about 01:30 PST 12-02 says message id 2377 lifts the stop for this task (loader compare, ComfyUI
+  reference R2, proof arms). The Restrictions shown to this run and tt-project/harness/CHARTER.md (line 91, file last
+  written 23:17 PST 12-01) still carry "Base models first" (message id 2334) with no exception, and its probe
+  `test -e state/user-restart-variants` fails. Restrictions outrank the task, so nothing was rendered, read, measured,
+  queued or launched.
+- Checked read-only at 01:46 PST: `ttp detach --list` shows only the ended t1125-j1; no t1125 process; no t1125 job in
+  blx04's broker list; `tp-commit --check` lists none of this task's files.
+- Resume point is unchanged ("What was next" above), with the 01:30 PST scope first: (a) loader compare on CPU,
+  (b) R2 at 448x256 on free cores among 16-31,48-63, (c) the proof arms behind the base-model jobs.
