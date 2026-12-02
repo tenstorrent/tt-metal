@@ -118,7 +118,7 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         self.lora_path: Path = settings.lora_path
         self.lora_strength = float(lora_strength)
         self._lora_digest = _file_digest(self.lora_path)
-        # Stay None when the transformer loads from the weight cache, which skips `_read_safetensors`.
+        # Stay None when the transformer loads from the weight cache, which skips `_read_transformer_state`.
         self.merged_targets: int | None = None
         self.merged_dense: int | None = None
         self.merged_sets: int | None = None
@@ -193,16 +193,8 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         # The adapter as its clips were judged: at its own strength, over the plain weights.
         return self._lora_digest if self.lora_strength == 1.0 and self.transformer_file is None else None
 
-    def _read_safetensors(self, subfolder: str) -> dict[str, torch.Tensor]:
-        state = super()._read_safetensors(subfolder)
-        return self._merge_adapter(state) if subfolder == self.transformer_subfolder else state
-
     def _read_transformer_state(self) -> dict[str, torch.Tensor]:
         state = super()._read_transformer_state()
-        # The folder was merged in `_read_safetensors`, which a single transformer file does not pass through.
-        return state if self.transformer_file is None else self._merge_adapter(state)
-
-    def _merge_adapter(self, state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         host_prefixes = HYPERFLOW_HOST_PREFIXES if self.hyperflow is not None else ()
         generator = torch.Generator().manual_seed(0)
         merged = 0

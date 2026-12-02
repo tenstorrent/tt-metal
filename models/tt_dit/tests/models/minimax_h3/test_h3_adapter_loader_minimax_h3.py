@@ -261,6 +261,8 @@ def test_the_adapter_is_merged_onto_a_single_transformer_file_as_onto_the_folder
         assert not torch.equal(merged, base)
     # A cache leaf written while a file's adapter was skipped must not be taken for the merged weights.
     assert on_file._dit_weight_mode() != on_folder._dit_weight_mode()
+    # One hook merges: the partition reader returns the folder as stored.
+    assert torch.equal(on_folder._read_safetensors("transformer")["transformer_blocks.0.attn.to_q.weight"], q)
 
 
 def test_hyperflow_on_a_single_transformer_file_is_refused_before_the_weights_load(tmp_path, expect_error):

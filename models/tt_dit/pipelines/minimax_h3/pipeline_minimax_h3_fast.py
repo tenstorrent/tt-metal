@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """MiniMax-H3 with FastVideo's FastH3 4-step DMD student merged in: LoRA, dense diffs and, under
-`vsa_config`, the VSA gates (see `MiniMaxH3TurboPipeline._read_safetensors`).
+`vsa_config`, the VSA gates (see `MiniMaxH3TurboPipeline._read_transformer_state`).
 
 The student was distilled on `dmd_denoising_steps = [999, 749, 500, 250]` of 1000. Its grid is that
 ladder plus the terminal 0, pushed through each modality's shift; the base `linspace` grid differs at

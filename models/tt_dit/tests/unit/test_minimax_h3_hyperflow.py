@@ -269,7 +269,7 @@ def hyperflow_files(tmp_path):
             for slot, tensor in _low_rank(generator, out_features, in_features).items():
                 adapter[f"transformer.{embedder}.{linear}.{slot}"] = tensor
     # A block target in bfloat16, which the time-embedder fold must leave to the bfloat16 merge in
-    # `_read_safetensors`.
+    # `_read_transformer_state`.
     adapter["transformer.transformer_blocks.0.attn.to_out.0.lora_A.weight"] = torch.randn(RANK, 16).bfloat16()
     adapter["transformer.transformer_blocks.0.attn.to_out.0.lora_B.weight"] = torch.randn(16, RANK).bfloat16()
     adapter_path = tmp_path / "hyperflow.safetensors"
