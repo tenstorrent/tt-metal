@@ -488,6 +488,7 @@ class PrefillDecodeModel:
                             else f"; weight files taken from the memo {memo.hits}, loaded {memo.misses}; routed-expert "
                             f"layers taken {memo.routed_hits}, loaded {memo.routed_misses}"
                         )
+                        + f"; TTNN weight cache root (PREFILL_TTNN_CACHE) {os.environ.get('PREFILL_TTNN_CACHE')}"
                         + f"; DRAM a chip {d1}"
                     )
                 self.bridge = self.stacks[0]["bridge"]
@@ -928,13 +929,12 @@ class PrefillDecodeModel:
         steps). The block input's parameter pages are L1 tensors the host writes once: they are in the registry
         before the restore is made."""
         from models.experimental.hy4_preview.fused.mtp import block_input as BI
-        from models.experimental.hy4_preview.fused.projections import prepare as PP
 
         t0 = time.perf_counter()
         parts = BI.Parts()
-        cached = os.path.isfile(os.path.join(MTP_TABLE_DIR, BI.TABLE_FILE))
-        embedding = None if cached else PP.checkpoint_tensors(["model.embed_tokens.weight"])[0]
-        table = BI.token_table(parts, embedding, MTP_TABLE_DIR)
+        # (the kept table is used only with the stamp of this checkpoint and layer; made again when it is not:
+        # block_input.token_table, which logs the file it loaded or why it made the table)
+        table = BI.token_table(parts, None, MTP_TABLE_DIR)
         self.dm.set_draft_input(BI.DeviceBlockInput(self.dm, parts, table), steps=self.draft_steps)
         ttnn.synchronize_device(self.mesh)
         logger.info(

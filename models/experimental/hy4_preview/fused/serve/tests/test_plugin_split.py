@@ -132,3 +132,21 @@ def test_the_board_engine_has_the_interfaces_steps():
     assert set(TT_DEVICE_STEP_ENGINE_METHODS) - {"close"} == set(protocol), (protocol, TT_DEVICE_STEP_ENGINE_METHODS)
     for step in list(TT_DEVICE_STEP_ENGINE_METHODS) + list(iface.OPTIONAL_STEPS):
         assert hasattr(BoardEngine, step), step
+
+
+def test_the_engine_names_the_plugins_commit():
+    """The line BoardEngine writes at its build: where the serving loop in this process was imported from and, for a
+    git checkout, its commit (so a server's log names the plugin's commit as it names this tree's)."""
+    import subprocess
+
+    import vllm_tt_plugin
+    from models.experimental.hy4_preview.fused.serve.board_engine import serving_loop_revision
+
+    line = serving_loop_revision()
+    src = Path(vllm_tt_plugin.__file__).resolve().parents[1]
+    assert line.startswith(f"vllm_tt_plugin from {src}")
+    git = subprocess.run(["git", "-C", str(src), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True)
+    if git.returncode == 0:
+        assert f"at commit {git.stdout.strip()}" in line
+    else:
+        assert "not a git checkout" in line

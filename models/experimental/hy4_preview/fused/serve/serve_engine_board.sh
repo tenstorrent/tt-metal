@@ -17,7 +17,17 @@
 # Ready when /health answers 200 (nothing listens while the engine is built: 4 minutes at 6 layers, 18 at 78); a
 # waiter must also watch the pid (kill -0): a failed build ends the process.
 # The log is /mnt/data/zni/hy4/logs/<log-name>.log (appended).
-# Env: HY4_KTREE, HY4_KBUILD, HY4_LOCK_WAIT, HY4_MOE_STREAMS, HY4_SHARED_STREAMS; tests only: HY4_LOGS, HY4_LOCK, HY4_QUIET_CMD.
+# Env: HY4_KTREE, HY4_KBUILD, HY4_LOCK_WAIT; tests only: HY4_LOGS, HY4_LOCK, HY4_QUIET_CMD.
+# Where the weights are read from (each has its default in the file that reads it, and the model logs the directory it
+# loaded from at the build: "weight sources", "shared experts", "token table", "pre table"):
+#   HY4_HF_MODEL            the checkpoint: the decode side's attention, indexer, router, norm and head weights are
+#                           converted from it at every build (no cache of converted decode weights is read)
+#   PREFILL_TTNN_CACHE      the prefill stack's converted weights (its MTP level's lie beside it)
+#   HY4_MOE_STREAMS         the dense FFN of layer 0; every MoE layer of a model WITHOUT shared layers
+#   HY4_SHARED_STREAMS      the MoE layers of a model with shared layers (the serving form): the shared-order files
+#   HY4_MTP_SHARED_STREAMS  the MTP layer's experts in that form (HY4_MTP_STREAMS: a model without shared layers)
+#   HY4_MTP_TABLE_DIR       the MTP token table (made there when it is not, or not of this checkpoint)
+#   HY4_MLP2_PRE_TABLE      the pick counts behind HY4_MLP2_PRE (a file)
 set -u
 [ $# -ge 1 ] || { sed -n '5,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 name=$1; PORT=${2:-18760}
@@ -35,7 +45,6 @@ source /mnt/data/zni/hy4/tt-metal/python_env/bin/activate
 export TT_METAL_HOME=$BUILD TT_METAL_RUNTIME_ROOT=$BUILD PYTHONPATH=$tree:$BUILD/ttnn:$BUILD/tools
 export TT_METAL_CACHE=/mnt/data/zni/hy4/kernel/jit-cache
 export HY4_HF_MODEL=${HY4_HF_MODEL:-/mnt/data/zni/models/Hy4-preview}
-export HY4_DECODE_WEIGHT_CACHE=${HY4_DECODE_WEIGHT_CACHE:-/mnt/data/zni/hy4/decode-cache/weights}
 export PREFILL_TTNN_CACHE=${PREFILL_TTNN_CACHE:-/mnt/data/zni/hy4/prefill-cache/weights}
 export TT_METAL_OPERATION_TIMEOUT_SECONDS=${TT_METAL_OPERATION_TIMEOUT_SECONDS:-120}
 export HY4_ROPE_PAIRING=${HY4_ROPE_PAIRING:-interleaved}
@@ -83,5 +92,7 @@ echo "[serve] pid=$$ engine=board port=$PORT tree=$tree lock=$LOCK log=$log (SIG
 {
     echo "==== $(date -u +%FT%TZ) serve_engine_board.sh pid=$$ port=$PORT tree=$tree ($(git -C "$tree" rev-parse --short HEAD 2>/dev/null)) $*"
     echo "$quiet"
+    # (the model-build switches and the weights' places of this life, as serve_vllm.sh writes them)
+    echo "switches: $(env | grep -E '^HY4_' | grep -vE '^HY4_(KTREE|KBUILD|HF_MODEL|LOGS|LOCK|LOCK_WAIT|PLUGIN|QUIET_CMD)=' | sort | tr '\n' ' ')PREFILL_TTNN_CACHE=$PREFILL_TTNN_CACHE HY4_HF_MODEL=$HY4_HF_MODEL plugin=${HY4_PLUGIN:-found by serve/_plugin.py}"
 } >> "$log"
 exec python -m models.experimental.hy4_preview.fused.serve.server --port "$PORT" --engine board "$@" >> "$log" 2>&1

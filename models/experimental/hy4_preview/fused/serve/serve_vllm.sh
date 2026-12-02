@@ -70,10 +70,15 @@ if [ -n "${HY4_PLUGIN:-}" ]; then  # (a checkout of the plugin in front of the o
 fi
 export TT_METAL_CACHE=/mnt/data/zni/hy4/kernel/jit-cache
 export HY4_HF_MODEL=${HY4_HF_MODEL:-/mnt/data/zni/models/Hy4-preview}
-export HY4_DECODE_WEIGHT_CACHE=${HY4_DECODE_WEIGHT_CACHE:-/mnt/data/zni/hy4/decode-cache/weights}
 export PREFILL_TTNN_CACHE=${PREFILL_TTNN_CACHE:-/mnt/data/zni/hy4/prefill-cache/weights}
+# The experts' files (the model logs the directory it loaded each from: "weight sources", "shared experts"):
+# HY4_MOE_STREAMS: the dense FFN of layer 0, and every MoE layer of a model WITHOUT shared layers. A model with
+# shared_layers (the serving form) reads its MoE layers' shared-order files from HY4_SHARED_STREAMS and its MTP
+# layer's (draft_steps) from HY4_MTP_SHARED_STREAMS; HY4_MTP_STREAMS is the MTP layer's of a model without them.
 export HY4_MOE_STREAMS=${HY4_MOE_STREAMS:-/mnt/data/zni/hy4/kernel/weights/moe}
-export HY4_MTP_STREAMS=${HY4_MTP_STREAMS:-/mnt/data/zni/hy4/kernel/weights/moe_mtp}  # (a model with draft_steps)
+export HY4_SHARED_STREAMS=${HY4_SHARED_STREAMS:-/mnt/data/zni/hy4/kernel/weights/moe_shared}
+export HY4_MTP_SHARED_STREAMS=${HY4_MTP_SHARED_STREAMS:-/mnt/data/zni/hy4/kernel/weights/moe_mtp_shared}
+export HY4_MTP_STREAMS=${HY4_MTP_STREAMS:-/mnt/data/zni/hy4/kernel/weights/moe_mtp}
 export TT_METAL_OPERATION_TIMEOUT_SECONDS=${TT_METAL_OPERATION_TIMEOUT_SECONDS:-120}
 export HY4_ROPE_PAIRING=${HY4_ROPE_PAIRING:-interleaved}
 export TOKENIZERS_PARALLELISM=false

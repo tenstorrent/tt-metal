@@ -572,8 +572,32 @@ class DecodeModel:
                 logger.info(
                     f"HY4_MF DecodeModel: layer {n} loaded ({time.perf_counter() - t0:.0f} s), L1 tensors {st.l1_bytes()} B per core"
                 )
+        self._log_sources(n_layers)
         if self.mtp:
             self._load_mtp()
+
+    def _log_sources(self, n_layers):
+        """One line: where this build's weights were read from (the directories as resolved, not as configured)."""
+        from models.experimental.hy4_preview.fused.moe import prepare as MP
+
+        if self.expert_order == "present":
+            experts = (
+                f"every layer's streams (split {self.mlp_split}; layer 0: the dense FFN, tp32) from {MP.DEFAULT_OUT}"
+            )
+        else:
+            from models.experimental.hy4_preview.fused.moe import shared as MS
+
+            handed = sorted(n for n in self.shared_streams if 0 < n < n_layers)
+            experts = (
+                f"the dense FFN of layer 0 from {MP.DEFAULT_OUT}; the MoE layers in the shared order: {len(handed)} "
+                f"handed in (the tensors the prefill stack reads too), {max(n_layers - 1, 0) - len(handed)} of this "
+                f"model's own from {MS.ROOT}"
+            )
+        logger.info(
+            f"HY4_MF DecodeModel: weight sources: the attention, indexer, router, norm and head weights of {n_layers} "
+            f"layers converted from the checkpoint {os.environ.get('HY4_HF_MODEL')} at this build (no cache of converted "
+            f"decode weights is read); experts: {experts}"
+        )
 
     def mtp_sites(self) -> dict:
         """The site-table entries of the draft pass, behind the backbone's 2 N and its head's (2 N): 2 N + 1 is a
@@ -602,12 +626,16 @@ class DecodeModel:
         else:
             # expert_order="shared": a Stack with shared layers compiles EVERY MoE layer for the shared order, so the
             # MTP layer's own streams are its shared-order files (fused/moe prepare.py format 2 of layer 78:
-            # goal50/engine/r5/prepare_mtp_shared.py; mtp_streams or $HY4_MTP_SHARED_STREAMS)
+            # fused/serve/agentx/prepare_mtp_shared.py; mtp_streams or $HY4_MTP_SHARED_STREAMS)
             from models.experimental.hy4_preview.fused.moe import shared as MS
 
             assert self.mlp_split == MS.SPLIT, (self.mlp_split, MS.SPLIT)
             root = self.mtp_streams or os.environ.get(MW.SHARED_STREAMS_ENV, MW.DEFAULT_SHARED_STREAMS)
             streams = [MS.own_stream(self.mesh, MW.MTP_LAYER, kind, root=root) for kind in MS.KINDS]
+        logger.info(
+            f"HY4_MF DecodeModel: weight sources: the MTP layer's experts ({self.expert_order} order) from {root}; its "
+            f"attention, router and norm weights converted from the checkpoint {os.environ.get('HY4_HF_MODEL')}"
+        )
         self.st.add_layer(
             self.layers,
             L.layer_weights(attention, None, None),

@@ -24,6 +24,10 @@ from models.experimental.hy4_preview.fused.serve.generator_vllm_engine import (
 )
 from models.experimental.hy4_preview.fused.serve.scripted_pool import LOW, SPAN, ScriptedPoolModel, expected
 
+# the finder of the serving loop (the plugin): a test that reaches the loop inside its body is skipped where the
+# finder does not find it
+PLUGIN = "models.experimental.hy4_preview.fused.serve._plugin"
+
 CHUNK, WIDTH = 4096, 8  # a pass of the stack; frames a page-table row has
 
 
@@ -223,6 +227,9 @@ def test_a_prefill_step_of_two_short_prompts_and_an_intermediate_chunk():
 
 
 def test_verify_blocks_through_the_speculative_contract():
+    pytest.importorskip(
+        PLUGIN, exc_type=ImportError
+    )  # (the finder first: it puts a checkout of the plugin on the path)
     spec = pytest.importorskip("vllm_tt_plugin.spec_decode")
     K = 3
     m, blocks = make(draft_steps=2)
@@ -307,6 +314,7 @@ def test_the_lower_half_of_a_freed_frame_is_copied_instead_of_prefilled_again():
 def test_the_free_rows_go_to_the_youngest_conversations():
     """The row rule (policy.deal_rows with the loop's rule "young"): six conversations on eight rows, blocks of two:
     the two free rows go to the two requests with the fewest tokens so far, and stay until the live rows change."""
+    pytest.importorskip(PLUGIN, exc_type=ImportError)  # (the class deals rows with the serving loop's own rule)
     m, _ = make(draft_steps=0)
     live, generated = [0, 1, 2, 3, 4, 5], [500, 3, 900, 40, 7, 1000]
     m._deal(live, generated)
@@ -324,6 +332,7 @@ def test_the_free_rows_go_to_the_youngest_conversations():
 def test_the_short_rule_deals_what_the_serving_loop_deals():
     """With the requests' output limits known the class deals by the loop's rule "short": for random sets of
     decoding requests its rows equal scheduler.Scheduler._layout's (the loop's own method on its own requests)."""
+    pytest.importorskip(PLUGIN, exc_type=ImportError)  # (the class deals rows with the serving loop's own rule)
     from models.experimental.hy4_preview.fused.serve.vllm_check_deal import loop_widths
 
     rng, differ = random.Random(8), 0
@@ -349,6 +358,9 @@ def test_the_output_budgets_reach_the_deal_and_cut_a_block():
     """decode_forward(output_budgets=) (the plugin's decode_output_budgets): the limit of a request is its budget
     plus the tokens it has; the request with the smaller limit gets the spare rows; a block is no wider than the
     tokens its request may still take; without the keyword the rule is "young"."""
+    pytest.importorskip(
+        PLUGIN, exc_type=ImportError
+    )  # (the finder first: it puts a checkout of the plugin on the path)
     spec = pytest.importorskip("vllm_tt_plugin.spec_decode")
     assert HYV4EngineForCausalLM.model_capabilities["decode_output_budgets"] is True
     K = 1
