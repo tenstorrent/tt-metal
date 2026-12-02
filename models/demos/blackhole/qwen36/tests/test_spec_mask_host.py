@@ -71,16 +71,16 @@ def test_the_device_chain_over_bit_planes_is_the_host_mask(shards):
     assert int((want[2] > MASK_NEG).sum()) == 1
 
 
-def test_mask_rows_are_padded_and_cut_to_the_vocabulary():
+def test_mask_rows_are_padded_and_cut_to_the_vocabulary(expect_error):
     V = 100  # 4 words, the last holding 4 tokens
     m = normalise_rows(torch.full((2, 3), -1, dtype=torch.int32), V)
     assert m.shape == (2, 4) and m[0, :3].tolist() == [-1] * 3
     assert m[0, 3].item() == 0, "words past the plugin's mask are disallowed"
     m = normalise_rows(torch.full((1, 4), -1, dtype=torch.int32), V)
     assert allowed_tokens(m, 128).sum().item() == V, "bits past the vocabulary are cleared"
-    with pytest.raises(ValueError, match="wider"):
+    with expect_error(ValueError, "wider"):
         normalise_rows(torch.zeros(1, 5, dtype=torch.int32), V)
-    with pytest.raises(ValueError, match="whole 32-bit words"):
+    with expect_error(ValueError, "whole 32-bit words"):
         shard_words(248320, 32)
     assert shard_words(248320, 8) == 970 and shard_words(248320, 4) == 1940
 
@@ -168,33 +168,33 @@ def _mask(B, T, V, constrained=None):
     return m
 
 
-def test_a_deferred_verify_enqueues_its_forward_only_and_one_payload_at_a_time(deferred_engine):
+def test_a_deferred_verify_enqueues_its_forward_only_and_one_payload_at_a_time(deferred_engine, expect_error):
     eng, calls = deferred_engine
     payload = _forward(eng)
     assert isinstance(payload, spec_engine.DeferredVerify)
     assert [c[0] for c in calls] == ["forward"] and calls[0][1]["post"] is False
-    with pytest.raises(RuntimeError, match="deferred sampling is still to come"):
+    with expect_error(RuntimeError, "deferred sampling is still to come"):
         _forward(eng)
-    with pytest.raises(RuntimeError, match="deferred sampling is still to come"):
+    with expect_error(RuntimeError, "deferred sampling is still to come"):
         eng.prefill_over_pending([0])
 
 
-def test_sample_deferred_validates_before_it_changes_anything(deferred_engine):
+def test_sample_deferred_validates_before_it_changes_anything(deferred_engine, expect_error):
     eng, calls = deferred_engine
     payload = _forward(eng, nv=(3, 1))
     sp = _params(temperature=[0.0, 0.0])
-    with pytest.raises(ValueError, match="not the engine's pending"):
+    with expect_error(ValueError, "not the engine's pending"):
         eng.sample_deferred(SimpleNamespace(), sampling=sp)
-    with pytest.raises(ValueError, match=r"allows no token at \(row, column\) \[\[1, 1\]\]"):
+    with expect_error(ValueError, r"allows no token at \(row, column\) \[\[1, 1\]\]"):
         eng.sample_deferred(payload, sampling=sp, mask=_mask(2, 4, 64, {(1, 1): ()}))
-    with pytest.raises(ValueError, match="exceed the submitted"):
+    with expect_error(ValueError, "exceed the submitted"):
         eng.sample_deferred(payload, sampling=sp, num_valid_drafts=torch.tensor([3, 2]))
-    with pytest.raises(ValueError, match="must be"):
+    with expect_error(ValueError, "must be"):
         eng.sample_deferred(payload, sampling=sp, mask=torch.full((2, 3, 2), -1, dtype=torch.int32))
     assert eng._deferred is payload and [c[0] for c in calls] == ["forward"], "the payload is still pending"
 
 
-def test_sample_deferred_draws_the_masked_users_and_reads_their_draws(deferred_engine):
+def test_sample_deferred_draws_the_masked_users_and_reads_their_draws(deferred_engine, expect_error):
     eng, calls = deferred_engine
     payload = _forward(eng, nv=(3, 1))
     # user 1's column 3 lies past its valid drafts: an empty mask there is never drawn from
@@ -210,7 +210,7 @@ def test_sample_deferred_draws_the_masked_users_and_reads_their_draws(deferred_e
     plan = post["sample_plan"]
     assert plan.sampled == [True] * 4 + [False] * 4 and plan.k[:4] == [1] * 4
     assert step.result().tolist() == [[40, 41, 42, -1], [5, 5, -1, -1]], "draws of user 0, its valid drafts cut to 2"
-    with pytest.raises(ValueError, match="not the engine's pending"):
+    with expect_error(ValueError, "not the engine's pending"):
         eng.sample_deferred(payload, sampling=_params(temperature=[0.0, 0.0]))
 
 
