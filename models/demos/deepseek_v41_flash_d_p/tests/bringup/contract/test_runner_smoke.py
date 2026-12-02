@@ -62,7 +62,21 @@ def smoke_prompt(tok) -> tuple[list[int], str]:
     if len(ids) > 2 * R.KV_BLOCK:
         return ids, "smoke prompt"
     msgs = [{"role": "system", "content": PAD_SYSTEM}, {"role": "user", "content": S.data["intake"]["smoke"]["prompt"]}]
-    text = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False, **template_kwargs(S))
+    if getattr(tok, "chat_template", None):
+        text = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False, **template_kwargs(S))
+    else:
+        # sdawle 12-02 (DS41F-0183 port): the 1017 checkpoint's tokenizer has no chat_template; DeepSeek-V4.1 builds prompts with
+        # the checkpoint's own encoding/encoding.py (encode_messages), as our golden tools do
+        import importlib.util
+
+        from models.demos.common.bringup.reference.golden import hf_path
+
+        spec = importlib.util.spec_from_file_location(
+            "ds41_encoding", os.path.join(hf_path(S), "encoding", "encoding.py")
+        )
+        enc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(enc)
+        text = enc.encode_messages(msgs, thinking_mode="chat", add_default_bos_token=True)
     ids = tok(text, add_special_tokens=False)["input_ids"]
     assert len(ids) > 2 * R.KV_BLOCK, f"padded smoke prompt is {len(ids)} tokens, need > {2 * R.KV_BLOCK}"
     return ids, "padded smoke prompt (PAD_SYSTEM + smoke prompt)"
