@@ -151,7 +151,11 @@ inline DeviceCausalGeometry device_causal_geometry(
         split);
     const uint32_t sp = has_bc ? args.block_cyclic->sp / split : 1u;
     // Stored block-cyclic geometry is in compressed K rows; causal ownership remains in query-token units.
-    const uint32_t chunk_local = has_bc ? args.block_cyclic->chunk_local * args.key_compression_ratio * split : 0u;
+    // query_slab_rows (a pass shorter than the cache's period) replaces the slab derived from the key stripe.
+    const uint32_t chunk_local = !has_bc ? 0u
+                                 : args.query_slab_rows.has_value()
+                                     ? *args.query_slab_rows
+                                     : args.block_cyclic->chunk_local * args.key_compression_ratio * split;
     const auto ranks =
         has_bc ? query_geometry_ranks(args, device_index, tp_index) : QueryGeometryRanks{device_index, tp_index};
     device_index = ranks.device_index;
