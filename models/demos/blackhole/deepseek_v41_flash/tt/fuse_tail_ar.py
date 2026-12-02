@@ -545,7 +545,12 @@ def applies(md, T, part=None):
         return False
     if part is not None:
         mc = part.memory_config()
-        if part.dtype != ttnn.bfloat16 or part.layout != ttnn.TILE_LAYOUT or mc.buffer_type != ttnn.BufferType.DRAM:
+        from models.demos.blackhole.deepseek_v41_flash.tt import l1act
+
+        ok_bt = (
+            (ttnn.BufferType.DRAM, ttnn.BufferType.L1) if l1act.on() else (ttnn.BufferType.DRAM,)
+        )  # (DSV41_L1_ACT: L1 interleaved partials, read through TensorAccessor)
+        if part.dtype != ttnn.bfloat16 or part.layout != ttnn.TILE_LAYOUT or mc.buffer_type not in ok_bt:
             return False
         if mc.is_sharded():
             return False

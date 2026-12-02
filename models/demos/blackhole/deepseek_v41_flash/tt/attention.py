@@ -512,9 +512,11 @@ class DSV41Attention:
             from models.demos.blackhole.deepseek_v41_flash.tt.attn_front import attn_front
 
             md_ = self.mesh_device
+            from models.demos.blackhole.deepseek_v41_flash.tt import l1act
+
             mk = lambda n: ttnn.allocate_tensor_on_device(
-                ttnn.Shape([1, 1, T, n]), ttnn.bfloat16, ttnn.TILE_LAYOUT, md_, ttnn.DRAM_MEMORY_CONFIG
-            )
+                ttnn.Shape([1, 1, T, n]), ttnn.bfloat16, ttnn.TILE_LAYOUT, md_, l1act.mc()
+            )  # (DSV41_L1_ACT: the attn_front out-args in L1 interleaved)
             qr, kv, q = mk(Q_LORA), mk(HEAD_DIM), mk(N_HEADS // N_GROUPS * HEAD_DIM)
             attn_front(
                 x,

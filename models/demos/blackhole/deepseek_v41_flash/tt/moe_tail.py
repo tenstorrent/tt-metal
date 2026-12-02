@@ -69,9 +69,11 @@ def moe_tail(combine, scores, indices, mapping, col, n_cores=80, fold=None):
     grid = mesh.compute_with_storage_grid_size()
     cores = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)][:n_cores]
     core_set = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(cx, cy), ttnn.CoreCoord(cx, cy)) for cx, cy in cores])
+    from models.demos.blackhole.deepseek_v41_flash.tt import l1act
+
     out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([1, 1, T, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
-    )
+        ttnn.Shape([1, 1, T, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, l1act.mc()
+    )  # (DSV41_L1_ACT: L1 interleaved)
     rt = ttnn.RuntimeArgs()
     for i, (cx, cy) in enumerate(cores):
         rt[cx][cy] = [i * tpc]

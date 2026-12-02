@@ -236,9 +236,11 @@ class SkinnyWoAB:
         cores = self.cores
         core_set = _core_set(cores)
         if part is None:
+            from models.demos.blackhole.deepseek_v41_flash.tt import l1act
+
             part = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([1, 1, 32, 5120]), ttnn.bfloat16, ttnn.TILE_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG
-            )
+                ttnn.Shape([1, 1, 32, 5120]), ttnn.bfloat16, ttnn.TILE_LAYOUT, md, l1act.mc()
+            )  # (DSV41_L1_ACT: L1 interleaved)
         sbk1, sbk2, ring = self.sbk1, self.sbk2, self.ring
         nsub1, nsub2 = self.KT1 // sbk1, self.KT2 // sbk2
         ctd = self.ctd
