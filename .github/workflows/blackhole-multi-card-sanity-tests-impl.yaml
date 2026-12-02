@@ -118,6 +118,8 @@ jobs:
         PYTHONPATH: /work:/work/ttnn:/work/tools
         TT_METAL_HOME: /work
         GTEST_OUTPUT: xml:/work/generated/test_reports/
+        # Warm the kernel cache on a mock of this board before the tests run (tests/plugins/mock_warm_driver.py).
+        TT_METAL_MOCK_WARM: "1"
       volumes:
         # The image owns /work, so no bind mount: one would mask the payload. A
         # single-path entry is an anonymous volume on an unused path.
