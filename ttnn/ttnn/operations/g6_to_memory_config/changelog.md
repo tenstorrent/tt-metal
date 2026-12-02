@@ -200,3 +200,68 @@ No kernel_lib helper applies to this op (whole pages moved as bytes, no compute 
   - `test_g6_to_memory_config_decode_plans.py`: plan pins plus two-launch exactness for 2162, 2063, Panoptic 36, 2163, 2073, 2177, including the bank hints.
   - `test_g6_to_memory_config_bounce_write_runs.py`: `static_split` and `claims_small` (5-page claims, depth 2) variants; every variant now runs twice, which pins the counter reset.
   - `probes/bench_bounce.py`: any Qwen / Panoptic case, `G6_REPEAT` with a profiler flush per launch, and `push_bank` / `bf16_interleaved_2d` scenarios.
+
+## Perf 2 — Bounce writes through the other NoC's DRAM endpoint, valid face rows only for H < 32, host run addresses
+- Date: 2026-12-02. Chip 3 of bh-qb-15 (p150b, 1350 MHz, 11x10 workers unless "12x10" is stated). Every ns is a bench median of launches 2..12, one process per cell (`generated/meta/g6_to_memory_config/bench/bench_cases.py`, `run_safe_pytest.sh --profile --no-py-zones`, `bench_median.py`). "stock" = `ttnn.to_memory_config` timed the same way (BENCH_SIDE=stock) or, marked (ab), the operator's A/B session `ab.json`. Only cells above 32 tiles were measured. SUPPORTED is unchanged.
+
+### Measured breakdown (commit f42856a4c5d, before this pass)
+- Stages: bounce (DRAM -> DRAM) = per core a reader (claim a 16-page unit by NoC atomic, staged coalesced DRAM read, L1 reorder, push) and a writer (one ~9 KB NoC1 write per unit, flush, pop); owner / bank walks = one mover per owner, walk + issue + one barrier. Stage zones are the existing opt-in `G6_*` zones (`STAGE_ZONES`); this pass added no stage, so no zone was added.
+- Focus Qwen 2183 (bf4b [5120, 16384] DRAM interleaved -> DRAM WIDTH_SHARDED), cumulative peel via `ABLATE_DEFINES`:
+
+  | variant | ns |
+  |---|---|
+  | full | 220704 |
+  | reads stubbed (writes only) | 162967 |
+  | writes stubbed (reads only) | 124363 |
+  | reads + writes stubbed (claims, CB handshakes, L1 reorder) | 47485 |
+  | reorder stubbed | 220662 (no change) |
+  | reorder + writes stubbed | 125082 |
+  Ranked: the writes bind (163 us alone = ~290 GB/s, roofline 204.8 us for the whole call). The claim/handshake floor (47.5 us) and the reorder are hidden.
+- Decode cells (peel: transfers stubbed = walk only; + walk stubbed = floor): q2163 981 / 416 / 194; q2172 1010 / 385 / 112; q2164 671 / 196 / 83. Transfers are 55–70% of each call: whole 2 KB tiles moved for 1–16 valid rows.
+- Other baselines: q2179 123516, q2162 1058, q2177 3178, q2073 1008, q2137 1175.
+- Roofline gate: G2 (q2177, pull_bank, DRAM-bound at 1.05x of limit_us) got no idea.
+
+### Portfolio and verdicts (4 parallel `perf-part-optimizer` subagents)
+| idea | verdict | focus before -> after | notes |
+|---|---|---|---|
+| bounce_claim_prefetch (reader: next claim in flight, 2 units per atomic) | NULL | q2183 220.6 -> 221.2 (prefetch), 217.7 (claim2), 224.8 (both); q2179 122.3 -> 126.9 (both, REGRESSION) | The claim wait is off the critical path (ring of 3 hides it). Reorder removal not built: stubbing it measured 0. |
+| bounce_write_path | WIN | q2183 220.0 -> 211.2, q2179 123.0 -> 119.0 | Menu: write each DRAM bank through the endpoint the other NoC's bank table names (graduated); + unit->bank rotation 208.3 on 2183 but flat on 2179 and 5–12% slower on 2181/2180 (narrow shards force small units); slot release by trid: flat; `BOUNCE_NOC_SWAP` patterns +13..27%; alternate NoC per unit: incorrect; the bank's third endpoint: incorrect (fake 140–177 us win, caught by poisoning the output). |
+| valid_face_rows (H < 32: move only the tile bytes holding logical rows) | WIN | q2163 979 -> 714 | Menu on 2163 / 2172: two 64 B segments per tile 776 / 1344 (fan-in REGRESSION: issue-bound); segments + stateful path 805 / 1070; one span per tile 873 (2172); one span + stateful one-packet path 714 / 849 (graduated). |
+| fanin_reshard (G5, 40 -> 8 and the 12x10 loss) | WIN on the old op, not graduated as built | q2172 12x10 1167 -> 953, 11x10 1019 -> 963 (halves + host run addresses) | Root cause of the 12x10 loss: the greedy `noc_choice` plan changes with the wider row (target (0,0) gets 4 of 5 runs on NoC1, one NoC1 run wraps across row 0); the BRISC/NoC1 movers finish last (1454–1575 vs 1102–1375 cycles). On top of valid_face_rows the run halves REGRESS (2172 842 -> 1032, 2073 881 -> 1031), and valid_face_rows alone already removes the 12x10 loss (2172 831, 2073 871 vs stock 1050 / 1053). Host run addresses alone win and graduated. Plan search: flat; fan-in push 1907; single-RISC dual NoC 992: losses. |
+
+### Graduated (one commit each; golden 205/205 and unit 103/103 at every commit)
+1. `463ed3f924f` **Bounce writes through the other NoC's DRAM endpoint.** `drain_pages` writes `dst.get_noc_addr(page, 0, 1 - noc_index)`: same bank memory, the endpoint the readers use; the coordinates are translated, so the writer's NoC reaches it. Domain: every bounce drain (bounce targets are always DRAM), no carve-out, old addressing deleted. q2183 220704 -> 210753, q2179 123516 -> 118078. Not covered: the target-storage-order walk (`BOUNCE_TARGET_ORDER`, off by default) still uses the shard iterator's address.
+2. `0ad06615c76` **Valid face rows only when shape[-2] < 32.** `valid_segments()` (host) computes one 64 B-aligned span per tile from the first to the last byte holding logical rows (exponent section included for bf8b/bf4b); `move_valid` (kernel) moves it through `noc_async_{read,write}_one_packet_set_state` / `_with_state`, coordinate and length set once per run. CT args 24..33 added (accessor args from 34); `shape[-2]` joins the cache key. Domain: pull_shard, push_shard, pull_bank, push_bank, all dtypes. Falls back to whole pages where the span is the whole page (bf16 H = 31: q2092, q2094, q2097, q2098 build the same program as before). Bounce untouched (no production bounce cell has H < 32).
+   - Semantics: the target's pad rows are no longer copied from the source; they keep whatever the target memory held. The golden suite and every unit test compare `to_torch` values, which drop padding (checked by the subagent). A downstream consumer that reads pad rows (a reduction along a padded H) would see stale data. Knob `VALID_FACE_ROWS = False` restores whole pages.
+3. `ae23b31b1ef` **Host run addresses for planned L1-shard pulls** (`RUN_ADDRESS_MAX_RUNS` 0 -> 32, existing Refinement 4 path). With the transfers shrunk, the walk's sharded-accessor math is on the critical path. Domain: every planned L1-shard -> L1-shard pull with at most 32 runs per owner (the existing feasibility cap: two RT words per run). 11x10: q2172 842 -> 794, q2073 881 -> 810, q2081 847 -> 777, q2163 721 -> 686, q2130 717 -> 690, q2067 748 -> 727, q2070 773 -> 768 (flat). 12x10: q2172 831 -> 784, q2073 871 -> 821.
+
+### Operator groups (before = this session at f42856a4c5d, or (ab) / (sub) = the A/B session or the subagent's same-form baseline; after = final tree; stock)
+- operator group 1: q2163 981 -> 686, stock 2981; q2162 1058 -> 776, stock 1381; q2130 983 (sub) -> 690, stock 2976 (ab); q2128 1053 (sub) -> 801, stock 1290 (ab)
+- operator group 2: q2177 3178 -> 3165, stock 4561; q2174 2839 (ab) -> 2819, stock 3736 (ab); q2176 1237 (ab) -> 1247, stock 1843 (ab). Untouched (DRAM-bound).
+- operator group 3: q2183 220704 -> 210753, stock 347774; q2179 123516 -> 118078, stock 182827; q2181 58379 (ab) -> 56472, stock 86314 (ab); q2180 61171 (ab) -> 58993, stock 92107 (ab); also q2184 175040 (ab) -> 168597, q2182 47239 (ab) -> 46739, q2178 21616 (ab) -> 20822
+- operator group 4: q2164 671 -> 624, stock 738; q2131 667 (sub) -> 631, stock 734 (ab); q2137 1175 -> 799, stock 1253 (ab); q2082 1199 (ab) -> 787; q2074 1204 (ab) -> 856; q2173 1180 (ab) -> 796; q2168 1193 (ab) -> 789; q2094 (H = 31, unchanged program) 1190 (ab) -> 1192, stock 1257
+- operator group 5: q2172 1010 -> 783, stock 1057; q2073 1008 -> 807, stock 1053; q2081 1032 (ab) -> 781, stock 1044 (ab); q2136 1004 (ab) -> 798, stock 1042 (ab). 12x10: q2172 1167 (sub) -> 784, stock 1050 (sub); q2073 1135 (sub) -> 821, stock 1053.
+- operator candidate 1 (G1/G4 valid face rows): graduated (`0ad06615c76`), as one span per tile with the stateful one-packet path; two segments per tile regress fan-in.
+- operator candidate 2 (G3 claim prefetch, then the writer half): prefetch not graduated - NULL (221.2 vs 220.6 us; with claim-by-2 a 3.8% regression on 2179); the writer half graduated (`463ed3f924f`, other NoC's DRAM endpoint).
+- operator candidate 3 (G5 on 12x10): cause measured (greedy NoC plan changes with grid width, NoC1 movers finish last); the loss is gone via candidate 1 plus host run addresses (`ae23b31b1ef`); the fan-in run halves not graduated - regression on top of candidate 1.
+- Focus vs bound: q2183 210.8 us = 1.03x the lead's 204.8 us roofline.
+
+### Guard set / no-regression (final tree)
+- New / stock ratios (stock from this bench where marked *, else ab): q2098 1251 / 1316* (1.052), q2094 1192 / 1257* (1.055), q2092 1184 / 1268* (1.071), q2097 667 / 741* (1.11), q2131 1.163, q2164 1.17, q2075 36462 (1.28), q2073 1.30, q2136 1.31, q2078 42878 (1.31), q2174 1.33, q2172 1.33, q2081 1.34, q2058 853 (1.39), q2069 915 (1.44), q2177 1.45, q2132 908 (1.45), q2176 1.48, q2074 1.49, q2184 1.53, q2181 1.53, q2180 1.56, q2137 1.57, q2173 1.58, q2065 804 (1.59), q2082 1.61, q2168 1.61, q2128 1.61, p7 9996 (1.67), q2171 2400 (1.72), q2062 764 (1.92), q2061 721 (2.02), q2178 3.94, q2182 4.57. Every guard-set case of the findings (the 20 under 1.10x) was re-measured; none is slower than stock. The four cells now under 1.10x are the H = 31 cells, whose program this pass did not change (q2098 1250 vs 1219 (ab) is session variance on an identical program).
+- Not re-measured this pass: the other ~65 production cells. Their regimes are covered by the cells above (pull_shard, push_shard, pull_bank, push_bank, bounce), and every change is either identical code for them or measured faster on its regime.
+- Correctness: golden 205/205 and unit 103/103 after each commit; BENCH_OK (exact) on every bench run. The early-return forms (Refinement 6) are untouched.
+
+### Helper bypasses
+No kernel_lib helper applies (whole pages moved as bytes, no compute phase) and no raw LLK is used. The `noc_async_*_one_packet_set_state` / `_with_state` calls are the dataflow API. One row records where a TensorAccessor call is replaced by host data, as feedback to the accessor's owners:
+
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `TensorAccessor::get_noc_addr` (sharded remote, per run) | capability | No incremental address for consecutive runs over a sharded remote: each run recomputes page -> (shard, bank, offset) and the bank's NoC xy from scratch, though run i + 1 is usually run i's shard offset plus a constant. Missing: a run/shard-row stepping iterator (or `get_noc_addr` with a cached shard cursor) | 842 (q2172 whole op) | 794 | `kernels/g6_to_memory_config_common.hpp` (`owner_walk`, `run_address_at` branch) |
+
+### Issues
+- Poisoned-output finding (bounce_write_path): the allocator gives each variant's output the address of the previous one, so a variant whose writes never land can pass the reference check. The third-endpoint "win" was caught only by filling the output before the call. Benches that compare variants in one process must poison outputs.
+- Pre-existing, non-default config: with 5-page claims and depth 2 (`claims_small` of `test_g6_to_memory_config_bounce_write_runs.py`) and a poisoned output, the unmodified op was sometimes not bit-exact on q2183 and once on q2180. Defaults (16-page claims, depth 3) passed every poisoned run; the unit test, which does not poison, passes. Not investigated in this pass.
+- Tracy capture failed (exit 70 / 3) on roughly a third of the processes; they were rerun. Some ops CSVs label the op's rows `TypecastDeviceOperation` or leave the op code empty; the 12 rows are the bench's 12 launches.
+
+### Experiments (committed, `perf_experiments/`)
+`bounce_claim_prefetch/` (null), `bounce_write_path/` (bench with output poisoning, `test_bw_exact.py`), `valid_face_rows/` (op copy, pad probe `BENCH_PAD=1`, `test_vfr_synthetic.py`: bf16/bf8b/bf4b x H 1/5/16/20/31 x 4 regimes), `fanin_reshard/` (12x10 hook `BENCH_GRID`, per-core span and plan tools).
