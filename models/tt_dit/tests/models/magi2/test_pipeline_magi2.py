@@ -167,9 +167,12 @@ def _fused_ab(model, mesh_device, batched_pass, result: dict) -> None:
     result["cfg_pass_s"] = [batched_pass()[0] for _ in range(3)]
     result["core_moe_ms"] = _timed_moes(model, mesh_device, batched_pass)
     # Fused-op variants (env switches read at the op call), same input, interleaved with the default so drift shows:
-    # MAGI2_FUSED_VARIANTS="name:ENV=1+ENV2=1,..." (default: the per-column down matmul, the undeferred output drain).
+    # MAGI2_FUSED_VARIANTS="name:ENV=1+ENV2=1,..." (default: one down block alone -- no output-drain pipelining, no
+    # gate/up prefetch -- and the tip's kernel, which also has the per-column down matmul).
     spec = os.environ.get("MAGI2_FUSED_VARIANTS",
-                          "per_column_down:UNIFIED_ROUTED_EXPERT_PER_COLUMN_DOWN=1,no_pipe:UNIFIED_ROUTED_EXPERT_NO_PIPE=1")  # fmt: skip
+                          "one_down_only:UNIFIED_ROUTED_EXPERT_NO_PIPE=1+UNIFIED_ROUTED_EXPERT_NO_PREFETCH=1,"
+                          "tip:UNIFIED_ROUTED_EXPERT_NO_PIPE=1+UNIFIED_ROUTED_EXPERT_NO_PREFETCH=1"
+                          "+UNIFIED_ROUTED_EXPERT_PER_COLUMN_DOWN=1")  # fmt: skip
     for item in filter(None, spec.split(",")):
         name, envs = item.split(":", 1)
         env = dict(e.split("=", 1) for e in envs.split("+"))

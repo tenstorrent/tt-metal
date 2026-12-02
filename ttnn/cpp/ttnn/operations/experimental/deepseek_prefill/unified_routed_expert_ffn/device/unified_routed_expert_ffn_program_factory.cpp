@@ -885,7 +885,6 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     // The reader drains cb_activated (this core's per_core_N_gu slice) once per chunk, as one whole block, in
     // both down modes.
     check_ring("cb_activated", gu_out_block_num_tiles, per_core_M * per_core_N_gu);
-    (void)one_down_block;  // the kernels derive it from in0_block_w_d != per_core_N_gu
     // Down partials and the output ring repeat on a whole output row when the N-subblock
     // grid is ragged, and on a single subblock when it is exact.
     const uint32_t d_row_granule = d_out_subblock_h * (d_subblocks_exact ? d_out_subblock_w : per_core_N_d);
@@ -1074,7 +1073,12 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     reader_kernel_desc.core_ranges = core_range_set;
     reader_kernel_desc.compile_time_args = std::move(reader_ct_args);
     reader_kernel_desc.defines = std::move(reader_defines);
-    reader_kernel_desc.named_compile_time_args = {{"cb_x_tilized", CB_X_TILIZED}};
+    // prefetch_gu: weight senders issue the next chunk's first gate/up K-block reads before the activated exchange
+    // (see the reader). Needs the one-down-block, writer-multicast, UP_SPLIT mode. Cleared by
+    // UNIFIED_ROUTED_EXPERT_NO_PREFETCH=1 (A/B).
+    const bool prefetch_gu = op.precise && op.prefetch_gu && one_down_block && kWriterMcastsIn1 && up_mode == 2;
+    reader_kernel_desc.named_compile_time_args = {
+        {"cb_x_tilized", CB_X_TILIZED}, {"prefetch_gu", static_cast<uint32_t>(prefetch_gu)}};
     reader_kernel_desc.config = tt::tt_metal::ReaderConfigDescriptor{};
 
     // Writer compile-time args (must match writer's get_compile_time_arg_val order).

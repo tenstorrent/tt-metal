@@ -39,6 +39,7 @@
 #include "api/dataflow/noc_semaphore.h"
 #include "api/core_local_mem.h"
 #include "api/debug/assert.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "../adaptive_chunk.hpp"
 #include "../weight_runs.hpp"
 
@@ -264,6 +265,7 @@ void kernel_main() {
     // for the tail); chunk starts are uniform at chunk*chunk_M_max.
     // Contiguous row map: this core owns rows [row0, row0 + per_core_M).
     auto drain_chunk = [&](uint32_t row_offset_tiles, uint32_t count_tiles, uint32_t chunk) {
+        DeviceZoneScopedN("W-drain");  // profiler zones: no code unless the device profiler is on
         const uint32_t per_core_M = adaptive_chunk::per_core_M_for_chunk(chunk, count_tiles, chunk_M_max);
         const uint32_t row0 = chunk * chunk_M_max + my_mt * per_core_M;
         const uint32_t col0 = my_nt_d * per_core_N_d;
@@ -417,6 +419,7 @@ void kernel_main() {
                 // mcasts on NoC 0. Only a NoC-1 DRAM read here (fabric-safe); the
                 // reader owns cb_in1_up reserve/push.
                 if (is_up_sender) {
+                    DeviceZoneScopedN("W-up");
                     // The CB write pointer is PER-RISC and the reader owns push, so
                     // the writer's get_write_ptr never advances. Replicate the
                     // reader's cadence: cb_in1_up is double-buffered, one push per

@@ -519,7 +519,8 @@ ttnn::Tensor unified_routed_expert_moe(
             .zero_output_row = zero_output_row,
             .precise = compute_kernel_config.has_value() && compute_kernel_config->fp32_dest_acc_en,
             .one_down_block = std::getenv("UNIFIED_ROUTED_EXPERT_PER_COLUMN_DOWN") == nullptr,
-            .pipe_out = std::getenv("UNIFIED_ROUTED_EXPERT_NO_PIPE") == nullptr},
+            .pipe_out = std::getenv("UNIFIED_ROUTED_EXPERT_NO_PIPE") == nullptr,
+            .prefetch_gu = std::getenv("UNIFIED_ROUTED_EXPERT_NO_PREFETCH") == nullptr},
         OperationType::tensor_args_t{
             .x = x,
             .gate_projs = gate_projs,

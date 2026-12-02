@@ -137,6 +137,11 @@ struct UnifiedRoutedExpertFfnParams {
     // UNIFIED_ROUTED_EXPERT_NO_PIPE=1 at the call (A/B). Part of the cache key.
     bool pipe_out = true;
 
+    // Precise mode with one down block only: weight senders issue the next chunk's first gate/up K-block DRAM reads
+    // before waiting on this chunk's activated slice. Cleared by UNIFIED_ROUTED_EXPERT_NO_PREFETCH=1 (A/B). Part of
+    // the cache key.
+    bool prefetch_gu = true;
+
     static constexpr auto attribute_names = std::forward_as_tuple(
         "m_tiles",
         "experts_per_chip",
@@ -151,7 +156,8 @@ struct UnifiedRoutedExpertFfnParams {
         "zero_output_row",
         "precise",
         "one_down_block",
-        "pipe_out");
+        "pipe_out",
+        "prefetch_gu");
     auto attribute_values() const {
         return std::forward_as_tuple(
             m_tiles,
@@ -167,7 +173,8 @@ struct UnifiedRoutedExpertFfnParams {
             zero_output_row,
             precise,
             one_down_block,
-            pipe_out);
+            pipe_out,
+            prefetch_gu);
     }
 };
 
