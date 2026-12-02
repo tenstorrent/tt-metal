@@ -91,6 +91,13 @@ print(f"authors' embeddings: {tuple(theirs.shape)}, abs max {float(theirs.abs().
 stats(path(theirs.to(torch.bfloat16).float())[1], ref, "refined: authors' path on the authors' embeddings as bf16, against on fp32")
 stats(authors_text_path(adapter=False)(theirs)[1], ref, "refined: authors' path without the adapter, against with it")
 
+bf16_state = R / "cpu-enc-bf16/text-state.pt"  # fwd1161.py --encoder-dtype bf16: the authors' encoder at its released precision
+enc_bf16 = None
+if bf16_state.exists():
+    enc_bf16 = torch.load(bf16_state, weights_only=False)["values"]["prompt_embeds"].float().reshape(-1, 5120)
+    stats(enc_bf16, theirs, "encoder output: authors' encoder in bf16 against in fp32")
+    stats(path(enc_bf16)[1], ref, "refined (authors' fp32 path) on the authors' bf16 encode, against on their fp32 encode")
+
 for arm in ("own", "auth"):
     emb, refined = (R / f"out/lx.d/lx.d-c4-s42-{arm}.{kind}.pt" for kind in ("emb", "refined"))
     if not emb.exists():
@@ -107,6 +114,8 @@ for arm in ("own", "auth"):
     fed = device_rows(dump["fed"])[0][:n] if "fed" in dump else own[:n]
     if arm == "own":
         stats(own[:n], theirs, "encoder output: device against the authors'")
+        if enc_bf16 is not None:
+            stats(own[:n], enc_bf16, "encoder output: device against the authors' encoder in bf16")
         proj_own, ref_own = path(own[:n])
         stats(proj_own, proj_ref, "context_embedder (authors' fp32) on the device's encode, against on the authors'")
         stats(ref_own, ref, "refined (authors' fp32 path) on the device's encode, against on the authors'")

@@ -54,6 +54,7 @@ for name, load, path in (
     ("authors' code, device's embeddings", cpu, R / "cpu-own"),
     ("authors' code, transformer in bf16", cpu, R / "cpu-t-bf16"),
     ("authors' code, adapter merged our way", cpu, R / "cpu-merged"),
+    ("authors' code, text encoder in bf16", cpu, R / "cpu-enc-bf16"),
 ):
     probe = path / "forward00.pt" if load is cpu else path.with_name(path.name + ".fwd.pt")
     if probe.exists():
