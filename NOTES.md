@@ -64,3 +64,47 @@ checks, device run of arm a on the fix head (prep1131.sh <sha>; T1131_SHA=<sha> 
   default exists only per weights (`SOL_DEFAULT_ON_T2VA`, an entry of 0), not per preset. If image LoFi goes and text LoFi
   stays, `ring_lofi_image_requests` (3937, called by warmup at 3200) no longer warms the text job's LoFi programs.
 - Scratch dir removed at this hand-off; make a new one (`mktemp -d`, path in `.scratchdir`) when needed.
+
+## State at 01:35 PST 12-02 (run 4116): bisect answered, two commits ready, waiting on blx04 job 123 (chain j4)
+
+Read this section first; the ones above are history.
+
+- Bisect, start-frame cell (ex4 start frame, 10 s, seed 44, served commit 9cf21b09f31b; still windows sign text / leaves,
+  mean frame-to-frame change): main 0.14/0.13; d (all off) 0.16/0.15; c 0.16/0.13; b (H3_SOL_ATTN=0) 0.16/0.13; jh 0.16/0.13;
+  h (Sol steps dsss, HiFi2) 0.26/0.30; j (dense, LoFi) 0.45/0.49; a (tree defaults: dsss + LoFi) 0.65/0.70.
+  LoFi ring matmuls alone about 3x (policy.py:137 RING_MATMUL_LOFI_IMAGE, read at pipeline_minimax_h3.py:3723-3731, applied
+  4025-4026 on the served commit), Sol sparse steps alone about 2x, both about 5x. Sheets: `/home/smarton/fasth3/private/lightx2v-static/bisect-s44/`.
+- Text cell (ex4 text, 10 s, seed 42; windows still1 (512,512,192) / still2 (512,224,192)): main (task 1122 arm e, job 105)
+  0.23/0.14; b 0.22/0.13; h (ddss, HiFi2) 0.34/0.52; j (dddd, LoFi) 0.64/0.54; a (ddss + LoFi) 0.77/0.82.
+  Sheets: `.../lightx2v-static/text-s42/` (anchor b) and `.../text-s42-main/` (anchor main, made 01:25 PST). Both harm text jobs too.
+  HyperFlow is in no LoFi table: it never ran LoFi by default.
+- Notifies queued in run 4116 (sent when the run ends): low (table check seeds 42/43, H3_SOL_ATTN=0 also turns LoFi off),
+  normal (the bisect answer), low (the text cell).
+- Commit 1 (the fix): branch `ttp/t1131-lightx2v-on-ltx-rt-against-main-hedgehog-land` = origin/ltx-rt 81d383b479ef + e1d48ddcc360
+  (policy.py + test_sol_schedule_minimax_h3.py, 78 added lines): LightX2V runs every step dense at HiFi2 unless a request sets
+  H3_SOL_ATTN=1. On the base its test file gives `30 failed, 20 passed`; `ttp checks --target origin/ltx-rt` passed on
+  e1d48ddcc360 (copy: tt-project/state/runs/4116/checks-e1d48ddcc360.json).
+- Commit 2 (update of 00:25 PST, task 1132 proposal 9411): branch `...-hedgehog-shift` = origin/ltx-rt 81d383b479ef + 1ddab4082a26
+  (weights_minimax_h3.py ADAPTER_VIDEO_SHIFTS, pipeline_minimax_h3_turbo.py, test_minimax_h3_adapter_settings.py, 68 added
+  lines): a LightX2V fl2v 4-step 768p file or the 8-step v1.1 without a video shift runs at 6, every other file at the
+  checkpoint's 12. On the base `5 failed, 12 passed`; checks passed on 1ddab4082a26. Lands alone, after commit 1 (rebase onto
+  the new tip, rerun the test ids and checks if the head changes). Serving and our drivers already pass 6.
+- Default-path device run on the landing head: chain j4 (detached in run 4116), blx04 job 123, label lx.fix, plan
+  `ex4s-10-f4-a-s44,ex4-10-f4-a-s42` on e1d48ddcc360 with no switch. At 01:15 PST place 5 in line (113 running, 114, 120-122).
+  Wait: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/4116/chain1131-j4.rc`.
+- On wake: `bash tt-project/t1131/after-j4.sh` (prints the records, runs both looks beside main into
+  `.../lightx2v-static/fix-s44/` and `fix-s42/`). The records under `/home/smarton/fasth3/data/t1131/out/lx.fix/` must show
+  pattern dddd, ring_matmul_lofi false, arm_env {} and load_env {}, commit e1d48ddcc360; expected windows as arm b
+  (0.16/0.13 and 0.22/0.13). post1131.py exports the fix's clips as `lx-ex4s-10-f4-fix-s44.mp4` and `lx-ex4-10-f4-fix-s42.mp4`
+  (the served arm a has the same token; root commit 37543541bc21). Open the f44/f42 map and diff sheets before the verdict.
+- Then: on the -land branch `ttp push --detach`; `ttp note "landed: <sha> ..."`; `ttp note --to sulphur` (commit link, what
+  changes, device seconds before/after from the records, ends with the AI tag); `ttp notify` (normal) with sha and time;
+  receipts for o408 and o413. Then commit 2 the same way. Then commit j4's state and log files with tp-commit.
+- Device seconds from the records so far (no timing runs): start frame b 13.38 s, h 12.69, j 9.95, jh 11.49, c 11.47 (a and d
+  were first clips of their jobs: 70.3 and 52.9 with set-up). Text: b 11.16 (steps 2.47/2.24/2.25/2.24), h 9.92, j 9.62
+  (steps 1.99/1.90/1.90/1.89), a first clip. A dense HiFi2 forward about 2.24 s, dense LoFi 1.90 s, sparse 1.35-1.87 s.
+- Update of 01:15 PST (order o421, message id 2375): its sharpness and darkening parts belong to tasks 1124, 1135 and a new
+  task, not this one. For this task it brought main's text clip (`/home/smarton/fasth3/private/served-vs-dense/clips/lx-ex4-10-f4-e-s42.mp4`),
+  now the text cell's anchor, and the chat agent's live reading on f202 (0.16/0.13, main 0.14/0.13), which matches arm b.
+- Follow-ups for the hand-off: remove or re-list the per-job LoFi and one-dense-step tables' LightX2V entries now unused by
+  default; streaming_pipeline.py:69-70 expects shift 6 for "h3-r2v-turbo4" while the vendor documents no ref2v v1.0 768p shift.
