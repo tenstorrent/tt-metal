@@ -22,11 +22,12 @@ R, C = (int(v) for v in os.environ.get("PFAB_MESH", "8x4").split("x"))
 FAB = os.environ.get("PFAB_FAB", "torus_xy")
 LAYERS = [int(v) for v in os.environ.get("PFAB_LAYERS", "0").split(",")]
 CHUNK = int(os.environ.get("PFAB_CHUNK", "5120"))
+PREFIX = int(os.environ.get("P1D_PREFIX", "0"))  # (tokens before the measured chunk: run as earlier chunks first)
 MODE = os.environ.get("PFAB_MODE", "mock")
 OUT = os.environ.get("PFAB_OUT", "/tmp")
 STUB = os.environ.get("P1D_MOE_STUB", "1") == "1"
 TIME = os.environ.get("P1D_TIME", "0") == "1"
-ID = f"L{'-'.join(map(str, LAYERS))}-{R}x{C}-{FAB}-{CHUNK}-{MODE}" + os.environ.get("P1D_TAG", "")
+ID = f"L{'-'.join(map(str, LAYERS))}-{R}x{C}-{FAB}-{CHUNK}-{MODE}" + (f"-p{PREFIX}" if PREFIX else "") + os.environ.get("P1D_TAG", "")
 
 
 def _params():
@@ -100,7 +101,8 @@ TIMES = defaultdict(list)
 SYNC = os.environ.get("P1D_SYNC_OPS") == "1"
 OPSUM_ON = [True]
 SAVE = set(n for n in os.environ.get("P1D_OPSAVE", "").split(",") if n)  # (P1D_OPSUM: the first forward only)
-TIMING = [SYNC]  # (P1D_SYNC_OPS: every send synced + logged from the first call)
+TIMING = [SYNC]
+ARMED = [False]  # (P1D_TIME reps: TIMING on for the measured chunk only)  # (P1D_SYNC_OPS: every send synced + logged from the first call)
 
 
 def _install_recorders(mesh):
@@ -160,6 +162,13 @@ def _install_recorders(mesh):
         import models.demos.deepseek_v41_flash_d_p.tt.sparse_attention as SA
 
         SA.TtSparseAttention._compressed = timed("sparse._compressed", SA.TtSparseAttention._compressed)
+        SA.TtSparseAttention._gather_mesh = timed("sparse._gather_mesh", SA.TtSparseAttention._gather_mesh)
+        if hasattr(HG, "pack_own"):
+            HG.pack_own = timed("history_gather.pack_own", HG.pack_own)
+        if hasattr(HG, "gather_axes"):
+            HG.gather_axes = timed("history_gather.gather_axes", HG.gather_axes)
+        if hasattr(HG, "_pack"):
+            HG._pack = timed("history_gather._pack", HG._pack)
 
 
 def _wrap_sync(mesh):
@@ -351,26 +360,38 @@ def test_p1d_layer(mesh_device, device_params):
         os.makedirs(OUT, exist_ok=True)
         _wrap_sync(mesh_device)
     t0 = time.time()
-    model = TtDS41Model(mesh_device, model_path(), LAYERS, max_seq=CHUNK, chunk=CHUNK)
+    assert PREFIX % CHUNK == 0, (PREFIX, CHUNK)
+    model = TtDS41Model(mesh_device, model_path(), LAYERS, max_seq=PREFIX + CHUNK, chunk=CHUNK)
     logger.info(f"P1D {ID}: model loaded in {time.time() - t0:.1f} s (sp {model.sp} tp {model.tp})")
     g = torch.Generator().manual_seed(1234)
-    tokens = torch.randint(100, 120000, (CHUNK,), generator=g, dtype=torch.int64)
+    tokens = torch.randint(100, 120000, (PREFIX + CHUNK,), generator=g, dtype=torch.int64)
 
     def one(state):
-        SEEN["window"].clear()
-        SEEN["snapshot"].clear()
-        _StubMoE.feeds.clear()
-        begin_chunk(model, tokens, 0)
-        h = model.embed(tokens)
-        t = time.perf_counter()
-        for i in LAYERS:
-            h2 = model.layer(i, h, 0, state)
-            model.free(h)
-            h = h2
+        """P1D_PREFIX: the earlier chunks first (untimed, outputs freed), then the measured chunk at start PREFIX."""
+        for s0 in range(0, PREFIX + CHUNK, CHUNK):
+            last = s0 == PREFIX
+            if ARMED[0]:  # (P1D_TIME: the measured chunk's calls only)
+                model.sync()
+                TIMING[0] = last
+            if last:
+                model.sync()
+                SEEN["window"].clear()
+                SEEN["snapshot"].clear()
+                _StubMoE.feeds.clear()
+            tk = tokens[s0 : s0 + CHUNK]
+            begin_chunk(model, tk, s0)
+            h = model.embed(tk)
+            t = time.perf_counter()
+            for i in LAYERS:
+                h2 = model.layer(i, h, s0, state)
+                model.free(h)
+                h = h2
+            if not last:
+                model.free(h)
         model.sync()
         return h, (time.perf_counter() - t) * 1e3
 
-    state = model.new_state(CHUNK)
+    state = model.new_state(PREFIX + CHUNK)
     try:
         h, dt0 = one(state)
         OPSUM_ON[0] = False
@@ -386,7 +407,7 @@ def test_p1d_layer(mesh_device, device_params):
         walls, same, same_dump = [], True, True
         for _ in range(6):
             _free(state)
-            state = model.new_state(CHUNK)
+            state = model.new_state(PREFIX + CHUNK)
             h, dt = one(state)
             o2 = model.to_host(h).detach().float().cpu()
             d2 = _dump(mesh_device)
@@ -395,13 +416,13 @@ def test_p1d_layer(mesh_device, device_params):
             same = same and bool(torch.equal(o2, out))
             same_dump = same_dump and d2.keys() == dump.keys() and all(torch.equal(d2[k], dump[k]) for k in dump)
         if TIME:
-            TIMING[0] = True
+            ARMED[0] = True
             for _ in range(5):
                 _free(state)
-                state = model.new_state(CHUNK)
+                state = model.new_state(PREFIX + CHUNK)
                 h, _ = one(state)
                 model.free(h)
-            TIMING[0] = False
+            TIMING[0] = ARMED[0] = False
         os.makedirs(OUT, exist_ok=True)
         dump["out"] = out
         torch.save(dump, os.path.join(OUT, f"p1d_{ID}.pt"))
