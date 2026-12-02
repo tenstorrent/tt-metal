@@ -183,8 +183,6 @@ def test_in(mesh_device, rung, form):
     assert torch.equal(f, ein.host_f(table, fed)) and not status
 
 
-
-
 # ------------------------------------------------------------------------------------------------ HEAD
 from models.experimental.hy4_preview.fused.layer_attn import program as A  # noqa: E402
 from models.experimental.hy4_preview.reference.ihc import IHCConfig, IHCHead  # noqa: E402
@@ -192,6 +190,17 @@ from models.experimental.hy4_preview.tests.common import pcc  # noqa: E402
 
 LAYERS = 2
 K = int(os.environ.get("HY4_FENDS_K", "1"))
+W_DTYPE = ttnn.bfloat8_b if os.environ.get("HY4_FENDS_W") == "bfp8" else ttnn.bfloat16
+
+
+def stored_head(shard):
+    """The head's shard [ids, hidden] as its stream stores it: the BF16 values, or what the host's BFP8 conversion
+    of the stream's tiles makes of them (HY4_FENDS_W=bfp8)."""
+    if W_DTYPE == ttnn.bfloat16:
+        return shard
+    stream = ttnn.to_torch(EF.head_stream_host(shard, W_DTYPE)).float()[0, 0]
+    wt = stream.reshape(EF.COLS_PER_BANK, EF.HIDDEN, EF.BANKS, 32).permute(1, 2, 0, 3).reshape(EF.HIDDEN, EF.COLS * 32)
+    return wt[:, : shard.shape[0]].T.contiguous()
 
 
 def random_head(seed=31):
@@ -282,7 +291,8 @@ def build_head(mesh, coords, parse_only=False, virtual=None, shard=None):
         kw.update(parse_only=True, attn_kwargs=dict(parse_only=True))
     st = build_random(mesh, LAYERS, extra_sites=[EF.head_site(fn, base, scale)], extra_gammas=[norm_w], **kw)
     t0 = time.perf_counter()
-    stream = EF.head_stream(mesh, shard if shard is not None else random_shard(0))
+    # HY4_FENDS_W=bfp8: the head on a BFP8 stream (DecodeModel's HY4_DRAFT_HEAD_BFP8: the draft head's form)
+    stream = EF.head_stream(mesh, shard if shard is not None else random_shard(0), dtype=W_DTYPE)
     ttnn.synchronize_device(mesh)
     seconds = time.perf_counter() - t0
     head = EF.EndsHead(st, 2 * LAYERS, stream, K=K, virtual=virtual)
@@ -366,10 +376,10 @@ def test_head_solo(mesh_device):
     )
     assert pcc(want_x, x) > 0.99999 and torch.equal(hub["x"], x)
     logits = EF.read_logits(kept, [0])[0]
-    want = (x.double() @ shard.double().T).float()
+    want = (x.double() @ stored_head(shard).double().T).float()
     err = (logits - want).abs()
     logger.info(
-        f"HY4_MK11 fused ends HEAD solo: logits [8, {logits.shape[1]}] against float64 on the device's x and the stored BF16 head: pcc "
+        f"HY4_MK11 fused ends HEAD solo: logits [8, {logits.shape[1]}] against float64 on the device's x and the stored {'BF16' if W_DTYPE == ttnn.bfloat16 else 'BFP8'} head: pcc "
         f"{pcc(want, logits):.8f}, max abs {float(err.max()):.3e}, rms {float(err.pow(2).mean().sqrt()):.3e} (logits rms {float(want.pow(2).mean().sqrt()):.3f}); "
         f"the hub's logits range equal to the kept tensor {torch.equal(hub['logits'], logits)}"
     )
@@ -408,7 +418,7 @@ def log_stamps(st, head, what):
     for coord in sorted(stamps):
         s = stamps[coord] + [int(head.mt.core_words(words[coord], head.hub)[15])]
         d = [((v - s[0]) & 0xFFFFFFFF) / 1000.0 for v in s]
-        mb = EF.COLS * EF.ITEM / 1e6
+        mb = EF.COLS * EF.K_TILES * head.w_tile / 1e6  # (the stream's bytes a chip: 47.2 MB as BF16, 25.1 as BFP8)
         units = d[3] - d[2]
         logger.info(
             f"HY4_MK11 fused ends HEAD {what} stamps chip {coord}: x arrived {d[1]:.1f} us, units released {d[2]:.1f}, every list in "
@@ -701,7 +711,7 @@ def test_head_mesh(mesh_device, rung):
         logits = EF.read_logits(kept, chips)
         worst, rounds = (1.0, 0.0, None), {}
         for n, chip in enumerate(chips):
-            want = (x.double() @ random_shard(chip).double().T).float()
+            want = (x.double() @ stored_head(random_shard(chip)).double().T).float()
             p, e = pcc(want, logits[n]), float((logits[n] - want).abs().max())
             if p < worst[0]:
                 worst = (p, e, chip)
@@ -1157,9 +1167,13 @@ def test_in_walk(mesh_device, rung):
         if fed != tokens + positions:
             failed.append(f"{what}: the root says it fed {fed}, the walk gives {tokens + positions}")
         if [int(v) for v in wrote[8 * 5][:32]] != dev["page"]:
-            failed.append(f"{what}: the walk page holds {[int(v) for v in wrote[8 * 5][:32]]}, the host's count {dev['page']}")
+            failed.append(
+                f"{what}: the walk page holds {[int(v) for v in wrote[8 * 5][:32]]}, the host's count {dev['page']}"
+            )
         if [int(v) for v in wrote[8 * 3][:16]] != dev["forced"]:
-            failed.append(f"{what}: the forced page holds {[int(v) for v in wrote[8 * 3][:16]]}, expected {dev['forced']}")
+            failed.append(
+                f"{what}: the forced page holds {[int(v) for v in wrote[8 * 3][:16]]}, expected {dev['forced']}"
+            )
         at = [None if p >= W.IDLE_FROM else p for p in positions]
         want = sin.expected(at)
         for chip in chips:
@@ -1174,7 +1188,9 @@ def test_in_walk(mesh_device, rung):
             for name in ("positions", "rope", "cs", "contexts"):
                 same = got[name].flatten() == want[name].flatten()
                 if not bool(same.all()):
-                    failed.append(f"{what}, chip {chip}, the step kernel's {name}: {int((~same).sum())} of {same.numel()} differ")
+                    failed.append(
+                        f"{what}, chip {chip}, the step kernel's {name}: {int((~same).sum())} of {same.numel()} differ"
+                    )
         f = st.a.read_root()["f"]
         if not torch.equal(f, ein.host_f(table, tokens)):
             failed.append(f"{what}: F is not the table's rows of {tokens}")
@@ -1185,7 +1201,11 @@ def test_in_walk(mesh_device, rung):
         return tokens, positions
 
     rand = lambda: [int(v) for v in torch.randint(1, here, (8,), generator=g)]
-    wiring = [W.wiring_word(0, k, 4) for k in range(4)] + [W.wiring_word(4, k, 2) for k in range(2)] + [W.wiring_word(6, 0, 1), 0]
+    wiring = (
+        [W.wiring_word(0, k, 4) for k in range(4)]
+        + [W.wiring_word(4, k, 2) for k in range(2)]
+        + [W.wiring_word(6, 0, 1), 0]
+    )
     last = [300] * 4 + [1200] * 2 + [W.IDLE_FROM - 1] * 2
     t0, p0 = rand(), [100, None, None, None, 1000, 1001, 2000, None]
     t0 = [t if p is not None else None for t, p in zip(t0, p0)]
@@ -1207,14 +1227,21 @@ def test_in_walk(mesh_device, rung):
 
     patterns = [(0, 0), (3, 1), (2, 0), (1, 1), (0, 0), (3, 0), (3, 1)]
     for n, (a4, a2) in enumerate(patterns):
-        fed = run(f"the walk's pass {n + 1} ({a4} of 3 and {a2} of 1 drafts right)", outputs=outputs(fed, {0: a4, 4: a2}))
+        fed = run(
+            f"the walk's pass {n + 1} ({a4} of 3 and {a2} of 1 drafts right)", outputs=outputs(fed, {0: a4, 4: a2})
+        )
     assert not failed, failed[:6]
     # the limit: block 0's request may run to position 300 only, block 4's to 1,200
     near = (rand(), [297, 298, 299, 300, 1199, 1200, 2100, None], wiring, last)
     fed = run("a host-written pass near the limits", host=near)
-    fed = run("the walk's pass behind it, one draft right (rows beyond the last position idle)", outputs=outputs(fed, {0: 1, 4: 0}))
+    fed = run(
+        "the walk's pass behind it, one draft right (rows beyond the last position idle)",
+        outputs=outputs(fed, {0: 1, 4: 0}),
+    )
     assert fed[1][0:6] == [299, 300, W.IDLE, W.IDLE, 1200, W.IDLE], fed
-    fed = run("the next, every draft right (block 0 and block 4 end: all their rows idle)", outputs=outputs(fed, {0: 1, 4: 0}))
+    fed = run(
+        "the next, every draft right (block 0 and block 4 end: all their rows idle)", outputs=outputs(fed, {0: 1, 4: 0})
+    )
     assert fed[1][0:6] == [W.IDLE] * 6, fed
     fed = run("a block that idled stays idle", outputs=outputs(fed, {}))
     assert fed[1][0:6] == [W.IDLE] * 6 and fed[1][6] < W.IDLE_FROM, fed

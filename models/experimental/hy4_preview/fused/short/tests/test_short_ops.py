@@ -61,7 +61,10 @@ def test_host_restripe_index():
             index = RS.index_host(start, SP, slab, PERIOD // SP)
             assert torch.equal(index, RS.index_host_reference(start, SP, slab, PERIOD // SP)), (slab, start)
             gathered = RS.positions_host(start, SP, slab)  # the position each gathered row carries
-            assert gathered.tolist() == [p for row in rotated_chip_positions(start, SP, slab) for p in row], (slab, start)
+            assert gathered.tolist() == [p for row in rotated_chip_positions(start, SP, slab) for p in row], (
+                slab,
+                start,
+            )
             assert sorted(gathered.tolist()) == list(range(start, start + chunk)), (slab, start)
             seen = []
             for r in range(SP):
@@ -101,8 +104,73 @@ def test_host_stack_choice():
     assert [model._stack_for(n) for n in (32, 1024, 4096)] == ["long"] * 3
     model.stacks, model.short_routed = [{"rows": 2048, "pf": "alone"}], True  # (the short stack alone)
     assert model._stack_for(2048) == "alone"
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError):  # allow-pytest.raises: host-only, no device error text
         model._stack_for(2049)
+
+
+def test_host_short_twice():
+    """HY4_SHORT_TWICE: a pass of more than the short stack's rows and at most twice as many is two runs of the short
+    stack, cut on the grid; every other pass is one run of the stack it had."""
+    from models.experimental.hy4_preview.fused.model.prefill_decode_model import PrefillDecodeModel
+
+    model = PrefillDecodeModel.__new__(PrefillDecodeModel)
+    model.stacks = [{"rows": 4096, "pf": "long"}, {"rows": 1024, "pf": "short"}]
+    model.short_routed, model.prefill_grid, model.twice = True, 512, 0
+    plan = lambda start, end: [(a, b, model._stack_for(b - a)) for a, b in model._pass_runs(start, end)]
+    model.short_twice = False
+    assert plan(95744, 97300) == [(95744, 97300, "long")]
+    model.short_twice = True
+    assert plan(95744, 96700) == [(95744, 96700, "short")]  # (956 tokens: one short run, as without the switch)
+    assert plan(95744, 96768) == [(95744, 96768, "short")]  # (1,024)
+    assert plan(95744, 96769) == [(95744, 96768, "short"), (96768, 96769, "short")]  # (1,025)
+    assert plan(95744, 97300) == [(95744, 96768, "short"), (96768, 97300, "short")]  # (1,556)
+    assert plan(94208, 96256) == [(94208, 95232, "short"), (95232, 96256, "short")]  # (2,048)
+    assert plan(94208, 96257) == [(94208, 96257, "long")]  # (2,049)
+    assert plan(0, 4096) == [(0, 4096, "long")]
+    assert model.twice == 3
+    for a, b, _ in plan(95744, 97300):
+        assert a % model.prefill_grid == 0 and 0 < b - a <= 1024
+    model.short_routed = False  # (a second stack on caches of its own takes no pass)
+    assert plan(95744, 97300) == [(95744, 97300, "long")]
+    model.stacks, model.short_routed = [{"rows": 1024, "pf": "alone"}], True  # (the short stack alone)
+    assert plan(0, 1024) == [(0, 1024, "alone")]
+
+
+def test_host_three_stacks():
+    """Two short stacks beside the long one (prefill_short "1024,2048"): a pass runs on the stack with the fewest rows
+    that holds it; HY4_SHORT_TWICE then cuts nothing (the 2,048-row stack takes 1,025 .. 2,048 tokens in one run);
+    the switch's forms, the work ranges, the trace region and its check before a later capture."""
+    from models.experimental.hy4_preview.fused.model import prefill_decode_model as M
+
+    model = M.PrefillDecodeModel.__new__(M.PrefillDecodeModel)
+    model.stacks = [{"rows": 4096, "pf": "long"}, {"rows": 1024, "pf": "short"}, {"rows": 2048, "pf": "mid"}]
+    model.short_routed, model.prefill_grid, model.twice = True, 512, 0
+    plan = lambda start, end: [(a, b, model._stack_for(b - a)) for a, b in model._pass_runs(start, end)]
+    for model.short_twice in (False, True):
+        assert plan(95744, 96768) == [(95744, 96768, "short")]  # (1,024)
+        assert plan(95744, 96769) == [(95744, 96769, "mid")]  # (1,025)
+        assert plan(94208, 96256) == [(94208, 96256, "mid")]  # (2,048)
+        assert plan(94208, 96257) == [(94208, 96257, "long")]  # (2,049)
+        assert plan(0, 4096) == [(0, 4096, "long")]
+    assert model.twice == 0 and [s["passes"] for s in model.stacks] == [4, 2, 4]
+    assert M._ints(None) == M._ints("") == M._ints(0) == [] and M._ints(1024) == M._ints("1024") == [1024]
+    assert M._ints("1024,2048") == M._ints([1024, 2048]) == [1024, 2048] and M._ints("350,700") == [350, 700]
+    # the trace region: as it was with the default programs; a stack's 64 MB and 16 with the fused ones
+    assert M.trace_region_bytes(1, False) == M.trace_region_bytes(1, True) == M.TRACE_REGION
+    assert M.trace_region_bytes(2, False) == M.TRACE_REGION_TWO
+    assert (M.trace_region_bytes(2, True) >> 20, M.trace_region_bytes(3, True) >> 20) == (144, 208)
+    with pytest.raises(AssertionError):  # allow-pytest.raises: host-only, no device error text
+        M.trace_region_bytes(3, False)
+    # before a later capture: the first stack's trace once for each capture still to come, and the decode side's 8 MB
+    room = M.PrefillDecodeModel._trace_room
+    room((51, 208), (51, 208), 2, 1)  # (the measured form: 51 MB a stack; 2 x 52 + 8 = 112 <= 157)
+    room((51, 208), (97, 208), 1, 2)
+    room((51, 144), (51, 144), 1, 1)
+    room((146, 320), (146, 320), 1, 1)  # (the two-stack form of record with the default programs: 155 <= 174)
+    room(None, None, 2, 1)  # (a device that does not say: no check)
+    for first, now, captures in (((51, 144), (51, 144), 2), ((146, 320), (146, 320), 2), ((51, 208), (150, 208), 1)):
+        with pytest.raises(AssertionError):  # allow-pytest.raises: host-only, no device error text
+            room(first, now, captures, 1)
 
 
 # ------------------------------------------------------------------------------------------------ helpers
@@ -192,8 +260,10 @@ def test_indexer_score(mesh_device, shape):
         cfg = ttnn.IndexerScoreProgramConfig(
             q_chunk_size=qc, k_chunk_size=min(get_indexer_key_chunk(HEADS), chunk), head_group_size=0
         )
-        geometry = dict(block_cyclic_chunk_local=BLOCK, query_slab_rows=sq * TP) if short else dict(
-            block_cyclic_chunk_local=sq
+        geometry = (
+            dict(block_cyclic_chunk_local=BLOCK, query_slab_rows=sq * TP)
+            if short
+            else dict(block_cyclic_chunk_local=sq)
         )
         starts = [0, PERIOD + 1536, 2 * PERIOD - 512] + ([PERIOD + 96] if short else [])
         if is_mock():
@@ -251,7 +321,9 @@ def test_indexer_score(mesh_device, shape):
                     a, b = got[~masked].double(), ref[~masked].double()
                     pcc = torch.corrcoef(torch.stack([a, b]))[0, 1].item()
                     worst = min(
-                        torch.corrcoef(torch.stack([got[c][~masked[c]].double(), ref[c][~masked[c]].double()]))[0, 1].item()
+                        torch.corrcoef(torch.stack([got[c][~masked[c]].double(), ref[c][~masked[c]].double()]))[
+                            0, 1
+                        ].item()
                         for c in range(CHIPS)
                     )
                     lines.append(
@@ -263,7 +335,9 @@ def test_indexer_score(mesh_device, shape):
                 ttnn.deallocate(q)
                 ttnn.deallocate(w)
         for line in lines:
-            logger.info(f"HY4_SP indexer score [{shape}: {sq} query rows a chip, keys {BLOCK} x {CHIPS}, {SEQ} positions] {line}")
+            logger.info(
+                f"HY4_SP indexer score [{shape}: {sq} query rows a chip, keys {BLOCK} x {CHIPS}, {SEQ} positions] {line}"
+            )
     finally:
         clear_tt_ccl_cache()
 
@@ -279,8 +353,20 @@ def test_row_gather_one_chip(mesh_device):
     for rows, width in ((1024, 576), (1024, 128), (2048, 576), (2048, 128)):
         table_h = torch.randn(1, 1, rows, width, generator=gen).to(torch.bfloat16)
         idx_h = torch.randint(0, rows, (1, 512), generator=gen)
-        table = ttnn.from_torch(table_h, device=mesh, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        idx = ttnn.from_torch(idx_h.to(torch.int32), device=mesh, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        table = ttnn.from_torch(
+            table_h,
+            device=mesh,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        idx = ttnn.from_torch(
+            idx_h.to(torch.int32),
+            device=mesh,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
         times = []
         for _ in range(4):
             t0 = time.perf_counter()
@@ -288,7 +374,9 @@ def test_row_gather_one_chip(mesh_device):
             ttnn.synchronize_device(mesh)
             times.append(1e3 * (time.perf_counter() - t0))
         if is_mock():
-            logger.info(f"HY4_SP row gather, one chip, table [{rows}, {width}]: compiled, {tuple(out.shape)} {out.layout}")
+            logger.info(
+                f"HY4_SP row gather, one chip, table [{rows}, {width}]: compiled, {tuple(out.shape)} {out.layout}"
+            )
             continue
         got = ttnn.to_torch(out).reshape(512, width)
         equal = bool(torch.equal(got.float(), table_h[0, 0][idx_h[0]].float()))
@@ -320,7 +408,19 @@ def test_restriped_writes(mesh_device, shape):
         rs = RS.CacheRestripe(mesh, tt_ccl, sp_axis=0, tp_axis=1, chunk=chunk, cache_chunk=PERIOD, num_links=2)
         # the two caches, as the adapter allocates them: slot 0 takes the short pass's rows, slot 1 the same
         # positions through a full-period writer call (the reference)
-        index = init_kvpe_cache(DIM, mesh, SEQ, list(MESH), 0, 2, num_users=1, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, tp_axis=1, bank_aligned=True)
+        index = init_kvpe_cache(
+            DIM,
+            mesh,
+            SEQ,
+            list(MESH),
+            0,
+            2,
+            num_users=1,
+            dtype=ttnn.bfloat8_b,
+            layout=ttnn.TILE_LAYOUT,
+            tp_axis=1,
+            bank_aligned=True,
+        )
         kvpe = init_mla_kv_cache(
             cache_format=MlaKvCacheFormat.SCALED_FP8,
             hf_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64),
@@ -342,7 +442,17 @@ def test_restriped_writes(mesh_device, shape):
 
         def write_keys(t, slot, start, end):
             k = ttnn.typecast(t, ttnn.bfloat8_b)
-            update(index, k, slot_idx=0, layer_idx=slot, num_layers=2, kv_actual_global=start, cluster_axis=0, valid_global=end, tp_axis=1)
+            update(
+                index,
+                k,
+                slot_idx=0,
+                layer_idx=slot,
+                num_layers=2,
+                kv_actual_global=start,
+                cluster_axis=0,
+                valid_global=end,
+                tp_axis=1,
+            )
             ttnn.deallocate(k)
 
         def write_latent(t, slot, start, end):
@@ -350,7 +460,19 @@ def test_restriped_writes(mesh_device, shape):
             nope = ttnn.slice(t, [0, 0, 0, 0], [1, 1, rows, 512], memory_config=ttnn.DRAM_MEMORY_CONFIG)
             rope = ttnn.slice(t, [0, 0, 0, 512], [1, 1, rows, 576], memory_config=ttnn.DRAM_MEMORY_CONFIG)
             values, scales, rope_t = kvpe.prepare_scaled_fp8_inputs(nope, rope, keep_rope_tiled=True)
-            update(kvpe.storage, values, slot_idx=0, layer_idx=slot, num_layers=2, kv_actual_global=start, cluster_axis=0, valid_global=end, tp_axis=1, rope=rope_t, scales=scales)
+            update(
+                kvpe.storage,
+                values,
+                slot_idx=0,
+                layer_idx=slot,
+                num_layers=2,
+                kv_actual_global=start,
+                cluster_axis=0,
+                valid_global=end,
+                tp_axis=1,
+                rope=rope_t,
+                scales=scales,
+            )
             for x in (nope, rope, values, scales):
                 ttnn.deallocate(x)
 
@@ -360,7 +482,10 @@ def test_restriped_writes(mesh_device, shape):
         written_to, timed = 0, None
         for start, real in cases:
             end = start + real
-            for name, width, write, storage in (("index keys", DIM, write_keys, index), ("latent rows", 576, write_latent, kvpe.storage)):
+            for name, width, write, storage in (
+                ("index keys", DIM, write_keys, index),
+                ("latent rows", 576, write_latent, kvpe.storage),
+            ):
                 by_position = torch.randn(SEQ + PERIOD, width, generator=gen).to(torch.bfloat16)
                 short = per_chip(mesh, rank_rows(by_position, start, slab), ttnn.bfloat16, ttnn.TILE_LAYOUT)
                 full = per_chip(mesh, rank_rows(by_position, start, cache_slab), ttnn.bfloat16, ttnn.TILE_LAYOUT)
@@ -373,7 +498,9 @@ def test_restriped_writes(mesh_device, shape):
                     write(moved, 0, start, end)
                     write(full, 1, start, end)
                     ttnn.synchronize_device(mesh)
-                    logger.info(f"HY4_SP re-striped {name} [{shape}]: compiled, the slab {tuple(moved.shape)} {moved.layout}")
+                    logger.info(
+                        f"HY4_SP re-striped {name} [{shape}]: compiled, the slab {tuple(moved.shape)} {moved.layout}"
+                    )
                     continue
                 # the slab against the host: the pass's positions hold their rows
                 got = chips(moved)
@@ -381,7 +508,9 @@ def test_restriped_writes(mesh_device, shape):
                 gathered = rank_rows(by_position, start, slab)[::TP, 0].reshape(chunk, width)  # rank-major rows
                 slab_ok = True
                 for c in range(CHIPS):
-                    pos = torch.tensor([rotated_chip_position(start, SP, cache_slab, c // TP, j) for j in range(cache_slab)])
+                    pos = torch.tensor(
+                        [rotated_chip_position(start, SP, cache_slab, c // TP, j) for j in range(cache_slab)]
+                    )
                     mine = (pos >= start) & (pos < start + chunk)
                     want = gathered[want_index[c // TP]]
                     slab_ok &= bool(torch.equal(got[c].reshape(cache_slab, width)[mine].float(), want[mine].float()))
@@ -406,7 +535,9 @@ def test_restriped_writes(mesh_device, shape):
                     back = kvpe.unpack_host(rows[0][lo:hi]).float()
                     want = by_position[lo:hi].float()
                     pcc = torch.corrcoef(torch.stack([back.flatten().double(), want.flatten().double()]))[0, 1].item()
-                    logger.info(f"HY4_SP re-striped {name} [{shape}] from {start}: rows [{lo}, {hi}) decoded against the values handed in: PCC {pcc:.6f}, read back as {rows[0].dtype}")
+                    logger.info(
+                        f"HY4_SP re-striped {name} [{shape}] from {start}: rows [{lo}, {hi}) decoded against the values handed in: PCC {pcc:.6f}, read back as {rows[0].dtype}"
+                    )
                 written_to = max(written_to, hi)
                 logger.info(
                     f"HY4_SP re-striped {name} [{shape}: pass of {chunk} rows from {start}, {real} real tokens]: the "

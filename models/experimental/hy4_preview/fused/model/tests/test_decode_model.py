@@ -128,13 +128,14 @@ class Probe:
         st = self.st
         kind = name.split("[")[0]
         layer = int(name.split("[")[1][:-1]) if "[" in name else None
-        if kind == "merge":
+        # ("sel": the scan, the merge and the cut as one program, HY4_SEL_ONE=1: the merge's and the cut's checks)
+        if kind in ("merge", "sel"):
             flags = st.merge.read()["flags"]
             if bool((flags & 2).any()):
                 self.failed.append(
                     f"{name}: the merge reports a wait that ran out, flags {sorted(set(flags.flatten().tolist()))}"
                 )
-        elif kind == "cut":
+        if kind in ("cut", "sel"):
             picked = self.model.read_selection()
             for r in range(8):
                 p = self.positions[r]

@@ -131,7 +131,8 @@ class SiteFetch:
         ]
 
     def kernel(
-        self, jobs, hold_us=0.0, scratch_cb=None, base_cb=None, stamps=None, check=None, done=None, pad=0, wait=None
+        self, jobs, hold_us=0.0, scratch_cb=None, base_cb=None, stamps=None, check=None, done=None, pad=0, wait=None,
+        pause=None,
     ):
         """The kernel on the cores of ``jobs`` {(x, y): [job, ...]} (the first data-movement processor, NoC 0).
         scratch_cb: the index of a buffer of two chunks on those cores (needed with a relay job). base_cb: the index
@@ -170,6 +171,11 @@ class SiteFetch:
                 [int(wait["limit"]), int(wait["root"]), int(wait["status"]), (0xC8 // len(cores)) << 24]
                 if wait
                 else []
+            ) + (
+                # (pause: (us behind the kernel's start, us): kernels/site_fetch.cpp HY4_SITE_FETCH_PAUSE)
+                [int(pause[0] * CYCLES_PER_US), int(pause[1] * CYCLES_PER_US)]
+                if pause
+                else []
             )
         return ttnn.KernelDescriptor(
             kernel_source=KERNEL_PAD if pad else KERNEL,
@@ -182,6 +188,7 @@ class SiteFetch:
             + ([("HY4_SITE_FETCH_DONE", f"{int(done)}u")] if done is not None else [])
             # (wait: dict(sem, limit, root, status): kernels/site_fetch.cpp HY4_SITE_FETCH_WAIT)
             + ([("HY4_SITE_FETCH_WAIT", f"{int(wait['sem'])}u")] if wait else [])
+            + ([("HY4_SITE_FETCH_PAUSE", "1")] if pause else [])
             + ([("HY4_SITE_FETCH_PAD", str(int(pad)))] if pad else []),
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
         )
@@ -263,7 +270,7 @@ class SiteFetch:
             ttnn.SemaphoreDescriptor(int(sem), ttnn.CoreType.WORKER, core_set(cores), 0)
         ]
 
-    def append_relay(self, desc, index, address, relays, hold_us=0.0, stamps=None, done=None, wait=None):
+    def append_relay(self, desc, index, address, relays, hold_us=0.0, stamps=None, done=None, wait=None, pause=None):
         """The fetch of site ``index`` to the L1 address ``address`` of every site core, by ``relays`` (cores of the
         chip that are not site cores and have a free first processor in ``desc``; the site cores are dealt out to
         them in order). Appended: their scratch, the kernel. Returns the io tensors to add."""
@@ -277,7 +284,7 @@ class SiteFetch:
         }
         jobs = {c: js for c, js in jobs.items() if js}
         cbs = [plain_cb(scratch_cb, sorted(jobs), 2 * self.chunk * PAGE, PAGE)]
-        kernel = self.kernel(jobs, hold_us, scratch_cb, None, stamps, check=desc, done=done, wait=wait)
+        kernel = self.kernel(jobs, hold_us, scratch_cb, None, stamps, check=desc, done=done, wait=wait, pause=pause)
         desc.cbs = list(desc.cbs) + cbs
         desc.kernels = list(desc.kernels) + [kernel]
         return self.io()
