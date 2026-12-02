@@ -1,0 +1,89 @@
+# task #1109 notes (read first at every wake)
+
+Written 2026-12-01 16:50 PST by run 4035. Serves o379: `ttp obligation progress o379 "<evidence>"` at least every 2 h
+(last: about 16:52 PST 12-01); `ttp obligation receipt o379` once TABLE.txt exists and is checked.
+
+## What runs now (detached, survives the run)
+`sweep1109` (started by run 4035: log and rc in `tt-project/state/runs/4035/sweep1109.{log,rc}`, pid 2127396) runs
+`sweep1109.sh 2c54fa19e0ee180289df918657bcdc39161b0286 s010 s015 s005 s025`: one chain a label, in that order
+(`chain1109.sh`; blx04 broker jobs of `run1109.sh <sha> <label>`, 600 s preemptable, at most 2 a label, 10 in all).
+- s010 / s015 / s005 = Turbo file + MysticXXX LoRA fused in memory at load at 0.10 / 0.15 / 0.05 (`fuse1109.py
+  install()`, cache off, no weights file), clips `<label>-f8-d-s42` and `-s44` (ex4, start frame only, 8 forwards,
+  all dense with `H3_SOL_ATTN=0`, 10 s, 1344x768).
+- s025 = the served Mystic 0.25 file as it is: `s025-f8-d-s42`, `-s44` (the same-box end), then `step0`
+  (`dddd-1344-c1-s42`, the case-1 clip of step 0), then optional `f8-d-s43`, `f4-d-s42/44/43` while time allows.
+- First job: blx04 job 016 (s010), submitted 16:39 PST 12-01, place 6 then.
+- After each job `post1109.py <label>` writes `clips/<name>.mp4` (crf 17) and `strips/<name>.jpg` in
+  `/home/smarton/fasth3/private/fine-noise/repaint-ltx-rt/` and deletes the lossless frames. It runs no measure.
+- The chain notes each submit and job end (`ttp note`), reports `ttp progress report`, and sends the step-0 path by
+  `ttp notify` itself (marker `/home/smarton/fasth3/data/t1109/out/step0.notified`).
+- Per label: `chain1109-<label>.results` (what happened), `.state`, `.ran` (job ids), `.done` (rc), `.post.log`;
+  job records in `/home/smarton/fasth3/data/t1109/out/<label>/` (`setup.jsonl`, `renders.jsonl`, `<name>.json`,
+  `stopped`).
+
+## At a wake (probe1109.sh passed): for each label with `out/post-<label>.done` and no `out/read-<label>.done`
+1. `cat tt-project/t1109/chain1109-<label>.results`; job log = newest `/var/log/tt-device-broker/*_<id>.log`.
+   A failed job: quote its last 20 lines and first error line before naming a cause. If no clip fitted in 600 s:
+   `ttp note` at once with the times (load_s, fuse_s, read_s, transformer_load_s from `out/<label>/setup.jsonl`),
+   never raise the limit (never 1200); one clip a job is what the chain already does on exit 7.
+2. Proof of the fuse: `setup.jsonl` field `fused.handed` must equal the CPU expectation
+   (`check1109.py <tree> expect 0.10 0.15 0.05` through fasth3-cpu prints them; 0.10 is
+   cb7ede9b6ae8dfbc / 05be5f0c535ee0a1 / 63a1ef54dff83e2a for blocks 0 / 25 / 49 mlp.fc2), `cache_written` false,
+   202 targets. The seed-42 clip's `latent_sha256` and `crc32` (clips/index.jsonl) differ from the 0.25 end's and
+   from the other strengths'. Same seed = same `noise_sha256` over all labels (like for like): check it.
+   Attention: each `<name>.json` has `attention` "dense (H3_SOL_ATTN=0, …)", `pattern_ran` dddddddd.
+3. `bash tt-project/t1109/read1109.sh sheets <label>` then Read the two sheets
+   `strips/sheets/<label>-f8-d-s42.jpg` and `-s44.jpg` (rows: Turbo end / the clip / Mystic 0.25 end).
+4. Append my stills read to `strips/READS.txt`, one line a clip: `<name>: KEPT|REPAINTED|PARTLY | what the stills
+   show | does it still look like Mystic (against the two ends: look, colour, faces, detail)`. RULE.txt decides
+   (never rewrite it). The read is written BEFORE step 5.
+5. `bash tt-project/t1109/read1109.sh bgkept <label>` (appends to `bgkept.jsonl`, marks the label read).
+6. One `ttp notify --severity normal` for the strength: kept_50, kept_100, kept_min of both seeds, my stills
+   verdicts, the strip paths, the ends beside them, one line on whether it still looks like Mystic, "a look by an
+   AI on stills". Ends: relayer, served API, another box (f302): Turbo kept_min 0.56 / 0.86, Mystic 0.25
+   0.38 / 0.25 for seeds 42 / 44 (my bgkept run on the relayer's clips confirms: 0.558 / 0.857 and 0.381 / 0.247;
+   my stills: Turbo KEPT both, Mystic 0.25 REPAINTED both). Once s025 is read, the same-box 0.25 end too.
+   After the third strength: the highest of 0.05 / 0.10 / 0.15 at which both seeds keep the background by RULE.txt
+   (stills first, kept_min beside; kept_min >= 0.40 kept, 0.35-0.45 near the line, stills decide a dispute).
+7. s025: compare `s025-f8-d-s42`'s noise and latent sha with task #1110's control clip (blx04 job 008: Mystic 0.25,
+   ex4, seed 42, 8 forwards, `H3_SOL_ATTN=0`; `tt-project/t1110/`, log
+   `/var/log/tt-device-broker/2026-12-01_234817_008.log`) and say if they are the same clip.
+8. Still waiting on labels: hand off `waiting`, `retry_when` `bash /home/smarton/fasth3/tt-metal/tt-project/t1109/probe1109.sh`,
+   `wake_tier` standard. All four read: TABLE.txt, `sheet-s42.jpg` (strip1109.py --sheet), then the rest below.
+
+## After the sweep (order of the 16:07 PST update, point 7; only if jobs are left of the 10)
+Seed 43 and the 4-forward cells at the strengths that matter, strength 0 on this box (label `s000`, plan in
+run1109.sh), HyperFlow and LightX2V (labels not written yet: no run1109.sh label, no driver path; say so if not
+run), Sol optional and last (`s025sol`). Launch more labels with
+`ttp detach --idle-ok "waits on the blx04 broker" sweep1109b -- bash tt-project/t1109/sweep1109.sh <sha> <label>...`
+(a fused label other than s005/s010/s015 needs its `dit_cache_<label>` folder: prep1109.sh's `others`).
+
+## TABLE.txt must carry
+One row per arm and seed: tree sha 2c54fa19e0ee, model (file or fuse strength), forwards, attention mode as the
+job log confirms, NEW / existing, kept_50 / kept_100 / kept_min, my stills read, strip path. Then:
+- `export:` line: `-c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p -x264-params
+  colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv`, 24 fps, AAC 192k stereo, no sharpen, from
+  lossless frames; measures on that export.
+- route: "fuse of the LoRA at the strength, in memory at load, plain add rounded to bf16, bit-equal to the served
+  file at 0.25 (fuse025.json: all 202 tensors), cache off, no weights file".
+- dense = `H3_SOL_ATTN=0` at load (no sparse schedule built); Euler; no step cache; shifts 12 / 3;
+  `MINIMAX_H3_LOWRES_STEPS=0` (the tree's default table would give Turbo-digest weights a low-res first stage at 4
+  forwards); the ex4 prompt is serving's 1215-char text (the spec's 1276-char one is t1086's variant); serving's
+  first-frame pin is not in the tree; the relayer's ends are labelled 'relayer, served API, another box' and have
+  245 frames by bgkept's count; start noise of the served API: same seed gives the same noise only if the served
+  tree's draw code equals the tip's (not checked; the served box's noise sha is not visible).
+- lossless frames deleted after export; what did not run and why; looks are by an AI on stills.
+- spec lines `verdict:` and `background:`; no speed measurement, no VBench in this task.
+
+## Done so far
+Step 1 (bgkept agrees with stills on 7 existing clips: `strips/existing/`), the relayer's ends read and measured
+(`strips/relayer/`, `strips/READS.txt`, `bgkept.jsonl`), the fuse proof (`/home/smarton/fasth3/data/t1109/fuse025.json`),
+the CPU dry run of the load hooks at 0.10 (fuse 79 s, read+fuse+convert 83 s at 4 threads), the driver's collect check.
+Ledger: blx04 changes #6875 (data folder) and #6876 (result folder), both end 2026-12-15.
+
+## Rules that bind every wake
+600 s preemptable only, never 1200; device only through the blx04 broker (the chain does); no LTX clip; nothing
+in serving changes; no push, no PR (`no_push`); chat-run, chat-int, /home/sulphur, the served tree read only; CPU
+work through `harness/bin/fasth3-cpu` (one at a time: a second call waits); data folder at most 12 G; commit
+changed t1109 files with `harness/bin/tp-commit "tt-project: t1109 <what>" <paths>`; times in PST; `ttp notify` is
+sent at run end, `ttp note` is live; result.json `message` is the chat answer.
