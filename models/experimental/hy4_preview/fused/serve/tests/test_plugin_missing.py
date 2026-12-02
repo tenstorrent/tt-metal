@@ -12,7 +12,6 @@ to show: skipped.
 
 from __future__ import annotations
 
-import importlib.util
 import os
 import shutil
 import subprocess
@@ -26,8 +25,6 @@ PACKAGE = "models/experimental/hy4_preview/fused"
 
 
 def test_modules_that_need_the_plugin_are_skipped_without_it(tmp_path):
-    if importlib.util.find_spec("vllm_tt_plugin") is not None and "vllm_tt_plugin" not in sys.modules:
-        pytest.skip("vllm_tt_plugin is installed here: the finder finds it from any tree")
     tree = tmp_path / "beside" / "tree"  # (the finder looks beside the tree and beside its parent: both in here)
     fused = tree / PACKAGE
     tests = fused / "serve" / "tests"
@@ -45,6 +42,10 @@ def test_modules_that_need_the_plugin_are_skipped_without_it(tmp_path):
     (tests / "test_plain.py").write_text("def test_d():\n    pass\n")
     env = {k: v for k, v in os.environ.items() if k not in ("HY4_PLUGIN", "PYTHONPATH")}
     env["PYTHONPATH"] = str(tree)
+    probe = "import importlib.util as u; print(u.find_spec('vllm_tt_plugin') is not None)"
+    found = subprocess.run([sys.executable, "-c", probe], cwd=fused, env=env, capture_output=True, text=True)
+    if found.stdout.strip() != "False":
+        pytest.skip("vllm_tt_plugin is installed in this environment: the finder finds it from any tree")
     run = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", "--continue-on-collection-errors"]
         + ["--rootdir", str(fused), str(tests)],

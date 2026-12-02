@@ -18,7 +18,7 @@
 # Writes $RUNS/<run name>/: run.log, agentx.log, agentx/ (the client's artifacts; the figures are in
 # agentx/profile_export_console.txt), server/stats_at_start.json and stats_at_end.json.
 set -u
-[ $# -ge 1 ] || { sed -n '5,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -ge 1 ] || { sed -n '5,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 : "${AIPERF_PYTHON:?set AIPERF_PYTHON to the python of the environment that has aiperf}"
 NAME=$1; PORT=${2:-18760}
 RUNS=${RUNS:-${HY4_HOST_ROOT:?set HY4_HOST_ROOT or RUNS}/hy4/serve_runs}; OUT=$RUNS/$NAME

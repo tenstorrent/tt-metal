@@ -30,6 +30,9 @@ import pytest
 
 AGENTX = Path(__file__).resolve().parents[1] / "agentx"
 MODEL_DIR = os.environ.get("HY4_HF_MODEL", "/mnt/data/zni/models/Hy4-preview")
+# the finder of the serving loop (the plugin): a test that starts a server in a process of its own is skipped where
+# the finder does not find it, exactly when that server could not import the loop
+PLUGIN = "models.experimental.hy4_preview.fused.serve._plugin"
 FOUR = ("HY4_SEL_ONE", "HY4_DRAFT_HEAD_BFP8", "HY4_P1_QA2", "HY4_MLP_RELAY_PAUSE")
 GUARD = "guard(no prefill while an answer of <= 256 tokens decodes, or after 7 s)"
 
@@ -63,10 +66,16 @@ echo "Output Token Throughput Per User (tokens/sec/user) | 1.00" > "$out/profile
 """
 
 
+# (what the caller's environment may give the serve script: a test's own run must not inherit them)
+CALLERS = ("HY4_MOE_STREAMS", "HY4_SHARED_STREAMS", "HY4_MTP_SHARED_STREAMS", "HY4_MTP_TABLE_DIR", "HY4_MLP2_PRE_TABLE")
+CALLERS += ("EXTRA_ENV", "PARK", "GRID", "OUT")
+
+
 def dry(tmp_path, **env):
+    base = {k: v for k, v in os.environ.items() if k not in CALLERS}
     run = subprocess.run(
         ["bash", str(AGENTX / "serve_r29.sh"), "agentx_test", "18999"],
-        env={**os.environ, "HY4_HOST_ROOT": str(tmp_path), "DRY": "1", **env},
+        env={**base, "HY4_HOST_ROOT": str(tmp_path), "DRY": "1", **env},
         capture_output=True,
         text=True,
         timeout=60,
@@ -126,8 +135,9 @@ def test_the_serve_script_sets_the_form_of_record(tmp_path):
         "park_max_s": "2",
     }
     assert dict(pairs)["--out"] == f"{tmp_path}/hy4/serve_runs/agentx_test/server"
-    envs, cmd = dry(tmp_path, PARK="0", EXTRA_ENV="HY4_MLP2_PRE=0")
+    envs, cmd = dry(tmp_path, PARK="0", EXTRA_ENV="HY4_MLP2_PRE=0", HY4_MTP_TABLE_DIR="/elsewhere/mtp")
     assert "park_rows=0" in cmd and envs["HY4_MLP2_PRE"] == "0"
+    assert envs["HY4_MTP_TABLE_DIR"] == "/elsewhere/mtp", "a place the caller names is kept"
 
 
 def test_no_path_of_a_host_in_the_directory():
@@ -150,6 +160,7 @@ def get(base, path):
 
 @pytest.mark.skipif(not os.path.isdir(MODEL_DIR), reason="the tokenizer's directory is not here")
 def test_a_run_finds_the_settings_in_force_from_the_start(tmp_path):
+    pytest.importorskip(PLUGIN, exc_type=ImportError)  # (the server this test starts imports the serving loop)
     _, cmd = dry(tmp_path)
     port = free_port()
     args = [a for a in cmd[3:]]
@@ -164,7 +175,8 @@ def test_a_run_finds_the_settings_in_force_from_the_start(tmp_path):
     client.write_text(CLIENT)
     client.chmod(0o755)
     runs = tmp_path / "runs"
-    env = {**os.environ, "AIPERF_PYTHON": str(client), "RUNS": str(runs)}
+    env = {k: v for k, v in os.environ.items() if k not in CALLERS + ("SPIN", "MAX_CONTEXT", "CONCURRENCY", "DURATION")}
+    env.update(AIPERF_PYTHON=str(client), RUNS=str(runs))
     try:
         base = f"http://127.0.0.1:{port}"
         for _ in range(300):
