@@ -1056,9 +1056,10 @@ def run_sparse_mla_indexer_reuse_case(
     """GLM-5.3 indexer reuse: a layer fed a prior layer's top-k indices (indexer_indices=...) must
     produce the SAME output as computing them itself — validates the MLA return + accept path. Same
     weights + input + selection -> identical sparse attention, so the two outputs match bit-for-bit.
-    On the 8x4 TorusXY mesh run B receives its KV rows through the sparse KV push (sparse_kv_push.py) where run A
-    gathers the whole prefix, so this also checks the push against the gather, for one layer and one chunk.
-    test_sparse_mla_push_layers_chunked covers the push across layers and chunks."""
+    Where the dispatch runs (see sparse_kv_dispatch_supported) run B receives its KV rows through sparse_kv_dispatch
+    (sparse_kv_dispatch.py) where run A gathers the whole prefix, so this also checks the dispatch against the gather,
+    for one layer and one chunk.
+    test_sparse_mla_dispatch_layers_chunked covers the dispatch across layers and chunks."""
     config = config_only
     config.max_seq_len = seq_len
     weights, _ = build_weights(variant, config, layer=ds_layer, checkpoint_path=ds_checkpoint, repo=ds_repo)
@@ -1128,37 +1129,37 @@ def test_sparse_mla_indexer_reuse_chunked(
     )
 
 
-# Two production-size chunks (5120) on the 8x4 TorusXY mesh, where the sparse KV push runs.
-SPARSE_PUSH_LAYERS_CASES = [
+# Two production-size chunks (5120) on the production 8x4 TorusXY mesh (the dispatch runs on any 2D fabric).
+SPARSE_DISPATCH_LAYERS_CASES = [
     c for c in _sparse_cases([10240], anchor_only=True) if "glm_5_3" in c.id and "shape-8x4" in c.id
 ]
-PUSH_LAYERS_INDEXER_TYPES = ["full", "shared", "shared"]
-PUSH_LAYERS_CHUNK = 5120
+DISPATCH_LAYERS_INDEXER_TYPES = ["full", "shared", "shared"]
+DISPATCH_LAYERS_CHUNK = 5120
 
 
 @pytest.mark.parametrize(
     "variant, mesh_device, seq_len, device_params",
-    SPARSE_PUSH_LAYERS_CASES,
+    SPARSE_DISPATCH_LAYERS_CASES,
     indirect=["variant", "mesh_device", "device_params"],
 )
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
-def test_sparse_mla_push_layers_chunked(
+def test_sparse_mla_dispatch_layers_chunked(
     mesh_device, seq_len, device_params, variant, config_only, ds_layer, ds_checkpoint, ds_repo, monkeypatch
 ):
-    """The sparse KV push wired across layers and chunks, bit-for-bit against gathering the prefix.
+    """The sparse KV dispatch wired across layers and chunks, bit-for-bit against gathering the prefix.
 
     A full -> shared -> shared stack over two chunks, as TtPrefillTransformer runs it: the full layer computes the
-    top-k and the shared layers reuse it, so the push plan is cached across layers and dropped by the full layer of
-    the next chunk; each layer pushes its successor's prefix beside its own attention (empty in chunk 0, the first
-    chunk's rows in chunk 1) and the successor pushes the rest into the same buffer; and the shared layers alternate
-    between the dense gather buffer and the push buffer. Every layer has its own weights and input, so its KV slot
-    differs from the others' and a push from the wrong slot or buffer changes the output. The reference runs the same
-    stack with the push off, gathering the whole prefix in every layer."""
+    top-k and the shared layers reuse it, so the dispatch plan is cached across layers and dropped by the full layer of
+    the next chunk; each layer sends its successor's prefix beside its own attention (empty in chunk 0, the first
+    chunk's rows in chunk 1) and the successor sends the rest into the same buffer; and the shared layers alternate
+    between the dense gather buffer and the compact buffer. Every layer has its own weights and input, so its KV slot
+    differs from the others' and a dispatch from the wrong slot or buffer changes the output. The reference runs the
+    same stack with the dispatch off, gathering the whole prefix in every layer."""
     config = config_only
     config.max_seq_len = seq_len
-    monkeypatch.setattr(config, "indexer_types", PUSH_LAYERS_INDEXER_TYPES, raising=False)
-    num_layers, chunk = len(PUSH_LAYERS_INDEXER_TYPES), PUSH_LAYERS_CHUNK
+    monkeypatch.setattr(config, "indexer_types", DISPATCH_LAYERS_INDEXER_TYPES, raising=False)
+    num_layers, chunk = len(DISPATCH_LAYERS_INDEXER_TYPES), DISPATCH_LAYERS_CHUNK
     mesh_shape = list(mesh_device.shape)
     sp_axis, tp_axis = 0, 1
     topology = per_axis_topology(device_params["fabric_config"])
@@ -1188,10 +1189,10 @@ def test_sparse_mla_push_layers_chunked(
             t, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=shard_dims, mesh_shape=mesh_device.shape)
         ).to(torch.bfloat16)
 
-    def run(push):
+    def run(dispatch):
         with monkeypatch.context() as m:
-            if not push:
-                m.setattr(mla_module, "sparse_kv_push_supported", lambda *_: False)
+            if not dispatch:
+                m.setattr(mla_module, "sparse_kv_dispatch_supported", lambda *_: False)
             layers = [
                 ttMLA(
                     config,
@@ -1210,9 +1211,12 @@ def test_sparse_mla_push_layers_chunked(
                 )
                 for i in range(num_layers)
             ]
-        # The push is on for every layer and each layer prefetches its successor's prefix, or it is off everywhere.
-        assert all((layer._push is not None) == push for layer in layers)
-        assert [layer._push_next_layer for layer in layers] == [push, push, False]
+        # The dispatch is on for every layer and each layer prefetches its successor's prefix, or it is off everywhere.
+        assert all((layer._dispatch is not None) == dispatch for layer in layers)
+        assert [layer._dispatch_next_layer for layer in layers] == [dispatch, dispatch, False]
+        if dispatch:
+            # (the planner outlives this run: count this run's calls)
+            calls_before = dict(layers[0]._dispatch.dispatches)
         kvpe_cache = init_mla_kv_cache(
             cache_format=MlaKvCacheFormat.BF16_RM,
             hf_config=config,
@@ -1241,20 +1245,27 @@ def test_sparse_mla_push_layers_chunked(
                 if indices is None:
                     out, indices = out
                 outs[(start, i)] = to_torch(out)
-            if push:
-                # Every prefix pushed beside an attention was read by the layer after it.
-                assert not layers[0].tt_ccl.sparse_kv_push_planner.prefetched
+            if dispatch:
+                # Every prefix sent beside an attention was read by the layer after it.
+                assert not layers[0].tt_ccl.sparse_kv_dispatch_planner.prefetched
+        if dispatch:  # the rows went through the dispatch: pre-sends and the rests after them
+            calls = layers[0]._dispatch.dispatches
+            for part in ("PREFIX", "REST"):
+                assert calls[part] > calls_before.get(part, 0), f"no {part} dispatch in this run: {dict(calls)}"
         ttnn.synchronize_device(mesh_device)
         return outs
 
-    pushed, gathered = run(push=True), run(push=False)
+    sent, gathered = run(dispatch=True), run(dispatch=False)
     for key in gathered:
         start, i = key
-        assert torch.equal(pushed[key], gathered[key]), (
-            f"layer {i} ({PUSH_LAYERS_INDEXER_TYPES[i]}), chunk at {start}: pushed output differs from gathered; "
-            f"{comp_pcc(gathered[key].float(), pushed[key].float())[1]}"
+        assert torch.equal(sent[key], gathered[key]), (
+            f"layer {i} ({DISPATCH_LAYERS_INDEXER_TYPES[i]}), chunk at {start}: dispatched output differs from "
+            "gathered; "
+            f"{comp_pcc(gathered[key].float(), sent[key].float())[1]}"
         )
-    logger.info(f"[{variant.name}] push across {num_layers} layers x {seq_len // chunk} chunks: bit-exact vs gather")
+    logger.info(
+        f"[{variant.name}] dispatch across {num_layers} layers x {seq_len // chunk} chunks: bit-exact vs gather"
+    )
 
 
 def _chunked_cases():
@@ -1324,6 +1335,13 @@ SPARSE_SP1_MESH_CASES = [
         )
         for variant_name in SPARSE_VARIANTS
     ],
+    pytest.param(
+        "glm_5_3",
+        (4, 4),
+        torus_xy_device_params(worker_l1_size=_worker_l1_size()),
+        marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+        id="glm_5_3-shape-xy4-sp1",
+    ),
 ]
 
 
@@ -1372,7 +1390,15 @@ def test_sparse_mla_chunked_sp_axis_1(
 # test_sparse_mla_determinism.py owns at production shapes (8x4 and the 4x4 stage). The rest are GLM's alone:
 # indexer reuse needs a shared indexer layer, and kv_only and rotated run GLM only at SP on axis 0 too.
 SPARSE_SP1_CASES = {
-    "glm_5_3": ("accuracy", "determinism", "indexer_reuse", "kv_only", "pad_overflow", "rotated"),
+    "glm_5_3": (
+        "accuracy",
+        "determinism",
+        "indexer_reuse",
+        "indexer_reuse_dispatch_off",
+        "kv_only",
+        "pad_overflow",
+        "rotated",
+    ),
     "kimi_k3_1": ("accuracy", "pad_overflow"),
 }
 
@@ -1389,7 +1415,7 @@ SPARSE_SP1_CASES = {
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_sparse_mla_sp_axis_1(
-    mesh_device, device_params, case, variant, config_only, ds_layer, ds_checkpoint, ds_repo, ds_input
+    mesh_device, device_params, case, variant, config_only, ds_layer, ds_checkpoint, ds_repo, ds_input, monkeypatch
 ):
     seq_len, chunk, fmt = 5120, 1024, SPARSE_MAIN_KV_FORMAT[variant.name]
     topology = per_axis_topology(device_params["fabric_config"])
@@ -1399,6 +1425,11 @@ def test_sparse_mla_sp_axis_1(
     elif case == "determinism":
         run_sparse_mla_determinism_case(variant, config_only, mesh_device, seq_len, 3, topology, *ds, sp_axis=1)
     elif case == "indexer_reuse":
+        run_sparse_mla_indexer_reuse_case(variant, config_only, mesh_device, seq_len, device_params, *ds, sp_axis=1)
+    elif case == "indexer_reuse_dispatch_off":
+        # The same compute-vs-inject check with shared layers gathering the whole prefix instead of receiving it
+        # through sparse_kv_dispatch, which isolates the dispatch on meshes that enable it.
+        monkeypatch.setattr(mla_module, "sparse_kv_dispatch_supported", lambda *_: False)
         run_sparse_mla_indexer_reuse_case(variant, config_only, mesh_device, seq_len, device_params, *ds, sp_axis=1)
     elif case == "kv_only":
         run_sparse_mla_kv_only_case(variant, config_only, mesh_device, seq_len, chunk, fmt, *ds, sp_axis=1)
