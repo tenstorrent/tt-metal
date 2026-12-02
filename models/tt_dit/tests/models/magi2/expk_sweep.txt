@@ -1,0 +1,1 @@
+wcost=0/wcost=6/wcost=9/nb=2+il=1/nb=2+il=1+wcost=6/nb=2+wcost=6/nb=2+il=1+wcost=9

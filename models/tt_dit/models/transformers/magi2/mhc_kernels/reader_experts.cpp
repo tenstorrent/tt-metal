@@ -1,0 +1,119 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// MAGI-2 expert-parallel routed experts (expert_kernel.py), reader. Reads the per-expert counts, deals the work
+// (experts_plan.hpp) and writes this core's units into the plan page; then per unit (expert g, rows row0 ...):
+// hidden block 0's weights, the unit's x rows (gathered by x_row_index, one tile-row of 32 row-major rows per push),
+// then hidden blocks 1 .. EX_J - 1. A hidden block is EX_NB hidden tiles: the gate/up tiles [EX_DT k][2 * EX_NB]
+// (gate and up interleaved per hidden tile) and the down tiles [EX_NB][EX_DT], each contiguous in its tensor.
+
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/circular_buffer.h"
+#include "api/core_local_mem.h"
+#include "api/tensor/noc_traits.h"
+#include "api/debug/assert.h"
+#include "experts_plan.hpp"
+
+void kernel_main() {
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t idx_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t counts_addr = get_common_arg_val<uint32_t>(2);
+    const uint32_t gu_addr = get_common_arg_val<uint32_t>(3);
+    const uint32_t dn_addr = get_common_arg_val<uint32_t>(4);
+
+    constexpr uint32_t cb_xrm = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_gu = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_dn = get_compile_time_arg_val(2);
+    constexpr uint32_t cb_plan = get_compile_time_arg_val(3);
+    constexpr uint32_t cb_cnt = get_compile_time_arg_val(4);
+    constexpr uint32_t cb_idx = get_compile_time_arg_val(5);
+    constexpr auto x_args = TensorAccessorArgs<6>();
+    constexpr auto idx_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+    constexpr auto cnt_args = TensorAccessorArgs<idx_args.next_compile_time_args_offset()>();
+    constexpr auto gu_args = TensorAccessorArgs<cnt_args.next_compile_time_args_offset()>();
+    constexpr auto dn_args = TensorAccessorArgs<gu_args.next_compile_time_args_offset()>();
+
+    constexpr uint32_t ROW_BYTES = EX_DT * 32 * 2;  // one bf16 row of x / y
+    constexpr uint32_t TILE_BYTES = 32 * 32 * 2;
+    constexpr uint32_t GU_TILES = EX_DT * 2 * EX_NB;
+    constexpr uint32_t DN_TILES = EX_NB * EX_DT;
+    constexpr uint32_t HT = EX_NB * EX_J;  // hidden tiles
+
+    const auto x_acc = TensorAccessor(x_args, x_addr, ROW_BYTES);
+    const auto idx_acc = TensorAccessor(idx_args, idx_addr, EX_IDX_BYTES);
+    const auto cnt_acc = TensorAccessor(cnt_args, counts_addr, EX_G * 4);
+    const auto gu_acc = TensorAccessor(gu_args, gu_addr, TILE_BYTES);
+    const auto dn_acc = TensorAccessor(dn_args, dn_addr, TILE_BYTES);
+
+    Noc noc;
+    CircularBuffer cbx(cb_xrm), cbgu(cb_gu), cbdn(cb_dn), cbplan(cb_plan), cbcnt(cb_cnt), cbidx(cb_idx);
+
+    // counts -> plan
+    cbcnt.reserve_back(1);
+    const uint32_t cnt_l1 = cbcnt.get_write_ptr();
+    noc.async_read(cnt_acc, CoreLocalMem<uint32_t>(cnt_l1), EX_G * 4, {.page_id = 0}, {});
+    noc.async_read_barrier();
+    volatile tt_l1_ptr uint32_t* counts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_l1);
+
+    const uint32_t me = get_absolute_logical_x() * EX_GRID_Y + get_absolute_logical_y();
+    cbplan.reserve_back(1);
+    volatile tt_l1_ptr uint32_t* plan = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_write_ptr());
+    const uint32_t units = experts_plan::make_plan(counts, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, me, plan + 1);
+    ASSERT(units <= EX_PLAN_CAP);
+    plan[0] = units;
+    cbplan.push_back(1);
+
+    cbidx.reserve_back(1);
+    const uint32_t idx_l1 = cbidx.get_write_ptr();
+
+    auto read_block = [&](uint32_t g, uint32_t j) {
+        cbgu.reserve_back(GU_TILES);
+        const uint32_t gu_page = (g * EX_J + j) * GU_TILES;
+        for (uint32_t i = 0; i < GU_TILES; ++i) {
+            noc.async_read(gu_acc, cbgu, TILE_BYTES, {.page_id = gu_page + i}, {.offset_bytes = i * TILE_BYTES});
+        }
+        cbdn.reserve_back(DN_TILES);
+        const uint32_t dn_page = (g * HT + j * EX_NB) * EX_DT;
+        for (uint32_t i = 0; i < DN_TILES; ++i) {
+            noc.async_read(dn_acc, cbdn, TILE_BYTES, {.page_id = dn_page + i}, {.offset_bytes = i * TILE_BYTES});
+        }
+        noc.async_read_barrier();
+        cbgu.push_back(GU_TILES);
+        cbdn.push_back(DN_TILES);
+    };
+
+    for (uint32_t u = 0; u < units; ++u) {
+        volatile tt_l1_ptr uint32_t* unit = plan + 1 + u * experts_plan::kUnitWords;
+        const uint32_t g = unit[0], row0 = unit[1], mt = unit[2], rows = unit[3];
+        read_block(g, 0);
+        // this unit's x row ids: entries g * n + row0 ... (+ rows), read from a 64-byte aligned start
+        const uint32_t first_byte = (g * EX_N + row0) * 4;
+        const uint32_t start = first_byte & ~63u;
+        uint32_t nbytes = (first_byte - start + rows * 4 + 63) & ~63u;
+        if (start + nbytes > EX_IDX_BYTES) {
+            nbytes = EX_IDX_BYTES - start;
+        }
+        noc.async_read(idx_acc, CoreLocalMem<uint32_t>(idx_l1), nbytes, {.page_id = 0, .offset_bytes = start}, {});
+        noc.async_read_barrier();
+        volatile tt_l1_ptr uint32_t* ids =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1 + (first_byte - start));
+        for (uint32_t m = 0; m < mt; ++m) {
+            cbx.reserve_back(EX_DT);
+            const uint32_t l1 = cbx.get_write_ptr();
+            const uint32_t left = rows - m * 32;
+            const uint32_t valid = left < 32 ? left : 32;
+            for (uint32_t r = 0; r < valid; ++r) {
+                noc.async_read(
+                    x_acc, CoreLocalMem<uint32_t>(l1 + r * ROW_BYTES), ROW_BYTES, {.page_id = ids[m * 32 + r]}, {});
+            }
+            noc.async_read_barrier();
+            cbx.push_back(EX_DT);
+        }
+        for (uint32_t j = 1; j < EX_J; ++j) {
+            read_block(g, j);
+        }
+    }
+}

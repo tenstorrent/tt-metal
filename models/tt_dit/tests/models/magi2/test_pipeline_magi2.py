@@ -325,6 +325,16 @@ def test_preview_pass_time(mesh_device):
         # fused matmul + reduce-scatter for the row-parallel linears (opt-in MAGI2_MMRS; left at its default after)
         switches["mmrs"] = (lambda on: layers_magi2.MMRS.update(on=on), lambda: layers_magi2.MMRS["on"])
         switches["moeheads"] = (lambda on: tm_mod.MOE_HEADS.update(on=on), lambda: tm_mod.MOE_HEADS["on"])
+        switches["cclhyper"] = (lambda on: layers_magi2.CCL_HYPER.update(on=on), lambda: layers_magi2.CCL_HYPER["on"])
+
+        def _set_expk(on):  # expert-parallel routed experts kernel vs the fused op; one path's weights in DRAM
+            tm_mod.EXPERT_KERNEL.update(on=on)
+            tm_mod.COMBINE_KERNEL.update(on=on)
+            for m in _moes(model):
+                m._drop_fused()
+
+        switches["expk"] = (_set_expk, lambda: [tm_mod.EXPERT_KERNEL["on"], tm_mod.COMBINE_KERNEL["on"]])
+        switches["combk"] = (lambda on: tm_mod.COMBINE_KERNEL.update(on=on), lambda: tm_mod.COMBINE_KERNEL["on"])
         group23 = [switches[k] for k in ("a2a", "moekcat", "roperot", "moeheads")]
         switches["a23"] = (lambda on: [s(on) for s, _ in group23], lambda: [e() for _, e in group23])
         from models.tt_dit.models.transformers.magi2 import mhc_mix as mix_mod
@@ -338,10 +348,14 @@ def test_preview_pass_time(mesh_device):
                 tm_mod.LAYERFUSE.update(on=on)
 
         a21_state = lambda: (mix_mod.MIX["mode"], sorted(mix_mod._BAD_MODES), dict(tm_mod.LAYERFUSE))  # noqa: E731
-        switches["a21"] = (_a21, a21_state)
+        switches["a21"] = (lambda on: _a21(on, mix=False), a21_state)  # lossless set (mix mode stays 0)
         switches["mixonly"] = (lambda on: (_a21(False, mix=False), _a21(on, fuse=False)), a21_state)
         # the lossless a21 changes (MAGI2_LAYERFUSE: mhc_stats, mhc_post_stats, head permutes), mix mode as set (0)
         switches["mixfpu"] = (lambda on: _a21(on, mix=False), a21_state)
+        # mhc_coef + mhc_hres (the others on); each stays off if its first-call bitwise self-check failed
+        switches["coef"] = (lambda on: (_a21(True, mix=False), tm_mod.LAYERFUSE.update(
+            coef=on and tm_mod._COEF_CHECKED.get("ok", True) and all(tm_mod._COEF_CHECKED.values()),
+            hres=on and all(tm_mod._HRES_CHECKED.values()))), a21_state)  # fmt: skip
         # mhc_post_stats alone (the others on)
         switches["layerfuse"] = (lambda on: (_a21(True, mix=False), tm_mod.LAYERFUSE.update(post=on)), a21_state)
         # SDPA chunk sizes (MAGI2_AB=sdpa_q64k256+...): off = the current config, on = q / k chunks as named
