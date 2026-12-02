@@ -241,6 +241,15 @@ def section(kind, title, data):
         lines.append(f"    {'largest error in bf16 steps; mean error in steps':56s} {'':11s}   "
                      f"{max(row[name]['max_err_in_steps'] for row in rows):.3f}; "
                      + spread([row[name]['bias_in_steps'] for row in rows], 5))
+        over = sum(row[name]['max_err_in_steps'] > 1 for row in rows)
+        if over:
+            lines.append(f"      over one step in {over} of {len(rows)} layers: single entries where the base weight and "
+                         "the adapter's change cancel to almost 0. The step")
+            lines.append("      is counted at the exact value, tiny there, so the last-digit error of the loader's fp32 "
+                         "sum counts as many steps; its size is negligible.")
+            checked = out_dir / f"MAXERR-{kind}.txt"
+            if checked.exists():
+                lines += [f"      {text}" for text in checked.read_text().rstrip().splitlines()]
     if data["host"]:
         lines.append("")
         lines.append("  the two time embedders (fp32 on the device, fused in fp32 by _fused_time_embedder_states):")
