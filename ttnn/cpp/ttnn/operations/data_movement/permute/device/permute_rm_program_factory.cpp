@@ -180,8 +180,7 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreBlocke
     uint32_t w_block_size = constants::TILE_WIDTH;
     uint32_t input_cb_page_size = w_block_size * input_tensor.element_size();
 
-    tt::DataFormat cb_data_format_output =
-        bit_exact_compute_format(tt::tt_metal::cb_dataformat_for(output_tensor.dtype()), arch);
+    tt::DataFormat cb_data_format_output = tt::tt_metal::cb_dataformat_for(output_tensor.dtype());
     uint32_t x_block_size = constants::TILE_HEIGHT;
     uint32_t output_cb_page_size = x_block_size * input_tensor.element_size();
 

@@ -20,6 +20,7 @@ from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
 )
 from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
     assert_exact,
+    bfloat16_with_special_bits,
     block_shards,
     contiguous_1d_shards,
     full_range_input,
@@ -1109,9 +1110,9 @@ def test_permute_rm_into_height_shards_with_unaligned_rows(device):
     assert_equal(x.permute(1, 0, 2, 3), ttnn.to_torch(output))
 
 
-def _skip_bfloat16_on_quasar(dtype):
-    if dtype == ttnn.bfloat16 and is_quasar():
-        pytest.skip("Quasar keeps BFLOAT16 on SrcA in these kernels; NaN and -0.0 there are unverified (#67719)")
+def _quasar_bfloat16(dtype):
+    """Quasar keeps BFLOAT16 on SrcA in these kernels, which loses NaN and -0.0 (#67719)."""
+    return dtype == ttnn.bfloat16 and is_quasar()
 
 
 # ROW_MAJOR block shards one row high on two or more shard columns: transpose stages them through interleaved memory
@@ -1121,34 +1122,34 @@ def _skip_bfloat16_on_quasar(dtype):
 @pytest.mark.parametrize("rows", [2, 3, 4])
 @pytest.mark.parametrize("shard_h", [1, 2], ids=["one_row_shard", "two_row_shard"])
 def test_transpose_wh_rm_into_block_shard_rows(device, shard_h, rows, shard_cols, dtype):
-    _skip_bfloat16_on_quasar(dtype)
+    special = not _quasar_bfloat16(dtype)
     out_rows = rows * shard_h
-    x = full_range_input([1, 1, 16 * shard_cols, out_rows], dtype)
+    x = full_range_input([1, 1, 16 * shard_cols, out_rows], dtype, nan=special)
     t = ttnn.from_torch(x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
 
     output = ttnn.transpose(t, -2, -1, memory_config=block_shards((shard_h, 16), rows, shard_cols))
 
-    assert_exact(x.transpose(-2, -1), ttnn.to_torch(output))
+    assert_exact(x.transpose(-2, -1), ttnn.to_torch(output), signed_zeros=special)
 
 
 @pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
 def test_transpose_wh_rm_into_folded_nd_shard_rows(device, dtype):
-    _skip_bfloat16_on_quasar(dtype)
+    special = not _quasar_bfloat16(dtype)
     # [1, 1, 1, 16] ND shards of 64-wide rows fold the same way as a one-row BLOCK shard.
     config = contiguous_1d_shards([1, 1, 1, 16], num_cores=4)
-    x = full_range_input([1, 1, 64, 16], dtype)
+    x = full_range_input([1, 1, 64, 16], dtype, nan=special)
     t = ttnn.from_torch(x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
 
     output = ttnn.transpose(t, -2, -1, memory_config=config)
 
     assert output.memory_config() == config, "transpose changed the requested output configuration"
-    assert_exact(x.transpose(-2, -1), ttnn.to_torch(output))
+    assert_exact(x.transpose(-2, -1), ttnn.to_torch(output), signed_zeros=special)
 
 
 @pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
 def test_permute_rm_from_folded_nd_shard_rows(device, dtype):
-    _skip_bfloat16_on_quasar(dtype)
-    x = full_range_input([1, 1, 16, 64], dtype)
+    special = not _quasar_bfloat16(dtype)
+    x = full_range_input([1, 1, 16, 64], dtype, nan=special)
     t = ttnn.from_torch(
         x,
         dtype=dtype,
@@ -1159,7 +1160,7 @@ def test_permute_rm_from_folded_nd_shard_rows(device, dtype):
 
     output = ttnn.permute(t, (0, 1, 3, 2), memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
-    assert_exact(x.permute(0, 1, 3, 2), ttnn.to_torch(output))
+    assert_exact(x.permute(0, 1, 3, 2), ttnn.to_torch(output), signed_zeros=special)
 
 
 # Permutations that reach each compute kernel of permute.
@@ -1198,12 +1199,12 @@ def test_permute_int8_min_value(device, layout, shape, dims):
 
 # BFLOAT16 NaN and -0.0 regression (#67719): the compute kernels turned NaN into inf and -0.0 into +0.0. The output
 # is converted to ROW_MAJOR on the host, since a device untilize would change them again.
+@pytest.mark.skipif(
+    is_quasar(), reason="Quasar keeps BFLOAT16 on SrcA in these kernels; NaN and -0.0 there are unverified (#67719)"
+)
 @pytest.mark.parametrize("layout, shape, dims", _COMPUTE_KERNEL_ROUTES)
 def test_permute_bfloat16_keeps_bits(device, layout, shape, dims):
-    _skip_bfloat16_on_quasar(ttnn.bfloat16)
-    x = full_range_input(shape, ttnn.bfloat16)
-    # full_range_input already holds a canonical NaN and -0.0; add NaNs with other sign and payload bits.
-    x.view(-1)[5:7] = torch.tensor([0xFFC1, 0x7F81], dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    x = bfloat16_with_special_bits(shape)
     t = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=layout, device=device)
 
     got = ttnn.to_torch(ttnn.from_device(ttnn.permute(t, dims)).to(ttnn.ROW_MAJOR_LAYOUT))

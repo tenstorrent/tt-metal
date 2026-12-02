@@ -9,7 +9,7 @@ import ttnn
 from tt_py_test_utils_common.utility_functions import is_quasar
 from tests.ttnn.utils_for_testing import assert_equal, assert_with_pcc
 from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
-    full_range_input,
+    bfloat16_with_special_bits,
     height_sharded_l1_config,
     int8_with_min_value,
 )
@@ -82,15 +82,14 @@ def test_transpose_wh_int8_min_value(device, shape, layout, num_shard_cores):
     assert torch.equal(got, x.transpose(-2, -1))
 
 
-# BFLOAT16 NaN and -0.0 regression: the compute kernels turned NaN into inf and -0.0 into +0.0. The output
+# BFLOAT16 NaN and -0.0 regression (#67719): the compute kernels turned NaN into inf and -0.0 into +0.0. The output
 # is converted to ROW_MAJOR on the host, since a device untilize would change them again.
+@pytest.mark.skipif(
+    is_quasar(), reason="Quasar keeps BFLOAT16 on SrcA in these kernels; NaN and -0.0 there are unverified (#67719)"
+)
 @pytest.mark.parametrize("shape, layout, num_shard_cores", _WH_FACTORY_ROUTES)
 def test_transpose_wh_bfloat16_keeps_bits(device, shape, layout, num_shard_cores):
-    if is_quasar():
-        pytest.skip("Quasar keeps BFLOAT16 on SrcA in these kernels; NaN and -0.0 there are unverified (#67719)")
-    x = full_range_input(shape, ttnn.bfloat16)
-    # full_range_input already holds a canonical NaN and -0.0; add NaNs with other sign and payload bits.
-    x.view(-1)[5:7] = torch.tensor([0xFFC1, 0x7F81], dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    x = bfloat16_with_special_bits(shape)
     in_config = out_config = ttnn.DRAM_MEMORY_CONFIG
     if num_shard_cores is not None:
         in_config = height_sharded_l1_config(shape, num_shard_cores)
