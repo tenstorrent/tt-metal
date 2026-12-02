@@ -142,6 +142,22 @@ def test_ff_up_and_qkv_flags(monkeypatch, adaln_curve, value, expected):
     assert attention.mm_compute_kernel_config.math_fidelity == HIFI2
 
 
+def test_a_pruned_checkpoint_without_its_speed_defaults_runs_like_a_full_one(monkeypatch):
+    """`pruned_speed_defaults` False: ACCURATE pins and HiFi2 on the to_qkv, FF up and ring attention matmuls on
+    Blackhole, and the flags still move each."""
+    for flag in (AGMM_MODE_FLAG, FF_UP_FLAG, QKV_FLAG, SDPA_FLAG):
+        monkeypatch.delenv(flag, raising=False)
+    on_blackhole = dict(adaln_curve=True, grid=BLACKHOLE, sizes=DIT, ffn_dim=DIT_FFN_DIM)
+    block, attn, ff = _block(monkeypatch, pruned_speed_defaults=False, **on_blackhole)
+    assert attn["agmm_mode"] == AgmmMode.ACCURATE and block._ff1_pins is None
+    assert attn["sdpa_matmul_fidelity"] is None
+    assert ff["ff1_compute_kernel_config"].math_fidelity == attn["qkv_matmul_fidelity"] == HIFI2
+    monkeypatch.setenv(AGMM_MODE_FLAG, "balanced")
+    monkeypatch.setenv(QKV_FLAG, "lofi")
+    _, attn, _ = _block(monkeypatch, pruned_speed_defaults=False, **on_blackhole)
+    assert attn["agmm_mode"] == AgmmMode.BALANCED and attn["qkv_matmul_fidelity"] == LOFI
+
+
 def test_ff_up_and_qkv_default_off_blackhole(monkeypatch):
     """Off Blackhole a pruned checkpoint keeps both at HiFi2: LoFi was checked on Blackhole only."""
     for flag in (FF_UP_FLAG, QKV_FLAG):

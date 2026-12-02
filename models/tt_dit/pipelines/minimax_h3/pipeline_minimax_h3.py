@@ -162,6 +162,7 @@ from .policy import (
     MINIMAX_H3_SERVED_REFERENCE_RESIZE_MODE,
     MINIMAX_H3_STEP_CACHE_DEFAULTS,
     MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS,
+    PRUNED_SPEED_DEFAULTS_OFF,
     REFINE_STEPS_ENV,
     SOL_DEFAULT_ON_REF,
     SOL_DEFAULT_ON_T2VA,
@@ -2047,6 +2048,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             kv_gather_capacity=self.kv_gather_capacity,
             dynamic_length=self.dynamic_length,
             agmm_mode=self.agmm_mode,
+            pruned_speed_defaults=self.transformer_file is None
+            or self.transformer_file.stem not in PRUNED_SPEED_DEFAULTS_OFF,
             ff1_output_dtype=self.ff1_output_dtype,
             vsa_config=self.vsa_config,
         )

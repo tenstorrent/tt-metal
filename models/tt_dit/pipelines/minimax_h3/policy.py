@@ -130,6 +130,12 @@ EROS_MAX_V1_TURBO = "3b00e4c4ffc1176d81f07b8ff9e317ed82676bf7adbc36359b99a064c6e
 _MYSTIC_FUSES = (EROS_MAX_V1_TURBO_MYSTIC, EROS_MAX_V1_TURBO_MYSTIC_025)
 SOL_DEFAULT_ON_WEIGHTS = {"v1t": (), "v1tm": _MYSTIC_FUSES, "v1tm025": _MYSTIC_FUSES}
 
+#: File stems of pruned checkpoints that leave the pruned speed defaults (the BALANCED all-gather pins and the LoFi
+#: to_qkv, FF up and ring attention matmuls) unless their flags ask. Turbo (`v1t`): fed the start and step noise of
+#: ComfyUI's own fp32 run of the file (one scene, one seed, 448x256, 8 LCM forwards), the device's first forward
+#: matches that run at PCC 0.9947 and its final latent at 0.9987 without them, against 0.952 and 0.688 with them.
+PRUNED_SPEED_DEFAULTS_OFF = ("v1t",)
+
 #: The default on a ref2va pipeline, which serves text, image and reference jobs: per weights, the longest clip
 #: (frames) of each job kind and denoise step count that runs Sol-Attn with `H3_SOL_ATTN` unset. A job with no entry
 #: runs dense. An entry is a quality verdict of that job on that pipeline: VBench not under dense, a side-by-side

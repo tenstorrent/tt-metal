@@ -8,6 +8,7 @@ no device."""
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -304,6 +305,22 @@ def test_the_steps_a_lowres_stage_leaves_are_not_a_listed_t2va_job(monkeypatch, 
 )
 def test_the_sol_default_is_keyed_by_the_job_kinds_that_were_judged(reference_kinds, keyframe_anchors, kind):
     assert sol_ref_job_kind(reference_kinds, keyframe_anchors) == kind
+
+
+@pytest.mark.parametrize(
+    ("file", "expected"),
+    [
+        ("/models/v1/v1t.safetensors", False),  # Turbo itself: a full checkpoint's pins and matmul fidelities
+        ("/models/v1/v1tm.safetensors", True),
+        ("/models/v1/v1tm025.safetensors", True),
+        (None, True),
+    ],
+)
+def test_only_the_turbo_file_is_built_without_the_pruned_speed_defaults(monkeypatch, file, expected):
+    pipeline = MagicMock(transformer_file=file and Path(file), _adaln_t_table=None)
+    pipeline.transformer_config = {"patch_size": [1, 2, 2], "num_layers": 1}
+    monkeypatch.setattr(pm, "MiniMaxH3Transformer3DModel", lambda **kwargs: kwargs)
+    assert MiniMaxH3Pipeline._build_transformer(pipeline)["pruned_speed_defaults"] is expected
 
 
 def _sparse_steps(pipeline, kind, num_frames, steps):
