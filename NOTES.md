@@ -108,3 +108,28 @@ Read this section first; the ones above are history.
   now the text cell's anchor, and the chat agent's live reading on f202 (0.16/0.13, main 0.14/0.13), which matches arm b.
 - Follow-ups for the hand-off: remove or re-list the per-job LoFi and one-dense-step tables' LightX2V entries now unused by
   default; streaming_pipeline.py:69-70 expects shift 6 for "h3-r2v-turbo4" while the vendor documents no ref2v v1.0 768p shift.
+
+## State at 02:05 PST 12-02 (run 4116, later)
+- Ponytail lane (opus subagents; verdicts in `tt-project/state/runs/4116/ponytail/verdicts.md`): the fix e1d48ddcc360 got
+  `block` (the three tables it empties, `SOL_ONE_DENSE_STEP_IMAGE` and `RING_MATMUL_LOFI_IMAGE/_TEXT`, stayed with all their
+  plumbing; "land it as the very next commit"), the shift 1ddab4082a26 got `block` (the ref2v 4-step v1.0 768p file left at 12).
+- Shift amended: branch `...-hedgehog-shift` = 81d383b479ef + f9ccc0d054c6 (65 added lines; the ref2v file is listed at 6).
+  On the base `5 failed, 11 passed`; on the head `23 passed`; `ttp checks --target origin/ltx-rt` passed on f9ccc0d054c6
+  (runs/4116/checks-f9ccc0d054c6.json).
+- Cleanup commit: branch `...-hedgehog-clean` = e1d48ddcc360 + c40ae99126ee (45 added, 347 deleted, 10 files): the three empty
+  tables and what they fed are gone (`set_ring_matmul_lofi`, the trace-key flag, `warm_lofi`, the LoFi warm-up requests, the
+  one-dense-step rule for image jobs, their tests). No job changes. Tests: test_sol_schedule, test_trace_release,
+  test_lowres_steps, test_h3_audio_ccl_preparation, test_minimax_h3_shape_cache pass; `ttp checks` passed on c40ae99126ee
+  (runs/4116/checks-c40ae99126ee.json); ponytail lane: pass, no findings. e1d48ddcc360 stays unchanged as the fix.
+- Cleanup device run: chain j5 (detached as chain1131-j5b), label lx.clean, the same two clips on c40ae99126ee with no switch
+  (tree copy `/home/smarton/fasth3/data/t1131/tree-c40ae99126ee`). `after-j5.sh` (detached as after-j5b) prints its records
+  beside lx.fix's, says whether latents, picture and sound are the same bytes, and runs the looks into
+  `.../lightx2v-static/clean-s44/` and `clean-s42/`. The driver now also records `sdpa_matmul_fidelity_built` (root commit
+  eab8e80a209d); on the cleanup head `ring_matmul_lofi` is derived from it, since `_ring_matmul_lofi` is gone.
+- Landing order: e1d48ddcc360 (after job 123's records and sheets), then c40ae99126ee (after j5), then f9ccc0d054c6 alone,
+  each rebased onto the tip if it moved, each with a `landed:` note.
+- Update of 01:42 PST (order o423, message id 2377): the variants come off the park for three things that belong to other
+  tasks; nothing changes here. For the variant task: on LightX2V the LoFi ring matmuls about triple the still-background
+  change and the Sol sparse steps about double it; the pruned 10Eros checkpoints run LoFi (transformer_block_minimax_h3.py)
+  and Sol steps by default. Measured on LightX2V only.
+- Drift check of 01:44 PST (3 files outside the spec's paths): they are the cleanup's, on the -clean branch only.
