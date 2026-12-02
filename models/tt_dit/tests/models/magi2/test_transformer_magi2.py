@@ -590,6 +590,192 @@ def test_mhc_mix(mesh_device, post, mode):
 
 @GALAXY
 @pytest.mark.timeout(900)
+def test_mhc_mix_fpu_exact(mesh_device):
+    """Mix mode 2 (exact FPU products, mode 0's SFPU adds) against mode 0, bitwise, on the model's calls (pre: h_pre in
+    columns 0-3 of a 24-wide coefficient tensor; post: h_res [T, 16] + h_post at columns 4-7 of it) at the pass's and the
+    batched-CFG rows, with stream values over a wide range (and some zeros). Logs both times."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix
+
+    gen = torch.Generator().manual_seed(81)
+    c, n = tm.HIDDEN, tm.MHC_STREAMS
+    results = {}
+    for t in (928, 1856):
+        x = torch.randn(t, n * c, generator=gen) * torch.exp(torch.randn(t, 1, generator=gen) * 3)
+        x[:, :64] = 0.0
+        y = torch.randn(t, c, generator=gen) * 4
+        hp = torch.rand(t, 2 * n + n * n, generator=gen) * torch.tensor([1.0] * n + [2.0] * n + [1.0] * n * n)
+        res = torch.rand(t, n * n, generator=gen) ** 3
+
+        def dev(a):
+            return ttnn.from_torch(a.bfloat16().view(1, 1, *a.shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                   device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+        xd, yd, hpd, resd = dev(x), dev(y), dev(hp), dev(res)
+        cases = {
+            "pre": lambda m: mhc_mix(xd, hpd, n, mode=m, n_out=1),
+            "post": lambda m: mhc_mix(xd, resd, n, y=yd, post=hpd, mode=m, n_out=n, post_off=n),
+        }
+        for name, fn in cases.items():
+            outs, ms = {}, {}
+            for m in (0, 2):
+                outs[m] = ttnn.to_torch(fn(m), mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0)).float()
+                ttnn.synchronize_device(mesh_device)
+                t0 = time.time()
+                for _ in range(20):
+                    fn(m)
+                ttnn.synchronize_device(mesh_device)
+                ms[m] = round((time.time() - t0) * 50, 3)
+            a, b = outs[2], outs[0]
+            res_ = dict(value_equal=bool((a == b).all()), bits_differ=int((a.view(torch.int32) != b.view(torch.int32)).sum()),
+                        max_diff=float((a - b).abs().max()), ms_mode0=ms[0], ms_mode2=ms[2])  # fmt: skip
+            results[f"{name}[{t}]"] = res_
+            logger.info(f"MHC MIX FPU EXACT {name}[{t}]: {res_}")
+    # recorded only: mode 2 is not bit-identical (250941: up to 1 bf16 ulp on 64 / 1248 of 2.9M values), so opt-in
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+def test_mhc_mix_fpu_exact_heads(mesh_device):
+    """The MoE head split / merge tile permutation (heads_kernel.py) against reshape + permute (layers_magi2
+    split_heads / merge_heads), bitwise, at the pass's and the batched-CFG rows (3 local heads of 256). Logs times."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
+    from models.tt_dit.models.transformers.magi2.heads_kernel import permute_heads
+
+    gen = torch.Generator().manual_seed(83)
+    hl, d = 3, 256
+    results = {}
+    for r in (928, 1856):
+        x = torch.randn(1, 1, r, hl * d, generator=gen).bfloat16()
+        xd = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+        host = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()  # noqa: E731
+        split_k, split_t = permute_heads(xd, hl, True), lm.split_heads(xd, hl, d)
+        merge_k, merge_t = permute_heads(split_t, hl, False), lm.merge_heads(split_t)
+        ms = {}
+        for name, fn in (("split_kernel", lambda: permute_heads(xd, hl, True)), ("split_ttnn", lambda: lm.split_heads(xd, hl, d)),
+                         ("merge_kernel", lambda: permute_heads(split_t, hl, False)),
+                         ("merge_ttnn", lambda: lm.merge_heads(split_t))):  # fmt: skip
+            fn()
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.time()
+            for _ in range(20):
+                fn()
+            ttnn.synchronize_device(mesh_device)
+            ms[name] = round((time.time() - t0) * 50, 3)
+        res = dict(split_equal=bool((host(split_k) == host(split_t)).all()) and list(split_k.shape) == list(split_t.shape),
+                   merge_equal=bool((host(merge_k) == host(merge_t)).all()) and list(merge_k.shape) == list(merge_t.shape),
+                   merge_is_x=bool((host(merge_k) == x.float()).all()), ms=ms)  # fmt: skip
+        results[r] = res
+        logger.info(f"HEADS PERMUTE [{r} rows]: {res}")
+    for r, res in results.items():
+        assert res["split_equal"] and res["merge_equal"] and res["merge_is_x"], (r, res)
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+def test_mhc_mix_fpu_exact_stats(mesh_device):
+    """mhc_stats (the streams' row sum of squares + the mHC projection in one split-K pass) against fp64 and against the
+    ops it replaces (row_sumsq + the narrow matmul), at the pass's and the batched-CFG rows, one modality (phi
+    [12288, 24]) and three (phi [12288, 96]). Asserted: the sum of squares within 1e-6 of fp64 (row_sumsq's bar), the
+    projection's error (relative to sum |s| |phi|) no larger than 2x the matmul's + 1e-7. Logs both times."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
+    from models.tt_dit.models.transformers.magi2.mhc_stats import mhc_stats
+
+    gen = torch.Generator().manual_seed(82)
+    k = tm.HIDDEN * tm.MHC_STREAMS
+    compute = lm.hifi4(mesh_device)
+
+    def dev(a, dtype):
+        return ttnn.from_torch(a, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+    def host(a):
+        return ttnn.to_torch(ttnn.get_device_tensors(a)[0]).double()
+
+    results = {}
+    for t in (928, 1856):
+        s = (torch.randn(t, k, generator=gen) * torch.exp(torch.randn(t, 1, generator=gen))).bfloat16()
+        sd = dev(s.view(1, 1, t, k), ttnn.bfloat16)
+        for w in (24, 96):
+            phi = torch.randn(k, w, generator=gen) / 100
+            phid = dev(phi, ttnn.float32)
+            ss, p = mhc_stats(sd, phid)
+            ss_old, p_old = lm.row_sumsq(sd), lm.matmul(sd, phid, dtype=ttnn.float32, compute=compute)
+            s64 = s.double()
+            ss_ref = (s64**2).sum(-1)
+            p_ref, scale = s64 @ phi.double(), s64.abs() @ phi.double().abs()
+            got_ss, got_p = host(ss).reshape(-1)[:t], host(p).reshape(t, -1)[:, :w]
+            old_ss, old_p = host(ss_old).reshape(-1)[:t], host(p_old).reshape(t, -1)[:, :w]
+            ms = {}
+            for name, fn in (("fused", lambda: mhc_stats(sd, phid)),
+                             ("separate", lambda: (lm.row_sumsq(sd), lm.matmul(sd, phid, dtype=ttnn.float32,
+                                                                                compute=compute)))):  # fmt: skip
+                fn()
+                ttnn.synchronize_device(mesh_device)
+                t0 = time.time()
+                for _ in range(20):
+                    fn()
+                ttnn.synchronize_device(mesh_device)
+                ms[name] = round((time.time() - t0) * 50, 3)
+            r = dict(ss_rel=float(((got_ss - ss_ref).abs() / ss_ref).max()),
+                     ss_rel_old=float(((old_ss - ss_ref).abs() / ss_ref).max()),
+                     p_rel=float(((got_p - p_ref).abs() / scale).max()),
+                     p_rel_old=float(((old_p - p_ref).abs() / scale).max()),
+                     p_max_diff_vs_old=float((got_p - old_p).abs().max()), ms=ms)  # fmt: skip
+            results[f"{t}x{w}"] = r
+            logger.info(f"MHC STATS [{t} rows, W {w}]: {r}")
+
+            # the post mix + statistics of its output in one op, against mhc_mix (mode 0) + fp64 statistics
+            from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix
+            from models.tt_dit.models.transformers.magi2.mhc_stats import mhc_post_stats
+
+            n = tm.MHC_STREAMS
+            y = (torch.randn(t, k // n, generator=gen) * 2).bfloat16()
+            res = (torch.rand(t, n * n, generator=gen) ** 2).bfloat16()
+            hp = (torch.rand(t, 2 * n + n * n, generator=gen) * 2).bfloat16()
+            yd, resd, hpd = (dev(a.view(1, 1, *a.shape), ttnn.bfloat16) for a in (y, res, hp))
+            new, ss2, p2 = mhc_post_stats(sd, resd, yd, hpd, phid, post_off=n, n=n)
+            ref_new = mhc_mix(sd, resd, n, y=yd, post=hpd, mode=0, n_out=n, post_off=n)
+            got_new, exp_new = host(new).reshape(t, k), host(ref_new).reshape(t, k)
+            n64 = exp_new
+            ss_ref2, p_ref2, scale2 = (n64**2).sum(-1), n64 @ phi.double(), n64.abs() @ phi.double().abs()
+            got_ss2, got_p2 = host(ss2).reshape(-1)[:t], host(p2).reshape(t, -1)[:, :w]
+            ms = {}
+            for name, fn in (("post_stats", lambda: mhc_post_stats(sd, resd, yd, hpd, phid, post_off=n, n=n)),
+                             ("mix_then_stats", lambda: mhc_stats(mhc_mix(sd, resd, n, y=yd, post=hpd, n_out=n,
+                                                                          post_off=n), phid)),
+                             ("mix_mode0_sumsq_matmul", lambda: (lambda o: (lm.row_sumsq(o), lm.matmul(
+                                 o, phid, dtype=ttnn.float32, compute=compute)))(mhc_mix(
+                                 sd, resd, n, y=yd, post=hpd, mode=0, n_out=n, post_off=n)))):  # fmt: skip
+                fn()
+                ttnn.synchronize_device(mesh_device)
+                t0 = time.time()
+                for _ in range(20):
+                    fn()
+                ttnn.synchronize_device(mesh_device)
+                ms[name] = round((time.time() - t0) * 50, 3)
+            bad = (got_new != exp_new).view(t // 32, 32, n, k // n // 32, 32).any(-1).any(1)  # [row tile, stream, col tile]
+            r2 = dict(new_value_equal=bool((got_new == exp_new).all()), new_max_diff=float((got_new - exp_new).abs().max()),
+                      bad_tiles=int(bad.sum()), bad_row_tiles=bad.any(-1).any(-1).nonzero().flatten()[:12].tolist(),
+                      bad_col_tiles=bad.any(0).any(0).nonzero().flatten()[:12].tolist(),
+                      ss_rel=float(((got_ss2 - ss_ref2).abs() / ss_ref2).max()),
+                      p_rel=float(((got_p2 - p_ref2).abs() / scale2).max()), p_rel_old=r["p_rel_old"], ms=ms)  # fmt: skip
+            results[f"post_{t}x{w}"] = r2
+            logger.info(f"MHC POST STATS [{t} rows, W {w}]: {r2}")
+    for name, r in results.items():
+        assert r["ss_rel"] <= 1e-6, (name, r)
+        assert r["p_rel"] <= 2 * r["p_rel_old"] + 1e-7, (name, r)
+        assert r.get("new_value_equal", True), (name, r)
+
+
+@GALAXY
+@pytest.mark.timeout(900)
 @pytest.mark.parametrize("rows", [960, 1888])
 def test_mhc_determinism(mesh_device, rows):
     """The fused mixes and the fused Sinkhorn give bitwise the same output on every call and on every device (same
