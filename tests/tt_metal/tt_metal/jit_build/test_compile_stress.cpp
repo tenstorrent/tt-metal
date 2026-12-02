@@ -25,7 +25,7 @@
 //
 // Quasar rejects the legacy kernel API, so it builds each program from a Metal 2.0
 // ProgramSpec instead (see create_quasar_compile_stress_program). Run Quasar with
-// TT_METAL_COMPILE_STRESS_MOCK=0 TT_METAL_COMPILE_STRESS_ARCH=quasar on a simulator or device.
+// TT_METAL_COMPILE_STRESS_ARCH=quasar.
 //
 // Configuration (env vars):
 //   TT_METAL_COMPILE_STRESS_NUM_KERNELS     total kernels                 (default 1000)
@@ -114,14 +114,6 @@ bool use_mock_mode() {
     // queried from SetUp/TearDown/the test body.
     static const bool mock = tt::parse_env<std::uint32_t>("TT_METAL_COMPILE_STRESS_MOCK", 1) != 0;
     return mock;
-}
-
-// Reads only env vars, so it can run before any device work.
-void reject_compile_stress_mock_quasar() {
-    TT_FATAL(
-        !(use_mock_mode() && get_mock_arch_from_env() == tt::ARCH::QUASAR),
-        "mock Quasar JIT compile is a no-op (Program::compile returns early); set TT_METAL_COMPILE_STRESS_MOCK=0 "
-        "and run on a Quasar simulator or device");
 }
 
 constexpr std::string_view target_device_type_to_string(tt::TargetDevice t) noexcept {
@@ -298,13 +290,6 @@ void write_result_json(const std::string& path, const StressResult& r) {
 
 class CompileStressFixture : public MeshDispatchFixture {
 protected:
-    // Hides MeshDispatchFixture::SetUpTestSuite so the mock-Quasar check runs before
-    // the shared devices are created.
-    static void SetUpTestSuite() {
-        reject_compile_stress_mock_quasar();
-        MeshDispatchFixture::SetUpTestSuite();
-    }
-
     void SetUp() override {
         if (use_mock_mode()) {
             experimental::configure_mock_mode(
@@ -331,7 +316,7 @@ TEST_F(CompileStressFixture, DISABLED_TensixCompileStress) {
             "CompileStressFixture expects mock device; got target_type={}.",
             target_device_type_to_string(target));
     } else {
-        // Program::compile skips the JIT on Emule and mock Quasar, so those would time nothing.
+        // Program::compile skips the JIT on Emule, so it would time nothing.
         TT_FATAL(
             target == tt::TargetDevice::Silicon || target == tt::TargetDevice::Simulator,
             "CompileStressFixture real mode needs a silicon or simulator target; got target_type={}. "
