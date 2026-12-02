@@ -891,16 +891,20 @@ void FDMeshCommandQueue::finish_nolock(ttsl::Span<const SubDeviceId> sub_device_
 
 void FDMeshCommandQueue::finish(ttsl::Span<const SubDeviceId> sub_device_ids) {
     ZoneScopedN("FDMeshCommandQueue::finish");
-    auto lock = lock_api_function_();
-    this->finish_nolock(sub_device_ids);
-
     {
-        TTZoneScopedDN(RT_PROFILER, "RealtimeProfilerSyncCheck");
-        mesh_device_->impl().trigger_realtime_profiler_sync_check();
-    }
+        auto lock = lock_api_function_();
+        this->finish_nolock(sub_device_ids);
 
-    // Barrier across all active hosts of the mesh
-    active_distributed_context_->barrier();
+        {
+            TTZoneScopedDN(RT_PROFILER, "RealtimeProfilerSyncCheck");
+            mesh_device_->impl().trigger_realtime_profiler_sync_check();
+        }
+
+        // Barrier across all active hosts of the mesh
+        active_distributed_context_->barrier();
+    }
+    // Takes the API lock itself.
+    mesh_device_->impl().release_completed_workloads(*this);
 }
 
 bool FDMeshCommandQueue::write_shard_to_device(

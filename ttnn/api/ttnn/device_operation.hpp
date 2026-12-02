@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <tt-logger/tt-logger.hpp>
+#include <tt_stl/optional_reference.hpp>
 #include <tt_stl/overloaded.hpp>
 #include "ttnn/core.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -29,6 +30,7 @@
 #include <tt-metalium/experimental/inspector.hpp>
 #include <tt-metalium/experimental/program_preparation.hpp>
 #include <internal/graph_function_abort.hpp>
+#include <internal/mesh_device.hpp>
 #include <type_traits>
 #include "ttnn/mesh_device_operation_adapter.hpp"
 #include "ttnn/operation_concepts.hpp"
@@ -254,10 +256,10 @@ template <DeviceOperationWithMeshDeviceAdapter mesh_device_operation_t>
     record_to_command_list(operation_name, mesh_device, workload, programs, op_owned_resources);
 }
 
-// Returns whether `workload` was enqueued to a command queue: false when graph capture tracked it instead, or when it
+// Returns the command queue `workload` was enqueued to, if any: none when graph capture tracked it instead, or when it
 // was recorded into a command list.
 template <DeviceOperationWithMeshDeviceAdapter mesh_device_operation_t>
-bool enqueue_mesh_workload(
+ttsl::optional_reference<tt::tt_metal::distributed::MeshCommandQueue> enqueue_mesh_workload(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
     const typename mesh_device_operation_t::tensor_args_t& tensor_args,
     [[maybe_unused]] typename mesh_device_operation_t::tensor_return_value_t& tensor_return_value,
@@ -299,10 +301,10 @@ bool enqueue_mesh_workload(
     }
 
     if (mesh_device_operation_utils::track_workload(workload, mesh_device)) {
-        return false;
+        return std::nullopt;
     }
 
-    bool enqueued = false;
+    ttsl::optional_reference<tt::tt_metal::distributed::MeshCommandQueue> enqueued_to;
     if (is_recording_command_list()) [[unlikely]] {
         // A command list replays its workloads from the KERNEL_CONFIG window, so it cannot hold one that runs from a
         // kernel config buffer.
@@ -313,13 +315,11 @@ bool enqueue_mesh_workload(
         record_mesh_workload<mesh_device_operation_t>(
             operation_attributes, tensor_args, tensor_return_value, mesh_device, workload, spec_shared_variables);
     } else if (kernel_config_buffer != nullptr) {
-        tt::tt_metal::experimental::EnqueueMeshWorkload(
-            ttnn::core::current_mesh_command_queue(*mesh_device, cq_id), workload, *kernel_config_buffer, false);
-        enqueued = true;
+        enqueued_to = ttnn::core::current_mesh_command_queue(*mesh_device, cq_id);
+        tt::tt_metal::experimental::EnqueueMeshWorkload(*enqueued_to, workload, *kernel_config_buffer, false);
     } else {
-        tt::tt_metal::distributed::EnqueueMeshWorkload(
-            ttnn::core::current_mesh_command_queue(*mesh_device, cq_id), workload, false);
-        enqueued = true;
+        enqueued_to = ttnn::core::current_mesh_command_queue(*mesh_device, cq_id);
+        tt::tt_metal::distributed::EnqueueMeshWorkload(*enqueued_to, workload, false);
     }
 
     ttnn::graph::track_mesh_workload_execution(workload, mesh_device, runtime_id);
@@ -332,7 +332,7 @@ bool enqueue_mesh_workload(
         tensor_args,
         tensor_return_value,
         program_cache_hit);
-    return enqueued;
+    return enqueued_to;
 }
 
 // Dispatches `fn` to `program_factory` through either the `MeshWorkloadFactoryConcept` directly, or through the adapted
@@ -483,10 +483,11 @@ CachedProgramFactory create_mesh_workload(
     return std::move(*created);
 }
 
-// Creates the operation's mesh workload, passes it to `use_workload`, then caches it. Returns the workload when it is
-// not cached; the caller must keep it until the device has finished running it.
+// Helper for creating and caching a mesh workload. `use_workload` returns the command queue it enqueued the workload
+// to, if any; such a workload that is not cached is held until the device has finished it, as it owns what its program
+// factory allocated for it.
 template <DeviceOperationConcept mesh_device_operation_t, typename UseWorkload>
-std::optional<CachedProgramFactory> create_and_cache_mesh_workload(
+void create_and_cache_mesh_workload(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
     const typename mesh_device_operation_t::tensor_args_t& tensor_args,
     typename mesh_device_operation_t::tensor_return_value_t& tensor_return_value,
@@ -494,11 +495,19 @@ std::optional<CachedProgramFactory> create_and_cache_mesh_workload(
     tt::tt_metal::program_cache::detail::ProgramCache& program_cache,
     const ProgramCacheKey& program_key,
     const UseWorkload& use_workload) {
-    program_cache.release_completed();
+    // A NO_DISPATCH graph capture holds nothing, and the selected queue may not exist on this device.
+    if (!graph_capture_blocks_dispatch()) {
+        tt::tt_metal::internal::release_completed_workloads(
+            *mesh_device, ttnn::core::current_mesh_command_queue(*mesh_device));
+    }
     auto created = create_mesh_workload<mesh_device_operation_t>(
         operation_attributes, tensor_args, tensor_return_value, mesh_device);
+    ttsl::optional_reference<tt::tt_metal::distributed::MeshCommandQueue> enqueued_to;
     // Cached only after this use returns, so a use that throws leaves the cache unchanged.
-    visit_cached_workload<mesh_device_operation_t>(created, use_workload);
+    visit_cached_workload<mesh_device_operation_t>(
+        created, [&](tt::tt_metal::distributed::MeshWorkload& workload, const auto* spec_shared_variables) {
+            enqueued_to = use_workload(workload, spec_shared_variables);
+        });
 
     // Don't cache programs during NO_DISPATCH graph capture mode because
     // buffer addresses are invalid (address=0). Caching such programs would
@@ -507,16 +516,16 @@ std::optional<CachedProgramFactory> create_and_cache_mesh_workload(
     bool should_cache = program_cache.is_enabled() && !graph_capture_blocks_dispatch();
     if (should_cache) {
         program_cache.insert(program_key, std::move(created));
-        return std::nullopt;
+    } else if (enqueued_to.has_value()) {
+        tt::tt_metal::internal::hold_until_complete(*mesh_device, *enqueued_to, std::move(created));
     }
-    return created;
 }
 
 // Keep tracker-only context construction out of use_mesh_workload's
 // cache-hit instruction path. This wrapper is called only for a cache miss when
 // tracking was enabled at process startup.
 template <DeviceOperationConcept mesh_device_operation_t, typename UseWorkload>
-[[gnu::noinline]] std::optional<CachedProgramFactory> create_and_cache_mesh_workload_with_allocation_context(
+[[gnu::noinline]] void create_and_cache_mesh_workload_with_allocation_context(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
     const typename mesh_device_operation_t::tensor_args_t& tensor_args,
     typename mesh_device_operation_t::tensor_return_value_t& tensor_return_value,
@@ -531,7 +540,7 @@ template <DeviceOperationConcept mesh_device_operation_t, typename UseWorkload>
         alloc_ctx += " " + std::string(name) + "=" + value.to_string();
     }
     tt::tt_metal::AllocationContextGuard ctx_guard(alloc_ctx);
-    return create_and_cache_mesh_workload<mesh_device_operation_t>(
+    create_and_cache_mesh_workload<mesh_device_operation_t>(
         operation_attributes, tensor_args, tensor_return_value, mesh_device, program_cache, program_key, use_workload);
 }
 
@@ -577,10 +586,10 @@ ProgramCacheLookup look_up_program_cache(
 // Passes the operation's mesh workload to `use_workload`: on a hit, the cached workload with this invocation's runtime
 // arguments applied; on a miss, a newly created workload, which is cached once `use_workload` returns unless the
 // program cache is disabled or graph capture blocks dispatch. The second argument is the workload's shared variables
-// when a spec adapter built it, else nullptr. Returns the workload when it was not cached; the caller must keep it
-// until the device has finished running it.
+// when a spec adapter built it, else nullptr. `use_workload` returns the command queue the workload was enqueued to, if
+// any (see create_and_cache_mesh_workload).
 template <DeviceOperationWithMeshDeviceAdapter mesh_device_operation_t, typename UseWorkload>
-std::optional<CachedProgramFactory> use_mesh_workload(
+void use_mesh_workload(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
     const typename mesh_device_operation_t::tensor_args_t& tensor_args,
     typename mesh_device_operation_t::tensor_return_value_t& tensor_return_value,
@@ -591,10 +600,17 @@ std::optional<CachedProgramFactory> use_mesh_workload(
     if (lookup.hit) {
         use_cached_mesh_workload<mesh_device_operation_t>(
             operation_attributes, tensor_args, tensor_return_value, program_cache.get(lookup.key), use_workload);
-        return std::nullopt;
-    }
-    if (tt::tt_metal::trace_allocation_tracking_enabled()) [[unlikely]] {
-        return create_and_cache_mesh_workload_with_allocation_context<mesh_device_operation_t>(
+    } else if (tt::tt_metal::trace_allocation_tracking_enabled()) [[unlikely]] {
+        create_and_cache_mesh_workload_with_allocation_context<mesh_device_operation_t>(
+            operation_attributes,
+            tensor_args,
+            tensor_return_value,
+            mesh_device,
+            program_cache,
+            lookup.key,
+            use_workload);
+    } else {
+        create_and_cache_mesh_workload<mesh_device_operation_t>(
             operation_attributes,
             tensor_args,
             tensor_return_value,
@@ -603,23 +619,6 @@ std::optional<CachedProgramFactory> use_mesh_workload(
             lookup.key,
             use_workload);
     }
-    return create_and_cache_mesh_workload<mesh_device_operation_t>(
-        operation_attributes, tensor_args, tensor_return_value, mesh_device, program_cache, lookup.key, use_workload);
-}
-
-// Holds `uncached`, a workload just passed to enqueue_mesh_workload but not cached, until the device has finished it.
-// A workload that was not enqueued, or was enqueued during a trace capture, which cannot record an event, is destroyed
-// now.
-inline void hold_uncached_mesh_workload(
-    ttnn::MeshDevice& mesh_device, std::optional<CachedProgramFactory>&& uncached, bool enqueued) {
-    if (!uncached.has_value() || !enqueued) {
-        return;
-    }
-    auto& cq = ttnn::core::current_mesh_command_queue(mesh_device);
-    if (cq.trace_id().has_value()) {
-        return;
-    }
-    mesh_device.get_program_cache().hold_until_complete(cq.enqueue_record_event_to_host(), std::move(*uncached));
 }
 
 // Tells graph capture which program factory the operation used.
@@ -675,10 +674,9 @@ void launch_operation_with_adapter(
     log_operation<mesh_device_operation_t>(
         mesh_device->id(), operation_attributes, tensor_args, lookup.key.hash, lookup.hit);
 
-    bool enqueued = false;
     const auto enqueue = [&](tt::tt_metal::distributed::MeshWorkload& workload,
                              const typename mesh_device_operation_t::SpecSharedVariablesMap* spec_shared_variables) {
-        enqueued = enqueue_mesh_workload<mesh_device_operation_t>(
+        return enqueue_mesh_workload<mesh_device_operation_t>(
             operation_attributes,
             tensor_args,
             tensor_return_value,
@@ -696,9 +694,8 @@ void launch_operation_with_adapter(
             compiled->program.cached_program_factory(),
             enqueue);
     } else {
-        auto uncached = use_mesh_workload<mesh_device_operation_t>(
+        use_mesh_workload<mesh_device_operation_t>(
             operation_attributes, tensor_args, tensor_return_value, mesh_device, lookup, enqueue);
-        hold_uncached_mesh_workload(*mesh_device, std::move(uncached), enqueued);
     }
 
     // Stash factory identity after adapter work so nested function_end events cannot consume it.
@@ -732,16 +729,17 @@ void prepare_operation_with_adapter(
     }
 
     const auto lookup = look_up_program_cache<mesh_device_operation_t>(operation_attributes, tensor_args, mesh_device);
-    // Preparing enqueues nothing, so an uncached workload can be destroyed right away.
-    (void)use_mesh_workload<mesh_device_operation_t>(
+    use_mesh_workload<mesh_device_operation_t>(
         operation_attributes,
         tensor_args,
         tensor_return_value,
         mesh_device,
         lookup,
         [&](tt::tt_metal::distributed::MeshWorkload& workload,
-            const typename mesh_device_operation_t::SpecSharedVariablesMap* /*spec_shared_variables*/) {
+            const typename mesh_device_operation_t::SpecSharedVariablesMap* /*spec_shared_variables*/)
+            -> ttsl::optional_reference<tt::tt_metal::distributed::MeshCommandQueue> {
             tt::tt_metal::experimental::program_preparation::prepare(*mesh_device, workload);
+            return std::nullopt;
         });
 }
 

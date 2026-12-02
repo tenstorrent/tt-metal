@@ -53,6 +53,7 @@ class HostRegion;
 
 namespace program_cache::detail {
 struct ProgramCache;
+struct CachedProgramFactory;
 }  // namespace program_cache::detail
 
 }  // namespace tt::tt_metal
@@ -196,6 +197,12 @@ private:
     std::shared_ptr<ThreadPool> dispatch_thread_pool_;
     std::shared_ptr<ThreadPool> reader_thread_pool_;
     std::unique_ptr<program_cache::detail::ProgramCache> program_cache_;
+    // Workloads held until the device has finished them (hold_until_complete), indexed by command queue id, each in
+    // enqueue order. Guarded by api_mutex_: finish() releases them, and Synchronize() may finish another thread's
+    // command queue. Sized with mesh_command_queues_ and never resized. Like the program cache's entries, those still
+    // held outlive close_impl() and are destroyed with this object.
+    struct HeldWorkload;
+    std::vector<std::vector<HeldWorkload>> held_workloads_;
 
     // Owns the real-time profiler subsystem (per-device sockets, receiver thread, Tracy
     // handler). Constructed by init_realtime_profiler_socket() and torn down in close_impl()
@@ -451,6 +458,10 @@ public:
     void disable_and_clear_program_cache() override;
     program_cache::detail::ProgramCache& get_program_cache() override;
     std::size_t num_program_cache_entries() override;
+    // See tt::tt_metal::internal::hold_until_complete and release_completed_workloads.
+    void hold_until_complete(MeshCommandQueue& mesh_cq, program_cache::detail::CachedProgramFactory&& workload);
+    void release_completed_workloads(const MeshCommandQueue& mesh_cq);
+    std::size_t num_held_workloads(const MeshCommandQueue& mesh_cq);
     HalProgrammableCoreType get_programmable_core_type(CoreCoord virtual_core) const override;
     HalMemType get_mem_type_of_core(CoreCoord virtual_core) const override;
     bool has_noc_mcast_txns(SubDeviceId sub_device_id) const;

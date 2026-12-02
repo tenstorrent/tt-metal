@@ -168,6 +168,10 @@ void EventSynchronize(const MeshEvent& event) {
     auto* mesh_cq = dynamic_cast<MeshCommandQueueBase*>(&event.device()->mesh_command_queue(event.impl().mesh_cq_id()));
     TT_FATAL(mesh_cq != nullptr, "MeshCommandQueue is not a MeshCommandQueueBase");
     for (const auto& coord : event.impl().device_range()) {
+        // The command queue records the event only on this host's devices.
+        if (!event.device()->impl().is_local(coord)) {
+            continue;
+        }
         auto* physical_device = event.device()->impl().get_device(coord);
         while (physical_device->sysmem_manager().get_last_completed_event(event.impl().mesh_cq_id()) <
                event.impl().id()) {
@@ -187,6 +191,10 @@ bool EventQuery(const MeshEvent& event) {
 #endif
     bool event_completed = true;
     for (const auto& coord : event.impl().device_range()) {
+        // The command queue records the event only on this host's devices.
+        if (!event.device()->impl().is_local(coord)) {
+            continue;
+        }
         auto* physical_device = event.device()->impl().get_device(coord);
         event_completed &=
             physical_device->sysmem_manager().get_last_completed_event(event.impl().mesh_cq_id()) >= event.impl().id();

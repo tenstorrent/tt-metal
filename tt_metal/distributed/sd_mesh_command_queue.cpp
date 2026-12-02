@@ -548,17 +548,21 @@ void SDMeshCommandQueue::finish(ttsl::Span<const SubDeviceId>) {
     if (this->get_target_device_type() == tt::TargetDevice::Mock) {
         return;
     }
-    auto lock = lock_api_function_();
-    drain_emule_run(mesh_device_, get_target_device_type());
-    wait_for_cores_idle();
-    auto& cluster = mesh_device_->impl().metal_env().get_cluster();
-    for (auto device_id : mesh_device_->get_device_ids()) {
-        cluster.dram_barrier(device_id);
-        cluster.l1_barrier(device_id);
-    }
+    {
+        auto lock = lock_api_function_();
+        drain_emule_run(mesh_device_, get_target_device_type());
+        wait_for_cores_idle();
+        auto& cluster = mesh_device_->impl().metal_env().get_cluster();
+        for (auto device_id : mesh_device_->get_device_ids()) {
+            cluster.dram_barrier(device_id);
+            cluster.l1_barrier(device_id);
+        }
 
-    // Barrier across all active hosts of the mesh
-    active_distributed_context_->barrier();
+        // Barrier across all active hosts of the mesh
+        active_distributed_context_->barrier();
+    }
+    // Takes the API lock itself.
+    mesh_device_->impl().release_completed_workloads(*this);
 }
 
 void SDMeshCommandQueue::finish_nolock(ttsl::Span<const SubDeviceId>) {}

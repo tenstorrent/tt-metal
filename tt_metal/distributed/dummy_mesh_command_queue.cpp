@@ -94,7 +94,8 @@ void DummyMeshCommandQueue::enqueue_write_dram_core_counter(
 }
 
 void DummyMeshCommandQueue::finish(ttsl::Span<const SubDeviceId> /*sub_device_ids*/) {
-    // No-op for inactive rank
+    // Nothing to wait for on an inactive rank, but the workloads held for this queue have finished.
+    mesh_device_->impl().release_completed_workloads(*this);
 }
 
 void DummyMeshCommandQueue::reset_worker_state(

@@ -15,6 +15,7 @@
 #include <vector>
 
 #include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/execution/mesh_event.hpp>
 #include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -285,10 +286,12 @@ protected:
         return std::vector<uint32_t>(mesh_device_->shape().mesh_size(), value);
     }
 
-    size_t num_pending() const { return mesh_device_->get_program_cache().num_held(); }
+    size_t num_pending() const {
+        return tt::tt_metal::internal::num_held_workloads(*mesh_device_, mesh_device_->mesh_command_queue());
+    }
 
     // Launches the gated op with the program cache disabled. What its factory allocated must stay allocated while the
-    // op waits at the gate, and be released once the op has finished.
+    // op waits at the gate, and be released by the Finish after the op has finished.
     template <typename Factory>
     void run_uncached(bool owned_semaphore) {
         mesh_device_->disable_and_clear_program_cache();
@@ -298,19 +301,21 @@ protected:
 
         const Tensor output =
             ttnn::device_operation::launch<GatedOp<Factory>>(Attrs{.global_semaphores = {gate}}, args);
+        const tt::tt_metal::distributed::MeshEvent op_finished =
+            mesh_device_->mesh_command_queue().enqueue_record_event_to_host();
         const size_t held = l1_allocated();
-        const size_t pending = num_pending();
+        EXPECT_EQ(num_pending(), 1u) << "The workload should be held while the op waits at the gate";
         open(gate);
-        tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue());
-
-        EXPECT_EQ(pending, 1u) << "The workload should be held while the op waits at the gate";
-        EXPECT_EQ(mesh_device_->get_program_cache().num_entries(), 0u);
+        // Waits for the op without releasing the workload, so the factory's GlobalSemaphore is still allocated here.
+        tt::tt_metal::distributed::EventSynchronize(op_finished);
         if (owned_semaphore) {
             EXPECT_EQ(values_at(g_owned_semaphore_address), all(1));
         }
-        mesh_device_->get_program_cache().release_completed();
-        EXPECT_EQ(num_pending(), 0u);
+
+        tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue());
+        EXPECT_EQ(num_pending(), 0u) << "Finish should release the workload once the op has finished";
         EXPECT_LT(l1_allocated(), held) << "The factory's allocation should be held until the op has finished";
+        EXPECT_EQ(mesh_device_->get_program_cache().num_entries(), 0u);
     }
 };
 
