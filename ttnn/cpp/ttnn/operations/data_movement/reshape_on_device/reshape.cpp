@@ -56,24 +56,27 @@ ttnn::Tensor reshape_on_device(
     const std::optional<MemoryConfig>& memory_config_arg) {
     using namespace tt::constants;
     auto output_mem_config = memory_config_arg.value_or(input_tensor.memory_config());
-    TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Input tensor must be on device");
     // No-op (Will do a tensor copy)
     if (((input_tensor.layout() == Layout::TILE or input_tensor.layout() == Layout::ROW_MAJOR) &&
          padded_output_shape[3] == input_tensor.padded_shape()[3])) {
         // Don't need to do a check here to see the H and W both divisible by 32
         // since handled within the tensor reshape method
         auto viewed = ttnn::experimental::view(input_tensor, logical_output_shape, padded_output_shape);
-        if (input_tensor.memory_config() != output_mem_config) {
+        if (memory_config_arg.has_value() && viewed.memory_config() != output_mem_config) {
+            TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Input tensor must be on device");
             return ttnn::to_memory_config(viewed, output_mem_config, std::nullopt);
         }
         return viewed;
     }
     if (input_tensor.padded_shape() == padded_output_shape) {
-        if (input_tensor.memory_config() != output_mem_config) {
+        if (memory_config_arg.has_value() && input_tensor.memory_config() != output_mem_config) {
+            TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Input tensor must be on device");
             return ttnn::to_memory_config(input_tensor, output_mem_config, std::nullopt);
         }
         return input_tensor;
     }
+    // The remaining branches move data, so they need a device tensor.
+    TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Input tensor must be on device");
     uint32_t ROW_MAJOR_WIDTH = 8;
     if (input_tensor.layout() == Layout::ROW_MAJOR &&
         (input_tensor.padded_shape()[3] % ROW_MAJOR_WIDTH != 0 || padded_output_shape[3] % ROW_MAJOR_WIDTH != 0) &&
