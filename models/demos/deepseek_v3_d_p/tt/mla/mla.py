@@ -3182,7 +3182,11 @@ class ttMLA:
             and kvpe.format == MlaKvCacheFormat.SCALED_FP8
             and cache_batch_idx is None
         ):
-            exact = cached_sparse_sdpa_plan(indices, idx, kvpe.storage.shape[2], sparse_sdpa_plan_grid(self.mesh_device))
+            # Compact slots stay below the chip's distinct rows whichever buffer (dense or compact parity) holds
+            # them, so one plan (keyed on that bound, not on the buffer's rows) serves every shared layer of the
+            # dispatch plan.
+            kv_rows = min(kvpe.storage.shape[2], self._dispatch_geometry["distinct_rows"])
+            exact = cached_sparse_sdpa_plan(indices, idx, kv_rows, sparse_sdpa_plan_grid(self.mesh_device))
             attn_idx = exact.indices
             staged = {"staged_rows": exact.staged_rows}
         attention = lambda: ttnn.transformer.sparse_sdpa(

@@ -53,6 +53,22 @@ constexpr uint32_t OFF_MERGED = get_compile_time_arg_val(
     25);  // the core's merged bins, by owner (sent)  // bytes per owner's counts (>= NLKEYS, aligned)
 
 constexpr uint32_t NWK = 5;  // workers per core
+// Sampled plan (SAMPLE_STRIDE > 1): the data movement RISCs add every SAMPLE_STRIDE-th pick to its owner's 8-bit
+// count in the owner core's L1 by NoC atomics (OFF_CNT, zeroed before GO 1, complete at GO 2) instead of binning and
+// exchanging every pick; each core then lists its staged keys in a table (TABLE_WORDS, open addressing), core 0
+// multicasts all tables with GO 3 (in the bins..reply regions, unused in this mode), and every worker looks its own
+// picks up (apply_lookup) instead of the owners replying per pick. Counts stay below 256: a row has at most one pick
+// per token. Measured (LOG "planx"): 56-65 us instead of 120-125 on 120 cores, but sampled counts misrank rows where
+// the slots run out (GLM-5.3 L42 512K chips 0/1/30: 0.44 of the picks staged vs 0.57), so 1 (exact counts) stays the
+// default; with SAMPLE_STRIDE 8 use knee_pct 90, min_count 1.
+constexpr uint32_t SAMPLE_STRIDE = 1;
+constexpr bool ATOMIC_COUNTS = SAMPLE_STRIDE > 1;
+constexpr uint32_t GO_OWN = ATOMIC_COUNTS ? 2 : 1;    // GO that starts own()
+constexpr uint32_t GO_APPLY = ATOMIC_COUNTS ? 3 : 2;  // GO that starts apply()
+constexpr uint32_t TABLE_WORDS = 256;
+constexpr uint32_t TABLE_EMPTY = 0xFFFFFFFFu;
+constexpr uint32_t OFF_TABLES = OFF_BINS;
+static_assert(!ATOMIC_COUNTS || OFF_TABLES + G * TABLE_WORDS * 4 <= OFF_CNT, "the tables fit the bins..reply regions");
 constexpr uint32_t NW = G * NWK;
 constexpr uint32_t SEG = TOPK / SPLIT;
 constexpr uint32_t SEG_BYTES = SEG * 4;
@@ -75,7 +91,7 @@ constexpr uint32_t SEM_DONE0 = 2;
 constexpr uint32_t SEM_SCRATCH = 8;  // local: the scratch CB's L1 address (worker 0 posts it for the TRISCs)
 // Phases a worker reports on its DONE semaphore.
 constexpr uint32_t PHASE_BIN = 1, PHASE_MERGE = 2, PHASE_WANT = 3, PHASE_OWN = 4, PHASE_APPLY = 5;
-constexpr uint32_t POOL = kp::PAGE_WORDS - 1;  // plan slots per core, shared by its owners (indexes < 0x80)
+constexpr uint32_t POOL = kp::PAGE_WORDS - 1;  // plan slots per core, shared by its owners (each < 0x80)
 constexpr uint32_t WANT_WORD = 2 * 16;         // in each worker's work area, after its level counts
 
 template <uint32_t D>
@@ -174,26 +190,49 @@ inline uint8_t cnt_ldm[NLKEYS <= LDM_KEYS ? (CNT_STRIDE < LDM_KEYS ? CNT_STRIDE 
 
 // own: worker w as owner (core L.core, worker w): count, select, list, replies in place.
 FORCE_INLINE void own(const Layout& L, uint32_t w) {
-    uint8_t* cnt = NLKEYS <= LDM_KEYS ? cnt_ldm : L.cnt(w);
-    for (uint32_t i = 0; i < CNT_STRIDE / 4; ++i) {
-        reinterpret_cast<uint32_t*>(cnt)[i] = 0;
-    }
+    uint8_t* cnt = (NLKEYS <= LDM_KEYS && !ATOMIC_COUNTS) ? cnt_ldm : L.cnt(w);
     uint16_t* dist = L.dist(w);
     uint32_t* level = reinterpret_cast<uint32_t*>(L.work(w));  // [0, LEVELS): keys, [LEVELS, 2 LEVELS): picks
     for (uint32_t i = 0; i < 2 * LEVELS; ++i) {
         level[i] = 0;
     }
     uint32_t total = 0, nd = 0;
-    for (uint32_t c = 0; c < G; ++c) {
-        const uint32_t* e = L.mbin(OFF_INBOX, c, w);
-        const uint32_t n = e[0];
-        total += n;
-        for (uint32_t j = 1; j <= n; ++j) {
-            const uint32_t k = e[j] >> 16;
-            const uint32_t x = cnt[k];
-            cnt[k] = x < 127 ? x + 1 : 127;
-            if (x == 0 && nd < MAXD) {
-                dist[nd++] = k;
+    if constexpr (ATOMIC_COUNTS) {
+        uint32_t* words = reinterpret_cast<uint32_t*>(cnt);
+        for (uint32_t i = 0; i < CNT_STRIDE / 4; ++i) {
+            uint32_t x = words[i];
+            if (x == 0) {
+                continue;
+            }
+            uint32_t clamped = 0;
+            for (uint32_t b = 0; b < 4; ++b) {
+                uint32_t c = (x >> (8 * b)) & 0xffu;
+                if (c != 0) {
+                    total += c;
+                    if (nd < MAXD) {
+                        dist[nd++] = 4 * i + b;
+                    }
+                    c = c < 127 ? c : 127;  // bit 7 marks staged keys below
+                }
+                clamped |= c << (8 * b);
+            }
+            words[i] = clamped;
+        }
+    } else {
+        for (uint32_t i = 0; i < CNT_STRIDE / 4; ++i) {
+            reinterpret_cast<uint32_t*>(cnt)[i] = 0;
+        }
+        for (uint32_t c = 0; c < G; ++c) {
+            const uint32_t* e = L.mbin(OFF_INBOX, c, w);
+            const uint32_t n = e[0];
+            total += n;
+            for (uint32_t j = 1; j <= n; ++j) {
+                const uint32_t k = e[j] >> 16;
+                const uint32_t x = cnt[k];
+                cnt[k] = x < 127 ? x + 1 : 127;
+                if (x == 0 && nd < MAXD) {
+                    dist[nd++] = k;
+                }
             }
         }
     }
@@ -279,13 +318,16 @@ FORCE_INLINE void own(const Layout& L, uint32_t w) {
         }
     }
     const uint32_t slot0 = L.core * kp::PAGE_WORDS + off;
+    if constexpr (ATOMIC_COUNTS) {
+        return;  // the core's table (build_table) replaces the replies
+    }
     for (uint32_t c = 0; c < G; ++c) {
         uint32_t* e = L.mbin(OFF_INBOX, c, w);
         const uint32_t n = e[0];
         for (uint32_t j = 1; j <= n; ++j) {
             const uint32_t x = cnt[e[j] >> 16];
             const uint32_t g = slot0 + (x & 0x7fu);
-            e[j] = (x & 0x80u) ? (kp::STAGED_BIT | ((g >> 8) << 16) | (g & 0xffu)) : 0u;
+            e[j] = (x & 0x80u) ? kp::staged_index(g) : 0u;
         }
     }
 }
@@ -309,8 +351,105 @@ FORCE_INLINE void merge(const Layout& L, uint32_t w) {
     }
 }
 
+// Table slot of (owner worker o, key) in a core's table.
+FORCE_INLINE uint32_t table_hash(uint32_t tag) { return (tag * 0x9E3779B1u) >> 24; }  // TABLE_WORDS = 256
+
+// The core's staged keys (its row-list page: slot i holds row k * NW + o * G + core) as a table at its own offset:
+// entry tag (o << 16 | key) | i << 24.
+FORCE_INLINE void build_table(const Layout& L) {
+    static_assert(TABLE_WORDS == 256 && 2 * POOL <= TABLE_WORDS + 2 && POOL < 256);
+    uint32_t* t = reinterpret_cast<uint32_t*>(L.scratch + OFF_TABLES) + L.core * TABLE_WORDS;
+    for (uint32_t i = 0; i < TABLE_WORDS; ++i) {
+        t[i] = TABLE_EMPTY;
+    }
+    const uint32_t* list = L.list();
+    for (uint32_t i = 0; i < POOL; ++i) {
+        const uint32_t v = list[i];
+        if (v == kp::EMPTY) {
+            continue;
+        }
+        const uint32_t key = div_row<NW>(v);
+        const uint32_t o = div_row<G>(v - key * NW);  // (v % NW) = o * G + core
+        const uint32_t tag = (o << 16) | key;
+        uint32_t h = table_hash(tag);
+        while (t[h] != TABLE_EMPTY) {
+            h = (h + 1) & (TABLE_WORDS - 1);
+        }
+        t[h] = tag | (i << 24);
+    }
+}
+
+// Sampled plan: worker w rewrites each of its own picks whose row some core staged (looked up in that core's table).
+FORCE_INLINE void apply_lookup(const Layout& L, uint32_t w) {
+    const uint32_t* tables = reinterpret_cast<const uint32_t*>(L.scratch + OFF_TABLES);
+    uint32_t* rows = L.rows(w);
+    const uint32_t* nv = L.nv(w);
+    const uint32_t gw = L.core * NWK + w;
+    uint32_t nunits = 0;
+    for (uint32_t u = gw; u < UNITS && nunits < MAX_UNITS; u += NW) {
+        ++nunits;
+    }
+    // One pick: probe core c's table from slot h (entry e already loaded) and rewrite p[k] on a hit.
+    auto resolve = [&](uint32_t* p, uint32_t k, uint32_t c, uint32_t tag, uint32_t h, uint32_t e) {
+        const uint32_t* t = tables + c * TABLE_WORDS;
+        while (e != TABLE_EMPTY) {
+            if ((e & 0xFFFFFFu) == tag) {
+                const uint32_t g = c * kp::PAGE_WORDS + (e >> 24);
+                p[k] = kp::staged_index(g);
+                return;
+            }
+            h = (h + 1) & (TABLE_WORDS - 1);
+            e = t[h];
+        }
+    };
+    constexpr uint32_t B = 4;  // picks whose loads are issued before any is used (L1 latencies overlap)
+    for (uint32_t j = 0; j < nunits; ++j) {
+        uint32_t* p = rows + j * SEG;
+        const uint32_t n = nv[j];
+        uint32_t k = 0;
+        for (; k + B <= n; k += B) {
+            uint32_t v[B], c[B], tag[B], h[B], e[B];
+#pragma GCC unroll 4
+            for (uint32_t i = 0; i < B; ++i) {
+                v[i] = p[k + i];
+            }
+#pragma GCC unroll 4
+            for (uint32_t i = 0; i < B; ++i) {
+                const uint32_t key = div_row<NW>(v[i]);
+                const uint32_t r = v[i] - key * NW;
+                const uint32_t o = div_row<G>(r);
+                c[i] = r - o * G;
+                tag[i] = (o << 16) | key;
+                h[i] = table_hash(tag[i]);
+            }
+#pragma GCC unroll 4
+            for (uint32_t i = 0; i < B; ++i) {
+                e[i] = tables[c[i] * TABLE_WORDS + h[i]];
+            }
+#pragma GCC unroll 4
+            for (uint32_t i = 0; i < B; ++i) {
+                resolve(p, k + i, c[i], tag[i], h[i], e[i]);
+            }
+        }
+        for (; k < n; ++k) {
+            const uint32_t v = p[k];
+            const uint32_t key = div_row<NW>(v);
+            const uint32_t r = v - key * NW;
+            const uint32_t o = div_row<G>(r);
+            const uint32_t c = r - o * G;
+            const uint32_t tag = (o << 16) | key;
+            const uint32_t h = table_hash(tag);
+            resolve(p, k, c, tag, h, tables[c * TABLE_WORDS + h]);
+        }
+    }
+}
+
 // apply: the replies of owners ow = w, w + NWK, ... into the core's rows (positions are core-level).
 FORCE_INLINE void apply(const Layout& L, uint32_t w) {
+    if constexpr (ATOMIC_COUNTS) {
+        apply_lookup(L, w);
+        return;
+    }
     uint32_t* rows = L.rows(0);
     const uint32_t* merged = reinterpret_cast<const uint32_t*>(L.scratch + OFF_MERGED);
     const uint32_t* replies = reinterpret_cast<const uint32_t*>(L.scratch + OFF_REPLY);

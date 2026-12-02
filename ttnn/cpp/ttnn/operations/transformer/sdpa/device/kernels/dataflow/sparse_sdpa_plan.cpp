@@ -346,7 +346,7 @@ void kernel_main() {
             for (uint32_t j = 1; j <= n; ++j) {
                 const uint32_t c = cnt[e[j] >> 16];
                 const uint32_t g = slot_base + (c & 0x7fu);
-                e[j] = (c & 0x80u) ? (kp::STAGED_BIT | ((g >> 8) << 16) | (g & 0xffu)) : 0u;
+                e[j] = (c & 0x80u) ? kp::staged_index(g) : 0u;
             }
         }
         l1_fence();

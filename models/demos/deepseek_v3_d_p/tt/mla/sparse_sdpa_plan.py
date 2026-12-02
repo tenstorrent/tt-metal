@@ -152,6 +152,10 @@ def cached_sparse_sdpa_plan(key: ttnn.Tensor, indices: ttnn.Tensor, kv_rows: int
         _CACHE.pop(k)[1].deallocate()
     if "SPARSE_SDPA_PLAN_CAP" in __import__("os").environ:  # measurement: rows staged per owner at most
         kw.setdefault("owner_cap", int(__import__("os").environ["SPARSE_SDPA_PLAN_CAP"]))
+    if "SPARSE_SDPA_PLAN_KNEE" in __import__("os").environ:  # measurement: % of the (sampled) picks to cover
+        kw.setdefault("knee_pct", int(__import__("os").environ["SPARSE_SDPA_PLAN_KNEE"]))
+    if "SPARSE_SDPA_PLAN_MIN_COUNT" in __import__("os").environ:  # measurement: least (sampled) picks per staged row
+        kw.setdefault("min_count", int(__import__("os").environ["SPARSE_SDPA_PLAN_MIN_COUNT"]))
     plan = (sparse_sdpa_plan5 if _PLAN5 else sparse_sdpa_plan)(indices, kv_rows, grid, **kw)
     if __import__("os").environ.get("SPARSE_SDPA_PLAN_DEBUG") == "1":  # staged fraction of the valid picks per chip
         import torch
@@ -184,7 +188,8 @@ def sparse_sdpa_plan5(
     min_count: int = 2,
 ) -> SparseSdpaPlan:
     """The plan from ttnn.transformer.sparse_sdpa_plan (five workers per core: both data movement RISCs and the three
-    TRISCs; a C++ device op with program caching)."""
+    TRISCs; a C++ device op with program caching). With plan5 SAMPLE_STRIDE > 1 (kernels/sparse_sdpa_plan_common.hpp)
+    the kernels count every SAMPLE_STRIDE-th pick only; pass knee_pct=90, min_count=1 then (LOG "planx")."""
     plan_idx, staged_rows = ttnn.transformer.sparse_sdpa_plan(
         indices, kv_rows, sub_core_grids=grid, knee_pct=knee_pct, owner_cap=owner_cap, min_count=min_count
     )

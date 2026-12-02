@@ -26,21 +26,23 @@ void kernel_main() {
     const uint32_t scratch = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(local_semaphore::addr(SEM_SCRATCH));
     const Layout L{scratch, get_arg_val<uint32_t>(0)};
     local_semaphore::wait_at_least(local_semaphore::addr(7), 1);  // the rows landed
-    {
-        DeviceZoneScopedN("PT_BIN");
-        bin(L, kWorker);
+    if constexpr (!ATOMIC_COUNTS) {
+        {
+            DeviceZoneScopedN("PT_BIN");
+            bin(L, kWorker);
+        }
+        done(kWorker, PHASE_BIN);
+        wait_done_all(PHASE_BIN);
+        merge(L, kWorker);
+        done(kWorker, PHASE_MERGE);
     }
-    done(kWorker, PHASE_BIN);
-    wait_done_all(PHASE_BIN);
-    merge(L, kWorker);
-    done(kWorker, PHASE_MERGE);
-    wait_go(1);
+    wait_go(GO_OWN);
     {
         DeviceZoneScopedN("PT_OWN");
         own(L, kWorker);
     }
     done(kWorker, PHASE_OWN);
-    wait_go(2);
+    wait_go(GO_APPLY);
     {
         DeviceZoneScopedN("PT_APPLY");
         apply(L, kWorker);

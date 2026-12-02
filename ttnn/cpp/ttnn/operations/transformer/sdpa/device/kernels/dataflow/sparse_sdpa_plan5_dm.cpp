@@ -69,6 +69,12 @@ void kernel_main() {
         noc_semaphore_inc(core0 | arrive_sem, 1);
         if (core == 0 && r == 0) {
             wait_at_least(arrive_sem, phase * 2 * G);
+            if (ATOMIC_COUNTS && phase == GO_APPLY) {  // every core's table landed here: send all of them to all
+                const uint32_t t = scratch + OFF_TABLES;
+                l1_fence();
+                noc_async_write_multicast_loopback_src(t, grid_mc | t, G * TABLE_WORDS * 4, G);
+                noc_async_write_barrier();
+            }
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go_sem) = phase;
             noc_semaphore_set_multicast_loopback_src(go_sem, grid_mc | go_sem, G);
             noc_async_write_barrier();
@@ -109,6 +115,45 @@ void kernel_main() {
         }
         local_semaphore::post(local_semaphore::addr(SEM_LOADED), 1);
     }
+    if constexpr (ATOMIC_COUNTS) {
+        DeviceZoneScopedN("PL_COUNT");
+        if (r == 1) {  // the core's owner counts (OFF_CNT) start at zero on every core before any sample lands
+            uint32_t* c = reinterpret_cast<uint32_t*>(scratch + OFF_CNT);
+            for (uint32_t i = 0; i < NWK * CNT_STRIDE / 4; ++i) {
+                c[i] = 0;
+            }
+            l1_fence();
+        }
+        barrier(1);
+        wait_go(1);
+        local_semaphore::wait_at_least(local_semaphore::addr(SEM_LOADED), 1);
+        l1_fence();
+        // Each sampled pick: +1 on its owner's 8-bit count (byte key % 4 of word key / 4) in the owner core's L1.
+        // Units alternate between the two RISCs.
+        uint32_t unit = 0;
+        for (uint32_t w = 0; w < NWK; ++w) {
+            const uint32_t n = units(w);
+            for (uint32_t j = 0; j < n; ++j, ++unit) {
+                if ((unit & 1) != r) {
+                    continue;
+                }
+                const uint32_t* p = L.rows(w) + j * SEG;
+                const uint32_t nvj = L.nv(w)[j];
+                for (uint32_t k = 0; k < nvj; k += SAMPLE_STRIDE) {
+                    const uint32_t v = p[k];
+                    const uint32_t key = div_row<NW>(v);
+                    const uint32_t rr = v - key * NW;
+                    const uint32_t o = div_row<G>(rr);
+                    const uint32_t c = rr - o * G;
+                    noc_semaphore_inc(
+                        core_noc(c, scratch + OFF_CNT + o * CNT_STRIDE + (key & ~3u)), 1u << (8 * (key & 3u)));
+                }
+            }
+        }
+        noc_async_atomic_barrier();
+        barrier(2);
+        wait_go(2);
+    } else {
     local_semaphore::wait_at_least(local_semaphore::addr(SEM_LOADED), 1);
     {
         DeviceZoneScopedN("PL_BIN");
@@ -131,6 +176,7 @@ void kernel_main() {
         barrier(1);
         wait_go(1);
     }
+    }
     {
         DeviceZoneScopedN("PL_OWN");
         l1_fence();
@@ -149,15 +195,28 @@ void kernel_main() {
                     kp::PAGE_WORDS * 4);
             }
         }
-        for (uint32_t c = r; c < G; c += 2) {
-            noc_async_write(
-                reinterpret_cast<uint32_t>(L.mbin(OFF_INBOX, c, 0)),
-                core_noc(c, scratch + OFF_REPLY + core * BLOCK_WORDS * 4),
-                BLOCK_WORDS * 4);
+        if constexpr (ATOMIC_COUNTS) {
+            // The core's table to core 0, which multicasts all of them with GO 3 (120 concurrent multicasts, one per
+            // core, took ~200 us).
+            if (r == 1) {
+                build_table(L);
+                const uint32_t t = scratch + OFF_TABLES + core * TABLE_WORDS * 4;
+                l1_fence();
+                if (core != 0) {
+                    noc_async_write(t, core0 | t, TABLE_WORDS * 4);
+                }
+            }
+        } else {
+            for (uint32_t c = r; c < G; c += 2) {
+                noc_async_write(
+                    reinterpret_cast<uint32_t>(L.mbin(OFF_INBOX, c, 0)),
+                    core_noc(c, scratch + OFF_REPLY + core * BLOCK_WORDS * 4),
+                    BLOCK_WORDS * 4);
+            }
         }
         noc_async_write_barrier();
-        barrier(2);
-        wait_go(2);
+        barrier(GO_APPLY);
+        wait_go(GO_APPLY);
     }
     {
         DeviceZoneScopedN("PL_APPLY");

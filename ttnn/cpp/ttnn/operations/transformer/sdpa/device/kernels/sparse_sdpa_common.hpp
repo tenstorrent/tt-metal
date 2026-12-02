@@ -200,11 +200,19 @@ constexpr uint32_t IDX_SEMAPHORE_ID = 6;      // local: 1 + the tokens whose idx
 // slot (EMPTY when unused), page p = slots [p * PAGE_WORDS, +PAGE_WORDS) = the slots attention RISC (p / 2, p % 2)
 // copies.
 namespace kv_plan {
+// Holder core h copies pages 2h, 2h + 1 (its reader, its writer).
 constexpr uint32_t PAGE_WORDS = 128;
 constexpr uint32_t SLOTS = PAGE_WORDS;  // per attention RISC
 constexpr uint32_t HOLDER_CORES = 64;
 constexpr uint32_t PAGES = HOLDER_CORES * 2;
 constexpr uint32_t STAGED_BIT = 0x80000000u;
+// Plan slot g = page * PAGE_WORDS + i -> staged index STAGED_BIT | (g >> HOLDER_SHIFT) << 16 | (g & HOLDER_MASK).
+constexpr uint32_t HOLDER_SHIFT = 8;
+constexpr uint32_t HOLDER_MASK = (1u << HOLDER_SHIFT) - 1;
+static_assert((1u << HOLDER_SHIFT) == 2 * PAGE_WORDS);
+inline constexpr uint32_t staged_index(uint32_t g) {
+    return STAGED_BIT | ((g >> HOLDER_SHIFT) << 16) | (g & HOLDER_MASK);
+}
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 // Staging CB pages: both RISCs' slots, then a page-list scratch per RISC.
 constexpr uint32_t stage_pages(uint32_t slot_bytes) {

@@ -70,6 +70,23 @@ def test_sparse_sdpa_cache_bench(device):
             # logical picks replayed as rows (the op checks a TP mesh for the block-cyclic layout)
         else:
             d = torch.load(f"{CAP}/{case}_chip{chip}.pt", weights_only=False)
+        if os.environ.get("SDPA_COMPACT") == "1" and not bc_kwargs:
+            # the model's shared layers: the picks' distinct rows in a compact buffer (owner-major like
+            # sparse_kv_plan: owner = (row // SDPA_COMPACT_STRIPE) % 32, rank within the owner), indices rewritten
+            i64 = d["idx"].to(torch.int64) & 0xFFFFFFFF
+            valid = i64 != 0xFFFFFFFF
+            uniq = torch.unique(i64[valid])
+            stripe = int(os.environ.get("SDPA_COMPACT_STRIPE", "160"))
+            order = torch.argsort((uniq // stripe % 32) * (1 << 40) + uniq, stable=True)
+            rows_sorted = uniq[order]
+            rank = torch.empty_like(order)
+            rank[order] = torch.arange(order.numel())
+            pos = torch.searchsorted(uniq, i64.clamp(max=int(uniq[-1])))
+            comp = torch.where(valid, rank[pos], torch.full_like(i64, 0xFFFFFFFF))
+            d = dict(d)
+            d["kv"] = d["kv"][:, :, rows_sorted].contiguous()
+            d["idx"] = comp.to(d["idx"].dtype)
+            print(f"BENCH_COMPACT {case} {chip} distinct={uniq.numel()}")
         q = ttnn.from_torch(d["q"], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device,
                             memory_config=ttnn.L1_MEMORY_CONFIG)
         kv_host = d["kv"]
@@ -93,8 +110,18 @@ def test_sparse_sdpa_cache_bench(device):
             for _ in range(1 + ITERS):
                 if plan is not None:
                     plan.deallocate()
-                plan = planner(idx, kv.shape[2], pgrid)
+                plan = planner(
+                    idx,
+                    kv.shape[2],
+                    pgrid,
+                    knee_pct=int(os.environ.get("SDPA_PLAN_KNEE", "60")),
+                    min_count=int(os.environ.get("SDPA_PLAN_MIN", "2")),
+                )
                 print(f"BENCH_PLAN {case} {chip}")
+            a = ttnn.to_torch(plan.indices).to(torch.int64) & 0xFFFFFFFF
+            valid = a != 0xFFFFFFFF
+            staged = float(((a >= 0x80000000) & valid).sum()) / max(1, int(valid.sum()))
+            print(f"BENCH_PLAN_STAGED {case} {chip} {staged:.3f}")
         for stage in variants:
             out = None
             for _ in range(1 + ITERS):
