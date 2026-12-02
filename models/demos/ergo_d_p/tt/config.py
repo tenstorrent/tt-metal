@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-@dataclass(frozen=True)
+@dataclass
 class ErgoConfig:
     hidden_size: int
     num_hidden_layers: int
@@ -35,6 +35,7 @@ class ErgoConfig:
     sliding_window: int
     global_attention_every_n_layers: int
     fingerprint: str
+    model_dir: str
 
     @classmethod
     def from_model_dir(cls, model_dir) -> "ErgoConfig":
@@ -64,6 +65,7 @@ class ErgoConfig:
             sliding_window=cfg["local_attention_window"],
             global_attention_every_n_layers=cfg["global_attention_every_n_layers"],
             fingerprint=digest[:12],
+            model_dir=str(model_dir),
         )
 
     def is_global(self, layer_idx: int) -> bool:

@@ -24,7 +24,7 @@ from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
 
 from .layer import ErgoDecoderLayer
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 COMPLETE_MARKER = ".complete"
 
 
@@ -74,14 +74,14 @@ class ErgoModel:
             self._mark_complete("embedding")
         if with_head:
             state = self._state("head", lambda: checkpoint.tensors(["norm.weight", "output.weight"]))
-            norm = state["norm.weight"].float().reshape(1, 1, -1, ttnn.TILE_SIZE) if state else None
+            norm = state["norm.weight"].float().reshape(1, 1, 1, -1) if state else None
             head = state["output.weight"].T.contiguous()[None, None] if state else None
             del state
             self.final_norm = ttnn.as_tensor(
                 norm,
                 device=mesh_device,
                 dtype=ttnn.bfloat16,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
+                layout=ttnn.TILE_LAYOUT,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
                 cache_file_name=get_cache_file_name(self.cache_dir / "head", "final_norm"),
@@ -142,15 +142,24 @@ class ErgoModel:
         x.deallocate(True)
         return full
 
-    def layers_forward(self, x, rope_mats, kv_cache, slot, actual_start, actual_end, first_cache_layer=0):
-        """Run every built layer over one chunk; layer ``i`` writes cache layer ``first_cache_layer + i``."""
+    def prefill_forward(
+        self, x, rope_mats, kv_cache, slot, actual_start, actual_end, skip_lm_head=True, on_layer_complete=None
+    ):
+        """One chunk of the residual stream through every built layer, then the head unless skipped.
+
+        ``on_layer_complete(i)`` runs after layer ``i``; the prefill runner hooks per-layer KV migration on it.
+        """
         for i, layer in enumerate(self.layers):
-            out = layer(
-                x, rope_mats, self.transformation_mat, kv_cache, slot, first_cache_layer + i, actual_start, actual_end
-            )
+            out = layer(x, rope_mats, self.transformation_mat, kv_cache, slot, i, actual_start, actual_end)
             x.deallocate(True)
             x = out
-        return x
+            if on_layer_complete is not None:
+                on_layer_complete(i)
+        if skip_lm_head:
+            return x
+        logits = self.head(x)
+        x.deallocate(True)
+        return logits
 
     def head(self, x):
         """Final norm + LM head: [1, 1, chunk/SP, hidden] -> logits [1, 1, chunk/SP, vocab/TP]."""

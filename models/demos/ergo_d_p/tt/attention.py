@@ -23,7 +23,7 @@ SDPA_CHUNK = 128
 
 
 def _norm_weight(weight: torch.Tensor) -> torch.Tensor:
-    return weight.float().reshape(1, 1, -1, ttnn.TILE_SIZE)
+    return weight.float().reshape(1, 1, 1, -1)
 
 
 class ErgoAttention:
@@ -74,7 +74,7 @@ class ErgoAttention:
                 t,
                 device=mesh_device,
                 dtype=ttnn.bfloat16,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
+                layout=ttnn.TILE_LAYOUT,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 cache_file_name=get_cache_file_name(cache_path, name),
             )

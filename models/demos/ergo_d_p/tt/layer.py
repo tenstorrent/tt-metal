@@ -54,27 +54,27 @@ class ErgoDecoderLayer:
                 "ffn_norm": state_dict["ffn_norm.weight"].double(),
                 "post_ffn_norm": state_dict["post_ffn_norm.weight"].double() * branch_ffn,
             }
-            norms = {k: v.float().reshape(1, 1, -1, ttnn.TILE_SIZE) for k, v in norms.items()}
-            norms["attention_residual"] = residual_attn.float().reshape(1, 1, 1, -1)
-            norms["ffn_residual"] = residual_ffn.float().reshape(1, 1, 1, -1)
+            norms["attention_residual"] = residual_attn
+            norms["ffn_residual"] = residual_ffn
+            norms = {k: v.float().reshape(1, 1, 1, -1) for k, v in norms.items()}
 
-        def load(name, layout):
+        def load(name):
             return ttnn.as_tensor(
                 norms.get(name),
                 device=mesh_device,
                 dtype=ttnn.bfloat16,
-                layout=layout,
+                layout=ttnn.TILE_LAYOUT,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=replicate,
                 cache_file_name=get_cache_file_name(cache_path, name),
             )
 
-        self.attention_norm = load("attention_norm", ttnn.ROW_MAJOR_LAYOUT)
-        self.post_attention_norm = load("post_attention_norm", ttnn.ROW_MAJOR_LAYOUT)
-        self.ffn_norm = load("ffn_norm", ttnn.ROW_MAJOR_LAYOUT)
-        self.post_ffn_norm = load("post_ffn_norm", ttnn.ROW_MAJOR_LAYOUT)
-        self.attention_residual = load("attention_residual", ttnn.TILE_LAYOUT)
-        self.ffn_residual = load("ffn_residual", ttnn.TILE_LAYOUT)
+        self.attention_norm = load("attention_norm")
+        self.post_attention_norm = load("post_attention_norm")
+        self.ffn_norm = load("ffn_norm")
+        self.post_ffn_norm = load("post_ffn_norm")
+        self.attention_residual = load("attention_residual")
+        self.ffn_residual = load("ffn_residual")
 
         self.attention = ErgoAttention(
             mesh_device,

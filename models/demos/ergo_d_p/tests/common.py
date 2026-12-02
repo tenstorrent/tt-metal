@@ -60,6 +60,16 @@ def pcc(name: str, reference: torch.Tensor, output: torch.Tensor) -> float:
     return value
 
 
+def min_position_pcc(name: str, reference: torch.Tensor, output: torch.Tensor) -> float:
+    """Lowest PCC over positions (rows) of ``output`` vs ``reference``, logged with its position."""
+    ref = reference.float() - reference.float().mean(-1, keepdim=True)
+    out = output.float() - output.float().mean(-1, keepdim=True)
+    per_row = (ref * out).sum(-1) / (ref.norm(dim=-1) * out.norm(dim=-1)).clamp_min(1e-30)
+    worst = int(per_row.argmin())
+    logger.info(f"[ergo-pf] {name} min_position_pcc={per_row[worst]:.5f} at position {worst}")
+    return float(per_row[worst])
+
+
 class Prefill:
     """Mesh-wide prefill state: CCL manager, indexed RoPE and a KV cache with ``cache_layers`` layers."""
 

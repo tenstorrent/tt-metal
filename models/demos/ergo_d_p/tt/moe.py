@@ -72,7 +72,7 @@ class ErgoMoE:
             router_bias = state_dict["feed_forward.router_bias"].float()[None, None, None]
             shared_up = state_dict["feed_forward.shared_up_proj"]
             shared_down = state_dict["feed_forward.shared_down_proj"]
-            shared_norm = state_dict["feed_forward.shared_expert_output_norm.scale"].float().reshape(1, 1, -1, 32)
+            shared_norm = state_dict["feed_forward.shared_expert_output_norm.scale"].float().reshape(1, 1, 1, -1)
             up, down = state_dict["feed_forward.up_proj"], state_dict["feed_forward.down_proj"]
             gamma = state_dict["feed_forward.expert_output_norm.scale"].float()
             routed, norms = [], []
@@ -95,7 +95,7 @@ class ErgoMoE:
                         down[ids].reshape(rows, cols, inter, hidden),
                     )
                 )
-                norms.append(gamma[ids].reshape(rows, cols, hidden // 32, 32))
+                norms.append(gamma[ids].reshape(rows, cols, 1, hidden))
 
         self.router_w = ttnn.as_tensor(
             router_w,
@@ -141,7 +141,7 @@ class ErgoMoE:
                     norms[local] if norms else None,
                     device=mesh_device,
                     dtype=ttnn.bfloat16,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    layout=ttnn.TILE_LAYOUT,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                     mesh_mapper=weights_mapper,
                     cache_file_name=get_cache_file_name(cache_path, f"expert_{local}_norm"),
@@ -154,7 +154,7 @@ class ErgoMoE:
             shared_norm,
             device=mesh_device,
             dtype=ttnn.bfloat16,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
+            layout=ttnn.TILE_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=replicate,
             cache_file_name=get_cache_file_name(cache_path, "shared_norm"),

@@ -38,11 +38,13 @@ def test_ttft(mesh_device, device_params, isl):
     def first_token():
         start_time = time.perf_counter()
         chunks = prefill.chunks(isl)
-        for start, end in chunks:
+        for i, (start, end) in enumerate(chunks):
             x = model.embed(prefill.shard_tokens(ids, start))
-            x = model.layers_forward(x, prefill.rope, prefill.kv, 0, start, end)
-        logits = model.head(x)
-        x.deallocate(True)
+            last_chunk = i == len(chunks) - 1
+            out = model.prefill_forward(x, prefill.rope, prefill.kv, 0, start, end, skip_lm_head=not last_chunk)
+            if not last_chunk:
+                out.deallocate(True)
+        logits = out
         last = isl - 1 - chunks[-1][0]
         token = int(prefill.gather_rows(logits, tp_sharded=True)[last, : config.vocab_size].argmax())
         logits.deallocate(True)

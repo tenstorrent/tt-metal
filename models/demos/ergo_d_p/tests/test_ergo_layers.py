@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Teacher-forced Ergo decoder layers on a 4x8 galaxy: output PCC and K/V PCC per layer.
+"""Teacher-forced Ergo decoder layers on a 4x8 galaxy: output PCC (lowest over positions) and K/V PCC per layer.
 
 Each layer is fed the HF reference input for every position (not chained), prefilled in 512-token chunks
 through the KV cache, and graded against the HF output. K and V are read back from the prefill cache,
@@ -25,6 +25,7 @@ from models.demos.ergo_d_p.tests.common import (
     TRACE_DIR,
     Prefill,
     layer_input_name,
+    min_position_pcc,
     num_tokens,
     pcc,
     trace_streams,
@@ -65,14 +66,15 @@ def run_layer(mesh_device, config, checkpoint, trace_dir, layer_idx):
     outputs = []
     for start, end in prefill.chunks(n):
         x = prefill.shard_rows(ref[layer_input_name(layer_idx)], start)
-        out = model.layers_forward(x, prefill.rope, prefill.kv, 0, start, end)
+        out = model.prefill_forward(x, prefill.rope, prefill.kv, 0, start, end)
         outputs.append(prefill.gather_rows(out))
         out.deallocate(True)
     import torch
 
     out = torch.cat(outputs)[:n]
     tag = f"{trace_dir.name} L{layer_idx}"
-    out_pcc = pcc(f"{tag} output", ref[f"decoder_output_layer_{layer_idx}"], out)
+    pcc(f"{tag} output", ref[f"decoder_output_layer_{layer_idx}"], out)
+    out_pcc = min_position_pcc(f"{tag} output", ref[f"decoder_output_layer_{layer_idx}"], out)
     k, v = read_layer_kv(mesh_device, prefill.kv, 0, 0, n, prefill.chunk_size)
     kv_pcc = []
     for name, dev in (("k", k), ("v", v)):
