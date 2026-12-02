@@ -31,7 +31,7 @@ void bind_global_typecast(nb::module_& mod) {
             output_tensor (Optional[ttnn.Tensor]): Preallocated tensor to store the output.
             sub_core_grids (Optional[ttnn.CoreRangeSet]): Cores to run the operation on.
             output_layout (Optional[ttnn.Layout]): Layout of the output. Defaults to the input layout. A preallocated output_tensor must have this layout.
-            runtime_shapes (bool, optional): for a non-empty interleaved ROW_MAJOR device tensor with an interleaved output and without sub_core_grids or a preallocated output, one program serves every row count of the same row width and rank from one row per core up, at more host time per call. Has no effect on other tensors. Defaults to `False`.
+            runtime_shapes (bool, optional): for a non-empty, unpadded interleaved ROW_MAJOR device tensor with an interleaved ROW_MAJOR output and without sub_core_grids or a preallocated output, one program serves every row count of the same row width and rank from one row per core up, at more host time per call. Has no effect on other tensors. Defaults to `False`.
 
         Returns:
             ttnn.Tensor: The tensor with the given data type, layout and memory configuration.
