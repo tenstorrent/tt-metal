@@ -105,36 +105,27 @@ SOL_PRESETS = {
 #: accepts. Longer clips are not checked.
 #: HyperFlow is not listed: its card has Sol-Attn off by default and says to check its output before adopting it.
 #: `H3_SOL_ATTN=1` runs its preset.
-#: LightX2V: at 6 s and 10 s VBench, the side-by-side look and the served audio are level with dense, text and image
-#: jobs.
-#: LightX2V's reference adapter: the same checks at 6 s and 10 s, reference and text jobs.
-SOL_DEFAULT_ON = {
-    "10eros-max": get_num_frames(10),
-    "lightx2v": get_num_frames(10),
-    "lightx2v-ref": get_num_frames(10),
-}
+#: LightX2V's two adapters are not listed: a 10 s start-frame clip of the fl2v adapter with the LoFi ring matmuls its
+#: default brought changes about three times as much from frame to frame on its still background as tt-metal main's,
+#: which has neither Sol-Attn nor LoFi there. `H3_SOL_ATTN=1` runs their presets.
+SOL_DEFAULT_ON = {"10eros-max": get_num_frames(10)}
 
-#: The task a preset was measured on, where that is not t2va (text and image jobs): its default holds there only.
+#: The task a preset was measured on, where that is not t2va (text and image jobs): it holds there only.
 SOL_PRESET_TASK = {"lightx2v-ref": "ref2va"}
 
 #: Clip lengths (frames) at which a preset's jobs with a keyframe keep one dense step when no switch is set.
-#: LightX2V at 6 s and 10 s: on first-and-last-frame jobs VBench and the side-by-side look stay level with dense and
-#: the served loudness within 1 LU of it; the clip renders in 5.97 s against 6.23 s with two dense steps, and in
-#: 10.12 s against 10.90 s.
-SOL_ONE_DENSE_STEP_IMAGE = {"lightx2v": (get_num_frames(6), get_num_frames(10))}
+#: No preset is listed (LightX2V was, see `SOL_DEFAULT_ON`); a request asks with `H3_SOL_DENSE_STEPS_JOB=1`.
+SOL_ONE_DENSE_STEP_IMAGE: dict[str, tuple[int, ...]] = {}
 
 #: Clip lengths (frames) at which a preset's jobs with a keyframe run the ring attention matmuls (QK^T and
 #: softmax @ V) at LoFi when Sol-Attn is in force and `MINIMAX_H3_SDPA_MM_FIDELITY` is unset. Set on the worker,
 #: that switch wins for every job of every model: `hifi2` turns this default off, `lofi` runs every job at LoFi.
-#: LightX2V at 6 s and 10 s: on first-and-last-frame jobs VBench and the background measure stay level with HiFi2;
-#: the clip renders in 5.63 s against 6.03 s, and in 8.98 s against 10.21 s. Its reference jobs are not measured
-#: and keep HiFi2.
-RING_MATMUL_LOFI_IMAGE = {"lightx2v": (get_num_frames(6), get_num_frames(10))}
+#: No preset is listed (LightX2V was, see `SOL_DEFAULT_ON`): its jobs run at HiFi2 unless the worker sets `lofi`.
+RING_MATMUL_LOFI_IMAGE: dict[str, tuple[int, ...]] = {}
 
 #: The same for a preset's text jobs, at lengths `RING_MATMUL_LOFI_IMAGE` also lists (the start-frame warm request
-#: compiles their programs). LightX2V at 10 s: on five seeds VBench and the background measure stay level with
-#: HiFi2; the clip renders in 8.36 s against 9.34 s. Its 6 s text jobs are not settled and keep HiFi2.
-RING_MATMUL_LOFI_TEXT = {"lightx2v": (get_num_frames(10),)}
+#: compiles their programs).
+RING_MATMUL_LOFI_TEXT: dict[str, tuple[int, ...]] = {}
 
 # 10Eros-Max v1.0 Turbo with the MysticXXX LoRA fused in at 0.75, the file served as `v1tm`, named as the pipeline names
 # weights: the sha256 of the transformer file's safetensors header.

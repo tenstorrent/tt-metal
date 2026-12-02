@@ -14,6 +14,7 @@ import torch
 
 from ....models.transformers.minimax_h3.sol_prepass import SolGeometry, build_route_constants, route_factors
 from ....pipelines.minimax_h3 import pipeline_minimax_h3 as pm
+from ....pipelines.minimax_h3 import policy
 from ....pipelines.minimax_h3.packing import video_latent_num_frames
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
@@ -98,25 +99,80 @@ _LIGHTX2V = "/adapters/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors"
 _LIGHTX2V_REF = "/adapters/minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors"
 
 
+@pytest.fixture
+def lightx2v_listed(monkeypatch):
+    """The fl2v adapter listed in the default tables, as it was until its still backgrounds failed against tt-metal
+    main: what a preset that passes its checks gets."""
+    monkeypatch.setitem(policy.SOL_DEFAULT_ON, "lightx2v", 243)
+    monkeypatch.setitem(policy.SOL_ONE_DENSE_STEP_IMAGE, "lightx2v", (158, 243))
+    monkeypatch.setitem(policy.RING_MATMUL_LOFI_IMAGE, "lightx2v", (158, 243))
+    monkeypatch.setitem(policy.RING_MATMUL_LOFI_TEXT, "lightx2v", (243,))
+
+
 @pytest.mark.parametrize(
     ("lora", "task", "env", "expected"),
     [
-        # no switch set: up to 10 s, and one dense step for a 6 s or 10 s image job
-        (_LIGHTX2V, "t2va", {}, SolSchedule(max_frames=243, one_dense_step_frames=(158, 243))),
-        (_LIGHTX2V, "t2va", {"H3_SOL_DENSE_STEPS": "2"}, SolSchedule(max_frames=243)),
+        (_LIGHTX2V, "t2va", {}, None),  # not in `policy.SOL_DEFAULT_ON`
         (_LIGHTX2V, "t2va", {"H3_SOL_ATTN": "0"}, None),
+        (_LIGHTX2V, "t2va", {"H3_SOL_ATTN": "1"}, SolSchedule()),  # the on switch, its preset
+        (_LIGHTX2V, "t2va", {"H3_SOL_ATTN": "1", "H3_SOL_DENSE_STEPS": "1"}, SolSchedule(dense_steps=1)),
         (_LIGHTX2V, "ref2va", {}, None),
-        (_LIGHTX2V_REF, "ref2va", {}, SolSchedule(max_frames=243)),  # up to 10 s
+        (_LIGHTX2V_REF, "ref2va", {}, None),
         (_LIGHTX2V_REF, "ref2va", {"H3_SOL_ATTN": "0"}, None),
         (_LIGHTX2V_REF, "ref2va", {"H3_SOL_ATTN": "1"}, SolSchedule()),
         (_LIGHTX2V_REF, "t2va", {}, None),
         ("/adapters/other.safetensors", "t2va", {}, None),
     ],
 )
-def test_the_lightx2v_adapter_runs_sol_attn_by_default(monkeypatch, lora, task, env, expected):
+def test_the_lightx2v_adapters_run_sol_attn_only_on_request(monkeypatch, lora, task, env, expected):
     pipeline = _pipeline(monkeypatch, env, MiniMaxH3TurboPipeline)
     pipeline.hyperflow, pipeline.lora_path, pipeline.task = None, Path(lora), task
     assert pipeline._requested_sol_schedule() == expected
+
+
+@pytest.mark.parametrize("num_frames", [158, 243])  # 6 s, 10 s
+@pytest.mark.parametrize(
+    ("lora", "task", "kind"),
+    [
+        (_LIGHTX2V, "t2va", "text"),
+        (_LIGHTX2V, "t2va", "image"),  # a start-frame job
+        (_LIGHTX2V, "t2va", "last-frame"),  # a last frame, alone or beside a first one
+        (_LIGHTX2V_REF, "ref2va", "reference"),
+        (_LIGHTX2V_REF, "ref2va", "text"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("env", "sparse_from"),
+    [
+        ({}, None),  # no request setting: full attention on all 4 forwards
+        ({"H3_SOL_ATTN": "1"}, 2),  # the preset: 2 dense forwards, then sparse
+        ({"H3_SOL_ATTN": "1", SOL_DENSE_STEPS_JOB_ENV: "1"}, 1),
+        ({"H3_SOL_ATTN": "1", SOL_DENSE_JOB_ENV: "1"}, None),
+    ],
+)
+def test_lightx2v_runs_full_attention_at_hifi2_unless_the_request_asks_for_sol_attn(
+    monkeypatch, env, sparse_from, lora, task, kind, num_frames
+):
+    monkeypatch.delenv(_SDPA_FLAG, raising=False)
+    pipeline = _pipeline(monkeypatch, env, MiniMaxH3TurboPipeline)
+    pipeline.hyperflow, pipeline.lora_path, pipeline.task = None, Path(lora), task
+    pipeline._sol_schedule = pipeline._requested_sol_schedule()
+    latent_frames = video_latent_num_frames(num_frames)
+    sparse = [
+        pipeline._sol_schedule is not None
+        and not pipeline._is_sol_dense_step(
+            step,
+            num_latent_frames=latent_frames,
+            keyframes=kind in ("image", "last-frame"),
+            job=(kind, 4),
+            dense_steps=pipeline._sol_job_dense_steps(),
+        )
+        for step in range(4)
+    ]
+    assert sparse == [sparse_from is not None and step >= sparse_from for step in range(4)]
+    # The ring matmuls stay at HiFi2 with Sol-Attn too, so the warm-up has no LoFi program to compile.
+    assert not pipeline._ring_matmul_lofi(kind, latent_frames)
+    assert pipeline.ring_lofi_image_requests() == []
 
 
 @pytest.mark.parametrize("num_frames", [158, 243])  # 6 s, 10 s
@@ -165,7 +221,9 @@ def test_hyperflow_runs_full_attention_unless_the_request_asks_for_sol_attn(
         ({"H3_SOL_ATTN": "1"}, 158, True, 2),
     ],
 )
-def test_lightx2v_image_jobs_keep_one_dense_step_by_default(monkeypatch, env, num_frames, keyframes, dense_steps):
+def test_image_jobs_of_a_listed_preset_keep_one_dense_step_by_default(
+    monkeypatch, lightx2v_listed, env, num_frames, keyframes, dense_steps
+):
     pipeline = _pipeline(monkeypatch, env, MiniMaxH3TurboPipeline)
     pipeline.hyperflow, pipeline.lora_path = None, Path(_LIGHTX2V)
     pipeline._sol_schedule = pipeline._requested_sol_schedule()
@@ -335,8 +393,8 @@ def test_the_sol_default_is_keyed_by_the_job_kinds_that_were_judged(reference_ki
         ({}, None, "t2va", "image", 158, False),  # HyperFlow
     ],
 )
-def test_lightx2v_image_and_10s_text_jobs_run_the_ring_matmuls_at_lofi_by_default(
-    monkeypatch, env, lora, task, job_kind, num_frames, lofi
+def test_image_and_10s_text_jobs_of_a_listed_preset_run_the_ring_matmuls_at_lofi_by_default(
+    monkeypatch, lightx2v_listed, env, lora, task, job_kind, num_frames, lofi
 ):
     monkeypatch.delenv(_SDPA_FLAG, raising=False)
     pipeline = _pipeline(monkeypatch, env, MiniMaxH3TurboPipeline)
@@ -349,7 +407,7 @@ def test_lightx2v_image_and_10s_text_jobs_run_the_ring_matmuls_at_lofi_by_defaul
     ("env", "lora", "lengths"),
     [({}, _LIGHTX2V, [158, 243]), ({_SDPA_FLAG: "hifi2"}, _LIGHTX2V, []), ({}, "/adapters/other.safetensors", [])],
 )
-def test_the_warm_up_runs_both_image_job_kinds_of_each_lofi_length(monkeypatch, env, lora, lengths):
+def test_the_warm_up_runs_both_image_job_kinds_of_each_lofi_length(monkeypatch, lightx2v_listed, env, lora, lengths):
     monkeypatch.delenv(_SDPA_FLAG, raising=False)
     pipeline = _pipeline(monkeypatch, env, MiniMaxH3TurboPipeline)
     pipeline.hyperflow, pipeline.lora_path = None, Path(lora)
