@@ -44,10 +44,19 @@ if [ ! -e "$B/DONE" ]; then
         --out "$B" --prompt-file "$PROMPT" --hyperflow-src "$R/src-gh-hyperflow/repo/src" --weights "$HF" \
         --num-frames 124 --seed "$SEED" --threads 4 "${IMAGE[@]}" --ours-dir "$D/ours-hyperflow" --pair "$PAIR" --name b &
     pid=$!
-    # the first number the minute it exists: forward 1 has the same input in both arms
-    while kill -0 "$pid" 2>/dev/null && ! grep -q '"stage": "pair", "index": 1,' "$B/progress.jsonl" 2>/dev/null; do sleep 20; done
-    row=$(grep '"stage": "pair", "index": 1,' "$B/progress.jsonl" 2>/dev/null | tail -n 1)
-    [ -n "$row" ] && note "A/B $CELL forward 1 (same input in both arms; ours = our loader's rounded weights, against the authors' side branch): $row; clip of arm B about 3 h after its start; rows in $B/progress.jsonl"
+    told=
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ -z "$told" ]; then  # the first number the minute it exists: forward 1 has the same input in both arms
+            row=$(grep '"stage": "pair", "index": 1,' "$B/progress.jsonl" 2>/dev/null | tail -n 1)
+            [ -n "$row" ] && { told=1; note "A/B $CELL forward 1 (same input in both arms; ours = our loader's rounded weights, against the authors' side branch): $row; clip of arm B about 3 h after its start; rows in $B/progress.jsonl"; }
+        fi
+        # this arm is the lowest-priority load on the host: it gives way before memory runs out for the other runs
+        # (a rerun reads its finished forwards back)
+        if [ "$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)" -lt 8 ]; then
+            say "host memory under 8 GB: arm B stopped to protect the other runs"; kill "$pid"; wait "$pid"; exit 11
+        fi
+        sleep 20
+    done
     wait "$pid"; rc=$?
     [ "$rc" = 0 ] && [ -e "$B/DONE" ] || { say "arm B failed rc=$rc"; tail -n 5 "$B/run.log"; exit 7; }
 fi
