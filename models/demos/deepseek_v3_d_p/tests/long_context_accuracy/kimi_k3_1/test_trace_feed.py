@@ -3,10 +3,13 @@
 """Kimi-K3.1 deep layers teacher-fed from the 1M vLLM trace (``trace_cases.TRACE_CASES``: DSA layer 92, MoE layers 12,
 48, 84, 92), each on one 4x4 stage, every row scored against the GPU (``run.run_case``: ``LC_STAGE`` / ``LC_CHUNK`` /
 ``LC_INPUT_CHECK`` progress lines, then one ``LONG_CONTEXT_RESULT=`` line). A local study, not a CI test: it skips
-unless ``$TT_K31_TRACE_FEED`` is ``1``, since it reads the 852 GB trace from Weka (~15 min a case at 1M).
+unless ``$TT_K31_TRACE_FEED`` is ``1``, since it reads the 852 GB trace from Weka (~1-2 min a case at 1M on one tray half).
 
-    TT_K31_TRACE_FEED=1 scripts/run_safe_pytest.sh \\
-        "models/demos/deepseek_v3_d_p/tests/long_context_accuracy/kimi_k3_1/test_trace_feed.py::test_k31_trace_feed[k31-l92-dsa-trace-1044480]" -vv
+Each case runs on one Galaxy tray half (a [4, 4] mesh, SP on axis 1), as ``run_4x4_stage_tests.sh`` narrows it:
+
+    TT_K31_TRACE_FEED=1 models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh --half top -- \\
+        models/demos/deepseek_v3_d_p/tests/long_context_accuracy/kimi_k3_1/test_trace_feed.py \\
+        -k "k31-l92-dsa-trace-1044480" -s -vv
 """
 
 from __future__ import annotations
