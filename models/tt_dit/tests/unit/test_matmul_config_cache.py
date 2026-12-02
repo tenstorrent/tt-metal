@@ -54,3 +54,59 @@ def test_register_matmul_configs_clears_the_cache(untabled_shape) -> None:
     matmul.register_matmul_configs({"8x8": {untabled_shape: (1, 7, 5, (1, 1))}})
 
     assert _blocks(matmul.get_matmul_config(*untabled_shape, grid)) == (1, 7, 5, 1, 1)
+
+
+_EXACT = (32 * 1003, 32 * 9, 32 * 11)
+
+
+@pytest.fixture
+def exact_shape():
+    yield _EXACT
+    for table in (matmul.matmul_shape_configs, matmul.agmm_shape_configs):
+        for key in [key for key in table if key[:3] == _EXACT]:
+            del table[key]
+    matmul._clear_config_caches()
+
+
+def _agmm(M, K, N, cluster_size=4):
+    grid, config, workers = matmul.get_agmm_config(
+        M,
+        K,
+        N,
+        full_grid=ttnn.CoreCoord(12, 10),
+        cluster_size=cluster_size,
+        num_links=2,
+        core_grid=ttnn.CoreCoord(12, 9),
+    )
+    return (grid.x, grid.y), _blocks(config), workers
+
+
+def test_shape_tables_change_only_their_exact_shape(exact_shape) -> None:
+    M, K, N = exact_shape
+    grid = ttnn.CoreCoord(8, 8)
+    shapes = [(M, K, N), (M + 32, K, N)]
+    matmul_before = [_blocks(matmul.get_matmul_config(*shape, grid)) for shape in shapes]
+    agmm_before = [_agmm(*shape) for shape in shapes]
+
+    matmul.register_shape_configs(
+        agmm={(M, K, N, 8): ((6, 5), (2, 3, 4, (1, 2)), 3)}, matmul={(M, K, N, 12, 9): (2, 3, 4, (1, 2))}
+    )
+
+    assert [_blocks(matmul.get_matmul_config(*shape, grid)) for shape in shapes] == matmul_before
+    assert [_agmm(*shape) for shape in shapes] == agmm_before
+    assert matmul.agmm_shape_buffers(M, K, N, 4) is None
+
+
+def test_exact_shape_rows_override_every_other_resolution(exact_shape) -> None:
+    M, K, N = exact_shape
+    matmul.get_matmul_config(M, K, N, ttnn.CoreCoord(8, 8), default_block_size=(4, 4, 4))
+    _agmm(M, K, N)
+
+    matmul.register_shape_configs(
+        agmm={(M, K, N, 4): ((6, 5), (2, 3, 4, (1, 2)), 3)}, matmul={(M, K, N, 8, 8): (1, 3, 5, (1, 1))}
+    )
+
+    config = matmul.get_matmul_config(M, K, N, ttnn.CoreCoord(8, 8), default_block_size=(4, 4, 4))
+    assert _blocks(config) == (1, 3, 5, 1, 1)
+    assert _agmm(M, K, N) == ((6, 5), (2, 3, 4, 1, 2), 3)
+    assert matmul.agmm_shape_buffers(M, K, N, 4) == 3
