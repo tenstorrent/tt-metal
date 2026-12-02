@@ -57,9 +57,19 @@ BF8_TILE_BYTES, BF16_TILE_BYTES, BF4_TILE_BYTES = 1088, 2048, 576
 CB_U_X_RM, CB_U_X, CB_U_GATE, CB_U_UP, CB_U_DOWN, CB_U_PARAM_C, CB_U_PARAM_W, CB_U_SCRATCH = 0, 1, 2, 3, 4, 5, 6, 7
 CB_U_OUT, CB_U_PG, CB_U_PU, CB_U_ACT, CB_U_PD = 16, 24, 25, 26, 27
 UNIT_NONE = 0xFFFFFFFF
-# A core's circular buffers of the unit program at most (bytes): the worker L1 starts at 112,576 (41,888 B + the default
-# kernel-config ring of 70,688) and the serving form's lowest L1 tensor is at 946,944; nothing of a prefill program may
-# lie over the decode model's L1 tensors (goal50/pf/NOTES.md, FOR KA).
+# A core's circular buffers of the UNIT program at most (bytes): the worker L1 starts at 112,576 (41,888 B + the default
+# kernel-config ring of 70,688) and the serving form's lowest L1 tensor is at 946,944, so a unit program within the cap
+# ends below the decode model's L1 tensors. It is a limit on THAT program only (the newest one: it adds no overlap), not
+# an invariant of the serving form: the stack's stock programs reach past 946,944 (unified_routed_expert_moe fits its
+# buffers to the WHOLE of a core's L1; the stack's first program alone ends at 1,097,728), and so do two of this
+# module's at a hidden size of 6144: untilize_gather_rows (trim xg) with 1,225,984 B a core at 4,096 rows and
+# untilize_used on the expert output (trim out) with 1,208,704 B, i.e. up to 1,338,560 (tests/hy4/
+# test_hy4_sliced_cell.py logs them). What keeps the decode step right is the restore trace that follows EVERY
+# prefill pass (fused/model/restore.py: every host-written L1 tensor of the step rewritten, its zero ranges and
+# semaphores set) and the frame tables written again before the next decode pass (fused/model/
+# prefill_decode_model.py). The two untilize programs would fit under the cap with CB_UT_IN and CB_UT_OUT at two
+# column blocks instead of one / two tile rows (242,944 and 155,008 B by the same arithmetic): not done, their time
+# has not been measured that way.
 UNIT_L1_CAP = 834368
 
 
@@ -848,7 +858,7 @@ class TtSlicedRoutedExperts:
         total = sum(page * pages for _, _, page, pages in sizes)
         assert total <= UNIT_L1_CAP, (
             f"the unit program's circular buffers take {total} B a core (m_max {m_max}, part {part}); the cap is "
-            f"{UNIT_L1_CAP}: in the serving process they must end below the decode model's lowest L1 tensor"
+            f"{UNIT_L1_CAP}: with more this program would no longer end below the serving form's lowest L1 tensor"
         )
         if not getattr(self, "_unit_logged", False):
             self._unit_logged = True
