@@ -133,3 +133,36 @@ Read this section first; the ones above are history.
   change and the Sol sparse steps about double it; the pruned 10Eros checkpoints run LoFi (transformer_block_minimax_h3.py)
   and Sol steps by default. Measured on LightX2V only.
 - Drift check of 01:44 PST (3 files outside the spec's paths): they are the cleanup's, on the -clean branch only.
+
+## State at 02:16 PST 12-02 (run 4116): fix and shift landed, the cleanup waits on blx04 job 129
+- Job 123 (chain j4, label lx.fix, head e1d48ddcc360, no switch set) ended 0 at 02:00 PST. Both records: pattern dddd,
+  ring_matmul_lofi false, sdpa_matmul_fidelity_built None (the op's HiFi2), arm_env {} and load_env {}. Latent, picture CRC
+  and sound digests equal arm b's (H3_SOL_ATTN=0 on 9cf21b09f31b): start frame 13053da1dcfa77e4 / d1991b69 /
+  4b8c90379d75f05d, text 891cc4480e08a947 / 1c2ba1d6 / 5d5447d4d4ba408a. Still windows: start frame 0.16/0.13 (main
+  0.14/0.13, before 0.65/0.70), text 0.22/0.13 (main 0.23/0.14, before 0.77/0.82). Sheets `.../lightx2v-static/fix-s44/`
+  and `fix-s42/`, pairs `.../pairs/lx-ex4s-10-f4-s44-fix-vs-a.mp4` and `lx-ex4-10-f4-s42-fix-vs-a.mp4`. An AI read the
+  stills and difference sheets; nobody watched motion.
+- Device seconds from the job records (no timing run): a full HiFi2 forward 2.24-2.28 s against 1.35-1.87 s sparse LoFi,
+  so the denoise of a 10 s clip is about 9.1-9.2 s against about 6.1 s (start frame) and 6.9 s (text) before.
+- LANDED 02:04 PST: e1d48ddcc360 (the fix), push marker `tt-project/state/pushes/t1131-20261202-100231-475473.json`.
+  `landed:` note, sulphur note bc3e16428d0844b8, a normal notify (queued) and milestone receipts on o408 and o413 are done.
+  The first push was refused because checks.json named the cleanup's head; rerunning `ttp checks --target origin/ltx-rt`
+  on the fix's branch rewrote it.
+- Shift: a fresh ponytail review of the amended commit passed (02:08 PST, two notes: the subject and one docstring line,
+  both fixed). Rebased onto the fix as b6a097564b9a; its test file `16 passed`, on the base sources `5 failed, 11 passed`;
+  `ttp checks --target origin/ltx-rt` passed (runs/4116/checks-b6a097564b9a.json).
+  LANDED 02:13 PST: b6a097564b9a, push marker `tt-project/state/pushes/t1131-20261202-101145-926767.json`. `landed:` note
+  and sulphur note 56f60c326a6490a8 are done. No device job.
+- Updates of 02:02 PST (order o425, message id 2382; Sulphur 3 from Hugging Face, the accuracy method, "say ErosMax, not
+  Turbo"): nothing changes here; this task touches no ErosMax, Mystic or Sulphur 3 row or clip.
+- STILL OPEN: the cleanup c40ae99126ee (branch `...-hedgehog-clean`, on e1d48ddcc360). Its device run is blx04 job 129
+  (chain j5, detached as chain1131-j5b of run 4116; state `tt-project/t1131/j5.state`), queued 3rd at 02:14 PST behind 126
+  (quad), 127 (task 1124) and 128 (task 1122). `after-j5b` then writes `tt-project/state/runs/4116/after-j5b.log` and `.rc`.
+  NEXT: read that log (RECORD lines must show pattern dddd, LoFi false, commit c40ae99126ee; SAME lines against lx.fix for
+  latent, picture and sound) and the sheets in `.../lightx2v-static/clean-s44/` and `clean-s42/`. If the job failed, quote
+  its last 20 log lines and first error line. If the same bytes: `git rebase origin/ltx-rt` on the -clean branch (the shift
+  touched pipeline_minimax_h3_turbo.py and weights_minimax_h3.py; the cleanup touches neither weights file, check the
+  turbo file for a conflict), rerun its tests and `ttp checks --target origin/ltx-rt`, `ttp push --detach`, a `landed:`
+  note, a line to sulphur that it changes no output, final receipts on o408 and o413. The variants' path on the cleanup
+  head is not device-tested by this task (the park of message id 2334); attention_minimax_h3.py is byte-identical to its
+  contents before the LoFi plumbing.
