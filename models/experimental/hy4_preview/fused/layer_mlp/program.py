@@ -131,6 +131,15 @@ HUB_EARLY_DEFAULT = os.environ.get("HY4_MLP_HUB_EARLY", "1") != "0"
 # us the fetch of the NEXT attention site (into the chain's arena range, by the root's reduce cores: what the site
 # reader's tail did) waits after the launch. HY4_MLP_CHAIN_HOLD_US.
 CHAIN_HOLD_US = float(os.environ.get("HY4_MLP_CHAIN_HOLD_US", "0"))
+# HY4_MLP_RELAY_PAUSE=1 (off by default: the relay kernel's text as it is): that fetch issues no round while the wall
+# clock is in [at, at + length) us behind the launch, MlpLayer.relay_pause_us (two runtime arguments of the relay;
+# HY4_MLP_RELAY_PAUSE_US=<at>,<length>, default 18,6): the program's own broadcast X1' leaves the root 20.4 us behind
+# the launch (the 8-row resident site) and the relay's traffic then costs every other chip's x 4 us (measured on the
+# far chips' own clocks, goal50/dec/NOTES.md S20: the 6-layer step - 15 us at 8 rows, - 8 us at 4). Only this
+# program's relay has the pause: the fetch that rides in P2 and a HEAD's relay keep their text.
+RELAY_PAUSE = os.environ.get("HY4_MLP_RELAY_PAUSE", "0") == "1"
+RELAY_PAUSE_US = tuple(float(v) for v in os.environ.get("HY4_MLP_RELAY_PAUSE_US", "18,6").split(","))
+assert len(RELAY_PAUSE_US) == 2 and min(RELAY_PAUSE_US) >= 0, RELAY_PAUSE_US
 
 
 def moe_defaults(arena: bool) -> dict:
@@ -606,6 +615,7 @@ class MlpLayer:
         # tail build's size options (its binaries stay inside the launch ring's entry) and its own pad.
         self.site_tail_off = False
         self.chain_hold_us = CHAIN_HOLD_US
+        self.relay_pause_us = RELAY_PAUSE_US if RELAY_PAUSE else None  # ((at, length) us behind the launch; None: none)
         self.fetch_stamps = None  # (measurement) an L1 address of 4 words on the root's reduce cores for the relay
         self.gamma = None
         self.table = None
@@ -953,6 +963,7 @@ class MlpLayer:
             site.chain["address"],
             self.root_reduce,
             hold_us=self.chain_hold_us,
+            pause=self.relay_pause_us,
             stamps=self.fetch_stamps,
             # (the split attention site: the site cores' compute kernels wait for their pages: sem_stat's high half)
             # (only a site built with the tail: an unsplit site's root reader takes any count in that word for its
