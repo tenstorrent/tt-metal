@@ -28,9 +28,14 @@ constexpr uint32_t CB_W = get_compile_time_arg_val(2);
 constexpr uint32_t CB_OUT = get_compile_time_arg_val(3);
 constexpr uint32_t CT = get_compile_time_arg_val(4);
 constexpr bool OUT_BF16 = get_compile_time_arg_val(5) != 0;
-constexpr uint32_t F32 = static_cast<uint32_t>(DataFormat::Float32);
-constexpr uint32_t BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
 constexpr uint32_t D_ACC = 0, D_OP = 1;
+
+FORCE_INLINE void round_to_bf16() {
+    constexpr uint32_t f32 = static_cast<uint32_t>(DataFormat::Float32);
+    constexpr uint32_t bf16 = static_cast<uint32_t>(DataFormat::Float16_b);
+    typecast_tile_init<f32, bf16>();
+    typecast_tile<f32, bf16>(D_ACC);
+}
 }  // namespace
 
 void kernel_main() {
@@ -67,8 +72,7 @@ void kernel_main() {
         mul_binary_tile_init();
         mul_binary_tile(D_ACC, D_OP, D_ACC);
         if constexpr (OUT_BF16) {
-            typecast_tile_init<F32, BF16>();
-            typecast_tile<F32, BF16>(D_ACC);
+            round_to_bf16();
         }
         tile_regs_commit();
         cbx.pop_front(1);
