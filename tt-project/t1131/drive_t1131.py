@@ -64,6 +64,7 @@ ROOT = Path(os.environ["T1131_ROOT"])
 DEADLINE = float(os.environ["T1131_DEADLINE"])
 LABEL = os.environ.get("T1131_LABEL", "")
 JOB = os.environ.get("T1131_JOB", "")
+COMMIT = os.environ.get("T1131_COMMIT", "")  # the tree copy's commit, as run1131.sh checked it
 PLAN = [x for x in os.environ.get("T1131_PLAN", "").split(",") if x]
 OPT = [x for x in os.environ.get("T1131_OPT", "").split(",") if x]
 ADAPTER = os.environ.get("T1131_ADAPTER", "")
@@ -121,7 +122,7 @@ def _term(signum, frame):
 
 def _append(name, rec):
     with open(ROOT / name, "a") as f:
-        f.write(json.dumps({"job": JOB, "label": LABEL, **rec}) + "\n")
+        f.write(json.dumps({"job": JOB, "label": LABEL, "commit": COMMIT, **rec}) + "\n")
         f.flush()
         os.fsync(f.fileno())
 
@@ -227,7 +228,7 @@ def test_t1131(mesh_device):
         "trace_denoise": pipeline.trace_denoise, "switches": switches, "requested_sol": str(requested),
         "sol_schedule": str(getattr(pipeline, "_sol_schedule", None)), "sol_preset": preset,
         "sol_presets": {k: str(v) for k, v in policy.SOL_PRESETS.items()},
-        "sol_default_on": {k: v for k, v in policy.SOL_DEFAULT_ON.items()}, "sol_default_on_text": dict(policy.SOL_DEFAULT_ON_TEXT),
+        "sol_default_on": {k: v for k, v in policy.SOL_DEFAULT_ON.items()}, "sol_default_on_text": dict(getattr(policy, "SOL_DEFAULT_ON_TEXT", {})),
         "lowres_defaults": [[str(k[0])[:12], *k[1:], *v] for k, v in pm.LOWRES_DEFAULTS.items()],
         "video_shift": pipeline.video_shift, "audio_shift": pipeline.audio_shift, "host": _host(),
     })
@@ -386,7 +387,7 @@ def test_t1131(mesh_device):
         kept = {k: v for k, v in rec.items() if k != "log"}
         kept["attention_log"] = [x for x in lines if "attention: " in x or "low-res" in x or "LoFi" in x][:8]
         tmp = ROOT / f"{name}.json.tmp"
-        tmp.write_text(json.dumps({"job": JOB, "label": LABEL, **kept}, indent=1))
+        tmp.write_text(json.dumps({"job": JOB, "label": LABEL, "commit": COMMIT, **kept}, indent=1))
         os.replace(tmp, ROOT / f"{name}.json")
         logger.info(f"T1131 kept {name}: {rec['render_s']} s, steps {rec['step_s']}, pattern {pattern}, lofi {lofi}, schedule {schedule}, "
                     f"noise {req.get('noise_sha256')}, latent {rec.get('latent_sha256')}, warnings {rec['warnings'] or 'none'}")

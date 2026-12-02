@@ -77,6 +77,8 @@ xm) export MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_QKV_MM_FIDELITY=hifi4 MINIMA
 xs) export MINIMAX_H3_STEP_CACHE=0; T1131_LOAD_KEYS="$T1131_LOAD_KEYS MINIMAX_H3_STEP_CACHE" ;;
 xa) export MINIMAX_H3_ADALN_PRECOMPUTE=0; T1131_LOAD_KEYS="$T1131_LOAD_KEYS MINIMAX_H3_ADALN_PRECOMPUTE" ;;
 xv) export H3_VAE_DECODER_MM_FIDELITY=HiFi4 ;;
+# fix: no load-time setting; the landing head of the fix at its tree defaults, kept apart from the served commit's clips
+fix) ;;
 *) echo "T1131_INPUT unknown variant $VARIANT of $LABEL"; exit 2 ;;
 esac
 E=$TT_DIT_CACHE_DIR/minimax-h3
@@ -103,6 +105,7 @@ grep -q '^# READY1131' $DRIVER 2>/dev/null || { echo "T1131_INPUT the driver $DR
 left=$((START + BUDGET - $(date +%s)))
 mkdir -p $O/home $R/tmp; cd $O || exit 3
 rm -f $O/stopped $O/done
+export T1131_COMMIT=$want
 export HOME=$O/home T1131_DEADLINE=$((START + BUDGET - 40)) T1131_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
 printf '%s=%s\n' LABEL "$LABEL" SHA "$SHA" left "$left" job "$T1131_JOB" cache "$TT_DIT_CACHE_DIR" plan "$PLAN" opt "$OPT" adapter "$T1131_ADAPTER" \
   load_switches "$(env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES)|H3_VAE_DECODER)' | sort | tr '\n' ' ')"
