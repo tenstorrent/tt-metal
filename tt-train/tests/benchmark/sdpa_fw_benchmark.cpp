@@ -7,10 +7,10 @@
 // on the command line. Prints host microseconds per launch (the timed loop sits between two device
 // syncs) and the speedup. main's own kernel is not timed here: build this file on the merge-base with
 // run() calling sdpa_fw(query, key, value, sc.mask_type, mask, 0.0F, true, gate) to compare. Measured
-// that way on Blackhole p150b (merge-base 0fff850f3c6 vs this branch, us per launch), this kernel at
-// main's chunking is within 0.9% of main's kernel on every row but the mask-tensor one, where it is 6.6%
-// faster; so the speedups below are the chunking (and, with a mask tensor, the head stacking), not a
-// kernel change, except for that 6.6%:
+// that way on Blackhole p150b (merge-base 0fff850f3c6 vs this branch at 136139c8062, us per launch), this
+// kernel at main's chunking is within 0.9% of main's kernel on every row but the mask-tensor one, where it
+// is 6.6% faster; so the speedups below are the chunking (and, with a mask tensor, the head stacking), not
+// a kernel change, except for that 6.6%:
 //
 //   scenario                    main's kernel   this kernel, main's chunking   default pick
 //   tinyllama_s2048_causal             1656.4                         1661.6          873.3
@@ -21,7 +21,8 @@
 //   llama8b_s2048_arbitrary          not timed                         6651.8         2086.9
 //   tinyllama_s2048_causal_gate        1704.1                         1714.9          941.6
 //
-// Per-chip rows on p150b with a 120-core compute grid (warmup 3, measured 20):
+// Per-chip rows on p150b with a 120-core compute grid, at 8ac72dbac77 (warmup 3, measured 20). Qwen3.8 TP4
+// is 6/1 heads at D=256, Llama-70B TP8 8/1 heads at D=128:
 //   scenario                    main's chunking   default pick   picked Q/K/H
 //   qwen3_8_tp4_s1024_causal              402.3          400.5       32/128/1
 //   qwen3_8_tp4_s8192_causal            17537.2         6120.3      128/128/1
@@ -31,7 +32,10 @@
 // not distributed training. At 130 cores the Llama-70B 2k row stays at q32/k128/h1 too: its 128
 // two-row causal pairs cannot fill the grid. PR #62646 replaces that balance rule.
 //
-// Long-context training on the same device: NanoLlama3 char, B=1, S=8192, six blocks, Hq/Hkv=6/3,
+// Both tables and the training run below were measured before main was merged into this branch
+// (a20a84e0ebc).
+//
+// Long-context training on the same device, at 8ac72dbac77: NanoLlama3 char, B=1, S=8192, six blocks, Hq/Hkv=6/3,
 // D=64, AdamW, seed 5489. nano_gpt's reported median for steps 4..23: 135.8 ms with sdpa_fw pinned
 // to q32/k128/h1 at the autograd call, 119.3 ms with the default pick. All 23 logged losses match.
 // Both runs use this kernel; this is not a comparison against a build of main. Reproduce with
