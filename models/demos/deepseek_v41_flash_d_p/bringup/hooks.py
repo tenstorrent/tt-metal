@@ -1304,8 +1304,9 @@ def batch_call_settings(env=None) -> tuple:
     # writes, read per call) likewise, refreshed like POS_DYNAMIC; INDEXER_BMAX_COMPUTE (PB.FBM: the block maxes on the
     # score's compute kernel, read per indexer call) likewise, refreshed like POS_DYNAMIC
     # MM_TUNED256 (PB.MM256: the 8192 chunk's re-swept matmul configs, tt/mm_configs.py, read per call) likewise,
-    # refreshed like POS_DYNAMIC; WOA_BANK (WA.3: wo_a's per-bank weight copy, read per wo_a call) likewise, refreshed
-    # like POS_DYNAMIC; a held model lacking the copy it selects gets it in batch_call_apply (WOA_BANK_COPIES, OV-77);
+    # refreshed like POS_DYNAMIC; MM_TUNED160 (MB.9: the 5120 chunk's re-swept matmul configs, tt/mm_configs.GALAXY160 /
+    # GMM160, read per call; CO.1 brought it from model_bringup) likewise, refreshed like POS_DYNAMIC; WOA_BANK (WA.3:
+    # wo_a's per-bank weight copy, read per wo_a call) likewise, refreshed like POS_DYNAMIC; a held model lacking the copy it selects gets it in batch_call_apply (WOA_BANK_COPIES, OV-77);
     # WQB_BANK (QB.1: wq_b's G = 1 per-bank weight copy, read per wq_b call) likewise (WQB_BANK_COPIES)
     return (
         "PREFILL_END",
@@ -1332,6 +1333,7 @@ def batch_call_settings(env=None) -> tuple:
         "INDEXER_BLOCK_SELECT_MIN_PACKED",
         "INDEXER_BMAX_COMPUTE",
         "MM_TUNED256",
+        "MM_TUNED160",
         "WOA_BANK",
         "WQB_BANK",
         "COMMON_VALUE_SLOTS",
@@ -1357,6 +1359,7 @@ def batch_call_apply(model) -> None:
         _settings.snap["INDEXER_BLOCK_SELECT_MIN_PACKED"] = _settings._read("INDEXER_BLOCK_SELECT_MIN_PACKED")
         _settings.snap["INDEXER_BMAX_COMPUTE"] = _settings._read("INDEXER_BMAX_COMPUTE")  # PB.FBM: likewise
         _settings.snap["MM_TUNED256"] = _settings._read("MM_TUNED256")  # PB.MM256: likewise
+        _settings.snap["MM_TUNED160"] = _settings._read("MM_TUNED160")  # MB.9 (CO.1): likewise
         _settings.snap["WOA_BANK"] = _settings._read("WOA_BANK")  # WA.3: likewise
         _settings.snap["WQB_BANK"] = _settings._read("WQB_BANK")  # QB.1: likewise
     # WA.3 (OV-77): a load uploads only WOA_BANK's wo_a copy (WOA_BANK_COPIES=selected); a held model put to the other

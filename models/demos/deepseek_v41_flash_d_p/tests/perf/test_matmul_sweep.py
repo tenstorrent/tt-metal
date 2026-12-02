@@ -32,6 +32,18 @@ test_sweep     per distinct call of the capture (sites above P23_MIN_MS per chun
     merge_shards(N)" -> generated/ds41_p23/sweep.json and galaxy_table.py (tt/mm_configs.GALAXY)
     PYTHONPATH=$PWD scripts/run_safe_pytest.sh --run-all --no-precompile \\
         models/demos/deepseek_v41_flash_d_p/tests/perf/test_matmul_sweep.py -k sweep
+    PB.MM256 (8x4, 8192 chunk): the capture by tests/test_mm256_offon.py (MM256_PARTS=capture, resident runner) ->
+    generated/ds41_mm256/calls_mm256.json; resident runner stopped; N shards on single cards in parallel:
+        P23_OUT=generated/ds41_mm256 P23_EXACT=1 P23_SHARD=i/N P23_CALLS=calls_mm256.json P23_MIN_MS=0 \
+            scripts/run_safe_pytest.sh --device auto --run-all --no-precompile \
+            models/demos/deepseek_v41_flash_d_p/tests/perf/test_matmul_sweep.py -k test_sweep_card
+    then merge_shards(N) (P23_OUT / P23_EXACT set) -> galaxy_table.py: tt/mm_configs.GALAXY256 / GMM256
+    MB.9 (8x4, 5120 chunk, OWNER rule 3): the capture by tests/test_mm160_offon.py (MM160_PARTS=capture, resident
+    runner) -> generated/ds41_mm160/calls_mm160.json; resident runner stopped; 12 shards on single cards in parallel:
+        P23_OUT=generated/ds41_mm160 P23_WIDE=1 P23_SHARD=i/12 P23_CALLS=calls_mm160.json P23_MIN_MS=0 \
+            P23_TIMEOUT_S=3600 scripts/run_safe_pytest.sh --device auto --run-all --no-precompile \
+            models/demos/deepseek_v41_flash_d_p/tests/perf/test_matmul_sweep.py -k test_sweep_card
+    then merge_shards(12) (P23_OUT / P23_WIDE set) -> galaxy_table.py: tt/mm_configs.GALAXY160 / GMM160
 """
 
 from __future__ import annotations
@@ -63,6 +75,13 @@ EXACT = os.environ.get("P23_EXACT") == "1"
 # ttnn current config; minimal_matmul at the current K block (its K blocks are summed by the packer's L1 accumulation)
 # for a minimal one; grouped_matmul at the current block_w (likewise)
 ASSOC = os.environ.get("P23_ASSOC") == "1"
+# MB.9 (P23_WIDE=1, diagnostic): EXACT's wider candidate set plus every in0 block dividing K (PS.2's wq_b bw 20), 1D
+# out blocks narrower than per_core_N and minimal M blocks dividing M (160 rows: 5 tiles); judged as OWNER rule 3
+# (2026-11-23): deterministic, error vs float64 not worse than TODAY's config's (the GALAXY entry, else the rule) +1 %,
+# within one bf16 step of auto, never "minimal auto" (the card's 12 x 10 grid > 110 cores, FIX.15); bit-identity with
+# today's output is NOT a criterion (DS41-390). The table is GALAXY160 / GMM160 (tt/mm_configs.py, MM_TUNED160)
+WIDE = os.environ.get("P23_WIDE") == "1"
+BIG = EXACT or WIDE  # (the widened candidate set)
 ITERS = int(os.environ.get("P23_ITERS", "20"))
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 DT = {
@@ -222,6 +241,8 @@ def candidates(call: dict, grid, budget: int) -> list[tuple[str, str, object]]:
         out += _cands_2d(kind, grid, Mt, Kt, Nt, a, b, o, fp32, dst, budget, (1, 2, 4, 8, 16, 32), fuse_batch=False)
         return out
     bws2 = (2, 4, 8, 16, 32) if EXACT else (2, 4, 8, 16)  # PB.MM256: + 32 tiles of K
+    if WIDE:  # MB.9: every in0 block dividing K (up to 64 tiles)
+        bws2 = tuple(d for d in _divisors(Kt, 64) if d >= 2)
     out += _cands_2d(kind, grid, Mt, Kt, Nt, a, b, o, fp32, dst, budget, bws2, fuse_batch=True)
     # 1D multicast: in0 (N over the cores, all M a core) or in1 (M over the cores, all N a core)
     cores = grid.x * grid.y
@@ -230,39 +251,52 @@ def candidates(call: dict, grid, budget: int) -> list[tuple[str, str, object]]:
         if mcast_in0:
             pm, pn = Mt, math.ceil(Nt / cores)
             # PB.MM256: also wider per-core N (fewer cores, each more columns) up to twice the minimum
-            pns = range(pn, 2 * pn + 1) if EXACT else (pn,)
+            pns = range(pn, 2 * pn + 1) if BIG else (pn,)
             shapes1d += [(True, pm, q) for q in pns if q == pn or math.ceil(Nt / q) < math.ceil(Nt / (q - 1))]
         else:
             pm, pn = math.ceil(Mt / cores), Nt
             shapes1d.append((False, pm, pn))
+    bws1 = (1, 2, 4, 8, 16, 32) if EXACT else (1, 2, 4, 8, 16)
+    if WIDE:  # MB.9: every in0 block dividing K (up to 64 tiles)
+        bws1 = tuple(_divisors(Kt, 64))
     for mcast_in0, pm, pn in shapes1d:
-        for bw in (1, 2, 4, 8, 16, 32) if EXACT else (1, 2, 4, 8, 16):
+        # MB.9 (WIDE): out blocks narrower than per_core_N too (PS.2's wq_b: out_block 5 x 2 at per_core_N 10)
+        obs = [(pm, pn)] + ([(pm, w) for w in _divisors(pn) if 2 <= w < pn] if WIDE else [])
+        for bw in bws1:
             if Kt % bw or _l1_2d(pm, pn, bw, a, b, o, fp32) > budget:
                 continue
-            for sh, sw in _subblocks(pm, pn, dst)[: 3 if EXACT else 1]:
-                out.append(
-                    (
-                        f"1d {'in0' if mcast_in0 else 'in1'} pm{pm} pn{pn} bw{bw} sb{sh}x{sw}",
-                        kind,
+            for ob_h, ob_w in obs:
+                tag_ob = "" if (ob_h, ob_w) == (pm, pn) else f" ob{ob_h}x{ob_w}"
+                for sh, sw in _subblocks(ob_h, ob_w, dst)[: 3 if BIG else 1]:
+                    out.append(
                         (
-                            "1d",
-                            dict(
-                                grid=(grid.x, grid.y),
-                                in0_block_w=bw,
-                                out_subblock_h=sh,
-                                out_subblock_w=sw,
-                                out_block_h=pm,
-                                out_block_w=pn,
-                                per_core_M=pm,
-                                per_core_N=pn,
-                                mcast_in0=mcast_in0,
+                            f"1d {'in0' if mcast_in0 else 'in1'} pm{pm} pn{pn}{tag_ob} bw{bw} sb{sh}x{sw}",
+                            kind,
+                            (
+                                "1d",
+                                dict(
+                                    grid=(grid.x, grid.y),
+                                    in0_block_w=bw,
+                                    out_subblock_h=sh,
+                                    out_subblock_w=sw,
+                                    out_block_h=ob_h,
+                                    out_block_w=ob_w,
+                                    per_core_M=pm,
+                                    per_core_N=pn,
+                                    mcast_in0=mcast_in0,
+                                ),
                             ),
-                        ),
+                        )
                     )
-                )
     # minimal_matmul (its own reader / writer; bf16 and fp32 outputs both tried, judged by the error vs auto)
     out.append(("minimal auto", "minimal", ("minimal", None)))
-    blk = ((2, 4, 8, 16), (2, 4, 8, 16, 32), (2, 4, 8, 16)) if EXACT else ((4, 8, 16), (4, 8, 16), (4, 8, 16))
+    blk = ((2, 4, 8, 16), (2, 4, 8, 16, 32), (2, 4, 8, 16)) if BIG else ((4, 8, 16), (4, 8, 16), (4, 8, 16))
+    if WIDE:  # MB.9: M blocks dividing M (160 rows: 5), K blocks dividing K
+        blk = (
+            tuple(sorted(set(blk[0]) | {d for d in _divisors(Mt, 16) if d >= 2})),
+            tuple(sorted(set(blk[1]) | {d for d in _divisors(Kt, 32) if d >= 2})),
+            blk[2],
+        )
     for mb, kb, nb in itertools.product(*blk):
         if mb > Mt or nb > Nt or Kt % kb:
             continue
@@ -537,11 +571,11 @@ def _summary(results: list) -> None:
 
 def _write_table(results: list) -> None:
     """generated/ds41_p23/galaxy_table.py: the GALAXY entries (paste into tt/mm_configs.py)."""
-    lines = ["GALAXY256: dict = {" if EXACT else "GALAXY: dict = {"]
-    gmm = ["GMM256: dict = {"]
+    lines = ["GALAXY160: dict = {" if WIDE else "GALAXY256: dict = {" if EXACT else "GALAXY: dict = {"]
+    gmm = ["GMM160: dict = {" if WIDE else "GMM256: dict = {"]
     for r in results:
         g = r["galaxy"]
-        if EXACT and g["tag"] == r["current"]["tag"]:
+        if BIG and g["tag"] == r["current"]["tag"]:
             continue  # PB.MM256: only the winners (today's config stays where nothing beat it)
         if r.get("op") == "grouped_matmul":
             k = r["key"]
@@ -558,7 +592,7 @@ def _write_table(results: list) -> None:
         lines.append(f"    {key!r}: {(kind, params)!r},")
     lines.append("}")
     gmm.append("}")
-    if EXACT:
+    if BIG:
         lines += gmm
     (OUT / "galaxy_table.py").write_text("\n".join(lines) + "\n")
     print(f"[p23] wrote {OUT / 'galaxy_table.py'} ({len(results)} entries)")
@@ -619,7 +653,7 @@ def _current(call, grid, x, w, odt, ckc):
     """The config MATMUL_CONFIG=tuned gives this call (the rule; rope.pairs: none, as before P.19). PB.MM256
     (P23_EXACT=1): the GALAXY entry of the call's key first (MATMUL_CONFIG=galaxy, MM_TUNED256=off: today's config)."""
     shape, wshape = tuple(x.shape), tuple(w.shape)
-    if EXACT:
+    if BIG:  # (MB.9 WIDE likewise: today's config under MM_TUNED160=off)
         tk = mm.table_key(shape, wshape, x.dtype, w.dtype, odt, mm._ckc_fp32(ckc), grid.x, grid.y)
         if tk in mm.GALAXY:
             return mm.build(mm.GALAXY[tk])
@@ -784,6 +818,12 @@ def _sweep_one(mesh, grid, call, budget) -> dict:
             # config: the op's own grid, the whole 12 x 10 of a card, above the Galaxy's 110-core matmul cap, FIX.15)
             ok_grid = c["spec"] != ("minimal", None)
             return ok_grid and c["deterministic"] and c["exact_vs_current"] and c["ms"] == c["ms"]
+        if WIDE:  # MB.9 (OWNER rule 3): accuracy vs float64 against TODAY's config, not bit-identity; never "minimal
+            # auto" (the card's 12 x 10 grid, above the Galaxy's 110-core matmul cap, FIX.15)
+            ok_grid = c["spec"] != ("minimal", None)
+            return (
+                ok_grid and c["deterministic"] and c["within_bf16"] and c["rel_vs_fp64"] <= lim and c["ms"] == c["ms"]
+            )
         return c["deterministic"] and c["within_bf16"] and c["rel_vs_fp64"] <= lim and c["ms"] == c["ms"]
 
     good = sorted((c for c in ok if accepted(c)), key=lambda c: c["ms"])
@@ -851,6 +891,7 @@ def _sweep_gmm(mesh, grid, call, budget) -> dict:
     x = _rep(mesh, torch.randn(*a_shape), adt)
     x2 = _rep(mesh, torch.randn(*a_shape), adt)
     w = _rep(mesh, torch.randn(*b_shape) / K**0.5, bdt)
+    truth = _chip0(x) @ _chip0(w)  # (MB.9 WIDE: per group, float64 on the device's rounded inputs)
     Mt = a_shape[-2] // 32
     nt = b_shape[-1] // 32
     pn_max = -(-nt // min(grid.x, nt))  # (column tiles of the widest core: rt x pn_max tiles in DEST, at most 8)
@@ -896,6 +937,7 @@ def _sweep_gmm(mesh, grid, call, budget) -> dict:
                 "fn": fn,
                 "deterministic": det,
                 "exact_vs_current": exact,
+                "rel_vs_fp64": _rel(h1, truth) if h1.shape == truth.shape else float("inf"),
             }
         )
     profiler.enable(mesh, rt=True)
@@ -913,15 +955,21 @@ def _sweep_gmm(mesh, grid, call, budget) -> dict:
         c["ms"] = prof["kernel_ns"].get(c["tag"], float("nan")) / ITERS / 1e6
         del c["fn"]
     cur = ok[0]
-    good = sorted(
-        (c for c in ok if c["deterministic"] and c["exact_vs_current"] and c["ms"] == c["ms"]), key=lambda c: c["ms"]
-    )
+    lim = cur["rel_vs_fp64"] * 1.01 + 1e-7
+
+    def accepted(c):
+        if WIDE:  # MB.9 (OWNER rule 3): error vs float64 not worse than today's knobs' (+1 %), not bit-identity
+            return c["deterministic"] and c["rel_vs_fp64"] <= lim and c["ms"] == c["ms"]
+        return c["deterministic"] and c["exact_vs_current"] and c["ms"] == c["ms"]
+
+    good = sorted((c for c in ok if accepted(c)), key=lambda c: c["ms"])
     best = good[0] if good else cur
     galaxy = best if best["ms"] < cur["ms"] * 0.99 else cur
     print(f"[p23] == {call['site']} gmm {_shape_str(call)} x{call['count']}: {len(ok)} knob sets ran")
     for c in good[:8] + ([cur] if cur not in good[:8] else []):
         print(
-            f"[p23]    {c['ms']:.4f} ms  det {int(c['deterministic'])} exact {int(c['exact_vs_current'])}  {c['tag']}"
+            f"[p23]    {c['ms']:.4f} ms  det {int(c['deterministic'])} exact {int(c['exact_vs_current'])}  vs fp64 "
+            f"{c['rel_vs_fp64']:.3e}  {c['tag']}"
         )
     print(f"[p23]    galaxy: {galaxy['tag']} {galaxy['ms']:.4f} ms (current {cur['tag']} {cur['ms']:.4f})")
     for t in (x, x2, w):

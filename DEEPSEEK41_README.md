@@ -5,11 +5,17 @@ the bring-up is, its current state and defaults, how to set up, run and measure 
 hand-off, the open items, and where everything is. It states the current facts; the history is in the ledger
 (`supervision.md`, `results/`, `BREADCRUMBS.md`).
 
-Facts are as of 2026-11-26, branch `dnijemcevic/model_bringup_batching` at `e3f48ea0390`, through task PB.MM256 (accepted 2026-11-23, every gate passed). Items marked
-**(unverified)** were not checked against code or a run while this was written.
+Facts are as of 2026-12-02, branch `dnijemcevic/model_bringup` (= `dnijemcevic/model_bringup_batching`) at
+`0386b18c851`, through task CV.1 (2026-12-02, every gate passed) and CO.1 (the carry-over of the old model_bringup's
+unique content). Items marked **(unverified)** were not checked against code or a run while this was written.
 
-**This is the batching branch.** Sections 1-11 are the `dnijemcevic/model_bringup` text unchanged; section 12 adds packed
-prefill and lists every shared fact that is not true on this branch (12.6). Read 12.6 before trusting a number above.
+**One branch.** `dnijemcevic/model_bringup` was reset to `dnijemcevic/model_bringup_batching` on the owner's decision
+(2026-12-02, CV.1 section 4: single requests bit-identical on both, the 5,120 ladder at parity);
+`dnijemcevic/model_bringup_batching` stays as an alias of the same branch. The old model_bringup head is kept as
+`dnijemcevic/model_bringup_backup_20261202` (`0b09a80c16f`); its MB.* ledger evidence is archived read-only in
+`bringup/ledgers/galaxy_8x4-full/results/MB_ledger/` (README.md there). Sections 1-11 describe the default: a single
+request a chunk at 5,120 tokens. Section 12 is the experimental showcase: 8,192-token chunks, single and packed (several
+requests a chunk), pending tt-d-gen's segment support.
 
 ## 1. What this is
 
@@ -23,19 +29,20 @@ decode machine (tt-blaze) generates the tokens after a hand-off.
 - The model code is `models/demos/deepseek_v41_flash_d_p/tt/`. Every switch is in `tt/settings.py`.
 - The tt-d-gen inference server drives the model through the adapter in `tt/runners/`.
 
-**Branches.** `dnijemcevic/model_bringup` is the single-request prefill (one request a chunk, 5,120-token chunk = 160
-rows a chip). `dnijemcevic/model_bringup_batching` forks from it at `bcab6af973b` (2026-11-19 hand-off) and adds packed
-prefill (several requests in one 8,192-token chunk); fixes found on either branch are ported to the other as their own
-tasks (MB.* on model_bringup, PB.* on the batching branch). Both share one ledger directory layout; each branch's `tasks.yaml` holds its own tasks.
+**Branches.** One: `dnijemcevic/model_bringup` (alias `dnijemcevic/model_bringup_batching`). The default is the
+single-request prefill (one request a chunk, 5,120-token chunk = 160 rows a chip); the same code also runs 8,192-token
+chunks, single or packed (section 12, experimental). Until 2026-12-02 the two names were separate branches (MB.* tasks
+on model_bringup, PB.* / P1.* on the batching branch); the ledger's `tasks.yaml` now holds the batching branch's tasks,
+and the MB.* tasks are archived in `results/MB_ledger/`.
 
 | Item | State |
 |---|---|
 | Deployment box / spec | Galaxy 8x4: `models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml` (deploy seq 1,044,480, chunk 5,120) |
 | Seed run | QuietBox 2x2, partial (layers 0-3, 14, 20, 21, 24, scaled model): `bringup/spec.yaml`, ledger in `bringup/` |
-| Accuracy now (MB.9 accept gate, rung `last`, 40 layers) | err_final_hidden 0.1362 (limit 0.2422), top-5 1.0; determinism max abs diff 0.0 (fresh process) |
-| Perf now (MB.9 accept gate, 5,120 chunk, layers 0-20) | 70.6k new tok/s at 51,200 history, 68.5k at 139,264, 62.1k at 1,024,000 (section 3) |
+| Accuracy now (5,120, rung `last`, 40 layers) | err_final_hidden 0.1334 (limit 0.2422), top-5 1.0; determinism max abs diff 0.0 (fresh process). MB.P9's accept gate; CV.1 showed this branch's single-request records bit-identical to it |
+| Perf now (CV.1 ladder unit, 5,120 chunk, layers 0-20) | 78.5k steady new tok/s at 51,200 history, 75.2k at 139,264, 72.0k at 524,288, 66.1k at 1,024,000 (section 3) |
 | Serving rebuilds | 0 program builds after warm-up, 0 ids uploads a chunk (`tests/test_no_rebuild.py`, cold program cache) |
-| Running now | Nothing; the queue is empty after MB.9, waiting on the owner |
+| Running now | CO.1 (this carry-over); queued after it: DG.1, GR.1 (`tasks.yaml`) |
 | Open in the ledger | FIX.11, FIX.13 (TODO, not queued); section 10 |
 
 ## 2. Current defaults
@@ -71,31 +78,40 @@ flipping one. Environment variable = `DS41_<NAME>`. Call-time switches (read per
 
 ## 3. Perf and accuracy headline
 
-**Perf: the 5,120 ladder** (MB.9 accept gate, 2026-11-23, `results/MB.9.json`; method and off/on comparison in
-`results/MB.9_ladder.md`). agentic_cc text, layers 0-20 loaded (`DECODER_SKIP=decode`), resident engram table, steady
-chunk = mid-request, resumed = first chunk after a prefix hit (128 rows of encoder replay). Wall = clean warm median of 10
-timed runs, each preceded by the real previous chunk, program-cache misses refused; device = one profiled run, slowest
-chip; exposed host = wall - device. Walls vary by ±1-2 ms run to run: judge changes by device ms.
+**Perf: the 5,120 ladder** (CV.1, 2026-12-02, `results/CV.1.json`, the gate's ladder unit; method, the 40-layer
+batch run and the comparison with the old model_bringup and MB.P9 in `results/CV.1_report.md` section 2). agentic_cc
+text, layers 0-20 loaded (`DECODER_SKIP=decode`), resident engram table, `POS_DYNAMIC=on`; steady chunk = mid-request,
+resumed = first chunk after a prefix hit (128 rows of encoder replay). Wall = clean warm median of 10 timed runs, each
+preceded by the real previous chunk, program-cache misses refused; device = one profiled run, slowest chip; exposed
+host = wall - device; serving = the same steady chunk through `adapter.prefill_chunk` with tt-d-gen's per-layer D2H ack.
+Walls vary by ±1-2.6 ms run to run (CV.1): judge changes by device ms.
 
 | History | 51,200 | 131,072 | 139,264 | 262,144 | 524,288 | 786,432 | 1,024,000 |
 |---|---|---|---|---|---|---|---|
-| steady wall ms | 72.5 | 75.6 | 74.7 | 75.3 | 77.8 | 83.1 | 82.4 |
-| steady new tok/s | 70.6k | 67.7k | 68.5k | 68.0k | 65.8k | 61.6k | 62.1k |
-| resumed wall ms | 74.9 | 77.8 | 78.7 | 79.5 | 82.0 | 84.6 | 83.4 |
-| steady device ms | 60.0 | 62.0 | 62.7 | 63.6 | 67.1 | 73.8 | 75.3 |
+| steady wall ms | 65.2 | 67.1 | 68.1 | 68.6 | 71.1 | 78.3 | 77.5 |
+| steady new tok/s | 78.5k | 76.3k | 75.2k | 74.6k | 72.0k | 65.4k | 66.1k |
+| resumed wall ms | 67.0 | 68.5 | 70.1 | 71.2 | 72.8 | 78.4 | 80.0 |
+| resumed new tok/s | 74.5k | 72.9k | 71.2k | 70.1k | 68.6k | 63.7k | 62.4k |
+| steady device ms | 57.1 | 59.2 | 59.6 | 61.0 | 64.1 | 70.7 | 71.8 |
+| serving wall ms | 68.6 | 69.6 | 69.8 | 70.4 | 71.4 | 79.9 | 79.7 |
 
-- Serving adds the ids readback, ~1.5 ms a chunk (about -1.3k tok/s; `results/agentx_ladder_20261119.md`).
-- Device ms by section for a 5,120 chunk at 138,240 history: `results/MB.9_ladder.md` section 3 (chunk 66.06 ms;
-  experts 31.5, attention 21.5, ffn_residual 4.7, attn_residual 3.1, indexer 2.1).
+- The old model_bringup at the same commands (CV.1, `0b09a80c16f`): device within -1.1 .. +0.5 ms at every rung and
+  kind, walls within ±2.6 ms; MB.P9's accept gate (`results/MB_ledger/MB.P9.json`, `MB.P9_report.md`) likewise.
+- Serving wall at 524,288 over 60 runs: median 71.2 ms, p90 74.2; the > +5 ms outliers are host stalls, the same on
+  both branches (DS41-457, `results/CV.1_report.md` section 3).
+- Device ms by section, steady 5,120 chunk at 139,264 (CV.1, `steady_device_ms_<section>_p<h>` in the json): experts
+  28.2, attention 18.8, ffn_residual 4.1, attn_residual 3.7, indexer 1.8. MB.9's older table (before Phase 1):
+  `results/MB_ledger/MB.9_ladder.md` section 3.
 - The MoE block's fused matmuls (~25 ms a chunk) take their blocking at load: not tunable by a call-time switch.
 
-**Accuracy** (MB.9 accept gate, rung `last`, all 40 layers, every gated limit holds):
+**Accuracy** (MB.P9 accept gate, 2026-12-01, rung `last`, all 40 layers, every gated limit holds; this branch's single
+5,120 records are bit-identical to MB.P9's code, CV.1 section 1):
 
 | Metric | Value | Limit |
 |---|---|---|
-| err_final_hidden | 0.1362 | 0.2422 |
+| err_final_hidden | 0.1334 | 0.2422 |
 | top5_overlap | 1.000 | >= 0.9943 |
-| err_layer_L39 | 0.7554 | 1.5332 (L39 swings 0.70-0.91 on rounding-only changes, DS41-188) |
+| err_layer_L39 | 0.5234 | 1.5332 (L39 swings 0.70-0.91 on rounding-only changes, DS41-188) |
 | determinism_max_abs_diff (fresh process) | 0.0 | == 0 |
 
 ## 4. Setup on a new Galaxy
@@ -161,7 +177,7 @@ $R status|stop --spec $S
 ```
 
 New test files mark `BATCH_SHARED = True` (+ `BATCH_ITEM_VARS` for per-run env, `BATCH_LAYERS`) to run in the held
-process. The commands below are what the accept gate (`tasks.yaml`, MB.9 `gate.cmd`) runs; prefix `BRINGUP_SPEC=$S`
+process. The commands below are what the 5,120 gates run (CV.1's `gate.cmd` in `tasks.yaml`; MB.P9's accuracy unit); prefix `BRINGUP_SPEC=$S`
 outside the orchestrator.
 
 ```bash
@@ -174,7 +190,7 @@ BRINGUP_RUNG=last $SR models/demos/common/bringup/tests/test_ladder.py
 $P SKIP_POS=51200,131072,139264,262144,524288,786432,1024000 $SR models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
 # no program build after warm-up in serving (PASS/FAIL, run cold: first in a fresh process)
 $P $SR models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
-# MB.9's own unit: tuned matmul configs off vs on, one load
+# MB.9's own unit: tuned 5,120 matmul configs (MM_TUNED160) off vs on, one load
 $P DS41_MM_TUNED160=on $SR models/demos/deepseek_v41_flash_d_p/tests/test_mm160_offon.py
 
 # "What is the capital of France?" -> Paris, on the device model (no server)
@@ -190,7 +206,9 @@ DS41_ENGRAM_TABLE=resident BRINGUP_RUNG=s56320 $SR models/demos/common/bringup/t
   profile (`test_profile.py`) only `BRINGUP_PROFILE_WALL=1` runs give clean walls (the gate splits profile and wall).
 - **Box check:** `models/demos/common/bringup/tests/test_box.py` once after a reboot.
 - Matmul config sweeps: `tests/perf/test_matmul_sweep.py` (capture, then `-k test_sweep_card` in parallel single-card
-  processes, `P23_SHARD=i/N`; resident runner stopped first). Recipe in `results/MB.9_ladder.md` section 2.
+  processes, `P23_SHARD=i/N`; resident runner stopped first). Two recipes in its docstring: the 5,120 one (MB.9,
+  `P23_WIDE=1` -> `GALAXY160` / `GMM160`; `results/MB_ledger/MB.9_ladder.md` section 2) and the 8,192 one (PB.MM256,
+  `P23_EXACT=1` -> `GALAXY256` / `GMM256`).
 
 **Serving runner (tt-d-gen).** The serving-contract tests drive the model with the real tt-d-gen engine
 (`serving.server_repo` in the spec: `/scratch/$USER/tt-d-gen`; tested against `jazpur/dsv4-replay-window` at
@@ -252,7 +270,7 @@ changing anything. The ones that bite most often:
 - Every device open leaks 10-27 GiB of host RAM in the driver until a reboot; check `free -g` before full-model loads.
 - New kernels hung the box: bounded waits, every awaited semaphore signalled, NOC writes inside buffers, fabric
   payloads <= 6,208 B, smallest shape first.
-- Random test inputs hide a summation-order change in bfp8 matmuls (DS41-390, `results/MB.9_ladder.md`): confirm
+- Random test inputs hide a summation-order change in bfp8 matmuls (DS41-390, `results/MB_ledger/MB.9_ladder.md`): confirm
   matmul config changes on a real chunk.
 - The sparse_sdpa row_bfp4 H=32 cases do not build (SFPI internal compiler error; owner-waived in the spec's
   `fork_waivers`; H=64 on the 8x4 builds).
@@ -271,7 +289,7 @@ link them into `~/.claude/skills/`. Agent definitions: `models/demos/common/brin
 | `tasks.yaml` | each task's brief, allowed `paths`, `gate.cmd` + `metrics`, A/B env. Escape `'` as `''`, validate after every edit, keep it under 500 KB |
 | `approvals.yaml` | the owner's approvals; any edit to what was approved voids it |
 | `state.chunks/`, `state_metrics.chunks/` | verdicts and metrics |
-| `results/<task>.json`, `results/<task>_*.md` | the gate's metrics; ladder / A/B reports (latest: `MB.9_ladder.md`, `MB.8_ladder.md`, `agentx_ladder_20261119.md`) |
+| `results/<task>.json`, `results/<task>_*.md` | the gate's metrics; ladder / A/B reports (latest: `CV.1_report.md`, `PK8.2_report.md`, `PHASE1_final.md`; the old model_bringup's MB.* reports in `MB_ledger/`) |
 | `supervision.md` | the overseer's log, newest at the end: read its tail first |
 | `HANDOFF_20261119.md` | the working rules (fast iteration, owner rules) and packing facts |
 | `spec.yaml`, `overseer_tools/` | box, paths, limits, waivers, serving; the overseer's launcher scripts (node-specific) |
@@ -324,7 +342,7 @@ rule fails by rounding on a few layers; the gated rel-L2 checks pass), `fork_wai
 `waivers` with their reasons. The Galaxy cannot run 2x2 / 1x4 submesh fork cases; those go to a QuietBox
 (`bringup/REBASE_STATUS.md`).
 
-**Open items:** the queue is empty after MB.9 (owner's next direction pending). In the ledger: FIX.11 (layer 0 attention
+**Open items:** after CO.1 the queue holds DG.1 and GR.1 (`tasks.yaml`). In the ledger: FIX.11 (layer 0 attention
 precision vs the reference), FIX.13 (DS41-141, window-KV rise) are TODO. `DECODER_SKIP` stays `off` until the owner
 decides; the tt-d-gen asks in section 7 are pending.
 
@@ -355,11 +373,12 @@ Repo paths relative to `models/demos/deepseek_v41_flash_d_p/` unless absolute.
 | `/scratch/$USER/bringup/deepseek_v41_flash_d_p/{hf_full,golden_full,tt_cache,runs}` | node-local checkpoint, mirrors, run dirs |
 | `/data/dnijemcevic/bringup/deepseek_v41_flash_d_p/{golden_full/galaxy_8x4,tt_cache}` | shared masters: goldens and weight cache |
 
-## 12. Packed prefill (this branch)
+## 12. 8,192-token chunks: single and packed (experimental showcase)
 
-`dnijemcevic/model_bringup_batching` = `dnijemcevic/model_bringup` forked at `bcab6af973b` (2026-11-19) + packed prefill
-(continuous batching): one 8,192-token chunk (256 rows a chip) carries several requests ("segments"), each continuing
-its own slot's served history. Design: `models/demos/deepseek_v41_flash_d_p/bringup/PACKED_DESIGN.md`; binding owner
+Not the default: the 5,120 single request (sections 1-11) is. Packed prefill waits for tt-d-gen's segment support (its
+packer must send chip-aligned segments, `PACKED_RULES.md`). Packed prefill (continuous batching, built on the batching
+branch since 2026-11-19, now the same branch): one 8,192-token chunk (256 rows a chip) carries several requests
+("segments"), each continuing its own slot's served history. Design: `models/demos/deepseek_v41_flash_d_p/bringup/PACKED_DESIGN.md`; binding owner
 rules for every PB task: `bringup/PACKED_RULES.md`; the tt-d-gen ask: `bringup/drafts/tt_d_gen_packed_ask.md`.
 
 ### 12.1 What the packed path is
@@ -376,7 +395,8 @@ rules for every PB task: `bringup/PACKED_RULES.md`; the tt-d-gen ask: `bringup/d
   start, length, write_start); every per-chunk table is derived on the device (`tt/glued_derive.py`, `tt/lane_rows.py`).
 - Serving entry: `tt/runners/adapter.py prefill_packed`. Code: `tt/packed.py` (descriptor, `GluedChunk`),
   `tt/packed_glued.py`, `tt/packed_device.py`; CPU reference `reference/packed_ref.py`.
-- Single-request chunks (5,120 or 8,192) still run the model_bringup path.
+- Single-request chunks (5,120 or 8,192) run the single-request path (bit-identical to the old model_bringup's,
+  CV.1).
 
 ### 12.2 Switches (all in `tt/settings.py`, call-time)
 
@@ -386,7 +406,8 @@ rules for every PB task: `bringup/PACKED_RULES.md`; the tt-d-gen ask: `bringup/d
 | `PACKED_CHIPS` | `on` | Chip-aligned lanes (`off` = back-to-back glued rows, the A/B's old side) |
 | `PACKED_HIST_OWNED`, `PACKED_KEYS_OWNED` | `on` | Histories / index keys only to the segment's own chips |
 | `PACKED_CWRITE_FAST`, `COMMON_VALUE_SLOTS`, `PACKED_WARM_CONT1` | `on` | Packed served writes without slices; common runtime-arg slots; engine warm-up also covers a continuing, non-aligned one-segment chunk |
-| `MM_TUNED256` | `on` | The 8,192-chunk matmul re-sweep (`tt/mm_configs.GALAXY256` / `GMM256`) |
+| `MM_TUNED256` | `on` | The 8,192-chunk matmul re-sweep (`tt/mm_configs.GALAXY256` / `GMM256`), single and packed (`packed` = packed chunks only) |
+| `GLUED_CARRY_CHIPS` | `on` | The glued window send copies a segment's carry / ring pieces only to the chips that read them (PK8.2) |
 | `MHC_POST_V2` | `True` | mhc_post v2 (bit-identical device win) |
 | `INDEXER_BLOCK_SELECT_MIN_PACKED` | `auto` (196,608 keys) | Block-select threshold for packed chunks |
 
@@ -419,41 +440,42 @@ refused; tok/s = new tokens / wall.
 
 ### 12.4 Latest results (ledger `results/`)
 
-`results/PB.MM256_ladder.md` (2026-11-23, the tip; switch on) and `results/PB.LAD_ladder.md` (2026-11-22, the full
-table with device and exposed host per rung). Steady new tok/s, layers 0-20, agentic_cc:
+Steady new tok/s (new tokens / wall), layers 0-20, agentic_cc, `DECODER_SKIP=decode`. Single 8192 and 4 x 1792 + 1024:
+P1.Z (`results/PHASE1_final.md`, 2026-12-01); 4 x 2048 and 8 x 1024: PK8.1's walls unit (`results/PK8.1_report.md`,
+2026-12-01; PK8.2's `GLUED_CARRY_CHIPS` then cut 8 x 1k's wall a further 2.7-4.4 ms, 4 x 2k's 0-1.4 ms,
+`results/PK8.2_report.md`).
 
-| Case | 51,200 | 139,264 | 262,144 | 524,288 | 1,024,000 |
-|---|---|---|---|---|---|
-| single 8192 | 83.0k | 82.9k | 81.5k | 76.8k | 68.2k |
-| 4 x 2048 (chip-aligned) | 75.0k | 73.2k | 71.0k | 67.1k | 61.3k |
-| 4 x 1792 + 1024 | 73.1k | 71.9k | 68.2k | 64.9k | 60.3k |
+| Case | 51,200 | 131,072 | 139,264 | 262,144 | 524,288 | 786,432 | 1,024,000 |
+|---|---|---|---|---|---|---|---|
+| single 8192 | 91.7k | 90.4k | 89.8k | 85.8k | 84.1k | 75.6k | 72.8k |
+| 4 x 2048 (chip-aligned) | 82.0k | 81.4k | 80.2k | 78.3k | 72.6k | 69.1k | 66.5k |
+| 4 x 1792 + 1024 | 79.1k | 79.9k | 78.2k | 75.6k | 70.7k | 64.7k | 61.5k |
+| 8 x 1024 | 75.3k | 76.8k | 76.1k | 73.1k | 69.5k | 64.7k | 61.0k |
 
-- Device ms at 139,264 (one load, MM_TUNED256 on): single 85.2, 4 x 2k 95.1. Packed walls carry more exposed host than
-  single (19-22 vs ~14 ms at 139,264, PB.LAD).
-- Owner target (`PACKED_RULES.md`): 4 x 2k over ~139k >= 67k new tok/s: met (73.2k).
-- Accuracy (PB.MM256 accept gate, 8,192 chunk, 40 layers): err_final_hidden 0.1345 / limit 0.2422 (last), 0.1400 /
-  0.2586 (from 0); top-5 1.0; determinism max abs diff 0.0; on-repeats exact.
+- For comparison, the 5,120 single request (section 3): 78.5k / 75.2k / 72.0k / 66.1k at 51,200 / 139,264 / 524,288 /
+  1,024,000.
+- Owner target (`PACKED_RULES.md`): 4 x 2k over ~139k >= 67k new tok/s: met.
+- Accuracy (8,192 chunk, 40 layers, P1.Z): err_final_hidden 0.1348 / limit 0.2422 (last), 0.1391 / 0.2586 (from 0);
+  top-5 1.0; determinism max abs diff 0.0; cold no-rebuild PASS on every layout.
 
-### 12.5 Ledger state on this branch
+### 12.5 Ledger state
 
-- Queue empty after PB.MM256 (`d6bc91514d5`, accepted 2026-11-23). TODO in the state: FIX.11, FIX.13, PB.8P.
-- Open owner item (supervision.md, hand-off 2026-11-22): no state in the serving path. The default still reads
-  per-slot carries (window ring, ring bookkeeping, engram token-id tail); decided: tt-d-gen sends the tail ids and the
-  128-row bounded replay every chunk; to do: a permanent stateless gate test, a default that never reads the carries.
+- `tasks.yaml` holds this branch's tasks (PB.*, P1.*, PK8.*, CV.1, CO.1, ...); the old model_bringup's MB.* tasks are in
+  `results/MB_ledger/tasks_MB.yaml` (read-only).
+- Open owner item (supervision.md, hand-off 2026-11-22): no state in the serving path. `tests/test_stateless.py` (ST.1)
+  shows the bounded-replay path serves without the slot's carries; the steady path still reads them.
 - Serving needs tt-d-gen's packer to agree to 256-aligned segments (`PACKED_RULES.md`).
-- Framework: `models/demos/common/bringup/selftest/test_perf_ab.py` has 15 pre-existing failures in this checkout (to bisect).
 
-### 12.6 Shared facts that differ on this branch
+### 12.6 Facts that changed with the merge (2026-12-02)
 
-- MB.9 (`35d79c6720f`) is not on this branch: no `MM_TUNED160`, `GALAXY160` / `GMM160`, `tests/test_mm160_offon.py`,
-  `tests/test_mm160_ladder_hits.py`; the 5,120 chunk runs the configs from before MB.9.
-- This branch's `tasks.yaml` has the PB.* tasks, not MB.*: no MB.9 `gate.cmd`, no `results/MB.*` files
-  (`MB.9.json`, `MB.9_ladder.md`, `MB.8_ladder.md`). The "Perf now" / "Accuracy now" rows of section 1 and the tables of
-  section 3 are model_bringup's; this branch's numbers are in 12.4. Its latest 5,120 single-request ladder is
-  `results/PB.9C5.json` (2026-11-21, before PB.MB4 / PB.BM / PB.FBM / PB.MM256): steady 69.3k tok/s at 51,200, 66.4k at
-  139,264, 56.0k at 1,024,000.
-- The model_bringup fixes exist here as their own tasks: MB.1 / MB.2 as PB.MB / PB.MB5, MB.4 as PB.MB4; MB.6 / MB.8
-  came from this branch's PB.BM / PB.FBM.
-- `INDEXER_BLOCK_SELECT_MIN=auto` is 163,840 keys here (single request; `tt/indexer.py BSEL_MIN_AUTO`), not 262,144.
-- `tests/ladder_common.py` does not exist here; the packed ladders use `tests/packed/ladder_common.py`.
-- `bringup/known_issues.md` here has DS41-390; on model_bringup it is cited from `results/MB.9_ladder.md` only.
+- MB.9's 5,120 matmul re-sweep is here (P1.2 brought it): `MM_TUNED160` (default `on`, call-time: listed in
+  `bringup/hooks.py batch_call_settings` and refreshed in `batch_call_apply` since CO.1), `tt/mm_configs.GALAXY160` /
+  `GMM160`, `tests/test_mm160_offon.py`, `tests/test_mm160_ladder_hits.py`; the sweep's 5,120 recipe (`P23_WIDE=1`) is in
+  `tests/perf/test_matmul_sweep.py` beside the 8,192 one (`P23_EXACT=1`).
+- `INDEXER_BLOCK_SELECT_MIN=auto` is 262,144 keys for a single request (P1.2 took MB.8's measured 5,120 crossover;
+  `tt/indexer.py BSEL_MIN_AUTO`); packed chunks use `INDEXER_BLOCK_SELECT_MIN_PACKED=auto` = 196,608 keys
+  (`INDEXER_BMAX_COMPUTE=on`).
+- The old model_bringup's test files that existed only there are here: `tests/perf/test_mb6_bsel_crossover.py` (the
+  block-select crossover), `tests/native/mb_nc_report.py`; its `tests/ladder_common.py` was the single-request subset of
+  `tests/packed/ladder_common.py`, which every ladder imports now.
+- `results/MB.*` and `ladder_5120_20261121.md` are in `results/MB_ledger/`; section 3's numbers are CV.1's.

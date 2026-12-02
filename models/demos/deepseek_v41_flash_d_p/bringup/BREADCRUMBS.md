@@ -1965,3 +1965,35 @@
 - OV-3: nothing padded or inflated (measurement only).
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate CV.1 --spec $BRINGUP_SPEC --check`. The records
   and serving wall commands are in the report, section 6.
+
+## CO.1 perf attempt 1 (2026-12-02): carry model_bringup's unique content onto this branch
+
+- Expected saving per chunk: 0 ms device, 0 ms host. Content move only (tests, a call-time list in hooks.py, docs,
+  archive files); no model code path changes. (Written after the first edits, not before: the step has no
+  performance hypothesis to state.) No full load needed: the gate is CPU-only (test_tree_imports); no device run made.
+- Source: `dnijemcevic/model_bringup_backup_20261202` = `0b09a80c16f` (the old model_bringup head).
+- Tests:
+  - tests/ladder_common.py (MB) is the single-request subset of tests/packed/ladder_common.py (D2HAcks, HostSplit,
+    time_kind, SPLIT_RUNS all there). Not re-added: its two importers point at tests.packed.ladder_common
+    (tests/perf/test_mb4_history_probe.py fixed; test_mb6_bsel_crossover.py ported with that import).
+    tests/perf/test_cv1_serving_wall.py already tries both.
+  - tests/native/mb_nc_report.py and tests/perf/test_mb6_bsel_crossover.py copied verbatim (mb6: import only). Their
+    dependencies exist here (indexer.force_block_select, test_skip_positions._runtime / _device_split,
+    profile.PositionGolden / warm_up / misses_allowed). No native test on this branch calls mb_nc_report.
+  - tests/perf/test_matmul_sweep.py = MB's file (the HEAD -> MB diff was only MB.9's additions: P23_WIDE, BIG, the
+    wider candidate sets, GALAXY160 / GMM160 table names, gmm rel_vs_fp64) + a PB.MM256 8192 recipe paragraph in the
+    docstring beside MB.9's 5120 one.
+- hooks.py: MM_TUNED160 added to batch_call_settings (beside MM_TUNED256) and to batch_call_apply's snapshot refresh.
+  tt/mm_configs.tuned160() reads settings.get("MM_TUNED160"), so a held load's snap now follows the run's value.
+- results/MB_ledger/: MB's results/MB.* (27 files), knowledge_use/MB.* (19), ladder_5120_20261121.md verbatim;
+  tasks_MB.yaml = the 20 MB.* entries of MB's tasks.yaml (text slice, verbatim); state_MB.json = MB.* keys of MB's
+  state.chunks (20), history_state.chunks (7), state_metrics.chunks (20); README.md. The gate's results globs are
+  non-recursive (core/gate.py:482), so the subdirectory is not read as this ledger's results.
+- DEEPSEEK41_README.md: one branch (model_bringup = this branch, model_bringup_batching an alias); section 3 = CV.1's
+  gate ladder unit (steady 78.5k / 75.2k / 72.0k / 66.1k at 51k / 139k / 524k / 1M = 5120 / 65.2, 68.1, 71.1, 77.5 ms),
+  resumed, device, serving rows from CV.1.json; accuracy = MB.P9 (bit-identical code, CV.1); section 12 = 8192 single
+  and packed (4x2k, 4x1792s, 8x1k) as the experimental showcase; 12.6 rewritten (MM_TUNED160 here, block-select 262144
+  single / 196608 packed).
+- Per-chunk values touched: none.
+- OV-3: n/a (nothing padded).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate CO.1 --spec $BRINGUP_SPEC --check`.

@@ -1,0 +1,17 @@
+{
+ "used": [],
+ "contradicted": [],
+ "missing": [],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MB.P1",
+  "role": "test",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-11-30T22:36:00",
+  "head": "a75ecbfc824",
+  "touched": []
+ }
+}

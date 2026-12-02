@@ -1,0 +1,37 @@
+{
+ "metrics": {
+  "cl1_mb_compared": {
+   "t": "2026-12-02T14:01:11",
+   "value": 91
+  },
+  "cl1_mb_mismatch": {
+   "t": "2026-12-02T14:01:11",
+   "value": 0
+  },
+  "dead_moe_refs_bt": {
+   "t": "2026-12-02T14:01:07",
+   "value": 0
+  },
+  "dead_moe_refs_mb": {
+   "t": "2026-12-02T14:01:08",
+   "value": 0
+  },
+  "prepared_program_refs_bt": {
+   "t": "2026-12-02T14:01:04",
+   "value": 0
+  },
+  "prepared_program_refs_mb": {
+   "t": "2026-12-02T14:01:05",
+   "value": 0
+  },
+  "tree_import_errors": {
+   "t": "2026-12-02T14:01:03",
+   "value": 0
+  },
+  "tree_modules": {
+   "t": "2026-12-02T14:01:03",
+   "value": 1699
+  }
+ },
+ "task": "CO.1"
+}

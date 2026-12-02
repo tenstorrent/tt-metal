@@ -1,0 +1,57 @@
+{
+ "used": [
+  {
+   "id": "DS41-136",
+   "how": "the staging stays the shard's own bytes (from_dlpack views, no tobytes copy on the worker) in the per-(q, pieces) _staging_tp",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-316",
+   "how": "the byte-identity test is host only (BATCH_LAYERS none) and the A/B ran in the resident runner's one load (0 new device opens)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-408",
+   "how": "new: the 5120 chunk's 33.42 MB upload sits under the 32 MiB pinned threshold, so ENGRAM_SINGLE_PIECES is p = 1 at 5120 (expected saving 0, measured noise)",
+   "traced": true,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the pinned-write threshold lesson (batching DS41-332) was not on model_bringup; added here as DS41-408 with the 5120 arithmetic",
+  "HP.1's idle map depends on the batching branch's packed harness (tests/packed, tt/packed_device), which model_bringup lacks; a cherry-pick of 8be30dfaa88 does not apply"
+ ],
+ "overseer": [
+  {
+   "id": "OV-57",
+   "answer": "n/a",
+   "evidence": "the audit's items are serving-path program builds and the ids re-upload; this step changes only the engram worker's upload split (upload_pieces depends only on the chunk size, so no per-chunk op attribute and no new program per chunk) and adds host-only tests. Nothing it lists is touched."
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MB.EH",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-11-28T13:32:33",
+  "head": "8d79a82e145",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MB.EH.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MB.EH_engram.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/MB.EH.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_engram_onecall.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_host_idle_map.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/engram.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/model.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

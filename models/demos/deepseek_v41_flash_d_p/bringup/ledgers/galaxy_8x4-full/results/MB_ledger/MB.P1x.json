@@ -1,0 +1,117 @@
+{
+ "metrics": {
+  "cross_branch_compared_8192": {
+   "t": "2026-11-30T23:13:14",
+   "value": 91
+  },
+  "cross_branch_entries_8192": {
+   "t": "2026-11-30T23:13:14",
+   "value": 91
+  },
+  "cross_branch_repeat_mismatch_8192": {
+   "t": "2026-11-30T23:13:14",
+   "value": 0
+  },
+  "determinism_chunk_max_abs_diff_code": {
+   "t": "2026-11-30T23:02:26",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunk_max_abs_diff_novel": {
+   "t": "2026-11-30T23:02:26",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunks": {
+   "t": "2026-11-30T23:02:26",
+   "value": 4
+  },
+  "determinism_elements_differ": {
+   "t": "2026-11-30T23:02:26",
+   "value": 0
+  },
+  "determinism_max_abs_diff": {
+   "t": "2026-11-30T23:02:26",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_code": {
+   "t": "2026-11-30T23:02:26",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_novel": {
+   "t": "2026-11-30T23:02:26",
+   "value": 0.0
+  },
+  "determinism_rows_code": {
+   "t": "2026-11-30T23:02:26",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_rows_novel": {
+   "t": "2026-11-30T23:02:26",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_runs": {
+   "t": "2026-11-30T23:02:26",
+   "value": 3
+  },
+  "determinism_s": {
+   "t": "2026-11-30T23:02:26",
+   "value": 77.0
+  },
+  "determinism_state_max_abs_diff": {
+   "t": "2026-11-30T23:02:26",
+   "value": 0.0
+  },
+  "gate_model_loads": {
+   "t": "2026-11-30T23:13:16",
+   "value": 1
+  },
+  "model_loads": {
+   "by": "run0",
+   "ns": 1796080204020657297,
+   "pid": 1297994,
+   "t": "2026-11-30T23:10:04",
+   "total": 2,
+   "value": 1
+  },
+  "model_shared": {
+   "t": "2026-11-30T23:10:04",
+   "value": 0
+  },
+  "resident_first_chunk_s": {
+   "t": "2026-11-30T23:13:15",
+   "value": 134.84
+  },
+  "resident_model_loaded": {
+   "t": "2026-11-30T23:13:15",
+   "value": 1
+  },
+  "resident_model_s": {
+   "t": "2026-11-30T23:13:15",
+   "value": 131.39
+  },
+  "resident_request_first_chunk_s": {
+   "t": "2026-11-30T23:13:15",
+   "value": 135.02
+  }
+ },
+ "task": "MB.P1x"
+}

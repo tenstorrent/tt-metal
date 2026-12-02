@@ -153,8 +153,8 @@ def test_mb4_history_probe(mesh_device, monkeypatch):
     assert settings.get("DECODER_SKIP") == "decode", "run with DS41_DECODER_SKIP=decode"
     if os.environ.get(settings.env_name("ENGRAM_TABLE")) is None:
         monkeypatch.setenv(settings.env_name("ENGRAM_TABLE"), str(settings.table["ENGRAM_TABLE"].default))
-    from models.demos.deepseek_v41_flash_d_p.tests import ladder_common as LC
     from models.demos.deepseek_v41_flash_d_p.tests import test_skip_positions as TSP
+    from models.demos.deepseek_v41_flash_d_p.tests.packed import ladder_common as LC
 
     chunk = int(S.get("target.chunk"))
     pts = [int(x) for x in os.environ.get("MB4_POS", ",".join(map(str, POINTS))).split(",") if x.strip()]

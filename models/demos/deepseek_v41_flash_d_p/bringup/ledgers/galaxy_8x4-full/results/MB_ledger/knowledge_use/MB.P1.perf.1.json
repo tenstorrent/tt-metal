@@ -1,0 +1,32 @@
+{
+ "used": [],
+ "contradicted": [],
+ "missing": [
+  "The s56320 golden snapshots fixed-size state (window_kv, compress_partial, engram_tail) only at 51200 (metadata state_snapshots) and dumps layer files only for its last chunk: a prefix at 40960 (the only length both 5120 and 8192 tile inside it) has no golden window state and no golden layer outputs. test_cross_branch.py uses the 51200 window snapshot as a fixed stand-in (same ring phase) and is an identity check, not an accuracy check."
+ ],
+ "overseer": [
+  {
+   "id": "OV-57",
+   "answer": "n/a",
+   "evidence": "OV-57 is about serving-path program builds and the ids re-upload; this step adds a test only (tests/test_cross_branch.py, tests/cross_branch_common.py), no tt/ or op change. The gate's test_no_rebuild unit gates program_builds_after_warmup_serving* == 0 and ids_uploads_per_chunk* == 0 on this code."
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MB.P1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-11-30T23:05:21",
+  "head": "f21556cc610",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MB.P1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/MB.P1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/cross_branch_common.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py"
+  ]
+ }
+}
