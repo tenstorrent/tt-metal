@@ -72,11 +72,18 @@ PAIR_PROJ_OUT_MMRS_CONFIGS: dict[tuple[int, int], FusedMMRSConfig] = {
     ),
 }
 # SP2 x TP2 (DP8 groups): k 256 and a q chunk per local row count so each ring step's work units fit one round of the
-# 12 x 9 grid (2560 rows: 8 q chunks x 12 heads = 96 units on 108 cores) instead of two
+# 116 cores (12 x 9 grid + the CCL row's from x 4; 2560 rows: 8 q chunks x 12 heads = 96 units) instead of two. Rows
+# past one round (1024 with references, 2048 with 10) keep k 512 with the fastest q of a q 128-320 x k 256 / 512 / 1024
+# sweep on one group (the q changes the reduction order); 8192 keeps the shared table's (224, 512)
 SP2_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
     2560: (320, 256),
     2048: (256, 256),
     512: (128, 256),
+    4608: (256, 512),
+    10752: (224, 512),
+    20480: (224, 512),
+    23040: (224, 512),
+    29184: (160, 512),
 }
 # (SP, TP) splits whose ring SDPA writes the heads side by side and reads V in the QKV layout
 HEADS_IN_ROW_SPLITS = {(8, 4), (4, 2), (2, 2)}
@@ -95,6 +102,9 @@ GATHER_ONCE_MATMUL_BLOCKS: dict[tuple[int, int], dict[int, tuple[tuple[int, ...]
         2560: ((8, 6, 12, 2, 2), (8, 6, 12, 2, 2)),
         2048: ((7, 6, 12, 1, 4), (7, 6, 12, 1, 4)),
         512: ((2, 8, 12, 2, 2), (2, 8, 12, 2, 2)),
+        # 1024 with 1 / 4 / 10 references and 2048 with 10 (each early mode and the single stage): 2560's blocks. 29184
+        # (2048 with 10 references) keeps the two gathers
+        **{rows: ((8, 6, 12, 2, 2), (8, 6, 12, 2, 2)) for rows in (4608, 8192, 10752, 20480, 23040)},
     },
 }
 

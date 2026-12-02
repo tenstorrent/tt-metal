@@ -64,6 +64,38 @@ def test_every_table_row_is_reachable(sp, tables):
     assert not dead, f"rows no served request reaches on SP{sp}: {dead}"
 
 
+@pytest.mark.parametrize(
+    ("size", "ref"),
+    [
+        (1024, 0),
+        (1024, REFERENCE_TOKEN_BUCKETS[0]),
+        (1024, MULTI_REFERENCE_TOKEN_BUCKETS[2]),
+        (1024, MULTI_REFERENCE_TOKEN_BUCKETS[-1]),
+        (2048, MULTI_REFERENCE_TOKEN_BUCKETS[-1]),
+    ],
+    ids=["1k-r0", "1k-r1", "1k-r4", "1k-r10", "2k-r10"],
+)
+def test_dp8_pick_cells_are_tabled(size, ref):
+    """DP8's measured picks (1024 with 0 / 1 / 4 / 10 references, 2048 with 10, shortest text bucket; 3 and 5 / 7
+    references share the 4 and 10 reference buckets): every row an early mode or the single stage holds per device has
+    ring SDPA chunks for SP2 x TP2 and gathers once, but 29184, which keeps the two gathers."""
+    layout = Flux3KleinSequenceLayout(
+        2, {"image": (size // 16) ** 2, "image_cond": ref, "text": TEXT_BUCKETS[0]}, 1, ref
+    )
+    rows = {layout.padded[m] // 2 for m in layout.modes} | {layout.total_padded // 2}
+    gather_once = block.GATHER_ONCE_MATMUL_BLOCKS[(2, 2)]
+    chunks = block.SP2_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS.keys() | block.RING_SDPA_CHUNKS_BY_LOCAL_ROWS.keys()
+    missing = rows - gather_once.keys() - {29184}
+    assert not missing, f"rows without gather-once blocks: {sorted(missing)}"
+    assert not rows - chunks, f"rows without ring SDPA chunks: {sorted(rows - chunks)}"
+
+
+def test_gather_once_blocks_fit_l1():
+    for rows, blocks in block.GATHER_ONCE_MATMUL_BLOCKS[(2, 2)].items():
+        for m, k, n, *_ in blocks:
+            assert m * k + k * n + m * n <= transformer.L1_FIT_BLOCK_TILES, (rows, (m, k, n))
+
+
 @pytest.fixture
 def register(monkeypatch):  # a layout's registrations, undone after the test
     grid = dict(matmul.grid_12_9_configs)
