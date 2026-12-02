@@ -309,9 +309,8 @@ multiply and the matmul because the two decompose identically.
 | `operand_halves(srcA, srcB, split, phase)` | The slice of each operand a phase multiplies. |
 | `min_normal_exponent(dest_format)` | The lowest exponent Dest holds as a normal, or `None` for an integer. |
 | `ieee_exponent(values)` | `frexp`'s exponent minus one, which is the field an IEEE float stores. |
-| `flush_pre_carry_denormals(product, srcA, srcB, min_exponent)` | The flush rule. Element-wise only, because a matmul's products never become lane results. |
+| `pre_carry_dead_lanes(srcA, srcB, min_exponent)` | The lanes the flush rule kills. Depends on the operands alone, so one multiply needs it once however many phases it runs. |
 | `fidelity_phases(math_fidelity)` | A `range` of phase numbers. `FIDELITY_PHASES` maps a fidelity to a count, and `PHASE_OPERAND_HALVES` names each phase's two halves, **biggest term first**, so stopping early drops what was contributing least. |
-| `resolve_non_finite(a_half, b_half, srcA, srcB, phase)` | Repairs operand positions holding an infinity or a NaN. See below. |
 | `non_finite_lanes(srcA, srcB)` | Where either operand is non-finite, so the split and flush rules can skip them. |
 | `warn_unmodelled_split(op_name, arch_name)` | The warning text for an architecture whose split this package does not model. |
 
@@ -345,7 +344,7 @@ are dead ends.
 - Mask-and-reassemble versus subtract is **not** a source of divergence between
   the two goldens.
 
-#### `flush_pre_carry_denormals`: the pre-carry rule
+#### `pre_carry_dead_lanes`: the pre-carry rule
 
 The FP lane forms the exponent by adding the two *stored src* exponents and
 rebiasing into Dest's range, then flushes the whole term, mantissa included,
@@ -383,7 +382,7 @@ wrong.
 | Zero just the low half | A later phase multiplies the surviving infinity by a zero half, and `Inf × 0` is `NaN` by IEEE. |
 | Let `frexp` report it | `frexp` gives exponent 0 for a non-finite value, which reads as a magnitude near 2⁻¹, so the flush rule treats an infinity as a tiny number and zeroes it. |
 
-What `resolve_non_finite` does instead is carry the **raw value** at those
+What `OperandSplit.halves` does instead is carry the **raw value** at those
 positions on phase 0, where it is the whole of that datum's contribution, and
 zero them on every later phase. Finite positions keep their truncated halves, so
 LoFi stays truncated. `Inf + 0` stays `Inf`, and a NaN propagates.
@@ -391,7 +390,7 @@ LoFi stays truncated. `Inf + 0` stays `Inf`, and a NaN propagates.
 The same approach works for a matmul. The phase-0 term carries the infinity into
 every output position that sums over it, and later phases add exact zeros there.
 
-`non_finite_lanes` is the matching guard inside `flush_pre_carry_denormals`.
+`non_finite_lanes` is the matching guard inside `pre_carry_dead_lanes`.
 Without it, `Inf × b` flushes to zero for any small `|b|`.
 
 ## Where an architecture plugs in

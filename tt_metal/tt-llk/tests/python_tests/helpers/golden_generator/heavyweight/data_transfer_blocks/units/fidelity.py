@@ -115,41 +115,13 @@ def operand_halves(
     )
 
 
-def resolve_non_finite(
-    a_half: torch.Tensor,
-    b_half: torch.Tensor,
-    srcA: torch.Tensor,
-    srcB: torch.Tensor,
-    phase: int,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Fix up operand positions holding an infinity or a NaN.
-
-    Carry the raw value on phase 0 and zero it on every later phase, so the
-    infinity reaches the result exactly once. See `README.md`, "Infinities and
-    NaNs", for why zeroing the low half alone is not enough.
-    """
-    bad_a = ~torch.isfinite(srcA.float())
-    bad_b = ~torch.isfinite(srcB.float())
-    if not (bool(bad_a.any()) or bool(bad_b.any())):
-        return a_half, b_half
-    if phase == 0:
-        return (
-            torch.where(bad_a, srcA.float(), a_half),
-            torch.where(bad_b, srcB.float(), b_half),
-        )
-    return (
-        torch.where(bad_a, torch.zeros_like(a_half), a_half),
-        torch.where(bad_b, torch.zeros_like(b_half), b_half),
-    )
-
-
 class OperandSplit:
     """Both operands of one multiply, split once into the halves phases pick from.
 
     Every phase multiplies the original srcA and srcB, so the four halves and
-    the non-finite lanes are the same for all of them. :meth:`halves` gives
-    what :func:`operand_halves` followed by :func:`resolve_non_finite` would,
-    without redoing the split per phase.
+    the non-finite lanes are the same for all of them. :meth:`halves` splits
+    once and repairs the non-finite positions itself, rather than redoing both
+    per phase.
     """
 
     def __init__(
@@ -171,7 +143,10 @@ class OperandSplit:
         a, b = self._a[a_half], self._b[b_half]
         if not self._any_bad:
             return a, b
-        # Carried raw on phase 0 and zeroed after it. See resolve_non_finite.
+        # An infinity or a NaN is carried raw on phase 0, where it is the
+        # whole of that datum's contribution, and zeroed afterwards, so it
+        # reaches the result exactly once. See `README.md`, "Infinities and
+        # NaNs", for why zeroing the low half alone is not enough.
         if phase == 0:
             return (
                 torch.where(self._bad_a, self._srcA, a),
@@ -239,24 +214,6 @@ def non_finite_lanes(srcA: torch.Tensor, srcB: torch.Tensor) -> torch.Tensor:
     exponent 0 for a non-finite value, reading as a magnitude near 2^-1.
     """
     return ~(torch.isfinite(srcA.float()) & torch.isfinite(srcB.float()))
-
-
-def flush_pre_carry_denormals(
-    product: torch.Tensor,
-    srcA: torch.Tensor,
-    srcB: torch.Tensor,
-    min_exponent: Optional[int],
-) -> torch.Tensor:
-    """Zero a product whose exponent lands below Dest's lowest normal.
-
-    The lane flushes before the mantissa product's carry, so the rule is one
-    binade coarser than testing the finished magnitude. Use the **datum's**
-    exponent, not a split half's. See `README.md`, "the pre-carry rule".
-    """
-    if min_exponent is None:
-        return product
-    dead = pre_carry_dead_lanes(srcA, srcB, min_exponent)
-    return torch.where(dead, torch.zeros_like(product), product)
 
 
 def pre_carry_dead_lanes(
