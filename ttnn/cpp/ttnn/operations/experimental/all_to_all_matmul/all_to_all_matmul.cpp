@@ -412,14 +412,20 @@ ttnn::experimental::AllToAllMatmulResources make_forward_resources(
     return resources;
 }
 
-// The converse direction's L1 per program core: its circular buffers and its share of the L1-interleaved output must
-// fit beside each other (they otherwise clash at program creation).
-void check_converse_l1(const a2a::ConverseMeshPlan& plan, MeshDevice* mesh, const Tensor& input) {
+// The converse direction's L1 per program core: its circular buffers, its share of an L1-interleaved output and of an
+// L1 input must fit beside each other (they otherwise clash at program creation).
+void check_converse_l1(
+    const a2a::ConverseMeshPlan& plan,
+    MeshDevice* mesh,
+    const Tensor& input,
+    const MemoryConfig& output_memory_config) {
     const a2a::converse::Geometry& g = plan.geom;
     const uint64_t cb_bytes = a2a::converse_cb_bytes_per_core(plan);
     const uint64_t out_tiles = static_cast<uint64_t>(g.hpc) * g.Mt * g.n * g.Nt;  // (1, H/G, T*G, V) per device
     const uint64_t banks = mesh->allocator()->get_num_banks(BufferType::L1);
-    const uint64_t out_bytes = tt::div_up(out_tiles, banks) * g.out_tile_bytes;
+    // A DRAM output takes no L1; the circular buffers (cb::OUT holds this core's output blocks) still do.
+    const uint64_t out_bytes =
+        output_memory_config.buffer_type() == BufferType::L1 ? tt::div_up(out_tiles, banks) * g.out_tile_bytes : 0;
     // An input in L1 is live during the call too: its share of each L1 bank.
     const uint64_t in_bytes = input.memory_config().buffer_type() == BufferType::L1
                                   ? static_cast<uint64_t>(input.buffer()->aligned_size_per_bank())
@@ -430,7 +436,8 @@ void check_converse_l1(const a2a::ConverseMeshPlan& plan, MeshDevice* mesh, cons
         throw a2a::UnsupportedConfiguration(fmt::format(
             "all_to_all_matmul (in_dim=2, out_dim=1): T={} needs {} B of L1 per core ({} B of circular buffers, {} B "
             "of "
-            "the output and {} B of the input per L1 bank), {} B available; use fewer tokens per device",
+            "the output and {} B of the input per L1 bank), {} B available; use fewer tokens per device (or a DRAM "
+            "output)",
             g.T,
             cb_bytes + out_bytes + in_bytes,
             cb_bytes,
@@ -455,16 +462,17 @@ std::pair<AllToAllMatmulParams, a2a::ConverseMeshPlan> resolve_converse(
             "all_to_all_matmul: topology={} not supported; supported: [Ring, Linear] (in_dim=2, out_dim=1)",
             a2a::topology_name(topology)));
     }
-    if (memory_config.has_value() && (memory_config->buffer_type() != BufferType::L1 ||
-                                      memory_config->memory_layout() != TensorMemoryLayout::INTERLEAVED)) {
+    if (memory_config.has_value() &&
+        ((memory_config->buffer_type() != BufferType::L1 && memory_config->buffer_type() != BufferType::DRAM) ||
+         memory_config->memory_layout() != TensorMemoryLayout::INTERLEAVED)) {
         throw a2a::UnsupportedConfiguration(fmt::format(
-            "all_to_all_matmul: memory_config=({}, {}) not supported; supported: [L1 interleaved] (in_dim=2, "
-            "out_dim=1)",
+            "all_to_all_matmul: memory_config=({}, {}) not supported; supported: [L1 interleaved, DRAM interleaved] "
+            "(in_dim=2, out_dim=1)",
             memory_config->buffer_type(),
             memory_config->memory_layout()));
     }
     AllToAllMatmulParams params{
-        .output_memory_config = ttnn::L1_MEMORY_CONFIG,
+        .output_memory_config = memory_config.value_or(ttnn::L1_MEMORY_CONFIG),
         // HiFi2, 16-bit DEST, exact math: the only DEST mode this direction supports
         .math_fidelity = tt::tt_metal::MathFidelity::HiFi2,
         .fp32_dest_acc_en = false,
@@ -490,7 +498,7 @@ std::pair<AllToAllMatmulParams, a2a::ConverseMeshPlan> resolve_converse(
         input_tensor,
         weight,
         topology == tt::tt_fabric::Topology::Linear);
-    check_converse_l1(plan, mesh, input_tensor);
+    check_converse_l1(plan, mesh, input_tensor, params.output_memory_config);
     return {params, std::move(plan)};
 }
 

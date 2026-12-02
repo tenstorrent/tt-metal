@@ -128,7 +128,8 @@ void bind_all_to_all_matmul(nb::module_& mod) {
             topology (ttnn.Topology): of the devices along ``cluster_axis``: ``Ring`` when the fabric wraps that
                 axis, ``Linear`` when it does not. Defaults to ``ttnn.Topology.Ring``.
             num_links (int): links per ring direction. Defaults to 2.
-            memory_config (ttnn.MemoryConfig, optional): output placement (interleaved). Defaults to DRAM.
+            memory_config (ttnn.MemoryConfig, optional): output placement, DRAM or L1 interleaved. Defaults to DRAM
+                (in_dim=1, out_dim=2) or L1 (in_dim=2, out_dim=1).
             compute_kernel_config (ttnn.ComputeConfigDescriptor, optional): defaults to HiFi4, fp32 DEST
                 accumulation, no approximation.
             qk_rope_head_dim (int, optional): q-stem mode (the MLA early-Q stem in one call). The input is then the
