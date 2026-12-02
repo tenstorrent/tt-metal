@@ -222,6 +222,7 @@ class M3VLAttention(LightweightModule):
             scale=self.scale,
             program_config=sdpa_program_config(q_heads.device(), q_heads.shape[-2], self.num_heads),
             compute_kernel_config=self.sdpa_compute_kernel_config,
+            precision=ttnn.SDPAPrecision.ACCURATE,
             output_concat_heads=True,
         )
         ttnn.deallocate(q_heads)
