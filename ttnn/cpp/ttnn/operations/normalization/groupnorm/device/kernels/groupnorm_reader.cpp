@@ -236,8 +236,8 @@ void kernel_main() {
     static_assert(AFF_ELEM == 2 || AFF_ELEM == 4, "bf16 or Float32 affine maps");
     static_assert(!AFF_BFP8 || (AFF_TILE && AFF_ELEM == 2), "bfloat8_b gamma / beta: TILE, decoded into bf16 maps");
     static_assert(
-        !SHARDED || (IN_ELEM == 2 && AFF_ELEM == 2 && !AFF_TILE),
-        "sharded: bf16 input with bf16 ROW_MAJOR gamma / beta (the op's EXCLUSIONS)");
+        !SHARDED || (IN_ELEM == 2 && !AFF_TILE),
+        "sharded: bf16 input with bf16 or Float32 ROW_MAJOR gamma / beta (the op's EXCLUSIONS)");
     constexpr uint32_t T = CHUNK_HT * W;
     // hw_non_aligned: valid rows of each image's last tile row (0 = whole tile rows). Its pad rows are
     // k-filled in pass 1 (x - k = 0 and x * (x - k) = 0 add nothing to either moment); RM reads only the valid sticks.

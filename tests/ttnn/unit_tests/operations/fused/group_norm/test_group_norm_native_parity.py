@@ -11,6 +11,7 @@ Calls the previous (native) group_norm accepted that only need host-side handlin
   * packed ROW_MAJOR (1, 1, K, 32) weight / bias with more rows than native read; fewer rows stay a ValueError.
   * zero-volume input: cloned to memory_config, after the rank and num_groups checks native ran first.
   * bias without weight, plain or in native's packed layout, interleaved and sharded.
+  * Float32 weight / bias on a sharded bf16 input (height and block, ROW_MAJOR and TILE), packed or plain.
 """
 
 import pytest
@@ -31,7 +32,7 @@ from tests.ttnn.unit_tests.operations.fused.group_norm.group_norm_test_utils imp
 
 pytestmark = pytest.mark.use_module_device
 
-BF16 = ttnn.bfloat16
+BF16, F32 = ttnn.bfloat16, ttnn.float32
 TILE, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
 DRAM, L1 = ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG
 HEIGHT = ttnn.TensorMemoryLayout.HEIGHT_SHARDED
@@ -356,3 +357,118 @@ def test_bias_only_rm_interleaved(device, dtype, C, G):
     x = torch.randn((1, 1, 256, C)).to(torch_dtype)
     b = torch.randn(C).to(torch_dtype)
     _check_bias_only(device, x, G, b, dtype=dtype, layout=RM, mem=None, tolerance=TOLERANCES[dtype])
+
+
+# --- Float32 weight / bias on a sharded input ---------------------------------------------------------------------
+
+# Native GN_SHARDED_SHAPES: (N, C, H, W, num_groups, grid_y, grid_x). grid_y == 1 is height sharded, else block
+# sharded; grid_x cores split the N * H * W rows and grid_y cores split C (COL_MAJOR shard orientation).
+GN_SHARDED_SHAPES = [
+    (1, 320, 32, 32, 16, 1, 8),
+    (1, 256, 1, 256, 16, 1, 1),
+    (1, 128, 1, 512, 16, 1, 4),
+    (1, 1280, 1, 512, 32, 8, 8),
+    (2, 512, 32, 32, 32, 8, 8),
+    (1, 1280, 16, 16, 32, 4, 8),
+    (2, 64, 1, 32, 2, 1, 1),
+    (1, 800, 16, 32, 16, 1, 8),
+]
+
+
+def _sharded_case_id(shape):
+    N, C, H, W, G, gy, gx = shape
+    return f"{N}x{C}x{H}x{W}_g{G}_{'height' if gy == 1 else 'block'}_{gx}x{gy}"
+
+
+def _native_sharded_input(device, shape, layout):
+    """Native test_group_norm_sharded_all_config's input: torch.rand, (N, 1, HW, C) bf16, sharded COL_MAJOR."""
+    N, C, H, W, G, gy, gx = shape
+    torch.manual_seed(0)
+    x = torch.rand((N, 1, H * W, C), dtype=torch.float32).to(torch.bfloat16)
+    grid = ttnn.CoreGrid(y=gy, x=gx)
+    mem = shard_config(
+        (N * H * W // gx, C // gy),
+        grid,
+        HEIGHT if gy == 1 else ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+        layout=layout,
+        dtype=BF16,
+        orientation=ttnn.ShardOrientation.COL_MAJOR,
+        device=device,
+    )
+    return x, G, grid, mem
+
+
+@pytest.mark.parametrize("packed", [True, False], ids=["packed", "plain"])
+@pytest.mark.parametrize("layout", [RM, TILE], ids=["rm", "tile"])
+@pytest.mark.parametrize("shape", GN_SHARDED_SHAPES, ids=[_sharded_case_id(s) for s in GN_SHARDED_SHAPES])
+def test_sharded_fp32_affine(device, shape, layout, packed):
+    """Native test_group_norm_sharded_all_config with in_dtype bfloat16, gb_dtype float32 (welford dropped: the op
+    ignores it). packed: weight / bias from create_group_norm_weight_bias_rm, as native; plain: (C,) tensors."""
+    x, G, grid, mem = _native_sharded_input(device, shape, layout)
+    C = shape[1]
+    w = torch.rand((C,), dtype=torch.float32)
+    b = torch.rand((C,), dtype=torch.float32)
+    if packed:
+        gt = _rm_affine(ttnn.create_group_norm_weight_bias_rm(w, C, grid.y), device, F32)
+        bt = _rm_affine(ttnn.create_group_norm_weight_bias_rm(b, C, grid.y), device, F32)
+    else:
+        gt, bt = _rm_affine(w, device, F32), _rm_affine(b, device, F32)
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=layout, memory_config=mem)
+    mask = ttnn.to_device(ttnn.create_group_norm_input_mask(C, G, grid.y, ttnn.DataType.BFLOAT8_B), device)
+
+    out = ttnn.group_norm(
+        tt_x,
+        num_groups=G,
+        input_mask=mask,
+        weight=gt,
+        bias=bt,
+        memory_config=mem,
+        core_grid=grid,
+        dtype=BF16,
+        output_layout=layout,
+        inplace=layout == RM,
+    )
+
+    check_output(
+        out,
+        torch_group_norm(x.float(), G, gamma=w, beta=b, eps=EPS),
+        shape=list(x.shape),
+        dtype=BF16,
+        expected_layout=layout,
+        tolerance=BF16_SHARDED_TOLERANCE,
+    )
+
+
+@pytest.mark.parametrize("layout", [RM, TILE], ids=["rm", "tile"])
+@pytest.mark.parametrize(
+    "shape", [GN_SHARDED_SHAPES[0], GN_SHARDED_SHAPES[3]], ids=[_sharded_case_id(GN_SHARDED_SHAPES[i]) for i in (0, 3)]
+)
+def test_sharded_fp32_affine_vs_bf16_affine(device, shape, layout):
+    """The same Float32 weight / bias given as Float32 is no less accurate than given as bf16 (against the Float32
+    reference), and the two affine dtypes compile to separate programs."""
+    x, G, _, mem = _native_sharded_input(device, shape, layout)
+    C = shape[1]
+    w = torch.randn((C,), dtype=torch.float32)
+    b = torch.randn((C,), dtype=torch.float32)
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=layout, memory_config=mem)
+    expected = torch_group_norm(x.float(), G, gamma=w, beta=b, eps=EPS)
+    device.clear_program_cache()
+
+    def run(affine_dtype):
+        out = ttnn.group_norm(
+            tt_x,
+            G,
+            weight=_rm_affine(w, device, affine_dtype),
+            bias=_rm_affine(b, device, affine_dtype),
+            epsilon=EPS,
+            inplace=False,
+        )
+        return check_output(
+            out, expected, shape=list(x.shape), dtype=BF16, expected_layout=layout, tolerance=BF16_SHARDED_TOLERANCE
+        )
+
+    m_bf16 = run(BF16)
+    entries = device.num_program_cache_entries()
+    m_f32 = run(F32)
+    assert device.num_program_cache_entries() == entries + 1
+    assert m_f32["rms"] <= m_bf16["rms"] * 1.02, (m_f32, m_bf16)

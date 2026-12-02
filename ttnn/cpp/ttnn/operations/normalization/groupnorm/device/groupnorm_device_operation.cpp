@@ -263,9 +263,6 @@ GroupNormParams check_support(
         };
         if (block) {
             check_dtype();
-            if (aff_dtype == DataType::FLOAT32) {
-                excluded("'affine_dtype': FLOAT32");
-            }
             if (aff_tile) {
                 excluded("'affine_layout': TILE");
             }
@@ -279,9 +276,6 @@ GroupNormParams check_support(
             check_dtype();
             if (dtype == DataType::BFLOAT8_B) {
                 excluded("'dtype': BFLOAT8_B");
-            }
-            if (aff_dtype == DataType::FLOAT32) {
-                excluded("'affine_dtype': FLOAT32");
             }
             if (aff_dtype == DataType::BFLOAT8_B) {
                 excluded("'affine_dtype': BFLOAT8_B");
