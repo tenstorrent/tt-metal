@@ -340,3 +340,43 @@ Order message id 2483 (06:13 PST) came first in this run.
 2. tl -> landing of 09d9d8753dce as in the 07:50 section (task #1125 may land the same
    `policy.PRUNED_SPEED_DEFAULTS_OFF` first: rebase, rerun the test file and `ttp checks --target origin/ltx-rt`).
 3. Arm E, RULE.txt line 5, TABLE.txt, page, conclusion, `ttp obligation receipt o426`. 6 s step-cache pairs: not started.
+
+## State 09:30 PST 12-02 (run 4200: arms og and of read, fix redone on the tip) — read this first on wake
+
+- Split so far (Mystic full v1nm025, same start noise; seen.json, TABLE.txt hold the readings):
+  ring attention matmul alone (ox, job 177) brings the face back, +0.34 s a forward; all-gather pins alone (og, job 189)
+  and FF up alone (of, job 190) leave the face smudged, +0.05 s a forward each. to_qkv alone (oq) is job 200, in line.
+  Sent: notify for og/of, note for task #1150, note 239d7381d581c42a to sulphur, progress on o426 and o439.
+- ltx-rt moved to 946933ca6e94 (task #1125: `policy.PRUNED_SPEED_DEFAULTS_OFF = ("v1t",)`, stem-keyed). The fix was
+  redone on it: commit b45985bcd6bd0c3888e09d7e7d698d3e7a78912e on the -land branch (12 added lines: stems v1n, v1nm,
+  v1nm025 join the tuple; 3 new cases in test_sol_schedule_minimax_h3.py fail on 946933ca6e94 and pass on the head).
+  The old fix 09d9d8753dce is superseded (local branch t1143-old-fix-09d9d875, may be deleted).
+- `ttp checks --target origin/ltx-rt` on b45985bcd6bd: 4 checks passed (run 4200 checks.log, checks1143d.log).
+  A read-only review by a subagent: pass (only use site pipeline_minimax_h3.py:2051; flags still override both ways).
+  Its remark: the step cache defaults of these three files (policy.py:286-297) stay on and were not judged again.
+- CPU test by hand needs the check script's environment (plain pytest fails on `ttnn.comparison`):
+  `H=/home/smarton/fasth3/tt-metal/tt-project/harness/checks; FASTH3_TREE_COMPARISON=$PWD/ttnn/ttnn/comparison.py
+  PYTHONPATH=$H:$H/subproc python -m pytest -q -p no:cacheprovider --noconftest -p fasth3_ltx_unit_fixtures <files>`.
+  8 tests of tests/unit/test_minimax_h3_mm_fidelity.py fail in that stand-in environment on the base too (not ours).
+- Default-path device run (label v1nm025.t, clips `-t-`): blx04 job 207 was queued with tree dc9000fec710; the file
+  tt-project/t1143/label.v1nm025.t (line 4 = b45985bcd6bd...) gives it the tree copy
+  /home/smarton/fasth3/data/t1143/tree-b45985bcd6bd (BUILD.wt written by hand: t1140-land build, kernel cache jit-tip,
+  cold: the first job may keep no clip; the chain has 3 jobs). spec-tl.txt carries the new commit for the later jobs.
+  A job that used the hand-over leaves label.v1nm025.t.used-207.
+- Arm E (e2, h3.d) is job 208, behind 207.
+
+## Next step on wake (replaces the lists above)
+
+1. `bash tt-project/t1143/wait1143.sh oq`: read oq (pairs against a and d with post1143.py --pair, --method, --crops,
+   median step_s from out/v1nm025.oq/renders.jsonl), one short `ttp notify` (clip paths first), the cost to sulphur
+   and to task #1150 by note, `ttp obligation progress o439`.
+2. `wait1143.sh tl`: in the job log check the build line shows the pins off and HiFi2 with no switch set, and that the
+   job says "label.v1nm025.t gives this queued job ... on b45985bcd6bd"; read the clips against arm d (same build
+   settings, so near the same picture). Then, if origin/ltx-rt is still 946933ca6e94, `ttp push --detach` from the
+   worktree (else rebase, rerun the test and `ttp checks --target origin/ltx-rt` first), `ttp note "landed: <sha> ..."`,
+   the note to sulphur (switches it may drop for v1n, v1nm, v1nm025: MINIMAX_H3_AGMM_MODE=accurate,
+   MINIMAX_H3_QKV_MM_FIDELITY=hifi2, MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2, MINIMAX_H3_SDPA_MM_FIDELITY=hifi2; device
+   seconds from job logs, about 98-104 s before and 127-146 s after a 10 s clip), `ttp obligation progress o426`.
+3. `wait1143.sh e2`: RULE.txt line 5 against arm E, `--table`, `--page`, the conclusion, `ttp obligation receipt o426`
+   (milestone one-finetune-full: the Sulphur 3 clips s3-alley-10-f49-d-s6 and s3-ex4s-10-f49-d-s44 of task #1140).
+4. The 6 s step-cache pairs were not started: a `continue:` follow-up.
