@@ -98,4 +98,10 @@ TEST(MpiTransportDistributedContext, AllReduceSumsTheRanks) {
 
 }  // namespace
 
-int main(int argc, char** argv) { return multihost::common::multihost_main(argc, argv); }
+// Not multihost_main: that one skips every test when the MPI build has no ULFM, and these need none.
+int main(int argc, char** argv) {
+    DistributedContext::create(argc, argv);
+    ::testing::InitGoogleTest(&argc, argv);
+    const int rc = RUN_ALL_TESTS();
+    return multihost::common::all_reduce_value(rc, ReduceOp::MAX, DistributedContext::get_current_world());
+}

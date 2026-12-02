@@ -2477,6 +2477,10 @@ class Transport:
         """What every rank needs (get_rank_environment)."""
         return {}
 
+    def cli_args(self) -> List[str]:
+        """tt-run's own options that choose this transport again (a printed re-run line)."""
+        return []
+
     def mpi_args(self, tcp_interface: Optional[str], user: List[str]) -> List[str]:
         """The MCA arguments for the launch line, before --mpi-args (user), which wins."""
         return [] if has_mca_param(user, "pml") else ["--mca", "pml", self.pml]
@@ -2506,6 +2510,9 @@ class TcpTransport(Transport):
     """Open MPI's ob1 PML over the TCP BTL, with the TCP interface chosen once (see mpi_args)."""
 
     pml = "ob1"
+
+    def cli_args(self) -> List[str]:
+        return ["--transport", "tcp"]
 
     def mpi_args(self, tcp_interface: Optional[str], user: List[str]) -> List[str]:
         """ob1 over the TCP BTL and its interface, each added only when nothing else already chose it, in this order
@@ -2568,6 +2575,9 @@ class RoceTransport(Transport):
     ulfm = False
     UCX_TLS = "rc,sm,self"  # RC verbs between hosts, shared memory within one
 
+    def cli_args(self) -> List[str]:
+        return ["--transport", "roce", *(["--roce-home", str(self.home)] if self.home else [])]
+
     def launcher(self) -> Optional[str]:
         return str(self.home / "ompi-ucx" / "bin" / "mpirun") if self.home else None
 
@@ -2583,11 +2593,29 @@ class RoceTransport(Transport):
         return env
 
     @staticmethod
-    def detect_nic(sysfs: Path = Path("/sys/class/infiniband"), dev: Path = Path("/dev/infiniband")) -> Optional[str]:
-        """``"<device>:<port> (<link layer>)"`` for the first ACTIVE RDMA port this host can use, else None. A port in
-        sysfs is not enough: a container without the verbs devices (/dev/infiniband/uverbs*) cannot open it."""
-        if not any(dev.glob("uverbs*")):
-            return None
+    def detect_nic(
+        sysfs: Path = Path("/sys/class/infiniband"),
+        dev: Path = Path("/dev/infiniband"),
+        verbs: Path = Path("/sys/class/infiniband_verbs"),
+    ) -> Optional[str]:
+        """``"<device>:<port> (<link layer>)"`` for the first ACTIVE RDMA port this host can use, else None. The port's
+        own verbs device has to be in /dev/infiniband: a container may expose none of them, or only another NIC's."""
+        exposed = set()
+        for node in dev.glob("uverbs*"):
+            try:
+                exposed.add((verbs / node.name / "ibdev").read_text().strip())
+            except OSError:
+                continue
+        try:
+            for state in sorted(sysfs.glob("*/ports/*/state")):
+                device = state.parent.parent.parent.name
+                if device in exposed and "ACTIVE" in state.read_text():
+                    layer = state.parent / "link_layer"
+                    kind = layer.read_text().strip() if layer.exists() else "?"
+                    return f"{device}:{state.parent.name} ({kind})"
+        except OSError:
+            pass
+        return None
         try:
             for state in sorted(sysfs.glob("*/ports/*/state")):
                 if "ACTIVE" in state.read_text():
@@ -2628,6 +2656,8 @@ class RoceTransport(Transport):
             problems.append("no ACTIVE RDMA port with a verbs device (/dev/infiniband) on this host")
         if self.ulfm_requested(mpi_args or []):
             problems.append("ULFM (--with-ft or mpi_ft_enable) does not run over the UCX PML")
+        if ON_PEER_EXIT == "notify":
+            problems.append("--on-peer-exit notify needs ULFM's failure detector, which does not run over the UCX PML")
         if not problems:
             launcher = self.launcher() or get_mpi_launcher()
             if not self.has_ucx_pml(launcher):
@@ -4102,6 +4132,7 @@ def _log_new_mode_phase2_rerun_command(
             else "mca"
         )
         phase2_parts.extend(["--rankfile-syntax", syntax_name])
+    phase2_parts.extend(TRANSPORT.cli_args())
     mpi_launcher = get_mpi_launcher()
     rankfile_args = inject_rankfile_mpi_args(
         rankfile_path,

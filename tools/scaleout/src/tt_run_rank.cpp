@@ -186,8 +186,8 @@ bool owned(const char* path) {
 }
 
 // prterun's PMIx server URI for tools: the first line of <tmpdir>/prterun.<host>.<pid>.<uid>/pmix.<host>.tool.<pid>
-// (ttrun.py LaunchedJob.prterun_tool_uri), empty while it is not there. Only this user's directory and file count (by
-// name and by owner): another user cannot point the stop at a server of theirs.
+// (prte.<host>... for a prte launcher; ttrun.py LaunchedJob.prterun_tool_uri), empty while it is not there. Only this
+// user's directory and file count (by name and by owner): another user cannot point the stop at a server of theirs.
 std::string tool_uri(pid_t pid) {
     const char* tmp = std::getenv("TMPDIR");
     // This host's only (TMPDIR may be shared storage, where another host's prterun can have the same pid). PRRTE names
@@ -198,15 +198,18 @@ std::string tool_uri(pid_t pid) {
     std::string uri;
     glob_t found{};
     int globbed = GLOB_NOMATCH;
-    for (const std::string& h : {short_name, full}) {
-        const std::string pattern = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/prterun." + h + "." +
-                                    std::to_string(pid) + "." + std::to_string(::getuid()) + "/pmix.*.tool." +
-                                    std::to_string(pid);
-        if (::glob(pattern.c_str(), globbed == 0 ? GLOB_APPEND : 0, nullptr, &found) == 0) {
-            globbed = 0;
-        }
-        if (h == full) {
-            break;
+    // mpirun execs prterun, or prte when Open MPI was built against an external PRRTE (ttrun.py PRRTE_LAUNCHERS)
+    for (const char* launcher : {"prterun", "prte"}) {
+        for (const std::string& h : {short_name, full}) {
+            const std::string pattern = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/" + launcher +
+                                        "." + h + "." + std::to_string(pid) + "." + std::to_string(::getuid()) +
+                                        "/pmix.*.tool." + std::to_string(pid);
+            if (::glob(pattern.c_str(), globbed == 0 ? GLOB_APPEND : 0, nullptr, &found) == 0) {
+                globbed = 0;
+            }
+            if (h == full) {
+                break;
+            }
         }
     }
     if (globbed == 0) {

@@ -3164,16 +3164,40 @@ class TestRoceTransport:
         args = m.default_multihost_mpi_args(None, ["--mca", "pml", "cm"])
         assert not m.has_mca_param(args, "pml"), args
 
-    def test_detect_rdma_nic_needs_an_active_port_and_its_verbs_device(self, tmp_path):
+    def test_detect_rdma_nic_needs_an_active_port_and_its_own_verbs_device(self, tmp_path):
         from ttnn.distributed import ttrun as m
 
-        port, dev = tmp_path / "sys" / "mlx5_0" / "ports" / "1", tmp_path / "dev"
-        port.mkdir(parents=True)
+        sys_, dev, verbs = tmp_path / "sys", tmp_path / "dev", tmp_path / "verbs"
+        for nic, state in (("mlx5_0", "4: ACTIVE"), ("mlx5_1", "1: DOWN")):
+            (sys_ / nic / "ports" / "1").mkdir(parents=True)
+            (sys_ / nic / "ports" / "1" / "state").write_text(state + "\n")
+            (sys_ / nic / "ports" / "1" / "link_layer").write_text("Ethernet\n")
         dev.mkdir()
-        (port / "state").write_text("4: ACTIVE\n")
-        (port / "link_layer").write_text("Ethernet\n")
-        assert m.RoceTransport.detect_nic(tmp_path / "sys", dev) is None, "a port with no /dev/infiniband (a container)"
+        for node, nic in (("uverbs0", "mlx5_0"), ("uverbs1", "mlx5_1")):
+            (verbs / node).mkdir(parents=True)
+            (verbs / node / "ibdev").write_text(nic + "\n")
+        detect = lambda: m.RoceTransport.detect_nic(sys_, dev, verbs)
+        assert detect() is None, "no verbs device in /dev/infiniband (a container)"
+        (dev / "uverbs1").touch()
+        assert detect() is None, "only the DOWN NIC's verbs device is exposed"
         (dev / "uverbs0").touch()
-        assert m.RoceTransport.detect_nic(tmp_path / "sys", dev) == "mlx5_0:1 (Ethernet)"
-        (port / "state").write_text("1: DOWN\n")
-        assert m.RoceTransport.detect_nic(tmp_path / "sys", dev) is None
+        assert detect() == "mlx5_0:1 (Ethernet)"
+        (sys_ / "mlx5_0" / "ports" / "1" / "state").write_text("1: DOWN\n")
+        assert detect() is None
+
+    def test_notify_mode_keeps_auto_on_tcp(self, monkeypatch, expect_error):
+        import click
+        from ttnn.distributed import ttrun as m
+
+        monkeypatch.setattr(m, "ON_PEER_EXIT", "notify")
+        a, b = self._rdma(m)
+        with a, b:
+            assert m.Transport.resolve("auto") == m.TcpTransport()
+            with expect_error(click.ClickException, "on-peer-exit notify"):
+                m.Transport.resolve("roce")
+
+    def test_the_rerun_line_keeps_the_transport(self, tmp_path):
+        from ttnn.distributed import ttrun as m
+
+        assert m.TcpTransport().cli_args() == ["--transport", "tcp"]
+        assert m.RoceTransport(tmp_path).cli_args() == ["--transport", "roce", "--roce-home", str(tmp_path)]

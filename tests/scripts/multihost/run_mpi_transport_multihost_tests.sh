@@ -36,7 +36,8 @@ TESTS="$(pwd)/build/test/tt_metal/multihost"
 # The launchers. tcp: tt-run's Open MPI (the install mpirun-ulfm resolves into, as get_mpi_launcher finds it, else the
 # mpirun on PATH); the tests were built against it. roce: TT_RUN_ROCE_HOME's mpirun and libraries when set.
 ######################################
-MPIRUN=mpirun; command -v mpirun-ulfm >/dev/null && MPIRUN="$(dirname "$(readlink -f "$(command -v mpirun-ulfm)")")/mpirun"
+if command -v mpirun-ulfm >/dev/null; then MPIRUN="$(dirname "$(readlink -f "$(command -v mpirun-ulfm)")")/mpirun"
+else MPIRUN=$(readlink -f "$(command -v mpirun)"); fi
 ROCE_MPIRUN="$MPIRUN" ROCE_LD="${LD_LIBRARY_PATH:-}"
 if [ -n "${TT_RUN_ROCE_HOME:-}" ]; then
   ROCE_MPIRUN="$TT_RUN_ROCE_HOME/ompi-ucx/bin/mpirun"
@@ -57,18 +58,22 @@ r=0; for h in $(cut -d' ' -f1-2 <<<"$HOST_LIST"); do echo "rank $r=$h slot=0"; r
 WORK=$(mktemp -d)
 trap 'rm -rf "$RANKFILE" "$WORK"' EXIT
 BINDING=tests/tt_metal/distributed/config/dual_bh_galaxy_rank_binding.yaml
-TTRUN_MPI_ARGS="--rankfile $RANKFILE --oversubscribe --bind-to none --tag-output"
+TTRUN_MPI_ARGS="--rankfile $RANKFILE --oversubscribe --tag-output"  # the rankfile sets the binding
 # tcp's interface: the site's (OMPI_MCA_btl_tcp_if_*) when it chose one, else everything but docker0 and lo
 TCP_IFACE=(); env | grep -q '^OMPI_MCA_btl_tcp_if_' || TCP_IFACE=(--mca btl_tcp_if_exclude docker0,lo)
 
 # Why the hosts cannot run roce (nothing when they can).
 roce_unavailable() {
   local opts=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5)
-  local check="ls /dev/infiniband/uverbs* >/dev/null 2>&1 && grep -qs ACTIVE /sys/class/infiniband/*/ports/*/state"
+  # an ACTIVE port whose own verbs device is in /dev/infiniband (as tt-run's RoceTransport.detect_nic)
+  local check='for s in /sys/class/infiniband/*/ports/*/state; do grep -q ACTIVE "$s" 2>/dev/null || continue
+    d=${s#/sys/class/infiniband/}; d=${d%%/*}
+    for u in /dev/infiniband/uverbs*; do [ "$(cat /sys/class/infiniband_verbs/${u##*/}/ibdev 2>/dev/null)" = "$d" ] && exit 0; done
+  done; exit 1'
   for h in $HOST_LIST; do
     if [ "${MPI_TRANSPORT_REMOTE:-ssh}" = srun ]; then srun --overlap -N1 -n1 -w "$h" bash -c "$check" 2>/dev/null
     else ssh "${opts[@]}" "${MPI_TRANSPORT_REMOTE_USER:+$MPI_TRANSPORT_REMOTE_USER@}$h" "$check"; fi \
-      || { echo "no RDMA verbs device with an ACTIVE port on $h"; return; }
+      || { echo "no ACTIVE RDMA port with its verbs device on $h"; return; }
   done
   LD_LIBRARY_PATH=$ROCE_LD "$(dirname "$ROCE_MPIRUN")/ompi_info" --parsable 2>/dev/null | grep -q "mca:pml:ucx:" \
     || echo "$ROCE_MPIRUN has no UCX PML (set TT_RUN_ROCE_HOME to one that has)"
