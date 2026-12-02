@@ -49,10 +49,14 @@ PARTITIONED_DECODER_CONVS_PER_LEVEL = (
     ((512, 512),),
     ((32, 512), (512, 512)),
 )
+# Partitioned decoder convs with their own DRAM slice count and activation rows per core, by per-device shape key
+DECODER_CONV_SLICES = {(130, 258, 512, 512): 2}
+DECODER_CONV_ACT_BLOCK_H = {(130, 258, 512, 512): 128}
 
 
 def decoder_slice_params(sizes, h_factor: int, w_factor: int = 1) -> dict[tuple[int, int, int, int], int]:
-    """The decoder's conv slice table for square outputs of each size (the partitioned convs: 0, ttnn picks)."""
+    """The decoder's conv slice table for square outputs of each size (the partitioned convs: 0, ttnn picks, unless
+    DECODER_CONV_SLICES has a count)."""
     table = {}
     for size in sizes:
         h = w = size
@@ -62,7 +66,8 @@ def decoder_slice_params(sizes, h_factor: int, w_factor: int = 1) -> dict[tuple[
             if h_factor > 1:
                 local_w = w // w_factor + 2 if w_factor > 1 else w
                 for cin, cout in partitioned:
-                    table.setdefault((h // h_factor + 2, local_w, cin, cout), 0)
+                    key = (h // h_factor + 2, local_w, cin, cout)
+                    table.setdefault(key, DECODER_CONV_SLICES.get(key, 0))
             h, w = (h - 2) // 2 + 1, (w - 2) // 2 + 1
     return table
 
@@ -92,9 +97,9 @@ def _out_channel_splits(cin: int, cout: int) -> int:
 
 
 def decoder_conv_blocking(slice_table) -> dict[tuple[int, int, int, int], Conv2dBlocking]:
-    """64 activation rows per core with double-buffered activations and weights; the full inner dimension and
-    height-sharded activations where a 3 x 3 conv's full-K weights fit in L1. Where they do not, large inputs run as
-    output-channel slices whose weights fit, small ones block-shard."""
+    """64 activation rows per core (DECODER_CONV_ACT_BLOCK_H has the exceptions) with double-buffered activations and
+    weights; the full inner dimension and height-sharded activations where a 3 x 3 conv's full-K weights fit in L1.
+    Where they do not, large inputs run as output-channel slices whose weights fit, small ones block-shard."""
     table = {}
     for key in slice_table:
         h, w, cin, cout = key
@@ -102,7 +107,7 @@ def decoder_conv_blocking(slice_table) -> dict[tuple[int, int, int, int], Conv2d
         splits = 1 if fits or h * w < OUT_CHANNEL_SPLIT_MIN_PIXELS else _out_channel_splits(cin, cout)
         full_k = fits or splits > 1
         table[key] = Conv2dBlocking(
-            act_block_h_override=64,
+            act_block_h_override=DECODER_CONV_ACT_BLOCK_H.get(key, 64),
             double_buffer=key not in DECODER_SINGLE_BUFFER_CONVS,
             full_inner_dim=full_k,
             shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED if full_k else ttnn.TensorMemoryLayout.BLOCK_SHARDED,
