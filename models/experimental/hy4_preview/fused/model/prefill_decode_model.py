@@ -110,6 +110,18 @@ PREFILL_WORK_MB = {6: 256, 78: 960}
 # With layers whose experts the stack reads sliced from the shared tensors: the sliced path's work tensors are larger
 # (a dispatch buffer of 226 MB, the op's output and its untilized copy; arithmetic from the shapes, not a capture)
 SHARED_WORK_MB = 400
+
+
+def shared_work_extra_mb(rows: int) -> int:
+    """MB a chip the sliced path's work tensors take MORE than at capacity factor 4, which SHARED_WORK_MB is for, in a
+    pass of ``rows`` rows when the sliced layers are built with a larger dispatch buffer (HY4_SHARED_CAPACITY:
+    tt/hy4/shared_experts.py capacity_factor; arithmetic from the shapes, as SHARED_WORK_MB). 0 by default."""
+    from models.demos.deepseek_v3_d_p.tt.hy4 import shared_experts as SE
+
+    factor = SE.capacity_factor(pb.CAPACITY_FACTOR)
+    return max(0, -(-(SE.work_bytes(rows, factor) - SE.work_bytes(rows, 4)) // (1 << 20)))
+
+
 # DRAM a chip a shared layer's two tensors take outside the decode range (gate | up 116,785,536 B + down 58,392,576 B;
 # rounded down: the range is the decode side's without them)
 SHARED_MB = 167
@@ -482,7 +494,9 @@ class PrefillDecodeModel:
                 stores = (self.bridge.kv_caches.kvpe.storage, self.bridge.kv_caches.index)
             t_stack = time.perf_counter() - t0
             self.reserve = RS.DramReserve(mesh_device, reserve // banks)
-            need = PREFILL_WORK_MB.get(self.layers, 960) + (SHARED_WORK_MB if self.shared_layers else 0)
+            need = PREFILL_WORK_MB.get(self.layers, 960) + (
+                SHARED_WORK_MB + shared_work_extra_mb(stack_rows[0]) if self.shared_layers else 0
+            )
             if work_mb is not None:
                 need = int(work_mb)
             # (a second stack's capture works in a range of its own, as large: the pool leaves room for both)

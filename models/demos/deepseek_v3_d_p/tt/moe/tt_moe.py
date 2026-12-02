@@ -300,7 +300,7 @@ class TtMoe(LightweightModule):
         sp_axis: int = 0,
         shared_expert_2d_tp: bool = False,
         hy4_shared_experts=None,
-        hy4_shared_capacity_factor: int = 4,
+        hy4_shared_capacity_factor: Optional[int] = None,
     ):
         """
         Initialize TtMoe module.
@@ -424,7 +424,9 @@ class TtMoe(LightweightModule):
                 (Hy4-preview): the routed experts run SLICED over the SP axis on those tensors, which another
                 model shares (tt/hy4/shared_experts.py); this layer's whole-expert weights are not loaded, and
                 dispatch / combine are not used. Needs the 2D-TP shared expert and no latent space.
-            hy4_shared_capacity_factor: rows of a chip's dispatch buffer of a sliced layer, in chunks.
+            hy4_shared_capacity_factor: rows of a chip's dispatch buffer of a sliced layer, in chunks of the pass's
+                tokens (None: tt/hy4/shared_experts.py capacity_factor, 4 unless HY4_SHARED_CAPACITY says
+                otherwise). Below num_experts_per_tok a pass can overflow the buffer: see TtSlicedRoutedExperts.
             sp_axis: Mesh axis the dispatch groups (SP) run along; TP is the other axis. 0 (default)
                 is the 8x4 Galaxy layout; 1 puts SP on the 4-wide ring axis for the 4x4 prefill
                 stages. Dispatch / combine run on sp_axis; the gate all-reduce, shared expert, latent
@@ -788,7 +790,10 @@ class TtMoe(LightweightModule):
         self.hy4_sliced = None
         if hy4_shared_experts is not None:
             from models.demos.deepseek_v3_d_p.tt.hy4.shared_experts import TtSlicedRoutedExperts
+            from models.demos.deepseek_v3_d_p.tt.hy4.shared_experts import capacity_factor as hy4_capacity_factor
 
+            if hy4_shared_capacity_factor is None:
+                hy4_shared_capacity_factor = hy4_capacity_factor(num_experts_per_tok)
             assert shared_expert_2d_tp and not self.use_latent_moe, "sliced routed experts: 2D-TP shared expert only"
             self.hy4_sliced = TtSlicedRoutedExperts(
                 mesh_device,
@@ -810,22 +815,26 @@ class TtMoe(LightweightModule):
             )
 
         # Initialize routed expert (a sliced layer has none: its weights are the shared tensors)
-        self.routed_expert = None if self.hy4_sliced is not None else TtRoutedExpert(
-            mesh_device=mesh_device,
-            experts_per_chip=experts_per_chip,
-            global_expert_idx_table=global_expert_idx_tt,
-            emb_dim=self.routed_emb_dim,
-            hidden_dim=hidden_dim,
-            max_tokens=max_dispatched_tokens_per_expert,
-            torch_weights=routed_expert_weights,
-            activations_dtype=routed_expert_activations_dtype,
-            weights_dtype=routed_expert_weights_dtype,
-            weight_cache_path=weight_cache_path,
-            cache_name_prefix=f"layer_{layer_idx}.routed_expert",
-            activation=routed_expert_activation,
-            hybrid_token_threshold=routed_expert_hybrid_token_threshold,
-            weights_dram_nd_sharded=routed_expert_weights_dram_nd_sharded,
-            sp_axis=self.sp_axis,
+        self.routed_expert = (
+            None
+            if self.hy4_sliced is not None
+            else TtRoutedExpert(
+                mesh_device=mesh_device,
+                experts_per_chip=experts_per_chip,
+                global_expert_idx_table=global_expert_idx_tt,
+                emb_dim=self.routed_emb_dim,
+                hidden_dim=hidden_dim,
+                max_tokens=max_dispatched_tokens_per_expert,
+                torch_weights=routed_expert_weights,
+                activations_dtype=routed_expert_activations_dtype,
+                weights_dtype=routed_expert_weights_dtype,
+                weight_cache_path=weight_cache_path,
+                cache_name_prefix=f"layer_{layer_idx}.routed_expert",
+                activation=routed_expert_activation,
+                hybrid_token_threshold=routed_expert_hybrid_token_threshold,
+                weights_dram_nd_sharded=routed_expert_weights_dram_nd_sharded,
+                sp_axis=self.sp_axis,
+            )
         )
 
         # Initialize shared expert: 2D TP (TtMlp2D, every weight sharded once; hidden over the TP axis, the

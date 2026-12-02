@@ -11,8 +11,14 @@ the channels [256 r, 256 r + 256) of the experts [64 g, 64 g + 64), built here f
 ``fused/moe/prepare.chip_weights`` and ``fused/moe/layout`` (order "shared"), BFP4 packed on the host.
 
 Checked: the routed and the final output of both layers against the HF reference on the golden picks, and the sliced
-layer against the whole-expert one. Timed: each layer's forward (wall, launch to synchronize, program cache warm,
-``HY4_SHARE_REPEATS`` runs), and with ``HY4_SHARED_STAGE_TIMES=1`` the sliced path's stages.
+layer against the whole-expert one. The sliced layer runs in each form of ``HY4_SHARE_VARIANTS``, by default the
+path with no trim and then the serving form's trims (``out,skip,xg,unit``): every form's final output, eager and as
+a trace's replay, must be the FIRST form's eager output in every bit (the trims move the same rows and the unit
+program runs the op's arithmetic; a form that needs another build, ``xidx`` / ``fused``, is held to a PCC instead).
+The golden prompt's picks must fit the dispatch buffer of the capacity factor under test (``HY4_SHARE_CAPACITY``, 4):
+the host counts them before anything runs; an overfull column is tests/hy4/test_hy4_sliced_cell.py's case.
+Timed: each layer's forward (wall, launch to synchronize, program cache warm, ``HY4_SHARE_REPEATS`` runs), and with
+``HY4_SHARED_STAGE_TIMES=1`` the sliced path's stages.
 
     HY4_MOE_TTNN_CACHE=<dir> ... -k sliced          (HY4_SHARE_WHOLE=0 skips the whole-expert layer)
 Log lines start with HY4_G50S."""
@@ -29,7 +35,7 @@ from loguru import logger
 import ttnn
 from models.demos.deepseek_v3_d_p.reference import hy4_moe as ref
 from models.demos.deepseek_v3_d_p.tests.pcc import test_hy4_moe as base
-from models.demos.deepseek_v3_d_p.tt.hy4.shared_experts import SharedExpertTensors
+from models.demos.deepseek_v3_d_p.tt.hy4.shared_experts import SharedExpertTensors, TtSlicedRoutedExperts, buffer_rows
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     compute_constants,
     extract_mesh_config,
@@ -49,11 +55,14 @@ REPEATS = int(os.environ.get("HY4_SHARE_REPEATS", "3"))
 WHOLE = os.environ.get("HY4_SHARE_WHOLE", "1") != "0"
 SPLIT = "tp8g4"
 TRACED = os.environ.get("HY4_SHARE_TRACE", "1") != "0"
-# an item: "<gather processors>:<x gathered as rows>[:<HY4_SHARED_TRIMS names joined by +>]"
+# an item: "<gather processors>:<x gathered as rows>[:<HY4_SHARED_TRIMS names joined by +>]"; the first is the
+# reference of the others (default: no trim, then the serving form's)
 VARIANTS = [
     tuple(int(v) for v in item.split(":")[:2]) + (item.split(":")[2].replace("+", ",") if item.count(":") > 1 else "",)
-    for item in os.environ.get("HY4_SHARE_VARIANTS", "1:0").split(",")
+    for item in os.environ.get("HY4_SHARE_VARIANTS", "1:0,1:0:out+skip+xg+unit").split(",")
 ]
+CAPACITY = int(os.environ.get("HY4_SHARE_CAPACITY", "4"))
+INEXACT = {"xidx", "fused"}  # trims of another build: not held to the reference bit for bit
 TRACE_REPLAYS = int(os.environ.get("HY4_SHARE_TRACE_REPLAYS", "10"))
 
 
@@ -127,14 +136,30 @@ def build(mesh_device, device_params, sp_axis, w, S, H, cache, layer, shared=Non
         sp_axis=sp_axis,
         shared_expert_2d_tp=True,
         hy4_shared_experts=shared,
-        hy4_shared_capacity_factor=int(os.environ.get("HY4_SHARE_CAPACITY", "4")),
+        hy4_shared_capacity_factor=CAPACITY,
+    )
+
+
+def _set_form(moe, variant, name):
+    """The sliced layer switched to a form of HY4_SHARE_VARIANTS; its label."""
+    from models.demos.deepseek_v3_d_p.tt.hy4.shared_experts import _trims
+
+    moe.hy4_sliced.gather_processors, moe.hy4_sliced.x_row_major_gather = variant[0], bool(variant[1])
+    moe.hy4_sliced.trims = _trims(variant[2])
+    return (
+        f"{name} [gather on {variant[0]} processor(s), x gathered as {'rows' if variant[1] else 'tiles'}, "
+        f"trims {variant[2] or 'none'}]"
     )
 
 
 TRACE_REGION = 96 << 20
 _mesh = base.MESHES[0]
 MESH = pytest.param(
-    _mesh.values[0], dict(_mesh.values[1], trace_region_size=TRACE_REGION), _mesh.values[2], marks=_mesh.marks, id=_mesh.id
+    _mesh.values[0],
+    dict(_mesh.values[1], trace_region_size=TRACE_REGION),
+    _mesh.values[2],
+    marks=_mesh.marks,
+    id=_mesh.id,
 )
 
 
@@ -177,6 +202,13 @@ def test_hy4_sliced_moe(mesh_device, device_params, sp_axis):
         f"whole-expert chip {int(counts.reshape(32, 8).sum(1).max())} ({counts.reshape(32, 8).sum(1).max() / S:.2f} S), "
         f"busiest expert {int(counts.max())}"
     )
+    # the picks must fit the dispatch buffer: a pair past it is not dropped cleanly (tt/hy4/shared_experts.py "cap")
+    rows = buffer_rows(S, CAPACITY, CFG.NUM_ROUTED_EXPERTS // 4, CFG.NUM_EXPERTS_PER_TOKEN)
+    over = TtSlicedRoutedExperts.overflows(picks, rows, CFG.NUM_ROUTED_EXPERTS // 4)
+    assert not over, (
+        f"capacity factor {CAPACITY}: the dispatch buffer has {rows} rows and the golden picks need (column, rows) "
+        f"{over}: this test compares outputs, an overfull column is test_hy4_sliced_cell.py's case"
+    )
     cache = base.CACHE_ROOT / f"layer{layer}_bfp4_{mesh_device.shape[0]}x{mesh_device.shape[1]}_sp{sp_axis}"
     cache.mkdir(parents=True, exist_ok=True)
 
@@ -206,7 +238,12 @@ def test_hy4_sliced_moe(mesh_device, device_params, sp_axis):
         out, inter = moe(base._upload(x, mesh_device, sp_axis), return_intermediates=True)
         ttnn.synchronize_device(mesh_device)
         if MOCK:
-            logger.info(f"HY4_G50S {name}: built (mock)")
+            # (every form's programs compiled and placed: nothing runs, nothing is compared)
+            forms = []
+            for variant in VARIANTS if moe.hy4_sliced is not None else []:
+                forms.append(_set_form(moe, variant, name))
+                ttnn.deallocate(moe(base._upload(x, mesh_device, sp_axis))[0])
+            logger.info(f"HY4_G50S {name}: built (mock)" + (f"; forms compiled: {forms}" if forms else ""))
             continue
         got[name] = {
             "final": base._download(out, mesh_device, sp_axis),
@@ -223,17 +260,22 @@ def test_hy4_sliced_moe(mesh_device, device_params, sp_axis):
         )
         # the sliced layer in each form of HY4_SHARE_VARIANTS ("<gather processors>:<x gathered as rows>", ..)
         variants = VARIANTS if moe.hy4_sliced is not None else [None]
-        for variant in variants:
-            label = name
-            if variant is not None:
-                moe.hy4_sliced.gather_processors, moe.hy4_sliced.x_row_major_gather = variant[0], bool(variant[1])
-                from models.demos.deepseek_v3_d_p.tt.hy4.shared_experts import _trims
+        reference = None  # (label, the first form's eager output, whether it is held bit for bit)
 
-                moe.hy4_sliced.trims = _trims(variant[2])
-                label = (
-                    f"{name} [gather on {variant[0]} processor(s), x gathered as {'rows' if variant[1] else 'tiles'}, "
-                    f"trims {variant[2] or 'none'}]"
-                )
+        def held(label, variant, what, value):
+            """``value`` against the first form's eager output: the count of values that differ in a bit, logged; an
+            exact form must have none."""
+            differ = int((reference[1] != value).sum())
+            logger.info(
+                f"HY4_G50S {label} layer {layer}: {what} against the eager output of {reference[0]}: {differ} of "
+                f"{value.numel()} values differ in a bit ({int((reference[1] != value).any(dim=1).sum())} of "
+                f"{value.shape[0]} tokens)"
+            )
+            if reference[2] and not INEXACT & set(variant[2].split(",")):
+                assert differ == 0, f"{label}: {what} is not {reference[0]}'s in every bit ({differ} values)"
+
+        for variant in variants:
+            label = name if variant is None else _set_form(moe, variant, name)
             times = []
             for _ in range(REPEATS + 1):
                 tx = base._upload(x, mesh_device, sp_axis)
@@ -252,13 +294,21 @@ def test_hy4_sliced_moe(mesh_device, device_params, sp_axis):
                 f"PCC {same:.6f}"
             )
             ms[label] = times
+            if variant is not None:
+                if reference is None:
+                    reference = (label, last, not INEXACT & set(variant[2].split(",")))
+                else:
+                    held(label, variant, "the eager output", last)
             if TRACED:
                 stage_times = getattr(moe.hy4_sliced, "stage_times", False)
                 if moe.hy4_sliced is not None:
                     moe.hy4_sliced.stage_times = False  # no synchronize inside a trace
                 tx = base._upload(x, mesh_device, sp_axis)
                 t_ms, t_out = traced_ms(mesh_device, moe, tx, TRACE_REPLAYS)
-                same = base._pcc(got[name]["final"], base._download(t_out, mesh_device, sp_axis))
+                replayed = base._download(t_out, mesh_device, sp_axis)
+                same = base._pcc(got[name]["final"], replayed)
+                if variant is not None:
+                    held(label, variant, "the trace's replay", replayed)
                 logger.info(
                     f"HY4_G50S {label} layer {layer}: forward as a trace {t_ms:.2f} ms a replay ({TRACE_REPLAYS} "
                     f"replays, one synchronize); its output against the eager one PCC {same:.6f}"

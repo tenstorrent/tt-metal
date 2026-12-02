@@ -6,8 +6,11 @@
     test_stack_rows    ONE stack alone a device session (fused/short/tests/test_short_stack.py test_stack_alone as it
                        is: the serving form's switches, the prompt by passes, both caches read back and saved, the
                        pass timed), once per entry of HY4_PF_FUSES ("off" first; names joined by "+": those of
-                       HY4_PF_FUSE, and "xg", the sliced MoE's trim, which is added to HY4_SHARED_TRIMS) and per rows
-                       of HY4_PF_ROWS; the files go to HY4_PF_OUT/<fuse>/rows_<rows>.pt
+                       HY4_PF_FUSE, and the sliced MoE's trims "out", "skip", "xg", "unit", which are added to
+                       HY4_SHARED_TRIMS) and per rows of HY4_PF_ROWS; the files go to HY4_PF_OUT/<fuse>/rows_<rows>.pt.
+                       "off" runs with the HY4_SHARED_TRIMS of the job's environment: the serving form's set has
+                       out,skip, so "off" is the path with NO trim only when the job empties it (HY4_SHARED_TRIMS=,)
+                       and names the trims in the entry (off,out+skip+xg+unit)
     test_rows_equal    CPU: every layer slot's latent rows and index keys of each fusion against "off", bit for bit;
                        where they differ, per row (tt/prefill_bridge.py row_report) and the test fails unless
                        HY4_PF_ROWS_REPORT=1
@@ -29,7 +32,8 @@ FUSES = [v for v in os.environ.get("HY4_PF_FUSES", "off,ihc").split(",") if v]
 ROWS = [int(v) for v in os.environ.get("HY4_PF_ROWS", "4096,1024").split(",") if v]
 OUT = os.environ.get("HY4_PF_OUT", "/mnt/data/zni/hy4/logs/g50pf_rows")
 REPORT_ONLY = os.environ.get("HY4_PF_ROWS_REPORT", "0") == "1"
-SLICED_TRIMS = ("xg", "unit")  # (names of HY4_PF_FUSES that are trims of tt/hy4/shared_experts.py)
+# (names of HY4_PF_FUSES that are trims of tt/hy4/shared_experts.py)
+SLICED_TRIMS = ("out", "skip", "xg", "unit")
 
 
 @TS.galaxy

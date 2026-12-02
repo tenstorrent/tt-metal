@@ -57,9 +57,19 @@ BF8_TILE_BYTES, BF16_TILE_BYTES, BF4_TILE_BYTES = 1088, 2048, 576
 CB_U_X_RM, CB_U_X, CB_U_GATE, CB_U_UP, CB_U_DOWN, CB_U_PARAM_C, CB_U_PARAM_W, CB_U_SCRATCH = 0, 1, 2, 3, 4, 5, 6, 7
 CB_U_OUT, CB_U_PG, CB_U_PU, CB_U_ACT, CB_U_PD = 16, 24, 25, 26, 27
 UNIT_NONE = 0xFFFFFFFF
-# A core's circular buffers of the unit program at most (bytes): the worker L1 starts at 112,576 (41,888 B + the default
-# kernel-config ring of 70,688) and the serving form's lowest L1 tensor is at 946,944; nothing of a prefill program may
-# lie over the decode model's L1 tensors (goal50/pf/NOTES.md, FOR KA).
+# A core's circular buffers of the UNIT program at most (bytes): the worker L1 starts at 112,576 (41,888 B + the default
+# kernel-config ring of 70,688) and the serving form's lowest L1 tensor is at 946,944, so a unit program within the cap
+# ends below the decode model's L1 tensors. It is a limit on THAT program only (the newest one: it adds no overlap), not
+# an invariant of the serving form: the stack's stock programs reach past 946,944 (unified_routed_expert_moe fits its
+# buffers to the WHOLE of a core's L1; the stack's first program alone ends at 1,097,728), and so do two of this
+# module's at a hidden size of 6144: untilize_gather_rows (trim xg) with 1,225,984 B a core at 4,096 rows and
+# untilize_used on the expert output (trim out) with 1,208,704 B, i.e. up to 1,338,560 (tests/hy4/
+# test_hy4_sliced_cell.py logs them). What keeps the decode step right is the restore trace that follows EVERY
+# prefill pass (fused/model/restore.py: every host-written L1 tensor of the step rewritten, its zero ranges and
+# semaphores set) and the frame tables written again before the next decode pass (fused/model/
+# prefill_decode_model.py). The two untilize programs would fit under the cap with CB_UT_IN and CB_UT_OUT at two
+# column blocks instead of one / two tile rows (242,944 and 155,008 B by the same arithmetic): not done, their time
+# has not been measured that way.
 UNIT_L1_CAP = 834368
 
 
@@ -89,6 +99,37 @@ def _trims(value: str | None = None) -> frozenset:
     assert not {"xidx", "fused"} <= names, "HY4_SHARED_TRIMS: xidx and fused exclude each other"
     assert not {"xidx", "xg"} <= names, "HY4_SHARED_TRIMS: xidx has no dispatch buffer for xg to fill"
     return frozenset(names)
+
+
+def capacity_factor(stack_factor: int, default: int = 4) -> int:
+    """Rows of a sliced layer's dispatch buffer, in chunks of the pass's tokens, for a layer of a stack whose
+    dispatch-buffer capacity factor is ``stack_factor`` (tt_prefill_block.py hands it down). HY4_SHARED_CAPACITY:
+      unset    ``default`` (4: the buffers as they have been measured; a column of 64 experts that gets more than
+               about 4 picks a token of a FULL pass does not fit: TtSlicedRoutedExperts, "cap")
+      stack    the stack's own factor (Hy4's bridge builds with 8 = the picks a token: no pass can overflow)
+      <n>      n
+    The factor is the same number for the whole-expert layers (rows = factor x tokens + a tile an expert)."""
+    value = os.environ.get("HY4_SHARED_CAPACITY", "").strip()
+    if not value:
+        return int(default)
+    factor = int(stack_factor) if value == "stack" else int(value)
+    assert factor >= 1, f"HY4_SHARED_CAPACITY={value!r}"
+    return factor
+
+
+def buffer_rows(tokens: int, capacity: int, local: int = 64, topk: int = 8) -> int:
+    """Rows of a chip's dispatch buffer for ``tokens`` tokens a pass: ``capacity`` x tokens (never more than the
+    ``topk`` picks a token: every pair then has a row) and a tile of alignment per local expert, in whole tiles."""
+    rows = min(int(capacity), int(topk)) * tokens + ttnn.TILE_SIZE * (local - 1)
+    return -(-rows // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+
+
+def work_bytes(tokens: int, capacity: int, emb_dim: int = 6144, local: int = 64, topk: int = 8) -> int:
+    """DRAM a chip the sliced path's own tensors take at their worst in a pass (arithmetic from the shapes): the
+    routed experts' BFP8 output [rows, emb] in tiles beside the dispatch buffer or beside its row-major copy
+    ([rows, emb] bf16 each)."""
+    rows = buffer_rows(tokens, capacity, local, topk)
+    return rows * 2 * emb_dim + rows // ttnn.TILE_SIZE * (emb_dim // ttnn.TILE_SIZE) * BF8_TILE_BYTES
 
 
 def _page(row_bytes: int) -> int:
@@ -153,6 +194,9 @@ def clear() -> None:
     _REGISTRY.clear()
 
 
+_CAPACITY_WARNED = False
+
+
 class TtSlicedRoutedExperts:
     """The routed half of a MoE layer on SharedExpertTensors: forward(x, scores, indices) -> routed output."""
 
@@ -191,9 +235,28 @@ class TtSlicedRoutedExperts:
         self.activation, self.compute_kernel_config = activation, compute_kernel_config
         # rows of the chip's dispatch buffer: capacity_factor x the chunk's tokens (a chip reads the rows of ALL the
         # (token, pick) pairs of its column's experts: 2 x the tokens when the picks are even over the 4 columns),
-        # and a tile of alignment per local expert. A pair past it is dropped (its row index is the skip value).
-        self.cap = capacity_factor * self.tokens + ttnn.TILE_SIZE * (self.local - 1)
-        self.cap = -(-self.cap // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+        # and a tile of alignment per local expert. With capacity_factor = the picks a token every pair has a row.
+        # With less, a column whose regions (each rounded up to a tile) need more than ``cap`` rows OVERFLOWS, and
+        # that is NOT handled: the counts and region offsets stay whole (offset_cumsum knows no cap), the pairs at
+        # and past row ``cap`` get the skip value as their row (shared_index.cpp), are not gathered and not
+        # computed (unit_reader.cpp stops at the buffer's end; the stock op reads past the dispatch buffer for
+        # them and its writer drops the tiles), and post_combine_reduce does not drop them: its reader skips the
+        # READ of a slot whose row is the skip value, its compute kernel decides by the group mask alone, so the
+        # pick's weight multiplies whatever row the core read last and that product is ADDED. The counts are known
+        # on the device only (masked_bincount inside the pass): the host cannot refuse such a pass. So a factor
+        # below the picks a token is right only while no column of a pass exceeds it (``overflows``: the host's
+        # check for a test that knows the picks).
+        self.capacity_factor = min(int(capacity_factor), num_experts_per_tok)
+        self.cap = buffer_rows(self.tokens, capacity_factor, self.local, num_experts_per_tok)
+        global _CAPACITY_WARNED
+        if self.capacity_factor < num_experts_per_tok and not _CAPACITY_WARNED:
+            _CAPACITY_WARNED = True  # (once a process: every sliced layer of every stack has the same factor)
+            logger.warning(
+                f"HY4_G50S sliced routed experts: dispatch buffer {self.cap} rows = {self.capacity_factor} x "
+                f"{self.tokens} tokens + alignment, less than the {num_experts_per_tok} picks a token: a pass with "
+                f"more pairs in one column of {self.local} experts is computed wrong and nothing raises "
+                f"(HY4_SHARED_CAPACITY=stack sizes the buffer for every pass)"
+            )
         self.gate_views, self.up_views, self.down_views = shared.views(emb_dim)
         self.stage_times = bool(os.environ.get("HY4_SHARED_STAGE_TIMES"))
         self.last_stage_ms = {}
@@ -251,6 +314,14 @@ class TtSlicedRoutedExperts:
         grid = mesh_device.compute_with_storage_grid_size()
         self.grid = (grid.x, grid.y)
         assert grid.x >= self.sp, "the row index runs one core a source chunk on the first core row"
+
+    @staticmethod
+    def overflows(picks: torch.Tensor, cap: int, local: int = 64, groups: int = 4) -> list:
+        """Host: the columns whose pairs do not fit ``cap`` buffer rows, as (column, rows needed), from a pass's picks
+        [S, topk] (global expert ids; a padded token's sentinel id past the last expert counts nowhere)."""
+        counts = torch.bincount(picks.flatten().long(), minlength=local * groups + 1)[: local * groups]
+        need = ((counts + ttnn.TILE_SIZE - 1) // ttnn.TILE_SIZE * ttnn.TILE_SIZE).reshape(groups, local).sum(1)
+        return [(g, int(n)) for g, n in enumerate(need) if int(n) > cap]
 
     # ---------------------------------------------------------------------------------------------- programs
     def _dm(self):
@@ -406,10 +477,14 @@ class TtSlicedRoutedExperts:
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
         use_counts = counts is not None
         experts_page = _page(4 * self.num_routed_experts)
-        # (with counts the regions fill about half of the buffer when the picks are even over the columns)
-        block, blocks, step = _column_blocks(
-            tiles_per_row, max(1, tile_rows // 2) if use_counts else tile_rows, gx * gy, batch
-        )
+        # (with counts: the regions fill about 2 x the tokens' rows when the picks are even over the columns, half of
+        # a buffer of capacity 4; the estimate is that one whatever the capacity, so the split does not follow it)
+        in_use = tile_rows
+        if use_counts:
+            in_use = tile_rows // 2
+            if getattr(self, "tokens", None):
+                in_use = min(in_use, buffer_rows(self.tokens, 4, self.local) // 2 // ttnn.TILE_SIZE)
+        block, blocks, step = _column_blocks(tiles_per_row, max(1, in_use), gx * gy, batch)
         assert tiles_per_row % block == 0 and block % step == 0
         rt = ttnn.RuntimeArgs()
         for y in range(gy):
@@ -783,7 +858,7 @@ class TtSlicedRoutedExperts:
         total = sum(page * pages for _, _, page, pages in sizes)
         assert total <= UNIT_L1_CAP, (
             f"the unit program's circular buffers take {total} B a core (m_max {m_max}, part {part}); the cap is "
-            f"{UNIT_L1_CAP}: in the serving process they must end below the decode model's lowest L1 tensor"
+            f"{UNIT_L1_CAP}: with more this program would no longer end below the serving form's lowest L1 tensor"
         )
         if not getattr(self, "_unit_logged", False):
             self._unit_logged = True
