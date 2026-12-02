@@ -50,6 +50,7 @@ class Pack:
         truncating_from_16_bit_dest: FrozenSet[DataFormat] = frozenset(),
         block_float_via_bfp8: bool = False,
         early_conversion: Optional[Mapping[DataFormat, Tuple[int, bool]]] = None,
+        dest_ties_away: Optional[bool] = None,
     ) -> None:
         # Legal ``Dest -> L1`` pairs.
         self.to_l1_formats = to_l1_formats or {}
@@ -82,6 +83,12 @@ class Pack:
         # mask run between the two stages, so a datum meets the threshold
         # already narrowed.
         self.early_conversion = early_conversion or {}
+
+        # How a Dest write rounds a tie here, so the safety net below narrows
+        # the way ``Fpu.src_to_dest`` does. Same value the Fpu is built with:
+        # two units rounding differently on one architecture is worse than
+        # either rounding wrongly, because only one of them is ever checked.
+        self.dest_ties_away = dest_ties_away
 
         self.l1 = l1
 
@@ -186,10 +193,16 @@ class Pack:
             )
         self.check_outlier_promotion(dest_format, l1_format)
         # Normally already at Dest precision (src_to_dest wrote it there), so this
-        # is a no-op then, and a safety net for a caller that bypassed Dest.
-        values = to_dest_storage(dest_values, dest_format)
+        # is a no-op then, and a safety net for a caller that bypassed Dest. It
+        # rounds with this architecture's tie rule, so the net cannot disagree
+        # with the FPU on the one path where it does anything.
+        values = to_dest_storage(dest_values, dest_format, bool(self.dest_ties_away))
         pack_src = self.pack_src_format(dest_format, l1_format)
-        if pack_src is not dest_format:
+        # The condition the early conversion actually means. Comparing
+        # ``pack_src`` against ``dest_format`` says the same thing today only
+        # because Float32 Dest to Float32 L1 has a no-op entry; give Int32 an
+        # entry and Int32->Int32 would skip what Int32->Int8 applies.
+        if self.gasket_converts_wide_dest and dest_format in DEST_32_BIT_FORMATS:
             early = self.early_conversion.get(l1_format)
             if early is not None:
                 # The early conversion runs first, so a datum a little above the
@@ -207,7 +220,7 @@ class Pack:
             values,
             relu_type=relu_type,
             relu_threshold=relu_threshold,
-            dest_format=pack_src,
+            threshold_format=pack_src,
             edge_mask=edge_mask,
             edge_mask_masked_when_set=self.edge_mask_masked_when_set,
         )

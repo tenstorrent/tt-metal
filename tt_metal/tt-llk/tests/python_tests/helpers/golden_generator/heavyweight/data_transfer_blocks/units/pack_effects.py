@@ -147,7 +147,14 @@ class PackEdgeMask:
     def apply(
         self, values: torch.Tensor, *, masked_when_set: bool = False
     ) -> torch.Tensor:
-        """Replace masked datums with zero, or with negative saturation."""
+        """Replace masked datums with zero, or with negative saturation.
+
+        `values` must be **face-linear flat**: face after face, each face's
+        rows contiguous, which is what `helpers.unpack` returns and what every
+        other block here passes around. The selectors are built face-major and
+        this flattens with ``reshape(-1)``, so a caller handing over a logical
+        32x32 tile instead gets masked on the wrong datums, with no error.
+        """
         flat = values.reshape(-1)
         keep = self.keep(flat.numel(), masked_when_set=masked_when_set)
         if self.mode == EdgeMaskMode.NEG_SATURATE:
@@ -168,7 +175,7 @@ class PackEdgeMask:
 #: Formats whose ReLU threshold field is read as fp16 rather than bf16.
 #: The 8-bit and sub-8-bit block formats (Fp8, Bfp4a, Bfp2a) belong here too
 #: once the harness supports them.
-FP16_THRESHOLD_FORMATS = (DataFormat.Float16, DataFormat.Bfp8)
+FP16_THRESHOLD_FORMATS = frozenset({DataFormat.Float16, DataFormat.Bfp8})
 
 
 def _encode_threshold_bits(threshold: float, dest_format: DataFormat) -> int:
@@ -208,19 +215,24 @@ def apply_relu(
     values: torch.Tensor,
     relu_type: PackerReluType,
     threshold: float = 0.0,
-    dest_format: DataFormat = DataFormat.Float16_b,
+    threshold_format: DataFormat = DataFormat.Float16_b,
 ) -> torch.Tensor:
     """Apply the packer's ReLU to `values`.
 
     Takes the type and threshold directly rather than the packed 32-bit
     ``relu_config`` word, narrowing to what the register holds first.
+
+    `threshold_format` is what the threshold register's 16 bits are read as,
+    which is not always Dest's format: with a 32-bit Dest on Wormhole and
+    Blackhole the gasket converts first and the packer reads the **L1**
+    format, so that is what ``Pack.dest_to_l1`` passes.
     """
     if relu_type is PackerReluType.NoRelu:
         return values
     if relu_type is PackerReluType.ZeroRelu:
         return torch.relu(values)
 
-    limit = _encode_threshold(threshold, dest_format)
+    limit = _encode_threshold(threshold, threshold_format)
     if relu_type is PackerReluType.MinThresholdRelu:
         # Below the threshold is flushed, and above it passes through untouched.
         return torch.where(values <= limit, torch.zeros_like(values), values)
@@ -261,12 +273,16 @@ def apply_pack_effects(
     *,
     relu_type: PackerReluType = PackerReluType.NoRelu,
     relu_threshold: float = 0.0,
-    dest_format: DataFormat = DataFormat.Float16_b,
+    threshold_format: DataFormat = DataFormat.Float16_b,
     edge_mask: Optional[PackEdgeMask] = None,
     edge_mask_masked_when_set: bool = False,
 ) -> torch.Tensor:
-    """ReLU then edge masking, in the order the packer applies them."""
-    values = apply_relu(values, relu_type, relu_threshold, dest_format)
+    """ReLU then edge masking, in the order the packer applies them.
+
+    See :func:`apply_relu` for why the threshold's format is its own
+    parameter, and :meth:`PackEdgeMask.apply` for the layout the mask assumes.
+    """
+    values = apply_relu(values, relu_type, relu_threshold, threshold_format)
     if edge_mask is not None:
         values = edge_mask.apply(values, masked_when_set=edge_mask_masked_when_set)
     return values
