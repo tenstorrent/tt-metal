@@ -52,6 +52,8 @@ struct OpDims {
     uint32_t packed_page_bytes;  // scaled FP8 packed row stride (0 otherwise)
     tt::DataFormat q_df;         // native (row-major) Q format
     tt::DataFormat kv_df;        // native (row-major) KV format
+    uint32_t paged_pool;         // paged TILE cache (SparsePagedKV): tokens per pool; 0 = row-major kv
+    uint32_t paged_blocks;       // paged TILE cache: the user's blocks
 };
 
 OpDims op_dims(const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
@@ -78,6 +80,8 @@ OpDims op_dims(const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
         .packed_page_bytes = scaled_kv ? static_cast<uint32_t>(t.kv.mesh_buffer().aligned_page_size()) : 0u,
         .q_df = tt::tt_metal::datatype_to_dataformat_converter(t.q.dtype()),
         .kv_df = tt::tt_metal::datatype_to_dataformat_converter(t.kv.dtype()),
+        .paged_pool = attrs.has_paged_kv() ? attrs.paged_kv->pool : 0u,
+        .paged_blocks = attrs.has_paged_kv() ? attrs.paged_kv->blocks_per_seq : 0u,
     };
 }
 
@@ -97,7 +101,8 @@ recipes::PrecisionPolicy sparse_policy(const SparseSDPAParams& attrs, const OpDi
 // into one step (the reader still gathers chunk by chunk); a token's last group may hold fewer chunks (masked tail).
 constexpr uint32_t kWidestQkSubblockTiles = 4;
 uint32_t sparse_step_group(const OpDims& d) {
-    if (d.Skt >= kWidestQkSubblockTiles) {
+    // A paged cache's chunk lands in the K CB as it is gathered: one chunk per step.
+    if (d.Skt >= kWidestQkSubblockTiles || d.paged_pool != 0) {
         return 1;
     }
     const uint32_t n_chunks = d.topk / d.k_chunk;
@@ -155,7 +160,8 @@ SparseLayout sparse_make_layout(
         if (format.buffer_index == recipe_ring_cb::q) {
             c.total_size = q_tiles * d.DHt * format.page_size;
         } else if (format.buffer_index == recipe_ring_cb::k) {
-            c.total_size = step_kt * d.DHt * format.page_size;
+            // A paged cache's reader gathers into the K CB itself: two steps, so it gathers the next while one runs.
+            c.total_size = (d.paged_pool != 0 ? 2u : 1u) * step_kt * d.DHt * format.page_size;
         } else if (format.buffer_index == recipe_ring_cb::v) {
             c.total_size = step_kt * d.vDHt * format.page_size;
         } else if (format.buffer_index == recipe_ring_cb::out) {
@@ -164,6 +170,7 @@ SparseLayout sparse_make_layout(
             c.total_size = q_tiles * d.vDHt * format.page_size;
         }
     }
+    TT_FATAL(d.paged_pool == 0 || layout.v_in_k, "sparse_sdpa paged_kv: V must be read in place from K (v_dim {})", d.v_dim);
     if (!layout.v_in_k) {
         // Compute tilizes V beside K without a pack reconfigure (sparse_sdpa_compute.cpp produce_k_chunk).
         const auto format_of = [&](uint32_t id) {
@@ -233,7 +240,7 @@ SparseLayout sparse_make_layout(
             add_cb(sparse_cb::k_scale, tt::tile_size(tt::DataFormat::Float32), scale_pages, tt::DataFormat::Float32);
             add_cb(sparse_cb::k_latent, tile_bytes, d.vDHt, bf);
         }
-    } else {
+    } else if (d.paged_pool == 0) {
         add_cb(sparse_cb::k_rm, d.k_dim * t.kv.element_size(), k_rm_rows == 0 ? d.k_chunk : k_rm_rows, d.kv_df);
     }
     const tt::DataFormat out_df = tt::tt_metal::datatype_to_dataformat_converter(out_dtype);
@@ -276,6 +283,15 @@ SparseLayout sparse_make_layout(
     }
     layout.cbs = std::move(cbs);
     return layout;
+}
+
+// The gather's KV page offset: cache_batch_idx * T rows of an indexed cache, slot_block0 tile rows (d_tiles pages each)
+// of a paged one, else 0. A runtime value: the cache-hit override re-applies it.
+uint32_t sparse_kv_page_offset(const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
+    if (attrs.has_paged_kv()) {
+        return attrs.paged_kv->slot_block0 * (t.kv.logical_shape()[3] / tt::constants::TILE_WIDTH);
+    }
+    return attrs.cache_batch_idx.value_or(0) * t.kv.logical_shape()[2];
 }
 
 uint64_t sparse_layout_l1_bytes(const SparseLayout& layout, uint64_t cb_align) {
@@ -363,12 +379,12 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan sparse_resolve_plan_for(
         const uint32_t step_rows = g * d.k_chunk;
         const uint32_t default_rows =
             d.scaled_kv ? ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH * tt::constants::TILE_HEIGHT : d.k_chunk;
-        if (step_rows > default_rows) {
+        if (step_rows > default_rows && d.paged_pool == 0) {
             options.push_back(step_rows);
         }
         options.push_back(0);
         for (const uint32_t rows : {2 * tt::constants::TILE_HEIGHT, tt::constants::TILE_HEIGHT}) {
-            if (!d.scaled_kv && rows < d.k_chunk) {
+            if (!d.scaled_kv && d.paged_pool == 0 && rows < d.k_chunk) {
                 options.push_back(rows);
             }
         }
@@ -383,7 +399,7 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan sparse_resolve_plan_for(
     if (d.Sqt > 2 && d.S <= attrs.worker_core_grid.num_cores()) {
         q_rm_options.insert(q_rm_options.begin(), d.Sqt);
     }
-    if (!d.scaled_kv && d.q_df == d.kv_df) {
+    if (!d.scaled_kv && d.q_df == d.kv_df && d.paged_pool == 0) {
         q_rm_options.push_back(0);
     }
     for (uint32_t passes = 1; passes <= d.Sqt && !found; ++passes) {
@@ -461,7 +477,7 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan sparse_resolve_plan_for(
         // 2 cores per token: 115.7 -> 102.1 us). With every core gathering it only added contention (Kimi K3.1 FP8
         // H64 S160, whole-token split: 802 -> 835 us), so whole-token plans keep one step.
         std::vector<uint32_t> split_k_rm = k_rm_options(plan.group);
-        if (S < num_cores && !d.scaled_kv) {
+        if (S < num_cores && !d.scaled_kv && d.paged_pool == 0) {
             split_k_rm.insert(split_k_rm.begin(), 2 * plan.group * d.k_chunk);
         }
         bool shallower = false;
@@ -484,7 +500,7 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan sparse_resolve_plan(
     // plan keeps everything else: its passes, fused chunks, split and a step of K staging.
     const uint32_t wide = (kFp32StepTiles + d.Skt - 1) / d.Skt;
     const uint32_t n_chunks = d.topk / d.k_chunk;
-    if (!sparse_policy(attrs, d).fp32_destination || wide <= plan.group || n_chunks % wide != 0) {
+    if (!sparse_policy(attrs, d).fp32_destination || wide <= plan.group || n_chunks % wide != 0 || d.paged_pool != 0) {
         return plan;
     }
     const auto w = sparse_resolve_plan_for(attrs, t, wide);
@@ -598,7 +614,9 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
          k_step_rows,
          plan.q_rm_rows == 0 ? 1u : 0u,
          // Q batches of a size dividing the pass's tile rows, so every reservation starts at the Q row CB's base.
-         plan.q_rm_rows != 0 && q_tiles % plan.q_rm_rows == 0 ? plan.q_rm_rows : 1u});
+         plan.q_rm_rows != 0 && q_tiles % plan.q_rm_rows == 0 ? plan.q_rm_rows : 1u,
+         d.paged_pool,
+         d.paged_blocks});
     TT_FATAL(
         reader_ct.size() == ::sparse_sdpa::reader_ct_arg::END,
         "sparse_sdpa reader compile-time argument layout is out of sync");
@@ -618,7 +636,14 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     writer_ct.insert(writer_ct.end(), {scaled_kv, k_dim, kv_elem_bytes, packed_page_bytes, use_attention_sink});
     writer_ct.insert(
         writer_ct.end(),
-        {split_k, fused_dequant, q_tiles, plan.passes, static_cast<uint32_t>(policy.fp32_destination)});
+        {split_k,
+         fused_dequant,
+         q_tiles,
+         plan.passes,
+         static_cast<uint32_t>(policy.fp32_destination),
+         d.paged_pool,
+         d.paged_blocks,
+         k_chunk});
     TT_FATAL(
         writer_ct.size() == ::sparse_sdpa::writer_ct_arg::END,
         "sparse_sdpa writer compile-time argument layout is out of sync");
@@ -669,6 +694,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     compute_args.emplace_back("split_k", split_k);
     compute_args.emplace_back("q_via_k_rm", plan.q_rm_rows == 0 ? 1u : 0u);
     compute_args.emplace_back("k_step_staged", k_step_rows > k_chunk ? 1u : 0u);
+    compute_args.emplace_back("k_paged", d.paged_pool != 0 ? 1u : 0u);
     auto compute_desc = make_kernel("compute/sparse_sdpa_compute.cpp", {}, layout.compute.config);
     compute_desc.named_compile_time_args = std::move(compute_args);
     compute_desc.defines = layout.compute.defines;
@@ -677,8 +703,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     compute_desc.opt_level = recipes::recipe_opt_level(tt::tt_metal::KernelBuildOptLevel::O2);
 
     // Indexed KV cache: the gather page ids are offset by cache_batch_idx * T to select the cache's batch
-    // slot (0 when not indexed). The cache-hit override re-derives this from the current attrs/tensor T.
-    const uint32_t kv_batch_page_offset = attrs.cache_batch_idx.value_or(0) * t.kv.logical_shape()[2];
+    // slot (0 when not indexed); a paged cache's by slot_block0 tile rows. The cache-hit override re-derives this.
+    const uint32_t kv_batch_page_offset = sparse_kv_page_offset(attrs, t);
     reader_desc.emplace_common_runtime_args({t.q.buffer(), t.kv.buffer(), t.indices.buffer(), kv_batch_page_offset});
     writer_desc.emplace_common_runtime_args(
         {output.buffer(),
@@ -750,7 +776,7 @@ void SparseSDPAOperation::SparseSDPAProgramFactory::override_runtime_arguments(
     // Token assignments are fixed by the hashed q shape. Refresh only the uniform dispatch values;
     // tensor-accessor metadata follows these slots and remains unchanged under the cache key.
     const auto& t = tensor_args;
-    const uint32_t offset = operation_attributes.cache_batch_idx.value_or(0) * t.kv.logical_shape()[2];
+    const uint32_t offset = sparse_kv_page_offset(operation_attributes, t);
     const uint32_t kv_addr = t.kv.mesh_buffer().address();
     auto& reader_args = tt::tt_metal::GetCommonRuntimeArgs(program, 0);
     auto& writer_args = tt::tt_metal::GetCommonRuntimeArgs(program, 1);
