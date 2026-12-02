@@ -585,13 +585,14 @@ class Conv2d(Module):
         # the same scheme and alignment for them at every size, and one prepared
         # set serves every size, unless the conv folds its stride (stride equal
         # to the kernel) or gets a sharded input, whose shard spec follows the
-        # size. The input layout and dtype also reach prepare_conv_weights but
-        # are not in the key, which assumes each
-        # Conv2d instance always gets inputs with the same memory config, layout and dtype.
+        # size. Fixed slices span the batch, so the batch stays in the key. The
+        # input layout and dtype also reach prepare_conv_weights but are not in
+        # the key, which assumes each Conv2d instance always gets inputs with the
+        # same memory config, layout and dtype.
         may_fold = self.stride == self.kernel_size and self.stride != (1, 1)
         size_free = fixed and not may_fold and not x.is_sharded()
         key_slices = ("fixed", *self.fixed_slice_hw) if fixed else num_slices
-        prepared_key = (key_slices,) if size_free else (b, h, w, key_slices)
+        prepared_key = (b, key_slices) if size_free else (b, h, w, key_slices)
         prepared_weight, prepared_bias = self._prepared.get(prepared_key, (None, None))
         if prepared_weight is None:
             base_kwargs = {
