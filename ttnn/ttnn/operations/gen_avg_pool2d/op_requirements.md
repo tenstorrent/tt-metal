@@ -281,3 +281,50 @@ there is no regression across the guard set (one representative per kernel path 
 should also help **013** `(1,56,56,1)`, whose 2 B sticks make it even more issue-bound. 013 is a good_perf case that currently
 misses its latency bar (30.7 µs vs tt-metal 20.5 µs). Record its time after the change. It is not the target,
 since perf work targets flagged shapes, but it must not get slower.
+
+### [ ] Refinement 7 — Native parity gaps found by tt-metal's own avg-pool tests (pad_to_tile input, over-covering height shard, native refusals)
+
+**Type**: bug fix
+
+**Goal**: tt-metal's own avg-pool tests at the pin, run with the gen_ entries in place of `ttnn.avg_pool2d` /
+`global_avg_pool2d` / `adaptive_avg_pool2d` (`native_swap_plugin.py`), pass 1154 of the 1186 that pass natively.
+Three groups of those failures are the op's and are fixed here. Repro:
+`tests/ttnn/unit_tests/operations/gen_avg_pool2d/test_gen_avg_pool2d_native_parity.py` (11 of 13 fail today).
+
+1. **Wrong output: legacy `pad_to_tile` row-major input to the global pool** (4 tests,
+   `test_global_avg_pool2d_legacy_pad_to_tile`). A host tensor built with `ttnn.Tensor(torch_tensor, bfloat16)`,
+   `.pad_to_tile(0.0)`, `.to(device)` stays ROW_MAJOR but its padded shape is above its logical shape: the last two dims of
+   `[N, H, W, C]` (W and C; H is not) are padded to multiples of 32, so a row-major page is padded-C wide and each
+   image row has padded-W pages; the logical shape is `[1, 7, 7, 2048]`, `[1, 2, 31, 56]`, `[2, 1, 16, 128]`,
+   `[4, 2, 17, 64]`. Today the mean is wrong (PCC 0.55 / 0.99 / 0.66 / 0.10 against torch); the two shapes with no
+   padding (`[1, 1, 32, 64]`, `[1, 1, 16, 128]`) pass. Read the input by its padded page geometry (page width =
+   padded C, padded-W pages per image row), average over the logical H x W x C only,
+   divide by the logical H * W. Check every entry that can receive such a tensor (global first; avg_pool2d and
+   adaptive on a padded RM `[N, H, W, C]` input should be right too, or refused with `UnsupportedAxisValue` if they
+   cannot be made right here; say which).
+2. **Runs natively, refused here: a height-sharded ROW_MAJOR input whose shard spec over-covers the rows** (2 tests,
+   `test_global_avg_pool2d_height_sharded_row_major_padding`): `[1, 1, 49, 2048]` bf16 RM, HEIGHT sharded on 2 cores,
+   shard shape (32, 2048) via `create_sharded_memory_config(..., use_height_and_width_as_shard_shape=True)`; the
+   second shard holds 17 logical rows. Today: `RuntimeError: gen_avg_pool2d: per-core L1 budget too small for the
+   minimum global block`. It must run and give the mean over the 49 logical rows (all-ones input -> 1.0, not 49/64),
+   never reading the 15 rows past the end. A shard of 32 x 2048 bf16 is 128 KB in L1; the plan has to fit with it
+   (smaller channel blocks / chunks, or reading the shard in place) rather than refuse.
+3. **Refusals with the native exception and text** (5 tests): before any program,
+   - `batch_size <= 0` (any entry): `RuntimeError` with `Pool2D: Batch size must be greater than 0, got {batch_size}`
+     (today a ZeroDivisionError in the planner);
+   - adaptive `output_size` with a zero (`(0, 4)`, `(4, 0)`): `RuntimeError` with
+     `Adaptive pool output_size must be non-zero, got ({oh}, {ow})` (today ZeroDivisionError in `_adaptive_axis`);
+   - adaptive windows no uniform kernel / stride / padding reproduces (input 6 -> 4, 10 -> 4): keep the refusal, but its
+     `RuntimeError` text must contain the native phrase `do not produce uniform pooling behavior` (native text:
+     `Adaptive pooling configuration not supported. ... Calculated pooling parameters (kernel=[kh,kw], stride=[sh,sw],
+     padding=[t,b,l,r]) do not produce uniform pooling behavior, ... Input shape: (H,W), Output shape: (oh,ow).`).
+   The texts are given here; tt-metal's pool code need not be read.
+
+Not in scope: the 21 `divisor_override=5` tests (36 x 36, 5 x 5) that miss an elementwise rtol of 0.01 against a bf16
+golden: the op is closer to the float32 result than native there.
+
+**Perf**: no change on the golden cases (device time within 3%); one `generic_op` dispatch per call.
+
+**Done when**:
+- `test_gen_avg_pool2d_native_parity.py` passes (13 of 13).
+- Golden suite green (the 21 cases, the 45 regression rows, the numerics tests), unit suites green.
