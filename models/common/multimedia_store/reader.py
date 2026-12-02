@@ -11,7 +11,11 @@ class Missing(KeyError):
 
 
 class StoreUnavailable(RuntimeError):
-    """The embedding store cannot be reached."""
+    """The embedding store cannot serve the request; StoreUnreachable when it is down as a whole."""
+
+
+class StoreUnreachable(StoreUnavailable):
+    """The whole store is down, e.g. its master is unreachable, so no value can be read."""
 
 
 class FetchRequest(NamedTuple):

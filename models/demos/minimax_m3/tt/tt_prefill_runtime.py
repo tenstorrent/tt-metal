@@ -39,7 +39,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.common.multimedia_store.reader import FetchRequest
+from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable, StoreUnreachable
 from models.common.utils import block_cyclic_reorder
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.media.plan import plan_media_splice, warm_media_refs
@@ -105,23 +105,66 @@ class TtPrefillRuntimeConfig:
         return self.mesh_shape[self.tp_axis]
 
 
-def _media_rows(reader, hidden: int, media_refs: list) -> dict:
-    """{media key: rows} for the forward's refs, from one fetch_batch, each value checked against every ref naming it.
+def _probe(reader, keys: list) -> dict:
+    """{key: error} for each key whose first byte cannot be fetched; every key once the store is unreachable."""
+    bad = {}
+    for k in keys:
+        try:
+            reader.fetch_batch([FetchRequest(k, 0, 1)])
+        except StoreUnreachable as down:
+            return {**dict.fromkeys(keys, down), **bad}
+        except (Missing, ValueError, StoreUnavailable) as probe_error:
+            bad[k] = probe_error
+    return bad
 
-    A value on another host is a view into the reader's buffer that the next fetch overwrites, so every
-    value is fetched together and its rows are copied out before the next fetch."""
+
+def _fetch_media(reader, hidden: int, media_refs: list, isolate: bool) -> tuple[dict, dict]:
+    """({key: rows}, {key: error}) for the forward's refs; without isolate, a failed fetch raises. A key is an error
+    when its value is missing or not image rows, it cannot be fetched on its own, or the store is unreachable. The rows
+    come from one last fetch_batch, or are copied out of single reads: another host's value is a view the next fetch
+    overwrites."""
     keys = list(dict.fromkeys(ref.media_key for ref in media_refs))
-    bufs = reader.fetch_batch([FetchRequest(k) for k in keys])
+    errors, retried = {}, False
+    for _ in range(len(keys) + 2):  # one retry, then each round drops at least one key; the last fetches none
+        try:
+            bufs = reader.fetch_batch([FetchRequest(k) for k in keys]) if keys else []
+            break
+        except (Missing, ValueError, StoreUnavailable) as batch_error:
+            if not isolate:
+                raise
+            if not retried and not errors:
+                logger.warning(f"prefill: fetching {len(keys)} media value(s) failed: {batch_error!r}")
+            if isinstance(batch_error, StoreUnreachable):  # retried once, never probed key by key
+                bad = {} if not retried else dict.fromkeys(keys, batch_error)
+            else:
+                bad = _probe(reader, keys)
+            if not bad and not retried:
+                retried = True
+                continue
+            if not bad:
+                bufs = []
+                for i, k in enumerate(keys):
+                    try:
+                        bufs.append(bytes(reader.fetch_batch([FetchRequest(k)])[0]))
+                    except StoreUnreachable as down:
+                        errors.update(dict.fromkeys(keys[i:], down))
+                        break
+                    except (Missing, ValueError, StoreUnavailable) as read_error:
+                        errors[k] = read_error
+                keys = [k for k in keys if k not in errors]
+                break
+            errors.update(bad)
+            keys = [k for k in keys if k not in errors]
     values = {}
     for key, buf in zip(keys, bufs, strict=True):
-        kind = media_format.Header.read(buf).kind
-        if kind != "image":
-            raise ValueError(f"media key {key.hex()} holds {kind!r}, not image rows")
-        values[key] = media_format.embeddings(buf, hidden)
-    for ref in media_refs:
-        if len(values[ref.media_key]) != ref.num_tokens:
-            raise ValueError(f"{ref}: stored value has {len(values[ref.media_key])} tokens")
-    return values
+        try:
+            kind = media_format.Header.read(buf).kind
+            if kind != "image":
+                raise ValueError(f"media key {key.hex()} holds {kind!r}, not image rows")
+            values[key] = media_format.embeddings(buf, hidden)
+        except ValueError as e:
+            errors[key] = e
+    return values, errors
 
 
 class TtPrefillRuntime:
@@ -160,6 +203,8 @@ class TtPrefillRuntime:
         self._on_layer_complete = None
         # Per-layer completion sink for pipelined prefill, registered via set_layer_completion_sink().
         self._layer_completion_sink = None
+        # Where a chunk whose media cannot be served is reported (chunk_failed); None raises instead.
+        self._chunk_failure_sink = None
 
         # The Model builds `hf_config.num_hidden_layers` decoder layers, but the KV cache (and gather /
         # PCC) is sized to `config.num_layers`. Pin them equal so a partial-model run (PREFILL_NUM_LAYERS
@@ -399,12 +444,41 @@ class TtPrefillRuntime:
 
     def _media_splice(self, chunks: list, media_refs: list, rows_of=None):
         """The forward's image rows per SP row, refilled into buffers kept per table height. rows_of(ref) gives a ref's
-        rows; by default they are read from media_embedding_reader."""
+        rows; by default they are read from media_embedding_reader.
+
+        A chunk with an image that cannot be served fails its request alone: it is reported through
+        _chunk_failure_sink, its image positions keep their token embeddings, and the other chunks splice as usual.
+        This runs in the embedding, before the forward's first layer, which is when the consumer needs the report. It
+        is sent once refill has copied the other chunks' rows: a full ring can hold it past the store's lease on the
+        fetched values."""
         if not media_refs:
             return None
+        sink = self._chunk_failure_sink
+        failed = {}  # chunk index -> the first error among its refs
         if rows_of is None:
-            values = _media_rows(self.media_embedding_reader, self.hf_config.hidden_size, media_refs)
+            values, errors = _fetch_media(
+                self.media_embedding_reader, self.hf_config.hidden_size, media_refs, isolate=sink is not None
+            )
+            for ref in media_refs:
+                rows = values.get(ref.media_key)
+                if rows is None:
+                    failed.setdefault(ref.chunk_index, errors[ref.media_key])
+                elif len(rows) != ref.num_tokens:
+                    failed.setdefault(ref.chunk_index, ValueError(f"{ref}: stored value has {len(rows)} tokens"))
+            if failed and sink is None:
+                raise next(iter(failed.values()))
             rows_of = lambda ref: values[ref.media_key]
+
+        def report_failed():
+            for k, e in failed.items():
+                c = chunks[k]
+                logger.error(f"prefill: failing slot {c.slot_id} chunk [{c.actual_start}, {c.actual_end}): {e!r}")
+                sink.chunk_failed(c.slot_id, c.actual_start, c.actual_end)
+
+        media_refs = [ref for ref in media_refs if ref.chunk_index not in failed]
+        if not media_refs:
+            report_failed()
+            return None
         cfg = self.config
         by_position = not self.model.embedding.shard_vocab_on_sp
         plan = plan_media_splice(
@@ -428,6 +502,7 @@ class TtPrefillRuntime:
                 by_position=by_position,
             )
         buffers.refill(plan)
+        report_failed()
         return buffers
 
     def compile(self, kv_cache) -> None:
@@ -639,7 +714,11 @@ class TtPrefillRuntime:
         """Register the completion sink for pipelined prefill, fired per layer for each non-empty chunk of the
         prefill_forward() call."""
         assert self.compiled, "Call compile() before set_layer_completion_sink()"
-        self._layer_completion_sink = sink
+        self._layer_completion_sink = self._chunk_failure_sink = sink
+
+    def set_chunk_failure_sink(self, sink) -> None:
+        """Register where chunk_failed goes when layer acks travel as D2H records rather than through a sink."""
+        self._chunk_failure_sink = sink
 
     def set_d2h_ack_service(self, service) -> None:
         """The runner calls this only for traced runtimes; this one takes the service per forward in prefill_forward."""
