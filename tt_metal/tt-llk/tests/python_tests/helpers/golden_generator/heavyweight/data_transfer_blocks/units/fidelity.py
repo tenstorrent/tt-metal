@@ -5,9 +5,8 @@
 
 The multiplier is narrower than a src datum, so a multiply runs several times
 over different slices of the operands' mantissas and the partial products are
-added up. ``MathFidelity`` chooses how many phases run.
-
-See `README.md`, "units/fidelity.py in full".
+added up. ``MathFidelity`` chooses how many phases run. See `README.md`,
+"units/fidelity.py in full".
 """
 
 import warnings
@@ -46,15 +45,12 @@ class MemoSlot(Enum):
 
 
 #: Which half of each operand a phase multiplies, in the order the FPU runs
-#: them. Biggest term first, so stopping early drops the terms contributing
-#: least rather than something important.
+#: them. Biggest term first, so stopping early drops the smallest terms.
 PHASE_OPERAND_HALVES = (
-    # A-high x B-high, the biggest term, and all LoFi runs
-    (MantissaHalf.HIGH, MantissaHalf.HIGH),
-    (MantissaHalf.LOW, MantissaHalf.HIGH),  # A-low  x B-high
-    (MantissaHalf.HIGH, MantissaHalf.LOW),  # A-high x B-low
-    # A-low x B-low, the smallest, only HiFi4 pays for it
-    (MantissaHalf.LOW, MantissaHalf.LOW),
+    (MantissaHalf.HIGH, MantissaHalf.HIGH),  # all LoFi runs
+    (MantissaHalf.LOW, MantissaHalf.HIGH),
+    (MantissaHalf.HIGH, MantissaHalf.LOW),
+    (MantissaHalf.LOW, MantissaHalf.LOW),  # only HiFi4 pays for it
 )
 
 
@@ -71,8 +67,8 @@ def fidelity_phases(math_fidelity: MathFidelity) -> range:
 def warn_unmodelled_split(trace_label: str, arch_name: str) -> None:
     """Warn that this architecture's multiply is the exact product.
 
-    "HiFi4 included" is not a slip: Wormhole's and Blackhole's per-phase masks
-    never reach SrcA's least significant bit, so no fidelity there is exact.
+    "HiFi4 included" is not a slip: the per-phase masks never reach SrcA's
+    least significant bit, so no fidelity is exact on the device.
     """
     warnings.warn(
         f"{arch_name} computes {trace_label} as an exact product: this "
@@ -101,9 +97,7 @@ class OperandSplit:
     """Both operands of one multiply, split once into the halves phases pick from.
 
     Every phase multiplies the original srcA and srcB, so the four halves and
-    the non-finite lanes are the same for all of them. :meth:`halves` splits
-    once and repairs the non-finite positions itself, rather than redoing both
-    per phase.
+    the non-finite lanes are the same for all of them.
     """
 
     def __init__(
@@ -125,8 +119,7 @@ class OperandSplit:
         a, b = self._a[a_half], self._b[b_half]
         if not self._any_bad:
             return a, b
-        # An infinity or a NaN is carried raw on phase 0, where it is the
-        # whole of that datum's contribution, and zeroed afterwards, so it
+        # Carried raw on phase 0 and zeroed afterwards, so a non-finite datum
         # reaches the result exactly once. See `README.md`, "Infinities and
         # NaNs", for why zeroing the low half alone is not enough.
         if phase == 0:
@@ -143,8 +136,8 @@ class OperandSplit:
 class PhaseMemo:
     """What the phases of one multiply share, kept from one phase to the next.
 
-    Holds one operand pair. A different pair, or the same tensors changed in
-    place, starts it over, so a stale entry is never read.
+    One operand pair. A different pair, or the same tensors changed in place,
+    starts it over, so a stale entry is never read.
     """
 
     def __init__(self) -> None:
@@ -192,8 +185,8 @@ def min_normal_exponent(dest_format: DataFormat) -> Optional[int]:
 def non_finite_lanes(srcA: torch.Tensor, srcB: torch.Tensor) -> torch.Tensor:
     """Lanes where either operand is an infinity or a NaN.
 
-    The split and flush rules assume a finite operand, and ``frexp`` reports
-    exponent 0 for a non-finite value, reading as a magnitude near 2^-1.
+    ``frexp`` reports exponent 0 for one, which reads as a magnitude near
+    2^-1, and the split and flush rules both assume a finite operand.
     """
     return ~(torch.isfinite(srcA.float()) & torch.isfinite(srcB.float()))
 
@@ -203,11 +196,12 @@ def pre_carry_dead_lanes(
 ) -> torch.Tensor:
     """Lanes whose product the pre-carry rule flushes.
 
-    Depends on the operands alone, not on the phase, so one multiply needs it
-    once however many phases it runs.
+    The FPU adds the two *stored* exponents and compares that against the
+    floor, before the mantissa product can carry, so the test is one binade
+    pessimistic and flushes lanes whose exact product would have been normal.
+    Depends on the operands alone, so one multiply needs it once.
     """
-    # A non-finite operand stores an all-ones exponent field, so its lane can
-    # never land below the floor. Without this guard frexp's exponent-0 reads
-    # as ~2^-1 and Inf * b flushes to zero for any small |b|.
+    # Without the guard, frexp's exponent 0 for a non-finite operand reads as
+    # ~2^-1 and Inf * b flushes to zero for any small |b|.
     pre_carry = ieee_exponent(srcA) + ieee_exponent(srcB)
     return (pre_carry < min_exponent) & ~non_finite_lanes(srcA, srcB)

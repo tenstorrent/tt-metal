@@ -35,14 +35,18 @@ overrides a transfer. See [Where an architecture plugs in](#where-an-architectur
 | `units/fidelity.py` | The multiplier's fidelity decomposition: phase tables, the mantissa split, the pre-carry denormal flush. Applied by `Fpu` and touched by no other unit. |
 | `units/pack.py` | `Pack`: Dest into L1, the pack legality table and the edge-mask polarity. |
 | `units/pack_effects.py` | ReLU, edge masking, and what stochastic rounding costs us. Applied by `Pack` and touched by no other unit. |
+| `units/warn.py` | `UnmodelledHardwareWarning` and `caller_stacklevel`. Imports nothing from this package, so the three units that raise the warning need not import one another. |
 
 There is no `units/sfpu.py`. Nothing here models the SFPU, so the class would be
 empty and every architecture would have to supply a no-op. It arrives with the
 first real SFPU block.
 
-**Each module has a chapter below.** The code points at those chapters rather
-than repeating them. A docstring tells you what you need at the call site, and
-the chapter tells you why.
+**Each module has a chapter below.** The code is the reference for *what*
+happens: read it first. A docstring is a summary line and, where a reader
+cannot recover the reason from the code, one short paragraph of why. Anything
+longer than that lives here and the code points at it by section name. If you
+find yourself writing a third paragraph into a docstring, it belongs in this
+file.
 
 [`data_transfer_blocks.py`](#data_transfer_blockspy) ·
 [`storage.py`](#storagepy-register-storage) ·
@@ -128,11 +132,18 @@ Two rules are worth stating once:
   `truncate_mantissa` is the single primitive behind all of them.
 - **`saturate_to_integer` clamps before it narrows**, because a plain cast
   wraps. A Dest result of 200 narrowed to `Int8` lands as `-56`, and a later
-  clamp in the packer would then see `-56` where it should have seen `127`. It
-  clamps in `float64`, because `int32`'s max is not representable in `float32`.
-  Clamping there would round the bound *up* to 2³¹ and leave the cast
-  undefined, which is the bug being fixed. NaN survives a clamp, so it is
-  mapped first.
+  clamp in the packer would then see `-56` where it should have seen `127`.
+
+  The bounds come from `INT_FORMAT_RANGE`, keyed on the **format**, not from
+  the dtype holding it. torch has no `uint16` or `uint32`, so `UInt16` and
+  `UInt32` ride in `int32` and `int64`, whose ranges are far wider than the
+  format and would let a negative value through. Signed formats stop at
+  `min + 1`, since the register is sign-magnitude and the most negative value
+  has no encoding.
+
+  It clamps in `float64`, because `int32`'s max is not representable in
+  `float32`: the bound would round *up* to 2³¹ and leave the cast undefined.
+  NaN survives a clamp, so it is mapped first.
 
 ## Two src storage families, and a name that lies
 
@@ -306,6 +317,8 @@ multiply and the matmul because the two decompose identically.
 | Member | Notes |
 |---|---|
 | `split_mantissa(values, keep_bits)` | `(high, low)` where `low = value - high`. |
+| `OperandSplit(srcA, srcB, split)` | Both operands split once, with `.halves(phase)` picking the pair a phase multiplies and repairing the non-finite lanes. |
+| `PhaseMemo` | What the phases of one multiply share. See [Splitting once per multiply](#splitting-once-per-multiply). |
 | `min_normal_exponent(dest_format)` | The lowest exponent Dest holds as a normal, or `None` for an integer. |
 | `ieee_exponent(values)` | `frexp`'s exponent minus one, which is the field an IEEE float stores. |
 | `pre_carry_dead_lanes(srcA, srcB, min_exponent)` | The lanes the flush rule kills. Depends on the operands alone, so one multiply needs it once however many phases it runs. |
@@ -391,6 +404,25 @@ every output position that sums over it, and later phases add exact zeros there.
 
 `non_finite_lanes` is the matching guard inside `pre_carry_dead_lanes`.
 Without it, `Inf × b` flushes to zero for any small `|b|`.
+
+#### Splitting once per multiply
+
+Every phase multiplies the *original* srcA and srcB, so two of the three
+expensive steps do not vary with the phase: the mantissa split with its
+non-finite masks, and the pre-carry flush mask. At HiFi4 a naive loop computes
+both four times.
+
+`PhaseMemo` holds them for one operand pair. `slots(srcA, srcB)` returns a dict
+keyed by `MemoSlot`, emptied when the pair changes — identity (`is not`), so the
+check is O(1) and never compares tensors, plus torch's `_version` counter, which
+catches the same tensor object written through in place. The dead-lane slot is
+keyed `(MemoSlot.DEAD_LANES, min_exponent)`, because one operand pair can be
+flushed against more than one Dest format.
+
+It is passed in, not owned: `Fpu` works without one, falling back to a
+throwaway dict. The lifetime belongs to `DataTransferBlocks`, one memo per set
+of blocks, because the units are shared between goldens and hold no state of
+their own.
 
 ## Where an architecture plugs in
 
@@ -605,6 +637,7 @@ reads identical to the bytes the device read.
 | `pack_to_l1(tensor, l1_format, *, tile_count=None, num_faces=4, face_r_dim=16, use_srcs=False, dest_acc=False)` | Where precision is lost for the block-scaled formats. |
 | `unpack_from_l1(packed, l1_format, *, tile_count=None, tile_stride_bytes=None, num_faces=4, face_r_dim=16, use_srcs=False, dest_acc=False, twos_complement=False)` | Reads bytes back as values. |
 | `_call_accepted(fn, tensor, **kwargs)` | Calls a packer passing only the keywords it declares. |
+| `_check_packer_signatures(PACKERS)` | Run at import. Refuses a packer `_call_accepted` cannot call correctly. |
 
 ### `MODELLED_L1_FORMATS`: what this module can actually move
 
@@ -648,10 +681,25 @@ The filtering applies to the **codec functions**, not to the entry points.
 `_call_accepted` drops is a *correctly spelled* key that a given packer does not
 declare, such as `num_faces` handed to `pack_fp16`.
 
+Matching by name is what makes the filter silent when it goes wrong. Rename a
+packer's parameter and the call falls back to that parameter's default; declare
+`**kwargs` on a packer and it accepts everything while receiving nothing. Both
+produce a plausible wrong answer rather than an error, so
+`_check_packer_signatures` runs over `PACKERS` at import and refuses either
+shape. A parameter meant to stay at its default is listed in
+`PACKER_DEFAULTED_KEYWORDS` rather than silently tolerated.
+
 ### Multi-tile layout
 
-The underlying codecs handle exactly **one tile**, so `pack_to_l1` splits a
-multi-tile tensor and packs tile by tile, matching how it is read back.
+`pack_to_l1` takes three routes, in order, and they produce identical bytes
+because blocks and datums pack independently of which tile they sit in:
+
+| Route | When |
+|---|---|
+| `TILE_BATCH_PACKERS[l1_format]` | The format has a batched packer and the layout is not `use_srcs`. |
+| the packer on the whole run at once | `FIXED_WIDTH_L1_FORMATS`: a datum is one fixed-width field and a tile is nothing but its datums. |
+| `pack_dense_tiles`, else a tile-by-tile loop | The block floats, and anything the two above do not cover. `use_srcs` always lands here, since its slice layout is per tile. |
+
 `pack_to_l1` also casts bfloat16 up to float32 first. That is lossless, and it
 is needed because numpy has no bfloat16 and most packers go straight to
 `.numpy()`.
@@ -773,7 +821,7 @@ Rounding sits between ReLU and the mask in hardware, but the mask *replaces* a
 datum outright, so masking before the format conversion gives the same bytes.
 Two of the three are exactly modellable.
 
-## `apply_relu(values, relu_type, threshold, dest_format)`
+## `apply_relu(values, relu_type, threshold, threshold_format)`
 
 | `PackerReluType` | Behaviour |
 |---|---|
@@ -786,6 +834,12 @@ The threshold is first narrowed by `_encode_threshold` to the 16 bits the
 packer's configuration register actually holds, which is fp16 for the
 exponent-A family and bf16 otherwise. **Comparing against the un-narrowed value
 is a real and easy bug.**
+
+The last parameter is `threshold_format`, not the Dest format, because the two
+differ on exactly the path that matters. With a 32-bit Dest behind a converting
+gasket the packer reads the **L1** format, so that is what the register's bits
+are interpreted as; `Pack.dest_to_l1` passes `pack_src_format(...)` and not
+`dest_format`.
 
 ### Why the threshold is encoded twice
 
@@ -892,6 +946,11 @@ randomises, which is what `dest_to_l1` puts in its warning.
   ULP budget at least one bfloat16 step wide, and the heavyweight golden has
   no silicon test of its own yet. Settling it needs a bit-exact pack on
   Wormhole or Blackhole, not another golden.
+
+  How often it could matter is whatever share of datums sit at their block's
+  largest exponent with an odd mantissa. Measured here: 4% of `Bfp8_b` datums
+  over a log-uniform spread, 9% over a normal one, and 24% inside a single
+  binade. `Bfp4_b` stays under 1.2% and `Bfp2_b` never reaches it.
 - **`Tf32` and `Bfp8` L1 bytes.** Neither has a codec here, on any
   architecture, so they raise an explicit "no L1 codec" rather than a bare
   `KeyError`. That is a gap in the model, not a statement about the hardware.

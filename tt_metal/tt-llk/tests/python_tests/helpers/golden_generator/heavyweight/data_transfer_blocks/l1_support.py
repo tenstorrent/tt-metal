@@ -3,11 +3,9 @@
 
 """Which L1 formats an architecture has, and the checks that depend on it.
 
-Every unit needs this and none of them owns it. Its own module so the units
-and :mod:`.arch` can both import it without a cycle. An architecture holds
-units, so a unit cannot hold the architecture.
-
-It carries which architecture it is, so a refusal can say which device refused.
+Every unit needs this and none owns it, so it is its own module: an
+architecture holds units, so a unit cannot hold the architecture. It carries
+which architecture it is, so a refusal can name the device that refused.
 """
 
 from dataclasses import dataclass, replace
@@ -32,9 +30,9 @@ from .storage import DEST_STORAGE_FORMATS, as_dest_acc
 class Geometry:
     """The tile shape and layout flags one L1 access needs.
 
-    A record rather than ``**kwargs``: a misspelled field is a ``TypeError``
-    where it is written, instead of a key nobody reads and a silently wrong
-    default. ``tile_stride_bytes`` only means anything on a read.
+    A record rather than ``**kwargs``, so a misspelled field is a ``TypeError``
+    where it is written rather than a silently wrong default.
+    ``tile_stride_bytes`` only means anything on a read.
     """
 
     num_faces: int = MAX_NUM_FACES
@@ -47,10 +45,9 @@ class Geometry:
 
     def __post_init__(self) -> None:
         # The codec tests dest_acc with a plain ``if`` and DestAccumulation has
-        # no ``__bool__``, so DestAccumulation.No would read as true and select
-        # the 32-bit SrcS slice layout: 1280 bytes where 1152 is correct, with
-        # nothing downstream noticing. Normalised once, here, rather than at
-        # each of the places that used to do it.
+        # no ``__bool__``, so DestAccumulation.No reads as true and selects the
+        # 32-bit SrcS slice layout -- 1280 bytes where 1152 is right, with
+        # nothing downstream noticing.
         object.__setattr__(self, "dest_acc", as_dest_acc(self.dest_acc))
 
     def but(self, **changes) -> "Geometry":
@@ -77,9 +74,8 @@ class Geometry:
 class L1Support:
     """An architecture's L1 format set, and the questions asked of it."""
 
-    #: Which device this is. The enum rather than a string, so a typo is an
-    #: AttributeError here instead of a refusal naming a device that does not
-    #: exist.
+    #: The enum rather than a string, so a typo is an AttributeError here
+    #: instead of a refusal naming a device that does not exist.
     arch: ChipArchitecture
 
     #: L1 formats this architecture's unpacker can read.
@@ -100,16 +96,14 @@ class L1Support:
     def supports(self, l1_format: DataFormat) -> bool:
         """Whether this golden can move `l1_format` through L1 on this arch.
 
-        Two conditions, and not the same question: the architecture has to hold the
-        format, *and* this golden has to have a codec for it. :meth:`check` says
-        which of the two failed.
+        Two conditions, not one question: the architecture holds the format,
+        *and* this golden has a codec. :meth:`check` says which failed.
         """
         return l1_format in self.formats and l1_format in MODELLED_L1_FORMATS
 
     def check(self, l1_format: DataFormat) -> None:
-        # Two failures, kept apart because they call for opposite responses:
-        # a format the hardware cannot hold means the test asks the
-        # impossible, and a missing codec means the model has a hole.
+        # Opposite responses: a format the hardware cannot hold means the test
+        # asks the impossible, a missing codec means the model has a hole.
         if l1_format not in self.formats:
             raise ValueError(
                 f"{self.name} cannot read {l1_format} from L1 on this " f"architecture."
@@ -121,11 +115,11 @@ class L1Support:
     def dest_formats(self) -> FrozenSet[DataFormat]:
         """Dest formats available on this architecture.
 
-        Derived from the L1 set on purpose, which conflates two questions and
-        happens to answer both correctly on all three architectures today. The
-        first Dest format that is not also an L1 format goes quietly missing
-        here rather than raising; give `L1Support` its own Dest set when that
-        happens, rather than widening `formats`.
+        Derived from the L1 set, which conflates two questions and happens to
+        answer both correctly on all three architectures today. The first Dest
+        format that is not also an L1 format goes quietly missing rather than
+        raising; give `L1Support` its own Dest set then, do not widen
+        `formats`.
         """
         return DEST_STORAGE_FORMATS & self.formats
 
@@ -137,8 +131,8 @@ class L1Support:
             )
 
     # ------------------------------------------------------------------
-    # L1 access. Here rather than on a unit because both the unpacker and the
-    # packer need it, and both need the same support check first.
+    # L1 access. Here rather than on a unit because the unpacker and the packer
+    # both need it, behind the same support check.
     # ------------------------------------------------------------------
 
     def write(

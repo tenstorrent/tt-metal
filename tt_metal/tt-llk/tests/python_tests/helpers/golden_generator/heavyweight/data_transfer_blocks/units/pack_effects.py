@@ -3,15 +3,10 @@
 
 """Packer side-effects applied between Dest and the L1 write.
 
-The packer does more than convert format. Three knobs change the values that
-reach L1, in this order:
-
     Dest -> early convert -> ReLU -> round -> edge mask -> late convert -> L1
 
-The conversion is in two stages and the effects sit between them, so ReLU and
-the mask meet an already narrowed datum rather than Dest's.
-
-See `README.md`, "units/pack_effects.py".
+The conversion is in two stages with the effects between them, so ReLU and the
+mask meet an already narrowed datum. See `README.md`, "units/pack_effects.py".
 """
 
 import struct
@@ -32,14 +27,10 @@ EDGE_MASK_COUNT = 4
 
 
 class EdgeMaskMode(IntEnum):
-    """What a masked datum becomes.
+    """What a masked datum becomes. ``IntEnum``, so a raw 0 or 1 compares."""
 
-    An ``IntEnum``, so a raw 0 or 1 still compares and packs correctly.
-    """
-
-    # Masked datums are zeroed.
     ZERO = 0
-    # Masked datums saturate negative, so they lose a following max-reduce.
+    #: Saturates negative, so a masked datum loses a following max-reduce.
     NEG_SATURATE = 1
 
 
@@ -48,23 +39,21 @@ class PackEdgeMask:
     """Edge masking at tile edges, as the packer's configuration registers hold it.
 
     Args:
-        masks: up to ``EDGE_MASK_COUNT`` masks of ``EDGE_MASK_WIDTH`` bits, the
-            raw register values. Bit *j* covers datum *j* of a 16-datum row.
-            Whether a set bit keeps or masks is per-architecture, so the caller
-            says which. No safe default: 0xFFFF passes a row through on
-            Wormhole/Blackhole and masks it on Quasar.
-        select: which mask each 16-datum row uses. The hardware selector is
-            2 bits **per row**, never per datum, so a row cannot mix masks.
+        masks: raw register values, bit *j* covering datum *j* of a 16-datum
+            row. Whether a set bit keeps or masks is per-architecture, with no
+            safe default: 0xFFFF passes a row through on Wormhole/Blackhole
+            and masks it on Quasar.
+        select: which mask each row uses. The hardware selector is 2 bits
+            **per row**, never per datum, so a row cannot mix masks.
         mode: :class:`EdgeMaskMode`, zero or negative-saturate.
     """
 
     masks: Sequence[int]
     select: Union[int, Sequence[int]] = 0
     mode: EdgeMaskMode = EdgeMaskMode.ZERO
-    # Rows the selector pattern covers before it repeats, i.e. one tile's
-    # worth. The packer reuses EDGE_MASK_SELECT_FACE0..3 for every tile, so a
-    # multi-tile buffer applies the same pattern again rather than running off
-    # the end of the list. ``None`` means the pattern is the whole list.
+    # Rows the selector pattern covers before repeating. The packer reuses
+    # EDGE_MASK_SELECT_FACE0..3 for every tile, so a multi-tile buffer applies
+    # the pattern again. ``None`` means the pattern is the whole list.
     select_period: Optional[int] = None
 
     def __post_init__(self):
@@ -79,9 +68,8 @@ class PackEdgeMask:
             raise ValueError(
                 f"each selector must index one of the {len(self.masks)} masks"
             )
-        # Raises for anything outside the enum, and normalises a raw int to the
-        # member, so the stored value matches the annotation. object.__setattr__
-        # because the dataclass is frozen.
+        # Normalises a raw int to the member and raises for anything else.
+        # object.__setattr__ because the dataclass is frozen.
         object.__setattr__(self, "mode", EdgeMaskMode(self.mode))
 
     @classmethod
@@ -93,16 +81,14 @@ class PackEdgeMask:
     ) -> "PackEdgeMask":
         """Build from Quasar's ``EDGE_MASK_SELECT_FACE0..3`` register words.
 
-        Each word holds a 2-bit selector per row, row 0 in the low bits, which
-        is the row-major order this class indexes.
+        Each word holds a 2-bit selector per row, row 0 in the low bits.
         """
         select = [
             (word >> (2 * row)) & 0x3
             for word in face_select_words
             for row in range(MAX_FACE_R_DIM)
         ]
-        # One word per face, so the pattern covers exactly one tile and repeats
-        # for the next, which is what the packer does with these registers.
+        # One word per face, so the pattern covers one tile and repeats.
         return cls(
             masks=masks,
             select=select,
@@ -113,8 +99,7 @@ class PackEdgeMask:
     def keep(self, count: int, *, masked_when_set: bool = False) -> torch.Tensor:
         """Bool tensor, True where datum *i* survives the mask.
 
-        `masked_when_set` is the architecture's polarity: True on Quasar, False on
-        Wormhole/Blackhole.
+        `masked_when_set` is the architecture's polarity: True on Quasar.
         """
         if count % EDGE_MASK_WIDTH:
             raise ValueError(
@@ -126,8 +111,7 @@ class PackEdgeMask:
         else:
             selectors = list(self.select)
             if self.select_period is None:
-                # A hand-built list is taken literally: too short is a mistake,
-                # not an invitation to repeat it.
+                # A hand-built list is literal: too short is a mistake.
                 if len(selectors) < rows:
                     raise ValueError(
                         f"select has {len(selectors)} entries for {rows} rows"
@@ -149,19 +133,16 @@ class PackEdgeMask:
     ) -> torch.Tensor:
         """Replace masked datums with zero, or with negative saturation.
 
-        `values` must be **face-linear flat**: face after face, each face's
-        rows contiguous, which is what `helpers.unpack` returns and what every
-        other block here passes around. The selectors are built face-major and
-        this flattens with ``reshape(-1)``, so a caller handing over a logical
-        32x32 tile instead gets masked on the wrong datums, with no error.
+        `values` must be **face-linear flat**: face after face, rows
+        contiguous, which is what `helpers.unpack` returns. A caller handing
+        over a logical 32x32 tile gets the wrong datums masked, with no error.
         """
         flat = values.reshape(-1)
         keep = self.keep(flat.numel(), masked_when_set=masked_when_set)
         if self.mode == EdgeMaskMode.NEG_SATURATE:
             if not flat.is_floating_point():
-                # -inf has no integer encoding, and what the hardware writes
-                # for an integer Dest is not modelled here. Nothing programs
-                # this mode yet, so say so rather than guess at INT_MIN.
+                # -inf has no integer encoding and nothing programs this mode
+                # yet, so say so rather than guess at INT_MIN.
                 raise ValueError(
                     f"{EdgeMaskMode.NEG_SATURATE.name} is not modelled for an "
                     f"integer Dest ({flat.dtype}); only {EdgeMaskMode.ZERO.name} is"
@@ -181,9 +162,8 @@ FP16_THRESHOLD_FORMATS = frozenset({DataFormat.Float16, DataFormat.Bfp8})
 def _encode_threshold_bits(threshold: float, dest_format: DataFormat) -> int:
     """The 16-bit threshold field as the packer's config register stores it.
 
-    16 bits whatever the pack format, and the branches narrow differently: the
-    Float16 family reads it as fp16 and rounds, everything else as bf16 and
-    truncates.
+    16 bits whatever the pack format: the Float16 family reads them as fp16
+    and rounds, everything else as bf16 and truncates.
     """
     if dest_format in FP16_THRESHOLD_FORMATS:
         return torch.tensor(threshold, dtype=torch.float16).view(torch.uint16).item()
@@ -219,13 +199,11 @@ def apply_relu(
 ) -> torch.Tensor:
     """Apply the packer's ReLU to `values`.
 
-    Takes the type and threshold directly rather than the packed 32-bit
-    ``relu_config`` word, narrowing to what the register holds first.
+    Takes the type and threshold directly, not the packed ``relu_config`` word.
 
-    `threshold_format` is what the threshold register's 16 bits are read as,
-    which is not always Dest's format: with a 32-bit Dest on Wormhole and
-    Blackhole the gasket converts first and the packer reads the **L1**
-    format, so that is what ``Pack.dest_to_l1`` passes.
+    `threshold_format` is what the register's 16 bits are read as, which is not
+    always Dest's: behind a converting gasket the packer reads the **L1**
+    format, and that is what ``Pack.dest_to_l1`` passes.
     """
     if relu_type is PackerReluType.NoRelu:
         return values
@@ -234,7 +212,6 @@ def apply_relu(
 
     limit = _encode_threshold(threshold, threshold_format)
     if relu_type is PackerReluType.MinThresholdRelu:
-        # Below the threshold is flushed, and above it passes through untouched.
         return torch.where(values <= limit, torch.zeros_like(values), values)
     if relu_type is PackerReluType.MaxThresholdRelu:
         return torch.clamp(values, min=0.0, max=limit)
@@ -262,8 +239,7 @@ STOCH_RND_EFFECTS = {
 def is_deterministic(stoch_rnd: StochasticRounding) -> bool:
     """Whether this golden can reproduce `stoch_rnd` bit-exactly.
 
-    Only ``No``. The rest draw from a device-seeded sequence, so this model can
-    only give the round-to-nearest answer. ``Fpu`` counts too.
+    Only ``No``: the rest draw from a device-seeded sequence, ``Fpu`` included.
     """
     return stoch_rnd is StochasticRounding.No
 
@@ -279,8 +255,8 @@ def apply_pack_effects(
 ) -> torch.Tensor:
     """ReLU then edge masking, in the order the packer applies them.
 
-    See :func:`apply_relu` for why the threshold's format is its own
-    parameter, and :meth:`PackEdgeMask.apply` for the layout the mask assumes.
+    See :func:`apply_relu` for why the threshold's format is its own parameter,
+    and :meth:`PackEdgeMask.apply` for the layout the mask assumes.
     """
     values = apply_relu(values, relu_type, relu_threshold, threshold_format)
     if edge_mask is not None:

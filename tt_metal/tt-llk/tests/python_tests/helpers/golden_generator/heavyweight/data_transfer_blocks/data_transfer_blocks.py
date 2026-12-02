@@ -65,8 +65,8 @@ class DataTransferBlocks:
 
     def __init__(self, arch: ArchGolden) -> None:
         self.arch = arch
-        # The units are shared between goldens and hold no state, so what the
-        # phases of one multiply share is kept here, per set of blocks.
+        # The units are shared between goldens and hold no state, so the memo
+        # lives here, one per set of blocks.
         self._phase_memo = PhaseMemo()
 
     # ------------------------------------------------------------------
@@ -222,8 +222,8 @@ class DataTransferBlocks:
         """Whether the harness promotes this architecture's outlier combination.
 
         An exponent-B input with a Float16 output runs with a 32-bit Dest
-        everywhere except Quasar. The packer owns the rule, and the operations
-        layer needs the answer when it resolves ``dest_acc``.
+        everywhere except Quasar. The operations layer needs it to resolve
+        ``dest_acc``.
         """
         return self.arch.pack.promotes_outlier_to_32_bit_dest
 
@@ -257,8 +257,7 @@ class DataTransferBlocks:
         )
 
     # ------------------------------------------------------------------
-    # The FPU: what it computes, and how its multiplier behaves. Forwarded one
-    # method at a time, so an operation never holds an Fpu.
+    # The FPU. Forwarded one method at a time, so an operation never holds one.
     # ------------------------------------------------------------------
 
     def fpu_elementwise(
@@ -300,18 +299,13 @@ class DataTransferBlocks:
         )
 
     def fpu_warn_split_unmodelled(self, trace_label: str) -> None:
-        """Say so when a multiply here falls back to the exact product.
-
-        The warning blames whoever asked for the multiply. See
-        :func:`.units.warn.caller_stacklevel`.
-        """
+        """Say so when a multiply here falls back to the exact product."""
         self.arch.fpu.warn_split_unmodelled(trace_label)
 
 
-# Architecture factories, not subclasses: a subclass would reintroduce somewhere
-# to override a transfer. Plain functions, not ``partial``: these are module
-# globals, so nothing binds them as methods, and a function keeps the docstring,
-# the signature and the return annotation that a ``partial`` object loses.
+# Factories, not subclasses: a subclass would reintroduce somewhere to override
+# a transfer. Plain functions, not ``partial``, which loses the docstring, the
+# signature and the return annotation.
 
 
 def QuasarDataTransferBlocks() -> DataTransferBlocks:

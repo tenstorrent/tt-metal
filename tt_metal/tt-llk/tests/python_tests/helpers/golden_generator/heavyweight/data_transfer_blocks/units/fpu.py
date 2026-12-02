@@ -3,11 +3,9 @@
 
 """The FPU: it computes, and it writes Dest.
 
-The unpacker and the packer only move and convert. This unit also computes, so
-it owns the multiplier's width, the phase decomposition, the pre-carry flush,
-and the rounding on every Dest write.
-
-See `README.md`, "The FPU computes".
+The unpacker and the packer only move and convert, so this unit alone owns the
+multiplier's width, the phase decomposition, the pre-carry flush and the
+rounding on every Dest write. See `README.md`, "The FPU computes".
 """
 
 import warnings
@@ -55,17 +53,15 @@ class Fpu:
         multiplier_srcA_bits: Optional[int] = None,
         dest_ties_away: Optional[bool] = None,
     ) -> None:
-        # Mantissa bits the multiplier takes from each operand per phase, as
-        # (srcA, srcB).
+        # Mantissa bits the multiplier takes per phase, as (srcA, srcB).
         self.mantissa_split = mantissa_split
 
-        # Mantissa bits of srcA the multiplier can reach, which on some
-        # architectures is fewer than the register holds. The multiplier's
-        # reach, not the register's width: an add still sees all 10.
+        # Mantissa bits of srcA the *multiplier* reaches, which on some
+        # architectures is fewer than the register holds. An add sees all 10.
         self.multiplier_srcA_bits = multiplier_srcA_bits
 
-        # Rounding mode for a 16-bit Dest write: True for ties away from
-        # zero, False for ties to even.
+        # 16-bit Dest write: True for ties away from zero, False for to even,
+        # None for an architecture where it is unknown.
         self.dest_ties_away = dest_ties_away
 
         self.l1 = l1
@@ -79,8 +75,8 @@ class Fpu:
     ) -> torch.Tensor:
         """One element-wise FPU operation on two src registers.
 
-        Computed in a type exact for the operands, so an integer input really
-        does integer arithmetic. ``int64``, because torch integers wrap.
+        Computed in a type exact for the operands, ``int64`` for integers
+        because torch's narrower ones wrap.
         """
         try:
             compute = _ELEMENTWISE[operation]
@@ -90,10 +86,8 @@ class Fpu:
                 f"performs {sorted(o.name for o in _ELEMENTWISE)}."
             ) from None
         if srcA.dtype.is_floating_point != srcB.dtype.is_floating_point:
-            # The width below follows srcA alone, so the other operand would be
-            # cast across the divide and lose either its fraction or its range.
-            # The ALU reads one format family for both src registers anyway, so
-            # this pair is not a configuration the device has.
+            # The width below follows srcA alone, so the other operand would
+            # lose its fraction or its range in the cast.
             raise ValueError(
                 f"srcA is {srcA.dtype} and srcB is {srcB.dtype}: one float and "
                 f"one integer. Both src registers share the ALU's format "
@@ -107,9 +101,8 @@ class Fpu:
     ) -> torch.Tensor:
         """One matrix multiply, accumulated wider than its operands.
 
-        The network sums at the combined width of both significands, so there
-        is no per-product rounding inside one instruction. Rounding between
-        them belongs to the Dest write.
+        The network sums at the combined width of both significands, so no
+        product rounds inside one instruction. Rounding is the Dest write's.
         """
         wide = torch.float64 if srcB_rows.dtype.is_floating_point else torch.int64
         return srcB_rows.to(wide) @ srcA_cols.to(wide)
@@ -121,9 +114,9 @@ class Fpu:
     def models_fidelity(self, in_format: DataFormat) -> bool:
         """Whether a multiply on `in_format` decomposes into phases here.
 
-        Needs the architecture's split modelled and the operands float, since
-        the decomposition slices a mantissa. Takes the format rather than a
-        tensor, because an operation asks while building its pipeline.
+        The decomposition slices a mantissa, so it needs float operands and a
+        modelled split. The format rather than a tensor, because an operation
+        asks while building its pipeline.
         """
         return self.mantissa_split is not None and not in_format.is_integer()
 
@@ -134,18 +127,13 @@ class Fpu:
     def warn_split_unmodelled(self, trace_label: str) -> None:
         """Say so when a multiply here falls back to the exact product.
 
-        Silent unless the multiplier is genuinely unmodelled. An integer
-        multiply also skips the phase loop but is exact on the device too, so
-        warning there would be wrong. See :func:`.warn.caller_stacklevel`.
+        Silent unless the multiplier is genuinely unmodelled: an integer
+        multiply skips the phase loop too, but is exact on the device as well.
 
-        `trace_label` names the caller in the warning text, and is a string
-        rather than an enum for two reasons. It is not a closed set: the
-        operations layer composes ``"eltwise:elwmul"`` and ``"matmul[p0k1]"``
-        from a pipeline kind, an operation and face indices. And the closed
-        part of it -- datacopy, eltwise, matmul, reuse-dest -- names the
-        *pipelines*, which live a layer above this one. Enumerating them here
-        would have the blocks importing their own callers. Enumerate it where
-        the labels are built instead.
+        `trace_label` is a string, not an enum. The operations layer composes
+        it (``"matmul[p0k1]"``), and its closed part names the *pipelines*,
+        which live a layer above -- enumerating them here would have the
+        blocks importing their own callers.
         """
         if self.mantissa_split is not None:
             return
@@ -160,19 +148,17 @@ class Fpu:
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """The slice of each operand this architecture's multiplier takes.
 
-        Non-finite operands are carried on the first phase and zeroed on the rest.
-
-        Every phase splits the same two operands, so pass a `memo` to split
-        them once per multiply and not once per phase.
+        Non-finite operands are carried on the first phase and zeroed on the
+        rest. Every phase splits the same two operands, so pass a `memo` to
+        split them once per multiply rather than once per phase.
         """
         slots = memo.slots(srcA, srcB) if memo is not None else {}
         split = slots.get(MemoSlot.SPLIT)
         if split is None:
             reach = srcA
             if self.multiplier_srcA_bits is not None:
-                # Dropped before the split, so the bits the multiplier cannot
-                # reach are missing from both halves and no fidelity recovers
-                # them.
+                # Before the split, so the unreachable bits are missing from
+                # both halves and no fidelity recovers them.
                 reach = truncate_mantissa(srcA, self.multiplier_srcA_bits)
             split = slots[MemoSlot.SPLIT] = OperandSplit(
                 reach, srcB, self.mantissa_split
@@ -190,7 +176,7 @@ class Fpu:
         """Zero a lane product whose exponent lands below Dest's lowest normal.
 
         For a product that *is* a lane result. A matmul passes ``None``: its
-        products stay inside the network and never become lane results.
+        products stay inside the network. See `README.md`, "the pre-carry rule".
         """
         if dest_format is None:
             return product
@@ -239,8 +225,8 @@ class Fpu:
     ) -> torch.Tensor:
         """Write a math result into Dest.
 
-        The value is rounded on the way *in*, not on the way out to L1, so a
-        multi-pass op that passes `current` to accumulate rounds every pass.
+        Rounded on the way *in*, not on the way out to L1, so a multi-pass op
+        passing `current` to accumulate rounds on every pass.
         """
         self.l1.check_dest_format(dest_format)
         if current is not None:
@@ -254,15 +240,13 @@ class Fpu:
     ) -> None:
         """Say so when a Dest write lands on a tie and the mode is unknown.
 
-        Quiet until it matters: the two modes agree everywhere except a datum
-        landing half an ULP from both neighbours.
+        The two modes agree except on a datum half an ULP from both neighbours.
         """
         keep = DEST_MANTISSA_BITS.get(dest_format)
         if keep is None or not values.is_floating_point():
             return
-        # `any`, not a count: `warnings` keys its once-per-location registry on
-        # the message text, so a count that varies with the stimuli defeats the
-        # dedupe and emits one warning per Dest write instead of one per site.
+        # `any`, not a count: `warnings` dedupes on the message text, so a
+        # count that varies with the stimuli warns once per Dest write.
         if not bool(mantissa_ties(values, keep).any()):
             return
         warnings.warn(
@@ -279,8 +263,8 @@ class Fpu:
     def _accumulate(values: torch.Tensor, current: torch.Tensor) -> torch.Tensor:
         """Add a new result to what Dest holds, in a type exact for both.
 
-        The width follows the values, not `dest_format`. Narrowing and
-        saturation happen afterwards in :func:`..storage.to_dest_storage`.
+        The width follows the values, not `dest_format`; narrowing happens
+        afterwards in :func:`..storage.to_dest_storage`.
         """
         wide = torch.float32 if values.dtype.is_floating_point else torch.int64
         return current.to(wide) + values.to(wide)
@@ -293,7 +277,7 @@ class Fpu:
     ) -> torch.Tensor:
         """Move Dest back into a src register, for an op that reuses its result.
 
-        Dest is wider than a src register, so the round trip is lossy. SrcA and
-        SrcB share the layout, so one method serves both.
+        Lossy: Dest is wider. SrcA and SrcB share the layout, so one method
+        serves both.
         """
         return dest_to_src_storage(dest_values, dest_format, src_format)

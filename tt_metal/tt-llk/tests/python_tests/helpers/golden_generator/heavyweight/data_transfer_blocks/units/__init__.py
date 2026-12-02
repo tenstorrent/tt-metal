@@ -4,11 +4,10 @@
 """One module per hardware unit the data path runs through.
 
 A unit owns its transfers and the format tables that go with them, so an
-architecture is assembled from units rather than subclassed. See :mod:`..arch`.
-
-Not everything here is a unit. :mod:`.fidelity` and :mod:`.pack_effects` each
-describe one unit's behaviour and are touched by no other, so they sit beside
-it. A module needed by more than one unit lives at the package root instead.
+architecture is assembled from units rather than subclassed (:mod:`..arch`).
+:mod:`.fidelity` and :mod:`.pack_effects` are not units: each describes one
+unit's behaviour and is touched by no other, so it sits beside it. A module
+more than one unit needs lives at the package root.
 
 There is no SFPU unit: nothing in this golden models the SFPU.
 """

@@ -3,9 +3,8 @@
 
 """The warning this package raises, and who it blames.
 
-Imports nothing from this package, so any unit can use it. Its own module
-because :mod:`.fidelity`, :mod:`.fpu` and :mod:`.pack` all raise this warning,
-and keeping it on one of them would make the other two import that one.
+Imports nothing from this package, so any unit can use it without the three
+that raise it having to import one another.
 """
 
 import inspect
@@ -30,17 +29,13 @@ def caller_stacklevel() -> int:
 
         warnings.warn(..., UnmodelledHardwareWarning, stacklevel=caller_stacklevel())
 
-    Counted rather than hard-coded, because a hard-coded level is a claim about
-    how many wrappers sit between a unit and whoever asked. Any new layer makes
-    it wrong, and a wrong one does not fail. It blames the wrong file.
-
-    This package had six such constants and they did not agree: two warnings
-    raised from the same function at the same depth used 2 and 3, so one of
-    them had to be wrong. See `README.md`.
+    Counted, not hard-coded: a constant is a claim about how many wrappers sit
+    between a unit and whoever asked, and a wrong one does not fail, it blames
+    the wrong file. See `README.md`, "Who a warning blames".
     """
     frame = inspect.currentframe()
     if frame is None:
-        # No frame support. Blame our caller, inside the unit that raised.
+        # No frame support: blame our caller, inside the unit that raised.
         return 2
     # f_back is the frame that will call warnings.warn, which is level 1.
     frame, level = frame.f_back, 1

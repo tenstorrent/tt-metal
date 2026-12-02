@@ -4,10 +4,9 @@
 """The unpacker: L1 -> SrcA/SrcB/SrcS/Dest.
 
 Owns the two legality tables that vary by architecture, the L1 -> src format
-mapping, and the transfers themselves. It also derives the **Dest format**,
-which belongs here because Dest takes the format the unpacker landed in.
-
-See `README.md`, "units/unpack.py".
+mapping, and the transfers themselves. The **Dest format** is derived here
+too, because Dest takes the format the unpacker landed in. See `README.md`,
+"units/unpack.py".
 """
 
 from typing import FrozenSet, Mapping, Optional, Union
@@ -55,20 +54,16 @@ class Unpack:
         #: widen, so a narrow input has no 32-bit Dest target.
         self.to_dest_formats = to_dest_formats or {}
 
-        #: What the hardware allows, from the shared tables in
-        #: ``helpers.constraints``. Nothing is decided from it -- it is here so
-        #: this model can be checked against it, and so a refusal can say
-        #: whether the pair is one the hardware rejects or one this golden
-        #: simply does not cover. A pair in here but not in ``to_src_formats``
-        #: is the second kind.
+        #: What the hardware allows, from ``helpers.constraints``. Nothing is
+        #: decided from it: it is here so this model can be checked against it,
+        #: and so a refusal can say whether the pair is one the hardware
+        #: rejects or one this golden merely does not cover.
         self.hardware_src_formats = hardware_src_formats or {}
         for l1_format, modelled in self.to_src_formats.items():
             allowed = self.hardware_src_formats.get(l1_format)
             if allowed is not None and not set(modelled) <= set(allowed):
-                # Modelling less than the hardware does is fine and expected.
-                # Modelling *more* means this table claims a conversion the
-                # device will not do, which would make the golden wrong rather
-                # than narrow.
+                # Modelling less than the hardware is expected; modelling more
+                # claims a conversion the device will not do.
                 raise ValueError(
                     f"{l1.name} unpack models {l1_format} as "
                     f"{sorted(str(f) for f in set(modelled) - set(allowed))}, "
@@ -78,9 +73,9 @@ class Unpack:
         #: Whether this architecture has a SrcS register. Quasar only.
         self.has_srcs = has_srcs
 
-        #: Explicit mantissa bits a src register keeps per format. Overrides
-        #: the defaults in :data:`..storage.SRC_MANTISSA_BITS`, which Quasar
-        #: needs because its unpacker aliases Float16_b onto Tf32.
+        #: Explicit mantissa bits a src register keeps per format, overriding
+        #: :data:`..storage.SRC_MANTISSA_BITS`. Quasar needs it: its unpacker
+        #: aliases Float16_b onto Tf32.
         self.src_mantissa_bits = {**SRC_MANTISSA_BITS, **(src_mantissa_bits or {})}
 
         self.l1 = l1
@@ -96,9 +91,8 @@ class Unpack:
     def src_format(self, l1_format: DataFormat) -> DataFormat:
         """The src-register storage format the unpacker lands `l1_format` in.
 
-        Raises if this architecture has no such L1 format. The mapping answers
-        for every ``DataFormat``, so without the check it would answer for one
-        the hardware cannot read.
+        Raises if the architecture has no such L1 format: the mapping answers
+        for every ``DataFormat``, including ones the hardware cannot read.
         """
         self.l1.check(l1_format)
         return self._src_format(l1_format)
@@ -106,19 +100,18 @@ class Unpack:
     def _src_format(self, l1_format: DataFormat) -> DataFormat:
         """The mapping itself, unchecked.
 
-        A format reaching the final pass-through stays as itself, which is
-        right only for integers. A float landing there needs a case adding.
+        The final pass-through is right only for integers; a float landing
+        there needs a case adding.
         """
         if l1_format in (DataFormat.Float32, DataFormat.Tf32):
             return DataFormat.Tf32
         if l1_format.is_mx_format():
-            # The unpacker converts MX into the 8-bit-exponent family whatever
-            # the pack format, so math and Dest see bf16.
+            # MX becomes the 8-bit-exponent family whatever the pack format,
+            # so math and Dest see bf16.
             return DataFormat.Float16_b
         if l1_format is DataFormat.Fp8_e4m3:
-            # L1-only, widened to Float16 in the register. Named explicitly
-            # because it reports neither exponent family, so it would
-            # otherwise fall through and stay Fp8_e4m3 in a src register.
+            # L1-only, widened to Float16 in the register. Explicit because it
+            # reports neither exponent family and would fall through unchanged.
             return DataFormat.Float16
         if l1_format.is_exponent_A():
             return DataFormat.Float16
@@ -132,8 +125,9 @@ class Unpack:
         """The storage format the unpacker lands `l1_format` in for SrcS.
 
         SrcS does not narrow Float32 the way SrcA/SrcB must, and widens with
-        accumulation on. Integers pass through, a deliberate divergence from
-        ``infer_unpack_out``. See `README.md`, "SrcS and the integer divergence".
+        accumulation on. Integers pass through, which diverges from
+        ``infer_unpack_out`` on purpose. See `README.md`, "SrcS and the
+        integer divergence".
         """
         self.check_has_srcs()
         self.l1.check(l1_format)
@@ -168,14 +162,11 @@ class Unpack:
     ) -> bool:
         """Whether this unpacker can land `l1_format` as `src_format`.
 
-        The pair matters, not just the target. An architecture with an empty
-        table gets the older, weaker check, and SrcS has its own rules in
-        :meth:`is_valid_srcs_format`.
+        The pair matters, not just the target. An empty table falls back to a
+        weaker check; SrcS has its own rules in :meth:`is_valid_srcs_format`.
         """
-        # No 32-bit datum reaches SrcA/SrcB on any architecture here, table
-        # or no table. Without this the fallback's `src_format == l1_format`
-        # arm would hand back int32 values for a register that cannot hold
-        # them.
+        # No 32-bit datum reaches SrcA/SrcB, table or no table: the fallback's
+        # `src_format == l1_format` arm would otherwise pass int32 through.
         if src_format in (DataFormat.Float32, DataFormat.Int32, DataFormat.UInt32):
             return False
         if self.to_src_formats:
@@ -206,17 +197,15 @@ class Unpack:
     ) -> torch.Tensor:
         """Read L1, then apply src-register storage precision.
 
-        Which src formats an L1 format can land in is per-architecture and
-        enforced. Within that, `src_format` defaults to the one the LLK would pick.
+        `src_format` defaults to the one the LLK would pick, within what this
+        architecture allows.
         """
-        # Validate whichever format we end up with. Checking only the
-        # explicit one would exempt the common path, and the default comes
-        # from the input rather than from what the unpacker can do.
+        # The default is validated too: it comes from the input format rather
+        # than from what the unpacker can do, so it can be illegal.
         defaulted = src_format is None
         if defaulted:
             # Same ambiguity dest_format_for refuses: with dest_acc off the
-            # family comes from the *output* format, and both choices clip
-            # where Tf32 would not. With dest_acc on it really is Tf32.
+            # family comes from the *output* format.
             if (
                 l1_format
                 in (
@@ -302,9 +291,6 @@ class Unpack:
                 f"format itself, and with dest_acc a Float16/Float16_b input "
                 f"stays as itself."
             )
-        # This path always reads the per-slice layout, so it sets use_srcs
-        # itself rather than leaving it to the caller.
-        #
         # Slice layout follows the SrcS element width, not dest_acc: 32-bit
         # only for Float32, Int32 and Tf32. MX lands as Float16_b, so an MX
         # buffer keeps 144-byte slices whatever dest_acc says.
@@ -326,8 +312,8 @@ class Unpack:
     ) -> torch.Tensor:
         """Load an L1 buffer straight into Dest, bypassing the src registers.
 
-        How an op seeds Dest before a feedback loop. The value lands at Dest
-        precision, so it keeps more mantissa than :meth:`l1_to_src` would.
+        How an op seeds Dest before a feedback loop. Lands at Dest precision,
+        so it keeps more mantissa than :meth:`l1_to_src` would.
         """
         self.l1.check(l1_format)
         dest_format = self.resolve_dest_format(dest_format, l1_format, dest_acc)
@@ -341,9 +327,8 @@ class Unpack:
                     f"formats for it: {sorted(str(f) for f in legal)}."
                 )
         values = self.l1.read(l1_bytes, l1_format, geometry)
-        # The unpacker truncates here, since there is no rounding stage on this
-        # path, unlike the FPU's write to Dest. A plain cast would round, and
-        # a Float16 Dest drops its low bits the same way a Float16_b one does.
+        # Truncates: this path has no rounding stage, unlike the FPU's write
+        # to Dest, and a plain cast would round.
         keep = DEST_MANTISSA_BITS.get(dest_format)
         if keep is not None:
             values = truncate_mantissa(values, keep)
@@ -361,9 +346,9 @@ class Unpack:
         """The Dest format for an op whose *input* was `l1_input_format`.
 
         Dest takes the src register's format, so the input decides the family
-        and `dest_acc` picks the width. **Float32 and Tf32 input raise**: the
-        input alone does not decide the family. See `README.md`, "The two
-        families a wide float could land in".
+        and `dest_acc` the width. **Float32 and Tf32 input raise**: the input
+        alone does not decide the family. See `README.md`, "The two families a
+        wide float could land in".
         """
         self.l1.check(l1_input_format)
         dest_acc = as_dest_acc(dest_acc)
@@ -406,8 +391,7 @@ class Unpack:
                 f"and src_format it configured, or enable dest_acc, where both "
                 f"families give a Float32 Dest."
             )
-        # Narrow Dest keeps the exponent family the unpacker put in the src
-        # register.
+        # Narrow Dest keeps the src register's exponent family.
         src = self._src_format(l1_input_format)
         return DataFormat.Float16 if src is DataFormat.Float16 else DataFormat.Float16_b
 
@@ -419,9 +403,8 @@ class Unpack:
     ) -> DataFormat:
         """The Dest format to run with: derived from the input, or validated.
 
-        Checked against `dest_acc` rather than taken on trust. Dest is 32-bit
-        exactly when accumulation is on, so ``Float32`` with ``dest_acc=False``
-        cannot exist, and unchecked it looks like a maths bug.
+        Dest is 32-bit exactly when accumulation is on, so ``Float32`` with
+        ``dest_acc=False`` cannot exist and unchecked looks like a maths bug.
         """
         dest_acc = as_dest_acc(dest_acc)
         if dest_format is None:

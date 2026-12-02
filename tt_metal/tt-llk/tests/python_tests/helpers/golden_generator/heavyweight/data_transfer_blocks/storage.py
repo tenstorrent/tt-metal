@@ -3,10 +3,8 @@
 
 """What each register can hold, as pure functions over tensors.
 
-The precision rules on their own, with no idea which block applies them. They
-sit here rather than inside a unit because several units need the same rule.
-
-See `README.md`, "Register storage", for what each one models.
+Shared by several units, so the rules sit here rather than inside one of them.
+See `README.md`, "Register storage".
 """
 
 from typing import Optional, Union
@@ -67,16 +65,10 @@ DEST_32_BIT_FORMATS = frozenset({DataFormat.Float32, DataFormat.Int32})
 def truncate_mantissa(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
     """Keep the top `keep_bits` mantissa bits and zero the rest.
 
-    Truncation, not rounding. Every narrowing on the register paths drops the
-    low bits, so this one primitive is behind all of them.
-
-    Non-finite values pass through untouched. Slicing a NaN's mantissa can
-    clear every bit that survives and leave the infinity pattern behind --
-    ``0x7F800001`` does, at every width this package uses -- and that is an
-    artefact of modelling the narrowing as a mask, not behaviour anything here
-    has measured. :func:`round_mantissa_away` guards the same way; only
-    :func:`pack_early_round` lets a NaN become an infinity, and there it is
-    the hardware's own carry into the exponent field.
+    Truncation, not rounding: every narrowing on the register paths drops the
+    low bits. Non-finite values pass through, because slicing a NaN's mantissa
+    can leave the infinity pattern behind (``0x7F800001`` does, at every width
+    here) and that would be an artefact of the mask, not measured behaviour.
     """
     wide = values.to(torch.float32)
     raw = wide.contiguous().view(torch.int32)
@@ -88,8 +80,7 @@ def round_mantissa_away(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
     """Round to `keep_bits` mantissa bits, ties away from zero.
 
     IEEE and torch round ties to even, some FPUs away from zero. Random data
-    almost never lands on a tie, but an add of two datums already on the target
-    grid does. See `README.md`, "storage.py".
+    almost never lands on a tie; an add of two datums already on the grid does.
     """
     dropped = FP32_MANTISSA_BITS - keep_bits
     wide = values.to(torch.float32)
@@ -102,18 +93,11 @@ def round_mantissa_away(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
 def pack_early_round(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
     """Round the way the packer does when it reads a 32-bit Dest.
 
-    Three things make this different from ordinary rounding, and all three are
-    the hardware's documented behaviour rather than IEEE's:
-
-    * ties go **away from zero**, not to even;
-    * the flush to zero happens *after* rounding, so a denormal that rounds up
-      can land on the smallest normal instead of disappearing;
-    * a NaN comes out as an infinity of the same sign, because the rounded
-      value is compared against the exponent-all-ones pattern and nothing
-      checks whether the mantissa was non-zero first.
-
-    Minus zero comes out as plus zero. A `keep_bits` wide enough to lose
-    nothing is left alone.
+    Three departures from IEEE, all the hardware's: ties go away from zero;
+    the flush to zero happens *after* rounding, so a denormal that rounds up
+    lands on the smallest normal; and a NaN comes out as an infinity of the
+    same sign, because nothing checks the mantissa before comparing against
+    the exponent-all-ones pattern. Minus zero comes out as plus zero.
     """
     wide = values.to(torch.float32)
     drop = FP32_MANTISSA_BITS - keep_bits
@@ -122,10 +106,8 @@ def pack_early_round(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
     raw = wide.contiguous().view(torch.int32)
     negative = raw < 0
     mag = raw & 0x7FFFFFFF
-    # int32 throughout. The add can only overflow on a mantissa already at the
-    # top of the range, which is an Inf or a NaN, and those are separated out
-    # here rather than after the add: a finite magnitude is at most 0x7F7FFFFF
-    # and the rounding bit at most 1 << 22, so the sum stays in range.
+    # Inf and NaN are separated before the add, not after, so int32 suffices:
+    # a finite magnitude is at most 0x7F7FFFFF and the rounding bit 1 << 22.
     non_finite = mag >= 0x7F800000
     rounded = torch.where(non_finite, torch.zeros_like(mag), mag) + (1 << (drop - 1))
     rounded &= ~((1 << drop) - 1)
@@ -134,9 +116,8 @@ def pack_early_round(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
         torch.full_like(mag, 0x7F800000),  # infinity, and where NaN lands too
         torch.where(rounded < 0x00800000, torch.zeros_like(mag), rounded),
     )
-    # The sign rides along except on a flush, which loses it: minus zero comes
-    # out as plus zero. ``+ INT32_SIGN_BIT`` sets the bit, since int32 cannot
-    # hold 0x80000000 as a positive literal.
+    # A flush loses the sign, so minus zero comes out as plus zero. Adding
+    # sets the bit, since int32 cannot hold 0x80000000 as a positive literal.
     out = torch.where(
         negative & (magnitude != 0), magnitude + INT32_SIGN_BIT, magnitude
     )
@@ -146,9 +127,8 @@ def pack_early_round(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
 def mantissa_ties(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
     """Where rounding to `keep_bits` can land differently under the two modes.
 
-    An exact tie, and the kept bit even. A tie with the kept bit odd rounds up
-    under ties-to-even and under ties-away alike, so the mode is unobservable
-    there and flagging it would call a datum unverified that is not.
+    An exact tie with the kept bit even. With it odd both modes round up, so
+    the mode is unobservable and flagging it would call a good datum unverified.
     """
     dropped = FP32_MANTISSA_BITS - keep_bits
     wide = values.to(torch.float32)
@@ -163,11 +143,10 @@ def truncate_src_mantissa(values: torch.Tensor) -> torch.Tensor:
     return truncate_mantissa(values, SRC_MANT_BITS)
 
 
-#: What each integer format saturates to, from the format's own width. Not from
-#: the dtype holding it: torch has no uint16 or uint32, so UInt16 and UInt32 sit
-#: in int32 and int64, whose ranges are far wider than the format can hold and
-#: would let a negative through. Signed formats stop at ``min + 1``, since the
-#: register is sign-magnitude and the most negative value has no encoding.
+#: What each integer format saturates to, from the format's own width rather
+#: than the dtype holding it: UInt16 and UInt32 sit in int32 and int64, whose
+#: ranges would let a negative through. Signed formats stop at ``min + 1``,
+#: since the register is sign-magnitude.
 INT_FORMAT_RANGE = {
     DataFormat.Int8: (-127, 127),
     DataFormat.UInt8: (0, 255),
@@ -194,9 +173,9 @@ def saturate_to_integer(
         )
     low, high = bounds
     if values.is_floating_point():
-        # float64, because int32's max is not representable in float32. That
-        # would round the bound up to 2**31 and leave the cast undefined, which
-        # is the bug being fixed. NaN survives a clamp, so map it first.
+        # float64, because int32's max is not representable in float32: the
+        # bound would round up to 2**31 and the cast is then undefined. NaN
+        # survives a clamp, so map it first.
         values = torch.nan_to_num(
             values.double(), nan=0.0, posinf=float(high), neginf=float(low)
         )
@@ -218,8 +197,7 @@ def flush_subnormals(
     """Zero anything below the smallest normal of `dtype`, or of `values` itself.
 
     Neither the FPU nor the unpacker writes a denormal. Pass `dtype` to flush
-    against a narrower format while still holding the wide value, needed
-    wherever the cast rounds. See `README.md`, "storage.py".
+    against a narrower format while still holding the wide value.
     """
     layout = _FLOAT_LAYOUT.get(values.dtype)
     against = _FLOAT_LAYOUT.get(dtype or values.dtype)
@@ -231,14 +209,11 @@ def flush_subnormals(
         and values.device.type == "cpu"
         and not values.requires_grad
     ):
-        # The smallest normal of the target is 2^(1 - its bias), so a datum is
-        # below it exactly when its own biased exponent is at most the
-        # difference of the two biases. That is a subtraction on the exponent
-        # field, and its sign bit, smeared across the word, is the keep mask:
-        # all ones for a datum that stays (NaN and Inf included), zero for one
-        # that flushes, which also leaves a flushed datum as +0. In numpy, on
-        # the tensor's own memory, since these are a handful of tiny passes
-        # and torch's per-call cost is most of them at one tile.
+        # A datum is below the target's smallest normal exactly when its own
+        # biased exponent is at most the difference of the two biases, so that
+        # subtraction's sign bit, smeared across the word, is the keep mask --
+        # which also leaves a flushed datum as +0. In numpy because torch's
+        # per-call cost is most of these tiny passes at one tile.
         int_type, mantissa_bits, exponent_mask, bias = layout
         raw = values.contiguous().view(int_type).numpy()
         exponent = (raw >> mantissa_bits) & exponent_mask
@@ -255,8 +230,8 @@ def flush_subnormals(
 def as_dest_acc(dest_acc: Union[bool, DestAccumulation]) -> bool:
     """Normalise an accumulation setting to a plain bool.
 
-    Use it: ``DestAccumulation`` defines no ``__bool__``, so
-    ``DestAccumulation.No`` is **truthy** under a plain ``if``.
+    ``DestAccumulation`` defines no ``__bool__``, so ``DestAccumulation.No`` is
+    **truthy** under a plain ``if``.
     """
     if isinstance(dest_acc, DestAccumulation):
         return dest_acc is DestAccumulation.Yes
@@ -315,9 +290,8 @@ def to_src_storage(
 
     Two losses, both the unpacker's: the mantissa truncates, and the Float16
     family's 5-bit exponent saturates or flushes. Integers pass through.
-
-    `mantissa_bits` is per architecture, because Quasar aliases Float16_b onto
-    Tf32. See `README.md`, "Two src storage families".
+    `mantissa_bits` is per architecture. See `README.md`, "Two src storage
+    families".
     """
     if mantissa_bits is None:
         mantissa_bits = SRC_MANTISSA_BITS.get(src_format, SRC_MANT_BITS)
@@ -336,9 +310,8 @@ def to_src_storage(
     return values.to(format_dict[src_format])
 
 
-#: The shared block-float codec, by magnitude width. Delegating instead of
-#: reimplementing keeps one quantizer in the tree: this golden and the stimuli
-#: the harness writes to the device come out of the same function, so they
+#: The shared block-float codec, by magnitude width. This golden and the
+#: stimuli the harness writes to the device come out of one function, so they
 #: agree by construction rather than by review.
 _BLOCK_LATTICE_CODECS = {
     7: bfp8b_to_float16b,
@@ -351,27 +324,14 @@ def round_to_block_lattice(values: torch.Tensor, magnitude_bits: int) -> torch.T
     """Quantize onto a block-float lattice, through the shared codec.
 
     One shared exponent per 16 datums, each magnitude rounded to 7 bits, then
-    truncated to `magnitude_bits` for the narrower formats. Bfp4 and Bfp2 go
-    through Bfp8 rather than rounding straight to 3 or 1 bits, which is not the
-    same thing: a datum that rounds up at 7 bits can cross into the next value
-    at 3, where rounding directly would not have taken it there.
+    truncated to `magnitude_bits`. Bfp4 and Bfp2 go through Bfp8 rather than
+    rounding straight to 3 or 1 bits, which is not the same thing: a datum
+    that rounds up at 7 bits can cross a value it would not have reached.
 
-    The maths lives in :mod:`helpers.bfp_format_utils`, which is also what the
-    harness writes the device's stimuli with, so the input side agrees by
-    construction. This golden used to carry its own copy; the two disagreed on
-    a 16-bit Dest, so there is now one.
-
-    **One bit of the output side is unverified.** The codec drops the bf16
-    mantissa's low bit before aligning to the shared exponent, so the datum
-    that *carries* that exponent is truncated there, where the rule both
-    docstrings cite -- nearest, ties away from zero -- would round it up. No
-    other datum in the block is touched, and on a 32-bit Dest nothing is: the
-    packer's early conversion to E8M6 has already zeroed the bit. On a 16-bit
-    Dest the rate is whatever share of datums sit at the block's largest
-    exponent with an odd mantissa -- measured here, 4% of Bfp8_b datums over a
-    log-uniform spread, 9% over a normal one and 24% inside a single binade,
-    with Bfp4_b under 1.2% and Bfp2_b never. See `README.md`, "What this
-    package does not model".
+    **The datum carrying the block's shared exponent is unverified**, and only
+    on a 16-bit Dest: the codec truncates its low mantissa bit where the
+    documented rule rounds. See `README.md`, "What this package does not
+    model", for the measured rate.
     """
     codec = _BLOCK_LATTICE_CODECS.get(magnitude_bits)
     if codec is None:
@@ -394,26 +354,24 @@ def truncate_to_l1_lattice(
 ) -> Optional[torch.Tensor]:
     """Quantize toward zero onto `l1_format`'s lattice, or None if unmodelled.
 
-    For a packer that truncates where the codec rounds. The codec's own
-    conversion afterwards then has nothing left to round.
-
-    Returns None for a format with no lattice here: the MX family, and the
-    block floats, which go through :func:`round_to_block_lattice`.
+    For a packer that truncates where the codec rounds, so the codec's own
+    conversion afterwards has nothing left to round. None for a format with no
+    lattice here: the MX family, and the block floats, which go through
+    :func:`round_to_block_lattice`.
     """
     keep = L1_MANTISSA_BITS.get(l1_format)
     if keep is None:
         return None
     wide = values.to(torch.float32)
     out = truncate_mantissa(wide, keep)
-    # Subnormals have a fixed step instead of a relative one, so truncating a
-    # mantissa width keeps more precision than the format can hold there.
+    # Subnormals step by a fixed amount, not a relative one, so truncating a
+    # mantissa width would keep more precision than the format holds there.
     min_exp = L1_MIN_NORMAL_EXP.get(l1_format)
     if min_exp is None:
         return out
     subnormal = wide.abs() < 2.0**min_exp
-    # torch.where evaluates both branches, so the divide, floor, sign and two
-    # multiplies below would run over the whole tensor on every pack for
-    # datums that are almost never present.
+    # torch.where evaluates both branches, so the five operations below would
+    # run over the whole tensor on every pack for datums rarely present.
     if not bool(subnormal.any()):
         return out
     step = 2.0 ** (min_exp - keep)
@@ -447,9 +405,9 @@ def dest_to_src_storage(
 ) -> torch.Tensor:
     """Re-quantize a Dest datum into a 19-bit src datum.
 
-    Driven by the **Dest** format. `src_format` only decides whether a wide
-    Dest needs its exponent rebiased. Every case is bit-slicing, so nothing
-    rounds. See `README.md`, "The feedback path".
+    Driven by the **Dest** format; `src_format` only decides whether a wide
+    Dest needs rebiasing. Every case is bit-slicing, so nothing rounds. See
+    `README.md`, "The feedback path".
     """
     if dest_format is DataFormat.Int16:
         # Carried unchanged. The hardware borrows the bf16 label to move the

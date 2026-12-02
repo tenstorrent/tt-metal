@@ -3,13 +3,9 @@
 
 """Getting tensors into and out of L1.
 
-L1 holds bytes, so the blocks take bytes. There is no quantization step
-anywhere in this package: storing a tensor as MxFp8R *is* the quantization,
-and unpacking just reads back what is there.
-
-A thin dispatch over the real codecs in :mod:`helpers.pack` and
-:mod:`helpers.unpack`, with one entry point each way, so a chain of blocks can
-hand L1 buffers to each other the way the hardware does.
+A thin dispatch over the codecs in :mod:`helpers.pack` and
+:mod:`helpers.unpack`, one entry point each way. There is no quantization step
+anywhere in this package: storing a tensor as MxFp8R *is* the quantization.
 """
 
 import functools
@@ -79,8 +75,8 @@ def _accepted_parameters(fn: Callable) -> frozenset:
     return frozenset(inspect.signature(fn).parameters)
 
 
-#: Formats where a datum is one fixed-width field and a tile is nothing but its
-#: datums, so packing a run of tiles is one call on the whole run.
+#: A datum is one fixed-width field and a tile nothing but its datums, so a
+#: run of tiles packs in one call.
 FIXED_WIDTH_L1_FORMATS: FrozenSet[DataFormat] = frozenset(
     {
         DataFormat.Float32,
@@ -103,22 +99,19 @@ PACKER_GEOMETRY_KEYWORDS = frozenset(
     {"num_faces", "face_r_dim", "use_srcs", "dest_acc", "twos_complement", "tile_count"}
 )
 
-#: Packer parameters this package deliberately leaves at their default, listed
-#: so that a parameter arriving by accident is still caught.
-#:
-#: ``block_size``: a block float shares one exponent across 16 datums on every
-#: architecture here, which is the packers' own default.
+#: Packer parameters deliberately left at their default, listed so one
+#: arriving by accident is still caught. ``block_size``: every architecture
+#: here shares one exponent across 16 datums, the packers' own default.
 PACKER_DEFAULTED_KEYWORDS = frozenset({"block_size"})
 
 
 def _check_packer_signatures(packers: Dict[DataFormat, Callable]) -> None:
     """Refuse a packer `_call_accepted` cannot be trusted to call correctly.
 
-    Filtering by name is silent when it goes wrong: rename a packer's
-    parameter and the call falls back to that parameter's default, and a
-    packer declaring ``**kwargs`` accepts everything while receiving nothing.
-    Both give a plausible-looking wrong answer. Checked once at import, so the
-    failure lands on whoever changed the signature.
+    Filtering by name fails silently: a renamed parameter falls back to its
+    default, and a ``**kwargs`` packer accepts everything while receiving
+    nothing. Run at import, so the failure lands on whoever changed the
+    signature.
     """
     for l1_format, fn in packers.items():
         parameters = inspect.signature(fn).parameters
@@ -152,10 +145,9 @@ def _check_packer_signatures(packers: Dict[DataFormat, Callable]) -> None:
 def _call_accepted(fn: Callable, tensor: torch.Tensor, **kwargs):
     """Call `fn` passing only the keyword arguments it declares.
 
-    The packers take different subsets of the tile geometry, so filtering by
-    signature keeps one call site instead of a branch per format group.
-    Matching is by name, and `_check_packer_signatures` is what keeps those
-    names honest.
+    The packers take different subsets of the tile geometry, so this keeps one
+    call site instead of a branch per format group. Matching is by name, and
+    `_check_packer_signatures` is what keeps those names honest.
     """
     accepted = _accepted_parameters(fn)
     return fn(tensor, **{k: v for k, v in kwargs.items() if k in accepted})
@@ -174,19 +166,15 @@ def datums_per_tile(
 def tile_dimensions_for(num_faces: int, face_r_dim: int) -> list:
     """``[rows, cols]`` for a tile of `num_faces` faces of `face_r_dim` rows.
 
-    Faces tile the 32-datum row before they stack, so up to two sit side by
-    side and the rest go underneath.
-
-    `num_faces` alone cannot tell ``(16, 32)`` from ``(32, 16)``, and this
-    returns the first. Nothing downstream can tell either: every branch of
-    `calculate_tile_size_bytes` keys on ``rows * cols`` but the 4-bit integer
-    one, and that uses ``min(rows, 16)``, which lands on the same answer for
-    both. Pass the shape itself if that ever stops being true.
+    Faces tile the 32-datum row before they stack. `num_faces` alone cannot
+    tell ``(16, 32)`` from ``(32, 16)`` and this returns the first; nothing
+    downstream can tell either, since `calculate_tile_size_bytes` keys on
+    ``rows * cols``. Pass the shape itself if that stops being true.
     """
     faces_c = min(num_faces, MAX_NUM_FACES_C_DIM)
     if num_faces % faces_c:
-        # Otherwise the floor divide drops a face and this disagrees with
-        # datums_per_tile, which multiplies by all of them.
+        # Otherwise the floor divide drops a face, disagreeing with
+        # datums_per_tile.
         raise ValueError(
             f"num_faces={num_faces} does not tile: faces fill rows of "
             f"{MAX_NUM_FACES_C_DIM} before they stack, so a tile holds a "
@@ -231,21 +219,21 @@ def pack_to_l1(
 ) -> bytearray:
     """Lay `tensor` out in L1 as `l1_format`, returning the bytes.
 
-    This is where precision is lost for the block-scaled formats. The bytes
-    that come back are the quantized truth, and nothing downstream requantizes.
+    Where precision is lost for the block-scaled formats: the bytes that come
+    back are the quantized truth, and nothing downstream requantizes.
     """
     packer = PACKERS.get(l1_format)
     if packer is None:
         raise ValueError(_no_codec_message(l1_format))
     if tensor.dtype is torch.bfloat16:
         # numpy has no bfloat16 and most packers go straight to .numpy().
-        # float32 holds every bf16 value exactly, so this is lossless.
+        # Lossless: float32 holds every bf16 value exactly.
         tensor = tensor.to(torch.float32)
 
     flat = tensor.reshape(-1)
     per_tile = datums_per_tile(num_faces, face_r_dim)
-    # A partial tile is refused rather than dropped or packed short: either way
-    # the bytes would describe a different stimulus than the one handed in.
+    # Refused rather than dropped or packed short: either way the bytes would
+    # describe a different stimulus than the one handed in.
     if tile_count is None:
         tile_count, remainder = divmod(flat.numel(), per_tile)
         if remainder:
@@ -255,8 +243,8 @@ def pack_to_l1(
                 f"face_r_dim={face_r_dim}. Pass tile_count to pack a prefix."
             )
     elif tile_count < 0:
-        # Truthy, so it would sail past the `if tile_count` guards below and
-        # slice a suffix off the tensor instead of a prefix.
+        # Truthy, so it would pass the `if tile_count` guards below and slice a
+        # suffix off the tensor instead of a prefix.
         raise ValueError(f"tile_count={tile_count} is negative.")
     elif tile_count * per_tile > flat.numel():
         raise ValueError(
@@ -265,8 +253,8 @@ def pack_to_l1(
         )
 
     # Every tile at once where the format allows it. Both shortcuts produce the
-    # bytes the loop below would: blocks and datums are packed independently
-    # of which tile they sit in.
+    # bytes the loop below would, since blocks and datums pack independently of
+    # which tile they sit in.
     whole = flat[: tile_count * per_tile]
     batch_packer = None if use_srcs else TILE_BATCH_PACKERS.get(l1_format)
     if tile_count and batch_packer is not None:
@@ -274,10 +262,8 @@ def pack_to_l1(
     if tile_count and l1_format in FIXED_WIDTH_L1_FORMATS:
         return bytearray(_call_accepted(packer, whole, twos_complement=twos_complement))
     if tile_count and not use_srcs:
-        # The block floats, which neither shortcut above covers. Same function
-        # the harness packs its stimuli with, so the golden's bytes and the
-        # device's come from one place. Returns None for anything it does not
-        # handle, which is the signal to fall through to the loop.
+        # The block floats, which neither shortcut covers. Same function the
+        # harness packs its stimuli with. None means fall through to the loop.
         dense = pack_dense_tiles(whole, tile_count, packer, num_faces, face_r_dim)
         if dense is not None:
             return bytearray(dense)
@@ -298,9 +284,8 @@ def pack_to_l1(
     return packed
 
 
-# Every format that has a packer, since looping a dict yields its keys. Not the
-# same question as what the hardware holds: a format can be real on the
-# device and still have no codec here.
+# Not the same question as what the hardware holds: a format can be real on
+# the device and still have no codec here.
 MODELLED_L1_FORMATS: FrozenSet[DataFormat] = frozenset(PACKERS)
 
 
@@ -327,13 +312,12 @@ def unpack_from_l1(
 ) -> torch.Tensor:
     """Read `packed` L1 bytes back as values, exactly as the unpacker sees them.
 
-    `tile_stride_bytes` defaults to what :func:`pack_to_l1` actually writes at
-    this geometry. Left alone, ``unpack_res_tiles`` assumes a full 32x32 stride
-    for backward compatibility, which is only right when the geometry is 32x32.
+    `tile_stride_bytes` defaults to what :func:`pack_to_l1` writes at this
+    geometry. ``unpack_res_tiles`` assumes a full 32x32 stride instead, which
+    is right only when the geometry is 32x32.
     """
     if l1_format not in MODELLED_L1_FORMATS:
-        # unpack_res_tiles would reach a bare dict lookup and raise KeyError
-        # with nothing but the format name in it.
+        # unpack_res_tiles would raise a bare KeyError with only the format.
         raise ValueError(_no_codec_message(l1_format))
     if not isinstance(packed, (bytes, bytearray)):
         packed = bytes(packed)
@@ -342,9 +326,8 @@ def unpack_from_l1(
             l1_format, num_faces, face_r_dim, use_srcs, dest_acc
         )
     if tile_count is None:
-        # A partial trailing tile means the stride and the buffer disagree,
-        # and rounding it away decodes plausible values from a wrong layout.
-        # pack_to_l1 refuses one on the way in, so refuse it here too.
+        # A partial trailing tile means stride and buffer disagree, and
+        # rounding it away decodes plausible values from a wrong layout.
         tile_count, remainder = divmod(len(packed), tile_stride_bytes)
         if remainder or not tile_count:
             raise ValueError(

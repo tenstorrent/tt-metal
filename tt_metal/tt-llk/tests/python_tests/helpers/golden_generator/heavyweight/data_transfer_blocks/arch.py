@@ -3,20 +3,17 @@
 
 """The architectures, assembled from units.
 
-An architecture is not a subclass of the blocks. It is a small object holding
-one unit per hardware stage, injected into :class:`.DataTransferBlocks`.
-
-The architectures differ in three things today: which L1 formats they hold, the
-unpacker's legality tables, and how wide the FPU's multiplier is per fidelity
-phase. They sit side by side so comparing two is a diff, not a walk through
-two files.
+Not a subclass of the blocks: a small object holding one unit per hardware
+stage, injected into :class:`.DataTransferBlocks`. They differ in three things
+today -- which L1 formats they hold, the unpacker's legality tables, and the
+multiplier's width per fidelity phase -- and sit side by side so comparing two
+is a diff rather than a walk through two files.
 """
 
 from typing import ClassVar
 
 # The shared legal-pair table, read only to check this model against and to
-# word a refusal. constraints.py keeps it private and exposes no accessor;
-# happy to swap this for one if the owners would rather export it.
+# word a refusal. constraints.py keeps it private and exposes no accessor.
 from helpers.chip_architecture import ChipArchitecture
 from helpers.constraints import _QUASAR_UNPACK_TO_SRCA_FORMATS
 from helpers.format_config import DataFormat
@@ -49,14 +46,13 @@ _QUASAR_PACK_NARROW = (
 class ArchGolden:
     """One unit per hardware stage, for one architecture.
 
-    No SFPU unit yet: nothing here models the SFPU, so the member would be an
-    empty class every architecture had to supply.
+    No SFPU unit: nothing here models it, so the member would be an empty class
+    every architecture had to supply.
 
-    The four units are class attributes, so they are annotated rather than
-    declared ``@property @abstractmethod``. That pairing looks stricter and is
-    not: a subclass overriding a property with a plain class attribute leaves
-    ``__abstractmethods__`` empty, so ``ABCMeta`` enforced nothing. The
-    ``__init_subclass__`` below is the check that actually runs.
+    Annotated class attributes, not ``@property @abstractmethod``: a subclass
+    overriding a property with a plain class attribute leaves
+    ``__abstractmethods__`` empty, so ``ABCMeta`` would enforce nothing.
+    ``__init_subclass__`` below is the check that runs.
     """
 
     #: Which L1 formats this architecture holds, and the checks on them.
@@ -106,11 +102,10 @@ class QuasarArch(ArchGolden):
 
     l1 = _QUASAR_L1
 
-    # Integers stay in their own width. Int32 is absent: it unpacks to Dest or
-    # SrcS only. MxFp4's 2x register formats are omitted -- the hardware makes
-    # them, this golden has no model of their layout, so it refuses them rather
-    # than answering with the plain-MxFp4 one. hardware_src_formats is the
-    # shared table that says which is which.
+    # Integers stay in their own width, and Int32 is absent: it unpacks to Dest
+    # or SrcS only. MxFp4's 2x register formats are omitted -- the hardware
+    # makes them, this golden has no model of their layout, so it refuses them
+    # rather than answering with the plain-MxFp4 one.
     unpack = Unpack(
         _QUASAR_L1,
         to_src_formats={
@@ -163,7 +158,7 @@ class QuasarArch(ArchGolden):
         edge_mask_masked_when_set=True,
         promotes_outlier_to_32_bit_dest=False,
         # Quasar's packer converts a 32-bit Dest itself, so it reads Dest's own
-        # format. Wormhole and Blackhole let the gasket convert first.
+        # format; Wormhole and Blackhole let the gasket convert first.
         gasket_converts_wide_dest=False,
         dest_ties_away=False,
     )
@@ -174,8 +169,8 @@ class QuasarArch(ArchGolden):
 # ----------------------------------------------------------------------
 
 # What the packer's early conversion narrows a 32-bit Dest to, and whether it
-# rounds. ReLU and the edge mask run after it, so they meet these widths.
-# Float16 and Fp8_e4m3 convert late instead, where the effects still see Dest.
+# rounds. ReLU and the edge mask meet these widths. Float16 and Fp8_e4m3
+# convert late instead, where the effects still see Dest.
 _WH_BH_EARLY_CONVERSION = {
     DataFormat.Float32: (FP32_MANTISSA_BITS, True),
     DataFormat.Tf32: (SRC_MANT_BITS, True),
@@ -212,26 +207,22 @@ _WORMHOLE_L1 = L1Support(
 class WormholeArch(ArchGolden):
     """Wormhole: block float, **no MX**.
 
-    ``Fp8_e4m3`` is absent, because Wormhole's only fp8 is Lf8 (e5m2), which has no
-    ``DataFormat`` in the harness and so no codec.
-
-    The unpacker's pair table is left empty: unmodelled at that level of detail,
-    not a claim that everything is legal. The FPU's mantissa split *is* set, so
-    a multiply here decomposes into fidelity phases and does not warn.
+    ``Fp8_e4m3`` is absent because Wormhole's only fp8 is Lf8 (e5m2), which has
+    no ``DataFormat`` in the harness and so no codec. The unpacker's pair table
+    is empty -- unmodelled, not a claim that everything is legal -- but the
+    FPU's mantissa split is set, so a multiply decomposes into phases.
     """
 
     l1 = _WORMHOLE_L1
     unpack = Unpack(_WORMHOLE_L1)
-    # Deliberately unset. The evidence for ties away from zero covers the
-    # matmul path, not the add and subtract one modelled here, and ties to
-    # even is no safer a guess. Unset means a write landing on a tie warns.
+    # dest_ties_away deliberately unset, here and on the Pack below: the
+    # evidence for ties away from zero covers the matmul path, not the add and
+    # subtract modelled here. Unset means a write landing on a tie warns.
     fpu = Fpu(
         _WORMHOLE_L1,
         mantissa_split=_WH_BH_MANTISSA_SPLIT,
         multiplier_srcA_bits=_WH_BH_MULTIPLIER_SRCA_BITS,
     )
-    # dest_ties_away is left unset here for the same reason as on the Fpu
-    # above: unset means a write landing on a tie warns rather than guesses.
     pack = Pack(
         _WORMHOLE_L1,
         early_conversion=_WH_BH_EARLY_CONVERSION,
