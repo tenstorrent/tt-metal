@@ -5,6 +5,7 @@
 import torch
 import pytest
 import ttnn
+from tests.ttnn.utils_for_testing import assert_with_pcc
 from tests.ttnn.nightly.unit_tests.operations.eltwise.backward.utility_funcs import (
     data_gen_pt_tt,
     data_gen_pt_tt_prod,
@@ -88,3 +89,40 @@ def test_bw_prod_default_both(input_shapes, device):
     comp_pass = compare_results(tt_output_tensor_on_device, golden_tensor)
 
     assert comp_pass
+
+
+@pytest.mark.parametrize(
+    "input_shapes",
+    (
+        torch.Size([1, 1, 50, 100]),
+        torch.Size([1, 1, 32, 100]),
+    ),
+)
+@pytest.mark.parametrize(
+    "dim",
+    [2, 3, -2, -1],
+)
+def test_bw_prod_non_tile_aligned(input_shapes, dim, device):
+    torch.manual_seed(0)
+    in_data = (0.75 + 0.5 * torch.rand(input_shapes, dtype=torch.bfloat16)).requires_grad_(True)
+    grad_shape = list(input_shapes)
+    grad_shape[dim] = 1
+    grad_data = torch.randn(grad_shape, dtype=torch.bfloat16)
+    grad_full = torch.zeros(input_shapes, dtype=torch.bfloat16)
+    if dim in (3, -1):
+        grad_full[:, :, :, :1] = grad_data
+    else:
+        grad_full[:, :, :1, :] = grad_data
+
+    input_tensor = ttnn.from_torch(in_data.detach(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    grad_tensor = ttnn.from_torch(grad_full, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    pyt_y = torch.prod(in_data, dim=dim, keepdim=True)
+    in_data.retain_grad()
+    pyt_y.backward(gradient=grad_data)
+
+    tt_output_tensor_on_device = ttnn.prod_bw(grad_tensor, input_tensor, dim=dim)
+    tt_output = ttnn.to_torch(tt_output_tensor_on_device[0])
+
+    assert tt_output.shape == input_shapes
+    assert_with_pcc(in_data.grad, tt_output, 0.99)
