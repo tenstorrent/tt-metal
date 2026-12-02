@@ -160,7 +160,7 @@ def test_summarize_chunk_recurrence_work_golden() -> None:
         pytest.param(8, 4, 32, frozenset({"v_beta", "kd", "final_decay"}), id="grouped-four-chunk"),
     ],
 )
-def test_summarize_chunk_recurrence_contract_trace_and_semantics(
+def test_summarize_chunk_recurrence_contract_and_semantics(
     zero_actual_start,
     device: ttnn.Device,
     batch_heads: int,
@@ -173,7 +173,6 @@ def test_summarize_chunk_recurrence_contract_trace_and_semantics(
     inputs = device_protocol(host_inputs, device)
 
     first = assert_runtime_contract(
-        device,
         inputs,
         lambda: [run_summary(inputs, actual_start=zero_actual_start)],
         (expected,),
@@ -273,20 +272,48 @@ def test_summarize_chunk_recurrence_subtraction_conditioning(
     _log_summary_subtraction_conditioning(case_id, summary_oracle(host_inputs), summaries)
 
 
-def test_summarize_chunk_recurrence_is_device_deterministic(zero_actual_start, device: ttnn.Device) -> None:
+# Every case whose runs must repeat exactly: (batch_heads, num_chunks, dim, bf16 outputs, seed, run_summary options),
+# with "nd-sharded-l1" options placed on the device. The contract cases are those of the contract and ND-sharded tests.
+_DETERMINISM_CASES = {
+    "regression": (
+        _REGRESSION_CASE.batch_heads,
+        _REGRESSION_CASE.num_chunks,
+        _REGRESSION_CASE.dim,
+        frozenset(),
+        1441,
+        {},
+    ),
+    "single-chunk-fp32": (2, 1, 32, frozenset(), 811, {}),
+    "three-chunk-all-allowed-bf16": (4, 3, 64, BF16_ALLOWED, 811, {}),
+    "grouped-four-chunk": (8, 4, 32, frozenset({"v_beta", "kd", "final_decay"}), 811, {}),
+    "nd-sharded-l1-one-value-block": (4, 2, 32, frozenset(), 812, {"tail": True, "memory_config": "nd-sharded-l1"}),
+    "nd-sharded-l1-value-blocks": (4, 2, 128, frozenset(), 812, {"tail": True, "memory_config": "nd-sharded-l1"}),
+}
+
+
+@pytest.mark.parametrize("case", list(_DETERMINISM_CASES))
+def test_summarize_chunk_recurrence_is_deterministic(zero_actual_start, device: ttnn.Device, case: str) -> None:
+    batch_heads, num_chunks, dim, bf16_names, seed, options = _DETERMINISM_CASES[case]
+    inputs = device_protocol(host_protocol(batch_heads, num_chunks, dim, dim, bf16_names=bf16_names, seed=seed), device)
+    if options.get("memory_config") == "nd-sharded-l1":
+        options = {**options, "memory_config": group_summary_nd_sharded(device, 2, batch_heads, dim, dim)}
+    assert_deterministic(
+        device,
+        lambda: run_summary(inputs, actual_start=zero_actual_start, **options),
+        name=f"summary {case}",
+        outputs=["summaries"],
+    )
+
+
+def test_summarize_chunk_recurrence_regression_is_accurate(zero_actual_start, device: ttnn.Device) -> None:
     host_inputs, inputs = _regression_protocol(device, seed=1441)
-
-    def run() -> list[ttnn.Tensor]:
-        return [run_summary(inputs, actual_start=zero_actual_start)]
-
-    assert_deterministic(device, run, name="summary", outputs=["summary"])
-    reference = run()
+    reference = [run_summary(inputs, actual_start=zero_actual_start)]
     observed = unpack_summary(ttnn.to_torch(reference[0])[0])
     for name, golden, output in zip(("affine_a", "affine_b"), summary_oracle(host_inputs), observed, strict=True):
         assert_accurate(
             golden.float(),
             output.float(),
-            name=f"deterministic summary reference {name}",
+            name=f"regression summary {name}",
             pcc_threshold=0.999,
             nrmse_threshold=0.005,
         )
@@ -527,7 +554,6 @@ def test_summarize_chunk_recurrence_nd_sharded_l1_output(zero_actual_start, devi
     output_memory = group_summary_nd_sharded(device, 2, batch_heads, dim, dim)
 
     first = assert_runtime_contract(
-        device,
         inputs,
         lambda: [run_summary(inputs, memory_config=output_memory, actual_start=zero_actual_start, tail=True)],
         (torch.stack([head, tail]),),
