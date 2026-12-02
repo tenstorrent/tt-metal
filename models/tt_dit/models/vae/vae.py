@@ -163,8 +163,8 @@ def warm_token_gather(ctx: VaeContext, channels: int) -> None:
     token rows are whole tiles never runs them, so their kernels would compile
     at the first size that is not. Calling this during warm-up compiles them
     there. The gathers over the H and W axes are separate programs, so the count
-    is odd. Multiplied by a power-of-two H factor, the count is still not whole
-    tiles, so both gathers follow that path."""
+    is odd. Multiplied by a power-of-two H factor up to 16, the count is still
+    not whole tiles, so both gathers follow that path."""
     if ctx.h_factor <= 1 and ctx.w_factor <= 1:
         return
     x = ttnn.from_torch(
