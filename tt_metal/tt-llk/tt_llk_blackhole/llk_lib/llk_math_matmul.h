@@ -954,6 +954,10 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
             .set(ADDR_MOD_6);
     }
 
+    TTI_NOP;
+    TTI_NOP;
+    TTI_NOP;
+    TTI_NOP;
     const bool reuse_a          = ct_dim >= rt_dim;
     const std::uint32_t t_dim   = reuse_a ? rt_dim : ct_dim;
     const std::uint32_t rut_dim = reuse_a ? ct_dim : rt_dim; // reuse-dim
