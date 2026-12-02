@@ -30,10 +30,13 @@ The eth cases need TT_METAL_SLOW_DISPATCH_MODE=1. Destinations: every Tensix cor
 NOC_TEST_TENSIX_ROWS, which limits the tensix_all sources too), the free L1 of every Ethernet core, and every DRAM bank
 (addressed by bank through the firmware's per-NOC bank table). Each source writes to its own slot in every destination;
 when the sources' slots do not all fit in Ethernet L1, sources run in waves that reuse the slots.
-Opt-in, on Blackhole: NOC_TEST_DRAM_ALL_NIUS=1 the other GDDR NIUs, NOC_TEST_PCIE=1 host memory through the PCIe tile,
-NOC_TEST_ARC=1 ARC's telemetry table (read only), NOC_TEST_X280=1 the X280 tiles' LIM; host memory, ARC and the X280s
-on the unlinked transaction types only. Like the Tensix and DRAM destinations, they are left out for the tensix_all
-sources that target Ethernet cores only.
+On Blackhole also, wherever they can be tested safely: host memory through the PCIe tile (slow dispatch, packets of at
+most 16 KB), ARC's telemetry table (read only, compared with the host's copy; watcher off) and the X280 tiles' LIM
+(cores held in reset, watcher off, packets of at most 4 KB), these three on the unlinked transaction types only.
+NOC_TEST_PCIE, NOC_TEST_ARC and NOC_TEST_X280: 0 off, 1 fail when unsafe, 2 skip with a warning (the default).
+NOC_TEST_DRAM_ALL_NIUS=1 (opt-in) adds the other GDDR NIUs: it needs DRISC firmware off since the last chip reset
+(TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0), and NOC1 never targets a channel's NOC0 endpoint (SYS-1419).
+Like the Tensix and DRAM destinations, these are left out for the tensix_all sources that target Ethernet cores only.
 
     TT_METAL_SLOW_DISPATCH_MODE=1 pytest -sv tests/didt/test_noc_integrity.py -k "galaxy and eth" \\
       --didt-workload-iterations 20 --determinism-check-interval 5
@@ -227,9 +230,9 @@ class NocIntegrityTest(OpTestBase):
             "vc": env_int("NOC_TEST_VC", 2),
             "tensix_rows": env_int("NOC_TEST_TENSIX_ROWS", 0),
             "dram_all_nius": env_int("NOC_TEST_DRAM_ALL_NIUS", 0),
-            "pcie": env_int("NOC_TEST_PCIE", 0),
-            "arc": env_int("NOC_TEST_ARC", 0),
-            "x280": env_int("NOC_TEST_X280", 0),
+            "pcie": env_int("NOC_TEST_PCIE", 2),
+            "arc": env_int("NOC_TEST_ARC", 2),
+            "x280": env_int("NOC_TEST_X280", 2),
         }
         channels = os.environ.get("NOC_TEST_ETH_CHANNELS")
         self.eth_channels = {int(c) for c in channels.split(",") if c.strip()} if channels else None
@@ -443,9 +446,9 @@ class NocIntegrityTest(OpTestBase):
             self.mesh_device,
             coord,
             dram=bool(p["dram_all_nius"]),
-            pcie=bool(p["pcie"]),
-            arc=bool(p["arc"]),
-            l2cpu=bool(p["x280"]),
+            pcie=p["pcie"],
+            arc=p["arc"],
+            l2cpu=p["x280"],
             region_bytes=region_bytes,
             packet_bytes=p["packet_size"],
         ):
