@@ -464,6 +464,26 @@ D2HSocket::D2HSocket(
 }
 
 D2HSocket::D2HSocket(
+    MeshDevice& mesh_device,
+    const MeshCoreCoord& sender_core,
+    uint32_t fifo_size,
+    const MeshBuffer& l1_buffer,
+    uint32_t l1_offset,
+    ProcessScope scope) :
+    D2HSocket(
+        mesh_device.shared_from_this(),
+        sender_core,
+        fifo_size,
+        ExternalConfigBuffer{
+            .address = static_cast<uint32_t>(host_socket_l1_region_address(
+                mesh_device,
+                sender_core,
+                l1_buffer,
+                l1_offset,
+                required_config_buffer_size(mesh_device.impl().metal_env().get_hal().get_alignment(HalMemType::L1))))},
+        scope) {}
+
+D2HSocket::D2HSocket(
     MeshDevice& mesh_device, const MeshCoreCoord& sender_l2cpu, uint32_t fifo_size, uint32_t config_buffer_address) :
     sender_core_(sender_l2cpu),
     fifo_size_(fifo_size),

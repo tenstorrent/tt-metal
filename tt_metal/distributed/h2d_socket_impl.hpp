@@ -50,12 +50,13 @@ public:
         uint32_t fifo_size,
         H2DMode h2d_mode);
 
-    // Owner, worker-core receiver in caller-reserved L1. Mirrors H2DSocket's ExternalL1Buffers ctor.
+    // Owner, worker-core receiver in a caller's L1 buffer. Mirrors H2DSocket's MeshBuffer ctor.
     H2DSocketImpl(
-        const std::shared_ptr<MeshDevice>& mesh_device,
+        MeshDevice& mesh_device,
         const MeshCoreCoord& recv_core,
         uint32_t fifo_size,
-        const H2DSocket::ExternalL1Buffers& l1,
+        const MeshBuffer& l1_buffer,
+        uint32_t l1_offset,
         H2DMode h2d_mode);
 
     // Owner, L2CPU receiver. Mirrors H2DSocket's L2CPU ctor.

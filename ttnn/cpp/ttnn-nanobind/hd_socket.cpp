@@ -33,39 +33,7 @@ void py_module_types(nb::module_& mod) {
             tt::tt_metal::distributed::H2DMode::DEVICE_PULL,
             "Device pulls data from pinned host memory via PCIe NOC reads.");
 
-    auto h2d_socket = nb::class_<tt::tt_metal::distributed::H2DSocket>(mod, "H2DSocket");
-    using H2DExternalL1Buffers = tt::tt_metal::distributed::H2DSocket::ExternalL1Buffers;
-    nb::class_<H2DExternalL1Buffers>(
-        h2d_socket,
-        "ExternalL1Buffers",
-        R"doc(
-            L1 regions on a Tensix receiver core that the caller has reserved for an H2DSocket.
-
-            Both regions must lie in the core's allocatable L1, must not overlap, and must stay reserved while the
-            socket or any connector attached to it lives.
-        )doc")
-        .def(
-            nb::init<uint32_t, uint32_t, uint32_t, uint32_t>(),
-            nb::arg("config_buffer_address"),
-            nb::arg("config_buffer_size"),
-            nb::arg("data_fifo_address") = 0,
-            nb::arg("data_fifo_size") = 0,
-            R"doc(
-                Args:
-                    config_buffer_address (int): L1-aligned start of the socket's config buffer.
-                    config_buffer_size (int): Bytes reserved there; at least
-                        ``H2DSocket.required_config_buffer_size(l1_alignment)``.
-                    data_fifo_address (int, optional): HOST_PUSH: PCIe-aligned start of the data FIFO. Unused in
-                        DEVICE_PULL.
-                    data_fifo_size (int, optional): HOST_PUSH: bytes reserved there; at least the FIFO size. Unused
-                        in DEVICE_PULL.
-            )doc")
-        .def_rw("config_buffer_address", &H2DExternalL1Buffers::config_buffer_address)
-        .def_rw("config_buffer_size", &H2DExternalL1Buffers::config_buffer_size)
-        .def_rw("data_fifo_address", &H2DExternalL1Buffers::data_fifo_address)
-        .def_rw("data_fifo_size", &H2DExternalL1Buffers::data_fifo_size);
-
-    h2d_socket
+    nb::class_<tt::tt_metal::distributed::H2DSocket>(mod, "H2DSocket")
         .def(
             nb::init<
                 const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>&,
@@ -123,42 +91,63 @@ void py_module_types(nb::module_& mod) {
                     h2d_mode (H2DMode, optional): Transfer mode. Defaults to ``HOST_PUSH``.
             )doc")
         .def(
-            nb::init<
-                const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>&,
-                const tt::tt_metal::distributed::MeshCoreCoord&,
-                uint32_t,
-                const H2DExternalL1Buffers&,
-                tt::tt_metal::distributed::H2DMode>(),
+            "__init__",
+            [](tt::tt_metal::distributed::H2DSocket* self,
+               tt::tt_metal::distributed::MeshDevice& mesh_device,
+               const tt::tt_metal::distributed::MeshCoreCoord& recv_core,
+               uint32_t fifo_size,
+               const ttnn::Tensor& l1_tensor,
+               uint32_t l1_offset,
+               tt::tt_metal::distributed::H2DMode h2d_mode) {
+                new (self) tt::tt_metal::distributed::H2DSocket(
+                    mesh_device, recv_core, fifo_size, l1_tensor.mesh_buffer(), l1_offset, h2d_mode);
+            },
             nb::arg("mesh_device"),
             nb::arg("recv_core"),
             nb::arg("fifo_size"),
-            nb::arg("l1"),
-            nb::arg("h2d_mode"),
+            nb::arg("l1_tensor"),
+            nb::arg("l1_offset") = 0,
+            nb::arg("h2d_mode") = tt::tt_metal::distributed::H2DMode::HOST_PUSH,
+            // The socket keeps the tensor, and so its L1, alive.
+            nb::keep_alive<1, 5>(),
             R"doc(
-                Construct an H2DSocket for a Tensix receiver whose L1 the caller has reserved.
+                Construct an H2DSocket for a Tensix receiver inside a device tensor's L1.
 
-                Behaves as the standard constructor, except that the config buffer and, in HOST_PUSH, the data FIFO
-                are the caller's regions in ``l1``, so nothing is allocated on the device.
+                Behaves as the standard constructor, except that the socket takes
+                ``H2DSocket.required_l1_size(mesh_device, fifo_size, h2d_mode)`` bytes at ``l1_offset`` of the
+                tensor's shard on recv_core: its config buffer at the start and, in HOST_PUSH, its data FIFO at the
+                next PCIe-aligned address. Nothing is allocated on the device, so one tensor can hold sockets on
+                several chips of the mesh, and sockets of either direction side by side on one core at different
+                offsets.
 
-                The metadata is written directly, not through a command queue, so earlier writes into the regions
-                must complete first: reserve them unwritten (e.g. ``ttnn.allocate_tensor_on_device``), or
-                synchronize the device after writing them.
+                ``l1_tensor`` must be a sharded L1 tensor on ``mesh_device`` with a shard on recv_core's core,
+                allocated in lockstep or per core; ``ttnn.allocate_tensor_on_device`` with a one-core
+                ``HEIGHT_SHARDED`` L1 memory config reserves one. The socket holds the tensor; do not deallocate it
+                while the socket or any connector attached to it lives.
 
-                All ranks sharing the mesh must construct the socket with the same arguments. Only the rank owning
-                recv_core may write or export it.
+                The metadata is written directly, not through a command queue, so earlier writes into the tensor
+                must complete first: allocate it unwritten, or synchronize the device after writing it.
+
+                All ranks sharing the mesh must construct the socket. Only the rank owning recv_core may write or
+                export it. recv_core must be a worker core, not a claimed service core.
 
                 Args:
                     mesh_device (MeshDevice): The mesh device containing the target core.
                     recv_core (MeshCoreCoord): The Tensix core that receives data.
                     fifo_size (int): Size of the circular FIFO buffer in bytes. Must be non-zero and PCIe-aligned.
-                    l1 (H2DSocket.ExternalL1Buffers): The caller's L1 regions on recv_core.
-                    h2d_mode (H2DMode): Transfer mode: HOST_PUSH or DEVICE_PULL.
+                    l1_tensor (ttnn.Tensor): The tensor whose L1 holds the socket.
+                    l1_offset (int, optional): L1-aligned offset of the socket's region in the tensor's shard.
+                        Defaults to 0.
+                    h2d_mode (H2DMode, optional): Transfer mode. Defaults to ``HOST_PUSH``.
             )doc")
         .def_static(
-            "required_config_buffer_size",
-            &tt::tt_metal::distributed::H2DSocket::required_config_buffer_size,
-            nb::arg("l1_alignment"),
-            "Minimum size in bytes of the config region in an ``H2DSocket.ExternalL1Buffers``.")
+            "required_l1_size",
+            &tt::tt_metal::distributed::H2DSocket::required_l1_size,
+            nb::arg("mesh_device"),
+            nb::arg("fifo_size"),
+            nb::arg("h2d_mode") = tt::tt_metal::distributed::H2DMode::HOST_PUSH,
+            "Bytes an H2DSocket takes in a tensor's L1 shard: the config buffer, then in HOST_PUSH one PCIe "
+            "alignment of slack and the FIFO.")
         .def(
             "get_page_size",
             &tt::tt_metal::distributed::H2DSocket::get_page_size,
@@ -325,20 +314,7 @@ void py_module_types(nb::module_& mod) {
                 Connects to an existing H2DSocket from another process.
             )doc");
 
-    auto d2h_socket = nb::class_<tt::tt_metal::distributed::D2HSocket>(mod, "D2HSocket");
-    using D2HExternalConfigBuffer = tt::tt_metal::distributed::D2HSocket::ExternalConfigBuffer;
-    nb::class_<D2HExternalConfigBuffer>(
-        d2h_socket,
-        "ExternalConfigBuffer",
-        R"doc(
-            An L1 region on a Tensix sender core that the caller has reserved for a D2HSocket's config buffer. It
-            must be L1-aligned, at least ``D2HSocket.required_config_buffer_size(l1_alignment)`` bytes, and stay
-            reserved while the socket lives.
-        )doc")
-        .def(nb::init<uint32_t>(), nb::arg("address"))
-        .def_rw("address", &D2HExternalConfigBuffer::address);
-
-    d2h_socket
+    nb::class_<tt::tt_metal::distributed::D2HSocket>(mod, "D2HSocket")
         .def(
             "has_data",
             [](tt::tt_metal::distributed::D2HSocket& self) { return self.has_data(); },
@@ -385,24 +361,38 @@ void py_module_types(nb::module_& mod) {
                     config_buffer_address (int): LIM address for the socket metadata.
             )doc")
         .def(
-            nb::init<
-                const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>&,
-                const tt::tt_metal::distributed::MeshCoreCoord&,
-                uint32_t,
-                D2HExternalConfigBuffer>(),
+            "__init__",
+            [](tt::tt_metal::distributed::D2HSocket* self,
+               tt::tt_metal::distributed::MeshDevice& mesh_device,
+               const tt::tt_metal::distributed::MeshCoreCoord& sender_core,
+               uint32_t fifo_size,
+               const ttnn::Tensor& l1_tensor,
+               uint32_t l1_offset) {
+                new (self) tt::tt_metal::distributed::D2HSocket(
+                    mesh_device, sender_core, fifo_size, l1_tensor.mesh_buffer(), l1_offset);
+            },
             nb::arg("mesh_device"),
             nb::arg("sender_core"),
             nb::arg("fifo_size"),
-            nb::arg("external_config"),
+            nb::arg("l1_tensor"),
+            nb::arg("l1_offset") = 0,
+            // The socket keeps the tensor, and so its L1, alive.
+            nb::keep_alive<1, 5>(),
             R"doc(
-                Construct a D2HSocket for a Tensix sender whose config buffer L1 the caller has reserved.
+                Construct a D2HSocket for a Tensix sender whose config buffer sits inside a device tensor's L1.
 
-                Behaves as the standard constructor, except that the config buffer is the caller's region, so
-                nothing is allocated on the device.
+                Behaves as the standard constructor, except that the config buffer takes
+                ``D2HSocket.required_config_buffer_size(ttnn.get_l1_alignment())`` bytes at ``l1_offset`` of the
+                tensor's shard on sender_core, so nothing is allocated on the device. One tensor can hold sockets on
+                several chips of the mesh, and sockets of either direction side by side on one core at different
+                offsets.
 
-                The metadata is written directly, not through a command queue, so earlier writes into the region
-                must complete first: reserve it unwritten (e.g. ``ttnn.allocate_tensor_on_device``), or synchronize
-                the device after writing it.
+                ``l1_tensor`` must be a sharded L1 tensor on ``mesh_device`` with a shard on sender_core's core,
+                allocated in lockstep or per core. The socket holds the tensor; do not deallocate it while the socket
+                lives.
+
+                The metadata is written directly, not through a command queue, so earlier writes into the tensor
+                must complete first: allocate it unwritten, or synchronize the device after writing it.
 
                 Construction is not collective. Only the rank owning sender_core sets up the host side; on other
                 ranks the socket behaves as a non-owning socket.
@@ -411,13 +401,15 @@ void py_module_types(nb::module_& mod) {
                     mesh_device (MeshDevice): The mesh device containing the sender core.
                     sender_core (MeshCoreCoord): The Tensix core that sends data.
                     fifo_size (int): Size of the circular FIFO buffer in bytes. Must be PCIe-aligned.
-                    external_config (D2HSocket.ExternalConfigBuffer): The caller's config region on sender_core.
+                    l1_tensor (ttnn.Tensor): The tensor whose L1 holds the config buffer.
+                    l1_offset (int, optional): L1-aligned offset of the config buffer in the tensor's shard.
+                        Defaults to 0.
             )doc")
         .def_static(
             "required_config_buffer_size",
             &tt::tt_metal::distributed::D2HSocket::required_config_buffer_size,
             nb::arg("l1_alignment"),
-            "Minimum size in bytes of the region a ``D2HSocket.ExternalConfigBuffer`` points at.")
+            "Bytes a D2HSocket's config buffer takes in a tensor's L1 shard.")
         .def(
             "get_page_size",
             &tt::tt_metal::distributed::D2HSocket::get_page_size,

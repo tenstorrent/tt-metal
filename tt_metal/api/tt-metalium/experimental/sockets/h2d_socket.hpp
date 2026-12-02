@@ -21,6 +21,7 @@ struct H2DSocketDramRecvAccess;
 namespace tt::tt_metal::distributed {
 
 class H2DSocketImpl;
+class MeshBuffer;
 class MeshDevice;
 struct HDSocketDescriptor;
 
@@ -133,46 +134,47 @@ public:
         H2DMode h2d_mode = H2DMode::HOST_PUSH);
 
     /**
-     * @brief L1 regions on a Tensix receiver core that the caller has reserved for the socket.
+     * @brief Bytes a socket takes in a caller's L1 buffer (see the MeshBuffer constructor).
      *
-     * Both regions must lie in the core's allocatable L1, must not overlap, and must stay reserved while the socket or
-     * any connector attached to it lives.
+     * The config buffer, then in HOST_PUSH one PCIe alignment of slack and the FIFO, so the FIFO fits at the next
+     * PCIe-aligned address wherever the region starts.
      */
-    struct ExternalL1Buffers {
-        uint32_t config_buffer_address;  ///< L1-aligned start of the socket's config buffer.
-        uint32_t config_buffer_size;     ///< Bytes reserved there; at least required_config_buffer_size().
-        uint32_t data_fifo_address;      ///< HOST_PUSH: PCIe-aligned start of the data FIFO. Unused in DEVICE_PULL.
-        uint32_t data_fifo_size;  ///< HOST_PUSH: bytes reserved there; at least fifo_size. Unused in DEVICE_PULL.
-    };
-
-    /** @brief Minimum size in bytes of the config region in an ExternalL1Buffers. */
-    static uint32_t required_config_buffer_size(uint32_t l1_alignment);
+    static uint32_t required_l1_size(const MeshDevice& mesh_device, uint32_t fifo_size, H2DMode h2d_mode);
 
     /**
-     * @brief Constructs an H2DSocket for a Tensix receiver whose L1 the caller has reserved.
+     * @brief Constructs an H2DSocket for a Tensix receiver inside an L1 buffer the caller allocated.
      *
-     * Behaves as the standard constructor, except that the config buffer and, in HOST_PUSH, the data FIFO are the
-     * caller's regions in `l1`, so nothing is allocated on the device.
+     * Behaves as the standard constructor, except that the socket takes required_l1_size() bytes at `l1_offset` of
+     * `l1_buffer` on recv_core: its config buffer at the start and, in HOST_PUSH, its data FIFO at the next
+     * PCIe-aligned address. Nothing is allocated on the device, so one buffer can hold sockets on several chips of the
+     * mesh, and sockets of either direction side by side on one core at different offsets.
      *
-     * The metadata is written into the config region directly, not through a command queue, so earlier writes into
-     * either region must complete before construction.
+     * `l1_buffer` must be a sharded L1 buffer of `mesh_device` with a shard on recv_core's core, allocated in lockstep
+     * or per core; the socket uses its address on recv_core's chip. The socket does not own the buffer: it must stay
+     * allocated while the socket or any connector attached to it lives.
      *
-     * All ranks sharing the mesh must construct the socket with the same arguments. Only the rank owning recv_core
-     * maps host memory and may write or export the socket. recv_core must be a worker core: every rank refuses a
-     * claimed service core.
+     * The metadata is written into the buffer directly, not through a command queue, so earlier writes into the
+     * buffer must complete before construction.
      *
-     * @param mesh_device The mesh device containing the target core.
+     * All ranks sharing the mesh must construct the socket. Only the rank owning recv_core maps host memory and may
+     * write or export the socket; another rank cannot resolve a per-core buffer's address on that chip, so its socket
+     * reports the buffer's address on its own chips. recv_core must be a worker core: every rank refuses a claimed
+     * service core.
+     *
+     * @param mesh_device The mesh device containing the target core; `l1_buffer`'s device.
      * @param recv_core The Tensix core (device + logical core) that receives data.
      * @param fifo_size Size of the circular FIFO buffer in bytes. Must be non-zero and PCIe-aligned.
-     * @param l1 The caller's L1 regions on recv_core.
+     * @param l1_buffer The caller's L1 buffer.
+     * @param l1_offset L1-aligned offset of the socket's region in `l1_buffer`'s shard on recv_core.
      * @param h2d_mode Transfer mode: HOST_PUSH or DEVICE_PULL.
      */
     H2DSocket(
-        const std::shared_ptr<MeshDevice>& mesh_device,
+        MeshDevice& mesh_device,
         const MeshCoreCoord& recv_core,
         uint32_t fifo_size,
-        const ExternalL1Buffers& l1,
-        H2DMode h2d_mode);
+        const MeshBuffer& l1_buffer,
+        uint32_t l1_offset = 0,
+        H2DMode h2d_mode = H2DMode::HOST_PUSH);
 
     /**
      * @brief Connects to an existing H2DSocket from another process.

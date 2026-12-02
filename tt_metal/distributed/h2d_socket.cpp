@@ -28,7 +28,6 @@
 #include "emulated_program_runner.hpp"  // emule::pump_device
 #endif
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
 #include <tt-umd/io_window/io_window.hpp>
@@ -66,67 +65,9 @@ void advance_h2d_simulator_socket_device(MeshDevice* mesh_device, const MeshCoor
     cluster.advance_device_execution(internal::get_device(*mesh_device, device_coord)->id());
 }
 
-// The caller's regions for an external-L1 socket: aligned, large enough, disjoint and inside allocatable L1.
-void validate_external_l1(
-    MeshDevice& mesh_device, uint32_t fifo_size, const H2DSocket::ExternalL1Buffers& l1, H2DMode h2d_mode) {
-    const auto& hal = mesh_device.impl().metal_env().get_hal();
-    const uint32_t pcie_alignment = hal.get_alignment(HalMemType::HOST);
-    const uint32_t l1_alignment = hal.get_alignment(HalMemType::L1);
-    const uint64_t l1_base = mesh_device.allocator()->get_base_allocator_addr(HalMemType::L1);
-    const uint64_t l1_end = mesh_device.l1_size_per_core();
-    TT_FATAL(fifo_size > 0 && fifo_size % pcie_alignment == 0, "FIFO size must be non-zero and PCIe-aligned.");
-
-    const uint64_t config_start = l1.config_buffer_address;
-    const uint64_t config_end = config_start + l1.config_buffer_size;
-    TT_FATAL(
-        config_start % l1_alignment == 0,
-        "H2D config buffer address 0x{:x} must be L1-aligned ({} B).",
-        config_start,
-        l1_alignment);
-    const uint32_t config_size = H2DSocket::required_config_buffer_size(l1_alignment);
-    TT_FATAL(
-        l1.config_buffer_size >= config_size,
-        "H2D config buffer region of {} B is smaller than the {} B the socket needs.",
-        l1.config_buffer_size,
-        config_size);
-    TT_FATAL(
-        config_start >= l1_base && config_end <= l1_end,
-        "H2D config buffer [0x{:x}, 0x{:x}) must lie in allocatable L1 [0x{:x}, 0x{:x}).",
-        config_start,
-        config_end,
-        l1_base,
-        l1_end);
-    if (h2d_mode != H2DMode::HOST_PUSH) {
-        return;
-    }
-
-    const uint64_t fifo_start = l1.data_fifo_address;
-    const uint64_t fifo_end = fifo_start + l1.data_fifo_size;
-    TT_FATAL(
-        fifo_start % pcie_alignment == 0,
-        "H2D data FIFO address 0x{:x} must be PCIe-aligned ({} B).",
-        fifo_start,
-        pcie_alignment);
-    TT_FATAL(
-        l1.data_fifo_size >= fifo_size,
-        "H2D data FIFO region of {} B is smaller than the {} B FIFO.",
-        l1.data_fifo_size,
-        fifo_size);
-    TT_FATAL(
-        fifo_start >= l1_base && fifo_end <= l1_end,
-        "H2D data FIFO [0x{:x}, 0x{:x}) must lie in allocatable L1 [0x{:x}, 0x{:x}).",
-        fifo_start,
-        fifo_end,
-        l1_base,
-        l1_end);
-    // Advancing FIFO writes would overwrite the socket's own counters.
-    TT_FATAL(
-        fifo_end <= config_start || fifo_start >= config_end,
-        "H2D data FIFO [0x{:x}, 0x{:x}) overlaps the config buffer [0x{:x}, 0x{:x}).",
-        fifo_start,
-        fifo_end,
-        config_start,
-        config_end);
+// Bytes of a receiver's config buffer.
+uint32_t receiver_config_size(uint32_t l1_alignment) {
+    return tt::align(static_cast<uint32_t>(sizeof(receiver_socket_md)), l1_alignment);
 }
 
 }  // namespace
@@ -362,7 +303,8 @@ void H2DSocketImpl::write_socket_metadata(
     }
 
     if (!config_buffer_ || svc_config_l1_addr_.has_value()) {
-        // WriteShard needs a MeshBuffer, which external L1 lacks, and can't reach service cores.
+        // WriteShard needs the socket's own config MeshBuffer, which one in a caller's buffer lacks, and cannot reach
+        // service cores.
         auto* device = internal::get_device(*mesh_device, recv_core_.device_coord);
         std::span<const uint8_t> bytes(reinterpret_cast<const uint8_t*>(&md), sizeof(md));
         tt::tt_metal::detail::WriteToDeviceL1(device, recv_core_.core_coord, config_buffer_address_, bytes);
@@ -513,36 +455,46 @@ void H2DSocketImpl::init_owner_endpoint(const std::shared_ptr<MeshDevice>& mesh_
 }
 
 H2DSocketImpl::H2DSocketImpl(
-    const std::shared_ptr<MeshDevice>& mesh_device,
+    MeshDevice& mesh_device,
     const MeshCoreCoord& recv_core,
     uint32_t fifo_size,
-    const H2DSocket::ExternalL1Buffers& l1,
+    const MeshBuffer& l1_buffer,
+    uint32_t l1_offset,
     H2DMode h2d_mode) :
     recv_core_(recv_core),
     fifo_size_(fifo_size),
-    pcie_alignment_(mesh_device->impl().metal_env().get_hal().get_alignment(HalMemType::HOST)),
+    pcie_alignment_(mesh_device.impl().metal_env().get_hal().get_alignment(HalMemType::HOST)),
     pinned_memory_(nullptr),
     h2d_mode_(h2d_mode),
-    mesh_device_(mesh_device.get()),
-    transfer_stats_(&mesh_device->impl().metal_context().host_transfer_stats()),
-    rank_owns_endpoint_(rank_owns_host_socket_endpoint(mesh_device.get(), recv_core)) {
-    // Every rank checks the same arguments and takes the same collective answer on the endpoint, so co-owners fail
-    // together. Caller L1 is checked against the worker allocator, so a service core is refused even where the
-    // allocating constructors accept one (TT_METAL_SOCKET_COOWNERS_MIRROR).
-    validate_external_l1(*mesh_device, fifo_size_, l1, h2d_mode_);
+    mesh_device_(&mesh_device),
+    transfer_stats_(&mesh_device.impl().metal_context().host_transfer_stats()),
+    rank_owns_endpoint_(rank_owns_host_socket_endpoint(&mesh_device, recv_core)) {
+    TT_FATAL(fifo_size_ > 0 && fifo_size_ % pcie_alignment_ == 0, "FIFO size must be non-zero and PCIe-aligned.");
+    // Every rank takes the same collective answer on the endpoint, so co-owners fail together. The buffer comes from
+    // the worker allocator, so a service core is refused even where the allocating constructors accept one
+    // (TT_METAL_SOCKET_COOWNERS_MIRROR).
     TT_FATAL(
-        !host_socket_endpoint_is_service_core(*mesh_device, recv_core_),
-        "External-L1 H2D sockets need a worker core; ({}, {}) is a claimed service core.",
+        !host_socket_endpoint_is_service_core(mesh_device, recv_core_),
+        "H2D sockets in a caller's L1 buffer need a worker core; ({}, {}) is a claimed service core.",
         recv_core_.core_coord.x,
         recv_core_.core_coord.y);
-
-    config_buffer_address_ = l1.config_buffer_address;
+    // After the collective check: only the rank owning recv_core can find a buffer missing on its chip.
+    config_buffer_address_ = static_cast<uint32_t>(host_socket_l1_region_address(
+        mesh_device,
+        recv_core_,
+        l1_buffer,
+        l1_offset,
+        H2DSocket::required_l1_size(mesh_device, fifo_size_, h2d_mode_)));
+    const uint32_t l1_alignment = mesh_device.impl().metal_env().get_hal().get_alignment(HalMemType::L1);
     // DEVICE_PULL keeps the FIFO in pinned host memory and, as in the allocating constructor, offsets from 0.
-    aligned_data_buf_start_ = h2d_mode_ == H2DMode::HOST_PUSH ? l1.data_fifo_address : 0;
+    aligned_data_buf_start_ =
+        h2d_mode_ == H2DMode::HOST_PUSH
+            ? tt::align(config_buffer_address_ + receiver_config_size(l1_alignment), pcie_alignment_)
+            : 0;
     if (!rank_owns_endpoint_) {
         return;
     }
-    init_owner_endpoint(mesh_device);
+    init_owner_endpoint(mesh_device.shared_from_this());
 }
 
 H2DSocketImpl::H2DSocketImpl(
@@ -1203,15 +1155,18 @@ H2DSocket::H2DSocket(
         mesh_device, recv_core, fifo_size, config_l1_local_addr, data_l1_local_addr, dram_l1_noc_offset)) {}
 
 H2DSocket::H2DSocket(
-    const std::shared_ptr<MeshDevice>& mesh_device,
+    MeshDevice& mesh_device,
     const MeshCoreCoord& recv_core,
     uint32_t fifo_size,
-    const ExternalL1Buffers& l1,
+    const MeshBuffer& l1_buffer,
+    uint32_t l1_offset,
     H2DMode h2d_mode) :
-    pimpl_(std::make_unique<H2DSocketImpl>(mesh_device, recv_core, fifo_size, l1, h2d_mode)) {}
+    pimpl_(std::make_unique<H2DSocketImpl>(mesh_device, recv_core, fifo_size, l1_buffer, l1_offset, h2d_mode)) {}
 
-uint32_t H2DSocket::required_config_buffer_size(uint32_t l1_alignment) {
-    return tt::align(static_cast<uint32_t>(sizeof(receiver_socket_md)), l1_alignment);
+uint32_t H2DSocket::required_l1_size(const MeshDevice& mesh_device, uint32_t fifo_size, H2DMode h2d_mode) {
+    const auto& hal = mesh_device.impl().metal_env().get_hal();
+    const uint32_t config_size = receiver_config_size(hal.get_alignment(HalMemType::L1));
+    return h2d_mode == H2DMode::HOST_PUSH ? config_size + hal.get_alignment(HalMemType::HOST) + fifo_size : config_size;
 }
 
 // Out of line so the unique_ptr<H2DSocketImpl> destructor sees the complete type.

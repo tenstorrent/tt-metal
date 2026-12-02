@@ -34,7 +34,6 @@
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/experimental/sockets/h2d_socket.hpp>
 #include <tt-metalium/experimental/sockets/d2h_socket.hpp>
-#include <tt-metalium/utils/math.hpp>
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/buffers/d2h_socket_internal.hpp"
@@ -97,22 +96,13 @@ void run_launcher(
     std::string d2h_socket_id = fmt::format("test_d2h_xproc_{}", socket_id_suffix);
 
     // Declared before the socket so the reserved L1 outlives it.
-    std::shared_ptr<MeshBuffer> h2d_config_l1;
-    std::shared_ptr<MeshBuffer> h2d_fifo_l1;
+    std::shared_ptr<MeshBuffer> h2d_l1;
     std::unique_ptr<H2DSocket> h2d_socket_owner;
     if (external_l1) {
-        const auto& hal = MetalContext::instance().hal();
-        const uint32_t pcie_alignment = hal.get_alignment(HalMemType::HOST);
-        const uint32_t config_size = H2DSocket::required_config_buffer_size(hal.get_alignment(HalMemType::L1));
-        h2d_config_l1 = reserve_socket_core_l1(mesh_device, config_size);
-        h2d_fifo_l1 = reserve_socket_core_l1(mesh_device, cfg.fifo_size + pcie_alignment);
-        const H2DSocket::ExternalL1Buffers l1{
-            .config_buffer_address = static_cast<uint32_t>(h2d_config_l1->address()),
-            .config_buffer_size = config_size,
-            .data_fifo_address = tt::align(static_cast<uint32_t>(h2d_fifo_l1->address()), pcie_alignment),
-            .data_fifo_size = static_cast<uint32_t>(cfg.fifo_size),
-        };
-        h2d_socket_owner = std::make_unique<H2DSocket>(mesh_device, socket_core, cfg.fifo_size, l1, h2d_mode);
+        h2d_l1 =
+            reserve_socket_core_l1(mesh_device, H2DSocket::required_l1_size(*mesh_device, cfg.fifo_size, h2d_mode));
+        h2d_socket_owner =
+            std::make_unique<H2DSocket>(*mesh_device, socket_core, cfg.fifo_size, *h2d_l1, /*l1_offset=*/0, h2d_mode);
     } else {
         h2d_socket_owner =
             std::make_unique<H2DSocket>(mesh_device, socket_core, BufferType::L1, cfg.fifo_size, h2d_mode);

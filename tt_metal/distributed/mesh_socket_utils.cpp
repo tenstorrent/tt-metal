@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <cstdlib>
 #include <string_view>
 #include <tt_stl/fmt.hpp>
@@ -60,6 +61,55 @@ bool rank_owns_host_socket_endpoint(const MeshDevice* mesh_device, const MeshCor
 
 void validate_host_socket_access(bool rank_owns_endpoint, const MeshCoreCoord& endpoint) {
     TT_FATAL(rank_owns_endpoint, "Host socket I/O requires the rank owning endpoint {}.", endpoint.device_coord);
+}
+
+DeviceAddr host_socket_l1_region_address(
+    const MeshDevice& mesh_device,
+    const MeshCoreCoord& endpoint,
+    const MeshBuffer& buffer,
+    uint32_t offset,
+    uint32_t size) {
+    TT_FATAL(buffer.is_allocated(), "A host socket's L1 buffer must be allocated.");
+    TT_FATAL(buffer.device() == &mesh_device, "A host socket's L1 buffer must be on the socket's mesh device.");
+    const auto& local_config = buffer.device_local_config();
+    TT_FATAL(local_config.buffer_type == BufferType::L1, "A host socket's buffer must be in L1.");
+    const auto& sharding = local_config.sharding_args;
+    bool on_core = false;
+    if (const auto& spec = sharding.buffer_distribution_spec()) {
+        const auto& cores = spec->cores_with_data();
+        on_core = std::find(cores.begin(), cores.end(), endpoint.core_coord) != cores.end();
+    } else if (const auto& spec = sharding.shard_spec()) {
+        on_core = spec->grid().contains(endpoint.core_coord);
+    }
+    TT_FATAL(
+        is_sharded(sharding.buffer_layout()) && on_core,
+        "A host socket's L1 buffer must be sharded with a shard on the socket's core ({}, {}).",
+        endpoint.core_coord.x,
+        endpoint.core_coord.y);
+    const uint32_t l1_alignment = mesh_device.impl().metal_env().get_hal().get_alignment(HalMemType::L1);
+    TT_FATAL(offset % l1_alignment == 0, "Host socket offset {} in its L1 buffer must be L1-aligned.", offset);
+    const DeviceAddr shard_size = buffer.aligned_size_per_bank();
+    TT_FATAL(
+        static_cast<DeviceAddr>(offset) + size <= shard_size,
+        "Host socket region [{}, {}) does not fit the {} B shard of its L1 buffer.",
+        offset,
+        static_cast<DeviceAddr>(offset) + size,
+        shard_size);
+    if (!mesh_device.is_local(endpoint.device_coord)) {
+        return buffer.address() + offset;
+    }
+
+    // A per-core buffer places each chip's shard on its own, so read the endpoint chip's.
+    const Buffer& device_buffer = *buffer.get_device_buffer(endpoint.device_coord);
+    TT_FATAL(
+        experimental::per_core_allocation::is_per_core_allocation(device_buffer) ==
+            experimental::per_core_allocation::is_per_core_allocation(buffer),
+        "A host socket's L1 buffer has no allocation on device {}.",
+        endpoint.device_coord);
+    const DeviceAddr address =
+        experimental::per_core_allocation::get_shard_base_address(device_buffer, endpoint.core_coord) + offset;
+    TT_FATAL(address % l1_alignment == 0, "Host socket address 0x{:x} must be L1-aligned.", address);
+    return address;
 }
 
 namespace {

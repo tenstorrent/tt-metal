@@ -23,7 +23,6 @@
 #include <tt-metalium/experimental/pinned_memory.hpp>
 #include <tt-metalium/experimental/sockets/d2h_socket.hpp>
 #include <tt-metalium/experimental/sockets/h2d_socket.hpp>
-#include <tt-metalium/utils/math.hpp>
 #include "tt_metal/distributed/mesh_device_impl.hpp"
 #include "tt_metal/distributed/dummy_mesh_command_queue.hpp"
 
@@ -294,34 +293,23 @@ TEST_F(BigMeshDualRankTest2x4, HostSocketsInCallerL1OnEveryRank) {
         GTEST_SKIP() << "No chip of the mesh can pin host memory to its own PCIe link";
     }
 
-    const auto& hal = MetalContext::instance().hal();
-    const uint32_t l1_alignment = hal.get_alignment(HalMemType::L1);
-    const uint32_t pcie_alignment = hal.get_alignment(HalMemType::HOST);
     const CoreCoord core{0, 0};
     const uint32_t fifo_size = 1024;
     const uint32_t page_size = 256;
-    // One-core regions on every chip, allocated but never written.
-    auto reserve = [&](uint32_t size) {
-        const DeviceLocalBufferConfig local_config{
-            .page_size = size,
-            .buffer_type = BufferType::L1,
-            .sharding_args = BufferShardingArgs(
-                ShardSpecBuffer(CoreRangeSet(core), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1}),
-                TensorMemoryLayout::HEIGHT_SHARDED),
-            .bottom_up = false,
-        };
-        return MeshBuffer::create(ReplicatedBufferConfig{.size = size}, local_config, mesh_device_.get());
+    // One one-core buffer on every chip, allocated but never written: the D2H config buffer at offset 0, the H2D
+    // socket after it.
+    const uint32_t h2d_offset =
+        D2HSocket::required_config_buffer_size(MetalContext::instance().hal().get_alignment(HalMemType::L1));
+    const uint32_t size = h2d_offset + H2DSocket::required_l1_size(*mesh_device_, fifo_size, H2DMode::HOST_PUSH);
+    const DeviceLocalBufferConfig local_config{
+        .page_size = size,
+        .buffer_type = BufferType::L1,
+        .sharding_args = BufferShardingArgs(
+            ShardSpecBuffer(CoreRangeSet(core), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1}),
+            TensorMemoryLayout::HEIGHT_SHARDED),
+        .bottom_up = false,
     };
-    auto d2h_config = reserve(D2HSocket::required_config_buffer_size(l1_alignment));
-    const uint32_t h2d_config_size = H2DSocket::required_config_buffer_size(l1_alignment);
-    auto h2d_config = reserve(h2d_config_size);
-    auto h2d_fifo = reserve(fifo_size + pcie_alignment);
-    const H2DSocket::ExternalL1Buffers h2d_l1{
-        .config_buffer_address = static_cast<uint32_t>(h2d_config->address()),
-        .config_buffer_size = h2d_config_size,
-        .data_fifo_address = tt::align(static_cast<uint32_t>(h2d_fifo->address()), pcie_alignment),
-        .data_fifo_size = fifo_size,
-    };
+    const auto l1 = MeshBuffer::create(ReplicatedBufferConfig{.size = size}, local_config, mesh_device_.get());
     std::vector<uint32_t> page(page_size / sizeof(uint32_t), 0);
 
     int remote_endpoints = 0;
@@ -333,20 +321,17 @@ TEST_F(BigMeshDualRankTest2x4, HostSocketsInCallerL1OnEveryRank) {
         // A failed construction is recorded, not thrown: the H2D constructor's shared-mesh check is collective, so a
         // rank leaving the loop early would leave the other waiting in it.
         std::optional<D2HSocket> d2h;
-        EXPECT_NO_THROW(d2h.emplace(
-            mesh_device_,
-            endpoint,
-            fifo_size,
-            D2HSocket::ExternalConfigBuffer{.address = static_cast<uint32_t>(d2h_config->address())},
-            D2HSocket::ProcessScope::InProcess))
+        EXPECT_NO_THROW(
+            d2h.emplace(*mesh_device_, endpoint, fifo_size, *l1, /*l1_offset=*/0, D2HSocket::ProcessScope::InProcess))
             << "at " << coord;
         std::optional<H2DSocket> h2d;
-        EXPECT_NO_THROW(h2d.emplace(mesh_device_, endpoint, fifo_size, h2d_l1, H2DMode::HOST_PUSH)) << "at " << coord;
+        EXPECT_NO_THROW(h2d.emplace(*mesh_device_, endpoint, fifo_size, *l1, h2d_offset, H2DMode::HOST_PUSH))
+            << "at " << coord;
         if (!d2h || !h2d) {
             continue;
         }
-        EXPECT_EQ(d2h->get_config_buffer_address(), d2h_config->address());
-        EXPECT_EQ(h2d->get_config_buffer_address(), h2d_l1.config_buffer_address);
+        EXPECT_EQ(d2h->get_config_buffer_address(), l1->address());
+        EXPECT_EQ(h2d->get_config_buffer_address(), l1->address() + h2d_offset);
         d2h->set_page_size(page_size);
         h2d->set_page_size(page_size);
         if (!owner) {
