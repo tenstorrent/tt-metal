@@ -66,6 +66,99 @@ def sumsq(x: ttnn.Tensor) -> ttnn.Tensor:
     return ttnn.sum(ttnn.multiply(x, x), dim=-1, keepdim=True)
 
 
+# Matmul blockings (stage 4; lossless: the same fidelity, dtypes and fp32 accumulation, only the blocking and core
+# grid change). "narrow" (output <= 4 tiles wide: the mHC projection, head gate, RoPE rotation): a 1D matmul with the
+# rows split over all cores and long K blocks (ttnn's auto config takes K 2 tiles at a time or leaves most cores
+# idle). "wide" (the other linears): ttnn's 2D multicast with K blocks of up to 8 tiles (tt_dit's minimal_matmul
+# on 11x10 was 5-40 % slower than ttnn's auto config here, profile 250111).
+# MAGI2_MM=0 (ttnn's auto configs), narrow, wide, or 1 (both, default); `MM` is toggled by the pass test's A/B.
+_MM_ENV = os.environ.get("MAGI2_MM", "1")
+MM = {"narrow": _MM_ENV in ("1", "narrow"), "wide": _MM_ENV in ("1", "wide")}
+_MM_BAD: set = set()  # shapes a config was rejected for (auto config from then on)
+_TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088}
+_NARROW_L1 = 640 << 10  # CB budget per core of a narrow config
+
+
+def _narrow_config(x: ttnn.Tensor, w: ttnn.Tensor, dtype):
+    """1D config splitting the rows (all batches of x) over the cores, in1 multicast, the longest K block (<= 32
+    tiles) that fits `_NARROW_L1`."""
+    xs = list(x.padded_shape)
+    k, n = xs[-1] // TILE, list(w.padded_shape)[-1] // TILE
+    m = math.prod(xs[:-1]) // TILE
+    g = x.device().compute_with_storage_grid_size()
+    pm = -(-m // (g.x * g.y))
+    t0, t1 = _TILE_BYTES.get(x.dtype), _TILE_BYTES.get(w.dtype)
+    if t0 is None or t1 is None:
+        return None
+    t_out = _TILE_BYTES.get(dtype, 4096)
+    kb = next((b for b in range(min(k, 32), 0, -1)
+               if k % b == 0 and 2 * b * (pm * t0 + n * t1) + pm * n * (2 * t_out + 4096) <= _NARROW_L1), None)  # fmt: skip
+    if kb is None:
+        return None
+    sw = max(d for d in range(1, min(n, 4) + 1) if n % d == 0)
+    sh = max(d for d in range(1, 4 // sw + 1) if pm % d == 0)
+    return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(g.x, g.y), in0_block_w=kb, out_subblock_h=sh,
+        out_subblock_w=sw, per_core_M=pm, per_core_N=n, fuse_batch=True, fused_activation=None, mcast_in0=False,
+    )  # fmt: skip
+
+
+def _wide_config(x: ttnn.Tensor, w: ttnn.Tensor, dtype):
+    """2D multicast config on the full grid (rows of cores split M, columns split N) with K blocks of up to 8 tiles
+    (ttnn's auto config uses K / grid-x tiles, 1-2 for the K 320 / 768 / 960 linears)."""
+    xs = list(x.padded_shape)
+    if any(d != 1 for d in xs[:-2]):
+        return None
+    k, n, m = xs[-1] // TILE, list(w.padded_shape)[-1] // TILE, xs[-2] // TILE
+    g = x.device().compute_with_storage_grid_size()
+    pm, pn = -(-m // g.y), -(-n // g.x)
+    # a per-core N that is a multiple of 4 (or 2) allows 1 x 4 (1 x 2) output subblocks: worth up to 25 % idle columns
+    pn = next(c for c in (-(-pn // 4) * 4, -(-pn // 2) * 2, pn) if 4 * c <= 5 * pn)
+    t0, t1 = _TILE_BYTES.get(x.dtype), _TILE_BYTES.get(w.dtype)
+    if t0 is None or t1 is None:
+        return None
+    t_out = _TILE_BYTES.get(dtype, 4096)
+    kb = next((b for b in range(min(k, 8), 0, -1)
+               if k % b == 0 and 2 * b * (pm * t0 + pn * t1) + pm * pn * (2 * t_out + 4096) <= 1100 << 10), None)  # fmt: skip
+    if kb is None:
+        return None
+    best = (1, 1)
+    for h in range(1, 5):
+        for sw in range(1, 5):
+            if h * sw <= 4 and pm % h == 0 and pn % sw == 0 and (h == 1 or sw == pn) and h * sw > best[0] * best[1]:
+                best = (h, sw)
+    return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(g.x, g.y), in0_block_w=kb, out_subblock_h=best[0],
+        out_subblock_w=best[1], per_core_M=pm, per_core_N=pn, transpose_mcast=False, fused_activation=None,
+    )  # fmt: skip
+
+
+def matmul(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype, bias: ttnn.Tensor | None = None) -> ttnn.Tensor:
+    """x @ w (+ bias) with the `MM` blockings where they apply, else ttnn's auto config (same math either way)."""
+    xs, ws = list(x.padded_shape), list(w.padded_shape)
+    n_t = ws[-1] // TILE
+    w_flat = all(d == 1 for d in ws[:-2])
+    if bias is None and w_flat and x.layout == ttnn.TILE_LAYOUT and not x.memory_config().is_sharded():
+        kind = "narrow" if n_t <= 4 else "wide"
+        key = (kind, tuple(xs), tuple(ws), x.dtype, w.dtype, dtype)
+        if MM[kind] and key not in _MM_BAD:
+            try:
+                if kind == "narrow":
+                    cfg = _narrow_config(x, w, dtype)
+                    if cfg is not None:
+                        return ttnn.matmul(x, w, program_config=cfg, dtype=dtype, compute_kernel_config=compute)
+                else:
+                    cfg = _wide_config(x, w, dtype)
+                    if cfg is not None:
+                        return ttnn.matmul(x, w, program_config=cfg, dtype=dtype, compute_kernel_config=compute)
+            except Exception as e:  # noqa: BLE001 - any rejection: ttnn's auto config for this shape from then on
+                _MM_BAD.add(key)
+                logger.warning(f"{kind} matmul config rejected for {key}: {e}")
+    if bias is None:
+        return ttnn.matmul(x, w, dtype=dtype, compute_kernel_config=compute)
+    return ttnn.linear(x, w, bias=bias, dtype=dtype, compute_kernel_config=compute)
+
+
 def hifi4(device) -> ttnn.DeviceComputeKernelConfig:
     return ttnn.init_device_compute_kernel_config(
         device.arch(),
@@ -412,13 +505,12 @@ class MagiLinear(Module):
                     _eltwise_failed("mask_kcat", e)
             if xc is None:
                 xc = ttnn.concat([ttnn.multiply(x, mb) for mb in masks.bf16], dim=-1)
-            y = ttnn.linear(xc, self._kcat_weight() if weight is None else weight,
-                            compute_kernel_config=self.compute, dtype=dtype)  # fmt: skip
+            y = matmul(xc, self._kcat_weight() if weight is None else weight, compute=self.compute, dtype=dtype)
             ttnn.deallocate(xc)
             return y
-        y = ttnn.linear(x, self.weight.data if weight is None else weight,
-                        bias=self.bias.data if self.bias is not None else None,
-                        compute_kernel_config=self.compute, dtype=dtype if self.num_modality == 1 else ttnn.float32)  # fmt: skip
+        y = matmul(x, self.weight.data if weight is None else weight,
+                   bias=self.bias.data if self.bias is not None else None,
+                   compute=self.compute, dtype=dtype if self.num_modality == 1 else ttnn.float32)  # fmt: skip
         if self.num_modality == 1:
             return y
         n = self.local_out
@@ -538,12 +630,12 @@ class PartialRope:
 
     def __call__(self, x: ttnn.Tensor) -> ttnn.Tensor:
         """x [1, H, R, D] fp32 -> fp32."""
-        rotated = ttnn.matmul(x, self.rot, dtype=ttnn.float32, compute_kernel_config=self.compute)
+        rotated = matmul(x, self.rot, dtype=ttnn.float32, compute=self.compute)
         return ttnn.add(ttnn.multiply(x, self.cos), ttnn.multiply(rotated, self.sin))
 
     def apply(self, x: ttnn.Tensor, *, dtype=ttnn.float32) -> ttnn.Tensor:
         """`__call__` rounded to `dtype` in its last op."""
-        rotated = ttnn.matmul(x, self.rot, dtype=ttnn.float32, compute_kernel_config=self.compute)
+        rotated = matmul(x, self.rot, dtype=ttnn.float32, compute=self.compute)
         return ttnn.add(ttnn.multiply(x, self.cos), ttnn.multiply(rotated, self.sin), dtype=dtype)
 
     @classmethod
