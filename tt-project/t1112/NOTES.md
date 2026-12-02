@@ -17,6 +17,9 @@ Times are PST (America/Los_Angeles). Results folder: `/home/smarton/fasth3/priva
   (the export's exit code), `post-<label>.log`, `gate.passed`.
 - The sweep-first gate: passed 16:47 PST, task #1109's job 016 (label s010) was in the blx04 queue since 16:39 PST.
   `fasth3-blx04-locked-run` refuses our submit while two FastH3 jobs wait; the chain retries every 60 s.
+- The sweep goes first between our jobs too: before each later submit `run1112.sh ... check` waits until a job of
+  task #1109 is queued, running or was submitted after our last job (or 30 minutes passed: then it submits and says so
+  in a note). It records what it saw in `gate.after-<our job id>`.
 - Job cap: 4 started jobs over the whole task (3 + one retry), counted in `chain1112.ran`. 600 s each, preemptable.
 
 ## What the chain does
