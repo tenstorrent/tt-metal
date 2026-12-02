@@ -158,6 +158,7 @@ enum class EnvVarID {
     TT_METAL_PROFILE_PERF_COUNTERS,                // Enable Performance Counter profiling
     TT_METAL_PROFILE_DRAM_COUNTERS,                // Measure DRAM traffic per program from the DRAM tile counters
     TT_METAL_PROFILE_DRAM_CONTROLLER,              // Also read the memory controller activity monitor per program
+    TT_METAL_PROFILE_ETH_COUNTERS,                 // Measure ethernet link traffic from the queue and link counters
     TT_METAL_PROFILE_RISCV_PMC,                    // Enable RISC-V baby-core HPM counters
     TT_METAL_PROFILE_RISCV_PMC_DM,                 // Event selects of the Quasar data-movement cores
     TT_METAL_PROFILE_NOC_COUNTERS,                 // Per-launch NoC interface event counters
@@ -1372,6 +1373,19 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         case EnvVarID::TT_METAL_PROFILE_DRAM_CONTROLLER:
             this->profiler_dram_controller_enabled = parse_capture_flag("TT_METAL_PROFILE_DRAM_CONTROLLER", value);
             break;
+
+        // TT_METAL_PROFILE_ETH_COUNTERS
+        // Ethernet link counters per slow-dispatch program and per run; "raw" skips the idle rate measurement.
+        // See tt_metal/tt-llk/docs/performance_counters/eth_counters.md.
+        // Usage: export TT_METAL_PROFILE_ETH_COUNTERS=1
+        case EnvVarID::TT_METAL_PROFILE_ETH_COUNTERS: {
+            parse_capture_option(
+                "TT_METAL_PROFILE_ETH_COUNTERS",
+                value,
+                this->profiler_eth_counters_enabled,
+                this->profiler_eth_counters_calibrate);
+            break;
+        }
 
         // TT_METAL_PROFILE_RISCV_PMC
         // RISC-V performance monitor of the cores that carry one: BRISC, NCRISC, TRISC0/1/2 and active ethernet

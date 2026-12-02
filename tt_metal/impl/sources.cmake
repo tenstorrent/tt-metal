@@ -132,6 +132,8 @@ set(IMPL_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/profiler/dram_controller.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/profiler/dram_counters.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/profiler/host_capture.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/profiler/eth_counters.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/profiler/eth_counters_blackhole_firmware.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/profiler/profiler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/profiler/tt_metal_profiler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/profiler/profiler_analysis.cpp
