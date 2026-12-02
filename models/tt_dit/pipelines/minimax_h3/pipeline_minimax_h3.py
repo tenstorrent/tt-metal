@@ -833,16 +833,6 @@ def _skip_decode_warm() -> bool:
     return os.environ.get("MINIMAX_H3_WARMUP_SKIP_DECODE_WARM", "0") == "1"
 
 
-_VAE_ENCODER_BF16_ENV = "H3_VAE_ENCODER_BF16"
-
-
-def _vae_encoder_dtype() -> ttnn.DataType:
-    """The VAE encoder's compute dtype: float32, the checkpoint's own precision. In bfloat16 (HiFi2 convs) the
-    latent of a start picture comes back at gain 0.9865 against the float32 encode, so the clip opens with less
-    contrast than its picture and chained clips compound the loss. H3_VAE_ENCODER_BF16=1 builds it in bfloat16."""
-    return ttnn.bfloat16 if os.environ.get(_VAE_ENCODER_BF16_ENV, "0") == "1" else ttnn.float32
-
-
 def _is_host_rank() -> bool:
     return not ttnn.using_distributed_env() or int(ttnn.distributed_context_get_rank()) == 0
 
@@ -1225,7 +1215,7 @@ class MiniMaxH3Pipeline:
             mesh_device=self.mesh_device,
             weight_loader=self._cache_submodel,
             ccl_manager=self.vae_ccl_manager,
-            dtype=_vae_encoder_dtype(),  # the encoder's alone: the decoder has no dtype choice
+            dtype=ttnn.bfloat16,
             device_stitch=yuv,
             pixel_denorm=(MINIMAX_H3_PIXEL_MEAN, MINIMAX_H3_PIXEL_STD) if unit_pixels else None,
             pixel_norm=(MINIMAX_H3_PIXEL_MEAN, MINIMAX_H3_PIXEL_STD),
