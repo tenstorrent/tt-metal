@@ -123,23 +123,17 @@ EROS_MAX_V1_TURBO = "3b00e4c4ffc1176d81f07b8ff9e317ed82676bf7adbc36359b99a064c6e
 #: served as `v1tm` at whatever strength its LoRA was fused in, so a file of that stem with other weights runs dense
 #: with `H3_SOL_ATTN` unset until it is listed; `H3_SOL_ATTN=1` runs it with the stem's preset. The 0.25 fuse is
 #: listed under both names it may be served by.
-#: Turbo itself (`v1t`) lists no weights, so on a t2va pipeline it runs dense with `H3_SOL_ATTN` unset: on a 10 s
-#: start-frame clip at 1344x768 (one scene, one seed) two windows of the still background change 0.90 and 0.65 grey
-#: levels from frame to frame with Sol-Attn against 0.59 and 0.42 dense at 8 forwards, and 0.90 and 0.60 against 0.58
-#: and 0.38 at 6, and crops read blind agree. Its reference jobs keep their `SOL_DEFAULT_ON_REF` entry.
+#: The low-step ErosMax file (`v1t`) lists no weights, so on a t2va pipeline it runs dense with `H3_SOL_ATTN` unset:
+#: on the one start-frame clip it was judged on, Sol-Attn made the still background flicker more than dense did. Its
+#: reference jobs keep their `SOL_DEFAULT_ON_REF` entry.
 _MYSTIC_FUSES = (EROS_MAX_V1_TURBO_MYSTIC, EROS_MAX_V1_TURBO_MYSTIC_025)
 SOL_DEFAULT_ON_WEIGHTS = {"v1t": (), "v1tm": _MYSTIC_FUSES, "v1tm025": _MYSTIC_FUSES}
 
-#: File stems of pruned checkpoints that leave the pruned speed defaults (the BALANCED all-gather pins and the LoFi
-#: to_qkv, FF up and ring attention matmuls) unless their flags ask. Turbo (`v1t`): fed the start and step noise of
-#: ComfyUI's own fp32 run of the file (one scene, one seed, 448x256, 8 LCM forwards), the device's first forward
-#: matches that run at PCC 0.9947 and its final latent at 0.9987 without them, against 0.952 and 0.688 with them.
-#: The 50-step builds (`v1n`, and `v1nm` and `v1nm025` with the MysticXXX LoRA fused in) are the full-steps baseline the
-#: low-step files are judged against. On 10 s clips at 1344x768 from the same start noise (two scenes, one seed each,
-#: frames and crops read, not watched in motion) a start-frame clip keeps 0.79-0.86 (`v1n`) and 0.74-0.84 (`v1nm025`)
-#: of its start picture's sharpness without them, against 0.69-0.80 and 0.65-0.78 with them, and a seated woman's face
-#: `v1nm025` smudges with them has eyes, nose and mouth without them. Of the four, the ring attention matmul alone
-#: brings that face back; the pins alone and the FF up alone do not. `v1nm` was not rendered: it goes with its base.
+#: Pruned checkpoints, matched by file stem (not by weights), that drop the pruned speed defaults (the BALANCED
+#: all-gather pins and the LoFi to_qkv, FF up and ring attention matmuls) unless their flags ask: the low-step ErosMax
+#: file (`v1t`), which with them drifts from ComfyUI's own fp32 run of the file, and the 50-step builds (`v1n`, and
+#: `v1nm` and `v1nm025` with the MysticXXX LoRA fused in), the full-steps baseline the low-step files are judged
+#: against.
 PRUNED_SPEED_DEFAULTS_OFF = ("v1t", "v1n", "v1nm", "v1nm025")
 
 #: The default on a ref2va pipeline, which serves text, image and reference jobs: per weights, the longest clip
