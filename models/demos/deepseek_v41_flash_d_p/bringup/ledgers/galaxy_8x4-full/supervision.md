@@ -1532,10 +1532,12 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   it is slow; queued IX.2 (decided, owner silent): the bulk selective fetch with device-side requests and an id remap,
   measured at 4x2k / 4x1792s / 8x1k 262k-1M, bit-identical. Started without the node reset (leak ~67 GiB): pause at a
   boundary past ~75 GiB.
-- 09:3x OWNER on bounded replay: keep the default (no stateless default); ALWAYS measure both steady and resumed in every
+- 09:2x OWNER on bounded replay: keep the default (no stateless default); ALWAYS measure both steady and resumed in every
   ladder (skill + note); add the stateless gate test: ST.1 queued after IX.2 (pending/ST.1.yaml). tt-d-gen check (main
   via the GitHub API; the local fetch of /scratch/$USER/tt-d-gen failed with a broken pack): the engine knows
   is_last_chunk (prefill_writer.cpp: i + 1 >= n_chunks; reader ships snapshot configs only with a recurrent model's
   last chunk, prefill_reader.cpp:235) but PrefillInjectDescriptor (slot, tokens, [lo, hi), MTP lookahead, media) does not
   pass it to the model; our adapter treats every chunk as not-last (DECODER_SKIP=decode) and writes every layer's
   snapshot every chunk. Passing is_last to the runner is a small tt-d-gen change: offered to draft the ask.
+- 09:3x Research (agent, web; owner asked): DeepSeek's serving stack is DeepInfer (github.com/deepseek-ai/DeepInfer 68f0edbe; DSpark = their speculative drafter). Bounded replay is NOT per chunk: encoder replay only when the SWA KV is missing after a prefix-cache hit (back off one 128 block); decoder replay of the prompt's last 140 tokens; preemption recomputes from 0; P->D ships the window. Same-slot: each request owns a state slot (ring of 134 = 128 + 6 backtracking) for its life; chunks read the previous 128 positions from it; validity = slot assigned + per-sequence swa_valid_start (rows below zeroed and masked). Last chunk computed by the engine (seqlen_k >= prompt len); only the last chunk stores the window snapshot. Matches our default (carry on steady, replay on repopulation) and supports passing is_last_chunk to the model. Sources: DeepInfer doc/inference_deployment_qa.md, csrc/engine/*, arXiv 2609.19969 s3.2.
+- 09:4x OWNER: push both branches (fast-forwards: batching +34, model_bringup +2; IX.2's uncommitted work in progress stays local).
