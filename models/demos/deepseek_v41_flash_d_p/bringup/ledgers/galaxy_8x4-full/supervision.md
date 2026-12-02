@@ -1742,3 +1742,10 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   cleanup", "the C++ cleanup", "the 8192 / batching check", "the final verification"), never bare aliases like
   CU.2P; an id only next to its description. TODO at the CU.2P pause: add this to
   models/demos/common/bringup/skill/bringup/SKILL.md ("Report briefly" paragraph).
+
+## 22:25 UTC: Python cleanup passed; queued additions applied at its stop
+- Python cleanup (CU.1) passed: bit-identical vs the converged branch at 5120, deterministic, contract clean; committed e8da7893f86 (90 files, -13.6k lines).
+- It stopped only because my two pending patch files (created while it ran) counted as "outside its paths". Used this stop as the planned pause instead of waiting for the C++ cleanup's check: applied both (VF.4 gets the single 8192 ladder; the standalone-DeepSeek step MN.1 + its 8192/batching check MN.1P queued, VF.1 now waits on them), validate clean, released the test_cache_starts update (FIX.48). Patch scripts moved to results/applied_patches/.
+- Framework item: overseer files created under the ledger dir while an agent runs are blamed on the agent (see memory rule: queue such edits outside the ledger dir next time).
+- SKILL.md: added the owner's plain-words status rule.
+- Host RAM available 299 GB. Resuming --until VF.4.

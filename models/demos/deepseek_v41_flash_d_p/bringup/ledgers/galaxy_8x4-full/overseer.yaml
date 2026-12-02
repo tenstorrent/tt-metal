@@ -1219,6 +1219,13 @@ notes:
   text: 'OWNER 2026-12-02: every perf ladder, A/B and report table reports BOTH paths for every case: steady (the carry
     path) and resumed (the 128-row bounded replay with global_write_start). Never measure or quote one without the other.
     Stateless is NOT the default (do not change it).'
+- id: OV-116
+  tasks:
+  - VF.1
+  status: open
+  t: '2026-12-02T20:55:10'
+  text: 'The overseer stopped attempt 1 (fix): VF.1 is gate-only (paths []): a failure goes to the overseer for diagnosis,
+    not to a fix agent'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
@@ -2123,6 +2130,31 @@ fixes:
   - IX.2#test_no_rebuild
   - IX.2#test_packed_walls
   placed: '2026-12-02T11:56:17'
+- id: FIX.48
+  title: 'OWNER 2026-12-02 (approved): update the frozen contract test test_cache_starts for the 8x4 snapshot window (WINDOW_KV_KEEP=snapshot128)'
+  gate:
+  - VF.1
+  status: queued
+  t: '2026-12-02T21:48:58'
+  text: 'OWNER APPROVED editing this frozen test (2026-12-02). Diagnosis: results/analysis_20261202/cache_starts_diag.md.
+    The 8x4 default serves a 128-row window snapshot [cap-128, cap); the test reads the 192-row ring via state.served(...)[''0_window_kv'']
+    (tt/model.py to_host) and applies per-position rules (rows below start unchanged, all rows vs golden, the pulled-back
+    rewrite) to a ring that evicts by design; it went stale at P.42 (09295c85752), which updated test_adapter_acks / test_kv_layout
+    / test_runner_contract but not this test or parts.py. CHANGE: for a window config with snapshot=True (caches.py), log
+    the three per-position window rules as n/a (as test_runner_contract.py ~line 361 does) and instead, after every turn,
+    compare the served snapshot (snapshot_host(), C.snapshot_failures(..., C.snapshot_cap(end), ...)); optionally check
+    the ring''s last min(192, end-start) rows vs the golden. Leave the compressed KV and index K rules exactly as they are
+    (they keep every position and passed). parts.check_turn is shared with xing40_a4b_d_p''s contract tests: keep their
+    behaviour unchanged (branch on the snapshot flag only). Update serving_contract.md line ~61 (it still quotes the seed''s
+    starts). Run only VF.1#test_cache_starts on the device (resident runner); no other device tests.'
+  hold: CU.2P passed (run it on the cleaned tree so VF.1 reuses its result)
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_cache_starts.py
+  - models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/parts.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/serving_contract.md
+  units:
+  - VF.1#test_cache_starts
+  released: '2026-12-02T22:25:30'
 classified:
   L.smoke:
     kind: framework

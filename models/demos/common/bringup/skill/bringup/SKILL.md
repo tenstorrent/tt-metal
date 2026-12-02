@@ -142,6 +142,10 @@ Ask in one message for what you cannot find out yourself, with defaults proposed
 
 ## 4. Supervise the run
 
+**Status in plain words (owner, 2026-12-02).** Every status to the owner names steps by what they do ("the Python
+cleanup", "the 8192 / batching check after the C++ cleanup"), never by bare task ids (CU.2P): the owner may ask in the
+middle of the night and cannot keep aliases in mind.
+
 **Monitor and improve the framework first (owner).** The overseer's most important duty is to monitor and improve the
 framework, not to act as its mouthpiece. When the framework wastes the owner's time (a re-run, a restart, an agent
 attempt that cannot succeed, a stamp that throws away passed work, unrelated tasks running, a missing flag), that is a

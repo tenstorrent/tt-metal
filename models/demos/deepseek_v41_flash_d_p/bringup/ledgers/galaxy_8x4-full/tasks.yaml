@@ -1962,7 +1962,7 @@ tasks:
   device: true
   ab_mode: none
   deps:
-  - CU.2P
+  - MN.1P
   paths: []
   gate:
     cmd: BRINGUP_CHUNK=5120 BRINGUP_RUNG=last scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_ladder.py
@@ -2054,7 +2054,8 @@ tasks:
     details: Gate only, on the committed tree after VF.2. No change expected; a failure goes to the overseer.
 - id: VF.4
   title: 'OWNER 2026-12-02: final verification of the converged branch (4/4, packed 8192, layers 0-20): strict no-rebuild,
-    the packed ladders 4x2k / 4x1792s / 8x1k (steady AND resumed), the deep prompt-leakage sweep (gate only)'
+    the packed ladders 4x2k / 4x1792s / 8x1k (steady AND resumed), the deep prompt-leakage sweep (gate only); the single 8192
+    ladder (steady AND resumed)'
   step: perf
   role: fix
   precheck: true
@@ -2075,7 +2076,11 @@ tasks:
       && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
       DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
       DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile
-      models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_deep_sweep.py
+      models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_deep_sweep.py && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on
+      DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident
+      BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode SKIP_POS=51200,131072,139264,262144,524288,786432,1024000 scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
     metrics:
       no_rebuild_pass_*: == 1
       program_builds_after_warmup_*: == 0
@@ -2083,6 +2088,8 @@ tasks:
       ladder_lanes4x1792s_tok_s_p*: '> 0'
       ladder_lanes8x1k_tok_s_p*: '> 0'
       ladder_lanes*_resumed_wall_ms_p*: '> 0'
+      steady_tok_s_p*: '> 0'
+      resumed_tok_s_p*: '> 0'
   brief:
     prior_work: PK8.2 (strict packed no-rebuild), CL.3 (deep sweep), CL.4 (packed ladders).
     details: Gate only, on the committed tree after VF.3. No change expected; a failure goes to the overseer.
@@ -2279,3 +2286,86 @@ tasks:
   brief:
     prior_work: PK8.2, CU.1P
     details: Gate only, on the tree after CU.2. A failure goes to the overseer.
+- id: MN.1
+  title: 'OWNER 2026-12-02: a standalone DS4.1: its forks and native ops depend on nothing the llk_helper_library branch added
+    (rms_norm: fork-local reduce subset + tilize dataflow helper; mhc_pre: matmul without matmul_block_helpers, as the MoE
+    kernels do; ckv_bfp4_rows: its own packer address modes); helper library and LLK files untouched'
+  step: perf
+  role: fix
+  precheck: false
+  device: true
+  ab_mode: none
+  deps:
+  - CU.2P
+  paths:
+  - ttnn/ttnn/bringup/rms_norm_ttnn
+  - ttnn/ttnn/bringup/mhc_pre_ttnn
+  - ttnn/ttnn/bringup/ckv_bfp4_ttnn
+  - ttnn/cpp/ttnn/operations/ckv_bfp4_rows
+  - ttnn/ttnn/bringup
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MN.1_report.md
+  gate:
+    cmd: BRINGUP_CHUNK=5120 CROSS_LABEL=bt_mn1_5120 CROSS_REF_LABEL=mb_cl1_5120 scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all
+      --no-precompile models/demos/common/bringup/tests/test_determinism.py && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_determinism.py && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/common/bringup/tests/test_contract.py
+    metrics:
+      cross_branch_mismatch_*: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+      determinism_max_abs_diff*: == 0
+      contract_checks_failed*: == 0
+  brief:
+    prior_work: models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/analysis_20261202/kernel_lib_audit.md,
+      models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/analysis_20261202/ds41_true_deps.md (sections
+      on rms_norm, mhc_pre, ckv_bfp4_rows, 4a).
+    details: 'OWNER (binding): DO NOT revert, remove or edit anything of the llk_helper_library branch: ttnn/cpp/ttnn/kernel_lib/*
+      and tt_metal (LLK) files stay exactly as they are. The goal is only that DS4.1''s own code (its ttnn.bringup forks,
+      its native ops, tt/) uses nothing that branch ADDED relative to main (compare with origin/main''s kernel_lib and LLK).
+      (1) rms_norm_ttnn: copy ONLY the reduce functions its kernels really call (the AccumulateViaAdd datapath, the CopySeedSfpuAdd
+      / CopySeedPairs reload, the enum and Accumulate types; ~380 lines) and the tilize_helpers_dataflow pieces it uses into
+      a fork-local header in the fork''s own folder; drop its partial-width branch if DS4.1 never takes it (all widths multiples
+      of 32) rather than copy the dataflow scaler helpers. (2) mhc_pre_ttnn: replace matmul_block_helpers with direct compute-API
+      calls the way the MoE block''s kernels do their matmuls (no helper library); no copy of matmul_block_helpers. (3) ckv_bfp4_rows
+      (native op and the ckv_bfp4_ttnn fork copy): set the packer address modes it needs in its own kernel instead of relying
+      on the branch''s pack-untilize LLK edit (_llk_pack_untilize_configure_addrmod_ and the PACR modes; ckv_bfp4_compute.cpp
+      ~lines 40-80). (4) grep every DS4.1 fork / native op kernel and host file for any other kernel_lib or LLK symbol main
+      lacks; fix the same way or list it with the reason. Everything stays BIT-IDENTICAL (the gate''s cross-branch check:
+      0 diffs; determinism 0); if the mhc_pre rewrite cannot stay bit-identical, stop and report the accuracy and speed numbers
+      for the owner. Owner rules: at most 110 cores run matmul at once; native C++; do not touch the MoE. No fork regression
+      suites on the 8x4 and no single-card device jobs (rule 19); the gate''s model-level checks only. The commit message
+      lists what moved where.'
+- id: MN.1P
+  title: 'OWNER 2026-12-02: standalone DS4.1 check at 8192 / packed: cross-branch 8192, packed fast tier, strict no-rebuild
+    (gate only)'
+  step: perf
+  role: fix
+  precheck: true
+  device: true
+  ab_mode: none
+  deps:
+  - MN.1
+  paths: []
+  gate:
+    cmd: BRINGUP_CHUNK=8192 CROSS_LABEL=bt_mn1_8192 CROSS_REF_LABEL=bt_cv1_8192 scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on
+      DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py
+      && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+    metrics:
+      cross_branch_mismatch_*: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+  brief:
+    prior_work: CU.2P
+    details: Gate only, on the tree after MN.1. A failure goes to the overseer.
