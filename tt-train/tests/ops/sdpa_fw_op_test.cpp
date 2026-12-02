@@ -1805,6 +1805,27 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_DefaultPick) {
     EXPECT_GE(num_work_units(few_seqs, picked_few, kCores), kCores);
     EXPECT_EQ(picked_few.Sk_chunk_t, picked.Sk_chunk_t) << "the K/V step does not depend on the core count";
 
+    // The benchmark's per-chip tensor-parallel rows at S=8192 (one K/V head; Llama-70B TP8 at D=128, Qwen3.8
+    // TP4 at D=256): qWt >= 4 takes four K/V tiles per step instead of eight, and 192 or more pairs keep the
+    // four-row chunks.
+    SDPAForwardShape llama70b_tp8 = tinyllama;
+    llama70b_tp8.q_heads = 8U;
+    llama70b_tp8.kv_heads = 1U;
+    llama70b_tp8.St = 256U;
+    llama70b_tp8.qWt = 4U;
+    llama70b_tp8.vWt = 4U;
+    SDPAForwardShape qwen38_tp4 = llama70b_tp8;
+    qwen38_tp4.q_heads = 6U;
+    qwen38_tp4.qWt = 8U;
+    qwen38_tp4.vWt = 8U;
+    for (const auto& [name, tp_shape] :
+         {std::pair{"llama70b_tp8", llama70b_tp8}, std::pair{"qwen3_8_tp4", qwen38_tp4}}) {
+        const auto picked_tp = resolve_chunks({}, tp_shape, kBudget, kCores);
+        EXPECT_EQ(picked_tp.Sq_chunk_t, 4U) << name;
+        EXPECT_EQ(picked_tp.Sk_chunk_t, 4U) << name;
+        EXPECT_EQ(picked_tp.heads_per_item, 1U) << name;
+    }
+
     // An odd chunk count cannot pair: S=384 (12 tiles) gives three four-row chunks, and main paired every
     // even tile count. With 64 sequences the pick shrinks to two-row chunks (six per sequence, 192 pairs for
     // 130 cores) instead of keeping four-row chunks on an unbalanced contiguous split.
