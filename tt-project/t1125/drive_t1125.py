@@ -29,6 +29,10 @@ our rows) and, for a start-frame job, the condition noise by ComfyUI's (randn at
 For l and c each forward's host fp32 input rows and model output are kept (<name>.fwd.pt); the start frame's encoded
 rows are kept (<name>.kf.npy). .r = the tree's defaults with the dense request switches; .rd = also accurate matmuls
 (EXACT below; AdaLN tables stay as the tree has them).
+
+The four switched back (labels <model>.b for the 10 s arms e and t, <model>.rb for the twins): a ComfyUI-layout file loads
+with AGMM balanced and LoFi to_qkv, FF-up and ring attention matmuls; these labels load it with the base models' values
+(BASE4 below, set before the load). A label is one model load, so these clips never share a job with the default load.
 """
 # READY1125
 import dataclasses
@@ -68,13 +72,17 @@ ADAPTERS = {}
 MODEL = LABEL.split(".")[0]  # label = model[.variant]: the variant names the job's load-time settings
 TREE = MODEL in ADAPTERS
 VARIANT = LABEL.partition(".")[2]
-TWINS = VARIANT in ("r", "rd")
+TWINS = VARIANT in ("r", "rd", "rb")
 REF = Path(os.environ.get("T1125_REF", "/nonexistent"))
 REF_CASES = {"c4r": ("c4", 107, "text-c4", None), "ex4r": ("ex4", 124, "ex4-s44", "T1125_FRAME448")}  # prompt, frames, reference, start frame
 REF_SIZE = (448, 256)
 EXACT = {"MINIMAX_H3_AGMM_MODE": "accurate", "MINIMAX_H3_QKV_MM_FIDELITY": "hifi4", "MINIMAX_H3_FF_UP_MM_FIDELITY": "hifi4",
          "MINIMAX_H3_SDPA_MM_FIDELITY": "hifi4", "MINIMAX_H3_STEP_CACHE": "0", "H3_VAE_DECODER_MM_FIDELITY": "HiFi4"} if VARIANT == "rd" else {}
-JOB_ENV = {**EXACT, **({"MINIMAX_H3_PROMPT_REUSE": "0"} if TWINS else {})}  # set before the load and on every request
+# The four speed defaults a ComfyUI-layout file turns on at the model load (transformer_block_minimax_h3.py:96-102, :161), set
+# back to what the base models run: fp32 AGMM accumulation, HiFi2 to_qkv, FF-up and ring attention matmuls.
+BASE4 = {"MINIMAX_H3_AGMM_MODE": "accurate", "MINIMAX_H3_QKV_MM_FIDELITY": "hifi2", "MINIMAX_H3_FF_UP_MM_FIDELITY": "hifi2",
+         "MINIMAX_H3_SDPA_MM_FIDELITY": "hifi2"} if VARIANT in ("b", "rb") else {}
+JOB_ENV = {**EXACT, **BASE4, **({"MINIMAX_H3_PROMPT_REUSE": "0"} if TWINS else {})}  # set before the load and on every request
 
 TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096, 38912, 41984, 45312, 48896, 52736, 56832, 61184, 66048)
 LADDER = tuple(sorted(set(TREE_4X8) | set(range(20480, 70000, 2048)) | {76800, 77824, 120320}))
@@ -88,6 +96,7 @@ ARMS = {
     "l": {"env": {**DENSE, "MINIMAX_H3_SAMPLER": "lcm"}, "sinks": None},
     "g": {"env": dict(DENSE), "sinks": None},
     "c": {"env": {**DENSE, "MINIMAX_H3_SAMPLER": "lcm"}, "sinks": None},
+    "n": {"env": {**DENSE, "MINIMAX_H3_SAMPLER": "lcm"}, "sinks": None},  # arm l with its step noise drawn from seed + 2
     "t": {"env": {}, "sinks": None},  # the tree's defaults
     "k": {"env": {"H3_SOL_ATTN": "0", "MINIMAX_H3_SAMPLER": "lcm", "MINIMAX_H3_LOWRES_SCALE": "2/3", "MINIMAX_H3_REFINE_STEPS": "3",
                   "MINIMAX_H3_LOWRES_UPSCALE": "learned"}, "sinks": None},  # + MINIMAX_H3_LOWRES_STEPS = the clip's forwards
@@ -97,8 +106,8 @@ KIND = {"t": "tree", "k": "two-pass"}  # what compiles apart from the dense arms
 DMD_T = (0.999, 0.874, 0.749, 0.624, 0.500, 0.375, 0.250, 0.125)  # FastVideo docs/inference/fasth3-distilled.md:110-114
 DMD_SHIFT = (10.0, 3.0)
 FILES = {"v1t": policy.EROS_MAX_V1_TURBO, "m025": policy.EROS_MAX_V1_TURBO_MYSTIC_025}
-DENSE_ARMS = ("e", "l", "g", "c")
-LCM_ARMS = ("l", "c", "k")
+DENSE_ARMS = ("e", "l", "g", "c", "n")
+LCM_ARMS = ("l", "c", "k", "n")
 WIDTH, HEIGHT = 1344, 768
 KEEP = ("packed sequence", "adaLN tables", "program cache misses", "denoise breakdown", "VAE decode profile", "attention: ",
         "anchors=", "keyframe", "prompt encode", "ignored", "T1125", "low-res", "lowres", "LoFi", "fidelity", "hyperflow",
@@ -149,21 +158,22 @@ def _ref_rows(path, stream, patch_size):
 
 
 def clip_of(token):
-    m = re.fullmatch(r"(ex1|ex4|ex4i|c4r|ex4r)-(10|r)-f(\d+)-([elgctk])-s(\d+)", token)
+    m = re.fullmatch(r"(ex1|ex4|ex4i|c4r|ex4r)-(10|r)-f(\d+)-([elgctkn])-s(\d+)", token)
     assert m, f"plan token {token!r}"
     case, forwards, arm, seed = m.group(1), int(m.group(3)), m.group(4), int(m.group(5))
     assert arm in ARMS, f"token {token}: no arm {arm!r}"
     assert arm != "g" or forwards == len(DMD_T), f"token {token}: arm g is the 8-forward list"
     assert (case in REF_CASES) == (m.group(2) == "r") == TWINS, f"token {token}: reference twins run under the .r labels only"
-    assert arm != "c" or TWINS, f"token {token}: arm c needs a reference"
+    assert arm not in ("c", "n") or TWINS, f"token {token}: arms c and n run as reference twins"
     assert arm not in KIND or not TWINS, f"token {token}: the proof arms run under the model's own label"
+    assert arm != "k" or not VARIANT, f"token {token}: run1125.sh loads the latent upscaler under the model's own label only"
     if TWINS:
         prompt, frames, ref, image = REF_CASES[case]
         return {"name": f"{LABEL}-{token}", "token": token, "case": case, "dur": None, "frames": frames, "forwards": forwards,
                 "mode": arm, "seed": seed, "prompt": prompt, "size": REF_SIZE, "ref": REF / ref,
                 "files": {"image": Path(os.environ[image])} if image else {}}
     dur = int(m.group(2))
-    return {"name": f"{MODEL}-{token}", "token": token, "case": case, "dur": dur, "frames": policy.get_num_frames(dur),
+    return {"name": f"{LABEL}-{token}", "token": token, "case": case, "dur": dur, "frames": policy.get_num_frames(dur),
             "forwards": forwards, "mode": arm, "seed": seed, "prompt": case[:3], "size": (WIDTH, HEIGHT), "ref": None,
             "files": {"image": Path(os.environ["T1125_FRAME"])} if case == "ex4i" else {}}
 
@@ -176,7 +186,7 @@ def test_t1125(mesh_device):
     for k in SOL_KEYS:
         assert k not in os.environ, f"{k}={os.environ.get(k)!r}: the job starts with every request switch unset"
     assert bool(ADAPTER) == TREE, (LABEL, ADAPTER)
-    assert VARIANT in ("", "r", "rd"), LABEL
+    assert VARIANT in ("", "r", "rd", "b", "rb"), LABEL
     os.environ.update(JOB_ENV)
     for k in ("H3_TRANSFORMER_FILE", "H3_TRANSFORMER_LAYOUT", "MINIMAX_H3_LORA_PATH", "MINIMAX_H3_LORA_STRENGTH"):
         assert not TREE or k not in os.environ, f"{k} is set on an adapter label"
@@ -273,6 +283,11 @@ def test_t1125(mesh_device):
             sigma, sigma_next = float(sched.sigmas[i]), float(sched.sigmas[i + 1])
             held["fwd"][stream].append({"i": int(i), "sigma": sigma, "sigma_next": sigma_next,
                                         "sample": sample.detach().float().clone(), "model_output": model_output.detach().float().clone()})
+            if req.get("arm") == "n":  # the tree's own LCM step, its noise from another seed: does the picture follow the step noise?
+                if int(i) == 0 and stream == "video":
+                    held["ngen"] = torch.Generator().manual_seed(held["seed"] + 2)
+                    req["step_noise_seed"] = held["seed"] + 2
+                return step0(i, sample, model_output, held["ngen"])
             if req.get("arm") != "c":
                 return step0(i, sample, model_output, generator)
             clean = sample + sigma * model_output  # scheduler.lcm_step with the reference's noise in place of its own draw
