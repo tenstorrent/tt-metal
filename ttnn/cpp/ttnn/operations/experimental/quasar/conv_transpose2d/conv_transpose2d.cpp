@@ -1130,6 +1130,9 @@ ConvT2dExecutionPath determine_conv_transpose2d_execution_path(
     const ttnn::StorageType& storage_type,
     const MemoryConfig& memory_config,
     const std::optional<const op_slicing::Op2DSliceConfig>& slice_config) {
+    TT_FATAL(
+        !slice_config.has_value() || !slice_config->is_fixed(),
+        "ConvTranspose2D does not support fixed 2D DRAM slices (slice_height and slice_width)");
     // If slice config explicitly specifies L1_FULL, use L1 path
     if (slice_config.has_value() && slice_config->slice_type == Conv2dSliceConfig::SliceType::L1_FULL) {
         return ConvT2dExecutionPath::L1;
