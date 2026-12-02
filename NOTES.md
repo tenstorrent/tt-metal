@@ -13,19 +13,21 @@ message id 2382: memory file preference-model-accuracy-method-standing-user-msg-
   clips/; TABLE.txt and pairs/ still to write).
 - Ledger: blx04 changes #6919 (data folder), #6920 (result folder).
 
-## Live jobs (06:20 PST 12-02)
+## Live jobs (07:30 PST 12-02)
 - All four CPU references are done (ref-r1, ref-r3, ref-ex4-lx, ref-ex4-hf): nothing of ours runs on the CPU.
-  ref-ex4-hf ended 05:57 PST (DONE; forwards 4-8 at 32.9, 27.3, 29.9, 26.5, 28.6 min, forward 8 ended 05:29 PST,
-  decode and sound 27 min; record.json minutes 174.2 for this launch, forwards 1-3 replayed from disk). The 02:32 PST
-  out-of-memory kill and refrun.sh's guards are in git history (f11bcff0f410) and DIFF.txt does not need them.
-- twins1124b (run 4128's launch; tt-project/state/runs/4128/twins1124b.log; alive at 06:05 PST): chain1124.sh per
+  The 02:32 PST out-of-memory kill and refrun.sh's guards are in git history (f11bcff0f410). tt-buddy note
+  6872a2f759f01f58: blx04's broker may power-cycle the host even while CPU-only jobs run, so a CPU reference keeps
+  its saved forwards (refrun.sh replays them from disk).
+- twins1124b (run 4128's launch; tt-project/state/runs/4128/twins1124b.log; alive at 07:28 PST): chain1124.sh per
   label. tw-lxe done (blx04 job 127), tw-hfd done (job 136). tw-hfe try 1 was blx04 job 148 (03:50-05:04 PST): it kept
   hf.e-c4-s42 and stopped itself before hf.e-ex4-s44 ("OutOfTime: hf.e-ex4-s44: 32 s left, the clip needs about
-  60 s"; main's HyperFlow weights were not cached: weight_load 370 s, CACHE MISS in the wall-time ledger; cached
-  now). The broker calls that "failed exit 7"; tw-hfe.results says "kept part of its plan". Try 2 renders ex4-s44:
-  since 05:54 PST its submit is refused every 95 s by the line cap ("8 FastH3 jobs already wait on blx04 (at most
-  8)", t1124 rank 1, 2 waiting go first at 06:04 PST): it gets in by itself. Then tw-lxs, tw-lxd. Never jump the line.
-  This broker has no `ttp devq` runner: read tw-*.state and the chain log.
+  60 s"; main's HyperFlow weights were not cached: weight_load 370 s; cached now). Try 2 is blx04 job 173
+  (submitted 06:18 PST after 15 refusals by the line cap): at 07:29 PST queued at place 1 behind job 172 (t1123,
+  running since 07:24:59 PST, at most 570 s). It renders hf.e-ex4-s44 only. Then the chain submits tw-lxs, then
+  tw-lxd, each behind the line cap. Never jump the line. This broker has no `ttp devq` runner: read the job's row
+  (`tt-device-mcp status -j <id>`), tw-*.state and the chain log.
+- The wake check reads the broker live (run 4184): a wait.list line `job:<chain state file> <what>` takes the last
+  job id in that state file and is over once its row says neither queued nor running (wait1124.sh, 0326fdb2d336).
 - tw-hfs is done: blx04 job 114, clips hf.s-c4-s42, hf.s-c4-s42-sol0, hf.s-ex4-s44 in out/hf.s/. Its tw-hfs.done says 1
   because run1124.sh's pass check matched a loader log line ("0 failed"); the test passed (fixed, 6c309df7b174).
   hf.s-c4-s42-sol0's record says pattern_ran "ssssssss": a driver label fault (fixed); it ran the dense ring on every
@@ -144,10 +146,19 @@ Rows are appended to look2/look1124.jsonl. Each reading goes to the user by `ttp
   window): all three clean and sharp, the same hedgehog beside a green hose reel on a bench in a plant shop, each
   with its own background and reel (main's shows the coiled hose: more fine detail, hence the higher value).
 
+- Task 1136's open question answered (run 4184, 07:25 PST; DIFF.txt has the paragraph; notify queued 07:30 PST,
+  runs/4184/notify-draft1.txt): the authors' HyperFlow keeps frame 0's highlight loss for the whole clip. Still
+  pixels above luma 160, mean Y minus a faithful copy, frames 0/8/24/120: authors -2.6 -3.0 -3.1 -3.6, ours full
+  attention (hf.d, job 136, before the float32 VAE encoder 07d96d4d2f21) -3.6 -3.8 -3.9 -4.2, authors' LightX2V
+  -1.3 -1.9 -2.0 -2.2. Stills of frames 0 and 120 of both read beside the start picture. Not done: hf.d on the
+  landed head (a re-render would show whether the 0.6-1.0 gap closes; task 1136 owns that fix).
+- Progress recorded on o410, o413, o408, o379 (run 4184). The chat was told: main's twin and the four-version sheet
+  by 08:15 PST at the latest (was 08:05).
 ## Next
 0. Every reading from here on in the method's forms (look1124.py prints them; give --picture for ex4), each number
    quoted only after its difference stills or crops were read.
-1. The chain's end (runs/4128/twins1124b.rc; wait.list names only it, so one wake reads all three twins).
+1. Job 173's end wakes the run (wait.list's job: line). Promised to the chat by 08:15 PST: if it slips, notify the
+   new time. If it failed: quote its last 20 log lines and first error line before naming a cause.
    tw-hfe (main's HyperFlow, ex4-s44): look1124.py --picture on out/hf.e/hf.e-ex4-s44.json, sheet1124.py
    r1b-hyperflow-ex4 (column main: latents against the authors', PSNR, the same fits), stills and crops, notify. Question it answers: does main's HyperFlow sit as close to the
    authors' start-frame clip as ltx-rt full attention does (27.2 dB, 5.2% at forward 7)?
@@ -157,5 +168,5 @@ Rows are appended to look2/look1124.jsonl. Each reading goes to the user by `ttp
 3. Fix cell: only if the twins differ from the references beyond what task 1129 landed (81d383b479ef). Task 1136 owns
    the port bisect and the darkening fix; task 1135 owns the bf16 adapter-merge CPU check. If nothing differs: hand
    off done, no_push (notes and drivers only), conclusion line "our loop equals the authors'; Sol-Attn made it soft".
-4. Each hand-off: rewrite wait.list with the live end markers; a notify is sent only when the run ends; a notify over
+4. Each hand-off: rewrite wait.list (after tw-hfe: `job:<...>/tw-lxs.state`, then tw-lxd.state, and the chain's rc); a notify is sent only when the run ends; a notify over
    2000 characters is cut after a sentence (the rest is in the run's notify file): put the finding first.
