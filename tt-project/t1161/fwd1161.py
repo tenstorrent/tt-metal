@@ -7,6 +7,9 @@
 --merge port             r3 only: no PEFT adapter; each target weight is W + (alpha / rank) * B @ A in fp32, rounded
                          to bf16 as our port rounds it (pipeline_minimax_h3_turbo.py: _round_bf16_stochastic, one
                          generator seeded 0, targets in sorted order), then run in fp32.
+--force DIR              forward 1 with a device forward's rows forced in (DIR: the block dumps of drive_t1161.py's blk
+                         arm); see force_passes. The run ends after it: forward00.pt is the device's block stack under
+                         this code's output head, swKK/forward00.pt the device's first KK blocks under this code's rest.
 
 CPU reference clips made with code that is not ours (FastH3 task 1124, user order o410).
 
@@ -66,6 +69,11 @@ ap.add_argument("--encoder-dtype", choices=("fp32", "bf16"), default="fp32",
 ap.add_argument("--block-rows", type=int, default=0,
                 help="t1161: keep every Nth row of the block stack's input and of each block's output at forward 1 "
                      "(blocks00.pt)")
+ap.add_argument("--force", default=None, help="t1161: the device's block dumps of forward 1 (see the module text)")
+ap.add_argument("--force-switch", default="0,48,24,36,12",
+                help="--force: the blocks at which the device's rows are handed to this code, in run order")
+ap.add_argument("--force-ref-rows", default=None,
+                help="--force: blocks00.pt of an unforced run (--block-rows), for the difference built up so far")
 a = ap.parse_args()
 
 os.environ["HF_HUB_OFFLINE"] = "1"
@@ -361,7 +369,150 @@ def forward_or_replay(*args, **kwargs):
     return _forward(*args, **kwargs)
 
 
-transformer.forward = forward_or_replay
+
+
+def force_passes(args, kwargs):
+    """Forward 1 with the device's rows forced in; force.json holds the comparisons (rel: rms of the difference over
+    the rms of this code's value; gain: the device's value projected on this code's, under 1 = the device shrinks it).
+    Pass A: every block is given the device's input of that block, so its output against the device's is the block's
+      own difference, apart from what it inherits ("own": of the block's change of the rows; "state": of the rows);
+      for the blocks with stage dumps the same per stage, each stage fed the device's rows before it; "built_up" is the
+      device's output against --force-ref-rows. The last block's output is replaced by the device's: the velocity
+      returned (forward00.pt) is the device's block stack under this code's output head.
+    Pass B(k), --force-switch: blocks 0..k-1 are skipped, block k is given the device's input and blocks k..49 run
+      here (swKK/forward00.pt): the difference the device's first k blocks (k = 0: its input rows alone) leave."""
+    src = Path(a.force)
+    blocks = transformer.transformer_blocks
+    nb, n = len(blocks), kwargs["position_ids"].shape[0]
+    kinds = ("video", "audio", "text")
+    tag = torch.empty(n, dtype=torch.long)
+    for i, kind in enumerate(kinds):
+        tag[kwargs[f"{kind}_indices"]] = i
+    ref_rows, every = None, 1
+    if a.force_ref_rows:
+        kept = torch.load(a.force_ref_rows, weights_only=True)
+        ref_rows, every = kept["rows"], int(kept["every"])
+    report = {"dumps": str(src), "rows": n, "ref_rows": a.force_ref_rows, "blocks": [], "stages": {}, "passes": {}}
+
+    def dev(name):
+        return torch.load(src / f"{name}.pt", weights_only=True)
+
+    def cmp(x, ref, base=None, step=1):
+        row = {}
+        for i, kind in enumerate(kinds):
+            m = tag[::step] == i
+            d, r = x[m].double(), ref[m].double()
+            if base is not None:
+                d, r = d - base[m].double(), r - base[m].double()
+            row[kind] = {"rel": float((d - r).norm() / r.norm()), "gain": float((d * r).sum() / (r * r).sum()),
+                         "pcc": float(torch.corrcoef(torch.stack([d.flatten(), r.flatten()]))[0, 1]),
+                         "rms": float(r.pow(2).mean().sqrt())}
+        return row
+
+    def save():
+        (out / "force.json.tmp").write_text(json.dumps(report, indent=1) + "\n")
+        (out / "force.json.tmp").rename(out / "force.json")
+
+    def keep(folder, result, seconds):
+        folder.mkdir(exist_ok=True)
+        timestep = kwargs.get("timestep")
+        torch.save({"x": kwargs["hidden_states"].detach().float().clone(),
+                    "xa": kwargs["audio_hidden_states"].detach().float().clone(),
+                    "timestep": None if timestep is None else timestep.detach().float().clone(),
+                    "v": result[0].detach().float().clone(), "va": result[1].detach().float().clone(),
+                    "seconds": seconds}, folder / "forward00.pt")
+
+    full = dev("in.all")
+    assert full.ndim == 2 and full.shape[0] >= n, f"in.all {tuple(full.shape)}"
+    report["padding_absmax"] = float(full[n:].float().abs().max()) if full.shape[0] > n else None
+    cur = {}
+
+    def a_pre(k):
+        def hook(module, hargs):
+            x = (full[:n] if k == 0 else dev(f"b{k - 1:02d}")).to(hargs[0].dtype)
+            if k == 0:
+                report["input"] = cmp(x, hargs[0][0])
+                say(f"force: the device's block 0 input against this code's: {report['input']}")
+                bad = [kind for kind in kinds if report["input"][kind]["pcc"] < 0.9]
+                if bad:
+                    save()
+                    raise SystemExit(f"force: the device's {bad} rows do not line up with this code's packed order")
+                torch.save({"temb": hargs[1], "adaln_indices": hargs[2], "rope": hargs[3],
+                            "adaln": module.adaln_proj(hargs[1]), "tag": tag}, out / "force-extras.pt")
+            cur["x"] = x
+            return (x[None],) + tuple(hargs[1:])
+        return hook
+
+    def a_post(k):
+        def hook(module, hargs, output):
+            x, o_dev = cur["x"], dev(f"b{k:02d}").to(output.dtype)
+            row = {"block": k, "own": cmp(o_dev, output[0], base=x), "state": cmp(o_dev, output[0])}
+            if ref_rows is not None:
+                row["built_up"] = cmp(o_dev[::every], ref_rows[k + 1], step=every)
+            if (src / f"b{k:02d}.n1.pt").exists():
+                temb, index, rope = hargs[1], hargs[2], hargs[3]
+                shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
+                    t.index_select(0, index) for t in module.adaln_proj(temb))
+                n1_dev, h1_dev, n2_dev = (dev(f"b{k:02d}.{name}").to(output.dtype) for name in ("n1", "h1", "n2"))
+                n1 = module.norm1(x[None]) * (1.0 + scale_msa) + shift_msa
+                h1 = x[None] + gate_msa * module.attn(n1_dev[None], rope, None)
+                n2 = module.norm2(h1_dev[None]) * (1.0 + scale_mlp) + shift_mlp
+                o = h1_dev[None] + gate_mlp * module.ff(n2_dev[None])
+                report["stages"][f"{k:02d}"] = {
+                    "norm1": cmp(n1_dev, n1[0]), "attention": cmp(h1_dev, h1[0], base=x),
+                    "norm2": cmp(n2_dev, n2[0]), "ff": cmp(o_dev, o[0], base=h1_dev)}
+            report["blocks"].append(row)
+            save()
+            say(f"force: block {k}: own video {row['own']['video']['rel']:.4f} gain {row['own']['video']['gain']:.4f}"
+                + (f", built up {row['built_up']['video']['rel']:.4f}" if "built_up" in row else ""))
+            return o_dev[None] if k == nb - 1 else None
+        return hook
+
+    t = time.time()
+    hooks = [b.register_forward_pre_hook(a_pre(k)) for k, b in enumerate(blocks)]
+    hooks += [b.register_forward_hook(a_post(k)) for k, b in enumerate(blocks)]
+    try:
+        head = _forward(*args, **kwargs)
+    finally:
+        for h in hooks:
+            h.remove()
+    report["passes"]["head"] = {"seconds": round(time.time() - t, 1)}
+    save()
+    for k in [int(v) for v in a.force_switch.split(",") if v != ""]:
+        folder = out / f"sw{k:02d}"
+        if (folder / "forward00.pt").exists():
+            continue
+        t = time.time()
+        x = full[:n] if k == 0 else dev(f"b{k - 1:02d}")
+        for b in blocks[:k]:
+            b.forward = lambda hidden_states, *rest, **kw: hidden_states
+        h = blocks[k].register_forward_pre_hook(
+            lambda module, hargs, x=x: (x.to(hargs[0].dtype)[None],) + tuple(hargs[1:]))
+        try:
+            result = _forward(*args, **kwargs)
+        finally:
+            h.remove()
+            for b in blocks[:k]:
+                del b.forward
+        keep(folder, result, time.time() - t)
+        report["passes"][f"sw{k:02d}"] = {"seconds": round(time.time() - t, 1)}
+        save()
+        say(f"force: switch at block {k}: {(time.time() - t) / 60:.2f} min")
+        progress(stage="force", switch=k, seconds=round(time.time() - t, 1))
+    return head
+
+
+def forward_or_force(*args, **kwargs):
+    if a.force and forward["n"] == 0 and not (out / "forward00.pt").exists():
+        return force_passes(args, kwargs)
+    return forward_or_replay(*args, **kwargs)
+
+
+if a.force:
+    forward_or_force = functools.wraps(_forward)(forward_or_force)
+    transformer.forward = forward_or_force
+else:
+    transformer.forward = forward_or_replay
 transformer.register_forward_pre_hook(before_forward, with_kwargs=True)
 transformer.register_forward_hook(after_forward, with_kwargs=True)
 

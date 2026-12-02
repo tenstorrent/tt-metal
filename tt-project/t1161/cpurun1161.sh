@@ -1,10 +1,12 @@
 #!/bin/bash
-# cpurun1161.sh <auth-bf16|own|t-bf16|merged|enc-bf16> [<device .emb.pt>]
+# cpurun1161.sh <auth-bf16|own|t-bf16|merged|enc-bf16|force> [<device .emb.pt>]
 # One forward 1 of the authors' code on CPU (r3's setup: LightX2V text clip c4, seed 42, 448x256, 124 frames),
 # written to /home/smarton/fasth3/data/t1161/cpu-<arm>/forward00.pt, with one thing changed against r3:
 #   auth-bf16, own  the prompt embeddings (mkstate1161.py), fp32 arithmetic
 #   t-bf16          the transformer in bfloat16 as the authors' examples load it (fwd1161.py --transformer-dtype bf16)
 #   merged          the adapter merged into bf16 weights our port's way, fp32 arithmetic (fwd1161.py --merge port)
+#   force           the authors' fp32 blocks on the device's block inputs of the blk arm (fwd1161.py --force): each
+#                   block's own difference, and forward 1 with the device's rows handed over at blocks 0, 12, 24, 36, 48, 50
 #   enc-bf16        the text encoder in bfloat16, the dtype of its released files (fwd1161.py --encoder-dtype bf16);
 #                   the transformer in fp32
 # Through fasth3-cpu (one process of this task at a time, 4 threads, nice 19, CPUs 16-23). Host memory as t1124's
@@ -19,6 +21,7 @@ case $ARM in
   t-bf16) EXTRA="--transformer-dtype bf16"; STATE_ARM=auth ;;
   merged) EXTRA="--merge port --block-rows 4"; STATE_ARM=auth ;;
   enc-bf16) EXTRA="--encoder-dtype bf16"; STATE_ARM= ;;
+  force) EXTRA="--merge port --force $R/out/lx.d/lx.d-c4-s42-blk.blocks --force-ref-rows $R/cpu-merged/blocks00.pt"; STATE_ARM=auth ;;
   *) echo "cpurun1161: arm $ARM" >&2; exit 2 ;;
 esac
 unset HF_TOKEN HUGGING_FACE_HUB_TOKEN

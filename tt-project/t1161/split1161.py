@@ -55,6 +55,10 @@ for name, load, path in (
     ("authors' code, transformer in bf16", cpu, R / "cpu-t-bf16"),
     ("authors' code, adapter merged our way", cpu, R / "cpu-merged"),
     ("authors' code, text encoder in bf16", cpu, R / "cpu-enc-bf16"),
+    ("device, authors' embeddings, block dumps", device, R / "out/lx.d/lx.d-c4-s42-blk"),
+    ("device input rows, authors' blocks 0-49", cpu, R / "cpu-force/sw00"),
+    *((f"device blocks 0-{k - 1}, authors' blocks {k}-49", cpu, R / f"cpu-force/sw{k}") for k in (12, 24, 36, 48)),
+    ("device blocks 0-49, authors' output head", cpu, R / "cpu-force"),
 ):
     probe = path / "forward00.pt" if load is cpu else path.with_name(path.name + ".fwd.pt")
     if probe.exists():
