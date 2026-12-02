@@ -355,3 +355,31 @@ it fires). Milestone beside-arms is task #1123's. The final receipt waits for th
   rewrite the `ref` text in seen1140.json; rerun page1140.py; tp-commit; delete the two twin leaves (look first)
   and note the G freed; `touch R/told/JUDGED-ref`; final hand-off with the follow-ups of "For the final hand-off".
   A twin that did not render by 15:31 PST: say so, quote its job log's last 20 lines and first error line.
+
+## State of 11:36 PST 12-02 (run 4238)
+
+- Twin 1 judged at 11:29 PST: blx04 job 238 (chain s3tf, the landed single-file path + LightX2V, tree e73131f2687c,
+  448x256, 124 frames, noise equal by sha256, warnings []; the job merged 312 targets itself and wrote the cache).
+  Against the authors'-code reference: PSNR mean 29.0 dB, frames 0-8 33.6, lowest 23.29; state PCC after forwards
+  1/2/3 0.99999 / 0.99996 / 0.99969; luma +1.0 by frame 8 and -0.9 by frame 120 (reference +1.2, -0.8); look.jpg
+  shows the same clip pose for pose. This is also the device run of the single-file + adapter path that follow-up
+  (2) of "For the final hand-off" asked for: drop (2). Follow-up (3) is done by task #1155 (e50d1a29a6a1): drop (3).
+- Written: the `ref` text of D/seen1140.json (root commit aa6c4a055626), page and TABLE.txt rebuilt (27 clips),
+  `ttp note` and o425 progress sent about 11:31 PST, machine change ledger entries #6972, #6973, #6974 for this
+  task's folders on blx04. The note to sulphur naming e50d1a29a6a1 went out in run 4223 (18d32b5183811d58).
+- Twin 2 (blx04 job 241, chain s3th, Sulphur 3 as the folder copy + LightX2V) was still queued at 11:33 PST.
+  `R/told/JUDGED-ref` is NOT set: the probe fires `JUDGE ref` once D/s3th.done exists or at 15:31 PST.
+- Final wake (keep it cheap, about $5 is left of the task's $130):
+  1. `bash tt-project/t1140/tell1140.sh`; rerun refjudge1140.py (command in the 11:16 section).
+  2. Twin 2's record R/twin/s3h-lx.d/s3h-lx.d-ex4-s44.json: noise "equal", warnings [].
+  3. `grep -n 's3h-twin' /home/smarton/fasth3/private/sulphur3/ref/REF.txt` (against s3-ref and against s3f-twin) and
+     look at look.jpg.
+  4. In D/seen1140.json replace the last sentence of `ref` ("The second twin ... was still in blx04's line when this
+     was written.") with twin 2's result; rerun page1140.py; tp-commit both.
+  5. Look, then delete with literal paths what no job reads: R/dit_cache (39 G) and R/jit-main (3.3 G); keep
+     R/jit-tip (task #1143 reflinks it). `ttp note` the G freed; close ledger entries that named them.
+  6. `touch /home/smarton/fasth3/data/t1140/told/JUDGED-ref`.
+  7. result.json `done`: `message` = FINAL-DRAFT.md (this worktree) with `{{TWIN2}}` filled in; follow-ups (1), (4)
+     and (5) of "For the final hand-off"; `self_check` from there; no new code, so no checks rerun.
+  If job 241 did not render by 15:31 PST: say so in the `{{TWIN2}}` line, quote its log's last 20 lines and first
+  error line, and still hand off `done` (the landed path's twin is judged).
