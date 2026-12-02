@@ -18,6 +18,8 @@ constexpr uint32_t LANDED_BATCH = 8;
 
 // KV staging. Every core samples SAMPLES evenly spaced picks, half of each of its (first two) tokens.
 constexpr uint32_t SAMPLES = 32;
+constexpr uint32_t SAMPLES_WIDE = 96;  // above WIDE_CORES: the 120-core plan stages ~4x the blocks, and 32 samples
+                                       // misranked them on some chips (fbc_L58_26 chip 10: reader hits 0.81 vs 0.85)
 // Staged unit: 2^BLOCK_SHIFT logical rows (kv_stage::MAX_BLOCKS sizes the block table for a 512K-row cache).
 constexpr uint32_t BLOCK_SHIFT = 8;
 // The plan stages the hottest blocks minimizing, in 0.1 us: COPY_COST_PER_1K * rows / 1024 + MISS_COST *

@@ -285,7 +285,10 @@ __attribute__((optimize("Os"))) void kernel_main() {
                 invalidate_l1_cache();
                 // The writer samples the second token (see its staging).
                 sparse_sdpa::set_local_sem(ks::IDX_SEMAPHORE_ID, 1 + ntok);
-                sparse_sdpa::post_samples<G>(
+                sparse_sdpa::post_samples<
+                    G,
+                    (stage_num_cores > sparse_sdpa::tuning::WIDE_CORES ? sparse_sdpa::tuning::SAMPLES_WIDE
+                                                                       : sparse_sdpa::tuning::SAMPLES)>(
                     rows_l1, idx_row_bytes, ntok < 1 ? ntok : 1, topk, owner_noc, ctr_l1, nblocks, plan_l1);
             }
             // Owners: plan their share of the blocks once every RISC's samples landed; segments go to core 0.

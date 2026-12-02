@@ -253,7 +253,10 @@ void kernel_main() {
                 sparse_sdpa::wait_sem_at_least(idx_sem, 1);
                 const uint32_t ntok = sparse_sdpa::sem_value(idx_sem) - 1;
                 const uint32_t row_bytes = topk * sizeof(uint32_t);
-                sparse_sdpa::post_samples<G>(
+                sparse_sdpa::post_samples<
+                    G,
+                    (stage_num_cores > sparse_sdpa::tuning::WIDE_CORES ? sparse_sdpa::tuning::SAMPLES_WIDE
+                                                                       : sparse_sdpa::tuning::SAMPLES)>(
                     st.slots + ks::SAMPLE_IDX_OFFSET + row_bytes,
                     row_bytes,
                     ntok > 1 ? 1 : 0,
