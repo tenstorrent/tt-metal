@@ -122,19 +122,19 @@ static bool get_post_process_bias(
         return !bias_is_one_row || bias_is_batched || fp32_dest_acc_en;
     }
     if (bias.has_value()) {
-        // Quasar: the mcast_1d m2 factory wires FUSE_BIAS with the in1/bias DM reader carrying
+        // Quasar: the mcast_1d and DRAM-sharded m2 factories wire FUSE_BIAS with the in1/bias DM reader carrying
         // disable_dfb_implicit_sync_for_all (the bmm_large..._fused_bias TILE_COUNTERS fix), so the bias is fused
-        // into the 1D-mcast matmul when it is tile-aligned. Other configs add it after the op through the Quasar
+        // into those matmuls when it is tile-aligned. Other configs add it after the op through the Quasar
         // binary add, whose DFB factory broadcasts the bias row for bf16 operands of one dtype.
         if (input_tensor_a_adjusted.device()->arch() == tt::ARCH::QUASAR) {
             const auto& q_tile_shape = input_tensor_a_adjusted.tensor_spec().tile().get_tile_shape();
             const uint32_t q_tile_height = transpose_a ? q_tile_shape[1] : q_tile_shape[0];
             const bool bias_tile_aligned = bias.value().padded_shape()[-2] == q_tile_height;
-            const bool is_1d_mcast =
+            const bool fuses_bias =
                 program_config.has_value() &&
-                std::holds_alternative<MatmulMultiCoreReuseMultiCast1DProgramConfig>(program_config.value());
-            // fuse (post_process=false) for the wired 1D-mcast + tile-aligned bias; else post-process
-            return !(is_1d_mcast && bias_tile_aligned);
+                (std::holds_alternative<MatmulMultiCoreReuseMultiCast1DProgramConfig>(program_config.value()) ||
+                 std::holds_alternative<MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig>(program_config.value()));
+            return !(fuses_bias && bias_tile_aligned);
         }
         // Fused matmul+bias does not support batched weights; apply bias via add().
         if (detail::is_input_batched(input_tensor_b_adjusted.logical_shape())) {

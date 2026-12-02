@@ -1188,7 +1188,24 @@ void py_module(nb::module_& mod) {
             "compute_output_specs",
             &ttnn::prim::qsr::MatmulDeviceOperation::compute_output_specs,
             nb::arg("operation_attributes"),
-            nb::arg("tensor_args"));
+            nb::arg("tensor_args"))
+        .def_static(
+            "invoke",
+            [](const ttnn::Tensor& input_tensor_a,
+               const ttnn::Tensor& input_tensor_b,
+               const std::optional<ttnn::Tensor>& bias,
+               const ttnn::prim::qsr::MatmulParams& attributes) {
+                return ttnn::prim::qsr::matmul(input_tensor_a, input_tensor_b, bias, std::nullopt, attributes);
+            },
+            nb::arg("input_tensor_a"),
+            nb::arg("input_tensor_b"),
+            nb::arg("bias") = nb::none(),
+            nb::arg("attributes"),
+            R"doc(
+        Testing only, not part of the public API; use ttnn.experimental.quasar.matmul instead.
+
+        Calls ttnn::prim::qsr::matmul directly so tests can run a program config's factory with a fused bias.
+    )doc");
 
     // MatmulMultiCoreReuseOptimizedProgramFactory has been ported to the Metal 2.0 host API
     // (create_program_artifacts). Its legacy ProgramDescriptor create_descriptor entry point and the
@@ -1203,39 +1220,13 @@ void py_module(nb::module_& mod) {
     // (create_program_artifacts). Its legacy ProgramDescriptor create_descriptor entry point and the
     // pybind-only core_range_set parameter were removed by the port (mirrors the reuse_optimized port).
 
-    // Bind MatmulMultiCoreReuseMultiCastDRAMShardedProgramFactory for descriptor creation
+    // The two DRAM-sharded factories have been ported to the Metal 2.0 host API (create_program_artifacts); tests
+    // run them through MatmulDeviceOperation.invoke. The classes stay bound for matmul_select_program_factory.
     nb::class_<ttnn::prim::qsr::MatmulMultiCoreReuseMultiCastDRAMShardedProgramFactory>(
-        mod, "MatmulMultiCoreReuseMultiCastDRAMShardedProgramFactory")
-        .def_static(
-            "create_descriptor",
-            [](const ttnn::prim::qsr::MatmulParams& operation_attributes,
-               const ttnn::prim::qsr::MatmulInputs& tensor_args,
-               std::vector<ttnn::Tensor>& tensor_return_value,
-               const std::optional<CoreRangeSet>& core_range_set) {
-                return ttnn::prim::qsr::MatmulMultiCoreReuseMultiCastDRAMShardedProgramFactory::create_descriptor(
-                    operation_attributes, tensor_args, tensor_return_value, core_range_set);
-            },
-            nb::arg("operation_attributes"),
-            nb::arg("tensor_args"),
-            nb::arg("tensor_return_value"),
-            nb::arg("core_range_set") = std::nullopt);
+        mod, "MatmulMultiCoreReuseMultiCastDRAMShardedProgramFactory");
 
-    // Bind MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory for descriptor creation
     nb::class_<ttnn::prim::qsr::MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory>(
-        mod, "MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory")
-        .def_static(
-            "create_descriptor",
-            [](const ttnn::prim::qsr::MatmulParams& operation_attributes,
-               const ttnn::prim::qsr::MatmulInputs& tensor_args,
-               std::vector<ttnn::Tensor>& tensor_return_value,
-               const std::optional<CoreRangeSet>& core_range_set) {
-                return ttnn::prim::qsr::MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory::create_descriptor(
-                    operation_attributes, tensor_args, tensor_return_value, core_range_set);
-            },
-            nb::arg("operation_attributes"),
-            nb::arg("tensor_args"),
-            nb::arg("tensor_return_value"),
-            nb::arg("core_range_set") = std::nullopt);
+        mod, "MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory");
 
     // Bind select_program_factory for Python-side factory dispatch
     mod.def(

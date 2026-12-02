@@ -35,6 +35,10 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
+
+#ifdef SFPU_ACTIVATION
+#include "bmm_fused_activation.hpp"
+#endif
 #include "internal/mod_div_lib.h"
 
 #ifdef FUSE_BIAS
@@ -268,6 +272,15 @@ void kernel_main() {
 #endif
     constexpr bool last_subblock_padded = last_subblock_w_valid < out_subblock_w;
 
+#ifdef SFPU_ACTIVATION
+    constexpr KernelActivation activation_type = static_cast<KernelActivation>(get_arg(args::activation_type));
+    constexpr auto activation_param0 = get_arg(args::activation_param0);
+    constexpr auto activation_param1 = get_arg(args::activation_param1);
+    constexpr auto activation_param2 = get_arg(args::activation_param2);
+
+    ActivationInitHelper<activation_type, activation_param0, activation_param1>::init();
+#endif
+
 #ifdef IN1_TRANSPOSE_TILE
     constexpr uint32_t in1_transpose_tile = true;
 #else
@@ -431,7 +444,15 @@ void kernel_main() {
                             if (last_out) {
                                 tile_regs_commit();
                                 mm_out_cb.reserve_back(out_subblock_num_tiles);
+#if defined SFPU_ACTIVATION and not defined FUSE_BIAS
+                                apply_activation_from_pack<
+                                    activation_type,
+                                    activation_param0,
+                                    activation_param1,
+                                    activation_param2>(out_subblock_num_tiles);
+#else
                                 tile_regs_wait();
+#endif
 
 #if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC
                                 pack_reconfig_data_format(mm_out_cb_id);
@@ -583,7 +604,15 @@ void kernel_main() {
 
                         // Pack out to output buffer
                         untilize_mode_out_cb.reserve_back(out_subblock_num_tiles);
+#ifdef SFPU_ACTIVATION
+                        apply_activation_from_pack<
+                            activation_type,
+                            activation_param0,
+                            activation_param1,
+                            activation_param2>(out_subblock_num_tiles);
+#else
                         tile_regs_wait();
+#endif
                         for (uint32_t i = 0; i < out_subblock_num_tiles; i++) {
                             pack_tile(i, untilize_mode_out_cb_id);
                         }
