@@ -38,13 +38,13 @@ GRID = [
 ]
 
 
-def run_matmul_1d_dram_sharded(device, in1_dtype, per_core_N, num_iters=1):
+def run_matmul_1d_dram_sharded(device, in1_dtype, per_core_N, num_iters=1, grid=GRID):
     """
     Minimal matmul 1D test with all configs hardcoded from debugger output.
     """
-    N = len(GRID) * per_core_N * 32
+    N = len(grid) * per_core_N * 32
     # Core range set for in0 and output
-    core_range_set = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in GRID])
+    core_range_set = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in grid])
 
     # in0 sharded in L1: shape={32, 64}
     in0_sharded_mem_config = ttnn.MemoryConfig(
@@ -171,3 +171,16 @@ def run_matmul_1d_dram_sharded(device, in1_dtype, per_core_N, num_iters=1):
 @pytest.mark.parametrize("in1_dtype, per_core_N", [(ttnn.bfloat8_b, 5), (ttnn.bfloat16, 8)])
 def test_multi_core_matmul_1d_wh_minimal(device, in1_dtype, per_core_N, function_level_defaults):
     run_matmul_1d_dram_sharded(device, in1_dtype, per_core_N)
+
+
+@pytest.mark.skipif(is_blackhole(), reason="Test suite for WH only")
+@pytest.mark.parametrize(
+    "device_params",
+    [{"dispatch_core_axis": ttnn.DispatchCoreAxis.COL}],
+    indirect=True,
+)
+def test_multi_core_matmul_1d_wh_bank_overload_rejected(device, function_level_defaults):
+    # Four cores in row 3 of the first column all read DRAM bank 0, which serves two
+    grid = [core for core in GRID if core[1] != 7] + [(0, 3), (3, 3)]
+    with pytest.raises(RuntimeError, match="worker cores to DRAM bank 0"):
+        run_matmul_1d_dram_sharded(device, ttnn.bfloat8_b, 5, grid=grid)

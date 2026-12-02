@@ -2787,6 +2787,19 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
         tt_metal::SetRuntimeArgs(program, mm_kernel, core, mm_kernel_compute_args);
     }
 
+    std::map<uint32_t, uint32_t> cores_per_bank;
+    for (uint32_t id : bank_ids) {
+        cores_per_bank[id]++;
+    }
+    for (const auto& [id, count] : cores_per_bank) {
+        TT_FATAL(
+            count <= num_receiver_cores_per_dram,
+            "Ring matmul maps {} worker cores to DRAM bank {}, but each bank serves at most {}",
+            count,
+            id,
+            num_receiver_cores_per_dram);
+    }
+
     // Runtime args for hop cores
     for (uint32_t i = 0; i < num_hop_cores; ++i) {
         bool end_of_hop = i == num_hop_cores - 1;
