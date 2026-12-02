@@ -1,0 +1,131 @@
+=== 2026-12-01 17:13:04 PST pre-delete checks for /home/smarton/fasth3/data/t990/dit_cache/minimax-h3/transformer_ref_resident_adaln
+--- check (a): the name t990 in the records and tN folders of #1108 #1109 #1110 #1112 and in harness/bin
+namecheck t990: required=0 extra=0
+--- check (b): symlinks under data and private (find -maxdepth 6 as ordered, and all depths), readlink -f each
+find rc: maxdepth-6 0 (8039 links), all depths 0 (10621 links)
+check (b) for /home/smarton/fasth3/data/t990/dit_cache/minimax-h3/transformer_ref_resident_adaln: 10621 symlinks read; 0 links inside the path itself; 0 links from outside resolve into it
+check (b) for /home/smarton/fasth3/data/t990: 10621 symlinks read; 9 links inside the path itself; 0 links from outside resolve into it
+--- extra: processes with their working directory or an open file under the path
+none
+RESULT /home/smarton/fasth3/data/t990/dit_cache/minimax-h3/transformer_ref_resident_adaln: (b) clean
+2026-12-01 17:14 PST deleted /home/smarton/fasth3/data/t990/dit_cache/minimax-h3/transformer_ref_resident_adaln (du -sh 63G; 63578 M) rm rc=0
+=== 2026-12-01 17:14:07 PST pre-delete checks for /home/smarton/fasth3/data/t932/dit_cache/minimax-h3/comfy_pruned_v1n_40222982192_resident_adaln
+--- check (a): the name t932 in the records and tN folders of #1108 #1109 #1110 #1112 and in harness/bin
+namecheck t932: required=0 extra=0
+--- check (b): symlinks under data and private (find -maxdepth 6 as ordered, and all depths), readlink -f each
+find rc: maxdepth-6 0 (8039 links), all depths 0 (10621 links)
+check (b) for /home/smarton/fasth3/data/t932/dit_cache/minimax-h3/comfy_pruned_v1n_40222982192_resident_adaln: 10621 symlinks read; 0 links inside the path itself; 0 links from outside resolve into it
+check (b) for /home/smarton/fasth3/data/t932: 10621 symlinks read; 0 links inside the path itself; 0 links from outside resolve into it
+--- extra: processes with their working directory or an open file under the path
+none
+RESULT /home/smarton/fasth3/data/t932/dit_cache/minimax-h3/comfy_pruned_v1n_40222982192_resident_adaln: (b) clean
+2026-12-01 17:15 PST deleted /home/smarton/fasth3/data/t932/dit_cache/minimax-h3/comfy_pruned_v1n_40222982192_resident_adaln (du -sh 39G; 39543 M) rm rc=0
+=== 2026-12-01 17:15:11 PST pre-delete checks for /home/smarton/fasth3/data/t773/jit
+--- check (a): the name t773 in the records and tN folders of #1108 #1109 #1110 #1112 and in harness/bin
+namecheck t773: required=0 extra=0
+--- check (b): symlinks under data and private (find -maxdepth 6 as ordered, and all depths), readlink -f each
+find rc: maxdepth-6 0 (8039 links), all depths 0 (10621 links)
+check (b) for /home/smarton/fasth3/data/t773/jit: 10621 symlinks read; 0 links inside the path itself; 0 links from outside resolve into it
+check (b) for /home/smarton/fasth3/data/t773: 10621 symlinks read; 0 links inside the path itself; 0 links from outside resolve into it
+--- extra: processes with their working directory or an open file under the path
+none
+RESULT /home/smarton/fasth3/data/t773/jit: (b) clean
+2026-12-01 17:16 PST deleted /home/smarton/fasth3/data/t773/jit (du -sh 28G; 28486 M) rm rc=0
+=== 2026-12-01 17:21:42 PST pre-delete checks for /home/smarton/fasth3/data/t1013/dit_cache/minimax-h3/comfy_pruned_v1n_40222982192_resident_adaln
+--- check (a): the name t1013 in the records and tN folders of #1108 #1109 #1110 #1112 and in harness/bin
+namecheck t1013: required=0 extra=0
+--- check (b): symlinks under data and private (find -maxdepth 6 as ordered, and all depths), readlink -f each
+find rc: maxdepth-6 0 (8039 links), all depths 0 (10621 links)
+check (b) for /home/smarton/fasth3/data/t1013/dit_cache/minimax-h3/comfy_pruned_v1n_40222982192_resident_adaln: 10621 symlinks read; 0 links inside the path itself; 0 links from outside resolve into it
+check (b) for /home/smarton/fasth3/data/t1013: 10621 symlinks read; 0 links inside the path itself; 0 links from outside resolve into it
+--- extra: processes with their working directory or an open file under the path
+none
+RESULT /home/smarton/fasth3/data/t1013/dit_cache/minimax-h3/comfy_pruned_v1n_40222982192_resident_adaln: (b) clean
+deleted 2026-12-01 17:22:36 PST /home/smarton/fasth3/data/t1013/dit_cache/minimax-h3/comfy_pruned_v1n_40222982192_resident_adaln (39 G; the last hard link of the copy t932 held)
+=== 2026-12-01 17:22:51 PST pre-delete checks for /home/smarton/fasth3/data/t1030/jit
+--- check (a): the name t1030 in the records and tN folders of #1108 #1109 #1110 #1112 and in harness/bin
+namecheck t1030: required=0 extra=0
+--- check (b): symlinks under data and private (find -maxdepth 6 as ordered, and all depths), readlink -f each
+find rc: maxdepth-6 0 (8039 links), all depths 0 (10621 links)
+check (b) for /home/smarton/fasth3/data/t1030/jit: 10621 symlinks read; 0 links inside the path itself; 0 links from outside resolve into it
+check (b) for /home/smarton/fasth3/data/t1030: 10621 symlinks read; 9 links inside the path itself; 0 links from outside resolve into it
+--- extra: processes with their working directory or an open file under the path
+none
+RESULT /home/smarton/fasth3/data/t1030/jit: (b) clean
+deleted 2026-12-01 17:23:42 PST /home/smarton/fasth3/data/t1030/jit
+=== 2026-12-01 17:23:42 PST pre-delete checks for /home/smarton/fasth3/data/t1059/jit
+--- check (a): the name t1059 in the records and tN folders of #1108 #1109 #1110 #1112 and in harness/bin
+namecheck t1059: required=0 extra=0
+--- check (b): symlinks under data and private (find -maxdepth 6 as ordered, and all depths), readlink -f each
+find rc: maxdepth-6 0 (8039 links), all depths 0 (10621 links)
+check (b) for /home/smarton/fasth3/data/t1059/jit: 10621 symlinks read; 0 links inside the path itself; 0 links from outside resolve into it
+check (b) for /home/smarton/fasth3/data/t1059: 10621 symlinks read; 9 links inside the path itself; 0 links from outside resolve into it
+--- extra: processes with their working directory or an open file under the path
+none
+RESULT /home/smarton/fasth3/data/t1059/jit: (b) clean
+deleted 2026-12-01 17:24:36 PST /home/smarton/fasth3/data/t1059/jit
+=== 2026-12-01 17:24:36 PST pre-delete checks for /home/smarton/fasth3/data/t1029/jit
+--- check (a): the name t1029 in the records and tN folders of #1108 #1109 #1110 #1112 and in harness/bin
+[tt-project/t1110]
+/home/smarton/fasth3/tt-metal/tt-project/t1110/time1110.sh:13:  $R/tt-project/harness/bin/fasth3-cpu python $D/ref1110.py time --pr /home/smarton/fasth3/data/t1029/src/diffusers-pr14355 \
+/home/smarton/fasth3/tt-metal/tt-project/t1110/ref1110.py:4:What it is: tt-project/t1029/ref1029.py (the official diffusers MiniMax-H3 modules of PR 14355 with a checkpoint
+/home/smarton/fasth3/tt-metal/tt-project/t1110/ref1110.py:60:r = load("ref1029", str(HERE.parent / "t1029" / "ref1029.py"))
+/home/smarton/fasth3/tt-metal/tt-project/t1110/refrun1110.sh:29:A="--pr /home/smarton/fasth3/data/t1029/src/diffusers-pr14355 --tree $DATA/tree-2c54fa19e0ee --frames $f --width $w --height $h --threads 4 --pool 4"
+/home/smarton/fasth3/tt-metal/tt-project/t1110/post1110.sh:26:  [ -s $clip ] || $CPU $PY $D/ref1110.py mp4 --pr /home/smarton/fasth3/data/t1029/src/diffusers-pr14355 \
+/home/smarton/fasth3/tt-metal/tt-project/t1110/devfwd1110.sh:25:A="--pr /home/smarton/fasth3/data/t1029/src/diffusers-pr14355 --tree $DATA/tree-2c54fa19e0ee --frames $f --width $w --height $h --threads 4 --pool 4"
+[extra: data/t1110 text files]
+/home/smarton/fasth3/data/t1110/test/enc.sh
+/home/smarton/fasth3/data/t1110/test/run.sh
+namecheck t1029: required=6 extra=2
+--- check (b): symlinks under data and private (find -maxdepth 6 as ordered, and all depths), readlink -f each
+find rc: maxdepth-6 0 (8039 links), all depths 0 (10621 links)
+check (b) for /home/smarton/fasth3/data/t1029/jit: 10621 symlinks read; 0 links inside the path itself; 0 links from outside resolve into it
+check (b) for /home/smarton/fasth3/data/t1029: 10621 symlinks read; 13 links inside the path itself; 0 links from outside resolve into it
+--- extra: processes with their working directory or an open file under the path
+none
+RESULT /home/smarton/fasth3/data/t1029/jit: (b) clean
+skipped 2026-12-01 17:25:40 PST /home/smarton/fasth3/data/t1029/jit: check (a) refused, open task #1110 names data/t1029 (its src/diffusers-pr14355) in 4 scripts
+=== 2026-12-01 17:25:40 PST pre-delete checks for /home/smarton/fasth3/data/t1022/jit
+--- check (a): the name t1022 in the records and tN folders of #1108 #1109 #1110 #1112 and in harness/bin
+namecheck t1022: required=0 extra=0
+--- check (b): symlinks under data and private (find -maxdepth 6 as ordered, and all depths), readlink -f each
+find rc: maxdepth-6 0 (8039 links), all depths 0 (10621 links)
+check (b) for /home/smarton/fasth3/data/t1022/jit: 10621 symlinks read; 0 links inside the path itself; 0 links from outside resolve into it
+check (b) for /home/smarton/fasth3/data/t1022: 10621 symlinks read; 18 links inside the path itself; 0 links from outside resolve into it
+--- extra: processes with their working directory or an open file under the path
+none
+RESULT /home/smarton/fasth3/data/t1022/jit: (b) clean
+deleted 2026-12-01 17:26:51 PST /home/smarton/fasth3/data/t1022/jit
+=== 2026-12-01 17:26:51 PST pre-delete checks for /home/smarton/fasth3/data/t1018/jit
+--- check (a): the name t1018 in the records and tN folders of #1108 #1109 #1110 #1112 and in harness/bin
+namecheck t1018: required=0 extra=0
+--- check (b): symlinks under data and private (find -maxdepth 6 as ordered, and all depths), readlink -f each
+find rc: maxdepth-6 0 (8039 links), all depths 0 (10621 links)
+check (b) for /home/smarton/fasth3/data/t1018/jit: 10621 symlinks read; 0 links inside the path itself; 0 links from outside resolve into it
+check (b) for /home/smarton/fasth3/data/t1018: 10621 symlinks read; 9 links inside the path itself; 0 links from outside resolve into it
+--- extra: processes with their working directory or an open file under the path
+none
+RESULT /home/smarton/fasth3/data/t1018/jit: (b) clean
+deleted 2026-12-01 17:27:49 PST /home/smarton/fasth3/data/t1018/jit
+=== 2026-12-01 17:27:49 PST pre-delete checks for /home/smarton/fasth3/data/t1020/jit
+--- check (a): the name t1020 in the records and tN folders of #1108 #1109 #1110 #1112 and in harness/bin
+namecheck t1020: required=0 extra=0
+--- check (b): symlinks under data and private (find -maxdepth 6 as ordered, and all depths), readlink -f each
+find rc: maxdepth-6 0 (8039 links), all depths 0 (10621 links)
+check (b) for /home/smarton/fasth3/data/t1020/jit: 10621 symlinks read; 0 links inside the path itself; 0 links from outside resolve into it
+check (b) for /home/smarton/fasth3/data/t1020: 10621 symlinks read; 9 links inside the path itself; 20 links from outside resolve into it
+  /home/smarton/fasth3/data/t1022/T-as-dense/dense_s0.mp4 -> /home/smarton/fasth3/data/t1020/out/1bdbeebd963c-cause/T_s0.mp4
+  /home/smarton/fasth3/data/t1022/T-as-dense/dense_s1.mp4 -> /home/smarton/fasth3/data/t1020/out/1bdbeebd963c-cause/T_s1.mp4
+  /home/smarton/fasth3/data/t1022/T-as-dense/dense_s2.mp4 -> /home/smarton/fasth3/data/t1020/out/1bdbeebd963c-cause/T_s2.mp4
+  /home/smarton/fasth3/data/t1022/T-as-dense/dense_s3.mp4 -> /home/smarton/fasth3/data/t1020/out/1bdbeebd963c-cause/T_s3.mp4
+  /home/smarton/fasth3/data/t1022/T-as-dense/dense_s4.mp4 -> /home/smarton/fasth3/data/t1020/out/1bdbeebd963c-cause/T_s4.mp4
+  /home/smarton/fasth3/data/t1022/T-as-dense/dense_s5.mp4 -> /home/smarton/fasth3/data/t1020/out/1bdbeebd963c-cause/T_s5.mp4
+  /home/smarton/fasth3/data/t1022/T-as-dense/dense_s6.mp4 -> /home/smarton/fasth3/data/t1020/out/1bdbeebd963c-cause/T_s6.mp4
+  /home/smarton/fasth3/data/t1022/T-as-dense/dense_s7.mp4 -> /home/smarton/fasth3/data/t1020/out/1bdbeebd963c-cause/T_s7.mp4
+  /home/smarton/fasth3/data/t1022/T-as-dense/dense_s8.mp4 -> /home/smarton/fasth3/data/t1020/out/1bdbeebd963c-cause/T_s8.mp4
+  /home/smarton/fasth3/data/t1022/T-as-dense/dense_s9.mp4 -> /home/smarton/fasth3/data/t1020/out/1bdbeebd963c-cause/T_s9.mp4
+  /home/smarton/fasth3/data/t1022/T-as-dense/dense_s10.mp4 -> /home/smarton/fasth3/data/t1020/out/1bdbeebd963c-cause/T_s10.mp4
+--- extra: processes with their working directory or an open file under the path
+none
+RESULT /home/smarton/fasth3/data/t1020/jit: (b) clean
+deleted 2026-12-01 17:28:52 PST /home/smarton/fasth3/data/t1020/jit
