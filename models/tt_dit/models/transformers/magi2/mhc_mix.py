@@ -70,13 +70,19 @@ def _check(name: str, t: ttnn.Tensor) -> None:
 
 
 def mhc_mix(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, y: ttnn.Tensor | None = None,
-            post: ttnn.Tensor | None = None, mode: int = MODE) -> ttnn.Tensor:  # fmt: skip
+            post: ttnn.Tensor | None = None, mode: int = MODE, *, n_out: int | None = None, comb_off: int = 0,
+            post_off: int = 0) -> ttnn.Tensor:  # fmt: skip
     """See the module docstring. Returns a new [1, 1, T, n_out*C] bf16 tensor in x's memory config. `mode`: 0 SFPU
-    multiplies and adds (operands copied to dest), 1 FPU column-broadcast multiply-accumulate into dest."""
+    multiplies and adds (operands copied to dest), 1 FPU column-broadcast multiply-accumulate into dest.
+    `n_out` (default comb's width / n) with `comb_off` / `post_off`: the coefficients are columns comb_off ... and
+    post_off ... of wider comb / post tensors (one tile wide)."""
     has_y = y is not None
-    n_out = comb.shape[-1] // n
-    assert comb.shape[-1] == n_out * n and n_out in (1, n), comb.shape
-    assert (post is not None) == has_y and (not has_y or post.shape[-1] == n_out)
+    if n_out is None:
+        n_out = comb.shape[-1] // n
+        assert comb.shape[-1] == n_out * n and n_out in (1, n), comb.shape
+        assert not has_y or post.shape[-1] == n_out
+    assert n_out in (1, n) and comb_off + n_out * n <= comb.shape[-1], (comb.shape, n_out, comb_off)
+    assert (post is not None) == has_y and (not has_y or post_off + n_out <= post.shape[-1])
     for name, t in (("x", x), ("comb", comb)) + ((("y", y), ("post", post)) if has_y else ()):
         _check(name, t)
     T, Cn = x.padded_shape[-2], x.padded_shape[-1]
@@ -94,8 +100,11 @@ def mhc_mix(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, y: ttnn.Tensor | None = N
         ttnn.Shape([1, 1, x.shape[-2], n_out * C]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, x.memory_config()
     )
     io = [x, y_t, comb, post_t, out] if has_y else [x, comb, out]
+    offs = (comb_off, post_off)
     key = (id(device), T, C, n, n_out, has_y, mode) + tuple(t.memory_config().buffer_type for t in io)
-    kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode)
+    if offs != (0, 0):
+        key += offs
+    kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs)
     # per launch only the buffer addresses change (common runtime args); a cache hit rewrites them in place
     kernels[0].common_runtime_args = [x.buffer_address(), y_t.buffer_address(), comb.buffer_address(),
                                       post_t.buffer_address()]  # fmt: skip
@@ -176,7 +185,7 @@ def f32_bits(v: float) -> int:
     return struct.unpack("<I", struct.pack("<f", float(v)))[0]
 
 
-def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode):
+def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs=(0, 0)):
     """The kernel and CB descriptors of one configuration (everything but the buffer addresses), cached."""
     device = x.device()
     T, C = x.padded_shape[-2], x.padded_shape[-1] // n
@@ -199,6 +208,7 @@ def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode):
     reader_ct = [CB_X, CB_Y, CB_RAW, CB_COL, n, n_out, int(has_y), Ct]
     for t in (x, y_t, comb, post_t):
         reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+    reader_defines = wd + [("MHC_COMB_OFF", str(offs[0])), ("MHC_POST_OFF", str(offs[1]))]
     writer_ct = [CB_OUT, n_out, Ct] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
     compute_ct = [CB_X, CB_Y, CB_COL, CB_BCAST, CB_OUT, n, n_out, int(has_y), Ct]
 
@@ -213,7 +223,7 @@ def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode):
             runtime_args=reader_rt,
             common_runtime_args=[0, 0, 0, 0],
             config=ttnn.ReaderConfigDescriptor(),
-            defines=wd,
+            defines=reader_defines,
         ),
         ttnn.KernelDescriptor(
             kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"),

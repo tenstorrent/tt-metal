@@ -283,6 +283,7 @@ def test_preview_pass_time(mesh_device):
             "sumsq": (lambda on: layers_magi2.SUMSQ.update(on=on), lambda: layers_magi2.SUMSQ["on"]),
             "eltwise": (lambda on: layers_magi2.ELTWISE.update(on=on), lambda: layers_magi2.ELTWISE["on"]),
             "moesum": (lambda on: tm_mod.MOE_SUM_AR.update(on=on), lambda: tm_mod.MOE_SUM_AR["on"]),
+            "mhccoef": (lambda on: tm_mod.MHC_COEF.update(on=on), lambda: tm_mod.MHC_COEF["on"]),
         }
         for name in [n for n in ab_names.replace("+", ",").split(",") if n in switches]:
             setter, engaged = switches[name]
