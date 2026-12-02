@@ -188,3 +188,58 @@ def test_mcast_in0_1d_accumulates_every_K_block(device, fp32_dest_acc_en, with_b
     )
     golden = a @ b + (bias if with_bias else 0)
     assert_with_pcc(golden, ttnn.to_torch(out).float(), 0.999)
+
+
+# Relative max error vs. an fp64 reference (thresholds from test_matmul_fp32_partials_reload.py): a lossless fp32
+# reload reaches ~8e-5, a TF32 one through SrcA 8e-4 to 2.5e-2. A fused bias add bounds the error at ~2e-3.
+FP32_REL_TOL = 2e-4
+FP32_BIAS_REL_TOL = 3e-3
+
+
+@pytest.mark.parametrize("packer_l1_acc", [False, True])
+@pytest.mark.parametrize("with_bias", [False, True], ids=["no_bias", "bias"])
+def test_mcast_in0_1d_fp32_partials_reload(device, request, packer_l1_acc, with_bias):
+    """The legacy 1D mcast_in0 matmul with fp32 output over 128 K blocks: the fp32 partials are reloaded without
+    rounding to TF32. Inputs are bfloat16-representable, so with HiFi4 the error is fp32 accumulation alone."""
+    if is_quasar() and with_bias and not packer_l1_acc:
+        request.applymarker(
+            pytest.mark.xfail(strict=True, reason="#67010: with a fused bias Quasar reloads the fp32 partials via SrcA")
+        )
+    M, K, N = 32, 4096, 128
+    torch.manual_seed(0)
+    a, b, bias = (torch.rand(*shape).to(torch.bfloat16).float() for shape in ((1, 1, M, K), (1, 1, K, N), (1, 1, 1, N)))
+    program_config = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=(2, 2),
+        in0_block_w=1,
+        out_subblock_h=1,
+        out_subblock_w=1,
+        out_block_h=1,
+        out_block_w=1,
+        per_core_M=1,
+        per_core_N=1,
+        fuse_batch=True,
+        fused_activation=None,
+        mcast_in0=True,
+    )
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=packer_l1_acc,
+    )
+
+    def to_device(t):
+        return ttnn.from_torch(t, device=device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+
+    out = ttnn.linear(
+        to_device(a),
+        to_device(b),
+        bias=to_device(bias) if with_bias else None,
+        program_config=program_config,
+        compute_kernel_config=compute_kernel_config,
+        dtype=ttnn.float32,
+    )
+    reference = a.double() @ b.double() + (bias.double() if with_bias else 0)
+    err = ((ttnn.to_torch(out).double() - reference).abs().max() / reference.abs().max()).item()
+    assert err < (FP32_BIAS_REL_TOL if with_bias else FP32_REL_TOL), f"relative max error {err:.3e}"
