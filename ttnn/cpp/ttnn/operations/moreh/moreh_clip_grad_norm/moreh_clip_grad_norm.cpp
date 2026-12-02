@@ -76,12 +76,14 @@ Tensor moreh_clip_grad_norm(
     const auto max_num_inputs = operations::moreh::moreh_clip_grad_norm::get_num_device_cores(*device);
     const auto total_num_inputs = static_cast<uint32_t>(inputs.size());
     const auto num_iter = (total_num_inputs + max_num_inputs - 1) / max_num_inputs;
-    // Store intermediate reduction of Sum[|e|^p]
+    // Store intermediate reduction of Sum[|e|^p], in fp32 when step1 and step2 accumulate in fp32
+    const auto pow_sum_dtype =
+        get_fp32_dest_acc_en(compute_kernel_config_val) ? DataType::FLOAT32 : inputs.at(0).dtype();
     auto tmp_pow_sum = create_device_tensor(
         tt::tt_metal::TensorSpec(
             Shape{static_cast<uint32_t>(inputs.size()), 1, 1},
             tt::tt_metal::TensorLayout(
-                inputs.at(0).dtype(),
+                pow_sum_dtype,
                 tt::tt_metal::PageConfig(Layout::TILE),
                 memory_config.value_or(inputs.at(0).memory_config()))),
         device);
@@ -108,17 +110,29 @@ Tensor moreh_clip_grad_norm(
     }
 
     // Run Step 2
-    // Sum[Sum[|e|^p]]^(1/p)
+    // Sum[Sum[|e|^p]]^(1/p). The norm keeps the inputs' dtype: step2 computes it in tmp_pow_sum's precision and
+    // rounds it only when packing it into this output.
     auto output_total_norm = ttnn::prim::moreh_clip_grad_norm_step2(
         tmp_pow_sum,
         norm_type,
-        total_norm,
+        total_norm.has_value() ? *total_norm
+                               : create_device_tensor(
+                                     tt::tt_metal::TensorSpec(
+                                         Shape{1, 1},
+                                         tt::tt_metal::TensorLayout(
+                                             inputs.at(0).dtype(),
+                                             tt::tt_metal::PageConfig(Layout::TILE),
+                                             memory_config.value_or(inputs.at(0).memory_config()))),
+                                     device),
         memory_config,
-        init_device_compute_kernel_config(inputs.at(0).device()->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi4));
+        compute_kernel_config_val);
 
     if (error_if_nonfinite) {
+        const auto host_total_norm = output_total_norm.cpu();
         const auto fp32_total_norm =
-            cast_vec<float>(tt::tt_metal::host_buffer::get_as<bfloat16>(output_total_norm.cpu())).at(0);
+            host_total_norm.dtype() == DataType::FLOAT32
+                ? cast_vec<float>(tt::tt_metal::host_buffer::get_as<float>(host_total_norm)).at(0)
+                : cast_vec<float>(tt::tt_metal::host_buffer::get_as<bfloat16>(host_total_norm)).at(0);
         TT_FATAL(
             std::isfinite(fp32_total_norm),
             "The total norm of order {} for gradients from `parameters` is non-finite, so it cannot be "
