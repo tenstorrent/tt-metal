@@ -739,7 +739,7 @@ def _row_independent_matmul_config(
     K: int, N: int, core_grid, mesh_shape: tuple[int, ...] | None
 ) -> ttnn.MinimalMatmulConfig | None:
     """Return one `MinimalMatmulConfig` for every row count of a (K, N) matmul
-    on a mesh, or None for a shape, grid or mesh without a measured config.
+    on a mesh, or None for a shape, grid or mesh the table has no config for.
 
     `get_matmul_config` picks blocks by M and the op transposes its grid once M
     > N, so a matmul whose rows follow the image size compiles a new program at
