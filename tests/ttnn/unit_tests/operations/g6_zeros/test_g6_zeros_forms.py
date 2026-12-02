@@ -5,8 +5,9 @@
 TILE / ROW_MAJOR / omitted-memory_config forms. These forms are not in the golden suite.
 
 Each output must equal native ttnn.zeros exactly: values (bit patterns), shape, padded shape, dtype,
-layout, memory config and tensor topology. A non-empty form runs exactly one program (ours); a
-zero-volume form runs none.
+layout, memory config and tensor topology. A form native fills on the device runs exactly one
+program (ours); a form native writes from the host (ROW_MAJOR, small TILE, zero volume) runs none
+(Refinement 4), exactly as native.
 """
 
 import pytest
@@ -93,8 +94,16 @@ def test_g6_zeros_form_dirty_destination(device, shape, dtype, layout, mc):
 @pytest.mark.parametrize(
     "shape, dtype, layout, programs",
     [
-        pytest.param((16, 3, 2560), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, 1, id="rm_one_program"),
+        # Refinement 4: native writes these from the host -> no program on either side
+        pytest.param((1, 3, 2560), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, 0, id="qwen2237_no_program"),
+        pytest.param((8, 3, 2560), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, 0, id="qwen2239_no_program"),
+        pytest.param((16, 3, 2560), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, 0, id="qwen2240_no_program"),
+        pytest.param((1, 1, 480, 128), ttnn.bfloat16, ttnn.TILE_LAYOUT, 0, id="tile_below_gate_no_program"),
         pytest.param((1, 24, 0, 128), ttnn.bfloat16, ttnn.TILE_LAYOUT, 0, id="empty_no_program"),
+        # native fills these on the device -> exactly one program (ours)
+        pytest.param((1, 1, 512, 128), ttnn.bfloat16, ttnn.TILE_LAYOUT, 1, id="tile_at_gate_one_program"),
+        pytest.param((1, 4, 256, 128), ttnn.bfloat16, ttnn.TILE_LAYOUT, 1, id="flux369_one_program"),
+        pytest.param((2, 64, 64), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, 1, id="bf8b_small_one_program"),
     ],
 )
 def test_g6_zeros_form_program_count(device, shape, dtype, layout, programs):
@@ -102,5 +111,10 @@ def test_g6_zeros_form_program_count(device, shape, dtype, layout, programs):
     device.clear_program_cache()
     before = device.num_program_cache_entries()
     _ours(shape, dtype, layout, False, device)
+    assert device.num_program_cache_entries() - before == programs
+    # native launches the same number of programs for the form
+    device.clear_program_cache()
+    before = device.num_program_cache_entries()
+    _native(shape, dtype, layout, False, device)
     assert device.num_program_cache_entries() - before == programs
     assert (g6_zeros_plan(shape, dtype, device, layout)["cores_used"] > 0) == bool(programs)

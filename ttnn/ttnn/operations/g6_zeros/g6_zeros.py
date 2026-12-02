@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """g6_zeros: a new DRAM-interleaved tensor of ``shape`` (rank 1..4) / ``dtype`` / ``layout`` filled
-with +0.0, made by ONE device program (single writer kernel, bank-affine coalesced zero runs).
+with +0.0, made by ONE device program (single writer kernel, bank-affine coalesced zero runs) wherever native
+ttnn.zeros fills on the device; where native writes from the host (ROW_MAJOR, small TILE, zero
+volume) it takes native's host path and launches no program.
 
 Every call form of the models' ``ttnn.zeros`` is accepted: an omitted ``memory_config`` (native's
 default, DRAM interleaved), ranks 1..4 (TILE pads the last two dims to whole tiles exactly as the
 allocator does), TILE and ROW_MAJOR, and zero-volume shapes. The output equals native ttnn's in
-shape, padded shape, dtype, layout, memory config and tensor topology (see ``_native_topology``)."""
+shape, padded shape, dtype, layout, memory config and tensor topology."""
 
 from __future__ import annotations
 
@@ -142,10 +144,11 @@ def _plan_inputs(shape, dtype, layout, device):
 
 
 # Native ttnn.zeros fills with a device program only for TILE output of bfloat8_b or of at least
-# this many padded tile bytes; every other form it writes from the host, and that tensor carries a
-# 1-D fully-replicated topology instead of the mesh-shaped one an allocated tensor gets. Measured
-# on BH (tests/.../g6_zeros/test_g6_zeros_native_probe.py): bf16 60 tiles host / 64 tiles program,
-# fp32 28 / 32. Only the topology metadata depends on it: our op always fills with its program.
+# this many padded tile bytes; every other form (ROW_MAJOR, small TILE, zero volume) it builds on the
+# host and uploads, launching NO device program. Measured on BH (tests/.../g6_zeros/
+# test_g6_zeros_native_probe.py): bf16 60 tiles host / 64 tiles program, fp32 28 / 32.
+# Refinement 4: for exactly those forms g6_zeros takes native's own host path too (no program), since
+# no device program can beat zero programs; it keeps its one-program device fill everywhere else.
 NATIVE_PROGRAM_MIN_BYTES = 128 * 1024
 
 
@@ -155,14 +158,11 @@ def _native_writes_from_host(dtype, layout, num_pages, aps):
     return dtype != ttnn.bfloat8_b and num_pages * aps < NATIVE_PROGRAM_MIN_BYTES
 
 
-def _native_topology(output, dtype, layout, num_pages, aps):
-    """Stamp native's topology on ``output`` (host metadata only, no device work)."""
-    if _native_writes_from_host(dtype, layout, num_pages, aps):
-        coords = list(output.tensor_topology().mesh_coords())
-        output.update_tensor_topology(
-            ttnn.TensorTopology(ttnn.MeshShape([len(coords)]), [ttnn.PlacementReplicate()], coords)
-        )
-    return output
+def _host_write(shape, dtype, layout, device, memory_config):
+    """Native's host path: the API ttnn.zeros is built on (ttnn.full with +0.0), never ttnn.zeros
+    itself (a model shim may rebind that name to this op). Host fill + upload, zero device programs;
+    output identical to native (values, shape, padded shape, dtype, layout, memory config, topology)."""
+    return ttnn.full(list(shape), 0.0, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
 
 
 def g6_zeros_plan(shape, dtype, device, layout=ttnn.TILE_LAYOUT):
@@ -173,6 +173,8 @@ def g6_zeros_plan(shape, dtype, device, layout=ttnn.TILE_LAYOUT):
     num_pages, aps, _, _, _ = _plan_inputs(shape, dtype, layout, device)
     if num_pages == 0:
         return {"regime": "empty_no_program", "num_pages": 0, "cores_used": 0}
+    if _native_writes_from_host(dtype, layout, num_pages, aps):
+        return {"regime": "host_write_no_program", "num_pages": num_pages, "cores_used": 0}
     plan = make_plan(num_pages, aps, device)
     return {
         "regime": "R1_bank_affine_coalesced_runs",
@@ -193,13 +195,13 @@ def g6_zeros(shape, *, dtype, layout, device, memory_config=None):
     validate(shape, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
     memory_config = _resolve_memory_config(memory_config)
 
-    output = ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), dtype, layout, device, memory_config)
-
     key = (str(dtype), str(layout)) + _plan_inputs(shape, dtype, layout, device)
     num_pages, aps = key[2], key[3]
-    if num_pages == 0:
-        # Zero volume: nothing to write, so no program (native launches none either).
-        return _native_topology(output, dtype, layout, num_pages, aps)
+    if _native_writes_from_host(dtype, layout, num_pages, aps):
+        # Native launches no program for this form (host write / zero volume): match it exactly.
+        return _host_write(shape, dtype, layout, device, memory_config)
+
+    output = ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), dtype, layout, device, memory_config)
 
     desc = _DESCRIPTOR_CACHE.get(key)
     if desc is None:
@@ -214,5 +216,5 @@ def g6_zeros(shape, *, dtype, layout, device, memory_config=None):
         writer.common_runtime_args = [output.buffer_address()]
         desc.kernels = [writer]
 
-    output = ttnn.generic_op([output], desc)
-    return _native_topology(output, dtype, layout, num_pages, aps)
+    # Device-filled forms carry the allocated (mesh-shaped) topology, as native's device fill does.
+    return ttnn.generic_op([output], desc)

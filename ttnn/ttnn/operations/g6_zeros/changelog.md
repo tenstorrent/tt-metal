@@ -66,3 +66,24 @@
 - Golden test progress: 19/19 expected. Nothing was xfail before this refinement. A slice was run (4 test_op cells + 2 dirty-destination loose cells), and all of it passed.
 - Issues encountered: the acceptance test's validation cases asserted that rank-3, zero-dim, non-aligned and ROW_MAJOR calls are refused. This refinement makes those legal, so they were replaced by forms that remain invalid: rank 5, rank 0, a negative dim, and bf8b + ROW_MAJOR.
 - Tests added: `test_g6_zeros_forms.py`, covering 11 forms (every model form plus generic rank 1..4 / TILE pad / wide RM row / bf8b rank 3). Each form is checked for native equality, dirty destination and program count. `test_g6_zeros_native_probe.py` is the native-threshold probe. `test_g6_zeros_perf.py::test_g6_zeros_vs_stock` measures every model form against stock.
+
+## Refinement 4 — Launch no program where native zeros writes the tensor from the host (Qwen 2237, 2239, 2240)
+- Date: 2026-12-02
+- What was done:
+  - `g6_zeros()` now checks `_native_writes_from_host(dtype, layout, N, aps)` before it allocates. This is the existing Refinement 3 gate, which mirrors native `full_impl`: a device fill only for TILE bf8b with non-zero volume, or for TILE with at least 128 KiB of padded bytes.
+  - For those host-written forms the op returns `ttnn.full(shape, 0.0, dtype, layout, device, memory_config)`, which is native's own host fill + upload. It is the API `ttnn.zeros` is built on; the op does not call `ttnn.zeros`, so a model shim on that name cannot recurse. These forms launch no device program, so the output equals native's by construction, topology included.
+  - Removed: the Refinement 3 path that ran our program for host-written forms and then stamped native's 1-D topology (`_native_topology`). Device-filled forms keep the allocated topology, as native does.
+  - `g6_zeros_plan` now reports `regime="host_write_no_program"`, `cores_used=0` for those forms.
+  - Forms where both sides launch 0 programs (a tie by design): Qwen 2237 `(1,3,2560)`, 2239 `(8,3,2560)` and 2240 `(16,3,2560)` bf16 ROW_MAJOR; every ROW_MAJOR form; TILE fp32/bf16 under 128 KiB, e.g. `(3,50)`, `(128,)`, `(1,1,480,128)` bf16; and zero-volume forms such as FLUX 370 `(1,24,0,128)`.
+  - Reused: the native-gate function, validate(), and the whole device path. Added: the host-write branch and the plan regime.
+- Device kernel ns (BH, same profiler session, stock → ours):
+  - p1 1,375,882 → 558,969
+  - p2 67,889 → 25,484
+  - p3 32,937 → 13,186
+  - p4/F369 2,021 → 1,440
+  - Qwen 2237/2239/2240: 0 programs on both sides (ours was 1,034 / 1,154 / 1,353 ns)
+  - F370: 0 / 0
+- Accuracy achieved: exact (bit-identical to native on all 11 forms: values, shape, padded shape, dtype, layout, memory config, topology); golden PCC=1.0, relative RMS=0.
+- Golden test progress: 19/19 passing.
+- Issues encountered: none. The cluster A/B harness `zeros_r9/run.sh` is hard-wired to the base checkout and chip 2, so the in-tree `test_g6_zeros_vs_stock` A/B was run under --profile instead.
+- Tests added: `test_g6_zeros_form_program_count` now covers 8 forms and asserts that ours and native launch the same number of programs. It expects 0 for the three Qwen RM forms, a TILE form below the gate and the empty form, and 1 for a TILE form at the gate, FLUX 369 and small bf8b.
