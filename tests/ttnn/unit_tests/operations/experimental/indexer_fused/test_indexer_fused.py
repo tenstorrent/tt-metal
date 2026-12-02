@@ -10,6 +10,8 @@
   Nx1 under FABRIC_2D_TORUS_XY (the production TP group of 4 on a QuietBox 2).
 - test_production_payload: each model's production cell at its production fabric packet payload (Kimi K3.1's splits
   every k entry into two packets; the other tests run at the arch maximum, one packet per entry).
+- test_fabric_config: the models' cells under FABRIC_2D, FABRIC_2D_TORUS_X and FABRIC_2D_TORUS_Y (the rest of the suite
+  opens FABRIC_2D_TORUS_XY), with each topology the fabric allows along the TP axis.
 - Exact-encoding regressions: TP partials, head-weight row ownership, query head split, cache slot addressing,
   determinism, and a captured trace replayed over the chunk schedule.
 """
@@ -185,6 +187,54 @@ def _production_payload_cells():
 @pytest.mark.parametrize("mesh_shape,fabric_payload,inputs,axes", _production_payload_cells())
 def test_production_payload(mesh_shape, fabric_payload, inputs, axes, mesh_device):
     assert ttnn._ttnn.fabric.get_tt_fabric_max_payload_size_bytes() == fabric_payload
+    run_indexer_fused(inputs, mesh_device=mesh_device, **axes)
+
+
+# The other tests open FABRIC_2D_TORUS_XY; the model opens every 2D fabric and picks Ring or Linear per axis from it.
+OTHER_FABRICS = [
+    ttnn.FabricConfig.FABRIC_2D,
+    ttnn.FabricConfig.FABRIC_2D_TORUS_X,
+    ttnn.FabricConfig.FABRIC_2D_TORUS_Y,
+]
+
+
+def _fabric_cells():
+    """Each model's 640-row cell (2 links) under every other 2D fabric, on the system mesh and the box's TP rings, with
+    each topology the fabric allows along the TP axis: Linear everywhere, Ring only on an axis the fabric wraps."""
+    meshes = [(None, sp_axis) for sp_axis in (0, 1)] + [(m, 1 - tp_axis) for m, tp_axis in ring_mock_meshes()]
+    cases = []
+    for fabric in OTHER_FABRICS:
+        for mesh_shape, sp_axis in meshes:
+            for inputs, variant in _RING_MOCK_CASES:
+                for topology in (ttnn.Topology.Linear, ttnn.Topology.Ring):
+                    axes = {
+                        "dtype": ttnn.bfloat16,
+                        "weight_dtype": ttnn.bfloat8_b,
+                        "layout": ttnn.TILE_LAYOUT,
+                        "variant": variant,
+                        "fp32_dest_acc_en": True,
+                        "sp_axis": sp_axis,
+                        "topology": topology,
+                        "num_links": 2,
+                    }
+                    if cell_feasible(inputs, axes, mesh_shape, fabric) is not None:
+                        continue
+                    shape_id = "system" if mesh_shape is None else f"{mesh_shape[0]}x{mesh_shape[1]}"
+                    cases.append(
+                        pytest.param(
+                            fabric,
+                            mesh_shape,
+                            inputs,
+                            axes,
+                            id=f"{str(fabric).split('.')[-1]}-{shape_id}-{_shape_id(inputs)}-{_axes_id(axes)}",
+                        )
+                    )
+    return cases
+
+
+@pytest.mark.parametrize("fabric_config,mesh_shape,inputs,axes", _fabric_cells())
+def test_fabric_config(fabric_config, mesh_shape, inputs, axes, mesh_device):
+    assert ttnn.get_fabric_config(mesh_device) == fabric_config
     run_indexer_fused(inputs, mesh_device=mesh_device, **axes)
 
 
