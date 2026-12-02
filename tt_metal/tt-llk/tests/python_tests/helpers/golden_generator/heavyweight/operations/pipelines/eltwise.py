@@ -22,8 +22,6 @@ class EltwiseBinaryGolden(Golden):
     HiFi4 has four of them.
     """
 
-    op_name = "eltwise"
-
     def __init__(
         self,
         operation: MathOperation = MathOperation.Elwadd,

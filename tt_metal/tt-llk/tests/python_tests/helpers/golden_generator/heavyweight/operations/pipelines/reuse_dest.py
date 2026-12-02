@@ -37,8 +37,6 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
     does it rather than carrying full precision through the loop.
     """
 
-    op_name = "eltwise_reuse_dest"
-
     def __init__(
         self,
         operation: MathOperation = MathOperation.Elwadd,
