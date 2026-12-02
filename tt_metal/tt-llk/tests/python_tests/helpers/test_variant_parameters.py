@@ -8,6 +8,7 @@ import struct
 from abc import ABC, abstractmethod
 from ctypes import c_uint32
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 from .chip_architecture import ChipArchitecture, get_chip_architecture, quasar_variant
 from .format_config import DataFormat
@@ -69,6 +70,10 @@ def fp32_bits(value: float) -> int:
 
 @dataclass
 class TemplateParameter(ABC):
+    # False for a perf-report label that emits no code: it stays out of the variant id, so a
+    # runtime() axis cannot split a compile group.
+    in_variant_hash: ClassVar[bool] = True
+
     @abstractmethod
     def convert_to_cpp(self) -> str:
         pass
@@ -518,6 +523,37 @@ class SFPU_RELU_MAX_THRESHOLD(TemplateParameter):
     def convert_to_cpp(self) -> str:
         bits = fp32_bits(self.relu_max_threshold)
         return f"#define SFPU_RELU_MAX_THRESHOLD {bits:#010x}u"
+
+
+@dataclass
+class SFPU_RELU_MAX_INT_THRESHOLD(TemplateParameter):
+    """Integer threshold for relu_max on Int32, emitted as its two's-complement uint32.
+
+    A macro for the same reason as :class:`SFPU_RELU_MIN_INT_THRESHOLD`; unset keeps the
+    dispatcher's 5. The field name is unique across classes (test_perf_header_gate.py).
+    """
+
+    relu_max_int_threshold: int = 5
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_RELU_MAX_INT_THRESHOLD {self.relu_max_int_threshold & 0xFFFFFFFF}u"
+
+
+@dataclass
+class SFPU_CLAMP_INT32_BOUNDS(TemplateParameter):
+    """clamp_tile_int32 bounds, emitted as two's-complement uint32 macros.
+
+    A macro pair because the dispatcher selects on ``#ifdef``; unset keeps its [-1000, 1000].
+    """
+
+    clamp_int32_min: int = -1000
+    clamp_int32_max: int = 1000
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"#define SFPU_CLAMP_INT32_MIN {self.clamp_int32_min & 0xFFFFFFFF}u\n"
+            f"#define SFPU_CLAMP_INT32_MAX {self.clamp_int32_max & 0xFFFFFFFF}u"
+        )
 
 
 @dataclass
@@ -2358,7 +2394,11 @@ class RELU_TYPE(TemplateParameter):
 
     ``RELU_CONFIG`` packs the mode together with a threshold, so this states the mode on its own.
     It is a template, not a runtime parameter, because every runtime field is serialised to L1.
+    It stays out of the variant id, so ids that differ only in it share one ELF where it is swept
+    as a ``runtime()`` axis (``test_pack_quasar``).
     """
+
+    in_variant_hash = False
 
     relu_type: PackerReluType = PackerReluType.NoRelu
 

@@ -76,6 +76,7 @@ std::uint32_t _start() {
     // relocation ... has no matching R_RISCV_LO12". The asm barrier makes the pointer opaque so the
     // compiler keeps a single materialization (one HI20) and reuses the register/spill instead of
     // re-emitting a lui/addi pair.
+    // See tenstorrent/tt-metal#67154.
     std::uint32_t* tdata_lma = __tdata_lma;
     asm volatile("" : "+r"(tdata_lma));
 

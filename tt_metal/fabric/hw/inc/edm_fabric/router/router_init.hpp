@@ -290,7 +290,6 @@ FORCE_INLINE void read_vc_downstream_args(VcDownstreamArgs<N>& a, size_t& i) {
     for (auto& v : a.location_info) {
         v = get_arg_val<uint32_t>(i++);
     }
-    i += N;  // buffer-index semaphores (unused by router-to-router connections)
 }
 
 // UDM: the relay block (RelayArgs); there is none on other routers (R is then NoRelayArgs).

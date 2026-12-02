@@ -4596,6 +4596,10 @@ inline bool is_unary_sfpu_op_unsupported(tt::ARCH arch, const std::string& sfpu_
             return true;
         }
     }
+    // fill_rows_tile is not ported to Quasar yet (#66973).
+    if (arch == tt::ARCH::QUASAR && sfpu_op.starts_with("fill_rows_")) {
+        return true;
+    }
     return (arch == tt::ARCH::WORMHOLE_B0 || arch == tt::ARCH::BLACKHOLE) &&
            (sfpu_op == "isinf" || sfpu_op == "isposinf" || sfpu_op == "isneginf" || sfpu_op == "isnan" ||
             sfpu_op == "isfinite");
