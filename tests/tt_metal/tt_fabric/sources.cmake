@@ -14,6 +14,7 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_router/test_2d_route_codec.cpp
     fabric_router/test_axis_topology_sweep.cpp
     fabric_router/test_mcast_reverse_tree.cpp
+    fabric_router/test_inter_domain_mesh.cpp
     fabric_router/test_physical_grouping_descriptor.cpp
     fabric_router/test_topology_mapper.cpp
     fabric_router/test_topology_mapper_utils.cpp
@@ -58,6 +59,7 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_router/test_link_health.cpp
     graph/test_logical_graph_lowering.cpp
     graph/test_graph_fabric_mock_compile.cpp
+    inter_domain/test_inter_domain.cpp
 )
 
 set(UNIT_TESTS_PHYSICAL_DISCOVERY_SRC physical_discovery/test_physical_system_descriptor.cpp)

@@ -4587,6 +4587,19 @@ inline bool is_unary_sfpu_op_unsupported(tt::ARCH arch, const std::string& sfpu_
     if (arch != tt::ARCH::QUASAR && sfpu_op == "rsub_unary_rne") {
         return true;
     }
+    // On Quasar, add/sub/mul_binary_tile and copy_dest_values fix ITERATIONS at 8 (a static_assert in the compute
+    // API): their partial-iteration forms are not ported, so the kernel would not build. Their 8-iteration forms run.
+    if (arch == tt::ARCH::QUASAR && (sfpu_op.starts_with("add_binary_") || sfpu_op.starts_with("sub_binary_") ||
+                                     sfpu_op.starts_with("mul_binary_") || sfpu_op.starts_with("copy_dest_"))) {
+        const auto& partial_ops = unit_tests::sfpu_util::sfpu_partial_tile_ops;
+        if (const auto it = partial_ops.find(sfpu_op); it != partial_ops.end() && it->second.second < 8) {
+            return true;
+        }
+    }
+    // fill_rows_tile is not ported to Quasar yet (#66973).
+    if (arch == tt::ARCH::QUASAR && sfpu_op.starts_with("fill_rows_")) {
+        return true;
+    }
     return (arch == tt::ARCH::WORMHOLE_B0 || arch == tt::ARCH::BLACKHOLE) &&
            (sfpu_op == "isinf" || sfpu_op == "isposinf" || sfpu_op == "isneginf" || sfpu_op == "isnan" ||
             sfpu_op == "isfinite");

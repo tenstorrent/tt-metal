@@ -44,6 +44,12 @@ void IndexedFillDeviceOperation::validate_on_program_cache_miss(
         "indexed_fill: input_a layout must be ROW_MAJOR or TILE, got {}",
         input_tensor_a.layout());
     TT_FATAL(input_tensor_b.layout() == input_tensor_a.layout(), "Inputs must be same layout");
+    // The kernels copy input_b's pages into the output as they are, so its dtype must be input_a's.
+    TT_FATAL(
+        input_tensor_b.dtype() == input_tensor_a.dtype(),
+        "indexed_fill: input_a and input_b must have the same dtype, got {} and {}",
+        input_tensor_a.dtype(),
+        input_tensor_b.dtype());
 
     // Rank-4 is required: compute_geometry and the shard-local kernel use hardcoded
     // padded_shape()[1] / [2] indexing that assumes [B, H, W, D] layout.
@@ -99,6 +105,11 @@ void IndexedFillDeviceOperation::validate_on_program_cache_miss(
             static_cast<uint32_t>(input_tensor_b_shape[args.dim]),
             batch_ids.padded_shape()[-1]);
     }
+    // The reader stages only the first row of batch_id, so any rows after it would be ignored.
+    TT_FATAL(
+        batch_ids.logical_volume() == batch_ids.logical_shape()[-1],
+        "indexed_fill: batch_id must hold its indices in its last dim, with every other dim of size 1; got shape {}",
+        batch_ids.logical_shape());
     TT_FATAL(batch_ids.layout() == Layout::ROW_MAJOR, "Batch IDs must be ROW MAJOR");
     TT_FATAL(
         batch_ids.dtype() == DataType::UINT32 || batch_ids.dtype() == DataType::INT32,

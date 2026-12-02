@@ -119,7 +119,11 @@ split_across_cores(CoreCoord grid_size, uint32_t nbatch, uint32_t ntiles_h, uint
             // supported in multicore version for now."); TT_ASSERT(ntiles_w == 64, "Only Resnet50 shapes are supported
             // in multicore version for now.");
 
-            TT_ASSERT(nbatch <= grid_size.y, "Unsupported case with nbatch > grid_size.y!");
+            TT_FATAL(
+                nbatch <= grid_size.y,
+                "nbatch ({}) should be at most grid_size.y ({}) but isn't",
+                nbatch,
+                grid_size.y);
 
             if (nbatch_per_core_h == 0) {
                 // there are multiple cores along h per batch
@@ -218,8 +222,11 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreProgramFactor
 
     uint32_t unpadded_row_size_nbytes = a.padded_shape()[3] * a.element_size();
     uint32_t padded_row_size_nbytes = output_shape[3] * a.element_size();  // Assuming output is same datatype as input
-    TT_ASSERT(
-        unpadded_row_size_nbytes <= padded_row_size_nbytes, "Padded output tensor size should be >= input tensor size");
+    TT_FATAL(
+        unpadded_row_size_nbytes <= padded_row_size_nbytes,
+        "padded row size ({} bytes) should be at least the unpadded row size ({} bytes) but isn't",
+        padded_row_size_nbytes,
+        unpadded_row_size_nbytes);
 
     distributed::MeshDevice* device = a.device();
 

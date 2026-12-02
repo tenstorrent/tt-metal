@@ -25,7 +25,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.common.utility_functions import comp_pcc, is_blackhole
+from tt_py_test_utils_common.utility_functions import comp_pcc, is_blackhole
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_dims, moe_block_words_slab
 from block_cases import MESHES, MODELS
 from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import flat_weights_module
@@ -50,10 +50,11 @@ class Case:
     chunk: int = 5120
     perf_margin: float = 0.05  # (over the baseline in test_experts_combine_checks.COMBINE_US)
     seed: int = 5
+    down_scale: float = 1.0  # the routed experts' down weights times this (a power of two: exact on the bfp4 grid)
 
     @property
     def id(self):
-        return f"{self.model}-{self.mesh}-{self.chunk}"
+        return f"{self.model}-{self.mesh}-{self.chunk}" + (f"-down{self.down_scale:g}" if self.down_scale != 1 else "")
 
 
 CASES = [
@@ -70,9 +71,9 @@ CASES = [
 ]
 
 
-def _params(routings):
+def _params(routings, cases=CASES):
     out = []
-    for c in CASES:
+    for c in cases:
         shape, make_params, topology = MESHES[c.mesh]
         # exactly the machine's chip count (conftest's mesh_device skips any other before the mesh opens): an 8x4 case
         # on a Galaxy, a 4x4 / 2x4 one on the tray (half) TT_VISIBLE_DEVICES narrows it to, with its
@@ -89,6 +90,11 @@ ARGS = "case, routing, mesh_device, device_params"
 INDIRECT = ["mesh_device", "device_params"]
 PARAMS = pytest.mark.parametrize(ARGS, _params(ROUTINGS), indirect=INDIRECT)
 CASE_PARAMS = pytest.mark.parametrize(ARGS, _params((None,)), indirect=INDIRECT)
+# Large terms: the down weights x 2^10, so many of a token's weighted rows are past 2^23 counts of the snap's q (|term|
+# >= 512 at q 2^-14: the snap's large-value range) while each token's sum stays well inside 2^31 q (131072).
+LARGE_PARAMS = pytest.mark.parametrize(
+    ARGS, _params(("uniform",), [Case("glm53", "8x4", 5120, down_scale=2.0**10)]), indirect=INDIRECT
+)
 
 
 def _bias(E, routing, seed, chips):
@@ -133,7 +139,8 @@ class HostWeights:
         g = torch.Generator().manual_seed(case.seed)
         r = lambda *s, sc: torch.randn(*s, generator=g) * sc  # noqa: E731
         Hr, I, H, Is = d.routed_width, d.routed_expert_hidden_dim, d.emb_dim, d.shared_expert_hidden_dim
-        local = [(r(Hr, I, sc=Hr**-0.5), r(Hr, I, sc=Hr**-0.5), r(I, Hr, sc=I**-0.5)) for _ in range(EPC)]
+        dn = I**-0.5 * case.down_scale
+        local = [(r(Hr, I, sc=Hr**-0.5), r(Hr, I, sc=Hr**-0.5), r(I, Hr, sc=dn)) for _ in range(EPC)]
         f32 = lambda t: None if t is None else ttnn.from_torch(t, dtype=ttnn.float32)  # noqa: E731
         shared = (r(Is, H, sc=H**-0.5), r(Is, H, sc=H**-0.5), r(H, Is, sc=Is**-0.5))
         router = r(d.num_experts, H, sc=H**-0.5)

@@ -13,13 +13,13 @@ from helpers.llk_params import (
     Transpose,
 )
 from helpers.matmul_sweep import (
-    DEST_RT_CT_BLOCKS,
     PERF_RING_TILES,
+    dest_corner_mn,
     generate_tile_dims,
-    mid_fill_rt_ct_pairs,
     unpack_matmul_fits_perf_ring,
 )
 from helpers.param_config import (
+    flat_axes,
     input_output_formats,
     max_dest_tiles,
     parametrize,
@@ -40,15 +40,6 @@ from helpers.test_variant_parameters import (
 # Cold start, functional-max inner dim, and reuse/bandwidth.
 KT_DIMS = [1, 4, 32]
 DEST_SYNC_MODES = [DestSync.Half, DestSync.Full]
-
-
-def dest_corner_mn(max_tiles: int) -> List[tuple]:
-    """1×1, dest-fill vectors/square, dest occupancy blocks, and half-dest mid-fill when they fit."""
-    square = int(max_tiles**0.5)
-    corners = [(1, 1), (1, max_tiles), (max_tiles, 1), (square, square)]
-    corners.extend((rt, ct) for rt, ct in DEST_RT_CT_BLOCKS if rt * ct <= max_tiles)
-    corners.extend(mid_fill_rt_ct_pairs(max_tiles))
-    return list(dict.fromkeys(corners))
 
 
 def generate_dest_corner_combinations(max_tiles: int, kt_dims=KT_DIMS) -> List[tuple]:
@@ -89,42 +80,64 @@ def matmul_combos(
     }
 
     return [
-        (format, accumulation, dest_sync, dims)
+        (
+            format,
+            accumulation,
+            dest_sync,
+            matrix_b[1] // TILE_DIM,
+            matrix_a[0] // TILE_DIM,
+            matrix_a[1] // TILE_DIM,
+        )
         for format in formats
         for accumulation in _acc_modes(format)
         for dest_sync in DEST_SYNC_MODES
-        for dims in dimensions[_max_tiles(format, accumulation, dest_sync)]
+        for matrix_a, matrix_b in dimensions[
+            _max_tiles(format, accumulation, dest_sync)
+        ]
     ]
+
+
+MATMUL_AXIS_NAMES = ("formats", "dest_acc", "dest_sync", "ct_dim", "rt_dim", "kt_dim")
 
 
 @pytest.mark.perf
 @parametrize(
-    combos=matmul_combos(
-        formats=input_output_formats(
-            [
-                DataFormat.Float16_b,
-                DataFormat.Float32,
-                DataFormat.Bfp8_b,
-            ]
-        ),
-        dest_acc=lambda formats: (
-            [DestAccumulation.Yes]
-            if is_dest_acc_needed(formats)
-            else [DestAccumulation.No, DestAccumulation.Yes]
+    **flat_axes(
+        MATMUL_AXIS_NAMES,
+        matmul_combos(
+            formats=input_output_formats(
+                [
+                    DataFormat.Float16_b,
+                    DataFormat.Float32,
+                    DataFormat.Bfp8_b,
+                ]
+            ),
+            dest_acc=lambda formats: (
+                [DestAccumulation.Yes]
+                if is_dest_acc_needed(formats)
+                else [DestAccumulation.No, DestAccumulation.Yes]
+            ),
         ),
     ),
     math_fidelity=ALL_MATH_FIDELITIES,
 )
 def test_perf_matmul(
     perf_report,
-    combos,
+    formats,
+    dest_acc,
+    dest_sync,
+    ct_dim,
+    rt_dim,
+    kt_dim,
     math_fidelity,
 ):
-
-    formats, dest_acc, dest_sync, (matrix_a, matrix_b) = combos
-
     # Calculate all matmul dimensions using helper function
-    dims = generate_tile_dims((matrix_a, matrix_b))
+    dims = generate_tile_dims(
+        (
+            [rt_dim * TILE_DIM, kt_dim * TILE_DIM],
+            [kt_dim * TILE_DIM, ct_dim * TILE_DIM],
+        )
+    )
 
     variant_tile_count = dims.rt_dim * dims.ct_dim * dims.kt_dim
     # PERF_ADDRESS rings are PERF_RING_TILES (tests/helpers/include/perf.h).
