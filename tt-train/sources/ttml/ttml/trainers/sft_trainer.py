@@ -210,6 +210,7 @@ class SFTTrainer:
         self.eval_dataloader = eval_dataloader
         self.config = config
         self.step = 0  # 0-based; incremented after each optimizer step
+        self.last_eval_loss: Optional[float] = None  # set by evaluate()
         if self.config.max_grad_norm > 0:
             validate_clip_grad_norm(self.model)
 
@@ -325,7 +326,7 @@ class SFTTrainer:
 
             if cfg.eval_interval > 0 and self.step % cfg.eval_interval == 0:
                 if self.eval_dataloader is not None:
-                    val_loss = self._eval()
+                    val_loss = self.evaluate()
                     bar.set_postfix(
                         {
                             "loss": f"{step_loss:.4f}",
@@ -334,8 +335,6 @@ class SFTTrainer:
                         },
                         refresh=False,
                     )
-                    for cb in list(self._callbacks):
-                        cb.on_eval_end(self, self.step, val_loss)
 
             if cfg.save_interval > 0 and self.step % cfg.save_interval == 0 and self.step > 0:
                 save_path = self._save_checkpoint()
@@ -407,6 +406,20 @@ class SFTTrainer:
         loss = ttml.parallel.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.NONE)  # [B, 1, T, 1]
         loss = loss * batch.loss_mask  # zero out prompt + padding
         return ttml.ops.unary.mean(loss)
+
+    def evaluate(self) -> float:
+        """Run one pass over the eval dataloader, fire ``on_eval_end(step, loss)``, and return the mean loss.
+
+        The loop calls it every ``eval_interval`` steps. A caller that drives the trainer (a training job) calls it
+        too, for the loss before the first step or after the last one. The result is kept as ``last_eval_loss``.
+        """
+        if self.eval_dataloader is None:
+            raise ValueError("SFTTrainer.evaluate needs an eval_dataloader")
+        val_loss = self._eval()
+        self.last_eval_loss = val_loss
+        for cb in list(self._callbacks):
+            cb.on_eval_end(self, self.step, val_loss)
+        return val_loss
 
     def _eval(self) -> float:
         """Run one pass over the eval dataloader and return mean loss."""
