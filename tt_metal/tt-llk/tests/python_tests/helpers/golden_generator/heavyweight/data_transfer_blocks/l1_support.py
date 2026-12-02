@@ -119,7 +119,14 @@ class L1Support:
 
     @property
     def dest_formats(self) -> FrozenSet[DataFormat]:
-        """Dest formats available on this architecture."""
+        """Dest formats available on this architecture.
+
+        Derived from the L1 set on purpose, which conflates two questions and
+        happens to answer both correctly on all three architectures today. The
+        first Dest format that is not also an L1 format goes quietly missing
+        here rather than raising; give `L1Support` its own Dest set when that
+        happens, rather than widening `formats`.
+        """
         return DEST_STORAGE_FORMATS & self.formats
 
     def check_dest_format(self, dest_format: DataFormat) -> None:
