@@ -23,7 +23,7 @@
 //   c_6   S          32x32  kv x 2    the state at t = 0, of this unit and the next   reader -> pass 2 seed (utd); c_20 is its matmul view
 //   c_7   ones32     32x32  1         all 1.0, written once at kernel start           reader -> constants pass in0
 //   c_8   zero32     32x32  1         zeros, written once                             reader -> compute (utd)
-//   c_9   ecol32     32x32  1         exp(gcol32): column 0 = e, elsewhere 1          compute -> vector pass, pass 2 (utd)
+//   c_9   ecol32     32x32  1         column 0 rows 0..3 = e = exp(g)                 compute -> vector pass, pass 2 (utd)
 //   c_10  obf16      n/a    1 page    the writer's bf16 rows of o, Vt x 2 x 32 B       writer scratch (bf16 output only)
 //   c_11  craw16     16x32  1         [0, 0] = c = q_tilde . k_hat                    compute -> constants pass
 //   c_12  raw64      n/a    1 page    the 64-byte DRAM-aligned chunks of bf16 rows      reader scratch (bf16 inputs only)

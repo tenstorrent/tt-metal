@@ -87,19 +87,19 @@ class Expected:
 # geometry the op picks (V-slices, units looped per core beyond the grid). On a P100 several rows are outside the
 # margin.
 EXPECTED_BLACKHOLE = {
-    "b1_hv12_t1": Expected(program_us=13.51, chain_us=13.51, ops_per_call=1),
-    "b1_hv12_t1_bf16_norm": Expected(program_us=14.52, chain_us=14.52, ops_per_call=1),
-    "b1_hv12_t1_nv1": Expected(program_us=18.17, chain_us=18.17, ops_per_call=1),
-    "b1_hv12_t1_nv2": Expected(program_us=14.87, chain_us=14.87, ops_per_call=1),
-    "b8_hv12_t1": Expected(program_us=39.35, chain_us=39.35, ops_per_call=1),
-    "b16_hv12_t1": Expected(program_us=69.92, chain_us=69.92, ops_per_call=1),
-    "b32_hv12_t1": Expected(program_us=134.16, chain_us=134.16, ops_per_call=1),
-    "b1_hv6_t1": Expected(program_us=11.16, chain_us=11.16, ops_per_call=1),
-    "b1_hv32_t1": Expected(program_us=24.22, chain_us=24.22, ops_per_call=1),
-    "b1_hv24_t1": Expected(program_us=19.33, chain_us=19.33, ops_per_call=1),
-    "b1_hv12_t4": Expected(program_us=26.10, chain_us=26.10, ops_per_call=1),
-    "b1_hv12_t8": Expected(program_us=41.02, chain_us=41.02, ops_per_call=1),
-    "b1_hv12_t12": Expected(program_us=56.70, chain_us=56.70, ops_per_call=1),
+    "b1_hv12_t1": Expected(program_us=13.30, chain_us=13.30, ops_per_call=1),
+    "b1_hv12_t1_bf16_norm": Expected(program_us=14.27, chain_us=14.27, ops_per_call=1),
+    "b1_hv12_t1_nv1": Expected(program_us=18.12, chain_us=18.12, ops_per_call=1),
+    "b1_hv12_t1_nv2": Expected(program_us=14.52, chain_us=14.52, ops_per_call=1),
+    "b8_hv12_t1": Expected(program_us=39.38, chain_us=39.38, ops_per_call=1),
+    "b16_hv12_t1": Expected(program_us=70.39, chain_us=70.39, ops_per_call=1),
+    "b32_hv12_t1": Expected(program_us=132.40, chain_us=132.40, ops_per_call=1),
+    "b1_hv6_t1": Expected(program_us=10.87, chain_us=10.87, ops_per_call=1),
+    "b1_hv32_t1": Expected(program_us=24.03, chain_us=24.03, ops_per_call=1),
+    "b1_hv24_t1": Expected(program_us=19.02, chain_us=19.02, ops_per_call=1),
+    "b1_hv12_t4": Expected(program_us=25.58, chain_us=25.58, ops_per_call=1),
+    "b1_hv12_t8": Expected(program_us=41.37, chain_us=41.37, ops_per_call=1),
+    "b1_hv12_t12": Expected(program_us=57.63, chain_us=57.63, ops_per_call=1),
 }
 
 
