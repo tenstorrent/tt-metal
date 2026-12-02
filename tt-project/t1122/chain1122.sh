@@ -8,6 +8,9 @@
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1122; P=/home/smarton/fasth3/tt-metal/tt-project
 N=${1:?name}; LABEL=${2:?label}; PLAN=${3:?plan}; OPT=${4:--}; MAXJOBS=${5:-2}; CAP=18
+# <name>.plan, when it is there, replaces the plan argument: a clip added to a chain the sequencer has not started yet
+# (the shift-12 clip of the update of 23:50 PST 12-01 in j7)
+[ ! -s "$D/$N.plan" ] || PLAN=$(tr -d ' \n' < "$D/$N.plan")
 SHA=${T1122_SHA:-$(cat $R/tree-9cf21b09f31b/COMMIT)}; RUN=run1122.sh; TREE="the served commit"
 # arm e (labels hf.e, lx.e): tt-metal main's built tree of task 1108, its own run script
 case $LABEL in *.e) SHA=$(cat $P/t1108/COMMIT.build); RUN=run1122e.sh; TREE="tt-metal main" ;; esac

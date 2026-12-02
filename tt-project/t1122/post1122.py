@@ -29,6 +29,9 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I leaves the script's own folder off the path
+import facts1122  # noqa: E402
+
 R = Path("/home/smarton/fasth3/data/t1122/out")
 OUT = Path("/home/smarton/fasth3/private/served-vs-dense")
 D = Path(__file__).resolve().parent
@@ -37,12 +40,12 @@ X264 = "colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv"
 EXPORT = f"-c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p -x264-params {X264}"
 FF, FP = "/usr/bin/ffmpeg", "/usr/bin/ffprobe"
 NAME = re.compile(r"^([a-z0-9]+)-(ex1|ex4s|ex4|c4)-(6|10)-f(\d+)-([a-z][a-z0-9]*)-s(\d+)$")
-RANK = {"a": 0, "b": 5, "c": 6, "d": 7, "e": 8}  # sparse to dense; any other arm (a ladder step) sits between a and b
-DESC = {"a": "as served", "b": "all dense", "c": "all dense, no low-res", "d": "c + main fidelity, no AdaLN precompute", "e": "tt-metal main"}
+RANK = {"a": 0, "b": 5, "c": 6, "d": 7, "d12": 7.5, "e": 8}  # sparse to dense; any other arm (a ladder step) sits between a and b
+DESC = {"a": "as served", "b": "all dense", "c": "all dense, no low-res", "d": "c + main fidelity, no AdaLN precompute", "d12": "d at the vendor's video shift", "e": "tt-metal main"}
 WIN, GRID, EDGE, NF = 256, 64, 32, 8
 KEEP = ("name", "label", "job", "case", "kind", "seconds", "seed", "forwards", "mode", "arm_env", "arm_sinks", "size", "frames", "prompt_sha256",
         "weights", "pattern_ran", "lowres_forwards", "lowres_latent", "sol_schedule", "sol_asked", "ring_matmul_lofi", "noise_sha256",
-        "latent_sha256", "crc32", "audio_sha256", "render_s", "to_denoise_s", "step_s", "sections_s", "warnings", "attention_log", "tree", "speed_defaults")
+        "latent_sha256", "crc32", "audio_sha256", "render_s", "to_denoise_s", "step_s", "sections_s", "warnings", "attention_log", "tree", "speed_defaults", "variant")
 
 
 def run(cmd, **kw):
@@ -102,6 +105,7 @@ def export_label(label):
             if not clip.exists():
                 clip, scratch = export(src, name, rec)
                 row = {k: rec.get(k) for k in KEEP}
+                row.update(facts1122.facts(row))
                 row.update(clip=str(clip), clip_sha256=hashlib.sha256(clip.read_bytes()).hexdigest()[:16], export=EXPORT + ", 24 fps, AAC 192k stereo")
                 with open(OUT / "clips" / "index.jsonl", "a") as f:
                     f.write(json.dumps(row) + "\n")
@@ -113,6 +117,21 @@ def export_label(label):
             print(f"POST1122 {name}: {clip}", flush=True)
         except Exception as e:  # one bad clip does not hold the others; its lossless frames stay
             print(f"POST1122 FAILED {name}: {type(e).__name__}: {e}", flush=True)
+
+
+def reindex():  # every row's shift, tree, load switches and speed defaults, copied again from the job records (facts1122.py)
+    p = OUT / "clips" / "index.jsonl"
+    if not p.exists():
+        return
+    old = [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+    new = []
+    for r in old:
+        f = facts1122.facts(r)
+        new.append({**r, **{k: v for k, v in f.items() if v is not None or r.get(k) is None}})
+    if new != old:
+        p.with_name(".index.tmp").write_text("".join(json.dumps(r) + "\n" for r in new))
+        os.replace(p.with_name(".index.tmp"), p)
+        print(f"REINDEX1122 {sum(a != b for a, b in zip(old, new))} of {len(new)} rows filled from the job records", flush=True)
 
 
 def index():
@@ -199,7 +218,8 @@ def sheet(rows, labels, path, fmt):
 def arm_label(arm, rec, legend=False):
     rec = rec or {}
     pat = rec.get("pattern_ran") or "?"
-    return f"{arm}  {DESC.get(arm, 'ladder arm')}  [{pat}]" + ("  L low-res  d dense  s sparse" if legend else "")
+    vs = f"  video shift {rec['video_shift']:g}" if rec.get("video_shift") is not None else ""
+    return f"{arm}  {DESC.get(arm, 'ladder arm')}  [{pat}]{vs}" + ("  L low-res  d dense  s sparse" if legend else "")
 
 
 def pair(left, right, text_l, text_r, out, tmpdir):
@@ -255,7 +275,8 @@ def look():
                 print(f"LOOK1122 {key}: arms {list(arms)} windows { {k: (v['x'], v['y']) for k, v in regions[key]['windows'].items()} }", flush=True)
             names = list(arms)
             dense = [a for a in names if a in "bcde"]
-            wanted = [(x, "a") for x in names if x != "a" and "a" in arms] + list(zip(dense[1:], dense[:-1]))
+            wanted = [(x, "a") for x in names if x not in ("a", "d12") and "a" in arms] + list(zip(dense[1:], dense[:-1]))
+            wanted += [("d12", "d")] if "d12" in arms and "d" in arms else []  # the shift pair: one start noise, shift 12 left, shift 6 right
             for left, right in wanted:
                 out = OUT / "pairs" / f"{key}-{left}-vs-{right}.mp4"
                 if out.exists():
@@ -271,9 +292,14 @@ def look():
 if __name__ == "__main__":
     for d in ("clips", "strips"):
         (OUT / d).mkdir(parents=True, exist_ok=True)
+    if sys.argv[1] == "--reindex":
+        reindex()
+        sys.exit(0)
     if sys.argv[1] == "--export":  # the playable clips only: no crops, no pairs (the early notify of the update of 23:00 PST 12-01)
         export_label(sys.argv[2])
+        reindex()
         sys.exit(0)
     if sys.argv[1] != "--look":
         export_label(sys.argv[1])
+    reindex()
     look()

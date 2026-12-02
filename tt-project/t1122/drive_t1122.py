@@ -79,6 +79,9 @@ ARMS = {
     "b": {"env": {"H3_SOL_ATTN": "0"}, "sinks": None},
     "c": {"env": {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"}, "sinks": None},
     **{x: {"env": {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"}, "sinks": None} for x in ("d", "dm", "ds", "da", "dv")},
+    # d at the vendor script's video shift (update of 23:50 PST 12-01). "video_shift" is the pipeline's own field, which the
+    # tree reads when it builds each request's schedulers: set on the loaded pipeline for this request alone, put back after it
+    "d12": {"env": {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"}, "sinks": None, "video_shift": 12.0},
     "k": {"env": {}, "sinks": True},
     "l": {"env": {"MINIMAX_H3_LOWRES_STEPS": "0"}, "sinks": None},
     "j": {"env": {"H3_SOL_DENSE_JOB": "1"}, "sinks": None},
@@ -298,6 +301,11 @@ def test_t1122(mesh_device):
         host = _host()
         error = out = None
         asked_schedule = pipeline._requested_sol_schedule()
+        shifts0 = (pipeline.video_shift, pipeline.audio_shift)
+        if arm.get("video_shift") is not None:
+            assert TREE and getattr(pipeline, "hyperflow", None) is None, f"{name}: a shift per request only on an adapter with no fixed grid"
+            pipeline.video_shift = float(arm["video_shift"])
+        shifts = (pipeline.video_shift, pipeline.audio_shift)
         t = clock["t0"] = time.perf_counter()
         try:
             out = pipeline(cases[c["case"]]["video_prompt"], seed=c["seed"], on_event=on_event, num_inference_steps=asked,
@@ -316,6 +324,7 @@ def test_t1122(mesh_device):
                 os.environ.pop(k, None)
             os.environ.update(base)
             policy.SOL_PRESETS = presets0
+            pipeline.video_shift, pipeline.audio_shift = shifts0
         start = marks.get("denoising", [t])[0]
         flags, first = req.get("dense_steps", []), req.get("first_stage", [])
         low = next((re.search(r"low-res first stage: (\d+) of (\d+) forwards at latent (\d+x\d+)", x) for x in lines if "low-res first stage" in x), None)
@@ -327,6 +336,7 @@ def test_t1122(mesh_device):
         rec = {
             "name": name, "token": c["token"], "case": c["case"], "kind": "start frame" if keys else "text", "seconds": c["dur"],
             "seed": c["seed"], "forwards": forwards, "mode": c["mode"], "arm_env": env, "load_env": base, "variant": VARIANT, "arm_sinks": arm.get("sinks"),
+            "video_shift": shifts[0], "audio_shift": shifts[1], "load_video_shift": shifts0[0],
             "size": f"{WIDTH}x{HEIGHT}", "frames": c["frames"], "frame_files": {k: str(f) for k, f in c["files"].items()},
             "prompt_sha256": cases[c["case"]]["sha256"][:12], "prompt_chars": cases[c["case"]]["chars"], "weights": weights,
             "pattern_ran": pattern, "lowres_forwards": n_low, "lowres_latent": low.group(3) if low else None,
@@ -344,6 +354,7 @@ def test_t1122(mesh_device):
             (env.get("H3_SOL_ATTN") != "0" or schedule is None, f"H3_SOL_ATTN=0 but the schedule is {schedule}"),
             (env.get("MINIMAX_H3_LOWRES_STEPS") != "0" or n_low == 0, f"MINIMAX_H3_LOWRES_STEPS=0 but {n_low} low-res forwards ran"),
             (len(pattern) == forwards, f"pattern {pattern!r} for {forwards} forwards"),
+            (pipeline.video_shift == shifts0[0], f"video shift left at {pipeline.video_shift}, loaded with {shifts0[0]}"),
         ]
         rec["warnings"] = [why for ok, why in checks if not ok]
         if error is not None:

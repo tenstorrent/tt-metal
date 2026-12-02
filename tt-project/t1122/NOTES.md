@@ -61,3 +61,23 @@ jN.state (job ids), jN.log, jN.exported (after its post), jN.done (rc at exit) h
 2. Step 3 logic: d dark and e dark -> shimmer is Sol-Attn only; e shimmers -> say at once the fault is in code main shares.
 3. Start-frame cell: tcrop.py windows 1150,300,192 and 0,270,192 beside main-hf-ex4-s44.mp4 and ltxrt-box-hf-ex4-s44.mp4 (fine-noise/main-vs-ltx-rt/clips).
 4. Notify each reading; update README.reading; tp-commit; obligation progress o408, o379, o413; final result.json with `message`.
+
+## State at 00:20 PST 12-02 (run 4113; the update of 23:50 PST 12-01, order o413)
+- Shift pair (update item 1): arm `d12` in drive_t1122.py = arm d with `pipeline.video_shift = 12.0` set for that one request and put
+  back after it (audio stays 3; the job loads LightX2V at 6/3). No code change of the tree, no extra model load. It is the third clip
+  of chain j7 (label lx.d): `j7.plan` = ex4-10-f4-d-s42, ex1-10-f4-d-s42, ex4-10-f4-d12-s42 (chain1122.sh reads jN.plan when it
+  exists). Clip `lx-ex4-10-f4-d12-s42`, set `lx-ex4-10-f4-s42`, pair `pairs/lx-ex4-10-f4-s42-d12-vs-d.mp4` (shift 12 left, 6 right).
+  CPU check done (collect: 1 test; grids shift 6 = 1.0 0.94737 0.85714 0.66667 0.0, shift 12 = 1.0 0.97297 0.92308 0.8 0.0).
+  j7 goes in behind 103, 105, 106 (seq1 waits until fewer than 3 of ours are queued).
+- Records, not typing (update item 2): facts1122.py copies each clip's forwards as run, request switches, load switches, shifts,
+  sigma grids, tree and "speed defaults still on" from out/<label>/renders.jsonl, setup.jsonl and run.log. post1122.py puts them in
+  the index rows (`--reindex` refills old rows; old values kept where no record holds one), table1122.py and early1122.py print them.
+  index.jsonl reindexed (15 rows), TABLE.txt rebuilt (15 rows).
+- Watchers (detached, each notifies a clip's path once its marker exists): early lx-d (run 4098) and early-d12 (run 4113: log
+  state/runs/4113/early-d12.log) for the shift pair.
+- Broker at 00:14 PST: 100 (another project, 25 min) running; ours 103, 105, 106 queued next. Nothing new rendered since 23:42.
+## Next wake (replaces the list above where they differ)
+1. For each new jN.exported: read crops/look sheets, check e's noise sha256 equals a's, `bash measure1122.sh`, notify one line a pair.
+2. Shift pair: check the d12 record's video_sigmas is the shift-12 grid and its noise sha256 equals the other LightX2V seed-42 ex4
+   clips'; read the pair's temporal crops (same 256 px region in both); report the pair with my own line, no shimmer number as verdict.
+3. Then as before: start-frame cell tcrop windows, README.reading, tp-commit, obligations, final result.json `message`.

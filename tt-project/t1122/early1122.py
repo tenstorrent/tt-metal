@@ -4,13 +4,17 @@ import json
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I leaves the script's own folder off the path
+import facts1122  # noqa: E402
+
 OUT = Path("/home/smarton/fasth3/private/served-vs-dense")
-ARM = {"a": "as served", "b": "every forward dense", "c": "every forward dense, no low-res first forwards", "d": "c + main's matmul fidelity, no step cache, no AdaLN precompute", "e": "tt-metal main"}
+ARM = {"a": "as served", "b": "every forward dense", "c": "every forward dense, no low-res first forwards", "d": "c + main's matmul fidelity, no step cache, no AdaLN precompute",
+       "d12": "d at the vendor script's video shift 12, beside d at our shift 6", "e": "tt-metal main"}
 rows = {}
 for line in (OUT / "clips" / "index.jsonl").read_text().splitlines():
     r = json.loads(line)
     rows[r["name"]] = r
-out, noise, jobs = [], set(), set()
+out, noise, jobs, loads = [], set(), set(), set()
 for name in sys.argv[1:]:
     r = rows.get(name)
     if r is None:
@@ -19,30 +23,18 @@ for name in sys.argv[1:]:
     p = r["pattern_ran"]
     low, dense, sparse = p.count("L"), p.count("d"), p.count("s")
     mode = f"{low} low-res + {dense} dense + {sparse} sparse forwards ({p})" if low or sparse else f"all {dense} forwards dense ({p})"
-    on = []
-    if sparse:
-        on.append(f"Sol-Attn ({r['sol_schedule']})")
-    if low:
-        on.append(f"low-res first {low} forwards (latent {r['lowres_latent']})")
-    variant = (r.get("label") or "").partition(".")[2]
-    if variant not in ("d", "e"):
-        on += ["ltx-rt matmul fidelity", "AdaLN precompute", "ltx-rt VAE decode"]
-    elif variant == "d":
-        on.append("ltx-rt VAE decode code (its matmuls at HiFi4)")
-    if r.get("ring_matmul_lofi"):
-        on.append("LoFi ring matmuls")
+    f = facts1122.facts(r)  # copied from the job's records, never typed (update of 23:50 PST 12-01)
+    loads.add(f"{f['tree'] or 'not recorded'}; switched back at load: {facts1122.kv(f['load_switched_back'])}; "
+              f"other load switches: {facts1122.kv(f['load_switches_other'])}")
     steps = r["step_s"]
     noise.add(json.dumps(r["noise_sha256"]))
     jobs.add(str(r.get("job")))
-    out.append(f"- clips/{name}.mp4: arm {r['mode']} ({ARM.get(r['mode'], r['mode'])}); {mode}; speed defaults still on: {', '.join(on) or 'none'}; "
-               f"no step cache; device {r['render_s']} s the clip, {round(sum(steps), 2)} s in its {len(steps)} forwards (last forward {steps[-1]} s)")
+    out.append(f"- clips/{name}.mp4: arm {r['mode']} ({ARM.get(r['mode'], r['mode'])}); {mode}; video/audio shift {facts1122.shift_text(f)}; "
+               f"switches of the request: {facts1122.kv(f['arm_env'])}; speed defaults still on: {'; '.join(f['speed_defaults']) or 'none'}; device {r['render_s']} s the clip, {round(sum(steps), 2)} s in its {len(steps)} forwards (last forward {steps[-1]} s)")
 got = [rows[n] for n in sys.argv[1:] if n in rows]
 label = got[0].get("label", "") if got else ""
 model = {"hf": "HyperFlow 8 forwards", "lx": "LightX2V 4 forwards"}.get(label.partition(".")[0], label)
-tree = {"e": "tt-metal main ef845e9eb28a as it is (Parshwa's code: no Sol-Attn, no low-res first forwards, none of ltx-rt's speed defaults)",
-        "d": "ltx-rt 9cf21b09f31b (the served commit's python on build 637749d9365e) with our optimizations switched back at load: accurate attention matmuls, "
-             "HiFi4 QKV / FF-up / SDPA / VAE-decoder matmuls, no step cache, no AdaLN precompute; per clip Sol-Attn off and no low-res first forwards"}.get(
-    label.partition(".")[2], "ltx-rt 9cf21b09f31b (the served commit's python on build 637749d9365e)")
+tree = " / ".join(sorted(loads)) + " (from the job's load record)"
 cells = sorted({f"case {r['case']} ({r.get('kind', 'text')}), {r['seconds']} s, seed {r['seed']}" for r in got})
 head = (f"task #1122, clips posted before any reading (no crops, no measures yet; nobody watched them): {model}, base H3, 1344x768; {'; '.join(cells)}; "
         f"blx04 job {', '.join(sorted(jobs))}; tree: {tree}. Folder {OUT}/ :")
