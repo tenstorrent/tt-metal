@@ -37,7 +37,8 @@
 //  20 counter_noc_y         dynamic bounce: NoC y of that core
 //  21 cb_bounce_ids         dynamic bounce: the claimed unit id of each block, reader -> writer (U = done)
 //  22 run_address_at        WALK_SHARD runs: 0 = the remote address of a run comes from its accessor; A = from RT args
-//                           A + 2 i (remote NoC x << 16 | y) and A + 2 i + 1 (byte offset in the remote shard), run i
+//                           A + 2 i (remote NoC x << 16 | y) and A + 2 i + 1 (byte offset in the remote shard), run i;
+//                           page walks (unsharded remote): the same two words per page i of the mover's walk
 //  23 run_cap_pages         WALK_SHARD runs: a run ends after this many pages at most (0 = at the remote shard edge
 //                           only)
 //  24 seg_count             owner / bank walks: 0 = whole pages; S = only S byte segments per page move (the face rows
@@ -339,16 +340,27 @@ FORCE_INLINE void owner_walk(
         } while (--count != 0);
     } else {
         // noc_plan: bit i of the mask words is page i of the walk on NoC1; each mover moves the pages of its NoC.
+        // run_address_at: page i of the walk comes from RT args A + 2 i (source NoC x << 16 | y) and A + 2 i + 1
+        // (byte offset from the remote base), so an interleaved source skips the accessor's divide by the bank count.
         [[maybe_unused]] uint32_t page_index = 0;
         do {
             bool mine = true;
             if constexpr (noc_plan) {
                 mine = ((get_arg_val<uint32_t>(5 + (page_index >> 5)) >> (page_index & 31)) & 1) == noc_index;
-                ++page_index;
             }
             if (mine) {
-                move_page<PULL>(remote.get_noc_addr(row_page + c), slot);
+                uint64_t remote_addr;
+                if constexpr (run_address_at != 0) {
+                    const uint32_t xy = get_arg_val<uint32_t>(run_address_at + 2 * page_index);
+                    const uint32_t offset = get_arg_val<uint32_t>(run_address_at + 2 * page_index + 1);
+                    remote_addr = get_noc_addr(xy >> 16, xy & 0xFFFF, remote_base + offset);
+                    ASSERT(remote_addr == remote.get_noc_addr(row_page + c));
+                } else {
+                    remote_addr = remote.get_noc_addr(row_page + c);
+                }
+                move_page<PULL>(remote_addr, slot);
             }
+            ++page_index;
             slot += page_size;
             if (++c == cols) {
                 c = 0;

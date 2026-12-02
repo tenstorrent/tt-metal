@@ -98,6 +98,15 @@ BANK_HINT = True
 # (VALID_FACE_ROWS), the walk counts: Perf 2, 11x10 / 12x10, Qwen 2172 842 -> 794 / 831 -> 784 ns, 2073 881 -> 810 /
 # 871 -> 821. Cutting fan-in runs in halves on top measured slower (2172 1032 / 1024 without the addresses).
 RUN_ADDRESS_MAX_RUNS = 32
+# Pull into an L1-sharded target from an L1 interleaved source (Refinement 5, decode-size Qwen 2064 / 2127 / 2161):
+# movers per owner when MOVERS_PER_OWNER is 0. The pull is per-transaction bound (h = 1 costs what h = 16 does), so
+# two RISCs, one per NoC, halve the serial issue. Measured with one mover 976 / 1004 / 1009 ns, two 891 / 766 / 685.
+# DRAM sources keep one mover: NoC1 DRAM reads measured up to 68% slower (Qwen 2092 / 2099, 31-row tiles). A push by
+# every L1 bank core instead (push_bank into the sharded target) measured 1728 / 1391 / 1158 ns: full-grid launch.
+PULL_L1_BANK_MOVERS = 2
+# Same pull: the host hands each page's source bank core and offset as RT args (two words per page, at most
+# RUN_ADDRESS_MAX_RUNS pages per mover), so the walk skips the interleaved accessor's divide by the bank count.
+PULL_L1_BANK_ADDRESSES = True
 # Push from L1 shards into L1 interleaved, owners on at least PUSH_BANK_PLAN_MIN_ROWS core rows: True = a NoC per page
 # from the link-load plan (noc_choice over the allocator's bank map), both RISCs walking the owner's pages and writing
 # those of their NoC; False = BRISC/NoC1 alone. Measured: owners on 4 rows (Qwen 2162 / 2065) 16% / 10% faster;
@@ -436,6 +445,22 @@ def run_address_args(runs, page_size, device):
     return args
 
 
+def bank_page_address_args(share, cols_tiles, num_banks, page_size, device):
+    """g6::owner_walk page-address RT args of one mover's share [cols, first_page, r0, c0, count] of an L1 interleaved
+    source: per page in walk order, its bank core's NoC xy packed (x << 16 | y) and its byte offset in the bank
+    (page p sits in bank p mod num_banks at (p div num_banks) * page_size), as the run-address args of a run."""
+    cols, first_page, r, c, count = share
+    core_of = {bank: core for core, bank in bank_core_map(device, num_banks).items()}
+    runs = []
+    for _ in range(count):
+        bank, row = divmod(first_page + r * cols_tiles + c, num_banks)[::-1]
+        runs.append((core_of[bank], 1, row))
+        c += 1
+        if c == cols:
+            r, c = r + 1, 0
+    return run_address_args(runs, page_size, device)
+
+
 def source_strided(in_config, rows_tiles, cols_tiles, tile_h, tile_w):
     """True when the source accessor's contiguous_page_stride() can exceed 1: pages round-robin over banks
     (interleaved), or a sharded source whose shard is one page wide."""
@@ -618,6 +643,16 @@ def build_plan(input_tensor, memory_config):
                 movers_per_owner = 2
                 if RUN_ADDRESS_MAX_RUNS and max(len(r) for r in plan_runs) <= RUN_ADDRESS_MAX_RUNS:
                     run_address_at = 5 + len(noc_mask[0])
+    bank_page_addresses = False
+    if regime == "pull_shard" and src_l1 and not src_sh:
+        if MOVERS_PER_OWNER == 0:
+            movers_per_owner = PULL_L1_BANK_MOVERS
+        per_mover = -(-dst_share_pages // movers_per_owner)
+        bank_page_addresses = (
+            PULL_L1_BANK_ADDRESSES and cover and RUN_ADDRESS_MAX_RUNS and per_mover <= RUN_ADDRESS_MAX_RUNS
+        )
+        if bank_page_addresses:
+            run_address_at = 5
     if regime == "push_shard" and dst_sh and dst_l1:
         remote_shard_w_tiles = shard_grid(memory_config, rows_tiles, cols_tiles, tile_h, tile_w)[1]
         if MOVERS_PER_OWNER == 0:
@@ -676,6 +711,8 @@ def build_plan(input_tensor, memory_config):
                     args = owner_split_args(rects[k], mover, push_split) + [k]
                 else:
                     args = owner_share_args(rects[k], mover, movers_per_owner)
+                    if bank_page_addresses:
+                        args += bank_page_address_args(args, cols_tiles, l1_num_banks, page_size, device)
                 core_args[mover][core] = args
     elif regime in ("pull_bank", "push_bank"):
         movers = full_grid

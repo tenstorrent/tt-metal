@@ -221,6 +221,8 @@ def _cache_key(input_tensor, memory_config):
         descriptor_module.PUSH_BANK_NOC_PLAN,
         descriptor_module.PUSH_BANK_PLAN_MIN_ROWS,
         descriptor_module.RUN_ADDRESS_MAX_RUNS,
+        descriptor_module.PULL_L1_BANK_MOVERS,
+        descriptor_module.PULL_L1_BANK_ADDRESSES,
         descriptor_module.SHARDED_TO_BANK_PULL,
         descriptor_module.FANOUT_PUSH_RATIO,
         tuple(descriptor_module.ABLATE_DEFINES),
