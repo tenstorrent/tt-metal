@@ -13,7 +13,7 @@
 #include "ttnn/operation.hpp"
 #include <bit>
 #include <numeric>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <ttnn/tensor/types.hpp>
 
 #include "pad.hpp"
