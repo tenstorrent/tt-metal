@@ -24,26 +24,34 @@ using namespace tt::tt_metal::distributed::multihost;
 
 namespace tt::tt_metal::distributed {
 
-void validate_host_socket_allocation(MeshDevice& mesh_device, const MeshCoreCoord& endpoint) {
-    const auto& context = mesh_device.impl().coowner_context();
-    if (!context) {
-        return;
-    }
+bool host_socket_endpoint_is_service_core(MeshDevice& mesh_device, const MeshCoreCoord& endpoint) {
     uint32_t local_service_core = 0;
     if (mesh_device.is_local(endpoint.device_coord)) {
         auto* device = internal::get_device(mesh_device, endpoint.device_coord);
         auto& service = mesh_device.impl().metal_context().get_service_core_manager();
         local_service_core = service.claimed_cores(device->id()).contains(endpoint.core_coord) ? 1 : 0;
     }
+    const auto& context = mesh_device.impl().coowner_context();
+    if (!context) {
+        return local_service_core != 0;
+    }
     uint32_t service_core = 0;
     context->all_reduce(
         ttsl::Span<uint32_t>(&local_service_core, 1), ttsl::Span<uint32_t>(&service_core, 1), ReduceOp::MAX);
+    return service_core != 0;
+}
+
+void validate_host_socket_allocation(MeshDevice& mesh_device, const MeshCoreCoord& endpoint) {
+    if (!mesh_device.impl().coowner_context()) {
+        return;
+    }
+    const bool service_core = host_socket_endpoint_is_service_core(mesh_device, endpoint);
     // TT_METAL_SOCKET_COOWNERS_MIRROR=1 (see mesh_socket.cpp): every co-owner builds the same host socket on its own
     // chips' service cores, so the claim is symmetric across the shared mesh.
     if (mesh_device.impl().metal_env().get_rtoptions().get_socket_coowners_mirror()) {
         return;
     }
-    TT_FATAL(service_core == 0, "Host sockets on shared meshes do not support claimed service-core endpoints.");
+    TT_FATAL(!service_core, "Host sockets on shared meshes do not support claimed service-core endpoints.");
 }
 
 bool rank_owns_host_socket_endpoint(const MeshDevice* mesh_device, const MeshCoreCoord& endpoint) {

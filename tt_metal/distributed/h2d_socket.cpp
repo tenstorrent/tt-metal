@@ -526,18 +526,15 @@ H2DSocketImpl::H2DSocketImpl(
     mesh_device_(mesh_device.get()),
     transfer_stats_(&mesh_device->impl().metal_context().host_transfer_stats()),
     rank_owns_endpoint_(rank_owns_host_socket_endpoint(mesh_device.get(), recv_core)) {
-    // Every rank checks the same arguments before the collective check, so co-owners fail together.
+    // Every rank checks the same arguments and takes the same collective answer on the endpoint, so co-owners fail
+    // together. Caller L1 is checked against the worker allocator, so a service core is refused even where the
+    // allocating constructors accept one (TT_METAL_SOCKET_COOWNERS_MIRROR).
     validate_external_l1(*mesh_device, fifo_size_, l1, h2d_mode_);
-    validate_host_socket_allocation(*mesh_device, recv_core_);
-    if (mesh_device->is_local(recv_core_.device_coord)) {
-        auto& svc = mesh_device->impl().metal_context().get_service_core_manager();
-        TT_FATAL(
-            !svc.claimed_cores(internal::get_device(*mesh_device, recv_core_.device_coord)->id())
-                 .contains(recv_core_.core_coord),
-            "External-L1 H2D sockets need a worker core; ({}, {}) is a claimed service core.",
-            recv_core_.core_coord.x,
-            recv_core_.core_coord.y);
-    }
+    TT_FATAL(
+        !host_socket_endpoint_is_service_core(*mesh_device, recv_core_),
+        "External-L1 H2D sockets need a worker core; ({}, {}) is a claimed service core.",
+        recv_core_.core_coord.x,
+        recv_core_.core_coord.y);
 
     config_buffer_address_ = l1.config_buffer_address;
     // DEVICE_PULL keeps the FIFO in pinned host memory and, as in the allocating constructor, offsets from 0.

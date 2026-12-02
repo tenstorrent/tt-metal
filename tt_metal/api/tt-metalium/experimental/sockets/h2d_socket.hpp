@@ -158,7 +158,8 @@ public:
      * either region must complete before construction.
      *
      * All ranks sharing the mesh must construct the socket with the same arguments. Only the rank owning recv_core
-     * maps host memory and may write or export the socket.
+     * maps host memory and may write or export the socket. recv_core must be a worker core: every rank refuses a
+     * claimed service core.
      *
      * @param mesh_device The mesh device containing the target core.
      * @param recv_core The Tensix core (device + logical core) that receives data.

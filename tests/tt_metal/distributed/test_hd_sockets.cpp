@@ -37,6 +37,7 @@
 #include <cstring>
 #include <tt-metalium/utils/math.hpp>
 #include <internal/mesh_device.hpp>
+#include <internal/service/service_core_manager.hpp>
 #include "tt_metal/llrt/tt_cluster.hpp"
 #include <tt-umd/io_window/io_window.hpp>
 #include "tt_metal/distributed/fd_mesh_command_queue.hpp"
@@ -810,6 +811,30 @@ TEST_F(HDSocketFixture, H2DSocketExternalL1RejectsInvalidRegions) {
     EXPECT_ANY_THROW(make(with([&](auto& l1) {
         l1.data_fifo_address = tt::align(static_cast<uint32_t>(mesh_device_->l1_size_per_core()), pcie_alignment);
     })));
+}
+
+TEST_F(HDSocketFixture, H2DSocketExternalL1RejectsServiceCore) {
+    const auto& cluster = MetalContext::instance().get_cluster();
+    if (cluster.get_target_device_type() != tt::TargetDevice::Silicon ||
+        (!cluster.is_ubb_galaxy() && cluster.arch() != tt::ARCH::BLACKHOLE)) {
+        GTEST_SKIP() << "Service cores need Blackhole or UBB Galaxy silicon";
+    }
+    using ::testing::HasSubstr;
+    using ::testing::ThrowsMessage;
+    const MeshCoordinate coord(0, 0);
+    IDevice* device = internal::get_device(*mesh_device_, coord);
+    auto& svc = mesh_device_->impl().metal_context().get_service_core_manager();
+    const CoreCoord service_core = svc.get_claimable_cores(device).front();
+    // Regions a worker core accepts, so only the claim can refuse the socket.
+    const auto reserved = reserve_h2d_l1(mesh_device_, MeshCoreCoord(coord, CoreCoord(0, 0)), kExternalL1FifoSize);
+    svc.claim(device, {service_core});
+    EXPECT_THAT(
+        [&] {
+            H2DSocket(
+                mesh_device_, MeshCoreCoord(coord, service_core), kExternalL1FifoSize, reserved.l1, H2DMode::HOST_PUSH);
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("is a claimed service core")));
+    svc.release(device, {service_core});
 }
 
 using H2DSocketStatsFixture = MeshDevice1x1Fixture;

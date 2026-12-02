@@ -21,6 +21,9 @@
 
 namespace tt::tt_metal::distributed {
 
+// Whether endpoint is a claimed service core. Collective over a shared mesh, so every co-owner gets the owner's answer.
+bool host_socket_endpoint_is_service_core(MeshDevice& mesh_device, const MeshCoreCoord& endpoint);
+
 // Collective over a shared mesh: reject service endpoints before ranks enter different allocators.
 void validate_host_socket_allocation(MeshDevice& mesh_device, const MeshCoreCoord& endpoint);
 
