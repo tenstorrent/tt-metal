@@ -36,7 +36,8 @@ def main():
         j = judged.get(r["name"], {})
         anchors = r["anchors"]
         request = "sheet only" if not anchors else f"{r['design'].split(' ')[0]}: sheet+{'+'.join(anchors)}"
-        attention = "dense" if r["attention"].startswith("dense") else "sol"
+        by_request = r["attention"].startswith("dense by request")  # H3_SOL_DENSE_JOB=1: a row of its own, in no cell
+        attention = "dense-job" if by_request else "dense" if r["attention"].startswith("dense") else "sol"
         p1, p3 = r["P1"], r["P3"]
         p2, p4 = (j.get("P2", "open"), j.get("P4", "open")) if anchors else (None, None)
         need = [p1, p2, p4] + ([p3] if "last" in anchors else [])
@@ -45,11 +46,13 @@ def main():
         text.append(f"{r['name']:<24}{MODEL.get(r['label'], r['label']):<9}{r['forwards']:<6}{r['case']:<5}{r['seed']:<5}{request:<22}{attention:<10}"
                     f"{r['tree'][:12]:<13}{r['ncc_first']:<8.3f}{r['psnr_first']:<7.1f}{r['ncc_frame8']:<8.3f}{last}"
                     f"{mark(p1):<5}{mark(p2):<5}{mark(p3):<5}{mark(p4):<5}{verdict}")
-        if anchors and attention == "sol" and r["design"].startswith("A"):
+        if anchors and not by_request and r["design"].startswith("A"):
             cells[(r["label"], r["forwards"], r["case"])].append((r["seed"], tuple(anchors), verdict))
         if j.get("background") or j.get("note"):
             notes.append(f"{r['name']}: background: {j.get('background', '-')}" + (f"; {j['note']}" if j.get("note") else ""))
-    text += ["", "Cells (design A, attention as serving sends a reference job; both seeds on A1 = sheet+first and A2 = sheet+first+last):"]
+    text += ["", "Attention: sol = the model's serving worker sets Sol (Mystic) and the job ran its pattern; dense = every forward dense, the",
+             "tree's own choice for the job (the model's worker has no Sol setting); dense-job = dense asked for this request (H3_SOL_DENSE_JOB=1).",
+             "", "Cells (design A, attention as serving's worker of the model runs the job; both seeds on A1 = sheet+first and A2 = sheet+first+last):"]
     for (label, forwards, case), clips in sorted(cells.items()):
         have = {(seed, anchors): v for seed, anchors, v in clips}
         seeds = sorted({s for s, _ in have})

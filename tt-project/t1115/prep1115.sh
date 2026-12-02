@@ -1,5 +1,5 @@
 #!/bin/bash
-# prep1115.sh [<commit>]: task #1115's data folder (CPU only, no device). Idempotent.
+# prep1115.sh [<commit> [lx]]: task #1115's data folder (CPU only, no device). Idempotent. `lx`: also LightX2V's leaf.
 #   tree-<sha12>/   our own copy of the commit's Python tree (git archive of this repository; default: ltx-rt 2c54fa19e0ee)
 #   jit/            our own copy (btrfs reflink) of the kernel caches of tasks #1112 (today's commit) and #1007 (ref2va)
 #   dit_cache/      links to the converted weights the earlier tasks' caches hold (read only: nothing is written there)
@@ -35,6 +35,17 @@ leaf vae_decoder_t7_h16_w16_pxdenorm TP1_0_mesh4x8_fp32_c42e2d98bd5de
 leaf audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3 TP1_0_mesh4x8_fp32
 leaf vision_tower TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1
 leaf vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44 TP1_0_mesh4x8_fp32_c438824acc5c7
+# LightX2V's reference DiT (label lx): its converted weights exist only in the serving cache, which we cannot write.
+# A folder of our own with one link per file, named here without reading that cache (the Mystic leaf's names plus
+# the time embedder's), and an empty marker of our own, as serving's is: a rebuild could never write there.
+LX=transformer_ref_resident_adaln_minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16_e470d3043fb3_x1.0/TP4_0_SP8_1_mesh4x8_bf16
+if [ "${2:-}" = lx ] && [ ! -e $E/$LX/cache_dict.json ]; then
+  mkdir -p $E/$LX
+  for f in $(ls $E/comfy_pruned_v1tm025_*_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/ | grep tensorbin) time_embedder.linear_{1,2}.{bias,weight}.tensorbin; do
+    ln -s /home/sulphur/tt_dit_cache/minimax-h3/minimax-h3/$LX/$f $E/$LX/$f
+  done
+  : > $E/$LX/cache_dict.json
+fi
 ls -la $E | sed 1d
 F=/home/smarton/fasth3/data/t979/fixtures
 for ex in ex2 ex6; do mkdir -p $R/fixtures/$ex; [ -e $R/fixtures/$ex/sheet.jpg ] || cp $F/$ex/sheet.jpg $R/fixtures/$ex/sheet.jpg; done

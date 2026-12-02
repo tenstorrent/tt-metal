@@ -4,7 +4,8 @@
 
 """drive_t1115.py: one blx04 broker job of task #1115 (run1115.sh copies it into the tree as a test and removes it).
 
-One ref2va model load as sulphur's reference worker makes it, then the plan's clips: 6 s (158 frames), 1344x768, sound,
+One ref2va model load as sulphur's reference worker of the label's model makes it (run1115.sh; label lx: the Turbo
+pipeline with the ref2v adapter), then the plan's clips: 6 s (158 frames), 1344x768, sound,
 the prompt the served job sends (the case's 'Generated video:' half). Each clip is kept as lossless yuv420p frames
 (<name>.yuv), its waveform (<name>.aud.npy) and a record (<name>.json, written last: a clip with a record is skipped
 by a later job, so a stopped job resumes).
@@ -40,6 +41,7 @@ from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3 as pm
 from models.tt_dit.pipelines.minimax_h3 import policy
 from models.tt_dit.pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference
 from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
 from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES
 from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
 
@@ -53,7 +55,9 @@ PROMPTS = Path(os.environ.get("T1115_PROMPTS", "."))
 PLAN = [x for x in os.environ.get("T1115_PLAN", "").split(",") if x]
 OPT = [x for x in os.environ.get("T1115_OPT", "").split(",") if x]
 WEIGHTS = {"m": "EROS_MAX_V1_TURBO_MYSTIC_025", "t": "EROS_MAX_V1_TURBO"}
-SERVED = {"H3_SOL_ATTN": "1", "H3_SOL_TAU": "1.13", "H3_SOL_DENSE_STEPS": "3", "MINIMAX_H3_ADALN_PRECOMPUTE_ROWS": "160"}
+SOL_ENV = {"H3_SOL_ATTN": "1", "H3_SOL_TAU": "1.13", "H3_SOL_DENSE_STEPS": "3", "MINIMAX_H3_ADALN_PRECOMPUTE_ROWS": "160"}
+SERVED = SOL_ENV if LABEL == "m" else dict.fromkeys(SOL_ENV)  # h3.SOL_MODES: only the Mystic workers get the Sol settings
+ADAPTER = os.environ.get("MINIMAX_H3_LORA_PATH")
 HAS_ANCHOR = "anchor" in MiniMaxH3Reference.__dataclass_fields__
 FORWARD_S = 1.4
 WIDTH, HEIGHT, N = 1344, 768, 158
@@ -101,7 +105,8 @@ def test_t1115(mesh_device):
     FRAMES.mkdir(parents=True, exist_ok=True)
     cases = json.load(open(os.environ["T1115_CASES"]))
     for k, v in SERVED.items():
-        assert os.environ.get(k) == v, f"{k}={os.environ.get(k)!r}, sulphur's reference worker runs with {v!r}"
+        assert os.environ.get(k) == v, f"{k}={os.environ.get(k)!r}, sulphur's reference worker of this model runs with {v!r}"
+    assert (ADAPTER is not None) == (LABEL == "lx"), f"adapter {ADAPTER} on label {LABEL}"
     for k in (policy.SOL_DENSE_JOB_ENV, "MINIMAX_H3_PROMPT_REUSE", "MINIMAX_H3_LOWRES_STEPS"):
         assert k not in os.environ, f"{k} is set"
     clips = [(clip_of(t), True) for t in PLAN] + [(clip_of(t), False) for t in OPT]
@@ -111,7 +116,7 @@ def test_t1115(mesh_device):
     switches = {k: v for k, v in sorted(os.environ.items()) if k.startswith(("MINIMAX_H3_", "H3_", "LTX_", "T1115_"))}
 
     t0 = time.perf_counter()
-    pipeline = MiniMaxH3Pipeline.create_pipeline(
+    pipeline = (MiniMaxH3TurboPipeline if ADAPTER else MiniMaxH3Pipeline).create_pipeline(
         mesh_device=mesh_device, weights_dir=weights_dir("text_encoder", "vae", "audio_vae"), task="ref2va",
         vae_output_type="yuv420", warmup=False)
     pipeline.trace_audio, pipeline._warming_audio_trace = False, True  # the ref2va worker decodes audio eagerly
@@ -124,8 +129,8 @@ def test_t1115(mesh_device):
         "video_shift": pipeline.video_shift, "audio_shift": pipeline.audio_shift, "load1": round(os.getloadavg()[0], 1),
     })
     logger.info(f"T1115 load {load_s} s, weights {str(weights)[:12]}, requested sol {requested}, tree {SHA[:12]}, anchor argument {HAS_ANCHOR}")
-    assert weights == getattr(policy, WEIGHTS[LABEL]), weights
-    assert requested is not None, "H3_SOL_ATTN=1 but no sparse schedule is requested"
+    assert LABEL not in WEIGHTS or weights == getattr(policy, WEIGHTS[LABEL]), weights
+    assert LABEL != "m" or requested is not None, "H3_SOL_ATTN=1 but no sparse schedule is requested"
 
     req = {}
     draw0, dense0, pack0 = pm.draw_request_latents, pipeline._is_sol_dense_step, pm.build_ref2va_packed_sequence
@@ -221,12 +226,16 @@ def test_t1115(mesh_device):
             "anchors": list(c["anchors"]), "pictures": {a: str(p) for a, p in c["pictures"].items()}, "sheet": case["sheet"],
             "size": f"{WIDTH}x{HEIGHT}", "frames": N, "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()[:12],
             "prompt_chars": len(prompt), "weights": weights,
-            "attention": "dense by request (H3_SOL_DENSE_JOB=1)" if c["dense"] else "sol (as sulphur's reference worker: tau 1.13, 3 dense steps)",
             "pattern_ran": "".join("d" if f else "s" for f in dense_ran), "sol_schedule": str(getattr(pipeline, "_sol_schedule", None)),
+            "pipeline": type(pipeline).__name__, "adapter": ADAPTER and Path(ADAPTER).name,
             "worker_env": {k: os.environ.get(k) for k in SERVED}, **req, "num_inference_steps": forwards + 1,
             "render_s": round(end - t, 3), "to_denoise_s": round(start - t, 3),
             "step_s": [round(y - x, 3) for x, y in zip([start, *steps], steps)], "log": lines[:60],
         }
+        rec["attention"] = ("dense by request (H3_SOL_DENSE_JOB=1)" if c["dense"]
+                            else "sol (as sulphur's reference worker: tau 1.13, 3 dense steps)" if LABEL == "m"
+                            else "dense (the tree's choice: this model's worker has no Sol setting)" if all(dense_ran)
+                            else f"sol by the tree's default, pattern {rec['pattern_ran']} (this model's worker has no Sol setting)")
         checks = [
             (len(steps) == forwards, f"{len(steps)} forwards ran, not {forwards}"),
             (len(req.get("noise_sha256", [])) == 1, f"noise draws {req.get('noise_sha256')}"),

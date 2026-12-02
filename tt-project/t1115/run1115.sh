@@ -7,7 +7,10 @@
 #   label   model, set up as sulphur's reference worker of that model (chat-int ltx_server/h3.py)
 #   m       Mystic: H3_TRANSFORMER_FILE=v1tm025.safetensors, comfy_pruned, MiniMaxH3Pipeline task ref2va, Sol as the
 #           worker sets it (H3_SOL_ATTN=1 H3_SOL_TAU=1.13 H3_SOL_DENSE_STEPS=3, MINIMAX_H3_ADALN_PRECOMPUTE_ROWS=160)
-#   t       10Eros-Max Turbo: v1t.safetensors, the same otherwise
+#   t       10Eros-Max Turbo: v1t.safetensors, comfy_pruned, no Sol setting (h3.SOL_MODES holds the Mystic modes only)
+#   lx      LightX2V (serving's h3-fast-r2v): MiniMaxH3TurboPipeline with the ref2v 4-step adapter at strength 1.0,
+#           shifts 12/3, no Sol setting. Its converted weights: links to the files of the serving cache's leaf
+#           (prep1115.sh lx), never the serving directory itself.
 # plan: comma list of <case>-f<forwards>-<kind>-s<seed>[-d] (drive_t1115.py); default: the lines PLAN= and OPT= of
 # <label>.plan beside this script, read when the job starts.
 # exit: 0 the plan is kept, 7 stopped by the clock or a signal (resumable), 6 the test failed, 2/3 bad input.
@@ -39,22 +42,30 @@ unset H3_VAE_TILE_OVERLAP H3_SOL_ATTN H3_SOL_POOLED H3_SOL_PRESET H3_SOL_TAU H3_
   MINIMAX_H3_LOWRES_UPSCALE MINIMAX_H3_LOWRES_UPSCALER MINIMAX_H3_PROMPT_REUSE
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 \
   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 H3_TRANSFORMER_LAYOUT=comfy_pruned TT_DIT_CACHE_DIR=$R/dit_cache
-# sulphur's worker (h3.py SOL_ENV), every H3 reference worker
-export H3_SOL_ATTN=1 H3_SOL_TAU=1.13 H3_SOL_DENSE_STEPS=3 MINIMAX_H3_ADALN_PRECOMPUTE_ROWS=160
+E=$TT_DIT_CACHE_DIR/minimax-h3
 case $LABEL in
-m) export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/v1tm025.safetensors; STEM=v1tm025 ;;
+m) # sulphur's Mystic worker (h3.py SOL_ENV)
+   export H3_SOL_ATTN=1 H3_SOL_TAU=1.13 H3_SOL_DENSE_STEPS=3 MINIMAX_H3_ADALN_PRECOMPUTE_ROWS=160
+   export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/v1tm025.safetensors; STEM=v1tm025 ;;
 t) export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/v1t.safetensors; STEM=v1t ;;
+lx) unset H3_TRANSFORMER_LAYOUT
+   export MINIMAX_H3_LORA_PATH=/home/smarton/models/lightx2v-h3-turbo/minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors \
+     MINIMAX_H3_LORA_STRENGTH=1.0 MINIMAX_H3_VIDEO_SHIFT=12.0 MINIMAX_H3_AUDIO_SHIFT=3.0
+   MODEL=$MINIMAX_H3_LORA_PATH
+   LEAF=$E/transformer_ref_resident_adaln_minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16_e470d3043fb3_x1.0/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json ;;
 *) echo "T1115_INPUT unknown label $LABEL"; exit 2 ;;
 esac
-E=$TT_DIT_CACHE_DIR/minimax-h3
-LEAF=$E/comfy_pruned_${STEM}_$(stat -Lc %s $H3_TRANSFORMER_FILE 2>/dev/null)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
+if [ $LABEL != lx ]; then
+  MODEL=$H3_TRANSFORMER_FILE
+  LEAF=$E/comfy_pruned_${STEM}_$(stat -Lc %s $H3_TRANSFORMER_FILE 2>/dev/null)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
+fi
 PLAN=$(sed -n 's/^PLAN=//p' $D/$LABEL.plan 2>/dev/null | head -1); OPT=$(sed -n 's/^OPT=//p' $D/$LABEL.plan 2>/dev/null | head -1)
 PLAN=${3:-$PLAN}; [ $# -ge 4 ] && OPT=$4
 [ -n "$PLAN" ] || { echo "T1115_INPUT no plan (argument or $D/$LABEL.plan)"; exit 2; }
 O=$R/out/$LABEL
 export T1115_ROOT=$O T1115_LABEL=$LABEL T1115_CASES=$R/fixtures/cases.json T1115_FRAMES=$R/frames T1115_PLAN=$PLAN T1115_OPT=$OPT \
   T1115_PROMPTS=$D T1115_SHA=$SHA
-for f in $H3_TRANSFORMER_FILE $LEAF $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer_ref \
+for f in $MODEL $LEAF $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer_ref \
   $E/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP $E/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de \
   $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32 $E/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1 \
   $E/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44/TP1_0_mesh4x8_fp32_c438824acc5c7 \
