@@ -3,10 +3,10 @@
 """Host-only (no device): top-p with top-k off on the verify sampler (tt/spec_top_p.py,
 vllm-tt-plugin supports_spec_device_top_p).
 
-* The certificate rule: where q - top_p >= CERT_EPS, the nucleus cut inside the top-32 at 1 - top_p / q (the float32
-  arithmetic of the certificate trace, mirrored on the host) keeps exactly the tokens of vLLM's full-vocabulary nucleus
-  in (value descending, id ascending) order, ties at the cut included, with their probabilities; a row with a nucleus
-  past the top-32 fails.
+* The certificate rule: where q - top_p >= CERT_EPS and no cut decision lies within CERT_EPS of 1 - top_p / q, the
+  nucleus cut inside the top-32 at 1 - top_p / q (the float32 arithmetic of the certificate trace, mirrored on the
+  host) keeps exactly the tokens of vLLM's full-vocabulary nucleus in (value descending, id ascending) order, ties at
+  the cut included, with their probabilities; a row with a nucleus past the top-32 or an ambiguous cut fails.
 * The host redo draws vLLM's distribution (chi-square over seeds) and repeats for a seed.
 * The engine: a step with a certificate row draws it with top-k 32 and top-p 1 under the certificate trace, runs no
   device acceptance and drafter, and its read redoes a failed row from the step's logits (with exact logprobs).
@@ -26,6 +26,7 @@ from models.demos.blackhole.qwen36.tt.spec_sample import SAMPLER_TOP_K, sampling
 from models.demos.blackhole.qwen36.tt.spec_top_p import (
     CERT_EPS,
     CertificateRows,
+    ambiguous_cut,
     certificate_cut,
     certificate_rows,
     failed_rows,
@@ -50,7 +51,8 @@ def _logits(g, V, kind):
 
 def _certificate_distribution(x, T, p, M=SAMPLER_TOP_K):
     """The certificate trace's arithmetic on one row, float32: (ids [M] in (value desc, id asc) order, prob [M] float64
-    over the kept prefix, q, fail, the margin to the nearest cut decision)."""
+    over the kept prefix, q, fail (a nucleus past the top-32 or an ambiguous cut), the margin to the nearest cut
+    decision)."""
     v = x.to(torch.float32)
     order = torch.sort(v, descending=True, stable=True).indices[:M]
     top = v[order]
@@ -62,7 +64,8 @@ def _certificate_distribution(x, T, p, M=SAMPLER_TOP_K):
     drop = cum <= omp
     drop[0] = False
     prob = torch.where(~drop, torch.exp((top.double() - top[0].double()) * t), torch.zeros(M, dtype=torch.float64))
-    return order, prob / prob.sum(), float(q), bool(fail), float((cum - omp).abs().min())
+    fail = bool(fail) or bool(ambiguous_cut(cum, omp))
+    return order, prob / prob.sum(), float(q), fail, float((cum[1:] - omp).abs().min())
 
 
 def _nucleus(x, T, p):
@@ -86,8 +89,7 @@ def test_a_passing_certificate_keeps_vllms_full_vocabulary_nucleus(kind):
                 if fail:
                     failed += 1
                     continue
-                if margin < 1e-5:
-                    continue  # a cut decision within float32 error
+                assert margin >= CERT_EPS, "a passing row's cut decisions are clear of the cut"
                 passed += 1
                 assert fits, f"{kind} T={T} p={p}: the certificate passed (q={q}) with a nucleus past the top-32"
                 got = torch.zeros(V, dtype=torch.float64)
@@ -97,6 +99,24 @@ def test_a_passing_certificate_keeps_vllms_full_vocabulary_nucleus(kind):
         assert failed > 0, "a flat row's nucleus reaches past the top-32"
     else:
         assert passed > 0
+
+
+def test_a_cut_within_cert_eps_fails_and_its_redo_keeps_vllms_nucleus():
+    """A row whose float32 cut keeps one token more than vLLM: 8 logits over 4088 logits of -100, temperature 1, top_p
+    on the cut. The certificate's arithmetic keeps ids 0, 3 and 7 with a cut decision 3e-8 from 1 - top_p / q; vLLM
+    (float32, ascending cumulative sum) and float64 keep ids 0 and 3. The row fails, and its redo keeps 0 and 3."""
+    pytest.importorskip("vllm")
+    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
+
+    V, p = 4096, 0.6482435464859009
+    x = torch.full((V,), -100.0)
+    x[:8] = torch.tensor([1.984375, 0.80078125, 0.1845703125, 1.8671875, -1.359375, -0.498046875, -4.5625, 1.1484375])
+    order, prob, q, fail, margin = _certificate_distribution(x, 1.0, p)
+    assert sorted(order[prob > 0].tolist()) == [0, 3, 7] and margin < CERT_EPS, "the float32 cut is ambiguous"
+    assert fail and q - p >= CERT_EPS, "it fails on the cut, not on q"
+    upstream = apply_top_k_top_p_pytorch(x.reshape(1, V).clone(), None, torch.tensor([p]))
+    assert upstream.isfinite().nonzero()[:, 1].tolist() == [0, 3]
+    assert (_nucleus(x, 1.0, p) > 0).nonzero().reshape(-1).tolist() == [0, 3]
 
 
 def test_certificate_rows_and_the_sampler_parameters_of_their_step():
@@ -230,7 +250,7 @@ def test_a_redone_rows_logprobs_come_from_the_full_logits(engine):
             cand.values[:, :SAMPLER_TOP_K].reshape(1, 1, rows, -1),
             cand.indices[:, :SAMPLER_TOP_K].reshape(1, 1, rows, -1),
             torch.exp(full - full.max(dim=1, keepdim=True).values).sum(1).reshape(1, 1, rows, 1),
-            (full >= cand.values[:, SAMPLER_TOP_K - 1 :]).sum(1).float().reshape(1, 1, rows, 1),
+            (full >= cand.values[:, SAMPLER_TOP_K - 1 : SAMPLER_TOP_K]).sum(1).float().reshape(1, 1, rows, 1),
         ]
     )
     res = eng.decode_forward(

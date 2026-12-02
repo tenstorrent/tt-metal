@@ -21,6 +21,9 @@ reference probability, expected and observed counts:
   ids stay, as the sampler's candidates order them; chi-square p-value above P_MIN per column;
 * user 6 greedy, user 7 padding: they draw nothing.
 
+A second test runs one replay of a row whose cut lies within CERT_EPS of 1 - top_p / q (8 logits over -100): the
+device writes q = 0 for it, which fails the row, and the host q for a row of the same logits at a clear top_p.
+
     pytest models/demos/blackhole/qwen36/tests/test_spec_top_p.py    (Blackhole, up to 2 chips; MESH_DEVICE=P150x8)
 """
 
@@ -216,3 +219,34 @@ def test_certificate_rows_draw_vllms_nucleus_and_failed_rows_redo_from_the_devic
     finally:
         ttnn.release_trace(mesh_device, trace)
         ttnn.deallocate(buf)
+
+
+@_parametrize
+def test_a_cut_within_cert_eps_fails_the_certificate(mesh_device):
+    """User 0's top_p puts a cut decision 3e-8 from 1 - top_p / q, where float32 keeps ids 0, 3 and 7 and vLLM keeps
+    0 and 3 (test_spec_top_p_host.py); user 1 has the same logits at top_p 0.5, a clear cut."""
+    b, t = 2, 4
+    x = torch.full((VOCAB,), -100.0)
+    x[:8] = torch.tensor([1.984375, 0.80078125, 0.1845703125, 1.8671875, -1.359375, -0.498046875, -4.5625, 1.1484375])
+    logits = x.reshape(1, VOCAB).expand(b * t, VOCAB).contiguous()
+    sampler = VerifySampler(mesh_device, b, t, VOCAB, shards=_shards(mesh_device))
+    cert_dev = TopPCertificate(sampler)
+    buf = ttnn.from_torch(
+        logits.reshape(1, 1, b * t, VOCAB), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+        mesh_mapper=_mapper(mesh_device),
+    )  # fmt: skip
+    params = SimpleNamespace(
+        temperature=[1.0, 1.0], top_k=[VOCAB, VOCAB], top_p=[0.6482435464859009, 0.5], seed=[None, None]
+    )
+    cert = certificate_rows(params, b, VOCAB)
+    sampler.stage(sampling_plan(sampler_params(params, cert), [100, 200], t))
+    cert_dev.stage(cert, t)
+    cert_dev.body(buf)
+    ttnn.synchronize_device(mesh_device)
+    qs = [ttnn.to_torch(d).reshape(-1)[: b * t].float() for d in ttnn.get_device_tensors(cert_dev.q)]
+    logger.info(f"certificate q: {qs[0].tolist()}")
+    assert all(torch.equal(q, qs[0]) for q in qs), "devices computed different q"
+    assert qs[0][:t].tolist() == [0.0] * t, "the ambiguous cut fails"
+    assert bool(((qs[0][t:] - _host_q(x, 1.0)).abs() < 1e-4).all()), "the clear cut keeps its q"
+    assert failed_rows(qs[0], cert, t).tolist() == [True] * t + [False] * t
+    ttnn.deallocate(buf)

@@ -20,9 +20,13 @@ when the nucleus lies inside the row's top-32. On a verify with a certificate ro
    the sampler shifted by v_0 and scaled by 1 / T in float32, and the row draws with temperature 1, top-k 32 and
    top-p 1 (``ttnn.sampling`` scales by 1 / T in bfloat16 after its top-k, which at logits near 30 moves a token's
    probability by up to about 10%);
-4. q is written for the host. A row with q - top_p < CERT_EPS fails the certificate: its nucleus may reach past the
-   top-32, and its draw is redone on the host from the step's full logits (``redo_draws``), from vLLM's distribution
-   in float64 (``row_distribution``), with the row's device seed.
+4. q is written for the host, 0 for a row whose cut is ambiguous: some candidate i > 0 whose mass from i on, over Zc,
+   lies within CERT_EPS of 1 - top_p / q (``ambiguous_cut``). Float32 may take that decision either way, and so may
+   vLLM's own float32 cut, which compares a cumulative sum in the other order. A row with q - top_p < CERT_EPS fails
+   the certificate (its nucleus may reach past the top-32, or its cut is ambiguous), and its draw is redone on the host
+   from the step's full logits (``redo_draws``), from vLLM's distribution in float64 (``row_distribution``), with the
+   row's device seed. So a passing row draws from the nucleus exact arithmetic gives; a failed row too, unless that
+   nucleus's own cut lies within float64 rounding of 1 - top_p.
 
 Every other row of the step draws as on the sampler trace.
 """
@@ -35,8 +39,9 @@ import ttnn
 from models.demos.blackhole.qwen36.tt.spec_logprobs import vocab_exp_sum
 from models.demos.blackhole.qwen36.tt.spec_sample import PAD_LOGIT, SAMPLER_ROWS, SAMPLER_TOP_K, row_sampling
 
-# A certificate row fails when q - top_p < CERT_EPS: the float32 error of Z, Zc and q is about 1e-6, so a row near the
-# margin is redone rather than drawn from a nucleus that may be cut one token short.
+# A certificate row fails when q - top_p < CERT_EPS, or when a cut decision lies within CERT_EPS of 1 - top_p / q: the
+# float32 error of Z, Zc and q is about 1e-6, so a row near the margin or the cut is redone rather than drawn from a
+# nucleus that may be cut one token short or long.
 CERT_EPS = 1e-5
 _BIG = 1e30
 
@@ -112,6 +117,15 @@ def certificate_cut(zc, full_norm, top_p, eps=CERT_EPS):
     q = zc / torch.maximum(torch.as_tensor(full_norm).to(torch.float32), zc)
     p = torch.as_tensor(top_p).to(torch.float32)
     return q, 1.0 - p / q, (q - p) < eps
+
+
+def ambiguous_cut(cum, omp, eps=CERT_EPS):
+    """Whether a certificate row's cut is ambiguous: ``cum`` [..., M] the candidates' mass from i on over Zc, ``omp``
+    [...] = 1 - p / q. True when some i > 0 has |cum_i - omp| < eps, a drop decision float32 may take either way
+    (``TopPCertificate.body`` then writes q = 0, which fails the row)."""
+    cum = torch.as_tensor(cum).to(torch.float32)
+    omp = torch.as_tensor(omp).to(torch.float32)
+    return ((cum[..., 1:] - omp[..., None]).abs() < eps).any(dim=-1)
 
 
 def row_distribution(logit_row, temp, k, p):
@@ -257,7 +271,6 @@ class TopPCertificate:
         ttnn.deallocate(z)
         q = ttnn.divide(zc, zmax)
         ttnn.deallocate(zmax)
-        ttnn.copy(q, self.q)
         # Candidate i > 0 goes when the top-32's mass from i on, over Zc, is at most 1 - top_p / q.
         share = ttnn.divide(e, zc)
         cum = ttnn.cumsum(share, dim=3, reverse_order=True)
@@ -265,7 +278,16 @@ class TopPCertificate:
         omp = ttnn.rsub(ratio, 1.0)
         below = ttnn.le(cum, omp)
         drop = ttnn.multiply(below, self.notfirst)
-        for t in (e, zc, q, share, cum, ratio, omp, below):
+        # A decision within CERT_EPS of the cut may go either way in float32: q = 0 fails the row (ambiguous_cut).
+        gap = ttnn.subtract(cum, omp)
+        dist = ttnn.abs(gap)
+        close = ttnn.lt(dist, CERT_EPS)
+        near = ttnn.multiply(close, self.notfirst)
+        ambiguous = ttnn.max(near, dim=-1, keepdim=True)
+        clear = ttnn.rsub(ambiguous, 1.0)
+        q_out = ttnn.multiply(q, clear)
+        ttnn.copy(q_out, self.q)
+        for t in (e, zc, q, share, cum, ratio, omp, below, gap, dist, close, near, ambiguous, clear, q_out):
             ttnn.deallocate(t)
         # The last value kept: dropped candidates are lifted out of the minimum, kept ones add exactly 0.
         lifted = ttnn.multiply(drop, _BIG)
