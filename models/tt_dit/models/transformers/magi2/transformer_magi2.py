@@ -55,6 +55,7 @@ from .layers_magi2 import (
 )
 from .mhc_mix import mhc_mix
 from .ops_magi2 import MHCSinkhorn, ring_attention_with_sink, sink_tensor
+from .router_kernel import router_logits as router_kernel_logits
 
 HIDDEN, HEAD_DIM, HEADS = 3072, 128, 24
 MHC_STREAMS = 4
@@ -327,6 +328,8 @@ class CoreMultiHeadMoE(Module):
         self.fused_swiglu = True  # swiglu7_scaled (fused input activations); False: the unfused chain
         self.router_lanes = int(os.environ.get("MAGI2_ROUTER_LANES", self.ROUTER_LANES))
         self.router_l1 = os.environ.get("MAGI2_ROUTER_L1", "1") == "1"  # router accumulators in L1
+        # router logits as one generic_op (router_kernel.py), bit-identical to the lanes ops; False: the ttnn ops
+        self.router_kernel = os.environ.get("MAGI2_ROUTER_KERNEL", "1") == "1"
         self.scatter_mask = True  # top-k mask by one scatter; False: k comparisons with an iota
         self.router_matmul = False  # low-precision configuration: router logits by split-bf16 matmuls
         self.fused_fma = True  # "lanes" router multiply-adds as addcmul; False: multiply + add
@@ -862,6 +865,12 @@ class CoreMultiHeadMoE(Module):
                 p = ttnn.matmul(x_heads, g, dtype=ttnn.float32, compute_kernel_config=self.compute)
                 out = p if out is None else ttnn.add(out, p)
             return out
+        if self.router_kernel:
+            try:
+                return router_kernel_logits(x_heads, self.gate.data, self.router_lanes)
+            except Exception as e:  # noqa: BLE001 - any rejection falls back to the ttnn ops
+                self.router_kernel = False
+                logger.warning(f"router logits kernel failed, using the ttnn ops: {e}")
         h, s = x_heads.shape[1], x_heads.shape[2]
         lane_bytes = self.router_lanes * h * s * self.num_experts * 4
         if self.router_l1 and lane_bytes <= self.ROUTER_L1_MAX_BYTES.get(s, 64 << 20):

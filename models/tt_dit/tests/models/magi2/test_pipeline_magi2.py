@@ -202,13 +202,22 @@ def test_preview_pass_time(mesh_device):
         return time.time() - t0, out
 
     batched_first, batched, batched_phase_s, batch_diff, batched_host_read = None, None, None, None, None
-    hot_off_host_read = None
+    hot_off_host_read, router_ab = None, None
     try:
         model.speculate = False  # the pipeline default: MoE loads read per layer
         batched_first = batched_pass()[0]
         batched_pass()
         batched_host_read = [batched_pass()[0] for _ in range(2)]
         logger.info(f"CFG in one pass, host-read MoE loads: {batched_host_read} s")
+        if os.environ.get("MAGI2_ROUTER_AB") == "1":  # same-job A/B: router logits kernel off, then on again
+            router_ab = {"kernel_engaged": _moes(model)[0].router_kernel}
+            for kernel in (False, True):
+                for m in _moes(model):
+                    m.router_kernel = kernel
+                batched_pass()
+                router_ab["on" if kernel else "off"] = [batched_pass()[0] for _ in range(3)]
+            router_ab["kernel_engaged_after"] = _moes(model)[0].router_kernel
+            logger.info(f"CFG in one pass, router kernel A/B: {router_ab}")
         if os.environ.get("MAGI2_HOT_AB") == "1":  # same-job A/B: every expert on the tiered path
             for m in _moes(model):
                 m.hot = False
@@ -330,7 +339,8 @@ def test_preview_pass_time(mesh_device):
         "moe_rows_maxload_rowsrun_pairs": stats,
         "moe_tiers": [m.last_plans for m in _moes(model)],
         "moe_hot_k": [m.ranked["k"] if m.ranked else None for m in _moes(model)],
-        "moe_section_ms": moe_section_ms, "fused_swiglu": _moes(model)[0].fused_swiglu,
+        "moe_section_ms": moe_section_ms, "fused_swiglu": _moes(model)[0].fused_swiglu, "router_ab": router_ab,
+        "router_kernel": _moes(model)[0].router_kernel,
         "fused_fma": _moes(model)[0].fused_fma,
         "expert_rows_per_device": [_expert_rows(m.last_loads, m.local_heads) for m in _moes(model)],
         "estimate_100_steps_s": 100 * min(passes),
