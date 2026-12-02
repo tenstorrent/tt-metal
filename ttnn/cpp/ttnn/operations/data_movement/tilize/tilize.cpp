@@ -51,13 +51,12 @@ ttnn::Tensor tilize(
     tt::tt_metal::Tile tile,
     const std::optional<CoreRangeSet>& sub_core_grids) {
     operations::data_movement::validate_sub_core_grids_not_empty(sub_core_grids);
-    // input_tensor.device() is null for a deallocated tensor, and both the zero-volume branch below and the
+    // input_tensor.device() is null for a host or deallocated tensor, and both the zero-volume branch below and the
     // buffer sizing after it read it before the device op validates its inputs. Check first, with the
     // device op's message.
-    TT_FATAL(input_tensor.is_allocated(), "Operands to tilize need to be allocated in buffers on device!");
-    // Both the empty-input branch and the factory routing below use the input's device before the device op's own
-    // validation runs.
-    TT_FATAL(input_tensor.device() != nullptr, "tilize requires an allocated device tensor");
+    TT_FATAL(
+        input_tensor.storage_type() == StorageType::DEVICE && input_tensor.is_allocated(),
+        "Operands to tilize need to be allocated in buffers on device!");
     // A zero-volume input has nothing to tilize. Legacy tolerated the resulting empty program, but the
     // Metal 2.0 spec validator rejects it (no work cores -> the output DFB has no producer), so
     // short-circuit to a correctly-shaped empty output the way the sibling tilize_with_val_padding does.

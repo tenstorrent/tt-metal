@@ -613,7 +613,7 @@ Tensor launch_with_aligned_shard_rows(
     // build, so an operation that breaks this fails instead of returning wrong values.
     Tensor output = launch(input, std::nullopt);
     TT_FATAL(
-        input.layout() != tt::tt_metal::Layout::ROW_MAJOR || output.device() == nullptr ||
+        input.layout() != tt::tt_metal::Layout::ROW_MAJOR ||
             !needs_interleaved_row_staging(*output.device(), output.tensor_spec()),
         "An operation launched without staging produced a row-major output with sub-aligned or folded split rows");
     return output;
