@@ -156,6 +156,31 @@ def generate_test_configs():
     return [config], [config_id]
 
 
+# Two Q-chunk rows per head (segs_per_head == 2): each pair of rows in one direction half shares a head,
+# so the op forwards K/V from the leader row only and the follower row's writers bind no fabric mux.
+SPLIT_HEAD_Q_CHUNK_SIZE = 128
+
+
+def generate_split_head_test_configs():
+    """
+    Generate (b, nh, total_seq, d, q_chunk, k_chunk) tuples with ceil(N_local / q_chunk) == 2 * sdpa_cols.
+    """
+    num_devices = detect_devices_without_opening()
+    if num_devices < 4:
+        return [], []
+
+    sp_size, tp_size, arch_type = calculate_mesh_config(num_devices)
+    sdpa_cols = GALAXY_SDPA_COLS if arch_type.startswith("galaxy") else NON_GALAXY_SDPA_COLS
+
+    N_local = 2 * sdpa_cols * SPLIT_HEAD_Q_CHUNK_SIZE
+    total_seq = N_local * sp_size
+    total_heads = HEADS_PER_DEVICE * tp_size
+
+    config = (BATCH_SIZE, total_heads, total_seq, HEAD_DIM, SPLIT_HEAD_Q_CHUNK_SIZE, K_CHUNK_SIZE)
+    config_id = f"{arch_type}-seq{total_seq}-h{total_heads}-q{SPLIT_HEAD_Q_CHUNK_SIZE}-k{K_CHUNK_SIZE}"
+    return [config], [config_id]
+
+
 # ============================================================================
 # CORE EXECUTION FUNCTION
 # ============================================================================
@@ -179,12 +204,16 @@ def run_exp_ring_joint_sdpa_nightly(
     num_buffers_per_channel=32,
     max_payload_size=8192,
     mesh_device=None,
+    fresh_inputs_per_iteration=False,
 ):
     """
     Run exp_ring_joint_scaled_dot_product_attention and verify accuracy or determinism.
 
     `total_seq` must already satisfy the shape constraint:
-        ceil((total_seq / sp_size) / q_chunk_size) == sdpa_cols
+        ceil((total_seq / sp_size) / q_chunk_size) is a multiple of sdpa_cols
+
+    When `fresh_inputs_per_iteration=True`, every iteration uploads the same Q/K/V data to new device
+    tensors (all kept alive, so each iteration's inputs have their own addresses).
 
     When `num_iterations > 1`, checks that all outputs are bitwise equal (determinism).
     When `num_iterations == 1`, checks accuracy against PyTorch SDPA reference.
@@ -273,33 +302,22 @@ def run_exp_ring_joint_sdpa_nightly(
         if tp_size > 1:
             sdpa_input_shard_dims[tp_axis] = 1
 
-        tt_Q = ttnn.from_torch(
-            padded_Q,
-            dtype=dtype,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh_device,
-            mesh_mapper=ttnn.ShardTensor2dMesh(
-                mesh_device, mesh_shape=tuple(mesh_device.shape), dims=sdpa_input_shard_dims
-            ),
-        )
-        tt_K = ttnn.from_torch(
-            padded_K,
-            dtype=dtype,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh_device,
-            mesh_mapper=ttnn.ShardTensor2dMesh(
-                mesh_device, mesh_shape=tuple(mesh_device.shape), dims=sdpa_input_shard_dims
-            ),
-        )
-        tt_V = ttnn.from_torch(
-            padded_V,
-            dtype=dtype,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh_device,
-            mesh_mapper=ttnn.ShardTensor2dMesh(
-                mesh_device, mesh_shape=tuple(mesh_device.shape), dims=sdpa_input_shard_dims
-            ),
-        )
+        def to_device_input(padded_tensor):
+            return ttnn.from_torch(
+                padded_tensor,
+                dtype=dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_device,
+                mesh_mapper=ttnn.ShardTensor2dMesh(
+                    mesh_device, mesh_shape=tuple(mesh_device.shape), dims=sdpa_input_shard_dims
+                ),
+            )
+
+        num_input_sets = num_iterations if fresh_inputs_per_iteration else 1
+        tt_qkv_sets = [
+            (to_device_input(padded_Q), to_device_input(padded_K), to_device_input(padded_V))
+            for _ in range(num_input_sets)
+        ]
 
         # Joint inputs: zero-length (WAN 2.2 style — pure self-attention via ring infra)
         joint_seq_len = 0
@@ -423,6 +441,7 @@ def run_exp_ring_joint_sdpa_nightly(
                 seen_sem_addrs.extend(iter_sem_addrs)
                 logger.info(f"[cache-hit iter {i}] semaphore addresses: {iter_sem_addrs}")
 
+            tt_Q, tt_K, tt_V = tt_qkv_sets[i if fresh_inputs_per_iteration else 0]
             tt_out, _tt_joint_out, _tt_lse = ttnn.transformer.exp_ring_joint_scaled_dot_product_attention(
                 tt_Q,
                 tt_K,
@@ -588,6 +607,7 @@ def run_exp_ring_joint_sdpa_nightly(
 # ============================================================================
 
 TEST_CONFIGS, TEST_CONFIG_IDS = generate_test_configs()
+SPLIT_HEAD_TEST_CONFIGS, SPLIT_HEAD_TEST_CONFIG_IDS = generate_split_head_test_configs()
 
 
 # ============================================================================
@@ -715,6 +735,46 @@ def test_exp_ring_joint_attention_sdpa_semaphore_realloc_cache_hit(
         num_iterations=4,
         check_program_cache_hit=True,
     )
+
+
+# === TEST 3c: PROGRAM-CACHE-HIT WITH NEW INPUT TENSORS ===
+@pytest.mark.skipif(len(TEST_CONFIGS) == 0, reason="No valid device configuration detected")
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16], ids=["bf16"])
+@pytest.mark.parametrize("b, nh, total_seq, d, q_chunk_size, k_chunk_size", TEST_CONFIGS, ids=TEST_CONFIG_IDS)
+def test_exp_ring_joint_attention_sdpa_new_inputs_cache_hit(
+    b, nh, total_seq, d, q_chunk_size, k_chunk_size, dtype, reset_seeds
+):
+    """
+    A program-cache hit with Q/K/V at new addresses matches the PyTorch SDPA reference.
+    """
+    run_exp_ring_joint_sdpa_nightly(
+        b,
+        nh,
+        total_seq,
+        d,
+        q_chunk_size,
+        k_chunk_size,
+        dtype,
+        num_iterations=2,
+        check_program_cache_hit=True,
+        fresh_inputs_per_iteration=True,
+    )
+
+
+# === TEST 3d: SPLIT-HEAD FORWARDING DEDUP ACCURACY ===
+@pytest.mark.skipif(len(SPLIT_HEAD_TEST_CONFIGS) == 0, reason="No valid device configuration detected")
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16], ids=["bf16"])
+@pytest.mark.parametrize(
+    "b, nh, total_seq, d, q_chunk_size, k_chunk_size", SPLIT_HEAD_TEST_CONFIGS, ids=SPLIT_HEAD_TEST_CONFIG_IDS
+)
+def test_exp_ring_joint_attention_sdpa_split_head_accuracy(
+    b, nh, total_seq, d, q_chunk_size, k_chunk_size, dtype, reset_seeds
+):
+    """
+    With two Q-chunk rows per head, only the leader row of each pair forwards K/V, and the output matches the
+    PyTorch SDPA reference.
+    """
+    run_exp_ring_joint_sdpa_nightly(b, nh, total_seq, d, q_chunk_size, k_chunk_size, dtype)
 
 
 # === TEST 4: PERFORMANCE TABLE GENERATOR (skipped on CI) ===
