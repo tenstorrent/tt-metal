@@ -19,7 +19,7 @@ from loguru import logger
 import ttnn
 from models.common.ci_failure import assert_perf_gate
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
-from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import IndexerCase
+from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import IndexerCase
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program, require_realtime_profiler
 from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_with_llk_assert, skip_with_watcher
 
@@ -35,7 +35,7 @@ PERF_CASES = {
     "glm_53": (((1, 1, 640, 1536), (2048, 4096)), "rope_hadamard", "glm_5_3"),
 }
 
-# Expected device time [ns] per case: CI QuietBox 2 (BH ccl nightly tests), medians of back-to-back traced replays.
+# Expected device time [ns] per case: CI QuietBox 2, medians of back-to-back traced replays.
 EXPECTED_NS = {
     "kimi_k31": 29_500,
     "glm_53": 50_900,

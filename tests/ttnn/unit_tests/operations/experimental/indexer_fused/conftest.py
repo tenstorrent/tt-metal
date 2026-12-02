@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""mesh_device for the indexer_fused tests: the system mesh (or a test's pinned `mesh_shape`) opened under
+"""indexer_fused_mesh for test_indexer_fused.py: the system mesh (or a test's pinned `mesh_shape`) opened under
 FABRIC_2D_TORUS_XY at the models' largest fabric packet payload (or a test's `fabric_payload`), kept open across tests
-of the same mesh. The tests are reordered by mesh shape and payload so each opens once.
+of the same mesh. Those tests are reordered by mesh shape and payload so each opens once. The perf gates keep the
+global function-scoped `mesh_device` (a fresh mesh per case).
 """
 
 import os
@@ -11,7 +12,7 @@ import os
 import pytest
 import ttnn
 
-from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import (
+from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import (
     FABRIC_CONFIG,
     system_mesh_shape,
 )
@@ -48,13 +49,13 @@ def _mesh_shape_of(item_or_request):
     return system_mesh_shape()
 
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
+_SHARED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_indexer_fused.py")
 
 
 def pytest_collection_modifyitems(items):
-    # Group this directory's items by mesh shape (stable, so order within a group is kept). Items from
-    # other directories keep their positions.
-    slots = [i for i, item in enumerate(items) if str(item.path).startswith(_HERE)]
+    # Group test_indexer_fused.py's items by mesh shape (stable, so order within a group is kept). Other items keep
+    # their positions.
+    slots = [i for i, item in enumerate(items) if str(item.path) == _SHARED]
     mine = sorted(
         (items[i] for i in slots), key=lambda item: (_mesh_shape_of(item), _payload_of(item), _trace_region_of(item))
     )
@@ -130,13 +131,13 @@ _CACHE = _FabricMeshCache()
 
 
 @pytest.fixture
-def mesh_device(request):
+def indexer_fused_mesh(request):
     return _CACHE.get(
         _mesh_shape_of(request), trace_region_size=_trace_region_of(request), payload=_payload_of(request)
     )
 
 
 def pytest_runtest_teardown(item, nextitem):
-    # The mesh stays open across this directory's tests only: the next directory's tests open their own devices.
-    if nextitem is None or not str(nextitem.path).startswith(_HERE):
+    # The mesh stays open across test_indexer_fused.py's tests only: the next tests open their own devices.
+    if str(item.path) == _SHARED and (nextitem is None or str(nextitem.path) != _SHARED):
         _CACHE.close()

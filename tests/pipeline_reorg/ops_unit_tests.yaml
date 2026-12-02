@@ -172,17 +172,6 @@
   budget_type: e2e
   category: experimental
 
-- name: ttnn indexer_fused unit tests (QB2)
-  # ttnn.experimental.indexer_fused runs on a TP group of chips; the single-chip experimental rows above collect and skip it.
-  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/experimental/indexer_fused -xv --timeout=600'
-  skus:
-    bh_quietbox_2:
-      timeout: 15
-  owner_id: U0BCCPS862F # Milan Alimpic
-  team: models
-  budget_type: e2e
-  category: experimental
-
 - name: ttnn nightly pool tests
   cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/pool -xv -m "not disable_fast_runtime_mode" --timeout=600'
   skus:
