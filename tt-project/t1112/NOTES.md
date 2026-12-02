@@ -20,6 +20,11 @@ Times are PST (America/Los_Angeles). Results folder: `/home/smarton/fasth3/priva
 - The sweep goes first between our jobs too: before each later submit `run1112.sh ... check` waits until a job of
   task #1109 is queued, running or was submitted after our last job (or 30 minutes passed: then it submits and says so
   in a note). It records what it saw in `gate.after-<our job id>`.
+- `beat1112.sh` (detached in run 4045, `beat1112.rc` there) posts a progress note and `ttp obligation progress o379`
+  every 100 minutes while the chain waits; it ends with the chain. After a relaunch of the chain (the label `cand`)
+  start it again. `probe1112.sh <label> <chain's .rc file>` is the wait's `retry_when`.
+- 16:52 PST 12-01: the blx04 broker held the device after quad's job 010 ended preempted (hold 018: 'device
+  unverified: gate/post-job', chip 31 heartbeat). The broker's own check clears it; the chain keeps asking.
 - Job cap: 4 started jobs over the whole task (3 + one retry), counted in `chain1112.ran`. 600 s each, preemptable.
 
 ## What the chain does
