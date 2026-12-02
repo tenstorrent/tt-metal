@@ -5,7 +5,10 @@
 #include "groupnorm_nanobind.hpp"
 
 #include <exception>
+#include <mutex>
 #include <optional>
+#include <stdexcept>
+#include <string>
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
@@ -13,6 +16,8 @@
 
 #include <tuple>
 #include <cstdint>
+
+#include <tt-logger/tt-logger.hpp>
 
 #include "ttnn/device.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
@@ -132,13 +137,31 @@ void bind_group_norm(nb::module_& mod) {
             epsilon (float): > 0. Defaults to 1e-12.
             weight (ttnn.Tensor, optional): (1, 1, 1, C) scale.
             bias (ttnn.Tensor, optional): (1, 1, 1, C) shift; same dtype and layout as weight.
-            inplace (bool): sharded input only: write the result over the input shard and return the input.
-                Defaults to False.
             memory_config (ttnn.MemoryConfig, optional): interleaved input: DRAM (default) or L1 interleaved
                 output; sharded input: None or the input's own config.
-            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): accepted and ignored; the kernels
-                need fp32 Dest accumulation and pick their own math fidelity.
+            inplace (bool, optional): True: sharded input only; write the result over the input shard and return
+                the input. False: always allocate a new output. Defaults to None: in place for a sharded input
+                when no output_tensor is given and output_layout (if set) keeps the input's layout, so the
+                returned tensor aliases the input's buffer; out of place otherwise.
+            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): accepted and ignored, with a
+                warning once per process; the kernels need fp32 Dest accumulation and pick their own math fidelity.
             output_tensor (ttnn.Tensor, optional): preallocated output matching the spec the op would allocate.
+
+        Deprecated:
+            Accepted for compatibility with the previous group_norm and removed after the deprecation period
+            (TODO(#<removal issue>)). Each one, when passed, logs a warning once per process.
+
+            input_mask (ttnn.Tensor, optional): ignored; the op builds its own group masks.
+            negative_mask (ttnn.Tensor, optional): ignored; the op builds its own group masks.
+            core_grid (ttnn.CoreGrid, optional): ignored; the op picks its own core grid.
+            num_out_blocks (int, optional): ignored; the op sizes its own L1 blocking.
+            use_welford (bool): ignored; the op always computes two-pass statistics with fp32 accumulation.
+            dtype (ttnn.DataType, optional): must equal the input's dtype, which the output always has.
+            output_layout (ttnn.Layout, optional): when it differs from the op's own output layout the result
+                is converted with ttnn.to_layout; not allowed with inplace=True or a differently laid out
+                output_tensor.
+
+            Weight and bias packed by ttnn.create_group_norm_weight_bias_rm are refused; pass (1, 1, 1, C).
 
         Returns:
             ttnn.Tensor: the normalized tensor, the input's dtype; TILE interleaved for an interleaved input,
@@ -154,11 +177,18 @@ void bind_group_norm(nb::module_& mod) {
         nb::arg("num_groups"),
         nb::kw_only(),
         nb::arg("epsilon") = 1e-12,
+        nb::arg("input_mask") = nb::none(),
         nb::arg("weight") = nb::none(),
         nb::arg("bias") = nb::none(),
-        nb::arg("inplace") = false,
         nb::arg("memory_config") = nb::none(),
+        nb::arg("dtype") = nb::none(),
+        nb::arg("core_grid") = nb::none(),
+        nb::arg("inplace") = nb::none(),
+        nb::arg("output_layout") = nb::none(),
+        nb::arg("num_out_blocks") = nb::none(),
         nb::arg("compute_kernel_config") = nb::none(),
+        nb::arg("negative_mask") = nb::none(),
+        nb::arg("use_welford") = false,
         nb::arg("output_tensor") = nb::none());
 
     mod.def(
@@ -180,6 +210,7 @@ void bind_normalization_group_norm_helpers(nb::module_& mod) {
     // Kept for surviving callers of the native op's helpers:
     //   create_group_norm_input_mask -> ttnn.experimental.dit_fused_distributed_groupnorm callers (tt_dit)
     //   determine_expected_group_norm_sharded_config_and_grid_size -> sharded input layout helper
+    // The rest only served the native op and stay for its deprecation period.
     mod.def(
         "create_group_norm_input_mask",
         [](std::int64_t num_channel,
@@ -215,6 +246,83 @@ void bind_normalization_group_norm_helpers(nb::module_& mod) {
             each batch's final row-tile. Leave at 0 for tile-aligned H*W; without it, group_norm
             derives the second set with a device-side multiply+concat on every call.
         )doc");
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    mod.def(
+        "create_group_norm_input_negative_mask",
+        [](std::int64_t num_channel,
+           std::int64_t num_groups,
+           std::int64_t num_cores_across_channel,
+           DataType data_type,
+           std::int64_t tile_height,
+           std::int64_t tile_width) {
+            static std::once_flag warned;
+            std::call_once(warned, [] {
+                log_warning(
+                    tt::LogOp,
+                    "ttnn.create_group_norm_input_negative_mask is deprecated: ttnn.group_norm ignores negative_mask. "
+                    "It will be removed after the deprecation period; see TODO(#<removal issue>).");
+            });
+            return create_group_norm_input_negative_mask(
+                num_channel, num_groups, num_cores_across_channel, data_type, tile_height, tile_width);
+        },
+        nb::arg("num_channel"),
+        nb::arg("num_groups"),
+        nb::arg("num_cores_across_channel"),
+        nb::arg("data_type") = DataType::BFLOAT16,
+        nb::arg("tile_height") = 32,
+        nb::arg("tile_width") = 32,
+        R"doc(
+            C++ implementation of create_group_norm_input_negative_mask.
+            Returns a ttnn.Tensor of shape [1, num_groups, 32, 32*block_wt], dtype=ttnn.DataType.BFLOAT16.
+
+            Deprecated: ttnn.group_norm ignores negative_mask; removed after the deprecation period.
+        )doc");
+    // Private: the deprecated Python helpers built on these warn under their own names.
+    mod.def(
+        "_compute_num_virtual_cols",
+        [](std::uint32_t grid_x, int num_groups, std::uint32_t num_channels) -> std::uint32_t {
+            return compute_num_virtual_cols(grid_x, num_groups, num_channels);
+        },
+        nb::arg("grid_x"),
+        nb::arg("num_groups"),
+        nb::arg("num_channels"),
+        R"doc(
+            Compute the number of virtual columns for DRAM group-norm.
+            Finds the largest nvc <= min(grid_x, num_groups) such that
+            (num_channels / nvc) % TILE_SIZE == 0 and num_groups % nvc == 0.
+            Returns 0 if no valid value exists.
+        )doc");
+    mod.def(
+        "_find_expected_dram_grid",
+        [](std::uint32_t max_x,
+           std::uint32_t max_y,
+           std::uint32_t num_channels,
+           int num_groups,
+           std::uint32_t input_nhw,
+           std::uint32_t num_batches) -> ttnn::CoreGrid {
+            auto result = find_expected_dram_grid(max_x, max_y, num_channels, num_groups, input_nhw, num_batches);
+            if (!result.has_value()) {
+                throw std::runtime_error(
+                    "Cannot find a valid DRAM group-norm grid for num_channels=" + std::to_string(num_channels) +
+                    ", num_groups=" + std::to_string(num_groups) + ", input_nhw=" + std::to_string(input_nhw) +
+                    ", num_batches=" + std::to_string(num_batches) + ", max_grid=(" + std::to_string(max_x) + ", " +
+                    std::to_string(max_y) + ")");
+            }
+            return result.value();
+        },
+        nb::arg("max_x"),
+        nb::arg("max_y"),
+        nb::arg("num_channels"),
+        nb::arg("num_groups"),
+        nb::arg("input_nhw"),
+        nb::arg("num_batches") = 1,
+        R"doc(
+            Find the largest valid CoreGrid within (max_x, max_y) bounds
+            for DRAM interleaved group-norm. Raises if no valid grid exists.
+            num_batches ensures uniform multicast group sizes across batches.
+        )doc");
+#pragma GCC diagnostic pop
     mod.def(
         "determine_expected_group_norm_sharded_config_and_grid_size",
         [](ttnn::MeshDevice* device,

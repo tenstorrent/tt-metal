@@ -904,8 +904,8 @@ TEST_F(NormalizationSmoke, DistributedLayerNormPostWelford2DGridRejected) {
 // ---------------------------------------------------------------------------
 // GROUPNORM cells
 // Op under test: ttnn::group_norm (groupnorm/groupnorm.hpp)
-//   Tensor group_norm(input, num_groups, epsilon, weight, bias, inplace, memory_config,
-//                     compute_kernel_config, output_tensor)
+//   Tensor group_norm(input, num_groups, epsilon, input_mask, weight, bias, memory_config, ...)
+// in the native op's positions; input_mask and the other deprecated arguments are ignored.
 // Input is (N, 1, HW, C) channels-last; weight / bias are (1, 1, 1, C).
 // ---------------------------------------------------------------------------
 
@@ -929,7 +929,7 @@ TEST_F(NormalizationSmoke, GroupNormInterleavedAffine) {
         device, ttnn::Shape({1, 1, 1, C}), std::vector<float>(C, 2.0f), DataType::BFLOAT16, Layout::ROW_MAJOR);
     const auto bias = detail::make_device_tensor<float>(
         device, ttnn::Shape({1, 1, 1, C}), std::vector<float>(C, 0.5f), DataType::BFLOAT16, Layout::ROW_MAJOR);
-    const auto y = ttnn::group_norm(input, G, 1e-5f, weight, bias);
+    const auto y = ttnn::group_norm(input, G, 1e-5f, /*input_mask=*/std::nullopt, weight, bias);
     EXPECT_EQ(y.layout(), Layout::TILE);
     detail::expect_close(detail::to_float_vector(y), expected, 1e-2f, 1e-2f);
 }

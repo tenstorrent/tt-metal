@@ -138,4 +138,41 @@ ttnn::Tensor create_group_norm_input_mask(
         rows_in_last_tile);
 }
 
+ttnn::Tensor create_group_norm_row_mask(
+    int64_t rows_valid, int64_t num_groups, int64_t mask_width, DataType data_type, int64_t tile_height) {
+    TT_FATAL(
+        rows_valid > 0 && rows_valid < tile_height,
+        "create_group_norm_row_mask: rows_valid ({}) must be in (0, tile_height={})",
+        rows_valid,
+        tile_height);
+    TT_FATAL(num_groups > 0, "create_group_norm_row_mask: num_groups ({}) must be > 0", num_groups);
+    std::vector<float> v(num_groups * tile_height * mask_width, 0.0f);
+    for (int64_t g = 0; g < num_groups; ++g) {
+        const int64_t group_base = g * tile_height * mask_width;
+        for (int64_t h = 0; h < rows_valid; ++h) {
+            const int64_t row_base = group_base + (h * mask_width);
+            for (int64_t w = 0; w < mask_width; ++w) {
+                v[row_base + w] = 1.0f;
+            }
+        }
+    }
+    const ttnn::Shape shape{
+        1,
+        static_cast<uint32_t>(num_groups),
+        static_cast<uint32_t>(tile_height),
+        static_cast<uint32_t>(mask_width)};
+    const tt::tt_metal::TensorLayout layout(data_type, Layout::TILE, ttnn::DRAM_MEMORY_CONFIG);
+    return ttnn::Tensor::from_vector(v, tt::tt_metal::TensorSpec(shape, layout), nullptr);
+}
+
+ttnn::Tensor create_group_norm_input_negative_mask(
+    int64_t num_channel,
+    int64_t num_groups,
+    int64_t num_cores_across_channel,
+    DataType data_type,
+    int64_t tile_height,
+    int64_t tile_width) {
+    return create_group_norm_input_mask_impl(
+        num_channel, num_groups, num_cores_across_channel, data_type, true, tile_height, tile_width, 0);
+}
 }  // namespace normalization

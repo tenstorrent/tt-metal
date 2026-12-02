@@ -5,12 +5,17 @@
 
 from typing import Optional
 
+from loguru import logger
+
 import ttnn
 from ttnn.operations.golden_common import golden_to_output_dtype
 
 from ttnn._ttnn.operations.normalization import (
     create_group_norm_input_mask,
+    create_group_norm_input_negative_mask,
     determine_expected_group_norm_sharded_config_and_grid_size,
+    _compute_num_virtual_cols,
+    _find_expected_dram_grid,
 )
 
 
@@ -372,6 +377,44 @@ def create_layer_norm_reciprocals(device: ttnn.Device, core_range_set: ttnn.Core
 # group norm helper function
 
 
+_GROUP_NORM_REMOVAL_ISSUE = "TODO(#<removal issue>)"
+_group_norm_deprecations_warned = set()
+
+
+def _warn_group_norm_helper_deprecated(name, reason):
+    # Helpers run per layer inside model loops, so each warns once per process.
+    if name in _group_norm_deprecations_warned:
+        return
+    _group_norm_deprecations_warned.add(name)
+    logger.warning(
+        f"ttnn.{name} is deprecated: {reason}. It will be removed after the deprecation period; "
+        f"see {_GROUP_NORM_REMOVAL_ISSUE}."
+    )
+
+
+def determine_expected_group_norm_dram_grid_size(*, device, num_channels, num_groups, input_nhw, num_batches=1):
+    """Determine a valid core grid for DRAM interleaved (non-sharded) group norm.
+
+    Delegates to the C++ implementation which finds the largest grid (x then y)
+    within the device compute grid that satisfies the DRAM group-norm constraints.
+
+    Deprecated: ttnn.group_norm ignores core_grid; removed after the deprecation period.
+
+    Args:
+        num_batches: Number of batches (N dimension). Used to ensure uniform
+            multicast group sizes for correct kernel synchronization.
+
+    Returns: CoreGrid
+    """
+    _warn_group_norm_helper_deprecated(
+        "determine_expected_group_norm_dram_grid_size", "ttnn.group_norm ignores core_grid"
+    )
+    assert num_channels % num_groups == 0
+    assert num_channels % ttnn.TILE_SIZE == 0
+    compute_grid = device.compute_with_storage_grid_size()
+    return _find_expected_dram_grid(compute_grid.x, compute_grid.y, num_channels, num_groups, input_nhw, num_batches)
+
+
 def create_group_norm_weight_bias_rm(input_tensor, num_channels, num_cores_x):
     """Prepares a gamma/beta tensor in a padded [1,1,-1,32] format.
 
@@ -393,6 +436,111 @@ def create_group_norm_weight_bias_rm(input_tensor, num_channels, num_cores_x):
     return input_tensor.reshape(1, 1, -1, 32)
 
 
+def dram_group_norm_virtual_columns(core_grid, num_channels, num_groups):
+    """Choose number of virtual columns for DRAM params/mask generation.
+
+    Delegates to the C++ implementation of compute_num_virtual_cols.
+
+    Deprecated: only the native group_norm's DRAM masks and packed parameters used it; removed after the
+    deprecation period.
+    """
+    _warn_group_norm_helper_deprecated(
+        "operations.normalization.dram_group_norm_virtual_columns",
+        "ttnn.group_norm no longer takes per-core packed parameters or masks",
+    )
+    result = _compute_num_virtual_cols(core_grid.x, num_groups, num_channels)
+    assert result > 0, (
+        f"dram_group_norm_virtual_columns: could not find a valid num_virtual_cols for "
+        f"grid_x={core_grid.x}, num_channels={num_channels}, num_groups={num_groups}"
+    )
+    return result
+
+
+def dram_group_norm_params_from_torch(
+    torch_params,
+    channels_per_device,
+    groups_per_device,
+    device,
+    mesh_axis=None,
+    core_grid=None,
+    return_mask=True,
+    dtype=ttnn.bfloat16,
+):
+    """
+    Create group norm parameters from torch in row major layout. It currently supports sharding along 1 mesh dimension. Sharding along 2 dimensions to be added as needed.
+
+    Deprecated: the parameters come back in the native op's per-core packed layout, which ttnn.group_norm refuses
+    (it takes plain (1, 1, 1, C) weight and bias), and the mask is ignored. Removed after the deprecation period.
+
+    Args:
+        torch_params: List[torch.Tensor] or torch.Tensor. This is weight and or bias for the affine transformation.
+        channels_per_device: Number of channels per device if using multi-device else number of channels
+        groups_per_device: Number of groups per device if using multi-device else number of groups
+        device: Device to create the group norm parameters on. Set to None if setting up on host. Must be provided if core_grid is None
+        mesh_axis: Axis to shard the parameters on. Set to None if not sharding.
+        core_grid: Core grid to use for the group norm parameters. Must be provided if device is None
+        return_mask: Whether to return the mask.
+        dtype: Data type to use for the group norm parameters.
+    Returns:
+        The prepared group norm parameters in the same order as torch_params. If return_mask is True, returns masks.
+        Examples: [weight, bias], mask if return_mask is True, [weight, bias] if return_mask is False for inputs [torch_weight, torch_bias]
+            Input: [torch_weight, torch_bias]   Output: [tt_weight, tt_bias], tt_mask if return_mask is True, [tt_weight, tt_bias] if return_mask is False
+            Input: torch_weight                 Output: tt_weight, tt_mask if return_mask is True, tt_weight if return_mask is False
+    """
+    import torch
+
+    _warn_group_norm_helper_deprecated(
+        "dram_group_norm_params_from_torch",
+        "it returns per-core packed parameters, which ttnn.group_norm refuses; pass plain (1, 1, 1, C) "
+        "weight and bias",
+    )
+    assert core_grid or device, "Either core_grid or device must be provided to determine virtual columns"
+    assert (
+        channels_per_device % 32 == 0 == channels_per_device % groups_per_device
+    ), f"channels_per_device {channels_per_device} must be divisible by 32 and groups_per_device {groups_per_device}"
+
+    num_devices = 1
+    mapper_dims = [None, None]
+    if mesh_axis is not None:
+        num_devices = tuple(device.shape)[mesh_axis]
+        mapper_dims[mesh_axis] = 0  # shadding on channel dimension
+
+    # Calculate number of virtual columns that will be used
+    dev_core_grid = core_grid or device.core_grid
+    num_virtual_cols = dram_group_norm_virtual_columns(dev_core_grid, channels_per_device, groups_per_device)
+    tt_params = []
+    torch_params_itr = [torch_params] if isinstance(torch_params, torch.Tensor) else torch_params
+
+    # Create prepared device tensors for group norm
+    for torch_param in torch_params_itr:
+        computed_channels_per_device = torch_param.numel() // num_devices
+        assert (
+            computed_channels_per_device == channels_per_device
+        ), f"Computed number of channels per device: {computed_channels_per_device} not equal to provided number of channels per device: {channels_per_device}"
+        torch_sharded_lst = [
+            ttnn.create_group_norm_weight_bias_rm(t, channels_per_device, num_virtual_cols)
+            for t in torch_param.chunk(num_devices)
+        ]
+        tensor_to_shard = torch.cat(torch_sharded_lst, dim=0)
+
+        tt_params.append(
+            ttnn.from_torch(
+                tensor_to_shard,
+                dtype=dtype,
+                device=device,
+                mesh_mapper=ttnn.ShardTensor2dMesh(device, mesh_shape=tuple(device.shape), dims=mapper_dims),
+            )
+        )
+
+    tt_params = tt_params[0] if isinstance(torch_params, torch.Tensor) else tt_params
+    if return_mask:
+        tt_mask = ttnn.create_group_norm_input_mask(channels_per_device, groups_per_device, num_virtual_cols, dtype)
+        tt_mask = ttnn.to_device(tt_mask, device)
+        return tt_params, tt_mask
+    else:
+        return tt_params
+
+
 def find_max_tile_span(W, group_size, tile_width):
     """Finds the maximum (worst case) number of tiles a group of size group_size can span across.
     This helps in setting the mask width conservatively.
@@ -408,6 +556,32 @@ def find_max_tile_span(W, group_size, tile_width):
         max_tile_span = max(max_tile_span, current_tile_span)
         current_position = group_end
     return max_tile_span
+
+
+def get_group_norm_cores_across_channel(memory_layout, core_grid, shard_orientation=None):
+    """Compute effective cores that split the channel axis.
+
+    For BLOCK_SHARDED, the channel axis lives in grid.y (COL_MAJOR)
+    or grid.x (ROW_MAJOR).  When *shard_orientation* is not supplied
+    the legacy COL_MAJOR behaviour is assumed.
+
+    Deprecated: only the native group_norm's per-core masks and packed parameters used it; removed after the
+    deprecation period.
+    """
+    _warn_group_norm_helper_deprecated(
+        "get_group_norm_cores_across_channel", "ttnn.group_norm no longer takes per-core packed parameters or masks"
+    )
+    if memory_layout == ttnn.types.TensorMemoryLayout.BLOCK_SHARDED:
+        if shard_orientation == ttnn.ShardOrientation.ROW_MAJOR:
+            num_cores_across_channel = core_grid.x
+        else:
+            num_cores_across_channel = core_grid.y
+    elif memory_layout == ttnn.types.TensorMemoryLayout.HEIGHT_SHARDED:
+        num_cores_across_channel = 1
+    else:
+        num_cores_across_channel = core_grid.x * core_grid.y
+
+    return num_cores_across_channel
 
 
 def _golden_function_group_norm(input_tensor, num_groups, *, epsilon=1e-12, weight=None, bias=None, **_):
