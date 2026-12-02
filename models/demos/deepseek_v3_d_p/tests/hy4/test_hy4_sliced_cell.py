@@ -20,22 +20,25 @@ serving form's trims out, skip, xg) on ONE chip as ONE trace: the time of a repl
                          4. ANOTHER case written by the host into the same device tensors, one more replay, the
                             checks against that case.
 
-    test_sliced_cell_overfull   ONE column deliberately OVERFULL (the chip's 64 experts get about 6 of a token's 8
-                       picks: more pairs than the buffer of 4 S + 2016 rows holds; no saved run), eager: the row
-                       index against the host's (a pair at or past the buffer's end has the skip value), the rows of
-                       the pairs that have a row gathered and untilized exactly, and the weighted sum against the
-                       SAME programs run once more with the weights of the pairs without a row set to zero: equal in
-                       every bit only if such a pair is DROPPED. Today it is not (post_combine_reduce skips the read
-                       of its row and still multiplies and adds what its core read last): the test ends as XFAIL on
-                       the board and says how many tokens differ, and how many of them hold the token's previous
-                       local row once more; it passes when the pairs are dropped.
+    test_sliced_cell_overfull   ONE column that gets about 6 of a token's 8 picks (the chip's 64 experts: more pairs
+                       than a buffer of 4 S + 2016 rows holds; no saved run), eager: the row index against the
+                       host's (a pair at or past the buffer's end has the skip value), the rows of the pairs that
+                       have a row gathered and untilized exactly, the weighted sum against the SAME programs run
+                       once more with the weights of the pairs without a row set to zero (equal in every bit only
+                       if such a pair is DROPPED), and that second run against the host's sum over the pairs that
+                       have a row (torch, PCC > 0.999).
 
-HY4_PF_CELL_CAPACITY (default 4): the dispatch buffer's capacity factor, rows = factor x S + 2016 (never more than
-the 8 picks a token: tt/hy4/shared_experts.py buffer_rows). The cases of test_sliced_cell are the same at every
-factor (the stand-in's rows past the buffer of factor 4 are drawn behind the others), so the saved runs hold. With 8
-the column of test_sliced_cell_overfull FITS: no pair is without a row, the weighted sum must then equal the second
-run's in every bit and the test PASSES (its lines say "OVERFULL at 4 x, fits here" and "0 pairs of 0 tokens"). At
-every factor the second run is also held to the host's sum over the pairs that have a row (torch, PCC > 0.999).
+HY4_PF_CELL_CAPACITY: the dispatch buffer's capacity factor, rows = factor x S + 2016 (never more than the 8 picks a
+token: tt/hy4/shared_experts.py buffer_rows). The cases of test_sliced_cell are the same at every factor (the
+stand-in's rows past the buffer of factor 4 are drawn behind the others), so the saved runs hold.
+    8 (the default, the sliced layers' own: the picks a token)   the column of test_sliced_cell_overfull FITS: no pair
+                       is without a row, nothing may differ and the test PASSES (its lines say "OVERFULL at 4 x,
+                       fits here" and "0 pairs of 0 tokens");
+    4                  the column OVERFLOWS, and a pair without a row is not dropped (post_combine_reduce skips the
+                       read of its row and still multiplies and adds what its core read last): the test ends as
+                       XFAIL on the board and says how many tokens differ and how many of them hold the token's
+                       previous local row once more (measured 2026-12-02: 609 of 1,024 and 3,543 of 4,096 tokens).
+                       It would pass if such pairs were dropped.
 
 Behind the ONE trace's time each program is timed alone as a trace of its own (``_parts``). With the trim xg the
 row index is written by the gather program's writer (kernels/shared_scatter_writer.cpp), not by a program of its
@@ -69,7 +72,7 @@ REPLAYS = int(os.environ.get("HY4_PF_CELL_REPLAYS", "50"))
 SAMPLES = int(os.environ.get("HY4_PF_CELL_SAMPLES", "9"))
 GOLDEN = os.environ.get("HY4_PF_CELL_GOLDEN", "")
 SAVE = os.environ.get("HY4_PF_CELL_SAVE", "0") == "1"
-CAPACITY = int(os.environ.get("HY4_PF_CELL_CAPACITY", "4"))  # the dispatch buffer's capacity factor
+CAPACITY = int(os.environ.get("HY4_PF_CELL_CAPACITY", "8"))  # the dispatch buffer's capacity factor
 SP, E, LOCAL, K, H = 8, 256, 64, 8, 6144  # source chunks, experts, a chip's, picks a token, hidden
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 

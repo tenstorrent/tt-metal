@@ -13,11 +13,12 @@
                        and names the trims in the entry (off,out+skip+xg+unit). A name "cap<n>" or "capstack"
                        builds that entry's stack with HY4_SHARED_CAPACITY=<n> / stack (the sliced layers' dispatch
                        buffer: tt/hy4/shared_experts.py capacity_factor); an entry without one has the job's own
+                       (unset: the picks a token, 8)
     test_rows_equal    CPU: every layer slot's latent rows and index keys of each entry against the reference entry
                        (HY4_PF_REF, default "off"), bit for bit; where they differ, per row (tt/prefill_bridge.py
                        row_report) and the test fails unless HY4_PF_ROWS_REPORT=1. E.g. the serving form's trims
-                       and fusions at capacity 4 against the stack's own factor:
-                       HY4_PF_REF=coef+ihc HY4_PF_FUSES=coef+ihc,coef+ihc+capstack
+                       and fusions with the earlier buffer of 4 x the tokens against the default:
+                       HY4_PF_REF=coef+ihc+cap4 HY4_PF_FUSES=coef+ihc+cap4,coef+ihc
 
 Never two stacks in one process. Lines start with HY4_PF (the stack's own with HY4_SP).
 """

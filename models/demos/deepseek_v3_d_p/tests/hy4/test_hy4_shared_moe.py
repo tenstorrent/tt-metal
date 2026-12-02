@@ -15,9 +15,10 @@ layer against the whole-expert one. The sliced layer runs in each form of ``HY4_
 path with no trim and then the serving form's trims (``out,skip,xg,unit``): every form's final output, eager and as
 a trace's replay, must be the FIRST form's eager output in every bit (the trims move the same rows and the unit
 program runs the op's arithmetic; a form that needs another build, ``xidx`` / ``fused``, is held to a PCC instead).
-The golden prompt's picks must fit the dispatch buffer of the capacity factor under test (``HY4_SHARE_CAPACITY``, 4):
+The golden prompt's picks must fit the dispatch buffer of the capacity factor under test (``HY4_SHARE_CAPACITY``;
+default: the picks a token, the sliced layers' own default, where every pass fits):
 the host counts them before anything runs; an overfull column is tests/hy4/test_hy4_sliced_cell.py's case.
-``HY4_SHARE_CAPACITY_ALSO`` (e.g. ``4`` beside ``HY4_SHARE_CAPACITY=8``): one more sliced layer a factor named, on
+``HY4_SHARE_CAPACITY_ALSO`` (e.g. ``4`` beside the default 8): one more sliced layer a factor named, on
 the same shared tensors in the same session; every form's output of such a layer, eager and replayed, must be the
 first sliced layer's output of that form in every bit (the buffer's size changes no value while nothing overflows),
 and its times are logged beside the others.
@@ -65,7 +66,7 @@ VARIANTS = [
     tuple(int(v) for v in item.split(":")[:2]) + (item.split(":")[2].replace("+", ",") if item.count(":") > 1 else "",)
     for item in os.environ.get("HY4_SHARE_VARIANTS", "1:0,1:0:out+skip+xg+unit").split(",")
 ]
-CAPACITY = int(os.environ.get("HY4_SHARE_CAPACITY", "4"))
+CAPACITY = int(os.environ.get("HY4_SHARE_CAPACITY", CFG.NUM_EXPERTS_PER_TOKEN))
 # more sliced layers in the same session, one a capacity factor named here, each held to the first one's outputs
 CAPACITY_ALSO = [int(v) for v in os.environ.get("HY4_SHARE_CAPACITY_ALSO", "").split(",") if v]
 INEXACT = {"xidx", "fused"}  # trims of another build: not held to the reference bit for bit
