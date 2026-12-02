@@ -59,6 +59,31 @@ def _ranks_in_step(request, three_ranks):
     ranks_in_step(request.node.nodeid)
 
 
+def _seeded_pair_model(rank: int):
+    """The model, optimizer and dataloader world rank ``rank`` of the pair saves, built from seeds alone, so another
+    rank can build them again: the generators seeded from the rank (torch's too, which ``set_seed`` leaves alone, since
+    checkpoints store it), the weights from seed 11 on both ranks of mesh 1, as one model's. (model, params, opt,
+    loader)"""
+    set_seed(100 + rank)
+    torch.manual_seed(100 + rank)
+    ttml.init.manual_seed(11)
+    model, params, opt = fresh_tp(DIM)
+    loader = Loader()
+    loader.position = 10 * rank
+    return model, params, opt, loader
+
+
+@pytest.fixture(scope="module")
+def pair_checkpoint(three_ranks):
+    """A checkpoint ranks 1 and 2 save among themselves, for a test that loads it elsewhere: its path."""
+    rank, root = three_ranks
+    path = os.path.join(root, "pair", dcp.step_dir_name(1))
+    if rank in PAIR:
+        model, _, opt, loader = _seeded_pair_model(rank)
+        dcp.save(path, model=model, optimizer=opt, dataloader=loader, header={"step": 1}, ranks=PAIR)
+    return path
+
+
 def test_a_rank_whose_mesh_an_unlisted_rank_shares_is_refused_before_any_device_work(three_ranks, expect_error):
     """Rank 1 holds half of mesh 1, whose other half is rank 2's: a save or load listing rank 1 without rank 2 is
     refused on every listed rank before any device work (the models are placeholders, which nothing touches) and before
@@ -94,16 +119,13 @@ def test_the_listed_ranks_save_and_load_while_the_others_send_their_own_messages
     received = NOTES
     try:
         local = local_coords()
-        set_seed(100 + rank)
-        torch.manual_seed(100 + rank)  # set_seed leaves torch alone; checkpoints store its generator too
-        ttml.init.manual_seed(11)  # the same weights on both ranks of mesh 1, as one model's
-        model, params, opt = fresh_tp(DIM)
-        loader = Loader()
-        loader.position = 10 * rank
+        model, params, opt, loader = _seeded_pair_model(rank)
         before, expected = model_shards(params, local), generator_states()
-        dcp.save(path, model=model, optimizer=opt, dataloader=loader, header={"step": 1}, ranks=PAIR)
-        if rank == 2:
-            ttnn.distributed_context_send_bytes(NOTES[2], 1, 0)
+        try:
+            dcp.save(path, model=model, optimizer=opt, dataloader=loader, header={"step": 1}, ranks=PAIR)
+        finally:
+            if rank == 2:  # once the save is over, passed or failed, so rank 1's receive below always has its note
+                ttnn.distributed_context_send_bytes(NOTES[2], 1, 0)
 
         index, state = dcp.read_index(path), dcp.read_train_state(path)
         assert index.world["group_size"] == 2 and [r["world_rank"] for r in index.world["ranks"]] == PAIR
@@ -130,21 +152,17 @@ def test_the_listed_ranks_save_and_load_while_the_others_send_their_own_messages
     assert received == NOTES
 
 
-def test_a_group_of_one_restores_the_state_at_its_position_on_another_mesh(three_ranks):
-    """Rank 0 alone loads the checkpoint ranks 1 and 2 saved, onto its own [1, 2] mesh (TP 2, saved at TP 4). Its
+def test_a_group_of_one_restores_the_state_at_its_position_on_another_mesh(three_ranks, pair_checkpoint):
+    """Rank 0 alone loads a checkpoint ranks 1 and 2 saved, onto its own [1, 2] mesh (TP 2, saved at TP 4). Its
     reference is rebuilt, not read back: weights are drawn at their global shape, so the model rank 1 built from seed 11
     built again at TP 2 holds what the load must place, and the generators seeded as rank 1 seeded them, then drawn as
     rank 1 drew them, hold what position 0, world rank 1, saved. The state of position 1 is not restored, which a
     warning says. Ranks 1 and 2 take no part."""
-    rank, root = three_ranks
+    rank, _ = three_ranks
     if rank != 0:
         return
-    path = os.path.join(root, dcp.step_dir_name(1))  # the previous test's checkpoint
     local = local_coords()
-    set_seed(101)
-    torch.manual_seed(101)
-    ttml.init.manual_seed(11)
-    _, reference, _ = fresh_tp(DIM)
+    _, reference, _, _ = _seeded_pair_model(1)  # what world rank 1 built and saved, at this rank's TP 2
     expected_shards, expected_states = model_shards(reference, local), generator_states()
     perturb_generators()
     ttml.init.manual_seed(12)
@@ -153,7 +171,7 @@ def test_a_group_of_one_restores_the_state_at_its_position_on_another_mesh(three
     assert_some_differ(model_shards(params, local), expected_shards)
 
     with pytest.warns(UserWarning, match=r"saved by 2 rank\(s\) and is loaded by 1: .*position\(s\) \[1\] is not"):
-        loaded = dcp.load(path, model=model, optimizer=opt, dataloader=loader, ranks=[0])
+        loaded = dcp.load(pair_checkpoint, model=model, optimizer=opt, dataloader=loader, ranks=[0])
 
     assert loaded.missing == [] and loaded.unexpected == []
     assert_same_shards(model_shards(params, local), expected_shards, "parameters")
