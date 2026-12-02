@@ -17,7 +17,7 @@ void bind_unsqueeze(nb::module_& mod) {
         R"doc(
         Returns `input_tensor` with a new dimension of size 1 inserted at position `dim`.
 
-        When the new dimension comes before the last two dimensions of the output (`dim` in ``[-rank - 1, -3]`` or ``[0, rank - 2]``), the output is a view of `input_tensor`: it shares the input's buffer and no data moves.
+        When the new dimension comes before the last two dimensions of the output (`dim` in ``[-rank - 1, -3]`` or ``[0, rank - 2]``), or, for a ROW_MAJOR input, before the last one (`dim` also ``-2`` or ``rank - 1``), the output is a view of `input_tensor`: it shares the input's buffer and no data moves.
 
         Args:
             input_tensor (ttnn.Tensor): the input tensor.
@@ -34,26 +34,26 @@ void bind_unsqueeze(nb::module_& mod) {
 
                * - Dtypes
                  - Layouts
-               * - BFLOAT16, FLOAT32, INT32, UINT32
+               * - BFLOAT16, FLOAT32, INT32, UINT32, UINT8
                  - TILE, ROW_MAJOR
                * - BFLOAT8_B, BFLOAT4_B
                  - TILE
 
-            Also supported when the new dimension comes before the last two dimensions of the output:
+            Also supported when the output is a view:
 
             .. list-table::
                :header-rows: 1
 
                * - Dtypes
                  - Layouts
-               * - UINT16, UINT8
+               * - UINT16
                  - TILE, ROW_MAJOR
 
-            On Blackhole, the input can also be an ``FP8_E4M3`` tensor in ROW_MAJOR layout, when the new dimension comes before the last two dimensions of the output.
+            On Blackhole, the input can also be an ``FP8_E4M3`` tensor in ROW_MAJOR layout, when the output is a view.
 
         Memory Support:
             - Interleaved: DRAM and L1
-            - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1, when the new dimension comes before the last two dimensions of the output
+            - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1, when the output is a view
         )doc";
 
     ttnn::bind_function<"unsqueeze">(
