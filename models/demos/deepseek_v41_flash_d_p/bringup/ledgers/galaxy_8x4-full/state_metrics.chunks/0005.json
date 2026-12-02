@@ -1790,5 +1790,19 @@
   "program_builds_after_warmup_serving_tagentic_cc": 0,
   "program_builds_after_warmup_single8192": 0,
   "program_builds_after_warmup_single8192_tagentic_cc": 0
+ },
+ "ST.1": {
+  "stateless_compared_lanes4x2k_other": 840,
+  "stateless_compared_lanes4x2k_wiped": 840,
+  "stateless_compared_lanes8x1k_other": 1680,
+  "stateless_compared_lanes8x1k_wiped": 1680,
+  "stateless_compared_single_other": 210,
+  "stateless_compared_single_wiped": 210,
+  "stateless_mismatch_lanes4x2k_other": 0,
+  "stateless_mismatch_lanes4x2k_wiped": 0,
+  "stateless_mismatch_lanes8x1k_other": 0,
+  "stateless_mismatch_lanes8x1k_wiped": 0,
+  "stateless_mismatch_single_other": 0,
+  "stateless_mismatch_single_wiped": 0
  }
 }

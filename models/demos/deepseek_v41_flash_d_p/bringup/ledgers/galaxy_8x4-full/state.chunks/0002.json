@@ -4900,6 +4900,62 @@
   },
   "waiting": null
  },
+ "ST.1": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "0574561f291a00a489e272ac5db45f72b735ab2f",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "e6413c1d49e3d144b0349ea968e1ea4d7d941470",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "d9786605-5e7c-4d21-a717-fc9131d97e1f"
+  },
+  "attempt": 1,
+  "attempts": 0,
+  "duration_s": 3.3,
+  "history": [
+   {
+    "reused": [
+     "ST.1#test_determinism",
+     "ST.1"
+    ],
+    "s": 3.3,
+    "status": "PASS",
+    "t": "2026-12-02T11:53:57"
+   }
+  ],
+  "last_run": "2026-12-02T11:53:54",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/ST.1.log",
+  "rc": 0,
+  "reason": [],
+  "role": "perf",
+  "stamp": {
+   "reused": [
+    "ST.1#test_determinism",
+    "ST.1"
+   ],
+   "units": {
+    "ST.1": "415c8b646bd2cbdc",
+    "ST.1#test_determinism": "ac2bab1f38709572"
+   }
+  },
+  "started": "2026-12-02T11:53:51",
+  "status": "PASS",
+  "units": {
+   "ST.1": "PASS",
+   "ST.1#test_determinism": "PASS"
+  },
+  "waiting": null
+ },
  "WA.0": {
   "attempts": 0,
   "duration_s": 35.5,

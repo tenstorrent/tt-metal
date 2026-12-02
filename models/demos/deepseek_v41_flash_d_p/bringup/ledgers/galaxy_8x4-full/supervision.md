@@ -1570,3 +1570,6 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   sources -2.6 ms (kept to source 2). Shipped default ON for source 2 on engine chunks (>= 384k). Asked the owner whether
   to keep it on (my recommendation: off for simplicity; the op stays).
 - 10:5x Applied ST.1 (stateless test) and CV.1 (convergence check). validate: valid. Resume --until CV.1.
+- 11:2x Owner silent on IX.2's default: decided to KEEP it on (source 2, engine chunks): neutral and bit-identical; flipping it needs a fix job re-running IX.2's gate (~1 device-hour). PACKED_SELECTIVE_FETCH=off is a call-time switch if the owner wants it off.
+- 11:4x OWNER: IX.2's selective fetch brings no gain -> default OFF. Queued fix job (PACKED_SELECTIVE_FETCH default off; op and switch kept) with a light gate (IX.2's fast tier, cold no-rebuild, packed walls; single-path units skipped: the switch is packed-only); it runs at the next task boundary (after ST.1, before CV.1). My earlier 'keep it on' (cost of a gate re-run) was wrong.
+- 11:5x OWNER: remove the selective-fetch experiment from the tree (history keeps it at 7fd694c2b9e). FIX.47 (still queued) rewritten: exact revert of IX.2's code files to 7fd694c2b9e^ (op SELECT kind, model hooks, settings, tests), keep the report, a CHANGELOG / known_issues pointer; same light gate.

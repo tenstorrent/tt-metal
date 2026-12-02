@@ -1885,3 +1885,25 @@
 - Gate (`gate IX.2 --check`, after the hooks): PASS (cross_branch_mismatch_8192 0 of 91 compared, repeat 0;
   determinism 0; no_rebuild every case 1 / 0 builds after warm-up; ladder tok/s > 0 at every rung, e.g. 4x2k 1M
   67,647, 8x1k 1M 63,113). `orchestrator measure --task IX.2`: test_no_rebuild rc 0 (reused), test_packed_walls rc 0.
+
+## ST.1 (perf role, test only, 2026-12-02): stateless gate test for the bounded-replay path
+- Expected saving per chunk: none, device 0 ms / host 0 ms (test only; no model code, no default changed: OWNER
+  2026-12-02, stateless is not the default).
+- Full load: needs the gate's one 40-layer load (8192, BATCH_MAX_SEQ 147456) because the identity cases run the serving
+  entry (runtime.compile's packed warm-up needs the slots' capacity, DS41-372) and part (2) needs every layer for
+  final_hidden / top-5; all of it through the resident runner (one load).
+- Did: tests/test_stateless.py (test only). test_stateless: on the serving entry (isolation_common.Bench, runtime +
+  engine KV, DECODER_SKIP=decode) R's 3 chunks on the replay path ([P-128, P-128+L), gws P, the 3 engram tail ids fed by
+  note_tokens) in worlds intact / other (a prefix-hit request Q in R's slot between chunks) / wiped (Q, then the slot's
+  state freed + rebuilt and every device carry (ring, pin, rtail, tail buffer) scrambled); every computed layer output
+  and served record compared. Negative controls (stateless_control_*): no tail ids, and the steady path with Q between.
+  test_replay_accuracy: golden state at 51200, one replay chunk [51072, 59264) gws 51200, every layer (decode mode, last
+  not given; the test holds layer 20's history-gather buffer, which decode mode drops), drift-last limits.
+- Results (results/ST.1_report.md): mismatch 0 in all 6 (case, world) cells (1680 / 840 / 210 compared); controls fire
+  (8x1k 976 / 992 of 1680, single 120 / 124 of 210); replay accuracy err_final_hidden 0.1554 (limit 0.2422; steady
+  0.1345), top5 1.0, every layer <= 0.63 of its limit. DS41-455 (F1: the engram tail ids have no runtime input).
+- Not run: model_bringup single 5120 (a 5120 load = a new resident process = a device open; leak 75.1 GB). Recommended
+  inside CV.1 (report section 6).
+- Gotchas: the resident submit refuses `-k` (use file::test); per-chunk values the test touches: none in model code
+  (slot, start, end, gws reach the device as before through the adapter).
+- Gate: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate ST.1 --spec $BRINGUP_SPEC --check`: PASS (1429 s).

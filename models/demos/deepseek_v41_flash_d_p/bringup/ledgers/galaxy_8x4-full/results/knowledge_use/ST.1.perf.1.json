@@ -1,0 +1,86 @@
+{
+ "used": [
+  {
+   "id": "DS41-294",
+   "how": "the replay worlds give the slot the engram tail ids (note_tokens of the 3 ids before the start), and the no-tail-ids control is expected to differ; report finding F1",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-240",
+   "how": "decoder layers' window rows / snapshots (never written or served under decode) are left out of the served comparison",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-366",
+   "how": "same: only the encoder layers' window records are compared",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-372",
+   "how": "the bench's slot capacity 147456 (packed warm-up needs >= 139712), BATCH_MAX_SEQ as a literal",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-450",
+   "how": "BATCH_MAX_SEQ written as a literal int so the gate's batch plan reads it",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-417",
+   "how": "the 5120 single case runs on this branch as model_bringup's proxy (single path a superset, 0 of 91 cross-branch differ)",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-243",
+   "how": "one model load: the bench's runtime and the accuracy test both take the batch's model (BATCH_SHARED)",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the resident runner's submit refuses a pytest -k filter (core/batch.plan_from_cmd): select a test with file::name",
+  "a decode-mode model running the decoder (last not given) holds no history-gather buffer for layer 20 (history_sources drops it under decode): a test must hold it itself"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test only: no kernel, weight or padding change"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "no perf ladder or A/B measured in ST.1 (identity + accuracy only); the report's accuracy table quotes the steady (test_chunk8192_reference last) beside the resumed replay path; stateless default unchanged"
+  }
+ ],
+ "cited_only": [
+  "DS41-207",
+  "DS41-221",
+  "DS41-455"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "ST.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-02T11:53:28",
+  "head": "0183484ad3e",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/ST.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/ST.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/ST.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_stateless.py"
+  ]
+ }
+}
