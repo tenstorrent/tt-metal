@@ -269,12 +269,35 @@ def test_preview_moe_layer(mesh_device):
     assert torch.equal(_device_topk(core, tok.n), dev_idx)
     logger.info(f"fused experts: max |fused - tiered| {float((out_fused - out).abs().max())}")
     check("preview_moe_layer_fused", out_fused, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n, agreement=agreement)
+    # The routing-weight all-to-all (bit-identical) and the K-concatenated output linears: on (above) vs off
+    assert tm.MOE_A2A["on"] and tm.MOE_KCAT["on"] and tm.MOE_HEADS["on"], (tm.MOE_A2A, tm.MOE_KCAT, tm.MOE_HEADS)
+    for name, flag in (("a2a", tm.MOE_A2A), ("heads", tm.MOE_HEADS), ("kcat", tm.MOE_KCAT)):
+        flag["on"] = False
+        out_off = tok.to_host(moe(tok.to_device(x), tok.masks))
+        flag["on"] = True
+        diff = float((out_fused - out_off).abs().max())
+        logger.info(f"MoE {name} on vs off: max |diff| {diff}, PCC {torch.corrcoef(torch.stack([out_fused.flatten().float(), out_off.flatten().float()]))[0, 1].item():.7f}")
+        if name in ("a2a", "heads"):
+            assert diff == 0.0, (name, diff)
     tm.EXPERT_KERNEL["on"] = tm.COMBINE_KERNEL["on"] = True
+    expidx = tm.EXPIDX["on"]
+    tm.EXPIDX["on"] = False
     out_expk = tok.to_host(moe(tok.to_device(x), tok.masks))
     assert torch.equal(_device_topk(core, tok.n), dev_idx)
     logger.info(f"expert kernel: max |expk - fused op| {float((out_expk - out_fused).abs().max())}, "
                 f"max |expk - tiered| {float((out_expk - out).abs().max())}")  # fmt: skip
     check("preview_moe_layer_expk", out_expk, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n, agreement=agreement)
+    if os.environ.get("MAGI2_EXPIDX_TEST") == "1":  # routing index as kernels (a24): bit-identical to the index ops
+        tm.EXPIDX["on"] = True
+        calls = tm.EXPIDX.get("calls", 0)
+        out_expidx = tok.to_host(moe(tok.to_device(x), tok.masks))
+        tm.EXPIDX["on"] = expidx
+        assert tm.EXPIDX.get("calls", 0) > calls, "routing index kernels not engaged"
+        logger.info(f"routing index kernels: max |expidx - expk| {float((out_expidx - out_expk).abs().max())}")
+        check("preview_moe_layer_expidx", out_expidx, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n,
+              agreement=agreement)  # fmt: skip
+        assert torch.equal(out_expidx, out_expk)
+    tm.EXPIDX["on"] = expidx
     tm.EXPERT_KERNEL["on"], tm.COMBINE_KERNEL["on"] = expk, combk
     core.fused_experts = False
     # Random routing has no hot experts: force 4 per head (replicated, on each device's own rows) and check again.
@@ -308,10 +331,12 @@ def test_expert_kernel_time(mesh_device):
     expert-parallel kernel (expert_kernel.py) vs unified_routed_expert_moe on the same inputs. Per-call time of the
     routed rows alone and of the whole routed part with the combine (synchronized, mean of 10 calls), and the combined
     outputs on vs off. Routing: top-6 of 256 per head with Zipf expert popularity (s in MAGI2_EXPK_ZIPF, default
-    "1.2,0"), random weights at trained scale."""
+    "1.2,0"), random weights at trained scale. A timing run, not a unit test: opt-in (MAGI2_EXPK_TIME=1)."""
     import json
     import time
 
+    if os.environ.get("MAGI2_EXPK_TIME") != "1":
+        pytest.skip("timing run: MAGI2_EXPK_TIME=1")
     layout = _layout(mesh_device)
     core = tm.CoreMultiHeadMoE(layout)
     h, e, d, inter, hl, ec = core.num_heads, core.num_experts, core.d, core.inter, core.local_heads, core.local_experts
@@ -437,6 +462,94 @@ def test_expert_kernel_time(mesh_device):
             json.dump(results, f, indent=1)
     for res in results.values():  # the kernels accumulate in fp32 (op: tf32 copies) and weigh by fp32 (op: bf16)
         assert res["pcc_on_vs_off"] >= 0.9999, res
+
+
+@GALAXY
+@pytest.mark.timeout(1200)
+def test_expert_index_kernel(mesh_device):
+    """Routing index as kernels (expert_kernel.routing_index / combine_idx, MAGI2_EXPIDX) vs the index ops
+    (_fused_inputs + the combine row index) at the pass test's rows (n = 14,848 per head group and device), Zipf 1.2
+    and uniform routing: x_row_index (the routed entries) and counts equal, the routed part's output bit-identical;
+    per-call times (synchronized, mean of 10) of the index alone and of the whole routed part, off vs on."""
+    import json
+    import time
+
+    layout = _layout(mesh_device)
+    core = tm.CoreMultiHeadMoE(layout)
+    h, e, d, inter, hl, ec = core.num_heads, core.num_experts, core.d, core.inter, core.local_heads, core.local_experts
+    gen = torch.Generator().manual_seed(11)
+    state = {
+        "gate": torch.randn(h * e, d, generator=gen) * 0.05,
+        "router.expert_bias": torch.zeros(h * e),
+        "W_gate": (torch.randn(h * e, d, inter, generator=gen) * d**-0.5).bfloat16(),
+        "W_up": (torch.randn(h * e, d, inter, generator=gen) * d**-0.5).bfloat16(),
+        "W_down": (torch.randn(h * e, inter, d, generator=gen) * inter**-0.5).bfloat16(),
+    }
+    core.load_torch_state_dict(state)
+    del state
+    n = int(os.environ.get("MAGI2_EXPK_N", "14848"))
+    x_all = layout.replicated(torch.randn(1, hl, n, d, generator=gen), dtype=ttnn.bfloat16)
+    dev_all = lambda t: [ttnn.to_torch(s) for s in ttnn.get_device_tensors(t)]  # noqa: E731
+    saved = (tm.EXPERT_KERNEL["on"], tm.COMBINE_KERNEL["on"], tm.EXPIDX["on"])
+    tm.EXPERT_KERNEL["on"] = tm.COMBINE_KERNEL["on"] = True
+    results = {}
+    try:
+        for s in (1.2, 0.0):
+            wl_host = _zipf_routing(hl, n, e, ec, core.top_k, s, gen)
+            wl = layout.replicated(wl_host)
+            mask = ttnn.gtz(wl)
+            assert expert_kernel.index_supported(wl)
+            _, _, xri_ops, counts_ops = core._fused_inputs(x_all, mask)
+            xri_k, counts_k, tables = expert_kernel.routing_index(wl)
+            c_ops = [t.view(-1).long() for t in dev_all(counts_ops)]
+            c_k = [t.view(-1).long() for t in dev_all(counts_k)]
+            ref = (wl_host > 0).sum(2).view(-1).long()  # [hl * ec]
+            res = {"counts_equal": all(torch.equal(a, b) for a, b in zip(c_ops, c_k)),
+                   "counts_match_host": torch.equal(c_k[0], ref), "max_load": int(ref.max())}  # fmt: skip
+            xo, xk = dev_all(xri_ops)[0].view(-1).long(), dev_all(xri_k)[0].view(-1).long()
+            routed = torch.zeros(hl * ec * n, dtype=torch.bool)
+            for g in range(hl * ec):
+                routed[g * n : g * n + int(ref[g])] = True
+            res["x_row_index_routed_equal"] = torch.equal(xo[routed], xk[routed])
+            res["x_row_index_all_equal"] = torch.equal(xo, xk)
+            for t in (xri_k, counts_k, tables[0], tables[1]):
+                ttnn.deallocate(t)
+
+            def timed(fn):  # ms per call, mean of 10 synchronized calls
+                fn()
+                ttnn.synchronize_device(mesh_device)
+                t0 = time.time()
+                for _ in range(10):
+                    fn()
+                ttnn.synchronize_device(mesh_device)
+                return round((time.time() - t0) * 100, 3)
+
+            def kidx():
+                xri, cnt, tabs = expert_kernel.routing_index(wl)
+                for t in (xri, cnt, tabs[0], tabs[1]):
+                    ttnn.deallocate(t)
+
+            res["index_ops_ms"] = timed(lambda: core._fused_inputs(x_all, mask))
+            res["index_kernels_ms"] = timed(kidx)
+            outs = {}
+            for on in (False, True):
+                tm.EXPIDX["on"] = on
+                res[f"routed_and_combine_ms_{'on' if on else 'off'}"] = timed(lambda: core._fused_experts(x_all, wl, mask))
+                outs[on] = dev_all(core._fused_experts(x_all, wl, mask))
+            res["bit_identical"] = all(torch.equal(a, b) for a, b in zip(outs[True], outs[False]))
+            res["max_diff_on_vs_off"] = max(float((a.float() - b.float()).abs().max()) for a, b in zip(outs[True], outs[False]))
+            logger.info(f"EXPIDX zipf {s}: {res}")
+            results[f"zipf_{s}"] = res
+    finally:
+        tm.EXPERT_KERNEL["on"], tm.COMBINE_KERNEL["on"], tm.EXPIDX["on"] = saved
+    out_dir = os.environ.get("MAGI2_OUTPUT")
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, "expidx.json"), "w") as f:
+            json.dump(results, f, indent=1)
+    for res in results.values():
+        assert res["counts_equal"] and res["counts_match_host"] and res["x_row_index_routed_equal"], res
+        assert res["bit_identical"], res
 
 
 @GALAXY
@@ -646,9 +759,35 @@ def test_eltwise_kernels(mesh_device):
         results[f"kcat_input[{width}]"] = dict(value_equal=bool((got == ref).all()))
         logger.info(f"ELTWISE kcat_input[{width}]: {results[f'kcat_input[{width}]']}")
     # RoPE apply (q / k after the fp32 norm): x fp32 [1, 6, R, 128] on the test geometry's tables
-    xr = tensor.from_torch(torch.randn(1, 6, tok.padded, tm.HEAD_DIM, generator=gen) * 3, device=mesh_device,
-                           dtype=ttnn.float32, mesh_axes=sp_axes)  # fmt: skip
+    xr_host = torch.randn(1, 6, tok.padded, tm.HEAD_DIM, generator=gen) * 3
+    xr = tensor.from_torch(xr_host, device=mesh_device, dtype=ttnn.float32, mesh_axes=sp_axes)
+    ek.ROPE_ROT["on"] = False  # the kernel with the rotation matmul's output against the ttnn ops: bitwise
     results["rope"] = compare("rope", lambda: tok.rope.apply(xr, dtype=ttnn.bfloat16), flag=ek.ROPE)
+    # The rotation inside the kernel (ROPE_ROT): against the ttnn ops on the exact host rotation, bitwise (the rotation
+    # matmul is not exact on fp32 x: its max difference to the exact rotation is logged)
+    ek.ROPE_ROT["on"] = True
+    half = tok.rope.half
+    rot_h = torch.zeros_like(xr_host)
+    rot_h[..., :half], rot_h[..., half : 2 * half] = -xr_host[..., half : 2 * half], xr_host[..., :half]
+    rot_dev = tensor.from_torch(rot_h, device=mesh_device, dtype=ttnn.float32, mesh_axes=sp_axes)
+    ref = host(ttnn.add(ttnn.multiply(xr, tok.rope.cos), ttnn.multiply(rot_dev, tok.rope.sin), dtype=ttnn.bfloat16))
+    got = host(tok.rope.apply(xr, dtype=ttnn.bfloat16))
+    assert ek.ROPE_ROT["on"], "rope: the in-kernel rotation fell back to the matmul"
+    rot_mm = host(lm.matmul(xr, tok.rope.rot, dtype=ttnn.float32, compute=tok.rope.compute))
+    times = {}
+    for on in (True, False):
+        ek.ROPE_ROT["on"] = on
+        tok.rope.apply(xr, dtype=ttnn.bfloat16)
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.time()
+        for _ in range(10):
+            tok.rope.apply(xr, dtype=ttnn.bfloat16)
+        ttnn.synchronize_device(mesh_device)
+        times["kernel_rot" if on else "matmul_rot"] = round((time.time() - t0) * 100, 3)
+    ek.ROPE_ROT["on"] = True
+    results["rope_rot"] = dict(value_equal=bool((got == ref).all()), max_diff=float((got - ref).abs().max()),
+                               matmul_rot_max_diff=float((rot_mm - rot_h).abs().max()), ms=times)  # fmt: skip
+    logger.info(f"ELTWISE rope_rot: {results['rope_rot']}")
     logger.info(f"ELTWISE RESULTS {results}")
     for name, r in results.items():
         assert r["value_equal"], (name, r)  # bitwise too except possibly the sign of zeros on padding rows
@@ -748,6 +887,287 @@ def test_mhc_mix(mesh_device, post, mode):
     check(name, got, exp, pcc=0.99999, rmse=0.001, asserted=asserted, mismatch=mismatch, max_ulp=max_ulp)
     if asserted:
         assert mismatch < 1e-3 and (diff <= ulp * 1.01 + 1e-30).all()
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+def test_mhc_mix_fpu_exact(mesh_device):
+    """Mix mode 2 (exact FPU products, mode 0's SFPU adds) against mode 0, bitwise, on the model's calls (pre: h_pre in
+    columns 0-3 of a 24-wide coefficient tensor; post: h_res [T, 16] + h_post at columns 4-7 of it) at the pass's and the
+    batched-CFG rows, with stream values over a wide range (and some zeros). Logs both times."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix
+
+    gen = torch.Generator().manual_seed(81)
+    c, n = tm.HIDDEN, tm.MHC_STREAMS
+    results = {}
+    for t in (928, 1856):
+        x = torch.randn(t, n * c, generator=gen) * torch.exp(torch.randn(t, 1, generator=gen) * 3)
+        x[:, :64] = 0.0
+        y = torch.randn(t, c, generator=gen) * 4
+        hp = torch.rand(t, 2 * n + n * n, generator=gen) * torch.tensor([1.0] * n + [2.0] * n + [1.0] * n * n)
+        res = torch.rand(t, n * n, generator=gen) ** 3
+
+        def dev(a):
+            return ttnn.from_torch(a.bfloat16().view(1, 1, *a.shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                   device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+        xd, yd, hpd, resd = dev(x), dev(y), dev(hp), dev(res)
+        cases = {
+            "pre": lambda m: mhc_mix(xd, hpd, n, mode=m, n_out=1),
+            "post": lambda m: mhc_mix(xd, resd, n, y=yd, post=hpd, mode=m, n_out=n, post_off=n),
+        }
+        for name, fn in cases.items():
+            outs, ms = {}, {}
+            for m in (0, 2):
+                outs[m] = ttnn.to_torch(fn(m), mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0)).float()
+                ttnn.synchronize_device(mesh_device)
+                t0 = time.time()
+                for _ in range(20):
+                    fn(m)
+                ttnn.synchronize_device(mesh_device)
+                ms[m] = round((time.time() - t0) * 50, 3)
+            a, b = outs[2], outs[0]
+            res_ = dict(value_equal=bool((a == b).all()), bits_differ=int((a.view(torch.int32) != b.view(torch.int32)).sum()),
+                        max_diff=float((a - b).abs().max()), ms_mode0=ms[0], ms_mode2=ms[2])  # fmt: skip
+            results[f"{name}[{t}]"] = res_
+            logger.info(f"MHC MIX FPU EXACT {name}[{t}]: {res_}")
+    # recorded only: mode 2 is not bit-identical (250941: up to 1 bf16 ulp on 64 / 1248 of 2.9M values), so opt-in
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+def test_mhc_mix_fpu_exact_coef(mesh_device):
+    """mhc_coef (PreviewLayer._h's tail + _hp in one generic_op) against the ttnn ops it replaces, bitwise (h fp32, hp
+    bf16), at the pass's and the batched-CFG rows. Logs both times."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2.mhc_stats import coef_consts, mhc_coef
+
+    gen = torch.Generator().manual_seed(84)
+    dim, eps, w = tm.HIDDEN * tm.MHC_STREAMS, 1e-6, 24
+    put = lambda a: ttnn.from_torch(a, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device,  # noqa: E731
+                                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+    host = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0])  # noqa: E731
+    scale = torch.zeros(w)
+    scale[:8] = torch.rand(8, generator=gen) * 0.02
+    bias = torch.zeros(w)
+    bias[:8] = torch.randn(8, generator=gen)
+    factor = torch.ones(w)
+    factor[4:8] = 2.0
+    consts = coef_consts(put, 1.0 / dim, eps, scale, bias, factor)
+    rows = [put(t.view(1, 1, 1, w)) for t in (scale, bias, factor)]
+    results = {}
+    for r in (928, 1856):
+        ss = put((torch.rand(1, 1, r, 1, generator=gen) * dim * 3).float())
+        p = put(torch.randn(1, 1, r, w, generator=gen) * 50)
+
+        def ref():
+            rs = ttnn.rsqrt(ttnn.add(ttnn.multiply(ss, 1.0 / dim), eps))
+            h = ttnn.multiply(p, rs)
+            return h, ttnn.typecast(ttnn.multiply(ttnn.sigmoid(ttnn.add(ttnn.multiply(h, rows[0]), rows[1])), rows[2]),
+                                    ttnn.bfloat16)  # fmt: skip
+
+        h, hp = mhc_coef(ss, p, consts)
+        h_ref, hp_ref = ref()
+        ms = {}
+        for name, fn in (("kernel", lambda: mhc_coef(ss, p, consts)), ("ttnn", ref)):
+            fn()
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.time()
+            for _ in range(20):
+                fn()
+            ttnn.synchronize_device(mesh_device)
+            ms[name] = round((time.time() - t0) * 50, 3)
+        a, b = host(h).float(), host(h_ref).float()
+        c, d = host(hp), host(hp_ref)
+        res = dict(h_bits_differ=int((a.view(torch.int32) != b.view(torch.int32)).sum()),
+                   h_max_diff=float((a - b).abs().max()), hp_bits_differ=int((c.view(torch.int16) != d.view(torch.int16)).sum()),
+                   hp_max_diff=float((c.float() - d.float()).abs().max()), ms=ms)  # fmt: skip
+        results[r] = res
+        logger.info(f"MHC COEF [{r} rows]: {res}")
+    for r, res in results.items():
+        assert res["h_bits_differ"] == 0 and res["hp_bits_differ"] == 0, (r, res)
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+def test_mhc_mix_fpu_exact_hres(mesh_device):
+    """mhc_hres (h_res = bf16(MHCSinkhorn(h[:, 8:24])) in one generic_op) against the ttnn path, bitwise, at the pass's
+    and the batched-CFG rows. Recorded (the model checks it itself on the first call and falls back if it differs)."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2.mhc_stats import hres_consts, mhc_hres
+    from models.tt_dit.models.transformers.magi2.ops_magi2 import MHCSinkhorn
+
+    gen = torch.Generator().manual_seed(85)
+    put = lambda a: ttnn.from_torch(a, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device,  # noqa: E731
+                                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+    host = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0])  # noqa: E731
+    sk = MHCSinkhorn(mesh_device, 0.8, torch.randn(16, generator=gen), 1.0 / math.sqrt(12288))
+    hc = hres_consts(put, sk.scale, host(sk.bias).float().reshape(-1)[:32], host(sk.col_sum).float().reshape(32, 32),
+                     host(sk.row_sum).float().reshape(32, 32))  # fmt: skip
+    for r in (928, 1856):
+        h = put(torch.randn(1, 1, r, 24, generator=gen) * 30)
+        got = mhc_hres(h, hc[0], hc[1], sk.num_iters, sk.eps)
+        ref = ttnn.typecast(sk(ttnn.slice(h, [0, 0, 0, 8], [1, 1, r, 24]), fused=True), ttnn.bfloat16)
+        a, b = host(got), host(ref)
+        ms = {}
+        for name, fn in (("kernel", lambda: mhc_hres(h, hc[0], hc[1], sk.num_iters, sk.eps)),
+                         ("ttnn", lambda: ttnn.typecast(sk(ttnn.slice(h, [0, 0, 0, 8], [1, 1, r, 24]), fused=True),
+                                                        ttnn.bfloat16))):  # fmt: skip
+            fn()
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.time()
+            for _ in range(20):
+                fn()
+            ttnn.synchronize_device(mesh_device)
+            ms[name] = round((time.time() - t0) * 50, 3)
+        same = list(a.shape) == list(b.shape) and bool((a.view(torch.int16) == b.view(torch.int16)).all())
+        res = dict(shapes=(list(a.shape), list(b.shape)), bitwise=same,
+                   bits_differ=int((a.view(torch.int16) != b.view(torch.int16)).sum()) if not same and a.shape == b.shape else None,
+                   max_diff=float((a.float() - b.float()).abs().max()) if a.shape == b.shape else None, ms=ms)  # fmt: skip
+        logger.info(f"MHC HRES [{r} rows]: {res}")
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+def test_mhc_mix_fpu_exact_heads(mesh_device):
+    """The MoE head split / merge tile permutation (heads_kernel.py) against reshape + permute (layers_magi2
+    split_heads / merge_heads), bitwise, at the pass's and the batched-CFG rows (3 local heads of 256). Logs times."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
+    from models.tt_dit.models.transformers.magi2.heads_kernel import permute_heads
+
+    gen = torch.Generator().manual_seed(83)
+    hl, d = 3, 256
+    results = {}
+    for r in (928, 1856):
+        x = torch.randn(1, 1, r, hl * d, generator=gen).bfloat16()
+        xd = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+        host = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()  # noqa: E731
+        split_k, split_t = permute_heads(xd, hl, True), lm.split_heads(xd, hl, d)
+        merge_k, merge_t = permute_heads(split_t, hl, False), lm.merge_heads(split_t)
+        ms = {}
+        for name, fn in (("split_kernel", lambda: permute_heads(xd, hl, True)), ("split_ttnn", lambda: lm.split_heads(xd, hl, d)),
+                         ("merge_kernel", lambda: permute_heads(split_t, hl, False)),
+                         ("merge_ttnn", lambda: lm.merge_heads(split_t))):  # fmt: skip
+            fn()
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.time()
+            for _ in range(20):
+                fn()
+            ttnn.synchronize_device(mesh_device)
+            ms[name] = round((time.time() - t0) * 50, 3)
+        res = dict(split_equal=bool((host(split_k) == host(split_t)).all()) and list(split_k.shape) == list(split_t.shape),
+                   merge_equal=bool((host(merge_k) == host(merge_t)).all()) and list(merge_k.shape) == list(merge_t.shape),
+                   merge_is_x=bool((host(merge_k) == x.float()).all()), ms=ms)  # fmt: skip
+        results[r] = res
+        logger.info(f"HEADS PERMUTE [{r} rows]: {res}")
+    for r, res in results.items():
+        assert res["split_equal"] and res["merge_equal"] and res["merge_is_x"], (r, res)
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+def test_mhc_mix_fpu_exact_stats(mesh_device):
+    """mhc_stats (the streams' row sum of squares + the mHC projection in one split-K pass) against fp64 and against the
+    ops it replaces (row_sumsq + the narrow matmul), at the pass's and the batched-CFG rows, one modality (phi
+    [12288, 24]) and three (phi [12288, 96]). Asserted: the sum of squares within 1e-6 of fp64 (row_sumsq's bar), the
+    projection's error (relative to sum |s| |phi|) no larger than 2x the matmul's + 1e-7. Logs both times."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
+    from models.tt_dit.models.transformers.magi2.mhc_stats import mhc_stats
+
+    gen = torch.Generator().manual_seed(82)
+    k = tm.HIDDEN * tm.MHC_STREAMS
+    compute = lm.hifi4(mesh_device)
+
+    def dev(a, dtype):
+        return ttnn.from_torch(a, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+    def host(a):
+        return ttnn.to_torch(ttnn.get_device_tensors(a)[0]).double()
+
+    results = {}
+    for t in (928, 1856):
+        s = (torch.randn(t, k, generator=gen) * torch.exp(torch.randn(t, 1, generator=gen))).bfloat16()
+        sd = dev(s.view(1, 1, t, k), ttnn.bfloat16)
+        for w in (24, 96):
+            phi = torch.randn(k, w, generator=gen) / 100
+            phid = dev(phi, ttnn.float32)
+            ss, p = mhc_stats(sd, phid)
+            ss_old, p_old = lm.row_sumsq(sd), lm.matmul(sd, phid, dtype=ttnn.float32, compute=compute)
+            s64 = s.double()
+            ss_ref = (s64**2).sum(-1)
+            p_ref, scale = s64 @ phi.double(), s64.abs() @ phi.double().abs()
+            got_ss, got_p = host(ss).reshape(-1)[:t], host(p).reshape(t, -1)[:, :w]
+            old_ss, old_p = host(ss_old).reshape(-1)[:t], host(p_old).reshape(t, -1)[:, :w]
+            ms = {}
+            for name, fn in (("fused", lambda: mhc_stats(sd, phid)),
+                             ("separate", lambda: (lm.row_sumsq(sd), lm.matmul(sd, phid, dtype=ttnn.float32,
+                                                                                compute=compute)))):  # fmt: skip
+                fn()
+                ttnn.synchronize_device(mesh_device)
+                t0 = time.time()
+                for _ in range(20):
+                    fn()
+                ttnn.synchronize_device(mesh_device)
+                ms[name] = round((time.time() - t0) * 50, 3)
+            r = dict(ss_rel=float(((got_ss - ss_ref).abs() / ss_ref).max()),
+                     ss_rel_old=float(((old_ss - ss_ref).abs() / ss_ref).max()),
+                     p_rel=float(((got_p - p_ref).abs() / scale).max()),
+                     p_rel_old=float(((old_p - p_ref).abs() / scale).max()),
+                     p_max_diff_vs_old=float((got_p - old_p).abs().max()), ms=ms)  # fmt: skip
+            results[f"{t}x{w}"] = r
+            logger.info(f"MHC STATS [{t} rows, W {w}]: {r}")
+
+            # the post mix + statistics of its output in one op, against mhc_mix (mode 0) + fp64 statistics
+            from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix
+            from models.tt_dit.models.transformers.magi2.mhc_stats import mhc_post_stats
+
+            n = tm.MHC_STREAMS
+            y = (torch.randn(t, k // n, generator=gen) * 2).bfloat16()
+            res = (torch.rand(t, n * n, generator=gen) ** 2).bfloat16()
+            hp = (torch.rand(t, 2 * n + n * n, generator=gen) * 2).bfloat16()
+            yd, resd, hpd = (dev(a.view(1, 1, *a.shape), ttnn.bfloat16) for a in (y, res, hp))
+            new, ss2, p2 = mhc_post_stats(sd, resd, yd, hpd, phid, post_off=n, n=n)
+            ref_new = mhc_mix(sd, resd, n, y=yd, post=hpd, mode=0, n_out=n, post_off=n)
+            got_new, exp_new = host(new).reshape(t, k), host(ref_new).reshape(t, k)
+            n64 = exp_new
+            ss_ref2, p_ref2, scale2 = (n64**2).sum(-1), n64 @ phi.double(), n64.abs() @ phi.double().abs()
+            got_ss2, got_p2 = host(ss2).reshape(-1)[:t], host(p2).reshape(t, -1)[:, :w]
+            ms = {}
+            for name, fn in (("post_stats", lambda: mhc_post_stats(sd, resd, yd, hpd, phid, post_off=n, n=n)),
+                             ("mix_then_stats", lambda: mhc_stats(mhc_mix(sd, resd, n, y=yd, post=hpd, n_out=n,
+                                                                          post_off=n), phid)),
+                             ("mix_mode0_sumsq_matmul", lambda: (lambda o: (lm.row_sumsq(o), lm.matmul(
+                                 o, phid, dtype=ttnn.float32, compute=compute)))(mhc_mix(
+                                 sd, resd, n, y=yd, post=hpd, mode=0, n_out=n, post_off=n)))):  # fmt: skip
+                fn()
+                ttnn.synchronize_device(mesh_device)
+                t0 = time.time()
+                for _ in range(20):
+                    fn()
+                ttnn.synchronize_device(mesh_device)
+                ms[name] = round((time.time() - t0) * 50, 3)
+            bad = (got_new != exp_new).view(t // 32, 32, n, k // n // 32, 32).any(-1).any(1)  # [row tile, stream, col tile]
+            r2 = dict(new_value_equal=bool((got_new == exp_new).all()), new_max_diff=float((got_new - exp_new).abs().max()),
+                      bad_tiles=int(bad.sum()), bad_row_tiles=bad.any(-1).any(-1).nonzero().flatten()[:12].tolist(),
+                      bad_col_tiles=bad.any(0).any(0).nonzero().flatten()[:12].tolist(),
+                      ss_rel=float(((got_ss2 - ss_ref2).abs() / ss_ref2).max()),
+                      p_rel=float(((got_p2 - p_ref2).abs() / scale2).max()), p_rel_old=r["p_rel_old"], ms=ms)  # fmt: skip
+            results[f"post_{t}x{w}"] = r2
+            logger.info(f"MHC POST STATS [{t} rows, W {w}]: {r2}")
+    for name, r in results.items():
+        assert r["ss_rel"] <= 1e-6, (name, r)
+        assert r["p_rel"] <= 2 * r["p_rel_old"] + 1e-7, (name, r)
+        assert r.get("new_value_equal", True), (name, r)
 
 
 @GALAXY

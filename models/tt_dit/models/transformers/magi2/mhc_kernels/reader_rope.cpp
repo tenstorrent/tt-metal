@@ -4,6 +4,12 @@
 
 // MAGI-2 RoPE apply (eltwise_kernel.rope_apply): per position p = r * Ct + c the fp32 tiles x[p], rot[p] and the
 // table tiles cos / sin of row-tile r % RTM (page (r % RTM) * Ct + c), in that order, into CB_IN (4 tiles).
+//
+// RP_ROT = 1: no rot tensor; the rotation tile is built here from x's own row-tile, exactly (data movement only):
+// rot[:, k] = x[:, k + HALF] for k < HALF, x[:, k - HALF] for HALF <= k < 2 HALF, 0 past 2 HALF (the sign of the
+// first half is in the caller's sin table). HALF is a multiple of 16, so whole 16-wide face columns move: face
+// column f (= tile f / 2, face column f % 2 of faces (0, 1) / (2, 3); 1 KB per fp32 face) takes face column
+// f + RP_HALF_F or f - RP_HALF_F.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -27,7 +33,7 @@ void kernel_main() {
     constexpr auto rot_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto cos_args = TensorAccessorArgs<rot_args.next_compile_time_args_offset()>();
     constexpr auto sin_args = TensorAccessorArgs<cos_args.next_compile_time_args_offset()>();
-    constexpr uint32_t FP = 4096;
+    constexpr uint32_t FP = 4096, FACE = 1024;
 
     const auto s_x = TensorAccessor(x_args, x_addr);
     const auto s_rot = TensorAccessor(rot_args, rot_addr);
@@ -43,7 +49,30 @@ void kernel_main() {
         cbi.reserve_back(4);
         noc.async_read(s_x, cbi, FP, {.page_id = p}, {.offset_bytes = 0});
         noc.async_read(s_cos, cbi, FP, {.page_id = tp}, {.offset_bytes = FP});
+#if RP_ROT
+        const uint32_t rot_base = get_write_ptr(cb_in) + 2 * FP;
+        for (uint32_t w = 0; w < 2; ++w) {
+            const uint32_t f = 2 * c + w;  // destination face column
+            if (f < 2 * RP_HALF_F) {
+                const uint32_t s = f < RP_HALF_F ? f + RP_HALF_F : f - RP_HALF_F;
+                const uint32_t src_page = r * Ct + (s >> 1);
+                for (uint32_t h = 0; h < 2; ++h) {
+                    noc.async_read(s_x, cbi, FACE, {.page_id = src_page, .offset_bytes = (2 * h + (s & 1)) * FACE},
+                                   {.offset_bytes = 2 * FP + (2 * h + w) * FACE});
+                }
+            } else {
+                for (uint32_t h = 0; h < 2; ++h) {
+                    volatile tt_l1_ptr uint32_t* z =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rot_base + (2 * h + w) * FACE);
+                    for (uint32_t i = 0; i < FACE / 4; ++i) {
+                        z[i] = 0;
+                    }
+                }
+            }
+        }
+#else
         noc.async_read(s_rot, cbi, FP, {.page_id = p}, {.offset_bytes = 2 * FP});
+#endif
         noc.async_read(s_sin, cbi, FP, {.page_id = tp}, {.offset_bytes = 3 * FP});
         noc.async_read_barrier();
         cbi.push_back(4);

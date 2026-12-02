@@ -56,6 +56,7 @@ from .layers_magi2 import (
     to_f32,
 )
 from .mhc_mix import mhc_mix
+from .mhc_stats import coef_consts, hres_consts, mhc_coef, mhc_hres, mhc_post_stats, mhc_stats
 from .ops_magi2 import MHCSinkhorn, ring_attention_with_sink, sink_tensor
 from .router_kernel import router_logits as router_kernel_logits
 from . import expert_kernel
@@ -86,6 +87,58 @@ EXPERT_KERNEL = {"on": os.environ.get("MAGI2_EXPERT_KERNEL", "1") != "0"}
 # The fused path's combine as expert_kernel.combine (reads routed rows only; fp32 routing weights, fp32 sums) instead
 # of post_combine_reduce; MAGI2_COMBINE_KERNEL=0 for the op.
 COMBINE_KERNEL = {"on": os.environ.get("MAGI2_COMBINE_KERNEL", "1") != "0"}
+# Routing index of the fused MoE path as two generic_ops plus a combine that derives its rows from the routing weights
+# (expert_kernel.routing_index / combine_idx), instead of _fused_inputs' index ops and the combine row index; needs
+# both kernels above. Bit-identical. MAGI2_EXPIDX=1 to turn on.
+EXPIDX = {"on": os.environ.get("MAGI2_EXPIDX", "0") == "1"}
+# mHC statistics of the streams (row sum of squares + the projection to the 24 coefficients) as one split-K
+# generic_op over all cores (mhc_stats.py) instead of row_sumsq (one core per row-tile) + the narrow matmul;
+# a different fp32 summation order only. MAGI2_LAYERFUSE=0 restores the separate ops; "on" is toggled by the A/B.
+LAYERFUSE = {"on": os.environ.get("MAGI2_LAYERFUSE", "1") != "0", "stats": True,
+             # with "on": the post mix also makes the next _h's statistics (mhc_post_stats: the new streams read once)
+             "post": os.environ.get("MAGI2_LAYERFUSE_POST", "1") != "0",
+             # with "on": the MoE head split / merge as one tile permutation each (heads_kernel.py, bit-identical)
+             "heads": os.environ.get("MAGI2_LAYERFUSE_HEADS", "1") != "0",
+             # with "on": _h's tail and _hp (9 small ops) as one generic_op (mhc_coef; one-modality layers), checked
+             # bitwise against the ttnn ops on the first call per shape
+             "coef": os.environ.get("MAGI2_LAYERFUSE_COEF", "1") != "0",
+             # with "on": h_res (slice, pad, 5 small ops, Sinkhorn, slice, typecast) as one generic_op (mhc_hres),
+             # checked bitwise against the ttnn path on the first call per shape
+             "hres": os.environ.get("MAGI2_LAYERFUSE_HRES", "1") != "0"}  # fmt: skip
+
+
+_HRES_CHECKED: dict = {}  # padded shape -> mhc_hres was bitwise the ttnn path on the first call
+_COEF_CHECKED: dict = {}  # padded shape -> mhc_coef's h / hp were bitwise the ttnn ops' on the first call
+_POST_CHECKED: dict = {}  # padded shape -> mhc_post_stats' streams were bitwise mhc_mix's on the first call
+
+
+def _heads(x: ttnn.Tensor, heads: int, head_dim: int, to_heads: bool) -> ttnn.Tensor:
+    """split_heads (to_heads) / merge_heads, by the tile permutation kernel when LAYERFUSE allows."""
+    if LAYERFUSE["on"] and LAYERFUSE["heads"]:
+        from .heads_kernel import can_permute, permute_heads
+
+        if can_permute(x, head_dim):
+            try:
+                return permute_heads(x, heads, to_heads)
+            except Exception as e:  # noqa: BLE001 - any rejection falls back to reshape + permute
+                LAYERFUSE["heads"] = False
+                logger.warning(f"permute_heads failed, using reshape + permute: {type(e).__name__}: {e}")
+    return split_heads(x, heads, head_dim) if to_heads else merge_heads(x)
+
+
+# MoE routing weights of this device's experts by one all-to-all over SP instead of an all-gather of all 256 experts'
+# weights and a 0/1 selection matmul (the same bf16 values: bit-identical); MAGI2_MOE_A2A=0 for the old ops.
+MOE_A2A = {"on": os.environ.get("MAGI2_MOE_A2A", "1") != "0"}
+# MoE input head split [1, 1, R, hl * d] -> [1, hl, R, d] (the split linear's output) by nlp_create_qkv_heads (Q only)
+# instead of reshape + permute (~140 us per call at 928 rows); data movement, bit-identical. MAGI2_MOE_HEADS=0: old
+# (or a21's tile permutation, LAYERFUSE["heads"]).
+MOE_HEADS = {"on": os.environ.get("MAGI2_MOE_HEADS", "1") != "0"}
+# MoE layer output: merge linear + shared expert fc2 + modality shared expert fc2 as ONE matmul over the
+# K-concatenated input [MoE heads | shared hidden | modality-masked hidden] (eltwise_kernel.moe_kcat: reads the MoE
+# heads as they come from the reduce-scatter, no head merge) and the stacked weights: one fp32 accumulation rounded
+# once instead of three bf16 matmul outputs and two bf16 adds. Lossless path only (bf16 weights); MAGI2_MOE_KCAT=0
+# for the separate linears.
+MOE_KCAT = {"on": os.environ.get("MAGI2_MOE_KCAT", "1") != "0"}
 ROPE_DIMS = 96
 MM_LAYERS = (0, 1, 38, 39)
 MOE_LAYERS = range(2, 38)
@@ -118,7 +171,9 @@ class PreviewAttention(Module):
     """`Attention`: pre-norm, q / k / v and per-head gate projections, per-head q / k RMSNorm (fp32), RoPE on dims
     0-95, full non-causal ring attention with one sink logit per head, out * sigmoid(gate), output projection."""
 
-    def __init__(self, layout: MeshLayout, *, num_modality: int, q_chunk: int = 256, k_chunk: int = 512):
+    # q / k chunks 128 / 256 (were 256 / 512: 4 q chunks x 6 local heads left most cores idle at ~930 rows per
+    # sequence and device): CFG step 0.867-0.868 -> 0.847-0.851 s, same job (250895); online-softmax order only
+    def __init__(self, layout: MeshLayout, *, num_modality: int, q_chunk: int = 128, k_chunk: int = 256):
         super().__init__()
         self.layout, self.num_modality = layout, num_modality
         self.local_heads = HEADS // layout.tp
@@ -252,7 +307,7 @@ class PreviewAttention(Module):
         gate = ttnn.matmul(g, self.gate_expand, dtype=ttnn.float32, compute_kernel_config=self.compute)
         sigmoid = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
         out = ttnn.multiply(to_f32(out), gate, input_tensor_b_activations=[sigmoid], dtype=ttnn.bfloat16)
-        return to_bf16(self.layout.all_reduce(self.linear_proj(out, m)))
+        return to_bf16(self.layout.linear_all_reduce(self.linear_proj, out, m))
 
 
 class PreviewMLP(Module):
@@ -272,7 +327,7 @@ class PreviewMLP(Module):
         m = masks if self.num_modality > 1 else None
         if FAST_SUBLAYERS:
             h = swiglu7_halves(self.up_gate_proj(self.pre_norm.fused(x, m, dtype=ttnn.bfloat16), m), **self.swiglu_kw)
-            return to_bf16(self.layout.all_reduce(self.down_proj(h, m)))
+            return to_bf16(self.layout.linear_all_reduce(self.down_proj, h, m))
         x = to_bf16(self.pre_norm(x, m))
         h = self.up_gate_proj(x, m)
         half = h.shape[-1] // 2
@@ -459,6 +514,21 @@ class CoreMultiHeadMoE(Module):
         lay, hl, d, ec = self.layout, self.local_heads, self.d, self.local_experts
         n = x_all.shape[2]
         rm = ttnn.ROW_MAJOR_LAYOUT
+        if (EXPIDX["on"] and COMBINE_KERNEL["on"] and EXPERT_KERNEL["on"] and self.fused_compute is None
+                and not self.bf8_experts and expert_kernel.index_supported(wl)):  # fmt: skip
+            # routing index as kernels (expert_kernel.routing_index / combine_idx): the same rows, bit-identical
+            EXPIDX["calls"] = EXPIDX.get("calls", 0) + 1
+            x_row_index, counts, tables = expert_kernel.routing_index(wl)
+            x_rm = ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), rm)
+            y = self._routed_rows(x_rm, x_row_index, counts, n)
+            if self.sections:
+                self.sections.mark("fused_experts")
+            for t in (x_row_index, counts):
+                ttnn.deallocate(t)
+            combined = expert_kernel.combine_idx(y, wl, tables, min(self.top_k, ec))
+            for t in (y, tables[0], tables[1]):
+                ttnn.deallocate(t)
+            return ttnn.reshape(combined, [1, hl, n, d])
         rank, x_rm, x_row_index, counts = self._fused_inputs(x_all, mask)
         y = self._routed_rows(x_rm, x_row_index, counts, n)
         if self.sections:
@@ -906,7 +976,9 @@ class CoreMultiHeadMoE(Module):
         transfer, no new persistent tensor): it can run inside a captured trace. The fused-expert path has no host
         transfer at all: traceable once its weights and per-n constants exist (made by an untraced call)."""
         if self.fused_experts:
-            return self._fused_w is not None and ("fused_consts", n) in self._consts
+            expk = EXPERT_KERNEL["on"] and self.fused_compute is None and not self.bf8_experts
+            weights = self._expk_w if expk else self._fused_w
+            return weights is not None and ("fused_consts", n) in self._consts
         st = self.spec.get(n)
         return (self.speculate and st is not None and self.ranked is not None and st["order"] is self.ranked["order"]
                 and all((hh, a, b) in self.ranked["weights"] for hh, tiers in enumerate(st["plans"])
@@ -1118,24 +1190,55 @@ class CoreMultiHeadMoE(Module):
         denom = ttnn.clamp(ttnn.sum(probs, dim=-1, keepdim=True), min=1e-12)
         return ttnn.multiply(ttnn.divide(probs, denom), self.route_scale)
 
-    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        """x [1, 1, R, local_heads * d] bf16 (this device's head group) -> same shape bf16."""
+    def _local_weights(self, w_bf16: ttnn.Tensor) -> ttnn.Tensor | None:
+        """This device's experts' routing weights for every row of the ring, [1, hl, n, ec] fp32, by one all-to-all
+        over SP (expert group j of every device's rows to device j, received in device order: the all-gather's row
+        order) instead of an all-gather of all experts' weights and a 0/1 selection matmul (the same bf16 values);
+        None if the op is rejected (MOE_A2A off from then on)."""
+        lay = self.layout
+        try:
+            wl = ttnn.experimental.all_to_all_async_generic(
+                w_bf16, in_dim=2, out_dim=3, num_links=lay.ccl_manager.num_links,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG, topology=lay.ccl_manager.topology, cluster_axis=lay.sp_axis,
+            )  # fmt: skip
+            return ttnn.typecast(wl, ttnn.float32)
+        except Exception as e:  # noqa: BLE001 - any rejection: all-gather + selection matmul
+            MOE_A2A["on"] = False
+            logger.warning(f"MoE routing weights all-to-all failed, using all-gather + select: {type(e).__name__}: {e}")
+            return None
+
+    def forward(self, x: ttnn.Tensor, merge: bool = True) -> ttnn.Tensor:
+        """x [1, 1, R, local_heads * d] bf16 (this device's head group) -> same shape bf16 (merge=False: the heads
+        [1, local_heads, R, d], fused path only)."""
         lay, hl, d, sec = self.layout, self.local_heads, self.d, self.sections
         if sec:
             sec.start()
-        x_heads = split_heads(x, hl, d)  # [1, hl, R, d]
+        x_heads = None
+        if MOE_HEADS["on"] and x.layout == ttnn.TILE_LAYOUT and x.shape[-1] == hl * d:
+            try:  # one TM op (Q-only head split) instead of reshape + permute
+                x_heads = ttnn.experimental.nlp_create_qkv_heads(x, num_heads=hl, num_kv_heads=0,
+                                                                 transpose_k_heads=False)[0]  # fmt: skip
+            except Exception as e:  # noqa: BLE001 - any rejection: a21's permutation or reshape + permute
+                MOE_HEADS["on"] = False
+                logger.warning(f"MoE head split by nlp_create_qkv_heads failed: {type(e).__name__}: {e}")
+        if x_heads is None:
+            x_heads = _heads(x, hl, d, True)  # [1, hl, R, d]
         weights = self.route(x_heads)  # [1, hl, R, E] fp32
         if sec:
             sec.mark("route_topk_weights")
         # Every row of the ring for this head group; then this device's experts on all of them.
-        x_all = lay.ccl_manager.all_gather(x_heads, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=False)
+        from .layers_magi2 import CCL_HYPER
+
+        x_all = lay.ccl_manager.all_gather(x_heads, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
         w_bf16 = to_bf16(weights)
-        w_all = lay.ccl_manager.all_gather(w_bf16, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=False)
+        mm = lambda t, w, dt=ttnn.float32: ttnn.matmul(t, w, dtype=dt, compute_kernel_config=self.compute)  # noqa: E731
+        wl = self._local_weights(w_bf16) if MOE_A2A["on"] and lay.sp > 1 else None
+        if wl is None:
+            w_all = lay.ccl_manager.all_gather(w_bf16, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=False)
+            wl = mm(w_all, self.select)  # [1, hl, n, ec] this device's experts' weights (exact: 0/1 selection)
         if sec:
             sec.mark("all_gather")
         n, ec, inter = x_all.shape[2], self.local_experts, self.inter
-        mm = lambda t, w, dt=ttnn.float32: ttnn.matmul(t, w, dtype=dt, compute_kernel_config=self.compute)  # noqa: E731
-        wl = mm(w_all, self.select)  # [1, hl, n, ec] this device's experts' weights (exact: 0/1 selection)
         mask = ttnn.gtz(wl)
         if self.fused_experts:  # one fused expert op, counts on device (no host read)
             combined = self._fused_experts(x_all, wl, mask)
@@ -1144,7 +1247,7 @@ class CoreMultiHeadMoE(Module):
             out = lay.ccl_manager.reduce_scatter(combined, dim=2, mesh_axis=lay.sp_axis)  # [1, hl, R, d]
             if sec:
                 sec.mark("reduce_scatter")
-            return merge_heads(out)
+            return _heads(out, hl, d, False) if merge else out
         # Every device's expert loads (host sync): the tiers and each device's experts in load order.
         load = ttnn.sum(mask, dim=2, keepdim=True)  # [1, hl, 1, ec] tokens per local expert
         state = self.spec.get(n) if self.speculate and self.ranked is not None else None
@@ -1259,7 +1362,7 @@ class CoreMultiHeadMoE(Module):
             out = to_bf16(ttnn.add(to_f32(out), hot))
             if sec:
                 sec.mark("hot_experts")
-        return merge_heads(out)
+        return merge_heads(out) if merge else out
 
 
 class MultiHeadMoELayer(Module):
@@ -1289,6 +1392,32 @@ class MultiHeadMoELayer(Module):
         u = ttnn.slice(h, [0, 0, 0, half], [1, 1, h.shape[2], 2 * half])
         return to_bf16(swiglu7(to_bf16(g), to_bf16(u)))
 
+    def _kcat_ok(self, masks) -> bool:
+        from . import layers_magi2 as lm
+
+        lins = (self.merge_linear, self.shared_expert_fc2, self.modality_specific_shared_expert_fc2)
+        return (MOE_KCAT["on"] and MOE_SUM_AR["on"] and FAST_SUBLAYERS and lm.ELTWISE["on"] and masks is not None
+                and len(masks) >= 3 and self.modality_specific_shared_expert_fc2.uses_kcat(masks)
+                and all(lin.weight.data.dtype == ttnn.bfloat16 for lin in lins))  # fmt: skip
+
+    def _sum_weight(self) -> ttnn.Tensor:
+        """[merge; shared fc2; modality fc2 (K-concatenated)] stacked along K: [768 + 320 + 3 * 320, 3072] per device,
+        made on device once (exact copies); the modality fc2's own K-concatenated copy is dropped (DRAM)."""
+        mod = self.modality_specific_shared_expert_fc2
+        ws = (self.merge_linear.weight.data, self.shared_expert_fc2.weight.data, mod.weight.data)
+        hit = getattr(self, "_sum_w", None)
+        if hit is None or any(a is not b for a, b in zip(hit[0], ws)):
+            if hit is not None:
+                ttnn.deallocate(hit[1])
+            kc = MagiLinear.kcat_blocks(ws[2], mod.num_modality)
+            hit = self._sum_w = (ws, ttnn.concat([ws[0], ws[1], kc], dim=0))
+            ttnn.deallocate(kc)
+            old = getattr(mod, "_kcat", None)
+            if old is not None:
+                ttnn.deallocate(old[1])
+                mod._kcat = None
+        return hit[1]
+
     def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
         sec = self.moe_mlp.sections
         if sec:
@@ -1297,7 +1426,34 @@ class MultiHeadMoELayer(Module):
         split = self.split_linear(norm)
         if sec:
             sec.mark("norm_split_linear")
-        moe_out = self.moe_mlp(split)
+        kcat = self._kcat_ok(masks)
+        moe_out = self.moe_mlp(split, merge=not kcat)
+        if kcat:
+            try:
+                from . import layers_magi2 as lm
+                from .eltwise_kernel import moe_kcat
+
+                x1 = self._swiglu(self.shared_expert_fc1(norm))
+                x2 = self._swiglu(self.modality_specific_shared_expert_fc1(norm, masks))
+                xc = moe_kcat(moe_out, x1, x2, list(masks)[:3])
+                w, cfg, out = self._sum_weight(), self.merge_linear.compute, None
+                if lm.MMRS["on"] and self.layout.tp > 1:
+                    try:
+                        out = self.layout.matmul_all_reduce(xc, w, cfg)
+                    except Exception as e:  # noqa: BLE001 - matmul, then the all-reduce
+                        lm.MMRS["on"] = False
+                        logger.warning(f"fused matmul + reduce-scatter failed: {type(e).__name__}: {e}")
+                if out is None:
+                    out = self.layout.all_reduce(matmul(xc, w, compute=cfg, dtype=ttnn.bfloat16))
+                ttnn.deallocate(xc)
+                out = to_bf16(out)
+                if sec:
+                    sec.mark("shared_experts")
+                return out
+            except Exception as e:  # noqa: BLE001 - any rejection: the separate linears from then on
+                MOE_KCAT["on"] = False
+                logger.warning(f"MoE output K-concat failed, using the separate linears: {type(e).__name__}: {e}")
+                moe_out = merge_heads(moe_out)
         if MOE_SUM_AR["on"]:
             # the three row-parallel partial sums (bf16) added on each device, then one all-reduce: the same 3 x tp
             # bf16 partials summed in another order (instead of three all-reduces and two adds after them)
@@ -1349,6 +1505,8 @@ class PreviewLayer(Module):
         self.fold_norm = FOLD_MHC_NORM  # mHC norm weight folded into the projection (_h)
         self._folded: dict[int, ttnn.Tensor] = {}
         self.sections: Sections | None = None  # opt-in time per mHC / sublayer section (profiling)
+        self.next_layer: tuple = ()  # (the next PreviewLayer,) in a PreviewBlock
+        self._stats = None  # (s, phi, ss, p): s's mHC statistics, made by the post mix before (LAYERFUSE)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         n = MHC_STREAMS
@@ -1392,9 +1550,27 @@ class PreviewLayer(Module):
         if not self.fold_norm:
             y = norm(s, masks if norm.num_modality > 1 else None)
             return matmul(y, phi.data, dtype=ttnn.float32, compute=self.compute)
-        ms = ttnn.multiply(sumsq(s), 1.0 / norm.dim)
+        phi_f = self._phi_folded(phi)
+        ss = p = None
+        hit, self._stats = self._stats, None
+        if hit is not None and hit[0] is s and hit[1] is phi:
+            ss, p = hit[2], hit[3]  # from the post mix that made s (mhc_post_stats)
+        elif LAYERFUSE["on"] and LAYERFUSE["stats"] and s.dtype == ttnn.bfloat16 and not s.memory_config().is_sharded():
+            try:
+                ss, p = mhc_stats(s, phi_f)  # both in one split-K pass over the streams
+            except Exception as e:  # noqa: BLE001 - any rejection falls back to the separate ops
+                LAYERFUSE["stats"] = False
+                logger.warning(f"mhc_stats failed, using row_sumsq + matmul: {type(e).__name__}: {e}")
+        if ss is None:
+            ss = sumsq(s)
+            p = matmul(s, phi_f, dtype=ttnn.float32, compute=self.compute)
+        if norm.num_modality == 1 and LAYERFUSE["on"] and LAYERFUSE["coef"] and self.fused_mix and MHC_COEF["on"]:
+            where = "attn" if phi is self.mhc_phi_fused_attn else "mlp"
+            got = self._coef_fused(ss, p, where)
+            if got is not None:
+                return got
+        ms = ttnn.multiply(ss, 1.0 / norm.dim)
         rs = ttnn.rsqrt(ttnn.add(ms, norm.eps))
-        p = matmul(s, self._phi_folded(phi), dtype=ttnn.float32, compute=self.compute)
         if norm.num_modality > 1:
             nw, r = phi.data.shape[-1], p.shape[2]
             p = select_rows([ttnn.slice(p, [0, 0, 0, 32 * m], [1, 1, r, 32 * m + nw]) for m in range(norm.num_modality)],
@@ -1429,9 +1605,88 @@ class PreviewLayer(Module):
             hit = self.affine[where]["rows"] = tuple(self.layout.replicated(t) for t in (scale, bias, factor))
         return hit
 
+    def _coef_fused(self, ss: ttnn.Tensor, p: ttnn.Tensor, where: str) -> ttnn.Tensor | None:
+        """h and hp by mhc_coef (one generic_op instead of _h's 4 tail ops and _hp's 5); hp kept for _hp. On the first
+        call per shape, checked bitwise against the ttnn ops (switched off for good if they differ). None: not used."""
+        norm = self.mhc_norm
+        try:
+            consts = self.affine[where].get("coef_consts")
+            if consts is None:
+                n = MHC_STREAMS
+                (s_pre, b_pre), (s_post, b_post) = self.affine[where]["pre"], self.affine[where]["post"]
+                w = 2 * n + n * n
+                scale, bias, factor = torch.zeros(w), torch.zeros(w), torch.ones(w)
+                scale[:n], scale[n : 2 * n] = s_pre, s_post
+                host = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float().reshape(-1)[:n]  # noqa: E731
+                bias[:n], bias[n : 2 * n] = host(b_pre), host(b_post)
+                factor[n : 2 * n] = 2.0
+                consts = self.affine[where]["coef_consts"] = coef_consts(self.layout.replicated, 1.0 / norm.dim,
+                                                                         norm.eps, scale, bias, factor)  # fmt: skip
+            h, hp = mhc_coef(ss, p, consts)
+            key = tuple(p.padded_shape)
+            if key not in _COEF_CHECKED:
+                rs = ttnn.rsqrt(ttnn.add(ttnn.multiply(ss, 1.0 / norm.dim), norm.eps))
+                h_ref = ttnn.multiply(p, rs)
+                sc, bi, fa = self._coef_rows(where)
+                hp_ref = to_bf16(ttnn.multiply(ttnn.sigmoid(ttnn.add(ttnn.multiply(h_ref, sc), bi)), fa))
+                dev = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0])  # noqa: E731
+                r, w_ = p.shape[2], p.shape[-1]
+                same_h = bool((dev(h).float()[..., :r, :w_].view(torch.int32) ==
+                               dev(h_ref).float()[..., :r, :w_].view(torch.int32)).all())  # fmt: skip
+                same_hp = bool((dev(hp)[..., :r, :w_].view(torch.int16) == dev(hp_ref)[..., :r, :w_].view(torch.int16)).all())
+                _COEF_CHECKED[key] = same_h and same_hp
+                logger.info(f"mhc_coef self-check {key}: h bitwise {same_h}, hp bitwise {same_hp}")
+            if not _COEF_CHECKED[key]:
+                LAYERFUSE["coef"] = False
+                return None
+            self._coef_hp = (h, where, hp)
+            return h
+        except Exception as e:  # noqa: BLE001 - any rejection: the ttnn ops
+            LAYERFUSE["coef"] = False
+            logger.warning(f"mhc_coef failed, using the ttnn ops: {type(e).__name__}: {e}")
+            return None
+
+    def _h_res_fused(self, h: ttnn.Tensor, where: str) -> ttnn.Tensor | None:
+        """h_res = bf16(MHCSinkhorn(h[:, 8:24])) by mhc_hres (one generic_op instead of slice, pad, multiply, add, max,
+        subtract, exp, Sinkhorn, slice, typecast). Checked bitwise against the ttnn path on the first call per shape
+        (switched off for good if they differ). None: not used."""
+        n = MHC_STREAMS
+        if h.dtype != ttnn.float32 or h.padded_shape[-1] != 32 or h.memory_config().is_sharded():
+            return None
+        try:
+            sk = self.affine[where]["res"]
+            hc = self.affine[where].get("hres_consts")
+            if hc is None:
+                dev = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()  # noqa: E731
+                hc = self.affine[where]["hres_consts"] = hres_consts(
+                    self.layout.replicated, sk.scale, dev(sk.bias).reshape(-1)[:32],
+                    dev(sk.col_sum).reshape(32, 32), dev(sk.row_sum).reshape(32, 32))  # fmt: skip
+            h_res = mhc_hres(h, hc[0], hc[1], sk.num_iters, sk.eps, off=2 * n, nn=n * n)
+            key = tuple(h.padded_shape)
+            if key not in _HRES_CHECKED:
+                r = h.shape[2]
+                ref = to_bf16(sk(ttnn.slice(h, [0, 0, 0, 2 * n], [1, 1, r, 2 * n + n * n]), fused=True))
+                dev = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0])  # noqa: E731
+                a, b = dev(h_res), dev(ref)
+                same = list(a.shape) == list(b.shape) and bool((a.view(torch.int16) == b.view(torch.int16)).all())
+                diff = float((a.float() - b.float()).abs().max()) if list(a.shape) == list(b.shape) else -1.0
+                _HRES_CHECKED[key] = same
+                logger.info(f"mhc_hres self-check {key}: bitwise {same}, max diff {diff}")
+            if not _HRES_CHECKED[key]:
+                LAYERFUSE["hres"] = False
+                return None
+            return h_res
+        except Exception as e:  # noqa: BLE001 - any rejection: the ttnn ops
+            LAYERFUSE["hres"] = False
+            logger.warning(f"mhc_hres failed, using the ttnn ops: {type(e).__name__}: {e}")
+            return None
+
     def _hp(self, h: ttnn.Tensor, where: str) -> ttnn.Tensor:
         """h_pre (columns 0-3) and h_post (4-7) of one sublayer as one bf16 [1, 1, R, 24] tensor: the same per-element
         fp32 ops as `_pre` / `_post` (x * scale + bias, sigmoid, x 1 or 2, rounded), on all columns at once."""
+        hit, self._coef_hp = getattr(self, "_coef_hp", None), None
+        if hit is not None and hit[0] is h and hit[1] == where:
+            return hit[2]  # made with h by mhc_coef
         scale, bias, factor = self._coef_rows(where)
         return to_bf16(ttnn.multiply(ttnn.sigmoid(ttnn.add(ttnn.multiply(h, scale), bias)), factor))
 
@@ -1458,17 +1713,51 @@ class PreviewLayer(Module):
             out = term if out is None else ttnn.add(out, term)
         return to_bf16(out)
 
+    def _stats_target(self, where: str):
+        """(layer, phi) of the _h that reads this sublayer's post-mix output: this layer's MLP one after attention,
+        the next layer's attention one after the MLP; None without a next layer or with the fold off."""
+        if not LAYERFUSE["on"]:
+            return None
+        layer = self if where == "attn" else (self.next_layer[0] if self.next_layer else None)
+        if layer is None or not layer.fold_norm or not layer.affine:
+            return None
+        return layer, layer.mhc_phi_fused_mlp if where == "attn" else layer.mhc_phi_fused_attn
+
     def _post(self, s: ttnn.Tensor, h: ttnn.Tensor, out: ttnn.Tensor, where: str) -> ttnn.Tensor:
         """s'_i = sum_j h_res_ij s_j + h_post_i * out, h_post / h_res rounded to bf16; returns bf16 [1, 1, R, 12288]."""
         n, r = MHC_STREAMS, h.shape[2]
         hit, self._hp_cache = getattr(self, "_hp_cache", None), None
         if self.fused_mix and hit is not None and hit[0] == where and hit[1] is h:
             hp = hit[2]
-            h_res = to_bf16(self.affine[where]["res"](ttnn.slice(h, [0, 0, 0, 2 * n], [1, 1, r, 2 * n + n * n]),
-                                                      fused=True))  # fmt: skip
+            h_res = self._h_res_fused(h, where) if LAYERFUSE["on"] and LAYERFUSE["hres"] else None
+            if h_res is None:
+                h_res = to_bf16(self.affine[where]["res"](ttnn.slice(h, [0, 0, 0, 2 * n], [1, 1, r, 2 * n + n * n]),
+                                                          fused=True))  # fmt: skip
             if out.memory_config().is_sharded():
                 out = ttnn.to_memory_config(out, ttnn.DRAM_MEMORY_CONFIG)
-            return mhc_mix(s, h_res, n, y=to_bf16(out), post=hp, n_out=n, post_off=n)
+            y = to_bf16(out)
+            target = self._stats_target(where)
+            if target is not None and LAYERFUSE["post"]:
+                layer, phi = target
+                try:
+                    # the post mix and the next _h's statistics of the new streams in one pass (mhc_post_stats)
+                    s_new, ss, p = mhc_post_stats(s, h_res, y, hp, layer._phi_folded(phi), post_off=n, n=n)
+                    shape_key = tuple(s.padded_shape)
+                    if shape_key not in _POST_CHECKED:  # once per shape: the new streams bitwise as mhc_mix's
+                        ref = mhc_mix(s, h_res, n, y=y, post=hp, n_out=n, post_off=n)
+                        dev = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0])  # noqa: E731
+                        same = bool((dev(s_new).view(torch.int16) == dev(ref).view(torch.int16)).all())
+                        _POST_CHECKED[shape_key] = same
+                        logger.info(f"mhc_post_stats self-check {shape_key}: bitwise equal to mhc_mix: {same}")
+                        if not same:
+                            LAYERFUSE["post"] = False
+                            return ref
+                    layer._stats = (s_new, phi, ss, p)
+                    return s_new
+                except Exception as e:  # noqa: BLE001 - any rejection falls back to the mix (+ mhc_stats in _h)
+                    LAYERFUSE["post"] = False
+                    logger.warning(f"mhc_post_stats failed, using mhc_mix: {type(e).__name__}: {e}")
+            return mhc_mix(s, h_res, n, y=y, post=hp, n_out=n, post_off=n)
         scale, bias = self.affine[where]["post"]
         h_post = ttnn.slice(h, [0, 0, 0, n], [1, 1, r, 2 * n])
         h_post = to_bf16(ttnn.multiply(ttnn.sigmoid(ttnn.add(ttnn.multiply(h_post, scale), bias)), 2.0))
@@ -1584,6 +1873,9 @@ class PreviewBlock(Module):
     def __init__(self, layout: MeshLayout, layer_ids: list[int], **moe_kwargs):
         super().__init__()
         self.layers = ModuleList(PreviewLayer(layout, i, **moe_kwargs) for i in layer_ids)
+        layers = list(self.layers)
+        for a, b in zip(layers, layers[1:]):
+            a.next_layer = (b,)  # (a tuple: not a child module) its MLP post mix also gives b's first mHC statistics
 
     def forward(self, s, rope, masks, logical_n):
         for layer in self.layers:

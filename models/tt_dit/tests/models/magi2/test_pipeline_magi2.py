@@ -177,7 +177,9 @@ def _low_precision_compare(model, batched_pass) -> dict:
     (MAGI2_LP_* env vars, see Magi2PreviewTransformer.low_precision_env) on the same input: its time and its velocity
     against the lossless one (PCC, relative RMSE). MAGI2_LP_SWEEP="name:KEY=v+KEY=v;name2:..." measures several
     configurations in turn (bf8 weights, once set, stay). Changes the model, so it runs last."""
-    if os.environ.get("MAGI2_LP_COMPARE") != "1":
+    # or a file lp_compare.txt next to the test (for a job already queued)
+    lp_file = os.path.exists(os.path.join(os.path.dirname(__file__), "lp_compare.txt"))
+    if os.environ.get("MAGI2_LP_COMPARE") != "1" and not lp_file:
         return {}
     # "+" separates keys too (sbatch --export splits on commas)
     sweep = [item.split(":", 1) if ":" in item else (item, item)
@@ -290,6 +292,10 @@ def test_preview_pass_time(mesh_device):
             logger.info(f"FUSED EXPERTS A/B {json.dumps(fused_ab_result)}")
         # same-job A/B of kernels (MAGI2_AB=router,sumsq): each off, then on again, the others at their defaults
         ab_names = os.environ.get("MAGI2_AB", "router" if os.environ.get("MAGI2_ROUTER_AB") == "1" else "")
+        ab_file = os.path.join(os.path.dirname(__file__), "ab_extra.txt")  # more A/B names for a job already queued
+        if os.path.exists(ab_file):
+            with open(ab_file) as f:
+                ab_names = "+".join(n for n in (ab_names, f.read().strip()) if n)
         from models.tt_dit.models.transformers.magi2 import layers_magi2
         from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm_mod
 
@@ -317,6 +323,15 @@ def test_preview_pass_time(mesh_device):
         switches["normwrow"] = (lambda on: ek_mod.WROW.update(on=on), lambda: ek_mod.WROW["on"])
         switches["rope"] = (lambda on: ek_mod.ROPE.update(on=on), lambda: ek_mod.ROPE["on"])
         switches["postexact"] = (lambda on: tm_mod.POST_EXACT.update(on=on), lambda: tm_mod.POST_EXACT["on"])
+        # a23: MoE routing weights by all-to-all, MoE output linears as one K-concatenated matmul, RoPE rotation in
+        # the RoPE kernel; "a23" = all three together (off vs on)
+        switches["a2a"] = (lambda on: tm_mod.MOE_A2A.update(on=on), lambda: tm_mod.MOE_A2A["on"])
+        switches["moekcat"] = (lambda on: tm_mod.MOE_KCAT.update(on=on), lambda: tm_mod.MOE_KCAT["on"])
+        switches["roperot"] = (lambda on: ek_mod.ROPE_ROT.update(on=on), lambda: ek_mod.ROPE_ROT["on"])
+        # fused matmul + reduce-scatter for the row-parallel linears (opt-in MAGI2_MMRS; left at its default after)
+        switches["mmrs"] = (lambda on: layers_magi2.MMRS.update(on=on), lambda: layers_magi2.MMRS["on"])
+        switches["moeheads"] = (lambda on: tm_mod.MOE_HEADS.update(on=on), lambda: tm_mod.MOE_HEADS["on"])
+        switches["cclhyper"] = (lambda on: layers_magi2.CCL_HYPER.update(on=on), lambda: layers_magi2.CCL_HYPER["on"])
 
         def _set_expk(on):  # expert-parallel routed experts kernel vs the fused op; one path's weights in DRAM
             tm_mod.EXPERT_KERNEL.update(on=on)
@@ -326,6 +341,46 @@ def test_preview_pass_time(mesh_device):
 
         switches["expk"] = (_set_expk, lambda: [tm_mod.EXPERT_KERNEL["on"], tm_mod.COMBINE_KERNEL["on"]])
         switches["combk"] = (lambda on: tm_mod.COMBINE_KERNEL.update(on=on), lambda: tm_mod.COMBINE_KERNEL["on"])
+        # routing index as kernels (bit-identical; a24): off vs on, the expert / combine kernels on
+        switches["expidx"] = (lambda on: tm_mod.EXPIDX.update(on=on), lambda: tm_mod.EXPIDX["on"])
+        group23 = [switches[k] for k in ("a2a", "moekcat", "roperot", "moeheads")]
+        switches["a23"] = (lambda on: [s(on) for s, _ in group23], lambda: [e() for _, e in group23])
+        from models.tt_dit.models.transformers.magi2 import mhc_mix as mix_mod
+
+        # a21, everything off (the tip: mix mode 0, row_sumsq + matmul) vs everything on (mix mode 2, mhc_stats,
+        # mhc_post_stats); "mixonly": mix mode 2 vs 0 with the stats fusions off
+        def _a21(on, mix=True, fuse=True):
+            if mix:
+                mix_mod.MIX.update(mode=2 if on else 0)
+            if fuse:
+                tm_mod.LAYERFUSE.update(on=on)
+
+        a21_state = lambda: (mix_mod.MIX["mode"], sorted(mix_mod._BAD_MODES), dict(tm_mod.LAYERFUSE))  # noqa: E731
+        switches["a21"] = (lambda on: _a21(on, mix=False), a21_state)  # lossless set (mix mode stays 0)
+        switches["mixonly"] = (lambda on: (_a21(False, mix=False), _a21(on, fuse=False)), a21_state)
+        # the lossless a21 changes (MAGI2_LAYERFUSE: mhc_stats, mhc_post_stats, head permutes), mix mode as set (0)
+        switches["mixfpu"] = (lambda on: _a21(on, mix=False), a21_state)
+        # mhc_coef + mhc_hres (the others on); each stays off if its first-call bitwise self-check failed
+        switches["coef"] = (lambda on: (_a21(True, mix=False), tm_mod.LAYERFUSE.update(
+            coef=on and tm_mod._COEF_CHECKED.get("ok", True) and all(tm_mod._COEF_CHECKED.values()),
+            hres=on and all(tm_mod._HRES_CHECKED.values()))), a21_state)  # fmt: skip
+        # mhc_post_stats alone (the others on)
+        switches["layerfuse"] = (lambda on: (_a21(True, mix=False), tm_mod.LAYERFUSE.update(post=on)), a21_state)
+        # SDPA chunk sizes (MAGI2_AB=sdpa_q64k256+...): off = the current config, on = q / k chunks as named
+        from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_setup
+
+        attns = [layer.attention for layer in model.block.layers]
+        sdpa_default = (attns[0].program_config, attns[0].sdpa_compute, attns[0].ccl_offset)
+        for n in ab_names.replace("+", ",").split(","):
+            if n.startswith("sdpa_q") and "k" in n[6:]:
+                qc, kc = (int(v) for v in n[6:].split("k"))
+                alt = sdpa_setup(attns[0].layout.mesh_device, q_chunk=qc, k_chunk=kc, reserve="row")
+
+                def _set_sdpa(on, alt=alt):
+                    for a in attns:
+                        a.program_config, a.sdpa_compute, a.ccl_offset = alt if on else sdpa_default
+
+                switches[n] = (_set_sdpa, lambda: str(attns[0].program_config))
         # eltwise + moesum + mhccoef together (all on vs all off)
         group = [switches[k] for k in ("eltwise", "moesum", "mhccoef")]
         switches["eltwise_all"] = (lambda on: [s(on) for s, _ in group], lambda: [e() for _, e in group])
@@ -356,6 +411,8 @@ def test_preview_pass_time(mesh_device):
             res["fused_experts"] = ab_fused
             router_ab = {**(router_ab or {}), name: res}
             logger.info(f"CFG in one pass, {name} kernel A/B: {res}")
+        for a in attns:  # the SDPA sweep ends on the default config
+            a.program_config, a.sdpa_compute, a.ccl_offset = sdpa_default
         if ab_fused:
             for m in _moes(model):
                 m.fused_experts = False

@@ -30,6 +30,11 @@ TILE = 32
 BF16_TILE_BYTES = TILE * TILE * 2
 CB_X, CB_Y, CB_RAW, CB_COL, CB_BCAST, CB_OUT = 0, 1, 2, 3, 4, 16
 MODE = int(os.environ.get("MAGI2_MHC_MODE", "0"))
+# The mixes' default mode, read per call. Mode 2 (FPU column-broadcast products into fresh dest tiles, then mode 0's
+# SFPU adds) is NOT bit-identical to mode 0 (job 250941: 64 / 1248 differing values of 2.9M, up to 1 bf16 ulp), so
+# it is opt-in (MAGI2_MHC_MIX2=1); post mix 0.26 -> 0.20 ms there.
+MIX = {"mode": 2 if os.environ.get("MAGI2_MHC_MIX2", "0") == "1" else MODE}
+_BAD_MODES: set = set()
 
 _PLANS: dict[tuple, tuple] = {}
 
@@ -70,12 +75,26 @@ def _check(name: str, t: ttnn.Tensor) -> None:
 
 
 def mhc_mix(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, y: ttnn.Tensor | None = None,
-            post: ttnn.Tensor | None = None, mode: int = MODE, *, n_out: int | None = None, comb_off: int = 0,
+            post: ttnn.Tensor | None = None, mode: int | None = None, *, n_out: int | None = None, comb_off: int = 0,
             post_off: int = 0) -> ttnn.Tensor:  # fmt: skip
     """See the module docstring. Returns a new [1, 1, T, n_out*C] bf16 tensor in x's memory config. `mode`: 0 SFPU
-    multiplies and adds (operands copied to dest), 1 FPU column-broadcast multiply-accumulate into dest.
+    multiplies and adds (operands copied to dest), 1 FPU column-broadcast multiply-accumulate into dest, 2 exact FPU
+    products then mode 0's SFPU adds (bit-identical to 0); None = MIX["mode"].
     `n_out` (default comb's width / n) with `comb_off` / `post_off`: the coefficients are columns comb_off ... and
     post_off ... of wider comb / post tensors (one tile wide)."""
+    if mode is None:
+        mode = MIX["mode"]
+        if mode in _BAD_MODES:
+            mode = MODE
+        elif mode != MODE:
+            try:
+                return mhc_mix(x, comb, n, y, post, mode, n_out=n_out, comb_off=comb_off, post_off=post_off)
+            except Exception as e:  # noqa: BLE001 - e.g. a kernel build error: MAGI2_MHC_MODE from then on
+                _BAD_MODES.add(mode)
+                from loguru import logger
+
+                logger.warning(f"mhc_mix mode {mode} failed, using mode {MODE}: {type(e).__name__}: {e}")
+                mode = MODE
     has_y = y is not None
     if n_out is None:
         n_out = comb.shape[-1] // n

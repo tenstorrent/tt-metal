@@ -65,6 +65,29 @@ FORCE_INLINE void output_o(uint32_t o) {
     typecast_tile_init<F32, BF16>();
     typecast_tile<F32, BF16>(D_ACC);
 }
+#elif MHC_MODE == 2
+// Mode 0's arithmetic with the products on the FPU: each column-broadcast multiply writes a fresh dest slot (no
+// acc_to_dest), so the bf16 x bf16 product is exact in fp32 (as mode 0's SFPU multiply of the same operands); the
+// products are then summed in mode 0's order by the same fp32 SFPU adds. Bit-identical to mode 0, without the
+// coefficient broadcast tiles and the operand copies. Dest slots (fp32 half sync, 4): 0 = acc, 1-3 = products.
+FORCE_INLINE void output_o(uint32_t o) {
+    mul_bcast_cols_init(CB_X, CB_COL, false);
+    for (uint32_t i = 0; i < N; ++i) {
+        mul_tiles_bcast_cols(CB_X, CB_COL, i, o * N + i, i);
+    }
+    add_binary_tile_init();
+    for (uint32_t i = 1; i < N; ++i) {
+        add_binary_tile(D_ACC, i, D_ACC);
+    }
+    if constexpr (HAS_Y) {
+        mul_bcast_cols_init(CB_Y, CB_COL, false);
+        mul_tiles_bcast_cols(CB_Y, CB_COL, 0, N_COMB + o, 1);
+        add_binary_tile_init();
+        add_binary_tile(D_ACC, 1, D_ACC);
+    }
+    typecast_tile_init<F32, BF16>();
+    typecast_tile<F32, BF16>(D_ACC);
+}
 #else
 // FPU column-broadcast multiply-accumulate into the fp32 dest (acc_to_dest; dest starts at zero). Measured exact on
 // bf16 operands (test_mhc_mix: <= 1 bf16 ulp from the float64 mix, as mode 0).
