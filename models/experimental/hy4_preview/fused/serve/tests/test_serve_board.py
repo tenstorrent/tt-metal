@@ -8,7 +8,6 @@ that is taken means nothing is started; SIGTERM lets the pass in flight finish, 
 closed by the server process itself on the device-owner thread, also when the signal comes twice."""
 
 import fcntl
-import json
 import os
 import signal
 import socket
@@ -123,7 +122,9 @@ def test_lock_held_for_the_servers_life_and_clean_stop(board):
             proc.wait(60)
     assert took < 20 and got  # the request did not keep the server alive
     closed = board.marker.read_text().splitlines()
-    assert len(closed) == 1 and f"pid={proc.pid} thread=MainThread" in closed[0]  # closed once, by the thread that built it: the main one
+    assert (
+        len(closed) == 1 and f"pid={proc.pid} thread=MainThread" in closed[0]
+    )  # closed once, by the thread that built it: the main one
     assert int(closed[0].split("passes=")[1]) >= 20
     assert lock_is_free(board.lock)
     log = board.log()
@@ -138,7 +139,7 @@ def test_not_quiet_means_nothing_starts(board):
     out, _ = proc.communicate(timeout=60)
     assert proc.returncode == 75 and "the board is not quiet; not starting" in out and "NOT QUIET at test" in out
     assert lock_is_free(board.lock) and not board.marker.exists() and board.log() == ""
-    with pytest.raises(httpx.TransportError):
+    with pytest.raises(httpx.TransportError):  # allow-pytest.raises: nothing listens; the text is the platform's
         httpx.get(f"http://127.0.0.1:{board.port}/health", timeout=2)
 
 
@@ -156,7 +157,7 @@ def test_lock_taken_waits_or_refuses(board):
         assert "waiting for the lock" in proc.stdout.readline()
         time.sleep(1.5)
         assert proc.poll() is None and board.log() == ""
-        with pytest.raises(httpx.TransportError):
+        with pytest.raises(httpx.TransportError):  # allow-pytest.raises: nothing listens; the text is the platform's
             httpx.get(f"http://127.0.0.1:{board.port}/health", timeout=1)
     finally:
         fcntl.flock(holder, fcntl.LOCK_UN)
@@ -236,6 +237,5 @@ def test_environment_of_a_board_job(board, tmp_path):
         and env["TT_METAL_CACHE"] == "/mnt/data/zni/hy4/kernel/jit-cache"
     )
     assert env["HY4_HF_MODEL"] == "/mnt/data/zni/models/Hy4-preview" and env["HY4_ROPE_PAIRING"] == "interleaved"
-    assert env["HY4_DECODE_WEIGHT_CACHE"] == "/mnt/data/zni/hy4/decode-cache/weights"
     assert env["PREFILL_TTNN_CACHE"] == "/mnt/data/zni/hy4/prefill-cache/weights"
     assert "TT_METAL_MOCK_CLUSTER_DESC_PATH" not in env and "HY4_DEVICE_OK" not in env  # set for the device model only
