@@ -613,6 +613,8 @@ class TtKimiK3Transformer(LightweightModule):
         # here made a `padding_side="left"` model mask the wrong end of every chunk.
         if padding_side is None:
             padding_side = self.padding_side
+        if media_refs and self.traces_media:
+            raise ValueError("a traced Kimi forward splices from the buffers stage_traced_media fills, not from refs")
         self._check_media(media_refs)
         if media_refs and (actual_start is None or actual_end is None):
             raise ValueError("a Kimi media splice needs the chunk's host bounds (actual_start, actual_end)")
@@ -758,7 +760,7 @@ class TtKimiK3Transformer(LightweightModule):
             raise ValueError("a traced packed forward takes the persistent padding_config and no host acks")
         if active_chunks is not None and not (traced and 1 <= active_chunks <= n):
             raise ValueError(f"active_chunks={active_chunks} needs the traced form and 1..{n}")
-        if media_refs and traced:
+        if media_refs and (traced or self.traces_media):
             raise ValueError("a traced Kimi forward splices from the buffers stage_traced_media fills, not from refs")
         self._check_media(media_refs)
 

@@ -52,10 +52,11 @@ def media_rows_of(reader, hidden: int, refs) -> Callable:
 
 
 class KimiMediaSplice:
-    """Device splice for one first rank. Buffers are allocated on the first forward and reused.
+    """Device splice for one first rank. Eager (apply): buffers are allocated on the first forward and reused.
+    Traced (allocate_fixed, then stage before each replay): fixed buffers, allocated before the capture.
 
     ``s_local`` is fixed by the runtime's chunk shape (one chunk, or a packed forward's rows). A
-    later forward with a different width raises rather than writing a lookup of the wrong length.
+    later eager forward with a different width raises rather than writing a lookup of the wrong length.
     """
 
     def __init__(self, mesh_device, *, hidden: int, sp: int, mesh_shape, sp_axis: int, tp_axis: int, reader):

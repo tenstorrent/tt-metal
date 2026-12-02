@@ -152,7 +152,9 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         if not self.config.is_first_rank:
             raise ValueError("media is spliced on the first rank only; a non-first rank must not be given media refs")
         if self.config.use_trace:
-            raise ValueError("media refs with PREFILL_USE_TRACE=1 need the first rank's media_embedding_reader")
+            raise ValueError(
+                "media refs with PREFILL_USE_TRACE=1 need compile() on a first rank with a media_embedding_reader"
+            )
         if self.media_embedding_reader is None:
             raise ValueError("media refs need a media_embedding_reader")
         self.model.media_refs_hook = tuple(media_refs)

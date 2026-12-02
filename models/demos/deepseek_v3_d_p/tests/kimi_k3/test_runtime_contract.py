@@ -117,6 +117,17 @@ def test_forward_rejects_media_off_the_first_rank(expect_error):
         model.forward(object(), media_refs=(object(),))
 
 
+def test_forward_rejects_refs_while_splicing_from_staged_buffers(expect_error):
+    model = _bare_transformer()
+    model.is_first_rank = True
+    model.has_indexer = False
+    model.schedule = SimpleNamespace(num_mla_layers=0)
+    model.padding_side = "right"
+    model.traces_media = True
+    with expect_error(ValueError, "stage_traced_media"):
+        model.forward(object(), media_refs=(object(),))
+
+
 def test_forward_packed_rejects_traced_media(expect_error):
     model = _bare_transformer()
     model.forward_chunks = 1
