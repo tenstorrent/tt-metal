@@ -12,6 +12,7 @@ Equivalent to the reference Transformer class (models/demos/deepseek_v3/referenc
 but targeting the TT prefill path with SP+TP parallelism.
 """
 
+import os
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -80,6 +81,10 @@ class TtPrefillTransformer(LightweightModule):
         embed_weight:   torch.Tensor [vocab_size, emb_dim]
         layers:         list[dict] — per-layer state dicts for TtPrefillBlock
     """
+
+    # forward_packed's traced form takes active_chunks (the empty tail skips its attention half), so a traced packed
+    # runtime captures one forward per real-chunk count (TtPrefillRuntime._capture_trace_packed).
+    packed_trace_skips_empty_positions = True
 
     @staticmethod
     def check_cache_complete(
@@ -329,7 +334,10 @@ class TtPrefillTransformer(LightweightModule):
                 use_fused=(
                     use_fused_rmsnorm
                     if use_fused_rmsnorm is not None
-                    else getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False) and is_blackhole() and is_chunked
+                    else getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False)
+                    and is_blackhole()
+                    and is_chunked
+                    and os.environ.get("PREFILL_FUSED_RMSNORM", "1") != "0"
                 ),
             )
             if build_tail
@@ -395,6 +403,7 @@ class TtPrefillTransformer(LightweightModule):
         mtp_layer = getattr(getattr(mtp_predictor, "module", None), "layer", None)
         self.moe_is_block = any(getattr(layer, "moe_block", False) for layer in [*self.layers, mtp_layer])
         self._trace_controller = None
+        self._zero_indices = {}  # _pack_chunk_indices: persistent zero top-k blocks for traced empty positions
         if mtp_predictor is not None:
             assert is_last_rank and not kv_only_last_layer, (
                 "MTP is seeded by h^0 = model.norm(trunk output) and needs the LM head for the last "
@@ -505,17 +514,26 @@ class TtPrefillTransformer(LightweightModule):
         _, _, rows, k = self.layers[0].mla.indexer_indices_shape()
         return (1, 1, rows * self.forward_chunks, k)
 
-    def _pack_chunk_indices(self, per_chunk: list) -> ttnn.Tensor:
-        """Stack per-chunk top-k indices chunk-major along rows (indexer_indices_shape()). An empty chunk of an
-        eager packed forward has none; its rows are zeros, which the next rank never reads (it skips that
-        chunk's attention, or runs it in the scratch slot when traced)."""
+    def _pack_chunk_indices(self, per_chunk: list, traced: bool = False) -> ttnn.Tensor:
+        """Stack per-chunk top-k indices chunk-major along rows (indexer_indices_shape()). An empty chunk has
+        none; its rows are zeros, which the next rank never reads (it skips that chunk's attention, or runs it
+        in the scratch slot in a traced forward with every position running)."""
         real = next(t for t in per_chunk if t is not None)
-        parts = [t if t is not None else ttnn.zeros_like(real) for t in per_chunk]
-        packed = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)
-        for t, part in zip(per_chunk, parts):
-            if t is None:
-                ttnn.deallocate(part)
-        return packed
+        if not traced or all(t is not None for t in per_chunk):
+            parts = [t if t is not None else ttnn.zeros_like(real) for t in per_chunk]
+            packed = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)
+            for t, part in zip(per_chunk, parts):
+                if t is None:
+                    ttnn.deallocate(part)
+            return packed
+        # Traced form with empty positions: zeros_like writes from the host, which a capture refuses, so empties take
+        # one persistent read-only zero block, built by the warm pass of the same forward.
+        key = (tuple(real.shape), real.dtype, real.layout)
+        zero = self._zero_indices.get(key)
+        if zero is None:
+            zero = self._zero_indices[key] = ttnn.zeros_like(real)
+        parts = [t if t is not None else zero for t in per_chunk]
+        return parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)
 
     @staticmethod
     def _split_chunk_indices(packed: ttnn.Tensor, n: int) -> list:
@@ -550,6 +568,7 @@ class TtPrefillTransformer(LightweightModule):
         seed_indexer_indices: Optional[ttnn.Tensor] = None,
         chunks: Optional[list] = None,
         mtp_unions: Optional[list] = None,
+        ack_records: Optional[list] = None,
     ):
         """
         Forward pass: [embed] -> [block x N]. The populated KV cache is the output.
@@ -605,8 +624,7 @@ class TtPrefillTransformer(LightweightModule):
                         list replaces actual_isl / actual_start / actual_end / cache_user_id, and
                         on_layer_complete is called as (layer_idx, chunk), once per non-empty chunk. A
                         pipeline rank takes and leaves its indexer indices packed (indexer_indices_shape()).
-                        d2h_service then sends nothing: it only has each chunk's KV pad window zeroed, the
-                        caller sending the forward's acks once it is done.
+                        ``ack_records``: d2h_service's persistent 12 B record per chunk position.
             mtp_unions: a packed forward's MTP input, one `MTPUnionEmbedding` per chunk position (see
                         forward_packed); `provided_levels` is then one count per chunk.
 
@@ -635,9 +653,8 @@ class TtPrefillTransformer(LightweightModule):
                 kvpe_cache,
                 chunks,
                 seed_indexer_indices=seed_indexer_indices,
-                # A packed forward's D2H acks go out once it is done (TtPrefillRuntime.prefill_forward); here
-                # the service only asks for each chunk's KV pad window to be zeroed as it is written.
-                zero_pad=d2h_service is not None,
+                d2h_service=d2h_service,
+                ack_records=ack_records,
                 index_kv_cache=index_kv_cache,
                 return_intermediates=return_intermediates,
                 read_profiler=read_profiler,
@@ -829,6 +846,9 @@ class TtPrefillTransformer(LightweightModule):
         mtp_unions: Optional[list] = None,
         provided_levels: Optional[list] = None,
         mtp_geometries: Optional[list] = None,
+        active_chunks: Optional[int] = None,
+        d2h_service=None,
+        ack_records: Optional[list] = None,
     ):
         """One packed forward of ``chunks`` (PrefillChunk, forward_chunks of them): every layer runs its
         attention half once per non-empty chunk against that chunk's slot and offset, then its FFN half once
@@ -841,8 +861,10 @@ class TtPrefillTransformer(LightweightModule):
         "shared" layer, and a rank whose successor starts on one leaves its last "full" layer's indices in
         last_indexer_indices.
 
-        ``zero_pad``: zero each chunk's KV pad window after its write without acking it, for a caller that
-        sends the D2H acks itself once the forward is done (TtPrefillRuntime.prefill_forward).
+        ``zero_pad``: zero each chunk's KV pad window after its write, acking only through ``d2h_service``.
+
+        ``d2h_service`` / ``ack_records``: one persistent 12 B record per chunk position, sent by each layer (and
+        MTP level) for every position that runs its attention half (TtPrefillBlock.forward_packed).
 
         Traced form: ``metadata`` (one ChunkMetadata per chunk position, read on device) and
         ``padding_config`` (the runtime's persistent PackedPadding) replace ``chunks``, which is then None.
@@ -850,6 +872,10 @@ class TtPrefillTransformer(LightweightModule):
         MTP (last rank): ``mtp_unions`` holds one MTPUnionEmbedding per chunk position. Eager, ``provided_levels`` is
         one count per chunk (run_mtp_packed); traced, ``mtp_geometries`` one MTPTraceGeometry per chunk position
         (run_mtp_packed_traced).
+
+        ``active_chunks`` (traced form): only the first ``active_chunks`` positions run their trunk attention half;
+        the empty tail passes through (TtPrefillBlock.forward_packed). The MTP layer still runs every position
+        (empty ones in the scratch slot).
         """
         assert self.is_chunked, "a packed forward is chunked prefill; build with is_chunked=True"
         n = len(metadata) if metadata is not None else len(chunks)
@@ -916,6 +942,9 @@ class TtPrefillTransformer(LightweightModule):
                 metadata=metadata,
                 padding_config=padding_config,
                 zero_pad=zero_pad,
+                active_chunks=active_chunks,
+                d2h_service=d2h_service,
+                ack_records=ack_records,
             )
             if reuse:
                 h, _, new_indices = ret
@@ -934,7 +963,7 @@ class TtPrefillTransformer(LightweightModule):
             if read_profiler:
                 ttnn.ReadDeviceProfiler(self.mesh_device)
         if self.forwards_indexer_indices:
-            self.last_indexer_indices = self._pack_chunk_indices(indexer_indices)
+            self.last_indexer_indices = self._pack_chunk_indices(indexer_indices, traced=metadata is not None)
         indexer_indices = None
 
         if mtp_unions is not None:
@@ -955,6 +984,8 @@ class TtPrefillTransformer(LightweightModule):
                     padding_config=padding_config,
                     zero_pad=zero_pad,
                     index_kv_cache=index_kv_cache,
+                    d2h_service=d2h_service,
+                    ack_records=ack_records,
                 )
             else:
                 self.run_mtp_packed(
@@ -968,6 +999,8 @@ class TtPrefillTransformer(LightweightModule):
                     zero_pad=zero_pad,
                     index_kv_cache=index_kv_cache,
                     on_layer_complete=on_layer_complete,
+                    d2h_service=d2h_service,
+                    ack_records=ack_records,
                 )
             ttnn.deallocate(h_normed)
         if owned_padding_config is not None:
@@ -1276,9 +1309,9 @@ class TtPrefillTransformer(LightweightModule):
                 MTPTraceEmbedSource(
                     union,
                     geometry,
-                    embed_fn=(lambda h, g=geometry: self.mtp_generate_embedding_selected(h, g.lm_rows))
-                    if generate
-                    else None,
+                    embed_fn=(
+                        (lambda h, g=geometry: self.mtp_generate_embedding_selected(h, g.lm_rows)) if generate else None
+                    ),
                     all_gather_sp=all_gather_sp,
                 )
                 for union, geometry in zip(unions, geometries)
