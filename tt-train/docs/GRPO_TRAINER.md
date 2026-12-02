@@ -166,8 +166,8 @@ Rules and limitations of `ttt_remote_sync`:
 - **Llama or Qwen3, no FSDP**, and `model_source` must be a HuggingFace Hub id
   (rank 0 loads its weights from it, rank 1 its tokenizer and its config; a local path raises `ValueError`).
   Rank 1 uses the config that tt-transformers bundles for the model name, if there is one.
-- **Tested layouts:** one device on each rank (GSM8K, Qwen3) and two devices on each rank (BoolQ, Llama).
-  Other layouts, for example a mixed split or a Qwen3 rank 0 with more than one device, are not tested.
+- **Tested layouts:** one device on each rank (GSM8K, Qwen3), two and four devices on each rank (BoolQ, Llama), and
+  BoolQ with TP 2 (2 + 2) on both backends (see [Tensor parallelism](#tensor-parallelism-tp)).
 - **Rank 1 boots with dummy weights**, and rank 0 pushes its weights as
   version 0 before training starts. Rank 1 starts at weight_version -1 and
   refuses to generate until that push arrives. A batch generated before a push carries
@@ -752,8 +752,62 @@ data parallelism that the trainer drives. If your sampler runs
 generation on a peer MPI rank, the topology over there is independent
 of `GRPOTrainer` and lives in the sampler / its example doc.
 
-> Sharded TP / CP is not exercised by `GRPOTrainer` today; this
-> section assumes replicated parameters with batch-dim sharding.
+> For tensor parallelism see [Tensor parallelism](#tensor-parallelism-tp);
+> context parallelism is not supported.
+
+---
+
+## Tensor parallelism (TP)
+
+With `enable_tp: true` and `mesh_shape: [1, tp]`, the trainer splits the
+policy's weights across the `tp` chips of its mesh instead of replicating
+them:
+
+```yaml
+device_config:
+  enable_tp: true
+  mesh_shape: [1, 2]
+```
+
+1. `setup_ttml_model` opens the named mesh with a `"tp"` axis and builds the
+   Llama with column- and row-parallel linears; the tied LM head and token
+   embedding are vocab-parallel.
+2. Every chip processes the same micro-batch: `per_device_train_batch_size`
+   is the micro-batch of the whole mesh.
+3. The loss is `vocab_parallel_cross_entropy_loss` over the vocab-split logits.
+4. In-process (`ttml_in_process_sync`), `TTMLRolloutSampler` generates with
+   the trainer's TP model: it samples from the logits gathered over the TP
+   chips, so every chip draws the same token, and computes the log-probs with
+   the same vocab-parallel loss as the trainer.
+5. With remote rollouts, a weight push sends each chip's chunk of every sharded
+   weight. Which weights are sharded, on which dim, and the wire format of both
+   bridges are in [WEIGHT_TRANSFER.md](WEIGHT_TRANSFER.md) §3 and §4.
+
+With remote rollouts, rank 1 runs tt-transformers with the same TP degree:
+
+```yaml
+remote_rollout_config:
+  mesh_shape: [1, 2]
+  tensor_parallel: 2
+```
+
+Rules and limitations of TP:
+
+- **Llama with tied embeddings only** (for example Llama-3.2-1B-Instruct).
+  Qwen3 with TP, and DDP together with TP, raise `ValueError`.
+- **All three rollout backends**: `ttml_in_process_sync`, `ttt_remote_sync`
+  and `ttt_remote_async`.
+- **The same TP degree on both ranks** (remote backends). `remote_rollout_config.tensor_parallel`
+  must equal the trainer's `tp`: rank 1 receives each chip's chunk on the chip
+  with the same coordinate and never re-splits it. Other values raise
+  `ValueError` at startup.
+- **Line meshes only**: `[1, tp]` on both ranks. The vocab must be a multiple
+  of `32 * tp`, and the attention heads, the KV heads and the MLP size must
+  divide by `tp`.
+- **Tested layouts:** BoolQ with Llama-3.2-1B-Instruct at TP 2 on a Wormhole
+  LoudBox with each backend: in-process on 2 chips, remote on 2 + 2 chips. TP 4
+  needs four Ethernet-linked chips on each rank; the n300 cards of a LoudBox are
+  not linked to each other, so the TP 4 configs are not tested.
 
 ---
 
@@ -858,6 +912,20 @@ other hardware.
 
 ```bash
 ./tt-train/sources/examples/grpo/run_remote_rollout.sh --example boolq
+```
+
+With tensor parallelism (see [Tensor parallelism](#tensor-parallelism-tp)),
+on a Wormhole LoudBox: TP 2 uses one n300 card per rank. Each TP size has a
+config for each backend (`grpo_boolq_llama_1b_tp{2,4}_{inproc,sync,async}.yaml`);
+TP 4 needs four linked chips on each rank and a split for them in `configurations/`:
+
+```bash
+# In-process (ttml_in_process_sync), one rank
+python3 boolq/boolq_training_example.py \
+    --config tt-train/configs/training_configs/grpo_boolq_llama_1b_tp2_inproc.yaml
+# Remote rollouts (ttt_remote_sync; use _async for ttt_remote_async)
+./tt-train/sources/examples/grpo/run_remote_rollout.sh --example boolq --split split_2_2_wh \
+    --config tt-train/configs/training_configs/grpo_boolq_llama_1b_tp2_sync.yaml
 ```
 
 ### BoolQ Accuracy Evaluation
