@@ -21,9 +21,14 @@
   fails on the untouched LTX file models/tt_dit/tools/diffvae_bench.py:756, as on ltx-rt).
 - The device job runs the tree 4e1ea29b1714 (ltx-rt before this task's commit, which changes no code that runs).
 - Obligation o439: progress recorded 12:13 and 12:30 PST; the receipt waits for the device run.
-- Next: read the results (job id from r.state; `tt-device-mcp status -j <id>`), `ttp note` the job id, send the one
-  note to sulphur (result of the run; the commit is tests and comments only; ends `[Authored by AI]`),
-  `ttp obligation receipt o439`, remove /tmp/t1165-pony.t6tYsJ, `tp-commit --check`, result.json (with `message`,
-  `cells`, `self_check`, the 8-against-4-forwards gap in `context_gaps`, the follow-up on
-  pipeline_minimax_h3.py:860 still saying Turbo). A failed job: its first error line and last 20 log lines; a chain
-  that ended with every submit refused is relaunched as it is.
+- Part 1 done (15:51 PST 12-02): blx04 broker job 275, exit 0, 214.7 s (submitted 14:37 PST after 29 refused tries,
+  the hold and then task #1151's turn). v1t reference job, 1344x768, 10 s, seed 42, case ex2, no switch set:
+  block 0 has no all-gather pins (FF up, to_qkv) and HiFi2 on to_qkv, FF up and ring attention (no override);
+  8 forwards `dddddddd` (step_s 29.989 with compile, then 2.27-2.30), 4 forwards `ddds` (2.775, 2.29, 2.294, then
+  7.609 for the sparse forward with its first compile: no steady sparse time). Luma 107.7 +- 55.0 and 105.2 +- 53.0.
+  No mp4 was written: the driver reads the frames only.
+- Why 8 forwards run dense: `SOL_DEFAULT_ON_REF[EROS_MAX_V1_TURBO]` lists `("reference", 4)` only. sulphur's
+  h3-10eros-max-r2v default is 6 forwards (ltx_server/h3.py:209), so it runs dense too.
+- Note to sulphur: 9fc201238e742ace. Receipts for this task's part filed on o439 and o423.
+- Nothing left. A follow-up names the two places that still say Turbo for the low-step ErosMax file
+  (pipeline_minimax_h3.py:860, policy.py's comment above the `EROS_MAX_V1_TURBO` reference entry).
