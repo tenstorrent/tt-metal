@@ -93,3 +93,20 @@ Alley windows (fixed positions, the camera pushes in so nothing is static): plan
 4. A wrong and B right: bisect gates (.dg/.dq/.df/.dx, one job each). B as wrong as A while Sulphur 3 is clean on the
    same path: the model or the recipe, not a default and not the load: say so.
 5. Then the 6 s pairs (above), TABLE.txt, the page, the conclusion.
+
+## State at 04:48 PST 12-02 (run 4155, third part)
+- Milestone one-finetune-full done: task 1140's Sulphur 3 clips at 50 steps, both scenes, are in our index, table and
+  page (`post1143.py --s3`, `--method`); readings in seen.json; crops under full-steps/crops/hedgehog-s3-*.jpg. Alley
+  clean; hedgehog sharp (sharpness share f8/f24/f120 1.11/1.10/1.45), still to a scene cut at frame 114 (windows are no
+  stillness measure after it). Notify queued, receipt filed (`--milestone one-finetune-full`).
+- Sulphur 3 ran with all four pruned-file defaults disabled at HiFi4 plus the VAE decoder at HiFi4: the full list is
+  variant d of tt-project/t1140/run1140.sh (lines 68-70); its record's load_env lists only 3 of the 7 (T1140_LOAD_KEYS).
+  The table now reads the list from that script (post1143.py `switches()`, commit c2e903aabcc5 on fasth3-opt). Its
+  record: ring attention built at HiFi4, 3.5 s a step. Task 1140 has no tree-defaults Sulphur 3 arm.
+- blx04 disk gate: since about 04:40 PST every FastH3 submit is refused (`fasth3-blx04-disk`: data folder 1166 G,
+  limit 1150). Queued jobs are not affected (job 152 = arm B stays). Chain d retries its submit 40 times (to about
+  05:40 PST), then ends refused; gates a2 and c follow with their own 40 tries. High notify sent to the coordinator at
+  04:55 PST. Our folder is 7 G (6 G the jit copy, needed). t1060/dit_cache is read by tasks 1124, 1122: not ours to
+  delete. On wake: `tt-project/harness/bin/fasth3-blx04-disk; echo $?`; if a chain ended refused (d.state last line
+  `refused` and its detach .rc present), relaunch it through gate1143.sh under a new name (d2, a3, c2) once the gate
+  passes.
