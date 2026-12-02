@@ -23,6 +23,7 @@ PAIR=$R/ref-ex4-lx; PROMPT=$R/ex4-prompt.txt; SEED=44; START=$R/ex4-first-448x25
 B=$D/ab-ex4lx-b; A=$D/ab-ex4lx-a
 say() { echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') $*"; }
 note() { (cd "$ROOT" && "$TTP" note "$1") >/dev/null 2>&1 || say "note not sent: $1"; }
+result() { (cd "$ROOT" && "$TTP" progress report result "$1") >/dev/null 2>&1 || true; }  # a finished unit, counted
 until_true() {  # until_true <seconds> <what> <command...>
     local end=$(( $(date +%s) + $1 )) what=$2; shift 2
     until "$@"; do
@@ -37,7 +38,8 @@ if [ -n "$WAIT_RC" ]; then until_true 14400 "$WAIT_RC" test -e "$WAIT_RC" || exi
 line=$(grep -m 1 '^  LightX2V fl2v 4-step v1.3: ' "$OUT/TABLE.txt" 2>/dev/null)
 case "$line" in
     ''|*'not measured yet'*) say "no LightX2V reading in $OUT/TABLE.txt yet" ;;
-    *) note "t1135 LightX2V weight table done ($OUT/TABLE.txt), its reading as the script wrote it, no verdict:$line" ;;
+    *) result "LightX2V weight table written"
+       note "t1135 LightX2V weight table done ($OUT/TABLE.txt), its reading as the script wrote it, no verdict:$line" ;;
 esac
 # the 8 weights the table job kept whole are read by its last stage only: gone once it ended well
 if [ -n "$WAIT_RC" ] && [ "$(cat "$WAIT_RC" 2>/dev/null)" = 0 ] && [ -d /home/smarton/fasth3/data/t1135/hash-lightx2v.jsonl.keep ]; then
@@ -58,6 +60,7 @@ if [ ! -e "$B/DONE" ]; then
     fi
     summary=$(tail -n 1 "$D/dump-lightx2v.jsonl")
     say "weights saved: $summary"
+    result "our loader's LightX2V weights saved"
     n=$(find "$D/ours-lightx2v" -maxdepth 1 -name '*.weight.pt' | wc -l)
     targets=$(echo "$summary" | sed -n 's/.*"merged_targets": \([0-9]*\).*/\1/p')
     # arm B stands for our loader only if every pair of the file is merged by it and every merged weight has a file
@@ -87,12 +90,14 @@ if [ ! -e "$B/DONE" ]; then
             --num-frames 124 --seed "$SEED" --threads 4 --image "$START" --ours-dir "$D/ours-lightx2v" --ours-count "$n" \
             --pair "$PAIR" --name b &
         pid=$!
-        gave=; peak=0
+        gave=; peak=0; rows=$(grep -c '"stage": "pair"' "$B/progress.jsonl" 2>/dev/null)
         while kill -0 "$pid" 2>/dev/null; do
             if [ -z "$told" ]; then  # the first number the minute it exists: forward 1 has the same input in both arms
                 row=$(grep '"stage": "pair", "index": 1,' "$B/progress.jsonl" 2>/dev/null | tail -n 1)
                 [ -n "$row" ] && { told=1; note "t1135 LightX2V A/B, hedgehog, forward 1 (same input in both arms; ours = our loader's rounded weights, against the authors' side branch): $row; arm B's clip about 1.8 h after its start; rows in $B/progress.jsonl"; }
             fi
+            seen=$(grep -c '"stage": "pair"' "$B/progress.jsonl" 2>/dev/null)
+            [ "${seen:-0}" -gt "${rows:-0}" ] && { rows=$seen; result "arm B forward $seen of 4 done"; }
             now=$(awk '/VmHWM/ {print int($2 / 1048576)}' "/proc/$pid/status" 2>/dev/null)
             [ -n "$now" ] && peak=$now
             if [ "$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)" -lt 30 ]; then
@@ -110,6 +115,7 @@ if [ ! -e "$B/DONE" ]; then
     done
 fi
 say "arm B done"
+result "arm B clip written"
 cd "$D" || exit 6
 # the saved weights are read by arm B's start only: gone the moment its clip exists
 if [ -e "$B/b.mp4" ] && [ -d /home/smarton/fasth3/data/t1135/ours-lightx2v ]; then
@@ -130,4 +136,5 @@ else
     rm -r /home/smarton/fasth3/data/t1135/ab-ex4lx-a/frames /home/smarton/fasth3/data/t1135/ab-ex4lx-b/frames
 fi
 note "t1135 LightX2V A/B, hedgehog: both clips exist, sheet and numbers in $OUT (SHEET-ex4lx.txt); the look at the crops comes with the next run of the task"
+result "sheet written"
 say "ablx1135 ends"
