@@ -24,6 +24,11 @@ from models.ttt_compat.demo.trace_region_config import get_logical_sku, get_supp
 from tests.scripts.common import run_process_and_get_result
 from tt_py_test_utils_common.device_params import get_updated_device_params
 
+# TT_METAL_MOCK_WARM=1: warm the kernel cache on a mock of the board before the real run
+# (tests/plugins/mock_warm_driver.py).
+if os.environ.get("TT_METAL_MOCK_WARM") == "1":
+    pytest_plugins = ["tests.plugins.mock_warm_driver"]
+
 # Constants for device configurations
 SIX_U_NUM_PCIE_DEVICES = 32
 
