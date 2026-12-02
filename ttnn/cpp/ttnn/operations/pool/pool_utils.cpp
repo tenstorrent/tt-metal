@@ -618,10 +618,10 @@ void validate_input_params(
 
 uint32_t get_aligned_stick_size(const ttnn::Shape& shape, const Tensor& tensor) {
     const uint32_t stick_nbytes = shape[-1] * tensor.element_size();
+    const auto buffer_type = tensor.buffer()->buffer_type();  // rejects host/deallocated tensors before device()
     const auto props = tt::tt_metal::experimental::get_device_properties(*tensor.device());
-    const uint32_t alignment = tensor.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM
-                                   ? props.dram_alignment()
-                                   : props.node_local_mem_alignment();
+    const uint32_t alignment =
+        buffer_type == tt::tt_metal::BufferType::DRAM ? props.dram_alignment() : props.node_local_mem_alignment();
     return tt::round_up(stick_nbytes, alignment);
 }
 
