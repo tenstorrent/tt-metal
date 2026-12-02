@@ -3111,3 +3111,10 @@ with no `paths` key (e.g. a plan) keeps its agent. Selftest:
 test_orchestrator.py::test_a_failing_task_with_no_paths_stops_for_the_overseer.
 Seen alongside (not fixed, pre-existing on HEAD): 15 test_perf_ab.py selftests ("stopped early: last not run") and
 test_e2e_runtime.py::test_no_runner_contract_test_takes_a_fixed_threshold (xing40 server_rules.py:393) fail.
+
+## F322 (2026-12-02, DeepSeek-V4.1 VF.1): every serving-contract test runs in some gate of the ledger
+The galaxy_8x4 run is seeded from the 2x2 run and imports its passed component steps; contract_tests.yaml gates
+test_cache_starts at the attention component step, so no 8x4 gate ran it. P.42 (2026-11-07) made WINDOW_KV_KEEP=snapshot128
+the default and updated the contract tests the 8x4 gates ran, not this one: it sat stale for a month and failed on
+its first 8x4 run (VF.1). `validate` now reports every contract_tests.yaml test that no gate of the ledger runs
+(__main__.contract_coverage). Selftest: test_contract_coverage.py.

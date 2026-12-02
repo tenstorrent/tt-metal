@@ -142,6 +142,7 @@ def cmd_validate(a):
     spec, led = load(a)
     errs = ([] if a.ledger_only else [f"spec: {e}" for e in spec.validate()]) + [f"ledger: {e}" for e in led.validate()]
     errs += [f"ledger: {e}" for e in one_load_queued(spec, led)]  # F283
+    errs += [f"ledger: {e}" for e in contract_coverage(spec, led)]  # F322
     print("\n".join(errs) if errs else "valid")
     return 1 if errs else 0
 
@@ -153,6 +154,24 @@ def cmd_archive_tasks(a):
     size = led.tasks_path.stat().st_size // 1024 if led.tasks_path.exists() else 0
     print(f"archived {len(moved)} passed tasks into {led.archive_dir}; tasks.yaml now {size} KB")
     return 0
+
+
+def contract_coverage(spec, led) -> list[str]:
+    """F322 (2026-12-02, DeepSeek-V4.1 VF.1): every serving-contract test (contract_tests.yaml) runs in at least one gate
+    of this ledger. A seeded run imports the seed's passed component steps, so a contract test the seed gated at a
+    component step (test_cache_starts at C.*.attention) ran in no 8x4 gate for a month and went stale unseen (P.42)."""
+    from models.demos.common.bringup.testing import serving as SV
+
+    try:
+        tests, tasks = SV.tests(spec), led.tasks()
+    except Exception:  # noqa: BLE001 -- led.validate / spec.validate report a broken ledger or spec
+        return []
+    cmds = " ".join(str((t.get("gate") or {}).get("cmd") or "") for t in tasks.values())
+    return [
+        f"contract test {t['test']} runs in no gate of this ledger (F322): add it to a gate (a verification task)"
+        for t in tests
+        if t.get("test") and t["test"] not in cmds
+    ]
 
 
 def one_load_queued(spec, led) -> list[str]:
