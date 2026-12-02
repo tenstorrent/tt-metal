@@ -880,6 +880,19 @@ randomises, which is what `dest_to_l1` puts in its warning.
   the slice layout the buffer is read at. Nothing exercises integer SrcS against
   silicon on either side, and if the harness's version turns out to be right,
   this method and the layout both have to change.
+- **The block-float datum that carries its own shared exponent.**
+  `round_to_block_lattice` delegates to `helpers.bfp_format_utils`, the same
+  codec the harness writes the device's stimuli with, so an input block and
+  this model are the same bytes by construction. The output side has one open
+  bit. That codec drops the bf16 mantissa's low bit before aligning, which
+  truncates the datum sitting at the block's largest exponent, while the rule
+  its own docstring states -- nearest, ties away from zero -- rounds it up. It
+  is the only datum affected and only on a 16-bit Dest, since the early
+  conversion to E8M6 zeroes that bit on a 32-bit one. Nothing in the tree can
+  tell the two apart: every `Bfp8_b` comparison runs on a tolerance, PCC or
+  ULP budget at least one bfloat16 step wide, and the heavyweight golden has
+  no silicon test of its own yet. Settling it needs a bit-exact pack on
+  Wormhole or Blackhole, not another golden.
 - **`Tf32` and `Bfp8` L1 bytes.** Neither has a codec here, on any
   architecture, so they raise an explicit "no L1 codec" rather than a bare
   `KeyError`. That is a gap in the model, not a statement about the hardware.

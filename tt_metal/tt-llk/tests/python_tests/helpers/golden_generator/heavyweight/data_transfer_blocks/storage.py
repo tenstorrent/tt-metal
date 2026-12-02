@@ -334,8 +334,22 @@ def round_to_block_lattice(values: torch.Tensor, magnitude_bits: int) -> torch.T
     same thing: a datum that rounds up at 7 bits can cross into the next value
     at 3, where rounding directly would not have taken it there.
 
-    The maths lives in :mod:`helpers.bfp_format_utils`. This golden used to
-    carry its own copy; the two disagreed on a 16-bit Dest, so there is now one.
+    The maths lives in :mod:`helpers.bfp_format_utils`, which is also what the
+    harness writes the device's stimuli with, so the input side agrees by
+    construction. This golden used to carry its own copy; the two disagreed on
+    a 16-bit Dest, so there is now one.
+
+    **One bit of the output side is unverified.** The codec drops the bf16
+    mantissa's low bit before aligning to the shared exponent, so the datum
+    that *carries* that exponent is truncated there, where the rule both
+    docstrings cite -- nearest, ties away from zero -- would round it up. No
+    other datum in the block is touched, and on a 32-bit Dest nothing is: the
+    packer's early conversion to E8M6 has already zeroed the bit. On a 16-bit
+    Dest the rate is whatever share of datums sit at the block's largest
+    exponent with an odd mantissa -- measured here, 4% of Bfp8_b datums over a
+    log-uniform spread, 9% over a normal one and 24% inside a single binade,
+    with Bfp4_b under 1.2% and Bfp2_b never. See `README.md`, "What this
+    package does not model".
     """
     codec = _BLOCK_LATTICE_CODECS.get(magnitude_bits)
     if codec is None:
