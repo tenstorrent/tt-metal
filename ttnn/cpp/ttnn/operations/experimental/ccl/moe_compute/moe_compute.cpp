@@ -51,7 +51,9 @@ std::vector<ttnn::Tensor> moe_compute(
     const std::optional<uint32_t>& num_shared_experts_per_device,
     const std::optional<float>& activation_limit,
     const tt::tt_metal::MathFidelity math_fidelity,
-    const bool fp32_dest_acc_en) {
+    const bool fp32_dest_acc_en,
+    const std::optional<tt::tt_metal::DataType>& w2_gguf_dtype,
+    const std::optional<tt::tt_metal::DataType>& w0_w1_gguf_dtype) {
     // bh_ring_size is intentionally not exposed on the public API; it remains a tunable knob on
     // the ttnn::prim::moe_compute entry point. The matmul ring is auto-detected from the live
     // DRAM-bank count (12 on WH, 7/8 on BH).
@@ -80,7 +82,9 @@ std::vector<ttnn::Tensor> moe_compute(
         num_shared_experts_per_device,
         activation_limit,
         math_fidelity,
-        fp32_dest_acc_en);
+        fp32_dest_acc_en,
+        w2_gguf_dtype,
+        w0_w1_gguf_dtype);
 }
 
 std::vector<ttnn::CoreCoord> get_moe_combine_cores(

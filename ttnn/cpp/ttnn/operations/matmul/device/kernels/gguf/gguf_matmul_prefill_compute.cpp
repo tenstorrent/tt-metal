@@ -20,6 +20,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "experimental/ckernel_gguf_page.h"
 #include "experimental/gguf_page.h"
+#include "gguf_decode_pipeline.hpp"
 #if GGUF_PF_PIPE
 #include "api/compute/eltwise_binary.h"
 
@@ -54,16 +55,10 @@ ALWI void decode_block(const uint32_t nc, const uint32_t nca, const uint32_t gro
         return;
     }
     // Block-float codes: decoded tiles 3 and 5, pages 4 and 6, the codes in the 16-bit rows that the decoded tiles'
-    // rows address (tiles 1 and 2), as in gguf_matmul_compute.cpp.
+    // rows address (tiles 1 and 2), as in gguf_decode_pipeline.hpp.
     constexpr bool bfp = gguf::bfp_codes<fmt>;
     constexpr auto out_of = [](uint32_t set) -> uint32_t { return bfp ? (set ? 5 : 3) : (set ? 4 : 1); };
-    auto post = [&](uint32_t set) {
-        if constexpr (bfp) {
-            dest_srca_mm_page_post_codes(out_of(set) + 1, out_of(set));
-        } else {
-            dest_srca_mm_page_post(out_of(set) + 1);
-        }
-    };
+    auto post = [&](uint32_t set) { gguf_pipeline::page_post<fmt>(out_of(set) + 1, out_of(set)); };
     const uint32_t tiles = groups * nc * L.group_tiles;
     MATH((_llk_math_pack_sync_init_<DstSync::SyncFull, DST_ACCUM_MODE>()));
     PACK((_llk_pack_dest_init_<DstSync::SyncFull, DST_ACCUM_MODE>()));
@@ -75,18 +70,7 @@ ALWI void decode_block(const uint32_t nc, const uint32_t nca, const uint32_t gro
     for (uint32_t i = 0; i < tiles; i++) {
         const uint32_t set = i & 1, t = i % L.group_tiles, rec = i / L.group_tiles;
         cb_wait_front(cb_page, 1);
-        if constexpr (bfp) {
-            dest_srca_mm_page_unpack_codes(
-                cb_page,
-                0,
-                gguf::BFP_CODES,
-                gguf::BFP_CODE_EXP,
-                L.scale_offset,
-                gguf::bfp_scale_words<fmt>(),
-                experimental::gguf::paired_words_shift<static_cast<experimental::gguf::Format>(fmt)>(t));
-        } else {
-            dest_srca_mm_page_unpack(cb_page, 0);
-        }
+        gguf_pipeline::page_unpack<fmt>(cb_page, t);
         cb_pop_front(cb_page, 1);
         dest_srca_mm_page_wait(cb_page, out_of(set) + 1);
         if (beside && i + 1 < tiles) {

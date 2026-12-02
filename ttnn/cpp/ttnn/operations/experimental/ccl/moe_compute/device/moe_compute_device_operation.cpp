@@ -98,7 +98,8 @@ void MoEComputeDeviceOperation::validate_on_program_cache_miss(
     // blocks. The physical tensors must be padded to those tile counts; if not, dm0 silently reads from
     // wrong expert boundaries after the first expert. (The program factory also checks both tensors'
     // total page counts against the layout.) Block height = 2 * tiles_per_txn / 4 rows for the per-shape
-    // transaction size.
+    // transaction size. Weights as GGUF records hold their bias in their own layout (the expert rows factory checks
+    // it).
     if (args.has_bias) {
         constexpr uint32_t tile_h = tt::constants::TILE_HEIGHT;
         const uint32_t tiles_per_txn = moe_ring::tiles_per_txn_for_shape(
@@ -112,7 +113,7 @@ void MoEComputeDeviceOperation::validate_on_program_cache_miss(
         const auto& w0_w1_shape = tensor_args.matmul_w0_w1_tensor.tensor_spec().logical_shape();
         const uint32_t w0_w1_k = w0_w1_shape[-2];
         TT_FATAL(
-            w0_w1_k % w0w1_rows_per_block == 0,
+            args.w0_w1_gguf_dtype.has_value() || w0_w1_k % w0w1_rows_per_block == 0,
             "matmul_w0_w1_tensor K-dimension ({}) must be a multiple of {} elements ({} tiles * {} rows/tile) "
             "when has_bias=True. Use moe_compute_utils.prepare_w0_w1_tensor_with_bias() to prepare the tensor.",
             w0_w1_k,
@@ -123,7 +124,7 @@ void MoEComputeDeviceOperation::validate_on_program_cache_miss(
         const auto& w2_shape = tensor_args.matmul_w2_tensor.tensor_spec().logical_shape();
         const uint32_t w2_n = w2_shape[-2];
         TT_FATAL(
-            w2_n % w2_rows_per_block == 0,
+            args.w2_gguf_dtype.has_value() || w2_n % w2_rows_per_block == 0,
             "matmul_w2_tensor N-dimension ({}) must be a multiple of {} elements ({} tiles * {} rows/tile) "
             "when has_bias=True. Use moe_compute_utils.prepare_w2_tensor_with_bias() to prepare the tensor.",
             w2_n,
@@ -564,7 +565,9 @@ std::vector<ttnn::Tensor> moe_compute(
     const std::optional<uint32_t>& num_shared_experts_per_device,
     const std::optional<float>& activation_limit,
     const tt::tt_metal::MathFidelity math_fidelity,
-    const bool fp32_dest_acc_en) {
+    const bool fp32_dest_acc_en,
+    const std::optional<tt::tt_metal::DataType>& w2_gguf_dtype,
+    const std::optional<tt::tt_metal::DataType>& w0_w1_gguf_dtype) {
     using OperationType = ttnn::experimental::prim::MoEComputeDeviceOperation;
 
     const auto& input_shape = tilize_input_tensor.tensor_spec().logical_shape();
@@ -763,7 +766,9 @@ std::vector<ttnn::Tensor> moe_compute(
         .activation_type = activation_type.value_or(experimental::prim::detail::MoEActivationFunction::SILU),
         .activation_limit = activation_limit,
         .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en};
+        .fp32_dest_acc_en = fp32_dest_acc_en,
+        .w2_gguf_dtype = w2_gguf_dtype,
+        .w0_w1_gguf_dtype = w0_w1_gguf_dtype};
     const OperationType::tensor_args_t tensor_args{
         .tilize_input_tensor = tilize_input_tensor,
         .tilize_expert_indices_tensor = tilize_expert_indices_tensor,
