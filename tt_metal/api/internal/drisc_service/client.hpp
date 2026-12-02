@@ -142,11 +142,6 @@ public:
     // The seat's state, L1 heartbeat and slot words, and the control page's done_count, for error messages.
     std::string describe_state() const;
 
-    uint32_t slot() const;
-    uint32_t gen() const;
-    // True when this client booted the kernel rather than joining it.
-    bool launched() const;
-
 private:
     friend class Client;
     friend struct SeatClientAccess;

@@ -61,12 +61,13 @@ static_assert(max_clients_per_seat == abi::MAX_CLIENTS);
 static_assert(queue_capacity == abi::CLIENT_QUEUE_CAPACITY);
 static_assert(max_batch_copies == abi::BATCH_MAX_COMMANDS);
 static_assert(num_nocs == NUM_NOCS);
+static_assert(__builtin_popcount(abi::NOC_ALIGNMENT) == 1, "validate_command checks it with a mask");
 
 // The kernel trusts every field.
 void validate_command(const abi::KernelCommand& command) {
     TT_FATAL(command.size != 0, "drisc_service: copy size is 0");
     TT_FATAL(
-        command.src_addr % abi::NOC_ALIGNMENT == 0 && command.dst_addr % abi::NOC_ALIGNMENT == 0,
+        (command.src_addr & (abi::NOC_ALIGNMENT - 1)) == 0 && (command.dst_addr & (abi::NOC_ALIGNMENT - 1)) == 0,
         "drisc_service: src {:#x} and dst {:#x} must be {} B aligned",
         command.src_addr,
         command.dst_addr,
@@ -486,7 +487,7 @@ abi::KernelCommand SeatClientImpl::prepare(const Copy& copy) const {
     const abi::NocEndpoint src = resolve(copy.src);
     const abi::NocEndpoint dst = resolve(copy.dst);
     const bool local =
-        copy.size % abi::LOCAL_SIZE_ALIGN == 0 && in_own_bank(src, copy.size) && in_own_bank(dst, copy.size);
+        (copy.size & (abi::LOCAL_SIZE_ALIGN - 1)) == 0 && in_own_bank(src, copy.size) && in_own_bank(dst, copy.size);
     const abi::KernelCommand command = local ? abi::make_local_command(src.local_addr, dst.local_addr, copy.size)
                                              : abi::make_single_command(src, dst, copy.size);
     validate_command(command);
@@ -597,9 +598,6 @@ void SeatClient::drain(std::chrono::milliseconds timeout) const {
 bool SeatClient::running() const { return impl_->state() == abi::SERVICE_RUNNING; }
 uint32_t SeatClient::heartbeat() const { return impl_->heartbeat(); }
 std::string SeatClient::describe_state() const { return impl_->describe_state(); }
-uint32_t SeatClient::slot() const { return impl_->slot(); }
-uint32_t SeatClient::gen() const { return impl_->gen(); }
-bool SeatClient::launched() const { return impl_->launched(); }
 
 Client::Client(
     tt::umd::Cluster& cluster,
