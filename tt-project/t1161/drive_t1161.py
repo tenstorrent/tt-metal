@@ -6,6 +6,10 @@ noise of reference r3 (the authors' code on CPU). Plan tokens:
   c4-s42-own   the device's own prompt encode: the control (job 225's clip again)
   c4-s42-auth  the first rows of the device's encode replaced by the prompt_embeds the authors' code made on CPU in
                fp32 (ref-r3/text-state.pt), uploaded the way the prompt-reuse path uploads its host copy
+  c4-s42-blk   as auth, and forward 1's block stack is read back while it runs (.blocks/): block 0's input and the last
+               block's output on every row (in.all.pt, b49.all.pt), each block's output on the real rows (bNN.pt), for
+               the blocks in STAGES the norm1 output, the rows after attention and the norm2 output (bNN.n1/.h1/.n2.pt),
+               and the timestep embedding, AdaLN row indices and RoPE tables the blocks were given (extras.pt)
 Kept per clip, beside what drive_t1124.py keeps: the prompt encode as every device holds it, with token ids and tags
 (.emb.pt), the refined text rows prepare_static_sources left for the source table (.refined.pt) and the audio rows
 after each forward (.afwd.pt). From tt-project/t1124/drive_t1124.py. Copied into the tree for one broker job and
@@ -29,6 +33,7 @@ from loguru import logger
 import torch
 
 import ttnn
+from models.tt_dit.models.transformers.minimax_h3.transformer_block_minimax_h3 import MiniMaxH3TransformerBlock
 from models.tt_dit.models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
 from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3 as pm
 from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
@@ -49,10 +54,13 @@ REF = D / "ref-r3"
 TIMES = ROOT / "times.json"
 KEEP = ("packed sequence", "adaLN tables", "attention: ", "ignored", "low-res", "lowres", "LoFi", "fidelity", "turbo adapter",
         "step cache", "skipped", "canvas", "Sol", "presentation tokens", "prompt encode")
+FED = ("auth", "blk")  # the arms that get the authors' prompt_embeds
+BLOCKS = 50
+STAGES = (0, 1, 12, 24, 36, 48, 49)  # the blocks whose norm1 output, rows after attention and norm2 output are kept too
 
 
 def clip_of(token):
-    m = re.fullmatch(r"c4-s42-(own|auth)", token)
+    m = re.fullmatch(r"c4-s42-(own|auth|blk)", token)
     assert m and LABEL == "lx.d", f"plan token {token!r} under {LABEL}"
     return {"name": f"{LABEL}-{token}", "token": token, "arm": m.group(1), "seed": 42, "prompt": (D / "c4-prompt.txt").read_text().strip()}
 
@@ -108,6 +116,97 @@ def _all_devices(x):
     return {"unique": unique, "index": index, "shape": list(x.shape)}
 
 
+def _rows(x, n=None):
+    """A hidden-state tensor fractured on SP (rows) and TP (width) as one host tensor in the dtype the device holds:
+    its first n rows (the real rows lead the padded sequence), or every row. Device index = tp * 8 + sp."""
+    parts = ttnn.get_device_tensors(x)
+    assert len(parts) == 32, f"{len(parts)} device tensors"
+    per = int(parts[0].shape[-2])
+    shards = 8 if n is None else -(-n // per)
+    out = torch.cat([torch.cat([ttnn.to_torch(parts[tp * 8 + sp]).reshape(per, -1) for tp in range(4)], dim=-1) for sp in range(shards)])
+    out = (out if n is None else out[:n]).detach().cpu()
+    if out.dtype != torch.bfloat16 and torch.equal(out.to(torch.bfloat16).to(out.dtype), out):
+        out = out.to(torch.bfloat16)  # bf16 values read back as fp32: kept at half the size
+    return out.clone()
+
+
+def _block_dumps(req):
+    """The blk arm: class-level wrappers that keep the block stack's first pass of forward 1: block 0's input and the
+    last block's output on every row, each block's output on the real rows, and for STAGES the norm1 output, the rows
+    after attention and the norm2 output. Returns the undo."""
+    block0 = MiniMaxH3TransformerBlock.forward
+    order, cur, undo = {}, {}, []
+
+    def state():
+        return req.setdefault("blk", {"passes": 0, "kept": 0, "seconds": 0.0})
+
+    def keep(tag, tensor, n):
+        t = time.perf_counter()
+        st = state()
+        try:
+            d = ROOT / f"{req['clip']['name']}.blocks"
+            d.mkdir(exist_ok=True)
+            torch.save(tensor if isinstance(tensor, dict) else _rows(tensor, n), d / f"{tag}.pt")
+            st["kept"] += 1
+        except Exception as e:  # noqa: BLE001
+            req.setdefault("blk_error", f"{tag}: {type(e).__name__}: {e}"[:300])
+        st["seconds"] = round(st["seconds"] + time.perf_counter() - t, 3)
+
+    def sub(orig):
+        def forward(self, *args, **kw):
+            out = orig(self, *args, **kw)
+            tag = cur.get(id(self))
+            if tag:
+                keep(tag, out, cur["n"])
+            return out
+        return forward
+
+    def forward(self, spatial, logical_n, *args, **kw):
+        k = order.setdefault(id(self), len(order))
+        c, st = req.get("clip"), state()
+        if not c or c["arm"] != "blk":
+            return block0(self, spatial, logical_n, *args, **kw)
+        if k == 0:
+            st["passes"] += 1
+            if not undo:  # the norm and attention classes, wrapped once; `cur` picks the block in hand
+                for cls in {type(self.norm1), type(self.norm2), type(self.attn)}:
+                    undo.append((cls, cls.__dict__.get("forward")))
+                    cls.forward = sub(cls.forward)
+        if st["passes"] != 1 or req.get("steps_done", 0):
+            return block0(self, spatial, logical_n, *args, **kw)
+        if k == 0:
+            try:
+                st["n"] = int(ttnn.to_torch(ttnn.get_device_tensors(logical_n)[0]).flatten()[0])
+            except Exception as e:  # noqa: BLE001
+                st["n"], st["n_error"] = 4828, f"{type(e).__name__}: {e}"[:200]
+            st["args"] = {"positional": len(args), "kw": sorted(k_ for k_, v in kw.items() if v is not None)}
+            keep("in.all", spatial, None)
+            keep("extras", {"logical_n": st["n"]} | {name: _all_devices(kw[name]) for name in ("temb", "adaln_indices", "rope_cos", "rope_sin")
+                                                      if kw.get(name) is not None}, None)
+        if k in STAGES:
+            cur.update({"n": st["n"], id(self.norm1): f"b{k:02d}.n1", id(self.attn): f"b{k:02d}.h1", id(self.norm2): f"b{k:02d}.n2"})
+        try:
+            out = block0(self, spatial, logical_n, *args, **kw)
+        finally:
+            cur.clear()
+        keep(f"b{k:02d}", out, st["n"])
+        if k == BLOCKS - 1:
+            keep(f"b{k:02d}.all", out, None)
+        return out
+
+    MiniMaxH3TransformerBlock.forward = forward
+
+    def restore():
+        MiniMaxH3TransformerBlock.forward = block0
+        for cls, own in undo:
+            if own is None:
+                del cls.forward
+            else:
+                cls.forward = own
+
+    return restore
+
+
 def _sha(x):
     return hashlib.sha256(x.float().contiguous().numpy().tobytes()).hexdigest()[:16]
 
@@ -134,6 +233,7 @@ def _render(pipeline, c, req):
     def on_event(ev):
         if type(ev).__name__ == "DenoiseStep":
             steps.append(time.perf_counter())
+            req["steps_done"] = len(steps)
             _append("progress.jsonl", {"name": name, "step": len(steps), "sigma": float(getattr(ev, "sigma", float("nan")))})
             try:  # the rows after this forward, beside the reference's forwardNN.pt
                 dumps.append(_host_tensor(pipeline._tt_video.value))
@@ -157,12 +257,15 @@ def _render(pipeline, c, req):
         "prompt_sha256": hashlib.sha256(c["prompt"].encode()).hexdigest()[:12], "prompt_chars": len(c["prompt"]), "adapter": LORA,
         "noise": noise, "noise_draws": req.get("draws", 0), "video_sigmas": req.get("video_sigmas"), "audio_sigmas": req.get("audio_sigmas"),
         "prompt_encode": req.get("prompt"), "refined": req.get("refined"), "decode_geometry": req.get("decode_geometry"),
-        "errors": {k: req[k] for k in ("dump_error", "rows_error", "prompt_error", "refined_error") if k in req},
+        "errors": {k: req[k] for k in ("dump_error", "rows_error", "prompt_error", "refined_error", "blk_error") if k in req},
+        "blocks": req.get("blk"),
         "render_s": round(end - t, 3), "sol_schedule": str(getattr(pipeline, "_sol_schedule", None)), "tree": TREE,
         "pipeline": type(pipeline).__name__, "switches": _switches(), "lines": lines[:60],
         "warnings": [w for w in (None if len(steps) == FORWARDS else f"{len(steps)} forwards",
                                  None if noise.get("result") in ("equal", "replaced by the reference's") else f"noise: {noise.get('result')}",
-                                 None if c["arm"] == "own" or (req.get("prompt") or {}).get("fed") else "the authors' embeddings were not fed") if w],
+                                 None if c["arm"] == "own" or (req.get("prompt") or {}).get("fed") else "the authors' embeddings were not fed",
+                                 None if c["arm"] != "blk" or (req.get("blk") or {}).get("kept") == BLOCKS + 3 + 3 * len(STAGES)
+                                 else f"block dumps kept: {(req.get('blk') or {}).get('kept')}") if w],
         "sampling_rate": int(out.sampling_rate), "fps": float(out.fps), "raw": {"shape": list(frames.shape), "dtype": str(frames.dtype)},
     }
     frames.tofile(ROOT / f"{name}.yuv")
@@ -219,7 +322,7 @@ def _run(mesh_device):
             keep["input_ids"] = pipeline._build_presentation(prompt, keyframes)[0].detach().cpu().clone()
         except Exception as e:  # noqa: BLE001
             req["prompt_error"] = f"{type(e).__name__}: {e}"[:300]
-        if c["arm"] == "auth":
+        if c["arm"] in FED:
             ref = torch.load(REF / "text-state.pt", weights_only=True)["values"]
             theirs, n = ref["prompt_embeds"], int(tags.shape[0])
             host = pm.local_device_to_torch(embeds)  # what the prompt-reuse path keeps and uploads again
@@ -254,6 +357,7 @@ def _run(mesh_device):
 
     pm.draw_request_latents, pipeline._build_schedulers, pipeline._decode_video, pipeline._encode_request_prompt = draw, build, decode, encode
     MiniMaxH3Transformer3DModel.prepare_static_sources = static
+    restore_blocks = _block_dumps(req) if any(c["arm"] == "blk" for c in todo) else (lambda: None)
     pipeline._resolve_explicit_canvas = lambda height, width: (height, width)  # 448x256 as asked, as task 1110
     rendered = 0
     try:
@@ -269,6 +373,7 @@ def _run(mesh_device):
     finally:
         pm.draw_request_latents = draw0
         MiniMaxH3Transformer3DModel.prepare_static_sources = static0
+        restore_blocks()
 
 
 @pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
