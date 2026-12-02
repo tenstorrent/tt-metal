@@ -63,7 +63,14 @@ def _l1v(md, tag):
 # ---------------------------------------------------------------------------------------------------- weights
 def mtp_cache_dir(stage):
     ensure_stamp(WEIGHT_CACHE)
-    return os.path.join(WEIGHT_CACHE, f"mtp_{stage}{os.environ.get('MOE_COMPUTE_RING') and '_r' + os.environ['MOE_COMPUTE_RING'] or ''}") if WEIGHT_CACHE and WEIGHT_CACHE != "0" else None
+    return (
+        os.path.join(
+            WEIGHT_CACHE,
+            f"mtp_{stage}{os.environ.get('MOE_COMPUTE_RING') and '_r' + os.environ['MOE_COMPUTE_RING'] or ''}",
+        )
+        if WEIGHT_CACHE and WEIGHT_CACHE != "0"
+        else None
+    )
 
 
 def _cache_warm(stage):
@@ -565,6 +572,17 @@ class DraftAttention(_PagedMixin, DSV41Attention):
         return self._finish(o, st)
 
 
+def draft_mask(P):
+    """[P, L_D] frontier mask of the draft block: row f opens the ring slots of positions f-WINDOW+1..f (slot = pos % RING, positions >= 0) and the BLOCK block slots.
+    Vectorised form of the per-position loop (identical values; the loop took ~13 min of host time at a 1M build)."""
+    f = torch.arange(P).reshape(P, 1)
+    d = (f - torch.arange(RING).reshape(1, RING)) % RING
+    mask = torch.full((P, L_D), -1e9)
+    mask[:, :RING] = torch.where((d <= WINDOW - 1) & (f - d >= 0), 0.0, -1e9)
+    mask[:, RING : RING + BLOCK] = 0.0
+    return mask
+
+
 class DraftState:
     """Position tables of the drafter: RoPE rows (plain RoPE, theta 10000), ring slot of a verify position, frontier mask of the draft block."""
 
@@ -600,14 +618,7 @@ class DraftState:
                 self.rope = CompactRope(md, c, s)
             else:
                 self.t["C"], self.t["S"] = up(c), up(s)
-        mask = torch.full((P, L_D), -1e9)
-        for f in range(P):
-            for sl in range(RING):
-                d = (f - sl) % RING
-                if d <= WINDOW - 1 and f - d >= 0:
-                    mask[f, sl] = 0.0
-            mask[f, RING : RING + BLOCK] = 0.0
-        self.t["mask"] = up(mask)
+        self.t["mask"] = up(draft_mask(P))
         fl = lambda v, T: ttnn.from_torch(
             v.float().reshape(1, 1, 1, T),
             device=md,
