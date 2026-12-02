@@ -17,6 +17,8 @@ from ttnn import _ttnn
 LAYERS = [int(v) for v in os.environ.get("PFAB_LAYERS", "0,1,2,3").split(",")]
 CHUNK = int(os.environ.get("PFAB_CHUNK", "5120"))
 OUT = os.environ.get("PFAB_OUT", "/tmp")
+START = int(os.environ.get("PFAB_START", "0"))  # chunk 0 at START (warm), chunk 1 at START + CHUNK profiled
+LAST = {"": None, "0": False, "1": True}[os.environ.get("PFAB_LAST", "")]  # 0: not-last (DECODER_SKIP=decode serving)
 
 
 def _params():
@@ -110,23 +112,35 @@ def test_pfab_prof(mesh_device, device_params):
     oprows = []
     rec_on = _recorder(oprows) if os.environ.get("PFAB_REC", "1") == "1" else [False]
     t0 = time.time()
-    model = TtDS41Model(mesh_device, model_path(), LAYERS, max_seq=2 * CHUNK, chunk=CHUNK)
+    wc = None
+    if os.environ.get(
+        "PFAB_ART"
+    ):  # pfab's private routed-expert cache (test_pfab_time's), never the spec's shared master
+        from models.demos.common.bringup.testing.harness import spec
+        from models.demos.deepseek_v41_flash_d_p.tt.experts import expert_cache_dir
+
+        S = spec()
+        S.data.setdefault("paths", {}).pop("tt_cache_shared", None)
+        S.data["paths"]["art"] = os.environ["PFAB_ART"]
+        wc = expert_cache_dir(S)
+        logger.info(f"PFAB_PROF weight cache {wc}")
+    model = TtDS41Model(mesh_device, model_path(), LAYERS, max_seq=START + 2 * CHUNK, chunk=CHUNK, weight_cache=wc)
     logger.info(f"PFAB_PROF model {LAYERS} loaded in {time.time() - t0:.1f} s")
     g = torch.Generator().manual_seed(1234)
     tokens = torch.randint(100, 120000, (2 * CHUNK,), generator=g, dtype=torch.int64)
-    state = model.new_state(2 * CHUNK)
+    state = model.new_state(START + 2 * CHUNK)
     marks = []
     oid = lambda: int(_ttnn.get_device_operation_id())  # noqa: E731
     try:
         for c in range(2):
-            s0 = c * CHUNK
-            t = tokens[s0 : s0 + CHUNK]
+            s0 = START + c * CHUNK
+            t = tokens[c * CHUNK : (c + 1) * CHUNK]
             prof = c == 1
             if prof:
                 ttnn.synchronize_device(mesh_device)
                 ttnn.ReadDeviceProfiler(mesh_device)  # (drain chunk 0)
             rec_on[0] = prof
-            begin_chunk(model, t, s0)
+            begin_chunk(model, t, s0, last=LAST)
             if prof:
                 marks.append(("EMBED", oid()))
             h = model.embed(t, s0)
