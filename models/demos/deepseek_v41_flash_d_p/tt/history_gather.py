@@ -320,6 +320,72 @@ def pack_own(ckv_cache, n: int) -> tuple[ttnn.Tensor, int]:
     return out, m
 
 
+_AXES: dict = {}  # P1D ROWS_AXES_BUFFERS=persistent: id(mesh) -> (mesh, {m, dedup, rec, tp, sp, owner})
+
+
+def _axes_free(st: dict) -> None:
+    for k in ("rec", "tp", "sp"):
+        t = st.get(k)
+        if t is not None:
+            ccl._KEEP.discard(id(t))
+            ttnn.deallocate(t, True)
+            st[k] = None
+
+
+def gather_axes(ckv_cache, n: int, start: int) -> tuple["Held", int]:
+    """P1D (HISTORY_GATHER=rows_axes, HISTORY_FORMAT=bfp4, ROWS_AXES_BUFFERS=persistent): ``pack_own`` + the TP / SP
+    record gathers into PERSISTENT buffers (one set a mesh, sized for this history's m = n rounded to 32; remade only
+    when m changes, i.e. once a chunk, every source of the chunk shares it): the same bytes at the same rows as the
+    fresh-tensor path (tensors allocated and freed every source). Returns (Held(the gathered records [1, 1, owners m,
+    320]), m). ``holds`` validates a memo hit (a later source of the same chunk reuses the buffers, as rows' buffer)."""
+    slab = ckv_cache.slab
+    mesh = ckv_cache.mesh
+    R = slab.rows
+    m = -(-int(n) // 32) * 32
+    assert 0 < n <= m <= R, (n, m, R)
+    dedup = ckv_cache.tp_axis is not None and mesh.shape[TP_AXIS] > 1
+    hit = _AXES.get(id(mesh))
+    if hit is None or hit[0] is not mesh:
+        hit = _AXES[id(mesh)] = (mesh, {"m": None})
+    st = hit[1]
+    if st["m"] != (m, dedup):
+        _axes_free(st)
+        tp, sp = mesh.shape[TP_AXIS], mesh.shape[SP_AXIS]
+        alloc = lambda rows: ttnn.allocate_tensor_on_device(  # noqa: E731
+            ttnn.Shape([1, 1, rows, REC]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, mesh, DRAM
+        )
+        st["rec"] = alloc(m)
+        st["tp"] = alloc(tp * m) if dedup else None
+        st["sp"] = alloc((tp if dedup else 1) * sp * m)
+        for k in ("rec", "tp", "sp"):
+            if st[k] is not None:
+                ccl.pin(mesh, st[k])
+        st["m"] = (m, dedup)
+    rec = st["rec"]
+    from .page_copy import on as pos_dynamic
+
+    if pos_dynamic():
+        ttnn.bringup.ckv_bfp4_rows(slab.tensor, rec, slab.batch * R, m, 0, max_grid=max_grid())
+    else:
+        rows = slab.slice_rows(0, m)
+        tl = to_tile(rows, memory_config=DRAM)
+        if tl is not rows:
+            dealloc(rows)
+        ttnn.bringup.ckv_bfp4(tl, rec, 0, prepared=True, compact=True, max_grid=max_grid())
+        dealloc(tl)
+    src = rec
+    for axis, out in ((TP_AXIS, st["tp"]), (SP_AXIS, st["sp"])):
+        if out is None:
+            continue
+        s0, s1 = ccl._sems(mesh, axis)
+        ttnn.experimental.high_bw_all_gather(
+            src, 2, out, cluster_axis=axis, num_links=ccl.AG_LINKS, ready_semaphore=s0, data_valid_semaphore=s1
+        )
+        src = out
+    st["owner"] = (id(ckv_cache), start, ckv_cache.version)
+    return Held(st["sp"]), m
+
+
 def _pack_rows(ckv_cache, loc: HistoryBuffer, a: int, b: int) -> ttnn.Tensor:
     """POS_DYNAMIC=on (MB.4): ``_pack``'s rows [a, b) in ONE fork call, ttnn.bringup.ckv_bfp4_rows: each core reads its
     bands' slab rows straight from the served slab (page slab.batch R + row), tilizes them on the core and packs their
@@ -406,5 +472,8 @@ def prefetch(ckv_cache, start: int, chunk: int) -> bool:
 def holds(ckv_cache, start: int) -> bool:
     """The buffer of ``ckv_cache``'s size still holds its rows of this start and write version (a memo hit is
     valid: no other source of that size gathered since)."""
+    if mode() == "rows_axes":  # P1D: the persistent rows_axes buffers (gather_axes)
+        hit = _AXES.get(id(ckv_cache.mesh))
+        return hit is not None and hit[1].get("owner") == (id(ckv_cache), start, ckv_cache.version)
     buf = _buffer(ckv_cache.mesh, _key(ckv_cache))
     return buf is not None and buf.owner == (id(ckv_cache), start, ckv_cache.version)

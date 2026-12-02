@@ -160,6 +160,13 @@ def _install_recorders(mesh):
         import models.demos.deepseek_v41_flash_d_p.tt.sparse_attention as SA
 
         SA.TtSparseAttention._compressed = timed("sparse._compressed", SA.TtSparseAttention._compressed)
+        SA.TtSparseAttention._gather_mesh = timed("sparse._gather_mesh", SA.TtSparseAttention._gather_mesh)
+        if hasattr(HG, "pack_own"):
+            HG.pack_own = timed("history_gather.pack_own", HG.pack_own)
+        if hasattr(HG, "gather_axes"):
+            HG.gather_axes = timed("history_gather.gather_axes", HG.gather_axes)
+        if hasattr(HG, "_pack"):
+            HG._pack = timed("history_gather._pack", HG._pack)
 
 
 def _wrap_sync(mesh):

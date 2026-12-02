@@ -342,6 +342,15 @@ TABLE = {
         "served compress_kv cache stays bf16 (decode reads it; owner). bf16 = the P.74 / P.75 bf16 history (BF16 + "
         "kv_window)",
     ),
+    "ROWS_AXES_BUFFERS": Setting(
+        "persistent",
+        ("persistent", "fresh"),
+        "P1D (2026-12-02; HISTORY_GATHER=rows_axes with HISTORY_FORMAT=bfp4, FABRIC_1D's history path): where the "
+        "packed records and the TP / SP gathers' outputs live. persistent = one buffer set a mesh, sized for the "
+        "chunk's history (remade only when it grows: once a chunk), pinned, validated by history_gather.holds like "
+        "rows' buffer (tt/history_gather.gather_axes); fresh = a new record tensor and new gather outputs every "
+        "source (history_gather.pack_own + _gather_mesh, 53811d2cd8c). The same bytes either way",
+    ),
     "BF16_ACTIVATIONS": Setting(
         "on",
         ("on", "off"),

@@ -197,6 +197,9 @@ class TtSparseAttention(TtWindowAttention):
             # the per-axis gathers move the records (320 B a row, as HISTORY_GATHER=rows does over the whole mesh);
             # sparse_sdpa reads them as rows(bfp4)'s (ROW_BFP4, the uint8 table). Owner q's records at q m (m: its
             # rows rounded to a tile, the table's stride). Was: bf16 rows (3.2x the bytes) under any HISTORY_FORMAT.
+            if settings.get("ROWS_AXES_BUFFERS") == "persistent":  # P1D: no tensor made or freed a source
+                held, m = history_gather.gather_axes(ckv_cache, loc // r, start)
+                return held, nb, m
             rec, m = history_gather.pack_own(ckv_cache, loc // r)
             gat = self._gather_mesh(rec, ckv_cache.tp_axis is not None)
             if gat is not rec:
