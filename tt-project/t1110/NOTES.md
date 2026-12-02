@@ -41,6 +41,14 @@ No push: a measure and a look.
 - 16:08 PST sweep check (update item 4): see the note of that time; job 008 was queued at 15:48 PST, before the
   update, behind jobs 005-007 of other tasks.
 
+- 16:03 PST detached from run 4036: `runtest1110` (a tiny end-to-end run of `ref1110.py run`, `decode`, `mp4`: 22 frames at
+  448x256, no device dump; output `/home/smarton/fasth3/data/t1110/test/run/`, about 30 min; not a result: check that
+  `test/run/ref.mp4` opens on the start frame and holds a picture) and `post1110` (`waitpost1110.sh ctl`: waits for
+  the chain's end marker, then `post1110.sh` and the strips and bgkept lines of the relayer's three served 10 s
+  clips, `strips/relayer-served-mystic025-dense-10s-1344x768-s4x.png`). Their logs and `.rc` files: `tt-project/state/runs/4036/`.
+- `chart1110.py ROWS.tsv bgkept.jsonl`: the table from hand-written rows (clip, where, attention, length, size, seed,
+  forwards, export, stills 50%, stills 100%, strip) plus the bgkept numbers, their band and the line by the rule.
+
 ## Next step
 1. When `chain1110-ctl.done` exists: read `dev/renders.jsonl` and `dev/run.last.log` (dense confirmed by the log lines with
    `attention: `, 8 forwards a cell); `bash tt-project/t1110/post1110.sh`; read each strip by RULE.txt; write the length
