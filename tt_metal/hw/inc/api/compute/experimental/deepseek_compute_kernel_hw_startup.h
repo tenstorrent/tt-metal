@@ -31,7 +31,12 @@ constexpr std::uint32_t SFPU_FPU = semaphore::UNPACK_MATH_DONE;
 template <bool enable_math_reconfig_remap = true>
 ALWI void deepseek_compute_kernel_init() {
     MATH(ckernel::t6_semaphore_init(ckernel::semaphore::FPU_SFPU, 0, 1));
+#ifdef ARCH_WORMHOLE
+    // Wormhole runs the SDPA SFPU on the math thread (SDPA_SFPU in sdpa.h), which also posts SFPU_FPU: init it there.
+    MATH(ckernel::t6_semaphore_init(ckernel::SFPU_FPU, 0, 1));
+#else
     PACK(ckernel::t6_semaphore_init(ckernel::SFPU_FPU, 0, 1));
+#endif
     compute_kernel_hw_startup(0, 0, 0);
     if constexpr (enable_math_reconfig_remap) {
         MATH((llk_math_reconfig_remap(true)));

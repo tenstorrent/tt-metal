@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Full decoder-layer decode test: real GLM-5.3 layers, real checkpoint weights, a real prompt, one TP4 stage.
+"""Full decoder-layer decode test: real GLM-5.3 layers, real checkpoint weights, a real prompt, one TP4 (1 x 4 row)
+or TP8 (8 x 1 column) stage.
 
 Nothing is scaled down. Each device layer is a :class:`~models.experimental.glm53.tt.decode.decoder_layer.GLM53DecoderLayer`
 (input_layernorm -> MLA + DSA attention -> residual -> post_attention_layernorm -> MLP / MoE -> residual) built from the
@@ -134,9 +135,9 @@ def _norm_rows(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
     return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * w
 
 
-def test_decoder_layers_decode_match_hf(stage, host_streams) -> None:
+def test_decoder_layers_decode_match_hf(tp_stage, host_streams) -> None:
     hs = host_streams
-    ctx = TPContext(stage)
+    ctx = TPContext(tp_stage)
     cfg = Glm53Config.from_json(SNAPSHOT)
     t, inputs, outputs, src = hs["t"], hs["inputs"], hs["outputs"], hs["src"]
     first = t - DECODE_STEPS
@@ -175,7 +176,7 @@ def test_decoder_layers_decode_match_hf(stage, host_streams) -> None:
             if layer == MOE_LAYER:
                 row["delta_impl"] = pcc(y - x_p, hs["impl"][p] - x_p)
             results[layer].append(row)
-            logger.info(f"pos {p} layer {layer}: " + ", ".join(f"{k} {v:.5f}" for k, v in row.items()))
+            logger.info(f"TP{ctx.tp} pos {p} layer {layer}: " + ", ".join(f"{k} {v:.5f}" for k, v in row.items()))
 
     worst = lambda layer, key: min(r[key] for r in results[layer])
     # Bounds sit just under the values a correct build measures (2026-12-01, WH, 4 steps of a 111-token prompt):
@@ -189,3 +190,62 @@ def test_decoder_layers_decode_match_hf(stage, host_streams) -> None:
         ratios = [r["delta_norm_ratio"] for r in results[layer]]
         # PCC is blind to scale (a 13% too large MLP still scored 0.995+): the update's size must match too.
         assert all(0.97 < r < 1.03 for r in ratios), f"layer {layer}: |out - x| / |HF's| = {ratios}"
+
+
+PERF_POS = 4095  # sparse: the indexer scores 4096 keys, attention reads index_topk rows
+PERF_MAX_SEQ = 8192
+
+
+def test_decoder_layers_decode_time(tp_stage) -> None:
+    """One traced decode step of the dense layer 2 and the MoE layer 3 at PERF_POS, as the stage runs them:
+    ``forward_row`` on the residual row (the norms with their fused residual adds, attention, its all-reduce, the
+    MLP / MoE and its all-reduce). The caches are empty: timing only."""
+    from models.experimental.glm53.reference.checkpoint import shard_headers
+    from models.experimental.glm53.tests.decode.test_width_sharded_all_reduce import traced_us
+    from models.experimental.glm53.tt.common import row_mem
+    from models.experimental.glm53.tt.weights import LayerSource
+
+    ctx = TPContext(tp_stage)
+    cfg = Glm53Config.from_json(SNAPSHOT)
+    headers = shard_headers(SNAPSHOT)
+    src = {layer: LayerSource(layer, SNAPSHOT, headers) for layer in (DENSE_LAYER, MOE_LAYER)}
+    dense = GLM53DecoderLayer(
+        ctx, cfg, DENSE_LAYER, src[DENSE_LAYER], WeightLoader(ctx, PP_CACHE, f"L{DENSE_LAYER}"), max_seq=PERF_MAX_SEQ
+    )
+    moe = GLM53DecoderLayer(
+        ctx,
+        cfg,
+        MOE_LAYER,
+        src[MOE_LAYER],
+        WeightLoader(ctx, PP_CACHE, f"L{MOE_LAYER}"),
+        max_seq=PERF_MAX_SEQ,
+        indexer_source=dense,
+    )
+    step = DecodeStep.make(ctx, cfg, PERF_POS)
+    torch.manual_seed(0)
+    x = ttnn.from_torch(
+        torch.randn(1, 1, 1, cfg.hidden_size) * 0.1,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=ctx.device,
+        memory_config=row_mem(ctx, cfg.hidden_size),
+        mesh_mapper=ctx.replicate(),
+    )
+    t = {
+        "dense layer": traced_us(ctx.device, lambda: dense.forward_row(x, None, step)),
+        "moe layer": traced_us(
+            ctx.device,
+            lambda: (
+                dense.attn.forward(ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG), step, reduce=False),
+                moe.forward_row(x, None, step),
+            ),
+        ),
+    }
+    # The MoE layer's step re-runs layer 2's attention first (its indexer feeds layer 3's selection); report it apart.
+    t["layer 2 attention (indexer source)"] = traced_us(
+        ctx.device, lambda: dense.attn.forward(ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG), step, reduce=False)
+    )
+    t["moe layer alone"] = t["moe layer"] - t["layer 2 attention (indexer source)"]
+    logger.info(
+        f"TP{ctx.tp} ({tuple(tp_stage.shape)}) pos {PERF_POS}: " + ", ".join(f"{k} {v:.1f} us" for k, v in t.items())
+    )

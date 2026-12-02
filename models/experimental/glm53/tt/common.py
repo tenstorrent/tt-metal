@@ -55,13 +55,15 @@ def lofi(device):
 
 
 class TPContext:
-    """One pipeline stage: a ``1 x tp`` submesh, its CCLs and its compute configs."""
+    """One pipeline stage: a ``1 x tp`` row submesh (TP along mesh axis 1) or a ``tp x 1`` column submesh (TP8 on a
+    Galaxy column, along mesh axis 0), its CCLs and its compute configs."""
 
     def __init__(self, device):
         self.device = device
         self.tp = device.get_num_devices()
         shape = tuple(device.shape)
-        assert shape[0] == 1, f"a stage is a 1 x tp row submesh, got {shape}"
+        assert 1 in shape, f"a stage is a 1 x tp or tp x 1 submesh, got {shape}"
+        self.axis = 1 if shape[0] == 1 else 0  # the mesh axis the TP group spans
         self.hifi4 = hifi4(device)
         self.hifi2 = hifi2(device)
         self.lofi = lofi(device)
@@ -77,13 +79,13 @@ class TPContext:
     def all_reduce(self, x: ttnn.Tensor) -> ttnn.Tensor:
         if self.tp == 1:
             return x
-        return ttnn.all_reduce(x, cluster_axis=1, topology=ttnn.Topology.Linear, memory_config=DRAM)
+        return ttnn.all_reduce(x, cluster_axis=self.axis, topology=ttnn.Topology.Linear, memory_config=DRAM)
 
     def local_slice(self, x: ttnn.Tensor, dim: int) -> ttnn.Tensor:
         """Each chip keeps its 1/tp slice of a replicated tensor along ``dim``."""
         if self.tp == 1:
             return x
-        return ttnn.mesh_partition(x, dim=dim, cluster_axis=1, memory_config=DRAM)
+        return ttnn.mesh_partition(x, dim=dim, cluster_axis=self.axis, memory_config=DRAM)
 
     # ---- host <-> device
     def upload(self, x: torch.Tensor, dtype=ttnn.bfloat16, layout=TL) -> ttnn.Tensor:
@@ -274,7 +276,7 @@ def row_all_reduce(ctx, partial: ttnn.Tensor) -> ttnn.Tensor:
     if ctx.tp == 1:
         return r
     return ttnn.experimental.deepseek.width_sharded_all_reduce(
-        r, cluster_axis=1, num_links=1, topology=ttnn.Topology.Linear
+        r, cluster_axis=ctx.axis, num_links=1, topology=ttnn.Topology.Linear
     )
 
 

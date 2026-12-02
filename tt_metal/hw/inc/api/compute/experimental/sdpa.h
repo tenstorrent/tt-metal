@@ -27,7 +27,23 @@
 #ifdef TRISC_UNPACK
 #include "experimental/llk_unpack_A_sdpa_api.h"
 #endif
-#ifdef TRISC_PACK
+// The SDPA SFPU thread: Blackhole runs the SFPU work (row max / sum, exp) from TRISC_PACK, overlapped with the FPU
+// on TRISC_MATH through the FPU_SFPU / SFPU_FPU semaphores. Wormhole's SFPU takes its DEST base from the math thread's
+// DEST_TARGET_REG_CFG_MATH_Offset whichever thread issues it, so a pack-thread SFPU races the math thread's offset
+// writes; there the same sequence runs on TRISC_MATH (every semaphore wait still follows its post in program order).
+#ifdef ARCH_WORMHOLE
+#define SDPA_SFPU(x) MATH(x)
+#if defined(TRISC_MATH)
+#define SDPA_SFPU_THREAD
+#endif
+#else
+#define SDPA_SFPU(x) PACK(x)
+#if defined(TRISC_PACK)
+#define SDPA_SFPU_THREAD
+#endif
+#endif
+
+#ifdef SDPA_SFPU_THREAD
 #include "experimental/llk_sfpu/llk_math_sdpa_reduce_row.h"
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_recip.h"
@@ -36,6 +52,20 @@
 #endif
 
 namespace ckernel {
+
+// SDPA SFPU sections (TRISC_PACK on Blackhole, TRISC_MATH on Wormhole: see SDPA_SFPU). Wormhole instructions carry a
+// 2-bit addr_mode, so the SFPU's ADDR_MOD_4..7 need the upper bank selected while they run; the bank is released before
+// the pack thread issues PACRs again. Blackhole encodes the full index: nothing to do.
+#if defined(SDPA_SFPU_THREAD) && defined(ARCH_WORMHOLE)
+inline void sdpa_pack_sfpu_begin() { TTI_SETC16(ADDR_MOD_SET_Base_ADDR32, 1); }
+inline void sdpa_pack_sfpu_end() {
+    TTI_SETC16(ADDR_MOD_SET_Base_ADDR32, 0);
+    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+}
+#else
+inline void sdpa_pack_sfpu_begin() {}
+inline void sdpa_pack_sfpu_end() {}
+#endif
 
 // Every op (MUL, ADD, SUB) accumulates both passes into dest, so the output tiles must be zero on entry: a freshly
 // released dest section, or sdpa_bcast_col_reuse_preamble<true>, which zeroes the whole dest half / all of dest.
@@ -196,7 +226,7 @@ ALWI void sdpa_reduce_sum_row(std::uint32_t src_index, std::uint32_t dst_index, 
         src_index, dst_index, prev_sum)));
 }
 
-#ifdef TRISC_PACK
+#ifdef SDPA_SFPU_THREAD
 // Packer:
 // Fast Approx Exp uses 3 constants and LoadMacro
 // Non-Approx Exp uses 1 constant for recip. TODO: Look into integrating new polynomial exp in
@@ -229,9 +259,43 @@ inline void init_fast_approx_exp_constants() {
 }
 
 inline void fast_approx_exp(std::uint32_t dst_index) {
+    sdpa_pack_sfpu_begin();
     TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, dst_index + get_dest_buffer_base());
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+#ifdef ARCH_WORMHOLE
+    // Wormhole: the fast-approx exp's SFPLOADMACRO sequence does not follow this (pack) thread's DEST offset, so run
+    // the same math as plain instructions (calculate_exponential's DISABLE_SFPLOADMACRO body): clamp at the scaled
+    // threshold (LREG14), x * A + (B - C) (LREG12 / LREG13), to uint16, shift into the bf16 exponent.
+    for (int d = 0; d < 8; d++) {
+        TTI_SFPLOAD(p_sfpu::LREG0, 0, ADDR_MOD_3, 0);
+        TTI_SFPSWAP(0, p_sfpu::LREG14, p_sfpu::LREG0, 9);
+        TTI_SFPNOP;
+        TTI_SFPMAD(p_sfpu::LREG12, p_sfpu::LREG0, p_sfpu::LREG13, p_sfpu::LREG0, 0);
+        TTI_SFPNOP;
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);
+        TTI_SFPSHFT(15, p_sfpu::LREG0, p_sfpu::LREG0, 1);
+        TTI_SFPSTORE(p_sfpu::LREG0, 0, ADDR_MOD_3, 0);
+        sfpi::dst_reg++;
+    }
+#else
     ckernel::sfpu::calculate_exponential<true, DST_ACCUM_MODE, true, 8, true>();
+#endif
+    sdpa_pack_sfpu_end();
+}
+
+// Softmax numerator exp of one [8, 32] tile at dst_index: the fast approximation (exp_init<APPROX = true>'s constants),
+// or with SDPA_ACCURATE_EXP the bf16-accurate exp (exp_init<APPROX = false>), scaled by scale_bf16.
+template <std::uint16_t scale_bf16>
+inline void sdpa_exp_tile(std::uint32_t dst_index) {
+#ifdef SDPA_ACCURATE_EXP
+    sdpa_pack_sfpu_begin();
+    TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, dst_index + get_dest_buffer_base());
+    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+    ckernel::sfpu::calculate_exponential<false, DST_ACCUM_MODE, true, 8, true>(scale_bf16);
+    sdpa_pack_sfpu_end();
+#else
+    fast_approx_exp(dst_index);
+#endif
 }
 
 // TODO: Currently hardcodes the lregs used by red max
@@ -239,6 +303,7 @@ inline void fast_approx_exp(std::uint32_t dst_index) {
 // TODO: Try and integrate with calculate_exponential_polynomial instead for perf
 template <bool exp_approx_mode, std::uint16_t scale_bf16>
 inline void non_approx_exp_mul_prev(std::uint32_t curr_sum_index, std::uint32_t corr_exp_index) {
+    sdpa_pack_sfpu_begin();
     // TODO: Can get rid of this
     TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, corr_exp_index + get_dest_buffer_base());
     sfpi::vFloat prev_max_top_4 = sfpi::l_reg[sfpi::LRegs::LReg1];
@@ -267,6 +332,7 @@ inline void non_approx_exp_mul_prev(std::uint32_t curr_sum_index, std::uint32_t 
     sfpi::vFloat mul_bottom_4 = curr_sum_bottom_4 * exp_bottom_4;
     dst_reg[0] = mul_top_4;
     dst_reg[2] = mul_bottom_4;
+    sdpa_pack_sfpu_end();
 }
 
 // TODO: Currently hardcodes the lregs used by red max
@@ -274,6 +340,7 @@ inline void non_approx_exp_mul_prev(std::uint32_t curr_sum_index, std::uint32_t 
 // TODO: Try and integrate with calculate_exponential_polynomial instead for perf
 template <bool exp_approx_mode, std::uint16_t scale_bf16>
 inline void recip_sum(std::uint32_t curr_sum_index, std::uint32_t recip_dst_index) {
+    sdpa_pack_sfpu_begin();
     // Last op should already be sum offset
     sfpi::vFloat sum_top_4 = sfpi::l_reg[sfpi::LRegs::LReg0];
     sfpi::vFloat sum_bottom_4 = sfpi::l_reg[sfpi::LRegs::LReg2];
@@ -288,6 +355,7 @@ inline void recip_sum(std::uint32_t curr_sum_index, std::uint32_t recip_dst_inde
     TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, recip_dst_index + get_dest_buffer_base());
     dst_reg[0] = recip_top_4 - 1.0f;
     dst_reg[2] = recip_bottom_4 - 1.0f;
+    sdpa_pack_sfpu_end();
 }
 #endif
 
@@ -376,7 +444,7 @@ void compute_sdpa_chunk(
     static_assert(
         num_tiles_v / output_granularity + 1 <= 15,
         "compute_sdpa_chunk: output posts (num_tiles_v/output_granularity)+1 must fit the 4-bit semaphore");
-    PACK((ckernel::sfpu::_init_sdpa_reduce_max_row_8x32_replay_buffers_()));
+    SDPA_SFPU((ckernel::sfpu::_init_sdpa_reduce_max_row_8x32_replay_buffers_()));
     sdpa_custom_mm_block_init_short<transpose_k, mm_pack_init>(cb_q, cb_k, cb_out, chunk_size);
     cb_wait_front(cb_k, num_tiles_k * chunk_size);
     // Q @ K (FPU)
@@ -386,13 +454,13 @@ void compute_sdpa_chunk(
         cb_q, cb_k, cb_mask, 0, 0, mm1_dst_offset, qk_kt, chunk_size, mask_chunk);
 
     // Reduce Max (SFPU)
-    PACK((llk_math_sfpu_sdpa_reduce_max_row<
-          false,
-          DST_ACCUM_MODE,
-          DataFormat::Float16_b,
-          chunk_size,
-          false,
-          qk_signal_granularity>(mm1_dst_offset, max_dst_offset, !first_chunk)));
+    SDPA_SFPU((llk_math_sfpu_sdpa_reduce_max_row<
+               false,
+               DST_ACCUM_MODE,
+               DataFormat::Float16_b,
+               chunk_size,
+               false,
+               qk_signal_granularity>(mm1_dst_offset, max_dst_offset, !first_chunk)));
     // Bcast Sub (FPU)
     // Wait for SFPU to finish (sem is 0)
     sdpa_sub_bcast_col_srca_srcb_reuse_tiles_init<chunk_size>(cb_q);  // For tile shape
@@ -403,8 +471,8 @@ void compute_sdpa_chunk(
         // Exp Sub (SFPU)
         // Signal FPU that tile is ready
         // This should just init an lreg constant and is what's needed for non-approx exp
-        PACK((non_approx_exp_mul_prev<exp_approx_mode, scale_bf16>(sum_dst_offset, corr_exp_dst_offset)));
-        PACK((t6_semaphore_post<p_stall::WAIT_SFPU>(SFPU_FPU)));
+        SDPA_SFPU((non_approx_exp_mul_prev<exp_approx_mode, scale_bf16>(sum_dst_offset, corr_exp_dst_offset)));
+        SDPA_SFPU((t6_semaphore_post<p_stall::WAIT_SFPU>(SFPU_FPU)));
         // Bcast Mul (FPU)
         // Wait for SFPU that tile is ready (sem is non-zero)
 #ifdef TRISC_MATH
@@ -445,13 +513,13 @@ void compute_sdpa_chunk(
         "compute_sdpa_chunk: chunk_size must be divisible by exp_signal_granularity");
     for (std::uint32_t i = 0; i < chunk_size; i++) {
         if (i % exp_signal_granularity == 0) {
-            PACK((t6_semaphore_wait_on_zero<p_stall::STALL_SFPU>(semaphore::FPU_SFPU)));
+            SDPA_SFPU((t6_semaphore_wait_on_zero<p_stall::STALL_SFPU>(semaphore::FPU_SFPU)));
         }
         // Each tile is 8x32, which is the same as a full 16x16 face
-        PACK((fast_approx_exp(mm1_dst_offset + i * packed_tile_size)));
+        SDPA_SFPU((sdpa_exp_tile<scale_bf16>(mm1_dst_offset + i * packed_tile_size)));
         if (i % exp_signal_granularity == exp_signal_granularity - 1) {
-            PACK((t6_semaphore_get<p_stall::WAIT_SFPU>(semaphore::FPU_SFPU)));
-            PACK((t6_semaphore_post<p_stall::NONE>(SFPU_FPU)));
+            SDPA_SFPU((t6_semaphore_get<p_stall::WAIT_SFPU>(semaphore::FPU_SFPU)));
+            SDPA_SFPU((t6_semaphore_post<p_stall::NONE>(SFPU_FPU)));
         }
     }
 
@@ -484,11 +552,11 @@ void compute_sdpa_chunk(
         last_chunk);
 
     // Reduce Sum (SFPU)
-    PACK((ckernel::sfpu::_init_sdpa_reduce_sum_row_8x32_replay_buffers_()));
-    PACK((llk_math_sfpu_sdpa_reduce_sum_row<false, DST_ACCUM_MODE, DataFormat::Float16_b, chunk_size, true>(
+    SDPA_SFPU((ckernel::sfpu::_init_sdpa_reduce_sum_row_8x32_replay_buffers_()));
+    SDPA_SFPU((llk_math_sfpu_sdpa_reduce_sum_row<false, DST_ACCUM_MODE, DataFormat::Float16_b, chunk_size, true>(
         mm1_dst_offset, sum_dst_offset, !first_chunk)));
     // Signal SFPU is done for the chunk (so QK MM can reuse the space next iteration)
-    PACK((llk_math_sdpa_sfpu_signal_chunk_done()));
+    SDPA_SFPU((llk_math_sdpa_sfpu_signal_chunk_done()));
     cb_pop_front(cb_k, num_tiles_k * chunk_size);
     if constexpr (separate_v) {
         cb_pop_front(cb_v, num_tiles_v * chunk_size);
@@ -504,8 +572,8 @@ template <
 void compute_sdpa_recip(
     std::uint32_t cb_q, std::uint32_t sum_dst_offset, std::uint32_t recip_dst_offset, std::uint32_t mm2_dst_offset) {
     constexpr std::uint16_t scale_bf16 = scale_fp32 >> 16;
-    PACK((recip_sum<exp_approx_mode, scale_bf16>(sum_dst_offset, recip_dst_offset)));
-    PACK((t6_semaphore_post<p_stall::WAIT_SFPU>(SFPU_FPU)));
+    SDPA_SFPU((recip_sum<exp_approx_mode, scale_bf16>(sum_dst_offset, recip_dst_offset)));
+    SDPA_SFPU((t6_semaphore_post<p_stall::WAIT_SFPU>(SFPU_FPU)));
     if constexpr (fidelity_sel == SDPA_FIDELITY_PROGRAM_DEFAULT) {
         sdpa_mul_bcast_col_srca_srcb_reuse_tiles_init<num_tiles_v>(cb_q);
     } else {
@@ -661,8 +729,12 @@ ALWI void sdpa_tail_l_block(
     tile_regs_wait();
     if constexpr (untilize) {
         if constexpr (explicit_untilize_geometry) {
+#ifdef ARCH_BLACKHOLE  // custom_pack_untilize is Blackhole-only
             custom_pack_untilize_dest<block_size, block_size * num_blocks, false, TILE_C_DIM, dense>(
                 cb_l_out, 8, dense ? 2 : 4, 1, block_index);
+#else
+            static_assert(!explicit_untilize_geometry, "explicit_untilize_geometry needs Blackhole");
+#endif
         } else {
             pack_untilize_dest<block_size, block_size * num_blocks, false, false, TILE_C_DIM, 0, dense>(
                 cb_l_out, 1, block_index);
@@ -757,8 +829,12 @@ ALWI void sdpa_tail(
         // clobbers state when this fused block runs after another compute op on the same core. The
         // face geometry (8-row faces, 2/4 faces) is derived from cb_l_out's CB configuration.
         if constexpr (explicit_untilize_geometry) {
+#ifdef ARCH_BLACKHOLE  // custom_pack_untilize is Blackhole-only
             custom_pack_untilize_dest_init<block_size, num_blocks * block_size, false, TILE_C_DIM, dense>(
                 cb_l_out, 8, dense ? 2 : 4);
+#else
+            static_assert(!explicit_untilize_geometry, "explicit_untilize_geometry needs Blackhole");
+#endif
         } else {
             pack_untilize_dest_init<
                 block_size,

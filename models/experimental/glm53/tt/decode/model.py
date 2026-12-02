@@ -113,10 +113,10 @@ def vocab_sharded_argmax(ctx: TPContext, lg: ttnn.Tensor, offset: ttnn.Tensor, _
     pair = ttnn.all_gather(
         ttnn.concat([val, gidx], dim=3),
         dim=1,
-        cluster_axis=1,
+        cluster_axis=ctx.axis,
         topology=ttnn.Topology.Linear,
         memory_config=DRAM,
-    )  # [1, tp, 1, 2]: (max, global index) per chip
+    )  # [1, tp, 1, 2]: (max, global index) per chip, over the stage's row or column
     lane = lambda i, c: ttnn.slice(pair, (0, i, 0, c), (1, i + 1, 1, c + 1))  # [1, 1, 1, 1]
     vals = [lane(i, 0) for i in range(tp)]
     best = vals[0]
@@ -129,7 +129,7 @@ def vocab_sharded_argmax(ctx: TPContext, lg: ttnn.Tensor, offset: ttnn.Tensor, _
 
 
 class GLM53DecodeStage:
-    """The layers ``layer_ids`` on one ``1 x tp`` stage, plus the embedding (``first``) and the final norm / LM head
+    """The layers ``layer_ids`` on one ``1 x tp`` (row) or ``tp x 1`` (column) stage, plus the embedding (``first``) and the final norm / LM head
     (``last``). ``model_src`` is the checkpoint's :class:`~models.experimental.glm53.tt.weights.ModelSource`."""
 
     def __init__(

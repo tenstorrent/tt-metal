@@ -1,0 +1,116 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""``ttnn.experimental.deepseek.flash_mqa_decode`` (DeepSeek V4.1's MQA decode, ported to Wormhole) at GLM-5.3's
+decode attention shape: one token's heads (8 per chip at TP8, 16 at TP4) over the index_topk = 2048 selected latent rows
+``[latent (512) | rope (64)]``, K = the whole row, V = its latent (``head_dim_v = 512``), against torch. Q row-major or
+in 32x32 tiles (the output takes Q's layout); valid lengths from one row to all, with partial (masked) chunks.
+Its DEST is bf16 (the V4.1 design), so it is held to a looser bound than an fp32-DEST attention.
+
+The traced timing case compares it with ``ttnn.transformer.flash_multi_latent_attention_decode`` as the decode step
+called it (HiFi4, k_chunk_size 32)."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+import ttnn
+from models.experimental.glm53.tests.decode.test_width_sharded_all_reduce import traced_us
+from models.experimental.glm53.tests.helpers import pcc
+from models.experimental.glm53.tt.common import TPContext
+
+ROWS, DK, DV = 2048, 576, 512
+SCALE = 192**-0.5  # GLM-5.3's qk_head_dim ** -0.5
+
+
+def reference(q: torch.Tensor, kv: torch.Tensor, n: int) -> torch.Tensor:
+    s = (q.float() @ kv.float()[:n].T) * SCALE
+    return torch.softmax(s, -1) @ kv.float()[:n, :DV]
+
+
+def run(ctx, q, kv, n, layout):
+    up = lambda t, dtype, lay: ttnn.from_torch(
+        t,
+        dtype=dtype,
+        layout=lay,
+        device=ctx.device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ctx.replicate(),
+    )
+    qt = up(q.reshape(1, 1, *q.shape), ttnn.bfloat16, layout)
+    kvt = up(kv.reshape(1, 1, *kv.shape), ttnn.bfloat16, ttnn.TILE_LAYOUT)
+    lengths = up(torch.tensor([[[[n, 0]]]], dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
+    ckc = ttnn.init_device_compute_kernel_config(  # as GLM53MLADecode runs it: HiFi3, bf16 DEST
+        ctx.device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi3,
+        math_approx_mode=False,
+        fp32_dest_acc_en=False,
+        packer_l1_acc=False,
+    )
+    fn = lambda: ttnn.experimental.deepseek.flash_mqa_decode(
+        qt,
+        kvt,
+        lengths,
+        scale=SCALE,
+        k_chunk_size=64,
+        num_s_blocks=8,
+        head_dim_v=DV,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        compute_kernel_config=ckc,
+    )
+    return fn, fn(), (qt, kvt)
+
+
+@pytest.mark.parametrize("heads", [8, 16])
+@pytest.mark.parametrize("layout", ["rm", "tile"])
+@pytest.mark.parametrize("n", [1, 64, 1000, 2048])
+def test_flash_mqa_decode_glm(stage, heads, layout, n):
+    ctx = TPContext(stage)
+    torch.manual_seed(heads * 7 + n)
+    q = torch.randn(heads, DK).bfloat16()
+    kv = torch.randn(ROWS, DK).bfloat16()
+    lay = ttnn.TILE_LAYOUT if layout == "tile" else ttnn.ROW_MAJOR_LAYOUT
+    _, out, _ = run(ctx, q, kv, n, lay)
+    assert out.layout == lay and tuple(out.shape) == (1, 1, heads, DV)
+    got = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float().reshape(heads, DV)
+    want = reference(q, kv, n)
+    p = pcc(got, want)
+    err = ((got - want).norm() / want.norm()).item()
+    # bf16 DEST throughout (QK scores up to ~100 hold ~0.3 of rounding before the exp): ~2.5x the error of the fp32-DEST
+    # flash_multi_latent_attention_decode on the same bf16 inputs (5-7% vs 2-2.5% relative at this scale).
+    assert p > 0.998 and err < 0.08, f"pcc {p:.6f}, rel err {err:.3e}"
+
+
+@pytest.mark.parametrize("heads", [8, 16])
+def test_flash_mqa_decode_time(stage, heads):
+    ctx = TPContext(stage)
+    q = torch.randn(heads, DK).bfloat16()
+    kv = torch.randn(ROWS, DK).bfloat16()
+    fn, _, (qt, kvt) = run(ctx, q, kv, ROWS, ttnn.TILE_LAYOUT)
+    pos = ttnn.from_torch(
+        torch.tensor([ROWS - 1], dtype=torch.int32),
+        dtype=ttnn.int32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=ctx.device,
+        mesh_mapper=ctx.replicate(),
+    )
+    pc = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=ctx.device.compute_with_storage_grid_size(),
+        q_chunk_size=0,
+        k_chunk_size=32,
+        exp_approx_mode=False,
+    )
+    old = lambda: ttnn.transformer.flash_multi_latent_attention_decode(
+        qt,
+        kvt,
+        head_dim_v=DV,
+        cur_pos_tensor=pos,
+        scale=SCALE,
+        program_config=pc,
+        compute_kernel_config=ctx.hifi4,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    print(
+        f"\n{heads} heads x {ROWS} rows: flash_mqa_decode {traced_us(ctx.device, fn):.1f} us, "
+        f"flash_multi_latent_attention_decode {traced_us(ctx.device, old):.1f} us"
+    )

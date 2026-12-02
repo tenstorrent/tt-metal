@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 """GLM-5.3 MLA + DSA decode attention (``tt/decode/attention.py``) against HF ``GlmMoeDsaAttention``, real checkpoint
-weights, one TP4 stage.
+weights, one TP4 (1 x 4 row) or TP8 (8 x 1 column) stage.
 
 A ``full`` layer (2) and the ``shared`` layer that reuses its selection (3). The caches hold the first T - 1 tokens
 (filled on the host in the module's conventions: normalized latent + in-place RoPE, ``rope(LayerNorm(x @ wk))`` index
@@ -38,7 +38,7 @@ def _hf_attention(cfg_hf, layer_idx: int, src):
 
 
 @pytest.mark.parametrize("seq_len", [200, 2080], ids=["dense", "sparse"])
-def test_mla_decode_matches_hf(stage, seq_len) -> None:
+def test_mla_decode_matches_hf(tp_stage, seq_len) -> None:
     from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
     from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaRotaryEmbedding
 
@@ -46,7 +46,7 @@ def test_mla_decode_matches_hf(stage, seq_len) -> None:
     from models.experimental.glm53.tt.weights import LayerSource
 
     torch.manual_seed(0)
-    ctx = TPContext(stage)
+    ctx = TPContext(tp_stage)
     cfg = Glm53Config.from_json(SNAPSHOT)
     cfg_hf = GlmMoeDsaConfig.from_pretrained(str(SNAPSHOT))
     cfg_hf._attn_implementation = "eager"

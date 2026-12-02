@@ -28,6 +28,7 @@ attention output is HF's. The caches hold the in-place order.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Optional
 
@@ -38,6 +39,12 @@ from models.experimental.glm53.tt.common import DRAM, RM, TL, DecodeLinear, TPCo
 
 TILE = 32
 KV_BLOCK = 64  # rows per page of the latent cache as fused_lightning_select_kv reads it
+# Attention over the selected rows: ttnn's flash_multi_latent_attention_decode (fp32 DEST), or with GLM_FLASH_MQA=1
+# flash_mqa_decode (DeepSeek V4.1's, ported to Wormhole): ~45-48 us faster per layer, but its bf16 DEST shrinks the
+# attention output by ~1-3% vs HF (test_decoder_layer's |delta| ratio bound fails marginally), so it is opt-in.
+FLASH_MQA = os.environ.get("GLM_FLASH_MQA", "0") not in ("0", "", "false")
+FLASH_MQA_K_CHUNK = 64
+FLASH_MQA_S_BLOCKS = 8
 
 
 def trans_mat() -> torch.Tensor:
@@ -67,6 +74,7 @@ class DecodeStep:
     sin_row: ttnn.Tensor
     cos_vec: ttnn.Tensor  # [1, 1, 1, rope] bf16 TILE, broadcast over the indexer's head rows
     sin_vec: ttnn.Tensor
+    lengths: ttnn.Tensor  # [1, 1, 1, 2] int32 RM: [pos + 1, 0], flash_mqa_decode's valid rows (clamped to index_topk)
 
     @classmethod
     def make(cls, ctx: TPContext, cfg, pos: int) -> "DecodeStep":
@@ -83,6 +91,7 @@ class DecodeStep:
             sin_row=ctx.upload(row(sin)),
             cos_vec=ctx.upload(cos.reshape(1, 1, 1, -1)),
             sin_vec=ctx.upload(sin.reshape(1, 1, 1, -1)),
+            lengths=ctx.upload(torch.tensor([[[[pos + 1, 0]]]], dtype=torch.int32), ttnn.int32, RM),
         )
 
     @staticmethod
@@ -110,6 +119,8 @@ class DecodeStep:
             row = ttnn.to_layout(ttnn.pad(e, [(0, 0), (0, 0), (0, TILE - 1), (0, 0)], 0.0), TL, memory_config=DRAM)
             rows.append((row, ttnn.to_layout(e, TL, memory_config=DRAM)))
         nk = ttnn.add(pos_f, 1.0)
+        nk_row = ttnn.reshape(ttnn.to_layout(ttnn.typecast(nk, ttnn.int32), RM, memory_config=DRAM), (1, 1, 1, 1))
+        lengths = ttnn.pad(nk_row, [(0, 0), (0, 0), (0, 0), (0, 1)], 0)  # [pos + 1, 0]
         return cls(
             pos=ttnn.reshape(pos_rm, (1,)),
             num_keys=index(nk, ttnn.int32),
@@ -119,6 +130,7 @@ class DecodeStep:
             sin_row=rows[1][0],
             cos_vec=rows[0][1],
             sin_vec=rows[1][1],
+            lengths=lengths,
         )
 
 
@@ -284,6 +296,15 @@ class GLM53MLADecode:
             self.trans_idx = load("idx.trans_bd", lambda: torch.block_diag(*[trans_mat()] * (rope // TILE)))
             self.idx_state = IndexerState(ctx, cfg, max_seq)  # key cache + this step's query / weight replicas
 
+        # flash_mqa_decode keeps DEST in bf16 (fp32 accumulation unsupported); HiFi3 removes most of HiFi2's
+        # truncation bias in Q @ K^T and P @ V for ~2 us (HiFi4 measures no better).
+        self.flash_mqa_ckc = ttnn.init_device_compute_kernel_config(
+            ctx.device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi3,
+            math_approx_mode=False,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=False,
+        )
         grid = ctx.device.compute_with_storage_grid_size()
         self.sdpa_program = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=grid, q_chunk_size=0, k_chunk_size=32, exp_approx_mode=False
@@ -372,17 +393,34 @@ class GLM53MLADecode:
         q_lat = ttnn.matmul(q_nope, self.w_uk, compute_kernel_config=ctx.hifi4, memory_config=DRAM)  # [1,h,1,kvl]
         q = ttnn.permute(ttnn.concat([q_lat, q_rope], dim=-1), (0, 2, 1, 3))  # [1,1,h,kvl+rope]
 
-        o_lat = ttnn.transformer.flash_multi_latent_attention_decode(
-            q,
-            kv,
-            head_dim_v=self.kvl,
-            cur_pos_tensor=step.attend_last,
-            scale=self.scale,
-            program_config=self.sdpa_program,
-            compute_kernel_config=ctx.hifi4,
-            memory_config=DRAM,
-        )  # [1,1,h,kvl]
-        o_lat = ttnn.permute(ttnn.slice(o_lat, (0, 0, 0, 0), (1, 1, h, self.kvl)), (0, 2, 1, 3))  # [1,h,1,kvl]
+        if FLASH_MQA:
+            # ttnn.experimental.deepseek.flash_mqa_decode (DeepSeek V4.1's MQA decode, ported to Wormhole): Q's heads
+            # in [8, 32] tiles (no padding of the heads to 16 / 32), the selected rows split over
+            # FLASH_MQA_S_BLOCKS cores per 8-head group with a tree merge; V = each row's first kv_lora columns.
+            o_lat = ttnn.experimental.deepseek.flash_mqa_decode(
+                q,  # [1,1,h,576] TILE: each 8-head group reads its rows of the tiles
+                kv,
+                step.lengths,
+                scale=self.scale,
+                k_chunk_size=FLASH_MQA_K_CHUNK,
+                num_s_blocks=FLASH_MQA_S_BLOCKS,
+                head_dim_v=self.kvl,
+                memory_config=DRAM,
+                compute_kernel_config=self.flash_mqa_ckc,
+            )  # [1,1,h,kvl] TILE
+            o_lat = ttnn.permute(o_lat, (0, 2, 1, 3))  # [1,h,1,kvl]
+        else:
+            o_lat = ttnn.transformer.flash_multi_latent_attention_decode(
+                q,
+                kv,
+                head_dim_v=self.kvl,
+                cur_pos_tensor=step.attend_last,
+                scale=self.scale,
+                program_config=self.sdpa_program,
+                compute_kernel_config=ctx.hifi4,
+                memory_config=DRAM,
+            )  # [1,1,h,kvl]
+            o_lat = ttnn.permute(ttnn.slice(o_lat, (0, 0, 0, 0), (1, 1, h, self.kvl)), (0, 2, 1, 3))  # [1,h,1,kvl]
         o = ttnn.matmul(o_lat, self.w_uv, compute_kernel_config=ctx.hifi4, memory_config=DRAM)  # [1,h,1,vd]
         o = ttnn.reshape(ttnn.permute(o, (0, 2, 1, 3)), (1, 1, 1, h * self.vd))  # this chip's heads, row 0
         out = self.o_mm(o)  # partial [1,1,1(32),D]

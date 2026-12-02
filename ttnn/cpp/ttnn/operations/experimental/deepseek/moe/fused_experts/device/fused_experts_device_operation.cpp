@@ -572,9 +572,14 @@ void FusedExpertsDeviceOperation::validate_on_program_cache_miss(
             "pairs)",
             shared_two_i,
             2u * TILE_DIM);
+        // Two layouts: the 6-expert path's (one I-tile's [gate | up] per shard, spread over the groups), or exactly
+        // the routed experts' (the serial path runs the shared expert as one more expert at weight 1).
+        const bool shared_like_routed = gu.tensor_spec() == tensor_args.gate_up_weights.front().tensor_spec() &&
+                                        dn.tensor_spec() == tensor_args.down_weights.front().tensor_spec();
         const auto& gu_shard = gu.memory_config().nd_shard_spec()->shard_shape;
         TT_FATAL(
-            static_cast<uint32_t>(gu_shard[-2]) == hidden && static_cast<uint32_t>(gu_shard[-1]) == 2u * TILE_DIM,
+            shared_like_routed ||
+                (static_cast<uint32_t>(gu_shard[-2]) == hidden && static_cast<uint32_t>(gu_shard[-1]) == 2u * TILE_DIM),
             "fused_experts: shared_gate_up_weights shard must be [{}, {}] (one I-tile's [gate | up]), got [{}, {}]",
             hidden,
             2u * TILE_DIM,
@@ -590,7 +595,8 @@ void FusedExpertsDeviceOperation::validate_on_program_cache_miss(
             dn.logical_shape()[-1]);
         const auto& dn_shard = dn.memory_config().nd_shard_spec()->shard_shape;
         TT_FATAL(
-            static_cast<uint32_t>(dn_shard[-2]) == TILE_DIM && static_cast<uint32_t>(dn_shard[-1]) == kDownShardCols,
+            shared_like_routed || (static_cast<uint32_t>(dn_shard[-2]) == TILE_DIM &&
+                                   static_cast<uint32_t>(dn_shard[-1]) == kDownShardCols),
             "fused_experts: shared_down_weights shard must be [{}, {}] (one I-tile of one H-slice), got [{}, {}]",
             TILE_DIM,
             kDownShardCols,
