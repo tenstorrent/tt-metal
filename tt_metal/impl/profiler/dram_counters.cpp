@@ -487,8 +487,9 @@ void end(
                 last = std::move(next);
             }
         }
+        const uint32_t profiler = ctx.rtoptions().get_profiler_enabled() ? FLAG_DEVICE_PROFILER : 0u;
         close_launch(
-            ctx, chip, st, before, launch, read_all(ctx, chip, st), launch_flags(false, settled, launch.flags));
+            ctx, chip, st, before, launch, read_all(ctx, chip, st), launch_flags(false, settled, launch.flags | profiler));
     } catch (const std::exception& e) {
         st.controller.abandon(ctx, chip, st.plan.arch);
         disable_after_failure(st, e);

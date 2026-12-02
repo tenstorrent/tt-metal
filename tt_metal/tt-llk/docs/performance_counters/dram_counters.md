@@ -35,8 +35,9 @@ Limits:
 
 - The option is a slow dispatch tool. Fast dispatch runs programs asynchronously, so a host snapshot cannot be attributed to one; the option logs a warning there.
 - Anything else that touches DRAM in the window is counted: another host thread, other processes, a second program in flight on the device (`overlapped`) or a service workload (`service_active`). Measure on an otherwise quiet device.
+- With the device profiler on (`TT_METAL_DEVICE_PROFILER`, which the RISC-V and NoC options turn on), the profiler's own posted writes of every RISC's marker buffer to its DRAM buffer land in the window, so the write words include them. Rows of such launches carry `device_profiler`. The pushes grow with the markers per RISC, the RISCs and the cores, and are not removed.
 - With a non-blocking enqueue the window ends when the host next waits; enqueue blocking, or call `Finish` right after the program, for the tightest window.
-- A snapshot is one PCIe read per counter (tiles x NoCs x 3), and devices are captured independently.
+- A snapshot is one PCIe read per counter (tiles x NoCs x 3), and devices are captured independently. A mesh workload opens the window of every local chip, including a chip's one-time calibration, before the first go signal, and closes them after the last chip is idle.
 - A DRISC kernel's DMA transfers between its own L1 and its own channel do not pass through the NoC interface of the tile and are not counted. Only traffic that arrives over the NoC is.
 
 ## 4. Output
@@ -49,8 +50,8 @@ The files go to the profiler log directory (`TT_METAL_PROFILER_DIR` or `generate
 |---|---|
 | `device_id`, `program_id` | chip and the program runtime id, the id the device profiler logs as the op identifier |
 | `launch_seq` | launch number, unique in the process |
-| `flags` | bit 0 `overlapped`: another program was in flight; bit 1 `unsettled`: write counters were still moving after 8 reads; bit 2 `interval_wrapped` (controller rows); bit 6 `controller_preempted` (controller rows); bit 3 `not_finished`: nobody waited for the program, closed when the device closed; bit 4 `service_active`: a service workload or an internal program (profiler sync, tensor prefetcher) ran on the device during the window; bit 5 `words_may_have_wrapped`: a 32-bit tile counter can have wrapped twice or more (traffic rows) |
-| `elapsed_ns` | host time from the start snapshot to the final snapshot |
+| `flags` | bit 0 `overlapped`: another program was in flight; bit 1 `unsettled`: write counters were still moving after 8 reads; bit 2 `interval_wrapped` (controller rows); bit 6 `controller_preempted` (controller rows); bit 3 `not_finished`: nobody waited for the program, closed when the device closed; bit 4 `service_active`: a service workload or an internal program (profiler sync, tensor prefetcher) ran on the device during the window; bit 5 `words_may_have_wrapped`: a 32-bit tile counter can have wrapped twice or more (traffic rows); bit 8 `device_profiler`: the device profiler was on, so its own DRAM writes are in the window |
+| `elapsed_ns` | host time from the start snapshot to the final snapshot, which includes the go writes, the idle polling, the settle loop and, with a non-blocking enqueue, whatever the host does before it next waits |
 | `channel`, `dram_x`, `dram_y`, `noc` | DRAM channel of the tile, its translated coordinates and the NoC |
 | `counter`, `delta_words`, `self_words` | counter name, its wrapped difference with the capture's own reads removed, and the words removed |
 
@@ -67,10 +68,10 @@ from tt_llk_perf import dram_counters
 rows = dram_counters.read_traffic("generated/profiler/.logs/dram_traffic.csv")
 idle = dram_counters.read_idle("generated/profiler/.logs/dram_idle.csv")
 for p in dram_counters.per_program(rows, "blackhole", idle):
-    print(p.program, p.read_bytes, p.write_bytes, p.read_gbps)
+    print(p.program, p.read_bytes, p.write_bytes)
 ```
 
-`per_program` returns per launch the read and write bytes per DRAM tile and per channel, totals, GB/s over `elapsed_ns` and the flags. `read_controller` and `per_program_controller` do the same for `dram_controller.csv`: counters per channel, commands and activations over all channels, an approximate row hit rate (`1 - ACT / commands`, which also counts the activations after a refresh or a power-down exit) and an upper bound of the bytes. `python -m tt_llk_perf.dram_counters <log dir> --arch blackhole` prints both tables. Join with the op table on `program_id`. `tools/dram_counters_probe/dram_validate.py` checks a known workload end to end.
+`per_program` returns per launch the read and write bytes per DRAM tile and per channel, totals and the flags. There is no GB/s: `elapsed_ns` is host time around the launch and not the time the program ran, so a rate over it can be orders of magnitude below what the program reached. For a rate divide the bytes by the op's device duration from the device profiler, joined on `program_id`. `read_controller` and `per_program_controller` do the same for `dram_controller.csv`: counters per channel, commands and activations over all channels, an approximate row hit rate (`1 - ACT / commands`, which also counts the activations after a refresh or a power-down exit) and an upper bound of the bytes. `python -m tt_llk_perf.dram_counters <log dir> --arch blackhole` prints both tables. Join with the op table on `program_id`. `tools/dram_counters_probe/dram_validate.py` checks a known workload end to end.
 
 ## 6. Memory controller activity monitor (Blackhole)
 

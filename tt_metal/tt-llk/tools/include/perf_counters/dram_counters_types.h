@@ -73,5 +73,6 @@ inline constexpr std::uint32_t FLAG_INTERVAL_WRAPPED = 1u << 2; // the window wa
 inline constexpr std::uint32_t FLAG_WORDS_MAY_HAVE_WRAPPED = 1u << 5; // the window was long enough for a 32-bit tile counter to wrap more than once
 inline constexpr std::uint32_t FLAG_CONTROLLER_PREEMPTED =
     1u << 6; // the firmware set its own interval during the window, the controller counts are not the capture's
+inline constexpr std::uint32_t FLAG_DEVICE_PROFILER = 1u << 8; // the device profiler was on, its own DRAM writes are in the window
 
 } // namespace llk::perf::dram

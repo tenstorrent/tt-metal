@@ -59,7 +59,7 @@ def test_per_program_sums_words_to_bytes_over_nocs_and_tiles():
     assert p.tiles[(0, 1)].read_words == 120 and p.tiles[(0, 1)].write_words == 10
     assert p.channels[0].read_bytes == 120 * 64 and p.channels[0].write_bytes == 10 * 64
     assert p.channels[1].read_bytes == 30 * 64 and p.channels[1].write_bytes == 0
-    assert p.read_gbps == pytest.approx(150 * 64 / 1_000_000)
+    assert not hasattr(p, "read_gbps") and not p.device_profiler
 
 
 def test_channel_adds_the_tiles_that_reach_it():
@@ -130,6 +130,12 @@ def test_flags_decode():
     )
     (p,) = dram_counters.per_program(rows, "blackhole")
     assert p.words_may_have_wrapped and not p.overlapped
+    rows = _rows(
+        ((0, 1), 0, "SLV_RD_DATA_WORD_SENT", 1),
+        flags=dram_counters.FLAG_DEVICE_PROFILER,
+    )
+    (p,) = dram_counters.per_program(rows, "blackhole")
+    assert p.device_profiler and not p.overlapped
 
 
 def test_quasar_has_no_word_size():
