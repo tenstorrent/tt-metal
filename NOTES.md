@@ -151,3 +151,38 @@ Alley windows (fixed positions, the camera pushes in so nothing is static): plan
    3-job limit: they go before A and C if places are short) and start the fix on a `-land` branch. B as wrong as A:
    say so plainly; D (job 159) decides whether the raw file is wrong too.
 5. Hand off at once after the notify so it is relayed; later wakes: hedgehog (`--method`), D, C, A, E, 6 s pairs.
+
+## State 05:40 PST 12-02 (run 4163)
+- Arm B (v1nm025.d, blx04 job 152, ended 0): both clips exported. Alley 145.9 s, hedgehog 127.3 s device time.
+  Noise alley 4e80fa05c9671667 (= task 1140's seed 6), hedgehog 3cf73970d8b8d41b.
+- Read (seen.json, crops.json `woman` and `reel` boxes, TABLE.txt, page rebuilt 05:31 PST):
+  alley: face with eyes, nose, mouth, steady over frames 184-240, sharp leaves and planks; the front-door clip smears
+  them. Hedgehog: sharpness share f0 0.84, f24 0.74, f120 0.80 against front door 0.65 / 0.70, base H3 full as served
+  1.23 / 1.71, Sulphur 3 1.10 / 1.45. So the four defaults explain part; Mystic full stays soft with them disabled:
+  a second cause (v1n itself, the 0.25 fuse, or the 50-step sampling). D (job 159) and C (job 161) separate them.
+- Pair notify queued 05:29 PST (relayed when run 4163 ends); receipts filed for mystic-full-pair and
+  mystic-full-pair-0600; progress filed. Chat message: state/runs/4163/message.txt (in result.json `message`).
+- Gates launched 05:27 PST from run 4163 (detach names t1143-dg, -dx, -e2, -dq, -df; state files dg/dx/e2/dq/df.state):
+  v1nm025.dg/.dx/.dq/.df plan alley-10-f49-<arm>-s6, one job each; e2 = h3.d alley + hedgehog (arm E). They pass the
+  gate as places free. In line now: 159 (D), 161 (C), 164 (A own noise, chain a2).
+- Disk update done: deleted jit/tt-metal-cache721253017192913126 (2.2 G reflink copy, no job of mine wrote or needs
+  it: job 152 used tt-metal-cache13535927564808533182). Data folder 4.3 G.
+- post1143.py `--text` prints an empty release for our clips ("release ."): fill it by hand (tree b6a097564b9a) or fix.
+
+## Next step on wake (replaces the list above)
+1. Write the fix now, it needs no job result: `-land` branch off origin/ltx-rt (git worktree of my own). ComfyUI-layout
+   full-steps files (v1n, v1nm025; digests EROS_MAX_V1_NON_TURBO, EROS_MAX_V1_MYSTIC_FULL, EROS_MAX_V1_MYSTIC_FULL_025)
+   leave the four defaults: `_build_transformer` (pipeline_minimax_h3.py:2028 on tip d9c1e2311e22) passes a flag, the
+   block resolves AGMM accurate and HiFi2 (transformer_block_minimax_h3.py :102 `pruned=`, :105 `lofi_default`, :165
+   `sdpa_matmul_fidelity`). Env switches still win. CPU unit test on the config such a digest builds with: fails
+   before, passes after (exact test ids; run on the base commit too). `ttp checks --target origin/ltx-rt`.
+   Opus ponytail-lane subagent on the diff. Do NOT push before own arm A (job 164) shows the miss on our noise.
+2. As jobs end: `post1143.py <label>` (v1n.d, v1n, v1nm025, v1nm025.dg..., h3.d), `--method`, look at frames and crops,
+   seen.json, `--pair`, `--table`. `ttp notify` each pair the minute it exists; `ttp obligation progress o426`.
+3. A misses and B passes on the same noise: one device run of the default path on the landing head (600 s), then
+   `ttp push --detach`, `landed:` note, `ttp note --to sulphur "... [Authored by AI]"` with the env switches that give
+   the clean arm today and the device seconds (alley 88.2 s as served, 145.9 s with defaults disabled).
+4. The second cause: D against B says whether the fuse adds softness; D against E (h3.d) whether v1n itself is soft.
+   If v1n is soft with defaults disabled, the next check is its card's ComfyUI workflow (sampler, shift, CFG) against
+   what run1143 used (shift 12.0/3.0). CPU reference at 448x256 is about 16 h: not started; name the smallest scene.
+5. Still open: 6 s step-cache pairs (after the 10 s chains), whether tt-metal main loads v1n, conclusion, final receipt.
