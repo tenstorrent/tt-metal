@@ -138,7 +138,10 @@ def matmul(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype, bias: ttnn.Tensor 
     xs, ws = list(x.padded_shape), list(w.padded_shape)
     n_t = ws[-1] // TILE
     w_flat = all(d == 1 for d in ws[:-2])
-    if bias is None and w_flat and x.layout == ttnn.TILE_LAYOUT and not x.memory_config().is_sharded():
+    # bf8 weights (low-precision configuration only) keep ttnn's auto config: with the MM blockings the LP audio
+    # drifted from lossless (one-step cond audio PCC 0.983 vs 0.996 with MAGI2_MM=0, jobs 250192 / 250257)
+    if (bias is None and w_flat and w.dtype != ttnn.bfloat8_b and x.layout == ttnn.TILE_LAYOUT
+            and not x.memory_config().is_sharded()):  # fmt: skip
         kind = "narrow" if n_t <= 4 else "wide"
         key = (kind, tuple(xs), tuple(ws), x.dtype, w.dtype, dtype)
         if MM[kind] and key not in _MM_BAD:
