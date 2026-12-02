@@ -264,18 +264,8 @@ private:
     }
 };
 
-// The walk's counts (hostdevcommon/fabric_router_runtime_args.h), the same constants that size RuntimeArgs.
-constexpr tt::tt_fabric::RouterRuntimeArgCounts runtime_arg_counts = {
-    MAX_NUM_SENDER_CHANNELS,
-    NUM_DOWNSTREAM_SENDERS_VC0,
-    NUM_DOWNSTREAM_SENDERS_VC1,
-    NUM_DOWNSTREAM_SENDERS_VC2,
-    has_vc1,
-    vc2_forwards,
-    udm_mode};
-
-// The walk's visitor on the router: each word read from the runtime-arg area in turn. The walk's counts are the sizes
-// of RuntimeArgs' arrays, so every index is in range.
+// The walk's visitor on the router: each word read from the runtime-arg area in turn. The router's shape sizes both the
+// walk and RuntimeArgs' arrays, so every index is in range.
 struct RuntimeArgReader {
     size_t next = 0;
 
@@ -293,7 +283,7 @@ struct RuntimeArgReader {
 
 __attribute__((noinline)) void read_runtime_args(RuntimeArgs& a) {
     RuntimeArgReader reader;
-    tt::tt_fabric::walk_router_runtime_args(reader, a, runtime_arg_counts);
+    tt::tt_fabric::walk_router_runtime_args(reader, a, router_shape);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

@@ -55,10 +55,10 @@ private:
 
 // The router's runtime args as words, in the order the router reads them.
 inline std::vector<uint32_t> pack_router_runtime_args(
-    const RouterRuntimeArgValues& values, const RouterRuntimeArgCounts& counts) {
+    const RouterRuntimeArgValues& values, const RouterShape& shape) {
     std::vector<uint32_t> words;
     RouterRuntimeArgPacker packer(words);
-    walk_router_runtime_args(packer, values, counts);
+    walk_router_runtime_args(packer, values, shape);
     return words;
 }
 

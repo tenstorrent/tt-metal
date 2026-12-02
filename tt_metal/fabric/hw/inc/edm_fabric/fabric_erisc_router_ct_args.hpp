@@ -7,6 +7,7 @@
 #include "api/compile_time_args.h"
 #include "api/dataflow/dataflow_api.h"
 #include "hostdevcommon/fabric_common.h"
+#include "hostdevcommon/fabric_router_shape.h"
 
 #include "tt_metal/fabric/hw/inc/edm_fabric/compile_time_arg_tmp.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_trimming.hpp"
@@ -31,6 +32,11 @@ constexpr bool has_named_ct_arg(std::string_view name) {
     return false;
 }
 #define NAMED_CT_ARG_OR(name, fallback) (has_named_ct_arg(name) ? NAMED_CT_ARG(name) : (fallback))
+
+// The router's shape (hostdevcommon/fabric_router_shape.h).
+constexpr tt::tt_fabric::RouterShape router_shape = tt::tt_fabric::read_router_shape(
+    [](std::string_view name) constexpr { return get_named_ct_arg(name); },
+    [](std::string_view name) constexpr { return has_named_ct_arg(name); });
 
 // CHANNEL CONSTANTS
 // ETH TXQ SELECTION
@@ -109,7 +115,7 @@ constexpr uint32_t ETH_RETRAIN_LINK_SYNC_STREAM_ID = NAMED_CT_ARG("ETH_RETRAIN_L
 // ============================================================================
 // Maximum channel counts
 // ============================================================================
-constexpr size_t MAX_NUM_SENDER_CHANNELS = NAMED_CT_ARG("MAX_NUM_SENDER_CHANNELS");
+constexpr size_t MAX_NUM_SENDER_CHANNELS = router_shape.max_sender_channels;
 // Every sender channel position a router can have (the per-position tables below list them all, then keep the
 // first MAX_NUM_SENDER_CHANNELS).
 constexpr size_t SENDER_CHANNEL_POSITIONS = 13;
@@ -216,10 +222,10 @@ constexpr uint32_t num_ds_or_local_tensix_connections = NAMED_CT_ARG("NUM_DS_OR_
 constexpr size_t NUM_SENDER_CHANNELS = NAMED_CT_ARG("NUM_SENDER_CHANNELS");
 constexpr size_t NUM_RECEIVER_CHANNELS = NAMED_CT_ARG("NUM_RECEIVER_CHANNELS");
 constexpr size_t NUM_DOWNSTREAM_CHANNELS = NAMED_CT_ARG("NUM_DOWNSTREAM_CHANNELS");
-constexpr size_t NUM_DOWNSTREAM_SENDERS_VC0 = NAMED_CT_ARG("NUM_DOWNSTREAM_SENDERS_VC0");
-constexpr size_t NUM_DOWNSTREAM_SENDERS_VC1 = NAMED_CT_ARG("NUM_DOWNSTREAM_SENDERS_VC1");
-constexpr size_t NUM_DOWNSTREAM_SENDERS_VC2 = NAMED_CT_ARG_OR("NUM_DOWNSTREAM_SENDERS_VC2", 0);
-constexpr bool vc2_forwards = has_named_ct_arg("VC2_DOWNSTREAM_EDM_SIZE");
+constexpr size_t NUM_DOWNSTREAM_SENDERS_VC0 = router_shape.downstreams_vc0;
+constexpr size_t NUM_DOWNSTREAM_SENDERS_VC1 = router_shape.downstreams_vc1;
+constexpr size_t NUM_DOWNSTREAM_SENDERS_VC2 = router_shape.downstreams_vc2;
+constexpr bool vc2_forwards = router_shape.vc2_forwards;
 constexpr bool wait_for_host_signal = NAMED_CT_ARG("WAIT_FOR_HOST_SIGNAL");
 
 static_assert(
@@ -313,7 +319,7 @@ constexpr size_t VC2_DOWNSTREAM_EDM_SIZE = NAMED_CT_ARG_OR("VC2_DOWNSTREAM_EDM_S
 constexpr size_t remote_worker_sender_channel = NAMED_CT_ARG("REMOTE_WORKER_SENDER_CHANNEL");
 
 // UDM mode (always available; 0 when inactive)
-constexpr bool udm_mode = NAMED_CT_ARG("UDM_MODE") != 0;
+constexpr bool udm_mode = router_shape.udm_mode;
 constexpr uint32_t LOCAL_RELAY_NUM_BUFFERS = NAMED_CT_ARG("LOCAL_RELAY_NUM_BUFFERS");
 
 // ============================================================================

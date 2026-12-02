@@ -1038,9 +1038,9 @@ MasterRouterCandidate FabricEriscDatamoverBuilder::describe_master_router_candid
 FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_compile_time_args(
     uint32_t risc_id) const {
     TT_ASSERT(inter_domain_ || this->local_fabric_node_id != this->peer_fabric_node_id);
-    // The runtime args' counts, which the kernel walks them by
-    const RouterRuntimeArgCounts runtime_arg_counts = this->get_runtime_arg_counts();
-    const uint32_t max_sender_channels = runtime_arg_counts.max_sender_channels;
+    // The router's shape, which the kernel reads back from these args (read_router_shape) and walks its runtime args by
+    const RouterShape router_shape = this->get_router_shape();
+    const uint32_t max_sender_channels = router_shape.max_sender_channels;
 
     // Tie break policy for selecting the handshake master:
     // 1. If both nodes are on the same mesh, compare chip_ids
@@ -1137,15 +1137,15 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
         compute_edge_facing_flags(control_plane, this->local_fabric_node_id, this->my_eth_channel);
 
     // Actual downstream EDM counts (actual connections made)
-    const uint32_t num_vc0_downstream_edms = runtime_arg_counts.downstreams_vc0;
+    const uint32_t num_vc0_downstream_edms = router_shape.downstreams_vc0;
 
     bool needs_vc1 = config.num_used_receiver_channels_per_vc[1] > 0;
     // VC1 downstream EDM count (only relevant for multi-mesh 2D routing)
-    const uint32_t num_vc1_downstream_edms = runtime_arg_counts.downstreams_vc1;
+    const uint32_t num_vc1_downstream_edms = router_shape.downstreams_vc1;
 
     const auto [vc0_downstream_edm_size, vc1_downstream_edm_size] = this->get_downstream_edm_array_sizes();
-    const bool vc2_forwards = runtime_arg_counts.has_vc2;
-    const uint32_t num_vc2_downstream_edms = runtime_arg_counts.downstreams_vc2;
+    const bool vc2_forwards = router_shape.vc2_forwards;
+    const uint32_t num_vc2_downstream_edms = router_shape.downstreams_vc2;
     const uint32_t vc2_downstream_edm_size = std::max<uint32_t>(
         1, std::bit_width(this->receiver_channel_to_downstream_adapter->get_downstream_edm_mask_for_vc(2)));
 
@@ -1398,7 +1398,7 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     named_args["REMOTE_WORKER_SENDER_CHANNEL"] = remote_worker_sender_channel;
 
     // --- UDM mode (always emitted; 0 when inactive) ---
-    named_args["UDM_MODE"] = runtime_arg_counts.udm_mode ? 1 : 0;
+    named_args["UDM_MODE"] = router_shape.udm_mode ? 1 : 0;
     named_args["LOCAL_RELAY_NUM_BUFFERS"] = this->udm_mode ? this->local_tensix_relay_num_buffers : 0;
 
     // --- Sender channel connection info addresses (always emit MAX entries) ---
@@ -1794,20 +1794,19 @@ size_t FabricEriscDatamoverBuilder::get_actual_sender_channel_count(uint32_t vc)
                                                       : config.num_used_sender_channels_per_vc[vc];
 }
 
-RouterRuntimeArgCounts FabricEriscDatamoverBuilder::get_runtime_arg_counts() const {
+RouterShape FabricEriscDatamoverBuilder::get_router_shape() const {
     const bool fabric_vc2_forwards = fabric_context_.get_builder_context().get_intermesh_vc_config().vc2_forwards;
     const bool needs_vc1 = config.num_used_receiver_channels_per_vc[1] > 0;
     const bool vc2_forwards = fabric_vc2_forwards && config.num_used_receiver_channels_per_vc[2] > 0;
     const auto& adapter = *this->receiver_channel_to_downstream_adapter;
-    // Each count is the one the kernel reads for it: MAX_NUM_SENDER_CHANNELS, NUM_DOWNSTREAM_SENDERS_VC<n>, VC1 when
-    // ACTUAL_VC1_SENDER_CHANNELS > 0, VC2 when VC2_DOWNSTREAM_EDM_SIZE is emitted, and UDM_MODE.
-    return RouterRuntimeArgCounts{
+    // Each member is emitted as the arg read_router_shape reads it from
+    return RouterShape{
         .max_sender_channels = builder_config::get_max_sender_channel_count(fabric_vc2_forwards),
         .downstreams_vc0 = adapter.get_downstream_edm_count_for_vc(0),
         .downstreams_vc1 = needs_vc1 ? adapter.get_downstream_edm_count_for_vc(1) : 0,
         .downstreams_vc2 = vc2_forwards ? adapter.get_downstream_edm_count_for_vc(2) : 0,
         .has_vc1 = this->get_actual_sender_channel_count(1) > 0,
-        .has_vc2 = vc2_forwards,
+        .vc2_forwards = vc2_forwards,
         .udm_mode = this->udm_mode,
     };
 }
@@ -1837,7 +1836,7 @@ RouterRuntimeArgValues FabricEriscDatamoverBuilder::get_runtime_arg_values() con
 }
 
 std::vector<uint32_t> FabricEriscDatamoverBuilder::get_runtime_args() const {
-    const RouterRuntimeArgCounts counts = this->get_runtime_arg_counts();
+    const RouterShape shape = this->get_router_shape();
     const RouterRuntimeArgValues values = this->get_runtime_arg_values();
     // The kernel reads N entries of each downstream block, one per connected downstream: the mask must have as many.
     const auto check_downstream_block = [](const RouterDownstreamBlockValues& block, uint32_t n, uint32_t vc) {
@@ -1849,14 +1848,14 @@ std::vector<uint32_t> FabricEriscDatamoverBuilder::get_runtime_args() const {
             std::popcount(block.mask),
             n);
     };
-    check_downstream_block(values.vc0_args, counts.downstreams_vc0, 0);
-    if (counts.has_vc1) {
-        check_downstream_block(values.vc1_args, counts.downstreams_vc1, 1);
+    check_downstream_block(values.vc0_args, shape.downstreams_vc0, 0);
+    if (shape.has_vc1) {
+        check_downstream_block(values.vc1_args, shape.downstreams_vc1, 1);
     }
-    if (counts.has_vc2) {
-        check_downstream_block(values.vc2_args, counts.downstreams_vc2, 2);
+    if (shape.vc2_forwards) {
+        check_downstream_block(values.vc2_args, shape.downstreams_vc2, 2);
     }
-    return pack_router_runtime_args(values, counts);
+    return pack_router_runtime_args(values, shape);
 }
 
 FabricEriscDatamoverBuilder FabricEriscDatamoverBuilder::build(

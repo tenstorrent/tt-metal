@@ -12,7 +12,7 @@
 // - the builder packs words from a host struct (erisc_datamover_builder.cpp, get_runtime_args)
 // - the fabric manifest labels each word
 //
-// A visitor has two functions, one for each shape a field can take. Each is given the label of its words:
+// A visitor has two functions, one for each form a field can take. Each is given the label of its words:
 //
 //   word(label, value)           // one word, held in a scalar member
 //   array(label, values, count)  // count words, values[0..count), all with this label
@@ -32,6 +32,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+
+#include "hostdevcommon/fabric_router_shape.h"
 
 namespace tt::tt_fabric {
 
@@ -59,17 +61,6 @@ enum class RouterRuntimeArg : uint8_t {
 struct RouterRuntimeArgLabel {
     RouterRuntimeArg arg;
     uint8_t vc;
-};
-
-// What sizes the walk. The builder and the kernel must agree on every field.
-struct RouterRuntimeArgCounts {
-    uint32_t max_sender_channels;  // length of each per-sender-channel block
-    uint32_t downstreams_vc0;      // N per VC: the size of that VC's downstream block (VC0's block is always packed)
-    uint32_t downstreams_vc1;
-    uint32_t downstreams_vc2;
-    bool has_vc1;   // whether VC1's downstream block is packed
-    bool has_vc2;   // whether VC2's downstream block is packed
-    bool udm_mode;  // whether the relay block is packed
 };
 
 // One VC's downstream block: the connection to the downstream routers this router forwards to on that VC. Entries are
@@ -148,32 +139,31 @@ inline __attribute__((always_inline)) void walk_router_relay_block(Visitor& visi
 template <typename Visitor>
 inline __attribute__((always_inline)) void walk_router_relay_block(Visitor& /*visit*/, RouterNoRelay& /*r*/) {}
 
-// Visits all of the router's runtime args, in the order they're packed. The counts size every block.
+// Visits all of the router's runtime args, in the order they're packed. The router's shape sizes every block.
 //
-// `Args` is a RouterRuntimeArgStorage sized at least as large as the counts.
+// `Args` is a RouterRuntimeArgStorage sized at least as large as the shape.
 template <typename Visitor, typename Args>
-inline __attribute__((always_inline)) void walk_router_runtime_args(
-    Visitor& visit, Args& a, RouterRuntimeArgCounts counts) {
+inline __attribute__((always_inline)) void walk_router_runtime_args(Visitor& visit, Args& a, RouterShape shape) {
     // The per-sender-channel connection semaphores and buffer-index semaphores.
     visit.array(
-        {RouterRuntimeArg::SENDER_CONNECTION_SEMAPHORE, 0}, a.connection_semaphores, counts.max_sender_channels);
+        {RouterRuntimeArg::SENDER_CONNECTION_SEMAPHORE, 0}, a.connection_semaphores, shape.max_sender_channels);
     visit.array(
-        {RouterRuntimeArg::SENDER_BUFFER_INDEX_SEMAPHORE, 0}, a.producer_cursors, counts.max_sender_channels);
+        {RouterRuntimeArg::SENDER_BUFFER_INDEX_SEMAPHORE, 0}, a.producer_cursors, shape.max_sender_channels);
 
-    // VC downstream blocks. Always visit VC0's downstream block, and VC1's and VC2's when counts has them.
-    walk_router_downstream_block(visit, a.vc0_args, 0, counts.downstreams_vc0);
-    if (counts.has_vc1) {
-        walk_router_downstream_block(visit, a.vc1_args, 1, counts.downstreams_vc1);
+    // VC downstream blocks. Always visit VC0's downstream block, and VC1's and VC2's when the shape has them.
+    walk_router_downstream_block(visit, a.vc0_args, 0, shape.downstreams_vc0);
+    if (shape.has_vc1) {
+        walk_router_downstream_block(visit, a.vc1_args, 1, shape.downstreams_vc1);
     }
-    if (counts.has_vc2) {
-        walk_router_downstream_block(visit, a.vc2_args, 2, counts.downstreams_vc2);
+    if (shape.vc2_forwards) {
+        walk_router_downstream_block(visit, a.vc2_args, 2, shape.downstreams_vc2);
     }
 
     // The per-sender-channel teardown semaphores.
-    visit.array({RouterRuntimeArg::TEARDOWN_SEMAPHORE, 0}, a.teardown_sems, counts.max_sender_channels);
+    visit.array({RouterRuntimeArg::TEARDOWN_SEMAPHORE, 0}, a.teardown_sems, shape.max_sender_channels);
 
     // The relay block (UDM only).
-    if (counts.udm_mode) {
+    if (shape.udm_mode) {
         walk_router_relay_block(visit, a.relay);
     }
 }

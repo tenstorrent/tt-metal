@@ -13,6 +13,7 @@
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include "tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp"
 #include <hostdevcommon/fabric_common.h>
+#include <hostdevcommon/fabric_router_shape.h>
 #include <optional>
 #include <cstdint>
 #include <vector>
@@ -498,9 +499,9 @@ public:
     // Helper for `get_compile_time_args`
     void get_telemetry_compile_time_args(uint32_t risc_id, std::unordered_map<std::string, uint32_t>& named_args) const;
 
-    // The counts that size the router's runtime args (walk_router_runtime_args), the same ones the kernel reads from
-    // its compile-time args. get_compile_time_args emits those args from this.
-    [[nodiscard]] RouterRuntimeArgCounts get_runtime_arg_counts() const;
+    // The router's shape (hostdevcommon/fabric_router_shape.h): get_compile_time_args emits it as args, the kernel
+    // reads it back from them, and it sizes the router's runtime args.
+    [[nodiscard]] RouterShape get_router_shape() const;
 
     // Every runtime-arg value, before packing. The counts say how much of each block is packed.
     [[nodiscard]] RouterRuntimeArgValues get_runtime_arg_values() const;
