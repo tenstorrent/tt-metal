@@ -30,6 +30,13 @@ serving form's trims out, skip, xg) on ONE chip as ONE trace: the time of a repl
                        the board and says how many tokens differ, and how many of them hold the token's previous
                        local row once more; it passes when the pairs are dropped.
 
+HY4_PF_CELL_CAPACITY (default 4): the dispatch buffer's capacity factor, rows = factor x S + 2016 (never more than
+the 8 picks a token: tt/hy4/shared_experts.py buffer_rows). The cases of test_sliced_cell are the same at every
+factor (the stand-in's rows past the buffer of factor 4 are drawn behind the others), so the saved runs hold. With 8
+the column of test_sliced_cell_overfull FITS: no pair is without a row, the weighted sum must then equal the second
+run's in every bit and the test PASSES (its lines say "OVERFULL at 4 x, fits here" and "0 pairs of 0 tokens"). At
+every factor the second run is also held to the host's sum over the pairs that have a row (torch, PCC > 0.999).
+
 Each program's circular buffers (the sum of the descriptor's buffer sizes, bytes a core) are logged where the program
 is handed to the device, on the mock too.
 The saved runs (``<HY4_PF_CELL_GOLDEN>/sliced_cell_S<S>_<case>.pt``) are written only with HY4_PF_CELL_SAVE=1.
@@ -50,7 +57,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tt.hy4.shared_experts import TtSlicedRoutedExperts
+from models.demos.deepseek_v3_d_p.tt.hy4.shared_experts import TtSlicedRoutedExperts, buffer_rows
 
 MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))
 TOKENS = [int(v) for v in os.environ.get("HY4_PF_CELL_TOKENS", "1024,4096").split(",") if v]
@@ -58,6 +65,7 @@ REPLAYS = int(os.environ.get("HY4_PF_CELL_REPLAYS", "50"))
 SAMPLES = int(os.environ.get("HY4_PF_CELL_SAMPLES", "9"))
 GOLDEN = os.environ.get("HY4_PF_CELL_GOLDEN", "")
 SAVE = os.environ.get("HY4_PF_CELL_SAVE", "0") == "1"
+CAPACITY = int(os.environ.get("HY4_PF_CELL_CAPACITY", "4"))  # the dispatch buffer's capacity factor
 SP, E, LOCAL, K, H = 8, 256, 64, 8, 6144  # source chunks, experts, a chip's, picks a token, hidden
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 
@@ -66,11 +74,14 @@ def host_case(S, seed, overfull=False):
     """Picks, weights and x of S tokens; the chip's experts 0 .. 63: counts, region offsets, the offsets per source
     chunk (offset_cumsum's), every pair's row in the dispatch buffer (``cap`` = none); y: a stand-in for the routed
     op's output [cap, H] (BFP8 on the device). ``overfull``: the chip's experts get most of every token's picks, more
-    pairs than the buffer has rows: the counts and offsets are whole all the same (offset_cumsum knows no cap), a
-    pair whose row would be at or past ``cap`` has none (shared_index.cpp)."""
+    pairs than a buffer of capacity factor 4 has rows: the counts and offsets are whole all the same (offset_cumsum
+    knows no cap), a pair whose row would be at or past ``cap`` has none (shared_index.cpp). ``cap`` is the buffer of
+    HY4_PF_CELL_CAPACITY; every random draw is the one of factor 4 (y's rows past that buffer are drawn last)."""
     g = torch.Generator().manual_seed(seed)
     chunk = S // SP
-    cap = -(-(4 * S + 32 * (LOCAL - 1)) // 32) * 32
+    cap4 = -(-(4 * S + 32 * (LOCAL - 1)) // 32) * 32
+    cap = buffer_rows(S, CAPACITY, LOCAL, K)
+    assert cap >= cap4 or CAPACITY < 4, (cap, cap4)
     weight = torch.rand(E, generator=g) ** 2 + 0.05
     if overfull:
         weight[LOCAL:] *= 0.1
@@ -85,7 +96,7 @@ def host_case(S, seed, overfull=False):
         per_chunk[:, e] = at + torch.cumsum(hist[:, e], 0) - hist[:, e]
         in_use[at : at + int(counts[e])] = True  # (a slice past the end selects nothing)
         at += -(-int(counts[e]) // 32) * 32
-    assert (at > cap) if overfull else (at <= cap), (at, cap)
+    assert (at > cap4) if overfull else (at <= min(cap, cap4)), (at, cap, cap4)
     index = torch.full((S, K), cap, dtype=torch.long)
     for r in range(SP):
         ctr = per_chunk[r].clone()
@@ -99,7 +110,10 @@ def host_case(S, seed, overfull=False):
         torch.bfloat16
     )
     w = torch.rand(S, K, generator=g).to(torch.bfloat16)
-    y = torch.randn(cap, H, generator=g) * 0.5
+    y = torch.randn(cap4, H, generator=g) * 0.5
+    if cap > cap4:
+        y = torch.cat([y, torch.randn(cap - cap4, H, generator=g) * 0.5])
+    y = y[:cap]
     mask = torch.full((E + 1,), -1, dtype=torch.int32)
     mask[:LOCAL] = 0
     return dict(
@@ -188,10 +202,11 @@ def _log_buffers(op, label):
 def _overfull_size(device, S):
     """One overfull column at S tokens, eager: (the hard checks passed, tokens with a pair that has no row, tokens
     whose weighted sum differs from the run with those pairs' weights zeroed, of them the tokens that hold the
-    token's previous local row once more)."""
+    token's previous local row once more, whether the column overflows the buffer of HY4_PF_CELL_CAPACITY)."""
     c = host_case(S, seed=7 * S + 5, overfull=True)
     cap = c["cap"]
-    label = f"[1 chip, {S} tokens, buffer {cap} rows, OVERFULL]"
+    full = c["used"] > cap  # (with HY4_PF_CELL_CAPACITY = the picks a token the column fits)
+    label = f"[1 chip, {S} tokens, buffer {cap} rows, OVERFULL{'' if full else ' at 4 x, fits here'}]"
     op = object.__new__(TtSlicedRoutedExperts)
     op.mesh_device, op.sp, op.local, op.topk, op.chunk, op.tokens, op.emb_dim = device, SP, LOCAL, K, S // SP, S, H
     op.num_routed_experts, op.cap = E, cap
@@ -200,7 +215,10 @@ def _overfull_size(device, S):
     op.grid = (grid.x, grid.y)
     local = c["picks"] < LOCAL
     no_row = local & (c["index"] == cap)
-    assert TtSlicedRoutedExperts.overflows(c["picks"], cap, LOCAL) == [(0, c["used"])], "the host's check of the picks"
+    assert TtSlicedRoutedExperts.overflows(c["picks"], cap, LOCAL) == (
+        [(0, c["used"])] if full else []
+    ), "the host's check of the picks"
+    assert bool(no_row.any()) == full, (int(no_row.sum()), c["used"], cap)
     logger.info(
         f"HY4_PF_CELL {label}: {c['pairs']} pairs local ({c['pairs'] / S:.2f} S), their regions need {c['used']} rows; "
         f"{int(no_row.sum())} pairs of {int(no_row.any(dim=1).sum())} tokens have no row"
@@ -228,7 +246,7 @@ def _overfull_size(device, S):
         for t in outs + (idx_rm, w_rm, offsets, x_tiles, y, counts, regions, mask, op.local_ids):
             ttnn.deallocate(t)
         logger.info(f"HY4_PF_CELL {label}: the four programs compiled and placed on the mock")
-        return True, 0, 0, 0
+        return True, 0, 0, 0, full
     row_index, buffer, y_rm, part = outs
     y_stock = ttnn.untilize(y, memory_config=DRAM)
     want_y = ttnn.to_torch(y_stock).float().reshape(cap, H)
@@ -250,6 +268,12 @@ def _overfull_size(device, S):
     dropped = ttnn.to_torch(outs[3]).float().reshape(S, H)
     for t in outs + (idx_rm, w_rm, offsets, x_tiles, y, counts, regions, mask, op.local_ids):
         ttnn.deallocate(t)
+    # the second run against the host's sum over the pairs that have a row (torch, the device's untilized rows)
+    want = torch.zeros(S, H)
+    for k in range(K):
+        sel = has_row[:, k]
+        want[sel] += c["w"][sel, k].float()[:, None] * y_rows[c["index"][sel, k]]
+    pcc = float(torch.corrcoef(torch.stack([dropped.flatten(), want.flatten()]))[0, 1])
     differ = (got != dropped).any(dim=1)
     outside = int((differ & ~no_row.any(dim=1)).sum())  # (a token whose pairs all have rows must not differ)
     # of the tokens that differ: the ones whose surplus is their previous local row once more for every pair without
@@ -272,13 +296,15 @@ def _overfull_size(device, S):
         f"stock untilize's; weighted sum: {int(differ.sum())} of {S} tokens differ in a bit from the run with the "
         f"weights of the pairs without a row zeroed ({int(no_row.any(dim=1).sum())} tokens have such a pair; "
         f"{outside} of the differing tokens have none); {again} of them hold the token's previous local row once more "
-        f"(within 5 %); largest difference {float((got - dropped).abs().max()):.4f}"
+        f"(within 5 %); largest difference {float((got - dropped).abs().max()):.4f}; the second run against the "
+        f"host's sum over the pairs with a row: PCC {pcc:.6f}"
     )
     return (
-        wrong == 0 and bad_x == 0 and bad_y == 0 and outside == 0,
+        wrong == 0 and bad_x == 0 and bad_y == 0 and outside == 0 and pcc > 0.999,
         int(no_row.any(dim=1).sum()),
         int(differ.sum()),
         again,
+        full,
     )
 
 
@@ -446,14 +472,17 @@ def test_sliced_cell(device):
 def test_sliced_cell_overfull(device):
     """ONE column with more pairs than the dispatch buffer holds (the module docstring): pins what the sliced path's
     chip-local programs and the row-indexed post_combine_reduce do with the pairs past the buffer."""
-    ok, differing = True, 0
+    ok, differing, fits = True, 0, True
     for S in TOKENS:
-        hard, affected, differ, _ = _overfull_size(device, S)
-        ok = ok and hard and (MOCK or affected > 0)
+        hard, affected, differ, _, full = _overfull_size(device, S)
+        ok = ok and hard and (MOCK or (affected > 0) == full)
+        fits = fits and (MOCK or full or differ == 0)
         differing += differ
     if MOCK:
         return
     assert ok, "an overfull column: the row index, the gathered rows or the untilized rows are not the reference's"
+    # a buffer that holds every pair: the two runs are the same computation, nothing may differ
+    assert fits, f"the column fits the buffer (capacity factor {CAPACITY}) and {differing} tokens' weighted sums differ"
     if differing:
         pytest.xfail(
             f"{differing} tokens with a pair past the dispatch buffer do not have that pair DROPPED: "

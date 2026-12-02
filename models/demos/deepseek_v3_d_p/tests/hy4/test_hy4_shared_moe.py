@@ -17,6 +17,10 @@ a trace's replay, must be the FIRST form's eager output in every bit (the trims 
 program runs the op's arithmetic; a form that needs another build, ``xidx`` / ``fused``, is held to a PCC instead).
 The golden prompt's picks must fit the dispatch buffer of the capacity factor under test (``HY4_SHARE_CAPACITY``, 4):
 the host counts them before anything runs; an overfull column is tests/hy4/test_hy4_sliced_cell.py's case.
+``HY4_SHARE_CAPACITY_ALSO`` (e.g. ``4`` beside ``HY4_SHARE_CAPACITY=8``): one more sliced layer a factor named, on
+the same shared tensors in the same session; every form's output of such a layer, eager and replayed, must be the
+first sliced layer's output of that form in every bit (the buffer's size changes no value while nothing overflows),
+and its times are logged beside the others.
 Timed: each layer's forward (wall, launch to synchronize, program cache warm, ``HY4_SHARE_REPEATS`` runs), and with
 ``HY4_SHARED_STAGE_TIMES=1`` the sliced path's stages.
 
@@ -62,6 +66,8 @@ VARIANTS = [
     for item in os.environ.get("HY4_SHARE_VARIANTS", "1:0,1:0:out+skip+xg+unit").split(",")
 ]
 CAPACITY = int(os.environ.get("HY4_SHARE_CAPACITY", "4"))
+# more sliced layers in the same session, one a capacity factor named here, each held to the first one's outputs
+CAPACITY_ALSO = [int(v) for v in os.environ.get("HY4_SHARE_CAPACITY_ALSO", "").split(",") if v]
 INEXACT = {"xidx", "fused"}  # trims of another build: not held to the reference bit for bit
 TRACE_REPLAYS = int(os.environ.get("HY4_SHARE_TRACE_REPLAYS", "10"))
 
@@ -84,7 +90,7 @@ def shared_tensors(mesh_device, gate_up, down):
     return SharedExpertTensors(to_mesh(shards["gate_up"]), to_mesh(shards["down"]), routed=gate_up.shape[0] // 4)
 
 
-def build(mesh_device, device_params, sp_axis, w, S, H, cache, layer, shared=None, capacity=2):
+def build(mesh_device, device_params, sp_axis, w, S, H, cache, layer, shared=None, capacity=2, sliced_capacity=None):
     sp = mesh_device.shape[sp_axis]
     mesh_config = extract_mesh_config(mesh_device, sp_axis)
     experts_per_chip, metadata_len, max_buffer, max_per_expert = compute_constants(
@@ -136,7 +142,7 @@ def build(mesh_device, device_params, sp_axis, w, S, H, cache, layer, shared=Non
         sp_axis=sp_axis,
         shared_expert_2d_tp=True,
         hy4_shared_experts=shared,
-        hy4_shared_capacity_factor=CAPACITY,
+        hy4_shared_capacity_factor=CAPACITY if sliced_capacity is None else sliced_capacity,
     )
 
 
@@ -203,10 +209,11 @@ def test_hy4_sliced_moe(mesh_device, device_params, sp_axis):
         f"busiest expert {int(counts.max())}"
     )
     # the picks must fit the dispatch buffer: a pair past it is not dropped cleanly (tt/hy4/shared_experts.py "cap")
-    rows = buffer_rows(S, CAPACITY, CFG.NUM_ROUTED_EXPERTS // 4, CFG.NUM_EXPERTS_PER_TOKEN)
+    least = min([CAPACITY] + CAPACITY_ALSO)
+    rows = buffer_rows(S, least, CFG.NUM_ROUTED_EXPERTS // 4, CFG.NUM_EXPERTS_PER_TOKEN)
     over = TtSlicedRoutedExperts.overflows(picks, rows, CFG.NUM_ROUTED_EXPERTS // 4)
     assert not over, (
-        f"capacity factor {CAPACITY}: the dispatch buffer has {rows} rows and the golden picks need (column, rows) "
+        f"capacity factor {least}: the dispatch buffer has {rows} rows and the golden picks need (column, rows) "
         f"{over}: this test compares outputs, an overfull column is test_hy4_sliced_cell.py's case"
     )
     cache = base.CACHE_ROOT / f"layer{layer}_bfp4_{mesh_device.shape[0]}x{mesh_device.shape[1]}_sp{sp_axis}"
@@ -225,6 +232,12 @@ def test_hy4_sliced_moe(mesh_device, device_params, sp_axis):
         layers["whole"] = build(mesh_device, device_params, sp_axis, w, S, H, cache, layer)
         free.append(dram_free())
         layers = {"whole": layers["whole"], "sliced": layers["sliced"]}
+    also = {}
+    for factor in CAPACITY_ALSO:  # (after the DRAM line's layers: the same shared tensors, a buffer of another size)
+        also[f"sliced, capacity {factor}"] = build(
+            mesh_device, device_params, sp_axis, w, S, H, cache, layer, shared=shared, sliced_capacity=factor
+        )
+    layers.update(also)
     logger.info(
         f"HY4_G50S DRAM a chip, layer {layer}: the shared tensors (64 routed entries: gate | up and down) "
         f"{free[0] - free[1]:.1f} MB; the sliced layer's own tensors (gate, shared expert, tables) "
@@ -233,7 +246,7 @@ def test_hy4_sliced_moe(mesh_device, device_params, sp_axis):
     )
     del w
 
-    got, ms = {}, {}
+    got, ms, outputs = {}, {}, {}  # outputs: {layer name: {variant: {"eager" | "replay": the final output}}}
     for name, moe in layers.items():
         out, inter = moe(base._upload(x, mesh_device, sp_axis), return_intermediates=True)
         ttnn.synchronize_device(mesh_device)
@@ -295,6 +308,7 @@ def test_hy4_sliced_moe(mesh_device, device_params, sp_axis):
             )
             ms[label] = times
             if variant is not None:
+                outputs.setdefault(name, {})[variant] = {"eager": last}
                 if reference is None:
                     reference = (label, last, not INEXACT & set(variant[2].split(",")))
                 else:
@@ -308,6 +322,7 @@ def test_hy4_sliced_moe(mesh_device, device_params, sp_axis):
                 replayed = base._download(t_out, mesh_device, sp_axis)
                 same = base._pcc(got[name]["final"], replayed)
                 if variant is not None:
+                    outputs[name][variant]["replay"] = replayed
                     held(label, variant, "the trace's replay", replayed)
                 logger.info(
                     f"HY4_G50S {label} layer {layer}: forward as a trace {t_ms:.2f} ms a replay ({TRACE_REPLAYS} "
@@ -321,6 +336,21 @@ def test_hy4_sliced_moe(mesh_device, device_params, sp_axis):
         return
     for name in got:
         assert base._pcc(r_routed + r_shared, got[name]["final"]) >= base.MOE_PCC, name
+    # a sliced layer of another capacity factor: every form's output is the first sliced layer's in every bit
+    unequal = []
+    for name in also:
+        for variant, mine in outputs.get(name, {}).items():
+            for what, value in mine.items():
+                first = outputs["sliced"][variant][what]
+                differ = int((first != value).sum())
+                logger.info(
+                    f"HY4_G50S capacity: {name}, trims {variant[2] or 'none'}, {what}, layer {layer}, {S} rows: "
+                    f"{differ} of {value.numel()} values differ in a bit from the sliced layer of capacity {CAPACITY} "
+                    f"({int((first != value).any(dim=1).sum())} of {value.shape[0]} tokens)"
+                )
+                if differ and not INEXACT & set(variant[2].split(",")):
+                    unequal.append((name, variant[2], what, differ))
+    assert not unequal, f"the dispatch buffer's size changed values: {unequal}"
     if "whole" in got:
         logger.info(
             f"HY4_G50S sliced against whole, layer {layer}: PCC routed "
