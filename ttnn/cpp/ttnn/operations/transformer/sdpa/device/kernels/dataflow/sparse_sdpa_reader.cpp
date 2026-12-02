@@ -58,7 +58,8 @@ FORCE_INLINE void send_gather_request(experimental::CB& cb, gather::Message mess
     cb.push_back(1);
 }
 
-void kernel_main() {
+// Os: the staging prologue and segment control are cold; the gather (gather_group) is O2.
+__attribute__((optimize("Os"))) void kernel_main() {
     constexpr uint32_t H = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::H);
     constexpr uint32_t S = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::S);
     constexpr uint32_t topk = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::TOPK);
@@ -138,8 +139,41 @@ void kernel_main() {
     const uint32_t idx_l1 = idx_cb.get_write_ptr();
     volatile tt_l1_ptr uint32_t* idx_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1);
 
-    if constexpr (fused_dequant) {
-        sparse_sdpa::Pow2ScaleTable::init();
+    // Segments: [HEAD (split-K)] FULL tokens [TAIL (split-K)]; without split-K only FULL tokens.
+    const uint32_t head_segs = head_c0 != 0 ? 1u : 0u;
+    const uint32_t n_segs = head_segs + tok_count + (tail_c1 != 0 ? 1u : 0u);
+    bool have_idx = false;   // the first segment's index row is in idx_cb
+    bool preloaded = false;  // ... and its control message went out; its Q is read during the staging
+    // Out-of-line helpers shared by the staging preload and the segment loop (the kernel text is near its limit).
+    // Rows [0, rows) of token tok's 32-head Q block h0 -> cb_q_rm's write block (issued, not waited for).
+    const auto issue_q_rows = [&](uint32_t tok, uint32_t h0, uint32_t rows) __attribute__((noinline)) {
+        for (uint32_t r = 0; r < rows; ++r) {
+            noc.async_read(q, q_cb, q_row_bytes, {.page_id = (h0 + r) * S + tok}, {.offset_bytes = r * q_row_bytes});
+        }
+    };
+    const auto read_idx_row = [&](uint32_t tok) __attribute__((noinline)) {
+        noc.async_read(idx, idx_cb, idx_row_bytes, {.page_id = tok}, {.offset_bytes = 0});
+        noc.async_read_barrier();
+    };
+    // Hand the segment's active chunk count + valid-key count to compute (it can't issue DRAM reads to derive them);
+    // nv lets compute place the boundary mask (which key tiles of the last chunk to -inf).
+    const auto push_ctrl = [&](uint32_t n_seg, uint32_t nv, uint32_t c_lo, uint32_t kind) __attribute__((noinline)) {
+        ctrl_cb.reserve_back(1);
+        volatile tt_l1_ptr uint32_t* cp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ctrl_cb.get_write_ptr());
+        cp[sparse_sdpa::control_message::ACTIVE_CHUNKS] = n_seg;
+        cp[sparse_sdpa::control_message::VALID_KEYS] = nv;
+        cp[sparse_sdpa::control_message::CHUNK_BASE] = c_lo;
+        cp[sparse_sdpa::control_message::SEG_KIND] = kind;
+        ctrl_cb.push_back(1);
+    };
+    // The fused dequant's scale table is built off the staging prologue's critical path.
+    const auto init_scale_table = [&]() __attribute__((always_inline)) {
+        if constexpr (fused_dequant) {
+            sparse_sdpa::Pow2ScaleTable::init();
+        }
+    };
+    if constexpr (!staging) {
+        init_scale_table();
     }
     // KV staging (kv_stage, sparse_sdpa_common.hpp): post samples, take core 0's plan, copy, wait for LIVE.
     constexpr uint32_t stage_run = sparse_sdpa::kv_stage::run_rows(block_cyclic, bc_chunk_local, stage_num_banks);
@@ -158,7 +192,6 @@ void kernel_main() {
         volatile tt_l1_ptr uint16_t* list = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(list_l1);
         stage.slots = meta + ks::meta_bytes(stage_num_cores);
         stage.xy = reinterpret_cast<const uint32_t*>(get_common_arg_addr(stage_xy_arg));
-        stage.init_coords();
         const uint32_t* rect = stage.xy + stage_num_cores;
         const uint64_t core0 = get_noc_addr(stage.xy[0] & 0xffffu, stage.xy[0] >> 16, 0);
         uint64_t owner_noc[G];
@@ -227,7 +260,67 @@ void kernel_main() {
             }
             sparse_sdpa::broadcast_value<stage_num_cores>(plan_l1, Layout::STAGED + ks::PLAN_BASE, stage.xy, rect);
         }
+        // While the plan completes: the tables, then the first segment's index row, control message and first Q
+        // block (compute tilizes it meanwhile); the rest of Q is read between the copy's reads.
+        uint32_t q_h0 = 0;
+        bool q_pending = false;  // a Q block is reserved and its reads issued (untagged)
+        const auto q_step = [&]() __attribute__((noinline)) {
+            if (q_pending) {
+                return;
+            }
+            if (preloaded && q_h0 < H && q_cb.pages_reservable_at_back(tt::constants::TILE_HEIGHT)) {
+                q_cb.reserve_back(tt::constants::TILE_HEIGHT);
+                noc_async_read_set_trid(0);
+                issue_q_rows(tok_start - head_segs, q_h0, tt::constants::TILE_HEIGHT);
+                q_h0 += tt::constants::TILE_HEIGHT;
+                q_pending = true;
+            }
+        };
+        const auto land_q = [&]() __attribute__((noinline)) {
+            if (q_pending) {
+                noc.async_read_barrier();
+                q_cb.push_back(tt::constants::TILE_HEIGHT);
+                q_pending = false;
+            }
+        };
+        const auto preload = [&]() __attribute__((noinline)) {
+            init_scale_table();
+            stage.init_coords();
+            if (n_segs > 0) {
+                read_idx_row(tok_start - head_segs);
+                have_idx = true;
+                const uint32_t nv = count_valid_keys<topk>(idx_ptr);
+                const uint32_t n_active = (nv + k_chunk - 1) / k_chunk;
+                const uint32_t c_lo = head_segs != 0 ? head_c0 : 0u;
+                const uint32_t c_hi = head_segs != 0 || tok_count > 0 ? n_chunks : tail_c1;
+                const uint32_t seg_hi = c_hi < n_active ? c_hi : n_active;
+                if (seg_hi > c_lo) {  // an empty HEAD goes through the segment loop
+                    push_ctrl(
+                        seg_hi - c_lo,
+                        nv,
+                        c_lo,
+                        head_segs != 0 ? sparse_sdpa::seg_kind::HEAD
+                                       : (tok_count > 0 ? sparse_sdpa::seg_kind::FULL : sparse_sdpa::seg_kind::TAIL));
+                    preloaded = true;
+                    q_step();
+                    land_q();
+                }
+            }
+        };
+        const auto finish_preload = [&]() __attribute__((noinline)) {
+            land_q();
+            while (preloaded && q_h0 < H) {
+                q_step();
+                land_q();
+            }
+        };
+        if (core != 0) {
+            preload();
+        }
         sparse_sdpa::wait_sem_at_least(plan_l1, ks::PLAN_BASE);
+        if (core == 0) {
+            preload();  // after its broadcasts
+        }
         const uint32_t staged = sparse_sdpa::sem_value(plan_l1) - ks::PLAN_BASE;
         if (staged > 0) {  // nothing staged skips the copy and its handshake
             invalidate_l1_cache();
@@ -239,15 +332,19 @@ void kernel_main() {
                 bc_shard_stride_gap,
                 bc_slab_stride_gap,
                 stage_num_cores,
-                Layout>(stage, kv, kv_batch_page_offset, list, staged, core, 0);
+                Layout>(stage, kv, kv_batch_page_offset, list, staged, core, 0, [&]() { q_step(); });
+            land_q();  // the copy's barrier covered its reads
             sparse_sdpa::wait_sem_at_least(get_semaphore(ks::WRITER_SEMAPHORE_ID), 1);
             noc_semaphore_inc(core0 | staged_sem, 1);
+            finish_preload();
             const uint32_t live_l1 = get_semaphore(ks::LIVE_SEMAPHORE_ID);
             if (core == 0) {
                 sparse_sdpa::wait_sem_at_least(staged_sem, 2 * G + stage_num_cores);
                 sparse_sdpa::broadcast_value<stage_num_cores>(live_l1, 1, stage.xy, rect);
             }
             sparse_sdpa::wait_sem_at_least(live_l1, 1);
+        } else {
+            finish_preload();
         }
         if (core == 0) {
             noc_async_write_barrier();  // the plan and LIVE broadcasts
@@ -255,9 +352,6 @@ void kernel_main() {
         stage.rows = staged * ks::BLOCK;
     }
 
-    // Segments: [HEAD (split-K)] FULL tokens [TAIL (split-K)]; without split-K only FULL tokens.
-    const uint32_t head_segs = head_c0 != 0 ? 1u : 0u;
-    const uint32_t n_segs = head_segs + tok_count + (tail_c1 != 0 ? 1u : 0u);
     bool first_q = true;  // this core's first Q fetch (see the Q loop)
     for (uint32_t seg = 0; seg < n_segs; ++seg) {
         uint32_t tok, c_lo, c_hi, kind;
@@ -269,9 +363,11 @@ void kernel_main() {
             c_hi = f < tok_count ? n_chunks : tail_c1;
             kind = f < tok_count ? sparse_sdpa::seg_kind::FULL : sparse_sdpa::seg_kind::TAIL;
         }
-        // indices row for this token (page = tok) -> idx_cb scratch
-        noc.async_read(idx, idx_cb, idx_row_bytes, {.page_id = tok}, {.offset_bytes = 0});
-        noc.async_read_barrier();
+        // indices row for this token (page = tok) -> idx_cb scratch (the staging read the first one)
+        if (seg != 0 || !have_idx) {
+            read_idx_row(tok);
+        }
+        const bool pre = seg == 0 && preloaded;  // control message and Q already sent
 
         // nv = valid-key count; only ceil(nv/k_chunk) chunks are active.
         const uint32_t nv = count_valid_keys<topk>(idx_ptr);
@@ -281,15 +377,9 @@ void kernel_main() {
 
         // hand the active chunk count + valid-key count to compute (it can't issue DRAM reads to derive
         // them). nv lets compute place the boundary mask (which key tiles of the last chunk to -inf).
-        ctrl_cb.reserve_back(1);
-        {
-            volatile tt_l1_ptr uint32_t* cp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ctrl_cb.get_write_ptr());
-            cp[sparse_sdpa::control_message::ACTIVE_CHUNKS] = n_seg;
-            cp[sparse_sdpa::control_message::VALID_KEYS] = nv;
-            cp[sparse_sdpa::control_message::CHUNK_BASE] = c_lo;
-            cp[sparse_sdpa::control_message::SEG_KIND] = kind;
+        if (!pre) {
+            push_ctrl(n_seg, nv, c_lo, kind);
         }
-        ctrl_cb.push_back(1);
 
         if (n_seg == 0) {
             // Empty HEAD: tell the writer (it signals core i-1 that there is nothing to merge).
@@ -298,7 +388,7 @@ void kernel_main() {
         }
         // One gather group (gather_slabs 32-row slabs) of chunk `chunk`. solo: this reader gathers every row itself
         // and the writer is not asked (it may still be writing the previous token's output).
-        auto gather_group = [&](uint32_t chunk, uint32_t row_tile, bool solo) {
+        auto gather_group = [&](uint32_t chunk, uint32_t row_tile, bool solo) __attribute__((noinline, optimize("O2"))) {
             const uint32_t base = chunk * k_chunk;
             const uint32_t valid = (nv - base) < k_chunk ? (nv - base) : k_chunk;  // (0, k_chunk]
             constexpr uint32_t row_tiles = k_chunk / tt::constants::TILE_HEIGHT;
@@ -399,15 +489,12 @@ void kernel_main() {
         const bool split_q = first_q;
         first_q = false;
         const uint32_t q_rows_here = split_q ? tt::constants::TILE_HEIGHT / 2 : tt::constants::TILE_HEIGHT;
-        for (uint32_t h0 = 0; h0 < H; h0 += tt::constants::TILE_HEIGHT) {
+        for (uint32_t h0 = pre ? H : 0; h0 < H; h0 += tt::constants::TILE_HEIGHT) {
             q_cb.reserve_back(tt::constants::TILE_HEIGHT);
             if (split_q) {
                 send_gather_request(kreq_cb, {.kind = gather::Q, .base = h0, .dst_l1 = q_cb.get_write_ptr()});
             }
-            for (uint32_t r = 0; r < q_rows_here; ++r) {
-                noc.async_read(
-                    q, q_cb, q_row_bytes, {.page_id = (h0 + r) * S + tok}, {.offset_bytes = r * q_row_bytes});
-            }
+            issue_q_rows(tok, h0, q_rows_here);
             noc.async_read_barrier();
             if (split_q) {
                 kack_cb.wait_front(1);

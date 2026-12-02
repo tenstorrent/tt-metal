@@ -130,9 +130,45 @@ FORCE_INLINE void scatter_packed_scales(
     uint32_t row_end,
     uint32_t packed_row_bytes,
     uint32_t latent_row_bytes) {
-    for (uint32_t row = row_begin; row < row_end; ++row) {
-        scatter_packed_row<ScaleBlocks, FusedDequant>(
-            packed_l1, scale_tiles_l1, row, packed_row_bytes, latent_row_bytes);
+    if constexpr (FusedDequant) {
+        // scatter_packed_row with stepped addresses: within a face, the rows' column 0 are FACE_WIDTH elements apart.
+        const uint32_t* src =
+            reinterpret_cast<const uint32_t*>(packed_l1 + row_begin * packed_row_bytes + latent_row_bytes);
+        const uint32_t src_step = packed_row_bytes / sizeof(uint32_t);
+        uint32_t row = row_begin;
+        while (row < row_end) {
+            const uint32_t face_end = (row | (tt::constants::FACE_HEIGHT - 1)) + 1;
+            const uint32_t run_end = face_end < row_end ? face_end : row_end;
+            volatile tt_l1_ptr uint16_t* dst =
+                reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scale_tiles_l1) + scale_row_offset<ScaleBlocks>(row);
+            for (; row < run_end; ++row) {
+                uint32_t words[ScaleBlocks];
+                uint32_t mantissas = 0;
+#pragma GCC unroll 8
+                for (uint32_t block = 0; block < ScaleBlocks; ++block) {
+                    words[block] = src[block];
+                    mantissas |= words[block];
+                }
+                if ((mantissas & 0x7fffffu) == 0) [[likely]] {
+#pragma GCC unroll 8
+                    for (uint32_t block = 0; block < ScaleBlocks; ++block) {
+                        dst[block * tt::constants::TILE_HW] = Pow2ScaleTable::fp16[(words[block] >> 23) & 0xffu];
+                    }
+                } else {
+#pragma GCC unroll 8
+                    for (uint32_t block = 0; block < ScaleBlocks; ++block) {
+                        dst[block * tt::constants::TILE_HW] = fused_dequant_fp16_scale_fast(words[block]);
+                    }
+                }
+                dst += tt::constants::FACE_WIDTH;
+                src += src_step;
+            }
+        }
+    } else {
+        for (uint32_t row = row_begin; row < row_end; ++row) {
+            scatter_packed_row<ScaleBlocks, FusedDequant>(
+                packed_l1, scale_tiles_l1, row, packed_row_bytes, latent_row_bytes);
+        }
     }
 }
 
@@ -604,6 +640,7 @@ struct BlockPlan {
 };
 
 // Copy this core's runs of the staged blocks (parity: reader 0, writer 1), one read per run, RUN_COPY_RING in flight.
+// after_issue() runs after each read is issued; reads it issues (untagged: it sets trid 0) land by the return.
 template <
     bool BlockCyclic,
     uint32_t ChunkLocal,
@@ -613,7 +650,8 @@ template <
     uint32_t NumCores,
     typename Layout,
     typename Stage,
-    typename Accessor>
+    typename Accessor,
+    typename AfterIssue>
 FORCE_INLINE void stage_copy_runs(
     const Stage& stage,
     const Accessor& kv,
@@ -621,7 +659,8 @@ FORCE_INLINE void stage_copy_runs(
     const volatile tt_l1_ptr uint16_t* list,
     uint32_t staged,
     uint32_t core,
-    uint32_t parity) {
+    uint32_t parity,
+    AfterIssue&& after_issue) {
     constexpr uint32_t RUN = Stage::RUN, GROUP = Stage::GROUP, D = tuning::RUN_COPY_RING;
     constexpr uint32_t NumBanks = GROUP / RUN;
     const uint32_t runs = staged * kv_stage::BLOCK / RUN;
@@ -644,6 +683,7 @@ FORCE_INLINE void stage_copy_runs(
             tt::block_cyclic::logical_to_physical_page<BlockCyclic, ChunkLocal, Sp, ShardStrideGap, SlabStrideGap>(n);
         noc_async_read(
             kv.get_noc_addr(page_offset + page), stage.slots + lu * RUN * Stage::SLOT_BYTES, RUN * Stage::SLOT_BYTES);
+        after_issue();
     }
     noc_async_read_set_trid(0);
     noc_async_read_barrier();

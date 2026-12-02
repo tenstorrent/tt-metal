@@ -242,7 +242,7 @@ void kernel_main() {
                 bc_shard_stride_gap,
                 bc_slab_stride_gap,
                 stage_num_cores,
-                Layout>(stage, kv, kv_batch_page_offset, list, staged, core, 1);
+                Layout>(stage, kv, kv_batch_page_offset, list, staged, core, 1, []() {});
             sparse_sdpa::set_local_sem(ks::WRITER_SEMAPHORE_ID, 1);
         }
         stage.rows = staged * ks::BLOCK;
