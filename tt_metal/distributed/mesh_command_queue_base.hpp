@@ -154,6 +154,8 @@ private:
         const tt::tt_metal::DistributedHostBuffer& host_buffer,
         bool blocking,
         const tt::tt_metal::CoreRangeSet& logical_core_filter);
+    // Records completion events for, and drains, the workloads it holds for this queue.
+    friend class MeshDeviceImpl;
 
 public:
     MeshCommandQueueBase(
@@ -241,6 +243,10 @@ public:
     virtual void finish_and_reset_in_use() {}
     // Rethrows an exception stored by the completion-queue reader thread, if any.
     virtual void throw_if_reader_failed() {}
+    // Whether the work that `event`, recorded on this queue, follows has finished. Does not wait. EventQuery by
+    // default; slow dispatch, where EventQuery reports every event as completed, answers from the work it has waited
+    // for.
+    virtual bool event_completed(const MeshEvent& event);
 };
 
 }  // namespace tt::tt_metal::distributed

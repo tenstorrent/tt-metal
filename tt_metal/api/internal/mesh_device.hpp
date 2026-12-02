@@ -16,6 +16,7 @@ class IDevice;
 namespace tt::tt_metal::distributed {
 class MeshCommandQueue;
 class MeshDevice;
+class MeshWorkload;
 }  // namespace tt::tt_metal::distributed
 
 namespace tt::tt_metal::program_cache::detail {
@@ -31,16 +32,23 @@ IDevice* get_device(const distributed::MeshDevice& mesh_device, const distribute
 // Returns the IDevice with physical id `physical_device_id`. Throws if it is not in the mesh or is remote.
 IDevice* get_device(const distributed::MeshDevice& mesh_device, ChipId physical_device_id);
 
-// Holds `workload`, just enqueued to `mesh_cq` but not in the program cache (for example because the cache is
-// disabled), until the device has finished it: the host must keep everything its program factory allocated for it
-// (GlobalSemaphores, buffers, op-owned tensors, kernel binaries) until then. It is released by the first
-// release_completed_workloads for `mesh_cq` after the device has finished it; every finish() of `mesh_cq` calls that.
+// Holds `owner`, which owns `workload`, just enqueued to `mesh_cq` but not in the program cache (for example because
+// the cache is disabled), until the device has finished `workload`: the host must keep everything its program factory
+// allocated for it (GlobalSemaphores, buffers, op-owned tensors, kernel binaries) until then.
+//
+// Its completion is recorded on `mesh_cq` right before `mesh_cq` next enqueues a workload on the same sub-device, whose
+// go signal already waits for it, so holding never delays work on other sub-devices. It is then released by the first
+// release_completed_workloads for `mesh_cq` after it has finished. A finish() of `mesh_cq` that covers its sub-device
+// releases it too. On a mesh that spans several hosts, which allocate in lockstep, only finish() releases, so every
+// host frees at the same point.
 void hold_until_complete(
     distributed::MeshDevice& mesh_device,
     distributed::MeshCommandQueue& mesh_cq,
-    program_cache::detail::CachedProgramFactory&& workload);
+    distributed::MeshWorkload& workload,
+    program_cache::detail::CachedProgramFactory&& owner);
 
-// Releases the workloads held for `mesh_cq` that the device has finished. Does not wait.
+// Releases the workloads held for `mesh_cq` whose recorded completion has passed. Does not wait. Releases nothing on a
+// mesh that spans several hosts.
 void release_completed_workloads(distributed::MeshDevice& mesh_device, const distributed::MeshCommandQueue& mesh_cq);
 
 // The number of workloads held for `mesh_cq`.

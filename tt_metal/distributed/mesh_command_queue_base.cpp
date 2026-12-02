@@ -5,6 +5,7 @@
 #include <tt_stl/fmt.hpp>
 #include "mesh_command_queue_base.hpp"
 
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/execution/mesh_event.hpp>
 #include <api/tt-metalium/experimental/pinned_memory.hpp>
 #include <algorithm>
@@ -118,6 +119,8 @@ uint64_t MeshCommandQueueBase::host_bytes_written(
     }
     return pages * shard_view.page_size();
 }
+
+bool MeshCommandQueueBase::event_completed(const MeshEvent& event) { return EventQuery(event); }
 
 tt::TargetDevice MeshCommandQueueBase::get_target_device_type() const {
     return tt::tt_metal::MetalContext::instance(this->device()->impl().get_context_id())

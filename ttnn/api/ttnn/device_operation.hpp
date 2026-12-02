@@ -503,10 +503,12 @@ void create_and_cache_mesh_workload(
     auto created = create_mesh_workload<mesh_device_operation_t>(
         operation_attributes, tensor_args, tensor_return_value, mesh_device);
     ttsl::optional_reference<tt::tt_metal::distributed::MeshCommandQueue> enqueued_to;
+    tt::tt_metal::distributed::MeshWorkload* enqueued_workload = nullptr;
     // Cached only after this use returns, so a use that throws leaves the cache unchanged.
     visit_cached_workload<mesh_device_operation_t>(
         created, [&](tt::tt_metal::distributed::MeshWorkload& workload, const auto* spec_shared_variables) {
             enqueued_to = use_workload(workload, spec_shared_variables);
+            enqueued_workload = &workload;
         });
 
     // Don't cache programs during NO_DISPATCH graph capture mode because
@@ -517,7 +519,7 @@ void create_and_cache_mesh_workload(
     if (should_cache) {
         program_cache.insert(program_key, std::move(created));
     } else if (enqueued_to.has_value()) {
-        tt::tt_metal::internal::hold_until_complete(*mesh_device, *enqueued_to, std::move(created));
+        tt::tt_metal::internal::hold_until_complete(*mesh_device, *enqueued_to, *enqueued_workload, std::move(created));
     }
 }
 

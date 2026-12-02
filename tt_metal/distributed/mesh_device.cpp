@@ -379,8 +379,10 @@ void pop_corruptible_allocation_scope(MeshDevice* device) { device->impl().pop_c
 }  // namespace trace_allocation_tracker
 
 struct MeshDeviceImpl::HeldWorkload {
-    // A host-notify event recorded after the workload's enqueue, on the command queue that ran it.
-    MeshEvent completion;
+    SubDeviceId sub_device_id;
+    // A host-notify event on sub_device_id, recorded right before the command queue that ran the workload enqueued its
+    // next workload on that sub-device.
+    std::optional<MeshEvent> completion;
     program_cache::detail::CachedProgramFactory workload;
 };
 
@@ -1366,22 +1368,52 @@ void MeshDeviceImpl::disable_and_clear_program_cache() {
 
 size_t MeshDeviceImpl::num_program_cache_entries() { return program_cache_->num_entries(); }
 
+bool MeshDeviceImpl::spans_hosts() const { return *active_distributed_context_->size() > 1; }
+
 void MeshDeviceImpl::hold_until_complete(
-    MeshCommandQueue& mesh_cq, program_cache::detail::CachedProgramFactory&& workload) {
-    // Recorded before taking the API lock, which recording the event takes itself.
-    MeshEvent completion = mesh_cq.enqueue_record_event_to_host();
+    const MeshCommandQueue& mesh_cq,
+    SubDeviceId sub_device_id,
+    program_cache::detail::CachedProgramFactory&& workload) {
     auto lock = lock_api();
     held_workloads_.at(mesh_cq.id())
-        .push_back(HeldWorkload{.completion = std::move(completion), .workload = std::move(workload)});
+        .push_back(HeldWorkload{.sub_device_id = sub_device_id, .workload = std::move(workload)});
 }
 
-void MeshDeviceImpl::release_completed_workloads(const MeshCommandQueue& mesh_cq) {
+void MeshDeviceImpl::record_held_completions_nolock(MeshCommandQueueBase& mesh_cq, SubDeviceId sub_device_id) {
+    // Only finish() releases on a mesh that spans hosts, and it needs no event.
+    if (spans_hosts()) {
+        return;
+    }
+    auto& held = held_workloads_.at(mesh_cq.id());
+    const auto unrecorded = [&](const HeldWorkload& h) {
+        return h.sub_device_id == sub_device_id && !h.completion.has_value();
+    };
+    if (std::none_of(held.begin(), held.end(), unrecorded)) {
+        return;
+    }
+    const std::array sub_device_ids{sub_device_id};
+    const MeshEvent completion = mesh_cq.enqueue_record_event_to_host_nolock(sub_device_ids);
+    for (auto& h : held) {
+        if (unrecorded(h)) {
+            h.completion = completion;
+        }
+    }
+}
+
+void MeshDeviceImpl::release_completed_workloads(
+    const MeshCommandQueue& mesh_cq, ttsl::Span<const SubDeviceId> finished_sub_device_ids) {
     auto lock = lock_api();
     auto& held = held_workloads_.at(mesh_cq.id());
-    // A command queue completes its events in order, so the completed workloads are a prefix.
-    const auto first_running =
-        std::find_if(held.begin(), held.end(), [](const HeldWorkload& h) { return !EventQuery(h.completion); });
-    held.erase(held.begin(), first_running);
+    auto& command_queue = *mesh_command_queues_.at(mesh_cq.id());
+    // Releasing on completion would free, and so let later allocations reuse, at different points on different hosts.
+    const bool release_on_completion = !spans_hosts();
+    std::erase_if(held, [&](const HeldWorkload& h) {
+        if (std::find(finished_sub_device_ids.begin(), finished_sub_device_ids.end(), h.sub_device_id) !=
+            finished_sub_device_ids.end()) {
+            return true;
+        }
+        return release_on_completion && h.completion.has_value() && command_queue.event_completed(*h.completion);
+    });
 }
 
 std::size_t MeshDeviceImpl::num_held_workloads(const MeshCommandQueue& mesh_cq) {
@@ -1454,13 +1486,30 @@ void MeshDeviceImpl::load_sub_device_manager(SubDeviceManagerId sub_device_manag
         !::tt::tt_metal::experimental::DispatchContext::get().is_fast_dispatch_session_active(),
         "Sub-device managers are not supported with manual Fast Dispatch: a session opened with "
         "DispatchContext::initialize_fast_dispatch is active.");
+    if (sub_device_manager_id != get_active_sub_device_manager_id()) {
+        drain_held_workloads_nolock();
+    }
     sub_device_manager_tracker_->load_sub_device_manager(sub_device_manager_id);
 }
 void MeshDeviceImpl::clear_loaded_sub_device_manager() {
     auto lock = lock_api();
     TT_FATAL(!command_list_builder_active_, "Cannot clear the sub-device manager while a CommandListBuilder is active");
     validate_sub_device_manager_tracker();
+    if (get_active_sub_device_manager_id() != get_default_sub_device_manager_id()) {
+        drain_held_workloads_nolock();
+    }
     sub_device_manager_tracker_->clear_loaded_sub_device_manager();
+}
+void MeshDeviceImpl::drain_held_workloads_nolock() {
+    // The held workloads' sub-device ids name sub-devices of the active manager, and switching managers drains only
+    // the stall group, and not at all on the last command queue.
+    for (auto& command_queue : mesh_command_queues_) {
+        auto& held = held_workloads_.at(command_queue->id());
+        if (!held.empty()) {
+            command_queue->finish_nolock(get_sub_device_ids());
+            held.clear();
+        }
+    }
 }
 
 CoreCoord MeshDeviceImpl::dram_grid_size() const {

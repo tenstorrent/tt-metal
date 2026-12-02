@@ -9,6 +9,8 @@
 #include <tt-metalium/execution/mesh_event.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 
+#include <array>
+
 namespace tt::tt_metal::distributed {
 
 DummyMeshCommandQueue::DummyMeshCommandQueue(
@@ -95,7 +97,8 @@ void DummyMeshCommandQueue::enqueue_write_dram_core_counter(
 
 void DummyMeshCommandQueue::finish(ttsl::Span<const SubDeviceId> /*sub_device_ids*/) {
     // Nothing to wait for on an inactive rank, but the workloads held for this queue have finished.
-    mesh_device_->impl().release_completed_workloads(*this);
+    const std::array finished_sub_device_ids{SubDeviceId{0}};
+    mesh_device_->impl().release_completed_workloads(*this, finished_sub_device_ids);
 }
 
 void DummyMeshCommandQueue::reset_worker_state(

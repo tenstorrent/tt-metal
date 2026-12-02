@@ -197,12 +197,16 @@ private:
     std::shared_ptr<ThreadPool> dispatch_thread_pool_;
     std::shared_ptr<ThreadPool> reader_thread_pool_;
     std::unique_ptr<program_cache::detail::ProgramCache> program_cache_;
-    // Workloads held until the device has finished them (hold_until_complete), indexed by command queue id, each in
-    // enqueue order. Guarded by api_mutex_: finish() releases them, and Synchronize() may finish another thread's
-    // command queue. Sized with mesh_command_queues_ and never resized. Like the program cache's entries, those still
-    // held outlive close_impl() and are destroyed with this object.
+    // Workloads held until the device has finished them (hold_until_complete), indexed by command queue id. Guarded by
+    // api_mutex_: finish() releases them, and Synchronize() may finish another thread's command queue. Sized with
+    // mesh_command_queues_ and never resized. Like the program cache's entries, those still held outlive close_impl()
+    // and are destroyed with this object.
     struct HeldWorkload;
     std::vector<std::vector<HeldWorkload>> held_workloads_;
+    // Whether the hosts of this mesh allocate in lockstep, so only finish(), after its cross-host barrier, releases.
+    bool spans_hosts() const;
+    // Before a sub-device manager switch, with the API lock held: waits for every held workload and releases it.
+    void drain_held_workloads_nolock();
 
     // Owns the real-time profiler subsystem (per-device sockets, receiver thread, Tracy
     // handler). Constructed by init_realtime_profiler_socket() and torn down in close_impl()
@@ -459,8 +463,17 @@ public:
     program_cache::detail::ProgramCache& get_program_cache() override;
     std::size_t num_program_cache_entries() override;
     // See tt::tt_metal::internal::hold_until_complete and release_completed_workloads.
-    void hold_until_complete(MeshCommandQueue& mesh_cq, program_cache::detail::CachedProgramFactory&& workload);
-    void release_completed_workloads(const MeshCommandQueue& mesh_cq);
+    void hold_until_complete(
+        const MeshCommandQueue& mesh_cq,
+        SubDeviceId sub_device_id,
+        program_cache::detail::CachedProgramFactory&& workload);
+    // Called by `mesh_cq` with the API lock held, right before it enqueues a workload on `sub_device_id`. Records a
+    // completion event on that sub-device only for the workloads held on it: the new workload's go signal already waits
+    // for them, so the event delays nothing that would otherwise run.
+    void record_held_completions_nolock(MeshCommandQueueBase& mesh_cq, SubDeviceId sub_device_id);
+    // `finished_sub_device_ids` are the sub-devices a finish() of `mesh_cq` has just waited for.
+    void release_completed_workloads(
+        const MeshCommandQueue& mesh_cq, ttsl::Span<const SubDeviceId> finished_sub_device_ids = {});
     std::size_t num_held_workloads(const MeshCommandQueue& mesh_cq);
     HalProgrammableCoreType get_programmable_core_type(CoreCoord virtual_core) const override;
     HalMemType get_mem_type_of_core(CoreCoord virtual_core) const override;

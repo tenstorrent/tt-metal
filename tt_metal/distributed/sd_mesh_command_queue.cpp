@@ -25,6 +25,7 @@
 #include "emule_deferred_mesh_dispatch.hpp"
 #include "emulated_program_runner.hpp"  // emule mesh register/run split
 #endif
+#include <array>
 #include <utility>
 #include <unordered_set>
 #include <llrt/tt_cluster.hpp>
@@ -221,6 +222,18 @@ void SDMeshCommandQueue::wait_for_cores_idle() {
         }
         logical_cores_for_previous_workload_.clear();
     }
+#ifdef TT_METAL_USE_EMULE
+    // A deferred emulated dispatch leaves the map empty without having run its programs.
+    if (tt::tt_metal::emule::deferred_mesh_dispatch_has_queue(this)) {
+        return;
+    }
+#endif
+    num_workloads_idle_ = num_workloads_enqueued_.load();
+}
+
+bool SDMeshCommandQueue::event_completed(const MeshEvent& event) {
+    // Slow dispatch records no event; the id says how many workloads this queue had enqueued.
+    return event.impl().id() <= num_workloads_idle_;
 }
 
 void SDMeshCommandQueue::dispatch_program(
@@ -389,6 +402,8 @@ void SDMeshCommandQueue::enqueue_mesh_workload_impl(
 
     auto lock = lock_api_function_();
 
+    // Recorded before the wait below, which then confirms the held workloads have finished.
+    mesh_device_->impl().record_held_completions_nolock(*this, SubDeviceId{0});
     if (!asynchronous_slow_dispatch_enabled_) {
         wait_for_cores_idle();
     }
@@ -545,10 +560,8 @@ void SDMeshCommandQueue::enqueue_write_dram_core_counter(
 }
 
 void SDMeshCommandQueue::finish(ttsl::Span<const SubDeviceId>) {
-    if (this->get_target_device_type() == tt::TargetDevice::Mock) {
-        return;
-    }
-    {
+    // Mock devices run nothing.
+    if (this->get_target_device_type() != tt::TargetDevice::Mock) {
         auto lock = lock_api_function_();
         drain_emule_run(mesh_device_, get_target_device_type());
         wait_for_cores_idle();
@@ -562,7 +575,8 @@ void SDMeshCommandQueue::finish(ttsl::Span<const SubDeviceId>) {
         active_distributed_context_->barrier();
     }
     // Takes the API lock itself.
-    mesh_device_->impl().release_completed_workloads(*this);
+    const std::array finished_sub_device_ids{SubDeviceId{0}};
+    mesh_device_->impl().release_completed_workloads(*this, finished_sub_device_ids);
 }
 
 void SDMeshCommandQueue::finish_nolock(ttsl::Span<const SubDeviceId>) {}

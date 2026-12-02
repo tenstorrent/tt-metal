@@ -77,6 +77,7 @@ public:
         bool blocking,
         ttsl::Span<const SubDeviceId> sub_device_ids = {}) override;
     void finish(ttsl::Span<const SubDeviceId> sub_device_ids = {}) override;
+    bool event_completed(const MeshEvent& event) override;
     void reset_worker_state(
         bool reset_launch_msg_state,
         uint32_t num_sub_devices,
@@ -107,6 +108,8 @@ private:
     bool configure_only_ = false;
     // Stamped into each recorded event, so a wait can tell whether this queue has moved past it
     std::atomic<uint32_t> num_workloads_enqueued_{0};
+    // How many of the enqueued workloads wait_for_cores_idle has seen finish
+    std::atomic<uint32_t> num_workloads_idle_{0};
 
     std::shared_ptr<ThreadPool> launch_thread_pool_;
     void dispatch_program(
