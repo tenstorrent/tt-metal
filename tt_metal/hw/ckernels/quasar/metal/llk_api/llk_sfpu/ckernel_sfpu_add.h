@@ -18,25 +18,17 @@
 namespace ckernel {
 namespace sfpu {
 
-/** @brief Float ADD math policy; ROUND_TO_BF16 rounds to nearest even in software, a 16-bit SFPSTORE truncates. */
+/** @brief Float ADD math policy; ROUND_TO_BF16 rounds to nearest even with SFPSTOCHRND, a 16-bit SFPSTORE truncates. */
 template <bool ROUND_TO_BF16 = false>
 struct AddFloatMath {
     using value_type = sfpi::vFloat;
-    static constexpr bool single_instruction = true;  // one SFPADD
-    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat a, sfpi::vFloat b) { return a + b; }
-};
-
-/** @brief The rounding variant: its two constants are loaded once per row loop, not on every row. */
-template <>
-struct AddFloatMath<true /*ROUND_TO_BF16*/> {
-    using value_type = sfpi::vFloat;
-    struct Setup {
-        sfpi::vUInt bias;
-        sfpi::vUInt mask;
-    };
-    sfpi_inline static Setup setup() { return Setup{kBf16RneBias, kBf16RneMask}; }
-    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat a, sfpi::vFloat b) {
-        return float32_to_bf16_rne(a + b, setup.bias, setup.mask);
+    static constexpr bool single_instruction = !ROUND_TO_BF16;  // one SFPADD
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat a, sfpi::vFloat b) {
+        if constexpr (ROUND_TO_BF16) {
+            return sfpi::convert<sfpi::vFloat16b>(a + b, sfpi::RoundMode::Nearest);
+        } else {
+            return a + b;
+        }
     }
 };
 

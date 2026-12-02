@@ -30,7 +30,18 @@ set_target_properties(
             ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
 )
 
+# The C rank program of the teardown sanity (tests/tt_metal/distributed/multiprocess/teardown_sanity): uses MPI the
+# way the DistributedContext does, with no tt-metal in it, so the launcher and the transport can be measured alone.
 if(ENABLE_DISTRIBUTED)
+    add_executable(teardown_mpi_probe multiprocess/teardown_sanity/sanity_mpi_probe.cpp)
+    target_link_libraries(teardown_mpi_probe PRIVATE OpenMPI::MPI)
+    set_target_properties(
+        teardown_mpi_probe
+        PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY
+                ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
+    )
+
     # Kept out of distributed_unit_tests: its children re-exec this binary, and must not open devices or start MPI
     # during test registration.
     add_executable(distributed_mpi_cleanup_tests test_mpi_resource_cleanup.cpp)
@@ -183,3 +194,29 @@ set_target_properties(
 )
 
 add_subdirectory(multiprocess)
+
+# Multi-rank LayerCompletionRouter test (`mpirun -n 4`, host-only). Keeps its own main so the context sees argv.
+if(TARGET OpenMPI::MPI)
+    add_executable(layer_completion_router_mpi_test test_layer_completion_router_mpi.cpp)
+    target_precompile_headers(layer_completion_router_mpi_test REUSE_FROM metal_test_pch)
+    target_link_libraries(
+        layer_completion_router_mpi_test
+        PRIVATE
+            tt_metal
+            test_common_libs
+            OpenMPI::MPI
+    )
+    target_include_directories(
+        layer_completion_router_mpi_test
+        PRIVATE
+            "$<TARGET_PROPERTY:Metalium::Metal,INCLUDE_DIRECTORIES>"
+            ${PROJECT_SOURCE_DIR}/tests
+            ${PROJECT_SOURCE_DIR}
+    )
+    set_target_properties(
+        layer_completion_router_mpi_test
+        PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY
+                ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
+    )
+endif()

@@ -75,6 +75,24 @@ using _typecast_value_t_ = std::conditional_t<
         sfpi::vSMag,
         std::conditional_t<FMT == DataFormat::UInt16 || FMT == DataFormat::UInt8, sfpi::vUInt, sfpi::vFloat>>>;
 
+// An 8-bit integer result in a 32-bit Dest is a whole Int32 word, sign-magnitude for Int8 and the value for UInt8:
+// the packer reads the tile as Int32 and narrows it to the L1 format (#67603).
+template <DataFormat FMT, bool EN_32BIT_DEST>
+inline constexpr bool _typecast_is_word_int8_() {
+    return EN_32BIT_DEST && _typecast_is_int8_<FMT>();
+}
+
+// SFPSTORE layout of a typecast result: I32 for the whole-word 8-bit result, else the layout of FMT.
+template <DataFormat FMT, bool EN_32BIT_DEST>
+inline constexpr sfpi::DataLayout _typecast_result_layout_() {
+    return _typecast_is_word_int8_<FMT, EN_32BIT_DEST>() ? sfpi::DataLayout::I32 : _typecast_layout_<FMT>();
+}
+
+// SFPI vector type that result layout stores.
+template <DataFormat FMT, bool EN_32BIT_DEST>
+using _typecast_result_t_ =
+    std::conditional_t<_typecast_is_word_int8_<FMT, EN_32BIT_DEST>(), sfpi::vInt, _typecast_value_t_<FMT>>;
+
 // fp32 -> fp16 narrow to the fp16a/fp16b of the destination format, round to nearest even.
 template <DataFormat DST_FMT>
 sfpi_inline sfpi::vFloat _typecast_narrow_to_fp16_(sfpi::vFloat value) {
@@ -102,13 +120,14 @@ sfpi_inline VTYPE _typecast_loaded_as_(_typecast_value_t_<FMT> value) {
     }
 }
 
-// The value the layout of FMT stores; an Int32 result is cast to two's complement unless SIGN_MAGNITUDE_FORMAT.
-template <DataFormat FMT, bool SIGN_MAGNITUDE_FORMAT, typename TYPE>
-sfpi_inline _typecast_value_t_<FMT> _typecast_stored_as_(TYPE value) {
+// The value the result layout stores; an Int32 result is cast to two's complement unless SIGN_MAGNITUDE_FORMAT, a
+// whole-word 8-bit result is kept as it is.
+template <DataFormat FMT, bool SIGN_MAGNITUDE_FORMAT, bool EN_32BIT_DEST, typename TYPE>
+sfpi_inline _typecast_result_t_<FMT, EN_32BIT_DEST> _typecast_stored_as_(TYPE value) {
     if constexpr (FMT == DataFormat::Int32 && !SIGN_MAGNITUDE_FORMAT) {
         return sfpi::convert<sfpi::vInt>(sfpi::as<sfpi::vSMag>(value));
     } else {
-        return sfpi::as<_typecast_value_t_<FMT>>(value);
+        return sfpi::as<_typecast_result_t_<FMT, EN_32BIT_DEST>>(value);
     }
 }
 
@@ -120,8 +139,8 @@ sfpi_inline _typecast_value_t_<FMT> _typecast_stored_as_(TYPE value) {
 //                  Float16_b already has only those 8 bits, so it stays on SFPCAST.
 //   int->float   : convert<vFloat> int32 -> fp32, then narrow via convert<fp16> for an fp16 dst.
 //   int->int     : unsigned destinations clamp negatives to 0, then narrow to 8-bit if needed.
-template <DataFormat SRC_FMT, DataFormat DST_FMT, bool SIGN_MAGNITUDE_FORMAT>
-sfpi_inline _typecast_value_t_<DST_FMT> _typecast_convert_(_typecast_value_t_<SRC_FMT> in) {
+template <DataFormat SRC_FMT, DataFormat DST_FMT, bool SIGN_MAGNITUDE_FORMAT, bool EN_32BIT_DEST>
+sfpi_inline _typecast_result_t_<DST_FMT, EN_32BIT_DEST> _typecast_convert_(_typecast_value_t_<SRC_FMT> in) {
     constexpr bool src_float = _typecast_is_float_<SRC_FMT>();
     constexpr bool dst_float = _typecast_is_float_<DST_FMT>();
 
@@ -130,7 +149,7 @@ sfpi_inline _typecast_value_t_<DST_FMT> _typecast_convert_(_typecast_value_t_<SR
         if constexpr (_typecast_is_fp16_<DST_FMT>()) {
             value = _typecast_narrow_to_fp16_<DST_FMT>(value);
         }
-        return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT>(value);
+        return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT, EN_32BIT_DEST>(value);
     } else if constexpr (src_float && !dst_float) {
         // Narrow modes round the whole float and saturate. Unsigned modes drop the sign, so the ReLU stays.
         sfpi::vFloat value = _typecast_loaded_as_<sfpi::vFloat, SRC_FMT, SIGN_MAGNITUDE_FORMAT>(in);
@@ -140,22 +159,22 @@ sfpi_inline _typecast_value_t_<DST_FMT> _typecast_convert_(_typecast_value_t_<SR
         }
 
         if constexpr (DST_FMT == DataFormat::Int8) {
-            return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT>(
+            return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT, EN_32BIT_DEST>(
                 sfpi::convert<sfpi::vSMag8>(value, sfpi::RoundMode::NearestEven));
         } else if constexpr (DST_FMT == DataFormat::UInt8) {
-            return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT>(
+            return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT, EN_32BIT_DEST>(
                 sfpi::convert<sfpi::vUInt8>(value, sfpi::RoundMode::NearestEven));
         } else if constexpr (DST_FMT == DataFormat::Int16) {
-            return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT>(
+            return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT, EN_32BIT_DEST>(
                 sfpi::convert<sfpi::vSMag16>(value, sfpi::RoundMode::NearestEven));
         } else if constexpr (DST_FMT == DataFormat::UInt16) {
-            return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT>(
+            return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT, EN_32BIT_DEST>(
                 sfpi::convert<sfpi::vUInt16>(value, sfpi::RoundMode::NearestEven));
         } else if constexpr (DST_FMT == DataFormat::Int32) {
             // Float16_b (and MX, routed as Float16_b) has at most 8 significant bits, so the int16
             // convert cannot change a non-NaN result. Keep the single SFPCAST.
             if constexpr (SRC_FMT == DataFormat::Float16_b) {
-                return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT>(
+                return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT, EN_32BIT_DEST>(
                     sfpi::convert<sfpi::vSMag>(value, sfpi::RoundMode::NearestEven));
             } else {
                 // Only |x| < 32767.5 can have a fraction bit finer than 1/256, and that is the range
@@ -166,11 +185,11 @@ sfpi_inline _typecast_value_t_<DST_FMT> _typecast_convert_(_typecast_value_t_<SR
                         sfpi::as<sfpi::vSMag>(sfpi::convert<sfpi::vSMag16>(value, sfpi::RoundMode::NearestEven));
                 }
                 v_endif;
-                return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT>(int_value);
+                return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT, EN_32BIT_DEST>(int_value);
             }
         } else {
             sfpi::vSMag int_value = sfpi::convert<sfpi::vSMag>(value, sfpi::RoundMode::NearestEven);
-            return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT>(int_value);
+            return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT, EN_32BIT_DEST>(int_value);
         }
     } else if constexpr (!src_float && dst_float) {
         sfpi::vSMag int_value = _typecast_loaded_as_<sfpi::vSMag, SRC_FMT, SIGN_MAGNITUDE_FORMAT>(in);
@@ -178,7 +197,7 @@ sfpi_inline _typecast_value_t_<DST_FMT> _typecast_convert_(_typecast_value_t_<SR
         if constexpr (_typecast_is_fp16_<DST_FMT>()) {
             float_value = _typecast_narrow_to_fp16_<DST_FMT>(float_value);
         }
-        return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT>(float_value);
+        return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT, EN_32BIT_DEST>(float_value);
     } else {
         // 8-bit dst rounds-and-narrows; a 16-bit dst is narrowed by the store sfpmem mode.
         // int32_to_uint8 and the unsigned store drop the sign. Clamp first, as the float path ReLUs.
@@ -188,18 +207,20 @@ sfpi_inline _typecast_value_t_<DST_FMT> _typecast_convert_(_typecast_value_t_<SR
             v_endif;
         }
         if constexpr (_typecast_is_int8_<DST_FMT>()) {
-            return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT>(_typecast_narrow_to_int8_<DST_FMT>(value));
+            return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT, EN_32BIT_DEST>(
+                _typecast_narrow_to_int8_<DST_FMT>(value));
         } else {
-            return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT>(value);
+            return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT, EN_32BIT_DEST>(value);
         }
     }
 }
 
 // Typecast math policy. SIGN_MAGNITUDE_FORMAT: an Int32 endpoint is sign-magnitude (SrcS, or Dest after the FPU).
-template <DataFormat SRC_FMT, DataFormat DST_FMT, bool SIGN_MAGNITUDE_FORMAT = false>
+// EN_32BIT_DEST: the register is 32-bit, so an 8-bit result is a whole word (_typecast_is_word_int8_).
+template <DataFormat SRC_FMT, DataFormat DST_FMT, bool SIGN_MAGNITUDE_FORMAT = false, bool EN_32BIT_DEST = false>
 struct TypecastMath {
     using value_type = _typecast_value_t_<SRC_FMT>;
-    using result_type = _typecast_value_t_<DST_FMT>;
+    using result_type = _typecast_result_t_<DST_FMT, EN_32BIT_DEST>;
 
     // Only the float -> Int32 sequence reads the bound, and not from Float16_b.
     static constexpr bool reads_int16_bound =
@@ -214,7 +235,7 @@ struct TypecastMath {
     }
 
     sfpi_inline static result_type apply(value_type in) {
-        return _typecast_convert_<SRC_FMT, DST_FMT, SIGN_MAGNITUDE_FORMAT>(in);
+        return _typecast_convert_<SRC_FMT, DST_FMT, SIGN_MAGNITUDE_FORMAT, EN_32BIT_DEST>(in);
     }
 };
 
@@ -231,17 +252,22 @@ inline void init_typecast() {
 }
 
 // One row from SRC_FMT to DST_FMT; the ADDR_MOD_6 store also advances Dest, so the loop issues no increment.
-template <DataFormat SRC_FMT, DataFormat DST_FMT>
+template <DataFormat SRC_FMT, DataFormat DST_FMT, bool EN_32BIT_DEST>
 sfpi_inline void _calculate_typecast_arith_sfp_rows_() {
-    using Math = TypecastMath<SRC_FMT, DST_FMT>;
+    using Math = TypecastMath<SRC_FMT, DST_FMT, false /*SIGN_MAGNITUDE_FORMAT*/, EN_32BIT_DEST>;
     using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<_typecast_layout_<SRC_FMT>(), _typecast_value_t_<SRC_FMT>>>;
-    using Output =
-        SfpuOperand<SfpuReg::Dest, SfpiFormat<_typecast_layout_<DST_FMT>(), _typecast_value_t_<DST_FMT>, ADDR_MOD_6>>;
+    using Output = SfpuOperand<
+        SfpuReg::Dest,
+        SfpiFormat<
+            _typecast_result_layout_<DST_FMT, EN_32BIT_DEST>(),
+            _typecast_result_t_<DST_FMT, EN_32BIT_DEST>,
+            ADDR_MOD_6>>;
     calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Output{}, Input{});
 }
 
 // Cast a Dest tile in place from SRC_FMT to DST_FMT; call init_typecast first. MX casts are a datacopy, not this op.
-template <DataFormat SRC_FMT, DataFormat DST_FMT, int ITERATIONS = SFPU_ITERATIONS>
+// EN_32BIT_DEST: Dest is in 32-bit mode; it sets how an 8-bit result is stored.
+template <DataFormat SRC_FMT, DataFormat DST_FMT, bool EN_32BIT_DEST, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_typecast() {
     if constexpr (SRC_FMT == DataFormat::UInt16 && DST_FMT == DataFormat::Float32) {
         // UInt16 in a 32-bit Dest word: load the low 16 bits zero-extended and store fp32.
@@ -250,7 +276,7 @@ inline void calculate_typecast() {
     }
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        _calculate_typecast_arith_sfp_rows_<SRC_FMT, DST_FMT>();
+        _calculate_typecast_arith_sfp_rows_<SRC_FMT, DST_FMT, EN_32BIT_DEST>();
     }
 }
 
@@ -269,38 +295,47 @@ inline constexpr DataFormat _typecast_format_() {
 }
 
 // Math of op::Typecast<TO> on Dest and SrcS: from the format of LAYOUT to the format of TO, stored with TO. An Int32
-// end is sign-magnitude when its layout is SM32: the I32 slices of SrcS (input), TO = SM32 (a SrcS result).
+// end is sign-magnitude when its layout is SM32: the I32 slices of SrcS (input), TO = SM32 (a SrcS result). A 32-bit
+// input layout (F32, I32, SM32) says the register is 32-bit: TO = SM8 / U8 is then stored as a whole I32 word.
 template <sfpi::DataLayout TO, sfpi::DataLayout LAYOUT>
 struct math_for<op::Typecast<TO>, LAYOUT> {
     static constexpr DataFormat src_format = _typecast_format_<LAYOUT>();
     static constexpr DataFormat dst_format = _typecast_format_<TO>();
+    static constexpr bool is_32bit =
+        LAYOUT == sfpi::DataLayout::F32 || LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32;
     using type = std::conditional_t<
         src_format == DataFormat::Invalid || dst_format == DataFormat::Invalid,
         NoMath,
-        TypecastMath<src_format, dst_format, LAYOUT == sfpi::DataLayout::SM32 || TO == sfpi::DataLayout::SM32>>;
-    static constexpr sfpi::DataLayout out_layout = TO;
+        TypecastMath<
+            src_format,
+            dst_format,
+            LAYOUT == sfpi::DataLayout::SM32 || TO == sfpi::DataLayout::SM32,
+            _typecast_is_word_int8_<dst_format, is_32bit>()>>;
+    static constexpr sfpi::DataLayout out_layout =
+        _typecast_is_word_int8_<dst_format, is_32bit>() ? sfpi::DataLayout::I32 : TO;
 };
 
 /** @brief Dest typecast op type for two's-complement Int32: the ADDR_MOD_6 loop, see @ref calculate_typecast. */
 template <
     DataFormat SRC_FMT,
     DataFormat DST_FMT,
+    bool EN_32BIT_DEST,
     sfpi::DataLayout LAYOUT,
     int ITERATIONS,
     trisc::DstTileShape TILE_SHAPE,
     sfpi::DataLayout OUT_LAYOUT>
-struct SfpuDestOp<TypecastMath<SRC_FMT, DST_FMT, false>, LAYOUT, ITERATIONS, TILE_SHAPE, OUT_LAYOUT>
+struct SfpuDestOp<TypecastMath<SRC_FMT, DST_FMT, false, EN_32BIT_DEST>, LAYOUT, ITERATIONS, TILE_SHAPE, OUT_LAYOUT>
     : SfpuDestOpBase<
-          SfpuDestOp<TypecastMath<SRC_FMT, DST_FMT, false>, LAYOUT, ITERATIONS, TILE_SHAPE, OUT_LAYOUT>,
+          SfpuDestOp<TypecastMath<SRC_FMT, DST_FMT, false, EN_32BIT_DEST>, LAYOUT, ITERATIONS, TILE_SHAPE, OUT_LAYOUT>,
           1 /*ARITY*/> {
     static_assert(
-        LAYOUT == _typecast_layout_<SRC_FMT>() && OUT_LAYOUT == _typecast_layout_<DST_FMT>(),
+        LAYOUT == _typecast_layout_<SRC_FMT>() && OUT_LAYOUT == _typecast_result_layout_<DST_FMT, EN_32BIT_DEST>(),
         "the layouts of a Dest typecast are those of its formats");
 
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
 
     static void init_op() { init_typecast(); }
-    static void calculate() { calculate_typecast<SRC_FMT, DST_FMT, ITERATIONS>(); }
+    static void calculate() { calculate_typecast<SRC_FMT, DST_FMT, EN_32BIT_DEST, ITERATIONS>(); }
 };
 
 }  // namespace sfpu

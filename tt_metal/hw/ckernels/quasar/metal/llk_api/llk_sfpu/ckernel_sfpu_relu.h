@@ -106,6 +106,44 @@ inline void _calculate_lrelu_(const std::uint32_t slope) {
     }
 }
 
+/**
+ * @brief Leaky relu with the Blackhole calculate_lrelu signature: x for x >= 0, x * slope otherwise.
+ *
+ * @tparam APPROXIMATION_MODE: unused; keeps the compute API's (APPROX) template list.
+ * @param slope: fp32 bit pattern of the negative slope.
+ */
+template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
+inline void calculate_lrelu(const std::uint32_t slope) {
+    _calculate_lrelu_<ITERATIONS>(slope);
+}
+
+/**
+ * @brief Int32 relu clamp on two's-complement Dest: max(x, t) or max(min(x, t), 0).
+ *
+ * Blackhole splits each compare on the sign of the threshold because its signed compare subtracts and
+ * overflows for operands 2^31 or more apart. On Quasar sfpi::max/min on vInt lower to SFPSWAP with a
+ * true two's-complement compare (see ckernel_sfpu_unary_max_min.h), so the full int32 range needs no
+ * split.
+ *
+ * @tparam IS_LOWER_BOUND: true for relu_min (max(x, t)), false for relu_max (max(min(x, t), 0)).
+ * @param threshold: two's-complement int32 threshold.
+ * @note No SFPNOP after SFPSWAP: SFPSWAP always stalls the next SFPU instruction.
+ */
+template <bool APPROXIMATION_MODE, bool IS_LOWER_BOUND, int ITERATIONS = SFPU_ITERATIONS>
+inline void relu_clamp_int(const std::uint32_t threshold) {
+    const sfpi::vInt t = static_cast<std::int32_t>(threshold);
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        const sfpi::vInt x = sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>();
+        if constexpr (IS_LOWER_BOUND) {
+            sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = sfpi::max(x, t);
+        } else {
+            sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = sfpi::max(sfpi::min(x, t), sfpi::vInt(0));
+        }
+        sfpi::dst_reg++;
+    }
+}
+
 /** @brief ReLU-min math policy, out = max(x, threshold); shared by Dest and SrcS. */
 struct ReluMinMath {
     using value_type = sfpi::vFloat;
@@ -132,6 +170,7 @@ struct math_for<op::ReluMin, LAYOUT> {
 };
 
 // ReLU-min of a Dest span in place; threshold is a float or its fp32 bit pattern.
+// VectorType sfpi::vInt is relu_tile_int32's two's-complement path (relu_clamp_int, uint32_t threshold).
 template <
     typename VectorType,
     bool APPROXIMATION_MODE,
@@ -140,13 +179,20 @@ template <
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void _relu_min_(T threshold) {
     static_assert(ITERATIONS == SFPU_ITERATIONS);
-    static_assert(std::is_same_v<VectorType, sfpi::vFloat>, "Quasar relu_min is float-only");
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const auto setup = math_setup<ReluMinMath>(_relu_threshold_bits_(threshold));
+    static_assert(
+        std::is_same_v<VectorType, sfpi::vFloat> || std::is_same_v<VectorType, sfpi::vInt>,
+        "VectorType must be sfpi::vFloat or sfpi::vInt");
+    if constexpr (std::is_same_v<VectorType, sfpi::vInt>) {
+        static_assert(std::is_same_v<T, std::uint32_t>, "An int32 relu_min takes a uint32_t threshold");
+        relu_clamp_int<APPROXIMATION_MODE, true /*IS_LOWER_BOUND*/, ITERATIONS>(threshold);
+    } else {
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        const auto setup = math_setup<ReluMinMath>(_relu_threshold_bits_(threshold));
 #pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<ReluMinMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-        sfpi::dst_reg++;
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<ReluMinMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+            sfpi::dst_reg++;
+        }
     }
 }
 

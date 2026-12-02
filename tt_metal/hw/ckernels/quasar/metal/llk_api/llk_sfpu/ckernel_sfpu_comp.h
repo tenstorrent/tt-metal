@@ -34,6 +34,7 @@ struct dst_container<DataFormat::UInt16> {
 };
 
 // Per-DataFormat container of the comparison-to-zero element; every float width is passed as Float32.
+// Int8 / UInt8 mean a 16-bit Dest; with a 32-bit Dest the caller passes Int32 for an 8-bit output (#67811).
 template <DataFormat FMT>
 struct zero_comp_traits {
     static constexpr bool is_float = (FMT == DataFormat::Float32);

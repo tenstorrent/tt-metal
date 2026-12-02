@@ -43,7 +43,7 @@ struct NegativeIntMath {
     }
 };
 
-// Two's-complement Int32 negate of a Dest span in place.
+// Two's-complement Int32 negate of a Dest span in place; -INT_MIN wraps to INT_MIN.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void _calculate_negative_int_() {
     SfpuDestOp<NegativeIntMath<>, sfpi::DataLayout::I32, ITERATIONS>::calculate();

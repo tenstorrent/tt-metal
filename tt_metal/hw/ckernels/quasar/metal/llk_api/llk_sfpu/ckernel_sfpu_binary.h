@@ -47,27 +47,12 @@ template <bool IS_FP32>
 struct DivFloatMath {
     using value_type = sfpi::vFloat;
 
-    // The bf16 RNE constants, kept in registers across the rows (two SFPLOADI per row otherwise); unset on 32-bit.
-    struct Setup {
-        sfpi::vUInt rne_bias;
-        sfpi::vUInt rne_mask;
-    };
-
     // DIV always runs the Newton-refined _sfpu_reciprocal_<2>, so the Newton constant is
     // needed in every mode, not just the non-approximate one.
     static void init_op() { _init_reciprocal_</*APPROXIMATION_MODE=*/false>(); }
 
-    sfpi_inline static Setup setup() {
-        Setup values;
-        if constexpr (!IS_FP32) {
-            values.rne_bias = kBf16RneBias;
-            values.rne_mask = kBf16RneMask;
-        }
-        return values;
-    }
-
     // Special cases, as on BH: 0 / 0 -> NaN, x / 0 -> +-inf with the sign of x, x / x -> 1.0 exactly.
-    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat in0, sfpi::vFloat in1) {
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in0, sfpi::vFloat in1) {
         constexpr int reciprocal_iterations = 2;  // Two Newton-Raphson iterations
         sfpi::vFloat result = in0 * _sfpu_reciprocal_<reciprocal_iterations>(in1);
 
@@ -86,9 +71,8 @@ struct DivFloatMath {
         v_endif;
 
         if constexpr (!IS_FP32) {
-            // Software RNE conversion to match FPU bf16 rounding (Quasar SFPSTORE
-            // truncates by default).
-            result = float32_to_bf16_rne(result, setup.rne_bias, setup.rne_mask);
+            // RNE to match FPU bf16 rounding (Quasar SFPSTORE truncates by default).
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
         return result;
     }
@@ -115,12 +99,13 @@ struct math_for<op::Div, LAYOUT> {
 };
 
 // Float ADD/SUB/RSUB/MUL/DIV of two Dest tiles into a third. 16-bit Dest: NearestEven rounds ADD/SUB/RSUB, DIV always.
+// Template parameters follow the BH order, so one Compute API call compiles on every arch; TILE_SHAPE and LAYOUT last.
 template <
     [[maybe_unused]] bool APPROXIMATION_MODE,
     BinaryOp BINOP,
+    int ITERATIONS,
     bool is_fp32_dest_acc_en,
     DstRoundingMode dst_rounding_mode = DstRoundingMode::Default,
-    int ITERATIONS = SFPU_ITERATIONS,
     trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_sfpu_binary(
@@ -133,7 +118,7 @@ inline void calculate_sfpu_binary(
         dst_rounding_mode == DstRoundingMode::Default || BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB ||
             BINOP == BinaryOp::RSUB,
         "NearestEven rounding parameter is currently supported for ADD, SUB and RSUB only");
-    // ADD/SUB/RSUB narrow to bf16 in software only under NearestEven on a 16-bit Dest; MUL never does.
+    // ADD/SUB/RSUB narrow to bf16 only under NearestEven on a 16-bit Dest; MUL never does.
     constexpr bool round_to_bf16_rne = !is_fp32_dest_acc_en && dst_rounding_mode == DstRoundingMode::NearestEven;
     if constexpr (BINOP == BinaryOp::ADD && !round_to_bf16_rne) {
         // Through the op type; it walks two rows per iteration itself.
@@ -146,20 +131,9 @@ inline void calculate_sfpu_binary(
             dst_index_in0, dst_index_in1, dst_index_out);
         return;
     }
-    // One row per iteration: DIV, RSUB, and the software-rounded ADD / SUB / RSUB.
+    // One row per iteration: DIV, RSUB, and the bf16-rounded ADD / SUB / RSUB.
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
-    // DivFloatMath's setup holds DIV's bf16 RNE constants; the other ops have no setup.
     using Math = std::conditional_t<BINOP == BinaryOp::DIV, DivFloatMath<is_fp32_dest_acc_en>, BinaryFloatMath<BINOP>>;
-    const auto setup = math_setup<Math>();
-    // The bf16 RNE constants are bound once per face, not re-materialised on every row (two
-    // SFPLOADI per row otherwise). Unassigned unless a path below rounds in software, which also
-    // gates their use.
-    sfpi::vUInt rne_bias;
-    sfpi::vUInt rne_mask;
-    if constexpr (round_to_bf16_rne) {
-        rne_bias = kBf16RneBias;
-        rne_mask = kBf16RneMask;
-    }
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     const Operand operand_in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
     const Operand operand_in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
@@ -167,13 +141,13 @@ inline void calculate_sfpu_binary(
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         if constexpr (!round_to_bf16_rne) {
-            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, operand_out, operand_in0, operand_in1);
+            calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), operand_out, operand_in0, operand_in1);
         } else {
-            // ADD, SUB or RSUB narrowed to bf16 in software.
+            // ADD, SUB or RSUB rounded to bf16 nearest-even; SFPSTORE truncates.
             sfpi::vFloat in0 = operand_in0.load(0);
             sfpi::vFloat in1 = operand_in1.load(0);
-            sfpi::vFloat result = float32_to_bf16_rne(BinaryFloatMath<BINOP>::apply(in0, in1), rne_bias, rne_mask);
-            operand_out.store(0, result);
+            sfpi::vFloat result = BinaryFloatMath<BINOP>::apply(in0, in1);
+            operand_out.store(0, sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest));
         }
         sfpi::dst_reg++;
     }
@@ -247,6 +221,58 @@ inline void calculate_binary_comp_fp32(
     constexpr SfpuType ROW_OP = OP == SfpuType::gt ? SfpuType::lt : (OP == SfpuType::ge ? SfpuType::le : OP);
     SfpuDestOp<CompFloatMath<ROW_OP>, LAYOUT, ITERATIONS, TILE_SHAPE>::calculate(
         swap_operands ? dst_index_in1 : dst_index_in0, swap_operands ? dst_index_in0 : dst_index_in1, dst_index_out);
+}
+
+/**
+ * @brief MUL entry point with the BH name and signature, so mul_binary_tile is one call on every arch.
+ *
+ * @note Signature matches BH, arithmetic does not: on a 16-bit Dest BH rounds to bf16 with software
+ *       RNE and forces 0 * x = 0, Quasar truncates and keeps the product (so 0 * inf is NaN here).
+ *
+ * @tparam BINOP: must be MUL; kept to match the BH signature
+ */
+template <
+    bool APPROXIMATION_MODE,
+    BinaryOp BINOP,
+    int ITERATIONS,
+    bool is_fp32_dest_acc_en,
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+inline void calculate_sfpu_binary_mul(
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    static_assert(BINOP == BinaryOp::MUL, "calculate_sfpu_binary_mul computes MUL only");
+    calculate_sfpu_binary<
+        APPROXIMATION_MODE,
+        BinaryOp::MUL,
+        ITERATIONS,
+        is_fp32_dest_acc_en,
+        DstRoundingMode::Default,
+        TILE_SHAPE>(dst_index_in0, dst_index_in1, dst_index_out);
+}
+
+/**
+ * @brief DIV entry point with the BH name and signature, so div_binary_tile is one call on every arch.
+ *
+ * @note Unlike MUL this tracks BH on a 16-bit Dest (same two reciprocal iterations, 0/0 and x/0
+ *       cases, bf16 RNE), except that Quasar forces x / x to ±1.0 and BH does not.
+ *
+ * @tparam BINOP: must be DIV; kept to match the BH signature
+ */
+template <
+    bool APPROXIMATION_MODE,
+    BinaryOp BINOP,
+    int ITERATIONS,
+    bool is_fp32_dest_acc_en,
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+inline void calculate_sfpu_binary_div(
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    static_assert(BINOP == BinaryOp::DIV, "calculate_sfpu_binary_div computes DIV only");
+    calculate_sfpu_binary<
+        APPROXIMATION_MODE,
+        BinaryOp::DIV,
+        ITERATIONS,
+        is_fp32_dest_acc_en,
+        DstRoundingMode::Default,
+        TILE_SHAPE>(dst_index_in0, dst_index_in1, dst_index_out);
 }
 
 // Init of the binary SFPU kernels: DIV programs the Newton-Raphson reciprocal constant, the other ops nothing.

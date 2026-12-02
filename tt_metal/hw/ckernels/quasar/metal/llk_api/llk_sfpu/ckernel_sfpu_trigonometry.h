@@ -146,7 +146,7 @@ sfpi_inline sfpi::vFloat sfpu_tan_bf16(sfpi::vFloat a, sfpi::vInt i, C2 c2, C1 c
 }
 
 // The rounding bias and TanPoly coefficients tangent keeps across the rows: the row leaves four LRegs free on a 16-bit
-// register, three on a 32-bit one. One more held value fails to compile ("too few lregs"); sfpi never spills.
+// register, three on a 32-bit one. One more fails to compile ("there are too few lregs to hold live values").
 template <bool IS_FP32>
 struct TangentConstants {
     sfpi::vFloat rounding_bias = sfpi::sFloat16b(0x1.8p23f);
@@ -193,6 +193,7 @@ struct TangentMath {
         // j = round(v / (PI/2))
         // j = v * (2/PI) + 1.5*2**23 shifts the mantissa bits to give round-to-nearest.
         // Workaround for SFPI's insistence on generating SFPADDI+SFPMUL instead of SFPLOADI+SFPMAD here.
+        // See tenstorrent/tt-metal#67160.
         sfpi::vFloat rounding_bias = setup.rounding_bias;
         sfpi::vFloat j =
             __builtin_rvtt_sfpmad(v.get(), inv_pio2.get(), rounding_bias.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
@@ -296,6 +297,7 @@ struct SineMath {
         constexpr float P1 = -0x1.fbp-11f;  // representable as fp16
 
         // Workaround for SFPI's insistence on generating SFPADDI+SFPMUL instead of SFPLOADI+SFPMAD here.
+        // See tenstorrent/tt-metal#67160.
         sfpi::vFloat rounding_bias = sfpi::sFloat16b(0x1.8p23f);
         sfpi::vFloat inv_pi = sfpi::vConstFloatPrgm2;
 
@@ -1339,6 +1341,7 @@ struct AsinhMath {
         // hoisting them into vFloats pushes the SFPU register allocator past its
         // reload budget and the kernel fails to compile (internal compiler error:
         // maximum number of generated reload insns), so the recompute is deliberate.
+        // See tenstorrent/tt-metal#67161.
         // Build the per-region log1p argument over |x|, clamp |x| < 0.75 lanes to a
         // safe value, run the shared log1p, then overwrite the |x| < 0.75 lanes with
         // the direct polynomial. Sign is restored from inp.

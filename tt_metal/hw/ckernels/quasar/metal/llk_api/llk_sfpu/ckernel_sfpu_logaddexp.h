@@ -68,7 +68,7 @@ sfpi_inline sfpi::vFloat _sfpu_logaddexp_log1p_unit_bf16_(const sfpi::vFloat& y)
 // The two inputs are dead once max(a, b) and the gap are known, and the exponential and
 // the correction reuse their registers. The straightforward version, holding the two
 // inputs plus max, difference, exponential and result at once, does not fit: the SFPI
-// compiler reports "cannot store sfpu register (register spill)".
+// compiler reports "there are too few lregs to hold live values".
 /** @brief Logaddexp math policy (inputs: a, b), shared by Dest and SrcS. */
 template <bool IS_FP32>
 struct LogaddexpMath {

@@ -28,23 +28,13 @@ struct BinopWithScalarMath {
     // SFPSTORE truncates to bf16 and logit's log amplifies that, so RSUB rounds to nearest even as torch does.
     static constexpr bool round_to_bf16_rne = BINOP_MODE == RSUB && !IS_FP32;
 
-    // The scalar and the RNE constants, kept in registers across the rows.
+    // The scalar, kept in a register across the rows.
     struct Setup {
         sfpi::vFloat parameter;
-        // Unassigned unless round_to_bf16_rne.
-        sfpi::vUInt rne_bias;
-        sfpi::vUInt rne_mask;
     };
 
     // param: the scalar as an fp32 bit pattern.
-    sfpi_inline static Setup setup(const std::uint32_t param) {
-        Setup values{__builtin_bit_cast(float, param), {}, {}};
-        if constexpr (round_to_bf16_rne) {
-            values.rne_bias = kBf16RneBias;
-            values.rne_mask = kBf16RneMask;
-        }
-        return values;
-    }
+    sfpi_inline static Setup setup(const std::uint32_t param) { return {__builtin_bit_cast(float, param)}; }
 
     sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat val) {
         sfpi::vFloat result;
@@ -58,7 +48,7 @@ struct BinopWithScalarMath {
         } else if constexpr (BINOP_MODE == RSUB) {
             result = setup.parameter - val;
             if constexpr (round_to_bf16_rne) {
-                result = float32_to_bf16_rne(result, setup.rne_bias, setup.rne_mask);
+                result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
             }
         }
 
