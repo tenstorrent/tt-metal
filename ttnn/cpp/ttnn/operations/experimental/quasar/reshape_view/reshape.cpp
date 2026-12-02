@@ -29,7 +29,11 @@
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/experimental/tensor_apis_with_pad_values.hpp>
 #include <tt-metalium/memory/tensor/tensor_apis.hpp>
+
+#include <algorithm>
+#include <cmath>
 
 #include "reshape.hpp"
 #include "reshape_common.hpp"
@@ -585,16 +589,24 @@ namespace {
 
 // A host TILE buffer is stored in tile order, so giving it a new shape is a reshape only when the tiles keep
 // their order: the this_is_view conditions minus the memory-config clauses, since a host tensor has no
-// placement. Otherwise the data goes through row-major on the host and is tiled again with the input's dtype
-// and tile shape. Block and MX formats have no row-major form, so that copy is FLOAT32.
+// placement. The input must also have the standard tile padding for its shape: with a caller-chosen padded
+// shape, the buffer holds more tiles than the new shape's spec describes. Otherwise the data goes through
+// row-major on the host and is tiled again with the input's dtype and tile shape. Block and MX formats have no
+// row-major form, so that copy is FLOAT32.
 bool host_tile_view_keeps_order(const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape) {
     const auto& tensor_shape = tensor.logical_shape();
+    const tt::tt_metal::TensorSpec standard_spec(
+        tensor_shape,
+        tt::tt_metal::TensorLayout(
+            tensor.dtype(),
+            tt::tt_metal::PageConfig(ttnn::TILE_LAYOUT, tensor.tensor_spec().tile()),
+            tensor.memory_config()));
     const uint32_t tile_height = tensor.tensor_spec().tile().get_height();
     const uint32_t shape_last_dim = logical_shape.rank() >= 1 ? logical_shape[-1] : 1;
     const uint32_t tensor_shape_last_dim = tensor_shape.rank() >= 1 ? tensor_shape[-1] : 1;
     const uint32_t shape_second_last_dim = logical_shape.rank() >= 2 ? logical_shape[-2] : 1;
     const uint32_t tensor_shape_second_last_dim = tensor_shape.rank() >= 2 ? tensor_shape[-2] : 1;
-    return tensor_shape_last_dim == shape_last_dim &&
+    return tensor.padded_shape() == standard_spec.padded_shape() && tensor_shape_last_dim == shape_last_dim &&
            (tensor_shape_second_last_dim == shape_second_last_dim ||
             (shape_second_last_dim % tile_height == 0 && tensor_shape_second_last_dim % tile_height == 0));
 }
@@ -603,26 +615,61 @@ bool is_packed_block_format(tt::tt_metal::DataType dtype) {
     return tt::tt_metal::is_block_float(dtype) || tt::tt_metal::is_mx(dtype);
 }
 
+// The fill value as the decode type T, converted as the device fills convert it: integers are truncated and
+// saturated (pack_scalar_into_uint32).
+template <typename T>
+T host_pad_value(float fill, tt::tt_metal::DataType dtype) {
+    if constexpr (std::is_same_v<T, float>) {
+        return fill;
+    } else if constexpr (std::is_same_v<T, bfloat16>) {
+        return bfloat16(fill);
+    } else if constexpr (std::is_same_v<T, int8_t>) {
+        return std::isnan(fill) ? int8_t{0} : static_cast<int8_t>(std::clamp(std::trunc(fill), -128.0f, 127.0f));
+    } else if constexpr (std::is_same_v<T, int32_t>) {
+        return std::bit_cast<int32_t>(ttnn::operations::data_movement::pack_scalar_into_uint32(dtype, fill));
+    } else {
+        // UINT16 and UINT8 come back repeated in every lane; the low lane is the value.
+        return static_cast<T>(ttnn::operations::data_movement::pack_scalar_into_uint32(dtype, fill));
+    }
+}
+
+// Decodes the host data as T and encodes it into spec, with fill in the tile padding when given (else 0).
+template <typename T>
+ttnn::Tensor host_encode(
+    const tt::tt_metal::HostTensor& host,
+    const tt::tt_metal::TensorSpec& spec,
+    tt::tt_metal::DataType decode_dtype,
+    std::optional<float> fill) {
+    if (!fill.has_value()) {
+        return ttnn::Tensor(tt::tt_metal::to_tensor_spec<T>(host, spec));
+    }
+    return ttnn::Tensor(
+        tt::tt_metal::host_tensor_to_tensor_spec_with_pad_value<T>(host, spec, host_pad_value<T>(*fill, decode_dtype)));
+}
+
 // to_tensor_spec decodes the host data as T: FLOAT32 when a block format is on either side, else the source dtype.
-ttnn::Tensor host_tensor_to_spec(const ttnn::Tensor& tensor, const tt::tt_metal::TensorSpec& spec) {
+ttnn::Tensor host_tensor_to_spec(
+    const ttnn::Tensor& tensor, const tt::tt_metal::TensorSpec& spec, std::optional<float> fill = std::nullopt) {
     using tt::tt_metal::DataType;
     const DataType decode_dtype = is_packed_block_format(tensor.dtype()) || is_packed_block_format(spec.data_type())
                                       ? DataType::FLOAT32
                                       : tensor.dtype();
     const auto& host = tensor.host_tensor();
     switch (decode_dtype) {
-        case DataType::FLOAT32: return ttnn::Tensor(tt::tt_metal::to_tensor_spec<float>(host, spec));
-        case DataType::BFLOAT16: return ttnn::Tensor(tt::tt_metal::to_tensor_spec<bfloat16>(host, spec));
-        case DataType::INT32: return ttnn::Tensor(tt::tt_metal::to_tensor_spec<int32_t>(host, spec));
-        case DataType::UINT32: return ttnn::Tensor(tt::tt_metal::to_tensor_spec<uint32_t>(host, spec));
-        case DataType::UINT16: return ttnn::Tensor(tt::tt_metal::to_tensor_spec<uint16_t>(host, spec));
-        case DataType::UINT8: return ttnn::Tensor(tt::tt_metal::to_tensor_spec<uint8_t>(host, spec));
-        case DataType::INT8: return ttnn::Tensor(tt::tt_metal::to_tensor_spec<int8_t>(host, spec));
+        case DataType::FLOAT32: return host_encode<float>(host, spec, decode_dtype, fill);
+        case DataType::BFLOAT16: return host_encode<bfloat16>(host, spec, decode_dtype, fill);
+        case DataType::INT32: return host_encode<int32_t>(host, spec, decode_dtype, fill);
+        case DataType::UINT32: return host_encode<uint32_t>(host, spec, decode_dtype, fill);
+        case DataType::UINT16: return host_encode<uint16_t>(host, spec, decode_dtype, fill);
+        case DataType::UINT8: return host_encode<uint8_t>(host, spec, decode_dtype, fill);
+        case DataType::INT8: return host_encode<int8_t>(host, spec, decode_dtype, fill);
         default: TT_THROW("reshape: cannot re-tile a host tensor of dtype {}", tensor.dtype());
     }
 }
 
-ttnn::Tensor retile_host_tensor(const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape) {
+// fill is the value for the new shape's tile padding (see the call site); without it the padding is 0.
+ttnn::Tensor retile_host_tensor(
+    const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape, std::optional<float> fill) {
     using tt::tt_metal::DataType;
     using tt::tt_metal::PageConfig;
     using tt::tt_metal::TensorLayout;
@@ -637,7 +684,7 @@ ttnn::Tensor retile_host_tensor(const ttnn::Tensor& tensor, const ttnn::Shape& l
     const TensorSpec tile_spec(
         logical_shape,
         TensorLayout(dtype, PageConfig(ttnn::TILE_LAYOUT, tensor.tensor_spec().tile()), tensor.memory_config()));
-    return host_tensor_to_spec(reshaped, tile_spec);
+    return host_tensor_to_spec(reshaped, tile_spec, fill);
 }
 
 }  // namespace
@@ -706,7 +753,13 @@ ttnn::Tensor ttnn::operations::experimental::quasar::reshape(
         // inside the existing padding (conv weight preparation does), which only a view does.
         if (tensor.layout() == ttnn::TILE_LAYOUT && padded_shape == logical_shape &&
             logical_shape.volume() == tensor.logical_volume() && !host_tile_view_keeps_order(tensor, logical_shape)) {
-            return retile_host_tensor(tensor, logical_shape);
+            // The new tile padding gets pad_value as on device: when given and not skipped, and always for a
+            // BFLOAT8_B or BFLOAT4_B output.
+            std::optional<float> fill;
+            if (pad_value.has_value() && (!skip_padding_fill || tt::tt_metal::is_block_float(tensor.dtype()))) {
+                fill = detail::pad_value_as_float(*pad_value, tensor.dtype());
+            }
+            return retile_host_tensor(tensor, logical_shape, fill);
         }
         // This case has been allowed in the past though it means introducing padding values to the data.
         // Exception to the no-op guard's contract: host tensors cannot be device-sharded, so a
