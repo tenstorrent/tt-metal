@@ -17,6 +17,7 @@ from abc import ABC, abstractmethod
 # The shared legal-pair table, read only to check this model against and to
 # word a refusal. constraints.py keeps it private and exposes no accessor;
 # happy to swap this for one if the owners would rather export it.
+from helpers.chip_architecture import ChipArchitecture
 from helpers.constraints import _QUASAR_UNPACK_TO_SRCA_FORMATS
 from helpers.format_config import DataFormat
 
@@ -79,7 +80,7 @@ class ArchGolden(ABC):
 # ----------------------------------------------------------------------
 
 _QUASAR_L1 = L1Support(
-    name="Quasar",
+    arch=ChipArchitecture.QUASAR,
     formats=MX_FORMATS
     | frozenset(
         {
@@ -186,7 +187,7 @@ _WH_BH_MANTISSA_SPLIT = (4, 6)
 _WH_BH_MULTIPLIER_SRCA_BITS = 9
 
 _WORMHOLE_L1 = L1Support(
-    name="Wormhole",
+    arch=ChipArchitecture.WORMHOLE,
     formats=BLOCK_FLOAT_FORMATS
     | frozenset(
         {
@@ -233,7 +234,7 @@ class WormholeArch(ArchGolden):
 
 
 _BLACKHOLE_L1 = L1Support(
-    name="Blackhole",
+    arch=ChipArchitecture.BLACKHOLE,
     formats=BLOCK_FLOAT_FORMATS
     | frozenset(
         {

@@ -7,13 +7,14 @@ Every unit needs this and none of them owns it. Its own module so the units
 and :mod:`.arch` can both import it without a cycle. An architecture holds
 units, so a unit cannot hold the architecture.
 
-It carries the architecture's `name` so a refusal can say which device refused.
+It carries which architecture it is, so a refusal can say which device refused.
 """
 
 from dataclasses import dataclass
 from typing import FrozenSet, Sequence, Union
 
 import torch
+from helpers.chip_architecture import ChipArchitecture
 from helpers.format_config import DataFormat
 
 from .l1_codec import (
@@ -29,11 +30,18 @@ from .storage import DEST_STORAGE_FORMATS, as_dest_acc
 class L1Support:
     """An architecture's L1 format set, and the questions asked of it."""
 
-    #: Shown in refusals, so they name the device rather than the shared class.
-    name: str
+    #: Which device this is. The enum rather than a string, so a typo is an
+    #: AttributeError here instead of a refusal naming a device that does not
+    #: exist.
+    arch: ChipArchitecture
 
     #: L1 formats this architecture's unpacker can read.
     formats: FrozenSet[DataFormat]
+
+    @property
+    def name(self) -> str:
+        """The architecture's name as refusals spell it."""
+        return self.arch.name.capitalize()
 
     def __post_init__(self) -> None:
         if not self.formats:
