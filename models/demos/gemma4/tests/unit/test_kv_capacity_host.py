@@ -761,4 +761,35 @@ def test_the_finer_bucket_trims_its_page_table_but_never_below_the_bounded_windo
         tokens, page_table, kv_cache=kv_cache, last_token_idx=142, model_id=0, user_id=0
     )
     assert calls == [((1, 256), (1, cols))], "4 blocks of 64 for the 256 bucket; the ring's 16 under bounded"
-    assert generator._g4_slot_tail_gen[0] == (1, 256), "the next chunk is expected at the bucket, not at 1024"
+    assert generator._g4_tail_gen_by_owner[2] == (1, 256), "the next chunk is expected at the bucket, not at 1024"
+
+
+def test_a_resumed_request_keeps_its_own_sliding_tail_key_across_other_requests_prefills(monkeypatch):
+    """A chunked request resumed after another request's fresh prefill binds its own tail key, not the other's.
+
+    The shared sequential loop passes ``user_id=0`` (the row of a one-row page table) for every request, so the
+    tail key must come from the request's page table. Both requests here end their first chunk at 128, so a key
+    shared through that row index would hand the resumed request the other request's window.
+    """
+    monkeypatch.delenv(PREFILL_PAD_BUCKETS_ENV, raising=False)
+    generator = _padded_prefill_generator([], window=1024)
+    bound, released = [], []
+    generator._bind_sliding_tail_key = bound.append
+    generator._release_all_sliding_prefill_tails = lambda *_, req_key=None, **__: released.append(req_key)
+    kv_cache = [[SimpleNamespace(shape=(64, 8, 64, 256))], None]
+
+    def prefill(first_block: int, start: int) -> int:
+        """Prefill 128 tokens from ``start`` for the request whose ring row starts at ``first_block``."""
+        page_table = torch.arange(first_block, first_block + 16, dtype=torch.int32).reshape(1, 16)
+        tokens = torch.ones(1, 128, dtype=torch.long)
+        generator.prefill_forward_single_user_text(
+            tokens, page_table, kv_cache=kv_cache, num_cached_tokens=start, last_token_idx=127, model_id=0, user_id=0
+        )
+        return bound[-1]
+
+    first = prefill(0, 0)
+    other = prefill(16, 0)
+    resumed = prefill(0, 128)
+    assert other != first, f"two requests with different page tables share tail key {first}"
+    assert resumed == first, f"resumed key {resumed} != first-chunk key {first} (other request: {other})"
+    assert first not in released, f"the in-flight request's tail was released: {released}"
