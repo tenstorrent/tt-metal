@@ -6,7 +6,8 @@
       "BFLOAT8_B"
     ],
     "layout": [
-      "TILE"
+      "TILE",
+      "ROW_MAJOR"
     ]
   },
   "exclusions": [],
