@@ -1600,3 +1600,36 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   this branch (owner approved; backup pushed: model_bringup_backup_20261202), then resume --until GR.1.
 - 14:0x CO.1 PASS -> b169d927fa7 (MB-only tests, 5120 sweep recipe, MM_TUNED160 call-time in hooks.py, results/MB_ledger/ archive + README, single-branch README). CONVERGED (owner approved): dnijemcevic/model_bringup force-updated (lease on 0b09a80c16f) to this branch's tip; dnijemcevic/model_bringup_batching kept as an alias at the same commit; backup origin dnijemcevic/model_bringup_backup_20261202 = 0b09a80c16f.
 - 14:1x Working tree switched to dnijemcevic/model_bringup (same commit 865069aa97c; the alias pushed with it from now on). Resume --until GR.1 (DG.1, then GR.1).
+- 14:58 DG.1's own gate --check: SAFE_PYTEST_RESULT INFRA (host memory too low; not started) for the fresh determinism process next to the resident runner's model (leak ~86 GiB). Not a code failure; watching whether the agent recovers through the runner (else: stop the runner for the check or call the reset).
+- 14:59 DG.1 gate STOPPED (infrastructure): SAFE_PYTEST_INFRA host memory: MemAvailable 240.2 GiB - expected load 200.2 =
+  40.0 left, reserve 40 GiB (driver leak ~86 GiB since the 2026-12-01 15:18 boot). OWNER RAM rule reached (the reserve is
+  the practical floor): hand-off below, then the owner resets the node.
+
+### HAND-OFF 2026-12-02 ~15:05 UTC (overseer session 495327a5; node needs the owner's reset: KMD host-RAM leak)
+- BRANCHES (all pushed except DG.1's WIP): dnijemcevic/model_bringup = the converged branch (was _batching; 865069aa97c +
+  later ledger commits), dnijemcevic/model_bringup_batching = alias (same commit; push both), origin
+  dnijemcevic/model_bringup_backup_20261202 = the old model_bringup 0b09a80c16f. Working tree: ~/repos/tt-metal on
+  dnijemcevic/model_bringup. Default: single request at 5120; 8192 + packed (4x2k, 4x1792s, 8x1k) = experimental showcase.
+- RUNNING AT HAND-OFF: DG.1 (Jonathan Azpur's glue: 4 commits of origin/jazpur/dsv41-prefill-engram ported; report
+  results/DG.1_report.md written) - its code is UNCOMMITTED in the tree (22 files, +752/-118: common/prefill glue,
+  COMPRESS_KV_SERVE / _SERVED (off), history-gather topology fixes, serving_contract.md updates, contract driver config).
+  Its gate never ran (memory refusal). Safety copy: /scratch/$USER/bringup/deepseek_v41_flash_d_p/handoff_20261202/
+  (DG.1_wip.patch, DG.1_wip_untracked.tgz). DO NOT clean the tree. After the reset: `orchestrator resume` gates DG.1 first
+  (resumed after a STOP), then GR.1.
+- tt-d-gen: jazpur/dsv4-disag @ 05e48380113 cloned + built at /scratch/$USER/tt-d-gen-dsv4disag(-build) (no edits; the
+  packer workaround is in -build/README.md); BRINGUP_SERVER_REPO selects it; the spec still points at the old checkout:
+  switch serving.server_repo after DG.1 passes (owner approved the update).
+- QUEUE: DG.1 (gate) -> GR.1 (gather engine per-region overhead; map first). Then a final gate-only verification on the
+  converged branch (to define after DG.1: accuracy 5120 + 8192, determinism, cross-branch vs the backup, 5120 ladder steady
+  + resumed, stateless (ST.1), no-rebuild, packed ladders + deep sweep).
+- DONE TODAY (2026-12-02): PK8.2 (per-chip glued send; 8x1k gap 13.2 -> 8.7 ms at 1M), IX.2 (bulk selective fetch: neutral;
+  REMOVED by FIX.47, history 7fd694c2b9e), CL.2-CL.4 + FIX.46 (verification after the cleanup), ST.1 (replay path
+  stateless; replay accuracy in limits), CV.1 (MB == BT bit-identical 0 of 462; 5120 parity; 524k scatter = host stalls on
+  both, DS41-457), CO.1 (carry-over), convergence. Framework F313-F320. Research: DeepInfer replay (same-slot window,
+  replay only on repopulation), tt-d-gen DS4.1 state (jazpur/dsv4-disag; packed ~2-3 eng-weeks; no is_last to the model).
+- OPEN FOR THE OWNER: the tt-d-gen ask (is_last_chunk to the model; segment header) draft; MX.1 mixed-history diagnostic;
+  PK8.3 (batched served writes, decoded-key reuse); single-request host time (9-11 ms exposed). Parked: PS.1 scheduler
+  stand-in, tt-d-gen batched-wire test.
+- AFTER THE RESET: box check (chip locks, `HOSTS=$(hostname) recover-hosts --skip-mpi-stress-test --skip-reset`, test_box
+  with BRINGUP_SPEC), RAM baseline here, `resident start`, `orchestrator resume --spec <spec> --until GR.1 --attempts 3` in
+  tmux; watch + 15-min guard. Heartbeat prompts still name model_bringup_batching (alias): fine.
