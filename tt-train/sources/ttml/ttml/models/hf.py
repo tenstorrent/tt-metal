@@ -1,0 +1,296 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Export a ttml model as a HuggingFace model directory, for any model that can say which HF tensors each of its
+parameters holds.
+
+A model supplies a *layout*: ``{parameter name: HfTensors}``, the HF tensors one parameter holds as blocks of its rows
+(a fused ``qkv`` parameter holds q, k and v) and how their rows are arranged. The layout is built from the model's
+config, so it serves a live model and a checkpoint alike. A model's loader owns its layout
+(``ttml.models.llama.hf_layout``); this module owns what is the same for every model: splitting a parameter into its
+HF tensors, the dtypes, the sharding of the weights into files as ``save_pretrained`` does it, and the config and
+tokenizer files copied alongside.
+
+The parameters come in canonical layout (``ttml.distributed_checkpointing``): what a single-device, TP=1 model holds,
+without vocab padding. So the same writer exports a model trained with DP, FSDP or TP in-process (``export_hf``), and
+a dcp checkpoint on the host with no device (``export_hf_from_checkpoint``).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping
+
+import ml_dtypes
+import numpy as np
+
+import ttnn
+
+# (blocks, one per source) -> blocks of the same shapes.
+BlockTransform = Callable[..., list[np.ndarray]]
+
+
+@dataclass(frozen=True)
+class HfTensor:
+    """One tensor of a HuggingFace checkpoint, held as a block of a TTML parameter: a 2-D tensor as a block of its
+    rows, a 1-D tensor (a norm weight, a bias) as a block of its one row's columns."""
+
+    name: str  # as HF names it, e.g. "model.layers.0.self_attn.q_proj.weight"
+    shape: tuple[int, ...]  # its HF shape: 1-D for norm weights and biases, [out, in] otherwise
+
+    @property
+    def rows(self) -> int:
+        """The rows it fills in the parameter: a 1-D tensor is part of one row."""
+        return self.shape[0] if len(self.shape) == 2 else 1
+
+
+@dataclass(frozen=True)
+class HfTensors:
+    """The HF tensors one TTML parameter holds as blocks, in order, and how their rows are laid out. 2-D tensors stack
+    as rows (a fused ``[q; k; v]`` weight); 1-D tensors sit side by side in one row (a fused ``[k | v]`` bias)."""
+
+    tensors: tuple[HfTensor, ...]
+    # The HF blocks -> the parameter's, of the same shapes; None when the parameter holds them as HF does.
+    transform: BlockTransform | None = None
+    # The parameter's blocks -> the HF ones: the inverse of `transform`.
+    inverse: BlockTransform | None = None
+
+    def __post_init__(self) -> None:
+        if (self.transform is None) != (self.inverse is None):
+            raise ValueError(f"{[t.name for t in self.tensors]}: a transform needs its inverse, to export it back")
+        if len({len(t.shape) for t in self.tensors}) > 1:
+            raise ValueError(f"{[t.name for t in self.tensors]}: a parameter holds 1-D or 2-D tensors, not both")
+
+    @property
+    def is_row_vector(self) -> bool:
+        """Whether the tensors are 1-D, laid side by side in the parameter's one row."""
+        return len(self.tensors[0].shape) == 1
+
+
+def split_hf_tensors(array: np.ndarray, held: HfTensors) -> dict[str, np.ndarray]:
+    """The HF tensors one parameter holds, from its canonical values: the inverse of how a loader assembles the
+    parameter from them. *array* is ``[rows, cols]`` (or the parameter's ``[1, 1, rows, cols]``) and must have exactly
+    the tensors' elements: a canonical array carries no vocab padding. 2-D tensors are cut from its rows, 1-D ones from
+    its one row. Each tensor is a copy, never a view of *array*."""
+    names = [tensor.name for tensor in held.tensors]
+    array = np.asarray(array)
+    if array.ndim > 2:
+        if any(n != 1 for n in array.shape[:-2]):
+            raise RuntimeError(f"{names}: the leading dims of {array.shape} must be 1")
+        array = array.reshape(array.shape[-2:])
+    if held.is_row_vector:
+        sizes = [tensor.shape[0] for tensor in held.tensors]
+        if array.ndim != 2 or array.shape != (1, sum(sizes)):
+            raise RuntimeError(f"{names}: need one row of {sum(sizes)} values, got {array.shape}")
+        blocks = np.split(array.reshape(-1), np.cumsum(sizes)[:-1])
+    else:
+        rows = [tensor.rows for tensor in held.tensors]
+        if array.ndim != 2 or array.shape[0] != sum(rows):
+            raise RuntimeError(f"{names}: need a 2-D array of {sum(rows)} rows, got {array.shape}")
+        blocks = np.split(array, np.cumsum(rows)[:-1])
+    if held.inverse is not None:
+        blocks = held.inverse(*blocks)
+    return {tensor.name: block.reshape(tensor.shape).copy() for tensor, block in zip(held.tensors, blocks)}
+
+
+# What a model directory needs besides the weights to load with AutoModelForCausalLM / AutoTokenizer.
+HF_CONFIG_FILES = (
+    "config.json",
+    "generation_config.json",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "tokenizer.model",
+    "tokenizer_config.json",
+    "chat_template.jinja",
+    # BPE tokenizers (GPT-2, Qwen) ship these as well.
+    "added_tokens.json",
+    "merges.txt",
+    "vocab.json",
+)
+
+WEIGHTS_NAME = "model.safetensors"
+WEIGHTS_INDEX_NAME = "model.safetensors.index.json"
+
+# A parameter's stored dtype, as numpy writes it. float16 is not stored, but loaders read it, so an explicit
+# ``dtype`` may still ask for it.
+_STORED_DTYPES = {
+    ttnn.DataType.FLOAT32: np.dtype(np.float32),
+    ttnn.DataType.BFLOAT16: np.dtype(ml_dtypes.bfloat16),
+}
+# The same, by the dtype name a dcp checkpoint records.
+_CHECKPOINT_DTYPES = {"F32": np.dtype(np.float32), "BF16": np.dtype(ml_dtypes.bfloat16)}
+_EXPORT_DTYPES = frozenset((*_STORED_DTYPES.values(), np.dtype(np.float16)))
+
+
+def _export_dtype(dtype: np.dtype | type | None, stored: set[np.dtype]) -> np.dtype:
+    """The numpy dtype to write. *dtype* overrides; otherwise the one dtype the parameters share."""
+    if dtype is not None:
+        try:
+            resolved = np.dtype(dtype)
+        except TypeError:
+            resolved = None
+        if resolved not in _EXPORT_DTYPES:
+            names = ", ".join(sorted(item.name for item in _EXPORT_DTYPES))
+            raise ValueError(f"dtype must be one of {names}; the loaders read those back. Got {dtype!r}")
+        return resolved
+    if len(stored) != 1:
+        names = ", ".join(sorted(item.name for item in stored)) or "none"
+        raise ValueError(f"parameters are stored as {names}; pass dtype to write them as one dtype")
+    return next(iter(stored))
+
+
+def _refuse_unmapped(names: Iterable[str], layout: Mapping[str, HfTensors]) -> None:
+    if unmapped := sorted(set(names) - set(layout)):
+        detail = "".join(f"\n  {name}" for name in unmapped)
+        raise NotImplementedError(
+            f"export_hf has no HF tensor to write these parameters to, and would drop them:{detail}"
+        )
+
+
+def write_hf(
+    parameters: Iterable[tuple[str, np.ndarray]],
+    layout: Mapping[str, HfTensors],
+    out_dir: str | os.PathLike,
+    dtype: np.dtype | type,
+    hf_source_dir: str | os.PathLike | None = None,
+    max_shard_size: int | str = "5GB",
+) -> Path:
+    """Write the canonical *parameters*, ``(name, array)`` pairs, as a HuggingFace model directory.
+
+    Every parameter *layout* maps must come exactly once; each is split into the HF tensors its layout names
+    (``split_hf_tensors``) and written as *dtype*. The weights are laid out as ``save_pretrained`` lays them out: one
+    ``model.safetensors``, or shards of at most *max_shard_size* (``model-00001-of-00004.safetensors``, ...) with
+    ``model.safetensors.index.json``, the shards following *layout*'s order. A shard is written as soon as its tensors
+    are in, so the host holds about one shard when the parameters come in *layout*'s order. The config and tokenizer
+    files of *hf_source_dir* (the checkpoint the model was loaded from) are copied alongside, so the directory loads
+    with ``AutoModelForCausalLM.from_pretrained``. Files of an earlier export in *out_dir* are removed first.
+    """
+    from huggingface_hub import split_state_dict_into_shards_factory
+    from safetensors.numpy import save_file
+
+    written = np.dtype(dtype)
+    shapes = {tensor.name: tensor.shape for held in layout.values() for tensor in held.tensors}
+    split = split_state_dict_into_shards_factory(
+        shapes,
+        get_storage_size=lambda shape: int(np.prod(shape)) * written.itemsize,
+        filename_pattern="model{suffix}.safetensors",
+        max_shard_size=max_shard_size,
+    )
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    # A previous export's shards would be loaded alongside these.
+    stale = [out_path / WEIGHTS_NAME, out_path / WEIGHTS_INDEX_NAME, *out_path.glob("model-*-of-*.safetensors")]
+    for path in stale:
+        path.unlink(missing_ok=True)
+
+    shards = iter(split.filename_to_tensors.items())
+    shard = next(shards, None)
+    pending: dict[str, np.ndarray] = {}
+    seen: set[str] = set()
+    for name, array in parameters:
+        if name not in layout:
+            raise NotImplementedError(f"{name}: no HF tensor to write it to, and the export would drop it")
+        if name in seen:
+            raise RuntimeError(f"{name}: given twice")
+        seen.add(name)
+        for hf_name, value in split_hf_tensors(array, layout[name]).items():
+            pending[hf_name] = value.astype(written, copy=False)
+        # A shard is complete once all of its tensors are in.
+        while shard is not None and all(tensor in pending for tensor in shard[1]):
+            filename, names = shard
+            tensors = {tensor: pending.pop(tensor) for tensor in names}
+            save_file(tensors, str(out_path / filename), metadata={"format": "pt"})
+            shard = next(shards, None)
+    if missing := sorted(set(layout) - seen):
+        raise RuntimeError(f"no values were given for {missing}")
+    if split.is_sharded:
+        index = {
+            "metadata": {"total_parameters": sum(int(np.prod(shape)) for shape in shapes.values()), **split.metadata},
+            "weight_map": split.tensor_to_filename,
+        }
+        (out_path / WEIGHTS_INDEX_NAME).write_text(json.dumps(index, indent=2, sort_keys=True) + "\n")
+    if hf_source_dir is not None:
+        for file_name in HF_CONFIG_FILES:
+            source = Path(hf_source_dir) / file_name
+            if source.is_file():
+                shutil.copy2(source, out_path / file_name)
+    return out_path
+
+
+def export_hf(
+    model: Any,
+    layout: Mapping[str, HfTensors],
+    out_dir: str | os.PathLike,
+    hf_source_dir: str | os.PathLike | None = None,
+    max_shard_size: int | str = "5GB",
+    dtype: np.dtype | type | None = None,
+) -> Path:
+    """Write the parameters of the live *model* as a HuggingFace model directory (``write_hf``).
+
+    Each parameter is gathered to the host and put in canonical layout first (``canonical_parameters``), so a model
+    sharded over DP, FSDP or TP exports the same files as on one device. The weights are written as *dtype* (float32,
+    float16, or bfloat16; by default the dtype the parameters are stored in).
+
+    Raises, before anything is written:
+        NotImplementedError: the model has a parameter *layout* does not map: the export would drop it.
+        ValueError: *dtype* is not float32, float16, or bfloat16; or it was left unset and the parameters are
+            stored as more than one dtype, or as a dtype this export cannot write.
+    """
+    from ttml.distributed_checkpointing import canonical_parameters
+
+    parameters = model.parameters()
+    _refuse_unmapped(parameters, layout)
+    stored: set[np.dtype] = set()
+    if dtype is None:
+        for name in layout:
+            param_dtype = parameters[name].dtype()
+            if (numpy_dtype := _STORED_DTYPES.get(param_dtype)) is None:
+                raise ValueError(
+                    f"{name}: stored as {param_dtype}; pass dtype to export it as float32, float16, or bfloat16"
+                )
+            stored.add(numpy_dtype)
+    written = _export_dtype(dtype, stored)
+    # In the order canonical_parameters gives them, so each shard is written as soon as it is complete.
+    ordered = {name: layout[name] for name in parameters if name in layout}
+    return write_hf(
+        canonical_parameters(model, names=ordered), ordered, out_dir, written, hf_source_dir, max_shard_size
+    )
+
+
+def export_hf_from_checkpoint(
+    ckpt_dir: str | os.PathLike,
+    layout: Mapping[str, HfTensors],
+    out_dir: str | os.PathLike,
+    hf_source_dir: str | os.PathLike | None = None,
+    max_shard_size: int | str = "5GB",
+    dtype: np.dtype | type | None = None,
+) -> Path:
+    """Write the model parameters of the dcp checkpoint at *ckpt_dir* as a HuggingFace model directory, on the host
+    with no device: the offline counterpart of ``export_hf``, for a run sharded over many devices or hosts. *layout*
+    is the model's, built from its config. By default the weights keep the dtype they were saved in."""
+    from ttml.distributed_checkpointing import iter_canonical, read_index
+
+    prefix = "model/"
+    params = {
+        key[len(prefix) :]: entry
+        for key, entry in read_index(str(ckpt_dir)).entries.items()
+        if key.startswith(prefix) and entry.role == "param"
+    }
+    _refuse_unmapped(params, layout)
+    if missing := sorted(set(layout) - set(params)):
+        raise RuntimeError(f"the checkpoint has no parameters {missing}")
+    stored: set[np.dtype] = set()
+    if dtype is None:
+        for name in layout:
+            if (numpy_dtype := _CHECKPOINT_DTYPES.get(params[name].dtype)) is None:
+                raise ValueError(f"{name}: saved as {params[name].dtype}; pass dtype to export it")
+            stored.add(numpy_dtype)
+    written = _export_dtype(dtype, stored)
+    ordered = {name: layout[name] for name in sorted(layout)}  # iter_canonical gives the keys sorted
+    return write_hf(iter_canonical(str(ckpt_dir)), ordered, out_dir, written, hf_source_dir, max_shard_size)
