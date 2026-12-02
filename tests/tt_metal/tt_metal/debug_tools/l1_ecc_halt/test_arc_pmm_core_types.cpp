@@ -29,7 +29,7 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-umd/tt_device/device_event_reader.hpp>
+#include <tt-umd/device_events/device_event_reader.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
 
 #include "device_fixture.hpp"
