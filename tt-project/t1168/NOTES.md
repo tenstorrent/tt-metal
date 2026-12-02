@@ -19,6 +19,16 @@ change (no_push).
     `ttp notify --severity normal`, and writes `/home/smarton/fasth3/data/t1168/own/told/<pair>`.
 - No job of this task has run yet, so no clip, pair or number of its own exists.
 
+## State (15:34, run 4288: a wake with nothing to read yet)
+
+- FastH3's hold on its own blx04 submits ended about 14:30. Chain a's job was submitted at 14:32 as blx04 job 273
+  (`v1tm025.oq`, seed 44) and waited an hour in a line of about 9 jobs of FastH3, sulphur and quad; at 15:33 it is
+  first in line behind the running job 272. `seq` and `own` of run 4259 are alive (pids 992851 and 2165628).
+- The line moves at about 3 minutes a job, so each chain waits about 30 minutes behind the others: a about 15:40,
+  b about 16:10, c about 16:40, d about 17:10, the optional e about 17:40; each pair is in the chat by script about
+  10 minutes after its second clip. Likely end of the task 18:15, conservative 20:30.
+- No clip, pair, still read or note to sulphur yet. The steps under "Next run" are unchanged.
+
 ## Arms, jobs and pairs
 
 | chain | label | token | arm | cell |
