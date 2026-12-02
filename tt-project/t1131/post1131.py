@@ -41,7 +41,7 @@ RANK = {"a": 0, "b": 5, "c": 6, "d": 7, "e": 8}  # sparse to dense; any other ar
 DESC = {"a": "as served", "b": "H3_SOL_ATTN=0", "c": "H3_SOL_ATTN=0, no low-res", "d": "every addition off", "e": "tt-metal main",
         "j": "dense by request, LoFi ring matmuls", "jh": "dense by request, HiFi2 ring matmuls", "h": "served schedule, HiFi2 ring matmuls",
         "xm": "as served, AGMM accurate + QKV/FF-up hifi4", "xs": "as served, no step cache", "xa": "as served, no AdaLN precompute",
-        "xv": "as served, VAE decoder HiFi4"}
+        "xv": "as served, VAE decoder HiFi4", "fix": "the fix's landing head at its tree defaults"}
 WIN, GRID, EDGE, NF = 256, 64, 32, 8
 KEEP = ("name", "label", "job", "case", "kind", "seconds", "seed", "forwards", "mode", "arm_env", "arm_sinks", "size", "frames", "prompt_sha256",
         "weights", "pattern_ran", "lowres_forwards", "lowres_latent", "sol_schedule", "sol_asked", "ring_matmul_lofi", "noise_sha256",
@@ -67,7 +67,7 @@ def crc_file(path):
     return f"{crc:08x}"
 
 
-def export(src, name, rec):
+def export(src, name, rec, out):
     raw, npy = src / f"{name}.yuv", src / f"{name}.aud.npy"
     n = int(rec["raw"]["shape"][0])
     assert rec["raw"]["shape"] == [n, H * 3 // 2, W] and rec["raw"]["dtype"] == "uint8", rec["raw"]
@@ -82,7 +82,7 @@ def export(src, name, rec):
         f.setsampwidth(2)
         f.setframerate(int(rec["sampling_rate"]))
         f.writeframes(pcm.tobytes())
-    clip, tmp = OUT / "clips" / f"{name}.mp4", OUT / "clips" / f".{name}.tmp.mp4"
+    clip, tmp = OUT / "clips" / f"{out}.mp4", OUT / "clips" / f".{out}.tmp.mp4"
     run([FF, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{W}x{H}", "-r", str(FPS), "-i", str(raw), "-i", str(wav),
          "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k", "-ac", "2", *EXPORT.split(), "-threads", "4", str(tmp)])
     p = run([FP, "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=width,height,r_frame_rate,nb_read_frames",
@@ -98,14 +98,17 @@ def export_label(label):
         name = marker.stem
         if not NAME.match(name):
             continue
-        clip, strip = OUT / "clips" / f"{name}.mp4", OUT / "strips" / f"{name}.jpg"
+        # a label <model>.fix renders arm a's tokens on the fix's landing head: its clips are exported as arm fix, apart
+        # from the served commit's arm a of the same name
+        out = re.sub(r"-a-(s\d+)$", r"-fix-\1", name) if label.endswith(".fix") else name
+        clip, strip = OUT / "clips" / f"{out}.mp4", OUT / "strips" / f"{out}.jpg"
         rec = json.loads(marker.read_text())
         try:
             scratch = []
             if not clip.exists():
-                clip, scratch = export(src, name, rec)
+                clip, scratch = export(src, name, rec, out)
                 row = {k: rec.get(k) for k in KEEP}
-                row.update(clip=str(clip), clip_sha256=hashlib.sha256(clip.read_bytes()).hexdigest()[:16], export=EXPORT + ", 24 fps, AAC 192k stereo")
+                row.update(name=out, commit=rec.get("commit"), clip=str(clip), clip_sha256=hashlib.sha256(clip.read_bytes()).hexdigest()[:16], export=EXPORT + ", 24 fps, AAC 192k stereo")
                 with open(OUT / "clips" / "index.jsonl", "a") as f:
                     f.write(json.dumps(row) + "\n")
             if not strip.exists():
@@ -113,7 +116,7 @@ def export_label(label):
             assert clip.exists() and strip.exists(), (clip, strip)
             for f in scratch:
                 f.unlink(missing_ok=True)
-            print(f"POST1131 {name}: {clip}", flush=True)
+            print(f"POST1131 {out}: {clip}", flush=True)
         except Exception as e:  # one bad clip does not hold the others; its lossless frames stay
             print(f"POST1131 FAILED {name}: {type(e).__name__}: {e}", flush=True)
 
