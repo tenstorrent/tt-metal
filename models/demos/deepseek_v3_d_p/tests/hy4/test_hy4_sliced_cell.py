@@ -37,6 +37,10 @@ the column of test_sliced_cell_overfull FITS: no pair is without a row, the weig
 run's in every bit and the test PASSES (its lines say "OVERFULL at 4 x, fits here" and "0 pairs of 0 tokens"). At
 every factor the second run is also held to the host's sum over the pairs that have a row (torch, PCC > 0.999).
 
+Behind the ONE trace's time each program is timed alone as a trace of its own (``_parts``). With the trim xg the
+row index is written by the gather program's writer (kernels/shared_scatter_writer.cpp), not by a program of its
+own, so it is timed with the gather; the mock walks the same calls in the same order.
+
 Each program's circular buffers (the sum of the descriptor's buffer sizes, bytes a core) are logged where the program
 is handed to the device, on the mock too.
 The saved runs (``<HY4_PF_CELL_GOLDEN>/sliced_cell_S<S>_<case>.pt``) are written only with HY4_PF_CELL_SAVE=1.
@@ -308,6 +312,35 @@ def _overfull_size(device, S):
     )
 
 
+def _parts(op, idx_rm, w_rm, offsets, x_tiles, y, counts, regions, mask):
+    """The site's programs one by one, for the time of each alone: ([(name, fn -> the tensors it made)], the
+    tensors the parts share). With the trim xg the row index is NO program of its own: ``row_index()`` only hands its
+    tensor to the next ``untilize_gather_rows``, whose writer computes and writes it, and ONE index may wait at a
+    time (tt/hy4/shared_experts.py asserts it). So it is asked for once here, taken by the gather's part and timed
+    with it; the weighted sum's part, behind the gather's, reads the index that part wrote."""
+    deferred = "xg" in op.trims
+    row_index = op.row_index(idx_rm, offsets)
+    y_rm = op.untilize_used(y, counts, regions)
+    parts = [] if deferred else [("row index", lambda: (op.row_index(idx_rm, offsets),))]
+    parts += [
+        (
+            "untilize + row gather (xg)" + (", the row index written by it," if deferred else ""),
+            lambda: (op.untilize_gather_rows(x_tiles, row_index),),
+        ),
+        ("untilize of the rows in use", lambda: (op.untilize_used(y, counts, regions),)),
+        (
+            "weighted sum",
+            lambda: (
+                ttnn.experimental.deepseek_prefill.post_combine_reduce(
+                    y_rm, w_rm, idx_rm, mask, expert_dim=3, combine_row_index=row_index, skip_row=op.cap,
+                    output_memory_config=DRAM,
+                ),
+            ),  # fmt: skip
+        ),
+    ]
+    return parts, (row_index, y_rm)
+
+
 def _one_size(device, S):
     """(us a replay per sample, every check passed)."""
     a, b = host_case(S, seed=S + 2), host_case(S, seed=5 * S + 3)
@@ -380,7 +413,15 @@ def _one_size(device, S):
     if MOCK:
         free(outs)
         ttnn.deallocate(ttnn.untilize(y, memory_config=DRAM))
-        logger.info(f"HY4_PF_CELL {label}: the four programs compiled and placed on the mock")
+        # (the parts' calls too, in the order the board times them: what they hand each other is checked here)
+        parts, shared = _parts(op, idx_rm, w_rm, offsets, x_tiles, y, counts, regions, mask)
+        for _, fn in parts:
+            free(fn())
+        free(shared)
+        logger.info(
+            f"HY4_PF_CELL {label}: the four programs compiled and placed on the mock; the parts alone: "
+            f"{[name for name, _ in parts]}"
+        )
         return [], True
     ok = checks("eager, case A", a, f"sliced_cell_S{S}_a", outs)
     free(outs)
@@ -410,25 +451,9 @@ def _one_size(device, S):
             f"HY4_PF_CELL {label} the four programs as ONE trace, us a replay ({SAMPLES} samples of {REPLAYS} "
             f"replays): min {min(times):.1f}, median {statistics.median(times):.1f}, max {max(times):.1f}"
         )
-        parts = (
-            ("row index", lambda: (op.row_index(idx_rm, offsets),)),
-            ("untilize + row gather (xg)", None),
-            ("untilize of the rows in use", lambda: (op.untilize_used(y, counts, regions),)),
-            ("weighted sum", None),
-        )
-        row_index = op.row_index(idx_rm, offsets)
-        y_rm = op.untilize_used(y, counts, regions)
-        fns = {
-            "untilize + row gather (xg)": lambda: (op.untilize_gather_rows(x_tiles, row_index),),
-            "weighted sum": lambda: (
-                ttnn.experimental.deepseek_prefill.post_combine_reduce(
-                    y_rm, w_rm, idx_rm, mask, expert_dim=3, combine_row_index=row_index, skip_row=op.cap,
-                    output_memory_config=DRAM,
-                ),
-            ),  # fmt: skip
-        }
+        parts, shared = _parts(op, idx_rm, w_rm, offsets, x_tiles, y, counts, regions, mask)
         for name, fn in parts:
-            ptid, pouts = _capture(device, fn or fns[name])
+            ptid, pouts = _capture(device, fn)
             try:
                 ttnn.execute_trace(device, ptid, cq_id=0, blocking=True)
                 ttnn.synchronize_device(device)
@@ -443,7 +468,7 @@ def _one_size(device, S):
                 ttnn.release_trace(device, ptid)
                 free(pouts)
             logger.info(f"HY4_PF_CELL {label} {name} alone as a trace: {min(pt):.1f} us a replay (min of 3)")
-        free((row_index, y_rm))
+        free(shared)
     free((idx_rm, w_rm, offsets, x_tiles, y, counts, regions, mask, op.local_ids))
     return times, ok
 
