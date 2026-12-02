@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""post1143.py <label> | --served | --measure | --page: exports, difference videos, measures and the page of task #1143
+"""post1143.py <label> | --served | --s3 | --measure | --page: exports, difference videos, measures and the page of task #1143
 (host CPU, through fasth3-cpu; run with `python -I` from another directory than the clips).
 
 <label>    for each <name>.json in /home/smarton/fasth3/data/t1143/out/<label>/ without clips/<name>.mp4 in the result
@@ -8,6 +8,8 @@
            switch copied from the job's records, goes to clips/index.jsonl; the lossless frames are deleted.
 --served   the chat agent's front-door clips of the same prompt and seed (read only, never rendered again) are copied to
            clips/served/ as they are, with the render facts of its lane logs.
+--s3       task 1140's Sulphur 3 clips of our two scenes at 50 steps (its renders and exports, read only, by reference) get
+           a row in the index with the switches of its own job records.
 --measure  for every clip of the index without them: its difference video (each frame minus the one before, absolute
            value per colour channel, x8; same export line) under diff/, and the numbers of measures.json:
            mean |frame n+1 - frame n| of the luma (grey levels, frames 24..end, each frame's mean step removed) in the
@@ -33,6 +35,8 @@ import numpy as np
 R = Path("/home/smarton/fasth3/data/t1143/out")
 OUT = Path("/home/smarton/fasth3/private/full-steps")
 CHAT = Path("/home/smarton/chat-run/hf")
+S3 = Path("/home/smarton/fasth3/private/sulphur3/clips/index.jsonl")
+JOBS = ("ours", "task 1140")  # rows whose switches come from a job record of this project's driver
 W, H, FPS = 1344, 768, 24
 X264 = "colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv"
 EXPORT = f"-c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p -x264-params {X264}"
@@ -175,6 +179,20 @@ def served():
         print(f"POST1143 served {name}", flush=True)
 
 
+def sulphur3():
+    have = {r["name"] for r in rows()}
+    for line in S3.read_text().splitlines() if S3.exists() else []:
+        r = json.loads(line)
+        m = NAME.match(r.get("name") or "")
+        if not m or r["name"] in have or not Path(r.get("clip") or "").exists():
+            continue
+        if (m.group(2), int(m.group(6))) not in (("alley", 6), ("ex4s", 44)) or r.get("forwards") != 49 or r.get("seconds") != 10:
+            continue
+        add_row({**r, "scene": m.group(2), "source": "task 1140", "box": "blx04", "release": r.get("commit") or r.get("release"),
+                 "rendered": r.get("rendered") or datetime.fromtimestamp(Path(r["clip"]).stat().st_mtime, timezone.utc).astimezone(PST).strftime("%Y-%m-%d %H:%M PST")})
+        print(f"POST1143 s3 {r['name']}", flush=True)
+
+
 def windows(scene):
     p = OUT / "windows.json"
     return (json.loads(p.read_text()) if p.exists() else {}).get("ex4" if scene.startswith("ex4") else scene)
@@ -237,7 +255,7 @@ def measure():
 
 def switches(row):
     """One line of the speed defaults of a clip, every part from its job's records."""
-    if row.get("source") != "ours":
+    if row.get("source") not in JOBS:
         return f"as served: mode {row.get('served_mode_id')} (steps {row.get('served_steps')}), no switch of ours; box {row.get('box')}, {row.get('job')}"
     ap, load, arm = row.get("applied") or {}, row.get("load_env") or {}, row.get("arm_env") or {}
     sw = row.get("load_switches") or {}
@@ -253,13 +271,13 @@ def switches(row):
             f"shift {row.get('video_shift')}/{row.get('audio_shift')}, {row.get('num_inference_steps')} steps ({row.get('forwards')} forwards)")
 
 
-TITLE = {"v1nm025": "Mystic full (v1nm025)", "v1n": "ErosMax full (v1n)", "h3": "base H3 full"}
+TITLE = {"v1nm025": "Mystic full (v1nm025)", "v1n": "ErosMax full (v1n)", "h3": "base H3 full", "s3": "Sulphur 3 (task 1140's render)"}
 ARM = {"a": "tree defaults", "n": "tree defaults, step cache off", "d": "speed defaults disabled", "dg": "disabled but the matmul mode (balanced)",
        "dq": "disabled but to_qkv LoFi", "df": "disabled but FF-up LoFi", "dx": "disabled but ring attention LoFi"}
 
 
 def title(row):
-    if row.get("source") != "ours":
+    if row.get("source") not in JOBS:
         return f"{row.get('mode')} as served (front door)"
     m = NAME.match(row["name"])
     return f"{TITLE.get(m.group(1), m.group(1))}, {ARM.get(row.get('mode'), row.get('mode'))}, {m.group(3)} s"
@@ -309,7 +327,7 @@ def page():
         out.append(f"<h2>{head}</h2>")
         for r in mine:
             m, clip = got.get(r["name"], {}), Path(r["clip"])
-            noise = (r.get("noise_sha256") or [{}])[0].get("video") if r.get("source") == "ours" else "not ours to read"
+            noise = (r.get("noise_sha256") or [{}])[0].get("video") if r.get("source") in JOBS else "not ours to read"
             out.append(
                 f"<div class=c><b>{html.escape(title(r))}</b><br><small>{html.escape(r['name'])}</small>"
                 f"<video controls loop muted preload=metadata src='{os.path.relpath(clip, OUT / 'pages')}'></video>"
@@ -337,7 +355,7 @@ def text(names):
     out.append(f"Page with each difference video below its clip: {OUT / 'pages' / 'index.html'}")
     for n in names:
         r = by[n]
-        if r.get("source") == "ours":
+        if r.get("source") in JOBS:
             out.append(f"{n}: blx04 job {r.get('job')}, device time {r.get('render_s')} s, start noise {(r.get('noise_sha256') or [{}])[0].get('video', '')[:16]}. {switches(r)}")
         else:
             out.append(f"{n}: {switches(r)}, {r.get('render_s')} s")
@@ -357,6 +375,10 @@ if __name__ == "__main__":
     fcntl.flock(lock, fcntl.LOCK_EX)  # the chain's export and the early notify's never run at once
     if arg == "--served":
         served()
+    elif arg == "--s3":
+        sulphur3()
+        measure()
+        page()
     elif arg == "--measure":
         measure()
     elif arg == "--page":
