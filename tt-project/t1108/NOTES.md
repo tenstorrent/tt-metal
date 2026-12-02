@@ -174,3 +174,15 @@ of TABLE-notes.txt (job 057: load time, clips); `python3 table1108.py ef845e9eb2
 check main's HyperFlow rows sit beside task #1109's (same seeds), each with its strip and pair; notify (normal, under
 2,000 chars, PST); `ttp obligation progress o379`; delete the new .yuv files; tp-commit and `tp-commit --check`;
 result.json `done`, `no_push`, cells hyperflow-main-s43 / -s44 as run or as not run with the reason. No further job.
+
+## State at 20:50 PST 12-01 (run 4082): FINAL. HyperFlow seeds 43 and 44 kept; table final; nothing queued
+
+- Job 057 (HyperFlow, 20:24-20:32 PST): both clips, load 377 s (cold), first clip 59.9 s, warm clip 23.6 s, exit 0.
+  kept_min 0.840 / 0.857 (seeds 43 / 44); stills kept on both (looks.json; `looked.hf` = 3). HyperFlow on main: kept 3 of 3.
+- Main beside ltx-rt (task #1109's clips, same seed, noise, grid, all dense): HyperFlow 0.852 / 0.840 / 0.857 against
+  0.846 / 0.833 / 0.847; with LightX2V's two pairs the trees agree within 0.02 on 5 of 5 pairs.
+- TABLE-head.txt is the final answer; TABLE.txt regenerated; pairs for hf seeds 43 and 44 built.
+- Deleted: the two new .yuv files and main's kernel cache (data folder 0.5 G). No job of this task is queued or running.
+- Left: the worktree tt-project/worktrees/t1108-main (main ef845e9eb28a with its build), for the harness to prune.
+
+Nothing is left to do for this task.

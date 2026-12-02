@@ -14,7 +14,9 @@ Jobs: blx04 job 007 (Mystic 0.25, 16:08-16:18 PST 12-01) made no clip: its first
   So the 5th job went to LightX2V, whose device weights are cached (task #1060's leaf, linked): job 049 (HyperFlow, queued)
   was cancelled by the task before it started (not a started job) and job 053 (LightX2V) queued at 19:27 PST. HyperFlow seeds 43 and 44
   were then left out: the cap of 5 started jobs was used up. The 19:45 PST 12-01 update raised the cap to 6 for them: job 057
-  (HyperFlow seeds 43 and 44, 600 s preemptable) queued at 19:55 PST. No job follows it, whatever it gives.
+  (HyperFlow seeds 43 and 44, 600 s preemptable) queued at 19:55 PST and ran 20:24-20:32 PST 12-01: both clips, load 377 s (cold
+  again: the conversion of the HyperFlow weights), first clip 59.9 s, the warm clip 23.6 s; exit 0. Six jobs started in all
+  (007, 017, 036, 045, 053, 057); none follows.
   Job 053 (LightX2V, 19:27-19:43 PST 12-01) gave all 3 clips: load 121 s, first clip 54.4 s, a warm clip 16.8 s.
 Like for like with ltx-rt's own renders of this request (task #1109, blx04 job 016, ltx-rt 2c54fa19e0ee, read from its records at
   17:46 PST 12-01): the start noise is the same on both trees for the same seed (sha256 of the drawn noise, seed 42: video 8373e3a61427c5c3,
@@ -76,7 +78,7 @@ Every known difference between main's render and ltx-rt's same-driver render, ea
      differ here (245 frames, the serving box's own export run).
   10. box and driver: same box (blx04), our own drivers on both (drive_t1108.py on main, drive_t1109.py on ltx-rt), not the served API.
   11. VAE decode and audio decode code: NOT CHECKED.
-Pairs with the same-driver ltx-rt clip on the left: pairs/ex4-s<seed>-<arm>-ltxrt-samedriver_left-main_right.mp4 (m025 and v1t, all
-  seeds; hf seed 42; lx seeds 42 and 44: task #1109's all-dense clips). LightX2V seed 43 has no all-dense ltx-rt clip, so its pair is
+Pairs with the same-driver ltx-rt clip on the left: pairs/ex4-s<seed>-<arm>-ltxrt-samedriver_left-main_right.mp4 (m025, v1t and hf, all
+  seeds; lx seeds 42 and 44: task #1109's all-dense clips). LightX2V seed 43 has no all-dense ltx-rt clip, so its pair is
   pairs/ex4-s43-lx-ltxrt-samedriver-dsss_left-main-dense_right.mp4 (ltx-rt with Sol on 3 of 4 forwards on the left, labelled so).
   clips/ltxrt-box-<arm>-ex4-s<seed>.mp4 are copies of those same-driver ltx-rt clips.
