@@ -1859,6 +1859,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         rung = self._select_bucket(min_len) if self.bucket_denoise else self._padded_length(min_len)
         geometry = build_vsa_geometry(segments, grid, sp_factor=self.sp_factor, padded_len=rung)
         self._log(f"VSA geometry: {geometry.n_real_tiles} tiles in {geometry.n_blocks} blocks at rung {rung}")
+        logger.info(f"SCRATCH vsa prefix_segments={tuple(segments)} grid={tuple(grid)} min_len={min_len} rung={rung}")
         return geometry
 
     # ------------------------------------------------------------------ decode
