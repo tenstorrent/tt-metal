@@ -31,6 +31,10 @@ class _WeightedPayloadSpec:
         if key == "box.device_params":
             v = dict(v or {})
             v.setdefault("fabric_payload_bytes", self._payload)
+            from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
+
+            if settings.get("L1_SMALL") != "spec":  # (P-in-rel7: D's l1_small, P1D)
+                v["l1_small_size"] = int(settings.get("L1_SMALL"))
         return v
 
 

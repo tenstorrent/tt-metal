@@ -61,9 +61,16 @@ FABRIC_PAYLOAD = 10880  # B: one 10240 B expert row + its 32 B trailer per packe
 def fabric_payload() -> int:
     """The fabric packet payload the model's meshes open with: FABRIC_PAYLOAD (a row a packet), or with MOE_IMPL=block,
     MOE_BLOCK_SRC=block and MOE_BLOCK_SPLIT_ROWS=on the block's split-rows payload (tt/moe_block_v2_adapter.py
-    FABRIC_PAYLOAD_SPLIT, 6208 B: a row as two packets)."""
+    FABRIC_PAYLOAD_SPLIT, 6208 B: a row as two packets). FABRIC_PAYLOAD=5184 (P-in-rel7) overrides both; split rows
+    only (a whole row does not fit)."""
     from .settings import settings
 
+    forced = settings.get("FABRIC_PAYLOAD")
+    if forced != "auto":
+        assert settings.get("MOE_BLOCK_SPLIT_ROWS") == "on" and settings.get("MOE_BLOCK_SRC") == "block", (
+            "FABRIC_PAYLOAD=%s needs the block's split rows (MOE_BLOCK_SRC=block, MOE_BLOCK_SPLIT_ROWS=on)" % forced
+        )
+        return int(forced)
     if (
         settings.get("MOE_IMPL") == "block"
         and settings.get("MOE_BLOCK_SRC") == "block"

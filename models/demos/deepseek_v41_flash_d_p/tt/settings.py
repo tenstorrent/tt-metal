@@ -638,6 +638,20 @@ TABLE = {
         "and combine send each row as two packets (the ops read the payload the mesh opened with). off = 10880 B, a "
         "row a packet, as MOE_BLOCK_SRC=main / carried",
     ),
+    "FABRIC_PAYLOAD": Setting(
+        "auto",
+        ("auto", "5184"),
+        "P1D (P-in-rel7, 2026-12-02): the fabric packet payload. auto = tt/weighted_combine.fabric_payload's choice "
+        "(6208 B split rows, else 10880 B). 5184 = P in one process with D (one fabric config per process): D's decode "
+        "MoE clashes its static CBs with an L1 buffer at 6208 B, while 5184 B works for both [M .44, p7demo]. It is "
+        "the floor for split rows, because routed_experts_combine needs half a row plus its trailer (5152 B)",
+    ),
+    "L1_SMALL": Setting(
+        "spec",
+        ("spec", "20480"),
+        "P1D (P-in-rel7, 2026-12-02): the mesh's l1_small_size. spec = the spec's device_params (24576). 20480 = D's, "
+        "for P in one process with D: P's 24576 moves an L1 buffer into D's decode-MoE CBs [M .44, p7demo]",
+    ),
     "MESH_PROGRAMS": Setting(
         "on",
         ("legacy", "on"),
