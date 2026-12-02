@@ -31,19 +31,27 @@ namespace {
 
 constexpr const char* kOp = "fused_recurrent_gated_delta_rule";
 
-// The op's pick of NV when the program config leaves it out, one unit per core. Splitting a head shortens a core's
-// compute, but the head's state bytes stay, and every extra core adds DRAM and NoC traffic. Measured on a P100 at
-// T = 1 and T = 4, fp32 and bf16 inputs, 6 to 96 heads: four slices won up to 72 cores and lost to two slices at 96;
-// two slices won wherever they fit the grid.
-constexpr uint32_t kMaxCoresFourSlices = 72;
-uint32_t default_num_slices(uint32_t heads, uint32_t Vt, uint32_t grid_cores) {
-    if (Vt % 4 == 0 && heads * 4 <= std::min(grid_cores, kMaxCoresFourSlices)) {
-        return 4;
-    }
-    if (Vt % 2 == 0 && heads * 2 <= grid_cores) {
-        return 2;
-    }
-    return 1;
+// The cost model: the program's device time in ns for `heads` heads of Kt x Vt state tiles, T tokens, NV slices per
+// head on C cores, U units on the busiest core. Integer arithmetic, so the Python mirror gives the same number.
+// Fitted on a P100 (fp32 inputs, the state in DRAM, 6 to 384 heads, one to twelve units per core):
+//   a core's first unit and token      4000 + 3150 Vs - 100 Vs^2   Vs = Vt / NV, the unit's V tile columns
+//   each later token                   2950 + 1420 Vs
+//   each later unit's first token      3000 + 1100 Vs
+//   the call's state, read and written 12.5 per state tile         the part the compute does not hide
+//   each core                          75                          DRAM and NoC traffic of one more core
+// and, when the state traffic is the bound (large batches): 2000 + 25 per state tile.
+// Splitting a head shortens a core's compute, but the head's state bytes stay and every core adds traffic, so the
+// largest NV is not always the fastest: at one token four slices win up to 72 cores, and two wherever they fit.
+uint64_t predicted_time_ns(uint64_t heads, uint64_t Kt, uint64_t Vt, uint64_t T, uint64_t NV, uint64_t C, uint64_t U) {
+    const uint64_t Vs = Vt / NV;
+    const uint64_t first = 4000 + 3150 * Vs - 100 * Vs * Vs;
+    const uint64_t later_token = 2950 + 1420 * Vs;
+    const uint64_t later_unit = 3000 + 1100 * Vs;
+    const uint64_t state_tiles = heads * Kt * Vt;
+    const uint64_t core =
+        first + (T - 1) * later_token + (U - 1) * (later_unit + (T - 1) * later_token) + state_tiles * 25 / 2 + 75 * C;
+    const uint64_t dram = 2000 + state_tiles * 25;
+    return std::max(core, dram);
 }
 
 }  // namespace
@@ -63,6 +71,7 @@ std::tuple<uint32_t, uint32_t, uint32_t> FusedRecurrentGdnGeometry::unit(uint32_
 FusedRecurrentGdnGeometry resolve_fused_recurrent_gdn_geometry(
     uint32_t batch_size,
     uint32_t num_value_heads,
+    uint32_t key_dim,
     uint32_t value_dim,
     uint32_t num_tokens,
     uint64_t grid_x,
@@ -88,6 +97,8 @@ FusedRecurrentGdnGeometry resolve_fused_recurrent_gdn_geometry(
         num_value_heads,
         grid_x,
         grid_y);
+    TT_FATAL(key_dim >= 32 && key_dim % 32 == 0, "{}: K must be a non-zero multiple of 32, got {}", kOp, key_dim);
+    const uint32_t Kt = key_dim / 32;
     const uint32_t Vt = value_dim / 32;
     const uint32_t grid_cores = static_cast<uint32_t>(grid_x * grid_y);
     const uint32_t heads = batch_size * num_value_heads;
@@ -107,9 +118,28 @@ FusedRecurrentGdnGeometry resolve_fused_recurrent_gdn_geometry(
         "{}: program_config.units_per_core must be at least 1, got {}",
         kOp,
         units_per_core.value_or(0));
-    const uint32_t NV = num_slices ? *num_slices : default_num_slices(heads, Vt, grid_cores);
+    // The cores of a slice count: as many as the units_per_core cap asks for, else the units spread over the grid.
+    const auto cores_of = [&](uint32_t nv) {
+        const uint32_t n = heads * nv;
+        return units_per_core ? gdn_decode_units::cores_for(n, *units_per_core) : std::min(n, grid_cores);
+    };
+    const auto time_of = [&](uint32_t nv, uint32_t tokens) {
+        const uint32_t n = heads * nv;
+        const uint32_t c = cores_of(nv);
+        return predicted_time_ns(heads, Kt, Vt, tokens, nv, c, gdn_decode_units::busiest_core_units(n, c));
+    };
+    // The op's pick of NV: the lowest estimate at one token among the slice counts that fit; a tie goes to the
+    // smaller NV. The estimate is fitted at one token, and the measured picks at more tokens are the same.
+    uint32_t NV = num_slices.value_or(1);
+    if (!num_slices) {
+        for (const uint32_t nv : {2u, 4u}) {
+            if (Vt % nv == 0 && cores_of(nv) <= grid_cores && time_of(nv, 1) < time_of(NV, 1)) {
+                NV = nv;
+            }
+        }
+    }
     const uint32_t N = heads * NV;
-    const uint32_t C = units_per_core ? gdn_decode_units::cores_for(N, *units_per_core) : std::min(N, grid_cores);
+    const uint32_t C = cores_of(NV);
     TT_FATAL(
         C <= grid_cores,
         "{}: program_config.units_per_core ({}) puts {} units on {} cores, and the grid has {}",
@@ -124,7 +154,8 @@ FusedRecurrentGdnGeometry resolve_fused_recurrent_gdn_geometry(
         .num_cores = C,
         .num_units = N,
         .grid_y = static_cast<uint32_t>(grid_y),
-        .num_value_heads = num_value_heads};
+        .num_value_heads = num_value_heads,
+        .predicted_time_ns = time_of(NV, num_tokens)};
 }
 
 namespace {
@@ -334,7 +365,8 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> fused_recurrent_gated_delt
     }
     // The geometry, with the program config's rules.
     const auto grid = dev->compute_with_storage_grid_size();
-    const FusedRecurrentGdnGeometry geo = resolve_fused_recurrent_gdn_geometry(B, HV, d.V, T, grid.x, grid.y, config);
+    const FusedRecurrentGdnGeometry geo =
+        resolve_fused_recurrent_gdn_geometry(B, HV, K, d.V, T, grid.x, grid.y, config);
     const auto kernel_cfg = init_device_compute_kernel_config(
         dev->arch(),
         compute_kernel_config,
