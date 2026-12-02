@@ -1,0 +1,98 @@
+{
+ "own-v1t8-ex4": [
+  "RESULT: this pair shows the gain by RULE.txt (measure 1 GAIN, measure 3 GAIN, measure 2 no difference, nothing worse in B).",
+  "AI read of the stills (nobody watched motion): 4x hedgehog crop at frame 120: B shows eyelashes and finer fur strands that A lacks; sign crop: B a touch crisper on letter edges and small print.",
+  "AI read of the stills (nobody watched motion): strip: the same scene and motion in both. Frame-difference images (text and leaves windows): A carries more and brighter specks than B, most at frame 120. The temporal sign crops are steady in both.",
+  "Brightness: both arms sit 6 to 7 grey levels under the start picture; the four off do not change that.",
+  "Both clips ran on tree 3159993419c8 with task 1125's driver, not on the served tree 9cf21b09f31b: the split below renders both ends again on the served tree."
+ ],
+ "own-m8-ex4": [
+  "RESULT (cell mystic8-ex4): this pair does not show the gain by RULE.txt. Detail is 2% lower in B at frame 24 and 24% higher at frame 120 (the rule asks for 10% at both frames). Static regions: text 14% higher in B, leaves 1% lower (small). Brightness: B is 1.9 grey levels further from the start picture at frame 24 and the same at frame 120 (small); the darkening by frame 120 (-11.3 against -11.4) is not cured.",
+  "AI read of the stills (nobody watched motion): 4x crops at frame 120: B is crisper. The hedgehog's eyes and eyelids are drawn more clearly and the sign's letter edges are sharper; A is softer on both. The temporal sign crops (frames 120 to 127) are steady in both arms, B crisper in each.",
+  "AI read of the stills (nobody watched motion): frame-difference images of the text window: the letters' outlines are about as bright in both arms; in B a leaf moves into the window's lower right corner at frames 60 and 120, which adds to B's text number. These stills show no flicker in either arm.",
+  "AI read of the stills (nobody watched motion): strip: the same start noise, but the arms part. The store backdrop has changed to plant shelves by frame 60 in B and only by frame 121 in A (20 dB between the arms at frame 24, 17 dB at frame 120)."
+ ],
+ "own-m8-alley": [
+  "RESULT (cell mystic8-alley): no verdict. The two arms are different pictures from frame 0 although the start noise is the same (17 dB at frames 0 and 8; text to video; RULE.txt addendum 3).",
+  "AI read of the stills (nobody watched motion): face crops, frames 150 to 154: a small, far-away face in both. A: glasses and a dark mouth made out in all five frames, the face smeared. B: glasses made out in all five, nose and mouth fainter. The same count in both: no difference, and it compares two scenes.",
+  "AI read of the stills (nobody watched motion): strip: the same alley, blue door, scooter and seated woman in both, with different walls, flower pots and camera path."
+ ],
+ "split-ends": [
+  "RESULT: this pair shows the gain by RULE.txt (measure 1 GAIN, measure 3 GAIN, measure 2 no difference, nothing worse in B). It is the pair of own-v1t8-ex4 again, on the served tree 9cf21b09f31b (jobs 227 and 232): the second pair of jobs that shows it.",
+  "AI read of the stills (nobody watched motion): 4x hedgehog crop at frame 120: B shows eyelashes, a clearer mouth line and teeth, and crisper fur; the sign's lettering is about equal, B a touch crisper.",
+  "AI read of the stills (nobody watched motion): strip: the same scene and backdrop through the clip in both arms. Frame-difference images: A has more bright specks in the text window at frames 60 and 120 and a few in the leaves window; B is dimmer and more even. The temporal sign and flower crops (frames 120 to 127) are steady in both.",
+  "Brightness: both arms sit 6 to 7 grey levels under the start picture; the four off do not change that."
+ ],
+ "split-ox": [
+  "RESULT: ring SDPA at hifi2 alone against the four on (jobs 235 and 227). Detail +11% at frame 24 and +3% at frame 120 (small by RULE.txt); static text -14%, leaves -12% (small); brightness no difference. Of the four-off gain that is all of it on detail at frame 24, a third at frame 120, and about half on both static windows: it does not carry either measure alone.",
+  "AI read of the stills (nobody watched motion): 4x hedgehog crop at frame 120: B draws eyelashes above both eyes and the eye rims are a little sharper; fur and the sign's lettering are the same.",
+  "AI read of the stills (nobody watched motion): frame-difference image of the text window: B is a little dimmer than A; bright specks remain at frame 120."
+ ],
+ "split-oq": [
+  "RESULT: to_qkv at hifi2 alone against the four on (jobs 237 and 227). Static text -26%, leaves -23% (GAIN by measure 3): 92% and 90% of the four-off gain, so by the two-thirds test this switch carries the static-region gain alone. Detail +0% at frame 24 and -3% at frame 120: none of the detail gain. Brightness no difference.",
+  "AI read of the stills (nobody watched motion): 4x hedgehog crop at frame 120: about the same as A (a faint eyelash on one eye); the sign's lettering is the same.",
+  "AI read of the stills (nobody watched motion): frame-difference image of the text window: B is visibly dimmer than A with fewer bright specks, most clearly at frame 120."
+ ],
+ "split-og": [
+  "RESULT: matmul mode accurate alone against the four on (jobs 243 and 227). Detail +0% at frame 24 and +1% at frame 120; static text +2%, leaves +5%; brightness no difference: NO DIFFERENCE on every measure. It carries nothing alone. The two clips are nearly the same pixels (38 to 43 dB).",
+  "AI read of the stills (nobody watched motion): 4x hedgehog crop at frame 120: the same as A (no eyelashes, the same mouth and fur); the sign's lettering is the same.",
+  "AI read of the stills (nobody watched motion): frame-difference image of the text window: as bright as A at all four frames."
+ ],
+ "split-of": [
+  "RESULT: FF-up at hifi2 alone against the four on (jobs 246 and 227). Detail +2% at frame 24 and +4% at frame 120 (22% and 40% of the four-off gain); static text +7%, leaves +6% (a little more change than A, inside the no-difference band); brightness no difference. It carries neither measure alone.",
+  "AI read of the stills (nobody watched motion): 4x hedgehog crop at frame 120: the eyes are drawn a little differently (a coloured rim around the iris, heavier lids) and the mouth shows teeth as in the four-off clip; no eyelashes; fur and the sign's lettering are the same. Of the one-off arms this one moves the picture most (28 dB against A at frame 120).",
+  "AI read of the stills (nobody watched motion): frame-difference image of the text window: about as bright as A; a bright speck remains at frame 120."
+ ],
+ "own-v1t4-ex4": [
+  "RESULT: this pair does not show the gain by RULE.txt. Detail is 8% higher in B at frame 24 and 9% at frame 120 (small; the rule asks for 10% at both). Static regions: text 28% lower in B, leaves 19% lower (small; the rule asks for 20% on both). Brightness: B is 0.7 grey levels further from the start picture at frame 120 (small).",
+  "AI read of the stills (nobody watched motion): 4x crops at frame 120: B's hedgehog has eyelashes and a clearer mouth line, the fur slightly crisper; the sign is about equal.",
+  "AI read of the stills (nobody watched motion): strip: A keeps the store sign as backdrop through the clip. In B the backdrop turns into a wall of hanging plants from about frame 121 (faded at 121, gone at 181 and 242): B drifts from the start picture's backdrop and the arms part (20.8 dB at frame 120).",
+  "AI read of the stills (nobody watched motion): frame-difference images: A has a few brighter specks in the text window at frames 60 and 120, B is dimmer; the leaves windows are about equal. The temporal sign and flower crops (frames 120 to 127) are steady in both; B's flower crop shows the changed backdrop."
+ ],
+ "own-v1t4-alley": [
+  "RESULT: no verdict. The two arms are different pictures from frame 0 although the start noise is the same (17.5 dB at frame 0, 18.3 dB at frame 8; text to video; RULE.txt addendum 3).",
+  "AI read of the stills (nobody watched motion): face crops, frames 150 to 154: garbled in both. A: a grey-haired woman, glasses made out in all five frames, the face streaked. B: glasses made out in all five, nose and mouth a reddish smear. The same count in both: no difference, and it compares two scenes.",
+  "AI read of the stills (nobody watched motion): strip: the same alley, blue door, scooter and seated woman in both, with different walls, flower pots and camera path. The temporal door and stone crops (frames 120 to 127) are steady in both arms."
+ ],
+ "own-v1t8-alley": [
+  "RESULT: no verdict. The two arms are different pictures from frame 0 although the start noise is the same (18.1 dB at frame 0, 18.3 dB at frame 8; text to video; RULE.txt addendum 3).",
+  "AI read of the stills (nobody watched motion): face crops, frames 150 to 154: A: a grey-blond woman with tinted glasses, glasses and mouth made out in all five frames, a little smeared. B: a grey-haired woman, glasses, nose and mouth made out in all five. The same count in both (measure 4 asks for A at one frame or fewer): no gain by the rule; B's face is a little cleaner, on a different scene.",
+  "AI read of the stills (nobody watched motion): strip: the same alley, blue door, scooter and seated woman in both, with different shutters, flower pots and camera path. The temporal door and stone crops (frames 120 to 127) are steady in both arms."
+ ],
+ "fd-v1t8-ex4": [
+  "RESULT: small gain in detail (+4% at frame 24, +10% at frame 120); no difference in brightness; no static verdict (f301 filters its encode, f302 does not).",
+  "AI read of the stills (nobody watched motion): 4x hedgehog crop at frame 120: B (f302) shows eyelashes and a little finer fur; A is smoother.",
+  "With f301's filter applied to B afterwards, B's static numbers are 33% and 28% under A's (for information: B was encoded twice then)."
+ ],
+ "fd-v1t8-alley": [
+  "RESULT: no verdict. The two arms are different pictures from frame 0 (text to video; 17 dB at frame 8; RULE.txt addendum 3).",
+  "AI read of the stills (nobody watched motion): she sits far from the camera and her face is a few dozen pixels. A: smeared, the glasses a blur. B: the glasses a little more defined, the face still smeared."
+ ],
+ "fd-v1t4-ex4": [
+  "RESULT: detail +2% at frame 24 and +9% at frame 120 (below the 3% line at frame 24: no gain by RULE.txt); no difference in brightness; no static verdict (f301's filter).",
+  "AI read of the stills (nobody watched motion): 4x hedgehog crop at frame 120: B shows eyelashes and teeth that A lacks; both are softer than at 8 steps."
+ ],
+ "fd-v1t4-alley": [
+  "RESULT: no verdict. Different pictures from frame 0 (19 dB at frame 8; RULE.txt addendum 3).",
+  "AI read of the stills (nobody watched motion): her face is garbled in both (the glasses a smear, the mouth a blotch); B is no better."
+ ],
+ "fd-m8-ex4": [
+  "RESULT (cell mystic8-ex4): small gain in detail by the numbers (+9%, +12%), but the two arms take different camera paths (20 dB at frame 24, 14 dB at frame 120), so the frame-120 crops are not like for like. Static text unchanged (1.17 against 1.15). The darkening by frame 120 (-12.5 against -12.9 grey levels) is not cured; bright areas sit 1.8 and 3.7 levels further from the start picture in B.",
+  "AI read of the stills (nobody watched motion): strip: in A the store sign is gone by frame 60; in B it stays at frame 60 and the camera pushes in further by frame 121. 4x crop at frame 120: B's hedgehog is larger in the frame with crisper eyes.",
+  "This front-door pair does not count for RULE.txt's gain. The pair of this model with both clips ours on blx04 and the same start noise is own-m8-ex4."
+ ],
+ "fd-m8-alley": [
+  "RESULT (cell mystic8-alley): no verdict. Different pictures from frame 0 (18 dB at frame 8; RULE.txt addendum 3).",
+  "AI read of the stills (nobody watched motion): A: glasses and mouth roughly made out, smeared. B: glasses made out, the face smeared. No clear difference."
+ ],
+ "s3-49-ex4": [
+  "RESULT: detail +13% at frame 24 and +20% at frame 120 by the numbers, but the scenes part after frame 60 (25 dB at frame 24, 16 dB at frame 120) and B is more than the four off (hifi4, step cache off, VAE decoder HiFi4, AdaLN precompute off). The camera moves, so the static windows are not static here: no static verdict of weight.",
+  "AI read of the stills (nobody watched motion): the frame-120 crops show different framings; both are sharp.",
+  "Brightness: frame 24 -0.5 (A) against -1.7 (B); frame 120 +6.4 against +3.2.",
+  "B's proof is its load switches in task 1140's job record (the env at the build); that record holds no read-back from the built model."
+ ],
+ "s3-49-alley": [
+  "RESULT: no verdict. Different pictures from frame 0 (14 dB; RULE.txt addendum 3).",
+  "AI read of the stills (nobody watched motion): A (the four on): her face is blotched in all five frames (dark patches across eyes and nose). B: glasses and the outline of the face are defined and stable in all five, still soft. A small, far-away face."
+ ]
+}
