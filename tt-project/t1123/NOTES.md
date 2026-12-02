@@ -35,8 +35,9 @@ Files made (CPU, `merge1123.py`, task #1109's add, 202 of 202 Mystic targets mer
 - `weights/s3m025.safetensors` sha256 003bcd2ce58da905b1f40d000e1a23d68dd2c84b54b359fedf747b5c3192d937; the file was
   removed for disk at 04:51 PST and the sequence merges it again and compares the sha256 before it is used.
 
-Step-adapter route (`hybrid1123.sh <base>` -> task #1140's `hybrid1140.py`, read only): the pruned file becomes a
-regular H3 folder with base H3's time embedder and AdaLN projections (106 tensors). Proven for s3m025 on the CPU side:
+Step-adapter route (`hybrid1123.sh <base>`; for s3m025 task #1140's `hybrid1140.py`, read only; for v1n and v1nm025
+my `hybrid1123.py`, see below): the pruned file becomes a regular H3 folder with base H3's time embedder and, for
+s3m025, base H3's AdaLN projections (106 tensors). Proven for s3m025 on the CPU side:
 51 AdaLN linears, worst relative error 2.14e-04 against the builder's limit 2e-3 (`check/hybrid-s3m025.SOURCE.json`;
 the folder was removed for disk and is built again when its rows start). On such a folder the tree merges HyperFlow's
 4 time-embedder targets onto base H3's time embedder: they are rebuilt, not left out (verify `merged_targets` = 316 in
@@ -53,16 +54,31 @@ file once nothing needs it, each rebuilt folder after both its rows. Ledger entr
 - `seq1123t` (run 4149; `bash t1123/seq1123s.sh`, log `chains/seq.log`): starts and adopts the chains
   (`chain1123s.sh <row> <label> <plan> <base> <jobs>` -> `run1123s.sh` -> `drive_t1123s.py`), posts each clip
   (`post1123s.py`: difference video, strip, notify), records obligation progress every 90 ticks.
-- chain m100 (`chains/m100.log`, `.state`): its first submit waits for a place among FastH3's 8 waiting jobs.
-- `adaln1123` (CPU): `adaln1123.py` on v1n and v1nm025, result `check/adaln1123.json` (see below).
+- chain m100 (`chains/m100.log`, `.state`): its first job is blx04 job 160 (submitted 05:06 PST 12-02; converts the
+  file and writes the leaf, renders nothing; the alley and the hedgehog clip come from the chain's jobs 2 and 3).
+- Rows m025 and base s3m025 wait for disk room by themselves (`chains/seq.log`); the smaller row (m025, 77 G) starts
+  first. Nothing of mine was free to delete at 05:21 PST (45 G: the s3m100 file and the JIT cache).
 
-**Open question the pre-check answers:** v1n's and v1nm025's table and AdaLN linears are BF16 and carry
-`adaln_basis` / `adaln_mean`; `hybrid1140.py` may stop on its 2e-3 check. `adaln1123.json` gives per linear `base_w`
-(the builder's check), `basis` (the file's own full-width linear `W' = W8 @ basis, b' = b8 - W' @ mean`) and `vs_s3`.
-- `base_w` worst under 2e-3: nothing to do, `hybrid1123.sh v1n` works as is.
-- over: write `hybrid1123.py` (a copy of the builder that takes the 51 AdaLN linears from the file's own full-width
-  form instead of base H3's, when `basis` is small; else a recorded looser limit), point `hybrid1123.sh` at it for
-  v1n / v1nm025; if neither is sound, report the v1n cells in `cells_unrunnable` with the numbers.
+**ErosMax needs its own builder (`hybrid1123.py`; `hybrid1123.sh` picks it for v1n and v1nm025):**
+- Pre-check (`adaln1123.py`, `check/adaln1123.json`), the same numbers for v1n and v1nm025: base H3's 51 AdaLN
+  linears against the file's table form differ by 4.78e-02 at worst, 3.29e-02 in the median, 51 of 51 over the stock
+  builder's 2e-3; against Sulphur 3's the same. ErosMax's training moved the AdaLN path, so `hybrid1140.py` stops
+  on these files and base H3's linears do not stand for the file's (for Sulphur 3 and s3 + Mystic they do: 2.14e-04).
+- `hybrid1123.py` writes the folder's 51 linears from the file itself. Form `refit+base`:
+  `W = W8 @ Q.T @ B + W_base (I - P)`, `b = b8 + W8 @ c - W @ mean`, with B and mean the file's `adaln_basis` and
+  `adaln_mean`, P the projector on B's rows, and Q (8x8), c a least-squares fit of the file's table from base H3's
+  curve on the table's 1025 grid points. Why the fit: the table is not the curve's plain coordinates on the basis
+  (2.0 % apart; the fit leaves 0.16 %; Q is near the identity on the 4 strong directions and flips the sign of the
+  4 weak ones). Why base H3's linear outside the 8 directions: pruning dropped ErosMax's own, Sulphur 3 keeps base
+  H3's there, and it lets HyperFlow's time-embedder change reach the AdaLN at full width.
+- All-51 dry check on v1n (run 4149 `dry1123b.log`): worst relative error 8.01e-04, median 7.62e-04, worst grid
+  point 1.03e-03 against the file's table form (the 8 directions alone: 1.63e-04; without the fit 2.82e-03).
+  `LIMIT` is 2e-3, the stock builder's. Each built folder records its rows in `chains/hybrid-<base>.SOURCE.json`.
+- Limits of this build, to write on every v1n / v1nm025 adapter clip: on the file's own timesteps it matches the file
+  within the number above; where an adapter moves the time embedding (HyperFlow's 4 targets) the answer outside the
+  8 directions is base H3's, not ErosMax's, which no file holds. For serving ErosMax with LightX2V (no time-embedder
+  targets) the exact route is to merge the adapter's 312 targets into the pruned file and keep the table: not built
+  here, goes into the note to sulphur.
 
 **Next step at a wake:** `tail chains/seq.log`; for each exported clip (rows in
 `/home/smarton/fasth3/private/lightx2v-10eros/clips/index.jsonl`): write that look's rule into the folder before opening
