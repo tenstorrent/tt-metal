@@ -1629,6 +1629,15 @@ class DecodeModel:
             limit = min(limit, len(self._bound[row]) * kv_frames.FRAME_TOKENS)
         return int(position) + int(i) < limit
 
+    def walk_limit(self, row: int) -> int:
+        """WalkDriver: the last position row ``row`` can run: the last one its frame table maps (_inputs' rule for a
+        host-written pass; a row no table was written for: max_positions - 1). The driver puts no block's limit
+        beyond it, so a pass the device makes itself idles a row there instead of running it without a frame."""
+        limit = self.max_positions
+        if self._bound is not None and self._bound[row] is not None:
+            limit = min(limit, len(self._bound[row]) * kv_frames.FRAME_TOKENS)
+        return limit - 1
+
     def walk_sync(self) -> None:
         ttnn.synchronize_device(self.mesh)
 
