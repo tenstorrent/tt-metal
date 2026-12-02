@@ -22,8 +22,9 @@ TTML_ASSERT_DESCRIPTOR_OVERRIDE(RingSDPAFwDeviceOperation, RingSDPAFwProgramFact
 // largest of four, two or one K/V tiles per step that divides the per-device sequence (a ring shard can be
 // a tile or two long). With that, the causal pairs land on the cores exactly as on main. The kernels it
 // runs are the shared sdpa_fw ones, so sdpa_fw_op_test drives this config through the ring steps on one
-// device (the Galaxy ring test is the only multi-device coverage). The chunk knobs for ring come with the
-// cost-based scheduler (https://github.com/tenstorrent/tt-metal/pull/62646) and its own ring CI run.
+// device; the multi-device coverage is GalaxyRingSDPATest (Galaxy) and Mesh1x2RingSDPATest (two chips), both
+// in ring_sdpa_test.cpp. The chunk knobs for ring come with the cost-based scheduler
+// (https://github.com/tenstorrent/tt-metal/pull/62646) and its own ring CI run.
 SDPAForwardProgramConfig ring_chunking(uint32_t seq_len) {
     const uint32_t St = seq_len / tt::constants::TILE_HEIGHT;
     uint32_t Sk_chunk_t = 4U;
