@@ -7,6 +7,7 @@ run with `python -I` from another directory than the clips). <a> is the clip as 
 stills <a> <n>                         per frame of FRAMES one picture: a | n on top, their difference videos (x8) below
 crops <a> <n> <label> <x> <y> <w> <h>  per frame of FRAMES one picture: the box of a | of n, x3 with no smoothing
 wins <a> <n>                           per frame of FRAMES and fixed window: the window of a's | of n's difference video, x3
+strip <a> <n> <label> <x> <y> <w> <h>  one picture: the box at frames 96, 104 .. 152 in a row, a on top and n below, x3
 cross <a> <n>                          a video of |a - n| x8 (where the cached clip differs from the uncached one)
 numbers <a> <n>                        numbers-<a>.json: PSNR and PCC of a against n, change per frame of each arm on the
                                        fixed windows and on the whole frame (mean, and each arm's largest frame over its
@@ -64,6 +65,16 @@ def crops(a, n, label, x, y, w, h):
     for k in FRAMES:
         vf = f",crop={w}:{h}:{x}:{y},scale=iw*3:ih*3:flags=neighbor"
         side(frame(clip(a), k, vf), frame(clip(n), k, vf), J / f"crop-{label}-{a}-f{k}-{x}-{y}-{w}-{h}.png")
+
+
+def strip(a, n, label, x, y, w, h):
+    ks = range(96, 157, 8)
+    out = Image.new("RGB", ((w * 3 + 4) * len(ks), h * 6 + 8), (255, 0, 255))
+    for r, c in enumerate((a, n)):
+        for i, k in enumerate(ks):
+            out.paste(frame(clip(c), k, f",crop={w}:{h}:{x}:{y},scale=iw*3:ih*3:flags=neighbor"), (i * (w * 3 + 4), r * (h * 3 + 8)))
+    out.save(J / f"strip-{label}-{a}-{x}-{y}-{w}-{h}.png")
+    print(f"JUDGE1159 {J / f'strip-{label}-{a}-{x}-{y}-{w}-{h}.png'}", flush=True)
 
 
 def wins(a, n):
@@ -124,7 +135,7 @@ def numbers(a, n):
 if __name__ == "__main__":
     J.mkdir(parents=True, exist_ok=True)
     cmd, a, n = sys.argv[1:4]
-    if cmd == "crops":
-        crops(a, n, sys.argv[4], *(int(v) for v in sys.argv[5:9]))
+    if cmd in ("crops", "strip"):
+        {"crops": crops, "strip": strip}[cmd](a, n, sys.argv[4], *(int(v) for v in sys.argv[5:9]))
     else:
         {"stills": stills, "wins": wins, "cross": cross, "numbers": numbers}[cmd](a, n)
