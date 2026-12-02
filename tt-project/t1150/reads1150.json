@@ -26,7 +26,7 @@
  "fd-m8-ex4": [
   "RESULT (cell mystic8-ex4): small gain in detail by the numbers (+9%, +12%), but the two arms take different camera paths (20 dB at frame 24, 14 dB at frame 120), so the frame-120 crops are not like for like. Static text unchanged (1.17 against 1.15). The darkening by frame 120 (-12.5 against -12.9 grey levels) is not cured; bright areas sit 1.8 and 3.7 levels further from the start picture in B.",
   "AI read of the stills (nobody watched motion): strip: in A the store sign is gone by frame 60; in B it stays at frame 60 and the camera pushes in further by frame 121. 4x crop at frame 120: B's hedgehog is larger in the frame with crisper eyes.",
-  "No Mystic 8 pair exists with both clips ours on blx04 (task 1125's job 171 is the four-on arm only), so no pair of this model counts for RULE.txt's gain."
+  "This front-door pair does not count for RULE.txt's gain. The pair of this model with both clips ours on blx04 and the same start noise is own-m8-ex4."
  ],
  "fd-m8-alley": [
   "RESULT (cell mystic8-alley): no verdict. Different pictures from frame 0 (18 dB at frame 8; RULE.txt addendum 3).",

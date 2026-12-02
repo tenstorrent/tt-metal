@@ -43,15 +43,54 @@ Six one-clip jobs on the served tree 9cf21b09f31b, hedgehog start frame seed 44,
 - `pgs2` (detached, `after1150.sh`): waits for q1, q2, q3, reports each exported clip, then runs
   `page1150.sh pairs method index table`. Its end marker: `tt-project/state/runs/4183/pgs2.rc`.
 
-## Next run
+## Run 4207 (09:28 to about 10:05): the own pairs ordered at 09:15, proof by script, the watcher
 
-1. `pgs2.log`; each chain's `.results`; a failed job: its last 20 log lines and first error line.
-2. Each arm's proof from `/home/smarton/fasth3/data/t1150/out/<label>/setup.jsonl` field `applied`
-   (`agmm_pins` True = balanced, `ff1_fidelity`, `qkv_fidelity`, `sdpa_fidelity`, `fidelity_env`) and the clip
-   json (noise sha `3cf73970d8b8d41b`, dense attention, low-res forwards 0).
-3. TABLE.txt section "The split by the numbers", the split stills in `crops/`, RULE.txt's "carries" test.
-   `check-tree` and `check-route` PSNR (own ends against jobs 155, 165 and the front-door clips).
-4. Update the split and cost sections in `mkreads1150.py`, then
-   `python3 -B mkreads1150.py && python3 -B mkpairs1150.py && ./page1150.sh table`.
-5. Tell: `ttp note`, `ttp notify` with pair paths, the promised note to sulphur naming the switch, receipts on
-   o423 and o439, final hand-off.
+- Coordinator updates of 09:15 and 09:45: pairs with both clips ours for ErosMax + Mystic 8 and for v1t at 4
+  forwards, both scenes, each arm proved from its job log's `load_switches=` line; each pair in the chat the minute
+  it exists; the sulphur note if the Mystic 8 pair shows the gain by RULE.txt (never rewritten); milestone
+  `own-pairs` of o439 due 13:00.
+- Real job count: 2 new jobs. The 4-forward clips of both scenes (and the 8-forward alley clip, optional) ride the
+  split's end jobs 201 (v1t) and 203 (v1t.b) through `extra-<label>.plan` / `extra-<label>.opt`, which run1150.sh
+  reads when the job starts. The Mystic arms are chains `ma` (v1tm025) and `mb` (v1tm025.b), detached from run
+  4207, plan `ex4s-10-f8-a-s44,alley-10-f8-a-s6`. They are refused while three t1150 jobs are in the line and
+  submit by ticket order as places free (before og, of, oq, which were refused later).
+- run1150.sh sets `MINIMAX_H3_LOWRES_STEPS=0` at load too; chain1150.sh CAP is 12. Committed 76ab55a9a8da.
+- post1150.py steps added: `proof` (each own pair's arms from the broker log header of the record's job:
+  `pairs/proof.json`; TABLE.txt carries the line), `tell <pair>...` (`pairs/tell-<pair>.txt`, the chat text by
+  script: paths, proof, device seconds, PSNR, method.py numbers), `tellsplit` (`pairs/tell-split.txt`).
+- `own1150.sh` (detached as `own2` of run 4207; `own` was its first start, stopped by me to add a line): every
+  minute, for each pair of TELL whose two clips are exported it runs `page1150.sh "pairs <new>" method proof index
+  table "tell <new>"`, posts the text with `ttp notify --severity normal`, writes
+  `/home/smarton/fasth3/data/t1150/own/told/<pair>`; the four one-off split pairs are built quietly
+  (`own/built/<pair>`); with all six split arms in it posts `tell-split.txt` (`told/split`). It files the own-pairs
+  receipt (`own/receipt-own-pairs`) once the four pairs are notified and their proofs are ok. Log: `own/own.log`.
+- `probe1150.sh` (the `retry_when`): wakes a run when a told pair has no `own/read/<pair>` (4 minutes after the
+  newest told marker), a detached job is lost, a chain's `.done` holds a failure code, own2 ended, or 12:15 passed
+  without the receipt. The run that handles a wake writes `own/read/<pair>` or `own/seen/<what>`.
+- Frame 0 (the reconcile lead): serving's `pin_first_frame` (sulphur `ltx_server/h3.py`) replaces the decoded frame
+  0 with the start picture and fades the difference out over frames 1 to 7; our driver exports the model's own
+  frame 0. RULE.txt's measures start at frame 24 on both, so the pin touches none of them. In sections1150.json.
+- 09:47: after task 1143's job 200 the broker isolated chip 18 (AER burst) and held the device for its own recovery
+  (`fasth3-box-health blx04`: "broker mid-recovery ... held for self-heal"). Jobs 201, 203, 205 keep their places.
+
+## Next run (woken by probe1150.sh)
+
+1. `bash probe1150.sh` says why. `/home/smarton/fasth3/data/t1150/own/own.log`, `told/`, each chain's `.results`.
+   A failed job: its last 20 log lines and first error line before any cause is named.
+2. Per told pair without `read/<pair>`: `pairs/tell-<pair>.txt` (the numbers already in the chat),
+   `pairs/proof.json`, then read the stills yourself (`crops/<pair>-*`: detail 4x at frame 120, temporal crops,
+   frame-difference images; alley: face crops frames 150 to 154). Decide each RULE.txt measure. Post the read with
+   `ttp notify --severity normal` (paths, numbers, what the crops show, nobody watched motion). Add it to `reads`
+   in mkreads1150.py, then `python3 -B mkreads1150.py && python3 -B mkpairs1150.py && ./page1150.sh table`.
+   `touch own/read/<pair>`.
+3. Mystic 8 (own-m8-ex4, own-m8-alley) shows the gain by RULE.txt: one `ttp note --to sulphur` at once (the four
+   names and values, read when the model is built, cost from the job logs, the pair's paths, ltx-rt 946933ca6e94
+   builds only stem v1t with the four off and Mystic fuses keep them on; ends `[Authored by AI]`; under 4,000
+   characters). Say in the hand-off whether it passes; the v1tm025 tree default is a follow-up, not landed here.
+4. The split (`told/split`): which switch carries the gain by the two-thirds test, the cost a forward of each
+   one-off arm, and whether the low-step file splits like task 1143's 50-step Mystic build (ring-attention matmul
+   alone brings the face back, +0.34 s a forward; matmul mode +0.05 s and FF-up +0.045 s alone do not). The
+   promised note to sulphur naming the switch. Rewrite the split and cost sections in mkreads1150.py.
+5. Receipts: `ttp obligation receipt o439 ... --milestone own-pairs` if `own/receipt-own-pairs` is missing (due
+   13:00); o423 and o439 final receipts when the table is checked. Progress on both every 2 h.
+6. Final hand-off `no_push`; ledger entries 6964 and 6967 of blx04 are closed when the task ends.

@@ -13,6 +13,7 @@
    "The cause is a measuring difference, not a switch: f301 runs a temporal denoise (hqdn3d=0.0001:0.0001:6:4.5) on the streamed encode of ErosMax and Mystic (TEMPORAL_FILTER_BOXES = f301 only). The same filter on job 155's clip gives 0.303 / 0.218 against f301's 0.326 / 0.225 (within 15%: RULE.txt addendum 2). A plain re-encode of job 155 stays at 0.443 / 0.323.",
    "No load or call switch differs between job 155 and f301's mode (start-frame jobs run no low-res stage; both use the tree's Euler sampler and full attention).",
    "So a front-door pair (f301 against f302) gets no static verdict. From the other side: f302's four-off clip with the same filter reads 0.218 / 0.161, 33% and 28% under f301's.",
+   "Frame 0: a front-door clip's frame 0 is the start picture itself. Serving's pin_first_frame (sulphur ltx_server/h3.py, read only) replaces the decoded frame 0 with the start picture and fades the difference out over frames 1 to 7 (PIN_HANDOFF_FRAMES = 8, a cosine fade); only a test job can skip it. Our driver exports the model's own frame 0. That is why frame 0 reads detail 1.06 and brightness -0.6 through the front door and 0.92 and -6.3 from our driver. RULE.txt's measures start after the fade on both: detail and brightness at frames 24 and 120, the static measure over frames 24 to the end (method.py). The pin touches none of them, so the flicker comparison above already starts from a later frame on both.",
    "Not tracked down: the front-door clip and the blx04 clip of the same arm are the same scene but not the same pixels (about 25 dB from frame 8). The split's check-route pair measures it again on the served tree."
   ],
   "Cost (from job and lane logs; no timing run)": [
@@ -27,7 +28,8 @@
   ],
   "The split (which single switch carries the gain)": [
    "On the worst low-step pair whose clips are both ours: ErosMax, 8 forwards, hedgehog start frame, seed 44. Six one-clip jobs on the served tree 9cf21b09f31b: the four on, the four off, and each of the four off alone (ring SDPA, matmul mode, FF-up, to_qkv). RULE.txt: a switch carries the gain when its arm alone reaches two thirds of the four-off gain on the measure that showed it.",
-   "State: submitted to blx04's line at 08:17 PST 12-02; the line holds eight FastH3 jobs, so they had not started when this page was written. The pairs below named split-* and check-* fill in when they have run."
+   "State: submitted to blx04's line from 08:17 PST 12-02 (a task holds three places there; the line holds jobs of five tasks). The pairs named split-* and check-* fill in as the jobs end; this section is rewritten when all six arms are in.",
+   "For comparison, task 1143's split on the 50-step Mystic build: the ring-attention matmul alone brings the face back (+0.34 s a forward); matmul mode alone and FF-up alone do not (+0.05 and +0.045 s a forward)."
   ],
   "Told to sulphur": [
    "Note ccc4c2117fec789b (08:31 PST 12-02): the four values, that they are set at worker start through BASE_MATMUL_BOXES, the own pair's paths and numbers, f301's filter, the cost, and what is not shown (the alley face, 4 steps). Nothing was asked of sulphur: serving stays as it is until the user has looked at a pair."
@@ -35,8 +37,7 @@
   "Not checked": [
    "Nobody watched motion: every read is an AI's read of stills, crops and frame-difference images.",
    "The legs against tt-metal main and against a CPU reference are out of this task's scope.",
-   "The alley face: no pair with both clips ours and the same start noise exists yet at 8 or 4 forwards (task 1125's job 187, its four-off alley arm, waits in the line); the front-door alley arms are different pictures.",
-   "ErosMax + Mystic 8 with both clips ours: not rendered here (the front-door clips cover both scenes).",
+   "Pairs with both clips ours and the same start noise that are not rendered yet say 'not made yet' above: low-step ErosMax at 4 forwards (both scenes) and at 8 forwards on the alley ride the split's two end jobs; ErosMax + Mystic 8 (both scenes) is two more jobs. The front-door alley arms are different pictures.",
    "Sulphur 3's four-off arm is task 1140's strict arm (more than the four), proved from its load env only."
   ]
  }
