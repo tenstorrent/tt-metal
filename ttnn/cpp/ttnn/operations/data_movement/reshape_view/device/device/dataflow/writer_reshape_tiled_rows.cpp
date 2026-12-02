@@ -6,8 +6,8 @@
 // reshape_tiled_rows.hpp). It assembles each output tile in an L1 scratch page
 // from the runs of the input tiles the reader pushes, then writes it out. An
 // input tile stays at the DFB's front until a run needs another, so consecutive
-// output tiles can share it. The shape arrives as runtime args, so the binary
-// does not depend on it.
+// output tiles can share it. The shape arrives as runtime args, so for
+// interleaved tensors the binary does not depend on it.
 
 #include <stdint.h>
 
