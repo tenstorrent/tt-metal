@@ -10,7 +10,7 @@
 
 // Runs fmla_fused16_chunk in the pipelined order of the FlashMLA long-context mode: QK of chunk n+1 runs
 // before the rest of chunk n, K chunk n sits in cb_k when n % 3 < 2 and in cb_k2 when n % 3 == 2, and the
-// scores alternate between two DEST regions. The second region starts past DEST row 512.
+// scores and the corrections alternate between two DEST regions. The second region starts past DEST row 512.
 void kernel_main() {
     constexpr std::uint32_t rounds = get_compile_time_arg_val(0);
     constexpr std::uint32_t chunks = get_compile_time_arg_val(1);
@@ -34,8 +34,11 @@ void kernel_main() {
     constexpr std::uint32_t stats_stride = packed_tile_size * (2 + chunk_tiles);
     constexpr std::uint32_t o_offset = 2 * stats_stride;
     constexpr std::uint32_t alt_scores_offset = 640;
+    // Odd chunks keep their correction after their scores, so the PACK can write the next chunk's correction
+    // while the FPU still multiplies by this one.
+    constexpr std::uint32_t alt_corr_offset = alt_scores_offset + packed_tile_size * chunk_tiles;
     static_assert(o_offset + 2 * packed_tile_size * v_tiles <= alt_scores_offset);
-    static_assert(alt_scores_offset + stats_stride + packed_tile_size * chunk_tiles <= 1024);
+    static_assert(alt_corr_offset + stats_stride + packed_tile_size <= 1024);
 
     deepseek_compute_kernel_init();
     for (std::uint32_t round = 0; round < rounds; ++round) {
@@ -76,7 +79,7 @@ void kernel_main() {
                 o_offset,
                 0,
                 2,
-                packed_tile_size,
+                (n & 1) ? alt_corr_offset : packed_tile_size,
                 n == 0,
                 mask_last && last,
                 last && mask_last ? masked_ov_kt : chunk_tiles,
