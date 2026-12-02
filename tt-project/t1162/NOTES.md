@@ -19,6 +19,12 @@ on the same input (text scene c4, seed 42, 448x256, 107 frames, LCM/simple, the 
 
 ## State
 - Chain `a` launched with `ttp detach t1162-a` (see `a.log`, `a.results`, `a.state`, `a.ran`; `a.done` holds its exit code).
+- blx04 job 250 submitted 11:51 PST 12-02 by run 4243 (10th in the broker's line then; 600 s, preemptable). The chain
+  (pid file and log: tt-project/state/runs/4243/t1162-a.{log,rc}) waits on it and then writes `cmp-a.txt`.
+  After a host reboot: relaunch `ttp detach t1162-a --idle-ok "waits on the blx04 broker" -- bash chain1162.sh a`
+  (it adopts job 250 from `a.state`, no duplicate).
+- `table1162.py cmp-a.txt` prints the per-forward table (video and audio, input and clean, '<' under 0.99).
+- blx04 change ledger entry #6984: the data folder /home/smarton/fasth3/data/t1162.
 
 ## Next step, once `a.done` exists
 1. `cat a.results a.ran`; job log `/home/smarton/fasth3/data/t1162/out/v1t.rb/run.log`, records `setup.jsonl` (the
