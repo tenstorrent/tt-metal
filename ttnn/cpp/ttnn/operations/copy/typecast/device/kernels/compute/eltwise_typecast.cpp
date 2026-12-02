@@ -9,8 +9,6 @@
 
 namespace ckl = compute_kernel_lib;
 
-// per_core_block_cnt is a runtime arg, so the binary does not depend on how
-// many blocks a core converts.
 void kernel_main() {
     const uint32_t per_core_block_cnt = get_arg(args::per_core_block_cnt);
     constexpr uint32_t per_core_block_dim = get_arg(args::per_core_block_dim);
