@@ -139,13 +139,13 @@
   tt-config: '{"sample_on_device_mode": "decode_only", "fabric_config": "FABRIC_1D", "trace_region_size": 768000000}'
   server-default-top-k: 32
   additional-server-args: "--max_model_len 262144 --max_num_seqs 32 --enable_chunked_prefill --max_num_batched_tokens 4096 --long_prefill_token_threshold 4096 --no-async-scheduling"
-  additional-structured-output-args: "--num-prompts 128"
+  additional-structured-output-args: "--num-prompts 128 --backend openai-chat --endpoint /v1/chat/completions"
   extra-env: "VLLM_LOGGING_LEVEL=DEBUG"
   multimodal: false
   skus:
     bh_quietbox_2:
       timeout: 50
-      tier: 2
+      tier: 3
   owner_id: U08TJ70UFRT # Harry Andrews
   team: models
   budget_type: vllm
@@ -163,13 +163,13 @@
   tt-config: '{"sample_on_device_mode": "decode_only", "fabric_config": "FABRIC_1D", "trace_region_size": 768000000}'
   server-default-top-k: 32
   additional-server-args: "--max_model_len 262144 --max_num_seqs 32 --enable_chunked_prefill --max_num_batched_tokens 4096 --long_prefill_token_threshold 4096 --async-scheduling"
-  additional-structured-output-args: "--num-prompts 128"
+  additional-structured-output-args: "--num-prompts 128 --backend openai-chat --endpoint /v1/chat/completions"
   extra-env: "VLLM_LOGGING_LEVEL=DEBUG"
   multimodal: false
   skus:
     bh_quietbox_2:
       timeout: 50
-      tier: 2
+      tier: 3
   owner_id: U08TJ70UFRT # Harry Andrews
   team: models
   budget_type: vllm
@@ -187,7 +187,7 @@
   tt-config: '{"sample_on_device_mode": "decode_only", "fabric_config": "FABRIC_1D", "trace_region_size": 768000000}'
   server-default-top-k: 32
   additional-server-args: "--max_model_len 262144 --max_num_seqs 32 --enable_chunked_prefill --max_num_batched_tokens 4096 --long_prefill_token_threshold 4096 --no-async-scheduling"
-  additional-structured-output-args: "--num-prompts 16 --max-concurrency 1"
+  additional-structured-output-args: "--num-prompts 16 --max-concurrency 1 --backend openai-chat --endpoint /v1/chat/completions"
   extra-env: "VLLM_LOGGING_LEVEL=DEBUG"
   multimodal: false
   skus:
