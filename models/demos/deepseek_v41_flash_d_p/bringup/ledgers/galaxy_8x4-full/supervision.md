@@ -1633,3 +1633,11 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - AFTER THE RESET: box check (chip locks, `HOSTS=$(hostname) recover-hosts --skip-mpi-stress-test --skip-reset`, test_box
   with BRINGUP_SPEC), RAM baseline here, `resident start`, `orchestrator resume --spec <spec> --until GR.1 --attempts 3` in
   tmux; watch + 15-min guard. Heartbeat prompts still name model_bringup_batching (alias): fine.
+- HAND-OFF ADDENDUM 2026-12-02 ~16:00 UTC (owner questions still open, ask at the start of the next session):
+  (a) push the local ledger / hand-off commits after 865069aa97c (fast-forward of dnijemcevic/model_bringup AND the alias
+  dnijemcevic/model_bringup_batching to the same commit); (b) add a tag model_bringup_old_20261202 on 0b09a80c16f (the
+  old model_bringup; already kept as branch origin/dnijemcevic/model_bringup_backup_20261202; pre-rebase old MB =
+  origin/dnijemcevic/model_bringup_backup_20261130 @ 0ec637742fb); (c) optional: record the old MB's 78 post-fork commits in
+  model_bringup's history with `git merge -s ours` of the backup (no file change). Also the new model_bringup's history:
+  everything up to the 2026-11-19 fork is there in rebased form (Phase 1 rebase); MB's 78 post-fork commits only on the
+  backup branch (their content carried by CO.1 / bit-identical per CV.1).
