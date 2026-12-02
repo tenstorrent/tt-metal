@@ -26,6 +26,7 @@ namespace ttnn::transformer {
 //   block_mask    [1, H, nqb_pad, ring_size * nb_pad]  uint32 ROW_MAJOR
 //   pooled_k / v  optional [1, H, ring_size * nb_pad, D]  TILE, k's dtype
 //   block_counts  optional [1, 1, 1, ring_size * nb_pad]  uint32 ROW_MAJOR, real tokens per block
+//   logical_n_tensor  optional [1, 1, 1, 1]  uint32 DRAM, the logical length read on device (replaces logical_n)
 // precision: the numerics recipe (sdpa_config.hpp): STANDARD (default) or FAST; compute_kernel_config is accepted and
 // ignored (one deprecation warning).
 // Returns [1, H, N/ring_size, D], same layout as q.
@@ -54,6 +55,7 @@ ttnn::Tensor sparse_ring_sdpa(
     uint32_t block_size = 64,
     std::optional<uint32_t> q_blocks_per_pass = std::nullopt,
     const std::optional<ttnn::Tensor>& block_counts = std::nullopt,
+    const std::optional<ttnn::Tensor>& logical_n_tensor = std::nullopt,
     std::optional<SDPAPrecision> precision = std::nullopt);
 
 }  // namespace ttnn::transformer
