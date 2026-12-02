@@ -8,8 +8,10 @@ set(SOURCES
     core/clip_grad_norm_test.cpp
     core/parameter_dtype_test.cpp
     core/synchronize_tensor_test.cpp
+    core/clip_grad_norm_tp_test.cpp
     core/random_tests.cpp
     core/program_utils_test.cpp
+    core/two_command_queues_test.cpp
     model/linear_regression_ddp_test.cpp
     model/nano_gpt_test.cpp
     model/model_names_test.cpp
@@ -44,6 +46,7 @@ set(SOURCES
     ops/newton_schulz_op_test.cpp
     ops/frobenius_normalize_test.cpp
     ops/k_split_gram_matmul_op_test.cpp
+    ops/all_gather_minimal_matmul_outer_dim_stripe_layout_test.cpp
     optimizers/adamw_fp32_parameter_test.cpp
     optimizers/no_op_test.cpp
     modules/distributed/linear_test.cpp
@@ -58,7 +61,9 @@ set(SOURCES
     ops/positional_embedding_test.cpp
     ops/layernorm_composite_test.cpp
     ops/distributed/comm_ops_test.cpp
+    ops/distributed/all_gather_minimal_matmul_outer_dim_async_test.cpp
     ops/distributed/ring_shift_test.cpp
+    ops/distributed/cp_sharding_test.cpp
     ops/distributed/ring_sdpa_test.cpp
     ops/distributed/ring_sdpa_schedule_test.cpp
     ops/distributed/ring_attention_merge_test.cpp
@@ -72,6 +77,7 @@ set(SOURCES
     ops/cross_entropy_bw_op_test.cpp
     ops/rope_test.cpp
     ops/rmsnorm_op_test.cpp
+    ops/rmsnorm_planner_test.cpp
     ops/polynorm_op_test.cpp
     ops/unary_ops_test.cpp
     ops/embedding_op_test.cpp
