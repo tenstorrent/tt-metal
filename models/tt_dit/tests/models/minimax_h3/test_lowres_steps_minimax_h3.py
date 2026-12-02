@@ -443,9 +443,7 @@ def test_lowres_stage_pdd_heads(monkeypatch):
 def test_lowres_stage_never_runs_sol():
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
     pipeline._sol_schedule = SolSchedule()
-    assert all(
-        pipeline._is_sol_dense_step(step, first_stage=True, num_latent_frames=1, keyframes=False) for step in range(4)
-    )
+    assert all(pipeline._is_sol_dense_step(step, first_stage=True, num_latent_frames=1) for step in range(4))
 
 
 def _refine_pipeline(calls=None, cls=MiniMaxH3Pipeline):
@@ -583,7 +581,7 @@ def _runs_sparse(step, env):
     """Whether step `step` of a 10 s text clip runs sparse under the Sol-Attn schedule `env` gives 10Eros-Max."""
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
     pipeline.task, pipeline._warming, pipeline._sol_schedule = "t2va", False, sol_schedule(env, "10eros-max")
-    dense = pipeline._is_sol_dense_step(step, num_latent_frames=72, keyframes=False)
+    dense = pipeline._is_sol_dense_step(step, num_latent_frames=72)
     return pipeline._sol_schedule is not None and not dense
 
 
