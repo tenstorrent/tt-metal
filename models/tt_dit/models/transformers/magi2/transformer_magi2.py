@@ -110,7 +110,9 @@ class PreviewAttention(Module):
     """`Attention`: pre-norm, q / k / v and per-head gate projections, per-head q / k RMSNorm (fp32), RoPE on dims
     0-95, full non-causal ring attention with one sink logit per head, out * sigmoid(gate), output projection."""
 
-    def __init__(self, layout: MeshLayout, *, num_modality: int, q_chunk: int = 256, k_chunk: int = 512):
+    # q / k chunks 128 / 256 (were 256 / 512: 4 q chunks x 6 local heads left most cores idle at ~930 rows per
+    # sequence and device): CFG step 0.867-0.868 -> 0.847-0.851 s, same job (250895); online-softmax order only
+    def __init__(self, layout: MeshLayout, *, num_modality: int, q_chunk: int = 128, k_chunk: int = 256):
         super().__init__()
         self.layout, self.num_modality = layout, num_modality
         self.local_heads = HEADS // layout.tp
