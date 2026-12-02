@@ -301,12 +301,20 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> fused_recurrent_gated_delt
         resolve_fused_recurrent_gdn_geometry(B, HV, d.V, T, grid.x, grid.y, program_config);
     const uint32_t asked_units_per_core = program_config ? program_config->units_per_core.value_or(1u) : 1u;
     TT_FATAL(
-        geo.num_slices == 1 && asked_units_per_core == 1,
-        "{}: this build runs one whole head per core: program_config.num_slices must be 1 and units_per_core 1, got "
-        "{} and {}",
+        asked_units_per_core == 1,
+        "{}: this build runs one unit per core: program_config.units_per_core must be 1, got {}",
         kOp,
-        geo.num_slices,
         asked_units_per_core);
+    TT_FATAL(
+        geo.units_per_core == 1,
+        "{}: {} units (B * HV * num_slices = {} * {} * {}) exceed the {} compute cores: this build runs one unit per "
+        "core",
+        kOp,
+        geo.num_units,
+        B,
+        HV,
+        geo.num_slices,
+        grid.x * grid.y);
     const auto kernel_cfg = init_device_compute_kernel_config(
         dev->arch(),
         compute_kernel_config,

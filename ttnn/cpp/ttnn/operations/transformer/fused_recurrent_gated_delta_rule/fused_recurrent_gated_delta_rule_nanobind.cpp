@@ -24,12 +24,14 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
         mod,
         "FusedRecurrentGdnProgramConfig",
         R"doc(Geometry of ttnn.transformer.fused_recurrent_gated_delta_rule: how the (batch, value head) work is cut
-        into units and placed on the grid. A field left None is chosen by the op. This build runs one whole head
-        per core and accepts only the defaults.
+        into units and placed on the grid. A unit is one V-slice of one head; a head split into NV slices runs on
+        NV cores, and its results are bit-identical to the unsplit head's. A field left None is chosen by the op.
+        This build runs one unit per core.
 
         Keyword Args:
-            num_slices (int, optional): NV, the V-slices per head: 1, 2 or 4 (V / 32 / NV tile columns per unit).
-            units_per_core (int, optional): units (b, hv, V-slice) looped per core.)doc")
+            num_slices (int, optional): NV, the V-slices per head: 1, 2 or 4, a divisor of V / 32 (V / 32 / NV tile
+                columns per unit).
+            units_per_core (int, optional): the most units (b, hv, V-slice) a core runs. This build accepts 1.)doc")
         .def(
             nb::init<std::optional<uint32_t>, std::optional<uint32_t>>(),
             nb::kw_only(),
@@ -109,7 +111,8 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
         R"doc(
         Fused recurrent Gated Delta Rule (flash-linear-attention `fused_recurrent_gated_delta_rule`): the per-token
         recurrence of gated-DeltaNet decode (T = 1) and speculative verify (T = K + 1), one program per call, the
-        state carried on-core across the T tokens. One Tensix core per (batch row, value head) in this build.
+        state carried on-core across the T tokens. One Tensix core per unit, a unit being one V-slice of a (batch
+        row, value head); program_config.num_slices sets the slices per head.
 
         Per token t and value head hv, which reads key head hv // (HV // H), with S the fp32 state [K, V]::
 
@@ -156,7 +159,8 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
             compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): HiFi4, fp32 accumulation and exact
                 mode by default; fp32 accumulation is required.
             program_config (ttnn.transformer.FusedRecurrentGdnProgramConfig, optional): the geometry; absent, the
-                op chooses. This build accepts only the defaults (one whole head per core).
+                op chooses. The results do not depend on it bit for bit.
+                ttnn.transformer.fused_recurrent_gated_delta_rule_geometry returns the geometry of a call.
 
         Returns:
             tuple[ttnn.Tensor, Optional[ttnn.Tensor]]: o [B, T, HV, V] in the input dtype, row t the read of the
@@ -170,7 +174,7 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
         common runtime arguments and nothing else is launched. The per-head state pool and the in-kernel gates
         are later keyword additions.
 
-        Limits of this build: B*HV must fit the compute grid (one core per head); T is at most 32 per call;
+        Limits of this build: B*HV*num_slices must fit the compute grid (one unit per core); T is at most 32 per call;
         every tensor but the ring's block index is TILE and interleaved, in plain 32x32 tiles (not transposed) with the
         default tile padding. Every combination rule is checked in a fixed order, so a wrong call fails on its own
         message: HV a multiple of H; K and V multiples of 32; q, k and v of one dtype; initial_state [Bs >= B, HV, K,
