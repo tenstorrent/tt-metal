@@ -39,15 +39,15 @@ void kernel_main() {
         dfb_in1.wait_front(1);
         dfb_out.reserve_back(1);
 
-        // FPU: Dest[0] = in + in.
+        // FPU: Dest[1] = in + in. Tile 1, so the Dest tile offset of the SFPU op is used.
         tile_regs_acquire();
-        add_tiles(in0_id, in0_id, /*itile0=*/0, /*itile1=*/0, /*idst=*/0);
+        add_tiles(in0_id, in0_id, /*itile0=*/0, /*itile1=*/0, /*idst=*/1);
 
-        // SFPU on trisc3: Dest[0] + in1 -> out. MATH lends it the Dest section.
+        // SFPU on trisc3: Dest[1] + in1 -> out. MATH lends it the Dest section.
         tile_regs_borrow<DstClient::MATH, DstClient::SFPU>();
         AddOp::unpack(dfb_in1);
         AddOp::pack(dfb_out);
-        AddOp::tile(/*dst_index=*/0);
+        AddOp::tile(/*dst_index=*/1);
         tile_regs_return<DstClient::MATH, DstClient::SFPU>();
 
         tile_regs_commit();
