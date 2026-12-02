@@ -62,7 +62,7 @@ jobs:
         shell:
           run:
             - mkdir -p "$TT_METAL_CACHE" test-reports
-            - ulimit -n 4096; tt-nn-validation-basic --gtest_output=xml:test-reports/
+            - tt-nn-validation-basic --gtest_output=xml:test-reports/
   - id: ttnn-basic-p150b-asan
     name: TTNN basic p150b (ASan)
     checkout: false
@@ -122,4 +122,4 @@ jobs:
         shell:
           run:
             - mkdir -p "$TT_METAL_CACHE" test-reports
-            - ulimit -n 4096; tt-nn-validation-basic --gtest_output=xml:test-reports/
+            - tt-nn-validation-basic --gtest_output=xml:test-reports/
