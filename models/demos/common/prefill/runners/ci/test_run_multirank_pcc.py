@@ -199,6 +199,8 @@ elif args[:1] == ["-m"] and args[1].endswith("prefill_producer"):
             continue
         verdict = {"rank": rank, "ok": True, "min_pcc": 0.99, "threshold": threshold,
                    "slots_checked": 1, "per_cache": {"kvpe": 0.99}}
+        if str(rank) in os.environ.get("TEST_MTP_RANKS", "").split(","):
+            verdict["per_cache"]["mtp0.kvpe"] = 0.99
         if rank == last:
             if mode == "false":
                 verdict["ok"] = False
@@ -669,6 +671,72 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "glm53", config="sc1", args=["--variant", "mtp_kv_share"], extra_env={"TEST_TPS": ""}
         )
         self.assertNotIn("TPS GATE", result.stdout + result.stderr)
+
+    def test_a_stage_split_and_an_eager_run_reach_the_runner_only(self):
+        """Stage balancing runs a config with its own split and untraced: both knobs reach every runner rank (tt-run
+        forwards no PREFILL_*), and the config's other settings stay."""
+        knobs = {"PREFILL_PP_LAYER_COUNTS": "8,10,10,10,10,10,10,10", "PREFILL_USE_TRACE": "0"}
+        result, records = self.run_harness(
+            "glm53", config="sc4_rr", hosts=self.SC4_HOSTS, extra_env=knobs, args=["--variant", "mtp_kv_share"]
+        )
+        # (the stub's PCC records carry no MTP caches, so the MTP variant's PCC gate fails here; the env is the point)
+        self.assertIn("resolved shape for glm53_mtp_kv_share/sc4_rr", result.stdout)
+        # (the harness's ranks inherit the caller's env; tt-run's do not: the launch must export each knob itself)
+        launch = " ".join(self.one_record(records, "runner_launch")["args"])
+        for key, value in knobs.items():
+            self.assertIn(f"export {key}={value};", launch)
+        runner = self.one_record(records, "runner")["env"]
+        self.assertEqual(runner["PREFILL_STAGE_HOSTS"], "1,2,1,2,1,2,1,2")
+
+    def test_the_callers_trace_setting_wins_over_the_models_own(self):
+        """mistral4's RUNNER_ENV exports PREFILL_USE_TRACE=1 itself: the caller's eager run is exported after it."""
+        result, records = self.run_harness("mistral4", extra_env={"PREFILL_USE_TRACE": "0"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        launch = " ".join(self.one_record(records, "runner_launch")["args"])
+        self.assertLess(launch.index("export PREFILL_USE_TRACE=1;"), launch.rindex("export PREFILL_USE_TRACE=0;"))
+
+    def test_a_malformed_split_or_trace_setting_stops_before_launch(self):
+        for key, value in (
+            ("PREFILL_PP_LAYER_COUNTS", "8,10,,10"),
+            ("PREFILL_PP_LAYER_COUNTS", "8 10"),
+            ("PREFILL_PP_LAYER_COUNTS", "0,78"),
+            ("PREFILL_USE_TRACE", "yes"),
+            ("PREFILL_USE_TRACE", "1; rm -rf x"),
+        ):
+            with self.subTest(key=key, value=value):
+                result, records = self.run_harness("mistral4", extra_env={key: value})
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(key, result.stderr)
+                self.assertFalse([r for r in records if r["kind"] == "runner_launch"])
+
+    def test_the_mtp_gate_wants_exactly_the_last_stages_ranks(self):
+        """The MTP level runs on the last stage: on SC4 [RING,RING] that stage is ranks 10 and 11 (two hosts); both,
+        and no other rank, must report mtp caches."""
+        for mtp_ranks, passes in (("10,11", True), ("11", False), ("10", False), ("9,10,11", False), ("", False)):
+            with self.subTest(mtp_ranks=mtp_ranks):
+                result, _ = self.run_harness(
+                    "glm53",
+                    config="sc4_rr",
+                    hosts=self.SC4_HOSTS,
+                    extra_env={"TEST_MTP_RANKS": mtp_ranks},
+                    args=["--variant", "mtp_kv_share"],
+                )
+                out = result.stdout + result.stderr
+                if passes:
+                    self.assertIn("PCC GATE PASS", out)
+                else:
+                    self.assertIn("PCC GATE FAIL: expected mtp caches on exactly the last stage's ranks", out)
+
+    def test_the_mtp_gate_on_single_host_stages_wants_only_the_last_rank(self):
+        result, records = self.run_harness("glm53", config="sc1", args=["--variant", "mtp_kv_share"])
+        last = int(self.one_record(records, "producer")["env"].get("TEST_MPI_NP", "0") or 0) - 1
+        for mtp_ranks, passes in ((f"{last}", True), (f"{last - 1},{last}", False)):
+            with self.subTest(mtp_ranks=mtp_ranks):
+                result, _ = self.run_harness(
+                    "glm53", config="sc1", extra_env={"TEST_MTP_RANKS": mtp_ranks}, args=["--variant", "mtp_kv_share"]
+                )
+                out = result.stdout + result.stderr
+                self.assertIn("PCC GATE PASS" if passes else "PCC GATE FAIL: expected mtp caches", out)
 
     def test_kimi_k3_1_sc4_rr_is_eight_ring_ring_stages_on_twelve_ranks(self):
         """sc4_rr: sc4's eight 4x4 stages on the [RING,RING] carve, the seam stages on two hosts each. SP moves to mesh
