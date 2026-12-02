@@ -59,9 +59,7 @@ int main()
     // race on it: release TRISC1 first so it takes the port alone, whatever ran on this core before.
     const std::uint32_t trisc1_released = ckernel::reg_read(RISCV_DEBUG_REG_SOFT_RESET_0) & ~TRISC1_SOFT_RESET_MASK;
     ckernel::reg_write(RISCV_DEBUG_REG_SOFT_RESET_0, trisc1_released);
-    while (ckernel::reg_read(RISCV_DEBUG_REG_SOFT_RESET_0) != trisc1_released)
-    {
-    }
+    // experiment: no readback wait (Versim never returns the written value)
 #endif
     clear_trisc_soft_reset();
 
