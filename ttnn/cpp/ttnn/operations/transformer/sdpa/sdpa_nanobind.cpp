@@ -197,6 +197,7 @@ ttnn::Tensor sparse_ring_sdpa_wrapper(
     uint32_t block_size,
     std::optional<uint32_t> q_blocks_per_pass,
     const std::optional<ttnn::Tensor>& block_counts,
+    const std::optional<ttnn::Tensor>& logical_n_tensor,
     std::optional<SDPAPrecision> precision) {
     return ttnn::transformer::sparse_ring_sdpa(
         input_tensor_q,
@@ -224,6 +225,7 @@ ttnn::Tensor sparse_ring_sdpa_wrapper(
         block_size,
         q_blocks_per_pass,
         block_counts,
+        logical_n_tensor,
         precision);
 }
 
@@ -922,6 +924,10 @@ void bind_sdpa(nb::module_& mod) {
         - Kept blocks only (e.g. the VSA fine branch): omit pooled_k and pooled_v. The softmax normalizes over the
           kept blocks.
 
+        The op balances each mask's work over cores and devices on device, every call (traces included). Balancing
+        across devices keeps three DRAM buffers the size of input_tensor_q, block_mask and the output for each
+        cached program.
+
         Args:
             input_tensor_q (ttnn.Tensor): [1, H, N/ring_size, D] TILE, sequence-sharded on cluster_axis; bf16,
                 bfloat8_b or bfloat4_b: k, v and the pooled tensors share one dtype; q has it or is bf16.
@@ -959,6 +965,10 @@ void bind_sdpa(nb::module_& mod) {
                 sequence (e.g. VSA's ragged 4x4x4 tiles). Tokens past a block's count are never attended; a block of
                 count 0 is never computed or pooled. Defaults to None: full blocks except the shard and logical_n
                 tails.
+            logical_n_tensor (ttnn.Tensor, optional): [1, 1, 1, 1] uint32 in DRAM, replicated: the logical length,
+                read on device at every call (and trace replay), so the host may rewrite it in place
+                (ttnn.copy_host_to_device_tensor) between calls. logical_n is then only a placeholder and leaves the
+                program cache key: one program serves every length of the padded shape. Defaults to None.
             precision (ttnn.SDPAPrecision, optional): The numerics recipe: STANDARD (default) or FAST (the
                 BF16-state recipes; each resident Q block keeps its own state in L1).
 
@@ -991,6 +1001,7 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("block_size") = 64,
         nb::arg("q_blocks_per_pass") = nb::none(),
         nb::arg("block_counts").noconvert() = nb::none(),
+        nb::arg("logical_n_tensor").noconvert() = nb::none(),
         nb::arg("precision") = nb::none());
 
     const auto* const ring_mla_doc = R"doc(

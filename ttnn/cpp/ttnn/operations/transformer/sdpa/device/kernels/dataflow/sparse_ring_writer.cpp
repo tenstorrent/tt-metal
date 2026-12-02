@@ -20,9 +20,7 @@
 #include "fused_op_receiver.hpp"
 #include "ring_utils.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/sparse_ring_balance_plan.hpp"
-#if defined(SPARSE_LOGICAL_N_TENSOR)
 #include "sparse_ring_length.hpp"
-#endif
 
 // Output slice of one local Q chunk (the op has no joint tokens).
 inline Slice q_chunk_out_slice(uint32_t q_chunk, uint32_t nb, uint32_t nq, uint32_t Sq_chunk_t, uint32_t DHt) {
@@ -59,12 +57,10 @@ void kernel_main() {
     // starts at slot 38 and the CB block follows it.
     constexpr uint32_t kFirstAccessorArgOffset = 38;
     constexpr auto out_args = TensorAccessorArgs<kFirstAccessorArgOffset>();
-#if defined(SPARSE_LOGICAL_N_TENSOR)
+    // logical_n_tensor's accessor args follow the output's (an unused default accessor without the tensor).
+    constexpr bool kLogicalNTensor = get_named_compile_time_arg_val("logical_n_tensor") == 1;
     constexpr auto logical_n_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     constexpr uint32_t cb_arg_offset = logical_n_args.next_compile_time_args_offset();
-#else
-    constexpr uint32_t cb_arg_offset = out_args.next_compile_time_args_offset();
-#endif
 
     // No Q rotation and no grouped K/V sources.
     static_assert(get_ct_arg<kernel_compile_time_args.size() - 1>() == 0, "no rotated Q split");
@@ -94,8 +90,7 @@ void kernel_main() {
 
     Noc noc;
 
-#if defined(SPARSE_LOGICAL_N_TENSOR)
-    {
+    if constexpr (kLogicalNTensor) {
         // cb_col_identity is free until generated below.
         constexpr uint32_t Sk_chunk_t = get_compile_time_arg_val(5);
         constexpr uint32_t kv_local_padded_Nt = get_compile_time_arg_val(7);
@@ -123,7 +118,6 @@ void kernel_main() {
                                     snake_orientation)
                                     .active_ring_iter_mask;
     }
-#endif
 
     const auto out_writer = TensorAccessor(out_args, out_addr);
     constexpr bool output_has_no_padding = q_local_padded_Nt % Sq_chunk_t == 0;

@@ -47,6 +47,7 @@
 #include "recipe/recipe_ring.hpp"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/fused_op_indexer.hpp"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/chunked_prefill_utils.hpp"
+#include "cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_ring_balance_plan.hpp"
 #if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 #include "internal/tt-1xx/cache.h"  // invalidate_l1_cache on every compute thread (plan records read from L1)
 #endif
@@ -85,6 +86,15 @@ constexpr uint32_t cb_block_counts = get_named_compile_time_arg_val("cb_block_co
 constexpr uint32_t kMaskNb = get_named_compile_time_arg_val("mask_nb");
 constexpr uint32_t kMaskNbPad = get_named_compile_time_arg_val("mask_nb_pad");
 constexpr uint32_t kLogicalN = get_named_compile_time_arg_val("sparse_logical_n");
+// logical_n_tensor: the reader writes logical_n, logical_nt and active_ring_iter_mask into the counts page after the
+// block counts (compute cannot read DRAM).
+constexpr bool kLogicalNTensor = get_named_compile_time_arg_val("logical_n_tensor") == 1;
+constexpr uint32_t kLengthWordsOffset = get_named_compile_time_arg_val("length_words_offset");
+constexpr bool kCountsPage = has_block_counts || kLogicalNTensor;
+// Load balancing: the core's Q blocks are the entries of its unit table (cb_balance, pushed by the reader), in
+// ascending flat order, instead of a contiguous range.
+constexpr bool kBalance = get_named_compile_time_arg_val("balance") == 1;
+constexpr uint32_t cb_balance = get_named_compile_time_arg_val("cb_balance");
 // One region of the state banks per slot.
 // CB 9: per Q row, O (a changed group's chunk PV goes to the step-sized scratch, recipe::pv_scratch_cb).
 constexpr uint32_t kOutRegionTiles = Sq_chunk_t * vDHt * sdpa_out_stride;
@@ -393,6 +403,8 @@ SPARSE_RING_COLD void pooled_slot_step(uint32_t i, bool partial_tiles) {
     recipe_ring_reset_state(state);
     sparse_ring_pooled_step(state);
     copy_back_maxima();
+    // The slot's bias row (the recipe adds it by row broadcast and leaves it to the wrapper).
+    CircularBuffer(recipe_cold_step::kRecipeMaskCb).pop_front(Sk_chunk_t);
     fresh_slots &= ~(1u << i);
 }
 }  // namespace
@@ -401,15 +413,16 @@ SPARSE_RING_COLD void pooled_slot_step(uint32_t i, bool partial_tiles) {
 // bias build was 176 B over the kernel config buffer at the kernel's level (kept_only, Blackhole, SFPI 8.4).
 __attribute__((optimize("Os"))) void kernel_main() {
     uint32_t argidx = 0;
-    const uint32_t global_q_start = get_arg_val<uint32_t>(argidx++);
-    const uint32_t global_q_end = get_arg_val<uint32_t>(argidx++);
+    // With load balancing, replaced by positions in the core's unit table.
+    uint32_t global_q_start = get_arg_val<uint32_t>(argidx++);
+    uint32_t global_q_end = get_arg_val<uint32_t>(argidx++);
     const uint32_t ring_size_runtime = get_arg_val<uint32_t>(argidx++);
     const uint32_t ring_index_runtime = get_arg_val<uint32_t>(argidx++);
     const uint32_t forward_writes_expected = get_arg_val<uint32_t>(argidx++);
     const uint32_t backward_writes_expected = get_arg_val<uint32_t>(argidx++);
-    const uint32_t logical_nt = get_arg_val<uint32_t>(argidx++);
+    uint32_t logical_nt = get_arg_val<uint32_t>(argidx++);
     argidx += 4;  // KV-pad rotation words (unused: no KV cache)
-    const uint32_t active_ring_iter_mask = get_arg_val<uint32_t>(argidx++);
+    uint32_t active_ring_iter_mask = get_arg_val<uint32_t>(argidx++);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(q, k, qk);
     if constexpr (recipe::lofi) {
@@ -429,10 +442,27 @@ __attribute__((optimize("Os"))) void kernel_main() {
     chunk_sum_base = cb_base(sum_a);
     exp_diff_base = cb_base(exp_max_diff);
     [[maybe_unused]] const volatile uint8_t* block_counts = nullptr;
-    if constexpr (has_block_counts) {
+    [[maybe_unused]] uint32_t logical_n = kLogicalN;
+    if constexpr (kCountsPage) {
         CircularBuffer(cb_block_counts).wait_front(1);
         block_counts = reinterpret_cast<const volatile uint8_t*>(ckernel::get_tile_address(cb_block_counts, 0));
         invalidate_l1_cache();
+        if constexpr (kLogicalNTensor) {
+            const volatile uint32_t* length_words =
+                reinterpret_cast<const volatile uint32_t*>(block_counts + kLengthWordsOffset);
+            logical_n = length_words[0];
+            logical_nt = length_words[1];
+            active_ring_iter_mask = length_words[2];
+        }
+    }
+    [[maybe_unused]] const volatile uint32_t* unit_table = nullptr;
+    if constexpr (kBalance) {
+        CircularBuffer(cb_balance).wait_front(1);
+        unit_table = reinterpret_cast<const volatile uint32_t*>(ckernel::get_tile_address(cb_balance, 0));
+        invalidate_l1_cache();
+        global_q_start = 0;
+        global_q_end = unit_table[0];
+        ++unit_table;
     }
     // Real tokens of local block b of shard s, as the reader counts them.
     const auto blk_count = [&](uint32_t s, uint32_t b) -> uint32_t {
@@ -442,7 +472,7 @@ __attribute__((optimize("Os"))) void kernel_main() {
         if constexpr (has_block_counts) {
             return block_counts[s * kMaskNbPad + b];
         } else {
-            return sparse_blocks::geometric_len<kBlockTiles * 32>(kv_local_padded_Nt * 32, kLogicalN, kMaskNb, s, b);
+            return sparse_blocks::geometric_len<kBlockTiles * 32>(kv_local_padded_Nt * 32, logical_n, kMaskNb, s, b);
         }
     };
 
@@ -451,7 +481,13 @@ __attribute__((optimize("Os"))) void kernel_main() {
         const uint32_t pass_q_start = global_q_start + (q_pass * q_per_core) / num_q_passes;
         const uint32_t pass_q_end = global_q_start + ((q_pass + 1) * q_per_core) / num_q_passes;
         const uint32_t n_res = pass_q_end - pass_q_start;
-        const auto res_head = [&](uint32_t i) -> uint32_t { return ((pass_q_start + i) / num_q_chunks) % NH; };
+        const auto res_head = [&](uint32_t i) -> uint32_t {
+            if constexpr (kBalance) {
+                return (sparse_balance::unit_of(unit_table[pass_q_start + i]) / num_q_chunks) % NH;
+            } else {
+                return ((pass_q_start + i) / num_q_chunks) % NH;
+            }
+        };
         fresh_slots = 0xffffffffu;
         bool states_ready = false;
         RingSDPAOpIndexer fused_op_indexer(
@@ -594,7 +630,10 @@ __attribute__((optimize("Os"))) void kernel_main() {
             }
         }
     }
-    if constexpr (has_block_counts) {
+    if constexpr (kCountsPage) {
         CircularBuffer(cb_block_counts).pop_front(1);
+    }
+    if constexpr (kBalance) {
+        CircularBuffer(cb_balance).pop_front(1);
     }
 }
