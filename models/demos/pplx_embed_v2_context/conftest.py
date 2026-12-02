@@ -68,6 +68,39 @@ def reference_for(hf_model_fn):
     return get
 
 
+@pytest.fixture(scope="session")
+def vision_cfg(pplx_snapshot):
+    from models.demos.pplx_embed_v2_context.tt.vision.config import load_vision_config
+
+    return load_vision_config(pplx_snapshot)
+
+
+@pytest.fixture(scope="session")
+def vision_state(pplx_snapshot):
+    from models.demos.pplx_embed_v2_context.tt.vision.config import load_vision_state_dict
+
+    return load_vision_state_dict(pplx_snapshot)
+
+
+@pytest.fixture(scope="session")
+def vision_reference_for(hf_model_fn):
+    """vision_reference_for(names) -> VisionReference (HF fp32 vision tower on those test images,
+    block 0 / 11 sub-layer outputs captured), memoized on disk (reference/hf_vision_reference.py)."""
+    from models.demos.pplx_embed_v2_context.reference.hf_vision_reference import cached_vision_reference
+
+    cache = {}
+
+    def get(names):
+        key = tuple(names)
+        if key not in cache:
+            if len(cache) >= 2:
+                cache.pop(next(iter(cache)))
+            cache[key] = cached_vision_reference(hf_model_fn, list(names), capture_sublayers=(0, 11))
+        return cache[key]
+
+    return get
+
+
 @pytest.fixture(scope="module")
 def pplx_device():
     device = ttnn.open_device(device_id=0, **DEVICE_PARAMS)

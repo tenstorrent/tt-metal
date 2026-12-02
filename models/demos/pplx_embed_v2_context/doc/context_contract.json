@@ -41,5 +41,31 @@
     "precision_drift": "chunk_gated_delta_rule error grows with position on heads with decay ~1 (layer 4: 8e-3 at 0-4k to 2.9e-2 at 28-32k, isolated layer contribution at 32768); chunk 64 is the largest the op accepts; further reduction needs a kernel change",
     "watcher": "chunk-64 GDN kernels exceed the kernel config buffer once watcher-instrumented (70976-73904 B > 70656 B); the chunked path is watcher-clean with gdn_chunk 32"
   },
-  "source": "doc/functional_text/README.md (P1b section)"
+  "source": "doc/functional_text/README.md (P1b section)",
+  "vision": {
+    "component": "vision tower (patch embed, interpolated pos embed, 2D rotary, 12 blocks, patch merger to 1024-d)",
+    "hf_class": "Qwen3_5VisionModel (checkpoint prefix visual.)",
+    "preprocessing": "PplxContextualModel.prepare_images / Qwen3VLProcessor on host (min_pixels 16384, max_pixels 1800000, mean/std 0.5)",
+    "min_pixels": 16384,
+    "max_pixels": 1800000,
+    "supported_max_patches_per_image": 7040,
+    "supported_max_grid_side_patches": 2048,
+    "frames": "t == 1 only (still images; the model's image path asserts frames == 1)",
+    "pcc_bar": 0.995,
+    "tested_image_sets": {
+      "min_pixels": {"grid": [1, 8, 8], "patches": 64, "merged_tokens": 16, "block_pcc_min": 0.999999, "tower_pcc": 0.999837, "token_cos_min": 0.9978, "pooled_cos": 0.9999951, "peak_dram_gib": 0.498},
+      "dog_512": {"grid": [1, 32, 32], "patches": 1024, "merged_tokens": 256, "block_pcc_min": 0.999999, "tower_pcc": 0.999954, "token_cos_min": 0.9938, "pooled_cos": 0.9999996, "peak_dram_gib": 0.686},
+      "page_800x1100": {"grid": [1, 68, 50], "patches": 3400, "merged_tokens": 850, "block_pcc_min": 0.999999, "tower_pcc": 0.999971, "tower_pcc_other_runs": 0.999989, "token_cos_min": 0.9934, "pooled_cos": 0.9999999, "peak_dram_gib": 2.420},
+      "max_pixels": {"grid": [1, 68, 102], "patches": 6936, "merged_tokens": 1734, "block_pcc_min": 0.999998, "tower_pcc": 0.999599, "token_cos_min": 0.8855, "pooled_cos": 0.9999997, "peak_dram_gib": 7.669, "tt_forward_s": 3.06},
+      "batch2": {"grids": [[1, 30, 40], [1, 4, 16]], "patches": [1200, 64], "merged_tokens": [300, 16], "block_pcc_min": 0.999999, "tower_pcc": [0.999936, 0.999961], "token_cos_min": [0.9941, 0.9999], "pooled_cos": [0.9999997, 0.9999865], "peak_dram_gib": 0.775}
+    },
+    "max_patches_tested": 6936,
+    "max_merged_tokens_tested": 1734,
+    "max_images_per_call_tested": 2,
+    "deterministic": "bit-identical repeat (page_800x1100, batch2)",
+    "fallback_audit": "0 torch calls, 0 host conversions in VisionModel.forward (batch2); static AST scan clean",
+    "precision_config": {"residual": "fp32", "qkv_precision": "bf16x3", "attn_input_dtype": "fp32", "attn_precision": "bf16x6", "weight_precision": "bf16x2", "activation_dtype": "bf16", "layer_norm_impl": "composite", "attention_impl": "matmul (fp32 scores, exact softmax)"},
+    "measurement_notes": "TT vs HF fp32 CPU, real weights, real images, measured 2026-12-02; peak DRAM sampled at deallocations (lower bound, weights included)",
+    "source": "doc/functional_vision/README.md"
+  }
 }

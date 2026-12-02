@@ -12,14 +12,17 @@ vision tower, chunk-span mean pooling and a 1024-d contextual projection with in
 | Stage | Scope | State |
 |---|---|---|
 | P1a functional text | every text layer kind + 12-layer stack, PCC vs HF fp32 to 8192 tokens | done, see [doc/functional_text](doc/functional_text/README.md) |
-| P1b long context | text stack to the advertised 262144 tokens | next |
-| P2 vision | vision tower + merger | not started |
+| P1b long context | text stack to the advertised 262144 tokens | done, see [doc/functional_text](doc/functional_text/README.md) (P1b section) |
+| P2 vision | vision tower + merger, PCC per block and tower vs HF fp32, min_pixels to max_pixels | done, see [doc/functional_vision](doc/functional_vision/README.md) |
 | P3 full model | pooling, projection, quantization, demo | not started |
 
 ## Layout
 
 ```
 reference/hf_reference.py   HF fp32 CPU reference with per-layer hooks (reused by later stages)
+reference/hf_vision_reference.py  HF fp32 vision-tower reference (per-block captures, test images)
+tt/vision/                  vision tower: input prep, patch / pos embed, 2D rotary, LayerNorm,
+                            attention, MLP, block, merger, VisionModel (doc/functional_vision)
 tt/config.py                TextConfig (from the HF config) and PrecisionConfig
 tt/weights.py               checkpoint access, LazyWeight builders (setup only)
 tt/embedding.py             token embedding
