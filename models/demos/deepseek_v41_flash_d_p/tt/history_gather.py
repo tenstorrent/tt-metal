@@ -294,6 +294,32 @@ def _pack(ckv_cache, lo: int, hi: int) -> ttnn.Tensor:
     return loc.tensor
 
 
+def pack_own(ckv_cache, n: int) -> tuple[ttnn.Tensor, int]:
+    """P1D (HISTORY_GATHER=rows_axes with HISTORY_FORMAT=bfp4): the chip's own first ``n`` served bf16 rows of
+    ``ckv_cache``'s slab -> a NEW [1, 1, m, 320] uint8 ROW_MAJOR DRAM record tensor (m = n rounded up to 32: whole
+    tiles; the rows past n are later slab rows no index reads), the same records ``_pack`` writes for HISTORY_GATHER=
+    rows (a function of each row alone: ttnn.bringup.ckv_bfp4 / POS_DYNAMIC's ckv_bfp4_rows). rows_axes then gathers
+    these records over TP and SP (stock per-axis gathers, FABRIC_1D-capable) instead of the bf16 rows: 320 instead
+    of 1024 B a row, the bfp4 history rows(bfp4) reads. Returns (records, m)."""
+    slab = ckv_cache.slab
+    R = slab.rows
+    m = -(-int(n) // 32) * 32
+    assert 0 < n <= m <= R, (n, m, R)
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, m, REC]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, ckv_cache.mesh, DRAM)
+    from .page_copy import on as pos_dynamic
+
+    if pos_dynamic():  # (MB.4's one-call pack, straight from the served slab)
+        ttnn.bringup.ckv_bfp4_rows(slab.tensor, out, slab.batch * R, m, 0, max_grid=max_grid())
+    else:
+        rows = slab.slice_rows(0, m)
+        tl = to_tile(rows, memory_config=DRAM)
+        if tl is not rows:
+            dealloc(rows)
+        ttnn.bringup.ckv_bfp4(tl, out, 0, prepared=True, compact=True, max_grid=max_grid())
+        dealloc(tl)
+    return out, m
+
+
 def _pack_rows(ckv_cache, loc: HistoryBuffer, a: int, b: int) -> ttnn.Tensor:
     """POS_DYNAMIC=on (MB.4): ``_pack``'s rows [a, b) in ONE fork call, ttnn.bringup.ckv_bfp4_rows: each core reads its
     bands' slab rows straight from the served slab (page slab.batch R + row), tilizes them on the core and packs their
