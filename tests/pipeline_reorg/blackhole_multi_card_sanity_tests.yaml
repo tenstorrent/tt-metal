@@ -67,3 +67,14 @@
   owner_id: U0976495SLU # Nikola Ostojic
   team: ttnn
   budget_type: sanity
+
+- name: ttnn indexer_fused fast tests (QB2 only)
+  # The post_commit tier: each model's production cell on the 1x4 TP ring, a Ring refusal and the input refusals. The
+  # full suite, the rows-per-chip sweep and the perf gates run in the Blackhole E2E job (bh-qb2-ttnn-indexer-fused).
+  cmd: pytest tests/ttnn/unit_tests/operations/experimental/indexer_fused -m post_commit -v --timeout=300
+  skus:
+    bh_quietbox_2:
+      timeout: 5
+  owner_id: U0BCCPS862F # Milan Alimpic
+  team: ttnn
+  budget_type: sanity

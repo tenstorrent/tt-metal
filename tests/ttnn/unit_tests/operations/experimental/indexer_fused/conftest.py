@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""indexer_fused_mesh for test_indexer_fused.py: the system mesh (or a test's pinned `mesh_shape`) opened under
+"""indexer_fused_mesh for test_indexer_fused.py and galaxy/test_indexer_fused_galaxy_4x4_bh.py: the system mesh (or a test's pinned `mesh_shape`) opened under
 FABRIC_2D_TORUS_XY (or a test's `fabric_config`) at the models' largest fabric packet payload (or a test's
 `fabric_payload`), kept open across tests of the same mesh. Those tests are reordered by mesh shape, fabric and payload
 so each opens once. The perf gates keep the
@@ -58,13 +58,17 @@ def _mesh_shape_of(item_or_request):
     return system_mesh_shape()
 
 
-_SHARED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_indexer_fused.py")
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_SHARED = {
+    os.path.join(_HERE, "test_indexer_fused.py"),
+    os.path.join(_HERE, "galaxy", "test_indexer_fused_galaxy_4x4_bh.py"),
+}
 
 
 def pytest_collection_modifyitems(items):
-    # Group test_indexer_fused.py's items by mesh shape (stable, so order within a group is kept). Other items keep
+    # Group the shared-mesh files' items by mesh shape (stable, so order within a group is kept). Other items keep
     # their positions.
-    slots = [i for i, item in enumerate(items) if str(item.path) == _SHARED]
+    slots = [i for i, item in enumerate(items) if str(item.path) in _SHARED]
     mine = sorted(
         (items[i] for i in slots),
         key=lambda item: (_mesh_shape_of(item), str(_fabric_of(item)), _payload_of(item), _trace_region_of(item)),
@@ -153,6 +157,6 @@ def indexer_fused_mesh(request):
 
 
 def pytest_runtest_teardown(item, nextitem):
-    # The mesh stays open across test_indexer_fused.py's tests only: the next tests open their own devices.
-    if str(item.path) == _SHARED and (nextitem is None or str(nextitem.path) != _SHARED):
+    # The mesh stays open across the shared-mesh files' tests only: the next tests open their own devices.
+    if str(item.path) in _SHARED and (nextitem is None or str(nextitem.path) not in _SHARED):
         _CACHE.close()
