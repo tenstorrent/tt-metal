@@ -33,6 +33,16 @@ reads = {
         AI + "strip: the same scene and backdrop through the clip in both arms. Frame-difference images: A has more bright specks in the text window at frames 60 and 120 and a few in the leaves window; B is dimmer and more even. The temporal sign and flower crops (frames 120 to 127) are steady in both.",
         "Brightness: both arms sit 6 to 7 grey levels under the start picture; the four off do not change that.",
     ],
+    "split-ox": [
+        "RESULT: ring SDPA at hifi2 alone against the four on (jobs 235 and 227). Detail +11% at frame 24 and +3% at frame 120 (small by RULE.txt); static text -14%, leaves -12% (small); brightness no difference. Of the four-off gain that is all of it on detail at frame 24, a third at frame 120, and about half on both static windows: it does not carry either measure alone.",
+        AI + "4x hedgehog crop at frame 120: B draws eyelashes above both eyes and the eye rims are a little sharper; fur and the sign's lettering are the same.",
+        AI + "frame-difference image of the text window: B is a little dimmer than A; bright specks remain at frame 120.",
+    ],
+    "split-oq": [
+        "RESULT: to_qkv at hifi2 alone against the four on (jobs 237 and 227). Static text -26%, leaves -23% (GAIN by measure 3): 92% and 90% of the four-off gain, so by the two-thirds test this switch carries the static-region gain alone. Detail +0% at frame 24 and -3% at frame 120: none of the detail gain. Brightness no difference.",
+        AI + "4x hedgehog crop at frame 120: about the same as A (a faint eyelash on one eye); the sign's lettering is the same.",
+        AI + "frame-difference image of the text window: B is visibly dimmer than A with fewer bright specks, most clearly at frame 120.",
+    ],
     "own-v1t4-ex4": [
         "RESULT: this pair does not show the gain by RULE.txt. Detail is 8% higher in B at frame 24 and 9% at frame 120 (small; the rule asks for 10% at both). Static regions: text 28% lower in B, leaves 19% lower (small; the rule asks for 20% on both). Brightness: B is 0.7 grey levels further from the start picture at frame 120 (small).",
         AI + "4x crops at frame 120: B's hedgehog has eyelashes and a clearer mouth line, the fur slightly crisper; the sign is about equal.",
@@ -111,12 +121,13 @@ sections = {
         "50-step builds, task 1143's job logs: tree defaults 97 to 104 s a clip; speed defaults off 123 to 146 s a clip.",
         "Sulphur 3, 49 forwards (task 1140): 1.82 s a forward with the four on, 3.53 s with its strict arm (hifi4, step cache off): that arm's cost is not the four's cost.",
         "blx04, this task's jobs 227 and 232 (low-step ErosMax, served tree 9cf21b09f31b, full attention in both; five clips a job): a forward takes 1.78 to 1.82 s with the four on and 2.25 to 2.30 s with them off (+0.47 to +0.49 s). The clips that are not first in their job: 8 forwards on the alley 16.25 s against 20.03 s (+3.8 s, +23%); 4 forwards on the hedgehog 9.62 s against 11.53 s (+1.9 s, +20%) and on the alley 9.59 s against 11.56 s (+2.0 s, +21%).",
-        "Per switch (the split's one-off arms, a forward against 1.808 s with the four on): ring SDPA at hifi2 alone 2.154 s (+0.35 s; job 235). The to_qkv, matmul mode and FF-up arms (jobs 237, 243, 246) were running or waiting in blx04's line at 11:16 PST; the split's numbers below fill in as they end.",
+        "Per switch (the split's one-off arms, a forward against 1.808 s with the four on; all four off 2.298 s, +0.49 s, job 232): ring SDPA at hifi2 alone 2.154 s (+0.35 s, about +2.8 s on 8 forwards; job 235); to_qkv at hifi2 alone 1.829 s (+0.02 s, about +0.2 s on 8 forwards; job 237). The matmul mode and FF-up arms (jobs 243 and 246) waited in blx04's line at 12:00 PST; task 1143's 50-step split read +0.05 and +0.045 s a forward for them. (A one-clip job's clip time holds its set-up: compare the forwards.)",
     ],
     "The split (which single switch carries the gain)": [
         "On the worst low-step pair whose clips are both ours: ErosMax, 8 forwards, hedgehog start frame, seed 44. Six one-clip jobs on the served tree 9cf21b09f31b: the four on, the four off, and each of the four off alone (ring SDPA, matmul mode, FF-up, to_qkv). RULE.txt: a switch carries the gain when its arm alone reaches two thirds of the four-off gain on the measure that showed it.",
-        "State at 11:16 PST 12-02: both ends are in (jobs 227 and 232; the pair split-ends shows the gain: detail +11% / +10%, static -28% / -26%) and so is the ring SDPA arm (job 235). The to_qkv arm (job 237) is running; the matmul mode and FF-up arms (jobs 243, 246) wait in blx04's line. (The first submits of 08:17 PST expired unrun when the box rebooted at 09:51 PST; all were resubmitted from 10:00 PST.)",
-        "Ring SDPA at hifi2 alone, numbers only (split-ox): detail +11% at frame 24 and +3% at frame 120 (the whole four-off gain at frame 24, a third of it at frame 120); static text -14%, leaves -12% (about half of the four-off gain on both). Alone it does not reach two thirds at both points of either measure, so it does not carry the gain alone on this file; whether another arm does, or the gain is shared, waits for the last three arms. Its stills are not read yet.",
+        "State at 12:00 PST 12-02: both ends (jobs 227 and 232; the pair split-ends shows the gain: detail +11% / +10%, static -28% / -26%), the ring SDPA arm (job 235) and the to_qkv arm (job 237) are in and read. The matmul mode and FF-up arms (jobs 243 and 246) wait in blx04's line at places 2 and 5. (The first submits of 08:17 PST expired unrun when the box rebooted at 09:51 PST; all were resubmitted from 10:00 PST.)",
+        "Static regions: to_qkv at hifi2 alone carries the gain (split-oq: text -26%, leaves -23%, which is 92% and 90% of the four-off gain; the test asks for two thirds). It costs +0.02 s a forward, about +0.2 s on a 10 s clip at 8 forwards, against +0.49 s a forward for all four. Ring SDPA alone brings about half (split-ox: -14% / -12%).",
+        "Detail: not carried by either arm read so far. Ring SDPA at hifi2 alone gives +11% at frame 24 and +3% at frame 120 (all of the four-off gain at frame 24, a third at frame 120) for +0.35 s a forward; in the 4x crop it draws the eyelashes the four-off clip shows. to_qkv alone gives none of it (+0% / -3%). Whether matmul mode or FF-up brings the rest at frame 120, or the detail gain is shared, waits for the last two arms.",
         "For comparison, task 1143's split on the 50-step Mystic build: the ring-attention matmul alone brings the face back (+0.34 s a forward); matmul mode alone and FF-up alone do not (+0.05 and +0.045 s a forward). The ring SDPA arm costs the same here (+0.35 s a forward); on the low-step file it brings part of the gain, not all of it.",
     ],
     "Told to sulphur": [
@@ -128,7 +139,7 @@ sections = {
         "Nobody watched motion: every read is an AI's read of stills, crops and frame-difference images.",
         "The legs against tt-metal main and against a CPU reference are out of this task's scope.",
         "The alley gets no verdict on any pair: its two arms are different pictures from frame 0 with the same start noise (text to video), through the front door and in every pair of our own (ErosMax at 8 and at 4 forwards, ErosMax + Mystic 8). The face crops were read all the same; none shows a gain by measure 4.",
-        "The split's last three arms (to_qkv, matmul mode, FF-up) had not ended at 11:16 PST; pairs named split-* that are not rendered yet say 'not made yet' above.",
+        "The split's last two arms (matmul mode, FF-up; jobs 243 and 246) had not run at 12:00 PST; pairs named split-* that are not rendered yet say 'not made yet' above. The split is one scene with one seed (hedgehog, seed 44).",
         "One seed a scene: the ErosMax + Mystic 8 result (sharper at frame 120, not at frame 24) and the 4-forwards result (small on detail and static, the backdrop drifting in B) rest on the hedgehog with seed 44 alone.",
         "Sulphur 3's four-off arm is task 1140's strict arm (more than the four), proved from its load env only.",
     ],

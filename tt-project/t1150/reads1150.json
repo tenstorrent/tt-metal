@@ -23,6 +23,16 @@
   "AI read of the stills (nobody watched motion): strip: the same scene and backdrop through the clip in both arms. Frame-difference images: A has more bright specks in the text window at frames 60 and 120 and a few in the leaves window; B is dimmer and more even. The temporal sign and flower crops (frames 120 to 127) are steady in both.",
   "Brightness: both arms sit 6 to 7 grey levels under the start picture; the four off do not change that."
  ],
+ "split-ox": [
+  "RESULT: ring SDPA at hifi2 alone against the four on (jobs 235 and 227). Detail +11% at frame 24 and +3% at frame 120 (small by RULE.txt); static text -14%, leaves -12% (small); brightness no difference. Of the four-off gain that is all of it on detail at frame 24, a third at frame 120, and about half on both static windows: it does not carry either measure alone.",
+  "AI read of the stills (nobody watched motion): 4x hedgehog crop at frame 120: B draws eyelashes above both eyes and the eye rims are a little sharper; fur and the sign's lettering are the same.",
+  "AI read of the stills (nobody watched motion): frame-difference image of the text window: B is a little dimmer than A; bright specks remain at frame 120."
+ ],
+ "split-oq": [
+  "RESULT: to_qkv at hifi2 alone against the four on (jobs 237 and 227). Static text -26%, leaves -23% (GAIN by measure 3): 92% and 90% of the four-off gain, so by the two-thirds test this switch carries the static-region gain alone. Detail +0% at frame 24 and -3% at frame 120: none of the detail gain. Brightness no difference.",
+  "AI read of the stills (nobody watched motion): 4x hedgehog crop at frame 120: about the same as A (a faint eyelash on one eye); the sign's lettering is the same.",
+  "AI read of the stills (nobody watched motion): frame-difference image of the text window: B is visibly dimmer than A with fewer bright specks, most clearly at frame 120."
+ ],
  "own-v1t4-ex4": [
   "RESULT: this pair does not show the gain by RULE.txt. Detail is 8% higher in B at frame 24 and 9% at frame 120 (small; the rule asks for 10% at both). Static regions: text 28% lower in B, leaves 19% lower (small; the rule asks for 20% on both). Brightness: B is 0.7 grey levels further from the start picture at frame 120 (small).",
   "AI read of the stills (nobody watched motion): 4x crops at frame 120: B's hedgehog has eyelashes and a clearer mouth line, the fur slightly crisper; the sign is about equal.",
