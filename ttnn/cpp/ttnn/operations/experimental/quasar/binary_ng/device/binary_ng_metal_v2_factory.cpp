@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Deprecated on Quasar: this factory runs only what the native gate refuses, and it gets no new work.
+// Deprecated on Quasar, where it runs only with TTNN_QSR_NATIVE=0 (the reference arm). It gets no new work.
 //
 // Metal 2.0 / DataflowBuffer (DFB) program factory for binary_ng's no-broadcast (SubtileBroadcastType::
 // NONE), tiled path.
@@ -1088,6 +1088,12 @@ ProgramArtifacts create_no_bcast_artifacts(
 
 ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactoryMetalV2::create_program_artifacts(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args, tensor_return_value_t& c) {
+    // On Quasar only the reference arm (TTNN_QSR_NATIVE=0) gets here. matches_metal_v2_slice already refuses the other
+    // cases; this check catches a later edit of that gate.
+    TT_FATAL(
+        tensor_args.input_tensor_a.device()->arch() != tt::ARCH::QUASAR || !native_tuning().enabled,
+        "The deprecated Metal 2.0 factory runs on Quasar only with TTNN_QSR_NATIVE=0, but matches_metal_v2_slice "
+        "admitted this op");
     return create_no_bcast_artifacts(operation_attributes, tensor_args, c);
 }
 

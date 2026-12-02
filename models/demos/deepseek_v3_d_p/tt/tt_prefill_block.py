@@ -15,7 +15,11 @@ from models.common.lightweightmodule import LightweightModule
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tt.kv_ack import zero_pad_and_ack
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
-from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_push import SAME_CHUNK_NEXT_LAYER, PushStep, packed_push_targets
+from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import (
+    SAME_CHUNK_NEXT_LAYER,
+    PresendStep,
+    packed_presend_targets,
+)
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     compute_constants,
     extract_mesh_config,
@@ -873,10 +877,10 @@ class TtPrefillBlock(LightweightModule):
             ttnn.synchronize_device(self.mesh_device)
             _t_start = time.perf_counter()
 
-        # The sparse-KV push (shared layers) fills each attention step's buffer beside the step before it.
+        # The sparse KV dispatch (shared layers) fills each attention step's buffer beside the step before it.
         runs = [k < active for k in range(n)] if traced else [not c.is_empty for c in chunks]
-        push_targets = packed_push_targets(runs)
-        first_step = min(push_targets, default=None)
+        presend_targets = packed_presend_targets(runs)
+        first_step = min(presend_targets, default=None)
         outs, chunk_indices = [], []
         for k in range(n):
             chunk = None if traced else chunks[k]
@@ -892,7 +896,7 @@ class TtPrefillBlock(LightweightModule):
                 chunk_indices.append(None)
                 continue
             next_step = self._packed_next_step(
-                push_targets[k],
+                presend_targets[k],
                 chunks=chunks,
                 metadata=metadata,
                 indexer_indices=indexer_indices,
@@ -919,8 +923,8 @@ class TtPrefillBlock(LightweightModule):
                 metadata_msg=None if d2h_service is None else ack_records[k],
                 zero_pad_only=zero_pad and d2h_service is None,
                 next_step=next_step,
-                # Injected indices are new to the push planner once per forward, at its first step.
-                push_new_indices=k == first_step,
+                # Injected indices are new to the dispatch planner once per forward, at its first step.
+                new_indices=k == first_step,
                 ack_layer_idx=ack_layer_idx,
                 ack_alias_layer_ids=ack_alias_layer_ids,
             )
@@ -964,7 +968,7 @@ class TtPrefillBlock(LightweightModule):
 
     @staticmethod
     def _packed_next_step(target, *, chunks, metadata, indexer_indices, own, chunk_indices):
-        """The PushStep for packed_push_targets' `target` (layer offset, chunk position) of the step at position
+        """The PresendStep for packed_presend_targets' `target` (layer offset, chunk position) of the step at position
         `own`, or None when that step computes its own top-k (the next chunk of a full layer), so has nothing to
         pre-send. The next layer's first step reuses this layer's indices for its chunk: injected ones in a shared
         layer, else this full layer's, which chunk_indices holds for every earlier position (`own`: not yet)."""
@@ -976,8 +980,8 @@ class TtPrefillBlock(LightweightModule):
         else:
             indices = None if j == own else chunk_indices[j]
         if metadata is not None:
-            return PushStep(layer_offset=offset, indices=indices, metadata=metadata[j])
-        return PushStep(
+            return PresendStep(layer_offset=offset, indices=indices, metadata=metadata[j])
+        return PresendStep(
             layer_offset=offset,
             indices=indices,
             cache_user_id=chunks[j].slot_id,
@@ -1007,10 +1011,10 @@ class TtPrefillBlock(LightweightModule):
         ack_alias_layer_ids: tuple = (),
         zero_pad_only: bool = False,
         next_step=SAME_CHUNK_NEXT_LAYER,
-        push_new_indices: Optional[bool] = None,
+        new_indices: Optional[bool] = None,
     ):
-        """attn_norm -> MLA (KV write) -> pad-zero / ack -> residual. next_step / push_new_indices: the sparse-KV
-        push's pre-send target and plan freshness (ttMLA.forward). Returns (x + mla_out, this layer's
+        """attn_norm -> MLA (KV write) -> pad-zero / ack -> residual. next_step / new_indices: the sparse-KV
+        dispatch's pre-send target and plan freshness (ttMLA.forward). Returns (x + mla_out, this layer's
         top-k indices or None, kv_intermediates or None); x is None for a kv_only block."""
         attn_norm_out = self.attn_norm(x)
         seq_len_local = attn_norm_out.shape[2]
@@ -1029,7 +1033,7 @@ class TtPrefillBlock(LightweightModule):
             metadata=metadata,
             force_kv_only=kv_only,
             next_step=next_step,
-            push_new_indices=push_new_indices,
+            new_indices=new_indices,
         )
         kv_intermediates = None
         mla_indices = None  # GLM-5.3 reuse: this layer's top-k indices (full layer) for downstream shared layers

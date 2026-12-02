@@ -9,15 +9,22 @@ _PERF = pathlib.Path(__file__).parents[3] / "perf"
 sys.path.insert(0, str(_PERF))
 import baseline_from_warehouse
 import gate_slack_notify
+import nightly_health
+import pytest
+import yaml
 from nightly_health import (
+    NIGHTLIES,
     assess,
     build_text,
+    finished_after,
     gate_result,
-    last_to_finish,
     leg_limits,
     owners,
     payloads,
 )
+
+_WORKFLOWS = pathlib.Path(__file__).parents[5] / ".github" / "workflows"
+_HEALTH = "llk-perf-nightly-health.yaml"
 
 DAY = dt.date(2026, 10, 13)
 RUN = {
@@ -141,12 +148,59 @@ def test_a_failed_job_outside_legs_upload_and_gates_is_a_problem():
     assert report["problems"] == ["SoL: LLK perf tests / Quasar perf compile failure"]
 
 
-def test_only_the_last_nightly_to_finish_sends():
-    sol = {**RUN, "id": 1, "updated_at": "2026-10-13T07:00:00Z"}
-    non_sol = {**RUN, "id": 2, "updated_at": "2026-10-13T06:00:00Z"}
-    assert last_to_finish([sol, non_sol], 1)
-    assert not last_to_finish([sol, non_sol], 2)
-    assert not last_to_finish([sol, {**non_sol, "status": "in_progress"}], 1)
+def _crons(workflow):
+    """The ``(hour, minute)`` of every daily schedule in a workflow file."""
+    doc = yaml.safe_load((_WORKFLOWS / workflow).read_text()) or {}
+    # A bare ``on:`` key parses as the boolean True, not as the string.
+    triggers = doc.get("on", doc.get(True)) or {}
+    out = []
+    for item in triggers.get("schedule") or []:
+        minute, hour = str(item.get("cron", "")).split()[:2]
+        out.append((int(hour), int(minute)))
+    return sorted(out)
+
+
+@pytest.mark.skipif(
+    not (_WORKFLOWS / _HEALTH).exists(),
+    reason="the workflow files are not in this checkout",
+)
+def test_the_health_check_starts_after_every_nightly_is_due():
+    """A check that runs before a nightly starts reports that nightly missing."""
+    health = _crons(_HEALTH)
+    assert health, "the health check needs its own schedule"
+    nightlies = [c for _, workflow in NIGHTLIES for c in _crons(workflow)]
+    assert nightlies, "a nightly without a schedule cannot be checked for"
+    assert min(health) > max(nightlies)
+
+
+def test_only_a_nightly_that_finishes_after_the_check_sends():
+    check = {**RUN, "created_at": "2026-10-13T08:03:00Z"}
+    assert finished_after({**RUN, "updated_at": "2026-10-13T09:42:00Z"}, check)
+    assert not finished_after(RUN, check)
+    assert not finished_after(RUN, None)
+    assert not finished_after(None, check)
+    late = {**RUN, "status": "in_progress", "updated_at": "2026-10-13T09:42:00Z"}
+    assert not finished_after(late, check)
+
+
+@pytest.mark.parametrize("ended, sends", [("03:52", False), ("09:42", True)])
+def test_a_nightly_completion_sends_only_if_it_ended_after_the_check(
+    tmp_path, monkeypatch, ended, sends
+):
+    nightly = {**RUN, "id": 7, "updated_at": f"2026-10-13T{ended}:00Z"}
+    check = {**RUN, "id": 9, "created_at": "2026-10-13T08:03:00Z"}
+    runs = {"llk-perf.yaml": nightly, nightly_health.HEALTH: check}
+    monkeypatch.setattr(
+        nightly_health, "scheduled_run", lambda repo, wf, day: runs.get(wf)
+    )
+    monkeypatch.setattr(nightly_health, "run_jobs", lambda *a: [])
+    tests_yaml = tmp_path / "t.yaml"
+    tests_yaml.write_text("[]\n")
+    out = tmp_path / "payloads.json"
+    argv = ["--repo", "r", "--dm", "U1", "--date", DAY.isoformat()]
+    argv += ["--tests-yaml", str(tests_yaml), "--out", str(out), "--trigger-run", "7"]
+    assert nightly_health.main(argv) == 0
+    assert out.exists() == sends
 
 
 def test_gate_result_reads_the_lines_the_gate_really_prints(
