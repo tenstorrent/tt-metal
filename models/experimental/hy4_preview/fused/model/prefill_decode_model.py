@@ -35,7 +35,7 @@ The workbench + pool form (``pool_frames=``; fused/kv_store, fused/serve/RESULTS
 ONE user slot of max_positions positions, the WORKBENCH, in which every prefill pass runs; every conversation lives in
 a POOL of frames of 8,192 positions (two tensors of ours: the latent rows frame-major, the index keys 8 slots of
 max_positions, which is what Stack.set_indexer takes; kv_store/frames.py Store), and the decode model reads and
-appends pool frames through the rows' frame tables (DecodeModel(tables=True)). With ``key_slots=`` (off by default)
+appends pool frames through the rows' frame tables (DecodeModel(tables=True)). With ``key_slots=`` ("auto" by default)
 the index keys are K slots of max_positions, K the fewest that hold the pool: the one reservation "for 8 conversations
 of the longest length" is then sized by the pool, and max_positions (the longest ONE conversation) costs the workbench
 and K slots instead of 8. The interface is then
@@ -264,7 +264,8 @@ class PrefillDecodeModel:
         short_work_mb (None: the long stack's ``work_mb``; HY4_SHORT_WORK_MB): the DRAM a chip of the short stack's
         capture work range; what the short capture needs at a depth is to be measured (its build logs the peak).
         With two short stacks: one value is the 1,024-row stack's and the 2,048-row one's is twice it, or "350,700".
-        key_slots (the workbench + pool form; off by default; None: HY4_KEY_SLOTS, unset or "" = off): off: the
+        key_slots (the workbench + pool form; None: HY4_KEY_SLOTS, unset or "" = "auto", the default since
+        2026-12-02: one conversation of 1,048,576 positions is served with it). "off": the
         pool's index-key store is 8 slots of max_positions (Stack.set_indexer's shape: 8 x max_positions / 8,192 key
         frames whatever the pool has). "auto": K slots of max_positions, K the fewest that hold the pool
         (kv_store/frames.py key_slots_for; with pool_frames="auto" the pool and K are solved together, pool_for: the
@@ -345,9 +346,9 @@ class PrefillDecodeModel:
         self.bench = self.pool = self.copies = None
         self.pool_frames = self.bench_frames = 0
         if key_slots is None:
-            key_slots = os.environ.get("HY4_KEY_SLOTS", "") or None
-        if key_slots is not None and not self.pooled:
-            key_slots = None  # (in place there is no pool: the stack's own caches, 8 rows)
+            key_slots = os.environ.get("HY4_KEY_SLOTS", "") or "auto"
+        if key_slots == "off" or not self.pooled:
+            key_slots = None  # ("off": 8 slots of max_positions; in place there is no pool: the stack's caches, 8 rows)
         self.key_slots = key_slots if key_slots in (None, "auto") else int(key_slots)
         assert (
             self.key_slots in (None, "auto") or 1 <= self.key_slots <= ROWS
