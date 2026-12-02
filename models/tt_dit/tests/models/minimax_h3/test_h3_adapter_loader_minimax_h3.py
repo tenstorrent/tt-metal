@@ -23,7 +23,7 @@ from ....experimental.lora.h3_adapter_loader import (
     iter_h3_dense_edits,
     iter_h3_host_deltas,
 )
-from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import _round_bf16_stochastic
+from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline, _round_bf16_stochastic
 from .common_av import weights_dir
 
 NUM_HEADS = 4
@@ -210,6 +210,64 @@ def test_host_deltas_reject_unknown_suffix(tmp_path, expect_error):
     save_file({"proj_in.lora_A.weight": torch.zeros(RANK, IN_DIM), "proj_in.mystery": torch.zeros(1)}, path)
     with expect_error(RuntimeError, "no LoRA convention"):
         list(iter_h3_host_deltas(path, ("",)))
+
+
+def _turbo(weights_dir, adapter_path, transformer_file=None):
+    """The weight-reading hooks need these attributes; skip the mesh-bound constructor."""
+    pipeline = object.__new__(MiniMaxH3TurboPipeline)
+    pipeline.lora_path, pipeline.lora_strength, pipeline._lora_digest = adapter_path, 1.0, "0" * 64
+    pipeline.hyperflow = pipeline.vsa_config = pipeline._pdd = None
+    pipeline.weights_dir, pipeline.transformer_subfolder, pipeline.dit_fsdp = weights_dir, "transformer", False
+    pipeline.transformer_file, pipeline.transformer_layout = transformer_file, "comfy_pruned"
+    return pipeline
+
+
+def test_the_adapter_is_merged_onto_a_single_transformer_file_as_onto_the_folder(tmp_path):
+    g = torch.Generator().manual_seed(0)
+    q, k, v = (torch.randn(INNER_DIM, INNER_DIM, generator=g).bfloat16() for _ in range(3))
+    folder = {f"transformer_blocks.0.attn.to_{name}.weight": w for name, w in zip("qkv", (q, k, v))}
+    (tmp_path / "transformer").mkdir()
+    save_file(folder, str(tmp_path / "transformer" / "diffusion_pytorch_model.safetensors"))
+    # ComfyUI's pruned layout: Q, K and V stacked, the curve table and its 8-wide AdaLN linears.
+    single = {
+        "blocks.0.attn.qkv_proj.weight": torch.cat([q, k, v]),
+        "blocks.0.adaln_proj.linear.weight": torch.randn(4, 8, generator=g).half(),
+        "blocks.0.adaln_proj.linear.bias": torch.randn(4, generator=g).half(),
+        "adaln_t_table": torch.randn(1025, 8, generator=g),
+    }
+    save_file(single, str(tmp_path / "s3.safetensors"))
+    adapter = {
+        f"transformer_blocks.0.attn.to_{name}.lora_{slot}.weight": torch.randn(shape, generator=g)
+        for name in "qk"
+        for slot, shape in (("A", (RANK, INNER_DIM)), ("B", (INNER_DIM, RANK)))
+    }
+    save_file(adapter, str(tmp_path / "adapter.safetensors"))
+
+    on_folder = _turbo(tmp_path, tmp_path / "adapter.safetensors")
+    on_file = _turbo(tmp_path, tmp_path / "adapter.safetensors", transformer_file=tmp_path / "s3.safetensors")
+    from_folder, from_file = on_folder._read_transformer_state(), on_file._read_transformer_state()
+
+    assert on_file.merged_targets == on_folder.merged_targets == 2
+    for name, base in zip("qkv", (q, k, v)):
+        key = f"transformer_blocks.0.attn.to_{name}"
+        merged = from_file[f"{key}.weight"]
+        assert merged.dtype == torch.bfloat16 and torch.equal(merged, from_folder[f"{key}.weight"]), key
+        if name == "v":
+            assert torch.equal(merged, base)
+            continue
+        expected = base.float() + adapter[f"{key}.lora_B.weight"] @ adapter[f"{key}.lora_A.weight"]
+        # One bfloat16 step of the stochastic rounding.
+        torch.testing.assert_close(merged.float(), expected, rtol=2**-7, atol=0)
+        assert not torch.equal(merged, base)
+    # A cache leaf written while a file's adapter was skipped must not be taken for the merged weights.
+    assert on_file._dit_weight_mode() != on_folder._dit_weight_mode()
+
+
+def test_hyperflow_on_a_single_transformer_file_is_refused_before_the_weights_load(tmp_path, expect_error):
+    pipeline = _turbo(tmp_path, tmp_path / "hyperflow.safetensors", transformer_file=tmp_path / "s3.safetensors")
+    pipeline.hyperflow = object()
+    with expect_error(ValueError, "cannot run on the single transformer file"):
+        pipeline._prepare_transformer()
 
 
 def test_fasth3_adapter_header_matches_checkpoint():
