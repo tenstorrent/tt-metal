@@ -380,3 +380,39 @@ Order message id 2483 (06:13 PST) came first in this run.
 3. `wait1143.sh e2`: RULE.txt line 5 against arm E, `--table`, `--page`, the conclusion, `ttp obligation receipt o426`
    (milestone one-finetune-full: the Sulphur 3 clips s3-alley-10-f49-d-s6 and s3-ex4s-10-f49-d-s44 of task #1140).
 4. The 6 s step-cache pairs were not started: a `continue:` follow-up.
+
+## State 10:10 PST 12-02 (run 4218, after the host reboot of 09:51 PST) — read this first on wake
+
+- ltx-rt moved to e50d1a29a6a1; the fix was redone on it: head **4e1ea29b1714** on the landing
+  branch (policy.py: `PRUNED_SPEED_DEFAULTS_OFF = ("v1t", "v1n", "v1nm", "v1nm025")`, 3 new test
+  cases; 12 added lines). `ttp checks --target origin/ltx-rt` passed (4 checks, run 4218
+  `checks.out`), ponytail lane pass (`ponytail.json` in run 4218, head 4e1ea29b1714).
+- Arm oq (to_qkv alone, job 200) is read and sent (notify queued in run 4218). Costs alone in s a
+  forward, alley / hedgehog: ring +0.338/+0.353 (job 177), pins +0.049/+0.048 (189), FF up
+  +0.045/+0.045 (190), to_qkv +0.014/+0.017 (200); all four +0.47/+0.49 (152 against 164);
+  residue 0.024/0.028 unassigned. oq: alley f216 face blotchy with eye patches, nose, mouth;
+  hedgehog as arm A (sharpness share 0.79/0.66/0.72). seen.json, TABLE.txt and the page hold oq.
+- The reboot expired jobs 207 (tl) and 208 (e2). Relaunched: sequencer `t1143-seq4` (run 4218,
+  `seq.rcpath` points at its rc) with `tt-project/t1143/order-land2.txt`: tl = job 230
+  (v1nm025.t on tree-4e1ea29b1714, BUILD.wt t1140-land, kernel cache jit-tip copied from
+  data/t1140/jit-tip), e2 = job 231 (h3.d, arm E). The stale `label.v1nm025.t` was renamed
+  `.stale-job207-expired`.
+- GitHub ssh from blx04 has no key since the reboot (`no such identity ... id_ed25519_mac`,
+  `Permission denied (publickey)`): `git fetch origin ltx-rt` and `ttp push` fail until the agent
+  is back. No key handling of ours.
+- Ledger: blx04 changes 6968 (data/t1143) and 6969 (private/full-steps). Root commit 0742641d27c5
+  holds order-land2.txt.
+
+## Next step on wake (replaces the lists above)
+
+1. `bash tt-project/t1143/wait1143.sh tl e2`; read `tl.state`, `e2.state`, `tl.post.log`.
+2. tl (job 230): in the job log check the build line shows pins off and HiFi2 for the three
+   matmuls with no switch set; read the two t clips against arm d (`post1143.py --pair`), clip
+   paths first in one short note; device seconds before (arm a, jobs 164) and after from the logs.
+3. Then `git fetch origin ltx-rt` (rebase and rerun checks and the ponytail lane if it moved),
+   `ttp push --detach`, `ttp note "landed: <sha> ..."`, the note to sulphur (commit, the four
+   switches it may drop for v1n, v1nm, v1nm025, device seconds before and after, the to_qkv
+   result), `fasth3-gap-row` does not apply (no speed gain).
+4. e2 (arm E): RULE.txt line 5 against arm E, `--table`, `--page`, the conclusion (which of A-E
+   look right), `ttp obligation receipt o426` and progress/receipt on o439.
+5. Not started: the 6 s step-cache pairs (a `continue:` follow-up).
