@@ -399,9 +399,10 @@ void SeatClientImpl::launch(const ll_api::ElfFile& image, uint32_t slot) {
     launched_ = true;
     if (!wait_until(std::chrono::milliseconds(abi::BOOT_TIMEOUT_MS), [&] { return acked(); })) {
         const std::string state_text = describe_state();
-        exit_write_.reset();
+        // Stopped before the cleanup write unpins the pages, so a kernel that booted late cannot still write them.
         core_.force_stop();
         core_.write_l1_u32(abi::L1CommandBlockLayout::state_addr, abi::SERVICE_STOPPED);
+        exit_write_.reset();
         TT_THROW(
             "drisc_service: the kernel launched on chip {} DRISC {} did not ack slot {}: {}",
             seat_.chip,
