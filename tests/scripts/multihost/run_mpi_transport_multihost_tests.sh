@@ -2,8 +2,8 @@
 # MPI transport, multi-host: does data arrive between hosts over each transport? One rank per host.
 #   layer 1, raw MPI: mpirun with the transport's line runs mpi_transport_probe.cpp directly (no tt-run, no tt-metal);
 #            roce allows only RC verbs (UCX_TLS=rc,self), so a pass means the data crossed RDMA.
-#   layer 2, tt-run + tt-metal's MPI context: tt-run --transport <t> runs two tt-metal ranks on the mock dual galaxy
-#            (ttrun_transport_probe.py) on the first two hosts; they exchange data through the distributed context.
+#   layer 2, tt-run + tt-metal's MPI context: tt-run --transport <t> runs two tt-metal ranks (ttrun_transport_probe.py,
+#            no device opened) on the first two hosts; they exchange data through the distributed context.
 # Every rank sends 1 B .. 16 MiB and checks every byte. A transport the launch host cannot run is skipped and says why.
 #
 # Run it yourself, from the repository root:
@@ -57,7 +57,13 @@ cleanup() {
 trap cleanup EXIT
 
 # The Open MPI a transport runs on: TT_RUN_ROCE_HOME's for roce, else PATH's (as transport_common.py).
-mpi_bin() { if [ "$1" = roce ] && [ -n "${TT_RUN_ROCE_HOME:-}" ]; then echo "$TT_RUN_ROCE_HOME/ompi-ucx/bin/$2"; else command -v "$2"; fi; }
+# tt-run's own Open MPI (the install mpirun-ulfm resolves into, as get_mpi_launcher finds it), else PATH's
+ulfm_dir=$(command -v mpirun-ulfm >/dev/null && dirname "$(readlink -f "$(command -v mpirun-ulfm)")")
+mpi_bin() {
+  if [ "$1" = roce ] && [ -n "${TT_RUN_ROCE_HOME:-}" ]; then echo "$TT_RUN_ROCE_HOME/ompi-ucx/bin/$2"
+  elif [ -n "$ulfm_dir" ] && [ -x "$ulfm_dir/$2" ]; then echo "$ulfm_dir/$2"
+  else command -v "$2"; fi
+}
 mpi_ld() { if [ "$1" = roce ] && [ -n "${TT_RUN_ROCE_HOME:-}" ]; then echo "$TT_RUN_ROCE_HOME/ucx/lib:$TT_RUN_ROCE_HOME/ompi-ucx/lib:${LD_LIBRARY_PATH:-}"; else echo "${LD_LIBRARY_PATH:-}"; fi; }
 unavailable() {  # why the hosts cannot run the transport (nothing when they can)
   [ "$1" = roce ] || return 0
@@ -111,7 +117,6 @@ for transport in $transports; do
   log="$work/ttrun_$transport.log"
   timeout 600 "${ttrun[@]}" --transport "$transport" \
     --rank-binding tests/tt_metal/distributed/config/dual_bh_galaxy_rank_binding.yaml \
-    --mock-cluster-rank-binding tt_metal/third_party/tt-cluster-descriptors/blackhole/dual_glx_2.5d_torus/dual_glx_2.5d_torus_cluster_desc_mapping.yaml \
     --mpi-args "--rankfile $rankfile --oversubscribe --bind-to none --tag-output" \
     python3 "$here/ttrun_transport_probe.py" >"$log" 2>&1
   rc=$?

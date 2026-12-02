@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""Layer 2, tt-run and tt-metal's MPI context: tt-run --transport <t> launches two tt-metal ranks on the mock dual
-galaxy (ttrun_transport_probe.py), which allgather, then send 1 B .. 16 MiB each way through the distributed context
-and check every byte. tt-run picks TT_RUN_ROCE_HOME up as its --roce-home."""
+"""Layer 2, tt-run and tt-metal's MPI context: tt-run --transport <t> launches two tt-metal ranks
+(ttrun_transport_probe.py, no device opened), which allgather, then send 1 B .. 16 MiB each way through the distributed
+context and check every byte. tt-run picks TT_RUN_ROCE_HOME up as its --roce-home."""
 
 import sys
 from pathlib import Path

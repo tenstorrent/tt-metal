@@ -6,7 +6,7 @@ Every rank sends 1 B .. 16 MiB and checks every byte it receives.
 | layer | test | what runs |
 |---|---|---|
 | 1, raw MPI | `test_raw_mpi.py` | `mpirun <transport line>` runs `mpi_transport_probe.cpp` directly: no tt-run, no rank wrapper, no tt-metal. Three ranks send around a ring, then agree the job is intact. Transports: `tcp` (pml ob1, btl self,tcp), `ucx` (the UCX PML over shared memory), `roce` (the UCX PML over RC verbs only, `UCX_TLS=rc,self`, so a pass means the data crossed RDMA) |
-| 2, tt-run + MPI context | `test_ttrun_mpi_context.py` | `tt-run --transport tcp|roce` runs two tt-metal ranks on the mock dual galaxy (`ttrun_transport_probe.py`): `allgather_int`, then send/recv through the distributed context, then a barrier |
+| 2, tt-run + MPI context | `test_ttrun_mpi_context.py` | `tt-run --transport tcp|roce` runs two tt-metal ranks (`ttrun_transport_probe.py`, no device opened): `allgather_int`, then send/recv through the distributed context, then a barrier |
 
 `transport_common.py` holds the transport lines, the availability checks and the job runner. tt-run's own logic
 (`--transport` resolution, the launch line, the rank environment) is unit-tested in `test_ttrun.py`

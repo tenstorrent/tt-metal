@@ -20,12 +20,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = Path(os.environ.get("TT_METAL_HOME", HERE.parents[3]))
 # tt-run's own --roce-home default: a separate UCX-capable Open MPI (ompi-ucx/, ucx/), for both layers
 ROCE_HOME = os.environ.get("TT_RUN_ROCE_HOME", "")
-# two tt-metal ranks on the mock dual Blackhole galaxy (CPU only)
+# two tt-metal ranks; the probe opens no device, so no cluster (real or mock) is needed
 BINDING = ROOT / "tests/tt_metal/distributed/config/dual_bh_galaxy_rank_binding.yaml"
-MAPPING = (
-    ROOT
-    / "tt_metal/third_party/tt-cluster-descriptors/blackhole/dual_glx_2.5d_torus/dual_glx_2.5d_torus_cluster_desc_mapping.yaml"
-)
 
 
 def local_host(np: int) -> list:
@@ -59,9 +55,13 @@ def raw_line(transport: str) -> list:
 
 
 def mpi_bin(transport: str, name: str) -> str:
-    """mpirun / mpicxx / ompi_info of the Open MPI this transport runs on: TT_RUN_ROCE_HOME's for roce, else PATH's."""
+    """mpirun / mpicxx / ompi_info of the Open MPI this transport runs on: TT_RUN_ROCE_HOME's for roce, else tt-run's
+    own (the install mpirun-ulfm resolves into, as get_mpi_launcher finds it), else PATH's."""
     if transport == "roce" and ROCE_HOME:
         return f"{ROCE_HOME}/ompi-ucx/bin/{name}"
+    ulfm = shutil.which("mpirun-ulfm")
+    if ulfm and (Path(ulfm).resolve().parent / name).exists():
+        return str(Path(ulfm).resolve().parent / name)
     return shutil.which(name) or name
 
 
@@ -111,15 +111,13 @@ def raw_cmd(transport: str, np: int = 3) -> list:
 
 
 def ttrun_cmd(transport: str) -> list:
-    """tt-run --transport <t> with two tt-metal ranks on the mock dual galaxy running ttrun_transport_probe.py."""
+    """tt-run --transport <t> with two tt-metal ranks running ttrun_transport_probe.py."""
     ttrun = [shutil.which("tt-run")] if shutil.which("tt-run") else ["python3", "-m", "ttnn.distributed.ttrun"]
     return ttrun + [
         "--transport",
         transport,
         "--rank-binding",
         str(BINDING),
-        "--mock-cluster-rank-binding",
-        str(MAPPING),
         "--mpi-args",
         " ".join(["--allow-run-as-root", *local_host(2)]),
         "python3",
