@@ -572,7 +572,7 @@ class DecodeModel:
         else:
             # expert_order="shared": a Stack with shared layers compiles EVERY MoE layer for the shared order, so the
             # MTP layer's own streams are its shared-order files (fused/moe prepare.py format 2 of layer 78:
-            # goal50/engine/r5/prepare_mtp_shared.py; mtp_streams or $HY4_MTP_SHARED_STREAMS)
+            # fused/serve/agentx/prepare_mtp_shared.py; mtp_streams or $HY4_MTP_SHARED_STREAMS)
             from models.experimental.hy4_preview.fused.moe import shared as MS
 
             assert self.mlp_split == MS.SPLIT, (self.mlp_split, MS.SPLIT)

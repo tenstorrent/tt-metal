@@ -10,8 +10,8 @@ for the switches of goal50/mlp2 (option sets of test_g50.OPTIONS: "default" the 
 
 Cases: recorded router picks (HF's, every position of three texts, 77 MoE layers: HY4_TP8_PICKS) laid out as a pass:
 a conversation's block of w rows is w consecutive positions of one text, single rows are different texts in turn.
-Positions of the texts' SECOND halves only (goal50/mlp2/popular.py counts the picks of the first halves for the guesses
-of pre_slots: HY4_MLP2_PRE_TABLE). A case's guesses are those of the MoE layer its picks were recorded at.
+Positions of the texts' SECOND halves only (fused/serve/agentx/pre_table.py counts the picks of the first halves
+for the guesses of pre_slots: HY4_MLP2_PRE_TABLE). A case's guesses are those of the MoE layer its picks were recorded at.
 Per shape two cases with the median union and the median busiest group of 4,000 sampled passes: "x" where the shared
 expert's group (3, with its plain slot of two entries) is not what the busiest group's count comes from, and "s"
 where it is by the full two entries; the log gives how often each class occurs. Rows that do not decode are masked.
