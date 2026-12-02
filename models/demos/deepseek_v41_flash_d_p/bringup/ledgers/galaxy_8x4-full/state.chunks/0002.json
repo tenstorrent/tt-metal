@@ -157,6 +157,74 @@
   },
   "waiting": null
  },
+ "CL.2": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "0574561f291a00a489e272ac5db45f72b735ab2f",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "e6413c1d49e3d144b0349ea968e1ea4d7d941470",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "4b857188-3821-4f2a-89a8-3a3b59d93f8c"
+  },
+  "attempt": 1,
+  "attempts": 0,
+  "duration_s": 4.1,
+  "history": [
+   {
+    "status": "ABORTED",
+    "t": "2026-12-02T06:12:40",
+    "why": "CL.2 is a gate-only verification task; the orchestrator started an agent because a task with no paths never gates first. The overseer runs the gate itself."
+   },
+   {
+    "attempt": 1,
+    "from": "RUNNING",
+    "role": "fix",
+    "status": "RESUMED",
+    "t": "2026-12-02T06:13:56"
+   },
+   {
+    "reused": [
+     "CL.2#test_determinism",
+     "CL.2"
+    ],
+    "s": 4.1,
+    "status": "PASS",
+    "t": "2026-12-02T06:16:09"
+   }
+  ],
+  "last_run": "2026-12-02T06:16:06",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/CL.2.log",
+  "rc": 0,
+  "reason": [],
+  "role": "fix",
+  "stamp": {
+   "reused": [
+    "CL.2#test_determinism",
+    "CL.2"
+   ],
+   "units": {
+    "CL.2": "31308fb580e6756c",
+    "CL.2#test_determinism": "71db12588c398508"
+   }
+  },
+  "started": "2026-12-02T06:16:02",
+  "status": "PASS",
+  "units": {
+   "CL.2": "PASS",
+   "CL.2#test_determinism": "PASS"
+  },
+  "waiting": null
+ },
  "EH.1": {
   "agent": {
    "defs": {
