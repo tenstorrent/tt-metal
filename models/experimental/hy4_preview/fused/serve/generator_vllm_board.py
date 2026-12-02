@@ -26,6 +26,9 @@ Environment (the launch's; the loop's own, HY4_VLLM_SERVE / HY4_VLLM_ADMIN_PORT 
                           sync_before_read, spin_wait). max_positions defaults to --max-model-len rounded up to frames.
     HY4_VLLM_MODEL        module:Class of the model factory (default PrefillDecodeModel; scripted_pool's stand-in
                           for proofs without a device).
+The mesh is the PLUGIN's: what PrefillDecodeModel.open() chooses itself for a standalone server is the LAUNCH's here.
+The one value that follows the form is the trace region (serve_vllm.sh TRACE_REGION -> the plugin's
+``trace_region_size``): ``trace_region_note`` says at the build what the mesh has against what open() would take.
 """
 
 from __future__ import annotations
@@ -64,6 +67,34 @@ def mock_bench(mesh_device, layers: int, max_positions: int, level: int):
     )
 
 
+def trace_region_note(mesh_device, args: dict) -> str:
+    """The trace region of the mesh the plugin opened against PrefillDecodeModel.open()'s own choice for the prefill
+    stacks asked for (prefill_decode_model.trace_region_bytes: by the stack count and HY4_PF_FUSE). A region too
+    small is refused by the model's build before a later stack's capture; one too large is DRAM the pool does not
+    get (a pool frame is 13.6 MB a chip at 78 layers). Never the reason a build fails: a line of the log."""
+    try:
+        from models.experimental.hy4_preview.fused.model import prefill_decode_model as pdm
+
+        short = pdm._ints(args.get("prefill_short") or os.environ.get("HY4_PREFILL_SHORT", ""))
+        long = args.get("prefill_long", "prefill_short" in args or os.environ.get("HY4_PREFILL_LONG", "1") != "0")
+        stacks = len(short) + 1 if short and long else 1
+        want = pdm.trace_region_bytes(stacks) >> 20
+        have = pdm.trace_region_mb(mesh_device)
+        if have is None:
+            return f"the device does not say; open() takes {want} MB a chip for {stacks} prefill stack(s)"
+        verdict = (
+            "the same"
+            if have[1] == want
+            else f"NOT THE SAME: launch with TRACE_REGION={want << 20} for the standalone server's region"
+        )
+        return (
+            f"the mesh has {have[1]} MB a chip ({have[0]} used); PrefillDecodeModel.open() takes {want} MB for "
+            f"{stacks} prefill stack(s) with HY4_PF_FUSE={os.environ.get('HY4_PF_FUSE', '')!r}: {verdict}"
+        )
+    except Exception as error:
+        return f"not known ({type(error).__name__}: {error})"
+
+
 class HYV4BoardEngine(BoardEngine):
     # Read by the plugin before the model is built (TTPlatform.check_and_update_config) and at run time.
     model_capabilities = {
@@ -91,6 +122,8 @@ class HYV4BoardEngine(BoardEngine):
                 "stores", mock_bench(mesh_device, int(args.get("layers", 78)), args["max_positions"], level)
             )
             args["shared_layers"] = ()  # (the mock loads no shared expert tensors)
+        if MODEL_ENV not in os.environ:  # (the real model: its stacks' and captures' traces live in the region)
+            logger.info(f"HY4_VLLM trace region: {trace_region_note(mesh_device, args)}")
         t0 = time.perf_counter()
         engine = cls.on_mesh(mesh_device, factory, **args)
         logger.info(

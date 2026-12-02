@@ -696,3 +696,32 @@ def test_the_engines_own_switches_and_books():
     eng.model.work_area_books = lambda when: {"when": when}
     assert eng.work_area("asked") == {"when": "asked"} and not getattr(eng.model, "_work_area_at_close", False)
     assert eng.work_area("shutdown") == {"when": "shutdown"} and eng.model._work_area_at_close is True
+
+
+def test_the_trace_region_of_the_plugins_mesh_is_held_against_the_models_own(monkeypatch):
+    """Under vLLM the plugin opens the mesh, so the trace region is the launch's; the class says at the build what
+    the mesh has against PrefillDecodeModel.open()'s own choice for the form (trace_region_bytes: 256 MB one stack,
+    320 MB two stacks of the default programs, 64 MB a stack + 16 with the fused programs: r28's 144 MB)."""
+    pdm = pytest.importorskip("models.experimental.hy4_preview.fused.model.prefill_decode_model")
+    from models.experimental.hy4_preview.fused.serve.generator_vllm_board import trace_region_note
+
+    for name in ("HY4_PREFILL_SHORT", "HY4_PREFILL_LONG", "HY4_PF_FUSE"):
+        monkeypatch.delenv(name, raising=False)
+    have = {"mb": (0, 256)}
+    monkeypatch.setattr(pdm, "trace_region_mb", lambda mesh: have["mb"])
+    assert "256 MB for 1 prefill stack(s)" in trace_region_note(None, {}) and "the same" in trace_region_note(None, {})
+    monkeypatch.setenv("HY4_PREFILL_SHORT", "1024")
+    note = trace_region_note(None, {})
+    assert "320 MB for 2 prefill stack(s)" in note and f"NOT THE SAME: launch with TRACE_REGION={320 << 20}" in note
+    monkeypatch.setenv("HY4_PF_FUSE", "ihc,coef")  # (r24's and r28's programs: a stack's trace is a third)
+    note = trace_region_note(None, {})
+    assert "144 MB for 2 prefill stack(s)" in note and f"TRACE_REGION={144 << 20}" in note
+    have["mb"] = (0, 144)
+    assert trace_region_note(None, {}).endswith("the same")
+    assert "144 MB for 2" in trace_region_note(None, {"prefill_short": 1024})  # (the argument, as open() reads it)
+    monkeypatch.setenv("HY4_PREFILL_LONG", "0")  # (the short stack alone)
+    assert "256 MB for 1 prefill stack(s)" in trace_region_note(None, {})
+    have["mb"] = None  # (a device that does not say)
+    assert trace_region_note(None, {}).startswith("the device does not say")
+    monkeypatch.setattr(pdm, "trace_region_mb", lambda mesh: 1 / 0)
+    assert trace_region_note(None, {}).startswith("not known (ZeroDivisionError")
