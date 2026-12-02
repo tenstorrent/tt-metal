@@ -752,6 +752,14 @@ class ttMLA:
             self.q_b_proj_weight = weights["q_b_proj"]
             self.wkv_b1_weight = weights["wkv_b1"]
             self.wkv_b2_weight = weights["wkv_b2"]
+            if self._late_v_reshard:
+                # Every head's wkv_b2 (gathered once, at load): the attention output is projected while still
+                # sequence-sharded, so the all-to-all back to heads moves v_head_dim, not kv_lora_rank, per head.
+                shard = self.wkv_b2_weight
+                self.wkv_b2_weight = ttnn.all_gather(
+                    shard, dim=1, cluster_axis=self.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG
+                )
+                ttnn.deallocate(shard)
             self.o_proj_weight = weights["o_proj"]
             if self._use_gate:
                 self.g_proj_weight = weights["g_proj"]
@@ -1678,6 +1686,13 @@ class ttMLA:
         ttnn.deallocate(tt_q_nope)
         ttnn.deallocate(tt_q_rope)
         return tt_q
+
+    @property
+    def _late_v_reshard(self) -> bool:
+        """The early-Q path's mirror on the way out: sparse attention's output is projected by wkv_b2 (every head, see
+        __init__) before the all-to-all back to heads, which then moves v_head_dim (256) instead of kv_lora_rank (512)
+        values per head and row, in the projection's output dtype."""
+        return self._early_q_reshard
 
     @property
     def _early_q_reshard(self) -> bool:
@@ -2779,6 +2794,8 @@ class ttMLA:
         # sp==1 non-dedup route did produce a genuinely transient slice; with the SP-only gather gone
         # there is no transient buffer here any more.
         ttnn.deallocate(tt_q)
+        if self._late_v_reshard and self._needs_head_to_seq_reshard:
+            return attn_out  # (_sparse_mla applied wkv_b2 before its all-to-all back to heads)
         v = self._apply_wkv_b2(attn_out, seq_len_local)
         ttnn.deallocate(attn_out)
         return v
@@ -3196,6 +3213,8 @@ class ttMLA:
             ret = ttnn.to_layout(out, ttnn.TILE_LAYOUT)  # back to TILE for the downstream wkv_b2 linear
             ttnn.deallocate(out)
 
+        if transpose_head_to_seq and self._late_v_reshard:
+            return self._wkv_b2_to_heads(ret, block_cyclic_chunk_local)
         if transpose_head_to_seq:
             # Invert the redistribution so the result matches the head-sharded
             # [1, H/tp, S/sp, v_dim] consumed by the epilogue.
@@ -3210,6 +3229,44 @@ class ttMLA:
             ttnn.deallocate(ret)
             ret = head_sharded
         return ret
+
+    def _wkv_b2_to_heads(self, attn_out: ttnn.Tensor, seq_len_local: int) -> ttnn.Tensor:
+        """wkv_b2 over every head of this chip's sequence rows, then the all-to-all back to heads: the head-sharded
+        [1, H/tp, S/sp, v_head_dim] _apply_wkv_b2 would give, bit for bit. The projection keeps the head-sharded
+        matmul's K blocking, compute config and output dtype (the tuned config refitted to these rows), so each
+        output tile is computed the same way; its output memory goes to the all-to-all's output."""
+        tiled = attn_out if attn_out.layout == ttnn.TILE_LAYOUT else ttnn.to_layout(attn_out, ttnn.TILE_LAYOUT)
+        if tiled is not attn_out:
+            ttnn.deallocate(attn_out)
+        kwargs = self._get_mm_kwargs("wkv_b2", seq_len_local)
+        config = kwargs.get("program_config")
+        if config is not None:
+            m_tiles = tiled.shape[2] // ttnn.TILE_SIZE
+            n_tiles = self.v_head_dim // ttnn.TILE_SIZE
+            per_core_n = config.per_core_N if n_tiles % config.per_core_N == 0 else n_tiles
+            subblock_h = max(h for h in range(1, min(m_tiles, 8) + 1) if m_tiles % h == 0)
+            kwargs["program_config"] = ttnn.MatmulMultiCoreReuseProgramConfig(
+                compute_with_storage_grid_size=config.compute_with_storage_grid_size,
+                in0_block_w=config.in0_block_w,
+                out_subblock_h=subblock_h,
+                out_subblock_w=1,
+                per_core_M=m_tiles,
+                per_core_N=per_core_n,
+            )
+        out_memory_config = kwargs.get("memory_config", ttnn.DRAM_MEMORY_CONFIG)
+        kwargs["memory_config"] = ttnn.DRAM_MEMORY_CONFIG
+        v_seq = ttnn.linear(tiled, self.wkv_b2_weight, **kwargs)
+        ttnn.deallocate(tiled)
+        v = ttnn.experimental.all_to_all_async_generic(
+            v_seq,
+            in_dim=2,
+            out_dim=1,
+            num_links=self.ccl_num_links,
+            memory_config=out_memory_config,
+            cluster_axis=self.tp_axis,
+        )
+        ttnn.deallocate(v_seq)
+        return v
 
     def _gather_kvpe_prefix(
         self,
