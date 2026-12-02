@@ -162,21 +162,18 @@ GroupNormParams check_support(
             }
         }
     }
-    if (!(eps > 0)) {
-        throw std::invalid_argument(fmt::format("{}: epsilon must be > 0, got {}", kOp, eps));
-    }
     const MemoryConfig& in_mc = input.memory_config();
     const bool sharded = input.is_sharded();
     const bool placed = sharded && in_mc.shard_spec().has_value();
     if (in_place && !placed) {
         throw std::invalid_argument(fmt::format("{}: inplace=True requires a sharded (L1) input", kOp));
     }
-    if (sharded && memory_config.has_value() && *memory_config != in_mc) {
+    // In place, the output is the input whatever memory_config says (native ignored it there too).
+    if (sharded && !in_place && memory_config.has_value() && *memory_config != in_mc) {
         throw std::invalid_argument(fmt::format(
-            "{}: memory_config must be None or the sharded input's own memory config (the output keeps the input's "
-            "shard spec{})",
-            kOp,
-            in_place ? "; inplace=True writes the input itself" : ""));
+            "{}: with inplace=False, memory_config must be None or the sharded input's own memory config (the "
+            "output keeps the input's shard spec); convert the result with ttnn.to_memory_config instead",
+            kOp));
     }
 
     // (2) Axes.
@@ -235,13 +232,17 @@ GroupNormParams check_support(
             refuse_axis("shard_fit", fmt::format("'{}'", fit), "none, even, ragged");
         }
     }
-    // out_mem: on an interleaved input, an interleaved DRAM / L1 config; anything else is no cell.
+    // out_mem: on an interleaved input, an interleaved DRAM / L1 config (the entry reshards the result for a sharded
+    // one); anything else is no cell.
     bool out_l1 = false;
     if (!sharded && memory_config.has_value()) {
         const bool interleaved = memory_config->memory_layout() == TensorMemoryLayout::INTERLEAVED;
         out_l1 = interleaved && memory_config->buffer_type() == BufferType::L1;
         if (!out_l1 && !(interleaved && memory_config->buffer_type() == BufferType::DRAM)) {
-            refuse_axis("out_mem", "the requested memory_config", "default, L1_INTERLEAVED");
+            refuse_axis(
+                "out_mem",
+                fmt::format("{} {}", memory_config->buffer_type(), memory_config->memory_layout()),
+                "default, DRAM_INTERLEAVED, L1_INTERLEAVED (ttnn.group_norm also takes a sharded config)");
         }
     }
     // The output's config, referenced rather than copied and reassigned: the sharded input's own, else DRAM or L1

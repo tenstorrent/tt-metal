@@ -11,8 +11,9 @@ The `memory_config` keyword (interleaved output in L1 or DRAM) and L1-interleave
   * test_explicit_dram_memory_config: ttnn.DRAM_MEMORY_CONFIG on an L1 input gives a DRAM output.
   * test_interleaved_out_mem_cache: the same shape twice with different output buffer types (the output accessor's
     buffer type is a compile-time arg: two programs, two correct outputs).
-  * test_sharded_memory_config_errors: a sharded input admits only None or its own memory config (ValueError
-    otherwise, in place too); its own config keeps the shard spec.
+  * test_sharded_memory_config_errors: out of place, a sharded input admits only None or its own memory config
+    (ValueError otherwise); its own config keeps the shard spec. In place, memory_config is ignored
+    (test_group_norm_native_parity.py).
 """
 
 import pytest
@@ -176,12 +177,10 @@ def test_sharded_memory_config_errors(device, expect_error):
     bs_cfg = block_shard_memory_config(shape, (8, 8), layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device)
     tt_x = create_ttnn_input_tensor(x, device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=bs_cfg)
 
-    # A sharded input keeps its shard spec: an interleaved request (L1 or DRAM) is structural.
+    # Out of place, a sharded input keeps its shard spec: an interleaved request (L1 or DRAM) is structural.
     for cfg in (ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG):
-        with expect_error(ValueError, r"(?i)memory_config"):
-            ttnn.group_norm(tt_x, G, epsilon=EPS, memory_config=cfg)
-        with expect_error(ValueError, r"(?i)memory_config"):
-            ttnn.group_norm(tt_x, G, epsilon=EPS, inplace=True, memory_config=cfg)
+        with expect_error(ValueError, r"(?i)inplace=False, memory_config"):
+            ttnn.group_norm(tt_x, G, epsilon=EPS, inplace=False, memory_config=cfg)
 
     # HEIGHT_SHARDED input with a mismatched config: the same ValueError (before the layout support gate).
     hs_shape = (1, 1, 256, 64)
@@ -195,8 +194,8 @@ def test_sharded_memory_config_errors(device, expect_error):
         layout=ttnn.TILE_LAYOUT,
         memory_config=hs_cfg,
     )
-    with expect_error(ValueError, r"(?i)memory_config"):
-        ttnn.group_norm(tt_h, 2, epsilon=EPS, memory_config=ttnn.L1_MEMORY_CONFIG)
+    with expect_error(ValueError, r"(?i)inplace=False, memory_config"):
+        ttnn.group_norm(tt_h, 2, epsilon=EPS, inplace=False, memory_config=ttnn.L1_MEMORY_CONFIG)
 
     # The input's own config is the default: same shard spec, correct values.
     expected = torch_group_norm(x, G, eps=EPS)

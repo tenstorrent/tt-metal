@@ -7,6 +7,7 @@
 #include <mutex>
 #include <unordered_set>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 #include <fmt/format.h>
@@ -17,6 +18,7 @@
 #include "device/groupnorm_device_operation.hpp"
 #include "device/groupnorm_program_factory.hpp"
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/data_movement/clone/clone.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/operations/data_movement/slice/slice.hpp"
 
@@ -52,7 +54,7 @@ void warn_once(std::string_view arg, std::string_view effect) {
 // input's shard width (all of C for an interleaved or height-sharded input). Returns the plain (1, 1, 1, C) tensor
 // that reproduces those values; nullopt when the tensor is not in that layout. A (1, 1, 1, C) tensor is always taken
 // as plain, which only differs from native when C == 32 and the channels span more than one core.
-std::optional<Tensor> unpack_native_affine(const std::optional<Tensor>& t, const Tensor& input) {
+std::optional<Tensor> unpack_native_affine(std::string_view name, const std::optional<Tensor>& t, const Tensor& input) {
     constexpr uint32_t kRow = tt::constants::TILE_WIDTH;
     if (!t.has_value() || t->layout() != Layout::ROW_MAJOR) {
         return std::nullopt;
@@ -80,16 +82,19 @@ std::optional<Tensor> unpack_native_affine(const std::optional<Tensor>& t, const
     }
     const uint32_t stride = tt::round_up(chunk, kRow);
     const uint32_t count = C / chunk;
-    // Packed only if create_group_norm_weight_bias_rm can produce K rows for C (n chunks of C / n padded to 32) and
-    // they cover what native read for this input; anything else is a plain tensor of the wrong shape, left to the
-    // op's own shape check.
-    const uint64_t packed_values = static_cast<uint64_t>(K) * kRow;
-    bool helper_size = false;
-    for (uint32_t n = 1; n <= C && !helper_size; ++n) {
-        helper_size = C % n == 0 && static_cast<uint64_t>(n) * tt::round_up(C / n, kRow) == packed_values;
-    }
-    if (!helper_size || packed_values < static_cast<uint64_t>(count) * stride) {
-        return std::nullopt;
+    // Rows past the ones native read are padding and are ignored. Fewer rows than native read is refused: native
+    // read past the end of the tensor there, so there are no values to reproduce.
+    const uint64_t needed = static_cast<uint64_t>(count) * stride;
+    if (static_cast<uint64_t>(K) * kRow < needed) {
+        throw std::invalid_argument(fmt::format(
+            "group_norm: {} of shape {} is read in the packed (1, 1, K, 32) layout, which for C={}{} needs K >= {}; "
+            "pass a plain (1, 1, 1, {}) tensor",
+            name,
+            s,
+            C,
+            count > 1 ? fmt::format(" in {} shard columns of {}", count, chunk) : std::string(),
+            needed / kRow,
+            C));
     }
 
     if (first_warning("packed affine")) {
@@ -116,11 +121,11 @@ std::optional<Tensor> unpack_native_affine(const std::optional<Tensor>& t, const
 
 // Native took weight / bias of any rank up to 4 (unsqueezed to 4D) and in its packed layout; the op takes plain
 // (1, 1, 1, C).
-std::optional<Tensor> native_affine(const std::optional<Tensor>& t, const Tensor& input) {
+std::optional<Tensor> native_affine(std::string_view name, const std::optional<Tensor>& t, const Tensor& input) {
     if (!t.has_value()) {
         return t;
     }
-    if (auto plain = unpack_native_affine(t, input)) {
+    if (auto plain = unpack_native_affine(name, t, input)) {
         return plain;
     }
     return t->logical_shape().rank() < 4 ? std::optional(ttnn::unsqueeze_to_4D(*t)) : t;
@@ -167,11 +172,6 @@ Tensor group_norm(
     }
     if (dtype.has_value()) {
         warn_once("dtype", "only checked: the output always has the input's dtype");
-        TT_FATAL(
-            *dtype == input_tensor.dtype(),
-            "group_norm output dtype must match input dtype ({}), got dtype={}",
-            input_tensor.dtype(),
-            *dtype);
     }
     if (output_layout.has_value()) {
         warn_once(
@@ -202,19 +202,51 @@ Tensor group_norm(
             *output_layout,
             output_tensor->layout());
     }
-    const std::optional<Tensor> gamma = native_affine(weight, input_tensor);
-    const std::optional<Tensor> beta = native_affine(bias, input_tensor);
+    // Native cloned a zero-volume input after checking only the arguments above, rank and num_groups | C.
+    if (input_tensor.logical_volume() == 0) [[unlikely]] {
+        const auto& shape = input_tensor.logical_shape();
+        if (shape.rank() != 4) {
+            throw std::invalid_argument(
+                fmt::format("group_norm: input rank must be 4 (N, 1, HW, C), got rank {}", shape.rank()));
+        }
+        if (shape[3] % static_cast<uint32_t>(num_groups) != 0) {
+            throw std::invalid_argument(
+                fmt::format("group_norm: num_groups={} must be >= 1 and divide C={}", num_groups, shape[3]));
+        }
+        if (in_place) {
+            return input_tensor;
+        }
+        if (output_tensor.has_value()) {
+            TT_FATAL(
+                output_tensor->logical_shape() == shape,
+                "group_norm: output_tensor shape {} does not match {}",
+                output_tensor->logical_shape(),
+                shape);
+            return *output_tensor;
+        }
+        return ttnn::clone(input_tensor, std::nullopt, memory_config, std::nullopt);
+    }
+    if (dtype.has_value()) {
+        TT_FATAL(
+            *dtype == input_tensor.dtype(),
+            "group_norm output dtype must match input dtype ({}), got dtype={}",
+            input_tensor.dtype(),
+            *dtype);
+    }
+    const std::optional<Tensor> gamma = native_affine("weight", weight, input_tensor);
+    const std::optional<Tensor> beta = native_affine("bias", bias, input_tensor);
 
     const gn::ResolvedCall call =
         gn::resolve_call(input_tensor, num_groups, epsilon, gamma, beta, in_place, memory_config, output_tensor);
     Tensor output = ttnn::prim::group_norm(input_tensor, gamma, beta, output_tensor, call.params);
-    if (call.move_output_to.has_value()) {
-        output = ttnn::to_memory_config(output, *call.move_output_to);
-    }
-    // Native returned the requested layout, else the input's; a preallocated output keeps its own.
+    // Native returned the requested layout, else the input's; a preallocated output keeps its own. The layout is
+    // converted before the move: a requested shard spec may only be valid in the final layout.
     const Layout layout = output_layout.value_or(input_tensor.layout());
     if (!output_tensor.has_value() && output.layout() != layout) {
         output = ttnn::to_layout(output, layout);
+    }
+    if (call.move_output_to.has_value()) {
+        output = ttnn::to_memory_config(output, *call.move_output_to);
     }
     return output;
 }
@@ -245,9 +277,32 @@ ResolvedCall resolve_call(
     TT_FATAL(num_groups > 0, "num_groups must be greater than 0");
     // Native's default output memory config is the input's; the op's own default for an interleaved input is DRAM.
     const bool native_default = !memory_config.has_value() && !output_tensor.has_value() && !input.is_sharded();
-    const std::optional<MemoryConfig> requested = native_default ? std::optional(input.memory_config()) : memory_config;
+    std::optional<MemoryConfig> requested = native_default ? std::optional(input.memory_config()) : memory_config;
+    std::optional<MemoryConfig> move_to;
+    if (in_place && input.is_sharded() && requested.has_value() && *requested != input.memory_config()) {
+        // Native ignored memory_config in place: the output is the input.
+        if (first_warning("memory_config in place")) {
+            log_warning(
+                tt::LogOp,
+                "ttnn.group_norm: memory_config is ignored when the op runs in place on a sharded input (inplace=True "
+                "or the default): the output is the input. Pass inplace=False and convert the result with "
+                "ttnn.to_memory_config to get another placement.");
+        }
+        requested = std::nullopt;
+    } else if (!input.is_sharded() && requested.has_value() && requested->is_sharded()) {
+        // The interleaved kernels write interleaved pages only: the result is written to DRAM and resharded.
+        if (output_tensor.has_value()) {
+            throw std::invalid_argument(
+                "group_norm: a sharded memory_config on an interleaved input cannot be combined with output_tensor "
+                "(the op writes an interleaved output); pass an interleaved output_tensor and no memory_config");
+        }
+        move_to = requested;
+        requested = std::nullopt;
+    }
     // The support contract is checked before the output is allocated; the plan is solved in the program key.
-    ResolvedCall call{.params = check_support(input, num_groups, weight, bias, epsilon, in_place, requested)};
+    ResolvedCall call{
+        .params = check_support(input, num_groups, weight, bias, epsilon, in_place, requested),
+        .move_output_to = move_to};
     TT_FATAL(
         !(in_place && output_tensor.has_value()),
         "group_norm: output_tensor cannot be combined with inplace=True (the output is the input)");

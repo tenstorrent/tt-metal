@@ -36,8 +36,8 @@ struct GroupNormInputs {
 };
 
 // Refusals of the support contract; the binding raises each as the builtin NotImplementedError.
-// Structural errors (rank, shape[1], num_groups, gamma / beta shape, eps, in_place on interleaved, memory_config on a
-// sharded input) are std::invalid_argument (ValueError).
+// Structural errors (rank, shape[1], num_groups, gamma / beta shape, in_place on interleaved, memory_config on a
+// sharded input out of place) are std::invalid_argument (ValueError).
 struct SupportRefusal : std::runtime_error {
     using std::runtime_error::runtime_error;
 };

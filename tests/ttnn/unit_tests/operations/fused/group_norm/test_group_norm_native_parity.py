@@ -1,0 +1,250 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""
+Calls the previous (native) group_norm accepted that only need host-side handling.
+
+  * in place on a sharded input, memory_config is ignored: the output is the input (inplace=False keeps the
+    ValueError, see test_group_norm_out_mem.py::test_sharded_memory_config_errors).
+  * a sharded memory_config on an interleaved input: the result is computed interleaved and moved there.
+  * epsilon <= 0.
+  * packed ROW_MAJOR (1, 1, K, 32) weight / bias with more rows than native read; fewer rows stay a ValueError.
+  * zero-volume input: cloned to memory_config, after the rank and num_groups checks native ran first.
+"""
+
+import pytest
+import torch
+import ttnn
+
+from tests.ttnn.unit_tests.operations.fused.group_norm.group_norm_test_utils import (
+    BF16_SHARDED_TOLERANCE,
+    EPS,
+    TOLERANCES,
+    block_shard_memory_config,
+    check_output,
+    compute_metrics,
+    create_ttnn_input_tensor,
+    shard_config,
+    torch_group_norm,
+)
+
+pytestmark = pytest.mark.use_module_device
+
+BF16 = ttnn.bfloat16
+TILE, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
+DRAM, L1 = ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG
+HEIGHT = ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+
+
+def _rm_weight(t, device):
+    return ttnn.from_torch(t.to(torch.bfloat16), dtype=BF16, layout=RM, device=device, memory_config=DRAM)
+
+
+# --- in place ignores memory_config -------------------------------------------------------------------------------
+
+
+def _height_rm_input(device):
+    shape = (1, 1, 256, 64)
+    return shape, 8, shard_config((32, 64), (8, 1), HEIGHT, layout=RM, dtype=BF16, device=device), RM
+
+
+def _block_tile_input(device):
+    shape = (1, 1, 256, 640)
+    return shape, 32, block_shard_memory_config(shape, (4, 4), layout=TILE, dtype=BF16, device=device), TILE
+
+
+@pytest.mark.parametrize("make_input", [_height_rm_input, _block_tile_input], ids=["height_rm", "block_tile"])
+@pytest.mark.parametrize("inplace", [None, True], ids=["inplace_default", "inplace_true"])
+@pytest.mark.parametrize("memory_config", [DRAM, L1], ids=["dram", "l1"])
+def test_in_place_ignores_memory_config(device, make_input, inplace, memory_config):
+    torch.manual_seed(0)
+    shape, G, mem, layout = make_input(device)
+    x = torch.randn(shape).to(torch.bfloat16)
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=layout, memory_config=mem)
+    address = tt_x.buffer_address()
+
+    out = ttnn.group_norm(tt_x, G, epsilon=EPS, inplace=inplace, memory_config=memory_config)
+
+    assert out.buffer_address() == address
+    assert out.memory_config() == mem
+    check_output(
+        out,
+        torch_group_norm(x, G, eps=EPS),
+        shape=list(shape),
+        dtype=BF16,
+        expected_layout=layout,
+        tolerance=BF16_SHARDED_TOLERANCE,
+    )
+
+
+# --- interleaved input, sharded memory_config ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("layout", [TILE, RM], ids=["tile", "rm"])
+def test_interleaved_input_sharded_output(device, layout):
+    torch.manual_seed(0)
+    shape, G = (1, 1, 1024, 64), 8
+    x = torch.randn(shape).to(torch.bfloat16)
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=layout)
+    out_mem = shard_config((128, 64), (8, 1), HEIGHT, layout=layout, dtype=BF16, device=device)
+
+    out = ttnn.group_norm(tt_x, G, epsilon=EPS, inplace=False, memory_config=out_mem)
+
+    assert out.memory_config() == out_mem
+    check_output(
+        out,
+        torch_group_norm(x, G, eps=EPS),
+        shape=list(shape),
+        dtype=BF16,
+        expected_layout=layout,
+        tolerance=TOLERANCES[BF16],
+    )
+    # A pure data move: the same values as the interleaved result.
+    interleaved = ttnn.group_norm(tt_x, G, epsilon=EPS, inplace=False)
+    assert torch.equal(ttnn.to_torch(out), ttnn.to_torch(interleaved))
+
+
+def test_interleaved_input_block_sharded_output(device):
+    torch.manual_seed(0)
+    shape, G = (1, 1, 256, 640), 32
+    x = torch.randn(shape).to(torch.bfloat16)
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=TILE)
+    out_mem = block_shard_memory_config(shape, (4, 4), layout=TILE, dtype=BF16, device=device)
+
+    out = ttnn.group_norm(tt_x, G, epsilon=EPS, memory_config=out_mem)
+
+    assert out.memory_config() == out_mem
+    check_output(
+        out,
+        torch_group_norm(x, G, eps=EPS),
+        shape=list(shape),
+        dtype=BF16,
+        expected_layout=TILE,
+        tolerance=TOLERANCES[BF16],
+    )
+
+
+def test_interleaved_input_sharded_output_with_output_tensor_refused(device, expect_error):
+    shape = (1, 1, 1024, 64)
+    tt_x = create_ttnn_input_tensor(torch.randn(shape), device, dtype=BF16, layout=TILE)
+    out_mem = shard_config((128, 64), (8, 1), HEIGHT, layout=TILE, dtype=BF16, device=device)
+    preallocated = ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), BF16, TILE, device, DRAM)
+    with expect_error(ValueError, r"(?i)sharded memory_config .*output_tensor"):
+        ttnn.group_norm(tt_x, 8, epsilon=EPS, memory_config=out_mem, output_tensor=preallocated)
+
+
+# --- epsilon <= 0 -------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [BF16, ttnn.float32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("eps", [0.0, -1e-3], ids=["zero", "negative"])
+def test_non_positive_epsilon(device, dtype, eps):
+    """Random, non-constant groups: every group variance is ~1, so var + eps > 0 and the result is finite."""
+    torch.manual_seed(0)
+    shape, G = (1, 1, 64, 128), 4
+    torch_dtype = torch.float32 if dtype == ttnn.float32 else torch.bfloat16
+    x = torch.randn(shape).to(torch_dtype)
+    tt_x = create_ttnn_input_tensor(x, device, dtype=dtype, layout=TILE)
+
+    out = ttnn.group_norm(tt_x, G, epsilon=eps, inplace=False)
+
+    check_output(
+        out,
+        torch_group_norm(x, G, eps=eps),
+        shape=list(shape),
+        dtype=dtype,
+        expected_layout=TILE,
+        tolerance=TOLERANCES[dtype],
+    )
+
+
+def test_zero_epsilon_constant_group(device):
+    """eps=0 with one constant group: torch gives NaN there (0 * inf). The device's x * rstd - mean * rstd is 0 when
+    rstd is finite and NaN when it is inf, so the group is either; the other groups match torch."""
+    torch.manual_seed(0)
+    shape, G = (1, 1, 64, 128), 4
+    x = torch.randn(shape).to(torch.bfloat16)
+    x[..., :32] = 1.5
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=TILE)
+
+    out = ttnn.to_torch(ttnn.group_norm(tt_x, G, epsilon=0.0, inplace=False)).float()
+
+    constant = out[..., :32]
+    assert bool((torch.isnan(constant) | (constant == 0)).all()), constant.unique()
+    expected = torch_group_norm(x, G, eps=0.0).float()
+    m = compute_metrics(out[..., 32:], expected[..., 32:])
+    pcc_min, rms_max = TOLERANCES[BF16]
+    assert m["pcc"] >= pcc_min and m["rms"] <= rms_max and not (m["has_inf"] or m["has_nan"]), m
+
+
+# --- packed weight / bias with spare rows -------------------------------------------------------------------------
+
+
+def test_packed_affine_with_padding_rows(device):
+    """(1, 1, 3, 32) for C = 64: rows 0-1 are the 64 channels, row 2 is padding native never read."""
+    torch.manual_seed(0)
+    shape, G, C = (1, 1, 64, 64), 8, 64
+    x = torch.randn(shape).to(torch.bfloat16)
+    w = torch.randn(C).to(torch.bfloat16)
+    b = torch.randn(C).to(torch.bfloat16)
+    pad = torch.zeros(32, dtype=torch.bfloat16)
+    packed_w = _rm_weight(torch.cat([w, pad]).reshape(1, 1, 3, 32), device)
+    packed_b = _rm_weight(torch.cat([b, pad]).reshape(1, 1, 3, 32), device)
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=TILE)
+
+    out = ttnn.group_norm(tt_x, G, weight=packed_w, bias=packed_b, epsilon=EPS, inplace=False)
+
+    plain = ttnn.group_norm(
+        tt_x,
+        G,
+        weight=_rm_weight(w.reshape(1, 1, 1, C), device),
+        bias=_rm_weight(b.reshape(1, 1, 1, C), device),
+        epsilon=EPS,
+        inplace=False,
+    )
+    assert torch.equal(ttnn.to_torch(out), ttnn.to_torch(plain))
+    check_output(
+        out,
+        torch_group_norm(x, G, gamma=w, beta=b, eps=EPS),
+        shape=list(shape),
+        dtype=BF16,
+        expected_layout=TILE,
+        tolerance=TOLERANCES[BF16],
+    )
+
+
+def test_packed_affine_too_few_rows_refused(device, expect_error):
+    """(1, 1, 1, 32) for C = 64: native read two rows, past the end of the tensor."""
+    tt_x = create_ttnn_input_tensor(torch.randn((1, 1, 64, 64)), device, dtype=BF16, layout=TILE)
+    w = _rm_weight(torch.randn((1, 1, 1, 32)), device)
+    with expect_error(ValueError, r"(?i)weight .*packed .*needs K >= 2"):
+        ttnn.group_norm(tt_x, 8, weight=w, epsilon=EPS, inplace=False)
+
+
+# --- zero volume --------------------------------------------------------------------------------------------------
+
+
+def _zero_volume_input(device, shape, layout):
+    try:
+        return ttnn.from_torch(torch.zeros(shape, dtype=torch.bfloat16), dtype=BF16, layout=layout, device=device)
+    except Exception as e:  # from_torch's own limits, not the op's
+        pytest.skip(f"from_torch cannot place a zero-volume {shape} {layout} tensor: {e}")
+
+
+@pytest.mark.parametrize("shape", [(1, 1, 0, 64), (0, 1, 32, 64)], ids=["hw0", "n0"])
+@pytest.mark.parametrize("layout", [TILE, RM], ids=["tile", "rm"])
+@pytest.mark.parametrize("memory_config", [None, L1], ids=["default", "l1"])
+def test_zero_volume(device, shape, layout, memory_config):
+    tt_x = _zero_volume_input(device, shape, layout)
+
+    out = ttnn.group_norm(tt_x, 8, epsilon=EPS, inplace=False, memory_config=memory_config)
+
+    assert list(out.shape) == list(shape)
+    assert out.dtype == BF16
+    assert out.memory_config() == (memory_config or tt_x.memory_config())
+
+
+def test_zero_volume_still_checks_num_groups(device, expect_error):
+    tt_x = _zero_volume_input(device, (1, 1, 0, 64), TILE)
+    with expect_error(ValueError, r"(?i)num_groups"):
+        ttnn.group_norm(tt_x, 3, epsilon=EPS, inplace=False)

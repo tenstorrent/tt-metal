@@ -17,12 +17,13 @@ namespace ttnn {
 //   input_tensor           bfloat16 / float32 / bfloat8_b, TILE or ROW_MAJOR; DRAM or L1 interleaved, or L1 block /
 //                          height sharded
 //   num_groups             >= 1, divides C
-//   epsilon                > 0
+//   epsilon                any value, as native (0 gives inf / NaN on a zero-variance group, as torch)
 //   weight, bias           optional (1, 1, 1, C), sharing dtype and layout. Native's packed ROW_MAJOR (1, 1, K, 32)
-//                          (create_group_norm_weight_bias_rm) is unpacked the way native read it; deprecated, warns
-//                          once
-//   memory_config          interleaved input: DRAM or L1 interleaved, nullopt = the input's own (as native); sharded
-//                          input: nullopt or the input's own config
+//                          (create_group_norm_weight_bias_rm, or any K covering the rows native read) is unpacked
+//                          the way native read it; deprecated, warns once
+//   memory_config          interleaved input: DRAM or L1 interleaved, or a sharded config the result is moved to;
+//                          nullopt = the input's own (as native). Sharded input: nullopt or the input's own config,
+//                          ignored when in place (the output is the input)
 //   inplace                true: sharded input only, the result overwrites the input's shard and the input is
 //                          returned. nullopt: in place for a sharded input when no output_tensor is given and
 //                          output_layout (if set) keeps the input's layout, out of place otherwise

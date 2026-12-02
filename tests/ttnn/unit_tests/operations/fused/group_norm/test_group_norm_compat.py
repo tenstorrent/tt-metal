@@ -294,10 +294,10 @@ def test_packed_affine_dram_params_from_torch(device):
     assert torch.equal(ttnn.to_torch(native_style), ttnn.to_torch(plain))
 
 
-def test_plain_wrong_length_weight_is_shape_error(device, expect_error):
-    """A ROW_MAJOR (1, 1, K, 32) tensor counts as native-packed only if create_group_norm_weight_bias_rm can produce it
-    for C and it covers what native read for this input. Packed for one core while the input's 8 channel shards each
-    read a padded 96-wide block (640 values < 768): not a packing native could use, so the op's plain shape error."""
+def test_packed_weight_too_short_for_shards_refused(device, expect_error):
+    """A ROW_MAJOR (1, 1, K, 32) tensor is read as native-packed only if its K rows cover what native read for this
+    input. Packed for one core while the input's 8 channel shards each read a padded 96-wide block (640 values < 768):
+    native read past the end of the tensor, so the op refuses it."""
     _skip_below_8x8(device)
     C = 640
     packed = ttnn.create_group_norm_weight_bias_rm(torch.randn(C).to(torch.bfloat16), C, 1)
@@ -305,7 +305,7 @@ def test_plain_wrong_length_weight_is_shape_error(device, expect_error):
     tt_x, _ = _sdxl_block_sharded_input(
         device, torch.rand((1, C, 32, 32), dtype=torch.bfloat16), ttnn.CoreGrid(y=8, x=8)
     )
-    with expect_error(ValueError, r"(?i)gamma must have shape \(1, 1, 1, 640\)"):
+    with expect_error(ValueError, r"(?i)weight .*packed .*8 shard columns of 80 needs K >= 24"):
         ttnn.group_norm(tt_x, 32, epsilon=EPS, weight=tt_w)
 
 

@@ -135,13 +135,15 @@ void bind_group_norm(nb::module_& mod) {
             num_groups (int): groups; must divide C.
 
         Keyword Args:
-            epsilon (float): > 0. Defaults to 1e-12.
+            epsilon (float): Defaults to 1e-12. Any value is taken, as by torch; with 0, a group of constant
+                values gives inf / NaN.
             weight (ttnn.Tensor, optional): (1, 1, 1, C) scale. The previous group_norm's packed ROW_MAJOR
                 (1, 1, K, 32) layout (ttnn.create_group_norm_weight_bias_rm) is still read as before, at the cost of
-                extra device ops per call; deprecated.
+                extra device ops per call; rows past those it reads are ignored; deprecated.
             bias (ttnn.Tensor, optional): (1, 1, 1, C) shift; same dtype and layout as weight.
-            memory_config (ttnn.MemoryConfig, optional): interleaved input: DRAM or L1 interleaved output,
-                defaults to the input's own; sharded input: None or the input's own config.
+            memory_config (ttnn.MemoryConfig, optional): interleaved input: DRAM or L1 interleaved output, or a
+                sharded config the result is moved to (ttnn.to_memory_config); defaults to the input's own. Sharded
+                input: None or the input's own config; ignored, with a warning, when the op runs in place.
             inplace (bool, optional): True: sharded input only; write the result over the input shard and return
                 the input. False: always allocate a new output. Defaults to None: in place for a sharded input
                 when no output_tensor is given and output_layout (if set) keeps the input's layout, so the
@@ -167,10 +169,11 @@ void bind_group_norm(nb::module_& mod) {
         Returns:
             ttnn.Tensor: the normalized tensor, with the input's dtype, the input's layout unless output_layout
             is given, and the input's memory config unless memory_config is given. With inplace=None a sharded
-            input's result is the input itself.
+            input's result is the input itself. A zero-volume input is returned as is in place, else cloned to
+            memory_config.
 
         Raises:
-            ValueError: structural errors (rank, shape[1], num_groups, weight / bias shape, epsilon, inplace,
+            ValueError: structural errors (rank, shape[1], num_groups, weight / bias shape, inplace,
                 memory_config).
             NotImplementedError: inputs outside the support contract, or no plan that fits (L1, shard grid).
         )doc",
