@@ -12,7 +12,7 @@ import torch
 from models.experimental.alpamayo2_edge.validation.manifest import check_file, read_manifest
 
 # SHA256 of the capture's manifest.json, which holds every file's SHA256; a new capture changes it here on purpose.
-MANIFEST_SHA256 = "678dd908fd544fc2bd1c95b0c15e9c0db4c364e589d13b3457ccf51af16623fa"
+MANIFEST_SHA256 = "f75218ffb1618fa38060f54aecefaf60469381a76558d09643cbf2b853c02c54"
 
 # Weight sets and depths captured: the checkpoint and seeded random weights of its shapes, at full depth and at the
 # one layer `ALPAMAYO_NUM_LAYERS=1` builds.
