@@ -119,9 +119,11 @@ static void CheckLayoutMatchesSchema(
             ++num_arrays;
             continue;
         }
-        const ArgType expected = types.empty() ? ArgType::U32 : types[scalar];
+        // Bounds first: a layout with more scalars than the schema must not index past the schema's lists.
+        const bool in_schema = scalar < names.size() && (types.empty() || scalar < types.size());
+        const ArgType expected = !in_schema || types.empty() ? ArgType::U32 : types[scalar];
         TT_FATAL(
-            scalar < names.size() && names[scalar] == arg.name && expected == arg.type,
+            in_schema && names[scalar] == arg.name && expected == arg.type,
             "Kernel '{}': {} arg '{}' ({}) of the KernelArgs' layout does not match the kernel's schema.",
             kernel_name,
             kind,
