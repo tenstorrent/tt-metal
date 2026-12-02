@@ -122,6 +122,7 @@ class PreviewAttention(Module):
         self.compute = hifi4(dev)
         self.head_perm = rope_head_perm(HEAD_DIM, ROPE_DIMS)
         self._qkv_perm: tuple | None = None  # (weight data, q / k columns in head_perm order)
+        self.lp_fused = False  # low-precision configuration: fused q / k norm + RoPE (as MAGI2_FUSED_QK=1)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         sinks = state.pop("sinks", None)
@@ -146,7 +147,8 @@ class PreviewAttention(Module):
                 a = mod * local + i * n
                 s = ttnn.slice(w, [0, a], [w.shape[0], a + n])
                 if i < 2:
-                    s2 = ttnn.matmul(s, p, dtype=ttnn.bfloat16, compute_kernel_config=self.compute)
+                    # the weight's dtype (bf8 in the low-precision configuration: v stays bf8, concat needs one dtype)
+                    s2 = ttnn.matmul(s, p, dtype=w.dtype, compute_kernel_config=self.compute)
                     ttnn.deallocate(s)
                     s = s2
                 parts.append(s)
@@ -165,7 +167,7 @@ class PreviewAttention(Module):
         """x [1, 1, R, 3072] bf16 (this device's rows) -> [1, 1, R, 3072] bf16 (summed over the TP axis)."""
         assert self.sink is not None, "load_torch_state_dict first"
         if FAST_SUBLAYERS:
-            fused_qk = FUSED_QK and getattr(rope, "cos_i", None) is not None and self.q_norm.can_fuse(masks)
+            fused_qk = (FUSED_QK or self.lp_fused) and getattr(rope, "cos_i", None) is not None and self.q_norm.can_fuse(masks)
             return self._forward_fused(x, rope, masks, logical_n, fused_qk)
         m = masks if self.num_modality > 1 else None
         hl = self.local_heads
@@ -245,11 +247,12 @@ class PreviewMLP(Module):
         self.up_gate_proj = MagiLinear(HIDDEN, 2 * intermediate, layout=layout, mode="col", num_modality=num_modality,
                                        segments=[intermediate] * 2, out_perm=deinterleave_perm(2 * intermediate))  # fmt: skip
         self.down_proj = MagiLinear(intermediate, HIDDEN, layout=layout, mode="row", num_modality=num_modality)
+        self.swiglu_kw: dict = {}  # low-precision configuration: swiglu7_halves' dtype / f32
 
     def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
         m = masks if self.num_modality > 1 else None
         if FAST_SUBLAYERS:
-            h = swiglu7_halves(self.up_gate_proj(self.pre_norm.fused(x, m, dtype=ttnn.bfloat16), m))
+            h = swiglu7_halves(self.up_gate_proj(self.pre_norm.fused(x, m, dtype=ttnn.bfloat16), m), **self.swiglu_kw)
             return to_bf16(self.layout.all_reduce(self.down_proj(h, m)))
         x = to_bf16(self.pre_norm(x, m))
         h = self.up_gate_proj(x, m)
@@ -349,6 +352,8 @@ class CoreMultiHeadMoE(Module):
         # Routed experts as one fused op (`_fused_experts`), the default: no host read, no tiers, no weight gather.
         # MAGI2_FUSED_EXPERTS=0: the tiered path (host-read loads, capacity tiers, optional speculation / hot experts).
         self.fused_experts = os.environ.get("MAGI2_FUSED_EXPERTS", "1") == "1"
+        # low-precision configuration: the fused op's fast mode (LoFi, bf16 DEST, bf8 x / hidden); None = precise
+        self.fused_compute = None
         self._fused_w: list[list[ttnn.Tensor]] | None = None
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
@@ -443,7 +448,7 @@ class CoreMultiHeadMoE(Module):
         w_g, w_u, w_d = self._fused_weights()
         y = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
             x_rm, offsets, counts, idx_table, w_g, w_u, w_d, n,
-            compute_kernel_config=self.compute, activation=self._activation_swiglu_oai(),
+            compute_kernel_config=self.fused_compute or self.compute, activation=self._activation_swiglu_oai(),
             x_row_index=x_row_index, output_row_major=True,
         )  # [g_count * n, d] bf16 row-major: expert rows, region g at g * n  # fmt: skip
         if self.sections:
@@ -1206,11 +1211,11 @@ class MultiHeadMoELayer(Module):
         self.modality_specific_shared_expert_fc1 = MagiLinear(HIDDEN, 2 * shared, num_modality=3, **kw)
         self.shared_expert_fc2 = MagiLinear(shared, HIDDEN, layout=layout, mode="row")
         self.modality_specific_shared_expert_fc2 = MagiLinear(shared, HIDDEN, layout=layout, mode="row", num_modality=3)
+        self.swiglu_kw: dict = {}  # low-precision configuration: swiglu7_halves' dtype / f32 (shared experts)
 
-    @staticmethod
-    def _swiglu(h: ttnn.Tensor) -> ttnn.Tensor:
+    def _swiglu(self, h: ttnn.Tensor) -> ttnn.Tensor:
         if FAST_SUBLAYERS:
-            return swiglu7_halves(h)
+            return swiglu7_halves(h, **self.swiglu_kw)
         half = h.shape[-1] // 2
         g = ttnn.slice(h, [0, 0, 0, 0], [1, 1, h.shape[2], half])
         u = ttnn.slice(h, [0, 0, 0, half], [1, 1, h.shape[2], 2 * half])
@@ -1782,14 +1787,55 @@ class Magi2PreviewTransformer(Module):
         self._tracer, self._tracer_sig = None, None
         CoreMultiHeadMoE.trace_owned = set()
 
+    @staticmethod
+    def low_precision_env(spec: str | None = None) -> dict:
+        """set_low_precision's arguments from MAGI2_LP_* env vars, or from `spec` ("KEY=v,KEY=v", the same keys
+        without the MAGI2_LP_ prefix, e.g. "EXPERT_FIDELITY=LoFi,FUSED=1"; unset keys take the env / defaults).
+        Defaults (the low-precision configuration, jobs 250000 / 250020): HiFi2 + bf8 weights; split-bf16 router
+        matmuls (ROUTER=1: ~55 ms per CFG pass faster than the router kernel in LP, same PCC); routed experts in the
+        fused op's fast mode (EXPERT_FIDELITY=LoFi, -45 ms); fused pre-norms (FUSED_NORM=1, -65 ms). Off: fused q-k
+        norm + RoPE (FUSED_QK=0: -30 ms but one-step audio PCC 0.992 / 0.990, below the lossless reorder level),
+        bf16 swiglu (no gain), bf8 hidden (no gain, audio PCC down)."""
+        spec = os.environ.get("MAGI2_LP_SPEC", "") if spec is None else spec  # (MAGI2_LP_SPEC: the same, one var)
+        over = dict(kv.split("=", 1) for kv in spec.replace("+", ",").split(",") if "=" in kv)
+        get = lambda k, d: over.get(k, os.environ.get(f"MAGI2_LP_{k}", d))  # noqa: E731
+        fid = lambda k, d="": getattr(ttnn.MathFidelity, get(k, d)) if get(k, d) else None  # noqa: E731
+        opt = lambda k, d="": get(k, d) == "1" if get(k, d) else None  # noqa: E731
+        return dict(fidelity=getattr(ttnn.MathFidelity, get("FIDELITY", "HiFi2")), bf8_weights=get("BF8", "1") == "1",
+                    router_matmul=get("ROUTER", "1") == "1", expert_fidelity=fid("EXPERT_FIDELITY", "LoFi"),
+                    fused=get("FUSED", "1") == "1", fused_norm=opt("FUSED_NORM"), fused_qk=opt("FUSED_QK", "0"),
+                    bf16_swiglu=get("BF16_SWIGLU", "0") == "1",
+                    bf8_hidden=get("BF8_HIDDEN", "0") == "1", sdpa_fidelity=fid("SDPA"))  # fmt: skip
+
     def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, bf8_weights: bool = True,
-                          router_matmul: bool = False) -> None:  # fmt: skip
+                          router_matmul: bool = False, expert_fidelity=None, fused: bool = False, fused_norm=None,
+                          fused_qk=None, bf16_swiglu: bool = False, bf8_hidden: bool = False,
+                          sdpa_fidelity=None) -> None:  # fmt: skip
         """The lossy low-precision configuration (separate from the lossless default): the bf16 linears (attention,
         MLP, MoE split / merge / shared experts) and the routed experts at `fidelity` (fp32 accumulation kept), their
-        weights in bfloat8_b. Router, mHC, norms, RoPE, adapters (fp32) and attention stay as they are."""
-        cfg = ttnn.init_device_compute_kernel_config(self.layout.mesh_device.arch(), math_fidelity=fidelity,
-                                                     math_approx_mode=False, fp32_dest_acc_en=True,
-                                                     packer_l1_acc=True)  # fmt: skip
+        weights in bfloat8_b. Router, mHC, norms, RoPE, adapters (fp32) and attention stay as they are, unless:
+        `router_matmul`: router logits by three split-bf16 matmuls (else the exact router kernel);
+        `expert_fidelity`: the routed expert matmuls at this fidelity instead of `fidelity`; for the fused routed
+        experts LoFi selects the op's fast mode (LoFi, bf16 DEST, bf8 x / hidden), anything else its precise mode
+        (HiFi4, fp32 DEST; bf8 weights still apply);
+        `fused`: pre-norms and q / k norm + RoPE as the fused ops (as MAGI2_FUSED_NORM / MAGI2_FUSED_QK);
+        `fused_norm` / `fused_qk`: either part alone (None = `fused`);
+        `bf16_swiglu`: dense MLP / shared expert swiglu math in bf16 (no fp32 typecast);
+        `bf8_hidden`: dense MLP / shared expert swiglu outputs (the down projections' inputs) in bfloat8_b;
+        `sdpa_fidelity`: attention at this fidelity (default HiFi2).
+        May be called again with other settings (bf8 weights, once set, stay bf8)."""
+        dev = self.layout.mesh_device
+        expert_fidelity = fidelity if expert_fidelity is None else expert_fidelity  # (LoFi is 0: no `or`)
+        sdpa_fidelity = ttnn.MathFidelity.HiFi2 if sdpa_fidelity is None else sdpa_fidelity
+        fused_norm = fused if fused_norm is None else fused_norm
+        fused_qk = fused if fused_qk is None else fused_qk
+        mk =lambda f, acc=True: ttnn.init_device_compute_kernel_config(  # noqa: E731
+            dev.arch(), math_fidelity=f, math_approx_mode=False, fp32_dest_acc_en=acc, packer_l1_acc=acc)
+        cfg, expert_cfg = mk(fidelity), mk(expert_fidelity)
+        fused_cfg = mk(ttnn.MathFidelity.LoFi, False) if expert_fidelity == ttnn.MathFidelity.LoFi else None
+        sdpa_cfg = mk(sdpa_fidelity, False)
+        swiglu_kw = {"dtype": ttnn.bfloat8_b if bf8_hidden else ttnn.bfloat16, "f32": not bf16_swiglu}
+        self.release_trace()  # captured with the previous settings
 
         def walk(m):
             yield m
@@ -1797,20 +1843,33 @@ class Magi2PreviewTransformer(Module):
                 yield from walk(c)
 
         for mod in walk(self):
-            if isinstance(mod, MagiLinear) and mod.weight.dtype == ttnn.bfloat16:
+            if isinstance(mod, MagiLinear) and mod.weight.dtype in (ttnn.bfloat16, ttnn.bfloat8_b):
                 mod.compute = cfg
-                if bf8_weights:
+                if bf8_weights and mod.weight.dtype == ttnn.bfloat16:
                     w = ttnn.typecast(mod.weight.data, ttnn.bfloat8_b)
                     mod.weight.dtype = ttnn.bfloat8_b
                     mod.weight.data = w
             elif isinstance(mod, CoreMultiHeadMoE):
-                mod.expert_compute, mod.bf8_experts, mod.router_matmul = cfg, bf8_weights, router_matmul
-                for ws in (mod.ranked or {}).get("weights", {}).values():  # gathered again (in bf8) at the next call
-                    for t in ws:
-                        ttnn.deallocate(t)
-                if mod.ranked:
-                    mod.ranked["weights"] = {}
-        self.low_precision = {"fidelity": str(fidelity), "bf8_weights": bf8_weights, "router_matmul": router_matmul}
+                if mod.bf8_experts != bf8_weights:  # expert weights made again (in the new dtype) at the next call
+                    for ws in (mod.ranked or {}).get("weights", {}).values():
+                        for t in ws:
+                            ttnn.deallocate(t)
+                    if mod.ranked:
+                        mod.ranked["weights"] = {}
+                    mod._drop_fused()
+                mod.expert_compute, mod.bf8_experts, mod.router_matmul = expert_cfg, bf8_weights, router_matmul
+                mod.fused_compute = fused_cfg
+            elif isinstance(mod, MultiModalityRMSNorm):
+                mod.lp_fused = fused_norm
+            elif isinstance(mod, PreviewAttention):
+                mod.lp_fused = fused_qk
+                mod.sdpa_compute = sdpa_cfg
+            elif isinstance(mod, (PreviewMLP, MultiHeadMoELayer)):
+                mod.swiglu_kw = swiglu_kw
+        self.low_precision = {"fidelity": str(fidelity), "bf8_weights": bf8_weights, "router_matmul": router_matmul,
+                              "expert_fidelity": str(expert_fidelity), "fused_experts_fast": fused_cfg is not None,
+                              "fused_norm": fused_norm, "fused_qk": fused_qk, "bf16_swiglu": bf16_swiglu, "bf8_hidden": bf8_hidden,
+                              "sdpa_fidelity": str(sdpa_fidelity)}  # fmt: skip
         logger.info(f"preview DiT low-precision configuration: {self.low_precision}")
 
     def moes(self) -> list[CoreMultiHeadMoE]:

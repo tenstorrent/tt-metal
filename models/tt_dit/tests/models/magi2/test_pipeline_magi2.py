@@ -174,30 +174,49 @@ def _fused_ab(model, mesh_device, batched_pass, result: dict) -> None:
 
 def _low_precision_compare(model, batched_pass) -> dict:
     """MAGI2_LP_COMPARE=1: one CFG-in-one-pass step lossless, then the low-precision configuration
-    (MAGI2_LP_FIDELITY / MAGI2_LP_BF8 / MAGI2_LP_ROUTER) on the same input: its time and its velocity against the
-    lossless one (PCC, relative RMSE). Changes the model, so it runs last."""
+    (MAGI2_LP_* env vars, see Magi2PreviewTransformer.low_precision_env) on the same input: its time and its velocity
+    against the lossless one (PCC, relative RMSE). MAGI2_LP_SWEEP="name:KEY=v+KEY=v;name2:..." measures several
+    configurations in turn (bf8 weights, once set, stay). Changes the model, so it runs last."""
     if os.environ.get("MAGI2_LP_COMPARE") != "1":
         return {}
+    # "+" separates keys too (sbatch --export splits on commas)
+    sweep = [item.split(":", 1) if ":" in item else (item, item)
+             for item in os.environ.get("MAGI2_LP_SWEEP", "env:").replace("+", ",").split(";") if item]  # fmt: skip
+    out_all: dict = {}
     try:
-        model.speculate = False
-        ref = [tuple(t.clone() for t in o) for o in batched_pass()[1]]
-        lossless = [batched_pass()[0] for _ in range(2)]
-        fidelity = getattr(ttnn.MathFidelity, os.environ.get("MAGI2_LP_FIDELITY", "HiFi2"))
-        model.set_low_precision(fidelity=fidelity, bf8_weights=os.environ.get("MAGI2_LP_BF8", "1") == "1",
-                                router_matmul=os.environ.get("MAGI2_LP_ROUTER", "1") == "1")  # fmt: skip
+        model.speculate, model.trace = False, False
+        model.release_trace()
+        for m in model.moes():  # the pipeline's routed-expert path (fused unless MAGI2_FUSED_EXPERTS=0)
+            m.fused_experts = os.environ.get("MAGI2_FUSED_EXPERTS", "1") == "1"
         batched_pass()
-        lp = [batched_pass()[0] for _ in range(2)]
-        out = batched_pass()[1]
-        names = ["cond_video", "cond_audio", "uncond_video", "uncond_audio"]
-        pairs = [(a, b) for o1, o2 in zip(ref, out) for a, b in zip(o1, o2)]
-        quality = {n: {"pcc": round(_pcc(a, b), 6), "rel_rmse": round(float((a - b).pow(2).mean().sqrt() / a.std()), 5)}
-                   for n, (a, b) in zip(names, pairs)}  # fmt: skip
-        logger.info(f"LOW PRECISION {model.low_precision}: {lp} s vs lossless {lossless} s; vs lossless {quality}")
-        return {"lp_config": model.low_precision, "lp_batched_cfg_pass_s": lp, "lossless_batched_cfg_pass_s": lossless,
-                "lp_vs_lossless_one_step": quality}  # fmt: skip
+        ref =[tuple(t.clone() for t in o) for o in batched_pass()[1]]
+        lossless = [batched_pass()[0] for _ in range(2)]
+        out_all["lossless_batched_cfg_pass_s"] = lossless
+        for name, spec in sweep:
+            try:
+                model.set_low_precision(**model.low_precision_env(spec))
+                batched_pass()
+                lp = [batched_pass()[0] for _ in range(3)]
+                out = batched_pass()[1]
+                names = ["cond_video", "cond_audio", "uncond_video", "uncond_audio"]
+                pairs = [(a, b) for o1, o2 in zip(ref, out) for a, b in zip(o1, o2)]
+                quality = {n: {"pcc": round(_pcc(a, b), 6),
+                               "rel_rmse": round(float((a - b).pow(2).mean().sqrt() / a.std()), 5)}
+                           for n, (a, b) in zip(names, pairs)}  # fmt: skip
+                logger.info(f"LOW PRECISION [{name}] {model.low_precision}: {lp} s vs lossless {lossless} s; "
+                            f"vs lossless {quality}")  # fmt: skip
+                res = {"lp_config": model.low_precision, "lp_batched_cfg_pass_s": lp, "lp_vs_lossless_one_step": quality}
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"low-precision [{name}] failed: {type(e).__name__}: {e}")
+                res = {"lp_error": str(e)}
+            if len(sweep) == 1:
+                out_all.update(res)
+            else:
+                out_all.setdefault("lp_sweep", {})[name] = res
+        return out_all
     except Exception as e:  # noqa: BLE001
         logger.warning(f"low-precision comparison failed: {type(e).__name__}: {e}")
-        return {"lp_error": str(e)}
+        return {**out_all, "lp_error": str(e)}
 
 
 @MESH
@@ -524,12 +543,35 @@ def test_text_encoder_time(mesh_device):
 @MESH
 @pytest.mark.timeout(3600)
 def test_pipeline_magi2(mesh_device):
+    _pipeline(mesh_device, PROMPT, CLIP_TEXT, os.environ.get("MAGI2_OUTPUT", "magi2_output"))
+
+
+@MESH
+@pytest.mark.timeout(3600)
+@pytest.mark.parametrize("prompt_name", ["fox_t2v", "apple_t2v"])
+@pytest.mark.parametrize("lp_name, lp_spec", [  # MAGI2_LP_PIPE_SPECS="name:KEY=v+KEY=v;name2:...": configurations in turn
+    tuple(item.split(":", 1)) for item in os.environ.get("MAGI2_LP_PIPE_SPECS", "default:").split(";") if ":" in item])
+def test_pipeline_magi2_low_precision(mesh_device, prompt_name, lp_name, lp_spec, monkeypatch):
+    """The pipeline test in the low-precision configuration (MAGI2_LOW_PRECISION=1, MAGI2_LP_* knobs, or each
+    MAGI2_LP_PIPE_SPECS entry) on prompts/<prompt_name>.txt, output in <MAGI2_OUTPUT>_lp_<prompt_name>[_<lp_name>]:
+    a same-job A/B with test_pipeline_magi2."""
+    monkeypatch.setenv("MAGI2_LOW_PRECISION", "1")
+    monkeypatch.setenv("MAGI2_LP_SPEC", lp_spec)
+    with open(os.path.join(PROMPT_DIR, f"{prompt_name}.txt")) as f:
+        prompt = f.read().strip()
+    core = [line.split(":", 1)[1] for line in prompt.splitlines() if line.startswith("core_caption:")]
+    suffix = "" if lp_name == "default" else f"_{lp_name}"
+    out_dir = f"{os.environ.get('MAGI2_OUTPUT', 'magi2_output')}_lp_{prompt_name}{suffix}"
+    _pipeline(mesh_device, prompt, core[0].strip() if core else prompt, out_dir)
+
+
+def _pipeline(mesh_device, prompt: str, clip_text: str, out_dir: str) -> None:
+    PROMPT, CLIP_TEXT = prompt, clip_text  # noqa: N806 - the module-level names, per call
     ckpt = _ckpt()
     t_start = time.time()
     full = os.environ.get("MAGI2_FULL") == "1"
     seconds = FULL_SECONDS if full else float(os.environ.get("MAGI2_SECONDS", TEST_SECONDS))
     steps = int(os.environ.get("MAGI2_STEPS", "100"))
-    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
     os.makedirs(out_dir, exist_ok=True)
 
     pipe = Magi2Pipeline(mesh_device, ckpt, text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"))

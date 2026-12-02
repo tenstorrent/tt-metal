@@ -165,6 +165,8 @@ class MultiModalityRMSNorm(Module):
     """MAGI's MultiModalityRMSNorm: rms(x) * (1 + w_m) in fp32, w stored zero-centred [num_modality * dim]. With
     `num_modality` 3 each row takes its modality's weight (`masks`). Output fp32; callers round as the model does."""
 
+    lp_fused = False  # low-precision configuration: `fused` as the fused op (as MAGI2_FUSED_NORM=1)
+
     def __init__(self, dim: int, *, num_modality: int = 1, eps: float = 1e-6, mesh_device=None):
         super().__init__()
         self.dim, self.num_modality, self.eps = dim, num_modality, eps
@@ -254,7 +256,7 @@ class MultiModalityRMSNorm(Module):
         internals). `rope`: RoPE on its interleaved tables after the norm (x must be in `rope_head_perm` order, `perm`
         the same order for the weight). heads > 1 with per_head: x [1, 1, R, heads * dim] -> [1, heads, R, dim]
         (norm per head); else x [1, B, R, dim] -> same shape (norm per row of each B)."""
-        if not self.can_fuse(masks) or (rope is None and not FUSED_NORM):
+        if not self.can_fuse(masks) or (rope is None and not (FUSED_NORM or self.lp_fused)):
             assert rope is None and not per_head
             return self.exact(x, masks if self.num_modality > 1 else None, dtype=dtype)
         kw = {} if rope is None else dict(transformation_mat=rope.trans_mat, rope_cos=rope.cos_i, rope_sin=rope.sin_i)
@@ -390,7 +392,7 @@ def swiglu7(gate: ttnn.Tensor, up: ttnn.Tensor, alpha: float = 1.702, limit: flo
 
 
 def swiglu7_scaled(gate: ttnn.Tensor, up: ttnn.Tensor, scale: ttnn.Tensor, alpha: float = 1.702,
-                   limit: float = 7.0) -> ttnn.Tensor:  # fmt: skip
+                   limit: float = 7.0, dtype=ttnn.bfloat16) -> ttnn.Tensor:  # fmt: skip
     """swiglu7(gate, up) * scale -> bf16, the clamps, sigmoid and +1 fused into three fp32 multiplies as input
     activations (gate / up fp32, scale fp32 broadcast over the last dim)."""
     op, act = ttnn.UnaryOpType, ttnn.UnaryWithParam
@@ -398,28 +400,30 @@ def swiglu7_scaled(gate: ttnn.Tensor, up: ttnn.Tensor, scale: ttnn.Tensor, alpha
     swish = ttnn.multiply(gate, gate, input_tensor_a_activations=[g_max],
                           input_tensor_b_activations=[g_max, act(op.MUL_UNARY_SFPU, alpha), act(op.SIGMOID)])  # fmt: skip
     swish = ttnn.multiply(swish, scale)
-    return ttnn.multiply(swish, up, dtype=ttnn.bfloat16, input_tensor_b_activations=[
+    return ttnn.multiply(swish, up, dtype=dtype, input_tensor_b_activations=[
         act(op.MAXIMUM, -limit), act(op.MINIMUM, limit), act(op.ADD_UNARY_SFPU, 1.0)])  # fmt: skip
 
 
-def swiglu7_bf16(gate: ttnn.Tensor, up: ttnn.Tensor, alpha: float = 1.702, limit: float = 7.0) -> ttnn.Tensor:
+def swiglu7_bf16(gate: ttnn.Tensor, up: ttnn.Tensor, alpha: float = 1.702, limit: float = 7.0,
+                 dtype=ttnn.bfloat16) -> ttnn.Tensor:  # fmt: skip
     """swiglu7(gate, up) -> bf16 in two fp32 multiplies (clamps, sigmoid and +1 as input activations, as
     `swiglu7_scaled`); gate / up fp32."""
     op, act = ttnn.UnaryOpType, ttnn.UnaryWithParam
     g_max = act(op.MINIMUM, limit)
     swish = ttnn.multiply(gate, gate, input_tensor_a_activations=[g_max],
                           input_tensor_b_activations=[g_max, act(op.MUL_UNARY_SFPU, alpha), act(op.SIGMOID)])  # fmt: skip
-    return ttnn.multiply(swish, up, dtype=ttnn.bfloat16, input_tensor_b_activations=[
+    return ttnn.multiply(swish, up, dtype=dtype, input_tensor_b_activations=[
         act(op.MAXIMUM, -limit), act(op.MINIMUM, limit), act(op.ADD_UNARY_SFPU, 1.0)])  # fmt: skip
 
 
-def swiglu7_halves(h: ttnn.Tensor) -> ttnn.Tensor:
-    """[1, 1, R, 2n] bf16 (gate | up, de-interleaved) -> swiglu7 [1, 1, R, n] bf16 (fp32 math)."""
-    h = to_f32(h)
+def swiglu7_halves(h: ttnn.Tensor, *, dtype=ttnn.bfloat16, f32: bool = True) -> ttnn.Tensor:
+    """[1, 1, R, 2n] bf16 (gate | up, de-interleaved) -> swiglu7 [1, 1, R, n] `dtype` (fp32 math; bf16 math with
+    f32=False, low-precision configuration only)."""
+    h = to_f32(h) if f32 else h
     r, half = h.shape[2], h.shape[-1] // 2
     g = ttnn.slice(h, [0, 0, 0, 0], [1, 1, r, half])
     u = ttnn.slice(h, [0, 0, 0, half], [1, 1, r, 2 * half])
-    return swiglu7_bf16(g, u)
+    return swiglu7_bf16(g, u, dtype=dtype)
 
 
 def deinterleave_perm(n: int) -> torch.Tensor:
