@@ -43,6 +43,11 @@ constexpr uint64_t command_alignment = 64;
 // The Blackhole PCIe tile passes NoC addresses below this to PCIe unchanged (KMD's noc_dma_limit).
 constexpr uint64_t pcie_direct_window_end = 1ULL << 58;
 
+// Written so a large IOVA cannot wrap the sum past the check.
+bool below_pcie_direct_window_end(uint64_t iova, uint64_t size) {
+    return iova <= pcie_direct_window_end && size <= pcie_direct_window_end - iova;
+}
+
 // Covers a launching client's whole attach, the longest any client holds the gate.
 constexpr std::chrono::milliseconds gate_timeout{4 * abi::BOOT_TIMEOUT_MS};
 
@@ -133,7 +138,7 @@ std::unique_ptr<void, UnmapPages> map_host_pages(size_t size) {
 uint64_t pin_host_pages(ExitWrite& exit_write, void* va, size_t size) {
     const uint64_t iova = exit_write.pin(va, size);
     TT_FATAL(
-        iova + size <= pcie_direct_window_end,
+        below_pcie_direct_window_end(iova, size),
         "drisc_service: host pages got IOVA {:#x}, past the {:#x} the PCIe tile passes through",
         iova,
         pcie_direct_window_end);
@@ -149,7 +154,7 @@ std::unique_ptr<tt::umd::SysmemBuffer> allocate_host_buffer(
     // Never mapped to the NoC: KMD hands out iATU regions from address 0 up, and tt-metal requires its own at 0.
     auto buffer = sysmem->allocate_sysmem_buffer(size, false);
     TT_FATAL(
-        buffer->get_iova() + size <= pcie_direct_window_end,
+        below_pcie_direct_window_end(buffer->get_iova(), size),
         "drisc_service: host buffer on chip {} got IOVA {:#x}, past the {:#x} its PCIe tile passes through. KMD 2.9 "
         "hands out 64-bit IOVAs once a chip's low 4 GiB runs out (tt-kmd#268): use KMD 2.10, or dma_address_bits=58",
         chip,
