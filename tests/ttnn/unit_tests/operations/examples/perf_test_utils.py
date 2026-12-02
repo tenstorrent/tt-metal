@@ -11,6 +11,8 @@ of them:
   * `alternating_samples` - the same interleaving over an example's own timing function.
   * `check_regime`     - asserts a speedup against a bound derived from the number measured on
                          THIS architecture, with a noise margin and one confirmation re-measure.
+  * `kind_on_cores`    - for a regime whose shape scales with the grid: logged, not asserted, on a
+                         Tensix-core count its arch's numbers were not measured on.
   * `require_cores` / `require_grid` - skip (never fail) on a compute grid that is too small.
   * `sweep_gate`       - opt-in marker for measurement sweeps that only log or write a report.
 
@@ -248,6 +250,21 @@ def kind_on(kind, arch):
     if isinstance(kind, dict):
         return kind.get(arch, "measure")
     return kind
+
+
+def kind_on_cores(device, kind, cores, measured_cores):
+    """(kind, note) for a regime whose shape scales with the grid, so its speedup depends on the core count.
+
+    `cores` is the Tensix cores this board runs the regime on; `measured_cores` maps an arch key to the core
+    counts that arch's numbers were measured on, e.g. {"bh": (110, 120), "wh": (64,)}. On any other count the
+    regime becomes "measure" (logged, not asserted) and `note` says why, for the log line; otherwise `kind` is
+    returned unchanged with an empty note. An arch missing from `measured_cores` is left to `check_regime`."""
+    arch = arch_key(device)
+    counts = measured_cores.get(arch)
+    if counts is None or cores in counts:
+        return kind, ""
+    measured = " / ".join(str(c) for c in counts)
+    return "measure", f" | {arch} numbers were measured on {measured} Tensix cores, not {cores}: logged, not asserted"
 
 
 def kind_label(kind):

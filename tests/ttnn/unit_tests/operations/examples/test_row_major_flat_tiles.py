@@ -411,13 +411,8 @@ def test_row_major_flat_tiles_l1_device_perf(device):
     to RMFT_L1_REPORT when it names a file."""
     trials = int(os.environ.get("RMFT_TRIALS", "3"))
     x, y = grid_xy(device)
-    freq = chip_freq_mhz()
     lines = [
         "# row_major_flat_tiles — l1_sharded reduce (x - mean_row), tilize_untilize vs flat_tiles",
-        "",
-        f"box={socket.gethostname()}  arch={arch_label(device)}  grid={x}x{y}  "
-        f"clock={f'{freq:.0f}' if freq else 'unknown'} MHz  N={trials} (median)  kernel-iters=1 (per-launch latency)  "
-        f"date={datetime.date.today().isoformat()}  sha={_git_sha()}",
         "",
         "HEIGHT_SHARDED L1 ROW_MAJOR bf16 [H, W] in and out, S sticks per Tensix core, H / S Tensix cores. "
         "Baseline: stage each shard into 32-stick tile-rows (zero rows past S, zero columns past W), tilize, "
@@ -433,6 +428,14 @@ def test_row_major_flat_tiles_l1_device_perf(device):
         lines.append(
             f"| {h} | {w} | {s} | {h // s} | {flat_mode(w)} | {base:.0f} | {lever:.0f} | {base / lever:.2f}x |"
         )
+    # chip_freq_mhz reads the profiler log's header, which exists only after the first profiler read
+    freq = chip_freq_mhz()
+    lines[2:2] = [
+        f"box={socket.gethostname()}  arch={arch_label(device)}  grid={x}x{y}  "
+        f"clock={f'{freq:.0f}' if freq else 'unknown'} MHz  N={trials} (median)  kernel-iters=1 (per-launch latency)  "
+        f"date={datetime.date.today().isoformat()}  sha={_git_sha()}",
+        "",
+    ]
     report = "\n".join(lines) + "\n"
     logger.info("\n" + report)
     path = os.environ.get("RMFT_L1_REPORT", "")
@@ -537,7 +540,8 @@ def test_row_major_flat_tiles_regimes(device, regime):
 # (<= 64, so every regime runs on WH B0 8x8 and BH alike). speedup = tilize_untilize ns / flat_tiles ns,
 # interleaved trials, verdict from `check_regime`. "bh": BH p150b 13x10, bh-50, 2026-11-24 (one sweep, N = 3,
 # `report_l1_bh_p150b.md`); "wh": WH B0 n150 8x8, bgd-lab-22, 2026-12-01, min-max of three runs of this test
-# (`report_l1_wh_n150.md`). Same verdicts on both boards; WH's gains are larger where the baseline pads most
+# (`report_l1_wh_n150.md`). Same verdicts on both boards except the padded S = 16 cell (BH's crossover, logged
+# there; WH asserts its gain). WH's gains are larger where the baseline pads most
 # (its tilize / reduce / untilize per padded tile cost more ns at 1000 MHz), and the narrow mode's per-launch
 # constant build costs more on WH, which moves the narrow crossover to more sticks per Tensix core.
 # ---------------------------------------------------------------------------------------
@@ -555,8 +559,8 @@ _L1_REGIMES = [
     ("does_not_help_l1_narrow_s128_8192x16", 8192, 16, 128, "does_not_help", {"bh": 0.52, "wh": 0.36}),
     # padded (W = 544), 1 stick per Tensix core
     ("helps_l1_padded_s1_64x544", 64, 544, 1, "helps", {"bh": 3.96, "wh": (6.20, 6.24)}),
-    # padded at the crossover: BH 0.99x, WH still 1.47x (the crossover moves to more sticks on WH)
-    ("measure_l1_padded_s16_1024x544", 1024, 544, 16, "measure", {"bh": 0.99, "wh": (1.46, 1.47)}),
+    # padded at BH's crossover: BH 0.99x (logged), WH still 1.46-1.47x (the crossover moves to more sticks on WH)
+    ("l1_padded_s16_1024x544", 1024, 544, 16, {"bh": "measure", "wh": "helps"}, {"bh": 0.99, "wh": (1.46, 1.47)}),
     # padded, a full tile-row of narrow sticks: the zero tail of each flat tile costs more than the 32-row padding
     ("does_not_help_l1_padded_s32_2048x96", 2048, 96, 32, "does_not_help", {"bh": 0.30, "wh": 0.29}),
 ]

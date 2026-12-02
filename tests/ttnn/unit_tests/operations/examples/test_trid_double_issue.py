@@ -63,24 +63,24 @@ N_WARMUP = 5
 N_PROFILE_ITERS = int(os.environ.get("TDI_TRIALS", "10"))
 
 
-def _make_input(device, dtype=DTYPE):
+def _make_input(device, dtype=DTYPE, shape=SHAPE):
     torch.manual_seed(0)
-    torch_input = torch.rand(SHAPE, dtype=torch.float32) * 2.0 - 1.0
+    torch_input = torch.rand(shape, dtype=torch.float32) * 2.0 - 1.0
     return ttnn.from_torch(
         torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
 
 
-def _measure_ns(device, run_fn):
-    """Average ns/op: warm up, flush, run N, read, divide by N."""
+def _measure_ns(device, run_fn, iters=N_PROFILE_ITERS):
+    """Average ns/op: warm up, flush, run `iters`, read, divide by `iters`."""
     for _ in range(N_WARMUP):
         run_fn()
     ttnn.synchronize_device(device)
     read_kernel_ns(device)  # flush the warmup window (ReadDeviceProfiler consumes the window)
-    for _ in range(N_PROFILE_ITERS):
+    for _ in range(iters):
         run_fn()
     total_ns = read_kernel_ns(device)
-    return total_ns / N_PROFILE_ITERS if total_ns is not None else None
+    return total_ns / iters if total_ns is not None else None
 
 
 def _gbps(ns_per_op, num_pages, page_bytes):
@@ -241,6 +241,10 @@ def test_trid_double_issue_device_perf(device):
 
 _REGIME_TRIALS = 5
 _REGIME_AHEAD = 3
+# The regimes' own shape and launch count: the measured numbers are for these, so the CLI's TDI_SHAPE /
+# TDI_TRIALS (which move the sweep) must not move the regimes.
+_REGIME_SHAPE = (512, 512)
+_REGIME_ITERS = 10
 
 # (id, block, num_trids, kind, measured)
 _REGIMES = [
@@ -256,7 +260,7 @@ def test_trid_double_issue_regimes(device, regime):
     """full_barrier ahead=3 vs trid, both checked bitwise exact, then alternated `_measure_ns` trials; verdict from
     check_regime. The correctness tests do not cover these (block, depth, ahead) points, so the check is here."""
     rid, block, trids, kind, measured = regime
-    tt_input = _make_input(device, ttnn.bfloat16)
+    tt_input = _make_input(device, ttnn.bfloat16, shape=_REGIME_SHAPE)
     expected = ttnn.to_torch(tt_input)
 
     def runner(variant, **kw):
@@ -272,7 +276,9 @@ def test_trid_double_issue_regimes(device, regime):
         assert torch.equal(out, expected), f"{rid} {name}: copy is not bitwise exact (max |diff| {diff})"
 
     def measure():
-        samples = alternating_samples(runners, lambda f: _measure_ns(device, f), trials=_REGIME_TRIALS)
+        samples = alternating_samples(
+            runners, lambda f: _measure_ns(device, f, iters=_REGIME_ITERS), trials=_REGIME_TRIALS
+        )
         return samples["base"], samples["trid"]
 
     check_regime(
@@ -281,5 +287,5 @@ def test_trid_double_issue_regimes(device, regime):
         kind,
         measured,
         measure,
-        detail=f"[512, 512] bf16, 1 Tensix core, block {block} tiles, full_barrier ahead={_REGIME_AHEAD} -> trid x{trids}",
+        detail=f"[{_REGIME_SHAPE[0]}, {_REGIME_SHAPE[1]}] bf16, 1 Tensix core, block {block} tiles, full_barrier ahead={_REGIME_AHEAD} -> trid x{trids}",
     )

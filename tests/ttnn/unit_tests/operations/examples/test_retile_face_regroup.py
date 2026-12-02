@@ -99,13 +99,8 @@ def _cells():
 def test_retile_face_regroup_device_perf(device):
     trials = int(os.environ.get("RFR_TRIALS", "3"))
     gx, gy = grid_xy(device)
-    freq = chip_freq_mhz()
     lines = [
         "# retile_face_regroup — via_row_major vs face_rows vs runs",
-        "",
-        f"box={socket.gethostname()}  arch={arch_label(device)}  grid={gx}x{gy}  "
-        f"clock={f'{freq:.0f}' if freq else 'unknown'} MHz  N={trials} (median)  kernel-iters=1 (per-launch latency)  "
-        f"date={datetime.date.today().isoformat()}",
         "",
         "Interleaved DRAM bf16 TILE [H, W] with [th_in, 32] tiles in, [th_out, 32] tiles out. Units of "
         "max(th_in, th_out) rows x CW tile-columns over min(units, grid) Tensix cores, identical for all variants.",
@@ -125,6 +120,14 @@ def test_retile_face_regroup_device_perf(device):
             f"| {h} | {w} | {th_in} -> {th_out} | {cores} | {med['via_row_major']:.0f} | {med['face_rows']:.0f} | "
             f"{med['runs']:.0f} | {med['via_row_major'] / med['runs']:.2f}x |"
         )
+    # chip_freq_mhz reads the profiler log's header, which exists only after the first profiler read
+    freq = chip_freq_mhz()
+    lines[2:2] = [
+        f"box={socket.gethostname()}  arch={arch_label(device)}  grid={gx}x{gy}  "
+        f"clock={f'{freq:.0f}' if freq else 'unknown'} MHz  N={trials} (median)  kernel-iters=1 (per-launch latency)  "
+        f"date={datetime.date.today().isoformat()}",
+        "",
+    ]
     report = "\n".join(lines) + "\n"
     logger.info("\n" + report)
     path = os.environ.get("RFR_REPORT", "")

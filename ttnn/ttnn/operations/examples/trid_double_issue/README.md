@@ -189,7 +189,7 @@ best `trid_double_issue` depth. Cells are GB/s (same bytes in every cell, so the
 | **Helps:** 4 tiles per block | 28 636 → 26 236 ns, 36.6 → 40.0 GB/s **1.09×** (trid ×3) | 62.2 → 84.9 GB/s **1.36×** (trid ×3) | 16 717 → 12 171 ns, 62.7 → 86.2 GB/s **1.37×** (trid ×3) |
 | **Gain shrinks:** 8 tiles per block | 24 989 → 23 760 ns, 42.0 → 44.1 GB/s **1.05×** (trid ×2) | 85.1 → 99.4 GB/s **1.17×** (trid ×3) | 12 251 → 10 347 ns, 85.6 → 101.3 GB/s **1.18×** (trid ×3) |
 | **Gain shrinks:** 16 tiles per block | 24 181 → 23 472 ns, 43.4 → 44.7 GB/s **1.03×** (trid ×2; best base here is `ahead=2`; vs `ahead=3` 1.06×) | 97.8 → 108.8 GB/s **1.11×** (trid ×2) | 10 615 → 9 433 ns, 98.8 → 111.2 GB/s **1.13×** (trid ×2) |
-| **Does not help:** shallow ring vs tuned baseline, 4 tiles per block (`ahead=3` vs `trid ×2`) | 28 636 → 26 311 ns, 36.6 → 39.9 GB/s **1.09×** (trid ×2 ties ×3 and ×4 at this block) | 62.2 → 62.1 GB/s **1.00×** | 16 717 → 16 842 ns **0.99×** |
+| **Depends on the board:** shallow ring vs tuned baseline, 4 tiles per block (`ahead=3` vs `trid ×2`) | **Helps:** 28 636 → 26 311 ns, 36.6 → 39.9 GB/s **1.09×** (trid ×2 ties ×3 and ×4 at this block) | **Does not help:** 62.2 → 62.1 GB/s **1.00×** | **Does not help:** 16 717 → 16 842 ns **0.99×** |
 | **Helps:** L1-capped CB, 96 KB (1024-tile tensor) | not measured | 89.8 → 107.1 GB/s **1.19×** | not measured |
 | **Does not help:** L1 free to widen the block, 768 KB CB | not measured | 120.9 → 122.2 GB/s **1.01×** (trivial one-block loop 118.7, within 3%) | not measured |
 | Per Tensix core: 6 Tensix cores, 1 tile per block | 11 169 → 8 618 ns, 93.9 → 121.7 GB/s **1.30×** (`ahead=3` vs trid ×4) | 132.7 → 195.8 GB/s **1.48×** | not measured |

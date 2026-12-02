@@ -105,13 +105,8 @@ def test_width_split_rm_device_perf(device):
     trials = int(os.environ.get("WS_RM_TRIALS", "3"))
     ks_all = tuple(int(t) for t in os.environ.get("WS_RM_KS", ",".join(map(str, _KS))).split(","))
     gx, gy = grid_xy(device)
-    freq = chip_freq_mhz()
     lines = [
         "# width_split — Layout::ROW_MAJOR → TILE conversion, no combine: k column groups per tile-row",
-        "",
-        f"box={socket.gethostname()}  arch={arch_label(device)}  grid={gx}x{gy}  "
-        f"clock={f'{freq:.0f}' if freq else 'unknown'} MHz  N={trials} (median)  kernel-iters=1 (per-launch latency)  "
-        f"date={datetime.date.today().isoformat()}",
         "",
         "Interleaved DRAM ROW_MAJOR bf16 [32 R_t, W] in, interleaved DRAM TILE out. k = 1: whole tile-rows per "
         "Tensix core; k > 1: each tile-row split into k column groups (pieces of 2W/k bytes per stick). "
@@ -157,6 +152,14 @@ def test_width_split_rm_device_perf(device):
             f"{tmed['best']:.0f} -> {tmed['best_trim']:.0f} ({tmed['best'] / tmed['best_trim']:.2f}x) | "
             f"{tmed['k1'] / tmed['best_trim']:.2f}x |"
         )
+    # chip_freq_mhz reads the profiler log's header, which exists only after the first profiler read
+    freq = chip_freq_mhz()
+    lines[2:2] = [
+        f"box={socket.gethostname()}  arch={arch_label(device)}  grid={gx}x{gy}  "
+        f"clock={f'{freq:.0f}' if freq else 'unknown'} MHz  N={trials} (median)  kernel-iters=1 (per-launch latency)  "
+        f"date={datetime.date.today().isoformat()}",
+        "",
+    ]
     report = "\n".join(lines) + "\n"
     logger.info("\n" + report)
     path = os.environ.get("WS_RM_REPORT", "")

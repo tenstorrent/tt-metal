@@ -47,6 +47,7 @@ from tests.ttnn.unit_tests.operations.examples.perf_test_utils import (
     check_regime,
     grid_cores,
     interleaved_ns,
+    kind_on_cores,
     read_kernel_ns,
 )
 
@@ -215,6 +216,11 @@ def test_bank_stagger_device_perf(device):
 
 _REGIME_TRIALS = 5
 
+# Tensix cores each board's numbers were measured on. The shapes scale with the grid (`rows` tile-rows per Tensix
+# core on the whole grid), so a board of the same arch with another core count (BH 13x10, WH 8x7) runs a DRAM
+# contention nobody measured: there the regime is logged, not asserted.
+_REGIME_CORES = {"bh": (110, 120), "wh": (64,)}
+
 # (id, src, rows, chunk, lever variant, kind, measured)
 _REGIMES = [
     ("helps_stagger_ws_256B_1row", "ws", 1, 4, "stagger", "helps", {"bh": (1.32, 1.33), "wh": (1.28, 1.29)}),
@@ -238,6 +244,7 @@ def test_bank_stagger_regimes(device, regime):
     """none vs the lever, both checked bit-exact, then interleaved trials; verdict from check_regime."""
     rid, src, rows, chunk, lever_v, kind, measured = regime
     n, nb = grid_cores(device), num_dram_banks(device)
+    kind, note = kind_on_cores(device, kind, n, _REGIME_CORES)
     h, w = (TILE * rows * n, nb * TILE * chunk) if src == "ws" else (TILE * n, 512)
     torch_input, tt_input = _make_input(device, h, w, src)
     runners = {v: (lambda v=v: bank_stagger(tt_input, **VARIANTS[v], chunk_wt=chunk)) for v in ("none", lever_v)}
@@ -254,5 +261,5 @@ def test_bank_stagger_regimes(device, regime):
         kind,
         measured,
         measure,
-        detail=f"[{h}, {w}] {src}, {2 * TILE * chunk} B reads, none -> {lever_v} on {n} Tensix cores, {nb} banks",
+        detail=f"[{h}, {w}] {src}, {2 * TILE * chunk} B reads, none -> {lever_v} on {n} Tensix cores, {nb} banks{note}",
     )

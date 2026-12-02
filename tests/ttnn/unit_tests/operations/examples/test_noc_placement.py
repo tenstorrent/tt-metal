@@ -281,7 +281,7 @@ _NP_REGIMES = {
     ),
     # Whole grid, input in L1, writes to DRAM: the NoC1 write stream (277 GB/s) is below the DRAM ceiling,
     # and a quarter of it on NoC0 lifts it. BH 1.10x
-    "write_split_helps_grid_l1_to_dram_quarter": (
+    "write_split_grid_l1_to_dram_quarter": (
         None,
         16,
         _c(GRID, "noc0"),
@@ -291,7 +291,7 @@ _NP_REGIMES = {
         ((2048, 4096), 1, "l1", "dram"),
     ),
     # Whole grid, 32 MB DRAM -> DRAM: the unsplit copy is already at the DRAM ceiling (~390 GB/s). BH 1.01-1.02x
-    "write_split_flat_grid_dram_half": (
+    "write_split_grid_dram_half": (
         None,
         16,
         _c(GRID, "noc0"),
@@ -324,7 +324,7 @@ _NP_REGIMES = {
     # swap_columns=3: the 3 worker columns nearest the DRAM column next to bank 0 (queried from the device)
     # read on NoC1 / write on NoC0, the rest keep reads NoC0 / writes NoC1. Whole grid, 8 MB read+write stream,
     # 15 tiles per Tensix core: the usual pairing runs at 341 GB/s, below the DRAM ceiling. BH 1.15x
-    "swap3_helps_grid_8mb": (
+    "swap3_grid_8mb": (
         None,
         16,
         _c(GRID, "noc0"),
@@ -346,7 +346,7 @@ _NP_REGIMES = {
     ),
     # Same lever, whole grid, 34 MB read+write, 64 pages per barrier (the deep-issue form of the 34 MB copy;
     # at 16 pages per barrier the same copy only gains 1.03x). BH 1.07x
-    "swap3_helps_grid_34mb_block64": (
+    "swap3_grid_34mb_block64": (
         None,
         64,
         _c(GRID, "noc0"),
@@ -357,7 +357,7 @@ _NP_REGIMES = {
     ),
     # Same lever, whole grid, 176 MB read+write at 16 pages per barrier: the copy sits at the DRAM ceiling
     # (407 GB/s unswapped). BH 1.01x
-    "swap3_flat_grid_176mb": (
+    "swap3_grid_176mb": (
         None,
         16,
         _c(GRID, "noc0"),
@@ -367,7 +367,7 @@ _NP_REGIMES = {
         ((10752, 4096), 1, "dram", "dram"),
     ),
     # Same lever, whole grid, 34 MB read+write, 1 page per barrier: latency-bound. BH 1.00x
-    "swap3_flat_grid_34mb_block1": (
+    "swap3_grid_34mb_block1": (
         None,
         1,
         _c(GRID, "noc0"),

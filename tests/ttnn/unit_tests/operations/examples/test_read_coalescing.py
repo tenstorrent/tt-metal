@@ -33,9 +33,9 @@ from loguru import logger
 
 from tests.ttnn.unit_tests.operations.examples.perf_test_utils import (
     alternating_samples,
-    arch_key,
     check_regime,
     grid_cores,
+    kind_on_cores,
 )
 
 BLOCK_ROWS = 32
@@ -247,7 +247,7 @@ _REGIME_TRIALS = 7
 # Tensix cores each board's numbers were measured on. The shape scales with the grid (the same work per Tensix
 # core on (grid // banks) * banks Tensix cores), so a board of the same arch with another core count (BH 12x10 or
 # 13x10, WH 8x7) runs at a DRAM contention nobody measured: there the regime is logged, not asserted.
-_REGIME_CORES = {"bh": 104, "wh": 60}
+_REGIME_CORES = {"bh": (104,), "wh": (60,)}
 
 # (id, rows, chunk, baseline variant, lever variant, kind, measured)
 _REGIMES = [
@@ -286,11 +286,7 @@ def test_read_coalescing_regimes(device, regime):
     nb = num_dram_banks(device)
     n = (grid_cores(device) // nb) * nb
     h, w = BLOCK_ROWS * rows * n, nb * chunk
-    arch = arch_key(device)
-    note = ""
-    if arch in _REGIME_CORES and n != _REGIME_CORES[arch]:
-        kind = "measure"
-        note = f" | {arch} numbers were measured on {_REGIME_CORES[arch]} Tensix cores, not {n}: logged, not asserted"
+    kind, note = kind_on_cores(device, kind, n, _REGIME_CORES)
     torch_input, tt_input = _make_input(device, h, w)
     runners = {v: (lambda v=v: read_coalescing(tt_input, **VARIANTS[v], shard_width=chunk)) for v in (base_v, lever_v)}
     for v, run in runners.items():

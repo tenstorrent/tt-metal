@@ -128,7 +128,9 @@ same on width-sharded sources (1.28–1.29× at 256 B reads, 1.15–1.16× at 10
 
 *How measured:* `DEVICE KERNEL DURATION [ns]`, variants interleaved per trial, median of trials; every variant
 checked bit-exact first. Regimes: `test_bank_stagger_regimes` (shapes sized like the auto cases, 5 alternated
-trials per variant), asserted against the number measured on each architecture.
+trials per variant), asserted against the number measured on each architecture, on the Tensix-core counts it
+was measured on (BH 110 / 120, WH B0 64). The shapes scale with the grid, so on another count (BH 13×10, WH 8×7)
+the regime runs a DRAM contention nobody measured and is logged, not asserted.
 - **BH p300c:** `bh-qbge-09-special-dstoiljkovic-for-reservation-117054` (width-sharded, 2026-10-05) and
   `…-131852` (interleaved, 2026-10-13), 7 trials × 10 launches ([`report.md`](report.md)).
 - **BH p150b:** `test_bank_stagger_device_perf`, 5 trials × 10 launches, `kernel-iters=1`,
