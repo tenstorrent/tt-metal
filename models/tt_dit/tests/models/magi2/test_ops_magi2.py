@@ -419,3 +419,228 @@ def test_refiner_window_attention(mesh_device, latent, n_tail, blocks_per_shard,
 
     _check(f"refiner_window_attention[{name}]", out[:, rows], expected, pcc=ATTN_PCC, rmse=ATTN_RMSE,
            asserted=asserted, windows=len(windows), sp=sp, lowered=True)  # fmt: skip
+
+
+@ONE_CHIP
+def test_fused_experts_op_time(mesh_device):
+    """Timing of unified_routed_expert_moe (precise mode) at one device's MAGI-2 MoE shape: 3 local heads x 32 local
+    experts (96), 256 -> 1280 -> 256, swiglu7, x indexed by x_row_index, row-major output. Synchronized wall time per
+    call over several expert-count / row-count cases, to split the op's time into a fixed cost per expert and a cost
+    per routed row. Timing only (correctness: test_preview_moe_layer)."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2.layers_magi2 import hifi4
+
+    g_count, d, inter, n = 96, 256, 1280, 7232  # n: region rows per expert (the cond pass's all-gathered rows)
+    dev, rm = mesh_device, ttnn.ROW_MAJOR_LAYOUT
+    gen = torch.Generator().manual_seed(5)
+
+    def u32(t):
+        return ttnn.from_torch(t.to(torch.int32), dtype=ttnn.uint32, layout=rm, device=dev)
+
+    def weights(rows, cols):
+        return [ttnn.from_torch((torch.randn(1, rows, cols, generator=gen) / math.sqrt(rows)).bfloat16(),
+                                dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev) for _ in range(g_count)]  # fmt: skip
+
+    w_g, w_u, w_d = weights(d, inter), weights(d, inter), weights(inter, d)
+    x_rm = ttnn.from_torch(torch.randn(3 * n, d, generator=gen).bfloat16(), dtype=ttnn.bfloat16, layout=rm, device=dev)
+    idx_table = u32(torch.arange(g_count).view(1, g_count))
+    offsets = u32((torch.arange(g_count) * n).view(1, g_count))
+    x_row_index = u32(torch.randint(0, 3 * n, (1, g_count * n), generator=gen))
+    lofi = ttnn.init_device_compute_kernel_config(dev.arch(), math_fidelity=ttnn.MathFidelity.LoFi,
+                                                  fp32_dest_acc_en=False, packer_l1_acc=True)  # fmt: skip
+
+    # Op variants (env switches read at the call; part of the program cache key), each timed on every case below:
+    # the default, the down matmul as one K-block per grid column, the writer's output drain not deferred past the
+    # next chunk's weight feed, no prefetch of the next chunk's gate/up weights, neither (the tip's kernel).
+    # MAGI2_FUSED_OP_VARIANTS adds more ("name:ENV=1+ENV2=1,...").
+    variants = {
+        "": {},
+        " per-column down": {"UNIFIED_ROUTED_EXPERT_PER_COLUMN_DOWN": "1"},
+        " no pipe": {"UNIFIED_ROUTED_EXPERT_NO_PIPE": "1"},
+        " no prefetch": {"UNIFIED_ROUTED_EXPERT_NO_PREFETCH": "1"},
+        " neither": {"UNIFIED_ROUTED_EXPERT_NO_PIPE": "1", "UNIFIED_ROUTED_EXPERT_NO_PREFETCH": "1"},
+    }
+    for spec in filter(None, os.environ.get("MAGI2_FUSED_OP_VARIANTS", "").split(",")):
+        vname, envs = spec.split(":", 1)
+        variants[f" {vname}"] = dict(e.split("=", 1) for e in envs.split("+"))
+    same_w = ([w_g[0]] * g_count, [w_u[0]] * g_count, [w_d[0]] * g_count)  # every expert on expert 0's weights
+
+    def run(counts: list[int], cfg, env: dict | None = None, keep: bool = False, weights_=None):
+        c = u32(torch.tensor(counts).view(1, g_count))
+        wg, wu, wd = weights_ or (w_g, w_u, w_d)
+        env = env or {}
+        os.environ.update(env)
+
+        def call():
+            return ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
+                x_rm, offsets, c, idx_table, wg, wu, wd, n, compute_kernel_config=cfg,
+                activation=ttnn.RoutedExpertActivation.SwiGluOai, x_row_index=x_row_index, output_row_major=True,
+            )  # fmt: skip
+
+        try:
+            for _ in range(2):
+                ttnn.deallocate(call())
+            ttnn.synchronize_device(dev)
+            reps = 10
+            t0 = time.perf_counter()
+            for _ in range(reps):
+                ttnn.deallocate(call())
+            ttnn.synchronize_device(dev)
+            ms = 1000 * (time.perf_counter() - t0) / reps
+            out = ttnn.to_torch(call()).float().view(g_count, n, d) if keep else None
+        finally:
+            for k in env:
+                os.environ.pop(k, None)
+        ttnn.deallocate(c)
+        return (ms, out) if keep else ms
+
+    # Every variant against the default on the same input, valid rows only (the rest of each expert region is never
+    # written): uniform 169-row experts, and a skewed mix with multi-chunk and empty experts.
+    result = {}
+    for check_name, counts_check in {"uniform": [169] * 96,
+                                     "skewed": [3000, 0, 1500, 800, 0] + [120, 7, 0, 333] * 22 + [64, 65, 1]}.items():  # fmt: skip
+        _, ref = run(counts_check, hifi4(dev), keep=True)
+        rows = torch.cat([ref[e, :k].flatten() for e, k in enumerate(counts_check)])
+        assert torch.isfinite(rows).all()
+        for vname, env in list(variants.items())[1:]:
+            _, out = run(counts_check, hifi4(dev), env=env, keep=True)
+            other = torch.cat([out[e, :k].flatten() for e, k in enumerate(counts_check)])
+            pcc = float(torch.corrcoef(torch.stack([rows.double(), other.double()]))[0, 1])
+            max_diff = float((rows - other).abs().max())
+            logger.info(f"{check_name}: default vs{vname}: PCC {pcc:.7f}, max |diff| {max_diff:.3e}")
+            result[f"{check_name} default vs{vname} pcc"] = round(pcc, 7)
+            result[f"{check_name} default vs{vname} max_diff"] = max_diff
+            assert pcc >= 0.99999, (check_name, vname, pcc, max_diff)
+
+    for vname, env in variants.items():
+        result[f"96x169 same weights{vname}"] = round(run([169] * 96, hifi4(dev), env=env, weights_=same_w), 3)
+
+    cases = {
+        "96x169 (cond mean)": [169] * 96,
+        "96x338 (CFG mean)": [338] * 96,
+        "96x32": [32] * 96,
+        "96x1": [1] * 96,
+        "48x338 + 48 empty": [338] * 48 + [0] * 48,
+        "24x338 + 72 empty": [338] * 24 + [0] * 72,
+        "12x1352 + 84 empty": [1352] * 12 + [0] * 84,
+        "1x7200 + 95 empty": [7200] + [0] * 95,
+        "all empty": [0] * 96,
+        "skewed (3000, 1500, 800, 93x120)": [3000, 1500, 800] + [120] * 93,
+    }
+    for name, counts in cases.items():
+        for vname, env in variants.items():
+            result[f"{name}{vname}"] = round(run(counts, hifi4(dev), env=env), 3)
+        logger.info(f"FUSED OP TIME {name} ({sum(counts)} rows): "
+                    + ", ".join(f"{result[name + v]} ms{v or ' default'}" for v in variants))  # fmt: skip
+    try:
+        result["96x169 LoFi bf16-dest"] = round(run([169] * 96, lofi), 3)
+    except Exception as e:  # noqa: BLE001
+        result["96x169 LoFi bf16-dest"] = f"{type(e).__name__}: {e}"[:200]
+    logger.info(f"FUSED OP TIMES {json.dumps(result)}")
+    _record(name="fused_experts_op_time", **result)
+
+
+def _profiler_zones(path: str) -> tuple[float, dict]:
+    """The newest run's device-profiler zones in profile_log_device.csv: (MHz, {(core_x, core_y, risc): [(name, start
+    cycle, end cycle), ...]})."""
+    import csv
+
+    with open(path) as f:
+        first = f.readline()
+        mhz = float(first.split("CHIP_FREQ[MHz]:")[1].split(",")[0]) if "CHIP_FREQ" in first else 1350.0
+        rows = list(csv.reader(f))
+    head = [h.strip() for h in rows[0]]
+    col = {name: head.index(name) for name in head}
+    t_col = next(i for i, h in enumerate(head) if h.startswith("time["))
+    run_col = col.get("run host ID", col.get("run ID"))
+    body = [r for r in rows[1:] if len(r) == len(head)]
+    if run_col is not None:
+        last = max(int(r[run_col]) for r in body)
+        body = [r for r in body if int(r[run_col]) == last]
+    open_zones, zones = {}, {}
+    for r in sorted(body, key=lambda r: int(r[t_col])):
+        name, kind = r[col["zone name"]].strip(), r[col["type"]].strip()
+        key = (int(r[col["core_x"]]), int(r[col["core_y"]]), r[col["RISC processor type"]].strip())
+        if kind == "ZONE_START":
+            open_zones.setdefault((key, name), []).append(int(r[t_col]))
+        elif kind == "ZONE_END" and open_zones.get((key, name)):
+            zones.setdefault(key, []).append((name, open_zones[(key, name)].pop(), int(r[t_col])))
+    return mhz, zones
+
+
+@ONE_CHIP
+def test_fused_experts_op_zones(mesh_device):
+    """With TT_METAL_DEVICE_PROFILER=1: device-profiler zones of the fused routed-expert op (precise mode, the MAGI-2
+    shape of test_fused_experts_op_time) on 6 experts x 169 rows (the rest empty), for the default kernel and the
+    tip's ("neither": no output pipelining, no gate/up prefetch): per zone and RISC the mean duration over cores and
+    chunks, and the zone timeline of one weight-sender core and one receiver core in its column."""
+    if os.environ.get("TT_METAL_DEVICE_PROFILER") != "1":
+        pytest.skip("needs TT_METAL_DEVICE_PROFILER=1")
+
+    from models.tt_dit.models.transformers.magi2.layers_magi2 import hifi4
+
+    g_count, d, inter, n = 96, 256, 1280, 7232
+    dev, rm = mesh_device, ttnn.ROW_MAJOR_LAYOUT
+    gen = torch.Generator().manual_seed(5)
+
+    def u32(t):
+        return ttnn.from_torch(t.to(torch.int32), dtype=ttnn.uint32, layout=rm, device=dev)
+
+    def weights(rows, cols):
+        return [ttnn.from_torch((torch.randn(1, rows, cols, generator=gen) / math.sqrt(rows)).bfloat16(),
+                                dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev) for _ in range(g_count)]  # fmt: skip
+
+    w_g, w_u, w_d = weights(d, inter), weights(d, inter), weights(inter, d)
+    x_rm = ttnn.from_torch(torch.randn(3 * n, d, generator=gen).bfloat16(), dtype=ttnn.bfloat16, layout=rm, device=dev)
+    idx_table = u32(torch.arange(g_count).view(1, g_count))
+    offsets = u32((torch.arange(g_count) * n).view(1, g_count))
+    x_row_index = u32(torch.randint(0, 3 * n, (1, g_count * n), generator=gen))
+    counts = u32(torch.tensor([169] * 6 + [0] * (g_count - 6)).view(1, g_count))
+
+    roots = {os.getcwd(), os.environ.get("TT_METAL_HOME", os.getcwd())}
+    variants = {"default": {}, "neither": {"UNIFIED_ROUTED_EXPERT_NO_PIPE": "1", "UNIFIED_ROUTED_EXPERT_NO_PREFETCH": "1"}}
+    result = {}
+    for vname, env in variants.items():
+        os.environ.update(env)
+        try:
+            for _ in range(2):
+                ttnn.deallocate(ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
+                    x_rm, offsets, counts, idx_table, w_g, w_u, w_d, n, compute_kernel_config=hifi4(dev),
+                    activation=ttnn.RoutedExpertActivation.SwiGluOai, x_row_index=x_row_index, output_row_major=True))  # fmt: skip
+                ttnn.synchronize_device(dev)
+                ttnn.ReadDeviceProfiler(dev)
+        finally:
+            for k in env:
+                os.environ.pop(k, None)
+        # os.walk, not glob: the log sits in the hidden generated/profiler/.logs, which ** skips
+        dirs = [os.path.join(r, "generated", "profiler") for r in roots] + [os.environ.get("TT_METAL_PROFILER_DIR", "")]
+        paths = sorted({os.path.join(w, f) for dd in dirs if dd and os.path.isdir(dd) for w, _, fs in os.walk(dd)
+                        for f in fs if f == "profile_log_device.csv"}, key=os.path.getmtime)  # fmt: skip
+        assert paths, "no profile_log_device.csv"
+        mhz, zones = _profiler_zones(paths[-1])
+        us = lambda c: round(c / mhz, 2)  # noqa: E731
+        starts = [s for zs in zones.values() for _, s, _ in zs]
+        t0 = min(starts) if starts else 0
+        ends = [e for zs in zones.values() for _, _, e in zs]
+        stats = {}
+        for (x, y, risc), zs in zones.items():
+            for name, s, e in zs:
+                stats.setdefault(f"{risc}/{name}", []).append(e - s)
+        summary = {k: {"n": len(v), "mean_us": us(sum(v) / len(v)), "max_us": us(max(v))} for k, v in sorted(stats.items())}
+        senders = sorted({(x, y) for (x, y, r), zs in zones.items() if any(z[0] == "R-mcdone" for z in zs)})
+        receivers = sorted({(x, y) for (x, y, r), zs in zones.items() if any(z[0] == "R-in1valid" for z in zs)})
+        timelines = {}
+        if senders:
+            sx, sy = senders[min(1, len(senders) - 1)]
+            same_col = [c for c in receivers if c[0] == sx] or receivers
+            for core in [(sx, sy)] + same_col[-1:]:
+                for (x, y, risc), zs in sorted(zones.items()):
+                    if (x, y) == core:
+                        timelines[f"{x},{y} {risc}"] = [(nm, us(s - t0), us(e - s)) for nm, s, e in sorted(zs, key=lambda z: z[1])][:40]  # fmt: skip
+        result[vname] = {"span_us": us(max(ends) - t0) if ends else None, "zones": summary,
+                         "senders": len(senders), "receivers": len(receivers)}  # fmt: skip
+        logger.info(f"FUSED OP ZONES {vname}: {json.dumps(result[vname])}")
+        for k, v in timelines.items():
+            logger.info(f"FUSED OP TIMELINE {vname} {k}: {v}")
+    _record(name="fused_experts_op_zones", **result)
