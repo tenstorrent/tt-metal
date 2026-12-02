@@ -353,6 +353,8 @@ The kernel comments claiming `AlignedPageSize` "may be stale on program cache hi
   RTA 0 of each own kernel is the tensor address, which becomes the tensor binding. Reader RTA 7 is emitted (`rm_interleaved…cpp:167-175`) but never read, so it has no kernel-side name (Misc anomalies).
 
   `id_per_dim` is already copied to a local array (`writer:48-54`, `strided:37-43`), so the block is only read, which fits array or vararg by-value access.
+
+  **Port-time addendum (2026-12-02): the strided writer over-reads its block on rank 1.** It reads `rev_stride[1]` after every stick, and with `num_dims == 1` that is one word past the 4-word block. The value is dead there, because a rank-1 tensor has a single stick. An `ArgArrayView` index would trip its `ASSERT(index < N)` under Watcher, so the port keeps the legacy pointer walk over the array's storage. `METAL2_PORT_REPORT.md` has the details.
 - **Anything else the porter needs:**
   - **Already part-modernized.** The kernels are on Device 2.0, and #63943 pre-cleared the Metal 2.0 blockers: the local `id_per_dim` copy, the conditional `cb_out`, and the clean RMSharded address RTA. The port is a binding-layer change, not an idiom rewrite.
   - **Keep the pool convenience include.** `experimental::CB` comes from `ttnn/cpp/ttnn/operations/pool/device/kernels/experimental_device_api.hpp:24`. That header is also the kernels' only include of `api/dataflow/noc.h` / `endpoints.h` (`:14-15`); `dataflow_api.h` does not include them directly. Swapping `experimental::CB` for `DataflowBuffer` therefore does not make the include unused.
@@ -445,7 +447,7 @@ The kernel comments claiming `AlignedPageSize` "may be stale on program cache hi
 - **RMSharded misplaces a block-sharded input whose shard row is not 16 B-aligned.** This is a legacy bug, and the port preserves it.
   - The case: bf16 width 66 on a 2×2 block grid, so each shard row is 33 elements (66 B), with an L1 output.
   - Every one of the 64 written rows comes back wrong (64/128 rows right, all of them untouched rows). The second core column's 33 values land one element early.
-  - The likely cause is that core's `dst_page_offset` of 66 B, which is not 16 B-aligned while its source entry is. This is inferred, not traced.
+  - The cause is that core's `dst_page_offset` of 66 B, which is not 16 B-aligned while its source entry is. Watcher confirmed it during the port's baseline (2026-12-02): with `TT_METAL_WATCHER=10`, the legacy writer aborts on that case with "BRISC using noc1 tried to unicast write 66 bytes from local L1[0x17f600] to Tensix core w/ virtual coords 1-5 L1[addr=0x0017f502] (invalid address alignment in NOC transaction)".
   - The A/B in Result found it; the result is identical with and without the third argument.
 
 ## Per-factory attribution
