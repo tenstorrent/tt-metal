@@ -21,7 +21,7 @@
 #include <fmt/format.h>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-umd/chip_helpers/sysmem_buffer.hpp>
+#include <tt-umd/system_memory/sysmem_buffer.hpp>
 #include <tt-umd/cluster_descriptor.hpp>
 #include <tt-umd/driver_atomics.hpp>
 #include <tt-umd/io_window/io_window.hpp>
