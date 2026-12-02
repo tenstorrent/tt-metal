@@ -427,3 +427,29 @@ Order message id 2483 (06:13 PST) came first in this run.
   standing user step (`ttp notify --step credential`, check: `git -C <root> ls-remote origin ltx-rt`).
 - "Next step on wake" above is unchanged. If ssh is still down after tl is read: put the push in
   an `on_pass_cmd` behind that check (worker-waits.md), with the `landed:` and sulphur notes.
+
+## State 10:30 PST (run 4228)
+
+- Woke before the wait was over again (job 230 place 1, job 231 place 2 behind quad's job 229, which ends about 10:42 PST).
+- New: `tt-project/t1143/fin1143.sh` (root commit ce83e0b006f9), started as `ttp detach t1143-fin` in run 4228
+  (rc `tt-project/state/runs/4228/t1143-fin.rc`). It waits on `wait1143.sh tl e2`, then writes
+  `/home/smarton/fasth3/private/full-steps/DIGEST-fin.txt`: per label (v1nm025.t, h3.d, v1nm025, v1nm025.d) the tree,
+  load switches, `applied`, render_s and median step_s; the measures of all a/d/t clips; pairs t against d and a on both
+  scenes; `--method`, `--table`, `--page`; TABLE.txt; the new crops and clips. Marker `tt-project/t1143/fin.done` (0 = all steps ran).
+- GitHub ssh from blx04 still fails at 10:28 PST (user step filed by run 4226). No push is possible until it works.
+
+## Next step on wake (replaces the list above)
+
+1. Read `DIGEST-fin.txt` once. tl (label v1nm025.t): the load row must show no MM switch in `switches` and `applied`
+   with pins off and HiFi2 for the three matmuls; rootdir tree-4e1ea29b1714. Look at the t crops (frames 120, 216)
+   beside arm d's. `ttp notify` clip paths first. Device seconds: before = arm a job 164 (103.6 / 97.8 s render,
+   1.786 / 1.82 s a step), after = the t rows.
+2. e2 (label h3.d): judge A-D against E by RULE.txt (never rewrite it), write seen.json entries, rerun
+   `post1143.py --table` and `--page` (through fasth3-cpu from /home/smarton/fasth3/data/t1143/tmp, python -I).
+3. Landing: `timeout 25 git ls-remote origin ltx-rt` must work. Then `git fetch origin ltx-rt`; if it moved from
+   e50d1a29a6a1, rebase the -land branch, rerun the test, `ttp checks --target origin/ltx-rt` and the ponytail lane;
+   else copy `tt-project/state/runs/4218/ponytail.json` to `$TTP_RUN_DIR` and `ttp push --detach` from the worktree on
+   the -land branch (head 4e1ea29b1714). Then `ttp note "landed: <sha> ..."`, the note to sulphur (commit, the four
+   switches it may drop for v1n, v1nm, v1nm025, device seconds before and after, the to_qkv result).
+   If ssh is still down: hand off `waiting` on `git -C /home/smarton/fasth3/tt-metal ls-remote origin ltx-rt` with the readings delivered.
+4. `ttp obligation receipt o426` and o439 with the evidence; follow-up `continue:` for the 6 s step-cache pairs.
