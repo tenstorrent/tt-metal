@@ -103,23 +103,16 @@ def measure_determinism(
         del first  # dropped, not freed: it may be the caller's buffer
 
         # 1. eager runs, back to back; an output whose metadata changed is reported once and not compared again
-        changed, last = set(), None
+        compared, last = list(range(len(reference))), None
         for run in range(1, runs):
             out = _tensors(step())
-            if len(out) != len(reference):
-                mismatches.append(
-                    Mismatch(_EAGER, "outputs", (), f"run {run} returned {len(out)} tensors, run 0 {len(reference)}")
-                )
+            found, compared = _metadata_changes(_EAGER, f"run {run}", names, metadata, out, compared)
+            mismatches += found
+            if not compared:
                 break
-            for i, (want, tensor) in enumerate(zip(metadata, out)):
-                if i in changed:
-                    continue
-                if change := _metadata_change(want, tensor, f"run {run}"):
-                    changed.add(i)
-                    mismatches.append(Mismatch(_EAGER, names[i], (), change))
-                    continue
+            for i in compared:
                 markers[_EAGER, i] = merge_device_mismatch_markers(
-                    markers.get((_EAGER, i)), device_mismatch_marker(reference[i], tensor)
+                    markers.get((_EAGER, i)), device_mismatch_marker(reference[i], out[i])
                 )
             last = (run, out)  # drops the previous run: work reusing its memory runs after the queued compare (one CQ)
         # Read the eager markers now: the trace phase may overwrite a returned in-place buffer, which the eager
@@ -129,19 +122,11 @@ def measure_determinism(
 
         # 2. trace replays, each copied into a snapshot allocated before the capture
         copies = [[ttnn.allocate_tensor_on_device(x.spec, device) for x in reference] for _ in range(runs)]  # in DRAM
-        compared = [i for i in range(len(reference)) if i not in changed]
         with (traced or (lambda: TracedStep(device, step)))() as t:
             t.capture()
             out = _tensors(t.output)
-            if len(out) != len(reference):
-                mismatches.append(
-                    Mismatch(_TRACED, "outputs", (), f"the trace returned {len(out)} tensors, run 0 {len(reference)}")
-                )
-                compared = []
-            for i in list(compared):
-                if change := _metadata_change(metadata[i], out[i], "the trace"):
-                    compared.remove(i)
-                    mismatches.append(Mismatch(_TRACED, names[i], (), change))
+            found, compared = _metadata_changes(_TRACED, "the trace", names, metadata, out, compared)
+            mismatches += found
             for copy in copies:  # one CQ: each copy runs after its replay, before the next
                 t.replay(sync=False)
                 for i in compared:
@@ -157,6 +142,7 @@ def measure_determinism(
         mismatches += _report(_TRACED, names, markers, lambda i: (reference[i], copies[0][i], None))
         return Determinism(name, tuple(mismatches))
     finally:
+        first = out = last = None  # dropped, not freed; also when a traceback keeps this frame alive
         drain(device)
         free([reference, copies, list(markers.values())])  # the helper's own tensors only
 
@@ -210,13 +196,22 @@ def _metadata(tensor):
     }
 
 
-def _metadata_change(want, tensor, where):
-    """'<where> has <field> <value>, run 0 <value>' for the first field that differs from run 0, else None."""
-    got = _metadata(tensor)
-    for field, value in want.items():
-        if got[field] != value:
-            return f"{where} has {field} {got[field]}, run 0 {value}"
-    return None
+def _metadata_changes(comparison, where, names, metadata, out, compared):
+    """Mismatches for a run whose output count, or an output's metadata, differs from run 0, and the outputs of
+    `compared` that can still be compared (none after a count change)."""
+    if len(out) != len(metadata):
+        return [Mismatch(comparison, "outputs", (), f"{where} returned {len(out)} tensors, run 0 {len(metadata)}")], []
+    found, kept = [], []
+    for i in compared:
+        got = _metadata(out[i])
+        field = next((f for f, value in metadata[i].items() if got[f] != value), None)
+        if field is None:
+            kept.append(i)
+        else:
+            found.append(
+                Mismatch(comparison, names[i], (), f"{where} has {field} {got[field]}, run 0 {metadata[i][field]}")
+            )
+    return found, kept
 
 
 def _report(comparison, names, markers, pair):
@@ -236,21 +231,29 @@ def _report(comparison, names, markers, pair):
 
 def _chip_diff(reference, actual, label, chips):
     """Per chip that differed: elements that differ in the last compared run and the largest absolute difference."""
+    where = f" in {label}" if label else ""
+    return "; ".join(
+        f"chip {chip}: equal{where}; differed in an earlier one"
+        if diff is None
+        else f"chip {chip}: {diff[0]}/{diff[1]} elements differ{where}, max |diff| {diff[2]:.1e}"
+        for chip, diff in _chip_differences(reference, actual, chips).items()
+    )
+
+
+def _chip_differences(reference, actual, chips=None):
+    """{chip: None when equal, else (differing elements, elements, max |diff|)} for `chips` (default: all), read back
+    to the host."""
     want = ttnn.get_device_tensors(ttnn.from_device(reference))
     got = ttnn.get_device_tensors(ttnn.from_device(actual))
-    where = f" in {label}" if label else ""
-    lines = []
-    for chip in chips:
+    result = {}
+    for chip in range(len(want)) if chips is None else chips:
         a, b = ttnn.to_torch(want[chip]), ttnn.to_torch(got[chip])
         if torch.equal(a, b):
-            lines.append(f"chip {chip}: equal{where}; differed in an earlier one")
-            continue
-        differs = a != b
-        lines.append(
-            f"chip {chip}: {int(differs.sum())}/{differs.numel()} elements differ{where}, "
-            f"max |diff| {(a.float() - b.float()).abs().max().item():.1e}"
-        )
-    return "; ".join(lines)
+            result[chip] = None
+        else:
+            differs = a != b
+            result[chip] = (int(differs.sum()), differs.numel(), (a.float() - b.float()).abs().max().item())
+    return result
 
 
 def deterministic_input(*shape, seed=0, scale=1.0, offset=0.0, dtype=torch.bfloat16):
@@ -296,17 +299,10 @@ def device_mismatch_marker_is_set(marker):
 
 def mismatch_report(names, references, outputs):
     """Per-chip host diff of the outputs that came apart, for the failure message only."""
-    lines = []
-    for name, reference, output in zip(names, references, outputs, strict=True):
-        pairs = zip(
-            ttnn.get_device_tensors(ttnn.from_device(reference)), ttnn.get_device_tensors(ttnn.from_device(output))
-        )
-        for chip, (want, got) in enumerate(pairs):
-            want, got = ttnn.to_torch(want), ttnn.to_torch(got)
-            if not torch.equal(want, got):
-                differs = want != got
-                lines.append(
-                    f"{name} chip {chip}: {int(differs.sum())}/{differs.numel()} elements differ, "
-                    f"max |diff| {(want.float() - got.float()).abs().max().item():.6e}"
-                )
+    lines = [
+        f"{name} chip {chip}: {diff[0]}/{diff[1]} elements differ, max |diff| {diff[2]:.6e}"
+        for name, reference, output in zip(names, references, outputs, strict=True)
+        for chip, diff in _chip_differences(reference, output).items()
+        if diff is not None
+    ]
     return "\n".join(lines) or "the marker was set but the last outputs match their references"

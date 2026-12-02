@@ -50,15 +50,44 @@ def test_deterministic_op_passes_and_frees(device):
     assert_deterministic(device, lambda: [ttnn.add(x, x), ttnn.multiply(x, x)], name="add and multiply")
 
 
+def _l1_allocated(device):
+    return ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_allocated_per_bank
+
+
 def test_l1_output_is_snapshotted_in_dram(device):
     x = _tile(device, torch.randn(64, 64))
-    step = lambda: ttnn.add(x, x, memory_config=ttnn.L1_MEMORY_CONFIG)
+    baseline = _l1_allocated(device)
+    one_output = ttnn.add(x, x, memory_config=ttnn.L1_MEMORY_CONFIG)
+    output_bytes = _l1_allocated(device) - baseline
+    del one_output
+    l1_during = []
+
+    def step():  # records L1 use at every call, including the captured one, after the replay snapshots exist
+        out = ttnn.add(x, x, memory_config=ttnn.L1_MEMORY_CONFIG)
+        l1_during.append(_l1_allocated(device) - baseline)
+        return out
+
     assert measure_determinism(device, step, name="add in L1").ok
-    l1 = ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_allocated_per_bank
-    dram = _dram_allocated(device)
-    assert measure_determinism(device, step, name="add in L1").ok
-    assert ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_allocated_per_bank == l1
-    assert _dram_allocated(device) == dram
+    # at most this run's and the previous run's outputs and the trace's: 21 snapshots in L1 would show
+    assert max(l1_during) <= 3 * output_bytes, f"L1 grew by {max(l1_during)} B, one output is {output_bytes} B"
+    assert _l1_allocated(device) == baseline
+
+
+def test_an_exception_from_the_step_propagates_and_frees(device, expect_error):
+    x = _tile(device, torch.randn(64, 64))
+    assert measure_determinism(device, lambda: ttnn.add(x, x), name="add").ok  # compiles
+    dram, l1 = _dram_allocated(device), _l1_allocated(device)
+    calls = []
+
+    def step():
+        calls.append(None)
+        if len(calls) == 4:
+            raise RuntimeError("step failed on run 3")
+        return ttnn.add(x, x)
+
+    with expect_error(RuntimeError, "step failed on run 3"):
+        measure_determinism(device, step, name="raises")
+    assert (_dram_allocated(device), _l1_allocated(device)) == (dram, l1)
 
 
 def test_in_place_increment_fails_every_comparison(device):
