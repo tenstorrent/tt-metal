@@ -106,7 +106,7 @@ Alley windows (fixed positions, the camera pushes in so nothing is static): plan
 - blx04 disk gate: since about 04:40 PST every FastH3 submit is refused (`fasth3-blx04-disk`: data folder 1166 G,
   limit 1150). Queued jobs are not affected (job 152 = arm B stays). Chain d retries its submit 40 times (to about
   05:40 PST), then ends refused; gates a2 and c follow with their own 40 tries. High notify sent to the coordinator at
-  04:55 PST. Our folder is 7 G (6 G the jit copy, needed). t1060/dit_cache is read by tasks 1124, 1122: not ours to
+  04:47 PST. Our folder is 7 G (6 G the jit copy, needed). t1060/dit_cache is read by tasks 1124, 1122: not ours to
   delete. On wake: `tt-project/harness/bin/fasth3-blx04-disk; echo $?`; if a chain ended refused (d.state last line
   `refused` and its detach .rc present), relaunch it through gate1143.sh under a new name (d2, a3, c2) once the gate
   passes.
