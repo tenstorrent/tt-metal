@@ -9,6 +9,10 @@ A clip is a plan token <case>-10-f<forwards>-<arm>-s<seed>, its name <label>-<to
            e  Euler, the tree's default sampler, shift 12 / 3
            l  MINIMAX_H3_SAMPLER=lcm: ComfyUI's sample_lcm, the 10Eros-Max card's v1.0 sampler
            g  Euler on FastVideo's 8-Step V2 list: t = .999 .874 ... .125, shift 10 video / 3 audio (8 forwards only)
+         proof arms (part c), from the same start noise as e:
+           t  the tree's defaults: nothing set on the request (for the 10Eros-Max low-step file: Sol-Attn sparse forwards)
+           k  the card's two passes, full attention: LCM, all forwards at 896x512 (MINIMAX_H3_LOWRES_STEPS=<forwards>,
+              scale 2/3), the learned latent upscaler (loaded by run1125.sh), 3 LCM refine forwards at denoise 0.3
 The start noise depends only on the seed and the clip's shape: its sha256 is in each record, so the arms of a seed
 are proven to start from the same noise. Each record carries what ran: the sampler the tree chose, both sigma lists,
 the dense flag of every forward, the seconds of each forward and section as the job has them (no timing run).
@@ -76,23 +80,29 @@ TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096
 LADDER = tuple(sorted(set(TREE_4X8) | set(range(20480, 70000, 2048)) | {76800, 77824, 120320}))
 SOL_KEYS = ("H3_SOL_ATTN", "H3_SOL_TAU", "H3_SOL_DENSE_STEPS", "H3_SOL_POOLED", "H3_SOL_DENSE_JOB", "H3_SOL_COUNT_LOWRES",
             "MINIMAX_H3_LOWRES_STEPS", "MINIMAX_H3_LOWRES_SCALE", "MINIMAX_H3_SDPA_MM_FIDELITY", "MINIMAX_H3_STEP_CACHE",
-            "MINIMAX_H3_ADALN_PRECOMPUTE", "MINIMAX_H3_PROMPT_REUSE", "MINIMAX_H3_SAMPLER")
+            "MINIMAX_H3_ADALN_PRECOMPUTE", "MINIMAX_H3_PROMPT_REUSE", "MINIMAX_H3_SAMPLER", "MINIMAX_H3_REFINE_STEPS",
+            "MINIMAX_H3_REFINE_DENOISE", "MINIMAX_H3_LOWRES_UPSCALE")
 DENSE = {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"}
 ARMS = {
     "e": {"env": dict(DENSE), "sinks": None},
     "l": {"env": {**DENSE, "MINIMAX_H3_SAMPLER": "lcm"}, "sinks": None},
     "g": {"env": dict(DENSE), "sinks": None},
     "c": {"env": {**DENSE, "MINIMAX_H3_SAMPLER": "lcm"}, "sinks": None},
+    "t": {"env": {}, "sinks": None},  # the tree's defaults
+    "k": {"env": {"H3_SOL_ATTN": "0", "MINIMAX_H3_SAMPLER": "lcm", "MINIMAX_H3_LOWRES_SCALE": "2/3", "MINIMAX_H3_REFINE_STEPS": "3",
+                  "MINIMAX_H3_LOWRES_UPSCALE": "learned"}, "sinks": None},  # + MINIMAX_H3_LOWRES_STEPS = the clip's forwards
 }
+REFINE, CARD_LATENT = 3, "32x56"
+KIND = {"t": "tree", "k": "two-pass"}  # what compiles apart from the dense arms
 DMD_T = (0.999, 0.874, 0.749, 0.624, 0.500, 0.375, 0.250, 0.125)  # FastVideo docs/inference/fasth3-distilled.md:110-114
 DMD_SHIFT = (10.0, 3.0)
 FILES = {"v1t": policy.EROS_MAX_V1_TURBO, "m025": policy.EROS_MAX_V1_TURBO_MYSTIC_025}
 DENSE_ARMS = ("e", "l", "g", "c")
-LCM_ARMS = ("l", "c")
+LCM_ARMS = ("l", "c", "k")
 WIDTH, HEIGHT = 1344, 768
 KEEP = ("packed sequence", "adaLN tables", "program cache misses", "denoise breakdown", "VAE decode profile", "attention: ",
         "anchors=", "keyframe", "prompt encode", "ignored", "T1125", "low-res", "lowres", "LoFi", "fidelity", "hyperflow",
-        "turbo adapter", "step cache", "skipped")
+        "turbo adapter", "step cache", "skipped", "refine pass", "learned latent upscale")
 
 
 def _term(signum, frame):
@@ -139,13 +149,14 @@ def _ref_rows(path, stream, patch_size):
 
 
 def clip_of(token):
-    m = re.fullmatch(r"(ex1|ex4|ex4i|c4r|ex4r)-(10|r)-f(\d+)-([elgc])-s(\d+)", token)
+    m = re.fullmatch(r"(ex1|ex4|ex4i|c4r|ex4r)-(10|r)-f(\d+)-([elgctk])-s(\d+)", token)
     assert m, f"plan token {token!r}"
     case, forwards, arm, seed = m.group(1), int(m.group(3)), m.group(4), int(m.group(5))
     assert arm in ARMS, f"token {token}: no arm {arm!r}"
     assert arm != "g" or forwards == len(DMD_T), f"token {token}: arm g is the 8-forward list"
     assert (case in REF_CASES) == (m.group(2) == "r") == TWINS, f"token {token}: reference twins run under the .r labels only"
     assert arm != "c" or TWINS, f"token {token}: arm c needs a reference"
+    assert arm not in KIND or not TWINS, f"token {token}: the proof arms run under the model's own label"
     if TWINS:
         prompt, frames, ref, image = REF_CASES[case]
         return {"name": f"{LABEL}-{token}", "token": token, "case": case, "dur": None, "frames": frames, "forwards": forwards,
@@ -231,6 +242,7 @@ def test_t1125(mesh_device):
         "sol_default_on": {k: v for k, v in policy.SOL_DEFAULT_ON.items()}, "sol_default_on_text": dict(policy.SOL_DEFAULT_ON_TEXT),
         "lowres_defaults": [[str(k[0])[:12], *k[1:], *v] for k, v in pm.LOWRES_DEFAULTS.items()],
         "video_shift": pipeline.video_shift, "audio_shift": pipeline.audio_shift, "host": _host(),
+        "latent_upscaler": os.environ.get("MINIMAX_H3_LOWRES_UPSCALER"), "latent_upscaler_loaded": getattr(pipeline, "_latent_upscaler", None) is not None,
     })
     logger.info(f"T1125 load {load_s} s, weights {str(weights)[:12]}, preset {preset}, requested sol {requested}")
     if TREE:
@@ -348,7 +360,8 @@ def test_t1125(mesh_device):
         return False
 
     def render(c):
-        name, forwards, arm = c["name"], c["forwards"], ARMS[c["mode"]]
+        name, forwards, arm, mode = c["name"], c["forwards"], ARMS[c["mode"]], c["mode"]
+        env = {**arm["env"], **({"MINIMAX_H3_LOWRES_STEPS": str(forwards)} if mode == "k" else {})}
         steps, marks, lines = [], {}, []
 
         def on_event(event):
@@ -364,7 +377,7 @@ def test_t1125(mesh_device):
         keys = {k: Image.open(f).convert("RGB") for k, f in c["files"].items()}
         for k in SOL_KEYS:
             os.environ.pop(k, None)
-        os.environ.update(arm["env"])
+        os.environ.update(env)
         os.environ.update(JOB_ENV)
         presets0 = policy.SOL_PRESETS
         if arm.get("sinks") is not None:
@@ -392,7 +405,7 @@ def test_t1125(mesh_device):
                 lofi = bool(pipeline._ring_matmul_lofi("image" if keys else "text", pm.video_latent_num_frames(c["frames"])))
             except Exception as e:
                 lofi = f"unknown: {type(e).__name__}"
-            for k in arm["env"]:
+            for k in env:
                 os.environ.pop(k, None)
             os.environ.update(JOB_ENV)
             policy.SOL_PRESETS = presets0
@@ -400,16 +413,20 @@ def test_t1125(mesh_device):
         flags, first = req.get("dense_steps", []), req.get("first_stage", [])
         low = next((re.search(r"low-res first stage: (\d+) of (\d+) forwards at latent (\d+x\d+)", x) for x in lines if "low-res first stage" in x), None)
         n_low = int(low.group(1)) if low else 0
+        refine = next((re.search(r"refine pass: (\d+) forwards", x) for x in lines if "refine pass" in x), None)
+        n_ref = int(refine.group(1)) if refine else 0
+        ran = forwards + n_ref  # the refine pass's forwards come after the clip's own
         if schedule is None:
-            pattern = "L" * n_low + "d" * (forwards - n_low)
+            pattern = "L" * n_low + "d" * (forwards - n_low) + "r" * n_ref
         else:
             pattern = "".join("L" if fs else "d" if f else "s" for f, fs in zip(flags[-forwards:], first[-forwards:]))
         rec = {
             "name": name, "token": c["token"], "case": c["case"], "kind": "start frame" if keys else "text", "seconds": c["dur"],
-            "seed": c["seed"], "forwards": forwards, "mode": c["mode"], "arm_env": {**arm["env"], **JOB_ENV}, "arm_sinks": arm.get("sinks"),
+            "seed": c["seed"], "forwards": forwards, "mode": c["mode"], "arm_env": {**env, **JOB_ENV}, "arm_sinks": arm.get("sinks"),
             "size": f"{c['size'][0]}x{c['size'][1]}", "reference": str(c["ref"]) if c["ref"] else None, "frames": c["frames"], "frame_files": {k: str(f) for k, f in c["files"].items()},
             "prompt_sha256": cases[c["prompt"]]["sha256"][:12], "prompt_chars": cases[c["prompt"]]["chars"], "weights": weights,
             "pattern_ran": pattern, "lowres_forwards": n_low, "lowres_latent": low.group(3) if low else None,
+            "sparse_forwards": pattern.count("s"), "refine_forwards": n_ref, "upscale_log": [x for x in lines if "learned latent upscale" in x][:2],
             "sol_schedule": str(schedule), "sol_asked": str(asked_schedule), "sol_key": str(getattr(pipeline, "_sol_key", None)),
             **req, "num_inference_steps": asked, "adapter": ADAPTER or None, "ring_matmul_lofi": lofi,
             "render_s": round(end - t, 3), "to_denoise_s": round(start - t, 3),
@@ -418,16 +435,18 @@ def test_t1125(mesh_device):
             "decode_profile": _numbers(getattr(vae, "last_decode_profile", None)), "host": host, "log": lines[:80],
         }
         checks = [
-            (len(steps) == forwards, f"{len(steps)} forwards ran, not {forwards}"),
-            (len(req.get("noise_sha256", [])) == 1, f"noise draws {req.get('noise_sha256')}"),
-            (c["mode"] not in DENSE_ARMS or "s" not in pattern, f"a dense arm ran {pattern}"),
-            (schedule is None, f"H3_SOL_ATTN=0 but the schedule is {schedule}"),
-            (n_low == 0, f"MINIMAX_H3_LOWRES_STEPS=0 but {n_low} low-res forwards ran"),
+            (len(steps) in (forwards, ran), f"{len(steps)} forwards ran, not {forwards} (+ {n_ref} refine)"),
+            (len(req.get("noise_sha256", [])) == (2 if mode == "k" else 1), f"noise draws {req.get('noise_sha256')}"),
+            (mode not in DENSE_ARMS or "s" not in pattern, f"a dense arm ran {pattern}"),
+            (mode == "t" or schedule is None, f"H3_SOL_ATTN=0 but the schedule is {schedule}"),
+            (mode == "t" or n_low == (forwards if mode == "k" else 0), f"{n_low} low-res forwards ran"),
+            (mode != "k" or (n_ref == REFINE and low is not None and low.group(3) == CARD_LATENT and bool(rec["upscale_log"])),
+             f"the card arm ran {n_ref} refine forwards, low-res {low.group(3) if low else None}, upscale {rec['upscale_log']}"),
             (set(req.get("sampler", [])) == {"lcm" if c["mode"] in LCM_ARMS else "euler"}, f"sampler {req.get('sampler')}"),
             (c["ref"] is None or req.get("noise", {}).get("result") == "replaced", f"start noise {req.get('noise')}"),
             (c["mode"] != "c" or len(req.get("step_noise", [])) == 2 * (forwards - 1), f"step noise {req.get('step_noise')}"),
-            (not any(req.get("step_cache", [])), f"the step cache ran: {req.get('step_cache')}"),
-            (len(pattern) == forwards, f"pattern {pattern!r} for {forwards} forwards"),
+            (mode == "t" or not any(req.get("step_cache", [])), f"the step cache ran: {req.get('step_cache')}"),
+            (len(pattern) == (ran if schedule is None else forwards), f"pattern {pattern!r} for {forwards} forwards"),
         ]
         rec["warnings"] = [why for ok, why in checks if not ok]
         if error is not None:
@@ -457,7 +476,7 @@ def test_t1125(mesh_device):
         rec["save_s"] = round(time.perf_counter() - end, 2)
         _append("renders.jsonl", rec)
         kept = {k: v for k, v in rec.items() if k != "log"}
-        kept["attention_log"] = [x for x in lines if any(k in x for k in ("attention: ", "low-res", "LoFi", "step cache", "adaLN tables"))][:10]
+        kept["attention_log"] = [x for x in lines if any(k in x for k in ("attention: ", "low-res", "LoFi", "step cache", "adaLN tables", "refine pass", "learned latent upscale"))][:12]
         tmp = ROOT / f"{name}.json.tmp"
         tmp.write_text(json.dumps({"job": JOB, "label": LABEL, **kept}, indent=1))
         os.replace(tmp, ROOT / f"{name}.json")
@@ -469,8 +488,10 @@ def test_t1125(mesh_device):
             name = c["name"]
             if (ROOT / f"{name}.json").exists():
                 continue
-            shape = (c["case"], c["dur"], c["forwards"])
+            shape = (c["case"], c["dur"], c["forwards"], KIND.get(c["mode"], "dense"))
             need = 22.0 + c["forwards"] * 2.5 + (50.0 if shape not in compiled else 0.0) + (8.0 if c["mode"] in LCM_ARMS else 0.0)
+            if c["mode"] == "k":  # the low-res size, the upscaler and the refine pass compile on its first clip
+                need += REFINE * 2.5 + (60.0 if shape not in compiled else 0.0)
             if TWINS:  # task 1124's clips of this size: 113 s the first of a process, 3-22 s after
                 need = (110.0 if shape not in compiled else 30.0) if compiled else 120.0
             if out_of_time(name, need):

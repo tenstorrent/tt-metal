@@ -31,7 +31,7 @@ W, H, FPS = 1344, 768, 24
 X264 = "colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv"
 EXPORT = f"-c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p -x264-params {X264}"
 FF, FP = "/usr/bin/ffmpeg", "/usr/bin/ffprobe"
-NAME = re.compile(r"^(v1t|m025)(\.rd?)?-(ex1|ex4|ex4i|c4r|ex4r)-(10|r)-f(\d+)-([elgc])-s(\d+)$")  # .r/.rd: twins of the ComfyUI reference, at their own size
+NAME = re.compile(r"^(v1t|m025)(\.rd?)?-(ex1|ex4|ex4i|c4r|ex4r)-(10|r)-f(\d+)-([elgctk])-s(\d+)$")  # .r/.rd: twins of the ComfyUI reference, at their own size
 KEEP = ("name", "label", "job", "case", "kind", "seconds", "seed", "forwards", "mode", "arm_env", "arm_sinks", "size", "frames", "prompt_sha256",
         "weights", "pattern_ran", "lowres_forwards", "lowres_latent", "sol_schedule", "sol_asked", "ring_matmul_lofi", "noise_sha256",
         "latent_sha256", "crc32", "audio_sha256", "render_s", "to_denoise_s", "step_s", "sections_s", "warnings", "attention_log", "sampler",

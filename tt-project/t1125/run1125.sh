@@ -1,7 +1,7 @@
 #!/bin/bash
 # run1125.sh <ltx-rt commit> <label> <budget s, at most 570>|check <plan> [<optional plan>|-]
 # One blx04 broker job of task #1125: one model load, then the plan's clips (drive_t1125.py: tokens
-# <ex1|ex4|ex4i>-10-f<forwards>-<e|l|g>-s<seed>), each kept as lossless yuv420p frames + waveform (export: post1125.py).
+# <ex1|ex4|ex4i>-10-f<forwards>-<e|l|g|t|k>-s<seed>), each kept as lossless yuv420p frames + waveform (export: post1125.py).
 #   label   v1t = the served 10Eros-Max Turbo file, m025 = Mystic 0.25 (/home/sulphur/models/v1/, layout comfy_pruned)
 #           <model>.r / <model>.rd = twins of the ComfyUI reference at 448x256 from its start noise (tokens
 #           <c4r|ex4r>-r-f<forwards>-<e|l|c>-s<seed>; .rd also sets accurate matmuls, in the driver before the load)
@@ -44,6 +44,11 @@ m025) FILE=$V/v1tm025.safetensors ;;
 *) echo "T1125_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 export H3_TRANSFORMER_FILE=$FILE H3_TRANSFORMER_LAYOUT=comfy_pruned
+UPS=; UPSPY=
+if [ "$LABEL" = "$MODEL" ]; then  # the card's two-pass arm (k): the latent upscaler is loaded with the model, used only by that arm
+  UPS=/home/smarton/fasth3/data/t1104/ref/upscaler.safetensors; UPSPY=$W/models/tt_dit/models/vae/minimax_h3/latent_upscaler_minimax_h3.py
+  export MINIMAX_H3_LOWRES_UPSCALER=$UPS
+fi
 LEAF=comfy_pruned_$(basename $FILE .safetensors)_$(stat -Lc %s $FILE 2>/dev/null)_resident_adaln
 E=$TT_DIT_CACHE_DIR/minimax-h3
 LEAF=$E/$LEAF/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
@@ -54,7 +59,7 @@ for f in $H3_TRANSFORMER_FILE $T1125_ADAPTER $LEAF $B/ttnn/ttnn/_ttnn.so $B/buil
   $E/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP $E/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de \
   $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32 $E/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1 \
   $E/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44/TP1_0_mesh4x8_fp32_c438824acc5c7 \
-  $T1125_CASES $T1125_FRAME $T1125_FRAME448 $T1125_REF $TT_METAL_CACHE; do
+  $T1125_CASES $T1125_FRAME $T1125_FRAME448 $T1125_REF $TT_METAL_CACHE $UPS $UPSPY; do
   [ -e "$f" ] || { echo "T1125_INPUT missing $f"; exit 3; }
 done
 [ -z "$(find $TT_DIT_CACHE_DIR -maxdepth 4 -xtype l 2>/dev/null | head -1)" ] || { echo "T1125_INPUT broken link under $TT_DIT_CACHE_DIR"; exit 3; }
