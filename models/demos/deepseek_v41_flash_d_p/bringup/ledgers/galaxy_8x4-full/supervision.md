@@ -1532,3 +1532,10 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   it is slow; queued IX.2 (decided, owner silent): the bulk selective fetch with device-side requests and an id remap,
   measured at 4x2k / 4x1792s / 8x1k 262k-1M, bit-identical. Started without the node reset (leak ~67 GiB): pause at a
   boundary past ~75 GiB.
+- 09:3x OWNER on bounded replay: keep the default (no stateless default); ALWAYS measure both steady and resumed in every
+  ladder (skill + note); add the stateless gate test: ST.1 queued after IX.2 (pending/ST.1.yaml). tt-d-gen check (main
+  via the GitHub API; the local fetch of /scratch/$USER/tt-d-gen failed with a broken pack): the engine knows
+  is_last_chunk (prefill_writer.cpp: i + 1 >= n_chunks; reader ships snapshot configs only with a recurrent model's
+  last chunk, prefill_reader.cpp:235) but PrefillInjectDescriptor (slot, tokens, [lo, hi), MTP lookahead, media) does not
+  pass it to the model; our adapter treats every chunk as not-last (DECODER_SKIP=decode) and writes every layer's
+  snapshot every chunk. Passing is_last to the runner is a small tt-d-gen change: offered to draft the ask.
