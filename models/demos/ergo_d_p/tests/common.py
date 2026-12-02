@@ -5,7 +5,8 @@
 
 Traces follow the ``ergo-reference-trace-v1`` format: ``index.json`` maps each stream (``decoder_output_layer_3``,
 ``k_cache_layer_3``, ``logits``, ...) to a safetensors file with token positions as rows. The 218-token trace
-covers all 64 layers and the head; the 2,042-token long-document trace covers layers 0-3.
+covers all 64 layers and the head; the 15,360-token long-document trace covers layers 0-3 in three
+production-size chunks.
 """
 
 import json
@@ -18,6 +19,7 @@ from safetensors import safe_open
 
 import ttnn
 from models.common.utility_functions import comp_pcc
+from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
 from models.demos.ergo_d_p.tt.rope import build_indexed_rope
 from models.demos.gpt_oss_d_p.tt.attention.kv_cache import allocate_kv_cache
 from models.demos.gpt_oss_d_p.tt.ccl import CCLManager
@@ -25,14 +27,14 @@ from models.demos.gpt_oss_d_p.utils.general_utils import get_default_num_links
 
 MODEL_DIR = Path(os.environ.get("ERGO_MODEL_PATH", "/mnt/weka/model-cache/scratch/amazon-fmr/Ergo-bf16"))
 TRACE_DIR = Path(os.environ.get("ERGO_TRACE", "/mnt/weka/model-cache/scratch/ergo-prefill-ref/trace-218"))
-LONG_TRACE_DIR = Path(os.environ.get("ERGO_LONG_TRACE", "/mnt/weka/model-cache/scratch/ergo-prefill-ref/longdoc-2k"))
+LONG_TRACE_DIR = Path(os.environ.get("ERGO_LONG_TRACE", "/mnt/weka/model-cache/scratch/ergo-prefill-ref/longdoc-15k"))
 CACHE_ROOT = Path(os.environ.get("ERGO_PREFILL_CACHE", "/mnt/weka/model-cache/scratch/ergo-prefill"))
 TTFT_DOC = Path(os.environ.get("ERGO_TTFT_DOC", "/mnt/weka/model-cache/scratch/ergo-prefill-ref/ttft-doc/ids.json"))
 
 PCC_GATE = 0.99
 MESH_SHAPE = (4, 8)
 DEVICE_PARAMS = {"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}
-CHUNK_SIZE = 512
+CHUNK_SIZE = PREFILL_CHUNK_TOKENS
 
 
 def trace_streams(trace_dir: Path, names: list[str]) -> dict[str, torch.Tensor]:

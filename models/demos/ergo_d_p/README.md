@@ -44,7 +44,7 @@ Real weights on a 4x8 galaxy, PCC >= 0.99 as the gate:
 
 ```bash
 export ERGO_MODEL_PATH=<Ergo-bf16 checkpoint> ERGO_PREFILL_CACHE=<tensor cache root>
-export ERGO_TRACE=<218-token HF trace> ERGO_LONG_TRACE=<2,042-token HF trace> ERGO_TTFT_DOC=<token ids json>
+export ERGO_TRACE=<218-token HF trace> ERGO_LONG_TRACE=<15,360-token HF trace> ERGO_TTFT_DOC=<token ids json>
 export TT_MESH_GRAPH_DESC_PATH=$TT_METAL_HOME/tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_torus_xy_graph_descriptor.textproto
 pytest models/demos/ergo_d_p/tests/test_ergo_modules.py   # module PCC
 pytest models/demos/ergo_d_p/tests/test_ergo_layers.py    # per-layer output and K/V PCC, teacher-forced

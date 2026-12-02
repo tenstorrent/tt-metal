@@ -5,8 +5,8 @@
 
 Inputs are HF trace activations; expected outputs are HF trace streams where the trace records them (embedding,
 router choice, attention residual gate, K/V, logits) and the torch reference on the same checkpoint weights
-otherwise (attention, MoE, shared expert, dense MLP). Attention runs on the 2,042-token document in 512-token
-chunks, so the 512 sliding window crosses chips and chunks.
+otherwise (attention, MoE, shared expert, dense MLP). Attention runs on the 15,360-token document in three
+production-size chunks, so the 512 sliding window crosses chips and chunks.
 """
 
 import pytest
@@ -97,7 +97,7 @@ def test_final_norm_lm_head(mesh_device, device_params):
 
 @pytest.mark.parametrize("layer_idx", [1, 3], ids=["local-L1", "global-L3"])
 def test_attention(mesh_device, device_params, layer_idx):
-    """Attention at ISL 2,042 in four chunks: o_proj output vs the torch reference, K/V vs HF's cache."""
+    """Attention over the long document in three chunks: o_proj output vs the torch reference, K/V vs HF's cache."""
     config, checkpoint, n, prefill, model = _setup(mesh_device, LONG_TRACE_DIR, layer_ids=[layer_idx])
     layer = model.layers[0]
     names = [layer_input_name(layer_idx), f"k_cache_layer_{layer_idx}", f"v_cache_layer_{layer_idx}"]

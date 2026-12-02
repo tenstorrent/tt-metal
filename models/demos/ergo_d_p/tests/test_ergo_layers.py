@@ -6,8 +6,8 @@
 Each layer is fed the HF reference input for every position (not chained), prefilled in 512-token chunks
 through the KV cache, and graded against the HF output. K and V are read back from the prefill cache,
 converted to the bank-ordered bfloat8_b tiles Ergo decode loads, decoded back and graded against HF's cache.
-The 218-token trace covers all 64 layers; the 2,042-token document covers dense, local and global layers
-across four chunks and the 512 window.
+The 218-token trace covers all 64 layers; the 15,360-token document covers dense, local and global layers
+across three production-size chunks and the 512 window.
 """
 
 import gc
@@ -35,10 +35,15 @@ from models.demos.ergo_d_p.tests.common import (
 )
 from models.demos.ergo_d_p.tt.checkpoint import ErgoCheckpoint
 from models.demos.ergo_d_p.tt.config import ErgoConfig
-from models.demos.ergo_d_p.tt.kv_export import decode_cache_tensor, from_decode_order, read_layer_kv
+from models.demos.ergo_d_p.tt.kv_export import (
+    DECODE_BANKS,
+    DECODE_CHUNK,
+    decode_cache_tensor,
+    from_decode_order,
+    read_layer_kv,
+)
 from models.demos.ergo_d_p.tt.model import ErgoModel
 
-DECODE_CACHE_LEN = 4096
 LAYER_GROUPS = [list(range(start, start + 8)) for start in range(0, 64, 8)]
 # The layers decode's teacher-forced run flagged, plus the two lowest here.
 FLAGGED_LAYERS = [5, 9, 10, 13, 18, 57, 63]
@@ -94,7 +99,11 @@ def run_layer(mesh_device, config, checkpoint, trace_dir, layer_idx):
     k, v = read_layer_kv(mesh_device, prefill.kv, 0, 0, n, prefill.chunk_size)
     kv_pcc = []
     for name, dev in (("k", k), ("v", v)):
-        decoded = from_decode_order(ttnn.to_torch(decode_cache_tensor(dev, DECODE_CACHE_LEN)).float())[0, :, :n]
+        decoded = from_decode_order(
+            ttnn.to_torch(
+                decode_cache_tensor(dev, -(-n // (DECODE_CHUNK * DECODE_BANKS)) * DECODE_CHUNK * DECODE_BANKS)
+            ).float()
+        )[0, :, :n]
         kv_pcc.append(
             pcc(f"{tag} {name}_cache decode-layout", ref[f"{name}_cache_layer_{layer_idx}"].transpose(0, 1), decoded)
         )

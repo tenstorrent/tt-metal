@@ -5,7 +5,7 @@
 
 The prompt is a prefix of one long real document (War and Peace, tokenized as one chat turn). TTFT is host wall
 time from token ids to the first sampled token (argmax of the last position's logits on host), after one warm-up
-prefill, as the median of ``REPS`` runs. Long prompts run in 8K chunks.
+prefill, as the median of ``REPS`` runs, in the runner's production chunk size.
 """
 
 import json
@@ -21,7 +21,6 @@ from models.demos.ergo_d_p.tt.checkpoint import ErgoCheckpoint
 from models.demos.ergo_d_p.tt.config import ErgoConfig
 from models.demos.ergo_d_p.tt.model import ErgoModel
 
-MAX_CHUNK = 8192
 REPS = 3
 
 
@@ -33,7 +32,7 @@ def test_ttft(mesh_device, device_params, isl):
     config = ErgoConfig.from_model_dir(MODEL_DIR)
     ids = torch.tensor(json.loads(TTFT_DOC.read_text())["ids"][:isl])
     assert ids.numel() == isl, f"document has only {ids.numel()} tokens"
-    prefill = Prefill(mesh_device, config, isl, cache_layers=config.num_hidden_layers, chunk_size=min(isl, MAX_CHUNK))
+    prefill = Prefill(mesh_device, config, isl, cache_layers=config.num_hidden_layers)
     model = ErgoModel(mesh_device, config, ErgoCheckpoint(MODEL_DIR), prefill.ccl, prefill.chunk_size, CACHE_ROOT)
 
     def first_token():
