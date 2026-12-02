@@ -53,6 +53,20 @@ ctl|ctl2)
   [ -z "$(find $R/dit_cache -maxdepth 4 -xtype l 2>/dev/null | head -1)" ] || { echo "T1110_INPUT broken link under $R/dit_cache"; exit 3; } ;;
 *) echo "T1110_INPUT unknown label $LABEL"; exit 2 ;;
 esac
+if [ "$BUDGET" = check ] && ls $D/chain1110-*.ran > /dev/null 2>&1; then
+  # A submit after our first job (a retry, a second chain) goes behind the strength sweep (coordinator update of
+  # 16:07 PST 12-01): only once a job of task #1109 with a higher id than our last job is in the broker's queue or
+  # its recent list, or 30 minutes after our last job ended (a note then says so). The chain waits here.
+  last=$(cat $D/chain1110-*.ran | sort -n | tail -1); ended=$(stat -c %Y $(ls -t $D/chain1110-*.ran | head -1))
+  sweep() { tt-device-mcp status 2>/dev/null | grep '/t1109/' | awk -v last="$last" '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9][0-9][0-9]$/) { if ($i + 0 > last + 0) found = 1; break } } END { exit !found }'; }
+  until sweep; do
+    if [ $(( $(date +%s) - ended )) -ge 1800 ]; then
+      ttp note "task #1110: no job of task #1109 reached the blx04 broker in the 30 minutes after our job $last ended: our next job is submitted now (coordinator update of 16:07 PST)" > /dev/null 2>&1 || true
+      break
+    fi
+    sleep 60
+  done
+fi
 [ "$BUDGET" != check ] || { echo "T1110 check ok: $LABEL on $SHA, build $BUILD, cells ${T1110_CELLS:-all}"; exit 0; }
 
 left=$((START + BUDGET - $(date +%s)))
