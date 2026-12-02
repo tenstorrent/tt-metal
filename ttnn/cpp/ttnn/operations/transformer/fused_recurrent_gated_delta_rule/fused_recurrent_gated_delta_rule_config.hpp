@@ -28,6 +28,8 @@ struct FusedRecurrentGdnGeometry {
     uint32_t num_units;       // N = B * HV * NV
     uint32_t grid_y;
     uint32_t num_value_heads;  // HV
+    // The cost model's estimate of the program's device time, in ns (a P100, fp32 inputs, the state in DRAM).
+    uint64_t predicted_time_ns;
 
     // The units core c runs: {first, count}.
     std::pair<uint32_t, uint32_t> core_units(uint32_t c) const;
@@ -36,10 +38,12 @@ struct FusedRecurrentGdnGeometry {
 };
 
 // Resolves the geometry and checks the program config, each rule on its own message. A field the config leaves out is
-// the op's pick. The grid comes at CoreCoord's width, so its check sees the whole value.
+// the op's pick: the slices per head with the lowest estimated time at one token, the units spread over the grid. The
+// grid comes at CoreCoord's width, so its check sees the whole value.
 FusedRecurrentGdnGeometry resolve_fused_recurrent_gdn_geometry(
     uint32_t batch_size,
     uint32_t num_value_heads,
+    uint32_t key_dim,
     uint32_t value_dim,
     uint32_t num_tokens,
     uint64_t grid_x,

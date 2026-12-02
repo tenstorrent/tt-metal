@@ -220,7 +220,10 @@ def test_geometry_unit_map(grid):
                     num_slices=num_slices,
                     units_per_core=units_per_core,
                 )
-                got = {name: getattr(geo, name) for name in ("num_slices", "units_per_core", "num_cores", "num_units")}
+                got = {
+                    name: getattr(geo, name)
+                    for name in ("num_slices", "units_per_core", "num_cores", "num_units", "predicted_time_ns")
+                }
                 assert got == {name: ref[name] for name in got}, (heads, num_slices, units_per_core)
                 assert geo.grid_y == grid[1] and geo.num_units == n and geo.num_cores == c
                 ranges = [geo.core_units(core) for core in range(c)]
@@ -280,6 +283,49 @@ def test_geometry_default_num_slices(shape, num_slices):
     ref = mirror(**kwargs, grid_size=(11, 10))
     assert geo.num_slices == ref["num_slices"] == num_slices
     assert geo.num_units == geo.num_cores == batch_size * num_value_heads * num_slices and geo.units_per_core == 1
+
+
+# Program device time measured on a P100 on 2026-12-02 (us, fp32 inputs, the state in DRAM) for (B, HV, T, num_slices,
+# units_per_core); None is the op's pick. The cost model's estimate must be within 15 % of each.
+MEASURED_US = [
+    ((1, 12, 1, None, None), 13.09),
+    ((1, 12, 1, 1, None), 18.23),
+    ((1, 12, 1, 2, None), 14.10),
+    ((1, 6, 1, None, None), 10.71),
+    ((1, 24, 1, None, None), 17.86),
+    ((1, 32, 1, None, None), 21.89),
+    ((2, 12, 1, None, None), 17.22),
+    ((4, 12, 1, None, None), 26.32),
+    ((8, 12, 1, None, None), 41.46),
+    ((16, 12, 1, None, None), 77.72),
+    ((32, 12, 1, None, None), 152.28),
+    ((1, 12, 4, None, None), 26.32),
+    ((1, 12, 8, None, None), 42.77),
+    ((1, 12, 12, None, None), 61.16),
+    ((1, 12, 1, 1, 2), 24.24),
+    ((1, 12, 1, 1, 12), 107.91),
+    ((1, 12, 1, 4, 4), 23.22),
+    ((8, 12, 1, 1, 2), 45.48),
+    ((16, 12, 1, 1, 4), 85.23),
+    ((32, 12, 1, 1, 8), 159.68),
+]
+
+
+@pytest.mark.parametrize("case, measured_us", MEASURED_US, ids=[str(c) for c, _ in MEASURED_US])
+def test_geometry_cost_model_tracks_the_measurements(case, measured_us):
+    """The cost model's estimate against the device times it was fitted on: within 15 %."""
+    batch_size, num_value_heads, num_tokens, num_slices, units_per_core = case
+    geo = helper(
+        batch_size=batch_size,
+        num_value_heads=num_value_heads,
+        value_dim=128,
+        key_dim=128,
+        num_tokens=num_tokens,
+        grid_size=ttnn.CoreCoord(11, 10),
+        program_config=Config(num_slices=num_slices, units_per_core=units_per_core),
+    )
+    predicted_us = geo.predicted_time_ns / 1000.0
+    assert abs(predicted_us - measured_us) <= 0.15 * measured_us, f"predicted {predicted_us:.2f} us"
 
 
 RULES = [
