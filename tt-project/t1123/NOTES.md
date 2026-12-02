@@ -5,6 +5,76 @@ clip; never rewritten). Working data: `/home/smarton/fasth3/data/t1123/` (ledger
 Tree: ltx-rt `2c54fa19e0ee180289df918657bcdc39161b0286` (copy `data/t1123/tree-2c54fa19e0ee`), build
 `637749d9365e50e6d6606036abca19e6577b39b5`.
 
+# STATE NOW (run 4149, attempt 2, written 05:10 PST 12-02): renders are queued; read this section first
+
+Scope (coordinator update 03:10 PST 12-02, orders message ids 2382 and 2385; older sections below are history):
+Step 1 done, Step 2 running detached. Everything below this section predates the re-scope.
+
+**Step 1 (done, CPU only):** `/home/smarton/fasth3/private/lightx2v-10eros/BESIDE-ARMS.txt` lists the 19 front-door
+clips of the chat agent to read as the as-served column (made by `beside1123.py`); notify 'beside-arms: ready from the
+front door' is queued. None of those arms is rendered again.
+
+**Step 2 (device jobs, blx04 broker only):** the add-ons on plain Sulphur 3
+(`/home/smarton/models/sulphur-3/s3.safetensors`, sha256 410bfffc...c0a64, pruned ComfyUI layout).
+
+| row | label | what | clips (10 s, 1344x768) | jobs |
+|---|---|---|---|---|
+| m100 | `s3m100.d` | Sulphur 3 + Mystic V5 at 1.0, 50 steps (49 forwards), speed defaults disabled | alley seed 6, hedgehog seed 44 | 3 (convert, alley, hedgehog) |
+| m025 | `s3m025.d` | the same at 0.25 | the same | 3 |
+| m025lx / m025hf | `s3m025lx.d` / `s3m025hf.d` | Sulphur 3 + Mystic 0.25, rebuilt as a regular H3 folder, + LightX2V (4 forwards) / HyperFlow (8 forwards) | alley seed 6, hedgehog seed 44 | 2 each |
+| v1nlx / v1nhf | `v1nlx.d` / `v1nhf.d` | ErosMax (`/home/sulphur/models/v1/v1n.safetensors`) the same way | the same | 2 each |
+| v1nm025lx / v1nm025hf | ... | ErosMax + Mystic 0.25 (`v1nm025.safetensors`) the same way | the same | 2 each, only if jobs are left |
+
+Cap: 14 jobs in all (unique ids in `chains/*.ran`), 600 s preemptable jobs, never 1200. A full-steps 10 s clip is
+49 forwards x about 3.5 s = about 172 s, 309 s for a warm job with its 72 s load (task #1140's job 140); a label's
+first job only converts the file and writes the leaf (#1140's job 139: 287 s load, nothing rendered).
+
+Files made (CPU, `merge1123.py`, task #1109's add, 202 of 202 Mystic targets merged, 0 skipped, records in
+`/home/smarton/fasth3/data/t1123/check/`):
+- `weights/s3m100.safetensors` sha256 948edd88683abb279b2fbe4229d6f8ba8326631a0d5a0ee31ee34ffeca9c1528 (40225724328 B)
+- `weights/s3m025.safetensors` sha256 003bcd2ce58da905b1f40d000e1a23d68dd2c84b54b359fedf747b5c3192d937; the file was
+  removed for disk at 04:51 PST and the sequence merges it again and compares the sha256 before it is used.
+
+Step-adapter route (`hybrid1123.sh <base>` -> task #1140's `hybrid1140.py`, read only): the pruned file becomes a
+regular H3 folder with base H3's time embedder and AdaLN projections (106 tensors). Proven for s3m025 on the CPU side:
+51 AdaLN linears, worst relative error 2.14e-04 against the builder's limit 2e-3 (`check/hybrid-s3m025.SOURCE.json`;
+the folder was removed for disk and is built again when its rows start). On such a folder the tree merges HyperFlow's
+4 time-embedder targets onto base H3's time embedder: they are rebuilt, not left out (verify `merged_targets` = 316 in
+`setup.jsonl` of the hf labels).
+
+**The disk limit (my fault, fixed):** my merged files and the s3m025 folder took `/home/smarton/fasth3/data` to
+1166 G at 04:40 PST; `harness/bin/fasth3-blx04-disk` refuses every FastH3 submit over 1150 G. I removed about 100 G at
+04:51 PST (the s3m025 folder, its cache folder, `s3m025.safetensors`); submits passed the disk check again from 04:52.
+`seq1123s.sh` now works one model at a time and starts nothing that would leave `/home` under 513 G free
+(1150 G in the folder is about 503 G free on `/home`); it removes each leaf after its clips are exported, each merged
+file once nothing needs it, each rebuilt folder after both its rows. Ledger entry #6951.
+
+**What runs (detached, survives this run):**
+- `seq1123t` (run 4149; `bash t1123/seq1123s.sh`, log `chains/seq.log`): starts and adopts the chains
+  (`chain1123s.sh <row> <label> <plan> <base> <jobs>` -> `run1123s.sh` -> `drive_t1123s.py`), posts each clip
+  (`post1123s.py`: difference video, strip, notify), records obligation progress every 90 ticks.
+- chain m100 (`chains/m100.log`, `.state`): its first submit waits for a place among FastH3's 8 waiting jobs.
+- `adaln1123` (CPU): `adaln1123.py` on v1n and v1nm025, result `check/adaln1123.json` (see below).
+
+**Open question the pre-check answers:** v1n's and v1nm025's table and AdaLN linears are BF16 and carry
+`adaln_basis` / `adaln_mean`; `hybrid1140.py` may stop on its 2e-3 check. `adaln1123.json` gives per linear `base_w`
+(the builder's check), `basis` (the file's own full-width linear `W' = W8 @ basis, b' = b8 - W' @ mean`) and `vs_s3`.
+- `base_w` worst under 2e-3: nothing to do, `hybrid1123.sh v1n` works as is.
+- over: write `hybrid1123.py` (a copy of the builder that takes the 51 AdaLN linears from the file's own full-width
+  form instead of base H3's, when `basis` is small; else a recorded looser limit), point `hybrid1123.sh` at it for
+  v1n / v1nm025; if neither is sound, report the v1n cells in `cells_unrunnable` with the numbers.
+
+**Next step at a wake:** `tail chains/seq.log`; for each exported clip (rows in
+`/home/smarton/fasth3/private/lightx2v-10eros/clips/index.jsonl`): write that look's rule into the folder before opening
+the clips, then `post1123s.py --look`, the model accuracy method (`/home/smarton/chat-run/method.py`, `first.py`,
+`dark.py`) beside task #1140's `s3.d` clips (`/home/smarton/fasth3/private/sulphur3/`), task #1143's ErosMax full-steps
+clips (`/home/smarton/fasth3/private/full-steps/`) and the front-door clips of BESIDE-ARMS.txt; TABLE.txt; say which
+stack holds at full steps; `ttp note --to sulphur` with files, sha256, merge order, strengths, settings and counts;
+obligation progress on o379 o408 o423 o425 o426 at least every 2 h, receipts once the deliverable is checked.
+
+# HISTORY (attempt 1 and run 4125; superseded by the section above)
+
+
 ## Labels (run1123.sh)
 
 | label | weights | adapter | forwards | attention | low-res first steps |
