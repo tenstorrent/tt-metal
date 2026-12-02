@@ -11,7 +11,7 @@ See `README.md`, "units/fidelity.py in full".
 """
 
 import warnings
-from enum import Enum
+from enum import Enum, auto
 from functools import lru_cache
 from typing import Dict, Optional, Tuple
 
@@ -34,15 +34,15 @@ FIDELITY_PHASES = {
 class MantissaHalf(Enum):
     """Which slice of an operand's mantissa a fidelity phase multiplies."""
 
-    HIGH = "hi"
-    LOW = "lo"
+    HIGH = auto()
+    LOW = auto()
 
 
 class MemoSlot(Enum):
     """What a :class:`PhaseMemo` keeps for one operand pair."""
 
-    SPLIT = "split"
-    DEAD_LANES = "dead"
+    SPLIT = auto()
+    DEAD_LANES = auto()
 
 
 #: Which half of each operand a phase multiplies, in the order the FPU runs
