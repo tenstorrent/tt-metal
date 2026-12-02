@@ -1117,7 +1117,6 @@ class PerfConfig(TestConfig):
                                 "meta": Profiler._get_meta(self.test_name, self.variant_id),
                                 "run_type": run_type.name,
                                 "df": profiler_data.df,
-                                "stats": Profiler.STATS_FUNCTION[run_type](profiler_data),
                             },
                             _f,
                         )
