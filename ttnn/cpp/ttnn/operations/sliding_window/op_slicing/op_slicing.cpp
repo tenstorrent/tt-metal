@@ -162,6 +162,12 @@ static Op2DSliceConfig determine_slice_config_internal(
     const tt::tt_metal::Layout output_layout,
     MeshDevice* device,
     bool is_retry_attempt) {
+    // A fixed config has num_slices 0, and building a fresh config from it
+    // would drop its slice sizes. Only run_sliced_op runs fixed slices.
+    TT_FATAL(
+        !slice_config_.has_value() || !slice_config_->is_fixed(),
+        "{} does not support fixed 2D DRAM slices",
+        op_slice_attr->name());
     if (slice_config_.has_value() && slice_config_.value().num_slices > 0) {
         return slice_config_.value();
     }
