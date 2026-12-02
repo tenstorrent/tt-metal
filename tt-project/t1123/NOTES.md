@@ -5,7 +5,69 @@ clip; never rewritten). Working data: `/home/smarton/fasth3/data/t1123/` (ledger
 Tree: ltx-rt `2c54fa19e0ee180289df918657bcdc39161b0286` (copy `data/t1123/tree-2c54fa19e0ee`), build
 `637749d9365e50e6d6606036abca19e6577b39b5`.
 
-# RUN 4227 (written 10:35 PST 12-02): read this first, then the sections below
+# RUN 4272 (written 14:45 PST 12-02): read this first, then the sections below
+
+Woken by the coordinator's update of 14:15 PST (the stale disk gate). No new clip: 4 of 4 rows of clips/index.jsonl are
+read. Jobs: 7 of 14 ran (160, 172, 183, 194, 228, 242, 257); job 268 waits and will be the 8th.
+
+- **What jobs 242 and 257 left: the leaf only, no clip.** Job 242 (row m025lx, LightX2V, ended 12:11 PST) and job 257
+  (row m025hf, HyperFlow, 13:23 to 13:32:32 PST) each ended `failed exit 7` on the driver's own guard,
+  `Failed: Timeout (>555.0s) from pytest-timeout` (call 548.27 s and 548.16 s), inside the cold model load. Each
+  `setup.jsonl` says `transformer cache miss: converting and writing our own leaf ... "cache": "written"`; at the
+  timeout job 242 was reading the text encoder's cache, job 257 was in the audio decoder's set-up. The device closed
+  cleanly, no preempt, no device fault. Logs: `/home/smarton/fasth3/data/t1123/out/s3m025lx.d/run.log` and
+  `.../s3m025hf.d/run.log`. No arm failed: a job that writes a new leaf renders nothing (as job 160 did for m100), the
+  next job of the row loads warm and renders both clips.
+- **The gate (`seq1123s.sh`), changed in this run:** LEAF_G is 63 (was 39); the fixed floor of 513 G free and every
+  text that named 1150 G are gone. `room()` asks `harness/bin/fasth3-blx04-disk` itself with stand-in numbers: free
+  space minus (GB wanted + what running rows still write + 30 G for other tasks' jobs), folder size plus the same. No
+  number of the check is copied. A row whose leaf is written gets no gate of its own. `seq1123s.sh --gate` prints what
+  the gate says now (read only). At 14:37 PST: 390 G free, 1207 G in the data folder: no room for a new leaf (63 G
+  more leaves 297 G free against the check's 300).
+- **One leaf at a time:** a row that writes a new leaf waits while another open row of this task has or writes one. A
+  row that writes a new leaf counts as 2 jobs, a warm row as 1; a row or a base is started only while the cap of 14
+  leaves these beside what the rows before it need. The sequence writes a log line at least every 15 minutes.
+- **Removing (`remove()` in `seq1123s.sh`):** only this task's leaves, `h3-layout/<base>` and `dit_cache-<base>`
+  under `/home/smarton/fasth3/data/t1123/`, real folders, after the row's clips are exported; not when a script under
+  tt-project/t1140, t1159, t1165, t1166 or t1168 names `t1123/dit_cache` or `t1123/h3-layout`; not when the folder
+  holds an .mp4, .npy, .png, .jpg or .html. Each removal is written with its GB and PST time to
+  **`chains/deletes.log`** (copy its new lines here at each wake).
+- **Deletes by this run: none.** Nothing of mine was free at 14:39 PST: the two s3m025 leaves (63 G each) and
+  `h3-layout/s3m025` (62 G) serve the two queued rows, `jit` (8 G) is the kernel cache their jobs load. The rows
+  already judged (Mystic 1.0 and 0.25 on Sulphur 3 at full steps) lost their leaves and merged files earlier, by the
+  sequence: leaf s3m025 at 09:17 PST, leaf s3m100 and its merged file at 10:18 PST, merged file s3m025 at 10:22 PST
+  (`chains/seq.log`). After rows m025lx and m025hf export, the sequence removes both leaves, `h3-layout/s3m025` and
+  `dit_cache-s3m025` (about 188 G), which makes room for base v1n (63 G) and one leaf (63 G).
+- **Restart at 14:38 PST:** checks first (`ttp occupancy blx04 --step test` free, `fasth3-box-health blx04` exit 0).
+  The old sequence shell (pid 1142139 of `seq1123u`, run 4217) was ended alone with
+  `ttp detach --stop-pids $TTP_RUN_DIR/seq-old.pids` (rc 143). Never `ttp detach --stop seq1123u`: it also stops the
+  chains and their broker jobs. A plain `kill` of an earlier run's pid is refused by the hook. Both chains lived on
+  (m025lx pid 2133457 with job 268, m025hf pid 2174940). The new script was started as **`seq1123v`** (run 4272):
+  `ttp detach seq1123v --idle-ok "waits on the blx04 broker" -- bash .../t1123/seq1123s.sh`; it adopted both chains
+  (`chains/seq.log`, 14:38 PST). The script before this run: `/home/smarton/fasth3/data/t1123/tmp/seq1123s.sh.before-4272`.
+- The sequence's lines of 13:24 and 14:11 PST ("refuses FastH3 jobs for the data folder's size") were wrong: the
+  submits were refused by FastH3's own submit hold (`state/holds/blx04-brokerfix-1202.hold`, ended by itself at
+  14:30 PST), not for disk. The script now quotes the refusal in the submit path's own words.
+- The submit path lets one job of a task wait at a time: m025hf.2 is refused each minute while job 268 waits, and
+  submits by itself after it. Rows in parallel gain no place in the line.
+- **Rows left and the jobs each needs (7 of the 14 are left, 10 are needed):**
+  - m025lx (Sulphur 3 + Mystic 0.25, LightX2V, 4 forwards): 1 job, job 268, submitted 14:31 PST, warm load.
+  - m025hf (the same stack, HyperFlow, 8 forwards): 1 job, warm load, submits after job 268.
+  - v1nlx, v1nhf (ErosMax non-Turbo, cells erosmax-*): 2 jobs each (one writes the leaf, one renders); base v1n is
+    built on the CPU first (`hybrid1123.sh v1n`), once the s3m025 files are removed.
+  - v1nm025lx, v1nm025hf (ErosMax + Mystic 0.25, cells erosmax-mystic-*): 2 jobs each. They do not fit: after the
+    rows above 13 of 14 jobs ran. The sequence does not build base v1nm025 and ends; these two rows need 3 jobs over
+    the cap (17 in all) or a follow-up task with its own job plan (named in the hand-off of run 4272).
+  - If a warm job keeps only one of its two clips, that row's chain ends at its 2 jobs (code 16): name the row again
+    (`seq1123s.sh <row>`), it costs one more job.
+- **Wait probe:** `tt-project/t1123/wait1123.sh 4 <tt-project/state/runs/4272/seq1123v.rc>`: exit 0 on more than 4
+  rows in clips/index.jsonl, on the sequence's end, or when `chains/seq.log` got no line for 30 minutes.
+- **Next step at a wake:** as the run 4227 section says (speed1123.py --write; `look1123a.py s3m025`; read the sheets;
+  judge by RULE.txt; ADAPTER ROWS part of TABLE.txt; notify; obligation progress; a note to sulphur only for a clean
+  arm), then wait again with the first argument of `wait1123.sh` raised to the rows read. If the sequence ended
+  (`seq1123v.rc`), read `chains/seq.log` and start it again only for a row that can still run.
+
+# RUN 4227 (written 10:35 PST 12-02)
 
 - Read: 4 of 4 rows of clips/index.jsonl. Jobs used: 5 of 14 (160, 172, 183, 194, 228). The four full-steps clips of
   Mystic on Sulphur 3 are done: TABLE.txt (state of 10:25 PST) holds all four verdicts.
@@ -51,7 +113,7 @@ Tree: ltx-rt `2c54fa19e0ee180289df918657bcdc39161b0286` (copy `data/t1123/tree-2
 - Wait probe now: `ttp detach --check .../state/runs/4217/seq1123u.rc --rows .../lightx2v-10eros/clips/index.jsonl
   --after 3`. Nothing else changed: 3 rows read, 4 of 14 jobs ran, the verdicts of the run 4204 section stand.
 - Run 4210 (09:55 PST, a wake with nothing new): job 183's exit 7 was the driver's own time guard after the alley
-  clip, job 194 was the Mystic 0.25 row's own job. Lowering the sequence's 513 G floor to build the next base early
+  clip, job 194 was the Mystic 0.25 row's own job. Lowering the sequence's 513 G floor (gone since run 4272) to build the next base early
   was weighed and dropped: cleanup task #1147 is open, so one model at a time stays.
 
 # STATE (run 4204, written 09:40 PST 12-02)
@@ -171,10 +233,12 @@ the folder was removed for disk and is built again when its rows start). On such
 `setup.jsonl` of the hf labels).
 
 **The disk limit (my fault, fixed):** my merged files and the s3m025 folder took `/home/smarton/fasth3/data` to
-1166 G at 04:40 PST; `harness/bin/fasth3-blx04-disk` refuses every FastH3 submit over 1150 G. I removed about 100 G at
+1166 G at 04:40 PST; `harness/bin/fasth3-blx04-disk` refused every FastH3 submit over 1150 G then (1300 G since; see the run 4272
+section). I removed about 100 G at
 04:51 PST (the s3m025 folder, its cache folder, `s3m025.safetensors`); submits passed the disk check again from 04:52.
-`seq1123s.sh` now works one model at a time and starts nothing that would leave `/home` under 513 G free
-(1150 G in the folder is about 503 G free on `/home`); it removes each leaf after its clips are exported, each merged
+(Replaced in run 4272: the check's limit is 1300 G now and the gate asks the check itself, see the top section.)
+`seq1123s.sh` then worked one model at a time and started nothing that would leave `/home` under 513 G free
+(1150 G in the folder was about 503 G free on `/home`); it removes each leaf after its clips are exported, each merged
 file once nothing needs it, each rebuilt folder after both its rows. Ledger entry #6951.
 
 **What runs (detached, survives this run):**
