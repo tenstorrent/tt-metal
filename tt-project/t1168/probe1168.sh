@@ -8,10 +8,17 @@
 D=/home/smarton/fasth3/tt-metal/tt-project/t1168
 S=/home/smarton/fasth3/data/t1168/own
 R7=/home/smarton/fasth3/tt-metal/tt-project/state/runs/4259
+TTP=/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp
 for f in $R7/seq.lost $R7/own.lost; do
   n=$(basename $f)
   if [ -e $f ] && [ ! -e $S/seen/$n ]; then echo "task 1168: detached job ${n%.lost} is lost"; exit 0; fi
 done
+# the drivers themselves, by process (ttp detach --check: 1 while it runs, 0 once it ended with 0, else failed or gone):
+# the sequence ending with 0 is its normal end and wakes nobody (the watcher finishes the pairs and then ends)
+$TTP detach --check $R7/seq.rc > /dev/null 2>&1; q=$?
+if [ $q != 1 ] && [ $q != 0 ] && [ ! -e $S/seen/seq.rc ]; then echo "task 1168: the job sequence failed or is gone (check code $q)"; exit 0; fi
+$TTP detach --check $R7/own.rc > /dev/null 2>&1; w=$?
+if [ $w != 1 ] && [ ! -e $S/seen/own.rc ]; then echo "task 1168: the watcher ended or is gone (check code $w)"; exit 0; fi
 for c in a b c d e; do
   if [ -s $D/$c.done ] && [ "$(cat $D/$c.done)" != 0 ] && [ ! -e $S/seen/$c.done ]; then
     echo "task 1168: chain $c ended with code $(cat $D/$c.done)"; exit 0; fi
