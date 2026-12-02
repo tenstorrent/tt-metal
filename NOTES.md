@@ -37,19 +37,34 @@ Alley windows (fixed positions, the camera pushes in so nothing is static): plan
   Both wait behind the gate (at most 3 jobs of ours on blx04); e passes first. Launched 03:57 PST.
 - Job 147 = chain c (arm C, v1n tree defaults), submitted 03:48 PST.
 
-## State at 04:00 PST 12-02 (run 4138)
-- Done: files-sha (private/full-steps/FILES.txt: v1n = TenStrip 10Eros_Max_h3_hybrid_beta5.safetensors, beta_5 non-turbo,
-  not v1.0; v1nm025 = our fuse), cpu-reference-sizing and the main statement (SIZING.txt), RULE.txt, windows.json,
-  as-served clips measured (measures.json, method-ex4s.json, diff/, crops/, pages/index.html).
-- Queued user notify: the file finding (sent when a run ends).
+## State at 04:30 PST 12-02 (run 4155)
+- Urgent update of 03:57 PST: job 147 (chain c) cancelled by `tt-device-mcp kill 147` (c.state moved to
+  c.state.j147-cancelled). The freed place went to gate e: blx04 job 152 = arm E (h3.d), submitted 04:15 PST, behind
+  task 1124's job 148. Chain c was relaunched in run 4155 as `t1143-c` (gate1143.sh c v1n ...): it and `t1143-d`
+  (run 4138) wait behind the gate.
+- Speed defaults on at 10 s, by code (to confirm from the first job record's `applied`): a comfy_pruned file builds with
+  adaln_curve on (pipeline_minimax_h3.py:2019), so every job runs AGMM balanced (transformer_block_minimax_h3.py:98,
+  agmm_config.py:100), to_qkv LoFi and FF-up LoFi (block :101-102, :157, :182) and ring attention matmuls LoFi
+  (block :161; attention_minimax_h3.py:319-329 sets it back to LoFi). policy.py:124/128 cover only non-pruned presets.
+  So A differs from B and C from D at 10 s: both arms per build stay. The `.d` labels run AGMM accurate and HiFi2.
+- Control: task 1140's Sulphur 3 at 50 steps (comfy_pruned load, defaults disabled, HiFi4) on alley seed 6 is clean:
+  /home/smarton/fasth3/private/sulphur3/clips/s3-alley-10-f49-d-s6.mp4. It is in our index by reference
+  (`post1143.py --s3`; crop box in crops.json). Its hedgehog seed 44 clip did not exist at 04:20 PST: run
+  `post1143.py --s3` and `--method` again when it does (milestone one-finetune-full, due 08:00 PST).
+- 6 s step-cache pairs: not queued yet (the three places are taken by 143, 144, 152, then d and c). Plans checked with
+  `run1143.sh <sha> v1n check`: label v1n plan `alley-6-f49-a-s6,alley-6-f49-n-s6` optional
+  `ex4s-6-f49-a-s44,ex4s-6-f49-n-s44`; label v1nm025 plan `alley-6-f49-a-s6,alley-6-f49-n-s6`; label h3.d plan
+  `alley-6-f49-d-s6` optional `ex4s-6-f49-d-s44`. Launch each through gate1143.sh under a new chain name (s6c, s6a,
+  s6e) only after the 10 s chain of the same label is done (c.done, a.done, e.done), and after any bisect gates.
 - Obligation o426: milestone mystic-full-pair (05:00 PST) needs B's clip path + its switches line posted, then
-  `ttp obligation receipt o426 "<evidence>" --milestone mystic-full-pair`; milestone one-finetune-full (08:00 PST)
-  needs task 1140's Sulphur 3 clips (private/sulphur3/) read by the method.
+  `ttp obligation receipt o426 "<evidence>" --milestone mystic-full-pair`.
 
-## Next step on wake (t1143-early-b.rc exists)
-1. Read $D/b.results, tt-project/t1143/early.b.notify.txt under /home/smarton/fasth3/data/t1143/tmp or $D, and the
-   record out/v1nm025.d/v1nm025-alley-10-f49-d-s6.json (noise sha, load_env, step_cache_log).
+## Next step on wake
+1. Read tt-project/t1143/b.results, early.b.notify.txt and out/v1nm025.d/v1nm025-alley-10-f49-d-s6.json (noise sha,
+   `applied`, load switches, step_cache_log).
 2. Look at the clip (frames 24, 120, 216), its difference video, pick the seated-woman crop box, add to crops.json,
-   run post1143.py --crops; notify readings beside served-mysticfull-alley-s6; file the milestone receipt.
-3. When A (out/v1nm025/) is exported: A against B first pass (PSNR, PCC) and look; then C, D, E; hedgehog: --method.
-4. After the 10 s arms: 6 s step-cache pairs (arms a and n under v1n, v1nm025; h3.d beside), bisect if A misses and B passes.
+   run post1143.py --crops; notify readings beside served-mysticfull-alley-s6 and the Sulphur 3 clip; file the receipt.
+3. When A (out/v1nm025/) is exported: A against B by looking first, numbers after; then C, D, E; hedgehog: --method.
+4. A wrong and B right: bisect gates (.dg/.dq/.df/.dx, one job each). B as wrong as A while Sulphur 3 is clean on the
+   same path: the model or the recipe, not a default and not the load: say so.
+5. Then the 6 s pairs (above), TABLE.txt, the page, the conclusion.
