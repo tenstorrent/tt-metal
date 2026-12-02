@@ -179,3 +179,13 @@ wakes a model then if nothing came; set it 2 h after the last progress when it f
   /var/log/tt-device-broker/2026-12-02_121440_151.log (first error line 193; sent to the user 06:22 PST).
 - `seen1140.json`, `page1140.py` and `method1140.py` are tracked in the root since a20f721927cf: after an edit,
   `tt-project/harness/bin/tp-commit "tt-project: t1140 <what>" <paths>`.
+
+## State of 07:58 PST (run 4189, light wake)
+
+- tell1140.sh told two clips of blx04 job 176: `s3-ex4s-10-f49-d-s43` (scene detector: cut at 5.46 s, frame 131) and
+  `s3-ex4so-10-f49-d-s44` (base-format prompt: no cut; windows 0.118 / 0.123). It printed `JUDGE cut` (s3sw 16,
+  s3sr 0): not judged at light tier; handed off `waiting`, `wake_tier` standard, `retry_after_s` 0. The next run does
+  JUDGE cut as written above (read why the line says s3sw 16 first).
+- The cleaner deleted the Sulphur 3 file's weight cache (39 G; /home 509 G free): a later job on the plain file converts again.
+- Coordinator update of 07:56 PST (exceptions for the user's order of message id 2483, the four switches): acked; it
+  allows what the plan already does, no change.
