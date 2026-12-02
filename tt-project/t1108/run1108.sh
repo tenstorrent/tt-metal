@@ -59,7 +59,10 @@ prc=${PIPESTATUS[0]}
 ok=0; grep -aqE '(^|[^0-9])1 passed' run.last.log && ! grep -aqE '[0-9]+ (failed|error|skipped)' run.last.log && [ $prc = 0 ] && ok=1
 echo "t1108: pytest rc $prc ok $ok clips $(ls $O/*.mp4 2>/dev/null | grep -vc tmp) done $([ -e $O/done ] && echo yes || echo no) stopped $(cat $O/stopped 2>/dev/null | cut -c1-120)"
 if [ $ok = 1 ] && [ -e $O/done ]; then echo "T1108_EXIT=0"; exit 0; fi
-if [ $ok = 1 ] || [ $prc = 124 ] || [ $prc = 130 ] || [ $prc = 143 ]; then echo "T1108_EXIT=7"; exit 7; fi
+# pytest's own timeout cutting the one test is out of time too (job 007: cut in the first clip's audio decode while its
+# kernels compiled; what a job compiles stays in the JIT cache, so the next job goes on from there)
+cut=0; grep -aqE 'Failed: Timeout \(>[0-9.]+s\) from pytest-timeout' run.last.log && grep -aqE '(^|[^0-9])1 failed' run.last.log && ! grep -aqE '[0-9]+ error' run.last.log && cut=1
+if [ $ok = 1 ] || [ $cut = 1 ] || [ $prc = 124 ] || [ $prc = 130 ] || [ $prc = 143 ]; then echo "T1108_EXIT=7 (pytest rc $prc, cut by its timeout $cut)"; exit 7; fi
 echo "T1108_PYTEST_FAIL rc=$prc first error: $(grep -anE 'Error|FAILED|Traceback|refus|t1108:' run.last.log | head -1 | cut -c1-300)"
 [ $prc != 0 ] || prc=6
 echo "T1108_EXIT=$prc"; exit $prc

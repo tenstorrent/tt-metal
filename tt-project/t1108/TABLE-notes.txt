@@ -1,0 +1,10 @@
+Same conversion path for the pair (the 15:20 and 15:55 PST updates): main's Turbo row and Mystic 0.25 row are both rendered through the
+  same driver-side re-pack (repack1108.repack, one call, the file path its only difference). Check on the CPU, 16:19 PST 12-01
+  (same1108.py, record same1108.json): of the 534 tensors in each served file 332 are bit-identical between Turbo (v1t.safetensors) and
+  Mystic 0.25 (v1tm025.safetensors) and 202 differ (task #1111: the Mystic LoRA fused in at 0.25). The re-pack gives 638 tensors for
+  each file: the 336 that take nothing from a fused file tensor (they come from the 332 shared ones and base H3's time embedder) are
+  bit-identical for both files by sha256, none differs; the other 302 are made from the 202 fused tensors and differ. The step table,
+  basis and mean the unfolding uses are among the shared tensors, so the unfolding fit is the same for both files.
+Jobs: blx04 job 007 (Mystic 0.25, 16:08-16:18 PST 12-01) made no clip: its first clip compiled every kernel cold and pytest's 555 s
+  timeout cut it in the audio decode, after the 8 forwards and the VAE decode had run (log: last lines and first error in the hand-off).
+  What it compiled stays in the kernel cache; the job script now counts such a cut as out of time, and the next job goes on.

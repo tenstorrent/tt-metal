@@ -44,20 +44,24 @@ posted() { awk '{ print $3 }' $D/post1108.$1.posted 2>/dev/null || true; }
 # job of task #1109 is queued or running on blx04 or has ended since; after 30 minutes with none, submit and say so.
 sweep_rows() { timeout 40 tt-device-mcp status 2>/dev/null | awk '/^RECENT/ { r = 1; print "read ok"; next } r && $3 ~ /^[0-9]+$/ && /t1109|run1109/ { print $3, $8 }'; }
 gate() {
-  local old= rows n=0 id st
+  local old= rows n id st last
+  last=$(awk -F'\t' '$2 == "job" { id = $3 } END { print id }' "$CHAIN_STATE"); last=$((10#${last:-0}))  # our last job: a sweep job submitted after it counts
+  n=$(( ($(date +%s) - $(stat -c %Y "$CHAIN_STATE")) / 60 )); [ $n -ge 0 ] || n=0  # minutes since our last job ended
   while [ $n -lt 30 ]; do
     rows=$(sweep_rows)
     if [[ "$rows" == "read ok"* ]]; then
       [ -n "$old" ] || old=" $(awk 'NR > 1 && $2 != "queued" && $2 != "running" { printf "%s ", $1 }' <<< "$rows")"
       while read -r id st; do
         [ "$id" != read ] && [ -n "$id" ] || continue
-        if [ "$st" = queued ] || [ "$st" = running ] || [[ "$old" != *" $id "* ]]; then echo "job $id $st"; return 0; fi
+        if [ "$st" = queued ] || [ "$st" = running ] || [ $((10#$id)) -gt $last ] || [[ "$old" != *" $id "* ]]; then echo "job $id $st"; return 0; fi
       done <<< "$rows"
     fi
-    n=$((n + 1)); sleep 60
+    n=$((n + 1)); [ $n -lt 30 ] || break; sleep 60
   done
   return 1
 }
+# a failed job whose log the task read as a cut by time (its id on a line of <name>.cut) counts like exit 7: the chain goes on
+cutjob() { grep -qx "$1" $D/$N.cut 2>/dev/null; }
 declare -A TRY=([m025]=0 [v1t]=0 [hf]=0 [lx]=0)
 pick() {
   local L
@@ -116,7 +120,7 @@ while [ $turn -lt 16 ]; do
     fi
   fi
   have=$(posted $LABEL); [ "$after" -gt "${have:-0}" ] && post $LABEL &
-  [ "$CHAIN_JOB_EXIT" = 0 ] || [ "$CHAIN_JOB_EXIT" = 7 ] && continue
+  [ "$CHAIN_JOB_EXIT" = 0 ] || [ "$CHAIN_JOB_EXIT" = 7 ] || cutjob "$CHAIN_JOB_ID" && continue
   if [ "$CHAIN_JOB_STATUS" = killed ] || [ "$CHAIN_JOB_STATUS" = preempted ]; then
     [ $replay = 1 ] || sleep 120  # a user's job took the box (users go first): the next try waits its turn and resumes
     continue

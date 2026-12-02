@@ -28,8 +28,7 @@ rewritten; clips/, strips/, TABLE.txt). Data: /home/smarton/fasth3/data/t1108/ (
 ## State at 16:15 PST 12-01 (run 4042, woken by the 15:55 PST update)
 - chain1108.sh now holds the sweep-first gate: after a job of ours ended, the next is submitted only once a job of
   task #1109 (command matching t1109|run1109) is queued, running or newly ended on blx04; after 30 minutes with none it
-  submits and says so in a note. The chain was stopped and relaunched under run 4042 (chain1108.rundir names the run
-  folder; it adopted job 007). Job 007 (m025.1) started 16:08 PST; its first job compiles kernels cold.
+  submits and says so in a note. The chain was stopped and relaunched under run 4042 (it adopted job 007). Job 007 (m025.1) started 16:08 PST; its first job compiles kernels cold.
 - post1108.sh sends each arm's measure and strip paths to the user by `ttp notify` as its clips land
   (post1108.<label>.notified exists once sent; if missing after a post, send it by hand). The rule's word (kept or
   repainted on main) needs the look: a wake sends it by a second notify, Mystic first.
@@ -42,6 +41,22 @@ rewritten; clips/, strips/, TABLE.txt). Data: /home/smarton/fasth3/data/t1108/ (
 - Relayer strips read at 16:14 PST for comparison (drift2/, seed 42): Mystic at 50% the Greenfield sign is half
   hidden behind new plant shelves, at 75% and 100% the sign is gone and the wall is plant shelves (repainted); Turbo
   keeps the sign and wall to 100% (kept).
+
+## State at 16:25 PST 12-01 (run 4042, after job 007)
+- Job 007 (m025.1) ended 16:18 PST, status failed exit 1, no clip. Cause from its log (last lines: pytest summary
+  `1 failed ... in 555.90s`; first error line 2873 `E Failed: Timeout (>555.0s) from pytest-timeout`): the first clip
+  compiled every kernel cold (encoder 66 s, VAE encode 64 s, denoise 69 s of which the 7 later forwards 2.25 s each,
+  VAE decode 44 s) and was in the audio decode (vocoder) at 85 s when pytest's timeout fired; load 213.5 s + about
+  14 s before the clip. The JIT cache grew from 0.5 G to 2.7 G, so the next job starts warm up to the vocoder.
+- Fixes (driver side only): run1108.sh maps a cut by pytest's timeout (one failed test, 'Failed: Timeout ... from
+  pytest-timeout', no error) to exit 7 = out of time; chain1108.sh treats a failed job listed in chain1108.cut (007,
+  read by this run) like exit 7 and counts the gate's 30 minutes from the end of our last job; a sweep job submitted
+  after our last job also passes the gate. device-lint passes on the edited job script.
+- Chain relaunched 16:23 PST as detached job chain1108b of run 4042 (rc path in chain1108.rcfile, read by
+  wait1108.sh); it replayed m025.1 and waits at the gate for m025.2: a task #1109 job on blx04, or 16:48 PST.
+  Jobs started: 1 of 5.
+- same1108.json (16:19 PST): 534 file tensors, 332 shared, 202 fused; 638 re-packed, 336 from shared tensors only, all
+  336 identical for both files, 302 differ. In TABLE-notes.txt.
 
 ## Files
 - run1108.sh (job), drive_t1108.py (pytest driver, copied into the main worktree for a job and removed), repack1108.py,

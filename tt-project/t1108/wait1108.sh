@@ -4,9 +4,9 @@
 #   wait1108.sh pair <epoch>         Mystic and Turbo clips posted
 #   wait1108.sh end <epoch>          the chain ended or died
 # each also passes once the chain ended or died, or the time bound passed
-d=/home/smarton/fasth3/tt-metal/tt-project/t1108; r=$(cat $d/chain1108.rundir 2>/dev/null)
+d=/home/smarton/fasth3/tt-metal/tt-project/t1108; r=$(cat $d/chain1108.rcfile 2>/dev/null)  # the detached chain's rc file
 [ -e $d/chain1108.done ] && { echo "t1108: chain ended (code $(cat $d/chain1108.done))"; exit 0; }
-[ -n "$r" ] && [ -e $r/chain1108.rc ] && { echo "t1108: chain process ended (rc $(cat $r/chain1108.rc))"; exit 0; }
+[ -n "$r" ] && [ -e $r ] && { echo "t1108: chain process ended (rc $(cat $r))"; exit 0; }
 m=$1; shift
 if [ "$m" = arm ]; then
   l=$1; shift
