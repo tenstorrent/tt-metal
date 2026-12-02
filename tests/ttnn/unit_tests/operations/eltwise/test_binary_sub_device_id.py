@@ -69,6 +69,32 @@ def test_binary_tensor_tensor_with_sub_device_id(device, op_fn, op_name, sub_dev
         teardown_sub_device(device, sub_device_manager)
 
 
+@pytest.mark.parametrize("row_major_input", ["a", "b"])
+@pytest.mark.parametrize("sub_device_idx", [0, 1])
+@skip_for_slow_dispatch()
+def test_binary_mixed_layout_with_sub_device_id(device, row_major_input, sub_device_idx):
+    """The ROW_MAJOR input is tilized on the requested sub-device."""
+    torch.manual_seed(0)
+    # 32 tile rows spread a full-grid tilize past the cores of either sub-device.
+    shape = [1, 1, 1024, 64]
+
+    sub_device_manager = setup_sub_device(device)
+    try:
+        torch_a = torch.randn(shape, dtype=torch.bfloat16)
+        torch_b = torch.randn(shape, dtype=torch.bfloat16)
+        layout_a = ttnn.ROW_MAJOR_LAYOUT if row_major_input == "a" else ttnn.TILE_LAYOUT
+        layout_b = ttnn.ROW_MAJOR_LAYOUT if row_major_input == "b" else ttnn.TILE_LAYOUT
+
+        tt_a = ttnn.from_torch(torch_a, dtype=ttnn.bfloat16, layout=layout_a, device=device)
+        tt_b = ttnn.from_torch(torch_b, dtype=ttnn.bfloat16, layout=layout_b, device=device)
+
+        result = ttnn.add(tt_a, tt_b, sub_device_id=ttnn.SubDeviceId(sub_device_idx))
+
+        assert torch.allclose(torch_a + torch_b, ttnn.to_torch(result), atol=0.1, rtol=0.01)
+    finally:
+        teardown_sub_device(device, sub_device_manager)
+
+
 # ---------------------------------------------------------------------------
 # Tensor-Scalar binary ops with sub_device_id
 # ---------------------------------------------------------------------------
