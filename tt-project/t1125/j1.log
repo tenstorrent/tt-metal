@@ -1,0 +1,2 @@
+T1125 check ok: v1t on 3159993419c835d11bfd3161d1c3a7cc22552e8c, build 637749d9365e50e6d6606036abca19e6577b39b5, plan ex4i-10-f8-e-s42,ex4i-10-f8-l-s42,ex4i-10-f8-e-s43,ex4i-10-f8-l-s43,ex1-10-f8-l-s42,ex1-10-f8-l-s43,ex4i-10-f6-e-s42,ex4i-10-f6-l-s42,ex4i-10-f6-e-s43,ex4i-10-f6-l-s43,ex1-10-f6-l-s42,ex1-10-f6-l-s43, optional ex1-10-f8-e-s42,ex4i-10-f8-g-s42,ex1-10-f8-g-s42,ex4i-10-f12-l-s42,ex4i-10-f12-e-s42, adapter none, file /home/sulphur/models/v1/v1t.safetensors
+[chain] 2026-12-02 07:00:30 j1.1: submitted job 097
