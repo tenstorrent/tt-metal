@@ -25,6 +25,7 @@ from helpers.pack import (
     pack_bfp4_b,
     pack_bfp8_b,
     pack_bfp16,
+    pack_dense_tiles,
     pack_fp8_e4m3,
     pack_fp16,
     pack_fp32,
@@ -200,6 +201,14 @@ def pack_to_l1(
         return bytearray(batch_packer(whole, num_faces, face_r_dim, tile_count))
     if tile_count and l1_format in FIXED_WIDTH_L1_FORMATS:
         return bytearray(_call_accepted(packer, whole, twos_complement=twos_complement))
+    if tile_count and not use_srcs:
+        # The block floats, which neither shortcut above covers. Same function
+        # the harness packs its stimuli with, so the golden's bytes and the
+        # device's come from one place. Returns None for anything it does not
+        # handle, which is the signal to fall through to the loop.
+        dense = pack_dense_tiles(whole, tile_count, packer, num_faces, face_r_dim)
+        if dense is not None:
+            return bytearray(dense)
 
     packed = bytearray()
     for tile in range(tile_count):
