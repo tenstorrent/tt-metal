@@ -49,7 +49,21 @@ No push: a measure and a look.
 - `chart1110.py ROWS.tsv bgkept.jsonl`: the table from hand-written rows (clip, where, attention, length, size, seed,
   forwards, export, stills 50%, stills 100%, strip) plus the bgkept numbers, their band and the line by the rule.
 
+- 16:07 PST coordinator update: job 008 stays; a later job of ours goes only once a job of task #1109 (the strength
+  sweep) with a higher id is in the broker's queue or recent list, or 30 minutes after our last job ended (then a
+  note): `run1110.sh ... check` waits for that (the chain calls it before every submit). The moment the control's
+  clips are scored: `ttp notify` (normal) kept_50, kept_100, kept_min, strip and clip paths per length, size and seed,
+  whether a 10 s 1344x768 seed 42 clip from blx04 is among them (no: taken out on the 15:52 PST update), and when the
+  reference can end. Task #1111 cleared the fuse arithmetic (the served file is Turbo + 0.25 x the Mystic LoRA, our
+  tree adds nothing at load): a reference that repaints points at the weights on this base, one that keeps at our port.
+- 16:15 PST run 4036 handed off waiting on `post1110` and `runtest1110`. The smoke test holds this task's one
+  fasth3-cpu place until about 16:41 PST (8 forwards x 280 s), so the post step starts after it.
+
 ## Next step
+0. On the wake: `tail tt-project/state/runs/4036/post1110.log`, `cat tt-project/t1110/chain1110-ctl.results`,
+   `/home/smarton/fasth3/data/t1110/dev/renders.jsonl` (ok cells, `step_s`), `dev/run.last.log` (lines with `attention: `
+   say dense); the smoke test's `test/run/ref.mp4` (first frame against `test/key.png`). A failed job: its last 20 log
+   lines and first error line (`/var/log/tt-device-broker/*_<id>.log`).
 1. When `chain1110-ctl.done` exists: read `dev/renders.jsonl` and `dev/run.last.log` (dense confirmed by the log lines with
    `attention: `, 8 forwards a cell); `bash tt-project/t1110/post1110.sh`; read each strip by RULE.txt; write the length
    chart; `ttp notify` it.
