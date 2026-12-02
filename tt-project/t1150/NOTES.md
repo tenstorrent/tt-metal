@@ -175,3 +175,27 @@ Six one-clip jobs on the served tree 9cf21b09f31b, hedgehog start frame seed 44,
    the own-pairs milestone receipt was filed at 11:02 (`own/receipt-own-pairs`). Progress on both every 2 h.
 5. Final hand-off `no_push`; ledger entries 6964 and 6967 of blx04 are closed when the task ends
    (`ttp machines change close <id>`); remove the mktemp scratch.
+
+## Run 4253 (12:38-12:50 PST 12-02): the split read to its end; the task is finished
+
+- Jobs 243 (og, matmul mode alone, ended 12:14 PST) and 246 (of, FF-up alone, ended 12:35 PST) completed; the
+  watcher own3 ended rc 0 at 12:37 PST. All eight jobs are used (223, 224, 227, 232, 235, 237, 243, 246). No job
+  was submitted in this run.
+- The answer (TABLE.txt "The split by the numbers" and "The split"): no single switch carries the whole gain.
+  Static regions: to_qkv at hifi2 alone, 92% / 90% of the four-off gain, +0.02 s a forward. Detail: shared; ring
+  SDPA alone 101% / 34% (frames 24 / 120, +0.35 s a forward), FF-up 22% / 40% (+0.04 s), matmul mode 1% / 7%
+  (+0.05 s), to_qkv 1% / -33%. The shares at frame 120 add up to 48%. All four off: +0.49 s a forward, about
+  +3.9 s a clip at 8 forwards.
+- Reads `split-og` and `split-of`, the cost line per switch, the split section, "Not checked" and "Told to sulphur"
+  were written in mkreads1150.py; TABLE.txt and pages/index.html were rebuilt (19 reads, 6 sections, 42 clips,
+  21 pairs, every proof ok). `own/read/split` is set.
+- Told: note 74accf8e2605a87e to sulphur at 12:40 PST (no request, the last); `ttp notify` to the user at 12:42 PST
+  (queued to the run's end). That alert names 12:55 PST for the note: wrong, 12:40 PST is right; the table has 12:40.
+- Mystic 8 (v1tm025) does not show the gain by RULE.txt: no tree default change for it is supported by this task.
+- Disk: /home/smarton/fasth3/data/t1150 trimmed from 4.5 G to 175 M (jit copy, tree snapshot and weight links
+  removed; out/, tmp/, frames/, own/ kept because page1150.sh reads them). Ledger entry 6967 closed; entry 6964
+  edited to the 175 M that is left, it ends 2026-12-09 07:47 PST (undo: `rm -rf /home/smarton/fasth3/data/t1150`).
+- Not done, named in the hand-off: no arm with two of the four off (to_qkv + ring SDPA), no VBench or
+  background-stability row, nobody watched motion.
+
+Nothing is left for a next run.

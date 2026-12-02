@@ -33,6 +33,16 @@
   "AI read of the stills (nobody watched motion): 4x hedgehog crop at frame 120: about the same as A (a faint eyelash on one eye); the sign's lettering is the same.",
   "AI read of the stills (nobody watched motion): frame-difference image of the text window: B is visibly dimmer than A with fewer bright specks, most clearly at frame 120."
  ],
+ "split-og": [
+  "RESULT: matmul mode accurate alone against the four on (jobs 243 and 227). Detail +0% at frame 24 and +1% at frame 120; static text +2%, leaves +5%; brightness no difference: NO DIFFERENCE on every measure. It carries nothing alone. The two clips are nearly the same pixels (38 to 43 dB).",
+  "AI read of the stills (nobody watched motion): 4x hedgehog crop at frame 120: the same as A (no eyelashes, the same mouth and fur); the sign's lettering is the same.",
+  "AI read of the stills (nobody watched motion): frame-difference image of the text window: as bright as A at all four frames."
+ ],
+ "split-of": [
+  "RESULT: FF-up at hifi2 alone against the four on (jobs 246 and 227). Detail +2% at frame 24 and +4% at frame 120 (22% and 40% of the four-off gain); static text +7%, leaves +6% (a little more change than A, inside the no-difference band); brightness no difference. It carries neither measure alone.",
+  "AI read of the stills (nobody watched motion): 4x hedgehog crop at frame 120: the eyes are drawn a little differently (a coloured rim around the iris, heavier lids) and the mouth shows teeth as in the four-off clip; no eyelashes; fur and the sign's lettering are the same. Of the one-off arms this one moves the picture most (28 dB against A at frame 120).",
+  "AI read of the stills (nobody watched motion): frame-difference image of the text window: about as bright as A; a bright speck remains at frame 120."
+ ],
  "own-v1t4-ex4": [
   "RESULT: this pair does not show the gain by RULE.txt. Detail is 8% higher in B at frame 24 and 9% at frame 120 (small; the rule asks for 10% at both). Static regions: text 28% lower in B, leaves 19% lower (small; the rule asks for 20% on both). Brightness: B is 0.7 grey levels further from the start picture at frame 120 (small).",
   "AI read of the stills (nobody watched motion): 4x crops at frame 120: B's hedgehog has eyelashes and a clearer mouth line, the fur slightly crisper; the sign is about equal.",
