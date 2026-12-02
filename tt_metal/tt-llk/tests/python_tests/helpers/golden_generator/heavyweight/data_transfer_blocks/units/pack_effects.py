@@ -19,7 +19,7 @@ from helpers.format_config import DataFormat
 from helpers.llk_params import PackerReluType, StochasticRounding
 from helpers.tile_constants import MAX_FACE_R_DIM
 
-# Datums per row of the edge-mask geometry, each mask is 16 bits wide.
+# Datums per row of the edge-mask geometry. Each mask is 16 bits wide.
 EDGE_MASK_WIDTH = 16
 
 # Number of selectable edge masks the hardware holds.
@@ -27,7 +27,7 @@ EDGE_MASK_COUNT = 4
 
 
 class EdgeMaskMode(IntEnum):
-    """What a masked datum becomes. ``IntEnum``, so a raw 0 or 1 compares."""
+    """What a masked datum becomes. An ``IntEnum``, so a raw 0 or 1 compares equal."""
 
     ZERO = 0
     #: Saturates negative, so a masked datum loses a following max-reduce.
@@ -111,7 +111,8 @@ class PackEdgeMask:
         else:
             selectors = list(self.select)
             if self.select_period is None:
-                # A hand-built list is literal: too short is a mistake.
+                # A hand-built list is used as-is, so one that is too short is
+                # an error.
                 if len(selectors) < rows:
                     raise ValueError(
                         f"select has {len(selectors)} entries for {rows} rows"
@@ -142,7 +143,7 @@ class PackEdgeMask:
         if self.mode == EdgeMaskMode.NEG_SATURATE:
             if not flat.is_floating_point():
                 # -inf has no integer encoding and nothing programs this mode
-                # yet, so say so rather than guess at INT_MIN.
+                # yet, so raise instead of guessing at INT_MIN.
                 raise ValueError(
                     f"{EdgeMaskMode.NEG_SATURATE.name} is not modelled for an "
                     f"integer Dest ({flat.dtype}); only {EdgeMaskMode.ZERO.name} is"
@@ -162,8 +163,8 @@ FP16_THRESHOLD_FORMATS = frozenset({DataFormat.Float16, DataFormat.Bfp8})
 def _encode_threshold_bits(threshold: float, dest_format: DataFormat) -> int:
     """The 16-bit threshold field as the packer's config register stores it.
 
-    16 bits whatever the pack format: the Float16 family reads them as fp16
-    and rounds, everything else as bf16 and truncates.
+    Always 16 bits, whatever the pack format. The Float16 family reads them as
+    fp16 and rounds, everything else reads them as bf16 and truncates.
     """
     if dest_format in FP16_THRESHOLD_FORMATS:
         return torch.tensor(threshold, dtype=torch.float16).view(torch.uint16).item()
@@ -239,7 +240,8 @@ STOCH_RND_EFFECTS = {
 def is_deterministic(stoch_rnd: StochasticRounding) -> bool:
     """Whether this golden can reproduce `stoch_rnd` bit-exactly.
 
-    Only ``No``: the rest draw from a device-seeded sequence, ``Fpu`` included.
+    Only ``No``. All other modes, ``Fpu`` included, draw from a device-seeded
+    sequence.
     """
     return stoch_rnd is StochasticRounding.No
 

@@ -3,11 +3,11 @@
 
 """The architectures, assembled from units.
 
-Not a subclass of the blocks: a small object holding one unit per hardware
-stage, injected into :class:`.DataTransferBlocks`. They differ in three things
-today -- which L1 formats they hold, the unpacker's legality tables, and the
-multiplier's width per fidelity phase -- and sit side by side so comparing two
-is a diff rather than a walk through two files.
+An architecture is a small object holding one unit per hardware stage, passed
+into :class:`.DataTransferBlocks` (it is not a subclass of the blocks). Today
+the architectures differ in three things: which L1 formats they hold, the
+unpacker's legality tables, and the multiplier's width per fidelity phase. They
+sit side by side in this file so two of them are easy to compare.
 """
 
 from typing import ClassVar
@@ -46,13 +46,14 @@ _QUASAR_PACK_NARROW = (
 class ArchGolden:
     """One unit per hardware stage, for one architecture.
 
-    No SFPU unit: nothing here models it, so the member would be an empty class
-    every architecture had to supply.
+    There is no SFPU unit. Nothing here models the SFPU, so it would be an
+    empty class that every architecture has to supply.
 
-    Annotated class attributes, not ``@property @abstractmethod``: a subclass
-    overriding a property with a plain class attribute leaves
-    ``__abstractmethods__`` empty, so ``ABCMeta`` would enforce nothing.
-    ``__init_subclass__`` below is the check that runs.
+    The units are annotated class attributes rather than
+    ``@property @abstractmethod``. A subclass that overrides a property with a
+    plain class attribute leaves ``__abstractmethods__`` empty, so ``ABCMeta``
+    would not enforce anything. The check that actually runs is
+    ``__init_subclass__`` below.
     """
 
     #: Which L1 formats this architecture holds, and the checks on them.
@@ -102,10 +103,10 @@ class QuasarArch(ArchGolden):
 
     l1 = _QUASAR_L1
 
-    # Integers stay in their own width, and Int32 is absent: it unpacks to Dest
-    # or SrcS only. MxFp4's 2x register formats are omitted -- the hardware
-    # makes them, this golden has no model of their layout, so it refuses them
-    # rather than answering with the plain-MxFp4 one.
+    # Integers stay in their own width. Int32 is missing because it only unpacks
+    # to Dest or SrcS. MxFp4's 2x register formats are also left out: the
+    # hardware produces them, but this golden does not model their layout, so
+    # it refuses them instead of answering with the plain MxFp4 layout.
     unpack = Unpack(
         _QUASAR_L1,
         to_src_formats={
@@ -158,7 +159,7 @@ class QuasarArch(ArchGolden):
         edge_mask_masked_when_set=True,
         promotes_outlier_to_32_bit_dest=False,
         # Quasar's packer converts a 32-bit Dest itself, so it reads Dest's own
-        # format; Wormhole and Blackhole let the gasket convert first.
+        # format. Wormhole and Blackhole let the gasket convert first.
         gasket_converts_wide_dest=False,
         dest_ties_away=False,
     )
@@ -209,15 +210,17 @@ class WormholeArch(ArchGolden):
 
     ``Fp8_e4m3`` is absent because Wormhole's only fp8 is Lf8 (e5m2), which has
     no ``DataFormat`` in the harness and so no codec. The unpacker's pair table
-    is empty -- unmodelled, not a claim that everything is legal -- but the
-    FPU's mantissa split is set, so a multiply decomposes into phases.
+    is empty, which means it is not modelled, not that every pair is legal.
+    The FPU's mantissa split is set though, so a multiply still decomposes into
+    phases.
     """
 
     l1 = _WORMHOLE_L1
     unpack = Unpack(_WORMHOLE_L1)
-    # dest_ties_away deliberately unset, here and on the Pack below: the
-    # evidence for ties away from zero covers the matmul path, not the add and
-    # subtract modelled here. Unset means a write landing on a tie warns.
+    # dest_ties_away is left unset on purpose, here and on the Pack below. The
+    # evidence for ties away from zero only covers the matmul path, not the add
+    # and subtract modelled here. While it is unset, a Dest write that lands on
+    # a tie raises a warning.
     fpu = Fpu(
         _WORMHOLE_L1,
         mantissa_split=_WH_BH_MANTISSA_SPLIT,

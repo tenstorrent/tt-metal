@@ -13,13 +13,13 @@ Two subpackages, each with a README:
 * :mod:`.operations`: the pipelines, and the engine that runs them.
 * :mod:`.data_transfer_blocks`: what each transfer does to a buffer.
 
-:mod:`.mismatch` sits alongside them and is for failures only, adding what a
-value dump lacks: *how badly*, in lattice steps rather than absolute error, and
-the golden's pre-pack Dest beside the packed result. Use it with
-``passed_test``, which prints the failing tiles.
+:mod:`.mismatch` sits alongside them and is only used on failures. It adds
+what a plain value dump is missing: *how far off* each value is, in lattice
+steps rather than absolute error, and the golden's pre-pack Dest next to the
+packed result. Use it with ``passed_test``, which prints the failing tiles.
 
-Writing a test touches only the first. Pick the golden for your architecture and
-hand it tensors::
+Writing a test only involves the first one. Pick the golden for your
+architecture and hand it tensors::
 
     from helpers.golden_generator.heavyweight.operations.quasar_operations import (
         QuasarDataCopyGolden,

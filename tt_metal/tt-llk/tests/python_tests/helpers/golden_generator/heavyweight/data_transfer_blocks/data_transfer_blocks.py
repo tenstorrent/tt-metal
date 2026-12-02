@@ -10,8 +10,8 @@ chain them:
     l1_bytes -> l1_to_srcA -> [math] -> dest_to_l1 -> l1_bytes
 
 There is no quantization step. Storing a tensor as MxFp8R *is* the
-quantization. This class is the facade: the transfers live in units, and an
-architecture is a set of those units injected here.
+quantization. This class is the facade. The transfers live in units, and an
+architecture is a set of those units passed in here.
 
 See `README.md` for what each block models and why.
 """
@@ -38,9 +38,10 @@ from .arch import (
 )
 from .l1_support import Geometry, L1Buffer, L1Support
 
-# Re-exported so the operations layer imports the register rules from the
-# blocks that apply them rather than reaching past into storage. The noqa and
-# the __all__ entry both stop autoflake deleting what looks unused.
+# Re-exported so the operations layer can import the register rules from the
+# blocks that apply them, instead of reaching into storage directly. The noqa
+# and the __all__ entry both stop autoflake from removing imports that look
+# unused.
 from .storage import (  # noqa: F401
     BF16_MANT_BITS,
     DEST_32_BIT_FORMATS,
@@ -199,7 +200,7 @@ class DataTransferBlocks:
     def pack_to_l1(
         self, tensor: torch.Tensor, l1_format: DataFormat, **geometry
     ) -> bytearray:
-        """Lay `tensor` out in L1 as `l1_format`. Where precision is lost."""
+        """Lay `tensor` out in L1 as `l1_format`. This is where precision is lost."""
         return self.arch.l1.write(tensor, l1_format, Geometry(**geometry))
 
     def unpack_from_l1(
@@ -257,7 +258,7 @@ class DataTransferBlocks:
         )
 
     # ------------------------------------------------------------------
-    # The FPU. Forwarded one method at a time, so an operation never holds one.
+    # FPU methods, forwarded one by one so an operation never holds the Fpu.
     # ------------------------------------------------------------------
 
     def fpu_elementwise(
@@ -303,9 +304,9 @@ class DataTransferBlocks:
         self.arch.fpu.warn_split_unmodelled(trace_label)
 
 
-# Factories, not subclasses: a subclass would reintroduce somewhere to override
-# a transfer. Plain functions, not ``partial``, which loses the docstring, the
-# signature and the return annotation.
+# Factory functions rather than subclasses, because a subclass would bring back
+# a place to override a transfer. Plain functions rather than ``partial``,
+# which loses the docstring, the signature and the return annotation.
 
 
 def QuasarDataTransferBlocks() -> DataTransferBlocks:

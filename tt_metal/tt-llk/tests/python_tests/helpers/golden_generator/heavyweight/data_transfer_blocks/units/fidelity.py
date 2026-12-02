@@ -67,8 +67,9 @@ def fidelity_phases(math_fidelity: MathFidelity) -> range:
 def warn_unmodelled_split(trace_label: str, arch_name: str) -> None:
     """Warn that this architecture's multiply is the exact product.
 
-    "HiFi4 included" is not a slip: the per-phase masks never reach SrcA's
-    least significant bit, so no fidelity is exact on the device.
+    The "HiFi4 included" in the message is intentional. The per-phase masks
+    never reach SrcA's least significant bit, so no fidelity is exact on the
+    device.
     """
     warnings.warn(
         f"{arch_name} computes {trace_label} as an exact product: this "
@@ -86,8 +87,9 @@ def split_mantissa(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Split into (high, low) at `keep_bits` explicit mantissa bits.
 
-    The low half is ``value - high``, not masked bits: the implicit leading 1
-    belongs to the high half, so a masked mantissa is not the remainder.
+    The low half is computed as ``value - high`` rather than by masking bits.
+    The implicit leading 1 belongs to the high half, so the masked-off mantissa
+    bits alone are not the remainder.
     """
     high = truncate_mantissa(values, keep_bits)
     return high, values.to(torch.float32) - high
@@ -119,9 +121,10 @@ class OperandSplit:
         a, b = self._a[a_half], self._b[b_half]
         if not self._any_bad:
             return a, b
-        # Carried raw on phase 0 and zeroed afterwards, so a non-finite datum
-        # reaches the result exactly once. See `README.md`, "Infinities and
-        # NaNs", for why zeroing the low half alone is not enough.
+        # Non-finite datums pass through as-is on phase 0 and are zeroed on later
+        # phases, so each one reaches the result exactly once. See `README.md`,
+        # "Infinities and NaNs", for why zeroing the low half alone is not
+        # enough.
         if phase == 0:
             return (
                 torch.where(self._bad_a, self._srcA, a),
@@ -136,8 +139,8 @@ class OperandSplit:
 class PhaseMemo:
     """What the phases of one multiply share, kept from one phase to the next.
 
-    One operand pair. A different pair, or the same tensors changed in place,
-    starts it over, so a stale entry is never read.
+    Holds one operand pair. A different pair, or the same tensors modified in
+    place, clears it, so a stale entry is never read.
     """
 
     def __init__(self) -> None:
@@ -185,8 +188,8 @@ def min_normal_exponent(dest_format: DataFormat) -> Optional[int]:
 def non_finite_lanes(srcA: torch.Tensor, srcB: torch.Tensor) -> torch.Tensor:
     """Lanes where either operand is an infinity or a NaN.
 
-    ``frexp`` reports exponent 0 for one, which reads as a magnitude near
-    2^-1, and the split and flush rules both assume a finite operand.
+    ``frexp`` reports exponent 0 for these, which looks like a magnitude near
+    2^-1, and both the split and the flush rules assume finite operands.
     """
     return ~(torch.isfinite(srcA.float()) & torch.isfinite(srcB.float()))
 
@@ -199,7 +202,7 @@ def pre_carry_dead_lanes(
     The FPU adds the two *stored* exponents and compares that against the
     floor, before the mantissa product can carry, so the test is one binade
     pessimistic and flushes lanes whose exact product would have been normal.
-    Depends on the operands alone, so one multiply needs it once.
+    It depends only on the operands, so it is computed once per multiply.
     """
     # Without the guard, frexp's exponent 0 for a non-finite operand reads as
     # ~2^-1 and Inf * b flushes to zero for any small |b|.

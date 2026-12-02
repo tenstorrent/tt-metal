@@ -3,8 +3,8 @@
 
 """The warning this package raises, and who it blames.
 
-Imports nothing from this package, so any unit can use it without the three
-that raise it having to import one another.
+It imports nothing from this package, so any unit can use it without the
+three units that raise it having to import each other.
 """
 
 import inspect
@@ -17,8 +17,8 @@ class UnmodelledHardwareWarning(RuntimeWarning):
     """A hardware behaviour this golden knowingly does not reproduce."""
 
 
-#: Frames inside here are plumbing. A warning raised in one is about something
-#: the caller outside asked for.
+#: Frames inside this package are internal plumbing. A warning raised in one of
+#: them is about something the caller outside the package asked for.
 _PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 
 
@@ -29,9 +29,10 @@ def caller_stacklevel() -> int:
 
         warnings.warn(..., UnmodelledHardwareWarning, stacklevel=caller_stacklevel())
 
-    Counted, not hard-coded: a constant is a claim about how many wrappers sit
-    between a unit and whoever asked, and a wrong one does not fail, it blames
-    the wrong file. See `README.md`, "Who a warning blames".
+    The level is counted rather than hard-coded. A constant assumes a fixed
+    number of wrappers between a unit and the caller, and if that number is
+    wrong nothing fails, the warning just points at the wrong file. See
+    `README.md`, "Who a warning blames".
     """
     frame = inspect.currentframe()
     if frame is None:

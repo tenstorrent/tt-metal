@@ -79,9 +79,9 @@ class Pack:
         # bits, and whether getting there rounds.
         self.early_conversion = early_conversion or {}
 
-        # Must match the Fpu's: two units on one architecture rounding
-        # differently is worse than either rounding wrongly, since only one of
-        # them is ever checked.
+        # Must match the Fpu's setting. Two units on one architecture rounding
+        # differently is worse than either of them rounding wrongly, since only
+        # one of them ever gets checked.
         self.dest_ties_away = dest_ties_away
 
         self.l1 = l1
@@ -98,9 +98,9 @@ class Pack:
     def check_pack_pair(self, dest_format: DataFormat, l1_format: DataFormat) -> None:
         """Refuse a ``Dest -> L1`` pair this architecture's packer cannot do.
 
-        Unchecked, a Float16 Dest packed to Float32 returns believable bytes
-        for a conversion the hardware refuses. See `README.md`, "What the
-        packer will and will not convert".
+        Without this check, packing a Float16 Dest to Float32 would return
+        believable bytes for a conversion the hardware does not do. See
+        `README.md`, "What the packer will and will not convert".
         """
         if not self.to_l1_formats:
             return
@@ -117,8 +117,9 @@ class Pack:
     ) -> DataFormat:
         """The format the packer reads out of Dest.
 
-        Usually Dest's own; with a 32-bit Dest behind a converting gasket it is
-        the output format, which is what the ReLU threshold is then encoded in.
+        Usually Dest's own format. With a 32-bit Dest behind a converting
+        gasket it is the output format, and the ReLU threshold is then encoded
+        in that format.
         """
         if self.gasket_converts_wide_dest and dest_format in DEST_32_BIT_FORMATS:
             return l1_format
@@ -127,11 +128,11 @@ class Pack:
     def check_outlier_promotion(
         self, dest_format: DataFormat, l1_format: DataFormat
     ) -> None:
-        """Refuse the 16-bit Dest the harness would have promoted away.
+        """Reject a 16-bit Dest that the harness would have promoted to 32-bit.
 
         ``TestConfig`` turns ``dest_acc`` on for an exponent-B input with a
-        Float16 output, so the device runs 32-bit Dest. Unchecked, the gap
-        looks like an arithmetic bug.
+        Float16 output, so the device runs 32-bit Dest. Without this check, the
+        difference would look like an arithmetic bug.
         """
         if (
             self.promotes_outlier_to_32_bit_dest
@@ -160,17 +161,17 @@ class Pack:
     ) -> bytearray:
         """Pack Dest into L1, the T2 half that mirrors the unpacker.
 
-        Early conversion, ReLU, edge mask, late conversion. `dest_format`
-        cannot be inferred from `l1_format`: Dest follows the *unpacker's*
-        output. Any `stoch_rnd` other than ``No`` warns.
+        The stages are early conversion, ReLU, edge mask, then late conversion.
+        `dest_format` cannot be inferred from `l1_format` because Dest follows
+        the *unpacker's* output. Any `stoch_rnd` other than ``No`` warns.
         """
         self.l1.check_dest_format(dest_format)
         self.check_pack_pair(dest_format, l1_format)
         if not is_deterministic(stoch_rnd):
-            # Name the stage actually randomised: under Fpu the packer behaves
-            # normally and it is the Dest write that drifts.
+            # Name the stage that is actually randomised. With Fpu, the packer
+            # behaves normally and it is the Dest write that drifts.
             warnings.warn(
-                f"{stoch_rnd} cannot be reproduced -- "
+                f"{stoch_rnd} cannot be reproduced: "
                 f"{STOCH_RND_EFFECTS[stoch_rnd]}, driven by a device-seeded "
                 f"pseudo-random sequence. These bytes are the round-to-nearest "
                 f"result, which hardware matches only in expectation: each datum "
@@ -180,20 +181,21 @@ class Pack:
                 stacklevel=caller_stacklevel(),
             )
         self.check_outlier_promotion(dest_format, l1_format)
-        # Usually a no-op, since src_to_dest already wrote at Dest precision;
-        # a safety net for a caller that bypassed Dest.
+        # Usually a no-op, since src_to_dest already wrote at Dest precision.
+        # It is a safety net for a caller that skipped Dest.
         values = to_dest_storage(dest_values, dest_format, bool(self.dest_ties_away))
         pack_src = self.pack_src_format(dest_format, l1_format)
-        # Not ``pack_src != dest_format``: that agrees today only because
-        # Float32 Dest to Float32 L1 has a no-op entry.
+        # Don't test ``pack_src != dest_format`` here. That gives the same
+        # answer today only because Float32 Dest to Float32 L1 has a no-op
+        # entry.
         if self.gasket_converts_wide_dest and dest_format in DEST_32_BIT_FORMATS:
             early = self.early_conversion.get(l1_format)
             if early is not None:
-                # Runs before ReLU, so a datum just above the threshold that
-                # narrows onto it is flushed.
+                # This runs before ReLU, so a datum just above the threshold
+                # that narrows down onto it gets flushed.
                 early_bits, stage_rounds = early
-                # A packer that truncates to this output truncates here too:
-                # rounding early would survive the late stage and move bytes.
+                # A packer that truncates to this output also truncates here.
+                # Rounding early would survive the late stage and change bytes.
                 if stage_rounds and not self.truncates_to(l1_format, dest_format):
                     values = pack_early_round(values, early_bits)
                 else:

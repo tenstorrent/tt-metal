@@ -5,9 +5,9 @@
 
 A unit owns its transfers and the format tables that go with them, so an
 architecture is assembled from units rather than subclassed (:mod:`..arch`).
-:mod:`.fidelity` and :mod:`.pack_effects` are not units: each describes one
-unit's behaviour and is touched by no other, so it sits beside it. A module
-more than one unit needs lives at the package root.
+:mod:`.fidelity` and :mod:`.pack_effects` are not units. Each one describes the
+behaviour of a single unit and nothing else uses it, so it sits next to that
+unit. Modules that more than one unit needs live at the package root.
 
 There is no SFPU unit: nothing in this golden models the SFPU.
 """
