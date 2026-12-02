@@ -101,9 +101,10 @@ std::optional<Tensor> unpack_native_affine(std::string_view name, const std::opt
     const uint64_t needed = static_cast<uint64_t>(count) * stride;
     if (static_cast<uint64_t>(K) * kRow < needed) {
         throw std::invalid_argument(fmt::format(
-            "group_norm: {} of shape {} is read in the packed (1, 1, K, 32) layout, which for C={}{} needs K >= {}; "
-            "pass a plain (1, 1, 1, {}) tensor",
+            "group_norm: {} ({}) of shape {} is read in the packed (1, 1, K, 32) layout, which for C={}{} needs K >= "
+            "{}; pass a plain (1, 1, 1, {}) tensor",
             name,
+            name == "weight" ? "gamma" : "beta",
             s,
             C,
             count > 1 ? fmt::format(" in {} shard columns of {}", count, chunk) : std::string(),

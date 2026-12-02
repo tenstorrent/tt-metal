@@ -169,7 +169,7 @@ def test_non_positive_epsilon(device, dtype, eps):
 
 def test_zero_epsilon_constant_group(device):
     """eps=0 with one constant group: torch gives NaN there (0 * inf). The device's x * rstd - mean * rstd is 0 when
-    rstd is finite and NaN when it is inf, so the group is either; the other groups match torch."""
+    rstd is finite and non-finite (NaN or inf) when it is not, so the group is either; the other groups match torch."""
     torch.manual_seed(0)
     shape, G = (1, 1, 64, 128), 4
     x = torch.randn(shape).to(torch.bfloat16)
@@ -179,7 +179,8 @@ def test_zero_epsilon_constant_group(device):
     out = ttnn.to_torch(ttnn.group_norm(tt_x, G, epsilon=0.0, inplace=False)).float()
 
     constant = out[..., :32]
-    assert bool((torch.isnan(constant) | (constant == 0)).all()), constant.unique()
+    # rsqrt(0) is undefined: the device gives +-inf where torch gives NaN, so only a finite non-zero value is wrong.
+    assert bool((~torch.isfinite(constant) | (constant == 0)).all()), constant.unique()
     expected = torch_group_norm(x, G, eps=0.0).float()
     m = compute_metrics(out[..., 32:], expected[..., 32:])
     pcc_min, rms_max = TOLERANCES[BF16]
@@ -699,8 +700,8 @@ def test_l1_output_without_l1_plan(device, shape, G, dtype, with_beta):
     w = torch.randn(C).to(torch.bfloat16)
     b = torch.randn(C).to(torch.bfloat16) if with_beta else None
     tt_x = create_ttnn_input_tensor(x, device, dtype=dtype, layout=TILE)
-    weight = _rm_affine(w, device)
-    bias = _rm_affine(b, device) if with_beta else None
+    weight = _rm_affine(w.reshape(1, 1, 1, C), device)
+    bias = _rm_affine(b.reshape(1, 1, 1, C), device) if with_beta else None
 
     plan = group_norm_plan(tt_x, G, epsilon=EPS, weight=weight, bias=bias, memory_config=L1)
     if device.arch() == ttnn.device.Arch.WORMHOLE_B0:
