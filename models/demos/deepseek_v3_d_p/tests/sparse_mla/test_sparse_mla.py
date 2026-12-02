@@ -453,6 +453,7 @@ def run_sparse_mla_chunked_case(
     ds_repo,
     ds_input,
     sp_axis=0,
+    topology=ttnn.Topology.Linear,
 ):
     """Sparse chunked prefill on nonzero user slot: compare ttMLA against MLACPU sparse chunked truth."""
     # Anchor mesh (TP>=2) and seq/SP validity are guaranteed by _sparse_cases (no runtime skips).
@@ -501,6 +502,7 @@ def run_sparse_mla_chunked_case(
         seq_len=seq_len,
         sp_axis=sp_axis,
         tp_axis=tp_axis,
+        topology=topology,
         is_chunked=True,
         active_seq_len=chunk,
         slot_num=num_users,
@@ -1497,6 +1499,7 @@ def test_sparse_mla_chunked_4x4_fabrics(
         ds_repo,
         ds_input,
         sp_axis=sp_axis,
+        topology=per_axis_topology(device_params["fabric_config"]),
     )
 
 
