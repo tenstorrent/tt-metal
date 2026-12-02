@@ -674,6 +674,7 @@ from ttnn.operations.transformer import (
     PagedCacheGeometryOverride,
     SDPAPrecision,
     SparseKVFormat,
+    SparsePagedKV,
     ChunkGdnMonoProgramConfig,
     ChunkGdnPhasedProgramConfig,
     ChunkGdnFusedProgramConfig,
@@ -682,6 +683,7 @@ from ttnn.operations.transformer import (
 )
 
 transformer.SparseKVFormat = SparseKVFormat
+transformer.SparsePagedKV = SparsePagedKV
 transformer.FusedRecurrentGdnProgramConfig = FusedRecurrentGdnProgramConfig
 transformer.SDPAPrecision = SDPAPrecision
 
