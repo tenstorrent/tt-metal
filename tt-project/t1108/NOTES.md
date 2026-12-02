@@ -117,6 +117,6 @@ rewritten; clips/, strips/, TABLE.txt). Data: /home/smarton/fasth3/data/t1108/ (
 Next step: as before from (1): `tail chain1108.results`; for hf then lx: read `strips/look/main-<label>-ex4-s<seed>.jpg`,
 RULE.txt beside `bgkept.<label>.jsonl`, looks.json, `looked.<label>`, notify (under 2,000 chars), table1108.py. The hf and
 lx rows have no ltx-rt clip of the same request: say so; they answer only 'does main's tree with main's own loader keep
-this background'. At the chain's end: final TABLE.txt, `ttp obligation receipt o379`? NO: the receipt is the
-coordinator's call once the shimmer order is met; record `ttp obligation progress o379` only. Remove /tmp/t1108.dNOvO5
-and /tmp/t1108_*.py, tp-commit, result.json `done`.
+this background'. At the chain's end: final TABLE.txt, check it, then `ttp obligation receipt o379 "<TABLE.txt path, the
+four arms' words>"` (task rules: this task is a required owner of o379; the receipt is owed once the deliverable exists
+and is checked). Remove /tmp/t1108.dNOvO5 and /tmp/t1108_*.py, tp-commit, result.json `done`.
