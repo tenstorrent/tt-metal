@@ -4,9 +4,11 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/global_semaphore.h"
 #include "api/tensor/noc_traits.h"
 #include "api/core_local_mem.h"
+#include "experimental/kernel_args.h"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/routing_plane_connection_manager.hpp"
@@ -19,8 +21,14 @@
 
 using address_t = uint32_t;
 
-// Store-and-forward writer: CB consumer, owns all fabric. It only ever sends (never waits on a semaphore --
-// its sole backpressure is wait_front). Each iteration drains the CB and unicasts the stripe one hop to the
+// The number of packet slots of the fabric mux channel that `token` points to, or 1 when the kernel binds no mux.
+template <typename Token>
+constexpr uint8_t fabric_mux_num_buffers_per_channel_or_one(const Token* token) {
+    return token != nullptr ? token->num_buffers_per_channel() : 1;
+}
+
+// Store-and-forward writer: DFB consumer, owns all fabric. It only ever sends (never waits on a semaphore --
+// its sole backpressure is wait_front). Each iteration drains the DFB and unicasts the stripe one hop to the
 // neighbor's output (same address); iteration 0 also writes this device's local data into local output.
 // Maintains the downstream reader's data_valid (= chunks delivered; see the note in unicast_common.hpp), and
 // sends its one-shot "alive" barrier inc up front.
@@ -28,27 +36,19 @@ void kernel_main() {
     ///////////////////////////////////////////////////
     // COMPILE TIME ARGS
     ///////////////////////////////////////////////////
-    constexpr uint32_t output_chunk_size = get_compile_time_arg_val(0);
-    constexpr uint32_t output_chunks_per_page = get_compile_time_arg_val(1);
-    constexpr uint32_t output_chunks_per_stripe = get_compile_time_arg_val(2);
-    constexpr uint32_t num_devices = get_compile_time_arg_val(3);
-    constexpr uint32_t cb0_id = get_compile_time_arg_val(4);
-    constexpr uint32_t cb_page_size = get_compile_time_arg_val(5);
-    constexpr uint32_t packet_size = get_compile_time_arg_val(6);
-    constexpr bool do_init_barrier = get_compile_time_arg_val(7) != 0;
-    constexpr uint32_t data_valid_granularity = get_compile_time_arg_val(8);
-    constexpr auto output_tensor_args = TensorAccessorArgs<9>();
+    constexpr uint32_t output_chunk_size = get_arg(args::output_chunk_size);
+    constexpr uint32_t output_chunks_per_page = get_arg(args::output_chunks_per_page);
+    constexpr uint32_t output_chunks_per_stripe = get_arg(args::output_chunks_per_stripe);
+    constexpr uint32_t num_devices = get_arg(args::num_devices);
+    constexpr uint32_t cb_page_size = get_arg(args::cb_page_size);
+    constexpr uint32_t packet_size = get_arg(args::packet_size);
+    constexpr bool do_init_barrier = get_arg(args::do_init_barrier) != 0;
+    constexpr uint32_t data_valid_granularity = get_arg(args::data_valid_granularity);
 
 #ifdef USE_WORKER_MUX
-    // Fabric-mux geometry, appended by ccl::fabric_mux_connection_ct_args (after the tensor-accessor args). The mux
-    // sits in program-local L1: its addresses here and in the runtime args are offsets from the map address it
-    // publishes in semaphore fabric_mux_l1_base_semaphore_id.
-    constexpr uint32_t mux_ct_base = output_tensor_args.next_compile_time_args_offset();
-    constexpr uint8_t fabric_mux_num_buffers_per_channel = get_compile_time_arg_val(mux_ct_base + 0);
-    constexpr size_t fabric_mux_channel_buffer_size_bytes = get_compile_time_arg_val(mux_ct_base + 1);
-    constexpr uint32_t fabric_mux_l1_base_semaphore_id = get_compile_time_arg_val(mux_ct_base + 2);
-    constexpr size_t fabric_mux_termination_signal_offset = get_compile_time_arg_val(mux_ct_base + 3);
-    constexpr uint32_t num_mux_clients = get_compile_time_arg_val(mux_ct_base + 4);
+    // The workers of a direction with no neighbor bind no fabric mux.
+    constexpr uint8_t fabric_mux_num_buffers_per_channel =
+        fabric_mux_num_buffers_per_channel_or_one(fabric_mux::v1::get_token_if_present<"fabric_mux">());
 #endif
 
     constexpr uint32_t outputs_per_cb_page = cb_page_size / output_chunk_size;
@@ -56,58 +56,34 @@ void kernel_main() {
     ///////////////////////////////////////////////////
     // RUNTIME ARGS
     ///////////////////////////////////////////////////
-    size_t arg_idx = 0;
-    const address_t output_tensor_address = get_arg_val<address_t>(arg_idx++);
-    const uint32_t initial_stripe = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t stripe_step = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_iters = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t slice_start = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t slice_count = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t final_start = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t final_count = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t do_local_write = get_arg_val<uint32_t>(arg_idx++);
-    [[maybe_unused]] const address_t barrier_sem = get_arg_val<uint32_t>(arg_idx++);  // used only if do_init_barrier
-    const address_t data_valid_sem = get_arg_val<uint32_t>(arg_idx++);
-    [[maybe_unused]] const uint8_t barrier_sem_noc_x = get_arg_val<uint32_t>(arg_idx++);  // neighbor opposite-dir core
-    [[maybe_unused]] const uint8_t barrier_sem_noc_y = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t data_valid_sem_noc_x = get_arg_val<uint32_t>(arg_idx++);  // mirror core (data_valid_sem target)
-    const uint8_t data_valid_sem_noc_y = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_granular_sends = get_arg_val<uint32_t>(arg_idx++);  // leading sends the downstream relays
-    const uint16_t neighbor_chip_id = get_arg_val<uint32_t>(arg_idx++);
-    const uint16_t neighbor_mesh_id = get_arg_val<uint32_t>(arg_idx++);
-    [[maybe_unused]] size_t arg_for_fab = arg_idx;  // fabric connection args start here (non-mux path)
+    const uint32_t initial_stripe = get_arg(args::initial_stripe);
+    const uint32_t stripe_step = get_arg(args::stripe_step);
+    const uint32_t num_iters = get_arg(args::num_iters);
+    const uint32_t slice_start = get_arg(args::slice_start);
+    const uint32_t slice_count = get_arg(args::slice_count);
+    const uint32_t final_start = get_arg(args::final_start);
+    const uint32_t final_count = get_arg(args::final_count);
+    const uint32_t do_local_write = get_arg(args::do_local_write);
+    [[maybe_unused]] const address_t barrier_sem =
+        GlobalSemaphore(global_sem::barrier_sem).address();  // used only if do_init_barrier
+    const address_t data_valid_sem = GlobalSemaphore(global_sem::data_valid_sem).address();
+    [[maybe_unused]] const uint8_t barrier_sem_noc_x = get_arg(args::barrier_sem_noc_x);  // neighbor opposite-dir core
+    [[maybe_unused]] const uint8_t barrier_sem_noc_y = get_arg(args::barrier_sem_noc_y);
+    const uint8_t data_valid_sem_noc_x = get_arg(args::data_valid_sem_noc_x);  // mirror core (data_valid_sem target)
+    const uint8_t data_valid_sem_noc_y = get_arg(args::data_valid_sem_noc_y);
+    const uint32_t num_granular_sends = get_arg(args::num_granular_sends);  // leading sends the downstream relays
+    const uint16_t neighbor_chip_id = get_arg(args::neighbor_chip_id);
+    const uint16_t neighbor_mesh_id = get_arg(args::neighbor_mesh_id);
 
-    // A direction with no neighbor (a line endpoint) relays nothing; no fabric/mux connection was appended.
+    // A direction with no neighbor (a line endpoint) relays nothing; its workers bind no fabric mux or connection.
     if (num_iters == 0) {
         return;
     }
 
-#ifdef USE_WORKER_MUX
-    // Fabric-mux connection RT args, appended by ccl::fabric_mux_connection_rt_args (17 args). Only appended
-    // for an active direction, so we always have a live connection here (num_iters > 0 implies a neighbor).
-    [[maybe_unused]] const bool mux_connection_valid = get_arg_val<uint32_t>(arg_idx++) == 1;
-    const bool is_termination_master = get_arg_val<uint32_t>(arg_idx++) != 0;
-    const uint8_t fabric_mux_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t fabric_mux_y = get_arg_val<uint32_t>(arg_idx++);
-    const size_t fabric_mux_channel_base_offset = get_arg_val<uint32_t>(arg_idx++);
-    const size_t fabric_mux_connection_info_offset = get_arg_val<uint32_t>(arg_idx++);
-    const size_t fabric_mux_connection_handshake_offset = get_arg_val<uint32_t>(arg_idx++);
-    const size_t fabric_mux_flow_control_offset = get_arg_val<uint32_t>(arg_idx++);
-    const size_t fabric_mux_buffer_index_offset = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t fabric_mux_channel_id = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t termination_sync_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
-    const uint32_t local_fabric_mux_status_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
-    const uint32_t local_flow_control_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
-    const uint32_t local_teardown_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
-    const uint32_t local_buffer_index_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
-    const uint8_t termination_master_noc_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t termination_master_noc_y = get_arg_val<uint32_t>(arg_idx++);
-#endif
-
-    auto output_tensor_accessor = TensorAccessor(output_tensor_args, output_tensor_address);
+    auto output_tensor_accessor = TensorAccessor(tensor::output);
 
     Noc noc;
-    CircularBuffer cb(cb0_id);
+    DataflowBuffer dfb(dfb::relay);
 
     ///////////////////////////////////////////////////
     // FABRIC INIT
@@ -117,32 +93,17 @@ void kernel_main() {
     // Multiple workers per direction share one fabric link through a fabric mux. Connect to our channel on the
     // mux instead of opening a direct connection to the neighbor's ERISC.
     using SenderT = tt::tt_fabric::WorkerToFabricMuxSender<fabric_mux_num_buffers_per_channel>;
-    uint32_t fabric_mux_l1_base = 0;
+    const auto* fabric_mux_token = fabric_mux::v1::get_token_if_present<"fabric_mux">();
     // Waits for the mux to be ready to accept connections.
     SenderT mux_connection =
         tt::tt_fabric::build_connection_to_program_local_fabric_mux<fabric_mux_num_buffers_per_channel>(
-            fabric_mux_x,
-            fabric_mux_y,
-            fabric_mux_channel_id,
-            fabric_mux_num_buffers_per_channel,
-            fabric_mux_channel_buffer_size_bytes,
-            fabric_mux_l1_base_semaphore_id,
-            fabric_mux_channel_base_offset,
-            fabric_mux_connection_info_offset,
-            fabric_mux_connection_handshake_offset,
-            fabric_mux_flow_control_offset,
-            fabric_mux_buffer_index_offset,
-            local_flow_control_address,
-            local_teardown_address,
-            local_buffer_index_address,
-            local_fabric_mux_status_address,
-            fabric_mux_l1_base);
+            *fabric_mux_token);
     tt::tt_fabric::fabric_client_connect(mux_connection);
     SenderT* sender = &mux_connection;
 #else
     // Single worker per direction: connect directly to the neighbor's ERISC.
     tt::tt_fabric::RoutingPlaneConnectionManager fabric_connection;
-    open_connections(fabric_connection, 1, arg_for_fab);
+    open_connections(fabric_connection, *fabric::get_token_if_present<"fabric">());
     using SenderT = tt::tt_fabric::WorkerToFabricEdmSender;
     SenderT* sender = &fabric_connection.get(0).sender;
 #endif
@@ -177,8 +138,8 @@ void kernel_main() {
         uint32_t pending_chunks = 0, pending_pages = 0;
         for (uint32_t chunks_sent = 0; chunks_sent < count;) {
             const uint32_t batch = std::min(outputs_per_cb_page, count - chunks_sent);
-            cb.wait_front(1);
-            uint32_t l1_read_addr = cb.get_read_ptr();
+            dfb.wait_front(1);
+            uint32_t l1_read_addr = dfb.get_read_ptr();
             for (uint32_t i = 0; i < batch; ++i) {
                 auto [page_id, byte_off] = it.next();
                 uint64_t neighbor_addr =
@@ -202,7 +163,7 @@ void kernel_main() {
                 noc.async_writes_flushed<NocOptions::POSTED>();
             }
             fabric.async_writes_flushed();
-            cb.pop_front(1);
+            dfb.pop_front(1);
 
             pending_chunks += batch;
             if (granular && ++pending_pages == data_valid_granularity) {
@@ -235,20 +196,10 @@ void kernel_main() {
     while (mux_connection.get_num_free_write_slots() != fabric_mux_num_buffers_per_channel) {
     }
 
-    // Disconnect from the mux. Worker 0 (termination master) waits for every peer to disconnect, then tells the
-    // mux to gracefully terminate (drain, then exit); the rest just signal the master.
+    // Disconnect from the mux. The termination master waits for every peer to disconnect, then tells the mux to
+    // gracefully terminate (drain, then exit); the rest just signal the master.
     tt::tt_fabric::fabric_client_disconnect(mux_connection);
-    if (is_termination_master) {
-        auto* termination_sync_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(termination_sync_address);
-        noc_semaphore_wait(termination_sync_ptr, num_mux_clients - 1);
-        tt::tt_fabric::fabric_endpoint_terminate(
-            fabric_mux_x, fabric_mux_y, fabric_mux_l1_base + fabric_mux_termination_signal_offset);
-    } else {
-        uint64_t master_sync_addr =
-            safe_get_noc_addr(termination_master_noc_x, termination_master_noc_y, termination_sync_address, 0);
-        noc_semaphore_inc(master_sync_addr, 1);
-        noc_async_atomic_barrier();
-    }
+    tt::tt_fabric::fabric_endpoint_terminate(*fabric_mux_token);
 #else
     close_connections(fabric_connection);
 #endif
