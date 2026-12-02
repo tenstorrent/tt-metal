@@ -510,11 +510,8 @@ _REGIMES = [
 ]
 
 
-@pytest.mark.parametrize("regime", _REGIMES, ids=[r[0] for r in _REGIMES])
-def test_row_major_flat_tiles_regimes(device, regime):
-    """Interleaved A/B of tilize_untilize vs flat_tiles, both correctness-checked first; verdict from check_regime."""
-    rid, case, h, w, kw, kind, measured = regime
-    tt_input, torch_input = _make_input(device, h, w)
+def _assert_regime(device, rid, kind, measured, tt_input, torch_input, case, kw, detail):
+    """Correctness-check both variants, then interleaved A/B of tilize_untilize vs flat_tiles; verdict from check_regime."""
     for variant in VARIANTS:
         _check(tt_input, torch_input, case, variant, **kw)
     runners = {v: (lambda v=v: row_major_flat_tiles(tt_input, case=case, variant=v, **kw)) for v in VARIANTS}
@@ -523,14 +520,16 @@ def test_row_major_flat_tiles_regimes(device, regime):
         samples = interleaved_ns(device, runners, trials=_REGIME_TRIALS)
         return samples[BASELINE], samples[LEVER]
 
-    check_regime(
-        device,
-        rid,
-        kind,
-        measured,
-        measure,
-        detail=f"{case} {_label(case, kw)} [{h}, {w}] on {len(work_split(device, h // 32))} Tensix cores",
-    )
+    check_regime(device, rid, kind, measured, measure, detail=detail)
+
+
+@pytest.mark.parametrize("regime", _REGIMES, ids=[r[0] for r in _REGIMES])
+def test_row_major_flat_tiles_regimes(device, regime):
+    """Interleaved A/B of tilize_untilize vs flat_tiles, both correctness-checked first; verdict from check_regime."""
+    rid, case, h, w, kw, kind, measured = regime
+    tt_input, torch_input = _make_input(device, h, w)
+    detail = f"{case} {_label(case, kw)} [{h}, {w}] on {len(work_split(device, h // 32))} Tensix cores"
+    _assert_regime(device, rid, kind, measured, tt_input, torch_input, case, kw, detail)
 
 
 # ---------------------------------------------------------------------------------------
@@ -569,19 +568,5 @@ def test_row_major_flat_tiles_l1_regimes(device, regime):
     rid, h, w, s, kind, measured = regime
     require_cores(device, h // s, rid)
     tt_input, torch_input = _make_input(device, h, w, sticks_per_core=s)
-    for variant in VARIANTS:
-        _check(tt_input, torch_input, "reduce", variant)
-    runners = {v: (lambda v=v: row_major_flat_tiles(tt_input, case="reduce", variant=v)) for v in VARIANTS}
-
-    def measure():
-        samples = interleaved_ns(device, runners, trials=_REGIME_TRIALS)
-        return samples[BASELINE], samples[LEVER]
-
-    check_regime(
-        device,
-        rid,
-        kind,
-        measured,
-        measure,
-        detail=f"l1_sharded reduce [{h}, {w}], S = {s} sticks per Tensix core, {flat_mode(w)}, on {h // s} Tensix cores",
-    )
+    detail = f"l1_sharded reduce [{h}, {w}], S = {s} sticks per Tensix core, {flat_mode(w)}, on {h // s} Tensix cores"
+    _assert_regime(device, rid, kind, measured, tt_input, torch_input, "reduce", {}, detail)

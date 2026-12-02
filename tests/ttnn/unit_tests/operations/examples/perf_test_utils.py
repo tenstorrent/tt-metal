@@ -8,6 +8,7 @@ measurement sweep follows, so "median of N interleaved trials" means the same th
 of them:
 
   * `interleaved_ns`   - interleaved A/B(/C...) measurement of device kernel duration.
+  * `alternating_samples` - the same interleaving over an example's own timing function.
   * `check_regime`     - asserts a speedup against a bound derived from the number measured on
                          THIS architecture, with a noise margin and one confirmation re-measure.
   * `require_cores` / `require_grid` - skip (never fail) on a compute grid that is too small.
@@ -191,16 +192,13 @@ def interleaved_ns(device, runners, *, trials, launches=1, warmup=2, per_launch_
     ttnn.synchronize_device(device)
     read_kernel_ns(device)  # discard the warm-up window
 
-    samples = {name: [] for name in names}
-    for trial in range(trials):
-        start = trial % len(names)
-        for name in names[start:] + names[:start]:
-            for _ in range(launches):
-                runners[name]()
-            total = read_kernel_ns(device)
-            assert total is not None, f"device profiler produced no duration for {name} (profiler-enabled build?)"
-            samples[name].append(total / launches / per_launch_divisor)
-    return samples
+    def measure_one(run_fn):
+        for _ in range(launches):
+            run_fn()
+        total = read_kernel_ns(device)
+        return None if total is None else total / launches / per_launch_divisor
+
+    return alternating_samples(runners, measure_one, trials=trials)
 
 
 def alternating_samples(runners, measure_one, *, trials, warmup=0):
@@ -317,9 +315,8 @@ def check_regime(device, name, kind, measured, measure, *, detail=""):
     Returns the speedup (baseline median / lever median) of the samples the verdict was taken on.
     """
     arch = arch_key(device)
+    label, kind = kind_label(kind), kind_on(kind, arch)
     bound, note = regime_bound(kind, measured, arch)
-    label = kind_label(kind)
-    kind = kind_on(kind, arch)
 
     base, lever = (list(samples) for samples in measure())
     speedup = statistics.median(base) / statistics.median(lever)
