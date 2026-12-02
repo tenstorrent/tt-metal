@@ -7,14 +7,17 @@
 // the tilize input of the compute kernel: one read per live row carrying the block's live bytes of
 // that row. Per block: one reserve of the nominal block, one read barrier, one push.
 // condition_for_bfp8 (packer_tilize): when W % 16 != 0, before the push the group tails after each
-// row's last value are zeroed (condition_block_for_bfp8); the all-ones mantissa lowering is the tilize
-// compute kernel's SFPU pass. Otherwise (W % 16 == 0, and a bf16 output, row_major_to_tile) the reader
+// row's last value are zeroed, and with W % 32 != 0 or H % 32 != 0 the rest of the tile padding too
+// (condition_block_for_bfp8), so the groups and the padding are those of stock's zero-padded tilize.
+// Otherwise (W % 16 == 0, and a bf16 output, row_major_to_tile) the reader
 // never touches the bytes, so its RISC needs no cache maintenance either.
 //
 // Zones (G6_STAGE_ZONES builds only): per block, the reserve wait and the load each have a zone; the read
 // barrier is a sum zone (TT_METAL_PROFILER_SUM).
 
+#include "api/core_local_mem.h"
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
 #include "g6_to_layout_zones.hpp"
 #include "g6_to_layout_block_walk.hpp"
 #include "g6_to_layout_row_issue.hpp"
@@ -64,14 +67,48 @@ FORCE_INLINE void load_tile_row(const Block& block, uint32_t i, uint32_t stage, 
         pacer);
 }
 
-// packer_tilize with W % 16 != 0: zeroes the bytes after each live row's last value up to the end of its
-// 16-value exponent group, so a group's shared exponent is set by live values only. Only the block
-// holding the tensor's last tile column has such a tail. The all-ones mantissa lowering runs on the
-// SFPU in DEST (g6_to_layout_tilize_compute.cpp), so a W % 16 == 0 block pushes right after its read
-// barrier.
-constexpr bool reader_conditions = zero_group_tails;
+// packer_tilize with W % 16 != 0: the CPU zeroes the bytes after each live row's last value up to the
+// end of its 16-value exponent group, so a group's shared exponent is set by live values only. Only the
+// block holding the tensor's last tile column has such a tail.
+// packer_tilize with W % 32 != 0 or H % 32 != 0: the rest of the tile padding (the groups past a row's
+// last value, and the rows past a tile-row's live rows) is zeroed over the NoC, so the padding of every
+// output tile is bfp8 zero like stock's zero-padded tilize (the stage holds stale bytes of earlier
+// blocks there). Only real tile-rows are zeroed: the nominal block's filler tile-rows are never written.
+constexpr bool zero_padding = condition_for_bfp8 && (Geometry::width % TILE_HW != 0 || Geometry::height % TILE_HW != 0);
+constexpr bool reader_conditions = zero_group_tails || zero_padding;
+
+FORCE_INLINE void zero_block_padding(const Block& block, uint32_t stage) {
+    Noc noc;
+    const uint32_t live_bytes = row_segment_bytes(block);
+    // Past the CPU-zeroed group tail; GROUP_BYTES-aligned, so the NoC alignment holds.
+    const uint32_t tail_begin = (live_bytes + GROUP_BYTES - 1) / GROUP_BYTES * GROUP_BYTES;
+    const uint32_t tiles_bytes = block.cols * TILE_ROW_BYTES;
+    for (uint32_t i = 0; i < block.rows; ++i) {
+        const uint32_t live_rows = live_rows_of(block.tile_row + i);
+        const uint32_t tile_row = stage + i * Geometry::stage_tile_row_bytes;
+        if (tail_begin < tiles_bytes) {
+            for (uint32_t r = 0; r < live_rows; ++r) {
+                noc.async_write_zeros(
+                    CoreLocalMem<uint32_t>(tile_row + r * Geometry::stage_row_bytes + tail_begin),
+                    tiles_bytes - tail_begin);
+            }
+        }
+        if (live_rows < TILE_HW) {
+            noc.async_write_zeros(
+                CoreLocalMem<uint32_t>(tile_row + live_rows * Geometry::stage_row_bytes),
+                (TILE_HW - live_rows) * Geometry::stage_row_bytes);
+        }
+    }
+    noc.write_zeros_l1_barrier();
+}
 
 FORCE_INLINE void condition_block_for_bfp8(const Block& block, uint32_t stage) {
+    if constexpr (zero_padding) {
+        zero_block_padding(block, stage);
+    }
+    if constexpr (!zero_group_tails) {
+        return;
+    }
     if (block.col + block.cols != Geometry::tensor_cols_tiles) {
         return;
     }

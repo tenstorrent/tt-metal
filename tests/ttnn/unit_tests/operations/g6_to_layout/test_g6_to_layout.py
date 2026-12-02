@@ -202,10 +202,12 @@ def test_l1_output_within_model_budget(device):
     del held
 
 
-def test_rejects_layout_equal_to_input(device, expect_error):
+def test_layout_equal_to_input_returns_input(device):
+    # Refinement 6: stock's no-op (test_g6_to_layout_native_forms.py covers the model forms).
     ttnn_input = _to_device(_randn((1, 32, 2560)), device)
-    with expect_error((ValueError, RuntimeError), "g6_to_layout"):
-        g6_to_layout(ttnn_input, ttnn.TILE_LAYOUT)
+    out = g6_to_layout(ttnn_input, ttnn.TILE_LAYOUT)
+    assert out.buffer_address() == ttnn_input.buffer_address()
+    assert out.layout == ttnn.TILE_LAYOUT and out.shape == ttnn_input.shape
 
 
 def test_rejects_bfloat8_b_row_major(device, expect_error):

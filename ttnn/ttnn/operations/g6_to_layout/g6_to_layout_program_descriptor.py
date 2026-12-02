@@ -37,8 +37,8 @@ tilizes them into cb_tile_block and the writer writes whole tiles:
                            packer then move the bf16 bytes as 16-bit integers, so every bf16 pattern
                            survives (a Float16_b view turns -0.0 and subnormals into +0 and NaN into
                            +-inf, whatever the Src zero flag).
-    packer_tilize    (R6): bfloat8_b output: the reader conditions the rows for the bfp8 packer
-                           before the push.
+    packer_tilize    (R6): bfloat8_b output: the reader zeroes the group tails past a row's end
+                           (W % 16 != 0); the packer's rounding is bfp8_pack_precise_for.
 
 Interleaved work unit: one tile of the flattened (tile_row, tile_col) space, split over the grid
 in contiguous row-major tile ranges. Blocks are rectangles cut from a core's range (or its shard)
@@ -695,6 +695,19 @@ def _whole_row_split(grid_x, grid_y, geometry):
     return num_cores, all_cores, core_args, max(count for _, (_, count) in core_args)
 
 
+def bfp8_pack_precise_for(plan):
+    """The packer's bfp8 rounding for a bfloat8_b output, chosen to give stock ttnn.to_layout's bytes.
+
+    Precise: each datum's 8-bit significand is rounded once (half up, saturating) to its group's shared
+    exponent. Default: the significand is first rounded to 7 bits, then aligned and rounded again, and
+    a significand that rounds up past the binade renormalizes the group. Measured against stock
+    (BH, ROW_MAJOR bf16 -> TILE bfloat8_b): bit-identical with precise for every row 2..32 tiles wide
+    (any H; c16 [1,1,1,256], Q3, [1,2,70,208], [1,1024,512]) and with default for a one-tile row. Stock
+    also double-rounds a lone trailing tile of some rows of 33+ tiles (its own core split); not matched.
+    """
+    return plan.regime == PACKER_TILIZE and plan.geometry.tensor_cols_tiles > 1
+
+
 def compute_plan(
     shape,
     grid,
@@ -1094,6 +1107,7 @@ class G6ToLayoutProgram:
                         fp32_dest_acc_en=False,
                         dst_full_sync_en=False,
                         math_approx_mode=False,
+                        bfp8_pack_precise=bfp8_pack_precise_for(plan),
                     ),
                 )
             )

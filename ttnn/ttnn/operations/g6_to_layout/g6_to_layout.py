@@ -8,6 +8,7 @@ TILE -> ROW_MAJOR into an interleaved DRAM/L1 output: a bfloat16 input interleav
 HEIGHT/BLOCK sharded in L1 (sharded_in_place).
 ROW_MAJOR -> TILE from a bfloat16 input interleaved in DRAM/L1: a bfloat16 output
 (row_major_to_tile) or a bfloat8_b output (packer_tilize). See g6_to_layout_program_descriptor.py.
+A target layout equal to the input's returns the input itself and dispatches nothing (stock's no-op).
 """
 
 from __future__ import annotations
@@ -140,7 +141,8 @@ def validate(input_tensor, layout, *, dtype=None, memory_config=None):
     if layout not in (ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT):
         raise ValueError(f"g6_to_layout: target layout {layout} is neither ROW_MAJOR_LAYOUT nor TILE_LAYOUT")
     if layout == input_tensor.layout:
-        raise ValueError(f"g6_to_layout: target layout {layout} equals the input's layout")
+        # Stock's no-op: served by g6_to_layout without a program (see _same_layout).
+        return
     rank = len(input_tensor.shape)
     if rank not in (2, 3, 4):
         raise ValueError(f"g6_to_layout: input rank {rank} is outside 2 to 4")
@@ -236,9 +238,17 @@ def _plan(input_tensor, layout, out_dtype, out_memory_config):
     return key, cached
 
 
+def _same_layout(input_tensor, layout):
+    """A call whose target layout is the input's: stock ttnn.to_layout returns the input itself (same
+    buffer, no program, `dtype` / `memory_config` ignored with a warning), and so does g6_to_layout."""
+    return layout == input_tensor.layout
+
+
 def select_plan(input_tensor, layout, *, dtype=None, memory_config=None) -> dict:
     """The plan a call selects (BB-08), with every core's roles (BB-21); dispatches nothing."""
     validate(input_tensor, layout, dtype=dtype, memory_config=memory_config)
+    if _same_layout(input_tensor, layout):
+        return {"regime": "same_layout", "num_cores": 0}
     out_dtype = _output_dtype(input_tensor, layout, dtype)
     out_memory_config = _output_memory_config(input_tensor, memory_config)
     _, selected = _plan(input_tensor, layout, out_dtype, out_memory_config)
@@ -258,6 +268,8 @@ def g6_to_layout(
     memory_config: ttnn.MemoryConfig = None,
 ) -> ttnn.Tensor:
     validate(input_tensor, layout, dtype=dtype, memory_config=memory_config)
+    if _same_layout(input_tensor, layout):
+        return input_tensor
 
     out_dtype = _output_dtype(input_tensor, layout, dtype)
     out_memory_config = _output_memory_config(input_tensor, memory_config)
