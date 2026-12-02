@@ -122,10 +122,11 @@ void bind_all_to_all_matmul(nb::module_& mod) {
             weight (ttnn.Tensor): (1, H, K, N) replicated, bfloat16 or bfloat8_b, TILE, interleaved.
 
         Keyword Args:
-            cluster_axis (int): mesh axis of the ring groups.
+            cluster_axis (int): mesh axis of the exchange groups (0 or 1).
             resources (ttnn.experimental.AllToAllMatmulResources): from ``ttnn.experimental.all_to_all_matmul_resources``
                 with this call's arguments (required).
-            topology (ttnn.Topology): fabric topology. Defaults to ``ttnn.Topology.Ring``.
+            topology (ttnn.Topology): of the devices along ``cluster_axis``: ``Ring`` when the fabric wraps that
+                axis, ``Linear`` when it does not. Defaults to ``ttnn.Topology.Ring``.
             num_links (int): links per ring direction. Defaults to 2.
             memory_config (ttnn.MemoryConfig, optional): output placement (interleaved). Defaults to DRAM.
             compute_kernel_config (ttnn.ComputeConfigDescriptor, optional): defaults to HiFi4, fp32 DEST
