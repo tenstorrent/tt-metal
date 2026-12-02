@@ -501,6 +501,7 @@ def test_pipeline_magi2(mesh_device):
         latent, audio_latent, steps = latents["video_latent"], latents["audio_latent"], latents.get("steps", steps)
     else:
         text, null_text = pipe.encode_prompts([PROMPT, NEGATIVE_PROMPT])
+        logger.info(f"TEXT TOKENS prompt / negative: {text.shape[-2]} / {null_text.shape[-2]}")
         pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
         latent, audio_latent = pipe.sample(text, null_text, seconds=seconds, width=WIDTH, height=HEIGHT,
                                            num_inference_steps=steps, seed=SEED)  # fmt: skip
