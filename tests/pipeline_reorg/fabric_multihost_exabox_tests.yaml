@@ -511,7 +511,7 @@
       | tee "${PIPELINE_DIR}/teardown_multihost.log"
   skus:
     bh_sc4:
-      timeout: 12  # 7-10 min in CI: 6 cross-host cases (~2 min of work) plus SC4 setup/network overhead
+      timeout: 12
   owner_id: U08RRAU5E15 # Ridvan Song
   team: scaleout
   budget_type: e2e
@@ -538,7 +538,7 @@
       | tee "${PIPELINE_DIR}/mpi_transport_multihost.log"
   skus:
     bh_sc4:
-      timeout: 10  # ~6 min in CI: 2 transports x 2 layers (seconds each, 90 s cap) plus SC4 setup/network overhead
+      timeout: 10
   owner_id: U08RRAU5E15 # Ridvan Song
   team: scaleout
   budget_type: e2e

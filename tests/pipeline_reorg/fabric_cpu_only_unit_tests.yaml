@@ -180,7 +180,7 @@
   cmd: ./tests/scripts/multihost/run_fabric_cpu_only_unit_tests.sh --group teardown-sanity-mpi
   skus:
     cpu_medium:
-      timeout: 25  # ~14 min in CI (the MPI and wrapper rows, then test_ttrun.py); the script's caps (18 + 5 min) end below it
+      timeout: 25
   team: scaleout
   budget_type: unit
   arch: wormhole_b0
@@ -191,7 +191,7 @@
   cmd: ./tests/scripts/multihost/run_fabric_cpu_only_unit_tests.sh --group teardown-sanity-ttmetal
   skus:
     cpu_medium:
-      timeout: 12  # ~6 min in CI: 7 rows of two ttnn ranks on the mock galaxy, the 6 strict xfails hang to their 45 s deadline
+      timeout: 12
   team: scaleout
   budget_type: unit
   arch: wormhole_b0
@@ -202,7 +202,7 @@
   cmd: ./tests/scripts/multihost/run_fabric_cpu_only_unit_tests.sh --group mpi-transport
   skus:
     cpu_medium:
-      timeout: 10  # ~5 min in CI, mostly setup: 2 raw-MPI runs (tcp, ucx) and 1 tt-run run of seconds each
+      timeout: 10
   team: scaleout
   budget_type: unit
   arch: wormhole_b0
