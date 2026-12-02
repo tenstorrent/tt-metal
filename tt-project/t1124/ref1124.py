@@ -229,7 +229,9 @@ _randn = before_denoise.randn_tensor
 def recording_randn(*args, **kwargs):
     value = _randn(*args, **kwargs)
     draws.append(value.detach().clone())
-    name = ("video", "audio")[len(draws) - 1] if len(draws) <= 2 else f"draw{len(draws)}"
+    # the official draw order: the start frame's conditioning noise first (fl2va only), then video, then audio
+    order = ("condition", "video", "audio") if a.image else ("video", "audio")
+    name = order[len(draws) - 1] if len(draws) <= len(order) else f"draw{len(draws)}"
     torch.save(value.detach().clone(), out / f"noise-{name}.pt")
     say(f"noise draw {len(draws)} ({name}): shape {tuple(value.shape)}, sha256 {sha(value)[:16]}")
     return value
