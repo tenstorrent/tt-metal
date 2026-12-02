@@ -3,17 +3,22 @@
 Task #1140's hybrid1140.py (the Sulphur 3 builder; this is a copy of it with one change) takes the time embedder and
 the 51 AdaLN linears from base H3 and stops when base H3's linears do not give what the file's 8-wide ones give. On
 ErosMax they do not: adaln1123.py read 3 to 5 % on all 51 (v1n: worst 4.78e-02; the builder's limit is 2e-3), because
-ErosMax's training moved them. So here the 51 AdaLN linears are the file's own, unfolded to full width with the two
-tensors ErosMax files carry for that (adaln_basis [8, 2688], adaln_mean [2688]):
-    table[t] ~ (silu(time_embedder(t)) - mean) @ basis.T        the file's curve table, as its authors folded it
-    W' = W8 @ Q.T @ basis        b' = b8 + W8 @ c - W' @ mean    (cast to base H3's dtype)
-With FORM "basis", Q is the identity and c is 0: the file's own factors and nothing else. With FORM "refit", Q (8x8)
-and c (8) are the least-squares fit of the file's table from base H3's curve on the file's basis, table ~ P @ Q + c
-with P = (silu(time_embedder(t)) - mean) @ basis.T, which takes up what ErosMax's own time embedder (not in the file)
-moved inside those 8 directions. Both residuals are printed and recorded; FORM says which one is written.
-The time embedder (4 tensors) stays base H3's: the file has none, and the step adapters' time-embedder targets merge
-onto it. With W' the AdaLN follows such a change only along the basis's 8 directions.
-For each linear the script checks on all 1025 grid points that  W' @ silu(time_embedder(t)) + b'  (the tensors as
+ErosMax's training moved them. So here the 51 AdaLN linears are built from the file's own 8-wide ones and the two
+tensors ErosMax files carry beside the curve table (adaln_basis B [8, 2688], adaln_mean [2688]). With
+a = silu(time_embedder(t)) from base H3's time embedder and z = (a - mean) @ B.T, the folder's linear gives
+    out(a) = W8 @ (z @ Q + c) + b8  +  W_base @ rest(a - mean)
+  first term   the file's own linear on its 8 table directions. FIT "basis": Q = identity, c = 0 (the file's factors as
+               they are). FIT "refit": Q (8x8) and c (8) are the least-squares fit of the file's table from base H3's
+               curve, table ~ z @ Q + c, which takes up what the file's table differs by inside those 8 directions
+               (v1n: table against z 2.0e-02, against the fit 1.6e-03).
+  second term  REST "base": rest(x) is the part of x outside the 8 directions, x - x @ B.T @ inv(B @ B.T) @ B, and
+               W_base is base H3's linear. The file says nothing there (pruning dropped it); base H3's linear is what
+               Sulphur 3 keeps there (hybrid1140.py: 2e-4) and what the step adapters were trained against, so a
+               change of the time embedder (HyperFlow's time-embedder targets) reaches the AdaLN at full width.
+               REST "none": nothing, the AdaLN follows such a change only along the 8 directions.
+As one linear:  W = W8 @ Q.T @ B + W_base - W_base @ B.T @ inv(B @ B.T) @ B,  b = b8 + W8 @ c - W @ mean  (cast to
+base H3's dtype). The time embedder (4 tensors) stays base H3's: the file has none.
+For each linear the script checks on all 1025 grid points that  W @ silu(time_embedder(t)) + b  (the tensors as
 written) gives what the file's  W8 @ table[t] + b8  gives; a linear over LIMIT stops the build.
 HYBRID1123_DRY=N: the plan, the curve residuals and the check on N of the 51 linears; nothing is written.
 CPU only, one shard in memory at a time. Run with python -I from another directory, through fasth3-cpu.
@@ -31,8 +36,10 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-FORM = "basis"
-LIMIT = 4e-3  # adaln1123.py on v1n, float32 unfold: worst 2.82e-03, median 2.11e-03 (Sulphur 3 through base H3's: 2.14e-04)
+FIT = "refit"  # the 8 table directions: "basis" or "refit" (see above)
+REST = "base"  # outside them: "base" or "none"
+FORM = FIT + "+" + REST
+LIMIT = 2e-3  # the stock builder's. All 51 on v1n, refit+base: worst 8.01e-04, worst grid point 1.03e-03 (basis+none: 2.82e-03; Sulphur 3 through base H3's: 2.14e-04)
 MEM_FLOOR_KB = 120 * 1024 * 1024  # host rule of 03:05 PST 12-02: no CPU merge starts under 120 GB available
 PARTS = ("audio_scheduler", "audio_vae", "processor", "scheduler", "text_encoder", "tokenizer", "vae", "transformer_ref",
          "model_index.json", "modular_model_index.json", "LICENSE")
@@ -105,7 +112,7 @@ def main():
     assert not missing and not extra, (missing[:5], extra[:5])
     assert len(own) == 106 and len(names) == 638 and len(kept) == 4, (len(own), len(names), len(kept))
     print(f"HYBRID1123 plan: {len(names) - len(own)} tensors from the file as they are, {len(own) - len(kept)} AdaLN tensors "
-          f"unfolded from the file ({FORM}), {len(kept)} from base H3 (the time embedder)", flush=True)
+          f"built from the file ({FORM}), {len(kept)} from base H3 (the time embedder)", flush=True)
 
     tmp = out_dir + ".building"
     rec = {"file": src_path, "file_bytes": os.path.getsize(src_path), "base": base_dir, "from_file": len(names) - len(own),
@@ -134,16 +141,27 @@ def main():
         rec["curve"] = {"table_from_basis": rel(proj, table), "table_from_refit": rel(proj @ fit_q + fit_c, table),
                         "act_from_table": rel(mean + table @ basis, act), "refit_q_minus_identity": rel(fit_q, eye),
                         "refit_q_cond": float(torch.linalg.cond(fit_q.double())), "refit_c_over_table_rms": float(fit_c.norm() / table.norm() * len(table) ** 0.5),
-                        "basis_rows_orthonormal": rel(basis @ basis.T, eye), "table_dtype": src_hdr[conv.CURVE_TABLE_KEY]["dtype"]}
+                        "basis_rows_orthonormal": rel(basis @ basis.T, eye), "table_dtype": src_hdr[conv.CURVE_TABLE_KEY]["dtype"],
+                        "refit_q": [[round(float(v), 4) for v in row] for row in fit_q], "refit_c": [round(float(v), 5) for v in fit_c],
+                        "curve_col_rms": [round(float(v), 5) for v in proj.pow(2).mean(0).sqrt()],
+                        "table_col_rms": [round(float(v), 5) for v in table.pow(2).mean(0).sqrt()]}
         print("HYBRID1123 curve", json.dumps(rec["curve"]), flush=True)
-        q, c = (fit_q, fit_c) if FORM == "refit" else (eye, torch.zeros(basis.shape[0]))
+        assert FIT in ("basis", "refit") and REST in ("base", "none"), FORM
+        q, c = (fit_q, fit_c) if FIT == "refit" else (eye, torch.zeros(basis.shape[0]))
+        coords = proj @ q + c  # the file's table as this build gets it from base H3's curve
+        gram_inv = torch.linalg.inv((basis @ basis.T).double()).float()
         held = [None, None]
 
-        def unfold(stem):  # the file's own linear at full width: (W', b', W8, b8), float32
+        def unfold(stem):  # the folder's linear: (W, b, W8, b8, key), float32
             if held[0] != stem:
                 key = source[stem + ".weight"][: -len(".weight")]
                 w8, b8 = src.get_tensor(key + ".weight").float(), src.get_tensor(key + ".bias").float()
                 wf = (w8 @ q.T) @ basis
+                if REST == "base":
+                    with safe_open(os.path.join(base_t, index["weight_map"][stem + ".weight"]), "pt") as h:
+                        wb = h.get_tensor(stem + ".weight").float()
+                    wf += wb - ((wb @ basis.T) @ gram_inv) @ basis
+                    del wb
                 held[:] = stem, (wf, b8 + w8 @ c - wf @ mean, w8, b8, key)
             return held[1]
 
@@ -152,7 +170,8 @@ def main():
             full, small = act @ wf.to(dtype).float().T + bf.to(dtype).float(), table @ w8.T + b8
             per = (full - small).norm(dim=1) / small.norm(dim=1)
             row = {"base": stem, "file": key, "rel_err": rel(full, small), "rel_err_worst_grid_point": float(per.max()),
-                   "max_abs_diff": float((full - small).abs().max()), "max_abs": float(small.abs().max())}
+                   "max_abs_diff": float((full - small).abs().max()), "max_abs": float(small.abs().max()),
+                   "table_dirs_basis": rel(proj @ w8.T + b8, small), "table_dirs_fit": rel(coords @ w8.T + b8, small)}
             print("HYBRID1123 adaln", json.dumps(row), flush=True)
             assert row["rel_err"] < LIMIT, row
             return row
@@ -249,7 +268,7 @@ def main():
     os.remove(tmp + "/progress.json")
     json.dump(rec, open(os.path.join(tmp, "SOURCE.json"), "w"), indent=1)
     os.rename(tmp, out_dir)
-    print(f"HYBRID1123 ok {out_dir}: {rec['total_bytes'] / 1e9:.1f} GB, 51 AdaLN linears unfolded from the file ({FORM}), worst relative "
+    print(f"HYBRID1123 ok {out_dir}: {rec['total_bytes'] / 1e9:.1f} GB, 51 AdaLN linears built from the file ({FORM}), worst relative "
           f"error {rec['adaln_worst_rel_err']:.2e} (worst grid point {rec['adaln_worst_grid_point']:.2e})", flush=True)
 
 
