@@ -132,3 +132,40 @@ deleted).
    before the arm's clip is opened; then `crop1123.py cut` for lx, t8 and the arm; `pair1123.sh` for the side-by-side pairs.
 3. First note to sulphur once a1's first clips exist; `ttp notify` each result.
 4. Then a2, t8, a1s/a2s, a3/a4 decision, a5 (unrunnable unless a res_multistep sampler is a few lines).
+
+## Run 4125 (attempt 2, 01:30-01:55 PST 12-02): the new order (message id 2377) is not in the rules yet, still held
+
+The spec update re-scopes the task to the stack the user ordered in message id 2377 ("make eros and mystic checkbox
+options on top of h3 sulphur, so they can be tried individually and stacked."): base H3 + one step adapter (LightX2V at 4
+forwards or HyperFlow at 8) + Mystic and Eros as add-ons, alone or together.
+
+Nothing was rendered, merged, read or sent in this run. Why:
+
+- The binding Restrictions still carry "Base models first" (user msg #2334), `Until probe: test -e state/user-restart-variants`.
+  At 01:50 PST: `tt-project/state/user-restart-variants` absent; `grep -c 2377 tt-project/harness/CHARTER.md` = 0 (file
+  last written 23:17 PST 12-01); `tt-project/state/charter-approved/` holds only the #2312 and #2263 exceptions.
+- In the record of message id 2377 (`ttp said`) the user's own words are the questions and the checkbox order; the
+  sentence that the stop is lifted is the chat agent's. The coordinator's memory entries read the message as a scoped
+  lift, but no exception reached the charter, and the Restrictions override the task text.
+- Sibling task #1125 (run 4126) held on the same facts.
+- Sent at about 01:45 PST: `ttp note "missing-entry: tt-project/harness/CHARTER.md Restrictions | an exception to the
+  base-models-first item (user msg #2334) for the Mystic and Eros stack ... | order #2377"`.
+
+The hold ends when either exists: the marker `tt-project/state/user-restart-variants`, or a Restrictions exception to
+"Base models first" that names message id 2377.
+
+First steps on a lift (the update's order; cells in brackets):
+
+1. `tt-device-mcp status`, `ttp occupancy blx04 --step test`, `tt-project/harness/templates/device-lint.sh blx04 ...` on
+   the job script. Jobs queue behind the base-model jobs of tasks #1122, #1124, #1131, #1136.
+2. The tree copy `data/t1123/tree-2c54fa19e0ee` is behind ltx-rt (81d383b479ef at 01:49 PST: "HyperFlow runs full
+   attention at full resolution unless a request asks", plus the first_hold and anchor commits). Make a fresh tree copy at
+   the ltx-rt tip that holds the HyperFlow fix before any HyperFlow arm, and set `H3_SOL_ATTN=0`, `MINIMAX_H3_LOWRES_STEPS=0`.
+3. LoRA merges only, on base H3 (no Eros file): Mystic V5 on LightX2V at 4 forwards [mystic-lx4-ex4, mystic-lx4-text] and
+   on HyperFlow at 8 [mystic-hf8-ex4, mystic-hf8-text]; ex4 hedgehog start frame seed 44 and the 10 s text cell seed 42,
+   1344x768; beside plain LightX2V, plain HyperFlow and today's served Mystic from the same start noise. Author's
+   strengths first (LightX2V 0.75 + Mystic 1.0), then our served LightX2V strength if it differs. `drive_t1123.py`'s
+   `AdapterOnFile` rig takes a second adapter with a few lines (it merges one today).
+4. Eros alone on each adapter [eros-lx4-ex4, eros-hf8-ex4]: LightX2V on v1n merges 312 of 312 (on record above); the
+   HyperFlow arm needs the hybrid (base layout + v1n's non-time weights), not built. Then both [both-lx4-ex4, both-hf8-ex4].
+5. Note to sulphur [sulphur-note]: files, sha256, merge order, strengths, the merged and skipped counts on the pruned layout.
