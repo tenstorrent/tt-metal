@@ -1,14 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 
-"""Who a warning blames.
+"""The warning this package raises, and who it blames.
 
 Imports nothing from this package, so any unit can use it. Its own module
-because :mod:`.fidelity` imports :mod:`.pack` and both need this.
+because :mod:`.fidelity`, :mod:`.fpu` and :mod:`.pack` all raise this warning,
+and keeping it on one of them would make the other two import that one.
 """
 
 import inspect
 import os
+
+
+# RuntimeWarning, not UserWarning: pytest.ini ignores UserWarning suite-wide,
+# so one would reach nobody while pytest.warns still passed.
+class UnmodelledHardwareWarning(RuntimeWarning):
+    """A hardware behaviour this golden knowingly does not reproduce."""
+
 
 #: Frames inside here are plumbing. A warning raised in one is about something
 #: the caller outside asked for.
@@ -43,4 +51,4 @@ def caller_stacklevel() -> int:
     return level
 
 
-__all__ = ["caller_stacklevel"]
+__all__ = ["UnmodelledHardwareWarning", "caller_stacklevel"]

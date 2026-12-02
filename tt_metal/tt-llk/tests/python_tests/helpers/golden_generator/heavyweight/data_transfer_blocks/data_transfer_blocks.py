@@ -57,8 +57,8 @@ from .storage import (  # noqa: F401
     truncate_src_mantissa,
 )
 from .units.fidelity import PhaseMemo
-from .units.pack import UnmodelledHardwareWarning  # noqa: F401
 from .units.pack_effects import PackEdgeMask
+from .units.warn import UnmodelledHardwareWarning  # noqa: F401
 
 
 class DataTransferBlocks:

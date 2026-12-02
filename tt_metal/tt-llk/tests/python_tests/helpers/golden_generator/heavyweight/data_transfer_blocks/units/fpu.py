@@ -34,8 +34,7 @@ from .fidelity import (
     pre_carry_dead_lanes,
     warn_unmodelled_split,
 )
-from .pack import UnmodelledHardwareWarning
-from .warn import caller_stacklevel
+from .warn import UnmodelledHardwareWarning, caller_stacklevel
 
 #: The element-wise operations the FPU performs on two src registers.
 _ELEMENTWISE = {

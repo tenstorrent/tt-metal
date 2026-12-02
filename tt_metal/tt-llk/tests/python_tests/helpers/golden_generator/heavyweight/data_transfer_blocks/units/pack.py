@@ -32,13 +32,7 @@ from .pack_effects import (
     apply_pack_effects,
     is_deterministic,
 )
-from .warn import caller_stacklevel
-
-
-# RuntimeWarning, not UserWarning: pytest.ini ignores UserWarning suite-wide,
-# so one would reach nobody while pytest.warns still passed.
-class UnmodelledHardwareWarning(RuntimeWarning):
-    """A hardware behaviour this golden knowingly does not reproduce."""
+from .warn import UnmodelledHardwareWarning, caller_stacklevel
 
 
 class Pack:

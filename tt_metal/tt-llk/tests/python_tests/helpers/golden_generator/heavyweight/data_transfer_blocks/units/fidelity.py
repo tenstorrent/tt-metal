@@ -20,8 +20,7 @@ from helpers.format_config import DataFormat
 from helpers.llk_params import MathFidelity, format_dict
 
 from ..storage import truncate_mantissa
-from .pack import UnmodelledHardwareWarning
-from .warn import caller_stacklevel
+from .warn import UnmodelledHardwareWarning, caller_stacklevel
 
 #: How many phases a multiply runs at each fidelity.
 FIDELITY_PHASES = {
