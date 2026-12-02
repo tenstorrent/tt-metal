@@ -34,7 +34,9 @@ namespace ckernel::sfpu {
 // (erf rounds to 1.0f from |x| = 3.9192059; 3.921875 is exact in BF16) and the sign copied from x:
 //   a < 1  : erf = a + a * P(a^2), P of degree 6, computed as 2^-24 * (s + s * P(a^2)) with
 //            s = 2^24 * a; the power-of-two scalings are exact and keep s * P away from denormals;
-//   a >= 1 : erf = Q(a - 2.46875), Q of degree 14.
+//   a >= 1 : erf = Q(a - 2.46875), Q of degree 14;
+//   a == 3.921875 (|x| >= 3.921875, including +-inf) : erf = +-1 exactly, so 1 + erf(x) is exactly
+//            0 in the negative tail (decomposed GELU and other composite ops rely on it).
 // Checked on every positive FP32 input (erf is odd) with a bit-exact SFPMAD model of Blackhole and
 // Wormhole: at most 1 ULP from erf computed in double precision. There is no reciprocal, so the
 // approximate mode is as accurate as the exact one. Fit, model and exhaustive check:
@@ -121,10 +123,9 @@ inline void calculate_erf() {
             result = result * t + ERF_Q[k];
         }
         v_if(a < ERF_SPLIT) { result = inner; }
+        v_elseif(a >= ERF_INPUT_CLAMP) { result = 1.0f; }
         v_endif;
         result = sfpi::copysgn(result, x);
-        // No saturation on this path: with a <= 3.921875 the result never exceeds 0x3f7fffff
-        // (1 - 2^-24) in magnitude, checked on every input with a bit-exact SFPMAD model.
 #else
         // Clamp |x| to 10.0 before evaluation (erf is odd, rational is exact at boundary)
         x = sfpi::symmetric_clamp(x, 10.0f);
