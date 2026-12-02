@@ -3092,14 +3092,15 @@ class TestRoceTransport:
             (None, True, False, "no ACTIVE RDMA port"),
             ("mlx5_0:1 (Ethernet)", False, False, "has no UCX PML"),
             ("mlx5_0:1 (Ethernet)", True, True, "ULFM"),
+            ("mlx5_0:1 (Ethernet)", True, "mca", "ULFM"),
         ],
-        ids=["no_port", "no_ucx_pml", "ulfm"],
+        ids=["no_port", "no_ucx_pml", "ulfm", "ulfm_mca"],
     )
     def test_auto_falls_back_to_tcp_and_roce_fails(self, nic, ucx, ulfm, why, expect_error):
         import click
         from ttnn.distributed import ttrun as m
 
-        mpi_args = ["--with-ft", "ulfm"] if ulfm else []
+        mpi_args = {True: ["--with-ft", "ulfm"], "mca": ["--mca", "mpi_ft_enable", "1"]}.get(ulfm, [])
         a, b = self._rdma(m, nic, ucx)
         with a, b:
             assert m.Transport.resolve("auto", None, mpi_args) == m.TcpTransport()
@@ -3133,11 +3134,21 @@ class TestRoceTransport:
         assert t.rank_env("/lib")["LD_LIBRARY_PATH"] == f"{tmp_path}/ucx/lib:{tmp_path}/ompi-ucx/lib:/lib"
         assert "PATH" not in t.rank_env("/lib") and os.environ.get("OMPI_MCA_pml") != "ucx", "no global env changes"
 
+    def test_ulfm_requested_reads_the_line_over_the_environment(self, monkeypatch):
+        from ttnn.distributed import ttrun as m
+
+        monkeypatch.setenv("OMPI_MCA_mpi_ft_enable", "1")
+        assert m.RoceTransport.ulfm_requested([])
+        assert not m.RoceTransport.ulfm_requested(["--mca", "mpi_ft_enable", "0"]), "the line wins"
+        monkeypatch.delenv("OMPI_MCA_mpi_ft_enable")
+        assert not m.RoceTransport.ulfm_requested(["--mca", "btl", "self,tcp"])
+
     def test_roce_home_defaults_to_tt_run_roce_home(self):
         from ttnn.distributed import ttrun as m
 
         option = next(p for p in m.main.params if p.name == "roce_home")
         assert option.envvar == "TT_RUN_ROCE_HOME"
+        assert option.type.resolve_path, "absolute, so ranks in another directory find it"
 
     def test_the_environment_cannot_override_the_transport(self):
         from ttnn.distributed import ttrun as m

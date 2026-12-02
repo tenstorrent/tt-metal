@@ -2609,13 +2609,25 @@ class RoceTransport(Transport):
             return False
         return "mca:pml:ucx:" in out.stdout
 
+    @staticmethod
+    def ulfm_requested(mpi_args: List[str]) -> bool:
+        """Whether the job asks for ULFM: --with-ft, or mpi_ft_enable on the line (which wins), else in the
+        environment (OMPI_MCA_mpi_ft_enable). An explicit 0/false/no/off is no request."""
+        if any(a == "--with-ft" or a.startswith("--with-ft=") for a in mpi_args):
+            return True
+        value = os.environ.get("OMPI_MCA_mpi_ft_enable")
+        for i, a in enumerate(mpi_args):
+            if a in ("--mca", "-mca") and i + 2 < len(mpi_args) and mpi_args[i + 1] == "mpi_ft_enable":
+                value = mpi_args[i + 2]
+        return value is not None and value.strip().lower() not in ("0", "false", "no", "off")
+
     def problems(self, mpi_args: Optional[List[str]] = None) -> List[str]:
         """Why this host cannot run it (none when it can)."""
         problems = []
         if self.detect_nic() is None:
             problems.append("no ACTIVE RDMA port with a verbs device (/dev/infiniband) on this host")
-        if any(a == "--with-ft" or a.startswith("--with-ft=") for a in (mpi_args or [])):
-            problems.append("--with-ft (ULFM) does not run over the UCX PML")
+        if self.ulfm_requested(mpi_args or []):
+            problems.append("ULFM (--with-ft or mpi_ft_enable) does not run over the UCX PML")
         if not problems:
             launcher = self.launcher() or get_mpi_launcher()
             if not self.has_ucx_pml(launcher):
@@ -4523,7 +4535,7 @@ def new_mode_flow(
 )
 @click.option(
     "--roce-home",
-    type=click.Path(path_type=Path),
+    type=click.Path(path_type=Path, resolve_path=True),  # absolute: ranks may run in another directory
     envvar="TT_RUN_ROCE_HOME",
     help="Directory of a separate RoCE Open MPI install (holds ompi-ucx/ and ucx/). Default: $TT_RUN_ROCE_HOME; "
     "if unset, the installed Open MPI is used when it was built with the UCX PML.",
