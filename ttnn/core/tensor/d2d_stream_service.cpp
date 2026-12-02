@@ -941,6 +941,20 @@ RelayPlan make_relay_plan(
     RelayPlan plan;
     std::set<distributed::MeshCoordinate> exits;
     std::set<distributed::MeshCoordinate> entries;
+    // Coord c may ride cable x -> y only if the relays' in-mesh routes for it leave a different way than the
+    // cable: the exit relay credits c's sender over its own route, and the entry relay sends c's data to c while
+    // it credits the exit relay over the cable's way back; two connections of one core on one router channel
+    // hang. Direct cables always pass (the cable leaves toward the other mesh); routed cables leave in-mesh.
+    const auto rides = [&](const distributed::MeshCoordinate& c,
+                           const distributed::MeshCoordinate& x,
+                           const distributed::MeshCoordinate& y) {
+        const auto& xn = sender_nodes.at(x);
+        const auto& yn = receiver_nodes.at(y);
+        return (c == x || tt::tt_fabric::pipeline_get_forwarding_direction(mesh, xn, sender_nodes.at(c)) !=
+                              tt::tt_fabric::pipeline_get_forwarding_direction(mesh, xn, yn)) &&
+               (c == y || tt::tt_fabric::pipeline_get_forwarding_direction(mesh, yn, receiver_nodes.at(c)) !=
+                              tt::tt_fabric::pipeline_get_forwarding_direction(mesh, yn, xn));
+    };
     for (const auto& [exit_coord, entry_coord] : candidates) {
         if (exits.contains(exit_coord) || entries.contains(entry_coord) ||
             (entries.contains(exit_coord) && exit_coord != entry_coord) ||
@@ -1003,7 +1017,7 @@ RelayPlan make_relay_plan(
         };
         const auto take = [&](const distributed::MeshCoordinate& x, const distributed::MeshCoordinate& y) {
             if (exits.contains(x) || entries.contains(y) || (entries.contains(x) && x != y) ||
-                (exits.contains(y) && x != y) || !legal(x, y)) {
+                (exits.contains(y) && x != y) || !legal(x, y) || !rides(x, x, y) || !rides(y, x, y)) {
                 return false;
             }
             exits.insert(x);
@@ -1079,7 +1093,7 @@ RelayPlan make_relay_plan(
         uint32_t best = num_cables;
         uint32_t best_cost = std::numeric_limits<uint32_t>::max();
         for (uint32_t p = 0; p < num_cables; ++p) {
-            if (load[p] >= cap) {
+            if (load[p] >= cap || !rides(c, plan.cables[p].exit_coord, plan.cables[p].entry_coord)) {
                 continue;
             }
             const uint32_t cost = relay_hops(c, plan.cables[p].exit_coord, shape, fabric) +
@@ -3323,6 +3337,10 @@ Program build_entry_relay_program(
         const auto t_node = relay.receiver_nodes.at(t);
         const auto dir = tt::tt_fabric::pipeline_get_forwarding_direction(*mesh, entry_node, t_node);
         TT_FATAL(dir.has_value(), "D2DStreamService relay: no route from entry chip {} to coord {}", e, t);
+        TT_FATAL(
+            dir != tt::tt_fabric::pipeline_get_forwarding_direction(*mesh, entry_node, exit_node),
+            "D2DStreamService relay: a target route at {} leaves the same way as the credits to the exit relay",
+            e);
         const auto& [dir_node, dir_links] = relay.forward_links.at(p).at(*dir);  // claimed (claim_relay_links)
         lanes[k] = relay_target_lanes(relay, t);
         for (uint32_t lane = 0; lane < lanes[k]; ++lane) {
