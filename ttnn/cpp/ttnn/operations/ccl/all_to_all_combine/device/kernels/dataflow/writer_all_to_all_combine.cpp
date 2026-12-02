@@ -185,6 +185,7 @@ void kernel_main() {
             reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_base + i * sizeof(PACKET_HEADER_TYPE));
     }
     cb_packet_header.push_back(3);
+    // Device 2.0 migration: legacy primitive retained: init_semaphore_addr is a GlobalSemaphore address.
     const uint64_t init_noc_semaphore_addr = get_noc_addr(init_semaphore_addr);
 
     open_direction_connections_barrier(directions, fabric_connections);
@@ -286,6 +287,7 @@ void kernel_main() {
     if (needs_barrier) {
         noc.async_write_barrier();
     }
+    // Device 2.0 migration: legacy primitive retained: global_semaphore_addr is a GlobalSemaphore address.
     const uint64_t global_noc_semaphore_addr = get_noc_addr(global_semaphore_addr);
     // Signal completion to the other devices in the replicate group (see send_completion_credits).
     detail::send_completion_credits<
