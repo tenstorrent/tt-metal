@@ -19,11 +19,17 @@ from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
     interleaved_memory_config,
 )
 from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
+    _core_grid,
+    _nd_shards,
+    _ramp_bf16,
     assert_exact,
     block_shards,
     contiguous_1d_shards,
     full_range_input,
     int8_with_min_value,
+    run_padded_width_height_sharded,
+    run_prim_path_permute,
+    run_ragged_nd_shard_transpose,
 )
 
 
@@ -989,15 +995,6 @@ def test_permute_docstring_supported_inputs(dtype, layout, buffer_type, device):
 # Row-major tensors whose rows span several shards, with a shard row that is not a multiple of the buffer alignment
 # (L1: 16 B; DRAM: 32 B on Wormhole, 64 B on Blackhole). The sharded reads and writes cannot split such rows, so
 # permute stages these tensors through interleaved memory.
-def _ramp_bf16(shape):
-    # Multiples of 1/8 in [-6, 6], exact in bfloat16, with a period that does not divide the row lengths used here.
-    return ((torch.arange(torch.Size(shape).numel()) % 97 - 48) / 8).reshape(shape).to(torch.bfloat16)
-
-
-def _core_grid(*ranges):
-    return ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(*a), ttnn.CoreCoord(*b)) for a, b in ranges})
-
-
 def _width_shards(buffer_type, num_shards, shard_shape):
     # Shards in rows of 8 cores, or on DRAM banks 0 .. num_shards - 1.
     if buffer_type == ttnn.BufferType.L1 and num_shards > 8:
@@ -1006,13 +1003,6 @@ def _width_shards(buffer_type, num_shards, shard_shape):
         cores = _core_grid(((0, 0), (num_shards - 1, 0)))
     spec = ttnn.ShardSpec(cores, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
     return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, buffer_type, spec)
-
-
-def _nd_shards(shard_shape, cores):
-    spec = ttnn.NdShardSpec(
-        ttnn.Shape(shard_shape), cores, ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D
-    )
-    return ttnn.MemoryConfig(ttnn.BufferType.L1, spec)
 
 
 def _assert_subaligned_nd_rows(memory_config):
@@ -1158,142 +1148,46 @@ def test_permute_rm_from_folded_nd_shard_rows(device, dtype):
 
 # ROW_MAJOR ND shards that don't divide the tensor leave padded rows or columns in the input; with more than one
 # batch the transposed output must not inherit them. A sharded (0, 1, 3, 2) permute is decomposed into
-# ttnn::transpose, so the "permute" case runs the transpose path.
-@pytest.mark.parametrize("op", ["transpose", "permute", "quasar_transpose"])
-@pytest.mark.parametrize("dtype", [ttnn.int32, ttnn.bfloat16])
-@pytest.mark.parametrize("out_config", [None, ttnn.DRAM_MEMORY_CONFIG], ids=["default", "dram"])
+# ttnn::transpose, so the "permute" case runs the transpose path. This is the smoke subset; the full matrix is in
+# tests/ttnn/nightly/unit_tests/operations/data_movement/test_permute_rm_ragged_nd_shards.py.
+@pytest.mark.parametrize("op", ["transpose", "permute"])
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16])
+@pytest.mark.parametrize("out_config", [None], ids=["default"])
 @pytest.mark.parametrize(
     "shape, shard_shape, grid",
     [
         ([2, 1, 64, 50], [1, 1, 64, 16], ((0, 0), (0, 0))),
         ([2, 2, 70, 50], [1, 1, 8, 50], ((0, 0), (0, 0))),
-        ([2, 2, 70, 64], [1, 1, 8, 64], ((0, 0), (0, 0))),
         ([2, 2, 70, 50], [1, 1, 8, 16], ((0, 0), (2, 1))),
         ([2, 2, 64, 48], [1, 1, 64, 16], ((0, 0), (0, 0))),
-        ([2, 2, 64, 50], [1, 1, 8, 50], ((0, 0), (0, 0))),
-        ([1, 1, 128, 50], [1, 1, 64, 16], ((0, 0), (0, 0))),
-        ([4, 1, 64, 50], [2, 1, 32, 50], ((0, 0), (0, 0))),
-        ([1, 1, 70, 50], [1, 1, 8, 50], ((0, 0), (0, 0))),
     ],
-    ids=[
-        "w_ragged",
-        "h_ragged_full_width",
-        "h_ragged_aligned_width",
-        "both_ragged_grid",
-        "even",
-        "even_rows",
-        "batch1",
-        "leading_dim_sharded",
-        "batch1_h_ragged",
-    ],
+    ids=["w_ragged", "h_ragged_full_width", "both_ragged_grid", "even"],
 )
 def test_transpose_permute_rm_ragged_nd_shards(device, op, dtype, out_config, shape, shard_shape, grid):
-    if dtype == ttnn.int32:
-        x = (torch.arange(torch.Size(shape).numel()) % 97).reshape(shape).to(torch.int32)
-    else:
-        x = _ramp_bf16(shape)
-    config = _nd_shards(shard_shape, _core_grid(grid))
-    t = ttnn.to_memory_config(ttnn.from_torch(x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device), config)
-
-    if op == "transpose":
-        output = ttnn.transpose(t, -2, -1, memory_config=out_config)
-    elif op == "quasar_transpose":
-        output = ttnn.experimental.quasar.transpose(t, 2, 3, memory_config=out_config)
-    else:
-        output = ttnn.permute(t, (0, 1, 3, 2), memory_config=out_config)
-
-    assert_equal(x.transpose(-2, -1), ttnn.to_torch(output))
+    run_ragged_nd_shard_transpose(device, op, dtype, out_config, shape, shard_shape, grid)
 
 
 # Sharded permutes that ttnn::permute does not decompose into transposes reach prim::permute, whose readers and
 # writers use noc_async_*_sharded and so depend on the same staging gate.
-@pytest.mark.parametrize("dtype", [ttnn.int32, ttnn.bfloat16])
-@pytest.mark.parametrize("out_config", [None, ttnn.DRAM_MEMORY_CONFIG], ids=["default", "dram"])
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16])
+@pytest.mark.parametrize("out_config", [None], ids=["default"])
 @pytest.mark.parametrize("dims", [(1, 0, 3, 2), (2, 1, 0, 3), (3, 2, 1, 0)])
 @pytest.mark.parametrize(
     "shape, shard_shape, grid",
-    [
-        ([2, 1, 64, 50], [1, 1, 64, 16], ((0, 0), (0, 0))),
-        ([2, 2, 70, 50], [1, 1, 8, 50], ((0, 0), (0, 0))),
-        ([2, 2, 70, 64], [1, 1, 8, 64], ((0, 0), (0, 0))),
-        ([2, 2, 70, 50], [1, 1, 8, 16], ((0, 0), (2, 1))),
-        ([2, 2, 64, 48], [1, 1, 64, 16], ((0, 0), (0, 0))),
-        ([4, 1, 64, 50], [2, 1, 32, 50], ((0, 0), (0, 0))),
-    ],
-    ids=[
-        "w_ragged",
-        "h_ragged_full_width",
-        "h_ragged_aligned_width",
-        "both_ragged_grid",
-        "even",
-        "leading_dim_sharded",
-    ],
+    [([2, 2, 70, 50], [1, 1, 8, 50], ((0, 0), (0, 0)))],
+    ids=["h_ragged_full_width"],
 )
 def test_permute_rm_ragged_nd_shards_prim_path(device, dims, dtype, out_config, shape, shard_shape, grid):
-    if dtype == ttnn.int32:
-        x = (torch.arange(torch.Size(shape).numel()) % 97).reshape(shape).to(torch.int32)
-    else:
-        x = _ramp_bf16(shape)
-    config = _nd_shards(shard_shape, _core_grid(grid))
-    t = ttnn.to_memory_config(ttnn.from_torch(x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device), config)
-
-    output = ttnn.permute(t, dims, memory_config=out_config)
-
-    assert_equal(x.permute(dims), ttnn.to_torch(output))
+    run_prim_path_permute(device, dims, dtype, out_config, shape, shard_shape, grid)
 
 
 # A legacy HEIGHT_SHARDED input whose rows are padded to the shard width, with an output shard whose height divides
 # the logical output height, must not take the native sharded RM factory: its reader steps by logical row bytes.
-@pytest.mark.parametrize(
-    "op, dtype",
-    [
-        ("transpose", ttnn.float32),
-        ("transpose", ttnn.bfloat16),
-        ("transpose", ttnn.int32),
-        ("permute", ttnn.float32),
-        ("permute", ttnn.bfloat16),
-        ("permute", ttnn.int32),
-        ("quasar_transpose", ttnn.bfloat16),
-        ("quasar_transpose", ttnn.int32),
-    ],
-)
+@pytest.mark.parametrize("op, dtype", [("transpose", ttnn.bfloat16)])
 @pytest.mark.parametrize("explicit_output_shard", [True, False], ids=["output_shard", "default_output"])
-@pytest.mark.parametrize(
-    "shape, in_shard, out_shard",
-    [
-        ([2, 1, 64, 48], [128, 64], [96, 64]),
-        ([2, 1, 32, 48], [64, 64], [96, 32]),
-        ([4, 1, 64, 48], [256, 64], [192, 64]),
-    ],
-    ids=["b2_h64", "b2_h32", "b4_h64"],
-)
+@pytest.mark.parametrize("shape, in_shard, out_shard", [([2, 1, 64, 48], [128, 64], [96, 64])], ids=["b2_h64"])
 def test_transpose_rm_padded_width_height_sharded(device, op, dtype, shape, in_shard, out_shard, explicit_output_shard):
-    if dtype == ttnn.bfloat16:
-        x = _ramp_bf16(shape)
-    else:
-        x = (torch.arange(torch.Size(shape).numel()) % 97).reshape(shape)
-        x = x.to(torch.int32 if dtype == ttnn.int32 else torch.float32)
-
-    def height_sharded(shard_shape):
-        return ttnn.MemoryConfig(
-            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-            ttnn.BufferType.L1,
-            ttnn.ShardSpec(_core_grid(((0, 0), (0, 0))), shard_shape, ttnn.ShardOrientation.ROW_MAJOR),
-        )
-
-    t = ttnn.from_torch(
-        x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=height_sharded(in_shard)
-    )
-    out_config = height_sharded(out_shard) if explicit_output_shard else None
-
-    if op == "transpose":
-        output = ttnn.transpose(t, 2, 3, memory_config=out_config)
-    elif op == "quasar_transpose":
-        output = ttnn.experimental.quasar.transpose(t, 2, 3, memory_config=out_config)
-    else:
-        output = ttnn.permute(t, (0, 1, 3, 2), memory_config=out_config)
-
-    assert_equal(x.transpose(-2, -1), ttnn.to_torch(output))
+    run_padded_width_height_sharded(device, op, dtype, shape, in_shard, out_shard, explicit_output_shard)
 
 
 # The output, not the input, is the ragged ND tensor.
