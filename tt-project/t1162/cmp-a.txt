@@ -1,0 +1,84 @@
+== v1t.rb-c4r-r-f8-x-s42  (reference text-c4; job 250; arm env {'H3_SOL_ATTN': '0', 'MINIMAX_H3_LOWRES_STEPS': '0', 'MINIMAX_H3_SAMPLER': 'lcm', 'MINIMAX_H3_AGMM_MODE': 'accurate', 'MINIMAX_H3_QKV_MM_FIDELITY': 'hifi2', 'MINIMAX_H3_FF_UP_MM_FIDELITY': 'hifi2', 'MINIMAX_H3_SDPA_MM_FIDELITY': 'hifi2', 'MINIMAX_H3_PROMPT_REUSE': '0'})
+   noise: {"reference": "text-c4", "ref_video": "d08484f325c33d50", "ref_audio": "db414462a2245373", "shapes": [[3584, 96], [3584, 96], [356, 32], [356, 32]], "result": "replaced"}
+   step noise fed: 0; warnings: []
+   video_sigmas6: [1.0, 0.988235, 0.972973, 0.952381, 0.923077, 0.878049, 0.8, 0.631579, 0.0]  max |ours - reference video list| 2.95e-07
+   audio_sigmas6: [1.0, 0.954545, 0.9, 0.833333, 0.75, 0.642857, 0.5, 0.3, 0.0]  
+   video_sigmas: [1.0, 0.98824, 0.97297, 0.95238, 0.92308, 0.87805, 0.8, 0.63158, 0.0]  max |ours - reference video list| 4.71e-06
+   audio_sigmas: [1.0, 0.95455, 0.9, 0.83333, 0.75, 0.64286, 0.5, 0.3, 0.0]  
+   reference sigmas.npy: [1.0, 0.988235, 0.972973, 0.952381, 0.923077, 0.878049, 0.8, 0.631579, 0.0]
+   video forward 1 (sigma 1.000000): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   video forward 1 (sigma 1.000000): clean  PCC 0.99403  rel err 0.1093  scale 0.9988
+   video forward 2 (sigma 0.988235): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   video forward 2 (sigma 0.988235): clean  PCC 0.99227  rel err 0.1236  scale 0.9919
+   video forward 3 (sigma 0.972973): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   video forward 3 (sigma 0.972973): clean  PCC 0.99440  rel err 0.1050  scale 0.9893
+   video forward 4 (sigma 0.952381): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   video forward 4 (sigma 0.952381): clean  PCC 0.99285  rel err 0.1185  scale 0.9893
+   video forward 5 (sigma 0.923077): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   video forward 5 (sigma 0.923077): clean  PCC 0.99478  rel err 0.1011  scale 0.9921
+   video forward 6 (sigma 0.878049): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   video forward 6 (sigma 0.878049): clean  PCC 0.99663  rel err 0.0811  scale 0.9915
+   video forward 7 (sigma 0.800000): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   video forward 7 (sigma 0.800000): clean  PCC 0.99819  rel err 0.0595  scale 0.9965
+   video forward 8 (sigma 0.631579): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   video forward 8 (sigma 0.631579): clean  PCC 0.99943  rel err 0.0334  scale 0.9982
+   audio forward 1 (sigma 1.000000): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   audio forward 1 (sigma 1.000000): clean  PCC 0.95771  rel err 0.3054  scale 1.0146
+   audio forward 2 (sigma 0.954545): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   audio forward 2 (sigma 0.954545): clean  PCC 0.98249  rel err 0.1864  scale 0.9587
+   audio forward 3 (sigma 0.900000): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   audio forward 3 (sigma 0.900000): clean  PCC 0.99113  rel err 0.1335  scale 0.9712
+   audio forward 4 (sigma 0.833333): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   audio forward 4 (sigma 0.833333): clean  PCC 0.98280  rel err 0.1850  scale 0.9771
+   audio forward 5 (sigma 0.750000): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   audio forward 5 (sigma 0.750000): clean  PCC 0.99544  rel err 0.0981  scale 0.9683
+   audio forward 6 (sigma 0.642857): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   audio forward 6 (sigma 0.642857): clean  PCC 0.99536  rel err 0.0972  scale 0.9770
+   audio forward 7 (sigma 0.500000): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   audio forward 7 (sigma 0.500000): clean  PCC 0.99776  rel err 0.0690  scale 0.9788
+   audio forward 8 (sigma 0.300000): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   audio forward 8 (sigma 0.300000): clean  PCC 0.99925  rel err 0.0404  scale 0.9868
+   final rows (3584, 96) (condition rows 0) against x0-7-video.npy: PCC 0.99943  rel err 0.0334  scale 0.9982
+   final rows (3584, 96) (condition rows 0) against latent-video.npy: PCC 0.99943  rel err 0.0334  scale 0.9982
+== v1t.rb-c4r-r-f8-y-s42  (reference text-c4; job 250; arm env {'H3_SOL_ATTN': '0', 'MINIMAX_H3_LOWRES_STEPS': '0', 'MINIMAX_H3_SAMPLER': 'lcm', 'MINIMAX_H3_AGMM_MODE': 'accurate', 'MINIMAX_H3_QKV_MM_FIDELITY': 'hifi2', 'MINIMAX_H3_FF_UP_MM_FIDELITY': 'hifi2', 'MINIMAX_H3_SDPA_MM_FIDELITY': 'hifi2', 'MINIMAX_H3_PROMPT_REUSE': '0'})
+   noise: {"reference": "text-c4", "ref_video": "d08484f325c33d50", "ref_audio": "db414462a2245373", "shapes": [[3584, 96], [3584, 96], [356, 32], [356, 32]], "result": "replaced"}
+   step noise fed: 0; warnings: []
+   video_sigmas6: [1.0, 0.988235, 0.972973, 0.952381, 0.923077, 0.878049, 0.8, 0.631579, 0.0]  max |ours - reference video list| 2.95e-07
+   audio_sigmas6: [1.0, 0.954545, 0.9, 0.833333, 0.75, 0.642857, 0.5, 0.3, 0.0]  
+   video_sigmas: [1.0, 0.98824, 0.97297, 0.95238, 0.92308, 0.87805, 0.8, 0.63158, 0.0]  max |ours - reference video list| 4.71e-06
+   audio_sigmas: [1.0, 0.95455, 0.9, 0.83333, 0.75, 0.64286, 0.5, 0.3, 0.0]  
+   reference sigmas.npy: [1.0, 0.988235, 0.972973, 0.952381, 0.923077, 0.878049, 0.8, 0.631579, 0.0]
+   video forward 1 (sigma 1.000000): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   video forward 1 (sigma 1.000000): clean  PCC 0.99374  rel err 0.1118  scale 0.9950
+   video forward 2 (sigma 0.988235): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   video forward 2 (sigma 0.988235): clean  PCC 0.99043  rel err 0.1375  scale 0.9880
+   video forward 3 (sigma 0.972973): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   video forward 3 (sigma 0.972973): clean  PCC 0.99465  rel err 0.1029  scale 0.9970
+   video forward 4 (sigma 0.952381): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   video forward 4 (sigma 0.952381): clean  PCC 0.99399  rel err 0.1086  scale 0.9906
+   video forward 5 (sigma 0.923077): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   video forward 5 (sigma 0.923077): clean  PCC 0.99558  rel err 0.0931  scale 0.9930
+   video forward 6 (sigma 0.878049): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   video forward 6 (sigma 0.878049): clean  PCC 0.99596  rel err 0.0889  scale 0.9924
+   video forward 7 (sigma 0.800000): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   video forward 7 (sigma 0.800000): clean  PCC 0.99795  rel err 0.0632  scale 0.9949
+   video forward 8 (sigma 0.631579): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   video forward 8 (sigma 0.631579): clean  PCC 0.99942  rel err 0.0336  scale 0.9978
+   audio forward 1 (sigma 1.000000): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   audio forward 1 (sigma 1.000000): clean  PCC 0.98676  rel err 0.1627  scale 0.9873
+   audio forward 2 (sigma 0.954545): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   audio forward 2 (sigma 0.954545): clean  PCC 0.98707  rel err 0.1615  scale 0.9931
+   audio forward 3 (sigma 0.900000): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   audio forward 3 (sigma 0.900000): clean  PCC 0.98443  rel err 0.1759  scale 0.9640
+   audio forward 4 (sigma 0.833333): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   audio forward 4 (sigma 0.833333): clean  PCC 0.98561  rel err 0.1692  scale 0.9649
+   audio forward 5 (sigma 0.750000): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   audio forward 5 (sigma 0.750000): clean  PCC 0.99519  rel err 0.0999  scale 0.9712
+   audio forward 6 (sigma 0.642857): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   audio forward 6 (sigma 0.642857): clean  PCC 0.99582  rel err 0.0923  scale 0.9786
+   audio forward 7 (sigma 0.500000): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   audio forward 7 (sigma 0.500000): clean  PCC 0.99790  rel err 0.0674  scale 0.9772
+   audio forward 8 (sigma 0.300000): input  PCC 1.00000  rel err 0.0000  scale 1.0000
+   audio forward 8 (sigma 0.300000): clean  PCC 0.99919  rel err 0.0422  scale 0.9860
+   final rows (3584, 96) (condition rows 0) against x0-7-video.npy: PCC 0.99942  rel err 0.0336  scale 0.9978
+   final rows (3584, 96) (condition rows 0) against latent-video.npy: PCC 0.99942  rel err 0.0336  scale 0.9978

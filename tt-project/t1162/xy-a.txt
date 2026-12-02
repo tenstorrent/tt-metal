@@ -1,0 +1,16 @@
+video forward 1 sigma 1.000000: input PCC 1.00000  clean x against y PCC 0.99623  rel err 0.0868  velocity PCC 0.99784
+video forward 2 sigma 0.988235: input PCC 1.00000  clean x against y PCC 0.98836  rel err 0.1520  velocity PCC 0.99395
+video forward 3 sigma 0.972973: input PCC 1.00000  clean x against y PCC 0.99521  rel err 0.0971  velocity PCC 0.99747
+video forward 4 sigma 0.952381: input PCC 1.00000  clean x against y PCC 0.99464  rel err 0.1027  velocity PCC 0.99706
+video forward 5 sigma 0.923077: input PCC 1.00000  clean x against y PCC 0.99557  rel err 0.0933  velocity PCC 0.99744
+video forward 6 sigma 0.878049: input PCC 1.00000  clean x against y PCC 0.99657  rel err 0.0819  velocity PCC 0.99782
+video forward 7 sigma 0.800000: input PCC 1.00000  clean x against y PCC 0.99855  rel err 0.0533  velocity PCC 0.99890
+video forward 8 sigma 0.631579: input PCC 1.00000  clean x against y PCC 0.99949  rel err 0.0316  velocity PCC 0.99937
+audio forward 1 sigma 1.000000: input PCC 1.00000  clean x against y PCC 0.92990  rel err 0.3900  velocity PCC 0.98986
+audio forward 2 sigma 0.954545: input PCC 1.00000  clean x against y PCC 0.98649  rel err 0.1647  velocity PCC 0.99659
+audio forward 3 sigma 0.900000: input PCC 1.00000  clean x against y PCC 0.98365  rel err 0.1809  velocity PCC 0.99363
+audio forward 4 sigma 0.833333: input PCC 1.00000  clean x against y PCC 0.99223  rel err 0.1266  velocity PCC 0.99552
+audio forward 5 sigma 0.750000: input PCC 1.00000  clean x against y PCC 0.99530  rel err 0.0968  velocity PCC 0.99680
+audio forward 6 sigma 0.642857: input PCC 1.00000  clean x against y PCC 0.99682  rel err 0.0798  velocity PCC 0.99748
+audio forward 7 sigma 0.500000: input PCC 1.00000  clean x against y PCC 0.99825  rel err 0.0593  velocity PCC 0.99786
+audio forward 8 sigma 0.300000: input PCC 1.00000  clean x against y PCC 0.99928  rel err 0.0381  velocity PCC 0.99746
