@@ -155,6 +155,14 @@ void begin_program(MetalContext& ctx, IDevice& device, const Program& program) {
     }
 }
 
+bool enabled(const tt::llrt::RunTimeOptions& rtoptions) { return any_enabled(rtoptions); }
+
+void begin_programs(MetalContext& ctx, const std::vector<IDevice*>& devices, const Program& program) {
+    for (IDevice* device : devices) {
+        begin_program(ctx, *device, program);
+    }
+}
+
 void end_pending(MetalContext& ctx, ChipId chip, Token token) {
     if (!any_enabled(ctx.rtoptions())) {
         return;
