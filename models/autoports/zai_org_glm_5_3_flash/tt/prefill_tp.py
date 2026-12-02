@@ -353,7 +353,8 @@ class MlaPrefill:
             o = ttnn.transformer.sparse_sdpa(q_rm, kv, ids, 512,
                                              kv_format=ttnn.transformer.SparseKVFormat.BF16, scale=self.scale,
                                              k_chunk_size=kchunk or sparse_kchunk(),
-                                             compute_kernel_config=self.ckc_fp32)  # fmt: skip
+                                             compute_kernel_config=self.ckc_fp32,
+                                             precision=ttnn.SDPAPrecision.ACCURATE)  # fmt: skip
             ttnn.deallocate(q_rm)
             o_t = ttnn.to_layout(o, ttnn.TILE_LAYOUT, memory_config=DRAM)
             ttnn.deallocate(o)
@@ -374,7 +375,8 @@ class MlaPrefill:
             ib = ids if rb == c else ttnn.slice(ids, (0, 0, r0, 0), (1, 1, r1, SPARSE_W))
             o = ttnn.transformer.sparse_sdpa(q_rm, kv, ib, 512,
                                              kv_format=ttnn.transformer.SparseKVFormat.BF16, scale=self.scale,
-                                             k_chunk_size=sparse_kchunk(), compute_kernel_config=self.ckc_fp32)  # fmt: skip
+                                             k_chunk_size=sparse_kchunk(), compute_kernel_config=self.ckc_fp32,
+                                             precision=ttnn.SDPAPrecision.ACCURATE)  # fmt: skip
             ttnn.deallocate(q_rm)
             if ib is not ids:
                 ttnn.deallocate(ib)
@@ -406,7 +408,8 @@ class MlaPrefill:
             ib = ttnn.slice(sp.ids_new, (0, 0, j * rb, 0), (1, 1, (j + 1) * rb, SPARSE_W))
             outs.append(ttnn.transformer.sparse_sdpa(qb, sp.cmp, ib, 512, kv_format=ttnn.transformer.SparseKVFormat.BF16,
                                                      scale=self.scale, k_chunk_size=spa_kchunk(),
-                                                     compute_kernel_config=self.ckc_fp32))  # fmt: skip
+                                                     compute_kernel_config=self.ckc_fp32,
+                                                     precision=ttnn.SDPAPrecision.ACCURATE))  # fmt: skip
             ttnn.deallocate(qb)
             ttnn.deallocate(ib)
         ttnn.deallocate(q_rm)
