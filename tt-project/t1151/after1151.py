@@ -4,7 +4,9 @@
 Per clip kept under /home/smarton/fasth3/data/t1151/out/LABEL (drive_t1151.py's NAME.yuv, .json, .start.png):
   facts     copied from the job record (commit, job, switches, attention, speed defaults, device seconds), never typed
   fits      Y as stored of frames 0, 8, 24, 120 against the clip's own start picture (fit1151.py: M2 on 32 px block
-            means, M1 on 5x5 means; faithful 0.859 x + 16); a lifted arm also against the picture before the lift
+            means, M1 on 5x5 means; faithful 0.859 x + 16); a lifted arm also against the picture before the lift (read
+            from its source: the start file, or the last frame of the clip it was chained from); an end-frame
+            arm's last frame against its end picture
   colour    frame 0's mean Y, Cb, Cr minus the faithful copy's
   drift     frames 8, 24, 120 against frame 0 on still pixels
   method    the standing model accuracy method's forms (method1151.py, a copy of task 1124's method1124.py)
@@ -34,7 +36,9 @@ def load(name):
 
 
 F, M = load("fit1151"), load("method1151")
-R, O = "/home/smarton/fasth3/data/t1151", "/home/smarton/fasth3/private/darkening"
+R = os.environ.get("T1151_R", "/home/smarton/fasth3/data/t1151")
+O = os.environ.get("T1151_O", "/home/smarton/fasth3/private/darkening-proof")
+ONLY = [t for t in os.environ.get("T1151_ONLY", "").split(",") if t]  # a trial: only these clips
 W, H = 1344, 768
 RECIPE = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", "-x264-params",
           "colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv", "-threads", "4"]
@@ -54,6 +58,30 @@ def rgb_of(frame):  # planar yuv420p uint8 (H*3/2, W) -> RGB uint8, BT.601 limit
     return np.clip(np.stack([y + 1.402 * v, y - 0.344136 * u - 0.714136 * v, y + 1.772 * u], -1).round(), 0, 255).astype(np.uint8)
 
 
+def last_rgb(path):  # drive_t1151.py's last_frame_rgb: the picture a chained clip starts from, before any lift
+    size = H * 3 // 2 * W
+    m = np.memmap(path, np.uint8, "r")
+    f, q = np.array(m[m.size - size :]).reshape(H * 3 // 2, W), H // 4
+    y = (f[:H].astype(np.float32) - 16.0) * (255.0 / 219.0)
+    u, v = ((np.asarray(Image.fromarray(f[H + i * q : H + (i + 1) * q].reshape(H // 2, W // 2)).resize((W, H), Image.BILINEAR), np.float32)
+             - 128.0) * (255.0 / 224.0) for i in (0, 1))
+    return np.clip(np.rint(np.stack([y + 1.402 * v, y - 0.344136 * u - 0.714136 * v, y + 1.772 * u], -1)), 0, 255).astype(np.uint8)
+
+
+def before_lift(sp):  # the start picture before the driver's lift, from its source (never by undoing the lift)
+    if sp.get("chained_from"):
+        return last_rgb(os.path.join(ROOT, sp["chained_from"] + ".yuv")), "the last frame of " + sp["chained_from"]
+    im = Image.open(sp["file"]).convert("RGB")
+    return (np.asarray(im), sp["file"]) if im.size == (W, H) else (None, "%s is %dx%d" % (sp["file"], *im.size))
+
+
+def lifted(rgb, lift):  # drive_t1151.py's start_picture
+    add = lift
+    if lift == "shadow":
+        add = np.clip(np.rint(3.1 - 0.0115 * (rgb.astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32))), 0, None).astype(np.int16)[..., None]
+    return np.clip(rgb.astype(np.int16) + add, 0, 255).astype(np.uint8)
+
+
 def panel(rgb, text, size=None, crop=None):
     im = Image.fromarray(rgb)
     if crop:
@@ -66,10 +94,10 @@ def panel(rgb, text, size=None, crop=None):
     return im
 
 
-def sheet(name, start, raw, n):
+def sheet(name, start, raw, n, extra=()):
     idx = [i for i in FRAMES if i < n]
     pw, ph = 448, 256
-    cols = [("start picture", start)] + [("frame %d" % i, rgb_of(raw[i])) for i in idx]
+    cols = [("start picture", start)] + [("frame %d" % i, rgb_of(raw[i])) for i in idx] + list(extra)
     faithful = 16.0 + 219.0 / 255.0 * F.luma601(start)
     d = np.clip(128.0 + 16.0 * (raw[0, :H].astype(np.float32) - faithful), 0, 255).astype(np.uint8)
     cols.append(("frame 0 luma - faithful copy, x16", np.stack([d] * 3, -1)))
@@ -118,6 +146,7 @@ def facts(rec, setup):
 
 def main():
     names = sorted(f[:-5] for f in os.listdir(ROOT) if f.endswith(".json") and f.startswith(LABEL + "-")) if os.path.isdir(ROOT) else []
+    names = [x for x in names if not ONLY or x in ONLY]
     print("== %s: %d clips kept under %s" % (LABEL, len(names), ROOT))
     if os.path.exists(os.path.join(ROOT, "stopped")):
         print("stopped: " + open(os.path.join(ROOT, "stopped")).read()[:400])
@@ -133,12 +162,14 @@ def main():
         n = int(rec["raw"]["shape"][0])
         raw = np.memmap(os.path.join(ROOT, name + ".yuv"), dtype=np.uint8, mode="r").reshape(n, H * 3 // 2, W)
         start = np.asarray(Image.open(os.path.join(ROOT, name + ".start.png")).convert("RGB"))
-        lift = int(rec.get("start_picture", {}).get("lift", 0))
-        print("\n== %s (arm %s, lift %d, %d frames)" % (name, rec.get("mode"), lift, n))
+        sp = rec.get("start_picture", {})
+        lift = sp.get("lift", 0)
+        print("\n== %s (arm %s, lift %s, %d frames)" % (name, rec.get("mode"), lift, n))
         print("facts from the job record:")
         print("\n".join(facts(rec, setup)))
         pic = F.luma601(start)
-        out = {"lift": lift, "fits": {}, "fits_before_lift": {}, "drift": {}}
+        out = {"lift": lift, "mode": rec.get("mode"), "job": rec.get("job"), "commit": rec.get("commit"), "frames": n,
+               "chained_from": sp.get("chained_from"), "fits": {}, "fits_before_lift": {}, "drift": {}}
         idx = [i for i in FRAMES if i < n]
         ys = {i: raw[i, :H].astype(np.float64) for i in idx}
         print("fits against the clip's own start picture (Y as stored):")
@@ -146,11 +177,24 @@ def main():
             out["fits"][i] = F.fits(pic, ys[i])
             print(F.row("f%d" % i, out["fits"][i]))
         if lift:
-            before = F.luma601(np.clip(start.astype(np.int16) - lift, 0, 255))
-            print("fits against the picture before the lift of %d:" % lift)
-            for i in idx:
-                out["fits_before_lift"][i] = F.fits(before, ys[i])
-                print(F.row("f%d" % i, out["fits_before_lift"][i]))
+            rgb0, src = before_lift(sp)
+            if rgb0 is None:
+                print("no fit before the lift: " + src)
+            else:
+                out["lift_reproduced_max_diff"] = int(np.abs(lifted(rgb0, lift).astype(np.int16) - start).max())
+                print("fits against the picture before the lift of %s (%s; lifting it again differs from the handed picture by at most %d):"
+                      % (lift, src, out["lift_reproduced_max_diff"]))
+                before = F.luma601(rgb0)
+                for i in idx:
+                    out["fits_before_lift"][i] = F.fits(before, ys[i])
+                    print(F.row("f%d" % i, out["fits_before_lift"][i]))
+        extra = []
+        if sp.get("end_file"):
+            end = np.asarray(F.cover(Image.open(sp["end_file"]).convert("RGB"), W, H))
+            out["end_fit"] = F.fits(F.luma601(end), raw[n - 1, :H].astype(np.float64))
+            print("the last frame against the end picture %s (covered to %dx%d):" % (sp["end_file"], W, H))
+            print(F.row("f%d" % (n - 1), out["end_fit"]))
+            extra = [("frame %d (last)" % (n - 1), rgb_of(raw[n - 1])), ("end picture", end)]
         s = start.astype(np.float64)
         cb = 128.0 + (-37.797 * s[..., 0] - 74.203 * s[..., 1] + 112.0 * s[..., 2]) / 255.0
         cr = 128.0 + (112.0 * s[..., 0] - 93.786 * s[..., 1] - 18.214 * s[..., 2]) / 255.0
@@ -167,13 +211,15 @@ def main():
                 out["drift"][i] = {"a": round(float(a), 4), "b": round(float(c), 2), "d30": round(float(a * 30 + c - 30), 2),
                                    "d220": round(float(a * 220 + c - 220), 2), "mean": round(float((b[i][still] - b[0][still]).mean()), 2)}
                 print("f%-4d %.3f x %+.1f (%+.1f at 30, %+.1f at 220) | mean %+.2f" % (i, a, c, out["drift"][i]["d30"], out["drift"][i]["d220"], out["drift"][i]["mean"]))
+        res[name] = out
+        json.dump(res, open(os.path.join(O, "device-%s.json" % LABEL), "w"), indent=1)
         try:
             clip, stack = export(name, raw)
             m = M.method(clip, picture=os.path.join(ROOT, name + ".start.png"), codec=RECIPE, still_camera=True)
             out["method"] = m
             print("model accuracy method (%s; difference video below the colour video: %s):" % (clip, stack))
             print("\n".join("  " + x for x in M.lines(m)))
-            print("sheet: " + sheet(name, start, raw, n))
+            print("sheet: " + sheet(name, start, raw, n, extra))
         except Exception as e:  # a failed export never loses the fits above
             print("export, method or sheet failed: %s: %s" % (type(e).__name__, str(e)[:300]))
         res[name] = out
