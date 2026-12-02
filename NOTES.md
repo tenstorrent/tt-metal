@@ -50,7 +50,7 @@ checks, device run of arm a on the fix head (prep1131.sh <sha>; T1131_SHA=<sha> 
 - tt-project/t1131 scripts are committed in the root (364c23f6a539); the chains' state and log files get committed when they end.
 - Obligations o408 and o413: progress recorded about 23:35 PST and 23:50 PST 12-01; receipt once the fix is landed and checked.
 
-## Hand-off at 23:58 PST 12-01 (run 4109): waiting on job 107 (chain j1)
+## Hand-off at 23:52 PST 12-01 (run 4109): waiting on job 107 (chain j1)
 
 - Queue at 23:50 PST: 100 running (another project's, up to 25 min), then 103, 105, 106 (task 1122), 107, 108, 109 (task 1129), 110.
 - Wake when chain j1 ends: `ttp detach --check tt-project/state/runs/4109/chain1131-j1.rc` (j2, j3 the same with their names).
