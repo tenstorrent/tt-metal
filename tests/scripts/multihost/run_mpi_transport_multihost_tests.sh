@@ -44,14 +44,18 @@ remote_sh() {  # usage: remote_sh host command
 }
 
 ######################################
-# The Open MPI each transport runs on. tcp: tt-run's own (the install mpirun-ulfm resolves into, as get_mpi_launcher
-# finds it), else the mpirun on PATH. roce: TT_RUN_ROCE_HOME's when set, else the same. Every tool comes from that
-# launcher's directory, and its libdir goes first for the probe and the ranks: an Open MPI 4 and 5 both name their
-# library libmpi.so.40, so a probe that loads the other one dies in MPI_Init.
+# The Open MPI. The launcher is tt-run's (the install mpirun-ulfm resolves into, as get_mpi_launcher finds it, else
+# the mpirun on PATH). The ranks load the libmpi tt-metal itself links on the hosts (libtt_metal.so's, as the tt-run
+# layer's ranks do): its directory goes first in their LD_LIBRARY_PATH and in the probe's runpath. An Open MPI 4 and 5
+# both name their library libmpi.so.40, so a rank that loads another one dies in MPI_Init or runs as a job of its own.
+# roce with TT_RUN_ROCE_HOME runs entirely on that install.
 ######################################
 if command -v mpirun-ulfm >/dev/null; then MPI=$(dirname "$(readlink -f "$(command -v mpirun-ulfm)")")
 else MPI=$(dirname "$(readlink -f "$(command -v mpirun)")"); fi
-LIB=$("$MPI/ompi_info" --parsable --path libdir 2>/dev/null | sed -n 's/^path:libdir://p')
+FIRST_HOST=$(cut -d' ' -f1 <<<"$HOST_LIST")
+[ "$DRY_RUN" -eq 1 ] || LIB=$(remote_sh "$FIRST_HOST" \
+  "ldd '$(pwd)/build/lib/libtt_metal.so' 2>/dev/null | awk '/libmpi\\.so/ && \$3 ~ /^\\// {print \$3; exit}'" 2>/dev/null)
+LIB=$( [ -n "${LIB:-}" ] && dirname "$LIB" || "$MPI/ompi_info" --parsable --path libdir 2>/dev/null | sed -n 's/^path:libdir://p')
 TCP_LD="$LIB:${LD_LIBRARY_PATH:-}"
 if [ -n "${TT_RUN_ROCE_HOME:-}" ]; then
   ROCE_MPI="$TT_RUN_ROCE_HOME/ompi-ucx/bin" ROCE_LIB="$TT_RUN_ROCE_HOME/ompi-ucx/lib"
@@ -90,7 +94,7 @@ trap cleanup EXIT
 build_probe() {
   local mpi="$1" lib="$2" ld="$3" dir; dir="$WORK/$(basename "$(dirname "$mpi")")"
   local probe="$dir/mpi_transport_probe" build
-  build="LD_LIBRARY_PATH=$ld $mpi/mpicxx -O2 -Wl,-rpath,$lib -o $probe $dir/mpi_transport_probe.cpp"
+  build="cxx=$mpi/mpicxx; [ -x \$cxx ] || cxx=mpicxx; LD_LIBRARY_PATH=$ld \$cxx -O2 -Wl,-rpath,$lib -o $probe $dir/mpi_transport_probe.cpp"
   mkdir -p "$dir" && cp "$HERE/mpi_transport_probe.cpp" "$dir/"
   [ "$DRY_RUN" -eq 1 ] && { echo "$probe"; return 0; }
   bash -c "$build" >&2 || { echo "::error::the probe did not compile: $build" >&2; return 1; }
@@ -135,7 +139,7 @@ run_case() {
   fi
 }
 
-echo "=== hosts: $HOSTS  tt-run: ${TTRUN[*]}  Open MPI: $MPI"
+echo "=== hosts: $HOSTS  tt-run: ${TTRUN[*]}  launcher: $MPI/mpirun  ranks' libmpi: $LIB"
 
 ######################################
 # tcp: the ob1 PML over the TCP BTL
