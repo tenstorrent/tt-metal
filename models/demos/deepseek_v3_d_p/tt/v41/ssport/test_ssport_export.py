@@ -53,7 +53,7 @@ def _gold_from_blob(blob, cfg, S):
 
 @pytest.mark.parametrize("mesh_device, device_params", _MESH_CONFIGS, indirect=["mesh_device", "device_params"])
 def test_ssport_export_through_the_table(mesh_device, device_params, tmp_path):
-    cfg = V41Config.load()
+    cfg = V41Config.load(os.environ.get("PREFILL_HF_MODEL", "/mnt/tt-data/sdawle/models/DeepSeek-V4.1-Flash-1017"))
     meta = json.load(open(os.path.join(TRACE, "meta.json")))
     ids = [int(v) for v in open(meta["prompt_ids_file"]).read().replace("\n", ",").split(",") if v.strip()]
     rt = SsRemoteRuntime(mesh_device, cfg, chunk_size=CHUNK, max_seq_len=MAXSEQ, num_users=1)
