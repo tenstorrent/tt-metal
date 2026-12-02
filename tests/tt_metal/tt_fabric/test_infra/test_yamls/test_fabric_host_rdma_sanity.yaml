@@ -70,9 +70,11 @@ Tests:
     patterns:
       - type: all_to_all
 
-  # Host RDMA requests and device traffic on the same links.
+  # Host RDMA requests and device traffic on the same links. Flow control applies to the device sender; the host_rdma
+  # service takes no credits.
   - name: "HostRdmaWithDeviceTraffic"
     skip: [wormhole_b0]
+    enable_flow_control: true
     fabric_setup:
       topology: Mesh
       host_rdma: true
