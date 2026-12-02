@@ -3082,3 +3082,9 @@ a test rewrote is the test's. Selftest: test_waste_fixes.py::test_an_agents_repo
   the committed ones (stamps.add_code_alias, runs/<run>/stamps/code_aliases.json, with the reason); `_kept` accepts a
   unit whose under-test key aliases to today's. GE.1's alias was written by hand with the same function (the fix
   postdates its commit). Selftests: selftest/test_gate_report_kill.py (code and under-test alias).
+
+## F318 (2026-12-02, DeepSeek-V4.1 CL.1): a gate commit includes a folder the task deleted entirely
+- Symptom: CL.1 deleted models/demos/moe_block_main (one of its task paths); the gate passed on that tree, but its commit
+  left the 18 deletions staged and uncommitted: stage_paths kept a task path only while files exist under it.
+- Fix: stage_paths also keeps a task path that HEAD still tracks files under (gate._in_head); _commit_files then finds
+  the staged / unstaged deletions there. Selftest: selftest/test_gate_report_kill.py::test_a_gate_commit_includes_a_folder_the_task_deleted.

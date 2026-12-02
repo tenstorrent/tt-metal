@@ -530,7 +530,9 @@ def stage_paths(spec: Spec, ledger: Ledger, task: dict) -> list[str]:
     # The files the task's own gate writes (gate_outputs): <task>_profile.json, <task>_ops_profile.json, ... and the
     # record of the model's ttnn.bringup calls the derived-op test task writes.
     paths += [rel(p) for p in gate_outputs(ledger, task) if p.exists() and p.name != f"{task['id']}.json"]
-    paths += [p for p in task.get("paths", []) if _files_under(repo, [p])]  # an empty folder is no pathspec for git
+    # an empty folder is no pathspec for git; F318: a path whose folder the task deleted is still one while HEAD has
+    # files under it (CL.1's gate commit left models/demos/moe_block_main's 18 deletions out of the commit)
+    paths += [p for p in task.get("paths", []) if _files_under(repo, [p]) or _in_head(repo, p)]
     if (
         task.get("step") == "settings"
     ):  # Z.1 moves switches in the model's code and the forks (agents/settings-audit.md)
@@ -581,6 +583,14 @@ def _dirty_under(repo: Path, prefixes: list[str]) -> list[str]:
 
 def _tracked(repo: Path, p: str) -> bool:
     return subprocess.run(["git", "ls-files", "--error-unmatch", p], cwd=repo, capture_output=True).returncode == 0
+
+
+def _in_head(repo: Path, path: str) -> bool:
+    """F318: HEAD tracks a file at or under ``path`` (a folder the task deleted entirely)."""
+    r = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", "HEAD", "--", path], cwd=repo, capture_output=True, text=True
+    )
+    return r.returncode == 0 and bool(r.stdout.strip())
 
 
 def _files_under(repo: Path, paths: list[str]) -> list[str]:

@@ -1473,3 +1473,4 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   uncommitted although the gate ran on the tree without them: committed by me as CL.1's remainder (no content change);
   (c) settings lint: ttnn/ttnn/bringup/flat_routed_expert_ttnn/persist_l1.py (moved unchanged from combine_rf) reads
   PERSIST_L1_SEMS / PERSIST_L1 from the environment: note OV for PK8.2 (op arguments or `diagnostic`), not a CL.1 re-run.
+- 06:0x Framework F318 (selftest): stage_paths keeps a task path whose folder was deleted while HEAD tracks files there. Applied CL.2 (verification) and PK8.2 (deps CL.2). Resume --until PK8.2: CL.1 closes on its kept units (framework edit, not under test).

@@ -76,3 +76,24 @@ def test_a_unit_kept_under_its_pre_commit_under_test_key(tmp_path):
     S.add_code_alias(run, "pre_under_00000", "post_under_0000", "T.1 commit abc: pre-commit hooks", kind="under_test")
     aliases = json.loads((run / "stamps" / S.ALIASES).read_text())
     assert G._kept(d, ("post_under_0000", "post_bytes_0000"), cmd, uenv, {}, True, aliases, None)
+
+
+def test_a_gate_commit_includes_a_folder_the_task_deleted(tmp_path):
+    """F318 (DeepSeek-V4.1 CL.1): stage_paths dropped a task path whose folder no longer existed, so the deletion of a
+    whole folder (models/demos/moe_block_main, 18 files) stayed out of the gate commit."""
+    import subprocess
+
+    from models.demos.common.bringup.core import gate as G
+
+    repo = tmp_path / "repo"
+    (repo / "gone").mkdir(parents=True)
+    (repo / "gone" / "a.py").write_text("x = 1\n")
+    (repo / "kept.py").write_text("y = 2\n")
+    run = lambda *a: subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True)  # noqa: E731
+    run("init", "-q")
+    run("-c", "user.email=t@t", "-c", "user.name=t", "add", "-A")
+    run("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init", "--no-verify")
+    run("rm", "-q", "-r", "gone")
+    assert not (repo / "gone").exists()
+    assert G._in_head(repo, "gone") and not G._files_under(repo, ["gone"])
+    assert G._commit_files(repo, ["gone"]) == ["gone/a.py"]
