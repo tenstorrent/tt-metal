@@ -181,3 +181,27 @@ Read this section first; the ones above are history.
 - Update of 02:22 PST (order o426, message id 2385; the finetunes at full steps as the quality baseline): other tasks'
   work, nothing changes here. Acked with a pointer for its part (a): on the tip only `10eros-max` is left in
   `SOL_DEFAULT_ON` (policy.py:111), with per-weights entries at :143, :149 and :189; the LoFi and one-dense-step tables are empty.
+
+## State at 03:10 PST 12-02 (run 4139): the cleanup landed, the task is done
+- blx04 job 129 (chain j5, label lx.clean, head c40ae99126ee, no switch set) ended 0 at 02:58 PST
+  (`tt-project/state/runs/4116/after-j5b.log`). Both records: pattern dddd, ring_matmul_lofi false,
+  sdpa_matmul_fidelity_built None (the op's HiFi2), arm_env {} and load_env {}; latent, picture CRC and sound digests
+  `SAME` as lx.fix (job 123, e1d48ddcc360): start frame 13053da1dcfa77e4 / d1991b69 / 4b8c90379d75f05d, text
+  891cc4480e08a947 / 1c2ba1d6 / 5d5447d4d4ba408a. Still windows: start frame 0.16/0.13 (main 0.14/0.13), text 0.22/0.13
+  (main 0.23/0.14). Sheets `.../lightx2v-static/clean-s44/` and `clean-s42/`, pairs
+  `.../pairs/lx-ex4s-10-f4-s44-clean-vs-a.mp4` and `lx-ex4-10-f4-s42-clean-vs-a.mp4`. An AI read the stills and
+  difference sheets; nobody watched motion.
+- LANDED 03:04 PST: 8b988449e157 (the cleanup; 45 added, 347 deleted, 10 files) by `bash tt-project/t1131/land-clean.sh`
+  (exit 0), push marker `tt-project/state/pushes/t1131-20261202-110255-4077217.json`. ltx-rt tip order:
+  8b988449e157 <- b6a097564b9a <- e1d48ddcc360 <- 81d383b479ef. `landed:` note posted.
+- Nothing in serving (`/home/smarton/chat-int/ltx_server/*.py`) and nothing on ltx-rt outside tt-project/ uses a removed
+  name. Sulphur note 0eeca0dc5bdbaf13: no output changes; `H3_SOL_ATTN`, `H3_SOL_DENSE_STEPS`, `H3_SOL_DENSE_STEPS_JOB=1`
+  and `MINIMAX_H3_SDPA_MM_FIDELITY` still work.
+- Update of 03:05 PST (turn 4137.5): hand off for review at once, no further device job. The two follow-ups of task 1138
+  filed onto this task are not this task's: the step cache default of the 50-step ErosMax files at 6 s is task 1143's,
+  merging a step adapter onto a single transformer file is task 1140's. Neither is on any branch of this task; this task
+  rendered, read and measured no Sulphur 3, ErosMax or Mystic clip.
+- Milestone receipts `lightx2v-cleanup-landed` on o413 and o408 recorded at 03:08 PST (options go before the
+  subcommand: `ttp obligation --milestone M receipt <id> "<evidence>"`).
+- Scratch removed (`/tmp/t1131-*.txt`). Ledger entries 6931 (result folder) and 6934 (data folder) on blx04 stand. No
+  detached job of this task runs (every `.rc` in runs/4116 is 0; the push marker says `pushed`).
