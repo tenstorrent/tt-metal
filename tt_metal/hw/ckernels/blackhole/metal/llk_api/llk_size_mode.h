@@ -27,6 +27,26 @@ constexpr std::uint32_t llk_configured_cbs(const T (&formats)[n]) {
     return count;
 }
 
+// Whether any CB of the kernel holds Int32 or UInt32 data (formats 8 and 24)
+template <std::size_t n, typename T>
+constexpr bool llk_int32_cbs(const T (&formats)[n]) {
+    for (std::size_t i = 0; i < n; i++) {
+        if (formats[i] == 8 || formats[i] == 24) {
+            return true;
+        }
+    }
+    return false;
+}
+// Whether any CB of the kernel holds integer data: Int32, UInt32, UInt16, UInt8 or Int8 (formats 8, 24, 9, 30, 14)
+template <std::size_t n, typename T>
+constexpr bool llk_int_cbs(const T (&formats)[n]) {
+    for (std::size_t i = 0; i < n; i++) {
+        if (formats[i] == 8 || formats[i] == 24 || formats[i] == 9 || formats[i] == 30 || formats[i] == 14) {
+            return true;
+        }
+    }
+    return false;
+}
 template <std::size_t n, typename T>
 constexpr bool llk_gdn_kernel(const T (&formats)[n], const MathFidelity fidelity, const bool fp32_dest) {
     return llk_configured_cbs(formats) == llk_size_mode_gdn_cbs && fidelity == MathFidelity::HiFi4 && fp32_dest;
@@ -44,3 +64,7 @@ constexpr bool llk_gdn_kernel(const T (&formats)[n], const MathFidelity fidelity
     (::ckernel::llk_configured_cbs(unpack_src_format) >= ::ckernel::llk_size_mode_min_cbs || LLK_SIZE_MODE_GDN)
 #endif
 
+// A kernel with a 32-bit DEST and an Int32 or UInt32 CB
+#define LLK_U2D_INT_KERNEL (DST_ACCUM_MODE && ::ckernel::llk_int32_cbs(unpack_src_format))
+// main's unpack-to-DEST handshake (the math RISC takes its own MATH_DONE post back), for every kernel
+#define LLK_U2D_MAIN_HANDSHAKE true

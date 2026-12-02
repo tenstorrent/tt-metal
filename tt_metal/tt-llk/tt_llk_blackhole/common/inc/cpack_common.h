@@ -537,6 +537,12 @@ struct llk_pack_out_set
     }
 };
 #pragma GCC diagnostic pop
+// Specialized by the metal pack API (llk_copy_kernel.h): a half-sync 16-bit DEST copy kernel with no math between unpack and pack.
+template <int api>
+struct llk_pack_copy_api
+{
+    static constexpr bool value = false;
+};
 
 template <bool is_fp32_dest_acc_en>
 inline void set_packer_config(
