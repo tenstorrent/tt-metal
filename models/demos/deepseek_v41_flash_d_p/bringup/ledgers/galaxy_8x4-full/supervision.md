@@ -1474,3 +1474,4 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   (c) settings lint: ttnn/ttnn/bringup/flat_routed_expert_ttnn/persist_l1.py (moved unchanged from combine_rf) reads
   PERSIST_L1_SEMS / PERSIST_L1 from the environment: note OV for PK8.2 (op arguments or `diagnostic`), not a CL.1 re-run.
 - 06:0x Framework F318 (selftest): stage_paths keeps a task path whose folder was deleted while HEAD tracks files there. Applied CL.2 (verification) and PK8.2 (deps CL.2). Resume --until PK8.2: CL.1 closes on its kept units (framework edit, not under test).
+- 06:2x Resume would have re-run all six CL.1 units (stale). Cause: F319 (a deleted-but-committed file keyed '-' vs absent); fixed with a selftest; CL.1's alias recorded (same tree on disk); gate --status: 6 kept. Resume --until PK8.2 (CL.1 closes, CL.2 verification, PK8.2).

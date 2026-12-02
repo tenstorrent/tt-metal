@@ -205,7 +205,12 @@ def _file_map(repo: Path, keep) -> dict:
     shas = _git(repo, "hash-object", "--stdin-paths", inp="\n".join(plain) + "\n").split() if plain else []
     files.update(zip(plain, shas))
     for p in set(changed) - set(plain):  # a deleted file, or a submodule at another commit
-        files[p] = _git(repo / p, "rev-parse", "HEAD").strip() if (repo / p / ".git").exists() else "-"
+        if (repo / p / ".git").exists():
+            files[p] = _git(repo / p, "rev-parse", "HEAD").strip()
+        else:
+            # F319 (2026-12-02, DeepSeek-V4.1 CL.1): a deleted file is the same tree as an absent one; recording it as
+            # "-" made a later commit of the deletion change the key, and CL.1's six passed units looked stale
+            files.pop(p, None)
     return files
 
 

@@ -3088,3 +3088,11 @@ a test rewrote is the test's. Selftest: test_waste_fixes.py::test_an_agents_repo
   left the 18 deletions staged and uncommitted: stage_paths kept a task path only while files exist under it.
 - Fix: stage_paths also keeps a task path that HEAD still tracks files under (gate._in_head); _commit_files then finds
   the staged / unstaged deletions there. Selftest: selftest/test_gate_report_kill.py::test_a_gate_commit_includes_a_folder_the_task_deleted.
+
+## F319 (2026-12-02, DeepSeek-V4.1 CL.1): a deleted file keys like an absent one
+- Symptom: after CL.1's remainder commits (the deletions its gate commit had missed, F318), all six passed units looked
+  stale: stamps._file_map recorded a file deleted in the tree but still in HEAD as "-", and dropped it once the deletion
+  was committed, so the same tree on disk got two keys.
+- Fix: _file_map drops a deleted file (a submodule keeps its commit). CL.1's under-test alias (9348223a -> 5ffbedbc)
+  recorded with stamps.add_code_alias (the stamps predate the fix). Selftest:
+  selftest/test_gate_report_kill.py::test_a_deleted_file_keys_like_an_absent_one.

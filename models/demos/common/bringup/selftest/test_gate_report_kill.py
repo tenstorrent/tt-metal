@@ -97,3 +97,25 @@ def test_a_gate_commit_includes_a_folder_the_task_deleted(tmp_path):
     assert not (repo / "gone").exists()
     assert G._in_head(repo, "gone") and not G._files_under(repo, ["gone"])
     assert G._commit_files(repo, ["gone"]) == ["gone/a.py"]
+
+
+def test_a_deleted_file_keys_like_an_absent_one(tmp_path):
+    """F319 (DeepSeek-V4.1 CL.1): _file_map recorded a deleted-but-committed file as "-", so committing the deletion
+    later changed the code key of an identical tree (CL.1's passed units looked stale)."""
+    import subprocess
+
+    from models.demos.common.bringup.core import stamps as S
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.py").write_text("x = 1\n")
+    (repo / "b.py").write_text("y = 2\n")
+    run = lambda *a: subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True)  # noqa: E731
+    run("init", "-q")
+    run("add", "-A")
+    run("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init", "--no-verify")
+    (repo / "b.py").unlink()
+    before = S._file_map(repo, lambda p: True)
+    run("add", "-A")
+    run("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "rm", "--no-verify")
+    assert S._file_map(repo, lambda p: True) == before == {"a.py": before["a.py"]}
