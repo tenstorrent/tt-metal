@@ -92,8 +92,8 @@ class SeatClient {
 public:
     // Drains for up to 2 s, detaches, and waits as long again for the kernel to free the slot, after which nothing the
     // kernel issued for this client is in flight; only then does it unpin its host buffers. Never throws: a failure is
-    // logged, and when the slot is not freed the host buffers the kernel may still write are leaked. Call drain() first
-    // to get the drain failure as an exception.
+    // logged, and when the slot is not freed the host buffers the kernel may still write stay pinned until the process
+    // exits. Call drain() first to get the drain failure as an exception.
     ~SeatClient();
 
     SeatClient(const SeatClient&) = delete;

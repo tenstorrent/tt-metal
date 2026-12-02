@@ -351,9 +351,7 @@ void SeatClientImpl::join(const ll_api::ElfFile& image) {
     if (!answered) {
         const std::string state_text = describe_state();
         if (!withdraw_attach()) {
-            // The kernel may still attach the request and write into them.
-            (void)control_page_memory_.release();
-            (void)batch_memory_.release();
+            leak_host_buffers();
         }
         exit_write_.reset();
         TT_THROW(
@@ -412,7 +410,7 @@ void SeatClientImpl::launch(const ll_api::ElfFile& image, uint32_t slot) {
 // The exit write is armed before the request, so a client that dies from here on is detached by the KMD.
 void SeatClientImpl::request_attach(uint32_t slot) {
     slot_ = slot;
-    exit_write_.emplace(
+    exit_write_ = std::make_unique<ExitWrite>(
         core_, abi::L1CommandBlockLayout::exit_mailbox_addr(slot), abi::slot_word(abi::SLOT_DETACH, gen_));
     control_page_device_addr_ = pin_host_pages(*exit_write_, control_page_memory_.get(), abi::CONTROL_PAGE_SIZE);
     batch_device_addr_ = pin_host_pages(*exit_write_, batch_memory_.get(), abi::BATCH_REGION_SIZE);
@@ -421,6 +419,14 @@ void SeatClientImpl::request_attach(uint32_t slot) {
     core_.write_l1_u32(abi::L1CommandBlockLayout::doorbell_addr(slot), 0);
     tt_driver_atomics::sfence();
     core_.write_l1_u32(abi::L1CommandBlockLayout::request_addr(slot), abi::slot_word(abi::SLOT_ATTACH, gen_));
+}
+
+// The leaked cleanup fd closes at process exit: its DETACH then frees the slot if the kernel still holds it, and is
+// ignored if a newer client has it, unless it overwrites that client's own DETACH.
+void SeatClientImpl::leak_host_buffers() {
+    (void)exit_write_.release();
+    (void)control_page_memory_.release();
+    (void)batch_memory_.release();
 }
 
 bool SeatClientImpl::acked() const {
@@ -453,15 +459,13 @@ SeatClientImpl::~SeatClientImpl() {
     } catch (const std::exception& e) {
         log_error(tt::LogMetal, "drisc_service: detach failed; leaking its host buffers: {}", e.what());
     }
+    if (!freed) {
+        leak_host_buffers();
+    }
     exit_write_.reset();
     // Before the gate frees, so the next gate holder's sole() does not count a client that is leaving.
     lock_.reset();
     gate_.reset();
-    if (!freed) {
-        // The kernel may still write into them.
-        (void)control_page_memory_.release();
-        (void)batch_memory_.release();
-    }
     if (window_ != nullptr) {
         window_.reset();
         const std::lock_guard lock(window_count_mutex);
