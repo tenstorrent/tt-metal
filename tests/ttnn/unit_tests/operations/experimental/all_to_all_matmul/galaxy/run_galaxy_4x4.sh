@@ -13,11 +13,11 @@
 #
 # Usage, from TT_METAL_HOME:
 #   tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul/galaxy/run_galaxy_4x4.sh \
-#       [--half top|bottom] [--layouts line_ring,line_line,ring_ring] [-- <extra pytest args>]
+#       [--half top|bottom] [--layouts line_ring,line_line,ring_ring,ring_line] [-- <extra pytest args>]
 set -uo pipefail
 
 HALF=top
-LAYOUTS=line_ring,line_line,ring_ring
+LAYOUTS=line_ring,line_line,ring_ring,ring_line
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --half) HALF="$2"; shift 2 ;;
@@ -34,7 +34,9 @@ BINDING="$TOPO/pipeline_prefill_request_intragalaxy_2rank_4x4_sp1.$(hostname).ya
 [[ -f "$BINDING" ]] || python3 models/demos/deepseek_v3_d_p/utils/gen_pipeline_binding.py --layout 4x4
 HALF_CHIPS=$(sed -nE "s/.*\{rank: $RANK, .*TT_VISIBLE_DEVICES: \"([0-9,]+)\".*/\1/p" "$BINDING")
 [[ -n "$HALF_CHIPS" ]] || { echo "no TT_VISIBLE_DEVICES for rank $RANK in $BINDING; regenerate it" >&2; exit 1; }
-# The sub-torus: ASICs 3, 4, 7, 8 of trays 1-4 (single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto).
+# The sub-torus: ASICs 3, 4, 7, 8 of trays 1-4 (single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto). The default
+# list is their device numbering on the Markham bh-glx Galaxies; on a host that numbers them differently (placement
+# fails: "no embeddable MGD fallback") set A2AMM_SUBTORUS_CHIPS to that host's 16 device ids.
 SUBTORUS_CHIPS=${A2AMM_SUBTORUS_CHIPS:-2,3,6,7,10,11,14,15,18,19,22,23,26,27,30,31}
 
 rc=0
