@@ -32,17 +32,17 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_distribution_spec.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/mesh_command_queue.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tensor/mesh_tensor.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/execution/mesh_command_queue.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/reflection.hpp>
@@ -960,8 +960,9 @@ void TensorPrefetcherManager::start(const experimental::TensorPrefetcherConfig& 
     const auto& hal = mesh_device_->impl().metal_env().get_hal();
     TT_FATAL(
         mesh_device_->impl().dram_sender_placement().has_value(),
-        "Tensor prefetcher requires programmable DRAM cores, which auto-enable on Blackhole with firmware "
-        ">= 19.12.0.0, or fast dispatch on a dispatch engine serving one command queue");
+        "Tensor prefetcher requires programmable DRAM cores, which are off ({}), or fast dispatch on a dispatch "
+        "engine serving one command queue",
+        mesh_device_->impl().metal_env().get_dram_cores_off_reason());
 
     // Populate devices_ before resolving sender slots: enumerate_dram_senders checks the slots
     // against every device's DRAM topology. Build the coord->index map at the same time so
@@ -1614,10 +1615,10 @@ void TensorPrefetcherManager::capture(
     const std::vector<experimental::TensorPrefetcherInput>& tensors) {
     const RequestTarget target = target_for(prefetcher_pipes);
     auto lock = lock_api_function_();
-    TT_FATAL(active_, "CommandListBuilder::add_tensor_prefetcher_request called before StartTensorPrefetcher");
+    TT_FATAL(active_, "AddTensorPrefetcherRequest called before StartTensorPrefetcher");
     TT_FATAL(
         captured.requests.empty() || captured.run_id == run_id_,
-        "CommandListBuilder::add_tensor_prefetcher_request: the builder holds requests from a Tensor prefetcher that "
+        "AddTensorPrefetcherRequest: the builder holds requests from a Tensor prefetcher that "
         "has since been stopped. Call clear() on the builder after StopTensorPrefetcher.");
     std::vector<std::shared_ptr<const Request>> requests = build_requests(target, device_subset, tensors);
     captured.run_id = run_id_;
@@ -2075,14 +2076,17 @@ bool IsTensorPrefetcherSupported(const distributed::MeshDevice& mesh_device) {
 }
 
 void StartTensorPrefetcher(distributed::MeshDevice& mesh_device, const TensorPrefetcherConfig& config) {
+    const std::string& dram_cores_off_reason = mesh_device.impl().metal_env().get_dram_cores_off_reason();
     TT_FATAL(
         IsTensorPrefetcherSupported(mesh_device),
         "Tensor prefetcher is not supported on this mesh device. Either it cannot run DRAM-sender endpoints "
-        "(that takes Blackhole with firmware >= 19.12.0.0, or Quasar fast dispatch with one command queue), or "
-        "the streaming profiler "
+        "(that takes Blackhole with firmware >= 19.12.0.0 and TT_METAL_DRAM_KERNEL_SEATS unset, or Quasar fast "
+        "dispatch with one command queue), or the streaming profiler "
         "is enabled (TT_METAL_STREAMING_PROFILER=1) and holds the DRISCs the prefetcher needs. Unset "
         "TT_METAL_STREAMING_PROFILER to use the prefetcher, or call IsTensorPrefetcherSupported() first to "
-        "skip the prefetcher path.");
+        "skip the prefetcher path.{}",
+        dram_cores_off_reason.empty() ? std::string()
+                                      : fmt::format(" DRAM programmable cores are off: {}.", dram_cores_off_reason));
     auto& manager = mesh_device.impl().tensor_prefetcher(&mesh_device);
     manager.start(config);
 }

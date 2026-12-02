@@ -5,7 +5,7 @@
 #pragma once
 
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "tt_metal/fabric/builder/fabric_static_sized_channels_allocator.hpp"
 #include "tt_metal/hostdevcommon/api/hostdevcommon/fabric_common.h"
 #include <unordered_set>
@@ -155,11 +155,6 @@ public:
         return downstream_edms_connected_by_vc.at(vc_idx);
     }
 
-    // Get buffer index semaphore address for a specific VC and compact index
-    std::optional<size_t> get_buffer_index_semaphore_address(uint32_t vc_idx, size_t compact_idx) const {
-        return downstream_edm_buffer_index_semaphore_addresses.at(vc_idx).at(compact_idx);
-    }
-
 private:
     uint32_t pack_downstream_noc_y_rt_arg(uint32_t vc_idx) const;
     uint32_t pack_downstream_noc_x_rt_arg(uint32_t vc_idx) const;
@@ -214,10 +209,6 @@ private:
         std::array<std::optional<size_t>, builder_config::max_downstream_edms>,
         builder_config::num_max_receiver_channels>
         downstream_edm_worker_location_info_addresses = {};
-    std::array<
-        std::array<std::optional<size_t>, builder_config::max_downstream_edms>,
-        builder_config::num_max_receiver_channels>
-        downstream_edm_buffer_index_semaphore_addresses = {};
 
     const FabricBuilderContext& builder_context_;
     bool is_2D_routing = false;

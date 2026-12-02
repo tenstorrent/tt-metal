@@ -9,15 +9,15 @@
 #include "device_impl.hpp"
 
 #include <core_descriptor.hpp>
-#include <host_api.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <initializer_list>
-#include <sub_device.hpp>
-#include <sub_device_types.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 #include "impl/device/mock_allocator.hpp"
-#include <tt-metalium/program_cache.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt_metal.hpp>
+#include <tt-metalium/utils/program_cache.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt_stl/span.hpp>
 #include <algorithm>
 #include <cstdint>
@@ -32,7 +32,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include "allocator.hpp"
+#include "tt-metalium/mesh/allocator.hpp"
 #include <tt_stl/assert.hpp>
 #include "dispatch/command_queue_common.hpp"
 #include "common/core_assignment.hpp"
@@ -40,19 +40,19 @@
 #include "program/slow_dispatch.hpp"
 #include "memory_tracking/memory_stats_shm.hpp"
 #include "memory_tracking/shm_tracking_processor.hpp"
-#include <tt-metalium/graph_tracking.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include "device.hpp"
+#include <tt-metalium/observability/capture_hooks.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include "tt-metalium/mesh/legacy/device.hpp"
 #include "dispatch/dispatch_settings.hpp"
 #include "dispatch/dispatch_query_manager.hpp"
-#include <tt-metalium/hal_types.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "impl/context/metal_context.hpp"
 #include "impl/device/device_manager.hpp"
 #include "lightmetal/lightmetal_capture.hpp"
 #include "llrt.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include "llrt/metal_soc_descriptor.hpp"
-#include "tt-metalium/program.hpp"
+#include "tt-metalium/workload/program.hpp"
 #include "dispatch/system_memory_manager.hpp"
 #include "tracy/Tracy.hpp"
 #include "tt_metal/impl/allocator/l1_banking_allocator.hpp"
@@ -297,11 +297,9 @@ std::unique_ptr<AllocatorImpl> Device::initialize_allocator(
 // cores
 void Device::configure_command_queue_programs(DispatchTopology* dispatch_topology) {
     ChipId device_id = this->id();
-    ChipId mmio_device_id = MetalEnvAccessor(*env_).impl().get_cluster().get_associated_mmio_device(device_id);
 
     std::vector<uint32_t> zero = {0x0};  // Reset state in case L1 Clear is disabled.
     std::vector<uint32_t> pointers;
-    uint32_t cq_size = this->sysmem_manager().get_cq_size();
     TT_ASSERT(this->command_queue_programs_.size() == 1);
 
     Program& command_queue_program = *this->command_queue_programs_[0];
@@ -325,43 +323,18 @@ void Device::configure_command_queue_programs(DispatchTopology* dispatch_topolog
                 context_->dispatch_mem_map().get_host_command_queue_addr(CommandQueueHostAddrType::UNRESERVED);
             pointers.resize(cq_start / sizeof(uint32_t));
             for (uint8_t cq_id = 0; cq_id < num_hw_cqs; cq_id++) {
-                // Reset the host manager's pointer for this command queue
                 this->sysmem_manager_->reset(cq_id);
 
-                const uint32_t cq_offset =
-                    this->sysmem_manager_->is_dram_backed()
-                        ? get_absolute_cq_offset(
-                              channel, cq_id, cq_size, this->sysmem_manager_->get_dram_region_base_addr())
-                        : get_absolute_cq_offset(channel, cq_id, cq_size);
-
+                const CqBacking& backing = this->sysmem_manager_->backing();
+                const uint32_t cq_offset = backing.cq_base_addr(cq_id, channel);
                 pointers[host_issue_q_rd_ptr / sizeof(uint32_t)] = (cq_start + cq_offset) >> 4;
                 pointers[host_issue_q_wr_ptr / sizeof(uint32_t)] = (cq_start + cq_offset) >> 4;
                 pointers[host_completion_q_wr_ptr / sizeof(uint32_t)] =
                     (cq_start + this->sysmem_manager_->get_issue_queue_size(cq_id) + cq_offset) >> 4;
                 pointers[host_completion_q_rd_ptr / sizeof(uint32_t)] =
                     (cq_start + this->sysmem_manager_->get_issue_queue_size(cq_id) + cq_offset) >> 4;
-
-                if (this->sysmem_manager_->is_dram_backed()) {
-                    // With DRAM-backed CQs, each device stores its command queue in its own DRAM. The CQ
-                    // pointers for a serviced device must therefore be written into that device's DRAM, not
-                    // the MMIO device's DRAM. Writing to this->id() left non-MMIO devices with an uninitialized
-                    // (zero) completion write pointer, causing completion_queue_wait_front to return spuriously.
-                    const uint32_t dram_channel = this->allocator_impl()->get_dram_channel_from_bank_id(
-                        this->sysmem_manager_->get_dram_region_bank_id());
-                    MetalEnvAccessor(*env_).impl().get_cluster().write_dram_vec(
-                        pointers.data(),
-                        pointers.size() * sizeof(uint32_t),
-                        serviced_device_id,
-                        dram_channel,
-                        cq_offset);
-                } else {
-                    MetalEnvAccessor(*env_).impl().get_cluster().write_sysmem(
-                        pointers.data(),
-                        pointers.size() * sizeof(uint32_t),
-                        cq_offset,
-                        mmio_device_id,
-                        get_umd_channel(channel));
-                }
+                backing.write_cq_memory(
+                    serviced_device_id, channel, pointers.data(), pointers.size() * sizeof(uint32_t), cq_offset);
             }
         }
     }
@@ -554,7 +527,7 @@ bool Device::initialize(
         return true;
     }
 
-    // Create shared memory stats provider (enabled by default, disable with TT_METAL_SHM_TRACKING_DISABLED=1).
+    // Create shared memory stats provider (disabled by default, enable with TT_METAL_SHM_TRACKING_DISABLED=0).
     // Snapshot the SHM rtoptions once here -- they are process-wide debug toggles, so capturing
     // them at construction time avoids the SHM helpers having to look up a MetalContext on every
     // allocation (and avoids any "find any context" walk that mock+silicon coexistence forced).

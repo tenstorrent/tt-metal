@@ -51,25 +51,25 @@
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/graph/graph_serialization.hpp"
-#include <tt-metalium/host_buffer.hpp>
-#include <tt-metalium/tilize_utils.hpp>
+#include <tt-metalium/memory/buffer/host_buffer.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
 #include <tt_stl/overloaded.hpp>
 #include <tt_stl/span.hpp>
 #include <ttnn/tensor/to_string.hpp>
 
-#include <tt-metalium/bfloat4.hpp>
-#include <tt-metalium/bfloat8.hpp>
+#include <tt-metalium/data_formats/bfloat4.hpp>
+#include <tt-metalium/data_formats/bfloat8.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/buffer.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/mesh_command_queue.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/execution/mesh_command_queue.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 
 #include <tracy/Tracy.hpp>
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
-#include <tt-metalium/float8.hpp>
+#include <tt-metalium/data_formats/float8.hpp>
 #include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 using namespace tt::tt_metal;
@@ -425,8 +425,10 @@ HostBuffer convert_py_tensor_to_host_buffer(const nb::ndarray<nb::array_api>& py
     auto preprocessed_py_tensor = parse_py_tensor(py_tensor, target_dtype);
     const auto& contiguous_py_tensor = preprocessed_py_tensor.contiguous_py_tensor;
     // The HostBuffer borrows the contiguous array's memory and pins the Python object; the pin and GIL rules are in
-    // py_buffer::borrow_py_buffer, shared with host_tensor_from_bytes.
-    return py_buffer::borrow_py_buffer(contiguous_py_tensor, target_dtype, contiguous_py_tensor.size());
+    // py_buffer::borrow_py_buffer, shared with host_tensor_from_bytes. Unaligned data (e.g. a view into a safetensors
+    // mmap at an odd offset) is copied, because torch tensors loaded from safetensors files can start at any byte.
+    return py_buffer::borrow_py_buffer(
+        contiguous_py_tensor, target_dtype, contiguous_py_tensor.size(), /*copy_if_unaligned=*/true);
 }
 
 }  // namespace
@@ -1116,25 +1118,25 @@ void pytensor_module(nb::module_& mod) {
 
             This tensor must be on host and in ROW_MAJOR layout.
 
-            Returns an output tensor from output tensor start indices ``arg0`` to output tensor end indices ``arg1`` (inclusive) of the input tensor.
+            Returns an output tensor from output tensor start indices ``arg0`` (inclusive) to output tensor end indices ``arg1`` (exclusive) of the input tensor.
 
             +---------------------+----------------------------------------------+--------------+-----------------------------------------------------+----------+
             | Argument            | Description                                  | Data type    | Valid range                                         | Required |
             +=====================+==============================================+==============+=====================================================+==========+
             | arg0                | Start indices of input tensor                | List[int]    | Values along each dim must be                       | Yes      |
             |                     |                                              |              |                                                     |          |
-            |                     |                                              |              | < input_tensor_shape[i] and <= output_tensor_end[i] |          |
+            |                     |                                              |              | <= output_tensor_end[i]                             |          |
             +---------------------+----------------------------------------------+--------------+-----------------------------------------------------+----------+
             | arg1                | End indices of input tensor in output tensor | List[int]    | Values along each dim must be                       | Yes      |
             |                     |                                              |              |                                                     |          |
-            |                     |                                              |              | < input_tensor_shape[i]                             |          |
+            |                     |                                              |              | <= input_tensor_shape[i]                            |          |
             +---------------------+----------------------------------------------+--------------+-----------------------------------------------------+----------+
 
             .. code-block:: python
 
                 input_tensor_shape = [1, 1, 5, 5]
                 output_tensor_start = [0, 0, 1, 1]
-                output_tensor_end = [0, 0, 3, 3]
+                output_tensor_end = [1, 1, 4, 4]
 
                 inp = torch.Tensor(
                     [ 0, 0, 0, 0, 0,
@@ -1300,14 +1302,15 @@ void pytensor_module(nb::module_& mod) {
 
                 print(tt_tensor)
 
-            Example output for a rank 4 TT Tensor with shape (1, 1, 32, 32):
+            Example output for a rank 4 TT Tensor with shape (1, 1, 2, 3) on a single device or on host:
 
             .. code-block::
 
-                [ [[[0.220703, 0.839844, 0.960938, ..., 0.378906, 0.507812],
-                [0.03125, 0.511719, 0.0407715, ..., 0.945312, 0.671875],
-                ...
-                [0.433594, 0.165039, 0.980469, ..., , 0.349609]]] dtype=bfloat16 ]
+                ttnn.Tensor([[[[ 1.0000,  2.0000,  3.0000],
+                               [ 4.0000,  5.0000,  6.0000]]]], shape=Shape([1, 1, 2, 3]), dtype=DataType::BFLOAT16, layout=Layout::ROW_MAJOR)
+
+            A tensor on a multi-device mesh prints one block per shard local to this host, each preceded by a
+            ``device_id: <id>, MeshCoordinate([<row>, <col>])`` header line.
 
         )doc")
         .def(

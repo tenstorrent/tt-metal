@@ -27,18 +27,18 @@
 #include <enchantum/enchantum.hpp>
 #include <memory>
 #include <string>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/circular_buffer.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/distributed_context.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/experimental/op_profiler_support.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
-#include <tt-metalium/mesh_command_queue.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_workload.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/execution/mesh_command_queue.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <internal/graph_function_abort.hpp>
 #include <string_view>
 #include <unordered_map>
@@ -1351,10 +1351,10 @@ void GraphProcessor::begin_graph_capture(RunMode mode = RunMode::NORMAL) {
 namespace {
 
 // The capture that end_graph_capture and end_graph_capture_to_file end: the innermost GraphProcessor on this thread's
-// tracker stack. It need not be on top. The first device opened in a process pushes the device's memory tracker
-// (ShmTrackingProcessor), which stays for good, so a device opened after begin_graph_capture (as when a capture begins
-// before tt-train or a test opens its device) sits above the capture. Throws, changing nothing, when no capture is
-// active: popping the top unchecked would then remove that memory tracker.
+// tracker stack. It need not be on top. With TT_METAL_SHM_TRACKING_DISABLED=0, the first device opened in a process
+// pushes the device's memory tracker (ShmTrackingProcessor), which stays for good, so a device opened after
+// begin_graph_capture (as when a capture begins before tt-train or a test opens its device) sits above the capture.
+// Throws, changing nothing, when no capture is active: popping the top unchecked would then remove that memory tracker.
 std::shared_ptr<GraphProcessor> innermost_graph_capture() {
     const auto& processors = tt::tt_metal::GraphTracker::instance().get_processors();
     for (const auto& processor : std::views::reverse(processors)) {
