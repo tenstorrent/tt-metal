@@ -372,3 +372,34 @@ def test_dflash2_batch(mesh_device, tp):
     assert not bad, f"greedy divergence (users, slot) -> first diff: {bad}"
     assert repeat, "the sampled batch run does not repeat with the same seeds"
     assert min(runs[0][1]["mean_accept"]) >= 2.0, runs[0][1]["mean_accept"]
+
+
+@pytest.mark.timeout(3600)
+@_mesh_params
+def test_dflash2_new_length_prefill_then_trace_replay(mesh_device, tp):
+    """Regression for the trace / CCL-semaphore fix: a prefill of a length that builds new programs (new CCL
+    semaphores, new kernel binaries) after a trace was captured must release the traces first, otherwise the replay
+    overwrites that state. Greedy generation is deterministic, so A, B, A, B must give identical tokens per prompt."""
+    sub = skip_and_submesh(mesh_device, tp)
+    from models.demos.muse_glimmer_30b.tt.model import MuseGlimmerModel
+
+    tokenizer = load_tokenizer(checkpoint_dir())
+    prompt_a = _isl_prompt(tokenizer, 128, reserve=MAX_NEW + _DFLASH_BLOCK)
+    prompt_b = _isl_prompt(tokenizer, 1024, reserve=MAX_NEW + _DFLASH_BLOCK)
+    max_seq_len = -(-(len(prompt_b) + MAX_NEW + _DFLASH_BLOCK) // 256) * 256
+    args = MuseGlimmerModelArgs.from_checkpoint(
+        mesh_device=sub, max_batch_size=1, max_seq_len=max_seq_len, max_prefill_len=max_seq_len
+    )
+    model = MuseGlimmerModel(args, sub)
+    assert model.prefill_bucket(len(prompt_a)) != model.prefill_bucket(len(prompt_b)), "prompts must use two buckets"
+    gen = _dflash_generator(sub, args, model, enable_trace=True)
+
+    a1, _ = gen.generate(prompt_a, MAX_NEW)  # captures the traces (round 2 onwards replays them)
+    assert gen.traces, "no trace was captured by the first generation"
+    b1, _ = gen.generate(prompt_b, MAX_NEW)  # prefill of a new bucket after a capture
+    a2, _ = gen.generate(prompt_a, MAX_NEW)  # replays after the release / recapture
+    b2, _ = gen.generate(prompt_b, MAX_NEW)
+    gen.release_traces()
+    gen.close()
+    assert a1 == a2, "replay after a new-length prefill changed the output for prompt A"
+    assert b1 == b2, "replay changed the output for prompt B"
