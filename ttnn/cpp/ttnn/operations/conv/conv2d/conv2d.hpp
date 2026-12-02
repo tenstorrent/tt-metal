@@ -56,9 +56,6 @@ Conv2dResultWithOptions conv2d(
 
 // Work done inside conv2d instead of in separate ops; each is off when absent.
 struct Conv2dFusedOps {
-    // [1, C] BFLOAT16 TILE, passed together: the conv reads silu(x * scale + shift) instead of x (BFLOAT16 TILE input).
-    std::optional<Tensor> prologue_scale;
-    std::optional<Tensor> prologue_shift;
     // ROW_MAJOR DRAM interleaved: the input's padding sticks, taken from neighbouring devices, laid out as
     // sliding_window::ExternalHaloSpec describes. Height-sharded conv; on the DRAM path, an explicit DRAM_WIDTH slice
     // config.

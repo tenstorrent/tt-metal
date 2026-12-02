@@ -2,12 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// conv2d's optional halo inputs, each against the default conv on the same shapes, on the L1 path and on both DRAM
-// slicing paths:
-// - prologue_scale / prologue_shift: conv2d(x) with the prologue against conv2d of ttnn::silu(x * scale + shift), the
-//   separate passes the prologue replaces.
-// - halo_boundary: conv2d of an image whose border comes from the boundary tensor against conv2d, without padding, of
-//   the image with that border written in.
+// conv2d's optional halo_boundary against the default conv on the same shapes, on the L1 path and on DRAM width
+// slicing: conv2d of an image whose border comes from the boundary tensor against conv2d, without padding, of the
+// image with that border written in.
 
 #include <gtest/gtest.h>
 
@@ -22,8 +19,6 @@
 #include "ttnn/device.hpp"
 #include "ttnn/operations/conv/conv2d/conv2d.hpp"
 #include "ttnn/operations/conv/conv_types.hpp"
-#include "ttnn/operations/eltwise/binary/binary.hpp"
-#include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
 #include "ttnn/unit_tests/gtests/ttnn_test_fixtures.hpp"
@@ -66,7 +61,7 @@ struct Conv {
     std::array<uint32_t, 2> kernel{3, 3};
     std::array<uint32_t, 4> padding{1, 1, 1, 1};
     std::optional<Conv2dSliceConfig> slice;
-    std::optional<Tensor> scale, shift, boundary;
+    std::optional<Tensor> boundary;
 };
 
 std::vector<float> run(MeshDevice& device, const Tensor& input, uint32_t h, uint32_t w, const Conv& conv) {
@@ -99,7 +94,7 @@ std::vector<float> run(MeshDevice& device, const Tensor& input, uint32_t h, uint
         conv.slice,
         false,
         false,
-        {.prologue_scale = conv.scale, .prologue_shift = conv.shift, .halo_boundary = conv.boundary}));
+        {.halo_boundary = conv.boundary}));
     return out.to_vector<float>();
 }
 
@@ -118,22 +113,6 @@ const std::array<std::optional<Conv2dSliceConfig>, 3> kPaths{
     Conv2dSliceConfig{.slice_type = SliceType::DRAM_HEIGHT, .num_slices = 2}};
 
 }  // namespace
-
-// The L1 path applies the prologue in the halo; DRAM slicing applies it in each slice's padded_slice. The prologue and
-// the separate ops round x * scale and + shift to bf16 at different points: ~0.02 rms on these outputs, where a
-// misplaced or missing prologue moves them by ~1.
-TEST_F(Conv2dHaloInputsTest, PrologueEqualsConvOfTheAffineSilu) {
-    auto& device = *device_;
-    const Tensor x = dram(device, random_values(H * W * C, 1, 2.0f), ttnn::Shape({1, H, W, C}), Layout::TILE);
-    const Tensor scale = dram(device, random_values(C, 2, 1.5f), ttnn::Shape({1, 1, 1, C}), Layout::TILE);
-    const Tensor shift = dram(device, random_values(C, 3, 1.0f), ttnn::Shape({1, 1, 1, C}), Layout::TILE);
-    const Tensor y = ttnn::silu(ttnn::add(ttnn::multiply(x, scale), shift));
-    for (const auto& slice : kPaths) {
-        const auto expected = run(device, y, H, W, {.slice = slice});
-        const auto actual = run(device, x, H, W, {.slice = slice, .scale = scale, .shift = shift});
-        EXPECT_EQ(mismatches(actual, expected, 0.15f), 0u) << "slice type " << static_cast<int>(slice->slice_type);
-    }
-}
 
 // Unsliced (L1), the boundary holds the whole image's border. In two width slices, the outer slices take their left /
 // right border from it and every slice its top and bottom.
@@ -171,31 +150,20 @@ TEST_F(Conv2dHaloInputsTest, HaloBoundaryEqualsConvOfTheBorderedImage) {
     }
 }
 
-// The prologue and the boundary run in the halo: refused where there is none (1x1 conv as a matmul), where the slices
-// cannot place the boundary (height or automatic slicing), for a scale without its shift, and for a ROW_MAJOR input
-// (an unsliced one would reach run_L1_op without a padded_slice to apply the prologue).
+// The boundary runs in the halo: refused where there is none (1x1 conv as a matmul) and where the slices cannot place
+// it (height or automatic slicing).
 TEST_F(Conv2dHaloInputsTest, HaloInputsRejectedWhereTheyCannotRun) {
     auto& device = *device_;
     const Tensor x = dram(device, random_values(H * W * C, 5, 2.0f), ttnn::Shape({1, H, W, C}), Layout::TILE);
-    const Tensor affine = dram(device, random_values(C, 6, 1.0f), ttnn::Shape({1, 1, 1, C}), Layout::TILE);
     const Tensor boundary = dram(
         device,
         random_values(2 * (W + 2 + H) * C, 8, 1.0f),
         ttnn::Shape({1, 1, 2 * (W + 2 + H), C}),
         Layout::ROW_MAJOR);
-    EXPECT_ANY_THROW(run(device, x, H, W, {.slice = kPaths[0], .scale = affine}));
     EXPECT_ANY_THROW(
-        run(device,
-            x,
-            H,
-            W,
-            {.kernel = {1, 1}, .padding = {0, 0, 0, 0}, .slice = kPaths[0], .scale = affine, .shift = affine}));
+        run(device, x, H, W, {.kernel = {1, 1}, .padding = {0, 0, 0, 0}, .slice = kPaths[0], .boundary = boundary}));
     EXPECT_ANY_THROW(run(device, x, H, W, {.slice = kPaths[2], .boundary = boundary}));
     EXPECT_ANY_THROW(run(device, x, H, W, {.boundary = boundary}));
-    const Tensor x_rm = dram(device, random_values(H * W * C, 9, 2.0f), ttnn::Shape({1, H, W, C}), Layout::ROW_MAJOR);
-    for (const auto& slice : kPaths) {
-        EXPECT_ANY_THROW(run(device, x_rm, H, W, {.slice = slice, .scale = affine, .shift = affine}));
-    }
 }
 
 }  // namespace ttnn::operations::conv::conv2d::test

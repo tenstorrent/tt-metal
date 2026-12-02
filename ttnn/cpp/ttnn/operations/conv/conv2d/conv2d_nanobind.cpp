@@ -181,8 +181,6 @@ void bind_conv2d(nb::module_& mod) {
     nb::class_<ttnn::Conv2dFusedOps>(mod, "Conv2dFusedOps", R"doc(
         Work done inside :func:`ttnn.conv2d_fused` instead of in separate ops; each is off when None.
 
-        prologue_scale, prologue_shift: [1, C] BFLOAT16 TILE tensors, passed together; the conv reads
-        silu(x * scale + shift) instead of x (BFLOAT16 TILE input).
         halo_boundary: ROW_MAJOR DRAM tensor of the input's padding sticks from neighbouring devices (sliding_window
         ExternalHaloSpec layout); height-sharded conv; on the DRAM path, a DRAM_WIDTH slice config.
         epilogue_stats: FLOAT32 TILE DRAM tensor of :func:`ttnn.conv2d_epilogue_stats_num_pages` pages; gets the per
@@ -190,14 +188,10 @@ void bind_conv2d(nb::module_& mod) {
         own cores' pages: zero the tensor before each conv.
         )doc")
         .def(
-            nb::init<std::optional<Tensor>, std::optional<Tensor>, std::optional<Tensor>, std::optional<Tensor>>(),
+            nb::init<std::optional<Tensor>, std::optional<Tensor>>(),
             nb::kw_only(),
-            nb::arg("prologue_scale") = nb::none(),
-            nb::arg("prologue_shift") = nb::none(),
             nb::arg("halo_boundary") = nb::none(),
             nb::arg("epilogue_stats") = nb::none())
-        .def_rw("prologue_scale", &ttnn::Conv2dFusedOps::prologue_scale)
-        .def_rw("prologue_shift", &ttnn::Conv2dFusedOps::prologue_shift)
         .def_rw("halo_boundary", &ttnn::Conv2dFusedOps::halo_boundary)
         .def_rw("epilogue_stats", &ttnn::Conv2dFusedOps::epilogue_stats);
 

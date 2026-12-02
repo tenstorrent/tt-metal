@@ -282,7 +282,7 @@ Result conv2d_L1(
             .padding_mode = conv_config.padding_mode,
         };
 
-        if (halo_inputs.halo_boundary.has_value() || halo_inputs.prologue_scale.has_value() ||
+        if (halo_inputs.halo_boundary.has_value() ||
             parallel_config.shard_scheme != TensorMemoryLayout::WIDTH_SHARDED ||
             input_tensor_post_tm.layout() != Layout::ROW_MAJOR || sliding_window_config.get_pad_h() != 0 ||
             sliding_window_config.get_pad_w() != 0) {
@@ -350,8 +350,8 @@ Result conv2d_L1(
         return {conv_output, output_height, output_width, weight_tensor_on_device, bias_tensor_on_device};
     }  // Matmul expects inputs to be in Tile Layout
     TT_FATAL(
-        !halo_inputs.halo_boundary.has_value() && !halo_inputs.prologue_scale.has_value(),
-        "conv2d prologue_scale / prologue_shift / halo_boundary run in the halo, which the 1x1 matmul path skips");
+        !halo_inputs.halo_boundary.has_value(),
+        "conv2d halo_boundary runs in the halo, which the 1x1 matmul path skips");
     TT_FATAL(!epilogue.stats.has_value(), "conv2d epilogue_stats is not supported on the 1x1 matmul path");
     tilize_with_optional_deallocation(input_tensor_post_tm, should_deallocate_act);
 
@@ -689,10 +689,6 @@ public:
 
     std::string name() const override { return "Conv2D"; }
 
-    std::pair<std::optional<Tensor>, std::optional<Tensor>> input_prologue() const override {
-        return {halo_inputs.prologue_scale, halo_inputs.prologue_shift};
-    }
-
     void start_slice(uint32_t index) override { slice_index = index; }
 
     std::vector<ttnn::Tensor> run_L1_op(
@@ -719,13 +715,7 @@ public:
         // Force Conv2d_L1 to always output tiled layout to reduce CB Memory usage.
         conv_config_l1.output_layout = Layout::TILE;
 
-        // padded_slice applies the prologue while it untilizes a slice; a TILE input is the unsliced tensor.
-        const bool prologue_in_halo = sliced_input_tensor.layout() == Layout::TILE;
         ttnn::prim::HaloOptionalInputs slice_halo_inputs{.halo_boundary = halo_inputs.halo_boundary};
-        if (prologue_in_halo) {
-            slice_halo_inputs.prologue_scale = halo_inputs.prologue_scale;
-            slice_halo_inputs.prologue_shift = halo_inputs.prologue_shift;
-        }
         if (halo_inputs.halo_boundary.has_value()) {
             slice_halo_inputs.external_window = {
                 .col_offset = input_slice_width_start,
@@ -970,18 +960,8 @@ Conv2dResultWithOptions conv2d_fused(
     // Kernel-stride folding takes `% stride` before the output size is computed, and the L1 estimate divides
     // by the kernel size, channels and batch.
     operations::conv::validate_conv_params(in_channels, out_channels, batch_size, kernel_size, stride, groups);
-    const auto& [prologue_scale, prologue_shift, halo_boundary, epilogue_stats] = fused_ops;
-    TT_FATAL(
-        prologue_scale.has_value() == prologue_shift.has_value(),
-        "conv2d prologue_scale and prologue_shift are passed together");
-    TT_FATAL(
-        !prologue_scale.has_value() ||
-            (input_tensor.layout() == Layout::TILE && input_tensor.dtype() == DataType::BFLOAT16),
-        "conv2d prologue_scale / prologue_shift need a BFLOAT16 TILE input (applied while untilizing it), got {} {}",
-        input_tensor.dtype(),
-        input_tensor.layout());
-    const prim::HaloOptionalInputs halo_inputs{
-        .halo_boundary = halo_boundary, .prologue_scale = prologue_scale, .prologue_shift = prologue_shift};
+    const auto& [halo_boundary, epilogue_stats] = fused_ops;
+    const prim::HaloOptionalInputs halo_inputs{.halo_boundary = halo_boundary};
     const EpilogueStats epilogue{
         .stats = epilogue_stats, .slice_stride = conv2d_epilogue_stats_num_pages(device, out_channels, 1)};
     // Determine execution path based on configuration and input properties
