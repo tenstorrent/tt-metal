@@ -143,7 +143,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_selected_count(
 {
     const std::uint32_t count = partial_face ? 3 : 2;
     reference_disable_gathering();
-    lltt::record(0 /*start*/, count);
+    TT_REPLAY(0 /*start*/, count, 0, 1);
     TTI_SETDMAREG(0 /*Payload_SigSelSize*/, 1 /*Payload_SigSel*/, 0 /*SetSignalsMode*/, 2 /*RegIndex16b*/);
     if (partial_face)
     {
@@ -166,11 +166,11 @@ extern "C" __attribute__((noinline, used)) void record_runtime_count(const std::
         });
 }
 
-// lltt::record issues the word through the instruction buffer like TT_REPLAY.
+// TT_REPLAY issues the word through the instruction buffer like TT_REPLAY.
 extern "C" __attribute__((noinline, used)) void reference_record_runtime_count(const std::uint32_t count)
 {
     reference_disable_gathering();
-    lltt::record(4 /*start*/, count);
+    TT_REPLAY(4 /*start*/, count, 0, 1);
     for (std::uint32_t i = 0; i < count; ++i)
     {
         TTI_SETDMAREG(0 /*Payload_SigSelSize*/, 1 /*Payload_SigSel*/, 0 /*SetSignalsMode*/, 2 /*RegIndex16b*/);
@@ -187,7 +187,7 @@ extern "C" __attribute__((noinline, used)) void record_runtime_start(const std::
 extern "C" __attribute__((noinline, used)) void reference_record_runtime_start(const std::uint32_t start)
 {
     reference_disable_gathering();
-    lltt::record(start, 1 /*count*/);
+    TT_REPLAY(start, 1 /*count*/, 0, 1);
     TTI_SETDMAREG(0 /*Payload_SigSelSize*/, 1 /*Payload_SigSel*/, 0 /*SetSignalsMode*/, 2 /*RegIndex16b*/);
     reference_enable_gathering();
 }
