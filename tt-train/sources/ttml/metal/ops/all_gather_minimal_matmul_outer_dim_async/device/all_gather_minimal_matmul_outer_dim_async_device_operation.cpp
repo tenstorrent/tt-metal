@@ -183,6 +183,10 @@ void AllGatherMinimalMatmulOuterDimAsyncDeviceOperation::validate_on_program_cac
     if (attrs.config.has_value()) {
         const auto& cfg = attrs.config.value();
         TT_FATAL(
+            !cfg.transpose_core_grid.has_value(),
+            "{}: chooses its own grid orientation, so the config must not set transpose_core_grid.",
+            kOp);
+        TT_FATAL(
             cfg.M_block_size > 0 && cfg.K_block_size > 0 && cfg.N_block_size > 0,
             "{}: block sizes must be > 0, got M_block_size={}, K_block_size={}, N_block_size={}.",
             kOp,
