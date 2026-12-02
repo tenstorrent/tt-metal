@@ -268,22 +268,22 @@ inline constexpr __attribute__((always_inline)) void validate(const Pool operati
 
 constexpr std::uint32_t value(const SrcBBroadcast broadcast)
 {
-    return static_cast<std::uint32_t>(broadcast);
+    return hal::to_underlying(broadcast);
 }
 
 constexpr std::uint32_t value(const SrcBRowBroadcast broadcast)
 {
-    return static_cast<std::uint32_t>(broadcast);
+    return hal::to_underlying(broadcast);
 }
 
 constexpr std::uint32_t value(const DestWriteMode mode)
 {
-    return static_cast<std::uint32_t>(mode);
+    return hal::to_underlying(mode);
 }
 
 constexpr std::uint32_t value(const SourceRelease release)
 {
-    return static_cast<std::uint32_t>(release);
+    return hal::to_underlying(release);
 }
 
 constexpr std::uint32_t eltwise_operation(const Eltwise operation)
@@ -393,7 +393,7 @@ constexpr bool is_valid(const Pool operation)
  *
  * namespace mv = hal::move;
  * MatrixUnit.transfer<mv::Transfer<mv::Dst, mv::SrcB> {.from_row = 0, .to_row = 16, .number_of_rows = mv::rows::Four}>();
- * // A face as four MOVD2B: Dst rows 0..15 to SrcB rows 16..31.
+ * // A face as four MOVD2B: Dst rows 0..15 to SrcB rows 16..31, where AddrMod0 advances no row counter.
  * MatrixUnit.transfer<mv::Span<mv::Dst, mv::SrcB> {.to_row = 16, .rows = mv::rows::Face}>();
  * @endcode
  */
@@ -495,7 +495,8 @@ public:
             }
             else
             {
-                return hal::detail::make_operation(0u);
+                // Only keeps the return type well-formed once the static_assert above has failed.
+                return hal::detail::make_operation(0u /*word*/);
             }
         }
 
@@ -606,6 +607,9 @@ public:
 
     /**
      * @brief Issue a runtime-selected span of rows as consecutive move instructions.
+     *
+     * Keep rows a compile-time constant: a runtime row count unrolls all @ref hal::move::MaxSpanInstructions
+     * instructions at the call site, each behind a check of the count.
      *
      * @note Enable LLK assertions to diagnose invalid options; disabled assertions add no runtime check.
      */

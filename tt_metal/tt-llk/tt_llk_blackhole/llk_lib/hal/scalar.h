@@ -442,10 +442,13 @@ public:
 // STOREREG reaches 0xFFB00000 + 4 * RegAddr; the ISA supports only the NoC overlay stream registers.
 inline constexpr std::uint32_t StreamRegisterFirst = 0xFFB40000u;
 inline constexpr std::uint32_t StreamRegisterEnd   = 0xFFB80000u;
+// RegAddr is an 18-bit index of 4-byte words.
+inline constexpr std::uint32_t StreamRegisterWordShift = 2u;
+inline constexpr std::uint32_t StreamRegisterIndexMask = (1u << 18) - 1u;
 
 constexpr bool is_valid_stream_register(const std::uint32_t address)
 {
-    return address >= StreamRegisterFirst && address < StreamRegisterEnd && address % 4u == 0u;
+    return address >= StreamRegisterFirst && address < StreamRegisterEnd && address % (1u << StreamRegisterWordShift) == 0u;
 }
 
 template <std::uint32_t Index>
@@ -453,7 +456,8 @@ inline constexpr __attribute__((always_inline)) std::uint32_t store_stream_opera
 {
     validate_gpr(source);
     hal::detail::require(is_valid_stream_register(address), "STOREREG address must be a word-aligned NoC overlay stream register in [0xFFB40000, 0xFFB80000)");
-    return TT_OP_STOREREG(OperandTraits<hal::Gpr<Index>>::value(source) /*TdmaDataRegIndex*/, (address >> 2) & 0x3ffffu /*RegAddr*/);
+    return TT_OP_STOREREG(
+        OperandTraits<hal::Gpr<Index>>::value(source) /*TdmaDataRegIndex*/, (address >> StreamRegisterWordShift) & StreamRegisterIndexMask /*RegAddr*/);
 }
 
 // TODO: #58443 Remove the duplicate ckernel::sync_regfile_write.

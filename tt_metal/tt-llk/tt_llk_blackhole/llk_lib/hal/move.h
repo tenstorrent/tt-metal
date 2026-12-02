@@ -5,7 +5,6 @@
 #pragma once
 
 #include <cstdint>
-#include <type_traits>
 
 #include "ckernel.h"
 #include "utils/address_modifier.h"
@@ -22,12 +21,19 @@
  * Row fields are added to the thread's row counters (and, for Dst, the configured Dst base offsets), and
  * the selected address modifier advances the counters after the move.
  *
- * @note MOVD2A, MOVD2B and MOVB2A write the Matrix Unit's current source bank without waiting for it to be
- *       given to the Matrix Unit; make sure it has the bank first (an earlier waiting instruction such as
- *       MOVA2D or ELWADD, or a STALLWAIT), or an unpacker write to that bank races with the move.
+ * @note MOVD2A and MOVB2A write the Matrix Unit's current SrcA bank, and MOVD2B its current SrcB bank,
+ *       without waiting for the bank to be given to the Matrix Unit, so an unpacker write to that bank races
+ *       with the move. Make sure the Matrix Unit has that bank first: for SrcA, an earlier instruction that
+ *       waits for SrcA (MOVA2D, ELWADD, MVMUL) or a STALLWAIT on hal::sync::StallCondition::SrcAValid; for
+ *       SrcB, one that waits for SrcB (MOVB2D, MOVB2A, ELWADD, MVMUL) or a STALLWAIT on SrcBValid. MOVB2A
+ *       waits for SrcB before reading it.
  * @note Moving the low half of 32-bit Dst datums (the 32bit_low fields) depends on the ALU accumulation
  *       configuration: on Blackhole a MOVA2D/MOVB2D low-half write with FP32 accumulation enabled corrupts
  *       data, and a 32bit_low read of a 16-bit Dst is UndefinedBehavior.
+ * @note Four- and eight-row moves into Dst mark Dst rows valid per aligned block of eight: an eight-row
+ *       MOVA2D or MOVB2D whose Dst row (after the counter and base offsets) has bit 2 set leaves the first
+ *       four rows it writes marked as before, so keep that row a multiple of eight; a four-row MOVB2D with
+ *       bit 2 clear also marks the next four rows valid, so don't read them before writing them.
  */
 namespace hal::move
 {
@@ -46,6 +52,14 @@ struct SrcB
 struct Dst
 {
 };
+
+namespace detail
+{
+
+inline constexpr std::uint32_t ROWS_PER_FACE = 16u;
+inline constexpr std::uint32_t DST_FACES     = 64u; // Full Dst, in 16-bit rows.
+
+} // namespace detail
 
 /**
  * @brief Number of rows one Transfer writes, or the total rows a Span covers.
@@ -72,8 +86,8 @@ inline constexpr RowCount Face {16};
  */
 inline constexpr __attribute__((always_inline)) RowCount faces(const std::uint32_t count)
 {
-    hal::detail::require(count >= 1u && count <= 64u, "face count must be in [1, 64]");
-    return RowCount {static_cast<std::uint16_t>(count * 16u)};
+    hal::detail::require(count >= 1u && count <= detail::DST_FACES, "face count must be in [1, 64]");
+    return RowCount {static_cast<std::uint16_t>(count * detail::ROWS_PER_FACE)};
 }
 
 } // namespace rows
@@ -94,7 +108,7 @@ public:
     /** @brief Return the first row of the face. */
     constexpr operator std::uint32_t() const
     {
-        return face_ * 16u;
+        return face_ * detail::ROWS_PER_FACE;
     }
 
     /**
@@ -104,8 +118,8 @@ public:
      */
     [[nodiscard]] inline constexpr __attribute__((always_inline)) std::uint32_t row(const std::uint32_t row) const
     {
-        hal::detail::require(row < 16u, "row within a face must be in [0, 15]");
-        return face_ * 16u + row;
+        hal::detail::require(row < detail::ROWS_PER_FACE, "row within a face must be in [0, 15]");
+        return face_ * detail::ROWS_PER_FACE + row;
     }
 
 private:
@@ -119,7 +133,7 @@ private:
  */
 inline constexpr __attribute__((always_inline)) FaceIndex face(const std::uint32_t face)
 {
-    hal::detail::require(face < 64u, "face must be in [0, 63]");
+    hal::detail::require(face < detail::DST_FACES, "face must be in [0, 63]");
     return FaceIndex {face};
 }
 
@@ -144,11 +158,14 @@ class Transfer;
 /**
  * @brief Describe one MOVA2D: one row, or an aligned block of eight rows, from SrcA to Dst.
  *
+ * An eight-row move aligns both rows down to a multiple of eight, after the counters are added.
+ *
  * A one-row move needs an even address modifier: on Blackhole an odd one also selects a four-row move,
  * which only hal::fpu::experimental::transfer issues.
  *
- * @note The one-row form moves SrcA rows 16-31 and 48-63 (after the SrcA counter is added) as zeros
- *       (UnsupportedFunctionality, erratum); the eight-row form is unaffected.
+ * A one-row move must read SrcA rows 0-15 or 32-47: on Wormhole and Blackhole the one-row form moves
+ * rows 16-31 and 48-63 as zeros (erratum); the eight-row form is unaffected. The check assumes the SrcA
+ * counter is a multiple of 32.
  */
 template <>
 class Transfer<SrcA, Dst>
@@ -227,13 +244,21 @@ inline constexpr std::uint32_t MaxSpanInstructions = 16u;
  * Fields match the @ref Transfer of the same pair, except rows, the total, and final_address_modifier.
  * Each instruction moves the largest block the instruction supports that divides rows, and the next one
  * starts that many rows further on both sides. Every instruction uses address_modifier except the last,
- * which uses final_address_modifier, by default the same modifier. A span is at most
+ * which uses final_address_modifier. final_address_modifier defaults to address_modifier as initialized,
+ * so set both when you change address_modifier after initialization. A span is at most
  * @ref MaxSpanInstructions instructions.
+ *
+ * The span already steps its rows, so address_modifier must not advance the counters its rows use, or each
+ * advance adds to the step and rows are skipped; advance them after the span with final_address_modifier.
  */
 template <typename Source, typename Destination>
 class Span;
 
-/** @brief A run of MOVA2D: blocks of eight rows when rows is a multiple of eight, otherwise single rows. */
+/**
+ * @brief A run of MOVA2D: blocks of eight rows when rows is a multiple of eight, otherwise single rows.
+ *
+ * Single rows must stay within SrcA rows 0-15 or 32-47 (see the erratum on Transfer<SrcA, Dst>).
+ */
 template <>
 class Span<SrcA, Dst>
 {
@@ -321,6 +346,9 @@ inline constexpr bool is_span<Span<Source, Destination>> = true;
 // Field widths of the move instructions.
 inline constexpr std::uint8_t SRC_ROW_WIDTH = 6;
 inline constexpr std::uint8_t DST_ROW_WIDTH = 10;
+inline constexpr std::uint32_t DST_ROW_MASK = (1u << DST_ROW_WIDTH) - 1u;
+// Bound of a counter-relative Dst row offset, which the Dst row field holds as a signed value.
+inline constexpr std::int32_t DST_ROW_OFFSET_LIMIT = 1 << (DST_ROW_WIDTH - 1u);
 
 constexpr bool has_valid_src_row(const std::uint32_t row)
 {
@@ -382,6 +410,13 @@ constexpr bool selects_four_row_mova2d(const Transfer<Source, Destination>)
     return false;
 }
 
+// A one-row MOVA2D moves SrcA rows 16-31 and 48-63 as zeros (erratum), assuming the SrcA counter is a
+// multiple of 32.
+constexpr bool reads_zeroed_srca_row(const Transfer<SrcA, Dst> transfer)
+{
+    return transfer.number_of_rows.value == 1u && (transfer.from_row & 0x10u) != 0u;
+}
+
 // Every field fits the MOVA2D encoding, including the experimental four-row mode.
 constexpr bool is_encodable(const Transfer<SrcA, Dst> transfer)
 {
@@ -397,7 +432,7 @@ constexpr bool has_valid_movb2d_rows(const Transfer<SrcB, Dst> transfer)
 
 constexpr bool is_valid(const Transfer<SrcA, Dst> transfer)
 {
-    return is_encodable(transfer) && !selects_four_row_mova2d(transfer);
+    return is_encodable(transfer) && !selects_four_row_mova2d(transfer) && !reads_zeroed_srca_row(transfer);
 }
 
 constexpr bool is_valid(const Transfer<SrcB, Dst> transfer)
@@ -437,6 +472,7 @@ inline constexpr __attribute__((always_inline)) void validate(const Transfer<Src
     validate_encodable(transfer);
     hal::detail::require(
         !selects_four_row_mova2d(transfer), "one-row MOVA2D with an odd address modifier is experimental: use hal::fpu::experimental::transfer");
+    hal::detail::require(!reads_zeroed_srca_row(transfer), "one-row MOVA2D moves SrcA rows 16-31 and 48-63 as zeros: use SrcA rows 0-15 or 32-47");
 }
 
 inline constexpr __attribute__((always_inline)) void validate(const Transfer<SrcB, Dst> transfer)
@@ -644,11 +680,33 @@ constexpr bool divides_rows(const Span<Source, Destination> span)
     return span.rows.value != 0u && span.rows.value % block_rows(span) == 0u && instruction_count(span) <= MaxSpanInstructions;
 }
 
+constexpr std::uint32_t wrap_row(Dst, const std::uint32_t row)
+{
+    return row & DST_ROW_MASK;
+}
+
+template <typename Register>
+constexpr std::uint32_t wrap_row(Register, const std::uint32_t row)
+{
+    return row;
+}
+
+// The last instruction as the hardware sees it. A stepped Dst row can carry into bit 10, which no move
+// field uses, so the hardware wraps it to ten bits and a span may cross a counter-relative row 0.
+template <typename Source, typename Destination>
+inline constexpr __attribute__((always_inline)) Transfer<Source, Destination> last_instruction(const Span<Source, Destination> span)
+{
+    Transfer<Source, Destination> transfer = instruction(span, instruction_count(span) - 1u);
+    transfer.from_row                      = wrap_row(Source {}, transfer.from_row);
+    transfer.to_row                        = wrap_row(Destination {}, transfer.to_row);
+    return transfer;
+}
+
 // The first and last instructions bound every row field in between, and the last one carries the final address modifier.
 template <typename Source, typename Destination>
 constexpr bool is_valid(const Span<Source, Destination> span)
 {
-    return divides_rows(span) && is_valid(instruction(span, 0u)) && is_valid(instruction(span, instruction_count(span) - 1u));
+    return divides_rows(span) && is_valid(instruction(span, 0u)) && is_valid(last_instruction(span));
 }
 
 template <typename Source, typename Destination>
@@ -656,7 +714,7 @@ inline constexpr __attribute__((always_inline)) void validate(const Span<Source,
 {
     hal::detail::require(divides_rows(span), "move span rows must be a positive multiple of its instruction rows, at most 16 instructions");
     validate(instruction(span, 0u));
-    validate(instruction(span, instruction_count(span) - 1u));
+    validate(last_instruction(span));
 }
 
 } // namespace detail
@@ -683,8 +741,8 @@ constexpr bool is_valid(const Span<Source, Destination> span)
 template <std::int32_t Offset>
 constexpr std::uint32_t relative_row()
 {
-    static_assert(Offset >= -512 && Offset < 512, "counter-relative row offset must fit ten signed bits");
-    return static_cast<std::uint32_t>(Offset) & 0x3ffu;
+    static_assert(Offset >= -detail::DST_ROW_OFFSET_LIMIT && Offset < detail::DST_ROW_OFFSET_LIMIT, "counter-relative row offset must fit ten signed bits");
+    return static_cast<std::uint32_t>(Offset) & detail::DST_ROW_MASK;
 }
 
 /**
@@ -694,8 +752,9 @@ constexpr std::uint32_t relative_row()
  */
 inline constexpr __attribute__((always_inline)) std::uint32_t relative_row(const std::int32_t offset)
 {
-    hal::detail::require(offset >= -512 && offset < 512, "counter-relative row offset must fit ten signed bits");
-    return static_cast<std::uint32_t>(offset) & 0x3ffu;
+    hal::detail::require(
+        offset >= -detail::DST_ROW_OFFSET_LIMIT && offset < detail::DST_ROW_OFFSET_LIMIT, "counter-relative row offset must fit ten signed bits");
+    return static_cast<std::uint32_t>(offset) & detail::DST_ROW_MASK;
 }
 
 } // namespace hal::move
