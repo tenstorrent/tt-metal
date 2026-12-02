@@ -1,0 +1,10 @@
+# seq1143.sh order of 07:45 PST 12-02 (user order message id 2483: "Say which of the four does it, by turning them
+# off one at a time"): Mystic full with the four speed defaults named at load and one of them off, alley seed 6 and
+# hedgehog seed 44 in one job each, on the tree of arms A and B (b6a097564b9a). ox takes the place of job 177
+# (label.v1nm025.t gave it to v1nm025.ox). Then the default-path run of the fix (tree copy dc9000fec710) and arm E.
+ox v1nm025.ox alley-10-f49-ox-s6 ex4s-10-f49-ox-s44 2
+og v1nm025.og alley-10-f49-og-s6 ex4s-10-f49-og-s44 2
+of v1nm025.of alley-10-f49-of-s6 ex4s-10-f49-of-s44 2
+oq v1nm025.oq alley-10-f49-oq-s6 ex4s-10-f49-oq-s44 2
+tl v1nm025.t alley-10-f49-t-s6 ex4s-10-f49-t-s44 3 dc9000fec71066435b7aa5c35471b73a4ec5323e
+e2 h3.d alley-10-f49-d-s6 ex4s-10-f49-d-s44 2

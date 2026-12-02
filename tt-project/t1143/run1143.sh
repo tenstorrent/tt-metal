@@ -9,7 +9,9 @@
 #   variant (load-time): d = our speed defaults disabled: MINIMAX_H3_AGMM_MODE=accurate, QKV / FF-up / SDPA matmuls
 #           HiFi2 (what base H3 runs on Blackhole; a comfy_pruned file defaults to LoFi and balanced), step cache off,
 #           AdaLN precompute off. d with one default put back (the bisect, one job each): dg AGMM mode, dq to_qkv
-#           fidelity, df FF-up fidelity, dx ring SDPA fidelity.
+#           fidelity, df FF-up fidelity, dx ring SDPA fidelity. The four defaults on with one off (order 2483, one
+#           job each): og AGMM mode accurate, oq to_qkv HiFi2, of FF-up HiFi2, ox ring SDPA HiFi2; all four are named
+#           at load, so the arm is the same on a tree with and without the fix of this task.
 #           t = no load-time switch: the default path of a later head (the landing head of the fix), its clips kept
 #           apart in out/<model>.t from the same clips of the tree before it.
 # As served: no Sol, low-res, step-cache, fidelity or prompt-reuse switch is set at load (T1143_LOAD_KEYS tells the
@@ -23,12 +25,15 @@ START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1143; D=$P/t1143
 # label.<label> here gives a job already queued to another label, once (the FastH3 cap of 8 waiting jobs left job 152 as
 # our only place when jobs 143 and 144 failed on a driver line): line 1 the label, line 2 the plan, line 3 the optional
-# plan or -. Read at job start and renamed, so the next job of <label> runs its own; a check never reads it.
+# plan or -, line 4 (optional) the 40-char commit of the tree copy it renders instead of the queued one. Read at job
+# start and renamed, so the next job of <label> runs its own; a check never reads it.
 if [ -s "$D/label.$LABEL" ] && [ "$BUDGET" != check ]; then
   NL=$(sed -n 1p "$D/label.$LABEL" | tr -d ' '); NP=$(sed -n 2p "$D/label.$LABEL" | tr -d ' '); NO=$(sed -n 3p "$D/label.$LABEL" | tr -d ' ')
+  NS=$(sed -n 4p "$D/label.$LABEL" | tr -d ' ')
   [ -n "$NL" ] && [ -n "$NP" ] || { echo "T1143_INPUT label.$LABEL needs a label on line 1 and a plan on line 2"; exit 2; }
+  [ -z "$NS" ] || { [ ${#NS} = 40 ] || { echo "T1143_INPUT label.$LABEL line 4 is no 40-char commit"; exit 2; }; SHA=$NS; }
   mv "$D/label.$LABEL" "$D/label.$LABEL.used-${TT_DEVICE_MCP_JOB_TAG%%-*}"
-  echo "T1143 label.$LABEL gives this queued job of $LABEL to $NL: $NP | ${NO:-none}"
+  echo "T1143 label.$LABEL gives this queued job of $LABEL to $NL on ${SHA:0:12}: $NP | ${NO:-none}"
   LABEL=$NL; PLAN=$NP; OPT=$NO; [ "$OPT" != - ] || OPT=
 fi
 # plan.<label> here replaces the plan of a job already queued, so it keeps its place (the update of 00:25 PST 12-02 added the
@@ -86,6 +91,13 @@ d|dg|dq|df|dx)
   [ $VARIANT = dx ] || { export MINIMAX_H3_SDPA_MM_FIDELITY=HiFi2; T1143_LOAD_KEYS="$T1143_LOAD_KEYS MINIMAX_H3_SDPA_MM_FIDELITY"; }
   export MINIMAX_H3_STEP_CACHE=0 MINIMAX_H3_ADALN_PRECOMPUTE=0
   T1143_LOAD_KEYS="$T1143_LOAD_KEYS MINIMAX_H3_STEP_CACHE MINIMAX_H3_ADALN_PRECOMPUTE" ;;
+og|oq|of|ox)  # the four speed defaults named at load with one of them off (order 2483: off one at a time)
+  export MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_QKV_MM_FIDELITY=LoFi MINIMAX_H3_FF_UP_MM_FIDELITY=LoFi MINIMAX_H3_SDPA_MM_FIDELITY=LoFi
+  [ $VARIANT != og ] || export MINIMAX_H3_AGMM_MODE=accurate
+  [ $VARIANT != oq ] || export MINIMAX_H3_QKV_MM_FIDELITY=HiFi2
+  [ $VARIANT != of ] || export MINIMAX_H3_FF_UP_MM_FIDELITY=HiFi2
+  [ $VARIANT != ox ] || export MINIMAX_H3_SDPA_MM_FIDELITY=HiFi2
+  T1143_LOAD_KEYS="$T1143_LOAD_KEYS MINIMAX_H3_SDPA_MM_FIDELITY" ;;
 *) echo "T1143_INPUT unknown variant $VARIANT of $LABEL"; exit 2 ;;
 esac
 E=$TT_DIT_CACHE_DIR/minimax-h3

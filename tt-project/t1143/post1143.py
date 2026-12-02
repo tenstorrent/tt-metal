@@ -279,7 +279,9 @@ def switches(row):
 
 TITLE = {"v1nm025": "Mystic full (v1nm025)", "v1n": "ErosMax full (v1n)", "h3": "base H3 full", "s3": "Sulphur 3 (task 1140's render)"}
 ARM = {"a": "tree defaults", "n": "tree defaults, step cache off", "d": "speed defaults disabled", "dg": "disabled but the matmul mode (balanced)",
-       "dq": "disabled but to_qkv LoFi", "df": "disabled but FF-up LoFi", "dx": "disabled but ring attention LoFi"}
+       "dq": "disabled but to_qkv LoFi", "df": "disabled but FF-up LoFi", "dx": "disabled but ring attention LoFi",
+       "og": "defaults on but the matmul mode (accurate)", "oq": "defaults on but to_qkv HiFi2", "of": "defaults on but FF-up HiFi2",
+       "ox": "defaults on but ring attention HiFi2"}
 
 
 def title(row):

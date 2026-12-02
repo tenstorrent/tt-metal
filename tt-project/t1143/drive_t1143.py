@@ -74,6 +74,7 @@ ARMS = {
     "n": {"env": {"MINIMAX_H3_STEP_CACHE": "0"}, "sinks": None},
     "t": {"env": {}, "sinks": None},  # arm a on a later head (label <model>.t), so the two clips keep their own names
     **{x: {"env": {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"}, "sinks": None} for x in ("d", "dg", "dq", "df", "dx")},
+    **{x: {"env": {}, "sinks": None} for x in ("og", "oq", "of", "ox")},  # arm a with one speed default off at load
     **json.loads(os.environ.get("T1143_ARMS") or "{}"),
 }
 
