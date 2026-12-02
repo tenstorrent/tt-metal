@@ -80,9 +80,11 @@ void AllReduceAsyncDeviceOperation::validate_on_program_cache_miss(
     const uint32_t buffer_shard_shape_volume =
         buffer_tensor.memory_config().shard_spec()->shape[0] * buffer_tensor.memory_config().shard_spec()->shape[1];
     TT_FATAL(
-        input_shard_shape_volume >= tt::constants::TILE_HW && output_shard_shape_volume >= tt::constants::TILE_HW,
-        "AllReduceAsync requires input and output shard volumes of at least one 32x32 tile ({}), got input {} and "
-        "output {}",
+        input_shard_shape_volume >= tt::constants::TILE_HW && output_shard_shape_volume >= tt::constants::TILE_HW &&
+            input_shard_shape_volume % tt::constants::TILE_HW == 0 &&
+            output_shard_shape_volume % tt::constants::TILE_HW == 0,
+        "AllReduceAsync requires input and output shard volumes that are a non-zero multiple of one 32x32 tile ({}), "
+        "got input {} and output {}",
         tt::constants::TILE_HW,
         input_shard_shape_volume,
         output_shard_shape_volume);
