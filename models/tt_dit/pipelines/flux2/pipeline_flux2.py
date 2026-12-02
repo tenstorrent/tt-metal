@@ -168,14 +168,10 @@ class Flux2Pipeline(PipelineAPIMixin):
 
         Untraced, ``__call__`` takes any size (width, height) whose sides are
         multiples of 16 pixels and at least 256, with at most ``max_pixels``
-        pixels, by default those of the largest of ``resolutions``, and whose
-        VAE attention takes no more tokens per device than the sizes of
-        ``resolutions`` do. Because the token count is rounded up per device,
-        that limit can refuse a size just under ``max_pixels``, such as
-        2032x2064 on a 2x4 mesh built for 2048x2048. Traced, it takes the sizes
-        of ``resolutions``. ``width`` and ``height`` give the default size. The
-        default size is warmed up here, and with ``trace_warmup`` every size of
-        ``resolutions``, untraced and traced.
+        pixels, by default those of the largest of ``resolutions``. Traced, it
+        takes the sizes of ``resolutions``. ``width`` and ``height`` give the
+        default size. The default size is warmed up here, and with
+        ``trace_warmup`` every size of ``resolutions``, untraced and traced.
         """
         self._resolutions = tuple(resolutions)
         self._max_pixels = max_pixels if max_pixels is not None else max(w * h for w, h in self._resolutions)
