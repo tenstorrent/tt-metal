@@ -12,9 +12,10 @@ process, after collection and before the first test, the driver:
      nothing reset or launched; it does not take /tmp/tt-device.lock, which scripts/run_safe_pytest.sh already holds),
   3. runs pytest on the files of those tests in a child process, on the captured descriptor
      (TT_METAL_MOCK_CLUSTER_DESC_PATH), with -p tests.plugins.mock_warm and the warm settings: only the collected node
-     ids run (this module selects them in the child), 30 s per test (--timeout-method=signal), no -x, the open-file
-     limit raised, its junit and log in the warm directory; the child fills the kernel cache in one batched build at
-     its end (tests/plugins/mock_warm.py),
+     ids run (this module selects them in the child), 30 s per test (--timeout-method=signal; SHORT_TIMEOUTS and
+     NOT_IN_WARM below), --assert=plain, no -x, the open-file limit raised, its junit and log in the warm directory;
+     the child fills the kernel cache in one batched build at its end (tests/plugins/mock_warm.py); at the warm's
+     limit it is interrupted and still builds what it queued,
   4. then lets the real tests run as usual, on the warmed cache.
 The warm is best effort: a failed capture, a child that crashes or times out is logged, and the real run goes on.
 The capture never falls back to default board facts: without a capture there is no warm.
@@ -23,7 +24,7 @@ Environment:
   TT_METAL_MOCK_WARM=1                 load the driver (root conftest.py); 0 turns it off also when loaded with -p
   TT_METAL_MOCK_WARM_DESCRIPTOR=<path> use this descriptor (its .snapshot.yaml beside it) instead of a capture
   TT_METAL_MOCK_WARM_DIR=<dir>         the warm directory (default: generated/mock_warm/<time>_<pid> under the rootdir)
-  TT_METAL_MOCK_WARM_TIMEOUT=<s>       limit of the warm process (default 1200 s)
+  TT_METAL_MOCK_WARM_TIMEOUT=<s>       limit of the warm's tests (default 1200 s); then FINISH_GRACE_S for its build
 Inert in a process that already runs on a mock, on a simulator, in a pytest-xdist worker, and with --collect-only.
 """
 
@@ -39,13 +40,22 @@ from pathlib import Path
 import pytest
 
 CAPTURE_TOOL = Path(__file__).with_name("capture_board_snapshot.py")
+# --assert=plain: a failed assert on the mock's zeros does not build a difflib report (test_to_list took 30 s each).
 WARM_ARGS = [
     *("-p", "tests.plugins.mock_warm_driver", "-p", "tests.plugins.mock_warm", "-p", "no:cacheprovider"),
-    *("--timeout=30", "--timeout-method=signal"),
+    *("--timeout=30", "--timeout-method=signal", "--assert=plain"),
 ]
+# In the warm process: shorter limits for tests whose time after their ops is validation loops on the mock's
+# zeros (all of test_mpwi's kernels are queued within 5 s; 30 s cost the pool group 22 min for no kernel), ...
+SHORT_TIMEOUTS = {"tests/ttnn/unit_tests/operations/pool/test_mpwi.py": 5}
+# ... and tests left out of the warm: this one runs FinishQueuedBuilds in its body, which then builds everything
+# queued before it, longer on fewer CPUs than any per-test limit allows. Its one kernel builds in the real run.
+NOT_IN_WARM = {"tests/ttnn/unit_tests/base_functionality/test_dry_run.py::test_dry_run_queues_kernel_builds"}
 # In the warm process: the file of node ids it runs.
 NODE_IDS = "TT_METAL_MOCK_WARM_NODE_IDS"
 OPEN_FILES = 65536
+# After the warm's limit: how long the warm process may take to build what it queued before it is killed.
+FINISH_GRACE_S = 600
 
 
 def _say(config, text):
@@ -136,7 +146,14 @@ def _run_warm(config, warm_dir, ids_file, descriptor):
             rc = process.wait(timeout=limit)
             ended = f"ended with rc {rc}" + ("" if rc in (0, 1) else " (crash or usage error)")
         except subprocess.TimeoutExpired:
-            ended = f"timed out after {limit:.0f} s"
+            # Interrupt the tests, not the compilers: pytest still ends the session, and the plugin builds what the
+            # tests so far queued.
+            process.send_signal(signal.SIGINT)
+            try:
+                process.wait(timeout=FINISH_GRACE_S)
+                ended = f"interrupted after {limit:.0f} s, then built what it had queued"
+            except subprocess.TimeoutExpired:
+                ended = f"timed out after {limit:.0f} s and {FINISH_GRACE_S} s more for its build"
         finally:
             # The whole warm process group, also on a timeout or an interrupt of this process.
             if process.poll() is None:
@@ -163,13 +180,23 @@ def pytest_collection_modifyitems(session, config, items):
     if not ids_file:
         return
     wanted = set(Path(ids_file).read_text().splitlines())
-    selected = [item for item in items if item.nodeid in wanted]
-    deselected = [item for item in items if item.nodeid not in wanted]
+    collected = [item for item in items if item.nodeid in wanted]
+    selected = [item for item in collected if item.nodeid.split("[", 1)[0] not in NOT_IN_WARM]
+    deselected = [item for item in items if item not in selected]
     if deselected:
         config.hook.pytest_deselected(items=deselected)
     items[:] = selected
-    missing = len(wanted) - len(selected)
-    _say(config, f"the warm runs {len(selected)} of the real run's {len(wanted)} tests; {missing} not collected here")
+    for item in selected:
+        limit = SHORT_TIMEOUTS.get(item.nodeid.split("::", 1)[0])
+        if limit is not None:
+            item.add_marker(pytest.mark.timeout(limit), append=False)
+    missing = len(wanted) - len(collected)
+    left_out = len(collected) - len(selected)
+    _say(
+        config,
+        f"the warm runs {len(selected)} of the real run's {len(wanted)} tests; {missing} not collected here, "
+        f"{left_out} left out of the warm",
+    )
 
 
 @pytest.hookimpl(trylast=True)
