@@ -11,11 +11,11 @@ namespace ttnn {
 enum class TileReshapeMapMode {
     CACHE,
     RECREATE,
-    // This mode behaves like CACHE, and in addition an interleaved tiled
-    // reshape that keeps the last dim (the row factory, see
-    // reshape_view_tiled_keeps_last_dim) uses one program for every shape with
-    // the same last dim. Recomputing the per-core args costs more host time per
-    // call.
+    // This mode behaves like CACHE, and in addition an interleaved bfloat16,
+    // float32, int32 or uint32 reshape with 32x32 tiles that keeps the last dim
+    // (the row factory, see reshape_view_tiled_keeps_last_dim) uses one program
+    // for every shape with the same last dim. Recomputing the per-core args
+    // costs more host time per call.
     RUNTIME_SHAPES,
 };
 
