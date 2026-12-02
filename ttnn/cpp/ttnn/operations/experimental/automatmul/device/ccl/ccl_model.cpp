@@ -137,7 +137,11 @@ McWorker mc_worker(const RingGeo& g, uint32_t r, uint32_t d) {
     return m;
 }
 
-bool mc_ok(const RingGeo& g) { return gen(g) && debug::get_or("CCL_MC", "1") != "0"; }
+// GCL: off by default (debug hook CCL_MC=1): measured on the Galaxy (d01u08, gcl/res/bench_ag) the multicast gather
+// made FusedAG 7-18 % slower than the store-and-forward one on every compute-bound Qwen TP8 shape (gdn_in / attn qkv
+// 1024-4096, MLP gate|up 512-4096) and faster only where the gather binds (gdn_out 4096: 811 vs 925 us); its packets
+// also arrive far later than the wire-rate price (gdn_out 1024: priced 130, measured 200 us). Mechanism open (§4 GCL-1).
+bool mc_ok(const RingGeo& g) { return gen(g) && debug::get_or("CCL_MC", "0") == "1"; }
 
 std::pair<uint32_t, uint32_t> mm_grid(const RingGeo* g) {
     return g == nullptr ? GRID : std::pair<uint32_t, uint32_t>{g->fx, g->fy - 1};

@@ -19,7 +19,7 @@ reads (the others only steer the Python reference):
   CCL_SWAP=0|1        C++: the gather workers' RISCs swapped (fabric sender on NoC0 / NoC1): the gate-race test
   CCL_LINE=1          C++ (GCL): a collective weight prepared under it runs its axis' groups as lines even where the
                       fabric closes them into rings (the line schedule's test on a torus-cabled Galaxy)
-  CCL_MC=0            C++ (GCL): FusedAG on a Galaxy group gathers store-and-forward instead of by multicast
+  CCL_MC=1            C++ (GCL): FusedAG on a Galaxy group gathers by fabric multicast instead of store-and-forward
   MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA, 1D_WVC, 1D_WFLUSH, 1D_WNOC, BANDS_SKIP,
   MLP_XZONE, MLP_ONLY, XRD_ACCT, XRD_*_DELAY, XRD_DEPTH, XRD_NSP, XRD_DBG, XRD_DBG_K, XRS_PZ, XRS_SKEW
                       the Python reference's (see _pyref/_debug's history in DESIGN.md)
