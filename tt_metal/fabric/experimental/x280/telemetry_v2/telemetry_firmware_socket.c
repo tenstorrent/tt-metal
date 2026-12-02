@@ -89,7 +89,7 @@ void wait_for_room(
     }
 
     // Pad to a 64-byte page.
-    uint32_t padding = bytes_to_send % kPageSizeBytes;
+    uint32_t padding = (kPageSizeBytes - bytes_to_send % kPageSizeBytes) % kPageSizeBytes;
     bytes_to_send += padding; 
 
     uint32_t bytes_acked = 0;
@@ -131,7 +131,7 @@ void write_data_to_socket(
 
     // 0 Pad any left-over data.
     uint32_t total_bytes = num_bytes;
-    uint32_t pad_bytes = (64 - num_bytes % 64) % 64;
+    uint32_t pad_bytes = (kPageSizeBytes - num_bytes % kPageSizeBytes) % kPageSizeBytes;
     for(int i = num_bytes; i < num_bytes + pad_bytes; ++i) {
         *(fifo_ptr + g_socket_config->write_ptr + i) = 0;
         ++total_bytes;
@@ -166,32 +166,68 @@ cleanup:
     noc_clear_tlb_2m(16);
 }
 
+bool write_static_string_message_to_socket(
+    MetricsStaticStrings* static_strs,
+    uint32_t size,
+    const x280_noc_coord_t* coords,
+    uint64_t fifo_addr,
+    uint64_t bytes_sent_addr) {
+    
+    MetricsMessageHeader header;
 
-void build_initial_metrics(MetricsInitial* initial) {
-    clear_memory(initial, sizeof(MetricsInitial));
+    header.message_type = 1;
 
-    // TODO: Put real metrics in eventually.
+    uint32_t padding = (kPageSizeBytes - size % kPageSizeBytes) % kPageSizeBytes;
+    header.message_pages = (size + padding) / kPageSizeBytes;
+
+    write_data_to_socket(
+        (const uint8_t*) &header,
+        sizeof(MetricsMessageHeader),
+        coords,
+        fifo_addr,
+        bytes_sent_addr);
+
+    
+    // Write the static strings to the socket.
+    write_data_to_socket(
+        (const uint8_t*) static_strs,
+        size,
+        coords,
+        fifo_addr,
+        bytes_sent_addr);
+
+
+
+    return true;
+}
+
+
+
+uint32_t build_static_strings(MetricsStaticStrings* static_strs) {
+    clear_memory(static_strs, sizeof(MetricsStaticStrings));
+
     const char* name = "tt_firmware_version";
-    copy_memory(initial->metrics[0].metric_name, name, str_len(name));
-    initial->metrics[0].type = 1;
+    copy_memory(static_strs->strs[0].metric_name, name, str_len(name));
     const char* value = "0.0.1-alpha";
-    copy_memory(initial->metrics[0].str_metric_value, value, str_len(value));
+    copy_memory(static_strs->strs[0].str_value, value, str_len(value));
 
     name = "tt_firmware_author";
-    copy_memory(initial->metrics[1].metric_name, name, str_len(name));
-    initial->metrics[1].type = 1;
+    copy_memory(static_strs->strs[1].metric_name, name, str_len(name));
     value = "yzabuairTT";
-    copy_memory(initial->metrics[1].str_metric_value, value, str_len(value));
+    copy_memory(static_strs->strs[1].str_value, value, str_len(value));
 
-    initial->num_metrics = 2;
+    static_strs->num_strs = 2;
 
-    initial->num_bytes = sizeof(Metric) * inital->num_metrics + sizeof(uint32_t) + sizeof(uint32_t);
+    return static_strs->num_strs * sizeof(MetricString) + sizeof(uint32_t);
+}
+
+uint32_t build_initial_metrics(MetricsInitial* initial) {
+    return 2;
 }
 
 void build_updated_metrics(MetricsUpdated* updated) {
     clear_memory(updated, sizeof(MetricsUpdated));
 
-    
 }
 
 int main(uint64_t hartid) {
@@ -232,12 +268,22 @@ int main(uint64_t hartid) {
             .y = (pcie_xy_enc >> 6) & 0x3F
         };
 
-        // Send the iniial message (All the telemetry).
-        MetricsInitial initial_metrics;
-        build_initial_metrics(&initial_metrics);
-        write_data_to_socket(
-            (const uint8_t*) &initial_metrics, 
-            initial_metrics->num_bytes,
+        // Send the static strings.
+        // MetricsInitial initial_metrics;
+        // size_t num_bytes = build_initial_metrics(&initial_metrics);
+        // write_data_to_socket(
+        //     (const uint8_t*) &initial_metrics, 
+        //     num_bytes,
+        //     &coords,
+        //     fifo_addr,
+        //     bytes_sent_addr
+        // );
+
+        MetricsStaticStrings static_strs;
+        uint32_t bytes = build_static_strings(&static_strs);
+        write_static_string_message_to_socket(
+            &static_strs,
+            bytes,
             &coords,
             fifo_addr,
             bytes_sent_addr

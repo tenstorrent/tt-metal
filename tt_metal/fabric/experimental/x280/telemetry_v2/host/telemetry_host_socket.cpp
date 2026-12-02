@@ -16,10 +16,13 @@
 #include "x280_address_map.h"
 
 #include "common/heart_beat.h"
+#include "common/telemetry_protocol.h"
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <optional>
 #include <thread>
@@ -106,20 +109,47 @@ int main() {
         return 1;
     }    
 
-    std::vector<uint8_t> page(kPageSize);
-    //const auto deadline = std::chrono::steady_clock::now() + kRunTime;
-    uint32_t pages_read = 0;
-    for(;;) {
-        if (socket.has_data()) {
-            socket.read(page.data(), 1);
-            ++pages_read;
-            //std::cout << "page " << pages_read << ": word0=0x" << std::hex << page[0] << std::dec << "\n";
-            std::cout << "page: " << pages_read << "\n";
-            dump_page(page);  
-        } else {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
+    // Get static strings header.
+    std::vector<uint8_t> header_page(kPageSize);
+    socket.read(header_page.data(), 1);
+    dump_page(header_page);
+
+    MetricsMessageHeader header;
+    std::memcpy(&header, header_page.data(), sizeof(MetricsMessageHeader));
+    std::cout << "Message Type: " << header.message_type << "\n";
+    std::cout << "Message Pages: " << header.message_pages << "\n";
+    
+
+    std::vector<uint8_t> static_str_pages(kPageSize * header.message_pages);
+    socket.read(static_str_pages.data(), header.message_pages);
+    for(int i = 0; i < header.message_pages; ++i) {
+        std::cout << "Page: " << i << "\n";
+        dump_page(static_str_pages);
     }
+
+    MetricsStaticStrings strs;
+    std::memcpy(&strs, static_str_pages.data(), kPageSize * header.message_pages);
+    std::cout << "Number of strings: " << strs.num_strs << "\n";
+    for(int i = 0; i < strs.num_strs; ++i) {
+        std::cout << "String Name: " << strs.strs[i].metric_name << "\n";
+        std::cout << "String Value: " << strs.strs[i].str_value << "\n";
+    }
+
+
+    // std::vector<uint8_t> page(kPageSize);
+    // //const auto deadline = std::chrono::steady_clock::now() + kRunTime;
+    // uint32_t pages_read = 0;
+    // for(;;) {
+    //     if (socket.has_data()) {
+    //         socket.read(page.data(), 1);
+    //         ++pages_read;
+    //         //std::cout << "page " << pages_read << ": word0=0x" << std::hex << page[0] << std::dec << "\n";
+    //         std::cout << "page: " << pages_read << "\n";
+    //         dump_page(page);  
+    //     } else {
+    //         std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    //     }
+    // }
 
     // std::cout << "Read " << pages_read << " pages; device bytes_sent=" << socket.bytes_sent() << "\n";
     mesh->close();
