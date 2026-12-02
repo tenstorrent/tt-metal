@@ -22,18 +22,25 @@ from ....pipelines.minimax_h3.policy import (
     EROS_MAX_V1_TURBO_MYSTIC,
     EROS_MAX_V1_TURBO_MYSTIC_025,
     SOL_DENSE_JOB_ENV,
+    SOL_DENSE_STEPS_JOB_ENV,
     SolSchedule,
     sol_ref_job_kind,
 )
 
-_SOL_ENV = ("H3_SOL_ATTN", "H3_SOL_TAU", "H3_SOL_DENSE_STEPS", "H3_SOL_POOLED", SOL_DENSE_JOB_ENV)
+_SOL_ENV = (
+    "H3_SOL_ATTN",
+    "H3_SOL_TAU",
+    "H3_SOL_DENSE_STEPS",
+    "H3_SOL_POOLED",
+    SOL_DENSE_JOB_ENV,
+    SOL_DENSE_STEPS_JOB_ENV,
+)
 _SDPA_FLAG = "MINIMAX_H3_SDPA_MM_FIDELITY"
 
 
 _EROS = SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True)  # the 10Eros-Max card and a third dense step
-_EROS_DEFAULT = replace(_EROS, max_frames=243, max_frames_text=243)  # with no switch set: clips up to 10 s
+_EROS_DEFAULT = replace(_EROS, max_frames=243)  # with no switch set: clips up to 10 s
 _HF = SolSchedule(tau=1.0, dense_steps=3, dense_layers=2, sinks=False)  # NVIDIA's recipe and a third dense step
-_HF_DEFAULT = replace(_HF, max_frames=158, max_frames_text=243)  # no switch set: up to 6 s, 10 s with no keyframe
 
 
 @pytest.mark.parametrize(
@@ -71,16 +78,17 @@ def test_the_10eros_max_turbo_file_runs_sol_attn_by_default(monkeypatch, file, t
 @pytest.mark.parametrize(
     ("hyperflow", "task", "env", "expected"),
     [
-        (object(), "t2va", {}, _HF_DEFAULT),
-        (object(), "t2va", {"H3_SOL_ATTN": "0"}, None),  # the off switch
-        (object(), "t2va", {"H3_SOL_ATTN": "1"}, _HF),
+        (object(), "t2va", {}, None),  # its card has Sol-Attn off by default
+        (object(), "t2va", {"H3_SOL_ATTN": "0"}, None),
+        (object(), "t2va", {"H3_SOL_ATTN": "1"}, _HF),  # the on switch, its preset
+        (object(), "t2va", {"H3_SOL_ATTN": "1", "H3_SOL_TAU": "1.2"}, replace(_HF, tau=1.2)),
         (object(), "ref2va", {}, None),
         (object(), "ref2va", {"H3_SOL_ATTN": "1"}, SolSchedule()),
         (None, "t2va", {}, None),  # a Turbo build without the HyperFlow LoRA
         (None, "t2va", {"H3_SOL_ATTN": "1"}, SolSchedule()),
     ],
 )
-def test_hyperflow_runs_sol_attn_by_default(monkeypatch, hyperflow, task, env, expected):
+def test_hyperflow_runs_sol_attn_only_on_request(monkeypatch, hyperflow, task, env, expected):
     pipeline = _pipeline(monkeypatch, env, MiniMaxH3TurboPipeline)
     pipeline.hyperflow, pipeline.task, pipeline.lora_path = hyperflow, task, Path("/adapters/other.safetensors")
     assert pipeline._requested_sol_schedule() == expected
@@ -94,11 +102,11 @@ _LIGHTX2V_REF = "/adapters/minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetenso
     ("lora", "task", "env", "expected"),
     [
         # no switch set: up to 10 s, and one dense step for a 6 s or 10 s image job
-        (_LIGHTX2V, "t2va", {}, SolSchedule(max_frames=243, max_frames_text=243, one_dense_step_frames=(158, 243))),
-        (_LIGHTX2V, "t2va", {"H3_SOL_DENSE_STEPS": "2"}, SolSchedule(max_frames=243, max_frames_text=243)),
+        (_LIGHTX2V, "t2va", {}, SolSchedule(max_frames=243, one_dense_step_frames=(158, 243))),
+        (_LIGHTX2V, "t2va", {"H3_SOL_DENSE_STEPS": "2"}, SolSchedule(max_frames=243)),
         (_LIGHTX2V, "t2va", {"H3_SOL_ATTN": "0"}, None),
         (_LIGHTX2V, "ref2va", {}, None),
-        (_LIGHTX2V_REF, "ref2va", {}, SolSchedule(max_frames=243, max_frames_text=243)),  # up to 10 s
+        (_LIGHTX2V_REF, "ref2va", {}, SolSchedule(max_frames=243)),  # up to 10 s
         (_LIGHTX2V_REF, "ref2va", {"H3_SOL_ATTN": "0"}, None),
         (_LIGHTX2V_REF, "ref2va", {"H3_SOL_ATTN": "1"}, SolSchedule()),
         (_LIGHTX2V_REF, "t2va", {}, None),
@@ -111,28 +119,37 @@ def test_the_lightx2v_adapter_runs_sol_attn_by_default(monkeypatch, lora, task, 
     assert pipeline._requested_sol_schedule() == expected
 
 
+@pytest.mark.parametrize("num_frames", [158, 243])  # 6 s, 10 s
+@pytest.mark.parametrize("kind", ["text", "image"])  # a text job, a start-frame job
 @pytest.mark.parametrize(
-    ("env", "num_frames", "keyframes", "sol"),
+    ("env", "sparse_from"),
     [
-        ({}, 243, False, True),  # a 10 s text job
-        ({}, 243, True, False),  # a 10 s image job
-        ({}, 158, True, True),  # a 6 s image job
-        ({}, 260, False, False),
-        ({"H3_SOL_ATTN": "0"}, 243, False, False),  # the off switch
-        ({"H3_SOL_ATTN": "1"}, 243, True, True),
+        ({}, None),  # no request setting: full attention on all 8 forwards
+        ({"H3_SOL_ATTN": "1"}, 3),  # the preset: 3 dense forwards, then sparse
+        ({"H3_SOL_ATTN": "1", SOL_DENSE_STEPS_JOB_ENV: "1"}, 1),
+        ({"H3_SOL_ATTN": "1", SOL_DENSE_JOB_ENV: "1"}, None),
+        ({SOL_DENSE_STEPS_JOB_ENV: "1"}, None),  # the per-job settings act on a schedule, they do not turn one on
     ],
 )
-def test_hyperflow_default_reaches_10_s_only_for_text_jobs(monkeypatch, env, num_frames, keyframes, sol):
+def test_hyperflow_runs_full_attention_unless_the_request_asks_for_sol_attn(
+    monkeypatch, env, sparse_from, kind, num_frames
+):
     pipeline = _pipeline(monkeypatch, env, MiniMaxH3TurboPipeline)
     pipeline.hyperflow = object()
     pipeline._sol_schedule = pipeline._requested_sol_schedule()
     latent_frames = video_latent_num_frames(num_frames)
     sparse = [
         pipeline._sol_schedule is not None
-        and not pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames, keyframes=keyframes)
+        and not pipeline._is_sol_dense_step(
+            step,
+            num_latent_frames=latent_frames,
+            keyframes=kind != "text",
+            job=(kind, 8),
+            dense_steps=pipeline._sol_job_dense_steps(),
+        )
         for step in range(8)
     ]
-    assert sparse == ([False] * 3 + [True] * 5 if sol else [False] * 8)
+    assert sparse == [sparse_from is not None and step >= sparse_from for step in range(8)]
 
 
 @pytest.mark.parametrize(

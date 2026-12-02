@@ -723,7 +723,6 @@ LOWRES_UPSCALER_ENV = "MINIMAX_H3_LOWRES_UPSCALER"
 # Weights are named by a sha256, never by a file name: of a transformer file's safetensors header (its tensor
 # table and merge recipe), or of the whole adapter file merged into the plain weights.
 EROS_MAX_BETA7_FIX1 = "d17bd72c3ed451da8bbb04b904d70121315efd4c4918e91c4858b1d7ee67c146"
-HYPERFLOW_V1 = "9297f4505bfdef59c3014d11274411809c19b0abfe26161cab2b425a696df447"
 # (weights, latent frames, latent height, latent width, forwards) -> (low-res first forwards, scale): what a request
 # runs when `MINIMAX_H3_LOWRES_STEPS` is unset. A cell is listed only once its clips passed the side-by-side look
 # and VBench against full resolution, at the setting they passed with. All are 1344x768 with their first forwards
@@ -731,10 +730,11 @@ HYPERFLOW_V1 = "9297f4505bfdef59c3014d11274411809c19b0abfe26161cab2b425a696df447
 # forwards was listed with (3, "2/3") until its 20 seeds showed new artifacts against dense full-resolution steps:
 # `MINIMAX_H3_LOWRES_STEPS=3` with `MINIMAX_H3_LOWRES_SCALE=2/3` and `H3_SOL_COUNT_LOWRES=1` runs it as it ran then.
 # With 2 low-res forwards and both full-resolution forwards dense the same 20 seeds are level with dense.
+# HyperFlow has no cell: its card describes no low-res pass. Its 10 s cell at 8 forwards was listed with
+# (2, "2/3"): `MINIMAX_H3_LOWRES_STEPS=2` with `MINIMAX_H3_LOWRES_SCALE=2/3` runs it as it ran then.
 LOWRES_DEFAULTS = {
     (EROS_MAX_BETA7_FIX1, 47, 48, 84, 4): (2, "2/3"),  # 6 s
     (EROS_MAX_V1_TURBO, 72, 48, 84, 4): (2, "2/3"),  # 10 s
-    (HYPERFLOW_V1, 72, 48, 84, 8): (2, "2/3"),  # 10 s
 }
 #: `H3_SOL_COUNT_LOWRES=1`: the full-resolution stage counts the forwards of the low-res stage before it as steps of
 #: the Sol-Attn schedule, so its forwards past the schedule's dense steps run sparse. Unset or any other value: it
@@ -3816,15 +3816,15 @@ class MiniMaxH3Pipeline:
         dense_steps: int | None = None,
     ) -> bool:
         """Whether step `step` of a denoise stage runs dense under the Sol-Attn schedule in force: all of a low-res
-        first stage does, and all of a clip over the schedule's `max_frames`, or its `max_frames_text` for a job with
-        no keyframe; a job with a keyframe keeps one dense step at the schedule's `one_dense_step_frames` lengths, on
-        the same two traces. A ref2va pipeline's default goes by `_sol_ref_jobs` instead: `job`, the kind and step
-        count, names the longest clip there, and a job with no entry runs dense; on a t2va pipeline a job
-        `_sol_t2va_jobs` lists runs sparse up to its length there, unless a low-res first stage took some of its
-        steps (`after_lowres`): the entry was judged on the whole schedule. Warm-up runs its first step dense if a
-        clip can run one (a dense step count, or a `max_frames` to exceed) and its second one sparse. A request with
-        `H3_SOL_DENSE_JOB=1` (`policy.SOL_DENSE_JOB_ENV`) runs every step dense, on the same two traces; one with
-        `dense_steps` (`_sol_job_dense_steps`) runs the schedule's dense steps from that step on sparse, on them too."""
+        first stage does, and all of a clip over the schedule's `max_frames`; a job with a keyframe keeps one dense step
+        at the schedule's `one_dense_step_frames` lengths, on the same two traces. A ref2va pipeline's default goes by
+        `_sol_ref_jobs` instead: `job`, the kind and step count, names the longest clip there, and a job with no entry
+        runs dense; on a t2va pipeline a job `_sol_t2va_jobs` lists runs sparse up to its length there, unless a low-res
+        first stage took some of its steps (`after_lowres`): the entry was judged on the whole schedule. Warm-up runs
+        its first step dense if a clip can run one (a dense step count, or a `max_frames` to exceed) and its second one
+        sparse. A request with `H3_SOL_DENSE_JOB=1` (`policy.SOL_DENSE_JOB_ENV`) runs every step dense, on the same two
+        traces; one with `dense_steps` (`_sol_job_dense_steps`) runs the schedule's dense steps from that step on
+        sparse, on them too."""
         schedule = self._sol_schedule
         if schedule is None:
             return False
@@ -3835,7 +3835,7 @@ class MiniMaxH3Pipeline:
         if os.environ.get(SOL_DENSE_JOB_ENV) == "1":
             return True
         # The Sol-Attn request and both traces stay as for a short clip: a length change recaptures nothing.
-        max_frames = schedule.max_frames if keyframes else schedule.max_frames_text
+        max_frames = schedule.max_frames
         ref_jobs = self._sol_ref_jobs()
         if max_frames is not None and ref_jobs is not None:
             if job not in ref_jobs:

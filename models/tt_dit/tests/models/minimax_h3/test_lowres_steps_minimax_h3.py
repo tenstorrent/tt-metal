@@ -31,7 +31,6 @@ from ....pipelines.minimax_h3.packing import (
 )
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     EROS_MAX_BETA7_FIX1,
-    HYPERFLOW_V1,
     LOWRES_DEFAULTS,
     LOWRES_SCALE_ENV,
     LOWRES_STEPS_ENV,
@@ -595,7 +594,6 @@ def test_the_full_resolution_stage_counts_the_lowres_forwards_only_under_the_swi
     # no cell counts by default
     assert _fullres_sol_first_step(*cell) == 0
     assert _fullres_sol_first_step(EROS_MAX_V1_TURBO, 72, 4) == 0  # 10 s: both full-resolution forwards dense
-    assert _fullres_sol_first_step(HYPERFLOW_V1, 72, 8) == 0
 
     # the switch wins: 1 counts for every low-res clip, 0 is off for every request
     monkeypatch.setenv("H3_SOL_COUNT_LOWRES", "1")
@@ -646,6 +644,7 @@ def test_a_workers_sol_switches_still_say_whether_the_counted_forward_runs_spars
 
 
 LIGHTX2V_V13 = "97b775707bb5732e01dba0cf3833d3fe2947c953859d4d05ea3bd74894c43d2b"
+HYPERFLOW_V1 = "9297f4505bfdef59c3014d11274411809c19b0abfe26161cab2b425a696df447"
 
 
 def _lowres_stages(weights, frames, forwards, height=48, width=84):
@@ -662,7 +661,6 @@ def _lowres_stages(weights, frames, forwards, height=48, width=84):
     [  # 47 latent frames: 6 s, 72: 10 s
         (EROS_MAX_BETA7_FIX1, 47, 4, 2),
         (EROS_MAX_V1_TURBO, 72, 4, 2),  # 3 showed new artifacts on 20 seeds against dense full resolution, 2 did not
-        (HYPERFLOW_V1, 72, 8, 2),
     ],
 )
 def test_cells_that_passed_run_their_setting_by_default(monkeypatch, weights, frames, forwards, lowres):
@@ -689,13 +687,22 @@ def test_cells_that_passed_run_their_setting_by_default(monkeypatch, weights, fr
         (EROS_MAX_V1_TURBO, 47, 4, (48, 84)),  # a length nobody judged on this file
         (EROS_MAX_BETA7_FIX1, 47, 8, (48, 84)),  # a forward count nobody judged
         (EROS_MAX_BETA7_FIX1, 47, 4, (36, 64)),  # a resolution nobody judged
-        (HYPERFLOW_V1, 47, 4, (48, 84)),  # a forward count nobody judged
-        (HYPERFLOW_V1, 47, 8, (48, 84)),  # 6 s: the background moved 1.79x as much as at full resolution
     ],
 )
 def test_other_requests_stay_at_full_resolution_by_default(monkeypatch, weights, frames, forwards, size):
     monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
     assert _lowres_stages(weights, frames, forwards, *size) == []
+
+
+@pytest.mark.parametrize("frames", [47, 72])  # 6 s, 10 s; a text job and a start-frame job are the same request here
+def test_hyperflow_runs_every_forward_at_full_resolution_unless_the_request_asks(monkeypatch, frames):
+    monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
+    monkeypatch.delenv(LOWRES_SCALE_ENV, raising=False)
+    assert _lowres_stages(HYPERFLOW_V1, frames, 8) == []  # its card describes no low-res pass
+    # the request settings still give the stage: 2 forwards at 896x512, a 32x56 latent, 16x28 rows a frame
+    monkeypatch.setenv(LOWRES_STEPS_ENV, "2")
+    monkeypatch.setenv(LOWRES_SCALE_ENV, "2/3")
+    assert _lowres_stages(HYPERFLOW_V1, frames, 8) == [(2, frames * 16 * 28)]
 
 
 @pytest.mark.parametrize("weights", [EROS_MAX_BETA7_FIX1, EROS_MAX_V1_TURBO, HYPERFLOW_V1, None])

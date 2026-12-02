@@ -70,7 +70,7 @@ class SolSchedule:
     """Where one generation's ring attention runs Sol-Attn: the first `dense_steps` denoise steps and the first
     `dense_layers` blocks stay dense, the rest route with threshold `tau`. `sinks` keeps the prefix in front of the
     target video (text, condition and audio rows) exact for every query; without it only the routing rule decides.
-    A clip of more than `max_frames` frames runs every step dense; a job with no keyframe goes by `max_frames_text`.
+    A clip of more than `max_frames` frames runs every step dense.
     A job with a keyframe keeps one dense step at the clip lengths in `one_dense_step_frames`.
     `pooled` folds the blocks a query does not keep into its softmax through their mean K/V (Sol's pooled term);
     without it a query attends to its kept blocks only (Sol's `tail=False`), and no query sees a shard's partly
@@ -81,7 +81,6 @@ class SolSchedule:
     dense_layers: int = 2
     sinks: bool = True
     max_frames: int | None = None
-    max_frames_text: int | None = None
     one_dense_step_frames: tuple[int, ...] = ()
     pooled: bool = True
 
@@ -104,23 +103,19 @@ SOL_PRESETS = {
 #: Presets whose model runs Sol-Attn with `H3_SOL_ATTN` unset, each with the longest clip (frames) it then runs sparse.
 #: 10Eros-Max: at 6 s the served audio is level with dense; at 10 s it stays about 2 LU under, which the default
 #: accepts. Longer clips are not checked.
-#: HyperFlow: checked at 6 s, text and image jobs.
+#: HyperFlow is not listed: its card has Sol-Attn off by default and says to check its output before adopting it.
+#: `H3_SOL_ATTN=1` runs its preset.
 #: LightX2V: at 6 s and 10 s VBench, the side-by-side look and the served audio are level with dense, text and image
 #: jobs.
 #: LightX2V's reference adapter: the same checks at 6 s and 10 s, reference and text jobs.
 SOL_DEFAULT_ON = {
     "10eros-max": get_num_frames(10),
-    "hyperflow": get_num_frames(6),
     "lightx2v": get_num_frames(10),
     "lightx2v-ref": get_num_frames(10),
 }
 
 #: The task a preset was measured on, where that is not t2va (text and image jobs): its default holds there only.
 SOL_PRESET_TASK = {"lightx2v-ref": "ref2va"}
-
-#: A longer limit for a preset's jobs with no keyframe. HyperFlow: at 10 s the served audio of text jobs is level with
-#: dense; image jobs lose 3 to 5 dB of their loud moments on 2 of 4 seeds, not yet judged by ear.
-SOL_DEFAULT_ON_TEXT = {"hyperflow": get_num_frames(10)}
 
 #: Clip lengths (frames) at which a preset's jobs with a keyframe keep one dense step when no switch is set.
 #: LightX2V at 6 s and 10 s: on first-and-last-frame jobs VBench and the side-by-side look stay level with dense and
@@ -189,11 +184,11 @@ SOL_DEFAULT_ON_REF = {
     EROS_MAX_V1_TURBO: {("reference", 4): get_num_frames(10)},
 }
 
-#: Jobs of a t2va pipeline whose default does not stop at its preset's clip length (`SOL_DEFAULT_ON`, or
-#: `SOL_DEFAULT_ON_TEXT`): per weights, the longest clip (frames) of a job kind (`sol_ref_job_kind`) and denoise step
-#: count that runs Sol-Attn with `H3_SOL_ATTN` unset, past the preset's length or short of it. An entry of 0 runs
-#: the job dense at every length. An entry is a quality verdict as in `SOL_DEFAULT_ON_REF`, of the whole schedule at
-#: full resolution: the steps a low-res first stage leaves do not count as that job.
+#: Jobs of a t2va pipeline whose default does not stop at its preset's clip length (`SOL_DEFAULT_ON`): per weights,
+#: the longest clip (frames) of a job kind (`sol_ref_job_kind`) and denoise step count that runs Sol-Attn with
+#: `H3_SOL_ATTN` unset, past the preset's length or short of it. An entry of 0 runs the job dense at every length. An
+#: entry is a quality verdict as in `SOL_DEFAULT_ON_REF`, of the whole schedule at full resolution: the steps a
+#: low-res first stage leaves do not count as that job.
 #: The 0.25 Mystic fuse's start-frame jobs at 4 steps, 15 s: at 768x1344 and at 1344x768, 3 seeds each, VBench, the
 #: background and the served audio stay level with dense; the clip renders in 16.40 s against 17.61 s, and in
 #: 15.27 s against 16.30 s. Its text jobs at 4 steps had 15 s the same way and now stop at 6 s: at 10 s, 1344x768, a
@@ -266,11 +261,11 @@ def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_o
     """The Sol-Attn schedule `env` asks for, or None for dense ring attention.
 
     `H3_SOL_ATTN=1` turns it on for every clip length and any other value is the off switch; unset, it is on only for
-    a pipeline whose `preset` is in `SOL_DEFAULT_ON` (and only with `default_on`), up to that entry's clip length, or
-    `SOL_DEFAULT_ON_TEXT`'s for a job with no keyframe. The schedule is the `SOL_PRESETS` entry of `preset`, the model
-    the pipeline reads from its files; `H3_SOL_TAU` and `H3_SOL_DENSE_STEPS` override their field and
-    `H3_SOL_POOLED=0` drops the pooled term. With neither `H3_SOL_ATTN` nor `H3_SOL_DENSE_STEPS` set, a job with a
-    keyframe keeps one dense step at the clip lengths in `SOL_ONE_DENSE_STEP_IMAGE`.
+    a pipeline whose `preset` is in `SOL_DEFAULT_ON` (and only with `default_on`), up to that entry's clip length.
+    The schedule is the `SOL_PRESETS` entry of `preset`, the model the pipeline reads from its files; `H3_SOL_TAU` and
+    `H3_SOL_DENSE_STEPS` override their field and `H3_SOL_POOLED=0` drops the pooled term. With neither `H3_SOL_ATTN`
+    nor `H3_SOL_DENSE_STEPS` set, a job with a keyframe keeps one dense step at the clip lengths in
+    `SOL_ONE_DENSE_STEP_IMAGE`.
     """
     by_default = default_on and "H3_SOL_ATTN" not in env and preset in SOL_DEFAULT_ON
     if not by_default and env.get("H3_SOL_ATTN") != "1":
@@ -281,7 +276,6 @@ def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_o
         tau=float(env.get("H3_SOL_TAU", base.tau)),
         dense_steps=int(env.get("H3_SOL_DENSE_STEPS", base.dense_steps)),
         max_frames=SOL_DEFAULT_ON[preset] if by_default else None,
-        max_frames_text=SOL_DEFAULT_ON_TEXT.get(preset, SOL_DEFAULT_ON[preset]) if by_default else None,
         one_dense_step_frames=SOL_ONE_DENSE_STEP_IMAGE.get(preset, ())
         if by_default and "H3_SOL_DENSE_STEPS" not in env
         else (),
