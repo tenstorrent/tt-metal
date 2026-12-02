@@ -24,6 +24,7 @@
 #include <tt-metalium/tensor_accessor_args.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
+#include <fmt/format.h>
 
 #include "../../common/moe_block_resources.hpp"
 #include "../../common/mesh_routing_1d.hpp"
@@ -603,6 +604,39 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
             inputs.arena_bytes,
             plan->accumulators_on_ports,
             plan->row_pieces);
+        if (const char* e = std::getenv("DS41_COMBINE_RELAY_LOG"); e != nullptr && std::string(e) == "1") {
+            // (P1D relay-hang hunting: where a hang's L1 dump finds the relay state; the arena's address is logged by
+            // the program factory)
+            std::string ports;
+            for (const auto& [key, core] : plan->port_core) {
+                const auto* dev = resources.mesh_device().get_device(
+                    tt::tt_metal::distributed::MeshCoordinate(key.chip.r, key.chip.c));
+                ports += fmt::format(
+                    "{}.{}:d{}:l{}=dev{}@{},{};",
+                    key.chip.r,
+                    key.chip.c,
+                    static_cast<int>(key.dir),
+                    key.link_index,
+                    dev ? dev->id() : -1,
+                    core.x,
+                    core.y);
+            }
+            log_info(
+                tt::LogOp,
+                "routed_experts_combine RELAYLOG misc_words_offset {} relay_credit_word {} relay_consumed_word {} "
+                "relay_fins_word {} "
+                "relay_rings_offset {} relay_depth {} relay_inputs_max {} slot_bytes {} rdesc_offset {} ports {}",
+                plan->state.misc_words_offset,
+                combine_formats::kMiscRelayCredit,
+                combine_formats::kMiscRelayConsumed,
+                combine_formats::kMiscRelayFins,
+                plan->relay_rings_offset,
+                plan->relay_depth,
+                plan->relay_inputs_max,
+                slot_bytes,
+                plan->row_slot.row_bytes + 32,
+                ports);
+        }
     }
 
     // device-derived

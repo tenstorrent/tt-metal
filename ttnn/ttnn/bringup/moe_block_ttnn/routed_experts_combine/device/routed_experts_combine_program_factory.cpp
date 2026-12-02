@@ -4,9 +4,11 @@
 
 #include "routed_experts_combine_program_factory.hpp"
 #include <tracy/Tracy.hpp>
+#include <tt-logger/tt-logger.hpp>
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <variant>
@@ -28,6 +30,14 @@ CombineBuffers buffers_of(const RoutedExpertsCombineInputs& t, const ttnn::Tenso
     CombineBuffers b;
     auto set = [&](CombineBuf k, tt::tt_metal::Buffer* p) { b.buf[static_cast<size_t>(k)] = p; };
     set(CombineBuf::Arena, t.flat.arena.buffer());
+    if (const char* e = std::getenv("DS41_COMBINE_RELAY_LOG");
+        e != nullptr && std::string(e) == "1") {  // (P1D relay-hang hunting)
+        log_info(
+            tt::LogOp,
+            "routed_experts_combine RELAYLOG arena_address {} arena_bytes {}",
+            t.flat.arena.buffer()->address(),
+            t.flat.arena.buffer()->size());
+    }
     set(CombineBuf::Plan, t.plan.buffer());
     set(CombineBuf::Table, t.table.buffer());
     set(CombineBuf::Out, out.buffer());

@@ -29,6 +29,9 @@ LAYERS = list(range(int(os.environ.get("PFAB_NLAYERS", "21"))))
 OUT = os.environ.get("PFAB_OUT", "/tmp")
 FAB = os.environ.get("BRINGUP_FABRIC", "spec")
 PROF = os.environ.get("PFAB_PROF", "none")  # none | device | rt
+LOOP = int(
+    os.environ.get("PFAB_LOOP", "0")
+)  # >0: then the PIPE pass that many more times, one PFAB_LOOP progress line each (relay-hang hunting)
 PIPE = int(
     os.environ.get("PFAB_PIPE", "0")
 )  # >0: also N consecutive chunks of one prompt, no syncs between (as the serve loop)
@@ -104,7 +107,9 @@ def test_pfab_time(mesh_device):
         print(f"PFAB_TIME_WALL {FAB} p{start} wall_ms {wall} runs {walls}", flush=True)
         if PIPE > 0:  # the serve loop's shape: chunk after chunk of one prompt, host runs ahead, one sync at the end
             ptoks = torch.randint(100, 120000, (PIPE * chunk,), generator=g, dtype=torch.int64)
-            for rep in range(2):  # rep 0 warms every chunk's programs; rep 1 timed
+            for rep in range(
+                2 + LOOP
+            ):  # rep 0 warms every chunk's programs; rep 1 timed; then LOOP more (each a request)
                 pst = model.new_state(start + PIPE * chunk)
                 model.sync()
                 tw = time.perf_counter()
@@ -122,7 +127,11 @@ def test_pfab_time(mesh_device):
                     model.free(h)
                     disp.append(round((time.perf_counter() - td) * 1e3, 1))
                 model.sync()
-                tot = (time.perf_counter() - tw) * 1e3
+                ms = (time.perf_counter() - tw) * 1e3
+                if rep < 2:
+                    tot = ms
+                else:
+                    print(f"PFAB_LOOP {rep - 1} of {LOOP} p{start} ms {ms:.1f}", flush=True)
                 pst.free()
             print(
                 f"PFAB_TIME_PIPE {FAB} p{start} chunks {PIPE} ms_per_chunk {tot / PIPE:.2f} host_dispatch_ms {disp}",
