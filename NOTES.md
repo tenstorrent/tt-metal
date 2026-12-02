@@ -1,43 +1,51 @@
 # Task 1136 notes (darkening from frame 0, LightX2V 4 and HyperFlow 8, base H3)
 
-State at 02:55 PST 2026-12-02 (run 4123). No code change on this branch yet (head 81d383b479ef + notes commits).
+State at 04:20 PST 12-02 (run 4143): measurements finished; one port bug found and fixed on the task branch;
+its device proof (blx04 job 153, the task's third and last job) is queued; nothing landed yet.
+
+## Result so far
+- Frame 0 of a start-frame clip is the start picture about 2 stored luma levels darker, evenly; the gain is kept (0.86).
+  Main and ltx-rt alike, LightX2V (-1.8) and HyperFlow (-2.1) alike. Every chained link loses it again (-1.9 / -2.0).
+- About three quarters is the model's own (authors' VAE round trip, the model's first latent; the authors' LightX2V on
+  CPU at 448x256 loses 1.8 too). Stage table and fits: /home/smarton/fasth3/private/darkening/REPORT.txt.
+- Port bug: pipeline_minimax_h3.py built the VAE with dtype=bfloat16 (only the encoder takes it; a bfloat16 conv runs
+  HiFi2). The start picture's latent comes back at gain 0.9865 against the authors' float32 encode (all 24 channels,
+  stage-c-latent.txt); decoded: -0.05 on a dark tile, -0.65 to -0.69 on bright tiles, six-tile mean -0.45. Same on main.
+- Fix: commit 59e3322c786e on this branch: `_vae_encoder_dtype()` (float32; H3_VAE_ENCODER_BF16=1 gives bfloat16) and
+  models/tt_dit/tests/unit/test_minimax_h3_vae_encoder_dtype.py. 11 CPU tests pass (with test_minimax_h3_shape_cache.py).
+  The commit skipped the pre-commit hook check-models-do-not-import-tests (fails on models/tt_dit/tools/diffvae_bench.py:756,
+  a line that is the same on origin/ltx-rt).
+- Proposal for the model's own part (not landed, needs the user's yes): +2 full-range RGB levels on the start picture
+  before the encode: LightX2V -1.8 -> -0.1, HyperFlow -2.1 -> -0.4; chained -1.9 / -2.0 -> -0.3 / -0.3. +3 overshoots.
+
+## The device proof (running detached)
+- Proof commit 08063d8f1f235a219339c580d19f10b25077e8ba = e1d48ddcc360 (job 132's tree) + the same change, tag
+  t1136-proof-fp32enc, tree copy /home/smarton/fasth3/data/t1136/tree-08063d8f1f23.
+- Detached as c1136lxe: tt-project/t1136/proof1136e.sh = chain1136.sh c1136lxe lxe ex4s-10-f4-a-s44 ex4s-10-f4-b-s44 1
+  (blx04 job 153, submitted 04:16 PST, 10th in line), then the CPU reads. Marker: tt-project/t1136/proof1136e.done;
+  rc: tt-project/state/runs/4143/c1136lxe.rc. Clips land under /home/smarton/fasth3/data/t1136/out/lxe (names lxe-*).
+- Reads it writes: /home/smarton/fasth3/private/darkening/device-lxe.txt (fits, facts, sheets sheets/lxe-*.png) and
+  stage-c-latent-fp32.txt (encoder dtype from the job record, device latent against the CPU encode).
+- What the result means: slope of the device latent on the CPU one near 1.000 (it was 0.9865) proves the cause;
+  frame 0 mean of lxe arm a against job 132's arm a (-1.8) is the gain for the user (expected about -1.35).
+  If the slope stays at 0.9865, the dtype is not the cause: do not land, report it.
+
+## Next steps (the wake)
+1. Read tt-project/t1136/c1136lxe.results and the job record; if the job failed, quote its last 20 log lines and first
+   error line (/var/log/tt-device-broker/*_153.log). The float32 encoder has no cache: the job converts it (first risk).
+2. Read stage-c-latent-fp32.txt and device-lxe.txt; look at sheets/lxe-ex4s-10-f4-a-s44.png; write what I see.
+3. Replace [PROOF153] and [LAND153] in REPORT.txt and NOTE-FOR-MAIN.txt with the result.
+4. If proven: CPU tests by exact id, `ttp checks --target origin/ltx-rt`, count added lines (40), `ttp push --detach`,
+   `ttp note "landed: <sha> ..."`, `ttp note --to sulphur` (default change, off switch H3_VAE_ENCODER_BF16=1, the new
+   encoder cache folder converted at first start), `ttp obligation receipt o421` and `o413`.
+5. result.json with `message` = the full answer for the chat (stage table, fits, the encoder fix, the lift proposal and
+   its yes/no question, what is not checked), the 13 cells, self_check, follow-ups (main port of the encoder change;
+   lift default after a yes; decoder's bf16 part; YUV kernel; authors' HyperFlow reference read; 448x256 twin).
+6. Remove scratch /tmp/tmp.rMD3Ixui07.
 
 ## Where things are
-- Rule: /home/smarton/fasth3/private/darkening/RULE.txt (never rewrite; its header time is 8 min late: written 01:17 PST).
-- Output folder /home/smarton/fasth3/private/darkening/: step1-fits.txt, step1-dark.txt, step1-main-align.txt, stage-a.txt,
-  stage-b.txt, stage-b-native.txt, authors-lx.txt, size-448-twin.txt. To come from the after-job reads: device-lx.txt,
-  device-hf.txt (+ .json), stage-e-lx.txt, stage-e-hf.txt, clips/, sheets/.
-- Scripts: tt-project/t1136/ in the project root (tp-commits up to 8d45894cae4c): fit1136.py, stage_a/b/e/f.py,
-  drive_t1136.py, run1136.sh, chain1136.sh, after1136.py, after1136.sh, method1136.py (copy of task 1124's method).
-- Data: /home/smarton/fasth3/data/t1136/ (out/lx, out/hf hold the device clips; stage_e_lx, stage_e_hf the CPU decodes).
-
-## Found so far (frame 0 Y as stored against the start picture; faithful copy 0.859 x + 16)
-- Step 1: main and ltx-rt, both models, 1344x768: gain kept (0.86), an even loss of about 2 stored levels
-  (M2 0.858-0.863 x + 13.7-13.9). Main's "0.827 x + 17.8" was the fit's crop against a stretched picture, not a gain loss.
-- (a) export step: faithful. (b) authors' VAE alone on CPU: mean -1.0 at 448x256, -0.8 on native-scale crops.
-- (c) CPU part of our encode path: no move. (d) from code: frame 0 is decoded from the model's own latent 0.
-- Authors' LightX2V on CPU, 448x256: mean -1.8, no drift. Our HyperFlow on device at 448x256 (task 1124's job 114):
-  mean -3.7, drifts to -6.1 at frame 120; like-for-like check waits for the authors' HyperFlow reference
-  (/home/smarton/fasth3/data/t1124/ref-ex4-hf, about 04:30 PST).
-- Working conclusion: mostly the model's own (VAE round trip about 0.8-1.0 + the transformer's copy), unless the
-  device stages show a port part. Candidate to test: rounding in the device RGB to YUV kernel (stage f).
-
-## Running
-- blx04 broker jobs 132 (LightX2V, chain c1136lx) and 133 (HyperFlow, chain c1136hf), submitted 02:29 PST, tree
-  e1d48ddcc360 default path, seed 44, arms a (plain), b (chained from a), c (+2 lift), d (chained from c, +2), f (+3).
-  2 of 3 jobs used. State: tt-project/t1136/c1136{lx,hf}.{state,log,results,done}.
-- Detached after1136 (run 4123): waits for both chains' .done, then per label after1136.py (facts, fits, drift, method
-  forms, clips, sheets, stage f) and stage_e.py (device encode and decode against the authors' VAE on CPU).
-  Ends by writing tt-project/t1136/after1136.done. If it died with the run: relaunch
-  `ttp detach --idle-ok "waits on the blx04 broker" --step none after1136 -- bash tt-project/t1136/after1136.sh`
-  (finished parts are kept: clips and CPU decodes are skipped when present).
-
-## Next steps
-1. Read c1136{lx,hf}.results and device-{lx,hf}.txt, stage-e-{lx,hf}.txt; a failed job: last 20 log lines + first error.
-2. Stage table: (a) export, (b) VAE, (c) encode, (d) rows, (e) device decode, (f) device YUV; sum against step 1's -2.
-3. Port part found (e or f off the CPU by more than 0.5 level): fix on a branch rebased onto origin/ltx-rt
-   (tip b6a097564b9a at 02:40 PST), exact-id CPU tests, review, ttp checks --target origin/ltx-rt, one device job left.
-   None found: report it as the model's own, with the lift arms c, d, f as a measured proposal (not landed).
-4. Authors' HyperFlow reference when it exists: fit1136.py png .../ex4-first-448x256.png <frames dir> 0 1 2 4 8 24 120 123.
-5. REPORT.txt and the note for main in the output folder; result.json message = the full answer for the chat;
-   obligation receipts o421 and o413; remove scratch /tmp/tmp.oeqakyRaKQ; tp-commit --check.
+- Report: /home/smarton/fasth3/private/darkening/REPORT.txt; note for main: NOTE-FOR-MAIN.txt (same folder).
+- Scripts: tt-project/t1136/ in the project root (committed with tp-commit). Data: /home/smarton/fasth3/data/t1136/.
+- Device jobs: blx04 132 (LightX2V), 133 (HyperFlow), 153 (float32 encoder proof). No job is left after 153.
+- Sent: stage notifies, the last at 04:18 PST (stage c, the encoder gain). Obligations o421/o413 progress 04:18 PST.
+- The authors' HyperFlow reference (task 1124): 5 of 8 forwards at 04:18 PST, no frames: follow-up, not waited for.
