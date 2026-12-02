@@ -90,13 +90,15 @@ timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --
   --timeout=$((left - 15)) "$DRV" -k test_t1124 2>&1 | tee run.last.log | tee -a run.log
 prc=${PIPESTATUS[0]}
 rm -f $DRV
-if [ $prc = 0 ] && grep -aqE '(^|[^0-9])1 passed' run.last.log && ! grep -aqE '[0-9]+ (failed|error|skipped)' run.last.log; then
+# pytest's own summary line only: the loader's log says "0 failed" on a clean load (job 114 was read as failed by it)
+SUM=$(grep -aE '^=+ .* in [0-9.]+s' run.last.log | tail -1)
+if [ $prc = 0 ] && echo "$SUM" | grep -qE '(^|[^0-9])1 passed' && ! echo "$SUM" | grep -qE '[0-9]+ (failed|errors?|skipped)'; then
   if [ -e $O/done ]; then echo "T1124 $LABEL: ok"; exit 0; fi
   echo "T1124 $LABEL: the test passed but the plan is not all kept ($(cat $O/stopped 2>/dev/null)): resumable"; exit 7
 fi
 # pytest's own timeout cutting the one test is out of time too (task 1108, job 007: cut while kernels compiled; what a
 # job compiles stays in the JIT cache, so the next job goes on from there)
-cut=0; grep -aqE 'Failed: Timeout \(>[0-9.]+s\) from pytest-timeout' run.last.log && grep -aqE '(^|[^0-9])1 failed' run.last.log && ! grep -aqE '[0-9]+ error' run.last.log && cut=1
+cut=0; grep -aqE 'Failed: Timeout \(>[0-9.]+s\) from pytest-timeout' run.last.log && echo "$SUM" | grep -qE '(^|[^0-9])1 failed' && ! echo "$SUM" | grep -qE '[0-9]+ errors?' && cut=1
 if [ $cut = 1 ] || [ $prc = 124 ] || [ $prc = 130 ] || [ $prc = 143 ]; then
   echo "T1124 $LABEL: stopped by the clock or a signal (rc $prc, cut by pytest's timeout $cut): resumable"; exit 7
 fi

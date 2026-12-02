@@ -16,11 +16,12 @@ one() {  # <name> <label> <plan> <optional plan>
   case ${rc:-1} in 1 | 99 | 13) bad="$bad $tree" ;; esac
   [ "${rc:-1}" != 99 ] || { echo "device fault: nothing more is submitted"; exit 9; }
 }
-one tw-hfs hf.s "$HF" -
-one tw-hfd hf.d "$HFD" -
+# tw-hfs (hf.s) is kept: blx04 job 114, 3 clips (its exit 6 was run1124.sh's own pass check, since fixed).
+# Order since 01:55 PST 12-02: main's LightX2V job 127 is already in line and is taken up again, then HyperFlow first.
 one tw-lxe lx.e "$LX" "$LXO"
+one tw-hfd hf.d "$HFD" -
+one tw-hfe hf.e "$HFD" -
 one tw-lxs lx.s "$LX" "$LXO"
 one tw-lxd lx.d "$LX" "$LXO"
-one tw-hfe hf.e "$HFD" -
 [ -z "$bad" ] || { echo "failed trees:$bad"; exit 1; }
 echo "all labels done"

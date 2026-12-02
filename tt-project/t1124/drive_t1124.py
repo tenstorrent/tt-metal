@@ -267,7 +267,8 @@ def _render(pipeline, c, req):
     if MAIN:
         pattern, lofi = "d" * len(steps), None
     else:
-        pattern = "".join("d" if x else "s" for x in dense[-len(steps):]) if dense else ("d" * len(steps) if schedule == "None" else "unknown")
+        # no Sol schedule: the dense ring ran every forward (the dense-step hook answers False there, as it has no schedule)
+        pattern = "d" * len(steps) if schedule == "None" else "".join("d" if x else "s" for x in dense[-len(steps):]) if dense else "unknown"
         try:
             lofi = bool(pipeline._ring_matmul_lofi("image" if c["image"] else "text", pm.video_latent_num_frames(c["frames"])))
         except Exception as e:  # noqa: BLE001
