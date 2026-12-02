@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
+from loguru import logger
 
 import ttnn
 from models.experimental.deepseek_v41_flash.tt.config import dequantized
@@ -45,6 +46,9 @@ from models.experimental.deepseek_v4_flash.tt.weight_cache import WeightCache, _
 from models.experimental.deepseek_v4_flash.tt.weight_loader import DeepseekV4WeightLoader
 
 SDPA_CHUNK = 128
+# The ViT attention's K chunk: half the q chunk keeps its circular buffers under the L1 the decode stage holds by
+# the time the vision traces are captured (the last allocations of startup, below every block-verify buffer).
+SDPA_K_CHUNK = SDPA_CHUNK // 2
 # Padded patch counts of the ViT and token counts of the aligner: a few shapes instead of every
 # multiple of the chunk, so ``warmup`` can compile every ViT program at startup. Past the last
 # bucket the length rounds up to a multiple of the chunk (or tile), which only the eager path takes:
@@ -242,7 +246,12 @@ def _over_sockets(dispatch, sockets: list, data: torch.Tensor, read=None) -> Non
         jobs.append((socket.read_tensor, out.view(torch.int16) if out.dtype == torch.bfloat16 else out))
     with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="image-sockets") as pool:
         pending = [pool.submit(job, t) for job, t in jobs]
-        dispatch()
+        try:
+            dispatch()
+        except Exception:
+            # The socket transfers wait on programs that never ran, so the pool's exit never returns: say why now.
+            logger.exception("image socket dispatch failed; its socket transfers will not finish")
+            raise
         for job in pending:
             job.result()
 
@@ -600,7 +609,7 @@ class DeepSeekV41Vision:
             program_config=ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=self.device.compute_with_storage_grid_size(),
                 q_chunk_size=SDPA_CHUNK,
-                k_chunk_size=SDPA_CHUNK,
+                k_chunk_size=SDPA_K_CHUNK,
                 exp_approx_mode=False,
             ),
             compute_kernel_config=self.sdpa_config,
