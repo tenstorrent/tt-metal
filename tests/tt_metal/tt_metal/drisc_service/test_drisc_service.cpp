@@ -294,5 +294,38 @@ TEST_F(DriscService, KernelServesSlotCommands) {
     EXPECT_TRUE(problem.empty()) << problem;
 }
 
+// A request whose client has already written DETACH, as when a client dies while the kernel boots, is never attached:
+// the kernel writes neither its ack nor its control page, and stops.
+TEST_F(DriscService, KernelSkipsAttachAlreadyDetached) {
+    const Seat seat = device().seats(0)[0];
+    const std::optional<internal::drisc_service::SeatLock> lock =
+        internal::drisc_service::SeatLock::try_acquire_client(seat.id);
+    ASSERT_TRUE(lock.has_value() && lock->sole()) << "bank 0's NoC0 seat is in use";
+    const DriscCore core = device().core(seat);
+    core.force_stop();
+
+    const tt::umd::CoreCoord tensix = device().soc->get_cores(tt::CoreType::TENSIX, tt::CoordSystem::TRANSLATED).at(0);
+    constexpr uint64_t page_addr = MEM_L1_SIZE / 2;
+    constexpr uint32_t poison = 0xA5A5A5A5;
+    abi::ControlPage page{.done_count = poison, .heartbeat = poison};
+    device().umd.write_to_device(&page, sizeof(page), chip_id, tensix, page_addr);
+
+    constexpr uint32_t slot = 0;
+    constexpr uint32_t gen = 1;
+    abi::L1CommandBlock block{};
+    block.slots[slot].control_page = abi::NocEndpoint{page_addr, abi::noc_xy(tensix.x, tensix.y)};
+    block.slots[slot].request = abi::slot_word(abi::SLOT_ATTACH, gen);
+    block.slots[slot].exit_mailbox = abi::slot_word(abi::SLOT_DETACH, gen);
+    launch(device(), seat, block);
+
+    const std::string problem = check_stopped(device(), seat);
+    EXPECT_TRUE(problem.empty()) << problem;
+    EXPECT_EQ(core.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(slot)), 0u)
+        << "the kernel answered a request whose client had left";
+    device().umd.read_from_device(&page, chip_id, tensix, page_addr, sizeof(page));
+    EXPECT_EQ(page.done_count, poison) << "the kernel published to the control page of a client that had left";
+    EXPECT_EQ(page.heartbeat, poison) << "the kernel published to the control page of a client that had left";
+}
+
 }  // namespace
 }  // namespace tt::tt_metal

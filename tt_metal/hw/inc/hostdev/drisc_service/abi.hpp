@@ -163,7 +163,8 @@ struct ServiceHeader {
 
 // One client's slot. The host fills control_page and doorbell, then writes
 // request = ATTACH|gen. The kernel attaches when request is an ATTACH whose
-// gen differs from ack's, and answers ack = request. A client leaving cleanly
+// gen differs from ack's and exit_mailbox holds no DETACH of that gen, and
+// answers ack = request. A client leaving cleanly
 // writes exit_mailbox = DETACH|gen; when its ExitWrite fd closes, on a clean exit
 // or a crash, the KMD writes the same. The kernel then stops carving the client's
 // commands, lets its started reads and CMD_LOCAL copies finish, issues none of its

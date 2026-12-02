@@ -408,18 +408,19 @@ FORCE_INLINE void issue_writes(TransactionRing& txn_ring, DmaInFlight& dma, uint
     }
 }
 
-// Attach slot s if its request is an ATTACH the kernel has not answered yet.
+// Attach slot s if its request is an ATTACH the kernel has not answered yet, from a client that has not left.
 // The host zeroed the doorbell and filled the control page before writing the
 // request.
 bool try_attach(uint32_t s) {
     volatile abi::ClientSlot& slot = command_block->slots[s];
     const uint32_t request = slot.request;
-    if (abi::slot_word_type(request) != abi::SLOT_ATTACH ||
-        abi::slot_word_gen(request) == abi::slot_word_gen(slot.ack)) {
+    const uint32_t gen = abi::slot_word_gen(request);
+    if (abi::slot_word_type(request) != abi::SLOT_ATTACH || gen == abi::slot_word_gen(slot.ack) ||
+        slot.exit_mailbox == abi::slot_word(abi::SLOT_DETACH, gen)) {
         return false;
     }
     Client& client = clients[s];
-    client.gen = abi::slot_word_gen(request);
+    client.gen = gen;
     client.accepted = 0;
     client.completed = 0;
     client.control_page.local_addr = slot.control_page.local_addr;
