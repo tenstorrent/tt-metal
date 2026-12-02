@@ -1,9 +1,9 @@
 # Task 1135 notes (adapter merge on base H3)
 
-Written 2026-12-02 01:40 PST by run 4117, updated 02:45 PST by run 4135 and 06:25 PST by run 4170. No code change:
+Written 2026-12-02 01:40 PST by run 4117, updated 02:45 PST by run 4135 and 06:20 PST by run 4170. No code change:
 this branch equals origin/ltx-rt plus this file.
 
-## Where things are (06:25 PST)
+## Where things are (06:20 PST)
 - Results: `/home/smarton/fasth3/private/adapter-merge/` (ledger #6943). Never rewrite NOISE-LEVEL.txt, RULE.txt,
   RULE-ex4.txt or RULE-ex4lx.txt.
 - Scripts: `tt-project/t1135/` in the project root (last tp-commits 1a128016dc6d, 67ab08fcff35).
