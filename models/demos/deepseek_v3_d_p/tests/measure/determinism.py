@@ -170,7 +170,8 @@ def _tensors(output):
 
 def _snapshot(device, tensor):
     """A copy of `tensor` in DRAM: with its spec when it is in DRAM already (ttnn.clone cannot copy an ND-sharded
-    tensor, such as a KV cache), DRAM interleaved when it is in L1, where 2 * _RUNS + 1 copies may not fit."""
+    tensor, such as a KV cache), DRAM interleaved when it is in L1, where _RUNS + 1 copies (the reference and the replay copies) may not fit.
+    """
     spec = tensor.spec
     if tensor.memory_config().buffer_type != ttnn.BufferType.DRAM:
         spec = ttnn.TensorSpec(tensor.shape, tensor.dtype, tensor.layout, ttnn.BufferType.DRAM, tensor.tile)

@@ -406,32 +406,37 @@ def test_prepare_chunk_recurrence_contract_and_accuracy(
         ttnn.deallocate(output)
 
 
-@pytest.mark.parametrize(
-    "case",
-    [_UNIT_TEST_CASE, _PRODUCTION_CASE, _WIDE_KEY_CASE, None],
-    ids=lambda case: case.case_id if case else "correlated-keys",
-)
-def test_prepare_chunk_recurrence_is_deterministic(device: ttnn.Device, case: _TestCase | None) -> None:
-    """The contract test's cases at the production output mask and compute config, and the correlated-keys stress
-    inputs at the defaults."""
-    if case is None:
-        host_inputs = _t_inv_numerical_stress_inputs()
-        num_heads, options = host_inputs[-1].shape[0], {}
-    else:
-        host_inputs = _case_host_inputs(case, seed=52797)
-        num_heads = case.num_heads
-        options = dict(
+def _correlated_keys_inputs() -> tuple[tuple[torch.Tensor, ...], int]:
+    host_inputs = _t_inv_numerical_stress_inputs()
+    return host_inputs, host_inputs[-1].shape[0]
+
+
+# Per case: (host inputs and head count, whether it runs at the production output mask and compute config). The
+# contract test's cases run as there; the correlated-keys stress inputs at the defaults, as their accuracy test.
+_DETERMINISM_CASES = {
+    **{
+        case.case_id: (lambda case=case: (_case_host_inputs(case, seed=52797), case.num_heads), True)
+        for case in (_UNIT_TEST_CASE, _PRODUCTION_CASE, _WIDE_KEY_CASE)
+    },
+    "correlated-keys": (_correlated_keys_inputs, False),
+}
+
+
+@pytest.mark.parametrize("case", list(_DETERMINISM_CASES))
+def test_prepare_chunk_recurrence_is_deterministic(device: ttnn.Device, case: str) -> None:
+    host_and_heads, production = _DETERMINISM_CASES[case]
+    host_inputs, num_heads = host_and_heads()
+    options = (
+        dict(
             output_bf16_mask=_PRODUCTION_OUTPUT_BF16_MASK,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             compute_kernel_config=_production_compute_config(device),
         )
-    inputs = _device_inputs(host_inputs, device)
-    assert_deterministic(
-        device,
-        lambda: tuple(_run(inputs, num_heads, **options)),
-        name=case.case_id if case else "correlated keys",
-        outputs=OUTPUT_NAMES,
+        if production
+        else {}
     )
+    inputs = _device_inputs(host_inputs, device)
+    assert_deterministic(device, lambda: tuple(_run(inputs, num_heads, **options)), name=case, outputs=OUTPUT_NAMES)
 
 
 def test_prepare_chunk_recurrence_t_inv_is_stable_for_correlated_keys(device: ttnn.Device) -> None:

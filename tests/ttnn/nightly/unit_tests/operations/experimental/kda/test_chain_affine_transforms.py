@@ -236,17 +236,19 @@ def test_chain_affine_transforms_shape_accuracy(
         )
 
 
-# Input seeds of the small case: the accuracy test's, and the contract test's (the helper's default).
-@pytest.mark.parametrize("seed", [1441, 914], ids=["seed-1441", "contract-seed-914"])
-def test_chain_affine_transforms_is_deterministic(zero_actual_start, device: ttnn.Device, seed: int) -> None:
-    case = _SMALL_CASE
-    transforms_tt, initial_tt = _device_inputs(
-        *_host_inputs(case.batch_heads, case.key_dim, case.value_dim, seed=seed), device
-    )
+# Input seed of the small case per case: the accuracy test's, and the contract test's (the helper's default).
+_DETERMINISM_CASES = {"seed-1441": 1441, "contract-seed-914": 914}
+
+
+@pytest.mark.parametrize("case", list(_DETERMINISM_CASES))
+def test_chain_affine_transforms_is_deterministic(zero_actual_start, device: ttnn.Device, case: str) -> None:
+    small = _SMALL_CASE
+    host = _host_inputs(small.batch_heads, small.key_dim, small.value_dim, seed=_DETERMINISM_CASES[case])
+    transforms_tt, initial_tt = _device_inputs(*host, device)
     assert_deterministic(
         device,
         lambda: _run(transforms_tt, initial_tt, actual_start=zero_actual_start),
-        name=f"chained seed {seed}",
+        name=f"chained {case}",
         outputs=["entry", "final"],
     )
 
