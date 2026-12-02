@@ -776,7 +776,12 @@ std::vector<Tensor> topk(
         output_tensors,
         k,
         prefetcher_signal_addr);
-    const auto* signaled_index_buffer = output_index_tensor.buffer();
+    // With a signal, the indices the device op wrote stay allocated until the check below, so no buffer that
+    // post-processing allocates can take their address.
+    std::optional<Tensor> signaled_indices;
+    if (prefetcher_signal_addr.has_value()) {
+        signaled_indices = output_index_tensor;
+    }
 
     // Package results into vector format expected by post-processing
     std::vector<Tensor> output_tensor_vec;
@@ -803,10 +808,15 @@ std::vector<Tensor> topk(
             input_memory_config);
 
     // The signal promises the returned indices: the checks above keep post-processing to views of the buffer the
-    // device op wrote.
-    TT_FATAL(
-        !prefetcher_signal_addr.has_value() || post_transform_output_tensors.at(1).buffer() == signaled_index_buffer,
-        "TopK prefetcher_signal_id: post-processing rewrote the indices after the device op signaled");
+    // device op wrote. A view (the reshape back to rank 2 or 3) is a new Buffer object at the same address, so
+    // compare where the indices live rather than which Buffer holds them.
+    if (signaled_indices.has_value()) {
+        const auto* returned = post_transform_output_tensors.at(1).buffer();
+        const auto* signaled = signaled_indices->buffer();
+        TT_FATAL(
+            returned->address() == signaled->address() && returned->buffer_type() == signaled->buffer_type(),
+            "TopK prefetcher_signal_id: post-processing rewrote the indices after the device op signaled");
+    }
 
     // Check if padding or dtype conversion changed buffer address
     if (preallocated_output_tensors.has_value()) {
