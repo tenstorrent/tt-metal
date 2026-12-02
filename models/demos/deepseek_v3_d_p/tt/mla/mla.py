@@ -781,6 +781,14 @@ class ttMLA:
                     shard, dim=1, cluster_axis=self.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG
                 )
                 ttnn.deallocate(shard)
+            if self._early_q_local:
+                # Every head's q_b_proj (gathered once, at load): q is projected from this rank's own q_a rows, so
+                # neither the q_a all-gather nor the all-to-all heads -> sequence runs before sparse attention.
+                shard = self.q_b_proj_weight
+                self.q_b_proj_weight = ttnn.all_gather(
+                    shard, dim=-1, cluster_axis=self.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG
+                )
+                ttnn.deallocate(shard)
             self.o_proj_weight = weights["o_proj"]
             if self._use_gate:
                 self.g_proj_weight = weights["g_proj"]
@@ -1721,6 +1729,48 @@ class ttMLA:
         qk_nope + qk_rope wide instead of 576; RoPE writes it row-major for sparse_sdpa. Needs wkv_b1 replicated."""
         return ttMLA.replicates_wkv_b1(self.config, self.tp_factor, self._has_indexer)
 
+    @property
+    def _early_q_local(self) -> bool:
+        """Opt-in (MLA_EARLY_Q_LOCAL=1) on the early-Q path: q_b_proj holds every head (gathered once, at load) and
+        projects this TP rank's own normalized q_a rows, giving the sequence-sharded q the q_a all-gather + q_b_proj +
+        all-to-all heads -> sequence give, bit for bit (same K blocking, compute config and output dtype)."""
+        return (
+            os.environ.get("MLA_EARLY_Q_LOCAL") == "1"
+            and self._early_q_reshard
+            and not self.kv_only
+            and not self._merge_qkv_a
+            and self._llama4_beta is None
+        )
+
+    def _q_stem_local_rows(self, qr_local, rope_tensors, kv_actual_isl, seq_len_local, metadata):
+        """_q_stem for _early_q_local: q_b_proj over every head of this rank's [1, 1, S/(sp*tp), q_lora_rank] rows,
+        then the head split / wkv_b1 / RoPE of _q_stem_seq_sharded. The tuned head-sharded q_b_proj keeps its K
+        blocking (in0_block_w), compute config and output dtype; only the tiling is refitted to these rows."""
+        kwargs = self._get_mm_kwargs("q_b_proj", seq_len_local)
+        rows = qr_local.shape[2]
+        n = self.q_b_proj_weight.shape[-1]
+        q_stem_mem = l1_if_fits((1, 1, rows, n), 2, 16 << 20)
+        config = kwargs.get("program_config")
+        if config is not None:
+            grid = config.compute_with_storage_grid_size
+            m_tiles, n_tiles = rows // ttnn.TILE_SIZE, n // ttnn.TILE_SIZE
+            per_core_n = -(-n_tiles // (grid.x * grid.y))
+            kwargs["program_config"] = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+                compute_with_storage_grid_size=grid,
+                in0_block_w=config.in0_block_w,
+                out_subblock_h=1,
+                out_subblock_w=max(w for w in range(1, 9) if per_core_n % w == 0),
+                per_core_M=m_tiles,
+                per_core_N=per_core_n,
+                fuse_batch=True,
+                fused_activation=None,
+                mcast_in0=True,
+            )
+        kwargs["memory_config"] = q_stem_mem
+        q_seq = ttnn.linear(qr_local, self.q_b_proj_weight, **kwargs)
+        ttnn.deallocate(qr_local)
+        return self._q_heads_seq_sharded(q_seq, q_stem_mem, rope_tensors, kv_actual_isl, seq_len_local, metadata)
+
     def _q_stem_seq_sharded(self, tt_q, rope_tensors, kv_actual_isl, seq_len_local, metadata):
         """_q_stem after q_b_proj, for _early_q_reshard: one all-to-all heads -> sequence on the projected rows, the
         head split over all heads, wkv_b1 over all heads on this chip's 1/tp of the rows, then RoPE with the
@@ -1737,6 +1787,10 @@ class ttMLA:
             cluster_axis=self.tp_axis,
         )
         ttnn.deallocate(tt_q)
+        return self._q_heads_seq_sharded(q_seq, q_stem_mem, rope_tensors, kv_actual_isl, seq_len_local, metadata)
+
+    def _q_heads_seq_sharded(self, q_seq, q_stem_mem, rope_tensors, kv_actual_isl, seq_len_local, metadata):
+        """[1, 1, S/(sp*tp), H*qk] sequence-sharded q_b_proj output -> head split, wkv_b1, RoPE: [1, H, S/(sp*tp), 576]."""
         nope_seq, rope_seq = ttnn.experimental.nlp_create_q_heads_split(
             q_seq,
             num_heads=self.num_heads,
@@ -2343,12 +2397,21 @@ class ttMLA:
                 **indexer_qr_kwargs,
             )
 
-        if qr_local is not None:
-            qr = self._gather_tp_rows(qr_local, seq_len_local)
-            ttnn.deallocate(qr_local)
-        tt_q = self._q_stem(
-            qr, rope_tensors, kv_actual_isl, seq_len_local, metadata=metadata, qr_borrowed=self._is_q_gather_buffer(qr)
-        )
+        if self._early_q_local:
+            assert qr_local is not None, "early-Q local rows need the q_a row reduce-scatter (_q_a_rows_for_indexer)"
+            tt_q = self._q_stem_local_rows(qr_local, rope_tensors, kv_actual_isl, seq_len_local, metadata)
+        else:
+            if qr_local is not None:
+                qr = self._gather_tp_rows(qr_local, seq_len_local)
+                ttnn.deallocate(qr_local)
+            tt_q = self._q_stem(
+                qr,
+                rope_tensors,
+                kv_actual_isl,
+                seq_len_local,
+                metadata=metadata,
+                qr_borrowed=self._is_q_gather_buffer(qr),
+            )
         tt_kvpe, tt_kv_nope, kv_intermediates = self._kv_stem(
             hidden_states,
             rope_tensors,
