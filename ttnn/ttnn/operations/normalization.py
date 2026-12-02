@@ -469,8 +469,9 @@ def dram_group_norm_params_from_torch(
     """
     Create group norm parameters from torch in row major layout. It currently supports sharding along 1 mesh dimension. Sharding along 2 dimensions to be added as needed.
 
-    Deprecated: the parameters come back in the native op's per-core packed layout, which ttnn.group_norm refuses
-    (it takes plain (1, 1, 1, C) weight and bias), and the mask is ignored. Removed after the deprecation period.
+    Deprecated: the parameters come back in the native op's per-core packed layout, which ttnn.group_norm unpacks
+    with extra device ops on every call (it takes plain (1, 1, 1, C) weight and bias), and the mask is ignored.
+    Removed after the deprecation period.
 
     Args:
         torch_params: List[torch.Tensor] or torch.Tensor. This is weight and or bias for the affine transformation.
@@ -491,8 +492,8 @@ def dram_group_norm_params_from_torch(
 
     _warn_group_norm_helper_deprecated(
         "dram_group_norm_params_from_torch",
-        "it returns per-core packed parameters, which ttnn.group_norm refuses; pass plain (1, 1, 1, C) "
-        "weight and bias",
+        "it returns per-core packed parameters, which ttnn.group_norm unpacks on every call; pass plain "
+        "(1, 1, 1, C) weight and bias",
     )
     assert core_grid or device, "Either core_grid or device must be provided to determine virtual columns"
     assert (
