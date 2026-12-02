@@ -673,9 +673,10 @@ TEST_F(DriscService, CopiesOnBothSeatsOfTwoBanks) {
 // every seat is idle and every copy has landed.
 TEST_F(DriscService, ClientDrainWaitsForEverySeat) {
     constexpr uint32_t copy_size = 1 << 20;
+    const std::vector<uint32_t> banks{0, last_bank()};
+    HostMemory host(device(), 2 * banks.size() * copy_size);
     std::optional<Client> client;
-    attach(client, {0, last_bank()});
-    HostMemory host(device(), 2 * client->banks().size() * copy_size);
+    attach(client, banks);
     const auto src = [](uint32_t noc) { return dram_test_offset + noc * copy_size; };
     std::vector<uint64_t> nonces;
     for (const uint32_t bank : client->banks()) {
@@ -1086,13 +1087,13 @@ TEST_F(DriscService, Tickets) {
 // A DETACH with commands in flight frees the slot only once the kernel is done with them, and after that the kernel
 // never writes the client's host memory again: the window in which the KMD unpins a dead client's pages.
 TEST_F(DriscService, DetachWithWorkInFlight) {
+    HostMemory host(device(), slot_size);
+    std::memset(host.at(0), 0xA5, slot_size);
     std::optional<Client> client;
     attach(client, {0});
     SeatClient& seat = client->seat(0, 0);
     constexpr uint32_t big = 64 << 20;
     ASSERT_TRUE(seat.issue({client->dram(0, 3ull << 30), client->dram(0, (3ull << 30) + big), big}));
-    HostMemory host(device(), slot_size);
-    std::memset(host.at(0), 0xA5, slot_size);
     ASSERT_TRUE(seat.issue({client->dram(0, dram_test_offset), client->host(host.device_addr(0)), slot_size}));
 
     const DriscCore core = device().core(seat_of(seat));
