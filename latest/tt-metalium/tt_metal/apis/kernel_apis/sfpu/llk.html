@@ -1318,10 +1318,9 @@ example:</p>
 </pre></div>
 </div>
 <p>loads dst_reg[0] and dst_reg[1] into temporary LREGs (as expected).</p>
-<p>The compiler cannot spill registers (there is no hardware mechanism to
-do so).  Exceeding the number of registers available will result in
-the cryptic: <code class="docutils literal notranslate"><span class="pre">error:</span> <span class="pre">cannot</span> <span class="pre">store</span> <span class="pre">SFPU</span> <span class="pre">register</span> <span class="pre">(register</span> <span class="pre">spill?)</span> <span class="pre">-</span>
-<span class="pre">exiting!</span></code> without a line number.</p>
+<p>The compiler does not spill registers (there is no hardware mechanism to
+do so).  Exceeding the number of registers available results in:
+<code class="docutils literal notranslate"><span class="pre">error:</span> <span class="pre">there</span> <span class="pre">are</span> <span class="pre">too</span> <span class="pre">few</span> <span class="pre">lregs</span> <span class="pre">to</span> <span class="pre">hold</span> <span class="pre">live</span> <span class="pre">values</span></code>.</p>
 <p>The compiler does a reasonable job with lifetime analysis when assigning
 variables to registers.  Reloading or recalculating results helps the compiler
 free up and reuse registers and is a good way to correct a spilling error.</p>
@@ -1431,7 +1430,7 @@ Assigning LRegs above).</p>
 </h3>
 <p>The compiler does not implement register spilling.  Since there are only 8 general purpose
 LRegs, running out of registers is not an uncommon occurrence.  If you see the
-following: <code class="docutils literal notranslate"><span class="pre">error:</span> <span class="pre">cannot</span> <span class="pre">store</span> <span class="pre">SFPU</span> <span class="pre">register</span> <span class="pre">(register</span> <span class="pre">spill?)</span> <span class="pre">-</span> <span class="pre">exiting!</span></code>
+following: <code class="docutils literal notranslate"><span class="pre">error:</span> <span class="pre">there</span> <span class="pre">are</span> <span class="pre">too</span> <span class="pre">few</span> <span class="pre">lregs</span> <span class="pre">to</span> <span class="pre">hold</span> <span class="pre">live</span> <span class="pre">values</span></code>
 you have most likely run out of registers.</p>
 <p>You can potentially spill registers by storing values to <code class="docutils literal notranslate"><span class="pre">l_reg[]</span></code> and
 reloading them later. However this is not done automatically via the compiler
@@ -1454,7 +1453,7 @@ called by a wrapper function before showing the line number in the user’s code
 <li><p><code class="docutils literal notranslate"><span class="pre">return</span></code> inside a <code class="docutils literal notranslate"><span class="pre">v_if</span></code> is not a per-lane early out; it exits the whole function and skips <code class="docutils literal notranslate"><span class="pre">v_endif</span></code></p></li>
 <li><p>Mixing SFPI with raw <code class="docutils literal notranslate"><span class="pre">TTI_*</span></code> / <code class="docutils literal notranslate"><span class="pre">TT_*</span></code> macros in the same live region is undefined (compiler-allocated LRegs and CC vs numbered registers the compiler cannot see)</p></li>
 <li><p>In general, incorrect use of vector operations (e.g., accidentally using a scalar argument instead of a vector) results in warnings/errors within the wrapper rather than in the calling code</p></li>
-<li><p>Keeping too many variables alive at once requires register spilling which is not implemented and causes a compiler abort</p></li>
+<li><p>Keeping too many variables alive at once requires register spilling which is not implemented and causes a compiler error (<code class="docutils literal notranslate"><span class="pre">there</span> <span class="pre">are</span> <span class="pre">too</span> <span class="pre">few</span> <span class="pre">lregs</span> <span class="pre">to</span> <span class="pre">hold</span> <span class="pre">live</span> <span class="pre">values</span></code>)</p></li>
 <li><p>The gcc compiler occasionally moves a value from one register to another for no apparent reason.  At this point it appears there is nothing that can be done about this besides hoping that the issue is fixed in a future version of gcc.</p></li>
 </ul>
 </div>

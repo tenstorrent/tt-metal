@@ -427,8 +427,10 @@ If no dimension is provided, sum is computed over all dimensions yielding a sing
 kernels (<code class="docutils literal notranslate"><span class="pre">min</span></code> excluded), which unpack MX to Float16_b and pack the result back to the input’s MX format.
 Everything else (N or C axes, implicit tile padding, <code class="docutils literal notranslate"><span class="pre">keepdim=False</span></code>, <code class="docutils literal notranslate"><span class="pre">min</span></code>, a full reduction) is
 reduced in BFLOAT16 and the result is converted back to the input’s MX format.
-Exception: for sum and mean, 4D ROW_MAJOR BFLOAT16/FLOAT32 inputs with INTERLEAVED memory
-config reduced along the last (-1) or second-to-last (-2) dimension preserve ROW_MAJOR layout.</p>
+Exception: 4D ROW_MAJOR BFLOAT16/FLOAT32 inputs with INTERLEAVED memory config reduced along
+the last (-1) or second-to-last (-2) dimension preserve ROW_MAJOR layout. For max and min, a
+negative <cite>scalar</cite> swaps the op (<cite>max(s * x) = s * min(x)</cite>); after the swap this does not apply
+to a max along -1 on Quasar, nor to a FLOAT32 min run with <cite>fp32_dest_acc_en=False</cite> or on Quasar.</p>
 </div>
 <dl class="simple">
 <dt>Memory Support:</dt>

@@ -380,29 +380,72 @@
 <span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">indexed_fill</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">batch_id</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">input_tensor_a</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">input_tensor_b</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">memory_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.MemoryConfig</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dim</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">0</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">ttnn.Tensor</span></span></span><a class="headerlink" href="#ttnn.indexed_fill" title="Permalink to this definition"></a>
 </dt>
 <dd>
-<p>Replaces batch of input in input_b denoted by batch_ids into input_a.</p>
+<p>Returns a copy of <code class="docutils literal notranslate"><span class="pre">input_tensor_a</span></code> in which slice <code class="docutils literal notranslate"><span class="pre">batch_id[k]</span></code> along <code class="xref py py-attr docutils literal notranslate"><span class="pre">dim</span></code> is replaced by slice
+<code class="docutils literal notranslate"><span class="pre">k</span></code> of <code class="docutils literal notranslate"><span class="pre">input_tensor_b</span></code>, for each <code class="docutils literal notranslate"><span class="pre">k</span></code>. Slices of <code class="docutils literal notranslate"><span class="pre">input_tensor_a</span></code> that no index names are copied
+unchanged.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
 <ul class="simple">
-<li><p><span class="tt-api-param-name"><strong>batch_id</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the input tensor.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>input_tensor_a</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the input tensor.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>input_tensor_b</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the input tensor.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>batch_id</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the indices, as a ROW_MAJOR UINT32 or INT32 tensor on device, interleaved in DRAM or L1. The indices run along its last dimension, and every other dimension must have size 1.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>input_tensor_a</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the tensor to fill, on device. Must have rank 4. A host tensor crashes the process instead of raising an error (<a class="reference external" href="https://github.com/tenstorrent/tt-metal/issues/67721">https://github.com/tenstorrent/tt-metal/issues/67721</a>).</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>input_tensor_b</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the replacement slices, on device, with the same rank, dtype and layout as <code class="docutils literal notranslate"><span class="pre">input_tensor_a</span></code>. Its size along <code class="docutils literal notranslate"><span class="pre">dim</span></code> must equal the number of indices, and every other dimension must match <code class="docutils literal notranslate"><span class="pre">input_tensor_a</span></code>. Dims 0 and 1 of a TILE input, and dims 0, 1 and 2 of a ROW_MAJOR input, are filled without a permute, and then every dimension other than <code class="docutils literal notranslate"><span class="pre">dim</span></code> must also match in the padded shape.</span></p></li>
 </ul>
 </dd>
 <dt class="field-even">Keyword Arguments<span class="colon">:</span>
 </dt>
 <dd class="field-even">
 <ul class="simple">
-<li><p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Memory configuration for the operation. Defaults to <cite>None</cite>.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>dim</strong> (<em>int</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Dimension value. Defaults to <cite>0</cite>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the memory configuration of the output tensor. Defaults to <cite>None</cite>, which uses the memory configuration of <code class="docutils literal notranslate"><span class="pre">input_tensor_a</span></code>. A sharded memory configuration without a shard spec gets one derived from <code class="docutils literal notranslate"><span class="pre">input_tensor_a</span></code>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>dim</strong> (<em>int</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the dimension to fill along, in <code class="docutils literal notranslate"><span class="pre">[-4,</span> <span class="pre">4)</span></code>. Negative values count from the last dimension. Defaults to <cite>0</cite>.</span></p></li>
 </ul>
 </dd>
 <dt class="field-odd">Returns<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
-<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">the output tensor.</span></p>
+<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">a new tensor, never a view, with the logical shape, dtype and layout of <code class="docutils literal notranslate"><span class="pre">input_tensor_a</span></code> and the memory configuration given by <code class="docutils literal notranslate"><span class="pre">memory_config</span></code>. Its padded shape is the one its layout and memory configuration give, so it can differ from <code class="docutils literal notranslate"><span class="pre">input_tensor_a</span></code>’s: for example, a ROW_MAJOR sharded input with shards wider than the tensor gives an interleaved output without that extra width.</span></p>
+</dd>
+</dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Supported dtypes and layouts:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd">
+<th class="head"><p>Dtypes</p></th>
+<th class="head"><p>Layouts</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even">
+<td><p>BFLOAT16, FLOAT32, INT32, UINT32, UINT16, UINT8</p></td>
+<td><p>TILE, ROW_MAJOR</p></td>
+</tr>
+<tr class="row-odd">
+<td><p>BFLOAT8_B, BFLOAT4_B</p></td>
+<td><p>TILE</p></td>
+</tr>
+</tbody>
+</table>
+<p>An index outside <code class="docutils literal notranslate"><span class="pre">[0,</span> <span class="pre">input_tensor_a.shape[dim])</span></code>, including a negative INT32 index, names no slice
+and is skipped. If an index appears more than once, the slice of <code class="docutils literal notranslate"><span class="pre">input_tensor_b</span></code> listed last wins.</p>
+<p>Filling along the last dim of a ROW_MAJOR input, or one of the last two dims of a TILE input, permutes
+both inputs so that <code class="docutils literal notranslate"><span class="pre">dim</span></code> comes first, and permutes the result back. On the last dim, this turns NaN
+into infinity and <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> into <code class="docutils literal notranslate"><span class="pre">0.0</span></code> for <code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code>
+(<a class="reference external" href="https://github.com/tenstorrent/tt-metal/issues/67719">https://github.com/tenstorrent/tt-metal/issues/67719</a>), and rounds <code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> and <code class="docutils literal notranslate"><span class="pre">BFLOAT4_B</span></code>
+values again into new blocks, so they can differ from the input’s.</p>
+</div>
+<dl class="simple">
+<dt>Memory Support:</dt>
+<dd>
+<ul class="simple">
+<li><p>Interleaved: DRAM and L1. <code class="docutils literal notranslate"><span class="pre">input_tensor_a</span></code>, <code class="docutils literal notranslate"><span class="pre">input_tensor_b</span></code> and the output can each use a different buffer type</p></li>
+<li><p>Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED, in DRAM or L1, and ND sharded. A sharded input can give an interleaved output, and the reverse</p></li>
+<li><p>A sharded BFLOAT8_B or BFLOAT4_B <code class="docutils literal notranslate"><span class="pre">input_tensor_a</span></code> or <code class="docutils literal notranslate"><span class="pre">input_tensor_b</span></code> is not supported for dims 2 and 3; interleaved inputs can still give a sharded output (<a class="reference external" href="https://github.com/tenstorrent/tt-metal/issues/67720">https://github.com/tenstorrent/tt-metal/issues/67720</a>)</p></li>
+<li><p>A ROW_MAJOR HEIGHT_SHARDED <code class="docutils literal notranslate"><span class="pre">input_tensor_a</span></code> whose shard rows are not a multiple of 32 bytes fails for <code class="docutils literal notranslate"><span class="pre">dim</span></code> 0 when <code class="docutils literal notranslate"><span class="pre">batch_id</span></code> is in L1 and the output is sharded the same way with one batch per core; <code class="docutils literal notranslate"><span class="pre">batch_id</span></code> in DRAM avoids it (<a class="reference external" href="https://github.com/tenstorrent/tt-metal/issues/67722">https://github.com/tenstorrent/tt-metal/issues/67722</a>)</p></li>
+<li><p>A ROW_MAJOR WIDTH_SHARDED or BLOCK_SHARDED <code class="docutils literal notranslate"><span class="pre">input_tensor_a</span></code>, <code class="docutils literal notranslate"><span class="pre">input_tensor_b</span></code> or output is supported for <code class="docutils literal notranslate"><span class="pre">dim</span></code> 0 and the last dim, but not for dims 1 and 2. For <code class="docutils literal notranslate"><span class="pre">dim</span></code> 0, <code class="docutils literal notranslate"><span class="pre">input_tensor_a</span></code> and the output must both be in L1 with the same memory layout, grid and shard shape, ROW_MAJOR shard orientation and even sharding, and <code class="docutils literal notranslate"><span class="pre">input_tensor_b</span></code> must be interleaved. With a WIDTH_SHARDED <code class="docutils literal notranslate"><span class="pre">input_tensor_a</span></code>, <code class="docutils literal notranslate"><span class="pre">input_tensor_b</span></code> can also be WIDTH_SHARDED in L1 on the same grid, with the same shard width and ROW_MAJOR shard orientation. With a BLOCK_SHARDED <code class="docutils literal notranslate"><span class="pre">input_tensor_a</span></code>, the grid must be rectangular, with <code class="docutils literal notranslate"><span class="pre">input_tensor_a.shape[0]</span></code> divisible by its number of rows</p></li>
+</ul>
 </dd>
 </dl>
 <div class="admonition-example admonition">
