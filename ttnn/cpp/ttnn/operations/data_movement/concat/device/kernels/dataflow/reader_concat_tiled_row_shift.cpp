@@ -54,7 +54,8 @@ void kernel_main() {
     // The scratchpad holds two source tiles, so that within one output tile
     // whose rows come from two consecutive tiles of one input, each source tile
     // is read once. Consecutive output tiles are in other columns, so across
-    // output tiles a shifted source tile is read twice.
+    // output tiles a shifted source tile is read twice, unless the tensor is
+    // one tile wide and the slot still holds it.
     Scratchpad<uint8_t> scratch(scratch::src);
     const uint32_t scratch_base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&*scratch.local_mem()));
     uint32_t slot_tensor[2] = {num_tensors, num_tensors};
