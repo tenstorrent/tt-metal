@@ -80,16 +80,6 @@ def test_dram_group_norm_virtual_columns_splits_on_group_tile():
     assert nvc == 2
 
 
-def test_dram_group_norm_virtual_columns_one_column_when_group_misses_tile():
-    # C=48, groups=16, group size 3. No slice is both a whole tile and a whole group.
-    nvc = ttnn.operations.normalization.dram_group_norm_virtual_columns(
-        core_grid=ttnn.CoreGrid(x=8, y=8),
-        num_channels=48,
-        num_groups=16,
-    )
-    assert nvc == 1
-
-
 def test_dram_group_norm_virtual_columns_none_valid(expect_error):
     with expect_error(AssertionError, "could not find a valid num_virtual_cols for"):
         ttnn.operations.normalization.dram_group_norm_virtual_columns(

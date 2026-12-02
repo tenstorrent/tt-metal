@@ -312,18 +312,9 @@ Tensor group_norm(
         input_shape[-1],
         num_groups);
 
-    // C must be a multiple of 32 for interleaved ROW_MAJOR input. TILE input carries the tile padding
-    // after the last channel and ROW_MAJOR sharded input has none; both group by the logical C.
     const bool channels_tile_aligned = input_shape[-1] % ttnn::types::TILE_SIZE == 0;
-    const bool interleaved_row_major = input_tensor.layout() == Layout::ROW_MAJOR && !input_tensor.is_sharded();
-    TT_FATAL(
-        channels_tile_aligned || !interleaved_row_major,
-        "Invalid channel configuration: Number of channels ({}) must be a multiple of the tile width ({}) for "
-        "interleaved ROW_MAJOR input. Use TILE layout or a sharded input.",
-        input_shape[-1],
-        ttnn::types::TILE_SIZE);
 
-    // Interleaved TILE input with non-aligned C splits across cores only when the padded C divides into 2+ slices
+    // Interleaved input with non-aligned C splits across cores only when the padded C divides into 2+ slices
     // of whole tiles and whole groups (C=40, 5 groups). Otherwise groups straddle tile edges (C=120, 8 groups of
     // 15) and all channels would stay on one core, much slower than aligned C: rejected until #40280.
     // C below one tile has nothing to split.

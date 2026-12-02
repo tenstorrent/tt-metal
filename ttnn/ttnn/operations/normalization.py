@@ -388,7 +388,6 @@ def determine_expected_group_norm_dram_grid_size(*, device, num_channels, num_gr
     Returns: CoreGrid
     """
     assert num_channels % num_groups == 0
-    assert num_channels % ttnn.TILE_SIZE == 0
     compute_grid = device.compute_with_storage_grid_size()
     return _find_expected_dram_grid(compute_grid.x, compute_grid.y, num_channels, num_groups, input_nhw, num_batches)
 
@@ -398,6 +397,7 @@ def create_group_norm_weight_bias_rm(input_tensor, num_channels, num_cores_x):
 
     - Splits channels into num_cores_x equal chunks
     - Pads each chunk to a multiple of 32 (tile width).
+    - For a channel count that is not a multiple of 32, pass num_cores_x=1.
     - Returns a tensor reshaped to [1, 1, tiles_per_core_total, 32].
     """
     import torch

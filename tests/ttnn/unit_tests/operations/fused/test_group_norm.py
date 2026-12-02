@@ -1851,18 +1851,16 @@ def test_group_norm_rejects_tile_input_with_inplace(device, expect_error):
 
 @pytest.mark.parametrize("input_type", ["tile", "row_major", "row_major_sharded"])
 @pytest.mark.parametrize("C, num_groups", [(4, 1), (40, 5)])
-def test_group_norm_channels_not_multiple_of_32(device, input_type, C, num_groups, expect_error):
-    # TILE input and ROW_MAJOR sharded input support C that is not a multiple of 32; interleaved ROW_MAJOR input does not.
+def test_group_norm_channels_not_multiple_of_32(device, input_type, C, num_groups):
+    if input_type == "row_major" and not is_wormhole_b0():
+        pytest.skip("interleaved ROW_MAJOR group_norm is Wormhole-only, see #52279")
     torch.manual_seed(0)
     x = torch.randn(1, 1, 1024, C, dtype=torch.bfloat16)
 
     if input_type == "row_major":
         tt_x = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
-        with expect_error(RuntimeError, "must be a multiple of the tile width"):
-            ttnn.group_norm(tt_x, num_groups=num_groups, inplace=False)
-        return
-
-    if input_type == "tile":
+        out = ttnn.group_norm(tt_x, num_groups=num_groups, inplace=False)
+    elif input_type == "tile":
         tt_x = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device)
         out = ttnn.group_norm(tt_x, num_groups=num_groups, inplace=False)
     else:
@@ -1879,6 +1877,45 @@ def test_group_norm_channels_not_multiple_of_32(device, input_type, C, num_group
     )
 
 
+def _run_tile_non_aligned_group_norm(
+    device, N, C, num_groups, HW, use_welford, use_mask, core_grid="device", affine=True, layout=ttnn.TILE_LAYOUT
+):
+    # Gamma/beta/mask come from the public helper, as a model would build them. Each group gets its own
+    # scale and offset so that mixing groups, or counting tile padding, changes the numbers.
+    # core_grid: "device" builds the params for the device grid and lets the op pick its grid; a CoreGrid is
+    # used for both the params and the op.
+    torch.manual_seed(0)
+    x = torch.randn(N, C, HW, 1)
+    group_size = C // num_groups
+    for g in range(num_groups):
+        x[:, g * group_size : (g + 1) * group_size] = x[:, g * group_size : (g + 1) * group_size] * (g + 1) + 2 * g
+    gamma = torch.rand(C) + 0.5 if affine else None
+    beta = torch.randn(C) if affine else None
+    expected = torch.nn.functional.group_norm(x, num_groups, weight=gamma, bias=beta, eps=1e-5)
+    expected = expected.permute(0, 2, 3, 1).reshape(N, 1, HW, C)
+
+    op_kwargs = {}
+    if affine:
+        params_grid = device.core_grid if core_grid == "device" else core_grid
+        [gamma_t, beta_t], mask_t = ttnn.dram_group_norm_params_from_torch(
+            [gamma, beta], C, num_groups, device, core_grid=params_grid
+        )
+        op_kwargs = {"weight": gamma_t, "bias": beta_t, "input_mask": mask_t if use_mask else None}
+    if core_grid != "device":
+        op_kwargs["core_grid"] = core_grid
+    tt_x = ttnn.from_torch(
+        x.permute(0, 2, 3, 1).reshape(N, 1, HW, C),
+        dtype=ttnn.bfloat16,
+        layout=layout,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    out = ttnn.group_norm(tt_x, num_groups=num_groups, inplace=False, use_welford=use_welford, **op_kwargs)
+    out = ttnn.to_torch(ttnn.from_device(out)).float()
+    assert out.shape == expected.shape
+    assert (out - expected.float()).abs().max().item() < 0.15
+
+
 @pytest.mark.parametrize("use_mask", [False, True], ids=["no_mask", "mask"])
 @pytest.mark.parametrize("use_welford", [False, True], ids=["tile_reduction", "welford"])
 @pytest.mark.parametrize(
@@ -1893,41 +1930,43 @@ def test_group_norm_channels_not_multiple_of_32(device, input_type, C, num_group
     ],
 )
 def test_group_norm_tile_non_aligned_channels_dram_params(device, N, C, num_groups, use_welford, use_mask):
-    # Gamma/beta/mask come from the public helper, as a model would build them. Each group gets its own
-    # scale and offset so that mixing groups, or counting tile padding, changes the numbers.
-    torch.manual_seed(0)
-    HW = 1024
-    x = torch.randn(N, C, HW, 1)
-    group_size = C // num_groups
-    for g in range(num_groups):
-        x[:, g * group_size : (g + 1) * group_size] = x[:, g * group_size : (g + 1) * group_size] * (g + 1) + 2 * g
-    gamma = torch.rand(C) + 0.5
-    beta = torch.randn(C)
-    expected = torch.nn.functional.group_norm(x, num_groups, weight=gamma, bias=beta, eps=1e-5)
-    expected = expected.permute(0, 2, 3, 1).reshape(N, 1, HW, C)
+    _run_tile_non_aligned_group_norm(device, N, C, num_groups, 1024, use_welford, use_mask)
 
-    [gamma_t, beta_t], mask_t = ttnn.dram_group_norm_params_from_torch(
-        [gamma, beta], C, num_groups, device, core_grid=device.core_grid
+
+@pytest.mark.parametrize("use_mask", [False, True], ids=["no_mask", "mask"])
+@pytest.mark.parametrize("N", [1, 2])
+@pytest.mark.parametrize("C, num_groups", [(40, 5), (100, 25), (168, 7)])
+def test_group_norm_tile_non_aligned_channels_non_aligned_hw(device, N, C, num_groups, use_mask):
+    # H*W is not a multiple of 32, so both the channels and the rows carry tile padding.
+    _run_tile_non_aligned_group_norm(device, N, C, num_groups, 1000, False, use_mask)
+
+
+@pytest.mark.parametrize("x", [1, 2, 3, 4, 8])
+@pytest.mark.parametrize("C, num_groups", [(40, 5), (72, 9)])
+def test_group_norm_tile_non_aligned_channels_core_grids(device, C, num_groups, x):
+    # Different grids give different numbers of column slices (e.g. 72/9: 1 slice on x=1, 3 slices on x>=3).
+    grid = ttnn.CoreGrid(x=x, y=8)
+    _run_tile_non_aligned_group_norm(device, 1, C, num_groups, 1024, False, True, core_grid=grid)
+
+
+@pytest.mark.parametrize("C, num_groups", [(40, 5), (72, 9)])
+def test_group_norm_tile_non_aligned_channels_auto_grid(device, C, num_groups):
+    # The grid a model would get from the public helper.
+    grid = ttnn.determine_expected_group_norm_dram_grid_size(
+        device=device, num_channels=C, num_groups=num_groups, input_nhw=1024
     )
-    tt_x = ttnn.from_torch(
-        x.permute(0, 2, 3, 1).reshape(N, 1, HW, C),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-    )
-    out = ttnn.group_norm(
-        tt_x,
-        num_groups=num_groups,
-        weight=gamma_t,
-        bias=beta_t,
-        input_mask=mask_t if use_mask else None,
-        inplace=False,
-        use_welford=use_welford,
-    )
-    out = ttnn.to_torch(ttnn.from_device(out)).float()
-    assert out.shape == expected.shape
-    assert (out - expected.float()).abs().max().item() < 0.15
+    _run_tile_non_aligned_group_norm(device, 1, C, num_groups, 1024, False, True, core_grid=grid)
+
+
+@pytest.mark.parametrize("C, num_groups", [(40, 5), (72, 9), (100, 25), (168, 7)])
+def test_group_norm_tile_non_aligned_channels_without_gamma_beta(device, C, num_groups):
+    _run_tile_non_aligned_group_norm(device, 1, C, num_groups, 1024, False, False, affine=False)
+
+
+@pytest.mark.skipif(not is_wormhole_b0(), reason="interleaved ROW_MAJOR group_norm is Wormhole-only (#52279)")
+@pytest.mark.parametrize("C, num_groups", [(40, 5), (72, 9), (100, 25), (168, 7)])
+def test_group_norm_row_major_non_aligned_channels(device, C, num_groups):
+    _run_tile_non_aligned_group_norm(device, 1, C, num_groups, 1024, False, False, layout=ttnn.ROW_MAJOR_LAYOUT)
 
 
 @pytest.mark.parametrize(
