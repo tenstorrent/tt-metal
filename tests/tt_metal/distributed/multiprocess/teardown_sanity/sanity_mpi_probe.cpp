@@ -23,7 +23,6 @@
 //   PROBE_STOP_DELAY_MS   all_hang, job: ms a rank takes to close after the stop (PROBE_STOP_DELAY_MS_<r>: one rank)
 //   PROBE_ENDING          job: what the victim does: sigkill, segfault, exit1, exit3, raise, hang
 //   PROBE_IGNORE_STOP     job: the rank that never closes
-// PROBE_SCENARIO=exchange: each rank sends 1 B .. 16 MiB around a ring, checks every byte, and the job agrees.
 #include <mpi.h>
 #if __has_include(<mpi-ext.h>)
 #include <mpi-ext.h>
@@ -34,7 +33,6 @@
 #include <cstring>
 #include <chrono>
 #include <string>
-#include <vector>
 #include <thread>
 #include <fcntl.h>
 #include <unistd.h>  // getpid / getppid / _exit: POSIX, no C++ header equivalent
@@ -123,32 +121,6 @@ static void print_events() {
     for (size_t nl; (nl = got.find('\n')) != std::string::npos; got.erase(0, nl + 1)) {
         mark("event: %s", got.substr(0, nl).c_str());
     }
-}
-
-// Every rank sends each size to the next rank and receives from the previous one; the bytes carry the sender's rank.
-static int exchange(MPI_Comm comm, int size) {
-    const int next = (g_rank + 1) % size;
-    const int prev = (g_rank + size - 1) % size;
-    int good = 0;
-    int total = 0;
-    for (long n = 1; n <= (16L << 20); n *= 8, ++total) {
-        std::vector<unsigned char> out(n), in(n);
-        for (long i = 0; i < n; ++i) {
-            out[i] = static_cast<unsigned char>(g_rank * 131 + i * 7);
-        }
-        bool ok =
-            MPI_Sendrecv(out.data(), n, MPI_BYTE, next, 0, in.data(), n, MPI_BYTE, prev, 0, comm, MPI_STATUS_IGNORE) ==
-            MPI_SUCCESS;
-        for (long i = 0; ok && i < n; ++i) {
-            ok = in[i] == static_cast<unsigned char>(prev * 131 + i * 7);
-        }
-        good += ok ? 1 : 0;
-    }
-    int all = 0;
-    MPI_Allreduce(&good, &all, 1, MPI_INT, MPI_SUM, comm);
-    const bool ok = all == total * size;
-    mark("%s good=%d/%d job=%d/%d", ok ? "exchange_ok" : "exchange_bad", good, total, all, total * size);
-    return ok ? 0 : 1;
 }
 
 // "job": ranks wait in a polled barrier. On a stop they close and exit 128 + the signal; on SIGUSR1 they work on and
@@ -266,9 +238,6 @@ int main(int argc, char** argv) {
     }
 
     const int is_victim = (g_rank == victim);
-    if (!strcmp(scenario, "exchange")) {
-        return exchange(comm, size);
-    }
     if (!strcmp(scenario, "job")) {
         return job_rank(comm, is_victim, delay_ms);
     }

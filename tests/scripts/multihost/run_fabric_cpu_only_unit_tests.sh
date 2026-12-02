@@ -16,6 +16,7 @@
 #       bh-subtorus, bh-subtorus-sc16, bh-subtorus-sc20, bh-fsd-reliability, bh-sp4-glx, bh-blitz-decode, bh-pod-pipeline, bh-ring-stress, bh-heterogeneous, pipeline-placement, bh-misc, fabric-builder,
 #       teardown-sanity-mpi
 #       teardown-sanity-ttmetal
+#       mpi-transport
 #   Parallel (all groups at once):
 #     ./tests/scripts/multihost/run_fabric_cpu_only_unit_tests.sh --parallel
 #     Runs all groups in parallel via self-invocation. Each group's output is
@@ -319,7 +320,7 @@ done
 
 CURRENT_GROUP="$GROUP"
 
-VALID_GROUPS="all unit phys-grouping control-plane t3k wh-galaxy bh-6u bh-single-galaxy bh-dual-galaxy bh-subtorus bh-subtorus-sc16 bh-subtorus-sc20 bh-fsd-reliability bh-sp4-glx bh-blitz-decode bh-pod-pipeline bh-ring-stress bh-heterogeneous pipeline-placement bh-misc fabric-builder teardown-sanity-mpi teardown-sanity-ttmetal"
+VALID_GROUPS="all unit phys-grouping control-plane t3k wh-galaxy bh-6u bh-single-galaxy bh-dual-galaxy bh-subtorus bh-subtorus-sc16 bh-subtorus-sc20 bh-fsd-reliability bh-sp4-glx bh-blitz-decode bh-pod-pipeline bh-ring-stress bh-heterogeneous pipeline-placement bh-misc fabric-builder teardown-sanity-mpi teardown-sanity-ttmetal mpi-transport"
 if ! echo "$VALID_GROUPS" | tr ' ' '\n' | grep -qx "$GROUP"; then
   echo "Invalid --group value '$GROUP'. Valid groups: $VALID_GROUPS" >&2; exit 1
 fi
@@ -332,7 +333,7 @@ if [[ "$GROUP" == "all" && "$PARALLEL" -eq 1 ]]; then
     unit phys-grouping control-plane t3k wh-galaxy
     bh-6u bh-single-galaxy bh-dual-galaxy
     bh-subtorus bh-subtorus-sc16 bh-subtorus-sc20 bh-fsd-reliability bh-sp4-glx bh-blitz-decode bh-pod-pipeline bh-ring-stress bh-heterogeneous pipeline-placement bh-misc fabric-builder
-    teardown-sanity-mpi teardown-sanity-ttmetal )
+    teardown-sanity-mpi teardown-sanity-ttmetal mpi-transport )
   tmpdir=$(mktemp -d)
   trap 'rm -rf "$tmpdir"' EXIT
   pids=()
@@ -1257,6 +1258,17 @@ if run_group "teardown-sanity-ttmetal"; then
 TT_FABRIC_TEST_TIMEOUT=1080s run_test python3 -m pytest tests/ttnn/distributed/teardown_sanity/test_teardown_sanity.py -v -p no:cacheprovider -p no:benchmark
 
 fi # teardown-sanity-ttmetal
+
+######################################
+# MPI transport: does data arrive over each transport (tt-run --transport, a plain mpirun's line)
+######################################
+if run_group "mpi-transport"; then
+
+# Raw mpirun with the C++ probe (layer 1) and tt-run with tt-metal ranks on the mock galaxy (layer 2) send
+# 1 B .. 16 MiB and check every byte; roce is skipped without an RDMA device. See the README next to them.
+TT_FABRIC_TEST_TIMEOUT=600s run_test python3 -m pytest tests/ttnn/distributed/mpi_transport -v -p no:cacheprovider -p no:benchmark
+
+fi # mpi-transport
 
 # Fabric builder: routers built (kernels compiled) on a QuietBox 2 mock, graph builder and stock
 ######################################

@@ -74,12 +74,6 @@ OpenMPI / PRRTE build directly. The rank-wrapper rows run tt-run-rank under tt-r
 ending, the exit order, the stop grace, the peer-exit modes). Files: `test_teardown_sanity_mpi.py`, `sanity_mpi_probe.cpp`,
 `sanity_mpi_binding.yaml`, `sanity_common.py`, `run_teardown_multihost_tests.sh`.
 
-The wrapper rows (`test_every_ending`, `test_exit_order`) and `test_data_exchange` (every rank sends 1 B .. 16 MiB to
-the next and checks every byte) run over each transport: tt-run's `--transport tcp|roce`, and a plain mpirun's own line
-for `tcp` (pml ob1), `ucx` (the UCX PML over shared memory, no RDMA needed) and `roce` (the UCX PML over RC verbs). A row
-whose transport this host cannot run is skipped with the reason. `test_ttrun.py` (`TestRoceTransport`) does the same
-with tt-metal ranks on the mock dual galaxy, through the Python distributed context.
-
 ### Group A — fault classes
 How tt-run ends the job for each class of single-rank failure, each launched through tt-run.
 | test | what tt-run must do |
@@ -116,7 +110,6 @@ launches the C probe through tt-run, one rank per host (the SC4 job "SC4 MPI Tea
 | case | the additional thing it tests |
 |---|---|
 | `multihost_clean` | a healthy cross-host job finishes 0 with nothing left on any host (baseline) |
-| `multihost_data_exchange` | every rank sends 1 B .. 16 MiB to the rank on the next host; every byte arrives intact |
 | `multihost_remote_rank_death` | a rank is SIGKILLed on a **remote** host → its wrapper stops the job, tt-run returns 137, nothing left on any host |
 | `multihost_remote_hang_timeout` | a rank hangs on a remote host → tt-run stops the job at its `--job-timeout` (exit 241), nothing left |
 | `multihost_remote_daemon_death` | the launch daemon (`prted`) on a remote host is killed while the ranks wait → the wrapper of the rank there stops it (a rank never outlives its daemon), and tt-run fails the job although prterun exits 0 after losing a daemon; nothing left |
@@ -148,7 +141,3 @@ Slurm allocation. Deadlines: `TT_SANITY_DEADLINE` (a row that must end) and
 `TT_SANITY_DEADLINE_HANG` (a row that hangs today); the tt-metal rows count theirs from when both ranks have imported
 their Python modules, within `TT_SANITY_STARTUP_S` (600 s by default). `TT_SANITY_MPI_PREFIX=/opt/openmpi-<version>` reruns the MPI
 rows, install group E included, against another install.
-
-The `roce` rows need an RDMA device (`/dev/infiniband`, an ACTIVE port) and an Open MPI with the UCX PML: the
-installed one, or `TT_SANITY_ROCE_HOME=<dir>` naming a separate install (tt-run's `--roce-home` layout: `ompi-ucx/`,
-`ucx/`). The multi-host script takes `TEARDOWN_TRANSPORT=tcp|roce|auto` (default `tcp`) and `TEARDOWN_ROCE_HOME`.

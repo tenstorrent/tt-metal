@@ -3166,28 +3166,3 @@ class TestRoceTransport:
         assert m.RoceTransport.detect_nic(tmp_path / "sys", dev) == "mlx5_0:1 (Ethernet)"
         (port / "state").write_text("1: DOWN\n")
         assert m.RoceTransport.detect_nic(tmp_path / "sys", dev) is None
-
-    @pytest.mark.parametrize("transport", ["tcp", "roce"])
-    def test_tt_metal_ranks_exchange_data_over_the_transport(self, transport):
-        """Two tt-metal ranks on the mock dual galaxy exchange data through the distributed context
-        (ttrun_transport_probe.py). roce runs where an RDMA device and a UCX-capable Open MPI exist
-        (TT_SANITY_ROCE_HOME names a separate install), and is skipped elsewhere with the reason."""
-        sys.path.insert(
-            0, str(Path(__file__).resolve().parents[3] / "tests/tt_metal/distributed/multiprocess/teardown_sanity")
-        )
-        import sanity_common as s
-
-        prefix = f"{s.ROCE_HOME}/ompi-ucx" if transport == "roce" and s.ROCE_HOME else None
-        why = s.transport_unavailable(transport, f"{prefix}/bin/mpirun" if prefix else s.mpirun_path())
-        if why:
-            pytest.skip(f"{transport}: {why}")
-        cmd = [s.TTRUN, "--transport", transport, *(["--roce-home", s.ROCE_HOME] if prefix else [])]
-        cmd += ["--rank-binding", str(s.BINDING), "--mock-cluster-rank-binding", str(s.MAPPING)]
-        cmd += ["--mpi-args", "--allow-run-as-root --oversubscribe", s.PYTHON]
-        cmd += [str(Path(__file__).resolve().parent / "ttrun_transport_probe.py")]
-        r = s.run_case(f"transport_{transport}", {}, 600, cmd=cmd)
-        s.ended(r)
-        s.clean(r)
-        assert f"MPI transport: {transport}" in r.log, r.log[-3000:]
-        assert set(map(int, re.findall(r"\[transport r=(\d+)\] ok", r.log))) == {0, 1}, r.log[-3000:]
-        assert r.exit == 0, r.log[-3000:]
