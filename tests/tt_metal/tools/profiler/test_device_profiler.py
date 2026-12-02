@@ -1352,7 +1352,9 @@ def test_riscv_pmc_more_cores(monkeypatch, tmp_path):
     assert not idle_cores and markers is None, "idle ethernet cores are read without an option"
 
     idle_cores, markers = run(None, idle_eth=True)
-    assert idle_cores and markers is None, "TT_METAL_DEVICE_PROFILER_IDLE_ETH must read the idle cores and capture nothing"
+    assert (
+        idle_cores and markers is None
+    ), "TT_METAL_DEVICE_PROFILER_IDLE_ETH must read the idle cores and capture nothing"
 
     idle_cores, markers = run(f"{EV3:#x},{EV4:#x}")
     assert markers is not None, "no capture marker"
