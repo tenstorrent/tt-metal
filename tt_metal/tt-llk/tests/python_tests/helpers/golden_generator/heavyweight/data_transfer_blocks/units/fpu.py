@@ -89,6 +89,16 @@ class Fpu:
                 f"{operation} is not an element-wise FPU operation; this unit "
                 f"performs {sorted(o.name for o in _ELEMENTWISE)}."
             ) from None
+        if srcA.dtype.is_floating_point != srcB.dtype.is_floating_point:
+            # The width below follows srcA alone, so the other operand would be
+            # cast across the divide and lose either its fraction or its range.
+            # The ALU reads one format family for both src registers anyway, so
+            # this pair is not a configuration the device has.
+            raise ValueError(
+                f"srcA is {srcA.dtype} and srcB is {srcB.dtype}: one float and "
+                f"one integer. Both src registers share the ALU's format "
+                f"family, so this pair has no hardware to model."
+            )
         wide = torch.float32 if srcA.dtype.is_floating_point else torch.int64
         return compute(srcA.to(wide), srcB.to(wide))
 
@@ -127,6 +137,11 @@ class Fpu:
         Silent unless the multiplier is genuinely unmodelled. An integer
         multiply also skips the phase loop but is exact on the device too, so
         warning there would be wrong. See :func:`.warn.caller_stacklevel`.
+
+        `op_name` is the caller's trace label, not a :class:`MathOperation`:
+        the operations layer passes ``"matmul"``, ``"eltwise:elwmul"`` and
+        ``"eltwise_reuse_dest"``, and only the middle one names an operation
+        the enum has.
         """
         if self.mantissa_split is not None:
             return
@@ -241,15 +256,17 @@ class Fpu:
         keep = DEST_MANTISSA_BITS.get(dest_format)
         if keep is None or not values.is_floating_point():
             return
-        ties = int(mantissa_ties(values, keep).sum())
-        if not ties:
+        # `any`, not a count: `warnings` keys its once-per-location registry on
+        # the message text, so a count that varies with the stimuli defeats the
+        # dedupe and emits one warning per Dest write instead of one per site.
+        if not bool(mantissa_ties(values, keep).any()):
             return
         warnings.warn(
             f"{self.l1.name}'s rounding mode for a {dest_format} Dest write is "
-            f"not modelled, and {ties} of {values.numel()} datums landed "
-            f"exactly on a tie. These were rounded to nearest even, which is "
-            f"IEEE's rule and not necessarily this device's -- Blackhole "
-            f"rounds ties away from zero. Treat those datums as unverified.",
+            f"not modelled, and at least one datum landed exactly on a tie. "
+            f"Those were rounded to nearest even, which is IEEE's rule and not "
+            f"necessarily this device's -- Blackhole rounds ties away from "
+            f"zero. Treat those datums as unverified.",
             UnmodelledHardwareWarning,
             stacklevel=caller_stacklevel(),
         )
