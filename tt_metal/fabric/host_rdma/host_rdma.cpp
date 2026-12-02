@@ -35,13 +35,21 @@
 
 namespace tt::tt_fabric::host_rdma {
 
+struct ServiceKernel {
+    ServiceCore core = ServiceCore::Dram;
+    // Dram: launched by slow dispatch.
+    std::unique_ptr<tt_metal::Program> program;
+    // Tensix: enqueued on the mesh command queue.
+    std::unique_ptr<tt_metal::distributed::MeshWorkload> workload;
+};
+
 namespace {
 
 constexpr std::chrono::seconds kServiceTimeout{10};
 
 namespace sabi = tt::tt_fabric::host_rdma::service_abi;
 
-void launch_service_kernel(
+std::unique_ptr<tt_metal::distributed::MeshWorkload> launch_on_tensix(
     tt_metal::distributed::MeshDevice& mesh_device, tt_metal::CoreCoord logical_core, uint32_t layout_addr) {
     tt_metal::Program program = tt_metal::CreateProgram();
     const auto kernel = tt_metal::CreateKernel(
@@ -51,12 +59,13 @@ void launch_service_kernel(
         tt_metal::DataMovementConfig{
             .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
     tt_metal::SetRuntimeArgs(program, kernel, logical_core, {layout_addr});
-    tt_metal::distributed::MeshWorkload workload;
-    workload.add_program(tt_metal::distributed::MeshCoordinateRange(mesh_device.shape()), std::move(program));
-    tt_metal::distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(), workload, /*blocking=*/false);
+    auto workload = std::make_unique<tt_metal::distributed::MeshWorkload>();
+    workload->add_program(tt_metal::distributed::MeshCoordinateRange(mesh_device.shape()), std::move(program));
+    tt_metal::distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(), *workload, /*blocking=*/false);
+    return workload;
 }
 
-std::unique_ptr<tt_metal::Program> launch_service_kernel_on_dram(
+std::unique_ptr<tt_metal::Program> launch_on_dram(
     tt_metal::distributed::MeshDevice& mesh_device,
     tt_metal::CoreCoord logical_core,
     tt_metal::NOC noc,
@@ -77,6 +86,31 @@ std::unique_ptr<tt_metal::Program> launch_service_kernel_on_dram(
     tt_metal::slow_dispatch::WriteRuntimeArgsToDevice(*device, *program, /*force_slow_dispatch=*/true);
     tt_metal::slow_dispatch::LaunchProgramAsync(*device, *program, /*force_slow_dispatch=*/true);
     return program;
+}
+
+std::unique_ptr<ServiceKernel> launch_service_kernel(
+    tt_metal::distributed::MeshDevice& mesh_device,
+    tt_metal::CoreCoord logical_core,
+    ServiceCore core,
+    tt_metal::NOC dram_noc,
+    uint32_t layout_addr) {
+    auto kernel = std::make_unique<ServiceKernel>();
+    kernel->core = core;
+    if (core == ServiceCore::Dram) {
+        kernel->program = launch_on_dram(mesh_device, logical_core, dram_noc, layout_addr);
+    } else {
+        kernel->workload = launch_on_tensix(mesh_device, logical_core, layout_addr);
+    }
+    return kernel;
+}
+
+// Waits for the service kernel to exit. The caller has told it to terminate.
+void finish_service_kernel(tt_metal::distributed::MeshDevice& mesh_device, const ServiceKernel& kernel) {
+    if (kernel.core == ServiceCore::Dram) {
+        tt_metal::slow_dispatch::WaitProgramDone(*mesh_device.get_devices().front(), *kernel.program);
+    } else {
+        tt_metal::distributed::Finish(mesh_device.mesh_command_queue());
+    }
 }
 
 sabi::Channel inactive_channel_entry(const fabric_connection_info_t& router, uint32_t max_payload) {
@@ -180,11 +214,7 @@ HostRdmaService::HostRdmaService(
     tt_driver_atomics::sfence();
     barrier_service_core();
 
-    if (on_dram) {
-        dram_program_ = launch_service_kernel_on_dram(*mesh_device_, logical_core, dram_noc, layout_addr_);
-    } else {
-        launch_service_kernel(*mesh_device_, logical_core, layout_addr_);
-    }
+    kernel_ = launch_service_kernel(*mesh_device_, logical_core, core_, dram_noc, layout_addr_);
 }
 
 void HostRdmaService::barrier_service_core() const {
@@ -198,11 +228,7 @@ void HostRdmaService::barrier_service_core() const {
 HostRdmaService::~HostRdmaService() noexcept {
     try {
         publish_word(layout_addr_ + offsetof(sabi::Header, terminate), 1);
-        if (dram_program_ != nullptr) {
-            tt_metal::slow_dispatch::WaitProgramDone(*mesh_device_->get_devices().front(), *dram_program_);
-        } else {
-            tt_metal::distributed::Finish(mesh_device_->mesh_command_queue());
-        }
+        finish_service_kernel(*mesh_device_, *kernel_);
     } catch (const std::exception& e) {
         log_warning(tt::LogFabric, "host_rdma: stopping the service on chip {} failed: {}", chip_, e.what());
     } catch (...) {

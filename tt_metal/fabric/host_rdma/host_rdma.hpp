@@ -26,7 +26,6 @@ class Cluster;
 
 namespace tt::tt_metal {
 class MetalContext;
-class Program;
 namespace distributed {
 class CoreWriter;
 class MeshDevice;
@@ -58,6 +57,9 @@ struct WriteRequest {
 
 // Where the request service runs. For Dram, `logical_core` is a DRAM-logical coordinate (x = bank, y = endpoint).
 enum class ServiceCore { Tensix, Dram };
+
+// The running service kernel, as launched on either kind of core.
+struct ServiceKernel;
 
 // Owns the L1 of its core from the unreserved base. One per chip; not thread safe.
 class HostRdmaService : public std::enable_shared_from_this<HostRdmaService> {
@@ -112,7 +114,7 @@ private:
     tt_metal::CoreCoord virtual_core_;
     ServiceCore core_ = ServiceCore::Tensix;
     uint64_t l1_noc_offset_ = 0;
-    std::unique_ptr<tt_metal::Program> dram_program_;
+    std::unique_ptr<ServiceKernel> kernel_;
     uint32_t layout_addr_ = 0;
     std::vector<Channel> channels_;
     std::unordered_map<FabricNodeId, size_t> channel_index_by_destination_;
