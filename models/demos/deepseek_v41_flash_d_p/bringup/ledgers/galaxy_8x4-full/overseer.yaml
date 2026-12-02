@@ -1189,6 +1189,23 @@ notes:
   t: '2026-12-02T06:04:38'
   text: 'The overseer stopped attempt 1 (fix): CL.2 is a gate-only verification task; the orchestrator started an agent
     because a task with no paths never gates first. The overseer runs the gate itself.'
+- id: OV-113
+  tasks:
+  - CL.3
+  status: open
+  t: '2026-12-02T06:18:51'
+  text: 'The overseer stopped attempt 1 (fix): CL.3 is gate-only: its deep sweep failed in 3 s on the framework''s one-load
+    rule (not a model failure); the overseer fixes the gate.'
+- id: OV-114
+  tasks:
+  - PK8.*
+  - P*
+  - G*
+  - FIX.*
+  status: open
+  t: '2026-12-02T07:00:09'
+  text: 'OWNER 2026-12-02: the packed ladder always includes 8x1k next to 4x2k and 4x1792s (LADDER_CASES=4x2k,4x1792s,8x1k)
+    in every packed ladder, A/B and report table; and the leakage sweeps cover 8-segment chunks.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
@@ -2048,6 +2065,22 @@ fixes:
   paths:
   - models/demos/deepseek_v41_flash_d_p/tt
   placed: '2026-12-01T00:25:48'
+- id: FIX.46
+  title: deep sweep import on the resident runner (CL.3)
+  gate:
+  - CL.3
+  status: placed
+  t: '2026-12-02T06:19:17'
+  text: 'CL.3''s gate (tests/packed/test_packed_deep_sweep.py) fails at import on the resident runner: line 46 importlib.reload(_ft)
+    raises ImportError ''module models.demos.deepseek_v41_flash_d_p.tests.packed.test_packed_fast_tier not in sys.modules''
+    (pytest imported the test module under another name). Make the reloads of isolation_common / test_packed_fast_tier robust
+    (reload only the module object registered under its name, else import it fresh by name; or move the helpers the sweep
+    needs from test_packed_fast_tier into isolation_common, a helper module), keeping the resident runner''s intent (take
+    this file''s helpers, not an earlier request''s). Test-only change; no model code. Then CL.3''s gate (the deep sweep)
+    must pass: all orders / fuzz / 8 segments bit-exact vs alone.'
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests
+  placed: '2026-12-02T06:21:25'
 classified:
   L.smoke:
     kind: framework

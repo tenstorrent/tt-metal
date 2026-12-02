@@ -1485,3 +1485,17 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - 06:55 FIX.46 PASS -> ab65bb42f20 (test-only: helper reloads robust to the resident runner's module purge, DS41-311 pattern); its gate ran the deep sweep: PASS (bit-exact vs alone, all orders / fuzz / 8 segments) on the cleaned tree. CL.3 reuses it; CL.4 (ladders) next.
 - 06:5x CL.3 PASS -> 757e756ee19 (reused FIX.46's sweep). CL.4 (ladders) gating. Pause requested: the run stops before PK8.2 so the owner can reset the node (driver leak ~62 GiB).
 - 07:0x OWNER: 8x1k in the ladder from now on. Skill (standard ladder rule) updated; note OV for packed tasks; README 12.3 ladder command and PK8.2's gate get 4x1792s added at the pause (CL.4 already runs 4x2k, 4x1792s, 8x1k).
+- 07:14 CL.4 PASS -> 50d7aeea894: the post-cleanup ladders (median of 10 walls, agentic_cc, layers 0-20, steady), all
+  bit-exact paths, no-rebuild already checked in CL.1:
+  | history | 4x2k wall / tok/s | 4x1792s wall / tok/s | 8x1k wall / tok/s | single 8192 wall / tok/s |
+  | 51200 | 101.3 / 80.9k | 102.4 / 80.0k | 108.7 / 75.4k | 89.9 / 91.1k |
+  | 131072 | 101.1 / 81.0k | 102.5 / 79.9k | 107.4 / 76.3k | 91.0 / 90.0k |
+  | 139264 | 101.2 / 80.9k | 103.9 / 78.8k | 106.8 / 76.7k | 91.8 / 89.2k |
+  | 262144 | 105.4 / 77.7k | 107.1 / 76.5k | 110.2 / 74.3k | 95.0 / 86.2k |
+  | 524288 | 110.7 / 74.0k | 112.6 / 72.8k | 116.6 / 70.3k | 99.6 / 82.2k |
+  | 786432 | 117.9 / 69.5k | 121.7 / 67.3k | 126.1 / 65.0k | 108.7 / 75.4k |
+  | 1024000 | 123.8 / 66.2k | 126.0 / 65.0k | 133.0 / 61.6k | 113.6 / 72.1k |
+  Verification after the cleanup complete: accuracy (CL.2), deep leakage sweep (FIX.46 / CL.3), ladders (CL.4).
+- 07:1x Paused before PK8.2 for the owner's node reset (driver leak ~62 GiB). OWNER rule: 8x1k in every packed ladder:
+  skill updated, README 12.3 command, PK8.2's gate now 4x2k,4x1792s,8x1k. After the reset: box check (locks,
+  recover-hosts --skip-reset, test_box), RAM baseline, resident start, resume --until PK8.2.

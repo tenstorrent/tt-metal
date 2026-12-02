@@ -401,9 +401,9 @@ M=models/demos/deepseek_v41_flash_d_p/tests
 
 # accuracy at 8192 (40 layers, vs the reference limits; from 0 and last)
 BRINGUP_CHUNK=8192 $SR $M/packed/test_chunk8192_reference.py
-# single 8192 ladder; packed ladders (4x2k, 4x1792s)
+# single 8192 ladder; packed ladders (4x2k, 4x1792s, 8x1k: owner 2026-12-02, every ladder)
 BRINGUP_CHUNK=8192 $PK SKIP_POS=$L $SR $M/test_skip_positions.py
-BRINGUP_CHUNK=8192 $PK LADDER_POS=$L LADDER_CASES=4x2k,4x1792s $SR $M/packed/test_packed_walls.py
+BRINGUP_CHUNK=8192 $PK LADDER_POS=$L LADDER_CASES=4x2k,4x1792s,8x1k $SR $M/packed/test_packed_walls.py
 # cold strict no-rebuild on every layout (single8192, one4k, one1600, lanes4x2k, lanes4x1600s, lanes6mix, lanes2x3k)
 NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 $PK $SR $M/test_no_rebuild.py
 # adversarial batching tests: no cross-request leakage, bit-exact vs prompt-by-prompt (FAST tier in accept gates; DEEP sweep)

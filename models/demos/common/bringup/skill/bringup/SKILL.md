@@ -442,7 +442,8 @@ Standing owner decisions (moved here from private memory, 2026-10-30):
   performance number is the standard ladder (method and table of results/agentx_ladder_20261119.md: agentic_cc text,
   steady chunk, DECODER_SKIP=decode, layers 0-20 on the resident runner, REAL fixed histories 51200, 131072, 139264
   (AgentX p50), 262144, 524288, 786432, 1024000 (every segment of a packed chunk at that same history; no "mixed
-  history" cases, owner 2026-11-21); columns steady wall ms, tok/s, resumed wall ms, device ms, exposed host ms), one table per path,
+  history" cases, owner 2026-11-21); columns steady wall ms, tok/s, resumed wall ms, device ms, exposed host ms), one table per path
+  (DeepSeek-V4.1 packed paths, owner 2026-12-02: 4x2k, 4x1792s AND 8x1k, LADDER_CASES=4x2k,4x1792s,8x1k, in every ladder),
   and it counts only when the no-rebuild check passes on the same code. AgentX-mix walls are a diagnostic, never a
   headline.
 - No slow fallback in serving (owner, 2026-11-21, DeepSeek-V4.1): a serving path that cannot run a case the server sends
