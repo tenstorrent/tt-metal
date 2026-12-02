@@ -1660,3 +1660,13 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   no-rebuild, ladders 4x2k / 4x1792s / 8x1k steady + resumed, deep sweep). Chain GR.1 -> VF.1..VF.4. Running now:
   `resume --until DG.1`; after DG.1 passes: spec serving.server_repo -> /scratch/$USER/tt-d-gen-dsv4disag, then
   `resume --until VF.4`.
+- 19:22 UTC DG.1 PASS -> 5d11f9c5f5c (Jonathan Azpur's glue committed; cross-branch 5120 vs mb_cl1_5120: 0 of 91 differ,
+  repeats 0; determinism 0.0 over 3 runs x 4 chunks). Host RAM after the 40-layer load: used 63.5 / avail 318.0 GB
+  (before 47.3 / 334.4).
+- 19:24 UTC PUSHED on the owner's word: dnijemcevic/model_bringup and dnijemcevic/model_bringup_batching 865069aa97c ->
+  5d11f9c5f5c (fast-forward, both names). Tag question still open.
+- 19:25 UTC spec serving.server_repo -> /scratch/$USER/tt-d-gen-dsv4disag (jazpur/dsv4-disag @ 05e48380113; dgen_engine
+  find sees its venv312 build); intake re-approved (owner approved the switch, hand-off 2026-12-02). Resume --until VF.4
+  (GR.1, then VF.1..VF.4).
+- 19:27 UTC on the owner's word: annotated tag model_bringup_old_20261202 on 0b09a80c16f (old model_bringup, = branch model_bringup_backup_20261202), pushed to origin.
+- 19:40 UTC heartbeat: GR.1 perf attempt 1 working (transcript live); resident runner loading for it (217 GB RSS); host RAM avail 125 GB with the model held.

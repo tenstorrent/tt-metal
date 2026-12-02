@@ -6,7 +6,8 @@ load, and the engine's placement (column 11 vs row 0) beside each region type it
 
 test_gather_engine_ab (one model load, BATCH_SHARED; layers 0-20 under DECODER_SKIP=decode, the gate's switches). Cells
 (GE_CELLS, default lanes4x2k_p131072 / 262144 / 524288 / 786432 / 1024000, lanes4x1792s_p786432: test_section_jitter's
-PackedCell, the walls' ladder chunk; the on side takes the engine per chunk by GATHER_ENGINE_MIN_HIST). Sides off / on through packed_common.switch (PACKED_GATHER_ENGINE), each warmed
+PackedCell, the walls' ladder chunk; the on side takes the engine per chunk by GATHER_ENGINE_MIN_HIST; GR.1, OV-115: a
+cell name ending in "r", e.g. lanes4x2k_p1024000r, is the resumed path: write_start = start + 128 on the timed chunk). Sides off / on through packed_common.switch (PACKED_GATHER_ENGINE), each warmed
 first. Per cell:
 - walls: GE_N (20) rounds, each side once a round (the first side alternating round by round: ABBA) (the real previous chunk untimed, then the timed chunk, no stamps,
   no profiler): the unprofiled wall's median;
@@ -231,9 +232,9 @@ class Tag:
             cur["k"] = ("topk", i)
             return o_topk(self_, i, steps)
 
-        def score(self_, i, steps):
+        def score(self_, i, steps, **kw):  # (GR.1: then=)
             cur["k"] = ("score", i)
-            return o_score(self_, i, steps)
+            return o_score(self_, i, steps, **kw)
 
         def e_region(self_, key, steps, section, oob=None, **kw):
             if me.on and self_._e_live():
@@ -276,7 +277,9 @@ def _run(cell, prev: bool, mode: str = "wall", it: int | None = None, serial=Non
     segs, ids, sts = [], [], []
     for k in order:
         s = cell.h - (lens[k] if prev else 0)
-        segs.append(Segment(k, s, s + lens[k], None))
+        # GR.1 (OV-115): resumed = write_start start + 128 on the timed chunk (ladder_common.REPLAY), steady = None
+        w = s + 128 if (getattr(cell, "resumed", False) and not prev) else None
+        segs.append(Segment(k, s, s + lens[k], w))
         ids.append(cell.text[k * SHIFT + s : k * SHIFT + s + lens[k]].long())
         sts.append(cell.states[k])
     desc = cell.make(segs)
@@ -584,13 +587,15 @@ def test_gather_engine_ab(mesh_device, monkeypatch):
     want = max(cap, int(S.data["target"]["seq"]))
     monkeypatch.setitem(S.data["target"], "seq", want)
     nslots = max(len(SJ.LENS[c.rsplit("_p", 1)[0]]) for c in cells)
+    # GR.1 (OV-115): a cell name ending in "r" (lanes4x2k_p1024000r) is the RESUMED path (every segment a request's first
+    # chunk after a prefix hit: write_start = start + 128, the bounded replay); without it the steady (carry) path
     monkeypatch.setenv("WALLS_FRESH_SLOTS", str(nslots))
     runtime, adapter, hf, params = SP._runtime(mesh_device, layers, CHUNK, want)
     model = runtime.model
     loaded = model.skip_mode
     if loaded != "decode":
         model.use_decoder_skip("decode")
-    pos = [int(c.rsplit("_p", 1)[1]) for c in cells]
+    pos = [int(c.rsplit("_p", 1)[1].rstrip("r")) for c in cells]
     text = PositionGolden(S, (nslots - 1) * SHIFT + max(pos) + 2048 + CHUNK, CHUNK).tokens()
     serial, tag = Serial(monkeypatch), Tag(monkeypatch)
     print(f"GE1 cells {cells}, N {n}, stamped {n_st}, profiled {n_prof}", flush=True)
@@ -600,7 +605,8 @@ def test_gather_engine_ab(mesh_device, monkeypatch):
     try:
         for c in cells:
             case, h = c.rsplit("_p", 1)
-            cell = SJ.PackedCell(runtime, kv, mesh_device, layers, case, int(h), text)
+            cell = SJ.PackedCell(runtime, kv, mesh_device, layers, case, int(h.rstrip("r")), text)
+            cell.resumed = h.endswith("r")  # (GR.1, OV-115)
             with packed("on"), _pc.switch("PACKED_GLUED", "on"):
                 res = _cell(cell, mesh_device, c, n, n_st, n_prof, serial, tag)
             raw[c] = res
@@ -622,7 +628,9 @@ def test_gather_engine_ab(mesh_device, monkeypatch):
     worse, wworse, mism, builds = 0, 0, 0, 0
     for c, sm in sums.items():
         case, p = c.rsplit("_p", 1)
-        tag_ = {"lanes4x2k": f"p{p}", "lanes8x1k": f"8x1k_p{p}"}.get(case, f"s1792_p{p}")  # (PK8.1: 8 x 1024)
+        rs = "_resumed" if p.endswith("r") else ""  # (GR.1, OV-115)
+        p = p.rstrip("r")
+        tag_ = {"lanes4x2k": f"p{p}", "lanes8x1k": f"8x1k_p{p}"}.get(case, f"s1792_p{p}") + rs  # (PK8.1: 8 x 1024)
         off, on = sm["off"], sm["on"]
         _record(f"ge_exposed_ms_off_{tag_}", round(off["exposed"], 3))
         _record(f"ge_exposed_ms_on_{tag_}", round(on["exposed"], 3))

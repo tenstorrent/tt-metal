@@ -2041,3 +2041,56 @@
   (MemAvailable - load = 39.8 GiB < 40 GiB reserve, 88 GiB driver leaks; reboot needed). Not run: gate DG.1 (5120
   cross_branch + determinism), test_header_tail (needs its own model: BATCH_MAX_SEQ 147456), test_compress_kv_served,
   5120 contract tests, `orchestrator measure --task DG.1`. Details: results/DG.1_report.md.
+
+## GR.1 (perf, attempt 1, 2026-12-02): gather-engine per-region overhead (GATHER_ENGINE_MERGE)
+- Step 0, the map (tests/perf/test_gr1_region_map.py, one traced chunk a cell on the resident load, the gate's
+  packed switches; every top-level ttnn call that launched a device op, the engine's regions, drains, layers).
+  Launched regions a chunk: 4x2k 1M 19 (L0 attn; L1 dec, attn; L2 tails, score, topk, attn; L3-L7 attn; L8 tails,
+  score, topk, attn; L9-L10 attn; L14 tails), 4x2k 524k 14, 8x1k 1M 15 (L8 topk skipped by the walk's estimate).
+  Between two regions of one layer:
+  - tails(s) -> score(s): 6 ops (8x1k: 10): the index-key decodes (unpack_fp8_rows on the full grid), the keys'
+    drain (the engine itself) and the owned key send (chunk_program on column 11, fabric).
+  - score(s) -> topk(s): 0 ops: BACK TO BACK (L2 and L8 at 4x2k 1M; L2 at 524k and at 8x1k 1M).
+  - topk(s) -> attn(s): 30 ops (the sparse-attention prep on the full grid, the glued window send layer_send =
+    fabric, the history drain).
+  - dec -> attn(1): 15 ops (norms, the engram CCLs high_bw_all_gather / all_to_all, projections).
+  - every other pair: the MoE between (the engine exits before it, as now).
+  So under the owner's core rule (no capping non-matmul ops) only score -> topk can share one launch.
+- Expected saving a chunk (written before building), GE.1 host costs from the probe (a region: load + stall group
+  0.063, launch 0.096, STOP 0.038, clear 0.024 ms = ~0.22 ms host): 4x2k 1M / 786k 2 merges = host -0.44 ms; 524k,
+  8x1k 1M, 4x1792s: 1-2 merges = -0.22 to -0.44 ms; 262k: 0 (the engine is off below GATHER_ENGINE_MIN_HIST).
+  Device: per merge one STOP / started-quantum / clear barrier / relaunch fewer (GZ.1: a region's fixed cost
+  0.02-0.04 ms): -0.02 to -0.08 ms. The chunk is device-bound (host enqueue ~80 ms vs wall ~120 ms), so walls ~0
+  (within noise); a launch-count win by construction (perf_guide s10). Steady and resumed alike (the same regions).
+- (2), the done word from our forks, estimated and NOT built: after (1) the regions that end with one of our forks
+  are tails (the query rope), the merged score+topk (block_keys), the decodes (our own ready-word program), and
+  the attention regions carrying packs: ~6-8 a chunk x 0.038 ms host of the signal launch = -0.25..-0.3 ms host and
+  ~0.03 ms device (a 1-core program launch each), on a device-bound chunk; it needs an option + runtime args in
+  3+ forks' kernels and program factories, C++ builds and each fork's regression. Does not pay (brief: build only
+  where it pays): reported, not built.
+- Built (1) for score -> topk only: GATHER_ENGINE_MERGE (tt/settings.py, call-time, default on; off = GZ.1).
+  gather_hide.Hide._e_region(hold=key) keeps a launched region open (no STOP, no clear); the next _e_region with
+  that key joins it (_e_join: its steps, a control word only if the back-off state changes, then the end).
+  _e_end does the packs and STOP, and _e_clear does the clear. Any other engine entry (another region,
+  drain_for, close) first ends a held region (_e_close_held). packed_glued._index_dynamic passes then=("topk", i)
+  to Hide.score only when nothing between launches a device op: no candidate pool (its typecast), the derive's idx
+  tables already made by the begin program (dv._ran == ()), and pass 0 needs no phase copy.
+- DS41-382 decides the condition: an op spanning both sub-devices fails inside a region, so a held region allows 0
+  ops between. DS41-440: the stall group stays set at the (single) load. DS41-445: no new device wait (the
+  boundary is no launch). K-83: device ms from rt profiles is diagnostic only; the stamps judge exposure.
+- Measured (results/GR.1_report.md; one load, 24 cells, 4x2k / 4x1792s / 8x1k x 262k-1M x steady / resumed, ABBA,
+  12 walls / 4 stamped / 2 profiled a side): regions -1 / -2 a chunk as mapped; 0 of 21 layers differ; 0 builds;
+  walls / host enqueue / exposure / device flat (wall gain mean -0.13, median -0.21, range -0.84..+0.66 ms where the
+  engine runs; the 262k cells, identical paths, show +-1.9 ms of noise). Versus the expectation (host -0.2..-0.4,
+  device -0.02..-0.08, walls ~0): as expected, below the noise. Kept on as a launch-count win by construction; the
+  owner decides from the on / off table.
+- A/B test change: test_gather_engine_ab cells take a trailing "r" = resumed (write_start = start + 128, OV-115);
+  its Tag.score wrapper passes kwargs (then=).
+- Gotchas: DS41-459 (a test's ttnn wrappers must keep docstrings, or PACKED_KEYS_OWNED silently falls off). And as
+  PK8.2: GATHER_ENGINE_MERGE is not in bringup/hooks.py batch_call_settings (outside this task's paths), so tests
+  switch it with packed_common.switch in one load.
+- Rule 20, per-chunk values touched: none new. The hold decision is host-side (indexer kind, derive state, pass-0
+  phase flag from the chunk layout); the engine's launch values and the STOP word are runtime args as before.
+- Core map: unchanged (engine column 11, 9 cores, no matmul; signal (0, 0); compute 11 x 10, <= 110 matmul cores).
+- Re-run: gate `PYTHONPATH=$PWD python -m models.demos.common.bringup gate GR.1 --spec $BRINGUP_SPEC --check`; map
+  and A/B commands in results/GR.1_report.md "Re-run".

@@ -1,0 +1,88 @@
+{
+ "used": [
+  {
+   "id": "DS41-382",
+   "how": "an op spanning both sub-devices fails in a region: a region is held for the next one only when 0 device ops run between (score -> topk), never by capping the ops between",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-440",
+   "how": "kept set_sub_device_stall_group([SubDeviceId(0)]) at the held region's single load in the refactored _e_region",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-445",
+   "how": "the merged boundary adds no device wait (no launch, a control word only on a back-off change)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-439",
+   "how": "the map counts regions after GATHER_ENGINE_SKIP=est (e.g. L14 score/topk, 8x1k L8 topk skipped); a joined region takes its est cover too",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "K-83",
+   "how": "judged exposure by the stamps; rt-profiled device ms of the two sub-devices reported as a diagnostic only",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-459",
+   "how": "found here: the probe's ttnn wrappers needed functools.update_wrapper or owned_keys._has_fork turned PACKED_KEYS_OWNED off in the traced chunk",
+   "traced": true,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "which device ops sit between the packed chunk's gather-engine regions (now DS41-460 and tests/perf/test_gr1_region_map.py)",
+  "the GE.1/GZ.1 A/B test measured the steady path only; resumed cells added here (OV-115)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding or inflated work: the merged region runs the same score / top-k programs and the same engine table; bit-identical outputs (0 of 21 layers differ in 24 cells)"
+  },
+  {
+   "id": "OV-114",
+   "answer": "done",
+   "evidence": "the A/B includes 8x1k next to 4x2k and 4x1792s at 262k/524k/786k/1M (results/GR.1_report.md); the gate's ladder runs LADDER_CASES=4x2k,4x1792s,8x1k"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "every A/B cell measured steady and resumed (write_start = start + 128; test_gather_engine_ab cell suffix r); both in the report table"
+  }
+ ],
+ "cited_only": [
+  "DS41-460"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "GR.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-02T20:21:21",
+  "head": "5d11f9c5f5c",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GR.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GR.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/GR.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_engine_ab.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_gr1_region_map.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_hide.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_glued.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

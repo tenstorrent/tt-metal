@@ -1757,6 +1757,15 @@ TABLE = {
         "region; the walk takes it from there) instead of after the whole region; off = segment by segment, every key "
         "piece ready from the next region (GE.1). The same decodes into the same buffers either way",
     ),
+    "GATHER_ENGINE_MERGE": Setting(
+        "on",
+        ("on", "off"),
+        "GR.1 (OWNER 2026-12-02), call-time: on = back-to-back gather-engine regions of a layer (nothing between them "
+        "launches a device op: the packed indexer score then its first top-k pass at a KV-source layer) run under ONE "
+        "engine launch and ONE sub-device load / clear; the boundary is no launch (a control word only where the "
+        "back-off state changes, GATHER_ENGINE_BACKOFF); off = one launch, STOP and load / clear a region (GZ.1). The "
+        "same bytes either way",
+    ),
     "SINGLE_GATHER_ENGINE": Setting(
         "on",
         ("on", "off"),

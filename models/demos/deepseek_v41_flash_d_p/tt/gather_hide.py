@@ -1145,6 +1145,8 @@ class Hide:
         # its region's estimated cover off it (a tails region with its tails always); what the estimate misses is
         # drained at the deadline
         self.e_skip = str(settings.get("GATHER_ENGINE_SKIP")) == "est"
+        self.e_merge = str(settings.get("GATHER_ENGINE_MERGE")) == "on"  # GR.1
+        self.e_open = None  # GR.1: a region held open for the one that follows back to back (``_e_region``)
         self.e_cover = {"attn": ENGINE_COVER_ATTN_MS, "topk": ENGINE_COVER_TOPK_MS, "tails": ENGINE_COVER_TAILS_MS}
         hmax = max(int(st) for g in self.groups.values() for st in g.starts)
         self.e_cover["score"] = ENGINE_COVER_SCORE_MS_M * hmax / 1e6
@@ -1228,9 +1230,24 @@ class Hide:
     def _e_live(self) -> bool:
         return len(self.e_drained) < len(self.e_dl)
 
-    def _e_region(self, key, steps: list, section: str, oob: int | None = None, dyn: bool = False):
+    def merge_on(self) -> bool:
+        """GR.1 (GATHER_ENGINE_MERGE=on, the engine's chunk): a region may be held open for the region that follows it
+        back to back (``_e_region(hold=...)``)."""
+        return self.eng is not None and getattr(self, "e_merge", False)
+
+    def _e_region(self, key, steps: list, section: str, oob: int | None = None, dyn: bool = False, hold=None):
         """One region: the engine launched beside ``steps`` (sub-device 1), the next history pack after them (the
-        engine runs beside it too; its bit from the next launch), then the STOP word; the clear joins both."""
+        engine runs beside it too; its bit from the next launch), then the STOP word; the clear joins both.
+
+        GR.1 (GATHER_ENGINE_MERGE): ``hold`` = the key of the region that follows back to back (the caller launches
+        no device op in between): the region stays open (no STOP, no clear) and that region's ``_e_region`` runs its
+        steps in it (one launch, one sub-device load / clear for both; the boundary writes a control word only where
+        the back-off state changes). Any other engine call first closes a held region (``_e_close_held``)."""
+        op = getattr(self, "e_open", None)
+        if op is not None:
+            if op["join"] == key:
+                return self._e_join(op, key, steps, section)
+            self._e_close_held()
         if self.e_packs and not (self.e_ready >> self.e_hbit[self.e_packs[0]]) & 1:  # (the first source: before)
             self._e_pack(self.e_packs[0])
         packs = [] if key[0] == "tails" else list(self.e_packs[:PACKS_A_REGION])
@@ -1254,6 +1271,7 @@ class Hide:
             # default it waits for every sub-device: the whole queue then waited 5-8 ms for the walk's ready work)
             mesh.set_sub_device_stall_group([ttnn.SubDeviceId(0)])
         gather_engine._host("load", t_load)
+        held = False
         try:
             if st is not None:
                 log.append(("key", str(key), None))  # (diagnostic: the region's key, tests)
@@ -1268,24 +1286,76 @@ class Hide:
                 for step in steps:
                     profiler.signpost(section)
                     out = step(out)
-                if st is not None and packs:
-                    log.append(("end_own", None, st("compute")))  # (diagnostic: the region's own steps, packs after)
-                if back:
-                    _as_sends(lambda: eng.signal(gather_engine.ST_RUN, gen))
-                for s_ in packs:
-                    self._e_pack(s_)
-                if st is not None:
-                    log.append(("end_compute", None, st("compute")))
-                _as_sends(lambda: eng.signal(gather_engine.ST_STOP, gen))
-            if st is not None:
-                log.append(("end_gather", -1, st("gather")))
-                LOG.append(log)
+            state = dict(join=hold, gen=gen, back=back, packs=packs, st=st, log=log, key=key)
+            if hold is not None:
+                self.e_open = state
+                held = True
+                STATS["engine_held"] = STATS.get("engine_held", 0) + 1
+                return out
+            self._e_end(state)
             return out
         finally:
-            t_clear = time.perf_counter()
-            mesh.clear_loaded_sub_device_manager()  # (joins both sub-devices)
-            gather_engine._host("clear", t_clear)
-            STATS["regions"] += 1
+            if not held:
+                self._e_clear()
+
+    def _e_join(self, op: dict, key, steps: list, section: str):
+        """GR.1: region ``key``'s steps in the held region ``op`` (no launch, no sub-device switch), then its end."""
+        self.e_open = None
+        eng = self.eng
+        try:
+            self._e_sim_take(self.e_cover.get(key[0], 0.0))
+            back = key[0] in self.e_backoff
+            out = None
+            with nonmm_on_mm_grid():
+                if back != op["back"]:  # (the boundary's control word: only where the back-off state changes)
+                    _as_sends(lambda: eng.signal(gather_engine.ST_BACKOFF if back else gather_engine.ST_RUN, op["gen"]))
+                for step in steps:
+                    profiler.signpost(section)
+                    out = step(out)
+            op["back"], op["key"] = back, (op["key"], key)
+            if op["log"]:
+                op["log"][0] = ("key", str(op["key"]), None)
+            STATS["engine_joined"] = STATS.get("engine_joined", 0) + 1
+            self._e_end(op)
+            return out
+        finally:
+            self._e_clear()
+
+    def _e_end(self, op: dict) -> None:
+        """A region's end on the compute side: the back-off lifted, its trailing packs, the STOP word (the caller
+        clears the sub-device manager)."""
+        eng, st, log, gen = self.eng, op["st"], op["log"], op["gen"]
+        with nonmm_on_mm_grid():
+            if st is not None and op["packs"]:
+                log.append(("end_own", None, st("compute")))  # (diagnostic: the region's own steps, packs after)
+            if op["back"]:
+                _as_sends(lambda: eng.signal(gather_engine.ST_RUN, gen))
+            for s_ in op["packs"]:
+                self._e_pack(s_)
+            if st is not None:
+                log.append(("end_compute", None, st("compute")))
+            _as_sends(lambda: eng.signal(gather_engine.ST_STOP, gen))
+        if st is not None:
+            log.append(("end_gather", -1, st("gather")))
+            LOG.append(log)
+
+    def _e_clear(self) -> None:
+        t_clear = time.perf_counter()
+        self.mesh.clear_loaded_sub_device_manager()  # (joins both sub-devices)
+        gather_engine._host("clear", t_clear)
+        STATS["regions"] += 1
+
+    def _e_close_held(self) -> None:
+        """GR.1: a held region whose follower did not come (another engine call came first): its end now."""
+        op = getattr(self, "e_open", None)
+        if op is None:
+            return
+        self.e_open = None
+        STATS["engine_held_closed"] = STATS.get("engine_held_closed", 0) + 1
+        try:
+            self._e_end(op)
+        finally:
+            self._e_clear()
 
     def _e_tails(self, s: int, i: int, steps: list):
         """At source s's layer (after its compressor's writes): every segment's tails packed, then sent whole by the
@@ -1320,6 +1390,7 @@ class Hide:
         them, then one drain launch; a keys deadline: one drain launch)."""
         if self.eng is None or s not in self.e_slot:
             return
+        self._e_close_held()  # (GR.1: a drain never runs inside a held region)
         want = None
         for t, (kd, s2, _, _) in enumerate(self.e_dl):
             if s2 == s and (kd == kind or kd == "all" or (kind == "h" and kd == "k" and want is None)):
@@ -1351,17 +1422,20 @@ class Hide:
         if self.eng is not None:
             self.drain_for(s, "k")
 
-    def score(self, i: int, steps: list):
+    def score(self, i: int, steps: list, then=None):
         """GZ.1 (GATHER_ENGINE_SCORE=on): layer i's packed indexer score (the ring scorer on keys already gathered,
-        11 x 10, no fabric) as an engine region, after its keys' drain; else the steps alone."""
+        11 x 10, no fabric) as an engine region, after its keys' drain; else the steps alone. GR.1: ``then`` = the key
+        of the region that follows back to back (``_e_region(hold=)``; GATHER_ENGINE_MERGE=on only)."""
         if self.eng is not None and self.e_score:
-            return self._e_region(("score", i), steps, "indexer")
+            return self._e_region(("score", i), steps, "indexer", hold=then if self.merge_on() else None)
         out = None
         for step in steps:
             out = step(out)
         return out
 
     def close(self) -> None:
+        if self.eng is not None:
+            self._e_close_held()
         if self.eng is not None:  # (every slot drained: the arrival counters back at 0 for the next chunk)
             for s in sorted(self.e_slot):
                 self.drain_for(s, "h")

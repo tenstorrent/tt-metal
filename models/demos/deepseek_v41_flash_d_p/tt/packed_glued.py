@@ -1639,7 +1639,20 @@ class GluedCall(OneCall):
             )
 
         if self.hide is not None and gathered:  # GZ.1 (GATHER_ENGINE_SCORE): the score as an engine region
-            logits = self.hide.score(i, [score_step])
+            # GR.1 (GATHER_ENGINE_MERGE): the score's region held open for the first top-k pass when nothing between
+            # them launches a device op (no candidate pool's typecast, the derive's idx tables already made this chunk
+            # by the begin program, pass 0 needs no phase copy): one engine launch and sub-device switch for both
+            then = None
+            if self.hide.merge_on() and not cand and self.dv is not None and g.passes > 0:
+                ip = (int(ix.chunk), int(ix.ratio), int(t), BSEL_BLOCK if bsel else 1, 0, False)
+                js0 = []
+                for qq in range(g.n):
+                    e0 = g.entry(qq, 0)
+                    if e0 is not None and e0[0] not in js0:
+                        js0.append(e0[0])
+                if self.dv._ran.get(("idx", ip)) == () and not any(Call(g, 0, js0, roll=False).phases(g)):
+                    then = ("topk", i)
+            logits = self.hide.score(i, [score_step], then=then)
         else:
             logits = score_step(None)
         STATS["max_calls"] = max(STATS.get("max_calls", 0), 1)  # (PB.7C: ring calls this layer)
