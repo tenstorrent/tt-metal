@@ -30,6 +30,7 @@ def main() -> None:
     ap.add_argument("--first", type=int, required=True)
     ap.add_argument("--last", type=int, required=True, help="inclusive")
     ap.add_argument("--ends", action="store_true", help="also build the embedding and the head")
+    ap.add_argument("--expert-dtype", default="bfloat4_b", choices=["bfloat4_b", "bfloat8_b"])
     args = ap.parse_args()
     config = ErgoConfig.from_model_dir(MODEL_DIR)
     checkpoint = ErgoCheckpoint(MODEL_DIR)
@@ -50,6 +51,7 @@ def main() -> None:
                 layer_ids=[layer_idx],
                 with_embedding=False,
                 with_head=False,
+                expert_dtype=getattr(ttnn, args.expert_dtype),
             )
             logger.info(f"[ergo-pf] layer {layer_idx} cache built in {time.time() - t0:.0f} s")
     finally:

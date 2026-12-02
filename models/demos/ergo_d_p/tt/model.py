@@ -28,9 +28,11 @@ CACHE_VERSION = 3
 COMPLETE_MARKER = ".complete"
 
 
-def weight_cache_dir(cache_root, config, mesh_shape, expert_dtype) -> Path:
+def weight_cache_dir(cache_root, config, mesh_shape, expert_dtype, attention_dtype=ttnn.bfloat8_b) -> Path:
     rows, cols = mesh_shape
-    return Path(cache_root) / f"{config.fingerprint}-mesh{rows}x{cols}-{expert_dtype.name.lower()}-v{CACHE_VERSION}"
+    attention = "" if attention_dtype == ttnn.bfloat8_b else f"-attn-{attention_dtype.name.lower()}"
+    name = f"{config.fingerprint}-mesh{rows}x{cols}-{expert_dtype.name.lower()}{attention}-v{CACHE_VERSION}"
+    return Path(cache_root) / name
 
 
 class ErgoModel:
@@ -46,19 +48,24 @@ class ErgoModel:
         with_embedding=True,
         with_head=True,
         expert_dtype=ttnn.bfloat4_b,
+        residual_dtype=ttnn.bfloat16,
+        expert_dtype_overrides=None,
+        attention_dtype=ttnn.bfloat8_b,
     ):
         self.mesh_device = mesh_device
+        self.residual_dtype = residual_dtype
         self.config = config
         self.ccl = ccl_manager
         self.mesh_config = MeshConfig(mesh_device.shape, tp=mesh_device.shape[1])
         self.seq_len_per_chip = chunk_size // self.mesh_config.sp
         self.cache_dir = weight_cache_dir(cache_root, config, tuple(mesh_device.shape), expert_dtype)
+        expert_dtypes = {i: expert_dtype for i in range(config.num_hidden_layers)} | dict(expert_dtype_overrides or {})
         self.transformation_mat = build_transformation_mat(mesh_device)
         self.layer_ids = list(range(config.num_hidden_layers)) if layer_ids is None else list(layer_ids)
         self.cache_hits = []
 
         if with_embedding:
-            state = self._state("embedding", lambda: checkpoint.tensors(["tok_embeddings.weight"]))
+            state = self._state(self.cache_dir / "embedding", lambda: checkpoint.tensors(["tok_embeddings.weight"]))
             table = state["tok_embeddings.weight"].to(torch.bfloat16)[None, None] if state else None
             del state
             self.embedding = ttnn.as_tensor(
@@ -71,9 +78,9 @@ class ErgoModel:
                 cache_file_name=get_cache_file_name(self.cache_dir / "embedding", "table"),
             )
             del table
-            self._mark_complete("embedding")
+            self._mark_complete(self.cache_dir / "embedding")
         if with_head:
-            state = self._state("head", lambda: checkpoint.tensors(["norm.weight", "output.weight"]))
+            state = self._state(self.cache_dir / "head", lambda: checkpoint.tensors(["norm.weight", "output.weight"]))
             norm = state["norm.weight"].float().reshape(1, 1, 1, -1) if state else None
             head = state["output.weight"].T.contiguous()[None, None] if state else None
             del state
@@ -96,12 +103,16 @@ class ErgoModel:
                 cache_file_name=get_cache_file_name(self.cache_dir / "head", "lm_head"),
             )
             del head
-            self._mark_complete("head")
+            self._mark_complete(self.cache_dir / "head")
 
         self.layers = []
         for layer_idx in self.layer_ids:
-            name = f"layer_{layer_idx:02d}"
-            state = self._state(name, lambda i=layer_idx: checkpoint.layer(i))
+            # A layer's cache lives with the other layers of its expert dtype.
+            unit = weight_cache_dir(
+                cache_root, config, tuple(mesh_device.shape), expert_dtypes[layer_idx], attention_dtype
+            )
+            unit = unit / f"layer_{layer_idx:02d}"
+            state = self._state(unit, lambda i=layer_idx: checkpoint.layer(i))
             self.layers.append(
                 ErgoDecoderLayer(
                     mesh_device,
@@ -111,36 +122,41 @@ class ErgoModel:
                     ccl_manager,
                     self.mesh_config,
                     self.seq_len_per_chip,
-                    self.cache_dir / name,
-                    expert_dtype=expert_dtype,
+                    unit,
+                    expert_dtype=expert_dtypes[layer_idx],
+                    attention_dtype=attention_dtype,
                 )
             )
             del state
-            self._mark_complete(name)
+            self._mark_complete(unit)
         self.head_compute = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=False
         )
 
-    def _state(self, name, read) -> dict:
-        """The checkpoint tensors of ``name``, or {} when its cache is complete (load from cache only)."""
-        hit = (self.cache_dir / name / COMPLETE_MARKER).exists()
-        self.cache_hits.append((name, hit))
-        logger.info(f"[ergo-pf] weight cache {'hit' if hit else 'miss'}: {self.cache_dir / name}")
+    def _state(self, unit: Path, read) -> dict:
+        """The checkpoint tensors of cache unit ``unit``, or {} when it is complete (load from cache only)."""
+        hit = (unit / COMPLETE_MARKER).exists()
+        self.cache_hits.append((unit.name, hit))
+        logger.info(f"[ergo-pf] weight cache {'hit' if hit else 'miss'}: {unit}")
         if hit:
             return {}
-        (self.cache_dir / name).mkdir(parents=True, exist_ok=True)
+        unit.mkdir(parents=True, exist_ok=True)
         return read()
 
-    def _mark_complete(self, name) -> None:
-        (self.cache_dir / name / COMPLETE_MARKER).touch()
+    def _mark_complete(self, unit: Path) -> None:
+        (unit / COMPLETE_MARKER).touch()
 
     def embed(self, tokens):
-        """SP-sharded uint32 tokens [1, 1, chunk/SP] -> the bf16 residual stream [1, 1, chunk/SP, hidden]."""
+        """SP-sharded uint32 tokens [1, 1, chunk/SP] -> the residual stream [1, 1, chunk/SP, hidden]."""
         x = ttnn.embedding(tokens, self.embedding, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
         x = ttnn.unsqueeze_to_4D(x)
         full = self.mesh_config.allgather(x, self.ccl, axis=self.mesh_config.tp_axis, dim=3)
         x.deallocate(True)
-        return full
+        if self.residual_dtype == ttnn.bfloat16:
+            return full
+        cast = ttnn.typecast(full, self.residual_dtype)
+        full.deallocate(True)
+        return cast
 
     def prefill_forward(
         self, x, rope_mats, kv_cache, slot, actual_start, actual_end, skip_lm_head=True, on_layer_complete=None
@@ -166,6 +182,10 @@ class ErgoModel:
         normed = ttnn.rms_norm(
             x, weight=self.final_norm, epsilon=self.config.rms_norm_eps, compute_kernel_config=self.head_compute
         )
+        if normed.dtype != ttnn.bfloat16:
+            cast = ttnn.typecast(normed, ttnn.bfloat16)
+            normed.deallocate(True)
+            normed = cast
         logits = ttnn.matmul(normed, self.lm_head, dtype=ttnn.bfloat16, compute_kernel_config=self.head_compute)
         normed.deallocate(True)
         return logits

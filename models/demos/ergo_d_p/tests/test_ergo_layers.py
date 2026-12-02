@@ -44,7 +44,7 @@ LAYER_GROUPS = [list(range(start, start + 8)) for start in range(0, 64, 8)]
 FLAGGED_LAYERS = [5, 9, 10, 13, 18, 57, 63]
 
 
-def run_layer(mesh_device, config, checkpoint, trace_dir, layer_idx):
+def run_layer(mesh_device, config, checkpoint, trace_dir, layer_idx, residual_dtype=ttnn.bfloat16):
     """Teacher-force one layer; return (output PCC, K PCC, V PCC)."""
     n = num_tokens(trace_dir)
     ref = trace_streams(
@@ -70,20 +70,21 @@ def run_layer(mesh_device, config, checkpoint, trace_dir, layer_idx):
     )
     outputs = []
     for start, end in prefill.chunks(n):
-        x = prefill.shard_rows(ref[layer_input_name(layer_idx)], start)
+        x = prefill.shard_rows(ref[layer_input_name(layer_idx)], start, residual_dtype)
         out = model.prefill_forward(x, prefill.rope, prefill.kv, 0, start, end)
         outputs.append(prefill.gather_rows(out))
         out.deallocate(True)
     import torch
 
     out = torch.cat(outputs)[:n]
-    tag = f"{trace_dir.name} L{layer_idx}"
+    tag = f"{trace_dir.name} {residual_dtype.name} L{layer_idx}"
     pcc(f"{tag} output", ref[f"decoder_output_layer_{layer_idx}"], out)
     per_position = position_pccs(f"{tag} output", ref[f"decoder_output_layer_{layer_idx}"], out)
     out_pcc = float(per_position.min())
     if "ERGO_RESULTS_DIR" in os.environ:
         row = {
             "trace": trace_dir.name,
+            "residual": residual_dtype.name,
             "layer": layer_idx,
             "pcc": per_position.tolist(),
             "ref_norm": ref[f"decoder_output_layer_{layer_idx}"].float().norm(dim=-1).tolist(),
@@ -110,14 +111,15 @@ def run_layer(mesh_device, config, checkpoint, trace_dir, layer_idx):
     [("trace", group) for group in LAYER_GROUPS] + [("long", [0, 1, 3]), ("trace", FLAGGED_LAYERS)],
     ids=[f"trace-L{g[0]}-{g[-1]}" for g in LAYER_GROUPS] + ["long-L0-1-3", "trace-flagged"],
 )
+@pytest.mark.parametrize("residual_dtype", [ttnn.bfloat16, ttnn.float32], ids=["bf16-residual", "fp32-residual"])
 @pytest.mark.timeout(1800)
-def test_layer_teacher_forced(mesh_device, device_params, trace_name, layers):
+def test_layer_teacher_forced(mesh_device, device_params, trace_name, layers, residual_dtype):
     config = ErgoConfig.from_model_dir(MODEL_DIR)
     checkpoint = ErgoCheckpoint(MODEL_DIR)
     trace_dir = TRACE_DIR if trace_name == "trace" else LONG_TRACE_DIR
     failed = []
     for layer_idx in layers:
-        scores = run_layer(mesh_device, config, checkpoint, trace_dir, layer_idx)
+        scores = run_layer(mesh_device, config, checkpoint, trace_dir, layer_idx, residual_dtype)
         if min(scores) < PCC_GATE:
             failed.append((layer_idx, scores))
     assert not failed, f"layers below PCC {PCC_GATE} (output, K, V): {failed}"
@@ -125,9 +127,26 @@ def test_layer_teacher_forced(mesh_device, device_params, trace_name, layers):
 
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
-@pytest.mark.parametrize("expert_dtype", [ttnn.bfloat4_b, ttnn.bfloat8_b], ids=["experts-bfp4", "experts-bfp8"])
 @pytest.mark.timeout(2400)
-def test_layer_halves(mesh_device, device_params, expert_dtype):
+@pytest.mark.parametrize("expert_dtype", [ttnn.bfloat4_b, ttnn.bfloat8_b], ids=["experts-bfp4", "experts-bfp8"])
+@pytest.mark.parametrize(
+    "layers",
+    [FLAGGED_LAYERS] + [list(range(start, start + 16)) for start in range(0, 64, 16)] + [[63]],
+    ids=["flagged"] + [f"all-L{start}-{start + 15}" for start in range(0, 64, 16)] + ["L63"],
+)
+def test_layer_halves(mesh_device, device_params, expert_dtype, layers):
+    run_halves(mesh_device, layers, expert_dtype, ttnn.bfloat8_b)
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+@pytest.mark.timeout(2400)
+def test_layer_halves_bf16_attention(mesh_device, device_params):
+    """Layer 63's halves with bf16 attention weights: whether its position-12 router flip follows attention precision."""
+    run_halves(mesh_device, [63], ttnn.bfloat4_b, ttnn.bfloat16)
+
+
+def run_halves(mesh_device, layers, expert_dtype, attention_dtype):
     """Per-position PCC of each half of the flagged layers, each half fed HF's input: the attention half against
     HF's attention residual, the FFN half (from HF's attention residual) against HF's layer output."""
     import torch
@@ -135,7 +154,7 @@ def test_layer_halves(mesh_device, device_params, expert_dtype):
     config = ErgoConfig.from_model_dir(MODEL_DIR)
     checkpoint = ErgoCheckpoint(MODEL_DIR)
     n = num_tokens(TRACE_DIR)
-    for layer_idx in FLAGGED_LAYERS:
+    for layer_idx in layers:
         names = [
             layer_input_name(layer_idx),
             f"attention_output_layer_{layer_idx}",
@@ -154,6 +173,7 @@ def test_layer_halves(mesh_device, device_params, expert_dtype):
             False,
             False,
             expert_dtype=expert_dtype,
+            attention_dtype=attention_dtype,
         )
         layer = model.layers[0]
         attn_out, ffn_out, ids_hf_input, ids_dev_input = [], [], [], []
@@ -176,7 +196,9 @@ def test_layer_halves(mesh_device, device_params, expert_dtype):
             ffn_out.append(prefill.gather_rows(z))
         for half, out, ref_name in (("attention", attn_out, names[1]), ("ffn", ffn_out, names[2])):
             per_position = position_pccs(
-                f"halves {expert_dtype.name} L{layer_idx} {half}", ref[ref_name], torch.cat(out)[:n]
+                f"halves {expert_dtype.name} {attention_dtype.name} L{layer_idx} {half}",
+                ref[ref_name],
+                torch.cat(out)[:n],
             )
             if "ERGO_RESULTS_DIR" in os.environ:
                 with open(os.path.join(os.environ["ERGO_RESULTS_DIR"], "halves.jsonl"), "a") as fh:
@@ -194,7 +216,7 @@ def test_layer_halves(mesh_device, device_params, expert_dtype):
                 dev = torch.cat(ids)[:n].long()
                 flips = [p for p in range(n) if set(dev[p].tolist()) != set(hf_ids[p].tolist())]
                 logger.info(
-                    f"[ergo-pf] halves {expert_dtype.name} L{layer_idx} router top-8 set differs from HF ({label}) at {flips}"
+                    f"[ergo-pf] halves {expert_dtype.name} {attention_dtype.name} L{layer_idx} router top-8 set differs from HF ({label}) at {flips}"
                 )
         del model, prefill
         gc.collect()
