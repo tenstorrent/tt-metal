@@ -13,7 +13,7 @@ message id 2382: memory file preference-model-accuracy-method-standing-user-msg-
   clips/; TABLE.txt and pairs/ still to write).
 - Ledger: blx04 changes #6919 (data folder), #6920 (result folder).
 
-## Live jobs (09:10 PST 12-02)
+## Live jobs (09:08 PST 12-02)
 - All four CPU references are done (ref-r1, ref-r3, ref-ex4-lx, ref-ex4-hf): nothing of ours runs on the CPU.
   The 02:32 PST out-of-memory kill and refrun.sh's guards are in git history (f11bcff0f410). tt-buddy note
   6872a2f759f01f58: blx04's broker may power-cycle the host even while CPU-only jobs run, so a CPU reference keeps
@@ -179,7 +179,9 @@ Rows are appended to look2/look1124.jsonl. Each reading goes to the user by `ttp
   leaves 7.4 / 7.2 / 3.1; text-clip shimmer_p90 0.015 / 0.018 / 0.051. Stills and crops read: the authors' and
   main's clips draw saturated colour blobs at the same places from mid clip on; lx.s draws none, but has a dark
   smear over the sign and pale smears at the bottom edge late, and a softer hedgehog; text clip clean, another
-  background. No per-forward latents for lx.s (the .s variant saves none; the reference saved no final latent:
+  background. Not isolated yet: lx.s differs from main's twin by the tree and by Sol-Attn on forwards 3-4; lx.d is
+  the control (DIFF.txt says so; the 09:04 PST notify called Sol-Attn the finding, corrected in DIFF.txt and in
+  run 4198's chat message). No per-forward latents for lx.s (the .s variant saves none; the reference saved no final latent:
   forward03.pt is the input of its 4th forward, so a "final latent" compare against it is wrong, pcc 0.49).
 - Progress recorded on o413, o410, o440, o408, o379 (run 4198, 09:06 PST).
 ## Next
