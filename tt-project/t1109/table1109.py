@@ -84,14 +84,15 @@ def main(out, head):
                     "all dense as the relayer names it; not in a log of ours" if stem == "mystic8d" else "served default; not in a log of ours",
                     f"existing: /home/smarton/chat-run/drift2/{n}.mp4", n, M, V.get(n), f"strips/relayer/{n}.jpg", "served tree")
     # 3. this box, this tree: the control, the sweep, the same-box 0.25 end, the adapters
-    labels = [("s000", "strength 0: Turbo file as served (v1t.safetensors)"), ("s005", "Turbo + Mystic LoRA fused in memory at 0.05"),
+    labels = [("s000", "strength 0: Turbo file as served (v1t.safetensors)"),
+              ("s000r", "strength 0: Turbo file as served (v1t.safetensors)"), ("s005", "Turbo + Mystic LoRA fused in memory at 0.05"),
               ("s010", "Turbo + Mystic LoRA fused in memory at 0.10"), ("s015", "Turbo + Mystic LoRA fused in memory at 0.15"),
               ("s025", "Mystic 0.25 file as served (v1tm025.safetensors)"),
               ("hf", "HyperFlow adapter on the plain H3 transformer"), ("lx", "LightX2V adapter on the plain H3 transformer")]
     noise = {}
     for lab, model in labels:
         mine = sorted((d for d in idx.values() if d["label"] == lab and d["case"] == "ex4"),
-                      key=lambda d: (-d["forwards"], d["mode"] != "t", {42: 0, 44: 1, 43: 2}.get(d["seed"], 9)))
+                      key=lambda d: (-d["forwards"], d["mode"] != "t", {42: 0, 44: 1, 43: 2}.get(d["seed"], 9), d["seed"]))
         for d in mine:
             n = d["name"]
             n_new += 1
@@ -102,7 +103,7 @@ def main(out, head):
                 j = json.load(open(rec))
                 if j.get("ring_matmul_lofi") is not None:
                     attn += f"; ring attention matmuls LoFi: {'yes' if j['ring_matmul_lofi'] else 'no'}"
-            arm = {"s000": "control", "s025": "end, this box", "hf": "adapter", "lx": "adapter"}.get(lab, "sweep")
+            arm = {"s000": "control", "s000r": "Turbo's rate", "s025": "end, this box", "hf": "adapter", "lx": "adapter"}.get(lab, "sweep")
             add(arm, d["seed"], model, d["forwards"], attn, f"NEW (blx04 job {d['job']})", n, M, V.get(n), f"strips/{n}.jpg", TREE)
     cols = ["arm", "seed", "tree", "model", "fwd", "attention mode", "source", "kept_50", "kept_100", "kept_min", "measure says",
             "stills", "row verdict", "strip"]
@@ -117,8 +118,15 @@ def main(out, head):
         lines += ["", f"Not an ex4 row (case 1, start + last frame, so no background verdict): dddd-1344-c1-s42, Mystic 0.25 file as served, 4 forwards, "
                       f"{c1['pattern_ran']} from the log, seed 42, NEW (blx04 job {c1['job']}): clips/dddd-1344-c1-s42.mp4, strips/dddd-1344-c1-s42.jpg"]
     same = all(len(v) == 1 for v in noise.values())
+    # Turbo's own rate at the served cell (the 19:00 PST update): the Turbo file, 8 forwards all dense, this box, every seed
+    t8 = [r for r in rows if r[0] in ("control", "Turbo's rate") and r[4] == "8"]
+    rate = ("Turbo's own rate (Turbo file, 8 forwards all dense, this box, by stills): "
+            f"{sum(r[11] == 'REPAINTED' for r in t8)} of {len(t8)} seeds REPAINTED, {sum(r[11] == 'PARTLY' for r in t8)} PARTLY, "
+            f"{sum(r[11] == 'KEPT' for r in t8)} KEPT, {sum(r[11] == '-' for r in t8)} not read"
+            + "".join(f"; {x}: seeds {', '.join(r[1] for r in t8 if r[11] == x)}" for x in ("REPAINTED", "PARTLY") if any(r[11] == x for r in t8)))
     lines += ["", "CHECKS (from the files, by table1109.py)",
               f"start noise: the same per seed over all {n_new} NEW ex4 clips: {'yes' if same else 'NO: ' + str({k: len(v) for k, v in noise.items()})} (noise_sha256 in clips/index.jsonl)",
+              rate,
               f"disputed rows (measure and stills differ; the stills decide, RULE 4): {', '.join(disputed) if disputed else 'none'}",
               f"rows without a stills read or a measure: {', '.join(r[13] for r in rows if r[11] == '-' or r[9] == '-') or 'none'}",
               f"written {time.strftime('%H:%M PST %m-%d', time.gmtime(time.time() - 8 * 3600))}"]

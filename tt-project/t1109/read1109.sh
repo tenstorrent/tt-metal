@@ -1,5 +1,6 @@
 #!/bin/bash
 # read1109.sh sheets <label>   one sheet a seed for the stills read: Turbo end / the label's clip / Mystic 0.25 end
+#                              (s000r, Turbo on seeds 45 upward, has no ends: its clips three a sheet, and sheet-turbo-rate.jpg)
 # read1109.sh bgkept <label>   bgkept on the label's exports, only after strips/READS.txt holds a line for each clip
 #                              (the read is written before the measure, RULE.txt); then the label counts as read
 # read1109.sh clips <clip.mp4>...   the same for named clips (the relayer's ends), no label marker
@@ -21,6 +22,17 @@ measure() {
 case $mode in
 sheets)
   L=${1:?label}; mkdir -p $OUT/strips/sheets
+  sheet() { (cd $R/tmp && $P/harness/bin/fasth3-cpu $PY -I $D/strip1109.py --sheet "$@"); }
+  if [ $L = s000r ]; then
+    all=(); rows=(); k=1
+    for c in $OUT/strips/$L-*.jpg; do [ -e "$c" ] || continue
+      rows+=("Turbo file, 8 forwards all dense: $(basename "$c" .jpg) (this box)=$c"); all+=("${rows[-1]}")
+      [ ${#rows[@]} -lt 3 ] || { sheet $OUT/strips/sheets/$L-$k.jpg "${rows[@]}"; rows=(); k=$((k + 1)); }
+    done
+    [ ${#rows[@]} = 0 ] || sheet $OUT/strips/sheets/$L-$k.jpg "${rows[@]}"
+    [ ${#all[@]} = 0 ] || sheet $OUT/sheet-turbo-rate.jpg "${all[@]}"
+    exit 0
+  fi
   for c in $OUT/strips/$L-*.jpg; do [ -e "$c" ] || continue
     s=$(basename "$c" .jpg); f=${s#*-f}; f=${f%%-*}; s=${s##*-s}; rows=()
     [ ! -e $E/turbo8-ex4-i2v-10s_$s.jpg ] || rows+=("Turbo (relayer, served API, another box)=$E/turbo8-ex4-i2v-10s_$s.jpg")

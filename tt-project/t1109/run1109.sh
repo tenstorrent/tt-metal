@@ -7,6 +7,7 @@
 #           (fuse1109.py: the plain add that rebuilds the served 0.25 file bit for bit), converted weights never
 #           cached (create_cache off), cache folder dit_cache_<label> for the other components
 #   s025    the served Mystic 0.25 file as it is        s000   the served Turbo file as it is
+#   s000r   the served Turbo file on seeds 45 upward (its own repaint rate at this cell)
 #   hf, lx  the HyperFlow 8-forward and the LightX2V 4-forward adapter over the plain H3 transformer, as the tree
 #           runs them with nothing set: H3_SOL_ATTN stays unset, so the attention is the tree's own default for
 #           the adapter (token mode `t`; the pattern that ran is in the clip's record); a `d` token on these
@@ -53,9 +54,12 @@ case $W8 in
 s025) export H3_TRANSFORMER_FILE=$M025 TT_DIT_CACHE_DIR=$R/dit_cache
   LEAF=$R/dit_cache/minimax-h3/comfy_pruned_v1tm025_$(stat -Lc %s $M025 2>/dev/null)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
   PLAN=f8-d-s42,f8-d-s44,step0; OPT=f8-d-s43,f4-d-s42,f4-d-s44 ;;  # the cells the fused strengths rendered, no more (17:55 PST update)
-s000) export H3_TRANSFORMER_FILE=$TURBO TT_DIT_CACHE_DIR=$R/dit_cache
+s000 | s000r) export H3_TRANSFORMER_FILE=$TURBO TT_DIT_CACHE_DIR=$R/dit_cache
   LEAF=$R/dit_cache/minimax-h3/comfy_pruned_v1t_$(stat -Lc %s $TURBO 2>/dev/null)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
-  OPT=f8-d-s43,f4-d-s42,f4-d-s44 ;;  # the same-box Turbo end of each cell the fused strengths rendered (18:05 PST update)
+  OPT=f8-d-s43,f4-d-s42,f4-d-s44   # the same-box Turbo end of each cell the fused strengths rendered (18:05 PST update)
+  # s000r: Turbo's own repaint rate on more seeds (19:00 PST update): 6 seeds, 4 more while time allows (job 042: load
+  # 63 s, first clip 36 s, then 17 s a clip); ten clips' lossless frames, 0.38 G each, keep the data folder under 12 G
+  [ $W8 = s000 ] || { PLAN=f8-d-s45,f8-d-s46,f8-d-s47,f8-d-s48,f8-d-s49,f8-d-s50; OPT=f8-d-s51,f8-d-s52,f8-d-s53,f8-d-s54; } ;;
 s0[0-9][0-9]) export H3_TRANSFORMER_FILE=$TURBO TT_DIT_CACHE_DIR=$R/dit_cache_$W8 T1109_STRENGTH=0.${W8#s0}
   LEAF=$T1109_LORA
   # job 016 (s010) took 278 s of its 600 for the load and two clips: the third seed and two 4-forward cells ride

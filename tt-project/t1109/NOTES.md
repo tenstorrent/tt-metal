@@ -217,3 +217,35 @@ come after a kill or reboot; (b) hf waits for lx at most 45 minutes after `out/p
 in one wake. Job 047 (hf) at 19:10 PST: place 3 in blx04's queue, behind 045 (task #1108) and 046 (task #1112); the broker
 was running its own fabric check. lx is submitted by the chain when hf's job has ended (sweep1109.sh goes on after a
 failed label unless its safety stop file exists).
+
+## Run 4070 (19:15 PST 12-01): the 19:00 PST update, Turbo's own repaint rate (cell turbo-base-rate)
+- The order: one more job, plain Turbo (the served v1t file), ex4 start frame only, 10 s 1344x768, 8 forwards Euler all
+  dense, crf 17, seeds 45 upward, as many as fit one 600 s job (aim 6 or more). Why: the fp32 reference task's device
+  control found plain Turbo repainting on seed 44 at 8 s 1344x768 and at small sizes, so 3 kept seeds are not enough
+  before a Turbo-like Mystic file is called a fix. Between 0.40 and 0.50 on the measure the stills decide.
+- Label `s000r` in `run1109.sh` (same setup as s000: `H3_TRANSFORMER_FILE` the Turbo file, `H3_SOL_ATTN=0`, the device
+  weight cache of job 042): plan seeds 45-50, optional 51-54 (ten clips' lossless frames 3.8 G + the folder's 7.4 G
+  stays under 12 G; job 042: load 63 s, first clip 36 s, then 17 s a clip, so ten fit). `run1109.sh` was changed by
+  rename; its `check` output for hf, lx and s000 is the same before and after. `drive_t1109.py` is unchanged.
+- Queue at 19:24 PST: 047 (hf) running; 049 (task #1108); 050 (lx, put in by `presubmit1109.sh`, adopted by
+  `sweep1109c`'s chain); 051 (s000r, chain `sweep1109d`, detached by run 4070:
+  `tt-project/state/runs/4070/sweep1109d.{log,rc}`). Job count: 8 used or queued (016, 032, 033, 035, 042, 047, 050,
+  051); the limit is 9 jobs and 2 retries (raised by 1 at 19:00 PST); the chain's own cap over all labels is 10.
+  The first/last-frame-with-reference task also uses the box: its jobs are never touched.
+- `probe1109.sh`: label s000r added; hf, lx and s000r are read in ONE wake (a label waits for the later ones at most
+  45 min after its exports); each driver (4059/sweep1109c for hf lx, 4070/sweep1109d for s000r) is checked only while
+  a label of its own is open.
+- `table1109.py`: label s000r (arm "Turbo's rate"), and a CHECKS line "Turbo's own rate ... N of M seeds REPAINTED"
+  over the Turbo file's 8-forward rows on this box (s000 and s000r). `read1109.sh sheets s000r`: three clips a sheet
+  (`strips/sheets/s000r-<k>.jpg`; seeds 45 upward have no served ends) and `sheet-turbo-rate.jpg` with every clip.
+- At the wake, after hf and lx (steps 1-3 above), s000r:
+  1. `cat tt-project/t1109/chain1109-s000r.results`; each `/home/smarton/fasth3/data/t1109/out/s000r/<name>.json`
+     (`pattern_ran` dddddddd, weights the Turbo file). A failed job: last 20 log lines and first error line first.
+  2. `bash tt-project/t1109/read1109.sh sheets s000r`; look at `strips/sheets/s000r-*.jpg`; one line a clip in
+     `strips/READS.txt` by RULE.txt; only then `bash tt-project/t1109/read1109.sh bgkept s000r`.
+  3. `ttp notify --severity normal`: kept_50 / kept_100 / kept_min a seed, the stills read, how many of N repaint
+     (with the 3 earlier seeds: of N+3), the strip paths, 'a look by an AI on stills'; a seed between 0.40 and 0.50:
+     the stills decide, say so.
+  4. Then step 4 above (table-head.txt: STATE to FINAL, point 2 gets the rate over all Turbo seeds, point 6 the
+     adapters; `read1109.sh final`; receipt; remove `jit` and `tmp/`; hand off done with cells hyperflow-ltxrt,
+     lightx2v-ltxrt, turbo-base-rate, strips, table).
