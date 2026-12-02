@@ -1,0 +1,7 @@
+ID=t1125-j1
+TASK=t1125
+CONFIG=t1125-v1t
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1125
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1125/run1125.sh 3159993419c835d11bfd3161d1c3a7cc22552e8c v1t 570 ex4i-10-f8-e-s42,ex4i-10-f8-l-s42,ex4i-10-f8-e-s43,ex4i-10-f8-l-s43,ex1-10-f8-l-s42,ex1-10-f8-l-s43,ex4i-10-f6-e-s42,ex4i-10-f6-l-s42,ex4i-10-f6-e-s43,ex4i-10-f6-l-s43,ex1-10-f6-l-s42,ex1-10-f6-l-s43 ex1-10-f8-e-s42,ex4i-10-f8-g-s42,ex1-10-f8-g-s42,ex4i-10-f12-l-s42,ex4i-10-f12-e-s42
