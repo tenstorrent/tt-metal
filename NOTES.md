@@ -1,4 +1,4 @@
-# task #1140 notes (Sulphur 3 on H3) — state of 09:20 PST 2026-12-02 (newest section at the end)
+# task #1140 notes (Sulphur 3 on H3) — state of 09:32 PST 2026-12-02 (newest section at the end)
 
 Read this first on a wake. Drivers: `/home/smarton/fasth3/tt-metal/tt-project/t1140/` (D). Data: `/home/smarton/fasth3/data/t1140` (R).
 Results: `/home/smarton/fasth3/private/sulphur3/` (clips/, pages/index.html, TABLE.txt, RULE.txt: never rewritten).
@@ -225,8 +225,8 @@ it fires). Milestone beside-arms is task #1123's. The final receipt waits for th
   `ttp checks --target origin/ltx-rt` 4 passed (state/runs/4203/checks.log); the test file by id 17 passed, 1 skipped
   (state/runs/4203/out/clip-1.log). The device run was on e73131f2687c, before the rebase.
 - Push: `ttp push --detach` started 09:19 PST, marker
-  /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1140-20261202-171903-2451548.json. After it lands:
-  D/landed1140.sh sends the `landed:` note and the note to sulphur (markers R/told/LANDED-noted, R/told/SULPHUR-noted).
+  /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1140-20261202-171903-2451548.json. It landed in this run
+  (next section); the `landed:` note and the note to sulphur were sent by hand (no landed1140.sh exists).
 - Obligations: o425 progress filed 09:16 PST (cut answered: seed 44 cuts at frame 114, seed 43 at 131, seed 42 no cut,
   main cuts at 114, the official prompt format no cut); o426 receipt filed 09:16 PST (Sulphur 3 at 50 steps is a
   working full-steps finetune). Both texts first said 09:35 PST; corrected by a progress line on each. Three
@@ -236,4 +236,39 @@ it fires). Milestone beside-arms is task #1123's. The final receipt waits for th
 - Left: JUDGE BC's HyperFlow part (job 206: ex4s-10-f8-d-s44 and c4-10-f8-d-s42, place 6 in blx04's line at 09:19
   PST): read the clips, add the seen1140.json texts, rebuild the page, `touch R/told/JUDGED-BC`, file the final o425
   receipt. Then delete /home/smarton/fasth3/data/t1140/dit_cache-s3h (look first; note the G freed). The CPU
-  reference was not run.
+  reference: next section.
+
+## State of 09:32 PST (run 4203, after the landing)
+
+- LANDED: 2e90730cfb744e99b283617919106848532a7542 is on origin/ltx-rt since about 09:23 PST (checked by fetch; push
+  log state/pushes/t1140-20261202-171903-2451548.log: leak scan clean, 182 passed/2 skipped, 126 passed, 620 passed/1
+  skipped). `ttp note "landed: ..."` posted; note to sulphur filed as 56ba248711a263a2 (text:
+  state/runs/4203/out/sulphur-note.final.txt). Markers R/told/LANDED-noted and R/told/SULPHUR-noted touched by hand.
+  Sulphur's server (read only: ltx_server/config.py, hotswap.py) sets the adapter path only on the folder modes and
+  the transformer file only on the 10Eros modes, so the landing changes no served mode.
+- Not covered by a device run: the single-file + adapter path (CPU tests only); the merge itself on the landing head
+  (job 192 read the merged cache job 167 wrote on tree b6a097564b9a); the rebase onto 946933ca6e94 (same patch-id).
+- CPU REFERENCE started 09:28:53 PST: `ttp detach --step none --cores 4 --mem-gb 140 ref1140 -- bash
+  tt-project/t1140/ref1140.sh` (pid 3165784; log and rc: state/runs/4203/ref1140.log, ref1140.rc; exit code also in
+  tt-project/t1140/ref1140.done). It is task #1124's ref1124.py (authors' code: the official Diffusers MiniMax-H3
+  modular pipeline, fp32) with `--model /home/smarton/models/sulphur-3/h3-layout`, LightX2V v1.3 weights, 448x256,
+  124 frames, the hedgehog start frame, seed 44: the same arguments as #1124's base H3 reference
+  /home/smarton/fasth3/data/t1124/ref-ex4-lx (105.8 minutes; forwards 19-23 minutes each), so the two start from the
+  same noise and differ in the transformer only. Output /home/smarton/fasth3/data/t1140/ref-s3lx-ex4 (forwardNN.pt
+  per forward, noise-*.pt, r3.mp4, record.json, DONE). Expected end about 11:15 PST. If it dies (exit 75: host
+  memory), start it again the same way: forwards on disk are replayed. Root commit 23f61b0cac7c holds ref1140.sh and
+  tell1140.sh's new line.
+- tell1140.sh prints `JUDGE ref` once ref1140.done exists (marker R/told/JUDGED-ref). What JUDGE ref does:
+  1. Read record.json (noise_sha256 must equal #1124's 8372250e..., 9449f1c3..., dfddd5cf...) and r3.mp4.
+  2. Against #1124's base reference r3.mp4 (same noise): frame luma over frames 0-8. Our device clips of Sulphur 3 +
+     LightX2V brighten by about +10 grey levels over the first 8 frames with the four off and with tree defaults,
+     base H3 + LightX2V does not (-0.3). If the authors' code brightens too, it is the adapter on Sulphur 3 and not
+     our pipeline: say so on the page and in TABLE.txt.
+  3. Device twin at 448x256, 124 frames, seed 44, from the reference's noise files: see how tt-project/t1124/
+     run1124.sh feeds noise-*.pt to the device (plan ex4-s44, label lx.d; read only) and add that to run1140.sh. Run
+     it on tree-e73131f2687c (it holds the landed patch) once as the folder (h3-layout + LightX2V) and, if a model
+     load allows, once as H3_TRANSFORMER_FILE=s3.safetensors + MINIMAX_H3_LORA_PATH: that is the device run of the
+     single-file + adapter path that is still owed. Through blx04's broker, 600 s, at most 3 of my jobs waiting.
+  4. PSNR per frame twin against reference, row and cell on the page, `touch R/told/JUDGED-ref`.
+- Still left besides: JUDGE BC's HyperFlow part (job 206, place 6 in blx04's line at 09:26 PST), the final o425
+  receipt, then deleting dit_cache-s3h. o425 progress is due again by about 11:16 PST (R/told/DEADLINE).
