@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
+#include <cstdlib>
 #include <enchantum/enchantum.hpp>
 #include <numeric>
 #include <string>
@@ -199,6 +200,12 @@ public:
              params.processor_class == HalProcessorClassType::DM) ||
             params.core_type == HalProgrammableCoreType::IDLE_ETH) {
             cflags += "-fno-tree-loop-distribute-patterns ";  // don't use memcpy for cpy loops
+        }
+        if (params.core_type == HalProgrammableCoreType::TENSIX &&
+            params.processor_class == HalProcessorClassType::COMPUTE && !params.is_fw) {
+            if (const char* align = std::getenv("TT_METAL_WH_TRISC_ALIGN")) {
+                cflags += std::string(align) + " ";
+            }
         }
         // We need to disable -mtt-fix-whbhebreak for asserts using ebreak.
         // After asserts, we don't want to continue code execution, so we don't need 8 nops after ebreak (as it will
