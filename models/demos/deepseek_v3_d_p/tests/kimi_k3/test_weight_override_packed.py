@@ -9,6 +9,10 @@ on a box without one).
     K3_PACKED_SOURCE_DIRS  optional "L=<GPTQ layer dir>,...": GPTQ's own carriers, to cross-check the rebuilt tensors
     $KimiK31Adapter.env_var  the dequantized K3.1 checkpoint (the non-GPTQ KDA tensors: A_log, conv1d, norms)
 
+0. default grids ("prefill"): a dense tensor is served only where its packed grid is prefill's own format (KDA q/k/v,
+   layer-0 down, MLA kv_b / o_proj / indexer wq_b / wk and the MLA-layer MoE dense tensors), equal to the
+   checkpoint-mode value; every other record is coarser than prefill's format and left stock; experts always served.
+   Tests 1-4 run with K3_WEIGHT_OVERRIDE_GRIDS=checkpoint (every packed tensor):
 1. every dense tensor the override rebuilds equals GPTQ's carrier value for value (bf8 kv_b / o_proj, joint b_proj);
 2. KDA: the real host prep at TP=4 (fused [Q|K|V|f_a|beta|g] input projection, o_proj, f_b_proj) hands ttnn's bf8
    packer tensors it packs to themselves (no re-rounding), and o_proj's tiles are the checkpoint's bytes;
@@ -43,17 +47,62 @@ def _layers(kind):
     return out
 
 
-@pytest.fixture()
-def override(monkeypatch):
+def _active(monkeypatch, grids):
     from models.demos.deepseek_v3_d_p.tt.kimi_k3 import weight_override as wo
 
     monkeypatch.setenv("K3_WEIGHT_OVERRIDE_DIR", ROOT)
     monkeypatch.delenv("K3_WEIGHT_OVERRIDE_LAYERS", raising=False)
+    if grids is None:
+        monkeypatch.delenv("K3_WEIGHT_OVERRIDE_GRIDS", raising=False)
+    else:
+        monkeypatch.setenv("K3_WEIGHT_OVERRIDE_GRIDS", grids)
     monkeypatch.setattr(wo, "_INIT", False)
     monkeypatch.setattr(wo, "OVERRIDE", None)
     ov = wo.active()
     assert ov is not None and ov.packed
     return ov
+
+
+@pytest.fixture()
+def override(monkeypatch):
+    return _active(monkeypatch, "checkpoint")
+
+
+KDA_PREFILL_GRID = {"self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"}
+MLA_PREFILL_GRID = {
+    "self_attn.kv_b_proj.weight",
+    "self_attn.o_proj.weight",
+    "self_attn.indexer.wq_b.weight",
+    "self_attn.indexer.wk.weight",
+    "block_sparse_moe.routed_expert_down_proj.weight",
+    "block_sparse_moe.routed_expert_up_proj.weight",
+    "block_sparse_moe.shared_experts.gate_proj.weight",
+    "block_sparse_moe.shared_experts.up_proj.weight",
+    "block_sparse_moe.shared_experts.down_proj.weight",
+}
+
+
+def test_default_grids_serve_only_prefill_formats(monkeypatch):
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3 import weight_override as wo
+
+    full = _active(monkeypatch, "checkpoint")
+    layers = json.loads((Path(ROOT) / "manifest.json").read_text())["layers"]
+    want_all = {L: dict(full.dense(L)) for L in layers}
+    ov = _active(monkeypatch, None)
+    assert ov.grids == "prefill"
+    for L in layers:
+        lm = json.loads((Path(ROOT) / f"layer_{L:02d}" / "manifest.json").read_text())
+        want = MLA_PREFILL_GRID if lm["mla"] else KDA_PREFILL_GRID | ({"mlp.down_proj.weight"} if L == 0 else set())
+        got = ov.dense(L)
+        assert set(got) == want, (L, sorted(set(got) ^ want))
+        for rel, v in got.items():
+            assert torch.equal(v.float(), want_all[L][rel].float()), (L, rel)
+        for r in lm["dense"]["tensors"]:  # (every record left out is coarser than prefill's format, or MLA's bf4 copy)
+            rel = r["hf"].split(f"layers.{L}.", 1)[1]
+            if rel not in got:
+                assert wo.coarser_than_prefill(r) or r["fmt"] != ov.mla_fmt, (L, r["key"])
+        if L >= 1:
+            assert ov.expert_index(L) and len(ov.expert_index(L)) == len(full.expert_index(L)), L
 
 
 def _tile_bytes(exp: np.ndarray, codes: np.ndarray, fmt: str) -> bytes:

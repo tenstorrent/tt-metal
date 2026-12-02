@@ -34,7 +34,16 @@ Every layer with a layer_LL/manifest.json is overridden (no DONE file). Each HF 
 K3_WEIGHT_OVERRIDE_MLA_BF4=1; KDA b_proj takes the joint variant (the only one shipped). No tensor of a packed
 checkpoint is folded (the gammas are the checkpoint's own norms, applied by prefill at run time).
 
+By default (K3_WEIGHT_OVERRIDE_GRIDS=prefill) a packed dense tensor replaces the checkpoint's only where its grid IS
+prefill's own format (record fmt == prefill_dtype, no Round4): the checkpoint's grids are decode's, and where decode is
+coarser (MLA q_a / kv_a / g_proj / q_b and the layer-0 MLP gate / up at bf4, KDA g / b / f_a / f_b / o and the KDA-layer
+latent down / up and shared gate / up / down on Round4, indexer weights_proj at bf8 vs prefill's bf16) prefill keeps its
+stock build, as main does (user, 12-02). Routed experts are bf4 in both and always come from the checkpoint.
+K3_WEIGHT_OVERRIDE_GRIDS=checkpoint loads every packed dense tensor (decode's grids in prefill).
+
     K3_WEIGHT_OVERRIDE_DIR      the directory above
+    K3_WEIGHT_OVERRIDE_GRIDS    packed checkpoints only: "prefill" (default: a dense tensor only where its grid is
+                                prefill's format) or "checkpoint" (every packed dense tensor)
     K3_WEIGHT_OVERRIDE_LAYERS   comma list of layers to override (default: every layer_LL with DONE); each must have DONE
     K3_WEIGHT_OVERRIDE_VERIFY   "1": check that every bf4 / bf8 conversion made while an overridden layer is built is the
                                 identity on its input (no re-rounding), and log a per-layer tally at exit
@@ -134,6 +143,14 @@ def unpack_bf4(exp: torch.Tensor, codes: torch.Tensor) -> torch.Tensor:
 
 PACKED_FORMAT = "k31-gptq-packed/1"
 MLA_HEADS = 96
+_GRID_ORDER = {"bf4": 0, "bf8": 1, "bf16": 2}  # (coarse to fine)
+
+
+def coarser_than_prefill(rec: dict) -> bool:
+    """A packed record whose grid is coarser than prefill's own format for that tensor: bf4 where prefill builds bf8,
+    bf8 where prefill keeps bf16, or decode's Round4 (5 significant bits) anywhere."""
+    pre = str(rec["prefill_dtype"]).split()[0]
+    return bool(rec.get("round4")) or _GRID_ORDER[rec["fmt"]] < _GRID_ORDER.get(pre, _GRID_ORDER["bf16"])
 KDA_PREFILL_TP, KDA_HEADS_PER_RANK = 4, 24  # (the joint b_proj grouping; prefill packs each rank's heads padded to 32)
 
 
@@ -228,6 +245,9 @@ class WeightOverride:
         if self.packed and self.folded:
             raise ValueError("a packed checkpoint is unfolded: K3_WEIGHT_OVERRIDE_FOLDED does not apply")
         self.mla_fmt = "bf4" if os.environ.get("K3_WEIGHT_OVERRIDE_MLA_BF4", "") not in ("", "0") else "bf8"
+        self.grids = os.environ.get("K3_WEIGHT_OVERRIDE_GRIDS", "prefill")
+        if self.grids not in ("prefill", "checkpoint"):
+            raise ValueError(f"K3_WEIGHT_OVERRIDE_GRIDS={self.grids!r}: prefill or checkpoint")
         self.checkpoint = None  # (the dequantized checkpoint: the runtime sets it; the folded router reads it)
         self._dense: dict = {}  # layer -> {rel name: bf16 tensor}
         self._experts: dict = {}  # layer -> {rel name: shard path}
@@ -235,7 +255,8 @@ class WeightOverride:
         self.tally: dict = {}  # layer -> {"exact": n, "inexact": [(what, shape, n differing)]}
         self.building = None  # the layer being built (verify)
         logger.warning(
-            f"K3_WEIGHT_OVERRIDE: layers {sorted(layers)} from {root} (verify {self.verify}, folded {self.folded})"
+            f"K3_WEIGHT_OVERRIDE: layers {sorted(layers)} from {root} (verify {self.verify}, folded {self.folded}, "
+            f"grids {self.grids if self.packed else 'n/a'})"
         )
 
     def _layer_dir(self, layer: int) -> Path:
@@ -322,6 +343,7 @@ class WeightOverride:
             fmts.setdefault(r["hf"], set()).add(r["fmt"])
         multi = {k for k, s in fmts.items() if len(s) > 1}  # (MLA kv_b_proj / o_proj in bf8 and bf4: take mla_fmt)
         got: dict = {}
+        stock: set = set()  # (coarser than prefill's format: left to prefill's own build)
         with safe_open(str(d / "dense.safetensors"), framework="pt", device="cpu") as h:
             for r in recs:
                 if r["hf"] in multi and r["fmt"] != self.mla_fmt:
@@ -329,6 +351,9 @@ class WeightOverride:
                 parts = split_key(r["hf"])
                 assert parts and parts[0] == layer, f"{d}: key {r['hf']} is not layer {layer}'s"
                 rel = parts[1]
+                if self.grids == "prefill" and coarser_than_prefill(r):
+                    stock.add(rel)
+                    continue
                 block = unpack_bfp(h.get_tensor(r["key"] + ":exp"), h.get_tensor(r["key"] + ":codes"), r["fmt"])
                 assert list(block.shape) == r["block_shape"], f"{r['key']}: block shape {list(block.shape)}"
                 got[rel] = packed_hf(r, block, got.get(rel) if r["layout"] in ("kv_b1", "kv_b2") else None)
@@ -341,7 +366,10 @@ class WeightOverride:
         for rel in INEXACT_IN_PREFILL:
             if rel in got:
                 logger.warning(f"K3_WEIGHT_OVERRIDE: layer {layer} {rel} is folded on device (inexact by design)")
-        logger.warning(f"K3_WEIGHT_OVERRIDE: layer {layer}: {len(got)} dense tensors (packed, MLA {self.mla_fmt})")
+        logger.warning(
+            f"K3_WEIGHT_OVERRIDE: layer {layer}: {len(got)} dense tensors (packed, MLA {self.mla_fmt}, grids "
+            f"{self.grids}); {len(stock)} left stock (coarser than prefill's format): {sorted(stock)}"
+        )
         return got
 
     def _folded_router(self, layer: int) -> torch.Tensor:
