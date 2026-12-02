@@ -61,6 +61,21 @@ TEST_F(DramCountersOptionTest, RawSkipsCalibration) {
 
 TEST_F(DramCountersOptionTest, ZeroStaysDisabled) { EXPECT_FALSE(with("0").get_profiler_dram_counters_enabled()); }
 
+TEST_F(DramCountersOptionTest, AnyOtherValueIsRejected) {
+    for (const char* value : {"on", "true", "10", "RAW", ""}) {
+        setenv(kEnvDram, value, 1);
+        EXPECT_ANY_THROW(RunTimeOptions{}) << value;
+    }
+}
+
+TEST_F(DramCountersOptionTest, ControllerValueIsZeroOrOne) {
+    setenv(kEnvDram, "1", 1);
+    setenv(kEnvController, "on", 1);
+    EXPECT_ANY_THROW(RunTimeOptions{});
+    setenv(kEnvController, "0", 1);
+    EXPECT_FALSE(RunTimeOptions{}.get_profiler_dram_controller_enabled());
+}
+
 TEST_F(DramCountersOptionTest, DoesNotForceTheDeviceProfiler) { EXPECT_FALSE(with("1").get_profiler_enabled()); }
 
 TEST_F(DramCountersOptionTest, ControllerOffByDefault) {

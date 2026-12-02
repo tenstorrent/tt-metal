@@ -316,6 +316,29 @@ std::string normalize_path(const char* path, const std::string& subdir = "") {
 // Helper function to check if environment variable value is "1" (enabled)
 bool is_env_enabled(const char* value) { return value && value[0] == '1'; }
 
+// The values of a capture option are exact: anything else would silently leave the capture off.
+bool parse_capture_flag(const char* name, const char* value) {
+    const std::string_view text(value);
+    if (text != "0" && text != "1") {
+        TT_THROW("{} must be 0 or 1, got '{}'.", name, text);
+    }
+    return text == "1";
+}
+
+// "1" enables a host capture with its idle calibration, "raw" without it, "0" leaves it off.
+void parse_capture_option(const char* name, const char* value, bool& enabled, bool& calibrate) {
+    const std::string_view text(value);
+    if (text == "raw") {
+        enabled = true;
+        calibrate = false;
+    } else if (text == "1") {
+        enabled = true;
+        calibrate = true;
+    } else if (text != "0") {
+        TT_THROW("{} must be 0, 1 or raw, got '{}'.", name, text);
+    }
+}
+
 std::string trim_copy(const std::string& input) {
     auto first = std::find_if_not(input.begin(), input.end(), [](unsigned char ch) { return std::isspace(ch); });
     if (first == input.end()) {
@@ -1397,13 +1420,11 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // See tt_metal/tt-llk/docs/performance_counters/dram_counters.md.
         // Usage: export TT_METAL_PROFILE_DRAM_COUNTERS=1
         case EnvVarID::TT_METAL_PROFILE_DRAM_COUNTERS: {
-            if (std::string_view(value) == "raw") {
-                this->profiler_dram_counters_enabled = true;
-                this->profiler_dram_counters_calibrate = false;
-            } else if (is_env_enabled(value)) {
-                this->profiler_dram_counters_enabled = true;
-                this->profiler_dram_counters_calibrate = true;
-            }
+            parse_capture_option(
+                "TT_METAL_PROFILE_DRAM_COUNTERS",
+                value,
+                this->profiler_dram_counters_enabled,
+                this->profiler_dram_counters_calibrate);
             break;
         }
 
@@ -1413,7 +1434,7 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // activations, refresh and power states, AXI port handshakes and stalls. Blackhole only. Default: disabled.
         // Usage: export TT_METAL_PROFILE_DRAM_CONTROLLER=1
         case EnvVarID::TT_METAL_PROFILE_DRAM_CONTROLLER:
-            this->profiler_dram_controller_enabled = is_env_enabled(value);
+            this->profiler_dram_controller_enabled = parse_capture_flag("TT_METAL_PROFILE_DRAM_CONTROLLER", value);
             break;
 
         // TT_METAL_PROFILE_RISCV_PMC
