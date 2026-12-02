@@ -5,7 +5,8 @@
 
 The two MLA call sites of Kimi K3.1 and GLM-5.3 at production precision, the whole box as a 1x4 ring:
   qstem     forward direction in q-stem mode: the unsplit q_b_proj output (1, 1, S, Hl*(K+R)) per device through the
-            exchange and wkv_b1 (bfloat16) in one call, the caller's resources, prefix in L1, rope_seq in DRAM.
+            exchange and wkv_b1 (bfloat16) in one call, the caller's resources, prefix in L1 (DRAM above 40 MiB, as
+            the model places it), rope_seq in DRAM.
   converse  the converse direction: sparse_sdpa's output (1, H, T, 512) per device through wkv_b2 (bfloat8_b) and the
             exchange back to heads.
 At the per-device shapes of three 4x4-stage chunks: 2560 tokens (S = 640, T = 160: also the 8x4 at 5120), 10240 (S =
@@ -74,8 +75,9 @@ CONVERSE_CASES = {
 INPUT_BUFFERS = {"dram": ttnn.DRAM_MEMORY_CONFIG, "l1": ttnn.L1_MEMORY_CONFIG}
 
 # Expected device time [ns] per (topology, pass, case, input buffer): medians of back-to-back traced replays, measured on a
-# QuietBox 2 by the Blackhole E2E job (bh-qb2-ttnn-all-to-all-matmul, one CI run, at the fabric payload
-# ring_device_params opens).
+# QuietBox 2 by the Blackhole E2E job (bh-qb2-ttnn-all-to-all-matmul, at the fabric payload ring_device_params opens);
+# the 2560-token cases from one CI run, the 512- and 10240-token ring converse and 512-token ring q-stem cases from run
+# 46935477845. Cases without an entry measure and skip.
 EXPECTED_NS = {
     ("ring", "qstem", "kimi_k31", "dram"): 77_700,
     ("ring", "qstem", "glm_53", "dram"): 67_700,
@@ -85,6 +87,18 @@ EXPECTED_NS = {
     ("ring", "qstem", "glm_53", "l1"): 68_500,
     ("ring", "converse", "kimi_k31", "l1"): 69_400,
     ("ring", "converse", "glm_53", "l1"): 81_000,
+    ("ring", "qstem", "kimi_k31_512", "dram"): 36_600,
+    ("ring", "qstem", "kimi_k31_512", "l1"): 35_700,
+    ("ring", "qstem", "glm_53_512", "dram"): 35_500,
+    ("ring", "qstem", "glm_53_512", "l1"): 34_800,
+    ("ring", "converse", "kimi_k31_512", "dram"): 31_400,
+    ("ring", "converse", "kimi_k31_512", "l1"): 26_200,
+    ("ring", "converse", "glm_53_512", "dram"): 35_100,
+    ("ring", "converse", "glm_53_512", "l1"): 31_000,
+    ("ring", "converse", "kimi_k31_10k", "dram"): 221_000,
+    ("ring", "converse", "kimi_k31_10k", "l1"): 240_400,
+    ("ring", "converse", "glm_53_10k", "dram"): 308_900,
+    ("ring", "converse", "glm_53_10k", "l1"): 308_200,
 }
 
 
@@ -105,6 +119,13 @@ TOPOLOGIES = [
     ),
 ]
 TOPOLOGY = {"ring": ttnn.Topology.Ring, "line": ttnn.Topology.Linear}
+
+
+def prefix_memory_config(shape):
+    """The prefix where the model puts it (mla.py _early_q_wkv_b1_kwargs): L1 while the whole prefix (H, S/G, N) of a
+    device fits in 40 MiB, else DRAM (the 10240-token chunk)."""
+    H, K, R, N, S = shape
+    return ttnn.L1_MEMORY_CONFIG if H * (S // G) * N * 2 <= 40 << 20 else ttnn.DRAM_MEMORY_CONFIG
 
 
 def require_topology(topology):
@@ -184,7 +205,7 @@ def test_qstem_perf(mesh_device, case_name, input_buffer, topology):
     w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
     kw = dict(
         cluster_axis=CLUSTER_AXIS,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
+        memory_config=prefix_memory_config(shape),
         compute_kernel_config=compute_config(),
         qk_rope_head_dim=shape[2],
         topology=TOPOLOGY[topology],
