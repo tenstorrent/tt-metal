@@ -4,13 +4,15 @@
 """Numerically stable variance at large mean, on every path.
 
 Input N(mean, 1); the reference is GroupNorm in fp64 of the quantized input itself, so input quantization is not part
-of the op's error. On each path the relative RMS error must stay within a fixed ceiling: 1.02x the error of the
-Welford reference implementation on the same input (2% slack: on the bf16 output-rounding floor two correct
-implementations differ by rounding noise). On the C % 32 != 0 path, which the Welford reference did not support, the
-bar is stability itself: the error at mean m stays within 1.5x the op's own error at mean 0 on the same shape and seed.
+of the op's error. On bf16 and bfloat8_b outputs the relative RMS error must stay within FLOOR_FACTOR x the output's
+own rounding floor (the error of the fp64 reference rounded to the output dtype), at every mean: a stable variance
+costs nothing at large mean. That bar is also capped at 1.02x the error of the Welford implementation this op
+replaced, so it is never looser than that one was.
 
-fp32 at mean >= 10 is a known gap: x reaches the FPU tf32-truncated, so the shift-corrected moments carry a
-2^-12 * |mean| product bias and the normalize a ulp(|mean|) floor. Those cases are strict xfails.
+fp32 output has no usable rounding floor (the FPU reads fp32 as tf32), so its bar stays 1.02x Welford. fp32 at
+mean >= 10 is a known gap: x reaches srcA as tf32 and an srcA multiply operand keeps only 10 of tf32's 11 mantissa
+bits, so the moments product x * (x - k) carries a ~2^-11 * |mean| * |mean - k| variance bias and the centred normalize
+a ~ulp_tf32(|mean|) / std floor. Those cases are strict xfails.
 """
 
 import pytest
@@ -26,11 +28,19 @@ TILE, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
 DRAM, L1 = ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG
 SLACK = 1.02
 MEANS = [0.0, 10.0, 100.0, 1000.0]
+# Error / rounding floor measured on Blackhole: bf16 1.06x to 1.52x (worst: sharded RM in place at mean 1000, and the
+# C % 32 != 0 path at mean 0), bfloat8_b ~1.1x. The factors keep >= 30% headroom over the worst case.
+FLOOR_FACTOR = {BF16: 2.0, B8: 1.4}
 
 
 def _rel_rms(actual, expected):
     d = actual.double() - expected.double()
     return (d.pow(2).mean().sqrt() / expected.double().std()).item()
+
+
+def _floor(expected, dtype):
+    """Rel-RMS of the fp64 reference rounded to the output dtype: what a correctly rounded result would score."""
+    return _rel_rms(_quantize(expected, dtype), expected)
 
 
 def _reference(x, G, gamma, beta):
@@ -65,7 +75,8 @@ def _run(device, x, G, gamma, beta, *, dtype, layout, mem, grid, inplace, check_
 # these inputs, per mean in MEANS, measured on Blackhole and on Wormhole: identical on both except dram_streaming,
 # whose shape differs per architecture. Sharded paths ran Welford on the same placement where it had one, the rest on
 # DRAM TILE; for bf8b it got the bf8b-quantized values in bf16 and its output was rounded to bf8b.
-# The Welford error itself grows with the mean on hw_non_aligned and at mean 10, so those ceilings are loose.
+# Welford's own error grows with the mean on hw_non_aligned (to 0.90 at mean 1000) and peaks at mean 10 on the
+# interleaved / ragged paths; there the output-rounding bar decides.
 _BH, _WH = ttnn.device.Arch.BLACKHOLE, ttnn.device.Arch.WORMHOLE_B0
 
 # id, shape, G, placement, Welford rel-RMS per mean (or per arch)
@@ -91,7 +102,8 @@ PATHS = [
 
 _FP32_GAP = pytest.mark.xfail(
     strict=True,
-    reason="fp32 x is tf32-truncated on srcA (moments product bias 2^-12*|mean|, ulp(|mean|) floor)",
+    reason="fp32 x crosses srcA as tf32 before the shift (moments product bias ~2^-11*|mean|*|mean-k|, "
+    "normalize floor ~ulp_tf32(|mean|)/std); fix: fp32 shift on the SFPU",
 )
 
 
@@ -116,7 +128,6 @@ def test_large_mean_rel_rms_ceiling(device, assert_regime, shape, G, placement, 
         if arch not in welford:
             pytest.skip(f"no Welford reference error measured on {arch}")
         welford = welford[arch]
-    ceiling = SLACK * welford
     C = shape[-1]
     torch.manual_seed(1)
     gamma = torch.randn(C).to(torch.bfloat16)
@@ -126,6 +137,9 @@ def test_large_mean_rel_rms_ceiling(device, assert_regime, shape, G, placement, 
     x = _quantize(torch.randn(shape) + mean, dtype)
     x_in = x if dtype in (F32, B8) else x.to(torch.bfloat16)
     expected = _reference(x, G, gamma, beta)
+    ceiling = SLACK * welford
+    if dtype in FLOOR_FACTOR:
+        ceiling = min(ceiling, FLOOR_FACTOR[dtype] * _floor(expected, dtype))
 
     out = _run(
         device,
@@ -143,22 +157,23 @@ def test_large_mean_rel_rms_ceiling(device, assert_regime, shape, G, placement, 
     )
     err = _rel_rms(out, expected)
     print(f"\nmean={mean:g}: rel RMS {err:.5f}, ceiling {ceiling:.5f}")
-    assert err <= ceiling, f"rel RMS {err:.5f} > ceiling {ceiling:.5f} ({SLACK} x Welford {welford:.5f})"
+    assert err <= ceiling, f"rel RMS {err:.5f} > ceiling {ceiling:.5f} (Welford {welford:.5f})"
 
 
-# C % 32 != 0 exercises the COL_MASK lane select after the shift correction.
-@pytest.mark.parametrize("mean", [10.0, 100.0, 1000.0], ids=lambda m: f"mean{m:g}")
+# C % 32 != 0 exercises the COL_MASK lane select after the shift correction. Welford did not support this path, so
+# the bar is the output-rounding one alone.
+@pytest.mark.parametrize("mean", MEANS, ids=lambda m: f"mean{m:g}")
 def test_large_mean_c_non_aligned_flat(device, mean):
     shape, G = (1, 1, 512, 200), 8  # C % 32 = 8, 25 channels per group
     C = shape[-1]
     torch.manual_seed(1)
     gamma = torch.randn(C).to(torch.bfloat16)
     beta = torch.randn(C).to(torch.bfloat16)
-    errs = {}
-    for m in (0.0, mean):
-        torch.manual_seed(0)
-        x = (torch.randn(shape) + m).to(torch.bfloat16)
-        out = _run(device, x, G, gamma, beta, dtype=BF16, layout=TILE, mem=DRAM, grid=None, inplace=False)
-        errs[m] = _rel_rms(out, _reference(x, G, gamma, beta))
-    print(f"\nc_non_aligned 512x200 G8: rel RMS mean 0 {errs[0.0]:.5f}, mean {mean:g} {errs[mean]:.5f}")
-    assert errs[mean] <= 1.5 * errs[0.0], f"mean {mean:g}: {errs[mean]:.5f} > 1.5 x mean-0 {errs[0.0]:.5f}"
+    torch.manual_seed(0)
+    x = (torch.randn(shape) + mean).to(torch.bfloat16)
+    expected = _reference(x, G, gamma, beta)
+    out = _run(device, x, G, gamma, beta, dtype=BF16, layout=TILE, mem=DRAM, grid=None, inplace=False)
+    err = _rel_rms(out, expected)
+    ceiling = FLOOR_FACTOR[BF16] * _floor(expected, BF16)
+    print(f"\nc_non_aligned 512x200 G8 mean={mean:g}: rel RMS {err:.5f}, ceiling {ceiling:.5f}")
+    assert err <= ceiling, f"rel RMS {err:.5f} > ceiling {ceiling:.5f}"
