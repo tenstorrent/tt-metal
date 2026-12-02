@@ -25,6 +25,7 @@ ttnn::Tensor sparse_sdpa(
     bool block_cyclic_cache_tp_sharded,
     const std::optional<ttnn::Tensor>& attention_sink,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     std::optional<SDPAPrecision> precision) {
     detail::warn_ignored_compute_kernel_config(compute_kernel_config);
     const uint32_t k_dim = q.logical_shape()[3];  // head dim, from the tensor
@@ -93,7 +94,8 @@ ttnn::Tensor sparse_sdpa(
         cache_batch_idx,
         block_cyclic,
         attention_sink,
-        sub_core_grids);
+        sub_core_grids,
+        memory_config);
 }
 
 }  // namespace ttnn::transformer
