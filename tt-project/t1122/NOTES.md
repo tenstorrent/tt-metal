@@ -140,3 +140,18 @@ jN.state (job ids), jN.log, jN.exported (after its post), jN.done (rc at exit) h
 4. Read crops/tcrop-lx-ex4s-10-f4-s44-with-main-*.jpg (main beside d and dp, first frames) and the hf w0_270 with-main sheets.
 5. Check out/*/*.yuv is gone after each export; README.reading.new -> README.reading -> README (cat README.head README.reading);
    tp-commit; obligations o408, o379, o413, o423, o425 (progress every 2 h: last 02:22 PST, receipt when the folder is complete); result.json `message`.
+## Start-picture fit: task #1108's main clips are no same-input twins of mine (found about 02:30 PST 12-02, run 4121)
+- tt-project/t1108/drive_t1108.py line 328 hands main's pipeline /home/smarton/chat-int/deploy/monitor/mode_matrix_inputs/ex4/first.jpg
+  (1920x1088); packing.py prepare_keyframe_image stretches a first picture to 1344x768 (x 0.700, y 0.706; same code on main
+  ef845e9eb28a and on 9cf21b09f31b). My ex4s clips (drive_t1122.py line 188 asserts 1344x768) start from task #1109's
+  frames/ex4-first.png: cover-cropped as serving does (ltx_server/h3.py cover_crop: scale 0.706, crop 6 px a side).
+- Measured on frame 0 of the exports (phase correlation, 256 px windows, mine against main): dx -4 / 0 / +4 px at left / centre /
+  right, dy 0, on lx-ex4s-10-f4-d-s44 against main-lx-ex4-s44 and on hf-ex4s-10-f8-c-s44 against main-hf-ex4-s44.
+- Sharpness: main's sign window (tcrop, w1150_300_192) about 13% higher at frames 0-7 and 121-128 on both models; encoder settings
+  equal by ffprobe. The two input pictures themselves: horizontal second-difference variance 24.40 (stretch) against 23.78 (cover),
+  vertical 40.45 against 40.37, 64 px border left out: 2.5% and 0. (The whole-frame Laplacian variance 86.3 against 73.7 is a border
+  effect: do not quote it.) So the fit explains the shift and at most a few of the 13 percent; the rest is open.
+- To settle: main rendered from the 1344x768 file (the pipeline returns a canvas-size picture untouched). Not this task's job:
+  drive_t1122e.py renders text clips only and main's load took 427 s of 600 in job 106. Follow-up in the hand-off; the lead matters
+  to task #1131 (it reuses tt-project/t1108 for main and tt-project/t1109 for ltx-rt: the two fits) and task #1136.
+- README: the reading and a NOT CHECKED line hold this. With-main sheets read: lx w1150_300 f0 only.
