@@ -1499,3 +1499,19 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - 07:1x Paused before PK8.2 for the owner's node reset (driver leak ~62 GiB). OWNER rule: 8x1k in every packed ladder:
   skill updated, README 12.3 command, PK8.2's gate now 4x2k,4x1792s,8x1k. After the reset: box check (locks,
   recover-hosts --skip-reset, test_box), RAM baseline, resident start, resume --until PK8.2.
+
+### HAND-OFF 2026-12-02 ~07:20 UTC (overseer session 495327a5; run paused before PK8.2 for the owner's node reset)
+- DONE this session (batching, all committed locally, NOT pushed; origin batching still b1823b4ca0d + earlier FFs):
+  GH.1 (joint history + key send plan), C12.1 (idle column), GE.1 (device-side gather engine, column 11, from 384k),
+  GS.1 (engine on single 8192 >= 896k; also on model_bringup 9bc9342fefc), IX.1 (index-then-gather: measured, not
+  built; packet-rate bound), GZ.1 (per-consumer deadlines, lookahead, indexer score as a window, early key sends:
+  exposed gathers 786k-1M ~0.6-0.7 ms a chunk), PK8.1 (8 segments a chunk; DS41-446 fix), CL.1 (one MoE path, no
+  prepared program, main's generic_op; both branches; model_bringup 0b09a80c16f), CL.2 / FIX.46 / CL.3 / CL.4
+  (verification: accuracy unchanged, deep leakage sweep bit-exact, ladders above). Framework F313-F320 (selftests).
+- NEXT: PK8.2 (per-segment device cost so 8x1k approaches 4x2k; notes OV-110 host time, OV-111 persist_l1 env reads,
+  OV-114 8x1k in every ladder). Resume after the reset: box check (chip locks, `HOSTS=$(hostname) recover-hosts
+  --skip-mpi-stress-test --skip-reset`, test_box with BRINGUP_SPEC), RAM baseline here, `resident start`, then
+  `orchestrator resume --spec <spec> --until PK8.2 --attempts 3` in tmux; arm the watch + 15-min guard.
+- OPEN for the owner: push both branches (model_bringup local: 9bc9342fefc GS.1, 0b09a80c16f CL.1; batching all of the
+  above); single-request host time (9-11 ms exposed a chunk, untouched since Phase 1) as a possible task.
+- Resident runner stopped cleanly before the reset.
