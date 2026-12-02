@@ -87,10 +87,9 @@ struct SfpuDestOpBase<Op, 1> : SfpuDestOpCommon<Op> {
      * @tparam DST_ACCUM: True for a 32-bit Dest.
      */
     template <DstSync DST_SYNC, bool DST_ACCUM>
-    static void run(const DstIndex dst_index, const VectorMode vector_mode = VectorMode::RC) {
-        const std::uint32_t index = static_cast<std::uint32_t>(dst_index);
-        _sfpu_check_<DST_SYNC, DST_ACCUM, Op::tile_shape>(index, vector_mode);
-        _llk_math_eltwise_unary_sfpu_params_<Op::tile_shape>(Op::calculate, index, vector_mode);
+    static void run(const std::uint32_t dst_index, const VectorMode vector_mode = VectorMode::RC) {
+        _sfpu_check_<DST_SYNC, DST_ACCUM, Op::tile_shape>(dst_index, vector_mode);
+        _llk_math_eltwise_unary_sfpu_params_<Op::tile_shape>(Op::calculate, dst_index, vector_mode);
     }
 };
 
@@ -102,15 +101,14 @@ struct SfpuDestOpBase<Op, 2> : SfpuDestOpCommon<Op> {
      */
     template <DstSync DST_SYNC, bool DST_ACCUM>
     static void run(
-        const DstIndex dst_index_in0,
-        const DstIndex dst_index_in1,
-        const DstIndex dst_index_out,
+        const std::uint32_t dst_index_in0,
+        const std::uint32_t dst_index_in1,
+        const std::uint32_t dst_index_out,
         const VectorMode vector_mode = VectorMode::RC) {
-        const std::uint32_t in0 = static_cast<std::uint32_t>(dst_index_in0);
-        const std::uint32_t in1 = static_cast<std::uint32_t>(dst_index_in1);
-        const std::uint32_t out = static_cast<std::uint32_t>(dst_index_out);
-        _sfpu_binary_check_<DST_SYNC, DST_ACCUM, Op::tile_shape>(in0, in1, out, vector_mode);
-        _llk_math_eltwise_binary_sfpu_params_<Op::tile_shape>(Op::calculate, in0, in1, out, vector_mode);
+        _sfpu_binary_check_<DST_SYNC, DST_ACCUM, Op::tile_shape>(
+            dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
+        _llk_math_eltwise_binary_sfpu_params_<Op::tile_shape>(
+            Op::calculate, dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
     }
 };
 

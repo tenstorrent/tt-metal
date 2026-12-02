@@ -23,15 +23,15 @@ void kernel_main() {
     DataflowBuffer dfb_in(dfb::in);
     DataflowBuffer dfb_in1(dfb::in1);
     DataflowBuffer dfb_out(dfb::out);
-    constexpr uint32_t in_id = dfb::in;
+    constexpr uint32_t in0_id = dfb::in;
     constexpr uint32_t in1_id = dfb::in1;
     constexpr uint32_t out_id = dfb::out;
     // Input 0 is the Dest tile the FPU add of in left; input 1 comes from in1; the result goes to out.
-    using AddOp = SfpuOp<op::Add<>, SfpuReg::SrcS, Dest<in_id>, Unpack<in1_id>, Pack<out_id>>;
+    using AddOp = SfpuOp<op::Add<>, SfpuReg::SrcS, Dest<in0_id>, Unpack<in1_id>, Pack<out_id>>;
 
     // Packer 0 packs nothing here; it is set up for the output format only.
-    compute_kernel_hw_startup(in_id, in_id, out_id);
-    add_init(in_id, in_id);
+    compute_kernel_hw_startup(in0_id, in0_id, out_id);
+    add_init(in0_id, in0_id);
     AddOp::init();
 
     for (uint32_t i = 0; i < num_entries; i++) {
@@ -41,13 +41,13 @@ void kernel_main() {
 
         // FPU: Dest[0] = in + in.
         tile_regs_acquire();
-        add_tiles(in_id, in_id, /*itile0=*/0, /*itile1=*/0, /*idst=*/0);
+        add_tiles(in0_id, in0_id, /*itile0=*/0, /*itile1=*/0, /*idst=*/0);
 
         // SFPU on trisc3: Dest[0] + in1 -> out. MATH lends it the Dest section.
         tile_regs_borrow<DstClient::MATH, DstClient::SFPU>();
         AddOp::unpack(dfb_in1);
         AddOp::pack(dfb_out);
-        AddOp::tile(DstIndex{0});
+        AddOp::tile(/*dst_index=*/0);
         tile_regs_return<DstClient::MATH, DstClient::SFPU>();
 
         tile_regs_commit();

@@ -34,7 +34,6 @@
 
 namespace ckernel {
 
-using sfpu::DstIndex;
 using sfpu::SfpuReg;
 
 // The op tags are in ckernel_sfpu_ops.h; op::Exp<> defaults to the kernel's APPROX constant.
@@ -186,11 +185,11 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
      *
      * | Argument    | Description                     | Type       | Valid Range                                    | Required |
      * |-------------|---------------------------------|------------|------------------------------------------------|----------|
-     * | idst        | The index of the tile in DST    | DstIndex   | Must be less than the acquired size of DST REG | True     |
+     * | idst        | The index of the tile in DST    | uint32_t   | Must be less than the acquired size of DST REG | True     |
      * | vector_mode | The faces to compute            | VectorMode | R, C, RC, None, RC_custom                      | False    |
      */
     // clang-format on
-    ALWI static void tile(DstIndex idst, VectorMode vector_mode = VectorMode::RC) {
+    ALWI static void tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
 #ifdef TRISC_MATH
         static_assert(inputs == 1, "this op takes two Dest tiles: tile(idst0, idst1, odst)");
 #endif
@@ -206,13 +205,13 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
      *
      * | Argument    | Description                            | Type       | Valid Range                                    | Required |
      * |-------------|----------------------------------------|------------|------------------------------------------------|----------|
-     * | idst0       | The index of the first operand in DST  | DstIndex   | Must be less than the acquired size of DST REG | True     |
-     * | idst1       | The index of the second operand in DST | DstIndex   | Must be less than the acquired size of DST REG | True     |
-     * | odst        | The index of the output tile in DST    | DstIndex   | Must be less than the acquired size of DST REG | True     |
+     * | idst0       | The index of the first operand in DST  | uint32_t   | Must be less than the acquired size of DST REG | True     |
+     * | idst1       | The index of the second operand in DST | uint32_t   | Must be less than the acquired size of DST REG | True     |
+     * | odst        | The index of the output tile in DST    | uint32_t   | Must be less than the acquired size of DST REG | True     |
      * | vector_mode | The faces to compute                   | VectorMode | R, C, RC, None, RC_custom                      | False    |
      */
     // clang-format on
-    ALWI static void tile(DstIndex idst0, DstIndex idst1, DstIndex odst, VectorMode vector_mode = VectorMode::RC) {
+    ALWI static void tile(uint32_t idst0, uint32_t idst1, uint32_t odst, VectorMode vector_mode = VectorMode::RC) {
 #ifdef TRISC_MATH
         static_assert(inputs == 2, "this op takes one Dest tile: tile(idst)");
 #endif
@@ -317,7 +316,7 @@ struct SfpuOp<OP, SfpuReg::SrcS, DEST, Unpack<IN_DFB_ID>, Pack<OUT_DFB_ID>> {
     }
 
     // Run the op with Dest tile idst as input 0. The SFPU thread must hold the Dest loan: tile_regs_borrow.
-    ALWI static void tile([[maybe_unused]] DstIndex idst) {
+    ALWI static void tile([[maybe_unused]] uint32_t idst) {
         SFPU_SRCS((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst)));
     }
 

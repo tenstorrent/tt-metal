@@ -878,7 +878,7 @@ void call_unary_sfpu_operation_quasar(
                 [&](auto l)
                 {
                     ckernel::sfpu::dest_op_t<ckernel::op::Exp<APPROX>, decltype(l)::value, ITERATIONS, TILE_SHAPE>::template run<DST_SYNC, is_fp32_dest_acc_en>(
-                        DstIndex {dst_index}, vector_mode);
+                        dst_index, vector_mode);
                 });
         }
     }
@@ -1010,7 +1010,7 @@ void call_unary_sfpu_operation_quasar(
             [&](auto l)
             {
                 ckernel::sfpu::dest_op_t<ckernel::op::Square, decltype(l)::value, ITERATIONS, TILE_SHAPE>::template run<DST_SYNC, is_fp32_dest_acc_en>(
-                    DstIndex {dst_index}, vector_mode);
+                    dst_index, vector_mode);
             });
     }
     else if constexpr (is_trig_op(OPERATION))
@@ -2034,7 +2034,7 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
         if (math_format == DataFormat::Int32)
         {
             ckernel::sfpu::dest_op_t<ckernel::op::Add<>, SIGN_MAGNITUDE_FORMAT ? sfpi::DataLayout::SM32 : sfpi::DataLayout::I32, ITERATIONS, TILE_SHAPE>::
-                template run<DST_SYNC, is_fp32_dest_acc_en>(DstIndex {src0_tile}, DstIndex {src1_tile}, DstIndex {dst_tile}, vector_mode);
+                template run<DST_SYNC, is_fp32_dest_acc_en>(src0_tile, src1_tile, dst_tile, vector_mode);
         }
         else if constexpr (kComputeApiKernels)
         {
@@ -2063,7 +2063,7 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
                         ckernel::sfpu::AddFloatMath<!is_fp32_dest_acc_en && dst_rounding_mode == ckernel::DstRoundingMode::NearestEven>,
                         ckernel::sfpu::math_for_t<ckernel::op::Add<dst_rounding_mode>, layout>>;
                     ckernel::sfpu::SfpuDestOp<Math, layout, ITERATIONS, TILE_SHAPE>::template run<DST_SYNC, is_fp32_dest_acc_en>(
-                        DstIndex {src0_tile}, DstIndex {src1_tile}, DstIndex {dst_tile}, vector_mode);
+                        src0_tile, src1_tile, dst_tile, vector_mode);
                 });
         }
     }
