@@ -56,7 +56,8 @@ def sumsq(x: ttnn.Tensor) -> ttnn.Tensor:
 # Matmul blockings (stage 4; lossless: the same fidelity, dtypes and fp32 accumulation, only the blocking and core
 # grid change). "narrow" (output <= 4 tiles wide: the mHC projection, head gate, RoPE rotation): a 1D matmul with the
 # rows split over all cores and long K blocks (ttnn's auto config takes K 2 tiles at a time or leaves most cores
-# idle). "wide" (the other linears): tt_dit's minimal_matmul (fp32 intermediate) on its tables / heuristic blocking.
+# idle). "wide" (the other linears): ttnn's 2D multicast with K blocks of up to 8 tiles (tt_dit's minimal_matmul
+# on 11x10 was 5-40 % slower than ttnn's auto config here, profile 250111).
 # MAGI2_MM=0 (ttnn's auto configs), narrow, wide, or 1 (both, default); `MM` is toggled by the pass test's A/B.
 _MM_ENV = os.environ.get("MAGI2_MM", "1")
 MM = {"narrow": _MM_ENV in ("1", "narrow"), "wide": _MM_ENV in ("1", "wide")}
@@ -89,6 +90,36 @@ def _narrow_config(x: ttnn.Tensor, w: ttnn.Tensor, dtype):
     )  # fmt: skip
 
 
+def _wide_config(x: ttnn.Tensor, w: ttnn.Tensor, dtype):
+    """2D multicast config on the full grid (rows of cores split M, columns split N) with K blocks of up to 8 tiles
+    (ttnn's auto config uses K / grid-x tiles, 1-2 for the K 320 / 768 / 960 linears)."""
+    xs = list(x.padded_shape)
+    if any(d != 1 for d in xs[:-2]):
+        return None
+    k, n, m = xs[-1] // TILE, list(w.padded_shape)[-1] // TILE, xs[-2] // TILE
+    g = x.device().compute_with_storage_grid_size()
+    pm, pn = -(-m // g.y), -(-n // g.x)
+    # a per-core N that is a multiple of 4 (or 2) allows 1 x 4 (1 x 2) output subblocks: worth up to 25 % idle columns
+    pn = next(c for c in (-(-pn // 4) * 4, -(-pn // 2) * 2, pn) if 4 * c <= 5 * pn)
+    t0, t1 = _TILE_BYTES.get(x.dtype), _TILE_BYTES.get(w.dtype)
+    if t0 is None or t1 is None:
+        return None
+    t_out = _TILE_BYTES.get(dtype, 4096)
+    kb = next((b for b in range(min(k, 8), 0, -1)
+               if k % b == 0 and 2 * b * (pm * t0 + pn * t1) + pm * pn * (2 * t_out + 4096) <= 1100 << 10), None)  # fmt: skip
+    if kb is None:
+        return None
+    best = (1, 1)
+    for h in range(1, 5):
+        for sw in range(1, 5):
+            if h * sw <= 4 and pm % h == 0 and pn % sw == 0 and (h == 1 or sw == pn) and h * sw > best[0] * best[1]:
+                best = (h, sw)
+    return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(g.x, g.y), in0_block_w=kb, out_subblock_h=best[0],
+        out_subblock_w=best[1], per_core_M=pm, per_core_N=pn, transpose_mcast=False, fused_activation=None,
+    )  # fmt: skip
+
+
 def matmul(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype, bias: ttnn.Tensor | None = None) -> ttnn.Tensor:
     """x @ w (+ bias) with the `MM` blockings where they apply, else ttnn's auto config (same math either way)."""
     xs, ws = list(x.padded_shape), list(w.padded_shape)
@@ -103,20 +134,10 @@ def matmul(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype, bias: ttnn.Tensor 
                     cfg = _narrow_config(x, w, dtype)
                     if cfg is not None:
                         return ttnn.matmul(x, w, program_config=cfg, dtype=dtype, compute_kernel_config=compute)
-                elif x.dtype == ttnn.bfloat16 and w.dtype in (ttnn.bfloat16, ttnn.bfloat8_b):
-                    from ....utils.matmul import _compute_heuristic_blocking, get_matmul_core_grid
-
-                    grid = get_matmul_core_grid(x.device())
-                    m, k, n = math.prod(xs[:-1]), xs[-1], ws[-1]
-                    mb, kb, nb, (sh, sw) = _compute_heuristic_blocking(m, k, n, grid.x, grid.y)
-                    t1, t_out = _TILE_BYTES[w.dtype], _TILE_BYTES.get(dtype, 4096)
-                    # halve the N block while the CBs (double-buffered in / out, fp32 intermediate) exceed ~1.2 MB
-                    while (2 * mb * kb * 2048 + 2 * kb * nb * t1 + mb * nb * (2 * t_out + 4096) > 1200 << 10
-                           and nb % 2 == 0 and nb // 2 >= sw and (nb // 2) % sw == 0):  # fmt: skip
-                        nb //= 2
-                    cfg = ttnn.MinimalMatmulConfig(M_block_size=mb, K_block_size=kb, N_block_size=nb, subblock_h=sh,
-                                                   subblock_w=sw, compute_with_storage_grid_size=grid)  # fmt: skip
-                    return ttnn.experimental.minimal_matmul(x, w, config=cfg, dtype=dtype, compute_kernel_config=compute)
+                else:
+                    cfg = _wide_config(x, w, dtype)
+                    if cfg is not None:
+                        return ttnn.matmul(x, w, program_config=cfg, dtype=dtype, compute_kernel_config=compute)
             except Exception as e:  # noqa: BLE001 - any rejection: ttnn's auto config for this shape from then on
                 _MM_BAD.add(key)
                 logger.warning(f"{kind} matmul config rejected for {key}: {e}")
