@@ -111,9 +111,12 @@ def test_pdd_bench_samples(mesh_device, reset_seeds):
     steps = pipeline.pdd.num_forwards + 1
     directory = artifact_dir("h3_pdd_bench")
     results = []
-    for name in selected:
+    # SCRATCH: H3BENCH_SECONDS="5,10,15" runs every selected case at each duration (the PR #66767 table's sweep).
+    sweep = [int(x) for x in os.environ.get("H3BENCH_SECONDS", "").split(",") if x]
+    runs = [(name, sec) for name in selected for sec in (sweep or [CASES[name]["seconds"]])]
+    for name, seconds in runs:
         case = CASES[name]
-        num_frames = FRAMES[case["seconds"]]
+        num_frames = FRAMES[seconds]
         prompt = (assets / case["prompt"]).read_text().strip()
         kwargs = dict(
             references=_references(assets, case), num_frames=num_frames, height=HEIGHT, width=WIDTH, seed=SEED
@@ -146,6 +149,7 @@ def test_pdd_bench_samples(mesh_device, reset_seeds):
             results.append(
                 dict(
                     case=name,
+                    seconds=seconds,
                     ok=True,
                     num_frames=num_frames,
                     references=len(kwargs["references"]),
@@ -157,7 +161,7 @@ def test_pdd_bench_samples(mesh_device, reset_seeds):
             )
         except Exception as error:
             logger.exception(f"{name} failed")
-            results.append(dict(case=name, ok=False, error=f"{type(error).__name__}: {error}"[:2000]))
+            results.append(dict(case=name, seconds=seconds, ok=False, error=f"{type(error).__name__}: {error}"[:2000]))
         (directory / f"summary_{attention}.json").write_text(json.dumps(results, indent=2))
         logger.info(f"BENCH_RESULT {json.dumps(results[-1])}")
 
