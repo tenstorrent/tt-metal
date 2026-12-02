@@ -1,4 +1,4 @@
-# task #1140 notes (Sulphur 3 on H3) — state of 06:50 PST 2026-12-02
+# task #1140 notes (Sulphur 3 on H3) — state of 07:40 PST 2026-12-02
 
 Read this first on a wake. Drivers: `/home/smarton/fasth3/tt-metal/tt-project/t1140/` (D). Data: `/home/smarton/fasth3/data/t1140` (R).
 Results: `/home/smarton/fasth3/private/sulphur3/` (clips/, pages/index.html, TABLE.txt, RULE.txt: never rewritten).
@@ -17,20 +17,46 @@ disk freed by the cleaner, and prints `JUDGE ...` lines.
 - o425: `ttp obligation progress o425 "<evidence>"` every 2 h (last: see the end of this file); the final
   `ttp obligation receipt o425 "<evidence>"` once the main leg and the adapter rows are on the checked page.
 
-## What is running detached (state of 06:50 PST)
+## The switches of each leg (spec update of user message 2483; done 07:35 PST, run 4181)
 
-- Under run 4168 (`ttp detach --list`): chain `s3lx` (LightX2V, job 167 in the line), chain `s3sw` (cut check: seeds
-  42 and 43, job 175: it converts the s3.d weights again and keeps seed 42; it ends 16 by plan), `seq1140b`
-  (D/seq1140b.sh, log D/seq.log), `clean1140`. `s3mw` ended 0 (job 163 kept both of main's clips; `s3me` not needed).
+- Read from the job records, not typed: `python3 -I D/switch1140.py --all` (the page writes it to
+  /home/smarton/fasth3/private/sulphur3/SWITCHES.txt). Sources per clip: the `load_switches=` line run1140.sh prints
+  into /var/log/tt-device-broker/<date>_<job>.log, the job's load record in R/out/<label>/setup.jsonl (`switches`),
+  the clip record's built attention fidelity. The clip record's `load_env` lists only 3 of the 7 load switches: that
+  is what was misread. New clip records carry `load_switches` (drive_t1140.py; post1140.py keeps it in index.jsonl).
+- Leg d (jobs 140 alley seed 6, 142 hedgehog seed 44, label s3.d): all four ComfyUI-layout speed defaults off at load
+  (MINIMAX_H3_AGMM_MODE=accurate; MINIMAX_H3_QKV_MM_FIDELITY, MINIMAX_H3_FF_UP_MM_FIDELITY and
+  MINIMAX_H3_SDPA_MM_FIDELITY = hifi4, main's precision, stricter than the hifi2 the update named), also
+  MINIMAX_H3_STEP_CACHE=0, MINIMAX_H3_ADALN_PRECOMPUTE=0, H3_VAE_DECODER_MM_FIDELITY=HiFi4; on the request
+  H3_SOL_ATTN=0, MINIMAX_H3_LOWRES_STEPS=0; attention built MathFidelity.HiFi4. Logs: 2026-12-02_111731_140.log,
+  2026-12-02_111752_142.log.
+- Leg a (jobs 154, 156, label s3): none of the four set, so they are on; built MathFidelity.LoFi; the log line is
+  empty (2026-12-02_122234_154.log, 2026-12-02_122734_156.log). Leg e (job 163): tt-metal main, no switch set.
+- Decision: the two cells of leg d are NOT rendered again (the same arm would come out); the clean baseline is
+  clips/s3-alley-10-f49-d-s6.mp4 and clips/s3-ex4s-10-f49-d-s44.mp4. Said in the ack note, the notify (07:33 PST,
+  goes out when run 4181 ends) and run 4181's message. If the user wants hifi2 instead of hifi4 on the three matmuls,
+  that is a new arm (run1140.sh variant), not this one.
+- Waiting jobs 175, 176 (label s3.d) and 185 (s3hf.d) carry the same seven load switches (their commands read with
+  `tt-device-mcp status -j <id>`); s3lx.d too.
+- Root commit 6e0da96342ed (fasth3-opt): switch1140.py (new), page1140.py (titles and facts from switch1140.py,
+  SWITCHES.txt), post1140.py, drive_t1140.py, tell1140.sh (the notify's label), seen1140.json. chain1140.sh is
+  unchanged: running chains hold their typed arm words in memory (true for label .d).
+
+## What is running detached (state of 07:40 PST)
+
+- blx04's line at 07:34 PST: running 173 (task #1124); waiting 175 (ours, first), 176 (ours, second), 177, 183, 184,
+  185 (ours, sixth), 187.
+- Under run 4168 (`ttp detach --list`): chain `s3lx` (LightX2V: job 167 converted, its render step s3lx.2 waits at the
+  submit gate), chain `s3sw` (cut check: seeds 42 and 43, job 175: it converts the s3.d weights again and keeps seed
+  42; it ends 16 by plan), `seq1140b` (D/seq1140b.sh, log D/seq.log), `clean1140`. `s3mw` ended 0 (job 163 kept both
+  of main's clips; `s3me` not needed).
 - Started by seq1140b: chain `s3sr` (seeds 42, 43 and `ex4so` seed 44, job 176 in the line, at most 3 jobs, log
-  D/s3sr.out) and, at 06:32 PST, chain `s3hf` (HyperFlow: one job, plan ex4s-10-f8-d-s44,c4-10-f8-d-s42; its step is
-  named s3hf.2, the earlier launch's s3hf.1 never got a job; refused by the 3-of-one-task gate, retrying each minute,
-  log D/s3hf.out).
+  D/s3sr.out) and chain `s3hf` (HyperFlow: job 185 since 07:19 PST, plan ex4s-10-f8-d-s44,c4-10-f8-d-s42, log
+  D/s3hf.out).
 - Under run 4159: `land1140` started chain `s3ln` on the landing head e73131f2687c (Sulphur 3 + LightX2V at the
-  tree's defaults; pushes nothing): refused by the same gate, retrying each minute.
+  tree's defaults; pushes nothing): refused by the submit gate, retrying each minute.
 - blx04's submit gate lets 8 FastH3 jobs wait and 3 of one task run or wait; a refused chain retries each minute and
-  keeps its ticket (oldest first). So the order is: 167, 175, 176 hold the three places; s3hf and s3ln get in as they
-  end.
+  keeps its ticket (oldest first).
 
 ## JUDGE A: done 06:43 PST (marker R/told/JUDGED-A)
 
@@ -131,9 +157,10 @@ and their rows with merged-target counts), JUDGE land and the landing, the CPU r
 448x256, 124 frames, authors' code: only with free cores of ours and 120 GB MemAvailable, after the references of
 tasks #1124 and #1135; not started), the final o425 receipt, cleanup of regenerable data under R.
 
-o425: milestone s3-first-clips receipt filed 06:43 PST (run 4176). Progress recorded 05:03, 05:42, 06:22, 06:43 PST;
-tell1140.sh records one with each new clip; next by 08:43 PST (R/told/DEADLINE is 08:35 PST: the probe wakes a model
-then if nothing came). Milestone beside-arms is task #1123's.
+o425: milestone s3-first-clips receipt filed 06:43 PST (run 4176). Progress recorded 05:03, 05:42, 06:22, 06:43,
+07:35 PST; tell1140.sh records one with each new clip; next by 09:35 PST (R/told/DEADLINE is 08:35 PST: the probe
+wakes a model then if nothing came; set it 2 h after the last progress when it fires). Milestone s3-cut-seeds is due
+09:00 PST: if jobs 175 and 176 have not both ended by then, notify the new time. Milestone beside-arms is task #1123's.
 
 ## For the final hand-off (not filed yet)
 
