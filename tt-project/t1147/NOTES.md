@@ -4,6 +4,60 @@ Folder: `/home/smarton/fasth3/data`. Measure: the disk check's own, `timeout 120
 The check refused submits above 1150 G at the time of the clean-up; its line is 1300 G since later on 12-02.
 The check and its line were not touched.
 
+## Run of 14:52-15:05 PST 12-02 (update of 14:45 PST): 38.5 G deleted, 421 G free, 460 G not reached
+
+Order: free weight-cache leaves of finished tasks that no open task names, until /home has 460 G free
+(task #1123's four ErosMax-full rows need 456 G).
+
+| time (PST) | /home free by `df -BG /home` |
+|---|---|
+| 14:52 | 380 G |
+| 14:57:22, before the delete | 382 G |
+| 14:57:32, after the delete | 420 G |
+| 15:00:16 | 421 G |
+
+Deleted (also in `deleted.log`):
+- 14:57:32 PST, 39 G by du (38.5 G of files, 531 files, none hard-linked):
+  `/home/smarton/fasth3/data/t648/dit_cache/eros/minimax-h3/comfy_pruned_10Eros_Max_h3_8stepTURBO_beta7_fix1_40265608072_resident_adaln`,
+  owner task #648 (done). Device weight cache of the 10Eros-Max beta7 file; one device job rebuilds it from
+  `/home/smarton/models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors` (present, sha256 marked ok).
+  Checks: not read since 11-28 09:08 PST; no open file; the update's grep over the ten live chains' task folders and
+  the find for links in their data folders: no hit; grep of every non-terminal task's folder and worktree and of
+  task #1143's folder for `t648/dit_cache` and `beta7_fix1`: no hit; the only link into it came from the store of
+  failed task #772, which only finished tasks #884 and #955 link.
+- 14:58 PST, 0 G: that one link in t772's store, dangling after the delete
+  (`.../t772/dit_cache/all/minimax-h3/<same leaf>/TP4_0_SP8_1_mesh4x8_bf16`), so a rerun writes the cache again.
+
+The earlier line "t648/dit_cache is linked by open tasks 890 and 901" (task #1141's notes and this file below)
+was about three other leaves of that folder, already gone; their links in t890 and t901 are dead.
+
+Scan of this run: `wc-1202-1455/` (`leaves.tsv`: every real leaf under `t*/dit_cache*` with size and last read;
+527.8 G in all at 14:55 PST, 489 G after the delete).
+
+### What stays, who names it, when it frees (40 G still missing for 460 G; 36 G for task #1123's 456 G)
+
+Broker at 14:57 PST: jobs queued for tasks #1140 (266), #1143 (267, 269, 270), #1123 (268), #1160 (271),
+#1151 (272), #1168 (273), #1161 (274), #1165 (275), #1166 (276, 277). None of these tasks' jobs has ended.
+Their chain logs end with "submitted job N" at 14:31-14:37 PST; task #1123's `chains/seq.log` at 14:53 PST:
+"m025lx=running m025hf=running v1nlx=todo v1nhf=todo v1nm025lx=todo v1nm025hf=todo 7 of 14 jobs ran".
+
+| leaf | G | who names it | frees when |
+|---|---|---|---|
+| `t940/dit_cache/minimax-h3/comfy_pruned_v1nm_40222982264_resident_adaln` | 38.5 | nobody: no link, no script of a non-terminal task; last read 11-28 10:49 PST. Only this task's never-touch list (t940, task #940 done) holds it | the coordinator lifts t940's cache from the never-touch list: 421 G -> about 459 G |
+| `t1060/dit_cache/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0` | 62.0 | never-touch list (t1060); links from t1108, t1122, t1124 (done) and t1151, t1160 (queued jobs; `runm1151.sh`, `runm1160.sh`). Same 311 tensor files, names and sizes, as t772's copy below; two samples (the largest too) are byte-equal | a duplicate: either copy can become block-shared with the other or linked to it once a full compare passes; needs the coordinator's word, since it is on the never-touch list and open tasks read it |
+| `t772/dit_cache/all/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0` | 62.0 | links from t1123 (`prep1123.sh`), t1151, t1160, t1165 (queued jobs), t1109, t1117 (never-touch), t1122, t1124, t1125, t1131, t1136, t1003, t916 (done) | after the jobs of tasks #1123, #1151, #1160 and #1165 end |
+| `t807/dit_cache/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln` | 38.5 | links from t1123, t1151, t1160, t1165, t1168 (queued jobs), t890, t901 (queued tasks, paused), t1109, t1117 (never-touch) and 9 finished tasks | after the jobs of tasks #1123, #1151, #1160, #1165, #1168 end, and tasks #890 and #901 agree |
+| `t1140/dit_cache` (fl2v_turbo leaf 62.0, `comfy_pruned_s3_..._merged` 38.5) | 100.5 | task #1140's own (job 266 is first in the queue) | task #1140's `clean1140.sh` frees its caches when its legs have their records |
+| `t1123/dit_cache-s3m025` (two leaves of 62.0) | 124 | task #1123's own rows m025lx, m025hf | task #1123's sequence removes the base when both rows end |
+| `t1060/dit_cache`: text_encoder 46.9, vae_decoder 4.5, audio_decoder 0.5 | 51.9 | never-touch list; links from t1140, t1151, t1160 (queued jobs) | after those jobs end and the coordinator lifts t1060 |
+| `t828/dit_cache/.../vae_decoder_t7_h16_w16_pxdenorm` (hard-linked with t772's) | 4.5 | links from about 50 task folders, among them t1123, t1140, t1151, t1160, t1165, t1166, t1168 | not worth it |
+| `shared/v1tm025`, `shared/v1nm025` (measured this morning, 38.6 each) | 77 | never-touch list (shared); links from t1143 (`prep1143.sh` links v1nm025; task done, its jobs 267, 269, 270 still queued), t1115, t940, t979, t1007, t1070 | after task #1143's jobs end and the coordinator lifts them |
+
+Fastest ways to the missing 36-40 G, none of them this task's to take: (1) the t940 leaf (nobody reads it);
+(2) the t772/t1060 duplicate (62 G); (3) task #1140's job 266 ending, after which its cleaner frees up to 100 G.
+
+Next: back to the JIT rows as before (`jit1147.sh`, model-free at 21:00 PST).
+
 ## Run of 13:45-14:10 PST 12-02: 12.1 G deleted, then the urgent pass moved to task #1172
 
 **Next wake: read task #1172's NOTES.md first** (`tt-project/t1172/NOTES.md`, or the NOTES.md in its worktree;
