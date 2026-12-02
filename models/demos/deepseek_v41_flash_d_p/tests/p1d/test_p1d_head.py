@@ -185,6 +185,18 @@ def test_p1d_head(mesh_device, device_params):
     if ref_path:
         ref = torch.load(ref_path)
         same = {k: bool(torch.equal(out[k], ref[k])) for k in OUTPUTS}
+        if FAB != Path(ref_path).name.split("-")[3]:
+            # (another fabric kind than the ref's: the combine's ports follow first_hops - the fabric's own on 2D, Plan1D's
+            # X-first first legs on 1D - so the table's port field (bits 1-2) and the plan's per-port counts n_inj / n_ret
+            # (words 0-15) differ by design; their totals and everything else must not [M .32 08:04Z])
+            same["table"] = bool(torch.equal(out["table"].long() & ~0x6, ref["table"].long() & ~0x6))
+            p, q = out["plan"].long(), ref["plan"].long()
+            same["plan"] = bool(
+                torch.equal(p[:, 16:], q[:, 16:])
+                and torch.equal(p[:, 0:8].sum(1), q[:, 0:8].sum(1))
+                and torch.equal(p[:, 8:16].sum(1), q[:, 8:16].sum(1))
+            )
+            msg += " | (table port field / plan per-port counts compared modulo the fabric's port choice)"
         a, b = ref["shared_expert_output"].flatten().double(), out["shared_expert_output"].flatten().double()
         pcc = float(torch.corrcoef(torch.stack([a, b]))[0, 1])
         se_equal = bool(torch.equal(ref["shared_expert_output"], out["shared_expert_output"]))
