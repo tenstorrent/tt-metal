@@ -304,6 +304,8 @@ def test_preview_pass_time(mesh_device):
             # outputs with the kernel on vs off, same input (cond v, a, uncond v, a): bit-identical means 0
             res["max_diff_on_vs_off"] = [float((a - b).abs().max()) for o1, o2 in zip(outs[True], outs[False])
                                          for a, b in zip(o1, o2)]  # fmt: skip
+            res["pcc_on_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs[True], outs[False])
+                                    for a, b in zip(o1, o2)]  # fmt: skip
             res["engaged_after"] = engaged()
             res["fused_experts"] = ab_fused
             router_ab = {**(router_ab or {}), name: res}
