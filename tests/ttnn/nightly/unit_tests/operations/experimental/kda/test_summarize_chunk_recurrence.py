@@ -33,7 +33,7 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_s
     to_device,
     unpack_summary,
 )
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import collect_accuracy_and_determinism_results
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import assert_deterministic
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 
 
@@ -275,15 +275,13 @@ def test_summarize_chunk_recurrence_subtraction_conditioning(
 
 def test_summarize_chunk_recurrence_is_device_deterministic(zero_actual_start, device: ttnn.Device) -> None:
     host_inputs, inputs = _regression_protocol(device, seed=1441)
-    reference, outputs, mismatch_marker = collect_accuracy_and_determinism_results(
-        device, lambda: [run_summary(inputs, actual_start=zero_actual_start)]
-    )
-    assert_equal(
-        torch.zeros_like(mismatch_marker),
-        mismatch_marker,
-        name="summary outputs device-side exact-value determinism marker",
-    )
-    observed = unpack_summary(outputs[0][0])
+
+    def run() -> list[ttnn.Tensor]:
+        return [run_summary(inputs, actual_start=zero_actual_start)]
+
+    assert_deterministic(device, run, name="summary", outputs=["summary"])
+    reference = run()
+    observed = unpack_summary(ttnn.to_torch(reference[0])[0])
     for name, golden, output in zip(("affine_a", "affine_b"), summary_oracle(host_inputs), observed, strict=True):
         assert_accurate(
             golden.float(),

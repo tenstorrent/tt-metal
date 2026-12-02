@@ -12,10 +12,7 @@ import ttnn
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kda.ops import kda_recurrent_reference, sigmoid_gated_rms_norm_reference
 from models.demos.deepseek_v3_d_p.tests.kda.chronology_oracle import chronological_topology
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
-    collect_accuracy_and_determinism_results,
-    make_actual_start,
-)
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     collect_mesh_accuracy_and_determinism_results,
     distributed_prefix,
@@ -24,6 +21,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     reconstruct_state_at_sp_rank,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal, measure_accuracy
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import assert_deterministic
 from models.demos.deepseek_v3_d_p.tt.kda import recurrence
 from models.demos.deepseek_v3_d_p.tt.kda.config import KDARecurrenceProgramConfig
 from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import OutputNorm
@@ -67,6 +65,30 @@ def _to_device(tensor: torch.Tensor, device: ttnn.Device, dtype: ttnn.DataType) 
     )
 
 
+def _recurrence(
+    device: ttnn.Device,
+    q: ttnn.Tensor,
+    v: ttnn.Tensor,
+    beta: ttnn.Tensor,
+    *,
+    summary_group_chunks: int = 8,
+    local_scan_strategy: Literal["direct", "grouped"] = "direct",
+) -> recurrence.KDARecurrence:
+    return recurrence.KDARecurrence(
+        device,
+        KDARecurrenceProgramConfig(
+            summary_group_chunks=summary_group_chunks,
+            local_scan_strategy=local_scan_strategy,
+        ),
+        sequence_parallel_axis=0,
+        local_rows=beta.shape[1],
+        heads=beta.shape[2],
+        key_dim=q.shape[2] // beta.shape[2],
+        value_dim=v.shape[2] // beta.shape[2],
+        batch=beta.shape[0],
+    )
+
+
 def _run_recurrence(
     device: ttnn.Device,
     q: ttnn.Tensor,
@@ -79,18 +101,8 @@ def _run_recurrence(
     summary_group_chunks: int = 8,
     local_scan_strategy: Literal["direct", "grouped"] = "direct",
 ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-    executor = recurrence.KDARecurrence(
-        device,
-        KDARecurrenceProgramConfig(
-            summary_group_chunks=summary_group_chunks,
-            local_scan_strategy=local_scan_strategy,
-        ),
-        sequence_parallel_axis=0,
-        local_rows=beta.shape[1],
-        heads=beta.shape[2],
-        key_dim=q.shape[2] // beta.shape[2],
-        value_dim=v.shape[2] // beta.shape[2],
-        batch=beta.shape[0],
+    executor = _recurrence(
+        device, q, v, beta, summary_group_chunks=summary_group_chunks, local_scan_strategy=local_scan_strategy
     )
     actual_start = make_actual_start(device, 0)
     result = executor(
@@ -144,31 +156,38 @@ def test_recurrence_matches_reference_and_is_deterministic(
     beta_tt = _to_device(beta_logits, device, ttnn.bfloat16)
     state_tt = _to_device(state, device, ttnn.float32)
 
+    # Built once, outside the step: a trace cannot capture the host write of actual_start.
+    executor = _recurrence(
+        device,
+        q_tt,
+        v_tt,
+        beta_tt,
+        summary_group_chunks=summary_group_chunks,
+        local_scan_strategy=local_scan_strategy,
+    )
+    actual_start = make_actual_start(device, 0)
+
     def run() -> tuple[ttnn.Tensor, ttnn.Tensor]:
         with ttnn.manage_config("throw_exception_on_fallback", True):
-            final_state, output = _run_recurrence(
-                device,
-                q_tt,
-                k_tt,
-                v_tt,
-                gate_tt,
-                beta_tt,
-                state_tt,
-                summary_group_chunks=summary_group_chunks,
-                local_scan_strategy=local_scan_strategy,
+            result = executor(
+                q=q_tt,
+                k=k_tt,
+                v=v_tt,
+                gate=gate_tt,
+                beta=beta_tt,
+                beta_logits_column_offset=0,
+                initial_state=state_tt,
+                actual_start=actual_start,
             )
-        return output, final_state
+        return result.output, result.final_state
 
-    (
-        (output_tt, final_state_tt),
-        (actual_output, actual_state),
-        mismatch_marker,
-    ) = collect_accuracy_and_determinism_results(device, run)
-    assert mismatch_marker.item() == 0, "recurrence results are not bit-identical across runs"
+    label = f"H={heads},K={key_dim},V={value_dim},T={sequence},group={summary_group_chunks}"
+    assert_deterministic(device, run, name=label, outputs=["output", "final state"])
+    output_tt, final_state_tt = run()
+    actual_output, actual_state = ttnn.to_torch(output_tt), ttnn.to_torch(final_state_tt)
 
     assert final_state_tt.memory_config() == ttnn.DRAM_MEMORY_CONFIG
     actual_output = actual_output.reshape(1, heads, sequence, value_dim).permute(0, 2, 1, 3)
-    label = f"H={heads},K={key_dim},V={value_dim},T={sequence},group={summary_group_chunks}"
     failures = [
         *measure_accuracy(
             golden_output, actual_output, name=f"{label} output", pcc_threshold=0.999, nrmse_threshold=0.02

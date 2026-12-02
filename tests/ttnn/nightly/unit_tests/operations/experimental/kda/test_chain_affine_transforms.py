@@ -15,7 +15,7 @@ import ttnn
 from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_with_llk_assert, skip_with_watcher
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda import kda_performance_model_test_utils as perf_model
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import collect_accuracy_and_determinism_results
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import assert_deterministic
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 
 pytestmark = [
@@ -199,21 +199,19 @@ def test_chain_affine_transforms_contract_and_trace(zero_actual_start, device: t
         assert output.buffer_address() not in (transforms_tt.buffer_address(), initial_tt.buffer_address())
     assert first[0].buffer_address() != first[1].buffer_address()
 
-    trace_id = ttnn.begin_trace_capture(device, cq_id=0)
-    traced = _run(transforms_tt, initial_tt, actual_start=zero_actual_start)
-    ttnn.end_trace_capture(device, trace_id, cq_id=0)
-    for _ in range(2):
-        ttnn.execute_trace(device, trace_id, cq_id=0, blocking=False)
-    ttnn.synchronize_device(device)
+    assert_deterministic(
+        device,
+        lambda: _run(transforms_tt, initial_tt, actual_start=zero_actual_start),
+        name="chained",
+        outputs=["entry", "final"],
+    )
 
-    for name, golden, actual_tt, traced_tt in zip(("entry", "final"), expected, first, traced, strict=True):
+    for name, golden, actual_tt in zip(("entry", "final"), expected, first, strict=True):
         actual = ttnn.to_torch(actual_tt)
         assert_accurate(golden, actual, name=f"chained {name}", pcc_threshold=0.999, nrmse_threshold=0.004)
-        assert_equal(actual, ttnn.to_torch(traced_tt), name=f"{name} trace replay", bitwise=True)
 
     assert_equal(snapshots[0], ttnn.to_torch(transforms_tt), name="transforms immutability", bitwise=True)
     assert_equal(snapshots[1], ttnn.to_torch(initial_tt), name="initial_state immutability", bitwise=True)
-    ttnn.release_trace(device, trace_id)
 
 
 @pytest.mark.parametrize(
@@ -254,14 +252,12 @@ def test_chain_affine_transforms_is_accurate_and_deterministic(zero_actual_start
     def run() -> tuple[ttnn.Tensor, ...]:
         return _run(transforms_tt, initial_tt, actual_start=zero_actual_start)
 
-    reference_outputs, outputs, mismatch_marker = collect_accuracy_and_determinism_results(device, run)
-    assert_equal(
-        torch.zeros_like(mismatch_marker),
-        mismatch_marker,
-        name="chained outputs device-side exact-value determinism marker",
-    )
-    for name, golden, output in zip(("entry", "final"), expected, outputs, strict=True):
-        assert_accurate(golden, output, name=f"chained {name}", pcc_threshold=0.999, nrmse_threshold=0.005)
+    assert_deterministic(device, run, name="chained", outputs=["entry", "final"])
+    reference_outputs = run()
+    for name, golden, output in zip(("entry", "final"), expected, reference_outputs, strict=True):
+        assert_accurate(
+            golden, ttnn.to_torch(output), name=f"chained {name}", pcc_threshold=0.999, nrmse_threshold=0.005
+        )
     for output in reference_outputs:
         ttnn.deallocate(output)
 

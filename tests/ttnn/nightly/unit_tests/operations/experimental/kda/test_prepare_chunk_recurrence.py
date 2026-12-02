@@ -14,9 +14,9 @@ from loguru import logger
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
     make_actual_start,
-    collect_accuracy_and_determinism_results,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import assert_deterministic
 from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_with_llk_assert, skip_with_watcher
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda import kda_performance_model_test_utils as perf_model
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program
@@ -380,12 +380,9 @@ def test_prepare_chunk_recurrence_contract_accuracy_and_determinism(
             )
         )
 
-    reference_outputs, actual, mismatch_marker = collect_accuracy_and_determinism_results(device, run)
-    assert_equal(
-        torch.zeros_like(mismatch_marker),
-        mismatch_marker,
-        name=f"{case.case_id} outputs device-side exact-value determinism marker",
-    )
+    assert_deterministic(device, run, name=case.case_id, outputs=OUTPUT_NAMES)
+    reference_outputs = run()
+    actual = tuple(ttnn.to_torch(output) for output in reference_outputs)
     assert len(reference_outputs) == 7
     expected_shapes = (
         (case.num_heads, case.num_chunks, CHUNK_SIZE, case.value_dim),
@@ -419,19 +416,15 @@ def test_prepare_chunk_recurrence_t_inv_is_stable_for_correlated_keys(device: tt
     expected = _oracle(host_inputs, num_heads, 0)
     device_inputs = _device_inputs(host_inputs, device)
 
-    reference, outputs, mismatch_marker = collect_accuracy_and_determinism_results(
-        device,
-        lambda: tuple(_run(device_inputs, num_heads)),
-    )
-    assert_equal(
-        torch.zeros_like(mismatch_marker),
-        mismatch_marker,
-        name="correlated keys outputs device-side exact-value determinism marker",
-    )
+    def run() -> tuple[ttnn.Tensor, ...]:
+        return tuple(_run(device_inputs, num_heads))
+
+    assert_deterministic(device, run, name="correlated keys", outputs=OUTPUT_NAMES)
+    reference = run()
     _assert_output_accurate(
         "t_inv",
         expected[-1],
-        outputs[-1],
+        ttnn.to_torch(reference[-1]),
         context="correlated keys",
     )
     for output in reference:

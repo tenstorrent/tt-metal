@@ -16,7 +16,7 @@ from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_wi
 from models.demos.deepseek_v3_d_p.reference.kda.ops import sigmoid_gated_rms_norm_reference
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda import kda_performance_model_test_utils as perf_model
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import collect_accuracy_and_determinism_results
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import assert_deterministic
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 
 pytestmark = [
@@ -253,19 +253,8 @@ def _assert_output_contract(
     assert all(output_tt.buffer_address() != tensor.buffer_address() for tensor in device_inputs)
 
 
-def _assert_accurate_and_exact_value_deterministic(
-    expected: torch.Tensor,
-    actual: torch.Tensor,
-    mismatch_marker: torch.Tensor,
-    *,
-    name: str,
-) -> None:
-    assert_equal(
-        torch.zeros_like(mismatch_marker),
-        mismatch_marker,
-        name=f"{name} device-side exact-value determinism marker",
-    )
-    assert_accurate(expected, actual, name=f"{name} invocation 0", pcc_threshold=0.999, nrmse_threshold=0.004)
+def _assert_output_accurate(expected: torch.Tensor, actual: torch.Tensor, *, name: str) -> None:
+    assert_accurate(expected, actual, name=name, pcc_threshold=0.999, nrmse_threshold=0.004)
 
 
 def _assert_inputs_unchanged(
@@ -297,7 +286,10 @@ def test_sigmoid_gated_rms_norm_is_accurate_and_deterministic(
         with ttnn.manage_config("throw_exception_on_fallback", True):
             return (_run(input_tt, gate_tt, weight_tt, output_dtype=output_dtype),)
 
-    (output_tt,), (output,), mismatch_marker = collect_accuracy_and_determinism_results(device, run)
+    name = f"{input_dtype} to {output_dtype}"
+    assert_deterministic(device, run, name=name, outputs=["output"])
+    (output_tt,) = run()
+    output = ttnn.to_torch(output_tt)
     _assert_output_contract(
         output_tt,
         output,
@@ -308,9 +300,7 @@ def test_sigmoid_gated_rms_norm_is_accurate_and_deterministic(
         value_dim=_VALUE_DIM,
         output_dtype=output_dtype,
     )
-    _assert_accurate_and_exact_value_deterministic(
-        expected, output, mismatch_marker, name=f"{input_dtype} to {output_dtype}"
-    )
+    _assert_output_accurate(expected, output, name=name)
     _assert_inputs_unchanged(input_snapshots, device_inputs)
     ttnn.deallocate(output_tt)
 
@@ -351,7 +341,9 @@ def test_sigmoid_gated_rms_norm_production_is_accurate_and_deterministic(
                 ),
             )
 
-    (output_tt,), (output,), mismatch_marker = collect_accuracy_and_determinism_results(device, run)
+    assert_deterministic(device, run, name=case.case_id, outputs=["output"])
+    (output_tt,) = run()
+    output = ttnn.to_torch(output_tt)
     _assert_output_contract(
         output_tt,
         output,
@@ -362,7 +354,7 @@ def test_sigmoid_gated_rms_norm_production_is_accurate_and_deterministic(
         value_dim=_PRODUCTION_VALUE_DIM,
         output_dtype=_PRODUCTION_OUTPUT_DTYPE,
     )
-    _assert_accurate_and_exact_value_deterministic(expected, output, mismatch_marker, name=case.case_id)
+    _assert_output_accurate(expected, output, name=case.case_id)
     ttnn.deallocate(output_tt)
 
 

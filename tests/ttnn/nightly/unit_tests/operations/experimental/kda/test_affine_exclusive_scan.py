@@ -15,11 +15,11 @@ from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_wi
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda import kda_performance_model_test_utils as perf_model
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
-    collect_accuracy_and_determinism_results,
     height_sharded_memory_config,
     make_actual_start,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import assert_deterministic
 
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_scan_test_utils import (
     device_protocol,
@@ -297,12 +297,14 @@ def test_affine_exclusive_scan_contract_and_trace(
     assert tuple(ttnn.to_torch(first).shape) == (batch_heads * groups_per_head, key_dim, value_dim)
     assert first.buffer_address() not in (summaries_tt.buffer_address(), state_tt.buffer_address())
 
-    trace_id = ttnn.begin_trace_capture(device, cq_id=0)
-    traced = _run(summaries_tt, state_tt, groups_per_head, memory_config=output_memory, actual_start=zero_actual_start)
-    ttnn.end_trace_capture(device, trace_id, cq_id=0)
-    for _ in range(2):
-        ttnn.execute_trace(device, trace_id, cq_id=0, blocking=False)
-    ttnn.synchronize_device(device)
+    assert_deterministic(
+        device,
+        lambda: _run(
+            summaries_tt, state_tt, groups_per_head, memory_config=output_memory, actual_start=zero_actual_start
+        ),
+        name=f"{summary_dtype} exclusive scan",
+        outputs=["entry states"],
+    )
 
     actual = ttnn.to_torch(first)
     assert_accurate(
@@ -315,13 +317,11 @@ def test_affine_exclusive_scan_contract_and_trace(
         pcc_threshold=0.999,
         nrmse_threshold=0.0006,
     )
-    assert_equal(actual, ttnn.to_torch(traced), name="trace replay", bitwise=True)
     after = ttnn.to_torch(summaries_tt)
     assert_equal(snapshots[0][0], after[0], name="head slot immutability", bitwise=True)
     if slots == 2:
         assert torch.isnan(after[1]).all(), "the NaN tail slot must stay untouched"
     assert_equal(snapshots[1], ttnn.to_torch(state_tt), name="initial_state immutability", bitwise=True)
-    ttnn.release_trace(device, trace_id)
 
 
 @pytest.mark.parametrize(
@@ -369,12 +369,9 @@ def test_affine_exclusive_scan_is_device_deterministic(
     def run() -> tuple[ttnn.Tensor]:
         return (_run(*device_inputs, case.groups_per_head, actual_start=zero_actual_start),)
 
-    (output_tt,), (output,), mismatch_marker = collect_accuracy_and_determinism_results(device, run)
-    assert_equal(
-        torch.zeros_like(mismatch_marker),
-        mismatch_marker,
-        name=f"{summary_dtype} exclusive scan device-side exact-value determinism marker",
-    )
+    assert_deterministic(device, run, name=f"{summary_dtype} exclusive scan", outputs=["entry states"])
+    (output_tt,) = run()
+    output = ttnn.to_torch(output_tt)
     assert_accurate(
         expected, output, name=f"{summary_dtype} exclusive entry states", pcc_threshold=0.999, nrmse_threshold=0.01
     )
