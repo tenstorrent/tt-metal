@@ -154,7 +154,7 @@ Six one-clip jobs on the served tree 9cf21b09f31b, hedgehog start frame seed 44,
   static-region gain at almost no cost, the last note follows when og and of end.
 - `own/read/split` is not touched: the split is not complete.
 
-## Next run (woken by probe1150.sh)
+## Next run, as planned at the end of run 4245 (woken by probe1150.sh; done in run 4253, below)
 
 1. `bash probe1150.sh` says why. `/home/smarton/fasth3/data/t1150/own/own.log`, `told/`, `built/`, each chain's
    `.results`. A failed job: its last 20 log lines and first error line before any cause is named.
