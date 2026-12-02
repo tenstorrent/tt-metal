@@ -31,6 +31,7 @@ import ttnn
 from models.demos.blackhole.qwen36.tt.mtp import draft_argmax
 from models.demos.blackhole.qwen36.tt.spec_accept import StepAccept, greedy_counts
 from models.demos.blackhole.qwen36.tt.spec_chain import ChainInputs, chain_overlay
+from models.demos.blackhole.qwen36.tt.spec_logprobs import OUTPUTS as LOGPROBS_OUTPUTS
 from models.demos.blackhole.qwen36.tt.spec_logprobs import payload_from_reads
 from models.demos.blackhole.qwen36.tt.spec_mask import normalise_rows, unconstrained
 from models.demos.blackhole.qwen36.tt.spec_penalties import reconcile, step_penalties, token_row
@@ -197,8 +198,9 @@ class PendingVerify:
                         full = self._full_logits()
                         ids = redo_draws(ids, full, self.redone, self.cert, self.sample_plan.seeds, T)
                 if self.logprobs:
-                    self.payload = payload_from_reads(host[k : k + 3], ids, self.active, B, T, full, self.redone)
-                    k += 3
+                    n = len(LOGPROBS_OUTPUTS)
+                    self.payload = payload_from_reads(host[k : k + n], ids, self.active, B, T, full, self.redone)
+                    k += n
                 if self.plan is not None:
                     self.pack = host[k].to(torch.int64)
                     steps = [r.reshape(-1)[:B].to(torch.int64) for r in host[k + 1 :]]

@@ -230,6 +230,7 @@ def test_a_redone_rows_logprobs_come_from_the_full_logits(engine):
             cand.values[:, :SAMPLER_TOP_K].reshape(1, 1, rows, -1),
             cand.indices[:, :SAMPLER_TOP_K].reshape(1, 1, rows, -1),
             torch.exp(full - full.max(dim=1, keepdim=True).values).sum(1).reshape(1, 1, rows, 1),
+            (full >= cand.values[:, SAMPLER_TOP_K - 1 :]).sum(1).float().reshape(1, 1, rows, 1),
         ]
     )
     res = eng.decode_forward(
