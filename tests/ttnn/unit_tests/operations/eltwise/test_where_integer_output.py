@@ -134,3 +134,25 @@ def test_where_scalar_integer_output_dtypes_and_shapes(device, output_dtype, val
     assert result.buffer_address() == out.buffer_address()
     assert result.dtype == output_dtype
     assert torch.equal(ttnn.to_torch(result).to(torch.int64), torch.trunc(expected).to(torch.int64))
+
+
+@pytest.mark.parametrize("variant", ["TTS", "TST"])
+@pytest.mark.parametrize("value_dtype", [ttnn.float32, ttnn.bfloat16])
+def test_where_scalar_negative_values_int32_output_truncate(device, variant, value_dtype):
+    # Negative non-integers are where truncation (toward zero) differs from floor and round: -3.5 -> -3.
+    z = torch.arange(1024).reshape(32, 32)
+    predicate = (z % 3 != 0).to(torch.int32)
+    a = (z % 7 - 3).float() - 0.5
+    scalar = -3.5
+    p = ttnn.from_torch(predicate, dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=device)
+    x = ttnn.from_torch(a, dtype=value_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.from_torch(
+        torch.zeros((32, 32), dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    args = (x, scalar) if variant == "TTS" else (scalar, x)
+    expected = (
+        torch.where(predicate.bool(), a, scalar) if variant == "TTS" else torch.where(predicate.bool(), scalar, a)
+    )
+
+    result = ttnn.where(p, *args, output_tensor=out)
+    assert torch.equal(ttnn.to_torch(result).to(torch.int32), torch.trunc(expected).to(torch.int32))
