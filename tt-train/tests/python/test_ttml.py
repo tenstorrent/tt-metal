@@ -10,6 +10,7 @@ into the ttml Python package, with Python implementations taking precedence.
 
 import inspect
 import os
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -898,21 +899,48 @@ _BROKEN_TTML = {
 }
 
 
-@pytest.mark.parametrize("failure", list(_BROKEN_TTML))
-def test_import_reraises_real_ttml_load_error(tmp_path, failure):
-    """A _ttml that is found but fails to load surfaces its own error, not the fallback import's."""
-    (tmp_path / "_ttml.py").write_text(_BROKEN_TTML[failure] + "\n")
+def _import_ttml_with_broken_build_dir_ttml(tmp_path, failure, packaged):
+    """Imports a copy of the ttml package in a fresh interpreter, with a broken _ttml first on sys.path.
+
+    With `packaged`, the copy ships the real _ttml extension inside the package, as a pip install does.
+    """
+    broken = tmp_path / "build_dir"
+    broken.mkdir()
+    (broken / "_ttml.py").write_text(_BROKEN_TTML[failure] + "\n")
+    package = tmp_path / "site" / "ttml"
+    shutil.copytree(os.path.dirname(ttml.__file__), package, ignore=shutil.ignore_patterns("__pycache__", "_ttml*"))
+    if packaged:
+        extension = ttml._ttml.__file__
+        (package / os.path.basename(extension)).symlink_to(extension)
     script = textwrap.dedent(
         f"""
-        import sys
-        sys.path.insert(0, {str(tmp_path)!r})
+        import os, sys
+        sys.path[:0] = [{str(broken)!r}, {str(tmp_path / "site")!r}]
         try:
             import ttml
         except ImportError as e:
-            print("IMPORT_ERROR:", e)
+            print("IMPORT_ERROR:", e, flush=True)
+        else:
+            print("IMPORTED:", ttml._ttml.__file__, ttml.ops.reshape.reshape.__name__, flush=True)
+        # Skip ttml's exit hooks: they open the cluster, which waits on the device this test process holds.
+        os._exit(0)
         """
     )
     # A fresh interpreter: this one has already imported the real _ttml.
-    out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=os.environ.copy())
+    return subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120)
+
+
+@pytest.mark.parametrize("failure", list(_BROKEN_TTML))
+def test_import_reraises_real_ttml_load_error(tmp_path, failure):
+    """With no _ttml in the package, a build-dir _ttml that fails to load surfaces its own error, not the fallback's."""
+    out = _import_ttml_with_broken_build_dir_ttml(tmp_path, failure, packaged=False)
     assert "IMPORT_ERROR:" in out.stdout, out.stdout + out.stderr
     assert "marker_" in out.stdout, out.stdout
+
+
+@pytest.mark.parametrize("failure", list(_BROKEN_TTML))
+def test_import_falls_back_to_packaged_ttml(tmp_path, failure):
+    """A build-dir _ttml that fails to load (a stale .pth next to a pip install) falls back to the packaged _ttml."""
+    out = _import_ttml_with_broken_build_dir_ttml(tmp_path, failure, packaged=True)
+    assert "IMPORTED:" in out.stdout, out.stdout + out.stderr
+    assert str(tmp_path / "site" / "ttml") in out.stdout, out.stdout
