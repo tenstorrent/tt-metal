@@ -101,6 +101,19 @@ Six one-clip jobs on the served tree 9cf21b09f31b, hedgehog start frame seed 44,
 - 10:10: job 227 (e0, v1t, the four on: hedgehog 8 forwards, both scenes at 4 forwards, alley 8 optional) started;
   job 232 (e1, v1t.b) fifth in the line; job 235 is the next one-off arm (ox). og, of, oq submit as places free.
 
+## Run 4230 (10:22 to about 10:35): woken by the coordinator's 10:10 update, nothing new from the line yet
+
+- The update asked for the commit of mkreads1150.py: already in ee6364bf14f2; `tp-commit --check` listed none.
+- Job 227 (e0, v1t, the four on) ended 10:12 with 4 clips: hedgehog 8 and 4 forwards, alley 4 and 8 forwards.
+- check-tree built: job 227's hedgehog 8-forward clip is byte-identical to task 1125's job 155 clip (`cmp` of the two
+  mp4 files; PSNR inf at every frame; a forward 1.808 against 1.809 s). The tree (3159993419c8 against the served
+  9cf21b09f31b) and the driver do not move the four-on arm, so jobs 155 and 165 stand as split ends too if job 232
+  is late. check-route (f301 front door against job 227): 25 dB again, static 0.326 / 0.225 against 0.498 / 0.358.
+  Both are in mkreads1150.py (reconcile and split sections) and on the page.
+- 10:30: job 232 (e1, v1t.b: the four off, with the 4-forward clips) third in blx04's line behind task 1143's jobs
+  230 and 231; 235 (ox) sixth, 237 (oq) eighth; og and of submit as places free. own3, s1, s2, s3 alive.
+- No pair was posted in this run. The wait and its probe are unchanged (probe1150.sh).
+
 ## Next run (woken by probe1150.sh)
 
 1. `bash probe1150.sh` says why. `/home/smarton/fasth3/data/t1150/own/own.log`, `told/`, each chain's `.results`.
