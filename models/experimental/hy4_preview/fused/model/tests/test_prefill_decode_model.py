@@ -30,7 +30,12 @@ import pytest
 import torch
 from loguru import logger
 
-from models.experimental.hy4_preview.fused.model.prefill_decode_model import TRACE_REGION, PrefillDecodeModel
+from models.experimental.hy4_preview.fused.model.prefill_decode_model import (
+    LATENT_SCALE,
+    TRACE_REGION,
+    PrefillDecodeModel,
+    append_form,
+)
 from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock
 from models.experimental.hy4_preview.fused.model.tests import test_decode_model as TD
 from models.experimental.hy4_preview.fused.model.tests import test_prefill_decode as PD
@@ -68,6 +73,33 @@ def one(model, steps_by_row):
     positions = [steps_by_row[r][1] if r in steps_by_row else 0 for r in range(ROWS)]
     got = model.step(tokens, positions)
     return got, (None if is_mock() else model.read_logits().clone())
+
+
+def test_append_follows_the_stacks_pack(expect_error):
+    """The decode model's append and scalar from the rounding the prefill stacks' KVPE caches declare (host only):
+    today's caches declare none and the pack truncates; a cache that says "nearest" (a string or an enum with that
+    value) gives decode's own rounding and no scalar; stacks that disagree and an unknown rounding refuse."""
+    import enum
+
+    class Rounding(str, enum.Enum):
+        TRUNCATE, NEAREST = "truncate", "nearest"
+
+    cache = lambda **said: type("Cache", (), said)()
+    today = ("truncate", LATENT_SCALE)
+    assert append_form([]) == today, "stores handed in: no stack to ask"
+    assert append_form([cache()]) == append_form([cache(), cache()]) == today
+    assert (
+        append_form([cache(fp8_rounding="truncate")]) == append_form([cache(fp8_rounding=Rounding.TRUNCATE)]) == today
+    )
+    assert (
+        append_form([cache(fp8_rounding=Rounding.NEAREST)] * 2)
+        == append_form([cache(fp8_rounding="nearest")])
+        == ("nearest", None)
+    )
+    with expect_error(AssertionError, "round the FP8 latent differently"):
+        append_form([cache(fp8_rounding=Rounding.NEAREST), cache()])
+    with expect_error(AssertionError, "the decode model appends"):
+        append_form([cache(fp8_rounding="even")])
 
 
 @galaxy

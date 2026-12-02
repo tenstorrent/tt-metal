@@ -103,21 +103,136 @@ R_CONST = float(os.environ.get("HY4_MTP_R_CONST", "1.997"))  # the mean 1 / RMS 
 # the means over the recordings' 1,012 anchors, step 1 and step 2 (host control g50d_mtp_control_const_steps: A_2 /
 # A_3 1.585 / 2.171 with them, 1.575 / 2.122 with R_CONST at every step, 1.606 / 2.197 with the row's own scalar)
 R_STEPS = (1.574, 1.420)
-TABLE_FILE = "mtp_token_table_bf16.pt"
+# The token table's file under the cache directory: {"stamp": table_stamp(...), "table": T}, plain values and one
+# tensor (read with weights_only=True). Format 1 was the bare tensor in mtp_token_table_bf16.pt, with nothing that
+# said which checkpoint it was made from: such a file is not read (the table is made again under this name).
+TABLE_FILE = "mtp_token_table_bf16.v2.pt"
+TABLE_FORMAT = 2
+EMBEDDING = "model.embed_tokens.weight"
+STAMP_ROWS = 64  # embedding rows at the start, the middle and the end that the stamp's hash is taken over
 
 
-def token_table(parts: "Parts", embedding: torch.Tensor, cache_dir=None, chunk=4096) -> torch.Tensor:
-    """T [vocab, 6144] BF16: row t = E enorm(emb[t]). Kept under ``cache_dir`` (1.48 GB)."""
-    import os
+def _sha(*tensors) -> str:
+    """A hash of BF16 tensors' shapes and values."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for t in tensors:
+        t = t.detach().to(torch.bfloat16).contiguous()
+        h.update(str(tuple(t.shape)).encode())
+        h.update(t.view(torch.int16).numpy().tobytes())
+    return h.hexdigest()[:32]
+
+
+def _sample(vocab: int) -> list:
+    """The row ranges [a, b) of the embedding that the stamp's hash is taken over."""
+    n = min(STAMP_ROWS, vocab)
+    return sorted({(a, a + n) for a in (0, max(0, vocab // 2 - n // 2), vocab - n)})
+
+
+def table_stamp(parts: "Parts", embedding: torch.Tensor = None) -> dict:
+    """What a token table is the table OF, as plain values: T = E enorm(emb) is a function of the checkpoint's token
+    embedding and of the MTP layer's enorm and E, and of nothing else (the scalar r, R_CONST, belongs to the hidden
+    half and is not in the table). The embedding is named by its shape and a hash of STAMP_ROWS rows at its start,
+    middle and end (read from the checkpoint's file by slice when ``embedding`` is not handed in: a few MB of a
+    1.5 GB tensor), enorm and E by a hash of all of their values (they are in ``parts``). The checkpoint's path,
+    the file's name and its size are written down for the reader and are not compared (the same checkpoint at
+    another path makes the same table)."""
+    import json
+    from pathlib import Path
+
+    stamp = {"format": TABLE_FORMAT, "width": int(parts.E.shape[0]), "dtype": "bfloat16", "eps": EPS}
+    if embedding is None:
+        import safetensors
+
+        root = os.environ.get("HY4_HF_MODEL")
+        assert root, "the token table's stamp is taken from the checkpoint: set HY4_HF_MODEL"
+        name = json.loads((Path(root) / "model.safetensors.index.json").read_text())["weight_map"][EMBEDDING]
+        with safetensors.safe_open(str(Path(root) / name), framework="pt") as f:
+            rows = f.get_slice(EMBEDDING)
+            vocab, width = (int(v) for v in rows.get_shape())
+            sample = [rows[a:b] for a, b in _sample(vocab)]
+    else:
+        vocab, width = (int(v) for v in embedding.shape)
+        sample = [embedding[a:b] for a, b in _sample(vocab)]
+    assert width == int(parts.E.shape[1]), (width, tuple(parts.E.shape))
+    # (the checkpoint is BF16: the hash is over the BF16 values whether the rows come as BF16 or already as fp32)
+    stamp["vocab"] = vocab
+    stamp["embedding"] = _sha(*sample)
+    stamp["layer"] = _sha(parts.enorm, parts.E)
+    return stamp
+
+
+def table_source() -> dict:
+    """Where the checkpoint's embedding is read from (for the log and the file; never compared)."""
+    import json
+    from pathlib import Path
+
+    root = os.environ.get("HY4_HF_MODEL")
+    if not root or not (Path(root) / "model.safetensors.index.json").is_file():
+        return {"checkpoint": root}
+    name = json.loads((Path(root) / "model.safetensors.index.json").read_text())["weight_map"][EMBEDDING]
+    return {"checkpoint": root, "file": name, "bytes": (Path(root) / name).stat().st_size}
+
+
+def _read_table(path, want):
+    """(table, None) when the file at ``path`` is a table with the stamp ``want``; else (None, why not)."""
+    try:
+        kept = torch.load(path, weights_only=True)
+    except Exception as e:  # (a file of another kind, or cut short: it is not this table)
+        return None, f"it does not load as a table file ({type(e).__name__}: {str(e)[:120]})"
+    if not isinstance(kept, dict) or not isinstance(kept.get("stamp"), dict) or "table" not in kept:
+        return None, "it carries no stamp"
+    have, table = kept["stamp"], kept["table"]
+    diff = {k: (have.get(k), v) for k, v in want.items() if have.get(k) != v}
+    if diff:
+        return None, f"its stamp names another table (kept, wanted): {diff}"
+    shape = (want["vocab"], want["width"])
+    if not isinstance(table, torch.Tensor) or tuple(table.shape) != shape or table.dtype != torch.bfloat16:
+        return None, f"its tensor is not {list(shape)} BF16"
+    return table, None
+
+
+def token_table(parts: "Parts", embedding: torch.Tensor = None, cache_dir=None, chunk=4096) -> torch.Tensor:
+    """T [vocab, 6144] BF16: row t = E enorm(emb[t]). Kept under ``cache_dir`` (1.48 GB) with its stamp
+    (``table_stamp``); a kept file is used only when its stamp is the one of this checkpoint and this layer, and is
+    made again (and written over) when it is not, with the reason in the log. ``embedding``: the checkpoint's
+    token embedding [vocab, 6144] when the caller has it; None: read from $HY4_HF_MODEL when the table has to be
+    made (and by slice for the stamp)."""
+    import time
+
+    from loguru import logger
 
     path = None if cache_dir is None else os.path.join(cache_dir, TABLE_FILE)
-    if path and os.path.isfile(path):
-        return torch.load(path, weights_only=False)
+    want = table_stamp(parts, embedding)
+    why = "no directory to keep it in"
+    if path:
+        why = "there is no such file"
+        if os.path.isfile(path):
+            table, why = _read_table(path, want)
+            if table is not None:
+                logger.info(
+                    f"HY4_MTP token table: loaded from {path} ([{want['vocab']}, {want['width']}] BF16; stamp: embedding "
+                    f"{want['embedding']}, layer {want['layer']})"
+                )
+                return table
+    t0 = time.perf_counter()
+    if embedding is None:
+        from models.experimental.hy4_preview.fused.projections import prepare as PP
+
+        embedding = PP.checkpoint_tensors([EMBEDDING])[0]
     rows = [parts.table_rows(embedding[i : i + chunk]).to(torch.bfloat16) for i in range(0, embedding.shape[0], chunk)]
     table = torch.cat(rows)
     if path:
         os.makedirs(cache_dir, exist_ok=True)
-        torch.save(table, path)
+        tmp = f"{path}.{os.getpid()}.tmp"  # (written beside it and renamed: a reader never sees half a file)
+        torch.save({"stamp": want, "source": table_source(), "table": table}, tmp)
+        os.replace(tmp, path)
+    logger.info(
+        f"HY4_MTP token table: made from the checkpoint {table_source()} in {time.perf_counter() - t0:.0f} s "
+        f"([{want['vocab']}, {want['width']}] BF16; stamp: embedding {want['embedding']}, layer {want['layer']}); "
+        + (f"kept at {path}; the file was not used before because {why}" if path else f"not kept: {why}")
+    )
     return table
 
 

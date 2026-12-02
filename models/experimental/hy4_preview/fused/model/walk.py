@@ -73,7 +73,11 @@ def host_page(tokens, positions, wiring, last, sticky=False):
     page, forced = [0] * 32, [0] * 16
     for r in range(ROWS):
         live = tokens[r] is not None and positions[r] is not None
-        assert not live or (0 <= int(tokens[r]) < FORCED and 0 <= int(positions[r]) < IDLE_FROM), (r, tokens[r], positions[r])
+        assert not live or (0 <= int(tokens[r]) < FORCED and 0 <= int(positions[r]) < IDLE_FROM), (
+            r,
+            tokens[r],
+            positions[r],
+        )
         page[r] = int(tokens[r]) if live else 0
         page[8 + r] = int(positions[r]) if live else IDLE
         page[16 + r], page[24 + r] = int(wiring[r]), int(last[r])
@@ -127,6 +131,8 @@ class WalkDriver:
       walk_fed(h, tokens, positions)          what the pass h runs, by the host's mirror (None: idle rows)
       walk_collect(h) -> Read                 the wait for pass h and its ONE read
       walk_step_live(row, position, i) -> bool   the row ran draft step i (1 ..) in a pass at ``position``
+      walk_limit(row) -> int                  (optional) the last position the device can hold for the row: the
+                                              walk's limit of a block is never beyond it (_layout)
       walk_sync()                             wait for everything queued (a dropped pass)
     """
 
@@ -139,7 +145,9 @@ class WalkDriver:
         # real disagreement one pass later, recoverable); "below": the device gets a position below the host's
         # (WalkMismatch on the board); "stop": WalkMismatch raised by the driver itself (the stop path on the mock)
         self.fault = None
-        self.fault_at = None  # (kind, n): ``fault`` = kind at the n-th host-written pass (HY4_WALK_FAULT=kind:n, a test's)
+        self.fault_at = (
+            None  # (kind, n): ``fault`` = kind at the n-th host-written pass (HY4_WALK_FAULT=kind:n, a test's)
+        )
         self.c = {"host": 0, "device": 0, "ahead": 0, "mismatch": 0, "fallback": 0, "stale_rows": 0, "stale_passes": 0,
                   "dropped": 0, "faults": 0}  # fmt: skip
 
@@ -205,22 +213,37 @@ class WalkDriver:
 
     @staticmethod
     def _fed_is(got, flight) -> bool:
-        return got.fed is None or (list(got.fed[0:8]), list(got.fed[8:16])) == (list(flight["fed"][0]), list(flight["fed"][1]))
+        return got.fed is None or (list(got.fed[0:8]), list(got.fed[8:16])) == (
+            list(flight["fed"][0]),
+            list(flight["fed"][1]),
+        )
 
     def _layout(self, blocks):
         """The blocks' rows as the device holds them: wiring[8], last[8], the layout's rows (a block's rows in the
-        layout: rows[0] .. rows[0] + want, consecutive; ``rows`` itself may be cut to the drafts and tokens left)."""
+        layout: rows[0] .. rows[0] + want, consecutive; ``rows`` itself may be cut to the drafts and tokens left).
+        A block's limit is the request's ``last``, and never beyond the last position the device can hold for any
+        row of the block (``dev.walk_limit(row)``, when the device has one: DecodeModel's is the last position the
+        row's frame table maps). The device walks a block up to its limit with no host in between: a row it ran
+        beyond its table would append nothing (the append kernels skip a frame that is not mapped) and read through
+        a table entry that names no frame. With the limit at the table's end the device idles that row instead, the
+        pass is not the one the loop asks for (_explain), and the blocks run again host-written, where the model
+        refuses the position by name (DecodeModel._inputs). A caller that reserves a request's frames before its
+        first pass (the serving loop: at admission, prompt + output limit) never meets this limit."""
         wiring, last, rows = [0] * ROWS, [0] * ROWS, set()
+        held = getattr(self.dev, "walk_limit", None)
         for b in blocks:
             first, width = int(b.rows[0]), int(b.want) + 1
             assert tuple(b.rows) == tuple(range(first, first + len(b.rows))) and len(b.rows) <= width, (b.rows, b.want)
             assert first + width <= ROWS and len(b.rows) == 1 + len(b.drafts), (b.rows, b.want, b.drafts)
             limit = int(getattr(b, "last", -1))
+            limit = limit if limit >= 0 else IDLE_FROM - 1
+            if held is not None:  # (the walk limits a block by its FIRST row's word: one limit for all its rows)
+                limit = max(0, min([limit] + [int(held(first + k)) for k in range(width)]))
             for k in range(width):
                 assert first + k not in rows, f"row {first + k} is in two blocks"
                 rows.add(first + k)
                 wiring[first + k] = wiring_word(first, k, width)
-                last[first + k] = limit if limit >= 0 else IDLE_FROM - 1
+                last[first + k] = limit
         return wiring, last, rows
 
     def _explain(self, fed, blocks) -> str:
@@ -249,7 +272,9 @@ class WalkDriver:
     def _unexplained(self, why, flight, got) -> None:
         self.c["mismatch"] += 1
         ran = [flight["fed"][1]] + ([list(got.fed[8:16])] if got.fed is not None else [])
-        below = [(r, p[r], self.floor[r]) for p in ran for r in range(ROWS) if p[r] < IDLE_FROM and p[r] < self.floor[r]]
+        below = [
+            (r, p[r], self.floor[r]) for p in ran for r in range(ROWS) if p[r] < IDLE_FROM and p[r] < self.floor[r]
+        ]
         self.log(
             f"HY4_WALK MISMATCH {self.c['mismatch']}: {why}. The host's walk: {flight['fed']}; the device fed: "
             f"{None if got.fed is None else (list(got.fed[0:8]), list(got.fed[8:16]))}; the page {self.page}. The pass is "

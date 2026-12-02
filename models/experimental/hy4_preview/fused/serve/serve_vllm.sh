@@ -8,7 +8,7 @@
 #
 #   serve_vllm.sh <log-name> [port] [vllm serve arguments ...]
 #
-#   HY4_VLLM_CLASS=engine HY4_VLLM_MODEL_ARGS='{"layers": 78, ...}' serve_vllm.sh g50v_serve 18770
+#   HY4_VLLM_MODEL_ARGS='{"layers": 78, ...}' HY4_VLLM_SERVE='{"policy": "guard", ...}' serve_vllm.sh g50v_serve 18770
 #   kill -TERM <pid of this script>     ONE SIGTERM, at any time (before the server is ready it is HELD until it is: see
 #                                       stop() below): it is passed to vLLM's front process, whose engine process then
 #                                       ends its requests, releases the model (the class's release_persistent_capture)
@@ -19,13 +19,14 @@
 # The log is $HY4_LOGS/<log-name>.log (appended).
 #
 # Env:
-#   HY4_VLLM_CLASS      sched: generator_vllm_board.HYV4BoardEngine: the model is the ENGINE on the device and the
-#                       PLUGIN's serving loop (vllm_tt_plugin.hy4: the Scheduler server.py runs) decides every device
-#                       pass. HY4_VLLM_SERVE: ServeConfig fields as JSON; HY4_VLLM_ADMIN_PORT: /stats and /admin on a
+#   HY4_VLLM_CLASS      sched (default: the class the plugin registers for the model), generator_vllm_board.
+#                       HYV4BoardEngine: the model is the ENGINE on the device and the PLUGIN's serving loop
+#                       (vllm_tt_plugin.hy4: the Scheduler server.py runs) decides every device pass.
+#                       HY4_VLLM_SERVE: ServeConfig fields as JSON; HY4_VLLM_ADMIN_PORT: /stats and /admin on a
 #                       second port; HY4_VLLM_OUT: the loop's records (all three read by the plugin). SEQS is then the
 #                       requests vLLM hands the loop at once (default 64), and BLOCK, MNBT and --speculative-config
 #                       have no meaning. HY4_PLUGIN must be a checkout that has the loop (vllm_tt_plugin/hy4).
-#                       engine (default): generator_vllm_engine.HYV4EngineForCausalLM (the prefill stack, the pool,
+#                       engine: generator_vllm_engine.HYV4EngineForCausalLM (the prefill stack, the pool,
 #                       the fused decode model); topup: generator_vllm_topup.HYV4EngineTopUp (the same, and the lower
 #                       half of a freed frame copied instead of prefilled again); decode: generator_vllm.HYV4ForCausalLM
 #                       (decode-only: a prompt is fed token by token); or module.path:Class
@@ -42,7 +43,7 @@
 #   HY4_PLUGIN          a checkout of the plugin to use INSTEAD of the one the env has installed (its src/ goes first
 #                       on PYTHONPATH; the env is not changed)
 #   HY4_VLLM_CPUS       the server's processes at nice 19 on these cores (taskset -c list; mock runs beside others)
-#   MAX_LEN (65536), SEQS (8), BLOCK (8192: a pool frame), MNBT (4096: one pass of the prefill stack a step),
+#   MAX_LEN (65536), SEQS (64; 8 with another class), BLOCK (8192: a pool frame), MNBT (4096: a pass a step),
 #   TT_EXTRA            JSON merged into --additional-config's "tt" (decode_interleave_*, sample_on_device_mode, ...)
 #   TRACE_REGION        bytes (default 268435456), GEN_CONFIG (--override-generation-config JSON), REASONING (1)
 #   HY4_LOCK_PRIO       the lock's tier (tools/galaxy_lock.sh; default 3: a server is a long job)
@@ -70,10 +71,15 @@ if [ -n "${HY4_PLUGIN:-}" ]; then  # (a checkout of the plugin in front of the o
 fi
 export TT_METAL_CACHE=/mnt/data/zni/hy4/kernel/jit-cache
 export HY4_HF_MODEL=${HY4_HF_MODEL:-/mnt/data/zni/models/Hy4-preview}
-export HY4_DECODE_WEIGHT_CACHE=${HY4_DECODE_WEIGHT_CACHE:-/mnt/data/zni/hy4/decode-cache/weights}
 export PREFILL_TTNN_CACHE=${PREFILL_TTNN_CACHE:-/mnt/data/zni/hy4/prefill-cache/weights}
+# The experts' files (the model logs the directory it loaded each from: "weight sources", "shared experts"):
+# HY4_MOE_STREAMS: the dense FFN of layer 0, and every MoE layer of a model WITHOUT shared layers. A model with
+# shared_layers (the serving form) reads its MoE layers' shared-order files from HY4_SHARED_STREAMS and its MTP
+# layer's (draft_steps) from HY4_MTP_SHARED_STREAMS; HY4_MTP_STREAMS is the MTP layer's of a model without them.
 export HY4_MOE_STREAMS=${HY4_MOE_STREAMS:-/mnt/data/zni/hy4/kernel/weights/moe}
-export HY4_MTP_STREAMS=${HY4_MTP_STREAMS:-/mnt/data/zni/hy4/kernel/weights/moe_mtp}  # (a model with draft_steps)
+export HY4_SHARED_STREAMS=${HY4_SHARED_STREAMS:-/mnt/data/zni/hy4/kernel/weights/moe_shared}
+export HY4_MTP_SHARED_STREAMS=${HY4_MTP_SHARED_STREAMS:-/mnt/data/zni/hy4/kernel/weights/moe_mtp_shared}
+export HY4_MTP_STREAMS=${HY4_MTP_STREAMS:-/mnt/data/zni/hy4/kernel/weights/moe_mtp}
 export TT_METAL_OPERATION_TIMEOUT_SECONDS=${TT_METAL_OPERATION_TIMEOUT_SECONDS:-120}
 export HY4_ROPE_PAIRING=${HY4_ROPE_PAIRING:-interleaved}
 export TOKENIZERS_PARALLELISM=false
@@ -84,7 +90,7 @@ export VLLM_PLUGINS=tt,tt_model_registry MESH_DEVICE="(8,4)"
 export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 VLLM_ENGINE_READY_TIMEOUT_S=${VLLM_ENGINE_READY_TIMEOUT_S:-3600}
 export VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=${VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS:-900}
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-8}
-case "${HY4_VLLM_CLASS:-engine}" in
+case "${HY4_VLLM_CLASS:-sched}" in
     engine) cls=models.experimental.hy4_preview.fused.serve.generator_vllm_engine:HYV4EngineForCausalLM ;;
     topup) cls=models.experimental.hy4_preview.fused.serve.generator_vllm_topup:HYV4EngineTopUp ;;
     decode) cls=models.experimental.hy4_preview.fused.serve.generator_vllm:HYV4ForCausalLM ;;
@@ -95,7 +101,7 @@ export TT_MODEL_CLASS_OVERRIDES="TTHYV4ForCausalLM=$cls"
 MAX_LEN=${MAX_LEN:-65536}; BLOCK=${BLOCK:-8192}; MNBT=${MNBT:-4096}
 # class sched: the loop owns the store, the prefix reuse, the passes and the drafts: vLLM gets no KV block, no prefix
 # cache, no chunked prefill and no sampling mode, and hands a request to the loop when it arrives (SEQS at once)
-if [ "${HY4_VLLM_CLASS:-engine}" = sched ]; then SEQS=${SEQS:-64}; export HY4_TT_OWN=1; else SEQS=${SEQS:-8}; export HY4_TT_OWN=0; fi
+if [ "${HY4_VLLM_CLASS:-sched}" = sched ]; then SEQS=${SEQS:-64}; export HY4_TT_OWN=1; else SEQS=${SEQS:-8}; export HY4_TT_OWN=0; fi
 TT=$(python - <<EOF
 import json, os
 tt = {"trace_mode": "decode_only", "trace_region_size": int(os.environ.get("TRACE_REGION", 268435456)),
@@ -117,7 +123,7 @@ if [ "$HY4_TT_OWN" = 1 ]; then
     # renderer; "hf": vLLM's own, every prompt whole); RENDER_WORKERS: the API server's template / tokenising threads
     # (server.py's host_workers: 4)
     ARGS+=(--no-async-scheduling --tokenizer-mode "${TOKENIZER_MODE:-hy4_incremental}" --renderer-num-workers "${RENDER_WORKERS:-4}")
-elif [ "${HY4_VLLM_CLASS:-engine}" != decode ]; then
+elif [ "${HY4_VLLM_CLASS:-sched}" != decode ]; then
     ARGS+=(--block-size "$BLOCK" --enable-chunked-prefill --max-num-batched-tokens "$MNBT" --enable-prefix-caching)
 else
     ARGS+=(--block-size "$BLOCK")

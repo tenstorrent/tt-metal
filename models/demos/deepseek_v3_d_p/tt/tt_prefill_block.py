@@ -83,6 +83,14 @@ def _hy4_shared_experts(layer_idx):
     return shared_experts.registered(layer_idx)
 
 
+def _hy4_shared_capacity_factor(num_experts_per_tok, dispatch_buffer_capacity_factor):
+    """The dispatch-buffer capacity factor a sliced layer is built with: the picks a token (no pass can overflow),
+    or what HY4_SHARED_CAPACITY says: a number, or "stack" for this stack's own factor."""
+    from models.demos.deepseek_v3_d_p.tt.hy4 import shared_experts
+
+    return shared_experts.capacity_factor(num_experts_per_tok, dispatch_buffer_capacity_factor)
+
+
 class TtPrefillBlock(LightweightModule):
     """
     Single transformer block for DeepSeek V3 prefill.
@@ -702,6 +710,9 @@ class TtPrefillBlock(LightweightModule):
             # Hy4 switch, off unless a layer's tensors were registered before the stack was built
             # (tt/hy4/shared_experts.py register): that layer's routed experts run sliced on them.
             hy4_shared_experts=_hy4_shared_experts(layer_idx),
+            hy4_shared_capacity_factor=_hy4_shared_capacity_factor(
+                model_cfg.NUM_EXPERTS_PER_TOKEN, dispatch_buffer_capacity_factor
+            ),
             routing_use_l1_small_for_semaphores=routing_use_l1_small_for_semaphores,
             is_balanced=is_balanced,
             sp_axis=sp_axis,

@@ -18,12 +18,14 @@ TREE=$(cd "$HERE/../../../../../.." && pwd)
 BUILD=${HY4_KBUILD:-/mnt/data/zni/hy4/kernel/tt-metal-py312}
 LOGS=${HY4_LOGS:-/mnt/data/zni/hy4/logs}
 NAME=${NAME:-vllm_mock_check_$MODE}
-ARGS='{"pass_s": 0.002, "prefill_s": 0.02}'; EXTRA=()
+# (keep_logits: the check's sampled request is to be sampled from the model's logits; a model without them answers
+# it with its greedy tokens, and the class then declares greedy_tokens_only to the plugin)
+ARGS='{"keep_logits": true, "pass_s": 0.002, "prefill_s": 0.02}'; EXTRA=()
 case $MODE in
     plain) ;;
     spec1|spec3)
         K=${MODE#spec}
-        ARGS='{"draft_steps": 2, "pass_s": 0.002, "prefill_s": 0.02}'
+        ARGS='{"keep_logits": true, "draft_steps": 2, "pass_s": 0.002, "prefill_s": 0.02}'
         EXTRA=(--speculative-config "{\"method\": \"custom_class\", \"model\": \"vllm_tt_plugin.model_owned_drafter\", \"num_speculative_tokens\": $K}") ;;
     deal1|deal3)
         K=${MODE#deal}
