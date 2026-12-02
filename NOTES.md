@@ -30,5 +30,5 @@
 - Why 8 forwards run dense: `SOL_DEFAULT_ON_REF[EROS_MAX_V1_TURBO]` lists `("reference", 4)` only. sulphur's
   h3-10eros-max-r2v default is 6 forwards (ltx_server/h3.py:209), so it runs dense too.
 - Note to sulphur: 9fc201238e742ace. Receipts for this task's part filed on o439 and o423.
-- Nothing left. A follow-up names the two places that still say Turbo for the low-step ErosMax file
-  (pipeline_minimax_h3.py:860, policy.py's comment above the `EROS_MAX_V1_TURBO` reference entry).
+- Nothing left. Two older comments still say Turbo for the low-step ErosMax file (pipeline_minimax_h3.py:857-859,
+  policy.py above the `EROS_MAX_V1_TURBO` reference entry); no follow-up filed, it changes nothing that runs.
