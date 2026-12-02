@@ -293,10 +293,14 @@ def block_cases(samples=20000, seed=0):
         rng = random.Random(seed)
         found = []
         for _ in range(samples):
+            # (SAST: this generator makes test data or a delay, never a secret or an identifier; a reproducible one is wanted)
+            # bearer:disable python_lang_weak_random
             layer = rng.randrange(P[names[0]].shape[1])
             where = []
             while len(where) < users:
+                # bearer:disable python_lang_weak_random
                 text = names[rng.randrange(len(names))]
+                # bearer:disable python_lang_weak_random
                 start = rng.randrange(32, P[text].shape[0] - block)
                 if all(t != text or abs(start - s0) >= 64 for t, s0 in where):
                     where.append((text, start))

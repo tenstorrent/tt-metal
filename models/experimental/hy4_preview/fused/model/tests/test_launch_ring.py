@@ -531,6 +531,8 @@ def test_launch_ring(monkeypatch):
             rng = random.Random(1)
             draws = []
             for _ in range(40):
+                # (SAST: this generator makes test data or a delay, never a secret or an identifier; a reproducible one is wanted)
+                # bearer:disable python_lang_weak_random
                 shrink = {pid: 16 * rng.randrange(0, 65) for pid in size_of}
                 jit = [(pid, nb, max(16, b - shrink[pid])) for pid, nb, b in long]
                 draws.append(sum(1 for g in trace_stalls(jit, ring) if g[0] == 1))

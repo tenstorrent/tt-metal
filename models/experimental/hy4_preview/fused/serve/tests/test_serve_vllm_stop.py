@@ -138,7 +138,8 @@ def test_the_board_path_takes_the_lock_by_priority(launch, tmp_path):
     of the test's own, a quiet check that says yes, the stand-in for vllm: no device."""
     lock = tmp_path / "test.lock"
     # (SAST: the command is this test's own (a helper it built or the tree's launcher); no outside input reaches it)
-    holder = subprocess.Popen(["flock", str(lock), "sleep", "3"])  # nosec B603
+    # bearer:disable python_lang_os_command_injection
+    holder = subprocess.Popen(["flock", str(lock), "sleep", "3"])
     time.sleep(0.5)
     t0 = time.time()
     proc, fake, log = launch(
