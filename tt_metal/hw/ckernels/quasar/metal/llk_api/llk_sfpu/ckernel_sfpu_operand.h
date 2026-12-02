@@ -42,24 +42,6 @@ struct function_arity;
 template <typename RESULT, typename... ARGS>
 struct function_arity<RESULT (*)(ARGS...)> : std::integral_constant<int, sizeof...(ARGS)> {};
 
-// MATH::setup(): the values a math policy keeps for a whole row loop. False when the policy has none.
-template <typename MATH, typename = void>
-inline constexpr bool has_setup = false;
-template <typename MATH>
-inline constexpr bool has_setup<MATH, std::void_t<decltype(&MATH::setup)>> = true;
-
-struct NoSetup {};
-
-// MATH::apply on one row; a policy with setup() takes its value as the first argument.
-template <typename MATH, typename Setup, typename... Values>
-sfpi_inline auto math_apply([[maybe_unused]] const Setup& setup, Values... values) {
-    if constexpr (has_setup<MATH>) {
-        return MATH::apply(setup, values...);
-    } else {
-        return MATH::apply(values...);
-    }
-}
-
 }  // namespace detail
 
 /** @brief SFPI vector type a register @p LAYOUT loads into and stores from. */
@@ -106,24 +88,9 @@ template <typename OP, sfpi::DataLayout LAYOUT>
 inline constexpr bool op_takes_layout =
     std::is_same_v<typename math_for_t<OP, LAYOUT>::value_type, layout_value_t<LAYOUT>>;
 
-/** @brief Number of inputs of a math policy: the arguments MATH::apply takes, without the setup value. */
+/** @brief Number of inputs of a math policy: the arguments MATH::apply takes. */
 template <typename MATH>
-inline constexpr int math_arity =
-    detail::function_arity<decltype(&MATH::apply)>::value - (detail::has_setup<MATH> ? 1 : 0);
-
-/**
- * @brief The value a math policy keeps for a row loop: MATH::setup() when the policy has one, else an empty value.
- *
- * @note Take it once before the rows; apply() gets it as its first argument.
- */
-template <typename MATH>
-sfpi_inline auto math_setup() {
-    if constexpr (detail::has_setup<MATH>) {
-        return MATH::setup();
-    } else {
-        return detail::NoSetup{};
-    }
-}
+inline constexpr int math_arity = detail::function_arity<decltype(&MATH::apply)>::value;
 
 /**
  * @brief Load/store policy between a register LAYOUT and a VALUE vector type.
@@ -178,23 +145,21 @@ private:
  *
  * @tparam MATH: Math policy with a static apply() taking one argument per input.
  * @tparam ITERATIONS: Number of SFPI steps to walk.
- * @param setup: The value of @ref math_setup for MATH, taken by the caller before its rows.
  * @param output: Operand the results are stored to.
  * @param inputs: One operand per MATH::apply argument, in argument order.
  */
-template <typename MATH, int ITERATIONS, typename Setup, typename Output, typename... Inputs>
-sfpi_inline void calculate_operands(const Setup& setup, const Output& output, const Inputs&... inputs) {
+template <typename MATH, int ITERATIONS, typename Output, typename... Inputs>
+sfpi_inline void calculate_operands(const Output& output, const Inputs&... inputs) {
     static_assert(ITERATIONS > 0, "An SFPU op requires at least one SFPI access");
-    static_assert(std::is_same_v<Setup, decltype(math_setup<MATH>())>, "setup must be the value of math_setup<MATH>()");
     static_assert(sizeof...(Inputs) == math_arity<MATH>, "MATH::apply takes one argument per input operand");
     static_assert(
         std::is_same_v<
-            decltype(detail::math_apply<MATH>(setup, std::declval<typename Inputs::value_type>()...)),
+            decltype(MATH::apply(std::declval<typename Inputs::value_type>()...)),
             typename Output::value_type>,
         "MATH::apply must map the input operands' value types to the output operand's value type");
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        output.store(d, detail::math_apply<MATH>(setup, inputs.load(d)...));
+        output.store(d, MATH::apply(inputs.load(d)...));
     }
 }
 

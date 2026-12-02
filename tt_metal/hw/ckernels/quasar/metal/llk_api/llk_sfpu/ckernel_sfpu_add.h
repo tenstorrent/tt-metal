@@ -83,7 +83,6 @@ inline void calculate_add_int(
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
     calculate_operands<AddIntMath<SIGN_MAGNITUDE_FORMAT>, ITERATIONS>(
-        math_setup<AddIntMath<SIGN_MAGNITUDE_FORMAT>>(),
         Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)},
         Operand{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)},
         Operand{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)});

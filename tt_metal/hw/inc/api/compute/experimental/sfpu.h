@@ -242,25 +242,25 @@ private:
 template <typename OP, auto... IN_DFB_IDS, auto OUT_DFB_ID>
 struct SfpuOp<OP, SfpuReg::SrcS, Unpack<IN_DFB_IDS...>, Pack<OUT_DFB_ID>> {
     // Set up unpacker 2, packer 1 and the SFPU for this op.
-    ALWI static void init() { SFPU_SRCS((Op::init())); }
+    ALWI static void init() { SFPU((Op::init())); }
 
     // The tiles unpacker 2 unpacks into SrcS: the front entry of each DFB of Unpack<>, in that order.
     template <typename... DFBS>
     ALWI static void unpack([[maybe_unused]] const DFBS&... in) {
         static_assert(sizeof...(DFBS) == sizeof...(IN_DFB_IDS), "unpack() takes the DFBs of Unpack<>, in that order");
-        SFPU_SRCS(((detail::sfpu_srcs_check_dfb(in, IN_DFB_IDS), ...)));
-        SFPU_SRCS((Op::unpack(in.get_read_ptr()..., l1_in_format)));
+        SFPU(((detail::sfpu_srcs_check_dfb(in, IN_DFB_IDS), ...)));
+        SFPU((Op::unpack(in.get_read_ptr()..., l1_in_format)));
     }
 
     // The tile packer 1 packs the result to: the back entry of the DFB of Pack<>.
     template <typename DFB>
     ALWI static void pack([[maybe_unused]] const DFB& out) {
-        SFPU_SRCS((detail::sfpu_srcs_check_dfb(out, OUT_DFB_ID)));
-        SFPU_SRCS((Op::pack(out.get_write_ptr(), detail::sfpu_l1_out_format<OUT_DFB_ID>)));
+        SFPU((detail::sfpu_srcs_check_dfb(out, OUT_DFB_ID)));
+        SFPU((Op::pack(out.get_write_ptr(), detail::sfpu_l1_out_format<OUT_DFB_ID>)));
     }
 
     // Run the op on the tiles unpack() and pack() took: unpack, compute and pack, slice by slice.
-    ALWI static void tile() { SFPU_SRCS((Op::run())); }
+    ALWI static void tile() { SFPU((Op::run())); }
 
 #ifdef TRISC_ISOLATE_SFPU
 
@@ -299,25 +299,25 @@ private:
 template <typename OP, typename DEST, auto IN_DFB_ID, auto OUT_DFB_ID>
 struct SfpuOp<OP, SfpuReg::SrcS, DEST, Unpack<IN_DFB_ID>, Pack<OUT_DFB_ID>> {
     // Set up unpacker 2, packer 1 and the SFPU for this op.
-    ALWI static void init() { SFPU_SRCS((Op::init())); }
+    ALWI static void init() { SFPU((Op::init())); }
 
     // The tile unpacker 2 unpacks into SrcS: the front entry of the DFB of Unpack<>.
     template <typename DFB>
     ALWI static void unpack([[maybe_unused]] const DFB& in) {
-        SFPU_SRCS((detail::sfpu_srcs_check_dfb(in, IN_DFB_ID)));
-        SFPU_SRCS((Op::unpack(in.get_read_ptr(), detail::sfpu_l1_in_format<IN_DFB_ID>)));
+        SFPU((detail::sfpu_srcs_check_dfb(in, IN_DFB_ID)));
+        SFPU((Op::unpack(in.get_read_ptr(), detail::sfpu_l1_in_format<IN_DFB_ID>)));
     }
 
     // The tile packer 1 packs the result to: the back entry of the DFB of Pack<>.
     template <typename DFB>
     ALWI static void pack([[maybe_unused]] const DFB& out) {
-        SFPU_SRCS((detail::sfpu_srcs_check_dfb(out, OUT_DFB_ID)));
-        SFPU_SRCS((Op::pack(out.get_write_ptr(), detail::sfpu_l1_out_format<OUT_DFB_ID>)));
+        SFPU((detail::sfpu_srcs_check_dfb(out, OUT_DFB_ID)));
+        SFPU((Op::pack(out.get_write_ptr(), detail::sfpu_l1_out_format<OUT_DFB_ID>)));
     }
 
     // Run the op with Dest tile idst as input 0. The SFPU thread must hold the Dest loan: tile_regs_borrow.
     ALWI static void tile([[maybe_unused]] uint32_t idst) {
-        SFPU_SRCS((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst)));
+        SFPU((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst)));
     }
 
 #ifdef TRISC_ISOLATE_SFPU

@@ -153,8 +153,7 @@ private:
     template <std::size_t... INPUT>
     sfpi_inline static void calculate(std::index_sequence<INPUT...>) {
         using Operand = SfpuOperand<SfpuReg::SrcS, SfpiFormat<LAYOUT, layout_value_t<LAYOUT>>>;
-        calculate_operands<MATH, Layout::ops>(
-            math_setup<MATH>(), Operand{Layout::out}, Operand{Layout::input(static_cast<int>(INPUT))}...);
+        calculate_operands<MATH, Layout::ops>(Operand{Layout::out}, Operand{Layout::input(static_cast<int>(INPUT))}...);
     }
 };
 
@@ -201,8 +200,7 @@ struct SfpuSrcsDestOp : SfpuSrcsOpBase<SfpuSrcsDestOp<MATH, LAYOUT, DEST_LAYOUT>
     sfpi_inline static void calculate(const int dest_step) {
         using Srcs = SfpuOperand<SfpuReg::SrcS, SfpiFormat<LAYOUT, sfpi::vFloat>>;
         using Dest = SfpuOperand<SfpuReg::Dest, SfpiFormat<DEST_LAYOUT, sfpi::vFloat>>;
-        calculate_operands<MATH, Layout::ops>(
-            math_setup<MATH>(), Srcs{Layout::out}, Dest{dest_step}, Srcs{Layout::input(0)});
+        calculate_operands<MATH, Layout::ops>(Srcs{Layout::out}, Dest{dest_step}, Srcs{Layout::input(0)});
     }
 
     // Run the op on Dest tile dst_index and one tile of the buffers unpack() and pack() set. DST_SYNC and DST_ACCUM

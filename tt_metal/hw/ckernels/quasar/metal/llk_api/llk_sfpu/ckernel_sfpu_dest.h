@@ -122,10 +122,9 @@ template <typename MATH, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTile
 struct DestLoop<1, MATH, LAYOUT, ITERATIONS, TILE_SHAPE> {
     static void calculate() {
         using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, layout_value_t<LAYOUT>>>;
-        const auto setup = math_setup<MATH>();
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
-            calculate_operands<MATH, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+            calculate_operands<MATH, 1 /*ITERATIONS*/>(Operand{}, Operand{});
             sfpi::dst_reg++;
         }
     }
@@ -158,11 +157,9 @@ struct DestLoop<2, MATH, LAYOUT, ITERATIONS, TILE_SHAPE> {
                 sfpi::dst_reg += 2;
             }
         } else {
-            const auto setup = math_setup<MATH>();
 #pragma GCC unroll 8
             for (int d = 0; d < ITERATIONS; d++) {
                 calculate_operands<MATH, 1 /*ITERATIONS*/>(
-                    setup,
                     Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)},
                     Operand{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)},
                     Operand{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)});
