@@ -4,9 +4,10 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc_semaphore.h"
-#include "ttnn/kernel/dataflow/generate_bcast_scalar.hpp"
+#include "experimental/kernel_args.h"
+#include "ttnn/kernel/dataflow/generate_bcast_scalar_metal2.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "dataflow_common.hpp"
 #include "metadata_scalar_read_metal2.hpp"
@@ -16,12 +17,19 @@
 namespace ring_joint = ttnn::operations::transformer::sdpa::ring_joint;
 
 #ifdef USE_MUX
+#include "api/dataflow/global_semaphore.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_mux_interface.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/linear/addrgen_api.h"
 #include "tt_metal/fabric/hw/inc/linear/api.h"
 using namespace tt::tt_fabric::linear::experimental;
+
+// The number of packet slots of the fabric mux channel that `token` points to, or 1 when the kernel binds no mux.
+template <typename Token>
+constexpr uint8_t fabric_mux_num_buffers_per_channel_or_one(const Token* token) {
+    return token != nullptr ? token->num_buffers_per_channel() : 1;
+}
 #endif
 
 struct QChunkInfo {
@@ -70,117 +78,64 @@ inline QChunkInfo get_q_chunk_info(
 void kernel_main() {
     Noc noc;
 
-    constexpr uint32_t B = get_compile_time_arg_val(0);
-    constexpr uint32_t NH = get_compile_time_arg_val(1);
-    constexpr uint32_t DHt = get_compile_time_arg_val(2);
-    constexpr uint32_t Sq_chunk_t = get_compile_time_arg_val(3);
-    constexpr uint32_t Sk_chunk_t = get_compile_time_arg_val(4);
-    constexpr uint32_t local_padded_Nt = get_compile_time_arg_val(5);
-    constexpr uint32_t logical_n_ct = get_compile_time_arg_val(6);
-    constexpr uint32_t logical_nt_ct = get_compile_time_arg_val(7);
-    constexpr uint32_t Lt = get_compile_time_arg_val(8);
-    constexpr uint32_t L = get_compile_time_arg_val(9);
-    constexpr uint32_t num_local_q_chunks = get_compile_time_arg_val(10);
-    constexpr uint32_t num_local_k_chunks = get_compile_time_arg_val(11);
-    constexpr uint32_t num_joint_k_chunks = get_compile_time_arg_val(12);
-    constexpr uint32_t num_q_chunks = get_compile_time_arg_val(13);
-    constexpr uint32_t identity_scalar_packed = get_compile_time_arg_val(14);
-    constexpr uint32_t scale_val = get_compile_time_arg_val(15);
-    constexpr uint32_t ring_size = get_compile_time_arg_val(16);
-    constexpr uint32_t global_n_partial_col = get_compile_time_arg_val(17);
-    constexpr uint32_t joint_l_partial_col = get_compile_time_arg_val(18);
-    constexpr uint32_t out_subblock_h = get_compile_time_arg_val(19);
+    constexpr uint32_t B = get_arg(args::B);
+    constexpr uint32_t NH = get_arg(args::NH);
+    constexpr uint32_t DHt = get_arg(args::DHt);
+    constexpr uint32_t Sq_chunk_t = get_arg(args::Sq_chunk_t);
+    constexpr uint32_t Sk_chunk_t = get_arg(args::Sk_chunk_t);
+    constexpr uint32_t local_padded_Nt = get_arg(args::local_padded_Nt);
+    constexpr uint32_t logical_n_ct = get_arg(args::logical_n_ct);
+    constexpr uint32_t logical_nt_ct = get_arg(args::logical_nt_ct);
+    constexpr uint32_t Lt = get_arg(args::Lt);
+    constexpr uint32_t L = get_arg(args::L);
+    constexpr uint32_t num_local_q_chunks = get_arg(args::num_local_q_chunks);
+    constexpr uint32_t num_local_k_chunks = get_arg(args::num_local_k_chunks);
+    constexpr uint32_t num_joint_k_chunks = get_arg(args::num_joint_k_chunks);
+    constexpr uint32_t num_q_chunks = get_arg(args::num_q_chunks);
+    constexpr uint32_t identity_scalar_packed = get_arg(args::identity_scalar_packed);
+    constexpr uint32_t scale_val = get_arg(args::scale_val);
+    constexpr uint32_t ring_size = get_arg(args::ring_size_ct);
+    constexpr uint32_t global_n_partial_col = get_arg(args::global_n_partial_col);
+    constexpr uint32_t joint_l_partial_col = get_arg(args::joint_l_partial_col);
+    constexpr uint32_t out_subblock_h = get_arg(args::out_subblock_h);
     // Trace-safe logical_n: when set, logical_n_ct above is only the worst-case placeholder.
-    // The host also defines HAS_LOGICAL_N_TENSOR then.
-    constexpr bool has_logical_n_tensor = get_compile_time_arg_val(20) == 1;
-
-    // Sits ahead of the output accessors so the offsets below (and the MUX/AG block chaining off
-    // joint_out_args) keep deriving normally in both modes.
-    [[maybe_unused]] constexpr auto logical_n_args = TensorAccessorArgs<21>();
-    constexpr auto out_args = TensorAccessorArgs<logical_n_args.next_compile_time_args_offset()>();
-    constexpr auto joint_out_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+    // The host also defines HAS_LOGICAL_N_TENSOR then, and binds the logical_n tensor.
+    constexpr bool has_logical_n_tensor = get_arg(args::has_logical_n_tensor) == 1;
 
 #ifdef USE_MUX
-    constexpr uint32_t mux_ct_base = joint_out_args.next_compile_time_args_offset();
-    constexpr uint8_t fabric_mux_num_buffers_per_channel = get_compile_time_arg_val(mux_ct_base + 0);
-    constexpr size_t fabric_mux_channel_buffer_size_bytes = get_compile_time_arg_val(mux_ct_base + 1);
-    // The mux sits in program-local L1: its addresses here and in the runtime args are offsets from the map address
-    // it publishes in semaphore fabric_mux_l1_base_semaphore_id.
-    constexpr uint32_t fabric_mux_l1_base_semaphore_id = get_compile_time_arg_val(mux_ct_base + 2);
-    constexpr size_t fabric_mux_termination_signal_offset = get_compile_time_arg_val(mux_ct_base + 3);
-    constexpr uint32_t num_mux_clients = get_compile_time_arg_val(mux_ct_base + 4);
+    // The number of packet slots of this writer's fabric MUX channel.
+    constexpr uint8_t fabric_mux_num_buffers_per_channel =
+        fabric_mux_num_buffers_per_channel_or_one(fabric_mux::v1::get_token_if_present<"mux">());
 
-    // All-gather CT args (following 5 MUX CT args)
-    constexpr uint32_t ag_ct_base = mux_ct_base + 5;
-    constexpr uint32_t ag_packet_size_in_pages = get_compile_time_arg_val(ag_ct_base + 0);
-    constexpr uint32_t ag_page_size = get_compile_time_arg_val(ag_ct_base + 1);
-    constexpr auto ag_gathered_k_args = TensorAccessorArgs<ag_ct_base + 2>();
-    constexpr auto ag_gathered_v_args = TensorAccessorArgs<ag_gathered_k_args.next_compile_time_args_offset()>();
+    // All-gather CT args
+    constexpr uint32_t ag_packet_size_in_pages = get_arg(args::ag_packet_size_in_pages);
+    constexpr uint32_t ag_page_size = get_arg(args::ag_page_size);
 #endif
 
-    uint32_t argidx = 0;
-    const uint32_t out_addr = get_arg_val<uint32_t>(argidx++);
-    const uint32_t joint_out_addr = get_arg_val<uint32_t>(argidx++);
     // Head-serial passes: this core owns flat Q chunks q_base + p * q_stride for p in [0, q_count).
-    const uint32_t q_base = get_arg_val<uint32_t>(argidx++);
-    const uint32_t q_stride = get_arg_val<uint32_t>(argidx++);
-    const uint32_t q_count = get_arg_val<uint32_t>(argidx++);
+    const uint32_t q_base = get_arg(args::q_base);
+    const uint32_t q_stride = get_arg(args::q_stride);
+    const uint32_t q_count = get_arg(args::q_count);
     // One Q chunk per pass, and at most kMaxPasses passes (see the program factory).
     ASSERT(q_count <= 3);
 
     // Fused-op synchronization: ring size, this device's ring index, and its direction.
-    const uint32_t ring_size_rt = get_arg_val<uint32_t>(argidx++);
-    const uint32_t ring_index = get_arg_val<uint32_t>(argidx++);
-    const uint32_t direction = get_arg_val<uint32_t>(argidx++);
+    const uint32_t ring_size_rt = get_arg(args::ring_size);
+    const uint32_t ring_index = get_arg(args::ring_index);
+    const uint32_t direction = get_arg(args::direction);
     RingSDPAOpIndexer fused_op_indexer = RingSDPAOpIndexer(ring_size_rt, ring_index, direction);
 
 #ifdef USE_MUX
-
-    // Parse fabric MUX client connection RT args (17 values).
-    // mux_connection_valid, is_termination_master, mux_x, mux_y,
-    // channel_base_address, connection_info_address, connection_handshake_address,
-    // flow_control_address, buffer_index_address, channel_credits_stream_id,
-    // 5 local semaphores, termination_master_noc_x, termination_master_noc_y
-    const bool mux_connection_valid = get_arg_val<uint32_t>(argidx++) == 1;
-    const bool is_termination_master = get_arg_val<uint32_t>(argidx++) == 1;
-    const uint8_t fabric_mux_x = static_cast<uint8_t>(get_arg_val<uint32_t>(argidx++));
-    const uint8_t fabric_mux_y = static_cast<uint8_t>(get_arg_val<uint32_t>(argidx++));
-    const uint32_t fabric_mux_channel_base_offset = get_arg_val<uint32_t>(argidx++);
-    const uint32_t fabric_mux_connection_info_offset = get_arg_val<uint32_t>(argidx++);
-    const uint32_t fabric_mux_connection_handshake_offset = get_arg_val<uint32_t>(argidx++);
-    const uint32_t fabric_mux_flow_control_offset = get_arg_val<uint32_t>(argidx++);
-    const uint32_t fabric_mux_buffer_index_offset = get_arg_val<uint32_t>(argidx++);
-    const uint8_t fabric_mux_channel_id = static_cast<uint8_t>(get_arg_val<uint32_t>(argidx++));
-    const uint32_t termination_sync_sem_id = get_arg_val<uint32_t>(argidx++);
-    const uint32_t local_fabric_mux_status_addr = get_semaphore(get_arg_val<uint32_t>(argidx++));
-    const uint32_t local_flow_control_addr = get_semaphore(get_arg_val<uint32_t>(argidx++));
-    const uint32_t local_teardown_addr = get_semaphore(get_arg_val<uint32_t>(argidx++));
-    const uint32_t local_buffer_index_addr = get_semaphore(get_arg_val<uint32_t>(argidx++));
-    const uint8_t termination_master_noc_x = static_cast<uint8_t>(get_arg_val<uint32_t>(argidx++));
-    const uint8_t termination_master_noc_y = static_cast<uint8_t>(get_arg_val<uint32_t>(argidx++));
+    // The fabric MUX channel of this core. The split-head dedup follower rows connect to no MUX.
+    const auto* mux_token = fabric_mux::v1::get_token_if_present<"mux">();
+    const bool mux_connection_valid = mux_token != nullptr;
 
     // Connection object at outer scope (lifetime spans the ring loop and teardown).
     tt::tt_fabric::WorkerToFabricMuxSender<fabric_mux_num_buffers_per_channel> mux_conn;
-    uint32_t fabric_mux_l1_base = 0;
     if (mux_connection_valid) {
         // Waits for the mux to be ready to accept connections.
-        mux_conn = tt::tt_fabric::build_connection_to_program_local_fabric_mux<fabric_mux_num_buffers_per_channel>(
-            fabric_mux_x,
-            fabric_mux_y,
-            fabric_mux_channel_id,
-            fabric_mux_num_buffers_per_channel,
-            fabric_mux_channel_buffer_size_bytes,
-            fabric_mux_l1_base_semaphore_id,
-            fabric_mux_channel_base_offset,
-            fabric_mux_connection_info_offset,
-            fabric_mux_connection_handshake_offset,
-            fabric_mux_flow_control_offset,
-            fabric_mux_buffer_index_offset,
-            local_flow_control_addr,
-            local_teardown_addr,
-            local_buffer_index_addr,
-            local_fabric_mux_status_addr,
-            fabric_mux_l1_base);
+        mux_conn =
+            tt::tt_fabric::build_connection_to_program_local_fabric_mux<fabric_mux_num_buffers_per_channel>(*mux_token);
         tt::tt_fabric::fabric_client_connect(mux_conn);
     }
 
@@ -202,7 +157,6 @@ void kernel_main() {
     uint32_t scatter_hdr_idx = 0;
     uint32_t unicast_hdr_idx = 0;
     uint32_t ag_output_Wt = 0, ag_output_Ht = 0;
-    uint32_t gathered_k_addr_ag_rt = 0, gathered_v_addr_ag_rt = 0;
     uint32_t injector_noc_x = 0, injector_noc_y = 0;
     uint32_t num_muxes_in_direction = 1, my_mux_index = 0;
     // Split-head forwarding dedup: when set, this row is the follower of a pair sharing one head —
@@ -211,16 +165,14 @@ void kernel_main() {
     bool dedup_skip_forward = false;
 
     if (mux_connection_valid) {
-        const uint32_t out_ready_sem_addr = get_arg_val<uint32_t>(argidx++);
-        injector_noc_x = get_arg_val<uint32_t>(argidx++);
-        injector_noc_y = get_arg_val<uint32_t>(argidx++);
-        num_muxes_in_direction = get_arg_val<uint32_t>(argidx++);
-        my_mux_index = get_arg_val<uint32_t>(argidx++);
-        ag_output_Wt = get_arg_val<uint32_t>(argidx++);
-        ag_output_Ht = get_arg_val<uint32_t>(argidx++);
-        gathered_k_addr_ag_rt = get_arg_val<uint32_t>(argidx++);
-        gathered_v_addr_ag_rt = get_arg_val<uint32_t>(argidx++);
-        dedup_skip_forward = get_arg_val<uint32_t>(argidx++) == 1;
+        const uint32_t out_ready_sem_addr = GlobalSemaphore(global_sem::out_ready).address();
+        injector_noc_x = get_arg(args::injector_noc_x);
+        injector_noc_y = get_arg(args::injector_noc_y);
+        num_muxes_in_direction = get_arg(args::num_muxes_in_direction);
+        my_mux_index = get_arg(args::my_mux_index);
+        ag_output_Wt = get_arg(args::ag_output_Wt);
+        ag_output_Ht = get_arg(args::ag_output_Ht);
+        dedup_skip_forward = get_arg(args::dedup_skip_forward) == 1;
 
         for (uint32_t h = 0; h < kNumScatterHdrs; ++h) {
             pkt_scatter_hdrs[h] = PacketHeaderPool::allocate_header();
@@ -271,22 +223,21 @@ void kernel_main() {
         fabric_set_unicast_route<false>(pkt_hdr_sem_inc, 1);
     }
 
-    const auto gathered_k_writer = TensorAccessor(ag_gathered_k_args, gathered_k_addr_ag_rt);
-    const auto gathered_v_writer = TensorAccessor(ag_gathered_v_args, gathered_v_addr_ag_rt);
+    const auto gathered_k_writer = TensorAccessor(tensor::gathered_k);
+    const auto gathered_v_writer = TensorAccessor(tensor::gathered_v);
 #endif
 
-    constexpr uint32_t cb_out = tt::CBIndex::c_16;
+    constexpr uint32_t cb_out = dfb::out;
 #ifdef NEEDS_LIGHTWEIGHT_MASK
-    constexpr uint32_t cb_mask_in = tt::CBIndex::c_3;
+    constexpr uint32_t cb_mask_in = dfb::mask_in;
 #endif
-    constexpr uint32_t cb_k_writer_in = tt::CBIndex::c_14;
-    constexpr uint32_t cb_v_writer_in = tt::CBIndex::c_15;
-    constexpr uint32_t tile_bytes = get_tile_size(cb_out);
+    constexpr uint32_t tile_bytes = get_tile_size(dfb::out);
 
-    CircularBuffer cb_k_w(cb_k_writer_in);
-    CircularBuffer cb_v_w(cb_v_writer_in);
-    const auto out_writer = TensorAccessor(out_args, out_addr);
-    const auto joint_out_writer = TensorAccessor(joint_out_args, joint_out_addr);
+    // The reader's K and V chunks (same L1 as compute's K and V buffers); only the fabric writer drains them.
+    DataflowBuffer cb_k_w(dfb::k_writer_in);
+    DataflowBuffer cb_v_w(dfb::v_writer_in);
+    const auto out_writer = TensorAccessor(tensor::output);
+    const auto joint_out_writer = TensorAccessor(tensor::joint_output);
 
     const auto output_tile_logical = TensorTileShape(B, NH, local_padded_Nt, DHt);
     const auto joint_tile_logical = TensorTileShape(B, NH, Lt, DHt);
@@ -294,12 +245,10 @@ void kernel_main() {
     const auto out_generator = PaddedAddrGenerator(out_writer, output_tile_logical);
     const auto joint_out_generator = PaddedAddrGenerator(joint_out_writer, joint_tile_logical);
 
-    constexpr uint32_t cb_scale_in = tt::CBIndex::c_4;
-    constexpr uint32_t cb_col_identity = tt::CBIndex::c_8;
-    constexpr uint32_t cb_identity_scale_in = tt::CBIndex::c_5;
+    constexpr uint32_t cb_identity_scale_in = dfb::identity_scale_in;
 
-    CircularBuffer cb_scale(cb_scale_in);
-    CircularBuffer cb_col_identity_obj(cb_col_identity);
+    DataflowBuffer cb_scale(dfb::scale_in);
+    DataflowBuffer cb_col_identity_obj(dfb::col_identity);
     generate_bcast_unary_scalar(cb_scale, scale_val);
     generate_bcast_col_scalar(cb_col_identity_obj, identity_scalar_packed);
     dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
@@ -319,9 +268,9 @@ void kernel_main() {
     {
         // Borrow cb_mask_in's L1 as read scratch: this runs before the mask tiles are generated into it.
         // (A logical_n tensor always makes the host allocate the mask.)
-        const auto logical_n_reader = TensorAccessor(logical_n_args, get_common_arg_val<uint32_t>(0));
-        logical_n =
-            trace_metadata::read_metadata_scalar_u32(noc, logical_n_reader, CircularBuffer(cb_mask_in).get_write_ptr());
+        const auto logical_n_reader = TensorAccessor(tensor::logical_n);
+        logical_n = trace_metadata::read_metadata_scalar_u32(
+            noc, logical_n_reader, DataflowBuffer(dfb::mask_in).get_write_ptr());
         ASSERT(logical_n >= 1);
         logical_nt = ring_joint::tiles_for(logical_n);
         global_n_partial_col_live = ring_joint::tile_partial_col(logical_n);
@@ -585,15 +534,23 @@ void kernel_main() {
                 // On last ring iteration, drain normalized output to DRAM.
                 if (is_last_ring_iter) {
                     // Default trid here → pass 0 so per-group flush waits exactly for these writes.
-                    write_block_row_grouped_trid(
-                        noc,
-                        qi.is_joint_q ? joint_out_generator : out_generator,
-                        qi.out_slice,
-                        qi.end_seq_tile,
-                        cb_out,
-                        tile_bytes,
-                        out_subblock_h,
-                        /*flush_trid=*/0);
+                    // Each tensor binding has an accessor type of its own, so a branch picks the destination.
+                    const auto write_out_to = [&](const auto& generator) {
+                        write_block_row_grouped_trid(
+                            noc,
+                            generator,
+                            qi.out_slice,
+                            qi.end_seq_tile,
+                            cb_out,
+                            tile_bytes,
+                            out_subblock_h,
+                            /*flush_trid=*/0);
+                    };
+                    if (qi.is_joint_q) {
+                        write_out_to(joint_out_generator);
+                    } else {
+                        write_out_to(out_generator);
+                    }
                     noc.async_write_barrier();
                 }
             }
@@ -604,15 +561,8 @@ void kernel_main() {
     if (mux_connection_valid) {
         noc.async_atomic_barrier();
         tt::tt_fabric::fabric_client_disconnect(mux_conn);
-        Semaphore<> termination_sync_sem(termination_sync_sem_id);
-        if (is_termination_master) {
-            termination_sync_sem.wait(num_mux_clients - 1);
-            tt::tt_fabric::fabric_endpoint_terminate(
-                fabric_mux_x, fabric_mux_y, fabric_mux_l1_base + fabric_mux_termination_signal_offset);
-        } else {
-            termination_sync_sem.up(noc, termination_master_noc_x, termination_master_noc_y, 1);
-            noc.async_atomic_barrier();
-        }
+        // The termination master waits for every other client of the MUX, then terminates the MUX.
+        tt::tt_fabric::fabric_endpoint_terminate(*mux_token);
     }
 #endif
     noc.async_write_barrier();

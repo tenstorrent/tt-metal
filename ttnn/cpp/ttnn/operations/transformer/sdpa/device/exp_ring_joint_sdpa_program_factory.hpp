@@ -10,11 +10,10 @@
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "ttnn/device_operation.hpp"
-#include "ttnn/mesh_device_operation_adapter.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/operation.hpp"
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
@@ -30,7 +29,7 @@ namespace ttnn::prim {
 // termination groups stay uniform, requiring no kernel changes; the row between the workers and
 // the MUX row is idle). Probes whether MUX-kernel placement relative to the eth cores affects the
 // fabric all-gather rate. NOTE: the env var is not part of the program-cache key — use one setting
-// per process. Shared by the factory build, the cache-hit patch, and validation so all three
+// per process. Shared by the factory build and validation so both
 // derive the same grid.
 inline bool exp_sdpa_mux_on_bottom_row() {
     static const bool enabled = std::getenv("TT_EXP_SDPA_MUX_BOTTOM_ROW") != nullptr;
@@ -47,84 +46,22 @@ inline bool exp_sdpa_mux_top_cluster() {
     return enabled;
 }
 
-// Single source of truth for the DYNAMIC (hash-excluded) global-semaphore address runtime args.
-//
-// The per-link GlobalSemaphore addresses are excluded from the program-cache key
-// (ExpRingJointSDPAParams::attribute_values omits `semaphore`), so two calls that differ only in
-// which GlobalSemaphores they pass still cache-hit. That makes the addresses dynamic: the factory
-// bakes them for the cache-miss build, and
-// ExpRingJointSDPAMeshWorkloadFactory::override_runtime_arguments() re-applies them on every
-// dispatch — otherwise a cache hit with a different semaphore set would silently reuse the address
-// frozen at the first miss (the frozen-runtime-arg bug).
-//
-// The kernel indices, per-core arg slots and total arg counts below are the shared reference for
-// BOTH the factory's cache-miss bake (build_exp_ring_joint_sdpa_program_descriptor) and the
-// cache-hit patch. The patch asserts arg COUNTS, so adding or removing an arg fails loudly; a
-// reorder that keeps the count is not detected, so update these slots in lockstep with the bake.
-namespace exp_ring_joint_sdpa_dynamic {
-// Kernel indices — must match the desc.kernels push order: reader, writer, compute, the four fabric-MUX writers,
-// the MUX kernel, then the split-head dedup follower writer (present only when a row is a follower).
-inline constexpr uint32_t kReaderKernelIdx = 0;
-// The fabric-MUX writer of (direction, link) is kernel kFirstWriterFabricKernelIdx + 2 * direction + link,
-// where direction 0 is backward (top row half) and 1 is forward (bottom row half).
-inline constexpr uint32_t kFirstWriterFabricKernelIdx = 3;
-inline constexpr uint32_t kWriterFollowerKernelIdx = 8;
-// Per-core reader runtime-arg slot of the first per-link semaphore address; slots
-// kReaderSemaphoreArgBase .. +num_links-1 hold args.semaphore[lnk].address().
-// Preceded by 8 tensor addresses, 3 Q-work args, 10 chain/forwarding args, and num_links.
-inline constexpr uint32_t kReaderSemaphoreArgBase = 22;
-// Reader args after the semaphore addresses: ring_size, ring_index, direction, then the
-// split-head forwarding dedup descriptor (dedup_role, buddy_injector_x, buddy_injector_y).
-inline constexpr uint32_t kReaderTrailingArgCount = 6;
-constexpr uint32_t reader_arg_count(uint32_t num_links) {
-    return kReaderSemaphoreArgBase + num_links + kReaderTrailingArgCount;
-}
-// Per-core fabric-writer runtime-arg slot of out_ready_sem_addr (= args.semaphore[link].address()).
-// Preceded by 2 output addresses, 3 Q-work args, 3 ring-indexer args, and 17 MUX args.
-inline constexpr uint32_t kWriterFabricOutReadySemArg = 25;
-// Fabric-writer args after out_ready_sem_addr: injector x/y, num_muxes, mux index, AG Wt/Ht,
-// gathered k/v addresses, dedup_skip_forward (split-head forwarding dedup).
-inline constexpr uint32_t kWriterFabricArgCount = kWriterFabricOutReadySemArg + 10;
-}  // namespace exp_ring_joint_sdpa_dynamic
-
-namespace detail {
-
-struct ExpRingJointSDPADescriptorAdapterOperation {
-    using operation_attributes_t = ExpRingJointSDPAParams;
-    using tensor_args_t = ExpRingJointSDPAInputs;
-    using spec_return_value_t = ExpRingJointSDPAResultSpec;
-    using tensor_return_value_t = ExpRingJointSDPAResult;
-};
-
-}  // namespace detail
-
-struct ExpRingJointSDPAProgramFactory {
-    static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
+struct ExpRingJointSDPAMeshWorkloadFactory {
+    static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const ExpRingJointSDPAParams& operation_attributes,
         const ExpRingJointSDPAInputs& tensor_args,
         ExpRingJointSDPAResult& tensor_return_value,
         const ttnn::MeshCoordinateRangeSet& tensor_coords);
-};
 
-struct ExpRingJointSDPAMeshWorkloadFactory {
-    using descriptor_adapter_t =
-        ttnn::device_operation::MeshDeviceOperationAdapter<detail::ExpRingJointSDPADescriptorAdapterOperation>::
-            DescriptorMeshWorkloadAdapter<ExpRingJointSDPAProgramFactory>;
-    using cached_mesh_workload_t = typename descriptor_adapter_t::cached_mesh_workload_t;
-
-    static cached_mesh_workload_t create_mesh_workload(
-        const ExpRingJointSDPAParams& operation_attributes,
-        const ttnn::MeshCoordinateRangeSet& tensor_coords,
-        const ExpRingJointSDPAInputs& tensor_args,
-        ExpRingJointSDPAResult& tensor_return_value);
-
-    static void override_runtime_arguments(
-        cached_mesh_workload_t& cached_workload,
+    // The per-link GlobalSemaphores are not in the program-cache key, so every cache hit binds them again, with
+    // every tensor.
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
         const ExpRingJointSDPAParams& operation_attributes,
         const ExpRingJointSDPAInputs& tensor_args,
-        ExpRingJointSDPAResult& tensor_return_value);
+        ExpRingJointSDPAResult& tensor_return_value,
+        const ttnn::MeshCoordinateRange& range);
 };
 
-static_assert(ttnn::device_operation::MeshWorkloadFactoryConcept<ExpRingJointSDPAMeshWorkloadFactory>);
+static_assert(ttnn::device_operation::MeshWorkloadSpecFactoryConcept<ExpRingJointSDPAMeshWorkloadFactory>);
 
 }  // namespace ttnn::prim

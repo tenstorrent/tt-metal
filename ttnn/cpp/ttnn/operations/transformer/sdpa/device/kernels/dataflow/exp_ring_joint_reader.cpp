@@ -6,9 +6,11 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/noc_semaphore.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/global_semaphore.h"
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
+#include "experimental/kernel_args.h"
 #include "dataflow_common.hpp"
 #include "exp_fused_op_indexer.hpp"
 #include "metadata_scalar_read_metal2.hpp"
@@ -19,123 +21,103 @@ namespace ring_joint = ttnn::operations::transformer::sdpa::ring_joint;
 void kernel_main() {
     Noc noc;
     noc.async_write_barrier();
-    constexpr uint32_t B = get_compile_time_arg_val(0);
-    constexpr uint32_t NH = get_compile_time_arg_val(1);
-    constexpr uint32_t DHt = get_compile_time_arg_val(2);
-    constexpr uint32_t Sq_chunk_t = get_compile_time_arg_val(3);
-    constexpr uint32_t Sk_chunk_t = get_compile_time_arg_val(4);
-    constexpr uint32_t local_padded_Nt = get_compile_time_arg_val(5);
-    constexpr uint32_t padded_Nt = get_compile_time_arg_val(6);
-    constexpr uint32_t logical_n_ct = get_compile_time_arg_val(7);
-    constexpr uint32_t logical_nt_ct = get_compile_time_arg_val(8);
-    constexpr uint32_t Lt = get_compile_time_arg_val(9);
-    constexpr uint32_t L = get_compile_time_arg_val(10);
-    constexpr uint32_t num_local_q_chunks = get_compile_time_arg_val(11);
-    constexpr uint32_t num_local_k_chunks = get_compile_time_arg_val(12);
-    constexpr uint32_t num_joint_k_chunks = get_compile_time_arg_val(13);
-    constexpr uint32_t num_q_chunks = get_compile_time_arg_val(14);
-    constexpr uint32_t ring_size = get_compile_time_arg_val(15);
-    constexpr uint32_t qk_subblock_h = get_compile_time_arg_val(16);
+    constexpr uint32_t B = get_arg(args::B);
+    constexpr uint32_t NH = get_arg(args::NH);
+    constexpr uint32_t DHt = get_arg(args::DHt);
+    constexpr uint32_t Sq_chunk_t = get_arg(args::Sq_chunk_t);
+    constexpr uint32_t Sk_chunk_t = get_arg(args::Sk_chunk_t);
+    constexpr uint32_t local_padded_Nt = get_arg(args::local_padded_Nt);
+    constexpr uint32_t padded_Nt = get_arg(args::padded_Nt);
+    constexpr uint32_t logical_n_ct = get_arg(args::logical_n_ct);
+    constexpr uint32_t logical_nt_ct = get_arg(args::logical_nt_ct);
+    constexpr uint32_t Lt = get_arg(args::Lt);
+    constexpr uint32_t L = get_arg(args::L);
+    constexpr uint32_t num_local_q_chunks = get_arg(args::num_local_q_chunks);
+    constexpr uint32_t num_local_k_chunks = get_arg(args::num_local_k_chunks);
+    constexpr uint32_t num_joint_k_chunks = get_arg(args::num_joint_k_chunks);
+    constexpr uint32_t num_q_chunks = get_arg(args::num_q_chunks);
+    constexpr uint32_t ring_size = get_arg(args::ring_size_ct);
+    constexpr uint32_t qk_subblock_h = get_arg(args::qk_subblock_h);
 
-    constexpr auto q_args = TensorAccessorArgs<17>();
-    constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
-    constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
-    constexpr auto gathered_k_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
-    constexpr auto gathered_v_args = TensorAccessorArgs<gathered_k_args.next_compile_time_args_offset()>();
-    constexpr auto joint_q_args = TensorAccessorArgs<gathered_v_args.next_compile_time_args_offset()>();
-    constexpr auto joint_k_args = TensorAccessorArgs<joint_q_args.next_compile_time_args_offset()>();
-    constexpr auto joint_v_args = TensorAccessorArgs<joint_k_args.next_compile_time_args_offset()>();
-
-    uint32_t argidx = 0;
-    const uint32_t q_addr = get_arg_val<uint32_t>(argidx++);
-    const uint32_t k_addr = get_arg_val<uint32_t>(argidx++);
-    const uint32_t v_addr = get_arg_val<uint32_t>(argidx++);
-    const uint32_t gathered_k_addr = get_arg_val<uint32_t>(argidx++);
-    const uint32_t gathered_v_addr = get_arg_val<uint32_t>(argidx++);
-    const uint32_t joint_q_addr = get_arg_val<uint32_t>(argidx++);
-    const uint32_t joint_k_addr = get_arg_val<uint32_t>(argidx++);
-    const uint32_t joint_v_addr = get_arg_val<uint32_t>(argidx++);
     // Head-serial passes: this core owns flat Q chunks q_base + p * q_stride for p in [0, q_count),
     // i.e. one chunk of head (p * grid_rows + my_row) per pass. See the program factory.
-    const uint32_t q_base = get_arg_val<uint32_t>(argidx++);
-    const uint32_t q_stride = get_arg_val<uint32_t>(argidx++);
-    const uint32_t q_count = get_arg_val<uint32_t>(argidx++);
+    const uint32_t q_base = get_arg(args::q_base);
+    const uint32_t q_stride = get_arg(args::q_stride);
+    const uint32_t q_count = get_arg(args::q_count);
 
-    const uint32_t is_chain_participant = get_arg_val<uint32_t>(argidx++);
-    const uint32_t is_injector = get_arg_val<uint32_t>(argidx++);
-    const uint32_t is_sink = get_arg_val<uint32_t>(argidx++);
-    const uint32_t prev_physical_x = get_arg_val<uint32_t>(argidx++);
-    const uint32_t prev_physical_y = get_arg_val<uint32_t>(argidx++);
-    const uint32_t next_physical_x = get_arg_val<uint32_t>(argidx++);
-    const uint32_t next_physical_y = get_arg_val<uint32_t>(argidx++);
-    const uint32_t mcast_num_dests = get_arg_val<uint32_t>(argidx++);
-    const uint32_t mcast_sender_wait = get_arg_val<uint32_t>(argidx++);
+    const uint32_t is_chain_participant = get_arg(args::is_chain_participant);
+    const uint32_t is_injector = get_arg(args::is_injector);
+    const uint32_t is_sink = get_arg(args::is_sink);
+    const uint32_t prev_physical_x = get_arg(args::prev_physical_x);
+    const uint32_t prev_physical_y = get_arg(args::prev_physical_y);
+    const uint32_t next_physical_x = get_arg(args::next_physical_x);
+    const uint32_t next_physical_y = get_arg(args::next_physical_y);
+    const uint32_t mcast_num_dests = get_arg(args::mcast_num_dests);
+    const uint32_t mcast_sender_wait = get_arg(args::mcast_sender_wait);
 
-    const uint32_t is_mux_writer = get_arg_val<uint32_t>(argidx++);
+    const uint32_t is_mux_writer = get_arg(args::is_mux_writer);
 
     // Per-link semaphore addresses for chunk-level sync.
-    // Kept as raw L1 pointers (not Semaphore<>) because they're passed as L1 addresses via RT args.
-    const uint32_t num_links = get_arg_val<uint32_t>(argidx++);
+    // Kept as raw L1 pointers (not Semaphore<>) because they are GlobalSemaphore L1 addresses.
+    const uint32_t num_links = get_arg(args::num_links);
+    const uint32_t sem_addrs[] = {
+        GlobalSemaphore(global_sem::link_0).address(), GlobalSemaphore(global_sem::link_1).address()};
     volatile tt_l1_ptr uint32_t* per_link_sem_ptrs[2] = {nullptr, nullptr};
     for (uint32_t lnk = 0; lnk < num_links; ++lnk) {
-        per_link_sem_ptrs[lnk] =
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(argidx++));
+        per_link_sem_ptrs[lnk] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_addrs[lnk]);
     }
 
     // Fused-op synchronization: ring size, this device's ring index, and its direction.
-    const uint32_t ring_size_rt = get_arg_val<uint32_t>(argidx++);
-    const uint32_t ring_index = get_arg_val<uint32_t>(argidx++);
-    const uint32_t direction = get_arg_val<uint32_t>(argidx++);
+    const uint32_t ring_size_rt = get_arg(args::ring_size);
+    const uint32_t ring_index = get_arg(args::ring_index);
+    const uint32_t direction = get_arg(args::direction);
     RingSDPAOpIndexer fused_op_indexer = RingSDPAOpIndexer(ring_size_rt, ring_index, direction);
 
     // Split-head forwarding dedup descriptor (meaningful on injector cores only):
     // 0 = none, 1 = leader (gate on fabric, relay each gate pass to the buddy injector),
     // 2 = follower (this row's remote twin forwards nothing; gate on the leader's relay).
-    const uint32_t dedup_role = get_arg_val<uint32_t>(argidx++);
-    const uint32_t buddy_injector_x = get_arg_val<uint32_t>(argidx++);
-    const uint32_t buddy_injector_y = get_arg_val<uint32_t>(argidx++);
+    const uint32_t dedup_role = get_arg(args::dedup_role);
+    const uint32_t buddy_injector_x = get_arg(args::buddy_injector_x);
+    const uint32_t buddy_injector_y = get_arg(args::buddy_injector_y);
 
-    // Compile-time semaphore ids and mcast flag are appended after all TensorAccessorArgs().
-    // Semaphore<> wrapper resolves IDs to L1 addrs internally.
-    const uint32_t sender_semaphore_id = get_compile_time_arg_val(joint_v_args.next_compile_time_args_offset());
-    const uint32_t receiver_semaphore_id = get_compile_time_arg_val(joint_v_args.next_compile_time_args_offset() + 1);
-    const uint32_t valid_semaphore_id = get_compile_time_arg_val(joint_v_args.next_compile_time_args_offset() + 2);
-    constexpr bool mcast_enabled = get_compile_time_arg_val(joint_v_args.next_compile_time_args_offset() + 3) == 1;
+    // Semaphore<> wrapper resolves the semaphore bindings to L1 addrs internally.
+    constexpr auto sender_semaphore_id = sem::sender;
+    constexpr auto receiver_semaphore_id = sem::receiver;
+    constexpr auto valid_semaphore_id = sem::valid;
+    constexpr bool mcast_enabled = get_arg(args::mcast_enabled) == 1;
     // Streamed Q (host fallback when resident Q does not fit L1): cb_q_in holds one chunk, so each
     // pass's Q is re-read every ring iteration and compute pops it at the end of the pass.
-    constexpr bool stream_q = get_compile_time_arg_val(joint_v_args.next_compile_time_args_offset() + 4) == 1;
+    constexpr bool stream_q = get_arg(args::stream_q) == 1;
     // Ping-pong valid flag: K broadcasts land on receiver_semaphore_id, V broadcasts on this one.
     // Separate flags per channel let a receiver post its credit (reserve + flag reset + ack) for
     // chunk n+1 immediately after consuming chunk n, so the injector never waits a post-receipt
     // round trip between consecutive mcasts (V of chunk n and K of chunk n+1 overlap in flight).
-    const uint32_t receiver_semaphore_b_id = get_compile_time_arg_val(joint_v_args.next_compile_time_args_offset() + 5);
+    constexpr auto receiver_semaphore_b_id = sem::receiver_b;
     // V-channel ack counter, separate from the K-channel counter (sender_semaphore_id). K and V
     // ack totals MUST be counted independently: K credits run one chunk ahead of V credits, so a
     // combined total would let fast receivers' K(n+1) credits mask a slow receiver's missing V(n)
     // credit, releasing the V(n) mcast before that receiver reset its V flag (lost VALID ->
     // deadlock). Per channel, a receiver is at most one credit ahead — exactly the awaited event.
-    const uint32_t sender_semaphore_v_id = get_compile_time_arg_val(joint_v_args.next_compile_time_args_offset() + 6);
+    constexpr auto sender_semaphore_v_id = sem::sender_v;
     // Split-head forwarding dedup buddy gate (see the AG gate below).
-    const uint32_t buddy_gate_semaphore_id = get_compile_time_arg_val(joint_v_args.next_compile_time_args_offset() + 7);
+    constexpr auto buddy_gate_semaphore_id = sem::buddy_gate;
 
     // When set, logical_n_ct/logical_nt_ct are worst-case placeholders; the live value is read below.
-    // The host also defines HAS_LOGICAL_N_TENSOR then.
-    [[maybe_unused]] constexpr bool has_logical_n_tensor =
-        get_compile_time_arg_val(joint_v_args.next_compile_time_args_offset() + 8) == 1;
-    [[maybe_unused]] constexpr auto logical_n_args =
-        TensorAccessorArgs<joint_v_args.next_compile_time_args_offset() + 9>();
+    // The host also defines HAS_LOGICAL_N_TENSOR then, and binds the logical_n tensor and the derived DFB.
+    [[maybe_unused]] constexpr bool has_logical_n_tensor = get_arg(args::has_logical_n_tensor) == 1;
 
-    constexpr uint32_t cb_q_in = tt::CBIndex::c_0;
-    constexpr uint32_t cb_k_in = tt::CBIndex::c_1;
-    constexpr uint32_t cb_v_in = tt::CBIndex::c_2;
-    constexpr uint32_t cb_k_writer_in = tt::CBIndex::c_14;
-    constexpr uint32_t cb_v_writer_in = tt::CBIndex::c_15;
+    constexpr uint32_t cb_q_in = dfb::q_in;
+    constexpr uint32_t cb_k_in = dfb::k_in;
+    constexpr uint32_t cb_v_in = dfb::v_in;
+    // The fabric writer's views of the K and V buffers (same L1 as cb_k_in / cb_v_in).
+    constexpr uint32_t cb_k_writer_in = dfb::k_writer_in;
+    constexpr uint32_t cb_v_writer_in = dfb::v_writer_in;
 
-    CircularBuffer cb_q(cb_q_in);
-    CircularBuffer cb_k(cb_k_in);
-    CircularBuffer cb_v(cb_v_in);
-    CircularBuffer cb_k_writer(cb_k_writer_in);
-    CircularBuffer cb_v_writer(cb_v_writer_in);
+    DataflowBuffer cb_q(dfb::q_in);
+    DataflowBuffer cb_k(dfb::k_in);
+    DataflowBuffer cb_v(dfb::v_in);
+    DataflowBuffer cb_k_writer(dfb::k_writer_in);
+    DataflowBuffer cb_v_writer(dfb::v_writer_in);
 
     // Read the live length ONCE, before the ring loop, into locals. Every logical_n-dependent quantity
     // below derives from these — including the chunk-skip predicate that sets this kernel's credit caps
@@ -147,14 +129,14 @@ void kernel_main() {
 #ifdef HAS_LOGICAL_N_TENSOR
     {
         // Borrow cb_q_in's L1 as read scratch: this runs before any Q is fetched into it.
-        const auto logical_n_reader = TensorAccessor(logical_n_args, get_common_arg_val<uint32_t>(0));
+        const auto logical_n_reader = TensorAccessor(tensor::logical_n);
         logical_n = trace_metadata::read_metadata_scalar_u32(noc, logical_n_reader, cb_q.get_write_ptr());
         ASSERT(logical_n >= 1);
         logical_nt = ring_joint::tiles_for(logical_n);
         global_n_partial_col_live = ring_joint::tile_partial_col(logical_n);
 
         // Hand compute the values it cannot read itself (compute RISCs cannot NoC-read DRAM).
-        CircularBuffer cb_derived(tt::CBIndex::c_13);
+        DataflowBuffer cb_derived(dfb::derived);
         cb_derived.reserve_back(1);
         CoreLocalMem<volatile uint32_t> d(cb_derived.get_write_ptr());
         d[ring_joint::kDerivedLogicalNt] = logical_nt;
@@ -180,23 +162,23 @@ void kernel_main() {
         }
     }
 
-    constexpr uint32_t q_tile_bytes = get_tile_size(cb_q_in);
-    constexpr uint32_t k_tile_bytes = get_tile_size(cb_k_in);
-    constexpr uint32_t v_tile_bytes = get_tile_size(cb_v_in);
+    constexpr uint32_t q_tile_bytes = get_tile_size(dfb::q_in);
+    constexpr uint32_t k_tile_bytes = get_tile_size(dfb::k_in);
+    constexpr uint32_t v_tile_bytes = get_tile_size(dfb::v_in);
 
     constexpr uint32_t k_chunk_tiles = Sk_chunk_t * DHt;
     constexpr uint32_t v_chunk_tiles = Sk_chunk_t * DHt;
     constexpr uint32_t q_num_subblocks = Sq_chunk_t / qk_subblock_h;
     constexpr bool use_q_subblock_push = (q_num_subblocks > 1);
 
-    const auto q_reader = TensorAccessor(q_args, q_addr);
-    const auto local_k_reader = TensorAccessor(k_args, k_addr);
-    const auto local_v_reader = TensorAccessor(v_args, v_addr);
-    const auto gathered_k_reader = TensorAccessor(gathered_k_args, gathered_k_addr);
-    const auto gathered_v_reader = TensorAccessor(gathered_v_args, gathered_v_addr);
-    const auto joint_q_reader = TensorAccessor(joint_q_args, joint_q_addr);
-    const auto joint_k_reader = TensorAccessor(joint_k_args, joint_k_addr);
-    const auto joint_v_reader = TensorAccessor(joint_v_args, joint_v_addr);
+    const auto q_reader = TensorAccessor(tensor::input_q);
+    const auto local_k_reader = TensorAccessor(tensor::input_k);
+    const auto local_v_reader = TensorAccessor(tensor::input_v);
+    const auto gathered_k_reader = TensorAccessor(tensor::gathered_k);
+    const auto gathered_v_reader = TensorAccessor(tensor::gathered_v);
+    const auto joint_q_reader = TensorAccessor(tensor::joint_q);
+    const auto joint_k_reader = TensorAccessor(tensor::joint_k);
+    const auto joint_v_reader = TensorAccessor(tensor::joint_v);
 
     const auto input_tile_logical = TensorTileShape(B, NH, local_padded_Nt, DHt);
     const auto gathered_kv_input_tile_logical = TensorTileShape(B, NH, padded_Nt, DHt);
@@ -413,16 +395,25 @@ void kernel_main() {
                         Semaphore<>(sender_semaphore_id).up(noc, prev_physical_x, prev_physical_y, 1);
                         receiver_sem.wait(VALID);
                     } else {
-                        fetch_block(
-                            kv_chunk_is_joint ? joint_k_generator
-                                              : (ring_iter == 0 ? local_k_generator : gathered_k_generator),
-                            kv_slice,
-                            end_seq_tile,
-                            cb_k_in,
-                            cb_k_start_address,
-                            k_tile_bytes,
-                            true /*transpose*/
-                        );
+                        // Each tensor binding has an accessor type of its own, so a branch picks the source.
+                        const auto fetch_k_from = [&](const auto& k_generator) {
+                            fetch_block(
+                                k_generator,
+                                kv_slice,
+                                end_seq_tile,
+                                cb_k_in,
+                                cb_k_start_address,
+                                k_tile_bytes,
+                                true /*transpose*/
+                            );
+                        };
+                        if (kv_chunk_is_joint) {
+                            fetch_k_from(joint_k_generator);
+                        } else if (ring_iter == 0) {
+                            fetch_k_from(local_k_generator);
+                        } else {
+                            fetch_k_from(gathered_k_generator);
+                        }
                     }
                 }
 
@@ -498,25 +489,27 @@ void kernel_main() {
                 // Placed after K forward so no outstanding NOC writes remain
                 // (noc.async_read_barrier inside subblock read would deadlock with in-flight writes).
                 if (KV_chunks_processed_in_iter == 1 && need_q_read) {
-                    if constexpr (use_q_subblock_push) {
-                        const auto& q_gen = is_joint_q ? joint_q_generator : q_generator;
-                        for (uint32_t q_sub = 0; q_sub < q_num_subblocks; ++q_sub) {
-                            const uint32_t sb_row_start = q_slice.d2_start + q_sub * qk_subblock_h;
-                            const uint32_t sb_row_end = sb_row_start + qk_subblock_h;
-                            Slice q_sub_slice(q_slice.d0, q_slice.d1, sb_row_start, sb_row_end, 0, DHt);
+                    // Each tensor binding has an accessor type of its own, so a branch picks the source.
+                    const auto read_q_from = [&](const auto& q_gen) {
+                        if constexpr (use_q_subblock_push) {
+                            for (uint32_t q_sub = 0; q_sub < q_num_subblocks; ++q_sub) {
+                                const uint32_t sb_row_start = q_slice.d2_start + q_sub * qk_subblock_h;
+                                const uint32_t sb_row_end = sb_row_start + qk_subblock_h;
+                                Slice q_sub_slice(q_slice.d0, q_slice.d1, sb_row_start, sb_row_end, 0, DHt);
+                                read_block(
+                                    q_gen, q_sub_slice, q_end_seq_tile, cb_q_in, q_tile_bytes, false /*transpose*/
+                                );
+                            }
+                        } else {
                             read_block(
-                                q_gen, q_sub_slice, q_end_seq_tile, cb_q_in, q_tile_bytes, false /*transpose*/
+                                q_gen, q_slice, q_end_seq_tile, cb_q_in, q_tile_bytes, false /*transpose*/
                             );
                         }
+                    };
+                    if (is_joint_q) {
+                        read_q_from(joint_q_generator);
                     } else {
-                        read_block(
-                            is_joint_q ? joint_q_generator : q_generator,
-                            q_slice,
-                            q_end_seq_tile,
-                            cb_q_in,
-                            q_tile_bytes,
-                            false /*transpose*/
-                        );
+                        read_q_from(q_generator);
                     }
                     q_chunks_pushed++;
                 }
@@ -543,16 +536,25 @@ void kernel_main() {
                         Semaphore<>(sender_semaphore_id).up(noc, prev_physical_x, prev_physical_y, 1);
                         receiver_sem.wait(VALID);
                     } else {
-                        fetch_block(
-                            kv_chunk_is_joint ? joint_v_generator
-                                              : (ring_iter == 0 ? local_v_generator : gathered_v_generator),
-                            kv_slice,
-                            end_seq_tile,
-                            cb_v_in,
-                            cb_v_start_address,
-                            v_tile_bytes,
-                            false /*transpose*/
-                        );
+                        // Each tensor binding has an accessor type of its own, so a branch picks the source.
+                        const auto fetch_v_from = [&](const auto& v_generator) {
+                            fetch_block(
+                                v_generator,
+                                kv_slice,
+                                end_seq_tile,
+                                cb_v_in,
+                                cb_v_start_address,
+                                v_tile_bytes,
+                                false /*transpose*/
+                            );
+                        };
+                        if (kv_chunk_is_joint) {
+                            fetch_v_from(joint_v_generator);
+                        } else if (ring_iter == 0) {
+                            fetch_v_from(local_v_generator);
+                        } else {
+                            fetch_v_from(gathered_v_generator);
+                        }
                     }
                 }
 

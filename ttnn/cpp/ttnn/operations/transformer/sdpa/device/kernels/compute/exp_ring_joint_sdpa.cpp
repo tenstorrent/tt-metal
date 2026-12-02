@@ -10,6 +10,8 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/tile_constants.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "compute_common.hpp"
 #include "compute_streaming.hpp"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/exp_fused_op_indexer.hpp"
@@ -18,39 +20,39 @@
 namespace ring_joint = ttnn::operations::transformer::sdpa::ring_joint;
 
 void kernel_main() {
-    constexpr uint32_t DHt = get_compile_time_arg_val(0);
-    constexpr uint32_t Sq_chunk_t = get_compile_time_arg_val(1);
-    constexpr uint32_t Sk_chunk_t = get_compile_time_arg_val(2);
-    constexpr uint32_t local_padded_N = get_compile_time_arg_val(3);
-    constexpr uint32_t local_padded_Nt = get_compile_time_arg_val(4);
-    constexpr uint32_t logical_n_ct = get_compile_time_arg_val(5);
-    constexpr uint32_t logical_nt_ct = get_compile_time_arg_val(6);
-    constexpr uint32_t Lt = get_compile_time_arg_val(7);
-    constexpr uint32_t L = get_compile_time_arg_val(8);
-    constexpr uint32_t num_local_k_chunks = get_compile_time_arg_val(9);
-    constexpr uint32_t num_joint_k_chunks = get_compile_time_arg_val(10);
-    constexpr uint32_t ring_size = get_compile_time_arg_val(11);
+    constexpr uint32_t DHt = get_arg(args::DHt);
+    constexpr uint32_t Sq_chunk_t = get_arg(args::Sq_chunk_t);
+    constexpr uint32_t Sk_chunk_t = get_arg(args::Sk_chunk_t);
+    constexpr uint32_t local_padded_N = get_arg(args::local_padded_N);
+    constexpr uint32_t local_padded_Nt = get_arg(args::local_padded_Nt);
+    constexpr uint32_t logical_n_ct = get_arg(args::logical_n_ct);
+    constexpr uint32_t logical_nt_ct = get_arg(args::logical_nt_ct);
+    constexpr uint32_t Lt = get_arg(args::Lt);
+    constexpr uint32_t L = get_arg(args::L);
+    constexpr uint32_t num_local_k_chunks = get_arg(args::num_local_k_chunks);
+    constexpr uint32_t num_joint_k_chunks = get_arg(args::num_joint_k_chunks);
+    constexpr uint32_t ring_size = get_arg(args::ring_size_ct);
 
-    constexpr uint32_t qk_subblock_w = get_compile_time_arg_val(12);
-    constexpr uint32_t qk_subblock_h = get_compile_time_arg_val(13);
-    constexpr uint32_t out_subblock_w = get_compile_time_arg_val(14);
-    constexpr uint32_t out_subblock_h = get_compile_time_arg_val(15);
+    constexpr uint32_t qk_subblock_w = get_arg(args::qk_subblock_w);
+    constexpr uint32_t qk_subblock_h = get_arg(args::qk_subblock_h);
+    constexpr uint32_t out_subblock_w = get_arg(args::out_subblock_w);
+    constexpr uint32_t out_subblock_h = get_arg(args::out_subblock_h);
 
-    constexpr uint32_t scale_fp32 = get_compile_time_arg_val(16);
-    constexpr bool use_streaming_compute = get_compile_time_arg_val(17) == 1;
-    constexpr uint32_t global_n_partial_col = get_compile_time_arg_val(18);
-    constexpr uint32_t joint_l_partial_col = get_compile_time_arg_val(19);
+    constexpr uint32_t scale_fp32 = get_arg(args::scale_fp32);
+    constexpr bool use_streaming_compute = get_arg(args::use_streaming_compute) == 1;
+    constexpr uint32_t global_n_partial_col = get_arg(args::global_n_partial_col);
+    constexpr uint32_t joint_l_partial_col = get_arg(args::joint_l_partial_col);
     // Streamed Q (host fallback when resident Q does not fit L1): cb_q_in holds one chunk; every
     // pass reads at offset 0 and pops its chunk at pass end so the reader can load the next one.
-    constexpr bool stream_q = get_compile_time_arg_val(20) == 1;
+    constexpr bool stream_q = get_arg(args::stream_q) == 1;
     // Multi-pass programs keep per-pass accumulator state in the L1 FIFO; single-pass programs
     // use the original persist-in-scratch path (no FIFO entry/exit cost per ring iteration).
-    constexpr bool use_state_fifo = get_compile_time_arg_val(21) == 1;
+    constexpr bool use_state_fifo = get_arg(args::use_state_fifo) == 1;
     // When set, logical_n_ct/logical_nt_ct are worst-case placeholders; live values arrive via the
-    // reader's derived CB. The host also defines HAS_LOGICAL_N_TENSOR then.
-    constexpr bool has_logical_n_tensor = get_compile_time_arg_val(22) == 1;
+    // reader's derived DFB. The host also defines HAS_LOGICAL_N_TENSOR then, and binds the derived DFB.
+    constexpr bool has_logical_n_tensor = get_arg(args::has_logical_n_tensor) == 1;
 
-    // Lightweight mask: all mask tiles live in cb_mask_in (c_3).
+    // Lightweight mask: all mask tiles live in cb_mask_in.
     // Layout: [neginf(0)] [global_n_partial?(1)] [joint_l_partial?(1 or 2)]
     // Only needed when any K/joint dimension has padding that doesn't fill a chunk.
     constexpr bool local_n_has_padding = local_padded_Nt % Sk_chunk_t != 0;
@@ -69,50 +71,56 @@ void kernel_main() {
         (joint_l_partial_col > 0) ? (1 + (has_global_n_partial_tile ? 1 : 0)) : 0;
     constexpr uint32_t total_mask_tiles = 1 + (has_global_n_partial_tile ? 1 : 0) + (joint_l_partial_col > 0 ? 1 : 0);
 
-    uint32_t argidx = 0;
     // Head-serial passes: this core owns flat Q chunks q_base + p * q_stride for p in [0, q_count),
     // i.e. one chunk of head (p * grid_rows + my_row) per pass. See the program factory.
-    const uint32_t q_base = get_arg_val<uint32_t>(argidx++);
-    const uint32_t q_stride = get_arg_val<uint32_t>(argidx++);
-    const uint32_t q_count = get_arg_val<uint32_t>(argidx++);
+    const uint32_t q_base = get_arg(args::q_base);
+    const uint32_t q_stride = get_arg(args::q_stride);
+    const uint32_t q_count = get_arg(args::q_count);
 
     // Fused-op synchronization: ring size, this device's ring index, and its direction.
-    const uint32_t ring_size_rt = get_arg_val<uint32_t>(argidx++);
-    const uint32_t ring_index = get_arg_val<uint32_t>(argidx++);
-    const uint32_t direction = get_arg_val<uint32_t>(argidx++);
+    const uint32_t ring_size_rt = get_arg(args::ring_size);
+    const uint32_t ring_index = get_arg(args::ring_index);
+    const uint32_t direction = get_arg(args::direction);
     RingSDPAOpIndexer fused_op_indexer = RingSDPAOpIndexer(ring_size_rt, ring_index, direction);
 
     constexpr uint32_t q_chunk_tiles = Sq_chunk_t * DHt;
 
-    constexpr uint32_t cb_q_in = tt::CBIndex::c_0;
-    constexpr uint32_t cb_k_in = tt::CBIndex::c_1;
-    constexpr uint32_t cb_v_in = tt::CBIndex::c_2;
-    constexpr uint32_t cb_mask_in = tt::CBIndex::c_3;
-    constexpr uint32_t cb_scale_in = tt::CBIndex::c_4;
-    constexpr uint32_t cb_identity_scale_in = tt::CBIndex::c_5;
-    constexpr uint32_t cb_col_identity = tt::CBIndex::c_8;
-    constexpr uint32_t cb_max_in = tt::CBIndex::c_6;  // deferred norm: running max
-    constexpr uint32_t cb_prev_out = tt::CBIndex::c_7;
-    constexpr uint32_t cb_qk_im = tt::CBIndex::c_24;
-    constexpr uint32_t cb_out_im_A = tt::CBIndex::c_25;
-    constexpr uint32_t cb_out_im_B = tt::CBIndex::c_26;
-    constexpr uint32_t cb_max_A = tt::CBIndex::c_27;
-    constexpr uint32_t cb_max_B = tt::CBIndex::c_28;
-    constexpr uint32_t cb_sum_A = tt::CBIndex::c_29;
-    constexpr uint32_t cb_sum_B = tt::CBIndex::c_30;
-    constexpr uint32_t cb_exp_max_diff = tt::CBIndex::c_31;
+    constexpr uint32_t cb_q_in = dfb::q_in;
+    constexpr uint32_t cb_k_in = dfb::k_in;
+    constexpr uint32_t cb_v_in = dfb::v_in;
+    constexpr uint32_t cb_scale_in = dfb::scale_in;
+    constexpr uint32_t cb_identity_scale_in = dfb::identity_scale_in;
+    constexpr uint32_t cb_col_identity = dfb::col_identity;
+    constexpr uint32_t cb_max_in = dfb::max_in;  // deferred norm: running max
+    constexpr uint32_t cb_prev_out = dfb::prev_out;
+    constexpr uint32_t cb_qk_im = dfb::qk_im;
+    constexpr uint32_t cb_out_im_A = dfb::out_im_A;
+    constexpr uint32_t cb_out_im_B = dfb::out_im_B;
+    constexpr uint32_t cb_max_A = dfb::max_A;
+    constexpr uint32_t cb_max_B = dfb::max_B;
+    constexpr uint32_t cb_sum_A = dfb::sum_A;
+    constexpr uint32_t cb_sum_B = dfb::sum_B;
+    constexpr uint32_t cb_exp_max_diff = dfb::exp_max_diff;
 
-    constexpr uint32_t cb_out = tt::CBIndex::c_16;
-    constexpr uint32_t cb_max_out = tt::CBIndex::c_17;  // deferred norm: running max
+    constexpr uint32_t cb_out = dfb::out;
+    constexpr uint32_t cb_max_out = dfb::max_out;  // deferred norm: running max
 
-    // Streaming compute uses c_9 as 1-tile recip scratch for normalize_row_streaming.
-    // (c_4 is used by cb_scale_in in ring joint SDPA, unlike regular SDPA.)
-    constexpr uint32_t cb_recip_scratch = tt::CBIndex::c_9;
+    // Streaming compute uses a 1-tile recip scratch for normalize_row_streaming.
+    // (cb_scale_in is a separate buffer in ring joint SDPA, unlike regular SDPA.)
+    constexpr uint32_t cb_recip_scratch = dfb::recip_scratch;
 
-    // Deferred norm: sum save/restore CBs for multi Q-chunk DRAM round-trip.
-    constexpr uint32_t cb_sum_out = tt::CBIndex::c_10;
-    constexpr uint32_t cb_sum_in = tt::CBIndex::c_11;
-    constexpr uint32_t cb_signal = tt::CBIndex::c_12;
+    // Deferred norm: sum save/restore buffers for multi Q-chunk DRAM round-trip. This op runs every pass with
+    // q_per_core == 1, so it never touches sum_out or signal; they are placeholder buffers.
+    constexpr uint32_t cb_sum_out = dfb::sum_out;
+    constexpr uint32_t cb_sum_in = dfb::sum_in;
+    constexpr uint32_t cb_signal = dfb::signal;
+
+#ifdef NEEDS_LIGHTWEIGHT_MASK
+    constexpr uint32_t cb_mask_in = dfb::mask_in;
+#else
+    // No mask buffer: sdpa_ring_v2 does not touch its mask operand when needs_lightweight_mask is false.
+    constexpr uint32_t cb_mask_in = dfb::sum_out;  // placeholder
+#endif
 
     // div_up: the last local chunk may be partial (padded Q rows). Matches the factory's
     // num_q_chunks so flat-id decoding stays consistent across host and kernels.
@@ -128,13 +136,12 @@ void kernel_main() {
     uint32_t global_n_partial_col_live = global_n_partial_col;
 #ifdef HAS_LOGICAL_N_TENSOR
     {
-        constexpr uint32_t cb_derived = tt::CBIndex::c_13;
-        CircularBuffer cb_derived_obj(cb_derived);
+        DataflowBuffer cb_derived_obj(dfb::derived);
         cb_derived_obj.wait_front(1);
         constexpr uint32_t kDerivedTile = 0;
-        logical_nt = ckernel::read_tile_value(cb_derived, kDerivedTile, ring_joint::kDerivedLogicalNt);
+        logical_nt = cb_derived_obj.read_tile_value<uint32_t>(kDerivedTile, ring_joint::kDerivedLogicalNt);
         global_n_partial_col_live =
-            ckernel::read_tile_value(cb_derived, kDerivedTile, ring_joint::kDerivedGlobalNPartialCol);
+            cb_derived_obj.read_tile_value<uint32_t>(kDerivedTile, ring_joint::kDerivedGlobalNPartialCol);
         cb_derived_obj.pop_front(1);
         // Recover the element count: exact inverse of the reader's (logical_nt, partial_col) derivation.
         logical_n = (logical_nt == 0)
@@ -147,7 +154,7 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_q_in, cb_k_in, cb_qk_im);
     matmul_init(cb_q_in, cb_k_in);
 
-    CircularBuffer cb_identity_scale_in_obj(cb_identity_scale_in);
+    DataflowBuffer cb_identity_scale_in_obj(dfb::identity_scale_in);
 
     // Wait once for identity scale; streaming v2 removes per-call waits inside reduce_c_row_group.
     cb_identity_scale_in_obj.wait_front(1);
@@ -156,7 +163,7 @@ void kernel_main() {
     // Writer generates them once and they stay permanently fronted.
 #ifdef NEEDS_LIGHTWEIGHT_MASK
     static_assert(needs_lightweight_mask, "the host and the kernel disagree on the lightweight mask");
-    CircularBuffer cb_mask_in_obj(cb_mask_in);
+    DataflowBuffer cb_mask_in_obj(dfb::mask_in);
     cb_mask_in_obj.wait_front(total_mask_tiles);
 #else
     static_assert(!needs_lightweight_mask, "the host and the kernel disagree on the lightweight mask");
@@ -169,7 +176,7 @@ void kernel_main() {
 
     // Fixed scratch halves for the within-pass ping-pong. Unlike the single-head path these are
     // never rewritten: cross-ring-iteration state lives in the L1 state FIFO
-    // ({cb_sum_in, cb_max_in, cb_prev_out} = {c_11, c_6, c_7}), one entry per pass, so every pass
+    // ({cb_sum_in, cb_max_in, cb_prev_out}), one entry per pass, so every pass
     // starts from the same scratch roles. See sdpa_ring_v2's use_l1_state_fifo.
     RingAccumulatorState scratch_state = {
         {cb_sum_A, cb_max_A, cb_out_im_A},  // prev-scratch

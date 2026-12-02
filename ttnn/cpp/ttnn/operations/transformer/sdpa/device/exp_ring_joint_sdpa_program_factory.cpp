@@ -10,19 +10,26 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <optional>
 #include <cmath>
+#include <limits>
 #include <set>
 #include <string>
 
-#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <fmt/format.h>
+
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/experimental/fabric/pipeline_builder.hpp>
+#include <tt-metalium/experimental/metal2_host_api/fabric_mux_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <hostdevcommon/common_values.hpp>
+#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/math.hpp"
 #include "ttnn/operation.hpp"
 
@@ -31,102 +38,146 @@ using namespace tt::tt_metal;
 namespace ttnn::prim {
 
 namespace {
+namespace CMAKE_UNIQUE_NAMESPACE {
 
-// Appends 5 compile-time args needed for a fabric MUX client worker kernel.
-void fabric_mux_connection_ct_args(
-    const uint32_t num_workers_per_link,
-    const tt::tt_fabric::FabricMuxConfig& mux_kernel_config,
-    std::vector<uint32_t>& worker_ct_args) {
-    auto channel_type = tt::tt_fabric::FabricMuxChannelType::FULL_SIZE_CHANNEL;
-    worker_ct_args.push_back(mux_kernel_config.get_num_buffers(channel_type));
-    worker_ct_args.push_back(mux_kernel_config.get_buffer_size_bytes(channel_type));
-    // A mux in program-local L1 publishes its map's address in a semaphore, which its clients wait on in place of the
-    // status word; every other mux address is then an offset from that address.
-    worker_ct_args.push_back(
-        mux_kernel_config.is_in_program_local_l1() ? mux_kernel_config.get_l1_base_semaphore_id()
-                                                   : mux_kernel_config.get_status_address());
-    worker_ct_args.push_back(mux_kernel_config.get_termination_signal_address());
-    worker_ct_args.push_back(num_workers_per_link);  // num_mux_clients
+using namespace tt::tt_metal::experimental;
+using ttnn::device_operation::MeshWorkloadArtifacts;
+
+const KernelSpecName READER{"reader"};
+const KernelSpecName WRITER{"writer"};
+const KernelSpecName COMPUTE{"compute"};
+
+// Dataflow buffers. Each kernel binds a buffer under the buffer's own name.
+const DFBSpecName Q_IN{"q_in"};
+const DFBSpecName K_IN{"k_in"};
+const DFBSpecName V_IN{"v_in"};
+const DFBSpecName MASK_IN{"mask_in"};
+const DFBSpecName SCALE_IN{"scale_in"};
+const DFBSpecName IDENTITY_SCALE_IN{"identity_scale_in"};
+const DFBSpecName MAX_IN{"max_in"};
+const DFBSpecName PREV_OUT{"prev_out"};
+const DFBSpecName COL_IDENTITY{"col_identity"};
+const DFBSpecName RECIP_SCRATCH{"recip_scratch"};
+const DFBSpecName SUM_OUT{"sum_out"};
+const DFBSpecName SUM_IN{"sum_in"};
+const DFBSpecName SIGNAL{"signal"};
+const DFBSpecName DERIVED{"derived"};
+const DFBSpecName K_WRITER_IN{"k_writer_in"};
+const DFBSpecName V_WRITER_IN{"v_writer_in"};
+const DFBSpecName OUT{"out"};
+const DFBSpecName MAX_OUT{"max_out"};
+const DFBSpecName QK_IM{"qk_im"};
+const DFBSpecName OUT_IM_A{"out_im_A"};
+const DFBSpecName OUT_IM_B{"out_im_B"};
+const DFBSpecName MAX_A{"max_A"};
+const DFBSpecName MAX_B{"max_B"};
+const DFBSpecName SUM_A{"sum_A"};
+const DFBSpecName SUM_B{"sum_B"};
+const DFBSpecName EXP_MAX_DIFF{"exp_max_diff"};
+
+// The entry size of a placeholder buffer: the smallest L1-aligned entry.
+constexpr uint32_t kPlaceholderEntrySize = 32;
+
+// Semaphores of the reader's K/V store-and-forward chains.
+const SemaphoreSpecName SENDER_SEM{"sender"};
+const SemaphoreSpecName RECEIVER_SEM{"receiver"};
+const SemaphoreSpecName VALID_SEM{"valid"};
+const SemaphoreSpecName RECEIVER_B_SEM{"receiver_b"};
+const SemaphoreSpecName SENDER_V_SEM{"sender_v"};
+const SemaphoreSpecName BUDDY_GATE_SEM{"buddy_gate"};
+
+const TensorParamName INPUT_Q{"input_q"};
+const TensorParamName INPUT_K{"input_k"};
+const TensorParamName INPUT_V{"input_v"};
+const TensorParamName GATHERED_K{"gathered_k"};
+const TensorParamName GATHERED_V{"gathered_v"};
+const TensorParamName JOINT_Q{"joint_q"};
+const TensorParamName JOINT_K{"joint_k"};
+const TensorParamName JOINT_V{"joint_v"};
+const TensorParamName OUTPUT{"output"};
+const TensorParamName JOINT_OUTPUT{"joint_output"};
+const TensorParamName LOGICAL_N{"logical_n"};
+
+// The caller's per-link GlobalSemaphores: the semaphore of link i counts the K/V chunks that the previous device
+// forwarded on link i.
+const std::array<GlobalSemaphoreParamName, 2> LINK_SEMAPHORES = {
+    GlobalSemaphoreParamName{"link_0"}, GlobalSemaphoreParamName{"link_1"}};
+
+// The fabric target of `peer`, resolved the way legacy append_fabric_connection_rt_args resolves it: the peer itself
+// on a 2D fabric, else the first direction (N, S, E, W, Z) in which the peer is an immediate neighbour.
+FabricTarget fabric_target(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    tt::tt_fabric::FabricNodeId self,
+    tt::tt_fabric::FabricNodeId peer) {
+    using tt::tt_fabric::RoutingDirection;
+    if (tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(mesh_device))) {
+        return peer;
+    }
+    for (const auto direction :
+         {RoutingDirection::N, RoutingDirection::S, RoutingDirection::E, RoutingDirection::W, RoutingDirection::Z}) {
+        const auto neighbours = tt::tt_fabric::pipeline_get_chip_neighbors(mesh_device, self, direction);
+        const auto it = neighbours.find(*peer.mesh_id);
+        if (it != neighbours.end() && std::ranges::find(it->second, peer.chip_id) != it->second.end()) {
+            return direction;
+        }
+    }
+    TT_THROW("Could not find any forwarding direction from {} to {}", self, peer);
 }
 
-// Allocate a per-core semaphore on `worker_logical_core` by appending a
-// SemaphoreDescriptor to `desc.semaphores`. The semaphore ID is the first
-// available ID on that core (so this is the descriptor-pattern equivalent of
-// CreateSemaphore(program, {worker_logical_core}, 0)). Returns the assigned ID.
-uint32_t allocate_per_core_semaphore(
-    tt::tt_metal::ProgramDescriptor& desc, const CoreCoord& worker_logical_core, uint32_t initial_value = 0) {
-    const auto sem_id_opt = desc.find_available_semaphore_id(worker_logical_core, tt::CoreType::WORKER);
-    TT_FATAL(
-        sem_id_opt.has_value(),
-        "Ran out of semaphore IDs on core ({}, {}) — exceeded NUM_SEMAPHORES per core",
-        worker_logical_core.x,
-        worker_logical_core.y);
-    desc.semaphores.push_back(SemaphoreDescriptor{
-        .id = sem_id_opt.value(),
-        .core_type = tt::CoreType::WORKER,
-        .core_ranges = CoreRangeSet(CoreRange{worker_logical_core, worker_logical_core}),
-        .initial_value = initial_value,
-    });
-    return sem_id_opt.value();
+// A binding of `dfb` as `endpoint_type`, under the buffer's own name.
+DFBBinding dfb_binding(const DFBSpecName& dfb, DFBEndpointType endpoint_type) {
+    return DFBBinding{
+        .dfb_spec_name = dfb,
+        .accessor_name = *dfb,
+        .endpoint_type = endpoint_type,
+    };
 }
 
-// Number of runtime args appended per fabric MUX client worker. Kept in sync with the
-// pushes in fabric_mux_connection_rt_args() and its disconnected-connection counterpart.
-constexpr uint32_t kFabricMuxConnectionRtArgCount = 17;
-
-// Appends kFabricMuxConnectionRtArgCount runtime args for a fabric MUX client worker.
-// Allocates 5 per-core semaphores on worker_logical_core for the connection state.
-void fabric_mux_connection_rt_args(
-    const bool mux_connection_valid,
-    const bool is_termination_master,
-    const CoreCoord& mux_logical_core,
-    const uint32_t worker_id,
-    const CoreCoord& worker_logical_core,
-    const tt::tt_fabric::FabricMuxConfig& mux_kernel_config,
-    tt::tt_metal::ProgramDescriptor& desc,
-    const CoreCoord& termination_master_logical_core,
-    const MeshDevice& device,
-    std::vector<uint32_t>& worker_rt_args) {
-    auto channel_type = tt::tt_fabric::FabricMuxChannelType::FULL_SIZE_CHANNEL;
-    const CoreCoord mux_virtual_core = device.worker_core_from_logical_core(mux_logical_core);
-    const CoreCoord termination_master_virtual_core =
-        device.worker_core_from_logical_core(termination_master_logical_core);
-
-    worker_rt_args.push_back(static_cast<uint32_t>(mux_connection_valid));
-    worker_rt_args.push_back(static_cast<uint32_t>(is_termination_master));
-    worker_rt_args.push_back(mux_virtual_core.x);
-    worker_rt_args.push_back(mux_virtual_core.y);
-    const auto ch_id = static_cast<uint8_t>(worker_id);
-    worker_rt_args.push_back(mux_kernel_config.get_channel_base_address(channel_type, ch_id));
-    worker_rt_args.push_back(mux_kernel_config.get_connection_info_address(channel_type, ch_id));
-    worker_rt_args.push_back(mux_kernel_config.get_connection_handshake_address(channel_type, ch_id));
-    worker_rt_args.push_back(mux_kernel_config.get_flow_control_address(channel_type, ch_id));
-    worker_rt_args.push_back(mux_kernel_config.get_buffer_index_address(channel_type, ch_id));
-    worker_rt_args.push_back(mux_kernel_config.get_channel_credits_stream_id(channel_type, ch_id));
-    worker_rt_args.push_back(allocate_per_core_semaphore(desc, worker_logical_core));  // termination_sync_address
-    worker_rt_args.push_back(
-        allocate_per_core_semaphore(desc, worker_logical_core));  // local_fabric_mux_status_address
-    worker_rt_args.push_back(allocate_per_core_semaphore(desc, worker_logical_core));  // local_flow_control_address
-    worker_rt_args.push_back(allocate_per_core_semaphore(desc, worker_logical_core));  // local_teardown_address
-    worker_rt_args.push_back(allocate_per_core_semaphore(desc, worker_logical_core));  // local_buffer_index_address
-    worker_rt_args.push_back(termination_master_virtual_core.x);
-    worker_rt_args.push_back(termination_master_virtual_core.y);
+// A binding of tensor parameter `tensor`, under the parameter's own name.
+TensorBinding tensor_binding(const TensorParamName& tensor) {
+    return TensorBinding{
+        .tensor_parameter_name = tensor,
+        .accessor_name = *tensor,
+    };
 }
 
-// Per-coord ProgramDescriptor build. Kept inside the anonymous namespace so
-// create_workload_descriptor() below can loop coords and reuse this body verbatim.
+// The tensor arguments of every tensor parameter, and the GlobalSemaphore arguments of both links.
+// postcondition: without joint inputs, input_q is the argument of the joint parameters.
+void bind_parameters(
+    const ExpRingJointSDPAParams& args,
+    const ExpRingJointSDPAInputs& tensor_args,
+    const ExpRingJointSDPAResult& tensor_return_value,
+    ProgramRunArgs& run_args) {
+    const MeshTensor& input_q = tensor_args.input_q.mesh_tensor();
+    const bool has_joint = tensor_args.joint_q.has_value();
+    run_args.tensor_args.emplace(INPUT_Q, input_q);
+    run_args.tensor_args.emplace(INPUT_K, tensor_args.input_k.mesh_tensor());
+    run_args.tensor_args.emplace(INPUT_V, tensor_args.input_v.mesh_tensor());
+    run_args.tensor_args.emplace(GATHERED_K, tensor_args.gathered_k.mesh_tensor());
+    run_args.tensor_args.emplace(GATHERED_V, tensor_args.gathered_v.mesh_tensor());
+    run_args.tensor_args.emplace(JOINT_Q, has_joint ? tensor_args.joint_q->mesh_tensor() : input_q);
+    run_args.tensor_args.emplace(JOINT_K, has_joint ? tensor_args.joint_k->mesh_tensor() : input_q);
+    run_args.tensor_args.emplace(JOINT_V, has_joint ? tensor_args.joint_v->mesh_tensor() : input_q);
+    run_args.tensor_args.emplace(OUTPUT, tensor_return_value[EXP_RING_JOINT_SDPA_OUTPUT_IDX].mesh_tensor());
+    run_args.tensor_args.emplace(JOINT_OUTPUT, tensor_return_value[EXP_RING_JOINT_SDPA_JOINT_OUTPUT_IDX].mesh_tensor());
+    if (tensor_args.has_logical_n_tensor()) {
+        run_args.tensor_args.emplace(LOGICAL_N, tensor_args.logical_n_tensor->mesh_tensor());
+    }
+    for (uint32_t link = 0; link < LINK_SEMAPHORES.size(); ++link) {
+        run_args.global_semaphore_args.emplace(LINK_SEMAPHORES[link], std::cref(args.semaphore.at(link)));
+    }
+}
+
+// Per-coord program build. One program per mesh coordinate: the device index, the fabric targets of the MUXes and
+// the direction of each core depend on the coordinate.
 // Op-specific name suffix avoids Unity-build collisions with sibling ring sdpa factories.
-tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
+MeshWorkloadArtifacts::PerCoordProgram build_exp_ring_joint_sdpa_program_at(
     const ExpRingJointSDPAParams& operation_attributes,
     const ExpRingJointSDPAInputs& tensor_args,
     ExpRingJointSDPAResult& tensor_return_value,
-    const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate) {
+    const ttnn::MeshCoordinate& coord) {
     const auto& args = operation_attributes;
     auto& output_tensors = tensor_return_value;
-    TT_FATAL(
-        mesh_dispatch_coordinate.has_value(),
-        "build_exp_ring_joint_sdpa_program_descriptor requires mesh_dispatch_coordinate");
-    const auto& coord = mesh_dispatch_coordinate.value();
     /*
     The QKV inputs are fractured on the sequence dimension across ring_size.
     The sequence length comes in padded such that it is divisible by `TILE_HEIGHT * ring_size`.
@@ -176,10 +227,9 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
     const auto& input_tensor_k = tensor_args.input_k;
     const auto& input_tensor_v = tensor_args.input_v;
 
-    // Joint inputs are optional. The kernel's joint accessor CT args + address RT args sit at fixed
-    // positions (and the semaphore CT-arg offset derives from joint_v_args), so the arg layout must
-    // stay identical whether or not joints are present. When absent, source the joint placeholder
-    // from input_q; L is forced to 0 below, so zero joint chunks run and the placeholder is never read.
+    // Joint inputs are optional. The reader binds the joint tensors whether or not joints are present.
+    // When absent, source the joint placeholder from input_q (see bind_parameters); L is forced to 0
+    // below, so zero joint chunks run and the placeholder is never read.
     const bool has_joint = tensor_args.joint_q.has_value();
     const auto& joint_tensor_q = has_joint ? tensor_args.joint_q.value() : input_tensor_q;
     const auto& joint_tensor_k = has_joint ? tensor_args.joint_k.value() : input_tensor_q;
@@ -193,8 +243,6 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
 
     std::size_t q_chunk_size = args.get_q_chunk_size();
     std::size_t k_chunk_size = args.get_k_chunk_size();
-
-    tt::tt_metal::ProgramDescriptor desc;
 
     auto* mesh_device = input_tensor_q.device();
     uint32_t device_index = ccl::get_linearized_index_from_physical_coord(
@@ -409,7 +457,7 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
 
     log_debug(tt::LogOp, "num_passes (heads per row): {}", num_passes);
 
-    // Depth of the L1 state FIFO (c_6 max / c_11 sum / c_7 partial-out), in entries.
+    // Depth of the L1 state FIFO (max_in max / sum_in sum / prev_out partial-out), in entries.
     //
     // A pass pops its own entry at its FIRST K chunk (the merge consumes `prev`) and pushes the
     // updated entry at its LAST K chunk, so num_passes entries are enough as long as a pass has at
@@ -528,73 +576,21 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
     // log scale
     log_debug(tt::LogOp, "scale: {}", scale_value);
 
-    std::vector<uint32_t> reader_compile_time_args = {
-        B,
-        NH,
-        DHt,
-        Sq_chunk_t,
-        Sk_chunk_t,
-        local_padded_Nt,
-        padded_Nt,
-        static_cast<uint32_t>(args.logical_n),
-        logical_nt,
-        Lt,
-        L,
-        num_local_q_chunks,
-        num_local_k_chunks,
-        num_joint_k_chunks,
-        num_q_chunks,
-        args.ring_size,
-        qk_out_subblock_h};
-
-    TensorAccessorArgs(input_tensor_q.buffer()).append_to(reader_compile_time_args);
-    TensorAccessorArgs(input_tensor_k.buffer()).append_to(reader_compile_time_args);
-    TensorAccessorArgs(input_tensor_v.buffer()).append_to(reader_compile_time_args);
-    TensorAccessorArgs(gathered_input_tensor_k.buffer()).append_to(reader_compile_time_args);
-    TensorAccessorArgs(gathered_input_tensor_v.buffer()).append_to(reader_compile_time_args);
-    TensorAccessorArgs(joint_tensor_q.buffer()).append_to(reader_compile_time_args);
-    TensorAccessorArgs(joint_tensor_k.buffer()).append_to(reader_compile_time_args);
-    TensorAccessorArgs(joint_tensor_v.buffer()).append_to(reader_compile_time_args);
-
     /**
      * Create semaphores used for L1-L1 store-and-forward of KV between cores.
-     * In the descriptor pattern, semaphore IDs are explicit sequential integers
-     * matching the order they are pushed into desc.semaphores below. Since these
-     * three cover the same sdpa_grid_range, they receive distinct IDs 0, 1, 2.
+     * All of them start at 0 (INVALID). The reader sets the valid semaphore to VALID before any use.
      */
-    const uint32_t sender_semaphore_id = static_cast<uint32_t>(desc.semaphores.size());
-    desc.semaphores.push_back(SemaphoreDescriptor{
-        .id = sender_semaphore_id,
-        .core_type = tt::CoreType::WORKER,
-        .core_ranges = CoreRangeSet(sdpa_grid_range),
-        .initial_value = INVALID,
-    });
-    const uint32_t receiver_semaphore_id = static_cast<uint32_t>(desc.semaphores.size());
-    desc.semaphores.push_back(SemaphoreDescriptor{
-        .id = receiver_semaphore_id,
-        .core_type = tt::CoreType::WORKER,
-        .core_ranges = CoreRangeSet(sdpa_grid_range),
-        .initial_value = INVALID,
-    });
-    const uint32_t valid_semaphore_id = static_cast<uint32_t>(desc.semaphores.size());
-    desc.semaphores.push_back(SemaphoreDescriptor{
-        .id = valid_semaphore_id,
-        .core_type = tt::CoreType::WORKER,
-        .core_ranges = CoreRangeSet(sdpa_grid_range),
-        .initial_value = VALID,
-    });
+    const CoreRangeSet sdpa_grid_nodes(sdpa_grid_range);
+    Group<SemaphoreSpec> semaphores;
+    semaphores.push_back(SemaphoreSpec{.unique_id = SENDER_SEM, .target_nodes = sdpa_grid_nodes});
+    semaphores.push_back(SemaphoreSpec{.unique_id = RECEIVER_SEM, .target_nodes = sdpa_grid_nodes});
+    semaphores.push_back(SemaphoreSpec{.unique_id = VALID_SEM, .target_nodes = sdpa_grid_nodes});
     // Second receiver valid flag for the mcast ping-pong: K chunks land on receiver_semaphore_id,
     // V chunks on receiver_semaphore_b_id. With separate flags a receiver can post the
     // (reserve + flag-reset + ack) credit for chunk n+1 of a channel right after consuming chunk n,
     // so two row-broadcasts (V of chunk n, K of chunk n+1) can be in flight at once instead of the
     // injector paying a full receiver round trip between every mcast.
-    const uint32_t receiver_semaphore_b_id = static_cast<uint32_t>(desc.semaphores.size());
-    desc.semaphores.push_back(SemaphoreDescriptor{
-        .id = receiver_semaphore_b_id,
-        .core_type = tt::CoreType::WORKER,
-        .core_ranges = CoreRangeSet(sdpa_grid_range),
-        .initial_value = INVALID,
-    });
+    semaphores.push_back(SemaphoreSpec{.unique_id = RECEIVER_B_SEM, .target_nodes = sdpa_grid_nodes});
     // Separate V-channel ack counter. The K/V ack totals must be counted independently: a
     // receiver's K credits run one chunk ahead of its V credits, so a single combined counter
     // would let the fast receivers' K(n+1) credits stand in for a slow receiver's missing V(n)
@@ -602,13 +598,7 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
     // relayed VALID would be erased by the late reset (observed deadlock). Counted per channel,
     // a receiver can be at most one credit ahead, and that credit is exactly the event the
     // injector waits on, so total >= 10*event_index implies every receiver posted this event.
-    const uint32_t sender_semaphore_v_id = static_cast<uint32_t>(desc.semaphores.size());
-    desc.semaphores.push_back(SemaphoreDescriptor{
-        .id = sender_semaphore_v_id,
-        .core_type = tt::CoreType::WORKER,
-        .core_ranges = CoreRangeSet(sdpa_grid_range),
-        .initial_value = INVALID,
-    });
+    semaphores.push_back(SemaphoreSpec{.unique_id = SENDER_V_SEM, .target_nodes = sdpa_grid_nodes});
     // Split-head forwarding dedup buddy gate. With segs_per_head == 2 the two rows of an adjacent
     // pair (2i, 2i+1) process the SAME head against the SAME deterministic ring sequence in every
     // pass (when both rows are in the same fabric direction half), so their mux clients forward
@@ -616,94 +606,7 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
     // forwarding entirely; the leader (even) row's injector — after its own per-link gate passes —
     // relays one on-chip semaphore inc per chunk to the follower's injector, which gates on this
     // semaphore instead of the (now silent) per-link semaphores.
-    const uint32_t buddy_gate_semaphore_id = static_cast<uint32_t>(desc.semaphores.size());
-    desc.semaphores.push_back(SemaphoreDescriptor{
-        .id = buddy_gate_semaphore_id,
-        .core_type = tt::CoreType::WORKER,
-        .core_ranges = CoreRangeSet(sdpa_grid_range),
-        .initial_value = 0,
-    });
-
-    // Append semaphore ids to reader compile-time args (must match reader kernel expectations)
-    const auto sem_args_offset = reader_compile_time_args.size();
-    reader_compile_time_args.push_back(sender_semaphore_id);
-    reader_compile_time_args.push_back(receiver_semaphore_id);
-    reader_compile_time_args.push_back(valid_semaphore_id);
-    reader_compile_time_args.push_back(0);  // mcast_enabled placeholder (patched after chain construction)
-    reader_compile_time_args.push_back(0);  // stream_q placeholder (patched after CB sizing)
-    reader_compile_time_args.push_back(receiver_semaphore_b_id);
-    reader_compile_time_args.push_back(sender_semaphore_v_id);
-    reader_compile_time_args.push_back(buddy_gate_semaphore_id);
-    // Trace-safe logical_n: presence flag, then the accessor args for the 1-element tensor. The accessor
-    // block is emitted unconditionally (nullptr when absent) so the CT-arg layout after it never shifts.
-    reader_compile_time_args.push_back(static_cast<uint32_t>(has_logical_n_tensor));
-    TensorAccessorArgs(has_logical_n_tensor ? tensor_args.logical_n_tensor->buffer() : nullptr)
-        .append_to(reader_compile_time_args);
-
-    std::vector<uint32_t> writer_compile_time_args = {
-        B,
-        NH,
-        DHt,
-        Sq_chunk_t,
-        Sk_chunk_t,
-        local_padded_Nt,
-        args.logical_n,
-        logical_nt,
-        Lt,
-        L,
-        num_local_q_chunks,
-        num_local_k_chunks,
-        num_joint_k_chunks,
-        num_q_chunks,
-        packed_identity_scalar,
-        scale_packed,
-        args.ring_size,
-        global_n_partial_col,
-        joint_l_partial_col,
-        static_cast<std::uint32_t>(out_out_subblock_h),
-        static_cast<std::uint32_t>(has_logical_n_tensor),
-    };
-
-    // Trace-safe logical_n accessor block sits ahead of the output accessors so every downstream offset
-    // (out / joint_out, and the MUX + AG block that chains off joint_out) keeps deriving normally.
-    // Emitted unconditionally (nullptr when absent) to keep the layout stable across both modes.
-    TensorAccessorArgs(has_logical_n_tensor ? tensor_args.logical_n_tensor->buffer() : nullptr)
-        .append_to(writer_compile_time_args);
-    TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_time_args);
-    TensorAccessorArgs(joint_output_tensor.buffer()).append_to(writer_compile_time_args);
-
-    // Streaming-only compute kernel: NH and the classic matmul block params (in0_block_w,
-    // num_subblocks, num_blocks) are not consumed — only the subblock shapes are.
-    std::vector<uint32_t> compute_compile_time_args = {
-        DHt,
-        Sq_chunk_t,
-        Sk_chunk_t,
-        local_padded_N,
-        local_padded_Nt,
-        args.logical_n,
-        logical_nt,
-        Lt,
-        L,
-        num_local_k_chunks,
-        num_joint_k_chunks,
-        args.ring_size,
-        qk_out_subblock_w,
-        qk_out_subblock_h,
-        out_out_subblock_w,
-        out_out_subblock_h,
-        scale_packed,
-        static_cast<std::uint32_t>(use_streaming_compute),
-        global_n_partial_col,
-        joint_l_partial_col,
-        0,  // stream_q placeholder (patched after CB sizing)
-        // Single-pass programs keep the original persist-in-scratch accumulator path: the L1
-        // state FIFO only earns its per-iteration entry/exit cost (redirected packs + a dual
-        // max write) when several head-passes share a core. The 1-pass shapes are gated by
-        // utilization-band perf tests calibrated on the scratch path.
-        (num_passes > 1) ? 1u : 0u,  // use_l1_state_fifo
-        // Trace-safe logical_n: compute reads the live values from the reader's derived CB.
-        static_cast<uint32_t>(has_logical_n_tensor),
-    };
+    semaphores.push_back(SemaphoreSpec{.unique_id = BUDDY_GATE_SEM, .target_nodes = sdpa_grid_nodes});
 
     std::map<std::string, std::string> defines;
     defines["STATS_GRANULARITY"] = std::to_string(stats_granularity);
@@ -714,18 +617,13 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
     if (args.program_config.has_value() && args.program_config->min_blocked_pack_tiles.has_value()) {
         defines["SDPA_MIN_BLOCKED_PACK_TILES"] = std::to_string(*args.program_config->min_blocked_pack_tiles);
     }
-    // The kernels gate their uses of the logical_n tensor and of the lightweight mask CB on these defines.
+    // The kernels gate their uses of the logical_n tensor and of the lightweight mask buffer on these defines.
     if (has_logical_n_tensor) {
         defines["HAS_LOGICAL_N_TENSOR"] = "1";
     }
     if (needs_lightweight_mask) {
         defines["NEEDS_LIGHTWEIGHT_MASK"] = "1";
     }
-
-    // NOTE: KernelDescriptor construction is deferred until after chain construction
-    // so that the mcast_enabled compile-time arg can be determined first.
-
-    // Create circular buffers
 
     tt::DataFormat q_df = tt::tt_metal::datatype_to_dataformat_converter(input_tensor_q.dtype());
     tt::DataFormat k_df = tt::tt_metal::datatype_to_dataformat_converter(gathered_input_tensor_k.dtype());
@@ -760,99 +658,83 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
     const auto sdpa_grid_set = CoreRangeSet(sdpa_grid_range);
 
     // Q input. NOTE: sized for resident Q here; the streamed-Q fallback below (search stream_q)
-    // patches desc.cbs[0].total_size down to one chunk when the resident total does not fit L1.
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = q_tiles * q_tile_size,
-        .core_ranges = sdpa_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_0),
-            .data_format = q_df,
-            .page_size = q_tile_size,
-        }}},
+    // patches its num_entries down to one chunk when the resident total does not fit L1.
+    Group<DataflowBufferSpec> dataflow_buffers;
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = Q_IN,
+        .entry_size = q_tile_size,
+        .num_entries = q_tiles,
+        .data_format_metadata = q_df,
     });
-    // K and V input CBs with overlapping handles (c_1+c_14 for K, c_2+c_15 for V) so both
-    // compute and MUX writer can pop independently from the same L1 address space.
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = k_tiles * k_tile_size,
-        .core_ranges = sdpa_grid_set,
-        .format_descriptors =
-            {{CBFormatDescriptor{
-                  .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_1),
-                  .data_format = k_df,
-                  .page_size = k_tile_size,
-              },
-              CBFormatDescriptor{
-                  .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_14),
-                  .data_format = k_df,
-                  .page_size = k_tile_size,
-              }}},
+    // K and V input buffers with aliased views (k_in + k_writer_in for K, v_in + v_writer_in for V) so
+    // both compute and MUX writer can pop independently from the same L1 address space.
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = K_IN,
+        .entry_size = k_tile_size,
+        .num_entries = k_tiles,
+        .data_format_metadata = k_df,
+        .advanced_options = {.alias_with = {K_WRITER_IN}},
     });
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = v_tiles * v_tile_size,
-        .core_ranges = sdpa_grid_set,
-        .format_descriptors =
-            {{CBFormatDescriptor{
-                  .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_2),
-                  .data_format = v_df,
-                  .page_size = v_tile_size,
-              },
-              CBFormatDescriptor{
-                  .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_15),
-                  .data_format = v_df,
-                  .page_size = v_tile_size,
-              }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = K_WRITER_IN,
+        .entry_size = k_tile_size,
+        .num_entries = k_tiles,
+        .data_format_metadata = k_df,
+        .advanced_options = {.alias_with = {K_IN}},
+    });
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = V_IN,
+        .entry_size = v_tile_size,
+        .num_entries = v_tiles,
+        .data_format_metadata = v_df,
+        .advanced_options = {.alias_with = {V_WRITER_IN}},
+    });
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = V_WRITER_IN,
+        .entry_size = v_tile_size,
+        .num_entries = v_tiles,
+        .data_format_metadata = v_df,
+        .advanced_options = {.alias_with = {V_IN}},
     });
 
-    // Lightweight mask: single CB holds 1 neginf tile + up to 2 partial mask tiles
+    // Lightweight mask: single buffer holds 1 neginf tile + up to 2 partial mask tiles
     if (needs_lightweight_mask) {
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = total_lightweight_mask_tiles * mask_tile_size,
-            .core_ranges = sdpa_grid_set,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_3),
-                .data_format = mask_df,
-                .page_size = mask_tile_size,
-            }}},
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = MASK_IN,
+            .entry_size = mask_tile_size,
+            .num_entries = total_lightweight_mask_tiles,
+            .data_format_metadata = mask_df,
         });
     }
 
     // scale input
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = scale_tiles * scalar_tile_size,
-        .core_ranges = sdpa_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_4),
-            .data_format = scalar_df,
-            .page_size = scalar_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = SCALE_IN,
+        .entry_size = scalar_tile_size,
+        .num_entries = scale_tiles,
+        .data_format_metadata = scalar_df,
     });
 
     // identity scale input
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = scale_tiles * scalar_tile_size,
-        .core_ranges = sdpa_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_5),
-            .data_format = scalar_df,
-            .page_size = scalar_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = IDENTITY_SCALE_IN,
+        .entry_size = scalar_tile_size,
+        .num_entries = scale_tiles,
+        .data_format_metadata = scalar_df,
     });
 
-    // Running-max half of the L1 state FIFO (num_passes + 1 entries; see cb_prev_out below).
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = state_fifo_entries * statistics_tiles * im_tile_size,
-        .core_ranges = sdpa_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_6),
-            .data_format = im_df,
-            .page_size = im_tile_size,
-        }}},
+    // Running-max half of the L1 state FIFO (num_passes + 1 entries; see prev_out below).
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = MAX_IN,
+        .entry_size = im_tile_size,
+        .num_entries = state_fifo_entries * statistics_tiles,
+        .data_format_metadata = im_df,
     });
 
     // Partial-output half of the L1 state FIFO.
     //
     // Head-serial passes keep one flash-attention accumulator state (max + sum + partial out) per
-    // pass live across all ring iterations. The three state CBs (c_6 max, c_11 sum, c_7 out) are
+    // pass live across all ring iterations. The three state buffers (max_in, sum_in, prev_out) are
     // used as FIFOs: a pass pops its own state at its first K chunk and pushes the updated state at
     // its last K chunk, so the fixed cyclic pass order keeps each pass's state at the front when it
     // runs. See state_fifo_entries above for the depth derivation. Sizing stays an exact multiple of
@@ -860,193 +742,160 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
     // tiles relative to the CB front.
     //
     // Format is im_df (not out_df): these tiles are accumulator intermediates shared with the
-    // c_25/c_26 scratch halves, not DRAM-formatted output.
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = state_fifo_entries * out_im_tiles * im_tile_size,
-        .core_ranges = sdpa_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_7),
-            .data_format = im_df,
-            .page_size = im_tile_size,
-        }}},
+    // out_im_A/out_im_B scratch halves, not DRAM-formatted output.
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = PREV_OUT,
+        .entry_size = im_tile_size,
+        .num_entries = state_fifo_entries * out_im_tiles,
+        .data_format_metadata = im_df,
     });
 
     // column identity input
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = scale_tiles * scalar_tile_size,
-        .core_ranges = sdpa_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_8),
-            .data_format = scalar_df,
-            .page_size = scalar_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = COL_IDENTITY,
+        .entry_size = scalar_tile_size,
+        .num_entries = scale_tiles,
+        .data_format_metadata = scalar_df,
     });
 
     // cb_qk_im
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = qk_tiles * im_tile_size,
-        .core_ranges = sdpa_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_24),
-            .data_format = im_df,
-            .page_size = im_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = QK_IM,
+        .entry_size = im_tile_size,
+        .num_entries = qk_tiles,
+        .data_format_metadata = im_df,
     });
 
     // cb_out_im
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = out_im_tiles * im_tile_size,
-        .core_ranges = sdpa_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_25),
-            .data_format = im_df,
-            .page_size = im_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = OUT_IM_A,
+        .entry_size = im_tile_size,
+        .num_entries = out_im_tiles,
+        .data_format_metadata = im_df,
     });
 
     // cb_out_accumulate_im
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = out_im_tiles * im_tile_size,
-        .core_ranges = sdpa_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_26),
-            .data_format = im_df,
-            .page_size = im_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = OUT_IM_B,
+        .entry_size = im_tile_size,
+        .num_entries = out_im_tiles,
+        .data_format_metadata = im_df,
     });
 
     // cb_cur_max
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = statistics_tiles * stats_tile_size,
-        .core_ranges = sdpa_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_27),
-            .data_format = stats_df,
-            .page_size = stats_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = MAX_A,
+        .entry_size = stats_tile_size,
+        .num_entries = statistics_tiles,
+        .data_format_metadata = stats_df,
     });
 
     // cb_prev_max
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = statistics_tiles * stats_tile_size,
-        .core_ranges = sdpa_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_28),
-            .data_format = stats_df,
-            .page_size = stats_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = MAX_B,
+        .entry_size = stats_tile_size,
+        .num_entries = statistics_tiles,
+        .data_format_metadata = stats_df,
     });
 
     // cb_cur_sum
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = statistics_tiles * stats_tile_size,
-        .core_ranges = sdpa_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_29),
-            .data_format = stats_df,
-            .page_size = stats_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = SUM_A,
+        .entry_size = stats_tile_size,
+        .num_entries = statistics_tiles,
+        .data_format_metadata = stats_df,
     });
 
     // cb_prev_sum
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = statistics_tiles * stats_tile_size,
-        .core_ranges = sdpa_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_30),
-            .data_format = stats_df,
-            .page_size = stats_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = SUM_B,
+        .entry_size = stats_tile_size,
+        .num_entries = statistics_tiles,
+        .data_format_metadata = stats_df,
     });
 
     // cb_exp_max_diff
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = statistics_tiles * stats_tile_size,
-        .core_ranges = sdpa_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_31),
-            .data_format = stats_df,
-            .page_size = stats_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = EXP_MAX_DIFF,
+        .entry_size = stats_tile_size,
+        .num_entries = statistics_tiles,
+        .data_format_metadata = stats_df,
     });
 
     // Output
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = out0_t * out_tile_size,
-        .core_ranges = sdpa_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_16),
-            .data_format = out_df,
-            .page_size = out_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = OUT,
+        .entry_size = out_tile_size,
+        .num_entries = out0_t,
+        .data_format_metadata = out_df,
     });
 
     // stats output
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = statistics_tiles * im_tile_size,
-        .core_ranges = sdpa_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_17),
-            .data_format = im_df,
-            .page_size = im_tile_size,
-        }}},
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = MAX_OUT,
+        .entry_size = im_tile_size,
+        .num_entries = statistics_tiles,
+        .data_format_metadata = im_df,
     });
 
-    // Streaming compute v2: 1-tile recip scratch CB (c_9) for normalize_row_streaming.
-    // c_4 is used by cb_scale_in in ring joint, so we use c_9 instead.
+    // Streaming compute v2: 1-tile recip scratch buffer for normalize_row_streaming.
+    // Ring joint keeps a separate scale_in buffer, so the recip scratch is its own buffer.
     if (use_streaming_compute) {
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = 1 * im_tile_size,
-            .core_ranges = sdpa_grid_set,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_9),
-                .data_format = im_df,
-                .page_size = im_tile_size,
-            }}},
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = RECIP_SCRATCH,
+            .entry_size = im_tile_size,
+            .num_entries = 1,
+            .data_format_metadata = im_df,
         });
     }
 
     // Compute RISCs cannot NoC-read DRAM, so the reader publishes derived values here (slots per
     // ring_joint_derived_slots.hpp) and compute reads them with read_tile_value. Must be UInt32:
-    // read_tile_value's indexing follows the CB format, and a float format misreads these raw words.
+    // read_tile_value's indexing follows the buffer format, and a float format misreads these raw words.
     if (has_logical_n_tensor) {
         constexpr uint32_t kDerivedPageBytes = 64;
         static_assert(
             ttnn::operations::transformer::sdpa::ring_joint::kDerivedSlotCount * sizeof(uint32_t) <= kDerivedPageBytes,
             "derived slots must fit the page");
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = kDerivedPageBytes,
-            .core_ranges = sdpa_grid_set,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_13),
-                .data_format = tt::DataFormat::UInt32,
-                .page_size = kDerivedPageBytes,
-            }}},
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = DERIVED,
+            .entry_size = kDerivedPageBytes,
+            .num_entries = 1,
+            .data_format_metadata = tt::DataFormat::UInt32,
         });
     }
 
-    // c_10 (cb_sum_out) belongs to the multi-Q DRAM round-trip, which head-serial passes never
-    // take (every pass runs with q_per_core == 1); it is NOT allocated — the kernel's cb_sum_out
-    // index is only touched in the staging branch, which is dead at q_per_core == 1.
-    // c_11 (cb_sum_in) is the running-sum half of the L1 state FIFO — see cb_prev_out (c_7).
+    // sum_out belongs to the multi-Q DRAM round-trip, which head-serial passes never take (every
+    // pass runs with q_per_core == 1); the kernel's cb_sum_out is only touched in the staging branch,
+    // which is dead at q_per_core == 1. sum_out and signal are placeholders (see below).
+    // sum_in is the running-sum half of the L1 state FIFO — see prev_out.
     if (use_streaming_compute) {
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = state_fifo_entries * statistics_tiles * stats_tile_size,
-            .core_ranges = sdpa_grid_set,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_11),
-                .data_format = stats_df,
-                .page_size = stats_tile_size,
-            }}},
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = SUM_IN,
+            .entry_size = stats_tile_size,
+            .num_entries = state_fifo_entries * statistics_tiles,
+            .data_format_metadata = stats_df,
         });
     }
 
-    // Streamed-Q fallback: if the CBs do not fit L1 with all num_passes Q chunks resident, keep
+    // The compute kernel names sum_out and signal as operands of the multi-Q staging branch, which this op never takes
+    // (q_per_core == 1). Each is the smallest buffer that gives the kernel a valid name. The legacy op allocated
+    // neither, so the streamed-Q decision below leaves them out; the final L1 check counts them.
+    for (const auto& placeholder : {SUM_OUT, SIGNAL}) {
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = placeholder,
+            .entry_size = kPlaceholderEntrySize,
+            .num_entries = 1,
+            .data_format_metadata = im_df,
+        });
+    }
+
+    // Streamed-Q fallback: if the buffers do not fit L1 with all num_passes Q chunks resident, keep
     // only one chunk resident; the reader then re-reads each pass's Q every ring iteration and
     // compute pops it at the end of the pass. Buys back (num_passes - 1) * Sq_chunk_t * DHt tiles,
     // which at H3 15s (q=320, k=384, P=2) is the difference between fitting and not.
     // See exp_more_heads_per_row.md §9.
-    // CBs must end below the lowest live L1 buffer (validate_circular_buffer_region enforces
+    // Buffers must end below the lowest live L1 buffer (validate_circular_buffer_region enforces
     // exactly this). In the pipeline, global semaphores and persistent buffers occupy the top of
     // L1, so budgeting against the raw L1 size over-promises and the program clashes at allocate.
     const auto lowest_l1_buffer = mesh_device->lowest_occupied_compute_l1_address();
@@ -1054,16 +903,26 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
                                                                : mesh_device->l1_size_per_core();
     const uint32_t usable_l1 =
         cb_space_top - mesh_device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+    // An aliased view shares its buffer's L1. The placeholders are left out of the streamed-Q decision (see above).
+    const auto counts_toward_budget = [](const DataflowBufferSpec& dfb) {
+        return dfb.unique_id != K_WRITER_IN && dfb.unique_id != V_WRITER_IN && dfb.unique_id != SUM_OUT &&
+               dfb.unique_id != SIGNAL;
+    };
     uint64_t total_cb_bytes = 0;
-    for (const auto& cb : desc.cbs) {
-        total_cb_bytes += cb.total_size;
+    for (const auto& dfb : dataflow_buffers) {
+        if (counts_toward_budget(dfb)) {
+            total_cb_bytes += static_cast<uint64_t>(dfb.entry_size) * dfb.num_entries;
+        }
     }
     const bool stream_q = (num_passes > 1) && (total_cb_bytes > usable_l1);
     if (stream_q) {
-        total_cb_bytes -= desc.cbs[0].total_size;
-        desc.cbs[0].total_size = Sq_chunk_t * DHt * q_tile_size;  // c_0 is the first CB pushed
-        total_cb_bytes += desc.cbs[0].total_size;
+        auto& q_in = dataflow_buffers.front();  // Q_IN is the first buffer pushed
+        total_cb_bytes -= static_cast<uint64_t>(q_in.entry_size) * q_in.num_entries;
+        q_in.num_entries = Sq_chunk_t * DHt;
+        total_cb_bytes += static_cast<uint64_t>(q_in.entry_size) * q_in.num_entries;
     }
+    // The placeholders do take L1, so the final check counts them.
+    total_cb_bytes += 2 * kPlaceholderEntrySize;
     TT_FATAL(
         total_cb_bytes <= usable_l1,
         "Exp ring joint SDPA CBs need {} B but only {} B of L1 are usable at this chunk shape "
@@ -1074,19 +933,6 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
         k_chunk_size,
         num_passes);
     log_debug(tt::LogOp, "stream_q: {}", stream_q);
-    reader_compile_time_args[sem_args_offset + 4] = stream_q ? 1 : 0;
-    compute_compile_time_args[20] = stream_q ? 1 : 0;
-
-    auto* const q_buf = input_tensor_q.buffer();
-    auto* const k_buf = input_tensor_k.buffer();
-    auto* const v_buf = input_tensor_v.buffer();
-    auto* const gathered_k_buf = gathered_input_tensor_k.buffer();
-    auto* const gathered_v_buf = gathered_input_tensor_v.buffer();
-    auto* const joint_q_buf = joint_tensor_q.buffer();
-    auto* const joint_k_buf = joint_tensor_k.buffer();
-    auto* const joint_v_buf = joint_tensor_v.buffer();
-    auto* const out_buf = output_tensor.buffer();
-    auto* const joint_out_buf = joint_output_tensor.buffer();
 
     /**
      * Build per-row store-and-forward chains.
@@ -1401,8 +1247,8 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
             total_chains);
     }
 
-    // Update mcast_enabled compile-time arg now that chain construction is complete
-    reader_compile_time_args[sem_args_offset + 3] = (mcast_chains > 0) ? 1 : 0;
+    // mcast_enabled now that chain construction is complete
+    const bool mcast_enabled = mcast_chains > 0;
 
     // Map core row -> injector physical coordinates for MUX writer signaling. Per row (not per
     // head) because all passes of a row share one injector — the MUX writer bakes a single
@@ -1442,22 +1288,20 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
         }
     }
 
-    // Follower rows send nothing over fabric, so they do not connect to the MUX at all: the MUX
-    // config allocates channels only for FORWARDING rows (compact channel ids per direction
-    // half), and the freed L1 goes into deeper per-channel buffering (num_buffers_per_channel is
-    // scaled up by the client reduction). With dedup off every row forwards and this reduces to
-    // the original 1:1 layout.
+    // Follower rows send nothing over fabric, so they do not connect to the MUX at all: each MUX
+    // has channels only for the FORWARDING rows of its column and direction half, and the freed L1
+    // goes into deeper per-channel buffering (num_buffers_per_channel is scaled up by the client
+    // reduction). With dedup off every row forwards and this reduces to the original 1:1 layout.
     uint32_t fwd_rows_dir0 = 0;
     uint32_t fwd_rows_dir1 = 0;
-    std::vector<uint32_t> row_mux_channel(sdpa_grid.y, 0);
     for (uint32_t y = 0; y < sdpa_grid.y; ++y) {
         if (row_dedup_role[y] == 2) {
             continue;
         }
         if (y < num_workers_per_link) {
-            row_mux_channel[y] = fwd_rows_dir0++;
+            fwd_rows_dir0++;
         } else {
-            row_mux_channel[y] = fwd_rows_dir1++;
+            fwd_rows_dir1++;
         }
     }
     TT_FATAL(
@@ -1468,7 +1312,7 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
         fwd_rows_dir1);
     const uint32_t num_mux_clients_per_group = fwd_rows_dir0;
 
-    // ---- Fabric MUX config (needed for writer kernel CT args below) ----
+    // ---- Fabric MUXes (the runtime adds the MUX kernels and their L1) ----
     // Default: MUX cores are placed at the last x coordinate of the user grid.
     //   Backward MUX: first y (0) and last y (sdpa_grid.y - 1). Forward MUX: middle y - 1 and middle y.
     // Bottom-row experiment: MUX cores sit on the last ROW of the user grid, transposing the same
@@ -1486,72 +1330,63 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
         : mux_top_cluster ? std::vector<CoreCoord>{{fabric_mux_col, 2}, {fabric_mux_col, 3}}
                           : std::vector<CoreCoord>{{fabric_mux_col, mid - 1}, {fabric_mux_col, mid}};
 
-    const uint32_t num_mux_full_size_channels = num_mux_clients_per_group;
-    const uint32_t num_mux_header_only_channels = 0;
     // The caller's num_buffers_per_channel is calibrated for one channel per row; with follower
     // rows disconnected, redistribute the same L1 across the remaining channels.
     const uint32_t num_mux_buffers_per_channel =
         args.num_buffers_per_channel * num_workers_per_link / num_mux_clients_per_group;
-    const size_t mux_buffer_size_bytes = tt::tt_fabric::get_tt_fabric_channel_buffer_size_bytes(*mesh_device);
-    // The mux's map goes in program-local L1 (a circular buffer on the mux cores), so it stays clear of persistent
-    // L1 there; its addresses are offsets until the mux publishes the map's base.
-    auto mux_kernel_config = tt::tt_fabric::FabricMuxConfig(
-        *mesh_device,
-        num_mux_full_size_channels,
-        num_mux_header_only_channels,
+    TT_FATAL(
+        num_mux_buffers_per_channel <= std::numeric_limits<uint8_t>::max(),
+        "Exp ring joint SDPA fabric MUX needs {} buffers per channel, more than a MUX channel holds ({}).",
         num_mux_buffers_per_channel,
-        0,
-        mux_buffer_size_bytes,
-        /*base_l1_address=*/0);
+        std::numeric_limits<uint8_t>::max());
 
-    // ---- Fabric MUX cores ----
-    std::vector<CoreRange> mux_core_ranges;
-    mux_core_ranges.reserve(2 * args.num_links);
-    for (uint32_t link = 0; link < args.num_links; ++link) {
-        if (backward_coord.has_value()) {
-            mux_core_ranges.emplace_back(mux_backward_logical_cores[link]);
+    // One MUX per (direction, link): direction 0 is backward (top row half), 1 is forward (bottom row half).
+    // The link is the fabric writer column: column sdpa_grid.x-2 is link 0, column sdpa_grid.x-1 is link 1.
+    const std::array<std::optional<MeshCoordinate>, 2> direction_peer = {backward_coord, forward_coord};
+    const std::array<const std::vector<CoreCoord>*, 2> direction_mux_cores = {
+        &mux_backward_logical_cores, &mux_forward_logical_cores};
+    const auto mux_name = [](uint32_t direction, uint32_t link) {
+        return FabricMuxSpecName{fmt::format("mux_{}_{}", direction == 0 ? "bwd" : "fwd", link)};
+    };
+    // The fabric writer KernelSpec of the forwarding rows of `direction` on link `link`.
+    const auto mux_writer_name = [](uint32_t direction, uint32_t link) {
+        return KernelSpecName{fmt::format("writer_fabric_{}_{}", direction == 0 ? "bwd" : "fwd", link)};
+    };
+    // The client that terminates the MUX of `direction` on link `link`: the first forwarding row of the direction half
+    // in the link's column, as in the legacy op.
+    const auto termination_master_node = [&](uint32_t direction, uint32_t link) {
+        uint32_t row = direction * num_workers_per_link;
+        while (row + 1 < (direction + 1) * num_workers_per_link && row_dedup_role.at(row) == 2) {
+            row++;
         }
-        if (forward_coord.has_value()) {
-            mux_core_ranges.emplace_back(mux_forward_logical_cores[link]);
+        return CoreCoord{sdpa_grid.x - 2 + link, row};
+    };
+    const auto self_node_id = mesh_device->get_fabric_node_id(coord);
+    Group<FabricMuxSpec> fabric_muxes;
+    for (uint32_t direction = 0; direction < 2; ++direction) {
+        if (!direction_peer[direction].has_value()) {
+            continue;
+        }
+        const FabricTarget target =
+            fabric_target(*mesh_device, self_node_id, mesh_device->get_fabric_node_id(*direction_peer[direction]));
+        for (uint32_t link = 0; link < args.num_links; ++link) {
+            fabric_muxes.push_back(FabricMuxSpec{
+                .unique_id = mux_name(direction, link),
+                .node = direction_mux_cores[direction]->at(link),
+                .target = target,
+                .link = link,
+                .num_buffers_per_channel = static_cast<uint8_t>(num_mux_buffers_per_channel),
+                .version_specific_config =
+                    FabricMuxSpecV1Config{
+                        .termination_master =
+                            {
+                                .kernel = mux_writer_name(direction, link),
+                                .node = termination_master_node(direction, link),
+                            },
+                    },
+            });
         }
     }
-    CoreRangeSet mux_core_range_set(mux_core_ranges);
-    if (!mux_core_ranges.empty()) {
-        mux_kernel_config.place_in_program_local_l1(desc, mux_core_range_set);
-    }
-
-    // Convert std::map<string,string> defines to KernelDescriptor::Defines vector form.
-    KernelDescriptor::Defines kernel_defines(defines.begin(), defines.end());
-
-    // Build kernel descriptors locally so we can append per-core runtime args
-    // before pushing them into desc.kernels at the end. KernelDescriptor creation
-    // is deferred (just like the original CreateKernel calls were) until after chain
-    // construction, since the mcast_enabled compile-time arg is patched above.
-    KernelDescriptor reader_kernel{};
-    reader_kernel.kernel_source =
-        "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/exp_ring_joint_reader.cpp";
-    reader_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_kernel.core_ranges = CoreRangeSet(sdpa_grid_range);
-    reader_kernel.compile_time_args = reader_compile_time_args;
-    reader_kernel.defines = kernel_defines;
-    reader_kernel.config = ReaderConfigDescriptor{};
-
-    // Non-fabric writer: columns 0..(sdpa_grid.x-3)
-    // sdpa_grid.x-2 and sdpa_grid.x-1 are fabric MUX client columns
-    CoreRange sdpa_writer_range({0, 0}, {sdpa_grid.x - 3, sdpa_grid.y - 1});
-    KernelDescriptor writer_kernel{};
-    writer_kernel.kernel_source =
-        "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/exp_ring_joint_writer.cpp";
-    writer_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_kernel.core_ranges = CoreRangeSet(sdpa_writer_range);
-    writer_kernel.compile_time_args = writer_compile_time_args;
-    writer_kernel.defines = kernel_defines;
-    writer_kernel.config = WriterConfigDescriptor{};
-
-    // Fabric writer: columns sdpa_grid.x-2 and sdpa_grid.x-1 (backward and forward MUX clients)
-    CoreRange mux_writer_range({sdpa_grid.x - 2, 0}, {sdpa_grid.x - 1, sdpa_grid.y - 1});
-    auto writer_fabric_compile_time_args = writer_compile_time_args;
-    fabric_mux_connection_ct_args(num_mux_clients_per_group, mux_kernel_config, writer_fabric_compile_time_args);
 
     // All-gather CT args for the fabric writer (integrated K/V all-gather on MUX client columns)
     const uint32_t ag_page_size = input_tensor_k.mesh_buffer().page_size();
@@ -1560,27 +1395,39 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
     const uint32_t ag_packet_size_in_pages =
         std::min(static_cast<uint32_t>(ag_packet_size_bytes / ag_page_size), max_scatter_addresses);
 
-    writer_fabric_compile_time_args.push_back(ag_packet_size_in_pages);
-    writer_fabric_compile_time_args.push_back(ag_page_size);
-    TensorAccessorArgs(gathered_input_tensor_k.buffer()).append_to(writer_fabric_compile_time_args);
-    TensorAccessorArgs(gathered_input_tensor_v.buffer()).append_to(writer_fabric_compile_time_args);
+    // K/V tensor shape info for all-gather RT args
+    const auto& ag_input_shape = input_tensor_k.padded_shape();
+    const auto& ag_output_shape = gathered_input_tensor_k.padded_shape();
+    TT_ASSERT(!(ag_input_shape[3] % tt::constants::TILE_WIDTH));
+    TT_ASSERT(!(ag_output_shape[3] % tt::constants::TILE_WIDTH));
+    const uint32_t ag_output_Wt = ag_output_shape[3] / tt::constants::TILE_WIDTH;
+    const uint32_t ag_output_Ht = ag_output_shape[2] / tt::constants::TILE_HEIGHT;
 
-    auto writer_fabric_defines = defines;
-    writer_fabric_defines["USE_MUX"] = "1";
-    KernelDescriptor::Defines writer_fabric_kernel_defines(writer_fabric_defines.begin(), writer_fabric_defines.end());
-    KernelDescriptor writer_fabric_kernel{};
-    writer_fabric_kernel.kernel_source =
-        "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/exp_ring_joint_writer.cpp";
-    writer_fabric_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_fabric_kernel.compile_time_args = writer_fabric_compile_time_args;
-    writer_fabric_kernel.defines = writer_fabric_kernel_defines;
-    writer_fabric_kernel.config = WriterConfigDescriptor{};
-
-    // The fabric writer is one kernel per fabric MUX, on the forwarding rows of the MUX's link column and direction
-    // half, plus one follower kernel on the split-head dedup follower rows of both columns (they forward nothing).
-    // The kernel order is exp_ring_joint_sdpa_dynamic's.
+    // Fabric writer splits. The fabric writer is one kernel per fabric MUX, on the forwarding rows of the MUX's link
+    // column and direction half, plus one follower kernel on the split-head dedup follower rows of both columns (they
+    // forward nothing and bind no MUX). The non-fabric writer runs on columns 0..(sdpa_grid.x-3).
+    struct WriterSplit {
+        KernelSpecName name;
+        std::set<CoreRange> nodes;
+        std::optional<FabricMuxSpecName> mux;
+        // The link whose per-link semaphore the split binds as out_ready. The follower never reads out_ready, and
+        // binds link 0's.
+        uint32_t out_ready_link = 0;
+    };
     constexpr uint32_t kNumFabricMuxWriters = 4;
     constexpr uint32_t kFollowerWriter = kNumFabricMuxWriters;
+    std::array<WriterSplit, kNumFabricMuxWriters + 1> writer_splits;
+    for (uint32_t direction = 0; direction < 2; ++direction) {
+        for (uint32_t link = 0; link < 2; ++link) {
+            auto& split = writer_splits[(2 * direction) + link];
+            split.name = mux_writer_name(direction, link);
+            if (direction_peer[direction].has_value() && link < args.num_links) {
+                split.mux = mux_name(direction, link);
+            }
+            split.out_ready_link = link;
+        }
+    }
+    writer_splits[kFollowerWriter].name = KernelSpecName{"writer_fabric_follower"};
     const auto fabric_writer_of = [&](const CoreCoord& core) -> uint32_t {
         if (row_dedup_role.at(core.y) == 2) {
             return kFollowerWriter;
@@ -1589,78 +1436,345 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
         const uint32_t link = (core.x == sdpa_grid.x - 1) ? 1 : 0;
         return (2 * direction) + link;
     };
-    std::array<KernelDescriptor, kNumFabricMuxWriters + 1> writer_fabric_kernels;
-    writer_fabric_kernels.fill(writer_fabric_kernel);
-    std::array<std::set<CoreRange>, kNumFabricMuxWriters + 1> writer_fabric_cores;
+    // Fabric writer: columns sdpa_grid.x-2 and sdpa_grid.x-1 (backward and forward MUX clients)
     for (uint32_t y = 0; y < sdpa_grid.y; ++y) {
-        for (uint32_t x = mux_writer_range.start_coord.x; x <= mux_writer_range.end_coord.x; ++x) {
+        for (uint32_t x = sdpa_grid.x - 2; x < sdpa_grid.x; ++x) {
             const CoreCoord core = {x, y};
-            writer_fabric_cores.at(fabric_writer_of(core)).insert(CoreRange(core));
+            writer_splits.at(fabric_writer_of(core)).nodes.insert(CoreRange(core));
         }
     }
-    for (uint32_t i = 0; i < writer_fabric_kernels.size(); ++i) {
-        writer_fabric_kernels[i].core_ranges = CoreRangeSet(writer_fabric_cores[i]);
+    // Each MUX writer runs on exactly the clients that its MUX was sized for.
+    for (uint32_t i = 0; i < kNumFabricMuxWriters; ++i) {
+        const auto& split = writer_splits[i];
+        TT_FATAL(!split.nodes.empty(), "Fabric MUX writer {} has no node.", *split.name);
+        if (!split.mux.has_value()) {
+            continue;
+        }
+        const auto clients = corerange_to_cores(CoreRangeSet(split.nodes));
+        TT_FATAL(
+            clients.size() == num_mux_clients_per_group,
+            "Fabric MUX writer {} has {} clients, but its MUX expects {}.",
+            *split.name,
+            clients.size(),
+            num_mux_clients_per_group);
     }
 
-    KernelDescriptor compute_kernel{};
-    compute_kernel.kernel_source =
-        "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/exp_ring_joint_sdpa.cpp";
-    compute_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_kernel.core_ranges = CoreRangeSet(sdpa_grid_range);
-    compute_kernel.compile_time_args = compute_compile_time_args;
-    compute_kernel.defines = kernel_defines;
-    compute_kernel.config = ComputeConfigDescriptor{
-        .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en,
-        .dst_full_sync_en = dst_full_sync_en,
-        .math_approx_mode = math_approx_mode,
+    // Live-length tensor for all three kernels -- each derives chunk-skip counts from it and
+    // the credit/gate protocol requires they agree.
+    KernelSpec::CompilerOptions::Defines kernel_defines(defines);
+    auto writer_fabric_defines = defines;
+    writer_fabric_defines["USE_MUX"] = "1";
+
+    // Reader: Q/K/V and the gathered K/V into compute's buffers and the fabric writer's views, plus the
+    // store-and-forward chains.
+    KernelSpec reader{
+        .unique_id = READER,
+        .source = "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/exp_ring_joint_reader.cpp",
+        .compiler_options = {.defines = kernel_defines},
+        .dfb_bindings =
+            {
+                dfb_binding(Q_IN, DFBEndpointType::PRODUCER),
+                dfb_binding(K_IN, DFBEndpointType::PRODUCER),
+                dfb_binding(V_IN, DFBEndpointType::PRODUCER),
+                dfb_binding(K_WRITER_IN, DFBEndpointType::PRODUCER),
+                dfb_binding(V_WRITER_IN, DFBEndpointType::PRODUCER),
+            },
+        .semaphore_bindings =
+            {
+                SemaphoreBinding{.semaphore_spec_name = SENDER_SEM, .accessor_name = *SENDER_SEM},
+                SemaphoreBinding{.semaphore_spec_name = RECEIVER_SEM, .accessor_name = *RECEIVER_SEM},
+                SemaphoreBinding{.semaphore_spec_name = VALID_SEM, .accessor_name = *VALID_SEM},
+                SemaphoreBinding{.semaphore_spec_name = RECEIVER_B_SEM, .accessor_name = *RECEIVER_B_SEM},
+                SemaphoreBinding{.semaphore_spec_name = SENDER_V_SEM, .accessor_name = *SENDER_V_SEM},
+                SemaphoreBinding{.semaphore_spec_name = BUDDY_GATE_SEM, .accessor_name = *BUDDY_GATE_SEM},
+            },
+        .tensor_bindings =
+            {
+                tensor_binding(INPUT_Q),
+                tensor_binding(INPUT_K),
+                tensor_binding(INPUT_V),
+                tensor_binding(GATHERED_K),
+                tensor_binding(GATHERED_V),
+                tensor_binding(JOINT_Q),
+                tensor_binding(JOINT_K),
+                tensor_binding(JOINT_V),
+            },
+        .global_semaphore_bindings =
+            {
+                GlobalSemaphoreBinding{
+                    .global_semaphore_parameter_name = LINK_SEMAPHORES[0],
+                    .accessor_name = *LINK_SEMAPHORES[0],
+                },
+                GlobalSemaphoreBinding{
+                    .global_semaphore_parameter_name = LINK_SEMAPHORES[1],
+                    .accessor_name = *LINK_SEMAPHORES[1],
+                },
+            },
+        .compile_time_args =
+            {
+                {"B", B},
+                {"NH", NH},
+                {"DHt", DHt},
+                {"Sq_chunk_t", Sq_chunk_t},
+                {"Sk_chunk_t", Sk_chunk_t},
+                {"local_padded_Nt", local_padded_Nt},
+                {"padded_Nt", padded_Nt},
+                {"logical_n_ct", static_cast<uint32_t>(args.logical_n)},
+                {"logical_nt_ct", logical_nt},
+                {"Lt", Lt},
+                {"L", L},
+                {"num_local_q_chunks", num_local_q_chunks},
+                {"num_local_k_chunks", num_local_k_chunks},
+                {"num_joint_k_chunks", num_joint_k_chunks},
+                {"num_q_chunks", num_q_chunks},
+                {"ring_size_ct", args.ring_size},
+                {"qk_subblock_h", qk_out_subblock_h},
+                {"mcast_enabled", mcast_enabled},
+                {"stream_q", stream_q},
+                // Trace-safe logical_n: presence flag.
+                {"has_logical_n_tensor", has_logical_n_tensor},
+            },
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names =
+                    {
+                        "q_base",          "q_stride",        "q_count",          "is_chain_participant",
+                        "is_injector",     "is_sink",         "prev_physical_x",  "prev_physical_y",
+                        "next_physical_x", "next_physical_y", "mcast_num_dests",  "mcast_sender_wait",
+                        "is_mux_writer",   "num_links",       "ring_size",        "ring_index",
+                        "direction",       "dedup_role",      "buddy_injector_x", "buddy_injector_y",
+                    },
+            },
+        .hw_config = create_reader_datamovement_config(),
     };
-
-    // Live-length tensor address for all three kernels -- each derives chunk-skip counts from it and
-    // the credit/gate protocol requires they agree. Buffer* (not ->address()) so a cache hit re-patches it.
     if (has_logical_n_tensor) {
-        auto* logical_n_buffer = tensor_args.logical_n_tensor->buffer();
-        const auto logical_n_common_args = [&]() {
-            KernelDescriptor::RTArgList args_list;
-            args_list.push_back(logical_n_buffer);
-            return args_list;
-        };
-        reader_kernel.emplace_common_runtime_args(logical_n_common_args());
-        writer_kernel.emplace_common_runtime_args(logical_n_common_args());
-        for (auto& kernel : writer_fabric_kernels) {
-            kernel.emplace_common_runtime_args(logical_n_common_args());
+        reader.dfb_bindings.push_back(dfb_binding(DERIVED, DFBEndpointType::PRODUCER));
+        reader.tensor_bindings.push_back(tensor_binding(LOGICAL_N));
+    }
+
+    // Non-fabric writer: columns 0..(sdpa_grid.x-3)
+    // sdpa_grid.x-2 and sdpa_grid.x-1 are fabric MUX client columns
+    CoreRange sdpa_writer_range({0, 0}, {sdpa_grid.x - 3, sdpa_grid.y - 1});
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .source = "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/exp_ring_joint_writer.cpp",
+        .compiler_options = {.defines = kernel_defines},
+        .dfb_bindings =
+            {
+                dfb_binding(SCALE_IN, DFBEndpointType::PRODUCER),
+                dfb_binding(IDENTITY_SCALE_IN, DFBEndpointType::PRODUCER),
+                dfb_binding(COL_IDENTITY, DFBEndpointType::PRODUCER),
+                dfb_binding(OUT, DFBEndpointType::CONSUMER),
+                // Drained by the fabric writer only; every writer builds the views.
+                dfb_binding(K_WRITER_IN, DFBEndpointType::CONSUMER),
+                dfb_binding(V_WRITER_IN, DFBEndpointType::CONSUMER),
+            },
+        .tensor_bindings =
+            {
+                tensor_binding(OUTPUT),
+                // Zero-seq when no joint; unused at runtime (L=0 => no joint writes).
+                tensor_binding(JOINT_OUTPUT),
+            },
+        .compile_time_args =
+            {
+                {"B", B},
+                {"NH", NH},
+                {"DHt", DHt},
+                {"Sq_chunk_t", Sq_chunk_t},
+                {"Sk_chunk_t", Sk_chunk_t},
+                {"local_padded_Nt", local_padded_Nt},
+                {"logical_n_ct", static_cast<uint32_t>(args.logical_n)},
+                {"logical_nt_ct", logical_nt},
+                {"Lt", Lt},
+                {"L", L},
+                {"num_local_q_chunks", num_local_q_chunks},
+                {"num_local_k_chunks", num_local_k_chunks},
+                {"num_joint_k_chunks", num_joint_k_chunks},
+                {"num_q_chunks", num_q_chunks},
+                {"identity_scalar_packed", packed_identity_scalar},
+                {"scale_val", scale_packed},
+                {"ring_size_ct", args.ring_size},
+                {"global_n_partial_col", global_n_partial_col},
+                {"joint_l_partial_col", joint_l_partial_col},
+                {"out_subblock_h", static_cast<uint32_t>(out_out_subblock_h)},
+                {"has_logical_n_tensor", has_logical_n_tensor},
+            },
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names =
+                    {
+                        "q_base",
+                        "q_stride",
+                        "q_count",
+                        "ring_size",
+                        "ring_index",
+                        "direction",
+                    },
+            },
+        .hw_config = create_writer_datamovement_config(),
+    };
+    if (needs_lightweight_mask) {
+        writer.dfb_bindings.push_back(dfb_binding(MASK_IN, DFBEndpointType::PRODUCER));
+    }
+    if (has_logical_n_tensor) {
+        writer.tensor_bindings.push_back(tensor_binding(LOGICAL_N));
+    }
+
+    // Fabric writer splits: the non-fabric writer plus the integrated K/V all-gather on the MUX client columns.
+    Group<KernelSpec> fabric_writers;
+    for (const auto& split : writer_splits) {
+        if (split.nodes.empty()) {
+            continue;
+        }
+        KernelSpec fabric_writer = writer;
+        fabric_writer.unique_id = split.name;
+        fabric_writer.compiler_options.defines = KernelSpec::CompilerOptions::Defines(writer_fabric_defines);
+        fabric_writer.tensor_bindings.push_back(tensor_binding(GATHERED_K));
+        fabric_writer.tensor_bindings.push_back(tensor_binding(GATHERED_V));
+        fabric_writer.global_semaphore_bindings.push_back(GlobalSemaphoreBinding{
+            .global_semaphore_parameter_name = LINK_SEMAPHORES.at(split.out_ready_link),
+            .accessor_name = "out_ready",
+        });
+        fabric_writer.compile_time_args.emplace("ag_packet_size_in_pages", ag_packet_size_in_pages);
+        fabric_writer.compile_time_args.emplace("ag_page_size", ag_page_size);
+        for (const char* name : {
+                 "injector_noc_x",
+                 "injector_noc_y",
+                 "num_muxes_in_direction",
+                 "my_mux_index",
+                 "ag_output_Wt",
+                 "ag_output_Ht",
+                 "dedup_skip_forward",
+             }) {
+            fabric_writer.runtime_arg_schema.runtime_arg_names.push_back(name);
+        }
+        if (split.mux.has_value()) {
+            fabric_writer.advanced_options.fabric_mux_bindings.push_back(FabricMuxBinding{
+                .fabric_mux_spec_name = *split.mux,
+                .accessor_name = "mux",
+            });
+        }
+        fabric_writers.push_back(std::move(fabric_writer));
+    }
+
+    auto compute_hw_config = to_compute_hardware_config(args.compute_kernel_config);
+    KernelSpec compute{
+        .unique_id = COMPUTE,
+        .source = "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/exp_ring_joint_sdpa.cpp",
+        .compiler_options = {.defines = kernel_defines, .opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {
+                dfb_binding(Q_IN, DFBEndpointType::CONSUMER),
+                dfb_binding(K_IN, DFBEndpointType::CONSUMER),
+                dfb_binding(V_IN, DFBEndpointType::CONSUMER),
+                dfb_binding(SCALE_IN, DFBEndpointType::CONSUMER),
+                dfb_binding(IDENTITY_SCALE_IN, DFBEndpointType::CONSUMER),
+                dfb_binding(COL_IDENTITY, DFBEndpointType::CONSUMER),
+                dfb_binding(OUT, DFBEndpointType::PRODUCER),
+            },
+        // Streaming-only compute kernel: NH and the classic matmul block params (in0_block_w,
+        // num_subblocks, num_blocks) are not consumed — only the subblock shapes are.
+        .compile_time_args =
+            {
+                {"DHt", DHt},
+                {"Sq_chunk_t", Sq_chunk_t},
+                {"Sk_chunk_t", Sk_chunk_t},
+                {"local_padded_N", local_padded_N},
+                {"local_padded_Nt", local_padded_Nt},
+                {"logical_n_ct", static_cast<uint32_t>(args.logical_n)},
+                {"logical_nt_ct", logical_nt},
+                {"Lt", Lt},
+                {"L", L},
+                {"num_local_k_chunks", num_local_k_chunks},
+                {"num_joint_k_chunks", num_joint_k_chunks},
+                {"ring_size_ct", args.ring_size},
+                {"qk_subblock_w", qk_out_subblock_w},
+                {"qk_subblock_h", qk_out_subblock_h},
+                {"out_subblock_w", out_out_subblock_w},
+                {"out_subblock_h", out_out_subblock_h},
+                {"scale_fp32", scale_packed},
+                {"use_streaming_compute", use_streaming_compute},
+                {"global_n_partial_col", global_n_partial_col},
+                {"joint_l_partial_col", joint_l_partial_col},
+                {"stream_q", stream_q},
+                // Single-pass programs keep the original persist-in-scratch accumulator path: the L1
+                // state FIFO only earns its per-iteration entry/exit cost (redirected packs + a dual
+                // max write) when several head-passes share a core. The 1-pass shapes are gated by
+                // utilization-band perf tests calibrated on the scratch path.
+                {"use_state_fifo", num_passes > 1},
+                // Trace-safe logical_n: compute reads the live values from the reader's derived buffer.
+                {"has_logical_n_tensor", has_logical_n_tensor},
+            },
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names =
+                    {
+                        "q_base",
+                        "q_stride",
+                        "q_count",
+                        "ring_size",
+                        "ring_index",
+                        "direction",
+                    },
+            },
+        .hw_config = compute_hw_config,
+    };
+    // Compute's own scratch and state buffers: it both fills and drains each of them.
+    std::vector<DFBSpecName> compute_self_loops = {
+        MAX_IN,
+        PREV_OUT,
+        SUM_OUT,
+        SIGNAL,
+        MAX_OUT,
+        QK_IM,
+        OUT_IM_A,
+        OUT_IM_B,
+        MAX_A,
+        MAX_B,
+        SUM_A,
+        SUM_B,
+        EXP_MAX_DIFF};
+    if (use_streaming_compute) {
+        compute_self_loops.push_back(RECIP_SCRATCH);
+        compute_self_loops.push_back(SUM_IN);
+    }
+    for (const auto& dfb : compute_self_loops) {
+        compute.dfb_bindings.push_back(dfb_binding(dfb, DFBEndpointType::PRODUCER));
+        compute.dfb_bindings.push_back(dfb_binding(dfb, DFBEndpointType::CONSUMER));
+    }
+    if (needs_lightweight_mask) {
+        compute.dfb_bindings.push_back(dfb_binding(MASK_IN, DFBEndpointType::CONSUMER));
+    }
+    if (has_logical_n_tensor) {
+        compute.dfb_bindings.push_back(dfb_binding(DERIVED, DFBEndpointType::CONSUMER));
+    }
+
+    Group<WorkUnitSpec> work_units;
+    work_units.push_back(WorkUnitSpec{
+        .name = *WRITER,
+        .kernels = {READER, WRITER, COMPUTE},
+        .target_nodes = CoreRangeSet(sdpa_writer_range),
+    });
+    for (const auto& split : writer_splits) {
+        if (split.nodes.empty()) {
+            continue;
+        }
+        work_units.push_back(WorkUnitSpec{
+            .name = *split.name,
+            .kernels = {READER, split.name, COMPUTE},
+            .target_nodes = CoreRangeSet(split.nodes),
+        });
+    }
+
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
+    std::map<uint32_t, KernelRunArgs> fabric_writer_run_args;
+    for (uint32_t i = 0; i < writer_splits.size(); ++i) {
+        if (!writer_splits[i].nodes.empty()) {
+            fabric_writer_run_args.emplace(i, KernelRunArgs{.kernel = writer_splits[i].name});
         }
     }
-
-    // Build backward and forward termination master core sets (1 per link per direction)
-    // Backward masters: row 0 of both MUX client columns (top half = backward direction).
-    // Forward masters:  row num_workers_per_link of both MUX client columns (bottom half = forward).
-    // Link is determined by column: col sdpa_grid.x-2 = link 0, col sdpa_grid.x-1 = link 1.
-    std::vector<CoreCoord> ag_backward_master_cores, ag_forward_master_cores;
-    std::set<CoreRange> ag_backward_master_ranges, ag_forward_master_ranges;
-    for (uint32_t col_offset = 0; col_offset < 2; ++col_offset) {
-        CoreCoord bwd_master = {sdpa_grid.x - 2 + col_offset, 0};
-        CoreCoord fwd_master = {sdpa_grid.x - 2 + col_offset, num_workers_per_link};
-        ag_backward_master_cores.push_back(bwd_master);
-        ag_forward_master_cores.push_back(fwd_master);
-        ag_backward_master_ranges.insert(CoreRange(bwd_master));
-        ag_forward_master_ranges.insert(CoreRange(fwd_master));
-    }
-
-    // Pass the full direction-half range across both MUX client columns so that
-    // any AG sync semaphores would be allocated on ALL workers in each direction group.
-    // This ensures every core (both term-masters and non-masters) has the same number of
-    // semaphores allocated before fabric_mux_connection_rt_args runs, keeping
-    // termination_sync IDs consistent.
-    CoreRange all_backward_clients({sdpa_grid.x - 2, 0}, {sdpa_grid.x - 1, num_workers_per_link - 1});
-    CoreRange all_forward_clients({sdpa_grid.x - 2, num_workers_per_link}, {sdpa_grid.x - 1, sdpa_grid.y - 1});
-    // K/V tensor shape info for all-gather RT args
-    const auto& ag_input_shape = input_tensor_k.padded_shape();
-    const auto& ag_output_shape = gathered_input_tensor_k.padded_shape();
-    TT_ASSERT(!(ag_input_shape[3] % tt::constants::TILE_WIDTH));
-    TT_ASSERT(!(ag_output_shape[3] % tt::constants::TILE_WIDTH));
-    const uint32_t ag_output_Wt = ag_output_shape[3] / tt::constants::TILE_WIDTH;
-    const uint32_t ag_output_Ht = ag_output_shape[2] / tt::constants::TILE_HEIGHT;
 
     // Set reader rt args
     for (uint32_t i = 0; i < num_sdpa_cores; ++i) {
@@ -1677,19 +1791,7 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
         log_debug(tt::LogOp, "x={},y={}", core.x, core.y);
         log_debug(tt::LogOp, "q_base={}, q_stride={}, q_count={}", work.q_base, work.q_stride, work.q_count);
 
-        KernelDescriptor::RTArgList reader_args;
-        reader_args.push_back(q_buf);
-        reader_args.push_back(k_buf);
-        reader_args.push_back(v_buf);
-        reader_args.push_back(gathered_k_buf);
-        reader_args.push_back(gathered_v_buf);
-        reader_args.push_back(joint_q_buf);
-        reader_args.push_back(joint_k_buf);
-        reader_args.push_back(joint_v_buf);
-        reader_args.push_back(work.q_base);
-        reader_args.push_back(work.q_stride);
-        reader_args.push_back(work.q_count);
-        // Append chain runtime args for store-and-forward
+        // Chain runtime args for store-and-forward
         const auto& chain = core_chain_info.at(i);
 
         log_debug(
@@ -1706,19 +1808,9 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
             chain.is_injector,
             chain.is_sink);
 
-        reader_args.push_back(static_cast<uint32_t>(chain.participates));
-        reader_args.push_back(static_cast<uint32_t>(chain.is_injector));
-        reader_args.push_back(static_cast<uint32_t>(chain.is_sink));
-        reader_args.push_back(static_cast<uint32_t>(chain.prev_physical.x));
-        reader_args.push_back(static_cast<uint32_t>(chain.prev_physical.y));
-        reader_args.push_back(static_cast<uint32_t>(chain.next_physical.x));
-        reader_args.push_back(static_cast<uint32_t>(chain.next_physical.y));
-        reader_args.push_back(chain.mcast_num_dests);
-        reader_args.push_back(chain.mcast_sender_wait);
-
         // Determine if this core's writer has a valid MUX connection (for reader-side forwarding).
         // Split-head dedup follower rows forward nothing, so their clients do not connect and
-        // their readers do not feed c_14/c_15 at all.
+        // their readers do not feed the fabric writer views (k_writer_in / v_writer_in) at all.
         const bool row_forwards = row_dedup_role.at(core.y) != 2;
         const bool is_mux_writer = (core.x >= sdpa_grid.x - 2);
         bool is_mux_writer_valid = false;
@@ -1733,322 +1825,186 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
                 is_mux_writer_valid = valid;
             }
         }
-        reader_args.push_back(static_cast<uint32_t>(is_mux_writer_valid));
-
-        // Per-link semaphore addresses for chunk-level sync. These occupy per-core reader slots
-        // exp_ring_joint_sdpa_dynamic::kReaderSemaphoreArgBase .. +num_links-1. They are hash-excluded, so
-        // they are baked here for the cache-miss build and re-applied every dispatch by
-        // ExpRingJointSDPAMeshWorkloadFactory::override_runtime_arguments(), which asserts the total
-        // per-core count: adding or removing an arg fails loudly, a count-preserving reorder does not.
-        reader_args.push_back(args.num_links);
-        for (uint32_t lnk = 0; lnk < args.num_links; ++lnk) {
-            reader_args.push_back(static_cast<uint32_t>(
-                args.semaphore[lnk]
-                    .address()));  // smuggled-rta-ok: hash-excluded global-semaphore address, re-applied every dispatch
-                                   // via ExpRingJointSDPAMeshWorkloadFactory::override_runtime_arguments
-        }
-
-        // Inject fused-op synchronization RT args: ring_size, ring_index, direction (3 values)
-        reader_args.push_back(static_cast<uint32_t>(args.ring_size));
-        reader_args.push_back(device_index);
-        reader_args.push_back(direction);
-
-        // Split-head forwarding dedup descriptor (meaningful on injector cores only).
-        reader_args.push_back(row_dedup_role.at(core.y));
-        reader_args.push_back(static_cast<uint32_t>(row_buddy_injector.at(core.y).x));
-        reader_args.push_back(static_cast<uint32_t>(row_buddy_injector.at(core.y).y));
-
-        reader_kernel.emplace_runtime_args(core, reader_args);
+        // The per-link GlobalSemaphores for chunk-level sync are bindings of the program.
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            core,
+            {
+                {"q_base", work.q_base},
+                {"q_stride", work.q_stride},
+                {"q_count", work.q_count},
+                {"is_chain_participant", chain.participates},
+                {"is_injector", chain.is_injector},
+                {"is_sink", chain.is_sink},
+                {"prev_physical_x", static_cast<uint32_t>(chain.prev_physical.x)},
+                {"prev_physical_y", static_cast<uint32_t>(chain.prev_physical.y)},
+                {"next_physical_x", static_cast<uint32_t>(chain.next_physical.x)},
+                {"next_physical_y", static_cast<uint32_t>(chain.next_physical.y)},
+                {"mcast_num_dests", chain.mcast_num_dests},
+                {"mcast_sender_wait", chain.mcast_sender_wait},
+                {"is_mux_writer", is_mux_writer_valid},
+                {"num_links", args.num_links},
+                // Fused-op synchronization: ring_size, ring_index, direction
+                {"ring_size", static_cast<uint32_t>(args.ring_size)},
+                {"ring_index", device_index},
+                {"direction", direction},
+                // Split-head forwarding dedup descriptor (meaningful on injector cores only).
+                {"dedup_role", row_dedup_role.at(core.y)},
+                {"buddy_injector_x", static_cast<uint32_t>(row_buddy_injector.at(core.y).x)},
+                {"buddy_injector_y", static_cast<uint32_t>(row_buddy_injector.at(core.y).y)},
+            });
 
         // Writer args
-        KernelDescriptor::RTArgList writer_args;
-        writer_args.push_back(out_buf);
-        // Zero-seq when no joint; address unused at runtime (L=0 => no joint writes).
-        writer_args.push_back(joint_out_buf);
-        writer_args.push_back(work.q_base);
-        writer_args.push_back(work.q_stride);
-        writer_args.push_back(work.q_count);
-        writer_args.push_back(static_cast<uint32_t>(args.ring_size));
-        writer_args.push_back(device_index);
-        writer_args.push_back(direction);
+        KernelRunArgs& this_writer_run_args =
+            is_mux_writer ? fabric_writer_run_args.at(fabric_writer_of(core)) : writer_run_args;
+        AddRuntimeArgsForNode(
+            this_writer_run_args.runtime_arg_values,
+            core,
+            {
+                {"q_base", work.q_base},
+                {"q_stride", work.q_stride},
+                {"q_count", work.q_count},
+                {"ring_size", static_cast<uint32_t>(args.ring_size)},
+                {"ring_index", device_index},
+                {"direction", direction},
+            });
 
         if (is_mux_writer) {
             // Direction is determined by row half: top half = backward, bottom half = forward.
             // Link is determined by column: col sdpa_grid.x-2 = link 0, col sdpa_grid.x-1 = link 1.
-            const uint32_t half_within_col = core.y / num_workers_per_link;
-            const bool is_backward = (half_within_col == 0);
             const uint32_t link = (core.x == sdpa_grid.x - 1) ? 1 : 0;
-            // Compact channel id among the direction half's FORWARDING rows (followers do not
-            // connect and hold no channel). Term master = channel 0 of the group; with dedup off
-            // this is the original worker_idx layout (row 0 of each half).
-            const uint32_t worker_idx = row_mux_channel.at(core.y);
-            const bool is_term_master = row_forwards && (worker_idx == 0);
-            // First forwarding row of this direction half hosts the termination master.
-            uint32_t term_master_row = half_within_col * num_workers_per_link;
-            while (term_master_row + 1 < (half_within_col + 1) * num_workers_per_link &&
-                   row_dedup_role.at(term_master_row) == 2) {
-                term_master_row++;
-            }
-            const CoreCoord termination_master_logical = {core.x, term_master_row};
 
-            const bool link_in_range = (link < args.num_links) && (link < mux_backward_logical_cores.size()) &&
-                                       (link < mux_forward_logical_cores.size());
-            // fabric_mux_connection_rt_args appends to a std::vector<uint32_t>; collect mux args
-            // separately and then merge into the RTArgList so BufferBinding entries above are preserved.
-            std::vector<uint32_t> mux_writer_args;
-            mux_writer_args.reserve(kFabricMuxConnectionRtArgCount);
-            if (link_in_range) {
-                const CoreCoord& mux_core =
-                    is_backward ? mux_backward_logical_cores[link] : mux_forward_logical_cores[link];
-                const bool valid =
-                    row_forwards && (is_backward ? backward_coord.has_value() : forward_coord.has_value());
-                fabric_mux_connection_rt_args(
-                    valid,
-                    is_term_master,
-                    mux_core,
-                    worker_idx,
-                    core,
-                    mux_kernel_config,
-                    desc,
-                    termination_master_logical,
-                    *device,
-                    mux_writer_args);
-            } else {
-                // link index out of range or invalid direction — append a disconnected MUX connection
-                // Still need valid semaphore IDs for the 5 semaphore fields
-                mux_writer_args.push_back(0);                                        // mux_connection_valid = false
-                mux_writer_args.push_back(0);                                        // is_termination_master
-                mux_writer_args.push_back(0);                                        // mux_x
-                mux_writer_args.push_back(0);                                        // mux_y
-                mux_writer_args.push_back(0);                                        // channel_base_address
-                mux_writer_args.push_back(0);                                        // connection_info_address
-                mux_writer_args.push_back(0);                                        // connection_handshake_address
-                mux_writer_args.push_back(0);                                        // flow_control_address
-                mux_writer_args.push_back(0);                                        // buffer_index_address
-                mux_writer_args.push_back(0);                                        // channel_credits_stream_id
-                mux_writer_args.push_back(allocate_per_core_semaphore(desc, core));  // termination_sync
-                mux_writer_args.push_back(allocate_per_core_semaphore(desc, core));  // local_fabric_mux_status
-                mux_writer_args.push_back(allocate_per_core_semaphore(desc, core));  // local_flow_control
-                mux_writer_args.push_back(allocate_per_core_semaphore(desc, core));  // local_teardown
-                mux_writer_args.push_back(allocate_per_core_semaphore(desc, core));  // local_buffer_index
-                mux_writer_args.push_back(0);                                        // termination_master_noc_x
-                mux_writer_args.push_back(0);                                        // termination_master_noc_y
-            }
-            writer_args.append(mux_writer_args);
-
-            // MUX writer RT args: out_ready_sem, injector coords, AG params, forwarding dedup flag.
-            if (link_in_range) {
-                // out_ready_sem_addr occupies per-core fabric-writer slot
-                // exp_ring_joint_sdpa_dynamic::kWriterFabricOutReadySemArg. It is a hash-excluded
-                // global-semaphore address, so it is baked here for the cache-miss build and re-applied
-                // every dispatch by ExpRingJointSDPAMeshWorkloadFactory::override_runtime_arguments(),
-                // which asserts the per-core count: an added/removed arg fails loudly, a reorder does not.
-                const uint32_t out_ready_sem_addr = args.semaphore[link].address();
-                writer_args.push_back(
-                    out_ready_sem_addr);  // smuggled-rta-ok: hash-excluded global-semaphore address, re-applied every
-                                          // dispatch via
-                                          // ExpRingJointSDPAMeshWorkloadFactory::override_runtime_arguments
-
-                // The injector this MUX writer signals is its own row's injector: all passes of a
-                // row share one injector, and this atomic-inc destination is baked once for the
-                // whole op. A participating row without an injector is a host bug, not a runtime
-                // condition, so fail loudly instead of signaling core (0,0).
-                const auto& row_injector = injector_physical_by_row.at(core.y);
-                TT_FATAL(
-                    row_injector.has_value(),
-                    "MUX writer core ({},{}) has no injector for row {}: chain construction is inconsistent.",
-                    core.x,
-                    core.y,
-                    core.y);
-                const CoreCoord injector_physical = row_injector.value();
-                writer_args.push_back(static_cast<uint32_t>(injector_physical.x));
-                writer_args.push_back(static_cast<uint32_t>(injector_physical.y));
-                writer_args.push_back(args.num_links);  // num_muxes_in_direction
-                writer_args.push_back(link);            // my_mux_index
-                writer_args.push_back(ag_output_Wt);
-                writer_args.push_back(ag_output_Ht);
-                writer_args.push_back(gathered_k_buf);
-                writer_args.push_back(gathered_v_buf);
-                // Split-head forwarding dedup: follower rows' clients skip fabric data + semincs
-                // (the leader row of the pair sends byte-identical packets).
-                writer_args.push_back(row_dedup_role.at(core.y) == 2 ? 1u : 0u);
-            }
-            writer_fabric_kernels.at(fabric_writer_of(core)).emplace_runtime_args(core, writer_args);
-        } else {
-            writer_kernel.emplace_runtime_args(core, writer_args);
+            // MUX writer RT args: injector coords, AG params, forwarding dedup flag. The out_ready
+            // semaphore is the binding of this core's writer split.
+            // The injector this MUX writer signals is its own row's injector: all passes of a
+            // row share one injector, and this atomic-inc destination is baked once for the
+            // whole op. A participating row without an injector is a host bug, not a runtime
+            // condition, so fail loudly instead of signaling core (0,0).
+            const auto& row_injector = injector_physical_by_row.at(core.y);
+            TT_FATAL(
+                row_injector.has_value(),
+                "MUX writer core ({},{}) has no injector for row {}: chain construction is inconsistent.",
+                core.x,
+                core.y,
+                core.y);
+            const CoreCoord injector_physical = row_injector.value();
+            AddRuntimeArgsForNode(
+                this_writer_run_args.runtime_arg_values,
+                core,
+                {
+                    {"injector_noc_x", static_cast<uint32_t>(injector_physical.x)},
+                    {"injector_noc_y", static_cast<uint32_t>(injector_physical.y)},
+                    {"num_muxes_in_direction", args.num_links},
+                    {"my_mux_index", link},
+                    {"ag_output_Wt", ag_output_Wt},
+                    {"ag_output_Ht", ag_output_Ht},
+                    // Split-head forwarding dedup: follower rows' clients skip fabric data + semincs
+                    // (the leader row of the pair sends byte-identical packets).
+                    {"dedup_skip_forward", row_dedup_role.at(core.y) == 2 ? 1u : 0u},
+                });
         }
 
         // Compute args
-        KernelDescriptor::RTArgList compute_args;
-        compute_args.push_back(work.q_base);
-        compute_args.push_back(work.q_stride);
-        compute_args.push_back(work.q_count);
-        compute_args.push_back(static_cast<uint32_t>(args.ring_size));
-        compute_args.push_back(device_index);
-        compute_args.push_back(direction);
-        compute_kernel.emplace_runtime_args(core, compute_args);
+        AddRuntimeArgsForNode(
+            compute_run_args.runtime_arg_values,
+            core,
+            {
+                {"q_base", work.q_base},
+                {"q_stride", work.q_stride},
+                {"q_count", work.q_count},
+                {"ring_size", static_cast<uint32_t>(args.ring_size)},
+                {"ring_index", device_index},
+                {"direction", direction},
+            });
     }
 
-    // Push the SDPA kernels into desc before building the fabric MUX kernel so its
-    // index is deterministic (kernels 0/1/2 = reader/writer/compute, 3..6 = the fabric-MUX writers).
-    desc.kernels.push_back(std::move(reader_kernel));
-    desc.kernels.push_back(std::move(writer_kernel));
-    desc.kernels.push_back(std::move(compute_kernel));
-    for (uint32_t i = 0; i < kNumFabricMuxWriters; ++i) {
-        TT_FATAL(!writer_fabric_cores[i].empty(), "Fabric MUX writer {} has no core.", i);
-        desc.kernels.push_back(std::move(writer_fabric_kernels[i]));
+    Group<KernelSpec> kernels;
+    kernels.push_back(std::move(reader));
+    kernels.push_back(std::move(writer));
+    for (auto& fabric_writer : fabric_writers) {
+        kernels.push_back(std::move(fabric_writer));
+    }
+    kernels.push_back(std::move(compute));
+
+    Group<TensorParameter> tensor_parameters = {
+        TensorParameter{.unique_id = INPUT_Q, .spec = input_tensor_q.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = INPUT_K, .spec = input_tensor_k.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = INPUT_V, .spec = input_tensor_v.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = GATHERED_K, .spec = gathered_input_tensor_k.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = GATHERED_V, .spec = gathered_input_tensor_v.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = JOINT_Q, .spec = joint_tensor_q.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = JOINT_K, .spec = joint_tensor_k.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = JOINT_V, .spec = joint_tensor_v.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = OUTPUT, .spec = output_tensor.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = JOINT_OUTPUT, .spec = joint_output_tensor.mesh_tensor().tensor_spec()},
+    };
+    if (has_logical_n_tensor) {
+        tensor_parameters.push_back(
+            TensorParameter{.unique_id = LOGICAL_N, .spec = tensor_args.logical_n_tensor->mesh_tensor().tensor_spec()});
     }
 
-    // ---- Fabric MUX kernel ----
-    if (!mux_core_ranges.empty()) {
-        KernelDescriptor mux_kernel{};
-        mux_kernel.kernel_source = "tt_metal/fabric/impl/kernels/tt_fabric_mux.cpp";
-        mux_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        mux_kernel.core_ranges = mux_core_range_set;
-        mux_kernel.compile_time_args = mux_kernel_config.get_fabric_mux_compile_time_args();
-        mux_kernel.opt_level = tt::tt_metal::KernelBuildOptLevel::O3;
-        mux_kernel.config = DataMovementConfigDescriptor{
-            .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt::tt_metal::NOC::RISCV_0_default,
-        };
+    ProgramSpec spec{
+        .name = "exp_ring_joint_sdpa",
+        .kernels = std::move(kernels),
+        .dataflow_buffers = std::move(dataflow_buffers),
+        .semaphores = std::move(semaphores),
+        .tensor_parameters = std::move(tensor_parameters),
+        .global_semaphore_parameters =
+            {
+                GlobalSemaphoreParameter{.unique_id = LINK_SEMAPHORES[0]},
+                GlobalSemaphoreParameter{.unique_id = LINK_SEMAPHORES[1]},
+            },
+        .work_units = std::move(work_units),
+    };
+    spec.advanced_options.fabric_muxes = std::move(fabric_muxes);
 
-        const auto src_node_id = mesh_device->get_fabric_node_id(coord);
-        for (uint32_t link = 0; link < args.num_links; ++link) {
-            if (backward_coord.has_value()) {
-                const auto dst_node_id = mesh_device->get_fabric_node_id(backward_coord.value());
-                auto mux_rt_args = mux_kernel_config.get_fabric_mux_run_time_args(
-                    *mesh_device, src_node_id, dst_node_id, link, desc, mux_backward_logical_cores[link]);
-                KernelDescriptor::RTArgList mux_args;
-                mux_args.append(mux_rt_args);
-                mux_kernel.emplace_runtime_args(mux_backward_logical_cores[link], mux_args);
-            }
-            if (forward_coord.has_value()) {
-                const auto dst_node_id = mesh_device->get_fabric_node_id(forward_coord.value());
-                auto mux_rt_args = mux_kernel_config.get_fabric_mux_run_time_args(
-                    *mesh_device, src_node_id, dst_node_id, link, desc, mux_forward_logical_cores[link]);
-                KernelDescriptor::RTArgList mux_args;
-                mux_args.append(mux_rt_args);
-                mux_kernel.emplace_runtime_args(mux_forward_logical_cores[link], mux_args);
-            }
-        }
-
-        desc.kernels.push_back(std::move(mux_kernel));
+    ProgramRunArgs run_params;
+    run_params.kernel_run_args.push_back(std::move(reader_run_args));
+    run_params.kernel_run_args.push_back(std::move(writer_run_args));
+    for (auto& [split, run_args] : fabric_writer_run_args) {
+        run_params.kernel_run_args.push_back(std::move(run_args));
     }
+    run_params.kernel_run_args.push_back(std::move(compute_run_args));
+    bind_parameters(args, tensor_args, tensor_return_value, run_params);
 
-    if (!writer_fabric_cores[kFollowerWriter].empty()) {
-        TT_FATAL(
-            desc.kernels.size() == exp_ring_joint_sdpa_dynamic::kWriterFollowerKernelIdx,
-            "The split-head dedup follower writer must be kernel {}, but {} kernels precede it.",
-            exp_ring_joint_sdpa_dynamic::kWriterFollowerKernelIdx,
-            desc.kernels.size());
-        desc.kernels.push_back(std::move(writer_fabric_kernels[kFollowerWriter]));
-    }
-
-    return desc;
+    return MeshWorkloadArtifacts::PerCoordProgram{
+        .range = ttnn::MeshCoordinateRange(coord),
+        .spec = std::move(spec),
+        .run_params = std::move(run_params),
+    };
 }
 
+}  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
-// Exp ring-joint SDPA returns a WorkloadDescriptor with one ProgramDescriptor per coord:
-// device_index / forward_coord / backward_coord / DEST_CHIP_ID-style fabric routing all
-// depend on the mesh coordinate, so descriptors cannot be shared across coords.
-tt::tt_metal::WorkloadDescriptor ExpRingJointSDPAProgramFactory::create_workload_descriptor(
+// Exp ring-joint SDPA builds one program per coord: device_index / forward_coord / backward_coord
+// and the fabric targets of the MUXes all depend on the mesh coordinate, so programs cannot be
+// shared across coords.
+ttnn::device_operation::MeshWorkloadArtifacts ExpRingJointSDPAMeshWorkloadFactory::create_mesh_workload_artifacts(
     const ExpRingJointSDPAParams& operation_attributes,
     const ExpRingJointSDPAInputs& tensor_args,
     ExpRingJointSDPAResult& tensor_return_value,
     const ttnn::MeshCoordinateRangeSet& tensor_coords) {
-    tt::tt_metal::WorkloadDescriptor wd;
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
     const auto coords = tensor_coords.coords();
-    wd.programs.reserve(coords.size());
+    artifacts.programs.reserve(coords.size());
     for (const auto& coord : coords) {
-        auto desc =
-            build_exp_ring_joint_sdpa_program_descriptor(operation_attributes, tensor_args, tensor_return_value, coord);
-        wd.programs.push_back({ttnn::MeshCoordinateRange(coord), std::move(desc)});
+        artifacts.programs.push_back(CMAKE_UNIQUE_NAMESPACE::build_exp_ring_joint_sdpa_program_at(
+            operation_attributes, tensor_args, tensor_return_value, coord));
     }
-    return wd;
+    return artifacts;
 }
 
-ExpRingJointSDPAMeshWorkloadFactory::cached_mesh_workload_t ExpRingJointSDPAMeshWorkloadFactory::create_mesh_workload(
-    const ExpRingJointSDPAParams& operation_attributes,
-    const ttnn::MeshCoordinateRangeSet& tensor_coords,
-    const ExpRingJointSDPAInputs& tensor_args,
-    ExpRingJointSDPAResult& tensor_return_value) {
-    return descriptor_adapter_t::create_mesh_workload(
-        operation_attributes, tensor_coords, tensor_args, tensor_return_value);
-}
-
-void ExpRingJointSDPAMeshWorkloadFactory::override_runtime_arguments(
-    cached_mesh_workload_t& cached_workload,
+tt::tt_metal::ProgramRunArgs ExpRingJointSDPAMeshWorkloadFactory::override_runtime_arguments(
     const ExpRingJointSDPAParams& operation_attributes,
     const ExpRingJointSDPAInputs& tensor_args,
-    ExpRingJointSDPAResult& tensor_return_value) {
-    // apply_descriptor re-points the Buffer* runtime args; the hash-excluded per-link GlobalSemaphore
-    // addresses are all that is left to patch.
-    descriptor_adapter_t::apply_descriptor(cached_workload, operation_attributes, tensor_args, tensor_return_value);
-
-    namespace dyn = exp_ring_joint_sdpa_dynamic;
-    const auto& args = operation_attributes;
-
-    // Recompute the SDPA worker grid exactly as build_exp_ring_joint_sdpa_program_descriptor() does.
-    auto* mesh_device = tensor_args.input_q.device();
-    const CoreCoord user_grid = args.program_config.has_value() ? args.program_config->compute_with_storage_grid_size
-                                                                : mesh_device->compute_with_storage_grid_size();
-    const CoreCoord sdpa_grid = exp_sdpa_mux_on_bottom_row() ? CoreCoord{user_grid.x, user_grid.y - 2}
-                                                             : CoreCoord{user_grid.x - 1, user_grid.y};
-    const uint32_t num_sdpa_cores = sdpa_grid.x * sdpa_grid.y;
-    const uint32_t expected_reader_args = dyn::reader_arg_count(args.num_links);
-
-    for (auto& [coordinate_range, program] : cached_workload.workload.get_programs()) {
-        // Hoisted out of the per-core loop, and by reference: a copy would clone the whole arg grid.
-        auto& reader_grid = GetRuntimeArgs(program, dyn::kReaderKernelIdx);
-        // The runtime args of kernel `kernel_idx` on `core`, or nullptr when the kernel does not run on `core`.
-        const auto runtime_args_on = [&program](uint32_t kernel_idx, const CoreCoord& core) -> RuntimeArgsData* {
-            auto& grid = GetRuntimeArgs(program, kernel_idx);
-            if (core.x >= grid.size() || core.y >= grid[core.x].size() || grid[core.x][core.y].size() == 0) {
-                return nullptr;
-            }
-            return &grid[core.x][core.y];
-        };
-
-        for (uint32_t i = 0; i < num_sdpa_cores; ++i) {
-            const CoreCoord core = {i % sdpa_grid.x, i / sdpa_grid.x};
-
-            auto& reader_args = reader_grid[core.x][core.y];
-            TT_FATAL(
-                reader_args.size() == expected_reader_args,
-                "Exp ring joint SDPA reader expected {} runtime args on core ({},{}), cached program has {}",
-                expected_reader_args,
-                core.x,
-                core.y,
-                reader_args.size());
-            for (uint32_t lnk = 0; lnk < args.num_links; ++lnk) {
-                reader_args[dyn::kReaderSemaphoreArgBase + lnk] = static_cast<uint32_t>(args.semaphore[lnk].address());
-            }
-
-            // out_ready_sem_addr lives only on the two MUX-writer columns. num_links is TT_FATAL-fixed
-            // to 2, so link_in_range always holds in the factory and the slot is always present.
-            if (core.x >= sdpa_grid.x - 2) {
-                const uint32_t link = (core.x == sdpa_grid.x - 1) ? 1u : 0u;
-                const uint32_t direction = (core.y < sdpa_grid.y / 2) ? 0u : 1u;
-                // A core that the fabric-MUX writer of its (direction, link) does not run on is a split-head
-                // dedup follower row, which the follower writer runs on.
-                RuntimeArgsData* writer_args =
-                    runtime_args_on(dyn::kFirstWriterFabricKernelIdx + (2 * direction) + link, core);
-                if (writer_args == nullptr) {
-                    writer_args = runtime_args_on(dyn::kWriterFollowerKernelIdx, core);
-                }
-                TT_FATAL(
-                    writer_args != nullptr && writer_args->size() == dyn::kWriterFabricArgCount,
-                    "Exp ring joint SDPA fabric writer expected {} runtime args on core ({},{}), cached program has {}",
-                    dyn::kWriterFabricArgCount,
-                    core.x,
-                    core.y,
-                    writer_args == nullptr ? 0 : writer_args->size());
-                (*writer_args)[dyn::kWriterFabricOutReadySemArg] =
-                    static_cast<uint32_t>(args.semaphore[link].address());
-            }
-        }
-    }
+    ExpRingJointSDPAResult& tensor_return_value,
+    const ttnn::MeshCoordinateRange& /*range*/) {
+    // Every tensor binding, and the hash-excluded per-link GlobalSemaphores: the semaphores are not in the
+    // program-cache key, so a cache hit may bring a different set.
+    tt::tt_metal::ProgramRunArgs run_args;
+    CMAKE_UNIQUE_NAMESPACE::bind_parameters(operation_attributes, tensor_args, tensor_return_value, run_args);
+    return run_args;
 }
 
 }  // namespace ttnn::prim
