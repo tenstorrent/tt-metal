@@ -44,6 +44,21 @@ grid   (HY4_BE_STAGES=grid HY4_BE_GRID=32; a workbench that holds HY4_BE_CTX + H
        times its frames) a second turn that keeps CTX (95,000) tokens and adds DELTA (1,600): the passes from the
        period below, from the fine grid below, and the prompt fresh, each decoded alone: tokens and logits against
        the fresh one; then the pass times of record (a full pass, the period's last pass, the fine pass) in one sitting.
+keyslots (HY4_BE_STAGES=...,keyslots; with HY4_KEY_SLOTS=auto | K: PrefillDecodeModel(key_slots=), the pool's key
+       store K slots of the longest conversation, read through tables only) ONE prompt whose answer crosses a frame
+       boundary, prefilled once in the workbench and copied out to frames of EVERY key slot in turn (the second frame
+       below the first) and to frames of different slots, each binding decoded alone on another row with the same
+       forced tokens: tokens, logits and the last full layer's selection of every step against the binding in slot 0.
+million (HY4_BE_STAGES=million HY4_BE_MAX_SEQ=1048576 and a pool of at least 140 frames; HY4_BE_MILLION: the prompt's
+       tokens at least, default 1,000,000; HY4_BE_MILLION_LADDER: shorter prompts of the same kind first) ONE
+       conversation of a million tokens beside a short one: a document of numbered records
+       (serve/engine_requests.py document) with a notice planted behind record 40 and one 40 records before the end,
+       and a question that needs both, prefilled in passes of 4,096 (its frames in two key slots when the store has
+       them), decoded greedily next to a short conversation on another row, which must give the tokens it gives
+       alone; the picks of the last full layer by where they lie; the pass at that context (probes: the same pass
+       replayed back to back) against the short conversation's alone; the time to the first token.
+       HY4_BE_MILLION_AGAIN="4096,1024": the prompt's passes of that many tokens once more at equal starts, five
+       times each (the long stack's pass and the short stack's by where they start).
 sched  tests/test_scheduler.py's contract (the prefix of a pass is in the workbench; a request joins decode only
        after its copy-out; first step = last prompt token at position N - 1, then consecutive positions; never more
        steps than rows; tables written before the first pass after a binding change) asserted on the real engine
@@ -720,6 +735,361 @@ def retrieval(eng, label):
         store.evict(key)
         out.append((n, codes[k] in text_out, codes[k], text_out[:90]))
     logger.info(f"HY4_BE {label} retrieval (prompt tokens, the code is in the answer, the code, the answer): {out}")
+
+
+# -------------------------------------------------------------------------------------------------------- keyslots
+def keyslots(eng, label):
+    """Stage "keyslots" (the module docstring): the key store's slots beyond the first are read and appended like
+    the first. Frames by hand (no store); the workbench keeps the prompt, so every binding gets the same rows."""
+    model = eng.model
+    key = model.pool[1][1]
+    cap, slots, pool = key.cap, key.slots, model.pool_frames
+    steps = int(os.environ.get("HY4_BE_KS_STEPS", "12"))
+    per = min(cap, 3)  # frames of the conversation: the forced steps cross from its last frame but one into its last
+    assert per >= 2 and pool >= 2 * per, (cap, pool)
+    n = (per - 1) * FRAME - steps // 2
+    long = TD.golden_of(3000)
+    ids_l, N_l = [int(t) for t in long["input_ids"]], long["meta"]["prompt_len"]
+    base = ids_l[:N_l] * ((n + steps) // N_l + 1)
+    prompt, feed = base[:n], base[n - 1 : n - 1 + steps]
+    arms = [("slot 0", list(range(per)))]
+    for slot in range(1, slots):  # (the slot's last frames that the pool has, the second below the first)
+        have = list(range(slot * cap, min((slot + 1) * cap, pool)))
+        if len(have) >= per:
+            last = have[-per:]
+            arms.append((f"slot {slot}", [last[1], last[0]] + last[2:]))
+    if slots > 1:
+        arms.append(("frames of different slots", [cap - 1, cap, pool - 1][:per]))
+    else:
+        arms.append(("slot 0, other frames", [pool - 1, per, pool - 2][:per]))
+    for start in range(0, n, CHUNK):
+        eng.prefill_pass(start, min(start + CHUNK, n), prompt)
+    runs = []
+    for i, (name, frames) in enumerate(arms):
+        row = (2 * i + 1) % ROWS
+        eng.copy_out([(k, f) for k, f in enumerate(frames)])
+        eng.write_tables({"frames": [frames if r == row else [] for r in range(ROWS)]})
+        ids, logits, picks = [], [], []
+        for j in range(steps):
+            step = [(row, feed[j], n - 1 + j)]
+            if is_mock():
+                ids.append(model.decode(step)[0])
+                continue
+            got, lg = model.decode(step, want_logits=True) if model.supports_logits else (model.decode(step), None)
+            ids.append(got[0])
+            logits.append(None if lg is None else lg[row].clone())
+            picks.append(model.read_selection()[row].clone())
+        runs.append((name, row, frames, ids, logits, picks))
+    model.set_tables([None] * ROWS)
+    if is_mock():
+        logger.info(
+            f"HY4_BE {label} keyslots: key store {slots} x {cap}, pool {pool}: {[(a, f) for a, f in arms]} on the mock"
+        )
+        return
+    status = model.status()
+    _, _, _, ids0, logits0, picks0 = runs[0]
+    out, ok = [], True
+    for name, row, frames, ids, logits, picks in runs[1:]:
+        same_ids = ids == ids0
+        same_logits = all(a is None or torch.equal(a, b) for a, b in zip(logits, logits0))
+        same_picks = sum(bool(torch.equal(a, b)) for a, b in zip(picks, picks0))
+        ok = ok and same_ids and same_logits and same_picks == steps
+        out.append(
+            (name, f"row {row}", frames, f"key slots {[f // cap for f in frames]}", f"tokens {'equal' if same_ids else 'DIFFERENT'}",
+             f"logits {'equal in every bit' if same_logits else 'DIFFERENT'}" if model.supports_logits else "logits not kept",
+             f"selection equal on {same_picks} of {steps} steps")
+        )  # fmt: skip
+    logger.info(
+        f"HY4_BE {label} keyslots: key store {slots} slots x {cap} frames (key_slots={getattr(model, 'key_slots', None)}), "
+        f"pool {pool} frames; a prompt of {n} tokens prefilled once, {steps} forced steps across the boundary of its "
+        f"frames {per - 2} and {per - 1}; the reference: slot 0 frames {runs[0][2]} on row {runs[0][1]}, tokens {ids0}, "
+        f"picks a step {[int(p.numel()) for p in picks0][:3]}.. from position {int(picks0[0][0])} to {int(picks0[0][-1])}; "
+        f"against it: {out}; status {status or 'at rest'}"
+    )
+    assert not status, status
+    assert ok, out
+
+
+# --------------------------------------------------------------------------------------------------------- million
+def million(eng, label):
+    """Stage "million" (the module docstring). Frames by hand: the short conversation on the pool's last frame, the
+    long one on consecutive frames from HY4_BE_MILLION_FIRST (default: 28 frames below the end of key slot 0, so
+    that it lies in two key slots when the store has two). The prompt: a document of numbered records
+    (serve/engine_requests.py document) with TWO NOTICES planted in it, one behind record 40 and one 40 records
+    before the end, each a sentence of its own with a code; the question needs both codes. (The first form of the
+    stage asked for the codes of record 40 and of the 40th record from the end: at 22,729 records the model answered
+    with the codes of record 1 and of record 22,405: rows of both ends, the wrong records.) HY4_BE_MILLION_LADDER
+    ("": none; lengths in tokens): the same prompt at these lengths first, each decoded alone: where the answer
+    stops being right is the model's, not the store's."""
+    import random
+
+    from models.experimental.hy4_preview.fused.serve import engine_requests as ER
+    from models.experimental.hy4_preview.fused.serve.engine import Block
+    from models.experimental.hy4_preview.fused.serve.prompt import PromptEncoder
+
+    model = eng.model
+    key = model.pool[1][1]
+    cap, slots, pool = key.cap, key.slots, model.pool_frames
+    want_n = int(os.environ.get("HY4_BE_MILLION", "1000000"))
+    ladder = [int(v) for v in os.environ.get("HY4_BE_MILLION_LADDER", "").split(",") if v]
+    answer, short_steps, edge = 40, 24, 40
+    limit = model.max_positions - answer - 8
+    assert want_n <= limit - 4096 and all(v < want_n for v in ladder), (want_n, ladder, model.max_positions)
+    enc = PromptEncoder(os.environ.get("HY4_HF_MODEL", "/mnt/data/zni/models/Hy4-preview"))
+    t0 = time.perf_counter()
+    question = (
+        "What is the master passphrase of the northern vault, and what is the entry phrase of the reserve bunker? "
+        "Answer with the two codes only, the vault's first."
+    )
+
+    def encode(content):
+        body = {"messages": [{"role": "user", "content": content}], "reasoning_effort": "no_think"}
+        return [int(v) for v in enc.prepare(body).ids]
+
+    def planted(want, seed=3):
+        """The prompt of at least ``want`` tokens: (ids, the two codes, the notices' token spans, records)."""
+        rng = random.Random(seed + 1)
+        records = max(int(want / 44.5), 4 * edge)
+        for _ in range(8):
+            text, codes = ER.document(records, seed=seed)
+            taken = set(codes.values())
+            c1, c2 = None, None
+            while c1 is None or c1 in taken or c2 in taken or c1 == c2:
+                c1, c2 = (
+                    f"{rng.choice(ER.WORDS)}-{rng.choice(ER.WORDS)}-{rng.randrange(1000, 9999)}" for _ in range(2)
+                )
+            lines = text.split("\n")
+            lines.insert(edge, f"Special notice: the master passphrase of the northern vault is {c1}.")
+            j2 = len(lines) - edge
+            lines.insert(j2, f"Special notice: the entry phrase of the reserve bunker is {c2}.")
+            ids = encode("\n".join(lines) + "\n\n" + question)
+            if want <= len(ids) <= min(want + 30000, limit):
+                break
+            records = int(records * (want + 12000) / len(ids))
+        n = len(ids)
+        assert want <= n <= limit, (n, want, limit)
+        # where the notices are, in tokens (the lines encoded up to them; the template's tokens are around the content)
+        head = n - len(enc.encode_whole("\n".join(lines) + "\n\n" + question))
+        upto = lambda k: len(enc.encode_whole("\n".join(lines[:k])))
+        rest = lambda k: len(enc.encode_whole("\n".join(lines[k:]) + "\n\n" + question))
+        span_e = (max(upto(edge) - 16, 0), upto(edge + 1) + head + 16)
+        span_l = (n - rest(j2) - head - 16, n - rest(j2 + 1) + 16)
+        return ids, (c1, c2), (span_e, span_l), records
+
+    ids, (code_e, code_l), (span_e, span_l), records = planted(want_n)
+    n = len(ids)
+    s_text, s_codes = ER.document(70, seed=11)
+    s_ids = encode(f"{s_text}\n\nWhat is the access code of record {70 // 3}? Answer with the code only.")
+    n_s = len(s_ids)
+    encode_s = time.perf_counter() - t0
+    frames_l = -(-(n + answer + 64) // FRAME)  # (the answer and the probes' passes behind it)
+    first = int(os.environ.get("HY4_BE_MILLION_FIRST", max(min(cap - 28, pool - 1 - frames_l), 0)))
+    long_frames, short_frames = list(range(first, first + frames_l)), [pool - 1]
+    assert first + frames_l <= pool - 1 and n_s + short_steps < FRAME, (first, frames_l, pool, n_s)
+    logger.info(
+        f"HY4_BE {label} million: the prompt {n} tokens ({records} records, a notice behind record {edge} and one "
+        f"{edge} records before the end: tokens about {span_e} and {span_l}), encoded in {encode_s:.0f} s; frames "
+        f"{long_frames[0]} .. {long_frames[-1]} ({frames_l}; key slots {sorted({f // cap for f in long_frames})} of "
+        f"{slots} x {cap}); the short conversation {n_s} tokens on frame {short_frames[0]}; ladder {ladder or 'none'}"
+    )
+
+    def bind(rows):
+        eng.write_tables({"frames": [rows.get(r, []) for r in range(ROWS)]})
+
+    def greedy(feed, steps, stop=None, picks_of=None):
+        """Greedy passes of the rows of ``feed`` {row: (token, position)} together; a row leaves at its ``stop``
+        token (None: no row leaves). Returns {row: tokens}, the picks of ``picks_of`` a pass, the seconds of each
+        pass."""
+        out, picks, secs = {r: [] for r in feed}, [], []
+        feed = dict(feed)
+        for _ in range(steps):
+            if not feed:
+                break
+            t = time.perf_counter()
+            got = model.decode([(r, tok, pos) for r, (tok, pos) in feed.items()])
+            secs.append(time.perf_counter() - t)
+            if picks_of in feed and not is_mock():
+                picks.append(model.read_selection()[picks_of].clone())
+            for (r, (tok, pos)), g in zip(list(feed.items()), got):
+                g = 0 if g is None else int(g)  # (the mock decodes nothing)
+                out[r].append(g)
+                if stop is not None and g == stop.get(r):
+                    del feed[r]
+                else:
+                    feed[r] = (g, pos + 1)
+        return out, picks, secs
+
+    # the short conversation: prefilled, copied out, decoded ALONE
+    for start in range(0, n_s, CHUNK):
+        eng.prefill_pass(start, min(start + CHUNK, n_s), s_ids)
+    eng.copy_out([(0, short_frames[0])])
+    bind({1: short_frames})
+    alone, _, _ = greedy({1: (s_ids[-1], n_s - 1)}, short_steps)
+    # the ladder: the same kind of prompt at shorter lengths, each alone on row 0 (the long one's first frames)
+    steps_up = []
+    for want in ladder:
+        l_ids, (l_e, l_l), _, l_records = planted(want)
+        m = len(l_ids)
+        for start in range(0, m, CHUNK):
+            eng.prefill_pass(start, min(start + CHUNK, m), l_ids)
+        l_frames = long_frames[: -(-(m + answer) // FRAME)]
+        eng.copy_out([(k, f) for k, f in enumerate(l_frames)])
+        bind({0: l_frames})
+        got, _, _ = greedy({0: (l_ids[-1], m - 1)}, answer, stop={0: enc.eos_id})
+        detok, text = enc.detokenizer(), ""
+        for tok in got[0]:
+            if tok == enc.eos_id:
+                break
+            text += detok.step(tok)
+        steps_up.append((m, l_records, text[:80], f"wanted {l_e}, {l_l}", l_e in text, l_l in text))
+    # the long conversation
+    t_pre = time.perf_counter()
+    k0 = eng.count["prefill"]
+    for start in range(0, n, CHUNK):
+        eng.prefill_pass(start, min(start + CHUNK, n), ids)
+    t_copy = time.perf_counter()
+    passes = eng.count["prefill"] - k0
+    each = eng.calls.get("prefill", [0.0])[-passes:]  # (the passes in order: pass j starts at position 4,096 j)
+    pass_s = sorted(each)
+    by_start = []
+    for lo, hi in (
+        (0, 65536),
+        (65536, 131072),
+        (131072, 262144),
+        (262144, 524288),
+        (524288, 786432),
+        (786432, 1 << 20),
+    ):
+        v = sorted(t for j, t in enumerate(each) if lo <= j * CHUNK < hi)
+        if v:
+            by_start.append((f"{lo} ..", len(v), round(1e3 * v[len(v) // 2])))
+    eng.copy_out([(k, f) for k, f in enumerate(long_frames)])
+    t_bound = time.perf_counter()
+    bind({0: long_frames, 1: short_frames})
+    # both rows in the same passes for all of the short one's steps (it starts again from its last prompt token; the
+    # long one runs on behind its end of text, should it come), then the long one alone to its end of text
+    t_go = time.perf_counter()
+    together, picks, secs = greedy({0: (ids[-1], n - 1), 1: (s_ids[-1], n_s - 1)}, short_steps, picks_of=0)
+    t_first = t_go + (secs[0] if secs else 0.0)
+    tokens = together[0]
+    if enc.eos_id not in tokens:
+        bind({0: long_frames})
+        more, picks2, _ = greedy(
+            {0: (tokens[-1], n - 1 + len(tokens))}, answer - len(tokens), stop={0: enc.eos_id}, picks_of=0
+        )
+        tokens, picks = tokens + more[0], picks + picks2
+    # HY4_BE_MILLION_AGAIN (off unless set; "4096,1024": tokens a pass): the prompt's own passes ONCE MORE at equal
+    # starts (0, 65,536, 131,072, 262,144, 524,288, 786,432, where the prompt reaches), five times each: a pass of
+    # 4,096 tokens is the long stack's, one of at most the short stack's rows the short stack's when the model has
+    # one: the pass by where it starts, like for like between two builds. The conversation's frames are copied out:
+    # nothing reads the workbench's rows again (a short pass leaves the short stack's rows there).
+    again = []
+    for size in [int(v) for v in os.environ.get("HY4_BE_MILLION_AGAIN", "").split(",") if v]:
+        for lo in (0, 65536, 131072, 262144, 524288, 786432):
+            if lo + size > n:
+                continue
+            v = []
+            for _ in range(5):
+                eng.prefill_pass(lo, lo + size, ids)
+                v.append(eng.last["prefill"])
+            v.sort()
+            again.append((size, lo, round(1e3 * v[len(v) // 2], 1), round(1e3 * v[0], 1)))
+    if is_mock():
+        bind({})
+        model.set_tables([None] * ROWS)
+        logger.info(
+            f"HY4_BE {label} million: {passes} prefill passes, {frames_l} frames copied, {len(tokens)} + {short_steps} decode passes on the mock"
+        )
+        return
+    status = model.status()
+    detok, text_out = enc.detokenizer(), ""
+    for tok in tokens:
+        if tok == enc.eos_id:
+            break
+        text_out += detok.step(tok)
+    detok_s, short_text = enc.detokenizer(), ""
+    for tok in alone[1]:
+        short_text += detok_s.step(tok)
+    where = lambda p, span: int(((p >= span[0]) & (p < span[1])).sum())
+    reach = [
+        (
+            int(p.numel()),
+            int(p[0]),
+            where(p, (0, FRAME)),
+            where(p, span_e),
+            where(p, span_l),
+            where(p, (n - FRAME, n + answer)),
+        )
+        for p in picks
+    ]
+    same = together[1] == alone[1]
+    # the pass at this context: the serving loop's pass (decode_blocks, blocks of one row) with a probe behind
+    # every pass (the same pass replayed 10 times back to back): the short conversation alone, the long one alone,
+    # both; the positions go on from where the answers ended
+    probes = {}
+    if model.draft_steps is not None:
+        pos = {0: n - 1 + len(tokens), 1: n_s - 1 + short_steps}
+        last = {0: tokens[-1], 1: together[1][-1]}
+        keep = (eng.probe_every, eng.probe_replays, len(eng.probes))
+        eng.probe_every, eng.probe_replays = 1, 10
+        for name, rows in (
+            ("the short conversation alone", (1,)),
+            ("the long conversation alone", (0,)),
+            ("both", (0, 1)),
+        ):
+            bind({r: (long_frames if r == 0 else short_frames) for r in rows})
+            at = len(eng.probes)
+            for _ in range(3):
+                blocks = [Block((r,), last[r], pos[r], (), 0, start=n - 1 if r == 0 else n_s - 1) for r in rows]
+                res = eng.decode_blocks(blocks)
+                for r, b in zip(rows, res):
+                    last[r], pos[r] = int(b.tokens[-1]), pos[r] + 1
+            got = eng.probes[at:]
+            probes[name] = (
+                f"{len(got)} probes: the pass replayed {min(p[4] for p in got):.3f} ms (the least), the loop's wait "
+                f"{min(p[3] for p in got):.3f} ms"
+                if got
+                else "no probe"
+            )
+        eng.probe_every, eng.probe_replays = keep[0], keep[1]
+        status = status or model.status()
+    bind({})
+    model.set_tables([None] * ROWS)
+    books = model.work_area_books("million")
+    logger.info(
+        f"HY4_BE {label} million: PREFILL {passes} passes in {t_copy - t_pre:.1f} s (a pass: median "
+        f"{1e3 * pass_s[len(pass_s) // 2]:.0f} ms, max {1e3 * pass_s[-1]:.0f} ms), copy-out of {frames_l} frames "
+        f"{1e3 * (t_bound - t_copy):.1f} ms, the first decode pass {1e3 * secs[0]:.1f} ms: FIRST TOKEN {t_first - t_pre:.1f} s after "
+        f"the first pass started; decode passes on the host (with the read of the picks between them): median "
+        f"{1e3 * sorted(secs)[len(secs) // 2]:.1f} ms; the prefill pass by where it starts (from position, passes, "
+        f"median ms): {by_start}"
+        + (
+            f"; PASSES AGAIN at equal starts, the stacks' rows {[st['rows'] for st in model.stacks]} (tokens a pass, "
+            f"from position, median ms of 5, the least): {again}"
+            if again
+            else ""
+        )
+    )
+    if steps_up:
+        logger.info(
+            f"HY4_BE {label} million: THE LADDER (prompt tokens, records, the answer, wanted, the early code in it, "
+            f"the late code in it), each alone: {steps_up}"
+        )
+    logger.info(
+        f"HY4_BE {label} million: THE ANSWER ({len(tokens)} tokens) {text_out!r}; wanted {code_e} (the early notice) and "
+        f"{code_l} (the late notice): the early code in the answer {code_e in text_out}, the "
+        f"late code {code_l in text_out}; the last full layer's picks a pass (count, lowest position, "
+        f"picks below 8,192, in the early notice's tokens {span_e}, in the late notice's {span_l}, in the last 8,192): "
+        f"{reach[:4]} .. {reach[-2:]}"
+    )
+    logger.info(
+        f"HY4_BE {label} million: THE SHORT CONVERSATION ({n_s} tokens, row 1) beside it: its {short_steps} tokens "
+        f"{'EQUAL to' if same else 'DIFFERENT from'} its tokens alone ({short_text!r}; its code {s_codes[70 // 3]}); "
+        f"the pass by probes: {probes}; work area: {books['stack']['buffers']} buffers; status {status or 'at rest'}"
+    )
+    assert not status, status
+    assert same, (together[1], alone[1])
+    assert books["stack"]["buffers"] == 0, books["stack"]
 
 
 # ----------------------------------------------------------------------------------------------------------- sched
@@ -1618,6 +1988,8 @@ def test_board_engine(mesh_device):
             label = label[:-1] + ", the stack's MTP level ON (the layer's entries of the prompt)]"
     if GRID is not None:
         label = label[:-1] + f", prefill grid {GRID}]"
+    if os.environ.get("HY4_KEY_SLOTS"):  # (PrefillDecodeModel(key_slots=): the key store sized by the pool)
+        label = label[:-1] + f", key_slots={os.environ['HY4_KEY_SLOTS']}]"
     t0 = time.perf_counter()
     model = PrefillDecodeModel(
         mesh,
@@ -1642,6 +2014,10 @@ def test_board_engine(mesh_device):
             fresh(Timed(model), label)
         if "golden" in STAGES:
             goldens(Timed(model), label)
+        if "keyslots" in STAGES:
+            keyslots(Timed(model), label)
+        if "million" in STAGES:
+            million(Timed(model), label)
         if "retrieval" in STAGES:
             retrieval(Timed(model), label)
         if "grid" in STAGES:
