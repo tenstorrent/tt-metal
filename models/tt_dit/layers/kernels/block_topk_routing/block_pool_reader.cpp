@@ -25,9 +25,10 @@
 // third: a batch is pushed only after its own barrier, and a new batch is placed one batch past the write pointer
 // while one is pending.
 //
-// Compile-time args from CT: 0 H, 1 RT, 2 DT, 3 NBPT, 4 NX, 5 NY, 6 UNITS, 7 NCORES (the pool cores, the first NCORES
-// in row-major order), 8 NBGT, then TensorAccessorArgs of x0 (q), x1 (k), x2 (v) and counts.
-// Common runtime args from ARG: 0..2 addresses of x0..x2, 3 counts address, 4..5 queue core noc x, y.
+// Compile-time args from CT: 0 H, 1 RT_ARG (the common arg holding RT, the call's tile rows, followed by NG, its
+// groups), 2 DT, 3 NBPT, 4 NX, 5 NY, 6 UNITS (at NG = NBPT), 7 NCORES (the pool cores, the first NCORES in row-major
+// order), 8 NBGT, then TensorAccessorArgs of x0 (q), x1 (k), x2 (v) and counts. Common runtime args from ARG: 0..2
+// addresses of x0..x2, 3 counts address, 4..5 queue core noc x, y.
 
 #include <cstdint>
 
@@ -82,11 +83,12 @@ template <uint32_t CT>
 void read(uint32_t ARG) {
     using namespace reader;
     constexpr uint32_t H = get_compile_time_arg_val(CT + 0);
-    constexpr uint32_t RT = get_compile_time_arg_val(CT + 1);
+    // The call's tile rows and groups: the common args at this index.
+    const uint32_t RT = get_common_arg_val<uint32_t>(get_compile_time_arg_val(CT + 1));
+    const uint32_t NG = get_common_arg_val<uint32_t>(get_compile_time_arg_val(CT + 1) + 1);
     constexpr uint32_t DT = get_compile_time_arg_val(CT + 2);
     constexpr uint32_t NBPT = get_compile_time_arg_val(CT + 3);
     constexpr uint32_t NX = get_compile_time_arg_val(CT + 4);
-    constexpr uint32_t UNITS = get_compile_time_arg_val(CT + 6);
     constexpr uint32_t NCORES = get_compile_time_arg_val(CT + 7);
     constexpr auto x0_args = TensorAccessorArgs<CT + 9>();
     constexpr auto x1_args = TensorAccessorArgs<x0_args.next_compile_time_args_offset()>();
@@ -94,8 +96,11 @@ void read(uint32_t ARG) {
     constexpr auto counts_args = TensorAccessorArgs<x2_args.next_compile_time_args_offset()>();
     constexpr uint32_t COUNTS_BYTES = NBPT * 32 * 4;
 
-    using Layout = block_pool::Layout<H, RT, NBPT>;
-    static_assert(Layout::UNITS == UNITS, "host unit count must match the kernel layout");
+    using Layout = block_pool::Layout<H, NBPT>;
+    static_assert(
+        Layout::UNITS_MAX == get_compile_time_arg_val(CT + 6), "host unit count must match the kernel layout");
+    const Layout layout(RT, NG);
+    const uint32_t UNITS = layout.UNITS;
     const auto x0 = TensorAccessor(x0_args, get_common_arg_val<uint32_t>(ARG + 0));
     const auto x1 = TensorAccessor(x1_args, get_common_arg_val<uint32_t>(ARG + 1));
     const auto x2 = TensorAccessor(x2_args, get_common_arg_val<uint32_t>(ARG + 2));
@@ -105,7 +110,7 @@ void read(uint32_t ARG) {
     CircularBuffer cbx(cb_x), cbps(cb_ps), cbz(cb_zero), cbc(cb_counts), cbt(cb_ptab), cbu(CB_UNITS);
     const PrecomposedUnicastEndpoint local;
 
-    using Page = SenderPage<Layout::KV_UNITS, NCORES>;
+    using Page = SenderPage<Layout::KV_UNITS_MAX, NCORES>;
     const uint32_t ci = static_cast<uint32_t>(get_absolute_logical_y()) * NX + get_absolute_logical_x();
     volatile tt_l1_ptr uint32_t* reply = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(CLAIM_SEM));
     volatile tt_l1_ptr uint32_t* claims = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(CLAIMS_SEM));
@@ -195,7 +200,7 @@ void read(uint32_t ARG) {
     };
 
     for (uint32_t u = publish(ci < UNITS ? ci : UNITS); u < UNITS; u = take_claim()) {
-        const Unit un = Layout::decode(u);
+        const Unit un = layout.decode(u);
         const uint32_t t = un.t, h = un.h, g = un.g;
         const uint32_t k_begin = g * BLOCK;
         const uint32_t k_end = min_u(k_begin + BLOCK, RT);

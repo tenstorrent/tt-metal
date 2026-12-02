@@ -3,12 +3,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // block_topk_route compute. First the pool phase (block_pool_compute.cpp), then the route. Unit = (head h, local
-// Q-block tile row it): the 32 local Q blocks [32 it, 32 it + 32) against all NBGT * 32 global blocks. Per unit, all
-// math in fp32 DST (full-sync, 8 tiles):
+// Q-block tile row it < NL): the 32 local Q blocks [32 it, 32 it + 32) against the call's NL column tiles of each
+// shard, NBGT_L = S * NL in all (NL, the call's groups, at most NBPT; the reader's column order). Per unit, all math in
+// fp32 DST (full-sync, 8 tiles):
 //
 //   scores : S[c] = q_bar @ k_bar[c]^T for every column tile c, kept in cb_s (fp32) for the later phases.
-//   top-k  : a running sorted buffer of KT tiles (cb_acc, in the transposed domain: row j of tile p holds position
-//            32 p + j of every Q block's descending candidate scores, column r = Q block r), seeded with SENTINEL.
+//   top-k  : a running sorted buffer of KTC tiles (the call's, at most KT; cb_acc, in the transposed domain: row j of
+//            tile p holds position 32 p + j of every Q block's descending candidate scores, column r = Q block r),
+//            seeded with SENTINEL.
 //            Each column tile enters as S[c]^T plus the transposed candidate bias (0 / EXCLUDED) and is inserted
 //            level by level with the SFPU bitonic network: level 0 sorts both tiles into 32-runs, then every level
 //            merges its descending buffer tile with the ascending loser from the level above and rebuilds both
@@ -21,8 +23,9 @@
 //            columns EXCLUDED; typecast to uint32 and packed untilized into row-major pages of MC tiles.
 //   coarse : (COARSE) m = row max of S + pad over all columns (elementwise max over the column tiles, then the same
 //            sort on the transposed max tile and a row broadcast), p = exp(scale (S + pad - m)), l = p @ ones,
-//            out = (p @ v_bar) / l; p is produced in chunks of PC column tiles, and l and p @ v_bar are accumulated
-//            chunk by chunk, their partial sums spilled to cb_part (fp32, reloaded exactly) between chunks. Then for
+//            out = (p @ v_bar) / l; p is produced in chunks of PC column tiles (the last one possibly narrower), and l
+//            and p @ v_bar are accumulated chunk by chunk, their partial sums spilled to cb_part (fp32, reloaded
+//            exactly) between chunks. Then for
 //            each real block r of the unit, row_sel[r] @ out (every row = row r) is packed bf16 for the writer, which
 //            stores it at both 32-row tile rows of that block.
 //
@@ -30,9 +33,10 @@
 // threshold and the compare see the fp32 scores unrounded. Unary SFPU ops only touch DST tiles 0..3; the binary
 // SFPU ops use 4 and 5 as scratch.
 //
-// Compile-time args: 0 H, 1 NBPT, 2 NBGT, 3 DT, 4 KT, 5 MC, 6 NX, 7 NY, 8 UNITS, 9 COARSE, 10 SCALE (fp32 bits),
-// 11 RT (32-row tile rows per shard), 12 PC (column tiles per chunk of p),
-// 13 NCORES (the cores that take units, the first NCORES in row-major order), then the pool compute's.
+// Compile-time args: 0 H, 1 NBPT, 2 NBGT, 3 DT, 4 KT, 5 MC, 6 NX, 7 NY, 8 COARSE, 9 SCALE (fp32 bits), 10 RT_ARG (the
+// common arg holding RT, the call's 32-row tile rows per shard; NL and KTC follow it), 11 PC (column tiles per chunk
+// of p), 12 NCORES (the cores that take units, the first NCORES in row-major order), then the pool compute's.
+// Common runtime args: 0 RT, 1 NL, 2 KTC.
 
 #include <cstdint>
 
@@ -112,23 +116,26 @@ void kernel_main() {
     constexpr uint32_t NBPT = get_compile_time_arg_val(1);
     constexpr uint32_t NBGT = get_compile_time_arg_val(2);
     constexpr uint32_t DT = get_compile_time_arg_val(3);
-    constexpr uint32_t KT = get_compile_time_arg_val(4);
     constexpr uint32_t MC = get_compile_time_arg_val(5);
     constexpr uint32_t NX = get_compile_time_arg_val(6);
-    constexpr uint32_t UNITS = get_compile_time_arg_val(8);
-    constexpr bool COARSE = get_compile_time_arg_val(9) == 1;
-    constexpr uint32_t SCALE = get_compile_time_arg_val(10);
-    constexpr uint32_t RT = get_compile_time_arg_val(11);
-    constexpr uint32_t PC = get_compile_time_arg_val(12);
-    constexpr uint32_t NCORES = get_compile_time_arg_val(13);
-    constexpr uint32_t NB = (RT + 1) / 2;
+    constexpr bool COARSE = get_compile_time_arg_val(8) == 1;
+    constexpr uint32_t SCALE = get_compile_time_arg_val(9);
+    constexpr uint32_t RT_ARG = get_compile_time_arg_val(10);
+    const uint32_t RT = get_common_arg_val<uint32_t>(RT_ARG);
+    const uint32_t NL = get_common_arg_val<uint32_t>(RT_ARG + 1);
+    const uint32_t KTC = get_common_arg_val<uint32_t>(RT_ARG + 2);
+    constexpr uint32_t PC = get_compile_time_arg_val(11);
+    constexpr uint32_t NCORES = get_compile_time_arg_val(12);
+    const uint32_t NB = (RT + 1) / 2;
+    const uint32_t NBGT_L = NBGT / NBPT * NL;
+    const uint32_t UNITS = get_compile_time_arg_val(0) * NL;
     static_assert(NBGT % 8 == 0 && MC % QUAD == 0 && NBGT % MC == 0, "column tiles go in batches of 8 and 4");
     static_assert(DT < 8, "the coarse output and its row sum share DST");
     static_assert(PC % QUAD == 0 && NBGT % PC == 0, "p is produced in quads and in whole chunks");
     static_assert(NBPT > 0);
 
     compute_kernel_hw_startup(cb_q, cb_k, cb_s);
-    block_pool::pool<14>();
+    block_pool::pool<13>();
 
     const uint32_t ci = static_cast<uint32_t>(get_absolute_logical_y()) * NX + get_absolute_logical_x();
     const uint32_t unit_start = ci * UNITS / NCORES;
@@ -143,11 +150,11 @@ void kernel_main() {
     cconst.wait_front(N_CONST);
 
     for (uint32_t u = unit_start; u < unit_start + unit_count; ++u) {
-        // ---- scores
+        // ---- scores (cb_s is taken whole, so it holds the same pages for every unit)
         cq.wait_front(DT);
         cs.reserve_back(NBGT);
         pack_reconfig_data_format(cb_s);
-        for (uint32_t c0 = 0; c0 < NBGT; c0 += 8) {
+        for (uint32_t c0 = 0; c0 < NBGT_L; c0 += 8) {
             tile_regs_acquire();
             mm_begin(cb_q, cb_k, 1);
             for (uint32_t cc = 0; cc < 8; ++cc) {
@@ -169,7 +176,7 @@ void kernel_main() {
         cq.pop_front(DT);
 
         // ---- running top-k over the candidate columns
-        for (uint32_t p = 0; p < KT; ++p) {
+        for (uint32_t p = 0; p < KTC; ++p) {
             tile_regs_acquire();
             copy_begin(cb_const);
             copy_tile(cb_const, SENT, 0);
@@ -178,7 +185,7 @@ void kernel_main() {
             pack_one(0, cb_acc);
             tile_regs_release();
         }
-        for (uint32_t c = 0; c < NBGT; ++c) {
+        for (uint32_t c = 0; c < NBGT_L; ++c) {
             tile_regs_acquire();
             reconfig_data_format_srca(cb_s);
             transpose_init(cb_s);
@@ -197,11 +204,11 @@ void kernel_main() {
             tile_regs_commit();
             tile_regs_wait();
             pack_one(0, cb_acc);
-            if constexpr (KT > 1) {
+            if (KTC > 1) {
                 pack_one(1, cb_loser);
             }
             tile_regs_release();
-            for (uint32_t p = 1; p < KT; ++p) {
+            for (uint32_t p = 1; p < KTC; ++p) {
                 tile_regs_acquire();
                 cacc.wait_front(1);
                 copy_begin(cb_acc);
@@ -215,7 +222,7 @@ void kernel_main() {
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_one(0, cb_acc);
-                if (p + 1 < KT) {
+                if (p + 1 < KTC) {
                     pack_one(1, cb_loser);
                 }
                 tile_regs_release();
@@ -223,7 +230,7 @@ void kernel_main() {
         }
 
         // ---- k-th value per Q block (row-broadcast by the writer), plus the per-row bias
-        for (uint32_t p = 0; p < KT; ++p) {
+        for (uint32_t p = 0; p < KTC; ++p) {
             tile_regs_acquire();
             cacc.wait_front(1);
             copy_begin(cb_acc);
@@ -254,7 +261,7 @@ void kernel_main() {
         cthr.wait_front(1);
         pack_reconfig_data_format(cb_mask);
         pack_untilize_dest_init<QUAD, MC>(cb_mask);
-        for (uint32_t chunk = 0; chunk < NBGT / MC; ++chunk) {
+        for (uint32_t chunk = 0; chunk < NBGT_L / MC; ++chunk) {
             cmask.reserve_back(1);
             for (uint32_t b = 0; b < MC / QUAD; ++b) {
                 const uint32_t c0 = chunk * MC + b * QUAD;
@@ -297,7 +304,7 @@ void kernel_main() {
         if constexpr (COARSE) {
             // ---- row max over the real columns: elementwise max of S + pad over the column tiles ...
             tile_regs_acquire();
-            for (uint32_t c = 0; c < NBGT; ++c) {
+            for (uint32_t c = 0; c < NBGT_L; ++c) {
                 const uint32_t dst = c == 0 ? 0 : 1;
                 copy_begin(cb_s);
                 copy_tile(cb_s, c, dst);
@@ -354,10 +361,11 @@ void kernel_main() {
 
             // ---- per chunk of PC columns: p = exp(scale (S + pad - m)), then l += p @ ones and acc += p @ v_bar
             cmb.wait_front(1);
-            for (uint32_t c0 = 0; c0 < NBGT; c0 += PC) {
-                const bool last = c0 + PC == NBGT;
+            for (uint32_t c0 = 0; c0 < NBGT_L; c0 += PC) {
+                const uint32_t w = NBGT_L - c0 < PC ? NBGT_L - c0 : PC;
+                const bool last = c0 + w == NBGT_L;
                 cp.reserve_back(PC);
-                for (uint32_t cc = 0; cc < PC; cc += QUAD) {
+                for (uint32_t cc = 0; cc < w; cc += QUAD) {
                     tile_regs_acquire();
                     copy_begin(cb_s);
                     for (uint32_t i = 0; i < QUAD; ++i) {
@@ -402,7 +410,7 @@ void kernel_main() {
                     cpart.pop_front(1);
                 }
                 mm_begin(cb_p, cb_const, 0);
-                for (uint32_t c = 0; c < PC; ++c) {
+                for (uint32_t c = 0; c < w; ++c) {
                     matmul_tiles(cb_p, cb_const, c, ONES, 0);
                 }
                 tile_regs_commit();
@@ -421,7 +429,7 @@ void kernel_main() {
                     cpart.pop_front(DT);
                 }
                 mm_begin(cb_p, cb_v, 0);
-                for (uint32_t c = 0; c < PC; ++c) {
+                for (uint32_t c = 0; c < w; ++c) {
                     cv.wait_front(DT);
                     for (uint32_t n = 0; n < DT; ++n) {
                         matmul_tiles(cb_p, cb_v, c, n, n);
@@ -461,7 +469,7 @@ void kernel_main() {
             cmb.pop_front(1);
 
             // ---- every block's row copied to all rows of its tiles
-            const uint32_t it = u % NBPT;
+            const uint32_t it = u % NL;
             ccot.wait_front(DT);
             for (uint32_t r = 0; r < 32 && it * 32 + r < NB; ++r) {
                 tile_regs_acquire();

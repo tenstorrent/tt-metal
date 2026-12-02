@@ -6,7 +6,8 @@
 
 `test_pool`: block means vs the mirror, and their gather: every device holds every shard. `test_route`: the block mask
 against tie-robust top-k bounds, with exact ties in the data, `k = k_max`, a cached second call, and in-place request
-swaps. `test_coarse`: the coarse output vs the mirror. `test_large_rungs`: the production rungs, device only: an eager
+swaps. `test_coarse`: the coarse output vs the mirror. `test_runtime_rows`: one instance built at a row capacity serves two
+row counts, each as the instance built at its rows, bit for bit, with no new program on the second. `test_large_rungs`: the production rungs, device only: an eager
 call, a two-call capture replayed back to back and a following all-gather complete. `test_traced_replays`: two
 consecutive calls captured once and replayed back to back reproduce eager, also after an in-place request swap.
 `test_repeated_calls`: many eager calls and trace replays all reproduce the first call (the per-call unit claims, unit
@@ -314,6 +315,86 @@ def test_coarse(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, pre
     logger.info(f"coarse vs mirror: PCC {pcc:.6f}, max abs err {float((a - b).abs().max()):.3e}")
     assert pcc >= 0.999, pcc
     torch.testing.assert_close(a, b, atol=3e-2, rtol=3e-2)
+
+
+@GALAXY_RING
+def test_runtime_rows(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, reset_seeds):
+    """The QUICK geometries (two row counts of one nb_pad) through one instance built at the larger: each call's mask
+    and coarse output equal the instance built at its own rows (same nb_pad and k_max) bit for bit, the mask passes
+    the top-k bounds, the coarse output matches the mirror, and the second row count compiles nothing. The same calls
+    through an instance at twice the larger rows (a wider nb_pad, of which a call computes the first tiles per shard,
+    with the call's own k_max): the coarse output and the mask's computed rows and columns equal the per-rows instance
+    bit for bit, the other columns of those rows are zero, and the second row count compiles nothing."""
+    sp = tuple(mesh_device.shape)[sp_axis]
+    geometries = [
+        build_vsa_geometry(segments, grid, sp_factor=sp, padded_len=rung)
+        for segments, grid, rung in (p.values for p in QUICK)
+    ]
+    capacity = max(g.rows_per_shard for g in geometries)
+    k_max = max(compute_topk(SPARSITY, g.n_blocks) for g in geometries)
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+
+    def build(rows: int) -> BlockTopKRouting:
+        return BlockTopKRouting(
+            mesh_device=mesh_device,
+            ccl_manager=ccl_manager,
+            sp_axis=sp_axis,
+            num_heads=HEADS,
+            head_dim=HEAD_DIM,
+            rows=rows,
+            k_max=k_max,
+        )
+
+    def outputs(case: _Case, routing: BlockTopKRouting) -> tuple[torch.Tensor, torch.Tensor]:
+        out = routing(*case.device, coarse=True)
+        mask, coarse = case.to_host(out["block_mask"]).long(), case.to_host(out["coarse_out"]).float()
+        ttnn.deallocate(out["block_mask"])
+        ttnn.deallocate(out["coarse_out"])
+        return mask, coarse
+
+    shared = build(capacity)
+    wide = build(2 * capacity)
+    assert wide.nb_pad > shared.nb_pad, (wide.nb_pad, shared.nb_pad)
+    assert len({g.rows_per_shard for g in geometries}) == 2, "the QUICK geometries must differ in rows"
+    for i, geometry in enumerate(geometries):
+        case = _Case(mesh_device, sp_axis, tp_axis, geometry, seed=i, tie=False)
+        assert case.nb_pad == shared.nb_pad, (case.nb_pad, shared.nb_pad)
+        own = build(case.rows)
+        shared.update(case.request, traced=False)
+        own.update(case.request, traced=False)
+        before = mesh_device.num_program_cache_entries()
+        mask, coarse = outputs(case, shared)
+        added = mesh_device.num_program_cache_entries() - before
+        own_mask, own_coarse = outputs(case, own)
+        label = f"rows {case.rows} of {capacity}"
+        logger.info(f"{label}: {added} new programs")
+        assert i == 0 or added == 0, f"{label}: {added} new programs on a second row count"
+        assert torch.equal(mask, own_mask), f"{label}: mask differs from the instance built at these rows"
+        assert torch.equal(coarse, own_coarse), f"{label}: coarse output differs from the instance built at these rows"
+
+        wide.update(vsa_routing_request(geometry, wide.nb_pad, case.k), traced=False)
+        before = mesh_device.num_program_cache_entries()
+        out = wide(*case.device, coarse=True, k_max=case.k)
+        added = mesh_device.num_program_cache_entries() - before
+        wide_mask, wide_coarse = case.to_host(out["block_mask"]).long(), case.to_host(out["coarse_out"]).float()
+        ttnn.deallocate(out["block_mask"])
+        ttnn.deallocate(out["coarse_out"])
+        wide_label = f"rows {case.rows} of {2 * capacity}"
+        logger.info(f"{wide_label}: {added} new programs")
+        assert i == 0 or added == 0, f"{wide_label}: {added} new programs on a second row count"
+        nb = case.nb_pad
+        rows_computed = wide_mask[..., :nb, :].unflatten(-1, (sp, wide.nb_pad))
+        assert torch.equal(rows_computed[..., :nb], own_mask.unflatten(-1, (sp, nb))), f"{wide_label}: mask differs"
+        assert not rows_computed[..., nb:].any(), f"{wide_label}: a column past the computed tiles is kept"
+        assert torch.equal(wide_coarse, own_coarse), f"{wide_label}: coarse output differs"
+        _check_mask(mask, _mirror_scores(case, shared), case.request, label)
+        ref = torch_reference(*case.shards, case.request)
+        block = torch.arange(case.rows) // VSA_TILE_TOKENS
+        real = case.request.counts[:, block] > 0
+        rows = coarse[:, 0].reshape(sp, case.rows, HEADS, HEAD_DIM)
+        pcc = _pcc(rows[real], ref["coarse"].permute(0, 2, 1, 3)[:, block][real])
+        logger.info(f"{label}: coarse vs mirror PCC {pcc:.6f}")
+        assert pcc >= 0.999, pcc
 
 
 @TRACED_RING

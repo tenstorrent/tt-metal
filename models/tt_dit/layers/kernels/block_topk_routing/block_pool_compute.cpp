@@ -8,7 +8,8 @@
 // units come from the reader's CB_UNITS pages, in claim order, up to the page holding UNITS. The caller has run
 // compute_kernel_hw_startup; the unpack and pack formats are set here.
 //
-// Compile-time args from CT: 0 H, 1 RT, 2 DT, 3 NBPT, 4 NX, 5 NY, 6 UNITS, 7 NCORES, 8 NBGT.
+// Compile-time args from CT: 0 H, 1 RT_ARG (the common arg holding RT, the call's tile rows, followed by NG, its
+// groups), 2 DT, 3 NBPT, 4 NX, 5 NY, 6 UNITS (at NG = NBPT), 7 NCORES, 8 NBGT.
 
 #include <cstdint>
 
@@ -31,13 +32,16 @@ template <uint32_t CT>
 void pool() {
     using namespace compute;
     constexpr uint32_t H = get_compile_time_arg_val(CT + 0);
-    constexpr uint32_t RT = get_compile_time_arg_val(CT + 1);
+    // The call's tile rows and groups: the common args at this index.
+    const uint32_t RT = get_common_arg_val<uint32_t>(get_compile_time_arg_val(CT + 1));
+    const uint32_t NG = get_common_arg_val<uint32_t>(get_compile_time_arg_val(CT + 1) + 1);
     constexpr uint32_t DT = get_compile_time_arg_val(CT + 2);
     constexpr uint32_t NBPT = get_compile_time_arg_val(CT + 3);
-    constexpr uint32_t UNITS = get_compile_time_arg_val(CT + 6);
     static_assert(DT <= 4, "DT output tiles must fit the fp32 DST");
-    using Layout = block_pool::Layout<H, RT, NBPT>;
-    static_assert(Layout::UNITS == UNITS, "host unit count must match the kernel layout");
+    using Layout = block_pool::Layout<H, NBPT>;
+    static_assert(
+        Layout::UNITS_MAX == get_compile_time_arg_val(CT + 6), "host unit count must match the kernel layout");
+    const Layout layout(RT, NG);
     CircularBuffer cbx(cb_x), cbps(cb_ps), cbz(cb_zero), cbo(cb_out), cbu(CB_UNITS);
     auto next_unit = [&]() {
         cbu.wait_front(1);
@@ -50,8 +54,8 @@ void pool() {
     pack_reconfig_data_format(cb_out);
 
     bool zero_ready = false;
-    for (uint32_t u = next_unit(); u < UNITS; u = next_unit()) {
-        const uint32_t g = Layout::decode(u).g;
+    for (uint32_t u = next_unit(); u < layout.UNITS; u = next_unit()) {
+        const uint32_t g = layout.decode(u).g;
         const uint32_t k_begin = g * BLOCK;
         const uint32_t k_end = min_u(k_begin + BLOCK, RT);
 
