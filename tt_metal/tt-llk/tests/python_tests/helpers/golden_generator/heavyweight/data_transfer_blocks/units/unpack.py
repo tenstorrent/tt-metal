@@ -320,6 +320,7 @@ class Unpack:
         Dest precision, so they keep more mantissa than :meth:`l1_to_src` would.
         """
         self.l1.check(l1_format)
+        dest_acc = as_dest_acc(dest_acc)
         dest_format = self.resolve_dest_format(dest_format, l1_format, dest_acc)
         if self.to_dest_formats:
             legal = self.to_dest_formats.get(l1_format, frozenset())
@@ -330,7 +331,9 @@ class Unpack:
                     f"narrow input has no 32-bit Dest target. Legal Dest "
                     f"formats for it: {sorted(str(f) for f in legal)}."
                 )
-        values = self.l1.read(l1_bytes, l1_format, geometry)
+        # The argument pins the layout read, the way l1_to_srcs pins its own:
+        # one dest_acc, not one in the signature and another in the geometry.
+        values = self.l1.read(l1_bytes, l1_format, geometry.but(dest_acc=dest_acc))
         # Truncate here. Unlike the FPU's write to Dest, this path has no
         # rounding stage, and a plain cast would round.
         keep = DEST_MANTISSA_BITS.get(dest_format)
