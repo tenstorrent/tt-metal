@@ -177,7 +177,12 @@ class DFlash2BatchGenerator(DFlash2Generator):
             s = _Slot(p=s_real, anchor=None, sp=sp, gen=gen, budget=budget, ignore_eos=ignore_eos)
         else:
             s = _Slot(p=s_real, anchor=first, sp=sp, gen=gen, budget=budget, ignore_eos=ignore_eos, tokens=[first])
-            s.done = budget <= 1 or (not ignore_eos and first in self.stop_ids)
+            # A verify block that cannot fit below max_seq_len never runs: finish the slot with its first token.
+            s.done = (
+                budget <= 1
+                or (not ignore_eos and first in self.stop_ids)
+                or s.p + self.rows > m.args.max_seq_len
+            )
         self.slots[slot] = s
         return first
 
