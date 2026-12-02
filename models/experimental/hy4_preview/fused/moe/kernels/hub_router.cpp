@@ -30,6 +30,12 @@
 #include "fin_relay.hpp"
 #endif
 
+// The serving form (ROUTER_ROWS, the plain slots last): the union / meta software after the scores in its own
+// form, the same bytes in the meta page and the picks buffer with fewer L1 accesses (below)
+#if defined(ROUTER_ROWS) && !defined(HY4_PLAIN_EARLY)
+#define HY4_HUB_FAST_UNION 1
+#endif
+
 namespace {
 // value v * 2^-frac -> BF16 bits, round to nearest
 inline uint16_t to_bf16(uint64_t v, int32_t frac) {
@@ -210,6 +216,16 @@ void kernel_main() {
         }
     }
 #endif
+#ifdef HY4_HUB_FAST_UNION
+    // what needs no score, done while the router cores work: the host-written row mask (constant during the launch)
+    // and the plain-slot count of the meta page (cleared just above)
+#ifdef HY4_ROW_MASK
+    const uint32_t fast_row_mask = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4_ROW_MASK)[0];
+#else
+    constexpr uint32_t fast_row_mask = 0xFFFFFFFFu;
+#endif
+    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1)[hy4moe::META_N_PLAIN / 2] = static_cast<uint16_t>(n_plain);
+#endif
     HY4_MARK(0, 0xA002);  // waiting for the router cores
     // 2. the scores
     volatile tt_l1_ptr uint32_t* delivered =
@@ -228,6 +244,7 @@ void kernel_main() {
 
     HY4_MARK(0, 0xA003);  // the router cores are in: union
     // 3. per row: top-K by score + bias (Q30), weights
+#ifndef HY4_HUB_FAST_UNION
 #ifdef HY4_ROW_MASK
     // The rows that decode in this pass: the set bits of a host-written word of this core's L1 (program.py row_mask).
     // A row whose bit is clear picks nothing: it is left out of the union, its weight is 0 on every slot (the plain
@@ -404,6 +421,82 @@ void kernel_main() {
 #endif
     meta16[0] = static_cast<uint16_t>(U);
     meta16[hy4moe::META_N_PLAIN / 2] = static_cast<uint16_t>(n_plain);
+#else  // HY4_HUB_FAST_UNION
+    // The rows' results from the picks buffer (router_writer.cpp wrote them before counting itself; the cache was
+    // invalidated after the wait) as words: two ids, two weights a word. A pick of the chip's experts sets its bit in
+    // a mask over the local ids and is recorded (row, local id, weight) in (row, pick) order; the union is the mask's
+    // bits in ascending id, then the recorded weights land in their slots in the order the hub always stored them.
+    (void)picks;
+    (void)scale_q16;
+#ifdef ROUTER_CANDIDATES
+    (void)cand_addr;
+#endif
+    static_assert(K % 2 == 0, "two picks a word");
+    const uint32_t row_mask = fast_row_mask;
+    constexpr uint32_t LW = expert_count > 0 ? (expert_count + 31) / 32 : 1;
+    uint32_t lmask[LW];
+    for (uint32_t i = 0; i < LW; ++i) {
+        lmask[i] = 0;
+    }
+    uint8_t rec_r[ROWS * K];
+    uint16_t rec_l[ROWS * K];
+    uint16_t rec_w[ROWS * K];
+    uint32_t n_rec = 0;
+    const uint32_t* pk = reinterpret_cast<const uint32_t*>(picks_addr);
+    volatile tt_l1_ptr uint32_t* pk_out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(picks_addr);
+    for (uint32_t r = 0; r < ROWS; ++r) {
+        const uint32_t row = r * K;  // [K ids | K weights] uint16 = K words
+        if (!((row_mask >> r) & 1)) {
+            for (uint32_t j = 0; j < K / 2; ++j) {
+                pk_out[row + j] = 0xFFFFFFFFu;  // ids 0xFFFF
+                pk_out[row + K / 2 + j] = 0;    // weights 0
+            }
+            continue;
+        }
+        for (uint32_t j = 0; j < K / 2; ++j) {
+            const uint32_t ids = pk[row + j];
+            const uint32_t ws = pk[row + K / 2 + j];
+            for (uint32_t h = 0; h < 2; ++h) {
+                const uint32_t e = h ? (ids >> 16) : (ids & 0xFFFF);
+                const uint32_t l = e - expert_base;
+                if (l < expert_count && e < E) {
+                    lmask[l >> 5] |= 1u << (l & 31);
+                    rec_r[n_rec] = static_cast<uint8_t>(r);
+                    rec_l[n_rec] = static_cast<uint16_t>(l);
+                    rec_w[n_rec] = static_cast<uint16_t>(h ? (ws >> 16) : (ws & 0xFFFF));
+                    ++n_rec;
+                }
+            }
+        }
+    }
+    // 4. the union (ascending expert id), per-row weights by slot, the plain slots
+    volatile tt_l1_ptr uint16_t* meta16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1);
+    volatile tt_l1_ptr uint16_t* w16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1 + hy4moe::META_W);
+    uint8_t slot_of[expert_count > 0 ? expert_count : 1];
+    uint32_t U = 0;
+    for (uint32_t i = 0; i < LW; ++i) {
+        uint32_t bits = lmask[i];
+        for (uint32_t l = i * 32; bits != 0; ++l, bits >>= 1) {
+            if (bits & 1) {
+                slot_of[l] = static_cast<uint8_t>(U);
+                meta16[1 + U] = static_cast<uint16_t>(l);
+                ++U;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < n_rec; ++i) {
+        w16[rec_r[i] * hy4moe::MAX_SLOTS + slot_of[rec_l[i]]] = rec_w[i];
+    }
+    for (uint32_t i = 0; i < n_plain && U < hy4moe::MAX_SLOTS; ++i) {
+        meta16[1 + U] = static_cast<uint16_t>(plain_id0 + i);
+        for (uint32_t r = 0; r < ROWS; ++r) {
+            w16[r * hy4moe::MAX_SLOTS + U] = ((row_mask >> r) & 1) ? 0x3F80 : 0;  // BF16 1.0
+        }
+        ++U;
+    }
+    meta16[0] = static_cast<uint16_t>(U);
+    // (META_N_PLAIN was stored before the wait)
+#endif  // HY4_HUB_FAST_UNION
 
     HY4_MARK(0, 0xA004 | (U << 16));  // sending the meta page and the release
     // 5. the meta page to every core, then the release

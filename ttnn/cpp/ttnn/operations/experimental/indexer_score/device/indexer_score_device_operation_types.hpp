@@ -139,6 +139,13 @@ struct operation_attributes_t {
     // block_cyclic -- device_causal_geometry indexes by SP-ring rank, so that would shift the causal diagonal.
     uint32_t key_stripe_split{1};  // 1 = pre-dedup. HASHED: it bakes the reader's invP divisors.
     // The (stripes, per-stripe chunk) pair the invP remap decodes with; the product is the global chunk either way.
+    // Query slab rows (query tokens of one SP rank's slab of the chunk), when the chunk the QUERIES come from is
+    // not the chunk the KEY cache is striped by: a pass of fewer rows than the cache's block-cyclic period, whose
+    // keys stay in the cache's stripes (block_cyclic) while its queries rotate over SP slabs of this many rows.
+    // nullopt = derived from the key stripe (chunk_local * key_compression_ratio * query split), as before. Fused
+    // full-mesh ring only. HASHED: it is baked into the reader (a define, only when set) and shapes the host
+    // geometry.
+    std::optional<uint32_t> query_slab_rows{std::nullopt};
     uint32_t key_stripes() const { return block_cyclic.has_value() ? block_cyclic->sp * key_stripe_split : 1; }
     uint32_t key_stripe_chunk() const {
         return block_cyclic.has_value() ? block_cyclic->chunk_local / key_stripe_split : 0;

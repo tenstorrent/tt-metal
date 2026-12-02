@@ -445,10 +445,24 @@ class DecodeModel:
             self.mtp_state = st.layers[self.layers]
             assert len(st.layers) == self.layers + 1 and not self.mtp_state.full
             self.mtp_state.head_next = self.heads_resident
+            # HY4_DRAFT_HEAD_BFP8=1 (off by default): the DRAFT head streams a BFP8 copy of the LM head (25.1 MB a
+            # chip beside the BF16 stream's 47.2; converted on the host: nearest, ties to even) instead of the BF16
+            # stream: half the bytes of the stage that takes a draft head's time (the lists: the stream at the DRAM's
+            # rate). Only drafts come from it: a draft is verified by the next pass's HEAD on the BF16 stream, so no
+            # committed token can change; what can change is how many drafts are accepted (goal50/x4/NOTES.md "THE
+            # DRAFT PATH", A: 4 of 1,000 third drafts on the host). The pass's own HEAD is untouched.
+            self.draft_head_bfp8 = os.environ.get("HY4_DRAFT_HEAD_BFP8") == "1"
+            draft_stream = stream
+            if self.draft_head_bfp8:
+                draft_stream = EF.head_stream(
+                    mesh_device,
+                    lambda c: head_w[c * EF.VOCAB_PER_CHIP : (c + 1) * EF.VOCAB_PER_CHIP],
+                    dtype=ttnn.bfloat8_b,
+                )
             self.draft_head = EF.EndsHead(
                 st,
                 self.mtp_sites()["head"],
-                stream,
+                draft_stream,
                 K=1,
                 resident=self.heads_resident,
                 relay_next=self.mtp_sites()["attn"] if self.mtp_p1_resident else None,
@@ -736,6 +750,11 @@ class DecodeModel:
             self.release_trace()
         finally:
             hostwrites.uninstall()
+            # (the windowed hub merges register themselves in a module list for tests/win_stats.py: this model's must
+            # leave it, or the list keeps their L1 tensors alive and a second build in the same device session fails)
+            from models.experimental.hy4_preview.fused.merges import topk_merge
+
+            topk_merge.WIN_HUBS[:] = [h for h in topk_merge.WIN_HUBS if h.mesh_device is not self.mesh]
             if self._opened:
                 self._opened = False
                 for submesh in self.mesh.get_submeshes():

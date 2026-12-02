@@ -648,6 +648,7 @@ class AttnLayer:
         ctx2=None,
         placed=None,
         fixed_land=None,
+        qa2=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -1100,8 +1101,26 @@ class AttnLayer:
         if x1_chunk is None:
             x1_chunk = int(_os.environ.get("HY4_P1_X1_CHUNK", "0"))
         self.x1_chunk = int(x1_chunk) if x1_chunk and self.x_planes == 1 and rows == L.ROWS else 0
+        # qa2 (8 rows, a shared-indexer set; HY4_P1_QA2=1 where the argument is not given): q_a on TWO cores of the
+        # pre group, an output tile each (fused/projections pre_units(qa_split=True): the same matmuls, the lane
+        # sums one chain over the two units: bit-equal). On a shared layer the pre hub's hand-over of Xa waits for
+        # the q_a unit on every chip (6.0 us from the release; the pool unit 3.7), and every chip's Xa ends when the
+        # last chip's q_a has come. The second unit takes the group's next free core ((2, 2); the rectangle has 15
+        # unit cores for 10 units) and the others keep their cores and DRAM banks. Not on a full set: there the
+        # hand-over waits for the index-query units, 1.6 .. 2.8 us behind q_a (goal50/dec/NOTES.md S18).
+        if qa2 is None:
+            qa2 = _os.environ.get("HY4_P1_QA2") == "1"
+        self.qa2 = bool(qa2) and rows == L.ROWS and not full
         assert self.x1_chunk % 64 == 0 and self.x1_chunk <= self.t.chunk, (self.x1_chunk, self.t.chunk)
         self.x_packet = self.x1_chunk or min(self.t.chunk, self.lay.payload)  # the bytes of a packet of X1
+        # HY4_P1_X3_CHUNK (bytes, a multiple of 64 at most the fabric's packet; unset / 0: the transport's packet): the
+        # bytes of a packet of X3 (a chip's 18,432 B of queries to every chip: 12,352 + 6,080 B as it is). A packet
+        # is stored and forwarded whole at every hop, so the last chip's queries are (hops - 1) times the LARGEST
+        # packet's time behind the neighbours'; three packets of 6,144 B halve that for one more packet a route on
+        # the sender (goal50/links2: 0.14 us a packet and route). A parameter of the op: no kernel text changes,
+        # the landings and their counts are the op's as before. Off by default.
+        self.x3_chunk = int(os.environ.get("HY4_P1_X3_CHUNK", "0")) if rows == L.ROWS else 0
+        assert self.x3_chunk % 64 == 0 and self.x3_chunk <= self.t.chunk, (self.x3_chunk, self.t.chunk)
         # x_own (HY4_P1_X_OWN=1; 8 rows, the broadcast as one op, more than one chip): the ROOT's own copy of x is
         # written by its 16 site cores, each its shard straight into the root's pre hub (fused/ihc_site
         # NormOut.own_hub), and the broadcast op has no own slot. The sender core pushes x through its one NoC
@@ -1251,6 +1270,7 @@ class AttnLayer:
             and self.host.pre is not None
             and getattr(self.host, "lw", None) is lw
             and self.host.latent_scale == self.latent_scale
+            and self.host.qa2 == self.qa2  # (the pre group's stream is laid out by its units)
         )
         self.lw = lw
         self.streams_from = self.host.streams_from if self.shared_streams else lw
@@ -1265,15 +1285,17 @@ class AttnLayer:
         rows_kw = {} if self.rows == L.ROWS else dict(rows=self.rows)
         # (a second program set reads the streams the host's groups hold: the same weights, the same stream format)
         held = (lambda name: getattr(self.host, name).weights) if self.shared_streams else (lambda name: None)
+        qa_kw = dict(qa_split=True) if self.qa2 else {}
         self.pre = self._group(
             P.pre_program,
-            lambda w: P.pre_units(w, gate_done=1),
+            lambda w: P.pre_units(w, gate_done=1, **qa_kw),
             lw,
             PRE_RECT,
             PRE_HUB,
             dict(x=lay.pre_x, out=lay.pre_out, stat=lay.pre_stat, meta=lay.pre_meta, status=lay.pre_status),
             gate_done=1,
             stream=held("pre"),
+            **qa_kw,
             **rows_kw,
         )
         self.query = self._group(
@@ -1586,7 +1608,7 @@ class AttnLayer:
         op_x3 = sender.op(
             self.at(lay.x3),
             x3_first,
-            min(t.chunk, x3_first),
+            min(self.x3_chunk or t.chunk, x3_first),
             MERGE[chip // 4],
             self.at(lay.m_query) + (chip % 4) * query_out,
             self.aword(chip % 4 if self.early_q else W_QARR),
@@ -1604,7 +1626,7 @@ class AttnLayer:
             op_x3b = second.op(
                 self.at(A_S2_X3),
                 query_out - x3_first,
-                min(t.chunk, query_out - x3_first),
+                min(self.x3_chunk or t.chunk, query_out - x3_first),
                 MERGE[chip // 4],
                 self.at(lay.m_query) + (chip % 4) * query_out + x3_first,
                 self.aword(chip % 4),

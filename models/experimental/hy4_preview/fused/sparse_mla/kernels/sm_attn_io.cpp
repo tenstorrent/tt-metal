@@ -266,6 +266,22 @@ void kernel_main() {
     {
         const uint32_t q_base = get_write_ptr(cb_q);
         uint32_t items = 0;
+        // the masks of partial last chunks, users ascending: they need only the counts, so they are made here, while
+        // the core still waits for its queries and its rows
+        for (uint32_t u = 0; u < USERS; ++u) {
+            const uint32_t here = sm::chunks_here<GROUPS, CHUNK>(counts[u], block, u);
+            const uint32_t last = sm::first_chunk<GROUPS>(block, u) + (here - 1) * GROUPS;
+            if (here && last == sm::ceil_div(counts[u], CHUNK) - 1 && counts[u] % CHUNK) {
+                const uint32_t valid = counts[u] % CHUNK;
+                cb_reserve_back(cb_mask, 1);
+                volatile tt_l1_ptr uint16_t* mask =
+                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_mask));
+                for (uint32_t i = 0; i < CHUNK; ++i) {
+                    mask[i] = i < valid ? 0 : 0xFF80;  // -inf
+                }
+                cb_push_back(cb_mask, 1);
+            }
+        }
 #if defined(SM_LAYER) && defined(SM_LAYER_EARLY)
         {
             const uint32_t land_x = get_common_arg_val<uint32_t>(TBL_L + 3 + 2 * group);
@@ -387,20 +403,6 @@ void kernel_main() {
         for (uint32_t i = 0; i < items; ++i) {
             cb_reserve_back(cb_q, DHt);
             cb_push_back(cb_q, DHt);
-        }
-        for (uint32_t u = 0; u < USERS; ++u) {
-            const uint32_t here = sm::chunks_here<GROUPS, CHUNK>(counts[u], block, u);
-            const uint32_t last = sm::first_chunk<GROUPS>(block, u) + (here - 1) * GROUPS;
-            if (here && last == sm::ceil_div(counts[u], CHUNK) - 1 && counts[u] % CHUNK) {
-                const uint32_t valid = counts[u] % CHUNK;
-                cb_reserve_back(cb_mask, 1);
-                volatile tt_l1_ptr uint16_t* mask =
-                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_mask));
-                for (uint32_t i = 0; i < CHUNK; ++i) {
-                    mask[i] = i < valid ? 0 : 0xFF80;  // -inf
-                }
-                cb_push_back(cb_mask, 1);
-            }
         }
     }
 

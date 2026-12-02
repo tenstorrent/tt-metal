@@ -190,6 +190,17 @@ from models.experimental.hy4_preview.tests.common import pcc  # noqa: E402
 
 LAYERS = 2
 K = int(os.environ.get("HY4_FENDS_K", "1"))
+W_DTYPE = ttnn.bfloat8_b if os.environ.get("HY4_FENDS_W") == "bfp8" else ttnn.bfloat16
+
+
+def stored_head(shard):
+    """The head's shard [ids, hidden] as its stream stores it: the BF16 values, or what the host's BFP8 conversion
+    of the stream's tiles makes of them (HY4_FENDS_W=bfp8)."""
+    if W_DTYPE == ttnn.bfloat16:
+        return shard
+    stream = ttnn.to_torch(EF.head_stream_host(shard, W_DTYPE)).float()[0, 0]
+    wt = stream.reshape(EF.COLS_PER_BANK, EF.HIDDEN, EF.BANKS, 32).permute(1, 2, 0, 3).reshape(EF.HIDDEN, EF.COLS * 32)
+    return wt[:, : shard.shape[0]].T.contiguous()
 
 
 def random_head(seed=31):
@@ -280,7 +291,8 @@ def build_head(mesh, coords, parse_only=False, virtual=None, shard=None):
         kw.update(parse_only=True, attn_kwargs=dict(parse_only=True))
     st = build_random(mesh, LAYERS, extra_sites=[EF.head_site(fn, base, scale)], extra_gammas=[norm_w], **kw)
     t0 = time.perf_counter()
-    stream = EF.head_stream(mesh, shard if shard is not None else random_shard(0))
+    # HY4_FENDS_W=bfp8: the head on a BFP8 stream (DecodeModel's HY4_DRAFT_HEAD_BFP8: the draft head's form)
+    stream = EF.head_stream(mesh, shard if shard is not None else random_shard(0), dtype=W_DTYPE)
     ttnn.synchronize_device(mesh)
     seconds = time.perf_counter() - t0
     head = EF.EndsHead(st, 2 * LAYERS, stream, K=K, virtual=virtual)
@@ -364,10 +376,10 @@ def test_head_solo(mesh_device):
     )
     assert pcc(want_x, x) > 0.99999 and torch.equal(hub["x"], x)
     logits = EF.read_logits(kept, [0])[0]
-    want = (x.double() @ shard.double().T).float()
+    want = (x.double() @ stored_head(shard).double().T).float()
     err = (logits - want).abs()
     logger.info(
-        f"HY4_MK11 fused ends HEAD solo: logits [8, {logits.shape[1]}] against float64 on the device's x and the stored BF16 head: pcc "
+        f"HY4_MK11 fused ends HEAD solo: logits [8, {logits.shape[1]}] against float64 on the device's x and the stored {'BF16' if W_DTYPE == ttnn.bfloat16 else 'BFP8'} head: pcc "
         f"{pcc(want, logits):.8f}, max abs {float(err.max()):.3e}, rms {float(err.pow(2).mean().sqrt()):.3e} (logits rms {float(want.pow(2).mean().sqrt()):.3f}); "
         f"the hub's logits range equal to the kept tensor {torch.equal(hub['logits'], logits)}"
     )
@@ -406,7 +418,7 @@ def log_stamps(st, head, what):
     for coord in sorted(stamps):
         s = stamps[coord] + [int(head.mt.core_words(words[coord], head.hub)[15])]
         d = [((v - s[0]) & 0xFFFFFFFF) / 1000.0 for v in s]
-        mb = EF.COLS * EF.ITEM / 1e6
+        mb = EF.COLS * EF.K_TILES * head.w_tile / 1e6  # (the stream's bytes a chip: 47.2 MB as BF16, 25.1 as BFP8)
         units = d[3] - d[2]
         logger.info(
             f"HY4_MK11 fused ends HEAD {what} stamps chip {coord}: x arrived {d[1]:.1f} us, units released {d[2]:.1f}, every list in "
@@ -699,7 +711,7 @@ def test_head_mesh(mesh_device, rung):
         logits = EF.read_logits(kept, chips)
         worst, rounds = (1.0, 0.0, None), {}
         for n, chip in enumerate(chips):
-            want = (x.double() @ random_shard(chip).double().T).float()
+            want = (x.double() @ stored_head(random_shard(chip)).double().T).float()
             p, e = pcc(want, logits[n]), float((logits[n] - want).abs().max())
             if p < worst[0]:
                 worst = (p, e, chip)

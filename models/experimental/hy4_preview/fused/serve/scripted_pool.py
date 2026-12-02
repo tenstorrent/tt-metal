@@ -53,8 +53,13 @@ class ScriptedPoolModel:
     pooled = True
     _opened = False  # (as a device model built on a mesh someone else opened)
 
-    def __init__(self, mesh_device=None, max_positions=65536, pool_frames=64, vocab=120832, pass_s=0.0, prefill_s=0.0, keep_logits=False, draft_steps=None, draft_miss=5, chain_whole=False, **ignored):  # fmt: skip
+    def __init__(self, mesh_device=None, max_positions=65536, pool_frames=64, vocab=120832, pass_s=0.0, prefill_s=0.0, keep_logits=False, draft_steps=None, draft_miss=5, chain_whole=True, prefill_grid=None, **ignored):  # fmt: skip
         self.mesh = mesh_device
+        if (
+            prefill_grid is not None
+        ):  # (a pass may start on a finer grid than the chunk: PrefillDecodeModel(prefill_grid=))
+            assert self.prefill_chunk % int(prefill_grid) == 0, prefill_grid
+            self.prefill_grid = int(prefill_grid)
         # the draft form: blocks of up to 2 + draft_steps rows; a draft is wrong once in ``draft_miss`` positions
         self.max_block = 1 if draft_steps is None else 2 + int(draft_steps)
         self.draft_miss = int(draft_miss)

@@ -349,10 +349,20 @@ void kernel_main() {
         hy4moe::pick_weights<K>(sq, scale_q16, weights);
         const uint32_t dst = picks_addr + column * 4 * K;  // row `column` of [ROWS][K ids | K weights] uint16
         const uint32_t stage = rowbuf + hy4moe::ROW_PICKS + (dst & 15u);  // (congruent mod 16 with the destination)
-        volatile tt_l1_ptr uint16_t* out = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(stage);
-        for (uint32_t j = 0; j < K; ++j) {
-            out[j] = static_cast<uint16_t>(best[j].id);
-            out[K + j] = weights[j];
+        if ((stage & 3u) == 0) {
+            // the same bytes as word stores (little endian: the even entry in the low half)
+            volatile tt_l1_ptr uint32_t* out32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage);
+            for (uint32_t j = 0; j < K / 2; ++j) {
+                out32[j] = (best[2 * j].id & 0xFFFFu) | ((best[2 * j + 1].id & 0xFFFFu) << 16);
+                out32[K / 2 + j] =
+                    static_cast<uint32_t>(weights[2 * j]) | (static_cast<uint32_t>(weights[2 * j + 1]) << 16);
+            }
+        } else {
+            volatile tt_l1_ptr uint16_t* out = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(stage);
+            for (uint32_t j = 0; j < K; ++j) {
+                out[j] = static_cast<uint16_t>(best[j].id);
+                out[K + j] = weights[j];
+            }
         }
         if (hy4moe::write_buf_free()) {
             noc_async_write(stage, get_noc_addr(hub_x, hub_y, dst), 4 * K);

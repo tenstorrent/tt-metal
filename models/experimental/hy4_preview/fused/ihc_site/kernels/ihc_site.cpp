@@ -174,6 +174,15 @@ constexpr bool empty_program = get_named_compile_time_arg_val("empty_program") =
 // tests only: leave this core's scratch page (projection, partial sums, mixes, coefficients) in the debug tensor
 constexpr bool debug = get_named_compile_time_arg_val("debug") == 1;
 
+// the unsplit form's non-root cores take the coefficient page the root multicast into the mix's first DEST section
+// (after batch 0's streams are in) instead of a section of its own; only in the builds of the split site's line
+// (the resident sites' and the heads': HY4_IHC_SPLIT / TERMS / NT): the default build's text stays as it was (its
+// compute threads are the largest kernel group of the decode programs)
+#if defined(HY4_IHC_SPLIT) || defined(HY4_IHC_TERMS) || defined(HY4_IHC_NT)
+constexpr bool defer_coef = root_exchange && !low_unpack && (stop_after == 0 || stop_after >= 4);
+#else
+constexpr bool defer_coef = false;
+#endif
 constexpr uint32_t xchg_pages = (K + 7) / 8;  // 8 cores' partials per exchange page
 constexpr uint32_t PART_BYTES = 512;          // face 1, rows 0..7 of the scratch page
 constexpr uint32_t PART_OFFSET = 1024;
@@ -375,6 +384,11 @@ void kernel_main() {
         } else {
             present(cb_w, w_tiles);
         }
+        if constexpr (norm_out && stop_after == 0 && split && !gamma_dram) {
+            // (resident: the norm's weight is in L1 from the start; the compute loads its first batch before the
+            // coefficient page arrives)
+            present(cb_gamma, py);
+        }
         if constexpr (stop_after == 0 || stop_after >= 3) {
             if (!root_exchange || is_root) {
                 cb_reserve_back(cb_xchg, xchg_n);
@@ -418,12 +432,6 @@ void kernel_main() {
                 noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_stat)), K);
 #endif
                 cb_push_back(cb_xchg2, stat_pages);
-            }
-        }
-        if constexpr (norm_out && stop_after == 0 && split) {
-            // (the statistic came with the coefficient page: the norm's weight is all the compute still waits for)
-            if constexpr (!gamma_dram) {
-                present(cb_gamma, py);
             }
         }
         if constexpr (norm_out && stop_after == 0 && !split) {
@@ -974,8 +982,14 @@ void kernel_main() {
             cb_wait_front(cb_xchg, xchg_n);
             tile_regs_acquire();
             copy_from(cb_xchg);
-            for (uint32_t i = 0; i < xchg_n; ++i) {
-                copy_tile(cb_xchg, i, i);
+            if constexpr (block_unpack && !low_unpack && xchg_n <= 4) {
+                // (the exchange pages in one unpacker run: consecutive fp32 pages into slots 0..xchg_n - 1)
+                unpack_pages(xchg_n);
+                copy_block(cb_xchg, 0);
+            } else {
+                for (uint32_t i = 0; i < xchg_n; ++i) {
+                    copy_tile(cb_xchg, i, i);
+                }
             }
             IHC_SFPU(ihc::split_sum<K, 0>);
             IHC_SFPU(ihc::split_sum<K, 1>);
@@ -991,18 +1005,11 @@ void kernel_main() {
             tile_regs_commit();
             pack_page(6, cb_coef_out);
             cb_pop_front(cb_xchg, xchg_n);
-        } else {
-            cb_wait_front(cb_coef2, 1);
-            tile_regs_acquire();
-            copy_from(cb_coef2);
-            copy_tile(cb_coef2, 0, 6);
-            tile_regs_commit();
-            tile_regs_wait();
-            IHC_RELEASE();
-            cb_pop_front(cb_coef2, 1);
         }
 
-        // x = (sum_j (pre'_j s) stream j + (c s) F) * gamma, packed as BF16: what the layer broadcasts
+        // x = (sum_j (pre'_j s) stream j + (c s) F) * gamma, packed as BF16: what the layer broadcasts. A core other
+        // than the root loads its first batch (F, gamma, streams) before it waits for the coefficient page the root
+        // multicast, and takes that page into slot 6 in the same DEST section.
         cb_wait_front(cb_gamma, py);
         cb_reserve_back(cb_xn, py);
         sfpu_setup();
@@ -1022,6 +1029,12 @@ void kernel_main() {
             copy_tile(cb_gamma, b, 5);
             unpack_pages(4);
             copy_streams(b);
+            if (b == 0 && !is_root) {
+                cb_wait_front(cb_coef2, 1);
+                copy_from(cb_coef2);
+                copy_tile(cb_coef2, 0, 6);
+                cb_pop_front(cb_coef2, 1);
+            }
             IHC_SFPU(ihc::xn_rows<0>);
             IHC_SFPU(ihc::xn_rows<1>);
             tile_regs_commit();
@@ -1187,9 +1200,21 @@ void kernel_main() {
             cb_wait_front(cb_xchg, xchg_pages);
             tile_regs_acquire();
             copy_from(cb_xchg);
+#if defined(HY4_IHC_SPLIT) || defined(HY4_IHC_TERMS) || defined(HY4_IHC_NT)
+            if constexpr (block_unpack && !low_unpack && xchg_pages <= 4) {
+                // (the exchange pages in one unpacker run: consecutive fp32 pages into slots 0..xchg_pages - 1)
+                unpack_pages(xchg_pages);
+                copy_block(cb_xchg, 0);
+            } else {
+                for (uint32_t i = 0; i < xchg_pages; ++i) {
+                    copy_tile(cb_xchg, i, i);
+                }
+            }
+#else
             for (uint32_t i = 0; i < xchg_pages; ++i) {
                 copy_tile(cb_xchg, i, i);
             }
+#endif
             MATH((ckernel::sfpu::sqrt_init<false>()));
             IHC_SFPU(ihc::param_norm<K>);
             MATH((ckernel::sfpu::sfpu_reciprocal_init<false>()));
@@ -1201,7 +1226,7 @@ void kernel_main() {
             tile_regs_commit();
             pack_page(6, cb_coef_out);
             cb_pop_front(cb_xchg, xchg_pages);
-        } else {
+        } else if constexpr (!defer_coef) {
             // the coefficient page the root core multicast into this core's state tensor
             cb_wait_front(cb_coef2, 1);
             tile_regs_acquire();
@@ -1223,6 +1248,17 @@ void kernel_main() {
         for (uint32_t b = 0; b < py; ++b) {
             tile_regs_acquire();
             copy_streams(b);
+            if constexpr (defer_coef) {
+                if (b == 0 && !is_root) {
+                    // (batch 0's streams are in before the root's coefficient page is waited for)
+                    cb_wait_front(cb_coef2, 1);
+                    copy_from(cb_coef2);
+                    copy_tile(cb_coef2, 0, 6);
+                    cb_pop_front(cb_coef2, 1);
+                    copy_from(cb_x);
+                    unpack_pages(4);
+                }
+            }
             IHC_SFPU(ihc::mix_rows<0>);
             IHC_SFPU(ihc::mix_rows<1>);
             tile_regs_commit();
@@ -1259,7 +1295,6 @@ void kernel_main() {
     }
     if constexpr (do_pre && norm_out && stop_after == 0) {
         // ---- x = y * (1 / RMS(y) of the row) * gamma, fp32, packed as BF16: what the layer broadcasts
-        cb_wait_front(cb_stat_in, 1);
         cb_wait_front(cb_gamma, py);
         cb_wait_front(cb_y, py);
         cb_reserve_back(cb_xn, py);
@@ -1267,11 +1302,13 @@ void kernel_main() {
         for (uint32_t b = 0; b < py; ++b) {
             tile_regs_acquire();
             copy_from(cb_y);
-            if (b == 0) {
-                copy_tile(cb_stat_in, 0, 5);  // stays in DEST for the other pages
-            }
             copy_tile(cb_y, b, 4);
             copy_tile(cb_gamma, b, 0);
+            if (b == 0) {
+                // (y and gamma of the first page are in before the statistic is waited for)
+                cb_wait_front(cb_stat_in, 1);
+                copy_tile(cb_stat_in, 0, 5);  // stays in DEST for the other pages
+            }
             IHC_SFPU(ihc::norm_rows<0>);
             IHC_SFPU(ihc::norm_rows<1>);
             tile_regs_commit();

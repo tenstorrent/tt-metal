@@ -41,6 +41,10 @@ void kernel_main() {
     constexpr uint32_t n = tokens / BANKS;  // pages of the chunk in a bank
     static_assert(tokens % BANKS == 0 && idx_page % 64 == 0 && out_page % 64 == 0 && off_page % 64 == 0);
     static_assert(topk * 2 <= idx_page && topk * 4 <= out_page);
+    if constexpr (inverse == 2) {
+        // deferred: untilize_gather_rows' writer computes and writes the row index (shared_scatter_writer.cpp)
+        return;
+    }
 
     const uint32_t r = get_arg_val<uint32_t>(0);
     const uint32_t idx_addr = get_common_arg_val<uint32_t>(0);
@@ -66,6 +70,7 @@ void kernel_main() {
     noc_async_read(get_noc_addr_from_bank_id<true>(0, table_addr), table_l1, 64);
     noc_async_read_barrier();
     invalidate_l1_cache();
+    asm volatile("" ::: "memory");  // (the staged pages are read below through plain pointers)
 
     volatile tt_l1_ptr uint32_t* ctr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ctr_l1);
     const uint32_t base = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(table_l1);  // the chip's first expert
@@ -76,17 +81,23 @@ void kernel_main() {
             first[e] = ctr[base + e];
         }
     }
+    // the local experts' counters in the RISC's local memory (same values, same sequential assignment)
+    uint32_t cnt[local];
+    for (uint32_t e = 0; e < local; ++e) {
+        cnt[e] = ctr[base + e];
+    }
     for (uint32_t j = 0; j < tokens; ++j) {
         const uint32_t at = (j % BANKS) * n + j / BANKS;  // the token's page in the staged chunk
-        volatile tt_l1_ptr uint16_t* in = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(idx_l1 + at * idx_page);
-        volatile tt_l1_ptr uint32_t* out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_l1 + at * out_page);
+        const tt_l1_ptr uint16_t* in = reinterpret_cast<const tt_l1_ptr uint16_t*>(idx_l1 + at * idx_page);
+        tt_l1_ptr uint32_t* out = reinterpret_cast<tt_l1_ptr uint32_t*>(out_l1 + at * out_page);
+#pragma GCC unroll 8
         for (uint32_t k = 0; k < topk; ++k) {
-            const uint32_t e = in[k];
+            const uint32_t le = static_cast<uint32_t>(in[k]) - base;
             uint32_t row = cap;
-            if (e - base < local) {
-                const uint32_t next = ctr[e];
+            if (le < local) {
+                const uint32_t next = cnt[le];
                 if (next < cap) {
-                    ctr[e] = next + 1;
+                    cnt[le] = next + 1;
                     row = next;
                     if (inverse) {
                         inv[next] = r * tokens + j;
@@ -96,6 +107,7 @@ void kernel_main() {
             out[k] = row;
         }
     }
+    asm volatile("" ::: "memory");  // the row index is in L1 before the NoC writes read it
 
     for (uint32_t b = 0; b < BANKS; ++b) {
         noc_async_write(
@@ -105,7 +117,7 @@ void kernel_main() {
         const uint32_t inv_addr = get_common_arg_val<uint32_t>(4);
         for (uint32_t e = 0; e < local; ++e) {
             const uint32_t a = first[e];
-            const uint32_t b = ctr[base + e];
+            const uint32_t b = cnt[e];
             if (b > a && a < cap) {
                 noc_async_write(inv_l1 + 4 * a, get_noc_addr_from_bank_id<true>(0, inv_addr + 4 * a), 4 * (b - a));
             }

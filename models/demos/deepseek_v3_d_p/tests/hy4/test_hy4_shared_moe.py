@@ -166,6 +166,10 @@ def test_hy4_sliced_moe(mesh_device, device_params, sp_axis):
     ckpt = base._ckpt()
     w = base._moe_weights(ckpt, layer)
     x = golden["hn"].to(torch.bfloat16)
+    rows = int(os.environ.get("HY4_SHARE_ROWS", "0"))  # (a pass of fewer rows: the golden's first rows)
+    if rows:
+        golden = {k: (v[:rows] if k in ("hn", "topk_idx", "topk_w") else v) for k, v in golden.items()}
+        x = x[:rows]
     S, H = x.shape
     picks = golden["topk_idx"].long()
     r_routed = ref.routed_moe(x, picks, golden["topk_w"], w["gate_up"], w["down"], limit=CFG.SWIGLU_LIMIT)

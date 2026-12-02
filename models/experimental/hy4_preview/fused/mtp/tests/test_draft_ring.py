@@ -239,3 +239,25 @@ def test_draft_ring(monkeypatch):
             f"HY4_G50D {label} 78 LAYERS, stalls on the program directly before by the ring's extra bytes (from, to, "
             f"stalls), 64 B steps: {runs}"
         )
+        # HY4_RING_WHATIF="sel:16000:40000:16" (a what-if on the DEFAULT ring): the same replay with the binaries of
+        # the program whose name starts so at every size from lo to hi: runs of sizes with the same stalls
+        if os.environ.get("HY4_RING_WHATIF"):
+            who, lo, hi, step = os.environ["HY4_RING_WHATIF"].split(":")
+            sid = next(long[i][0] for i, n in enumerate(long_names) if n.startswith(who + "["))
+            runs, last = [], None
+            for b in range(int(lo), int(hi) + 1, int(step)):
+                got = RL.trace_stalls([(s, nb, b if s == sid else bb) for s, nb, bb in long], DEFAULT_RING)
+                by = {}
+                for i, g in enumerate(got):
+                    if g[0] == 1:
+                        key = re.sub(r"\[\d+\]", "", long_names[i])
+                        by[key] = by.get(key, 0) + 1
+                if last is not None and last[2] == by:
+                    last[1] = b
+                else:
+                    last = [b, b, by]
+                    runs.append(last)
+            logger.info(
+                f"HY4_G50D {label} 78 LAYERS WHAT-IF, the DEFAULT ring, the binaries of {who} (from, to, stalls on the "
+                f"program directly before): {[(a, b, sum(by.values()), by) for a, b, by in runs]}"
+            )

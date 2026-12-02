@@ -506,7 +506,9 @@ def test_launch_ring(monkeypatch):
         names, long = list(ins), [((n,), *size_of[(n,)]) for n in ins]
         for n in range(78):
             full = n in full78
-            chain = [("p1", full, n == 0)] + ([("scan",), ("merge",), ("cut",)] if full else [])
+            # (HY4_SEL_ONE=1: a full layer's scan, merge and cut are ONE program, "sel")
+            sel = [("sel",)] if ("sel",) in size_of else [("scan",), ("merge",), ("cut",)]
+            chain = [("p1", full, n == 0)] + (sel if full else [])
             chain += [("p2", full), ("mlp", n == 0)]
             for pid in chain:
                 names.append(f"{pid[0]}[{n}]")

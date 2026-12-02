@@ -220,6 +220,24 @@ class Transport:
         self.wait_limit, self.timing = int(wait_limit), timing
         max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
         self.chunk = max_payload - max_payload % 64
+        # HY4_FABRIC_CHUNK (bytes, a multiple of 64; unset: the fabric's largest payload, 12,352 B): the packet of every
+        # op a program builds from this transport's ``chunk`` (the broadcast, the reduce's parts, and what the
+        # attention half's program sends with it). A packet is stored and forwarded whole at every hop, so a payload
+        # of several hops arrives one packet's time a hop later than it leaves: smaller packets overlap the hops, at
+        # the price of more packets for the sender and the routers to handle. Measured before it is used anywhere.
+        env_chunk = int(os.environ.get("HY4_FABRIC_CHUNK", "0"))
+        if env_chunk:
+            assert 64 <= env_chunk <= self.chunk and env_chunk % 64 == 0, env_chunk
+            self.chunk = env_chunk
+        # HY4_REDUCE_CHUNK (bytes, a multiple of 64; unset: ``chunk``): the packet of the REDUCE's ops only (a part
+        # to its head, a row sum to the root: one route each, so a packet more costs the sender 0.14 us and not four
+        # times that as in the broadcast). Measured 2026-11-28 with every op at 6,144 B: the reduce 1.6 us shorter
+        # (the hops overlap), the broadcast 3.6 us longer: this is the first without the second. Off by default.
+        self.reduce_chunk = self.chunk
+        env_reduce = int(os.environ.get("HY4_REDUCE_CHUNK", "0"))
+        if env_reduce:
+            assert 64 <= env_reduce <= self.chunk and env_reduce % 64 == 0, env_reduce
+            self.reduce_chunk = env_reduce
         rows, cols = topology.mesh_shape
         grid = mesh_device.compute_with_storage_grid_size()
         self.grid = (grid.x, grid.y)
@@ -508,7 +526,7 @@ class Transport:
             op = sender.op(
                 staging + (k - first) * self.part_bytes,
                 self.part_bytes,
-                min(self.chunk, self.part_bytes),
+                min(self.reduce_chunk, self.part_bytes),
                 cores[k],
                 base,
                 counter,

@@ -885,10 +885,16 @@ def head_site(fn: torch.Tensor, base: torch.Tensor, scale: torch.Tensor):
     )
 
 
-def head_stream_host(shard: torch.Tensor):
+# bytes of a streamed weight tile by the stream's format (EndsHead reads the format off the stream it is given)
+W_TILE = {ttnn.bfloat16: BF16_TILE, ttnn.bfloat8_b: 1088}
+
+
+def head_stream_host(shard: torch.Tensor, dtype=ttnn.bfloat16):
     """One chip's shard of the head [ids <= 3,776, hidden] -> its host stream tensor: [15 x 6144, 256] BF16 tiles,
     bank b's columns [32 b, 32 b + 32): the tile columns b * 15 + i of W^T, i = 0..14, one after the other (each
-    192 K tiles: one streamed item)."""
+    192 K tiles: one streamed item). ``dtype`` ttnn.bfloat8_b: the same tiles as BFP8 (1,088 B; converted here on
+    the host: nearest, ties to even), half the stream's bytes: for a head whose ids are only DRAFTS."""
+    assert dtype in W_TILE, dtype
     ids, hidden = shard.shape
     assert hidden == HIDDEN and ids <= COLS * 32
     wt = torch.zeros(HIDDEN, COLS * 32, dtype=shard.dtype)
@@ -896,17 +902,18 @@ def head_stream_host(shard: torch.Tensor):
     stream = (
         wt.reshape(HIDDEN, BANKS, COLS_PER_BANK, 32).permute(2, 0, 1, 3).reshape(COLS_PER_BANK * HIDDEN, BANKS * 32)
     )
-    return ttnn.from_torch(stream.contiguous()[None, None], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    return ttnn.from_torch(stream.contiguous()[None, None], dtype=dtype, layout=ttnn.TILE_LAYOUT)
 
 
-def head_stream(mesh_device, shards):
-    """shards: one [ids, hidden] tensor (every chip the same: bring-up) or a function chip -> [ids, hidden]."""
+def head_stream(mesh_device, shards, dtype=ttnn.bfloat16):
+    """shards: one [ids, hidden] tensor (every chip the same: bring-up) or a function chip -> [ids, hidden].
+    ``dtype``: head_stream_host's."""
     rows = COLS_PER_BANK * HIDDEN
     if callable(shards):
-        hosts = [head_stream_host(shards(c)) for c in range(mesh_device.get_num_devices())]
+        hosts = [head_stream_host(shards(c), dtype) for c in range(mesh_device.get_num_devices())]
         host = ttnn.from_host_shards(hosts, mesh_device.shape)
         return ttnn.to_device(host, mesh_device, memory_config=ML.stream_memory_config(rows))
-    one = head_stream_host(shards)
+    one = head_stream_host(shards, dtype)
     host = ttnn.from_host_shards([one] * mesh_device.get_num_devices(), mesh_device.shape)
     return ttnn.to_device(host, mesh_device, memory_config=ML.stream_memory_config(rows))
 
@@ -1037,6 +1044,11 @@ class EndsHead:
         assert st.mt is not None and st.hub is not None, "add a layer first: the HEAD uses the MLP half's transport"
         assert 1 <= K <= 16
         self.K, self.site_index, self.stream, self.virtual = int(K), int(site_index), stream, virtual
+        # the stream's tile format (head_stream(dtype=)): BF16, or BFP8 for a head of drafts: the streamer's item and
+        # block bytes and the units' weight buffer follow it; head_compute.cpp takes the format from the buffer
+        self.w_dtype = stream.dtype
+        assert self.w_dtype in W_TILE, f"the head's stream is BF16 or BFP8 tiles, not {self.w_dtype}"
+        self.w_tile = W_TILE[self.w_dtype]
         # resident (8 rows, the site chain; HY4_TAIL_HEADS=1 in fused/model DecodeModel): the site reads its entry
         # from the chain's range, where the MLP program before this one left it (its relay; that program runs with
         # MlpLayer.site_tail_off: fn^T, not terms), instead of fetching it: the caller knows that such a program is
@@ -1212,7 +1224,7 @@ class EndsHead:
             cb(CB_X, self.grid_crs, ttnn.bfloat16, ROW_TILE, K_TILES, row_tile=True),  # the same address on every core
             cb(CB_META, self.unit_crs, ttnn.uint32, 64, 1),
             cb(CB_CTL, self.unit_crs, ttnn.uint32, ctl_bytes, 1),
-            cb(CB_W, self.unit_crs, ttnn.bfloat16, BF16_TILE, 4 * KB),
+            cb(CB_W, self.unit_crs, self.w_dtype, self.w_tile, 4 * KB),
             cb(CB_OUT, self.unit_crs, ttnn.float32, ROW_TILE_F32, 2, row_tile=True),
         ]
         hx, hy = self.hub
@@ -1260,7 +1272,8 @@ class EndsHead:
         keep_like = kept if kept is not None else self._keep_like()
         unit_ct = [CB_X, CB_CTL, CB_OUT, K_TILES, hub_noc.x, hub_noc.y, self.K, VOCAB_PER_CHIP]
         unit_ct += list(ttnn.TensorAccessorArgs(keep_like).get_compile_time_args())
-        reader_ct = [CB_W, CB_CTL, CB_META, 1, ITEM, K_TILES // KB, KB, KB * BF16_TILE, 1, 4, 2, ITEM, 1, 0, 2 * ITEM]
+        item = K_TILES * self.w_tile  # (ITEM for a BF16 stream)
+        reader_ct = [CB_W, CB_CTL, CB_META, 1, item, K_TILES // KB, KB, KB * self.w_tile, 1, 4, 2, item, 1, 0, 2 * item]
 
         def kernel(source, cores, ct, rt, config, extra=()):
             names = {k for k, _ in extra}

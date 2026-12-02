@@ -1,0 +1,107 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Gate 1 of goal50/pf: the cache rows a stack's passes write with a fusion ON against the same stack with it OFF.
+
+    test_stack_rows    ONE stack alone a device session (fused/short/tests/test_short_stack.py test_stack_alone as it
+                       is: the serving form's switches, the prompt by passes, both caches read back and saved, the
+                       pass timed), once per entry of HY4_PF_FUSES ("off" first; names joined by "+": those of
+                       HY4_PF_FUSE, and "xg", the sliced MoE's trim, which is added to HY4_SHARED_TRIMS) and per rows
+                       of HY4_PF_ROWS; the files go to HY4_PF_OUT/<fuse>/rows_<rows>.pt
+    test_rows_equal    CPU: every layer slot's latent rows and index keys of each fusion against "off", bit for bit;
+                       where they differ, per row (tt/prefill_bridge.py row_report) and the test fails unless
+                       HY4_PF_ROWS_REPORT=1
+
+Never two stacks in one process. Lines start with HY4_PF (the stack's own with HY4_SP).
+"""
+
+import os
+
+import pytest
+import torch
+from loguru import logger
+
+from models.demos.deepseek_v3_d_p.tt.hy4 import ihc_fused
+from models.experimental.hy4_preview.fused.short.tests import test_short_stack as TS
+from models.experimental.hy4_preview.tt import prefill_bridge as pb
+
+FUSES = [v for v in os.environ.get("HY4_PF_FUSES", "off,ihc").split(",") if v]
+ROWS = [int(v) for v in os.environ.get("HY4_PF_ROWS", "4096,1024").split(",") if v]
+OUT = os.environ.get("HY4_PF_OUT", "generated/hy4_preview/logs/g50pf_rows")
+REPORT_ONLY = os.environ.get("HY4_PF_ROWS_REPORT", "0") == "1"
+SLICED_TRIMS = ("xg", "unit")  # (names of HY4_PF_FUSES that are trims of tt/hy4/shared_experts.py)
+
+
+@TS.galaxy
+@pytest.mark.timeout(0)
+@pytest.mark.parametrize("rows", ROWS)
+@pytest.mark.parametrize("fuse", FUSES)
+def test_stack_rows(mesh_device, fuse, rows):
+    names = [] if fuse == "off" else fuse.split("+")
+    trims = [n for n in names if n in SLICED_TRIMS]  # (a sliced-MoE trim of this line: added to the form's own)
+    ihc_fused.set_override([n for n in names if n not in SLICED_TRIMS])
+    saved, saved_trims = TS.OUT, os.environ.get("HY4_SHARED_TRIMS")
+    TS.OUT = os.path.join(OUT, fuse)
+    if trims:
+        os.environ["HY4_SHARED_TRIMS"] = ",".join([v for v in (saved_trims or "").split(",") if v] + trims)
+    logger.info(
+        f"HY4_PF rows [{TS.TD.LAYERS} layers, {rows} rows a pass]: fusions {names or 'none'} (HY4_SHARED_TRIMS "
+        f"{os.environ.get('HY4_SHARED_TRIMS', '') or 'none'}), files under {TS.OUT}"
+    )
+    try:
+        TS.test_stack_alone(mesh_device, rows)
+    finally:
+        TS.OUT = saved
+        ihc_fused.set_override(None)
+        if trims:
+            if saved_trims is None:
+                os.environ.pop("HY4_SHARED_TRIMS", None)
+            else:
+                os.environ["HY4_SHARED_TRIMS"] = saved_trims
+
+
+def test_rows_equal():
+    compared, bad = 0, []
+    for rows in ROWS:
+        ref_path = os.path.join(OUT, "off", f"rows_{rows}.pt")
+        if not os.path.exists(ref_path):
+            continue
+        ref = torch.load(ref_path)
+        for fuse in FUSES:
+            path = os.path.join(OUT, fuse, f"rows_{rows}.pt")
+            if fuse == "off" or not os.path.exists(path):
+                continue
+            got = torch.load(path)
+            assert (got["layers"], got["tokens"], got["cache_layers"], got["passes"]) == (
+                ref["layers"], ref["tokens"], ref["cache_layers"], ref["passes"]
+            ), "the two sessions wrote other prompts or other stacks"  # fmt: skip
+            n, slots_equal, slots = got["tokens"], 0, 0
+            for layer in range(got["cache_layers"]):
+                for kind, a, b in (
+                    ("latent", ref["latent"][layer], got["latent"][layer]),
+                    ("index keys", ref["index"].get(layer), got["index"].get(layer)),
+                ):
+                    if a is None:
+                        continue
+                    slots += 1
+                    a, b = a[: n - 1], b[: n - 1]  # (row n - 1 is the hand-over's, never read)
+                    same = a.contiguous().view(torch.int16) == b.contiguous().view(torch.int16)
+                    if bool(same.all()):
+                        slots_equal += 1
+                        continue
+                    rows_differ = int((~same).any(dim=-1).sum())
+                    r = pb.row_report(a.float(), b.float())
+                    worst = float((a.float() - b.float()).abs().max())
+                    logger.info(
+                        f"HY4_PF rows, {rows}-row stack, fusion {fuse} against off, slot {layer} {kind}: {rows_differ} of "
+                        f"{a.shape[0]} rows differ in a bit; {pb.format_report(r)}; largest difference {worst:.4f}"
+                    )
+                    bad.append((rows, fuse, layer, kind, rows_differ, round(r["min_row"], 6)))
+            logger.info(
+                f"HY4_PF rows, {rows}-row stack ({got['layers']} layers, {n} tokens, passes {got['passes']}), fusion {fuse} "
+                f"against off: {slots_equal} of {slots} slots (latent rows and index keys) EQUAL IN EVERY BIT"
+            )
+            compared += 1
+    if not compared:
+        pytest.skip(f"no pair of sessions under {OUT}")
+    assert REPORT_ONLY or not bad, f"rows that are not the unfused stack's in every bit: {bad}"

@@ -566,8 +566,9 @@ def goldens(eng, label):
 
     def bring(key, row, prompt, steps):
         assert store.begin(key, len(prompt) + steps) is not None
-        for start in range(0, len(prompt), CHUNK):
-            eng.prefill_pass(start, min(start + CHUNK, len(prompt)), prompt)
+        chunk = int(model.prefill_chunk)  # (4,096; the short stack alone: its rows)
+        for start in range(0, len(prompt), chunk):
+            eng.prefill_pass(start, min(start + chunk, len(prompt)), prompt)
         eng.copy_out(store.copy_out(key, 0, len(prompt)))
         store.bind(row, key)
         eng.write_tables(store.tables())
@@ -581,11 +582,15 @@ def goldens(eng, label):
 
     bring("short", 0, ids_s[:N_s], T_s)
     got_s, pcc_s, got_l, pcc_l, half = [], [], [], [], T_s // 2
+    # HY4_BE_KEEP_GOLDEN=<file>: every pass's ids and logits of this stage, to compare two jobs bit for bit (a switch
+    # off against on: fused/serve/tests/cmp_keep.py)
+    keep_path, kept = os.environ.get("HY4_BE_KEEP_GOLDEN", ""), {"row0": [], "row1": [], "multi": {}}
     for j in range(half):
         got, logits = one({0: (ids_s[N_s - 1 + j], N_s - 1 + j)})
         got_s.append(got[0])
         if logits is not None:
             pcc_s.append(pcc(short["logits"][j].float(), logits[0]))
+            kept["row0"].append((got[0], logits[0].clone()))
     bring("long", 1, ids_l[:N_l], T_l)
     for j in range(half, T_s):
         k = j - half
@@ -598,8 +603,10 @@ def goldens(eng, label):
             got_l.append(got[1])
         if logits is not None:
             pcc_s.append(pcc(short["logits"][j].float(), logits[0]))
+            kept["row0"].append((got[0], logits[0].clone()))
             if k < T_l:
                 pcc_l.append(pcc(long["logits"][k].float(), logits[1]))
+                kept["row1"].append((got[1], logits[1].clone()))
     # prompts of several lengths (prefixes of the long golden's prompt repeated), each fresh through the workbench and
     # decoded one step alone: the first token and the logits against the IN-PLACE model's of the same prompts
     # (fused/model/tests/test_inplace_ref.py's file, HY4_BE_INPLACE_FILE: the stack's caches read by the slot, no table)
@@ -623,6 +630,13 @@ def goldens(eng, label):
         multi[length] = (got[row], None if logits is None else logits[row].clone())
     if is_mock():
         return
+    if keep_path:
+        kept["multi"] = {length: (tok, lg) for length, (tok, lg) in multi.items()}
+        os.makedirs(os.path.dirname(keep_path) or ".", exist_ok=True)
+        torch.save(kept, keep_path)
+        logger.info(
+            f"HY4_BE {label} golden: ids and logits of {len(kept['row0'])} + {len(kept['row1'])} + {len(multi)} row passes kept in {keep_path}"
+        )
     lost = [j for j in range(T_s) if got_s[j] != want_s[j]]
     same_l = sum(a == b for a, b in zip(got_l, want_l))
     status = model.status()
@@ -986,6 +1000,23 @@ def blocks(model, label):
         assert ids_ok and int((r[between] != 0).sum()) == 0 and int((w[wbetween] != 0).sum()) == 0
         assert counts[0] > 0 and counts[1] > 0, counts
     a, b = runs["plain"]["out"], runs["blocks"]["out"]
+    if os.environ.get("HY4_BE_KEEP_BLOCKS") and not is_mock():
+        # (HY4_BE_KEEP_BLOCKS=<file>: both runs' committed tokens and the blocks' counters, to compare two jobs)
+        path = os.environ["HY4_BE_KEEP_BLOCKS"]
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        torch.save(
+            {
+                name: {
+                    "out": r["out"],
+                    "passes": r["passes"],
+                    "blocks_by_rows": r["stats"]["blocks_by_rows"],
+                    "blocks_drafts_accepted": r["stats"]["blocks_drafts_accepted"],
+                    "decode_passes": r["stats"]["decode_passes"],
+                }
+                for name, r in runs.items()
+            },
+            path,
+        )
     differ = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
     logger.info(
         f"HY4_BE {label} blocks: the committed tokens with blocks against the same requests without: "
