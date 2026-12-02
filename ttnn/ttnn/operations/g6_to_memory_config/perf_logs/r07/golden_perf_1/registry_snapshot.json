@@ -1,0 +1,43 @@
+{
+  "supported": {
+    "dtype": [
+      "BFLOAT16",
+      "BFLOAT8_B",
+      "BFLOAT4_B"
+    ],
+    "layout": [
+      "TILE"
+    ],
+    "rank": [
+      2,
+      3,
+      4
+    ],
+    "alignment": [
+      "tile_aligned",
+      "h_non_aligned"
+    ],
+    "in_scheme": [
+      "interleaved",
+      "height_sharded",
+      "width_sharded",
+      "block_sharded"
+    ],
+    "out_scheme": [
+      "interleaved",
+      "height_sharded",
+      "width_sharded",
+      "block_sharded"
+    ],
+    "in_buffer": [
+      "dram",
+      "l1"
+    ],
+    "out_buffer": [
+      "dram",
+      "l1"
+    ]
+  },
+  "exclusions": [],
+  "invalid": []
+}
