@@ -95,4 +95,16 @@ def test_p1d_dispatch(mesh_device, device_params):
         if call == 1:
             assert mesh_device.num_program_cache_entries() == entries, "the second call missed the program cache"
         print(f"P1D_DISPATCH_RESULT {FAB} W{W} call {call}: BIT-EXACT vs the torch model", flush=True)
+    if MODE != "mock":  # wall per call (eager, host-synced; the same buffers again: a cache hit), median of 10
+        import time
+
+        ts = []
+        for _ in range(12):
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.perf_counter()
+            mb.sparse_dispatch_2d(xbuf, rt, res)
+            ttnn.synchronize_device(mesh_device)
+            ts.append((time.perf_counter() - t0) * 1e3)
+        ts = sorted(ts[2:])
+        print(f"P1D_DISPATCH_TIME {FAB} W{W}: wall med {ts[len(ts) // 2]:.3f} ms min {ts[0]:.3f} ms", flush=True)
     res.release()
