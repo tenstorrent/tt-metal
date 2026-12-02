@@ -65,7 +65,7 @@ checks, device run of arm a on the fix head (prep1131.sh <sha>; T1131_SHA=<sha> 
   stays, `ring_lofi_image_requests` (3937, called by warmup at 3200) no longer warms the text job's LoFi programs.
 - Scratch dir removed at this hand-off; make a new one (`mktemp -d`, path in `.scratchdir`) when needed.
 
-## State at 01:35 PST 12-02 (run 4116): bisect answered, two commits ready, waiting on blx04 job 123 (chain j4)
+## State at 01:20 PST 12-02 (run 4116): bisect answered, two commits ready, waiting on blx04 job 123 (chain j4)
 
 Read this section first; the ones above are history.
 
@@ -76,7 +76,7 @@ Read this section first; the ones above are history.
   4025-4026 on the served commit), Sol sparse steps alone about 2x, both about 5x. Sheets: `/home/smarton/fasth3/private/lightx2v-static/bisect-s44/`.
 - Text cell (ex4 text, 10 s, seed 42; windows still1 (512,512,192) / still2 (512,224,192)): main (task 1122 arm e, job 105)
   0.23/0.14; b 0.22/0.13; h (ddss, HiFi2) 0.34/0.52; j (dddd, LoFi) 0.64/0.54; a (ddss + LoFi) 0.77/0.82.
-  Sheets: `.../lightx2v-static/text-s42/` (anchor b) and `.../text-s42-main/` (anchor main, made 01:25 PST). Both harm text jobs too.
+  Sheets: `.../lightx2v-static/text-s42/` (anchor b) and `.../text-s42-main/` (anchor main, made 01:18 PST). Both harm text jobs too.
   HyperFlow is in no LoFi table: it never ran LoFi by default.
 - Notifies queued in run 4116 (sent when the run ends): low (table check seeds 42/43, H3_SOL_ATTN=0 also turns LoFi off),
   normal (the bisect answer), low (the text cell).
