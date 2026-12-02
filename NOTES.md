@@ -178,3 +178,6 @@ Read this section first; the ones above are history.
 - Obligations o408 and o413: both span more than this task (HyperFlow, the CPU comparison, the variants), so this task
   filed milestone receipts (`lightx2v-defaults-landed`, 02:09 PST) and progress (02:01 and 02:20 PST), not a closing
   receipt. After the cleanup lands: one more milestone receipt each, scoped to this task's part.
+- Update of 02:22 PST (order o426, message id 2385; the finetunes at full steps as the quality baseline): other tasks'
+  work, nothing changes here. Acked with a pointer for its part (a): on the tip only `10eros-max` is left in
+  `SOL_DEFAULT_ON` (policy.py:111), with per-weights entries at :143, :149 and :189; the LoFi and one-dense-step tables are empty.
