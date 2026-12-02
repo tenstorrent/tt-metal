@@ -362,7 +362,7 @@ void MetalContext::teardown() {
         dprint_server_.reset();
     }
 
-    if (!get_cluster().is_mock_or_emulated()) {
+    if (watcher_server_) {
         watcher_server_->detach_devices();
     }
     watcher_server_.reset();
