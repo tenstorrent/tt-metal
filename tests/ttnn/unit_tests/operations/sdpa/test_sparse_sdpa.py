@@ -106,11 +106,13 @@ def split_k_ran(device, tt_q, tt_kv, tt_idx, kv_format, kc, v_dim=V_DIM):
     whole_q = to_dev(torch.zeros(1, H, grid.x * grid.y, k_dim, dtype=torch.bfloat16), device, ttnn.bfloat16)
     whole_idx = to_dev(torch.zeros(1, 1, grid.x * grid.y, topk, dtype=torch.int32), device, ttnn.uint32)
 
+    kv = unstaged_kv(device, tt_kv) if kv_format == SCALED_FP8_KV else tt_kv  # no staging CB
+
     def num_cbs(q, idx):
         ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
         try:
             ttnn.transformer.sparse_sdpa(
-                q, tt_kv, idx, v_dim, kv_format=kv_format, scale=k_dim**-0.5, k_chunk_size=kc, stage_kv=False
+                q, kv, idx, v_dim, kv_format=kv_format, scale=k_dim**-0.5, k_chunk_size=kc
             )
         finally:
             graph = ttnn.graph.end_graph_capture()
@@ -554,6 +556,12 @@ def _nd_sharded_dram_config(device, rows_per_shard, width=K_DIM):
     return ttnn.MemoryConfig(buffer_type=ttnn.BufferType.DRAM, nd_shard_spec=spec)
 
 
+def unstaged_kv(device, tt_kv):
+    """The same cache ND-sharded in DRAM: the op stages only interleaved kv, so this copy reads every pick from DRAM
+    (the unstaged reference)."""
+    return ttnn.to_memory_config(tt_kv, _nd_sharded_dram_config(device, tt_kv.shape[-2], tt_kv.shape[-1]))
+
+
 @run_for_blackhole()
 def test_sparse_sdpa_indexed_nd_sharded_kv(device):
     H, S, T, TOPK, kc, B = 32, 64, 256, 64, 32, 2
@@ -956,6 +964,7 @@ def test_sparse_sdpa_plan_follows_free_l1(device):
         pytest.skip(f"split-K needs S > cores ({cores}) and S % cores != 0")
     q, _, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: TOPK, seed=75)
     tt_packed, reconstructed = make_scaled_kv_cache(device, 1, T, seed=76)
+    unstaged_packed = unstaged_kv(device, tt_packed)  # the CB region without the staging CB
     tt_q = bf16_dev(q, device)
     tt_idx = idx_dev(indices, device)
     whole_q = to_dev(torch.zeros(1, H, cores, K_DIM, dtype=torch.bfloat16), device, ttnn.bfloat16)
@@ -966,7 +975,7 @@ def test_sparse_sdpa_plan_follows_free_l1(device):
         """Run the op. Return the output and the end of the CB region (0 on a program-cache hit)."""
         ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
         try:
-            out = scaled_sdpa(q_in, tt_packed, idx_in, kc, stage_kv=False)
+            out = scaled_sdpa(q_in, unstaged_packed, idx_in, kc)
         finally:
             graph = ttnn.graph.end_graph_capture()
         cbs = [node["params"] for node in graph if node["node_type"] == "circular_buffer_allocate"]
@@ -1047,7 +1056,6 @@ def test_sparse_sdpa_production_pcc(device, H, nv_id, cols):
 
 
 @run_for_blackhole()
-@pytest.mark.skipif("TT_METAL_WATCHER" in os.environ, reason="watcher runs skip KV staging")
 @pytest.mark.parametrize(
     "T,TOPK", [(1500, 1024), (3 * 2048 + 700, 2048)], ids=["below_one_block", "staged_blocks_and_partial_tail"]
 )
@@ -1062,16 +1070,16 @@ def test_sparse_sdpa_staged_kv_exact(device, T, TOPK, nv_id):
     tt_q, tt_idx = bf16_dev(q, device), idx_dev(indices, device)
     device.clear_program_cache()  # both runs build their program: the CB count tells them apart
 
-    def run(stage_kv):
+    def run(kv):
         ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
         try:
-            out = ttnn.to_torch(scaled_sdpa(tt_q, tt_packed, tt_idx, kc, stage_kv=stage_kv))
+            out = ttnn.to_torch(scaled_sdpa(tt_q, kv, tt_idx, kc))
         finally:
             graph = ttnn.graph.end_graph_capture()
         return out, sum(node["node_type"] == "circular_buffer_allocate" for node in graph)
 
-    staged, staged_cbs = run(True)
-    unstaged, unstaged_cbs = run(False)
+    staged, staged_cbs = run(tt_packed)
+    unstaged, unstaged_cbs = run(unstaged_kv(device, tt_packed))
     assert staged_cbs == unstaged_cbs + 1, "staging must take the free L1"
     assert torch.equal(staged, unstaged)
     assert_pcc_per_token(unstaged, golden(q, reconstructed, indices, SCALE, V_DIM))
@@ -1155,10 +1163,10 @@ def test_sparse_sdpa_staged_kv_reuse_across_lengths(device):
         q, _, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: TOPK, seed=101 + i)
         tt_packed, _ = make_scaled_kv_cache(device, 1, T, seed=111 + i)
         tt_q, tt_idx = bf16_dev(q, device), idx_dev(indices, device)
-        n = device.num_program_cache_entries()  # building the inputs runs (and caches) ops of their own
-        unstaged = ttnn.to_torch(scaled_sdpa(tt_q, tt_packed, tt_idx, kc, stage_kv=False))
+        unstaged = ttnn.to_torch(scaled_sdpa(tt_q, unstaged_kv(device, tt_packed), tt_idx, kc))
+        n = device.num_program_cache_entries()  # the inputs and the sharded reference cache programs of their own
         for _ in range(2):
-            staged = ttnn.to_torch(scaled_sdpa(tt_q, tt_packed, tt_idx, kc, stage_kv=True))
+            staged = ttnn.to_torch(scaled_sdpa(tt_q, tt_packed, tt_idx, kc))
             assert torch.equal(staged, unstaged), f"T={T}"
         if i > 0:
-            assert device.num_program_cache_entries() == n, f"T={T} recompiled the staged or unstaged program"
+            assert device.num_program_cache_entries() == n, f"T={T} recompiled the staged program"

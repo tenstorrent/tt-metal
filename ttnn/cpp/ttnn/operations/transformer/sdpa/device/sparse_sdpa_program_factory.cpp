@@ -15,7 +15,6 @@
 #include <tt-metalium/utils/work_split.hpp>  // corerange_to_cores
 #include <array>
 #include <cmath>
-#include <cstdlib>
 #include <bit>
 #include <string>
 #include <vector>
@@ -314,10 +313,8 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
     }
     // KV staging (kv_stage in sparse_sdpa_common.hpp) takes the L1 left after the op's other CBs (scaled FP8 kv, in
     // the picks' logical rows, so block-cyclic caches stage too). The copy reads runs of one DRAM bank's consecutive
-    // pages, so kv must be interleaved; staging is skipped when the L1 holds no whole block. Watcher's NoC checks take
-    // the kernel config buffer room the staged reader needs, so watcher runs read every pick from DRAM.
-    if (attrs.stage_kv && attrs.has_scaled_kv() && !t.kv.memory_config().is_sharded() &&
-        std::getenv("TT_METAL_WATCHER") == nullptr) {
+    // pages, so kv must be interleaved; staging is skipped when the L1 holds no whole block.
+    if (attrs.has_scaled_kv() && !t.kv.memory_config().is_sharded()) {
         namespace ks = ::sparse_sdpa::kv_stage;
         const bool bc = attrs.has_block_cyclic();
         const uint32_t chunk_local = bc ? attrs.block_cyclic->chunk_local : 0;

@@ -62,31 +62,30 @@ FORCE_INLINE uint32_t scale_row_offset(uint32_t row) {
 template <bool FusedDequant>
 using scale_elem_t = std::conditional_t<FusedDequant, uint16_t, uint32_t>;
 
-// fused_dequant_fp16_scale with a fast path for power-of-two scales (what the scaled-FP8 cast makes in practice):
-// the same bits for every input.
-FORCE_INLINE uint16_t fused_dequant_fp16_scale_fast(uint32_t bits) {
-    const uint32_t biased = (bits >> 23) & 0xff;
-    const int32_t e = static_cast<int32_t>(biased) - 127 + FUSED_DEQUANT_EXP_OFFSET;
-    if ((bits & 0x7fffffu) == 0 && biased != 0 && e >= -14 && e <= 16) {
-        return static_cast<uint16_t>(static_cast<uint32_t>(e + 15) << 10);
-    }
-    return fused_dequant_fp16_scale(bits);
+// FP32 scale fields. The scaled-FP8 cast makes power-of-two scales: a zero mantissa.
+constexpr uint32_t FP32_MANTISSA_BITS = 23;
+constexpr uint32_t FP32_MANTISSA_MASK = (1u << FP32_MANTISSA_BITS) - 1;
+constexpr uint32_t FP32_EXPONENTS = 256;
+FORCE_INLINE uint32_t fp32_biased_exponent(uint32_t bits) {
+    return (bits >> FP32_MANTISSA_BITS) & (FP32_EXPONENTS - 1);
 }
 
-// FP16 bits of each power-of-two FP32 scale by its biased exponent (fused_dequant_fp16_scale of a zero mantissa), in
-// the RISC's local memory: the scaled-FP8 cast makes power-of-two scales, so one load replaces the conversion.
+// fused_dequant_fp16_scale of every power-of-two FP32 scale, by biased exponent, in the RISC's local memory: one load
+// replaces the conversion.
 struct Pow2ScaleTable {
-    static inline uint16_t fp16[256];
+    static inline uint16_t fp16[FP32_EXPONENTS];
     static FORCE_INLINE void init() {
-        for (uint32_t e = 0; e < 256; ++e) {
-            fp16[e] = fused_dequant_fp16_scale(e << 23);
+        for (uint32_t e = 0; e < FP32_EXPONENTS; ++e) {
+            fp16[e] = fused_dequant_fp16_scale(e << FP32_MANTISSA_BITS);
         }
     }
 };
 
 // Copy the per-block scales of packed row `row` (of a run of slabs) into column 0 of its slab's scale broadcast tiles.
 // The row's scale words are read once, in a fixed-length loop. Fused dequant: a row of power-of-two scales takes them
-// from Pow2ScaleTable (initialized by the kernel), any other row from fused_dequant_fp16_scale_fast.
+// from Pow2ScaleTable (initialized by the kernel), any other row from fused_dequant_fp16_scale.
+// The loops are unrolled: this runs for every gathered row on the attention's critical path, and the rolled loops
+// cost ~75 us per op (GLM-5.3 shared layer).
 template <uint32_t ScaleBlocks, bool FusedDequant>
 FORCE_INLINE void scatter_packed_row(
     uint32_t packed_l1, uint32_t scale_tiles_l1, uint32_t row, uint32_t packed_row_bytes, uint32_t latent_row_bytes) {
@@ -103,11 +102,11 @@ FORCE_INLINE void scatter_packed_row(
     }
     const uint32_t tile_row_offset = scale_row_offset<ScaleBlocks>(row);
     if constexpr (FusedDequant) {
-        if ((mantissas & 0x7fffffu) == 0) [[likely]] {
+        if ((mantissas & FP32_MANTISSA_MASK) == 0) [[likely]] {
 #pragma GCC unroll 8
             for (uint32_t block = 0; block < ScaleBlocks; ++block) {
                 scale_tiles[block * tt::constants::TILE_HW + tile_row_offset] =
-                    Pow2ScaleTable::fp16[(words[block] >> 23) & 0xffu];
+                    Pow2ScaleTable::fp16[fp32_biased_exponent(words[block])];
             }
             return;
         }
@@ -115,7 +114,7 @@ FORCE_INLINE void scatter_packed_row(
 #pragma GCC unroll 8
     for (uint32_t block = 0; block < ScaleBlocks; ++block) {
         if constexpr (FusedDequant) {
-            scale_tiles[block * tt::constants::TILE_HW + tile_row_offset] = fused_dequant_fp16_scale_fast(words[block]);
+            scale_tiles[block * tt::constants::TILE_HW + tile_row_offset] = fused_dequant_fp16_scale(words[block]);
         } else {
             scale_tiles[block * tt::constants::TILE_HW + tile_row_offset] = words[block];
         }
@@ -280,7 +279,9 @@ FORCE_INLINE void cmd_buf_idle() {
     }
 }
 
-// Before loading rows that landed: drop stale cached lines (Blackhole) and keep the compiler from hoisting the loads.
+// Before loading rows that landed. invalidate_l1_cache() is only a fence while Blackhole's L1 data cache is off (the
+// default); TT_METAL_ENABLE_L1_DATA_CACHE_RISCVS turns it on. The empty asm keeps the compiler from hoisting the loads
+// above the landed check.
 FORCE_INLINE void landed_fence() {
     invalidate_l1_cache();
     asm volatile("" ::: "memory");

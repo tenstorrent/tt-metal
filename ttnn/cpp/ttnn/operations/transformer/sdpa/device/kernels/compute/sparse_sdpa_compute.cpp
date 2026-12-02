@@ -13,6 +13,11 @@
 // degenerates to a plain single-chunk softmax (no SALAD). Split-K: a HEAD segment hands its unnormalized state
 // to the writer; a TAIL segment merges the neighbour's HEAD state before normalizing.
 
+// Watcher builds: the unpack and pack TRISCs size-optimized, so the staged program fits the kernel config buffer
+// with watcher's checks (the math TRISC needs its compile-time constants folded).
+#if defined(WATCHER_ENABLED) && !defined(TRISC_MATH)
+#pragma GCC optimize("Os")
+#endif
 #include <algorithm>
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"

@@ -3116,7 +3116,8 @@ class ttMLA:
             "the indexer's output_tp_sequence_sharded must match this layer's reshard decision"
         )
         # k_chunk_size must be a multiple of 32 that divides TOPK. Each chunk ends in a flash rescale, so scaled-FP8
-        # KV (staged in L1, see sparse_sdpa stage_kv) takes 256-key chunks: 3-7% faster than 128 on GLM-5.3.
+        # KV (staged in L1, see kv_stage in sparse_sdpa_common.hpp) takes 256-key chunks: 3-7% faster than 128 on
+        # GLM-5.3.
         chunks = (256, 128, 64, 32) if kvpe.format == MlaKvCacheFormat.SCALED_FP8 else (128, 64, 32)
         k_chunk = next((c for c in chunks if idx.shape[-1] % c == 0), 32)
         # A compact buffer is addressed by slot directly, with no block-cyclic remap.
