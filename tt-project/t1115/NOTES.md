@@ -7,7 +7,9 @@ State at 21:08 PST 12-01 (end of run 4088): finished. The worktree's NOTES.md of
   3159993419c8 review fix round; 121 added lines). Argument: `MiniMaxH3Reference(image=..., anchor="first"|"last")` beside the
   plain reference pictures. Notes sent: `landed:`, sulphur 1858ed438173b300, user verdict notify.
 - Review (opus): block on d1dbd1ba29ba (5 findings), all fixed, re-review pass. `ttp checks --target origin/ltx-rt`: 4 passed on the
-  land head (run 4071 checks1115.log). `ttp slop`: no finding. Unit tests by exact id: `bash tt-project/t1115/cputest1115.sh <tree> <ids>`;
+  land head (run 4071 checks1115.log). `ttp slop` on this task's range (62f41ece11eb~1..3159993419c8): magic 0, no new duplicate. The hand-off check scans from
+  2c54fa19e0ee and counts magic +1: the `2` in `_temporal_position_grid(2, ...)[1]` (packing.py:309) of the i2v first_hold commit
+  4d6c36168b41, left as is and answered in the hand-off; the longest function `_denoise` is 501 lines before and after. Unit tests by exact id: `bash tt-project/t1115/cputest1115.sh <tree> <ids>`;
   the 3 new ones fail on base 2c54fa19e0ee (TypeError: unexpected keyword argument 'anchor').
 - Mystic (blx04 jobs 054 and 056): 22 clips, strips and rows in /home/smarton/fasth3/private/ref-anchor/ (rows.jsonl, clips/, strips/);
   TABLE.txt: Mystic 8 and 4 steps pass on ex2 and ex6 (16 of 16 anchored clips), the dense-job clip and the design-B clip pass
