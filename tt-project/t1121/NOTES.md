@@ -1,6 +1,6 @@
 # t1121: the clips-folder cell of "is the shimmer on tt-metal main?" (continues tasks 1108 and 1119)
 
-State 2026-12-01 21:20 PST: finished. CPU only, no device job, nothing for ltx-rt (`no_push`), nothing in serving.
+State 2026-12-01 21:18 PST: finished. CPU only, no device job, nothing for ltx-rt (`no_push`), nothing in serving.
 
 The one cell: `clips-folder`. The four Mystic render cells on main were taken off by the coordinator (20:56 PST 12-01:
 main cannot load the pruned Mystic and Turbo files; the driver-side re-pack is void; no repair).
