@@ -41,7 +41,8 @@ RANK = {"a": 0, "b": 5, "c": 6, "d": 7, "e": 8}  # sparse to dense; any other ar
 DESC = {"a": "as served", "b": "H3_SOL_ATTN=0", "c": "H3_SOL_ATTN=0, no low-res", "d": "every addition off", "e": "tt-metal main",
         "j": "dense by request, LoFi ring matmuls", "jh": "dense by request, HiFi2 ring matmuls", "h": "served schedule, HiFi2 ring matmuls",
         "xm": "as served, AGMM accurate + QKV/FF-up hifi4", "xs": "as served, no step cache", "xa": "as served, no AdaLN precompute",
-        "xv": "as served, VAE decoder HiFi4", "fix": "the fix's landing head at its tree defaults"}
+        "xv": "as served, VAE decoder HiFi4", "fix": "the fix's landing head at its tree defaults",
+        "clean": "the cleanup commit on the fix at its tree defaults"}
 WIN, GRID, EDGE, NF = 256, 64, 32, 8
 KEEP = ("name", "label", "job", "case", "kind", "seconds", "seed", "forwards", "mode", "arm_env", "arm_sinks", "size", "frames", "prompt_sha256",
         "weights", "pattern_ran", "lowres_forwards", "lowres_latent", "sol_schedule", "sol_asked", "ring_matmul_lofi", "noise_sha256",
@@ -100,7 +101,9 @@ def export_label(label):
             continue
         # a label <model>.fix renders arm a's tokens on the fix's landing head: its clips are exported as arm fix, apart
         # from the served commit's arm a of the same name
-        out = re.sub(r"-a-(s\d+)$", r"-fix-\1", name) if label.endswith(".fix") else name
+        # (<model>.clean: the same on the cleanup commit stacked on the fix, exported as arm clean)
+        arm = label.rsplit(".", 1)[-1] if label.endswith((".fix", ".clean")) else None
+        out = re.sub(r"-a-(s\d+)$", rf"-{arm}-\1", name) if arm else name
         clip, strip = OUT / "clips" / f"{out}.mp4", OUT / "strips" / f"{out}.jpg"
         rec = json.loads(marker.read_text())
         try:

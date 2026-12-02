@@ -324,8 +324,14 @@ def test_t1131(mesh_device):
             end = time.perf_counter()
             logger.remove(sink)
             schedule = getattr(pipeline, "_sol_schedule", None)
+            try:  # the ring matmul fidelity the attention was built with (None: the op's HiFi2)
+                built = str(pipeline._transformer.transformer_blocks[0].attn.sdpa_matmul_fidelity)
+            except Exception as e:
+                built = f"unknown: {type(e).__name__}"
             try:  # whether the tree ran this job's ring attention matmuls at LoFi (its default for some adapter jobs)
                 lofi = bool(pipeline._ring_matmul_lofi("image" if keys else "text", pm.video_latent_num_frames(c["frames"])))
+            except AttributeError:  # a tree without the per-request LoFi tables runs what the attention was built with
+                lofi = built.endswith("LoFi") if not built.startswith("unknown") else built
             except Exception as e:
                 lofi = f"unknown: {type(e).__name__}"
             for k in env:
@@ -347,7 +353,7 @@ def test_t1131(mesh_device):
             "prompt_sha256": cases[c["case"]]["sha256"][:12], "prompt_chars": cases[c["case"]]["chars"], "weights": weights,
             "pattern_ran": pattern, "lowres_forwards": n_low, "lowres_latent": low.group(3) if low else None,
             "sol_schedule": str(schedule), "sol_asked": str(asked_schedule), "sol_key": str(getattr(pipeline, "_sol_key", None)),
-            **req, "num_inference_steps": asked, "adapter": ADAPTER or None, "ring_matmul_lofi": lofi,
+            **req, "num_inference_steps": asked, "adapter": ADAPTER or None, "ring_matmul_lofi": lofi, "sdpa_matmul_fidelity_built": built,
             "render_s": round(end - t, 3), "to_denoise_s": round(start - t, 3),
             "step_s": [round(y - x, 3) for x, y in zip([start, *steps], steps)],
             "sections_s": {n: round(sum(m[1::2]) - sum(m[0::2]), 3) for n, m in marks.items() if len(m) % 2 == 0},

@@ -78,7 +78,8 @@ xs) export MINIMAX_H3_STEP_CACHE=0; T1131_LOAD_KEYS="$T1131_LOAD_KEYS MINIMAX_H3
 xa) export MINIMAX_H3_ADALN_PRECOMPUTE=0; T1131_LOAD_KEYS="$T1131_LOAD_KEYS MINIMAX_H3_ADALN_PRECOMPUTE" ;;
 xv) export H3_VAE_DECODER_MM_FIDELITY=HiFi4 ;;
 # fix: no load-time setting; the landing head of the fix at its tree defaults, kept apart from the served commit's clips
-fix) ;;
+# clean: the same for the cleanup commit stacked on the fix
+fix | clean) ;;
 *) echo "T1131_INPUT unknown variant $VARIANT of $LABEL"; exit 2 ;;
 esac
 E=$TT_DIT_CACHE_DIR/minimax-h3
