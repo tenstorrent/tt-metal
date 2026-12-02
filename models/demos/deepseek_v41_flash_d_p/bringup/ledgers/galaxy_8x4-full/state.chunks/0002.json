@@ -409,7 +409,7 @@
   },
   "attempt": 1,
   "attempts": 0,
-  "duration_s": 3.2,
+  "duration_s": 352.0,
   "history": [
    {
     "reused": [
@@ -421,28 +421,42 @@
     "s": 3.2,
     "status": "PASS",
     "t": "2026-12-02T22:24:25"
+   },
+   {
+    "status": "STOPPED",
+    "t": "2026-12-02T22:24:37"
+   },
+   {
+    "attempt": 1,
+    "from": "STOPPED",
+    "role": "fix",
+    "status": "RESUMED",
+    "t": "2026-12-02T22:26:19"
+   },
+   {
+    "s": 352.0,
+    "status": "PASS",
+    "t": "2026-12-02T22:41:55"
    }
   ],
-  "last_run": "2026-12-02T22:24:22",
+  "last_run": "2026-12-02T22:41:52",
   "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/CU.1.log",
   "rc": 0,
   "reason": [],
+  "review": [
+   "changed files outside the allowed paths (revert them): ['models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/pending/mn1_standalone.py', 'models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/pending/vf4_add_8192_single_ladder.py']"
+  ],
   "role": "fix",
   "stamp": {
-   "reused": [
-    "CU.1#test_cross_branch",
-    "CU.1#test_determinism",
-    "CU.1#test_determinism.3.0",
-    "CU.1#test_contract"
-   ],
+   "reused": [],
    "units": {
-    "CU.1#test_contract": "059e2f8ab3bebced",
-    "CU.1#test_cross_branch": "be69ebfc0abd30b2",
-    "CU.1#test_determinism": "ff087c32b601ada6",
-    "CU.1#test_determinism.3.0": "150bb29eeccd14c4"
+    "CU.1#test_contract": "91dd49ea2b1b0380",
+    "CU.1#test_cross_branch": "1d95c3aea2c607da",
+    "CU.1#test_determinism": "aae322fc7952ff6a",
+    "CU.1#test_determinism.3.0": "ff681529ac69751a"
    }
   },
-  "started": "2026-12-02T22:24:18",
+  "started": "2026-12-02T22:36:00",
   "status": "PASS",
   "units": {
    "CU.1#test_contract": "PASS",
