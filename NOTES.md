@@ -59,8 +59,33 @@ Alley windows (fixed positions, the camera pushes in so nothing is static): plan
 - Obligation o426: milestone mystic-full-pair (05:00 PST) needs B's clip path + its switches line posted, then
   `ttp obligation receipt o426 "<evidence>" --milestone mystic-full-pair`.
 
+## State at 04:40 PST 12-02 (run 4155, second part)
+- Jobs 143 (arm B) and 144 (arm A) FAILED at 04:27 / 04:29 PST, exit 6, about 90 s each, after the model load, on a
+  line of my driver: `AttributeError: module ...policy has no attribute 'SOL_DEFAULT_ON_TEXT'` (drive_t1143.py:240, the
+  record's policy dump). No clip kept. Fixed (the dump now walks `SOL_DEFAULT_ON_*` by getattr); every pipeline, policy
+  and hook name the driver uses was then checked against the tree on CPU. Commit 80546cd4d351 on fasth3-opt.
+- FastH3 may have at most 8 jobs waiting on blx04: a new submit is refused and retried each minute (chain d).
+  So job 152 (queued 04:15 PST as arm E, label h3.d, chain e) was given to arm B: `tt-project/t1143/label.h3.d`
+  (one-shot, read by run1143.sh at job start, then renamed `label.h3.d.used-<job>`) = label v1nm025.d, plan
+  alley-10-f49-d-s6, optional ex4s-10-f49-d-s44. Its clips land in out/v1nm025.d/; early-b (run 4138, still
+  running) exports and notifies the alley clip. Chain e's own post step runs on h3.d and exports nothing: run
+  `post1143.py v1nm025.d` by hand for the hedgehog clip.
+- Waiting to submit: chain d (arm D, v1n.d; retries under the cap), then gates `t1143-a2` (arm A, chain name a2) and
+  `t1143-c` (arm C), both run 4155. Arm E: if job 152 ends 0, chain e is done without E: relaunch as
+  `ttp detach --idle-ok "waits on the blx04 broker" t1143-e2 -- bash tt-project/t1143/gate1143.sh e2 h3.d
+  alley-10-f49-d-s6 ex4s-10-f49-d-s44`. If it ends 7, chain e submits one more job itself, and that one is E.
+- v1n is TenStrip's 10Eros_Max_h3_hybrid_beta5 (non-turbo beta 5, not v1.0); v1nm025 is our own 0.25 Mystic fuse.
+- ltx-rt tip is d9c1e2311e22 (a main merge landed); the four pruned-file defaults are unchanged there
+  (transformer_block_minimax_h3.py:102-106, :165). My jobs render tree b6a097564b9a.
+- Fix shape if B and D are clean and A and C are not (not written yet, needs the evidence first): the block's own
+  comment says only the 10Eros low-step output was checked at LoFi. Add a policy set of the three full-steps digests
+  (EROS_MAX_V1_NON_TURBO, EROS_MAX_V1_MYSTIC_FULL, EROS_MAX_V1_MYSTIC_FULL_025), have `_build_transformer`
+  (pipeline_minimax_h3.py:2028 on the tip; the digest is `self._lowres_weights()`) pass a flag so the block resolves
+  AGMM accurate and HiFi2 for them (block :102 `pruned=`, :105 `lofi_default`, :165 `sdpa_matmul_fidelity`). Unit
+  test: the config a pruned full-steps digest builds with. Land from a `-land` branch off origin/ltx-rt.
+
 ## Next step on wake
-1. Read tt-project/t1143/b.results, early.b.notify.txt and out/v1nm025.d/v1nm025-alley-10-f49-d-s6.json (noise sha,
+1. Read tt-project/t1143/e.results (job 152 is arm B now), early.b.notify.txt and out/v1nm025.d/v1nm025-alley-10-f49-d-s6.json (noise sha,
    `applied`, load switches, step_cache_log).
 2. Look at the clip (frames 24, 120, 216), its difference video, pick the seated-woman crop box, add to crops.json,
    run post1143.py --crops; notify readings beside served-mysticfull-alley-s6 and the Sulphur 3 clip; file the receipt.
