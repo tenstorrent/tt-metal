@@ -30,6 +30,19 @@ constexpr auto kBalancedQkFidelity = MathFidelity::HiFi3;
 // BALANCED runs its QK at kBalancedQkFidelity; ACCURATE and the BF16 recipes at the compute config's.
 constexpr bool kBalancedQk = recipe::fp32 && !recipe::accurate;
 
+// The no-MOP matmul's per-phase reset (ADDR_MOD_5) with fidelity step `incr`: 1 replays the recorded phases in order,
+// 2 runs phases 0, 2 (recipe::qk_short_srca_tiles). MATH only; the init restores step 1.
+template <int incr>
+ALWI void recipe_mm_fidelity_step() {
+    MATH((addr_mod_t{
+        .srca = {.incr = 0, .clr = 1, .cr = 1},
+        .srcb = {.incr = 0, .clr = 1, .cr = 1},
+        .dest = {.incr = 0, .clr = 1, .cr = 1},
+        .fidelity = {.incr = incr, .clr = 0},
+    }
+              .set(ADDR_MOD_5)));
+}
+
 // The pack-to-unpack handshake overlaps row-max reduction with QK packing.
 constexpr bool reduce_trigger_supported = true;
 
@@ -362,9 +375,33 @@ ALWI void blocked_matmul_and_pack_body(
     uint32_t in0_index = in0_index_start;
     uint32_t in1_index = in1_index_start;
     for (uint32_t inner = 0; inner < inner_dim; ++inner) {
-        if constexpr (kBalancedQk && transpose) {
+        if constexpr (kBalancedQk && transpose && recipe::qk_short_srca_tiles > 0) {
+            // The short-srcA inner tiles: phases 0 and 2 of the HiFi3 image (ADDR_MOD_5's fidelity step 2), then the
+            // rest at all three phases.
+            static_assert(!recipe::wormhole, "short-srcA QK: the Blackhole no-MOP matmul's ADDR_MOD_5");
+            UNPACK((llk_unpack_AB_matmul(in0_cb, in1_cb, in0_index, in1_index, subblock_w, subblock_h, matmul_stride)));
+            if (inner == 0) {
+                recipe_mm_fidelity_step<2>();
+            }
+            if (inner == recipe::qk_short_srca_tiles) {
+                recipe_mm_fidelity_step<1>();
+            }
+            if (inner < recipe::qk_short_srca_tiles) {
+                MATH((llk_math_matmul_no_mop<kBalancedQkFidelity, MM_THROTTLE, 2>(
+                    in0_cb, in1_cb, dst_index, subblock_w, subblock_h)));
+            } else {
+                MATH((llk_math_matmul_no_mop<kBalancedQkFidelity, MM_THROTTLE>(
+                    in0_cb, in1_cb, dst_index, subblock_w, subblock_h)));
+            }
+        } else if constexpr (kBalancedQk && transpose) {
             UNPACK((llk_unpack_AB_matmul(in0_cb, in1_cb, in0_index, in1_index, subblock_w, subblock_h, matmul_stride)));
             MATH((llk_math_matmul_no_mop<kBalancedQkFidelity, MM_THROTTLE>(
+                in0_cb, in1_cb, dst_index, subblock_w, subblock_h)));
+        } else if constexpr (recipe::pv_short_srca && !transpose) {
+            // V without low mantissa bits: phase 0 of the HiFi2 image is the whole product.
+            static_assert(!recipe::accurate && !recipe::wormhole, "short-srcA PV: a two-phase (HiFi2) PV");
+            UNPACK((llk_unpack_AB_matmul(in0_cb, in1_cb, in0_index, in1_index, subblock_w, subblock_h, matmul_stride)));
+            MATH((llk_math_matmul_no_mop<MATH_FIDELITY, MM_THROTTLE, 1>(
                 in0_cb, in1_cb, dst_index, subblock_w, subblock_h)));
         } else {
             matmul_block_no_mop(
@@ -372,6 +409,11 @@ ALWI void blocked_matmul_and_pack_body(
         }
         in0_index++;
         in1_index += in1_stride;
+    }
+    if constexpr (kBalancedQk && transpose && recipe::qk_short_srca_tiles > 0) {
+        if (inner_dim <= recipe::qk_short_srca_tiles) {
+            recipe_mm_fidelity_step<1>();
+        }
     }
     tile_regs_commit();
 
