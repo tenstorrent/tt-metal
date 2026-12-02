@@ -13,43 +13,16 @@ message id 2382: memory file preference-model-accuracy-method-standing-user-msg-
   clips/; TABLE.txt and pairs/ still to write).
 - Ledger: blx04 changes #6919 (data folder), #6920 (result folder).
 
-## Live jobs (10:02 PST 12-02, run 4222)
-- The host rebooted 09:55 PST (broker power cycle 218, chip 18 off the bus). blx04 job 209 (tw-lxd) expired in the
-  line and never ran; run 4209's chain and post1124 died with the reboot. Relaunched in run 4222:
-  `twins1124c` = chain1124.sh tw-lxd lx.d c4-s42,ex4-s44 - (it took job 209 up as expired, no try; tw-lxd.2 was
-  refused once at 09:58 PST behind task 1150 by FastH3's own order, then submitted 10:00 PST as blx04 job 225, queued) and
-  `post1124` = after.sh state/runs/4222/twins1124c.rc post1124.sh (readings and sheet rows r3-lightx2v-c4,
-  r3b-lightx2v-ex4). Wake check: `ttp detach --check tt-project/state/runs/4222/post1124.rc`. wait.list is not used.
-  Expected end 10:45-11:30 PST, 12:30 PST at the latest. Progress recorded on o410, o413, o440, o408, o379 at about 10:00 PST.
-- Budget: about $11 of the task's $110 was left at 10:02 PST. The last wake must stay lean: read post1124.log, the
-  lx.d rows (grep them from TABLE.txt, do not print the file), two stills (look/twin-*lightx2v-ex4*, lx.d frames),
-  one DIFF.txt paragraph, then result.json from FINAL-DRAFT.md (worktree root; fill the LXD: lines and the job id).
-  Task 1129's spec had the note to sulphur for 81d383b479ef as its step 8: no second note from here.
-- The 158 against 97 gap (coordinator 09:45 PST: "stays yours"): reported open in FINAL-DRAFT.md with what is known
-  (authors' text clips 1278 against 764 at 448x256, not clean because of LightX2V's colour patches).
-- All four CPU references are done (ref-r1, ref-r3, ref-ex4-lx, ref-ex4-hf): nothing of ours runs on the CPU.
-  The 02:32 PST out-of-memory kill and refrun.sh's guards are in git history (f11bcff0f410). tt-buddy note
-  6872a2f759f01f58: blx04's broker may power-cycle the host even while CPU-only jobs run, so a CPU reference keeps
-  its saved forwards (refrun.sh replays them from disk).
-- twins1124b (run 4128's launch; tt-project/state/runs/4128/twins1124b.log; alive at 07:42 PST): chain1124.sh per
-  label. tw-lxe done (blx04 job 127), tw-hfd done (job 136). tw-hfe try 1 was blx04 job 148 (03:50-05:04 PST): it kept
-  hf.e-c4-s42 and stopped itself before hf.e-ex4-s44 ("OutOfTime: hf.e-ex4-s44: 32 s left, the clip needs about
-  60 s"; main's HyperFlow weights were not cached: weight_load 370 s). Try 2 was blx04 job 173 (06:18 PST submit,
-  07:29-07:37 PST run, completed, exit 0, 474 s): it rendered hf.e-ex4-s44 only. Main writes no HyperFlow weights
-  to disk ("converted in memory, no leaf written": load 414 s again), so a main job fits one clip, never two.
-  tw-lxs is done: blx04 job 191 (07:38 PST submit, ended 08:59 PST, completed, exit 0): lx.s-c4-s42 and
-  lx.s-ex4-s44 in out/lx.s/. The chain (twins1124.sh pid 4104209, chain1124.sh tw-lxd pid 4146659 at 09:06 PST) is
-  submitting tw-lxd (lx.d, c4-s42 and ex4-s44): refused five times 09:00-09:06 PST because FastH3's line on blx04
-  held 8 jobs (the cap); it retries by itself every 90 s, t1143 goes first. tw-lxd.state has no job id until the
-  submit is taken. Never jump the line. This broker has no `ttp devq` runner: read the job's row
-  (`tt-device-mcp status -j <id>`; `tt-device-mcp status` alone prints the line), tw-*.state and the chain log;
-  a job's log is /var/log/tt-device-broker/<date>_<id>.log.
-- The wake check reads the broker live (run 4184): a wait.list line `job:<chain state file> <what>` takes the last
-  job id in that state file and is over once its row says neither queued nor running (wait1124.sh, 0326fdb2d336).
-- tw-hfs is done: blx04 job 114, clips hf.s-c4-s42, hf.s-c4-s42-sol0, hf.s-ex4-s44 in out/hf.s/. Its tw-hfs.done says 1
-  because run1124.sh's pass check matched a loader log line ("0 failed"); the test passed (fixed, 6c309df7b174).
-  hf.s-c4-s42-sol0's record says pattern_ran "ssssssss": a driver label fault (fixed); it ran the dense ring on every
-  forward (sol_schedule None). sheet1124.py reports it right; never hand-edit a record.
+## Live jobs
+
+Nothing live (10:30 PST 12-02, run 4225). tw-lxd (label lx.d, blx04 job 225) ended completed exit 0 at 10:07 PST;
+post1124 read it (rc 0, 10:08 PST) and rebuilt TABLE.txt and index.html with four columns on the two LightX2V rows.
+lx.d reading (DIFF.txt, last paragraph): ex4 21.07 dB all frames / 25.08 frames 0-8 against the authors' (main 21.04 / 25.08,
+as served 19.3), states after forwards 1-3 within 0.63% / 1.8% / 6.9% (main 0.62% / 1.9% / 7.4%); c4 text 16.42 dB (main 16.13,
+as served 15.02), forward 1's velocity 25% rms off the authors' on main and ltx-rt alike; stills: the authors' and main's colour
+blobs at the same places and frames, none as served. The speed defaults were switched back as a group: Sol-Attn alone is not
+isolated for LightX2V. Lossless sharpness at frame 120, ex4: authors HyperFlow 1229, LightX2V 1245; ltx-rt 1187, 1273; main 1192, 1235.
+The final hand-off (result.json of run 4225) carries FINAL-DRAFT.md as its message; status done, no_push.
 
 ## Readings: one command per clip
     cd /home/smarton/fasth3/data/t1124/look2 && /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-cpu \
