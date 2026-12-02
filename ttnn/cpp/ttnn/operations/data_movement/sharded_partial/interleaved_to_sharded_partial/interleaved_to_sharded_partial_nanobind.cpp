@@ -25,16 +25,16 @@ void bind_interleaved_to_sharded_partial(nb::module_& mod) {
         with the input's shape and the output's dtype.
 
         Args:
-            input_tensor (ttnn.Tensor): the interleaved input tensor, on device, of shape ``[N, C, H, W]``, in TILE layout with 32x32 tiles. ``H`` and ``W`` must be multiples of 32.
+            input_tensor (ttnn.Tensor): the interleaved input tensor, on device, of shape ``[N, C, H, W]``, in TILE layout with 32x32 tiles. ``H`` must be a multiple of 32. ``W`` can be any width, and the output keeps it.
             grid (ttnn.CoreCoord): size of the core grid to shard over. One core per shard is taken from it, a row of the grid at a time for ``ROW_MAJOR`` orientation or a column at a time for ``COL_MAJOR``. It must fit in the device's compute grid. For ``BLOCK_SHARDED``, its x size (``ROW_MAJOR``) or y size (``COL_MAJOR``) must equal the number of shards across the width.
-            shard_shape (List[int]): ``[height, width]`` of each shard. Both must be positive multiples of 32. For ``HEIGHT_SHARDED`` the width must be ``W``, and for ``WIDTH_SHARDED`` the height must be ``N*C*H / num_slices``.
+            shard_shape (List[int]): ``[height, width]`` of each shard. Both must be positive multiples of 32. For ``HEIGHT_SHARDED`` the width must be ``W`` rounded up to a multiple of 32, and for ``WIDTH_SHARDED`` the height must be ``N*C*H / num_slices``.
             num_slices (int): number of slices to split the rows into. Must be at least 1, and ``N*C*H / num_slices`` must be a multiple of 32.
             slice_index (int): index of the slice to copy, from 0 to ``num_slices - 1``.
             shard_scheme (ttnn.TensorMemoryLayout): ``HEIGHT_SHARDED``, ``WIDTH_SHARDED`` or ``BLOCK_SHARDED``.
             shard_orientation (ttnn.ShardOrientation): ``ROW_MAJOR`` or ``COL_MAJOR`` order of the shards on the cores.
 
         Keyword Args:
-            output_dtype (ttnn.DataType, optional): Data type of the output. Defaults to `None`, which keeps the input dtype. An input of BFLOAT16, FLOAT32 or BFLOAT8_B can be converted to any of these three dtypes. Input values must not be NaN or -0.0 when the dtype changes.
+            output_dtype (ttnn.DataType, optional): Data type of the output. Defaults to `None`, which keeps the input dtype. A ``BFLOAT16``, ``FLOAT32`` or ``BFLOAT8_B`` input can give a ``BFLOAT16``, ``FLOAT32`` or ``BFLOAT8_B`` output. Input values must not be NaN or -0.0 when the dtype changes.
 
         Returns:
             ttnn.Tensor: the slice, of shape ``[1, 1, N*C*H / num_slices, W]``, in TILE layout and sharded in L1 with `shard_scheme`.
