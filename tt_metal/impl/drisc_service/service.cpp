@@ -266,27 +266,35 @@ SeatClientImpl::SeatClientImpl(
         seat.translated.str());
     gen_ = gate.next_gen(abi::SLOT_GEN_MASK);
 
-    switch (classify()) {
-        case Kernel::Stopped: launch(image, 0); break;
-        case Kernel::Running: join(image); break;
-        case Kernel::Hung:
-            TT_FATAL(
-                lock_->sole(),
-                "drisc_service: the kernel on chip {} DRISC {} is hung or another build, and serves other clients: {}",
-                seat.chip,
-                seat.translated.str(),
-                describe_state());
-            // A core that never ran the service (fresh boot, or metal used it last) is not worth a warning.
-            if (abi::is_service_state(state())) {
-                log_warning(
-                    tt::LogMetal,
-                    "drisc_service: chip {} DRISC {} has no client and a hung kernel; relaunching: {}",
+    try {
+        switch (classify()) {
+            case Kernel::Stopped: launch(image, 0); break;
+            case Kernel::Running: join(image); break;
+            case Kernel::Hung:
+                TT_FATAL(
+                    lock_->sole(),
+                    "drisc_service: the kernel on chip {} DRISC {} is hung or another build, and serves other clients: "
+                    "{}",
                     seat.chip,
                     seat.translated.str(),
                     describe_state());
-            }
-            launch(image, 0);
-            break;
+                // A core that never ran the service (fresh boot, or metal used it last) is not worth a warning.
+                if (abi::is_service_state(state())) {
+                    log_warning(
+                        tt::LogMetal,
+                        "drisc_service: chip {} DRISC {} has no client and a hung kernel; relaunching: {}",
+                        seat.chip,
+                        seat.translated.str(),
+                        describe_state());
+                }
+                launch(image, 0);
+                break;
+        }
+    } catch (...) {
+        // As in ~SeatClientImpl(): the cleanup write, then the seat lock, both before the gate frees.
+        exit_write_.reset();
+        lock_.reset();
+        throw;
     }
     lock_->share();
 }
@@ -449,6 +457,8 @@ SeatClientImpl::~SeatClientImpl() {
         log_error(tt::LogMetal, "drisc_service: detach failed; leaking its host buffers: {}", e.what());
     }
     exit_write_.reset();
+    // Before the gate frees, so the next gate holder's sole() does not count a client that is leaving.
+    lock_.reset();
     gate.reset();
     if (!freed) {
         // The kernel may still write into them.
