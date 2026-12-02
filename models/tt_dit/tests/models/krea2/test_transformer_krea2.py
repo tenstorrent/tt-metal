@@ -275,8 +275,6 @@ def _log_block_stages(ref_block, block, x, tvec, freqs, key_mask, tt_x, tt_tvec,
         log("control_sdpa_bf16_inputs", ref_attn, bf[:, valid])
 
 
-@pytest.mark.timeout(900)
-@MESH_PARAMS
 BLOCK0_XFAIL = pytest.mark.xfail(
     reason="pending sign-off: block 0 attention is near-argmax (one k-norm weight 52.8); the device is ~3x the "
     "CPU bf16 floor (stage 1c RESULTS.md)",
@@ -284,6 +282,8 @@ BLOCK0_XFAIL = pytest.mark.xfail(
 )
 
 
+@pytest.mark.timeout(900)
+@MESH_PARAMS
 @pytest.mark.parametrize("block_index", [pytest.param(0, marks=BLOCK0_XFAIL), 14, 27])
 def test_block_krea2(mesh_device, sp_axis, tp_axis, num_links, device_params, topology, block_index) -> None:
     parallel_config = _parallel(mesh_device, sp_axis, tp_axis)
