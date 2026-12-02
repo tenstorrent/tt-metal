@@ -13,19 +13,22 @@ message id 2382: memory file preference-model-accuracy-method-standing-user-msg-
   clips/; TABLE.txt and pairs/ still to write).
 - Ledger: blx04 changes #6919 (data folder), #6920 (result folder).
 
-## Live jobs (07:30 PST 12-02)
+## Live jobs (07:50 PST 12-02)
 - All four CPU references are done (ref-r1, ref-r3, ref-ex4-lx, ref-ex4-hf): nothing of ours runs on the CPU.
   The 02:32 PST out-of-memory kill and refrun.sh's guards are in git history (f11bcff0f410). tt-buddy note
   6872a2f759f01f58: blx04's broker may power-cycle the host even while CPU-only jobs run, so a CPU reference keeps
   its saved forwards (refrun.sh replays them from disk).
-- twins1124b (run 4128's launch; tt-project/state/runs/4128/twins1124b.log; alive at 07:28 PST): chain1124.sh per
+- twins1124b (run 4128's launch; tt-project/state/runs/4128/twins1124b.log; alive at 07:42 PST): chain1124.sh per
   label. tw-lxe done (blx04 job 127), tw-hfd done (job 136). tw-hfe try 1 was blx04 job 148 (03:50-05:04 PST): it kept
   hf.e-c4-s42 and stopped itself before hf.e-ex4-s44 ("OutOfTime: hf.e-ex4-s44: 32 s left, the clip needs about
-  60 s"; main's HyperFlow weights were not cached: weight_load 370 s; cached now). Try 2 is blx04 job 173
-  (submitted 06:18 PST after 15 refusals by the line cap): at 07:29 PST queued at place 1 behind job 172 (t1123,
-  running since 07:24:59 PST, at most 570 s). It renders hf.e-ex4-s44 only. Then the chain submits tw-lxs, then
-  tw-lxd, each behind the line cap. Never jump the line. This broker has no `ttp devq` runner: read the job's row
-  (`tt-device-mcp status -j <id>`), tw-*.state and the chain log.
+  60 s"; main's HyperFlow weights were not cached: weight_load 370 s). Try 2 was blx04 job 173 (06:18 PST submit,
+  07:29-07:37 PST run, completed, exit 0, 474 s): it rendered hf.e-ex4-s44 only. Main writes no HyperFlow weights
+  to disk ("converted in memory, no leaf written": load 414 s again), so a main job fits one clip, never two.
+  tw-lxs try 1 is blx04 job 191 (submitted 07:38 PST, 10th in the line at 07:42 PST behind t1140, t1143, t1123,
+  t1125 and two other projects' jobs: about 09:15 PST). The chain submits tw-lxd after it, behind the line cap
+  again (about 10:30 PST). Never jump the line. This broker has no `ttp devq` runner: read the job's row
+  (`tt-device-mcp status -j <id>`; `tt-device-mcp status` alone prints the line), tw-*.state and the chain log;
+  a job's log is /var/log/tt-device-broker/<date>_<id>.log.
 - The wake check reads the broker live (run 4184): a wait.list line `job:<chain state file> <what>` takes the last
   job id in that state file and is over once its row says neither queued nor running (wait1124.sh, 0326fdb2d336).
 - tw-hfs is done: blx04 job 114, clips hf.s-c4-s42, hf.s-c4-s42-sol0, hf.s-ex4-s44 in out/hf.s/. Its tw-hfs.done says 1
@@ -152,21 +155,30 @@ Rows are appended to look2/look1124.jsonl. Each reading goes to the user by `ttp
   attention (hf.d, job 136, before the float32 VAE encoder 07d96d4d2f21) -3.6 -3.8 -3.9 -4.2, authors' LightX2V
   -1.3 -1.9 -2.0 -2.2. Stills of frames 0 and 120 of both read beside the start picture. Not done: hf.d on the
   landed head (a re-render would show whether the 0.6-1.0 gap closes; task 1136 owns that fix).
-- Progress recorded on o410, o413, o408, o379 (run 4184). The chat was told: main's twin and the four-version sheet
-  by 08:15 PST at the latest (was 08:05).
+- Progress recorded on o410, o413, o408, o379 (run 4184, 07:30 and 07:45 PST).
+- hf.e start-frame clip read (run 4184, 07:45 PST; blx04 job 173; look2 row hf.e-ex4-s44; look2/run4184.log; TABLE.txt
+  row r1b-hyperflow-ex4 now has all four columns, sheet built 07:39 PST, before the 08:15 PST told to the chat;
+  DIFF.txt has the paragraph; notify 2 queued 07:45 PST, runs/4184/notify-draft2.txt, 2015 characters so its last
+  sentence is cut): against the authors' clip main 25.2 dB (frames 0-8 28.8, min 22.9), state after forwards 1-7
+  0.24% 0.31% 0.44% 0.69% 1.5% 3.3% 7.5%; ltx-rt full attention 27.2 dB, 0.24% ... 5.2%; ltx-rt full attention
+  against main 25.7 dB; Sol-Attn 20.3 dB. Highlights (lossless, f0/8/24/120) main -3.4 -3.5 -3.6 -4.2, shadows
+  -4.1 -3.8 -3.9 -3.7: main has the gap under the authors' highlights that ltx-rt 3159993419c8 had (main lacks
+  07d96d4d2f21). Shares of frame 24, f0-2: main 0.93 0.91 0.94 (authors 0.97 0.94 0.96, ours 0.97 0.95 0.98).
+  Stills (start, mid, change) and crops (main.L, reference.L, main.R) read: same picture at frames 0-24 in the
+  authors', main's and ours; main's hedgehog differs more than ours by frame 60; no background shimmer.
 ## Next
 0. Every reading from here on in the method's forms (look1124.py prints them; give --picture for ex4), each number
    quoted only after its difference stills or crops were read.
-1. Job 173's end wakes the run (wait.list's job: line). Promised to the chat by 08:15 PST: if it slips, notify the
-   new time. If it failed: quote its last 20 log lines and first error line before naming a cause.
-   tw-hfe (main's HyperFlow, ex4-s44): look1124.py --picture on out/hf.e/hf.e-ex4-s44.json, sheet1124.py
-   r1b-hyperflow-ex4 (column main: latents against the authors', PSNR, the same fits), stills and crops, notify. Question it answers: does main's HyperFlow sit as close to the
-   authors' start-frame clip as ltx-rt full attention does (27.2 dB, 5.2% at forward 7)?
-2. tw-lxs.done, tw-lxd.done (LightX2V on ltx-rt, tree defaults and all switched back): look1124.py, sheet1124.py
-   r3-lightx2v-c4 r3b-lightx2v-ex4, stills, notify: do they draw the colour blobs of the authors' LightX2V clip at
-   this size as main's twin does?
+1. Done (run 4184): main's HyperFlow start-frame twin and the four-version sheet row r1b-hyperflow-ex4.
+2. Job 191's end wakes the run (wait.list's job: line on tw-lxs.state). If it failed: quote its last 20 log lines
+   and first error line before naming a cause. tw-lxs (LightX2V on ltx-rt, the tree's defaults; clips under
+   out/lx.s/): look1124.py (--picture for ex4), sheet1124.py r3-lightx2v-c4 r3b-lightx2v-ex4, stills, notify:
+   does it draw the colour blobs of the authors' LightX2V clip at this size as main's twin (lx.e, job 127) does,
+   and is it as close to the authors' latents as main is? Then wait.list gets tw-lxd.state (all switched back) and
+   the same reading follows when its job ends.
 3. Fix cell: only if the twins differ from the references beyond what task 1129 landed (81d383b479ef). Task 1136 owns
    the port bisect and the darkening fix; task 1135 owns the bf16 adapter-merge CPU check. If nothing differs: hand
    off done, no_push (notes and drivers only), conclusion line "our loop equals the authors'; Sol-Attn made it soft".
-4. Each hand-off: rewrite wait.list (after tw-hfe: `job:<...>/tw-lxs.state`, then tw-lxd.state, and the chain's rc); a notify is sent only when the run ends; a notify over
-   2000 characters is cut after a sentence (the rest is in the run's notify file): put the finding first.
+4. Each hand-off: rewrite wait.list (now `job:<...>/tw-lxs.state`; after it tw-lxd.state; always the chain's rc);
+   a notify is sent only when the run ends; a notify over 2000 characters is cut after a sentence (the rest is in
+   the run's notify file): put the finding first and count the characters before sending, not in the same command.
