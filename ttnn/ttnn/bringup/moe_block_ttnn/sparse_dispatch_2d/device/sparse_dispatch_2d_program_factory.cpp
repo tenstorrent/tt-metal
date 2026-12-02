@@ -221,8 +221,11 @@ tt::tt_metal::WorkloadDescriptor build_workload(const SparseDispatch2dParams& ar
         sender.named_compile_time_args = sender_named;
         sender.defines = defines;
         // the fabric's kernel defines (FABRIC_2D on a 2D fabric): the writer sends through the public mesh API
-        // (tt_metal/fabric/hw/inc/mesh/api.h), which needs them
-        for (const auto& d : tt::tt_metal::internal::get_fabric_kernel_defines(tt::tt_fabric::FabricApiType::Mesh)) {
+        // (tt_metal/fabric/hw/inc/mesh/api.h), which needs them; P1D: on a 1D fabric through the linear API (one hop
+        // along the port's line, common/kernels/route_1d.hpp)
+        const bool fabric_1d = tt::tt_fabric::is_1d_fabric_config(tt::tt_fabric::GetFabricConfig());
+        for (const auto& d : tt::tt_metal::internal::get_fabric_kernel_defines(
+                 fabric_1d ? tt::tt_fabric::FabricApiType::Linear : tt::tt_fabric::FabricApiType::Mesh)) {
             sender.defines.push_back(d);
         }
         sender.config = tt::tt_metal::DataMovementConfigDescriptor{
