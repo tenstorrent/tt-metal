@@ -1,6 +1,6 @@
 # NoC router counters
 
-Reference for the packet and flit counters of the NoC router of a tile and for `TT_METAL_PROFILE_ROUTER_COUNTERS`, the tt-metal runtime option that captures them per launch in the device profiler. [noc_counters.md](noc_counters.md) covers the counters of the tile's NoC interface unit (NIU), [riscv_pmc.md](riscv_pmc.md) the monitor inside the RISC-V cores and [hardware_reference.md](hardware_reference.md) the Tensix MMIO counters. The router counters are a fourth, separate set, and the only one that sees traffic passing through a tile.
+Reference for the packet and flit counters of the NoC router of a tile and for `TT_METAL_PROFILE_ROUTER_COUNTERS`, the tt-metal runtime option that captures them per launch in the device profiler. [noc_counters.md](noc_counters.md) covers the counters of the tile's NoC interface unit (NIU), [riscv_pmc.md](riscv_pmc.md) the monitor inside the RISC-V cores and [hardware_reference.md](hardware_reference.md) the Tensix MMIO counters. The router counters are a fourth, separate set, and the only one that sees traffic passing through a tile. The capture reads them only on the tiles that run a kernel of the launch (on Blackhole, where BRISC runs one, see section 4): routers of tiles outside the program's core ranges and of DRAM, PCIe and ethernet tiles are never read, so a set of captures is not a link map. For a program on a few cores whose traffic crosses the grid, none of the routers on the route report.
 
 ## 1. Support matrix
 
