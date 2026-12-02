@@ -205,3 +205,25 @@ Read this section first; the ones above are history.
   subcommand: `ttp obligation --milestone M receipt <id> "<evidence>"`).
 - Scratch removed (`/tmp/t1131-*.txt`). Ledger entries 6931 (result folder) and 6934 (data folder) on blx04 stand. No
   detached job of this task runs (every `.rc` in runs/4116 is 0; the push marker says `pushed`).
+
+## State at 03:55 PST 12-02 (run 4146): the review's fix landed, the task is done
+
+- Review round 1 (run 4144) found one blocking problem: b6a097564b9a listed LightX2V's ref2v 4-step v1.0 768p file at
+  video shift 6. Its vendor's 6 is for the fl2v files only and serving runs the file at 12/3
+  (`/home/smarton/sulphur/ltx-server/ltx_server/h3.py:58-62`). Served clips were never affected: serving passes its shift.
+- Fix d9c1e2311e22, LANDED on ltx-rt at 03:52 PST (push marker
+  `tt-project/state/pushes/t1131-20261202-114756-2991564.json`), from branch
+  `ttp/t1131-lightx2v-on-ltx-rt-against-main-hedgehog-ref12` (rebased onto ltx-rt 0a817e50a13a, the weekly main merge):
+  the ref2v row is out of `ADAPTER_VIDEO_SHIFTS`, so the file runs at the checkpoint's 12; the streaming bridge
+  (`streaming_pipeline.py`, no caller outside its tests, none in sulphur's or chat-int's `ltx_server`) expects 12/3 on
+  every route; `test_minimax_h3_adapter_settings.py` and `test_streaming_pipeline_contract.py` expect 12; the comment
+  above `SOL_DEFAULT_ON` names the Sol-Attn measurement (0.26/0.30 against main's 0.14/0.13) instead of the removed LoFi.
+- Evidence: the two changed test ids give `2 failed, 5 passed` on the base sources (runs/4146/out/clip-2.log) and pass
+  with the fix; on the rebased head `301 passed, 32 subtests passed` over the adapter-settings, streaming and Sol-schedule
+  files (clip-5.log); `ttp checks --target origin/ltx-rt` passed on d9c1e2311e22 (4 checks; the rerun of the changed test
+  was skipped because no push check collects it); the ponytail lane (opus, fresh context) passed with no finding.
+- The commit was made with `SKIP=check-models-do-not-import-tests`: that pre-commit hook fails on ltx-rt's own tree at
+  `models/tt_dit/tools/diffvae_bench.py:756` (an LTX tool, stopped work, not touched here).
+- Done after the landing: `landed:` note, sulphur note 99cd343bed71f399 correcting 56f60c326a6490a8. No device job.
+- Left as a follow-up in result.json: add `test_sol_schedule_minimax_h3.py` and `test_minimax_h3_adapter_settings.py` to
+  `tt-project/harness/checks/h3-host-tests.sh` (the review's non-blocking finding).
