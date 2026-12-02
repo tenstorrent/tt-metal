@@ -123,8 +123,12 @@ EROS_MAX_V1_TURBO = "3b00e4c4ffc1176d81f07b8ff9e317ed82676bf7adbc36359b99a064c6e
 #: served as `v1tm` at whatever strength its LoRA was fused in, so a file of that stem with other weights runs dense
 #: with `H3_SOL_ATTN` unset until it is listed; `H3_SOL_ATTN=1` runs it with the stem's preset. The 0.25 fuse is
 #: listed under both names it may be served by.
+#: Turbo itself (`v1t`) lists no weights, so on a t2va pipeline it runs dense with `H3_SOL_ATTN` unset: on a 10 s
+#: start-frame clip at 1344x768 (one scene, one seed) two windows of the still background change 0.90 and 0.65 grey
+#: levels from frame to frame with Sol-Attn against 0.59 and 0.42 dense at 8 forwards, and 0.90 and 0.60 against 0.58
+#: and 0.38 at 6, and crops read blind agree. Its reference jobs keep their `SOL_DEFAULT_ON_REF` entry.
 _MYSTIC_FUSES = (EROS_MAX_V1_TURBO_MYSTIC, EROS_MAX_V1_TURBO_MYSTIC_025)
-SOL_DEFAULT_ON_WEIGHTS = {"v1tm": _MYSTIC_FUSES, "v1tm025": _MYSTIC_FUSES}
+SOL_DEFAULT_ON_WEIGHTS = {"v1t": (), "v1tm": _MYSTIC_FUSES, "v1tm025": _MYSTIC_FUSES}
 
 #: The default on a ref2va pipeline, which serves text, image and reference jobs: per weights, the longest clip
 #: (frames) of each job kind and denoise step count that runs Sol-Attn with `H3_SOL_ATTN` unset. A job with no entry

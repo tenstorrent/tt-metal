@@ -45,10 +45,12 @@ _HF = SolSchedule(tau=1.0, dense_steps=3, dense_layers=2, sinks=False)  # NVIDIA
 @pytest.mark.parametrize(
     ("file", "task", "env", "expected"),
     [
-        ("/models/v1/v1t.safetensors", "t2va", {}, _EROS_DEFAULT),
-        ("/models/v1/v1t.safetensors", "t2va", {"H3_SOL_TAU": "1.2"}, replace(_EROS_DEFAULT, tau=1.2)),
+        ("/models/v1/v1t.safetensors", "t2va", {}, None),  # Turbo itself: no weights of its stem are judged
+        ("/models/v1/v1t.safetensors", "t2va", {"H3_SOL_TAU": "1.2"}, None),
+        ("/models/v1/v1t.safetensors", "t2va", {"H3_SOL_ATTN": "1"}, _EROS),  # the on switch, its preset
         ("/models/v1/v1t.safetensors", "t2va", {"H3_SOL_ATTN": "0"}, None),  # the off switch
         ("/models/v1/v1tm.safetensors", "t2va", {}, _EROS_DEFAULT),  # Mystic
+        ("/models/v1/v1tm.safetensors", "t2va", {"H3_SOL_TAU": "1.2"}, replace(_EROS_DEFAULT, tau=1.2)),
         ("/models/v1/v1tm.safetensors", "t2va", {"H3_SOL_ATTN": "1"}, _EROS),
         ("/models/v1/v1t.safetensors", "ref2va", {}, _EROS_DEFAULT),
         ("/models/v1/v1tm.safetensors", "ref2va", {}, _EROS_DEFAULT),  # for its listed jobs only, see below
@@ -68,7 +70,7 @@ _HF = SolSchedule(tau=1.0, dense_steps=3, dense_layers=2, sinks=False)  # NVIDIA
         (None, "t2va", {}, None),
     ],
 )
-def test_the_10eros_max_turbo_file_runs_sol_attn_by_default(monkeypatch, file, task, env, expected):
+def test_the_mystic_fuses_run_sol_attn_by_default_and_turbo_only_on_request(monkeypatch, file, task, env, expected):
     pipeline = _pipeline(monkeypatch, env)
     pipeline.task, pipeline.transformer_file = task, file and Path(file)
     assert pipeline._requested_sol_schedule() == expected
@@ -251,8 +253,10 @@ def test_a_ref2va_pipeline_runs_sol_attn_by_default_only_for_its_listed_jobs(
         ("/models/v1/v1tm.safetensors", {}, "text", 4, 362, False),  # not judged at 15 s
         ("/models/v1/v1tm.safetensors", {}, "image", 4, 362, False),
         ("/models/v1/v1tm.safetensors", {}, "image", 8, 243, True),  # and keeps the preset's 10 s at 8 steps
-        ("/models/v1/v1t.safetensors", {}, "text", 4, 243, True),  # Turbo
-        ("/models/v1/v1t.safetensors", {}, "text", 4, 362, False),
+        ("/models/v1/v1t.safetensors", {}, "text", 4, 243, False),  # Turbo itself: dense at every length
+        ("/models/v1/v1t.safetensors", {}, "image", 6, 243, False),
+        ("/models/v1/v1t.safetensors", {}, "image", 8, 243, False),
+        ("/models/v1/v1t.safetensors", {"H3_SOL_ATTN": "1"}, "image", 8, 243, True),  # the on switch
     ],
 )
 def test_a_t2va_pipeline_runs_its_listed_jobs_sparse_up_to_their_own_length(
@@ -352,7 +356,7 @@ def _pipeline(monkeypatch, env, cls=MiniMaxH3Pipeline):
 )
 def test_the_default_runs_a_clip_over_its_length_dense(monkeypatch, env, warming, num_frames, dense):
     pipeline = _pipeline(monkeypatch, env)
-    pipeline.transformer_file, pipeline._warming = Path("/models/v1/v1t.safetensors"), warming
+    pipeline.transformer_file, pipeline._warming = Path("/models/v1/v1tm.safetensors"), warming
     pipeline._sol_schedule = pipeline._requested_sol_schedule()
     latent_frames = video_latent_num_frames(num_frames)
     assert [pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames) for step in range(8)] == dense
@@ -413,8 +417,9 @@ def test_a_dense_job_flag_other_than_1_changes_nothing(monkeypatch, value, task,
         ("v1tm025", {"H3_SOL_ATTN": "1", SOL_DENSE_JOB_ENV: "1"}, {}, [True] * 8),  # a dense job
         ("v1tm025", {"H3_SOL_ATTN": "1"}, {"first_stage": True}, [True] * 8),  # a low-res first stage
         ("v1tm025", {}, {"job": ("image", 8)}, [True] * 8),  # a job the default runs dense at every length
-        ("v1t", {}, {"num_latent_frames": video_latent_num_frames(362)}, [True] * 8),  # a clip over its length
+        ("v1tm", {}, {"num_latent_frames": video_latent_num_frames(362)}, [True] * 8),  # a clip over its length
         ("v1t", {"H3_SOL_ATTN": "0"}, {}, [False] * 8),  # dense ring attention: no schedule to count in
+        ("v1t", {}, {}, [False] * 8),  # Turbo itself with no switch set: the same
     ],
 )
 def test_a_jobs_dense_step_count_adds_no_sparse_step_to_a_job_that_runs_dense(
