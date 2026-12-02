@@ -61,6 +61,8 @@ ap.add_argument("--stop-after", type=int, default=0,
                 help="t1161: end the run once this many forwards are on disk (0: the whole clip)")
 ap.add_argument("--transformer-dtype", choices=("fp32", "bf16"), default="fp32")
 ap.add_argument("--merge", choices=("peft", "port"), default="peft")
+ap.add_argument("--encoder-dtype", choices=("fp32", "bf16"), default="fp32",
+                help="t1161: the text encoder's dtype (its released files are bf16); the conditioning is kept as fp32")
 ap.add_argument("--block-rows", type=int, default=0,
                 help="t1161: keep every Nth row of the block stack's input and of each block's output at forward 1 "
                      "(blocks00.pt)")
@@ -167,7 +169,7 @@ if text_state.exists():
 else:
     t = time.time()
     conditioner = conditioner_blocks.init_pipeline(a.model, components_manager=None)
-    conditioner.load_components(**load_kwargs)
+    conditioner.load_components(**dict(load_kwargs, dtype=torch.bfloat16 if a.encoder_dtype == "bf16" else torch.float32))
     must_have(conditioner)
     say(f"text encoder loaded in {time.time() - t:.0f}s")
     t = time.time()
@@ -175,6 +177,9 @@ else:
     state = conditioner(**{k: v for k, v in call_kwargs.items() if k in cond_inputs and k != "generator"})
     say(f"conditioned in {time.time() - t:.0f}s; state keys {sorted(state.values)}")
     progress(stage="text", seconds=round(time.time() - t, 1))
+    for key, value in list(state.values.items()):
+        if torch.is_tensor(value) and value.dtype == torch.bfloat16:
+            state.values[key] = value.float()
     torch.save(dict(values=state.values, kwargs_mapping=state.kwargs_mapping), text_state)
     del conditioner
     gc.collect()

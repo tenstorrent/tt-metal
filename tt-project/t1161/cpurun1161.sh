@@ -1,10 +1,12 @@
 #!/bin/bash
-# cpurun1161.sh <auth-bf16|own|t-bf16|merged> [<device .emb.pt>]
+# cpurun1161.sh <auth-bf16|own|t-bf16|merged|enc-bf16> [<device .emb.pt>]
 # One forward 1 of the authors' code on CPU (r3's setup: LightX2V text clip c4, seed 42, 448x256, 124 frames),
 # written to /home/smarton/fasth3/data/t1161/cpu-<arm>/forward00.pt, with one thing changed against r3:
 #   auth-bf16, own  the prompt embeddings (mkstate1161.py), fp32 arithmetic
 #   t-bf16          the transformer in bfloat16 as the authors' examples load it (fwd1161.py --transformer-dtype bf16)
 #   merged          the adapter merged into bf16 weights our port's way, fp32 arithmetic (fwd1161.py --merge port)
+#   enc-bf16        the text encoder in bfloat16, the dtype of its released files (fwd1161.py --encoder-dtype bf16);
+#                   the transformer in fp32
 # Through fasth3-cpu (one process of this task at a time, 4 threads, nice 19, CPUs 16-23). Host memory as t1124's
 # refrun.sh: a run holds 136 GB, starts only with 140 + HEADROOM_GB free (exit 75 if not), and ends itself (exit 75)
 # once the box's free memory falls under FLOOR_GB.
@@ -16,6 +18,7 @@ case $ARM in
   auth-bf16|own) EXTRA=; STATE_ARM=$ARM ;;
   t-bf16) EXTRA="--transformer-dtype bf16"; STATE_ARM=auth ;;
   merged) EXTRA="--merge port --block-rows 4"; STATE_ARM=auth ;;
+  enc-bf16) EXTRA="--encoder-dtype bf16"; STATE_ARM= ;;
   *) echo "cpurun1161: arm $ARM" >&2; exit 2 ;;
 esac
 unset HF_TOKEN HUGGING_FACE_HUB_TOKEN
@@ -25,7 +28,7 @@ HEADROOM_GB=${HEADROOM_GB:-100}; FLOOR_GB=${FLOOR_GB:-40}
 free_gb() { awk '/^MemAvailable/ { print int($2 / 1048576) }' /proc/meminfo; }
 now() { TZ=America/Los_Angeles date '+%H:%M:%S PST'; }
 [ "$(free_gb)" -ge $((140 + HEADROOM_GB)) ] || { echo "cpurun1161 $(now): $(free_gb) GB of host memory free, under 140 + $HEADROOM_GB GB: not started" >&2; exit 75; }
-[ -e "$O/text-state.pt" ] || HF_HUB_OFFLINE=1 $PY -I $T/t1161/mkstate1161.py "$STATE_ARM" $D/ref-r3/text-state.pt "$O/text-state.pt" $DUMP || exit 3
+[ -z "$STATE_ARM" ] || [ -e "$O/text-state.pt" ] || HF_HUB_OFFLINE=1 $PY -I $T/t1161/mkstate1161.py "$STATE_ARM" $D/ref-r3/text-state.pt "$O/text-state.pt" $DUMP || exit 3
 echo "cpurun1161 $(now): $ARM starting with $(free_gb) GB of host memory free" >&2
 $T/harness/bin/fasth3-cpu $PY -I $T/t1161/fwd1161.py r3 --out "$O" --prompt-file $D/c4-prompt.txt \
   --hyperflow-src $D/src-gh-hyperflow/repo/src \
