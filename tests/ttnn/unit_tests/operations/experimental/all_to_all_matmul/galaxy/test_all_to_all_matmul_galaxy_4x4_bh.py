@@ -8,6 +8,7 @@ process per layout):
     [LINE, RING]  a tray half, FABRIC_2D_TORUS_X: the production 4x4 prefill stage (TP on the axis-0 line)
     [LINE, LINE]  a tray half, FABRIC_2D: no wrap on either axis
     [RING, RING]  the 16-chip sub-torus, FABRIC_2D_TORUS_XY
+    [RING, LINE]  the sub-torus with a ring on axis 0 only, FABRIC_2D_TORUS_Y
 Each test runs the exchange along cluster_axis 0 and 1 (four groups of four side by side), with topology=Ring on a
 wrapped axis and Linear on the other, at the 2560-token stage chunk: q-stem S = 640 rows per chip in, T = 160 rows per
 chip after the exchange, the Kimi K3.1 and GLM-5.3 shapes. Accuracy against the torch reference on all 16 chips, then
@@ -42,6 +43,7 @@ FABRIC = {
     ("LINE", "RING"): ttnn.FabricConfig.FABRIC_2D_TORUS_X,
     ("LINE", "LINE"): ttnn.FabricConfig.FABRIC_2D,
     ("RING", "RING"): ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
+    ("RING", "LINE"): ttnn.FabricConfig.FABRIC_2D_TORUS_Y,
 }
 TOPOLOGY = {"RING": ttnn.Topology.Ring, "LINE": ttnn.Topology.Linear}
 BUFFERS = {"dram": ttnn.DRAM_MEMORY_CONFIG, "l1": ttnn.L1_MEMORY_CONFIG}
