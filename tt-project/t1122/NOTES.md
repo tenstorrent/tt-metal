@@ -155,3 +155,13 @@ jN.state (job ids), jN.log, jN.exported (after its post), jN.done (rc at exit) h
   drive_t1122e.py renders text clips only and main's load took 427 s of 600 in job 106. Follow-up in the hand-off; the lead matters
   to task #1131 (it reuses tt-project/t1108 for main and tt-project/t1109 for ltx-rt: the two fits) and task #1136.
 - README: the reading and a NOT CHECKED line hold this. With-main sheets read: lx w1150_300 f0 only.
+
+## Hand-off of run 4121 (02:45 PST 12-02)
+- ltx-rt tip b6a097564b9a already has both base models on full attention by default (policy.py SOL_DEFAULT_ON lists only
+  10eros-max; commits 81d383b479ef HyperFlow, e1d48ddcc360 LightX2V). No default-change follow-up is needed for them.
+  README says so in the "Setting that clears it" lines.
+- The wake waits for both job 128 (j6.2) and job 130 (j10.1), or 03:50 PST: one run reads both. The job-end facts notifies
+  go out by themselves (arm1122.sh for j6; seqv1122.sh launches the ones for j10 and j11).
+- After that wake: chain j10 may queue a second job and chain j11 (Mystic 0.25 file) follows; wait for seqv.rc
+  (tt-project/state/runs/4121/seqv.rc) and read both in one run.
+- Follow-up handed on: main rendered from the 1344x768 start picture (see the section above).
