@@ -454,8 +454,8 @@ Order message id 2483 (06:13 PST) came first in this run.
    If ssh is still down: hand off `waiting` on `git -C /home/smarton/fasth3/tt-metal ls-remote origin ltx-rt` with the readings delivered.
 4. `ttp obligation receipt o426` and o439 with the evidence; follow-up `continue:` for the 6 s step-cache pairs.
 
-## Run 4232 (11:00-11:30 PST 12-02): landed, judged, told
-- Landed: 4e1ea29b1714 on origin/ltx-rt at 11:10 PST (`ttp push --detach`, marker state/pushes/t1143-20261202-190028-2666979.json).
+## Run 4232 (10:55-11:20 PST 12-02): landed, judged, told
+- Landed: 4e1ea29b1714 on origin/ltx-rt at 11:05 PST (`ttp push --detach`, marker state/pushes/t1143-20261202-190028-2666979.json).
   `landed:` note posted; sulphur note 4635783c0fa49fde (commit, the four switches it may drop, seconds before and after).
 - Arm E read (frames 24/120/216, crops) and the fix's default path (job 230) read; four entries added to seen.json;
   TABLE.txt and pages/index.html rebuilt.
