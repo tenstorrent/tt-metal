@@ -35,14 +35,20 @@ const MemoryConfig& interleaved_output_config(bool out_l1) {
     return out_l1 ? ttnn::L1_MEMORY_CONFIG : ttnn::DRAM_MEMORY_CONFIG;
 }
 
-// The shard fit of the shard grid's bounding box: "none", "even", "ragged", "illegal" or "sparse".
+// The shard fit of the shard grid's bounding box for the spec's own shard shape: "none", "even", "ragged",
+// "illegal" (a block-shard row or column of the grid left without data) or "sparse" (a height-shard core without
+// rows).
 std::string_view shard_fit(
-    uint32_t rows, uint32_t C, uint32_t grid_x, uint32_t grid_y, bool tile, bool height, bool col_major) {
-    const uint32_t hg = tile ? tt::constants::TILE_HEIGHT : 1u;
-    const uint32_t wg = tile ? tt::constants::TILE_WIDTH : 8u;
+    uint32_t rows,
+    uint32_t C,
+    uint32_t grid_x,
+    uint32_t grid_y,
+    uint32_t sh,
+    uint32_t sw,
+    bool height,
+    bool col_major) {
     if (height) {
         const uint64_t n = uint64_t{grid_x} * grid_y;
-        const uint64_t sh = tt::round_up(tt::div_up(uint64_t{rows}, n), uint64_t{hg});
         if ((n - 1) * sh >= rows) {
             return "sparse";
         }
@@ -53,12 +59,10 @@ std::string_view shard_fit(
     if (col_major) {
         std::swap(gx, gy);
     }
-    const uint64_t sh = tt::round_up(tt::div_up(uint64_t{rows}, uint64_t{gy}), uint64_t{hg});
-    const uint64_t sw = tt::round_up(tt::div_up(uint64_t{C}, uint64_t{gx}), uint64_t{wg});
-    if ((gy - 1) * sh >= rows || (gx - 1) * sw >= C) {
+    if (uint64_t{gy - 1} * sh >= rows || uint64_t{gx - 1} * sw >= C) {
         return "illegal";
     }
-    return (sh * gy == rows && sw * gx == C) ? "even" : "ragged";
+    return (uint64_t{sh} * gy == rows && uint64_t{sw} * gx == C) ? "even" : "ragged";
 }
 
 void validate_output(const GroupNormParams& attrs, const GroupNormInputs& t) {
@@ -128,6 +132,14 @@ void validate_no_alias(const GroupNormInputs& t) {
 
 }  // namespace
 
+bool rm_shard_sticks_padded(const Tensor& input) {
+    if (input.layout() != Layout::ROW_MAJOR || !input.is_sharded() || !input.memory_config().shard_spec().has_value()) {
+        return false;
+    }
+    const uint32_t stick_bytes = input.memory_config().shard_spec()->shape[1] * input.element_size();
+    return stick_bytes % input.buffer()->alignment() != 0;
+}
+
 GroupNormParams check_support(
     const Tensor& input,
     int64_t num_groups,
@@ -135,7 +147,8 @@ GroupNormParams check_support(
     const std::optional<Tensor>& beta,
     double eps,
     bool in_place,
-    const std::optional<MemoryConfig>& memory_config) {
+    const std::optional<MemoryConfig>& memory_config,
+    bool allow_padded_sticks) {
     // (1) Structural ValueErrors.
     const auto& shape = input.logical_shape();
     if (shape.rank() != 4) {
@@ -222,7 +235,8 @@ GroupNormParams check_support(
             C,
             bbox.end_coord.x - bbox.start_coord.x + 1,
             bbox.end_coord.y - bbox.start_coord.y + 1,
-            is_tile,
+            spec.shape[0],
+            spec.shape[1],
             mem_layout == TensorMemoryLayout::HEIGHT_SHARDED,
             spec.orientation == ShardOrientation::COL_MAJOR);
         if (fit != "even" && fit != "ragged") {
@@ -287,26 +301,22 @@ GroupNormParams check_support(
         if (std::string_view(alignment) == "hw_non_aligned") {
             excluded("'alignment': 'hw_non_aligned'");
         }
-        // C % 32 != 0 runs on ROW_MAJOR shards whose sticks are contiguous: compute tilizes lcm(sw, 32) / sw
-        // consecutive sticks as one tile row, so a stick padded to the L1 alignment would interleave pad bytes with
-        // channels. TILE shards and HW % 32 != 0 images stay refused.
-        if (std::string_view(alignment) == "c_non_aligned") {
-            if (is_tile || HW % tt::constants::TILE_HEIGHT != 0 || !placed) {
-                excluded("'alignment': 'c_non_aligned'");
-            }
-            const uint32_t stick_bytes = in_mc.shard_spec()->shape[1] * input.element_size();
-            const uint32_t l1_align = input.buffer()->alignment();
-            if (stick_bytes % l1_align != 0) {
-                throw ExcludedCell(fmt::format(
-                    "{}: unsupported combination: {{'memory_layout': {}, 'alignment': 'c_non_aligned'}}: a "
-                    "ROW_MAJOR shard stick of {} channels is {} B, not a multiple of the {} B L1 alignment, so the "
-                    "shard's sticks are padded and not contiguous",
-                    kOp,
-                    mem_layout,
-                    in_mc.shard_spec()->shape[1],
-                    stick_bytes,
-                    l1_align));
-            }
+        // C % 32 != 0 runs on ROW_MAJOR shards: compute tilizes lcm(sw, 32) / sw consecutive sticks as one tile row.
+        // TILE shards and HW % 32 != 0 images stay refused.
+        if (std::string_view(alignment) == "c_non_aligned" &&
+            (is_tile || HW % tt::constants::TILE_HEIGHT != 0 || !placed)) {
+            excluded("'alignment': 'c_non_aligned'");
+        }
+        if (!allow_padded_sticks && rm_shard_sticks_padded(input)) {
+            throw ExcludedCell(fmt::format(
+                "{}: unsupported combination: {{'memory_layout': {}, 'layout': ROW_MAJOR}}: a shard stick of {} "
+                "channels is {} B, not a multiple of the {} B L1 alignment, so the shard's sticks are padded and not "
+                "contiguous",
+                kOp,
+                mem_layout,
+                in_mc.shard_spec()->shape[1],
+                in_mc.shard_spec()->shape[1] * input.element_size(),
+                input.buffer()->alignment()));
         }
     }
 

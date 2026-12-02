@@ -12,8 +12,10 @@ Calls the previous (native) group_norm accepted that only need host-side handlin
   * zero-volume input: cloned to memory_config, after the rank and num_groups checks native ran first.
   * bias without weight, plain or in native's packed layout, interleaved and sharded.
   * Float32 weight / bias on a sharded bf16 input (height and block, ROW_MAJOR and TILE), packed or plain.
-  * ROW_MAJOR sharded C % 32 != 0 whose shard sticks are L1-aligned (C = 40: 80 B); C = 4 (8 B sticks, padded to the
-    16 B alignment) stays refused.
+  * ROW_MAJOR sharded C % 32 != 0 whose shard sticks are L1-aligned (C = 40: 80 B).
+  * sharded inputs the sharded kernels cannot run, through the interleaved op on a DRAM copy: ROW_MAJOR shard sticks
+    padded to the L1 alignment (C = 4: 8 B sticks; a 12-channel block-shard column) and more than 32 groups in one
+    shard.
 """
 
 import pytest
@@ -28,6 +30,7 @@ from tests.ttnn.unit_tests.operations.fused.group_norm.group_norm_test_utils imp
     check_output,
     compute_metrics,
     create_ttnn_input_tensor,
+    group_norm_plan,
     shard_config,
     torch_group_norm,
 )
@@ -557,15 +560,115 @@ def test_rm_sharded_c_not_multiple_of_32_affine(device, shape, G, grid, layout_k
     )
 
 
-def test_rm_sharded_padded_sticks_refused(device, expect_error):
-    """native test_group_norm_channels_not_multiple_of_32[row_major_sharded-4-1]: 4 bf16 channels are an 8 B stick,
-    stored at the 16 B L1 alignment, so consecutive sticks are not contiguous."""
+# --- sharded inputs the sharded kernels cannot run: interleaved fallback ------------------------------------------
+#
+# The op runs these on a DRAM interleaved copy of the input and moves the result back to the input's placement (in
+# place: into the input's own buffer).
+
+
+def _rm_shard_config(shard, grid, layout_kind):
+    """A ROW_MAJOR L1 shard config from an explicit shard shape on the (grid_x, grid_y) rectangle at (0, 0). Built
+    directly: shard_config refuses a stick that is not L1-aligned, which is what the padded-stick cases need."""
+    gx, gy = grid
+    cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))})
+    spec = ttnn.ShardSpec(cores, [int(shard[0]), int(shard[1])], ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(layout_kind, ttnn.BufferType.L1, spec)
+
+
+# (shape, num_groups, shard, (grid_x, grid_y), memory layout, skip when ttnn cannot build the shard)
+SHARDED_FALLBACK = [
+    # native test_group_norm_channels_not_multiple_of_32[row_major_sharded-4-1]: 4 bf16 channels are an 8 B stick,
+    # stored at the 16 B L1 alignment
+    pytest.param((1, 1, 1024, 4), 1, (128, 4), (8, 1), HEIGHT, False, id="padded_sticks_height_1024x4_g1"),
+    # 12 channels per core column: a 24 B stick
+    pytest.param((1, 1, 1024, 96), 24, (256, 12), (8, 4), BLOCK, True, id="padded_sticks_block_1024x96_g24_8x4"),
+    # 64 groups in one shard (a statistic unit holds at most 32)
+    pytest.param((1, 1, 1024, 256), 64, (128, 256), (8, 1), HEIGHT, False, id="lanes_height_1024x256_g64"),
+    pytest.param((1, 1, 1024, 512), 128, (256, 256), (2, 4), BLOCK, False, id="lanes_block_1024x512_g128_2x4"),
+]
+
+
+def _fallback_input(device, shape, shard, grid, layout_kind, skip_unbuildable):
+    torch.manual_seed(0)
+    x = torch.randn(shape).to(torch.bfloat16)
+    mem = _rm_shard_config(shard, grid, layout_kind)
+    tt_dram = create_ttnn_input_tensor(x, device, dtype=BF16, layout=RM)
+    if not skip_unbuildable:
+        return x, ttnn.to_memory_config(tt_dram, mem), mem
+    try:
+        return x, ttnn.to_memory_config(tt_dram, mem), mem
+    except Exception as e:  # noqa: BLE001 - only to tell an unbuildable shard from an op failure
+        pytest.skip(f"ttnn.to_memory_config refuses the {shard} ROW_MAJOR bf16 shard: {str(e).splitlines()[0][:200]}")
+
+
+@pytest.mark.parametrize("shape, G, shard, grid, layout_kind, skip_unbuildable", SHARDED_FALLBACK)
+@pytest.mark.parametrize("inplace", [False, True], ids=["out_of_place", "in_place"])
+def test_sharded_interleaved_fallback(device, shape, G, shard, grid, layout_kind, skip_unbuildable, inplace):
+    x, tt_x, mem = _fallback_input(device, shape, shard, grid, layout_kind, skip_unbuildable)
+    address = tt_x.buffer_address()
+    assert group_norm_plan(tt_x, G, epsilon=EPS, inplace=inplace)["sharded_fallback"]
+
+    out = ttnn.group_norm(tt_x, num_groups=G, epsilon=EPS, inplace=inplace)
+
+    assert out.memory_config() == mem
+    if inplace:
+        assert out.buffer_address() == address
+    check_output(
+        out,
+        torch_group_norm(x, G, eps=EPS),
+        shape=list(shape),
+        dtype=BF16,
+        expected_layout=RM,
+        tolerance=TOLERANCES[BF16],
+    )
+
+
+@pytest.mark.parametrize("shape, G, shard, grid, layout_kind, skip_unbuildable", SHARDED_FALLBACK)
+def test_sharded_interleaved_fallback_affine(device, shape, G, shard, grid, layout_kind, skip_unbuildable):
+    x, tt_x, mem = _fallback_input(device, shape, shard, grid, layout_kind, skip_unbuildable)
+    C = shape[-1]
+    w = torch.randn(C).to(torch.bfloat16)
+    b = torch.randn(C).to(torch.bfloat16)
+
+    out = ttnn.group_norm(
+        tt_x,
+        num_groups=G,
+        weight=_rm_affine(w, device),
+        bias=_rm_affine(b, device),
+        epsilon=EPS,
+        inplace=False,
+    )
+
+    assert out.memory_config() == mem
+    check_output(
+        out,
+        torch_group_norm(x, G, gamma=w, beta=b, eps=EPS),
+        shape=list(shape),
+        dtype=BF16,
+        expected_layout=RM,
+        tolerance=TOLERANCES[BF16],
+    )
+
+
+def test_sharded_fallback_native_call(device):
+    """native test_group_norm_channels_not_multiple_of_32[row_major_sharded-4-1], called as native did."""
     C = 4
+    torch.manual_seed(0)
     x = torch.randn(1, 1, 1024, C, dtype=torch.bfloat16)
     core_grid = ttnn.CoreGrid(y=1, x=8)
     sharded = ttnn.create_sharded_memory_config(
         (1024 // 8, C), core_grid, ttnn.ShardStrategy.HEIGHT, use_height_and_width_as_shard_shape=True
     )
     tt_x = ttnn.from_torch(x, layout=RM, device=device, memory_config=sharded)
-    with expect_error(NotImplementedError, r"(?i)c_non_aligned.*8 B.*16 B L1 alignment"):
-        ttnn.group_norm(tt_x, num_groups=1, memory_config=sharded, core_grid=core_grid, inplace=False)
+
+    out = ttnn.group_norm(tt_x, num_groups=1, epsilon=EPS, memory_config=sharded, core_grid=core_grid, inplace=False)
+
+    assert out.memory_config() == sharded
+    check_output(
+        out,
+        torch_group_norm(x, 1, eps=EPS),
+        shape=[1, 1, 1024, C],
+        dtype=BF16,
+        expected_layout=RM,
+        tolerance=TOLERANCES[BF16],
+    )

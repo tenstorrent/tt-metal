@@ -207,5 +207,5 @@ def test_hs_sparse_grid_refused(device, expect_error):
         layout=ttnn.ROW_MAJOR_LAYOUT,
         memory_config=cfg,
     )
-    with expect_error(NotImplementedError, "sparse grid"):
+    with expect_error(NotImplementedError, "sparse"):
         ttnn.group_norm(tt_in, 8, epsilon=EPS, inplace=True)

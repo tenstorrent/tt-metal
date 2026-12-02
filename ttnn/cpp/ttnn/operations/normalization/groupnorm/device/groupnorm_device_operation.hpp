@@ -42,7 +42,8 @@ struct GroupNormDeviceOperation {
 };
 
 // Validation up to the planner: structural ValueErrors (std::invalid_argument), then UnsupportedAxisValue /
-// ExcludedCell. Returns the resolved attributes (output memory config, out_l1).
+// ExcludedCell. Returns the resolved attributes (output memory config, out_l1). allow_padded_sticks skips only the
+// last refusal, rm_shard_sticks_padded, for a caller that runs such an input through the interleaved op instead.
 GroupNormParams check_support(
     const Tensor& input,
     int64_t num_groups,
@@ -50,7 +51,13 @@ GroupNormParams check_support(
     const std::optional<Tensor>& beta,
     double eps,
     bool in_place,
-    const std::optional<tt::tt_metal::MemoryConfig>& memory_config);
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    bool allow_padded_sticks = false);
+
+// A ROW_MAJOR sharded input whose shard stick (shard width x element bytes) is not a multiple of its buffer's
+// alignment: the buffer stores each stick padded to that alignment, while the sharded kernels read a shard's sticks
+// as one contiguous run.
+bool rm_shard_sticks_padded(const Tensor& input);
 
 }  // namespace ttnn::operations::normalization::group_norm
 

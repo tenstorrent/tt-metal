@@ -19,6 +19,7 @@
 #include "device/groupnorm_program_factory.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/data_movement/clone/clone.hpp"
+#include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/operations/data_movement/slice/slice.hpp"
 
@@ -46,6 +47,19 @@ void warn_once(std::string_view arg, std::string_view effect) {
             arg,
             effect,
             kRemovalIssue);
+    }
+}
+
+void warn_sharded_fallback(operations::normalization::group_norm::ShardedFallback reason) {
+    const bool padded = reason == operations::normalization::group_norm::ShardedFallback::PaddedSticks;
+    if (first_warning(padded ? "sharded fallback: padded sticks" : "sharded fallback: group lanes")) {
+        log_warning(
+            tt::LogOp,
+            "ttnn.group_norm: {}, so the op runs on a DRAM interleaved copy of the input and moves the result back "
+            "(slower: a DRAM round trip and two reshards, with intermediate allocations on every call).",
+            padded ? "the input's ROW_MAJOR shard sticks are padded to the L1 alignment, which the sharded kernels "
+                     "cannot read"
+                   : "a shard holds more than 32 groups in one statistic unit, more than the sharded kernels support");
     }
 }
 
@@ -238,6 +252,24 @@ Tensor group_norm(
 
     const gn::ResolvedCall call =
         gn::resolve_call(input_tensor, num_groups, epsilon, gamma, beta, in_place, memory_config, output_tensor);
+    if (call.sharded_fallback.has_value()) {
+        warn_sharded_fallback(*call.sharded_fallback);
+        const Tensor interleaved = ttnn::to_memory_config(input_tensor, ttnn::DRAM_MEMORY_CONFIG);
+        Tensor result = ttnn::prim::group_norm(interleaved, gamma, beta, std::nullopt, call.params);
+        const Layout layout =
+            output_tensor.has_value() ? output_tensor->layout() : output_layout.value_or(input_tensor.layout());
+        if (result.layout() != layout) {
+            result = ttnn::to_layout(result, layout);
+        }
+        // In place keeps the API's promise that the output is the input: the result is copied into its shard.
+        const Tensor* dst = in_place ? &input_tensor : (output_tensor.has_value() ? &*output_tensor : nullptr);
+        result = ttnn::to_memory_config(result, dst != nullptr ? dst->memory_config() : input_tensor.memory_config());
+        if (dst == nullptr) {
+            return result;
+        }
+        ttnn::copy(result, *dst);
+        return *dst;
+    }
     Tensor output = ttnn::prim::group_norm(input_tensor, gamma, beta, output_tensor, call.params);
     // Native returned the requested layout, else the input's; a preallocated output keeps its own. The layout is
     // converted before the move: a requested shard spec may only be valid in the final layout.
@@ -300,8 +332,9 @@ ResolvedCall resolve_call(
         requested = std::nullopt;
     }
     // The support contract is checked before the output is allocated; the plan is solved in the program key.
+    const bool padded_sticks = rm_shard_sticks_padded(input);
     ResolvedCall call{
-        .params = check_support(input, num_groups, weight, bias, epsilon, in_place, requested),
+        .params = check_support(input, num_groups, weight, bias, epsilon, in_place, requested, padded_sticks),
         .move_output_to = move_to};
     TT_FATAL(
         !(in_place && output_tensor.has_value()),
@@ -309,12 +342,27 @@ ResolvedCall resolve_call(
     // The planner takes the output's own bytes off the budget itself, so the budget is measured before the prim
     // allocates the output.
     call.params.l1_budget = l1_budget_before_output(input, output_tensor);
+    const GroupNormInputs tensors{.input = input, .gamma = weight, .beta = bias, .output = output_tensor};
+    if (padded_sticks) {
+        call.sharded_fallback = ShardedFallback::PaddedSticks;
+    } else if (input.is_sharded() && planner::sharded_lanes_exceed(plan_inputs(call.params, tensors))) {
+        call.sharded_fallback = ShardedFallback::GroupLanes;
+    }
+    if (call.sharded_fallback.has_value()) {
+        // The interleaved run on the input's DRAM copy: check_support on that copy passes whatever the sharded input
+        // passed. A caller's output_tensor stays live while that run's CBs are placed, so it is not left out of the
+        // budget.
+        call.params.in_place = false;
+        call.params.output_memory_config = ttnn::DRAM_MEMORY_CONFIG;
+        call.params.out_l1 = false;
+        call.params.l1_budget = l1_budget_before_output(input, std::nullopt);
+        return call;
+    }
     if (native_default && call.params.out_l1) {
         // The L1 interleaved output is only the native default, not a request: when no plan fits it in L1, the op
         // writes DRAM and the result is moved, rather than refusing a call native ran.
         try {
-            planner::solve_plan(plan_inputs(
-                call.params, GroupNormInputs{.input = input, .gamma = weight, .beta = bias, .output = output_tensor}));
+            planner::solve_plan(plan_inputs(call.params, tensors));
         } catch (const PlanNotImplemented&) {
             call.params = check_support(input, num_groups, weight, bias, epsilon, in_place, std::nullopt);
             call.params.l1_budget = l1_budget_before_output(input, output_tensor);

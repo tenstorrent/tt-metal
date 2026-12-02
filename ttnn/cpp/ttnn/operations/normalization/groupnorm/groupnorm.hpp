@@ -71,10 +71,18 @@ bool default_in_place(const Tensor& input, bool has_output_tensor, std::optional
 
 // What ttnn::group_norm launches for plain weight / bias, with native's output memory default (the input's own)
 // applied. group_norm_plan resolves through it too, so a plan describes the call that runs.
+// Sharded inputs the sharded kernels cannot run while the interleaved op can: ttnn::group_norm runs them on a DRAM
+// interleaved copy of the input and moves the result to the input's placement (in place: into the input's buffer).
+enum class ShardedFallback {
+    PaddedSticks,  // rm_shard_sticks_padded: ROW_MAJOR shard sticks stored padded to the L1 alignment
+    GroupLanes,    // planner::sharded_lanes_exceed: more than 32 groups in one statistic unit
+};
+
 struct ResolvedCall {
-    GroupNormParams params;  // support-checked, l1_budget measured
+    GroupNormParams params;  // support-checked, l1_budget measured; with sharded_fallback, the interleaved run's
     // Set when native's default L1 interleaved output has no L1 plan: the op writes DRAM and the result moves here.
     std::optional<MemoryConfig> move_output_to;
+    std::optional<ShardedFallback> sharded_fallback;
 };
 ResolvedCall resolve_call(
     const Tensor& input,

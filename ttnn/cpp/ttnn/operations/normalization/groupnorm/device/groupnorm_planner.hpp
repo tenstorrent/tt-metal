@@ -144,6 +144,10 @@ Formats formats_of(const Tensor& input, const std::optional<Tensor>& gamma, cons
 // feasible plan exists; TT_FATAL on a broken invariant.
 const Plan& solve_plan(const PlanInputs& inputs);
 
+// Whether a sharded input's statistic unit holds more than MAX_GROUP_LANES groups (one tile row of group lanes), which
+// the sharded solve refuses. Throws the sharded refusals the solve raises before that check.
+bool sharded_lanes_exceed(const PlanInputs& inputs);
+
 // The per-core work list, interleaved or sharded (cache miss only).
 std::vector<CoreWork> distribute_work(const Plan& plan, const PlanInputs& inputs);
 

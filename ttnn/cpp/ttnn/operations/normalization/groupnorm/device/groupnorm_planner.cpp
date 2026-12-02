@@ -398,7 +398,8 @@ struct ShardGeom {
     }
 };
 
-ShardGeom shard_geom(const PlanInputs& in) {
+// stop_at_lanes: return as soon as lanes_max is known, before its refusal (sharded_lanes_exceed).
+ShardGeom shard_geom(const PlanInputs& in, bool stop_at_lanes = false) {
     ShardGeom s{
         in.N,
         in.HW,
@@ -474,6 +475,9 @@ ShardGeom shard_geom(const PlanInputs& in) {
     s.split_cols = s.sw % s.Cg == 0;
     s.cl_cols = s.split_cols ? 1 : s.gx;
     s.lanes_max = s.split_cols ? s.sw / s.Cg : s.G;
+    if (stop_at_lanes) {
+        return s;
+    }
     if (s.lanes_max > MAX_GROUP_LANES) {
         refuse(fmt::format("{} groups per statistic unit exceed one tile row of group lanes", s.lanes_max));
     }
@@ -790,6 +794,10 @@ const Plan& solve_plan(const PlanInputs& inputs) {
     }
     memo.emplace_front(inputs, std::move(plan));
     return memo.front().second;
+}
+
+bool sharded_lanes_exceed(const PlanInputs& inputs) {
+    return inputs.sharded && shard_geom(inputs, /*stop_at_lanes=*/true).lanes_max > MAX_GROUP_LANES;
 }
 
 std::vector<CoreWork> distribute_work(const Plan& plan, const PlanInputs& inputs) {

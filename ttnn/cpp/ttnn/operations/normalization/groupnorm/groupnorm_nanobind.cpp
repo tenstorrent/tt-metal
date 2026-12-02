@@ -63,7 +63,14 @@ nb::dict plan_group_norm(
     const gn::ResolvedCall call =
         gn::resolve_call(input_tensor, num_groups, epsilon, weight, bias, in_place, memory_config, no_output);
     const gn::GroupNormInputs tensors{.input = input_tensor, .gamma = weight, .beta = bias, .output = no_output};
-    const gn::planner::Plan& plan = gn::planner::solve_plan(gn::plan_inputs(call.params, tensors));
+    gn::planner::PlanInputs plan_in = gn::plan_inputs(call.params, tensors);
+    if (call.sharded_fallback.has_value()) {
+        // The interleaved run on the input's DRAM copy: the same geometry and formats with no shard.
+        plan_in.sharded = plan_in.height_sharded = plan_in.col_major = plan_in.shard_in_l1 = false;
+        plan_in.shard_h = plan_in.shard_w = plan_in.shard_x0 = plan_in.shard_y0 = 0;
+        plan_in.shard_bw = plan_in.shard_bh = plan_in.shard_num_cores = 0;
+    }
+    const gn::planner::Plan& plan = gn::planner::solve_plan(plan_in);
 
     nb::dict out;
     out["N"] = plan.N;
@@ -115,6 +122,8 @@ nb::dict plan_group_norm(
     out["gather_rows"] = plan.gather_rows;
     out["exact_moments"] = plan.exact_moments;
     out["in_depth"] = plan.in_depth;
+    // Whether the call runs the interleaved op on a DRAM copy of its sharded input (the plan above is that run's).
+    out["sharded_fallback"] = call.sharded_fallback.has_value();
     return out;
 }
 
