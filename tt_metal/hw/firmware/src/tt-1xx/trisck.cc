@@ -67,6 +67,9 @@ extern "C" [[gnu::section(".start")]]
 uint32_t _start() {
     // Enable GPREL optimizations.
     asm("0: .reloc 0b, R_RISCV_NONE, __global_pointer$");
+#if defined(UCK_CHLKC_MATH) && defined(LLK_PROD_PAD_MATH)
+    asm volatile(".rept %0 / 4\n\tnop\n\t.endr" ::"i"(LLK_PROD_PAD_MATH) : "memory");
+#endif
     mark_stack_usage();
 #if defined(DEBUG_NULL_KERNELS) && !defined(DISPATCH_KERNEL)
     wait_for_go_message();
