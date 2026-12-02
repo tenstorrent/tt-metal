@@ -19,7 +19,6 @@ from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_wi
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda import kda_performance_model_test_utils as perf_model
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program_merged
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
-    collect_accuracy_and_determinism_results,
     decode_tail,
     encode_tail,
     make_actual_start,
@@ -28,6 +27,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
     qkv_reference,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import assert_deterministic
 
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_scan_test_utils import to_device
 
@@ -239,20 +239,11 @@ def test_qkv_causal_conv1d_silu_contract(
         assert_accurate(golden, actual, name=name, pcc_threshold=0.999, nrmse_threshold=0.008)
 
     if full_contract:
-        trace_id = ttnn.begin_trace_capture(device, cq_id=0)
-        traced_outputs = run()
-        ttnn.end_trace_capture(device, trace_id, cq_id=0)
-        for _ in range(2):
-            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=False)
-        ttnn.synchronize_device(device)
-
-        for name, output, traced in zip(("q", "k", "v"), outputs, traced_outputs, strict=True):
-            assert_equal(ttnn.to_torch(output), ttnn.to_torch(traced), name=f"{name} trace replay", bitwise=True)
+        assert_deterministic(device, run, name="qkv", outputs=["q", "k", "v"])
         for name, before, tensor in zip(
             ("input", "history", "tap0", "tap1", "tap2", "tap3"), snapshots, input_tensors, strict=True
         ):
             assert_equal(before, ttnn.to_torch(tensor), name=f"{name} immutability", bitwise=True)
-        ttnn.release_trace(device, trace_id)
 
 
 @pytest.mark.parametrize(
@@ -307,14 +298,12 @@ def test_qkv_causal_conv1d_silu_is_device_deterministic(
                 actual_start=zero_actual_start,
             )
 
-    output_tensors, outputs, mismatch_marker = collect_accuracy_and_determinism_results(device, run)
-    assert_equal(
-        torch.zeros_like(mismatch_marker),
-        mismatch_marker,
-        name=f"{case.case_id} device-side exact-value determinism marker",
-    )
-    for name, golden, output in zip(("q", "k", "v"), expected, outputs, strict=True):
-        assert_accurate(golden, output, name=f"{case.case_id} {name}", pcc_threshold=0.999, nrmse_threshold=0.008)
+    assert_deterministic(device, run, name=case.case_id, outputs=["q", "k", "v"])
+    output_tensors = run()
+    for name, golden, output in zip(("q", "k", "v"), expected, output_tensors, strict=True):
+        assert_accurate(
+            golden, ttnn.to_torch(output), name=f"{case.case_id} {name}", pcc_threshold=0.999, nrmse_threshold=0.008
+        )
     for output in output_tensors:
         ttnn.deallocate(output)
 

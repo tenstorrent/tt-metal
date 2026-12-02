@@ -30,10 +30,10 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_s
     to_device,
 )
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
-    collect_accuracy_and_determinism_results,
     make_actual_start,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import assert_deterministic
 
 pytestmark = [
     run_for_blackhole(),
@@ -273,18 +273,16 @@ def test_recurrent_chunk_scan_is_device_deterministic(zero_actual_start, device:
     case = _REGRESSION_CASE
     host_inputs, host_state, inputs, state = _regression_inputs(device, protocol_seed=1441, state_seed=1442)
     expected = recurrent_oracle(host_inputs, host_state)
-    reference, outputs, mismatch_marker = collect_accuracy_and_determinism_results(
-        device, lambda: run_recurrent(inputs, state, actual_start=zero_actual_start)
-    )
-    assert_equal(
-        torch.zeros_like(mismatch_marker),
-        mismatch_marker,
-        name="recurrent outputs device-side exact-value determinism marker",
-    )
-    for name, golden, output in zip(("token_output", "final_state"), expected, outputs, strict=True):
+
+    def run() -> list[ttnn.Tensor]:
+        return run_recurrent(inputs, state, actual_start=zero_actual_start)
+
+    assert_deterministic(device, run, name="recurrent", outputs=["token_output", "final_state"])
+    reference = run()
+    for name, golden, output in zip(("token_output", "final_state"), expected, reference, strict=True):
         assert_accurate(
             golden,
-            output,
+            ttnn.to_torch(output),
             name=f"deterministic recurrent reference {name}",
             pcc_threshold=0.999,
             nrmse_threshold=0.006,
