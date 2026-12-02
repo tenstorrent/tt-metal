@@ -34,7 +34,7 @@ from diag.device_tests import (  # noqa: E402
     TESTS,
     run_tests,
 )
-from diag.model import FAIL, PASS, Phase  # noqa: E402
+from diag.model import FAIL, PASS, SKIP, Phase  # noqa: E402
 
 # gtest's output for a test that calls GTEST_SKIP(), including the summary that
 # lists the skipped test a second time.
@@ -243,6 +243,17 @@ class TestDidtRunnerGrading(unittest.TestCase):
         check, _, _ = self.run_fake("empty")
         self.assertEqual(check.status, FAIL)
         self.assertIn("passed=0 failed=0", check.details)
+
+    def test_skip_reset_skips_the_runner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tt_metal = Path(tmp)
+            phase = Phase(name="tests")
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                run_tests(tt_metal, ["didt_runner_daily"], phase, False, tt_metal / "logs", skip_reset=True)
+            (check,) = phase.checks
+            self.assertEqual((check.name, check.status), ("didt_runner_daily", SKIP))
+            self.assertIn("--skip-reset", check.details)
+            self.assertFalse((tt_metal / "logs" / "didt_runner_daily.log").exists())
 
     def test_only_known_configs_start(self):
         for name, spec in DIDT_RUNNERS.items():

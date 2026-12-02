@@ -191,12 +191,21 @@ class FakeShell:
         ]
 
 
-def _run(tmp_path, only=None, skip=(), co=False, snap=None, **fake):
+def _run(tmp_path, only=None, skip=(), co=False, snap=None, mgd=None, **fake):
     run_dir = tmp_path / "LOG_2026_11_26_12_00_host_abcdef12345"
     run_dir.mkdir()
     shell = FakeShell(run_dir, **fake)
     rc = run(
-        CFG, run_dir, CHIPS, set(only) if only else None, set(skip), co, shell=shell, snap=snap, shell_all=shell.all
+        CFG,
+        run_dir,
+        CHIPS,
+        set(only) if only else None,
+        set(skip),
+        co,
+        shell=shell,
+        snap=snap,
+        shell_all=shell.all,
+        mgd=mgd,
     )
     doc = json.loads((run_dir / "status.json").read_text())
     return rc, {s["key"]: s for s in doc["steps"]}, doc, shell, run_dir
@@ -552,6 +561,28 @@ def test_caller_mgd_reaches_only_steps_that_set_one(tmp_path, monkeypatch):
     assert duty == CFG.steps[[s.key for s in CFG.steps].index("nd:duty-cycle-bursty-5")].env["TT_MESH_GRAPH_DESC_PATH"]
     chips = shell.chip_jobs
     assert len(chips) == len(CHIPS) and all("TT_MESH_GRAPH_DESC_PATH" not in c["env"] for c in chips)
+
+
+def test_mgd_replaces_the_configs_descriptor_on_full_mesh_runs_only(tmp_path):
+    out = {"nd/duty-cycle-bursty-5": "hang", "nd/duty-cycle-bursty-5_throttle": "pass"}
+    _, _, _, shell, _ = _run(
+        tmp_path,
+        only=["nd:minimal", "nd:duty-cycle-bursty-5", "nd:mcast-ack"],
+        mgd="/site/torus.textproto",
+        outcomes=out,
+    )
+    # minimal opens the mesh by auto discovery, as without --mgd
+    assert "TT_MESH_GRAPH_DESC_PATH" not in shell.workload_calls("nd/minimal")[0]["env"]
+    # the duty-cycle step names one: the first attempt and its full-mesh fallback get the caller's
+    for rel in ("nd/duty-cycle-bursty-5", "nd/duty-cycle-bursty-5_throttle"):
+        assert shell.workload_calls(rel)[0]["env"]["TT_MESH_GRAPH_DESC_PATH"] == "/site/torus.textproto", rel
+    # one-chip processes never get one
+    assert all("TT_MESH_GRAPH_DESC_PATH" not in c["env"] for c in shell.chip_jobs)
+
+
+def test_cli_missing_mgd_exit_2(tmp_path, capsys):
+    assert main(["--config", "daily", "--mgd", str(tmp_path / "none.textproto")]) == 2
+    assert "mesh graph descriptor not found" in capsys.readouterr().err
 
 
 def test_cli_config_tier_name(capsys):

@@ -13,7 +13,6 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -21,7 +20,7 @@ from pathlib import Path
 from typing import Sequence
 
 from .common import emit_result, emit_running, log
-from .model import FAIL, PASS, Check, Phase
+from .model import FAIL, PASS, SKIP, Check, Phase
 
 # tt-metal deployment test binary candidate paths relative to repo root.
 # build_metal.sh defaults to build_Release/; raw cmake invocations often use build/.
@@ -333,18 +332,19 @@ def run_didt_runner(
     t0 = time.time()
     timed_out = False
     with log_path.open("w") as logf:
-        proc = subprocess.Popen(
-            cmd, stdout=logf, stderr=subprocess.STDOUT, env=test_env, cwd=str(tt_metal), start_new_session=True
-        )
+        # The runner stays in the suite's process group, so the whole-suite timeout's SIGTERM
+        # (test_infrastructure/utils/diag_execution.py) reaches it too. The runner turns SIGTERM into killing its
+        # workloads, which it starts in sessions of their own, and marking the attempt; it never resets on the way out.
+        proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=test_env, cwd=str(tt_metal))
         try:
             rc = proc.wait(timeout=spec["timeout_s"])
         except subprocess.TimeoutExpired:
             timed_out = True
-            os.killpg(proc.pid, signal.SIGTERM)
+            proc.terminate()
             try:
                 rc = proc.wait(timeout=DIDT_RUNNER_TERM_GRACE_S)
             except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
+                proc.kill()
                 rc = proc.wait()
     dt = time.time() - t0
 
@@ -392,9 +392,16 @@ def run_didt_runner(
 
 
 def run_tests(
-    tt_metal: Path, names: Sequence[str], phase: Phase, dry_run: bool, logs_dir: Path, name_suffix: str = ""
+    tt_metal: Path,
+    names: Sequence[str],
+    phase: Phase,
+    dry_run: bool,
+    logs_dir: Path,
+    name_suffix: str = "",
+    skip_reset: bool = False,
 ) -> None:
-    """Run the named TESTS / PYTESTS / DIDT_RUNNERS entries, in order. ``name_suffix`` keeps a rerun's checks and logs apart."""
+    """Run the named TESTS / PYTESTS / DIDT_RUNNERS entries, in order. ``name_suffix`` keeps a rerun's checks and logs apart.
+    ``skip_reset`` (--skip-reset) skips the DIDT_RUNNERS entries: the runner resets the galaxy before every attempt."""
     binary = next(
         (tt_metal / c for c in DEPLOYMENT_BIN_CANDIDATES if (tt_metal / c).is_file()),
         None,
@@ -426,6 +433,10 @@ def run_tests(
             run_pytest_test(name, PYTESTS[test], tt_metal, env, phase, dry_run, logs_dir)
             continue
         if test in DIDT_RUNNERS:
+            if skip_reset:
+                details = "--skip-reset: the DIDT runner resets the galaxy before every attempt"
+                phase.add(Check(name=name, status=SKIP, details=details, ip="other"))
+                continue
             run_didt_runner(name, DIDT_RUNNERS[test], tt_metal, env, phase, dry_run, logs_dir)
             continue
         if binary is None:

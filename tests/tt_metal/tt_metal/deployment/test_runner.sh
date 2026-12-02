@@ -412,7 +412,8 @@ then
 	didt_ok=0
 else
 	sleep 5
-	run_test 'DIDT tests' $PYTHON tests/didt/didt_runner.py --config install --out "$LOGDIR/didt" &&
+	# --mgd: the descriptor this run uses for its other tests reaches the DIDT steps that open the mesh with one.
+	run_test 'DIDT tests' $PYTHON tests/didt/didt_runner.py --config install --out "$LOGDIR/didt" ${MGD:+--mgd "$MGD"} &&
 		didt_ok=1 || didt_ok=0
 fi
 

@@ -321,9 +321,19 @@ def _iterations(opts: list[str]) -> int | None:
 
 
 class Runner:
-    def __init__(self, cfg: Config, run_dir: Path, chips: list[Chip], co: bool, shell, snap=None, shell_all=sh_all):
+    def __init__(
+        self,
+        cfg: Config,
+        run_dir: Path,
+        chips: list[Chip],
+        co: bool,
+        shell,
+        snap=None,
+        shell_all=sh_all,
+        mgd: str | None = None,
+    ):
         self.cfg, self.run_dir, self.chips, self.shell, self.snap = cfg, run_dir, by_dev(chips), shell, snap
-        self.shell_all = shell_all
+        self.shell_all, self.mgd = shell_all, mgd
         self.header = {
             "tool": "didt_runner",
             "host": host(),
@@ -452,7 +462,7 @@ class Runner:
         chips, chip_warnings = self.chips_after_reset()
         log, csv = d / "log", d / "crash_triage.csv"
         a.log = str(log)
-        env = {**base_env(), **step.env, **extra_env}
+        env = {**base_env(), **self.mesh_env(step), **extra_env}
         cmd = "pytest " + _quote(ids + opts)
         if step.runner == "gtest":
             binary, test = ids[0].split("::", 1)
@@ -817,6 +827,15 @@ class Runner:
             if self.aborted:
                 return
 
+    def mesh_env(self, step: StepCfg) -> dict[str, str]:
+        """The step's env for a full-mesh run. A step that names a mesh graph descriptor gets the caller's (--mgd)
+        instead, when one was given: the deployment suite's choice for this system's cabling. Steps without one keep
+        opening the mesh by auto discovery, and one-chip runs never get one (chip_runs)."""
+        env = dict(step.env)
+        if self.mgd and MGD_ENV in env:
+            env[MGD_ENV] = self.mgd
+        return env
+
     def _budget_left(self, fb: Fallback) -> float | None:
         return None if fb.budget_s is None else fb.budget_s - self.sweep_spent
 
@@ -947,7 +966,7 @@ class Runner:
         if not devs:
             why = "no target chip on the bus after the reset"
             return SweepRun(Status.FAIL, why, "", log, [], warnings, dev_now, devs, opts)
-        env = {**base_env(), **step.env, **extra_env}
+        env = {**base_env(), **self.mesh_env(step), **extra_env}
         rc = self.shell("pytest " + _quote(step.ids + opts), log, env | triage_env(self.cfg, csv), REPO, timeout)
         self.shell(self.cfg.smi["cmd"], d / "tt-smi.json", base_env(), REPO, self.cfg.smi["timeout"])
         text = read_tail(log) if log.is_file() else ""
@@ -1075,10 +1094,11 @@ def run(
     shell=sh,
     snap=None,
     shell_all=sh_all,
+    mgd: str | None = None,
 ) -> int:
     """Every selected step in config order; a FAIL or HANG never stops the next step. Exit code: 1 when any step's
     first attempt FAILed or HUNG, else 0."""
-    r = Runner(cfg, run_dir, chips, co, shell, snap, shell_all)
+    r = Runner(cfg, run_dir, chips, co, shell, snap, shell_all, mgd)
     selected = [s for s in cfg.steps if (only is None or s.key in only) and s.key not in skip]
     states = {s.key: StepState(s.key, _pending(), []) for s in cfg.steps}
     for s in cfg.steps:

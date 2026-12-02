@@ -78,6 +78,12 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--co", action="store_true", help="collect gate only, no device work")
     ap.add_argument("--list", action="store_true", help="print the steps and exit")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT, help="run dir parent, default: %(default)s")
+    ap.add_argument(
+        "--mgd",
+        type=Path,
+        default=None,
+        help="mesh graph descriptor (.textproto) for the full-mesh steps that name one, in place of the config's",
+    )
     a = ap.parse_args(argv)
 
     try:
@@ -101,6 +107,11 @@ def main(argv: list[str]) -> int:
         print("no steps selected: --only/--skip leave nothing to run", file=sys.stderr)
         return 2
 
+    if a.mgd is not None and not a.mgd.is_file():
+        print(f"mesh graph descriptor not found: {a.mgd}", file=sys.stderr)
+        return 2
+    mgd = str(a.mgd.resolve()) if a.mgd is not None else None
+
     chips = snapshot()
     if not chips:
         print("chip snapshot failed: no chips under /sys/class/tenstorrent", file=sys.stderr)
@@ -110,7 +121,7 @@ def main(argv: list[str]) -> int:
     # SIGTERM / SIGHUP (closed ssh or tmux) take the same path as Ctrl-C: kill the workload, mark the attempt.
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, _interrupt)
-    return run(cfg, run_dir, chips, only, skip, a.co, snap=snapshot)
+    return run(cfg, run_dir, chips, only, skip, a.co, snap=snapshot, mgd=mgd)
 
 
 def _interrupt(signum, frame):

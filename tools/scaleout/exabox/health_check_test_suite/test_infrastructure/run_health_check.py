@@ -81,8 +81,10 @@ LAUNCH_MODES = ("slurm", "orchestration")
 # and the QSFP phase ~7 min each), and
 # didt_runner_weekly may use its whole 120 min step timeout (+2 min grace) on
 # a unit whose ND chips get a VF sweep. full adds ~30 min of GDDR ACT patterns.
+# daily fits in 30 min on a healthy unit (didt_runner_daily ~7 min); the extra time is needed only when the
+# DIDT screen finds a bad node and its fallbacks (a throttled rerun, then each failing chip alone) run.
 DEFAULT_TIMEOUT_MINUTES = 30
-TIER_TIMEOUT_MINUTES = {"weekly": 180, "deploy": 180, "full": 210}
+TIER_TIMEOUT_MINUTES = {"daily": 60, "weekly": 180, "deploy": 180, "full": 210}
 
 
 # ---------------------------------------------------------------------------

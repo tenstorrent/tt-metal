@@ -168,10 +168,11 @@ then SIGKILL.
 
 **Time.** Measured on BH galaxies: `didt_runner_daily` ~7 min when it passes; `didt_runner_weekly` ~28 min when
 every screen passes, plus one full-mesh VF sweep per step with new ND chips (each chip is swept once per run, and all
-sweeping in the run stops at 45 min, `budget_s`). `run_health_check.py`'s
-tier limits (`TIER_TIMEOUT_MINUTES`: weekly and deploy 180 min, full 210 min) cover this step's whole 120-min
-timeout. The fleet's 30-minute wall does not: the fleet caller must raise its timeout, or a failing unit's report
-is lost with the killed run.
+sweeping in the run stops at 45 min, `budget_s`). `run_health_check.py`'s tier limits (`TIER_TIMEOUT_MINUTES`:
+weekly and deploy 180 min, full 210 min) cover the weekly step's whole 120-min timeout. `daily` gets 60 min, needed
+only when its screen finds a bad node and the fallbacks run (a throttled rerun, then each failing chip alone). The
+fleet's 30-minute wall does not cover either: the fleet caller must raise its timeout, or a failing unit's report is
+lost with the killed run.
 
 GDDR ACT screen (pytest, `tests/dram/test_dram_act_patterns.py`):
 
@@ -620,7 +621,7 @@ wiring.
 **Budget.** The cage sweep is the dominant cost and the tool self-bounds it at
 its own 600 s `--qsfp-budget`; a full run measures ~7 min. The phase's own
 timeout is 1200 s as a backstop. That has to stay well inside
-`run_health_check.py`'s whole-run `--timeout-minutes` (30, or 180 weekly and deploy and 210 full, by default), which
+`run_health_check.py`'s whole-run `--timeout-minutes` (30, or 60 daily, 180 weekly and deploy and 210 full, by default), which
 kills the process group and takes the report with it — so raise it when running
 any tier on a host that has the package.
 
