@@ -595,6 +595,8 @@ class ttMLA2DTP(ttMLA):
         ttnn.tracy_message("`TT_SIGNPOST: MLA_START`")
         # Every hidden-side matmul takes the whole chunk: gather the sequence over SP once (persistent buffer).
         hidden_states = self._all_gather(hidden_states, self.sp_axis, "x", dim=2)  # [S, hidden / tp]
+        if self._trace_controller is not None:
+            self._trace_controller.mark(("x_gather", self.layer_idx), fine=True)
 
         if self.kv_only or force_kv_only:
             # A full-indexer layer still writes its index keys (decode reads them), as ttMLA._forward_kv_only does.
@@ -656,7 +658,11 @@ class ttMLA2DTP(ttMLA):
                 selection_state = self._indexer.score(hidden_states, qr, seq_len_local, **indexer_kwargs)
             else:
                 indices = self._indexer.forward(hidden_states, qr, seq_len_local, **indexer_kwargs)
+        if self._trace_controller is not None:  # (the SP gather of x, q_a, and on a full layer the indexer's scoring)
+            self._trace_controller.mark(("indexer" if indexer_indices is None else "q_a", self.layer_idx))
         tt_q = self._q_stem_2d(qr, rope_tensors, kv_actual_isl, seq_len_local, metadata)
+        if self._trace_controller is not None:
+            self._trace_controller.mark(("q_stem", self.layer_idx), fine=True)
         tt_kvpe, tt_kv_nope, kv_intermediates = self._kv_stem(
             hidden_states,
             rope_tensors,
@@ -666,6 +672,8 @@ class ttMLA2DTP(ttMLA):
             kvpe_cache,
             metadata=metadata,
         )
+        if self._trace_controller is not None:
+            self._trace_controller.mark(("kv_stem", self.layer_idx), fine=True)
         attention_kwargs = dict(
             tt_q=tt_q,
             tt_kvpe=tt_kvpe,
@@ -686,6 +694,8 @@ class ttMLA2DTP(ttMLA):
             )
         else:
             attn_out = self._attention(**attention_kwargs)
+        if self._trace_controller is not None:  # (the stems, the KV write, top-k, the row push, sparse attention)
+            self._trace_controller.mark(("attention", self.layer_idx))
         out = self._o_proj_epilogue(attn_out, seq_len_local, hidden_states=hidden_states)
         ttnn.deallocate(attn_out)
         ttnn.tracy_message("`TT_SIGNPOST: MLA_END`")
