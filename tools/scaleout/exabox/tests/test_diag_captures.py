@@ -470,12 +470,22 @@ class TestBricks(unittest.TestCase):
         f.ipmi.write_text(
             FAKE.replace(
                 "a = sys.argv[1:]",
-                'a = sys.argv[1:]\nif a[-2:] == ["0x02", "0x88"] and a[4] == "0xc0":\n    open(sys.argv[0] + ".n", "a").write("x"); import time; time.sleep(2)',
+                "a = sys.argv[1:]\n"
+                'if a[-2:] == ["0x02", "0x88"] and a[4] == "0xc0":\n'
+                "    import os, time\n"
+                '    open(sys.argv[0] + ".n", "a").write("x")\n'
+                "    end = time.time() + 30\n"  # a wait that only a lost kill could outlive
+                '    while not os.path.exists(sys.argv[0] + ".go") and time.time() < end:\n'
+                "        time.sleep(0.05)\n"
+                "    sys.exit(1)",  # never answers; only the read timeout ends it
             )
         )
         bmc = captures.Bmc(str(f.ipmi), str(f.d / "lock"))
-        with mock.patch.object(captures, "READ_TIMEOUT_S", 0.5):
+        # 2 s: the healthy reads (python startup + file IO) stay far under it however loaded the
+        # host is; the ones that must time out never answer, whatever the timeout is.
+        with mock.patch.object(captures, "READ_TIMEOUT_S", 2):
             rows, _, fails = captures.brick_pass(bmc, {}, load=True)
+        Path(f"{f.ipmi}.go").write_text("")  # the event: any stub still waiting ends at once
         self.assertEqual(
             fails,
             [f"brick read failed: U{n} bus 0x09 addr 0xc0 code 0x88 (ipmitool rc 124)" for n in (1, 3, 5, 7)],
