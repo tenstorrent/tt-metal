@@ -25,6 +25,8 @@ class ErgoModelConfig:
     NUM_LAYERS = 64
     NUM_KEY_VALUE_HEADS = 8
     HEAD_DIM = 128
+    # HF Ergo already rotates interleaved pairs, as the device does.
+    GOLDEN_K_HALF_SPLIT = False
     # The default 1D fabric packet; the MoE dispatch was validated with it.
     FABRIC_PAYLOAD_SIZE = 4352
 
@@ -42,7 +44,7 @@ class ErgoPrefillAdapter(PrefillModelAdapter):
     model_config = ErgoModelConfig
     hf_model_default = "/mnt/weka/model-cache/scratch/amazon-fmr/Ergo-bf16"
     ttnn_cache_default = "/mnt/weka/model-cache/scratch/ergo-prefill"
-    prefill_trace_default = ""
+    prefill_trace_default = "/mnt/weka/model-cache/scratch/ergo-prefill-ref/trace-218/producer"
     verify_layer_completions = True
 
     def load_hf_config(self):
