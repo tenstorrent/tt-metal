@@ -256,6 +256,26 @@
   team: ttnn
   budget_type: e2e
 
+# ttnn.experimental.all_to_all_matmul on the 4x4 layouts one Galaxy opens: the tray half as [LINE, RING] (TORUS_X, the
+# 4x4 prefill stage) and [LINE, LINE] (FABRIC_2D), the sub-torus as [RING, RING] (TORUS_XY) and [RING, LINE]
+# (TORUS_Y). One pytest process per layout (run_galaxy_4x4.sh sets TT_VISIBLE_DEVICES and the descriptor): q-stem and
+# converse, Kimi K3.1 and GLM-5.3 at the 2560-token stage chunk, along both mesh axes; accuracy on all 16 chips and
+# the traced device times (logged). The sub-torus layouts need its ring cables; they run after the tray halves.
+- id: bh-galaxy-ttnn-all-to-all-matmul-4x4
+  name: ttnn all_to_all_matmul 4x4 layouts (tray half, sub-torus)
+  cmd: |
+    R=tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul/galaxy/run_galaxy_4x4.sh
+    rc=0
+    $R --half top --layouts line_ring,line_line -- -v --timeout=600 || rc=1
+    $R --layouts ring_ring,ring_line -- -v --timeout=600 || rc=1
+    exit $rc
+  skus:
+    bh_galaxy:
+      timeout: 20
+  owner_id: U0BCCPS862F # Milan Alimpic
+  team: ttnn
+  budget_type: e2e
+
 # Full and offset distributions exercise uniform and nonuniform uploads with remote host shards.
 - id: bh-galaxy-complete-host-tensor-dual-rank
   name: BH Galaxy complete host tensor uploads on dual-rank meshes
