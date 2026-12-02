@@ -284,7 +284,8 @@ def prepare_weight(device, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi"
     (row-parallel, the caller reduces); or pass a list of D per-device [K', N'] tensors. Every per-device K must be a
     multiple of 32.
     weight may also be a ttnn weight tensor on the device, [1, 1, K, N] or [K, N] TILE (dtype taken from it):
-    DRAM-sharded (WIDTH_SHARDED in DRAM) or DRAM-interleaved with N a multiple of 256: used in place, no copy;
+    DRAM-sharded (WIDTH_SHARDED in DRAM over the 8 banks, the last shard may be partial) or DRAM-interleaved with N a
+    multiple of 256: used in place, no copy;
     DRAM-interleaved otherwise: converted once through the host into the strip layout (single device).
     Any other device weight (L1, row-major, another sharding, fp32, ...) is converted once through the host into the
     strip layout (single device; dtype: the tensor's if bf16 / bf8 / bf4, else the dtype argument).
@@ -311,19 +312,24 @@ def prepare_weight(device, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi"
                                                        fid, pairs=True, n_half=n_half)
         return AutoMatmulWeight(device, W, lay, fid, dtype, pairs=True, n_half=n_half)
     if isinstance(weight, ttnn.Tensor):
-        if transpose_b or not _in_place(weight):  # converted once through the host into the strip layout
-            if nd > 1:
-                raise ValueError("converting a device weight that is not read in place (transpose_b, N % 256 != 0 "
-                                 "interleaved, L1, other layouts) is single-device only; pass the torch weight with "
-                                 "mesh_shard_dim instead")
-            if any(d != 1 for d in list(weight.shape)[:-2]):
-                raise ValueError(f"weight must be [1, 1, K, N] or [K, N], got {list(weight.shape)}: a batched second "
-                                 "operand is ttnn.matmul's")
-            host = ttnn.to_torch(weight).reshape(weight.shape[-2], weight.shape[-1])
-            wdt = weight.dtype if weight.dtype in _DTYPES else dtype
-            return prepare_weight(device, host, dtype=wdt, math_fidelity=math_fidelity, transpose_b=transpose_b)
-        kind = _wrap_checks(weight)
-        return AutoMatmulWeight(device, weight, N_.automatmul_wrap_weight(weight, fid), fid, weight.dtype, kind)
+        if not transpose_b and _in_place(weight):
+            try:
+                kind = _wrap_checks(weight)
+                return AutoMatmulWeight(device, weight, N_.automatmul_wrap_weight(weight, fid), fid, weight.dtype, kind)
+            except ValueError:  # a DRAM-sharded weight the programs do not read in place: converted below
+                if nd > 1:
+                    raise
+        # converted once through the host into the strip layout
+        if nd > 1:
+            raise ValueError("converting a device weight that is not read in place (transpose_b, N % 256 != 0 "
+                             "interleaved, L1, other layouts) is single-device only; pass the torch weight with "
+                             "mesh_shard_dim instead")
+        if any(d != 1 for d in list(weight.shape)[:-2]):
+            raise ValueError(f"weight must be [1, 1, K, N] or [K, N], got {list(weight.shape)}: a batched second "
+                             "operand is ttnn.matmul's")
+        host = ttnn.to_torch(weight).reshape(weight.shape[-2], weight.shape[-1])
+        wdt = weight.dtype if weight.dtype in _DTYPES else dtype
+        return prepare_weight(device, host, dtype=wdt, math_fidelity=math_fidelity, transpose_b=transpose_b)
     if transpose_b:
         if isinstance(weight, (list, tuple)):
             weight = [t.T for t in weight]

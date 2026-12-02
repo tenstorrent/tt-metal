@@ -5,6 +5,9 @@
 #include "weight_prep.hpp"
 
 #include <algorithm>
+#include <set>
+
+#include <algorithm>
 #include <stdexcept>
 
 #include <tt_stl/assert.hpp>
@@ -45,7 +48,8 @@ void sharded_strips(prim::WeightLayout& w, uint32_t Wb) {
     for (uint32_t b = 0; b < NB; ++b) {
         for (uint32_t j = 0; j < SPB; ++j) {
             const uint32_t ww = widths[b][j];
-            w.strips.push_back(prim::Strip{b, j, c0 < w.Nt ? ww : 0, c0, c0 - b * Wb, Wb * w.tb});
+            // (an uneven last shard (CMP, 2026-12-02): its strips stop at the weight's last tile column)
+            w.strips.push_back(prim::Strip{b, j, c0 < w.Nt ? std::min(ww, w.Nt - c0) : 0, c0, c0 - b * Wb, Wb * w.tb});
             c0 += ww;
         }
     }
@@ -247,13 +251,43 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid) {
         sharded_strips(*w, Nt / NB);
         w->out_perm = Nt / NB;
     } else {
-        TT_FATAL(mc.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED && mc.shard_spec().has_value(),
-                 "automatmul: a device weight must be WIDTH_SHARDED in DRAM (tt-metal's DRAM-sharded weight)");
-        const uint32_t shard_w = mc.shard_spec()->shape[1];
-        TT_FATAL(shard_w * NB == Np && shard_w % 32 == 0 && mc.shard_spec()->shape[0] == K,
-                 "automatmul: expected 8 shards of [K, Wb*32]");
+        // tt-metal's DRAM-sharded weight: WIDTH_SHARDED over the 8 banks in order, shard [K, Wb 32]. The last shard may
+        // be partial (Llama-70B BH: N = 3584 as 8 x 480): every shard is allocated at the full shard shape, so a bank's
+        // K rows are Wb tiles apart and the last bank's strips stop at the last tile column. Anything else: ValueError
+        // naming prepare_weight (DESIGN 2.22; it was a TT_FATAL before IO).
+        const std::string fix = "; convert it once with ttnn.experimental.automatmul.prepare_weight(device, w)";
+        if (mc.memory_layout() != TensorMemoryLayout::WIDTH_SHARDED || !mc.shard_spec().has_value()) {
+            refuse("a DRAM-sharded weight is read in place only when WIDTH_SHARDED with a shard spec (tt-metal's "
+                   "DRAM-sharded weight)" + fix);
+        }
+        const auto& ss = *mc.shard_spec();
+        const uint32_t shard_w = ss.shape[1];
+        bool banks_in_order = ss.grid.num_cores() == NB && ss.orientation == ShardOrientation::ROW_MAJOR;
+        if (banks_in_order) {
+            const auto bb = ss.grid.bounding_box();
+            banks_in_order = bb.start_coord.x == 0 && bb.start_coord.y == 0 && bb.end_coord.x == NB - 1 &&
+                             bb.end_coord.y == 0;
+        }
+        if (!banks_in_order || shard_w % 32 != 0 || ss.shape[0] != K || shard_w * NB < Np ||
+            shard_w * (NB - 1) >= Np) {
+            refuse("a DRAM WIDTH_SHARDED weight is read in place only as 8 shards [K, Wb x 32] over banks 0..7 in "
+                   "order (the last one may be partial); got shard [" + std::to_string(ss.shape[0]) + ", " +
+                   std::to_string(shard_w) + "] on " + std::to_string(ss.grid.num_cores()) + " banks for [" +
+                   std::to_string(K) + ", " + std::to_string(Np) + "]" + fix);
+        }
         w->Nt = (w->N + 31) / 32;
         sharded_strips(*w, shard_w / 32);
+        std::set<uint32_t> widths;  // the BANDS programs serve strips of at most two widths (bands_program.cpp)
+        for (const auto& st : w->strips) {
+            if (st.w) {
+                widths.insert(st.w);
+            }
+        }
+        if (widths.size() > 2) {
+            refuse("this DRAM-sharded weight's partial last shard (" + std::to_string(Np / 32 - (NB - 1) * (shard_w / 32)) +
+                   " of " + std::to_string(shard_w / 32) + " tiles) leaves strips of three widths, which the programs "
+                   "do not read in place" + fix);
+        }
     }
     probe_geometry(t.device(), *w);
     return w;

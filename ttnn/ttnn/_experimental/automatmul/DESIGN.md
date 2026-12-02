@@ -4420,6 +4420,15 @@ call caches key on every property their programs depend on. Handover with the ex
     no hidden DRAM copy, no stale cache keyed by address). `prepare_weight` now converts any such device weight through
     the host, and `transpose_b=True` prepares an `[N, K]` weight (the weight records it; `linear(..., transpose_b=)`
     must match it).
+  - **Uneven DRAM-sharded weights are read in place (CMP finding, 2026-12-02).** Llama-70B's BH W1W3_RING_MEMCFG
+    shards a 3584-wide weight as 8 x 480 (15 tiles per bank, 7 in the last); `wrap_weight` stopped with a TT_FATAL
+    ("expected 8 shards of [K, Wb*32]"). tt-metal allocates every shard at the full shard shape, so each bank's K rows
+    are Wb tiles apart whether or not the shard is full: the strips keep row stride Wb and the last bank's strips are
+    cut at the weight's last tile column (`sharded_strips`). Served in place where the cut leaves at most two strip
+    widths (the BANDS programs' limit; 3584 / 480 gives 4 and 3); otherwise, and for any other DRAM-sharded layout
+    (other bank sets or order, shard height != K), `ValueError` naming `prepare_weight`, which converts it through the
+    host. Test `test_automatmul.py::test_automatmul_uneven_dram_sharded_weight` (that exact shape, M = 1 / 32 / 256 / 2048, DRAM and L1
+    width-sharded input) and `_refused` (N = 3400 as 8 x 480: widths 4 / 3 / 2).
   - **ttnn.linear's arguments are accepted.** `compute_kernel_config.math_fidelity` is a plain weight's fidelity (a
     prepared weight's must match); fp32 accumulation always (an `fp32_dest_acc_en=False` request gets more accuracy
     than asked, never less); `packer_l1_acc` / `math_approx_mode` are the planner's. `program_config` and `core_grid`
