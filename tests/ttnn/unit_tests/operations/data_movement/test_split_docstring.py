@@ -125,6 +125,16 @@ def test_split_docstring_blackhole_inputs(dtype, layout, buffer_type, device):
             assert_exact(expected_chunk, read(output_chunk))
 
 
+def _check_split(input_tensor, split_size, dim, expected_config_of, **kwargs):
+    expected = torch.split(ttnn.to_torch(input_tensor), split_size, dim)
+    output = ttnn.split(input_tensor, split_size, dim, **kwargs)
+    assert len(output) == len(expected)
+    for expected_chunk, output_chunk in zip(expected, output):
+        want = expected_config_of(expected_chunk.shape)
+        assert output_chunk.memory_config() == want, (split_size, dim, output_chunk.memory_config(), want)
+        assert_exact(expected_chunk, ttnn.to_torch(output_chunk))
+
+
 # A (1, 1, 64, 128) input on two or four cores: HEIGHT_SHARDED in (32, 128) shards, WIDTH_SHARDED in (64, 64) and
 # BLOCK_SHARDED in (32, 64).
 _SPLIT_SHARD_GRIDS = {
@@ -161,15 +171,6 @@ def test_split_docstring_sharded_inputs(strategy, layout, device):
     )
     input_shard = list(input_config.shard_spec.shape)
 
-    def check(split_size, dim, expected_config_of, source=input_tensor, **kwargs):
-        expected = torch.split(ttnn.to_torch(source), split_size, dim)
-        output = ttnn.split(source, split_size, dim, **kwargs)
-        assert len(output) == len(expected)
-        for expected_chunk, output_chunk in zip(expected, output):
-            want = expected_config_of(expected_chunk.shape)
-            assert output_chunk.memory_config() == want, (split_size, dim, output_chunk.memory_config(), want)
-            assert_exact(expected_chunk, ttnn.to_torch(output_chunk))
-
     def scaled(chunk_shape):
         # the input's shard shape, scaled like the chunk shape, on the same cores
         height = input_shard[0] * chunk_shape[-2] // shape[-2]
@@ -178,29 +179,21 @@ def test_split_docstring_sharded_inputs(strategy, layout, device):
         return ttnn.MemoryConfig(input_config.memory_layout, ttnn.BufferType.L1, spec)
 
     # an equal split of the last dim: the scaled shards are whole tiles
-    check(64, -1, scaled)
-    # an equal split of the second-to-last dim halves the shard height: whole tiles only for BLOCK and WIDTH
+    _check_split(input_tensor, 64, -1, scaled)
+    # an equal split of the second-to-last dim halves the shard height: whole tiles only for WIDTH (64-row shards)
     tile_rows_halved = input_shard[0] // 2 % 32 != 0
     dram = lambda chunk_shape: ttnn.DRAM_MEMORY_CONFIG
-    check(32, -2, dram if layout == ttnn.TILE_LAYOUT and tile_rows_halved else scaled)
+    _check_split(input_tensor, 32, -2, dram if layout == ttnn.TILE_LAYOUT and tile_rows_halved else scaled)
     # an unequal split
-    check([96, 32], -1, dram)
+    _check_split(input_tensor, [96, 32], -1, dram)
     # a given sharded memory_config, built for the chunk shape, and a given interleaved one
     chunk_config = sharded((1, 1, 64, 64))
-    check(64, -1, lambda chunk_shape: chunk_config, memory_config=chunk_config)
-    check([96, 32], -1, lambda chunk_shape: ttnn.L1_MEMORY_CONFIG, memory_config=ttnn.L1_MEMORY_CONFIG)
+    _check_split(input_tensor, 64, -1, lambda chunk_shape: chunk_config, memory_config=chunk_config)
+    _check_split(
+        input_tensor, [96, 32], -1, lambda chunk_shape: ttnn.L1_MEMORY_CONFIG, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
     interleaved_input = ttnn.to_memory_config(input_tensor, ttnn.L1_MEMORY_CONFIG)
-    check(64, -1, lambda chunk_shape: chunk_config, source=interleaved_input, memory_config=chunk_config)
-
-
-def _check_split(input_tensor, split_size, dim, expected_config_of, **kwargs):
-    expected = torch.split(ttnn.to_torch(input_tensor), split_size, dim)
-    output = ttnn.split(input_tensor, split_size, dim, **kwargs)
-    assert len(output) == len(expected)
-    for expected_chunk, output_chunk in zip(expected, output):
-        want = expected_config_of(expected_chunk.shape)
-        assert output_chunk.memory_config() == want, (split_size, dim, output_chunk.memory_config(), want)
-        assert_exact(expected_chunk, ttnn.to_torch(output_chunk))
+    _check_split(interleaved_input, 64, -1, lambda chunk_shape: chunk_config, memory_config=chunk_config)
 
 
 # A (1, 1, 64, 128) input on two DRAM banks: HEIGHT_SHARDED in (32, 128) shards and WIDTH_SHARDED in (64, 64).
