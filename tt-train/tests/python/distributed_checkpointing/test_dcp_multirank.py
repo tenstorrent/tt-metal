@@ -18,7 +18,6 @@ system temporary directory otherwise. Without ``tt-run`` the module skips; ``tes
 under tt-run, which is how CI runs it.
 """
 
-import gc
 import os
 import random
 import shutil
@@ -29,7 +28,9 @@ import pytest
 import torch
 import ttnn
 from dcp_oracle import Loader, advance_generators, host_draws
-from dcp_harness import ranks_in_step, two_rank_world
+
+# ranks_in_lockstep is an autouse fixture: importing it applies it to this module's tests.
+from dcp_harness import ranks_in_lockstep, ranks_in_step, two_rank_world
 from dcp_shards import assert_same_shards, model_shards, optimizer_shards
 from tp_block import TPBlock, fresh_tp, train_step
 
@@ -58,18 +59,6 @@ def two_ranks():
 @pytest.fixture(autouse=True)
 def _ranks_in_step(request, two_ranks):
     ranks_in_step(request.node.nodeid)
-
-
-@pytest.fixture(autouse=True)
-def ranks_in_lockstep():
-    """Ranks that share a mesh must make the same device allocations and frees in the same order. A test can leave
-    device tensors to the cyclic garbage collector, whose runs differ between the ranks (an exception's traceback
-    holds the frames that raised it), so every test ends with a collection on each rank before the next one starts.
-    This barrier is also the only one a test ends with: a rank that fails an assertion skips the rest of its test, and
-    a barrier of the test's own would leave it one collective behind the other rank."""
-    yield
-    gc.collect()
-    ttnn.distributed_context_barrier()
 
 
 def test_ranks_write_their_coordinates(two_ranks):

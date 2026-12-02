@@ -225,6 +225,28 @@ def advance_generators() -> None:
         torch.randn(1)
 
 
+def perturb_generators() -> None:
+    """Reseed ttml's generator and draw from every host generator, so none holds the state a test has just captured:
+    a generator a restore leaves alone then differs from what it was."""
+    ttml.autograd.AutoContext.get_instance().set_seed(7)
+    advance_generators()
+
+
+def generator_states() -> tuple:
+    """Every generator's state, read through its own API rather than the checkpoint code under test, comparable with
+    ``==``: ttml's, python's, numpy's (its key array as bytes), ttml.init's, and torch's when torch is loaded (else
+    ``None``), the generators a checkpoint stores."""
+    numpy_state = np.random.get_state()
+    torch = sys.modules.get("torch")
+    return (
+        ttml.autograd.AutoContext.get_instance().get_generator_state(),
+        random.getstate(),
+        (numpy_state[0], numpy_state[1].tobytes(), *numpy_state[2:]),
+        ttml.init.get_rng_state(),
+        torch.get_rng_state().numpy().tobytes() if torch is not None else None,
+    )
+
+
 def host_draws() -> tuple:
     """The next draws from python's, numpy's and torch's generators, and ttml.init's state. The Gaussians come first:
     each returns its generator's cached Gaussian (python's gauss_next, numpy's cached Gaussian, torch's cached normal),

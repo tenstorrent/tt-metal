@@ -19,7 +19,16 @@ import pytest
 import torch
 import ttnn
 
-from dcp_oracle import MISREAD_RNG, WRONG_LENGTH_RNG, Loader, advance_generators, host_draws, set_ttml_token
+from dcp_oracle import (
+    MISREAD_RNG,
+    WRONG_LENGTH_RNG,
+    Loader,
+    advance_generators,
+    generator_states,
+    host_draws,
+    perturb_generators,
+    set_ttml_token,
+)
 
 import ttml
 from ttml.common.schedulers import CosineAnnealingScheduler, LinearScheduler, SequentialScheduler, StepScheduler
@@ -336,37 +345,18 @@ def test_component_without_state_setter_is_refused(expect_error):
     check_train_state({}, dataloader=iter([]))  # nothing stored for it: nothing to restore it with
 
 
-_GENERATORS = ("ttml", "python", "numpy", "ttml.init", "torch")
-
-
-def _live_generators() -> tuple:
-    """Every generator's current state, in _GENERATORS order, comparable with ==."""
-    numpy_state = np.random.get_state()
-    return (
-        ttml.autograd.AutoContext.get_instance().get_generator_state(),
-        random.getstate(),
-        (numpy_state[1].tobytes(),) + tuple(numpy_state[2:]),
-        ttml.init.get_rng_state(),
-        torch.get_rng_state().numpy().tobytes(),
-    )
-
-
-def _leave_the_stored_state() -> None:
-    """Reseed and draw from every generator, so that none holds the state just captured: one set from its intact
-    entry before a later entry is refused then differs from what it was."""
-    ttml.autograd.AutoContext.get_instance().set_seed(7)
-    advance_generators()
+_GENERATORS = ("ttml", "python", "numpy", "ttml.init", "torch")  # generator_states() order
 
 
 def _assert_unchanged(before: tuple) -> None:
-    changed = [name for name, now, then in zip(_GENERATORS, _live_generators(), before) if now != then]
+    changed = [name for name, now, then in zip(_GENERATORS, generator_states(), before) if now != then]
     assert not changed, f"set before the stored state was refused: {changed}"
 
 
 def test_rng_state_is_checked_whole_before_any_generator_is_set(expect_error):
     block = capture_rng(position=0)
-    _leave_the_stored_state()
-    before = _live_generators()
+    perturb_generators()
+    before = generator_states()
     broken = json.loads(json.dumps(block))
     broken["ranks"]["0"]["numpy"]["state"] = "not hex"
     with expect_error(CheckpointError, "the stored RNG state is malformed"):
@@ -415,10 +405,10 @@ def test_each_rank_checks_its_own_stored_rng_entry(expect_error):
 def test_rng_state_of_the_wrong_length_changes_no_generator(damage, expect_error):
     # Valid JSON and hex of the wrong length for its generator: refused while decoding, before any generator is set.
     block = capture_rng(position=0)
-    _leave_the_stored_state()
+    perturb_generators()
     broken = json.loads(json.dumps(block))
     damage(broken["ranks"]["0"])
-    before = _live_generators()
+    before = generator_states()
     with expect_error(CheckpointError, "the stored RNG state is malformed"):
         restore_rng(broken, position=0)
     _assert_unchanged(before)
@@ -428,10 +418,10 @@ def test_rng_state_of_the_wrong_length_changes_no_generator(damage, expect_error
 def test_misreadable_rng_state_is_refused(damage, expect_error):
     """RNG state a setter would misread is refused, and no generator changes."""
     block = capture_rng(position=0)
-    _leave_the_stored_state()
+    perturb_generators()
     broken = json.loads(json.dumps(block))
     damage(broken["ranks"]["0"])
-    before = _live_generators()
+    before = generator_states()
     with expect_error(CheckpointError, "the stored RNG state is malformed .*pass rng=False to load"):
         check_train_state({"rng": broken}, rng=True, rank=0)
     with expect_error(CheckpointError, "the stored RNG state is malformed"):

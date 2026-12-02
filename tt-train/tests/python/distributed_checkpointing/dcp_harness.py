@@ -6,6 +6,7 @@
 child process (the driver, tt-run, the output filter), and the two-rank world the tt-run modules open."""
 
 import contextlib
+import gc
 import os
 import re
 import shutil
@@ -96,6 +97,18 @@ def run_checked(
     if save and expect_ok:
         assert '"saved"' in proc.stdout, f"{what} printed no summary:\n{tail}"
     return lines
+
+
+@pytest.fixture(autouse=True)
+def ranks_in_lockstep():
+    """Ranks that share a mesh must make the same device allocations and frees in the same order. A test can leave
+    device tensors to the cyclic garbage collector, whose runs differ between the ranks (an exception's traceback
+    holds the frames that raised it), so every test ends with a collection on each rank before the next one starts.
+    This barrier is also the only one a test ends with: a rank that fails an assertion skips the rest of its test, and
+    a barrier of the test's own would leave it one collective behind the other rank."""
+    yield
+    gc.collect()
+    ttnn.distributed_context_barrier()
 
 
 def ranks_in_step(where: str) -> None:

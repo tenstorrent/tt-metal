@@ -51,6 +51,7 @@ import ttml
 
 from ._errors import CheckpointError, IncompleteCheckpointError, MissingKeyError, VersionError
 from ._index import HEADER_NAME, check_json, read_checked_header
+from ._ranks import context_rank_and_size, group_members
 
 TRAIN_STATE_KEY = "train_state"
 RNG_FORMAT = 1
@@ -78,8 +79,6 @@ def this_position(ranks=None) -> int:
     """This process's position in the group ``ranks`` lists, as ``save`` and ``load`` number it: its index in
     ``ranks`` (ranks of its current context), or its rank in the current context when ``ranks`` is ``None``; 0 without
     a distributed context. A ``ranks`` without this process is a ``ValueError``."""
-    from ._coordinator import context_rank_and_size, group_members  # here: _coordinator imports this module
-
     rank, size = context_rank_and_size()
     return group_members(ranks, rank, size).index(rank)
 

@@ -55,7 +55,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import operator
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -70,6 +69,7 @@ from ._errors import CheckpointError, CheckpointFatalError
 from ._index import FORMAT, VERSION, Entry, FileRecord, Index, _entry_from_json, _entry_to_json, _gc_paused
 from ._layouts import transform_from_json
 from ._planner import TensorInfo, _checked_groups
+from ._ranks import context_rank_and_size, group_members
 from ._state_dict import is_structural_scalar
 from ._topology import Chunk, Label, crc31
 from ._train_state import DATALOADER_RANKS, RNG_FORMAT, this_world_rank
@@ -180,36 +180,6 @@ _TRANSPORTS: dict[tuple[int, tuple[int, ...]], "MpiTransport"] = {}
 # The first exchange of this process that failed, or None: once one has, no save or load of the process attempts
 # another, whichever ranks it lists, since a peer may still wait in the collective this rank left.
 _FATAL: str | None = None
-
-
-def context_rank_and_size() -> tuple[int, int]:
-    """This process's rank in its current context and the context's size; ``(0, 1)`` without a distributed context."""
-    if not ttnn.distributed_context_is_initialized():
-        return 0, 1
-    return int(ttnn.distributed_context_get_rank()), int(ttnn.distributed_context_get_size())
-
-
-def group_members(ranks: Sequence[int] | None, rank: int, size: int) -> tuple[int, ...]:
-    """The ranks of the current context (``rank`` of ``size``) that form this process's group: every rank when
-    ``ranks`` is ``None``, else ``ranks``, checked: this rank among them, sorted and without duplicates, all ranks of
-    the context. Raises a ``TypeError`` or ``ValueError`` without sending any message."""
-    if ranks is None:
-        return tuple(range(size))
-    if isinstance(ranks, (str, bytes)):
-        raise TypeError(f"ranks must be a list of ranks, not {type(ranks).__name__}")
-    try:
-        members = tuple(operator.index(r) for r in ranks)
-    except TypeError:
-        raise TypeError(f"ranks must be a list of int ranks, got {ranks!r}") from None
-    if not members:
-        raise ValueError("ranks is empty; it lists the ranks that save or load, this one among them")
-    if any(b <= a for a, b in zip(members, members[1:])):
-        raise ValueError(f"ranks must be sorted and without duplicates, got {list(members)}")
-    if members[0] < 0 or members[-1] >= size:
-        raise ValueError(f"ranks {list(members)} are not all ranks of the current context, 0 to {size - 1}")
-    if rank not in members:
-        raise ValueError(f"rank {rank} is not in ranks {list(members)}: only the listed ranks call save and load")
-    return members
 
 
 def current_world():

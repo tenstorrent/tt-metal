@@ -20,20 +20,21 @@ otherwise. Without ``tt-run`` the module skips; ``test_dcp_cross_world`` runs it
 runs it.
 """
 
-import gc
 import os
-import random
 
-import numpy as np
 import pytest
+import torch
 import ttnn
-from dcp_harness import rank_world, ranks_in_step
-from dcp_oracle import Loader, advance_generators
+
+# ranks_in_lockstep is an autouse fixture: importing it applies it to this module's tests.
+from dcp_harness import rank_world, ranks_in_lockstep, ranks_in_step
+from dcp_oracle import Loader, generator_states, perturb_generators
 from dcp_shards import assert_same_shards, assert_some_differ, model_shards
 from tp_block import fresh_tp
 
 import ttml
 import ttml.distributed_checkpointing as dcp
+from ttml.common.utils import set_seed
 from ttml.distributed_checkpointing._state_dict import local_coords, mesh_id
 
 pytestmark = [pytest.mark.requires_device, pytest.mark.timeout(1800)]
@@ -56,41 +57,6 @@ def three_ranks():
 @pytest.fixture(autouse=True)
 def _ranks_in_step(request, three_ranks):
     ranks_in_step(request.node.nodeid)
-
-
-@pytest.fixture(autouse=True)
-def ranks_in_lockstep():
-    """Ranks that share a mesh must make the same device allocations and frees in the same order, so every test ends
-    with a collection on each rank. This barrier is also the only one a test ends with: a rank that fails an assertion
-    skips the rest of its test, and a barrier of the test's own would leave it one collective behind."""
-    yield
-    gc.collect()
-    ttnn.distributed_context_barrier()
-
-
-def _seed(seed: int) -> None:
-    """Seed the generators a checkpoint stores besides ``ttml.init``'s, which the models are drawn from."""
-    ttml.autograd.AutoContext.get_instance().set_seed(seed)
-    random.seed(seed)
-    np.random.seed(seed)
-
-
-def _states() -> tuple:
-    """The ttml, python, numpy and ttml.init generators' states, through each generator's own API, not through the
-    checkpoint code under test."""
-    name, keys, pos, has_gauss, cached = np.random.get_state()
-    return (
-        ttml.autograd.AutoContext.get_instance().get_generator_state(),
-        random.getstate(),
-        (name, keys.tobytes(), pos, has_gauss, cached),
-        ttml.init.get_rng_state(),
-    )
-
-
-def _perturb() -> None:
-    """Move every generator off the state a test expects back."""
-    ttml.autograd.AutoContext.get_instance().set_seed(7)
-    advance_generators()
 
 
 def test_a_rank_whose_mesh_an_unlisted_rank_shares_is_refused_before_any_device_work(three_ranks, expect_error):
@@ -128,12 +94,13 @@ def test_the_listed_ranks_save_and_load_while_the_others_send_their_own_messages
     received = NOTES
     try:
         local = local_coords()
-        _seed(100 + rank)
+        set_seed(100 + rank)
+        torch.manual_seed(100 + rank)  # set_seed leaves torch alone; checkpoints store its generator too
         ttml.init.manual_seed(11)  # the same weights on both ranks of mesh 1, as one model's
         model, params, opt = fresh_tp(DIM)
         loader = Loader()
         loader.position = 10 * rank
-        before, expected = model_shards(params, local), _states()
+        before, expected = model_shards(params, local), generator_states()
         dcp.save(path, model=model, optimizer=opt, dataloader=loader, header={"step": 1}, ranks=PAIR)
         if rank == 2:
             ttnn.distributed_context_send_bytes(NOTES[2], 1, 0)
@@ -143,7 +110,7 @@ def test_the_listed_ranks_save_and_load_while_the_others_send_their_own_messages
         assert {f.world_rank for f in index.files} == set(PAIR), "files are named by world rank"
         assert sorted(state["rng"]["ranks"]) == ["0", "1"], "per-rank state is keyed by position in the group"
         assert state["dataloader_ranks"] == {"0": {"position": 10}, "1": {"position": 20}}
-        _perturb()
+        perturb_generators()
         ttml.init.manual_seed(12)
         model2, params2, opt2 = fresh_tp(DIM)
         loader2 = Loader()
@@ -154,7 +121,7 @@ def test_the_listed_ranks_save_and_load_while_the_others_send_their_own_messages
         assert loaded.missing == [] and loaded.unexpected == []
         assert_same_shards(model_shards(params2, local), before, "parameters")
         assert loader2.position == 10 * rank, "this rank's own dataloader came back"
-        assert _states() == expected, "this rank's own generators came back"
+        assert generator_states() == expected, "this rank's own generators came back"
     finally:
         if rank == 1:  # whatever happened above, so no message is left behind
             received = {
@@ -174,11 +141,12 @@ def test_a_group_of_one_restores_the_state_at_its_position_on_another_mesh(three
         return
     path = os.path.join(root, dcp.step_dir_name(1))  # the previous test's checkpoint
     local = local_coords()
-    _seed(101)
+    set_seed(101)
+    torch.manual_seed(101)
     ttml.init.manual_seed(11)
     _, reference, _ = fresh_tp(DIM)
-    expected_shards, expected_states = model_shards(reference, local), _states()
-    _perturb()
+    expected_shards, expected_states = model_shards(reference, local), generator_states()
+    perturb_generators()
     ttml.init.manual_seed(12)
     model, params, opt = fresh_tp(DIM)
     loader = Loader()
@@ -190,4 +158,4 @@ def test_a_group_of_one_restores_the_state_at_its_position_on_another_mesh(three
     assert loaded.missing == [] and loaded.unexpected == []
     assert_same_shards(model_shards(params, local), expected_shards, "parameters")
     assert loader.position == 10, "position 0's dataloader, which world rank 1 saved"
-    assert _states() == expected_states, "position 0's generators, which world rank 1 saved"
+    assert generator_states() == expected_states, "position 0's generators, which world rank 1 saved"
