@@ -221,3 +221,38 @@ Alley windows (fixed positions, the camera pushes in so nothing is static): plan
   recipe (sampler, steps, shift, guidance) on the card. Other non-turbo files: 10Eros_Max_raw_v1.0_ref2va.safetensors
   (40222933832 bytes, reference-picture layout, needs a bring-up), 10Eros_Max_h3_raw_beta7_int8 (int8 only).
 - Sulphur note d28cef9286022991 sent (asks which file "ErosMax full" should serve).
+
+## State 06:50 PST 12-02 (run 4166) — read this first on wake
+- Fix commit is now **09d9d8753dce** (rebased onto origin/ltx-rt 07d96d4d2f21, message reworded to the corrected
+  evidence; code unchanged, range-diff shows only the message). NOT pushed. 102 added lines. Pre-rebase head kept as
+  local ref `refs/t1143/land-pre-rebase` (dc9000fec710). Head: 23 passed (state/runs/4166/out/clip-10.log); parent
+  07d96d4d2f21 with the head's test file: 8 failed, 15 passed (out/clip-12.log; tree copy out/parent-src).
+  `ttp checks --target origin/ltx-rt` on 09d9d8753dce: detached job checks1143c (state/runs/4166/checks1143c.rc, .log).
+  Commit with `SKIP=check-models-do-not-import-tests` (hook fails on the untouched LTX file diffvae_bench.py).
+- Landing-head device run: job 177 (`land`, label v1nm025.t) renders tree copy dc9000fec710, the pre-rebase head. It
+  differs from 09d9d8753dce only by the landed 07d96d4d2f21 (VAE encoder float32, 4 lines in pipeline_minimax_h3.py).
+  Read it as the default-path run and say that difference in the hand-off. Expect: applied "pins off / HiFi2", clip
+  about equal to arm B (same noise), device seconds near B's 145.9 / 127.3 s.
+- Push only after job 177 is read: if origin/ltx-rt moved again, rebase, rerun the test file and the checks; then
+  `ttp push --detach`, `ttp note "landed: <sha> ..."`, `ttp note --to sulphur "... [Authored by AI]"` (commit, the four
+  env switches MINIMAX_H3_AGMM_MODE / _QKV_MM_FIDELITY / _FF_UP_MM_FIDELITY / _SDPA_MM_FIDELITY, seconds before and
+  after: A 103.6 / 97.8 s, B 145.9 / 127.3 s; C 103.8 / 97.3 s, D 127.9 / 123.1 s).
+- Sequencer is now `t1143-seq2` (order file tt-project/t1143/order-split.txt; log state/runs/4166/t1143-seq2.log, rc
+  t1143-seq2.rc): `land` (adopted job 177, 9th in line at 06:48 PST), `e2` (h3.d = arm E, both scenes), then the split
+  dx, dg, df, dq on the hedgehog clip only (on the alley any switch gives another picture, 18-20 dB, so it cannot
+  attribute). Each chain runs its own post step (<name>.post.log) and rebuilds the page.
+- Arm A (v1nm025 tree defaults, job 164, ended 06:36 PST; same noise as B; applied pins on, LoFi): alley 103.6 s
+  (1.79 s a forward), hedgehog 97.8 s. Hedgehog sharpness share 0.78/0.70/0.70/0.65/0.70 (f0,f2,f8,f24,f120) against
+  B 0.84/0.77/0.78/0.74/0.80. Pair A vs B: alley 20.5 dB (another picture from frame 0), hedgehog 29.2 dB.
+  Alley face at frame 216: A smudged, B eyes, nose, mouth (crops/woman-f216-v1nm025-a-v1nm025-d.png). One seed.
+- SECOND CORRECTION: an earlier reading said the served Mystic full alley clip "smears leaves and planks". With arm A
+  beside B both have leaf and plank detail. seen.json fixed; the 06:41 PST notify says so.
+- Receipts: `ttp obligation --milestone <key> receipt o426 "<evidence>"` (flag before the action). one-finetune-full
+  filed 06:43 PST (Sulphur 3 is the working full-steps finetune).
+- Conclusion so far: the four speed defaults are a small part (0.06-0.10 sharpness share, a smudged face on one seed,
+  for 24-42 s a clip). v1n and v1nm025 stay soft from a start frame with them off; the Mystic fuse adds little. Cause
+  of that softness not found; follow-ups: reduced CPU reference with the authors' code, bring-up of
+  10Eros_Max_raw_v1.0_ref2va.safetensors.
+- Still open on wake: read job 177, arm E, the four split clips (post, method, seen.json, table, page; notify each,
+  clip paths first), RULE.txt line 5 against arm E, 6 s step-cache pairs (not started; say so), final TABLE.txt, page,
+  conclusion, final `ttp obligation receipt o426`.
