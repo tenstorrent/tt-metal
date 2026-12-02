@@ -22,10 +22,17 @@ from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import (
 )
 
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_scan_test_utils import (
+    device_protocol,
     group_summary_nd_sharded,
+    host_protocol,
+    initial_state,
     pack_summary_slots,
+    to_device,
 )
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import height_sharded_memory_config
+from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import (
+    height_sharded_memory_config,
+    make_actual_start,
+)
 
 pytestmark = [
     run_for_blackhole(),
@@ -720,3 +727,25 @@ def test_affine_exclusive_scan_rejects_invalid_configuration(
     sharded = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
     with expect_error(RuntimeError, "output memory layout must be INTERLEAVED"):
         _run(summaries_tt, state_tt, 4, memory_config=sharded, actual_start=zero_actual_start)
+
+
+def test_sp_payload_contracts(device, expect_error):
+    """Missing and stray SP payloads fail at the owning operation boundary."""
+    inputs = device_protocol(host_protocol(2, 4, 32, 32), device)
+    seed = to_device(initial_state(2, 32, 32), device)
+    actual_start = make_actual_start(device, 32)
+    summaries = ttnn.experimental.kda.summarize_chunk_recurrence(*inputs, actual_start=actual_start, tail=True)
+    with expect_error(TypeError, "incompatible function arguments"):
+        ttnn.experimental.kda.affine_exclusive_scan(summaries, seed, 1, local_rows=128, tail_entry_states=seed)
+    with expect_error(RuntimeError, "tail_entry_states is required exactly when the summaries hold a tail slot"):
+        ttnn.experimental.kda.affine_exclusive_scan(summaries, seed, 1, actual_start=actual_start, local_rows=128)
+    for local_rows in (0, 31, 32):
+        with expect_error(RuntimeError, "local_rows"):
+            ttnn.experimental.kda.affine_exclusive_scan(
+                summaries,
+                to_device(initial_state(1, 32, 32), device),
+                2,
+                actual_start=actual_start,
+                tail_entry_states=to_device(initial_state(1, 32, 32), device),
+                local_rows=local_rows,
+            )

@@ -1,0 +1,59 @@
+---
+# PR Gate ttnn-smoke-tests on one n150.
+jobs:
+  - id: ttnn-smoke-n150-asan
+    name: TT-NN smoke n150 (ASan)
+    checkout: false
+    description: "Run the PR Gate ttnn validation smoke test on one n150 with the ASan packages"
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: ci-build-image
+          image: ci-build
+        accelerator:
+          type: n150
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 16Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '8'
+            memory: 16Gi
+            ephemeral-storage: 30Gi
+    packages:
+      artifacts:
+        - from-job: asan-build
+          name: packages-ubuntu-24.04-amd64-ASan-x86_64-linux-clang-20-libstdcpp
+          install: [tt-metalium, tt-metalium-validation, tt-nn, tt-nn-validation]
+    env:
+      - name: TT_METAL_CACHE
+        value: /tmp/tt-metal-cache
+      - name: ASAN_OPTIONS
+        value: color=always
+      - name: UBSAN_OPTIONS
+        value: "color=always:print_stacktrace=1:halt_on_error=1"
+      - name: GTEST_COLOR
+        value: 'yes'
+      - name: TT_METAL_WATCHER_TEST_MODE
+        value: '1'
+      - name: TT_LOGGER_LEVEL
+        value: warn
+      - name: TT_METAL_RUNTIME_ROOT
+        value: /usr/libexec/tt-metalium
+      - name: LSAN_OPTIONS
+        value: "suppressions=/usr/share/tt-metalium/lsan.supp"
+    steps:
+      - id: ttnn-smoke-n150
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - mkdir -p "$TT_METAL_CACHE" test-reports
+            - >-
+              tt-nn-validation-smoke
+              --gtest_output=xml:test-reports/
