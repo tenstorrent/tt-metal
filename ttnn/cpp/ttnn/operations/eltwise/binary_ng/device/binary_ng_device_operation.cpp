@@ -716,6 +716,15 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
     TT_FATAL(input_tensor_a.is_allocated(), "Input Tensor A is not allocated");
     TT_FATAL(input_tensor_b.is_allocated(), "Input Tensor B is not allocated");
 
+    // Resolve sub_device_id to sub_core_grids if provided (after device validation)
+    auto resolved_sub_core_grids = sub_core_grids;
+    if (sub_device_id.has_value()) {
+        TT_FATAL(!sub_core_grids.has_value(), "Cannot specify both sub_core_grids and sub_device_id");
+        auto* device = input_tensor_a.device();
+        resolved_sub_core_grids =
+            device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sub_device_id.value());
+    }
+
     // A ROW_MAJOR/TILE pair takes the tile path, whose readers treat the row-major buffer as tiles.
     // Tile both, as ttnn::detail::invoke_binary_ng_impl does for the public ops.
     if (input_tensor_a.layout() != input_tensor_b.layout()) {
@@ -724,7 +733,7 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
                 return t;
             }
             return ttnn::to_layout(
-                t, Layout::TILE, std::nullopt, std::nullopt, t.is_sharded() ? std::nullopt : sub_core_grids);
+                t, Layout::TILE, std::nullopt, std::nullopt, t.is_sharded() ? std::nullopt : resolved_sub_core_grids);
         };
         return binary_ng(
             tiled(input_tensor_a),
@@ -743,15 +752,6 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
             rtol,
             atol,
             equal_nan);
-    }
-
-    // Resolve sub_device_id to sub_core_grids if provided (after device validation)
-    auto resolved_sub_core_grids = sub_core_grids;
-    if (sub_device_id.has_value()) {
-        TT_FATAL(!sub_core_grids.has_value(), "Cannot specify both sub_core_grids and sub_device_id");
-        auto* device = input_tensor_a.device();
-        resolved_sub_core_grids =
-            device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sub_device_id.value());
     }
 
     auto subtile_broadcast_type = ttnn::operations::binary_ng::get_subtile_broadcast_type(
