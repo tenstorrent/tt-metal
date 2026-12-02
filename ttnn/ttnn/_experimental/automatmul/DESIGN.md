@@ -5222,6 +5222,50 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   measured). g_wo 768 x 5120 M=2048 DRAM 0.84 likewise. Re-measure the 2D writers' DRAM write rate (row 0 / column 0
   on NoC0, interior NoC1) and price it per writer class.
 
+- **GLX-11: one 1D hang on a Galaxy chip (2026-11-27), not reproducible (HNG, 2026-12-01).** `test_automatmul_bf8_lofi[dram-M=128-K=2560-N=4160]`
+  hung in its first launch on bh-glx-110-a08u14 chip 0 (C++ op, release, main 21a3626, job 240836), the 21st test of one
+  pytest process (20 passed before it). Plan: 1D, n 65 (pcn 2) in a 12 x 6 box, near placement, K block 20 (4 blocks), amm in0
+  sender at the NoC1 start corner, nslot0 3 / nslot1 2, sub 1 x 2, DRAM output written by the in0 kernels (AMM_OUT_R1).
+  Ruled out offline: a C++ / Python difference (the programs and the 1D arg tables are identical; `amm_parity`
+  argtab mode now covers 1D), and harvest or p300c assumptions (every kernel NoC coordinate comes from the probed
+  translated map; the guessed `phys_x` only feeds the near assignment and the price, GLX-5). Same chip, job 241396:
+  the HiFi2 program (differs only in math fidelity and the weight address) and the L1-activation variant passed.
+  GLX's earlier Python pass on a07u02 ran K block 8 (before WLAT_START / 75 W), not this program. Bounded reproduction
+  (`cpp-op/exa/repro_batch.sh`: fresh process per launch, 60 s limit, kill + `tt-smi -glx_reset`, at most 3 hangs):
+  fresh processes: a08u14 chip 0 10 / 10 (job 241635), a07u14 chip 0 10 / 10 (job 241971, plan checked: 1D K block 20,
+  amm corner near); one pytest process with 240836's order up to the case (21 tests, pytest-timeout 60 s): a08u14 5 / 5
+  runs (job 241970), a07u14 5 / 5 (job 241971). 0 hangs, no reset. a07u08 (harvest mask 32) was not usable: device 0
+  failed to open ("Query mappings failed ... No such device") before any launch (jobs 241644 / 241910).
+  HNG (2026-12-01; `cpp-op/exa/hng/`: `hng_loop.py`, `hng_batch.sh` template v2 with a reset first, `cachels.sh`,
+  `qb2_loop.sh`; records `data/galaxy_hang_repro.txt`): **not a race of this program; the 2026-11-27 event is not
+  reproducible.** The case was captured as a 200-call trace and replayed under three duty patterns in turn (sustained on
+  the 75 W clock floor, short bursts from idle that cross the throttle, single eager launches with idle gaps; an eager
+  call + PCC readback every 5 s; every PCC 0.99988), on chip 0 alone and on all 32 chips of the 8 x 4 mesh from one
+  process, with the fabric idle and with FABRIC_1D initialized; plus 240836's 21-test order in one pytest process with
+  a fresh (cold) JIT cache per run, as the original was, and with a warm one. Plan checked in every run: 1D, pcn 2,
+  K block 20, 65 cores, amm corner, near, sub 1 x 2. Hangs 0 everywhere:
+
+  | node, job | chip 0 traced | 32-chip mesh traced (chip-launches) | in-process 21 tests cold / warm | fresh |
+  |---|---|---|---|---|
+  | a07u02, 247048 | 6.84 M mixed + 19.42 M sustained | 319.6 M mixed + 209.1 M fabric up | 6 / 3 | 3 |
+  | a08u14 (the hung chip), 247156 | 10.25 M mixed (+3.59 M L1 input) | 319.1 M mixed + 144.1 M fabric up | 6 / 3 | 3 |
+  | QB2 p04t03 (TTOP), same plan forced (AMM_1D_*: ibw 20, amm, corner, near, 1 x 2) at LoFi | 10.11 M mixed + 18.63 M sustained | - | - | - |
+
+  1.03 x 10^9 Galaxy chip-launches of the hung program (95 % upper bound on a per-launch hang rate: 2.9 x 10^-9;
+  the original was 1 in 31 runs) and 28.7 M on a p300c die. Bisection (L1 vs DRAM output, HiFi2, K block 8, writer
+  VC / NoC / flush, Python op) needs a repro rate and was not run.
+  Forensics of job 240836 (no device read): (1) the run did not stall in the JIT build: a08u14's node-local cache
+  holds all four kernels of the case (in1 writer brisc by its hash in 240836's log, two ncrisc builds = in0s_wr / in0r_wr by their build second, mm2d_compute trisc0-2) with
+  `.elf` files dated 14:26:02, the second of the last log line; so the process stopped after compile, in launch or
+  in the device wait (which of the two is unknown: no host stack was taken). (2) The node's kernel log shows no AER,
+  PCIe, MCE or SMC (firmware log forwarding) message from chip 0 (0000:01:00.0) between 14:22 and the reset at 14:36.
+  (3) No reset preceded the tests; the previous job on a08u14 (240729, another user, 12:46-12:49) ran NIC RDMA into
+  chips' DRAM bank 0 through 2 MB KMD TLB windows (freed at its end); its state could not be recreated. Every HNG job
+  resets first, so an inherited state stays untested; it is the remaining candidate with a transient chip event.
+  **Status: not reproducible; HNG proposes closing it.** No code change. The harness now takes host-side stacks (faulthandler in
+  process; /proc wchan / kernel stacks and a gdb backtrace without arguments before the kill) so a recurrence tells host
+  from device without reading the chip. `AMM_1D=0` is not advised.
+
 - **NOC-Q1 (closed, no change).** BANDS activation sender in row 0: priced offline (live planner + `_cost_bands`, p02t03
   and p01t01, 9 points; `fp_model/noc_answers/q1_row0.py`). Row 0 on NoC1 (west = old `far`, east end) +0..+64 % (one
   group +0-3 %, two groups +1..+64 % from wrapped routes crossing the other tree); row 0 on NoC0 = the priced swap
