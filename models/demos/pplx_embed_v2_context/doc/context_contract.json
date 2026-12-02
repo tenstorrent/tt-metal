@@ -2,32 +2,44 @@
   "model": "perplexity-ai/pplx-embed-v2-context-0.6b",
   "revision": "6d1fddab0a18478acc0a51edd1e81333fe441095",
   "component": "text stack (12 layers + final norm)",
-  "hardware": "1x Blackhole P150a",
+  "hardware": "1x Blackhole P150a (31.83 GiB DRAM allocatable)",
   "hf_advertised_context": 262144,
+  "supported_context": 262144,
+  "max_feasible_context": "262144 runs without OOM (advertised; peak sampled DRAM 10.69 GiB at 262144, so DRAM is not the limit); precision-validated to 131072",
   "pcc_bar": 0.995,
-  "tested_lengths": [1, 32, 77, 128, 511, 1000, 2048, 8192],
+  "window_cos_bar": {"window_tokens": 64, "bar": 0.99, "metric": "min over non-overlapping 64-token windows of cosine(mean-pooled TT, mean-pooled HF)"},
+  "precision_config": {"gdn_chunk": 64, "attention_impl": "matmul", "token_chunk": 16384, "attn_score_budget_bytes": 2147483648},
+  "tested_lengths": [1, 32, 77, 128, 511, 1000, 2048, 8192, 16384, 32768, 65536, 100003, 131072, 262144],
   "tested_padded_batches": [[333, 128]],
-  "validated_max_length": 8192,
-  "stack_pcc_measured": {
-    "1": 0.999965,
-    "32": 0.999671,
-    "77": 0.998308,
-    "128": 0.999318,
-    "511": 0.999692,
-    "1000": 0.999767,
-    "2048": 0.999577,
-    "8192": 0.999105,
-    "333x128": 0.999681
+  "validated_max_length": 131072,
+  "validated_max_length_note": "largest tested length passing both gates; 262144 runs (no OOM) and passes PCC (0.996447) but fails the 64-window cos gate (0.987368 on 1 of 4096 windows), kernel-limited (known_limits.precision_drift)",
+  "measurement_notes": {
+    "stack": "TT vs HF fp32 last_hidden_state, real weights, batch 1 (B2 also), measured 2026-12-02",
+    "tt_forward_s": "one eager forward incl. first-run program compile for that length",
+    "peak_dram_gib": "measured: allocated DRAM sampled before every ttnn.deallocate during the forward (lower bound; op-internal temporaries not sampled), weights included (1.19 GiB)"
   },
-  "diagnostic_lengths_not_in_test_suite": {
-    "16384": {"stack_pcc": 0.998449, "min_token_cos": 0.343, "meanpool_cos": 0.999927, "deterministic": true, "warm_forward_s": 1.68},
-    "32768": {"stack_pcc": 0.996581, "min_token_cos": 0.174, "meanpool_cos": 0.999891, "deterministic": true, "warm_forward_s": 5.33}
+  "per_length": {
+    "1": {"stack_pcc": 0.999939, "min_window64_cos": 0.999939},
+    "32": {"stack_pcc": 0.999585, "min_window64_cos": 0.999968},
+    "77": {"stack_pcc": 0.998254, "min_window64_cos": 0.999903},
+    "128": {"stack_pcc": 0.998808, "min_window64_cos": 0.999925},
+    "511": {"stack_pcc": 0.999664, "min_window64_cos": 0.999955},
+    "1000": {"stack_pcc": 0.999751, "min_window64_cos": 0.999918},
+    "2048": {"stack_pcc": 0.999675, "min_window64_cos": 0.999925},
+    "8192": {"stack_pcc": 0.999566, "min_window64_cos": 0.999877},
+    "333x128": {"stack_pcc": 0.999758, "min_window64_cos": 0.999970},
+    "16384": {"stack_pcc": 0.999445, "min_window64_cos": 0.999647, "token_cos_p1": 0.9916, "token_cos_min": 0.6957, "tt_forward_s": 6.0, "hf_cpu_s": 26.5, "peak_dram_gib": 5.64},
+    "32768": {"stack_pcc": 0.999095, "min_window64_cos": 0.999042, "token_cos_p1": 0.9865, "token_cos_min": 0.2524, "tt_forward_s": 5.9, "hf_cpu_s": 67.5, "peak_dram_gib": 5.98},
+    "65536": {"stack_pcc": 0.997854, "min_window64_cos": 0.998038, "token_cos_p1": 0.9841, "token_cos_min": 0.5795, "tt_forward_s": 22.2, "hf_cpu_s": 209.9, "peak_dram_gib": 6.65, "deterministic": true},
+    "100003": {"stack_pcc": 0.997466, "min_window64_cos": 0.995754, "token_cos_p1": 0.9844, "token_cos_min": 0.5639, "tt_forward_s": 62.2, "hf_cpu_s": 428.1, "peak_dram_gib": 7.19},
+    "131072": {"stack_pcc": 0.996881, "min_window64_cos": 0.993952, "token_cos_p1": 0.9834, "token_cos_min": 0.1171, "tt_forward_s": 94.3, "hf_cpu_s": 787.4, "peak_dram_gib": 8.01},
+    "262144": {"stack_pcc": 0.996447, "min_window64_cos": 0.987368, "window_gate": "FAIL", "token_cos_p1": 0.9735, "token_cos_min": 0.1162, "tt_forward_s": 374.0, "hf_cpu_s": 2740.5, "hf_max_rss_gb": 32.74, "peak_dram_gib": 10.69}
   },
+  "chunked_vs_unchunked": "bit-identical (max diff 0.0) at 8192 with token_chunk 2048 / 4096 / 6144 and at B2 333/128 with token_chunk 128",
   "known_limits": {
-    "cu_window_seqlens_max_entries": 1024,
-    "rope_table_rows_default": 262144,
-    "single_pass_dram_blocker": "GDN fp32 qkvz [S,8192] and conv intermediates [S,6144]: about 30 GiB at S=262144, so GDN and MLP need token chunking with state and conv-history carry",
-    "precision_drift": "SDPA bf16 accumulator across K chunks and chunk_gated_delta_rule error on no-decay heads grow with length; stack PCC forecast below 0.995 between 50k and 65k tokens (guess from the 8192/16384/32768 trend)"
+    "cu_window_seqlens_max_entries": "1024 (sdpa attention_impl only)",
+    "precision_drift": "chunk_gated_delta_rule error grows with position on heads with decay ~1 (layer 4: 8e-3 at 0-4k to 2.9e-2 at 28-32k, isolated layer contribution at 32768); chunk 64 is the largest the op accepts; further reduction needs a kernel change",
+    "watcher": "chunk-64 GDN kernels exceed the kernel config buffer once watcher-instrumented (70976-73904 B > 70656 B); the chunked path is watcher-clean with gdn_chunk 32"
   },
-  "source": "doc/functional_text/README.md"
+  "source": "doc/functional_text/README.md (P1b section)"
 }

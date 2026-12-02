@@ -23,6 +23,7 @@ import torch
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.demos.pplx_embed_v2_context.tt.attention import GatedAttention
+from models.demos.pplx_embed_v2_context.tt.chunking import map_row_blocks
 from models.demos.pplx_embed_v2_context.tt.config import PrecisionConfig, TextConfig
 from models.demos.pplx_embed_v2_context.tt.gated_deltanet import GatedDeltaNet
 from models.demos.pplx_embed_v2_context.tt.mlp import MLP
@@ -88,8 +89,18 @@ class DecoderLayer(LightweightModule):
     def mix(self, x: ttnn.Tensor, inputs) -> ttnn.Tensor:
         """Token mixer on the normed input x (bfloat16) -> residual dtype."""
         if self.layer_type == "linear_attention":
-            return self.mixer(x, inputs.batch_size, token_mask=inputs.gdn_token_mask)
-        return self.mixer(x, inputs.cos, inputs.sin, inputs.cu_window_seqlens)
+            return self.mixer(x, inputs.batch_size, token_mask=inputs.gdn_token_mask, token_chunk=inputs.token_chunk)
+        return self.mixer(x, inputs.cos, inputs.sin, inputs.cu_window_seqlens, inputs=inputs)
+
+    def _ffn_block(self, h2: ttnn.Tensor) -> ttnn.Tensor:
+        """h2 + mlp(post_norm(h2)) on a block of rows (token-wise)."""
+        p = self.precision
+        x = self.post_norm(h2, out_dtype=p.activation_dtype)
+        f = self.mlp(x)
+        ttnn.deallocate(x)
+        out = ttnn.add(h2, f, memory_config=ttnn.DRAM_MEMORY_CONFIG, dtype=p.residual_dtype)
+        ttnn.deallocate(f)
+        return out
 
     def forward(self, h: ttnn.Tensor, inputs, free_input: bool = False) -> ttnn.Tensor:
         p = self.precision
@@ -101,10 +112,6 @@ class DecoderLayer(LightweightModule):
         ttnn.deallocate(m)
         if free_input:
             ttnn.deallocate(h)
-        x = self.post_norm(h2, out_dtype=p.activation_dtype)
-        f = self.mlp(x)
-        ttnn.deallocate(x)
-        out = ttnn.add(h2, f, memory_config=dram, dtype=p.residual_dtype)
+        out = map_row_blocks(self._ffn_block, h2, inputs.token_chunk)
         ttnn.deallocate(h2)
-        ttnn.deallocate(f)
         return out

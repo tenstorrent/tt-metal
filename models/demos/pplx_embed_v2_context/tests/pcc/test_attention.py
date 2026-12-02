@@ -42,7 +42,7 @@ def test_full_attention(lengths, layer_idx, pplx_device, text_cfg, text_state, p
     inputs = inputs_for(pplx_device, ref)
     cos, sin = rope(inputs.position_ids)
     x = to_device_packed(ref.mixer_in[layer_idx], inputs.s_pad, pplx_device)
-    out = attn(x, cos, sin, inputs.cu_window_seqlens)
+    out = attn(x, cos, sin, inputs.cu_window_seqlens, inputs=inputs)
     tt = from_device_packed(out, inputs.batch_size, inputs.s_pad, inputs.seq_len)
     value = valid_pcc(tt, ref.mixer_out[layer_idx], lengths)
     report(f"full_attention/layer{layer_idx}", value, lengths)

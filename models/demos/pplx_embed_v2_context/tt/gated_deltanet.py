@@ -10,16 +10,22 @@
   o = chunked gated delta rule(l2norm(q), l2norm(k), v, g, beta, scale=128^-0.5)   causal recurrence
   out = out_proj(rmsnorm(o) * weight * silu(z))    gated norm per 128-wide value head
 
-This is the encoder path: the whole sequence in one call from a zero recurrent/conv state, no state is
-returned or kept. The recurrence runs on device in
-`ttnn.transformer.chunk_gated_delta_rule` (flat token-major q/k/v, in-kernel L2 norm and scale, fp32
-math and fp32 output, chunk 32). The causal conv is a 4-tap FIR over a front-padded sequence in fp32.
+This is the encoder path: each call starts from a zero recurrent/conv state, no state is returned or
+kept. The recurrence runs on device in `ttnn.transformer.chunk_gated_delta_rule` (fp32 math and fp32
+output): kernel chunk 64 by default (rank-4 q/k/v, q/k L2-normalized with ttnn.rms_norm before the
+call), or chunk 32 (flat token-major q/k/v, in-kernel L2 norm), `PrecisionConfig.gdn_chunk`. The
+causal conv is a 4-tap FIR in fp32 over the sequence extended in front by K-1 rows.
+
+Token chunking (long context): `token_chunk` tokens per sequence per step; the recurrent state
+(fp32 [B, nv, dk, dv], `initial_state` / `output_final_state`) and the last K-1 conv inputs carry
+from one step to the next, so DRAM scales with the step and the output is bit-identical to the
+one-step run (measured at 8192, P1b work_log).
 
 Padding: the recurrence and conv are causal, so right padding (tokenizer pads right; the stack pads
 each row to S_pad) never reaches a valid token. Padded rows produce don't-care outputs.
 
 Contract
-  forward(x, batch_size, token_mask=None)
+  forward(x, batch_size, token_mask=None, out_dtype=None, token_chunk=None)
   x         : [1, 1, N, hidden] TILE bfloat16, N = B * S_pad, S_pad a multiple of 32.
   token_mask: optional [1, 1, N, 1] TILE bfloat16 of {0, 1}; pass it when B > 1 and some row is padded.
   output    : [1, 1, N, hidden] TILE, `out_dtype` (default: residual dtype).
@@ -34,11 +40,33 @@ import torch
 import ttnn
 from models.common.lazy_weight import LazyWeight
 from models.common.lightweightmodule import LightweightModule
+from models.demos.pplx_embed_v2_context.tt.chunking import concat_many
 from models.demos.pplx_embed_v2_context.tt.config import PrecisionConfig, TextConfig
 from models.demos.pplx_embed_v2_context.tt.rms_norm import RMSNorm
 from models.demos.pplx_embed_v2_context.tt.weights import linear_weight, require, row_vector
 
-GDN_CHUNK = 32  # the flat-q/k/v path of chunk_gated_delta_rule runs chunk 32 only
+GDN_CHUNK = 32  # S_pad granularity; the flat-q/k/v (in-kernel L2 norm) path runs chunk 32 only
+
+
+def gdn_const_tiles(device, c: int) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
+    """(eye, tril, ones, quadrant masks) fp32 TILE constants of chunk_gated_delta_rule for chunk c,
+    uploaded once at setup. Without them the op builds and uploads them from the host on every call
+    (chunk_gated_delta_rule.cpp build_const_tiles); the values here are the same."""
+    ii = torch.arange(32).unsqueeze(1)
+    jj = torch.arange(32).unsqueeze(0)
+    lo_i, lo_j = ii < 16, jj < 16
+    masks = torch.cat([(lo_i & lo_j).float(), (~lo_i & ~lo_j).float(), (~lo_i & lo_j).float()], dim=1)
+    consts = (torch.eye(c), torch.tril(torch.ones(c, c)), torch.ones(c, c), masks)
+    return tuple(
+        ttnn.from_torch(
+            t.reshape(1, 1, *t.shape).float(),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        for t in consts
+    )
 
 
 @dataclass
@@ -75,6 +103,9 @@ class GatedDeltaNet(LightweightModule):
     def __init__(self, config: GatedDeltaNetConfig):
         super().__init__()
         self.config = config
+        self.chunk = config.precision.gdn_chunk  # chunk_gated_delta_rule chunk size (32 or 64)
+        if self.chunk not in (32, 64):
+            raise ValueError(f"gdn_chunk must be 32 or 64, got {self.chunk}")
         self._loaded = False
 
     @classmethod
@@ -138,20 +169,29 @@ class GatedDeltaNet(LightweightModule):
             self.neg_exp_a = c.neg_exp_a.get_device_weight()
             self.dt_bias = c.dt_bias.get_device_weight()
             c.norm.load_device_weights()
+            self.const_tiles = gdn_const_tiles(self.neg_exp_a.device(), self.chunk)
             self._loaded = True
 
-    def causal_conv_silu(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        """silu(depthwise causal conv1d) along dim 2 of x [1, B, S, C] fp32 TILE, zero history.
+    def causal_conv_silu(
+        self, x: ttnn.Tensor, history: ttnn.Tensor | None = None, keep_history: bool = False
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor | None]:
+        """silu(depthwise causal conv1d) along dim 2 of x [1, B, S, C] fp32 TILE.
 
-        Front-pads K-1 zero rows per sequence (row-major pad, a device op), then accumulates the K
-        shifted slices times their per-channel taps in fp32.
+        history: None (zero history: the sequence starts here) or the previous token chunk's last K-1
+        conv inputs, [1, B, K-1, C] fp32 ROW_MAJOR. The chunk is extended in front by the history (or
+        K-1 zero rows, a row-major pad), then the K shifted slices times their per-channel taps are
+        accumulated in fp32. Returns (silu(conv), this chunk's last K-1 inputs if keep_history else None).
         """
         _, b, s, ch = x.shape
         k = self.config.conv_kernel
         dram = ttnn.DRAM_MEMORY_CONFIG
         x_rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
-        x_pad = ttnn.pad(x_rm, padding=[(0, 0), (0, 0), (k - 1, 0), (0, 0)], value=0.0)
+        if history is None:
+            x_pad = ttnn.pad(x_rm, padding=[(0, 0), (0, 0), (k - 1, 0), (0, 0)], value=0.0)
+        else:
+            x_pad = ttnn.concat([history, x_rm], dim=2, memory_config=dram)
         ttnn.deallocate(x_rm)
+        new_history = ttnn.slice(x_pad, (0, 0, s, 0), (1, b, s + k - 1, ch)) if keep_history else None
         acc = None
         for j in range(k):
             shifted = ttnn.slice(x_pad, (0, 0, j, 0), (1, b, j + s, ch))
@@ -169,7 +209,7 @@ class GatedDeltaNet(LightweightModule):
         ttnn.deallocate(x_pad)
         out = ttnn.silu(acc, memory_config=dram)
         ttnn.deallocate(acc)
-        return out
+        return out, new_history
 
     def forward(
         self,
@@ -177,16 +217,62 @@ class GatedDeltaNet(LightweightModule):
         batch_size: int,
         token_mask: ttnn.Tensor | None = None,
         out_dtype: ttnn.DataType | None = None,
+        token_chunk: int | None = None,
     ) -> ttnn.Tensor:
+        """token_chunk: tokens per sequence processed per step (a multiple of 32; None = the whole
+        sequence in one step). Chunks run in order; the recurrent state (fp32 [B, nv, dk, dv]) and the
+        last K-1 conv inputs carry from one chunk to the next, so the result equals the one-step run
+        while DRAM use scales with the chunk instead of the sequence. Host loop of device ops only."""
         self.load_device_weights()
         c = self.config
-        p = c.precision
-        dram = ttnn.DRAM_MEMORY_CONFIG
         n = x.shape[-2]
         b = batch_size
         s = n // b
         if s * b != n or s % GDN_CHUNK:
             raise ValueError(f"N={n} must be batch_size x S_pad with S_pad a multiple of {GDN_CHUNK}")
+        step = s if token_chunk is None else min(token_chunk, s)
+        if step < s and step % self.chunk:
+            raise ValueError(f"token_chunk {token_chunk} must be a multiple of the GDN chunk {self.chunk}")
+        starts = list(range(0, s, step))
+        if len(starts) == 1:
+            return self._forward_chunk(x, b, token_mask, None, None, True, out_dtype)[0]
+
+        x4 = ttnn.reshape(x, (1, b, s, c.hidden_size))
+        m4 = None if token_mask is None else ttnn.reshape(token_mask, (1, b, s, 1))
+        state = history = None
+        outs = []
+        for start in starts:
+            end = min(start + step, s)
+            rows = b * (end - start)
+            xc = ttnn.reshape(ttnn.slice(x4, (0, 0, start, 0), (1, b, end, c.hidden_size)), (1, 1, rows, c.hidden_size))
+            mc = None if m4 is None else ttnn.reshape(ttnn.slice(m4, (0, 0, start, 0), (1, b, end, 1)), (1, 1, rows, 1))
+            last = end == s
+            out_c, new_state, new_history = self._forward_chunk(xc, b, mc, state, history, last, out_dtype)
+            for t in (xc, mc, state, history):
+                if t is not None:
+                    ttnn.deallocate(t)
+            state, history = new_state, new_history
+            outs.append(ttnn.reshape(out_c, (1, b, end - start, c.hidden_size)))
+        return ttnn.reshape(concat_many(outs, dim=2), (1, 1, n, c.hidden_size))
+
+    def _forward_chunk(
+        self,
+        x: ttnn.Tensor,
+        b: int,
+        token_mask: ttnn.Tensor | None,
+        state: ttnn.Tensor | None,
+        history: ttnn.Tensor | None,
+        last: bool,
+        out_dtype: ttnn.DataType | None,
+    ):
+        """One token chunk: x [1, 1, B*Sc, hidden] (B rows of Sc consecutive tokens, packed).
+        state / history: carried from the previous chunk (None for the first). Returns
+        (out [1, 1, B*Sc, hidden], final state or None if last, conv history or None if last)."""
+        c = self.config
+        p = c.precision
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        n = x.shape[-2]
+        s = n // b
         nv, kd, vd = c.num_v_heads, c.key_dim, c.value_dim
 
         if token_mask is not None:
@@ -201,17 +287,35 @@ class GatedDeltaNet(LightweightModule):
         z = ttnn.slice(qkvz, (0, 0, 0, c.conv_dim), (1, 1, n, c.conv_dim + vd))
         ttnn.deallocate(qkvz)
 
-        conv = self.causal_conv_silu(ttnn.reshape(qkv, (1, b, s, c.conv_dim)))
+        conv, new_history = self.causal_conv_silu(
+            ttnn.reshape(qkv, (1, b, s, c.conv_dim)), history=history, keep_history=not last
+        )
         ttnn.deallocate(qkv)
         q = ttnn.slice(conv, (0, 0, 0, 0), (1, b, s, kd))
         k = ttnn.slice(conv, (0, 0, 0, kd), (1, b, s, 2 * kd))
         v = ttnn.slice(conv, (0, 0, 0, 2 * kd), (1, b, s, c.conv_dim))
         ttnn.deallocate(conv)
-        heads_in = []
-        for t in (q, k, v):
-            t16 = ttnn.typecast(t, ttnn.bfloat16)  # the kernel reads q/k/v as bfloat16
-            ttnn.deallocate(t)
-            heads_in.append(ttnn.reshape(t16, (b, s, t16.shape[-1])))
+        if self.chunk == 32:
+            # flat token-major q/k/v, L2 norm and scale inside the kernel
+            heads_in = []
+            for t in (q, k, v):
+                t16 = ttnn.typecast(t, ttnn.bfloat16)  # the kernel reads q/k/v as bfloat16
+                ttnn.deallocate(t)
+                heads_in.append(ttnn.reshape(t16, (b, s, t16.shape[-1])))
+        else:
+            # rank-4 [B, S, heads, d] q/k/v; q/k L2-normalized here (HF l2norm, eps 1e-6):
+            # x * rsqrt(sum x^2 + eps) = rms_norm(x, eps / d) / sqrt(d). The kernel applies `scale` to q.
+            heads_in = []
+            for t, heads, d, norm in ((q, c.num_k_heads, c.head_k_dim, True), (k, c.num_k_heads, c.head_k_dim, True)):
+                t4 = ttnn.reshape(t, (b, s, heads, d))
+                tn = ttnn.rms_norm(t4, epsilon=1e-6 / d, compute_kernel_config=p.norm_ckc, memory_config=dram)
+                ttnn.deallocate(t)
+                tn16 = ttnn.multiply(tn, d**-0.5, memory_config=dram, dtype=ttnn.bfloat16)
+                ttnn.deallocate(tn)
+                heads_in.append(tn16)
+            v16 = ttnn.typecast(v, ttnn.bfloat16)
+            ttnn.deallocate(v)
+            heads_in.append(ttnn.reshape(v16, (b, s, c.num_v_heads, c.head_v_dim)))
         q, k, v = heads_in
 
         b_raw = ttnn.slice(ba, (0, 0, 0, 0), (1, 1, n, nv))
@@ -228,17 +332,23 @@ class GatedDeltaNet(LightweightModule):
         beta = ttnn.reshape(beta, (b, s, nv))
         g = ttnn.reshape(g, (b, s, nv))
 
-        o, _ = ttnn.transformer.chunk_gated_delta_rule(
+        eye, tril, ones, masks = self.const_tiles
+        o, final_state = ttnn.transformer.chunk_gated_delta_rule(
             q,
             k,
             v,
             g,
             beta,
             scale=c.head_k_dim**-0.5,
-            output_final_state=False,
-            chunk_size=GDN_CHUNK,
-            **({"num_key_heads": c.num_k_heads} if c.head_k_dim != c.head_v_dim else {}),
-        )  # [B, S, nv, dv] fp32 ROW_MAJOR, token-major
+            initial_state=state,
+            output_final_state=not last,
+            chunk_size=self.chunk,
+            eye=eye,
+            tril=tril,
+            ones=ones,
+            masks=masks,
+            **({"num_key_heads": c.num_k_heads} if self.chunk == 32 and c.head_k_dim != c.head_v_dim else {}),
+        )  # o [B, S, nv, dv] fp32 ROW_MAJOR, token-major; final_state [B, nv, dk, dv] fp32 or None
         for t in (q, k, v, g, beta):
             ttnn.deallocate(t)
 
@@ -264,4 +374,4 @@ class GatedDeltaNet(LightweightModule):
             dtype=out_dtype or p.residual_dtype,
         )
         ttnn.deallocate(gated)
-        return out
+        return out, final_state, new_history

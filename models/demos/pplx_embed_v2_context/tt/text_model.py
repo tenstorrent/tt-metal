@@ -12,6 +12,9 @@ Host boundary (`prepare_inputs`, `to_torch`) vs device forward (`forward`):
         position_ids     uint32 [3, B*S_pad] ROW_MAJOR (T/H/W axes; text: arange on all three)
         cu_window_seqlens uint32 [W] ROW_MAJOR, block-diagonal windows for full attention
         gdn_token_mask   bfloat16 [1, 1, B*S_pad, 1] TILE, only when B > 1 and a row is padded
+        key_bias         float32 [B, 1, 1, S_pad] TILE, -1e9 on key padding, only when a row is padded
+      token_chunk (default PrecisionConfig.token_chunk = 16384): GDN recurrence step / MLP row block
+      for long sequences; exact (state and conv history carried), bounds DRAM to the chunk.
       attention_mask must be right-padded (1...1 0...0 per row), as the tokenizer produces.
   forward(inputs) -> [1, 1, B*S_pad, hidden] TILE, residual dtype (float32). Every op runs on device;
       RoPE cos/sin are gathered on device from position_ids.
@@ -33,6 +36,8 @@ from models.demos.pplx_embed_v2_context.tt.rms_norm import RMSNorm
 from models.demos.pplx_embed_v2_context.tt.rope import RotaryEmbedding
 from models.demos.pplx_embed_v2_context.tt.weights import require, substate
 
+KEY_PAD_BIAS = -1.0e9  # added to the attention scores of padded keys (exp underflows to exactly 0)
+
 
 @dataclass
 class TextInputs:
@@ -46,9 +51,23 @@ class TextInputs:
     gdn_token_mask: ttnn.Tensor | None
     cos: ttnn.Tensor | None = None
     sin: ttnn.Tensor | None = None
+    # Tokens per step for the GDN recurrence (per sequence) and rows per step for the token-wise MLP
+    # block; a multiple of 32, None = whole sequence in one step. Results do not depend on it.
+    token_chunk: int | None = None
+    # [B, 1, 1, S_pad] fp32 TILE: 0 on valid keys, -1e9 on each row's key padding (matmul attention);
+    # None when no row is padded.
+    key_bias: ttnn.Tensor | None = None
 
     def deallocate(self) -> None:
-        for t in (self.input_ids, self.position_ids, self.cu_window_seqlens, self.gdn_token_mask, self.cos, self.sin):
+        for t in (
+            self.input_ids,
+            self.position_ids,
+            self.cu_window_seqlens,
+            self.gdn_token_mask,
+            self.cos,
+            self.sin,
+            self.key_bias,
+        ):
             if t is not None:
                 ttnn.deallocate(t)
 
@@ -120,6 +139,13 @@ def build_text_inputs(
             m[b, :ln] = 1.0
         mask_dev = ttnn.from_torch(m.reshape(1, 1, n, 1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
 
+    bias_dev = None
+    if any(ln < s_pad for ln in lens):
+        bias = torch.zeros(batch, 1, 1, s_pad)
+        for b, ln in enumerate(lens):
+            bias[b, :, :, ln:] = KEY_PAD_BIAS
+        bias_dev = ttnn.from_torch(bias, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+
     return TextInputs(
         batch_size=batch,
         seq_lens=tuple(lens),
@@ -129,6 +155,7 @@ def build_text_inputs(
         position_ids=pos_dev,
         cu_window_seqlens=cu_dev,
         gdn_token_mask=mask_dev,
+        key_bias=bias_dev,
     )
 
 
@@ -205,11 +232,17 @@ class TextModel(LightweightModule):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
+        token_chunk: int | None | str = "default",
     ) -> TextInputs:
+        """token_chunk: "default" = precision.token_chunk; None = no chunking; else a multiple of 32."""
         batch, seq_len = input_ids.shape
         if seq_len > self.rope.config.max_positions:
             raise ValueError(f"seq_len {seq_len} exceeds the RoPE table ({self.rope.config.max_positions})")
-        return build_text_inputs(self.device, batch, seq_len, attention_mask, input_ids, position_ids)
+        inputs = build_text_inputs(self.device, batch, seq_len, attention_mask, input_ids, position_ids)
+        chunk = self.precision.token_chunk if token_chunk == "default" else token_chunk
+        if chunk is not None and (chunk <= 0 or chunk % TILE):
+            raise ValueError(f"token_chunk {chunk} must be a positive multiple of {TILE}")
+        return replace(inputs, token_chunk=chunk)
 
     @staticmethod
     def to_torch(out: ttnn.Tensor, inputs: TextInputs) -> torch.Tensor:

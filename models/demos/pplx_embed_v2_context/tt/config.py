@@ -150,7 +150,18 @@ class PrecisionConfig:
     between K chunks (sdpa_program_factory.cpp: im_df = Float16_b), so its error grows with the
     number of K chunks. Measured on layer 1 at 8192 tokens (kernel output vs exact attention on the
     same bf16 q/k/v): q128/k128 rel 1.21e-2, q64/k64 1.76e-2, q128/k256 8.0e-3, q32/k512 5.4e-3;
-    q64/k512 and k >= 1024 exceed L1 at head_dim 256. Hence q32/k512.
+    q64/k512 and k >= 1024 exceed L1 at head_dim 256. Hence q32/k512 when attention_impl = "sdpa".
+
+    attention_impl: "matmul" (default) = exact-softmax attention from fp32-accumulating matmuls per
+    query block (GatedAttention._attention_matmul); "sdpa" = the SDPA kernel. On random inputs vs exact
+    attention (probe_attn): SDPA q32/k512 rel 1.5e-2 at 32768 keys and 1.26e-1 at 262144; the matmul
+    path 1.7e-3 at 32768. Stack at 65536 (gdn_chunk 32): PCC 0.985064 -> 0.994856 (P1b work_log).
+    attn_score_budget_bytes: DRAM cap of one fp32 score block (sets the query block size).
+
+    gdn_chunk: chunk_gated_delta_rule chunk size. 64 (default) halves the kernel's position-growing
+    error on slowly decaying heads (P1a probe); it runs the rank-4 path with q/k L2-normalized by
+    ttnn.rms_norm. 32 runs the flat path with the in-kernel norm. Stack at 65536: 0.985064 -> 0.987207;
+    with matmul attention 0.997854.
     """
 
     residual_dtype: ttnn.DataType = ttnn.float32
@@ -162,6 +173,12 @@ class PrecisionConfig:
     elementwise_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
     sdpa_q_chunk: int = 32
     sdpa_k_chunk: int = 512
+    # Long-context token chunking (TextModel.prepare_inputs default): GDN recurrence steps of this many
+    # tokens (state + conv history carried) and MLP blocks of this many rows. Exact (see README).
+    token_chunk: int | None = 16384
+    gdn_chunk: int = 64
+    attention_impl: str = "matmul"
+    attn_score_budget_bytes: int = 2 * 1024**3
     matmul_ckc: ttnn.WormholeComputeKernelConfig = field(init=False)
     sdpa_ckc: ttnn.WormholeComputeKernelConfig = field(init=False)
     norm_ckc: ttnn.WormholeComputeKernelConfig = field(init=False)

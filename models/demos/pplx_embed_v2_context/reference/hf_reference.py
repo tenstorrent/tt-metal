@@ -30,8 +30,26 @@ from models.demos.pplx_embed_v2_context.tt.config import HF_MODEL_ID, HF_REVISIO
 
 
 def reference_cache_dir() -> Path:
+    """`PPLX_REF_CACHE_DIR` if set, else `<checkout>/../tt-cache/pplx_embed_v2_context/reference`
+    (a sibling of the tt-metal checkout, outside the repository; references reach several GiB)."""
     d = os.environ.get("PPLX_REF_CACHE_DIR")
-    return Path(d) if d else Path.home() / ".cache" / "pplx_embed_v2_context" / "reference"
+    if d:
+        return Path(d)
+    return Path(__file__).resolve().parents[4].parent / "tt-cache" / "pplx_embed_v2_context" / "reference"
+
+
+def reference_code_hash() -> str:
+    """Hash of everything that determines a cached reference: the HF revision, the transformers / torch
+    versions and the source of the functions that build the inputs and run the model. Part of the
+    cache key, so editing the reference code or upgrading transformers invalidates old caches."""
+    import inspect
+
+    import transformers
+
+    parts = [HF_REVISION, transformers.__version__, torch.__version__]
+    parts += [inspect.getsource(f) for f in (load_reference_model, load_tokenizer, _corpus_text, make_text_batch)]
+    parts.append(inspect.getsource(run_reference))
+    return hashlib.sha1("\n".join(parts).encode()).hexdigest()[:12]
 
 
 def load_reference_model(attn_implementation: str = "sdpa", num_threads: int | None = None):
@@ -93,9 +111,9 @@ class ReferenceOutputs:
     input_ids: torch.Tensor
     attention_mask: torch.Tensor
     last_hidden: torch.Tensor
-    final_norm_in: torch.Tensor
-    cos: torch.Tensor
-    sin: torch.Tensor
+    final_norm_in: torch.Tensor | None
+    cos: torch.Tensor | None
+    sin: torch.Tensor | None
     layer_in: dict[int, torch.Tensor] = field(default_factory=dict)
     layer_out: dict[int, torch.Tensor] = field(default_factory=dict)
     mixer_in: dict[int, torch.Tensor] = field(default_factory=dict)
@@ -112,11 +130,13 @@ def run_reference(
     attention_mask: torch.Tensor | None = None,
     capture_layers: tuple[int, ...] | None = None,
     capture_sublayers: tuple[int, ...] | None = None,
+    capture_misc: bool = True,
 ) -> ReferenceOutputs:
     """Run the HF text path and capture per-layer tensors.
 
     capture_layers: decoder layers whose in/out are kept (None = all).
     capture_sublayers: layers whose mixer/MLP in/out and post-mixer residual are kept (None = all).
+    capture_misc: keep cos/sin and the final-norm input (False for long references: last_hidden only).
     """
     lm = model.language_model
     n_layers = len(lm.layers)
@@ -158,8 +178,9 @@ def run_reference(
     def norm_hook(_m, args, out):
         misc["final_norm_in"] = args[0].detach().clone()
 
-    hooks.append(lm.rotary_emb.register_forward_hook(rope_hook))
-    hooks.append(lm.norm.register_forward_hook(norm_hook))
+    if capture_misc:
+        hooks.append(lm.rotary_emb.register_forward_hook(rope_hook))
+        hooks.append(lm.norm.register_forward_hook(norm_hook))
     try:
         out = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, return_dict=True)
     finally:
@@ -169,11 +190,21 @@ def run_reference(
         input_ids=input_ids,
         attention_mask=attention_mask if attention_mask is not None else torch.ones_like(input_ids),
         last_hidden=out.last_hidden_state.detach().clone(),
-        final_norm_in=misc["final_norm_in"],
-        cos=misc["cos"],
-        sin=misc["sin"],
+        final_norm_in=misc.get("final_norm_in"),
+        cos=misc.get("cos"),
+        sin=misc.get("sin"),
         **cap,
     )
+
+
+def cached_reference_path(
+    lengths: list[int],
+    capture_layers: tuple[int, ...] | None = None,
+    capture_sublayers: tuple[int, ...] | None = None,
+    capture_misc: bool = True,
+) -> Path:
+    key = f"{reference_code_hash()}|{list(lengths)}|{capture_layers}|{capture_sublayers}|{capture_misc}"
+    return reference_cache_dir() / f"ref_{hashlib.sha1(key.encode()).hexdigest()[:16]}.pt"
 
 
 def cached_reference(
@@ -181,17 +212,18 @@ def cached_reference(
     lengths: list[int],
     capture_layers: tuple[int, ...] | None = None,
     capture_sublayers: tuple[int, ...] | None = None,
+    capture_misc: bool = True,
 ) -> ReferenceOutputs:
     """make_text_batch(lengths) + run_reference, memoized on disk under reference_cache_dir().
 
     model_fn: zero-arg callable returning the HF model (only called on a cache miss).
+    The cache key covers the arguments and `reference_code_hash()`.
     """
-    key = f"{HF_REVISION[:12]}|{lengths}|{capture_layers}|{capture_sublayers}|v1"
-    path = reference_cache_dir() / f"ref_{hashlib.sha1(key.encode()).hexdigest()[:16]}.pt"
+    path = cached_reference_path(lengths, capture_layers, capture_sublayers, capture_misc)
     if path.exists():
         return ReferenceOutputs(**torch.load(path, weights_only=False))
     ids, mask = make_text_batch(lengths)
-    ref = run_reference(model_fn(), ids, mask, capture_layers, capture_sublayers)
+    ref = run_reference(model_fn(), ids, mask, capture_layers, capture_sublayers, capture_misc)
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(ref.__dict__, path)
     return ref
