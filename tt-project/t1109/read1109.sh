@@ -3,6 +3,7 @@
 # read1109.sh bgkept <label>   bgkept on the label's exports, only after strips/READS.txt holds a line for each clip
 #                              (the read is written before the measure, RULE.txt); then the label counts as read
 # read1109.sh clips <clip.mp4>...   the same for named clips (the relayer's ends), no label marker
+# read1109.sh final   sheet-s42.jpg (every arm of seed 42, top to bottom) and TABLE.txt (table1109.py over table-head.txt)
 # CPU only, through fasth3-cpu; bgkept.py (the relayer's, read only) runs from another folder with python -I.
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1109; P=/home/smarton/fasth3/tt-metal/tt-project
@@ -21,8 +22,12 @@ case $mode in
 sheets)
   L=${1:?label}; mkdir -p $OUT/strips/sheets
   for c in $OUT/strips/$L-*.jpg; do [ -e "$c" ] || continue
-    s=$(basename "$c" .jpg); s=${s##*-s}; rows=()
+    s=$(basename "$c" .jpg); f=${s#*-f}; f=${f%%-*}; s=${s##*-s}; rows=()
     [ ! -e $E/turbo8-ex4-i2v-10s_$s.jpg ] || rows+=("Turbo (relayer, served API, another box)=$E/turbo8-ex4-i2v-10s_$s.jpg")
+    case $L in hf | lx)  # an adapter's clip: this box's Turbo end beside it, at the clip's forward count if there is one
+      t=$OUT/strips/s000-f$f-d-s$s.jpg; [ -e $t ] || t=$OUT/strips/s000-f8-d-s$s.jpg
+      [ ! -e $t ] || rows+=("Turbo, $(basename $t .jpg) (this box)=$t") ;;
+    esac
     rows+=("$(basename "$c" .jpg) (this box)=$c")
     [ ! -e $OUT/strips/s025-f8-d-s$s.jpg ] || [ $L = s025 ] || rows+=("Mystic 0.25 (this box)=$OUT/strips/s025-f8-d-s$s.jpg")
     [ ! -e $E/mystic8d-ex4-i2v-10s_$s.jpg ] || rows+=("Mystic 0.25 (relayer, served API, another box)=$E/mystic8d-ex4-i2v-10s_$s.jpg")
@@ -32,5 +37,19 @@ bgkept)
   L=${1:?label}; clips=($OUT/clips/$L-*.mp4); [ -e "${clips[0]}" ] || { echo "READ1109 no export of $L"; exit 3; }
   measure "${clips[@]}"; touch $R/out/read-$L.done ;;
 clips) measure "$@" ;;
-*) echo "usage: read1109.sh sheets|bgkept <label> | clips <clip.mp4>..."; exit 2 ;;
+final)
+  rows=("Turbo, served (relayer, served API, another box)=$E/turbo8-ex4-i2v-10s_42.jpg")
+  for a in "s000-f8-d=strength 0: Turbo file" "s005-f8-d=Mystic LoRA at 0.05" "s010-f8-d=Mystic LoRA at 0.10" "s015-f8-d=Mystic LoRA at 0.15" \
+      "s025-f8-d=Mystic 0.25 file as served"; do
+    [ ! -e $OUT/strips/${a%%=*}-s42.jpg ] || rows+=("${a#*=}, 8 forwards all dense: ${a%%=*}-s42 (this box)=$OUT/strips/${a%%=*}-s42.jpg")
+  done
+  rows+=("Mystic 0.25, served (relayer, served API, another box)=$E/mystic8d-ex4-i2v-10s_42.jpg")
+  for c in $OUT/strips/hf-*-s42.jpg; do [ ! -e "$c" ] || rows+=("HyperFlow adapter: $(basename "$c" .jpg) (this box)=$c"); done
+  for c in $OUT/strips/lx-*-s42.jpg; do [ ! -e "$c" ] || rows+=("LightX2V adapter: $(basename "$c" .jpg) (this box)=$c"); done
+  for a in "s000-f4-d=strength 0: Turbo file" "s005-f4-d=Mystic LoRA at 0.05" "s015-f4-d=Mystic LoRA at 0.15" "s025-f4-d=Mystic 0.25 file as served"; do
+    [ ! -e $OUT/strips/${a%%=*}-s42.jpg ] || rows+=("${a#*=}, 4 forwards all dense: ${a%%=*}-s42 (this box)=$OUT/strips/${a%%=*}-s42.jpg")
+  done
+  (cd $R/tmp && $P/harness/bin/fasth3-cpu $PY -I $D/strip1109.py --sheet $OUT/sheet-s42.jpg "${rows[@]}")
+  (cd $R/tmp && $PY -I $D/table1109.py $OUT/TABLE.txt $D/table-head.txt) ;;
+*) echo "usage: read1109.sh sheets|bgkept <label> | clips <clip.mp4>... | final"; exit 2 ;;
 esac

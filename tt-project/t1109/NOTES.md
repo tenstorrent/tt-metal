@@ -164,3 +164,48 @@ sent at run end, `ttp note` is live; result.json `message` is the chat answer.
   served Turbo clip of that seed (stills at 0% and 50%; the served clips' strips are `strips/relayer/turbo8-*`).
 - `probe1109.sh` (renamed over): covers s010 s015 s005 s025 s000; a label whose chain failed must be marked read
   (`touch /home/smarton/fasth3/data/t1109/out/read-<label>.done`) after it is looked at, or the probe keeps passing.
+
+## Run 4059, later (18:34-19:10 PST 12-01): 0.25 end, strength 0, the served seed-43 ends, the adapters in line, the table
+- Same-box 0.25 end (job 035, read and reported, notify queued): seed 42 REPAINTED 0.45 / 0.39 / 0.39, seed 44 REPAINTED
+  0.26 / 0.20 / 0.20 (the served API's clips: kept_min 0.38 / 0.25); seed 43 KEPT by stills, measure 0.57 / 0.26 / 0.26
+  = DISPUTED (a camera tilt); 4 forwards repaint both seeds (kept_min 0.28 / 0.14). Not the same clip as any cell of
+  task #1110's control job 008 (that job has no 10 s 1344x768 cell). The case-1 clip: `clips/dddd-1344-c1-s42.mp4`,
+  `strips/dddd-1344-c1-s42.jpg` (Mystic 0.25, start + last frame, 4 forwards all dense, seed 42).
+- Strength 0 (job 042, read and reported, notify queued): Turbo through our driver keeps every clip (kept_min 0.59 /
+  0.85 seeds 42 / 44; seed 43 0.58; 4 forwards 0.55 / 0.86) and is the same picture as the served Turbo clip at the 0%
+  and 50% stills. So the driver adds no repaint; it comes with the Mystic weights.
+- Found late (19:02 PST): `/home/smarton/chat-run/drift2/` holds the relayer's served seed-43 clips (there since
+  15:19 PST). Strips in `strips/relayer/`, sheet `strips/relayer/ends-s43.jpg`, reads written first, then measured:
+  served Turbo KEPT 0.73 / 0.56 / 0.56, served Mystic 0.25 KEPT 0.67 / 0.59 / 0.59. So at 0.25 the repaint is on 2 of
+  3 seeds (42, 44) on both boxes. READS.txt lines that say 'no ends of seed 43 on hand' are dated history.
+- Adapters (the 17:55 PST update: cells hyperflow-ltxrt, lightx2v-ltxrt). Labels `hf` and `lx` in `run1109.sh` and
+  `drive_t1109.py` (commit f1d2e78f0817): `MiniMaxH3TurboPipeline` as the tree runs it, nothing set but
+  `MINIMAX_H3_LOWRES_STEPS=0`. hf = HyperFlow 8 forwards (shifts 12 / 3), plan `f8-t-s42,-s44,-s43`; lx = LightX2V 4
+  forwards (shifts 6 / 3), plan `f4-t-s42,-s44,-s43` + optional all-dense `f4-d-s42,-s44` (`H3_SOL_DENSE_JOB=1`).
+  Expected from the tree's defaults (to be confirmed from the job log, not assumed): hf all dense at 10 s (over its 6 s
+  Sol length); lx `dsss` with ring attention matmuls at LoFi; lx's first LoFi clip runs untraced (no warm-up).
+  Device weights come from caches only, read only (`dit_cache/minimax-h3/` holds symlinks: hf to the served cache leaf,
+  whose `cache_dict.json` is 0 bytes; lx to task #772's). The driver's guard stops at once on a cache miss: nothing is
+  converted (a conversion takes 280-446 s, it cannot fit 600 s), nothing is written to `/home/sulphur/tt_dit_cache`.
+- Chain `sweep1109c` (detached by run 4059: `tt-project/state/runs/4059/sweep1109c.{log,rc}`, labels hf lx): job 047
+  (hf) in at 18:59 PST at place 3 (behind 044 Quad's, 045 of task #1108, 046 of task #1112); still place 3 at
+  19:06 PST. lx is submitted by the chain when hf ends (the shared queue check: one job of a task at a time).
+  Job count: 6 of 10 used or queued (016, 032, 033, 035, 042, 047); lx makes 7.
+- `table1109.py` + `table-head.txt` + `read1109.sh final`: `sheet-s42.jpg` (every arm of seed 42) and `TABLE.txt`
+  (35 rows at 19:06 PST: 22 NEW, 13 existing; 3 disputed; start noise the same per seed). TABLE.txt says
+  `STATE: NOT FINAL` until hf and lx are in. `read1109.sh sheets hf|lx` puts this box's Turbo row beside the clip.
+- At the wake (probe passes when a label's exports are over or its chain failed), per label:
+  1. `cat tt-project/t1109/chain1109-<L>.results`; `/home/smarton/fasth3/data/t1109/out/<L>/setup.jsonl` (adapter
+     digest, `adapter_cache` all "read", shifts) and each `<name>.json` (`pattern_ran`, `attention`,
+     `ring_matmul_lofi`). A failed job: quote its last 20 log lines and first error line before naming a cause, then
+     `touch /home/smarton/fasth3/data/t1109/out/read-<L>.done`.
+  2. `bash tt-project/t1109/read1109.sh sheets <L>`; look at `strips/sheets/<L>-*.jpg`; write one line a clip in
+     `strips/READS.txt` (`<clip>: KEPT|REPAINTED|PARTLY | what the stills show | does it look like Mystic`); only then
+     `bash tt-project/t1109/read1109.sh bgkept <L>`.
+  3. One `ttp notify --severity normal` a label, like a strength (kept_50 / kept_100 / kept_min a seed, the stills
+     verdict, the attention mode from the log, for lx the pattern and LoFi, the strip paths, 'a look by an AI on stills').
+  4. When both are read: edit `table-head.txt` (STATE line to FINAL, answer point 6, like-for-like: an adapter row
+     also differs in the pipeline, its shifts and, for lx, sparse steps and LoFi), `bash tt-project/t1109/read1109.sh
+     final`, check TABLE.txt, `ttp obligation receipt o379`, remove `/home/smarton/fasth3/data/t1109/jit` (7.1 G of
+     compile cache) and `tmp/`, hand off done. Not done and to be named so: cell sweep-rest ('box time goes to the
+     layer test and the controls'), the Sol rows.
