@@ -13,6 +13,9 @@
 namespace llk::perf::riscv
 {
 
+// Assumes cfg0.PmcClrOnRd keeps its reset value 0 (a counter read must not clear it) and uses only the low 32 bits of the
+// 64-bit counters, so a window wraps after 2^32 events (mcycle: about 3 s at 1.35 GHz).
+
 // Machine-mode CSR addresses, the same on every core that has the monitor.
 inline constexpr std::uint32_t CSR_MCYCLE       = 0xB00;
 inline constexpr std::uint32_t CSR_MINSTRET     = 0xB02;
