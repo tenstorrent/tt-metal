@@ -23,6 +23,7 @@ FLAG_NOT_FINISHED = _CAPTURE["FLAG_NOT_FINISHED"]
 FLAG_CONTROLLER_PREEMPTED = _CAPTURE["FLAG_CONTROLLER_PREEMPTED"]
 FLAG_WORDS_MAY_HAVE_WRAPPED = _CAPTURE["FLAG_WORDS_MAY_HAVE_WRAPPED"]
 FLAG_SERVICE_ACTIVE = _CAPTURE["FLAG_SERVICE_ACTIVE"]
+FLAG_DEVICE_PROFILER = _CAPTURE["FLAG_DEVICE_PROFILER"]
 
 READ_COMMANDS = ("RD_CMD", "RD_AP_CMD")
 WRITE_COMMANDS = ("WR_CMD", "WR_AP_CMD")
@@ -130,12 +131,9 @@ class ProgramTraffic(NamedTuple):
         return bool(self.flags & FLAG_WORDS_MAY_HAVE_WRAPPED)
 
     @property
-    def read_gbps(self) -> float:
-        return self.read_bytes / self.elapsed_ns if self.elapsed_ns else 0.0
-
-    @property
-    def write_gbps(self) -> float:
-        return self.write_bytes / self.elapsed_ns if self.elapsed_ns else 0.0
+    def device_profiler(self) -> bool:
+        """The device profiler's own DRAM writes are part of the window."""
+        return bool(self.flags & FLAG_DEVICE_PROFILER)
 
 
 def per_program(
@@ -319,13 +317,11 @@ def format_controller_table(programs: List[ControllerTraffic]) -> str:
 
 
 def format_table(programs: List[ProgramTraffic]) -> str:
-    lines = [
-        "device program seq   read_bytes  write_bytes  elapsed_us  rd_GB/s  wr_GB/s  flags"
-    ]
+    lines = ["device program seq   read_bytes  write_bytes  elapsed_us  flags"]
     for p in programs:
         lines.append(
             f"{p.device:6d} {p.program:7d} {p.seq:3d} {p.read_bytes:12d} {p.write_bytes:12d} "
-            f"{p.elapsed_ns / 1e3:11.1f} {p.read_gbps:8.2f} {p.write_gbps:8.2f}  {p.flags}"
+            f"{p.elapsed_ns / 1e3:11.1f}  {p.flags}"
         )
     return "\n".join(lines)
 

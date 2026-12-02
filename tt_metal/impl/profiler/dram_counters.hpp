@@ -25,6 +25,7 @@ inline constexpr std::string_view CONTROLLER_LOG = llk::perf::dram::CONTROLLER_L
 using host_capture::FLAG_NOT_FINISHED;
 using host_capture::FLAG_OVERLAPPED;
 using host_capture::FLAG_SERVICE_ACTIVE;
+using llk::perf::dram::FLAG_DEVICE_PROFILER;
 using llk::perf::dram::FLAG_INTERVAL_WRAPPED;
 using llk::perf::dram::FLAG_UNSETTLED;
 using llk::perf::dram::FLAG_WORDS_MAY_HAVE_WRAPPED;
