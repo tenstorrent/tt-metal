@@ -5,6 +5,8 @@
 #pragma once
 
 #include <vector>
+#include <string>
+#include <map>
 #include <cstdint>
 #include <initializer_list>
 #include <optional>
@@ -12,7 +14,8 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
-#include "ttnn/tensor/tensor.hpp"  // ttnn::Tensor, tt::tt_metal::DataType
+#include "ttnn/tensor/tensor.hpp"
+#include "groupnorm_device_operation_types.hpp"  // ttnn::Tensor, tt::tt_metal::DataType
 
 namespace ttnn::prim {
 
@@ -50,6 +53,33 @@ GroupNormPadCorrection make_group_norm_pad_correction(
 inline bool group_norm_core_owns_pad_tile(uint32_t m_index, uint32_t num_cores_per_batch) {
     return (m_index % num_cores_per_batch) == (num_cores_per_batch - 1);
 }
+
+// Optional mean/rstd outputs (interleaved tile-reduction path). Each helper is a no-op when neither is
+// requested, so the default kernels compile as before. The kernels name these CB indices directly.
+inline constexpr uint32_t kGroupNormMeanOutCb = 18;
+inline constexpr uint32_t kGroupNormRstdOutCb = 12;
+
+void add_group_norm_mean_rstd_cbs(
+    tt::tt_metal::ProgramDescriptor& desc,
+    const tt::tt_metal::CoreRangeSet& cores,
+    tt::DataFormat data_format,
+    uint32_t tile_size,
+    const GroupNormInputs& tensor_args);
+
+void add_group_norm_mean_rstd_defines(std::map<std::string, std::string>& defines, const GroupNormInputs& tensor_args);
+
+void append_group_norm_mean_rstd_accessor_args(
+    std::vector<uint32_t>& compile_time_args, const GroupNormInputs& tensor_args);
+
+// Only the first core of a batch writes: cores splitting a batch's rows hold the same statistics.
+void append_group_norm_mean_rstd_writer_args(
+    tt::tt_metal::KernelDescriptor::RTArgList& args,
+    const GroupNormInputs& tensor_args,
+    uint32_t out_tile_start_id,
+    uint32_t width_tiles,
+    uint32_t height_tiles_per_batch,
+    uint32_t channels_per_group,
+    uint32_t tile_width);
 
 // True when any reconfig-relevant CB format is fp32, so the compute kernel must run its
 // reconfig_data_format calls. When all are bf16 those calls are no-ops and the kernel skips them.

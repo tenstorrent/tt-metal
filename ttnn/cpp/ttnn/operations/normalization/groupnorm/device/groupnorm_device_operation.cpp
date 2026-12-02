@@ -213,6 +213,30 @@ void GroupNormDeviceOperation::validate_on_program_cache_miss(
             "(use_welford=false).");
     }
 
+    for (const auto* stat : {&tensor_args.mean, &tensor_args.rstd}) {
+        if (!stat->has_value()) {
+            continue;
+        }
+        const auto& t = stat->value();
+        const bool tile_reduction_interleaved = !a.is_sharded() && !args.use_welford;
+        TT_FATAL(tile_reduction_interleaved, "group_norm mean/rstd need interleaved input with use_welford=False");
+        // The kernel writes the packed statistic as-is into 32x32 tiles, so dtype and tile must match.
+        const ttnn::Shape expected_shape({1, 1, a.logical_shape()[0], args.num_groups});
+        const bool valid_output = t.device() == a.device() && t.layout() == Layout::TILE && !t.is_sharded() &&
+                                  t.tensor_spec().tile() == tt::tt_metal::Tile() && t.dtype() == a.dtype() &&
+                                  t.logical_shape() == expected_shape;
+        TT_FATAL(
+            valid_output,
+            "group_norm mean/rstd must be interleaved TILE tensors of shape {} in the input dtype ({}) on its device, "
+            "got shape={} dtype={} layout={} memory_layout={}",
+            expected_shape,
+            a.dtype(),
+            t.logical_shape(),
+            t.dtype(),
+            t.layout(),
+            t.memory_config().memory_layout());
+    }
+
     if (a.is_sharded()) {
         const auto& shard_spec = a.shard_spec().value();
         const auto bbox = shard_spec.grid.bounding_box();
@@ -518,7 +542,9 @@ Tensor group_norm(
     std::optional<Tensor> beta,
     std::optional<Tensor> input_mask,
     std::optional<Tensor> negative_mask,
-    bool synthesize_negative_mask) {
+    bool synthesize_negative_mask,
+    std::optional<Tensor> mean,
+    std::optional<Tensor> rstd) {
     if (negative_mask.has_value()) {
         TT_FATAL(
             negative_mask.value().storage_type() == StorageType::DEVICE,
@@ -546,7 +572,9 @@ Tensor group_norm(
         .gamma = std::move(gamma),
         .beta = std::move(beta),
         .input_mask = std::move(input_mask),
-        .negative_mask = std::move(negative_mask)};
+        .negative_mask = std::move(negative_mask),
+        .mean = std::move(mean),
+        .rstd = std::move(rstd)};
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }

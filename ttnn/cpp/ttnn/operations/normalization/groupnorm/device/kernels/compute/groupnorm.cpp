@@ -53,6 +53,16 @@ ALWI void reduce_partial_statistics(uint32_t rows, uint32_t cols) {
     }
 }
 
+// Copies a group's statistic tile into an output CB, from which the writer stores the mean/rstd outputs.
+template <uint32_t stat_id, uint32_t out_id>
+void copy_stat_for_writer(DataflowBuffer& stat) {
+    DataflowBuffer out(out_id);
+    ckl::eltwise_chain(
+        ckl::IterationShape::one_tile(),
+        ckl::CopyTile<ckl::input(stat_id, ckl::WaitPolicy::None, ckl::PopPolicy::None)>{stat},
+        ckl::PackTile<ckl::output(out_id)>{out});
+}
+
 void kernel_main() {
     // clang-format off
     // Definitions
@@ -1025,6 +1035,13 @@ void kernel_main() {
                     index_g_offset += block_w_minus_two;
                 }
             }
+            // CB indices must match kGroupNormMeanOutCb / kGroupNormRstdOutCb in groupnorm_program_utils.hpp.
+#ifdef MEAN_OUT
+            copy_stat_for_writer<dfb_ex_global_id, tt::CBIndex::c_18>(dfb_ex_global);
+#endif
+#ifdef RSTD_OUT
+            copy_stat_for_writer<dfb_ex2pe_id, tt::CBIndex::c_12>(dfb_ex2pe);
+#endif
             dfb_ex_global.pop_front(1);
             dfb_ex2pe.pop_front(1);
             dfb_input_mask.pop_front(mask_tiles_per_group);
