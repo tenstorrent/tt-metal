@@ -8,6 +8,7 @@
 #include <array>
 #include <limits>
 #include <map>
+#include <set>
 #include <utility>
 
 #include "hostdevcommon/common_values.hpp"
@@ -2683,6 +2684,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
     uint32_t bank_id = 0;
     std::vector<uint32_t> bank_ids;
     bank_ids.reserve(num_cores);
+    std::set<std::pair<uint32_t, uint32_t>> bank_offsets_read;
     for (uint32_t i = 0; i < num_cores; ++i) {
         bool send_to_hop_core = i == 0 && use_hop_cores;
         const auto& core = worker_cores_vec[i];
@@ -2756,6 +2758,14 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
                 dram_read_offset = i % num_receiver_cores_per_dram;
             }
 
+            TT_FATAL(
+                bank_offsets_read.insert({bank_id, dram_read_offset}).second,
+                "Ring matmul worker core ({}, {}) reads DRAM bank {} at offset {}, which another worker core already "
+                "reads",
+                core.x,
+                core.y,
+                bank_id,
+                dram_read_offset);
             bank_ids.push_back(bank_id);
             uint32_t vc = 0;
             for (uint32_t j = 0; j < i; ++j) {

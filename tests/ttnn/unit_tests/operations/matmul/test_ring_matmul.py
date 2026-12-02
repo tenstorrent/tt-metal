@@ -182,5 +182,18 @@ def test_multi_core_matmul_1d_wh_minimal(device, in1_dtype, per_core_N, function
 def test_multi_core_matmul_1d_wh_bank_overload_rejected(device, function_level_defaults):
     # Four cores in row 3 of the first column all read DRAM bank 0, which serves two
     grid = [core for core in GRID if core[1] != 7] + [(0, 3), (3, 3)]
-    with pytest.raises(RuntimeError, match="worker cores to DRAM bank 0"):
+    with pytest.raises(RuntimeError, match="reads DRAM bank 0 at offset"):
+        run_matmul_1d_dram_sharded(device, ttnn.bfloat8_b, 5, grid=grid)
+
+
+@pytest.mark.skipif(is_blackhole(), reason="Test suite for WH only")
+@pytest.mark.parametrize(
+    "device_params",
+    [{"dispatch_core_axis": ttnn.DispatchCoreAxis.COL}],
+    indirect=True,
+)
+def test_multi_core_matmul_1d_wh_bank_offset_clash_rejected(device, function_level_defaults):
+    # (0, 3) and (2, 3) both have even x, so both read DRAM bank 0 at offset 1
+    grid = [(0, 3) if core == (1, 3) else core for core in GRID]
+    with pytest.raises(RuntimeError, match="reads DRAM bank 0 at offset 1"):
         run_matmul_1d_dram_sharded(device, ttnn.bfloat8_b, 5, grid=grid)
