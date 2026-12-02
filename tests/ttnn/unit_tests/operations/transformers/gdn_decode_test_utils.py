@@ -51,7 +51,7 @@ MAX_ABS_REL = 1e-2
 class Shape:
     num_key_heads: int
     num_value_heads: int
-    supported_today: bool = True  # the current op: rank-3 g only, B * HV <= 110 cores (one unit per core)
+    supported_today: bool = True  # the current op: rank-3 g only
 
 
 # Per-device head counts of served configurations. K = V = 128 throughout.
@@ -153,12 +153,6 @@ def run_op(device, x, *, output_final_state=False, output_per_token_state=False)
     return ttnn.to_torch(o), (ttnn.to_torch(state) if state is not None else None)
 
 
-def skip_unless_fits(device, B, HV):
-    grid = device.compute_with_storage_grid_size()
-    if B * HV > grid.x * grid.y:
-        pytest.skip(f"B*HV = {B * HV} exceeds the {grid.x * grid.y}-core grid: one unit per core today")
-
-
 def case_id(shape, B, T, with_state):
     return f"{shape}-B{B}-T{T}-{'s0' if with_state else 'zero'}"
 
@@ -181,7 +175,6 @@ def assert_decode_matches_golden(device, shape, B, T, with_state):
     """o and the state after every token (T > 1) or the final state (T = 1) against the golden at the accuracy gates,
     on inputs seeded by the case."""
     sh = SHAPES[shape]
-    skip_unless_fits(device, B, sh.num_value_heads)
     seed = zlib.crc32(f"{shape}-{B}-{T}".encode())
     x = make_inputs(B, T, sh.num_key_heads, sh.num_value_heads, K, V, seed=seed, with_state=with_state)
     per_token = T > 1
@@ -219,7 +212,6 @@ def assert_multi_token_equals_chained(device, B, K_draft, shape="qwen27b_tp4"):
     """One call with T = K_draft + 1 tokens and per-token states is bit-identical to K_draft + 1 chained single-token
     calls, each fed the previous call's state: the speculative decoder's verify path equals its decode path."""
     sh = SHAPES[shape]
-    skip_unless_fits(device, B, sh.num_value_heads)
     T = K_draft + 1
     x = make_inputs(B, T, sh.num_key_heads, sh.num_value_heads, K, V, seed=zlib.crc32(f"chain-{B}-{T}".encode()))
     o, states = run_op(device, x, output_per_token_state=True)
@@ -237,37 +229,51 @@ STATE_MODES = ("final", "zero", "per_token", "inplace", "ring")
 Config = ttnn.transformer.FusedRecurrentGdnProgramConfig
 
 
-def run_state_mode(device, x, mode, *, dtype=ttnn.float32, norm=False, program_config=None):
-    """One call of the op in one state mode, on inputs uploaded in dtype. Returns (o, state) as torch tensors; state is
-    the whole tensor the mode leaves."""
-    B, T, HV = x["v"].shape[:3]
-    BH = B * HV
+def run_state_mode(device, x, mode, *, dtype=ttnn.float32, norm=False, program_config=None, rows=None):
+    """One call of the op in one state mode, on inputs uploaded in dtype. rows = (b0, b1) runs only those batch rows of
+    x, with the part of the pool or the ring that belongs to them, so a batch can be run as several calls. Returns
+    (o, state) as torch tensors, batch-major: state is the final state [n, HV, K, V] ("final", "zero"), the per-token
+    states [n, T, HV, K, V] ("per_token", and "ring": the ring the call leaves, reordered), or the caller's pool
+    [n + 1, HV, K, V] with its extra row last ("inplace")."""
+    B_all, T, HV = x["v"].shape[:3]
+    b0, b1 = rows if rows is not None else (0, B_all)
+    n = b1 - b0
+    BH = n * HV
     args = [
-        ttnn.from_torch(x[n], dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device) for n in ("q", "k", "v", "g", "beta")
+        ttnn.from_torch(x[name][b0:b1], dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+        for name in ("q", "k", "v", "g", "beta")
     ]
+    s0 = x["initial_state"][b0:b1]
     kwargs = dict(use_qk_l2norm_in_kernel=norm, program_config=program_config)
     gen = torch.Generator().manual_seed(7)
+    extra = 0.05 * torch.randn(1, HV, K, V, generator=gen)  # the pool's row beyond the batch
     if mode == "final":
-        o, state = OP(*args, initial_state=to_device(device, x["initial_state"]), output_final_state=True, **kwargs)
+        o, state = OP(*args, initial_state=to_device(device, s0), output_final_state=True, **kwargs)
+        state = ttnn.to_torch(state)
     elif mode == "zero":
         o, state = OP(*args, output_final_state=True, **kwargs)
+        state = ttnn.to_torch(state)
     elif mode == "per_token":
-        o, state = OP(*args, initial_state=to_device(device, x["initial_state"]), output_per_token_state=True, **kwargs)
+        o, state = OP(*args, initial_state=to_device(device, s0), output_per_token_state=True, **kwargs)
+        state = ttnn.to_torch(state)
     elif mode == "inplace":
-        extra = 0.05 * torch.randn(1, HV, K, V, generator=gen)
-        pool = to_device(device, torch.cat([x["initial_state"], extra]))
+        pool = to_device(device, torch.cat([s0, extra]))
         o, state = OP(*args, initial_state=pool, inplace_final_state=True, **kwargs)
         assert state.buffer_address() == pool.buffer_address(), "inplace_final_state returned a copy"
+        state = ttnn.to_torch(pool)
     elif mode == "ring":
-        # Every block holds a state; head h starts from the block of token row h % T.
-        ring = to_device(device, 0.05 * torch.randn(T * BH, K, V, generator=gen))
-        idx = torch.tensor([(h % T) * BH + h for h in range(BH)], dtype=torch.int32)
+        # Every block of the whole batch's ring holds a state; head h of the whole batch starts from the block of
+        # token row h % T. The ring of the rows run here is their part of it: block t * BH + h.
+        ring_all = 0.05 * torch.randn(T, B_all, HV, K, V, generator=gen)
+        ring = to_device(device, ring_all[:, b0:b1].reshape(T * BH, K, V))
+        idx = torch.tensor([((b0 * HV + h) % T) * BH + h for h in range(BH)], dtype=torch.int32)
         idx_dev = ttnn.from_torch(idx, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
         o, state = OP(*args, initial_state=ring, initial_state_block_idx=idx_dev, output_per_token_state=True, **kwargs)
         assert state.buffer_address() == ring.buffer_address(), "ring mode returned a copy"
+        state = ttnn.to_torch(ring).reshape(T, n, HV, K, V).transpose(0, 1).contiguous()
     else:
         raise ValueError(mode)
-    return ttnn.to_torch(o).float(), ttnn.to_torch(state)
+    return ttnn.to_torch(o).float(), state
 
 
 def assert_slices_equal_whole_head(device, shape, B, T, mode, *, dtype=ttnn.float32, norm=False, slices=(2, 4)):
@@ -288,6 +294,66 @@ def assert_slices_equal_whole_head(device, shape, B, T, mode, *, dtype=ttnn.floa
         assert torch.equal(
             state, state_whole
         ), f"NV {nv}: the state differs, max |d| {(state - state_whole).abs().max().item():.3e}"
+
+
+def _assert_same_bits(got, want, label):
+    for name, a, b in (("o", got[0], want[0]), ("the state", got[1], want[1])):
+        assert torch.equal(a, b), f"{label}: {name} differs, max |d| {(a - b).abs().max().item():.3e}"
+
+
+def assert_looped_equals_one_unit_per_core(
+    device, shape, B, T, mode, *, dtype=ttnn.float32, norm=False, num_slices=1, units_per_core=(2, 3, 4, 12)
+):
+    """Several units looped on a core give the bits of one unit per core: o and the state the mode leaves."""
+    sh = SHAPES[shape]
+    seed = zlib.crc32(f"looped-{shape}-{B}-{T}-{mode}-{num_slices}".encode())
+    x = make_inputs(B, T, sh.num_key_heads, sh.num_value_heads, K, V, seed=seed, normalize_qk=not norm)
+    run = lambda upc: run_state_mode(
+        device, x, mode, dtype=dtype, norm=norm, program_config=Config(num_slices=num_slices, units_per_core=upc)
+    )
+    one = run(1)
+    for upc in units_per_core:
+        _assert_same_bits(run(upc), one, f"units_per_core {upc}")
+
+
+def assert_batch_beyond_grid(device, B, T, mode, *, dtype=ttnn.float32, norm=False, shape="qwen27b_tp4", chunk=8):
+    """A batch with more heads than the grid has cores, in one call with units looped per core: o and the state in
+    bits against the same batch rows run `chunk` rows at a time, one unit per core, and o against the golden at the
+    accuracy gate (not in ring mode, where each head starts from its own ring block)."""
+    sh = SHAPES[shape]
+    HV = sh.num_value_heads
+    grid = device.compute_with_storage_grid_size()
+    assert (
+        B * HV > grid.x * grid.y and chunk * HV <= grid.x * grid.y
+    ), "the case must exceed the grid and a chunk fit it"
+    seed = zlib.crc32(f"beyond-{shape}-{B}-{T}-{mode}".encode())
+    x = make_inputs(B, T, sh.num_key_heads, HV, K, V, seed=seed, normalize_qk=not norm)
+    o, state = run_state_mode(device, x, mode, dtype=dtype, norm=norm)
+    one_per_core = Config(num_slices=1, units_per_core=1)
+    parts = [
+        run_state_mode(device, x, mode, dtype=dtype, norm=norm, program_config=one_per_core, rows=(b0, b0 + chunk))
+        for b0 in range(0, B, chunk)
+    ]
+    o_parts = torch.cat([p[0] for p in parts])
+    if mode == "inplace":  # each part's pool ends with the extra row, which no call may touch
+        state_parts = torch.cat([p[1][:-1] for p in parts] + [parts[-1][1][-1:]])
+    else:
+        state_parts = torch.cat([p[1] for p in parts])
+    _assert_same_bits((o, state), (o_parts, state_parts), f"B {B} against {chunk} rows at a time")
+    if mode != "ring":
+        ref = {
+            n: x[n].to(torch.bfloat16).float() if dtype == ttnn.bfloat16 else x[n] for n in ("q", "k", "v", "g", "beta")
+        }
+        o_ref, _ = ttnn.get_golden_function(OP)(
+            ref["q"],
+            ref["k"],
+            ref["v"],
+            ref["g"],
+            ref["beta"],
+            initial_state=None if mode == "zero" else x["initial_state"],
+            use_qk_l2norm_in_kernel=norm,
+        )
+        assert_accuracy(o_ref, o, "o")
 
 
 # ---- compatibility goldens ------------------------------------------------------------------------------------------
@@ -337,7 +403,6 @@ def assert_compatibility_golden(device, shape, B, T, with_state):
     like a normal run. Regeneration is refused under CI, and it rewrites the shared JSON file per case, so run it
     serially (no pytest-xdist)."""
     sh = SHAPES[shape]
-    skip_unless_fits(device, B, sh.num_value_heads)
     case = golden_case_id(shape, B, T, with_state)
     seed = zlib.crc32(f"golden-{case}".encode())
     x = make_inputs(B, T, sh.num_key_heads, sh.num_value_heads, K, V, seed=seed, with_state=with_state)
