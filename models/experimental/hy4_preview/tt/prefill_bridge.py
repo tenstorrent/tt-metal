@@ -339,6 +339,47 @@ def l1_small(mesh_device) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------
+def build_settings():
+    """``with build_settings():`` around a stack's build. The stack has no arguments for some of what a build decides
+    and reads it from the PROCESS while it is built: os.environ (the layout's name, the weight cache's root, the
+    longest sequence, and the MTP level's two switches PREFILL_MTP_BLOCK_KV_ONLY / PREFILL_MTP_PROVIDED_ONLY: a level
+    that only fills its cache slots, no LM head) and the layout table (``PrefillBridge(layout=)`` clears the chosen
+    layout's declared blockers). ``PrefillBridge._build`` sets them; this puts every one of them back as it was when
+    the build is over, also when it fails: a stack built later in the same process, by a bridge or by anything
+    else, starts from the process's own settings and not from the last bridge's.
+    Every reader runs inside the build (the adapter's methods; TtPrefillRuntime's and TtPrefillTransformer's
+    constructors; the weight cache's completeness check): a built stack keeps what it read in its own objects (its
+    config, ``lm_head is None``), so nothing it does afterwards depends on these settings."""
+    import contextlib
+
+    from models.demos.deepseek_v3_d_p.tt.hy4 import layout as hy4_layout
+
+    names = (
+        hy4_layout.LAYOUT_ENV,
+        "PREFILL_TTNN_CACHE",
+        "PREFILL_MAX_SEQ_LEN",
+        "PREFILL_MTP_BLOCK_KV_ONLY",
+        "PREFILL_MTP_PROVIDED_ONLY",
+    )
+
+    @contextlib.contextmanager
+    def scoped():
+        env = {name: os.environ.get(name) for name in names}
+        layouts = dict(hy4_layout.HY4_PREFILL_LAYOUTS)
+        try:
+            yield
+        finally:
+            for name, value in env.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+            hy4_layout.HY4_PREFILL_LAYOUTS.clear()
+            hy4_layout.HY4_PREFILL_LAYOUTS.update(layouts)
+
+    return scoped()
+
+
 class WeightMemo:
     """One set of the stack's weights under several stacks (a second one built for another chunk length): while
     ``active()``, every ``ttnn.as_tensor(..., cache_file_name=)`` on a device is answered from the tensors an earlier
@@ -434,8 +475,9 @@ class PrefillBridge:
     caller records the capture later with ``runtime.capture_trace(kv_caches)``; a pass is then a replay.
     ``layout``: the stack's layout by name (PREFILL_HY4_LAYOUT) instead of this module's PREFILL_LAYOUT. "tp32"
     still declares one blocker there, the vocab-sharded embedding (#65892); it is about where the embedding table
-    lives (the stack shards it over the hidden meanwhile), not about whether the trunk runs, and is cleared for this
-    process the way the stack's own tests clear it.
+    lives (the stack shards it over the hidden meanwhile), not about whether the trunk runs, and is cleared while
+    this stack is built (``build_settings`` puts the table back behind the build; with a layout that declares no
+    blocker there is nothing to clear).
     ``mtp_levels`` (0 | 1; off by default): the stack's OWN MTP level behind its trunk
     (PrefillRunParams(mtp_levels=1)): one more layer slot of the KVPE cache a user (slot ``num_layers``: the MTP
     layer's latent row of every prompt position, what the drafter's layer reads behind a prefilled prompt) and one
@@ -553,7 +595,8 @@ class PrefillBridge:
         return swapped()
 
     def build(self):
-        with self.ccl():
+        # (what the build sets for the whole process is put back behind it: build_settings)
+        with self.ccl(), build_settings():
             return self._build()
 
     def capture(self):
@@ -595,6 +638,7 @@ class PrefillBridge:
         # (the caches' slots: the trunk's layers, then the MTP level's: a full-indexer layer of its own)
         self.cache_indexer_types = self.indexer_types + ("full",) * self.mtp_levels
         if self.mtp_levels:
+            # (for this build only: build() runs it inside build_settings)
             os.environ["PREFILL_MTP_BLOCK_KV_ONLY"] = "1"
             os.environ["PREFILL_MTP_PROVIDED_ONLY"] = "1"
             if self.num_layers < int(hf_config.num_hidden_layers):
