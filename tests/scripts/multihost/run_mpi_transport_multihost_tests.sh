@@ -57,22 +57,30 @@ cleanup() {
 trap cleanup EXIT
 
 # The Open MPI a transport runs on: TT_RUN_ROCE_HOME's for roce, else PATH's (as transport_common.py).
-# tt-run's own Open MPI (the install mpirun-ulfm resolves into, as get_mpi_launcher finds it), else PATH's
-ulfm_dir=$(command -v mpirun-ulfm >/dev/null && dirname "$(readlink -f "$(command -v mpirun-ulfm)")")
-mpi_bin() {
-  if [ "$1" = roce ] && [ -n "${TT_RUN_ROCE_HOME:-}" ]; then echo "$TT_RUN_ROCE_HOME/ompi-ucx/bin/$2"
-  elif [ -n "$ulfm_dir" ] && [ -x "$ulfm_dir/$2" ]; then echo "$ulfm_dir/$2"
-  else command -v "$2"; fi
+# The Open MPI a transport runs on: TT_RUN_ROCE_HOME's for roce, else tt-run's own (the install mpirun-ulfm resolves
+# into, as get_mpi_launcher finds it), else the mpirun on PATH. Every tool comes from that launcher's directory, and its
+# libdir goes first for the probe and the ranks: an Open MPI 4 and 5 both name their library libmpi.so.40, so a probe
+# that loads the other one dies in MPI_Init.
+mpi_dir() {
+  if [ "$1" = roce ] && [ -n "${TT_RUN_ROCE_HOME:-}" ]; then echo "$TT_RUN_ROCE_HOME/ompi-ucx/bin"
+  elif command -v mpirun-ulfm >/dev/null; then dirname "$(readlink -f "$(command -v mpirun-ulfm)")"
+  else dirname "$(readlink -f "$(command -v mpirun)")"; fi
 }
-mpi_ld() { if [ "$1" = roce ] && [ -n "${TT_RUN_ROCE_HOME:-}" ]; then echo "$TT_RUN_ROCE_HOME/ucx/lib:$TT_RUN_ROCE_HOME/ompi-ucx/lib:${LD_LIBRARY_PATH:-}"; else echo "${LD_LIBRARY_PATH:-}"; fi; }
+mpi_bin() { echo "$(mpi_dir "$1")/$2"; }
+mpi_libdir() { "$(mpi_bin "$1" ompi_info)" --parsable --path libdir 2>/dev/null | sed -n 's/^path:libdir://p'; }
+mpi_ld() {
+  local ld; ld="$(mpi_libdir "$1"):${LD_LIBRARY_PATH:-}"
+  if [ "$1" = roce ] && [ -n "${TT_RUN_ROCE_HOME:-}" ]; then ld="$TT_RUN_ROCE_HOME/ucx/lib:$ld"; fi
+  echo "$ld"
+}
 unavailable() {  # why the hosts cannot run the transport (nothing when they can)
   [ "$1" = roce ] || return 0
-  LD_LIBRARY_PATH=$(mpi_ld roce) "$(mpi_bin roce ompi_info)" --parsable 2>/dev/null | grep -q "mca:pml:ucx:" \
-    || { echo "$(mpi_bin roce mpirun) has no UCX PML (set TT_RUN_ROCE_HOME to one that has)"; return; }
   for h in $host_list; do
     remote_sh "$h" "ls /dev/infiniband/uverbs* >/dev/null 2>&1 && grep -qs ACTIVE /sys/class/infiniband/*/ports/*/state" 2>/dev/null \
       || { echo "no RDMA verbs device with an ACTIVE port on $h"; return; }
   done
+  LD_LIBRARY_PATH=$(mpi_ld roce) "$(mpi_bin roce ompi_info)" --parsable 2>/dev/null | grep -q "mca:pml:ucx:" \
+    || echo "$(mpi_bin roce mpirun) has no UCX PML (set TT_RUN_ROCE_HOME to one that has)"
 }
 raw_line() {
   case "$1" in
@@ -96,7 +104,7 @@ for transport in $transports; do
   echo "--- $transport, layer 1: raw mpirun across $num_hosts hosts"
   probe="$work/$transport/mpi_transport_probe"
   mkdir -p "$(dirname "$probe")"
-  LD_LIBRARY_PATH=$(mpi_ld "$transport") "$(mpi_bin "$transport" mpicxx)" -O2 -o "$probe" "$here/mpi_transport_probe.cpp" \
+  LD_LIBRARY_PATH=$(mpi_ld "$transport") "$(mpi_bin "$transport" mpicxx)" -O2 -Wl,-rpath,"$(mpi_libdir "$transport")" -o "$probe" "$here/mpi_transport_probe.cpp" \
     || { echo "::error::the probe did not compile"; exit 1; }
   # a probe built here may not load on a host (an older glibc there): that host builds its own from the source
   cp "$here/mpi_transport_probe.cpp" "$(dirname "$probe")/"
@@ -104,7 +112,7 @@ for transport in $transports; do
     stage "$h" "$probe" && stage "$h" "$(dirname "$probe")/mpi_transport_probe.cpp" \
       || { echo "::error::could not stage the probe on $h"; exit 1; }
     remote_sh "$h" "ldd '$probe' | grep -q 'not found'" 2>/dev/null \
-      && remote_sh "$h" "LD_LIBRARY_PATH=$(mpi_ld "$transport") $(mpi_bin "$transport" mpicxx) -O2 -o '$probe' '$(dirname "$probe")/mpi_transport_probe.cpp'"
+      && remote_sh "$h" "LD_LIBRARY_PATH=$(mpi_ld "$transport") $(mpi_bin "$transport" mpicxx) -O2 -Wl,-rpath,$(mpi_libdir "$transport") -o '$probe' '$(dirname "$probe")/mpi_transport_probe.cpp'"
   done
   slots=$(for h in $host_list; do printf '%s:1,' "$h"; done); slots=${slots%,}
   log="$work/raw_$transport.log"

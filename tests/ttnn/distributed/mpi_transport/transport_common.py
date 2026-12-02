@@ -55,22 +55,29 @@ def raw_line(transport: str) -> list:
 
 
 def mpi_bin(transport: str, name: str) -> str:
-    """mpirun / mpicxx / ompi_info of the Open MPI this transport runs on: TT_RUN_ROCE_HOME's for roce, else tt-run's
-    own (the install mpirun-ulfm resolves into, as get_mpi_launcher finds it), else PATH's."""
+    """mpirun / mpicxx / ompi_info of the Open MPI this transport runs on, all from one directory: TT_RUN_ROCE_HOME's
+    for roce, else tt-run's own (the install mpirun-ulfm resolves into, as get_mpi_launcher finds it), else the mpirun
+    on PATH's."""
     if transport == "roce" and ROCE_HOME:
         return f"{ROCE_HOME}/ompi-ucx/bin/{name}"
-    ulfm = shutil.which("mpirun-ulfm")
-    if ulfm and (Path(ulfm).resolve().parent / name).exists():
-        return str(Path(ulfm).resolve().parent / name)
-    return shutil.which(name) or name
+    launcher = shutil.which("mpirun-ulfm") or shutil.which("mpirun") or "mpirun"
+    return str(Path(launcher).resolve().parent / name)
+
+
+@lru_cache(maxsize=None)
+def mpi_libdir(transport: str) -> str:
+    out = subprocess.run(
+        [mpi_bin(transport, "ompi_info"), "--parsable", "--path", "libdir"], capture_output=True, text=True
+    )
+    return next((l.split(":", 2)[2] for l in out.stdout.splitlines() if l.startswith("path:libdir:")), "")
 
 
 def mpi_env(transport: str) -> dict:
-    """The environment for that Open MPI: TT_RUN_ROCE_HOME's libraries first (its binaries would otherwise load the
-    host's Open MPI)."""
+    """The environment for that Open MPI: its libraries first. An Open MPI 4 and 5 both name their library
+    libmpi.so.40, so a rank that loads the other one dies in MPI_Init."""
     env = dict(os.environ)
-    if transport == "roce" and ROCE_HOME:
-        env["LD_LIBRARY_PATH"] = f"{ROCE_HOME}/ucx/lib:{ROCE_HOME}/ompi-ucx/lib:{env.get('LD_LIBRARY_PATH', '')}"
+    first = [f"{ROCE_HOME}/ucx/lib"] if transport == "roce" and ROCE_HOME else []
+    env["LD_LIBRARY_PATH"] = ":".join([*first, mpi_libdir(transport), env.get("LD_LIBRARY_PATH", "")])
     return env
 
 
@@ -95,7 +102,14 @@ def raw_probe(transport: str) -> str:
     """mpi_transport_probe.cpp compiled with that Open MPI's mpicxx."""
     out = Path(tempfile.mkdtemp(prefix="mpi_transport_")) / "mpi_transport_probe"
     subprocess.run(
-        [mpi_bin(transport, "mpicxx"), "-O2", "-o", str(out), str(HERE / "mpi_transport_probe.cpp")],
+        [
+            mpi_bin(transport, "mpicxx"),
+            "-O2",
+            f"-Wl,-rpath,{mpi_libdir(transport)}",
+            "-o",
+            str(out),
+            str(HERE / "mpi_transport_probe.cpp"),
+        ],
         check=True,
         env=mpi_env(transport),
     )
@@ -105,9 +119,7 @@ def raw_probe(transport: str) -> str:
 def raw_cmd(transport: str, np: int = 3) -> list:
     """mpirun <transport line> -np N <probe>: the raw layer, no tt-run and no rank wrapper."""
     cmd = [mpi_bin(transport, "mpirun"), *raw_line(transport), "-np", str(np), *local_host(np), "--bind-to", "none"]
-    if transport == "roce" and ROCE_HOME:
-        cmd += ["-x", "LD_LIBRARY_PATH"]
-    return cmd + ["--allow-run-as-root", "--tag-output", raw_probe(transport)]
+    return cmd + ["-x", "LD_LIBRARY_PATH", "--allow-run-as-root", "--tag-output", raw_probe(transport)]
 
 
 def ttrun_cmd(transport: str) -> list:
