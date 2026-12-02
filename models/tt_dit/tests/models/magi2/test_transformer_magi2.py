@@ -428,15 +428,16 @@ def test_eltwise_kernels(mesh_device):
     def host(t):
         return tensor.to_torch(t, mesh_axes=sp_axes).float()
 
-    def compare(name, fn):
-        lm.ELTWISE["on"] = False
+    def compare(name, fn, flag=None):
+        flag = lm.ELTWISE if flag is None else flag
+        flag["on"] = False
         ref = host(fn())
-        lm.ELTWISE["on"] = True
+        flag["on"] = True
         got = host(fn())
-        assert lm.ELTWISE["on"], f"{name}: the kernel fell back to the ttnn ops"
+        assert flag["on"], f"{name}: the kernel fell back to the ttnn ops"
         times = {}
         for on in (True, False):
-            lm.ELTWISE["on"] = on
+            flag["on"] = on
             fn()
             ttnn.synchronize_device(mesh_device)
             t0 = time.time()
@@ -444,7 +445,7 @@ def test_eltwise_kernels(mesh_device):
                 fn()
             ttnn.synchronize_device(mesh_device)
             times["kernel" if on else "ttnn"] = round((time.time() - t0) * 100, 3)
-        lm.ELTWISE["on"] = True
+        flag["on"] = True
         bits_differ = (got.view(torch.int32) != ref.view(torch.int32)).sum().item()
         res = dict(equal=bits_differ == 0, bits_differ=bits_differ, value_equal=bool((got == ref).all()),
                    max_diff=float((got - ref).abs().max()), ms=times)  # fmt: skip
@@ -482,6 +483,10 @@ def test_eltwise_kernels(mesh_device):
         ref = host(ttnn.concat([ttnn.multiply(x, mb) for mb in tok.masks.bf16], dim=-1))
         results[f"kcat_input[{width}]"] = dict(value_equal=bool((got == ref).all()))
         logger.info(f"ELTWISE kcat_input[{width}]: {results[f'kcat_input[{width}]']}")
+    # RoPE apply (q / k after the fp32 norm): x fp32 [1, 6, R, 128] on the test geometry's tables
+    xr = tensor.from_torch(torch.randn(1, 6, tok.padded, tm.HEAD_DIM, generator=gen) * 3, device=mesh_device,
+                           dtype=ttnn.float32, mesh_axes=sp_axes)  # fmt: skip
+    results["rope"] = compare("rope", lambda: tok.rope.apply(xr, dtype=ttnn.bfloat16), flag=ek.ROPE)
     logger.info(f"ELTWISE RESULTS {results}")
     for name, r in results.items():
         assert r["value_equal"], (name, r)  # bitwise too except possibly the sign of zeros on padding rows

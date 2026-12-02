@@ -133,6 +133,62 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
     return ttnn.generic_op(io, program)
 
 
+RP_IN, RP_OUT = 0, 16
+# PartialRope.apply (bf16 out) as one generic_op; MAGI2_ROPE_KERNEL=0 for the ttnn ops; toggled by tests.
+ROPE = {"on": os.environ.get("MAGI2_ROPE_KERNEL", "1") != "0"}
+
+
+def rope_apply(x: ttnn.Tensor, rot: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
+    """round(x * cos + rot * sin) to bf16 with the fp32 arithmetic of PartialRope.apply's ttnn ops: x / rot fp32
+    [..., R, D] (rot = x @ the rotation), cos / sin fp32 [1, 1, Rt, D] (row t of x uses table row t mod Rt)."""
+    for name, t in (("x", x), ("rot", rot), ("cos", cos), ("sin", sin)):
+        _interleaved(name, t, ttnn.float32)
+    D = x.padded_shape[-1]
+    assert D == x.shape[-1] and D % TILE == 0 and list(rot.padded_shape) == list(x.padded_shape), x.padded_shape
+    assert cos.padded_shape[-1] == D and list(sin.padded_shape) == list(cos.padded_shape), cos.padded_shape
+    rows, rtm = _rows(x), _rows(cos) // TILE
+    assert rows % TILE == 0 and (rows // TILE) % rtm == 0, (rows, rtm)
+    device = x.device()
+    out = ttnn.allocate_tensor_on_device(x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, x.memory_config())
+    io = [x, rot, cos, sin, out]
+    key = ("rope", id(device), rows // TILE, D // TILE, rtm) + tuple(t.memory_config().buffer_type for t in io)
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        ct = D // TILE
+        total = (rows // TILE) * ct
+        _, cores = _plan(total, grid)
+        wd = _work_defines(total, grid)
+        cbs = [_cb(cores, RP_IN, 8, ttnn.float32, F32_TILE), _cb(cores, RP_OUT, 2, ttnn.bfloat16, BF16_TILE)]
+        reader_ct = [RP_IN, ct, rtm]
+        for t in (x, rot, cos, sin):
+            reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        writer_ct = [RP_OUT, 1, ct] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+        compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[RP_IN] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        compute_cfg.unpack_to_dest_mode = modes
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_rope.cpp"), core_ranges=cores,
+                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
+                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_rope.cpp"), core_ranges=cores,
+                                  compile_time_args=[RP_IN, RP_OUT], runtime_args=ttnn.RuntimeArgs(),
+                                  config=compute_cfg, defines=wd),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686306 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    kernels[0].common_runtime_args = [t.buffer_address() for t in (x, rot, cos, sin)]
+    kernels[1].common_runtime_args = [out.buffer_address()]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    return ttnn.generic_op(io, program)
+
+
 def mask_kcat(x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
     """x [1, 1, R, C] bf16, masks: M fp32 [1, 1, R, 1] 0/1 row masks -> [1, 1, R, M * C] bf16 (block k = x on the
     rows of modality k, zeros elsewhere), x's memory config."""
