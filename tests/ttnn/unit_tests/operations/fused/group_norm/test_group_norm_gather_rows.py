@@ -130,19 +130,11 @@ def _plan_for(device, shape, G, dtype, aff_dtype, *, n_affine=2):
     return p["exact_moments"], p["gather_rows"], p["W"]
 
 
-def test_gather_rows_choice(device, expect_error):
+def test_gather_rows_choice(device):
     for shape, G in [((1, 1, 32, 128), 4), ((1, 1, 4096, 320), 32), ((2, 1, 1024, 640), 32)]:
         assert _plan_for(device, shape, G, F32, F32)[:2] == (True, 2), shape
-    wormhole = device.arch() == ttnn.device.Arch.WORMHOLE_B0
-    wide_b8 = ((2, 1, 1024, 2048), 4) if wormhole else ((2, 1, 1024, 2080), 4)
-    for shape, G, dtype in [((1, 1, 4096, 320), 32, BF16), (*wide_b8, B8)]:
+    for shape, G, dtype in [((1, 1, 4096, 320), 32, BF16), ((2, 1, 1024, 2080), 4, B8)]:
         assert _plan_for(device, shape, G, dtype, dtype)[:2] == (False, 1), shape
-    if wormhole:
-        # Wormhole's smaller L1 leaves no column-slice plan for 65+ channel tiles on one core: the op refuses.
-        for shape, G in [((2, 1, 1024, 2080), 4), ((2, 1, 4096, 2112), 1)]:
-            with expect_error(NotImplementedError, r"no feasible column-slice count"):
-                _plan_for(device, shape, G, B8, B8)
-        return
     assert _plan_for(device, (2, 1, 4096, 2112), 1, B8, B8) == (False, 1, 66)
 
 

@@ -108,6 +108,7 @@ nb::dict plan_group_norm(
     out["pilot_cols"] = plan.pilot_cols;
     out["gather_rows"] = plan.gather_rows;
     out["exact_moments"] = plan.exact_moments;
+    out["in_depth"] = plan.in_depth;
     return out;
 }
 

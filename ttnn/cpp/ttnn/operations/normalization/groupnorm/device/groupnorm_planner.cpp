@@ -73,8 +73,8 @@ int64_t gn_staging_bytes(
     return tt::round_up(std::max(pilot, affine), L1_BANK_ALIGN);
 }
 
-int64_t gn_input_ring_pages(int64_t T, int64_t K_alloc, bool stream, bool is_rm) {
-    return (K_alloc * T) + (static_cast<int64_t>(stream) * (is_rm ? 1 : D_IN) * T);
+int64_t gn_input_ring_pages(int64_t T, int64_t K_alloc, bool stream, bool is_rm, int64_t in_depth) {
+    return (K_alloc * T) + (static_cast<int64_t>(stream) * (is_rm ? 1 : in_depth) * T);
 }
 
 struct Footprint {
@@ -85,6 +85,7 @@ struct Footprint {
     int64_t ring_pages = -1;  // -1: the input ring
     int64_t stage_pages = 0;
     int64_t NU = 1, NSEG = 1, pilot_cols = 1;
+    int64_t in_depth = D_IN;
 };
 
 int64_t footprint_bytes(const Footprint& f, const Formats& fmt) {
@@ -98,7 +99,7 @@ int64_t footprint_bytes(const Footprint& f, const Formats& fmt) {
     } else if (f.ring_pages >= 0) {
         ring = f.ring_pages;
     } else {
-        ring = gn_input_ring_pages(f.T, f.K_alloc, f.stream, f.is_rm);
+        ring = gn_input_ring_pages(f.T, f.K_alloc, f.stream, f.is_rm, f.in_depth);
     }
     const int64_t in_pages = ((f.is_rm && !f.sharded) ? D_RM * f.T : 0) + ring + f.stage_pages;
     const int64_t bf16_pages = 1 + (2 * f.W);
@@ -123,7 +124,7 @@ struct GxCandidate {
 struct InterleavedGeom {
     int64_t N, Ht, Wt, S, span_tiles, gps, P;
     bool is_rm, has_gamma, has_beta;
-    int64_t l1_budget, gather_rows;
+    int64_t l1_budget, gather_rows, in_depth;
 };
 
 std::optional<GxCandidate> evaluate_gx(int64_t gx, const InterleavedGeom& g, int64_t chunk_target, const Formats& fmt) {
@@ -151,6 +152,7 @@ std::optional<GxCandidate> evaluate_gx(int64_t gx, const InterleavedGeom& g, int
     f.is_rm = g.is_rm;
     f.has_gamma = g.has_gamma;
     f.has_beta = g.has_beta;
+    f.in_depth = g.in_depth;
     c.f_fixed = footprint_bytes(f, fmt);
     if (c.f_fixed > g.l1_budget) {
         return std::nullopt;
@@ -186,7 +188,7 @@ std::optional<GxCandidate> choose_gx(const InterleavedGeom& g, int64_t chunk_tar
     return best;
 }
 
-Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows) {
+Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows, int64_t in_depth) {
     const auto& fmt = in.fmt;
     const int64_t N = in.N, HW = in.HW, C = in.C, G = in.G;
     TT_FATAL(HW > 0 && C > 0 && N > 0, "group_norm: empty input (N={}, HW={}, C={})", N, HW, C);
@@ -209,7 +211,7 @@ Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows) {
         }
     }
     const InterleavedGeom g{
-        N, Ht, Wt, S, span_tiles, gps, P, in.is_rm, in.has_gamma, in.has_beta, l1_budget, gather_rows};
+        N, Ht, Wt, S, span_tiles, gps, P, in.is_rm, in.has_gamma, in.has_beta, l1_budget, gather_rows, in_depth};
     auto best = choose_gx(g, chunk_target, fmt);
     while (!best.has_value() && chunk_target > 1) {
         chunk_target /= 2;
@@ -235,6 +237,7 @@ Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows) {
     f.is_rm = in.is_rm;
     f.has_gamma = in.has_gamma;
     f.has_beta = in.has_beta;
+    f.in_depth = in_depth;
     const int64_t f_resident = footprint_bytes(f, fmt);
     if (gn_floor_div(l1_budget - f_resident, chunk_bytes) >= B_max) {
         K_max = std::max(K_max, B_max);
@@ -287,6 +290,7 @@ Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows) {
     p.out_l1 = in.out_l1;
     p.fmt = fmt;
     p.gather_rows = static_cast<uint32_t>(gather_rows);
+    p.in_depth = static_cast<uint32_t>(in_depth);
     return p;
 }
 
@@ -657,12 +661,12 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows) {
     return p;
 }
 
-Plan plan_for(const PlanInputs& in, int64_t gather_rows) {
+Plan plan_for(const PlanInputs& in, int64_t gather_rows, int64_t in_depth) {
     if (in.sharded) {
         TT_FATAL(!in.out_l1, "group_norm: a sharded input's output keeps the input's shard spec");
         return plan_sharded(in, gather_rows);
     }
-    return plan_interleaved(in, gather_rows);
+    return plan_interleaved(in, gather_rows, in_depth);
 }
 
 Plan solve_uncached(const PlanInputs& in) {
@@ -670,14 +674,23 @@ Plan solve_uncached(const PlanInputs& in) {
     // to 1 row when the pair does not fit.
     const bool exact = in.fmt.in_dtype == DataType::FLOAT32;
     const std::vector<int64_t> choices = exact ? std::vector<int64_t>{2, 1} : std::vector<int64_t>{1};
-    for (size_t i = 0; i < choices.size(); ++i) {
-        try {
-            Plan p = plan_for(in, choices[i]);
-            p.exact_moments = exact;
-            return p;
-        } catch (const PlanNotImplemented&) {
-            if (i + 1 == choices.size()) {
-                throw;
+    // A TILE interleaved slice is never split below its span of whole groups, so a wide span (G = 2, C = 1760: one
+    // 55-tile slice) can miss L1 at the minimum chunk with a double-buffered input stream. A single stream chunk
+    // still runs: the ring is a FIFO the reader fills only as compute frees it, so it just stops overlapping the
+    // DRAM read with compute. It is tried after every gather-rows choice at D_IN, so any shape that plans at D_IN
+    // keeps that plan. RM streams through cb_input_rm (one ring chunk already) and a TILE shard has no ring.
+    const std::vector<int64_t> depths =
+        (in.sharded || in.is_rm) ? std::vector<int64_t>{D_IN} : std::vector<int64_t>{D_IN, D_IN_MIN};
+    for (size_t d = 0; d < depths.size(); ++d) {
+        for (size_t i = 0; i < choices.size(); ++i) {
+            try {
+                Plan p = plan_for(in, choices[i], depths[d]);
+                p.exact_moments = exact;
+                return p;
+            } catch (const PlanNotImplemented&) {
+                if (d + 1 == depths.size() && i + 1 == choices.size()) {
+                    throw;
+                }
             }
         }
     }
@@ -915,7 +928,7 @@ uint32_t input_ring_pages(const Plan& plan) {
     if (plan.ring_pages != 0) {
         return plan.ring_pages;
     }
-    return static_cast<uint32_t>(gn_input_ring_pages(plan.T, plan.K_alloc, plan.stream, plan.is_rm));
+    return static_cast<uint32_t>(gn_input_ring_pages(plan.T, plan.K_alloc, plan.stream, plan.is_rm, plan.in_depth));
 }
 
 }  // namespace ttnn::operations::normalization::group_norm::planner
