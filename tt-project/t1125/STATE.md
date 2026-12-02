@@ -1,4 +1,33 @@
-# Task 1125 STATE (written 23:22 PST 12-01)
+# Task 1125 STATE (written 03:52 PST 12-02; the text under "Earlier state" is history)
+
+Running again under the user's message 2377 (01:00 PST 12-02). Run folder: tt-project/state/runs/4134.
+
+## Done
+- Loader compare, CPU: v1t (02:36 PST) and v1n (03:23 PST): 531 of 531 tensors bit-equal on both loaders, curve lookup
+  equal, no PDD head bank; one difference, rope.inv_freq (ComfyUI takes the file's bf16-rounded values, ours exact
+  fp32, at most 0.37%). Records: /home/smarton/fasth3/data/t1125/loadercmp{,-v1n}/loader-compare.json.
+- RULE.txt: the R2 addition (02:49 PST) and the part (c) rule (03:25 PST). DIFF.txt: loader results and the code read.
+
+## Running (detached; pids are of this run)
+- `r2chain` (r2chain.sh): the ComfyUI CPU reference, one fp32 process at a time under the host memory rule. Hedgehog
+  (ref/ex4-s44) on forward 2 since 03:23 PST, 17-24 min a forward, ends about 05:30-06:15 PST; then the text clip
+  (ref/text-c4), about 2.4 h more. Decisions: /home/smarton/fasth3/data/t1125/ref/chain.log.
+- `twr` (chain1125.sh twr v1t.r ...): the six device twins at 448x256 (arms c, e, l for text c4 seed 42 and hedgehog
+  ex4 seed 44). Broker job 141, submitted 03:17 PST. Results: /home/smarton/fasth3/data/t1125/out/v1t.r/.
+- `pc` (pc1125.sh): after twr ends, chain pv (ErosMax at 8 and 6 forwards: arms t, e; the card arm k at 8) and chain
+  pm (Mystic 0.25 at 8: e, k, t if time allows). Results: out/v1t/, out/m025/.
+- `aft-twr`, `aft-ref` (after1125.sh): when twr ends / when ref/ex4-s44/done.json exists, cmp1125.py and look1124.py
+  write /home/smarton/fasth3/private/turbo-sampler/reference/{cmp-twr.txt,look-twr.txt,cmp-ref.txt,look-ref.txt}.
+
+## Next
+1. Read reference/cmp-twr.txt (forward 1 of arm c against x0-0 is the first number) and look-twr.txt; notify.
+2. When the hedgehog reference has frames: look-ref.txt (softness, darkening of the opening frames) beside the
+   front-door numbers (/home/smarton/chat-run/hf/page/method-hh.txt); notify. Then the sheet under reference/.
+3. Proof arms: crops first, then numbers, by RULE.txt part (c). Only if "full attention is cleaner" holds: the small
+   commit that takes the low-step file out of the tree's sparse-attention table (model: 81d383b479ef), on a branch
+   from origin/ltx-rt, with its test, checks, device run, landing and the note to sulphur.
+
+## Earlier state
 
 Held by the user's stop of 22:50 PST 12-01 (message id 2334): "Stop using sulphur/eros/mystic!! Get the lightx2v and
 hyperflow to work correctly first before worrying about sulphur and variants!" Nothing here resumes until the user goes
