@@ -1,0 +1,7 @@
+ID=t1125-twr
+TASK=t1125
+CONFIG=t1125-v1t.r
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1125
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1125/run1125.sh 3159993419c835d11bfd3161d1c3a7cc22552e8c v1t.r 570 c4r-r-f8-c-s42,c4r-r-f8-e-s42,c4r-r-f8-l-s42,ex4r-r-f8-c-s44,ex4r-r-f8-e-s44,ex4r-r-f8-l-s44 -

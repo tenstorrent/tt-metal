@@ -15,6 +15,16 @@ the dense flag of every forward, the seconds of each forward and section as the 
 T1125_PLAN is what the job must keep (all kept: the file `done`), T1125_OPT what it adds while the time allows. A clip
 is kept when <name>.json exists (written last); a later job of the label skips kept clips. No in-job mp4.
 Labels: v1t = the served 10Eros-Max Turbo file, m025 = Mystic 0.25. Converted weights are read from the cache only.
+
+Reference twins (labels <model>.r and <model>.rd): tokens <c4r|ex4r>-r-f<forwards>-<e|l|c>-s<seed>, 448x256, the shape of
+the ComfyUI reference run of the same case (ref1125.py; c4r = text case c4, 107 frames; ex4r = ex4 with its 448x256 start
+frame, 124 frames). The request's start noise is replaced by the reference's (noise-video.npy, noise-audio.npy mapped to
+our rows) and, for a start-frame job, the condition noise by ComfyUI's (randn at the rows' shape, seeded with the seed).
+  arm c  our LCM step with the reference's step noise (stepnoise<i>-video/audio.npy): the same sampler input as ComfyUI
+  arm l  our LCM step with our own step noise; arm e  Euler
+For l and c each forward's host fp32 input rows and model output are kept (<name>.fwd.pt); the start frame's encoded
+rows are kept (<name>.kf.npy). .r = the tree's defaults with the dense request switches; .rd = also accurate matmuls
+(EXACT below; AdaLN tables stay as the tree has them).
 """
 # READY1125
 import dataclasses
@@ -53,6 +63,14 @@ ADAPTER = os.environ.get("T1125_ADAPTER", "")
 ADAPTERS = {}
 MODEL = LABEL.split(".")[0]  # label = model[.variant]: the variant names the job's load-time settings
 TREE = MODEL in ADAPTERS
+VARIANT = LABEL.partition(".")[2]
+TWINS = VARIANT in ("r", "rd")
+REF = Path(os.environ.get("T1125_REF", "/nonexistent"))
+REF_CASES = {"c4r": ("c4", 107, "text-c4", None), "ex4r": ("ex4", 124, "ex4-s44", "T1125_FRAME448")}  # prompt, frames, reference, start frame
+REF_SIZE = (448, 256)
+EXACT = {"MINIMAX_H3_AGMM_MODE": "accurate", "MINIMAX_H3_QKV_MM_FIDELITY": "hifi4", "MINIMAX_H3_FF_UP_MM_FIDELITY": "hifi4",
+         "MINIMAX_H3_SDPA_MM_FIDELITY": "hifi4", "MINIMAX_H3_STEP_CACHE": "0", "H3_VAE_DECODER_MM_FIDELITY": "HiFi4"} if VARIANT == "rd" else {}
+JOB_ENV = {**EXACT, **({"MINIMAX_H3_PROMPT_REUSE": "0"} if TWINS else {})}  # set before the load and on every request
 
 TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096, 38912, 41984, 45312, 48896, 52736, 56832, 61184, 66048)
 LADDER = tuple(sorted(set(TREE_4X8) | set(range(20480, 70000, 2048)) | {76800, 77824, 120320}))
@@ -64,11 +82,13 @@ ARMS = {
     "e": {"env": dict(DENSE), "sinks": None},
     "l": {"env": {**DENSE, "MINIMAX_H3_SAMPLER": "lcm"}, "sinks": None},
     "g": {"env": dict(DENSE), "sinks": None},
+    "c": {"env": {**DENSE, "MINIMAX_H3_SAMPLER": "lcm"}, "sinks": None},
 }
 DMD_T = (0.999, 0.874, 0.749, 0.624, 0.500, 0.375, 0.250, 0.125)  # FastVideo docs/inference/fasth3-distilled.md:110-114
 DMD_SHIFT = (10.0, 3.0)
 FILES = {"v1t": policy.EROS_MAX_V1_TURBO, "m025": policy.EROS_MAX_V1_TURBO_MYSTIC_025}
-DENSE_ARMS = ("e", "l", "g")
+DENSE_ARMS = ("e", "l", "g", "c")
+LCM_ARMS = ("l", "c")
 WIDTH, HEIGHT = 1344, 768
 KEEP = ("packed sequence", "adaLN tables", "program cache misses", "denoise breakdown", "VAE decode profile", "attention: ",
         "anchors=", "keyframe", "prompt encode", "ignored", "T1125", "low-res", "lowres", "LoFi", "fidelity", "hyperflow",
@@ -106,14 +126,34 @@ def _numbers(profile):
     return {k: (round(v, 4) if isinstance(v, float) else v) for k, v in profile.items() if isinstance(v, (int, float, str))}
 
 
+def _sha(x):
+    return hashlib.sha256(x.detach().float().contiguous().numpy().tobytes()).hexdigest()[:16]
+
+
+def _ref_rows(path, stream, patch_size):
+    """A reference latent or noise file in our row layout: video patchified, audio [1, 32, 2, T] as [2*T, 32]."""
+    x = torch.from_numpy(np.load(path)).float()
+    if stream == "video":
+        return pm.patchify_video_latents(x, patch_size)
+    return x[0].permute(1, 2, 0).reshape(-1, x.shape[1])
+
+
 def clip_of(token):
-    m = re.fullmatch(r"(ex1|ex4|ex4i)-(10)-f(\d+)-([elg])-s(\d+)", token)
+    m = re.fullmatch(r"(ex1|ex4|ex4i|c4r|ex4r)-(10|r)-f(\d+)-([elgc])-s(\d+)", token)
     assert m, f"plan token {token!r}"
-    case, dur, forwards, arm, seed = m.group(1), int(m.group(2)), int(m.group(3)), m.group(4), int(m.group(5))
+    case, forwards, arm, seed = m.group(1), int(m.group(3)), m.group(4), int(m.group(5))
     assert arm in ARMS, f"token {token}: no arm {arm!r}"
     assert arm != "g" or forwards == len(DMD_T), f"token {token}: arm g is the 8-forward list"
+    assert (case in REF_CASES) == (m.group(2) == "r") == TWINS, f"token {token}: reference twins run under the .r labels only"
+    assert arm != "c" or TWINS, f"token {token}: arm c needs a reference"
+    if TWINS:
+        prompt, frames, ref, image = REF_CASES[case]
+        return {"name": f"{LABEL}-{token}", "token": token, "case": case, "dur": None, "frames": frames, "forwards": forwards,
+                "mode": arm, "seed": seed, "prompt": prompt, "size": REF_SIZE, "ref": REF / ref,
+                "files": {"image": Path(os.environ[image])} if image else {}}
+    dur = int(m.group(2))
     return {"name": f"{MODEL}-{token}", "token": token, "case": case, "dur": dur, "frames": policy.get_num_frames(dur),
-            "forwards": forwards, "mode": arm, "seed": seed, "prompt": case[:3],
+            "forwards": forwards, "mode": arm, "seed": seed, "prompt": case[:3], "size": (WIDTH, HEIGHT), "ref": None,
             "files": {"image": Path(os.environ["T1125_FRAME"])} if case == "ex4i" else {}}
 
 
@@ -125,6 +165,8 @@ def test_t1125(mesh_device):
     for k in SOL_KEYS:
         assert k not in os.environ, f"{k}={os.environ.get(k)!r}: the job starts with every request switch unset"
     assert bool(ADAPTER) == TREE, (LABEL, ADAPTER)
+    assert VARIANT in ("", "r", "rd"), LABEL
+    os.environ.update(JOB_ENV)
     for k in ("H3_TRANSFORMER_FILE", "H3_TRANSFORMER_LAYOUT", "MINIMAX_H3_LORA_PATH", "MINIMAX_H3_LORA_STRENGTH"):
         assert not TREE or k not in os.environ, f"{k} is set on an adapter label"
     clips = [(clip_of(t), True) for t in PLAN] + [(clip_of(t), False) for t in OPT]
@@ -132,7 +174,13 @@ def test_t1125(mesh_device):
     for c, _ in clips:
         for f in c["files"].values():
             with Image.open(f) as im:
-                assert im.size == (WIDTH, HEIGHT), f"{f}: {im.size}"
+                assert im.size == c["size"], f"{f}: {im.size}"
+        if c["ref"] is not None:
+            need = ["noise-video.npy", "noise-audio.npy"]
+            if c["mode"] == "c":
+                need += [f"stepnoise{i}-{s}.npy" for i in range(c["forwards"] - 1) for s in ("video", "audio")]
+            gone = [n for n in need if not (c["ref"] / n).exists()]
+            assert not gone, f"{c['name']}: the reference {c['ref']} lacks {gone}"
     stopped = []
     switches = {k: v for k, v in sorted(os.environ.items()) if k.startswith(("MINIMAX_H3_", "H3_", "LTX_", "T1125_", "TT_DIT_"))}
 
@@ -161,7 +209,7 @@ def test_t1125(mesh_device):
     pm.cache.load_model = load  # stays for the whole process: a later reload must not write either
 
     common = dict(mesh_device=mesh_device, weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
-                  task="t2va", vae_output_type="yuv420", warmup=False, bucket_ladder=LADDER)
+                  task="t2va", vae_output_type="yuv420", warmup=False, **({} if TWINS else {"bucket_ladder": LADDER}))
     t0 = time.perf_counter()
     if TREE:
         pipeline = MiniMaxH3TurboPipeline.create_pipeline(
@@ -196,6 +244,34 @@ def test_t1125(mesh_device):
     build0, draw0, dense0 = pipeline._build_schedulers, pm.draw_request_latents, pipeline._is_sol_dense_step
     decode0, capture0 = pipeline._decode_video, ttnn.begin_trace_capture
     sampler0, cache0 = pm.sampler, pm._step_cache_threshold
+    kf0 = pipeline._encode_keyframes
+    if TWINS:
+        pipeline._resolve_explicit_canvas = lambda height, width: (height, width)  # 448x256 as asked, as tasks 1110 and 1124
+
+    def encode_kf(vae_, keyframes):
+        out = kf0(vae_, keyframes)
+        if isinstance(out, torch.Tensor):
+            held["keyframe"] = out.detach().float().cpu().clone()
+        return out
+
+    def record_lcm(sched, stream):
+        step0 = sched.lcm_step
+
+        def lcm_step(i, sample, model_output, generator):
+            sigma, sigma_next = float(sched.sigmas[i]), float(sched.sigmas[i + 1])
+            held["fwd"][stream].append({"i": int(i), "sigma": sigma, "sigma_next": sigma_next,
+                                        "sample": sample.detach().float().clone(), "model_output": model_output.detach().float().clone()})
+            if req.get("arm") != "c":
+                return step0(i, sample, model_output, generator)
+            clean = sample + sigma * model_output  # scheduler.lcm_step with the reference's noise in place of its own draw
+            if sigma_next <= 0.0:
+                return clean
+            noise = _ref_rows(held["ref"] / f"stepnoise{int(i)}-{stream}.npy", stream, held["patch_size"]).to(clean.dtype)
+            assert noise.shape == clean.shape, f"step noise {stream} {i}: {tuple(noise.shape)} against rows {tuple(clean.shape)}"
+            req.setdefault("step_noise", []).append(f"{stream}{int(i)}:{_sha(noise)}")
+            return (1.0 - sigma_next) * clean + sigma_next * noise
+
+        return lcm_step
 
     def capture(*args, **kw):
         req.setdefault("trace_captures", []).append(round(time.perf_counter() - clock["t0"], 2))
@@ -210,13 +286,32 @@ def test_t1125(mesh_device):
                 sched.set_timesteps(sigmas=torch.cat([shift_sigmas(base, shift), torch.zeros(1, dtype=torch.float64)]))
         req["video_sigmas"] = [round(float(x), 5) for x in scheduler.sigmas]
         req["audio_sigmas"] = [round(float(x), 5) for x in audio_scheduler.sigmas]
+        if held.get("ref") is not None:
+            req["video_sigmas6"] = [round(float(x), 6) for x in scheduler.sigmas]
+            req["audio_sigmas6"] = [round(float(x), 6) for x in audio_scheduler.sigmas]
+            if req.get("arm") in LCM_ARMS:
+                scheduler.lcm_step, audio_scheduler.lcm_step = record_lcm(scheduler, "video"), record_lcm(audio_scheduler, "audio")
         return scheduler, audio_scheduler
 
     def draw(generator, **kw):
         out = draw0(generator, **kw)
         req.setdefault("noise_sha256", []).append({"video": hashlib.sha256(out[1].float().numpy().tobytes()).hexdigest()[:16],
                                                    "audio": hashlib.sha256(out[2].float().numpy().tobytes()).hexdigest()[:16]})
-        return out
+        ref = held.get("ref")
+        if ref is None or len(req["noise_sha256"]) > 1:  # only the request's first draw is the start noise
+            return out
+        cond, video, audio = out
+        held["patch_size"] = kw["patch_size"]
+        rv, ra = _ref_rows(ref / "noise-video.npy", "video", kw["patch_size"]), _ref_rows(ref / "noise-audio.npy", "audio", kw["patch_size"])
+        note = {"reference": ref.name, "ref_video": _sha(rv), "ref_audio": _sha(ra), "shapes": [list(rv.shape), list(video.shape), list(ra.shape), list(audio.shape)]}
+        req["noise"] = note
+        assert rv.shape == video.shape and ra.shape == audio.shape, f"T1125 the reference's noise does not fit our rows: {note['shapes']}"
+        if isinstance(cond, torch.Tensor) and cond.numel():  # ComfyUI: randn at the condition rows' shape, seeded with the request's seed
+            rc = torch.randn(tuple(cond.shape), generator=torch.Generator("cpu").manual_seed(held["seed"]), dtype=torch.float32)
+            note["condition"] = {"ours": _sha(cond), "comfy": _sha(rc), "shape": list(cond.shape)}
+            cond = rc.to(cond.dtype)
+        note["result"] = "replaced"
+        return cond, rv.to(video.dtype), ra.to(audio.dtype)
 
     def chosen(*args, **kw):
         out = sampler0(*args, **kw)
@@ -242,6 +337,7 @@ def test_t1125(mesh_device):
     pipeline._build_schedulers, pm.draw_request_latents, pipeline._is_sol_dense_step = build, draw, dense_step
     pipeline._decode_video, ttnn.begin_trace_capture = decode, capture
     pm.sampler, pm._step_cache_threshold = chosen, cache_threshold
+    pipeline._encode_keyframes = encode_kf
     compiled, last = set(), {"arm": None}
 
     def out_of_time(name, need):
@@ -269,6 +365,7 @@ def test_t1125(mesh_device):
         for k in SOL_KEYS:
             os.environ.pop(k, None)
         os.environ.update(arm["env"])
+        os.environ.update(JOB_ENV)
         presets0 = policy.SOL_PRESETS
         if arm.get("sinks") is not None:
             policy.SOL_PRESETS = {**presets0, preset: dataclasses.replace(presets0[preset], sinks=bool(arm["sinks"]))}
@@ -276,6 +373,7 @@ def test_t1125(mesh_device):
         req.clear()
         req["arm"] = c["mode"]
         held.clear()
+        held.update(ref=c["ref"], seed=c["seed"], fwd={"video": [], "audio": []})
         vae.last_decode_profile = None
         host = _host()
         error = out = None
@@ -283,7 +381,7 @@ def test_t1125(mesh_device):
         t = clock["t0"] = time.perf_counter()
         try:
             out = pipeline(cases[c["prompt"]]["video_prompt"], seed=c["seed"], on_event=on_event, num_inference_steps=asked,
-                           num_frames=c["frames"], height=HEIGHT, width=WIDTH, **keys)
+                           num_frames=c["frames"], height=c["size"][1], width=c["size"][0], **keys)
         except Exception as e:
             error = e
         finally:
@@ -296,6 +394,7 @@ def test_t1125(mesh_device):
                 lofi = f"unknown: {type(e).__name__}"
             for k in arm["env"]:
                 os.environ.pop(k, None)
+            os.environ.update(JOB_ENV)
             policy.SOL_PRESETS = presets0
         start = marks.get("denoising", [t])[0]
         flags, first = req.get("dense_steps", []), req.get("first_stage", [])
@@ -307,8 +406,8 @@ def test_t1125(mesh_device):
             pattern = "".join("L" if fs else "d" if f else "s" for f, fs in zip(flags[-forwards:], first[-forwards:]))
         rec = {
             "name": name, "token": c["token"], "case": c["case"], "kind": "start frame" if keys else "text", "seconds": c["dur"],
-            "seed": c["seed"], "forwards": forwards, "mode": c["mode"], "arm_env": arm["env"], "arm_sinks": arm.get("sinks"),
-            "size": f"{WIDTH}x{HEIGHT}", "frames": c["frames"], "frame_files": {k: str(f) for k, f in c["files"].items()},
+            "seed": c["seed"], "forwards": forwards, "mode": c["mode"], "arm_env": {**arm["env"], **JOB_ENV}, "arm_sinks": arm.get("sinks"),
+            "size": f"{c['size'][0]}x{c['size'][1]}", "reference": str(c["ref"]) if c["ref"] else None, "frames": c["frames"], "frame_files": {k: str(f) for k, f in c["files"].items()},
             "prompt_sha256": cases[c["prompt"]]["sha256"][:12], "prompt_chars": cases[c["prompt"]]["chars"], "weights": weights,
             "pattern_ran": pattern, "lowres_forwards": n_low, "lowres_latent": low.group(3) if low else None,
             "sol_schedule": str(schedule), "sol_asked": str(asked_schedule), "sol_key": str(getattr(pipeline, "_sol_key", None)),
@@ -324,7 +423,9 @@ def test_t1125(mesh_device):
             (c["mode"] not in DENSE_ARMS or "s" not in pattern, f"a dense arm ran {pattern}"),
             (schedule is None, f"H3_SOL_ATTN=0 but the schedule is {schedule}"),
             (n_low == 0, f"MINIMAX_H3_LOWRES_STEPS=0 but {n_low} low-res forwards ran"),
-            (set(req.get("sampler", [])) == {"lcm" if c["mode"] == "l" else "euler"}, f"sampler {req.get('sampler')}"),
+            (set(req.get("sampler", [])) == {"lcm" if c["mode"] in LCM_ARMS else "euler"}, f"sampler {req.get('sampler')}"),
+            (c["ref"] is None or req.get("noise", {}).get("result") == "replaced", f"start noise {req.get('noise')}"),
+            (c["mode"] != "c" or len(req.get("step_noise", [])) == 2 * (forwards - 1), f"step noise {req.get('step_noise')}"),
             (not any(req.get("step_cache", [])), f"the step cache ran: {req.get('step_cache')}"),
             (len(pattern) == forwards, f"pattern {pattern!r} for {forwards} forwards"),
         ]
@@ -339,6 +440,12 @@ def test_t1125(mesh_device):
             rec["latent_sha256"] = hashlib.sha256(rows.float().numpy().tobytes()).hexdigest()[:16]
             rec["latent_shape"], rec["latent_dtype"] = list(rows.shape), str(rows.dtype)
             np.save(ROOT / f"{name}.lat.npy", rows.float().numpy())  # the rows the decode took: a CPU decode can be set beside the device's
+        if held["fwd"]["video"]:
+            torch.save(held["fwd"], ROOT / f"{name}.fwd.pt")  # host fp32 rows into and the model output of each forward
+            rec["forwards_kept"] = [len(held["fwd"]["video"]), len(held["fwd"]["audio"])]
+        if held.get("keyframe") is not None:
+            np.save(ROOT / f"{name}.kf.npy", held["keyframe"].numpy())
+            rec["keyframe_rows"] = {"shape": list(held["keyframe"].shape), "sha256": _sha(held["keyframe"])}
         rec.update(sampling_rate=int(out.sampling_rate), fps=float(out.fps))
         frames = out.video.numpy() if hasattr(out.video, "numpy") else np.asarray(out.video)
         frames.tofile(ROOT / f"{name}.yuv")
@@ -363,7 +470,9 @@ def test_t1125(mesh_device):
             if (ROOT / f"{name}.json").exists():
                 continue
             shape = (c["case"], c["dur"], c["forwards"])
-            need = 22.0 + c["forwards"] * 2.5 + (50.0 if shape not in compiled else 0.0) + (8.0 if c["mode"] == "l" else 0.0)
+            need = 22.0 + c["forwards"] * 2.5 + (50.0 if shape not in compiled else 0.0) + (8.0 if c["mode"] in LCM_ARMS else 0.0)
+            if TWINS:  # task 1124's clips of this size: 113 s the first of a process, 3-22 s after
+                need = (110.0 if shape not in compiled else 30.0) if compiled else 120.0
             if out_of_time(name, need):
                 break
             render(c)
@@ -376,6 +485,7 @@ def test_t1125(mesh_device):
         pipeline._build_schedulers, pm.draw_request_latents, pipeline._is_sol_dense_step = build0, draw0, dense0
         pipeline._decode_video, ttnn.begin_trace_capture = decode0, capture0
         pm.sampler, pm._step_cache_threshold = sampler0, cache0
+        pipeline._encode_keyframes = kf0
     missing = [c["name"] for c, required in clips if required and not (ROOT / f"{c['name']}.json").exists()]
     if missing:
         (ROOT / "stopped").write_text((stopped[0] if stopped else "not rendered") + f"; missing {', '.join(missing)}\n")

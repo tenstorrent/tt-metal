@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Task 1125, R2: the 10Eros-Max Turbo file rendered by ComfyUI's own loader and sampler on CPU, fp32.
+"""Task 1125, R2: the ErosMax (10Eros-Max) low-step file rendered by ComfyUI's own loader and sampler on CPU, fp32.
 
 Code that is not ours end to end: ComfyUI's loaders, its H3 text encoder, model, sigma shift, scheduler,
 sampler and VAEs. This script only calls the functions the card's workflow nodes call, in the workflow's
-order (H3_Turbo_2Pass_ErosMax_v1_simple_v4b.json, first pass): MiniMaxH3ReferenceToVideo (text only),
-MiniMaxH3SigmaShift 12/3, BasicScheduler simple, KSamplerSelect lcm, BasicGuider, RandomNoise,
-SamplerCustomAdvanced's sample call, LTXVSeparateAVLatent, VAEDecode, VAEDecodeAudio. Left out with a
-reason in the sheet: the workflow's sparse-attention node (a node pack; dense here), its second pass
-(upscaler plus 3 steps) and its quantized files (the fp32 route is asked for).
+order (H3_Turbo_2Pass_ErosMax_v1_simple_v4b.json, first pass): MiniMaxH3ReferenceToVideo (text only) or
+MiniMaxH3ImageToVideo (a start frame, --image), MiniMaxH3SigmaShift 12/3, BasicScheduler simple,
+KSamplerSelect lcm, BasicGuider, RandomNoise, SamplerCustomAdvanced's sample call, LTXVSeparateAVLatent,
+VAEDecode, VAEDecodeAudio. Left out with a reason in the sheet: the workflow's sparse-attention node (a node
+pack; dense here), its second pass (upscaler plus 3 steps) and its quantized files (the fp32 route is asked for).
 
-Passive recorders only: the start noise, the latent before and the clean estimate after each forward, wall
-time a forward. Run with `python -I` from a folder that is not the clone.
+Recorders: the start noise, the latent before and the clean estimate after each forward, wall time a forward.
+Resume: the text conditioning and each forward's output are saved as they are made; a rerun with the same --out
+loads the conditioning and hands the sampler each saved forward output when the forward's input has the saved
+sha256, so the sampler, its sigmas and its noise draws run unchanged and only the missing forwards are computed.
+Run with `python -I` from a folder that is not the clone.
 
 --noise-only draws the start noise and the sampler's per-step noise with ComfyUI's own functions and no
 model, so the device twins can be fed the same numbers.
@@ -31,6 +34,8 @@ ap.add_argument("--te")
 ap.add_argument("--vae")
 ap.add_argument("--audio-vae")
 ap.add_argument("--prompt-file")
+ap.add_argument("--prompt-key", help="--prompt-file is a JSON of cases; take this case's video_prompt")
+ap.add_argument("--image", help="start frame (MiniMaxH3ImageToVideo first_frame); text only without it")
 ap.add_argument("--seed", type=int, default=42)
 ap.add_argument("--width", type=int, default=448)
 ap.add_argument("--height", type=int, default=256)
@@ -82,10 +87,22 @@ def sha(t):
     return hashlib.sha256(t.detach().contiguous().float().numpy().tobytes()).hexdigest()
 
 
+def path(name):
+    return os.path.join(a.out, name)
+
+
 def save(name, t):
     arr = t.detach().float().cpu().numpy()
-    np.save(os.path.join(a.out, name + ".npy"), arr)
+    with open(path(name + ".npy.part"), "wb") as f:
+        np.save(f, arr)
+    os.replace(path(name + ".npy.part"), path(name + ".npy"))
     return f"{name} {tuple(arr.shape)} sha256 {sha(t)[:16]}"
+
+
+def save_json(name, obj):
+    with open(path(name + ".part"), "w") as f:
+        json.dump(obj, f, indent=1)
+    os.replace(path(name + ".part"), path(name))
 
 
 def commit():
@@ -94,9 +111,14 @@ def commit():
     return subprocess.run(["/usr/bin/git", "-C", a.comfy, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 
 
+def load_vae(file):
+    sd, metadata = comfy.utils.load_torch_file(file, return_metadata=True)
+    return comfy.sd.VAE(sd=sd, metadata=metadata)
+
+
 say(f"comfyui {commit()}, torch {torch.__version__}, {a.threads} threads, device {comfy.model_management.get_torch_device()}, "
     f"seed {a.seed}, {a.width}x{a.height}, {a.frames} frames, {a.sampler}/{a.scheduler} {a.steps} steps, "
-    f"shift {a.shift_video}/{a.shift_audio}")
+    f"shift {a.shift_video}/{a.shift_audio}, start frame {a.image}")
 
 latent = h3.EmptyMiniMaxH3LatentAV.execute(a.width, a.height, a.frames).args[0]
 shapes = [tuple(t.shape) for t in latent["samples"].unbind()]
@@ -119,94 +141,149 @@ if a.noise_only:
     say("NOISE1125 ok")
     sys.exit(0)
 
-prompt = open(a.prompt_file).read().strip()
+prompt = open(a.prompt_file).read()
+if a.prompt_key:
+    prompt = json.loads(prompt)[a.prompt_key]["video_prompt"]
+prompt = prompt.strip()
 say(f"prompt sha256 {hashlib.sha256(prompt.encode()).hexdigest()[:16]} ({len(prompt)} chars)")
 
-t = time.time()
-clip = comfy.sd.load_clip([a.te], clip_type=comfy.sd.CLIPType.MINIMAX)
-say(f"text encoder loaded in {time.time() - t:.0f}s")
-t = time.time()
-cond, latent = h3.MiniMaxH3ReferenceToVideo.execute(clip, prompt, a.width, a.height, a.frames).args[:2]
-say(f"text encoded in {time.time() - t:.0f}s: " + save("cond", cond[0][0]))
-del clip
-gc.collect()
-comfy.model_management.unload_all_models()
-comfy.model_management.soft_empty_cache()
+if os.path.exists(path("cond.pt")):
+    kept = torch.load(path("cond.pt"), weights_only=False)
+    cond, latent = kept["cond"], kept["latent"]
+    say("resume: text conditioning loaded from cond.pt, " + f"cond {tuple(cond[0][0].shape)} sha256 {sha(cond[0][0])[:16]}")
+else:
+    t = time.time()
+    clip = comfy.sd.load_clip([a.te], clip_type=comfy.sd.CLIPType.MINIMAX)
+    say(f"text encoder loaded in {time.time() - t:.0f}s")
+    t = time.time()
+    if a.image:
+        from PIL import Image  # noqa: E402
+
+        picture = Image.open(a.image).convert("RGB")
+        first = torch.from_numpy(np.array(picture).astype(np.float32) / 255.0)[None,]
+        say(f"start frame {a.image}: {picture.size[0]}x{picture.size[1]}, sha256 {hashlib.sha256(open(a.image, 'rb').read()).hexdigest()[:16]}")
+        vae = load_vae(a.vae)
+        cond, latent = h3.MiniMaxH3ImageToVideo.execute(clip, vae, prompt, a.width, a.height, a.frames, first_frame=first).args[:2]
+        for index, kf in enumerate(cond[0][1].get("minimax_keyframes", [])):
+            say(f"keyframe {index} at frame {kf.get('resolved_frame_index')}: " + save(f"keyframe{index}-latent", kf["latent"]))
+        del vae
+    else:
+        cond, latent = h3.MiniMaxH3ReferenceToVideo.execute(clip, prompt, a.width, a.height, a.frames).args[:2]
+    say(f"text encoded in {time.time() - t:.0f}s: " + save("cond", cond[0][0]))
+    torch.save({"cond": cond, "latent": latent}, path("cond.pt.part"))
+    os.replace(path("cond.pt.part"), path("cond.pt"))
+    del clip
+    gc.collect()
+    comfy.model_management.unload_all_models()
+    comfy.model_management.soft_empty_cache()
+
+if os.path.exists(path("latent-video.npy")) and os.path.exists(path("latent-audio.npy")):
+    video_latent = torch.from_numpy(np.load(path("latent-video.npy")))
+    audio_latent = torch.from_numpy(np.load(path("latent-audio.npy")))
+    sigmas = torch.from_numpy(np.load(path("sigmas.npy")))
+    seconds = [json.load(open(path(f"forward-{n + 1}.json")))["seconds"] for n in range(a.steps) if os.path.exists(path(f"forward-{n + 1}.json"))]
+    say("resume: sampling already done, latents loaded")
+else:
+    t = time.time()
+    model = comfy.sd.load_diffusion_model(a.unet)
+    say(f"diffusion model loaded in {time.time() - t:.0f}s: {type(model.model).__name__} / "
+        f"{type(model.model.diffusion_model).__name__}, dtype {model.model.get_dtype()}, "
+        f"manual cast {model.model.manual_cast_dtype}")
+    model = h3.MiniMaxH3SigmaShift.execute(model, a.shift_video, a.shift_audio).args[0]
+    sigmas = cs.BasicScheduler.execute(model, a.scheduler, a.steps, 1.0).args[0]
+    say("sigmas " + json.dumps([round(float(s), 6) for s in sigmas]))
+    np.save(path("sigmas.npy"), sigmas.numpy())
+
+    calls = [0]
+
+    def forward_or_replay(apply_model, args):
+        # One call a forward (no guidance). A saved output is handed back only for the very input it was made from.
+        n = calls[0]
+        calls[0] += 1
+        x = args["input"]
+        key = sha(x)
+        if os.path.exists(path(f"fwd-{n}.npy")) and os.path.exists(path(f"fwd-{n}.json")):
+            kept = json.load(open(path(f"fwd-{n}.json")))
+            if kept["input_sha256"] == key:
+                say(f"resume: forward {n + 1} taken from fwd-{n}.npy (input sha256 {key[:16]} matches)")
+                return torch.from_numpy(np.load(path(f"fwd-{n}.npy"))).to(x.dtype)
+            say(f"resume: fwd-{n}.npy was made from another input ({kept['input_sha256'][:16]}, now {key[:16]}): computed again")
+        t0 = time.time()
+        out = apply_model(x, args["timestep"], **args["c"])
+        took = time.time() - t0
+        line = save(f"fwd-{n}", out)
+        save_json(f"fwd-{n}.json", {"forward": n + 1, "input_sha256": key, "output_sha256": sha(out),
+                                    "timestep": [float(v) for v in args["timestep"].flatten()], "seconds": round(took, 1),
+                                    "utc": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())})
+        say(f"forward {n + 1} computed in {took:.0f}s: {line}")
+        return out
+
+    model.set_model_unet_function_wrapper(forward_or_replay)
+    sampler = cs.KSamplerSelect.execute(a.sampler).args[0]
+    guider = cs.BasicGuider.execute(model, cond).args[0]
+
+    def recorder(step, x0, x, total_steps):
+        # Called after forward `step`: x is the latent that went in, x0 the clean estimate, both packed and
+        # in the sampler's space (audio carried at the video schedule's scale).
+        # With a (video, audio) latent ComfyUI hands both as a nested pair: kept as x-in-<n>-video/-audio and x0-<n>-video/-audio.
+        def parts(name, t):
+            if getattr(t, "is_nested", False):
+                return "; ".join(save(f"{name}-{stream}", part) for stream, part in zip(("video", "audio"), t.unbind()))
+            return save(name, t)
+
+        free = [int(line.split()[1]) // 1048576 for line in open("/proc/meminfo") if line.startswith("MemAvailable")][0]
+        say(f"forward {step + 1}/{total_steps} recorded: " + parts(f"x-in-{step}", x) + "; " + parts(f"x0-{step}", x0) + f"; MemAvailable {free} GB")
+        if not os.path.exists(path(f"forward-{step + 1}.json")):
+            kept = json.load(open(path(f"fwd-{step}.json")))
+            save_json(f"forward-{step + 1}.json", {"forward": step + 1, "of": total_steps, "seconds": kept["seconds"], "utc": kept["utc"]})
+
+    latent_image = comfy.sample.fix_empty_latent_channels(guider.model_patcher, latent["samples"], None, None)
+    say("sampling starts")
+    t = time.time()
+    samples = guider.sample(noise.generate_noise(latent), latent_image, sampler, sigmas, denoise_mask=None,
+                            callback=recorder, disable_pbar=True, seed=noise.seed)
+    samples = samples.to(comfy.model_management.intermediate_device())
+    video_latent, audio_latent = samples.unbind()
+    say(f"sampling done in {time.time() - t:.0f}s: " + save("latent-video", video_latent) + "; " + save("latent-audio", audio_latent))
+    seconds = [json.load(open(path(f"forward-{n + 1}.json")))["seconds"] for n in range(a.steps)]
+    del model, guider
+    gc.collect()
+    comfy.model_management.unload_all_models()
+    comfy.model_management.soft_empty_cache()
 
 t = time.time()
-model = comfy.sd.load_diffusion_model(a.unet)
-say(f"diffusion model loaded in {time.time() - t:.0f}s: {type(model.model).__name__} / "
-    f"{type(model.model.diffusion_model).__name__}, dtype {model.model.get_dtype()}, "
-    f"manual cast {model.model.manual_cast_dtype}")
-model = h3.MiniMaxH3SigmaShift.execute(model, a.shift_video, a.shift_audio).args[0]
-sigmas = cs.BasicScheduler.execute(model, a.scheduler, a.steps, 1.0).args[0]
-say("sigmas " + json.dumps([round(float(s), 6) for s in sigmas]))
-np.save(os.path.join(a.out, "sigmas.npy"), sigmas.numpy())
-sampler = cs.KSamplerSelect.execute(a.sampler).args[0]
-guider = cs.BasicGuider.execute(model, cond).args[0]
-
-marks = [time.time()]
-
-
-def recorder(step, x0, x, total_steps):
-    # Called after forward `step`: x is the latent that went in, x0 the clean estimate, both packed and
-    # in the sampler's space (audio carried at the video schedule's scale).
-    now = time.time()
-    say(f"forward {step + 1}/{total_steps} done in {now - marks[-1]:.0f}s: " + save(f"x-in-{step}", x) + "; " + save(f"x0-{step}", x0))
-    marks.append(now)
-    with open(os.path.join(a.out, f"forward-{step + 1}.json"), "w") as f:
-        json.dump({"forward": step + 1, "of": total_steps, "seconds": round(now - marks[-2], 1), "utc": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}, f)
-
-
-latent_image = comfy.sample.fix_empty_latent_channels(guider.model_patcher, latent["samples"], None, None)
-say("sampling starts")
-marks[0] = time.time()
-samples = guider.sample(noise.generate_noise(latent), latent_image, sampler, sigmas, denoise_mask=None,
-                        callback=recorder, disable_pbar=True, seed=noise.seed)
-samples = samples.to(comfy.model_management.intermediate_device())
-video_latent, audio_latent = samples.unbind()
-say(f"sampling done in {time.time() - marks[0]:.0f}s: " + save("latent-video", video_latent) + "; " + save("latent-audio", audio_latent))
-del model, guider
-gc.collect()
-comfy.model_management.unload_all_models()
-comfy.model_management.soft_empty_cache()
-
-t = time.time()
-sd, metadata = comfy.utils.load_torch_file(a.audio_vae, return_metadata=True)
-audio_vae = comfy.sd.VAE(sd=sd, metadata=metadata)
+audio_vae = load_vae(a.audio_vae)
 audio = vae_decode_audio(audio_vae, {"samples": audio_latent})
 wave_t = audio["waveform"][0].detach().float().cpu()
-np.save(os.path.join(a.out, "audio.npy"), wave_t.numpy())
+np.save(path("audio.npy"), wave_t.numpy())
 import wave  # noqa: E402
 
-with wave.open(os.path.join(a.out, "audio.wav"), "wb") as w:
+with wave.open(path("audio.wav"), "wb") as w:
     w.setnchannels(wave_t.shape[0])
     w.setsampwidth(2)
     w.setframerate(int(audio["sample_rate"]))
     w.writeframes((wave_t.clamp(-1, 1).T.contiguous().numpy() * 32767.0).astype("<i2").tobytes())
 say(f"audio decoded in {time.time() - t:.0f}s: {tuple(wave_t.shape)} at {audio['sample_rate']} Hz")
-del audio_vae, sd
+del audio_vae
 gc.collect()
 
 t = time.time()
-sd, metadata = comfy.utils.load_torch_file(a.vae, return_metadata=True)
-vae = comfy.sd.VAE(sd=sd, metadata=metadata)
+vae = load_vae(a.vae)
 images = vae.decode(video_latent)
 if len(images.shape) == 5:
     images = images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
 say(f"video decoded in {time.time() - t:.0f}s: {tuple(images.shape)}")
 from PIL import Image  # noqa: E402
 
-frames_dir = os.path.join(a.out, "frames")
+frames_dir = path("frames")
 os.makedirs(frames_dir, exist_ok=True)
 for index, frame in enumerate(images):
     Image.fromarray((frame.clamp(0, 1) * 255.0).round().byte().cpu().numpy()).save(os.path.join(frames_dir, f"{index:04d}.png"))
 say(f"{len(images)} lossless frames in {frames_dir}")
-with open(os.path.join(a.out, "done.json"), "w") as f:
-    json.dump({"comfyui": commit(), "torch": torch.__version__, "threads": a.threads, "seed": a.seed, "width": a.width,
-               "height": a.height, "frames_asked": a.frames, "frames": len(images), "sampler": a.sampler,
-               "scheduler": a.scheduler, "steps": a.steps, "shift": [a.shift_video, a.shift_audio],
-               "sigmas": [float(s) for s in sigmas], "seconds_a_forward": [round(b - c, 1) for b, c in zip(marks[1:], marks[:-1])],
-               "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(), "unet": a.unet, "te": a.te, "vae": a.vae,
-               "audio_vae": a.audio_vae}, f, indent=1)
+save_json("done.json", {"comfyui": commit(), "torch": torch.__version__, "threads": a.threads, "seed": a.seed, "width": a.width,
+                        "height": a.height, "frames_asked": a.frames, "frames": len(images), "sampler": a.sampler,
+                        "scheduler": a.scheduler, "steps": a.steps, "shift": [a.shift_video, a.shift_audio],
+                        "sigmas": [float(s) for s in sigmas], "seconds_a_forward": seconds,
+                        "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(), "image": a.image, "unet": a.unet,
+                        "te": a.te, "vae": a.vae, "audio_vae": a.audio_vae})
 say("REF1125 ok")

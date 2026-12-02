@@ -31,7 +31,7 @@ W, H, FPS = 1344, 768, 24
 X264 = "colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv"
 EXPORT = f"-c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p -x264-params {X264}"
 FF, FP = "/usr/bin/ffmpeg", "/usr/bin/ffprobe"
-NAME = re.compile(r"^(v1t|m025)-(ex1|ex4|ex4i)-(10)-f(\d+)-([elg])-s(\d+)$")
+NAME = re.compile(r"^(v1t|m025)(\.rd?)?-(ex1|ex4|ex4i|c4r|ex4r)-(10|r)-f(\d+)-([elgc])-s(\d+)$")  # .r/.rd: twins of the ComfyUI reference, at their own size
 KEEP = ("name", "label", "job", "case", "kind", "seconds", "seed", "forwards", "mode", "arm_env", "arm_sinks", "size", "frames", "prompt_sha256",
         "weights", "pattern_ran", "lowres_forwards", "lowres_latent", "sol_schedule", "sol_asked", "ring_matmul_lofi", "noise_sha256",
         "latent_sha256", "crc32", "audio_sha256", "render_s", "to_denoise_s", "step_s", "sections_s", "warnings", "attention_log", "sampler",
@@ -59,9 +59,10 @@ def crc_file(path):
 
 def export(src, name, rec):
     raw, npy = src / f"{name}.yuv", src / f"{name}.aud.npy"
-    n = int(rec["raw"]["shape"][0])
-    assert rec["raw"]["shape"] == [n, H * 3 // 2, W] and rec["raw"]["dtype"] == "uint8", rec["raw"]
-    assert raw.stat().st_size == n * H * 3 // 2 * W, raw.stat().st_size
+    n, tall, w = (int(v) for v in rec["raw"]["shape"])
+    h = tall * 2 // 3
+    assert rec["raw"]["dtype"] == "uint8" and tall == h * 3 // 2 and ((w, h) == (W, H) or rec.get("reference")), rec["raw"]
+    assert raw.stat().st_size == n * tall * w, raw.stat().st_size
     assert crc_file(raw) == rec["crc32"], "the lossless frames do not match the job's crc32"
     x = np.load(npy, allow_pickle=False).astype(np.float32)
     x = x.T if x.ndim == 2 and x.shape[0] <= 8 else x.reshape(len(x), -1)
@@ -73,13 +74,13 @@ def export(src, name, rec):
         f.setframerate(int(rec["sampling_rate"]))
         f.writeframes(pcm.tobytes())
     clip, tmp = OUT / "clips" / f"{name}.mp4", OUT / "clips" / f".{name}.tmp.mp4"
-    run([FF, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{W}x{H}", "-r", str(FPS), "-i", str(raw), "-i", str(wav),
+    run([FF, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{w}x{h}", "-r", str(FPS), "-i", str(raw), "-i", str(wav),
          "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k", "-ac", "2", *EXPORT.split(), "-threads", "4", str(tmp)])
     p = run([FP, "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=width,height,r_frame_rate,nb_read_frames",
              "-of", "csv=p=0", str(tmp)], capture_output=True, text=True)
-    assert p.stdout.strip().startswith(f"{W},{H},{FPS}/1,{n}"), p.stdout
+    assert p.stdout.strip().startswith(f"{w},{h},{FPS}/1,{n}"), p.stdout
     os.replace(tmp, clip)
-    return clip, [raw, npy, wav]
+    return clip, [wav] if rec.get("reference") else [raw, npy, wav]  # a twin keeps its lossless frames for the reference sheet
 
 
 def export_label(label):

@@ -3,6 +3,8 @@
 # One blx04 broker job of task #1125: one model load, then the plan's clips (drive_t1125.py: tokens
 # <ex1|ex4|ex4i>-10-f<forwards>-<e|l|g>-s<seed>), each kept as lossless yuv420p frames + waveform (export: post1125.py).
 #   label   v1t = the served 10Eros-Max Turbo file, m025 = Mystic 0.25 (/home/sulphur/models/v1/, layout comfy_pruned)
+#           <model>.r / <model>.rd = twins of the ComfyUI reference at 448x256 from its start noise (tokens
+#           <c4r|ex4r>-r-f<forwards>-<e|l|c>-s<seed>; .rd also sets accurate matmuls, in the driver before the load)
 # No Sol, low-res, step-cache, fidelity, sampler or prompt-reuse switch is set at load; an arm sets its own on its
 # request only. Set for every arm alike: MINIMAX_H3_DYNAMIC_LENGTH=0 (serving's worker default), LTX_TRACED=1,
 # MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 (no warm-up runs anyway).
@@ -46,19 +48,20 @@ LEAF=comfy_pruned_$(basename $FILE .safetensors)_$(stat -Lc %s $FILE 2>/dev/null
 E=$TT_DIT_CACHE_DIR/minimax-h3
 LEAF=$E/$LEAF/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
 O=$R/out/$LABEL
-export T1125_ROOT=$O T1125_LABEL=$LABEL T1125_CASES=$R/cases.json T1125_FRAME=$R/frames/ex4-first.png T1125_PLAN=$PLAN T1125_OPT=$OPT
+export T1125_ROOT=$O T1125_LABEL=$LABEL T1125_CASES=$R/cases.json T1125_FRAME=$R/frames/ex4-first.png T1125_PLAN=$PLAN T1125_OPT=$OPT \
+  T1125_FRAME448=$R/frames/ex4-first-448x256.png T1125_REF=$R/ref
 for f in $H3_TRANSFORMER_FILE $T1125_ADAPTER $LEAF $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer \
   $E/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP $E/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de \
   $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32 $E/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1 \
   $E/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44/TP1_0_mesh4x8_fp32_c438824acc5c7 \
-  $T1125_CASES $T1125_FRAME $TT_METAL_CACHE; do
+  $T1125_CASES $T1125_FRAME $T1125_FRAME448 $T1125_REF $TT_METAL_CACHE; do
   [ -e "$f" ] || { echo "T1125_INPUT missing $f"; exit 3; }
 done
 [ -z "$(find $TT_DIT_CACHE_DIR -maxdepth 4 -xtype l 2>/dev/null | head -1)" ] || { echo "T1125_INPUT broken link under $TT_DIT_CACHE_DIR"; exit 3; }
 [ "$BUDGET" != check ] || { echo "T1125 check ok: $LABEL on $SHA, build $BUILD, plan $PLAN, optional ${OPT:-none}, adapter ${T1125_ADAPTER:-none}, file ${H3_TRANSFORMER_FILE:-none}"; exit 0; }
 DRIVER=$D/drive_t1125.py
 if [ "${T1125_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and names, no device opened
-  DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1125_${LABEL}_collect.py
+  DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1125_${LABEL/./}_collect.py
   cp $DRIVER $DRV; rc=0
   (cd $R/tmp && T1125_ROOT=$R/tmp/collect T1125_DEADLINE=0 python -m pytest -c $W/pytest.ini --rootdir=$W -q -p no:cacheprovider --collect-only "$DRV" -k test_t1125) || rc=$?
   rm -f $DRV; exit $rc
@@ -69,7 +72,7 @@ mkdir -p $O/home $R/tmp; cd $O || exit 3
 rm -f $O/stopped $O/done
 export HOME=$O/home T1125_DEADLINE=$((START + BUDGET - 40)) T1125_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
 printf '%s=%s\n' LABEL "$LABEL" SHA "$SHA" left "$left" job "$T1125_JOB" cache "$TT_DIT_CACHE_DIR" plan "$PLAN" opt "$OPT" adapter "$T1125_ADAPTER"
-DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1125_${LABEL}_job.py
+DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1125_${LABEL/./}_job.py
 cp $DRIVER $DRV
 timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
   --timeout=$((left - 15)) "$DRV" -k test_t1125 2>&1 | tee run.last.log | tee -a run.log
