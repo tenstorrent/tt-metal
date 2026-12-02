@@ -1153,8 +1153,9 @@ TEST_F(DriscService, SharedIssueKeepsEveryByte) {
     expect_all_stopped({0, last_bank()});
 }
 
-// A client on every bank maps windows for its first max_windows_per_chip seats only; the rest issue through UMD's
-// shared window, and every seat copies every byte right.
+// A process maps windows for the first max_windows_per_chip seats that issue on a chip, and the rest issue through
+// UMD's shared window: a client on every bank, then a second client on bank 0 past the cap. Every seat copies every
+// byte right.
 TEST_F(DriscService, WindowsAreCappedPerChip) {
     std::optional<Client> client;
     attach(client, all_banks());
@@ -1168,7 +1169,16 @@ TEST_F(DriscService, WindowsAreCappedPerChip) {
             windows += client->seat(bank, noc).has_window() ? 1 : 0;
         }
     }
-    EXPECT_EQ(windows, std::min(2 * device().num_banks(), internal::drisc_service::max_windows_per_chip));
+    std::optional<Client> second;
+    attach(second, {0});
+    Exerciser second_exerciser(device(), *second, 2, 41);
+    for (uint32_t noc = 0; noc < 2; noc++) {
+        const std::string mismatch = second_exerciser.round(0, noc, all_ops[noc], max_round_commands, noc == 1);
+        EXPECT_TRUE(mismatch.empty()) << "second client NoC" << noc << ": " << mismatch;
+        windows += second->seat(0, noc).has_window() ? 1 : 0;
+    }
+    EXPECT_EQ(windows, std::min(2 * device().num_banks() + 2, internal::drisc_service::max_windows_per_chip));
+    second.reset();
     client.reset();
     expect_all_stopped(all_banks());
 }
