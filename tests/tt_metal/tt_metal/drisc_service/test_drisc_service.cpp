@@ -234,12 +234,6 @@ public:
         return finish();
     }
 
-    std::string random_round() {
-        const auto& banks = client_.banks();
-        start_random(banks[below(banks.size())], static_cast<uint32_t>(below(2)));
-        return finish();
-    }
-
 private:
     struct Check {
         bool host;  // the data lands in host memory, at `addr` = host offset; else in DRAM `bank` at `addr`
