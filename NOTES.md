@@ -85,3 +85,20 @@ Full-steps three-leg compare (after job 163), adapter clips and their rows, the 
 references of tasks #1124 and #1135; not started), the final o425 receipt.
 
 o425 progress recorded: 05:03 PST, 05:42 PST; next by 07:42 PST.
+
+## For the final hand-off (not filed yet)
+
+- Follow-ups: (1) HyperFlow merged in the tree onto a single transformer file (its 4 time-embedder targets need the
+  time embedder and AdaLN linears from the base H3 folder; today the pipeline refuses it); (2) a device run of the
+  single-file + adapter path (CPU-tested only; tonight's adapter clips run on the folder copy); (3) the reviewer's
+  note: one merge hook instead of two; (4) the pre-commit hook `check-models-do-not-import-tests` fails on the ltx-rt
+  tip in `models/tt_dit/tools/diffvae_bench.py:756` (an LTX file: held by the LTX stop); (5) the ltx-rt tip pins umd
+  d89e5207, absent from GitHub's tt-umd (sulphur told, note 4b9812b520305488).
+- `self_check`: the two new tests fail on the base's pipeline file (`AttributeError: ... no attribute
+  'merged_targets'` and `... '_transformer'`) and pass on e73131f2687c (`2 passed`).
+- The first tip build ended 128 at 05:16 PST: first error line "fatal: git upload-pack: not our ref
+  d89e520766e98a10016df312200b6d4f3833ed60"; fixed by fetching that commit from sulphur's merge tree clone.
+- Main-leg job 151 ended exit 7 with no clip ("OutOfTime: s3h-alley-10-f49-e-s6: 146 s left, the clip needs about
+  235 s"): it was the job that converts the weights; job 163 renders from its cache.
+- `seen1140.json`, `page1140.py` and `method1140.py` are tracked in the root since a20f721927cf: after an edit,
+  `tt-project/harness/bin/tp-commit "tt-project: t1140 <what>" <paths>`.
