@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""t1124: the reference sheet RULE.txt asks for: reference | main | ours full attention | ours tree defaults.
+
+  sheet1124.py <out folder> [<row> ...]          (CPU only; start it through fasth3-cpu)
+
+Reads the CPU references (ref1124.py: <ref>/frames/NNNN.png, forwardNN.pt) and the device twins (drive_t1124.py:
+out/<label>/<label>-<clip>.yuv, .json, .fwd.pt) under /home/smarton/fasth3/data/t1124 and writes, per clip that exists:
+  clips/<row>.<column>.mp4        x264 veryfast crf 17 from the lossless frames, no sharpening, no sound
+  pairs/<row>.<column>-vs-<left>.mp4   left: the reference (or main), right: the column; each 640 px wide, labelled
+  strips/<row>.<column>.strip.jpg full frames 0 / 31 / 62 / 92 / 123
+  crops/<row>.<column>.<L|R>.png  frames 58-65 of the 256x256 region (L x 0, R x 192), cut from the decoded export
+                                  without scaling, 4x nearest-neighbour, 4 across and 2 down
+  static/<row>.<column>.png       ex4 only: |frame 63 - frame 62| of luma in the 128x128 window at x 0 y 0, gain 8, 4x
+  look/<row>.<start|mid|change>.png   half the work of reading: every column of a row in one picture (for the AI's read)
+  TABLE.txt, numbers.json, index.html
+Every number is an aid beside the pictures, never a verdict. Each clip's attention pattern, matmul fidelity, switches,
+seconds and job id are copied from its record json here, not typed.
+"""
+import html
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+D = Path("/home/smarton/fasth3/data/t1124")
+FFMPEG = "/usr/bin/ffmpeg"
+W, H, N = 448, 256, 124
+ROWS = {  # row: (model, case, reference folder, clip token)
+    "r1-hyperflow-c4": ("hf", "c4", "ref-r1", "c4-s42"),
+    "r3-lightx2v-c4": ("lx", "c4", "ref-r3", "c4-s42"),
+    "r1b-hyperflow-ex4": ("hf", "ex4", "ref-ex4-hf", "ex4-s44"),
+    "r3b-lightx2v-ex4": ("lx", "ex4", "ref-ex4-lx", "ex4-s44"),
+}
+# "ours-tree-defaults": ltx-rt 3159993419c8 with its own defaults, as it was served before sulphur's switch (its serving
+# config now sets H3_SOL_ATTN=0 and MINIMAX_H3_LOWRES_STEPS=0 for LightX2V and HyperFlow).
+COLS = [("reference", None, ""), ("main", "e", ""), ("ours-full-attention", "d", ""), ("ours-tree-defaults", "s", "")]
+# HyperFlow c4 only: the same job with H3_SOL_ATTN=0 on the request: the ltx-rt tip's default since 81d383b479ef.
+EXTRA = {"r1-hyperflow-c4": [("ours-tree-defaults-sol-attn-off", "s", "-sol0")]}
+STRIP, CROP, REGIONS = (0, 31, 62, 92, 123), range(58, 66), {"L": 0, "R": 192}
+FACTS = ("job", "tree", "pattern_ran", "dense_calls", "sol_asked", "sol_schedule", "ring_matmul_lofi", "video_shift",
+         "audio_shift", "noise", "render_s", "step_s", "step_s_from", "sections_s", "switches", "request_env", "warnings")
+
+
+def source(row, col):
+    model, _, ref, token = ROWS[row]
+    _, variant, suffix = col
+    if variant is None:
+        return ("png", D / ref) if ref and (D / ref / "DONE").exists() else None
+    base = D / "out" / f"{model}.{variant}" / f"{model}.{variant}-{token}{suffix}"
+    return ("yuv", base) if Path(f"{base}.json").exists() and Path(f"{base}.yuv").exists() else None
+
+
+def export(kind, src, clip):
+    if kind == "png":
+        inp = ["-framerate", "24", "-i", str(src / "frames" / "%04d.png")]
+    else:
+        inp = ["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{W}x{H}", "-framerate", "24", "-i", f"{src}.yuv"]
+    subprocess.run([FFMPEG, "-y", "-loglevel", "error", *inp, "-c:v", "libx264", "-preset", "veryfast", "-crf", "17",
+                    "-pix_fmt", "yuv420p", str(clip)], check=True)
+
+
+def decode(clip):
+    raw = subprocess.run([FFMPEG, "-v", "error", "-i", str(clip), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
+                         capture_output=True, check=True).stdout
+    return np.frombuffer(raw, np.uint8).reshape(-1, H, W, 3)
+
+
+def luma(rgb):
+    return rgb.astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32)
+
+
+def sharpness(y):  # variance of the Laplacian
+    return float((-4 * y[1:-1, 1:-1] + y[:-2, 1:-1] + y[2:, 1:-1] + y[1:-1, :-2] + y[1:-1, 2:]).var())
+
+
+def psnr(a, b):
+    mse = ((a.astype(np.float32) - b.astype(np.float32)) ** 2).mean(axis=(1, 2, 3))
+    by_frame = 10 * np.log10(255.0**2 / np.maximum(mse, 1e-9))
+    return {"mean": round(float(by_frame.mean()), 2), "frames_0_8": round(float(by_frame[:9].mean()), 2),
+            "min": round(float(by_frame.min()), 2)}
+
+
+def numbers(frames, case, clip):
+    y = luma(frames)
+    sharp = [sharpness(v) for v in y[:25]]
+    shares = [round(s / sharp[24], 3) for s in sharp[:9]]
+    out = {"frames": len(frames), "luma_frame24_over_frame0": round(float(y[24].mean() / y[0].mean()), 3),
+           "sharpness_share_frames_0_8": shares, "start_mean_share_frames_1_8": round(float(np.mean(shares[1:])), 3)}
+    out["darkens"] = out["luma_frame24_over_frame0"] < 0.95
+    out["starts_soft"] = out["start_mean_share_frames_1_8"] < 0.80
+    if case == "ex4":
+        out["static_mean_change"] = round(float(np.abs(np.diff(y[:, :128, :128], axis=0)).mean()), 3)
+    try:
+        line = subprocess.run([sys.executable, "/home/smarton/chat-run/shimmer.py", str(clip)], capture_output=True,
+                              text=True, timeout=600).stdout.strip().splitlines()[-1]
+        out["shimmer_p90"] = json.loads(line).get("shimmer_p90")
+    except Exception as error:  # an aid only
+        out["shimmer_p90"] = f"not computed: {type(error).__name__}"
+    return out
+
+
+def latents(ref, base):
+    """State after each forward: ours against the reference's (the input its next forward saved)."""
+    import torch
+
+    if not ref or not Path(f"{base}.fwd.pt").exists():
+        return None
+    rows = []
+    for i, ours in enumerate(torch.load(f"{base}.fwd.pt", map_location="cpu")):
+        saved = ref / f"forward{i + 1:02d}.pt"
+        if not saved.exists():
+            continue  # the state after the last forward is not saved on the reference's side: the frames show it
+        theirs = torch.load(saved, map_location="cpu")["x"].float().reshape(-1, 96)
+        ours = ours.float().reshape(-1, 96)
+        if ours.shape != theirs.shape:
+            rows.append({"after_forward": i + 1, "shapes": [list(ours.shape), list(theirs.shape)]})
+            continue
+        pcc = float(torch.corrcoef(torch.stack([ours.flatten(), theirs.flatten()]))[0, 1])
+        rows.append({"after_forward": i + 1, "pcc": round(pcc, 5),
+                     "rel_rms": round(float((ours - theirs).norm() / theirs.norm()), 4)})
+    return rows
+
+
+def tiles(images, across, scale=1):
+    images = [np.asarray(Image.fromarray(t).resize((t.shape[1] * scale, t.shape[0] * scale), Image.NEAREST)) for t in images]
+    rows = [np.concatenate(images[i : i + across], axis=1) for i in range(0, len(images), across)]
+    return Image.fromarray(np.concatenate(rows, axis=0))
+
+
+def labelled(frame, text, width=640):
+    high = round(frame.shape[0] * width / frame.shape[1] / 2) * 2
+    band = Image.new("RGB", (width, 28), (0, 0, 0))
+    ImageDraw.Draw(band).text((6, 8), text, fill=(255, 255, 255))
+    body = np.asarray(Image.fromarray(frame).resize((width, high), Image.LANCZOS))
+    return np.concatenate([np.asarray(band), body], axis=0)
+
+
+def pair(left, left_name, right, right_name, clip):
+    n = min(len(left), len(right))
+    first = np.concatenate([labelled(left[0], left_name), labelled(right[0], right_name)], axis=1)
+    proc = subprocess.Popen([FFMPEG, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
+                             f"{first.shape[1]}x{first.shape[0]}", "-framerate", "24", "-i", "pipe:0", "-c:v", "libx264",
+                             "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", str(clip)], stdin=subprocess.PIPE)
+    for i in range(n):
+        proc.stdin.write(np.concatenate([labelled(left[i], left_name), labelled(right[i], right_name)], axis=1).tobytes())
+    proc.stdin.close()
+    if proc.wait():
+        raise RuntimeError(f"pair export failed: {clip}")
+
+
+def gray(y, gain=1.0):
+    return np.clip(y * gain, 0, 255).astype(np.uint8)[..., None].repeat(3, -1)
+
+
+def tag(frame, text):
+    image = Image.fromarray(frame.copy())
+    ImageDraw.Draw(image).text((4, 4), text, fill=(255, 255, 0))
+    return np.asarray(image)
+
+
+def main():
+    out = Path(sys.argv[1])
+    wanted = sys.argv[2:] or list(ROWS)
+    for sub in ("clips", "pairs", "strips", "crops", "static", "look"):
+        (out / sub).mkdir(parents=True, exist_ok=True)
+    store = out / "numbers.json"
+    result = json.loads(store.read_text()) if store.exists() else {}
+    for row in wanted:
+        _, case, ref, _ = ROWS[row]
+        got = {}
+        for col in COLS + EXTRA.get(row, []):
+            src = source(row, col)
+            if src:
+                clip = out / "clips" / f"{row}.{col[0]}.mp4"
+                export(*src, clip)
+                got[col[0]] = (src, clip, decode(clip))
+        entry = result[row] = {}
+        for name, ((kind, src), clip, frames) in got.items():
+            cell = entry[name] = {"clip": f"clips/{clip.name}", **numbers(frames, case, clip)}
+            if kind == "yuv":
+                rec = json.loads(Path(f"{src}.json").read_text())
+                cell["record"] = {k: rec[k] for k in FACTS if k in rec}
+                cell["latents_against_reference"] = latents(D / ref if ref else None, src)
+            else:
+                rec = json.loads((src / "record.json").read_text())
+                cell["record"] = {k: v for k, v in rec.items() if not isinstance(v, (list, dict)) or k in ("recipe",)}
+            for left in ("reference", "main"):
+                if left in got and left != name and not (left == "main" and "reference" in got and name == "reference"):
+                    cell[f"psnr_against_{left}"] = psnr(frames, got[left][2])
+                    pair(got[left][2], left, frames, name, out / "pairs" / f"{row}.{name}-vs-{left}.mp4")
+            tiles([frames[i] for i in STRIP], 5).save(out / "strips" / f"{row}.{name}.strip.jpg", quality=92)
+            for region, x in REGIONS.items():
+                tiles([frames[i][:, x : x + 256] for i in CROP], 4, 4).save(out / "crops" / f"{row}.{name}.{region}.png")
+            if case == "ex4":
+                y = luma(frames[62:64, :128, :128])
+                tiles([gray(np.abs(y[1] - y[0]), 8)], 1, 4).save(out / "static" / f"{row}.{name}.png")
+        if got:
+            ys = {name: luma(v[2]) for name, v in got.items()}
+            for sheet, picks in (("start", (0, 2, 8, 24)), ("mid", (58, 60, 62, 64))):
+                tiles([tag(v[2][i], f"{name} f{i}") for name, v in got.items() for i in picks], 4).save(out / "look" / f"{row}.{sheet}.png")
+            tiles([tag(gray(np.abs(y[i + 1] - y[i]), 8), f"{name} |f{i + 1}-f{i}| x8") for name, y in ys.items() for i in (58, 60, 62, 64)], 4).save(out / "look" / f"{row}.change.png")
+        print(f"SHEET {row}: {', '.join(got) or 'nothing yet'}", flush=True)
+    store.write_text(json.dumps(result, indent=1) + "\n")
+    write_table(out, result)
+    write_page(out, result)
+
+
+def write_table(out, result):
+    lines = []
+    for row, cells in result.items():
+        lines.append(f"== {row}")
+        for name, c in cells.items():
+            r = c.get("record", {})
+            lines.append(f"  {name}")
+            lines.append(f"    numbers: luma f24/f0 {c['luma_frame24_over_frame0']} (darkens: {c['darkens']}); start share f1-8 "
+                         f"{c['start_mean_share_frames_1_8']} (starts soft: {c['starts_soft']}); shares f0-8 {c['sharpness_share_frames_0_8']}"
+                         + (f"; static mean change {c['static_mean_change']}" if "static_mean_change" in c else "")
+                         + f"; shimmer_p90 {c.get('shimmer_p90')}"
+                         + "".join(f"; PSNR against {k[13:]} {v}" for k, v in c.items() if k.startswith("psnr_against_")))
+            if c.get("latents_against_reference"):
+                lines.append(f"    state after each forward against the reference's: {json.dumps(c['latents_against_reference'])}")
+            lines.append(f"    record: {json.dumps(r, default=str)}")
+    (out / "TABLE.txt").write_text("\n".join(lines) + "\n")
+
+
+def write_page(out, result):
+    reading = out / "READING.txt"
+    page = ["<!doctype html><meta charset=utf-8><title>t1124 reference sheet</title>",
+            "<style>body{font:13px sans-serif}td{vertical-align:top;padding:4px;border:1px solid #ccc}pre{white-space:pre-wrap}</style>",
+            "<h2>HyperFlow and LightX2V at 448x256, 124 frames: the authors' code on CPU beside our device clips, one start noise</h2>",
+            f"<pre>{html.escape(reading.read_text()) if reading.exists() else 'READING.txt: not written yet'}</pre>"]
+    for row, cells in result.items():
+        page.append(f"<h3>{row}</h3><table><tr>" + "".join(f"<th>{name}</th>" for name in cells) + "</tr><tr>")
+        for name, c in cells.items():
+            r = c.get("record", {})
+            facts = {k: r[k] for k in ("job", "pattern_ran", "ring_matmul_lofi", "video_shift", "render_s", "step_s") if k in r}
+            pairs = "".join(f' <a href="pairs/{row}.{name}-vs-{k[13:]}.mp4">pair against {k[13:]}</a>' for k in c if k.startswith("psnr_against_"))
+            page.append(f'<td><video src="{c["clip"]}" controls loop muted playsinline width=448></video><br>'
+                        f'<a href="strips/{row}.{name}.strip.jpg">strip</a> <a href="crops/{row}.{name}.L.png">crops L</a> '
+                        f'<a href="crops/{row}.{name}.R.png">crops R</a>{pairs}<br>'
+                        f"luma f24/f0 {c['luma_frame24_over_frame0']}; start share {c['start_mean_share_frames_1_8']}"
+                        + (f"; static {c['static_mean_change']}" if "static_mean_change" in c else "")
+                        + f"<pre>{html.escape(json.dumps(facts, default=str))}</pre></td>")
+        page.append("</tr></table>")
+    page.append('<p>Every switch and the full record of each clip: <a href="TABLE.txt">TABLE.txt</a>. Numbers: <a href="numbers.json">numbers.json</a>.</p>')
+    (out / "index.html").write_text("\n".join(page) + "\n")
+
+
+if __name__ == "__main__":
+    main()

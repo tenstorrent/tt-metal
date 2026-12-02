@@ -5,7 +5,7 @@
 # wake reads the log first. Launch: ttp detach twins1124 --idle-ok "waits on the blx04 broker" -- bash twins1124.sh
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
-HF="c4-s42,c4-s42-sol0,ex4-s44"; HFD="c4-s42,ex4-s44"; LX="c4-s42,ex4-s44,c4-s42-vs12"; LXO="ex4-s44-vs12"
+HF="c4-s42,c4-s42-sol0,ex4-s44"; HFD="c4-s42,ex4-s44"; LX="c4-s42,ex4-s44"; LXO="-"  # no shift-12 clips since 00:18 PST 12-02 (run1124.sh drops them from older plans too)
 bad=
 one() {  # <name> <label> <plan> <optional plan>
   local tree=ltx-rt rc; case $2 in *.e) tree=main ;; esac

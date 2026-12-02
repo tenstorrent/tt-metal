@@ -16,6 +16,8 @@
 # exit: 0 the plan is kept, 7 stopped by the clock or a signal (resumable), 6 the test failed, 2/3 bad input.
 set -o pipefail
 SHA=${1:?commit}; LABEL=${2:?label}; BUDGET=${3:-570}; PLAN=${4:?plan}; OPT=${5:-}; [ "$OPT" != - ] || OPT=
+# 00:18 PST 12-02: the shift-12 clips are dropped (the vendor names shift 6 for the v1.3 file); a launcher started earlier still lists them.
+novs12() { echo "$1" | tr "," "\n" | grep -v -- "-vs12\$" | paste -sd, -; }; PLAN=$(novs12 "$PLAN"); OPT=$(novs12 "$OPT")
 START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1124; D=$P/t1124
 M=/home/smarton/models/minimax-h3; A=/home/smarton/models/lightx2v-h3-turbo
