@@ -1,0 +1,8 @@
+task #1122, my look at blx04 job 149 (ended 05:07 PST, exit 0): the ErosMax low-step file (v1t) on ltx-rt 9cf21b09f31b, hedgehog start frame, 10 s, seed 45, as served (no request switch; 3 dense forwards, then 3 or 5 sparse, tau 1.13) against full attention, from the same start noise. This is the cell my driver fault left out at seed 44. An AI read stills and 8-frame crops; nobody watched motion; no measure is a verdict. Folder /home/smarton/fasth3/private/served-vs-dense/, README section EROSMAX LOW-STEP FILE.
+- 6 forwards (crops/look/v1t-ex4s-10-f6-s45-still-1.png, -still-2.png): by the rule neither arm shimmers. The wall, the shelf and flat fur stay dark in the change panels of both. As served has a little more fine change on the quills left of the hedgehog's face (listed 1.95 against 1.70); the face itself moves a little, so I do not call that shimmer. Hose handle and paws: alike.
+- 8 forwards (v1t-ex4s-10-f8-s45): I see no difference between as served and full attention.
+- The rabbit's face (moving window, 6 forwards) is equally sharp in both; the strips show the same scene and exposure.
+- So on this start-frame job sparse attention changes little: less than on the 6 s car scene, far less than on HyperFlow. Full attention on every forward stays the safe setting; sulphur's commit 7e38e3a3e says its serving sends it (not re-checked).
+- Pairs: pairs/v1t-ex4s-10-f6-s45-c-vs-a.mp4, pairs/v1t-ex4s-10-f8-s45-c-vs-a.mp4.
+- Not checked: motion and audio; other seeds and start frames; the 8-forward moving sheet and strips.
+This was the last job of task #1122: all 12 are read, and the README has every section.

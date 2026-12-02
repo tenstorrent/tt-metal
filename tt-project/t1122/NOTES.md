@@ -228,3 +228,22 @@ jN.state (job ids), jN.log, jN.exported (after its post), jN.done (rc at exit) h
    result.json `message` with the whole answer (HyperFlow, LightX2V, ErosMax file, Mystic file; what clears it; ruled out;
    not checked; every job id), cells and cells_unrunnable, followups (main from the 1344x768 start picture; the ErosMax
    tree default is task #1125's).
+
+## Run 4161 (05:09 PST 12-02): job 149 read, final hand-off
+- blx04 job 149 (chain j12) ended 05:07 PST, exit 0, 199 s: 4 clips v1t-ex4s-10-f{6,8}-{a,c}-s45. Records (clips/index.jsonl):
+  a ran dddsss and dddsssss with no request switch (attention log 'Sol-Attn (tau 1.13, dense steps 3 ...)'), c ran dddddd and
+  dddddddd ('dense ring'); video noise e7c1a2edc4a92813 and audio noise 96b6b0cf895050e6 in all four; `arm_a_fault` empty.
+- Read 05:09 to 05:11 PST: both still sheets at 6 and at 8 forwards, the 6-forward moving sheet, the 6-forward strips of a and c.
+  By RULE.txt neither arm shimmers. 6 forwards: a little more fine change on the quills left of the face as served (listed 1.95
+  against 1.70; still-2 1.77 against 1.71). 8 forwards: no difference (1.55 against 1.66; hand 2.03 against 1.65).
+  Not read: the 8-forward moving sheet and strips.
+- README: EROSMAX section (new item for job 149), NOT CHECKED, VARIANTS, JOBS; 333 lines. A wrong read time I had written
+  ('05:15 to 05:25 PST') is set right to 05:09 to 05:11 PST (file times).
+- Notify sent (queued until the run ends): tt-project/t1122/look-v1t-s45.notify.txt, 1632 bytes.
+- Detached `measure` of this run (started 05:10 PST) adds job 149's 4 rows to TABLE.txt and measures/first.txt.
+- Final hand-off written by this run: receipts with `--milestone t1122-folder` for o408, o379, o413. Nothing of this task is
+  left running; no job of it is in blx04's line.
+- Spec cells not run, with the reason given in the hand-off: hf-sinks-on (the 22:35 PST update's arm list a, b, c, d, e had no
+  sinks-on arm), suspects-one-at-a-time and split-d (c and d look alike: the condition did not arise), sol-ladder (HyperFlow
+  runs full attention by default on ltx-rt since 81d383b479ef; a sparse setting for 8 forwards is speed tuning, not this
+  task's), turbo-mystic-d (the exception for user message 2377 covers the as-served and full-attention arms only).
