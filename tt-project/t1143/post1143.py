@@ -258,16 +258,22 @@ def switches(row):
     if row.get("source") not in JOBS:
         return f"as served: mode {row.get('served_mode_id')} (steps {row.get('served_steps')}), no switch of ours; box {row.get('box')}, {row.get('job')}"
     ap, load, arm = row.get("applied") or {}, row.get("load_env") or {}, row.get("arm_env") or {}
-    sw = row.get("load_switches") or {}
+    sw, swfrom = row.get("load_switches") or {}, ""
+    if row.get("source") == "task 1140":  # its record's load_env lists only T1140_LOAD_KEYS: the whole list is the variant's export line
+        sh = Path(__file__).resolve().parent.parent / "t1140" / "run1140.sh"
+        m = re.search(r"^%s\) export (.*?)^\s*T1140_LOAD_KEYS=" % re.escape(row.get("variant") or "-"), sh.read_text() if sh.exists() else "", re.S | re.M)
+        sw = dict(x.split("=", 1) for x in m.group(1).replace("\\\n", " ").split()) if m else load
+        swfrom = f" (variant {row.get('variant')} of tt-project/t1140/run1140.sh; its record lists {len(load)} of them)" if m else " (its record's load_env)"
     reused = next((re.search(r"reused (\d+) of (\d+)", x) for x in row.get("step_cache_log") or [] if "reused" in x), None)
     cache = "off (MINIMAX_H3_STEP_CACHE=0)" if row.get("step_cache_env") == "0" else (
         f"default {row.get('step_cache_default')}" + (f", reused {reused.group(1)} of {reused.group(2)} steps" if reused else ", no step reused")
         if row.get("step_cache_default") else "no default for this job (off)")
-    fid = ", ".join(f"{k} {v}" for k, v in sorted(ap.items()) if k != "error") or "not read"
+    fid = ", ".join(f"{k} {v}" for k, v in sorted(ap.items()) if k != "error") or (
+        "not read by that task" if row.get("source") == "task 1140" else "not read")
     return (f"Sol-Attn {'off (H3_SOL_ATTN=0)' if arm.get('H3_SOL_ATTN') == '0' else 'tree default'}: schedule {row.get('sol_schedule')}, ran {(row.get('pattern_ran') or '')[:6]}..; "
             f"low-res first steps {row.get('lowres_forwards')}{' (MINIMAX_H3_LOWRES_STEPS=0)' if arm.get('MINIMAX_H3_LOWRES_STEPS') == '0' else ''}; step cache {cache}; "
             f"first block: {fid}; ring attention matmul LoFi for this job: {row.get('ring_matmul_lofi')}; "
-            f"load switches: {', '.join(f'{k}={v}' for k, v in sorted(sw.items()) if 'FIDELITY' in k or 'AGMM' in k or 'ADALN_PRECOMPUTE' in k or 'STEP_CACHE' in k) or 'none'}; "
+            f"load switches: {', '.join(f'{k}={v}' for k, v in sorted(sw.items()) if 'FIDELITY' in k or 'AGMM' in k or 'ADALN_PRECOMPUTE' in k or 'STEP_CACHE' in k) or 'none'}{swfrom}; "
             f"shift {row.get('video_shift')}/{row.get('audio_shift')}, {row.get('num_inference_steps')} steps ({row.get('forwards')} forwards)")
 
 
