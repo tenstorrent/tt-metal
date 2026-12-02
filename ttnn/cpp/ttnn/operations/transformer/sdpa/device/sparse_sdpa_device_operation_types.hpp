@@ -34,6 +34,10 @@ struct SparseSDPAParams {
     // Output placement: interleaved, in DRAM (default) or L1.
     tt::tt_metal::MemoryConfig output_mem_config{
         tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM};
+    // Paged TILE latent cache read in place (sparse_sdpa.hpp SparsePagedKV): slot_block0 is a runtime value (the
+    // gather's page offset, re-applied every dispatch); blocks_per_seq and pool are hashed.
+    std::optional<transformer::SparsePagedKV> paged_kv = std::nullopt;
+    bool has_paged_kv() const { return paged_kv.has_value(); }
 };
 
 struct SparseSDPAInputs {

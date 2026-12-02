@@ -26,6 +26,18 @@ enum class SparseKVFormat : uint8_t {
 // (GLM-5.3 / Kimi K3.1 / DeepSeek per-chip shapes).
 inline constexpr SDPAPrecision kSparseFp8Precision = SDPAPrecision::BALANCED;
 
+// A paged latent cache read in place (paged_kv): kv is [max_blocks, 1, 32, K_DIM] BF16 TILE, one 32-token block per
+// page row; token id's block is slot_block0 + id / 32 (an identity page table from the user's first block), and ids at
+// or past blocks_per_seq * 32 read as zero keys. The index rows must come in `pool`-token pools: below the first
+// sentinel every pool-aligned row position starts `pool` consecutive ids whose first is pool-aligned (the DSA indexer's
+// pool expansion), so a pool is `pool` rows of one 16-row tile face. Not validated per element. slot_block0 is a
+// runtime value (a new user reuses the program); blocks_per_seq and pool are part of the program.
+struct SparsePagedKV {
+    uint32_t slot_block0 = 0;
+    uint32_t blocks_per_seq = 0;
+    uint32_t pool = 4;
+};
+
 // Sparse MLA prefill (DeepSeek DSA), Blackhole single-chip.
 //   q       [1, H, S, K_DIM] bf16 or fp8_e4m3 ROW_MAJOR  (H = head count, any multiple of 32; K_DIM = head
 //                                                          dim, e.g. 576)
@@ -89,6 +101,7 @@ ttnn::Tensor sparse_sdpa(
     const std::optional<ttnn::Tensor>& attention_sink = std::nullopt,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
+    std::optional<SparsePagedKV> paged_kv = std::nullopt,
     std::optional<SDPAPrecision> precision = std::nullopt);
 
 }  // namespace ttnn::transformer
