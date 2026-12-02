@@ -4,19 +4,33 @@ Times are PST (America/Los_Angeles). Results folder: `/home/smarton/fasth3/priva
 (RULE.txt written 16:13 PST 12-01 before any clip; never rewrite it, only dated lines at the end). Data folder:
 `/home/smarton/fasth3/data/t1112/` (8 G at 16:47 PST 12-01; ledger #6886).
 
-## State at the hand-off of run 4051 (17:50 PST 12-01)
+## State at the hand-off of run 4051 (17:55 PST 12-01)
 
-- Arm A (attention-only) is blx04 job 029: submitted 17:33 PST 12-01 (30 refused tries since 16:49 PST: two FastH3
-  jobs waited ahead until task #1109's job 016 started), place 3 then, started 17:42 PST.
-- Arm B follows from the same chain when 029 ends: the chain retries at the gate once a minute by itself (the gate
-  lets two FastH3 jobs wait; 031 of task #1110 and 032 of task #1109 waited at 17:44 PST). The 17:39 PST update asked
-  for arm B's submit to follow arm A's submit; job 029 had started before that could be built, so no second submitter
-  was added (it could only race the chain). If a later relaunch needs one: `chain_job` adopts a `mlp.N<TAB>job<TAB><id>`
-  line in `chain1112.state`, and stops the chain (rc 14, no duplicate) on a `pending` line.
-- The 17:10 PST update said the attention job was already queued at 16:55 PST; it was not (the 16:55 PST note said
-  the chain was asking). Corrected in a note at 17:26 PST.
+- Arm A (attention-only) = blx04 job 029: submitted 17:33 PST 12-01 (30 refused tries since 16:49 PST: two FastH3
+  jobs waited ahead), place 3 then, ended 17:46 PST, exit 0, both seeds kept; export and strips at 17:46 PST.
+  **Arm A REPAINTS, 2 of 2 seeds** (stills and measure agree): seed 42 kept_50 0.586 / kept_100 0.369 / kept_min 0.369
+  (near the line), seed 44 0.216 / 0.231 / 0.216; both read Mystic-like. Valid by RULE 4 as far as it can be checked
+  yet (`python3 tt-project/t1112/valid1112.py attn`: picks are Mystic's, the other kind Turbo's, 100 of 100 differ, no
+  Sol line; the driver's `attention_log` is empty in dense mode because the pipeline logs no attention line when no
+  schedule is asked for: the proof of dense is the driver's assert and the log holding no 'attention: Sol-Attn').
+  Written: `reads.txt` (the reads, before the measure), `bgkept.jsonl`, `TABLE.txt` (arm B's rows empty) in the
+  results folder. `ttp notify` (normal) for arm A sent at 17:50 PST (it reaches the user when the run ends; it says
+  arm B waits at the gate, which was true then).
+- Arm B (MLP-only) = blx04 job 034: 2 refused tries at the gate (17:47 and 17:48 PST: "two FastH3 jobs already wait
+  on blx04"), submitted 17:50 PST by the same chain once the wider gate was live, place 4 (behind 031 of task #1110,
+  032 and 033 of task #1109; quad's job 030 running). The 17:39 PST update asked for arm B's submit to follow arm A's
+  submit; job 029 had started before that could be built, so no second submitter was added (it could only race the
+  chain). Arm B was submitted once.
+- The ends: no Mystic 0.25 or Turbo clip of this case exists on blx04 at this export yet (task #1109 has only 0.10).
+  The ends used are the relayer's served-API clips from box f302 (`/home/smarton/chat-run/drift2/{mystic8d,turbo8}-
+  ex4-i2v-10s_<seed>.mp4`, 245 frames, 'sol off' in its rows.jsonl / rows-t.jsonl); strips of them were cut by task
+  #1109 (`/home/smarton/fasth3/private/fine-noise/repaint-ltx-rt/strips/relayer/`). My reads: Turbo KEPT on both
+  seeds, Mystic REPAINTED on both, so both seeds count. If task #1109 renders s025 / s000 on blx04 before the final
+  table, add them as rows (step 2 below) and compare crc32.
+- Task #1110's fp32 torch reference: no answer at 17:50 PST (its ROWS.tsv holds device rows only).
+- The 17:10 PST update said the attention job was already queued at 16:55 PST; it was not. Corrected in a note at 17:26 PST.
 - The candidate's driver and its CPU proof are done (the section "The fix candidate" below); its job is not submitted
-  (RULE 6: only if A repaints and B holds).
+  (RULE 6: only if A repaints and B holds). A repaints, so it now hangs on arm B alone.
 
 ## State at the hand-off of run 4045 (16:50 PST 12-01)
 
@@ -59,32 +73,30 @@ file), sampler Euler (`SAMPLER_LCM_DEFAULT` empty), attention dense by `H3_SOL_A
 `MINIMAX_H3_LOWRES_STEPS=0` (as `t1109/run1109.sh`). The driver asserts 8 forwards, no two-pass branch, and logs the
 attention mode of every forward (`renders.jsonl`: `attention_log`).
 
-## Next steps, in order (a wake after `post-attn.done` exists)
+## Next steps, in order (a wake after `post-mlp.done` exists)
 
-1. Arm validity (RULE 4): `out/<label>/pick.json` `handed_picked` sha256 = keyset.json's Mystic value and differs from
-   Turbo's; `handed_other_kind` = Turbo's; `renders.jsonl` `attention_log` dense on all 8 forwards; the frames' crc32
-   differ between the arms and from the ends.
-2. The ends on this box: task #1109's labels s025 (the served Mystic 0.25 file) and s000 (the served Turbo file),
-   seeds 42 / 44, under `/home/smarton/fasth3/data/t1109/out/<label>/` and its results folder
-   `/home/smarton/fasth3/private/fine-noise/repaint-ltx-rt/`. Same export for sure: `post1112.sh --raw
-   end-mystic025-ex4-i2v-10s-f8-dense-s42=<its .yuv> ...` exports its lossless frames with this task's recipe (check the
-   yuv is 243 frames of 1344x768; compare its post script's ffmpeg options). If #1109 has not rendered them: the
-   relayer's served-API clips `/home/smarton/chat-run/drift2/{mystic8d,turbo8}-ex4-i2v-10s_<seed>.mp4` (another box, the
-   served export; name both in the table).
-3. Per clip: read the strip by RULE 1 and write the read down (a dated line in `reads.txt` in the results folder) BEFORE
-   `fasth3-cpu python -I tt-project/t1112/bgkept.py <clip>` (from another directory). Then the look line (RULE 3).
-4. `ttp notify --severity normal` each arm's result the moment it exists (numbers, strip path, the ends beside).
-5. Verdict by RULE 6. Only if A repaints and B holds: the candidate, fused in memory in its job (no 40 G file; see
-   "The fix candidate" below): `bash tt-project/t1112/run1112.sh 2c54fa19e0ee180289df918657bcdc39161b0286 cand check`
-   must print `T1112 check ok`, then `ttp detach chain1112c --idle-ok "waits on the blx04 broker" -- bash
+1. Arm B's validity (RULE 4): `python3 tt-project/t1112/valid1112.py attn mlp` (exit 0: picks, other kind, dense, and
+   the frames' crc32 differ between the arms seed by seed).
+2. If task #1109 has rendered s025 (the served Mystic 0.25 file) or s000 (Turbo) on blx04 by then
+   (`/home/smarton/fasth3/data/t1109/out/<label>/`, its results folder `.../fine-noise/repaint-ltx-rt/`): add them to
+   the table as ends of this box and compare their crc32 with the arms' (they must differ).
+3. Read arm B's two strips (`strips/mlp-only-ex4-i2v-10s-f8-dense-s4{2,4}.jpg`) by RULE 1 and add the dated lines to
+   `reads.txt` BEFORE the measure: from a `mktemp -d`, `tt-project/harness/bin/fasth3-cpu
+   /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1112/bgkept.py <clip>...`; add the rows to
+   `bgkept.jsonl` and a dated line to `reads.txt`. Then the look line (RULE 3).
+4. `ttp notify --severity normal` arm B's result at once (numbers, strip path, the ends beside).
+5. Verdict by RULE 6 (arm A REPAINTS 2 of 2). Only if B HOLDS: the candidate, fused in memory in its job (no 40 G
+   file; see "The fix candidate" below): `bash tt-project/t1112/run1112.sh 2c54fa19e0ee180289df918657bcdc39161b0286
+   cand check` must print `T1112 check ok`, then `ttp detach chain1112c --idle-ok "waits on the blx04 broker" -- bash
    tt-project/t1112/chain1112.sh 2c54fa19e0ee180289df918657bcdc39161b0286 cand` (only after `chain1112.done` exists:
-   the two chains share their state files) and start `beat1112.sh` again. After the job: `out/cand/pick.json`
-   `proof_match` true (5 tensors against `cand/fuse-proof.json`), `renders.jsonl` dense on 8 forwards; then the pair
-   under `pairs/` (the Mystic 0.25 end left, the candidate right, labelled, about 1280 px wide).
+   the two chains share their state files) and start `beat1112.sh` again. After the job: `valid1112.py attn mlp cand`
+   (`proof_match` true); read, measure, notify as above; then the pair under `pairs/` (the Mystic 0.25 end left, the
+   candidate right, labelled, about 1280 px wide). Say that the candidate is not arm B: other MLP deltas, blocks
+   10-49 only, Mystic's audio layers. If B also REPAINTS: the layer kind is not the lever; say so and stop.
 6. If task #1110's fp32 torch reference has an answer: say first what it means for this test.
-7. TABLE.txt (the `export:` and `like-for-like:` lines, attention mode per row, ends labelled with source and box),
-   README.txt (what was not done; the look is by an AI on stills), `ttp obligation receipt o379`, `tp-commit --check`. Scratch: a new
-   `mktemp -d` per run, removed at its hand-off (run 4045 removed its own).
+7. TABLE.txt (fill arm B's rows; keep the `export:` and `like-for-like:` lines), README.txt (what was not done; the
+   look is by an AI on stills), `ttp obligation receipt o379`, `tp-commit --check`. Scratch: a new `mktemp -d` per
+   run, removed at its hand-off.
 
 ## The fix candidate (run 4051, 17:20-17:45 PST 12-01)
 
