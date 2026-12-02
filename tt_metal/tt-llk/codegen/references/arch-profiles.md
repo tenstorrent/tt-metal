@@ -36,7 +36,7 @@ Blackhole and Wormhole use their silicon queue when the dashboard supplies
 `HW_TEST_DISPATCH_CMD`; without it they require a locally attached card.
 Quasar has no silicon and executes on the compute runner through
 `run_test.sh`, using `QSR_SIM_BACKEND=emu|vcs` and the corresponding configured
-UMD path. Port 5556 is node-local. Quasar consumer execution across compute
+UMD path, or `TEST_BACKEND=ttsim` through the same wrapper. Port 5556 is node-local. Quasar consumer execution across compute
 hosts is serialized by `QSR_AETHER_LOCK` on the shared filesystem; other local
 device runs retain `/tmp/tt-llk-test.lock`.
 

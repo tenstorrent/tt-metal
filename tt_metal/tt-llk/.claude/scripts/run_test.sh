@@ -6,12 +6,22 @@
 # first served and unbounded; once a run starts, a watcher bounds it — a hang is
 # detected from a log stall and killed gracefully, so the call always returns.
 #
-# Two device paths:
+# Three device paths:
 #   quasar              Aether VCS/emulator — pytest --run-simulator --port;
 #                       tt-exalens boots, runs, tears down. HANG = post-ready
 #                       log stall. QSR_SIM_BACKEND selects vcs|emu.
 #   blackhole/wormhole  real silicon (/dev/tenstorrent). HANG = TENSIX TIMED OUT
 #                       or log stall; recovered with llk_triage.py + tt-smi -r.
+#   ttsim (any arch)    in-process functional simulator, selected by
+#                       --sim-path <libttsim_*.so> or, for quasar,
+#                       QSR_SIM_BACKEND=ttsim (library from QSR_TTSIM_SO_PATH,
+#                       else the release pinned in tt_metal/ttsim-version,
+#                       downloaded by tests/ttsim_provision.sh). Each test runs
+#                       --forked; SFPLOADMACRO is compiled out. No device lock.
+#                       A ttsim Unimplemented/UnsupportedFunctionality error is
+#                       reported as a TTSIM_ISA_GAP line (a simulator gap, not a
+#                       kernel bug); other ttsim errors as TTSIM_ERROR lines.
+#                       Pass the same backend to compile and simulate.
 #
 # ONE global device lock (/tmp/tt-llk-test.lock) serialises execution. Build
 # artifacts are isolated by run/worktree + full build-input digest, with a
@@ -49,7 +59,8 @@
 #   --no-split        Combined compile+run in one pytest invocation.
 #   --jobs     N      compile parallelism (default 15).
 #   --port     PORT   tt-exalens server port (default 5556).
-#   --sim-path PATH   Override TT_UMD_SIMULATOR_PATH.
+#   --sim-path PATH   Override TT_UMD_SIMULATOR_PATH. A path ending in .so is a
+#                     ttsim library and selects the ttsim path for any arch.
 #   --lock     FILE   Global lock file (default /tmp/tt-llk-test.lock).
 #   --log-dir  DIR    Append the run's output to <DIR>/run.log (compile output to
 #                     <DIR>/compile.log).
@@ -111,7 +122,7 @@ while [[ $# -gt 0 ]]; do
     # Deprecated no-ops: the watcher bounds the run, so there is no timeout or
     # poll budget. Accepted (and ignored) so pre-rewrite callers don't hard-fail.
     --timeout|--poll-budget) shift 2 ;;
-    --help|-h)   sed -n 's/^# \{0,1\}//p' "$0" | head -70; exit 0 ;;
+    --help|-h)   sed -n 's/^# \{0,1\}//p' "$0" | head -78; exit 0 ;;
     *) echo "ERROR: unknown option: $1" >&2; echo "Run with --help for usage." >&2; exit 4 ;;
   esac
 done
@@ -152,7 +163,9 @@ _validate() {
     *)                  MODE="simulator" ;;
   esac
 
-  if [[ -z "$SIM_PATH" ]]; then
+  if [[ "$SIM_PATH" == *.so ]]; then
+    MODE="ttsim"
+  elif [[ -z "$SIM_PATH" ]]; then
     if [[ "$ARCH" == "quasar" ]]; then
       case "$QSR_SIM_BACKEND" in
         emu|emulator)
@@ -162,13 +175,36 @@ _validate() {
         vcs)
           SIM_PATH="${QSR_VCS_SIM_PATH:-/proj_sw/user_dev/${USER}/tt-umd-simulators/build/vcs-quasar-1x3}"
           ;;
+        ttsim)
+          MODE="ttsim"
+          SIM_PATH="${QSR_TTSIM_SO_PATH:-}"
+          ;;
         *)
-          echo "ERROR: QSR_SIM_BACKEND must be emu or vcs, got '$QSR_SIM_BACKEND'" >&2
+          echo "ERROR: QSR_SIM_BACKEND must be emu, vcs or ttsim, got '$QSR_SIM_BACKEND'" >&2
           exit 3
           ;;
       esac
     else
       SIM_PATH="/proj_sw/user_dev/${USER}/tt-umd-simulators/build/emu-${ARCH}-1x3"
+    fi
+  fi
+
+  # ttsim compiles SFPLOADMACRO out (it does not implement it), so the flag is
+  # part of the build identity and must be set for compile and simulate alike.
+  # Only simulate/run load the library, so only they provision and check it.
+  if [[ "$MODE" == "ttsim" ]]; then
+    export TT_METAL_DISABLE_SFPLOADMACRO="${TT_METAL_DISABLE_SFPLOADMACRO:-1}"
+    if [[ "$CMD" == "simulate" || "$CMD" == "run" ]]; then
+      if [[ -z "$SIM_PATH" ]]; then
+        # shellcheck source=../../tests/ttsim_provision.sh
+        source "$(dirname "${BASH_SOURCE[0]}")/../../tests/ttsim_provision.sh"
+        SIM_PATH="$(ttsim_provision "$ARCH")" || { echo "ERROR: ttsim provisioning failed for ${ARCH}" >&2; exit 3; }
+      fi
+      case "$SIM_PATH" in "~/"*) SIM_PATH="${HOME}/${SIM_PATH#\~/}" ;; esac
+      [[ -f "$SIM_PATH" ]] || { echo "ERROR: ttsim library not found: ${SIM_PATH}" >&2; exit 3; }
+      [[ -f "$(dirname "$SIM_PATH")/soc_descriptor.yaml" ]] ||
+        { echo "ERROR: no soc_descriptor.yaml beside ${SIM_PATH}" >&2; exit 3; }
+      _vlog "ttsim library ${SIM_PATH}"
     fi
   fi
 
@@ -383,6 +419,7 @@ PY
     printf '%s\0' "tt-llk-local-build-input-v2"
     printf '%s\0' "$purpose" "$SOURCE_TREE_SHA256" "$COMPILER_SHA256"
     printf '%s\0' "$ARCH" "$TEST_FILE" "$TEST_ID" "$K_FILTER" "$NO_SPLIT"
+    printf '%s\0' "sfploadmacro-disabled=${TT_METAL_DISABLE_SFPLOADMACRO:-}"
   } | sha256sum | cut -d' ' -f1)"
 
   RUN_IDENTITY="${manifest_run:-${CODEGEN_RUN_ID:-${RUN_ID:-manual}}}"
@@ -545,7 +582,7 @@ _emit_structured_result() {
     backend="host"
   fi
   if [[ -z "$backend" ]]; then
-    if [[ "$SIM_PATH" == *.so ]]; then backend="ttsim"
+    if [[ "$MODE" == "ttsim" ]]; then backend="ttsim"
     elif [[ "$ARCH" == "quasar" ]]; then backend="quasar"
     elif [[ "$MODE" == "hardware" ]]; then backend="silicon"
     else backend="local"; fi
@@ -659,6 +696,19 @@ _run_consumer() {
   [[ "$MODE" == "simulator" ]] && flags+=(--run-simulator "--port=${PORT}")
   [[ "$NO_SPLIT" == "false" ]] && flags+=(--compile-consumer)
 
+  if [[ "$MODE" == "ttsim" ]]; then
+    # ttsim runs in-process and _Exit(1)s on an unimplemented instruction; a
+    # forked child per test keeps that crash to one failed variant.
+    flags+=(--run-simulator)
+    if python3 -c 'import pytest_forked' 2>/dev/null; then
+      flags+=(--forked)
+    else
+      echo "[run_test] WARN: pytest-forked missing; a ttsim crash ends the whole run" >&2
+    fi
+    export TT_METAL_SIMULATOR="$SIM_PATH"
+    unset TT_UMD_SIMULATOR_PATH
+  fi
+
   if [[ "$MODE" == "simulator" ]]; then
     export NNG_SOCKET_ADDR="$NNG_ADDR" NNG_SOCKET_LOCAL_PORT="$NNG_LOCAL" NNG_SOCKET_NAME="$RUN_TAG"
     export TT_UMD_SIMULATOR_PATH="$SIM_PATH"
@@ -726,7 +776,7 @@ _run_consumer() {
     echo "[run_test] HANG: no output for ${STALL}s" >&2
     if [[ "$MODE" == "simulator" ]]; then
       [[ -x "$REAP" ]] && bash "$REAP" --arch "$ARCH" --emu-host "$EMU_HOST" --lock "$LOCKFILE" --tag "$RUN_TAG" --force >&2 2>&1 || true
-    else
+    elif [[ "$MODE" == "hardware" ]]; then
       _hw_hang_cleanup
     fi
     CONSUMER_TIMED_OUT="true" CONSUMER_INFRA_CODE="execution_stalled"
@@ -749,6 +799,15 @@ _run_consumer() {
     code=0
   else
     code=1
+  fi
+
+  # Name each distinct ttsim error on its own line. Unimplemented/Unsupported
+  # functionality is a simulator gap (TTSIM_ISA_GAP), not a kernel bug; any other
+  # category (UndefinedBehavior, UnpredictableValueUsed, ...) is kernel evidence.
+  if [[ "$MODE" == "ttsim" && $rc -ne 0 ]]; then
+    grep -oE 'ERROR: [A-Za-z]+: [A-Za-z0-9_]+: .*' "$log" 2>/dev/null | sort -u |
+      sed -E 's/^ERROR: (Unimplemented|Unsupported)Functionality: /[run_test] TTSIM_ISA_GAP: \1Functionality: /;
+              s/^ERROR: /[run_test] TTSIM_ERROR: /' >&2
   fi
 
   CONSUMER_PID=""
@@ -870,12 +929,15 @@ _run_under_lock() {
   _prepare_artifact_identity build || return 3
   _build_target; cd "$TEST_DIR" || return 3
 
-  mkdir -p "$(dirname "$LOCKFILE")" 2>/dev/null ||
-    { echo "ERROR: cannot create lock directory for ${LOCKFILE}" >&2; return 3; }
-  exec 9>>"$LOCKFILE" || { echo "ERROR: cannot open lock ${LOCKFILE}" >&2; return 3; }
-  _vlog "waiting for global lock ${LOCKFILE}"
-  flock 9                       # unbounded — wait in line
-  _vlog "acquired lock"
+  # ttsim is in-process and touches no device, so it skips the device lock.
+  if [[ "$MODE" != "ttsim" ]]; then
+    mkdir -p "$(dirname "$LOCKFILE")" 2>/dev/null ||
+      { echo "ERROR: cannot create lock directory for ${LOCKFILE}" >&2; return 3; }
+    exec 9>>"$LOCKFILE" || { echo "ERROR: cannot open lock ${LOCKFILE}" >&2; return 3; }
+    _vlog "waiting for global lock ${LOCKFILE}"
+    flock 9                       # unbounded — wait in line
+    _vlog "acquired lock"
+  fi
   _lock_artifact_entry || return 3
 
   # Pre-flight reap under the lock: any live emu job now is an orphan from a run
@@ -946,7 +1008,7 @@ case "$CMD" in
   compile)  _do_compile     ; _rc=$? ;;
   simulate) _run_under_lock 0 ; _rc=$? ;;
   run)      _run_under_lock 1 ; _rc=$? ;;
-  help|--help|-h) sed -n 's/^# \{0,1\}//p' "$0" | head -70; exit 0 ;;
+  help|--help|-h) sed -n 's/^# \{0,1\}//p' "$0" | head -78; exit 0 ;;
   "") echo "ERROR: no command. Use: host | count | compile | simulate | run" >&2; exit 4 ;;
   *)  echo "ERROR: unknown command '${CMD}'. Use: host | count | compile | simulate | run" >&2; exit 4 ;;
 esac

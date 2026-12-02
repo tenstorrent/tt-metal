@@ -3,7 +3,7 @@
 #
 # Default log-stall threshold (seconds) for run_test.sh's hang watcher. Sourced.
 #
-#   llk_default_stall MODE     MODE = simulator | hardware; prints the seconds.
+#   llk_default_stall MODE     MODE = simulator | hardware | ttsim; prints the seconds.
 #
 # HANG_STALL wins. With ENABLE_WAVEFORM on, the emulator records the whole
 # design and a healthy run can print nothing for many minutes, so the emulator
