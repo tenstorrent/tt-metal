@@ -45,6 +45,9 @@ ap.add_argument("--image", default=None, help="start frame: the fl2va workflow, 
 ap.add_argument("--threads", type=int, default=4)
 ap.add_argument("--lx-shift", type=float, default=6.0)
 ap.add_argument("--dry", action="store_true", help="build the blocks and read the files, load no model")
+ap.add_argument("--replay-only", action="store_true",
+                help="every forward is on disk (a run killed in its decode): the transformer is loaded as stored "
+                     "(bf16, half the host memory) and never called; a forward that would be computed ends the run")
 a = ap.parse_args()
 
 os.environ["HF_HUB_OFFLINE"] = "1"
@@ -163,7 +166,14 @@ else:
 # ---- the rest: transformer, VAEs ----
 t = time.time()
 pipe = blocks.init_pipeline(a.model, components_manager=None)
-pipe.load_components(**load_kwargs)
+if a.replay_only:
+    # The loop keeps its latents in fp32 whatever the transformer holds (before_denoise.py), so a replayed run is
+    # the same arithmetic as the run that wrote the forwards; the transformer here only fills its place.
+    if not (out / "forward00.pt").exists():
+        raise SystemExit("--replay-only: no forward on disk")
+    pipe.load_components(**dict(load_kwargs, dtype={"transformer": torch.bfloat16, "default": torch.float32}))
+else:
+    pipe.load_components(**load_kwargs)
 must_have(pipe)
 transformer = pipe.transformer
 say(f"components loaded in {time.time() - t:.0f}s; transformer dtype {next(transformer.parameters()).dtype}")
@@ -284,7 +294,11 @@ def forward_or_replay(*args, **kwargs):
         ):
             forward["replayed"] = True
             return kept["v"].to(kwargs["hidden_states"].dtype), kept["va"].to(kwargs["audio_hidden_states"].dtype)
+        if a.replay_only:
+            raise SystemExit(f"--replay-only: {saved.name} is on disk but its input differs from the loop's")
         say(f"{saved.name} is on disk but its input differs from the loop's: computed again")
+    if a.replay_only:
+        raise SystemExit(f"--replay-only: {saved.name} is not on disk")
     return _forward(*args, **kwargs)
 
 
@@ -324,7 +338,7 @@ subprocess.run(
 record = dict(
     which=a.which, diffusers=diffusers.__version__, torch=torch.__version__, threads=a.threads, seed=a.seed,
     height=a.height, width=a.width, num_frames=a.num_frames, frames=len(video), recipe=recipe, workflow=workflow,
-    image=a.image,
+    image=a.image, replay_only=a.replay_only,
     prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
     noise_sha256=[sha(d) for d in draws], noise_shapes=[list(d.shape) for d in draws],
     video_sigmas=[float(s) for s in pipe.scheduler.sigmas], audio_sigmas=[float(s) for s in pipe.audio_scheduler.sigmas],
