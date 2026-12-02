@@ -426,7 +426,6 @@ Tensor div_scalar_impl(
     // tests/ttnn/unit_tests/operations/eltwise/test_binary_fp32.py. Remove this
     // workaround when #43209 is fixed.
     const bool suppress_fap = fast_and_approximate_mode && input.dtype() == DataType::BFLOAT16;
-    const bool effective_fap = suppress_fap ? false : fast_and_approximate_mode;
 
     // A preallocated output pins the result dtype exactly like an explicit dtype does, so the two
     // have to agree before either can decide how the quotient is rounded.
@@ -443,6 +442,9 @@ Tensor div_scalar_impl(
     const DataType result_dtype = requested_dtype.value_or(input.dtype());
     const bool cast_after_rounding = result_dtype != DataType::FLOAT32 &&
                                      (requested_dtype.has_value() || tt::tt_metal::is_floating_point(input.dtype()));
+    // The FPU x * recip(y) quotient can land just past an integer, which floor/trunc then keep; the quotient that
+    // gets rounded and narrowed must be the exact one, whatever the input dtype.
+    const bool effective_fap = fast_and_approximate_mode && !suppress_fap && !cast_after_rounding;
     const std::optional<const DataType> quotient_dtype =
         cast_after_rounding ? std::optional<const DataType>{DataType::FLOAT32} : output_dtype;
     const std::optional<Tensor> quotient_output = cast_after_rounding ? std::optional<Tensor>{} : output_tensor;
@@ -640,7 +642,6 @@ Tensor div(
     // tests/ttnn/unit_tests/operations/eltwise/test_binary_fp32.py. Remove this
     // workaround when #43209 is fixed.
     const bool suppress_fap = fast_and_approximate_mode && input_dtype == DataType::BFLOAT16;
-    const bool effective_fap = suppress_fap ? false : fast_and_approximate_mode;
 
     // A preallocated output pins the result dtype exactly like an explicit dtype does, so the two
     // have to agree before either can decide how the quotient is rounded.
@@ -657,6 +658,9 @@ Tensor div(
     const DataType result_dtype = requested_dtype.value_or(input_a.dtype());
     const bool cast_after_rounding = result_dtype != DataType::FLOAT32 &&
                                      (requested_dtype.has_value() || tt::tt_metal::is_floating_point(input_a.dtype()));
+    // The FPU x * recip(y) quotient can land just past an integer, which floor/trunc then keep; the quotient that
+    // gets rounded and narrowed must be the exact one, whatever the input dtype.
+    const bool effective_fap = fast_and_approximate_mode && !suppress_fap && !cast_after_rounding;
     const std::optional<const DataType> quotient_dtype =
         cast_after_rounding ? std::optional<const DataType>{DataType::FLOAT32} : output_dtype;
     const std::optional<Tensor> quotient_output = cast_after_rounding ? std::optional<Tensor>{} : output_tensor;

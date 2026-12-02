@@ -229,10 +229,12 @@ def test_divide_round_modes_narrowing_placement(device, rounding_mode, placement
         assert_equal(golden.float(), ttnn.to_torch(result).float())
 
 
+@pytest.mark.parametrize("fast_and_approximate_mode", [False, True])
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
-def test_divide_round_modes_bfloat8_b(device, rounding_mode):
+def test_divide_round_modes_bfloat8_b(device, rounding_mode, fast_and_approximate_mode):
     """bfloat8_b inputs and output: the float32 quotient is rounded, then narrowed to bfloat8_b. The quotients stay
-    below 128 in magnitude, where bfloat8_b's step is at most 1, so every rounded quotient is exact in it.
+    below 128 in magnitude, where bfloat8_b's step is at most 1, so every rounded quotient is exact in it. Fast mode
+    does not apply to a quotient that is rounded and then narrowed, so it gives the same result.
     """
     torch.manual_seed(0)
     input_a = torch.randint(-120, 121, (1, 1, 64, 64)).float() + torch.rand(1, 1, 64, 64).round(decimals=1)
@@ -242,13 +244,27 @@ def test_divide_round_modes_bfloat8_b(device, rounding_mode):
     # What the device holds: the inputs quantized to bfloat8_b.
     a, b = ttnn.to_torch(tt_a).float(), ttnn.to_torch(tt_b).float()
 
-    result = ttnn.divide(tt_a, tt_b, rounding_mode=rounding_mode)
+    result = ttnn.divide(tt_a, tt_b, rounding_mode=rounding_mode, fast_and_approximate_mode=fast_and_approximate_mode)
     assert result.dtype == ttnn.bfloat8_b
     assert_equal(torch.div(a, b, rounding_mode=rounding_mode), ttnn.to_torch(result).float())
 
-    result = ttnn.divide(tt_a, 3.0, rounding_mode=rounding_mode)
+    result = ttnn.divide(tt_a, 3.0, rounding_mode=rounding_mode, fast_and_approximate_mode=fast_and_approximate_mode)
     assert result.dtype == ttnn.bfloat8_b
     assert_equal(torch.div(a, 3.0, rounding_mode=rounding_mode), ttnn.to_torch(result).float())
+
+
+@pytest.mark.xfail(strict=True, reason="#66568: widening an operand below 2**-104 to float32 on device adds ~2**-127")
+@pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
+def test_divide_round_modes_near_minimum_normal_operands(device, rounding_mode):
+    """The lanes _tiny_operand masks elsewhere: with near-minimum-normal bfloat16 operands the float32 quotient picks
+    up the widening error, so for example floor(2**-126 / -2**-126) is not -1. Strict, so it flips once #66568 is
+    fixed."""
+    input_a = torch.tensor([[2.0**-126, 2.0**-126, 3 * 2.0**-127, 2.0**-110]], dtype=torch.bfloat16)
+    input_b = torch.tensor([[-(2.0**-126), 2.0**-126, -(2.0**-126), 2.0**-120]], dtype=torch.bfloat16)
+    tt_a = ttnn.from_torch(input_a, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_b = ttnn.from_torch(input_b, layout=ttnn.TILE_LAYOUT, device=device)
+    result = ttnn.to_torch(ttnn.divide(tt_a, tt_b, rounding_mode=rounding_mode)).float()
+    assert_equal(torch.div(input_a.float(), input_b.float(), rounding_mode=rounding_mode), result)
 
 
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
