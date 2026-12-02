@@ -67,6 +67,21 @@ if [[ "${PIPELINE:-}" != nightly && "${PIPELINE:-}" != baseline ]]; then
   PYTEST_MARK_EXPR+=" and not nightly"
 fi
 
+# PMC TRIAL: a fixed sample of tests at 5 code positions
+NODES="$PWD/pmc_trial_nodes.txt"
+col() { pytest --collect-only -q -m "$PYTEST_MARK_EXPR" -p no:cacheprovider "$1" 2>/dev/null | grep "::" || true; }
+{
+  col perf_math_matmul.py | awk 'NR%40==1' | head -40
+  col perf_matmul.py | awk 'NR%25==1' | head -30
+  col perf_reduce.py | awk 'NR%8==1' | head -30
+  col perf_eltwise_unary_datacopy.py | awk 'NR%50==1' | head -8
+  col perf_pack.py | awk 'NR%40==1' | head -8
+  col perf_eltwise_binary_sfpu.py | awk 'NR%50==1' | head -8
+} > "$NODES"
+echo "PMC trial nodes: $(wc -l < "$NODES")"; cut -d: -f1 "$NODES" | sort | uniq -c
+mapfile -t TRIAL_FILES < <(cut -d: -f1 "$NODES" | sort -u)
+export LLK_CODE_SHIFTS="0 4 20 36 52" LLK_WINDOW_HASH=1
+PMC_ARGS=()
 REPORT="pytest-report-blackhole-${GROUP}${LLK_PERF_REPORT_TAG:-}"
 COMPILE_XML="${REPORT}-compile.xml"
 RUN_XML="${REPORT}-run.xml"
@@ -74,13 +89,13 @@ RUN_XML="${REPORT}-run.xml"
 if [[ "$PHASE" != run ]]; then
   pytest $PYTEST_COMPILE_EXTRA "${SPEED_OF_LIGHT_ARGS[@]}" "${DEBUG_SYMBOL_ARGS[@]}" --compile-producer -n "$COMPILE_WORKERS" -m "$PYTEST_MARK_EXPR" --timeout=60 \
     --perf-splits "$N_GROUPS" --perf-group "$GROUP" \
-    --junitxml="$COMPILE_XML" -o "python_files=perf_*.py" .
+    --junitxml="$COMPILE_XML" --node-list="$NODES" "${TRIAL_FILES[@]}"
 fi
 [[ "$PHASE" == compile ]] && exit 0
 
 pytest $PYTEST_RUN_EXTRA "${SPEED_OF_LIGHT_ARGS[@]}" "${DEBUG_SYMBOL_ARGS[@]}" --compile-consumer --dist loadgroup -n 15 "${EXITFIRST_ARGS[@]}" -m "$PYTEST_MARK_EXPR" --timeout=60 \
   --perf-splits "$N_GROUPS" --perf-group "$GROUP" \
-  --junitxml="$RUN_XML" -o "python_files=perf_*.py" .
+  --junitxml="$RUN_XML" --node-list="$NODES" "${PMC_ARGS[@]}" "${TRIAL_FILES[@]}"
 if [[ -f "$COMPILE_XML" ]]; then
   junitparser merge "$COMPILE_XML" "$RUN_XML" "${REPORT}.xml"
 else
