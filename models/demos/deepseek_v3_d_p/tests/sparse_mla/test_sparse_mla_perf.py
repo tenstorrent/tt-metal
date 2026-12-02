@@ -101,12 +101,12 @@ MARGIN_OVERRIDES = {("glm_5_3-no_indexer", "Galaxy 4x4 subtorus", "long", "untra
 REAL_GATED = ("64k", "512k")
 _REAL_TARGETS_MS = {
     "glm_5_3": {
-        "L58-median": (2.89, 2.41, 6.38, 5.93),
-        "L42-max": (2.92, 2.42, 7.01, 6.53),
+        "L58-median": (2.58, 2.13, 6.11, 5.68),
+        "L42-max": (2.61, 2.16, 6.89, 6.46),
     },
     "glm_5_3-no_indexer": {
-        "L58-median": (2.00, 1.58, 2.02, 1.62),
-        "L42-max": (1.98, 1.61, 2.69, 2.28),
+        "L58-median": (1.60, 1.21, 1.76, 1.28),
+        "L42-max": (1.69, 1.24, 2.31, 1.92),
     },
 }
 PERF_TARGETS_MS = {
