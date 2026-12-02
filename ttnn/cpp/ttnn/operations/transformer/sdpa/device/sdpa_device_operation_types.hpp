@@ -35,8 +35,8 @@ struct SDPAParams {
     ttnn::operations::transformer::PagedCacheGeometryOverride paged_cache_geometry;
     bool output_concat_heads = false;
     // The kernels take the Q and K sequence lengths at run time, so a new
-    // length builds a program from compiled kernels instead of compiling new
-    // ones (non-causal, no mask, standard compute path).
+    // length reuses the cached program and rewrites its runtime args
+    // (non-causal, no mask, standard compute path).
     bool runtime_seq_len = false;
 };
 
