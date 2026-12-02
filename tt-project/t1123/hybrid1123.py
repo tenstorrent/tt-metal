@@ -18,6 +18,9 @@ a = silu(time_embedder(t)) from base H3's time embedder and z = (a - mean) @ B.T
                REST "none": nothing, the AdaLN follows such a change only along the 8 directions.
 As one linear:  W = W8 @ Q.T @ B + W_base - W_base @ B.T @ inv(B @ B.T) @ B,  b = b8 + W8 @ c - W @ mean  (cast to
 base H3's dtype). The time embedder (4 tensors) stays base H3's: the file has none.
+A tensor taken from the file as it is and stored in another dtype than base H3's (base H3 keeps proj_in/out and
+audio_proj_in/out in F32, the ErosMax files are all BF16) is cast to base H3's dtype; a cast that changes a value stops
+the build (the first builds of v1n and v1nm025 stopped on the folder's dtype check instead, 15:26 PST 12-02).
 For each linear the script checks on all 1025 grid points that  W @ silu(time_embedder(t)) + b  (the tensors as
 written) gives what the file's  W8 @ table[t] + b8  gives; a linear over LIMIT stops the build.
 HYBRID1123_DRY=N: the plan, the curve residuals and the check on N of the 51 linears; nothing is written.
@@ -200,7 +203,7 @@ def main():
                 rec["adaln"] += rec["shards"][shard].pop("adaln_rows", [])
                 print(f"HYBRID1123 {shard}: kept from an earlier run", flush=True)
                 continue
-            out, rows = {}, []
+            out, rows, recast = {}, [], []
             with safe_open(os.path.join(base_t, shard), "pt") as h:
                 for name in h.keys():
                     base = h.get_slice(name)
@@ -221,6 +224,12 @@ def main():
                         last = (key, conv.convert_comfy_state_dict({key: src.get_tensor(key)}))
                     tensor = last[1][name]
                     assert list(tensor.shape) == list(base.get_shape()), (name, tensor.shape, base.get_shape())
+                    dtype = DTYPES[base.get_dtype()]
+                    if tensor.dtype != dtype:  # base H3 keeps 8 of these in F32 (proj_in/out, audio_proj_in/out); the ErosMax files are all BF16
+                        cast = tensor.to(dtype)
+                        assert torch.equal(cast.to(tensor.dtype), tensor), (name, str(tensor.dtype), str(dtype), "the cast to base H3's dtype changes values")
+                        recast.append(name)
+                        tensor = cast
                     out[name] = tensor.contiguous()
             held[:] = None, None
             dtypes = sorted({str(v.dtype) for v in out.values()})
@@ -230,7 +239,9 @@ def main():
             assert set(got) == set(want), shard
             bad = [k for k in want if got[k]["shape"] != want[k]["shape"] or got[k]["dtype"] != want[k]["dtype"]]
             assert not bad, (shard, bad[:5], got[bad[0]], want[bad[0]])
-            rec["shards"][shard] = {"tensors": len(out), "bytes": os.path.getsize(dst), "dtypes": dtypes}
+            rec["shards"][shard] = {"tensors": len(out), "bytes": os.path.getsize(dst), "dtypes": dtypes, "recast_to_base_dtype": recast}
+            if recast:
+                print(f"HYBRID1123 {shard}: {len(recast)} of the file's tensors cast to base H3's dtype, values unchanged: {recast}", flush=True)
             rec["adaln"] += rows
             prog = json.load(open(tmp + "/progress.json")) if os.path.exists(tmp + "/progress.json") else {}
             prog[shard] = dict(rec["shards"][shard], adaln_rows=rows)
