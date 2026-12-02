@@ -187,7 +187,10 @@ Speedup = baseline ns / lever ns.
 
 Two regimes flip verdict per board (`kind` is per architecture in the test):
 1024 B-row coalescing and affinity added after coalescing. A measured gain
-below ~1.12× is logged, not asserted (`perf_test_utils.regime_bound`).
+below ~1.12× is logged, not asserted (`perf_test_utils.regime_bound`). A board
+whose Tensix-core count differs from the one its arch was measured on (BH 12×10
+or 13×10 → 120 / 128, WH 8×7 → 48) runs the same per-core work at a DRAM
+contention nobody measured, so there every regime is logged, not asserted.
 
 ```bash
 scripts/run_safe_pytest.sh --run-all tests/ttnn/unit_tests/operations/examples/test_read_coalescing.py::test_read_coalescing_regimes

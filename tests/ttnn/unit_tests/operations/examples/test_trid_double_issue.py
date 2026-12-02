@@ -253,10 +253,11 @@ _REGIMES = [
 
 @pytest.mark.parametrize("regime", _REGIMES, ids=[r[0] for r in _REGIMES])
 def test_trid_double_issue_regimes(device, regime):
-    """full_barrier ahead=3 vs trid, alternated `_measure_ns` trials; verdict from check_regime.
-    Correctness of both readers: test_trid_double_issue_correctness / _strong_baseline_correctness."""
+    """full_barrier ahead=3 vs trid, both checked bitwise exact, then alternated `_measure_ns` trials; verdict from
+    check_regime. The correctness tests do not cover these (block, depth, ahead) points, so the check is here."""
     rid, block, trids, kind, measured = regime
     tt_input = _make_input(device, ttnn.bfloat16)
+    expected = ttnn.to_torch(tt_input)
 
     def runner(variant, **kw):
         return lambda: trid_double_issue(tt_input, variant=variant, block=block, cb_blocks=6, num_cores=1, **kw)
@@ -265,6 +266,10 @@ def test_trid_double_issue_regimes(device, regime):
         "base": runner("full_barrier", num_trids=2, ahead=_REGIME_AHEAD),
         "trid": runner("trid_double_issue", num_trids=trids),
     }
+    for name, run in runners.items():
+        out = ttnn.to_torch(run())
+        diff = (out - expected).abs().max()
+        assert torch.equal(out, expected), f"{rid} {name}: copy is not bitwise exact (max |diff| {diff})"
 
     def measure():
         samples = alternating_samples(runners, lambda f: _measure_ns(device, f), trials=_REGIME_TRIALS)
