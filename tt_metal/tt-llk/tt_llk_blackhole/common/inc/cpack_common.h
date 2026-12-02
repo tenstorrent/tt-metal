@@ -327,6 +327,106 @@ __attribute__((noinline)) bool is_packer_to_L1_conversion_supported(const DataFo
     return is_packer_to_L1_early_conversion_supported(in_reg, out_l1) || is_packer_to_L1_late_conversion_supported(in_reg, out_l1);
 }
 
+// The mask context in a halfword of its own, so a kernel that stores none folds the select: byte 0 matmul (1) or
+// other, byte 1 a pack-thread SFPU init ran (sticky).
+[[maybe_unused]] alignas(2) static std::uint8_t pack_ctx[2] = {0, 0};
+inline void llk_pack_math_context(const std::uint8_t context)
+{
+    (void)context;
+}
+inline void llk_pack_sfpu_context()
+{
+}
+
+// Specialized by the matmul API headers (1 matmul.h, 2 experimental/2_0/matmul.h, 3 experimental/matmul_custom.h).
+template <int api>
+struct llk_pack_matmul_api
+{
+    static constexpr bool value = false;
+};
+// Specialized by layernorm.h: the norm kernels, which include matmul.h without being bound by matmul.
+template <int api>
+struct llk_pack_norm_api
+{
+    static constexpr bool value = false;
+};
+// Specialized by the compute API (pack_math_context.h) with the kernel's MATH_FIDELITY, which a tt-llk test defines only when it
+// names a fidelity.
+template <int api>
+struct llk_pack_lofi_api
+{
+    static constexpr bool value = false;
+};
+// Only a kernel with a matmul API reaches the matmul contexts; dep, a template parameter of the caller, delays the lookup.
+template <std::uint32_t dep>
+constexpr bool llk_pack_matmul_kernel()
+{
+    return llk_pack_matmul_api<dep * 0 + 1>::value || llk_pack_matmul_api<dep * 0 + 2>::value || llk_pack_matmul_api<dep * 0 + 3>::value;
+}
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wnon-template-friend"
+template <int>
+struct llk_pack_shape_tag
+{
+    friend auto llk_pack_shape_used(llk_pack_shape_tag);
+};
+#pragma GCC diagnostic pop
+// A probe that ran before a later mark keeps its earlier result, as on GCC 15; GCC 16 reports that as an error.
+#pragma GCC diagnostic push
+#if __GNUC__ >= 16
+#pragma GCC diagnostic ignored "-Wsfinae-incomplete"
+#endif
+template <int N>
+struct llk_pack_shape_set
+{
+    friend auto llk_pack_shape_used(llk_pack_shape_tag<N>)
+    {
+        return true;
+    }
+};
+
+#pragma GCC diagnostic pop
+// Specialized by the headers of the pack-thread SFPU inits (compute_kernel_api.h, seven eltwise_unary headers and
+// experimental/sfpu_binary_bcast_pack.h).
+template <int api>
+struct llk_pack_sfpu_api
+{
+    static constexpr bool value = false;
+};
+
+// Specialized by the SDPA SFPU header (ckernel_sfpu_sdpa.h): SDPA compute kernels.
+template <int api>
+struct llk_pack_sdpa_api
+{
+    static constexpr bool value = false;
+};
+template <std::uint32_t dep>
+constexpr bool llk_pack_sfpu_kernel()
+{
+    return llk_pack_sfpu_api<dep * 0 + 1>::value || llk_pack_sfpu_api<dep * 0 + 2>::value || llk_pack_sfpu_api<dep * 0 + 3>::value ||
+           llk_pack_sfpu_api<dep * 0 + 4>::value || llk_pack_sfpu_api<dep * 0 + 5>::value || llk_pack_sfpu_api<dep * 0 + 6>::value ||
+           llk_pack_sfpu_api<dep * 0 + 7>::value || llk_pack_sfpu_api<dep * 0 + 8>::value || llk_pack_sfpu_api<dep * 0 + 9>::value;
+}
+
+// 0 other, 1 matmul, 2 matmul with a pack-thread SFPU: without a matmul API 0 at compile time, without a pack-thread
+// SFPU header never 2.
+template <std::uint32_t matmul_kt>
+inline std::uint32_t llk_pack_context()
+{
+    if constexpr (!llk_pack_matmul_kernel<matmul_kt>())
+    {
+        return 0;
+    }
+    else
+    {
+        std::uint16_t half;
+        __builtin_memcpy(&half, pack_ctx, sizeof(half));
+        const std::uint32_t sfpu = llk_pack_sfpu_kernel<matmul_kt>() && (half >> 8) != 0 ? 1 : 0;
+        return (half & 0xff) != 0 ? 1 + sfpu : 0;
+    }
+}
+
 template <PackMode pack_mode = PackMode::Default>
 inline void set_packer_strides(const std::uint32_t pack_src_format, const std::uint32_t tile_c_dim)
 {
@@ -411,6 +511,32 @@ inline void reconfigure_exp_threshold(const std::uint32_t pack_dst_format)
 
     cfg_reg_rmw_tensix<THCON_SEC0_REG1_Exp_threshold_ADDR32, 0, THRESHOLD_RMW_MASK>(threshold_rmw_data);
 }
+// A header that writes the pack address modes or X counter without the other-program mark specializes its tag.
+template <int tag>
+inline constexpr bool pack_init_writer = false;
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wnon-template-friend"
+template <int>
+struct llk_pack_out_tag
+{
+    friend auto llk_pack_out_used(llk_pack_out_tag);
+};
+#pragma GCC diagnostic pop
+// A probe that ran before a later mark keeps its earlier result, as on GCC 15; GCC 16 reports that as an error.
+#pragma GCC diagnostic push
+#if __GNUC__ >= 16
+#pragma GCC diagnostic ignored "-Wsfinae-incomplete"
+#endif
+template <int N>
+struct llk_pack_out_set
+{
+    friend auto llk_pack_out_used(llk_pack_out_tag<N>)
+    {
+        return true;
+    }
+};
+#pragma GCC diagnostic pop
 
 template <bool is_fp32_dest_acc_en>
 inline void set_packer_config(
