@@ -137,6 +137,23 @@ Six one-clip jobs on the served tree 9cf21b09f31b, hedgehog start frame seed 44,
 - The clip index's "3 record errors" are the three split arms whose clips do not exist yet (4 before ox ended).
 - No device job was submitted in this run.
 
+## Run 4245 (12-02, 11:55 to 12:10 PST; woken by the coordinator's 11:45 update)
+
+- The update said all six chains had ended and nothing of ours was left in blx04's line. Not so: `tt-device-mcp
+  status` at 12:00 showed job 243 (og, matmul mode alone) at place 2 and job 246 (of, FF-up alone) at place 5, chains
+  s1/s2 and the watcher own3 alive. Acked by `ttp note`. No job submitted.
+- Read split-ox (ring SDPA alone, job 235) and split-oq (to_qkv alone, job 237): numbers from `pairs/tell-split-o?.txt`
+  and TABLE.txt, stills `crops/split-o?-detail.png` and `-framediff-text.png`.
+  - to_qkv alone: static -26% / -23% (92% / 90% of the four-off gain): carries the static-region gain by the two-thirds
+    test, +0.02 s a forward (1.829 s). Detail +0% / -3%: none. Crop like as served.
+  - ring SDPA alone: detail +11% / +3% (101% / 34%), static -14% / -12% (51% / 48%), +0.35 s a forward (2.154 s). The
+    crop shows the eyelashes of the four-off clip. Carries neither measure alone.
+- Reads, split section, per-switch cost line and "Not checked" rewritten in mkreads1150.py; table and page rebuilt
+  (commit 2cb1989a2169). Posted by `ttp notify` (queued to the run's end). Progress on o439 and o423.
+- Note 81bd1f2ca4e83fa9 to sulphur (12:02, no request): the two arms' numbers, to_qkv alone brings most of the
+  static-region gain at almost no cost, the last note follows when og and of end.
+- `own/read/split` is not touched: the split is not complete.
+
 ## Next run (woken by probe1150.sh)
 
 1. `bash probe1150.sh` says why. `/home/smarton/fasth3/data/t1150/own/own.log`, `told/`, `built/`, each chain's
@@ -147,8 +164,9 @@ Six one-clip jobs on the served tree 9cf21b09f31b, hedgehog start frame seed 44,
    ring-attention matmul alone brings the face back, +0.34 s a forward; matmul mode +0.05 s and FF-up +0.045 s alone
    do not; here ring SDPA alone gives 101% / 34% of detail and about half of static). Read the 4x detail crops of
    the one-off pairs (`crops/split-o?-detail.png`) for the by-eye half. Post the read with `ttp notify --severity
-   normal`; send the promised note to sulphur naming the switch or the shares (`ttp note --to sulphur`, under 4,000
-   characters, ends `[Authored by AI]`; it follows notes ccc4c2117fec789b and 0a2eb137385c9a72). Rewrite the split
+   normal` (the ox and oq halves were posted in run 4245: only og, of and the final answer on detail are new);
+   send the last note to sulphur naming the switch or the shares (`ttp note --to sulphur`, under 4,000
+   characters, ends `[Authored by AI]`; it follows notes ccc4c2117fec789b, 0a2eb137385c9a72 and 81bd1f2ca4e83fa9). Rewrite the split
    and cost sections in mkreads1150.py, then `python3 -B mkreads1150.py && python3 -B mkpairs1150.py &&
    ./page1150.sh table`. `touch own/read/split`.
 3. Mystic 8 (own-m8-ex4, own-m8-alley) does not show the gain by RULE.txt (read in run 4216): no tree default
