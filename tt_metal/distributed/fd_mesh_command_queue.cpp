@@ -448,8 +448,10 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         }
         trace_nodes_.push_back(MeshTraceNode{});
         auto& trace_node = trace_nodes_.back();
-        bool use_prefetcher_cache =
-            mesh_workload.impl().get_finalized_metadata().max_program_kernels_sizeB <= this->prefetcher_cache_sizeB_;
+        // As in MeshWorkloadImpl::generate_dispatch_commands: a workload with no kernel binary bytes (a mock) has no
+        // kernel binary buffer, so it cannot use the prefetcher cache.
+        const uint32_t kernels_sizeB = mesh_workload.impl().get_finalized_metadata().max_program_kernels_sizeB;
+        bool use_prefetcher_cache = kernels_sizeB && kernels_sizeB <= this->prefetcher_cache_sizeB_;
         for (auto& [device_range, program] : mesh_workload.get_programs()) {
             trace_node.trace_nodes.push_back(std::pair<MeshCoordinateRange, TraceNode>(
                 device_range,
