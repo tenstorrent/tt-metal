@@ -25,7 +25,10 @@ ttnn::Tensor unified_routed_expert_moe(
     const std::optional<std::vector<ttnn::Tensor>>& up_biases,
     const std::optional<std::vector<ttnn::Tensor>>& down_biases,
     uint32_t min_active_tokens,
-    uint32_t max_active_tokens) {
+    uint32_t max_active_tokens,
+    uint32_t gu_block_w,
+    uint32_t max_per_core_m,
+    const std::optional<ttnn::Tensor>& x_row_index) {
     // Single fused device op across ALL local experts. This builds ONE program
     // whose reader/compute/writer kernels iterate over every local expert.
     TT_FATAL(
@@ -79,9 +82,14 @@ ttnn::Tensor unified_routed_expert_moe(
     //     own region. Left uninitialized (downstream combine reads only written
     //     rows, bounded per expert).
     const bool x_is_row_major = dispatched_buffer.layout() == tt::tt_metal::Layout::ROW_MAJOR;
+    TT_FATAL(!x_row_index.has_value() || x_is_row_major, "x_row_index needs a ROW_MAJOR x (a table of token rows)");
+    // With a row index the regions live in the index's row space, not in x's: the output has the index's rows.
+    const ttnn::Shape output_shape =
+        x_row_index.has_value() ? ttnn::Shape({x_row_index->logical_shape()[-1], dispatched_buffer.logical_shape()[-1]})
+                                : dispatched_buffer.logical_shape();
     const ttnn::Tensor output =
         x_is_row_major ? ttnn::empty(
-                             dispatched_buffer.logical_shape(),
+                             output_shape,
                              tt::tt_metal::DataType::BFLOAT8_B,
                              tt::tt_metal::Layout::TILE,
                              dispatched_buffer.device(),
@@ -108,7 +116,10 @@ ttnn::Tensor unified_routed_expert_moe(
         up_biases_v,
         down_biases_v,
         min_active_tokens,
-        max_active_tokens);
+        max_active_tokens,
+        gu_block_w,
+        max_per_core_m,
+        x_row_index);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn
