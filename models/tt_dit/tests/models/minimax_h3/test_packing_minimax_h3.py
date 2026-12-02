@@ -8,10 +8,13 @@ minimax-h3 diffusers branch; when that branch is installed the layout is re-chec
 
 import hashlib
 
+import numpy as np
 import pytest
 import torch
 
 from ....pipelines.minimax_h3 import packing as p
+from ....pipelines.minimax_h3 import packing_ref2va as rp
+from ....pipelines.minimax_h3 import references as R
 
 # (label, latent_height, latent_width, num_frames, keyframe_anchors)
 BRINGUP = ("bringup", 544 // 16, 960 // 16, 124, ("first", "last"))
@@ -23,6 +26,9 @@ GOLDEN = {
     "bringup": (21301, 37, 207, "dcd77044930c7e5f", "320f230cf65b8e0b"),
     "canonical": (60101, 57, 320, "3d2878587ddfdc7d", "bc71672198e60490"),
 }
+
+# One 1024x1024 reference picture, 6 s 1344x768: sequence_length and the two digests of today's ref2va layout
+REF2VA_PLAIN = (49860, "0fbd9780b1f54371", "b1e727a2afd24f59")
 
 TEXT_LEN = 997
 VISION_BLOCK = slice(20, 70)  # a keyframe's vision block: text rows tagged video
@@ -149,6 +155,58 @@ def test_keyframe_anchor_times():
     )
     assert last_time > video_time.max()
     assert float(last_time - video_time.max()) == pytest.approx(5.0)
+
+
+def _ref2va_layout(*references):
+    """The ref2va layout of a 6 s 1344x768 request, with each picture's latent size as its encode gives it."""
+    prepared, num_frames = R.prepare_references(list(references), 158, 32000, target_height=768, target_width=1344)
+    for reference in prepared:
+        reference.latent_width, reference.latent_height = (side // 16 for side in reference.image.size)
+    frames, audio = p.video_latent_num_frames(num_frames), p.audio_latent_num_frames(num_frames)
+    return prepared, rp.build_ref2va_packed_sequence(_text_tags(), prepared, frames, 48, 84, audio, (1, 2, 2))
+
+
+def test_ref2va_anchored_pictures_sit_on_the_targets_first_and_last_frame():
+    """An anchored reference picture is placed as an fl2va keyframe; a request without one packs as before."""
+    picture = lambda width, height: np.full((height, width, 3), 128, dtype=np.uint8)
+    sheet = rp.MiniMaxH3Reference(image=picture(1024, 1024))
+    start = rp.MiniMaxH3Reference(image=picture(1920, 1080), anchor="first")
+    last = rp.MiniMaxH3Reference(image=picture(1344, 768), anchor="last")
+
+    _, plain = _ref2va_layout(sheet)
+    assert (plain.sequence_length, _digest(plain.position_ids), _digest(plain.token_tags)) == REF2VA_PLAIN
+
+    # Anchored pictures are packed after the caller's own, on the target's canvas.
+    prepared, layout = _ref2va_layout(start, sheet, last)
+    assert [reference.anchor for reference in prepared] == [None, "first", "last"]
+    assert [reference.image.size for reference in prepared[1:]] == [(1344, 768)] * 2
+
+    rows = 24 * 42
+    sheet_end = TEXT_LEN + prepared[0].num_video_rows
+    first_rows = layout.position_ids[sheet_end : sheet_end + rows]
+    last_rows = layout.position_ids[sheet_end + rows : sheet_end + 2 * rows]
+    video = layout.position_ids[layout.video_indices[layout.num_condition_video_rows :]]
+    origin = float(TEXT_LEN + 1)  # the sheet's one slot; the anchored pictures take none
+
+    assert layout.num_condition_video_rows == prepared[0].num_video_rows + 2 * rows
+    assert torch.equal(layout.position_ids[:sheet_end], plain.position_ids[:sheet_end])
+    assert torch.equal(layout.position_ids[sheet_end + 2 * rows :], plain.position_ids[sheet_end:])
+    assert torch.equal(first_rows, video[:rows])
+    assert torch.equal(last_rows[:, 1:], video[:rows, 1:])
+    assert (first_rows[:, 0] == origin).all()
+    last_time = origin + p._temporal_position_span(p.video_latent_num_frames(158)) - p._ROPE_FRAME_RESCALE
+    assert (last_rows[:, 0] == last_time).all()
+    fl2va = _layout(48, 84, 158, ("first", "last")).position_ids[TEXT_LEN : TEXT_LEN + 2 * rows]
+    assert torch.equal(fl2va[:, 1:], torch.cat([first_rows, last_rows])[:, 1:])
+    assert torch.allclose(fl2va[:, 0] + 1.0, torch.cat([first_rows, last_rows])[:, 0], rtol=0, atol=1e-9)
+
+
+def test_ref2va_anchor_is_first_or_last_on_an_image(expect_error):
+    picture = np.zeros((64, 64, 3), dtype=np.uint8)
+    with expect_error(ValueError, "anchor must be"):
+        rp.MiniMaxH3Reference(image=picture, anchor="middle")
+    with expect_error(ValueError, "anchor must be"):
+        rp.MiniMaxH3Reference(video=np.zeros((22, 64, 64, 3), dtype=np.uint8), anchor="first")
 
 
 @pytest.mark.parametrize("case", [BRINGUP, CANONICAL, T2VA], ids=lambda c: c[0])
