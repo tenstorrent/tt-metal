@@ -49,6 +49,8 @@ def _params():
 
 
 ID = f"dsv41-{R}x{C}-{FAB}-sp{SP_AXIS}-{CHUNK}-{MODE}-{os.environ.get('PFAB_OPS', 'fork')}"
+if os.environ.get("PFAB_TAG"):  # (a run label in the result line and the saved output's name, e.g. relay on / off)
+    ID += "-" + os.environ["PFAB_TAG"]
 
 
 @pytest.mark.parametrize(
