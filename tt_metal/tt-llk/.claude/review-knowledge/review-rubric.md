@@ -26,11 +26,14 @@ guarantee. TRISC instruction memory is small, so code size matters.
 - **DEST / SRCB reuse corruption** — e.g. `UnpackToDestFp32` leaking via
   `DEST_TO_SRCB` reuse corrupted `binary_dest_reuse` ELWMUL on BH
   (nondeterministic, watcher-masked). Scrutinise DEST-reuse / fp32-dest paths.
-- **`unpack_to_dest` skips Math** — when unpacking straight to DEST, the Math
-  thread should do nothing functional and the dvalid/client setup must reflect
-  only UNPACK + PACK clients (no FPU client). Flag leftover Math programming, an
-  `unpack_dest_dvalid`/`setup_dvalid` block, or an FPU client left in for the
-  unpack-to-dest path — it does nothing or corrupts.
+- **`unpack_to_dest` replaces the FPU copy, not all Math work** — when unpacking
+  straight to DEST, no FPU datacopy should run on that tile. Flag a leftover FPU
+  copy, or, on Quasar, a pure copy whose dest-dvalid chain still has an FPU
+  client (it should be UNPACK → PACK). Don't flag what still belongs there: an
+  SFPU op on the unpacked tile (Quasar chain UNPACK → SFPU → PACK), an FPU
+  broadcast from DEST (UNPACK → FPU → PACK), the WH/BH Math-side handshake inside
+  `_llk_math_eltwise_unary_datacopy_<…, unpack_to_dest>`, and the dest-section
+  sync.
 - **`unpack_to_dest` format/DEST bit-width must match** — the direct-to-DEST path
   is only valid when the format bit-width matches DEST mode: non-32-bit +
   `dest_acc=No` (16b→16b), or 32-bit + `dest_acc=Yes` (32b→32b). A mismatch

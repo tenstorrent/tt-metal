@@ -19,11 +19,16 @@ makes a broken kernel pass or a correct one fail.
   `dtype` hardcoded to a single format (e.g. always `bfloat16`) while the test
   parametrizes over formats — the matrix is silently not being exercised, so the
   other formats are untested.
-- **Comparison method must match the format.** Integer formats → **exact**
-  comparison; float formats → PCC with per-format `atol`/`rtol`. Don't PCC-compare
-  ints, and don't apply float tolerances to exact-int paths.
-- **Tilization** — input data is tilized, the golden usually is not. Flag a
-  tilized golden tensor used in the comparison.
+- **Comparison method must match the operation's accuracy contract.** Integer
+  formats → **exact** comparison. Float formats → PCC with per-format
+  `atol`/`rtol` by default, or a ULP budget (`passed_test(..., max_ulp=N)`, which
+  replaces both the tolerance check and PCC) where the op promises one.
+  `max_ulp=0` is a deliberate bit-exact check: don't ask to loosen it to PCC.
+  Don't PCC-compare ints, and don't apply float tolerances to exact-int paths.
+- **Tilization: the golden and the result must share a layout.** Input data is
+  tilized and the golden usually is not. Flag a comparison whose golden and
+  result are in different layouts. A tilized golden is right when the result is
+  read back tiled (e.g. `test_matmul_unpack_tilize.py`), so don't flag that.
 
 ## Test structure & discipline
 
@@ -53,6 +58,9 @@ makes a broken kernel pass or a correct one fail.
 - **Unused / commented / debug code** — remove unused params, commented-out
   blocks, and `print` debug left in test code.
 - **Unsupported-format awareness** — know what isn't supported per arch (e.g.
-  `UInt32` is unsupported on BH/WH/QSR; some formats aren't in the test infra
-  yet) and track the gap with an issue rather than a silent skip.
+  `UInt32` is in the WH/BH format tables but not Quasar's; some formats aren't in
+  the test infra yet). Check the per-arch tables in
+  `tests/python_tests/helpers/format_config.py` and the op's own support before
+  calling a format unsupported, and track a real gap with an issue rather than a
+  silent skip.
 </content>
