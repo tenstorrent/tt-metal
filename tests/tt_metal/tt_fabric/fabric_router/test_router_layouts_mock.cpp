@@ -90,12 +90,10 @@ TEST_F(RouterLayoutMockTest, Vc2BookkeepingAtRouterIndex) {
             direction,
             false,
             counts);
-        const auto rt_args = builder.get_runtime_args();
-        EXPECT_EQ(rt_args.at(vc2), config.sender_channels_connection_semaphore_address[vc2])
+        const auto rt_values = builder.get_runtime_arg_values();
+        EXPECT_EQ(rt_values.connection_semaphores.at(vc2), config.sender_channels_connection_semaphore_address[vc2])
             << "worker_connection_mode=" << worker_connection_mode;
-        EXPECT_EQ(
-            rt_args.at(builder_config::get_max_sender_channel_count(false) + vc2),
-            config.sender_channels_buffer_index_semaphore_address[vc2])
+        EXPECT_EQ(rt_values.producer_cursors.at(vc2), config.sender_channels_buffer_index_semaphore_address[vc2])
             << "worker_connection_mode=" << worker_connection_mode;
     }
     mesh->close();
