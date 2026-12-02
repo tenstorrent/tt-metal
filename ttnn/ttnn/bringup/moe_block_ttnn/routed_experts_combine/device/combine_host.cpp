@@ -22,7 +22,7 @@ RowSlot row_slot(uint32_t W) {
     return p;
 }
 
-StateLayout state_layout(uint32_t N, uint32_t A, uint32_t grants_per_source) {
+StateLayout state_layout(uint32_t N, uint32_t A, uint32_t grants_per_source, bool relay1d) {
     const uint32_t accumulators_padded = (A + 3) / 4 * 4;
     const uint32_t region_bytes = align64(4ull * N * accumulators_padded);
     StateLayout s;
@@ -43,8 +43,128 @@ StateLayout state_layout(uint32_t N, uint32_t A, uint32_t grants_per_source) {
     s.row_headers_offset = s.misc_words_offset + kMiscBytes;
     s.rings_offset = align64(
         s.row_headers_offset + N * kNumHeaders * kHeaderStride +
-        kNumHeaders * 4 * accumulators_padded * (1 + grants_per_source));
+        kNumHeaders * (4 * accumulators_padded * (1 + grants_per_source) + (relay1d ? combine_formats::kRelayDescBytes : 0)));
     return s;
+}
+
+uint32_t hops_along(const MeshTopology& topo, ChipCoord s, ChipCoord t, Dir d) {
+    const bool x = is_x(d);
+    TT_FATAL(x ? s.r == t.r : s.c == t.c, "combine relay: ({}, {}) -> ({}, {}) is off the {} line", s.r, s.c, t.r, t.c, dir_name(d));
+    const int64_t n = x ? topo.C : topo.R;
+    const bool wrap = x ? topo.wrap_x : topo.wrap_y;
+    const int64_t a = x ? s.c : s.r, b = x ? t.c : t.r;
+    int64_t k = is_plus(d) ? b - a : a - b;
+    if (wrap) {
+        k = ((k % n) + n) % n;
+    }
+    TT_FATAL(k > 0 && k < 256, "combine relay: ({}, {}) -> ({}, {}) is not reached moving {}", s.r, s.c, t.r, t.c, dir_name(d));
+    return static_cast<uint32_t>(k);
+}
+
+RelayPlan relay_plan(
+    const MeshTopology& topo,
+    const FirstHops& hops,
+    const std::map<ChipCoord, std::array<std::optional<MeshPort>, 4>>& ports) {
+    const uint32_t N = topo.num_chips();
+    TT_FATAL(hops.N == N, "combine relay: first hops for {} chips, the mesh has {}", hops.N, N);
+    auto on_line = [](ChipCoord a, ChipCoord b, Dir d) { return is_x(d) ? a.r == b.r : a.c == b.c; };
+    RelayPlan plan;
+    for (const auto& [chip, dirs] : ports) {
+        for (const Dir d : kDirs) {
+            if (dirs[static_cast<size_t>(d)].has_value()) {
+                plan[{topo.index(chip), d}].route.assign(N, kRelayNone);
+            }
+        }
+    }
+    auto port = [&](uint32_t chip, Dir d) -> RelayPortPlan& {
+        auto it = plan.find({chip, d});
+        TT_FATAL(it != plan.end(), "combine relay: chip {} has no {} port", chip, dir_name(d));
+        return it->second;
+    };
+    // rings and routes, sources in chip order (so every sub-ring's index is the same on both ends)
+    for (uint32_t si = 0; si < N; ++si) {
+        const ChipCoord s = topo.coord(si);
+        for (uint32_t ti = 0; ti < N; ++ti) {
+            if (ti == si) {
+                continue;
+            }
+            const ChipCoord t = topo.coord(ti);
+            const Dir d1 = hops.at(si, ti);
+            auto& sp = port(si, d1);
+            if (on_line(s, t, d1)) {
+                sp.route[ti] = ti | hops_along(topo, s, t, d1) << 8 | 0xFFu << 16;
+                continue;
+            }
+            const ChipCoord T = is_x(d1) ? ChipCoord{s.r, t.c} : ChipCoord{t.r, s.c};
+            const uint32_t Ti = topo.index(T);
+            TT_FATAL(
+                hops.at(si, Ti) == d1,
+                "combine relay: chip {} reaches {} by {} but its turn chip {} by {}",
+                si, ti, dir_name(d1), Ti, dir_name(hops.at(si, Ti)));
+            const Dir d2 = hops.at(Ti, ti);
+            TT_FATAL(
+                on_line(T, t, d2) && is_x(d2) != is_x(d1),
+                "combine relay: the second leg {} -> {} ({}) is off its line", Ti, ti, dir_name(d2));
+            auto& rp = port(Ti, d2);
+            auto in = std::find(rp.inputs.begin(), rp.inputs.end(), si);
+            if (in == rp.inputs.end()) {
+                rp.inputs.push_back(si);
+                in = rp.inputs.end() - 1;
+            }
+            const uint32_t j = static_cast<uint32_t>(in - rp.inputs.begin());
+            const RelayRing ring{.turn = T, .dir = d2, .input = j};
+            auto k = std::find(sp.rings.begin(), sp.rings.end(), ring);
+            if (k == sp.rings.end()) {
+                sp.rings.push_back(ring);
+                k = sp.rings.end() - 1;
+            }
+            sp.route[ti] = Ti | hops_along(topo, s, T, d1) << 8 | static_cast<uint32_t>(k - sp.rings.begin()) << 16;
+        }
+    }
+    // the hop-credit returns: relay port (T, d2)'s input s is returned by T's port first_hop(T, s) (s on its line)
+    for (auto& [key, rp] : plan) {
+        const auto [Ti, d2] = key;
+        const ChipCoord T = topo.coord(Ti);
+        for (const uint32_t si : rp.inputs) {
+            const Dir dr = hops.at(Ti, si);
+            TT_FATAL(on_line(T, topo.coord(si), dr), "combine relay: hop credits {} -> {} off their line", Ti, si);
+            auto& ret = port(Ti, dr);
+            TT_FATAL((ret.route[si] >> 16 & 0xFFu) == 0xFFu, "combine relay: hop credits {} -> {} not direct", Ti, si);
+            const auto& sp = port(si, hops.at(si, Ti));
+            const auto k = std::find_if(sp.rings.begin(), sp.rings.end(), [&](const RelayRing& r) {
+                return r.turn == T && r.dir == d2;
+            });
+            TT_FATAL(k != sp.rings.end(), "combine relay: chip {} feeds no ring at ({}, {})", si, Ti, dir_name(d2));
+            rp.input_returner.push_back(dr);
+            rp.input_entry.push_back(static_cast<uint32_t>(ret.returns.size()));
+            ret.returns.push_back(si);
+            ret.return_dir.push_back(d2);
+            ret.return_ring.push_back(static_cast<uint32_t>(k - sp.rings.begin()));
+        }
+    }
+    // the barrier: the line-mates each port faces; every chip's FIN goes to its rings' turn chips by one leg
+    for (auto& [key, p] : plan) {
+        const ChipCoord me = topo.coord(key.first);
+        for (uint32_t ti = 0; ti < N; ++ti) {
+            const ChipCoord t = topo.coord(ti);
+            if (ti != key.first && (t.r == me.r || t.c == me.c) && hops.at(key.first, ti) == key.second) {
+                TT_FATAL(on_line(me, t, key.second), "combine relay: line-mate {} -> {} off the line", key.first, ti);
+                p.barrier.push_back(ti);
+            }
+        }
+        for (const auto& r : p.rings) {
+            TT_FATAL(
+                (p.route[topo.index(r.turn)] >> 16 & 0xFFu) == 0xFFu,
+                "combine relay: chip {} has no direct route to its turn chip {}", key.first, topo.index(r.turn));
+        }
+        TT_FATAL(
+            p.rings.size() <= combine_formats::kMaxRelayRings && p.inputs.size() <= combine_formats::kMaxRelayInputs &&
+                p.returns.size() <= combine_formats::kMaxRelayReturns,
+            "combine relay: chip {} port {}: {} rings / {} inputs / {} returns over the kernel's {} / {} / {}",
+            key.first, dir_name(key.second), p.rings.size(), p.inputs.size(), p.returns.size(),
+            combine_formats::kMaxRelayRings, combine_formats::kMaxRelayInputs, combine_formats::kMaxRelayReturns);
+    }
+    return plan;
 }
 
 uint32_t acc_cb_bytes(uint32_t S, uint32_t A, uint32_t row_tiles, uint32_t rows, uint32_t tab_cb_bytes) {

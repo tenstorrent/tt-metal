@@ -47,6 +47,9 @@ constexpr uint32_t shared_landing_grant_snapshots_offset =
 constexpr bool landing_on_flat_expert_cores =
     get_named_compile_time_arg_val(combine_names::kLandingOnFlatExpertCores) != 0;
 constexpr uint32_t landing_reads_in_flight = get_named_compile_time_arg_val(combine_names::kLandingReadsInFlight);
+// the 1D relay (relpf/P1D_COMBINE_DESIGN.md): every fabric packet carries one leg along the sending port's line; a
+// packet for a chip off that line goes into a relay slot on the turn chip, whose second-leg port forwards it
+constexpr bool relay1d = get_named_compile_time_arg_val(combine_names::kRelay1d) != 0;
 
 static_assert(shared_landing_grants_per_source >= 1);
 static_assert(landing_reads_in_flight >= 1);

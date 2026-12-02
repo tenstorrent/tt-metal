@@ -110,6 +110,12 @@ struct CombinePlan {
     std::vector<uint32_t> pool_args;
     CreditPolicy credit_policy;
     CombineAutoChoice choice;
+    // The 1D relay (relpf/P1D_COMBINE_DESIGN.md): on a 1D fabric (or DS41_COMBINE_RELAY=1 on a 2D one, a test-only
+    // emulation) every packet carries one leg; off-line packets go through relay sub-rings of relay_depth slots on the
+    // turn chips' port cores, at relay_rings_offset of the arena
+    bool relay1d = false;
+    RelayPlan relay;
+    uint32_t relay_depth = 1, relay_rings_offset = 0, relay_inputs_max = 0;
 
     // Arena layout (arena-relative offsets; sparse_combine_rf_prepare's placement).
     uint32_t arena_bytes = 0;  // the combine's bytes a core; the y writers' words follow

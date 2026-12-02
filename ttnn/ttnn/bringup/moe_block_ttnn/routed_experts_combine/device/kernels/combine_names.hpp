@@ -58,6 +58,7 @@ inline constexpr const char* kSharedLandingGrantIdsOffset = "shared_landing_gran
 inline constexpr const char* kSharedLandingGrantSnapshotsOffset = "shared_landing_grant_snapshots_offset";
 inline constexpr const char* kLandingOnFlatExpertCores = "landing_on_flat_expert_cores";
 inline constexpr const char* kLandingReadsInFlight = "landing_reads_in_flight";
+inline constexpr const char* kRelay1d = "relay1d";
 
 // ---- circular buffers ----
 inline constexpr const char* kInjectionCb = "injection_cb";
@@ -107,6 +108,9 @@ inline constexpr const char* kLocalRingLandedWord = "local_ring_landed_word";
 inline constexpr const char* kLocalRingHandoffBaseWord = "local_ring_handoff_base_word";
 inline constexpr const char* kSnapStepBits = "snap_step_bits";
 inline constexpr const char* kPortRoleFirstRuntimeArg = "port_role_first_runtime_arg";
+// the 1D relay (relay1d): slots a relay sub-ring, the relay rings' arena offset on a port core
+inline constexpr const char* kRelayDepth = "relay_depth";
+inline constexpr const char* kRelayRingsOffset = "relay_rings_offset";
 
 // ---- TensorAccessorArgs chains: the absolute compile-time arg index of the first arg ----
 inline constexpr const char* kPortReaderPlanAccessorFirstArg = "port_reader_plan_accessor_first_arg";

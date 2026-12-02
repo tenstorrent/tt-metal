@@ -9,6 +9,8 @@
 #include <map>
 
 #include <algorithm>
+#include <cstdlib>
+#include <string>
 #include <limits>
 #include <set>
 
@@ -21,6 +23,7 @@
 #include <tt-metalium/program_descriptors.hpp>
 #include <tt-metalium/tensor_accessor_args.hpp>
 #include <tt_stl/assert.hpp>
+#include <tt-logger/tt-logger.hpp>
 
 #include "../../common/moe_block_resources.hpp"
 #include "../../flat_routed_expert/device/flat_routed_expert_device_operation_types.hpp"
@@ -207,9 +210,17 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     // one fabric packet a row, or two below a row + 32 B - the first half, then the second with the trailer, in order
     // on the same connection and route, so the trailer still vouches for the row)
     const uint32_t row_bytes = plan->row_slot.row_bytes;
-    plan->row_pieces = resources.fabric_max_payload_bytes() >= row_bytes + 32 ? 1 : 2;
+    // the 1D relay: on a 1D fabric always; on a 2D one only as the test-only emulation (DS41_COMBINE_RELAY=1)
+    {
+        const char* env = std::getenv("DS41_COMBINE_RELAY");
+        plan->relay1d = !tt::tt_fabric::is_2d_fabric_config(resources.fabric_config()) ||
+                        (env != nullptr && std::string(env) == "1");
+    }
+    // (relay1d: a row's last piece also carries its relay descriptor)
+    const uint32_t relay_desc_bytes = plan->relay1d ? combine_formats::kRelayDescBytes : 0u;
+    plan->row_pieces = resources.fabric_max_payload_bytes() >= row_bytes + 32 + relay_desc_bytes ? 1 : 2;
     TT_FATAL(
-        resources.fabric_max_payload_bytes() >= row_bytes / plan->row_pieces + 32 &&
+        resources.fabric_max_payload_bytes() >= row_bytes / plan->row_pieces + 32 + relay_desc_bytes &&
             (plan->row_pieces == 1 || (row_bytes / 2) % 16 == 0),
         "routed_experts_combine: the fabric payload {} B < half a row + its trailer ({} B)",
         resources.fabric_max_payload_bytes(),
@@ -433,7 +444,7 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     }
 
     // the layout (the arena budget's sizing, as sparse_combine_rf_prepare)
-    plan->state = state_layout(N, A, plan->shared_landing ? kGrants : 0);
+    plan->state = state_layout(N, A, plan->shared_landing ? kGrants : 0, plan->relay1d);
     const uint32_t slot_bytes = plan->row_slot.slot_bytes;
     plan->row_depth = landing_on_flat_expert_cores ? kPoolRows : 2u;
     uint32_t accumulator_cb_bytes = acc_cb_bytes(inputs.home_tokens, A, plan->row_slot.row_tiles, plan->row_depth);
@@ -531,6 +542,43 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
         TT_FATAL(local_ring_slots >= 2, "routed_experts_combine: no room for the accumulators' local ring");
         plan->local_ring_slots = local_ring_slots;
         plan->injection_ring_offset = plan->state.rings_offset;
+    }
+
+    // the 1D relay's plan and its rings past the ports' own bytes on the port cores (the same offset on every core)
+    if (plan->relay1d) {
+        plan->relay = relay_plan(mesh.topo, plan->hops, mesh.chips);
+        for (const auto& [key, p] : plan->relay) {
+            plan->relay_inputs_max = std::max<uint32_t>(plan->relay_inputs_max, p.inputs.size());
+        }
+        const uint32_t port_end = plan->accumulators_on_ports
+                                      ? plan->injection_ring_offset + plan->injection_ring_slots * slot_bytes
+                                      : plan->port_table_cb_offset + kTabCbBytes;
+        plan->relay_rings_offset = align64(port_end);
+        const int64_t room = static_cast<int64_t>(inputs.arena_bytes) - plan->relay_rings_offset;
+        const int64_t depth = plan->relay_inputs_max == 0
+                                  ? 1
+                                  : std::min<int64_t>(4, room / (int64_t(plan->relay_inputs_max) * slot_bytes));
+        TT_FATAL(
+            depth >= 1,
+            "routed_experts_combine: relay1d: {} relay sub-rings of {} B do not fit the port cores' arena ({} B free "
+            "past {} of {})",
+            plan->relay_inputs_max,
+            slot_bytes,
+            room,
+            plan->relay_rings_offset,
+            inputs.arena_bytes);
+        plan->relay_depth = static_cast<uint32_t>(depth);
+        log_info(
+            tt::LogOp,
+            "routed_experts_combine: relay1d: {} sub-rings x {} slots of {} B a relay port at arena offset {} (arena "
+            "{} B, accumulators_on_ports {}, row_pieces {})",
+            plan->relay_inputs_max,
+            plan->relay_depth,
+            slot_bytes,
+            plan->relay_rings_offset,
+            inputs.arena_bytes,
+            plan->accumulators_on_ports,
+            plan->row_pieces);
     }
 
     // device-derived
@@ -719,7 +767,8 @@ CombineHandles add_combine_program(
         {names::kSharedLandingGrantIdsOffset, plan.shared_landing ? state.grant_ids_offset : 0u},
         {names::kSharedLandingGrantSnapshotsOffset, plan.shared_landing ? state.grant_snapshots_offset : 0u},
         {names::kLandingOnFlatExpertCores, plan.landing_on_flat_expert_cores ? 1u : 0u},
-        {names::kLandingReadsInFlight, plan.landing_on_flat_expert_cores ? plan.row_depth : 2u}};
+        {names::kLandingReadsInFlight, plan.landing_on_flat_expert_cores ? plan.row_depth : 2u},
+        {names::kRelay1d, plan.relay1d ? 1u : 0u}};
     auto kern = [&](uint32_t role,
                     const std::string& file,
                     const CoreRangeSet& cores,
@@ -799,7 +848,9 @@ CombineHandles add_combine_program(
             {names::kAccumulatorTableOffset, plan.accumulator_table_offset},
             {names::kAccumulatorTableBytes, plan.accumulator_table_bytes},
             {names::kOutputCb, kCbOut},
-            {names::kRowTiles, row_tiles}};
+            {names::kRowTiles, row_tiles},
+            {names::kRelayDepth, plan.relay_depth},
+            {names::kRelayRingsOffset, plan.relay_rings_offset}};
         // (positional compile-time args: the accessor args - the output's, the device plan's, the routed-header
         // cache's and the per-chip accumulator table's; without per_chip_accumulator_table the plan's stands in,
         // unread)
@@ -882,12 +933,16 @@ CombineHandles add_combine_program(
                      accumulator_index});
                 a.literals(writer_xy);
             }
-            {  // barrier: the port facing each other chip increments every port core there
+            {  // barrier: the port facing each other chip increments every port core there (relay1d: each chip on my row
+               // and column)
                 std::vector<uint32_t> barrier_targets;
                 if (p.link_index == 0) {
                     for (uint32_t i = 0; i < N; ++i) {
                         const auto s = topo.coord(i);
                         if (s == chip || first_hop(chip, s) != p.dir) {
+                            continue;
+                        }
+                        if (plan.relay1d && s.r != chip.r && s.c != chip.c) {
                             continue;
                         }
                         auto source_ports = port_cores_of(plan.port_core, s);
@@ -903,6 +958,28 @@ CombineHandles add_combine_program(
                 }
                 a.literal(static_cast<uint32_t>(barrier_targets.size() / 3));
                 a.literals(barrier_targets);
+            }
+            if (plan.relay1d) {  // (the relay block: combine_port_writer.cpp)
+                const auto& rp = plan.relay.at({idx(chip), p.dir});
+                auto core_xy = [&](ChipCoord c, Dir d) {
+                    const auto v = virt(plan.port_core.at(PortKey{c, d, p.link_index}));
+                    return static_cast<uint32_t>(v.x) | static_cast<uint32_t>(v.y) << 16;
+                };
+                a.literal(relay_line_mates(topo));
+                a.literals(rp.route);
+                a.literal(static_cast<uint32_t>(rp.rings.size()));
+                for (const auto& r : rp.rings) {
+                    a.literals({core_xy(r.turn, r.dir), r.input, idx(r.turn)});
+                }
+                a.literal(static_cast<uint32_t>(rp.inputs.size()));
+                for (size_t j = 0; j < rp.inputs.size(); ++j) {
+                    a.literals({core_xy(chip, rp.input_returner[j]), rp.input_entry[j]});
+                }
+                a.literal(static_cast<uint32_t>(rp.returns.size()));
+                for (size_t m = 0; m < rp.returns.size(); ++m) {
+                    const auto src = topo.coord(rp.returns[m]);
+                    a.literals({core_xy(src, first_hop(src, chip)), rp.returns[m], rp.return_ring[m]});
+                }
             }
             put(k, p.core, a);
         }
