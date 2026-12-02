@@ -762,7 +762,9 @@ def eth_capture_constants(include_dir=None) -> Dict[str, object]:
         name: "".join(re.findall(r'"([^"]*)"', value))
         for name, value in _DRAM_STRING.findall(text)
     }
-    shared = _strip_comments((find_include_dir(include_dir) / "host_capture_types.h").read_text())
+    shared = _strip_comments(
+        (find_include_dir(include_dir) / "host_capture_types.h").read_text()
+    )
     for source in (text, shared):
         out.update({name: 1 << int(bit) for name, bit in _DRAM_FLAG.findall(source)})
     return out
