@@ -639,6 +639,15 @@ class PartialRope:
     def apply(self, x: ttnn.Tensor, *, dtype=ttnn.float32) -> ttnn.Tensor:
         """`__call__` rounded to `dtype` in its last op."""
         rotated = matmul(x, self.rot, dtype=ttnn.float32, compute=self.compute)
+        from . import eltwise_kernel as ek
+
+        if (ek.ROPE["on"] and dtype == ttnn.bfloat16 and x.dtype == ttnn.float32 and x.layout == ttnn.TILE_LAYOUT
+                and not x.memory_config().is_sharded() and not rotated.memory_config().is_sharded()):  # fmt: skip
+            try:
+                return ek.rope_apply(x, rotated, self.cos, self.sin)
+            except Exception as e:  # noqa: BLE001 - any rejection falls back to the ttnn ops
+                ek.ROPE["on"] = False
+                logger.warning(f"rope kernel failed, using the ttnn ops: {type(e).__name__}: {e}")
         return ttnn.add(ttnn.multiply(x, self.cos), ttnn.multiply(rotated, self.sin), dtype=dtype)
 
     @classmethod

@@ -417,6 +417,7 @@ def test_eltwise_kernels(mesh_device):
     preview test geometry (rows of mixed modality and padding rows on the last devices). Logs each one's time."""
     import time
 
+    from models.tt_dit.models.transformers.magi2 import eltwise_kernel as ek
     from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
 
     layout = _layout(mesh_device)
@@ -427,15 +428,16 @@ def test_eltwise_kernels(mesh_device):
     def host(t):
         return tensor.to_torch(t, mesh_axes=sp_axes).float()
 
-    def compare(name, fn):
-        lm.ELTWISE["on"] = False
+    def compare(name, fn, flag=None):
+        flag = lm.ELTWISE if flag is None else flag
+        flag["on"] = False
         ref = host(fn())
-        lm.ELTWISE["on"] = True
+        flag["on"] = True
         got = host(fn())
-        assert lm.ELTWISE["on"], f"{name}: the kernel fell back to the ttnn ops"
+        assert flag["on"], f"{name}: the kernel fell back to the ttnn ops"
         times = {}
         for on in (True, False):
-            lm.ELTWISE["on"] = on
+            flag["on"] = on
             fn()
             ttnn.synchronize_device(mesh_device)
             t0 = time.time()
@@ -443,7 +445,7 @@ def test_eltwise_kernels(mesh_device):
                 fn()
             ttnn.synchronize_device(mesh_device)
             times["kernel" if on else "ttnn"] = round((time.time() - t0) * 100, 3)
-        lm.ELTWISE["on"] = True
+        flag["on"] = True
         bits_differ = (got.view(torch.int32) != ref.view(torch.int32)).sum().item()
         res = dict(equal=bits_differ == 0, bits_differ=bits_differ, value_equal=bool((got == ref).all()),
                    max_diff=float((got - ref).abs().max()), ms=times)  # fmt: skip
@@ -457,14 +459,18 @@ def test_eltwise_kernels(mesh_device):
         norm.load_torch_state_dict({"weight": torch.randn(nm * dim, generator=gen) * 0.3})
         x = tok.to_device((torch.randn(tok.n, dim, generator=gen) * 2).bfloat16())
         m = tok.masks if nm > 1 else None
-        for dt in (ttnn.bfloat16, ttnn.float32):
-            results[f"norm[{nm}mod,{dim},{dt}]"] = compare(f"norm[{nm}mod,{dim},{dt}]",
-                                                           lambda: norm.exact(x, m, dtype=dt))  # fmt: skip
         qn = lm.MultiModalityRMSNorm(tm.HEAD_DIM, num_modality=nm, mesh_device=mesh_device)
         qn.load_torch_state_dict({"weight": torch.randn(nm * tm.HEAD_DIM, generator=gen) * 0.3})
         xh = torch.randn(1, 6, tok.padded, tm.HEAD_DIM, generator=gen).bfloat16()
         xh_dev = tensor.from_torch(xh, device=mesh_device, dtype=ttnn.bfloat16, mesh_axes=sp_axes)
-        results[f"norm[{nm}mod,heads]"] = compare(f"norm[{nm}mod,heads]", lambda: qn.exact(xh_dev, m))
+        for wrow in (True, False):  # weight row + broadcast, whole weight tiles
+            ek.WROW["on"] = wrow
+            for dt in (ttnn.bfloat16, ttnn.float32):
+                name = f"norm[{nm}mod,{dim},{dt},wrow={wrow}]"
+                results[name] = compare(name, lambda: norm.exact(x, m, dtype=dt))
+            name = f"norm[{nm}mod,heads,wrow={wrow}]"
+            results[name] = compare(name, lambda: qn.exact(xh_dev, m))
+        ek.WROW["on"] = True
     for width, out in ((tm.HIDDEN, 2 * 1280), (768, tm.HIDDEN), (320, tm.HIDDEN)):
         lin = lm.MagiLinear(width, out, layout=layout, mode="replicated", num_modality=3)
         lin.load_torch_state_dict({"weight": torch.randn(3 * out, width, generator=gen) / math.sqrt(width)})
@@ -477,6 +483,10 @@ def test_eltwise_kernels(mesh_device):
         ref = host(ttnn.concat([ttnn.multiply(x, mb) for mb in tok.masks.bf16], dim=-1))
         results[f"kcat_input[{width}]"] = dict(value_equal=bool((got == ref).all()))
         logger.info(f"ELTWISE kcat_input[{width}]: {results[f'kcat_input[{width}]']}")
+    # RoPE apply (q / k after the fp32 norm): x fp32 [1, 6, R, 128] on the test geometry's tables
+    xr = tensor.from_torch(torch.randn(1, 6, tok.padded, tm.HEAD_DIM, generator=gen) * 3, device=mesh_device,
+                           dtype=ttnn.float32, mesh_axes=sp_axes)  # fmt: skip
+    results["rope"] = compare("rope", lambda: tok.rope.apply(xr, dtype=ttnn.bfloat16), flag=ek.ROPE)
     logger.info(f"ELTWISE RESULTS {results}")
     for name, r in results.items():
         assert r["value_equal"], (name, r)  # bitwise too except possibly the sign of zeros on padding rows

@@ -75,6 +75,9 @@ MOE_SUM_AR = {"on": os.environ.get("MAGI2_MOE_SUM_AR", "1") != "0"}
 # stream mixes at their column offsets: no column slices (untilize / slice / tilize). Bit-identical; MAGI2_MHC_COEF=0
 # for the separate ops.
 MHC_COEF = {"on": os.environ.get("MAGI2_MHC_COEF", "1") != "0"}
+# PostAdapter norms by MultiModalityRMSNorm.exact (exact fp32 row sums, generic_op apply); MAGI2_POST_EXACT=0 for
+# the ttnn ops (ttnn.sum's FPU reduce). Not bit-identical: the sums of squares are summed in another order.
+POST_EXACT = {"on": os.environ.get("MAGI2_POST_EXACT", "1") != "0"}
 ROPE_DIMS = 96
 MM_LAYERS = (0, 1, 38, 39)
 MOE_LAYERS = range(2, 38)
@@ -1507,6 +1510,12 @@ class PostAdapter(Module):
 
     def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
         """x [1, 1, R, 12288] -> [1, 1, R, 64] fp32 (video rows: 48 channels then zeros)."""
+        if POST_EXACT["on"]:
+            # the norms as MultiModalityRMSNorm.exact: row sums of squares by the exact fp32 kernel, the apply as one
+            # generic_op (instead of typecast, multiply, ttnn.sum, multiply, multiply on fp32 [R, 12288])
+            v = self.final_linear_video(self.final_norm_video.exact(x, dtype=ttnn.float32), dtype=ttnn.float32)
+            a = self.final_linear_audio(self.final_norm_audio.exact(x, dtype=ttnn.float32), dtype=ttnn.float32)
+            return select_rows([v, a], masks[:2])
         v = self.final_linear_video(self.final_norm_video(x), dtype=ttnn.float32)
         a = self.final_linear_audio(self.final_norm_audio(x), dtype=ttnn.float32)
         return select_rows([v, a], masks[:2])
