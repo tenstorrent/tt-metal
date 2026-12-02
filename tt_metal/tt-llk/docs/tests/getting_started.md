@@ -611,7 +611,7 @@ The steps below are the whole setup on a machine that has no tt-metal checkout.
 1. Install the harness into the suite's environment:
    ```bash
    pip install --index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ \
-       tt-llk-test-harness==0.0.1
+       tt-llk-test-harness==0.0.2
    ```
    A suite names the version it was written against. The second index is what makes this work while the harness is on TestPyPI: what the wheel requires (torch, tt-exalens, pytest, pytest-xdist, ...) is on PyPI proper. To see which versions there are:
    ```bash
@@ -620,8 +620,8 @@ The steps below are the whole setup on a machine that has no tt-metal checkout.
 
    The wheel requires what the harness needs, unpinned, so that line resolves those requirements itself: in particular `torch` from the default index, which is the CUDA build. To install the versions the harness is tested with, take `tests/requirements.txt` from this repository at the commit of the release and use it as constraints. Download and install as two steps, so that the index the file names does not have to agree with the one the harness is on:
    ```bash
-   pip download --no-deps --index-url https://test.pypi.org/simple/ tt-llk-test-harness==0.0.1
-   pip install -c requirements.txt tt_llk_test_harness-0.0.1-py3-none-any.whl
+   pip download --no-deps --index-url https://test.pypi.org/simple/ tt-llk-test-harness==0.0.2
+   pip install -c requirements.txt tt_llk_test_harness-0.0.2-py3-none-any.whl
    ```
    `requirements.txt` is tt-llk's own test environment; as constraints (`-c`) it pins what the wheel pulls in and installs nothing else of that environment. It also names the package index the CPU build of torch comes from. The wheel carries the same file as `tt_llk_test_harness/requirements.txt`, so an installed harness says what it was tested against.
 
@@ -645,7 +645,7 @@ To build a wheel from a checkout instead, run `tests/harness_wheel/make_wheel.py
 
 There are two numbers, and they move apart.
 
-- The **wheel version**, `MAJOR.MINOR.PATCH`, is in `tests/python_tests/tt_llk_test_harness/VERSION` and is `tt_llk_test_harness.__version__`. It names a release: it is what a suite pins when it installs, and raising it is what publishes. The first release is `0.0.1`.
+- The **wheel version**, `MAJOR.MINOR.PATCH`, is in `tests/python_tests/tt_llk_test_harness/VERSION` and is `tt_llk_test_harness.__version__`. It names a release: it is what a suite pins when it installs, and raising it is what publishes. The first release is `0.0.1`; it was published with no project page, which `0.0.2` fixes.
 - The **API version**, `HARNESS_API_VERSION` in `tt_llk_test_harness/__init__.py`, is what `require_version` checks. It moves only when `__all__` does, as described under [The supported surface](#the-supported-surface), and `tests/out_of_tree/` pins the exported surface per API version. It was 1.0 before there was a wheel, which is why it is not the wheel's number.
 
 A release that changes the API version says so in its pull request; a suite pins the wheel version and keeps `require_version(MAJOR, MINOR)` in its conftest.

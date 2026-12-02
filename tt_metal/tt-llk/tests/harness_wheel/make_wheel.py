@@ -39,7 +39,10 @@ from typing import NamedTuple
 
 LLK_ROOT = Path(__file__).resolve().parents[2]
 
-DISTRIBUTION = "tt_llk_test_harness"
+# The published name, and the project on the index the trusted publisher is configured in.
+DISTRIBUTION_NAME = "tt-llk-test-harness"
+# The same name as a wheel filename and a dist-info directory spell it.
+DISTRIBUTION = DISTRIBUTION_NAME.replace("-", "_")
 
 # Python packages: directory in tt-llk -> package in the wheel.
 PACKAGES = {
@@ -62,6 +65,8 @@ LLK_HOME_FILES = (
 )
 LLK_HOME_PREFIX = PurePosixPath("tt_llk_test_harness/llk_home")
 REQUIREMENTS = "tests/requirements.txt"
+# The long description: the project page on the index.
+DESCRIPTION_FILE = "tests/harness_wheel/README.md"
 # MAJOR.MINOR.PATCH; a change of it on main publishes a release.
 VERSION_FILE = "tests/python_tests/tt_llk_test_harness/VERSION"
 REQUIREMENTS_IN_WHEEL = PurePosixPath("tt_llk_test_harness/requirements.txt")
@@ -196,18 +201,26 @@ def _headers(fields: list[tuple[str, str]]) -> bytes:
     return message.as_bytes()
 
 
-def _metadata(version: Version) -> bytes:
-    return _headers(
-        [
-            ("Metadata-Version", "2.1"),
-            ("Name", "tt-llk-test-harness"),
-            ("Version", str(version)),
-            ("Summary", "tt-llk Python test harness"),
-            ("Home-page", "https://github.com/tenstorrent/tt-metal"),
-            ("License", "Apache-2.0"),
-            ("Requires-Python", ">=3.10"),
-            *(("Requires-Dist", name) for name in RUNTIME_REQUIREMENTS),
-        ]
+def _metadata(version: Version, llk_root: Path = LLK_ROOT) -> bytes:
+    # The long description is the body of METADATA, after the headers, and it is what the index shows as the
+    # project page. Appended as bytes rather than set as the message payload: that keeps it out of reach of the
+    # email package's charset handling, which a non-ASCII README would otherwise run into.
+    description = (llk_root / DESCRIPTION_FILE).read_bytes()
+    return (
+        _headers(
+            [
+                ("Metadata-Version", "2.1"),
+                ("Name", DISTRIBUTION_NAME),
+                ("Version", str(version)),
+                ("Summary", "tt-llk Python test harness"),
+                ("Home-page", "https://github.com/tenstorrent/tt-metal"),
+                ("License", "Apache-2.0"),
+                ("Requires-Python", ">=3.10"),
+                ("Description-Content-Type", "text/markdown"),
+                *(("Requires-Dist", name) for name in RUNTIME_REQUIREMENTS),
+            ]
+        )
+        + description
     )
 
 
@@ -239,7 +252,7 @@ def build_wheel(out_dir: Path, version: Version, llk_root: Path = LLK_ROOT) -> P
         name: path.read_bytes() for name, path in wheel_contents(llk_root).items()
     }
     dist_info = PurePosixPath(f"{DISTRIBUTION}-{version}.dist-info")
-    entries[dist_info / "METADATA"] = _metadata(version)
+    entries[dist_info / "METADATA"] = _metadata(version, llk_root)
     entries[dist_info / "WHEEL"] = _WHEEL
     entries[dist_info / "licenses" / "LICENSE"] = (llk_root / "LICENSE").read_bytes()
     entries[dist_info / "RECORD"] = _record(entries, dist_info / "RECORD")

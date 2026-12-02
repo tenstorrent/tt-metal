@@ -99,6 +99,10 @@ def test_metadata_and_record_describe_the_wheel(files):
     assert metadata["Name"] == DISTRIBUTION
     assert DIST_INFO.startswith(DISTRIBUTION.replace("-", "_") + "-")
     assert metadata["Version"] == str(VERSION)
+    # The long description is the project page on the index. Without it the page is blank, and a version is
+    # published once, so an empty one cannot be filled in later: only a new version can.
+    assert metadata["Description-Content-Type"] == "text/markdown"
+    assert metadata.get_payload().startswith(f"# {DISTRIBUTION}")
     assert metadata.get_all("Requires-Dist") == list(build_wheel.RUNTIME_REQUIREMENTS)
 
     record = io.StringIO(files[f"{DIST_INFO}/RECORD"].decode())

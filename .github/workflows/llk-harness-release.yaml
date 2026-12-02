@@ -123,12 +123,16 @@ jobs:
         run: ./${{ env.LLK_PATH }}/tests/harness_wheel/verify_wheel.sh dist/*.whl
       # What the index checks on upload, checked here instead, where it runs on every pull request: a wheel the
       # index refuses is a failed release otherwise, and a release cannot be retried under its own number.
+      # --strict: a missing or unrenderable long description is only a warning to twine, but it is a blank
+      # project page on the index, and that cannot be fixed in the version it was published under.
       - name: Check the wheel the way the index will
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet --disable-pip-version-check twine
-          python3 -m twine check dist/*.whl
+          # readme_renderer[md]: without the markdown renderer twine skips the description instead of checking
+          # it, so the strict check would pass on a page the index cannot render.
+          python3 -m pip install --quiet --disable-pip-version-check twine 'readme_renderer[md]'
+          python3 -m twine check --strict dist/*.whl
 
   publish:
     name: "Publish"

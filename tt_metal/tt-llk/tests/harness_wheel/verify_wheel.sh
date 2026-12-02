@@ -25,7 +25,12 @@ PYTHON="$WORK/venv/bin/python"
 
 # As constraints, the file pins what the wheel pulls in and installs nothing else: a requirement the wheel does not
 # declare is missing here, where the test environment of tt-llk would have had it anyway.
-"$PYTHON" -m pip install --quiet --disable-pip-version-check -c "$TESTS_DIR/requirements.txt" "$WHEEL"
+# --use-pep517: tt-exalens requires docopt, which publishes no wheel and carries no pyproject.toml, so a pip older
+# than 23.1 builds it through `setup.py install` and says it is deprecated. This builds it the one way every pip
+# from here on will, and keeps the environment to what the wheel requires: the build runs isolated, so nothing of
+# it is installed beside the harness.
+"$PYTHON" -m pip install --quiet --disable-pip-version-check --use-pep517 \
+    -c "$TESTS_DIR/requirements.txt" "$WHEEL"
 "$PYTHON" -m pip check
 
 SITE="$("$PYTHON" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
