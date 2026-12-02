@@ -68,8 +68,9 @@ class FpuNode:
 
     @property
     def src_format(self):
-        """Register format family SrcA and SrcB share; the FPU computes in it."""
+        """The format the FPU does its math in, which follows the format of in0."""
         a, b = self.unpack_A_dst, self.unpack_B_dst
+        # The unpack formats are stored in physical order, so swap them back to get in0 first.
         if self.unpacker is not None:
             a, b = self.unpacker.physical_order(a, b)
         return infer_math_format(a, b)
@@ -77,6 +78,7 @@ class FpuNode:
     def alu_formats(self, config: "GlobalConfig"):
         reduce_dim = getattr(self.fpu, "reduce_dim", None)
         reduce_pool = getattr(self.fpu, "reduce_pool", None)
+        # These cases move data through SrcB implicitly, so both ALU inputs use one format.
         if (
             self.src_a is None
             or self.reuse_dest != EltwiseBinaryReuseDestType.NONE
