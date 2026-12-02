@@ -20,6 +20,7 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/experimental/pinned_memory.hpp>
 #include <tt-metalium/experimental/sockets/d2h_socket.hpp>
 #include <tt-metalium/experimental/sockets/h2d_socket.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -263,6 +264,36 @@ TEST_F(BigMeshDualRankTest2x4, SubmeshCreationMultipleSubmeshes) {
 // Host sockets in caller-reserved L1 on a mesh two ranks share: every rank constructs each socket, only the rank owning
 // its chip sets up the host side, and the other keeps the addresses and refuses host I/O.
 TEST_F(BigMeshDualRankTest2x4, HostSocketsInCallerL1OnEveryRank) {
+    // Host sockets pin host memory to their chip's own PCIe link, which a T3000's Ethernet-connected chips lack. Only
+    // the owning rank can tell, and every H2D construction below is collective, so the ranks first agree on the chips.
+    const auto& context = mesh_device_->impl().coowner_context();
+    ASSERT_NE(context, nullptr) << "both ranks must share the mesh";
+    const auto& cluster = MetalContext::instance().get_cluster();
+    const bool can_pin = experimental::GetMemoryPinningParameters(*mesh_device_).can_map_to_noc;
+    std::vector<MeshCoordinate> coords;
+    std::vector<uint32_t> owned_pcie_chip;
+    for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+        bool pcie_chip = false;
+        if (can_pin && mesh_device_->impl().is_local(coord)) {
+            const auto chip = mesh_device_->impl().get_device(coord)->id();
+            pcie_chip = cluster.get_associated_mmio_device(chip) == chip;
+        }
+        coords.push_back(coord);
+        owned_pcie_chip.push_back(pcie_chip ? 1 : 0);
+    }
+    std::vector<uint32_t> pcie_chip(owned_pcie_chip.size());
+    context->all_reduce(
+        ttsl::Span<uint32_t>(owned_pcie_chip), ttsl::Span<uint32_t>(pcie_chip), multihost::ReduceOp::MAX);
+    std::vector<MeshCoordinate> endpoint_coords;
+    for (size_t i = 0; i < coords.size(); ++i) {
+        if (pcie_chip[i] != 0) {
+            endpoint_coords.push_back(coords[i]);
+        }
+    }
+    if (endpoint_coords.empty()) {
+        GTEST_SKIP() << "No chip of the mesh can pin host memory to its own PCIe link";
+    }
+
     const auto& hal = MetalContext::instance().hal();
     const uint32_t l1_alignment = hal.get_alignment(HalMemType::L1);
     const uint32_t pcie_alignment = hal.get_alignment(HalMemType::HOST);
@@ -294,7 +325,7 @@ TEST_F(BigMeshDualRankTest2x4, HostSocketsInCallerL1OnEveryRank) {
     std::vector<uint32_t> page(page_size / sizeof(uint32_t), 0);
 
     int remote_endpoints = 0;
-    for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+    for (const auto& coord : endpoint_coords) {
         const MeshCoreCoord endpoint{coord, core};
         const bool owner = mesh_device_->impl().is_local(coord);
         remote_endpoints += owner ? 0 : 1;
@@ -323,8 +354,7 @@ TEST_F(BigMeshDualRankTest2x4, HostSocketsInCallerL1OnEveryRank) {
             EXPECT_ANY_THROW(h2d->write(page.data(), 1));
         }
     }
-    // The non-owning construction is the point of this test: a binding that gives one rank the whole mesh would pass
-    // every assertion above without exercising it.
+    // The non-owning construction is the point of this test, so the chips kept above must include one the peer owns.
     EXPECT_GT(remote_endpoints, 0);
 }
 
