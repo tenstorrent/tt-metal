@@ -1,0 +1,130 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+"""P1D (pfab, 2026-12-02): the served prefill cost of P's layers 0-20 on a fabric (BRINGUP_FABRIC, e.g. FABRIC_1D_RING
+vs the spec's FABRIC_2D_TORUS_XY). P serves eagerly (tt/perf_trace.py is a ceiling probe only: a chunk's trace is
+start-specific), so the number is the synced eager wall of one chunk, as the server runs it: DECODER_SKIP=decode,
+the chunk marked not-last (layers 0-19 in full, layer 20 its KV / index head only).
+
+One model load; per start of PFAB_STARTS (default 5120,131072: a chunk after one chunk, and a chunk after a 128k
+prefix; fresh state, random ids: the work does not depend on the values, as test_decoder_skip_time):
+  * PFAB_RUNS (5) synced walls after one warm-up, each after model.steady_state(start) -> median;
+  * one run under the real-time profiler (ops mode, a signpost per layer): device ns per layer and per op.
+-> PFAB_OUT/pfab_time_<fabric>_p<start>.json {wall_ms, walls, kernel_ns (per section), op_ns (per section: rows)}.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+
+import pytest
+import torch
+from loguru import logger
+
+STARTS = [int(v) for v in os.environ.get("PFAB_STARTS", "5120,131072").split(",") if v.strip()]
+RUNS = int(os.environ.get("PFAB_RUNS", "5"))
+LAYERS = list(range(int(os.environ.get("PFAB_NLAYERS", "21"))))
+OUT = os.environ.get("PFAB_OUT", "/tmp")
+FAB = os.environ.get("BRINGUP_FABRIC", "spec")
+
+
+@pytest.fixture(autouse=True)
+def _decode_skip(monkeypatch):
+    monkeypatch.setenv("DS41_DECODER_SKIP", "decode")
+
+
+from models.demos.common.bringup.testing.harness import device_timeout, mesh_parametrize, spec  # noqa: E402
+
+S = spec()
+pytestmark = device_timeout(S)
+
+
+@mesh_parametrize
+def test_pfab_time(mesh_device):
+    if mesh_device is None:
+        pytest.skip("device test")
+    from models.demos.common.bringup.testing import profiler
+    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
+
+    assert settings.get("DECODER_SKIP") == "decode"
+    chunk = int(S.get("target.chunk"))
+    # the weight cache in pfab's own dir (PFAB_ART): never the spec's shared NFS master (another user's) nor /scratch
+    paths = S.data.setdefault("paths", {})
+    paths.pop("tt_cache_shared", None)
+    if os.environ.get("PFAB_ART"):
+        paths["art"] = os.environ["PFAB_ART"]
+    assert S.tt_cache_shared() is None
+    logger.info(f"PFAB_TIME weight cache {S.tt_cache()}")
+    S.data["target"]["seq"] = max(int(S.data["target"]["seq"]), max(STARTS) + chunk)
+    t0 = time.time()
+    model = S.hooks().device_model(mesh_device, S, LAYERS, lm_head=False)
+    logger.info(f"PFAB_TIME model {LAYERS[0]}..{LAYERS[-1]} loaded in {time.time() - t0:.1f} s, fabric {FAB}")
+    g = torch.Generator().manual_seed(1234)
+    os.makedirs(OUT, exist_ok=True)
+
+    for start in STARTS:
+        tokens = torch.randint(100, 120000, (chunk,), generator=g, dtype=torch.int64)
+        state = model.new_state(start + chunk)
+
+        def run_chunk(prof: bool):
+            model.begin_chunk(tokens, start, last=False)
+            if prof:
+                profiler.set_layer(None)
+                profiler.signpost("embed")
+            h = model.embed(tokens)
+            for i in LAYERS:
+                if prof:
+                    profiler.set_layer(i)
+                    profiler.signpost("layer")
+                h2 = model.layer(i, h, start, state)
+                model.free(h)
+                h = h2
+            if prof:
+                profiler.set_layer(None)
+                profiler.signpost("end")
+            model.free(h)
+
+        walls = []
+        for _ in range(RUNS + 1):
+            model.steady_state(start)
+            model.sync()
+            tw = time.perf_counter()
+            run_chunk(False)
+            model.sync()
+            walls.append(round((time.perf_counter() - tw) * 1e3, 2))
+        walls = walls[1:]
+        wall = sorted(walls)[len(walls) // 2]
+
+        model.steady_state(start)
+        model.sync()
+        profiler.enable(mesh_device, ops=True, rt=True)
+        try:
+            run_chunk(True)
+            profiler.finish_rt()
+            r = profiler.result()
+        finally:
+            profiler.disable()
+        dev = {k: v / 1e3 for k, v in r["kernel_ns"].items()}  # us per section (slowest chip)
+        layer_us = sum(v for k, v in dev.items() if k != "end")
+        path = os.path.join(OUT, f"pfab_time_{FAB}_p{start}.json")
+        json.dump(
+            {
+                "fabric": FAB,
+                "start": start,
+                "chunk": chunk,
+                "layers": LAYERS,
+                "wall_ms": wall,
+                "walls": walls,
+                "kernel_us": dev,
+                "op_ns": r.get("op_ns", {}),
+            },
+            open(path, "w"),
+        )
+        logger.info(
+            f"PFAB_TIME fabric {FAB} start {start}: wall median {wall} ms (runs {walls}); device sum {layer_us / 1e3:.2f} ms "
+            f"-> {path}"
+        )
+        print(f"PFAB_TIME_RESULT {FAB} p{start} wall_ms {wall} device_ms {layer_us / 1e3:.2f}", flush=True)
+        state.free()
