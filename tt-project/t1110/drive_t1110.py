@@ -52,6 +52,10 @@ CELLS = [
     ("6s-1344x768-s44", 158, 1344, 768, 44),
     ("6s-448x256", 158, 448, 256),
     ("4s-1344x768", 107, 1344, 768),
+    # job 2: the reference's cell again, twice, with the video rows read back after each forward (<name>.fwd<k>.pt):
+    # where the device parts from the fp32 reference, and whether a second render gives the same rows
+    ("10s-448x256-s44-fwd", 243, 448, 256, 44),
+    ("10s-448x256-s44-fwd2", 243, 448, 256, 44),
 ]
 SETTINGS = ("MINIMAX_H3_SAMPLER", "MINIMAX_H3_LOWRES_STEPS", "MINIMAX_H3_LOWRES_SCALE", "MINIMAX_H3_REFINE_STEPS",
             "MINIMAX_H3_REFINE_DENOISE", "MINIMAX_H3_LOWRES_UPSCALE", "MINIMAX_H3_STEP_CACHE", "H3_STEPS")
@@ -111,7 +115,9 @@ def test_t1110_job(mesh_device):
         vae_output_type="yuv420",
         warmup=False,
     )
-    assert pipeline._lowres_weights() == policy.EROS_MAX_V1_TURBO_MYSTIC_025, pipeline._lowres_weights()
+    # T1110_WEIGHTS=turbo: the Turbo control (17:05 PST update), the same cells with the plain Turbo file
+    want = {"mystic025": policy.EROS_MAX_V1_TURBO_MYSTIC_025, "turbo": policy.EROS_MAX_V1_TURBO}
+    assert pipeline._lowres_weights() == want[os.environ.get("T1110_WEIGHTS", "mystic025")], pipeline._lowres_weights()
     assert (pipeline.video_shift, pipeline.audio_shift) == (12.0, 3.0)
     assert pipeline._pdd is None and pipeline._requested_sol_schedule() is None
     pipeline._warming_audio_trace, pipeline.trace_audio = getattr(pipeline, "trace_audio", False), False  # as task 1094
@@ -193,7 +199,7 @@ def test_t1110_job(mesh_device):
         if time.time() + need > DEADLINE:
             short.append(f"out of time before {name}: {DEADLINE - time.time():.0f} s left, needs about {need:.0f} s")
             return False
-        marks, steps, lines = {}, [], []
+        marks, steps, lines, dumps = {}, [], [], []
         cur.clear()
         cur.update(name=name, forced=(width, height) != SERVED)
 
@@ -201,6 +207,11 @@ def test_t1110_job(mesh_device):
             now, k = time.perf_counter(), type(event).__name__
             if k == "DenoiseStep":
                 steps.append(now)
+                if "-fwd" in name:  # the padded target rows as the device holds them after this forward's update
+                    try:
+                        dumps.append(pm.local_device_to_torch(pipeline._tt_video.value).detach().float().cpu().clone())
+                    except Exception as e:  # noqa: BLE001 - recorded, the render goes on
+                        dumps.append(f"{type(e).__name__}: {e}"[:300])
             elif k in ("SectionStart", "SectionEnd"):
                 marks.setdefault(event.name, []).append(now)
 
@@ -230,6 +241,13 @@ def test_t1110_job(mesh_device):
                "step_s": [round(y - x, 3) for x, y in zip([start, *steps], steps)],
                "sections_s": {n: round(sum(m[1::2]) - sum(m[0::2]), 3) for n, m in marks.items() if len(m) % 2 == 0},
                "load1": load1, "pst": time.strftime("%H:%M PST %m-%d", time.gmtime(time.time() - 8 * 3600)), "log": lines[:120]}
+        if dumps:  # step_s of such a cell holds the readback's time too
+            shape, cond = (cur["rows"][1], cur["rows"][5]) if "rows" in cur else (None, None)
+            for k, raw in enumerate(dumps, 1):
+                if isinstance(raw, torch.Tensor) and shape:
+                    _save(ROOT / f"{name}.fwd{k}.pt", {"raw": raw.reshape(-1, shape[-1])[: shape[0] - cond].clone(),
+                                                       "channels": shape[-1], "rows": shape[0] - cond, "step": k})
+            rec["forward_dumps"] = [list(x.shape) if isinstance(x, torch.Tensor) else x for x in dumps]
         misses = [x.split("misses:", 1)[1] for x in lines if "program cache misses" in x and "misses:" in x]
         rec["cache_misses"] = sum(int(n) for n in re.findall(r": (\d+)", misses[-1])) if misses else None
         if error is None and len(steps) != FORWARDS:

@@ -14,6 +14,8 @@ start-frame job needs, each piece the official block's own code or call:
   decode  rows (the reference's or the device's) through the fp32 torch VAE to frames
   mp4     frames (rgb from decode, or the device's yuv420p) to the export every measure reads
   time    seconds of one block at a length and size (random weights)
+  x0      the clean-clip prediction of one forward from the rows before and after it (a preview of where the run goes:
+          `run --stop-after K` ends a stage after forward K, a later `run` resumes there)
 The size is settable (ref1029's is fixed). `--dev PREFIX` names the device job's dumps of the same cell
 (PREFIX.presentation.pt, .prompt.pt, .cond.pt, .noise.pt): each stage logs its gap to them, and `run` takes the
 device's start noise when its own draw is not bit-equal.
@@ -23,6 +25,7 @@ device's start noise when its own draw is not bit-equal.
     ref1110.py run    --pr P --tree T --ckpt F --embeds embeds.pt --key KEY.png --frames N --height H --width W
                       [--dev PREFIX] --out DIR
     ref1110.py decode --pr P --tree T --rows-file DIR/final.pt|PREFIX.rows.pt --frames N --height H --width W --out x.rgb.npy
+    ref1110.py x0     --pr P --tree T --a DIR/start.pt --b DIR/fwd1.pt --i 1 --out DIR/x0_f1.pt
     ref1110.py mp4    --pr P --tree T (--rgb x.rgb.npy | --yuv x.yuv --frames N --height H --width W) --out clip.mp4
 """
 import argparse
@@ -255,7 +258,8 @@ def cmd_run(a):
             video_rows, audio_rows, first = done["video_rows"], done["audio_rows"], i
             r.log(f"resumed after forward {i}")
             break
-    if first < n:
+    stop = min(n, a.stop_after)  # a stage: the forwards up to this one; a later call resumes after it
+    if first < stop:
         r.log(f"loading {a.ckpt} as fp32")
         t0 = time.time()
         state = load_file(a.ckpt)
@@ -270,7 +274,7 @@ def cmd_run(a):
         bad = [k for k in missing if not k.startswith("time_embedder.")]
         assert not bad and not unexpected, f"missing {bad[:5]} unexpected {list(unexpected)[:5]}"
         r.log(f"loaded in {time.time() - t0:.0f} s")
-    for i in range(first, n):
+    for i in range(first, stop):
         t, ta = float(vs.timesteps[i]), float(au_s.timesteps[i])
         ts, ti = MiniMaxH3SetTimestepsStep.build_row_timesteps(
             video_indices, audio_indices, ncond, 0, num_text, t, ta, max(t, NOISE_AUG), 1.0)
@@ -284,8 +288,88 @@ def cmd_run(a):
         (out / f"blk_f{i + 1}.pt").unlink(missing_ok=True)
         r.log(f"forward {i + 1} done in {time.time() - t0:.0f} s (wall, pauses included): t {t:.5f} sound t {ta:.5f} "
               f"video rows rms {video_rows.pow(2).mean().sqrt():.4f}")
+    if stop < n:
+        r.log(f"stage done: forwards up to {stop} of {n}")
+        return
     save({"video_rows": video_rows, "audio_rows": audio_rows, "cond_rows": cond_rows}, out / "final.pt")
     r.log("run done")
+
+
+def target_rows(path):
+    """The target video rows (the start-frame rows left out) of a reference file, a device rows dump or a device
+    per-forward dump."""
+    saved = torch.load(path)
+    if "video_rows" in saved:  # the reference's start.pt, fwd<i>.pt, final.pt
+        return saved["video_rows"].float()
+    if "raw" in saved:  # the device job's dump after a forward: the device's running latent, padded past the rows
+        return saved["raw"].float().reshape(-1, int(saved["channels"]))[: int(saved["rows"])]
+    if "rows" in saved:  # the device job's final rows, the start-frame rows first
+        return saved["rows"].float().reshape(-1, saved["rows"].shape[-1])[int(saved["num_condition_video_rows"]):]
+    return flat(saved["video"]).float()  # the device job's start noise (reshaped by the caller)
+
+
+def cmd_x0(a):
+    """The clean-clip prediction of forward --i: the Euler line through the rows before and after it, taken to sigma 0
+    (x0 = x_i - sigma_i (x_{i+1} - x_i) / (sigma_{i+1} - sigma_i)). The last forward's is the final rows."""
+    before, after = target_rows(a.a), target_rows(a.b)
+    before = before.reshape(after.shape)
+    i = a.i - 1
+    x0 = before - FIRST[i] * (after - before) / (FIRST[i + 1] - FIRST[i])
+    save({"video_rows": x0, "forward": a.i, "from": [a.a, a.b]}, a.out)
+    r.log(f"forward {a.i}: clean-clip prediction (sigma {FIRST[i]:.6f} -> {FIRST[i + 1]:.6f}, the step taken to 0: "
+          f"x {FIRST[i] / (FIRST[i] - FIRST[i + 1]):.1f}) rms {x0.pow(2).mean().sqrt():.4f} -> {a.out}")
+
+
+def cmd_cmp(a):
+    """Two runs of one cell after each forward both have (--a against --b; a side is a device cell's file prefix:
+    <prefix>.noise.pt, <prefix>.fwd<k>.pt, or a reference folder: start.pt, fwd<k>.pt): PCC of the running rows, of the
+    forward's step and of its clean-clip prediction, over the whole latent and over the top 45% band (where the sign and
+    wall are) at latent frames 0/25/50/75/100%. --rows-file: a device job's final rows, set beside --a's last forward
+    (the same render in another job). One JSON line a forward to --out."""
+    packing, _ = r.tree_modules(a.tree)
+    config = json.loads(Path(a.models, "transformer/config.json").read_text())
+    s = r.shapes(a.frames)
+
+    def lat(rows):
+        return packing.unpatchify_video_tokens(rows, s["F"], s["H"], s["W"], config["in_channels"], tuple(config["patch_size"]))[0]
+
+    def pcc(x, y):
+        x, y = x.double().flatten() - x.double().mean(), y.double().flatten() - y.double().mean()
+        return round(float((x * y).sum() / (x.norm() * y.norm()).clamp_min(1e-30)), 5)
+
+    def files(side, k):
+        folder = os.path.isdir(side)
+        return f"{side}/{'start' if k == 0 else f'fwd{k}'}.pt" if folder else f"{side}.{'noise' if k == 0 else f'fwd{k}'}.pt"
+
+    one, two = [target_rows(files(a.a, 0))], [target_rows(files(a.b, 0))]
+    one[0] = one[0].reshape(two[0].shape)
+    top = slice(0, round(0.45 * s["H"]))
+    lines = [{"a": a.a, "b": a.b, "pcc_start": pcc(one[0], two[0])}]
+    for k in range(1, len(FIRST)):
+        if not (os.path.exists(files(a.a, k)) and os.path.exists(files(a.b, k))):
+            break
+        one.append(target_rows(files(a.a, k)).reshape(two[0].shape))
+        two.append(target_rows(files(a.b, k)).reshape(two[0].shape))
+        i = k - 1
+        x0 = [lat(x[i] - FIRST[i] * (x[k] - x[i]) / (FIRST[k] - FIRST[i])) for x in (one, two)]  # (C, F, H, W)
+        lines.append({"forward": k, "sigma_after": FIRST[k], "pcc_rows": pcc(one[k], two[k]),
+                      "pcc_step": pcc(one[k] - one[i], two[k] - two[i]), "pcc_x0": pcc(*x0),
+                      "pcc_x0_top": pcc(x0[0][:, :, top], x0[1][:, :, top]),
+                      "pcc_x0_bottom": pcc(x0[0][:, :, top.stop:], x0[1][:, :, top.stop:]),
+                      "pcc_x0_top_at": {f"{q}%": pcc(x0[0][:, f, top], x0[1][:, f, top])
+                                        for q in (0, 25, 50, 75, 100) for f in [round(q / 100 * (s["F"] - 1))]},
+                      "rms_a_minus_b_rows": round(float((one[k] - two[k]).pow(2).mean().sqrt()), 5),
+                      "rms_b_rows": round(float(two[k].pow(2).mean().sqrt()), 5)})
+    assert len(lines) > 1, "no forward that both sides have"
+    if a.rows_file:
+        final = target_rows(a.rows_file).reshape(two[0].shape)
+        lines.append({"a_last_forward": len(one) - 1, "final_rows": a.rows_file, "pcc": pcc(one[-1], final),
+                      "max_abs_diff": float((one[-1] - final).abs().max()), "identical": bool(torch.equal(one[-1], final))})
+    for row in lines:
+        r.log(json.dumps(row))
+    tmp = a.out + ".tmp"
+    Path(tmp).write_text("".join(json.dumps(x) + "\n" for x in lines))
+    os.replace(tmp, a.out)
 
 
 def cmd_decode(a):
@@ -346,7 +430,7 @@ def cmd_mp4(a):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("cmd", choices=["time", "encode", "run", "decode", "mp4"])
+    p.add_argument("cmd", choices=["time", "encode", "run", "decode", "mp4", "x0", "cmp"])
     p.add_argument("--pr", required=True)
     p.add_argument("--tree", required=True)
     p.add_argument("--models", default="/home/smarton/models/minimax-h3")
@@ -370,13 +454,19 @@ def main():
     p.add_argument("--rgb")
     p.add_argument("--yuv")
     p.add_argument("--out")
+    p.add_argument("--stop-after", type=int, default=8)
+    p.add_argument("--a")
+    p.add_argument("--b")
+    p.add_argument("--i", type=int)
+    p.add_argument("--ref-dir")
     a = p.parse_args()
     assert a.threads <= 4 and a.pool <= 4, "at most 4 threads on blx04 (fasth3-cpu)"
     assert a.height % 32 == 0 and a.width % 32 == 0, (a.height, a.width)
     sys.path.insert(0, f"{a.pr}/src")
     r.HEIGHT, r.WIDTH, r.POOL = a.height, a.width, a.pool
     with torch.no_grad():
-        {"time": cmd_time, "encode": cmd_encode, "run": cmd_run, "decode": cmd_decode, "mp4": cmd_mp4}[a.cmd](a)
+        {"time": cmd_time, "encode": cmd_encode, "run": cmd_run, "decode": cmd_decode, "mp4": cmd_mp4,
+         "x0": cmd_x0, "cmp": cmd_cmp}[a.cmd](a)
 
 
 if __name__ == "__main__":

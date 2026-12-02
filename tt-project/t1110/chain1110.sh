@@ -15,7 +15,8 @@ FAIL=0
 trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; echo $rc > "$M"' EXIT
 now() { TZ=America/Los_Angeles date '+%H:%M PST'; }
 say() { echo "$* $(now)" >> $D/$N.results; }
-state() { echo "$(grep -c '"ok": true' $R/dev/renders.jsonl 2>/dev/null || true) cells ok"; }
+DEV=$R/dev; [ $LABEL != turbo ] || DEV=$R/dev-turbo
+state() { echo "$(grep -c '"ok": true' $DEV/renders.jsonl 2>/dev/null || true) cells ok in ${DEV##*/}"; }
 ran_all() { sort -u $D/$N.ran 2>/dev/null | grep -c . || true; }
 device_fault_after() {
   local id=$1 L; sleep ${2:-20}

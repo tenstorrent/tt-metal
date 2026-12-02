@@ -1,78 +1,68 @@
 # t1110: does the fp32 torch reference with the Mystic 0.25 weights repaint the background?
 
-Case: LTX ex4 (hedgehog), start frame only, seed 42, video-half prompt, Mystic 0.25 (`/home/sulphur/models/v1/v1tm025.safetensors`),
+Case: LTX ex4 (hedgehog), start frame only, video-half prompt, Mystic 0.25 (`/home/sulphur/models/v1/v1tm025.safetensors`),
 8 forwards all dense. Tree: ltx-rt tip 2c54fa19e0ee (copy: `/home/smarton/fasth3/data/t1110/tree-2c54fa19e0ee`).
-No push: a measure and a look.
+No push: a measure and a look. Serves o379 (progress every 2 h; receipt once the answer is checked).
 
 ## Where things are
 - Rule, written 15:19 PST 12-01 before any new clip was opened, never rewritten:
-  `/home/smarton/fasth3/private/fine-noise/repaint-reference/RULE.txt`. Results go beside it: `TABLE.txt`, `clips/`, `strips/`, `bgkept.jsonl`.
-- Data (at most 10 G): `/home/smarton/fasth3/data/t1110/` (`dev/` the device job's output, `in/` the case's start frame and
-  prompt, `time/` one-block timings, `ref-<cell>/` the reference run, `jit/` a copy of the kernel cache: remove at the end).
-- Ledger entries on blx04: #6877 (data folder, undo `rm -rf /home/smarton/fasth3/data/t1110`), #6878 (result folder).
-- Scratch: `/tmp/t1110.NjBGfR` (remove at the final hand-off).
+  `/home/smarton/fasth3/private/fine-noise/repaint-reference/RULE.txt`. Beside it: `CHART.txt` (the length chart),
+  `ROWS.tsv` (hand-written rows: stills read by the rule), `bgkept.jsonl`, `clips/`, `strips/`; `TABLE.txt` is not written yet.
+- Data (at most 10 G; 8.2 G at 17:13 PST): `/home/smarton/fasth3/data/t1110/` (`dev/` Mystic device job 008, `dev-turbo/`
+  the Turbo job, `in/`, `time/`, `test/`, `ref-<cell>/` Mystic reference, `ref-turbo-<cell>/` Turbo reference,
+  `devfwd-<cell>/` per-forward comparison, `jit/` kernel-cache copy: remove after the last device job).
+- Ledger entries on blx04: #6877 (data folder), #6878 (result folder). Scratch `/tmp/t1110.NjBGfR`: remove at the final hand-off.
+- Exabox: nothing ran. A 2 KB check script sits at `/data/smarton/fasth3/t1110/check1/job.sh` (never queued).
 
 ## Scripts (this folder)
-- `drive_t1110.py`, `run1110.sh`, `blx04-submit.sh`, `chain1110.sh`: the device control, one 600 s preemptable broker job a
-  chain step, one model load, one request a cell (order in `CELLS`; `cells.<label>` narrows a chain). Each cell leaves in
-  `dev/`: `<cell>.key0.png` (the prepared start frame), `.presentation.pt`, `.prompt.pt`, `.cond.pt`, `.noise.pt`, `.rows.pt`
-  (final latent rows before the decode), `.audiorows.pt`, `.yuv` (decoded frames), `.ok`; rows in `renders.jsonl`.
-- `post1110.sh [cell...]`: each ok cell -> the crf 17 export (`clips/dev-mystic025-dense-<cell>.mp4`), the strip, the bgkept line.
-- `ref1110.py`: the fp32 torch reference of the start-frame recipe (`time`, `encode`, `run`, `decode`, `mp4`); `time1110.sh`
-  times one block at candidate cells. All CPU work through `tt-project/harness/bin/fasth3-cpu` (one process, 4 threads).
-- `bgkept.py` (copy of the chat agent's measure), `strip1110.sh` (stills at 0/25/50/75/100%).
+- Device: `drive_t1110.py`, `run1110.sh`, `blx04-submit.sh`, `chain1110.sh <commit> <label>` (one 600 s preemptable broker
+  job a step, `cells.<label>` picks the cells; label `turbo` renders with `/home/sulphur/models/v1/v1t.safetensors` into
+  `dev-turbo/`; cells ending `-fwd` read the rows back after every forward). `seq1110.sh <commit>`: chain `turbo`, its
+  post step, chain `ctl2` (the picked cell twice with per-forward rows), then `devfwd1110.sh`.
+- `post1110.sh [cell...]` (`T1110_ARM=turbo` for the Turbo job): crf 17 export, strip, bgkept line per ok cell, one fasth3-cpu turn.
+- `ref1110.py` (`time, encode, run, decode, mp4, x0, cmp`): the fp32 torch reference. `refrun1110.sh <cell>`
+  (`T1110_REF_ARM=turbo` for Turbo): encode, forwards 1-8 one step each (checkpoint per block `blk_f<k>.pt`, per forward
+  `fwd<k>.pt`; a rerun resumes), after forward 1 its clean-clip prediction decoded as a preview clip and strip, then the
+  final clip (`ref.done`), then the device's final rows through the torch VAE (`all.done`). `refturbo1110.sh <cell> <rc file>`
+  waits for the Mystic reference's end, then runs Turbo's.
+- `devfwd1110.sh [cell]`: device forward-1 prediction through the torch VAE, tables `cmp-dev-ref.jsonl` (device against
+  the reference per forward: only the forwards the reference has when it runs; rerun at the end for all 8) and
+  `cmp-dev-dev2.jsonl` (two device renders of one cell). Early-forward predictions amplify small row differences by
+  sigma/dsigma (about 85 at forward 1): a low PCC there may be bf16 noise, not another picture.
+- `chart1110.py ROWS.tsv bgkept.jsonl` prints the table. `wake1110.sh A|B|C <epoch>`: the waits' probe. `bgkept.py`, `strip1110.sh`.
+- All CPU work through `tt-project/harness/bin/fasth3-cpu` (one process a task: steps take turns with the reference's forwards).
 
-## State
-- 15:26 PST first read of the chat agent's existing clips (arm unverified): 4 s kept_min 0.56 and 6 s 0.55 keep the
-  background by stills, 10 s 0.372 repaints from 50%. So the repaint likely needs about 10 s.
-- 15:48 PST chain `chain1110-ctl` (detached from run 4036) submitted broker job 008. Its log: `chain1110-ctl.log`, state
-  `chain1110-ctl.state`, end marker `chain1110-ctl.done`, results `chain1110-ctl.results`.
-- 15:52 PST coordinator update: chart where the repaint starts (10 s at lower sizes; 8 s and 6 s at 1344x768; 10 s at
-  1344x768 is not rendered again: the chat agent's all-dense clips of 15:18-15:22 PST in `/home/smarton/chat-run/drift2/`
-  stand for it, bgkept 0.38 / 0.59 / 0.25 for seeds 42-44); send the chart by `ttp notify` when it exists; reference only
-  if a repainting cell fits about 3 h of CPU, else notify the sizing and propose the nearest cell. Cell order changed
-  for it before job 008 started (seed 44 cells added).
-- Job budget: 2 jobs plus one retry. Chain `ctl` (T1110_MAXJOBS=2) is job 1 and its retry; a second chain is job 2.
-- Reference hours, measured (one fp32 block on 4 threads through fasth3-cpu, `time/*.log`; x 50 blocks x 8 forwards):
-  8 s at 448x256 29.1 s a block = 3.2 h (0.40 h a forward); 10 s at 448x256 38.8 s = 4.3 h (0.54 h a forward);
-  10 s at 672x384 114.6 s = 12.7 h (1.6 h a forward). By the same scaling 4 s at 1344x768 and 10 s at 896x512 are
-  about 28 h, 10 s at 1344x768 about 4.6 days. Plus the encode (127 s measured at 448x256), the 40 G load, the decodes.
-- 16:02 PST encode smoke test passed (`test/`, 448x256: 376 tokens, vision grid 1x16x28, 127 s).
-- 16:08 PST sweep check (update item 4): see the note of that time; job 008 was queued at 15:48 PST, before the
-  update, behind jobs 005-007 of other tasks.
+## State (PST, 12-01)
+- 15:48 job 008 (Mystic control, 13 cells, all dense: the driver asserts `H3_SOL_ATTN=0` is the only `H3_SOL_` switch, no
+  `Sol-Attn` line in `dev/run.last.log`, 8 forwards a cell). Chart sent by notify. Half size, seed 42: 8 s and 10 s read
+  unclear on stills; **10s-448x256-s44 repaints** (0.231 / 0.219 / 0.201, sign replaced by plant shelves from 25% on).
+- Reference hours measured (4 threads): 10 s 448x256 about 43 s a block live = 36 min a forward, 4.8 h; 8 s 448x256 3.2 h;
+  10 s 672x384 12.7 h; 10 s 896x512 and 4 s 1344x768 about 28 h; 10 s 1344x768 about 4.6 days.
+- 16:58 Mystic reference started at 10s-448x256-s44: detached `ref1110` (log, rc: `tt-project/state/runs/4046/ref1110.{log,rc}`).
+  Expected: preview strip about 18:00, 8 forwards about 22:25, `ref.done` about 22:45, `all.done` about 23:05.
+- 17:05 coordinator update (relayer message id 2244): half size on blx04 is tonight's route; Turbo device control at the
+  same cells (job limit +2); Turbo's reference on exabox if a check passes, else on blx04 after Mystic's.
+- 17:14 detached `dev1110` (`seq1110.sh`; log, rc in `tt-project/state/runs/4046/`): the Turbo chain's submit is refused by
+  FastH3's two-waiting-jobs gate (task #1109's and task #1108's jobs wait, task #1112's chain goes first); it retries
+  every 60 s. Note `missing-entry` filed at 17:24. Chain log `chain1110-turbo.log`, post log `post1110-turbo.log`.
+- 17:16 exabox dropped for tonight: bh-glx-120-a07u02 IDLE+DRAIN, bh-glx-120-a07u08 DOWN+DRAIN, `fh-submit` refused the
+  check batch (rc 4), no Slurm job. Detached `refturbo1110` runs Turbo's reference on blx04 after Mystic's (to about
+  04:30 PST 12-02). If the Mystic reference is relaunched after a failure, stop `refturbo1110` first.
+- 17:22 notify (route, cell, start, expected end) queued; o379 progress recorded 17:24.
+- Earlier: the data folder passed its cap (12.0 G) and was cut back; six cells' raw frames are gone (their clips stay).
 
-- 16:03 PST detached from run 4036: `runtest1110` (a tiny end-to-end run of `ref1110.py run`, `decode`, `mp4`: 22 frames at
-  448x256, no device dump; output `/home/smarton/fasth3/data/t1110/test/run/`, about 30 min; not a result: check that
-  `test/run/ref.mp4` opens on the start frame and holds a picture) and `post1110` (`waitpost1110.sh ctl`: waits for
-  the chain's end marker, then `post1110.sh` and the strips and bgkept lines of the relayer's three served 10 s
-  clips, `strips/relayer-served-mystic025-dense-10s-1344x768-s4x.png`). Their logs and `.rc` files: `tt-project/state/runs/4036/`.
-- `chart1110.py ROWS.tsv bgkept.jsonl`: the table from hand-written rows (clip, where, attention, length, size, seed,
-  forwards, export, stills 50%, stills 100%, strip) plus the bgkept numbers, their band and the line by the rule.
-
-- 16:07 PST coordinator update: job 008 stays; a later job of ours goes only once a job of task #1109 (the strength
-  sweep) with a higher id is in the broker's queue or recent list, or 30 minutes after our last job ended (then a
-  note): `run1110.sh ... check` waits for that (the chain calls it before every submit). The moment the control's
-  clips are scored: `ttp notify` (normal) kept_50, kept_100, kept_min, strip and clip paths per length, size and seed,
-  whether a 10 s 1344x768 seed 42 clip from blx04 is among them (no: taken out on the 15:52 PST update), and when the
-  reference can end. Task #1111 cleared the fuse arithmetic (the served file is Turbo + 0.25 x the Mystic LoRA, our
-  tree adds nothing at load): a reference that repaints points at the weights on this base, one that keeps at our port.
-- 16:15 PST run 4036 handed off waiting on `post1110` and `runtest1110`. The smoke test holds this task's one
-  fasth3-cpu place until about 16:41 PST (8 forwards x 280 s), so the post step starts after it.
-
-## Next step
-0. On the wake: `tail tt-project/state/runs/4036/post1110.log`, `cat tt-project/t1110/chain1110-ctl.results`,
-   `/home/smarton/fasth3/data/t1110/dev/renders.jsonl` (ok cells, `step_s`), `dev/run.last.log` (lines with `attention: `
-   say dense); the smoke test's `test/run/ref.mp4` (first frame against `test/key.png`). A failed job: its last 20 log
-   lines and first error line (`/var/log/tt-device-broker/*_<id>.log`).
-1. When `chain1110-ctl.done` exists: read `dev/renders.jsonl` and `dev/run.last.log` (dense confirmed by the log lines with
-   `attention: `, 8 forwards a cell); `bash tt-project/t1110/post1110.sh`; read each strip by RULE.txt; write the length
-   chart; `ttp notify` it.
-2. Pick the cheapest cell that repaints (stills and kept_min < 0.40) whose reference fits about 3 h (hours from
-   `time/*.log`: 50 blocks x 8 forwards x one block's seconds). None: notify the sizing, propose the nearest cell, stop.
-3. Reference of the picked cell, detached (one fasth3-cpu process at a time; device-clip post work first, the lock is
-   per task): `ttp detach ref1110 --cores 4 --idle-ok ... -- bash tt-project/t1110/refrun1110.sh <cell>`. It writes
-   `/home/smarton/fasth3/data/t1110/ref-<cell>/` (`<step>.log`, `<step>.done`, `fwd<i>.pt` after each forward: a
-   rerun resumes) and ends with `all.done`. Steps: the device's final rows through the fp32 torch VAE
-   (`clips/dev-latents-torchvae-mystic025-dense-<cell>.mp4`), encode, run, decode, `clips/ref-fp32torch-mystic025-exact-<cell>.mp4`,
-   strips and bgkept lines for both.
-4. `TABLE.txt`, the answer by RULE.txt, `ttp notify`, `ttp obligation receipt o379`, result.json.
+## Next steps
+A. When `bash tt-project/t1110/wake1110.sh A` passes: read the Turbo strips (`strips/dev-turbo-dense-<cell>.png`) by RULE.txt
+   beside the Mystic ones; dense from `dev-turbo/run.last.log`; check `dev-turbo/10s-448x256-s44.noise.pt` equals
+   `dev/10s-448x256-s44.noise.pt`; add Turbo rows to `ROWS.tsv`, rewrite `CHART.txt`; `ttp notify` (normal) with them. Does a
+   half-size cell show Mystic repainted and Turbo kept? If Turbo repaints at the picked cell too, say so at once and
+   name the smallest cell that separates them with its hours (no run of days without a new go). Read the reference's
+   forward-1 preview (`strips/ref-fp32torch-mystic025-exact-10s-448x256-s44-prediction-f1.png`) as an early read.
+   `ttp obligation progress o379`. A failed job: its last 20 log lines and first error line.
+B. At `ref-10s-448x256-s44/all.done` (`wake1110.sh B`): read `strips/ref-fp32torch-mystic025-exact-10s-448x256-s44.png` and
+   `strips/dev-latents-torchvae-mystic025-dense-10s-448x256-s44.png`; rerun `devfwd1110.sh` if the ctl2 job ran; write
+   `TABLE.txt` (tree sha, model, where it ran, attention, length, size, forwards, kept_50/100/min, stills, strip, `export:`
+   line), the answer by RULE.txt, what the half size could hide, what was not run; `ttp notify` (normal) with the sheet
+   path; `ttp obligation receipt o379`.
+C. At `ref-turbo-10s-448x256-s44/all.done` (`wake1110.sh C`): add Turbo's reference row; remove `/tmp/t1110.NjBGfR` and
+   `data/t1110/jit/`; data folder under 10 G; `tp-commit --check`; result.json `done`.

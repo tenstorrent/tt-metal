@@ -1,6 +1,7 @@
 #!/bin/bash
 # t1110 device job. Usage: run1110.sh <commit> <label> [<budget s>|check]
-#   Runs drive_t1110.py, one model load: Mystic 0.25, case ex4, start frame only, seed 42, 8 forwards all dense
+#   Runs drive_t1110.py, one model load: Mystic 0.25 (label turbo: the plain Turbo file, output in dev-turbo/), case
+#   ex4, start frame only, seed 42, 8 forwards all dense
 #   (H3_SOL_ATTN=0), one request per cell of its list (T1110_CELLS narrows it), each checked against the deadline first.
 # Tree: the copy of <commit> under the task's data folder, on task 889's build. Ends itself before its limit: 600 s,
 # never more (user msg #945). Environment as run1106.sh's (task 1106) without the learned upscaler; the bucket ladder
@@ -22,7 +23,7 @@ export TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1
 unset CI SLURM_JOB_ID MINIMAX_H3_TOPOLOGY MINIMAX_H3_LINE_FABRIC
 
 case $LABEL in
-ctl|ctl2)
+ctl|ctl2|turbo)
   unset H3_VAE_TILE_OVERLAP H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEPS H3_SOL_DENSE_LAYERS H3_SOL_SINKS \
     H3_TRANSFORMER_FILE H3_TRANSFORMER_LAYOUT H3_STEPS MINIMAX_H3_SDPA_MM_FIDELITY MINIMAX_H3_RECAPTURE_KEEPS_AUDIO \
     MINIMAX_H3_DIT_FSDP MINIMAX_H3_ADALN_PRECOMPUTE MINIMAX_H3_ADALN_PRECOMPUTE_ROWS \
@@ -33,16 +34,18 @@ ctl|ctl2)
     MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS MINIMAX_H3_STEP_CACHE TT_DIT_CACHE_VERIFY TT_DIT_CACHE_RECLAIM_SUPERSEDED \
     H3_VAE_DECODER_MM_FIDELITY MINIMAX_H3_FOLD_NORM_WEIGHT LTX_EXPORT_PRESET LTX_EXPORT_CRF LTX_EXPORT_LOSSLESS \
     MINIMAX_H3_SAMPLER H3_SOL_DENSE_JOB H3_SOL_DENSE_STEPS_JOB MINIMAX_H3_REFINE_STEPS MINIMAX_H3_REFINE_DENOISE \
-    MINIMAX_H3_LOWRES_UPSCALE MINIMAX_H3_LOWRES_UPSCALER T1110_CELLS
+    MINIMAX_H3_LOWRES_UPSCALE MINIMAX_H3_LOWRES_UPSCALER T1110_CELLS T1110_WEIGHTS
   export H3_SOL_ATTN=0 MINIMAX_H3_ADALN_PRECOMPUTE_ROWS=160  # every forward dense; AdaLN rows as task 1106's job
   export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 \
     MINIMAX_H3_PROMPT_REUSE=0 TT_DIT_CACHE_DIR=$R/dit_cache MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
-  export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/v1tm025.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned
+  M=v1tm025; O=$R/dev
+  [ $LABEL != turbo ] || { M=v1t; O=$R/dev-turbo; export T1110_WEIGHTS=turbo; }
+  export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/$M.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned
   E=$R/dit_cache/minimax-h3
   [ ! -s $D/cells.$LABEL ] || export T1110_CELLS=$(tr -d ' \n' < $D/cells.$LABEL)
-  export T1110_ROOT=$R/dev T1110_IN=$R/in
-  DRIVER=$D/drive_t1110.py; KEY=test_t1110_job; O=$R/dev
-  LEAF=$E/comfy_pruned_v1tm025_$(stat -Lc %s $H3_TRANSFORMER_FILE 2>/dev/null)_resident_adaln
+  export T1110_ROOT=$O T1110_IN=$R/in
+  DRIVER=$D/drive_t1110.py; KEY=test_t1110_job
+  LEAF=$E/comfy_pruned_${M}_$(stat -Lc %s $H3_TRANSFORMER_FILE 2>/dev/null)_resident_adaln
   for f in $DRIVER $H3_TRANSFORMER_FILE $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer \
     $E/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP $E/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de \
     $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32 $E/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1 \
@@ -53,7 +56,8 @@ ctl|ctl2)
   [ -z "$(find $R/dit_cache -maxdepth 4 -xtype l 2>/dev/null | head -1)" ] || { echo "T1110_INPUT broken link under $R/dit_cache"; exit 3; } ;;
 *) echo "T1110_INPUT unknown label $LABEL"; exit 2 ;;
 esac
-if [ "$BUDGET" = check ] && ls $D/chain1110-*.ran > /dev/null 2>&1; then
+# The Turbo control does not wait behind the sweep: it decides a run of hours (coordinator update of 17:05 PST 12-01).
+if [ "$BUDGET" = check ] && [ $LABEL != turbo ] && ls $D/chain1110-*.ran > /dev/null 2>&1; then
   # A submit after our first job (a retry, a second chain) goes behind the strength sweep (coordinator update of
   # 16:07 PST 12-01): only once a job of task #1109 with a higher id than our last job is in the broker's queue or
   # its recent list, or 30 minutes after our last job ended (a note then says so). The chain waits here.
