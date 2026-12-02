@@ -13,7 +13,7 @@ message id 2382: memory file preference-model-accuracy-method-standing-user-msg-
   clips/; TABLE.txt and pairs/ still to write).
 - Ledger: blx04 changes #6919 (data folder), #6920 (result folder).
 
-## Live jobs (07:50 PST 12-02)
+## Live jobs (09:10 PST 12-02)
 - All four CPU references are done (ref-r1, ref-r3, ref-ex4-lx, ref-ex4-hf): nothing of ours runs on the CPU.
   The 02:32 PST out-of-memory kill and refrun.sh's guards are in git history (f11bcff0f410). tt-buddy note
   6872a2f759f01f58: blx04's broker may power-cycle the host even while CPU-only jobs run, so a CPU reference keeps
@@ -24,9 +24,11 @@ message id 2382: memory file preference-model-accuracy-method-standing-user-msg-
   60 s"; main's HyperFlow weights were not cached: weight_load 370 s). Try 2 was blx04 job 173 (06:18 PST submit,
   07:29-07:37 PST run, completed, exit 0, 474 s): it rendered hf.e-ex4-s44 only. Main writes no HyperFlow weights
   to disk ("converted in memory, no leaf written": load 414 s again), so a main job fits one clip, never two.
-  tw-lxs try 1 is blx04 job 191 (submitted 07:38 PST, 10th in the line at 07:42 PST behind t1140, t1143, t1123,
-  t1125 and two other projects' jobs: about 09:15 PST). The chain submits tw-lxd after it, behind the line cap
-  again (about 10:30 PST). Never jump the line. This broker has no `ttp devq` runner: read the job's row
+  tw-lxs is done: blx04 job 191 (07:38 PST submit, ended 08:59 PST, completed, exit 0): lx.s-c4-s42 and
+  lx.s-ex4-s44 in out/lx.s/. The chain (twins1124.sh pid 4104209, chain1124.sh tw-lxd pid 4146659 at 09:06 PST) is
+  submitting tw-lxd (lx.d, c4-s42 and ex4-s44): refused five times 09:00-09:06 PST because FastH3's line on blx04
+  held 8 jobs (the cap); it retries by itself every 90 s, t1143 goes first. tw-lxd.state has no job id until the
+  submit is taken. Never jump the line. This broker has no `ttp devq` runner: read the job's row
   (`tt-device-mcp status -j <id>`; `tt-device-mcp status` alone prints the line), tw-*.state and the chain log;
   a job's log is /var/log/tt-device-broker/<date>_<id>.log.
 - The wake check reads the broker live (run 4184): a wait.list line `job:<chain state file> <what>` takes the last
@@ -166,19 +168,35 @@ Rows are appended to look2/look1124.jsonl. Each reading goes to the user by `ttp
   07d96d4d2f21). Shares of frame 24, f0-2: main 0.93 0.91 0.94 (authors 0.97 0.94 0.96, ours 0.97 0.95 0.98).
   Stills (start, mid, change) and crops (main.L, reference.L, main.R) read: same picture at frames 0-24 in the
   authors', main's and ours; main's hedgehog differs more than ours by frame 60; no background shimmer.
+- lx.s read (run 4198, 09:04 PST; blx04 job 191; look2 rows lx.s-c4-s42 and lx.s-ex4-s44; TABLE.txt rows
+  r3-lightx2v-c4 and r3b-lightx2v-ex4 now have three columns, sheet rebuilt 09:01 PST; DIFF.txt has the paragraph;
+  notify queued 09:04 PST, runs/4198/notify-draft1.txt, 1822 characters). Job record: pattern "ddss", video shift 6,
+  audio shift 3, start noise equal to the reference's, tree 3159993419c8 (older than e1d48ddcc360, which made
+  LightX2V full attention by default: this column is the LightX2V served before that landing). Against the authors'
+  LightX2V clip: start frame 19.3 dB mean / 23.6 frames 0-8 / 14.8 min (main 21.0 / 25.1 / 17.1), text 15.0 dB
+  (main 16.1); lx.s against main 19.8 and 15.8 dB. Served-recipe method numbers, authors / main / lx.s: sharpness
+  share of the start picture's own 1.22-1.47 / 1.12-1.46 / 1.08-1.20; static windows sign text 6.6 / 5.8 / 2.6,
+  leaves 7.4 / 7.2 / 3.1; text-clip shimmer_p90 0.015 / 0.018 / 0.051. Stills and crops read: the authors' and
+  main's clips draw saturated colour blobs at the same places from mid clip on; lx.s draws none, but has a dark
+  smear over the sign and pale smears at the bottom edge late, and a softer hedgehog; text clip clean, another
+  background. No per-forward latents for lx.s (the .s variant saves none; the reference saved no final latent:
+  forward03.pt is the input of its 4th forward, so a "final latent" compare against it is wrong, pcc 0.49).
+- Progress recorded on o413, o410, o440, o408, o379 (run 4198, 09:06 PST).
 ## Next
 0. Every reading from here on in the method's forms (look1124.py prints them; give --picture for ex4), each number
    quoted only after its difference stills or crops were read.
 1. Done (run 4184): main's HyperFlow start-frame twin and the four-version sheet row r1b-hyperflow-ex4.
-2. Job 191's end wakes the run (wait.list's job: line on tw-lxs.state). If it failed: quote its last 20 log lines
-   and first error line before naming a cause. tw-lxs (LightX2V on ltx-rt, the tree's defaults; clips under
-   out/lx.s/): look1124.py (--picture for ex4), sheet1124.py r3-lightx2v-c4 r3b-lightx2v-ex4, stills, notify:
-   does it draw the colour blobs of the authors' LightX2V clip at this size as main's twin (lx.e, job 127) does,
-   and is it as close to the authors' latents as main is? Then wait.list gets tw-lxd.state (all switched back) and
-   the same reading follows when its job ends.
+2. Done (run 4198): tw-lxs read (above). Now tw-lxd's end wakes the run (wait.list's job: line on tw-lxd.state;
+   with no job id in the state file the check keeps the wait). If it failed: quote its last 20 log lines and first
+   error line before naming a cause. tw-lxd (LightX2V on ltx-rt 3159993419c8, everything switched back; clips under
+   out/lx.d/, with .fwd.pt per forward): look1124.py (--picture for ex4), sheet1124.py r3-lightx2v-c4
+   r3b-lightx2v-ex4, stills, state per forward against ref-r3 and ref-ex4-lx as for lx.e, a DIFF.txt paragraph,
+   notify: is it as close to the authors' as main is, and does it draw the same colour blobs? Then the final
+   hand-off (step 3), with receipts on o408, o410, o413 where the deliverable is whole; o440's landed-head read is
+   task 1151's.
 3. Fix cell: only if the twins differ from the references beyond what task 1129 landed (81d383b479ef). Task 1136 owns
    the port bisect and the darkening fix; task 1135 owns the bf16 adapter-merge CPU check. If nothing differs: hand
    off done, no_push (notes and drivers only), conclusion line "our loop equals the authors'; Sol-Attn made it soft".
-4. Each hand-off: rewrite wait.list (now `job:<...>/tw-lxs.state`; after it tw-lxd.state; always the chain's rc);
+4. Each hand-off: rewrite wait.list (now `job:<...>/tw-lxd.state`; always the chain's rc);
    a notify is sent only when the run ends; a notify over 2000 characters is cut after a sentence (the rest is in
    the run's notify file): put the finding first and count the characters before sending, not in the same command.
