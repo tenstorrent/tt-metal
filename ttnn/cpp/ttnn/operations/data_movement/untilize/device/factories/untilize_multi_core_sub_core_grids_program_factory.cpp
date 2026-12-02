@@ -71,9 +71,13 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreSubCoreGridsProgramFac
         starting_tile = max_tiles;
     }
     ntiles_per_block = untilize_helper::get_largest_divisor(ntiles_per_row, starting_tile);
-    TT_ASSERT(
+    TT_FATAL(
         ntiles_per_row % ntiles_per_block == 0 and ntiles_per_block >= 1 and ntiles_per_block <= ntiles_per_row and
-        ntiles % ntiles_per_block == 0);
+        ntiles % ntiles_per_block == 0,
+        "ntiles_per_block ({}) should be in [1, ntiles_per_row ({})] and divide both ntiles_per_row and ntiles ({})",
+        ntiles_per_block,
+        ntiles_per_row,
+        ntiles);
 
     uint32_t nblocks = (ntiles / ntiles_per_block);
 

@@ -19,12 +19,14 @@ MODEL="${1:?${USAGE}}"
 RUN_NAME="${MODEL}${VARIANT}"
 # First entry is the default; membership is the validation. These models support sc1 only.
 # Kimi-K3's and Kimi-K3.1's sc4 and sc1 are 4x4 stages, two per galaxy (their manifests' layout); their _8x4
-# configs keep the one-stage-per-galaxy layout for hand comparisons. GLM-5.3's sc4 and sc1 are 8x4 stages, its
-# production layout; its _4x4 configs run 4x4 stages, two per galaxy.
+# configs keep the one-stage-per-galaxy layout for hand comparisons; K3.1's sc4_rr runs its sc4 stages on the
+# [RING,RING] carve. GLM-5.3's sc4 and sc1 are 8x4 stages; its _4x4 configs run 4x4 stages, two per galaxy, and its
+# _rr configs [RING,RING] 4x4 stages.
 case "${MODEL}" in
   mistral4|gptoss120b) MODEL_CONFIGS="sc1" ;;
-  kimi_k3|kimi_k3_1)   MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
-  glm53)               MODEL_CONFIGS="sc4 sc1 sc4_4x4 sc1_4x4" ;;
+  kimi_k3)             MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
+  kimi_k3_1)           MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4 sc4_rr" ;;
+  glm53)               MODEL_CONFIGS="sc4 sc1 sc4_4x4 sc1_4x4 sc4_rr sc1_rr" ;;
   *)                   MODEL_CONFIGS="sc4 sc1" ;;
 esac
 CONFIG="${2:-${MODEL_CONFIGS%% *}}"
@@ -54,19 +56,46 @@ manifest_env() {
   python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["env"][sys.argv[2]])' "${MANIFEST}" "$1"
 }
 
+# The SC4 [RING,RING] carve (sc4_4x4_rr_mgd): 8 [4,4] stages, the odd (seam) ones on two hosts each, so 12 ranks; the 4x4
+# tray-half cache serves it (same mesh coordinates, only the fabric differs). Stages run SP on mesh axis 1, the placement
+# the [RING,RING] baselines were taken at; a caller's PREFILL_SP_AXIS still overrides it.
+sc4_rr_layout() {
+  PP_RR=1
+  PP_4X4_HOSTS=4
+  PP_RANKS=12
+  [ -n "${SP_AXIS_KNOB}" ] || SP_AXIS_KNOB=1
+  RUNNER_ENV+=" export PREFILL_STAGE_HOSTS=1,2,1,2,1,2,1,2; export PREFILL_FABRIC_MODE=2d_torus_xy;"
+  RUNNER_ENV+=" export TT_METAL_FABRIC_DISABLE_INTERMESH_VC=${PREFILL_RR_RELAY:-0};"
+  # Both hosts of a seam stage build matching row-block D2D sockets (see mesh_socket.cpp).
+  RUNNER_ENV+=" export TT_METAL_SOCKET_COOWNERS_MIRROR=1;"
+  # The D2H layer-ack service cannot run on a mesh two hosts share; acks go through the completion router.
+  # Packed traced forwards report through D2H layer acks (each stage's leader host, on its own chips); one chunk
+  # per forward reports through the completion router.
+  if [ "${VARIANT%_packed*}" != "${VARIANT}" ]; then
+    RUNNER_ENV+=" export PREFILL_LAYER_ACK_D2H=1;"
+  else
+    RUNNER_ENV+=" export PREFILL_LAYER_ACK_D2H=0;"
+  fi
+  # dit_fused_distributed_rmsnorm resolves every chip of the mesh, which a seam host cannot; use the unfused norm.
+  # The adapter's L1_SMALL, sized for the MoE block's words slab, also covers its extra all-gather semaphores.
+  RUNNER_ENV+=" export PREFILL_FUSED_RMSNORM=0;"
+  PRODUCER_ENV+=" export PREFILL_STAGE_HOSTS=1,2,1,2,1,2,1,2;"
+}
+
 # Kimi-K3's and Kimi-K3.1's stage layout for ${CONFIG}: <cache root> <cache model name> <8x4 slots> <checkpoint>.
 # The manifests describe a 4x4 stage: SP=4 on the mesh axis they name (K3's axis 1, K3.1's axis 0), 2560-token
 # chunks (640 tokens per chip), and the slots that layout fits. Runner and producer both read them.
 kimi_layout() {
   CHUNK_SIZE=$(manifest_env PREFILL_CHUNK_SIZE)
   case "${CONFIG}" in
-    sc4|sc1)
+    sc4|sc1|sc4_rr)
       # Two ranks per galaxy, one per tray half, bound by tt-run discovery against the 4x4
       # descriptor: 8 stages of 12 layers (9 on the last) for sc4, and sc4's first two for sc1, at
-      # sc4's slot count.
+      # sc4's slot count. sc4_rr runs the same 8 stages on the [RING,RING] carve.
       PP_4X4_HOSTS=1
       [ "${SCALE}" = sc4 ] && PP_4X4_HOSTS=4
       PP_RANKS=$((2 * PP_4X4_HOSTS))
+      [ "${CONFIG}" = sc4_rr ] && sc4_rr_layout
       # The cache the runner resolves for a [4,4] stage on 16 visible chips: below the model directory, the
       # checkpoint's at the TP axis (KimiK3Adapter.weight_cache_key). The key reads the checkpoint's index on Weka, so
       # the pre-launch probe resolves it on each host, as it checks the cache there.
@@ -114,6 +143,8 @@ TCP_INTERFACE="${PREFILL_TCP_INTERFACE:-ens5f0np0}"
 PP_RANKS=0
 # Non-zero for a 4x4 layout: the galaxy count, two 4x4 stages (tray halves) on each.
 PP_4X4_HOSTS=0
+# 1 for the [RING,RING] 4x4 carve: in-Galaxy tori alternating with two-host seam tori (12 ranks on SC4).
+PP_RR=0
 # A 4x4 stage's weight cache, checked non-empty on every host before launch (weight_cache_path mkdirs it, so a failed
 # run leaves an empty one behind). With a checkpoint, the directory is the model directory and the cache below it is
 # keyed by that checkpoint and the TP axis (cache_layout), resolved on the host.
@@ -187,7 +218,7 @@ case "${MODEL}" in
       MANIFEST="${MANIFEST_DIR}/glm53${VARIANT}.json"
     fi
     case "${CONFIG}" in
-      *_4x4)
+      *_4x4|*_rr)
         # 4x4 stages, two per galaxy, bound by tt-run discovery as for Kimi-K3 below: 8 stages for sc4, two
         # (all 78 layers) for sc1. glm53_4x4.json holds the layout: SP=4 on mesh axis 0, 2560-token chunks
         # (640 tokens per chip, GLM's 8x4 per-chip load), TP-deduped KV and the slots it fits. Its 1064960
@@ -211,6 +242,21 @@ case "${MODEL}" in
         PP_4X4_HOSTS=1
         [ "${SCALE}" = sc4 ] && PP_4X4_HOSTS=4
         PP_RANKS=$((2 * PP_4X4_HOSTS))
+        if [ "${CONFIG}" = sc1_rr ]; then
+          # One [RING,RING] stage on the in-Galaxy torus, one rank. The first 38 layers: 38 is a `full`-indexer layer
+          # start (the next stage would begin there), about half of the 78 that two 4x4 stages hold. Runner and
+          # producer both read PREFILL_NUM_LAYERS, so the stage runs and PCCs layers 0-37, its last one KV-only.
+          PP_RR=1
+          PP_RANKS=1
+          SC1_NUM_LAYERS=38
+          RUNNER_ENV+=" export PREFILL_FABRIC_MODE=2d_torus_xy;"
+          # The same unfused norm as the SC4 [RING,RING] stages.
+          RUNNER_ENV+=" export PREFILL_FUSED_RMSNORM=0;"
+        elif [ "${CONFIG}" = sc4_rr ]; then
+          sc4_rr_layout
+        fi
+        # glm53_4x4.json's axis is the tray-half stages'; [RING,RING] stages run SP on mesh axis 1 (sc4_rr_layout).
+        if [ "${PP_RR}" = 1 ] && [ -z "${SP_AXIS_KNOB}" ]; then SP_AXIS_KNOB=1; fi
         # The cache the runner resolves for a [4,4] stage on 16 visible chips (mesh_cache_key: 4x4, plus _sp1 for SP on
         # axis 1). Checked non-empty on every host before launch.
         GLM_CACHE="${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/GLM-5.3-Cache-prefill}"
@@ -266,8 +312,8 @@ case "${MODEL}" in
       # slot fewer than kimi_k3_1.json, for the traced packed forward's scratch slot. Same golden and PCC gate. 4x4
       # only: on the 8x4 layout's 5,120-token chunks the budget would pack two, not the four production runs.
       case "${CONFIG}" in
-        sc1|sc4) ;;
-        *) echo "${MODEL} --variant packed runs the 4x4 configs (sc1, sc4) only" >&2; exit 2 ;;
+        sc1|sc4|sc4_rr) ;;
+        *) echo "${MODEL} --variant packed runs the 4x4 configs (sc1, sc4, sc4_rr) only" >&2; exit 2 ;;
       esac
       MANIFEST="${MANIFEST_DIR}/kimi_k3_1_packed.json"
     fi
@@ -493,7 +539,7 @@ cleanup() {
       fi
       "${GANTT_PY}" "${TT_METAL_HOME}/models/demos/deepseek_v3_d_p/scripts/plot_pipeline_trace.py" \
         --ranklogs "${RANKLOGS}" --real-chunks "${REAL_CHUNKS}" \
-        -o "${GANTT_DIR}/${RUN_NAME}_pipeline_gantt.png" \
+        -o "${GANTT_DIR}/${RUN_NAME}_${CONFIG}_pipeline_gantt.png" \
         || echo "gantt render failed (non-fatal)"
       if [ -n "${GANTT_TMP}" ]; then
         rm -rf "${GANTT_TMP}"
@@ -523,7 +569,11 @@ if [ "${PP_4X4_HOSTS}" -ne 0 ]; then
   [ "${#HOST_LIST[@]}" -eq "${PP_4X4_HOSTS}" ] || {
     echo "${MODEL}/${CONFIG} requires exactly ${PP_4X4_HOSTS} cabled Galaxy hosts in ${TTRUN_DIR}/hostfile; got '${RESOLVED_HOSTS}'" >&2; exit 2;
   }
-  if [ "${PP_4X4_HOSTS}" -eq 1 ]; then
+  if [ "${CONFIG}" = sc1_rr ]; then
+    MGD="${MGD_DIR}/sc1_4x4_rr_mgd.textproto"
+  elif [ "${PP_RR}" = 1 ]; then
+    MGD="${MGD_DIR}/sc4_4x4_rr_mgd.textproto"
+  elif [ "${PP_4X4_HOSTS}" -eq 1 ]; then
     MGD="${MGD_DIR%/ci}/pipeline_prefill_intragalaxy_2x4x4_sp1_mgd.textproto"
   else
     MGD="${MGD_DIR}/sc4_4x4_sp1_mgd.textproto"
@@ -683,7 +733,13 @@ fi
 PRODUCER_PLACEMENT=(-np "${EXPECTED_RANKS}" --map-by slot)
 # Producer rank r must share a host with runner rank r, which --map-by slot over HOSTS gives only
 # when each host's ranks are contiguous -- as tt-run binds a host's two 4x4 meshes.
-if [ "${PP_4X4_HOSTS}" -ne 0 ] && [ "$(printf '%s\n' "${RANK_HOSTS}" | uniq | wc -l)" -ne "${PP_4X4_HOSTS}" ]; then
+if [ "${PP_RR}" = 1 ]; then
+  # A seam stage's second rank sits on the next host, so a host's ranks are not contiguous: place each producer
+  # rank with its runner rank from tt-run's rankfile.
+  mkdir -p "${TT_METAL_HOME}/generated/ttrun"
+  cp "${RANKFILE}" "${TT_METAL_HOME}/generated/ttrun/producer_rankfile"
+  PRODUCER_PLACEMENT=(--map-by rankfile:file=generated/ttrun/producer_rankfile --wdir "${TT_METAL_HOME}")
+elif [ "${PP_4X4_HOSTS}" -ne 0 ] && [ "$(printf '%s\n' "${RANK_HOSTS}" | uniq | wc -l)" -ne "${PP_4X4_HOSTS}" ]; then
   echo "tt-run discovery interleaved hosts across ranks: ${RANK_HOSTS//$'\n'/ }"; exit 1
 fi
 if [ "${DFLASH}" = 1 ]; then
@@ -920,7 +976,18 @@ if [ "${RUNNER_RC}" -ne 0 ]; then
   echo "runner exited non-zero after producer success (rc=${RUNNER_RC})" >&2
   exit "${RUNNER_RC}"
 fi
+if [ "${PCC_GATE_RC}" -ne 0 ]; then
+  exit "${PCC_GATE_RC}"
+fi
 if [ "${PERF_GATE_RC}" -ne 0 ]; then
+  # A job running several launches sets PREFILL_PERF_MISSES to a file it checks after the last one: a launch whose
+  # only failure is a perf gate lists itself there and exits 0, since its devices came through the run cleanly and
+  # the next launch can still measure.
+  if [ -n "${PREFILL_PERF_MISSES:-}" ]; then
+    echo "${RUN_NAME}_${CONFIG}: perf gate rc=${PERF_GATE_RC}" >> "${PREFILL_PERF_MISSES}"
+    echo "perf gate missed (rc=${PERF_GATE_RC}); listed in ${PREFILL_PERF_MISSES}, the job fails after its last launch" >&2
+    exit 0
+  fi
   exit "${PERF_GATE_RC}"
 fi
-exit "${PCC_GATE_RC}"
+exit 0

@@ -62,7 +62,7 @@
       timeout: 40
   team: ttnn
   budget_type: sanity
-  owner_id: U05ACKAJTHS # Naif Tarafdar
+  owner_id: U09BX3N0N95 # Mateusz Nowak
 
 - name: "ttnn eltwise group 1"
   cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/eltwise -xv --splits 4 --group 1 -m "not disable_fast_runtime_mode"'
@@ -247,7 +247,7 @@
   owner_id: U084B1CES7M # Borys Bradel
 
 - name: "ttnn misc ops group"
-  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/debug tests/ttnn/unit_tests/operations/point_to_point tests/ttnn/unit_tests/operations/transformers -xv -m "not disable_fast_runtime_mode"'
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/debug tests/ttnn/unit_tests/operations/point_to_point tests/ttnn/unit_tests/operations/transformers tests/ttnn/unit_tests/operations/experimental/test_isin.py -xv -m "not disable_fast_runtime_mode"'
   skus:
     wh_n300_civ2:
       timeout: 40
