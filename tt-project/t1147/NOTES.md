@@ -1,7 +1,113 @@
 # t1147: second clean-up of blx04's data folder (2026-12-02, times PST)
 
 Folder: `/home/smarton/fasth3/data`. Measure: the disk check's own, `timeout 120 du -sxBG` of the folder.
-The check refuses submits above 1150 G. The check and its line were not touched.
+The check refused submits above 1150 G at the time of the clean-up; its line is 1300 G since later on 12-02.
+The check and its line were not touched.
+
+## Disk read at 12:37-12:50 PST 12-02 (the spec's Update; read only, nothing deleted)
+
+**For the coordinator: nothing to raise, one task to steer.** Both lines pass now with room: the data folder
+holds 1152.5 G (148 G under the 1300 G line) and /home has 478 G free at 12:50 PST (178 G over its 300 G line).
+The drop since 11:57 PST was ours, and it was two one-off writes, not a steady rate: task #1140 and task #1123
+each wrote a 62.1 G device weight cache (a Sulphur 3 base with LightX2V). The five tasks started at 11:40-11:57
+PST wrote only JIT kernel caches, 36 G together. Raising the 1300 G line would not help: /home's own line is as
+near. Steer task #1123: its script counts a weight cache at 39 G, the ones it writes now are 62.1 G, and its next
+row (m025hf) writes a second one after the 14:00 PST restart. About 225 G comes back when task #1140's chain
+(100.7 G, deleted at its last step) and task #1123's current base (123.8 G) finish; running task #1140's
+remaining job early after 14:00 PST is the quickest relief.
+
+### Free room on /home
+
+| time PST | G free | drop a minute | who read |
+|---|---|---|---|
+| 11:57 | 662 | | coordinator |
+| 12:10 | 548.6 | 8.7 | coordinator |
+| 12:24 | 525.3 | 1.7 | coordinator |
+| 12:37 | 486 | 3.0 | this read |
+| 12:43 | 484 | 0.3 | this read |
+| 12:50 | 478 | 0.9 | this read |
+
+Of the 176 G that went between 11:57 and 12:37 PST, 160 G is in files of our data folder written in that time.
+Between 12:43 and 12:49 PST our open tasks' folders took 1.7 G (t1125/jit 0.9, t1143/jit-tip 0.7, t1162/out 0.1)
+of the 6 G that went: the rest was written elsewhere on /home, which other projects share.
+
+Written in the data folder per 10 minutes (files that still exist): 11:50 28.7 G, 12:00 95.0 G, 12:10 24.8 G,
+12:20 11.6 G, 12:30 4.7 G.
+
+### What grew
+
+| folder | G now | since 05:43 PST | task | what it holds |
+|---|---|---|---|---|
+| t1123 | 131.5 | +83.5 | task #1123 (open) | weight copy 61.7: the merged base Sulphur 3 + Mystic 0.25 in H3 layout (`h3-layout/s3m025`, 10:21 PST); device weight cache of it with LightX2V 62.1 (`dit_cache-s3m025`, written 12:08-12:10 PST); JIT kernel cache 7.2 |
+| t1140 | 115.6 | +44.4 | task #1140 (open) | two device weight caches: Sulphur 3 in H3 layout + LightX2V 62.1 (written 11:59-12:01 PST by its `s3th` chain), Sulphur 3 file + LightX2V merged 38.6 (11:23 PST); JIT kernel caches 14.0 |
+| t1165 | 16.3 | new | task #1165 (open) | JIT kernel cache 15.8, build tree 0.2 |
+| t1166 | 11.5 | new | task #1166 (open) | JIT kernel cache 11.0, build tree 0.2 |
+| t1160 | 8.1 | new | task #1160 (open) | JIT kernel caches 7.7 (our head and tt-metal main) |
+| t1151 | 17.1 | new | task #1151 | raw frames 6.5 (19 yuv) and npy 0.5 in `out`, JIT kernel caches 8.4; 2.0 written after 11:40 PST |
+| t1150 | 4.4 | new | task #1150 | JIT kernel cache; 1.1 written after 11:40 PST |
+| t1143 | 9.6 | +5.4 | task #1143 (open) | JIT kernel caches 8.2, the same one in two of its folders |
+| t1125 | 70.0 | +6.1 | task #1125 (open) | ComfyUI weight files 53.4 (single copies), JIT kernel cache 10.4 |
+| t1124 | 15.1 | +0.9 | task #1124 | JIT kernel caches 10.8, tensor dumps 1.9 |
+| t1161, t1162, t1157 | 0.0 | new | task #1161, task #1162, task #1157 | nothing yet (no CPU dumps there) |
+| t1135 | 0.0 | -39.1 | task #1135 | its weight cache is gone |
+| t1136 | 6.8 | -6.6 | task #1136 | raw frames 4.2 (12 yuv), npy 1.6 |
+
+Outside the data folder: `tt-project/worktrees` holds 91.1 G; only t1165's tree (0.5 G) was written after
+11:40 PST. `fasth3/private` holds 47.4 G, nothing written after 11:40 PST. The open tasks' folders under
+`tt-project/` are under 10 MB each. Not in the data folder but on /home: task #1140's Sulphur 3 source in
+`/home/smarton/models/sulphur-3` (the 37.5 G file from 10:14 PST and its H3 layout from 11:32 PST).
+
+### The data folder against the 1300 G line
+
+1152.5 G at 12:43 PST, about 1154 G at 12:50 PST. Two ways gave the same figure: the 05:43 PST whole-folder
+count (1002.2 G) plus each folder's change since, and the sum of the 176 per-folder counts (1511.5 G) with files
+that several folders hard-link counted once (422.1 G of such files are 63.1 G on disk). No folder's count timed
+out. I am sure of it to a few G: the check's own whole-folder `du` was not run (the Update forbids it), and open
+tasks wrote during the 3 minutes of the read.
+
+### Will a line refuse within 4 hours?
+
+Not at the rate seen since 12:37 PST. /home loses about 0.7 G a minute, a third of it ours: it would reach
+300 G at about 17:15 PST, 4.4 hours on. The data folder gains about 0.3 G a minute: about 1225 G at 16:50 PST.
+At the 11:57-12:10 PST rate both lines would go in about 20 minutes, but that was the two weight caches.
+What is due after the 14:00 PST restart:
+- writes: task #1123's row m025hf writes a second 62 G weight cache on the same base; the JIT kernel caches of
+  tasks 1160, 1161, 1162, 1166 and 1143 can grow by about 45 G more (a full one is about 16 G);
+- deletes: task #1140's chain deletes both its weight caches (100.7 G) at its last step, after one more
+  render job (`s3th.2`, held by the submit hold until 14:00 PST); task #1123 removes a weight cache when its
+  clips are exported and the base folder when the base's rows end (123.8 G).
+If every write came before any delete, the data folder would reach about 1260 G and /home about 370 G less what
+other projects write: both still pass, the data line with 40 G to spare. Task #1123 starts no new base by
+itself until /home has 577-653 G free (its own floor of 513 G, set for the old 1150 G line; `chains/seq.log`:
+base v1n has waited since 10:22 PST), so it adds no third base in this time.
+
+### What the approved list still allows
+
+Only the JIT row: 7.0 G from 17:16 PST (the t789 group) and 11.9 G from 20:57 PST (t1115/jit), 18.9 G in all,
+by the model-free run at 21:00 PST (`jit1147.sh`, unchanged). Everything else on the list was deleted this
+morning (85.5 G). The table "What else could go" below needs a word for each item; the quickest with only the
+coordinator's word are t1104/jit 6.5 G and t1048/dit_cache 4.4 G (finished tasks).
+
+### What open tasks could keep smaller
+
+- JIT kernel caches: tasks compile the same tree head into folders of their own. Our head's cache is in t1165
+  (13.1 G), t1166 (8.3), t1160 (4.9), t1143 (1.2 and 1.1, twice in one task) and t1150 (1.1); tt-metal main's is
+  in t1165, t1166, t1160 and t1151 (8.3 G together). One shared folder per head, or a hard-linked start copy as
+  the t789 group has, would hold this at about 16 G instead of up to 16 G a task: about 25 G now, up to 60 G
+  once all are full.
+- task #1123: its script plans a weight cache at 39 G (`LEAF_G=39`); the one from an H3-layout base is 62.1 G.
+  Its floor (`FLOOR=513`) was set for the 1150 G line. Its base folder (61.7 G of weight files; the other parts
+  already link to the read-only model) stays beside the cache made from it until the base's rows end; once both
+  caches of a base are written it is needed only to convert again.
+- task #1140: its two weight caches (100.7 G) stay until its last step. Its cache has the same name as
+  t1060's 62.1 G one but another base (Sulphur 3, not base H3), so a link to t1060's would be wrong.
+- No second copy of a weight file was found where a link would do: task #1125's 48.0 G text encoder file has no
+  other copy under `~/models` or the data folder.
+- Raw frames kept in `out` folders are small beside this: t1151 6.5 G, t1136 4.2 G, t1124 0.3 G.
+
+Files: `read1147.sh`, `links1147.sh`, `readsum1147.py` and, in `read-1202-1237/`, `du.tsv` (per-folder counts),
+`du-d1.raw` (second level), `leaves.tsv` (weight caches), `detail.sh`, `rate.sh`. The file lists `new.raw`
+and `links.raw` (100 MB) are not committed.
 
 ## Result
 
