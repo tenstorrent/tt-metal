@@ -1526,3 +1526,9 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   ms. persist_l1 env reads fixed (OV-111). Left: snapshot fan-out (layout change), batched served writes (multi-target
   fork call), decodes at 1M (only by keeping decoded keys across chunks).
 - 09:0x Run reached --until PK8.2 and stopped. Queue empty. Driver leak ~67 GiB: good moment for the owner's reset.
+- 09:1x Correction (my summary to the owner, 2026-12-01/02): IX.1's 2.7 GB/s was ONE ROW A PACKET (K = 1), a packing
+  choice, not a limit of index-driven sends; a bulk fetch (rows packed into full payloads per destination, MoE-dispatch
+  style) runs near link rate (IX.1 section 3 estimate 0.31-0.39 ms a chip for layer 2's union at 1M). OWNER asked why
+  it is slow; queued IX.2 (decided, owner silent): the bulk selective fetch with device-side requests and an id remap,
+  measured at 4x2k / 4x1792s / 8x1k 262k-1M, bit-identical. Started without the node reset (leak ~67 GiB): pause at a
+  boundary past ~75 GiB.
