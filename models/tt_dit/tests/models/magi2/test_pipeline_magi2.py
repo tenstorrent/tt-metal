@@ -288,6 +288,10 @@ def test_preview_pass_time(mesh_device):
         ab_list = [n for n in ab_names.replace("+", ",").split(",") if n in switches]
         if "eltwise" in ab_list and "mhccoef" not in ab_list:
             ab_list.append("mhccoef")  # the eltwise A/B also measures the mHC coefficient pass
+        # the A/Bs on the pipeline default MoE path (fused routed experts) unless MAGI2_AB_FUSED=0
+        ab_fused = bool(ab_list) and os.environ.get("MAGI2_AB_FUSED", "1") == "1"
+        for m in _moes(model) if ab_fused else []:
+            m.fused_experts = True
         for name in ab_list:
             setter, engaged = switches[name]
             res = {"engaged_before": engaged()}
@@ -301,8 +305,13 @@ def test_preview_pass_time(mesh_device):
             res["max_diff_on_vs_off"] = [float((a - b).abs().max()) for o1, o2 in zip(outs[True], outs[False])
                                          for a, b in zip(o1, o2)]  # fmt: skip
             res["engaged_after"] = engaged()
+            res["fused_experts"] = ab_fused
             router_ab = {**(router_ab or {}), name: res}
             logger.info(f"CFG in one pass, {name} kernel A/B: {res}")
+        if ab_fused:
+            for m in _moes(model):
+                m.fused_experts = False
+                m._drop_fused()
         if os.environ.get("MAGI2_HOT_AB") == "1":  # same-job A/B: every expert on the tiered path
             for m in _moes(model):
                 m.hot = False
