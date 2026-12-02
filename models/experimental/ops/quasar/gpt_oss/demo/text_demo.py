@@ -136,6 +136,12 @@ def prepare_gpt_oss_generator_args(
         # Use GPT-OSS create_tt_model directly!
         use_throughput = mesh_device.shape[0] > 1 and global_batch_size > 1 and throughput_experts_supported_on_arch()
         logger.info(f"Creating GPT-OSS model for submesh {submesh} with throughput experts: {use_throughput}")
+        logger.info(
+            "Prefetch: PREFETCH_WITH_SPARSE_MATMUL="
+            f"{os.environ.get('PREFETCH_WITH_SPARSE_MATMUL', '0')} "
+            "PREFETCH_WITH_EXPERIMENTAL_MATMUL="
+            f"{os.environ.get('PREFETCH_WITH_EXPERIMENTAL_MATMUL', '0')}"
+        )
         model_args_i, model_i, tt_kv_cache_i, state_dict = create_tt_model(
             submesh,
             num_layers=num_layers,
