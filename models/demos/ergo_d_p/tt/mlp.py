@@ -20,7 +20,7 @@ class ReluSquaredMLP:
             ttnn.as_tensor(
                 None if w is None else w[None, None],
                 device=mesh_device,
-                dtype=ttnn.bfloat8_b,
+                dtype=ttnn.bfloat16,
                 layout=ttnn.TILE_LAYOUT,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=mapper,
@@ -32,7 +32,7 @@ class ReluSquaredMLP:
             )
         )
         self.compute = ttnn.init_device_compute_kernel_config(
-            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, packer_l1_acc=True
+            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True
         )
 
     def __call__(self, x):

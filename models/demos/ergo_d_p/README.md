@@ -25,7 +25,7 @@ block-cyclic KV cache and cache-backed ring SDPA, and `deepseek_v3_d_p`'s routin
 reduce. The router is `moe_grouped_topk` with one expert group. The fused routed-expert kernels only implement
 gated activations, so each local expert runs extract -> ReLU^2 FFN -> its RMSNorm -> insert.
 
-Precision: bfloat4_b routed experts, bfloat8_b attention, shared and dense weights, bf16 LM head and embedding,
+Precision: bfloat4_b routed experts, bfloat8_b attention weights, bf16 shared expert, dense MLP, LM head and embedding,
 bf16 residual stream, bfloat8_b KV cache. A prompt is prefilled in chunks of at least 512 tokens (the sliding
 ring SDPA needs 128 rows per chip).
 

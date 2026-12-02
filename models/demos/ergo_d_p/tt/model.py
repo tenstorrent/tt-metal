@@ -24,7 +24,7 @@ from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
 
 from .layer import ErgoDecoderLayer
 
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 COMPLETE_MARKER = ".complete"
 
 
