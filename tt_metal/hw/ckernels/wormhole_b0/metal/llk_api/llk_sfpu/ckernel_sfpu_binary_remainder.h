@@ -322,7 +322,8 @@ sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat in0, sfpi::vFloat 
     // give a result that rounds to b (remainder(-1, 2^26) is 2^26 - 1, which rounds to 2^26), so for
     // opposite signs only correct when the remainder for the next quotient, computed from a, has the
     // sign of b. With the same sign a correct floor leaves a - q * b exact, so those lanes always
-    // correct: there the product rounding in next could block a needed correction.
+    // correct: there the product rounding in next could block a needed correction. Quasar's copy uses a single
+    // |result| >= |b| check without this guard, so there remainder(-1, 2^26) gives 0 (#68018).
     sfpi::vFloat next = a - (floor_div + 1.0f) * b;
     v_if(b > sfpi::vFloat(0.0f)) {
         sfpi::vFloat diff = result - b;
