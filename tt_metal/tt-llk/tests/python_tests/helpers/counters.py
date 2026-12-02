@@ -524,7 +524,7 @@ def family_warnings(riscv_events, noc_groups, router_option, arch=None) -> list[
     )
     if noc_groups is not None and _arch_name(arch).startswith("wormhole"):
         warnings.append(
-            "On Wormhole --perf-noc-counters shifts some Tensix counter values by a few counts: compare them with the "
+            "On Wormhole --perf-noc-counters shifts some Tensix counter values: compare them with the "
             "option off when they matter."
         )
     return warnings
