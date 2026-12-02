@@ -517,6 +517,10 @@ struct SDPATestConfig {
     bool use_gate = false;
     float gate_min = -4.0F;  // sigmoid(-4) ~ 0.018
     float gate_max = 4.0F;   // sigmoid(+4) ~ 0.982
+    // With the gate, also run the kernel ungated at the same chunking and hold the gated output to ungated *
+    // sigmoid(gate). The chunk-knob sweeps turn it off: the GateTest rows check the gate step that way, and
+    // the float reference checks every gated run, so there it only cost a compile of the ungated kernels.
+    bool check_gate_against_ungated = true;
     float dropout_prob = 0.0F;
     // 0 = program factory default.
     ttml::metal::SDPAForwardProgramConfig program_config{};
@@ -658,7 +662,7 @@ void run_sdpa_test(
     // one fp32 multiply and one bf16 rounding, so with the gate already rounded to bf16 on the host the result
     // must land within ~2 bf16 ULP of ungated * sigmoid(gate): rtol 8e-3 covers 2 ULP of the mantissa and atol
     // 1e-4 only absorbs values that underflow bf16 resolution around zero.
-    if (gate_tensor.has_value()) {
+    if (gate_tensor.has_value() && config.check_gate_against_ungated) {
         constexpr float kGateAtol = 1e-4F;
         constexpr float kGateRtol = 8e-3F;
         // The gate CB takes L1, so the gated run may resolve different chunks than an ungated run would.
@@ -1241,7 +1245,8 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ArbitraryMask_TwoTileRows) {
 // gated == ungated * sigmoid(gate) to ~2 bf16 ULP and that the logsumexp intermediates are bit-identical.
 // The rows are NIGHTLY_ because each one compiles its own kernels. In Merge Gate, GateTest_IsElementwiseNotBroadcast
 // covers the multi-block finalize loop and the batch / head / row indexing, and ChunkKnobs/Smoke_Arbitrary_Gate the
-// gate_args offset after a DRAM mask, with two stacked heads.
+// gate_args offset after a DRAM mask, with two stacked heads (against the float reference only: the chunk-knob
+// sweeps skip the ungated run).
 // =============================================================================
 
 class SDPAForwardGateTest : public ::testing::TestWithParam<SDPATestConfig> {
@@ -1529,6 +1534,7 @@ const std::vector<ChunkKnobs> kChunkKnobSweep = {{32, 256}, {128, 32}, {64, 64},
 constexpr float kCrossChunkingMeanAbsTol = 5e-4F;
 
 void run_chunk_knob_sweep(SDPATestConfig base, const std::vector<ChunkKnobs>& sweep) {
+    base.check_gate_against_ungated = false;  // see SDPATestConfig
     if (!base.seed.has_value()) {
         base.seed = ttml::autograd::ctx().get_generator()();  // every row sees the same inputs
     }
