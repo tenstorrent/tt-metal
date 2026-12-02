@@ -20,14 +20,14 @@ def _bf16(shape, seed):
     return np.random.default_rng(seed).uniform(-1.0, 1.0, shape).astype(ml_dtypes.bfloat16).astype(np.float32)
 
 
-def _tensor(data, requires_grad):
-    t = ttml.autograd.Tensor.from_numpy(data, layout=ttnn.Layout.TILE, new_type=ttnn.DataType.BFLOAT16)
+def _tensor(data, requires_grad, layout=ttnn.Layout.TILE):
+    t = ttml.autograd.Tensor.from_numpy(data, layout=layout, new_type=ttnn.DataType.BFLOAT16)
     t.set_requires_grad(requires_grad)
     return t
 
 
-def _backward_with(out, upstream):
-    out.set_grad(ttml.autograd.Tensor.from_numpy(upstream, layout=ttnn.Layout.TILE).get_value())
+def _backward_with(out, upstream, layout=ttnn.Layout.TILE):
+    out.set_grad(ttml.autograd.Tensor.from_numpy(upstream, layout=layout, new_type=ttnn.DataType.BFLOAT16).get_value())
     out.backward(False)
 
 
@@ -48,6 +48,7 @@ def _reset_graph():
         (1, (2, 1, 32, 64), (1, 3)),
         (2, (1, 2, 1, 64), (32, 64)),
         (-1, (2, 1, 32, 1), (64, 32)),
+        (3, (2, 1, 32, 1), (16, 48)),  # not tile-aligned
     ],
 )
 def test_concat_forward_backward(dim, base, sizes):
@@ -77,23 +78,28 @@ def test_concat_forward_backward(dim, base, sizes):
         (1, (2, 4, 32, 64), 1, 3),
         (2, (1, 1, 128, 32), 32, 96),
         (-1, (1, 1, 32, 96), 32, 96),
+        (2, (1, 2, 64, 64), 5, 37),  # not tile-aligned
+        (3, (1, 1, 32, 64), 0, 17),  # not tile-aligned
     ],
 )
-def test_slice_forward_backward(dim, shape, start, end):
+@pytest.mark.parametrize("layout", [ttnn.Layout.TILE, ttnn.Layout.ROW_MAJOR], ids=["tile", "row_major"])
+def test_slice_forward_backward(dim, shape, start, end, layout):
     d = dim % 4
     data = _bf16(shape, seed=7)
-    x = _tensor(data, requires_grad=True)
+    x = _tensor(data, requires_grad=True, layout=layout)
 
     out = ttml.ops.reshape.slice(x, dim, start, end)
     expected = np.take(data, np.arange(start, end), axis=d)
     np.testing.assert_array_equal(out.to_numpy(ttnn.DataType.FLOAT32), expected)
 
     upstream = _bf16(expected.shape, seed=8)
-    _backward_with(out, upstream)
+    _backward_with(out, upstream, layout)
     want = np.zeros(shape, dtype=np.float32)
     index = [slice(None)] * 4
     index[d] = slice(start, end)
     want[tuple(index)] = upstream
+    # The zero padding keeps the upstream gradient's layout.
+    assert x.get_grad().layout == layout
     np.testing.assert_array_equal(_grad(x), want)
 
 
