@@ -393,6 +393,58 @@ def test_all_gather_dtype(
     ttnn.ReadDeviceProfiler(submesh_device)
 
 
+# One 2-device line shape whose dtype picks the algorithm. With 2 links per direction: bfloat16 runs the
+# unicast factory with 2 workers per direction (fabric mux), bfloat8_b runs it with 1 worker per direction
+# (direct fabric connection), and uint32 runs the multicast factory.
+@skip_for_wormhole_b0()
+@skip_for_n_or_less_dev(1)
+@pytest.mark.parametrize("num_devices, ag_output_shape, dim", [(2, [1, 1, 512, 2048], 3)])
+@pytest.mark.parametrize(
+    "ag_input_dtype, layout",
+    [
+        (ttnn.bfloat16, ttnn.TILE_LAYOUT),
+        (ttnn.bfloat8_b, ttnn.TILE_LAYOUT),
+        (ttnn.uint32, ttnn.TILE_LAYOUT),
+    ],
+    ids=["bfloat16_tile", "bfloat8_b_tile", "uint32_tile"],
+)
+@pytest.mark.parametrize("mem_config_input, mem_config_ag", [(ttnn.DRAM_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG)])
+@pytest.mark.parametrize(
+    "device_params",
+    [
+        {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "trace_region_size": 90112},
+    ],
+    indirect=True,
+)
+@pytest.mark.parametrize("cluster_axis", [0])
+def test_all_gather_line_algorithms(
+    bh_1d_mesh_device,
+    num_devices,
+    ag_output_shape,
+    dim,
+    ag_input_dtype,
+    layout,
+    mem_config_input,
+    mem_config_ag,
+    cluster_axis,
+):
+    validate_test(num_devices, None, bh_1d_mesh_device.shape, cluster_axis, mesh_device=bh_1d_mesh_device)
+    submesh_device = bh_1d_mesh_device.create_submesh(ttnn.MeshShape((num_devices, 1)))
+    run_all_gather_impl(
+        submesh_device,
+        ag_output_shape,
+        dim,
+        ag_input_dtype,
+        layout,
+        mem_config_input,
+        mem_config_ag,
+        enable_trace=False,
+        num_iters=3,
+        cluster_axis=cluster_axis,
+    )
+    ttnn.ReadDeviceProfiler(submesh_device)
+
+
 @skip_for_wormhole_b0()
 @skip_for_n_or_less_dev(7)
 @pytest.mark.parametrize("ag_output_shape", [[1, 1, 128, 128]])
