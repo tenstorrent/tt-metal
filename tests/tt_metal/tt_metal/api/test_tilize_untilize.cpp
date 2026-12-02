@@ -519,6 +519,17 @@ INSTANTIATE_TEST_SUITE_P(
             TensorLayoutType::TILED_NFACES,
             1024)));
 
+// The rank check is TT_FATAL, so it also runs in release builds.
+TEST(ThrowableTilizeUntilize, CPU_ConvertLayoutRankBelowTwoThrows) {
+    std::vector<float> input(1024);
+    std::vector<uint32_t> shape{1024};
+    EXPECT_ANY_THROW(convert_layout(
+        ttsl::make_const_span(input),
+        ttsl::make_const_span(shape),
+        TensorLayoutType::LIN_ROW_MAJOR,
+        TensorLayoutType::TILED_NFACES));
+}
+
 using NonSquareTilesParams =
     std::tuple<PhysicalSize, TensorLayoutType, TensorLayoutType, std::pair<PhysicalSize, PhysicalSize>, bool>;
 
