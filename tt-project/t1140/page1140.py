@@ -53,10 +53,16 @@ def merged(label):
             x = json.loads(line)
             if x.get("kind") == "load" and x.get("merged_targets") is not None:
                 got.append(f"{x['merged_targets']} (job {x.get('job')}, label {lab})")
-    of, more = (316, " The 4 time-embedder targets are merged onto base H3's time embedder, which Sulphur 3 keeps (its 8-wide "
-                "table equals it within 2.14e-4).") if model == "s3hf" else (312, "")
-    return (f"adapter merged in the tree onto the folder copy of Sulphur 3 at strength 1; targets merged, of {of}: "
-            + (", ".join(dict.fromkeys(got)) or "not recorded") + "." + more)
+    log = json.loads((Path(__file__).parent / "merged1140.json").read_text()).get(model)
+    if not got and log:
+        got.append(f"{log['merged_targets']} (the converting job {log['job']}'s log: \"merged {log['merged_targets']} targets, "
+                   f"strength {log['strength']}\")")
+    of, more = (316, " The other 4 are HyperFlow's time-embedder targets: the tree adds them onto base H3's time embedder, "
+                "which Sulphur 3 keeps (its 8-wide table equals it within 2.14e-4), and stops with an error if they are not "
+                "exactly those 4. So all 316 were applied and none left out.") if model == "s3hf" else (
+                312, " The tree stops with an error on a target it does not find, so all 312 were applied and none left out.")
+    return (f"adapter merged in the tree onto the folder copy of Sulphur 3 at strength 1; targets merged into the transformer "
+            f"weights, of {of}: " + (", ".join(dict.fromkeys(got)) or "not recorded") + "." + more)
 
 
 def rowcase(r):
