@@ -646,7 +646,7 @@ def test_refine_denoise_is_the_cards_unless_the_switch_names_one_on_the_quadrati
 
 
 def test_first_latent_hold_is_per_request_and_off_by_default():
-    """`MINIMAX_H3_FIRST_LATENT_HOLD=1` adds `first_hold` after a start image, within the arena (task #8076)."""
+    """`MINIMAX_H3_FIRST_LATENT_HOLD=1` adds `first_hold` after a start image, within the arena."""
     on = {policy.FIRST_LATENT_HOLD_ENV: "1"}
     assert policy.image_keyframe_anchors(True, False, {}) == ("first",)
     assert policy.image_keyframe_anchors(True, False, {policy.FIRST_LATENT_HOLD_ENV: "0"}) == ("first",)
@@ -681,7 +681,7 @@ def test_hold_first_keyframe_repeats_the_start_block():
 
 def test_first_hold_keeps_the_seeds_video_and_audio_noise():
     # A held start image draws no extra noise: the same seed gives the same video and audio latents with or without
-    # the hold (task #8076: a same-seed before/after compares the same clip).
+    # the hold (so a same-seed before/after compares the same clip).
     from ....pipelines.minimax_h3.pipeline_minimax_h3 import draw_request_latents, hold_first_keyframe
 
     def draw():

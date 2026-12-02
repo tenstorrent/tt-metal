@@ -326,7 +326,7 @@ def test_matches_diffusers_reference(case):
 
 
 def test_first_hold_anchor_sits_at_latent_one():
-    """`first_hold` repeats the start image's block at latent frame 1's rotary time (task #8076)."""
+    """`first_hold` repeats the start image's block at latent frame 1's rotary time."""
     _, latent_height, latent_width, num_frames, _ = CANONICAL
     layout = _layout(latent_height, latent_width, num_frames, ("first", "first_hold"))
     rows = layout.num_condition_video_rows // 2

@@ -211,7 +211,7 @@ SOL_DEFAULT_ON_T2VA = {
 
 #: `MINIMAX_H3_FIRST_LATENT_HOLD=1` makes a request with a start image anchor latent 1 (frames 1-4) on it too: the
 #: same encoded image again, under the start block's noise, at latent 1's rotary time (anchor `first_hold`).
-#: With frame 0 alone conditioned, a 4-step turbo clip held the start image for a few frames, then jumped (#8076).
+#: With only frame 0 conditioned, few-step turbo clips can hold the start image briefly and then jump; holding latent 1 to the start image smooths that hand-off.
 #: Read per request; any other value, or unset, keeps the single frame-0 anchor. A request whose anchors would overflow
 #: `condition_video_rows` (a first and a last image at 1344x768) keeps its anchors without the hold.
 FIRST_LATENT_HOLD_ENV = "MINIMAX_H3_FIRST_LATENT_HOLD"
