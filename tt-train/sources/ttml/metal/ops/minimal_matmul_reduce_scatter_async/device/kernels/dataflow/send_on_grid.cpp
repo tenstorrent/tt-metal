@@ -211,8 +211,8 @@ void kernel_main() {
     constexpr ccl_routing_utils::line_unicast_route_info_t route =
         ccl_routing_utils::get_line_unicast_route_info_from_args<18>();
     constexpr auto buffer_args = TensorAccessorArgs<18 + ccl_routing_utils::num_line_unicast_args>();
-    static_assert(tiles_per_packet >= NOC_SCATTER_WRITE_MIN_CHUNKS && tiles_per_packet <= NOC_SCATTER_WRITE_MAX_CHUNKS);
-    constexpr bool trailing_incs = tiles_per_packet > kFusedIncMaxTiles;
+    // A full packet is no more tiles than a landed increment rides behind, so a unit's last packet always takes it.
+    static_assert(tiles_per_packet == NOC_SCATTER_WRITE_MIN_CHUNKS && tiles_per_packet == kFusedIncMaxTiles);
     auto next_slot = [](uint32_t slot) { return slot + 1 == slot_packets ? 0 : slot + 1; };
 
     size_t argidx = 0;
@@ -266,14 +266,6 @@ void kernel_main() {
         route_header(slots.header(s));
         set_scatter<tile_size>(slots.header(s), tiles_per_packet, 0);
     }
-    Header inc_header = nullptr;
-    if constexpr (trailing_incs) {
-        inc_header = PacketHeaderPool::allocate_header(1);
-        fabric_api::fabric_unicast_noc_unicast_atomic_inc_set_state<
-            UnicastAtomicIncUpdateMask::Val | UnicastAtomicIncUpdateMask::Flush>(
-            inc_header, 1, tt::tt_fabric::NocUnicastAtomicIncCommandHeader{0u, 1u});
-        route_header(inc_header);
-    }
 
     auto& router = connection.get(0).sender;
     router.setup_stateful_send_cmd_bufs();
@@ -288,9 +280,7 @@ void kernel_main() {
 
     using Cursor = UnitCursor<ring_size, slice_tiles, m_piece, M_blocks, N_blocks, num_dirs, dir>;
     Cursor cursor(producers, num_producers, ring_index);
-    std::array<uint64_t, trailing_incs ? slot_packets : 1> slot_trailing_inc{};
     std::array<uint32_t, stage_in_l1 ? slot_packets : 1> slot_producer{};
-    uint32_t trailing_slots = 0;
     uint32_t taken_slots = 0;
     uint32_t odd_slots = 0;
     uint32_t read_slot = 0;
@@ -386,13 +376,6 @@ void kernel_main() {
                 }
                 cursor.next_unit();
             }
-            if constexpr (trailing_incs) {
-                if (landed_inc != 0 && count > kFusedIncMaxTiles) {
-                    slot_trailing_inc[read_slot] = landed_inc;
-                    trailing_slots |= slot_bit;
-                    landed_inc = 0;
-                }
-            }
             if (count != tiles_per_packet || landed_inc != 0) {
                 set_scatter<tile_size>(header, count, landed_inc);
                 odd_slots |= slot_bit;
@@ -418,15 +401,6 @@ void kernel_main() {
         const uint32_t in_flight = read_batch();
         for (uint32_t n = landed; n > 0; --n) {
             send_packet(reinterpret_cast<uint32_t>(slots.header(send_slot)), slots.packet_bytes(send_slot));
-            if constexpr (trailing_incs) {
-                const uint32_t slot_bit = 1U << send_slot;
-                if ((trailing_slots & slot_bit) != 0) {
-                    trailing_slots &= ~slot_bit;
-                    noc_async_writes_flushed();
-                    inc_header->command_fields.unicast_seminc.noc_address = slot_trailing_inc[send_slot];
-                    send_packet(reinterpret_cast<uint32_t>(inc_header), sizeof(PACKET_HEADER_TYPE));
-                }
-            }
             send_slot = next_slot(send_slot);
         }
         noc_async_read_barrier();

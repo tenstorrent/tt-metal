@@ -38,6 +38,8 @@ constexpr uint32_t kRtLandedSemIdx = 14;
 constexpr uint32_t kRtSenderBufferAddrIdx = 0;
 constexpr uint32_t kRtSenderLandedSemIdx = 1;
 constexpr uint32_t kMaxSendSlots = 16;
+// Output tiles per fabric packet: as many as a landed increment rides behind (send_on_grid.cpp).
+constexpr uint32_t kTilesPerPacket = 2;
 constexpr uint32_t kSendSlotHeaderBytes = 192;
 constexpr uint32_t kSendSlotAlignBytes = 64;
 constexpr uint32_t kReadyStrideBytes = 32;
@@ -76,11 +78,6 @@ ttnn::CoreCoord clamped_prev(const std::vector<ttnn::CoreCoord>& order, uint32_t
 ttnn::CoreCoord clamped_next(const std::vector<ttnn::CoreCoord>& order, uint32_t index) {
     const auto last = static_cast<uint32_t>(order.size() - 1);
     return order[index >= last ? last : index + 1];
-}
-
-uint32_t send_tiles_per_packet(uint32_t tile_size) {
-    return std::max<uint32_t>(
-        1, std::min<uint32_t>(4, tt::tt_fabric::get_tt_fabric_max_payload_size_bytes() / tile_size));
 }
 
 struct CoreRole {
@@ -243,11 +240,12 @@ MinimalMatmulReduceScatterAsyncProgramFactory::create_at(
     const std::vector<std::vector<uint32_t>> producers_by_link = assign_producers(num_cores, num_links);
     const auto max_producers = static_cast<uint32_t>(producers_by_link.front().size());
     const uint32_t ready_bytes = max_producers * kReadyStrideBytes;
-    const uint32_t tiles_per_packet = send_tiles_per_packet(out_tile_size);
+    const uint32_t tiles_per_packet = kTilesPerPacket;
     TT_FATAL(
-        tiles_per_packet >= 2,
-        "The fabric packet payload ({} B) must hold at least 2 output tiles of {} B",
+        tt::tt_fabric::get_tt_fabric_max_payload_size_bytes() >= tiles_per_packet * out_tile_size,
+        "The fabric packet payload ({} B) must hold {} output tiles of {} B",
         tt::tt_fabric::get_tt_fabric_max_payload_size_bytes(),
+        tiles_per_packet,
         out_tile_size);
     const uint64_t slot_bytes = kSendSlotHeaderBytes + (static_cast<uint64_t>(tiles_per_packet) * out_tile_size);
     TT_FATAL(
