@@ -265,6 +265,16 @@ def test_preview_moe_layer(mesh_device):
     assert torch.equal(_device_topk(core, tok.n), dev_idx)
     logger.info(f"fused experts: max |fused - tiered| {float((out_fused - out).abs().max())}")
     check("preview_moe_layer_fused", out_fused, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n, agreement=agreement)
+    # The routing-weight all-to-all (bit-identical) and the K-concatenated output linears: on (above) vs off
+    assert tm.MOE_A2A["on"] and tm.MOE_KCAT["on"] and tm.MOE_HEADS["on"], (tm.MOE_A2A, tm.MOE_KCAT, tm.MOE_HEADS)
+    for name, flag in (("a2a", tm.MOE_A2A), ("heads", tm.MOE_HEADS), ("kcat", tm.MOE_KCAT)):
+        flag["on"] = False
+        out_off = tok.to_host(moe(tok.to_device(x), tok.masks))
+        flag["on"] = True
+        diff = float((out_fused - out_off).abs().max())
+        logger.info(f"MoE {name} on vs off: max |diff| {diff}, PCC {torch.corrcoef(torch.stack([out_fused.flatten().float(), out_off.flatten().float()]))[0, 1].item():.7f}")
+        if name in ("a2a", "heads"):
+            assert diff == 0.0, (name, diff)
     core.fused_experts = False
     # Random routing has no hot experts: force 4 per head (replicated, on each device's own rows) and check again.
     core.hot = True  # off by default (MAGI2_HOT=0 since 174c4a0e)
@@ -484,9 +494,35 @@ def test_eltwise_kernels(mesh_device):
         results[f"kcat_input[{width}]"] = dict(value_equal=bool((got == ref).all()))
         logger.info(f"ELTWISE kcat_input[{width}]: {results[f'kcat_input[{width}]']}")
     # RoPE apply (q / k after the fp32 norm): x fp32 [1, 6, R, 128] on the test geometry's tables
-    xr = tensor.from_torch(torch.randn(1, 6, tok.padded, tm.HEAD_DIM, generator=gen) * 3, device=mesh_device,
-                           dtype=ttnn.float32, mesh_axes=sp_axes)  # fmt: skip
+    xr_host = torch.randn(1, 6, tok.padded, tm.HEAD_DIM, generator=gen) * 3
+    xr = tensor.from_torch(xr_host, device=mesh_device, dtype=ttnn.float32, mesh_axes=sp_axes)
+    ek.ROPE_ROT["on"] = False  # the kernel with the rotation matmul's output against the ttnn ops: bitwise
     results["rope"] = compare("rope", lambda: tok.rope.apply(xr, dtype=ttnn.bfloat16), flag=ek.ROPE)
+    # The rotation inside the kernel (ROPE_ROT): against the ttnn ops on the exact host rotation, bitwise (the rotation
+    # matmul is not exact on fp32 x: its max difference to the exact rotation is logged)
+    ek.ROPE_ROT["on"] = True
+    half = tok.rope.half
+    rot_h = torch.zeros_like(xr_host)
+    rot_h[..., :half], rot_h[..., half : 2 * half] = -xr_host[..., half : 2 * half], xr_host[..., :half]
+    rot_dev = tensor.from_torch(rot_h, device=mesh_device, dtype=ttnn.float32, mesh_axes=sp_axes)
+    ref = host(ttnn.add(ttnn.multiply(xr, tok.rope.cos), ttnn.multiply(rot_dev, tok.rope.sin), dtype=ttnn.bfloat16))
+    got = host(tok.rope.apply(xr, dtype=ttnn.bfloat16))
+    assert ek.ROPE_ROT["on"], "rope: the in-kernel rotation fell back to the matmul"
+    rot_mm = host(lm.matmul(xr, tok.rope.rot, dtype=ttnn.float32, compute=tok.rope.compute))
+    times = {}
+    for on in (True, False):
+        ek.ROPE_ROT["on"] = on
+        tok.rope.apply(xr, dtype=ttnn.bfloat16)
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.time()
+        for _ in range(10):
+            tok.rope.apply(xr, dtype=ttnn.bfloat16)
+        ttnn.synchronize_device(mesh_device)
+        times["kernel_rot" if on else "matmul_rot"] = round((time.time() - t0) * 100, 3)
+    ek.ROPE_ROT["on"] = True
+    results["rope_rot"] = dict(value_equal=bool((got == ref).all()), max_diff=float((got - ref).abs().max()),
+                               matmul_rot_max_diff=float((rot_mm - rot_h).abs().max()), ms=times)  # fmt: skip
+    logger.info(f"ELTWISE rope_rot: {results['rope_rot']}")
     logger.info(f"ELTWISE RESULTS {results}")
     for name, r in results.items():
         assert r["value_equal"], (name, r)  # bitwise too except possibly the sign of zeros on padding rows
