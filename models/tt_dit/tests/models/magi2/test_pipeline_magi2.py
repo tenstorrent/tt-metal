@@ -332,6 +332,31 @@ def test_preview_pass_time(mesh_device):
         except Exception as e:  # noqa: BLE001
             model.trace = False
             logger.warning(f"traced CFG pass failed: {type(e).__name__}: {e}")
+    # The pipeline default (fused routed experts: no host read inside the pass) untraced vs traced, same input.
+    fused_trace = {}
+    if batch_diff is not None:
+        try:
+            model.release_trace()
+            for m in _moes(model):
+                m.fused_experts = True
+            batched_pass()  # weights and per-n constants, untraced
+            fused_trace["untraced_s"] = [batched_pass()[0] for _ in range(3)]
+            untraced_out = [tuple(t.clone() for t in o) for o in batched_pass()[1]]
+            model.trace = True
+            fused_trace["capture_s"] = batched_pass()[0]
+            fused_trace["traced_s"] = [batched_pass()[0] for _ in range(3)]
+            traced_out = batched_pass()[1]
+            fused_trace["max_diff"] = [float((a - b).abs().max()) for to, uo in zip(traced_out, untraced_out)
+                                       for a, b in zip(to, uo)]  # fmt: skip
+            fused_trace["traced_passes"] = model.traced_passes
+        except Exception as e:  # noqa: BLE001
+            fused_trace["error"] = f"{type(e).__name__}: {e}"
+        finally:
+            model.trace = False
+            model.release_trace()
+            for m in _moes(model):
+                m.fused_experts = False
+        logger.info(f"FUSED TRACE {json.dumps(fused_trace)}")
     stats = [m.stats[-1] for m in _moes(model)]
     # A CFG pass on new noise: routing changes as much as between two samples (more than between denoising steps).
     regathers = sum(m.regathers for m in _moes(model))
@@ -389,7 +414,7 @@ def test_preview_pass_time(mesh_device):
         "spec_redos": sum(m.spec_redos for m in _moes(model)), "spec_replans": sum(m.replans for m in _moes(model)),
         "batched_cfg_pass_s": batched, "batched_first_pass_s": batched_first, "batched_host_read_cfg_pass_s": batched_host_read, "hot_off_host_read_cfg_pass_s": hot_off_host_read, "fused_experts_ab": fused_ab_result, "batched_phase_s": batched_phase_s,
         "batched_vs_separate_max_diff": batch_diff, "traced_cfg_pass_s": traced, "traced_capture_s": traced_capture,
-        "traced_vs_untraced_max_diff": trace_diff, "default_repeat_max_diff": repeat_diff,
+        "traced_vs_untraced_max_diff": trace_diff, "default_repeat_max_diff": repeat_diff, "fused_trace": fused_trace,
         **_low_precision_compare(model, batched_pass),
         "finish_timing_s_total": {k: round(v, 3) for k, v in type(_moes(model)[0]).finish_timing.items()},
         "speculate": model.speculate, "phase_s_per_cfg_pass": phase_s, "host_read_cfg_pass_s": host_read_passes,

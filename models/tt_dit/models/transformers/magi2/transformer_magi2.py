@@ -829,7 +829,10 @@ class CoreMultiHeadMoE(Module):
 
     def traceable(self, n: int) -> bool:
         """The next call with n rows runs the speculative path with every weight already gathered (no host
-        transfer, no new persistent tensor): it can run inside a captured trace."""
+        transfer, no new persistent tensor): it can run inside a captured trace. The fused-expert path has no host
+        transfer at all: traceable once its weights and per-n constants exist (made by an untraced call)."""
+        if self.fused_experts:
+            return self._fused_w is not None and ("fused_consts", n) in self._consts
         st = self.spec.get(n)
         return (self.speculate and st is not None and self.ranked is not None and st["order"] is self.ranked["order"]
                 and all((hh, a, b) in self.ranked["weights"] for hh, tiers in enumerate(st["plans"])
@@ -1750,14 +1753,16 @@ class Magi2PreviewTransformer(Module):
         if not all(m.traceable(n) for m in moes):
             self.release_trace()
             return None
-        sig = (id(seq), n, tuple(m.spec[n]["serial"] for m in moes))
+        # fused-expert layers have no plan (no loads to read back): only the speculative ones key and return loads
+        spec_moes = [m for m in moes if not m.fused_experts]
+        sig = (id(seq), n, tuple(m.spec[n]["serial"] for m in spec_moes))
         if self._tracer is None or self._tracer_sig != sig:
             self.release_trace()
 
             def run(x):
                 s = self.block(x, seq.rope, seq.masks, logical_n)
                 loads = []
-                for m in moes:
+                for m in spec_moes:
                     loads.append(m.pending[-1][1])
                     m.pending = []
                 return s, loads
@@ -1766,7 +1771,7 @@ class Magi2PreviewTransformer(Module):
             self.trace_captures += 1
         s, loads = self._tracer(h, tracer_blocking_execution=False)
         CoreMultiHeadMoE.trace_owned = {id(t) for t in loads}
-        for m, load in zip(moes, loads):
+        for m, load in zip(spec_moes, loads):
             m.pending = [(n, load, m.spec[n])]
         self.traced_passes += 1
         return s
