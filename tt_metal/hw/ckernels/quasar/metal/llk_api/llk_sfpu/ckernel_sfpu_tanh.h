@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <type_traits>
+
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_polyval.h"
 #include "ckernel_sfpu_srcs.h"
@@ -14,20 +17,8 @@
 namespace ckernel {
 namespace sfpu {
 
-// Calculates tanh for number of rows of output SFPU ops (Quasar = 2 rows)
-inline void _calculate_tanh_sfp_rows_() {
-    TTI_SFPLOAD(
-        p_sfpu::LREG0,
-        p_sfpu::sfpmem::DEFAULT,
-        ADDR_MOD_7,
-        0,
-        0);  // load from dest into lreg[0], uses ADDR_MOD_7 (set to all zeroes)
-    TTI_SFPNONLINEAR(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpnonlinear::TANH_MODE);  // tanh via SFPU nonlinear unit
-    TTI_SFPSTORE(p_sfpu::LREG1, 0, ADDR_MOD_7, 0, 0);                           // store from lreg[1] into dest register
-}
-
 // Blackhole's SFPI tanh polynomial and its init (softcap and situ_glu call them), copied from the
-// Blackhole metal ckernel_sfpu_tanh.h; the SFPNONLINEAR kernel above stays Quasar's calculate_tanh.
+// Blackhole metal ckernel_sfpu_tanh.h; Quasar's calculate_tanh is the SFPNONLINEAR one below.
 // tanh(x): t = 0.5*expm1(abs(2*x)); sgn(x) * t / (t + 1)
 // val * (0.999004364013671875 + val * (3.0897438526153564453125e-2 + val * (-0.4890659749507904052734375 + val *
 // (0.281917631626129150390625 + val * (-6.6649019718170166015625e-2 + val *
@@ -89,12 +80,13 @@ inline constexpr unsigned TANH_REPLAY_START = 0;
 // Load, store, and the one instruction of TanhMath::apply.
 inline constexpr unsigned TANH_REPLAY_LEN = 3;
 
-/**
- * @brief Tanh of a Dest span in place: @ref TanhMath, software-pipelined across the passes.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref tanh_init before this.
- */
+/** @brief Math of op::Tanh on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Tanh, LAYOUT> {
+    using type = TanhMath;
+};
+
+// Tanh of a Dest span in place: TanhMath, software-pipelined across the passes; call tanh_init first.
 template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_tanh() {
     static_assert(ITERATIONS >= 1, "calculate_tanh needs at least one pass");
@@ -117,9 +109,18 @@ inline void calculate_tanh() {
     Output{}.store(0, sfpi::vFloat(sfpi::l_reg[TANH_RESULT_LREG]));
 }
 
-/** @brief SrcS tanh op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using TanhSrcs = SrcsUnary<TanhMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest tanh op type: the pipelined loop of @ref calculate_tanh; init_op() sets its ADDR_MOD_6. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<TanhMath, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<TanhMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { tanh_init<false /*APPROXIMATION_MODE*/, false /*is_fp32_dest_acc_en*/>(); }
+    static void calculate() { calculate_tanh<ITERATIONS, LAYOUT>(); }
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

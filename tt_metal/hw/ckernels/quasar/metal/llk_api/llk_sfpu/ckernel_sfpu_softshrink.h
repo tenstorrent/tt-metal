@@ -9,6 +9,7 @@
 #include "cmath_common.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_converter.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 
@@ -16,14 +17,10 @@ namespace ckernel::sfpu {
 
 inline void softshrink_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
-/**
- * @brief Softshrink math policy, shared by Dest and SrcS.
- *
- * @note apply() is the operand form: it stores 0 to every lane, then the shrunk value to the lanes outside
- *       [-lambda, lambda].
- */
+/** @brief Softshrink math policy, shared by Dest and SrcS; apply() is the operand form: it stores 0, then the value. */
 struct SoftshrinkMath {
     using value_type = sfpi::vFloat;
+    static constexpr int arity = 1;
 
     // lambda, kept in a register across the rows.
     struct Setup {
@@ -44,24 +41,16 @@ struct SoftshrinkMath {
     }
 };
 
-/**
- * @brief Softshrink of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param param0: lambda as an fp32 bit pattern.
- */
+/** @brief Math of op::Softshrink on Dest and SrcS; value: lambda as an fp32 bit pattern. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Softshrink, LAYOUT> {
+    using type = SoftshrinkMath;
+};
+
+// Softshrink of a Dest span in place; param0 is lambda as an fp32 bit pattern.
 template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_softshrink(std::uint32_t param0) {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const auto setup = math_setup<SoftshrinkMath>(param0);
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<SoftshrinkMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<SoftshrinkMath, LAYOUT, ITERATIONS>::calculate(param0);
 }
-
-/** @brief SrcS softshrink op type, run(num_tiles, param0) with lambda as an fp32 bit pattern; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using SoftshrinkSrcs = SrcsUnary<SoftshrinkMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 }  // namespace ckernel::sfpu

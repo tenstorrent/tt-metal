@@ -5,6 +5,8 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
+
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_converter.h"
@@ -13,17 +15,13 @@
 
 #include "ckernel_sfpu_piecewise_rational.h"
 #include "cmath_common.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
-// ======================================================================
-// LUT-based digamma via piecewise rational P(x)/Q(x)
-//
-// BF16: n6/d5, 1 segment, range [0.01, 102.0]
-// FP32: n10/d9, 2 segment(s), range [0.01, 102.0]
-// ======================================================================
+// LUT-based digamma via piecewise rational P(x)/Q(x) on [0.01, 102.0]: BF16 n6/d5, 1 segment; FP32 n10/d9, 2 segments.
 
 #ifdef INP_FLOAT32
 constexpr std::uint32_t DIGAMMA_NUM_DEGREE = 10;
@@ -113,25 +111,36 @@ struct DigammaMath {
     }
 };
 
-/**
- * @brief Digamma of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref digamma_init before this.
- */
+/** @brief Math of op::Digamma on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Digamma, LAYOUT> {
+    using type = DigammaMath;
+};
+
+// Digamma of a Dest span in place; call digamma_init first. Own loop: it is not unrolled, the shared Dest loop is.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_digamma() {
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<DigammaMath, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        calculate_operands<DigammaMath, 1 /*ITERATIONS*/>(math_setup<DigammaMath>(), Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
-/** @brief SrcS digamma op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using DigammaSrcs = SrcsUnary<DigammaMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest digamma op type: the loop of @ref calculate_digamma, which is not unrolled. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<DigammaMath, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<DigammaMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
 
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { DigammaMath::init_op(); }
+    static void calculate() { calculate_digamma<false /*APPROXIMATION_MODE*/, ITERATIONS, LAYOUT>(); }
+};
+
+// Reset the counters and program the reciprocal constants.
 template <bool APPROXIMATION_MODE>
 void digamma_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();

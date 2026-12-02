@@ -39,28 +39,24 @@ struct PreluMath {
     }
 };
 
-/**
- * @brief PReLU of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param value: the slope as an fp32 bit pattern.
- */
+/** @brief Math of op::Prelu on Dest and SrcS; value: the slope as an fp32 bit pattern. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Prelu, LAYOUT> {
+    using type = PreluMath;
+};
+
+// PReLU of a Dest span in place; value is the slope as an fp32 bit pattern. Own loop: it is not unrolled.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_prelu(const std::uint32_t value) {
-    // SFPU microcode
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     const auto setup = math_setup<PreluMath>(value);
 
 #pragma GCC unroll 0
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<PreluMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+        calculate_operands<PreluMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS PReLU op type, run(num_tiles, value) with the slope as an fp32 bit pattern; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using PreluSrcs = SrcsUnary<PreluMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 }  // namespace sfpu
 }  // namespace ckernel

@@ -5,8 +5,10 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel_instr_params.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
@@ -16,14 +18,9 @@
 namespace ckernel {
 namespace sfpu {
 
-/**
- * @brief Int32 multiply math policy, shared by Dest and SrcS: the low 32 bits of a * b from 23-bit partial products.
- *
- * sfpi::fractional_mul (SFPMUL24) multiplies the low 23 bits of each operand and returns the low or the high 23 bits
- * of the 46-bit product.
- *
- * @tparam SIGN_MAGNITUDE_FORMAT: Operands and result are sign-magnitude; cast to 2's complement around the multiply.
- */
+// Int32 multiply math policy, shared by Dest and SrcS: the low 32 bits of a * b from 23-bit partial products.
+// sfpi::fractional_mul (SFPMUL24) multiplies the low 23 bits of each operand and returns the low or the high 23 bits of
+// the 46-bit product. SIGN_MAGNITUDE_FORMAT casts to 2's complement around the multiply.
 template <bool SIGN_MAGNITUDE_FORMAT>
 struct MulInt32Math {
     using value_type = sfpi::vInt;
@@ -56,17 +53,16 @@ struct MulInt32Math {
     }
 };
 
-// Int32 multiply ported from the BH DISABLE_SFPLOADMACRO path.
-// Uses SFPMUL24 (24-bit partial products) + shifts to produce a full 32-bit
-// result.
-/**
- * @brief Int32 multiply over Dest: out = in0 * in1.
- *
- * @tparam SIGN_MAGNITUDE_FORMAT: Dest holds sign-magnitude Int32.
- * @param dst_index_in0: Dest tile index of the first operand.
- * @param dst_index_in1: Dest tile index of the second operand.
- * @param dst_index_out: Dest tile index of the result.
- */
+// Math of op::MulInt32 on Dest and SrcS: I32 multiplies two's-complement Int32, SM32 sign-magnitude Int32.
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::MulInt32, LAYOUT> {
+    using type = std::conditional_t<
+        LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32,
+        MulInt32Math<LAYOUT == sfpi::DataLayout::SM32>,
+        NoMath>;
+};
+
+// Int32 multiply over Dest, out = in0 * in1, index-walked. SIGN_MAGNITUDE_FORMAT: Dest holds sign-magnitude Int32.
 template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,
@@ -74,12 +70,14 @@ template <
     trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
 inline void _mul_int32_(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    using Math = MulInt32Math<SIGN_MAGNITUDE_FORMAT>;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
-    calculate_binary_operands<MulInt32Math<SIGN_MAGNITUDE_FORMAT>, ITERATIONS>(
+    calculate_operands<Math, ITERATIONS>(
+        math_setup<Math>(),
+        Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)},
         Operand{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)},
-        Operand{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)},
-        Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)});
+        Operand{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)});
     if constexpr (ITERATIONS == 1) {
         // The caller's face walk moves Dest with a raw instruction the compiler does not see: without this INCRWC
         // (no increment) it reuses the row stored here as the next call's load of the same address.
@@ -87,28 +85,25 @@ inline void _mul_int32_(
     }
 }
 
-/**
- * @brief SrcS Int32 multiply op type (LAYOUT I32); Sfpi only.
- *
- * @tparam SIGN_MAGNITUDE_FORMAT: SrcS holds sign-magnitude Int32, the encoding @ref AddSrcs takes.
- */
-template <sfpi::DataLayout LAYOUT, bool SIGN_MAGNITUDE_FORMAT = true, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using MulInt32Srcs =
-    SrcsBinary<MulInt32Math<SIGN_MAGNITUDE_FORMAT>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest Int32 multiply op type: index-walked rows, see @ref _mul_int32_. */
+template <bool SIGN_MAGNITUDE_FORMAT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<MulInt32Math<SIGN_MAGNITUDE_FORMAT>, sfpi::DataLayout::I32, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<
+          SfpuDestOp<MulInt32Math<SIGN_MAGNITUDE_FORMAT>, sfpi::DataLayout::I32, ITERATIONS, TILE_SHAPE>,
+          2 /*ARITY*/> {
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
 
-/**
- * @brief Int32 fixed-point multiply math policy, shared by Dest and SrcS:
- *        out = sign * ((|a| * |b|) >> 23), with b a Q0.23 requant scale.
- *
- * It keeps the middle slice of the 46-bit product, so it is not @ref MulInt32Math followed by a shift.
- * Exact while at most one operand reaches 2^23 and each cross product below fits in 23 bits, which
- * holds whenever |out| < 2^23:
- *   (|a| >> 23) * (|b| & 0x7FFFFF) < 2^23  and  (|a| & 0x7FFFFF) * (|b| >> 23) < 2^23.
- * A zero result is +0 in either encoding. Two's-complement INT32_MIN has no 31-bit magnitude and
- * is not supported.
- *
- * @tparam SIGN_MAGNITUDE_FORMAT: Operands and result are sign-magnitude.
- */
+    static void calculate(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        _mul_int32_<false /*APPROXIMATION_MODE*/, ITERATIONS, SIGN_MAGNITUDE_FORMAT, TILE_SHAPE>(
+            dst_index_in0, dst_index_in1, dst_index_out);
+    }
+};
+
+// Int32 fixed-point multiply math policy, shared by Dest and SrcS: out = sign * ((|a| * |b|) >> 23), b a Q0.23 scale.
+// It keeps the middle slice of the 46-bit product, so it is not MulInt32Math followed by a shift. Exact while each
+// cross product fits in 23 bits, (|a| >> 23) * (|b| & 0x7FFFFF) < 2^23 and (|a| & 0x7FFFFF) * (|b| >> 23) < 2^23, which
+// holds whenever |out| < 2^23. A zero result is +0 in either encoding. Two's-complement INT32_MIN is not supported.
 template <bool SIGN_MAGNITUDE_FORMAT>
 struct MulInt32SmShift23Math {
     using value_type = sfpi::vInt;
@@ -149,14 +144,16 @@ struct MulInt32SmShift23Math {
     }
 };
 
-/**
- * @brief Int32 fixed-point multiply over Dest: out = sign * ((|in0| * |in1|) >> 23), see @ref MulInt32SmShift23Math.
- *
- * @tparam SIGN_MAGNITUDE_FORMAT: Dest holds sign-magnitude Int32.
- * @param dst_index_in0: Dest tile index of the first operand.
- * @param dst_index_in1: Dest tile index of the second operand, the Q0.23 scale.
- * @param dst_index_out: Dest tile index of the result.
- */
+// Math of op::MulInt32SmShift23 on Dest and SrcS: I32 takes two's-complement Int32, SM32 sign-magnitude Int32.
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::MulInt32SmShift23, LAYOUT> {
+    using type = std::conditional_t<
+        LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32,
+        MulInt32SmShift23Math<LAYOUT == sfpi::DataLayout::SM32>,
+        NoMath>;
+};
+
+// Int32 fixed-point multiply over Dest, out = sign * ((|in0| * |in1|) >> 23), in1 the Q0.23 scale; index-walked.
 template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,
@@ -164,12 +161,14 @@ template <
     trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
 inline void _mul_int32_sm_shift23_(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    using Math = MulInt32SmShift23Math<SIGN_MAGNITUDE_FORMAT>;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
-    calculate_binary_operands<MulInt32SmShift23Math<SIGN_MAGNITUDE_FORMAT>, ITERATIONS>(
+    calculate_operands<Math, ITERATIONS>(
+        math_setup<Math>(),
+        Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)},
         Operand{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)},
-        Operand{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)},
-        Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)});
+        Operand{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)});
     if constexpr (ITERATIONS == 1) {
         // The caller's face walk moves Dest with a raw instruction the compiler does not see: without this INCRWC
         // (no increment) it reuses the row stored here as the next call's load of the same address.
@@ -177,16 +176,20 @@ inline void _mul_int32_sm_shift23_(
     }
 }
 
-/**
- * @brief SrcS Int32 fixed-point multiply op type (LAYOUT I32); Sfpi only.
- *
- * @tparam SIGN_MAGNITUDE_FORMAT: SrcS holds sign-magnitude Int32, the encoding @ref AddSrcs takes.
- */
-template <sfpi::DataLayout LAYOUT, bool SIGN_MAGNITUDE_FORMAT = true, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using MulInt32SmShift23Srcs = SrcsBinary<
-    MulInt32SmShift23Math<SIGN_MAGNITUDE_FORMAT>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest Int32 fixed-point multiply op type: index-walked rows, see @ref _mul_int32_sm_shift23_. */
+template <bool SIGN_MAGNITUDE_FORMAT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<MulInt32SmShift23Math<SIGN_MAGNITUDE_FORMAT>, sfpi::DataLayout::I32, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<
+          SfpuDestOp<MulInt32SmShift23Math<SIGN_MAGNITUDE_FORMAT>, sfpi::DataLayout::I32, ITERATIONS, TILE_SHAPE>,
+          2 /*ARITY*/> {
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void calculate(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        _mul_int32_sm_shift23_<false /*APPROXIMATION_MODE*/, ITERATIONS, SIGN_MAGNITUDE_FORMAT, TILE_SHAPE>(
+            dst_index_in0, dst_index_in1, dst_index_out);
+    }
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

@@ -8,19 +8,15 @@
 
 #include "ckernel_sfpu_binary_comp.h"
 #include "ckernel_sfpu_converter.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
 
-/**
- * @brief isclose math policy, out = (|a - b| <= atol + rtol * |b|) ? 1.0f : 0.0f (inputs: a, b), shared by Dest
- *        and SrcS.
- *
- * @tparam EQUAL_NAN: NaN semantics, matching torch.isclose. false: any NaN input gives 0; true: both NaN give 1,
- *         one NaN gives 0.
- */
+// isclose math policy, out = (|a - b| <= atol + rtol * |b|) ? 1.0f : 0.0f, shared by Dest and SrcS. EQUAL_NAN as in
+// torch.isclose: false, any NaN input gives 0; true, both NaN give 1.
 template <bool EQUAL_NAN>
 struct IscloseMath {
     using value_type = sfpi::vFloat;
@@ -97,22 +93,14 @@ struct IscloseMath {
     }
 };
 
-/**
- * @brief isclose over two Dest operand tiles into a result tile.
- *
- * @tparam APPROXIMATION_MODE: unused, kept for the common SFPU call signature.
- * @tparam ITERATIONS: number of SFPI steps (SFP_ROWS rows each) processed per call.
- * @tparam EQUAL_NAN: NaN semantics, see @ref IscloseMath.
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param dst_index_in0: Dest tile index of a.
- * @param dst_index_in1: Dest tile index of b.
- * @param dst_index_out: Dest tile index the result is written to.
- * @param rtol_bits: relative tolerance as an fp32 bit pattern.
- * @param atol_bits: absolute tolerance as an fp32 bit pattern.
- * @note Call @ref isclose_init before this.
- * @note Inputs are float32 or bfloat16. INT32 tensors must be promoted to FLOAT32 before reaching this
- *       kernel; invoke_binary_ng_isclose does it with explicit ttnn::typecast calls before dispatch.
- */
+/** @brief Math of op::Isclose on Dest and SrcS; values: rtol, atol as fp32 bit patterns. */
+template <bool EQUAL_NAN, sfpi::DataLayout LAYOUT>
+struct math_for<op::Isclose<EQUAL_NAN>, LAYOUT> {
+    using type = IscloseMath<EQUAL_NAN>;
+};
+
+// isclose of Dest tiles in0, in1 into out; the tolerances are fp32 bit patterns. Float tiles only: Int32 tensors are
+// typecast to Float32 before they reach this kernel. Call isclose_init first.
 template <bool APPROXIMATION_MODE, int ITERATIONS, bool EQUAL_NAN, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_sfpu_isclose(
     const std::uint32_t dst_index_in0,
@@ -120,23 +108,9 @@ inline void calculate_sfpu_isclose(
     const std::uint32_t dst_index_out,
     std::uint32_t rtol_bits,
     std::uint32_t atol_bits) {
-    constexpr std::uint32_t dst_tile_size_sfpi = 32;
-    using Math = IscloseMath<EQUAL_NAN>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const Operand in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
-    const Operand in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
-    const Operand out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
-    const auto setup = math_setup<Math>(rtol_bits, atol_bits);
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_binary_operands<Math, 1 /*ITERATIONS*/>(setup, in0, in1, out);
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<IscloseMath<EQUAL_NAN>, LAYOUT, ITERATIONS>::calculate(
+        dst_index_in0, dst_index_in1, dst_index_out, rtol_bits, atol_bits);
 }
-
-/** @brief SrcS isclose op type, run(num_tiles, rtol_bits, atol_bits); Sfpi only. */
-template <sfpi::DataLayout LAYOUT, bool EQUAL_NAN = false, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using IscloseSrcs = SrcsBinary<IscloseMath<EQUAL_NAN>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // The mask does not depend on EQUAL_NAN.
 inline void isclose_init() { IscloseMath<false /*EQUAL_NAN*/>::init_op(); }

@@ -9,6 +9,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 #include "cmath_common.h"
@@ -127,16 +128,8 @@ sfpi_inline sfpi::vFloat calculate_log_body(
     return result;
 }
 
-/**
- * @brief Log math policy (natural log, log with base, log2), shared by Dest and SrcS.
- *
- * @tparam FAST_APPROX: skip the input normalisation of @ref calculate_log_body.
- * @tparam HAS_BASE_SCALING: scale the natural log by the runtime base scale, 1 / ln(base).
- * @tparam IS_FP32: 32-bit register, fp32 polynomial; false rounds the result to bfloat16.
- * @tparam IS_BASE_TWO: the exact log2 path; takes HAS_BASE_SCALING and the scale 1 / ln(2).
- * @note With HAS_BASE_SCALING, setup() programs vConstFloatPrgm3, which is LREG11: it holds the base scale
- *       instead of -1.0 until @ref _init_sfpu_config_reg_ runs again.
- */
+// Log math policy (natural log, log with base, log2), shared by Dest and SrcS. With HAS_BASE_SCALING, setup() programs
+// vConstFloatPrgm3, which is LREG11: it holds the base scale instead of -1.0 until _init_sfpu_config_reg_ runs again.
 template <bool FAST_APPROX, bool HAS_BASE_SCALING, bool IS_FP32, bool IS_BASE_TWO = false>
 struct LogMath {
     using value_type = sfpi::vFloat;
@@ -190,13 +183,23 @@ struct LogMath {
     }
 };
 
-/**
- * @brief Log of a Dest span in place: the natural log, or with HAS_BASE_SCALING the log to a runtime base.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param log_base_scale_factor: 1 / ln(base) as an fp32 bit pattern; unused without HAS_BASE_SCALING.
- * @note Call @ref log_init before this.
- */
+// Math of op::Log, op::LogWithBase and op::Log2 on Dest and SrcS: the fp32 polynomial on the F32 layout, else the
+// bfloat16 one. LogWithBase and Log2 take 1 / ln(base) as an fp32 bit pattern.
+template <bool FAST_APPROX, sfpi::DataLayout LAYOUT>
+struct math_for<op::Log<FAST_APPROX>, LAYOUT> {
+    using type = LogMath<FAST_APPROX, false /*HAS_BASE_SCALING*/, LAYOUT == sfpi::DataLayout::F32>;
+};
+template <bool FAST_APPROX, sfpi::DataLayout LAYOUT>
+struct math_for<op::LogWithBase<FAST_APPROX>, LAYOUT> {
+    using type = LogMath<FAST_APPROX, true /*HAS_BASE_SCALING*/, LAYOUT == sfpi::DataLayout::F32>;
+};
+template <bool FAST_APPROX, sfpi::DataLayout LAYOUT>
+struct math_for<op::Log2<FAST_APPROX>, LAYOUT> {
+    using type = LogMath<FAST_APPROX, true /*HAS_BASE_SCALING*/, LAYOUT == sfpi::DataLayout::F32, true /*IS_BASE_TWO*/>;
+};
+
+// Log of a Dest span in place; log_base_scale_factor is 1 / ln(base) as an fp32 bit pattern, unused without
+// HAS_BASE_SCALING. Call log_init first.
 template <
     bool APPROXIMATION_MODE,
     bool FAST_APPROX,
@@ -207,35 +210,8 @@ template <
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_log(std::uint32_t log_base_scale_factor) {
     using Math = LogMath<FAST_APPROX, HAS_BASE_SCALING, is_fp32_dest_acc_en, IS_BASE_TWO>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const auto setup = math_setup<Math>(log_base_scale_factor);
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<Math, LAYOUT, ITERATIONS>::calculate(log_base_scale_factor);
 }
-
-/** @brief SrcS natural log op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, bool FAST_APPROX = false, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using LogSrcs = SrcsUnary<
-    LogMath<FAST_APPROX, false /*HAS_BASE_SCALING*/, SrcsLayout<LAYOUT>::is_32bit>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
-
-/** @brief SrcS log with base op type, run(num_tiles, log_base_scale_factor); Sfpi only. */
-template <sfpi::DataLayout LAYOUT, bool FAST_APPROX = false, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using LogWithBaseSrcs = SrcsUnary<
-    LogMath<FAST_APPROX, true /*HAS_BASE_SCALING*/, SrcsLayout<LAYOUT>::is_32bit>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
-
-/** @brief SrcS log2 op type, run(num_tiles, log_base_scale_factor) with the scale 1 / ln(2); Sfpi only. */
-template <sfpi::DataLayout LAYOUT, bool FAST_APPROX = false, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using Log2Srcs = SrcsUnary<
-    LogMath<FAST_APPROX, true /*HAS_BASE_SCALING*/, SrcsLayout<LAYOUT>::is_32bit, true /*IS_BASE_TWO*/>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 template <bool APPROXIMATION_MODE, bool FAST_APPROX, bool is_fp32_dest_acc_en>
 inline void log_init() {

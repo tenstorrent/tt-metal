@@ -11,6 +11,7 @@
 #include "ckernel_defs.h"
 #include "cmath_common.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 
@@ -19,13 +20,8 @@ namespace sfpu {
 
 inline void left_shift_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
-/**
- * @brief Left shift by a scalar amount math policy; an amount >= 32 gives 0. Shared by Dest and SrcS.
- *
- * @tparam VALUE: sfpi::vInt for the I32 layout, sfpi::vUInt for U16.
- * @tparam SIGN_MAGNITUDE_FORMAT: The operand and the result are sign-magnitude; cast to 2's complement around the
- *         shift. Int32 only.
- */
+// Left shift by a scalar amount math policy; an amount >= 32 gives 0. Shared by Dest and SrcS. VALUE: vInt (I32) or
+// vUInt (U16). SIGN_MAGNITUDE_FORMAT (Int32 only): sign-magnitude words, cast to two's complement around the shift.
 template <typename VALUE = sfpi::vInt, bool SIGN_MAGNITUDE_FORMAT = false>
 struct LeftShiftMath {
     static_assert(
@@ -71,37 +67,22 @@ inline void calculate_left_shift(const std::uint32_t shift_amt) {
         "Unsupported data format for shift operation. Supported data formats are: Int32, UInt16");
     constexpr sfpi::DataLayout layout =
         (DATA_FORMAT == DataFormat::UInt16) ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32;
-    using vType = std::conditional_t<layout == sfpi::DataLayout::U16, sfpi::vUInt, sfpi::vInt>;
-    using Math = LeftShiftMath<vType>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<layout, vType>>;
-    const auto setup = math_setup<Math>(shift_amt);
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<LeftShiftMath<layout_value_t<layout>>, layout, ITERATIONS>::calculate(shift_amt);
 }
 
-/**
- * @brief SrcS Int32 left shift by a scalar amount op type, run(num_tiles, shift_amt); SrcS holds sign-magnitude
- *        Int32. Sfpi only.
- */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using LeftShiftSrcs = SrcsUnary<
-    LeftShiftMath<sfpi::vInt, true /*SIGN_MAGNITUDE_FORMAT*/>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Math of op::LeftShift: I32 two's complement, SM32 sign-magnitude, U16; value: the shift amount. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::LeftShift, LAYOUT> {
+    using type = std::conditional_t<
+        LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32,
+        LeftShiftMath<sfpi::vInt, LAYOUT == sfpi::DataLayout::SM32>,
+        std::conditional_t<LAYOUT == sfpi::DataLayout::U16, LeftShiftMath<sfpi::vUInt>, NoMath>>;
+};
 
 inline void right_shift_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
-/**
- * @brief Right shift by a scalar amount math policy: arithmetic for signed data, logical for unsigned; an amount
- * >= 32 saturates to 31. Shared by Dest and SrcS.
- *
- * @tparam VALUE: sfpi::vInt for the I32 layout, sfpi::vUInt for U16.
- * @tparam SIGN_MAGNITUDE_FORMAT: The operand and the result are sign-magnitude; cast to 2's complement around the
- *         shift. Int32 only.
- */
+// Right shift by a scalar amount math policy: arithmetic for signed data, logical for unsigned; an amount >= 32
+// saturates to 31. Shared by Dest and SrcS. VALUE and SIGN_MAGNITUDE_FORMAT as LeftShiftMath.
 template <typename VALUE = sfpi::vInt, bool SIGN_MAGNITUDE_FORMAT = false>
 struct RightShiftMath {
     static_assert(
@@ -154,26 +135,17 @@ inline void calculate_right_shift(const std::uint32_t shift_amt) {
         "Unsupported data format for shift operation. Supported data formats are: Int32, UInt16");
     constexpr sfpi::DataLayout layout =
         (DATA_FORMAT == DataFormat::UInt16) ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32;
-    using vType = std::conditional_t<layout == sfpi::DataLayout::U16, sfpi::vUInt, sfpi::vInt>;
-    using Math = RightShiftMath<vType>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<layout, vType>>;
-    const auto setup = math_setup<Math>(shift_amt);
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<RightShiftMath<layout_value_t<layout>>, layout, ITERATIONS>::calculate(shift_amt);
 }
 
-/**
- * @brief SrcS Int32 arithmetic right shift by a scalar amount op type, run(num_tiles, shift_amt); SrcS holds
- *        sign-magnitude Int32. Sfpi only.
- */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using RightShiftSrcs = SrcsUnary<
-    RightShiftMath<sfpi::vInt, true /*SIGN_MAGNITUDE_FORMAT*/>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Math of op::RightShift: I32 two's complement, SM32 sign-magnitude, U16; value: the shift amount. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::RightShift, LAYOUT> {
+    using type = std::conditional_t<
+        LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32,
+        RightShiftMath<sfpi::vInt, LAYOUT == sfpi::DataLayout::SM32>,
+        std::conditional_t<LAYOUT == sfpi::DataLayout::U16, RightShiftMath<sfpi::vUInt>, NoMath>>;
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

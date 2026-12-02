@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ckernel.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
@@ -26,11 +27,8 @@ inline constexpr bool tanhshrink_bf16_whole_tile = false;
 // return x - tanh(x). bf16 needs only ~2 result ULP there, so it uses a local degree-3
 // tanh polynomial (cheaper than the shared deg-6 _sfpu_tanh_polynomial_); fp32 keeps the
 // sigmoid-based accurate tanh (deg-3 would be ~1700 fp32 ULP).
-/**
- * @brief Tanhshrink math policy, shared by Dest and SrcS.
- *
- * @tparam IS_FP32: 32-bit register; false rounds the result to bfloat16.
- */
+
+/** @brief Tanhshrink math policy, shared by Dest and SrcS; IS_FP32 false rounds the result to bfloat16. */
 template <bool IS_FP32>
 struct TanhshrinkMath {
     using value_type = sfpi::vFloat;
@@ -102,20 +100,16 @@ struct TanhshrinkMath {
     }
 };
 
-/**
- * @brief Tanhshrink of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref tanhshrink_init before this.
- */
+/** @brief Math of op::Tanhshrink on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Tanhshrink, LAYOUT> {
+    using type = TanhshrinkMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Tanhshrink of a Dest span in place; call tanhshrink_init first.
 template <bool is_fp32_dest_acc_en, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_tanhshrink() {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<TanhshrinkMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<TanhshrinkMath<is_fp32_dest_acc_en>, LAYOUT, ITERATIONS>::calculate();
 }
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
@@ -123,10 +117,5 @@ inline void tanhshrink_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
     TanhshrinkMath<is_fp32_dest_acc_en>::init_op();
 }
-
-/** @brief SrcS tanhshrink op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using TanhshrinkSrcs =
-    SrcsUnary<TanhshrinkMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 }  // namespace ckernel::sfpu

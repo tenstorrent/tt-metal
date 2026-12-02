@@ -5,8 +5,10 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "cmath_common.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_sigmoid.h"
 #include "ckernel_sfpu_srcs.h"
@@ -66,12 +68,13 @@ struct ClampedSiluGluMath {
     }
 };
 
-/**
- * @brief Clamped SwiGLU over the gate and up Dest tiles into a result tile.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref clamped_silu_glu_init before this.
- */
+/** @brief Math of op::ClampedSiluGlu on Dest and SrcS; a 16-bit layout rounds the result to bf16. */
+template <class Config, sfpi::DataLayout LAYOUT>
+struct math_for<op::ClampedSiluGlu<Config>, LAYOUT> {
+    using type = ClampedSiluGluMath<LAYOUT == sfpi::DataLayout::F32, Config>;
+};
+
+// Clamped SwiGLU over the gate and up Dest tiles into a result tile; call clamped_silu_glu_init first.
 template <
     bool is_fp32_dest_acc_en,
     int ITERATIONS = 8,
@@ -80,23 +83,35 @@ template <
 inline void calculate_clamped_silu_glu(
     const std::uint32_t gate_tile_idx, const std::uint32_t up_tile_idx, const std::uint32_t out_tile_idx) {
     constexpr std::uint32_t dst_tile_size = 32;  // 32 rows per tile in SFPU addressing
+    using Math = ClampedSiluGluMath<is_fp32_dest_acc_en, Config>;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     const Operand gate{static_cast<int>(gate_tile_idx * dst_tile_size)};
     const Operand up{static_cast<int>(up_tile_idx * dst_tile_size)};
     const Operand out{static_cast<int>(out_tile_idx * dst_tile_size)};
+    const auto setup = math_setup<Math>();
 
+    // Not unrolled, unlike the shared Dest loop.
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_binary_operands<ClampedSiluGluMath<is_fp32_dest_acc_en, Config>, 1 /*ITERATIONS*/>(gate, up, out);
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, out, gate, up);
         sfpi::dst_reg++;
     }
 }
 
-/** @brief SrcS clamped SwiGLU op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, class Config = ClampedSiluGluConfigDsV4, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using ClampedSiluGluSrcs = SrcsBinary<
-    ClampedSiluGluMath<SrcsLayout<LAYOUT>::is_32bit, Config>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest clamped SwiGLU op type: the loop of calculate_clamped_silu_glu, which is not unrolled. */
+template <bool IS_FP32, class Config, sfpi::DataLayout LAYOUT, int ITERATIONS>
+struct SfpuDestOp<ClampedSiluGluMath<IS_FP32, Config>, LAYOUT, ITERATIONS, trisc::DstTileShape::Tile32x32>
+    : SfpuDestOpBase<
+          SfpuDestOp<ClampedSiluGluMath<IS_FP32, Config>, LAYOUT, ITERATIONS, trisc::DstTileShape::Tile32x32>,
+          2 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+    static constexpr trisc::DstTileShape tile_shape = trisc::DstTileShape::Tile32x32;
+    static void init_op() { ClampedSiluGluMath<IS_FP32, Config>::init_op(); }
+    static void calculate(
+        const std::uint32_t gate_tile_idx, const std::uint32_t up_tile_idx, const std::uint32_t out_tile_idx) {
+        calculate_clamped_silu_glu<IS_FP32, ITERATIONS, Config, LAYOUT>(gate_tile_idx, up_tile_idx, out_tile_idx);
+    }
+};
 
 inline void clamped_silu_glu_init() {
     // The init does not depend on the register width.

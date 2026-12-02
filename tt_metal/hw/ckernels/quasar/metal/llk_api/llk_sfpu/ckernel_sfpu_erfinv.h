@@ -4,9 +4,12 @@
 
 #pragma once
 
+#include <type_traits>
+
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "cmath_common.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_log.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_sqrt_custom.h"
@@ -47,13 +50,10 @@ sfpi_inline sfpi::vFloat calculate_erfinv_body(sfpi::vFloat x) {
     return result;
 }
 
-/**
- * @brief Erfinv math policy, shared by Dest and SrcS.
- *
- * @note apply() is the operand form: the row loads its input twice.
- */
+/** @brief Erfinv math policy, shared by Dest and SrcS; apply() is the operand form: the row loads its input twice. */
 struct ErfinvMath {
     using value_type = sfpi::vFloat;
+    static constexpr int arity = 1;
 
     static void init_op() {
         // log owns the program registers.
@@ -69,26 +69,38 @@ struct ErfinvMath {
     }
 };
 
-/**
- * @brief Erfinv of a Dest span in place, 8 SFPU passes.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref erfinv_init before this.
- */
+/** @brief Math of op::Erfinv on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Erfinv, LAYOUT> {
+    using type = ErfinvMath;
+};
+
+// Erfinv of a Dest span in place, 8 SFPU passes; call erfinv_init first. Own loop: it is not unrolled, the shared
+// Dest loop is.
 template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_erfinv() {
     constexpr int ITERATIONS = 8;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<ErfinvMath, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        calculate_operands<ErfinvMath, 1 /*ITERATIONS*/>(math_setup<ErfinvMath>(), Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
-/** @brief SrcS erfinv op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using ErfinvSrcs = SrcsUnary<ErfinvMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest erfinv op type for 8 rows: the loop of @ref calculate_erfinv, which is not unrolled. */
+template <sfpi::DataLayout LAYOUT, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<ErfinvMath, LAYOUT, 8 /*ITERATIONS*/, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<ErfinvMath, LAYOUT, 8 /*ITERATIONS*/, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
 
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { ErfinvMath::init_op(); }
+    static void calculate() { calculate_erfinv<false /*APPROXIMATION_MODE*/, LAYOUT>(); }
+};
+
+// Reset the counters and program the constants of log.
 template <bool APPROXIMATION_MODE>
 void erfinv_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();

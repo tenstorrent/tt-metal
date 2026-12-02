@@ -17,20 +17,15 @@ namespace ckernel::sfpu {
 
 inline void logical_not_unary_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
-/**
- * @brief Logical NOT math policy, out = (x == 0) ? 1 : 0 in the type of x; shared by Dest and SrcS.
- *
- * @tparam VALUE: sfpi::vFloat, sfpi::vInt (I32 layout) or sfpi::vUInt (U16 layout).
- * @tparam SIGN_MAGNITUDE_FORMAT: The operand is sign-magnitude; cast to 2's complement before the zero test. The
- *         result, 0 or 1, is the same word in both encodings. Int32 only.
- * @note apply() is the operand form: it stores 0 to every lane, then 1 to the lanes that hold zero.
- */
+// Logical NOT math policy, out = (x == 0) ? 1 : 0 in the type of x (vFloat, vInt, vUInt); shared by Dest and SrcS.
+// SIGN_MAGNITUDE_FORMAT (Int32) casts to 2's complement before the zero test. apply() is the operand form: 0, then 1.
 template <typename VALUE, bool SIGN_MAGNITUDE_FORMAT = false>
 struct LogicalNotMath {
     static_assert(
         !SIGN_MAGNITUDE_FORMAT || std::is_same_v<VALUE, sfpi::vInt>, "SIGN_MAGNITUDE_FORMAT applies to Int32 only.");
 
     using value_type = VALUE;
+    static constexpr int arity = 1;
 
     // 0 and 1 in the type of x, kept in registers across the rows.
     struct Setup {
@@ -57,12 +52,23 @@ struct LogicalNotMath {
     }
 };
 
-/**
- * @brief Logical NOT of a Dest span in place: out = (x == 0) ? 1 : 0, float, Int32 or UInt16 by INSTRUCTION_MODE.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config. Float
- *         (INSTRUCTION_MODE DEFAULT) only.
- */
+// Math of op::LogicalNot on Dest and SrcS: float layouts, I32 (two's complement), SM32 (sign-magnitude) and U16.
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::LogicalNot, LAYOUT> {
+    using type = std::conditional_t<
+        LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32,
+        LogicalNotMath<sfpi::vInt, LAYOUT == sfpi::DataLayout::SM32>,
+        std::conditional_t<
+            LAYOUT == sfpi::DataLayout::U16,
+            LogicalNotMath<sfpi::vUInt>,
+            std::conditional_t<
+                std::is_same_v<layout_value_t<LAYOUT>, sfpi::vFloat>,
+                LogicalNotMath<sfpi::vFloat>,
+                NoMath>>>;
+};
+
+// Logical NOT of a Dest span in place: float, Int32 or UInt16 by INSTRUCTION_MODE; LAYOUT applies to the float form
+// only. Own loop: it is not unrolled.
 template <
     bool APPROXIMATION_MODE,
     InstrModLoadStore INSTRUCTION_MODE,
@@ -90,16 +96,9 @@ inline void calculate_logical_not() {
     const auto setup = math_setup<Math>();
 #pragma GCC unroll 0
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS logical NOT op type (float or Int32 by LAYOUT); SrcS holds sign-magnitude Int32. Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using LogicalNotSrcs = SrcsUnary<
-    LogicalNotMath<typename SrcsLayout<LAYOUT>::value_type, LAYOUT == sfpi::DataLayout::I32 /*SIGN_MAGNITUDE_FORMAT*/>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 }  // namespace ckernel::sfpu

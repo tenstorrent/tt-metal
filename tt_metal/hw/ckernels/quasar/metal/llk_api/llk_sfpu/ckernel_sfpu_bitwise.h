@@ -12,17 +12,15 @@
 #include "ckernel_defs.h"
 #include "cmath_common.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
+#include "ckernel_sfpu_ops.h"
 #include "ckernel_sfpu_srcs.h"
 
 namespace ckernel {
 namespace sfpu {
 
-enum class UnaryBitwiseOp : std::uint8_t {
-    AND = 0,
-    OR = 1,
-    XOR = 2,
-};
+// UnaryBitwiseOp (AND, OR, XOR) is in ckernel_sfpu_ops.h, with the op tag that takes it.
 
 template <UnaryBitwiseOp BITWISE_OP, typename Vec>
 inline Vec compute_unary_bitwise(Vec v, Vec scalar) {
@@ -36,8 +34,7 @@ inline Vec compute_unary_bitwise(Vec v, Vec scalar) {
     }
 }
 
-// ADDR_MOD_6 advances Dest by one SFPU pass; the store in calculate_sfpu_unary_bitwise walks Dest
-// through it. Run by the bare unary init for bitwise_and / or / xor (bitwise_*_tile_init).
+// ADDR_MOD_6 advances Dest by one SFPU pass; the store in calculate_sfpu_unary_bitwise walks Dest through it.
 inline void bitwise_init() {
     addr_mod_t{
         .srca = {.incr = 0},
@@ -54,13 +51,7 @@ inline void bitwise_or_init() { bitwise_init(); }
 
 inline void bitwise_xor_init() { bitwise_init(); }
 
-/**
- * @brief Bitwise AND, OR or XOR with a scalar math policy, shared by Dest and SrcS.
- *
- * @tparam VALUE: sfpi::vInt for the I32 layout, sfpi::vUInt for U16.
- * @tparam SIGN_MAGNITUDE_FORMAT: The operand and the result are sign-magnitude; cast to 2's complement around the
- *         bitwise op. The scalar stays 2's complement. Int32 only.
- */
+/** @brief Bitwise AND, OR or XOR with a scalar math policy on vInt or vUInt; sign-magnitude Int32 is cast around it. */
 template <UnaryBitwiseOp BITWISE_OP, typename VALUE = sfpi::vInt, bool SIGN_MAGNITUDE_FORMAT = false>
 struct UnaryBitwiseMath {
     static_assert(
@@ -94,6 +85,16 @@ struct UnaryBitwiseMath {
     }
 };
 
+/** @brief Math of op::UnaryBitwise on Dest and SrcS: I32 (two's complement), SM32 (sign-magnitude) and U16. */
+template <UnaryBitwiseOp BITWISE_OP, sfpi::DataLayout LAYOUT>
+struct math_for<op::UnaryBitwise<BITWISE_OP>, LAYOUT> {
+    using type = std::conditional_t<
+        LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32,
+        UnaryBitwiseMath<BITWISE_OP, sfpi::vInt, LAYOUT == sfpi::DataLayout::SM32>,
+        std::conditional_t<LAYOUT == sfpi::DataLayout::U16, UnaryBitwiseMath<BITWISE_OP, sfpi::vUInt>, NoMath>>;
+};
+
+// x BITWISE_OP value of a Dest span in place, Int32 or UInt16; call bitwise_init first.
 template <
     bool APPROXIMATION_MODE,
     UnaryBitwiseOp BITWISE_OP,
@@ -115,19 +116,33 @@ inline void calculate_sfpu_unary_bitwise(const std::uint32_t value) {
     const auto setup = math_setup<Math>(value);
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Input{}, Output{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Output{}, Input{});
     }
 }
 
-/**
- * @brief SrcS Int32 bitwise AND, OR or XOR with a scalar op type, run(num_tiles, value) with the scalar's 2's
- *        complement bits; SrcS holds sign-magnitude Int32. Sfpi only.
- */
-template <UnaryBitwiseOp BITWISE_OP, sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using UnaryBitwiseSrcs = SrcsUnary<
-    UnaryBitwiseMath<BITWISE_OP, sfpi::vInt, true /*SIGN_MAGNITUDE_FORMAT*/>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest bitwise-with-scalar op type for two's-complement Int32 and UInt16: the ADDR_MOD_6 loop above. */
+template <
+    UnaryBitwiseOp BITWISE_OP,
+    typename VALUE,
+    sfpi::DataLayout LAYOUT,
+    int ITERATIONS,
+    trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<UnaryBitwiseMath<BITWISE_OP, VALUE, false>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<
+          SfpuDestOp<UnaryBitwiseMath<BITWISE_OP, VALUE, false>, LAYOUT, ITERATIONS, TILE_SHAPE>,
+          1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<VALUE, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+    static void init_op() { bitwise_init(); }
+    static void calculate(const std::uint32_t value) {
+        calculate_sfpu_unary_bitwise<
+            false /*APPROXIMATION_MODE*/,
+            BITWISE_OP,
+            LAYOUT == sfpi::DataLayout::U16 ? DataFormat::UInt16 : DataFormat::Int32,
+            ITERATIONS>(value);
+    }
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

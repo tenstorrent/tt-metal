@@ -36,6 +36,7 @@
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_log.h"
 #include "cmath_common.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 
@@ -130,11 +131,7 @@ sfpi_inline sfpi::vFloat calculate_log1p_fp32(sfpi::vFloat a) {
     return r;
 }
 
-/**
- * @brief Log1p math policy, shared by Dest and SrcS.
- *
- * @tparam IS_FP32: 32-bit register; false rounds the result to bfloat16.
- */
+// Log1p math policy, shared by Dest and SrcS. IS_FP32: 32-bit register; false rounds the result to bfloat16.
 template <bool IS_FP32>
 struct Log1pMath {
     using value_type = sfpi::vFloat;
@@ -167,13 +164,13 @@ struct Log1pMath {
     }
 };
 
-/**
- * @tparam APPROXIMATION_MODE Ignored
- * @tparam FAST_APPROX Ignored
- * @tparam is_fp32_dest_acc_en If true, DEST registers are fp32, and output does not need to be rounded to bfloat16
- * @tparam ITERATIONS Number of iterations for given face
- * @tparam LAYOUT SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config
- */
+// Math of op::Log1p on Dest and SrcS: the fp32 polynomial on the F32 layout, else the bfloat16 one.
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Log1p, LAYOUT> {
+    using type = Log1pMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Log1p of a Dest span in place; APPROXIMATION_MODE and FAST_APPROX are ignored. Call log1p_init first.
 template <
     bool APPROXIMATION_MODE,
     bool FAST_APPROX,
@@ -181,29 +178,15 @@ template <
     int ITERATIONS = 8,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_log1p() {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<Log1pMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<Log1pMath<is_fp32_dest_acc_en>, LAYOUT, ITERATIONS>::calculate();
 }
 
-/**
- * @tparam APPROXIMATION_MODE Ignored
- * @tparam FAST_APPROX Ignored
- * @tparam is_fp32_dest_acc_en If true, DEST registers are fp32, and output does not need to be rounded to bfloat16
- */
+// Programs the constants of Log1pMath<is_fp32_dest_acc_en>; APPROXIMATION_MODE and FAST_APPROX are ignored.
 template <bool APPROXIMATION_MODE, bool FAST_APPROX, bool is_fp32_dest_acc_en>
 inline void log1p_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
     Log1pMath<is_fp32_dest_acc_en>::init_op();
 }
-
-/** @brief SrcS log1p op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using Log1pSrcs =
-    SrcsUnary<Log1pMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 }  // namespace sfpu
 }  // namespace ckernel

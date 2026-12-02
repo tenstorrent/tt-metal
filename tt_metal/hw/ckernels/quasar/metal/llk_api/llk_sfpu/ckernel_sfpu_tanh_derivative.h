@@ -4,8 +4,11 @@
 
 #pragma once
 
+#include <type_traits>
+
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_polyval.h"
@@ -133,11 +136,7 @@ constexpr float SECH2_POLY_C10 = 6.33840343077387569082e-02f;
 constexpr float CORE_REGION_LIMIT = 3.0f;   // Polynomial ↔ exp boundary
 constexpr float TAIL_REGION_LIMIT = 45.0f;  // Exp ↔ zero saturation boundary
 
-/**
- * @brief Tanh derivative (sech^2) math policy, shared by Dest and SrcS.
- *
- * @tparam IS_FP32: 32-bit register; false rounds the result to bfloat16.
- */
+/** @brief Tanh derivative (sech^2) math policy, shared by Dest and SrcS; IS_FP32 false rounds the result to bf16. */
 template <bool IS_FP32>
 struct TanhDerivativeMath {
     using value_type = sfpi::vFloat;
@@ -183,30 +182,41 @@ struct TanhDerivativeMath {
     }
 };
 
-/**
- * @brief Tanh derivative of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- */
+/** @brief Math of op::TanhDerivative on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::TanhDerivative, LAYOUT> {
+    using type = TanhDerivativeMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Tanh derivative of a Dest span in place. Own loop: the row is long and the shared Dest loop would unroll it.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
     int ITERATIONS = 8,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_tanh_derivative_sech2() {
+    using Math = TanhDerivativeMath<is_fp32_dest_acc_en>;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const auto setup = math_setup<Math>();
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<TanhDerivativeMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
-/** @brief SrcS tanh derivative op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using TanhDerivativeSrcs = SrcsUnary<
-    TanhDerivativeMath<SrcsLayout<LAYOUT>::is_32bit>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest tanh derivative op type: the loop of @ref calculate_tanh_derivative_sech2, not unrolled. */
+template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<TanhDerivativeMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<TanhDerivativeMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void calculate() {
+        calculate_tanh_derivative_sech2<false /*APPROXIMATION_MODE*/, IS_FP32, ITERATIONS, LAYOUT>();
+    }
+};
 
 template <bool APPROXIMATION_MODE>
 inline void tanh_derivative_sech2_init() {

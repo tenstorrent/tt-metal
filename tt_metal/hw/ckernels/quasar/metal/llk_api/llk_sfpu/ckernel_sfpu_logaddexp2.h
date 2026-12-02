@@ -5,9 +5,12 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_trisc_common.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_exp2.h"
 #include "ckernel_sfpu_log1p.h"
@@ -87,14 +90,14 @@ struct Logaddexp2Math {
     }
 };
 
-/**
- * @brief Logaddexp2 over two Dest operand tiles into a result tile.
- *
- * @tparam APPROXIMATION_MODE: accepted and ignored, as in log1p_init: the exponential is chosen by the
- *         destination precision instead, and is never the approximate body, which is not accurate enough here.
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref calculate_sfpu_logaddexp2_init first.
- */
+// Math of op::Logaddexp2 on Dest and SrcS: the fp32 exponential and log1p on the F32 layout, else the bfloat16 ones.
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Logaddexp2, LAYOUT> {
+    using type = Logaddexp2Math<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Logaddexp2 of Dest tiles in0, in1 into out; call calculate_sfpu_logaddexp2_init first. APPROXIMATION_MODE is ignored,
+// as in calculate_sfpu_logaddexp.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
@@ -113,16 +116,9 @@ inline void calculate_sfpu_logaddexp2(
     const Output out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
     const auto setup = math_setup<Math>();
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_binary_operands<Math, 1 /*ITERATIONS*/>(setup, in0, in1, out);
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, out, in0, in1);
     }
 }
-
-/** @brief SrcS logaddexp2 op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using Logaddexp2Srcs = SrcsBinary<
-    Logaddexp2Math<SrcsLayout<LAYOUT>::is_32bit>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // Identical to logaddexp's init, and for the same reason: the log1p correction reads its
 // polynomial coefficients from the program constant registers and an SFPU helper called
@@ -138,5 +134,23 @@ inline void calculate_sfpu_logaddexp2_init() {
     // cannot drift apart.
     calculate_sfpu_logaddexp_init<is_fp32_dest_acc_en>();
 }
+
+/** @brief Dest logaddexp2 op type: the ADDR_MOD_6 loop of @ref calculate_sfpu_logaddexp2. */
+template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<Logaddexp2Math<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<Logaddexp2Math<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>, 2 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+    static_assert(TILE_SHAPE == trisc::DstTileShape::Tile32x32, "calculate_sfpu_logaddexp2 addresses 32x32 Dest tiles");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { calculate_sfpu_logaddexp2_init<IS_FP32>(); }
+    static void calculate(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        calculate_sfpu_logaddexp2<false /*APPROXIMATION_MODE*/, IS_FP32, ITERATIONS, LAYOUT>(
+            dst_index_in0, dst_index_in1, dst_index_out);
+    }
+};
 
 }  // namespace ckernel::sfpu

@@ -40,8 +40,7 @@ void run_kernel(RUNTIME_PARAMETERS /*params*/)
 using namespace ckernel;
 using namespace ckernel::sfpu;
 
-template <sfpi::DataLayout LAYOUT>
-using TestOp = test_utils::srcs_binary_op<SFPU_BINARY_OPERATION>::type<LAYOUT>;
+using TestOp = test_utils::srcs_binary_op<SFPU_BINARY_OPERATION>::type;
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {

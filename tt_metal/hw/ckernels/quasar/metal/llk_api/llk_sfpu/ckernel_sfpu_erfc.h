@@ -6,11 +6,13 @@
 
 #include <array>
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "cmath_common.h"
 #include "ckernel_sfpu_converter.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 
@@ -18,15 +20,8 @@
 
 namespace ckernel::sfpu {
 
-// ======================================================================
-// LUT-based erfc via piecewise rational P(x)/Q(x)
-//
-// Uses abs(x) symmetry: erfc(-x) = 2 - erfc(x)
-// Fit on [0, 5.0] only, 2 segments with n4/d5 rational per segment.
-// BF16 MaxULP=118 (was 128 with 3-seg n4/d4 on [-5,5])
-// FP32 MaxULP≈9M  (was 1.47B)
-// 18 FMAs          (was 24)
-// ======================================================================
+// LUT-based erfc via piecewise rational P(x)/Q(x), fit on [0, 5.0]: 2 segments, n4/d5 each; erfc(-x) = 2 - erfc(x).
+// BF16 MaxULP=118, FP32 MaxULP≈9M, 18 FMAs.
 
 constexpr std::uint32_t ERFC_NUM_DEGREE = 4;
 constexpr std::uint32_t ERFC_DEN_DEGREE = 5;
@@ -86,29 +81,40 @@ struct ErfcMath {
     }
 };
 
-/**
- * @brief Erfc of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref erfc_init before this.
- */
+/** @brief Math of op::Erfc on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Erfc, LAYOUT> {
+    using type = ErfcMath;
+};
+
+// Erfc of a Dest span in place; call erfc_init first. Own loop: it is not unrolled, the shared Dest loop is.
 template <int ITERATIONS = 8, bool is_fp32_dest_acc_en = true, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_erfc() {
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<ErfcMath, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        calculate_operands<ErfcMath, 1 /*ITERATIONS*/>(math_setup<ErfcMath>(), Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
+/** @brief Dest erfc op type: the loop of @ref calculate_erfc, which is not unrolled. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<ErfcMath, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<ErfcMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { ErfcMath::init_op(); }
+    static void calculate() { calculate_erfc<ITERATIONS, true /*is_fp32_dest_acc_en*/, LAYOUT>(); }
+};
+
+// Reset the counters and program the reciprocal constant.
 template <bool APPROXIMATION_MODE>
 void erfc_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
     ErfcMath::init_op();
 }
-
-/** @brief SrcS erfc op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using ErfcSrcs = SrcsUnary<ErfcMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 }  // namespace ckernel::sfpu

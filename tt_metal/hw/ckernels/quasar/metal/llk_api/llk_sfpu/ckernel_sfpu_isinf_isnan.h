@@ -5,21 +5,21 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel.h"
 #include "ckernel_addrmod.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
+#include "ckernel_trisc_common.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
 
-/**
- * @brief Programs ADDR_MOD_6 = {dest.incr = 2}, one SFPU row pair per store of @ref _calculate_sfpu_isinf_isnan_.
- *
- * @note ADDR_MOD_6 is shared: call this after any other init that programs it.
- */
+// Programs ADDR_MOD_6 = {dest.incr = 2}, one SFPU row pair per store of _calculate_sfpu_isinf_isnan_. ADDR_MOD_6 is
+// shared: call this after any other init that programs it.
 inline void isinf_isnan_init() {
     addr_mod_t{
         .srca = {.incr = 0},
@@ -29,16 +29,8 @@ inline void isinf_isnan_init() {
         .set(ADDR_MOD_6);
 }
 
-/**
- * @brief isinf / isposinf / isneginf / isnan / isfinite math policy, shared by Dest and SrcS: 1.0 where the
- *        predicate holds and 0.0 elsewhere.
- *
- * Each predicate compares the fp32 bits against one bound: |v| == +inf (isinf), |v| > +inf (isnan),
- * |v| <= max finite (isfinite), v == +inf / -inf (isposinf / isneginf).
- *
- * @tparam operation: One of isinf, isposinf, isneginf, isnan, isfinite.
- * @note apply() is the operand form: it stores 0.0 to every lane, then 1.0 under the predicate.
- */
+// isinf / isposinf / isneginf / isnan / isfinite math policy, shared by Dest and SrcS: the fp32 bits against one bound,
+// |v| == +inf, v == +inf, v == -inf, |v| > +inf, |v| <= max finite. apply() is the operand form: 0.0, then 1.0.
 template <SfpuType operation>
 struct IsinfIsnanMath {
     static_assert(
@@ -46,6 +38,7 @@ struct IsinfIsnanMath {
             operation == SfpuType::isnan || operation == SfpuType::isfinite,
         "_calculate_sfpu_isinf_isnan_ supports only isinf, isposinf, isneginf, isnan and isfinite");
     using value_type = sfpi::vFloat;
+    static constexpr int arity = 1;
 
     // The bound the fp32 bits are compared against, kept in a register across the rows.
     struct Setup {
@@ -87,15 +80,13 @@ struct IsinfIsnanMath {
     }
 };
 
-/**
- * @brief Writes 1.0 where the predicate holds and 0.0 elsewhere, over ITERATIONS Dest row pairs.
- *
- * @tparam operation: One of isinf, isposinf, isneginf, isnan, isfinite.
- * @tparam APPROXIMATION_MODE: Unused; the predicates are exact.
- * @tparam ITERATIONS: Number of Dest row pairs to process.
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref isinf_isnan_init first; the store of 1.0 advances Dest through ADDR_MOD_6.
- */
+/** @brief Math of op::IsinfIsnan on Dest and SrcS. */
+template <SfpuType OPERATION, sfpi::DataLayout LAYOUT>
+struct math_for<op::IsinfIsnan<OPERATION>, LAYOUT> {
+    using type = IsinfIsnanMath<OPERATION>;
+};
+
+// 1.0 where the predicate holds and 0.0 elsewhere, over ITERATIONS Dest row pairs. Call isinf_isnan_init first.
 template <
     SfpuType operation,
     bool APPROXIMATION_MODE,
@@ -111,12 +102,23 @@ inline void _calculate_sfpu_isinf_isnan_() {
     // SFPU microcode
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Input{}, Output{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Output{}, Input{});
     }
 }
 
-/** @brief SrcS isinf / isposinf / isneginf / isnan / isfinite op type; Sfpi only. */
-template <SfpuType operation, sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using IsinfIsnanSrcs = SrcsUnary<IsinfIsnanMath<operation>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest isinf / isnan op type: the ADDR_MOD_6 loop of @ref _calculate_sfpu_isinf_isnan_. */
+template <SfpuType operation, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<IsinfIsnanMath<operation>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<IsinfIsnanMath<operation>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { isinf_isnan_init(); }
+    static void calculate() {
+        _calculate_sfpu_isinf_isnan_<operation, false /*APPROXIMATION_MODE*/, ITERATIONS, LAYOUT>();
+    }
+};
 
 }  // namespace ckernel::sfpu

@@ -16,4 +16,9 @@ enum class SfpuReg : std::uint8_t
     SrcS,
 };
 
+// Index of a tile in Dest, written DstIndex{n}; a bare number is not accepted where a Dest index is meant.
+enum class DstIndex : std::uint32_t
+{
+};
+
 } // namespace ckernel::sfpu

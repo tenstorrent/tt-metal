@@ -7,6 +7,7 @@
 #include <type_traits>
 
 #include "ckernel_addrmod.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
@@ -17,12 +18,10 @@ namespace ckernel {
 namespace sfpu {
 
 // 8-instruction recorded body: 2 SFPLOAD + SFPSWAP + 2 SFPSETCC + SFPMOV + SFPENCC + SFPSTORE. The count is
-// what the SFPI compiler emits for one @ref BinaryMaxMinMath row; recheck it on the disassembly after an edit.
+// what the SFPI compiler emits for one BinaryMaxMinMath row; recheck it on the disassembly after an edit.
 constexpr std::uint32_t BINARY_MAX_MIN_REPLAY_LEN = 8;
 
-// Programs ADDR_MOD_6 with dest.incr=2 so the SFPSTORE in the replayed body
-// auto-advances the dest counter by one SFP-row pair per iteration. Quasar's
-// shared SFPU init only programs ADDR_MOD_7 (incr=0); this is additive.
+// Programs ADDR_MOD_6 (dest.incr=2): the SFPSTORE of the replayed body advances Dest by one row pair.
 inline void _init_binary_max_min_() {
     addr_mod_t{
         .srca = {.incr = 0},
@@ -32,17 +31,9 @@ inline void _init_binary_max_min_() {
         .set(ADDR_MOD_6);
 }
 
-/**
- * @brief Element-wise max / min math policy (inputs: a, b), shared by Dest and SrcS.
- *
- * SFPSWAP_VEC_MIN_MAX with the integer immediate type compares the LReg bits as two's-complement
- * integers. That orders every pair where at least one operand is non-negative; for (neg, neg) pairs
- * it inverts the ordering for both FP32 sign-magnitude and INT32 sign-magnitude. Those lanes take
- * the other value. The correction is a no-op for unsigned-origin lanes (bit 31 always 0).
- *
- * @tparam IS_MAX_OP: true → max(a, b); false → min(a, b).
- * @tparam VALUE: sfpi::vFloat or sfpi::vInt, the vector type of the layout; the math reads only the LReg bits.
- */
+// Element-wise max / min math policy on float or sign-magnitude Int32 (VALUE vFloat or vInt). SFPSWAP_VEC_MIN_MAX
+// with the integer immediate type compares the LReg bits as two's-complement integers, which inverts the order of
+// (neg, neg) sign-magnitude pairs (fp32 and Int32 alike); those lanes take the other value.
 template <bool IS_MAX_OP, typename VALUE>
 struct BinaryMaxMinMath {
     using value_type = VALUE;
@@ -65,25 +56,28 @@ struct BinaryMaxMinMath {
     }
 };
 
-/**
- * @brief Element-wise max / min over two Dest operand tiles into a result tile.
- *
- * Records the row body once into replay slots 0..BINARY_MAX_MIN_REPLAY_LEN-1; each REPLAY re-executes
- * it verbatim. ADDR_MOD_6's dest.incr=2 on SFPSTORE (programmed by @ref _init_binary_max_min_)
- * advances the dest counter by one SFP-row pair after each replay so the per-row offsets
- * stay constant in the recorded instructions and the replay buffer can re-issue them
- * unchanged across iterations.
- *
- * @tparam FMT: Math-side DataFormat. Int32 loads and stores as sfpi::DataLayout::I32; Float16 / Float16_b /
- *         Float32 / Tf32 / MxFp8R / MxFp8P take LAYOUT.
- * @tparam IS_MAX_OP: true → store max(in0, in1); false → store min.
- * @tparam ITERATIONS: Number of SFP-row pairs per face (8 for a 32×16 face).
- * @tparam TILE_SHAPE: Destination tile shape used to calculate operand offsets.
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param dst_index_in0: Dest tile index of input 0 (in tile units, relative to DST_INDEX).
- * @param dst_index_in1: Dest tile index of input 1 (in tile units, relative to DST_INDEX).
- * @param dst_index_out: Dest tile index where the result is written (in tile units, relative to DST_INDEX).
- */
+// Math of op::BinaryMax / op::BinaryMin on Dest and SrcS: float layouts and SM32. Not I32: the math orders
+// sign-magnitude words.
+template <bool IS_MAX_OP, sfpi::DataLayout LAYOUT>
+using _binary_max_min_math_ = std::conditional_t<
+    LAYOUT == sfpi::DataLayout::SM32,
+    BinaryMaxMinMath<IS_MAX_OP, sfpi::vInt>,
+    std::conditional_t<
+        std::is_same_v<layout_value_t<LAYOUT>, sfpi::vFloat>,
+        BinaryMaxMinMath<IS_MAX_OP, sfpi::vFloat>,
+        NoMath>>;
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::BinaryMax, LAYOUT> {
+    using type = _binary_max_min_math_<true /*IS_MAX_OP*/, LAYOUT>;
+};
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::BinaryMin, LAYOUT> {
+    using type = _binary_max_min_math_<false /*IS_MAX_OP*/, LAYOUT>;
+};
+
+// Max / min over two Dest tiles into a third; call _init_binary_max_min_ first. FMT Int32 loads and stores as I32,
+// the float formats with LAYOUT. The row body is recorded once and replayed per row; its ADDR_MOD_6 store advances
+// Dest, so the recorded offsets stay constant.
 template <
     DataFormat FMT,
     bool IS_MAX_OP = true,
@@ -114,7 +108,8 @@ inline void calculate_binary_max_min(
     const Output out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
 
     TTI_REPLAY(0, BINARY_MAX_MIN_REPLAY_LEN, 0, 0, 0, 1);
-    calculate_binary_operands<BinaryMaxMinMath<IS_MAX_OP, Value>, 1 /*ITERATIONS*/>(in0, in1, out);
+    using Math = BinaryMaxMinMath<IS_MAX_OP, Value>;
+    calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), out, in0, in1);
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -122,19 +117,25 @@ inline void calculate_binary_max_min(
     }
 }
 
-/** @brief SrcS max op type (float layouts, and I32 as SrcS holds it: sign-magnitude); Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using BinaryMaxSrcs = SrcsBinary<
-    BinaryMaxMinMath<true /*IS_MAX_OP*/, typename SrcsLayout<LAYOUT>::value_type>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
-
-/** @brief SrcS min op type (float layouts, and I32 as SrcS holds it: sign-magnitude); Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using BinaryMinSrcs = SrcsBinary<
-    BinaryMaxMinMath<false /*IS_MAX_OP*/, typename SrcsLayout<LAYOUT>::value_type>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest max / min op type: the replayed ADDR_MOD_6 loop of calculate_binary_max_min. */
+template <bool IS_MAX_OP, typename VALUE, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<BinaryMaxMinMath<IS_MAX_OP, VALUE>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<BinaryMaxMinMath<IS_MAX_OP, VALUE>, LAYOUT, ITERATIONS, TILE_SHAPE>, 2 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<VALUE, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+    static constexpr bool is_int = std::is_same_v<VALUE, sfpi::vInt>;
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+    static void init_op() { _init_binary_max_min_(); }
+    static void calculate(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        calculate_binary_max_min<
+            is_int ? DataFormat::Int32 : DataFormat::Float32,
+            IS_MAX_OP,
+            ITERATIONS,
+            TILE_SHAPE,
+            is_int ? sfpi::DataLayout::Default : LAYOUT>(dst_index_in0, dst_index_in1, dst_index_out);
+    }
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

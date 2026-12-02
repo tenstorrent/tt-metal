@@ -5,8 +5,10 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "cmath_common.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_softcap.h"
@@ -95,12 +97,14 @@ struct SituGluMath {
     }
 };
 
-/**
- * @brief SiTU-GLU over the gate and up Dest tiles into a result tile.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref situ_glu_init before this.
- */
+/** @brief Math of op::SituGlu on Dest and SrcS. */
+template <class Config, sfpi::DataLayout LAYOUT>
+struct math_for<op::SituGlu<Config>, LAYOUT> {
+    using type = SituGluMath<LAYOUT == sfpi::DataLayout::F32, Config>;
+};
+
+// SiTU-GLU over the gate and up Dest tiles into a result tile; call situ_glu_init first. Own loop: the row is long
+// and the shared Dest loop would unroll it.
 template <
     bool is_fp32_dest_acc_en,
     int ITERATIONS = 8,
@@ -108,24 +112,37 @@ template <
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_situ_glu(
     const std::uint32_t gate_tile_idx, const std::uint32_t up_tile_idx, const std::uint32_t out_tile_idx) {
+    using Math = SituGluMath<is_fp32_dest_acc_en, Config>;
     constexpr std::uint32_t dst_tile_size = 32;  // 32 rows per tile in SFPU addressing
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     const Operand gate{static_cast<int>(gate_tile_idx * dst_tile_size)};
     const Operand up{static_cast<int>(up_tile_idx * dst_tile_size)};
     const Operand out{static_cast<int>(out_tile_idx * dst_tile_size)};
+    const auto setup = math_setup<Math>();
 
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_binary_operands<SituGluMath<is_fp32_dest_acc_en, Config>, 1 /*ITERATIONS*/>(gate, up, out);
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, out, gate, up);
         sfpi::dst_reg++;
     }
 }
 
-/** @brief SrcS SiTU-GLU op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, class Config = SituGluConfigKimi, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using SituGluSrcs = SrcsBinary<
-    SituGluMath<SrcsLayout<LAYOUT>::is_32bit, Config>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest SiTU-GLU op type: the loop of @ref calculate_situ_glu, not unrolled; Tile32x32 only. */
+template <bool IS_FP32, class Config, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<SituGluMath<IS_FP32, Config>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<SituGluMath<IS_FP32, Config>, LAYOUT, ITERATIONS, TILE_SHAPE>, 2 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static_assert(TILE_SHAPE == trisc::DstTileShape::Tile32x32, "calculate_situ_glu addresses 32x32 Dest tiles");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { SituGluMath<IS_FP32, Config>::init_op(); }
+    static void calculate(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        calculate_situ_glu<IS_FP32, ITERATIONS, Config, LAYOUT>(dst_index_in0, dst_index_in1, dst_index_out);
+    }
+};
 
 inline void situ_glu_init() {
     // The init does not depend on the register width.

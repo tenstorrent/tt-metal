@@ -81,13 +81,14 @@ struct LogsigmoidMath {
     }
 };
 
-/**
- * @brief Logsigmoid over two Dest operand tiles into a result tile.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref logsigmoid_init first, and again after any other SFPU init: a kernel that calls the
- *       Compute API directly must call logsigmoid_tile_init again before logsigmoid_tile.
- */
+/** @brief Math of op::Logsigmoid on Dest and SrcS (inputs: x, exp(-x)). */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Logsigmoid, LAYOUT> {
+    using type = LogsigmoidMath;
+};
+
+// Logsigmoid of Dest tile in0 = x with in1 = exp(-x). Call logsigmoid_init first, and again after any other SFPU init.
+// Own loop: it has no unroll pragma.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_logsigmoid(
     const std::uint32_t dst_index_in0,  // Index for input (x)
@@ -102,14 +103,10 @@ inline void calculate_logsigmoid(
     const auto setup = math_setup<LogsigmoidMath>();
 
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_binary_operands<LogsigmoidMath, 1 /*ITERATIONS*/>(setup, in0, in1, out);
+        calculate_operands<LogsigmoidMath, 1 /*ITERATIONS*/>(setup, out, in0, in1);
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS logsigmoid op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using LogsigmoidSrcs = SrcsBinary<LogsigmoidMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 template <bool APPROXIMATION_MODE>
 void logsigmoid_init() {

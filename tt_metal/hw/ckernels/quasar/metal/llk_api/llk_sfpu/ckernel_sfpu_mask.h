@@ -22,18 +22,12 @@ namespace sfpu {
 
 inline void mask_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
-/**
- * @brief Float mask math policy (inputs: data, mask), out = fill where mask == 0, else data; shared by Dest and
- *        SrcS.
- *
- * @tparam POSINF: The fill is +inf; false fills 0.
- * @tparam IN_PLACE: The output operand is the data operand: the lanes with a non-zero mask already hold the
- *         data, which is neither loaded nor stored. False stores the data to every lane first.
- * @note apply() is the operand form: the fill is stored under the condition.
- */
+// Float mask math policy (inputs: data, mask), out = fill (+inf for POSINF, else 0) where mask == 0, else data; shared
+// by Dest and SrcS. IN_PLACE: the output is the data operand, so the data is neither loaded nor stored. Operand form.
 template <bool POSINF, bool IN_PLACE>
 struct MaskFloatMath {
     using value_type = sfpi::vFloat;
+    static constexpr int arity = 2;
 
     template <typename Input0, typename Input1, typename Output>
     sfpi_inline static void apply(const Input0& input0, const Input1& input1, const Output& output, const int index) {
@@ -47,18 +41,12 @@ struct MaskFloatMath {
     }
 };
 
-/**
- * @brief Int32 mask math policy (inputs: data, mask), out = 0 where mask == 0, else data; shared by Dest and SrcS.
- *
- * @tparam IN_PLACE: The output operand is the data operand: the lanes with a non-zero mask already hold the
- *         data, which is neither loaded nor stored. False stores the data to every lane first.
- * @tparam SIGN_MAGNITUDE_FORMAT: The mask is sign-magnitude; cast to 2's complement before the zero test. The data
- *         is copied as it is, and 0 is the same word in both encodings.
- * @note apply() is the operand form: 0 is stored under the condition.
- */
+// Int32 mask math policy (inputs: data, mask), out = 0 where mask == 0, else data; shared by Dest and SrcS. IN_PLACE as
+// in MaskFloatMath. SIGN_MAGNITUDE_FORMAT casts the mask to 2's complement before the zero test. Operand form.
 template <bool IN_PLACE, bool SIGN_MAGNITUDE_FORMAT = false>
 struct MaskIntMath {
     using value_type = sfpi::vInt;
+    static constexpr int arity = 2;
 
     template <typename Input0, typename Input1, typename Output>
     sfpi_inline static void apply(const Input0& input0, const Input1& input1, const Output& output, const int index) {
@@ -75,11 +63,7 @@ struct MaskIntMath {
     }
 };
 
-/**
- * @brief Zeroes the Dest data tile where the mask tile, the tile after it, is zero.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- */
+// Zeroes the Dest data tile, in place, where the mask tile, the tile after it, is zero.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_mask() {
     const int mask_val_idx = 32;
@@ -87,12 +71,12 @@ inline void calculate_mask() {
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_binary_operands<Math, 1 /*ITERATIONS*/>(Operand{}, Operand{mask_val_idx}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Operand{}, Operand{}, Operand{mask_val_idx});
         dst_reg++;
     }
 }
 
-/** @brief Zeroes the Int32 Dest data tile where the Int32 mask tile, the tile after it, is zero. */
+// Zeroes the Int32 Dest data tile, in place, where the Int32 mask tile, the tile after it, is zero.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_int_mask() {
     const int mask_idx = 32;
@@ -102,28 +86,25 @@ inline void calculate_int_mask() {
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_binary_operands<Math, 1 /*ITERATIONS*/>(Operand{}, Operand{mask_idx}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Operand{}, Operand{}, Operand{mask_idx});
         dst_reg++;
     }
 }
 
-// Mask math for a SrcS layout: float layouts take the float policy; I32 takes the Int32 one with a sign-magnitude
-// mask, which is how SrcS holds Int32.
+// Math of op::Mask on Dest and SrcS (inputs: data, mask), three separate tiles: float layouts, I32 (two's complement
+// mask) and SM32 (sign-magnitude mask).
 template <sfpi::DataLayout LAYOUT>
-using MaskMath = std::conditional_t<
-    LAYOUT == sfpi::DataLayout::I32,
-    MaskIntMath<false /*IN_PLACE*/, true /*SIGN_MAGNITUDE_FORMAT*/>,
-    MaskFloatMath<false /*POSINF*/, false /*IN_PLACE*/>>;
+struct math_for<op::Mask, LAYOUT> {
+    using type = std::conditional_t<
+        LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32,
+        MaskIntMath<false /*IN_PLACE*/, LAYOUT == sfpi::DataLayout::SM32>,
+        std::conditional_t<
+            std::is_same_v<layout_value_t<LAYOUT>, sfpi::vFloat>,
+            MaskFloatMath<false /*POSINF*/, false /*IN_PLACE*/>,
+            NoMath>>;
+};
 
-/** @brief SrcS mask op type (inputs: data, mask; float or Int32 by LAYOUT); Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using MaskSrcs = SrcsBinary<MaskMath<LAYOUT>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
-
-/**
- * @brief Sets the Dest data tile to +inf where the mask tile, the tile after it, is zero.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- */
+// Sets the Dest data tile, in place, to +inf where the mask tile, the tile after it, is zero.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_mask_posinf() {
     const int mask_val_idx = 32;
@@ -131,17 +112,16 @@ inline void calculate_mask_posinf() {
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_binary_operands<Math, 1 /*ITERATIONS*/>(Operand{}, Operand{mask_val_idx}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Operand{}, Operand{}, Operand{mask_val_idx});
         dst_reg++;
     }
 }
 
-/** @brief SrcS mask_posinf op type (inputs: data, mask); Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using MaskPosinfSrcs = SrcsBinary<
-    MaskFloatMath<true /*POSINF*/, false /*IN_PLACE*/>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Math of op::MaskPosinf on Dest and SrcS (inputs: data, mask), three separate tiles; float layouts only. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::MaskPosinf, LAYOUT> {
+    using type = MaskFloatMath<true /*POSINF*/, false /*IN_PLACE*/>;
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

@@ -4,7 +4,10 @@
 
 #pragma once
 
+#include <type_traits>
+
 #include "ckernel.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_srcs.h"
@@ -44,18 +47,14 @@ sfpi_inline void _softsign_x2_(sfpi::vFloat& out0, sfpi::vFloat& out1, sfpi::vFl
     out1 = y1;
 }
 
-/**
- * @brief Softsign math policy, out = x / (1 + |x|), shared by Dest and SrcS.
- *
- * @tparam APPROXIMATION_MODE: LUT-only reciprocal, no Newton refinement.
- * @tparam ROWS: Rows one apply() covers, 1 or 2. A row pair runs its statements interleaved (@ref _softsign_x2_)
- *         and only its second store may advance Dest: the Dest loop.
- * @note apply() is the operand form: a row pair loads and stores two rows.
- */
+/** @brief Softsign math policy, out = x / (1 + |x|), shared by Dest and SrcS; APPROXIMATION_MODE: LUT-only
+ *         reciprocal. apply() is the operand form: with ROWS == 2 it loads and stores a row pair. */
+// ROWS == 2 (the Dest loop) runs the two rows interleaved (_softsign_x2_); only its second store may advance Dest.
 template <bool APPROXIMATION_MODE, int ROWS>
 struct SoftsignMath {
     static_assert(ROWS == 1 || ROWS == 2, "one row, or the row pair of the Dest loop");
     using value_type = sfpi::vFloat;
+    static constexpr int arity = 1;
 
     static void init_op() { _init_reciprocal_<APPROXIMATION_MODE>(); }
 
@@ -86,33 +85,44 @@ struct SoftsignMath {
     }
 };
 
-/**
- * @brief Softsign of a Dest span in place, two rows per iteration (@ref SoftsignMath with ROWS == 2).
- *
- * @tparam ITERATIONS: Number of Dest rows to process; must be even.
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref init_softsign with the same APPROXIMATION_MODE before this.
- */
+/** @brief Math of op::Softsign on Dest and SrcS: one row per apply(). */
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::Softsign<APPROXIMATION_MODE>, LAYOUT> {
+    using type = SoftsignMath<APPROXIMATION_MODE, 1 /*ROWS*/>;
+};
+
+// Softsign of a Dest span in place, two rows per iteration (ITERATIONS even); call init_softsign<APPROXIMATION_MODE>.
 template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_softsign() {
     static_assert(ITERATIONS % 2 == 0, "calculate_softsign processes two rows per iteration");
     using Math = SoftsignMath<APPROXIMATION_MODE, 2 /*ROWS*/>;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const auto setup = math_setup<Math>();
     for (int d = 0; d < ITERATIONS / 2; d++) {
-        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg += 2;
     }
 }
-
-/** @brief SrcS softsign op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, bool APPROXIMATION_MODE = false, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using SoftsignSrcs =
-    SrcsUnary<SoftsignMath<APPROXIMATION_MODE, 1 /*ROWS*/>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 template <bool APPROXIMATION_MODE>
 void init_softsign() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
     SoftsignMath<APPROXIMATION_MODE, 1 /*ROWS*/>::init_op();
 }
+
+/** @brief Dest softsign op type: the row-pair loop of @ref calculate_softsign. */
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<SoftsignMath<APPROXIMATION_MODE, 1 /*ROWS*/>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<
+          SfpuDestOp<SoftsignMath<APPROXIMATION_MODE, 1 /*ROWS*/>, LAYOUT, ITERATIONS, TILE_SHAPE>,
+          1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { init_softsign<APPROXIMATION_MODE>(); }
+    static void calculate() { calculate_softsign<APPROXIMATION_MODE, ITERATIONS, LAYOUT>(); }
+};
 
 }  // namespace ckernel::sfpu

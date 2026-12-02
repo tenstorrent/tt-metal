@@ -4,12 +4,15 @@
 
 #pragma once
 
+#include <type_traits>
+
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_exp.h"
 #include "cmath_common.h"
 #include "ckernel_sfpu_polyval.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 
@@ -88,7 +91,7 @@ inline sfpi::vFloat calculate_i1_asymptotic_(const sfpi::vFloat abs_x, const sfp
 // Whether BF16 DEST runs the generated i1 kernel as one call over the whole tile.
 inline constexpr bool i1_bf16_whole_tile = false;
 
-/** @brief Modified Bessel I1 math policy, shared by Dest and SrcS. */
+/** @brief Modified Bessel I1 math policy, shared by Dest and SrcS; APPROXIMATION_MODE: no Newton step in 1/q. */
 template <bool APPROXIMATION_MODE>
 struct I1Math {
     using value_type = sfpi::vFloat;
@@ -150,12 +153,13 @@ struct I1Math {
     }
 };
 
-/**
- * @brief I1 of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref i1_init before this.
- */
+/** @brief Math of op::I1<APPROXIMATION_MODE> on Dest and SrcS. */
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::I1<APPROXIMATION_MODE>, LAYOUT> {
+    using type = I1Math<APPROXIMATION_MODE>;
+};
+
+// I1 of a Dest span in place; call i1_init with the same APPROXIMATION_MODE first. Own loop: not unrolled.
 template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = 8,
@@ -165,15 +169,26 @@ inline void calculate_i1() {
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
 #pragma GCC unroll 1
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<I1Math<APPROXIMATION_MODE>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        calculate_operands<I1Math<APPROXIMATION_MODE>, 1 /*ITERATIONS*/>(
+            math_setup<I1Math<APPROXIMATION_MODE>>(), Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
-/** @brief SrcS I1 op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, bool APPROXIMATION_MODE = false, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using I1Srcs = SrcsUnary<I1Math<APPROXIMATION_MODE>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest I1 op type: the loop of @ref calculate_i1, which is not unrolled. */
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<I1Math<APPROXIMATION_MODE>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<I1Math<APPROXIMATION_MODE>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
 
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { I1Math<APPROXIMATION_MODE>::init_op(); }
+    static void calculate() { calculate_i1<APPROXIMATION_MODE, ITERATIONS, true /*is_fp32_dest_acc_en*/, LAYOUT>(); }
+};
+
+// Reset the counters and program the reciprocal constant.
 template <bool APPROXIMATION_MODE>
 void i1_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();

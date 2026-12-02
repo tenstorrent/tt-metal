@@ -5,8 +5,10 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel_instr_params.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
@@ -17,18 +19,8 @@
 namespace ckernel {
 namespace sfpu {
 
-/**
- * @brief Int32 comparison math policy (signed), out = (in0 OP in1) ? 1 : 0, shared by Dest and SrcS.
- *
- * Ported from BH. The relational ops reduce to LT(X, Y) with optional operand swap and result inversion; eq/ne
- * test X ^ Y against zero:
- *   lt(A,B) = LT(A,B)           gt(A,B) = LT(B,A)
- *   ge(A,B) = NOT LT(A,B)       le(A,B) = NOT LT(B,A)
- *   ne(A,B) = (A ^ B) != 0      eq(A,B) = NOT ne(A,B)
- *
- * @tparam RELATIONAL_OP: SfpuType::lt, gt, le, ge, eq or ne.
- * @tparam SIGN_MAGNITUDE_FORMAT: Operands and result are sign-magnitude Int32; otherwise two's complement.
- */
+// Int32 comparison math policy (signed), out = (in0 OP in1) ? 1 : 0, shared by Dest and SrcS. The relational ops
+// reduce to LT(X, Y) with an operand swap (gt, le) and a result inversion (le, ge); ne tests X ^ Y, eq inverts it.
 template <SfpuType RELATIONAL_OP, bool SIGN_MAGNITUDE_FORMAT>
 struct BinaryCompIntMath {
     static_assert(
@@ -43,8 +35,7 @@ struct BinaryCompIntMath {
     static constexpr bool invert_result =
         (RELATIONAL_OP == SfpuType::le || RELATIONAL_OP == SfpuType::ge || RELATIONAL_OP == SfpuType::eq);
 
-    // The constant 1 that eq / ne and the inversion use, kept in a register across the rows; lt and gt leave it
-    // unset.
+    // The constant 1 that eq / ne and the inversion use, kept in a register across the rows; unset for lt and gt.
     struct Setup {
         sfpi::vInt one;
     };
@@ -110,13 +101,16 @@ struct BinaryCompIntMath {
     }
 };
 
-/**
- * @brief Int32 comparison over two Dest operand tiles into a result tile of 1 / 0.
- *
- * @tparam RELATIONAL_OP: SfpuType::lt, gt, le, ge, eq or ne.
- * @tparam SIGN_MAGNITUDE_FORMAT: Dest holds sign-magnitude Int32; the result is stored the same way.
- * @tparam TILE_SHAPE: Destination tile shape used to derive the operand stride.
- */
+/** @brief Math of op::BinaryCompInt on Dest and SrcS: I32 (two's complement) and SM32 (sign-magnitude). */
+template <SfpuType RELATIONAL_OP, sfpi::DataLayout LAYOUT>
+struct math_for<op::BinaryCompInt<RELATIONAL_OP>, LAYOUT> {
+    using type = std::conditional_t<
+        LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32,
+        BinaryCompIntMath<RELATIONAL_OP, LAYOUT == sfpi::DataLayout::SM32>,
+        NoMath>;
+};
+
+// Int32 comparison over two Dest tiles into a tile of 1 / 0; SIGN_MAGNITUDE_FORMAT: Dest holds sign-magnitude Int32.
 template <
     bool APPROXIMATION_MODE,
     int ITERATIONS,
@@ -127,10 +121,12 @@ inline void calculate_binary_comp_int32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
-    calculate_binary_operands<BinaryCompIntMath<RELATIONAL_OP, SIGN_MAGNITUDE_FORMAT>, ITERATIONS>(
+    using Math = BinaryCompIntMath<RELATIONAL_OP, SIGN_MAGNITUDE_FORMAT>;
+    calculate_operands<Math, ITERATIONS>(
+        math_setup<Math>(),
+        Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)},
         Operand{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)},
-        Operand{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)},
-        Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)});
+        Operand{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)});
     if constexpr (ITERATIONS == 1) {
         // The caller's face walk moves Dest with a raw instruction the compiler does not see: without this INCRWC
         // (no increment) it reuses the row stored here as the next call's load of the same address.
@@ -138,12 +134,31 @@ inline void calculate_binary_comp_int32(
     }
 }
 
-/** @brief SrcS Int32 comparison op type; I32 only, sign-magnitude as SrcS holds it. Sfpi only. */
-template <SfpuType RELATIONAL_OP, sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using BinaryCompIntSrcs = SrcsBinary<
-    BinaryCompIntMath<RELATIONAL_OP, true /*SIGN_MAGNITUDE_FORMAT*/>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest Int32 comparison op type: index-walked rows, see calculate_binary_comp_int32. */
+template <SfpuType RELATIONAL_OP, bool SIGN_MAGNITUDE_FORMAT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<
+    BinaryCompIntMath<RELATIONAL_OP, SIGN_MAGNITUDE_FORMAT>,
+    sfpi::DataLayout::I32,
+    ITERATIONS,
+    TILE_SHAPE>
+    : SfpuDestOpBase<
+          SfpuDestOp<
+              BinaryCompIntMath<RELATIONAL_OP, SIGN_MAGNITUDE_FORMAT>,
+              sfpi::DataLayout::I32,
+              ITERATIONS,
+              TILE_SHAPE>,
+          2 /*ARITY*/> {
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+    static void calculate(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        calculate_binary_comp_int32<
+            false /*APPROXIMATION_MODE*/,
+            ITERATIONS,
+            RELATIONAL_OP,
+            SIGN_MAGNITUDE_FORMAT,
+            TILE_SHAPE>(dst_index_in0, dst_index_in1, dst_index_out);
+    }
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

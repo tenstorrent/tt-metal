@@ -22,30 +22,27 @@ struct TypecastInt32ToFp32Math {
     }
 };
 
-// Calculates Typecast for number of rows of output SFPU ops (Quasar = 2 rows)
-inline void _calculate_typecast_int32_to_fp32_rows() {
-    using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
-    using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::F32, sfpi::vFloat>>;
-    calculate_unary_operands<TypecastInt32ToFp32Math, 1 /*ITERATIONS*/>(Input{}, Output{});
-}
+/** @brief Math of op::TypecastInt32ToFp32 on Dest and SrcS: a sign-magnitude Int32 (SM32) in, F32 out. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::TypecastInt32ToFp32, LAYOUT> {
+    using type = std::conditional_t<LAYOUT == sfpi::DataLayout::SM32, TypecastInt32ToFp32Math, NoMath>;
+    static constexpr sfpi::DataLayout out_layout = sfpi::DataLayout::F32;
+};
 
+// Cast a Dest span in place from sign-magnitude Int32 to Float32.
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_typecast_int32_to_fp32_() {
+    // Own loop, not SfpuDestOp: ckernel_sfpu_dest.h reaches this header (through tt-llk's ckernel_sfpu.h) before it
+    // declares SfpuDestOp.
+    using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
+    using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::F32, sfpi::vFloat>>;
+    const auto setup = math_setup<TypecastInt32ToFp32Math>();
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        _calculate_typecast_int32_to_fp32_rows();
-        // increments by 2 rows
+        calculate_operands<TypecastInt32ToFp32Math, 1 /*ITERATIONS*/>(setup, Output{}, Input{});
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS Int32 -> Float32 typecast op type: I32 slice in, F32 slice out; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using TypecastInt32ToFp32Srcs = SrcsUnary<
-    TypecastInt32ToFp32Math,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>(),
-    sfpi::DataLayout::F32>;
 
 }  // namespace sfpu
 }  // namespace ckernel

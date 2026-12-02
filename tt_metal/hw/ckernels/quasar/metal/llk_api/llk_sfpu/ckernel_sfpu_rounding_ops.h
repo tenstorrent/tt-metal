@@ -10,6 +10,7 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
@@ -19,14 +20,7 @@
 namespace ckernel {
 namespace sfpu {
 
-/**
- * @brief Truncation (toward zero) math policy, by masking the fractional mantissa bits; shared by Dest and SrcS.
- *
- * Lane outcomes (same as Blackhole):
- *   exp < 0  (|x| < 1, including ±0 and subnormals): keep sign bit only → ±0
- *   0 ≤ exp ≤ 23: shift 0xffffffff left by (23 − exp) to drop fractional mantissa bits
- *   exp > 23 (already integral, inf, nan): keep all bits
- */
+/** @brief Truncation (toward zero) math policy, by masking the fractional mantissa bits; shared by Dest and SrcS. */
 struct TruncMath {
     using value_type = sfpi::vFloat;
 
@@ -37,6 +31,7 @@ struct TruncMath {
 
     sfpi_inline static Setup setup() { return {23}; }
 
+    // exp < 0 keeps the sign bit only; 0 <= exp <= 23 drops the 23 - exp fractional bits; exp > 23 keeps all bits.
     sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat val) {
         sfpi::vUInt mask = 0x80000000u;
         sfpi::vInt exp = sfpi::exexp(val);
@@ -54,10 +49,7 @@ struct TruncMath {
     }
 };
 
-/**
- * @brief Floor math policy, shared by Dest and SrcS: trunc, then trunc−1 on lanes where val < trunc (negative
- *        non-integers).
- */
+/** @brief Floor math policy, shared by Dest and SrcS: trunc, then trunc - 1 on lanes where val < trunc. */
 struct FloorMath {
     using value_type = sfpi::vFloat;
     using Setup = TruncMath::Setup;
@@ -72,10 +64,7 @@ struct FloorMath {
     }
 };
 
-/**
- * @brief Ceil math policy, shared by Dest and SrcS: trunc, then trunc+1 on lanes where val > trunc (positive
- *        non-integers).
- */
+/** @brief Ceil math policy, shared by Dest and SrcS: trunc, then trunc + 1 on lanes where val > trunc. */
 struct CeilMath {
     using value_type = sfpi::vFloat;
     using Setup = TruncMath::Setup;
@@ -103,9 +92,7 @@ struct FracMath {
 };
 
 // The bodies for callers that wrap them in their own sfpi code (rdiv, binary fmod, binary remainder): each
-// call creates its own constant.
-//
-// LOAD_K23: accepted and ignored.
+// call creates its own constant. LOAD_K23: accepted and ignored.
 template <bool LOAD_K23 = true>
 sfpi_inline sfpi::vFloat _trunc_body_(sfpi::vFloat val) {
     return TruncMath::apply(TruncMath::setup(), val);
@@ -114,11 +101,6 @@ sfpi_inline sfpi::vFloat _trunc_body_(sfpi::vFloat val) {
 template <bool LOAD_K23 = true>
 sfpi_inline sfpi::vFloat _floor_body_(sfpi::vFloat val) {
     return FloorMath::apply(FloorMath::setup(), val);
-}
-
-template <bool LOAD_K23 = true>
-sfpi_inline sfpi::vFloat _ceil_body_(sfpi::vFloat val) {
-    return CeilMath::apply(CeilMath::setup(), val);
 }
 
 // Round-to-nearest-even for |x| < 2^23 via the 2^23 magic add; larger magnitudes are already
@@ -142,97 +124,65 @@ inline constexpr std::array<float, 84> PRECOMPUTED_POW10_TABLE = {
     1e25F,  1e26F,  1e27F,  1e28F,  1e29F,  1e30F,  1e31F,  1e32F,  1e33F,  1e34F,  1e35F,  1e36F,  1e37F,  1e38F,
 };
 
-/**
- * @brief Floor of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- */
+/** @brief Math of op::Floor on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Floor, LAYOUT> {
+    using type = FloorMath;
+};
+
+// Floor of a Dest span in place.
 template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void _calculate_floor_() {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const auto setup = math_setup<FloorMath>();
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<FloorMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<FloorMath, LAYOUT, ITERATIONS>::calculate();
 }
 
-/** @brief SrcS floor op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using FloorSrcs = SrcsUnary<FloorMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Math of op::Ceil on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Ceil, LAYOUT> {
+    using type = CeilMath;
+};
 
-/**
- * @brief Ceil of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- */
+// Ceil of a Dest span in place.
 template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void _calculate_ceil_() {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const auto setup = math_setup<CeilMath>();
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<CeilMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<CeilMath, LAYOUT, ITERATIONS>::calculate();
 }
 
-/** @brief SrcS ceil op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using CeilSrcs = SrcsUnary<CeilMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Math of op::Trunc on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Trunc, LAYOUT> {
+    using type = TruncMath;
+};
 
-/**
- * @brief Truncation (toward zero) of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- */
+// Trunc of a Dest span in place.
 template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void _calculate_trunc_() {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const auto setup = math_setup<TruncMath>();
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<TruncMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<TruncMath, LAYOUT, ITERATIONS>::calculate();
 }
 
-/** @brief SrcS trunc op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using TruncSrcs = SrcsUnary<TruncMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Math of op::Frac on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Frac, LAYOUT> {
+    using type = FracMath;
+};
 
-/**
- * @brief Fractional part (x − trunc(x)) of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- */
+// Frac of a Dest span in place.
 template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void _calculate_frac_() {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const auto setup = math_setup<FracMath>();
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<FracMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<FracMath, LAYOUT, ITERATIONS>::calculate();
 }
-
-/** @brief SrcS frac op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using FracSrcs = SrcsUnary<FracMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 /** @brief Round-to-decimals math policy: scale by 10^decimals, round-even, scale back; shared by Dest and SrcS. */
 struct RoundMath {
@@ -264,33 +214,20 @@ struct RoundMath {
     }
 };
 
-/**
- * @brief Round a Dest span to a number of decimals, in place.
- *
- * Template name APPROXIMATION_MODE (BH used APPROXIMATE) so the compute-API pack (APPROX, ITERATIONS)
- * matches other unaries.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param decimals: number of decimal places to round to.
- */
+/** @brief Math of op::Round on Dest and SrcS; value: the number of decimals. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Round, LAYOUT> {
+    using type = RoundMath;
+};
+
+// Round a Dest span to a number of decimals, in place.
 template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void _calculate_round_(const int decimals) {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const auto setup = math_setup<RoundMath>(decimals);
-
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<RoundMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<RoundMath, LAYOUT, ITERATIONS>::calculate(decimals);
 }
-
-/** @brief SrcS round-to-decimals op type, run(num_tiles, decimals); Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using RoundSrcs = SrcsUnary<RoundMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // Stochastic FP32 → BF16 narrow. Matches the Blackhole compute-API signature.
 template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>

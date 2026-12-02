@@ -13,6 +13,7 @@
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_conversions.h"
 #include "ckernel_sfpu_converter.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_polyval.h"
 #include "ckernel_sfpu_srcs.h"
@@ -20,35 +21,11 @@
 namespace ckernel {
 namespace sfpu {
 
-/**
- * @brief Computes base raised to the power of pow (base**pow)
- *
- * This function implements binary exponentiation using a polynomial approximation algorithm
- * based on "Simple Multiple Precision Algorithms for Exponential Functions [Tips & Tricks]"
- * by Moroz et al. 2022 (https://doi.org/10.1109/MSP.2022.3157460).
- * More specifically, it is the implementation of the `exp_21f` algorithm described in Section 5
- *
- * @param base The base value (sfpi::vFloat vector), can be any floating point number
- * @param pow The exponent/power value (sfpi::vFloat vector), can be any floating point number
- * @tparam IS_POSITIVE_EXPONENT If true, assumes exponent >= 0 (zero base maps to 0 rather than NaN)
- *
- * @return sfpi::vFloat Result of base**pow
- *
- * Special Cases:
- * - base = 0, pow > 0: Returns 0
- * - base = 0, pow < 0: Returns NaN (undefined)
- * - base < 0, pow = integer: Returns proper signed result (negative if odd power)
- * - base < 0, pow = non-integer: Returns NaN (complex result)
- * - Overflow/underflow: Clamped to appropriate limits
- *
- * @note This function assumes that the programmable constants are set to the following values:
- * - vConstFloatPrgm0 = 1.4426950408889634f;
- * - vConstFloatPrgm1 = -127.0f;
- * - vConstFloatPrgm2 = std::numeric_limits<float>::quiet_NaN();
- *
- * @see Moroz et al. 2022 - "Simple Multiple Precision Algorithms for Exponential Functions"
- *      ( https://doi.org/10.1109/MSP.2022.3157460 )
- */
+// base ** pow by the exp_21f algorithm of Moroz et al. 2022, "Simple Multiple Precision Algorithms for Exponential
+// Functions", Section 5 (https://doi.org/10.1109/MSP.2022.3157460); the result is rounded to bf16.
+// 0 ** pow is 0 for pow > 0 and NaN for pow < 0 (IS_POSITIVE_EXPONENT says which the caller has); a negative base gives
+// a signed result for an integer pow and NaN otherwise. Reads vConstFloatPrgm0 = 1 / ln(2), vConstFloatPrgm1 = -127,
+// vConstFloatPrgm2 = NaN (UnaryPowerMath::init_op).
 template <bool IS_POSITIVE_EXPONENT>
 sfpi_inline sfpi::vFloat _sfpu_unary_power_21f_(sfpi::vFloat base, sfpi::vFloat pow) {
     // The algorithm works in two steps:
@@ -108,8 +85,9 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_21f_(sfpi::vFloat base, sfpi::vFloat 
     // Compute formula in Horner form
     sfpi::vFloat d1 = sfpi::vFloat(0.40196114e-7);
     sfpi::vFloat d2 =
-        sfpi::convert<sfpi::vFloat>(sfpi::as<vSMag>(sfpi::vInt(0xf94ee7) + zif), sfpi::RoundMode::Nearest);
-    sfpi::vFloat d3 = sfpi::convert<sfpi::vFloat>(sfpi::as<vSMag>(sfpi::vInt(0x560e) + zif), sfpi::RoundMode::Nearest);
+        sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vSMag>(sfpi::vInt(0xf94ee7) + zif), sfpi::RoundMode::Nearest);
+    sfpi::vFloat d3 =
+        sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vSMag>(sfpi::vInt(0x560e) + zif), sfpi::RoundMode::Nearest);
 
     d2 = d1 * d2;
     zif = _float_to_int32_positive_(d2 * d3);
@@ -160,35 +138,6 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_21f_(sfpi::vFloat base, sfpi::vFloat 
     y = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
 
     return y;
-}
-
-sfpi_inline sfpi::vFloat _sfpu_pow2_f32_accurate_(sfpi::vFloat z) {
-    // Handle underflow
-    z = sfpi::max(z, -0x7e.ffff8p0f);
-
-    sfpi::vInt k_int;
-    sfpi::vFloat k = _sfpu_round_to_nearest_int32_(z, k_int);
-
-    // Compute val = z * ln(2), then r = val - k*ln(2) in extended precision.
-    constexpr float LN2 = 0.693147180559945309f;
-    constexpr float LN2_HI = -0.6931152343750000f;
-    constexpr float LN2_LO = -3.19461832987e-05f;
-
-    sfpi::vFloat val = z * LN2;
-    sfpi::vFloat r_hi = k * LN2_HI + val;
-    sfpi::vFloat r = k * LN2_LO + r_hi;
-
-    // Quasar: plain Horner as on Blackhole; the even/odd split needs more LRegs than this path has.
-    sfpi::vFloat p = PolynomialEvaluator::eval<PolynomialEvaluator::NoSplit>(
-        r, 1.0f, 1.0f, 0.5f, 1.0f / 6.0f, 1.0f / 24.0f, 1.0f / 120.0f, 1.0f / 720.0f, 1.0f / 5040.0f);
-
-    sfpi::vFloat result = sfpi::setexp(p, sfpi::exexp(p, sfpi::ExponentMode::Biased) + k_int);
-
-    // Handle overflow
-    v_if(z >= 128.0f) { result = std::numeric_limits<float>::infinity(); }
-    v_endif;
-
-    return result;
 }
 
 // Computes 2**(z_hi + z_lo) where the argument is supplied as an unevaluated sum
@@ -346,17 +295,13 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_61f_updated_(const sfpi::vFloat& base
     return y;
 }
 
-/** @brief The exponent unary power keeps in a register across the rows. */
+// The exponent unary power keeps in a register across the rows.
 struct UnaryPowerSetup {
     sfpi::vFloat pow;
 };
 
-/**
- * @brief Unary power math policy, out = base ** pow for a scalar exponent, shared by Dest and SrcS.
- *
- * @tparam IS_FP32: 32-bit register: the 61f algorithm. A 16-bit one takes 21f, which rounds its result to bf16.
- * @tparam IS_POSITIVE_EXPONENT: the exponent is >= 0; it must match the sign of the exponent given to setup().
- */
+// Unary power math policy, out = base ** pow for a scalar exponent, shared by Dest and SrcS. IS_FP32: 32-bit register,
+// the 61f algorithm; a 16-bit one takes 21f. IS_POSITIVE_EXPONENT must match the sign of the exponent given to setup().
 template <bool IS_FP32, bool IS_POSITIVE_EXPONENT>
 struct UnaryPowerMath {
     using value_type = sfpi::vFloat;
@@ -382,63 +327,67 @@ struct UnaryPowerMath {
     }
 };
 
-template <int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
-inline void _sfpu_unary_power_bf16_(const std::uint32_t exponent) {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    // Convert exponent to float
-    const float pow_scalar = Converter::as_float(exponent);
-    const auto setup = math_setup<UnaryPowerMath<false /*IS_FP32*/, true /*IS_POSITIVE_EXPONENT*/>>(exponent);
+/** @brief Math of op::UnaryPower<IS_POSITIVE_EXPONENT> on Dest and SrcS; value: the exponent as an fp32 bit pattern. */
+template <bool IS_POSITIVE_EXPONENT, sfpi::DataLayout LAYOUT>
+struct math_for<op::UnaryPower<IS_POSITIVE_EXPONENT>, LAYOUT> {
+    using type = UnaryPowerMath<LAYOUT == sfpi::DataLayout::F32, IS_POSITIVE_EXPONENT>;
+};
 
-    if (pow_scalar >= 0.0f) {
-#pragma GCC unroll 8
-        for (int d = 0; d < ITERATIONS; d++) {
-            calculate_unary_operands<UnaryPowerMath<false, true>, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-            sfpi::dst_reg++;
-        }
-    } else {
-#pragma GCC unroll 8
-        for (int d = 0; d < ITERATIONS; d++) {
-            calculate_unary_operands<UnaryPowerMath<false, false>, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-            sfpi::dst_reg++;
-        }
-    }
-}
-
-template <int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
-inline void _sfpu_unary_power_fp32_(const std::uint32_t exponent) {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    // Convert exponent to float
-    const float pow_scalar = Converter::as_float(exponent);
-    const auto setup = math_setup<UnaryPowerMath<true /*IS_FP32*/, true /*IS_POSITIVE_EXPONENT*/>>(exponent);
-
-    if (pow_scalar >= 0.0f) {
-#pragma GCC unroll 8
-        for (int d = 0; d < ITERATIONS; d++) {
-            calculate_unary_operands<UnaryPowerMath<true, true>, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-            sfpi::dst_reg++;
-        }
-    } else {
-#pragma GCC unroll 8
-        for (int d = 0; d < ITERATIONS; d++) {
-            calculate_unary_operands<UnaryPowerMath<true, false>, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-            sfpi::dst_reg++;
-        }
-    }
-}
-
+// Programs ADDR_MOD_6: the second store of a row pair of calculate_unary_power_iterative advances Dest past both rows.
 inline void power_init() {
-    // calculate_unary_power_iterative's second store of a row pair advances Dest past both rows.
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2 * ckernel::math::SFP_ROWS}}.set(ADDR_MOD_6);
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
 }
 
-/**
- * @brief Compute power operation
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param exponent The exponent as IEEE 754 float bits (reinterpreted as uint32_t)
- * @note Call @ref sfpu_unary_pow_init before this. The sign of the exponent picks the path at run time.
- */
+// 16-bit Dest loop of calculate_unary_power. Own loops, not SfpuDestOp: one setup serves both signs of the exponent.
+template <int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void _sfpu_unary_power_bf16_(const std::uint32_t exponent) {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    using PositiveMath = UnaryPowerMath<false /*IS_FP32*/, true /*IS_POSITIVE_EXPONENT*/>;
+    using NegativeMath = UnaryPowerMath<false /*IS_FP32*/, false /*IS_POSITIVE_EXPONENT*/>;
+    const float pow_scalar = Converter::as_float(exponent);
+    const auto setup = math_setup<PositiveMath>(exponent);
+
+    if (pow_scalar >= 0.0f) {
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<PositiveMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+            sfpi::dst_reg++;
+        }
+    } else {
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<NegativeMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+            sfpi::dst_reg++;
+        }
+    }
+}
+
+// 32-bit Dest loop of calculate_unary_power. Own loops, not SfpuDestOp: one setup serves both signs of the exponent.
+template <int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void _sfpu_unary_power_fp32_(const std::uint32_t exponent) {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    using PositiveMath = UnaryPowerMath<true /*IS_FP32*/, true /*IS_POSITIVE_EXPONENT*/>;
+    using NegativeMath = UnaryPowerMath<true /*IS_FP32*/, false /*IS_POSITIVE_EXPONENT*/>;
+    const float pow_scalar = Converter::as_float(exponent);
+    const auto setup = math_setup<PositiveMath>(exponent);
+
+    if (pow_scalar >= 0.0f) {
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<PositiveMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+            sfpi::dst_reg++;
+        }
+    } else {
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<NegativeMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+            sfpi::dst_reg++;
+        }
+    }
+}
+
+// base ** exponent over a Dest span, in place; exponent is an fp32 bit pattern. Call sfpu_unary_pow_init first.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
@@ -452,31 +401,14 @@ inline void calculate_unary_power(const std::uint32_t exponent) {
     }
 }
 
-/**
- * @brief SrcS unary power op type, run(num_tiles, exponent) with the exponent as an fp32 bit pattern; Sfpi only.
- *
- * @tparam IS_POSITIVE_EXPONENT: the exponent is >= 0. A caller with a run-time exponent picks the op type by its sign.
- */
-template <sfpi::DataLayout LAYOUT, bool IS_POSITIVE_EXPONENT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using UnaryPowerSrcs = SrcsUnary<
-    UnaryPowerMath<SrcsLayout<LAYOUT>::is_32bit, IS_POSITIVE_EXPONENT>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
-
-/**
- * @brief Iterative power math policy, out = x ** exponent for a non-negative integer exponent, shared by Dest and
- *        SrcS: binary exponentiation, walked on the RISC-V side.
- *
- * @tparam ROWS: Rows one apply() covers, 1 or 2. A row pair walks both rows together, so each row's multiply covers
- *         the other's latency, and only its second store may advance Dest: the Dest loop. A row pair takes
- *         exponent >= 1.
- * @note apply() has both forms. The row loop calls the operand form; for one row it stores the value form, where
- *       x^0 and the walk return into the same store.
- */
+// Iterative power math policy, out = x ** exponent for a non-negative integer exponent, shared by Dest and SrcS:
+// binary exponentiation, walked on the RISC-V side. ROWS = 2 is the row pair of the Dest loop (exponent >= 1): both
+// rows walk together, so each row's multiply covers the other's latency, and only the second store may advance Dest.
 template <int ROWS>
 struct UnaryPowerIterativeMath {
     static_assert(ROWS == 1 || ROWS == 2, "one row, or the row pair of the Dest loop");
     using value_type = sfpi::vFloat;
+    static constexpr int arity = 1;
 
     // Scalars that steer the walk; no register holds them.
     struct Setup {
@@ -494,6 +426,7 @@ struct UnaryPowerIterativeMath {
         }
     }
 
+    // Value form, one row: x^0 and the walk return into the same store.
     sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat in) {
         // x^0 == 1 for every input
         if (setup.exponent == 0) {
@@ -513,6 +446,7 @@ struct UnaryPowerIterativeMath {
         return result;
     }
 
+    // Operand form, what the row loop calls.
     template <typename Input, typename Output>
     sfpi_inline static void apply(const Setup& setup, const Input& input, const Output& output, const int index) {
         if constexpr (ROWS == 2) {
@@ -540,16 +474,14 @@ struct UnaryPowerIterativeMath {
     }
 };
 
-/**
- * @brief Compute power operation using iterative approach
- *
- * @tparam APPROXIMATION_MODE Unused; the result is exact repeated multiplication in both modes.
- * @tparam ITERATIONS Number of Dest rows to process; must be even, since rows are processed in pairs.
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param exponent Non-negative integer exponent value
- * @note Call @ref power_init after any other SFPU init that writes ADDR_MOD_6; the row pairs advance Dest
- *       through it.
- */
+/** @brief Math of op::UnaryPowerIterative on Dest and SrcS; value: the non-negative integer exponent. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::UnaryPowerIterative, LAYOUT> {
+    using type = UnaryPowerIterativeMath<1 /*ROWS*/>;
+};
+
+// x ** exponent over a Dest span, in place, two rows per step (ITERATIONS even), for a non-negative integer exponent.
+// Call power_init after any other SFPU init that writes ADDR_MOD_6: the row pairs advance Dest through it.
 template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_unary_power_iterative(const std::uint32_t exponent) {
     static_assert(ITERATIONS % 2 == 0, "rows are processed in pairs");
@@ -566,34 +498,43 @@ inline void calculate_unary_power_iterative(const std::uint32_t exponent) {
     // Iterative approach for positive integer exponents
     using Math = UnaryPowerIterativeMath<2 /*ROWS*/>;
     using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    // ADDR_MOD_6 (power_init) advances Dest by the row pair on its last store, in place of a dst_reg += 2.
     using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
     const auto setup = math_setup<Math>(exponent);
     if (__builtin_constant_p(exponent)) {
         // A constant exponent folds the walk to straight-line multiplies, which sfpi records into replay.
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d += 2) {
-            calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Input{}, Output{});
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Output{}, Input{});
         }
     } else if (exponent == 1) {
         // x^1 has no walk; the literal 1 keeps that true whenever the compiler resolves the test above.
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d += 2) {
-            calculate_unary_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(1), Input{}, Output{});
+            calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(1), Output{}, Input{});
         }
     } else {
         // Runtime exponent: keep the row loop rolled so the bit walk is emitted once, not per row.
 #pragma GCC unroll 1
         for (int d = 0; d < ITERATIONS; d += 2) {
-            calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Input{}, Output{});
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Output{}, Input{});
         }
     }
 }
 
-/** @brief SrcS iterative power op type, run(num_tiles, exponent) with a non-negative integer exponent; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using UnaryPowerIterativeSrcs =
-    SrcsUnary<UnaryPowerIterativeMath<1 /*ROWS*/>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest iterative power op type: the ADDR_MOD_6 row-pair loop, see @ref calculate_unary_power_iterative. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<UnaryPowerIterativeMath<1 /*ROWS*/>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<UnaryPowerIterativeMath<1 /*ROWS*/>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { power_init(); }
+    static void calculate(const std::uint32_t exponent) {
+        calculate_unary_power_iterative<false /*APPROXIMATION_MODE*/, ITERATIONS, LAYOUT>(exponent);
+    }
+};
 
 inline void sfpu_unary_pow_init() {
     // The constants do not depend on the register width or on the sign of the exponent.

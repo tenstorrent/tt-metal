@@ -5,11 +5,13 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "cmath_common.h"
 #include "ckernel_sfpu_converter.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 #include "sfpi.h"
@@ -17,23 +19,20 @@
 namespace ckernel {
 namespace sfpu {
 
+// Program ADDR_MOD_6 and reset the counters; call before calculate_heaviside.
 inline void heaviside_init() {
     // calculate_heaviside's last store steps Dest by one SFPU pass through ADDR_MOD_6.
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = ckernel::math::SFP_ROWS}}.set(ADDR_MOD_6);
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
 }
 
-/**
- * @brief Heaviside math policy, shared by Dest and SrcS: `value` at v == 0 (either zero), 0.0 for a set sign bit,
- *        1.0 otherwise.
- *
- * The sign is read from the raw bits, so infinities, denormals and NaN dispatch on their sign bit
- * like any other non-zero input.
- *
- * @note apply() is the operand form: it stores 1.0 to every lane, then 0.0 and `value` under their conditions.
- */
+// Heaviside math policy, shared by Dest and SrcS: `value` at v == 0 (either zero), 0.0 for a set sign bit, 1.0
+// otherwise. The sign is read from the raw bits, so infinities, denormals and NaN dispatch on their sign bit like
+// any other non-zero input. apply() is the operand form: it stores 1.0 to every lane, then 0.0 and `value` under
+// their conditions.
 struct HeavisideMath {
     using value_type = sfpi::vFloat;
+    static constexpr int arity = 1;
 
     // `value` and -0.0, kept in registers across the rows.
     struct Setup {
@@ -58,17 +57,14 @@ struct HeavisideMath {
     }
 };
 
-/**
- * @brief heaviside(v) = `value` at v == 0 (either zero), 0.0 for a set sign bit, 1.0 otherwise, of a Dest span
- *        in place.
- *
- * @tparam APPROXIMATION_MODE: Unused; the kernel is exact in both modes.
- * @tparam ITERATIONS: Number of SFPU passes (two Dest rows each) to process.
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param value: The value returned at v == 0, as fp32 bits.
- * @note Call @ref heaviside_init first: the last store advances Dest through the ADDR_MOD_6 it
- *       programs ({dest.incr = SFP_ROWS}); nothing may rewrite it in between.
- */
+/** @brief Math of op::Heaviside on Dest and SrcS; value: the result at v == 0 as an fp32 bit pattern. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Heaviside, LAYOUT> {
+    using type = HeavisideMath;
+};
+
+// Heaviside of a Dest span in place; value is the result at v == 0, as fp32 bits. Call heaviside_init first: the
+// last store advances Dest through the ADDR_MOD_6 it programs ({dest.incr = SFP_ROWS}).
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_heaviside(const std::uint32_t value) {
     using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
@@ -78,13 +74,24 @@ inline void calculate_heaviside(const std::uint32_t value) {
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<HeavisideMath, 1 /*ITERATIONS*/>(setup, Input{}, Output{});
+        calculate_operands<HeavisideMath, 1 /*ITERATIONS*/>(setup, Output{}, Input{});
     }
 }
 
-/** @brief SrcS heaviside op type, run(num_tiles, value) with the value at zero as fp32 bits; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using HeavisideSrcs = SrcsUnary<HeavisideMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest heaviside op type: the ADDR_MOD_6 loop, see @ref calculate_heaviside. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<HeavisideMath, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<HeavisideMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { heaviside_init(); }
+    static void calculate(const std::uint32_t value) {
+        calculate_heaviside<false /*APPROXIMATION_MODE*/, ITERATIONS, LAYOUT>(value);
+    }
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

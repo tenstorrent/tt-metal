@@ -67,7 +67,7 @@ constexpr std::uint32_t EDGE_MASK_FACE_ROW0_ROW8_MASK_1 = 0x00010001; // apply m
 namespace
 {
 // L1 outputs for Float16 / Float16_b pack input.
-inline bool is_quasar_pack_f16_src_l1_dst_supported(const DataFormat dst)
+constexpr bool is_quasar_pack_f16_src_l1_dst_supported(const DataFormat dst)
 {
     switch (dst)
     {
@@ -90,7 +90,7 @@ inline bool is_quasar_pack_f16_src_l1_dst_supported(const DataFormat dst)
 }
 
 // L1 outputs allowed for Float32 pack input (Quasar Packer Gasket table).
-inline bool is_quasar_pack_f32_src_l1_dst_supported(const DataFormat dst)
+constexpr bool is_quasar_pack_f32_src_l1_dst_supported(const DataFormat dst)
 {
     return dst == DataFormat::Float32 || dst == DataFormat::Tf32 || is_quasar_pack_f16_src_l1_dst_supported(dst);
 }
@@ -105,7 +105,7 @@ inline bool is_quasar_pack_f32_src_l1_dst_supported(const DataFormat dst)
  *
  * Rules follow the Quasar Packer Format Conversions table (gasket outside TDMA).
  */
-__attribute__((noinline, optimize("no-jump-tables"))) inline bool is_quasar_pack_reconfig_pair_supported(
+__attribute__((noinline, optimize("no-jump-tables"))) constexpr bool is_quasar_pack_reconfig_pair_supported(
     const std::uint32_t pack_src_format, const std::uint32_t pack_dst_format)
 {
     const DataFormat src = static_cast<DataFormat>(pack_src_format);

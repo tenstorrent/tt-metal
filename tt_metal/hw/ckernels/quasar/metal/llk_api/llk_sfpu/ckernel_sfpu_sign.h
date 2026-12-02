@@ -5,9 +5,11 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_dest.h"
 #include "cmath_common.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_operand.h"
@@ -35,24 +37,35 @@ struct SignMath {
     }
 };
 
-/**
- * @brief Sign of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- */
+/** @brief Math of op::Sign on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Sign, LAYOUT> {
+    using type = SignMath;
+};
+
+// Sign of a Dest span in place; the argument is unused. Not unrolled.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_sign(const std::uint32_t /*exponent_size_8*/) {
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const auto setup = math_setup<SignMath>();
 #pragma GCC unroll 0
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<SignMath, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        calculate_operands<SignMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
-/** @brief SrcS sign op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using SignSrcs = SrcsUnary<SignMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest sign op type: the loop of @ref calculate_sign, not unrolled. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<SignMath, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<SignMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void calculate() { calculate_sign<false /*APPROXIMATION_MODE*/, ITERATIONS, LAYOUT>(0); }
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

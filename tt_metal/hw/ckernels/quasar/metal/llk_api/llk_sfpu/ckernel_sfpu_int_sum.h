@@ -66,28 +66,21 @@ inline void sum_int_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
 }
 
-// Quasar builds with -Werror=unused-parameter; dst_offset is unused (the next tile is always read).
-// The math is the Int32 ADD of ckernel_sfpu_add.h on two's-complement operands.
+// Int32 add of the Dest tile and the tile after it, in place, with the Int32 math of op::Add (ckernel_sfpu_add.h); on
+// SrcS that op is srcs_op_t<op::Add<>, I32>. dst_offset is unused: the next tile is always read.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void add_int([[maybe_unused]] const std::uint32_t dst_offset) {
+    using Math = AddIntMath<false /*SIGN_MAGNITUDE_FORMAT*/>;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
     // In place on the first tile; the next tile is 32 SFPI steps further in Dest.
     const Operand in0{0};
     const Operand in1{32};
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_binary_operands<AddIntMath<false /*SIGN_MAGNITUDE_FORMAT*/>, 1 /*ITERATIONS*/>(in0, in1, in0);
+        calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), in0, in0, in1);
         dst_reg++;
     }
 }
-
-/**
- * @brief SrcS op type of add_int: Int32 ADD, the op type @ref AddSrcs is for I32; SrcS holds sign-magnitude Int32.
- *        Sfpi only.
- */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using IntSumAddSrcs =
-    SrcsBinary<AddIntMath<true /*SIGN_MAGNITUDE_FORMAT*/>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 }  // namespace sfpu
 }  // namespace ckernel

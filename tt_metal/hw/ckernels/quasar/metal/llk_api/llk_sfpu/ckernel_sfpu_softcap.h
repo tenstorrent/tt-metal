@@ -5,10 +5,12 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "cmath_common.h"
 #include "ckernel_sfpu_tanh.h"
 #include "ckernel_sfpu_converter.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 
@@ -62,14 +64,14 @@ inline void softcap_init() {
     SoftcapMath<true /*IS_FP32*/>::init_op();
 }
 
-/**
- * @brief Softcap of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param param0: beta as an fp32 bit pattern.
- * @param param1: 1 / beta as an fp32 bit pattern.
- * @note Call @ref softcap_init before this.
- */
+/** @brief Math of op::Softcap on Dest and SrcS; values: beta, 1 / beta as fp32 bit patterns. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Softcap, LAYOUT> {
+    using type = SoftcapMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Softcap of a Dest span in place; param0 / param1: beta and 1 / beta as fp32 bit patterns. Call softcap_init first.
+// Own loop: the shared Dest loop would unroll the row.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en = false,
@@ -81,14 +83,24 @@ inline void calculate_softcap(std::uint32_t param0, std::uint32_t param1) {
     const auto setup = math_setup<Math>(param0, param1);
 
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
-/** @brief SrcS softcap op type, run(num_tiles, beta, 1 / beta) as fp32 bit patterns; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using SoftcapSrcs =
-    SrcsUnary<SoftcapMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest softcap op type: the loop of @ref calculate_softcap, not unrolled. */
+template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<SoftcapMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<SoftcapMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { softcap_init(); }
+    static void calculate(const std::uint32_t param0, const std::uint32_t param1) {
+        calculate_softcap<false /*APPROXIMATION_MODE*/, IS_FP32, ITERATIONS, LAYOUT>(param0, param1);
+    }
+};
 
 }  // namespace ckernel::sfpu

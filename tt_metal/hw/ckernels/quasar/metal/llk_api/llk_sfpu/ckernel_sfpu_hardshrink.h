@@ -5,21 +5,20 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel_addrmod.h"
 #include "cmath_common.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_converter.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
-/**
- * @brief Programs ADDR_MOD_6 = {dest.incr = 2 * SFP_ROWS}, two sfpi rows per body of @ref calculate_hardshrink.
- *
- * @note ADDR_MOD_6 is shared: call this after any other init that programs it.
- */
+// Programs ADDR_MOD_6 = {dest.incr = 2 * SFP_ROWS}, two sfpi rows per body of calculate_hardshrink. ADDR_MOD_6 is
+// shared: call this after any other init that programs it.
 inline void hardshrink_init() {
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2 * ckernel::math::SFP_ROWS}}.set(ADDR_MOD_6);
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
@@ -30,19 +29,15 @@ inline constexpr std::uint32_t hardshrink_bf16_param0_bits = 0x3f000000u;
 // Whether BF16 DEST runs the generated hardshrink kernel as one call over the whole tile.
 inline constexpr bool hardshrink_bf16_whole_tile = false;
 
-/**
- * @brief Hardshrink math policy, out = x if |x| > lambda, else 0; shared by Dest and SrcS.
- *
- * @tparam IN_PLACE: The output operand is the input operand: the lanes above lambda already hold x and are not
- *         stored. False stores x to every lane first.
- * @tparam ROWS: Rows one apply() covers, 1 or 2. A row pair is loaded before its first compare and only its
- *         second store may advance Dest: the in-place Dest loop.
- * @note apply() is the operand form: 0 is stored under the condition.
- */
+// Hardshrink math policy, out = x if |x| > lambda, else 0; shared by Dest and SrcS. IN_PLACE: the output operand is
+// the input operand, so the lanes above lambda already hold x and are not stored; false stores x to every lane
+// first. ROWS: rows one apply() covers, 1 or 2; a row pair (the in-place Dest loop) is loaded before its first
+// compare and only its second store may advance Dest. apply() is the operand form: 0 is stored under the condition.
 template <bool IN_PLACE, int ROWS>
 struct HardshrinkMath {
     static_assert(ROWS == 1 || (ROWS == 2 && IN_PLACE), "one row, or the in-place row pair of the Dest loop");
     using value_type = sfpi::vFloat;
+    static constexpr int arity = 1;
 
     // lambda, kept in a register across the rows.
     struct Setup {
@@ -81,13 +76,14 @@ struct HardshrinkMath {
     }
 };
 
-/**
- * @brief hardshrink(x, lambda) = x if |x| > lambda, else 0, over ITERATIONS Dest rows (must be even), in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param param0: lambda as an fp32 bit pattern.
- * @note Call @ref hardshrink_init first: the second store of each row pair advances Dest through ADDR_MOD_6.
- */
+/** @brief Math of op::Hardshrink on Dest and SrcS, one row per apply(); value: lambda as an fp32 bit pattern. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Hardshrink, LAYOUT> {
+    using type = HardshrinkMath<false /*IN_PLACE*/, 1 /*ROWS*/>;
+};
+
+// Hardshrink over ITERATIONS (even) Dest rows in place; param0 is lambda as an fp32 bit pattern. Call
+// hardshrink_init first: the second store of each row pair advances Dest through ADDR_MOD_6.
 template <
     bool APPROXIMATION_MODE,
     int ITERATIONS,
@@ -102,15 +98,25 @@ inline void calculate_hardshrink(std::uint32_t param0) {
     const auto setup = math_setup<Math>(param0);
 #pragma GCC unroll 4
     for (int d = 0; d < ITERATIONS; d += 2) {
-        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Input{}, Output{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Output{}, Input{});
     }
 }
 
-/** @brief SrcS hardshrink op type, run(num_tiles, param0) with lambda as an fp32 bit pattern; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using HardshrinkSrcs = SrcsUnary<
-    HardshrinkMath<false /*IN_PLACE*/, 1 /*ROWS*/>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest hardshrink op type: the in-place row-pair ADDR_MOD_6 loop, see @ref calculate_hardshrink. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<HardshrinkMath<false /*IN_PLACE*/, 1 /*ROWS*/>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<
+          SfpuDestOp<HardshrinkMath<false /*IN_PLACE*/, 1 /*ROWS*/>, LAYOUT, ITERATIONS, TILE_SHAPE>,
+          1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { hardshrink_init(); }
+    static void calculate(const std::uint32_t param0) {
+        calculate_hardshrink<false /*APPROXIMATION_MODE*/, ITERATIONS, true /*is_fp32_dest_acc_en*/, LAYOUT>(param0);
+    }
+};
 
 }  // namespace ckernel::sfpu

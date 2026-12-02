@@ -5,8 +5,10 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 #include "cmath_common.h"
@@ -15,19 +17,13 @@
 namespace ckernel {
 namespace sfpu {
 
-// result = lut(x) + 0.5, Blackhole coefficients. sigmoid_appx_init loads the table into the LUT
-// config registers, overwriting the SFPU constants in LReg9-11, so no sfpi code that needs them may
-// run between the init and the loop.
-
-/**
- * @brief Approximate sigmoid math policy, shared by Dest and SrcS: lut(x) + 0.5 with the 3-segment fp8 SFPU LUT.
- *
- * @note init_op() overwrites the SFPU constants in LReg9-11 (0.0, 1.0 and the programmable -1.0,
- *       vConstFloatPrgm3) with the table: no sfpi code that needs them may run between it and the rows.
- */
+/** @brief Approximate sigmoid math policy, shared by Dest and SrcS: lut(x) + 0.5 with the 3-segment fp8 SFPU LUT
+ *         (Blackhole coefficients). */
 struct SigmoidAppxMath {
     using value_type = sfpi::vFloat;
 
+    // Overwrites the SFPU constants in LReg9-11 (0.0, 1.0, vConstFloatPrgm3) with the table: no sfpi code that needs
+    // them may run between this and the rows.
     static void init_op() {
         // Load the 3 fp8 LUT coefficient pairs into the LUT config registers. Written through
         // _sfpu_load_config32_ because the assembler rejects an sfpi SFPCONFIG to CREG 9 and 10
@@ -49,13 +45,14 @@ inline constexpr sfpi::LRegs SIGMOID_APPX_ODD_LREG = sfpi::LRegs::LReg5;
 inline constexpr unsigned SIGMOID_APPX_REPLAY_START = 0;
 inline constexpr unsigned SIGMOID_APPX_REPLAY_LEN = 8;
 
-/**
- * @brief Approximate sigmoid of a Dest span in place: the row of @ref SigmoidAppxMath, its LUT and its add
- *        software-pipelined across the passes.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref sigmoid_appx_init before this.
- */
+/** @brief Math of op::SigmoidAppx on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::SigmoidAppx, LAYOUT> {
+    using type = SigmoidAppxMath;
+};
+
+// Approximate sigmoid of a Dest span in place: SigmoidAppxMath, pipelined across the passes. Call sigmoid_appx_init
+// first.
 template <int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_sigmoid_appx() {
     static_assert(ITERATIONS >= 2 && ITERATIONS % 2 == 0, "calculate_sigmoid_appx pipelines passes in pairs");
@@ -97,16 +94,25 @@ inline void calculate_sigmoid_appx() {
     }
 }
 
-/** @brief SrcS approximate sigmoid op type; Sfpi only. Its init_op() overwrites the SFPU constants in LReg9-11. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using SigmoidAppxSrcs = SrcsUnary<SigmoidAppxMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
-
 inline void sigmoid_appx_init() {
     // calculate_sigmoid_appx stores through ADDR_MOD_6: Dest += SFP_ROWS per pass.
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = ckernel::math::SFP_ROWS}}.set(ADDR_MOD_6);
 
     SigmoidAppxMath::init_op();
 }
+
+/** @brief Dest approximate sigmoid op type: the pipelined loop of @ref calculate_sigmoid_appx (row pairs). */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<SigmoidAppxMath, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<SigmoidAppxMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { sigmoid_appx_init(); }
+    static void calculate() { calculate_sigmoid_appx<ITERATIONS, LAYOUT>(); }
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

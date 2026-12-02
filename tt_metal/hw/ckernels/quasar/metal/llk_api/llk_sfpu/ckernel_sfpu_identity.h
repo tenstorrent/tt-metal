@@ -10,6 +10,7 @@
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_recip.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 
@@ -24,25 +25,19 @@ struct IdentityMath {
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) { return x; }
 };
 
-/**
- * @brief Load and store a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- */
+/** @brief Math of op::Identity on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Identity, LAYOUT> {
+    using type = IdentityMath;
+};
+
+// Load and store a Dest span in place; LAYOUT Default lets the HW derive the format from the ALU config.
 template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_identity() {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<IdentityMath, 1 /*ITERATIONS*/>(Operand{}, Operand{});
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<IdentityMath, LAYOUT, ITERATIONS>::calculate();
 }
 
-/** @brief SrcS identity op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using IdentitySrcs = SrcsUnary<IdentityMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
-
+// Load and store a Dest span of unsigned integers in place.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_identity_uint() {
 #pragma GCC unroll 8

@@ -15,6 +15,7 @@
 #include "ckernel_sfpu_log.h"
 #include "ckernel_sfpu_polyval.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 
@@ -59,9 +60,7 @@ void asin_acos_init() {
     sfpi::vConstFloatPrgm2 = 2.2533049f;
 }
 
-static const float PI = 3.1415927410125732f;
 static const float PI_2 = 1.5707963705062866f;
-static const float PI_4 = 0.7853981852531433f;
 static const float FRAC_1_PI = 0.31830987334251404f;
 static const float FRAC_2_PI = 0.6366197466850281f;
 
@@ -148,13 +147,9 @@ sfpi_inline sfpi::vFloat sfpu_tan_bf16(sfpi::vFloat a, sfpi::vInt i, C2 c2, C1 c
     return r;
 }
 
-/**
- * @brief The 1.5*2^23 rounding bias and the @ref TanPoly coefficients tangent keeps across the rows, per precision.
- *
- * Loop-invariant constants loaded once per call instead of per row: the row leaves four LRegs free on a 16-bit
- * register (all three coefficients and the rounding bias) and three on a 32-bit one (three fp32 coefficients, an
- * SFPLOADI pair each). One more held value fails to compile ("too few lregs"); sfpi never spills.
- */
+// The 1.5*2^23 rounding bias and the TanPoly coefficients tangent keeps across the rows, per precision: the row leaves
+// four LRegs free on a 16-bit register (the three coefficients and the bias) and three on a 32-bit one (three fp32
+// coefficients). One more held value fails to compile ("too few lregs"); sfpi never spills.
 template <bool IS_FP32>
 struct TangentConstants {
     sfpi::vFloat rounding_bias = sfpi::sFloat16b(0x1.8p23f);
@@ -240,12 +235,13 @@ struct TangentMath {
     }
 };
 
-/**
- * @brief Tangent of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref tangent_init before this.
- */
+/** @brief Math of op::Tangent on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Tangent, LAYOUT> {
+    using type = TangentMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Tangent of a Dest span in place; call tangent_init first. Own loop, not SfpuDestOp: rolled, the row is long.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
@@ -256,15 +252,10 @@ inline void calculate_tangent() {
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     const auto setup = math_setup<Math>();
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS tangent op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using TangentSrcs =
-    SrcsUnary<TangentMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 /** @brief Coefficients of sin(a) = a + a^3 (C0 + a^2 (C1 + a^2 (C2 + a^2 C3))) on [0, PI/2], per precision. */
 template <bool IS_FP32>
@@ -352,12 +343,13 @@ struct SineMath {
     }
 };
 
-/**
- * @brief Sine of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref sine_init before this.
- */
+/** @brief Math of op::Sine on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Sine, LAYOUT> {
+    using type = SineMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Sine of a Dest span in place; call sine_init first. Own loop, not SfpuDestOp: rolled, the row is long.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
@@ -368,15 +360,10 @@ inline void calculate_sine() {
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     const auto setup = math_setup<Math>();
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS sine op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using SineSrcs =
-    SrcsUnary<SineMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 /** @brief C0..C2 of the sin(a) polynomial as cosine uses it, per precision; C3 does not fit in a register there. */
 template <bool IS_FP32>
@@ -463,12 +450,13 @@ struct CosineMath {
     }
 };
 
-/**
- * @brief Cosine of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref cosine_init before this.
- */
+/** @brief Math of op::Cosine on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Cosine, LAYOUT> {
+    using type = CosineMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Cosine of a Dest span in place; call cosine_init first. Own loop, not SfpuDestOp: rolled, the row is long.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
@@ -479,15 +467,10 @@ inline void calculate_cosine() {
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     const auto setup = math_setup<Math>();
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS cosine op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using CosineSrcs =
-    SrcsUnary<CosineMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 sfpi_inline sfpi::vFloat sfpu_atan_fp32(sfpi::vFloat x) {
     sfpi::vFloat r;
@@ -574,29 +557,27 @@ struct AtanMath {
     }
 };
 
-/**
- * @brief Atan of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref atan_init before this.
- */
+/** @brief Math of op::Atan on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Atan, LAYOUT> {
+    using type = AtanMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Atan of a Dest span in place; call atan_init first. Own loop, not SfpuDestOp: rolled, the row is long.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
     int ITERATIONS,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_atan() {
+    using Math = AtanMath<is_fp32_dest_acc_en>;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const auto setup = math_setup<Math>();
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<AtanMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS atan op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using AtanSrcs =
-    SrcsUnary<AtanMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 sfpi_inline sfpi::vFloat sfpu_asin_fp32(sfpi::vFloat x) {
     sfpi::lreg_pressure _;
@@ -720,29 +701,27 @@ struct AsinMath {
     }
 };
 
-/**
- * @brief Asin of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref asin_init before this.
- */
+/** @brief Math of op::Asin on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Asin, LAYOUT> {
+    using type = AsinMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Asin of a Dest span in place; call asin_init first. Own loop, not SfpuDestOp: rolled, the row is long.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
     int ITERATIONS = 8,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_asin() {
+    using Math = AsinMath<is_fp32_dest_acc_en>;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const auto setup = math_setup<Math>();
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<AsinMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS asin op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using AsinSrcs =
-    SrcsUnary<AsinMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // asin/acos route through the endpoint sqrt in both dest modes, so the bare inits prime its
 // program registers as well (asin_acos_init ignores its template parameter).
@@ -781,29 +760,27 @@ struct AcosMath {
     }
 };
 
-/**
- * @brief Acos of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref acos_init before this.
- */
+/** @brief Math of op::Acos on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Acos, LAYOUT> {
+    using type = AcosMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Acos of a Dest span in place; call acos_init first. Own loop, not SfpuDestOp: rolled, the row is long.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
     int ITERATIONS = 8,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_acos() {
+    using Math = AcosMath<is_fp32_dest_acc_en>;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const auto setup = math_setup<Math>();
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<AcosMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS acos op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using AcosSrcs =
-    SrcsUnary<AcosMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // computes exp(abs(x))/4 without overflow
 template <bool is_fp32_dest_acc_en>
@@ -889,29 +866,27 @@ struct CoshMath {
     }
 };
 
-/**
- * @brief Cosh of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref cosh_init before this.
- */
+/** @brief Math of op::Cosh on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Cosh, LAYOUT> {
+    using type = CoshMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Cosh of a Dest span in place; call cosh_init first. Own loop, not SfpuDestOp: rolled, the row is long.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
     int ITERATIONS,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_cosh() {
+    using Math = CoshMath<is_fp32_dest_acc_en>;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const auto setup = math_setup<Math>();
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<CoshMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS cosh op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using CoshSrcs =
-    SrcsUnary<CoshMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // computes expm1(abs(x))/4 without overflow
 template <bool is_fp32_dest_acc_en>
@@ -1015,29 +990,27 @@ struct SinhMath {
     }
 };
 
-/**
- * @brief Sinh of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref sinh_init before this.
- */
+/** @brief Math of op::Sinh on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Sinh, LAYOUT> {
+    using type = SinhMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Sinh of a Dest span in place; call sinh_init first. Own loop, not SfpuDestOp: rolled, the row is long.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
     int ITERATIONS,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_sinh() {
+    using Math = SinhMath<is_fp32_dest_acc_en>;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const auto setup = math_setup<Math>();
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<SinhMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS sinh op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using SinhSrcs =
-    SrcsUnary<SinhMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 template <bool APPROXIMATION_MODE>
 void sine_init() {
@@ -1158,28 +1131,24 @@ struct SineMaclaurinMath {
     }
 };
 
-// Legacy implementation
-// Candidate for removal in future versions. See https://github.com/tenstorrent/tt-llk/issues/225 for more details.
-/**
- * @brief Legacy Maclaurin-series sine of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param iterations: number of SFPU passes; the ITERATIONS template parameter is not used.
- */
+/** @brief Math of op::SineMaclaurin<APPROXIMATION_MODE> on Dest and SrcS. */
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::SineMaclaurin<APPROXIMATION_MODE>, LAYOUT> {
+    using type = SineMaclaurinMath<APPROXIMATION_MODE>;
+};
+
+// Legacy Maclaurin-series sine of a Dest span in place, over iterations SFPU passes (ITERATIONS is not used).
+// Candidate for removal, see https://github.com/tenstorrent/tt-llk/issues/225.
 template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void _calculate_sine_(const int iterations) {
+    using Math = SineMaclaurinMath<APPROXIMATION_MODE>;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    // SFPU microcode
+    const auto setup = math_setup<Math>();
     for (int d = 0; d < iterations; d++) {
-        calculate_unary_operands<SineMaclaurinMath<APPROXIMATION_MODE>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS legacy Maclaurin-series sine op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, bool APPROXIMATION_MODE = false, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using SineMaclaurinSrcs =
-    SrcsUnary<SineMaclaurinMath<APPROXIMATION_MODE>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 /** @brief Legacy Maclaurin-series cosine math policy, shared by Dest and SrcS; @ref CosineMath is the accurate one. */
 template <bool APPROXIMATION_MODE>
@@ -1202,28 +1171,24 @@ struct CosineMaclaurinMath {
     }
 };
 
-// Legacy implementation, replaced by newer void _calculate_sine_() which produces more accurate results
-// Candidate for removal in future versions. See https://github.com/tenstorrent/tt-llk/issues/225 for more details.
-/**
- * @brief Legacy Maclaurin-series cosine of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param iterations: number of SFPU passes; the ITERATIONS template parameter is not used.
- */
+/** @brief Math of op::CosineMaclaurin<APPROXIMATION_MODE> on Dest and SrcS. */
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::CosineMaclaurin<APPROXIMATION_MODE>, LAYOUT> {
+    using type = CosineMaclaurinMath<APPROXIMATION_MODE>;
+};
+
+// Legacy Maclaurin-series cosine of a Dest span in place, over iterations SFPU passes (ITERATIONS is not used).
+// Candidate for removal, see https://github.com/tenstorrent/tt-llk/issues/225.
 template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void _calculate_cosine_(const int iterations) {
+    using Math = CosineMaclaurinMath<APPROXIMATION_MODE>;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    // SFPU microcode
+    const auto setup = math_setup<Math>();
     for (int d = 0; d < iterations; d++) {
-        calculate_unary_operands<CosineMaclaurinMath<APPROXIMATION_MODE>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS legacy Maclaurin-series cosine op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, bool APPROXIMATION_MODE = false, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using CosineMaclaurinSrcs =
-    SrcsUnary<CosineMaclaurinMath<APPROXIMATION_MODE>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // Self-contained square root for the inverse-hyperbolic kernels.
 //
@@ -1323,30 +1288,27 @@ struct AcoshMath {
     }
 };
 
-/**
- * @brief Acosh of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref init_inverse_hyperbolic before this.
- */
+/** @brief Math of op::Acosh on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Acosh, LAYOUT> {
+    using type = AcoshMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Acosh of a Dest span in place; call init_inverse_hyperbolic first. Own loop, not SfpuDestOp: rolled, the row is long.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
     int ITERATIONS,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_acosh() {
+    using Math = AcoshMath<is_fp32_dest_acc_en>;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    // SFPU microcode
+    const auto setup = math_setup<Math>();
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<AcoshMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS acosh op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using AcoshSrcs =
-    SrcsUnary<AcoshMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // Whether BF16 DEST runs the generated asinh kernel as one call over the whole tile.
 inline constexpr bool asinh_bf16_whole_tile = false;
@@ -1432,30 +1394,27 @@ struct AsinhMath {
     }
 };
 
-/**
- * @brief Asinh of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref init_inverse_hyperbolic before this.
- */
+/** @brief Math of op::Asinh on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Asinh, LAYOUT> {
+    using type = AsinhMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Asinh of a Dest span in place; call init_inverse_hyperbolic first. Own loop, not SfpuDestOp: rolled, the row is long.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
     int ITERATIONS,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_asinh() {
+    using Math = AsinhMath<is_fp32_dest_acc_en>;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    // SFPU microcode
+    const auto setup = math_setup<Math>();
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<AsinhMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS asinh op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using AsinhSrcs =
-    SrcsUnary<AsinhMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // atanh(x) = 0.5 * log((1 + x) / (1 - x)), reformulated as
 // 0.5 * log1p(2 * x / (1 - x)) to remove the cancellation at x -> 0 and the
@@ -1510,30 +1469,27 @@ struct AtanhMath {
     }
 };
 
-/**
- * @brief Atanh of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref init_atanh before this.
- */
+/** @brief Math of op::Atanh on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Atanh, LAYOUT> {
+    using type = AtanhMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Atanh of a Dest span in place; call init_atanh first. Own loop, not SfpuDestOp: rolled, the row is long.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
     int ITERATIONS,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_atanh() {
+    using Math = AtanhMath<is_fp32_dest_acc_en>;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    // SFPU microcode
+    const auto setup = math_setup<Math>();
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<AtanhMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS atanh op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using AtanhSrcs =
-    SrcsUnary<AtanhMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 void init_inverse_hyperbolic() {

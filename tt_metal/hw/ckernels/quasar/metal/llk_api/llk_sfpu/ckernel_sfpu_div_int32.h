@@ -5,10 +5,12 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_srcs.h"
@@ -18,6 +20,7 @@ namespace ckernel::sfpu {
 /** @brief Int32 true-division math policy, out = float(in0) / float(in1), shared by Dest and SrcS. */
 struct DivInt32Math {
     using value_type = sfpi::vInt;
+    static constexpr int arity = 2;  // apply has two forms
 
     static void init_op() { _init_reciprocal_<false>(); }
 
@@ -50,12 +53,25 @@ struct DivInt32Math {
     }
 };
 
-/**
- * @brief Int32 true division over two Dest operand tiles into a float result tile.
- *
- * @tparam LAYOUT: SFPSTORE format of the result; Default lets the HW derive it from the ALU config.
- * @note Call @ref div_init first.
- */
+/** @brief DivInt32Math on two's-complement operands, as an I32 Dest tile holds them. */
+struct DivInt32TwosComplementMath {
+    using value_type = sfpi::vInt;
+
+    static void init_op() { DivInt32Math::init_op(); }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vInt in0, sfpi::vInt in1) {
+        return DivInt32Math::apply(sfpi::convert<sfpi::vSMag>(in0), sfpi::convert<sfpi::vSMag>(in1));
+    }
+};
+
+/** @brief Math of op::DivInt32 on Dest and SrcS: I32 is two's complement, SM32 sign-magnitude; the result is F32. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::DivInt32, LAYOUT> {
+    using type = std::conditional_t<LAYOUT == sfpi::DataLayout::SM32, DivInt32Math, DivInt32TwosComplementMath>;
+    static constexpr sfpi::DataLayout out_layout = sfpi::DataLayout::F32;
+};
+
+// Int32 true division of two's-complement Dest tiles into a float tile stored with LAYOUT; call div_init first.
 template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_div_int32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
@@ -70,16 +86,12 @@ inline void calculate_div_int32(
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_binary_operands<DivInt32Math, 1 /*ITERATIONS*/>(in0, in1, out);
+        calculate_operands<DivInt32Math, 1 /*ITERATIONS*/>(math_setup<DivInt32Math>(), out, in0, in1);
         sfpi::dst_reg++;
     }
 }
 
-/** @brief SrcS Int32 true-division op type: I32 operands, F32 result; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using DivInt32Srcs =
-    SrcsBinary<DivInt32Math, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>(), sfpi::DataLayout::F32>;
-
+// Program the reciprocal constants.
 template <bool APPROXIMATION_MODE>
 inline void div_init() {
     DivInt32Math::init_op();

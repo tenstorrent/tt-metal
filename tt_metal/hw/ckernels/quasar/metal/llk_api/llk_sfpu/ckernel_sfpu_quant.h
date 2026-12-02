@@ -8,6 +8,7 @@
 #include "ckernel_instr_params.h"
 #include "ckernel_ops.h"
 #include "ckernel_sfpu_converter.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
@@ -83,20 +84,12 @@ sfpi_inline void _rne_clamp_init_(const std::uint32_t zp_bits) {
     _quant_program_(sfpi::vConstIntPrgm1, sfpi::as<sfpi::vInt>(t) + QUANT_CLAMP_HI);
 }
 
-/**
- * @brief Quant-family math policy (inputs: operand A, fp32 scale B), shared by Dest and SrcS.
- *
- * Op math (zp = zero-point), with the integer result saturated to [-128, 127]:
- *   Quant   : out = round_to_nearest_even(A_fp32 * B) + zp
- *   Requant : out = round_to_nearest_even(int32_to_fp32(A) * B + zp) + out_zp
- *   Dequant : out = (int32_to_fp32(A) + zp) * B   -- the init takes the bits of -zero_point
- *
- * @tparam OP: Which quant-family op, values = <Quant/Requant/Dequant>
- * @tparam SIGN_MAGNITUDE_FORMAT: If true, int32 values are sign-magnitude. Quant and requant then cast
- *         the two's-complement result back to sign-magnitude; requant and dequant skip the input cast.
- *         The default (false) is two's complement, which is what unpack-to-dest delivers.
- * @note @ref quant_family_init programs the constants apply() reads.
- */
+// Quant-family math policy (inputs: operand A, fp32 scale B), shared by Dest and SrcS; quant_family_init programs the
+// constants apply() reads. With zp the zero point and the integer result saturated to [-128, 127]:
+//   Quant   : out = round_to_nearest_even(A_fp32 * B) + zp
+//   Requant : out = round_to_nearest_even(int32_to_fp32(A) * B + zp) + out_zp
+//   Dequant : out = (int32_to_fp32(A) + zp) * B   -- the init takes the bits of -zero_point
+// SIGN_MAGNITUDE_FORMAT: Int32 values are sign-magnitude; false is two's complement, what unpack-to-dest delivers.
 template <QuantVariant OP, bool SIGN_MAGNITUDE_FORMAT>
 struct QuantMath {
     // Operand A: fp32 for Quant, int32 for Requant / Dequant. The result is fp32 for Dequant only.
@@ -168,17 +161,40 @@ struct QuantMath {
     }
 };
 
-/**
- * @brief Program the constants a quant-family op reads.
- *
- * @tparam OP: Which quant-family op, values = <Quant/Requant/Dequant>
- * @tparam SIGN_MAGNITUDE_FORMAT: Must match the value passed to @ref quant_family; the constants do not
- *         depend on it.
- * @param zero_point: fp32 bit-pattern of the zero-point (Dequant expects the bits of -zero_point).
- * @param out_zero_point: fp32 bit-pattern of Requant's output zero-point; ignored by Quant/Dequant.
- * @note Call once before @ref quant_family with the same OP / SIGN_MAGNITUDE_FORMAT, and again after any
- *       op that programs vConstFloatPrgm0..2.
- */
+// Math of op::Quant<TO> on Dest and SrcS: F32 operand and scale, Int32 result as TO says, I32 (two's complement) or
+// SM32 (sign-magnitude, what a SrcS slice holds); TO has no default, so a SrcS use must state SM32. Call
+// quant_family_init<QuantVariant::Quant> first: the op type's init() takes no values, so it cannot program the zero
+// point.
+template <sfpi::DataLayout TO, sfpi::DataLayout LAYOUT>
+struct math_for<op::Quant<TO>, LAYOUT> {
+    using type = std::conditional_t<
+        LAYOUT == sfpi::DataLayout::F32 && (TO == sfpi::DataLayout::I32 || TO == sfpi::DataLayout::SM32),
+        QuantMath<QuantVariant::Quant, TO == sfpi::DataLayout::SM32>,
+        NoMath>;
+    static constexpr sfpi::DataLayout out_layout = TO;
+};
+
+// Math of op::Requant and op::Dequant on Dest: Int32 operand as LAYOUT says (I32 or SM32), fp32 scale tile. The scale
+// has another layout than the operand, which only the Dest op type below loads; there is no SrcS form.
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Requant, LAYOUT> {
+    using type = std::conditional_t<
+        LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32,
+        QuantMath<QuantVariant::Requant, LAYOUT == sfpi::DataLayout::SM32>,
+        NoMath>;
+};
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Dequant, LAYOUT> {
+    using type = std::conditional_t<
+        LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32,
+        QuantMath<QuantVariant::Dequant, LAYOUT == sfpi::DataLayout::SM32>,
+        NoMath>;
+    static constexpr sfpi::DataLayout out_layout = sfpi::DataLayout::F32;
+};
+
+// Programs the constants a quant-family op reads from the fp32 bit patterns of the zero point (Dequant: of its
+// negation) and of Requant's output zero point. Call before quant_family, and again after any op that programs
+// vConstFloatPrgm0..2.
 template <QuantVariant OP, bool SIGN_MAGNITUDE_FORMAT = false>
 inline void quant_family_init(const std::uint32_t zero_point, const std::uint32_t out_zero_point = 0) {
     if constexpr (OP == QuantVariant::Quant) {
@@ -196,19 +212,9 @@ inline void quant_family_init(const std::uint32_t zero_point, const std::uint32_
     }
 }
 
-/**
- * @brief Apply a quant-family op over a tile: per iteration load A/B, run the math, store.
- *
- * Operand A is loaded as fp32 for Quant and int32 for Requant/Dequant; the scale B as fp32; the result is
- * stored as int32 for Quant/Requant and fp32 for Dequant.
- *
- * @tparam OP: Which quant-family op, values = <Quant/Requant/Dequant>
- * @tparam ITERATIONS: Number of SFPU passes spanning the tile (default = SFPU_ITERATIONS).
- * @tparam SIGN_MAGNITUDE_FORMAT: Must match the value passed to @ref quant_family_init.
- * @tparam TILE_SHAPE: Dest tile shape used to scale the tile indices into row offsets.
- * @param dst_index_in0,dst_index_in1,dst_index_out: Dest tile indices of operand A, operand B, and the result.
- * @note Call @ref quant_family_init with the same OP / SIGN_MAGNITUDE_FORMAT before this.
- */
+// A quant-family op over Dest tiles, index-walked: operand A is loaded as fp32 for Quant and Int32 for Requant /
+// Dequant, the scale B as fp32; the result is stored as Int32 for Quant / Requant and fp32 for Dequant. Call
+// quant_family_init with the same OP first.
 template <
     QuantVariant OP,
     int ITERATIONS = SFPU_ITERATIONS,
@@ -224,10 +230,11 @@ inline void quant_family(
     using InputB = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::F32, sfpi::vFloat>>;
     using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<OUT_LAYOUT, typename Math::result_type>>;
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
-    calculate_binary_operands<Math, ITERATIONS>(
+    calculate_operands<Math, ITERATIONS>(
+        math_setup<Math>(),
+        Output{static_cast<int>(dst_index_out * dst_tile_size_sfpi)},
         InputA{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)},
-        InputB{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)},
-        Output{static_cast<int>(dst_index_out * dst_tile_size_sfpi)});
+        InputB{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)});
     if constexpr (ITERATIONS == 1) {
         // The caller's face walk moves Dest with a raw instruction the compiler does not see: without this INCRWC
         // (no increment) it reuses the row stored here as the next call's load of the same address.
@@ -235,31 +242,34 @@ inline void quant_family(
     }
 }
 
-/**
- * @brief SrcS quant op type: F32 operand and scale slices, I32 result (sign-magnitude, as SrcS holds it); Sfpi only.
- *
- * @note Call @ref quant_family_init<QuantVariant::Quant> before run(): it programs the zero point.
- */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using QuantSrcs = SrcsBinary<
-    QuantMath<QuantVariant::Quant, true /*SIGN_MAGNITUDE_FORMAT*/>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>(),
-    sfpi::DataLayout::I32>;
+/** @brief Dest quant-family op type: the index-walked, mixed-layout rows of @ref quant_family. No init_op. */
+template <
+    QuantVariant OP,
+    bool SIGN_MAGNITUDE_FORMAT,
+    sfpi::DataLayout LAYOUT,
+    int ITERATIONS,
+    trisc::DstTileShape TILE_SHAPE,
+    sfpi::DataLayout OUT_LAYOUT>
+struct SfpuDestOp<QuantMath<OP, SIGN_MAGNITUDE_FORMAT>, LAYOUT, ITERATIONS, TILE_SHAPE, OUT_LAYOUT>
+    : SfpuDestOpBase<
+          SfpuDestOp<QuantMath<OP, SIGN_MAGNITUDE_FORMAT>, LAYOUT, ITERATIONS, TILE_SHAPE, OUT_LAYOUT>,
+          2 /*ARITY*/> {
+    static_assert(
+        LAYOUT == (OP == QuantVariant::Quant ? sfpi::DataLayout::F32 : sfpi::DataLayout::I32) &&
+            OUT_LAYOUT == (OP == QuantVariant::Dequant ? sfpi::DataLayout::F32 : sfpi::DataLayout::I32),
+        "the layouts of a Dest quant-family op are those quant_family loads and stores");
 
-// ------------------------------------------------------------------------------------------------
-// Compute API surface
-//
-// api/compute/quantization.h reaches for the same ckernel::sfpu names on every architecture, so the
-// wrappers below give the kernels above their WH/BH spelling instead of making that header branch on
-// the arch. Quasar has neither an 8-bit pack nor an int8-input unbias kernel, so the endpoints that
-// need one keep the WH/BH signature and reject the call at runtime instead of disappearing, the way
-// ckernel_sfpu_sub_int.h does. A portable kernel naming those APIs still compiles here.
-//
-// The template parameters exist to match the WH/BH signatures. SIGN_MAGNITUDE_FORMAT is forwarded;
-// the Compute API leaves it false, which is what unpack-to-dest delivers (raw 32-bit words, i.e.
-// two's-complement Int32).
-// ------------------------------------------------------------------------------------------------
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void calculate(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        quant_family<OP, ITERATIONS, SIGN_MAGNITUDE_FORMAT, TILE_SHAPE>(dst_index_in0, dst_index_in1, dst_index_out);
+    }
+};
+
+// Compute API surface: api/compute/quantization.h names the same ckernel::sfpu functions on every architecture, so the
+// wrappers below keep the WH/BH signatures. Quasar has neither an 8-bit pack nor an int8-input unbias kernel: the
+// endpoints that need one reject the call at run time, so a portable kernel naming them still compiles.
 
 template <
     bool APPROXIMATION_MODE /*unused*/,

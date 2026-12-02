@@ -5,17 +5,21 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
+
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_recip.h"
 #include "cmath_common.h"
 #include "ckernel_sfpu_converter.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 
 namespace ckernel {
 namespace sfpu {
 
+// Reset the counters and program the divisor and its reciprocal (fp32 bit patterns) into vConstFloatPrgm0/1.
 template <bool APPROXIMATION_MODE>
 inline void init_fmod(const std::uint32_t value, const std::uint32_t recip) {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
@@ -74,12 +78,13 @@ struct FmodMath {
     }
 };
 
-/**
- * @brief fmod of a Dest span by a scalar divisor, in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref init_fmod before this; it programs the divisor and its reciprocal.
- */
+/** @brief Math of op::Fmod on Dest and SrcS. The divisor is not a value of the op: init_fmod programs it. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Fmod, LAYOUT> {
+    using type = FmodMath;
+};
+
+// fmod of a Dest span by a scalar divisor, in place; call init_fmod first. Own loop: not unrolled.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_fmod() {
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
@@ -87,14 +92,23 @@ inline void calculate_fmod() {
 
 #pragma GCC unroll 0
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<FmodMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+        calculate_operands<FmodMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
-/** @brief SrcS fmod op type; Sfpi only. Call @ref init_fmod before run(): it programs the divisor. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using FmodSrcs = SrcsUnary<FmodMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest fmod op type: the loop of @ref calculate_fmod, which is not unrolled. init() does not program the
+ *         divisor: call init_fmod after it. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<FmodMath, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<FmodMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void calculate() { calculate_fmod<false /*APPROXIMATION_MODE*/, ITERATIONS, LAYOUT>(); }
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

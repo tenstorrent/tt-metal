@@ -7,6 +7,7 @@
 
 #include "ckernel.h"
 #include "cmath_common.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 
@@ -81,32 +82,21 @@ struct CbrtMath {
     }
 };
 
-/**
- * @brief Cube root of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref cube_root_init before this.
- */
+/** @brief Math of op::Cbrt on Dest and SrcS; a 16-bit layout rounds the result to bf16. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Cbrt, LAYOUT> {
+    using type = CbrtMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Cube root of a Dest span in place; call cube_root_init first.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
     int ITERATIONS,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_cube_root() {
-    using Math = CbrtMath<is_fp32_dest_acc_en>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const auto setup = math_setup<Math>();
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<CbrtMath<is_fp32_dest_acc_en>, LAYOUT, ITERATIONS>::calculate();
 }
-
-/** @brief SrcS cube root op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using CbrtSrcs =
-    SrcsUnary<CbrtMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 template <bool APPROXIMATION_MODE>
 inline void cube_root_init() {

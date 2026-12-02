@@ -35,86 +35,76 @@
 #include "llk_sfpu/ckernel_sfpu_tanhshrink.h"
 #include "llk_sfpu/ckernel_sfpu_trigonometry.h"
 #include "sfpi.h"
+#include "sfpu_srcs_test_helpers.h"
 
 namespace test_utils
 {
 
-// SrcS op type of a unary SfpuType, as srcs_unary_op<OP>::type<LAYOUT>. To add an op: include its header above
-// and add one line below.
+// Op tag of a unary SfpuType, as srcs_unary_op<OP>::type; the SrcS op type is srcs_op_t<type, LAYOUT>. To add an op:
+// include its header above and add one line below.
 template <SfpuType OP>
 struct srcs_unary_op;
 
-#define SRCS_UNARY_OP(SFPU_TYPE, SRCS_OP)            \
-    template <>                                      \
-    struct srcs_unary_op<SfpuType::SFPU_TYPE>        \
-    {                                                \
-        template <sfpi::DataLayout LAYOUT>           \
-        using type = ckernel::sfpu::SRCS_OP<LAYOUT>; \
+#define SRCS_UNARY_OP(SFPU_TYPE, ...)          \
+    template <>                                \
+    struct srcs_unary_op<SfpuType::SFPU_TYPE>  \
+    {                                          \
+        using type = ckernel::op::__VA_ARGS__; \
     }
 
-SRCS_UNARY_OP(abs, AbsSrcs);
-SRCS_UNARY_OP(acos, AcosSrcs);
-SRCS_UNARY_OP(acosh, AcoshSrcs);
-SRCS_UNARY_OP(add1, Add1Srcs);
-SRCS_UNARY_OP(asin, AsinSrcs);
-SRCS_UNARY_OP(asinh, AsinhSrcs);
-SRCS_UNARY_OP(atan, AtanSrcs);
-SRCS_UNARY_OP(atanh, AtanhSrcs);
-SRCS_UNARY_OP(cast_fp32_to_fp16a, CastFp32ToFp16aSrcs);
-SRCS_UNARY_OP(cbrt, CbrtSrcs);
-SRCS_UNARY_OP(cosh, CoshSrcs);
-SRCS_UNARY_OP(cosine, CosineSrcs);
-SRCS_UNARY_OP(digamma, DigammaSrcs);
-SRCS_UNARY_OP(erfc, ErfcSrcs);
-SRCS_UNARY_OP(exp2, Exp2Srcs);
-SRCS_UNARY_OP(expm1, Expm1Srcs);
-SRCS_UNARY_OP(hardsigmoid, HardsigmoidSrcs);
-SRCS_UNARY_OP(i1, I1Srcs);
-SRCS_UNARY_OP(identity, IdentitySrcs);
-SRCS_UNARY_OP(lgamma, LgammaStirlingSrcs);
-SRCS_UNARY_OP(log, LogSrcs);
-SRCS_UNARY_OP(mish, MishSrcs);
-SRCS_UNARY_OP(negative, NegativeSrcs);
-SRCS_UNARY_OP(reciprocal, RecipSrcs);
-SRCS_UNARY_OP(rsqrt, RsqrtSrcs);
-SRCS_UNARY_OP(sign, SignSrcs);
-SRCS_UNARY_OP(sine, SineSrcs);
-SRCS_UNARY_OP(sinh, SinhSrcs);
-SRCS_UNARY_OP(tanh_derivative, TanhDerivativeSrcs);
-SRCS_UNARY_OP(tanhshrink, TanhshrinkSrcs);
+SRCS_UNARY_OP(abs, Abs);
+SRCS_UNARY_OP(acos, Acos);
+SRCS_UNARY_OP(acosh, Acosh);
+SRCS_UNARY_OP(add1, Add1);
+SRCS_UNARY_OP(asin, Asin);
+SRCS_UNARY_OP(asinh, Asinh);
+SRCS_UNARY_OP(atan, Atan);
+SRCS_UNARY_OP(atanh, Atanh);
+SRCS_UNARY_OP(cast_fp32_to_fp16a, CastFp32ToFp16a);
+SRCS_UNARY_OP(cbrt, Cbrt);
+SRCS_UNARY_OP(cosh, Cosh);
+SRCS_UNARY_OP(cosine, Cosine);
+SRCS_UNARY_OP(digamma, Digamma);
+SRCS_UNARY_OP(erfc, Erfc);
+SRCS_UNARY_OP(exp2, Exp2);
+SRCS_UNARY_OP(expm1, Expm1);
+SRCS_UNARY_OP(hardsigmoid, Hardsigmoid);
+SRCS_UNARY_OP(i1, I1<>);
+SRCS_UNARY_OP(identity, Identity);
+SRCS_UNARY_OP(lgamma, LgammaStirling);
+SRCS_UNARY_OP(log, Log<>);
+SRCS_UNARY_OP(mish, Mish<>);
+SRCS_UNARY_OP(negative, Negative);
+SRCS_UNARY_OP(reciprocal, Recip<>);
+SRCS_UNARY_OP(rsqrt, Rsqrt<>);
+SRCS_UNARY_OP(sign, Sign);
+SRCS_UNARY_OP(sine, Sine);
+SRCS_UNARY_OP(sinh, Sinh);
+SRCS_UNARY_OP(tanh_derivative, TanhDerivative);
+SRCS_UNARY_OP(tanhshrink, Tanhshrink);
 
 #undef SRCS_UNARY_OP
 
-template <sfpi::DataLayout LAYOUT>
-using LtSrcs = ckernel::sfpu::CompFloatSrcs<SfpuType::lt, LAYOUT>;
-template <sfpi::DataLayout LAYOUT>
-using GtSrcs = ckernel::sfpu::CompFloatSrcs<SfpuType::gt, LAYOUT>;
-template <sfpi::DataLayout LAYOUT>
-using LeSrcs = ckernel::sfpu::CompFloatSrcs<SfpuType::le, LAYOUT>;
-template <sfpi::DataLayout LAYOUT>
-using GeSrcs = ckernel::sfpu::CompFloatSrcs<SfpuType::ge, LAYOUT>;
-
-// SrcS op type of a float BinaryOp, as srcs_binary_op<BINOP>::type<LAYOUT>.
+// Op tag of a float BinaryOp, as srcs_binary_op<BINOP>::type.
 template <ckernel::BinaryOp BINOP>
 struct srcs_binary_op;
 
-#define SRCS_BINARY_OP(BINARY_OP, SRCS_OP)              \
+#define SRCS_BINARY_OP(BINARY_OP, ...)                  \
     template <>                                         \
     struct srcs_binary_op<ckernel::BinaryOp::BINARY_OP> \
     {                                                   \
-        template <sfpi::DataLayout LAYOUT>              \
-        using type = SRCS_OP<LAYOUT>;                   \
+        using type = ckernel::op::__VA_ARGS__;          \
     }
 
-SRCS_BINARY_OP(ADD, ckernel::sfpu::AddSrcs);
-SRCS_BINARY_OP(SUB, ckernel::sfpu::SubSrcs);
-SRCS_BINARY_OP(RSUB, ckernel::sfpu::RsubSrcs);
-SRCS_BINARY_OP(MUL, ckernel::sfpu::MulSrcs);
-SRCS_BINARY_OP(LT, LtSrcs);
-SRCS_BINARY_OP(GT, GtSrcs);
-SRCS_BINARY_OP(LE, LeSrcs);
-SRCS_BINARY_OP(GE, GeSrcs);
-SRCS_BINARY_OP(ATAN2, ckernel::sfpu::Atan2Srcs);
+SRCS_BINARY_OP(ADD, Add<>);
+SRCS_BINARY_OP(SUB, Sub);
+SRCS_BINARY_OP(RSUB, Rsub);
+SRCS_BINARY_OP(MUL, Mul);
+SRCS_BINARY_OP(LT, CompFloat<SfpuType::lt>);
+SRCS_BINARY_OP(GT, CompFloat<SfpuType::gt>);
+SRCS_BINARY_OP(LE, CompFloat<SfpuType::le>);
+SRCS_BINARY_OP(GE, CompFloat<SfpuType::ge>);
+SRCS_BINARY_OP(ATAN2, Atan2<>);
 
 #undef SRCS_BINARY_OP
 

@@ -36,25 +36,27 @@ struct ReluMath {
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) { return sfpi::rectified_linear_unit(in); }
 };
 
-/**
- * @brief ReLU of a Dest span in place: out = max(0, x).
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- */
+/** @brief Math of op::Relu on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Relu, LAYOUT> {
+    using type = ReluMath;
+};
+
+// ReLU of a Dest span in place; LAYOUT Default lets the HW derive the format from the ALU config.
 template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void _calculate_relu_() {
+    // Own loop, not SfpuDestOp: ckernel_sfpu_dest.h reaches this header (through tt-llk's ckernel_sfpu.h) before it
+    // declares SfpuDestOp.
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const auto setup = math_setup<ReluMath>();
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<ReluMath, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        calculate_operands<ReluMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
-/** @brief SrcS ReLU op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using ReluSrcs = SrcsUnary<ReluMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
-
+// A relu threshold, given as a float or as its fp32 bit pattern, as the bit pattern.
 template <typename T>
 inline std::uint32_t _relu_threshold_bits_(T threshold) {
     static_assert(
@@ -87,26 +89,23 @@ struct LeakyReluMath {
     }
 };
 
-/**
- * @brief Leaky ReLU of a Dest span in place: x where the sign bit is clear, x * slope elsewhere.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param slope: the slope as an fp32 bit pattern.
- */
+/** @brief Math of op::LeakyRelu on Dest and SrcS; value: the slope as an fp32 bit pattern. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::LeakyRelu, LAYOUT> {
+    using type = LeakyReluMath;
+};
+
+// Leaky ReLU of a Dest span in place; slope is an fp32 bit pattern.
 template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void _calculate_lrelu_(const std::uint32_t slope) {
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     const auto setup = math_setup<LeakyReluMath>(slope);
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<LeakyReluMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+        calculate_operands<LeakyReluMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS leaky ReLU op type, run(num_tiles, slope) with the slope as an fp32 bit pattern; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using LeakyReluSrcs = SrcsUnary<LeakyReluMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 /** @brief ReLU-min math policy, out = max(x, threshold); shared by Dest and SrcS. */
 struct ReluMinMath {
@@ -127,12 +126,13 @@ struct ReluMinMath {
     }
 };
 
-/**
- * @brief ReLU-min of a Dest span in place: out = max(x, threshold).
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param threshold: the lower bound, a float or its fp32 bit pattern.
- */
+/** @brief Math of op::ReluMin on Dest and SrcS; value: the lower bound as an fp32 bit pattern. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::ReluMin, LAYOUT> {
+    using type = ReluMinMath;
+};
+
+// ReLU-min of a Dest span in place; threshold is a float or its fp32 bit pattern.
 template <
     typename VectorType,
     bool APPROXIMATION_MODE,
@@ -146,14 +146,10 @@ inline void _relu_min_(T threshold) {
     const auto setup = math_setup<ReluMinMath>(_relu_threshold_bits_(threshold));
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<ReluMinMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+        calculate_operands<ReluMinMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS ReLU-min op type, run(num_tiles, threshold) with the lower bound as an fp32 bit pattern; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using ReluMinSrcs = SrcsUnary<ReluMinMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 /** @brief ReLU-max math policy, out = max(0, min(x, threshold)); shared by Dest and SrcS. */
 struct ReluMaxMath {
@@ -174,12 +170,13 @@ struct ReluMaxMath {
     }
 };
 
-/**
- * @brief ReLU-max of a Dest span in place: out = max(0, min(x, threshold)).
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param threshold: the upper bound, a float or its fp32 bit pattern.
- */
+/** @brief Math of op::ReluMax on Dest and SrcS; value: the upper bound as an fp32 bit pattern. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::ReluMax, LAYOUT> {
+    using type = ReluMaxMath;
+};
+
+// ReLU-max of a Dest span in place; threshold is a float or its fp32 bit pattern.
 template <
     typename VectorType,
     bool APPROXIMATION_MODE,
@@ -193,14 +190,10 @@ inline void _relu_max_(T threshold) {
     const auto setup = math_setup<ReluMaxMath>(_relu_threshold_bits_(threshold));
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<ReluMaxMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+        calculate_operands<ReluMaxMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
-
-/** @brief SrcS ReLU-max op type, run(num_tiles, threshold) with the upper bound as an fp32 bit pattern; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using ReluMaxSrcs = SrcsUnary<ReluMaxMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 }  // namespace sfpu
 }  // namespace ckernel

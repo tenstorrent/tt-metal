@@ -5,10 +5,12 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_exp.h"  // _float_to_int32_for_exp_21f_ (BF16 CDF path)
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_piecewise_rational.h"
@@ -34,12 +36,9 @@ namespace ckernel::sfpu {
 // starts in. Quasar cannot execute while recording, so the body is recorded, then replayed per pass.
 // =============================================================================
 
-/**
- * @brief Approximate GELU math policy, shared by Dest and SrcS: 0.5 * x + f(|x|), f from the 6-segment SFPU LUT.
- *
- * @note init_op() overwrites the SFPU constants in LReg9-14 (0.0, 1.0, -1.0 and vConstFloatPrgm0-2) with the
- *       table: no sfpi code that needs them may run between it and the rows.
- */
+// Approximate GELU math policy, shared by Dest and SrcS: 0.5 * x + f(|x|), f from the 6-segment SFPU LUT. init_op()
+// overwrites the SFPU constants in LReg9-14 (0.0, 1.0, -1.0 and vConstFloatPrgm0-2) with the table: no sfpi code
+// that needs them may run between it and the rows.
 struct GeluAppxMath {
     using value_type = sfpi::vFloat;
 
@@ -73,12 +72,8 @@ inline constexpr unsigned GELU_APPX_REPLAY_START = 0;
 // Load, store, and the two instructions of GeluAppxMath::apply (LUT, MAD).
 inline constexpr unsigned GELU_APPX_REPLAY_LEN = 4;
 
-/**
- * @brief Approximate GELU of a Dest span in place: @ref GeluAppxMath, software-pipelined across the passes.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref gelu_init with APPROXIMATION_MODE before this.
- */
+// Approximate GELU of a Dest span in place: GeluAppxMath, software-pipelined across the passes. Call gelu_init with
+// APPROXIMATION_MODE first.
 template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_gelu_appx() {
     static_assert(ITERATIONS >= 1, "calculate_gelu_appx needs at least one pass");
@@ -108,10 +103,6 @@ inline void calculate_gelu_appx() {
     }
     Output{}.store(0, sfpi::vFloat(sfpi::l_reg[GELU_APPX_RESULT_LREG]));
 }
-
-/** @brief SrcS approximate GELU op type; Sfpi only. Its init_op() overwrites the SFPU constants in LReg9-14. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using GeluAppxSrcs = SrcsUnary<GeluAppxMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // =============================================================================
 // Forward GELU - Piecewise CDF Approximation
@@ -260,12 +251,8 @@ constexpr float GELU_ERF_DEN[17] = {  // even powers only (c1=0, c3=0, ..., c15=
     0.0f,
     -6.7350725691e-12f};
 
-/**
- * @brief Accurate GELU math policy, shared by Dest and SrcS; the LUT approximation is @ref calculate_gelu_appx.
- *
- * @tparam IS_FP32: 32-bit register: the fp32 rational-erf path. A 16-bit one takes the piecewise CDF and rounds
- *         the result to bf16.
- */
+// Accurate GELU math policy, shared by Dest and SrcS. IS_FP32: 32-bit register, the fp32 rational-erf path; a 16-bit
+// one takes the piecewise CDF and rounds the result to bf16.
 template <bool IS_FP32>
 struct GeluMath {
     using value_type = sfpi::vFloat;
@@ -328,15 +315,14 @@ struct GeluMath {
     }
 };
 
-/**
- * @brief Program the constants the selected GELU implementation reads.
- *
- * @tparam APPROXIMATION_MODE: Select the LUT path (loads the 6-segment table), values = <true/false>
- * @tparam is_fp32_dest_acc_en: For the non-approximate path, select the fp32 rational-erf variant,
- *         which needs the Newton-Raphson constant its reciprocal refines with.
- * @note The surrounding @ref llk_math_eltwise_unary_sfpu_init resets the counters, so unlike the
- *       Blackhole kernel this init only programs constants.
- */
+/** @brief Math of op::Gelu<APPROXIMATION_MODE> on Dest and SrcS: the LUT math, or the accurate one of the layout. */
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::Gelu<APPROXIMATION_MODE>, LAYOUT> {
+    using type = std::conditional_t<APPROXIMATION_MODE, GeluAppxMath, GeluMath<LAYOUT == sfpi::DataLayout::F32>>;
+};
+
+// Program the constants the selected GELU reads (and ADDR_MOD_6 for the LUT path). The surrounding
+// llk_math_eltwise_unary_sfpu_init resets the counters, so unlike the Blackhole kernel this init does not.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 inline void gelu_init() {
     if constexpr (APPROXIMATION_MODE) {
@@ -349,16 +335,7 @@ inline void gelu_init() {
     }
 }
 
-/**
- * @brief Compute GELU in-place over a Dest tile.
- *
- * @tparam APPROXIMATION_MODE: Select the LUT path, values = <true/false>
- * @tparam is_fp32_dest_acc_en: 32-bit Dest; selects the fp32 rational-erf path and skips the
- *         round-to-nearest-bf16 conversion the 16-bit Dest store needs.
- * @tparam ITERATIONS: Number of SFPU loop iterations over the Dest face.
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref gelu_init with matching template args first.
- */
+// GELU of a Dest span in place; call gelu_init with the same APPROXIMATION_MODE and is_fp32_dest_acc_en first.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
@@ -366,29 +343,48 @@ template <
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_gelu() {
     using Math = GeluMath<is_fp32_dest_acc_en>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
 
     if constexpr (APPROXIMATION_MODE) {
         calculate_gelu_appx<ITERATIONS, LAYOUT>();
     } else if constexpr (is_fp32_dest_acc_en) {
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
 #pragma GCC unroll 0
         for (int d = 0; d < ITERATIONS; d++) {
-            calculate_unary_operands<Math, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+            calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Operand{}, Operand{});
             sfpi::dst_reg++;
         }
     } else {
-        // unroll 8 fills the SFPU pipeline across 8 independent dst-tile chains.
-#pragma GCC unroll 8
-        for (int d = 0; d < ITERATIONS; d++) {
-            calculate_unary_operands<Math, 1 /*ITERATIONS*/>(Operand{}, Operand{});
-            sfpi::dst_reg++;
-        }
+        // The shared loop: unroll 8 fills the SFPU pipeline across 8 independent dst-tile chains.
+        SfpuDestOp<Math, LAYOUT, ITERATIONS>::calculate();
     }
 }
 
-/** @brief SrcS accurate GELU op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using GeluSrcs =
-    SrcsUnary<GeluMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest approximate GELU op type: the pipelined ADDR_MOD_6 loop, see @ref calculate_gelu_appx. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<GeluAppxMath, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<GeluAppxMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { gelu_init<true /*APPROXIMATION_MODE*/, false /*is_fp32_dest_acc_en*/>(); }
+    static void calculate() { calculate_gelu_appx<ITERATIONS, LAYOUT>(); }
+};
+
+/** @brief Dest accurate fp32 GELU op type: the loop of @ref calculate_gelu, which is not unrolled. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<GeluMath<true /*IS_FP32*/>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<GeluMath<true /*IS_FP32*/>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { GeluMath<true /*IS_FP32*/>::init_op(); }
+    static void calculate() {
+        calculate_gelu<false /*APPROXIMATION_MODE*/, true /*is_fp32_dest_acc_en*/, ITERATIONS, LAYOUT>();
+    }
+};
 
 }  // namespace ckernel::sfpu

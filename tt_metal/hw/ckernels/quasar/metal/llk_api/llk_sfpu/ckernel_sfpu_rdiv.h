@@ -9,6 +9,7 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_converter.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_recip.h"
 #include "cmath_common.h"
 #include "ckernel_sfpu_rounding_ops.h"
@@ -18,13 +19,8 @@
 namespace ckernel {
 namespace sfpu {
 
-/**
- * @brief Reverse-divide math policy, out = value / x, shared by Dest and SrcS.
- *
- * @tparam APPROXIMATION_MODE: LUT-only reciprocal, no Newton refinement.
- * @tparam IS_FP32: 32-bit register: two Newton steps. A 16-bit one takes one step and rounds the reciprocal to bf16.
- * @tparam ROUNDING_MODE: None, or Trunc / Floor of the quotient.
- */
+// Reverse-divide math policy, out = value / x, shared by Dest and SrcS. APPROXIMATION_MODE: LUT-only reciprocal.
+// IS_FP32: two Newton steps; false takes one and rounds the reciprocal to bf16. ROUNDING_MODE: Trunc / Floor of out.
 template <bool APPROXIMATION_MODE, bool IS_FP32, RoundingMode ROUNDING_MODE>
 struct RdivMath {
     using value_type = sfpi::vFloat;
@@ -63,13 +59,14 @@ struct RdivMath {
     }
 };
 
-/**
- * @brief Reverse divide of a Dest span in place: out = value / x.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param value: the numerator as an fp32 bit pattern.
- * @note Call @ref rdiv_init with the same APPROXIMATION_MODE before this.
- */
+// Math of op::Rdiv on Dest and SrcS; two Newton steps on the F32 layout, one and a bf16 reciprocal elsewhere.
+template <bool APPROXIMATION_MODE, RoundingMode ROUNDING_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::Rdiv<APPROXIMATION_MODE, ROUNDING_MODE>, LAYOUT> {
+    using type = RdivMath<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32, ROUNDING_MODE>;
+};
+
+// Reverse divide of a Dest span in place, out = value / x; value is the numerator as an fp32 bit pattern. Call
+// rdiv_init with the same APPROXIMATION_MODE first.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
@@ -78,25 +75,8 @@ template <
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_rdiv(const std::uint32_t value) {
     using Math = RdivMath<APPROXIMATION_MODE, is_fp32_dest_acc_en, rounding_mode>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const auto setup = math_setup<Math>(value);
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<Math, LAYOUT, ITERATIONS>::calculate(value);
 }
-
-/** @brief SrcS reverse-divide op type, run(num_tiles, value) with the numerator as an fp32 bit pattern; Sfpi only. */
-template <
-    sfpi::DataLayout LAYOUT,
-    bool APPROXIMATION_MODE = false,
-    RoundingMode ROUNDING_MODE = RoundingMode::None,
-    SfpuImpl IMPL = SfpuImpl::Sfpi>
-using RdivSrcs = SrcsUnary<
-    RdivMath<APPROXIMATION_MODE, SrcsLayout<LAYOUT>::is_32bit, ROUNDING_MODE>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 template <bool APPROXIMATION_MODE>
 void rdiv_init() {

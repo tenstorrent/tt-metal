@@ -9,6 +9,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_srcs.h"
@@ -18,33 +19,9 @@
 namespace ckernel {
 namespace sfpu {
 
-/**
- * @brief Compute atan2(y, x) for one SFPU vector, resolved into the correct quadrant.
- *
- * Reduces to a minimax polynomial in a = min(|x|,|y|) / max(|x|,|y|) on [0, 1], then folds
- * the quadrant back in from the operand signs. IEEE corner cases (|x| == |y|, both zero,
- * negative-signed x including -0.0, and NaN in either operand) are handled explicitly.
- *
- * Dest width and APPROXIMATION_MODE control independent pieces:
- *   - Polynomial: 7-term when @p is_fp32_dest_acc_en, otherwise 3-term. Unaffected by
- *     APPROXIMATION_MODE.
- *   - Store rounding: round-to-nearest bf16 only when Dest is 16-bit. An FP32 Dest
- *     keeps the full-width result even when APPROXIMATION_MODE is true.
- *   - Reciprocal for @c a: LUT seed only (0 Newton steps) when APPROXIMATION_MODE is
- *     true or Dest is 16-bit; LUT seed plus two Newton-Raphson steps only for FP32 Dest
- *     with APPROXIMATION_MODE false.
- *
- * @tparam APPROXIMATION_MODE Selects the reciprocal used to form @c a. Does not select
- *         the polynomial or the bf16 store round — those follow Dest width only.
- * @tparam is_fp32_dest_acc_en 32-bit Dest: 7-term polynomial, no bf16 store round, and
- *         (when APPROXIMATION_MODE is false) a Newton-refined reciprocal.
- * @param y: Numerator operand; its sign is copied onto the result.
- * @param x: Denominator operand; a negative sign reflects the result into the
- *        second/third quadrant.
- * @note Call @ref calculate_sfpu_atan2_init with matching template args first. Init
- *       programs the reciprocal path that matches the combination above (Newton
- *       constant only for the FP32 precise reciprocal).
- */
+// atan2(y, x) of one row, quadrant-resolved, with the IEEE corner cases (|x| == |y|, both zero, -0.0, NaN).
+// Dest width alone picks the polynomial (7-term on 32-bit, else 3-term) and the bf16 store round (16-bit only);
+// APPROXIMATION_MODE only keeps the reciprocal at its LUT seed (two Newton steps on a precise 32-bit Dest).
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_atan2_(sfpi::vFloat y, sfpi::vFloat x) {
     // Reciprocal only: LUT seed is bf16-accurate; two Newton steps are used solely on
@@ -151,23 +128,13 @@ struct Atan2Math {
     }
 };
 
-/**
- * @brief Apply atan2 over two Dest operand tiles into a result tile.
- *
- * @tparam APPROXIMATION_MODE Forwarded to @ref _sfpu_atan2_; selects only the
- *         reciprocal (LUT-only vs Newton), not the polynomial or store rounding.
- * @tparam ITERATIONS: Number of SFPU loop iterations over the Dest tile.
- * @tparam is_fp32_dest_acc_en Whether Dest is in FP32 mode; must match the init.
- *         Selects the 7-term vs 3-term polynomial and whether the result is
- *         rounded to bf16.
- * @tparam TILE_SHAPE: Destination tile shape used to derive the operand stride.
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param dst_index_in0: Dest tile index of the y operand.
- * @param dst_index_in1: Dest tile index of the x operand.
- * @param dst_index_out: Dest tile index the result is written to; may alias either operand.
- * @note Call @ref calculate_sfpu_atan2_init with the same APPROXIMATION_MODE /
- *       is_fp32_dest_acc_en before this function.
- */
+/** @brief Math of op::Atan2 on Dest and SrcS; a 32-bit layout takes the 7-term polynomial. */
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::Atan2<APPROXIMATION_MODE>, LAYOUT> {
+    using type = Atan2Math<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// atan2(in0, in1) over two Dest tiles into a third; call calculate_sfpu_atan2_init with the same arguments first.
 template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,
@@ -176,33 +143,11 @@ template <
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_sfpu_atan2(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-    constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const Operand in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
-    const Operand in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
-    const Operand out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_binary_operands<Atan2Math<APPROXIMATION_MODE, is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(in0, in1, out);
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<Atan2Math<APPROXIMATION_MODE, is_fp32_dest_acc_en>, LAYOUT, ITERATIONS, TILE_SHAPE>::calculate(
+        dst_index_in0, dst_index_in1, dst_index_out);
 }
 
-/** @brief SrcS atan2 op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, bool APPROXIMATION_MODE = false, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using Atan2Srcs = SrcsBinary<
-    Atan2Math<APPROXIMATION_MODE, SrcsLayout<LAYOUT>::is_32bit>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
-
-/**
- * @brief Initialisation hook for atan2; programs the reciprocal used to form @c a.
- *
- * @tparam APPROXIMATION_MODE Must match @ref calculate_sfpu_atan2. true (or a 16-bit
- *         Dest) selects the LUT-only reciprocal init; Newton-Raphson constants are
- *         programmed only for FP32 Dest with APPROXIMATION_MODE false.
- * @tparam is_fp32_dest_acc_en Must match @ref calculate_sfpu_atan2.
- */
+// Programs the reciprocal Atan2Math uses; APPROXIMATION_MODE and is_fp32_dest_acc_en as for calculate_sfpu_atan2.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 inline void calculate_sfpu_atan2_init() {
     Atan2Math<APPROXIMATION_MODE, is_fp32_dest_acc_en>::init_op();

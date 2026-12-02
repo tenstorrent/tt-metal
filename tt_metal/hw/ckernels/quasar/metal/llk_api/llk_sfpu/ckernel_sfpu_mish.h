@@ -8,83 +8,114 @@
 #include "ckernel_defs.h"
 
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_exp.h"
-#include "ckernel_sfpu_recip.h"
-#include "cmath_common.h"
 #include "ckernel_sfpu_operand.h"
+#include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_srcs.h"
+#include "cmath_common.h"
 
 namespace ckernel::sfpu {
 
-/**
- * Mish activation function:  mish(x) = x * tanh(softplus(x)) = x * tanh(log(1+exp(x)))
- *
- * Reducing to algebraic identity:
- *
- *     tanh(softplus(x)) = u (u + 2) / (u^2 + 2u + 2),  where u = exp(x)
- *                       = 1 - 2 / (u^2 + 2u + 2)
- * In order to avoid catastrophic cancellation for sufficiently large positive x,
- * for x >= 0, we use the rewritten form while for x < 0, we use the original form.
- *     x >= 0:  mish(x) = x * (1 - 2 / (u^2 + 2u + 2))
- *     x <  0:  mish(x) = x * u(u+2) / (u^2 + 2u + 2)
- *
- * The second form causes numerator ≈ denominator for sufficiently large positive x,
- * so any relative error in reciprocal is amplified by x. This is because _sfpu_reciprocal_<0>
- * calls sfpi::approx_recip (~7-bit mantissa, ~0.4% relative error). By using the first form
- * the relative error in reciprocal is scaled by 2 / denom instead of by x.
- * The equivalent form x - 2x * inv_denom gives recip-error scaled as |x|·(2/denom) instead of 2/denom.
- * WH does not need this rearrangement since we use Sollya quadratic (~1e-5 relative error).
- *
- * Saturation: For x >= 8.0, mish(x) is approximated as x.
- */
-/** @brief Mish math policy, shared by Dest and SrcS. */
+// One Newton step on y ~ 1/d (Prgm0 = 2.0). No 0 / inf / NaN guard: d is in [2, ~8.9e6] for x < 8.
+sfpi_inline sfpi::vFloat _mish_recip_nr_(const sfpi::vFloat d, const sfpi::vFloat y) {
+    sfpi::vFloat t = sfpi::vConstFloatPrgm0 - d * y;
+    return y * t;
+}
+
+// _sfpu_exp_21f_bf16_ for x < 8, where its overflow handling can't trigger, with the polynomial
+// coefficients in Prgm1..3 (set by mish_init) instead of loaded every pass.
+template <bool is_fp32_dest_acc_en>
+sfpi_inline sfpi::vFloat _mish_exp_21f_(const sfpi::vFloat x) {
+    constexpr float ONE_LN2 = 1.4426950216293334961f;
+    sfpi::vFloat xlog2 = sfpi::max(x * ONE_LN2 + 127.f, 0.0f);
+    sfpi::vFloat z = sfpi::as<sfpi::vFloat>(_float_to_int32_for_exp_21f_(xlog2));
+    sfpi::vInt exponential_part = sfpi::exexp(z, sfpi::ExponentMode::Biased);
+    sfpi::vMag fractional_part = sfpi::exman(z);
+    sfpi::vFloat frac = sfpi::convert<sfpi::vFloat>(fractional_part, sfpi::RoundMode::Nearest);
+    frac = PolynomialEvaluator::eval(frac, sfpi::vConstFloatPrgm1, sfpi::vConstFloatPrgm2, sfpi::vConstFloatPrgm3);
+    sfpi::vFloat y = sfpi::setexp(frac, exponential_part);
+    if constexpr (!is_fp32_dest_acc_en) {
+        y = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
+    }
+    return y;
+}
+
+// _sfpu_exp_fp32_accurate_ for -88 <= a < 8: no overflow handling, and three coefficients in
+// Prgm1..3 (set by mish_init). The underflow case (result 0) stays.
+sfpi_inline sfpi::vFloat _mish_exp_fp32_(const sfpi::vFloat a) {
+    sfpi::vInt i;
+    sfpi::vFloat j = _sfpu_round_to_nearest_int32_(1.442695f * a, i);
+    sfpi::vFloat f = j * -6.93145752e-1f + a;
+    f = j * -1.42860677e-6f + f;
+
+    sfpi::vFloat r = 1.37805939e-3f;
+    r = r * f + 8.37312452e-3f;
+    r = r * f + sfpi::vConstFloatPrgm1;  // 4.16695364e-2f
+    r = r * f + sfpi::vConstFloatPrgm2;  // 1.66664720e-1f
+    r = r * f + sfpi::vConstFloatPrgm3;  // 4.99999851e-1f
+    r = r * f + 1.0f;
+    r = r * f + 1.0f;
+
+    sfpi::vInt e = sfpi::exexp(r, sfpi::ExponentMode::Biased) + i;
+    sfpi::vFloat y = sfpi::setexp(r, e);
+    v_if(e < 1) { y = 0.0f; }
+    v_endif;
+    return y;
+}
+
+// Mish math policy, shared by Dest and SrcS: mish(x) = x * tanh(softplus(x)). With u = exp(x), n = u (u + 2) and
+// d = (1 + u)^2 + 1 = n + 2, tanh(softplus(x)) = n / d = 1 - 2 / d. x >= 0 takes x * (1 - 2 / d), which avoids
+// cancellation for large x, where the reciprocal's error would be scaled by x; x < 0 takes x * (n / d). Both forms are
+// computed and selected by sign, and x >= 8 returns x.
 template <bool APPROXIMATION_MODE, bool IS_FP32>
 struct MishMath {
     using value_type = sfpi::vFloat;
 
+    static constexpr bool exp_fp32_accurate = IS_FP32 && !APPROXIMATION_MODE;
+
     static void init_op() {
-        // Newton-Raphson constant of the inline reciprocal.
-        _init_reciprocal_<APPROXIMATION_MODE>();
+        // 2.0 for u + 2, 1 - 2 / d and the Newton steps.
+        sfpi::vConstFloatPrgm0 = 2.0f;
+        if constexpr (exp_fp32_accurate) {
+            // _mish_exp_fp32_ coefficients.
+            sfpi::vConstFloatPrgm1 = 4.16695364e-2f;
+            sfpi::vConstFloatPrgm2 = 1.66664720e-1f;
+            sfpi::vConstFloatPrgm3 = 4.99999851e-1f;
+        } else {
+            // _mish_exp_21f_ coefficients.
+            sfpi::vConstFloatPrgm1 = EXP_21F_BF16_C0;
+            sfpi::vConstFloatPrgm2 = EXP_21F_BF16_C1;
+            sfpi::vConstFloatPrgm3 = EXP_21F_BF16_C2;
+        }
     }
 
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
         constexpr float SAT_HI = 8.0f;
 
-        // x >= SAT_HI: mish(x) ≈ x
-        sfpi::vFloat result = x;
-
-        v_if(x < SAT_HI) {
-            sfpi::vFloat u;
-            if constexpr (APPROXIMATION_MODE) {
-                u = _sfpu_exp_21f_bf16_<IS_FP32>(x);
-            } else {
-                u = _sfpu_exp_accurate_<IS_FP32>(x);
-            }
-
-            // denominator = (1 + u)^2 + 1 = u^2 + 2u + 2
-            sfpi::vFloat one_plus_u = u + 1.0f;
-            sfpi::vFloat denom = one_plus_u * one_plus_u + 1.0f;
-
-            sfpi::vFloat inv_denom;
-            if constexpr (APPROXIMATION_MODE) {
-                inv_denom = _sfpu_reciprocal_<0>(denom);
-            } else if constexpr (IS_FP32) {
-                inv_denom = _sfpu_reciprocal_<2>(denom);
-            } else {
-                inv_denom = _sfpu_reciprocal_<1>(denom);
-            }
-
-            v_if(x >= 0.0f) {
-                // x * (1 - 2/denom)
-                result = x * (1.0f - 2.0f * inv_denom);
-            }
-            v_else {
-                // Stable for x < 0: output x * u(u+2) / denom is itself small
-                sfpi::vFloat numerator = u * (u + 2.0f);
-                result = x * (numerator * inv_denom);
-            }
-            v_endif;
+        sfpi::vFloat u;
+        if constexpr (exp_fp32_accurate) {
+            // Below about -8.7e6 the exp's rounding trick breaks and gives NaN; exp(-88) is already 0.
+            u = _mish_exp_fp32_(sfpi::max(x, -88.0f));
+        } else {
+            u = _mish_exp_21f_<IS_FP32>(x);
         }
+        sfpi::vFloat denom = u + 1.0f;
+        denom = denom * denom + 1.0f;
+        // n goes before approx_recip so it fills the wait after the last SFPMAD.
+        sfpi::vFloat n = u * (u + sfpi::vConstFloatPrgm0);
+        sfpi::vFloat inv_denom = sfpi::approx_recip(denom);
+        if constexpr (!APPROXIMATION_MODE) {
+            inv_denom = _mish_recip_nr_(denom, inv_denom);
+        }
+        if constexpr (exp_fp32_accurate) {
+            inv_denom = _mish_recip_nr_(denom, inv_denom);
+        }
+        sfpi::vFloat t = n * inv_denom;
+        v_if(x >= 0.0f) { t = 1.0f - sfpi::vConstFloatPrgm0 * inv_denom; }
+        v_endif;
+        sfpi::vFloat result = x * t;
+        v_if(x >= SAT_HI) { result = x; }
         v_endif;
 
         if constexpr (!IS_FP32) {
@@ -94,42 +125,27 @@ struct MishMath {
     }
 };
 
-/**
- * @brief Mish of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref mish_init before this.
- */
+// Math of op::Mish on Dest and SrcS: the fp32 exponential and a second Newton step on the F32 layout.
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::Mish<APPROXIMATION_MODE>, LAYOUT> {
+    using type = MishMath<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Mish of a Dest span in place; call mish_init with the same template arguments first.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
     int ITERATIONS = 8,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_mish() {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<MishMath<APPROXIMATION_MODE, is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(
-            Operand{}, Operand{});
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<MishMath<APPROXIMATION_MODE, is_fp32_dest_acc_en>, LAYOUT, ITERATIONS>::calculate();
 }
 
-/** @brief SrcS mish op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, bool APPROXIMATION_MODE = false, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using MishSrcs = SrcsUnary<
-    MishMath<APPROXIMATION_MODE, SrcsLayout<LAYOUT>::is_32bit>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
-
-template <bool APPROXIMATION_MODE>
+// Programs the constants of MishMath: the exp coefficients differ between a 16-bit and a 32-bit Dest.
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 inline void mish_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    // exp does not need an init.
-    // calculate_mish uses the inline _sfpu_reciprocal_<N>, not _calculate_reciprocal_internal_
-    // so the SFPLOADMACRO fast-path init is not needed. But, we need _init_reciprocal_'s
-    // vConstFloatPrgm0 = 2.0f for the inline NR step. So, call it directly.
-    _init_reciprocal_<APPROXIMATION_MODE>();
+    MishMath<APPROXIMATION_MODE, is_fp32_dest_acc_en>::init_op();
 }
 
 }  // namespace ckernel::sfpu

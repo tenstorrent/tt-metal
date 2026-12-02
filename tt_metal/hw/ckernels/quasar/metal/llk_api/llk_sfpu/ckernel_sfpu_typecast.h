@@ -7,7 +7,9 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "ckernel_addrmod.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
@@ -18,9 +20,7 @@
 namespace ckernel {
 namespace sfpu {
 
-// Compile-time format classification for the typecast datapath. In the SFPU register file a
-// float loads to fp32 and an int loads to sign-magnitude int32, so the conversion sequence is
-// picked from these classes, not from individual formats.
+// Format classes of the typecast datapath: in the SFPU a float loads to fp32 and an int to sign-magnitude int32.
 template <DataFormat FMT>
 inline constexpr bool _typecast_is_fp16_() {
     return FMT == DataFormat::Float16 || FMT == DataFormat::Float16_b;
@@ -41,8 +41,7 @@ inline constexpr bool _typecast_is_unsigned_int_() {
     return FMT == DataFormat::UInt8 || FMT == DataFormat::UInt16;
 }
 
-// SFPLOAD / SFPSTORE layout of a typecast endpoint. A format with no dedicated SFPU mode (fp8, MX block
-// formats, 4-bit ints) takes FSrcB, the register-file format the HW implies; no named layout issues that mode.
+// SFPLOAD / SFPSTORE layout of a typecast endpoint; FSrcB for a format with no SFPU mode (fp8, MX, 4-bit ints).
 template <DataFormat FMT>
 inline constexpr sfpi::DataLayout _typecast_layout_() {
     if constexpr (FMT == DataFormat::Float16) {
@@ -66,9 +65,7 @@ inline constexpr sfpi::DataLayout _typecast_layout_() {
     }
 }
 
-// SFPI vector type that layout loads and stores: vFloat for floats and for FSrcB, vInt for Int32, vSMag for the
-// narrow signed ints and vUInt for the unsigned ones (an unsigned source zero-extends, so its sign-magnitude
-// view stays non-negative).
+// SFPI vector type that layout loads and stores, the layout_value_t of _typecast_layout_<FMT>().
 template <DataFormat FMT>
 using _typecast_value_t_ = std::conditional_t<
     FMT == DataFormat::Int32,
@@ -78,16 +75,14 @@ using _typecast_value_t_ = std::conditional_t<
         sfpi::vSMag,
         std::conditional_t<FMT == DataFormat::UInt16 || FMT == DataFormat::UInt8, sfpi::vUInt, sfpi::vFloat>>>;
 
-// fp32 -> fp16 narrow, picking the fp16a/fp16b variant from the destination format. Round-nearest-
-// even matches the validated TTI encoding (the immediate-descale path is int-only and unused here).
+// fp32 -> fp16 narrow to the fp16a/fp16b of the destination format, round to nearest even.
 template <DataFormat DST_FMT>
 sfpi_inline sfpi::vFloat _typecast_narrow_to_fp16_(sfpi::vFloat value) {
     using fp16_t = std::conditional_t<DST_FMT == DataFormat::Float16, sfpi::vFloat16a, sfpi::vFloat16b>;
     return sfpi::convert<fp16_t>(value, sfpi::RoundMode::NearestEven);
 }
 
-// sign-mag int32 -> 8-bit int round-and-narrow (the proven INT32_TO_(U)INT8 path), picking the
-// unsigned/signed variant from the destination format. Round-nearest-even matches the TTI baseline.
+// sign-magnitude int32 -> 8-bit int, signed or unsigned by the destination format, round to nearest even.
 template <DataFormat DST_FMT>
 sfpi_inline auto _typecast_narrow_to_int8_(sfpi::vInt value) {
     if constexpr (_typecast_is_unsigned_int_<DST_FMT>()) {
@@ -97,8 +92,7 @@ sfpi_inline auto _typecast_narrow_to_int8_(sfpi::vInt value) {
     }
 }
 
-// The value loaded with the layout of FMT, as VTYPE. Native Int32 is two's complement in Dest (unpack-to-dest
-// copies the L1 bits), so it is cast to sign-magnitude on the way in; a sign-magnitude Int32 is taken as it is.
+// The value loaded with the layout of FMT, as VTYPE; a two's-complement Int32 (Dest) is cast to sign-magnitude.
 template <typename VTYPE, DataFormat FMT, bool SIGN_MAGNITUDE_FORMAT>
 sfpi_inline VTYPE _typecast_loaded_as_(_typecast_value_t_<FMT> value) {
     if constexpr (FMT == DataFormat::Int32 && !SIGN_MAGNITUDE_FORMAT) {
@@ -108,8 +102,7 @@ sfpi_inline VTYPE _typecast_loaded_as_(_typecast_value_t_<FMT> value) {
     }
 }
 
-// The value the layout of FMT stores. An Int32 result arrives sign-magnitude and is stored as two's complement,
-// the native Int32 Dest/L1 encoding, unless the register holds sign-magnitude.
+// The value the layout of FMT stores; an Int32 result is cast to two's complement unless SIGN_MAGNITUDE_FORMAT.
 template <DataFormat FMT, bool SIGN_MAGNITUDE_FORMAT, typename TYPE>
 sfpi_inline _typecast_value_t_<FMT> _typecast_stored_as_(TYPE value) {
     if constexpr (FMT == DataFormat::Int32 && !SIGN_MAGNITUDE_FORMAT) {
@@ -119,8 +112,7 @@ sfpi_inline _typecast_value_t_<FMT> _typecast_stored_as_(TYPE value) {
     }
 }
 
-// Convert one SFPU pass worth of rows from SRC_FMT to DST_FMT. The (src,dst) classes pick the
-// sequence (a float is fp32 in the SFPU, an int is sign-mag int32; the store layout sets the output):
+// One row from SRC_FMT to DST_FMT; the (src, dst) classes pick the sequence:
 //   float->float : narrow via convert<fp16> (-> fp16), else store the loaded fp32 as-is.
 //   float->int   : one SFP_STOCH_RND to the narrow int (it rounds the full float and saturates).
 //                  Int32 has no such mode. Below 32767.5, SFPCAST keeps only 8 fraction bits, so
@@ -203,12 +195,8 @@ sfpi_inline _typecast_value_t_<DST_FMT> _typecast_convert_(_typecast_value_t_<SR
     }
 }
 
-/**
- * @brief Typecast math policy from SRC_FMT to DST_FMT, shared by Dest and SrcS.
- *
- * @tparam SIGN_MAGNITUDE_FORMAT: An Int32 endpoint is sign-magnitude in its register (SrcS) and needs no cast.
- *         Otherwise it is two's complement and is cast to sign-magnitude on the way in and back on the way out.
- */
+// Typecast math policy from SRC_FMT to DST_FMT, shared by Dest and SrcS. SIGN_MAGNITUDE_FORMAT: an Int32 endpoint is
+// sign-magnitude in its register (SrcS, or Dest after the FPU); otherwise it is two's complement and is cast.
 template <DataFormat SRC_FMT, DataFormat DST_FMT, bool SIGN_MAGNITUDE_FORMAT = false>
 struct TypecastMath {
     using value_type = _typecast_value_t_<SRC_FMT>;
@@ -231,14 +219,7 @@ struct TypecastMath {
     }
 };
 
-/**
- * @brief Program the address mode the typecast op walks Dest with.
- *
- * Sets ADDR_MOD_6 to post-increment Dest by one SFPU pass (Quasar writes SFP_ROWS = 2 rows per
- * pass), so the per-pass store advances Dest and the execute loop needs no separate increment.
- *
- * @note Call before @ref calculate_typecast, whose store walks Dest through ADDR_MOD_6.
- */
+// Program ADDR_MOD_6 (Dest += SFP_ROWS on store) and the float -> Int32 bound; call before calculate_typecast.
 inline void init_typecast() {
     addr_mod_t{
         .srca = {.incr = 0},
@@ -250,32 +231,17 @@ inline void init_typecast() {
     TypecastMath<DataFormat::Float32, DataFormat::Int32>::init_op();
 }
 
-// Convert one SFPU pass worth of rows from SRC_FMT to DST_FMT, each side with the layout of its format.
-// ADDR_MOD_6 post-increments Dest by one SFPU pass (SFP_ROWS), so the store both writes the result
-// and advances to the next pair of rows — replacing the per-iteration _incr_counters_. Requires
-// init_typecast to have programmed ADDR_MOD_6.
+// One row from SRC_FMT to DST_FMT; the ADDR_MOD_6 store also advances Dest, so the loop issues no increment.
 template <DataFormat SRC_FMT, DataFormat DST_FMT>
 sfpi_inline void _calculate_typecast_arith_sfp_rows_() {
+    using Math = TypecastMath<SRC_FMT, DST_FMT>;
     using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<_typecast_layout_<SRC_FMT>(), _typecast_value_t_<SRC_FMT>>>;
     using Output =
         SfpuOperand<SfpuReg::Dest, SfpiFormat<_typecast_layout_<DST_FMT>(), _typecast_value_t_<DST_FMT>, ADDR_MOD_6>>;
-    calculate_unary_operands<TypecastMath<SRC_FMT, DST_FMT>, 1 /*ITERATIONS*/>(Input{}, Output{});
+    calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Output{}, Input{});
 }
 
-/**
- * @brief Cast a Dest tile in place from SRC_FMT to DST_FMT, element by element.
- *
- * Each loop pass converts one SFPU pass worth of rows (SFP_ROWS) and stores the result back to
- * Dest through ADDR_MOD_6, which advances the Dest pointer — so no explicit increment is emitted.
- * MX / block-float typecasts are a pure unpack/pack gasket conversion (a datacopy) and never reach
- * this op; instantiating it with an MX endpoint is unsupported by design.
- *
- * @tparam SRC_FMT: Source data format (the format currently in Dest).
- * @tparam DST_FMT: Destination data format to convert each element to.
- * @tparam ITERATIONS: Number of SFPU passes (each covers SFP_ROWS rows) needed to span the tile.
- * @note Call @ref init_typecast first to program the ADDR_MOD_6 every path stores through,
- *       including the dedicated UInt16 → Float32 kernel.
- */
+// Cast a Dest tile in place from SRC_FMT to DST_FMT; call init_typecast first. MX casts are a datacopy, not this op.
 template <DataFormat SRC_FMT, DataFormat DST_FMT, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_typecast() {
     if constexpr (SRC_FMT == DataFormat::UInt16 && DST_FMT == DataFormat::Float32) {
@@ -289,17 +255,54 @@ inline void calculate_typecast() {
     }
 }
 
-/**
- * @brief SrcS typecast op type from the format of LAYOUT to the format of OUT_LAYOUT; Sfpi only.
- *
- * @note Both layouts must have the SrcS width: F16a with F16b, F32 with I32. An I32 slice holds sign-magnitude.
- */
-template <sfpi::DataLayout LAYOUT, sfpi::DataLayout OUT_LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using TypecastSrcs = SrcsUnary<
-    TypecastMath<SrcsLayout<LAYOUT>::format, SrcsLayout<OUT_LAYOUT>::format, true /*SIGN_MAGNITUDE_FORMAT*/>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>(),
-    OUT_LAYOUT>;
+// Data format a typecast layout stands for (the inverse of _typecast_layout_); Invalid for a layout with none.
+template <sfpi::DataLayout LAYOUT>
+inline constexpr DataFormat _typecast_format_() {
+    return LAYOUT == sfpi::DataLayout::F16a                                      ? DataFormat::Float16
+           : LAYOUT == sfpi::DataLayout::F16b                                    ? DataFormat::Float16_b
+           : LAYOUT == sfpi::DataLayout::F32                                     ? DataFormat::Float32
+           : LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32 ? DataFormat::Int32
+           : LAYOUT == sfpi::DataLayout::SM16                                    ? DataFormat::Int16
+           : LAYOUT == sfpi::DataLayout::SM8                                     ? DataFormat::Int8
+           : LAYOUT == sfpi::DataLayout::U16                                     ? DataFormat::UInt16
+           : LAYOUT == sfpi::DataLayout::U8                                      ? DataFormat::UInt8
+                                                                                 : DataFormat::Invalid;
+}
+
+// Math of op::Typecast<TO> on Dest and SrcS: from the format of LAYOUT to the format of TO, stored with TO. An Int32
+// end is sign-magnitude when its layout is SM32: the I32 slices of SrcS (input), TO = SM32 (a SrcS result).
+template <sfpi::DataLayout TO, sfpi::DataLayout LAYOUT>
+struct math_for<op::Typecast<TO>, LAYOUT> {
+    static constexpr DataFormat src_format = _typecast_format_<LAYOUT>();
+    static constexpr DataFormat dst_format = _typecast_format_<TO>();
+    using type = std::conditional_t<
+        src_format == DataFormat::Invalid || dst_format == DataFormat::Invalid,
+        NoMath,
+        TypecastMath<src_format, dst_format, LAYOUT == sfpi::DataLayout::SM32 || TO == sfpi::DataLayout::SM32>>;
+    static constexpr sfpi::DataLayout out_layout = TO;
+};
+
+/** @brief Dest typecast op type for two's-complement Int32: the ADDR_MOD_6 loop, see @ref calculate_typecast. */
+template <
+    DataFormat SRC_FMT,
+    DataFormat DST_FMT,
+    sfpi::DataLayout LAYOUT,
+    int ITERATIONS,
+    trisc::DstTileShape TILE_SHAPE,
+    sfpi::DataLayout OUT_LAYOUT>
+struct SfpuDestOp<TypecastMath<SRC_FMT, DST_FMT, false>, LAYOUT, ITERATIONS, TILE_SHAPE, OUT_LAYOUT>
+    : SfpuDestOpBase<
+          SfpuDestOp<TypecastMath<SRC_FMT, DST_FMT, false>, LAYOUT, ITERATIONS, TILE_SHAPE, OUT_LAYOUT>,
+          1 /*ARITY*/> {
+    static_assert(
+        LAYOUT == _typecast_layout_<SRC_FMT>() && OUT_LAYOUT == _typecast_layout_<DST_FMT>(),
+        "the layouts of a Dest typecast are those of its formats");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { init_typecast(); }
+    static void calculate() { calculate_typecast<SRC_FMT, DST_FMT, ITERATIONS>(); }
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

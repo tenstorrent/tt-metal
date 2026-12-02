@@ -10,6 +10,7 @@
 
 #include "sfpi.h"
 #include "ckernel_sfpu_converter.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_polyval.h"
 #include "ckernel_sfpu_recip.h"
@@ -18,30 +19,9 @@
 
 namespace ckernel::sfpu {
 
-/**
- * @brief Polygamma math policy, the fused SFPU kernel for ψ^(n)(x), shared by Dest and SrcS.
- *
- * Computes: ψ^(n)(x) = (-1)^(n+1) * n! * Σ_{k=0}^{∞} 1/(x+k)^(n+1)
- *
- * Uses exact summation for the first NUM_TERMS terms, then adds an
- * Euler-Maclaurin asymptotic tail correction for the remaining infinite sum.
- * This dramatically improves accuracy vs plain truncation (e.g. trigamma
- * max ULP drops from ~108 to ~1).
- *
- * Tail at z = x + NUM_TERMS (Euler-Maclaurin remainder with B₂, B₄, B₆ corrections):
- *   tail = 1/(n·z^n) + 1/(2·z^(n+1)) + B₂·(n+1)/(z^(n+2))
- *          + B₄·(n+1)(n+2)(n+3)/(z^(n+4))
- *          + B₆·(n+1)(n+2)(n+3)(n+4)(n+5)/(z^(n+6))
- * where B₂=1/6, B₄=-1/30, B₆=1/42 are Bernoulli numbers, giving coefficients
- *   (n+1)/12, -(n+1)(n+2)(n+3)/720, (n+1)(n+2)(n+3)(n+4)(n+5)/30240
- *
- * Parameters are passed as bit-cast uint32_t values:
- *   n_packed:     order n (as float bits)
- *   scale_packed: precomputed (-1)^(n+1) * n! (as float bits)
- *
- * @tparam APPROXIMATION_MODE: LUT-only reciprocals, no Newton refinement.
- * @tparam IS_FP32: 32-bit register; false rounds the result to bfloat16 and runs one Newton step, not two.
- */
+// Polygamma math policy, shared by Dest and SrcS: (-1)^(n+1) * n! * sum over k of 1/(x+k)^(n+1), the first NUM_TERMS
+// terms exactly, the rest by the Euler-Maclaurin tail with the B2, B4, B6 corrections (trigamma: ~108 -> ~1 ULP).
+// APPROXIMATION_MODE: LUT-only reciprocals. IS_FP32 false rounds the result to bfloat16 and runs one Newton step.
 template <bool APPROXIMATION_MODE, bool IS_FP32>
 struct PolygammaMath {
     using value_type = sfpi::vFloat;
@@ -156,14 +136,14 @@ struct PolygammaMath {
     }
 };
 
-/**
- * @brief Polygamma of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param n_packed: order n as an fp32 bit pattern.
- * @param scale_packed: (-1)^(n+1) * n! as an fp32 bit pattern.
- * @note Call @ref polygamma_init before this.
- */
+// Math of op::Polygamma on Dest and SrcS; the result is rounded to bfloat16 unless the layout is F32.
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::Polygamma<APPROXIMATION_MODE>, LAYOUT> {
+    using type = PolygammaMath<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Polygamma of a Dest span in place; n_packed and scale_packed are n and (-1)^(n+1) * n! as fp32 bit patterns. Call
+// polygamma_init first.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
@@ -171,21 +151,8 @@ template <
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_polygamma(std::uint32_t n_packed, std::uint32_t scale_packed) {
     using Math = PolygammaMath<APPROXIMATION_MODE, is_fp32_dest_acc_en>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const auto setup = math_setup<Math>(n_packed, scale_packed);
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<Math, LAYOUT, ITERATIONS>::calculate(n_packed, scale_packed);
 }
-
-/** @brief SrcS polygamma op type, run(num_tiles, n_packed, scale_packed); Sfpi only. */
-template <sfpi::DataLayout LAYOUT, bool APPROXIMATION_MODE = false, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using PolygammaSrcs = SrcsUnary<
-    PolygammaMath<APPROXIMATION_MODE, SrcsLayout<LAYOUT>::is_32bit>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 template <bool APPROXIMATION_MODE>
 void polygamma_init() {

@@ -5,10 +5,12 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "cmath_common.h"
 #include "ckernel_sfpu_converter.h"
 #include "ckernel_sfpu_expm1_cw.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 
@@ -16,13 +18,7 @@ namespace ckernel::sfpu {
 
 inline void celu_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
-// celu(x) = x for x>=0, alpha*(exp(x/alpha)-1) for x<0
-
-/**
- * @brief CELU math policy, shared by Dest and SrcS.
- *
- * @tparam IS_FP32: 32-bit register; false rounds the result to bfloat16.
- */
+/** @brief CELU math policy: x for x >= 0, alpha * (exp(x / alpha) - 1) below; a 16-bit register rounds to bf16. */
 template <bool IS_FP32>
 struct CeluMath {
     using value_type = sfpi::vFloat;
@@ -51,13 +47,13 @@ struct CeluMath {
     }
 };
 
-/**
- * @brief CELU of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @param param0: alpha as an fp32 bit pattern.
- * @param param1: 1 / alpha as an fp32 bit pattern.
- */
+/** @brief Math of op::Celu on Dest and SrcS; values: alpha, 1 / alpha as fp32 bit patterns. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Celu, LAYOUT> {
+    using type = CeluMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// CELU of a Dest span in place; param0 / param1: alpha and 1 / alpha as fp32 bit patterns.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
@@ -71,14 +67,22 @@ inline void calculate_celu(std::uint32_t param0, std::uint32_t param1) {
 // partial unroll outperforms both full (unroll 8) and no-unroll (~0.8us on WH)
 #pragma GCC unroll 2
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
-/** @brief SrcS CELU op type, run(num_tiles, alpha, alpha_recip) as fp32 bit patterns; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using CeluSrcs =
-    SrcsUnary<CeluMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest CELU op type: the partially unrolled loop of calculate_celu. */
+template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<CeluMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<CeluMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+    static void init_op() { celu_init(); }
+    static void calculate(const std::uint32_t alpha, const std::uint32_t alpha_recip) {
+        calculate_celu<false /*APPROXIMATION_MODE*/, IS_FP32, ITERATIONS, LAYOUT>(alpha, alpha_recip);
+    }
+};
 
 }  // namespace ckernel::sfpu

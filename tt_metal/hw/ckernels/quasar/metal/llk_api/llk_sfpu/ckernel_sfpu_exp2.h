@@ -7,10 +7,12 @@
 
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 #include "ckernel_sfpu_exp.h"
 #include "cmath_common.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 
@@ -130,7 +132,7 @@ sfpi_inline sfpi::vFloat _sfpu_exp2_bf16_(sfpi::vFloat x) {
 // Whether BF16 DEST runs the generated exp2 kernel as one call over the whole tile.
 inline constexpr bool exp2_bf16_whole_tile = false;
 
-/** @brief Exp2 (2^x) math policy, shared by Dest and SrcS. */
+/** @brief Exp2 (2^x) math policy, shared by Dest and SrcS. IS_FP32: 32-bit register; false rounds to bfloat16. */
 template <bool IS_FP32>
 struct Exp2Math {
     using value_type = sfpi::vFloat;
@@ -153,30 +155,42 @@ struct Exp2Math {
     }
 };
 
-/**
- * @brief Exp2 of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref exp2_init before this.
- */
+/** @brief Math of op::Exp2 on Dest and SrcS: fp32-accurate on F32, the bf16 kernel on a 16-bit layout. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Exp2, LAYOUT> {
+    using type = Exp2Math<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Exp2 of a Dest span in place; call exp2_init with the same is_fp32_dest_acc_en first. Own loop: it is not
+// unrolled, the shared Dest loop is.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
     int ITERATIONS = 8,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_exp2() {
+    using Math = Exp2Math<is_fp32_dest_acc_en>;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<Exp2Math<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
-/** @brief SrcS exp2 op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using Exp2Srcs =
-    SrcsUnary<Exp2Math<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest exp2 op type: the loop of @ref calculate_exp2, which is not unrolled. */
+template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<Exp2Math<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<Exp2Math<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
 
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { Exp2Math<IS_FP32>::init_op(); }
+    static void calculate() { calculate_exp2<false /*APPROXIMATION_MODE*/, IS_FP32, ITERATIONS, LAYOUT>(); }
+};
+
+// Reset the counters and program the constants of the selected variant.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 inline void exp2_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();

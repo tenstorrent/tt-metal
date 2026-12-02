@@ -6,6 +6,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_srcs.h"
@@ -130,17 +131,13 @@ sfpi_inline void erf_horner(sfpi::vFloat& numerator, sfpi::vFloat& denom, sfpi::
 // Whether BF16 DEST runs the generated erf kernel as one call over the whole tile.
 inline constexpr bool erf_bf16_whole_tile = false;
 
-/**
- * @brief Erf math policy, shared by Dest and SrcS.
- *
- * @tparam APPROXIMATION_MODE: LUT-only reciprocal; false adds two Newton steps.
- *
- * @note apply() is the operand form: the row loads its input twice.
- */
+/** @brief Erf math policy, shared by Dest and SrcS; APPROXIMATION_MODE: LUT-only reciprocal, false adds two Newton
+ *         steps. apply() is the operand form: the row loads its input twice. */
 template <bool APPROXIMATION_MODE>
 struct ErfMath {
     static_assert(ERF_NUM_TERMS >= 2 && ERF_DEN_TERMS >= 2, "Horner chains start from two coefficients");
     using value_type = sfpi::vFloat;
+    static constexpr int arity = 1;
 
     // The coefficients that stay in LRegs across the rows.
     using Setup = ErfLRegs;
@@ -194,33 +191,24 @@ struct ErfMath {
     }
 };
 
-/**
- * @brief Erf of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref erf_init with the same APPROXIMATION_MODE before this.
- */
+/** @brief Math of op::Erf<APPROXIMATION_MODE> on Dest and SrcS. */
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::Erf<APPROXIMATION_MODE>, LAYOUT> {
+    using type = ErfMath<APPROXIMATION_MODE>;
+};
+
+// Erf of a Dest span in place; call erf_init with the same APPROXIMATION_MODE first. The shared loop is unrolled,
+// so the coefficients stay in LRegs and the compiler replays one pass.
 template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = 8,
     bool is_fp32_dest_acc_en = true,
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_erf() {
-    using Math = ErfMath<APPROXIMATION_MODE>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const auto setup = math_setup<Math>();
-    // Unrolled so the coefficients above stay in LRegs; the compiler replays one pass.
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<ErfMath<APPROXIMATION_MODE>, LAYOUT, ITERATIONS>::calculate();
 }
 
-/** @brief SrcS erf op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, bool APPROXIMATION_MODE = false, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using ErfSrcs = SrcsUnary<ErfMath<APPROXIMATION_MODE>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
-
+// Reset the counters and program the reciprocal constant and the coefficients read from vConstFloatPrgm0..2.
 template <bool APPROXIMATION_MODE>
 void erf_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();

@@ -10,6 +10,7 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
@@ -26,9 +27,7 @@ namespace sfpu {
 // `_calculate_sigmoid_`, the raw-register form `_calculate_sigmoid_regs_`; also what silu composes with)
 // and the polynomial body `_sfpu_sigmoid_` (used by `clamped_silu_glu` / ttnn swiglu_sfpu). Not bit-equivalent.
 
-// Calculates SIGMOID for results already in registers, used as a helper function.
-// Input of sigmoid is expected to already be in src_reg, and the result will be stored in dest_reg.
-// work_reg is an intermediate register used for calculations.
+// Sigmoid of src_reg into dest_reg; work_reg is a scratch register.
 inline void _calculate_sigmoid_regs_(
     const std::uint32_t src_reg, const std::uint32_t work_reg, const std::uint32_t dest_reg) {
     // ALthough SFPMUL/SFPADD are 2 cycle instructions, we don't need a TTI_NOP
@@ -56,24 +55,17 @@ struct SigmoidMath {
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) { return sfpi::approx_recip(sfpi::approx_exp(-in) + 1.0f); }
 };
 
-/**
- * @brief Sigmoid of a Dest span in place.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- */
+/** @brief Math of op::Sigmoid on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Sigmoid, LAYOUT> {
+    using type = SigmoidMath;
+};
+
+// Sigmoid of a Dest span in place.
 template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void _calculate_sigmoid_() {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<SigmoidMath, 1 /*ITERATIONS*/>(Operand{}, Operand{});
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<SigmoidMath, LAYOUT, ITERATIONS>::calculate();
 }
-
-/** @brief SrcS sigmoid op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using SigmoidSrcs = SrcsUnary<SigmoidMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // SFPI sigmoid body used by clamped_silu_glu and ttnn's minimal_matmul swiglu_sfpu.
 // See the file-top comment for how this relates to calculate_sigmoid / _calculate_sigmoid_.
@@ -113,11 +105,7 @@ inline void sigmoid_init() {
     }
 }
 
-/**
- * @brief Sigmoid of a Dest span in place; the compute-API entry of @ref _calculate_sigmoid_.
- *
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- */
+// The compute-API entry of _calculate_sigmoid_.
 template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_sigmoid() {
     _calculate_sigmoid_<ITERATIONS, LAYOUT>();

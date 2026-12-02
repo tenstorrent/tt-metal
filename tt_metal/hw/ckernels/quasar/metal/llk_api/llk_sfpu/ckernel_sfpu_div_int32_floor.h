@@ -9,22 +9,19 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
-/**
- * @brief 32-bit integer division math policy (inputs: a, b), two's complement; shared by Dest and SrcS.
- *
- * @tparam FLOOR: "floor" rounding (toward -inf); false is "trunc" (toward zero).
- * @tparam SIGN_MAGNITUDE_FORMAT: Operands and result are sign-magnitude; every load is cast to 2's complement and
- *         the result is cast back before the store.
- * @note apply() is the operand form: it loads b, loads a between two SFPMAD, and loads both again for the sign.
- */
+// Int32 division math policy (inputs: a, b), shared by Dest and SrcS. FLOOR rounds toward -inf, else toward zero.
+// SIGN_MAGNITUDE_FORMAT: operands and result are sign-magnitude, cast to 2's complement and back around the division.
+// apply() is the operand form: it loads b, loads a between two SFPMAD, and loads both again for the sign.
 template <bool FLOOR, bool SIGN_MAGNITUDE_FORMAT = false>
 struct DivInt32FloorTruncMath {
     using value_type = sfpi::vInt;
+    static constexpr int arity = 2;
 
     // The mantissa alignment factor 2.0f**(23+10) that apply() reads from vConstFloatPrgm0.
     static void init_op() { sfpi::vConstFloatPrgm0 = 8589934592.0f; }
@@ -176,59 +173,41 @@ struct DivInt32FloorTruncMath {
     }
 };
 
-// 32-bit integer division of one Dest row.
-// Template parameter `floor` indicates whether "floor" (true) or "trunc"
-// (false) rounding mode should be used.
-template <bool floor>
-sfpi_inline void calculate_div_int32_body(
-    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr std::uint32_t dst_tile_size_sfpi = 32;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
-    calculate_binary_operands<DivInt32FloorTruncMath<floor>, 1 /*ITERATIONS*/>(
-        Operand{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)},
-        Operand{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)},
-        Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)});
-}
+/** @brief Math of op::DivInt32Floor on Dest and SrcS: I32 is two's complement, SM32 sign-magnitude. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::DivInt32Floor, LAYOUT> {
+    using type = DivInt32FloorTruncMath<true /*FLOOR*/, LAYOUT == sfpi::DataLayout::SM32>;
+};
 
+/** @brief Math of op::DivInt32Trunc on Dest and SrcS: I32 is two's complement, SM32 sign-magnitude. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::DivInt32Trunc, LAYOUT> {
+    using type = DivInt32FloorTruncMath<false /*FLOOR*/, LAYOUT == sfpi::DataLayout::SM32>;
+};
+
+// Int32 floor division of two's-complement Dest tiles; call div_floor_init first.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 sfpi_inline void calculate_div_int32_floor(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_div_int32_body<true>(dst_index_in0, dst_index_in1, dst_index_out);
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<DivInt32FloorTruncMath<true /*FLOOR*/>, sfpi::DataLayout::I32, ITERATIONS>::calculate(
+        dst_index_in0, dst_index_in1, dst_index_out);
 }
 
+// Int32 trunc division of two's-complement Dest tiles; call div_trunc_init first.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 sfpi_inline void calculate_div_int32_trunc(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_div_int32_body<false>(dst_index_in0, dst_index_in1, dst_index_out);
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<DivInt32FloorTruncMath<false /*FLOOR*/>, sfpi::DataLayout::I32, ITERATIONS>::calculate(
+        dst_index_in0, dst_index_in1, dst_index_out);
 }
 
-/** @brief SrcS Int32 floor and trunc division op types; SrcS holds sign-magnitude Int32. Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using DivInt32FloorSrcs = SrcsBinary<
-    DivInt32FloorTruncMath<true /*FLOOR*/, true /*SIGN_MAGNITUDE_FORMAT*/>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using DivInt32TruncSrcs = SrcsBinary<
-    DivInt32FloorTruncMath<false /*FLOOR*/, true /*SIGN_MAGNITUDE_FORMAT*/>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
-
+// Program the mantissa alignment factor; it does not depend on the rounding mode.
 template <bool APPROXIMATION_MODE>
 inline void div_trunc_init() {
-    // The constant does not depend on the rounding mode.
     DivInt32FloorTruncMath<false /*FLOOR*/>::init_op();
 }
 
+// Same constant as div_trunc_init.
 template <bool APPROXIMATION_MODE>
 inline void div_floor_init() {
     div_trunc_init<APPROXIMATION_MODE>();

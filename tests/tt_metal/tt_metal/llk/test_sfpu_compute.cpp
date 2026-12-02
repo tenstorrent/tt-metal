@@ -2667,8 +2667,7 @@ bool is_close_packed_sfpu_output(
     if (is_int8_binary_sfpu_op(op_name) || is_int32_binary_sfpu_op(op_name) || is_exact_float_binary_op(op_name) ||
         (is_quant_binary_sfpu_op(op_name) && op_name != "dequant") || op_name == "rsub_binary_rne" ||
         op_name == "binary_max" || op_name == "binary_min" || op_name == "reshuffle_rows" || op_name == "copy_dest" ||
-        op_name == "mask" || op_name == "mask_posinf" || op_name == "isclose" ||
-        op_name.starts_with("fill_rows_")) {
+        op_name == "mask" || op_name == "mask_posinf" || op_name == "isclose" || op_name.starts_with("fill_rows_")) {
         return vec_a == vec_b;
     }
     if (is_exact_unary_sfpu_op(op_name)) {
@@ -3284,8 +3283,9 @@ bool run_sfpu_all_same_buffer(distributed::MeshDevice& mesh_device, const SfpuCo
     const bool is_relu_family =
         test_config.sfpu_op == "relu" || test_config.sfpu_op == "relu_min" || test_config.sfpu_op == "relu_max";
     TT_FATAL(
-        !is_fp32 || is_relu_family || test_config.sfpu_op == "datacopy" || test_config.sfpu_op == "exp_exact_c",
-        "Float32 SFPU path supports relu / relu_min / relu_max / datacopy / exp_exact_c only in v1");
+        !is_fp32 || is_relu_family || test_config.sfpu_op == "datacopy" || test_config.sfpu_op == "exp_exact_c" ||
+            test_config.sfpu_op == "exponential",
+        "Float32 SFPU path supports relu / relu_min / relu_max / datacopy / exp_exact_c / exponential only in v1");
     const size_t element_size = is_fp32 ? sizeof(float) : sizeof(bfloat16);
     const size_t numel = byte_size / element_size;
     const int seed = sfpu_test_seed;
@@ -4431,7 +4431,8 @@ void run_quasar_sfpu_unpack_to_dest_fp32(
     size_t num_tiles,
     const std::string& sfpu_op,
     bool dst_full_sync_en,
-    size_t out_dfb_entries = 0) {
+    size_t out_dfb_entries = 0,
+    const std::string& compute_kernel = {}) {
     CoreRange core_range({0, 0}, {0, 0});
     CoreRangeSet core_range_set({core_range});
     unit_tests::compute::sfpu::SfpuConfig cfg{
@@ -4446,6 +4447,7 @@ void run_quasar_sfpu_unpack_to_dest_fp32(
         .unpack_to_dest = true,
         .en_32bit_dest = true,
         .out_dfb_entries = out_dfb_entries,
+        .compute_kernel = compute_kernel,
     };
     log_info(
         tt::LogTest,
@@ -4462,7 +4464,8 @@ void run_quasar_sfpu_unpack_to_dest_16b(
     size_t num_tiles,
     const std::string& sfpu_op,
     bool dst_full_sync_en,
-    size_t out_dfb_entries = 0) {
+    size_t out_dfb_entries = 0,
+    const std::string& compute_kernel = {}) {
     CoreRange core_range({0, 0}, {0, 0});
     CoreRangeSet core_range_set({core_range});
     unit_tests::compute::sfpu::SfpuConfig cfg{
@@ -4476,6 +4479,7 @@ void run_quasar_sfpu_unpack_to_dest_16b(
         .dst_full_sync_en = dst_full_sync_en,
         .unpack_to_dest = true,  // 16-bit operand unpack-to-dest (fp32_dest_acc_en stays false)
         .out_dfb_entries = out_dfb_entries,
+        .compute_kernel = compute_kernel,
     };
     log_info(
         tt::LogTest,
@@ -4586,6 +4590,15 @@ inline bool is_unary_sfpu_op_unsupported(tt::ARCH arch, const std::string& sfpu_
     // The bit-exact rsub rounding check is written for Quasar's kernel.
     if (arch != tt::ARCH::QUASAR && sfpu_op == "rsub_unary_rne") {
         return true;
+    }
+    // On Quasar, add/sub/mul_binary_tile and copy_dest_values fix ITERATIONS at 8 (a static_assert in the compute
+    // API): their partial-iteration forms are not ported, so the kernel would not build. Their 8-iteration forms run.
+    if (arch == tt::ARCH::QUASAR && (sfpu_op.starts_with("add_binary_") || sfpu_op.starts_with("sub_binary_") ||
+                                     sfpu_op.starts_with("mul_binary_") || sfpu_op.starts_with("copy_dest_"))) {
+        const auto& partial_ops = unit_tests::sfpu_util::sfpu_partial_tile_ops;
+        if (const auto it = partial_ops.find(sfpu_op); it != partial_ops.end() && it->second.second < 8) {
+            return true;
+        }
     }
     return (arch == tt::ARCH::WORMHOLE_B0 || arch == tt::ARCH::BLACKHOLE) &&
            (sfpu_op == "isinf" || sfpu_op == "isposinf" || sfpu_op == "isneginf" || sfpu_op == "isnan" ||
@@ -5727,6 +5740,28 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarSfpuUnpackToDest16b) {
                     num_tiles,
                     dst_full_sync_en ? "SyncFull" : "SyncHalf");
                 run_quasar_sfpu_unpack_to_dest_16b(this->device(), num_tiles, sfpu_op, dst_full_sync_en);
+            }
+        }
+    }
+}
+
+// SfpuOp on Dest takes the Dest layout from the DFB: the same kernel must give exp on a 16-bit and on a 32-bit Dest,
+// in SyncFull and SyncHalf.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarSfpuOpTypeExpDest) {
+    for (const bool en_32bit_dest : {false, true}) {
+        for (const bool dst_full_sync_en : {true, false}) {
+            for (const uint32_t num_tiles : {1u, 4u}) {
+                SCOPED_TRACE(
+                    std::string(en_32bit_dest ? "Float32" : "Float16_b") + " num_tiles=" + std::to_string(num_tiles) +
+                    (dst_full_sync_en ? " SyncFull" : " SyncHalf"));
+                const std::string kernel = "tests/tt_metal/tt_metal/test_kernels/compute/sfpu_exp_dest_quasar.cpp";
+                if (en_32bit_dest) {
+                    run_quasar_sfpu_unpack_to_dest_fp32(
+                        this->device(), num_tiles, "exponential", dst_full_sync_en, 0, kernel);
+                } else {
+                    run_quasar_sfpu_unpack_to_dest_16b(
+                        this->device(), num_tiles, "exponential", dst_full_sync_en, 0, kernel);
+                }
             }
         }
     }

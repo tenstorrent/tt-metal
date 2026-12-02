@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
@@ -13,6 +14,7 @@
 #include "llk_assert.h"
 #include "llk_defs.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 
@@ -44,12 +46,8 @@ struct UnaryMaxMinFloatMath {
     }
 };
 
-/**
- * @brief Int32 max(x, value) or min(x, value) math policy, one SFPSWAP per row; shared by Dest and SrcS.
- *
- * @tparam SIGN_MAGNITUDE_FORMAT: The operand and the result are sign-magnitude; cast to 2's complement around the
- *         compare.
- */
+// Int32 max(x, value) or min(x, value) math policy, one SFPSWAP per row; shared by Dest and SrcS.
+// SIGN_MAGNITUDE_FORMAT: operand and result are sign-magnitude, cast to two's complement around the compare.
 template <bool IS_MAX_OP, bool SIGN_MAGNITUDE_FORMAT = false>
 struct UnaryMaxMinIntMath {
     using value_type = sfpi::vInt;
@@ -86,19 +84,28 @@ struct UnaryMaxMinIntMath {
     }
 };
 
-/**
- * @brief out = max(x, value) or min(x, value), one SFPSWAP per row.
- *
- * sfpi >= 7.83 picks the SFPSWAP compare from the vector type: fp32 for vFloat (correct for
- * both-negative pairs), two's-complement int32 for vInt. ckernel_sfpu_gelu.h's note predates this.
- *
- * @tparam FMT: Int32 takes the integer path; any float format takes the fp32 path.
- * @tparam APPROXIMATION_MODE: unused; keeps the dispatcher's (..., APPROX, ITERATIONS) tail.
- * @tparam SIGN_MAGNITUDE_FORMAT: Int32 only; Dest holds sign-magnitude instead of two's complement.
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config. Float FMT only.
- * @param value: fp32 bits for float FMT, two's-complement int32 for Int32 (not INT32_MIN with SM).
- * @note No SFPNOP after SFPSWAP: SFPSWAP always stalls the next SFPU instruction (TEN-4581).
- */
+/** @brief Math of op::UnaryMax: float, I32 two's complement, SM32 sign-magnitude; value: fp32 bits or an int32. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::UnaryMax, LAYOUT> {
+    using type = std::conditional_t<
+        LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32,
+        UnaryMaxMinIntMath<true /*IS_MAX_OP*/, LAYOUT == sfpi::DataLayout::SM32>,
+        UnaryMaxMinFloatMath<true /*IS_MAX_OP*/>>;
+};
+
+/** @brief Math of op::UnaryMin, as op::UnaryMax. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::UnaryMin, LAYOUT> {
+    using type = std::conditional_t<
+        LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32,
+        UnaryMaxMinIntMath<false /*IS_MAX_OP*/, LAYOUT == sfpi::DataLayout::SM32>,
+        UnaryMaxMinFloatMath<false /*IS_MAX_OP*/>>;
+};
+
+// out = max(x, value) or min(x, value) over a Dest span, in place. FMT Int32 takes the integer path (value: a
+// two's-complement int32), any float format the fp32 path (value: fp32 bits); LAYOUT applies to float FMT only.
+// sfpi >= 7.83 picks the SFPSWAP compare from the vector type: fp32 for vFloat, two's-complement int32 for vInt.
+// No SFPNOP after SFPSWAP: SFPSWAP always stalls the next SFPU instruction (TEN-4581).
 template <
     bool IS_MAX_OP,
     DataFormat FMT,
@@ -118,47 +125,11 @@ inline void calculate_unary_max_min(const std::uint32_t value) {
     if constexpr (FMT == DataFormat::Int32) {
         // The I32 layout loads and stores the word as it is; the math casts a sign-magnitude one.
         using Math = UnaryMaxMinIntMath<IS_MAX_OP, SIGN_MAGNITUDE_FORMAT>;
-        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
-        const auto setup = math_setup<Math>(value);
-#pragma GCC unroll 8
-        for (int d = 0; d < ITERATIONS; d++) {
-            calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-            sfpi::dst_reg++;
-        }
+        SfpuDestOp<Math, sfpi::DataLayout::I32, ITERATIONS>::calculate(value);
     } else {
-        using Math = UnaryMaxMinFloatMath<IS_MAX_OP>;
-        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-        const auto setup = math_setup<Math>(value);
-#pragma GCC unroll 8
-        for (int d = 0; d < ITERATIONS; d++) {
-            calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-            sfpi::dst_reg++;
-        }
+        SfpuDestOp<UnaryMaxMinFloatMath<IS_MAX_OP>, LAYOUT, ITERATIONS>::calculate(value);
     }
 }
-
-/** @brief SrcS float unary max and min op types, run(num_tiles, value); Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using UnaryMaxSrcs =
-    SrcsUnary<UnaryMaxMinFloatMath<true /*IS_MAX_OP*/>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using UnaryMinSrcs =
-    SrcsUnary<UnaryMaxMinFloatMath<false /*IS_MAX_OP*/>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
-
-/**
- * @brief SrcS Int32 unary max and min op types, run(num_tiles, value) with a two's-complement int32 (not INT32_MIN);
- *        SrcS holds sign-magnitude Int32. Sfpi only.
- */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using UnaryMaxIntSrcs = SrcsUnary<
-    UnaryMaxMinIntMath<true /*IS_MAX_OP*/, true /*SIGN_MAGNITUDE_FORMAT*/>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using UnaryMinIntSrcs = SrcsUnary<
-    UnaryMaxMinIntMath<false /*IS_MAX_OP*/, true /*SIGN_MAGNITUDE_FORMAT*/>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 }  // namespace sfpu
 }  // namespace ckernel

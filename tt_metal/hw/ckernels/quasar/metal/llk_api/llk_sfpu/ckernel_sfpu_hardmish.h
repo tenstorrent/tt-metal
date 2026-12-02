@@ -4,9 +4,12 @@
 
 #pragma once
 
+#include <type_traits>
+
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_conversions.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_srcs.h"
 #include "cmath_common.h"
@@ -29,19 +32,15 @@ namespace sfpu {
 // Constants 0.5 and 1.0 are exactly representable in IEEE 754.
 // Clamping to [0, 1] gives exact boundary values (0 or 1),
 // so the final multiply produces exact 0 or exact x at transitions.
-/**
- * @brief Hardmish math policy, shared by Dest and SrcS.
- *
- * @tparam IS_FP32: 32-bit register; the result is stored as it is.
- * @tparam DEST_16BIT_FORMAT: The 16-bit register format; a Float16_b result is rounded to bf16 nearest-even.
- * @tparam ROWS: Rows one apply() covers, 1 or 2. A row pair runs its statements interleaved and only its second
- *         store may advance Dest: the Dest loop.
- * @note apply() is the operand form: a row pair loads and stores two rows.
- */
+// Hardmish math policy, shared by Dest and SrcS. IS_FP32: 32-bit register, the result is stored as it is; else a
+// DEST_16BIT_FORMAT Float16_b result is rounded to bf16 nearest-even. ROWS: rows one apply() covers, 1 or 2; a row
+// pair (the Dest loop) runs its statements interleaved and only its second store may advance Dest. apply() is the
+// operand form: a row pair loads and stores two rows.
 template <bool IS_FP32, DataFormat DEST_16BIT_FORMAT, int ROWS>
 struct HardmishMath {
     static_assert(ROWS == 1 || ROWS == 2, "one row, or the row pair of the Dest loop");
     using value_type = sfpi::vFloat;
+    static constexpr int arity = 1;
 
     // 0.5 lives in a programmable constant register so the body does not re-load it per row.
     static void init_op() { sfpi::vConstFloatPrgm0 = 0.5f; }
@@ -68,6 +67,18 @@ struct HardmishMath {
     }
 };
 
+/** @brief Math of op::Hardmish on Dest and SrcS, one row per apply(); a Float16_b layout rounds to bf16. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Hardmish, LAYOUT> {
+    using type = HardmishMath<
+        LAYOUT == sfpi::DataLayout::F32,
+        LAYOUT == sfpi::DataLayout::F32    ? DataFormat::Float32
+        : LAYOUT == sfpi::DataLayout::F16a ? DataFormat::Float16
+                                           : DataFormat::Float16_b,
+        1 /*ROWS*/>;
+};
+
+// Program ADDR_MOD_6 (Dest += 2 * SFP_ROWS on store) and 0.5; call after any other init that writes either.
 inline void hardmish_init() {
     // The pair's second store advances Dest past both rows through ADDR_MOD_6, which the SFPU store names
     // directly on Quasar (as square does).
@@ -77,17 +88,8 @@ inline void hardmish_init() {
     HardmishMath<false /*IS_FP32*/, DataFormat::Float16_b, 1 /*ROWS*/>::init_op();
 }
 
-/**
- * @brief hardmish(x) on ITERATIONS Dest rows in place, two rows per iteration (@ref HardmishMath with ROWS == 2).
- *
- * @tparam APPROXIMATION_MODE: Unused; the kernel is exact in both modes.
- * @tparam is_fp32_dest_acc_en: When false and DEST_16BIT_FORMAT is Float16_b, results are rounded to bf16 nearest-even.
- * @tparam DEST_16BIT_FORMAT: The 16-bit Dest format used when is_fp32_dest_acc_en is false.
- * @tparam ITERATIONS: Number of Dest rows to process; must be even.
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
- * @note Call @ref hardmish_init after any other SFPU init that writes vConstFloatPrgm0 or ADDR_MOD_6;
- *       this reads 0.5 from vConstFloatPrgm0 and advances Dest through ADDR_MOD_6.
- */
+// hardmish(x) on ITERATIONS (even) Dest rows in place, two rows per iteration (HardmishMath with ROWS == 2). Call
+// hardmish_init first: this reads 0.5 from vConstFloatPrgm0 and advances Dest through ADDR_MOD_6.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
@@ -102,16 +104,31 @@ inline void hardmish() {
     using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
 #pragma GCC unroll 4
     for (int d = 0; d < ITERATIONS / 2; d++) {
-        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(Input{}, Output{});
+        calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Output{}, Input{});
     }
 }
 
-/** @brief SrcS hardmish op type; a Float16_b layout rounds its result to bf16 nearest-even. Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using HardmishSrcs = SrcsUnary<
-    HardmishMath<SrcsLayout<LAYOUT>::is_32bit, SrcsLayout<LAYOUT>::format, 1 /*ROWS*/>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest hardmish op type: the row-pair ADDR_MOD_6 loop, see @ref hardmish. */
+template <
+    bool IS_FP32,
+    DataFormat DEST_16BIT_FORMAT,
+    sfpi::DataLayout LAYOUT,
+    int ITERATIONS,
+    trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<HardmishMath<IS_FP32, DEST_16BIT_FORMAT, 1 /*ROWS*/>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<
+          SfpuDestOp<HardmishMath<IS_FP32, DEST_16BIT_FORMAT, 1 /*ROWS*/>, LAYOUT, ITERATIONS, TILE_SHAPE>,
+          1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { hardmish_init(); }
+    static void calculate() {
+        hardmish<false /*APPROXIMATION_MODE*/, IS_FP32, DEST_16BIT_FORMAT, ITERATIONS, LAYOUT>();
+    }
+};
 
 }  // namespace sfpu
 }  // namespace ckernel
