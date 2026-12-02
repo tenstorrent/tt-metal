@@ -246,10 +246,9 @@ class L1Operation:
             alu_formats = first.alu_formats(config)
             for cu in self.math_nodes:
                 block = planned.block_for(cu)
-                if isinstance(cu, FpuNode) or not config.dest_acc.value:
-                    formats = cu.alu_formats(config)
-                    body += self._math_reconfig(config, alu_formats, formats)
-                    alu_formats = formats
+                formats = cu.alu_formats(config)
+                body += self._math_reconfig(config, alu_formats, formats)
+                alu_formats = formats
                 if isinstance(cu, FpuNode):
                     if not hoist:
                         body += cu.fpu_init(self, config, block)
