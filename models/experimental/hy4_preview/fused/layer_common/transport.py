@@ -184,14 +184,23 @@ class Transport:
         x_address=None,
         served_word=None,
         parse_page=None,
+        pair_sum=False,
+        sender2_core=None,
+        x_sender2_core=None,
     ):
-        """arena: (tensor, {"staging": offset, "landing1": offset, "landing2": offset}): the staging and the two
+        """sender2_core: a second sender core of the chips that are not the root (set_plane2: the reduce over the
+        fabric's two links; a caller that has the staging in an arena may call set_plane2 later instead).
+        x_sender2_core: the root's second sender core for the broadcast (set_x_plane2), likewise.
+        pair_sum: the reduce cores sum a landing's slots two at a time through the FPU (kernels/reduce_pairs.hpp)
+        instead of slot by slot in the SFPU: the same sum up to the order of its Float32 additions.
+        arena: (tensor, {"staging": offset, "landing1": offset, "landing2": offset}): the staging and the two
         landings are ranges of that L1 tensor (one over the whole worker grid, so that each core uses its copy for
         its own role and the address space taken is the largest role instead of the sum: layer_attn/PLAN.md section
         4) instead of tensors made here. x_address: the hub's x buffer as an L1 address on the hub core (a range of
         the caller's own tensor) instead of a tensor. served_word: the index of a transport word the chip's sender
         reports its served ops in (Sender(served=...); bit k = op k), or None: the sender as it always was."""
         self.served_word = served_word
+        self.pair_sum = bool(pair_sum)
         # parse_page: an L1 address on the sender core: the senders are built parse-only (Sender(parse_page=...)) and
         # send nothing; parsed[coord] is what each chip's page must hold after a run
         self.parse_page, self.parsed = parse_page, {}
@@ -211,6 +220,24 @@ class Transport:
         self.wait_limit, self.timing = int(wait_limit), timing
         max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
         self.chunk = max_payload - max_payload % 64
+        # HY4_FABRIC_CHUNK (bytes, a multiple of 64; unset: the fabric's largest payload, 12,352 B): the packet of every
+        # op a program builds from this transport's ``chunk`` (the broadcast, the reduce's parts, and what the
+        # attention half's program sends with it). A packet is stored and forwarded whole at every hop, so a payload
+        # of several hops arrives one packet's time a hop later than it leaves: smaller packets overlap the hops, at
+        # the price of more packets for the sender and the routers to handle. Measured before it is used anywhere.
+        env_chunk = int(os.environ.get("HY4_FABRIC_CHUNK", "0"))
+        if env_chunk:
+            assert 64 <= env_chunk <= self.chunk and env_chunk % 64 == 0, env_chunk
+            self.chunk = env_chunk
+        # HY4_REDUCE_CHUNK (bytes, a multiple of 64; unset: ``chunk``): the packet of the REDUCE's ops only (a part
+        # to its head, a row sum to the root: one route each, so a packet more costs the sender 0.14 us and not four
+        # times that as in the broadcast). Measured 2026-11-28 with every op at 6,144 B: the reduce 1.6 us shorter
+        # (the hops overlap), the broadcast 3.6 us longer: this is the first without the second. Off by default.
+        self.reduce_chunk = self.chunk
+        env_reduce = int(os.environ.get("HY4_REDUCE_CHUNK", "0"))
+        if env_reduce:
+            assert 64 <= env_reduce <= self.chunk and env_reduce % 64 == 0, env_reduce
+            self.reduce_chunk = env_reduce
         rows, cols = topology.mesh_shape
         grid = mesh_device.compute_with_storage_grid_size()
         self.grid = (grid.x, grid.y)
@@ -223,7 +250,8 @@ class Transport:
             self._offset = {k: int(offsets[k]) for k in self._offset}
             assert all(v % 64 == 0 for v in self._offset.values())
         else:
-            self.staging = core_buffer(mesh_device, list(self._sender.values()), self.payload_bytes)
+            senders = list(self._sender.values()) + [tuple(c) for c in (sender2_core, x_sender2_core) if c is not None]
+            self.staging = core_buffer(mesh_device, senders, self.payload_bytes)
             all_reduce = self._reduce[False] + self._reduce[True]
             self.landing1 = core_buffer(mesh_device, all_reduce, cols * self.part_bytes)
             self.landing2 = core_buffer(mesh_device, all_reduce, rows * self.part_bytes)
@@ -249,6 +277,84 @@ class Transport:
             ("HY4L_TIMING", "1" if timing else "0"),
         ]
         self.include_paths = [str(KERNEL_DIR), str(cl.KERNEL_DIR)]
+        self.sender2 = self.staging2_address = None
+        self.split = self.parts
+        self.x_sender2 = self.x_staging2_address = None
+        self.x_half = self.payload_bytes // 2
+        if sender2_core is not None:
+            self.set_plane2(sender2_core)
+        if x_sender2_core is not None:
+            # (the tensor form: the second half is staged where it lies in the first sender's staging)
+            self.set_x_plane2(x_sender2_core, self.staging_address + self.x_half)
+
+    # ------------------------------------------------------------------------------------------ the second plane
+    def set_plane2(self, sender2_core, staging2_address=None):
+        """The reduce over the fabric's TWO links (the lead's rule of 2026-11-27: a second core of a chip may run the
+        collective's sender kernel unchanged on link 1 while the first holds only link 0). ``sender2_core``: a core
+        of every chip but the root that is free in the caller's program; ``staging2_address``: where its half of
+        the parts is staged on it (default: the staging's own address, i.e. the same range of that core's copy of
+        the arena / staging tensor). Nothing changes until a caller asks for ``planes=2`` in feed_args,
+        reduce_ops / reduce_ops2, add_reduce and add_sender (all four of a program, or none): parts [0, split)
+        then go through the first sender (link 0), parts [split, parts) through the second (link 1), each part
+        still ONE op into its own reduce core, counted there as before: the landings, the counters and the reduce
+        cores' kernels do not know which link a part came by. The hub's kernel is built with feed_defines(2)."""
+        assert self.parts >= 2 and self.parse_page is None
+        self.sender2 = tuple(sender2_core)
+        assert self.sender2 not in self._sender.values(), "the second sender is a core of its own"
+        self.staging2_address = int(self.staging_address if staging2_address is None else staging2_address)
+        assert self.staging2_address % 16 == self.staging_address % 16
+        self.split = self.parts // 2
+
+    def set_x_plane2(self, sender2_core, staging2_address=None):
+        """The BROADCAST over the fabric's two links: ``sender2_core``: a core of the ROOT that is free in the
+        caller's program; it runs the collective's sender on link 1 with ONE op, the second half of x from
+        ``staging2_address`` on it (default: the staging's own address on that core) into the second half of every
+        hub's x buffer, counting W_X there as the first sender's op (the first half) does. With ``x_planes=2`` in
+        broadcast_op / add_sender / xfer_program: the x source stages the two halves on the two cores and adds both
+        ready bits (x_source_args, x_source2_args), and every hub waits for TWO counts of W_X (a hub kernel built
+        with x_defines(2): HY4L_X_PARTS)."""
+        assert self.parse_page is None and self.x_half % 64 == 0 and 2 * self.x_half == self.payload_bytes
+        self.x_sender2 = tuple(sender2_core)
+        assert self.x_sender2 != self._sender[True], "the second sender is a core of its own"
+        self.x_staging2_address = int(self.staging_address if staging2_address is None else staging2_address)
+        assert self.x_staging2_address % 16 == (self.staging_address + self.x_half) % 16
+
+    def x_defines(self, x_planes=1):
+        """What a hub kernel's defines need besides ``defines`` when the broadcast comes as two ops."""
+        return [("HY4L_X_PARTS", "2")] if x_planes == 2 else []
+
+    def x_source2_args(self):
+        """x_planes=2: (the second sender core's NoC x | y << 16, its staging address, its ready word address, its
+        op's ready bit): the source writes the SECOND half of the payload (``x_half`` bytes on) there and adds
+        the bit, besides the first half and bit of x_source_args."""
+        assert self.x_sender2 is not None, "x_planes=2: set_x_plane2 first"
+        return [self.noc_word(self.x_sender2), self.x_staging2_address, self.word_address(W_READY), Sender.bit(0)]
+
+    def broadcast_op2(self, sender2):
+        """x_planes=2: the second half of x as the FIRST op of the root's SECOND Sender (link=1)."""
+        assert tuple(sender2.sender_core) == self.x_sender2 and sender2.link == 1
+        rest = self.payload_bytes - self.x_half
+        op = sender2.op(
+            self.x_staging2_address,
+            rest,
+            min(self.chunk, rest),
+            self.hub_core,
+            self.x_address + self.x_half,
+            self.word_address(W_X),
+            self.topo.x_routes(),
+            own=True,
+        )
+        assert op == 0
+        return op
+
+    def feed_defines(self, planes=1):
+        """What the hub kernel's defines need besides ``defines`` for feed_args(coord, planes)."""
+        return [("HY4L_FEED2", "1")] if planes == 2 else []
+
+    def _planes(self, planes, coord):
+        assert planes in (1, 2)
+        assert planes == 1 or self.sender2 is not None, "planes=2: set_plane2 first"
+        return planes if tuple(coord) != self.topo.root else 1
 
     # ------------------------------------------------------------------------------------------ cores
     def sender_core(self, coord):
@@ -287,10 +393,27 @@ class Transport:
         core = self.sender_core(self.topo.root)
         return [self.noc_word(core), self.staging_address, self.word_address(W_READY), Sender.bit(self.X_OP)]
 
-    def feed_args(self, coord):
-        """The hub's arguments for hy4l::feed_reduce on the chip at ``coord``."""
+    def feed_args(self, coord, planes=1):
+        """The hub's arguments for hy4l::feed_reduce on the chip at ``coord``. planes=2 (set_plane2): a chip that is
+        not a head hands parts [0, split) to its first sender and the others to its second (mode 2: the hub kernel
+        needs feed_defines(2)); a head's arguments are as ever."""
         coord = tuple(coord)
         topo = self.topo
+        if not topo.is_head(coord) and self._planes(planes, coord) == 2:
+            return [
+                2,
+                self.parts,
+                self.part_bytes,
+                self.noc_word(self.sender_core(coord)),
+                self.staging_address,
+                self.word_address(W_READY),
+                sum(Sender.bit(k) for k in range(self.split)),
+                self.split,
+                self.noc_word(self.sender2),
+                self.staging2_address,
+                self.word_address(W_READY),
+                sum(Sender.bit(k) for k in range(self.parts - self.split)),
+            ]
         if not topo.is_head(coord):
             bits = sum(Sender.bit(k) for k in range(self.parts))
             return [
@@ -307,10 +430,36 @@ class Transport:
             self.noc_word(c) for c in self.reduce_cores(coord)
         ]
 
-    def add_sender(self, desc, coord):
-        """Append the chip's sender kernel with its ops."""
+    def add_sender(self, desc, coord, planes=1, x_planes=1):
+        """Append the chip's sender kernel with its ops (planes=2: and its second sender's, on link 1; x_planes=2:
+        the root's second sender with the second half of the broadcast)."""
         coord = tuple(coord)
         served = None if self.served_word is None else self.word_address(self.served_word)
+        planes = self._planes(planes, coord)
+        if x_planes == 2 and coord == self.topo.root:
+            second = Sender(
+                self.mesh_device,
+                coord,
+                self.x_sender2,
+                self.word_address(W_READY),
+                self.wait_limit,
+                link=1,
+                served=served,
+            )
+            self.broadcast_op2(second)
+            second.finish(desc)
+        if planes == 2:
+            second = Sender(
+                self.mesh_device,
+                coord,
+                self.sender2,
+                self.word_address(W_READY),
+                self.wait_limit,
+                link=1,
+                served=served,
+            )
+            self.reduce_ops2(second, coord)
+            second.finish(desc)
         sender = Sender(
             self.mesh_device,
             coord,
@@ -321,20 +470,23 @@ class Transport:
             parse_page=self.parse_page,
         )
         if coord == self.topo.root:
-            self.broadcast_op(sender)
+            self.broadcast_op(sender, x_planes)
         else:
-            self.reduce_ops(sender, coord)
+            self.reduce_ops(sender, coord, planes)
         index = sender.finish(desc)
         self.parsed[coord] = sender.parsed
         return index
 
-    def broadcast_op(self, sender):
-        """The root's broadcast as the FIRST op of a caller's Sender (a program whose sender has further ops)."""
+    def broadcast_op(self, sender, x_planes=1):
+        """The root's broadcast as the FIRST op of a caller's Sender (a program whose sender has further ops).
+        x_planes=2 (set_x_plane2): the first half of x only; the second half is broadcast_op2's."""
         topo = self.topo
+        assert x_planes == 1 or self.x_sender2 is not None, "x_planes=2: set_x_plane2 first"
+        nbytes = self.x_half if x_planes == 2 else self.payload_bytes
         op = sender.op(
             self.staging_address,
-            self.payload_bytes,
-            min(self.chunk, self.payload_bytes),
+            nbytes,
+            min(self.chunk, nbytes),
             self.hub_core,
             self.x_address,
             self.word_address(W_X),
@@ -344,9 +496,19 @@ class Transport:
         assert op == self.X_OP
         return op
 
-    def reduce_ops(self, sender, coord):
+    def reduce_ops(self, sender, coord, planes=1):
         """The reduce's ops of a chip that is not the root as the FIRST ``parts`` ops of a caller's Sender: a chip
-        that is not a head sends its partial to its head, a head its row sum to the root."""
+        that is not a head sends its partial to its head, a head its row sum to the root. planes=2: the first
+        ``split`` parts only (the FIRST ``split`` ops); the others are reduce_ops2's, on the second sender."""
+        self._reduce_ops(sender, coord, 0, self.split if self._planes(planes, coord) == 2 else self.parts)
+
+    def reduce_ops2(self, sender2, coord):
+        """planes=2: parts [split, parts) as the FIRST ``parts - split`` ops of the chip's SECOND Sender (a Sender on
+        ``sender2`` with link=1), from ``staging2_address`` on its core."""
+        assert self.sender2 is not None and tuple(sender2.sender_core) == self.sender2 and sender2.link == 1
+        self._reduce_ops(sender2, coord, self.split, self.parts)
+
+    def _reduce_ops(self, sender, coord, first, end):
         coord = tuple(coord)
         topo = self.topo
         assert coord != topo.root
@@ -358,22 +520,31 @@ class Transport:
             else (self.landing1_address + topo.idx1(coord) * self.part_bytes)
         )
         counter = self.word_address(W_S2 if head else W_S1)
-        for k, core in enumerate(self.reduce_cores(target)):
+        staging = self.staging2_address if first else self.staging_address
+        cores = self.reduce_cores(target)
+        for k in range(first, end):
             op = sender.op(
-                self.staging_address + k * self.part_bytes,
+                staging + (k - first) * self.part_bytes,
                 self.part_bytes,
-                min(self.chunk, self.part_bytes),
-                core,
+                min(self.reduce_chunk, self.part_bytes),
+                cores[k],
                 base,
                 counter,
                 [unicast(target)],
                 own=False,
             )
-            assert op == k
+            assert op == k - first
 
-    def add_reduce(self, desc, coord, f_targets=None, f_address=0):
-        """Append the reduce cores' kernels and buffers of a head. The root's write F to ``f_targets``: per reduce
-        core the logical cores that take its part in equal pieces, at ``f_address`` on each."""
+    def add_reduce(self, desc, coord, f_targets=None, f_address=0, f_split=None, planes=1):
+        """Append the reduce cores' kernels and buffers of a head (planes=2: a head that is not the root hands the
+        row sums of parts [split, parts) to its second sender; the kernels are the same). The root's write F to ``f_targets``: per reduce
+        core the logical cores that take its part in equal pieces, at ``f_address`` on each (one address, or a list
+        with one per reduce core: parts that go to different buffers).
+        f_split (a payload of [16, 32] row tiles: 16 token rows): ((cores of block 0, address), (cores of block 1,
+        address)): the root writes F as TWO 8-row payloads of [8, 32] row tiles, rows 0..7 to the first core list
+        and rows 8..15 to the second (each list in payload order, equal shares: the layer's two sites, 6,144 B a
+        core with 16 cores), every tile's four half faces by a write of their own (kernels/reduce_dm.cpp
+        HY4L_F_SPLIT). In place of f_targets / f_address."""
         coord = tuple(coord)
         topo = self.topo
         assert topo.is_head(coord)
@@ -414,12 +585,35 @@ class Transport:
             cbs.append(scratch(CB_SUM))
         ct = [CB_S1, CB_SUM, CB_S2, CB_F, self.tiles, n1, n2, int(root)]
         rt = ttnn.RuntimeArgs()
+        split = root and f_split is not None
+        if split:
+            (cores0, address0), (cores1, address1) = f_split
+            part_tiles = self.part_bytes // 1024  # [16, 32] row tiles of a part
+            assert len(cores0) == len(cores1) and (self.payload_bytes // 1024) % len(cores0) == 0
+            shard = self.payload_bytes // 1024 // len(cores0)  # [8, 32] tiles of a block a target core holds
         for k, (x, y) in enumerate(cores):
-            if root:
+            if split:
+                first = k * part_tiles
+                mine = range(first // shard, (first + part_tiles - 1) // shard + 1)
+                rt[x][y] = (
+                    [part_tiles, shard, first, int(address0), int(address1)]
+                    + [self.noc_word(tuple(cores0[j])) for j in mine]
+                    + [self.noc_word(tuple(cores1[j])) for j in mine]
+                )
+            elif root:
                 targets = list(f_targets[k]) if f_targets else []
                 piece = self.part_bytes // len(targets) if targets else 0
                 assert not targets or piece * len(targets) == self.part_bytes
-                rt[x][y] = [len(targets), piece, f_address] + [self.noc_word(t) for t in targets]
+                address = f_address[k] if isinstance(f_address, (list, tuple)) else f_address
+                rt[x][y] = [len(targets), piece, address] + [self.noc_word(t) for t in targets]
+            elif self._planes(planes, coord) == 2 and k >= self.split:
+                rt[x][y] = [
+                    self.noc_word(self.sender2),
+                    self.staging2_address + (k - self.split) * self.part_bytes,
+                    self.word_address(W_READY),
+                    Sender.bit(k - self.split),
+                    self.part_bytes,
+                ]
             else:
                 rt[x][y] = [
                     self.noc_word(self.sender_core(coord)),
@@ -434,7 +628,7 @@ class Transport:
                 core_ranges=crs,
                 compile_time_args=ct,
                 runtime_args=rt,
-                defines=self.defines,
+                defines=self.defines + ([("HY4L_F_SPLIT", "1")] if split else []),
                 config=ttnn.DataMovementConfigDescriptor(
                     processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1
                 ),
@@ -444,7 +638,7 @@ class Transport:
                 kernel_source=str(KERNEL_DIR / "reduce_sum.cpp"),
                 core_ranges=crs,
                 compile_time_args=ct,
-                defines=self.defines,
+                defines=self.defines + ([("HY4L_SUM_PAIRS", "1")] if self.pair_sum else []),
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
                 ),
@@ -455,10 +649,11 @@ class Transport:
         desc.kernels = list(desc.kernels) + kernels
 
     # ------------------------------------------------------------------------------------------ the transport alone
-    def xfer_program(self, source, partial, f_targets=None, f_address=0):
+    def xfer_program(self, source, partial, f_targets=None, f_address=0, f_split=None, planes=1, x_planes=1):
         """The MeshProgramDescriptor of the two steps with no compute between them (kernels/xfer_hub.cpp):
         ``source`` (on the root's hub core) is broadcast into every chip's x buffer, and every chip's ``partial`` (on
-        its hub core, filled by the host) is summed to the root. Returns (io tensors, descriptor)."""
+        its hub core, filled by the host) is summed to the root. Returns (io tensors, descriptor). planes=2: the
+        reduce over the two fabric links (set_plane2); x_planes=2: the broadcast (set_x_plane2)."""
         mesh_desc = ttnn.MeshProgramDescriptor()
         topo = self.topo
         hx, hy = self.hub_core
@@ -466,10 +661,11 @@ class Transport:
             desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
             rt = ttnn.RuntimeArgs()
             rt[hx][hy] = (
-                [int(coord == topo.root), address(source), self.payload_bytes]
+                [int(coord == topo.root), address(source), self.x_half if x_planes == 2 else self.payload_bytes]
                 + self.x_source_args()
                 + [address(partial)]
-                + self.feed_args(coord)
+                + (self.x_source2_args() + [self.payload_bytes - self.x_half] if x_planes == 2 else [])
+                + self.feed_args(coord, planes)
             )
             desc.kernels = [
                 ttnn.KernelDescriptor(
@@ -477,7 +673,7 @@ class Transport:
                     core_ranges=core_set([self.hub_core]),
                     compile_time_args=[],
                     runtime_args=rt,
-                    defines=self.defines,
+                    defines=self.defines + self.feed_defines(planes) + self.x_defines(x_planes),
                     config=ttnn.DataMovementConfigDescriptor(
                         processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1
                     ),
@@ -485,8 +681,8 @@ class Transport:
                 )
             ]
             if topo.is_head(coord):
-                self.add_reduce(desc, coord, f_targets, f_address)
-            self.add_sender(desc, coord)
+                self.add_reduce(desc, coord, f_targets, f_address, f_split=f_split, planes=planes)
+            self.add_sender(desc, coord, planes, x_planes)
             mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
         return self.io() + [source, partial], mesh_desc
 
