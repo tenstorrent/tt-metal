@@ -142,7 +142,9 @@ def test_streaming_regime_pinned(device, monkeypatch):
     run_and_check(x, tt_x, 2)
 
 
-@pytest.mark.parametrize("dim", [0, 1, -2, -3, 3, -4])
+# Refinement 4: dims 0, 1, -2, -3 of [1, 512] are views now (test_g6_unsqueeze_forms.py); only out-of-range
+# dims stay refused.
+@pytest.mark.parametrize("dim", [3, -4])
 def test_refuses_dim(device, expect_error, dim):
     tt_x = to_device(make_input(P1), device)
     with expect_error((ValueError, RuntimeError), ""):  # host refusal; message not pinned
@@ -151,8 +153,8 @@ def test_refuses_dim(device, expect_error, dim):
 
 @pytest.mark.parametrize(
     "shape,dim",
-    [((1, 1, 1, 512), 4), ((2, 512), 2), ((1, 64, 512), 3)],
-    ids=["rank4", "leading_dim_2", "two_rows_rank3"],
+    [((1, 1, 1, 1, 512), 0), ((2, 512), 2), ((1, 64, 512), 3), ((2, 64), 1)],
+    ids=["rank5", "leading_dim_2", "two_rows_rank3", "tile_relayout_before_last"],
 )
 def test_refuses_shape(device, expect_error, shape, dim):
     tt_x = to_device(make_input(shape), device)

@@ -135,3 +135,41 @@
     because they weaken the completion guarantee.
 - Tests added: `test_g6_unsqueeze_perf_fixed_cost.py`, a perf lamp covering the op with zones on and off,
   and the empty-kernel launch floor.
+
+## Refinement 4 — Accept every axis and every call form of FLUX.2-dev
+- Date: 2026-12-02
+- What was done:
+  - `validate()` accepts a new axis at any position (canonicalized `dim` in `[-(r+1), r]`), on ranks 1..4.
+    A new `path` tagger (`INPUT_TAGGERS`, reads the sibling `layout` axis) picks the path with native's own
+    rule, `is_view()`: the result is a view iff the last dim is unchanged and, in TILE, the second-to-last
+    dim (1 for rank 1) is unchanged too.
+  - View path: returns `ttnn.view(input, out_shape)`, which shares the input buffer and launches no program,
+    exactly what native `ttnn.unsqueeze` returns. Probed on device: native builds 0 programs, same buffer,
+    same shape/padded shape/memory config. This path accepts fp32/bf16, TILE/ROW_MAJOR, any leading dims,
+    and DRAM or L1 interleaved.
+  - Program path: unchanged kernels and descriptor, now also accepting rank 4 → 5 and rank 1 → 2 (the
+    descriptor reads only `shape[-1]`).
+  - SUPPORTED: dtype += bfloat16, layout += ROW_MAJOR, path = [view, program]. EXCLUSIONS: program × bf16
+    and program × ROW_MAJOR.
+  - Forms that are views (a tie with stock: 0 programs, 0 device ns) — every FLUX.2-dev refused form:
+    - [512]/[64]/[196]/[185]/[207]/[256] fp32 TILE, dim 0 (12 refusals/pass)
+    - [1,S,3072|6144|128] bf16 TILE, dim 0 (1734) and dim 1 (600)
+    - [1,C,H,W] bf16 ROW_MAJOR, dim 0 → rank 5 (99)
+    - plus the earlier single-element new-last-axis case
+  - Forms that run a program: a new last axis on one logical row (W > 1) fp32 TILE DRAM, rank 1..4. These
+    are unchanged, so nothing that beat stock got slower.
+  - Reused: the whole program path, `_canonical_dim`, and the Refinement-5 view return. Added: the `is_view`
+    rule, the `path` axis, and the two EXCLUSIONS.
+- Accuracy achieved: bit-exact. On the views: same bytes, shape, padded shape, dtype, layout and memory
+  config as native, for 23 view forms × DRAM/L1. On the program forms: equal to native on [1,1,1,512] dim 4,
+  [1,1,70] dim -1 and [7] dim 1.
+- Golden test progress: 15/20 (`EVAL_CAPTURE_L1=0 --no-precompile`). All registry cells (test_op,
+  test_op_loose) still pass. The 5 failures are `test_regression.py::test_validation_errors[1x512-dim0,
+  1x512-dim1, 1x512-dim-2, 1x512-dim-3, 1x1x1x32-dim4-rank4]`. Each asserts a refusal of a form this
+  refinement requires (native serves the first four as views and the last with a program). `_REFUSED` there
+  needs a human edit; agents must not modify eval/.
+- Issues encountered: the golden suite with precompile on segfaults at device close (the known traced-case
+  harness issue noted in Refinement 1); it was run with `--no-precompile`.
+- Tests added: `tests/.../test_g6_unsqueeze_forms.py` (46 view-form cases DRAM/L1 compared against native and
+  asserting no program + same buffer; 3 program-form cases). `test_g6_unsqueeze.py`: refusal lists narrowed
+  to forms that are still refused (out-of-range dim, rank 5, multi-row, TILE re-layout before the last dim).
