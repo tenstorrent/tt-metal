@@ -5,7 +5,8 @@
 
 Every knob of the Blocking Model is a single-source parameter here:
   * ``cores_per_bank`` — how many cores split one DRAM bank's bank-rows (grid-sync lamp)
-  * ``burst_pages``    — pages per NoC write; sizes the zero source (burst lamp)
+  * ``burst_pages``    — pages per NoC write; sizes the zero source (burst lamp). A page wider than
+    ``MAX_WRITE_BURST_BYTES`` (a wide ROW_MAJOR row) writes in cap-sized byte bursts instead
   * ``MAX_WRITE_BURST_BYTES`` — the cap ``burst_pages`` is derived from
   * ``placement``      — which grid core serves which (bank, slot): ``"row_major"`` (ordinal k ->
     k-th core in row-major order) or ``"bank_near"`` (each bank's cores are the free cores nearest
@@ -46,8 +47,16 @@ class G6ZerosPlan:
         return self.num_banks * self.cores_per_bank
 
     @property
-    def zero_source_bytes(self) -> int:
+    def burst_bytes(self) -> int:
+        """Bytes per NoC write (= the zero source): burst_pages whole pages, or the cap when one
+        page is wider than the cap (a wide ROW_MAJOR row; the run is contiguous, so bytes split freely)."""
+        if self.aligned_page_size > MAX_WRITE_BURST_BYTES:
+            return MAX_WRITE_BURST_BYTES
         return self.burst_pages * self.aligned_page_size
+
+    @property
+    def zero_source_bytes(self) -> int:
+        return self.burst_bytes
 
     def key(self):
         return (
@@ -174,7 +183,7 @@ def create_program_descriptor(output_tensor: ttnn.Tensor, plan: G6ZerosPlan) -> 
         ],
     )
 
-    ct_args = [plan.num_banks, plan.burst_pages, plan.aligned_page_size, CB_ZERO_SOURCE]
+    ct_args = [plan.num_banks, plan.burst_bytes, plan.aligned_page_size, CB_ZERO_SOURCE]
     ct_args.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
 
     rt_args = ttnn.RuntimeArgs()

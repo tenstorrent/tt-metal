@@ -1,8 +1,13 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""g6_zeros: a new DRAM-interleaved TILE tensor of ``shape``/``dtype`` filled with +0.0,
-made by ONE device program (single writer kernel, bank-affine coalesced zero runs)."""
+"""g6_zeros: a new DRAM-interleaved tensor of ``shape`` (rank 1..4) / ``dtype`` / ``layout`` filled
+with +0.0, made by ONE device program (single writer kernel, bank-affine coalesced zero runs).
+
+Every call form of the models' ``ttnn.zeros`` is accepted: an omitted ``memory_config`` (native's
+default, DRAM interleaved), ranks 1..4 (TILE pads the last two dims to whole tiles exactly as the
+allocator does), TILE and ROW_MAJOR, and zero-volume shapes. The output equals native ttnn's in
+shape, padded shape, dtype, layout, memory config and tensor topology (see ``_native_topology``)."""
 
 from __future__ import annotations
 
@@ -33,12 +38,12 @@ INPUT_TAGGERS = {
 
 
 # ---------------------------------------------------------------------------
-# 2. SUPPORTED — bfloat16 / bfloat8_b are knob-turns: the dtype only enters via the page size (aps)
+# 2. SUPPORTED — the dtype and layout only enter via the page (tile or row) and its size (aps)
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
     "dtype": [ttnn.float32, ttnn.bfloat16, ttnn.bfloat8_b],
-    "layout": [ttnn.TILE_LAYOUT],
+    "layout": [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
 }
 
 
@@ -53,22 +58,30 @@ EXCLUSIONS = []
 # 4. validate()
 # ---------------------------------------------------------------------------
 
+MAX_RANK = 4
+_RM_ELEMENT_BYTES = {ttnn.float32: 4, ttnn.bfloat16: 2}  # bfloat8_b has no row-major storage
 
-def validate(shape, *, dtype, layout, device, memory_config):
+
+def _resolve_memory_config(memory_config):
+    """Native's default for an omitted memory_config: DRAM interleaved."""
+    return ttnn.DRAM_MEMORY_CONFIG if memory_config is None else memory_config
+
+
+def validate(shape, *, dtype, layout, device, memory_config=None):
+    memory_config = _resolve_memory_config(memory_config)
     # (1) structural checks
-    if not isinstance(shape, (list, tuple)) or len(shape) != 4:
-        raise ValueError(f"g6_zeros: shape must be 4 ints, got {shape!r}")
+    if not isinstance(shape, (list, tuple)) or not 1 <= len(shape) <= MAX_RANK:
+        raise ValueError(f"g6_zeros: shape must be 1 to {MAX_RANK} ints, got {shape!r}")
     if not all(isinstance(d, int) and not isinstance(d, bool) for d in shape):
         raise ValueError(f"g6_zeros: shape must be ints, got {shape!r}")
-    if any(d < 1 for d in shape):
-        raise ValueError(f"g6_zeros: every dim must be >= 1, got {shape!r}")
-    if shape[2] % 32 != 0 or shape[3] % 32 != 0:
-        raise ValueError(f"g6_zeros: d_2 and d_3 must be multiples of 32, got {shape!r}")
-    if layout != ttnn.TILE_LAYOUT:
-        raise ValueError(f"g6_zeros: layout must be TILE_LAYOUT, got {layout!r}")
+    if any(d < 0 for d in shape):
+        raise ValueError(f"g6_zeros: every dim must be >= 0, got {shape!r}")
+    if layout not in (ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT):
+        raise ValueError(f"g6_zeros: layout must be TILE_LAYOUT or ROW_MAJOR_LAYOUT, got {layout!r}")
+    if layout == ttnn.ROW_MAJOR_LAYOUT and dtype == ttnn.bfloat8_b:
+        raise ValueError("g6_zeros: bfloat8_b is stored in tiles only (ROW_MAJOR is impossible)")
     if (
-        memory_config is None
-        or memory_config.buffer_type != ttnn.BufferType.DRAM
+        memory_config.buffer_type != ttnn.BufferType.DRAM
         or memory_config.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
     ):
         raise ValueError(f"g6_zeros: memory_config must be DRAM interleaved, got {memory_config!r}")
@@ -99,46 +112,97 @@ def validate(shape, *, dtype, layout, device, memory_config):
 _DESCRIPTOR_CACHE = {}
 
 
-def _plan_inputs(shape, dtype, device):
-    """Host derivation of the plan inputs: N (tile pages), aps (tile bytes), grid, B.
+def _pages(shape, dtype, layout):
+    """(N, aps): the interleaved pages of the output and their aligned size.
+
+    TILE: a page is a 32x32 tile; rank 1 is one row (H = 1); H and W pad up to whole tiles.
+    ROW_MAJOR: a page is one row of the last dim, aligned to the DRAM alignment."""
+    outer = 1
+    for d in shape[:-2]:
+        outer *= d
+    W = shape[-1]
+    if layout == ttnn.TILE_LAYOUT:
+        H = shape[-2] if len(shape) >= 2 else 1
+        T = ttnn.TILE_SIZE
+        return outer * (-(-H // T)) * (-(-W // T)), ttnn.tile_size(dtype)
+    rows = outer * (shape[-2] if len(shape) >= 2 else 1)
+    align = ttnn.get_dram_alignment()
+    return rows, -(-(W * _RM_ELEMENT_BYTES[dtype]) // align) * align
+
+
+def _plan_inputs(shape, dtype, layout, device):
+    """Host derivation of the plan inputs: N (pages), aps (page bytes), grid, B.
 
     The single source the plan report and the dispatch path share; on a descriptor-cache miss the
     dispatch path cross-checks N and aps against the allocated buffer (the allocator stays the
     source of truth)."""
-    d0, d1, d2, d3 = shape
-    num_pages = d0 * d1 * (d2 // ttnn.TILE_SIZE) * (d3 // ttnn.TILE_SIZE)
+    num_pages, aps = _pages(tuple(shape), dtype, layout)
     grid = device.compute_with_storage_grid_size()
-    return num_pages, ttnn.tile_size(dtype), grid.x, grid.y, num_dram_banks(device)
+    return num_pages, aps, grid.x, grid.y, num_dram_banks(device)
 
 
-def g6_zeros_plan(shape, dtype, device):
-    """Report the selected plan (BB-08): regime R1, cores_per_bank, placement, cores used, burst_pages, B.
+# Native ttnn.zeros fills with a device program only for TILE output of bfloat8_b or of at least
+# this many padded tile bytes; every other form it writes from the host, and that tensor carries a
+# 1-D fully-replicated topology instead of the mesh-shaped one an allocated tensor gets. Measured
+# on BH (tests/.../g6_zeros/test_g6_zeros_native_probe.py): bf16 60 tiles host / 64 tiles program,
+# fp32 28 / 32. Only the topology metadata depends on it: our op always fills with its program.
+NATIVE_PROGRAM_MIN_BYTES = 128 * 1024
 
-    Pure host computation: allocates nothing on the device."""
-    num_pages, aps, _, _, _ = _plan_inputs(shape, dtype, device)
+
+def _native_writes_from_host(dtype, layout, num_pages, aps):
+    if layout != ttnn.TILE_LAYOUT or num_pages == 0:
+        return True
+    return dtype != ttnn.bfloat8_b and num_pages * aps < NATIVE_PROGRAM_MIN_BYTES
+
+
+def _native_topology(output, dtype, layout, num_pages, aps):
+    """Stamp native's topology on ``output`` (host metadata only, no device work)."""
+    if _native_writes_from_host(dtype, layout, num_pages, aps):
+        coords = list(output.tensor_topology().mesh_coords())
+        output.update_tensor_topology(
+            ttnn.TensorTopology(ttnn.MeshShape([len(coords)]), [ttnn.PlacementReplicate()], coords)
+        )
+    return output
+
+
+def g6_zeros_plan(shape, dtype, device, layout=ttnn.TILE_LAYOUT):
+    """Report the selected plan (BB-08): regime R1, cores_per_bank, placement, cores used, burst, B.
+
+    Pure host computation: allocates nothing on the device. A zero-volume shape has no pages and
+    launches no program (regime "empty")."""
+    num_pages, aps, _, _, _ = _plan_inputs(shape, dtype, layout, device)
+    if num_pages == 0:
+        return {"regime": "empty_no_program", "num_pages": 0, "cores_used": 0}
     plan = make_plan(num_pages, aps, device)
     return {
         "regime": "R1_bank_affine_coalesced_runs",
         "num_pages": plan.num_pages,
+        "aligned_page_size": plan.aligned_page_size,
         "num_banks": plan.num_banks,
         "cores_per_bank": plan.cores_per_bank,
         "placement": plan.placement,
         "cores_used": plan.num_cores,
         "core_ranges": str(plan.core_range_set()),
         "burst_pages": plan.burst_pages,
+        "burst_bytes": plan.burst_bytes,
         "zero_source_bytes": plan.zero_source_bytes,
     }
 
 
-def g6_zeros(shape, *, dtype, layout, device, memory_config):
+def g6_zeros(shape, *, dtype, layout, device, memory_config=None):
     validate(shape, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
+    memory_config = _resolve_memory_config(memory_config)
 
     output = ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), dtype, layout, device, memory_config)
 
-    key = (str(dtype),) + _plan_inputs(shape, dtype, device)
+    key = (str(dtype), str(layout)) + _plan_inputs(shape, dtype, layout, device)
+    num_pages, aps = key[2], key[3]
+    if num_pages == 0:
+        # Zero volume: nothing to write, so no program (native launches none either).
+        return _native_topology(output, dtype, layout, num_pages, aps)
+
     desc = _DESCRIPTOR_CACHE.get(key)
     if desc is None:
-        num_pages, aps = key[1], key[2]
         assert num_pages == output.buffer_num_pages(), (num_pages, output.buffer_num_pages())
         assert aps == output.buffer_aligned_page_size(), (aps, output.buffer_aligned_page_size())
         plan = make_plan(num_pages, aps, device)
@@ -150,4 +214,5 @@ def g6_zeros(shape, *, dtype, layout, device, memory_config):
         writer.common_runtime_args = [output.buffer_address()]
         desc.kernels = [writer]
 
-    return ttnn.generic_op([output], desc)
+    output = ttnn.generic_op([output], desc)
+    return _native_topology(output, dtype, layout, num_pages, aps)

@@ -138,11 +138,12 @@ def test_g6_zeros_cache_order_and_repeat(device):
 @pytest.mark.parametrize(
     "kwargs",
     [
-        pytest.param({"shape": (8, 12, 128)}, id="rank3"),
-        pytest.param({"shape": (8, 12, 128, 0)}, id="zero_dim"),
-        pytest.param({"shape": (8, 12, 100, 128)}, id="d2_not_mult_32"),
-        pytest.param({"shape": (8, 12, 128, 48)}, id="d3_not_mult_32"),
-        pytest.param({"layout": ttnn.ROW_MAJOR_LAYOUT}, id="row_major"),
+        # Refinement 3 accepts rank 1..4, zero dims, non-tile-aligned dims and ROW_MAJOR
+        # (test_g6_zeros_forms.py); these stay refused:
+        pytest.param({"shape": (1, 8, 12, 128, 128)}, id="rank5"),
+        pytest.param({"shape": ()}, id="rank0"),
+        pytest.param({"shape": (8, 12, -1, 128)}, id="negative_dim"),
+        pytest.param({"dtype": ttnn.bfloat8_b, "layout": ttnn.ROW_MAJOR_LAYOUT}, id="bf8b_row_major"),
         pytest.param({"memory_config": ttnn.L1_MEMORY_CONFIG}, id="l1"),
         pytest.param({"device": None}, id="no_device"),
     ],

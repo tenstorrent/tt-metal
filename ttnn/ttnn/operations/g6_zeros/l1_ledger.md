@@ -13,10 +13,10 @@ buffer extent.
 
 | Symbol | Meaning | Bound | Predicate establishing it |
 |--------|---------|-------|---------------------------|
-| `aps` | `output.buffer_aligned_page_size()` | 1088 ≤ aps ≤ 4096 (bfp8 / bf16 / fp32 tiles) | TARGET dtypes, TILE layout |
+| `aps` | `output.buffer_aligned_page_size()` | 1088 ≤ aps ≤ 4096 for tiles; a ROW_MAJOR row is `W · elem` rounded to the DRAM alignment (any size; Qwen rank-3 rows 5120 B) | TARGET dtypes; TILE, and ROW_MAJOR since Refinement 3 |
 | `MAX_WRITE_BURST_BYTES` | host constant, 16384 (Blackhole `NOC_MAX_BURST_SIZE`) | constant | — |
 | `burst_pages` | `max(1, floor(MAX_WRITE_BURST_BYTES / aps))` | 4 ≤ burst_pages ≤ 15 | `aps` bound above |
-| `zero_source_bytes` | `burst_pages · aps` | ≤ 16384 | definition of `burst_pages` (and `aps ≤ 16384`) |
+| `zero_source_bytes` (= `burst_bytes`) | `burst_pages · aps` if `aps ≤ 16384`, else `16384` | ≤ 16384 | definition of `burst_pages`; a row wider than the cap is written in cap-sized byte bursts (Refinement 3: the run is contiguous bytes, so the kernel counts bytes, not pages) |
 | `run_pages`, `B`, `cores_per_bank`, `N` | per-core run / bank count / cores per bank / output pages | unbounded `N` (up to 262 648 in INPUTS) — **appears in no capacity expression** | — |
 
 ## Total per-core footprint

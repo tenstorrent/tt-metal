@@ -42,3 +42,29 @@ def test_g6_zeros_device_time(shape, dtype, cores_per_bank, placement, device):
     ttnn.generic_op([output], pdm.create_program_descriptor(output, plan))
     ttnn.synchronize_device(device)
     ttnn.deallocate(output)
+
+
+# Refinement 3: every model call form, ours vs stock ttnn.zeros in one profiler session.
+# One test = stock call (if it launches a program) then our call; read the ops CSV in order.
+MODEL_FORMS = [
+    pytest.param((32831, 1, 32, 256), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, id="p1"),
+    pytest.param((16, 12, 128, 128), ttnn.float32, ttnn.TILE_LAYOUT, id="p2"),
+    pytest.param((8, 12, 128, 128), ttnn.float32, ttnn.TILE_LAYOUT, id="p3"),
+    pytest.param((1, 4, 256, 128), ttnn.bfloat16, ttnn.TILE_LAYOUT, id="p4"),
+    pytest.param((1, 3, 2560), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, id="qwen2237"),
+    pytest.param((8, 3, 2560), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, id="qwen2239"),
+    pytest.param((16, 3, 2560), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, id="qwen2240"),
+    pytest.param((1, 24, 0, 128), ttnn.bfloat16, ttnn.TILE_LAYOUT, id="flux370_empty"),
+]
+
+
+@pytest.mark.parametrize("shape, dtype, layout", MODEL_FORMS)
+def test_g6_zeros_vs_stock(shape, dtype, layout, device):
+    from ttnn.operations.g6_zeros import g6_zeros
+
+    stock = ttnn.zeros(list(shape), dtype=dtype, layout=layout, device=device)
+    ttnn.synchronize_device(device)
+    ttnn.deallocate(stock)
+    ours = g6_zeros(list(shape), dtype=dtype, layout=layout, device=device)
+    ttnn.synchronize_device(device)
+    ttnn.deallocate(ours)

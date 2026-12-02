@@ -71,10 +71,22 @@ The op writes to DRAM only, so the levers are write-stream geometry, all knob-tu
 
 **Outcome**: new default plan `placement="bank_near"` (each bank's writer is that bank's NoC1-optimal worker) with `cores_per_bank=1` (8 writers). Device kernel ns, Phase 0 → now: p1 bf8b 1,092,860 → 559,495 (1.95×, ≈511 GB/s, below the 837.19 µs target and the 620 µs roofline estimate), p2 47,114 → 25,492, p3 24,271 → 13,139, p4 1,807 → 1,439. Exact gate holds; golden 19/19. Bank-near beats row-major at every `cores_per_bank` (1/2/3/4/8/13), and 1 writer per bank beats more writers at both placements, so one plan serves every shape. What binds now: the DRAM write bandwidth (511 GB/s is at the Blackhole peak of about 512 GB/s), so the `burst_pages` co-tune and a second writer RISC were not tried. No lever is left for this op beyond measurement noise.
 
-### [ ] Refinement 3 — Accept every zeros call form of FLUX.2-dev and Qwen3.8-27B
+### [x] Refinement 3 — Accept every zeros call form of FLUX.2-dev and Qwen3.8-27B
 
 **Type**: perf
 
 **Goal**: g6_zeros refuses every zeros call of FLUX.2-dev (56 calls per pass: `g6_zeros() missing 1 required keyword-only argument: 'memory_config'`, i.e. the call does not pass a memory config) and one Qwen3.8-27B call (`shape must be 4 ints, got [1, 3, 2560]`: a rank-3 shape). Support an omitted memory_config (native's default), shapes of rank 1 to 4, the layouts and dtypes of the model calls (read them from `flux_scen.json` / `qwen_scen.json`), and the L1 and sharded placements if a model call uses them. Native zeros launches a program (it fills a buffer): ours must be faster than stock on every form.
 
 Rules for every form this refinement adds: the output must equal native ttnn's output exactly (values, shape, padded shape, dtype, layout, memory config, tensor topology). Where native serves the call with no device program (it returns its input or a view of its buffer), return the same tensor or view and launch no program: a tie with stock is the best a no-op can do, list those forms in the changelog. Where native launches a program, our program must be faster than stock on every form (device kernel ns, BH, 110 cores, same profiler session). Do not change what the models compute: a form that the models call must give the bytes native gives. Evidence of the refused forms: the shim refusal counts of the three model runs (`/localdev/pmilojevic/e2e/results/pdl_dev_on_r6_stats.json`, `r6_dev_on_stats.json`, `qwen_dt3_on_stats.json`, key `refusals`) and the model call forms in `/localdev/pmilojevic/e2e/probe_data/{qwen,flux}_scen.json` and `/Users/pmilojevic/tt/campaigns/group6/scenarios_panoptic_stock_110.json` (copy on bh-qb-15: `/localdev/pmilojevic/campaign/group6/bundles/<op>/sources/local/scenarios.json`). The golden suite must stay green, the cells of the suite that are refused today (xfail_expected) must pass after the change, a form that the suite does not contain gets a unit test under tests/ttnn/unit_tests/operations/<op>/ (not in the suite), and no case that is faster than stock today may become slower than stock.
+
+**Outcome**:
+- Every model call form is accepted and bit-identical to native, topology included. The forms:
+  - memory_config omitted
+  - ranks 1..4
+  - TILE and ROW_MAJOR
+  - zero volume
+  - fp32, bf16 and bf8b
+- Device ns, stock → ours: p1 1,373,454 → 559,460; p2 67,361 → 25,444; p3 32,514 → 13,158; p4 1,946 → 1,442 (also without memory_config).
+- No program on either side: zero-volume `(1,24,0,128)` (tie).
+- Stock writes from the host while ours dispatches one 1.06–1.36 µs program: Qwen RM `(1|8|16,3,2560)`. The one-dispatch rule puts the op's work in its own program.
+- What binds now: DRAM write bandwidth on p1, and per-program launch overhead on the small forms. There is no further lever, because the small forms are already at about one write burst per bank.

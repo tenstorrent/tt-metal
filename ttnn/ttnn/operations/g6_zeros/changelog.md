@@ -38,3 +38,31 @@
 - Golden test progress: 19/19 passing.
 - Issues encountered: None.
 - Tests added: `test_g6_zeros_perf.py` now sweeps `placement` × `cores_per_bank` ∈ {default, 1, 2, 3, 4, 8, 13}.
+
+## Refinement 3 — Accept every zeros call form of FLUX.2-dev and Qwen3.8-27B
+- Date: 2026-12-02
+- What was done:
+  - `memory_config` is optional. When omitted, it defaults to native's DRAM interleaved; that is the FLUX call form, refused 56 times per pass.
+  - Ranks 1..4 are accepted. TILE pads H and W up to whole tiles exactly as the allocator does; rank 1 counts as H = 1.
+  - ROW_MAJOR is in `SUPPORTED["layout"]`. That covers the Qwen `(1|8|16, 3, 2560)` bf16 calls; one was refused per pass.
+  - Zero dims and non-tile-aligned dims are accepted. bf8b + ROW_MAJOR stays a `ValueError`, because bf8b exists only in tiles. L1 and sharded output stay refused, since no model call uses them.
+  - Kernel: `store_zero_run` counts bytes, not pages (CT arg 1 is now `burst_bytes`). A page wider than the 16 KiB cap (a wide RM row) is written in cap-sized bursts from the same ≤16 KiB zero source. For every page ≤16 KiB, `burst_bytes = burst_pages · aps`, so the NoC writes are byte-identical to before.
+  - Plan/key: `_pages()` derives `(N, aps)` for both layouts. RM pages are rows aligned to `ttnn.get_dram_alignment()`. The descriptor cache key gains the layout, and the existing cache-miss cross-check against the buffer still holds. `g6_zeros_plan(..., layout=)` reports `burst_bytes`.
+  - Native equality: tested against `ttnn.zeros` for values, shape, padded shape, dtype, layout, memory config and topology.
+    - Native fills with a device program only for TILE output of bf8b, or of ≥128 KiB of padded tile bytes. Every other form it writes from the host, and that tensor carries a 1-D replicate topology.
+    - The probe `test_g6_zeros_native_probe.py` pins the threshold: bf16 60 tiles → host, 64 → program; fp32 28 → host, 32 → program.
+    - Our op still fills those forms with its one program, then stamps the same 1-D topology on the output (`update_tensor_topology`, host metadata only).
+  - Native forms with no program, where ours ties stock by launching none either: zero-volume shapes, e.g. FLUX `(1, 24, 0, 128)` bf16 TILE. Nothing is written, so the tensor is allocated and returned. `g6_zeros_plan` reports `regime="empty_no_program"`.
+  - Native forms served by a host write (no device program): the Qwen rank-3 RM calls, and small or RM generic forms. We dispatch exactly one program (1.06–1.36 µs device time) rather than a host transfer, because the one-native-dispatch rule requires all of the op's work to run inside its own device program.
+  - Reused: the whole R1 writer path, plan, placement and descriptor cache. Added: optional memory_config, the rank/layout page derivation, byte bursts, and the topology stamp.
+- Device kernel ns (BH, 110-core grid, same profiler session, stock `ttnn.zeros` → ours):
+  - p1 `(32831,1,32,256)` bf8b: 1,373,454 → 559,460
+  - p2 fp32: 67,361 → 25,444
+  - p3 fp32: 32,514 → 13,158
+  - p4 `(1,4,256,128)` bf16, with or without memory_config: 1,946 → 1,442
+  - Qwen RM `(1|8|16,3,2560)`: stock launches no program (host write); ours 1,055 / 1,176 / 1,364
+  - FLUX `(1,24,0,128)`: no program on either side
+- Accuracy achieved: exact, bit-identical to native on every form (max ULP 0, no -0.0), including dirty-destination runs on every non-empty form.
+- Golden test progress: 19/19 expected. Nothing was xfail before this refinement. A slice was run (4 test_op cells + 2 dirty-destination loose cells), and all of it passed.
+- Issues encountered: the acceptance test's validation cases asserted that rank-3, zero-dim, non-aligned and ROW_MAJOR calls are refused. This refinement makes those legal, so they were replaced by forms that remain invalid: rank 5, rank 0, a negative dim, and bf8b + ROW_MAJOR.
+- Tests added: `test_g6_zeros_forms.py`, covering 11 forms (every model form plus generic rank 1..4 / TILE pad / wide RM row / bf8b rank 3). Each form is checked for native equality, dirty destination and program count. `test_g6_zeros_native_probe.py` is the native-threshold probe. `test_g6_zeros_perf.py::test_g6_zeros_vs_stock` measures every model form against stock.
