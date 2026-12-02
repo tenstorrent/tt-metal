@@ -111,13 +111,16 @@ void kernel_main() {
         DeviceZoneScopedN("PL_BIN");
         bin(L, r);
         done(r, PHASE_BIN);
+        wait_done_all(PHASE_BIN);
+        merge(L, r);
+        done(r, PHASE_MERGE);
     }
     {
         DeviceZoneScopedN("PL_SEND");
-        wait_done_all(PHASE_BIN);
+        wait_done_all(PHASE_MERGE);
         for (uint32_t oc = r; oc < G; oc += 2) {
             noc_async_write(
-                reinterpret_cast<uint32_t>(L.sub(OFF_BINS, oc, 0, 0)),
+                reinterpret_cast<uint32_t>(L.mbin(OFF_MERGED, oc, 0)),
                 core_noc(oc, scratch + OFF_INBOX + core * BLOCK_WORDS * 4),
                 BLOCK_WORDS * 4);
         }
@@ -145,7 +148,7 @@ void kernel_main() {
         }
         for (uint32_t c = r; c < G; c += 2) {
             noc_async_write(
-                reinterpret_cast<uint32_t>(L.sub(OFF_INBOX, c, 0, 0)),
+                reinterpret_cast<uint32_t>(L.mbin(OFF_INBOX, c, 0)),
                 core_noc(c, scratch + OFF_REPLY + core * BLOCK_WORDS * 4),
                 BLOCK_WORDS * 4);
         }

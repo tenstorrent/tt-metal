@@ -215,8 +215,11 @@ def sparse_sdpa_plan5(
     off = _align(off + NWK * max_units * seg * 4)
     o_nv = off
     off = _align(off + NWK * max_units * 4)
-    block = NWK * NWK * sbw * 4
     o_bins = off
+    off = _align(off + G * NWK * NWK * sbw * 4)  # per worker sub-bins
+    mbw = (1 + NWK * (sbw - 2) + 3) // 4 * 4
+    block = NWK * mbw * 4  # merged bins one core exchanges with another
+    o_merged = off
     off = _align(off + G * block)
     o_inbox = off
     off = _align(off + G * block)
@@ -258,7 +261,7 @@ def sparse_sdpa_plan5(
     def ct(role):
         return [role, G, S, topk, split, max_units, knee_pct, owner_cap, min_count, sbw, nlkeys, maxd,
                 o_rows, o_nv, o_bins, o_inbox, o_reply, o_cnt, o_dist, o_list, o_work, work_bytes, int(idx_dram),
-                spo, cnt_stride]
+                spo, cnt_stride, o_merged]
 
     def kernel(src, role, config):
         return ttnn.KernelDescriptor(

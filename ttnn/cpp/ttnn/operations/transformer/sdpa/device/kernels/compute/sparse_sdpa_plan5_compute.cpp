@@ -29,6 +29,9 @@ void kernel_main() {
         bin(L, kWorker);
     }
     done(kWorker, PHASE_BIN);
+    wait_done_all(PHASE_BIN);
+    merge(L, kWorker);
+    done(kWorker, PHASE_MERGE);
     wait_go(1);
     {
         DeviceZoneScopedN("PT_OWN");

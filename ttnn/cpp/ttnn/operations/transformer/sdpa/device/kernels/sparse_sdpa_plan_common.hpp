@@ -48,7 +48,9 @@ constexpr uint32_t OFF_WORK = get_compile_time_arg_val(20);
 constexpr uint32_t WORK_BYTES = get_compile_time_arg_val(21);
 constexpr bool IDX_IN_DRAM = get_compile_time_arg_val(22) != 0;
 constexpr uint32_t SPO = get_compile_time_arg_val(23);
-constexpr uint32_t CNT_STRIDE = get_compile_time_arg_val(24);  // bytes per owner's counts (>= NLKEYS, aligned)
+constexpr uint32_t CNT_STRIDE = get_compile_time_arg_val(24);
+constexpr uint32_t OFF_MERGED = get_compile_time_arg_val(
+    25);  // the core's merged bins, by owner (sent)  // bytes per owner's counts (>= NLKEYS, aligned)
 
 constexpr uint32_t NWK = 5;  // workers per core
 constexpr uint32_t NW = G * NWK;
@@ -57,7 +59,8 @@ constexpr uint32_t SEG_BYTES = SEG * 4;
 constexpr uint32_t UNITS = S * SPLIT;
 constexpr uint32_t ROW_BYTES = TOPK * 4;
 constexpr uint32_t BCAP = SBW - 2;
-constexpr uint32_t BLOCK_WORDS = NWK * NWK * SBW;  // sub-bins one core exchanges with another
+constexpr uint32_t MBW = (1 + NWK * BCAP + 3) / 4 * 4;  // merged bin words: [0] count, the core's entries for an owner
+constexpr uint32_t BLOCK_WORDS = NWK * MBW;             // merged bins one core exchanges with another
 constexpr uint32_t LEVELS = 16;
 constexpr uint32_t SENTINEL = 0xFFFFFFFFu;
 namespace kp = sparse_sdpa::kv_plan;
@@ -70,7 +73,7 @@ constexpr uint32_t SEM_ARRIVE = 0;
 constexpr uint32_t SEM_GO = 1;
 constexpr uint32_t SEM_DONE0 = 2;
 // Phases a worker reports on its DONE semaphore.
-constexpr uint32_t PHASE_BIN = 1, PHASE_WANT = 2, PHASE_OWN = 3, PHASE_APPLY = 4;
+constexpr uint32_t PHASE_BIN = 1, PHASE_MERGE = 2, PHASE_WANT = 3, PHASE_OWN = 4, PHASE_APPLY = 5;
 constexpr uint32_t POOL = kp::PAGE_WORDS - 1;  // plan slots per core, shared by its owners (indexes < 0x80)
 constexpr uint32_t WANT_WORD = 2 * 16;         // in each worker's work area, after its level counts
 
@@ -99,6 +102,10 @@ struct Layout {
     // Sub-bin of (owner core oc, owner worker ow, sender worker sw) in a block region.
     FORCE_INLINE uint32_t* sub(uint32_t off, uint32_t c, uint32_t ow, uint32_t sw) const {
         return reinterpret_cast<uint32_t*>(scratch + off + (((c * NWK + ow) * NWK) + sw) * SBW * 4);
+    }
+    // Merged bin of owner (core c, worker o) in a merged region (MERGED / INBOX / REPLY: [core][owner worker]).
+    FORCE_INLINE uint32_t* mbin(uint32_t off, uint32_t c, uint32_t o) const {
+        return reinterpret_cast<uint32_t*>(scratch + off + (c * NWK + o) * MBW * 4);
     }
     FORCE_INLINE uint8_t* cnt(uint32_t w) const {
         return reinterpret_cast<uint8_t*>(scratch + OFF_CNT + w * CNT_STRIDE);
@@ -142,7 +149,7 @@ FORCE_INLINE void bin(const Layout& L, uint32_t w) {
     for (uint32_t j = 0; j < nunits; ++j) {
         const uint32_t* p = rows + j * SEG;
         const uint32_t n = nv[j];
-        const uint32_t pos0 = j * SEG;
+        const uint32_t pos0 = w * MAX_UNITS * SEG + j * SEG;  // in the core's rows (the workers' rows are contiguous)
         for (uint32_t k = 0; k < n; ++k) {
             const uint32_t v = p[k];
             const uint32_t key = div_row<NW>(v);
@@ -177,17 +184,15 @@ FORCE_INLINE void own(const Layout& L, uint32_t w) {
     }
     uint32_t total = 0, nd = 0;
     for (uint32_t c = 0; c < G; ++c) {
-        for (uint32_t sw = 0; sw < NWK; ++sw) {
-            const uint32_t* e = L.sub(OFF_INBOX, c, w, sw);
-            const uint32_t n = e[0];
-            total += n;
-            for (uint32_t j = 1; j <= n; ++j) {
-                const uint32_t k = e[j] >> 16;
-                const uint32_t x = cnt[k];
-                cnt[k] = x < 127 ? x + 1 : 127;
-                if (x == 0 && nd < MAXD) {
-                    dist[nd++] = k;
-                }
+        const uint32_t* e = L.mbin(OFF_INBOX, c, w);
+        const uint32_t n = e[0];
+        total += n;
+        for (uint32_t j = 1; j <= n; ++j) {
+            const uint32_t k = e[j] >> 16;
+            const uint32_t x = cnt[k];
+            cnt[k] = x < 127 ? x + 1 : 127;
+            if (x == 0 && nd < MAXD) {
+                dist[nd++] = k;
             }
         }
     }
@@ -274,31 +279,48 @@ FORCE_INLINE void own(const Layout& L, uint32_t w) {
     }
     const uint32_t slot0 = L.core * kp::PAGE_WORDS + off;
     for (uint32_t c = 0; c < G; ++c) {
-        for (uint32_t sw = 0; sw < NWK; ++sw) {
-            uint32_t* e = L.sub(OFF_INBOX, c, w, sw);
-            const uint32_t n = e[0];
-            for (uint32_t j = 1; j <= n; ++j) {
-                const uint32_t x = cnt[e[j] >> 16];
-                const uint32_t g = slot0 + (x & 0x7fu);
-                e[j] = (x & 0x80u) ? (kp::STAGED_BIT | ((g >> 8) << 16) | (g & 0xffu)) : 0u;
-            }
+        uint32_t* e = L.mbin(OFF_INBOX, c, w);
+        const uint32_t n = e[0];
+        for (uint32_t j = 1; j <= n; ++j) {
+            const uint32_t x = cnt[e[j] >> 16];
+            const uint32_t g = slot0 + (x & 0x7fu);
+            e[j] = (x & 0x80u) ? (kp::STAGED_BIT | ((g >> 8) << 16) | (g & 0xffu)) : 0u;
         }
     }
 }
 
-// apply: the replies into worker w's rows.
+// merge: after every worker binned, worker w merges the five workers' sub-bins of owners ow = w, w + NWK, ... into
+// the core's one bin per owner, so an owner reads one bin per source core (not one per source worker).
+FORCE_INLINE void merge(const Layout& L, uint32_t w) {
+    const uint32_t* bins = reinterpret_cast<const uint32_t*>(L.scratch + OFF_BINS);
+    uint32_t* merged = reinterpret_cast<uint32_t*>(L.scratch + OFF_MERGED);
+    for (uint32_t ow = w; ow < NW; ow += NWK) {
+        uint32_t* out = merged + ow * MBW;
+        uint32_t n = 0;
+        for (uint32_t sw = 0; sw < NWK; ++sw) {
+            const uint32_t* sb = bins + (ow * NWK + sw) * SBW;
+            const uint32_t c = sb[0];
+            for (uint32_t j = 1; j <= c; ++j) {
+                out[1 + n++] = sb[j];
+            }
+        }
+        out[0] = n;
+    }
+}
+
+// apply: the replies of owners ow = w, w + NWK, ... into the core's rows (positions are core-level).
 FORCE_INLINE void apply(const Layout& L, uint32_t w) {
-    uint32_t* rows = L.rows(w);
-    for (uint32_t c = 0; c < G; ++c) {
-        for (uint32_t o = 0; o < NWK; ++o) {
-            const uint32_t* mine = L.sub(OFF_BINS, c, o, w);
-            const uint32_t* rep = L.sub(OFF_REPLY, c, o, w);
-            const uint32_t n = mine[0];
-            for (uint32_t j = 1; j <= n; ++j) {
-                const uint32_t v = rep[j];
-                if (v != 0) {
-                    rows[mine[j] & 0xffffu] = v;
-                }
+    uint32_t* rows = L.rows(0);
+    const uint32_t* merged = reinterpret_cast<const uint32_t*>(L.scratch + OFF_MERGED);
+    const uint32_t* replies = reinterpret_cast<const uint32_t*>(L.scratch + OFF_REPLY);
+    for (uint32_t ow = w; ow < NW; ow += NWK) {
+        const uint32_t* mine = merged + ow * MBW;
+        const uint32_t* rep = replies + ow * MBW;
+        const uint32_t n = mine[0];
+        for (uint32_t j = 1; j <= n; ++j) {
+            const uint32_t v = rep[j];
+            if (v != 0) {
+                rows[mine[j] & 0xffffu] = v;
             }
         }
     }
