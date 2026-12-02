@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import re
 import shutil
 from dataclasses import dataclass, field
 from functools import reduce
@@ -12,7 +13,13 @@ import pandas as pd
 import pytest
 from filelock import FileLock
 from helpers.chip_architecture import ChipArchitecture
-from helpers.llk_params import PERF_RUN_TYPES_QUASAR, DestAccumulation, PerfRunType
+from helpers.llk_params import (
+    PERF_RUN_TYPES_QUASAR,
+    DestAccumulation,
+    L1Accumulation,
+    PackerReluType,
+    PerfRunType,
+)
 from helpers.logger import logger
 from helpers.perf.core import PerfReport
 from helpers.perf.schema import LOOP_FACTOR_COLUMN, MARKER, TEST_NAME_COLUMN
@@ -29,6 +36,7 @@ from ttexalens.tt_exalens_lib import read_words_from_device
 from .fpu_node import FpuNode
 from .l1_operation import L1Operation
 from .operand import OperandRegistry
+from .pack_node import PackNode
 from .pipeline_plan import plan_pipeline
 from .sentinel import FuserSentinel
 from .sfpu_node import SfpuNode
@@ -45,7 +53,10 @@ class GlobalConfig:
     loop_factor: int = 16
     quasar_use_dvalid: bool = False
     quasar_unpack_to_dest: bool = field(default=False, init=False)
+    pack_relu_l1_acc_used: bool = field(default=False, init=False)
     skip_for_perf: bool = False
+    # The pipeline's datacopies unpack to Dest as production resolves them, not as the case's YAML wrote.
+    unpack_routed: bool = False
     sentinel: FuserSentinel = field(default_factory=FuserSentinel)
 
     @property
@@ -100,6 +111,15 @@ class FuserConfig(TestConfig):
         if self.global_config.architecture is None:
             self.global_config.architecture = self.CHIP_ARCH
         self._configure_unpack_to_dest_sync()
+        self.global_config.pack_relu_l1_acc_used = any(
+            isinstance(node, PackNode)
+            and (
+                node.pack_relu != PackerReluType.NoRelu
+                or node.pack_l1_accumulation == L1Accumulation.Yes
+            )
+            for operation in self.pipeline
+            for node in operation.pack_nodes
+        )
         self.pipeline_plans = [
             plan_pipeline(
                 operation,
@@ -154,32 +174,19 @@ class FuserConfig(TestConfig):
                 "pack-thread SFPU requires a stable math format throughout a 16-bit Dst pipeline"
             )
 
-    def generate_variant_hash(self):
-        NON_COMPILATION_ARGUMENTS = [
-            "run_configs",
-            "variant_id",
-            "runtime_arguments_struct",
-            "runtime_format",
-            "passed_templates",
-            "passed_runtimes",
-            "current_run_type",
-            "temp_elfs",
-            "pipeline",
-            "pipeline_plans",
-            "global_config",
-            "operand_registry",
-            "_kernel_sources",
-            # Host-side determinism-check opt-out; does not affect the compiled kernel.
-            "expected_nondeterministic",
-        ]
+    # The test hash keys code shift, asserts, counters and search dirs; these fields are keyed below or not compiled.
+    VARIANT_HASH_SKIP = (
+        "runtime_arguments_struct",
+        "pipeline",
+        "pipeline_plans",
+        "global_config",
+        "operand_registry",
+        "_kernel_sources",
+    )
 
-        temp_str = [
-            str(value)
-            for field_name, value in self.__dict__.items()
-            if field_name not in NON_COMPILATION_ARGUMENTS
-        ]
-
-        self.variant_id = sha256(str(" | ".join(temp_str)).encode()).hexdigest()
+    def _variant_hash_inputs(self):
+        # The perf kernel compiles the loop count in.
+        return [f"loop_factor={self.global_config.loop_factor}"]
 
     def generate_and_build_test(self):
         from .kernel_generator import FusedKernelGenerator
@@ -187,6 +194,15 @@ class FuserConfig(TestConfig):
         code_generator = FusedKernelGenerator(self)
         self._kernel_sources = code_generator.write_kernel(self.test_name)
         self.build_elfs()
+
+    def _path_free(self, options):
+        """The compile options with the build and checkout roots replaced by placeholders."""
+        tags = {root: tag for tag, roots in self.path_roots().items() for root in roots}
+        # Longest first: the alternation takes the first root that matches, and one root can hold another.
+        roots = re.compile(
+            "|".join(map(re.escape, sorted(tags, key=len, reverse=True)))
+        )
+        return [roots.sub(lambda match: tags[match.group()], arg) for arg in options]
 
     def _compile_kernel_part(self, name, compile_command, source):
         if (
@@ -200,11 +216,26 @@ class FuserConfig(TestConfig):
 
         variant_dir = self.ARTEFACTS_DIR / self.test_name / self.variant_id
         options = [arg for arg in compile_command[:-2] if arg != f"-I{variant_dir}"]
+        # The cached kernel's __FILE__ (profiler zone names) is relative to the build root, as the
+        # tree's own sources are to LLK_ROOT, so the ELF does not depend on where it was built.
+        # Before -x, with the other flags, where LLK_OBJ_CACHE keys them.
+        source_at = options.index("-x")
+        options[source_at:source_at] = [
+            f"-fmacro-prefix-map={root}/=" for root in self.path_roots()["<artefacts>"]
+        ]
         kernel = self._kernel_sources[name]
         source_include = self._kernel_source_include()
         expanded_source = source.replace(source_include, kernel)
-        key = sha256(repr((options, expanded_source)).encode()).hexdigest()
+        key = sha256(
+            repr((self._path_free(options), expanded_source)).encode()
+        ).hexdigest()
         cache_dir = self.ARTEFACTS_DIR / "fused-kernels" / key
+        # __FILE__ (profiler zone ids) must not carry the build root or the key, which hashes host paths.
+        file_maps = [
+            f"-fmacro-prefix-map={root}/=fused-kernels/"
+            for root in sorted({str(cache_dir), str(cache_dir.resolve())})
+        ]
+        source_at = options.index("-x")
         cache_dir.mkdir(parents=True, exist_ok=True)
         cached_elf = cache_dir / "kernel.elf"
         done = cache_dir / ".build_complete"
@@ -218,7 +249,8 @@ class FuserConfig(TestConfig):
                 )
                 super()._compile_kernel_part(
                     name,
-                    [*options, "-o", str(cached_elf)],
+                    [*options[:source_at], *file_maps, *options[source_at:]]
+                    + ["-o", str(cached_elf)],
                     cached_source,
                 )
                 done.touch()

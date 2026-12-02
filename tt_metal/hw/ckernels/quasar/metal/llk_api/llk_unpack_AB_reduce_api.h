@@ -30,7 +30,7 @@
  * has one fixed BFD id (see ckernel_buf_desc.h), so re-init before re-execute whenever the operand
  * changes.
  *
- * @note A column SUM/AVG with both operands MxFp4 unpacks them as MxFp4_2x_B; undo it with
+ * @note On base Quasar a column SUM/AVG with both operands MxFp4 unpacks them as MxFp4_2x_B; undo it with
  * @ref llk_unpack_AB_reduce_uninit.
  *
  */
@@ -46,7 +46,9 @@ inline void llk_unpack_AB_reduce_init(const std::uint32_t operandA, const std::u
     constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP1;
 
     // Only column SUM and AVG with MxFp4 data and scaler run on MxFp4_2x_B, like matmul.
-    const bool src_2x = pool_type != PoolType::MAX && reduce_dim == ReduceDim::REDUCE_COL &&
+    // The 4-row variant has no MxFp4_2x formats: its source registers do not pack FP4.
+    const bool src_2x = ckernel::trisc::HAS_MXFP4_2X_SRC_FORMAT && pool_type != PoolType::MAX &&
+                        reduce_dim == ReduceDim::REDUCE_COL &&
                         get_operand_src_format(operandA_id) == static_cast<std::uint32_t>(DataFormat::MxFp4) &&
                         get_operand_src_format(operandB_id) == static_cast<std::uint32_t>(DataFormat::MxFp4);
 

@@ -54,7 +54,7 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
         "unsupported SrcB/input0 and SrcA/input1 TensorShape pair for matmul");
 
     // MxFp4 operands feeding matmul are ALWAYS unpacked as the 2x-packed src-register format
-    // (MxFp4_2x_B) on Quasar. 2x dataformats are currently unsupported with transpose.
+    // (MxFp4_2x_B) on base Quasar. 2x dataformats are currently unsupported with transpose.
     LLK_ASSERT(
         !TRANSPOSE_EN || static_cast<DataFormat>(get_operand_src_format(operandB_id)) != DataFormat::MxFp4,
         "matmul SrcA transpose is not supported for 2x-format inputs");
@@ -67,17 +67,19 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
     _llk_unpack_matmul_init_<TRANSPOSE_EN>(bfd_a, bfd_b, ct_dim, rt_dim, kt_dim, src_b_shape, src_a_shape);
 
     // MxFp4 operands feeding matmul are ALWAYS unpacked as the 2x-packed src-register format
-    // (MxFp4_2x_B) on Quasar. The generated unpack_dst_format[] table keeps the op-agnostic MX
+    // (MxFp4_2x_B) on base Quasar. The generated unpack_dst_format[] table keeps the op-agnostic MX
     // default (Float16_b, needed by non-matmul MxFp4 ops), so override only the unpacker gasket
     // OUT_DATA_FORMAT here. Safe: this runs at init with the unpacker idle (before the first
     // UNPACR), OUT_DATA_FORMAT is a shadow register, and the buffer descriptor (keyed on the MxFp4
     // L1 format + tile geometry) is unchanged. EN_32BIT_DEST does not affect the MxFp4->MxFp4_2x_B reconfig validity,
-    // so pass false.
-    if (static_cast<DataFormat>(get_operand_src_format(operandB_id)) == DataFormat::MxFp4) {
+    // so pass false. The 4-row variant has no MxFp4_2x formats and keeps the table format.
+    if (ckernel::trisc::HAS_MXFP4_2X_SRC_FORMAT &&
+        static_cast<DataFormat>(get_operand_src_format(operandB_id)) == DataFormat::MxFp4) {
         _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, false>(
             get_operand_src_format(operandB_id), static_cast<std::uint32_t>(DataFormat::MxFp4_2x_B));
     }
-    if (static_cast<DataFormat>(get_operand_src_format(operandA_id)) == DataFormat::MxFp4) {
+    if (ckernel::trisc::HAS_MXFP4_2X_SRC_FORMAT &&
+        static_cast<DataFormat>(get_operand_src_format(operandA_id)) == DataFormat::MxFp4) {
         _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, false>(
             get_operand_src_format(operandA_id), static_cast<std::uint32_t>(DataFormat::MxFp4_2x_B));
     }
