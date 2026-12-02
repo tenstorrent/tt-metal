@@ -22,6 +22,7 @@
 #include "ttnn/operations/transformer/sdpa/device/sparse_ring_sdpa_device_operation_types.hpp"
 #include "ttnn/operations/transformer/sdpa/device/sparse_ring_sdpa_program_factory.hpp"
 #include "ttnn/operations/transformer/sdpa/device/sdpa_perf_model.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 #include "ttnn/tensor/types.hpp"
 
 using namespace tt::tt_metal;
@@ -123,6 +124,72 @@ void validate_all_gather_on_program_cache_miss(
             }
         }
     }
+}
+
+// With logical_n_tensor the per-device rows are a runtime quantity (dynamic_local_n): the feature set that serves, and
+// what the rows bound. Runs on every cache hit too: the hash leaves the rows out.
+void validate_dynamic_local_n(const SparseRingSDPAParams& args, const SparseRingSDPAInputs& tensor_args) {
+    const auto& q = tensor_args.input_q;
+    const auto& k = tensor_args.input_k;
+    const auto& v = tensor_args.input_v;
+    TT_FATAL(
+        q.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED &&
+            k.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED &&
+            v.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED &&
+            tensor_args.gathered_k.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED &&
+            tensor_args.gathered_v.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
+        "logical_n_tensor requires interleaved Q/K/V and gathered buffers");
+    const uint32_t n_local = q.logical_shape()[2];
+    TT_FATAL(
+        n_local == q.padded_shape()[2] && k.logical_shape()[2] == k.padded_shape()[2] &&
+            v.logical_shape()[2] == v.padded_shape()[2],
+        "logical_n_tensor requires Q/K/V without padding beyond their rows. Got logical/padded Q: {}/{}, K: {}/{}, V: "
+        "{}/{}",
+        n_local,
+        q.padded_shape()[2],
+        k.logical_shape()[2],
+        k.padded_shape()[2],
+        v.logical_shape()[2],
+        v.padded_shape()[2]);
+    TT_FATAL(
+        n_local % tt::constants::TILE_HEIGHT == 0 && k.logical_shape()[2] == n_local && v.logical_shape()[2] == n_local,
+        "logical_n_tensor: per-device Q/K/V rows must be equal multiples of {}. Got Q: {}, K: {}, V: {}",
+        tt::constants::TILE_HEIGHT,
+        n_local,
+        k.logical_shape()[2],
+        v.logical_shape()[2]);
+    // One local head shares K over every core through a chain host-built per length.
+    TT_FATAL(q.logical_shape()[1] > 1, "logical_n_tensor requires more than one local head, got 1");
+    const uint32_t capacity = tensor_args.gathered_k.logical_shape()[2];
+    TT_FATAL(
+        static_cast<uint64_t>(n_local) * args.ring_size <= capacity &&
+            tensor_args.gathered_v.logical_shape()[2] == capacity,
+        "logical_n_tensor: per-device rows {} x ring {} exceed the gathered buffer capacity {} (or K and V capacities "
+        "differ)",
+        n_local,
+        args.ring_size,
+        capacity);
+    TT_FATAL(
+        capacity % (args.ring_size * tt::constants::TILE_HEIGHT) == 0,
+        "logical_n_tensor: the gathered capacity {} must be ring_size x a multiple of {} rows",
+        capacity,
+        tt::constants::TILE_HEIGHT);
+    const auto& mask_shape = tensor_args.block_mask.logical_shape();
+    const uint32_t nb_pad = mask_shape[3] / args.ring_size;
+    const uint32_t nb = tt::div_up(n_local, args.block_size);
+    TT_FATAL(
+        nb <= nb_pad && nb <= mask_shape[2],
+        "logical_n_tensor: the {} blocks of a {}-row shard exceed the mask's {} blocks per shard or its {} Q block "
+        "rows",
+        nb,
+        n_local,
+        nb_pad,
+        mask_shape[2]);
+    TT_FATAL(
+        tt::div_up(n_local, args.get_k_chunk_size()) <= 64,
+        "logical_n_tensor: at most 64 K pieces per shard ({} rows, k_chunk {})",
+        n_local,
+        args.get_k_chunk_size());
 }
 
 }  // namespace
@@ -357,6 +424,9 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
             "logical_n_tensor must be in DRAM");
         TT_FATAL(t.logical_volume() == 1, "logical_n_tensor must hold one value, got volume {}", t.logical_volume());
     }
+    if (args.dynamic_local_n) {
+        validate_dynamic_local_n(args, tensor_args);
+    }
 }
 
 void SparseRingSDPADeviceOperation::validate_on_program_cache_hit(
@@ -402,6 +472,9 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_hit(
             ag_outputs[i]->buffer()->page_size(),
             ag_inputs[i].buffer()->page_size());
     }
+    if (args.dynamic_local_n) {
+        validate_dynamic_local_n(args, tensor_args);
+    }
 }
 
 SparseRingSDPAResultSpec SparseRingSDPADeviceOperation::compute_output_specs(
@@ -423,6 +496,40 @@ SparseRingSDPAResult SparseRingSDPADeviceOperation::create_output_tensors(
 
 ttsl::hash::hash_t SparseRingSDPADeviceOperation::compute_program_hash(
     const SparseRingSDPAParams& args, const SparseRingSDPAInputs& tensor_args) {
+    if (args.dynamic_local_n) {
+        // Q/K/V enter without their rows; the gathered buffers, the mask, the pooled K/V and the counts keep their
+        // full spec (the capacity sizes the CBs, the mask's block counts are compiled in). The gather's tensor args
+        // hold K/V, so only its attributes are keyed.
+        using ttnn::operations::common::hash_spec_without_rows;
+        return tt::tt_metal::operation::hash_operation<SparseRingSDPADeviceOperation>(
+            args.dynamic_local_n,
+            hash_spec_without_rows(tensor_args.input_q),
+            hash_spec_without_rows(tensor_args.input_k),
+            hash_spec_without_rows(tensor_args.input_v),
+            tensor_args.gathered_k.tensor_spec(),
+            tensor_args.gathered_v.tensor_spec(),
+            tensor_args.block_mask.tensor_spec(),
+            tensor_args.pooled_k.has_value()
+                ? std::optional<tt::tt_metal::TensorSpec>(tensor_args.pooled_k->tensor_spec())
+                : std::nullopt,
+            tensor_args.pooled_v.has_value()
+                ? std::optional<tt::tt_metal::TensorSpec>(tensor_args.pooled_v->tensor_spec())
+                : std::nullopt,
+            tensor_args.block_counts.has_value()
+                ? std::optional<tt::tt_metal::TensorSpec>(tensor_args.block_counts->tensor_spec())
+                : std::nullopt,
+            tensor_args.logical_n_tensor.has_value()
+                ? std::optional<tt::tt_metal::TensorSpec>(tensor_args.logical_n_tensor->tensor_spec())
+                : std::nullopt,
+            args.scale,
+            args.ring_size,
+            args.compute_kernel_config,
+            args.program_config,
+            args.ccl_core_grid_offset,
+            args.all_gather_operation_attributes,
+            args.block_size,
+            args.q_blocks_per_pass);
+    }
     std::vector<Tensor> input_tensors = {
         tensor_args.input_q,
         tensor_args.input_k,
@@ -592,7 +699,8 @@ SparseRingSDPAResult sparse_ring_sdpa(
         std::move(all_gather_tensor_args),
         ccl_core_grid_offset,
         block_size,
-        q_blocks_per_pass);
+        q_blocks_per_pass,
+        /*dynamic_local_n=*/logical_n_tensor.has_value());
 
     auto tensor_args = OperationType::tensor_args_t{
         .input_q = input_tensor_q,

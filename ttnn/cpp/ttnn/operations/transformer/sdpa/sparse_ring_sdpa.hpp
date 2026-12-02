@@ -26,7 +26,9 @@ namespace ttnn::transformer {
 //   block_mask    [1, H, nqb_pad, ring_size * nb_pad]  uint32 ROW_MAJOR
 //   pooled_k / v  optional [1, H, ring_size * nb_pad, D]  TILE, k's dtype
 //   block_counts  optional [1, 1, 1, ring_size * nb_pad]  uint32 ROW_MAJOR, real tokens per block
-//   logical_n_tensor  optional [1, 1, 1, 1]  uint32 DRAM, the logical length read on device (replaces logical_n)
+//   logical_n_tensor  optional [1, 1, 1, 1]  uint32 DRAM, the logical length read on device (replaces logical_n); the
+//                     per-device rows N/ring_size are then a runtime quantity too: one program serves every row count
+//                     up to the gathered buffers' capacity (see validate_dynamic_local_n).
 // Returns [1, H, N/ring_size, D], same layout as q.
 ttnn::Tensor sparse_ring_sdpa(
     const ttnn::Tensor& input_tensor_q,

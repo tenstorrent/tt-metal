@@ -17,17 +17,9 @@ struct Length {
     uint32_t active_ring_iter_mask;
 };
 
-// Reads logical_n_tensor and derives what the host derives from logical_n. `scratch`: a free L1 page.
-template <
-    uint32_t RankMapping,
-    uint32_t ring_size,
-    uint32_t kv_local_padded_Nt,
-    uint32_t Sk_chunk_t,
-    uint32_t num_local_k_chunks,
-    uint32_t chunk_size_t,
-    uint32_t kv_region_Nt,
-    typename NocT,
-    typename AccessorArgsT>
+// Reads logical_n_tensor and derives what the host derives from logical_n. `scratch`: a free L1 page. One KV region
+// per ring rank (no split KV), so a Q chunk group spans ring_size shards.
+template <uint32_t RankMapping, uint32_t ring_size, uint32_t Sk_chunk_t, typename NocT, typename AccessorArgsT>
 inline Length read(
     NocT& noc,
     const AccessorArgsT& accessor_args,
@@ -36,8 +28,10 @@ inline Length read(
     const RingIdSequencer& seq,
     uint32_t mesh_rows,
     uint32_t mesh_cols,
-    ttnn::ccl::snake_ring::Orientation snake_orientation) {
-    constexpr uint32_t padded_n = kv_local_padded_Nt * 32 * ring_size;
+    ttnn::ccl::snake_ring::Orientation snake_orientation,
+    uint32_t kv_local_padded_Nt,
+    uint32_t num_local_k_chunks) {
+    const uint32_t padded_n = kv_local_padded_Nt * 32 * ring_size;
     const uint32_t live = trace_metadata::read_metadata_scalar_u32(noc, accessor_args, tensor_addr, scratch);
     ASSERT(live >= 1 && live <= padded_n);
     Length len;
@@ -55,8 +49,8 @@ inline Length read(
         .k_chunk_tile_count = Sk_chunk_t,
         .kv_local_padded_Nt = kv_local_padded_Nt,
         .kernel_chunked = false,
-        .q_chunk_group_tile_count = chunk_size_t,
-        .kv_region_Nt = kv_region_Nt,
+        .q_chunk_group_tile_count = kv_local_padded_Nt * ring_size,
+        .kv_region_Nt = kv_local_padded_Nt,
         .logical_nt = len.logical_nt,
         .num_joint_k_chunks = 0,
         .joint_seq_len = 0,

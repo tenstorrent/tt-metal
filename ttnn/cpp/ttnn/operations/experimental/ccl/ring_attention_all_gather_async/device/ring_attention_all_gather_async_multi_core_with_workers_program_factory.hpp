@@ -157,7 +157,9 @@ struct RingAttentionBalance {
     uint32_t tables_read_addr = 0;
     CoreCoord balance_core_noc;
     uint32_t heads = 0;
-    uint32_t q_blocks = 0;     // Q blocks per head (row blocks)
+    uint32_t q_blocks = 0;  // Q blocks per head (row blocks)
+    // Sizes the partner list when the calls' q_blocks vary (0: q_blocks).
+    uint32_t max_q_blocks = 0;
     uint32_t q_row_tiles = 0;  // tile rows of Q / the output per head
     uint32_t dht = 0;
     uint32_t vdht = 0;
@@ -250,6 +252,11 @@ constexpr uint32_t kInputBatchBaseFieldOffset = 5;
 // (input_Ht * input_Wt); the fused ring_joint_sdpa path patches it down to the logical_n-valid
 // slab prefix so the gather moves only kv_actual-sized data, not the whole oversized cache.
 constexpr uint32_t kValidPagesFieldOffset = 6;
+// The writer's load-balancing block (RingAttentionBalance) follows the tensor descriptors and the output addresses
+// (no metadata words: the fused consumer that balances passes none).
+inline uint32_t writer_balance_args_base(uint32_t num_inputs) {
+    return kWriterRuntimeArgHeaderCount + num_inputs * (kTensorDescriptorFieldCount + 1);
+}
 constexpr uint32_t kNeighborReaderRuntimeArgHeaderCount = 2;
 constexpr uint32_t kNeighborReaderTensorDescriptorFieldCount = 8;
 constexpr uint32_t kNeighborReaderMetadataTensorDescriptorFieldCount = kNeighborReaderTensorDescriptorFieldCount + 1;
