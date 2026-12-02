@@ -15,7 +15,7 @@ O=$R/cpu-$ARM; PY=$D/venv-ref/bin/python
 case $ARM in
   auth-bf16|own) EXTRA=; STATE_ARM=$ARM ;;
   t-bf16) EXTRA="--transformer-dtype bf16"; STATE_ARM=auth ;;
-  merged) EXTRA="--merge port"; STATE_ARM=auth ;;
+  merged) EXTRA="--merge port --block-rows 4"; STATE_ARM=auth ;;
   *) echo "cpurun1161: arm $ARM" >&2; exit 2 ;;
 esac
 unset HF_TOKEN HUGGING_FACE_HUB_TOKEN

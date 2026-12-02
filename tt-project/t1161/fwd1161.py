@@ -61,6 +61,9 @@ ap.add_argument("--stop-after", type=int, default=0,
                 help="t1161: end the run once this many forwards are on disk (0: the whole clip)")
 ap.add_argument("--transformer-dtype", choices=("fp32", "bf16"), default="fp32")
 ap.add_argument("--merge", choices=("peft", "port"), default="peft")
+ap.add_argument("--block-rows", type=int, default=0,
+                help="t1161: keep every Nth row of the block stack's input and of each block's output at forward 1 "
+                     "(blocks00.pt)")
 a = ap.parse_args()
 
 os.environ["HF_HUB_OFFLINE"] = "1"
@@ -310,6 +313,9 @@ def after_forward(module, args, kwargs, output):
         },
         out / f"forward{i:02d}.pt",
     )
+    if block_rows:
+        torch.save({"every": a.block_rows, "rows": torch.stack(block_rows)}, out / f"blocks{i:02d}.pt")
+        block_rows.clear()
     say(f"forward {i + 1}: {seconds / 60:.2f} min; timesteps {None if timestep is None else timestep.tolist()}; "
         f"x {tuple(kwargs['hidden_states'].shape)} std {float(kwargs['hidden_states'].float().std()):.4f}")
     progress(stage="forward", index=i + 1, seconds=round(seconds, 1))
@@ -318,6 +324,16 @@ def after_forward(module, args, kwargs, output):
         (out / "stopped").write_text(f"{forward['n']}\n")
         raise SystemExit(0)
 
+
+block_rows = []
+if a.block_rows:
+    def keep_rows(rows):
+        if forward["n"] == 0:
+            block_rows.append(rows[0, :: a.block_rows].detach().float().clone())
+
+    transformer.transformer_blocks[0].register_forward_pre_hook(lambda module, args: keep_rows(args[0]))
+    for block in transformer.transformer_blocks:
+        block.register_forward_hook(lambda module, args, output: keep_rows(output))
 
 _forward = transformer.forward
 
