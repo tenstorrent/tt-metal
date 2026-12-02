@@ -23,14 +23,18 @@ def _x():
 
 def extract(model, p, lo, E):
     X = _x()
-    st = X.user_state(model, int(p), int(E), keep=128)
+    st = X.user_state(model, int(p), int(E), keep=128, ent_from=int(lo))  # latents and keys from lo
     win = st["window"]
     assert int(win.shape[0]) == 40 and int(win.shape[1]) >= 128, tuple(win.shape)
-    blob = {"lo": int(lo), "hi": int(E), "win": win[:, -128:].to(torch.bfloat16).contiguous()}
+    blob = {
+        "lo": int(lo),
+        "hi": int(E),
+        "win": win[:, -128:].to(torch.bfloat16).clone(),
+    }  # clone: torch.save writes a view's whole storage
     for L, r in SOURCES:
         e0, e1 = int(lo) // r, int(E) // r
-        blob[f"ent{L}"] = st["latent"][L][e0:e1].to(torch.bfloat16).contiguous()
-        blob[f"key{L}"] = st["index_k"][L][e0:e1].to(torch.bfloat16).contiguous()
+        blob[f"ent{L}"] = st["latent"][L][: e1 - e0].to(torch.bfloat16).clone()
+        blob[f"key{L}"] = st["index_k"][L][: e1 - e0].to(torch.bfloat16).clone()
     m = st["meta"]
     blob["meta"] = {
         k: m[k] for k in ("user", "mesh_row", "in_row", "read_device", "pool_dtype", "ring_rows", "seconds")

@@ -118,15 +118,30 @@ class LiveReader:
 
     def key_slab(self, src: int, r: int, c: int, u: int, n_rows: int) -> torch.Tensor:
         """rows [0, n_rows) of user u of the decode key slab of owner ``src`` on device (r, c) -> bf16 [n_rows, 128]."""
+        return self.key_slab_cols(src, r, [c], u, n_rows)[0]
+
+    def key_slab_cols(self, src: int, r: int, cols, u: int, n_rows: int, row0: int = 0) -> list:
+        """``key_slab`` for several columns of mesh row r with ONE device slice: rows [0, ceil32(n_rows)) of user u are sliced on
+        device first (12-02: reading the whole [U, 1, n_local, 128] per-device slab, 32 times per hand-off, took ~7 s at 1.5k tokens).
+        """
         ttnn = self.ttnn
         dec = self.m.index_owner[src]
-        dev = ttnn.get_device_tensors(dec.k_cache)[device_index(r, c, self.m.cols)]
-        t = ttnn.to_torch(dev)  # [U, 1, n_local, 128] (bfp8 tiles -> float; whole per-device slab, freed below)
-        assert t.dim() == 4 and int(t.shape[0]) == int(self.m.U) and int(t.shape[-1]) == IDX_DIM, tuple(t.shape)
-        assert n_rows <= int(t.shape[2]), (n_rows, tuple(t.shape))
-        out = t[u, 0, :n_rows].to(torch.bfloat16).clone()
-        del t
-        return out
+        k = dec.k_cache
+        n_local = int(k.shape[2])
+        assert n_rows <= n_local, (n_rows, tuple(k.shape))
+        a = (int(row0) // 32) * 32  # tile-aligned start; the rows before row0 are dropped on the host
+        pad = min(n_local, -(-int(n_rows) // 32) * 32)
+        sl = ttnn.slice(k, [int(u), 0, a, 0], [int(u) + 1, 1, pad, IDX_DIM])
+        try:
+            devs = ttnn.get_device_tensors(sl)
+            out = []
+            for c in cols:
+                t = ttnn.to_torch(devs[device_index(r, c, self.m.cols)])
+                assert t.dim() == 4 and int(t.shape[-1]) == IDX_DIM, tuple(t.shape)
+                out.append(t[0, 0, int(row0) - a : int(n_rows) - a].to(torch.bfloat16).clone())
+            return out
+        finally:
+            ttnn.deallocate(sl)
 
 
 # ---- user lookup ---------------------------------------------------------------------------------------------------------------
@@ -163,7 +178,8 @@ def find_user(M, prompt_ids) -> int | None:
 
 
 # ---- the state of one user -----------------------------------------------------------------------------------------------------
-def _key_rows(m, reader, src: int, r: int, u: int, ne: int) -> torch.Tensor:
+def _key_rows(m, reader, src: int, r: int, u: int, ne: int, e0: int = 0) -> torch.Tensor:
+    """index keys [e0, ne) of user u (e0 a multiple of the mesh columns: the column-strided slab keeps entry e on column e % cols)."""
     dec = m.index_owner[src]
     cols = int(m.cols)
     if ne == 0:
@@ -171,6 +187,9 @@ def _key_rows(m, reader, src: int, r: int, u: int, ne: int) -> torch.Tensor:
     if getattr(dec, "cs", False):
         need = -(-ne // cols)
         assert need <= int(dec.n_alloc), f"layer {src}: {ne} entries need {need} local rows > slab {dec.n_alloc}"
+        if hasattr(reader, "key_slab_cols"):
+            assert e0 % cols == 0, (e0, cols)
+            return cs_deinterleave(reader.key_slab_cols(src, r, list(range(cols)), u, need, row0=e0 // cols), ne - e0)
         return cs_deinterleave([reader.key_slab(src, r, c, u, need) for c in range(cols)], ne)
     assert ne <= int(dec.n_alloc), (src, ne, dec.n_alloc)
     return reader.key_slab(src, r, 0, u, ne)
@@ -197,6 +216,7 @@ def user_state(
     flush_keys: bool = True,
     keep: int = WIN_KEEP,
     pieces=None,
+    ent_from: int = 0,
 ) -> dict:
     """Host copy of model user's KV state for positions [0, n_tokens).
 
@@ -241,7 +261,7 @@ def user_state(
     latent = {}
     for src in SOURCES:
         ne = n // SRC_RATIO[src]
-        ent = torch.arange(ne)
+        ent = torch.arange(int(ent_from) // SRC_RATIO[src], ne)  # 12-02: only the rows the hand-off needs
         phys = entry_pool_rows(pt, src, ent)
         if ne and hasattr(
             pool, "phys_rows"
@@ -251,7 +271,7 @@ def user_state(
                 phys[:k], pool.phys_rows(p, src, ent[:k]).long()
             ), f"page translation differs (source {src})"
         latent[src] = reader.pool_rows(r, phys)
-        assert tuple(latent[src].shape) == (ne, HEAD_DIM), (src, tuple(latent[src].shape))
+        assert tuple(latent[src].shape) == (int(ent.numel()), HEAD_DIM), (src, tuple(latent[src].shape))
 
     # index keys from the decode slab (pending lazy export flushed first: dsv41_model.py:1701)
     if flush_keys and hasattr(m, "flush_key_exports"):
@@ -259,8 +279,9 @@ def user_state(
     index_k = {}
     for src in SOURCES:
         ne = n // SRC_RATIO[src]
-        index_k[src] = _key_rows(m, reader, src, r, u, ne)
-        assert tuple(index_k[src].shape) == (ne, IDX_DIM), (src, tuple(index_k[src].shape))
+        e0 = int(ent_from) // SRC_RATIO[src]
+        index_k[src] = _key_rows(m, reader, src, r, u, ne, e0)
+        assert tuple(index_k[src].shape) == (ne - e0, IDX_DIM), (src, tuple(index_k[src].shape))
 
     pages = [int(x) for x in pt.tolist() if int(x) >= 0]
     meta = dict(
