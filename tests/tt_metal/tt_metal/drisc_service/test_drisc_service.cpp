@@ -628,19 +628,6 @@ TEST_F(DriscService, KernelSkipsAttachAlreadyDetached) {
     EXPECT_EQ(page.heartbeat, poison) << "the kernel published to the control page of a client that had left";
 }
 
-TEST_F(DriscService, FirstClientLaunchesAndLastStops) {
-    std::optional<Client> client;
-    attach(client, {0});
-    for (uint32_t noc = 0; noc < num_nocs; noc++) {
-        const SeatClient& seat = client->seat(0, noc);
-        EXPECT_TRUE(SeatClientAccess::impl(seat).launched()) << "NoC" << noc;
-        EXPECT_TRUE(seat.running()) << "NoC" << noc;
-        EXPECT_TRUE(heartbeat_moves(seat)) << "NoC" << noc << " kernel loop is not running";
-    }
-    client.reset();
-    expect_all_stopped({0});
-}
-
 // Every seat copies in every direction, and names its bank as the SoC descriptor does.
 TEST_F(DriscService, CopiesOnBothSeatsOfTwoBanks) {
     std::optional<Client> client;
@@ -705,6 +692,8 @@ TEST_F(DriscService, SecondClientJoinsAndOutlivesTheFirst) {
     attach(first, {0});
     attach(second, {0});
     for (uint32_t noc = 0; noc < num_nocs; noc++) {
+        EXPECT_TRUE(SeatClientAccess::impl(first->seat(0, noc)).launched())
+            << "NoC" << noc << ": the first client did not launch the kernel";
         EXPECT_FALSE(SeatClientAccess::impl(second->seat(0, noc)).launched())
             << "NoC" << noc << ": a second client relaunched the kernel";
         EXPECT_NE(
