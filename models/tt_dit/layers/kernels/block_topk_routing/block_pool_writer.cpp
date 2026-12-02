@@ -9,8 +9,9 @@
 // unit's write barrier, the unit's word of the flag array is incremented on every sender core; the first increment
 // waits until every sender has zeroed its array (FLAGS_READY_SEM) and takes the array's address from FLAGS_ADDR_SEM.
 //
-// Compile-time args from CT: 0 H, 1 RT, 2 DT, 3 NBPT, 4 NX, 5 NY, 6 UNITS, 7 NCORES, 8 NBGT, then TensorAccessorArgs
-// of q_bar and kv_g.
+// Compile-time args from CT: 0 H, 1 RT_ARG (the common arg holding RT, the call's tile rows, followed by NG, its
+// groups), 2 DT, 3 NBPT, 4 NX, 5 NY, 6 UNITS (at NG = NBPT), 7 NCORES, 8 NBGT, then TensorAccessorArgs of q_bar and
+// kv_g.
 // Common runtime args from ARG: 0 q_bar address, 1 kv_g address, 2 ring index r, 3 number of senders, then their noc
 // x, y.
 
@@ -33,15 +34,18 @@ template <uint32_t CT>
 void write(uint32_t ARG) {
     using namespace writer;
     constexpr uint32_t H = get_compile_time_arg_val(CT + 0);
-    constexpr uint32_t RT = get_compile_time_arg_val(CT + 1);
+    // The call's tile rows and groups: the common args at this index.
+    const uint32_t RT = get_common_arg_val<uint32_t>(get_compile_time_arg_val(CT + 1));
+    const uint32_t NG = get_common_arg_val<uint32_t>(get_compile_time_arg_val(CT + 1) + 1);
     constexpr uint32_t DT = get_compile_time_arg_val(CT + 2);
     constexpr uint32_t NBPT = get_compile_time_arg_val(CT + 3);
-    constexpr uint32_t UNITS = get_compile_time_arg_val(CT + 6);
     constexpr uint32_t NBGT = get_compile_time_arg_val(CT + 8);
     constexpr auto q_args = TensorAccessorArgs<CT + 9>();
     constexpr auto kv_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
-    using Layout = block_pool::Layout<H, RT, NBPT>;
-    static_assert(Layout::UNITS == UNITS, "host unit count must match the kernel layout");
+    using Layout = block_pool::Layout<H, NBPT>;
+    static_assert(
+        Layout::UNITS_MAX == get_compile_time_arg_val(CT + 6), "host unit count must match the kernel layout");
+    const Layout layout(RT, NG);
     const auto q_bar = TensorAccessor(q_args, get_common_arg_val<uint32_t>(ARG + 0));
     const auto kv_g = TensorAccessor(kv_args, get_common_arg_val<uint32_t>(ARG + 1));
     const uint32_t r = get_common_arg_val<uint32_t>(ARG + 2);
@@ -55,10 +59,10 @@ void write(uint32_t ARG) {
     for (uint32_t i = 0;; ++i) {
         noc_semaphore_wait_min(claims, i + 1);
         const uint32_t u = CoreLocalMem<volatile uint32_t>(units_base + i * UNIT_PAGE_BYTES)[0];
-        if (u >= UNITS) {
+        if (u >= layout.UNITS) {
             break;
         }
-        const Unit un = Layout::decode(u);
+        const Unit un = layout.decode(u);
         cbo.wait_front(DT);
         const uint32_t head = un.t == 2 ? H + un.h : un.h;
         const uint32_t first = un.t == 0 ? (head * NBPT + un.g) * DT : (head * NBGT + r * NBPT + un.g) * DT;
@@ -71,7 +75,7 @@ void write(uint32_t ARG) {
         }
         noc.async_write_barrier();
         cbo.pop_front(DT);
-        if (u < Layout::KV_UNITS) {
+        if (u < layout.KV_UNITS) {
             if (flags == 0) {
                 noc_semaphore_wait_min(
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(FLAGS_READY_SEM)), n_senders);

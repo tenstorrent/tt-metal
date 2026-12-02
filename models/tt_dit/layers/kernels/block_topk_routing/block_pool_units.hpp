@@ -6,8 +6,9 @@
 // runtime args.
 //
 // A unit is (tensor t in {q, k, v}, head h, output tile row g): the 32 blocks [32g, 32g+32) of one head of one shard,
-// i.e. the 64 tile rows [64g, 64g+64) clipped to RT. Groups g < G_FULL = RT/64 are full; group G_FULL, if any, holds
-// the RT % 64 remaining rows; later groups are empty (zero output tiles).
+// i.e. the 64 tile rows [64g, 64g+64) clipped to RT. A call pools the groups g < NG, its live groups (at most NBPT):
+// groups g < G_FULL = RT/64 are full; group G_FULL, if any, holds the RT % 64 remaining rows; later groups are empty
+// (zero output tiles).
 //
 // The K and V units come first, so the senders can push them while the Q units are still pooled: K/V full, K/V short,
 // Q full, Q short. The pool cores claim units in this order from a queue on the first sender core, so a core that gets
@@ -50,18 +51,26 @@ struct Unit {
     uint32_t t, h, g;
 };
 
-template <uint32_t H, uint32_t RT, uint32_t NBPT>
+// The unit counts follow the call's groups NG (at most NBPT, the padded block count's); the full / short split follows
+// its tile rows RT.
+template <uint32_t H, uint32_t NBPT>
 struct Layout {
-    static constexpr uint32_t G_FULL = (RT / BLOCK < NBPT) ? RT / BLOCK : NBPT;
-    static constexpr uint32_t G_SHORT = NBPT - G_FULL;
-    static constexpr uint32_t KV_FULL = 2 * H * G_FULL;
-    static constexpr uint32_t KV_UNITS = 2 * H * NBPT;
-    static constexpr uint32_t Q_FULL = KV_UNITS + H * G_FULL;
-    static constexpr uint32_t UNITS = 3 * H * NBPT;
-    static constexpr uint32_t GF1 = G_FULL ? G_FULL : 1;
-    static constexpr uint32_t GS1 = G_SHORT ? G_SHORT : 1;
+    static constexpr uint32_t KV_UNITS_MAX = 2 * H * NBPT;
+    static constexpr uint32_t UNITS_MAX = 3 * H * NBPT;
+    static constexpr uint32_t units(uint32_t NG) { return 3 * H * NG; }
+    uint32_t KV_UNITS, UNITS, G_FULL, G_SHORT, KV_FULL, Q_FULL, GF1, GS1;
 
-    static Unit decode(uint32_t u) {
+    Layout(uint32_t RT, uint32_t NG) :
+        KV_UNITS(2 * H * NG),
+        UNITS(units(NG)),
+        G_FULL((RT / BLOCK < NG) ? RT / BLOCK : NG),
+        G_SHORT(NG - G_FULL),
+        KV_FULL(2 * H * G_FULL),
+        Q_FULL(KV_UNITS + H * G_FULL),
+        GF1(G_FULL ? G_FULL : 1),
+        GS1(G_SHORT ? G_SHORT : 1) {}
+
+    Unit decode(uint32_t u) const {
         if (u < KV_FULL) {
             return {1 + u / (H * GF1), (u % (H * GF1)) / GF1, u % GF1};
         }

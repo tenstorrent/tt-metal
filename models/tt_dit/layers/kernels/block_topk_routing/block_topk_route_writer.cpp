@@ -3,19 +3,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // block_topk_route writer. First the pool phase (block_pool_writer.cpp), then one increment of the barrier semaphore on
-// the gate core, then the route. Per unit (head h, Q-block tile row it): first the threshold tile, built from the KT
-// sorted tiles compute hands over one at a time (cb_fin, transposed domain: row j of tile p = position 32 p + j, column
-// r = Q block r) as thr[r, :] = position k - 1 of Q block r, with k - 1 read once from kth_index; then NBGT / MC
-// row-major uint32 pages from compute, each the 32 mask rows of the unit over MC column tiles in the reader's column
-// order, stored into mask rows h * NBP + 32 it + r of block_mask [1, H, NBP, NBG]: column c (32 words) at its global
-// column tile order[c / NBPT] * NBPT + c % NBPT, columns that stay adjacent there written together; with COARSE, for
-// each real block b = 32 it + r, its DT row-broadcast coarse tiles at tile rows 2b and 2b + 1 (when below RT), tile
-// columns h * DT + n of coarse_out [1, 1, rows, H * D].
+// the gate core, then the route. Per unit (head h, Q-block tile row it < NL, NL the call's groups): first the threshold
+// tile, built from the KTC sorted tiles compute hands over one at a time (cb_fin, transposed domain: row j of tile p =
+// position 32 p + j, column r = Q block r) as thr[r, :] = position k - 1 of Q block r, with k - 1 read once from
+// kth_index; then S * NL / MC row-major uint32 pages from compute, each the 32 mask rows of the unit over MC column
+// tiles in the reader's column order, stored into mask rows h * NBP + 32 it + r of block_mask [1, H, NBP, NBG]: column
+// c (32 words) at its global column tile order[c / NL] * NBPT + c % NL, columns that stay adjacent there written
+// together, and zeros in the other NBPT - NL column tiles of each shard; with COARSE, for each real block
+// b = 32 it + r, its DT row-broadcast coarse tiles at tile rows 2b and 2b + 1 (when below RT), tile columns h * DT + n
+// of coarse_out [1, 1, rows, H * D]. Mask rows of the tile rows it >= NL are not written.
 //
-// Compile-time args: 0..13 as the compute kernel, then TensorAccessorArgs of block_mask, coarse_out and kth_index, then
+// Compile-time args: 0..12 as the compute kernel, then TensorAccessorArgs of block_mask, coarse_out and kth_index, then
 // the pool writer's.
 // Common runtime args: 0 block_mask address, 1 coarse_out address, 2 kth_index address, then the S shards in column
-// order, noc x, y of the gate core (0, 0), then the pool writer's.
+// order, noc x, y of the gate core (0, 0), then the pool writer's, then RT, NL and KTC.
 
 #include <cstdint>
 
@@ -42,21 +43,23 @@ void kernel_main() {
     constexpr uint32_t NBPT = get_compile_time_arg_val(1);
     constexpr uint32_t NBGT = get_compile_time_arg_val(2);
     constexpr uint32_t DT = get_compile_time_arg_val(3);
-    constexpr uint32_t KT = get_compile_time_arg_val(4);
     constexpr uint32_t MC = get_compile_time_arg_val(5);
     constexpr uint32_t NX = get_compile_time_arg_val(6);
-    constexpr uint32_t UNITS = get_compile_time_arg_val(8);
-    constexpr bool COARSE = get_compile_time_arg_val(9) == 1;
-    constexpr uint32_t RT = get_compile_time_arg_val(11);
-    constexpr uint32_t NB = (RT + 1) / 2;
-    constexpr uint32_t NCORES = get_compile_time_arg_val(13);
-    constexpr auto mask_args = TensorAccessorArgs<14>();
+    constexpr bool COARSE = get_compile_time_arg_val(8) == 1;
+    constexpr uint32_t RT_ARG = get_compile_time_arg_val(10);
+    const uint32_t RT = get_common_arg_val<uint32_t>(RT_ARG);
+    const uint32_t NL = get_common_arg_val<uint32_t>(RT_ARG + 1);
+    const uint32_t KTC = get_common_arg_val<uint32_t>(RT_ARG + 2);
+    const uint32_t NB = (RT + 1) / 2;
+    constexpr uint32_t NCORES = get_compile_time_arg_val(12);
+    constexpr auto mask_args = TensorAccessorArgs<13>();
     constexpr auto co_args = TensorAccessorArgs<mask_args.next_compile_time_args_offset()>();
     constexpr auto kidx_args = TensorAccessorArgs<co_args.next_compile_time_args_offset()>();
     constexpr uint32_t ROW_BYTES = MC * 32 * 4;
     constexpr uint32_t COL_BYTES = 32 * 4;
     constexpr uint32_t S = NBGT / NBPT;
     constexpr uint32_t GATE = 3 + S;
+    const uint32_t UNITS = H * NL;
 
     block_pool::write<kidx_args.next_compile_time_args_offset()>(GATE + 2);
     noc_semaphore_inc(
@@ -77,7 +80,8 @@ void kernel_main() {
     [[maybe_unused]] const auto coarse_out = TensorAccessor(co_args, get_common_arg_val<uint32_t>(1));
     const auto kth_index = TensorAccessor(kidx_args, get_common_arg_val<uint32_t>(2));
 
-    auto column = [&](uint32_t c) { return get_common_arg_val<uint32_t>(3 + c / NBPT) * NBPT + c % NBPT; };
+    auto column = [&](uint32_t c) { return get_common_arg_val<uint32_t>(3 + c / NL) * NBPT + c % NL; };
+    const uint32_t dead_bytes = (NBPT - NL) * COL_BYTES;
 
     Noc noc;
     CircularBuffer cm(cb_mask), cco(cb_co), cfin(cb_fin), cthr(cb_thr_raw), ckidx(cb_kidx);
@@ -88,8 +92,8 @@ void kernel_main() {
     const uint32_t kth_tile = kth / 32, kth_row = kth % 32;
 
     for (uint32_t u = unit_start; u < unit_start + unit_count; ++u) {
-        const uint32_t h = u / NBPT, it = u % NBPT;
-        for (uint32_t p = 0; p < KT; ++p) {
+        const uint32_t h = u / NL, it = u % NL;
+        for (uint32_t p = 0; p < KTC; ++p) {
             cfin.wait_front(1);
             if (p == kth_tile) {
                 cthr.reserve_back(1);
@@ -105,7 +109,7 @@ void kernel_main() {
             }
             cfin.pop_front(1);
         }
-        for (uint32_t chunk = 0; chunk < NBGT / MC; ++chunk) {
+        for (uint32_t chunk = 0; chunk < S * NL / MC; ++chunk) {
             cm.wait_front(1);
             const uint32_t base = cm.get_read_ptr();
             for (uint32_t i = 0; i < MC;) {
@@ -127,6 +131,19 @@ void kernel_main() {
             noc.async_write_barrier();
             cm.pop_front(1);
         }
+        for (uint32_t s = 0; s < S && dead_bytes; ++s) {
+            for (uint32_t r = 0; r < 32; ++r) {
+                for (uint32_t off = 0; off < dead_bytes; off += MEM_ZEROS_SIZE) {
+                    noc.async_write(
+                        CoreLocalMem<uint32_t>(MEM_ZEROS_BASE),
+                        mask,
+                        dead_bytes - off < MEM_ZEROS_SIZE ? dead_bytes - off : MEM_ZEROS_SIZE,
+                        {},
+                        {.page_id = h * NBPT * 32 + it * 32 + r, .offset_bytes = (s * NBPT + NL) * COL_BYTES + off});
+                }
+            }
+        }
+        noc.async_write_barrier();
         if constexpr (COARSE) {
             for (uint32_t b = it * 32; b < it * 32 + 32 && b < NB; ++b) {
                 cco.wait_front(DT);

@@ -26,7 +26,12 @@ block; an unscored Q block keeps every block (a dense row) when it holds a real 
 pad block.
 
 ``update`` writes a request's geometry and ``k`` into buffers whose shapes depend only on the constructor
-arguments, in place when traced, so one capture replays for every request; the sort always runs ``k_max`` wide.
+arguments, in place when traced, so one capture replays for every request; the sort runs ``k_max`` wide (the
+constructor's, or the call's when given).
+The constructor's ``rows`` is a capacity: a call takes any multiple of 32 up to it, read by the kernels at run time,
+so one program serves every row count. A call's work follows its rows: it pools, scores and writes the mask rows of
+the first 32-block tiles of each shard that hold its blocks (``_live_tiles``); the mask columns of the other tiles are
+written as zero and its mask rows are left unwritten.
 """
 
 from __future__ import annotations
@@ -136,7 +141,7 @@ def torch_reference(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, request: 
 
 
 class BlockTopKRouting:
-    """Block top-k routing for one shape (local heads, head dim, local rows, SP factor, ``k_max``)."""
+    """Block top-k routing for one shape (local heads, head dim, local rows capacity, SP factor, ``k_max``)."""
 
     def __init__(
         self,
@@ -208,6 +213,7 @@ class BlockTopKRouting:
             consts.reshape(1, 1, N_CONST_TILES * TILE, TILE), device=mesh_device, dtype=ttnn.bfloat16
         )
 
+        self._k = 0
         self._q_bar: ttnn.Tensor | None = None
         self._route_progs: dict[bool, tuple] = {}
 
@@ -218,6 +224,7 @@ class BlockTopKRouting:
         S, nb_pad, nbg = self.sp_factor, self.nb_pad, self.n_blocks_pad
         assert request.counts.shape == (S, nb_pad), (request.counts.shape, S, nb_pad)
         assert 1 <= request.k <= min(self.k_max, int(request.candidate.sum())), (request.k, self.k_max)
+        self._k = request.k
         device = self.mesh_device
         sharded = [self.sp_axis, None, None, None]
 
@@ -249,6 +256,16 @@ class BlockTopKRouting:
         upload(self.kth_index, kth_index, dtype=ttnn.uint32, layout=rm)
 
     # ------------------------------------------------------------------ program helpers
+
+    def _live_tiles(self, rows: int) -> int:
+        """The 32-block tiles per shard a call of ``rows`` computes: those holding one of its blocks, rounded up so the
+        shards' column tiles fill the kernels' batches of 8, at most the capacity's."""
+        nbpt = self.nb_pad // TILE
+        blocks = math.ceil(rows / BLOCK)
+        n = math.ceil(blocks / TILE)
+        while self.sp_factor * n % 8 and n < nbpt:
+            n += 1
+        return min(n, nbpt)
 
     def _cores(self):
         g = self.mesh_device.compute_with_storage_grid_size()
@@ -387,7 +404,7 @@ class BlockTopKRouting:
         and the writer's after ``q_bar`` and ``kv_g``, and the pool reader's after its addresses. Pool and route run on
         every core but the senders, which push this device's shard to the peers."""
         H, D, L = self.num_heads, self.head_dim, self.num_links
-        RT, DT, NBPT, NBGT, KT = self.rows // TILE, D // TILE, self.nb_pad // TILE, self.n_blocks_pad // TILE, self.kt
+        DT, NBPT, NBGT, KT = D // TILE, self.nb_pad // TILE, self.n_blocks_pad // TILE, self.kt
         MC = min(MASK_PAGE_TILES, NBGT)
         assert NBGT % MC == 0 and DT <= 4, (NBGT, DT)
         nx, ny, grid = self._cores()
@@ -400,10 +417,14 @@ class BlockTopKRouting:
         )
         send_cores = ttnn.CoreRangeSet([ttnn.CoreRange(senders[0], senders[-1])])
         ncores = nx * ny - len(senders)
-        units = H * NBPT
         pool_units, kv_units = 3 * H * NBPT, 2 * H * NBPT
         scale = _f32_bits(1.0 / math.sqrt(D))
-        pool_ct = [H, RT, DT, NBPT, nx, ny, pool_units, ncores, NBGT]
+
+        # The call's tile rows RT, its live tiles NL and, for the route, its sorted tiles KTC are the last common args of
+        # each kernel; the slots below hold RT's index.
+        def pool_ct(rt_arg: int) -> list[int]:
+            return [H, rt_arg, DT, NBPT, nx, ny, pool_units, ncores, NBGT]
+
         ins = self._route_inputs(q_bar, kv_g)
         outs = [mask, coarse_out, self.kth_index.value]
         bf16, f32 = ttnn.bfloat16, ttnn.float32
@@ -452,9 +473,10 @@ class BlockTopKRouting:
         if total(PC) > L1_CB_BUDGET:
             raise ValueError(f"block_topk_route circular buffers need {total(PC)} B of L1 (> {L1_CB_BUDGET})")
         sizes += chunk_sizes(PC)
-        ct = [H, NBPT, NBGT, DT, KT, MC, nx, ny, units, int(coarse), scale, RT, PC, ncores]
-        reader_ct = ct + self._accessor_args(*ins) + pool_ct + self._accessor_args(x, x, x, self.pool_counts.value)
-        writer_ct = ct + self._accessor_args(*outs) + pool_ct + self._accessor_args(q_bar, kv_g)
+
+        def ct(rt_arg: int) -> list[int]:
+            return [H, NBPT, NBGT, DT, KT, MC, nx, ny, int(coarse), scale, rt_arg, PC, ncores]
+
         cbs = [self._cb(i, n, cores, TILE_BYTES_FP32 if dt == f32 else TILE_BYTES_BF16, dt) for i, n, dt in sizes]
         cbs.append(self._cb(16, 2, cores, mask_page, ttnn.uint32))
         cbs.append(self._cb(21, 1, cores, KTH_INDEX_WORDS * 4, ttnn.uint32))
@@ -489,7 +511,6 @@ class BlockTopKRouting:
         hi = self.mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(nx - 1, ny - 1))
         sender_nocs = [self.mesh_device.worker_core_from_logical_core(c) for c in senders]
         slots = [self.arrived.buffer_address() + 4 * s for s in range(self.sp_factor)]
-        send_ct = [H, RT, NBPT, NBGT, DT, ncores, L, packet_tiles] + self._accessor_args(kv_g)
         queue_core = ttnn.CoreRangeSet([ttnn.CoreRange(senders[0], senders[0])])
         # The pool cores as two rectangles, each noc corners and core count: rows 0..ny-2, and the top row left of
         # the senders.
@@ -502,6 +523,16 @@ class BlockTopKRouting:
             b = self.mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(x1, y1))
             pool_rects += [a.x, a.y, b.x, b.y, count]
 
+        # Each kernel's common args before RT (the reader's and writer's are the lists _run writes).
+        S = self.sp_factor
+        reader_rt = len(ins) + (4 + 3 * S) + 4 + 2
+        writer_rt = len(outs) + (S + 2) + 2 + (2 + 2 * len(senders))
+        send_rt = 3 + len(pool_rects)
+        reader_ct = ct(reader_rt) + self._accessor_args(*ins) + pool_ct(reader_rt)
+        reader_ct += self._accessor_args(x, x, x, self.pool_counts.value)
+        writer_ct = ct(writer_rt) + self._accessor_args(*outs) + pool_ct(writer_rt) + self._accessor_args(q_bar, kv_g)
+        send_ct = [H, send_rt, NBPT, NBGT, DT, ncores, L, packet_tiles] + self._accessor_args(kv_g)
+
         progs, tails = [], []
         for r in range(self.sp_factor):
             hop = self._hop_order(r)
@@ -509,6 +540,8 @@ class BlockTopKRouting:
             writer_tail = [*hop, lo.x, lo.y]
             pool_tail = [r, len(senders), *[a for c in sender_nocs for a in (c.x, c.y)]]
             pool_reader_tail = [sender_nocs[0].x, sender_nocs[0].y]
+            assert len(ins) + len(reader_tail) + 4 + len(pool_reader_tail) == reader_rt
+            assert len(outs) + len(writer_tail) + 2 + len(pool_tail) == writer_rt
             targets = self._targets(r)
             slot = slots[r]
             built = []
@@ -523,30 +556,30 @@ class BlockTopKRouting:
                         "block_topk_route_reader.cpp",
                         cores,
                         reader_ct,
-                        [0] * (len(ins) + len(reader_tail) + 4 + len(pool_reader_tail)),
+                        [0] * (reader_rt + 3),
                         ttnn.ReaderConfigDescriptor(),
                     ),
                     self._kernel(
                         "block_topk_route_writer.cpp",
                         cores,
                         writer_ct,
-                        [0] * (len(outs) + len(writer_tail) + 2 + len(pool_tail)),
+                        [0] * (writer_rt + 3),
                         ttnn.WriterConfigDescriptor(),
                     ),
-                    self._kernel("block_topk_route_compute.cpp", cores, ct + pool_ct, [], config),
+                    self._kernel("block_topk_route_compute.cpp", cores, ct(0) + pool_ct(0), [0, 0, 0], config),
                     self._kernel(
                         "block_pool_send.cpp",
                         send_cores,
                         send_ct,
-                        [0, lo.x, lo.y, *pool_rects],
+                        [0, lo.x, lo.y, *pool_rects, 0, 0],
                         ttnn.WriterConfigDescriptor(),
                         runtime_args=send_args,
                     ),
                     self._kernel(
                         "block_pool_queue.cpp",
                         queue_core,
-                        [H, RT, NBPT, ncores],
-                        [],
+                        [H, NBPT, ncores],
+                        [0],
                         ttnn.ReaderConfigDescriptor(),
                     ),
                 ]
@@ -583,12 +616,22 @@ class BlockTopKRouting:
         ]
 
     def _run(
-        self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, q_bar: ttnn.Tensor, kv_g: ttnn.Tensor, coarse: bool
+        self,
+        q: ttnn.Tensor,
+        k: ttnn.Tensor,
+        v: ttnn.Tensor,
+        q_bar: ttnn.Tensor,
+        kv_g: ttnn.Tensor,
+        coarse: bool,
+        k_max: int | None = None,
     ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         H, D = self.num_heads, self.head_dim
-        assert tuple(q.shape) == (1, H, self.rows, D), (q.shape, self.rows)
+        rows = q.shape[2]
+        assert tuple(q.shape) == (1, H, rows, D) and rows % TILE == 0 and rows <= self.rows, (q.shape, self.rows)
+        kt = self.kt if k_max is None else -(-k_max // TILE)
+        assert self._k <= kt * TILE and kt <= self.kt, (self._k, k_max, self.k_max)
         mask = self._alloc([1, H, self.nb_pad, self.n_blocks_pad], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
-        coarse_out = self._alloc([1, 1, self.rows, H * D]) if coarse else mask
+        coarse_out = self._alloc([1, 1, rows, H * D]) if coarse else mask
         if coarse not in self._route_progs:
             self._route_progs[coarse] = self._programs(q, q_bar, kv_g, mask, coarse_out, coarse)
         mesh, tails = self._route_progs[coarse]
@@ -599,11 +642,22 @@ class BlockTopKRouting:
         pool_addresses = [t.buffer_address() for t in pool_ins]
         kth_index = self.kth_index.value
         writer_args = [mask.buffer_address(), coarse_out.buffer_address(), kth_index.buffer_address()]
+        rt, nl = rows // TILE, self._live_tiles(rows)
         for (_, prog), (reader_tail, writer_tail, pool_tail, pool_reader_tail) in zip(mesh, tails):
-            prog.kernels[0].common_runtime_args = [*addresses, *reader_tail, *pool_addresses, *pool_reader_tail]
-            prog.kernels[1].common_runtime_args = [*writer_args, *writer_tail, *addresses[:2], *pool_tail]
+            prog.kernels[0].common_runtime_args = [
+                *addresses,
+                *reader_tail,
+                *pool_addresses,
+                *pool_reader_tail,
+                rt,
+                nl,
+                kt,
+            ]
+            prog.kernels[1].common_runtime_args = [*writer_args, *writer_tail, *addresses[:2], *pool_tail, rt, nl, kt]
+            prog.kernels[2].common_runtime_args = [rt, nl, kt]
             sender = prog.kernels[3]
-            sender.common_runtime_args = [addresses[1], *sender.common_runtime_args[1:]]
+            sender.common_runtime_args = [addresses[1], *sender.common_runtime_args[1:-2], rt, nl]
+            prog.kernels[4].common_runtime_args = [nl]
         ttnn.generic_op([*pool_ins, *ins, kth_index, mask] + ([coarse_out] if coarse else []), mesh)
         return mask, coarse_out
 
@@ -616,10 +670,12 @@ class BlockTopKRouting:
         v: ttnn.Tensor,
         *,
         coarse: bool = True,
+        k_max: int | None = None,
     ) -> dict:
         """``block_mask`` uint32 [1, H, nb_pad, S * nb_pad], ``block_counts`` uint32 [1, 1, 1, S * nb_pad] and
-        ``coarse_out`` [1, 1, rows, H * D] (each block's coarse output on all its rows, heads concatenated; None
-        without ``coarse``). The caller owns and deallocates ``block_mask`` and ``coarse_out``.
+        ``coarse_out`` [1, 1, rows, H * D] at the call's rows (each block's coarse output on all its rows, heads concatenated; None
+        without ``coarse``). The caller owns and deallocates ``block_mask`` and ``coarse_out``. ``k_max`` bounds the
+        top-k of this call (at least the request's ``k``; default the constructor's).
 
         The gathered ``kv_g`` is the CCL manager's ping-pong buffer, fetched per call: consecutive calls alternate
         between its two buffers, so a peer's push for the next call never lands in a buffer this device still reads
@@ -629,7 +685,7 @@ class BlockTopKRouting:
         if self._q_bar is None:
             self._q_bar = self._alloc([1, H, self.nb_pad, D])
         kv_g = self.ccl_manager.get_ag_ping_pong_buffer((1, 2 * H, self.nb_pad, D), 2, self.sp_axis)
-        mask, coarse_out = self._run(q, k, v, self._q_bar, kv_g, coarse)
+        mask, coarse_out = self._run(q, k, v, self._q_bar, kv_g, coarse, k_max)
         return {
             "block_mask": mask,
             "block_counts": self.block_counts.value,
