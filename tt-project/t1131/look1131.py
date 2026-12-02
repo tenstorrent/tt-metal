@@ -6,12 +6,15 @@ Writes in OUTDIR:
   TAG-map.jpg             mean |f[n+1]-f[n]| over frames 24..last, whole frame, x20, a panel a clip (tile patterns show here)
   TAG-series.txt          per frame: mean |f[n+1]-f[n]| (mean step removed) in each window, a column a clip (pulses show here)
 Prints a line a clip: static text / leaves (first.py's measure), their first and second half, and the per-frame p10/p50/p90."""
-import json, subprocess, sys
+import json, os, subprocess, sys
 import numpy as np
 from PIL import Image, ImageDraw
 
 WIN = {"text": (1150, 300, 192), "leaves": (0, 270, 192)}
 REG = {"text": (1118, 268, 256), "leaves": (0, 238, 256)}
+if os.environ.get("T1131_WIN"):  # another cell's windows (RULE-text.txt), as pick1131.py prints them
+    WIN = {k: tuple(v) for k, v in json.loads(os.environ["T1131_WIN"]).items()}
+    REG = {k: tuple(v) for k, v in json.loads(os.environ["T1131_REG"]).items()}
 out, tag, clips = sys.argv[1], sys.argv[2], sys.argv[3:]
 
 

@@ -147,13 +147,15 @@ def _numbers(profile):
 
 
 def clip_of(token):
-    m = re.fullmatch(r"(ex1|ex4s|ex4|c4)-(6|10)-f(\d+)-([a-z][a-z0-9]*)-s(\d+)", token)
+    m = re.fullmatch(r"(ex1|ex4sl|ex4s|ex4|c4)-(6|10)-f(\d+)-([a-z][a-z0-9]*)-s(\d+)", token)
     assert m, f"plan token {token!r}"
     case, dur, forwards, arm, seed = m.group(1), int(m.group(2)), int(m.group(3)), m.group(4), int(m.group(5))
     # ex4s: case ex4 with its start frame (image= only), the hedgehog still-camera cell of the 23:17 PST 12-01 update
-    files = {"image": Path(os.environ["T1131_FRAME"])} if case == "ex4s" else {}
+    # ex4sl: the same picture as first and as last frame (a first-and-last-frame job of the still-camera scene)
+    frame = Path(os.environ["T1131_FRAME"])
+    files = {"ex4s": {"image": frame}, "ex4sl": {"image": frame, "last_image": frame}}.get(case, {})
     noise_key = (case, dur, seed)
-    case = case.rstrip("s")
+    case = "ex4" if case.startswith("ex4") else case
     assert arm in ARMS, f"token {token}: no arm {arm!r}"
     assert not TREE or forwards == ADAPTERS[MODEL][2], f"token {token}: {LABEL} runs {ADAPTERS[MODEL][2]} forwards"
     return {"name": f"{MODEL}-{token}", "token": token, "case": case, "dur": dur, "frames": policy.get_num_frames(dur),
@@ -338,7 +340,7 @@ def test_t1131(mesh_device):
         else:
             pattern = "".join("L" if fs else "d" if f else "s" for f, fs in zip(flags[-forwards:], first[-forwards:]))
         rec = {
-            "name": name, "token": c["token"], "case": c["case"], "kind": "start frame" if keys else "text", "seconds": c["dur"],
+            "name": name, "token": c["token"], "case": c["case"], "kind": "first and last frame" if "last_image" in keys else "start frame" if keys else "text", "seconds": c["dur"],
             "seed": c["seed"], "forwards": forwards, "mode": c["mode"], "arm_env": env, "load_env": base, "variant": VARIANT, "arm_sinks": arm.get("sinks"),
             "size": f"{WIDTH}x{HEIGHT}", "frames": c["frames"], "frame_files": {k: str(f) for k, f in c["files"].items()},
             "prompt_sha256": cases[c["case"]]["sha256"][:12], "prompt_chars": cases[c["case"]]["chars"], "weights": weights,

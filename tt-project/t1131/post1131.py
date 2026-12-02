@@ -36,7 +36,7 @@ W, H, FPS = 1344, 768, 24
 X264 = "colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv"
 EXPORT = f"-c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p -x264-params {X264}"
 FF, FP = "/usr/bin/ffmpeg", "/usr/bin/ffprobe"
-NAME = re.compile(r"^([a-z0-9]+)-(ex1|ex4s|ex4|c4)-(6|10)-f(\d+)-([a-z][a-z0-9]*)-s(\d+)$")
+NAME = re.compile(r"^([a-z0-9]+)-(ex1|ex4sl|ex4s|ex4|c4)-(6|10)-f(\d+)-([a-z][a-z0-9]*)-s(\d+)$")
 RANK = {"a": 0, "b": 5, "c": 6, "d": 7, "e": 8}  # sparse to dense; any other arm (a ladder step) sits between a and b
 DESC = {"a": "as served", "b": "H3_SOL_ATTN=0", "c": "H3_SOL_ATTN=0, no low-res", "d": "every addition off", "e": "tt-metal main",
         "j": "dense by request, LoFi ring matmuls", "jh": "dense by request, HiFi2 ring matmuls", "h": "served schedule, HiFi2 ring matmuls",
