@@ -46,6 +46,11 @@ a slot: a frame-major pool); the key store 8 slots of ``max_positions`` (what St
 stripe rows are the bound of a conversation's length), every (slot, frame) of it a pool frame. Frame f of the pool is
 frame f of both stores. At start every row has the identity table of a slot-major store (row r: the frames of slot r),
 under which the model is the one without tables, byte for byte.
+A key store handed in with FEWER slots (K x ``max_positions``, 1 <= K < 8: the fewest that hold the pool,
+kv_store/frames.py key_slots_for; PrefillDecodeModel(key_slots=)) is taken as it is: the same programs (a slot's
+capacity, not the number of slots, is what the scan and the key append are built with), read through tables only;
+the rows then start on pool frame r of the key store (Stack.set_indexer(key_slots=)), as they do on a frame-major
+latent pool, and a row without a table must idle, as ever.
 
 The RoPE pairing is the process's (HY4_ROPE_PAIRING, reference/attention.py rope_pairing): this checkpoint's is
 "interleaved", and the constructor refuses any other (the weight streams, the tables and the stored rows' order all
@@ -287,7 +292,13 @@ class DecodeModel:
         # the two stores as pools of frames (without tables: 8 slots of max_positions each, read by the slot)
         self.lat_store = kv_frames.Store.of(lat, tuple(self.kv.shape))
         self.key_store = kv_frames.Store.of(idx, tuple(self.keys.shape))
-        assert (self.key_store.slots, self.key_store.cap) == (ROWS, self.frames), (
+        # (a key store of fewer slots, handed in: a pool read through tables only; the form without the switch is 8)
+        self.key_slots = None if self.key_store.slots == ROWS else self.key_store.slots
+        assert self.key_slots is None or (self.tables and not self.own_stores and self.key_store.frames >= ROWS), (
+            f"the index-key store is {tuple(self.keys.shape)}: fewer than {ROWS} slots only with tables=True, handed "
+            f"in, and with a frame a row"
+        )
+        assert self.key_store.slots <= ROWS and self.key_store.cap == self.frames, (
             f"the index-key store is {tuple(self.keys.shape)}; {ROWS} slots of {self.max_positions} positions over "
             f"{idx.layers} full layers are {kv_frames.Store(idx, ROWS, self.frames).tensor_shape()}"
         )
@@ -306,7 +317,9 @@ class DecodeModel:
             # for "every Scan through tables", HY4_SCAN_FRAMES=1 at import; set here for the one Scan set_indexer makes)
             was, isc.FRAMES_DEFAULT = isc.FRAMES_DEFAULT, True
             try:
-                st.set_indexer(self.keys, len(self.full))
+                st.set_indexer(
+                    self.keys, len(self.full), **({} if self.key_slots is None else {"key_slots": self.key_slots})
+                )
             finally:
                 isc.FRAMES_DEFAULT = was
             assert st.scan.frame_tables is not None and st.scan.geometry == self.key_store.geometry
@@ -651,7 +664,7 @@ class DecodeModel:
 
     def identity_frames(self, row: int) -> list:
         """The pool frames of slot ``row`` of a store of 8 slots of max_positions (the binding without tables)."""
-        assert self.lat_store.cap == self.key_store.cap and self.lat_store.slots >= ROWS
+        assert self.lat_store.cap == self.key_store.cap and self.lat_store.slots >= ROWS and self.key_slots is None
         return self.key_store.frames_of_slot(row)
 
     def set_tables(self, frame_ids) -> float:
