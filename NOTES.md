@@ -1,4 +1,4 @@
-# task #1140 notes (Sulphur 3 on H3) — state of 08:06 PST 2026-12-02
+# task #1140 notes (Sulphur 3 on H3) — state of 09:20 PST 2026-12-02 (newest section at the end)
 
 Read this first on a wake. Drivers: `/home/smarton/fasth3/tt-metal/tt-project/t1140/` (D). Data: `/home/smarton/fasth3/data/t1140` (R).
 Results: `/home/smarton/fasth3/private/sulphur3/` (clips/, pages/index.html, TABLE.txt, RULE.txt: never rewritten).
@@ -199,3 +199,41 @@ it fires). Milestone beside-arms is task #1123's. The final receipt waits for th
   rows; seen1140.json keys are the clip names and the rows `ex4-low`, `alley-low` or what page1140.py prints),
   `JUDGE land` once job 192's clip is there (then the landing steps above).
 - The cleaner deleted the Sulphur 3 file's weight cache (39 G; /home 509 G free): a later job on the plain file converts again.
+
+## State of 09:20 PST (run 4203, standard wake)
+
+- JUDGE land done (marker R/told/JUDGED-land): the job 192 clip (Sulphur 3 folder copy + LightX2V, 4 forwards, landing
+  head e73131f2687c, tree defaults) reads right by RULE.txt. Start scene held with a slow push-in to about frame 104,
+  sign text sharp at frames 0, 8, 24; dissolve at frames 108-116 into a closer shot (the 50-step legs cut at 104-114 on
+  this seed); windows 1.25/1.05 but the difference frames show letter edges and near-black leaves, no flickering
+  texture; sharpness lowest 0.87; luma fit 0.895x+15.0 (f8) to 0.906x+13.7 (f120); same subjects, layout and colours as
+  the four-off leg of the same noise (job 193: 46.2 dB f0, 31.8 f8, 27 f24-60, 18-20 after the scene change). Not in
+  the rule: the clip brightens about +10 grey levels over the first 8 frames (four off: +9.2; base H3 + LightX2V on this
+  picture: -0.3; Sulphur 3 at 50 steps: +1.2), so it is the adapter on Sulphur 3, not the four speed defaults. Nobody
+  watched motion.
+- Job 192 read the merged cache job 167 wrote on tree b6a097564b9a (`merged_targets` null in its own record): the
+  merge itself did not run on the landing head on the device; it is host-side and CPU-tested.
+- Merged targets from the converting jobs' logs: LightX2V "merged 312 targets, strength 1" (job 167,
+  /var/log/tt-device-broker/2026-12-02_133655_167.log line 138); HyperFlow "merged 312 targets, strength 1" plus
+  "both time embedders fused in float32" (job 185, /var/log/tt-device-broker/2026-12-02_151915_185.log lines 138, 181).
+- LightX2V four-off clips (job 193) read and on the page (25 clips): s3lx-ex4s-10-f4-d-s44, s3lx-c4-10-f4-d-s42 (a
+  clean single shot, sharp from frame 0, no cut), and the tree-defaults leg s3lx-ex4s-10-f4-a-s44 (job 192).
+  seen1140.json keys added (root commits 216da3258755, c9cd24ce5054). Legs sheet: look/legs-s3lx-ex4s-10-f4-d-a.jpg.
+- The ltx-rt tip had moved (d9c1e2311e22 -> 946933ca6e94: float32 VAE encoder default, two v1t commits; no file
+  overlap). Rebased: landing head is now 2e90730cfb744e99b283617919106848532a7542 (same patch-id
+  eda693381abe2f63e70e7783a5ee02cf5b7ca57a as e73131f2687c, which reviews #1153 and #1154 passed). On it:
+  `ttp checks --target origin/ltx-rt` 4 passed (state/runs/4203/checks.log); the test file by id 17 passed, 1 skipped
+  (state/runs/4203/out/clip-1.log). The device run was on e73131f2687c, before the rebase.
+- Push: `ttp push --detach` started 09:19 PST, marker
+  /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1140-20261202-171903-2451548.json. After it lands:
+  D/landed1140.sh sends the `landed:` note and the note to sulphur (markers R/told/LANDED-noted, R/told/SULPHUR-noted).
+- Obligations: o425 progress filed 09:16 PST (cut answered: seed 44 cuts at frame 114, seed 43 at 131, seed 42 no cut,
+  main cuts at 114, the official prompt format no cut); o426 receipt filed 09:16 PST (Sulphur 3 at 50 steps is a
+  working full-steps finetune). Both texts first said 09:35 PST; corrected by a progress line on each. Three
+  seen1140.json texts said "Read 09:30 PST"; fixed to 09:15 PST. My milestone note headed 09:22 PST was written at
+  09:19 PST. Use `TZ=America/Los_Angeles date` for every time written.
+- R/told/DEADLINE reset to about 11:16 PST (next o425 progress).
+- Left: JUDGE BC's HyperFlow part (job 206: ex4s-10-f8-d-s44 and c4-10-f8-d-s42, place 6 in blx04's line at 09:19
+  PST): read the clips, add the seen1140.json texts, rebuild the page, `touch R/told/JUDGED-BC`, file the final o425
+  receipt. Then delete /home/smarton/fasth3/data/t1140/dit_cache-s3h (look first; note the G freed). The CPU
+  reference was not run.
