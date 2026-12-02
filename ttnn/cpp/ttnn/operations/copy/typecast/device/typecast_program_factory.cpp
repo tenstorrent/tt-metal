@@ -181,7 +181,8 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
 
     // One compute kernel for both core groups. The item count per core is a
     // runtime arg, so the groups differ only in their runtime args and the
-    // binary does not depend on the tensor size.
+    // compute binary does not depend on the item count. A row-major tensor's
+    // width still reaches the binaries through entries_per_page.
     const KernelSpec compute{
         .unique_id = COMPUTE,
         .source = kComputeSource,
