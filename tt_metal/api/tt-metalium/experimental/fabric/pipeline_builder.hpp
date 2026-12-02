@@ -42,6 +42,14 @@ std::optional<RoutingDirection> pipeline_get_forwarding_direction(FabricNodeId s
 /// Resolves in *mesh_device*'s context.
 std::map<uint32_t, std::vector<uint32_t>> pipeline_get_chip_neighbors(
     const tt::tt_metal::distributed::MeshDevice& mesh_device, FabricNodeId src, RoutingDirection direction);
+
+/// The exit node *src*'s traffic to *dst_mesh_id* leaves its mesh through (the routing tables' choice).
+FabricNodeId pipeline_get_exit_node(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device, FabricNodeId src, MeshId dst_mesh_id);
+
+/// Every cabled link from *src_mesh_id* to *dst_mesh_id* as (exit node, peer node), across all hosts.
+std::vector<std::pair<FabricNodeId, FabricNodeId>> pipeline_get_intermesh_links(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device, MeshId src_mesh_id, MeshId dst_mesh_id);
 /// Same, in the default context.
 [[deprecated("Use the overload that takes a MeshDevice instead. This API will be removed after 2026-12-31.")]]
 std::map<uint32_t, std::vector<uint32_t>> pipeline_get_chip_neighbors(FabricNodeId src, RoutingDirection direction);

@@ -951,7 +951,109 @@ RelayPlan make_relay_plan(
         entries.insert(entry_coord);
         plan.cables.push_back(RelayCable{exit_coord, entry_coord, {}});
     }
-    TT_FATAL(!plan.cables.empty(), "D2DStreamService relay: no direct link between the sender and receiver meshes");
+    if (plan.cables.empty()) {
+        // 1b. Routed cables, when no chip of one side links directly to a chip of the other (a stage boundary on a
+        //     [RING,RING] carve, whose cables land on one row of the other mesh or on the other host's half of a seam
+        //     torus). With the intermesh VC disabled a packet that crosses a cable lands on VC0 and may then go N or S
+        //     only, so it reaches any chip in its landing chip's column, across hosts too. X -> Y is a cable when X's
+        //     traffic, through the exit the routing tables pick for it, lands in Y's column, and Y's traffic back
+        //     lands in X's. X == Y first (no staging), then the nearest free Y along the column ring. Both sides
+        //     build this from the fabric-wide link table, in coord order, so they agree.
+        const auto sender_mesh = sender_nodes.begin()->second.mesh_id;
+        const auto receiver_mesh = receiver_nodes.begin()->second.mesh_id;
+        const uint32_t rows = shape[0];
+        const uint32_t cols = shape[1];
+        for (const auto& nodes : {&sender_nodes, &receiver_nodes}) {
+            for (const auto& [c, node] : *nodes) {
+                TT_FATAL(
+                    node.chip_id == c[0] * cols + c[1],
+                    "D2DStreamService relay: coord {} is chip {}, not row-major",
+                    c,
+                    node.chip_id);
+            }
+        }
+        // The landing chip of src's traffic to dst_mesh, when every link of its exit lands in one column.
+        std::map<std::pair<uint32_t, uint32_t>, std::map<uint32_t, std::set<uint32_t>>> links_cache;
+        const auto landing = [&](const tt::tt_fabric::FabricNodeId& src,
+                                 tt::tt_fabric::MeshId dst_mesh) -> std::optional<uint32_t> {
+            auto [lit, fresh] = links_cache.try_emplace({*src.mesh_id, *dst_mesh});
+            if (fresh) {
+                for (const auto& [exit_node, peer_node] :
+                     tt::tt_fabric::pipeline_get_intermesh_links(mesh, src.mesh_id, dst_mesh)) {
+                    lit->second[exit_node.chip_id].insert(peer_node.chip_id);
+                }
+            }
+            const auto exit_node = tt::tt_fabric::pipeline_get_exit_node(mesh, src, dst_mesh);
+            const auto it = lit->second.find(exit_node.chip_id);
+            if (exit_node.mesh_id != src.mesh_id || it == lit->second.end()) {
+                return std::nullopt;
+            }
+            for (const auto l : it->second) {
+                if (l % cols != *it->second.begin() % cols) {
+                    return std::nullopt;
+                }
+            }
+            return *it->second.begin();
+        };
+        // X -> Y is legal when X's traffic lands in Y's column and Y's (the entry's credits back) in X's.
+        const auto legal = [&](const distributed::MeshCoordinate& x, const distributed::MeshCoordinate& y) {
+            const auto fwd = landing(sender_nodes.at(x), receiver_mesh);
+            const auto back = landing(receiver_nodes.at(y), sender_mesh);
+            return fwd && back && *fwd % cols == y[1] && *back % cols == x[1];
+        };
+        const auto take = [&](const distributed::MeshCoordinate& x, const distributed::MeshCoordinate& y) {
+            if (exits.contains(x) || entries.contains(y) || (entries.contains(x) && x != y) ||
+                (exits.contains(y) && x != y) || !legal(x, y)) {
+                return false;
+            }
+            exits.insert(x);
+            entries.insert(y);
+            plan.cables.push_back(RelayCable{x, y, {}});
+            log_info(
+                tt::LogMetal,
+                "D2DStreamService relay: routed cable {} -> {} (lands c{}, back c{})",
+                x,
+                y,
+                *landing(sender_nodes.at(x), receiver_mesh),
+                *landing(receiver_nodes.at(y), sender_mesh));
+            return true;
+        };
+        // Prefer X == Y: the coord's data then needs no staging on either side.
+        for (const auto& c : coords) {
+            take(c, c);
+        }
+        // Then the nearest free receiver coord in the landing column.
+        for (const auto& x : coords) {
+            if (exits.contains(x)) {
+                continue;
+            }
+            const auto l = landing(sender_nodes.at(x), receiver_mesh);
+            if (!l) {
+                continue;
+            }
+            const uint32_t landing_row = *l / cols;
+            const auto ring = [&](uint32_t r) {
+                const uint32_t d = r > landing_row ? r - landing_row : landing_row - r;
+                return std::min(d, rows - d);
+            };
+            std::vector<distributed::MeshCoordinate> column;
+            for (const auto& [y, node] : receiver_nodes) {
+                if (y[1] == *l % cols) {
+                    column.push_back(y);
+                }
+            }
+            std::stable_sort(
+                column.begin(), column.end(), [&](const auto& a, const auto& b) { return ring(a[0]) < ring(b[0]); });
+            for (const auto& y : column) {
+                if (take(x, y)) {
+                    break;
+                }
+            }
+        }
+    }
+    TT_FATAL(
+        !plan.cables.empty(),
+        "D2DStreamService relay: no direct or routed link between the sender and receiver meshes");
 
     // 3. Give every coord to a cable and a slot on it. Slot k is DRAM staging tensor k on the cable's exit and
     //    entry chips: the exit chip collects that coord's data there before the cable, and the entry chip

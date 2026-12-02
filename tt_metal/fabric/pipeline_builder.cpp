@@ -74,6 +74,17 @@ std::map<uint32_t, std::vector<uint32_t>> pipeline_get_chip_neighbors(
     return chip_neighbors(mesh_control_plane(mesh_device), src, direction);
 }
 
+FabricNodeId pipeline_get_exit_node(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device, FabricNodeId src, MeshId dst_mesh_id) {
+    return mesh_control_plane(mesh_device).get_exit_node_to_mesh(src, dst_mesh_id);
+}
+
+std::vector<std::pair<FabricNodeId, FabricNodeId>> pipeline_get_intermesh_links(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device, MeshId src_mesh_id, MeshId dst_mesh_id) {
+    return mesh_control_plane(mesh_device)
+        .get_intermesh_exit_peer_fabric_node_id_pairs_between_meshes(src_mesh_id, dst_mesh_id);
+}
+
 std::map<uint32_t, std::vector<uint32_t>> pipeline_get_chip_neighbors(FabricNodeId src, RoutingDirection direction) {
     // TODO(#52020): resolves the default context; deprecated in favour of the MeshDevice form.
     return chip_neighbors(tt::tt_metal::MetalContext::instance().get_control_plane(), src, direction);
