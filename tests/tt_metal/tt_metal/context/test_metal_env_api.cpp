@@ -26,7 +26,6 @@
 #include "impl/context/metal_env_accessor.hpp"
 #include "impl/device/mock_device_util.hpp"
 #include "impl/drisc_service/seat_lock.hpp"
-#include "impl/streaming_profiler/device_programs.hpp"
 #include "tt_metal/llrt/hal.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"
 
@@ -656,11 +655,34 @@ TEST_F(MetalEnvDramKernelSeats, RejectsASeatThatIsNotBankColonNoc) {
     }
 }
 
-// With TT_METAL_CLEAR_L1, opening a device clears the L1 of every DRAM core metal takes. A core metal did not reserve
-// must come through untouched.
-// The tensor prefetcher and the streaming profiler place their kernels by bank layout, on DRAM cores the named seats
-// need not include.
-TEST_F(MetalEnvDramKernelSeats, PrefetcherAndStreamingProfilerAreOffWithNamedSeats) {
+// The tensor prefetcher places its kernels by bank layout, on DRAM cores the named seats need not include.
+TEST_F(MetalEnvDramKernelSeats, PrefetcherIsOffWithNamedSeats) {
+    const auto prefetcher_supported = [](MetalEnv& env) {
+        const auto& chip_ids = MetalEnvAccessor(env).impl().get_cluster().all_chip_ids();
+        const std::vector<ChipId> chips(chip_ids.begin(), chip_ids.end());
+        auto devices = distributed::MeshDevice::open_unit_meshes(env, chips);
+        bool supported = false;
+        for (auto& [chip, device] : devices) {
+            supported = supported || experimental::IsTensorPrefetcherSupported(*device);
+            device->close();
+        }
+        return supported;
+    };
+
+    {
+        MetalEnv env;
+        EXPECT_TRUE(prefetcher_supported(env));
+    }
+
+    setenv(seats_var, one_seat, /*overwrite=*/1);
+    {
+        MetalEnv env;
+        EXPECT_FALSE(prefetcher_supported(env));
+    }
+}
+
+// The streaming profiler places its kernels the same way, so metal refuses the two together.
+TEST_F(MetalEnvDramKernelSeats, RejectsTheStreamingProfiler) {
     constexpr const char* profiler_var = "TT_METAL_STREAMING_PROFILER";
     const char* profiler_before = std::getenv(profiler_var);
     const std::optional<std::string> saved_profiler =
@@ -673,41 +695,13 @@ TEST_F(MetalEnvDramKernelSeats, PrefetcherAndStreamingProfilerAreOffWithNamedSea
         }
     });
 
-    const auto prefetcher_supported = [](MetalEnv& env) {
-        const auto& chip_ids = MetalEnvAccessor(env).impl().get_cluster().all_chip_ids();
-        const std::vector<ChipId> chips(chip_ids.begin(), chip_ids.end());
-        auto devices = distributed::MeshDevice::open_unit_meshes(env, chips);
-        bool supported = false;
-        for (auto& [chip, device] : devices) {
-            supported = supported || experimental::IsTensorPrefetcherSupported(*device);
-            device->close();
-        }
-        return supported;
-    };
-    const auto profiler_can_capture = [&] {
-        setenv(profiler_var, "1", /*overwrite=*/1);
-        MetalEnv env;
-        auto& impl = MetalEnvAccessor(env).impl();
-        return streaming_profiler::can_capture(impl.get_hal(), impl.get_rtoptions());
-    };
-
-    // Every DRAM core is metal's: both are available.
-    EXPECT_TRUE(profiler_can_capture());
-    unsetenv(profiler_var);
-    {
-        MetalEnv env;
-        EXPECT_TRUE(prefetcher_supported(env));
-    }
-
+    setenv(profiler_var, "1", /*overwrite=*/1);
     setenv(seats_var, one_seat, /*overwrite=*/1);
-    EXPECT_FALSE(profiler_can_capture());
-    unsetenv(profiler_var);
-    {
-        MetalEnv env;
-        EXPECT_FALSE(prefetcher_supported(env));
-    }
+    expect_metal_env_fails_with("TT_METAL_STREAMING_PROFILER cannot be combined with TT_METAL_DRAM_KERNEL_SEATS");
 }
 
+// With TT_METAL_CLEAR_L1, opening a device clears the L1 of every DRAM core metal takes. A core metal did not reserve
+// must come through untouched.
 TEST_F(MetalEnvDramKernelSeats, DeviceOpenLeavesOtherDramCoresAlone) {
     constexpr uint32_t sentinel = 0x5EA7C0DE;
     constexpr const char* clear_l1_var = "TT_METAL_CLEAR_L1";

@@ -425,6 +425,11 @@ RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/ker
     TT_FATAL(
         !(get_feature_enabled(RunTimeDebugFeatureDprint) && get_streaming_profiler_enabled()),
         "Cannot enable both debug printing and the streaming profiler");
+    // The streaming profiler places its kernels on DRAM cores by bank layout, so metal must take all of them.
+    TT_FATAL(
+        !(get_streaming_profiler_enabled() && !get_dram_kernel_seats().empty()),
+        "TT_METAL_STREAMING_PROFILER cannot be combined with TT_METAL_DRAM_KERNEL_SEATS: the streaming profiler "
+        "needs every DRAM core");
     // The NOC debug dump only reads the profiler's DRAM buffers, so data that trace-only or accumulate profiling keeps
     // in L1 would never reach the host.
     TT_FATAL(

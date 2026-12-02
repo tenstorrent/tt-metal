@@ -129,9 +129,8 @@ void compile_resident(IDevice* device, Program& program) {
 }  // namespace
 
 bool can_capture(const Hal& hal, const llrt::RunTimeOptions& rtoptions) {
-    // The relays are picked from the bank layout, so they need every DRAM core: not with TT_METAL_DRAM_KERNEL_SEATS.
     return rtoptions.get_streaming_profiler_enabled() && hal.get_arch() == tt::ARCH::BLACKHOLE &&
-           hal.has_programmable_core_type(HalProgrammableCoreType::DRAM) && rtoptions.get_dram_kernel_seats().empty();
+           hal.has_programmable_core_type(HalProgrammableCoreType::DRAM);
 }
 
 bool can_capture(const MetalContext& mc) { return can_capture(mc.hal(), mc.rtoptions()); }
@@ -230,9 +229,7 @@ bool DevicePrograms::boot(const std::shared_ptr<distributed::MeshDevice>& mesh_d
     const auto& rtopts = mc_->rtoptions();
     if (!can_capture(*mc_)) {
         log_warning(
-            tt::LogMetal,
-            "[streaming profiler] not capturing: it needs Blackhole with DRAM programmable cores, and "
-            "TT_METAL_DRAM_KERNEL_SEATS unset");
+            tt::LogMetal, "[streaming profiler] not capturing: it needs Blackhole with DRAM programmable cores");
         return false;
     }
     if (cluster.get_target_device_type() == tt::TargetDevice::Mock) {

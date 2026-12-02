@@ -40,7 +40,7 @@ class MetalContext;
 namespace streaming_profiler {
 
 // Returns whether this process profiles its mesh devices, which requires the profiler to be enabled on Blackhole with
-// DRAM programmable cores, all of them metal's (TT_METAL_DRAM_KERNEL_SEATS unset).
+// DRAM programmable cores.
 bool can_capture(const Hal& hal, const llrt::RunTimeOptions& rtoptions);
 bool can_capture(const MetalContext& mc);
 
