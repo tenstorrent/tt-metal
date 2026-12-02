@@ -1562,3 +1562,11 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   wall on both, cold no-rebuild 5120. Order: IX.2 -> ST.1 -> CV.1 -> [owner: converge MB := BT] -> DG.1 (Jonathan Azpur's
   runner glue + single-chunk tests against tt-d-gen jazpur/dsv4-disag, on the one branch).
 - 10:5x tt-d-gen jazpur/dsv4-disag engine built (dgen-build agent): checkout /scratch/$USER/tt-d-gen-dsv4disag @ 05e48380113 (tt-blaze 6ce12c3cea, tt-metal 37178622051; all three trees clean, no edits), build /scratch/$USER/tt-d-gen-dsv4disag-build (8.3 GB, venv312, env.sh / build.sh / README with the packer workaround: clang-20 lacks OpenMP on this host, the packer built with g++-12 by hand; tt-blaze's git-hook install step skipped). Use: BRINGUP_SERVER_REPO=/scratch/$USER/tt-d-gen-dsv4disag (dgen_engine find). The spec still points at the old checkout (switch after DG.1 passes).
+- 10:55 IX.2 PASS -> 7fd694c2b9e (bit-identical: 0 of 21 layers in 24 cell kinds; 0 builds). Built the bulk selective
+  fetch (gather_engine kind SELECT, MoE-dispatch style: requests exchanged on the device, owners pack only the selected
+  rows into full 6080-B packets, top-k ids remapped on the device). Op: 0.75 ms (1M: 18.8k of 262k rows a chip) vs 2.56 ms
+  for the drain it replaces. Model: neutral within noise (mean wall gain 524k-1M: 4x2k +0.36, 4x1792s -0.08, 8x1k -0.26 ms;
+  exposed -0.1..-0.25, region compute +0.2..+0.7 for the serial select between layer 2's top-k and sparse_sdpa); all three
+  sources -2.6 ms (kept to source 2). Shipped default ON for source 2 on engine chunks (>= 384k). Asked the owner whether
+  to keep it on (my recommendation: off for simplicity; the op stays).
+- 10:5x Applied ST.1 (stateless test) and CV.1 (convergence check). validate: valid. Resume --until CV.1.

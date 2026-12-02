@@ -1206,6 +1206,19 @@ notes:
   t: '2026-12-02T07:00:09'
   text: 'OWNER 2026-12-02: the packed ladder always includes 8x1k next to 4x2k and 4x1792s (LADDER_CASES=4x2k,4x1792s,8x1k)
     in every packed ladder, A/B and report table; and the leakage sweeps cover 8-segment chunks.'
+- id: OV-115
+  tasks:
+  - PK8.*
+  - P*
+  - G*
+  - IX.*
+  - ST.*
+  - FIX.*
+  status: open
+  t: '2026-12-02T09:21:48'
+  text: 'OWNER 2026-12-02: every perf ladder, A/B and report table reports BOTH paths for every case: steady (the carry
+    path) and resumed (the 128-row bounded replay with global_write_start). Never measure or quote one without the other.
+    Stateless is NOT the default (do not change it).'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'

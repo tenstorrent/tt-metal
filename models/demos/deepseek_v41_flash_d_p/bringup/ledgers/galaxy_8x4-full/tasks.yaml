@@ -1663,3 +1663,89 @@ tasks:
       no_rebuild_pass_*: == 1
       program_builds_after_warmup_*: == 0
       ladder_lanes4x1792s_tok_s_p*: '> 0'
+- id: ST.1
+  title: 'OWNER 2026-12-02: a permanent stateless gate test for the bounded-replay path (state wiped between chunks, another
+    request in the slot between: outputs identical), packed and single, both branches; plus replay-path accuracy vs the reference
+    limits. NOT a default change'
+  step: perf
+  role: perf
+  precheck: false
+  device: true
+  ab_mode: none
+  deps:
+  - IX.2
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/ST.1_report.md
+  brief:
+    prior_work: 'supervision.md HAND-OFF 2026-11-22 (OWNER: no state in the serving path; decided: tt-d-gen sends every chunk
+      with the 128-row bounded replay (then no carry is read) and the engram tail ids; TODO (1) a permanent stateless gate
+      test: this task). The default still reads the per-slot carries (A rtail, B window ring, C pin, D ring bookkeeping, E
+      engram token-id tail) on steady chunks; the replay path (resumed: 128 replay rows a segment, global_write_start) is
+      what serving uses when stateless. tests/test_window_snapshot.py and tests/test_decoder_skip_decode.py (replay vs the
+      reference), tests/packed/test_packed_deep_sweep.py P2 (replay packed, bit-exact vs alone). OWNER 2026-12-02: do NOT
+      make stateless the default; test it, and the ladders always report steady and resumed.'
+    details: 'Test only, no model code. (1) tests/test_stateless.py (BATCH_SHARED): for single 8192 and packed 4x2k and 8x1k
+      (and model_bringup single 5120 from a worktree, removed after): run a request''s chunks on the replay path (each continuing
+      chunk sent with its 128-row bounded replay and the engram tail ids, as tt-d-gen will), once with the slot''s state intact
+      and once with EVERY per-slot carry (window ring, rtail, pin, ring bookkeeping, engram tail, and anything else per slot
+      on host or device: list them) wiped or overwritten by another request using the slot between the chunks; every layer
+      output and every served record must be identical (record stateless_mismatch, stateless_compared). A difference names
+      the state the replay path still reads (fix nothing here: report it as a finding with the code site). (2) Replay-path
+      accuracy at 8192 (40 layers): a continuing chunk on the replay path vs the reference limits (err_final_hidden, top-5;
+      the same limits as test_chunk8192_reference), record err_*_replay. Smallest shapes first. Report results/ST.1_report.md
+      (state inventory, the identity result per case, the replay accuracy).'
+  gate:
+    cmd: BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_stateless.py
+    metrics:
+      stateless_mismatch*: == 0
+      stateless_compared*: '> 0'
+- id: CV.1
+  title: 'OWNER 2026-12-02: convergence check before model_bringup is reset to model_bringup_batching: single requests bit-identical
+    at 5120 and 8192 (and under DECODER_SKIP=decode: replay / cap), the full 5120 ladder (steady and resumed) vs MB.P9 with
+    the 524k serving wall re-measured, cold no-rebuild at 5120'
+  step: perf
+  role: perf
+  precheck: false
+  device: true
+  ab_mode: none
+  deps:
+  - ST.1
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/CV.1_report.md
+  brief:
+    prior_work: 'Branch comparison (overseer research 2026-12-02, supervision.md): BT (this branch) is a superset of MB (dnijemcevic/model_bringup
+      @ 0b09a80c16f) for single requests; no shared Setting default differs; ttnn/cpp and tt_metal identical; records final_bt_8192
+      / bt_*_8192 vs mb_p9_8192 0 of 91 differ, final_bt_5120 vs mb_cl1_5120 0 of 91. Gaps: no BT 5120 record after P1.Zb
+      (92ae749ab93); every record ran DECODER_SKIP=off (decode / replay128 / cap / snapshot128 / prefix hit not bit-checked);
+      BT''s 5120 serving wall at 524288 scatters (76-102 ms vs MB 72, PHASE1_final.md); MB-only tests/ladder_common.py, tests/native/mb_nc_report.py,
+      tests/perf/test_mb6_bsel_crossover.py; hooks.py call-time list MM_TUNED160 (MB) vs MM_TUNED256 (BT). Records: /scratch/$USER/bringup/deepseek_v41_flash_d_p/cross_branch/.'
+    details: 'Measurement and tests only; no model change (if a single-path difference shows, report it with the code site,
+      do not fix it here). (1) MB records in a git worktree at /scratch/$USER/cv1/tt-metal on dnijemcevic/model_bringup (build
+      there; REMOVE it at the end): test_cross_branch at 5120 and 8192 with DECODER_SKIP=decode (CROSS_LABEL=mb_cv1_5120_decode,
+      mb_cv1_8192_decode), and at 8192 with the defaults (mb_cv1_8192: MB has no 8192 record after MB.P9x). (2) On this branch,
+      the same records (bt_cv1_5120, bt_cv1_8192, bt_cv1_5120_decode, bt_cv1_8192_decode). (3) tests/test_cv1_records.py (CPU):
+      every bt_cv1_* vs its mb_* counterpart (mb_cl1_5120 for 5120 defaults): record cv1_mismatch (entries differing) and
+      cv1_compared. (4) The full 5120 ladder (test_skip_positions, the MB.P9 gate''s rungs and switches, steady AND resumed,
+      OV-115) and the serving wall at 524288 re-measured over >= 20 runs on both branches (MB from the worktree): median and
+      p90, and if BT still scatters, where (host or device; profile one slow run). (5) Cold no-rebuild at 5120 on this branch.
+      Report results/CV.1_report.md: the record table, the 5120 ladder BT vs MB, the 524k scatter finding, and a list of what
+      must be carried from MB if it is reset to BT (MB-only tests, results/MB.* files, README numbers, hooks MM_TUNED160).'
+  gate:
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cv1_records.py
+      && BRINGUP_CHUNK=5120 DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      SKIP_POS=51200,131072,139264,262144,524288,786432,1024000 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+      && BRINGUP_CHUNK=5120 DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+    metrics:
+      cv1_mismatch: == 0
+      cv1_compared: '> 0'
+      steady_tok_s_p*: '> 0'
+      resumed_tok_s_p*: '> 0'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
