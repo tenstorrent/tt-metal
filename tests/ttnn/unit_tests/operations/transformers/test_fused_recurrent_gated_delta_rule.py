@@ -8,7 +8,8 @@
 - the contract: every validation rule fails on its own message, an unknown keyword is a TypeError, the program config,
   the in-op norm against host-normalised inputs, bf16 inputs, the in-place final state with leading rows, the
   preallocated output (also in q's or k's buffer), and the program cache;
-- the geometry: a head split into V-slices gives the bits of the whole head.
+- the geometry: a head split into V-slices, and several units looped on a core, give the bits of whole heads on
+  one core each.
 
 The ttnn sanity job ("ttnn misc ops group" in tests/pipeline_reorg/ttnn_sanity_tests.yaml) runs this directory on every
 SKU, the ttsim simulators included, which are roughly 100x slower than silicon; this file is sized for that. The digests
@@ -32,6 +33,7 @@ from tests.ttnn.unit_tests.operations.transformers.gdn_decode_test_utils import 
     assert_accuracy,
     assert_compatibility_golden,
     assert_decode_matches_golden,
+    assert_looped_equals_one_unit_per_core,
     assert_multi_token_equals_chained,
     assert_slices_equal_whole_head,
     case_id,
@@ -245,18 +247,14 @@ RULES = [
         lambda d, x: dict(program_config=Config(units_per_core=0)),
         r"units_per_core must be at least 1",
     ),
-    ("one unit per core", lambda d, x: dict(program_config=Config(units_per_core=2)), r"one unit per core"),
     (
-        "grid",
-        lambda d, x: dict(repl=_inputs(b=16, t=1), initial_state=_dev(d, _inputs(b=16, t=1)["initial_state"])),
-        r"192 units .* exceed the \d+ compute cores",
-    ),
-    (
-        "grid with slices",
+        "units_per_core needs more cores than the grid",
         lambda d, x: dict(
-            repl=_inputs(b=4), initial_state=_dev(d, _inputs(b=4)["initial_state"]), program_config=Config(num_slices=4)
+            repl=_inputs(b=16, t=1),
+            initial_state=_dev(d, _inputs(b=16, t=1)["initial_state"]),
+            program_config=Config(num_slices=1, units_per_core=1),
         ),
-        r"192 units .* exceed the \d+ compute cores",
+        r"units_per_core \(1\) puts 192 units on 192 cores, and the grid has \d+",
     ),
 ]
 
@@ -301,6 +299,22 @@ def test_slices_equal_whole_head(device, mode, dtype, norm):
     """A head split into 2 and into 4 V-slices, one core each, gives the bits of the whole head on one core. The
     matrix over the shapes and the modes is in the nightly file."""
     assert_slices_equal_whole_head(device, "qwen27b_tp4", 1, 2, mode, dtype=dtype, norm=norm)
+
+
+@pytest.mark.parametrize(
+    "mode, dtype, norm, num_slices, units_per_core",
+    [
+        pytest.param("per_token", ttnn.float32, False, 1, (3,), id="per_token-fp32-nv1"),
+        pytest.param("inplace", ttnn.bfloat16, True, 4, (2, 4), id="inplace-bf16-norm-nv4", marks=hw_only),
+        pytest.param("ring", ttnn.float32, True, 2, (3, 12), id="ring-fp32-norm-nv2", marks=hw_only),
+    ],
+)
+def test_units_looped_per_core(device, mode, dtype, norm, num_slices, units_per_core):
+    """Several units looped on a core give the bits of one unit per core. The matrix over the modes, and the batches
+    with more heads than cores, are in the nightly file."""
+    assert_looped_equals_one_unit_per_core(
+        device, "qwen27b_tp4", 1, 2, mode, dtype=dtype, norm=norm, num_slices=num_slices, units_per_core=units_per_core
+    )
 
 
 @pytest.mark.parametrize(

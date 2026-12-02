@@ -3,8 +3,9 @@
 //
 // Types for the standalone fused_recurrent_gated_delta_rule ttnn op.
 // Algorithm: flash-linear-attention `naive_recurrent_gated_delta_rule` (the recurrent form the
-// vLLM `fused_sigmoid_gating_delta_rule_update` implements). One Tensix core per unit (a V-slice of a head) walks
-// the T token axis sequentially, holding its slice of the recurrent state S [K,V] on-core.
+// vLLM `fused_sigmoid_gating_delta_rule_update` implements). A Tensix core runs its units (V-slices of heads) one
+// after the other; for each it walks the T token axis sequentially, holding the slice of the recurrent state S [K,V]
+// on-core.
 //
 // Per token t (S = state, g_t log-decay, beta_t gate, q pre-scaled + L2-normed, k L2-normed):
 //   S      <- exp(g_t) * S                 (scalar decay)
