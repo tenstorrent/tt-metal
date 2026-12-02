@@ -1,4 +1,4 @@
-# task #1140 notes (Sulphur 3 on H3) — state of 05:50 PST 2026-12-02
+# task #1140 notes (Sulphur 3 on H3) — state of 06:25 PST 2026-12-02
 
 Read this first on a wake. Drivers: `/home/smarton/fasth3/tt-metal/tt-project/t1140/` (D). Data: `/home/smarton/fasth3/data/t1140` (R).
 Results: `/home/smarton/fasth3/private/sulphur3/` (clips/, pages/index.html, TABLE.txt, RULE.txt: never rewritten).
@@ -17,19 +17,43 @@ disk freed by the cleaner, and prints `JUDGE ...` lines.
 - o425: `ttp obligation progress o425 "<evidence>"` every 2 h (last: see the end of this file); the final
   `ttp obligation receipt o425 "<evidence>"` once the main leg and the adapter rows are on the checked page.
 
-## What is running detached
+## What is running detached (state of 06:25 PST)
 
-- Sequencer `seq1140.sh` (pid 2652075, log D/seq.log): started s3mw (main leg: alley, optional hedgehog; job 163
-  waits in blx04's line), s3aa (done), s3ae (done), s3lx (05:31 PST; Sulphur 3 + LightX2V, ex4 s44 and c4 s42, 4
-  forwards; job 167 waits), s3hf (05:39 PST; HyperFlow 8 forwards; its submit is refused while 8 FastH3 jobs wait and
-  the chain retries every minute by itself); still to start: s3me (main hedgehog, only if s3mw did not keep it).
-- `build1140b` (log `tt-project/state/runs/4159/build1140b.log`): our build of the ltx-rt tip + the merge commit in
-  worktree `tt-project/worktrees/t1140-land`; ends by writing D/build1140.done (exit code) and D/COMMIT.build.
-- `land1140` (D/land1140.sh, log D/land1140.log, end marker D/land1140.done): waits for that build, makes the tree copy
-  R/tree-e73131f2687c with BUILD.wt, waits for a free place, then runs chain `s3ln` (label s3lx, plan ex4s-10-f4-a-s44:
-  Sulphur 3 + LightX2V at the tree's defaults on the landing head). It pushes nothing.
-- `clean1140` (D/clean1140.sh, log D/clean1140.log, record D/clean1140.freed): deletes each weight cache under R once
-  the clips of its last reader are kept.
+- Under run 4168 (`ttp detach --list`): chain `s3mw` (main leg, job 163: the hedgehog on seed 44 first, then the
+  alley; at most 3 jobs), chain `s3lx` (LightX2V, job 167), chain `s3sw` (cut check: seeds 42 and 43, one job: it
+  converts the s3.d weights again and keeps seed 42; it ends 16 by plan), `seq1140b` (D/seq1140b.sh, log D/seq.log:
+  started chain `s3sr` = seeds 42, 43 and `ex4so` seed 44, at most 3 jobs, log D/s3sr.out; starts `s3me` only if s3mw
+  did not keep main's hedgehog; starts `s3hf` (HyperFlow) only once both seed chains have a job in the line, and only
+  then releases the landing run), `clean1140`.
+- Under run 4159: `land1140` (waits for seq.log's s3me line and fewer than 3 chains alive, then chain `s3ln` on the
+  landing head e73131f2687c: Sulphur 3 + LightX2V at the tree's defaults; pushes nothing).
+- blx04's submit gate lets 8 FastH3 jobs wait and 3 of one task run or wait; a refused chain retries each minute and
+  keeps its ticket (oldest first). s3sw's ticket is of 05:57 PST, s3sr's of 06:11 PST.
+
+## The cut check (spec update s3-cut-seeds; o425 milestone s3-cut-seeds, due 09:00 PST)
+
+- Finding to test: `s3-ex4s-10-f49-d-s44` cuts at 4.75 s (frame 114) to a closer shot; the tree-defaults leg at 4.33 s.
+- Clips ordered: `s3-ex4s-10-f49-d-s42`, `-s43` (same cell, other seeds), `s3-ex4so-10-f49-d-s44` (same seed, frame and
+  start noise, prompt in base H3's format), `s3h-ex4s-10-f49-e-s44` (tt-metal main).
+- Scene detector as a script: `fasth3-cpu python -I D/cut1140.py <clip> /home/smarton/fasth3/private/sulphur3/pages/cut`
+  (page1140.py's rule; prints the cut time or none, the two still windows up to the cut, two stills). tell1140.sh runs
+  it on each new clip, puts its line in the clip's note and notify, keeps it in R/cut/<clip>.txt and records o425
+  progress with it.
+- Prompt format (sent 06:22 PST): the case prompt `ex4` is one free-prose paragraph (1215 characters, sha256
+  f5588a0c87f7, from chat-int's mode_matrix_inputs/ex4/prompt.txt), no shot markers or fields. Sulphur 3's card
+  (R/s3-card/README.md, 1756 bytes) names no format: "run it like any regular MiniMax H3 model". Base H3's format:
+  Hugging Face MiniMaxAI/MiniMax-H3, docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md (copy R/h3-guides/docs/, sha256
+  2cfebc096a6e0837), sections 2.1, 2.2, 4.2-4.7; the card's two-shot example writes "[Shot 2] At 00:04.500, the camera
+  cuts to a close-up". Case `ex4o` (D/case1140o.py; 1597 characters, sha256 bea0c4187677): first-frame line, the prose
+  under `integrated_multimodal_description: [Shot 1]`, speech as (S1)/(S2) in <d>[English] ...</d>,
+  `overall_soundscape:` one sentence, `non_diegetic_music: N/A`.
+- `JUDGE cut` (both seed chains ended): read the stills of each clip, the method's numbers on the two windows before a
+  cut (page1140.py needs rows for `ex4so` and seeds 42/43: its title parser near line 89, CASES and PICTURE maps;
+  D/seen1140.json), say whether seeds 42 and 43, main and the base-format prompt show the cut, then
+  `ttp obligation receipt o425 "<evidence>" --milestone s3-cut-seeds` and `touch R/told/JUDGED-cut`.
+- Time guard of drive_t1140.py: a clip needs 1.07 x the longest kept render of the same label and cell (ex4so: +15 s);
+  run1140.sh's reserve is 30 s. Job sizes: the converting job keeps one 49-forward clip, a cache-read job two.
+- Root commits of this run (fasth3-opt): 4631dcd32251, d6bb1f2f25af, 23c5585e70f3.
 
 ## The code change (waits for its device run)
 
@@ -84,7 +108,8 @@ Full-steps three-leg compare (after job 163), adapter clips and their rows, the 
 + LightX2V, 448x256, 124 frames, authors' code: only with free cores of ours and 120 GB MemAvailable, after the
 references of tasks #1124 and #1135; not started), the final o425 receipt.
 
-o425 progress recorded: 05:03 PST, 05:42 PST; next by 07:42 PST.
+o425 progress recorded: 05:03 PST, 05:42 PST, 06:22 PST; tell1140.sh records one with each new clip; next by 08:22 PST
+(R/told/DEADLINE is 08:15 PST: the probe wakes a model then if nothing came).
 
 ## For the final hand-off (not filed yet)
 
@@ -99,6 +124,7 @@ o425 progress recorded: 05:03 PST, 05:42 PST; next by 07:42 PST.
 - The first tip build ended 128 at 05:16 PST: first error line "fatal: git upload-pack: not our ref
   d89e520766e98a10016df312200b6d4f3833ed60"; fixed by fetching that commit from sulphur's merge tree clone.
 - Main-leg job 151 ended exit 7 with no clip ("OutOfTime: s3h-alley-10-f49-e-s6: 146 s left, the clip needs about
-  235 s"): it was the job that converts the weights; job 163 renders from its cache.
+  235 s"): it was the job that converts the weights; job 163 renders from its cache. Its log:
+  /var/log/tt-device-broker/2026-12-02_121440_151.log (first error line 193; sent to the user 06:22 PST).
 - `seen1140.json`, `page1140.py` and `method1140.py` are tracked in the root since a20f721927cf: after an edit,
   `tt-project/harness/bin/tp-commit "tt-project: t1140 <what>" <paths>`.
