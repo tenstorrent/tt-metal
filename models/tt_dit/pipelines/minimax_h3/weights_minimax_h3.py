@@ -157,17 +157,15 @@ LORA_STRENGTH_ENV = "MINIMAX_H3_LORA_STRENGTH"
 VIDEO_SHIFT_ENV = "MINIMAX_H3_VIDEO_SHIFT"
 AUDIO_SHIFT_ENV = "MINIMAX_H3_AUDIO_SHIFT"
 
-#: The video shift an adapter runs at where it is not the checkpoint's, by file stem. LightX2V's fl2v 4-step 768p
-#: files and its 8-step v1.1: its vendor's recommendation. Its ref2v 4-step 768p file, for which the vendor names
-#: none: the shift it is served at, which `streaming_pipeline` checks for. Its 8-step v1.2 and every file not listed
-#: run at the checkpoint's.
+#: The video shift an adapter runs at where it is not the checkpoint's, by file stem: LightX2V's fl2v 4-step 768p
+#: files and its 8-step v1.1, at its vendor's recommendation. Every file not listed runs at the checkpoint's, its
+#: ref2v 4-step 768p file and its 8-step v1.2 among them.
 ADAPTER_VIDEO_SHIFTS = {
     "minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16": 6.0,
     "minimax_h3_fl2v_turbo_4step_v1.1_768p_bf16": 6.0,
     "minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16": 6.0,
     "minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16": 6.0,
     "minimax_h3_fl2v_turbo_8step_v1.1_768p_bf16": 6.0,
-    "minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16": 6.0,
 }
 
 

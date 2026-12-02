@@ -76,7 +76,7 @@ def test_non_positive_values_are_rejected(clean_env, field, expect_error):
         (_FL2V_4STEP, 6.0),
         ("/adapters/minimax_h3_fl2v_turbo_8step_v1.1_768p_bf16.safetensors", 6.0),
         ("/adapters/minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors", 12.0),
-        ("/adapters/minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors", 6.0),
+        ("/adapters/minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors", 12.0),
         ("/adapters/minimax_h3_hyperflow_8step_v1.0.safetensors", 12.0),
     ],
 )

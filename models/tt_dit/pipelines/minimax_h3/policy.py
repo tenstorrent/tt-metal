@@ -103,9 +103,9 @@ SOL_PRESETS = {
 #: accepts. Longer clips are not checked.
 #: HyperFlow is not listed: its card has Sol-Attn off by default and says to check its output before adopting it.
 #: `H3_SOL_ATTN=1` runs its preset.
-#: LightX2V's two adapters are not listed: a 10 s start-frame clip of the fl2v adapter with the LoFi ring matmuls its
-#: default brought changes about three times as much from frame to frame on its still background as tt-metal main's,
-#: which has neither Sol-Attn nor LoFi there. `H3_SOL_ATTN=1` runs their presets.
+#: LightX2V's two adapters are not listed: with Sol-Attn a 10 s start-frame clip of the fl2v adapter changes 0.26 and
+#: 0.30 grey levels from frame to frame in two windows of its still background, against 0.14 and 0.13 on tt-metal
+#: main, which has no Sol-Attn. `H3_SOL_ATTN=1` runs their presets.
 SOL_DEFAULT_ON = {"10eros-max": get_num_frames(10)}
 
 #: The task a preset was measured on, where that is not t2va (text and image jobs): it holds there only.

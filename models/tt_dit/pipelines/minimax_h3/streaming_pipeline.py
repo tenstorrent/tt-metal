@@ -66,8 +66,7 @@ class PipelineRenderer:
                 raise ValueError("loaded adapter path differs from identity digest")
             if (getattr(pipeline, "hyperflow", None) is not None) != (identity.variant == "h3-r2v-hyperflow8"):
                 raise ValueError("adapter schedule family differs from selected route")
-        expected_shift = 6 if identity.variant == "h3-r2v-turbo4" else 12
-        if getattr(pipeline, "video_shift", 12) != expected_shift or getattr(pipeline, "audio_shift", 3) != 3:
+        if getattr(pipeline, "video_shift", 12) != 12 or getattr(pipeline, "audio_shift", 3) != 3:
             raise ValueError("loaded schedule shifts differ from selected route")
         if reference_factory is None:
             from .packing_ref2va import MiniMaxH3Reference
