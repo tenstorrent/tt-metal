@@ -5,6 +5,64 @@ clip; never rewritten). Working data: `/home/smarton/fasth3/data/t1123/` (ledger
 Tree: ltx-rt `2c54fa19e0ee180289df918657bcdc39161b0286` (copy `data/t1123/tree-2c54fa19e0ee`), build
 `637749d9365e50e6d6606036abca19e6577b39b5`.
 
+# RUN 4287 (written 15:44 PST 12-02): read this first, then the sections below
+
+Woken by the probe: 6 rows in clips/index.jsonl, 4 read. All 6 are read now. Jobs: 9 of 14 submitted (160, 172, 183,
+194, 228, 242, 257, 268, 287).
+
+- **Arm read: Sulphur 3 + Mystic 0.25 + LightX2V, 4 forwards, full attention, four speed defaults off (blx04 job
+  268, ended 15:23:34 PST, tree b6a097564b9a).** Verdict by RULE.txt: **not clean** on the hedgehog cell (blur: no
+  single hairs in region A, 1.81 / 183 against the clean end's 6.48 / 412; the same stack at full steps is as soft,
+  5.23 / 169, so the adapter does not add it), shimmer **unclear** on both cells, no flicker in the crop frames.
+  Outside the rule's words: the hedgehog slides out of the start scene between frames 60 and 121, the sign's text is
+  garbled by frame 60, the first frame is about 6 grey levels darker in the shadows; the alley is not blurry but pale
+  and over-textured with warped walls where full steps gives a plain white alley. An AI read stills and crops; nobody
+  watched motion or heard audio. Written to `/home/smarton/fasth3/private/lightx2v-10eros/TABLE.txt`, part ADAPTER
+  ROWS (and a new NOT RENDERED YET part); files: `clips/s3m025lx-*.mp4`, `pairs/s3m025lx-*-vs-full.mp4`,
+  `diff/s3m025lx-*-diff.mp4`, `strips/s3m025lx-*.jpg`, `crops/adapters/s3m025-*.png`, `numbers-adapters-s3m025.json`,
+  `regions-adapters.json`. The look's output: `state/runs/4287/look-s3m025.log`.
+- **No arm is `clean`: no note went to sulphur.** `ttp notify` (normal) with the result at 15:40 PST; obligation
+  progress on o408, o379, o426, o425, o423 at 15:41 PST (next by 17:40 PST; the sequence's own report also records).
+- **The ErosMax folders stopped at 15:26 and 15:28 PST (v1n, v1nm025), rc 1, on `hybrid1123.py`'s dtype check.** Cause:
+  base H3 stores 12 tensors of shard 1 in F32 (8 of them come from the file: `proj_in`, `proj_out`, `audio_proj_in`,
+  `audio_proj_out`, weight and bias), the ErosMax files are BF16 throughout. Fix (commit 356558975210): the builder
+  casts such a tensor to base H3's dtype and stops if the cast changes a value; SOURCE.json lists them per shard
+  (`recast_to_base_dtype`). The rebuilt shard 1 passed ("8 of the file's tensors cast to base H3's dtype, values
+  unchanged").
+- **A running sequence never builds a failed base again, so `follow1123.sh` does it** (same commit):
+  `follow1123.sh <base> <rc file of the running sequence>` builds the folder with the sequence's own record files
+  (`chains/hybrid-<base>.log/.rc`; memory and disk gates first), waits for the running sequence's rc file and then
+  `exec`s `seq1123s.sh` (no arguments, so v1nm025 stays held). Never two sequences at once. Started 15:38 PST as
+  detached job **`seq1123w`** (pid 3036261; log and rc `state/runs/4287/seq1123w.log` / `.rc`); it follows
+  `seq1123v` (run 4272; rc `state/runs/4272/seq1123v.rc`), which still runs row m025hf (job 287, submitted 15:22
+  PST). At 15:42 PST the v1n build was on shard 4 of 14 (about 80 s a shard). Its exits: 1 build failed, 3 under
+  120 G of memory, 4 no room on disk, 5 the old sequence did not end in 6 hours; else the fresh sequence's own code.
+  Never `ttp detach --stop seq1123w` once the fresh sequence runs (it would stop chains and their broker jobs).
+- **Rows left and the cap:** m025hf (job 287, the 9th) -> v1nlx and v1nhf (2 jobs each: 13 of 14). The two ErosMax +
+  Mystic 0.25 rows (v1nm025lx, v1nm025hf) need 4 more: 17 against the cap of 14, so they are a follow-up with its own
+  job plan, not this sequence's. `chains/hybrid-v1nm025.rc` stays 1 on purpose: that holds the base.
+- **What each row writes on /home (all under `/home/smarton/fasth3/data/t1123/`):** a base folder
+  `h3-layout/<base>` of 62-63 G (once per base, CPU), a leaf of 63 G under `dit_cache-<base>/minimax-h3/` (one per
+  row, one at a time), `jit/` about 8 G in all (shared kernel caches, loaded by every job: stays while rows are
+  left), and the clips, record and logs under `out/` (under 1 G). Now there: `dit_cache-s3m025` 63 G (the HyperFlow
+  leaf job 287 loads), `h3-layout/s3m025` 62 G (the same row's weights), `h3-layout/v1n.building` (growing to 63 G),
+  `jit` 8 G; every other folder is under 1 G. The old sequence removes the leaf, `h3-layout/s3m025` and
+  `dit_cache-s3m025` itself when m025hf's clips are exported (about 125 G).
+- **Deletes (PST):**
+  - 12-02 15:24, 63 G, by the sequence (`chains/deletes.log`):
+    `/home/smarton/fasth3/data/t1123/dit_cache-s3m025/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0`
+    (m025lx: clips exported, its leaf).
+  - 12-02 15:43, 4.6 G, by this run: `/home/smarton/fasth3/data/t1123/h3-layout/v1nm025.building` (the stopped
+    build's one shard, written before the fix with the wrong dtypes; its build pid 2332883 is gone; no script under
+    tt-project/t1140, t1159, t1165, t1166 or t1168 names it; no clip, frame, page, pair, reference output or .npy
+    in it). /home: 560 G free after it.
+- **Next wake** (`wait1123.sh 6 <state/runs/4287/seq1123w.rc>`: a 7th index row, the follow-on's end, or a silent
+  log): read the new rows with `look1123a.py` as before, judge by RULE.txt (the HyperFlow row beside the same
+  stack's full-steps clip and beside this run's LightX2V row), add them to TABLE.txt's ADAPTER ROWS, `ttp notify`,
+  obligation progress, a note to sulphur only for an arm with verdict `clean`; wait again with the first argument
+  raised to the rows read. If `seq1123w.rc` is there with 1, 3, 4 or 5: read `seq1123w.log` and the last lines of
+  `chains/hybrid-v1n.log`, fix, start `follow1123.sh` again the same way.
+
 # RUN 4272 (written 14:45 PST 12-02): read this first, then the sections below
 
 Woken by the coordinator's update of 14:15 PST (the stale disk gate). No new clip: 4 of 4 rows of clips/index.jsonl are
