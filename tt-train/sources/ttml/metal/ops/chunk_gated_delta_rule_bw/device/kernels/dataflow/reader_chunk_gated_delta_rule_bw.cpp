@@ -41,12 +41,17 @@ void build_constant_tiles(uint32_t scale_bits) {
     fill_tile_zeros(cbase + CST_SCALE * f32_tile, 2 * f32_tile);
     noc_async_read_barrier();
 
-    build_cc(cb_const, CST_LT, Ct, [](uint32_t r, uint32_t c) { return c <= r; });
+    // Each mask's ones in row r, as the column range [lo, hi).
+    const auto lower = [](uint32_t r, uint32_t, uint32_t& lo, uint32_t& hi) { lo = 0, hi = r + 1; };     // c <= r
+    const auto strict = [](uint32_t r, uint32_t, uint32_t& lo, uint32_t& hi) { lo = 0, hi = r; };        // c < r
+    const auto upper = [](uint32_t r, uint32_t n, uint32_t& lo, uint32_t& hi) { lo = r, hi = n; };       // c >= r
+    const auto supper = [](uint32_t r, uint32_t n, uint32_t& lo, uint32_t& hi) { lo = r + 1, hi = n; };  // c > r
+    build_cc(cb_const, CST_LT, Ct, lower);
     // NSTRICT carries -1 so both consumers of the strict mask (A and dA) come out already negated.
-    build_cc(cb_const, CST_NSTRICT, Ct, [](uint32_t r, uint32_t c) { return c < r; }, FP32_NEG_ONE_BITS);
-    build_cc(cb_const, CST_UT, Ct, [](uint32_t r, uint32_t c) { return c >= r; });
-    build_cc(cb_const, CST_SLT, Ct, [](uint32_t r, uint32_t c) { return c < r; });
-    build_cc(cb_const, CST_SUT, Ct, [](uint32_t r, uint32_t c) { return c > r; });
+    build_cc(cb_const, CST_NSTRICT, Ct, strict, FP32_NEG_ONE_BITS);
+    build_cc(cb_const, CST_UT, Ct, upper);
+    build_cc(cb_const, CST_SLT, Ct, strict);
+    build_cc(cb_const, CST_SUT, Ct, supper);
 
     // Scale tile: column 0 only, consumed as a stride-0 COL-broadcast vector so the compute kernel
     // instantiates a single broadcast flavour.
