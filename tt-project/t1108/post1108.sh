@@ -44,6 +44,9 @@ n=$(grep -c . $D/bgkept.$L.jsonl 2>/dev/null || true)
 MSG="result: $CELL: $NAME on tt-metal main ${SHA:0:12}, case ex4 (hedgehog), start frame only, 10 s, 1344x768, main's own all-dense attention, NEW, ${n:-0} of 3 seeds: ${T:-no measure}. Measure only (bgkept.py; under about 0.4 = repainted by the relayer's line); the stills are beside it and not yet looked at: $F/strips/main-$L-ex4-s42.jpg (sheet of all arms: $F/strips/sheet-s42.jpg). Clips: $F/clips/. $(now)"
 echo "$MSG" >> $LOG
 if [ ! -e $D/post1108.$L.noted ] || [ "$(cat $D/post1108.$L.noted)" != "$n" ]; then
+  # each arm's numbers to the user as its clips land (update of 15:55 PST 12-01); the rule's word needs the stills
+  # look and follows from the task's next run
+  ttp notify --severity normal "${MSG#result: } The rule's word (kept or repainted on main) needs the look at the stills and follows." >> $LOG 2>&1 && echo "$n" > $D/post1108.$L.notified
   ttp note "$MSG" >> $LOG 2>&1 && echo "$n" > $D/post1108.$L.noted
   ttp progress report result --key t1108-$L "t1108 $CELL: ${n:-0} of 3 clips measured, strips at $F/strips/ ($(now)): ${T:0:300}" >> $LOG 2>&1 || true
   ttp obligation progress o379 "t1108 (repainted background on tt-metal main ${SHA:0:12}): $CELL ${n:-0} of 3 start-frame clips rendered, exported and measured $(now): ${T:0:300}. Strips: $F/strips/" >> $LOG 2>&1 || true

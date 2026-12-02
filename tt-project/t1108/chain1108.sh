@@ -40,6 +40,24 @@ post() {
   say "post $L: $(cat $D/post1108.$L.posted 2>/dev/null || echo not posted)"
 }
 posted() { awk '{ print $3 }' $D/post1108.$1.posted 2>/dev/null || true; }
+# The sweep goes first (update of 15:55 PST 12-01): after a job of ours ended, the next one is submitted only once a
+# job of task #1109 is queued or running on blx04 or has ended since; after 30 minutes with none, submit and say so.
+sweep_rows() { timeout 40 tt-device-mcp status 2>/dev/null | awk '/^RECENT/ { r = 1; print "read ok"; next } r && $3 ~ /^[0-9]+$/ && /t1109|run1109/ { print $3, $8 }'; }
+gate() {
+  local old= rows n=0 id st
+  while [ $n -lt 30 ]; do
+    rows=$(sweep_rows)
+    if [[ "$rows" == "read ok"* ]]; then
+      [ -n "$old" ] || old=" $(awk 'NR > 1 && $2 != "queued" && $2 != "running" { printf "%s ", $1 }' <<< "$rows")"
+      while read -r id st; do
+        [ "$id" != read ] && [ -n "$id" ] || continue
+        if [ "$st" = queued ] || [ "$st" = running ] || [[ "$old" != *" $id "* ]]; then echo "job $id $st"; return 0; fi
+      done <<< "$rows"
+    fi
+    n=$((n + 1)); sleep 60
+  done
+  return 1
+}
 declare -A TRY=([m025]=0 [v1t]=0 [hf]=0 [lx]=0)
 pick() {
   local L
@@ -60,6 +78,13 @@ while [ $turn -lt 16 ]; do
   known=0; grep -qP "^\Q$key\E\t(job|end)\t" "$CHAIN_STATE" 2>/dev/null && known=1
   if [ $known = 0 ]; then
     [ "$(started)" -lt $CAP ] || { say "job cap reached ($CAP started): $LABEL has $(clips $LABEL) of 3 clips, no further job"; break; }
+    if grep -q . "$CHAIN_STATE" 2>/dev/null; then
+      if seen=$(gate); then say "$key: a task #1109 job is in blx04's queue or ran ($seen): submitting"
+      else
+        say "$key: no task #1109 job on blx04 in the 30 minutes after our last job ended: submitting"
+        ttp note "t1108: no job of task #1109 appeared in blx04's queue in the 30 minutes after our last job ended ($(now)); submitting $(cell $LABEL) job $key now, as the 15:55 PST update says." >> $D/$N.log 2>&1 || true
+      fi
+    fi
     bash $D/run1108.sh "$SHA" $LABEL check >> $D/$N.log 2>&1 || { say "$key input check failed (nothing submitted): $(tail -2 $D/$N.log | head -1)"; FAIL=13; break; }
     ttp obligation progress o379 "t1108 (repainted background, tt-metal main ${SHA:0:12}): submitting blx04 job $key, job $(( $(started) + 1 )) of at most $CAP ($(clips m025)/$(clips v1t)/$(clips hf)/$(clips lx) of 3 clips for Mystic/Turbo/HyperFlow/LightX2V) $(now); rule written first: /home/smarton/fasth3/private/fine-noise/main-vs-ltx-rt/RULE.txt" >> $D/$N.log 2>&1 || true
   fi
