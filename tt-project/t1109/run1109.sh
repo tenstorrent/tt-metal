@@ -46,10 +46,10 @@ PLAN=f8-d-s42,f8-d-s44; OPT=
 case $W8 in
 s025) export H3_TRANSFORMER_FILE=$M025 TT_DIT_CACHE_DIR=$R/dit_cache
   LEAF=$R/dit_cache/minimax-h3/comfy_pruned_v1tm025_$(stat -Lc %s $M025 2>/dev/null)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
-  PLAN=f8-d-s42,f8-d-s44,step0; OPT=f8-d-s43,f4-d-s42,f4-d-s44,f4-d-s43 ;;
+  PLAN=f8-d-s42,f8-d-s44,step0; OPT=f8-d-s43,f4-d-s42,f4-d-s44 ;;  # the cells the fused strengths rendered, no more (17:55 PST update)
 s000) export H3_TRANSFORMER_FILE=$TURBO TT_DIT_CACHE_DIR=$R/dit_cache
   LEAF=$R/dit_cache/minimax-h3/comfy_pruned_v1t_$(stat -Lc %s $TURBO 2>/dev/null)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
-  OPT=f8-d-s43,f4-d-s42,f4-d-s44,f4-d-s43 ;;
+  OPT=f8-d-s43,f4-d-s42,f4-d-s44 ;;  # the same-box Turbo end of each cell the fused strengths rendered (18:05 PST update)
 s0[0-9][0-9]) export H3_TRANSFORMER_FILE=$TURBO TT_DIT_CACHE_DIR=$R/dit_cache_$W8 T1109_STRENGTH=0.${W8#s0}
   LEAF=$T1109_LORA
   # job 016 (s010) took 278 s of its 600 for the load and two clips: the third seed and two 4-forward cells ride

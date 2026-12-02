@@ -131,3 +131,36 @@ sent at run end, `ttp note` is live; result.json `message` is the chat answer.
 - At the next wake: `cat tt-project/state/runs/4052/preretry1109.log | tail`, `cat chain1109-s0*.state`, and
   `tt-device-mcp status`: note each job id, its place in line and the PST time (the update's point 3).
 - Job count: 2 of 10 used or queued (016, 032); s005 and s025 make 4.
+
+## Run 4059 (18:25 PST 12-01 on): 0.15 and 0.05 read; the 17:55 and 18:05 PST updates (finish the six, add the strength-0 control)
+- Jobs (update point 3): 032 (s015) in at 17:42 PST, ran 18:19-18:23 PST, exit 0, 5 clips; 033 (s005) in at 17:50 PST
+  at place 3, ran 18:23-18:27 PST, exit 0, 5 clips; 035 (s025 + step 0) in at 17:51 PST at place 5, ran 18:30-18:34 PST;
+  042 (s000, the 18:05 PST control) in at 18:28 PST at place 4 (behind 035, 036 of task #1108, 038 Quad's).
+  Job count: 5 of 10 used or queued (016, 032, 033, 035, 042).
+- Fuse proof ok for 0.15 and 0.05 (`fused.handed` = the CPU expectation, 202 targets, cache off, `H3_SOL_ATTN` 0,
+  `pattern_ran` dddddddd / dddd). Same start noise per seed in every label (`noise_sha256`).
+- Reads (READS.txt, written before the measure) and bgkept (kept_50 / kept_100 / kept_min):
+  0.15: s42 REPAINTED 0.49 / 0.38 / 0.38; s44 REPAINTED 0.22 / 0.21 / 0.21; looks like Mystic (the 0.25 end's
+  plant-shelf background). Beside: s43 KEPT 0.66 / 0.57 / 0.57; 4 fwd s42 REPAINTED 0.48 / 0.44 / 0.32, s44 REPAINTED
+  0.24 / 0.18 / 0.18.
+  0.05: s42 KEPT 0.67 / 0.60 / 0.55 (Turbo's picture); s44 REPAINTED by stills (sign gone at 50%, a pale wall of
+  small pots), measure 0.48 / 0.44 / 0.43 = kept, near the line: DISPUTED, the stills decide (RULE 4). Beside: s43
+  KEPT 0.67 / 0.56 / 0.56; 4 fwd s42 REPAINTED 0.62 / 0.31 / 0.31 (8 forwards kept it); 4 fwd s44 REPAINTED by
+  stills, measure 0.61 / 0.47 / 0.46: DISPUTED.
+  Kept-strength line: by stills 0.05 and 0.10 keep seed 42 and repaint seed 44, 0.15 repaints both. No strength
+  keeps both seeds, and none that keeps a seed still looks like Mystic. (The coordinator already ruled a lower
+  strength is not a fix candidate, 17:55 PST.)
+  Why the measure can miss a repaint: bgkept correlates the top 45% band of frame 0 with later frames; the price
+  tag, posters and ears in that band stay, so a swapped wall can still score 0.43-0.46.
+- Notify (normal) and note sent for each of 0.15 and 0.05; o379 progress recorded 18:33 PST.
+- 17:55 PST update: seed 43 and the 4-forward cells (`sweep-rest`) get no job of their own (reason for the hand-off:
+  box time goes to the layer test and the controls). The three that had already ridden along in jobs 032 and 033
+  (`f8-d-s43`, `f4-d-s42`, `f4-d-s44`) are reported beside; `run1109.sh` (renamed over, 18:27 PST) gives s025 and
+  s000 the same three as optional clips (their same-box ends, about 40 s of job time), `f4-d-s43` dropped.
+- 18:05 PST update: label `s000` = the Turbo file as it is through our driver (weights from our own `dit_cache`),
+  clips `s000-f8-d-s42`, `-s44` (+ the three optional). `presubmit1109.sh <sha> s000` put job 042 in line at
+  18:28 PST; chain `sweep1109b` (detached by run 4059: `tt-project/state/runs/4059/sweep1109b.{log,rc}`) adopted it.
+  At its wake: report like a strength, and one line on whether our driver's Turbo clip is the same picture as the
+  served Turbo clip of that seed (stills at 0% and 50%; the served clips' strips are `strips/relayer/turbo8-*`).
+- `probe1109.sh` (renamed over): covers s010 s015 s005 s025 s000; a label whose chain failed must be marked read
+  (`touch /home/smarton/fasth3/data/t1109/out/read-<label>.done`) after it is looked at, or the probe keeps passing.
