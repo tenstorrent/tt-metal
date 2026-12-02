@@ -42,7 +42,7 @@ void kernel_main() {
         part.wait_front(DEPTH);
         for (uint32_t i = 0; i < DEPTH; ++i) {
             reconfig_data_format_srca(cb_part);
-            copy_tile_to_dst_init_short(cb_part);
+            copy_init(cb_part);
             if (s0 == 0 && i == 0) {
                 copy_tile(cb_part, i, 0);
             } else {
@@ -85,7 +85,7 @@ void kernel_main() {
 
     // out = mu * rs (SFPU, fp32)
     reconfig_data_format_srca(cb_mus);
-    copy_tile_to_dst_init_short(cb_mus);
+    copy_init(cb_mus);
     tile_regs_acquire();
     copy_tile(cb_mus, 0, 0);
     copy_tile(cb_rs, 0, 1);

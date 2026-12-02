@@ -24,13 +24,15 @@ void kernel_main() {
     constexpr uint32_t mode = get_compile_time_arg_val(10);
 
     deepseek_compute_kernel_init();
-    constexpr bool transpose = false, split_acc = true, dense_packing = false;
+    constexpr bool transpose = false;
+    constexpr auto layout = CustomMmDestLayout::DefaultSplitAcc;  // = the old split_acc = true, dense_packing = false
+                                                                  // (custom_mm 2.0, #61965)
     if constexpr (fp32 != DST_ACCUM_MODE) {
-        custom_mm_block_init<transpose, split_acc, dense_packing, fp32>(cb_a, cb_w, cb_o, mode == 1 ? CT : 1);
+        custom_mm_block_init<transpose, layout, fp32>(cb_a, cb_w, cb_o, mode == 1 ? CT : 1);
     } else {
         reconfig_full_operand<SrcOrder::Reverse>(cb_a, cb_w);
         pack_reconfig_data_format<true>(cb_o);
-        custom_mm_block_init_short<transpose, split_acc, dense_packing>(cb_a, cb_w, cb_o, mode == 1 ? CT : 1);
+        custom_mm_block_init_short<transpose, layout>(cb_a, cb_w, cb_o, mode == 1 ? CT : 1);
     }
     pack_block_contiguous_init(cb_o);
     {
@@ -42,12 +44,12 @@ void kernel_main() {
                 const uint32_t w0 = (g * KT * CT) % (RING - KT * CT + 1);
                 if constexpr (mode == 1) {
                     for (uint32_t m = 0; m < MT; ++m) {
-                        custom_mm_block<true>(cb_a, cb_w, m * KT, w0, m * CT, KT, CT);
+                        custom_mm_block<layout, true>(cb_a, cb_w, m * KT, w0, m * CT, KT, CT);
                     }
                 } else {
                     for (uint32_t c = 0; c < CT; ++c) {
                         for (uint32_t m = 0; m < MT; ++m) {
-                            custom_mm_block<true>(cb_a, cb_w, m * KT, w0 + c * KT, m * CT + c, KT);
+                            custom_mm_block<layout, true>(cb_a, cb_w, m * KT, w0 + c * KT, m * CT + c, KT);
                         }
                     }
                 }
@@ -61,5 +63,5 @@ void kernel_main() {
             }
         }
     }
-    custom_mm_block_uninit<dense_packing>();
+    custom_mm_block_uninit<layout>(cb_o);
 }

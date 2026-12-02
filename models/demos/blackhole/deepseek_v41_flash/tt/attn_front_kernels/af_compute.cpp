@@ -36,14 +36,16 @@ template <
     uint32_t NSUBK,
     bool FP32>
 void mm_rows2() {
-    constexpr bool transpose = false, split_acc = true, dense_packing = false;
+    constexpr bool transpose = false;
+    constexpr auto layout = CustomMmDestLayout::DefaultSplitAcc;  // = the old split_acc = true, dense_packing = false
+                                                                  // (custom_mm 2.0, #61965)
     constexpr uint32_t ktiles = SBK * NSUBK;
     if constexpr (FP32 != DST_ACCUM_MODE) {
-        custom_mm_block_init<transpose, split_acc, dense_packing, FP32>(CB_A, CB_W, CB_O);
+        custom_mm_block_init<transpose, layout, FP32>(CB_A, CB_W, CB_O);
     } else {
         reconfig_full_operand<SrcOrder::Reverse>(CB_A, CB_W);
         pack_reconfig_data_format<true>(CB_O);
-        custom_mm_block_init_short<transpose, split_acc, dense_packing>(CB_A, CB_W, CB_O);
+        custom_mm_block_init_short<transpose, layout>(CB_A, CB_W, CB_O);
     }
     pack_block_contiguous_init(CB_O);
     cb_wait_front(CB_A, ktiles);
@@ -55,11 +57,11 @@ void mm_rows2() {
             for (uint32_t sb_k = 0; sb_k < NSUBK; ++sb_k) {
                 cb_wait_front(CB_W, SBK);
                 if (sb_k + 1 < NSUBK) {
-                    custom_mm_block<false>(CB_A, CB_W, sb_k * SBK, 0, w, SBK);
-                    custom_mm_block<false>(CB_B, CB_W, sb_k * SBK, 0, SBW + w, SBK);
+                    custom_mm_block<layout, false>(CB_A, CB_W, sb_k * SBK, 0, w, SBK);
+                    custom_mm_block<layout, false>(CB_B, CB_W, sb_k * SBK, 0, SBW + w, SBK);
                 } else {
-                    custom_mm_block<true>(CB_A, CB_W, sb_k * SBK, 0, w, SBK);
-                    custom_mm_block<true>(CB_B, CB_W, sb_k * SBK, 0, SBW + w, SBK);
+                    custom_mm_block<layout, true>(CB_A, CB_W, sb_k * SBK, 0, w, SBK);
+                    custom_mm_block<layout, true>(CB_B, CB_W, sb_k * SBK, 0, SBW + w, SBK);
                 }
                 cb_pop_front(CB_W, SBK);
             }
@@ -70,7 +72,7 @@ void mm_rows2() {
         tile_regs_release();
         cb_push_back(CB_O, 2 * SBW);
     }
-    custom_mm_block_uninit<dense_packing>();
+    custom_mm_block_uninit<layout>(CB_O);
     if constexpr (FP32 != DST_ACCUM_MODE) {
         deepseek_compute_kernel_hw_startup<DST_ACCUM_MODE>(CB_A, CB_W, CB_O);
     }
@@ -91,7 +93,9 @@ template <
     uint32_t CB_W,
     uint32_t CB_O>
 void mm_groups(const uint32_t (&cts)[NG]) {
-    constexpr bool transpose = false, split_acc = true, dense_packing = false;
+    constexpr bool transpose = false;
+    constexpr auto layout = CustomMmDestLayout::DefaultSplitAcc;  // = the old split_acc = true, dense_packing = false
+                                                                  // (custom_mm 2.0, #61965)
     constexpr uint32_t BLK = 80;
     reconfig_full_operand<SrcOrder::Reverse>(CB_A, CB_W);
     pack_reconfig_data_format<true>(CB_O);
@@ -108,7 +112,7 @@ void mm_groups(const uint32_t (&cts)[NG]) {
         const uint32_t sbk = BLK / ct;
         const uint32_t nblk = KT / sbk;
         if (ct != cur_ct) {
-            custom_mm_block_init_short<transpose, split_acc, dense_packing>(CB_A, CB_W, CB_O, ct);
+            custom_mm_block_init_short<transpose, layout>(CB_A, CB_W, CB_O, ct);
             cur_ct = ct;
         }
         cb_reserve_back(CB_O, ct * MT);
@@ -122,14 +126,14 @@ void mm_groups(const uint32_t (&cts)[NG]) {
                 }
             }
             if (kb + 1 < nblk) {
-                custom_mm_block<false>(CB_A, CB_W, kb * sbk, 0, 0, sbk, ct);
+                custom_mm_block<layout, false>(CB_A, CB_W, kb * sbk, 0, 0, sbk, ct);
                 if constexpr (MT == 2) {
-                    custom_mm_block<false>(CB_B, CB_W, kb * sbk, 0, ct, sbk, ct);
+                    custom_mm_block<layout, false>(CB_B, CB_W, kb * sbk, 0, ct, sbk, ct);
                 }
             } else {
-                custom_mm_block<true>(CB_A, CB_W, kb * sbk, 0, 0, sbk, ct);
+                custom_mm_block<layout, true>(CB_A, CB_W, kb * sbk, 0, 0, sbk, ct);
                 if constexpr (MT == 2) {
-                    custom_mm_block<true>(CB_B, CB_W, kb * sbk, 0, ct, sbk, ct);
+                    custom_mm_block<layout, true>(CB_B, CB_W, kb * sbk, 0, ct, sbk, ct);
                 }
             }
             cb_pop_front(CB_W, BLK);
@@ -140,7 +144,7 @@ void mm_groups(const uint32_t (&cts)[NG]) {
         tile_regs_release();
         cb_push_back(CB_O, ct * MT);
     }
-    custom_mm_block_uninit<dense_packing>();
+    custom_mm_block_uninit<layout>(CB_O);
     cb_pop_front(CB_A, KT);
     if constexpr (MT == 2) {
         cb_pop_front(CB_B, KT);

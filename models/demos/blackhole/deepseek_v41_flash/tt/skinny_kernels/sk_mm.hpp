@@ -31,13 +31,15 @@ template <
     bool FP32,
     uint32_t CT = 1>
 FORCE_INLINE void sk_mm(uint32_t a_off, uint32_t kt_stride) {
-    constexpr bool transpose = false, split_acc = true, dense_packing = false;
+    constexpr bool transpose = false;
+    constexpr auto layout = CustomMmDestLayout::DefaultSplitAcc;  // = the old split_acc = true, dense_packing = false
+                                                                  // (custom_mm 2.0, #61965)
     if constexpr (FP32 != DST_ACCUM_MODE) {
-        custom_mm_block_init<transpose, split_acc, dense_packing, FP32>(CB_A, CB_W, CB_O, CT);
+        custom_mm_block_init<transpose, layout, FP32>(CB_A, CB_W, CB_O, CT);
     } else {
         reconfig_full_operand<SrcOrder::Reverse>(CB_A, CB_W);
         pack_reconfig_data_format<true>(CB_O);
-        custom_mm_block_init_short<transpose, split_acc, dense_packing>(CB_A, CB_W, CB_O, CT);
+        custom_mm_block_init_short<transpose, layout>(CB_A, CB_W, CB_O, CT);
     }
     pack_block_contiguous_init(CB_O);
     static_assert(
@@ -52,11 +54,13 @@ FORCE_INLINE void sk_mm(uint32_t a_off, uint32_t kt_stride) {
                 cb_wait_front(CB_W, SBK * CT);
                 if (sb_k + 1 < NSUBK) {
                     for (uint32_t m = 0; m < MT; ++m) {
-                        custom_mm_block<false>(CB_A, CB_W, a_off + m * kt_stride + sb_k * SBK, 0, m * SBW + w, SBK, CT);
+                        custom_mm_block<layout, false>(
+                            CB_A, CB_W, a_off + m * kt_stride + sb_k * SBK, 0, m * SBW + w, SBK, CT);
                     }
                 } else {
                     for (uint32_t m = 0; m < MT; ++m) {
-                        custom_mm_block<true>(CB_A, CB_W, a_off + m * kt_stride + sb_k * SBK, 0, m * SBW + w, SBK, CT);
+                        custom_mm_block<layout, true>(
+                            CB_A, CB_W, a_off + m * kt_stride + sb_k * SBK, 0, m * SBW + w, SBK, CT);
                     }
                 }
                 cb_pop_front(CB_W, SBK * CT);
@@ -68,7 +72,7 @@ FORCE_INLINE void sk_mm(uint32_t a_off, uint32_t kt_stride) {
         tile_regs_release();
         cb_push_back(CB_O, MT * SBW);
     }
-    custom_mm_block_uninit<dense_packing>();
+    custom_mm_block_uninit<layout>(CB_O);
     if constexpr (FP32 != DST_ACCUM_MODE) {
         deepseek_compute_kernel_hw_startup<DST_ACCUM_MODE>(CB_A, CB_W, CB_O);
     }

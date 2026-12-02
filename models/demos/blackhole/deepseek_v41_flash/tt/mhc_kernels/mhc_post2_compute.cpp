@@ -151,7 +151,7 @@ void kernel_main() {
     CircularBuffer cb_skin(CB_SKIN), cb_comb(CB_COMB);
     cb_skin.wait_front(1);
     reconfig_data_format_srca(CB_SKIN);
-    copy_tile_to_dst_init_short(CB_SKIN);
+    copy_init(CB_SKIN);
     tile_regs_acquire();
     copy_tile(CB_SKIN, 0, 0);
     // Cap logits before exp so an out-of-range learned logit cannot overflow to inf (inf/inf = NaN in the softmax

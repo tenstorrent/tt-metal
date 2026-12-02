@@ -26,12 +26,12 @@ void kernel_main() {
     w.wait_front(KT * CT);
     reconfig_full_operand<SrcOrder::Reverse>(cb_in0, cb_w);
     pack_reconfig_data_format<true>(cb_out);
-    custom_mm_block_init_short<false, true, false>(cb_in0, cb_w, cb_out, CT);
+    custom_mm_block_init_short<false, CustomMmDestLayout::DefaultSplitAcc>(cb_in0, cb_w, cb_out, CT);
     pack_block_contiguous_init(cb_out);
     for (uint32_t c = 0; c < CALLS; ++c) {
         out.reserve_back(CT);
         tile_regs_acquire();
-        custom_mm_block<true>(cb_in0, cb_w, 0, 0, 0, KT, CT);
+        custom_mm_block<CustomMmDestLayout::DefaultSplitAcc, true>(cb_in0, cb_w, 0, 0, 0, KT, CT);
         tile_regs_commit();
         tile_regs_wait();
         pack_block_contiguous(0, cb_out, CT);
