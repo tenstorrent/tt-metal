@@ -1759,3 +1759,6 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 
 ## 23:28 UTC: correction on moe_tail
 - The C++ cleanup agent found moe_tail still reachable on DeepSeek's path: at load (plan_moe_tail) and for split chunks / row blocks / pad rows (adapter blk()). My earlier 'unreachable' (only OWN_ROWS=off) was wrong. The brief says keep it and report if reached, so it stays; told the owner.
+
+## 23:29 UTC: C++ cleanup passed
+- CU.2 PASS (0ea660e2c27): 142 files, -13.2k lines (duplicate native ops, high_bw_all_gather fork, unreachable fork options); moe_tail kept (reachable). 5120 bit-identical vs the converged branch (91 compared), determinism 0, contract 0; REMOVED.md 45 lines. Next: its 8192 / batching check (CU.2P).
