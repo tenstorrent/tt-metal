@@ -21,6 +21,7 @@ Covers:
 """
 
 import os
+import select
 import subprocess
 import sys
 
@@ -774,18 +775,23 @@ def test_send_async_d2h_external_config(mesh_device, page_size_bytes, num_pages,
     del d2h_socket
 
 
-# Runs in a second process: attaches to the exported H2D socket and writes num_pages pages of 0, 1, 2, ...
+# Runs in a second process: attaches to the exported H2D socket, writes num_pages pages of 0, 1, 2, ..., reports that
+# on the written_fd pipe, then waits for the receiver to acknowledge them.
 _H2D_CONNECTOR = """
+import os
 import sys
 
 import torch
 import ttnn
 
-socket_id, page_size_bytes, num_pages = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+socket_id, page_size_bytes, num_pages, written_fd = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
 page_size_datums = page_size_bytes // 4
 socket = ttnn.H2DSocket.connect(socket_id, timeout_ms=30000)
 socket.set_page_size(page_size_bytes)
 socket.write_tensor(torch.arange(num_pages * page_size_datums, dtype=torch.int32).reshape(num_pages, page_size_datums))
+os.write(written_fd, b"w")
+os.close(written_fd)
+socket.barrier(timeout_ms=300000)
 """
 
 
@@ -793,11 +799,11 @@ socket.write_tensor(torch.arange(num_pages * page_size_datums, dtype=torch.int32
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 # recv_async_h2d takes HOST_PUSH sockets only; the C++ socket tests cover DEVICE_PULL in caller L1.
 @pytest.mark.parametrize("h2d_mode", [ttnn.H2DMode.HOST_PUSH])
-def test_recv_async_h2d_external_l1_connector(mesh_device, h2d_mode):
+def test_recv_async_h2d_external_l1_connector(mesh_device, h2d_mode, tmp_path):
     """A second process attaches to an exported H2D socket in caller-reserved L1 and writes through it.
 
-    The connector writes less than one FIFO's worth and exits before the receiver kernel starts, so a failed
-    connector leaves no kernel waiting on pages.
+    The connector writes less than one FIFO's worth and reports it before the receiver kernel starts, so a failed
+    connector leaves no kernel waiting on pages. It exits once the receiver has acknowledged them.
     """
     page_size_bytes, num_pages, fifo_size_bytes = 64, 4, 512
     page_size_datums = page_size_bytes // 4
@@ -810,23 +816,39 @@ def test_recv_async_h2d_external_l1_connector(mesh_device, h2d_mode):
     socket_id = f"external_l1_{os.getpid()}_{h2d_mode.name}"
     h2d_socket.export_descriptor(socket_id)
 
-    connector = subprocess.run(
-        [sys.executable, "-c", _H2D_CONNECTOR, socket_id, str(page_size_bytes), str(num_pages)],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    assert connector.returncode == 0, f"connector failed:\n{connector.stderr[-4000:]}"
+    # The connector's output goes to a file, which cannot fill and stall it as an unread pipe can, and it reports its
+    # write on a pipe of its own, since C++ logging shares stdout.
+    connector_log = tmp_path / "connector.log"
+    written_r, written_w = os.pipe()
+    with open(connector_log, "w") as log:
+        connector = subprocess.Popen(
+            [sys.executable, "-c", _H2D_CONNECTOR, socket_id, str(page_size_bytes), str(num_pages), str(written_w)],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            pass_fds=(written_w,),
+        )
+    os.close(written_w)
+    try:
+        # End of file instead of the byte: the connector exited without writing.
+        ready, _, _ = select.select([written_r], [], [], 300)
+        written = bool(ready) and os.read(written_r, 1) == b"w"
+        assert written, f"connector failed before writing:\n{connector_log.read_text()[-4000:]}"
 
-    output_tensor = ttnn.from_torch(
-        torch.zeros((num_pages, page_size_datums), dtype=torch.int32),
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        device=mesh_device,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
-    )
-    ttnn.experimental.recv_async_h2d(output_tensor, h2d_socket)
-    ttnn.synchronize_device(mesh_device)
+        output_tensor = ttnn.from_torch(
+            torch.zeros((num_pages, page_size_datums), dtype=torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+        ttnn.experimental.recv_async_h2d(output_tensor, h2d_socket)
+        ttnn.synchronize_device(mesh_device)
+        assert connector.wait(timeout=300) == 0, f"connector failed:\n{connector_log.read_text()[-4000:]}"
+    finally:
+        os.close(written_r)
+        if connector.poll() is None:
+            connector.kill()
+            connector.wait()
 
     expected = torch.arange(num_pages * page_size_datums, dtype=torch.int32).reshape(num_pages, page_size_datums)
     result = ttnn.to_torch(output_tensor).to(torch.int32)
