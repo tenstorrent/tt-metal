@@ -205,7 +205,7 @@ def test_qkv_causal_conv1d_silu_contract(
     full_contract: bool,
     page_channels: int | None,
 ) -> None:
-    """Cover every geometry and history layout numerically and the invariant output/trace contract once."""
+    """Cover every geometry and history layout numerically and the invariant output contract once."""
     host, device_inputs = qkv_device_inputs(device, widths=widths, page_channels=page_channels)
     inputs, history, taps = host
     input_tt, history_tt, taps_tt = device_inputs
@@ -239,7 +239,6 @@ def test_qkv_causal_conv1d_silu_contract(
         assert_accurate(golden, actual, name=name, pcc_threshold=0.999, nrmse_threshold=0.008)
 
     if full_contract:
-        assert_deterministic(device, run, name="qkv", outputs=["q", "k", "v"])
         for name, before, tensor in zip(
             ("input", "history", "tap0", "tap1", "tap2", "tap3"), snapshots, input_tensors, strict=True
         ):
@@ -279,13 +278,23 @@ def test_qkv_causal_conv1d_silu_work_distribution(
         assert_accurate(golden, ttnn.to_torch(output), name=name, pcc_threshold=0.999, nrmse_threshold=0.008)
 
 
-@pytest.mark.parametrize("case", _PRODUCTION_CASES, ids=lambda case: case.case_id)
-def test_qkv_causal_conv1d_silu_is_device_deterministic(
-    zero_actual_start, device: ttnn.Device, case: _BenchmarkCase
+# (widths, channel_chunk_size) of the contract test's full-contract case, which the determinism test checks too.
+_CONTRACT_DETERMINISM_CASE = ((512, 256, 128), 896)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        *(pytest.param((case.widths, case.channel_chunk_size), id=case.case_id) for case in _PRODUCTION_CASES),
+        pytest.param(_CONTRACT_DETERMINISM_CASE, id="asymmetric-split-full-contract"),
+    ],
+)
+def test_qkv_causal_conv1d_silu_is_deterministic(
+    zero_actual_start, device: ttnn.Device, case: tuple[tuple[int, int, int], int]
 ) -> None:
-    """Compare repeated large outputs on device; cache behavior is tested separately."""
-    host, (input_tt, history_tt, taps_tt) = qkv_device_inputs(device, widths=case.widths)
-    expected = qkv_reference(*host, case.widths)
+    """Repeated large outputs compared on device; cache behavior is tested separately."""
+    widths, channel_chunk_size = case
+    _, (input_tt, history_tt, taps_tt) = qkv_device_inputs(device, widths=widths)
 
     def run() -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
         with ttnn.manage_config("throw_exception_on_fallback", True):
@@ -293,13 +302,29 @@ def test_qkv_causal_conv1d_silu_is_device_deterministic(
                 input_tt,
                 history_tt,
                 taps_tt,
-                widths=case.widths,
-                channel_chunk_size=case.channel_chunk_size,
+                widths=widths,
+                channel_chunk_size=channel_chunk_size,
                 actual_start=zero_actual_start,
             )
 
-    assert_deterministic(device, run, name=case.case_id, outputs=["q", "k", "v"])
-    output_tensors = run()
+    assert_deterministic(device, run, name=f"qkv {widths} chunk {channel_chunk_size}", outputs=["q", "k", "v"])
+
+
+@pytest.mark.parametrize("case", _PRODUCTION_CASES, ids=lambda case: case.case_id)
+def test_qkv_causal_conv1d_silu_production_is_accurate(
+    zero_actual_start, device: ttnn.Device, case: _BenchmarkCase
+) -> None:
+    host, (input_tt, history_tt, taps_tt) = qkv_device_inputs(device, widths=case.widths)
+    expected = qkv_reference(*host, case.widths)
+    with ttnn.manage_config("throw_exception_on_fallback", True):
+        output_tensors = _run(
+            input_tt,
+            history_tt,
+            taps_tt,
+            widths=case.widths,
+            channel_chunk_size=case.channel_chunk_size,
+            actual_start=zero_actual_start,
+        )
     for name, golden, output in zip(("q", "k", "v"), expected, output_tensors, strict=True):
         assert_accurate(
             golden, ttnn.to_torch(output), name=f"{case.case_id} {name}", pcc_threshold=0.999, nrmse_threshold=0.008

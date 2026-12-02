@@ -183,7 +183,7 @@ def _production_compute_config(device: ttnn.Device) -> ttnn.DeviceComputeKernelC
     )
 
 
-def test_chain_affine_transforms_contract_and_trace(zero_actual_start, device: ttnn.Device) -> None:
+def test_chain_affine_transforms_contract(zero_actual_start, device: ttnn.Device) -> None:
     case = _SMALL_CASE
     host = _host_inputs(case.batch_heads, case.key_dim, case.value_dim)
     expected = _oracle(*host)
@@ -198,13 +198,6 @@ def test_chain_affine_transforms_contract_and_trace(zero_actual_start, device: t
         assert tuple(ttnn.to_torch(output).shape) == (case.batch_heads, case.key_dim, case.value_dim)
         assert output.buffer_address() not in (transforms_tt.buffer_address(), initial_tt.buffer_address())
     assert first[0].buffer_address() != first[1].buffer_address()
-
-    assert_deterministic(
-        device,
-        lambda: _run(transforms_tt, initial_tt, actual_start=zero_actual_start),
-        name="chained",
-        outputs=["entry", "final"],
-    )
 
     for name, golden, actual_tt in zip(("entry", "final"), expected, first, strict=True):
         actual = ttnn.to_torch(actual_tt)
@@ -243,17 +236,27 @@ def test_chain_affine_transforms_shape_accuracy(
         )
 
 
-def test_chain_affine_transforms_is_accurate_and_deterministic(zero_actual_start, device: ttnn.Device) -> None:
+# Input seeds of the small case: the accuracy test's, and the contract test's (the helper's default).
+@pytest.mark.parametrize("seed", [1441, 914], ids=["seed-1441", "contract-seed-914"])
+def test_chain_affine_transforms_is_deterministic(zero_actual_start, device: ttnn.Device, seed: int) -> None:
+    case = _SMALL_CASE
+    transforms_tt, initial_tt = _device_inputs(
+        *_host_inputs(case.batch_heads, case.key_dim, case.value_dim, seed=seed), device
+    )
+    assert_deterministic(
+        device,
+        lambda: _run(transforms_tt, initial_tt, actual_start=zero_actual_start),
+        name=f"chained seed {seed}",
+        outputs=["entry", "final"],
+    )
+
+
+def test_chain_affine_transforms_is_accurate(zero_actual_start, device: ttnn.Device) -> None:
     case = _SMALL_CASE
     host = _host_inputs(case.batch_heads, case.key_dim, case.value_dim, seed=1441)
     transforms_tt, initial_tt = _device_inputs(*host, device)
     expected = _oracle(*host)
-
-    def run() -> tuple[ttnn.Tensor, ...]:
-        return _run(transforms_tt, initial_tt, actual_start=zero_actual_start)
-
-    assert_deterministic(device, run, name="chained", outputs=["entry", "final"])
-    reference_outputs = run()
+    reference_outputs = _run(transforms_tt, initial_tt, actual_start=zero_actual_start)
     for name, golden, output in zip(("entry", "final"), expected, reference_outputs, strict=True):
         assert_accurate(
             golden, ttnn.to_torch(output), name=f"chained {name}", pcc_threshold=0.999, nrmse_threshold=0.005

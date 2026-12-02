@@ -269,13 +269,18 @@ def _composed_ttnn_baseline(
     return ttnn.reshape(head_major, [batch_heads * groups_per_head, key_dim, value_dim])
 
 
+# (slots, placement) of the contract test, which the determinism test checks too.
+_CONTRACT_PLACEMENTS = {
+    "head-interleaved": (1, "interleaved"),
+    "head-tail-interleaved": (2, "interleaved"),
+    "head-tail-nd-sharded-l1": (2, "nd-sharded-l1"),
+    "head-height-sharded-l1": (1, "height-sharded-l1"),
+}
+
+
 @pytest.mark.parametrize("summary_dtype", [ttnn.float32, ttnn.bfloat16])
-@pytest.mark.parametrize(
-    "slots,placement",
-    [(1, "interleaved"), (2, "interleaved"), (2, "nd-sharded-l1"), (1, "height-sharded-l1")],
-    ids=["head-interleaved", "head-tail-interleaved", "head-tail-nd-sharded-l1", "head-height-sharded-l1"],
-)
-def test_affine_exclusive_scan_contract_and_trace(
+@pytest.mark.parametrize("slots,placement", list(_CONTRACT_PLACEMENTS.values()), ids=list(_CONTRACT_PLACEMENTS))
+def test_affine_exclusive_scan_contract(
     zero_actual_start,
     device: ttnn.Device,
     summary_dtype: ttnn.DataType,
@@ -296,15 +301,6 @@ def test_affine_exclusive_scan_contract_and_trace(
     assert first.memory_config() == output_memory
     assert tuple(ttnn.to_torch(first).shape) == (batch_heads * groups_per_head, key_dim, value_dim)
     assert first.buffer_address() not in (summaries_tt.buffer_address(), state_tt.buffer_address())
-
-    assert_deterministic(
-        device,
-        lambda: _run(
-            summaries_tt, state_tt, groups_per_head, memory_config=output_memory, actual_start=zero_actual_start
-        ),
-        name=f"{summary_dtype} exclusive scan",
-        outputs=["entry states"],
-    )
 
     actual = ttnn.to_torch(first)
     assert_accurate(
@@ -358,19 +354,42 @@ def test_affine_exclusive_scan_shape_accuracy(
 
 
 @pytest.mark.parametrize("summary_dtype", [ttnn.float32, ttnn.bfloat16])
-def test_affine_exclusive_scan_is_device_deterministic(
+@pytest.mark.parametrize("case", ["unit", *_CONTRACT_PLACEMENTS])
+def test_affine_exclusive_scan_is_deterministic(
+    zero_actual_start, device: ttnn.Device, summary_dtype: ttnn.DataType, case: str
+) -> None:
+    """The unit case, and the contract test's placements (a NaN tail slot in the head-tail ones)."""
+    if case == "unit":
+        unit = _UNIT_CASE
+        host = _host_inputs(unit.batch_heads, unit.groups_per_head, unit.key_dim, unit.value_dim, seed=1441)
+        summaries_tt, state_tt = _device_inputs(host, device, summary_dtype)
+        groups_per_head, output_memory = unit.groups_per_head, None
+    else:
+        slots, placement = _CONTRACT_PLACEMENTS[case]
+        summaries_tt, state_tt = _device_inputs(
+            _host_inputs(2, 4, 32, 32), device, summary_dtype, slots=slots, placement=placement
+        )
+        groups_per_head = 4
+        output_memory = ttnn.DRAM_MEMORY_CONFIG if placement == "interleaved" else ttnn.L1_MEMORY_CONFIG
+    assert_deterministic(
+        device,
+        lambda: _run(
+            summaries_tt, state_tt, groups_per_head, memory_config=output_memory, actual_start=zero_actual_start
+        ),
+        name=f"{summary_dtype} exclusive scan {case}",
+        outputs=["entry states"],
+    )
+
+
+@pytest.mark.parametrize("summary_dtype", [ttnn.float32, ttnn.bfloat16])
+def test_affine_exclusive_scan_unit_case_is_accurate(
     zero_actual_start, device: ttnn.Device, summary_dtype: ttnn.DataType
 ) -> None:
     case = _UNIT_CASE
     host = _host_inputs(case.batch_heads, case.groups_per_head, case.key_dim, case.value_dim, seed=1441)
     device_inputs = _device_inputs(host, device, summary_dtype)
     expected = _oracle(*host, case.batch_heads, case.groups_per_head)
-
-    def run() -> tuple[ttnn.Tensor]:
-        return (_run(*device_inputs, case.groups_per_head, actual_start=zero_actual_start),)
-
-    assert_deterministic(device, run, name=f"{summary_dtype} exclusive scan", outputs=["entry states"])
-    (output_tt,) = run()
+    output_tt = _run(*device_inputs, case.groups_per_head, actual_start=zero_actual_start)
     output = ttnn.to_torch(output_tt)
     assert_accurate(
         expected, output, name=f"{summary_dtype} exclusive entry states", pcc_threshold=0.999, nrmse_threshold=0.01
