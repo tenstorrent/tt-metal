@@ -15,23 +15,12 @@
 
 using namespace ckernel;
 
-template <BroadcastType bcast_type>
-inline void eltwise_binary_configure_addrmod_custom()
-{
-    constexpr std::uint32_t srcb_incr = (bcast_type == BroadcastType::NONE || bcast_type == BroadcastType::COL) ? 8 : 0;
-    addr_mod_t {
-        .srca = {.incr = 8},
-        .srcb = {.incr = srcb_incr},
-        .dest = {.incr = 8},
-    }
-        .set(ADDR_MOD_7);
-}
-
 /**
  * @brief Initialize FPU to perform an elementwise binary operation where Output = SrcA [+, -, *] SrcB
  * SrcA/SrcB contain 1 tile each, and output is 1 tile in destination register
  * @tparam eltwise_binary_type: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
- * @tparam src_b_bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
+ * @tparam src_b_bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>. Ignored on BH;
+ *       present for signature parity with WH, whose init programs the bcast addr-mods from it.
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4> (ELWMUL only)
  * @param num_faces: Number of faces to process (1, 2, or 4)
  * @note Establishes the operand-driven default Src zero-substitution state, which the bcast-col compute asserts
@@ -48,8 +37,6 @@ inline void _llk_math_eltwise_binary_init_custom_(const std::uint32_t num_faces)
         (eltwise_binary_type == EltwiseBinaryType::ELWADD) || (eltwise_binary_type == EltwiseBinaryType::ELWSUB) ||
             (eltwise_binary_type == EltwiseBinaryType::ELWMUL),
         "eltwise_binary_type must be ELWADD, ELWSUB, or ELWMUL");
-
-    eltwise_binary_configure_addrmod_custom<src_b_bcast_type>();
 
     TTI_SETC16(CLR_DVALID_SrcA_Disable_ADDR32, 0);
 
@@ -114,6 +101,8 @@ inline void _bcast_cols_op_()
  *                   callers (e.g. the fuser LoopBlockRow driver) advance this per block-row so each row
  *                   lands on its own dest slots; single-tile-row callers leave it at 0.
  * @note Canonical description of the shared blocked bcast-col mechanism; other files reference this one.
+ * @note Programs ADDR_MOD_1/2/4/5 on every call and leaves the ADDR_MOD_6/7 invariants untouched, so nothing is
+ *       restored on return. ADDR_MOD_3 is not used: the SDPA reduce's minimal reinit expects it preserved.
  * @note Call @ref _llk_math_eltwise_binary_init_custom_ first; re-run it after any op that leaves the Src zero flag
  *       at keep.
  */
@@ -142,14 +131,14 @@ inline void _llk_math_bcast_cols_reuse_custom_(
         .srcb = {.incr = 8},
         .dest = {.incr = 8},
     }
-        .set(ADDR_MOD_7);
+        .set(ADDR_MOD_1);
 
     addr_mod_t {
         .srca = {.incr = 8},
         .srcb = {.incr = 24},
         .dest = {.incr = 8},
     }
-        .set(ADDR_MOD_6);
+        .set(ADDR_MOD_2);
 
     addr_mod_t {
         .srca = {.incr = 8},
@@ -177,7 +166,7 @@ inline void _llk_math_bcast_cols_reuse_custom_(
 
     // Per tile: walk srcA/dest across 4 faces while srcB reuses one face per pair (F0/F1 -> srcB face
     // 0, F2/F3 -> srcB face 2). Comments are dest/srcA counter values. ADDR_MOD_5 rewinds srcB -8 so
-    // the pair's 2nd op rereads the same srcB face; ADDR_MOD_6 then jumps srcB +24 to the next pair.
+    // the pair's 2nd op rereads the same srcB face; ADDR_MOD_2 then jumps srcB +24 to the next pair.
     for (std::uint32_t i = 0; i < ct_dim; i++)
     {
         // Position the dest write pointer at the start of this tile's 32x32 dest
@@ -194,20 +183,20 @@ inline void _llk_math_bcast_cols_reuse_custom_(
             for (std::uint32_t face_row = 0; face_row < num_face_rows; face_row++)
             {
                 // Even face (F0 / F2): op then rewind srcB by one face (ADDR_MOD_5) so the odd face reads it.
-                _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_7>(); // srcB: 0 -> 8
+                _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_1>(); // srcB: 0 -> 8
                 _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_5>(); // srcB: 8 -> 0
 
-                // Odd face (F1 / F3): op then advance srcB +24 (ADDR_MOD_6) to the next face-row / tile,
+                // Odd face (F1 / F3): op then advance srcB +24 (ADDR_MOD_2) to the next face-row / tile,
                 // or, on the last face-row of a non-final fidelity phase, rewind to the tile start and
                 // step the phase (ADDR_MOD_4) so the next walk re-reads the same srcA/srcB block.
-                _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_7>(); // srcB: 0 -> 8
+                _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_1>(); // srcB: 0 -> 8
                 if (num_phases > 1 && phase + 1 < num_phases && face_row + 1 == num_face_rows)
                 {
                     _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_4>(); // srcA/srcB/dest -> 0, phase + 1
                 }
                 else
                 {
-                    _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_6>(); // srcB: 8 -> 32 (next face-row)
+                    _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_2>(); // srcB: 8 -> 32 (next face-row)
                 }
             }
         }
@@ -246,7 +235,7 @@ inline void _llk_math_sub_bcast_cols_compensated_init_()
 {
     addr_mod_t {.srca = {.incr = 8}, .srcb = {.incr = 8}, .dest = {.incr = 8}}.set(ADDR_MOD_3);
     addr_mod_t {.srca = {.incr = 8}, .srcb = {.incr = 0x3F & -8}, .dest = {.incr = 8}}.set(ADDR_MOD_5);
-    addr_mod_t {.srca = {.incr = 8}, .srcb = {.incr = 24}, .dest = {.incr = 8}}.set(ADDR_MOD_6);
+    addr_mod_t {.srca = {.incr = 8}, .srcb = {.incr = 24}, .dest = {.incr = 8}}.set(ADDR_MOD_2);
     addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_4);
     TTI_SETC16(CLR_DVALID_SrcA_Disable_ADDR32, 0);
     math::reset_counters(p_setrwc::SET_ABD_F);
@@ -305,7 +294,7 @@ inline void _llk_math_sub_bcast_cols_compensated_(
             TTI_ELWSUB(p_setrwc::CLR_NONE, 1, p_elwise::SRCB_BCAST_COL, ADDR_MOD_3, 0);
             TTI_ELWSUB(p_setrwc::CLR_NONE, 1, p_elwise::SRCB_BCAST_COL, ADDR_MOD_5, 0);
             TTI_ELWSUB(p_setrwc::CLR_NONE, 1, p_elwise::SRCB_BCAST_COL, ADDR_MOD_3, 0);
-            TTI_ELWSUB(p_setrwc::CLR_NONE, 1, p_elwise::SRCB_BCAST_COL, ADDR_MOD_6, 0);
+            TTI_ELWSUB(p_setrwc::CLR_NONE, 1, p_elwise::SRCB_BCAST_COL, ADDR_MOD_2, 0);
         }
 
         // Publish SrcA for the next input tile while keeping the split mean resident.

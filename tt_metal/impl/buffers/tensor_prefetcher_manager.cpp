@@ -32,17 +32,17 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_distribution_spec.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/mesh_command_queue.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tensor/mesh_tensor.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/execution/mesh_command_queue.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/reflection.hpp>
@@ -520,17 +520,20 @@ uint32_t pack_virtual_xy(const CoreCoord& xy) {
     return static_cast<uint32_t>(xy.x) | (static_cast<uint32_t>(xy.y) << 16);
 }
 
-// Where the DRISC kernel reads a group selector's mask page: a NoC endpoint packed by pack_virtual_xy,
-// and the page's address there.
+// Where the sender reads a group selector's mask page: a NoC endpoint packed by pack_virtual_xy, or a DRAM
+// bank, and the page's address there.
 struct SelectorLocation {
+    TensorPrefetcherSelectorLocation location = TENSOR_PREFETCHER_SELECTOR_AT_NOC_XY;
     uint32_t noc_xy = 0;
     uint32_t addr = 0;
 };
 
-// The kernel reads the mask on NOC 0 with virtual coordinates, the convention of the pipes' receiver
+// A DRISC sender reads the mask on NOC 0 with virtual coordinates, the convention of the pipes' receiver
 // table, so a DRAM page names its bank's NOC 0 endpoint -- the one that forwards DRAM reads (see
-// drisc_mode.h). The address is mesh-uniform; the endpoint is resolved per device because DRAM
-// harvesting may move it, and one page serves every device, so the devices must agree.
+// drisc_mode.h). A dispatch-engine sender reads DRAM by bank, so a DRAM page names bank 0 instead. An L1
+// page names its core's virtual coordinates. The address is mesh-uniform. One page serves every device, so
+// the devices must agree on the endpoint, which is resolved per device because DRAM harvesting may move it;
+// bank 0 is the same on every device.
 SelectorLocation resolve_group_selector(
     const MeshDevice& mesh_device,
     const std::vector<IDevice*>& devices,
@@ -573,7 +576,13 @@ SelectorLocation resolve_group_selector(
     std::optional<SelectorLocation> location;
     for (IDevice* device : devices) {
         SelectorLocation here;
-        if (memory_config.buffer_type() == BufferType::DRAM && !memory_config.is_sharded()) {
+        if (memory_config.buffer_type() == BufferType::DRAM && !memory_config.is_sharded() &&
+            dram_senders_on_dispatch_engine(mesh_device)) {
+            // A dispatch engine reads DRAM by bank. Page 0 of an interleaved buffer is at its base in bank 0.
+            here.location = TENSOR_PREFETCHER_SELECTOR_IN_DRAM_BANK;
+            here.noc_xy = 0;
+            here.addr = static_cast<uint32_t>(mask.mesh_buffer().address());
+        } else if (memory_config.buffer_type() == BufferType::DRAM && !memory_config.is_sharded()) {
             // Page 0 of an interleaved buffer sits in bank 0.
             const auto channel = mesh_device.allocator()->impl().get_dram_channel_from_bank_id(0);
             const CoreCoord xy = cluster.get_soc_desc(device->id())
@@ -951,8 +960,9 @@ void TensorPrefetcherManager::start(const experimental::TensorPrefetcherConfig& 
     const auto& hal = mesh_device_->impl().metal_env().get_hal();
     TT_FATAL(
         mesh_device_->impl().dram_sender_placement().has_value(),
-        "Tensor prefetcher requires programmable DRAM cores, which auto-enable on Blackhole with firmware "
-        ">= 19.12.0.0, or fast dispatch on a dispatch engine serving one command queue");
+        "Tensor prefetcher requires programmable DRAM cores, which are off ({}), or fast dispatch on a dispatch "
+        "engine serving one command queue",
+        mesh_device_->impl().metal_env().get_dram_cores_off_reason());
 
     // Populate devices_ before resolving sender slots: enumerate_dram_senders checks the slots
     // against every device's DRAM topology. Build the coord->index map at the same time so
@@ -1351,6 +1361,7 @@ std::vector<std::vector<std::vector<uint8_t>>> TensorPrefetcherManager::serializ
             entry.layout_offset = slot_offset(plan.entries[k].layout_index);
             entry.selector_noc_xy = plan.entries[k].selector.noc_xy;
             entry.selector_addr = plan.entries[k].selector.addr;
+            entry.selector_location = plan.entries[k].selector.location;
             entry.num_groups = plan.entries[k].num_groups;
             entry.selector_mode = plan.entries[k].selector_mode;
             std::memcpy(templ.data() + (kHeaderBytes + k * kEntryBytes), &entry, kEntryBytes);
@@ -1604,10 +1615,10 @@ void TensorPrefetcherManager::capture(
     const std::vector<experimental::TensorPrefetcherInput>& tensors) {
     const RequestTarget target = target_for(prefetcher_pipes);
     auto lock = lock_api_function_();
-    TT_FATAL(active_, "CommandListBuilder::add_tensor_prefetcher_request called before StartTensorPrefetcher");
+    TT_FATAL(active_, "AddTensorPrefetcherRequest called before StartTensorPrefetcher");
     TT_FATAL(
         captured.requests.empty() || captured.run_id == run_id_,
-        "CommandListBuilder::add_tensor_prefetcher_request: the builder holds requests from a Tensor prefetcher that "
+        "AddTensorPrefetcherRequest: the builder holds requests from a Tensor prefetcher that "
         "has since been stopped. Call clear() on the builder after StopTensorPrefetcher.");
     std::vector<std::shared_ptr<const Request>> requests = build_requests(target, device_subset, tensors);
     captured.run_id = run_id_;
@@ -2065,6 +2076,7 @@ bool IsTensorPrefetcherSupported(const distributed::MeshDevice& mesh_device) {
 }
 
 void StartTensorPrefetcher(distributed::MeshDevice& mesh_device, const TensorPrefetcherConfig& config) {
+    const std::string& dram_cores_off_reason = mesh_device.impl().metal_env().get_dram_cores_off_reason();
     TT_FATAL(
         IsTensorPrefetcherSupported(mesh_device),
         "Tensor prefetcher is not supported on this mesh device. Either it cannot run DRAM-sender endpoints "
@@ -2072,7 +2084,9 @@ void StartTensorPrefetcher(distributed::MeshDevice& mesh_device, const TensorPre
         "the streaming profiler "
         "is enabled (TT_METAL_STREAMING_PROFILER=1) and holds the DRISCs the prefetcher needs. Unset "
         "TT_METAL_STREAMING_PROFILER to use the prefetcher, or call IsTensorPrefetcherSupported() first to "
-        "skip the prefetcher path.");
+        "skip the prefetcher path.{}",
+        dram_cores_off_reason.empty() ? std::string()
+                                      : fmt::format(" DRAM programmable cores are off: {}.", dram_cores_off_reason));
     auto& manager = mesh_device.impl().tensor_prefetcher(&mesh_device);
     manager.start(config);
 }

@@ -25,6 +25,7 @@ from ....utils.tracing import StateTensor, traced_function
 from .agmm_config import AgmmMode
 from .token_refiner_minimax_h3 import MiniMaxH3TokenRefiner
 from .transformer_block_minimax_h3 import MODALITY_NUM, MiniMaxH3TransformerBlock, onehot_identity
+from .vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 
 # shift, scale -- the order `norm_out.linear` emits them in.
 NUM_OUT_MODULATION_PARAMS = 2
@@ -235,11 +236,15 @@ class MiniMaxH3Transformer3DModel(Module):
         pdd_head_fp32: bool = False,
         agmm_mode: AgmmMode | str | None = None,
         matmul_profile: str | None = None,
+        ff1_output_dtype: ttnn.DataType | None = None,
+        # VSA: when set, bind a geometry's pre-pass with `set_vsa_prepass` and feed the sequence in its tile order.
+        vsa_config: MiniMaxH3VSAConfig | None = None,
     ) -> None:
         """`dynamic_length`: every length-keyed program choice is frozen at construction and the fused norms
         are sized for `kv_gather_capacity / sp` rows per device. Defaults to the legacy, length-keyed behaviour.
         `agmm_mode` picks that path's all-gather matmul pins (`resolve_agmm_mode`); `matmul_profile="image"`: the
-        blocks take the image-tuned all-gather-matmul pins where there are any.
+        blocks take the image-tuned all-gather-matmul pins where there are any. `ff1_output_dtype` is the blocks'
+        feed-forward intermediate dtype (None: bfloat16).
 
         `audio_enabled=False` is MiniMax-H3-Image: no audio projections and no audio rows in the packed sequence.
         `num_output_heads > 1` replaces the video head with that many per-step heads (PDD, Parallel Decoding
@@ -357,6 +362,8 @@ class MiniMaxH3Transformer3DModel(Module):
                     norm_row_capacity=norm_row_capacity,
                     agmm_mode=agmm_mode,
                     matmul_profile=matmul_profile,
+                    ff1_output_dtype=ff1_output_dtype,
+                    vsa_config=vsa_config,
                 )
                 for _ in range(num_layers)
             ]
@@ -410,6 +417,15 @@ class MiniMaxH3Transformer3DModel(Module):
             heads = (("video", video_patch_dim),) + ((("audio", audio_in_channels),) if audio_enabled else ())
             for name, width in heads:
                 self._head_configs[name] = get_matmul_config(_HEAD_CONFIG_ROWS, hidden_size, width, grid)
+        # A plain tuple, not child modules, so the per-step heads stay out of the weight cache.
+        self._output_projections: tuple[Linear, Linear] | None = None
+
+    def set_output_projections(self, projections: tuple[Linear, Linear] | None) -> None:
+        """Run the next forwards with these `(proj_out, audio_proj_out)`; None restores the loaded ones.
+
+        Outside the traced `run_blocks`, so a swap between steps needs no recapture.
+        """
+        self._output_projections = projections
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         """Split a PDD head stack (`pdd_heads.weight` [K, out, hidden], `pdd_heads.bias` [K, out]) into per-step heads."""
@@ -699,12 +715,14 @@ class MiniMaxH3Transformer3DModel(Module):
             )
         mark("norm_out + TP gather")
 
-        video_head = self.proj_out_heads[output_head] if self.proj_out_heads is not None else self.proj_out
+        if self._output_projections is not None:  # a sampler's per-step heads (set_output_projections)
+            video_head, audio_head = self._output_projections
+        else:
+            video_head = self.proj_out_heads[output_head] if self.proj_out_heads is not None else self.proj_out
+            audio_head = self.audio_proj_out
         video_all = video_head(hidden, matmul_config=self._head_configs.get("video"))
         audio_all = (
-            self.audio_proj_out(hidden, matmul_config=self._head_configs.get("audio"))
-            if audio_1BAC is not None
-            else None
+            audio_head(hidden, matmul_config=self._head_configs.get("audio")) if audio_1BAC is not None else None
         )
         if self.sp_factor > 1:
             video_all = self.ccl_manager.all_gather(
@@ -838,10 +856,7 @@ class MiniMaxH3Transformer3DModel(Module):
                     ttnn.deallocate(table)
         self._modulation_cache.clear()
 
-    def release_traces(self) -> None:
-        """Release every captured `run_blocks` trace, across all `tracer_trace_key` buckets."""
-        run_blocks = type(self).run_blocks
-        tracers = [run_blocks._tracers.get(self), *run_blocks._tracers_keyed.get(self, {}).values()]
-        for tracer in tracers:
-            if tracer is not None:
-                tracer.release_trace()
+    def set_vsa_prepass(self, prepass: VSAPrepass | None) -> None:
+        """Bind one geometry's VSA pre-pass to every block (its constants are shared across layers); None is dense."""
+        for block in self.transformer_blocks:
+            block.attn.set_vsa_prepass(prepass)

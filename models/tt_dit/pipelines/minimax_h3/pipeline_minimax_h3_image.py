@@ -393,7 +393,17 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
         )
         return self._transformer
 
-    def _cache_submodel(self, module, subfolder: str, state: dict[str, torch.Tensor]) -> None:
+    def _prepare_text_encoder(self):
+        """The Qwen3-VL conditioner, loaded once and kept: H3-Image keeps every stage resident, so it needs none of
+        the video pipeline's residency swaps (`cache.load_model` returns at once when it is loaded)."""
+        cache.load_model(self._text_encoder, **self._text_encoder_spec())
+        return self._text_encoder
+
+    def _cache_submodel(self, module) -> None:
+        """`MiniMaxH3Vae.weight_loader`: load one VAE sub-model from the weight cache (built from the VAE's state on a
+        miss). Each `(T, H, W)` sub-model bakes its own conv3d weight layout, so its shape and blocking are in the
+        key. Everything stays resident: H3-Image has no residency swaps."""
+        subfolder = self._vae.get_module_subfolder(module)
         blocking = conv3d_blocking_hash(module)
         cache.load_model(
             module,
@@ -403,7 +413,7 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
             mesh_shape=tuple(self.mesh_device.shape),
             mesh_device=self.mesh_device,
             dtype="fp32",
-            get_torch_state_dict=lambda: state,
+            get_torch_state_dict=lambda: dict(self._vae.state_for(module)),
         )
 
     def _prepare_vision_tower(self):

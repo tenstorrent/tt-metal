@@ -28,6 +28,10 @@ target architecture before editing:
 
 Related skills, in the order work usually needs them:
 
+- `test-development`: classify the change and its required validation before
+  editing anything under `tests/`.
+- `functional-test`: create or extend the functional program and record
+  whether each new function is paired or intentionally functional-only.
 - `quasar-test-coverage`: choose the Quasar functional sweep. Perf inherits
   it, so its size sets the perf build count.
 - `perf-coverage`: prove the perf sweep matches functional, or line up
@@ -47,6 +51,9 @@ Related skills, in the order work usually needs them:
 3. A run type hangs or reports implausible numbers: **Repair**.
 4. Tile sizes, dimensions or other sweep axes change: **Python**, then
    `perf-coverage`.
+5. A phase microbenchmark exists: first add or repair normal paired coverage.
+   If the phase benchmark remains, give its module, callable, source, and
+   schema explicit `_phases` names and validate it separately.
 
 Finish every workflow with **Validate**.
 
@@ -63,7 +70,8 @@ alone: it reads only `@parametrize`. Values set inside the test body
 
 | Area | Typical drift |
 |---|---|
-| Sources | a separate `[op]_perf.cpp` next to `[op]_test.cpp` |
+| Sources | a separate `[op]_perf.cpp` next to `[op]_test.cpp`; this is a defect unless it is an explicitly named, documented phase microbenchmark |
+| Classification | a custom-zone phase benchmark presented as if it were functional L1-to-L1 perf |
 | Sweep | perf-only values or axes, a different format set, hand-picked block shapes instead of the functional `input_dimensions` |
 | Python checks | perf-only rejections (`perf does not support tilize`, `perf requires dest_index=0`) |
 | Runtimes | perf omits a runtime functional emits (`NUM_FACES`, `NUM_BLOCKS`), or passes a different value |
@@ -133,7 +141,9 @@ Rules:
 - Sweep the tile shape the way the architecture's existing tests do, and
   derive faces and face rows from it rather than sweeping them separately.
   When an axis change renames pytest ids, find and update every place that
-  hard-codes those ids.
+  hard-codes those ids (checklist in "Renames" below).
+- Spell an axis the way the other architecture does; see "Canonical axis
+  names" below.
 - Build `templates` and `runtimes` in a form `perf/perf_schema_derive.py`
   can read statically: list literals, `+`, conditional expressions, and local
   helpers that return a list. It does not follow `.extend()` or `.append()`;
@@ -168,11 +178,17 @@ Rules:
   builds by the number of run types.
 - Functional-only regression tests, such as a forced block shape, may stay
   unmatched. Name them in the PR.
+- An explicitly named phase microbenchmark may keep standalone `PerfConfig`
+  and a dedicated source, but it does not satisfy paired coverage. Name every
+  artifact `*_phases`, keep normal paired perf beside it, and list the
+  microbenchmark as intentionally unmatched.
 
 ## 3. Kernel: same INIT, same buffers, isolates as slices
 
-Merge `[op]_perf.cpp` into `[op]_test.cpp` and delete it. Include `counters.h`,
-`perf.h` and `profiler.h`. Open the setup scope with
+For paired perf, merge `[op]_perf.cpp` into `[op]_test.cpp` and delete it.
+An explicitly named phase microbenchmark is the only exception and remains a
+separate published family, not the operation's perf coverage. Include
+`counters.h`, `perf.h` and `profiler.h`. Open the setup scope with
 `START_PERF_MEASURE("INIT")` and the repeated work with
 `START_PERF_MEASURE("TILE_LOOP")`, each ending with `PROFILER_SYNC()`. The
 macro opens the profiler zone and, in counter builds, the counter window; a
@@ -318,7 +334,7 @@ still compile. Every name it uses must exist in every build.
 ## 5. No dead paths
 
 A kernel branch that no sweep value reaches is untested, and untested code
-hides bugs. In the pack dest-bank test, tilize was never swept, and its read
+hides bugs. In the pack L1-accumulate test, tilize was never swept, and its read
 offset stepped by `BLOCK_RT_DIM` instead of `BLOCK_CT_DIM`. Either sweep the
 option in functional (and so in perf), with the matching golden
 (`TilizeGolden`), or delete the branch.
@@ -345,6 +361,13 @@ parameter: `write_runtimes_to_L1` serializes every runtime field, so the
 kernel's struct layout changes. A column takes its name from the dataclass
 field, so name the field after the quantity it holds.
 
+Column names are unique across all parameter classes;
+`schema.assert_unique_columns` and the header gate fail on a duplicate. Before
+adding a template class, check whether an existing one already has the field
+and extend that one. `MATH_OP` carries `mathop`, `unary_extra` and `pool_type`,
+and emits `POOL_TYPE` and the ternary operation constant, so reductions and
+ternary tests use it instead of their own class.
+
 After a rebase, check `wide_schema.py` and `wide_schema_quasar.py` for a
 column added twice, once by each side.
 
@@ -358,6 +381,62 @@ schema for the target architecture:
   the shared warehouse;
 - keep configuration, timing and provenance columns in their existing
   sections.
+
+### Phase microbenchmarks
+
+A phase microbenchmark reports custom internal zones instead of the
+functional `L1_TO_L1` program:
+
+- Use `perf_<op>_phases.py`, `test_perf_<op>_phases`,
+  `<op>_phases_perf.cpp`, and schema key `perf_<op>_phases`.
+- Keep architecture markers and report provenance explicit.
+- Do not pair it in `compare_test_and_perf.py`, add a fake functional module,
+  or use it as evidence that the operation has perf coverage.
+- Add the normal `perf_<op>.py` pair separately when operation perf is
+  required.
+- Treat renaming as a schema/baseline migration. If the old name is reused by
+  the new paired test, it cannot also be a `test_name_aliases` source; re-pin
+  the phase baseline and state the history break.
+- Do not introduce this pattern for a new operation without explicit reviewer
+  agreement.
+
+Use `perf_block_max8.py` plus `perf_block_max8_phases.py` as the concrete
+paired-plus-phases example.
+
+### Renames
+
+- Record a renamed column in the entry's `aliases` (old -> new) and a renamed
+  module in `test_name_aliases` (old -> current). A column rename changes the
+  column set, so bump `version` as above. The perf gate matches older baselines
+  through these maps (`perf-regression-check`, "Interpreting results").
+- Check each place that names the old spelling: `tests/perf_split_costs.json`
+  and `tests/perf_split_costs_sol.json`, the ids hard-coded in
+  `hardware_free/kernels/test_gathering_config.py`, `test_schemas.py`,
+  `wide_schema.py` and `wide_schema_quasar.py`, the kernel source filename, and
+  the gate's sparse checkout in `.github/workflows/llk-perf-gate-impl.yaml`
+  when a new reader of the catalog is added.
+- Prove the rename changed nothing else: collected pytest ids per architecture
+  before and after are identical except for the renamed token.
+
+### Canonical axis names
+
+One spelling per quantity on every architecture, in the axis, the test
+function argument and the CSV column. The comparer and the dashboard join on
+these names, so a second spelling shows up as two one-sided axes.
+
+| Quantity | Name | Notes |
+|---|---|---|
+| Dest sync mode | `dest_sync` | not `dest_sync_mode` |
+| Math operation | `mathop` | not `math_op`, `ternary_mathop`; `op` only for kernel-variant strings that are not a `MathOperation` |
+| Pool or reduce kind | `pool_type` | not `reduce_pool`, `reduce_pool_type` |
+| Tile count | `tile_cnt` | check the module's meaning first ([perf-facts](references/perf-facts.md), "Accounting and comparability") |
+| Dest accumulation | `dest_acc` | |
+| Data formats | `formats` | |
+
+Reuse the name the other architecture already uses; never rename one side
+only. Give the Wormhole/Blackhole and Quasar modules of one op the same stem
+(`perf_pack_l1_acc` and `perf_pack_l1_acc_quasar`); pairing is in
+`perf-coverage`, "How the comparer works".
 
 ## 7. Repair a run type
 
@@ -423,6 +502,7 @@ Derive the description from the final diff, not the issue title. State:
 - the isolate model (the table above, as implemented);
 - any intentionally unmatched functional tests;
 - the schema version change;
+- after an axis or module rename, the dashboard aliases that can go (`axis_maps.json`, `report_data.py` in the dashboard repository, not held here);
 - split-cost changes and why their build-count estimate changed;
 - when rows no longer match the old catalog, that the baseline needs a re-pin;
 - the validation actually run, per architecture, and what was not measured

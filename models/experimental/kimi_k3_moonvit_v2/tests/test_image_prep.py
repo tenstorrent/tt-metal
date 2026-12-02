@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from PIL import Image
 from models.experimental.kimi_k3_moonvit_v2.reference.kimi_k3_vision_processing import KimiK3VisionProcessor
 from models.experimental.kimi_k3_moonvit_v2.reference.media_utils import navit_resize_image
 from models.experimental.kimi_k3_moonvit_v2.tt import host_prep, image_prep
+from models.experimental.kimi_k3_moonvit_v2.tt.model_config import IN_PATCH_LIMIT, MAX_PROCESSOR_PATCHES, RING_SIZE
 
 PREPROCESSOR_CONFIG = Path(__file__).parents[1] / "reference" / "preprocessor_config.json"
 
@@ -67,9 +69,9 @@ def hf_plan(width: int, height: int, cfg: dict) -> image_prep.ResizePlan:
 # (width, height) -> padded grid (h, w)
 KNOWN_GRIDS = {
     (1889, 7377): (510, 132),  # the largest HF grid, 67,320 patches
-    (3590, 3590): (258, 258),  # over the limit from padding alone
-    (6000, 4000): (210, 316),  # area-limited, over the limit
-    (4662, 4662): (256, 256),  # area-limited, fits
+    (3590, 3590): (258, 258),  # over `in_patch_limit` from padding alone
+    (6000, 4000): (210, 316),  # area-limited, over `in_patch_limit`
+    (4662, 4662): (256, 256),  # area-limited, within `in_patch_limit`
     (4032, 3024): (216, 288),
     (3840, 2160): (156, 276),
     (1920, 1080): (78, 138),
@@ -90,8 +92,21 @@ def test_resize_plan_matches_hf(config, media_proc_cfg):
         assert (plan.grid_h, plan.grid_w) == grid, (width, height)
 
 
+def test_max_patches_holds_the_largest_grid(config):
+    """The default `max_patches` holds the largest grid HF makes for any image size, with the least
+    padding `resolve_parallel` allows."""
+    plan = image_prep.resize_plan(1889, 7377, config)
+    assert plan.grid_h * plan.grid_w == MAX_PROCESSOR_PATCHES
+    assert all(h * w <= MAX_PROCESSOR_PATCHES for h, w in KNOWN_GRIDS.values())
+    row_multiple = RING_SIZE * config.merge_area * 32
+    assert config.max_patches % row_multiple == 0
+    assert 0 <= config.max_patches - MAX_PROCESSOR_PATCHES < row_multiple
+
+
 @pytest.mark.parametrize("size, grid", [((6000, 4000), "210x316"), ((3590, 3590), "258x258")], ids=["area", "padding"])
 def test_rejects_over_limit(config, expect_error, monkeypatch, size, grid):
+    """With a `max_patches` under the processor's largest grid, an image over it is rejected before the resize."""
+    config = dataclasses.replace(config, max_patches=IN_PATCH_LIMIT)
     image = Image.new("RGB", size)
 
     def no_resize(*args, **kwargs):
@@ -102,13 +117,13 @@ def test_rejects_over_limit(config, expect_error, monkeypatch, size, grid):
         image_prep.image_to_patches(image, config)
 
 
-UNDER_LIMIT = ((4032, 3024), (3584, 3584), (4662, 4662), (8000, 300))
+UNDER_LIMIT = ((4032, 3024), (3584, 3584), (4662, 4662), (8000, 300), (6000, 4000), (3590, 3590), (1889, 7377))
 
 
 @pytest.mark.parametrize("size", UNDER_LIMIT, ids=[f"{w}x{h}" for w, h in UNDER_LIMIT])
 def test_accepts_under_limit(config, size):
     pixel_values, grid_thws = image_prep.image_to_patches(Image.new("RGB", size), config)
-    (_, h, w) = grid_thws[0].tolist()
+    _, h, w = grid_thws[0].tolist()
     assert h * w <= config.max_patches
     assert pixel_values.shape == (h * w, 3, config.patch_size, config.patch_size)
 
@@ -151,6 +166,43 @@ def test_image_to_patches_matches_hf(config, processor, size):
     hf_pixel_values, hf_grid_thws = hf_preprocess(processor, image)
     assert grid_thws.dtype == hf_grid_thws.dtype and torch.equal(grid_thws, hf_grid_thws)
     assert pixel_values.dtype == hf_pixel_values.dtype and torch.equal(pixel_values, hf_pixel_values)
+
+
+@pytest.mark.parametrize("size", SIZES, ids=[f"{w}x{h}" for w, h in SIZES])
+def test_resize_array_matches_resize_image(config, size):
+    image = random_image(*size)
+    expected = image_prep.resize_image(image, config)
+    actual = image_prep.resize_array(np.asarray(image), config)
+    assert actual.dtype == np.uint8 and np.array_equal(actual, expected)
+
+
+def test_resize_array_skips_pil_at_scale_one(config, monkeypatch):
+    """An image the plan does not shrink is only padded: at scale 1 Pillow's resize returns a copy."""
+
+    def no_resize(*args, **kwargs):
+        raise AssertionError("an image that needs no resize must not go through PIL")
+
+    pixels = np.asarray(random_image(100, 57))
+    monkeypatch.setattr(Image.Image, "resize", no_resize)
+    monkeypatch.setattr(Image, "fromarray", no_resize)
+    padded = image_prep.resize_array(pixels, config)
+    assert padded.shape == (84, 112, 3)
+    assert np.array_equal(padded[:57, :100], pixels) and not padded[57:].any() and not padded[:, 100:].any()
+
+
+@pytest.mark.parametrize(
+    "media",
+    [
+        np.zeros((28, 28, 3), np.float32),
+        np.zeros((28, 28), np.uint8),
+        np.zeros((28, 28, 4), np.uint8),
+        np.zeros((0, 28, 3), np.uint8),
+    ],
+    ids=["float32", "2d", "rgba", "empty"],
+)
+def test_resize_array_rejects(config, expect_error, media):
+    with expect_error(ValueError, "expected a non-empty uint8 RGB"):
+        image_prep.resize_array(media, config)
 
 
 def test_padding_is_black(config):

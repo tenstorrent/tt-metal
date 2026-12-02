@@ -10,7 +10,7 @@
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
 using namespace tt::tt_metal;
 namespace ttnn::operations::ternary {
@@ -157,7 +157,7 @@ static ttnn::Shape compute_output_logical_shape(
             return compute_broadcasted_output_binary(a_shape, tensor_args.input_tensor_c.value().logical_shape());
         case TernaryVariant::TSS: return a_shape;
     }
-    return a_shape;
+    TT_THROW("Unknown ternary variant");
 }
 
 static ShardSpec generate_shard_spec_specless(

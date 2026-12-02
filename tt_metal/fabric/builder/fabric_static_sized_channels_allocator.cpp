@@ -212,6 +212,54 @@ FabricStaticSizedChannelsAllocator::FabricStaticSizedChannelsAllocator(
     assign_base_addresses();
 }
 
+namespace {
+
+std::array<size_t, builder_config::MAX_NUM_VCS> sender_counts_of(const RouterChannelLayout& layout) {
+    std::array<size_t, builder_config::MAX_NUM_VCS> counts{};
+    for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
+        counts[vc] = layout.senders[vc].size();
+    }
+    return counts;
+}
+
+}  // namespace
+
+FabricStaticSizedChannelsAllocator::FabricStaticSizedChannelsAllocator(
+    const FabricStaticSizedChannelsAllocator& reference, const RouterChannelLayout& layout) :
+    FabricStaticSizedChannelsAllocator(reference, sender_counts_of(layout)) {
+    size_t end = buffer_region_start;
+    const auto place = [&](const RouterChannelLayout::Channel& channel, size_t& base, size_t& num_buffers, size_t& size) {
+        base = channel.base_address;
+        num_buffers = channel.num_slots;
+        size = channel.num_slots * channel_buffer_size_bytes;
+        end = std::max(end, base + size);
+    };
+    for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
+        TT_FATAL(
+            layout.receivers[vc].size() == num_used_receiver_channels_per_vc[vc],
+            "Layout has {} VC{} receivers, the fabric {}",
+            layout.receivers[vc].size(),
+            vc,
+            num_used_receiver_channels_per_vc[vc]);
+        for (size_t i = 0; i < layout.senders[vc].size(); ++i) {
+            place(
+                layout.senders[vc][i],
+                sender_channels_base_address[vc][i],
+                sender_channels_num_buffers[vc][i],
+                sender_channels_size_bytes[vc][i]);
+        }
+        for (size_t i = 0; i < layout.receivers[vc].size(); ++i) {
+            place(
+                layout.receivers[vc][i],
+                receiver_channels_base_address[vc][i],
+                receiver_channels_num_buffers[vc][i],
+                receiver_channels_size_bytes[vc][i]);
+        }
+    }
+    TT_FATAL(end <= max_l1_loading_size, "Layout spills past the end of usable L1 ({:#x} > {:#x})", end, max_l1_loading_size);
+    channel_buffers_end_address = end;
+}
+
 RouterChannelLayout FabricStaticSizedChannelsAllocator::get_layout() const {
     RouterChannelLayout layout;
     for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
@@ -717,7 +765,7 @@ void FabricStaticSizedChannelsAllocator::configure_staged_buffer_slots(
     namespace sa = slot_allocator;
     static_assert(sa::NUM_VCS == builder_config::MAX_NUM_VCS);
     // VC0's worker-connected sender channel is its worker and its other senders forward; VC1's senders all forward;
-    // VC2's sender is its worker.
+    // VC2's sender is its worker, unless VC2 forwards.
     sa::RouterShape shape;
     shape.buffer_bytes = this->available_channel_buffering_space;
     shape.slot_bytes = this->channel_buffer_size_bytes;
@@ -728,7 +776,9 @@ void FabricStaticSizedChannelsAllocator::configure_staged_buffer_slots(
         vc0_senders - std::min<size_t>(vc0_senders, 1),
         num_used_receiver_channels_per_vc[0]};
     shape.vcs[1] = {0, num_used_sender_channels_per_vc[1], num_used_receiver_channels_per_vc[1]};
-    shape.vcs[2] = {num_used_sender_channels_per_vc[2], 0, num_used_receiver_channels_per_vc[2]};
+    const size_t vc2_senders = num_used_sender_channels_per_vc[2];
+    shape.vcs[2] = options_.vc2_forwards ? sa::RouterShape::Vc{0, vc2_senders, num_used_receiver_channels_per_vc[2]}
+                                         : sa::RouterShape::Vc{vc2_senders, 0, num_used_receiver_channels_per_vc[2]};
     // Bubble flow control runs on a ring or torus fabric's rings, on its VCs that have it; every router of the fabric
     // gets the same shape, whichever of its axes are rings.
     for (size_t vc = 0; vc < sa::NUM_VCS; ++vc) {

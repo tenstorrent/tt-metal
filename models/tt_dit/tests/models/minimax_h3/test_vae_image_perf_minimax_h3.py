@@ -51,7 +51,7 @@ def test_stitch_slowness(mesh_device):
     """Why is the host stitch 100x slower on decoded tiles than on random ones? Same tiles, three treatments."""
     vae, config = _vae(mesh_device)
     z = torch.randn(1, config.latent_channels, 1, 128, 128)
-    vae._ensure_loaded(vae.decoder, vae._decoder_subfolder())
+    vae.weight_loader(vae.decoder)
     units = vae._latent_tiles(z)
     decoded = list(vae._stream_decoder_units(units))
     (_, y_len, y_ov), (_, x_len, x_ov) = vae._decode_tile_grid(128, 128)
