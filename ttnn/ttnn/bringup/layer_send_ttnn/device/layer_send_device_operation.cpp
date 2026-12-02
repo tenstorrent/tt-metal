@@ -33,8 +33,10 @@ void check_counts(const SendPlan& p, size_t n_io, size_t n_values) {
             break;
         case SendKind::GLUED:
             TT_FATAL(
-                n_io == 2 + (2 * k.at(7)) && n_values == k.at(7) * (4 + (3 * k.at(9))),
-                "layer_send glued: io [region, rows, tails, rings], values (carries, ring pieces)");
+                n_io == 2 + (2 * k.at(7)) &&
+                    n_values == k.at(7) * (4 + (3 * k.at(9)) + (glued_chip_filter(p) ? 2 + k.at(9) : 0)),
+                "layer_send glued: io [region, rows, tails, rings], values (carries, ring pieces(, chip ranges, piece "
+                "owners))");
             break;
     }
 }

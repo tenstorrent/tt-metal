@@ -129,5 +129,5 @@ that use it. Its `CHANGELOG.md` has the source path and SHA and every change.
   (P1.8: the model classes' Python prepared routes are deleted with the prepared-program mechanism.)
 - `ttnn.bringup.chunk_program`, `chunk_program_plan` (chunk_program_ttnn): fork of the native ttnn.chunk_program (deepseek_v41_flash_d_p's per-chunk programs, NC.7) whose glued header derive and glued ids kernels take the segment cap as a plan option (up to 8 segments, a 192-byte header; default 6 / 128: the source's programs). PK8.1.
   Consider instead of: ttnn.chunk_program. -> chunk_program_ttnn/README.md
-- `ttnn.bringup.layer_send`, `layer_send_plan` (layer_send_ttnn): fork of the native ttnn.layer_send (deepseek_v41_flash_d_p's per-layer fabric sends, NC.3) whose glued window send takes 8 segments' tail tensors (S = 8; S <= 6: the source's program). PK8.1.
+- `ttnn.bringup.layer_send`, `layer_send_plan` (layer_send_ttnn): fork of the native ttnn.layer_send (deepseek_v41_flash_d_p's per-layer fabric sends, NC.3) whose glued window send takes 8 segments' tail tensors (S = 8; S <= 6: the source's program). PK8.1. Option chip_filter (PK8.2): a segment's carry copied only on the chips that read it.
   Consider instead of: ttnn.layer_send. -> layer_send_ttnn/README.md

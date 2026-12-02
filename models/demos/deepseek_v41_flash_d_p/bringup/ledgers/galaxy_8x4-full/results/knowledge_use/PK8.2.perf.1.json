@@ -1,0 +1,74 @@
+{
+ "used": [
+  {
+   "id": "K-83",
+   "how": "judged the 1M attention delta with the gather engine off as a second side and median of 3-5 profiled runs; attributed the attention section's 1M growth to concurrent decodes booked there (DS41-452)",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-353",
+   "how": "GluedSend's per-mode plan dict taken via __dict__.setdefault so an instance made before a reload still works",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the rt profiler's per-op rows (profiler.enable(rt=True, calls=True)) are unstable across runs of the same chunk: call counts and op names (bringup.X vs X) differ between runs, so per-op medians mix rows; sections are stable. Nanobind-only fork ops (layer_send, chunk_program, gather_engine) are not FastOperations and land in '(other)'",
+  "a native op whose runtime values are common to every chip (layer_send glued kind) makes every chip do every segment's per-chip work: check per-chip uniform op times against the work each chip needs"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding or inflated work added; the change removes copies (each chip copies only the carries / ring pieces it owns): op bench 0.228 -> 0.061 ms a call"
+  },
+  {
+   "id": "OV-111",
+   "answer": "done",
+   "evidence": "ttnn/ttnn/bringup/flat_routed_expert_ttnn/persist_l1.py: configure(small=False, sem_slots=48), no os.environ read; defaults unchanged (48 slots, L1); CHANGELOG entry"
+  },
+  {
+   "id": "OV-114",
+   "answer": "done",
+   "evidence": "the gate's walls unit runs LADDER_CASES=4x2k,4x1792s,8x1k; my A/B probe measured 4x2k and 8x1k at 131k / 524k / 1M (BREADCRUMBS PK8.2 table); no leakage sweep was changed by this step"
+  }
+ ],
+ "cited_only": [
+  "DS41-451",
+  "DS41-452"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "PK8.2",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-02T08:58:49",
+  "head": "21629ce0eda",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PK8.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PK8.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/PK8.2.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_glued_ops.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_pk82_seg_profile.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_glued.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/flat_routed_expert_ttnn/CHANGELOG.md",
+   "ttnn/ttnn/bringup/flat_routed_expert_ttnn/persist_l1.py",
+   "ttnn/ttnn/bringup/layer_send_ttnn/CHANGELOG.md",
+   "ttnn/ttnn/bringup/layer_send_ttnn/README.md",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/kernels/glued_ring.cpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/kernels/glued_send.cpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/layer_send_device_operation.cpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/layer_send_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/layer_send_program_factory.cpp"
+  ]
+ }
+}

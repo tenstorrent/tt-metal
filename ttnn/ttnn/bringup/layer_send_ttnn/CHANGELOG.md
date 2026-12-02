@@ -23,3 +23,15 @@ Mechanical fork changes (fork_op.py; by hand: the free functions moved from `nam
 - Why: OWNER 2026-12-01, 8 requests a packed chunk (8 x 1024 tokens on 4 chips each); the source hard-codes 6 segment slots (and a 128-byte header in the derive), which the model's own path may not edit (the source is outside the task's paths: forked, agent rule 6).
 - Needed by: deepseek_v41_flash_d_p PK8.1
 - Files: device/kernels/glued_send.cpp, device/layer_send_program_factory.cpp
+
+### Glued send: a segment's carry copied only on the chips that read it (PK8.2, option GLUED_CHIP_FILTER)
+- What: glued plan consts take an optional 11th value `chip_filter` (1 = on; absent / 0 = the program before). On: the
+  RISCV_0 kernel gets its chip-linear index (a plan-time arg after chip_id) and per segment slot a chip range
+  `[lo, hi]` (2 S per-call values after the ring pieces, so RISCV_1's value slots are unchanged); a chip outside a
+  segment's range skips that segment's 128-row carry copy (define GLUED_CHIP_FILTER). Values `[1, 0]` = no chip.
+- Why: deepseek_v41_flash_d_p PK8.2 (OWNER 2026-12-02): every chip copied every active segment's carry block (8 x
+  128 KiB a chip and layer at 8 x 1k, on the one send core), though a carry block is read only by the chips holding
+  its segment's first 128 rows (GluedGeo.region_lists); the copy grew with the segment count.
+- Needed by: deepseek_v41_flash_d_p PK8.2 (GLUED_CARRY_CHIPS)
+- Files: device/kernels/glued_send.cpp, device/layer_send_program_factory.cpp, device/layer_send_device_operation.cpp,
+  device/layer_send_device_operation_types.hpp

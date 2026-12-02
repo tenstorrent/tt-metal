@@ -72,6 +72,14 @@ def region_lists_ok(sp: int, tp: int) -> int:
         want = list(range(max(p - WINDOW + 1, segs[j].start - classes[j]), p + 1))
         got = [int(pos[q, int(x)]) for x in gl[q, i] if int(x) != SENTINEL]
         bad += int(got != want)
+    # PK8.2 (GLUED_CARRY_CHIPS): every carry-block read of chip q is a block whose chip range holds q
+    cc = g.carry_chips()
+    for q in range(n):
+        for x in gl[q].reshape(-1).tolist():
+            if x == SENTINEL or x < WINDOW + R:
+                continue
+            b = (x - WINDOW - R) // WINDOW
+            bad += int(cc[b] is None or not cc[b][0] <= q <= cc[b][1])
     return bad
 
 
@@ -161,7 +169,7 @@ def test_glued_ops(mesh_device):
     S = GLUED_SEGS
     snd = glued_send(mesh_device, R)
     rep = lambda t: _per_chip(mesh_device, t.expand(sp, tp, *t.shape).contiguous(), ttnn.bfloat16)  # noqa: E731
-    for it in range(2):
+    for it in range(3):  # (run 2, PK8.2: run 0's layout with GLUED_CARRY_CHIPS' chip ranges, the fork's chip filter)
         own = torch.randn(sp, tp, R, 512, generator=g).bfloat16()
         reg0 = torch.randn(sp, tp, 128 + R + 128 * S, 512, generator=g).bfloat16()
         tails = [torch.randn(128, 512, generator=g).bfloat16() for _ in range(S)]
@@ -171,11 +179,11 @@ def test_glued_ops(mesh_device):
         ring_t = [rep(t) for t in rings0]
         pieces = [[(32 * it, 64, 32)], [(R - 64, 160, 32), (0, 0, 32)], [], [(96, 128 - 32 * it, 64)], [], []]
         use_ring = [ring_t[0], ring_t[1], None, ring_t[3], ring_t[4], None]
-        if it == 0:  # (each active segment its own carry tensor, page 0, no rotation; segments 2 and 5 none)
+        if it in (0, 2):  # (each active segment its own carry tensor, page 0, no rotation; segments 2 and 5 none)
             tail_t = [rep(t) for t in tails]
             use_tail = [tail_t[0], tail_t[1], None, tail_t[3], tail_t[4], None]
             carries = [(0, 0), (0, 0), None, (0, 0), (0, 0), None]
-            carry = list(tails)
+            carry = list(tails[:6])  # (slots 6 / 7: below, at the run's rotation)
         else:  # (segments 0, 1 and 4 share one tensor of three 128-row slabs: bases / rotations, as the snapshot)
             shared = torch.cat([tails[0], tails[1], tails[4]], dim=0)
             sh_t = rep(shared)
@@ -192,7 +200,15 @@ def test_glued_ops(mesh_device):
             carries += [(0, 32 * it), (128, 0)]
             carry += [torch.roll(tails[6], -32 * it, 0), tails[7]]
             tail_t = tail_t + [t67]
-        snd(region, rows_t, use_tail, use_ring, pieces, carries)
+        chips = None
+        if it == 2:  # (per slot a chip range: one chip, a run, the whole mesh, none, the last chip; inactive slots too)
+            chips = [(0, 0), (1, min(3, n - 1)), (0, n - 1), (2, 5), None, None]
+            chips += [(n - 1, n - 1), (n // 2, n - 1)] if S > 6 else []
+            # (ring pieces with an owner chip: copied there only; slot 1's second piece and slot 4's: every chip)
+            pieces = [[(0, 64, 32, n - 1)], [(R - 64, 160, 32, 1), (0, 0, 32)], [], [(96, 64, 64, 2)], [], []]
+            if S > 6:
+                pieces += [[(R - 32, 64, 32, n - 1)], [(64, 96, 32, 0)]]
+        snd(region, rows_t, use_tail, use_ring, pieces, carries, chips=chips)
         greg = _host(region)
         grings = [_host(t) for t in ring_t]
         bad = 0
@@ -204,16 +220,23 @@ def test_glued_ops(mesh_device):
                 pr, pc = divmod(q - 1, tp)
                 want[:128] = own[pr, pc, R - 128 :]
             for s in range(S):
-                if carries[s] is not None:
+                on_chip = chips is None or (chips[s] is not None and chips[s][0] <= q <= chips[s][1])
+                if carries[s] is not None and on_chip:
                     want[128 + R + 128 * s : 128 + R + 128 * (s + 1)] = carry[s]
             ok = torch.equal(greg[q].reshape(-1, 512), want)
             for s in (0, 1, 3, 4) + ((6, 7) if S > 6 else ()):
                 wr = rings0[s].clone()
-                for s0, d0, m in pieces[s]:
-                    wr[d0 : d0 + m] = own[r, c, s0 : s0 + m]
+                for pc in pieces[s]:
+                    s0, d0, m = pc[:3]
+                    if chips is None or len(pc) < 4 or pc[3] == q:
+                        wr[d0 : d0 + m] = own[r, c, s0 : s0 + m]
                 ok = ok and torch.equal(grings[s][q].reshape(192, 512), wr)
+            if not ok:
+                g_ = greg[q].reshape(-1, 512)
+                rows_bad = (g_ != want).any(dim=1).nonzero().flatten().tolist()
+                print(f"  chip {q}: region rows differing {rows_bad[:8]}.. ({len(rows_bad)}), R {R}", flush=True)
             bad += int(not ok)
-        print(f"PB.7B GluedSend run {it}: {bad} chips differ", flush=True)
+        print(f"PB.7B GluedSend run {it}{' (chip filter)' if chips else ''}: {bad} chips differ", flush=True)
         assert bad == 0
         for t in [region, rows_t] + tail_t + ring_t:
             ttnn.deallocate(t)

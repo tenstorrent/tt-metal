@@ -8,6 +8,9 @@ Fork of the native `ttnn.layer_send` (ttnn/cpp/ttnn/operations/layer_send): deep
 
 ## Options
 - glued plan consts `[page, seg, nseg, window, batch, slot, q_rows, S, copy_batch, ring_pieces]` with S = 8 (PK8.1): the glued send kernel declares tail accessors t6 / t7 and reads 8 tail addresses (define GLUED_NS8). S <= 6: the source's program (6 tail slots).
+- glued plan const 11 `chip_filter` (PK8.2; absent or 0 = off, the program before): 1 = per segment slot a chip-linear
+  range `[lo, hi]` in the values (2 S after the ring pieces; `[1, 0]` = no chip): its carry block is copied only on the
+  chips in it (define GLUED_CHIP_FILTER). The caller passes the chips whose rows read the block.
 
 ## Measured
 not measured at op level; the model's walls / ladder at 8 segments: deepseek_v41_flash_d_p results/PK8.1_report.md.

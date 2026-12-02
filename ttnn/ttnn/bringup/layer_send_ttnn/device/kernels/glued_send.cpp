@@ -68,12 +68,22 @@ void kernel_main() {
     const uint32_t py = get_arg_val<uint32_t>(a++);
     const uint16_t mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(a++));
     const uint16_t chip_id = static_cast<uint16_t>(get_arg_val<uint32_t>(a++));
+#if GLUED_CHIP_FILTER
+    const uint32_t me = get_arg_val<uint32_t>(a++);  // this chip's chip-linear index (plan time)
+#endif
     uint32_t tail[NT];
     for (uint32_t t = 0; t < NT; ++t) {
         tail[t] = get_arg_val<uint32_t>(a++);
     }
     const size_t v = a;  // per segment: active, tail tensor, first page, rotation (per-run values)
     a += 4 * NS;
+#if GLUED_CHIP_FILTER
+    // PK8.2 (deepseek_v41_flash_d_p, option GLUED_CHIP_FILTER): per segment the chip-linear range [lo, hi] whose window
+    // rows read its carry block; a chip outside it skips the copy (its block is never read there). Absent: every chip
+    // copies every active segment's carry (the fork's behaviour before).
+    const size_t f = a;
+    a += 2 * NS;
+#endif
     const auto R = TensorAccessor(r_args, region, PAGE);
     const auto O = TensorAccessor(o_args, rows, PAGE);
     cb_reserve_back(0, 1);
@@ -120,11 +130,17 @@ void kernel_main() {
     (void)mesh_id;
     (void)chip_id;
 #endif
-    // every continuing segment's slot carry into its block (the same rows on every chip)
+    // every continuing segment's slot carry into its block (the same rows on every chip; GLUED_CHIP_FILTER: on the
+    // chips that read it)
     for (uint32_t s = 0; s < NS; ++s) {
         if (get_arg_val<uint32_t>(v + 4 * s) == 0) {
             continue;
         }
+#if GLUED_CHIP_FILTER
+        if (me < get_arg_val<uint32_t>(f + 2 * s) || me > get_arg_val<uint32_t>(f + 2 * s + 1)) {
+            continue;
+        }
+#endif
         const uint32_t t = get_arg_val<uint32_t>(v + 4 * s + 1);
         const uint32_t base = get_arg_val<uint32_t>(v + 4 * s + 2);
         const uint32_t rot = get_arg_val<uint32_t>(v + 4 * s + 3);

@@ -36,12 +36,25 @@ void kernel_main() {
     const auto O = TensorAccessor(o_args, rows, PAGE);
     const auto R = TensorAccessor(r_args, region, PAGE);
     const uint32_t buf = (get_write_ptr(1) + 63) & ~63u;
+#if GLUED_CHIP_FILTER
+    // PK8.2 (deepseek_v41_flash_d_p, option GLUED_CHIP_FILTER): each piece's owner chip (0xFFFFFFFF: every chip) after
+    // the pieces, this chip's index before them; a piece is copied on its owner only (the ring block it fills is read
+    // from its owner). Absent: every chip copies every piece (the fork's behaviour before).
+    const uint32_t me = get_arg_val<uint32_t>(2 + NS + (3 * RP * NS));
+    const uint32_t ow0 = 3 + NS + (3 * RP * NS);
+#endif
     copy_rows(O, R, buf, 0, W0, QR);     // the chip's own rows into the region
     for (uint32_t s = 0; s < NS; ++s) {  // every segment's ring pieces into its slot's ring (from this chip's rows)
         const auto G = TensorAccessor(g_args, get_arg_val<uint32_t>(2 + s), PAGE);
         for (uint32_t p = 0; p < RP; ++p) {
             const uint32_t x = 2 + NS + 3 * (s * RP + p);
             const uint32_t n = get_arg_val<uint32_t>(x + 2);
+#if GLUED_CHIP_FILTER
+            const uint32_t o = get_arg_val<uint32_t>(ow0 + (s * RP) + p);
+            if (o != 0xFFFFFFFFu && o != me) {
+                continue;
+            }
+#endif
             if (n) {
                 copy_rows(O, G, buf, get_arg_val<uint32_t>(x), get_arg_val<uint32_t>(x + 1), n);
             }

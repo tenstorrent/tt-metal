@@ -201,6 +201,16 @@ class GluedGeo:
         c = self.chip[q]
         return c[p] if p < len(c) else None
 
+    def carry_chips(self) -> list:
+        """PK8.2: per segment slot (its lane, GLUED_SEGS of them) the chip-linear range (lo, hi) whose rows read the
+        segment's carry block (region_lists: a row at segment offset d < 127 reads positions before the start; the
+        first min(rows, 128) rows' chips, a superset), None for a slot no segment holds."""
+        out = [None] * GLUED_SEGS
+        for r, o, k in zip(self.segs, self.off, self.rows):
+            if k > 0:
+                out[int(r.lane)] = (o // self.R, (o + min(k, WINDOW) - 1) // self.R)
+        return out
+
     def position(self, j: int, q: int, a: int) -> int:
         """The position of chip q's local row a, a row of segment j."""
         return int(self.segs[j].start) + q * self.R + a - self.off[j]
@@ -800,11 +810,17 @@ class GluedSend:
             md[rng] = p
         return md
 
-    def __call__(self, region, rows, tails: list, rings: list, pieces: list, carries: list, anchor=None) -> None:
+    def __call__(
+        self, region, rows, tails: list, rings: list, pieces: list, carries: list, anchor=None, chips=None
+    ) -> None:
         """region [1, 1, 128 + R + 128 GLUED_SEGS, 512] bf16 RM (the layer's glued region), rows [1, 1, R, 512] bf16 RM
         (each chip its own masked rows); per segment slot s < GLUED_SEGS: ``tails[s]`` the tensor its carry is read
         from (None: none), ``carries[s]`` (first page, rotation) or None (no carry: its block is not written),
-        ``rings[s]`` its slot's ring (None: a scratch), ``pieces[s]`` its ring pieces [(own row, ring row, rows)]."""
+        ``rings[s]`` its slot's ring (None: a scratch), ``pieces[s]`` its ring pieces [(own row, ring row, rows)].
+        ``chips`` (PK8.2, GLUED_CARRY_CHIPS=on): per slot the chip-linear range (lo, hi) whose rows read its carry
+        block (None: no chip); the carry is copied there only, and a ring piece with an owner chip (its 4th value, the
+        chip whose local rows it names: WindowRing.own) on that chip only (the fork's GLUED_CHIP_FILTER). None: every
+        carry and every piece on every chip."""
         S = GLUED_SEGS
         assert int(rows.shape[-2]) == self.q_rows and int(region.shape[-2]) == WINDOW + self.q_rows + S * WINDOW, (
             rows.shape,
@@ -851,13 +867,25 @@ class GluedSend:
             k += 1
         assert len(utails) == S, len(utails)
         io = [region, rows] + utails + rings
-        if self._nplan is None:  # (NC.3: ttnn.layer_send; P1.8: the Python prepared route is gone, ``_build`` kept)
+        filt = chips is not None
+        plans = self.__dict__.setdefault("_nplans", {})  # (PK8.2: one plan a mode; DS41-353: an older instance)
+        plan = plans.get(filt)
+        if plan is None:  # (NC.3: ttnn.layer_send; P1.8: the Python prepared route is gone, ``_build`` kept)
             from .window_send import K_GLUED, native_plan
 
             consts = [self.page, self.seg, self.nseg, WINDOW, self.batch, self.slot, self.q_rows, S]
-            consts += [self.COPY_BATCH, RING_PIECES]
-            self._nplan = native_plan(self.mesh, K_GLUED, self._hops, consts, [self._sem_addr])
-        ttnn.bringup.layer_send(io, self._nplan, self._values(S, carries, tsel, pieces))
+            consts += [self.COPY_BATCH, RING_PIECES] + ([1] if filt else [])
+            plan = plans[filt] = native_plan(self.mesh, K_GLUED, self._hops, consts, [self._sem_addr])
+        vals = self._values(S, carries, tsel, pieces)
+        if filt:  # (after the ring pieces: the fork's GLUED_CHIP_FILTER ranges, [1, 0] = no chip; each piece's owner)
+            for s in range(S):
+                c = chips[s] if s < len(chips) else None
+                vals += [1, 0] if c is None else [int(c[0]), int(c[1])]
+            for s in range(S):
+                ps = list(pieces[s]) if s < len(pieces) and pieces[s] else []
+                own = [int(p[3]) if len(p) > 3 and p[3] is not None else ALL_CHIPS for p in ps]
+                vals += own + [ALL_CHIPS] * (RING_PIECES - len(own))
+        ttnn.bringup.layer_send(io, plan, vals)
 
     @staticmethod
     def _values(S: int, carries: list, tsel: list, pieces: list) -> list:
@@ -873,12 +901,13 @@ class GluedSend:
             ps = list(pieces[s]) if s < len(pieces) and pieces[s] else []
             assert len(ps) <= RING_PIECES, ps
             v = []
-            for a, b, n in ps:
-                v += [int(a), int(b), int(n)]
+            for p in ps:  # ((own row, ring row, rows[, owner chip]): the owner rides in the chip filter's values)
+                v += [int(p[0]), int(p[1]), int(p[2])]
             vals += v + [0] * (3 * RING_PIECES - len(v))
         return vals
 
 
+ALL_CHIPS = 0xFFFFFFFF  # (GLUED_CHIP_FILTER: a ring piece copied on every chip)
 _GSENDS: dict = {}
 
 
@@ -1810,7 +1839,8 @@ class GluedCall(OneCall):
                 tails[s], carries[s] = carry, (0, 0)
                 temps.append(carry)
         anchor = next((r.state.window[i].snap.tensor for r in segs if r.state.window[i].snap is not None), None)
-        glued_send(self.model.mesh, gg.R)(region, orm, tails, rings, pieces, carries, anchor=anchor)
+        chips = gg.carry_chips() if settings.get("GLUED_CARRY_CHIPS") == "on" else None  # (PK8.2)
+        glued_send(self.model.mesh, gg.R)(region, orm, tails, rings, pieces, carries, anchor=anchor, chips=chips)
         dealloc(orm)
         for t in temps:
             dealloc(t)
@@ -1843,8 +1873,8 @@ class GluedCall(OneCall):
             _, a, b = ent[0]
             p0 = gg.position(j, q, a)  # (positions of local rows [a, b))
             x, y = max(lo, p0), min(hi, p0 + b - a)
-            if x < y:
-                pieces += cache.ring.plan(a + x - p0, x, y - x, end, q)
+            if x < y:  # (each piece with its owner chip q: GLUED_CARRY_CHIPS copies it there only, PK8.2)
+                pieces += [(*pc, q) for pc in cache.ring.plan(a + x - p0, x, y - x, end, q)]
             if pin:
                 cache._pin_put(own_rm, a, p0, b - a, end, q)
         cache._after_ring_write(end)

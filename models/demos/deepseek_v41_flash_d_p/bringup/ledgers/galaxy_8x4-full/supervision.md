@@ -1515,3 +1515,4 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - OPEN for the owner: push both branches (model_bringup local: 9bc9342fefc GS.1, 0b09a80c16f CL.1; batching all of the
   above); single-request host time (9-11 ms exposed a chunk, untouched since Phase 1) as a possible task.
 - Resident runner stopped cleanly before the reset.
+- 07:4x Owner silent on the reset: resumed PK8.2 without it (driver leak ~62 GiB, ~3 GiB a long run); I pause at an attempt / task boundary before ~75 GiB and ask for the reset. Resident runner restarted (ready).

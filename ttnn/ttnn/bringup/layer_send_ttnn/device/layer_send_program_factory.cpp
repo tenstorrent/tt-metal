@@ -425,8 +425,10 @@ ProgramDescriptor snapshot(
 }
 
 // ---------------------------------------------------------------------------------------------------- glued send
-// consts: [page, seg, nseg, window, batch, slot, q_rows, segs, copy_batch, ring_pieces]
+// consts: [page, seg, nseg, window, batch, slot, q_rows, segs, copy_batch, ring_pieces(, chip_filter)]
 // io: [region, rows, tail_0 .. tail_{S-1}, ring_0 .. ring_{S-1}]; values: 4 S carry values, 3 RP S ring pieces
+// (, chip_filter 1: 2 S chip ranges [lo, hi] a segment's carry is copied on, then RP S ring-piece owner chips
+// (0xFFFFFFFF: every chip); PK8.2)
 ProgramDescriptor glued(
     const SendPlan& p,
     const std::vector<Tensor>& io,
@@ -437,6 +439,7 @@ ProgramDescriptor glued(
     const auto& k = p.consts;
     const uint32_t page = k[0], window = k[3], batch = k[4], slot = k[5], q_rows = k[6], S = k[7];
     const uint32_t copy_batch = k[8], pieces = k[9];
+    const bool chip_filter = glued_chip_filter(p);
     const uint32_t n = p.rows * p.cols;
     const uint32_t r = q / p.cols, c = q % p.cols;
     const bool send = q < n - 1, recv = q > 0;
@@ -467,11 +470,19 @@ ProgramDescriptor glued(
     } else {
         a0.us({0, 0});
     }
+    if (chip_filter) {
+        a0.u(q);
+    }
     for (uint32_t s = 0; s < S; ++s) {
         a0.io_addr(2 + s);
     }
     for (uint32_t j = 0; j < 4 * S; ++j) {
         a0.value(j);
+    }
+    if (chip_filter) {  // (after the ring pieces in the values: RISCV_1's value slots unchanged)
+        for (uint32_t j = 0; j < 2 * S; ++j) {
+            a0.value((4 * S) + (3 * pieces * S) + j);
+        }
     }
     if (send) {
         const Hop& h = p.hops.at(q).at(0);
@@ -491,6 +502,9 @@ ProgramDescriptor glued(
         TT_FATAL(S == 8, "layer_send glued: {} segments (6 or 8 tail slots)", S);
         k0.defines.emplace_back("GLUED_NS8", "1");
     }
+    if (chip_filter) {  // PK8.2 option: a segment's carry copied only on the chips whose rows read it
+        k0.defines.emplace_back("GLUED_CHIP_FILTER", "1");
+    }
     k0.config = dm(DataMovementProcessor::RISCV_0, NOC::RISCV_0_default);
     a0.emit(k0);
     // RISCV_1: [rows, region, ring x S, (own row, ring row, rows) x RP x S]
@@ -503,10 +517,19 @@ ProgramDescriptor glued(
     for (uint32_t j = 0; j < 3 * pieces * S; ++j) {
         a1.value((4 * S) + j);
     }
+    if (chip_filter) {  // [this chip, owner a piece x RP S]
+        a1.u(q);
+        for (uint32_t j = 0; j < pieces * S; ++j) {
+            a1.value((4 * S) + (3 * pieces * S) + (2 * S) + j);
+        }
+    }
     KernelDescriptor k1;
     k1.kernel_source = kernel_path("glued_ring.cpp");
     k1.core_ranges = crs;
     k1.compile_time_args = ct1;
+    if (chip_filter) {
+        k1.defines.emplace_back("GLUED_CHIP_FILTER", "1");
+    }
     k1.config = dm(DataMovementProcessor::RISCV_1, NOC::RISCV_1_default);
     a1.emit(k1);
     prog.kernels.push_back(std::move(k0));

@@ -633,3 +633,12 @@ shapes, mesh, row-major y).
 - Files: persist_l1.py (moved), flat_expert.py (import), tests/cases.py, tests/test_flat_routed_expert_ttnn.py,
   tests/unit/test_max_y_writers.py, tests/weighted_case.py, tests/unit/test_hot_experts.py,
   tests/unit/test_with_program_patch.py, tests/unit/test_closeout_plans.py (deleted)
+
+### persist_l1: the mode an argument, no environment read (OV-111)
+- What: `persist_l1.configure(small=False, sem_slots=48)` sets where the persistent words live and the packed
+  semaphore pool's slots; `small()` / `SEM_SLOTS` read that, never `PERSIST_L1` / `PERSIST_L1_SEMS` from the
+  environment. Defaults unchanged (L1, 48 slots): no behaviour change for any caller (none sets either today).
+- Why: agent rule 10 (one place for switches; a fork takes behaviour as an op argument), overseer note OV-111 on
+  deepseek_v41_flash_d_p PK8.2.
+- Needed by: deepseek_v41_flash_d_p PK8.2 (settings lint)
+- Files: persist_l1.py

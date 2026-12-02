@@ -49,6 +49,13 @@ struct SendPlan {
     uint64_t hash = 0;
 };
 
+// PK8.2: the glued kind's optional 11th const (1 = each segment's carry copied only on its chip range and each ring
+// piece only on its owner chip; values carry 2 S chip ranges and RP S piece owners after the ring pieces). Absent or
+// 0: the program before (every chip copies every carry and every piece).
+inline bool glued_chip_filter(const SendPlan& p) {
+    return p.kind == SendKind::GLUED && p.consts.size() > 10 && p.consts[10] != 0;
+}
+
 struct LayerSendParams {
     std::shared_ptr<const SendPlan> plan;
     // Per-call values (never in the program key: written into the cached programs' runtime args on every call).

@@ -1637,6 +1637,20 @@ TABLE = {
         "GH.1's host-planned, host-launched pieces (GATHER_PLAN). Single requests: SINGLE_GATHER_ENGINE (GS.1). The "
         "same bytes at the same rows either way (data moves; only when and beside what)",
     ),
+    "GLUED_CARRY_CHIPS": Setting(
+        "on",
+        ("on", "off"),
+        "PK8.2 (OWNER 2026-12-02: the per-segment device cost of a packed chunk), read per call (CALL-TIME, "
+        "packed_common.switch / the settings snapshot): the glued window send (tt/packed_glued.GluedSend, "
+        "ttnn.bringup.layer_send's glued kind, one core a chip) copies a continuing segment's 128-row window carry into "
+        "its region block only on the chips whose rows read it (the chips holding the segment's first 128 rows: "
+        "GluedGeo.region_lists' carry reads), and each ring piece (a segment's last <= 192 rows into its window ring, "
+        "named by its chip's local rows) only on that chip (WindowRing.own: the block is read from its owner); the fork "
+        "option GLUED_CHIP_FILTER, the ranges and owners per-call values of the cached program. off = every chip copies "
+        "every active segment's carry and every segment's ring pieces (the path before: 8 x (128 + 192) KiB a chip and "
+        "layer at 8 x 1k on the send core). The same bytes in every block a window row or a ring read takes either way "
+        "(bit-identical outputs)",
+    ),
     "SINGLE_GATHER_MIN_CHUNK": Setting(
         8192,
         None,

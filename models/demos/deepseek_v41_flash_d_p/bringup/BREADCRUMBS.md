@@ -1783,3 +1783,54 @@
   484 segments vs alone: outputs 0 mismatches (max |diff| 0.0), served 0, acks 0, bystanders 0, fallback 0; builds
   after warm-up 0 in 183 serving calls; hide regions 221; sweep wall 1075 s (orders 48 chunks 459 s, fuzz 19 chunks 203 s).
 - Per-chunk values: none touched (test-only change).
+
+## PK8.2 (perf, attempt 1, 2026-12-02): the per-segment device cost of a packed chunk (8 x 1k toward 4 x 2k)
+- Expected per chunk (written after the attribution profile, before the change): the glued window send's per-segment
+  copies (attn_region: 3.06 ms 4 x 2k, 5.00 ms 8 x 1k at every rung) down to ~1.5-2 ms for both; device 8 x 1k
+  ~-3 ms, 4 x 2k ~-1 ms; host 0 (the same one call a layer, 48 more values). Snapshot / served writes / decodes: not
+  touched (below).
+- Attribution (tests/perf/test_pk82_seg_profile.py, median of 3-5 rt-profiled runs, one load, 21 layers): 8 x 1k - 4 x
+  2k at 131k: attn_region +1.94, ffn_residual +1.25 (the multi-segment snapshot send: each segment's 128-row served
+  snapshot to every chip's slab, a served-cache layout), compressor +0.89 (per-segment served writes: calls double,
+  update_padded_kv_cache 32 -> 64, ckv_bfp4_rows 12 -> 24), engram_rows +0.77 (the first engram wait's index-key
+  decodes, one a segment's history: 12 -> 24 calls), attention +0.6, indexer +0.2. At 1M attention +5.1..5.7 also with
+  PACKED_GATHER_ENGINE=off (DS41-452): the history decodes (unpack_fp8_rows ~7.5 ms in 24 calls) and packs run in
+  gather-hide regions beside sparse_sdpa and are booked there (K-83); their work is per history (8 x 1M vs 4 x 1M),
+  not the lanes. sparse_sdpa itself: one call a layer with 8 lane tensors for both layouts (lbufs padded to
+  GLUED_SEGS), per-chip time flat across chips.
+- The glued send (DS41-451): one program a chip, its values common to all chips. RISCV_0 copied every active
+  segment's 128-row carry into every chip's region; RISCV_1 copied every segment's ring pieces (its last <= 192 rows,
+  named by the OWNER chip's local rows) on every chip. Op bench (test_pk82_glued_send_bench, slowest chip a call):
+  pieces dominate, 0.033 ms + ~0.024 a segment slot; 8 carries + 8 pieces 0.228 ms. A carry-only filter (first try)
+  moved nothing in the model (3.18 ms = 3.18): the pieces were the cost.
+- Change: GLUED_CARRY_CHIPS (tt/settings.py, call-time, default on): GluedGeo.carry_chips() (a slot's chip range =
+  the chips of its first min(rows, 128) rows: every carry-block read of region_lists, checked on CPU for 8x4 / 4x4 /
+  2x4 / 2x2) and each ring piece's owner chip (the 4th value of _write_own_glued's pieces) ride as per-call values of
+  the layer_send fork's glued kind with plan const 11 = 1 (option GLUED_CHIP_FILTER: a chip copies a carry only in its
+  range and a piece only if it owns it). off = the plan without the const (the program before). Op bench: 8 + 8 0.228
+  -> 0.061 ms a call; test_glued_ops run 2 (ranges, owners, every-chip pieces): 0 chips differ.
+- Model, one load, switch off -> on (median of 10 walls; device: median of 3 rt-profiled runs):
+  | rung | 4x2k wall | 8x1k wall | 4x2k device | 8x1k device | 8x1k - 4x2k wall / device |
+  |---|---|---|---|---|---|
+  | 131072 | 100.3 -> 98.9 | 105.6 -> 102.9 | 89.73 -> 87.62 | 94.79 -> 91.13 | +5.3 / +5.1 -> +4.0 / +3.5 |
+  | 524288 | 110.2 -> 108.8 | 116.8 -> 114.0 | 104.23 -> 102.01 | 104.79 -> 101.19 | +6.6 / +0.6 -> +5.2 / -0.8 |
+  | 1024000 | 121.3 -> 121.4 | 134.5 -> 130.1 | 110.12 -> 108.59 | 121.67 -> 117.17 | +13.2 / +11.6 -> +8.7 / +8.6 |
+  attn_region 4x2k 3.06 -> 1.70-1.79, 8x1k 5.00 -> 1.75-1.80 ms. Bit-identical by construction (only blocks no window
+  row or ring read takes are left unwritten): checked by the fast tier / cross branch / determinism units.
+- Left (not in this step): the snapshot broadcast (+1.2 ms at 8: every chip's slab gets every segment's snapshot; a
+  served layout), the per-segment served writes and history packs (+0.9: one update_padded_kv_cache / ckv_bfp4_rows
+  a segment; a multi-target fork call would batch them), the decodes (per history: inherent at the same rows).
+- Per-chunk values this change touches (rule 20): the chip range of each segment slot and each ring piece's owner
+  chip, derived on the host from the chunk's segment layout (as the carry pages / rotations and ring pieces already
+  were) and written as runtime values of the cached layer_send program (never in its key: one plan a mode, built at
+  warm-up); no new program per layout (test_no_rebuild).
+- Core map: unchanged (the glued send: core (0, 0) a chip, RISCV_0 / RISCV_1 data movement; no matmul core).
+- OV-111: ttnn/ttnn/bringup/flat_routed_expert_ttnn/persist_l1.py takes `configure(small=False, sem_slots=48)`, no
+  environment read (defaults unchanged; no caller sets them).
+- Re-run: `gate PK8.2 --spec .../galaxy_8x4-full/spec.yaml --check`; attribution / A/B: `<the gate's packed switches>
+  PK82_POS=131072,524288,1024000 PK82_SIDES=off:GLUED_CARRY_CHIPS=off,on:GLUED_CARRY_CHIPS=on scripts/run_safe_pytest.sh
+  --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_pk82_seg_profile.py`; op level:
+  `BRINGUP_CHUNK=8192 ... tests/packed/test_glued_ops.py` and `test_pk82_seg_profile.py::test_pk82_glued_send_bench`.
+- Gotcha: bringup/hooks.py (batch_call_settings / batch_call_apply) is outside this task's paths, so GLUED_CARRY_CHIPS
+  is not listed there: tests switch it with packed_common.switch (snapshot too); an A/B by environment needs the
+  orchestrator to treat it as load-time or the hook list extended.
