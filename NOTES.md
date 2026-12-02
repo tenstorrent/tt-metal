@@ -22,7 +22,7 @@ Next: read records (pattern_ran, ring_matmul_lofi, noise_sha256, warnings), look
 ttp notify per job what is ruled out; then fix (policy table) + test in test_sol_schedule_minimax_h3.py,
 checks, device run of arm a on the fix head (prep1131.sh <sha>; T1131_SHA=<sha> chain), land, notes.
 
-## State at 00:05 PST 12-02 (run 4109)
+## State at 23:48 PST 12-01 (run 4109)
 
 - Update of 23:37 PST 12-01 acted on. Step 1b done: the seed 44 ltx-rt clip ran full attention by `H3_SOL_DENSE_JOB=1`
   (pattern dddd) with the LoFi ring matmuls on, H3_SOL_ATTN unset: `/home/smarton/fasth3/data/t1109/out/lx/lx-f4-d-s44.json`
@@ -48,4 +48,4 @@ checks, device run of arm a on the fix head (prep1131.sh <sha>; T1131_SHA=<sha> 
   text length instead. HyperFlow's entries untouched. Then prep1131.sh <fix sha>, one default-path job (arm a) on that head,
   ttp checks --target origin/ltx-rt, ponytail lane, land from a -land branch with ttp push --detach.
 - tt-project/t1131 scripts are committed in the root (364c23f6a539); the chains' state and log files get committed when they end.
-- Obligations o408 and o413: progress recorded 23:51 PST and 00:05 PST; receipt once the fix is landed and checked.
+- Obligations o408 and o413: progress recorded about 23:35 PST and 23:50 PST 12-01; receipt once the fix is landed and checked.
