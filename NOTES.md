@@ -13,7 +13,19 @@ message id 2382: memory file preference-model-accuracy-method-standing-user-msg-
   clips/; TABLE.txt and pairs/ still to write).
 - Ledger: blx04 changes #6919 (data folder), #6920 (result folder).
 
-## Live jobs (09:08 PST 12-02)
+## Live jobs (09:50 PST 12-02)
+- Run 4209 (09:43-09:55 PST): tw-lxd is blx04 job 209 (submitted 09:10 PST; queued, place 8 at 09:46 PST behind
+  200, 201, 203, 204, 205, 206, 207, 208; expected to end 10:45-11:10 PST, 11:40 PST at the latest). The chain is
+  alive (twins1124.sh pid 4104209, chain1124.sh tw-lxd pid 4146659). post1124 (ttp detach, run 4209, pid 3919724;
+  tt-project/t1124/post1124.sh, root commit 963e15db616e) waits for the chain's rc file
+  (state/runs/4128/twins1124b.rc), then runs look1124.py on out/lx.d/lx.d-c4-s42.json and lx.d-ex4-s44.json
+  (rows lx.d-c4-s42, lx.d-ex4-s44 in look2/look1124.jsonl) and sheet1124.py for rows r3-lightx2v-c4 and
+  r3b-lightx2v-ex4; log and rc: state/runs/4209/post1124.log, .rc. wait.list now names only that rc file.
+  Progress recorded on o410, o413, o440, o408, o379 at 09:48 PST. Coordinator update 09:45 PST: task 1135's review
+  passed (the bf16 merge is cleared for both adapters); "the 158 against 97 sharpness gap at frame 120 stays yours"
+  (main, 1344x768, ex4 seed 44, LightX2V over HyperFlow): not settled by the 448x256 references (DIFF.txt: the
+  authors' LightX2V clip draws colour blobs there); say so in the final hand-off as open, with what would settle it
+  (an authors' reference at a size where LightX2V draws no blobs: hours of CPU, not started, no order for it).
 - All four CPU references are done (ref-r1, ref-r3, ref-ex4-lx, ref-ex4-hf): nothing of ours runs on the CPU.
   The 02:32 PST out-of-memory kill and refrun.sh's guards are in git history (f11bcff0f410). tt-buddy note
   6872a2f759f01f58: blx04's broker may power-cycle the host even while CPU-only jobs run, so a CPU reference keeps
@@ -188,8 +200,8 @@ Rows are appended to look2/look1124.jsonl. Each reading goes to the user by `ttp
 0. Every reading from here on in the method's forms (look1124.py prints them; give --picture for ex4), each number
    quoted only after its difference stills or crops were read.
 1. Done (run 4184): main's HyperFlow start-frame twin and the four-version sheet row r1b-hyperflow-ex4.
-2. Done (run 4198): tw-lxs read (above). Now tw-lxd's end wakes the run (wait.list's job: line on tw-lxd.state;
-   with no job id in the state file the check keeps the wait). If it failed: quote its last 20 log lines and first
+2. Done (run 4198): tw-lxs read (above). Now post1124's rc file wakes the run (wait.list): read
+   state/runs/4209/post1124.log first (rc 3: no lx.d clip; rc 1: a reading failed, rerun that one command by hand). If it failed: quote its last 20 log lines and first
    error line before naming a cause. tw-lxd (LightX2V on ltx-rt 3159993419c8, everything switched back; clips under
    out/lx.d/, with .fwd.pt per forward): look1124.py (--picture for ex4), sheet1124.py r3-lightx2v-c4
    r3b-lightx2v-ex4, stills, state per forward against ref-r3 and ref-ex4-lx as for lx.e, a DIFF.txt paragraph,
@@ -199,6 +211,6 @@ Rows are appended to look2/look1124.jsonl. Each reading goes to the user by `ttp
 3. Fix cell: only if the twins differ from the references beyond what task 1129 landed (81d383b479ef). Task 1136 owns
    the port bisect and the darkening fix; task 1135 owns the bf16 adapter-merge CPU check. If nothing differs: hand
    off done, no_push (notes and drivers only), conclusion line "our loop equals the authors'; Sol-Attn made it soft".
-4. Each hand-off: rewrite wait.list (now `job:<...>/tw-lxd.state`; always the chain's rc);
+4. Each hand-off: rewrite wait.list (now state/runs/4209/post1124.rc only);
    a notify is sent only when the run ends; a notify over 2000 characters is cut after a sentence (the rest is in
    the run's notify file): put the finding first and count the characters before sending, not in the same command.
