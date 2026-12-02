@@ -58,5 +58,22 @@ class TestLoadArgs(unittest.TestCase):
         self.assertIsNone(pl.plaus("x", 1000.0))
 
 
+class TestVerdictCalls(unittest.TestCase):
+    def test_every_verdict_helper_the_pinpoint_calls_exists(self):
+        import re
+
+        src = Path(np_.__file__).read_text()
+        missing = sorted({n for n in re.findall(r"\bpv\.(\w+)", src) if not hasattr(pv, n)})
+        self.assertEqual(missing, [])
+
+    def test_a_chip_with_no_finding_is_not_isolated(self):
+        self.assertFalse(pv.isolated({}))
+        self.assertFalse(pv.isolated(None))
+
+    def test_dram_bad_checks_with_no_named_part_want_the_clock_split(self):
+        self.assertTrue(pv.wants_clock({"mm_dram": {"bad_checks": ["x"]}}))
+        self.assertFalse(pv.wants_clock({"mm_dram": {"bad_checks": []}}))
+
+
 if __name__ == "__main__":
     unittest.main()
