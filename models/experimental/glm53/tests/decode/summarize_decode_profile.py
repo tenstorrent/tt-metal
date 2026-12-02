@@ -75,6 +75,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("csv", nargs="?", type=Path)
     ap.add_argument("--device", type=int)
+    ap.add_argument("--show-layers", default="0", help="layers whose ops to list: comma list or all")
     args = ap.parse_args()
     path = args.csv or latest_report()
     cols = ["OP CODE", "DEVICE ID", "ATTRIBUTES", "DEVICE FW START CYCLE", KERNEL, "CORE COUNT"]
@@ -130,8 +131,9 @@ def main():
     for op, r in by.iterrows():
         print(f"  {op.replace('DeviceOperation', ''):40s} {r['us']:9.1f} us  {r['count']:4.0f} ops  {r['share']:5.1f}%")
 
-    show = g[(g["layer"] < 0) | (g["layer"] == 0)]
-    print("\nevery op of the embedding, layer 0 (layers 1+ repeat it) and the head, in order [us]:")
+    wanted = set(g["layer"]) if args.show_layers == "all" else {int(v) for v in args.show_layers.split(",")}
+    show = g[(g["layer"] < 0) | g["layer"].isin(wanted)]
+    print(f"\nevery op of layers {sorted(l for l in wanted if l >= 0)} (and any embedding / head), in order [us]:")
     cur = None
     for s, r in show.iterrows():
         if r["where"] != cur:

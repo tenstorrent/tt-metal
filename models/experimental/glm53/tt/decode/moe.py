@@ -47,6 +47,11 @@ if FUSED_EXPERTS:
 FUSED_RANK_ON_DEVICE = os.environ.get("GLM_PP_FUSED_RANK", "op") == "op"  # else: ids from ttnn.topk (fp32)
 FUSED_K_SHARDS = 2  # gate/up K pieces per column shard (see FusedExperts)
 FUSED_EXPERT_CHUNK = 32  # experts per gate/up interleave pass at build time (bounds the transient copy)
+# GLM_FUSED_SHARED=1: the shared expert inside fused_experts (Wormhole's serial path runs it as one more expert at
+# weight 1), from a bfloat4_b copy in the routed experts' layout: ~45-49 us per MoE layer faster, but bf4 storage of
+# the shared expert drops the MoE output to PCC ~0.992 vs the bf8 one (test_decoder_layer's MoE bound fails), so the
+# default keeps it a separate bf8 TP MLP added after the op.
+FUSED_SHARED = os.environ.get("GLM_FUSED_SHARED", "0") not in ("0", "", "false")
 
 
 def _nd_dram(rows: int, cols: int, shard_width: int, banks: int) -> ttnn.MemoryConfig:
@@ -63,6 +68,21 @@ def _nd_dram(rows: int, cols: int, shard_width: int, banks: int) -> ttnn.MemoryC
             shard_distribution_strategy=ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D,
         ),
     )
+
+
+def _fused_expert_layout(gate_up: ttnn.Tensor, down: ttnn.Tensor, s: int, D: int, gu_nd, dn_nd):
+    """One expert's [D, 2 s] ([gate | up]) and [s, D] weights in fused_experts' layout: gate and up interleaved one
+    32-column tile at a time, then ND-sharded (``gu_nd`` / ``dn_nd``)."""
+    cols = []
+    for t in range(s // TILE):
+        for base in (0, s):
+            cols.append(ttnn.slice(gate_up, (0, base + t * TILE), (D, base + (t + 1) * TILE)))
+    il = ttnn.concat(cols, dim=1)
+    for c in cols:
+        ttnn.deallocate(c)
+    gu = ttnn.to_memory_config(il, gu_nd)
+    ttnn.deallocate(il)
+    return gu, ttnn.to_memory_config(down, dn_nd)
 
 
 class FusedExperts:
@@ -83,6 +103,8 @@ class FusedExperts:
         k_shards = int(os.environ.get("GLM_FE_KSHARDS", FUSED_K_SHARDS))
         gu_nd = _nd_dram(D // k_shards, 2 * s, 2 * TILE, banks)
         dn_nd = _nd_dram(s, D, 2 * TILE, banks)
+        self._nd = (s, D, gu_nd, dn_nd)
+        self.shared_gate_up = self.shared_down = None
         tiles = s // TILE
         self.gate_up, self.down = [], []
         for e0 in range(0, E, FUSED_EXPERT_CHUNK):
@@ -104,19 +126,28 @@ class FusedExperts:
                 ttnn.deallocate(d)
             ttnn.deallocate(il)
 
+    def add_shared(self, gate_up: ttnn.Tensor, down: ttnn.Tensor) -> None:
+        """The shared expert's per-chip slice ([D, 2 s] [gate | up], [s, D], bfloat4_b like the routed experts) in the
+        routed layout, for fused_experts' shared_* arguments."""
+        s, D, gu_nd, dn_nd = self._nd
+        g = ttnn.reshape(gate_up, (D, 2 * s))
+        d = ttnn.reshape(down, (s, D))
+        self.shared_gate_up, self.shared_down = _fused_expert_layout(g, d, s, D, gu_nd, dn_nd)
+
 
 def _relayout_experts(ctx: TPContext, ep: ttnn.Tensor, pieces) -> ttnn.Tensor:
     """Expert-parallel -> expert-sliced, on the device: ``ep`` [1, E / tp, A, B] holds whole experts per chip;
     ``pieces(q)`` cuts this chip's experts down to chip ``q``'s slice. Each slice is gathered over the row (bf4 tiles
-    move unchanged, so the values are exact) and chip ``q`` keeps its own -> [1, E, a, b] per chip, host-staged."""
+    move unchanged, so the values are exact) and chip ``q`` keeps its own -> [1, E, a, b] per chip, host-staged.
+    The gather runs along the stage's TP axis (a 1 x tp row or a tp x 1 column)."""
     shards = []
     for q in range(ctx.tp):
         piece = pieces(ep, q)
-        g = ttnn.all_gather(piece, dim=1, cluster_axis=1, topology=ttnn.Topology.Linear)
+        g = ttnn.all_gather(piece, dim=1, cluster_axis=ctx.axis, topology=ttnn.Topology.Linear)
         ttnn.deallocate(piece)
         shards.append(ttnn.from_device(ttnn.get_device_tensors(g)[q]))
         ttnn.deallocate(g)
-    return ttnn.from_host_shards(shards, ttnn.MeshShape(1, ctx.tp))
+    return ttnn.from_host_shards(shards, ttnn.MeshShape(*tuple(ctx.device.shape)))  # the stage's row or column
 
 
 class GLM53MoE:
@@ -176,6 +207,21 @@ class GLM53MoE:
         self.fused = (
             FusedExperts(ctx, self.gate_up, self.down, self.E, self.inter, self.hidden) if FUSED_EXPERTS else None
         )
+        if self.fused is not None and FUSED_SHARED:
+            from models.experimental.glm53.tt.decode.mlp import _gate_up_tp
+
+            pre = "mlp.shared_experts"
+            sgu = load(
+                "shared.gate_up_bf4",
+                lambda: _gate_up_tp(src[f"{pre}.gate_proj.weight"], src[f"{pre}.up_proj.weight"], tp),
+                dtype=ttnn.bfloat4_b,
+                shard_dim=-1,
+            )  # [D, 2 I / tp] per chip, [gate_c | up_c]
+            sdn = load("shared.down_bf4", lambda: src[f"{pre}.down_proj.weight"].t(), dtype=ttnn.bfloat4_b, shard_dim=0)
+            assert sgu.shape[-1] == 2 * self.inter, "the fused shared expert needs the routed experts' intermediate"
+            self.fused.add_shared(sgu, sdn)
+            ttnn.deallocate(sgu)
+            ttnn.deallocate(sdn)
         if self.fused is not None and not FUSED_KEEP_SPARSE:
             ttnn.deallocate(self.gate_up)
             ttnn.deallocate(self.down)  # down_flat is a view of it
@@ -247,6 +293,16 @@ class GLM53MoE:
             _, ids = ttnn.topk(choice, k=self.top_k, dim=-1, largest=True, sorted=True)
             ids = ttnn.slice(ids, (0, 0, 0, 0), (1, 1, n, self.top_k))
             kw["routing_indices"] = ids if ids.dtype == ttnn.uint16 else ttnn.typecast(ids, ttnn.uint16)
+        fused_shared = self.fused.shared_gate_up is not None
+        shared_kw = (
+            dict(
+                shared_gate_up_weights=self.fused.shared_gate_up,
+                shared_down_weights=self.fused.shared_down,
+                shared_swiglu_limit=self.limit,
+            )
+            if fused_shared
+            else {}
+        )
         routed = ttnn.experimental.deepseek.moe.fused_experts(
             x0,
             gate_up_weights=self.fused.gate_up,
@@ -260,11 +316,15 @@ class GLM53MoE:
             routing_scores=weights,
             memory_config=DRAM,
             **kw,
+            **shared_kw,
         )
         routed = ttnn.reshape(routed, (1, 1, n, D))
         if routed.layout != ttnn.TILE_LAYOUT:
             routed = ttnn.to_layout(routed, ttnn.TILE_LAYOUT, memory_config=DRAM)
         if n > 1:
             routed = pad_rows32(routed)
-        y = ttnn.add(self.shared.decode_partial(x), routed)  # row 0 real (n = 1: the routed row broadcasts)
+        if fused_shared:
+            y = routed  # the op added the shared expert (weight 1) itself
+        else:
+            y = ttnn.add(self.shared.decode_partial(x), routed)  # row 0 real (n = 1: the routed row broadcasts)
         return ctx.all_reduce(y) if reduce else y

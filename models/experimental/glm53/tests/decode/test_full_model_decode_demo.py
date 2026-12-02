@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """GLM-5.3 pipeline-parallel traced decode demo (after deepseek_v41_flash's ``test_full_model_decode_demo``).
 
-Builds ``GLM53_DECODE_LAYERS`` decoder layers (default 12) at ``GLM53_LAYERS_PER_STAGE`` per ``1 x 4`` stage
-(default 6: two stages, rows 0 and 1 of the 8 x 4 Galaxy), with the embedding on the first stage and the final norm /
-LM head on the last, then:
+Builds ``GLM53_DECODE_LAYERS`` decoder layers (default 12) at ``GLM53_LAYERS_PER_STAGE`` per stage, with the embedding
+on the first stage and the final norm / LM head on the last. ``GLM53_TP`` picks the stages: 4 (default) -- ``1 x 4``
+rows of the 8 x 4 Galaxy, 6 layers per stage by default (two stages); 8 -- ``8 x 1`` columns, 12 layers per stage by
+default (one stage). Then:
 
 * compiles and captures each stage's traces (``GLM53TracedDecoder``: eager warm-up at scratch cache rows);
 * "prefills" a chat prompt by replaying the decode step once per prompt token (as the V4.1 demo does);
@@ -38,8 +39,10 @@ from models.experimental.glm53.tt.decode.model import GLM53DecodeStage, GLM53Tra
 
 pytestmark = CHECKPOINT_SKIP
 
+TP = int(os.environ.get("GLM53_TP", 4))
+assert TP in (4, 8), "GLM53_TP: 4 (1 x 4 row stages) or 8 (8 x 1 column stages)"
 N_LAYERS = int(os.environ.get("GLM53_DECODE_LAYERS", 12))
-PER_STAGE = int(os.environ.get("GLM53_LAYERS_PER_STAGE", 6))
+PER_STAGE = int(os.environ.get("GLM53_LAYERS_PER_STAGE", 6 if TP == 4 else 12))
 MAX_NEW = int(os.environ.get("GLM53_MAX_NEW_TOKENS", 128))
 MAX_SEQ = int(os.environ.get("GLM53_MAX_SEQ", 4096))
 AHEAD = int(os.environ.get("GLM53_AHEAD", 32))
@@ -47,11 +50,12 @@ PROMPT = "Write a short paragraph explaining why the sky is blue, for a curious 
 
 
 @pytest.mark.timeout(int(os.environ.get("GLM53_DEMO_TIMEOUT", 3 * 3600)))  # first runs convert weights for minutes
-def test_full_model_decode_demo(stages) -> None:
+def test_full_model_decode_demo(request) -> None:
     from models.experimental.glm53.reference.checkpoint import shard_headers
     from models.experimental.glm53.tt.tokenizer_chat import load_tokenizer
     from models.experimental.glm53.tt.weights import LayerSource, ModelSource
 
+    stages = request.getfixturevalue("stages" if TP == 4 else "column_stages")
     cfg = Glm53Config.from_json(SNAPSHOT)
     n_stages = -(-N_LAYERS // PER_STAGE)
     assert n_stages <= len(stages), f"{N_LAYERS} layers at {PER_STAGE} per stage need {n_stages} stages"
@@ -107,7 +111,7 @@ def test_full_model_decode_demo(stages) -> None:
             if ahead == AHEAD:
                 logger.info(f"GENERATED ({N_LAYERS} of {cfg.num_hidden_layers} layers): {tok.decode([first] + gen)!r}")
         logger.info(
-            f"SUMMARY: {N_LAYERS} layers, {n_stages} stages x {PER_STAGE}: {results[AHEAD][0]:.2f} tok/s "
+            f"SUMMARY: TP{TP}, {N_LAYERS} layers, {n_stages} stages x {PER_STAGE}: {results[AHEAD][0]:.2f} tok/s "
             f"({results[AHEAD][1]:.2f} ms/token) with {AHEAD} ahead vs {results[1][0]:.2f} tok/s one at a time"
         )
     finally:

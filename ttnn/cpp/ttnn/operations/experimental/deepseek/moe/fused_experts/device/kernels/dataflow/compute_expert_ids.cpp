@@ -194,6 +194,15 @@ FORCE_INLINE uint32_t f32_to_bf16_bits(float v) {
 void kernel_main() {
     constexpr uint32_t num_weights = get_compile_time_arg_val(0);
     constexpr uint32_t num_active = get_compile_time_arg_val(1);
+    // FE_SHARED_SLOT (serial path with a shared expert): the always-active shared expert runs as one more expert, id
+    // num_weights (its addresses follow the routed experts' in the address tables), in the last of the num_active
+    // slots at weight 1 for every row; the routed union gets the slots before it.
+#if defined(FE_SHARED_SLOT)
+    constexpr uint32_t kSharedSlot = 1u;
+#else
+    constexpr uint32_t kSharedSlot = 0u;
+#endif
+    constexpr uint32_t num_routed_slots = num_active - kSharedSlot;
     constexpr uint32_t sentinel = get_compile_time_arg_val(2);
     constexpr uint32_t cb_routing_id = get_compile_time_arg_val(3);
     constexpr uint32_t cb_bcast_id = get_compile_time_arg_val(4);
@@ -266,8 +275,14 @@ void kernel_main() {
     // The gate_up then down weight base addresses (one per expert) follow the accessor args
     // in the compile-time args, indexed by the runtime-selected expert id.
     constexpr uint32_t kGateUpAddrBase = down_args.next_compile_time_args_offset();
-    constexpr uint32_t kDownAddrBase = kGateUpAddrBase + num_weights;
-    constexpr uint32_t kSharedCtBase = kDownAddrBase + num_weights;
+#if defined(FE_SHARED_SLOT)
+    // The shared expert's gate_up / down addresses follow the routed experts' in each table (id num_weights).
+    constexpr uint32_t kAddrSlots = num_weights + 1u;
+#else
+    constexpr uint32_t kAddrSlots = num_weights;
+#endif
+    constexpr uint32_t kDownAddrBase = kGateUpAddrBase + kAddrSlots;
+    constexpr uint32_t kSharedCtBase = kDownAddrBase + kAddrSlots;
     constexpr auto shared_gate_up_args = TensorAccessorArgs<kSharedCtBase + kSharedExpertCtArgs>();
     constexpr auto shared_down_args = TensorAccessorArgs<shared_gate_up_args.next_compile_time_args_offset()>();
     constexpr uint32_t gate_up_k_shards = get_compile_time_arg_val(shared_down_args.next_compile_time_args_offset());
@@ -682,7 +697,7 @@ void kernel_main() {
                         // A union larger than the caller's bound overflows the fetch loop, which only runs
                         // [0, num_active). Drop the surplus rather than writing past it; an under-sized
                         // num_experts is the caller's error, and it costs those experts' contributions.
-                        if (n < num_active) {
+                        if (n < num_routed_slots) {
                             ids[n] = e;
                             rank[e] = static_cast<uint16_t>(n);
                         } else {
@@ -754,8 +769,16 @@ void kernel_main() {
             // name expert 0 (a valid weight address, so the fetch cannot run off the compile-time address
             // table) with an all-zero weight column, contributing nothing to any token. They do cost one
             // redundant weight fetch each, so passing the exact union size is still the fast path.
-            for (uint32_t i = n; i < num_active; ++i) {
+            for (uint32_t i = n; i < num_routed_slots; ++i) {
                 ids[i] = 0;  // the weight region for these slots was zeroed above
+            }
+            if constexpr (kSharedSlot != 0u) {
+                // The shared expert: the last slot, weight exactly 1 for every row (not renormalized or scaled).
+                ids[num_routed_slots] = num_weights;
+                const uint32_t one = f32_to_bf16_bits(1.0f);
+                for (uint32_t b = 0; b < batch; ++b) {
+                    ids[num_weights + num_routed_slots * batch + b] = one;
+                }
             }
 #if !defined(FE_PERSISTENT)
             // The persistent op's readers take only the num_active hits, their weights and their addresses, so it skips

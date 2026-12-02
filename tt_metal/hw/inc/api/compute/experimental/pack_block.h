@@ -8,13 +8,13 @@
 
 #include "api/compute/common_globals.h"
 
-#if defined(TRISC_PACK) && (defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR))
+#if defined(TRISC_PACK) && (defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR) || defined(ARCH_WORMHOLE))
 #include "experimental/llk_pack_block_api.h"
 #endif
 
 namespace ckernel {
 
-#if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR) || defined(ARCH_WORMHOLE)
 
 // clang-format off
 /**

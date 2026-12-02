@@ -133,8 +133,14 @@ void kernel_main() {
     // The gate_up then down weight base addresses (one per expert) follow the accessor args
     // in the compile-time args, indexed by the runtime-selected expert id.
     constexpr uint32_t kGateUpAddrBase = down_args.next_compile_time_args_offset();
-    constexpr uint32_t kDownAddrBase = kGateUpAddrBase + num_weights;
-    constexpr uint32_t kSharedCtBase = kDownAddrBase + num_weights;
+#if defined(FE_SHARED_SLOT)
+    // The shared expert's gate_up / down addresses follow the routed experts' in each table (id num_weights).
+    constexpr uint32_t kAddrSlots = num_weights + 1u;
+#else
+    constexpr uint32_t kAddrSlots = num_weights;
+#endif
+    constexpr uint32_t kDownAddrBase = kGateUpAddrBase + kAddrSlots;
+    constexpr uint32_t kSharedCtBase = kDownAddrBase + kAddrSlots;
     constexpr auto shared_gate_up_args = TensorAccessorArgs<kSharedCtBase + kSharedExpertCtArgs>();
     constexpr auto shared_down_args = TensorAccessorArgs<shared_gate_up_args.next_compile_time_args_offset()>();
     constexpr uint32_t gate_up_k_shards = get_compile_time_arg_val(shared_down_args.next_compile_time_args_offset());

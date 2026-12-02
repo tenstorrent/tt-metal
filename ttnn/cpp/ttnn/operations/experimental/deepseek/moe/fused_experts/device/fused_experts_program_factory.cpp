@@ -190,7 +190,7 @@ ProgramDescriptor build_program_descriptor(
 
     const auto grid = device->compute_with_storage_grid_size();
     const uint32_t num_weights = static_cast<uint32_t>(tensor_args.gate_up_weights.size());
-    const uint32_t num_active = operation_attributes.num_experts;
+    const uint32_t num_routed = operation_attributes.num_experts;
     const uint32_t num_weight_shards =
         static_cast<uint32_t>(input_tensor.logical_shape()[-1]) / (kOutTilesPerCore * tt::constants::TILE_WIDTH);
     constexpr uint32_t kParallelGridX = kParallelExperts * 2u;
@@ -208,8 +208,8 @@ ProgramDescriptor build_program_descriptor(
     // The persistent op's several-row requests run the union of the rows' selections, up to rows * top_k experts,
     // over the same 6 groups (kMaxGroupExperts): num_active is that bound, a multiple of 6.
     const bool want_parallel =
-        num_active == kParallelExperts || (persistent != nullptr && num_active % kParallelExperts == 0 &&
-                                           num_active / kParallelExperts <= kMaxGroupExperts);
+        num_routed == kParallelExperts || (persistent != nullptr && num_routed % kParallelExperts == 0 &&
+                                           num_routed / kParallelExperts <= kMaxGroupExperts);
     const bool have_parallel_grid = grid.x >= kParallelGridX && grid.y >= parallel_grid_y;
     if (want_parallel && !have_parallel_grid) {
         log_warning(
@@ -223,6 +223,12 @@ ProgramDescriptor build_program_descriptor(
             kGridY);
     }
     const bool parallel_experts = want_parallel && have_parallel_grid;
+    // A shared expert off the 6-expert path runs as one more serial expert (FE_SHARED_SLOT): the last of num_active
+    // slots, at weight 1, its weights laid out exactly as the routed experts' (validated) and appended to the address
+    // tables as expert id num_weights.
+    const bool shared_given = tensor_args.shared_gate_up_weights.has_value();
+    const bool shared_slot = shared_given && !parallel_experts;
+    const uint32_t num_active = num_routed + (shared_slot ? 1u : 0u);
     const uint32_t GRID_X = parallel_experts ? kParallelGridX : serial_grid_x;
     const uint32_t GRID_Y = parallel_experts ? parallel_grid_y : kGridY;
     // gate_up cores of an expert (the whole 2-column group) and down cores (its bottom 2x8).
@@ -351,7 +357,15 @@ ProgramDescriptor build_program_descriptor(
     // the one SwiGLU tile behind the group's routed activation in cb_act. Every down core then adds
     // act_shared_g @ down_shared[g's tiles, its H-slices] to its weighted routed slice, and the
     // existing group-0 reduce sums those K-partials across the groups.
-    const bool has_shared = tensor_args.shared_gate_up_weights.has_value();
+    const bool has_shared = shared_given && parallel_experts;
+    TT_FATAL(
+        !shared_slot ||
+            (tensor_args.shared_gate_up_weights->tensor_spec() == tensor_args.gate_up_weights.front().tensor_spec() &&
+             tensor_args.shared_down_weights->tensor_spec() == tensor_args.down_weights.front().tensor_spec() &&
+             operation_attributes.shared_swiglu_limit == operation_attributes.swiglu_limit),
+        "fused_experts: off the {}-expert path the shared expert runs as one more expert, so its weights must match "
+        "the routed experts' specs and its swiglu limit theirs",
+        kParallelExperts);
     TT_FATAL(
         !has_shared || parallel_experts,
         "fused_experts: the fused shared expert needs the {}-expert path (num_experts == {} on a {}x{} or larger "
@@ -1578,11 +1592,17 @@ ProgramDescriptor build_program_descriptor(
     for (const auto& w : tensor_args.gate_up_weights) {
         gate_up_addrs.push_back(static_cast<uint32_t>(w.buffer()->address()));
     }
+    if (shared_slot) {
+        gate_up_addrs.push_back(static_cast<uint32_t>(tensor_args.shared_gate_up_weights->buffer()->address()));
+    }
     // down weight base addresses, in expert-id order (indexed by routing-selected hit id).
     std::vector<uint32_t> down_addrs;
     down_addrs.reserve(num_weights);
     for (const auto& w : tensor_args.down_weights) {
         down_addrs.push_back(static_cast<uint32_t>(w.buffer()->address()));
+    }
+    if (shared_slot) {
+        down_addrs.push_back(static_cast<uint32_t>(tensor_args.shared_down_weights->buffer()->address()));
     }
     // The weight addresses are compile-time args: appended (gate_up then down, expert-id order)
     // to each reader kernel's compile_time_args right after its TensorAccessorArgs. The kernels
@@ -1613,10 +1633,19 @@ ProgramDescriptor build_program_descriptor(
         for (const auto& w : tensor_args.gate_up_weights) {
             args.push_back(w.buffer());
         }
+        if (shared_slot) {
+            args.push_back(tensor_args.shared_gate_up_weights->buffer());
+        }
         for (const auto& w : tensor_args.down_weights) {
             args.push_back(w.buffer());
         }
+        if (shared_slot) {
+            args.push_back(tensor_args.shared_down_weights->buffer());
+        }
         d.emplace_common_runtime_args(args);
+        if (shared_slot) {
+            d.defines.emplace_back("FE_SHARED_SLOT", "1");
+        }
         d.defines.emplace_back("FE_ADDRS_RTA", "1");
         d.defines.emplace_back("FE_ADDR_CT_BASE", std::to_string(ct_base) + "u");
     };

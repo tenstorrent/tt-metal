@@ -37,3 +37,23 @@ def stages(galaxy):
 @pytest.fixture(scope="session")
 def stage(stages):
     return stages[0]
+
+
+@pytest.fixture(scope="session")
+def column(galaxy):
+    """An 8 x 1 column submesh: one TP8 stage (TP along mesh axis 0)."""
+    return galaxy.create_submesh(ttnn.MeshShape(MESH_SHAPE[0], 1), ttnn.MeshCoordinate(0, 0))
+
+
+@pytest.fixture(params=["tp4", "tp8"])
+def tp_stage(request):
+    """A TP4 row stage or a TP8 column stage."""
+    return request.getfixturevalue("stage" if request.param == "tp4" else "column")
+
+
+@pytest.fixture(scope="session")
+def column_stages(galaxy):
+    """The Galaxy's 4 columns as 8 x 1 submeshes: TP8 pipeline stages."""
+    return [
+        galaxy.create_submesh(ttnn.MeshShape(MESH_SHAPE[0], 1), ttnn.MeshCoordinate(0, c)) for c in range(MESH_SHAPE[1])
+    ]
