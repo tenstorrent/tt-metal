@@ -37,6 +37,10 @@ change.
 - `dram_counters.py` decodes `dram_traffic.csv` and `dram_idle.csv` of `TT_METAL_PROFILE_DRAM_COUNTERS` into bytes per DRAM tile
   and per program (`per_program`), subtracting the idle drift model; `headers.dram_counter_table(arch)`,
   `headers.dram_layout(arch)` and `headers.dram_capture_constants()` parse `dram_counters_*.h`. Reference: `docs/performance_counters/dram_counters.md`.
+- `eth_counters.py` decodes `eth_traffic.csv`, `eth_run.csv` and `eth_idle.csv` of `TT_METAL_PROFILE_ETH_COUNTERS` into wire bytes,
+  resends and drops per ethernet core and per program (`per_program`) or per device run (`per_run`), subtracting the
+  idle rate of the queue registers; `headers.eth_tx_queue_table(arch)`, `eth_rx_queue_table`, `eth_l1_table`,
+  `eth_layout` and `eth_capture_constants` parse `eth_counters_*.h`. Reference: `docs/performance_counters/eth_counters.md`.
 
 NoC router counters: `router_counters.py` decodes the profiler markers into counts per port, or per port and virtual
 channel, and `router_metrics.py` derives the output and input totals; the tables and marker ids come through
