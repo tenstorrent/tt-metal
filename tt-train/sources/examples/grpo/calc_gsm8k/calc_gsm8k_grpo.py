@@ -17,7 +17,15 @@ from ttml.common.config import DeviceConfig, TrainingConfig, get_model_config, l
 from ttml.common.utils import get_tt_metal_runtime_root, set_seed
 from ttml.trainers import GRPOTrainer, TrainerCallback, get_grpo_config
 
-from calc_gsm8k_utils import CalculatorTool, correctness_reward, load_calc_gsm8k, tool_call_stats, tool_use_reward
+from calc_gsm8k_utils import (
+    CalculatorTool,
+    correctness_reward,
+    load_calc_gsm8k,
+    no_answer_penalty,
+    repeated_call_penalty,
+    tool_call_stats,
+    tool_use_reward,
+)
 
 
 class CompletionsWriter(TrainerCallback):
@@ -106,7 +114,7 @@ if __name__ == "__main__":
         model_source=raw["training_config"]["model_source"],
         dataset_func=lambda: load_calc_gsm8k("train").shuffle(seed=training_config.seed),
         config=get_grpo_config(raw, output_dir=output_dir),
-        reward_funcs=[correctness_reward, tool_use_reward],
+        reward_funcs=[correctness_reward, tool_use_reward, no_answer_penalty, repeated_call_penalty],
         optimizer_dict=raw["training_config"]["optimizer"],
         tools=[CalculatorTool()],
         callbacks=[CompletionsWriter(output_dir), WeightChange()],

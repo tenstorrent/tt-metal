@@ -39,6 +39,7 @@ _ALLOWED_NODES = (
 _MAX_EXPR_CHARS = 200
 _NUM_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?|-?\.\d+")
 _TOOL_RESPONSE_RE = re.compile(r"<tool_response>\n(.*?)\n</tool_response>", re.S)
+_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.S)
 # "a <op> b ... = <number>" in a turn: a step computed without the calculator.
 _INLINE_ARITH_RE = re.compile(r"\d[\d,.]*%?\s*[-+*/×÷x]\s*[$(]?\s*\d[^=\n<]{0,60}?=\s*\$?\s*-?\d")
 
@@ -162,6 +163,23 @@ def tool_use_reward(completions, **kwargs) -> List[float]:
         results = _TOOL_RESPONSE_RE.findall(text)
         ok = results and not any(r.startswith("Error") for r in results)
         return 0.1 if ok and not _INLINE_ARITH_RE.search(_TOOL_RESPONSE_RE.sub("", text)) else 0.0
+
+    return [score(c) for c in completions]
+
+
+def no_answer_penalty(completions, **kwargs) -> List[float]:
+    """-0.3 if the final turn has no number in an <answer> block."""
+    return [-0.3 if extract_answer(c.rsplit("</tool_response>", 1)[-1]) is None else 0.0 for c in completions]
+
+
+def repeated_call_penalty(completions, **kwargs) -> List[float]:
+    """-0.05 for each tool call that repeats an earlier call of the rollout. Only calls that ran count; whitespace is
+    ignored."""
+
+    def score(text: str) -> float:
+        turns = text.split("</tool_response>")[:-1]
+        calls = [re.sub(r"\s", "", c) for t in turns for c in _TOOL_CALL_RE.findall(t.rsplit("</think>", 1)[-1])]
+        return -0.05 * (len(calls) - len(set(calls)))
 
     return [score(c) for c in completions]
 
