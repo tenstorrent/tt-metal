@@ -1299,8 +1299,9 @@ def test_riscv_pmc_more_cores(monkeypatch, tmp_path):
     """RISC-V counter capture on the Blackhole idle ethernet cores.
 
     test_riscv_pmc_more_cores launches a timestamped-events kernel twice on every idle ethernet core. Without
-    TT_METAL_PROFILE_RISCV_PMC the host does not read those cores, so the log has no idle firmware zone and no
-    capture marker. With it, each idle core has one capture per launch, the selects are echoed,
+    TT_METAL_PROFILE_RISCV_PMC or TT_METAL_DEVICE_PROFILER_IDLE_ETH the host does not read those cores, so the log has
+    no idle firmware zone and no capture marker. With TT_METAL_DEVICE_PROFILER_IDLE_ETH alone the idle zones appear and
+    no marker does. With the counter option, each idle core has one capture per launch, the selects are echoed,
     0 < minstret <= mcycle, counter 3 (instructions retired) tracks minstret and counter 4 (stores) is non-zero.
     Active ethernet cores are ignored."""
     from tracy import perf_counter_analysis
@@ -1316,9 +1317,12 @@ def test_riscv_pmc_more_cores(monkeypatch, tmp_path):
     EV3, EV4 = 0x80000, 0xD00000  # EX_INST_RET, LS_STORE_OP
     idle_count_file = tmp_path / "idle_cores"
 
-    def run(pmc_selects):
+    def run(pmc_selects, idle_eth=False):
         monkeypatch.setenv("TT_METAL_DEVICE_PROFILER", "1")
         monkeypatch.delenv("TT_METAL_PROFILE_RISCV_PMC", raising=False)
+        monkeypatch.delenv("TT_METAL_DEVICE_PROFILER_IDLE_ETH", raising=False)
+        if idle_eth:
+            monkeypatch.setenv("TT_METAL_DEVICE_PROFILER_IDLE_ETH", "1")
         if pmc_selects:
             monkeypatch.setenv("TT_METAL_PROFILE_RISCV_PMC", pmc_selects)
         run_device_profiler_test(
@@ -1345,7 +1349,10 @@ def test_riscv_pmc_more_cores(monkeypatch, tmp_path):
         return idle_cores, perf_counter_analysis.decode_riscv_pmc_markers(rows.to_dict("records"), "blackhole")
 
     idle_cores, markers = run(None)
-    assert not idle_cores and markers is None, "idle ethernet cores are read without the option"
+    assert not idle_cores and markers is None, "idle ethernet cores are read without an option"
+
+    idle_cores, markers = run(None, idle_eth=True)
+    assert idle_cores and markers is None, "TT_METAL_DEVICE_PROFILER_IDLE_ETH must read the idle cores and capture nothing"
 
     idle_cores, markers = run(f"{EV3:#x},{EV4:#x}")
     assert markers is not None, "no capture marker"
