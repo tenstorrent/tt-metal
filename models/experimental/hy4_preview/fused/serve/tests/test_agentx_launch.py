@@ -3,12 +3,12 @@
 
 """The AgentX launch directory (serve/agentx) without a board.
 
-1. ``serve_r29.sh`` with DRY=1 prints the environment it sets and the server's command and starts nothing: the
+1. ``serve_r30.sh`` with DRY=1 prints the environment it sets and the server's command and starts nothing: the
    switch file's set (with the four decode switches of 2026-12-02 and the walk), the paths under HY4_HOST_ROOT, the
    engine arguments and the scheduler's settings of the runs of record at the start.
 2. Nothing in the directory names a path of a host.
 3. The server's command of (1) on a stand-in engine (the emulated one behind ``BoardEngine.open``, as
-   test_engine_server.py: the plugin's server, HTTP thread and scheduler as on the board), then ``run_r29.sh`` with a
+   test_engine_server.py: the plugin's server, HTTP thread and scheduler as on the board), then ``run_r30.sh`` with a
    stub in the client's place: the settings in force are the form's WITHOUT an /admin call, the client gets the
    arguments of record, and a control run (PARK=0) changes the one setting it names.
 CPU only, no ttnn, no device.
@@ -50,6 +50,7 @@ class StandIn(EmulatedEngine):
 def open_(**kw):
     print("STANDIN open", sorted(kw.items()), flush=True)
     assert kw["max_positions"] == 1048576 and kw["spin_wait"] is True and kw["layers"] == 78, kw
+    assert kw["check_every"] == 4096, kw
     return StandIn(ServeConfig.load(time_scale=0.0, block_max=4, grid=kw["prefill_grid"]), filler_ids=list(range(1000, 1100)))
 
 board_engine.BoardEngine.open = staticmethod(open_)
@@ -68,13 +69,13 @@ echo "Output Token Throughput Per User (tokens/sec/user) | 1.00" > "$out/profile
 
 # (what the caller's environment may give the serve script: a test's own run must not inherit them)
 CALLERS = ("HY4_MOE_STREAMS", "HY4_SHARED_STREAMS", "HY4_MTP_SHARED_STREAMS", "HY4_MTP_TABLE_DIR", "HY4_MLP2_PRE_TABLE")
-CALLERS += ("EXTRA_ENV", "PARK", "GRID", "OUT")
+CALLERS += ("EXTRA_ENV", "PARK", "GRID", "OUT", "DRY")
 
 
-def dry(tmp_path, **env):
+def dry(tmp_path, more=(), **env):
     base = {k: v for k, v in os.environ.items() if k not in CALLERS}
     run = subprocess.run(
-        ["bash", str(AGENTX / "serve_r29.sh"), "agentx_test", "18999"],
+        ["bash", str(AGENTX / "serve_r30.sh"), "agentx_test", "18999", *more],
         env={**base, "HY4_HOST_ROOT": str(tmp_path), "DRY": "1", **env},
         capture_output=True,
         text=True,
@@ -88,7 +89,7 @@ def dry(tmp_path, **env):
 
 
 def switch_file():
-    lines = [line.strip() for line in (AGENTX / "r29.env").read_text().splitlines()]
+    lines = [line.strip() for line in (AGENTX / "r30.env").read_text().splitlines()]
     return dict(line.split("=", 1) for line in lines if line and not line.startswith("#"))
 
 
@@ -106,6 +107,8 @@ def test_the_serve_script_sets_the_form_of_record(tmp_path):
     assert envs["HY4_MLP2_PRE_TABLE"] == str(AGENTX / "pre_table.pt") and envs["HY4_ROPE_PAIRING"] == "interleaved"
     # (what no reader of this form takes is not set: the decode weight cache, the MTP layer's files of the other order)
     assert "HY4_DECODE_WEIGHT_CACHE" not in envs and "HY4_MTP_STREAMS" not in envs
+    # (the sliced MoE's dispatch buffer takes the code's default, the picks a token: no switch in the form)
+    assert "HY4_SHARED_CAPACITY" not in envs and "HY4_SHARED_CAPACITY" not in switches
     assert cmd[0].endswith("/serve_engine_board.sh") and cmd[1:3] == ["agentx_test", "18999"]
     pairs = list(zip(cmd[3::2], cmd[4::2]))
     engine = dict(v.split("=", 1) for k, v in pairs if k == "--engine-arg")
@@ -113,7 +116,7 @@ def test_the_serve_script_sets_the_form_of_record(tmp_path):
     assert engine == {
         "layers": "78",
         "max_positions": "1048576",
-        "check_every": "512",
+        "check_every": "4096",
         "draft_steps": "2",
         "shard_tables": "true",
         "shared_layers": "[" + ",".join(str(n) for n in range(1, 46)) + "]",
@@ -135,8 +138,18 @@ def test_the_serve_script_sets_the_form_of_record(tmp_path):
         "park_max_s": "2",
     }
     assert dict(pairs)["--out"] == f"{tmp_path}/hy4/serve_runs/agentx_test/server"
-    envs, cmd = dry(tmp_path, PARK="0", EXTRA_ENV="HY4_MLP2_PRE=0", HY4_MTP_TABLE_DIR="/elsewhere/mtp")
+    envs, cmd = dry(
+        tmp_path,
+        PARK="0",
+        EXTRA_ENV="HY4_MLP2_PRE=0 HY4_SHARED_CAPACITY=4",
+        HY4_MTP_TABLE_DIR="/elsewhere/mtp",
+        HY4_SHARED_CAPACITY="2",
+    )
     assert "park_rows=0" in cmd and envs["HY4_MLP2_PRE"] == "0"
+    assert envs["HY4_SHARED_CAPACITY"] == "4", "the caller's own value is dropped, EXTRA_ENV's is set (r29's: 4)"
+    # arguments behind the port go to the server behind the form's (a later one of the same name wins there)
+    _, cmd = dry(tmp_path, more=("--engine-arg", "layers=6", "--set", "time_scale=0"))
+    assert cmd[-4:] == ["--engine-arg", "layers=6", "--set", "time_scale=0"] and "layers=78" in cmd
     assert envs["HY4_MTP_TABLE_DIR"] == "/elsewhere/mtp", "a place the caller names is kept"
 
 
@@ -195,7 +208,7 @@ def test_a_run_finds_the_settings_in_force_from_the_start(tmp_path):
         assert stats["park"] == {"rows": 5, "short": 256, "max_s": 2.0}
 
         run = subprocess.run(
-            ["bash", str(AGENTX / "run_r29.sh"), "run_a", str(port)],
+            ["bash", str(AGENTX / "run_r30.sh"), "run_a", str(port)],
             env=env,
             capture_output=True,
             text=True,
@@ -216,7 +229,7 @@ def test_a_run_finds_the_settings_in_force_from_the_start(tmp_path):
         assert json.loads((runs / "run_a" / "server" / "stats_at_start.json").read_text())["kv_conversations"] == 0
 
         run = subprocess.run(
-            ["bash", str(AGENTX / "run_r29.sh"), "run_b", str(port)],
+            ["bash", str(AGENTX / "run_r30.sh"), "run_b", str(port)],
             env={**env, "PARK": "0"},
             capture_output=True,
             text=True,

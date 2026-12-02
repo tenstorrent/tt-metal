@@ -1592,7 +1592,8 @@ columns:
   is `serve_runs/g50e_rNN`; the server's log is `g50e_serve_rNN.log`; the driver's output is
   `goal50/engine/rNN/serve_rNN.out`; from r18 on the model-build switches are in `goal50/engine/rNN/set.env` and the
   launch line in `LAUNCH.txt`. Commit ids are those of the development tree a life ran from. The launch of the last
-  form (r29) is in this tree: `agentx/` (`r29.env`, `serve_r29.sh`, `run_r29.sh`).
+  form's switches (r29's) is in this tree: `agentx/` (`r30.env`, `serve_r30.sh`, `run_r30.sh`; its README says
+  where the form of record, r30, differs from what r29 ran).
 - Every life here ran the serving loop as it was in the development tree (`server.py`, `scheduler.py` beside the
   engine); section 17.3 has the lives through `vllm serve`, whose loop is the plugin's (tenstorrent/vllm-tt-plugin-hy4
   at 1e677e7dbb5f).

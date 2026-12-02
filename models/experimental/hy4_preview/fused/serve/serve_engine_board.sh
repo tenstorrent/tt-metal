@@ -18,6 +18,9 @@
 # waiter must also watch the pid (kill -0): a failed build ends the process.
 # The log is /mnt/data/zni/hy4/logs/<log-name>.log (appended).
 # Env: HY4_KTREE, HY4_KBUILD, HY4_LOCK_WAIT; tests only: HY4_LOGS, HY4_LOCK, HY4_QUIET_CMD.
+# HY4_SERVE_MOCK=1: the simulated 32-chip mesh (TT_METAL_MOCK_CLUSTER_DESC_PATH): no board, no lock; for a dry run of
+# a life's scripts. The engine has to be one that builds there (--engine-class / HY4_ENGINE_CLASS: PrefillDecodeModel
+# builds no prefill stack on the simulated mesh and takes its workbench from the caller).
 # Where the weights are read from (each has its default in the file that reads it, and the model logs the directory it
 # loaded from at the build: "weight sources", "shared experts", "token table", "pre table"):
 #   HY4_HF_MODEL            the checkpoint: the decode side's attention, indexer, router, norm and head weights are
@@ -49,6 +52,13 @@ export PREFILL_TTNN_CACHE=${PREFILL_TTNN_CACHE:-/mnt/data/zni/hy4/prefill-cache/
 export TT_METAL_OPERATION_TIMEOUT_SECONDS=${TT_METAL_OPERATION_TIMEOUT_SECONDS:-120}
 export HY4_ROPE_PAIRING=${HY4_ROPE_PAIRING:-interleaved}
 export TOKENIZERS_PARALLELISM=false
+MOCK=${HY4_SERVE_MOCK:-0}
+if [ "$MOCK" = 1 ]; then
+    # the simulated 32-chip mesh: no board, so no lock and no quiet check (serve_vllm.sh's HY4_VLLM_MOCK)
+    export TT_METAL_MOCK_CLUSTER_DESC_PATH=$BUILD/tt_metal/third_party/umd/tests/cluster_descriptor_examples/blackhole_galaxy.yaml
+    [ -f "$TT_METAL_MOCK_CLUSTER_DESC_PATH" ] || { echo "[serve] no $TT_METAL_MOCK_CLUSTER_DESC_PATH"; exit 2; }
+    LOCK="none (mock)"
+else
 unset TT_METAL_MOCK_CLUSTER_DESC_PATH
 
 exec 9>"$LOCK"
@@ -82,13 +92,15 @@ else
         [ $rc -eq 0 ] && quiet="quiet at $(date -u +%H:%M:%S) (no device holder, no foreign tmux)"
     fi
 fi
+fi  # (HY4_SERVE_MOCK)
+[ "$MOCK" = 1 ] && { quiet="the simulated mesh (HY4_SERVE_MOCK=1): no board, no lock, no quiet check"; rc=0; }
 if [ $rc -ne 0 ]; then
     echo "[serve] the board is not quiet; not starting (exit 75)"
     echo "$quiet"
     exit 75
 fi
 echo "$quiet"
-echo "[serve] pid=$$ engine=board port=$PORT tree=$tree lock=$LOCK log=$log (SIGTERM ends it cleanly)"
+echo "[serve] pid=$$ engine=board port=$PORT mock=$MOCK tree=$tree lock=$LOCK log=$log (SIGTERM ends it cleanly)"
 {
     echo "==== $(date -u +%FT%TZ) serve_engine_board.sh pid=$$ port=$PORT tree=$tree ($(git -C "$tree" rev-parse --short HEAD 2>/dev/null)) $*"
     echo "$quiet"

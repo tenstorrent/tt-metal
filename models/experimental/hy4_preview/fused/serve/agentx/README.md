@@ -1,39 +1,54 @@
 # AgentX with 8 users: the launch of record
 
 What starts and drives the AgentX runs of the serving form of record on one Blackhole Galaxy, through the standalone
-server of this tree (`server.py --engine board`, not vLLM): the form of 2026-12-02 ("r29": every decode switch of
-that date, two prefill stacks, a context of up to 1,048,576 positions). The model-build switches of that form are
-set nowhere else in this tree, and all of them are off by default: a launch from `serve_engine_board.sh` alone runs
-the decode pass of the defaults.
+server of this tree (`server.py --engine board`, not vLLM): "r30", the model-build switches of the runs of 2026-12-02
+(every decode switch of that date, two prefill stacks, a context of up to 1,048,576 positions) with this tree's
+defaults for the rest. The model-build switches of the form are set nowhere else in this tree, and all of them are
+off by default: a launch from `serve_engine_board.sh` alone runs the decode pass of the defaults.
 
-| run of record (2026-12-02) | per user (tokens/s) | E2E (tokens/s/user) | first token, p50 | decode, ms a pass | requests |
-|---|---|---|---|---|---|
-| `g50e_r29_a` | 79.74 | 56.42 | 0.77 s | 25.49 | 176 |
-| `g50e_r29_b` | 78.33 | 54.65 | 0.79 s | 25.45 | 179 |
+| life | run | per user (tokens/s) | E2E (tokens/s/user) | first token, p50 | decode, ms a pass | requests |
+|---|---|---|---|---|---|---|
+| r30: this directory as it is, the plugin's loop | | to be measured | | | | |
+| r29 (2026-12-02, 1,048,576 positions) | `g50e_r29_a` | 79.74 | 56.42 | 0.77 s | 25.49 | 176 |
+| | `g50e_r29_b` | 78.33 | 54.65 | 0.79 s | 25.45 | 179 |
+| r28 (2026-12-02, 786,432 positions) | `g50e_r28_a` | 79.07 | 54.90 | 0.78 s | 25.44 | 174 |
+| | `g50e_r28_b` | 77.98 | 54.81 | 0.79 s | 25.28 | 180 |
 
 Averages of the client's own table (`agentx/profile_export_console.txt`: "Output Token Throughput Per User", "E2E
 Output Token Throughput", "Time to First Token"); the decode pass is the server's pass clock. AgentX starts every
 conversation with a random id, so two runs never send the same texts: compare averages, not requests. The rounds
-before it are in `../RESULTS.md`, section 17. That life ran from the development tree, where the serving loop
-(server, scheduler, policies, store) was still beside the engine; in this tree the same modules are the plugin's
-(`../_plugin.py`), which the lives through `vllm serve` ran (`g50v3_L78_b`: 79.58 / 55.41 in the form of `g50e_r28`).
+before them are in `../RESULTS.md`, section 17.
 
-**These scripts have not started a server on a board.** They are a transcription of that life's launch files and
-driver; "How this directory was checked" says what ran.
+### What r29 literally ran, and what r30 changes
+r28 and r29 are the history behind this directory, not runs of it. Against `serve_r30.sh` they differ in three
+things:
+
+| | r28, r29 | r30 (these files) |
+|---|---|---|
+| the serving loop (server, scheduler, policies, store) | the development tree's own, still beside the engine | the plugin's (tenstorrent/vllm-tt-plugin-hy4, `../_plugin.py`): what this tree holds. The lives through `vllm serve` ran it (`g50v3_L78_b`: 79.58 / 55.41 in r28's form) |
+| the dispatch buffer of the prefill stack's sliced MoE | 4 entries a token: the default then, `HY4_SHARED_CAPACITY=4` now | the picks a token (8), the default now: no pass can overfill it. No switch in `r30.env` |
+| the device's status read behind decode passes | `--engine-arg check_every=512` | `check_every=4096` |
+
+The model-build switches are the same 35, and the scheduler's settings are the same values; r29 set them through
+`/admin` before each run, `serve_r30.sh` gives them at the start ("What a run sets"). To run r29's form from here:
+`EXTRA_ENV="HY4_SHARED_CAPACITY=4" serve_r30.sh <log-name> <port> --engine-arg check_every=512`.
+
+**Until r30's row is filled, these scripts have not started a server on a board.** They are a transcription of
+r29's launch files and driver; "How this directory was checked" says what ran.
 
 ## Files
 | file | what |
 |---|---|
-| `serve_r29.sh` | starts the server: the model-build switches, the engine arguments, the scheduler's settings |
-| `r29.env` | the 35 model-build switches of that server life (a 36th, `HY4_MLP2_PRE_TABLE`, is set by `serve_r29.sh`) |
-| `run_r29.sh` | one run: the store cleared, the settings read back from `/stats` (set through `/admin` only where they differ), then the client |
+| `serve_r30.sh` | starts the server: the model-build switches, the engine arguments, the scheduler's settings |
+| `r30.env` | the 35 model-build switches of the form, r29's (a 36th, `HY4_MLP2_PRE_TABLE`, is set by `serve_r30.sh`) |
+| `run_r30.sh` | one run: the store cleared, the settings read back from `/stats` (set through `/admin` only where they differ), then the client |
 | `agentx_client.sh` | the client command with every argument written out (no helper of another kit) |
 | `prepare_mtp_shared.py` | writes the draft (MTP) layer's expert files in the shared order (needed) |
 | `pre_table.pt`, `pre_table.py` | the pre-fetch guesses of the MLP half and how the file was made (optional) |
 
 The files of the form of 2026-11-29 that were here on the branch `hy4-preview/agentx-repro` (`serve_r21.sh`,
 `r21.env`, `run_r21.sh`) are replaced, not kept beside these: that form's site pads belong to the kernels of its
-own tree, and it was not built again on this one. `r29.env`'s header lists what changed between the two sets.
+own tree, and it was not built again on this one. `r30.env`'s header lists what changed between the two sets.
 
 ## What has to be on the host
 `serve_engine_board.sh` takes the work area from `HY4_HOST_ROOT`: the python environment
@@ -45,7 +60,7 @@ or lies beside this tree.
 ### Files the build reads
 Every one is read by the model with the default named in the file that reads it, and the build logs the directory
 it loaded from ("weight sources", "shared experts", "token table", "pre table" in the server's log).
-`serve_r29.sh` looks for the expert files and the token table under `$HY4_HOST_ROOT/hy4/kernel/weights` unless the
+`serve_r30.sh` looks for the expert files and the token table under `$HY4_HOST_ROOT/hy4/kernel/weights` unless the
 variable is set.
 
 | variable | default directory | what the serving form reads there | made by |
@@ -69,7 +84,7 @@ without (host only, the simulated mesh):
         python models/experimental/hy4_preview/fused/serve/agentx/prepare_mtp_shared.py \
         $HY4_HOST_ROOT/hy4/kernel/weights/moe_mtp_shared
 
-`HY4_PROMPT_ENTRIES=1` (in `r29.env`) is a switch, not a file: the prefill stack also writes the draft layer's
+`HY4_PROMPT_ENTRIES=1` (in `r30.env`) is a switch, not a file: the prefill stack also writes the draft layer's
 entries of a prompt, so drafts are right from the first decode pass behind a prefill. Point `PREFILL_TTNN_CACHE` at
 a root built with it.
 
@@ -87,32 +102,33 @@ users), `--max-context-length 1048576` included: the kit's own value, which this
 ## Running
     export HY4_HOST_ROOT=<work area>
     S=models/experimental/hy4_preview/fused/serve/agentx
-    DRY=1 $S/serve_r29.sh agentx_r29 18760                                      # prints the environment and the command
-    setsid nohup $S/serve_r29.sh agentx_r29 18760 > serve_r29.out 2>&1 &      # its pid is the server's
+    DRY=1 $S/serve_r30.sh agentx_r30 18760                                      # prints the environment and the command
+    setsid nohup $S/serve_r30.sh agentx_r30 18760 > serve_r30.out 2>&1 &      # its pid is the server's
     # wait for: curl -o /dev/null -w '%{http_code}' http://127.0.0.1:18760/health  -> 200
     # (watch the pid too: a failed build ends the process)
-    AIPERF_PYTHON=<venv>/bin/python CPUS=24-31,56-63 $S/run_r29.sh agentx_r29_a 18760
-    AIPERF_PYTHON=<venv>/bin/python CPUS=24-31,56-63 $S/run_r29.sh agentx_r29_b 18760
+    AIPERF_PYTHON=<venv>/bin/python CPUS=24-31,56-63 $S/run_r30.sh agentx_r30_a 18760
+    AIPERF_PYTHON=<venv>/bin/python CPUS=24-31,56-63 $S/run_r30.sh agentx_r30_b 18760
     kill -TERM <server pid>                                                    # once; never kill -9
 
 A run takes about 22 minutes (warm-up, then 900 s). The server holds the Galaxy for its whole life.
 
-What the server logged while it built in the life of record (`$HY4_HOST_ROOT/hy4/logs/<log-name>.log`):
+What the server logged while it built in r29's life (`$HY4_HOST_ROOT/hy4/logs/<log-name>.log`):
 `pool allocated: 314 frames`, `engine built in 373 s: pool 314 frames (2572288 positions), workbench 128 frames,
 the longest context 1048576 positions`. A smaller pool means less free DRAM beside the programs than that host had.
 The launcher writes the life's switches into the log's first lines (`switches: ...`), and the engine the plugin's
 path and commit (`the serving loop that drives this engine: ...`).
 
 ## What a run sets
-Every setting of the runs of record can be given when the server starts, and `serve_r29.sh` gives them there. The
-life of record started with another policy (few rows 4 / 5 s, queue fifo, grid 4,096, no spin wait, no rows kept)
+Every setting of the runs of record can be given when the server starts, and `serve_r30.sh` gives them there.
+r29's life started with another policy (few rows 4 / 5 s, queue fifo, grid 4,096, no spin wait, no rows kept)
 for its start-up checks and set the runs' values through `/admin` before each run; `/stats` of that life shows the
 values below in force during the runs. Given at the start, they have run on the board through `vllm serve` (the
 same engine arguments and `ServeConfig` fields, with `park_rows` 0), not through this script.
 
-| setting | value | at the start (`serve_r29.sh`) | while serving (`run_r29.sh`, only when `/stats` differs) |
+| setting | value | at the start (`serve_r30.sh`) | while serving (`run_r30.sh`, only when `/stats` differs) |
 |---|---|---|---|
 | layers, longest context | 78, 1,048,576 positions | `--engine-arg layers=78`, `max_positions=1048576` | |
+| the device's status read | behind every 4,096th decode pass (r29: 512th) | `--engine-arg check_every=4096` | |
 | shared expert layers | 1 .. 45 (one copy of the routed experts for both programs) | `--engine-arg shared_layers=[...]` | |
 | drafts | 2 draft steps; verify blocks of up to 4 rows, rule "short" | `--engine-arg draft_steps=2`, `--set block_max=4 --set block_rule=short` | `/admin/block_max?value=4` |
 | scheduler | policy guard: no prefill pass while an answer of at most 256 tokens decodes, or after 7 s; the shortest job's prefill first; at most 8 prefill passes in a row | `--set policy=guard --set policy_k=256 --set max_wait_s=7 --set queue=sjf --set prefill_cap=8` | `/admin/policy?name=guard&k=256&max_wait_s=7&queue=sjf` |
@@ -120,14 +136,14 @@ same engine arguments and `ServeConfig` fields, with `park_rows` 0), not through
 | rows for short answers | 5 rows, at most 256 tokens, 2 s | `--set park_rows=5 --set park_short=256 --set park_max_s=2` | `/admin/model?park_rows=5&park_short=256&park_max_s=2` (`PARK=0`: `park_rows=0`, a control run) |
 | the host's wait for a pass | spin, share 0.9, margin 1.0 ms | `--engine-arg spin_wait=true` (these are its defaults) | `/admin/model?spin_wait=1&spin_share=0.9&spin_margin_ms=1.0` (`SPIN=1` only: `/stats` does not show it) |
 | the store | empty before every run | | `/admin/clear_store` (always) |
-| model build | `r29.env` | environment | |
+| model build | `r30.env` | environment | |
 
 Through `/admin` only: the clear of the store, another share or margin of the spin wait, the probes
 (`probe_every`), and whatever a run changes against the start (the control run's `park_rows=0`).
 
 ## The four decode switches of 2026-12-02, and what ran with them
 `HY4_SEL_ONE`, `HY4_DRAFT_HEAD_BFP8`, `HY4_P1_QA2` and `HY4_MLP_RELAY_PAUSE` are off by default and on in
-`r29.env`, with the acceptance walk on the device (`HY4_DM_WALK=1`). Each was first gated alone against the tree
+`r30.env`, with the acceptance walk on the device (`HY4_DM_WALK=1`). Each was first gated alone against the tree
 before it (6 layers on the board: ids, logits and committed tokens; 78 layers: the pass's time). What ran with all
 four on together and the walk's switch:
 
@@ -138,24 +154,30 @@ four on together and the walk's switch:
 | the pass's time at 78 layers by layout (`g50d_cost78_rp`) | board | passed; 0.11 to 0.26 ms a pass below the tree without the fourth switch |
 | server life `g50e_r28` (78 layers, standalone server, 786,432 positions): two AgentX runs, then six GPQA questions | board | 79.07 / 54.90 and 77.98 / 54.81; walk mismatch 0, fallback 0, faults 0; GPQA 4 of 6, every text equal in every character to the reference life's (`g50e_r23`, which answered 42 of 48) |
 | server life `g50v3_L78_b` (78 layers, the same form through `vllm serve`) | board | run a 79.58 / 55.41; run b ended by a device time-out in a prefill pass |
-| server life `g50e_r29` (78 layers, standalone server, 1,048,576 positions): two AgentX runs, then the six GPQA questions | board | the table at the top; over the life 87,938 decode passes queued by the device and 1,122 written by the host, walk mismatch 0, fallback 0, faults 0; GPQA 4 of 6, texts equal to the reference life's |
+| server life `g50e_r29` (78 layers, standalone server, 1,048,576 positions): two AgentX runs, then the six GPQA questions | board | 79.74 / 56.42 and 78.33 / 54.65; over the life 87,938 decode passes queued by the device and 1,122 written by the host, walk mismatch 0, fallback 0, faults 0; GPQA 4 of 6, texts equal to the reference life's |
 
 Not run with them: the 48 GPQA questions in full (the six long ones stand for them since `g50e_r24`: their texts
 are compared character by character), and anything on a second Galaxy.
+All of these ran with the dispatch buffer at 4 entries a token and, the `vllm serve` life aside, with the
+development tree's loop.
 
 ## How this directory was checked
 - `bash -n` on the three scripts.
-- `tests/test_agentx_launch.py` (CPU only): `DRY=1 serve_r29.sh` gives the 35 switches of `r29.env`, the paths
-  under `HY4_HOST_ROOT` and the arguments above; no file here names a path of a host; the server's command of the
+- `tests/test_agentx_launch.py` (CPU only): `DRY=1 serve_r30.sh` gives the 35 switches of `r30.env` and no
+  `HY4_SHARED_CAPACITY`, the paths under `HY4_HOST_ROOT` and the arguments above; no file here names a path of a host; the server's command of the
   dry run, started on a stand-in engine (the emulated one behind `BoardEngine.open`: the plugin's server, HTTP
-  thread and scheduler as on the board), shows the form's settings in `/stats` from the start; `run_r29.sh` against
+  thread and scheduler as on the board), shows the form's settings in `/stats` from the start; `run_r30.sh` against
   it with a stub in the client's place sends no `/admin` call but the store's clear, and the stub gets the client's
   arguments of record; `PARK=0` sends the one call `park_rows=0`.
-- `r29.env` is the switch set the server of `g50v3_L78_b` wrote into its log (`serve_vllm.sh` logs its switches;
+- `r30.env` is the switch set the server of `g50v3_L78_b` wrote into its log (`serve_vllm.sh` logs its switches;
   `serve_engine_board.sh` did not until now), paths aside.
+- A whole life off the board: `serve_r30.sh` with `HY4_SERVE_MOCK=1` (`serve_engine_board.sh` on the simulated
+  mesh: no board, no lock) at 6 layers, behind the driver of the next life of record: the build, the start-up
+  checks, two runs with a stand-in client, the stop on one SIGTERM. The simulated mesh executes nothing, so no text
+  is judged there.
 - Not checked: a build on the board from these scripts; the client itself (AIPerf was not started).
 
-## Not carried over from the life of record
+## Not carried over from r29's life
 - Its driver ran checks between the server's start and the first run (a conversation crossing a frame boundary,
   retrieval requests, the same texts with and without verify blocks, the texts with rows parked, and a retrieval
   pair after the grid change) and the six GPQA questions behind the last run. They need scripts that are not in

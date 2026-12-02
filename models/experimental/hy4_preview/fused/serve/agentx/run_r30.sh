@@ -2,13 +2,13 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 #
-# One AgentX run against the server of serve_r29.sh, as the runs of 2026-12-02: the context store cleared, then the
+# One AgentX run against the server of serve_r30.sh, as the runs of 2026-12-02: the context store cleared, then the
 # client (agentx_client.sh: 8 users, 900 s, contexts of up to 1,048,576 tokens). The scheduler's settings are the
-# server's from its start (serve_r29.sh); this script reads them from /stats, and sets through /admin only what is
+# server's from its start (serve_r30.sh); this script reads them from /stats, and sets through /admin only what is
 # not what the run asks for (a control run: PARK=0; a server started another way). It touches no device and leaves
 # the server running: several runs may follow one another in the same server life.
 #
-#   AIPERF_PYTHON=<venv>/bin/python run_r29.sh <run name> [port]
+#   AIPERF_PYTHON=<venv>/bin/python run_r30.sh <run name> [port]
 #
 # Env: PARK (1: park_rows=5, park_short=256, park_max_s=2, as the runs of record; 0: the rule off, a control run),
 #      GRID (512), SPIN (unset: the server's as started; 1: /admin/model?spin_wait=1&spin_share=0.9&spin_margin_ms=1.0

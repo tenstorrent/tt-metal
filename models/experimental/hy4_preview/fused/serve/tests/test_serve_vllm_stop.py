@@ -66,7 +66,9 @@ def launch(tmp_path):
             FAKE_LOG=str(tmp_path / "fake.log"), FAKE_BUILD_S=str(build_s), HY4_HF_MODEL=str(tmp_path),
         )  # fmt: skip
         env.pop("HY4_PLUGIN", None)
-        env.update(more)
+        env.update({k: v for k, v in more.items() if v is not None})
+        for k in [k for k, v in more.items() if v is None]:  # (None: the variable is NOT set for the script)
+            env.pop(k, None)
         proc = subprocess.Popen(
             ["bash", str(SCRIPT), "stoptest", str(port)], env=env, stdout=subprocess.PIPE, text=True
         )
@@ -160,3 +162,17 @@ def test_the_board_path_takes_the_lock_by_priority(launch, tmp_path):
     assert proc.wait(timeout=30) == 0
     out = proc.stdout.read()
     assert "the Galaxy is held; waiting (tier 3" in out and "the Galaxy is ours after" in out
+
+
+def test_the_default_class_is_the_engine_the_plugins_loop_drives(launch):
+    """Without HY4_VLLM_CLASS the script loads generator_vllm_board.HYV4BoardEngine, the class the plugin registers
+    for the model ("sched": the plugin's loop decides every device pass), with that class's vLLM arguments."""
+    proc, fake, log = launch(build_s=0.2, HY4_VLLM_CLASS=None)
+    assert wait_for(lambda: lines(fake) == ["ready"], 30)
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=30) == 0
+    text = log.read_text()
+    assert "class=models.experimental.hy4_preview.fused.serve.generator_vllm_board:HYV4BoardEngine" in text
+    (command,) = [line for line in text.splitlines() if line.startswith("vllm serve ")]
+    assert "--no-async-scheduling" in command and "--max-num-seqs 64" in command
+    assert "--enable-prefix-caching" not in command and "--block-size" not in command
