@@ -57,8 +57,9 @@ static bool HasFlatCrtas(const ProgramRunArgs::KernelRunArgs& kp) {
     return kp.args.has_value() && kp.args->layout().common().covered;
 }
 
-// The size checks that keep the arg-buffer copies in bounds. They run in every ValidationMode, like
-// CheckArrayArgValueLength: a layout of the wrong size would otherwise read or write past a buffer.
+// The size checks that keep the arg-buffer copies in bounds: the KernelArgs' layout must match the kernel's
+// arg-buffer sizes. Part of ValidationMode::FULL only; under SKIP the caller guarantees it (a layout of the
+// wrong size would read or write past a buffer).
 static void CheckFlatRunArgSizes(const ProgramRunArgs::KernelRunArgs& kp, const Kernel& kernel) {
     if (HasFlatRtas(kp)) {
         const size_t width = kernel.get_rta_layout().num_named_words;
@@ -1339,7 +1340,7 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
         const auto& array_slots_of = schema->runtime_array_arg_slots;
 
         // KernelArgs (PROTOTYPE): each node's arg buffer is its whole named section, copied in as is.
-        CheckFlatRunArgSizes(kernel_params, *kernel);
+        // (Its size is checked under ValidationMode::FULL, in ValidateProgramRunArgs.)
         const size_t flat_rta_width = HasFlatRtas(kernel_params) ? kernel->get_rta_layout().num_named_words : 0;
 
         // RTA layout per node: [named_rta_0 ... named_rta_{N-1}, RTA arrays, per-node TensorBinding
@@ -1975,7 +1976,7 @@ void Program::update_program_run_args(const ProgramRunArgs& params, ValidationMo
         // ---- Per-node RTA buffer: copy the KernelArgs' written (dirty) arg buffers (PROTOTYPE) ----
         // The buffer check is on the buffer itself (no std::set lookup per node): a node without an
         // allocated buffer of at least the named-section width is not one this kernel runs on.
-        CheckFlatRunArgSizes(kernel_params, *kernel);
+        // (The KernelArgs' size is checked under ValidationMode::FULL, in ValidateUpdateProgramRunArgs.)
         if (const size_t width = kernel->get_rta_layout().num_named_words; HasFlatRtas(kernel_params) && width > 0) {
             const KernelArgs& args = *kernel_params.args;
             for (uint32_t i = 0; i < args.num_nodes(); ++i) {

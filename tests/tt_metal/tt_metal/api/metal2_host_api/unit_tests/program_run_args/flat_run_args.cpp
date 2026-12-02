@@ -239,13 +239,13 @@ TEST_F(ProgramRunArgsTestGen1, CPU_TypedArgByNameFails) {
         ThrowsMessage<std::runtime_error>(HasSubstr("must be set through KernelArgs")));
 }
 
-TEST_F(ProgramRunArgsTestGen1, CPU_LayoutOfAnotherSchemaFailsEvenWithoutValidation) {
+TEST_F(ProgramRunArgsTestGen1, CPU_LayoutOfAnotherSchemaFails) {
     Program program(*mesh_device_, MakeSpec(UntypedSchema()));
     const auto layout = std::make_shared<const ArgLayout>(ArgLayout::from_schema(TypedSchema()));
     KernelRunArgs kra{.kernel = KernelSpecName{"dm_kernel"}};
     kra.args.emplace(layout, kNodes);
     EXPECT_THAT(
-        [&] { program.set_program_run_args(Wrap(kra), ValidationMode::SKIP); },
+        [&] { program.set_program_run_args(Wrap(kra)); },
         ThrowsMessage<std::runtime_error>(HasSubstr("Was the ArgLayout built from this kernel's schema?")));
 }
 
