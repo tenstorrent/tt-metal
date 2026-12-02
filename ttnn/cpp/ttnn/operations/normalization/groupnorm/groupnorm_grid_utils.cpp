@@ -145,10 +145,20 @@ GroupNormShardedConfigAndGridSize determine_expected_group_norm_sharded_config_a
 }
 
 uint32_t compute_num_virtual_cols(uint32_t grid_x, int num_groups, uint32_t num_channels) {
-    // Non-tile-aligned C (logical): the tile padding follows the last channel, so keep every
-    // channel on one core rather than split the channels across cores.
+    if (grid_x == 0 || num_groups <= 0 || num_channels == 0 || num_channels % static_cast<uint32_t>(num_groups) != 0) {
+        return 0;
+    }
+    // Non-tile-aligned C: split only when every slice of the padded width is whole tiles and whole groups
+    // (C=40, 5 groups of 8: 2 slices of 32). A group straddling a tile (C=120, groups of 15) stays on one column.
     if (num_channels % ttnn::types::TILE_SIZE != 0) {
-        return (grid_x > 0 && num_groups > 0) ? 1 : 0;
+        const uint32_t tile = ttnn::types::TILE_SIZE;
+        const uint32_t padded = ((num_channels + tile - 1) / tile) * tile;
+        const uint32_t group_size = num_channels / static_cast<uint32_t>(num_groups);
+        uint32_t nvc = std::min<uint32_t>(grid_x, num_groups);
+        while (nvc > 1 && (padded % nvc != 0 || (padded / nvc) % tile != 0 || (padded / nvc) % group_size != 0)) {
+            nvc -= 1;
+        }
+        return nvc;
     }
     uint32_t nvc = std::min<uint32_t>(grid_x, num_groups);
     while (nvc > 0 && ((num_channels / nvc) % ttnn::types::TILE_SIZE != 0 || (num_groups % nvc) != 0)) {

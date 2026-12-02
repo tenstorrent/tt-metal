@@ -283,9 +283,9 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormMcastProgramF
         num_cores_per_batch,
         num_cores_per_group);
     TT_FATAL(
-        (C / geometry.num_virtual_cols) % num_channels_per_group == 0,
-        "per-core channels ({}) must be divisible by num_channels_per_group ({})",
-        C / geometry.num_virtual_cols,
+        geometry.per_core_width % num_channels_per_group == 0 || geometry.num_virtual_cols == 1,
+        "per-core width ({}) must be divisible by num_channels_per_group ({})",
+        geometry.per_core_width,
         num_channels_per_group);
     TT_FATAL(per_core_M_group_1 % tile_height == 0, "per_core_M must be divisible by TILE_HEIGHT");
     TT_FATAL(C % num_groups == 0, "Tensor C ({}) must be divisible by num_groups ({})", C, num_groups);
@@ -409,7 +409,8 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormMcastProgramF
         equal_batches_per_core ? (num_batches / num_batches_per_core_group_1) : num_virtual_rows;
     for (uint32_t i = 0; i < sender_groups_count; ++i) {
         uint32_t core_index = core_index_offset;
-        for (uint32_t j = 0; j < num_groups / num_groups_per_core; ++j) {
+        // One sender per channel column.
+        for (uint32_t j = 0; j < num_virtual_cols; ++j) {
             mcast_sender_core_ranges_all.insert(CoreRange(core_coords[core_index]));
             mcast_sender_core_ranges_group_1.insert(CoreRange(core_coords[core_index]));
             core_index += num_virtual_rows;
@@ -1329,6 +1330,8 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormMcastProgramF
     uint32_t gamma_tile_start_id = 0;
     uint32_t beta_tile_start_id = 0;
     uint32_t input_mask_tile_start_id = 0;
+    // Non-aligned C split across cores: every core holds the same whole groups, so all cores use the same mask tiles.
+    const bool shared_mask_groups = num_virtual_cols > 1 && C % tile_width != 0;
     uint32_t curr_virtual_core_x = 0;
     for (size_t i = 0; i < core_coords.size(); ++i) {
         auto core = core_coords[i];
@@ -1346,7 +1349,7 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormMcastProgramF
                 beta_tile_start_id = (beta_tile_start_id + gamma_beta_num_cols_tile_per_core) %
                                      (beta.value().physical_volume() / tile_width);
             }
-            if (input_mask.has_value()) {
+            if (input_mask.has_value() && !shared_mask_groups) {
                 // Wrap on the set size, not the whole tensor: the row-masked set is an offset off this.
                 input_mask_tile_start_id = (input_mask_tile_start_id + input_mask_num_tiles_per_core) % mask_set_tiles;
             }

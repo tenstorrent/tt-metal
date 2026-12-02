@@ -11,6 +11,7 @@
 
 #include <tt-metalium/data_formats/data_format.hpp>  // tt::DataFormat, tt::tile_size
 #include <ttnn/tensor/types.hpp>                 // tt::tt_metal::datatype_to_dataformat_converter
+#include "ttnn/operations/normalization/groupnorm/groupnorm_grid_utils.hpp"
 
 namespace ttnn::prim {
 
@@ -60,8 +61,12 @@ GroupNormInterleavedGeometry derive_groupnorm_interleaved_geometry(
 
     geometry.height_tiles = height / tile_height;
     geometry.width_tiles = width / tile_width;
-    if (logical_width % tile_width != 0) {
-        // Non-tile-aligned C: the tile padding follows the last channel, so all channels stay on one core.
+    if (tile_width == ttnn::types::TILE_SIZE) {
+        // Same rule as the grid picker.
+        geometry.num_virtual_cols = ttnn::operations::normalization::compute_num_virtual_cols(
+            grid.x, static_cast<int>(num_groups), logical_width);
+    } else if (logical_width % tile_width != 0) {
+        // Non-32 tile with non-aligned C: one column.
         geometry.num_virtual_cols = 1;
     } else {
         geometry.num_virtual_cols = std::min<uint32_t>(grid.x, num_groups);
@@ -100,10 +105,16 @@ GroupNormInterleavedGeometry derive_groupnorm_interleaved_geometry(
     geometry.batches_per_core_group_1 =
         num_batches > geometry.num_row_shards ? num_batches / geometry.num_row_shards : 1;
     geometry.batches_per_core_group_2 = geometry.batches_per_core_group_1;
-    geometry.groups_per_core = num_groups > geometry.num_col_shards ? num_groups / geometry.num_col_shards : 1;
+    // Non-aligned C split across cores: every core holds the same whole groups, and the last core's extra groups
+    // cover only tile padding.
+    const bool non_aligned_split = geometry.num_virtual_cols > 1 && logical_width % tile_width != 0;
+    geometry.groups_per_core = non_aligned_split ? geometry.per_core_width / geometry.channels_per_group
+                               : num_groups > geometry.num_col_shards ? num_groups / geometry.num_col_shards
+                                                                      : 1;
     geometry.rows_per_batch_per_core_group_1 = geometry.per_core_height_group_1 / geometry.batches_per_core_group_1;
+    const uint32_t span_width = non_aligned_split ? geometry.per_core_width : logical_width / geometry.num_virtual_cols;
     const auto [block_width_tiles, num_groups_per_reset] =
-        find_max_tile_span(logical_width / geometry.num_virtual_cols, geometry.channels_per_group, tile_width);
+        find_max_tile_span(span_width, geometry.channels_per_group, tile_width);
     geometry.block_width_tiles = block_width_tiles;
     geometry.num_groups_per_reset = num_groups_per_reset;
     geometry.block_height_tiles_group_1 = geometry.per_core_height_tiles_group_1 / geometry.batches_per_core_group_1;

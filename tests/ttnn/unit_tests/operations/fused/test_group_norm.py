@@ -1879,6 +1879,73 @@ def test_group_norm_channels_not_multiple_of_32(device, input_type, C, num_group
     )
 
 
+@pytest.mark.parametrize("use_mask", [False, True], ids=["no_mask", "mask"])
+@pytest.mark.parametrize("use_welford", [False, True], ids=["tile_reduction", "welford"])
+@pytest.mark.parametrize(
+    "N, C, num_groups",
+    [
+        (1, 40, 5),  # group size 8 divides the tile: padded 64 splits into 2 slices of 32
+        (1, 72, 9),  # 3 slices
+        (1, 100, 25),  # group size 4, 4 slices, the last slice has padding-only groups
+        (1, 168, 7),  # group size 24: slices of 96 hold 4 whole groups
+        (1, 48, 3),
+        (2, 40, 5),  # batch 2
+    ],
+)
+def test_group_norm_tile_non_aligned_channels_dram_params(device, N, C, num_groups, use_welford, use_mask):
+    # Gamma/beta/mask come from the public helper, as a model would build them. Each group gets its own
+    # scale and offset so that mixing groups, or counting tile padding, changes the numbers.
+    torch.manual_seed(0)
+    HW = 1024
+    x = torch.randn(N, C, HW, 1)
+    group_size = C // num_groups
+    for g in range(num_groups):
+        x[:, g * group_size : (g + 1) * group_size] = x[:, g * group_size : (g + 1) * group_size] * (g + 1) + 2 * g
+    gamma = torch.rand(C) + 0.5
+    beta = torch.randn(C)
+    expected = torch.nn.functional.group_norm(x, num_groups, weight=gamma, bias=beta, eps=1e-5)
+    expected = expected.permute(0, 2, 3, 1).reshape(N, 1, HW, C)
+
+    [gamma_t, beta_t], mask_t = ttnn.dram_group_norm_params_from_torch(
+        [gamma, beta], C, num_groups, device, core_grid=device.core_grid
+    )
+    tt_x = ttnn.from_torch(
+        x.permute(0, 2, 3, 1).reshape(N, 1, HW, C),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    out = ttnn.group_norm(
+        tt_x,
+        num_groups=num_groups,
+        weight=gamma_t,
+        bias=beta_t,
+        input_mask=mask_t if use_mask else None,
+        inplace=False,
+        use_welford=use_welford,
+    )
+    out = ttnn.to_torch(ttnn.from_device(out)).float()
+    assert out.shape == expected.shape
+    assert (out - expected.float()).abs().max().item() < 0.15
+
+
+@pytest.mark.parametrize(
+    "C, num_groups",
+    [
+        (120, 8),  # groups of 15 straddle tile edges
+        (100, 5),  # groups of 20: no slice of the padded 128 is whole tiles and whole groups
+        (48, 16),  # groups of 3
+    ],
+)
+def test_group_norm_rejects_tile_non_aligned_groups_straddling_tiles(device, C, num_groups, expect_error):
+    # Interleaved TILE input whose groups cannot be split across cores is rejected until #40280.
+    x = torch.randn(1, 1, 1024, C, dtype=torch.bfloat16)
+    tt_x = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    with expect_error(RuntimeError, "straddle tile edges"):
+        ttnn.group_norm(tt_x, num_groups=num_groups, inplace=False)
+
+
 def test_group_norm_rejects_host_input_mask(device, expect_error):
     # TILE layout: a ROW_MAJOR interleaved input is rejected earlier (it is unsupported
     # on the non-sharded path), which would pre-empt the host-input-mask check this test

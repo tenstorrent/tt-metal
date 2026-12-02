@@ -9,6 +9,7 @@
 #include "groupnorm_input_mask.hpp"
 
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
@@ -321,6 +322,26 @@ Tensor group_norm(
         "interleaved ROW_MAJOR input. Use TILE layout or a sharded input.",
         input_shape[-1],
         ttnn::types::TILE_SIZE);
+
+    // Interleaved TILE input with non-aligned C splits across cores only when the padded C divides into 2+ slices
+    // of whole tiles and whole groups (C=40, 5 groups). Otherwise groups straddle tile edges (C=120, 8 groups of
+    // 15) and all channels would stay on one core, much slower than aligned C: rejected until #40280.
+    // C below one tile has nothing to split.
+    if (!channels_tile_aligned && !input_tensor.is_sharded()) {
+        const uint32_t tile = ttnn::types::TILE_SIZE;
+        const uint32_t channels = input_shape[-1];
+        const uint32_t group_size = channels / static_cast<uint32_t>(num_groups);
+        const uint32_t padded_channels = ((channels + tile - 1) / tile) * tile;
+        const uint32_t slice_width = std::lcm(tile, group_size);
+        TT_FATAL(
+            padded_channels == tile || (padded_channels % slice_width == 0 && padded_channels / slice_width >= 2),
+            "Unsupported group_norm config: C={}, num_groups={} gives groups of {} channels that straddle tile edges "
+            "(tile width {}). Not supported yet; see #40280.",
+            channels,
+            num_groups,
+            group_size,
+            tile);
+    }
 
     const auto& input_padded_shape = input_tensor.padded_shape();
     const auto nhw = input_padded_shape[0] * input_padded_shape[1] * input_padded_shape[2];
