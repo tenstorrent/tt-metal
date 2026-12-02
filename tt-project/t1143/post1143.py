@@ -246,7 +246,7 @@ def switches(row):
         f"default {row.get('step_cache_default')}" + (f", reused {reused.group(1)} of {reused.group(2)} steps" if reused else ", no step reused")
         if row.get("step_cache_default") else "no default for this job (off)")
     fid = ", ".join(f"{k} {v}" for k, v in sorted(ap.items()) if k != "error") or "not read"
-    return (f"Sol-Attn {'off (H3_SOL_ATTN=0)' if arm.get('H3_SOL_ATTN') == '0' else 'tree default'}: schedule {row.get('sol_schedule')}, ran {row.get('pattern_ran', '')[:6]}..; "
+    return (f"Sol-Attn {'off (H3_SOL_ATTN=0)' if arm.get('H3_SOL_ATTN') == '0' else 'tree default'}: schedule {row.get('sol_schedule')}, ran {(row.get('pattern_ran') or '')[:6]}..; "
             f"low-res first steps {row.get('lowres_forwards')}{' (MINIMAX_H3_LOWRES_STEPS=0)' if arm.get('MINIMAX_H3_LOWRES_STEPS') == '0' else ''}; step cache {cache}; "
             f"first block: {fid}; ring attention matmul LoFi for this job: {row.get('ring_matmul_lofi')}; "
             f"load switches: {', '.join(f'{k}={v}' for k, v in sorted(sw.items()) if 'FIDELITY' in k or 'AGMM' in k or 'ADALN_PRECOMPUTE' in k or 'STEP_CACHE' in k) or 'none'}; "
