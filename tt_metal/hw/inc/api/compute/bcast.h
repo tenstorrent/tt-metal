@@ -34,9 +34,8 @@ template <BroadcastType bcast_type>
 constexpr DataCopyType unary_bcast_data_copy_type =
     (bcast_type == BroadcastType::NONE) ? DataCopyType::A2D : DataCopyType::B2D;
 
-// exact_col_bcast: COL broadcast keeps -0.0 and NaN in a 16-bit DEST (MOVB2D instead of ELWADD, slower).
-// keep_zero_sign = false: a 16-bit source's -0.0 and subnormals land in DEST as +0.0, for SFPU ops that
-// mishandle them.
+// exact_col_bcast: COL keeps -0.0 and NaN in a 16-bit DEST (MOVB2D, slower than ELWADD).
+// keep_zero_sign = false: -0.0 and subnormals land in DEST as +0.0, for SFPU ops that mishandle them.
 template <
     BroadcastType bcast_type,
     bool is_fp32_dest_acc_en = DST_ACCUM_MODE,

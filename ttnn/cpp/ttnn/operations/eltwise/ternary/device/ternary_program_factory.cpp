@@ -1362,9 +1362,8 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
         }
     }
 
-    // The addc LLK row-broadcast kernels stage each row-broadcast operand in a DFB of its own: they broadcast
-    // the operand's first row into that DFB, then read the tile back from it. The other TTT row-broadcast
-    // kernel broadcasts straight into DEST and needs none.
+    // Only the addc row-broadcast kernels stage a row-broadcast operand in its own DFB; the SFPU TTT kernel
+    // broadcasts straight into DEST.
     Group<std::pair<DFBSpecName, std::string>> llk_bcast_dfbs;  // {spec name, accessor name}
     std::map<std::string, std::string> kernel_defines;
     if (variant == TernaryVariant::TTT) {
