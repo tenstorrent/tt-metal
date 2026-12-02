@@ -7,10 +7,15 @@
 #           (fuse1109.py: the plain add that rebuilds the served 0.25 file bit for bit), converted weights never
 #           cached (create_cache off), cache folder dit_cache_<label> for the other components
 #   s025    the served Mystic 0.25 file as it is        s000   the served Turbo file as it is
+#   hf, lx  the HyperFlow 8-forward and the LightX2V 4-forward adapter over the plain H3 transformer, as the tree
+#           runs them with nothing set: H3_SOL_ATTN stays unset, so the attention is the tree's own default for
+#           the adapter (token mode `t`; the pattern that ran is in the clip's record); a `d` token on these
+#           labels asks every step dense by H3_SOL_DENSE_JOB=1 on the request. Their converted weights are read
+#           from dit_cache (links to sulphur's and task #772's caches) and never written (create_cache off).
 # Attention: H3_SOL_ATTN=0 at load, so every forward is dense (label ending in `sol`: sulphur's worker switches,
 # for Sol rows). MINIMAX_H3_LOWRES_STEPS=0 for every label: the tree gives Turbo-digest weights a low-res first
 # stage by default at 4 forwards and the Mystic file none; with 0 only strength, forwards and attention differ.
-# plan: comma list of f<forwards>-<d|s>-s<seed> and `step0` (the relayer's case-1 clip dddd-1344-c1-s42).
+# plan: comma list of f<forwards>-<d|s|t>-s<seed> and `step0` (the relayer's case-1 clip dddd-1344-c1-s42).
 # exit: 0 the plan is kept, 7 stopped by the clock or a signal (resumable), 6 the test failed, 2/3 bad input.
 set -o pipefail
 SHA=${1:?commit}; LABEL=${2:?label}; BUDGET=${3:-570}
@@ -41,6 +46,7 @@ export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_
   MINIMAX_H3_PROMPT_REUSE=0 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 MINIMAX_H3_LOWRES_STEPS=0 H3_TRANSFORMER_LAYOUT=comfy_pruned
 TURBO=/home/sulphur/models/v1/v1t.safetensors; M025=/home/sulphur/models/v1/v1tm025.safetensors
 export T1109_LORA=/home/sulphur/models/mystic-h3/MysticXXX_MMH3-V5.safetensors T1109_FUSE=$D/fuse1109.py T1109_STRENGTH=
+A=/home/smarton/models/lightx2v-h3-turbo; export T1109_ADAPTER=; TREE=0
 SOL=0; W8=${LABEL%sol}; [ "$W8" = "$LABEL" ] || SOL=1
 PLAN=f8-d-s42,f8-d-s44; OPT=
 case $W8 in
@@ -55,9 +61,20 @@ s0[0-9][0-9]) export H3_TRANSFORMER_FILE=$TURBO TT_DIT_CACHE_DIR=$R/dit_cache_$W
   # job 016 (s010) took 278 s of its 600 for the load and two clips: the third seed and two 4-forward cells ride
   # along (not f4-d-s43: five clips' lossless frames, 0.38 G each, keep the data folder under 10 G beside jit's 7.1 G)
   OPT=f8-d-s43,f4-d-s42,f4-d-s44 ;;
+hf | lx) [ $SOL = 0 ] || { echo "T1109_INPUT no sol label of an adapter: $LABEL"; exit 2; }
+  TREE=1; unset H3_TRANSFORMER_LAYOUT; export TT_DIT_CACHE_DIR=$R/dit_cache
+  if [ $W8 = hf ]; then export T1109_ADAPTER=$A/minimax_h3_hyperflow_8step_v1.0.safetensors
+    LEAF=transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0
+    PLAN=f8-t-s42,f8-t-s44,f8-t-s43; OPT=   # at 10 s with a start frame the tree's default runs HyperFlow all dense
+  else export T1109_ADAPTER=$A/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
+    LEAF=transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0
+    PLAN=f4-t-s42,f4-t-s44,f4-t-s43; OPT=f4-d-s42,f4-d-s44   # the default is one dense step, then sparse: the dense ends ride along
+  fi
+  LEAF=$R/dit_cache/minimax-h3/$LEAF/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json ;;
 *) echo "T1109_INPUT unknown label $LABEL"; exit 2 ;;
 esac
-if [ $SOL = 1 ]; then
+if [ $TREE = 1 ]; then :   # H3_SOL_ATTN stays unset: the tree's own default for the adapter
+elif [ $SOL = 1 ]; then
   export H3_SOL_ATTN=1 H3_SOL_TAU=1.13 H3_SOL_DENSE_STEPS=3   # sulphur's worker (h3.py SOL_ENV)
   PLAN=f8-s-s42,f8-s-s44; OPT=f8-s-s43
 else
@@ -68,7 +85,7 @@ E=$TT_DIT_CACHE_DIR/minimax-h3
 O=$R/out/$LABEL
 export T1109_ROOT=$O T1109_LABEL=$LABEL T1109_CASES=$R/cases.json T1109_FRAME=$R/frames/ex4-first.png \
   T1109_STEP0=/home/smarton/fasth3/data/t1066/frames T1109_PLAN=$PLAN T1109_OPT=$OPT
-for f in $H3_TRANSFORMER_FILE $LEAF $T1109_FUSE $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer \
+for f in $H3_TRANSFORMER_FILE $T1109_ADAPTER $LEAF $T1109_FUSE $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer \
   $E/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP $E/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de \
   $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32 $E/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1 \
   $E/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44/TP1_0_mesh4x8_fp32_c438824acc5c7 \
@@ -76,7 +93,7 @@ for f in $H3_TRANSFORMER_FILE $LEAF $T1109_FUSE $B/ttnn/ttnn/_ttnn.so $B/build_R
   [ -e "$f" ] || { echo "T1109_INPUT missing $f"; exit 3; }
 done
 [ -z "$(find $TT_DIT_CACHE_DIR -maxdepth 4 -xtype l 2>/dev/null | head -1)" ] || { echo "T1109_INPUT broken link under $TT_DIT_CACHE_DIR"; exit 3; }
-[ "$BUDGET" != check ] || { echo "T1109 check ok: $LABEL on $SHA, build $BUILD, plan $PLAN, optional ${OPT:-none}, strength ${T1109_STRENGTH:-file}, sol $SOL"; exit 0; }
+[ "$BUDGET" != check ] || { echo "T1109 check ok: $LABEL on $SHA, build $BUILD, plan $PLAN, optional ${OPT:-none}, strength ${T1109_STRENGTH:-file}, sol $SOL, adapter ${T1109_ADAPTER:-none}, H3_SOL_ATTN ${H3_SOL_ATTN-unset}"; exit 0; }
 DRIVER=$D/drive_t1109.py
 if [ "${T1109_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and names, no device opened
   DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1109_${LABEL}_collect.py
@@ -89,7 +106,7 @@ left=$((START + BUDGET - $(date +%s)))
 mkdir -p $O/home $R/tmp; cd $O || exit 3
 rm -f $O/stopped
 export HOME=$O/home T1109_DEADLINE=$((START + BUDGET - 40)) T1109_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
-printf '%s=%s\n' LABEL "$LABEL" SHA "$SHA" left "$left" job "$T1109_JOB" cache "$TT_DIT_CACHE_DIR" plan "$PLAN" opt "$OPT" strength "$T1109_STRENGTH"
+printf '%s=%s\n' LABEL "$LABEL" SHA "$SHA" left "$left" job "$T1109_JOB" cache "$TT_DIT_CACHE_DIR" plan "$PLAN" opt "$OPT" strength "$T1109_STRENGTH" adapter "$T1109_ADAPTER"
 DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1109_${LABEL}_job.py
 cp $DRIVER $DRV
 timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \

@@ -30,12 +30,18 @@ device_fault_after() {
 }
 running_id() { tt-device-mcp status 2>/dev/null | awk '/^RUNNING/ { r = 1; next } /^QUEUED/ { r = 0 } r && $1 ~ /^[0-9]+$/ { print $1; exit }'; }
 place() { tt-device-mcp status 2>/dev/null | awk -v id="$1" '/^QUEUED/ { q = 1; next } /^RECENT/ { q = 0 } q && $2 == id { print $1; f = 1; exit } END { if (!f) print "0 (running or ended)" }'; }
+risk() {  # what could stop a job's clips fitting, by label
+  case $LABEL in
+    hf | lx) echo "What could stop its clips fitting: the adapter's cached device weights not loading as a cache hit (the driver then stops at once: nothing is converted, nothing written), the first clips' compile without a warm-up; the driver stops starting clips at 530 s and the rest goes to one more job" ;;
+    *) echo "What could stop two clips fitting: the LoRA fuse in memory at load (30-100 s), device weights built without the cache (up to about 250 s), the first clip's compile (about 45 s); the driver stops starting clips at 530 s and the rest goes to one more job" ;;
+  esac
+}
 submit() {  # the submit script, and a note the moment the broker has the job
   local out rc=0 id
   out=$($D/blx04-submit.sh "$1" 2>&1) || rc=$?
   printf '%s\n' "$out"
   id=$(printf '%s\n' "$out" | sed -n 's/^job=\([0-9][0-9]*\).*/\1/p' | head -1)
-  [ -z "$id" ] || ttp note "task #1109 sweep: blx04 job $id ($LABEL, ltx-rt ${SHA:0:12}) submitted $(now), place $(place "$id") in line, 600 s preemptable. What could stop two clips fitting: the LoRA fuse in memory at load (30-100 s), device weights built without the cache (up to about 250 s), the first clip's compile (about 45 s); the driver stops starting clips at 530 s and the rest goes to one more job" >> $D/$N.log 2>&1 || true
+  [ -z "$id" ] || ttp note "task #1109 sweep: blx04 job $id ($LABEL, ltx-rt ${SHA:0:12}) submitted $(now), place $(place "$id") in line, 600 s preemptable. $(risk)" >> $D/$N.log 2>&1 || true
   return $rc
 }
 post() {  # export and strips of what the label has kept so far (CPU; one at a time through fasth3-cpu)
