@@ -23,7 +23,9 @@ void ChipProgram::routing_args(KernelDescriptor& kernel_descriptor) const {
              {names::kRoutingExchangeHeaderBytes, model.routing_header_padded_bytes},
              {names::kRoutingExchangeExpertCountBlockBytes, model.expert_count_block_bytes},
              {names::kRoutingExchangeInstanceBlockBytes, model.instance_block_bytes},
-             {names::kRoutingExchangeMaxPacketPayloadBytes, model.max_payload_bytes}}) {
+             {names::kRoutingExchangeMaxPacketPayloadBytes, model.max_payload_bytes},
+             {names::kRoutingExchangeFabric1d, int64_t(model.fabric_1d())},
+             {names::kRoutingExchangeRelaySlots, int64_t(model.relay_slots_per_parity)}}) {
         named_arg(kernel_descriptor, name, value);
     }
     // (this chip's index: a per-chip define - chip_values)
@@ -95,10 +97,43 @@ Args ChipProgram::send_block(const SendKey& key) const {
             routing_words.at(second_y ? "calls_s2" : "calls_s"),
             routing_words.at(second_y ? "ready2" : "ready"),
             u32(*model.node(coord).mesh_id)});
-    for (uint32_t destination :
-         destinations) {  // (a word a destination: its fabric chip id - the fabric routes the packet there)
-        add(out, destination != my_chip ? u32(model.node_of_index(destination).chip_id) : 0u);
+    if (!model.fabric_1d()) {
+        for (uint32_t destination :
+             destinations) {  // (a word a destination: its fabric chip id - the fabric routes the packet there)
+            add(out, destination != my_chip ? u32(model.node_of_index(destination).chip_id) : 0u);
+        }
+        return out;
     }
+    // 1D: a word a destination - the hops along this sender's connection | (1 + the relay slot on the turn chip) << 8
+    // (0: straight into the destination's DRAM slot); then the relay's watcher NoC, landing base and flags base
+    // (router_fabric_sends.hpp routing_exchange_word, RoutingExchangeSendArgs)
+    const uint32_t my_row = coord.first, my_column = coord.second;
+    for (uint32_t destination : destinations) {
+        if (destination == my_chip) {
+            add(out, 0u);
+            continue;
+        }
+        const uint32_t row = destination / model.mesh_columns, column = destination % model.mesh_columns;
+        uint32_t word = 0;
+        if (key.y) {
+            TT_FATAL(column == my_column, "moe_head (1D): a Y sender's destination {} off my column", destination);
+            word = model.y_hops(my_row, row, key);
+        } else {
+            word = model.x_hops(my_column, column, key.direction());
+            if (row != my_row) {
+                const uint32_t turn = my_row * model.mesh_columns + column;
+                word |= (1 + model.relay_slot(turn, my_chip, destination)) << 8;
+            }
+        }
+        TT_FATAL(
+            (word & 0xFFu) >= 1 && (word & 0xFFu) < 256, "moe_head (1D): hops {} to {}", word & 0xFFu, destination);
+        add(out, word);
+    }
+    add(out,
+        Args{
+            noc_xy_word(model.virtual_core(model.watcher)),
+            arena_base + u32(model.relay_offset),
+            word("yhello") + u32(kRelayFlagsOffset)});
     return out;
 }
 

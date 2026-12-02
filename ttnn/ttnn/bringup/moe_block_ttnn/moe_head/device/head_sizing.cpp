@@ -1615,6 +1615,44 @@ std::string coord_string(int row, int column) {
 
 }  // namespace head_sizing_detail
 
+RoutingPaths routing_paths_1d(uint32_t mesh_rows, uint32_t mesh_columns, bool ring, bool wrap_y, uint32_t links) {
+    const uint32_t num_chips = mesh_rows * mesh_columns, port_links = 2;
+    RoutingPaths out{0, 0, 0, (mesh_rows - 1) * (mesh_columns - 1)};
+    for (uint32_t source = 0; source < num_chips; ++source) {
+        const uint32_t source_row = source / mesh_columns, source_column = source % mesh_columns;
+        std::map<std::tuple<int, int, int>, uint32_t> packets;  // (0 x | 1 y, direction, link)
+        for (uint32_t destination = 0; destination < num_chips; ++destination) {
+            if (destination == source) {
+                continue;
+            }
+            const uint32_t row = destination / mesh_columns, column = destination % mesh_columns;
+            if (column == source_column) {
+                const bool up =
+                    wrap_y ? 2 * positive_modulo(int64_t(row) - source_row, mesh_rows) <= mesh_rows : row > source_row;
+                ++packets[{1, up ? 2 : 3, 0}];
+            } else {
+                const int64_t forward_distance = positive_modulo(int64_t(column) - source_column, mesh_columns);
+                const bool forward = ring ? 2 * forward_distance <= mesh_columns : column > source_column;
+                const int link = (destination % port_links) < links ? int(destination % port_links) : 0;
+                ++packets[{0, forward ? 1 : 0, link}];
+            }
+        }
+        // (my own chip: on the first Y sender)
+        for (auto& [key, count] : packets) {
+            if (std::get<0>(key) == 1) {
+                ++count;
+                break;
+            }
+        }
+        for (const auto& [key, count] : packets) {
+            (std::get<0>(key) == 0 ? out.max_x_packets : out.max_y_packets) =
+                std::max(std::get<0>(key) == 0 ? out.max_x_packets : out.max_y_packets, count);
+        }
+        out.max_senders = std::max<uint32_t>(out.max_senders, packets.size());
+    }
+    return out;
+}
+
 std::variant<RoutingPaths, std::string> routing_paths(
     uint32_t mesh_rows, uint32_t mesh_columns, bool ring, uint32_t links, const std::vector<uint8_t>& first_hops) {
     const int port_links = 2;  // (ROUTING_L: the routing exchange's port tables)

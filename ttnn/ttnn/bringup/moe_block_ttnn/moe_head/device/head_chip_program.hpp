@@ -156,9 +156,20 @@ private:
         const std::vector<uint32_t>& compute_args, size_t num_prefix_args, uint32_t core_x, uint32_t core_y) const;
     std::vector<Args> engine_destinations() const;
     XDirection latent_direction(uint32_t from, uint32_t to) const;
-    // (push peer_coord's (direction, link) port: its fabric chip/mesh word, then its noc word)
+    // (push peer_coord's (direction, link) port: its fabric chip/mesh word, then its noc word; 1D: the chip id field is
+    // `hops`, the hops from me to the peer along my sending port's direction)
     void add_peer_port(
-        std::vector<uint32_t>& sends, const Coord& peer_coord, XDirection direction, uint32_t link) const;
+        std::vector<uint32_t>& sends,
+        const Coord& peer_coord,
+        XDirection direction,
+        uint32_t link,
+        uint32_t hops) const;
+    // (1D: what goes in a fabric chip id field - the hops; 2D: the chip's fabric chip id)
+    uint32_t fabric_chip_field(const Coord& peer_coord, uint32_t hops) const {
+        return model.fabric_1d() ? hops : u32(model.node(peer_coord).chip_id);
+    }
+    // (1D: a Y sender's relay block - router_fabric_sends.hpp RoutingExchangeRelayArgs)
+    Args relay_block(const SendKey& key) const;
     Args reduce_scatter_block(XDirection direction, uint32_t link) const;
     Args latent_block(XDirection direction, uint32_t link) const;
     Args logits_block(XDirection direction, uint32_t link) const;
