@@ -90,6 +90,8 @@ No push: a measure and a look. Serves o379 (progress every 2 h; receipt once the
 - New in run 4095: `fin1110.py` (PCC of two sets of final rows: whole latent, top 45% band, under it, per still),
   `sheet1110.py` (strips stacked into one sheet), `fin1110.sh [cell]` (one fasth3-cpu turn: `final-pcc.jsonl` in the result
   folder and `strips/sheet-<cell>.png`), `wake1110.sh R <epoch>` (passes at `ref.done`; `B` now reads run 4095's rc).
+  `table1110.py` prints TABLE.txt from `ROWS.tsv`, `bgkept.jsonl`, `table-answer.txt` (hand-written at step B),
+  `table-head.txt`, `table-notes.txt` and `final-pcc.jsonl`.
   Scratch of run 4095: the path in `tt-project/state/runs/4095/scratch.path` (the old `/tmp/t1110.NjBGfR` went with the reboot).
 
 ## Next steps
@@ -101,8 +103,8 @@ B. At `ref-10s-448x256-s44/ref.done` (`wake1110.sh R`; the device-rows-through-t
    reference's `final.pt` over the whole latent and the top 45% band (a few lines with `ref1110.py`'s helpers, through
    fasth3-cpu); write `TABLE.txt` (tree sha, model, where it ran, attention, length, size, forwards, kept_50/100/min, stills,
    strip, `export:` line), the answer by RULE.txt, what the half size could hide (both models repaint on seed 44 at half
-   size, so the cell says nothing about Mystic against Turbo; a port fault that needs many tokens, 31 k at 1344x768 against
-   3.5 k here, would not show), what was not run (full size 4.6 days, the 28 h cell, ctl2); `ttp notify` (normal, under
+   size, so the cell says nothing about Mystic against Turbo; a port fault that needs many rows, 72,576 video rows at 10 s
+   1344x768 against 8,064 here, would not show; the '31 k against 3.5 k' of an earlier note was the 4 s count), what was not run (full size 4.6 days, the 28 h cell, ctl2); `ttp notify` (normal, under
    2000 characters, the rest in the sheet) with the sheet path; `ttp obligation receipt o379`. Then wait on `wake1110.sh P`.
 P. At `refpre1110.rc` (`wake1110.sh P`, about 04:15 PST 12-02): read
    `strips/ref-fp32torch-mystic025-exact-10s-896x512-prediction-f1.png` beside `strips/dev-mystic025-dense-10s-896x512.png`

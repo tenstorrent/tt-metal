@@ -1,0 +1,25 @@
+Case: LTX ex4 (hedgehog and rabbit at the garden-store counter), start frame only, video-half prompt, seed 44,
+  10 s (243 frames), 448x256, 8 Euler forwards, video sigmas [1.0, 0.988235, 0.972973, 0.952381, 0.923077, 0.878049, 0.8,
+  0.631579, 0.0]. The served size is 1344x768: this cell is a third of it on each side (why: 'Not run, and why' below).
+Models: Mystic 0.25 = /home/sulphur/models/v1/v1tm025.safetensors (10Eros-Max v1.0 Turbo with the Mystic add-on at 0.25);
+  plain Turbo = /home/sulphur/models/v1/v1t.safetensors.
+Tree: ltx-rt 2c54fa19e0ee (the device rows). The reference rows: the official diffusers MiniMax-H3 modules (the copy of
+  diffusers pull request 14355 at /home/smarton/fasth3/data/t1029/src/diffusers-pr14355) in fp32 torch on blx04's CPU
+  (4 threads, cores 16-23), exact attention, torch VAE; script tt-project/t1110/ref1110.py.
+Read by RULE.txt (written 15:19 PST 12-01, before these clips were opened; not rewritten).
+
+export: -c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p -x264-params colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv,
+  24 fps, no sharpen, from lossless frames: every row. Stills and bgkept are taken from that export. The export is one for
+  all rows; the frames under it are not: a device row's frames are the device VAE's yuv420p output, a torch-VAE row's
+  frames are the torch VAE's rgb24 output.
+attention: the device rows are dense by the off switch (the driver asserts H3_SOL_ATTN=0 is the only H3_SOL_ switch and
+  that no Sol schedule is requested; no Sol-Attn line in the run logs of job 008 and job 031; 8 forwards a cell with equal
+  steady step times). The reference rows are torch's exact attention.
+same inputs: the prompt text and its token ids (equal to the device's), the start frame (the device's prepared keyframe;
+  its difference to the official resize of the source is 0), the start noise (bit-equal to the device job's), the sampler,
+  the sigma list, the forwards. The reference encodes the prompt itself (released Qwen3-VL, fp32) and the start frame
+  itself (fp32 torch VAE encoder: PCC 0.99958 against the device's start-frame rows). Turbo's device job read noise,
+  start frame and prompt files byte-identical to the Mystic job's.
+the look: an AI's (Claude), on stills at 0/25/50/75/100% of each clip (the strip files), not on playback.
+bgkept: top 45% band of frame 0 searched for in the later frame (zoom 1.0-2.2, shift); kept_min the lowest of 25/50/75/100%.
+  Band by RULE.txt: >= 0.60 kept, < 0.40 repainted, between says nothing. The stills decide.
