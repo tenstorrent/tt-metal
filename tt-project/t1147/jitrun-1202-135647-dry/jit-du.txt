@@ -1,0 +1,15 @@
+11704M	/home/smarton/fasth3/data/t925/jit
+17156M	/home/smarton/fasth3/data/t875/jit
+12174M	/home/smarton/fasth3/data/t1115/jit
+403M	/home/smarton/fasth3/data/t789/jit
+23M	/home/smarton/fasth3/data/t811/jit
+19M	/home/smarton/fasth3/data/t856/jit
+19M	/home/smarton/fasth3/data/t864/jit
+1940M	/home/smarton/fasth3/data/t865/jit
+362M	/home/smarton/fasth3/data/t884/jit
+1080M	/home/smarton/fasth3/data/t893/jit
+86M	/home/smarton/fasth3/data/t897/jit
+90M	/home/smarton/fasth3/data/t903/jit
+1965M	/home/smarton/fasth3/data/t906/jit
+1115M	/home/smarton/fasth3/data/t913/jit
+94M	/home/smarton/fasth3/data/t955/jit

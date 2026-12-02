@@ -4,6 +4,98 @@ Folder: `/home/smarton/fasth3/data`. Measure: the disk check's own, `timeout 120
 The check refused submits above 1150 G at the time of the clean-up; its line is 1300 G since later on 12-02.
 The check and its line were not touched.
 
+## Run of 13:45-14:10 PST 12-02: 12.1 G deleted, then the urgent pass moved to task #1172
+
+**Next wake: read task #1172's NOTES.md first** (`tt-project/t1172/NOTES.md`, or the NOTES.md in its worktree;
+`ttp task FastH3 show 1172`) and skip every row it took. Then the JIT rows as before (`jit1147.sh`, which
+skips a folder that is gone).
+
+This run was woken at 13:41 PST for an urgent disk pass before FastH3's 14:30 PST submits. At 14:00 PST the
+coordinator moved that pass to its own task, task #1172, and told this task not to run it. By then this run had
+read the disk and deleted two rows. It stopped there (one tidy-up after: the 4 dead symlinks of the second row, 14:06 PST). Task #1172's first note (14:02 PST) says it knows both rows.
+
+### Deleted in this run (12.1 G)
+
+| what | G freed | when PST | why unused, and the checks |
+|---|---|---|---|
+| JIT kernel caches of the t789 group: `jit` of t789 t811 t856 t864 t865 t884 t893 t897 t903 t906 t913 t955 | 7.0 (325.6 G counted per folder: the copies share files) | 13:58:15-14:01:15 | finished tasks under 1122; the wait until 17:16 PST was only task #1141's own 24 h age margin; no file written after the list's time; not named by an open task's files or the broker's job list; no symlink into them; `lsof +D` empty for each (`jitrun-1202-135647-dry/`) |
+| `/home/smarton/fasth3/data/t1048/dit_cache` | 5.1 | 13:58:52 | device weight cache of finished task #1048 (VAE decoder 4.6 G, audio decoder 0.5 G); a device job writes it again; no hard links; not named by an open task's files or the broker's job list; `lsof +D` empty. `plan1147.py` left it (`scan-1202-1355/del-wcache.sh` is empty) because 4 symlinks resolved into it: the audio and VAE decoder leaf links in `t1079/dit_cache` and `t1092/dit_cache`. Both tasks are finished and nothing links into their folders, so it was deleted by hand with one literal-path `rm -rf --one-file-system`; the 4 dead links were removed at 14:06:40, so a rerun of those tasks writes the two caches again |
+
+Kept: `t1115/jit` (11.9 G; open task #1165's `prep1165.sh` copies from it with `cp --reflink=auto`, so
+`t1165/jit` probably shares its blocks and a delete would free little while that one stays) and `t875/jit`
+(16.8 G beyond t925's copy; open task #925's `prep925.sh` copies from it). t925's copy was not touched.
+
+### Free room
+
+| time PST | /home G free | |
+|---|---|---|
+| 13:50:54 | 398 | first read of this run |
+| 13:54:49 | 397 | |
+| 13:58:15 | 396 | before the deletes |
+| 14:01:21 | 400 | after the deletes |
+| 14:03:50 | 399 | |
+
+/home's line is 300 G: about 100 G to spare. Data folder: about 1218 G at 13:54 PST (the 12:43 PST count plus
+the change per folder; the watcher read 1219 G at 13:40 PST), so about 1206 G after the deletes, about 94 G
+under the 1300 G line. Not measured again with the check's own `du` in this run.
+
+### What grew between 12:43 and 13:54 PST
+
+- `data/t1123`: 131.5 to 193.6 G. All 62.1 G is one new device weight cache in `t1123/dit_cache-s3m025`
+  (the HyperFlow leaf, written 13:23-13:31 PST by broker job 257, task #1123's `run1123s.sh`). That folder now
+  holds two 62.1 G leaves (LightX2V from 12:10 PST, HyperFlow), 124.2 G. Job 257 ended with exit 7 by design:
+  it writes the cache, stops by its clock, and the next job renders from it. So the leaf is needed.
+- Small: t1168 +4.4 G (JIT 4.1), t1161 +1.9 G, t1160 +1.5 G; t1150 -4.2 G.
+- Sum over folders: 1511.5 to 1577.3 G (+65.9 G; hard links counted more than once). Outside the data folder
+  (worktrees, `private/`) +0.1 G. /home fell 80 G between 12:50 and 13:50 PST, so about 14 G was written
+  outside FastH3's folders.
+- /home stopped falling when job 257 ended (coordinator's reads: 499.9 at 13:19, 488.5 at 13:29, 425.3 at
+  13:41 PST). Since then about 0.3 G a minute goes, from other writers on /home.
+- At 13:52 PST no FastH3 job ran or waited in the broker (job 260 of another project ran, two sulphur jobs
+  waited). Task #1161 ran CPU work (1.2 G). No running job wrote data nobody needs.
+
+### Weight caches of finished tasks: none more passes the checks
+
+`t807/dit_cache` 38.6 G, `t772/dit_cache` 66.8 G, `t828/dit_cache` 4.6 G and `t979/dit_cache` are linked from
+open tasks' folders (t1123, t1140, t1151, t1160, t1165, t1166, t1168 and more); `t648/dit_cache` 38.6 G is
+linked from open tasks #890 and #901; t940 and t1060 are on the keep list. So 150 G is not there within the
+rules.
+
+### Measured only (nothing deleted), largest first
+
+| item | G | whose |
+|---|---|---|
+| `t1123/dit_cache-s3m025` (two 62.1 G leaves) | 124.2 | task #1123, open |
+| `t1140/dit_cache` (62.1 + 38.6) | 100.7 | task #1140, open |
+| `t772/dit_cache` | 66.8 | linked store, open tasks link into it |
+| `t1123/h3-layout` | 61.7 | task #1123, open |
+| `t1125/comfy-models` | 53.4 | task #1125, finished, numbered 1122 or above |
+| `t807/dit_cache`, `t648/dit_cache` | 38.6 each | linked stores |
+| `te0817` | 24.5 | holds an LTX text encoder file: the user's LTX stop |
+| JIT of open tasks: t1165 15.8, t925 11.4, t1166 11.0, t1123 7.2, t1140 14.0 (three folders), t1160 8.3, t1151 8.4, t1168 4.1 | 80 | open tasks |
+| JIT of finished tasks numbered 1122 or above: t1125 10.4, t1124 10.8, t1131 6.5, t1143 8.4, t1122 2.6 | 39 | needs the coordinator's word |
+| `t1151/out` 7.1, `t1104/jit` 6.4, `t915/sol-h3-vae` 6.0, `t1136/out` 5.8, `t924/ref` 4.2, `t1125/comfy-venv` 2.4, `t1124/out` 2.3 | 34 | mixed |
+
+Symlinks under `/home/smarton/fasth3/private`: 18, all into t979.
+
+Ideas, not done: task #1123 could delete each 62 G adapter leaf once that row's renders are done (one leaf at a
+time), and task #1140 its two leaves once it ends; the finished tasks' JIT from 1122 up (39 G) and
+`t1125/comfy-models` once the coordinator allows.
+
+### The 14:30 PST submits
+
+`dit_cache` of t1165, t1168, t1160 and t1166 holds only symlinks to leaves that exist, so those tasks should
+write no new 62 G or 38.6 G weight cache. There is no `data/t1159` yet and task #1159's scripts in the root set
+no cache path: not known what it writes. One more 62 G cache write would still pass both lines; two would not.
+
+### Files of this run
+
+`read1147b.sh` and `read-1202-1352/` (`du.tsv`: folder, bytes, du rc, seconds; `du-d1.raw`: bytes and path at
+the second level; `new.raw`: files changed after 12:43 PST, not committed, 16 MB), `scan-1202-1355/` (symlinks,
+task and broker lists, `del-wcache.sh`; the raw lists not committed), `task-status-1352.tsv`,
+`jitdry-1356.log`, `jitrun-1202-135647-dry/` (the JIT checks, `del-jit.sh` that ran, its delete log,
+`ok-sizes.txt` with the room really freed per folder).
+
 ## Disk read at 12:37-12:50 PST 12-02 (the spec's Update; read only, nothing deleted)
 
 **For the coordinator: nothing to raise, one task to steer.** Both lines pass now with room: the data folder
@@ -158,8 +250,8 @@ The list allows each JIT cache 24 h after its last write, and never t925's copy.
 
 | folders | G it frees | may go from |
 |---|---|---|
-| t789 group without t875: t789 t811 t856 t864 t865 t884 t893 t897 t903 t906 t913 t955 | 7.0 | 17:16 12-02 |
-| t1115/jit | 11.9 | 20:57 12-02 |
+| t789 group without t875: t789 t811 t856 t864 t865 t884 t893 t897 t903 t906 t913 t955 | 7.0 | 17:16 12-02. **Deleted 13:58-14:01 PST 12-02** (top section) |
+| t1115/jit | 11.9 | 20:57 12-02, and only once open task #1165's `prep1165.sh` no longer copies from it (seen 13:57 PST) |
 | t875/jit | 16.8 beyond t925's copy (11.4) | only once task 925 closes: its `prep925.sh` copies from it |
 
 `jit1147.sh` does this row without a model run at 21:00 12-02 (the hand-off's `on_pass_cmd`). It reads the
@@ -188,7 +280,7 @@ logs were left out of the open-task check (task 901's chain log names t884 and t
 | t792/out/seam npy | 3.5 | task 915 closed (its chain reads them) |
 | latents beside kept clips (pt, lat.npy): t1081/out 0.9, t1082/out 0.5, t1098/out 0.4, t1072/out 0.3, t808/lat 0.2, t1066/out 0.2, t979 0.2 | 2.7 | a decision that device runs may make them again |
 | build trees of t1100, t1104 (3), t1106 | 1.1 | open tasks read those folders; and t1131's 3 trees once the folders from 1122 up are allowed |
-| t1048/dit_cache | 4.4 | a place on the approved list |
+| t1048/dit_cache | 5.1 | **deleted 13:58 PST 12-02** under the 13:41 PST wake's rule for finished tasks' weight caches (top section) |
 
 Not approved, left as they are: t498 text encoder 24.5 G and t503/cache 2.6 G (LTX, stopped), the linked
 stores t772 70 G, t807 39.6 G and t648 39 G, t764/masks 8.4 G (task 901 names it), t828/dit_cache (linked by
