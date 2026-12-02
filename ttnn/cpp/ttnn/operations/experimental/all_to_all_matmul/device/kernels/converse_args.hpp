@@ -139,15 +139,29 @@ enum : uint32_t {
     TX_BATCH,
     CB_TX_ADDRS,
     CB_TX_META,
-    COUNT  // then TensorAccessorArgs(output)
+    MAX_DESTS,  // most destinations on one tx core in the plan (1 on a ring)
+    COUNT       // then TensorAccessorArgs(output)
 };
 }  // namespace tx_writer_ct
 
-// Per-core: the fabric connection block first (build_ccl_fabric_rt_args, consumed by the kernel's cursor),
-// then these slots, relative to the end of that block, then one h_local per head from HEADS.
+// Per-core: the fabric connection block first (append_fabric_connection_rt_args, consumed by the kernel's cursor; both
+// flags 0 on an idle core), then these slots, relative to the end of that block: NUM_DESTS destination blocks
+// (tx_writer_dest) from DESTS, then NUM_HEADS head words (head_word) after them. A ring core has one destination; on a
+// line, a core can carry several (up to MAX_DESTS).
 namespace tx_writer_rt {
-enum : uint32_t { DST_MESH_ID, DST_CHIP_ID, PEER_NOC_X, PEER_NOC_Y, NUM_HEADS, HEADS, COUNT = HEADS };
+enum : uint32_t { NUM_DESTS, NUM_HEADS, DESTS, COUNT = DESTS };
 }  // namespace tx_writer_rt
+
+namespace tx_writer_dest {
+enum : uint32_t { DST_MESH_ID, DST_CHIP_ID, PEER_NOC_X, PEER_NOC_Y, COUNT };
+}  // namespace tx_writer_dest
+
+// One word per head, in the tx reader's head order: the head's local index on its destination and the destination's
+// index into the core's destination blocks.
+namespace head_word {
+constexpr uint32_t H_LOCAL_MASK = 0xFFFF;
+constexpr uint32_t DEST_SHIFT = 16;
+}  // namespace head_word
 
 // Common: what is the same on every tx core of the chip (the output address is the only per-call value).
 namespace tx_writer_common {
