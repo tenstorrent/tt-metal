@@ -65,7 +65,7 @@ Tensor group_norm(
     std::optional<bool> inplace,
     std::optional<Layout> output_layout,
     std::optional<int> num_out_blocks,
-    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config,
+    std::optional<DeviceComputeKernelConfig> compute_kernel_config,
     const std::optional<Tensor>& negative_mask,
     bool use_welford,
     const std::optional<Tensor>& output_tensor) {

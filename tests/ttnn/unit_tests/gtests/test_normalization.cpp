@@ -26,6 +26,7 @@
 #include <numbers>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #include <tt-metalium/data_formats/bfloat16.hpp>
@@ -908,6 +909,46 @@ TEST_F(NormalizationSmoke, DistributedLayerNormPostWelford2DGridRejected) {
 // in the native op's positions; input_mask and the other deprecated arguments are ignored.
 // Input is (N, 1, HW, C) channels-last; weight / bias are (1, 1, 1, C).
 // ---------------------------------------------------------------------------
+
+// Positional calls against the native op's signature (as tt-mlir's runtime, op model and EmitC emit them) still
+// bind to ttnn::group_norm with every argument in its native slot.
+static_assert(std::is_invocable_r_v<
+              ttnn::Tensor,
+              decltype(&ttnn::group_norm),
+              const ttnn::Tensor&,                             // input_tensor
+              int,                                             // num_groups
+              float,                                           // epsilon
+              std::optional<ttnn::Tensor>,                     // input_mask
+              std::optional<ttnn::Tensor>,                     // weight
+              std::optional<ttnn::Tensor>,                     // bias
+              std::optional<ttnn::MemoryConfig>,               // memory_config
+              std::optional<DataType>,                         // dtype
+              std::optional<ttnn::CoreGrid>,                   // core_grid
+              std::optional<bool>,                             // inplace
+              std::optional<Layout>,                           // output_layout
+              std::optional<int>,                              // num_out_blocks
+              std::optional<ttnn::DeviceComputeKernelConfig>,  // compute_kernel_config
+              std::optional<ttnn::Tensor>,                     // negative_mask
+              bool>);                                          // use_welford
+[[maybe_unused]] static ttnn::Tensor group_norm_native_positional_call(
+    const ttnn::Tensor& input, const ttnn::Tensor& mask, const ttnn::Tensor& weight, const ttnn::Tensor& bias) {
+    return ttnn::group_norm(
+        input,
+        32,
+        1e-5f,
+        mask,
+        weight,
+        bias,
+        ttnn::DRAM_MEMORY_CONFIG,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        false);
+}
 
 // Covers: interleaved DRAM TILE input with weight and bias. Every group holds as many +1 as -1
 // samples, so mean = 0 and var = 1 exactly; y = x * rstd * 2 + 0.5 with rstd = 1/sqrt(1 + 1e-5)

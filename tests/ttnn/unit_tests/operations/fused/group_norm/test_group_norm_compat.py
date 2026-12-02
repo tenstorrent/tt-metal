@@ -37,7 +37,8 @@ DEPRECATED_ARGS = ("input_mask", "negative_mask", "core_grid", "num_out_blocks",
 
 # The once-per-process warnings are only observable from a fresh process, and that process needs the device. The test
 # takes no device fixture and comes first, so it runs before any test here opens the module-scoped device.
-_WARN_ONCE_SCRIPT = textwrap.dedent("""
+_WARN_ONCE_SCRIPT = textwrap.dedent(
+    """
     import torch
     import ttnn
 
@@ -64,7 +65,8 @@ _WARN_ONCE_SCRIPT = textwrap.dedent("""
             )
     finally:
         ttnn.close_device(device)
-    """)
+    """
+)
 
 
 def test_deprecated_args_warn_once_per_process():
@@ -139,9 +141,34 @@ def test_native_call_matches_new_call(device, shape, num_groups, sharded):
     assert torch.equal(ttnn.to_torch(native_style), ttnn.to_torch(new_style))
 
 
-def test_dtype_must_match_input(device):
+def test_tt_mlir_emitpy_call(device):
+    """The keyword call tt-mlir's EmitPy backend generates for its group_norm op."""
+    torch.manual_seed(0)
+    shape, num_groups = (1, 1, 1024, 320), 32
+    C = shape[-1]
+    tt_x = create_ttnn_input_tensor(torch.randn(shape).to(torch.bfloat16), device, dtype=BF16, layout=TILE)
+    gamma, beta = _affine(device, C)
+    input_mask = ttnn.to_device(ttnn.create_group_norm_input_mask(C, num_groups, 1), device)
+
+    emitted = ttnn.group_norm(
+        tt_x,
+        input_mask=input_mask,
+        weight=gamma,
+        bias=beta,
+        num_groups=num_groups,
+        epsilon=EPS,
+        memory_config=DRAM,
+        core_grid=None,
+        inplace=False,
+        num_out_blocks=None,
+    )
+    plain = ttnn.group_norm(tt_x, num_groups, weight=gamma, bias=beta, epsilon=EPS, memory_config=DRAM)
+    assert torch.equal(ttnn.to_torch(emitted), ttnn.to_torch(plain))
+
+
+def test_dtype_must_match_input(device, expect_error):
     tt_x = create_ttnn_input_tensor(torch.randn((1, 1, 64, 128)), device, dtype=BF16, layout=TILE)
-    with pytest.raises(RuntimeError, match="dtype"):
+    with expect_error(RuntimeError, "dtype"):
         ttnn.group_norm(tt_x, 4, epsilon=EPS, dtype=ttnn.float32)
 
 
@@ -155,20 +182,20 @@ def test_output_layout_applied(device):
     assert torch.equal(ttnn.to_torch(rm_out), ttnn.to_torch(ttnn.to_layout(tile_out, RM)))
 
 
-def test_output_layout_refused_in_place(device):
+def test_output_layout_refused_in_place(device, expect_error):
     shape = (1, 1, 256, 640)
     mem = block_shard_memory_config(shape, (4, 4), layout=TILE, dtype=BF16, device=device)
     tt_x = create_ttnn_input_tensor(torch.randn(shape), device, dtype=BF16, layout=TILE, memory_config=mem)
-    with pytest.raises(RuntimeError, match="(?i)in-place"):
+    with expect_error(RuntimeError, "(?i)in-place"):
         ttnn.group_norm(tt_x, 32, epsilon=EPS, inplace=True, output_layout=RM)
 
 
-def test_packed_weight_refused(device):
+def test_packed_weight_refused(device, expect_error):
     C = 128
     packed = ttnn.create_group_norm_weight_bias_rm(torch.randn(C).to(torch.bfloat16), C, 2)
     tt_w = ttnn.from_torch(packed, dtype=BF16, layout=RM, device=device, memory_config=DRAM)
     tt_x = create_ttnn_input_tensor(torch.randn((1, 1, 64, C)), device, dtype=BF16, layout=TILE)
-    with pytest.raises(ValueError, match="create_group_norm_weight_bias_rm"):
+    with expect_error(ValueError, "create_group_norm_weight_bias_rm"):
         ttnn.group_norm(tt_x, 4, epsilon=EPS, weight=tt_w)
 
 
