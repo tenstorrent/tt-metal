@@ -74,7 +74,20 @@ def mode() -> str:
     from . import route_1d
 
     m = settings.get("HISTORY_GATHER")
-    return "rows_axes" if m == "rows" and route_1d.is_1d() else m
+    if m == "rows" and route_1d.is_1d() and settings.get("HISTORY_ROWS_TRANSPORT") == "mesh":
+        return "rows_axes"  # (the path before HISTORY_ROWS_TRANSPORT: rows -> rows_axes on 1D)
+    return m
+
+
+def axes_transport() -> bool:
+    """P1D HISTORY_ROWS_TRANSPORT: HISTORY_GATHER=rows moves its rows (bf16, or P.77's bfp4 records) with per-axis
+    gathers (TP then SP, stock high_bw_all_gather a cluster axis; FABRIC_1D-capable) into compact staging, then
+    slice_writes them into the persistent buffer's fixed owner slots (q R + row): the same bytes at the same rows as
+    the whole-mesh gather (cluster_axis None, 2D only). auto: axes on a 1D fabric, the mesh gather on 2D."""
+    from . import route_1d
+
+    t = settings.get("HISTORY_ROWS_TRANSPORT")
+    return t == "axes" or (t == "auto" and route_1d.is_1d())
 
 WIDTH = 512  # a compressed row (bf16)
 REC = 320  # P.77: a bfloat4_b row record (ttnn.bringup.ckv_bfp4; tt/compressor.BFP4_ROW_BYTES)
@@ -162,7 +175,7 @@ def acquire(mesh, rows: int, key=None, owners: int | None = None, tails: tuple =
 
 def _wanted(key, rows: int, owners: int | None, tails: tuple, bfp4: bool) -> list:
     """(key, rows, owners of the 4-D view or None, bfp4) of every buffer a cache holds."""
-    want = [(key, int(rows), owners if tails else None, bfp4)]
+    want = [(key, int(rows), owners if (tails or axes_transport()) else None, bfp4)]  # (axes: the view slice_writes)
     want += [(("tail", owners * m) + (("bfp4",) if bfp4 else ()), owners * m, owners, bfp4) for m in tails]
     if bfp4:
         assert owners is not None and int(rows) % owners == 0, ("P.77: the local record buffer's size", rows, owners)
@@ -234,9 +247,43 @@ def gather(ckv_cache, local_rows: int, start: int) -> tuple[ttnn.Tensor, int]:
     return buf.tensor, R  # (the kept tensor, not the op's new wrapper: DS41-149)
 
 
+def _axes_rows(ckv_cache, buf: HistoryBuffer, lo: int, hi: int, owners: int) -> None:
+    """P1D (HISTORY_ROWS_TRANSPORT axes): every owner's local rows [lo, hi) -> rows [q R + lo, q R + hi) of ``buf``:
+    (bfp4: packed into the local record buffer first) the rows sliced, gathered over TP (a TP-dedup cache) then SP
+    into compact staging [1, 1, owners (hi - lo), w] (owner order r TP + c, the whole-mesh gather's), viewed
+    [1, owners, hi - lo, w] and slice_written into ``buf.view``."""
+    from .page_copy import on as pos_dynamic
+    from .page_copy import pages_of
+
+    mesh = buf.mesh
+    m = hi - lo
+    assert buf.view is not None and 0 <= lo < hi, ("P1D axes: the buffer's 4-D view", lo, hi)
+    if buf.bfp4:
+        loc = _pack(ckv_cache, lo, hi)
+        if pos_dynamic():
+            part = pages_of(loc, lo, m, [1, 1, m, REC])
+        else:
+            part = ttnn.slice(loc, [0, 0, lo, 0], [1, 1, hi, REC], memory_config=DRAM, sub_core_grids=sub_cores(loc))
+    else:
+        part = ckv_cache.slab.slice_rows(lo, hi)
+    src = part
+    dedup = owners > mesh.shape[SP_AXIS]
+    for axis in ((TP_AXIS, SP_AXIS) if dedup else (SP_AXIS,)):
+        out = ccl.all_gather(src, 2, axis)
+        if src is not part:
+            dealloc(src)
+        src = out
+    dealloc(part)
+    view = ttnn.reshape(src, [1, owners, m, buf.width])
+    ttnn.bringup.slice_write(view, buf.view, [0, 0, lo, 0], [1, owners, hi, buf.width], [1, 1, 1, 1], max_grid=max_grid())
+    dealloc(src)
+
+
 def _full(ckv_cache, buf: HistoryBuffer, local_rows: int, owners: int, axis) -> None:
     """Every owner's first ``local_rows`` local slab rows -> its fixed slot of ``buf`` (bfp4, P.77: packed into the
     chip's local record buffer first, the records gathered)."""
+    if axes_transport():  # P1D: per-axis gathers + slice_write (FABRIC_1D)
+        return _axes_rows(ckv_cache, buf, 0, local_rows, owners)
     slab = ckv_cache.slab
     s0, s1 = ccl._sems(buf.mesh, axis)
     if buf.bfp4:
@@ -412,6 +459,8 @@ def _tail(ckv_cache, buf: HistoryBuffer, h: int, local_rows: int, owners: int, a
     tails = tuple(getattr(ckv_cache, "_history_tails", ()) or ())
     if dyn and tails and local_rows - h < max(tails) <= local_rows:
         h = local_rows - max(tails)
+    if axes_transport():  # P1D: the tail over per-axis gathers + slice_write (same rows, same bytes)
+        return _axes_rows(ckv_cache, buf, h, local_rows, owners)
     m = local_rows - h
     small = _buffer(buf.mesh, ("tail", owners * m) + (("bfp4",) if buf.bfp4 else ()))
     assert small is not None and buf.view is not None, ("P.75: no tail buffer", owners, m)

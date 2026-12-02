@@ -342,6 +342,16 @@ TABLE = {
         "served compress_kv cache stays bf16 (decode reads it; owner). bf16 = the P.74 / P.75 bf16 history (BF16 + "
         "kv_window)",
     ),
+    "HISTORY_ROWS_TRANSPORT": Setting(
+        "auto",
+        ("auto", "axes", "mesh"),
+        "P1D (2026-12-02): how HISTORY_GATHER=rows moves the history (bf16 or HISTORY_FORMAT=bfp4 records). mesh = one "
+        "whole-mesh high_bw_all_gather (cluster_axis None: 2D fabrics only; on a 1D fabric HISTORY_GATHER=rows then "
+        "falls back to rows_axes, the path before); axes = per-axis gathers (TP then SP) into compact staging + "
+        "slice_write into the persistent buffer's owner slots (tt/history_gather._axes_rows): same bytes, same rows, "
+        "FABRIC_1D-capable, so rows' buffers, HISTORY_FORMAT=bfp4 and HISTORY_GATHER_HIDE's prefetch (the gather "
+        "overlapped with the Engram idle) all work on 1D; auto = axes on a 1D fabric, mesh on 2D",
+    ),
     "ROWS_AXES_BUFFERS": Setting(
         "persistent",
         ("persistent", "fresh"),
