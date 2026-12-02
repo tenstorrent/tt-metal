@@ -2862,7 +2862,7 @@ class MiniMaxH3Pipeline:
             num_audio_latents=num_audio_latents,
             on_event=on_event,
             condition_spec=condition_spec,
-            reference_kinds=[reference.kind for reference in prepared],
+            reference_kinds=[reference.job_kind for reference in prepared],
             on_video_frames=on_video_frames,
             on_audio=on_audio,
             sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(seed),
@@ -4245,7 +4245,7 @@ class MiniMaxH3Pipeline:
         counts alone cannot say where each block starts. Left out, it is derived as one `"video"` block
         covering the layout's video condition rows -- exactly `t2va` and `fl2va`.
 
-        `reference_kinds` is each reference's kind (`image`, `video` or `audio`) for a reference job, which
+        `reference_kinds` is each reference's `job_kind` (`image`, `video`, `audio` or `anchored-image`), which
         the spec cannot say: an image and a video reference are both `"video"` rows there. `keyframe_anchors` is
         `first` or `last` per keyframe of an image job, which the row count cannot say either. `sol_first_step` is
         the step of the Sol-Attn schedule this stage's first forward counts as (`_sol_first_step`), and

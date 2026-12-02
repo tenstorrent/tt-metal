@@ -163,6 +163,11 @@ class MiniMaxH3PreparedReference:
     anchor: str | None = None
 
     @property
+    def job_kind(self) -> str:
+        """The kind :func:`policy.sol_ref_job_kind` reads: an anchored picture is no plain image reference."""
+        return self.kind if self.anchor is None else "anchored-image"
+
+    @property
     def num_video_rows(self) -> int:
         """Packed video rows, for the ``(1, 2, 2)`` patch H3 packs video latents with."""
         return self.num_latent_frames * (self.latent_height // 2) * (self.latent_width // 2)
@@ -365,9 +370,9 @@ def build_ref2va_packed_sequence(
     # An anchored picture is the clip's own first or last frame: its rows take the
     # target's grid at that frame's time, as `build_packed_sequence` places an fl2va
     # keyframe, and it takes no slot on the shared clock.
+    last_time = rotary_time + packing._temporal_position_span(num_latent_frames) - _ROPE_FRAME_RESCALE
     for anchor, rows in anchored:
-        last = packing._temporal_position_span(num_latent_frames) - _ROPE_FRAME_RESCALE
-        position_ids[rows, 0] = rotary_time + (last if anchor == "last" else 0.0)
+        position_ids[rows, 0] = last_time if anchor == "last" else rotary_time
         position_ids[rows, 1:] = target_frame_grid
 
     video_indices = torch.cat(video_indices + [torch.arange(video_start, sequence_length)])

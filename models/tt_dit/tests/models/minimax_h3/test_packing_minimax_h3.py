@@ -14,6 +14,7 @@ import torch
 
 from ....pipelines.minimax_h3 import packing as p
 from ....pipelines.minimax_h3 import packing_ref2va as rp
+from ....pipelines.minimax_h3 import policy
 from ....pipelines.minimax_h3 import references as R
 
 # (label, latent_height, latent_width, num_frames, keyframe_anchors)
@@ -173,13 +174,17 @@ def test_ref2va_anchored_pictures_sit_on_the_targets_first_and_last_frame():
     start = rp.MiniMaxH3Reference(image=picture(1920, 1080), anchor="first")
     last = rp.MiniMaxH3Reference(image=picture(1344, 768), anchor="last")
 
-    _, plain = _ref2va_layout(sheet)
+    job_kind = lambda prepared: policy.sol_ref_job_kind([reference.job_kind for reference in prepared], ())
+    prepared, plain = _ref2va_layout(sheet)
     assert (plain.sequence_length, _digest(plain.position_ids), _digest(plain.token_tags)) == REF2VA_PLAIN
+    assert job_kind(prepared) == "reference"
 
-    # Anchored pictures are packed after the caller's own, on the target's canvas.
+    # Anchored pictures are packed after the caller's own, on the target's canvas. The job is a kind of its own:
+    # it has no Sol-Attn default entry, as the plain reference job has.
     prepared, layout = _ref2va_layout(start, sheet, last)
     assert [reference.anchor for reference in prepared] == [None, "first", "last"]
     assert [reference.image.size for reference in prepared[1:]] == [(1344, 768)] * 2
+    assert job_kind(prepared) == "media-reference"
 
     rows = 24 * 42
     sheet_end = TEXT_LEN + prepared[0].num_video_rows
@@ -207,6 +212,17 @@ def test_ref2va_anchor_is_first_or_last_on_an_image(expect_error):
         rp.MiniMaxH3Reference(image=picture, anchor="middle")
     with expect_error(ValueError, "anchor must be"):
         rp.MiniMaxH3Reference(video=np.zeros((22, 64, 64, 3), dtype=np.uint8), anchor="first")
+
+
+def test_ref2va_anchored_picture_is_refused_before_the_encode(expect_error):
+    """One picture per anchor, within 1:4 and 4:1, on a request that names its target size."""
+    anchored = lambda width, height: rp.MiniMaxH3Reference(image=np.zeros((height, width, 3), np.uint8), anchor="last")
+    with expect_error(ValueError, "one reference picture per anchor"):
+        _ref2va_layout(anchored(64, 64), anchored(64, 64))
+    with expect_error(ValueError, "must be within 1:4 and 4:1"):
+        _ref2va_layout(anchored(16, 80))
+    with expect_error(ValueError, "needs the target size"):
+        R.prepare_references([anchored(64, 64)], 158, 32000)
 
 
 @pytest.mark.parametrize("case", [BRINGUP, CANONICAL, T2VA], ids=lambda c: c[0])

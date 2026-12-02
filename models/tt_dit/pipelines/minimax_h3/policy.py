@@ -240,8 +240,8 @@ def sol_ref_job_kind(reference_kinds: Sequence[str] | None, keyframe_anchors: Se
     """The job kind `SOL_DEFAULT_ON_REF` is keyed by. `reference_kinds` is each reference's kind for a reference job,
     None for the others; `keyframe_anchors` is `first` or `last` per keyframe of an image job. The reference entries
     were judged with image references only and the image entries with a start frame only, so a job with a video or
-    audio reference and a job with a last frame (alone or beside a first frame) are kinds of their own: they have no
-    entry and run dense."""
+    audio reference, one with a reference picture anchored as its first or last frame (`anchored-image`) and a job
+    with a last frame (alone or beside a first frame) are kinds of their own: they have no entry and run dense."""
     if reference_kinds is not None:
         return "reference" if all(kind == "image" for kind in reference_kinds) else "media-reference"
     if not keyframe_anchors:
