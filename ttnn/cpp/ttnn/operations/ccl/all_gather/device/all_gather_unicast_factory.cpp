@@ -4,6 +4,10 @@
 
 #include "all_gather_unicast_factory.hpp"
 
+#include <map>
+
+#include <fmt/format.h>
+
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
@@ -448,14 +452,36 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
         .config = tt::tt_metal::ReaderConfigDescriptor{},
     });
 
-    auto writer_kernel_id = static_cast<tt::tt_metal::KernelHandle>(desc.kernels.size());
-    desc.kernels.push_back(tt::tt_metal::KernelDescriptor{
-        .kernel_source = "ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_writer.cpp",
-        .core_ranges = worker_core_range,
-        .compile_time_args = std::move(writer_compile_args),
-        .defines = std::move(writer_defines),
-        .config = tt::tt_metal::WriterConfigDescriptor{},
-    });
+    // Writer split: one writer kernel per fabric mux (mux path) or per direction (direct path), plus one on the
+    // workers of a direction with no neighbor. All share the source and the compile-time args.
+    auto writer_name = [&](uint32_t link, uint32_t dir) -> std::string {
+        if (!dir_active(dir)) {
+            return "writer_idle";
+        }
+        if (use_mux) {
+            return fmt::format("writer_l{}_d{}", link, dir);
+        }
+        return dir == 0 ? "writer_fwd" : "writer_bwd";
+    };
+    std::map<std::string, std::set<CoreRange>> writer_split_cores;
+    for (uint32_t link = 0; link < num_links; ++link) {
+        for (uint32_t dir = 0; dir < num_directions; ++dir) {
+            for (uint32_t w = 0; w < workers_per_dir; ++w) {
+                writer_split_cores[writer_name(link, dir)].emplace(worker_core(link, dir, w));
+            }
+        }
+    }
+    std::map<std::string, tt::tt_metal::KernelHandle> writer_kernel_ids;
+    for (const auto& [name, cores] : writer_split_cores) {
+        writer_kernel_ids.emplace(name, static_cast<tt::tt_metal::KernelHandle>(desc.kernels.size()));
+        desc.kernels.push_back(tt::tt_metal::KernelDescriptor{
+            .kernel_source = "ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_writer.cpp",
+            .core_ranges = CoreRangeSet(cores),
+            .compile_time_args = writer_compile_args,
+            .defines = writer_defines,
+            .config = tt::tt_metal::WriterConfigDescriptor{},
+        });
+    }
 
     ////////////////////////////////////////////////////////////////
     // Runtime args
@@ -495,6 +521,7 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
                 const CoreCoord mirror_core = mesh_device->worker_core_from_logical_core(core);
                 const CoreCoord partner_core = mesh_device->worker_core_from_logical_core(partner);
                 const auto neighbor = dir_neighbor(dir);
+                tt::tt_metal::KernelHandle writer_kernel_id = writer_kernel_ids.at(writer_name(link, dir));
 
                 const uint32_t stripe_step = is_forward ? num_devices - 1 : 1;
                 const uint32_t num_iters = is_forward ? fwd_iters : bwd_iters;
