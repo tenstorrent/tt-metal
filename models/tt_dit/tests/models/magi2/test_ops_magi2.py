@@ -419,3 +419,76 @@ def test_refiner_window_attention(mesh_device, latent, n_tail, blocks_per_shard,
 
     _check(f"refiner_window_attention[{name}]", out[:, rows], expected, pcc=ATTN_PCC, rmse=ATTN_RMSE,
            asserted=asserted, windows=len(windows), sp=sp, lowered=True)  # fmt: skip
+
+
+@ONE_CHIP
+def test_fused_experts_op_time(mesh_device):
+    """Timing of unified_routed_expert_moe (precise mode) at one device's MAGI-2 MoE shape: 3 local heads x 32 local
+    experts (96), 256 -> 1280 -> 256, swiglu7, x indexed by x_row_index, row-major output. Synchronized wall time per
+    call over several expert-count / row-count cases, to split the op's time into a fixed cost per expert and a cost
+    per routed row. Timing only (correctness: test_preview_moe_layer)."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2.layers_magi2 import hifi4
+
+    g_count, d, inter, n = 96, 256, 1280, 7232  # n: region rows per expert (the cond pass's all-gathered rows)
+    dev, rm = mesh_device, ttnn.ROW_MAJOR_LAYOUT
+    gen = torch.Generator().manual_seed(5)
+
+    def u32(t):
+        return ttnn.from_torch(t.to(torch.int32), dtype=ttnn.uint32, layout=rm, device=dev)
+
+    def weights(rows, cols):
+        return [ttnn.from_torch((torch.randn(1, rows, cols, generator=gen) / math.sqrt(rows)).bfloat16(),
+                                dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev) for _ in range(g_count)]  # fmt: skip
+
+    w_g, w_u, w_d = weights(d, inter), weights(d, inter), weights(inter, d)
+    x_rm = ttnn.from_torch(torch.randn(3 * n, d, generator=gen).bfloat16(), dtype=ttnn.bfloat16, layout=rm, device=dev)
+    idx_table = u32(torch.arange(g_count).view(1, g_count))
+    offsets = u32((torch.arange(g_count) * n).view(1, g_count))
+    x_row_index = u32(torch.randint(0, 3 * n, (1, g_count * n), generator=gen))
+    lofi = ttnn.init_device_compute_kernel_config(dev.arch(), math_fidelity=ttnn.MathFidelity.LoFi,
+                                                  fp32_dest_acc_en=False, packer_l1_acc=True)  # fmt: skip
+
+    def run(counts: list[int], cfg) -> float:
+        c = u32(torch.tensor(counts).view(1, g_count))
+
+        def call():
+            return ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
+                x_rm, offsets, c, idx_table, w_g, w_u, w_d, n, compute_kernel_config=cfg,
+                activation=ttnn.RoutedExpertActivation.SwiGluOai, x_row_index=x_row_index, output_row_major=True,
+            )  # fmt: skip
+
+        for _ in range(2):
+            ttnn.deallocate(call())
+        ttnn.synchronize_device(dev)
+        reps = 10
+        t0 = time.perf_counter()
+        for _ in range(reps):
+            ttnn.deallocate(call())
+        ttnn.synchronize_device(dev)
+        ttnn.deallocate(c)
+        return 1000 * (time.perf_counter() - t0) / reps
+
+    cases = {
+        "96x169 (cond mean)": [169] * 96,
+        "96x338 (CFG mean)": [338] * 96,
+        "96x32": [32] * 96,
+        "96x1": [1] * 96,
+        "48x338 + 48 empty": [338] * 48 + [0] * 48,
+        "24x338 + 72 empty": [338] * 24 + [0] * 72,
+        "12x1352 + 84 empty": [1352] * 12 + [0] * 84,
+        "1x7200 + 95 empty": [7200] + [0] * 95,
+        "all empty": [0] * 96,
+        "skewed (3000, 1500, 800, 93x120)": [3000, 1500, 800] + [120] * 93,
+    }
+    result = {}
+    for name, counts in cases.items():
+        result[name] = round(run(counts, hifi4(dev)), 3)
+        logger.info(f"FUSED OP TIME {name}: {result[name]} ms ({sum(counts)} rows)")
+    try:
+        result["96x169 LoFi bf16-dest"] = round(run([169] * 96, lofi), 3)
+    except Exception as e:  # noqa: BLE001
+        result["96x169 LoFi bf16-dest"] = f"{type(e).__name__}: {e}"[:200]
+    logger.info(f"FUSED OP TIMES {json.dumps(result)}")
+    _record(name="fused_experts_op_time", **result)
