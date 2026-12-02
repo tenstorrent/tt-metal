@@ -193,6 +193,71 @@ uint32_t max_ports(const KvDispatchMesh& mesh, uint32_t num_links) {
     return (axis(mesh.cols, mesh.wrap_x) + axis(mesh.rows, mesh.wrap_y)) * num_links;
 }
 
+// The ring span tables (moe_block::ring_table's layout: by mask rotated to position 0, then the tie bit), with every
+// span's legs capped at n / 2 hops: of the covering (forward, backward) spans, those within the cap, then the fewest
+// hops, then the shortest longer leg, then the tie. A row's tree is then at most 2 (X, 4-ring) + 4 (Y, 8-ring) hops
+// deep on the Galaxy torus instead of 2 + 6 (an 8-ring span 6 + 0 becomes 4 + 3): 6 hop classes instead of 8, so 2
+// fewer END waves a call (each ~7 us), for one extra hop on the few rows that need such spans.
+std::vector<uint8_t> capped_ring_table(uint32_t n, bool wrap) {
+    if (!wrap) {
+        return {0};
+    }
+    const int64_t cap = std::max<int64_t>(1, n / 2);
+    std::vector<uint8_t> t;
+    t.reserve(2u << n);
+    for (uint32_t rm = 0; rm < (1u << n); ++rm) {
+        std::vector<int64_t> offs;
+        for (uint32_t x = 1; x < n; ++x) {
+            if ((rm >> x) & 1u) {
+                offs.push_back(x);
+            }
+        }
+        for (uint32_t tie = 0; tie < 2; ++tie) {
+            if (offs.empty()) {
+                t.push_back(0);
+                continue;
+            }
+            std::vector<std::pair<int64_t, int64_t>> cands;
+            for (int64_t a = 0; a < n; ++a) {
+                for (int64_t b = 0; b < static_cast<int64_t>(n) - a; ++b) {
+                    const bool covers = std::all_of(offs.begin(), offs.end(), [&](int64_t o) {
+                        return o <= a || static_cast<int64_t>(n) - o <= b;
+                    });
+                    if (covers) {
+                        cands.emplace_back(a, b);
+                    }
+                }
+            }
+            const auto within = [&](const auto& c) { return std::max(c.first, c.second) <= cap; };
+            if (std::any_of(cands.begin(), cands.end(), within)) {
+                std::erase_if(cands, [&](const auto& c) { return !within(c); });
+            }
+            int64_t m = INT64_MAX;
+            for (auto [a, b] : cands) {
+                m = std::min(m, a + b);
+            }
+            std::erase_if(cands, [&](const auto& c) { return c.first + c.second != m; });
+            int64_t mm = INT64_MAX;
+            for (auto [a, b] : cands) {
+                mm = std::min(mm, std::max(a, b));
+            }
+            std::erase_if(cands, [&](const auto& c) { return std::max(c.first, c.second) != mm; });
+            std::sort(cands.begin(), cands.end());
+            const auto [a, b] = cands[cands.size() > 1 ? tie : 0];
+            t.push_back(static_cast<uint8_t>(a | (b << 4)));
+        }
+    }
+    return t;
+}
+
+moe_block::SpanTables capped_span_subs(uint32_t R, uint32_t C, bool wrap_x, bool wrap_y) {
+    return moe_block::SpanTables{
+        .wrap_x = wrap_x,
+        .wrap_y = wrap_y,
+        .xring = capped_ring_table(C, wrap_x),
+        .yring = capped_ring_table(R, wrap_y)};
+}
+
 // Classes: a row's hop generation is below (its first leg's hops) + (its turn's hops) <= the deepest span on X plus the
 // deepest on Y (the span tables' largest forward or backward hop count; a line's is n - 1). Tighter than gmax + 1 (8 vs
 // 10 on an 8x4 torus): fewer pools and staging classes in L1.
@@ -986,7 +1051,7 @@ uint32_t minimum_port_cores(const KvDispatchMesh& mesh, uint32_t num_links) {
 
 bool dispatch_geometry_fits(const KvDispatchMesh& mesh, uint32_t num_links, size_t num_cores) {
     const uint32_t K = workers_per_port(mesh, num_links, num_cores);
-    const auto spans = moe_block::span_subs(mesh.rows, mesh.cols, mesh.wrap_x, mesh.wrap_y);
+    const auto spans = capped_span_subs(mesh.rows, mesh.cols, mesh.wrap_x, mesh.wrap_y);
     const uint32_t G = hop_class_count(mesh, spans);
     // (P at most: every port's K workers on cores of their own)
     return G <= kMaxClasses && num_links <= kMaxLinks && producer_counts_fit(K, max_ports(mesh, num_links) * K);
@@ -1002,7 +1067,7 @@ SparseKvDispatchMeshWorkloadFactory::cached_mesh_workload_t SparseKvDispatchMesh
     std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared_variables;
     const auto& routes = fabric_routes(mesh_device, p.num_links);
     const auto& mesh = routes.mesh;
-    const auto spans = moe_block::span_subs(mesh.rows, mesh.cols, mesh.wrap_x, mesh.wrap_y);
+    const auto spans = capped_span_subs(mesh.rows, mesh.cols, mesh.wrap_x, mesh.wrap_y);
     const uint32_t hop_classes = hop_class_count(mesh, spans);
     std::vector<uint32_t> routing_args(spans.xring.begin(), spans.xring.end());
     routing_args.insert(routing_args.end(), spans.yring.begin(), spans.yring.end());
