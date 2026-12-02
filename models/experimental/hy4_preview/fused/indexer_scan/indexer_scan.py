@@ -479,11 +479,14 @@ class Scan:
         low = (bank & -bank).bit_length() - 1
         return low, bank - (1 << low)
 
-    def append_to(self, desc, coord, semaphore_base: int = 0, slots=None, rank=None):
+    def append_to(self, desc, coord, semaphore_base: int = 0, slots=None, rank=None, handover=None):
         """Append this piece to ``desc``, the ProgramDescriptor of chip ``coord`` (a layer program that also holds
         other pieces): 3 kernels on the 64 scan cores, their circular buffers and 2 program semaphores with ids
         ``semaphore_base`` and ``semaphore_base + 1``. The scan cores must not carry other kernels. The caller
         passes ``io_tensors()`` to generic_op along with its own.
+        handover (the scan, the merge and the cut as ONE program: fused/model Stack(sel_one)): (the merge's user
+        cores, the L1 address of a user core's count word): user u's root core counts the address of its survivor
+        into that word of user core u before it writes the survivor to DRAM (kernels/scan_writer.cpp HY4_SEL_ONE).
         slots (default: the object's): the users' slots in the key cache for THIS descriptor; rank (with frame
         tables): the layer's rank. One Scan (one query tensor, one step tensor, one survivor tensor) then serves
         every full-indexer layer of a step, a descriptor per layer."""
@@ -570,11 +573,17 @@ class Scan:
                     p = noc[self.core_of(user, bank + (1 << level))] if level < receives else None
                     partners += [p.x, p.y] if p is not None else [0, 0]
                 t = noc[self.core_of(user, target)] if target is not None else None
+                hand = []
+                if handover is not None:
+                    user_cores, counter = handover
+                    u = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*user_cores[user]))
+                    hand = [u.x | (u.y << 16), int(counter)]
                 writer_rt[x][y] = (
                     [receives, 0 if target is None else 1]
                     + partners
                     + ([t.x, t.y] if t is not None else [0, 0])
                     + [out.buffer_address(), (user * BANKS + bank) * pages_per_core]
+                    + hand
                 )
         kernels = [
             ttnn.KernelDescriptor(
@@ -595,7 +604,8 @@ class Scan:
                 core_ranges=cores,
                 compile_time_args=[scores_only, cfg.score_tiles, semaphore_base, cfg.ablate],
                 runtime_args=writer_rt,
-                defines=[("HY4_SEL_STAMPS", f"{int(self.stamps)}u")] if self.stamps is not None else [],
+                defines=([("HY4_SEL_STAMPS", f"{int(self.stamps)}u")] if self.stamps is not None else [])
+                + ([("HY4_SEL_ONE", "1")] if handover is not None else []),
                 config=ttnn.WriterConfigDescriptor(),
                 compiler_include_paths=[str(KERNEL_DIR)],
             ),
@@ -606,7 +616,11 @@ class Scan:
                 runtime_args=compute_rt,
                 defines=([("HY4_SCAN_QT_ROWS", "1")] if cfg.query_rows else [])
                 # (the kernel built for size: kernels/scan_compute.cpp; read when the program is built)
-                + ([("HY4_SCAN_OPT_SIZE", os.environ.get("HY4_SCAN_OPT_SIZE", os.environ.get("HY4_OPT_SIZE")))] if os.environ.get("HY4_SCAN_OPT_SIZE", os.environ.get("HY4_OPT_SIZE")) else []),
+                + (
+                    [("HY4_SCAN_OPT_SIZE", os.environ.get("HY4_SCAN_OPT_SIZE", os.environ.get("HY4_OPT_SIZE")))]
+                    if os.environ.get("HY4_SCAN_OPT_SIZE", os.environ.get("HY4_OPT_SIZE"))
+                    else []
+                ),
                 config=compute_config,
                 compiler_include_paths=[str(KERNEL_DIR)],
             ),
@@ -807,6 +821,56 @@ class Cut:
 
     def _io(self):
         return [self.scan.out, self.cuts, self.table]
+
+    def append_to(self, desc, coord, user_cores, state, wait_limit: int = 30_000_000):
+        """The cut as a part of ONE program with the scan and the merge (fused/model Stack(sel_one)): the kernel on
+        the merge's user cores ``user_cores`` (user u's on core u), on the data-movement processor the merge's user
+        kernel leaves free (RISCV_0, NOC_0); the survivor is in that kernel's buffer 0 on the core;
+        ``state``: the L1 address of a user core's state tile (kernels/cut.cpp HY4_SEL_ONE: the wait, the cut word); ``wait_limit``: the
+        merge's bound of ONE wait in polls (0: none); the cut's own is 6 of them, since the user kernel it waits for
+        may sit in 4 waits of its own before it gives up and counts: a cut that gave up first would leave that count
+        behind for the next launch. Buffers 3 and 4 and the program semaphores 0 .. users - 1 on the user cores."""
+        cfg, mesh = self.cfg, self.mesh_device
+        cores = _core_set(list(user_cores))
+        collector = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*user_cores[0]))
+        d = [(r, c) for r in range(mesh.shape[0]) for c in range(mesh.shape[1])].index(tuple(coord))
+        table = ttnn.get_device_tensors(self.table)[d]
+        rt = ttnn.RuntimeArgs()
+        for user, (x, y) in enumerate(user_cores):
+            rt[x][y] = [user, 0, int(state), 0, table.buffer_address(), collector.x, collector.y]
+
+        def cb(index, page, pages):
+            return ttnn.CBDescriptor(
+                total_size=page * pages,
+                core_ranges=cores,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.uint32, page_size=page)
+                ],
+            )
+
+        desc.kernels = list(desc.kernels) + [
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KERNELS}/cut.cpp",
+                core_ranges=cores,
+                compile_time_args=[cfg.users, cfg.chunks_per_bank.bit_length() - 1],
+                runtime_args=rt,
+                defines=[("HY4_SEL_ONE", "1"), ("HY4_SEL_WAIT", f"{min(6 * int(wait_limit), 0xFFFFFFF0)}u")]
+                + (
+                    [("HY4_SEL_STAMPS", f"{int(self.scan.stamps)}u")]
+                    if getattr(self.scan, "stamps", None) is not None
+                    else []
+                ),
+                config=ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
+                ),
+                compiler_include_paths=[str(KERNEL_DIR)],
+            )
+        ]
+        desc.cbs = list(desc.cbs) + [cb(3, TOPK * 4, 1), cb(4, 64, 1)]
+        desc.semaphores = list(desc.semaphores) + [
+            ttnn.SemaphoreDescriptor(id=u, core_ranges=cores, initial_value=0) for u in range(cfg.users)
+        ]
+        return desc
 
     def compile(self):
         ttnn.experimental.prepare_generic_op(self._io(), self.descriptor())

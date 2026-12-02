@@ -1,5 +1,14 @@
 # `fused/serve`: the serving loop, host side
 
+**Since 2026-12-01 the serving loop's code is not in this tree.** It lives in the plugin
+tenstorrent/vllm-tt-plugin-hy4, package `vllm_tt_plugin.hy4` (the scheduler, `policy.py`, `ServeConfig`, the store's
+books, the prompt side, the standalone server, the simulators): scheduling is the plugin's, this tree keeps the model.
+What is here: `board_engine.py` (`BoardEngine`: the device steps the loop drives; the plugin's
+`docs/HY4_SERVING_INTERFACE.md` is the contract), `generator_vllm_board.py` (the same engine as the class `vllm serve`
+loads), the stand-ins, the launch scripts, the tests, and the old module names (`policy.py`, `scheduler.py`,
+`server.py`, ...), each of which IS the plugin's module (`_plugin.py`: how the plugin is found). The text below and
+`RESULTS.md` describe the loop as it was designed and measured here; read "this directory's X.py" as the plugin's.
+
 State of this file: sections 1 to 6 written 2026-11-20 00:55 UTC before any code of this piece ran (section 4's row
 rule and section 5's tokeniser call corrected 01:25 UTC after the first measurements), from
 `AGENTX_SHAPE.md`, `agentx_model/`, `fused/kv_store/README.md` + `manager.py`, `handback/prefill_stack.md`,

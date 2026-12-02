@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``engine.Engine`` on the device: the six operations of the serving loop on
+"""The MODEL's side of the serving loop: the engine on the device. The loop itself (which pass is next, for whom,
+on which rows) is the plugin's (``vllm_tt_plugin.hy4``; ``_plugin.py``), and this class is what it drives: the steps
+of the plugin's docs/HY4_SERVING_INTERFACE.md (``engine.Engine`` there) on
 ``fused/model/prefill_decode_model.py`` ``PrefillDecodeModel(pool_frames=)`` (the prefill stack in a workbench, the
 fused decode model on a pool of frames through frame tables).
 
@@ -78,11 +80,25 @@ class BoardEngine:
         """Open the mesh and build the model (PrefillDecodeModel.open's arguments; pool_frames defaults to "auto")."""
         from models.experimental.hy4_preview.fused.model.prefill_decode_model import PrefillDecodeModel
 
+        return cls._built(PrefillDecodeModel.open, kwargs)
+
+    @classmethod
+    def on_mesh(cls, mesh_device, factory=None, **kwargs) -> "BoardEngine":
+        """``open`` on a mesh SOMEONE ELSE opened and will close (a vLLM worker's): the same arguments, the model
+        built by ``factory(mesh_device, **arguments)`` (default: PrefillDecodeModel)."""
+        if factory is None:
+            from models.experimental.hy4_preview.fused.model.prefill_decode_model import PrefillDecodeModel as factory
+
+        return cls._built(lambda **kw: factory(mesh_device, **kw), kwargs)
+
+    @classmethod
+    def _built(cls, build, kwargs) -> "BoardEngine":
+        kwargs = dict(kwargs)
         kwargs.setdefault("pool_frames", "auto")
         clock = kwargs.pop("pass_clock", None)
         sync = kwargs.pop("sync_before_read", None)  # (DecodeModel.sync_before_read: the wait releases the lock)
         spin = kwargs.pop("spin_wait", None)  # (serve/spin_wait.py: the host busy for most of a pass's wait)
-        engine = cls(PrefillDecodeModel.open(**kwargs), clock=clock)
+        engine = cls(build(**kwargs), clock=clock)
         if sync is not None:
             engine.model.dm.sync_before_read = bool(sync)
         if spin:
@@ -103,7 +119,54 @@ class BoardEngine:
         """The host's allocator books against the build's captures (PrefillDecodeModel.work_area_books): DRAM buffers
         allocated since the stack's capture that lie where its replay writes, and the same for the decode side's
         captures. No device program; call it in the thread that owns the device, between two passes."""
-        return self.model.work_area_books(when)
+        books = self.model.work_area_books(when)
+        if when == "shutdown":  # (said by the loop at its end: PrefillDecodeModel.close does not say it again)
+            self.model._work_area_at_close = True
+        return books
+
+    def model_switch(self, query) -> dict | None:
+        """The switches of the model on the device, from its next pass on (the loop's ``POST /admin/model`` hands
+        the query's fields it does not own itself here; a mapping of strings): sync_before_read=0|1; probe_every=N
+        [probe_replays=R] (the probes above); spin_wait=0|1 with spin_share, spin_margin_ms, spin_probe_every,
+        spin_at_once_ms, spin_track, spin_aim_ms (serve/spin_wait.py; a new estimate from its first pass on).
+        Returns what is in force, for the answer; None: this model has no decode model on a device."""
+        dm = getattr(self.model, "dm", None)
+        if dm is None:
+            return None
+        out = {}
+        for name in ("sync_before_read",):
+            if name in query:
+                setattr(dm, name, query[name] not in ("0", "false", ""))
+            out[name] = getattr(dm, name, None)
+        if "probe_every" in query:  # (the probes: the pass replayed behind every Nth pass)
+            self.probe_every = int(query["probe_every"])
+            self.probe_replays = int(query.get("probe_replays", self.probe_replays))
+        out["probe_every"] = self.probe_every
+        if "spin_wait" in query:
+            from models.experimental.hy4_preview.fused.serve.spin_wait import SpinWait
+
+            if query["spin_wait"] in ("0", "false", ""):
+                dm.spin = None
+            else:  # (spin_share, spin_margin_ms, spin_probe_every, spin_at_once_ms: SpinWait's arguments)
+                q, kw = query, {}
+                if "spin_share" in q:
+                    kw["share"] = float(q["spin_share"])
+                if "spin_margin_ms" in q:
+                    kw["margin_s"] = float(q["spin_margin_ms"]) / 1e3
+                if "spin_probe_every" in q:
+                    kw["probe_every"] = int(q["spin_probe_every"])
+                if "spin_at_once_ms" in q:
+                    kw["at_once_s"] = float(q["spin_at_once_ms"]) / 1e3
+                if "spin_track" in q:  # (the spin follows the pass: SpinWait(track=True, aim_s=))
+                    kw["track"] = q["spin_track"] not in ("0", "false", "")
+                if "spin_aim_ms" in q:
+                    kw["aim_s"] = float(q["spin_aim_ms"]) / 1e3
+                dm.spin = SpinWait(**kw)
+        out["spin_wait"] = dm.spin is not None
+        if dm.spin is not None:
+            out["spin"] = dict(share=dm.spin.share, margin_ms=1e3 * dm.spin.margin_s, probe_every=dm.spin.probe_every, at_once_ms=1e3 * dm.spin.AT_ONCE_S,
+                               track=dm.spin.track, aim_ms=1e3 * dm.spin.aim_s)  # fmt: skip
+        return out
 
     def _spent(self, kind: str, name: str, t0: float) -> None:
         seconds = time.perf_counter() - t0
@@ -212,7 +275,15 @@ class BoardEngine:
             wait = dm.last_wait_s
             if wait is not None and dm._trace_id is not None:
                 replay = dm.time_pass(self.probe_replays)
-                self.probes.append((len(blocks), live, max(b.position + len(b.rows) for b in blocks), round(1e3 * wait, 3), round(replay, 3)))
+                self.probes.append(
+                    (
+                        len(blocks),
+                        live,
+                        max(b.position + len(b.rows) for b in blocks),
+                        round(1e3 * wait, 3),
+                        round(replay, 3),
+                    )
+                )
                 self.probe_s += time.perf_counter() - t1
         for b, r in zip(blocks, out):  # (the scheduler's statistics: blocks by rows, by (drafts, accepted))
             self.block_rows[len(b.rows)] = self.block_rows.get(len(b.rows), 0) + 1
@@ -223,6 +294,7 @@ class BoardEngine:
     def probe_summary(self) -> dict:
         """The probes by rows in use and by the longest context of the pass: [samples, the wait in the loop ms, the
         same pass replayed back to back ms] (means), and the samples themselves."""
+
         def mean(v):
             return round(sum(v) / len(v), 3)
 
@@ -231,8 +303,17 @@ class BoardEngine:
             by_rows.setdefault(rows, []).append((wait, replay))
             edge = next(e for e in (8192, 65536, 131072, 262144, 1 << 40) if top <= e)
             by_ctx.setdefault(f"<= {edge}" if edge < 1 << 40 else "> 262144", []).append((wait, replay))
-        fold = lambda d: {str(k): [len(v), mean([a for a, _ in v]), mean([b for _, b in v])] for k, v in sorted(d.items(), key=lambda kv: str(kv[0]))}
-        return dict(samples=len(self.probes), seconds=round(self.probe_s, 2), by_rows=fold(by_rows), by_longest_context=fold(by_ctx), last=self.probes[-600:])
+        fold = lambda d: {
+            str(k): [len(v), mean([a for a, _ in v]), mean([b for _, b in v])]
+            for k, v in sorted(d.items(), key=lambda kv: str(kv[0]))
+        }
+        return dict(
+            samples=len(self.probes),
+            seconds=round(self.probe_s, 2),
+            by_rows=fold(by_rows),
+            by_longest_context=fold(by_ctx),
+            last=self.probes[-600:],
+        )
 
     def pass_cost(self, live_rows: int) -> float:
         """Seconds of a pass with that many rows in use: the measured pass by its live rows (serve/config.py: the

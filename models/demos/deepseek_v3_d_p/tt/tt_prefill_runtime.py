@@ -112,6 +112,13 @@ class TtPrefillRuntimeConfig:
     overlap_shared_expert_with_dispatch: bool = True
     # KV dedup, must match the cache allocation. None: sparse dedups, dense does not.
     tp_shard_kv: Optional[bool] = None
+    # The chunk the KV caches are striped by when it is not chunk_size (0 = chunk_size): PrefillRunParams.cache_chunk.
+    cache_chunk: int = 0
+
+    @property
+    def cache_chunk_size(self) -> int:
+        """The caches' block-cyclic period in tokens."""
+        return self.cache_chunk or self.chunk_size
 
     @property
     def sp_factor(self) -> int:
@@ -174,6 +181,25 @@ class TtPrefillRuntime:
         assert (
             config.max_seq_len % config.chunk_size == 0
         ), f"max_seq_len ({config.max_seq_len}) must be a multiple of chunk_size ({config.chunk_size})"
+        # A pass of fewer rows than the caches' period (cache_chunk): the cache-facing geometry and the re-striped
+        # writes live on this stack's TT_CCL, where every attention layer and indexer of the model finds them. Made
+        # before the model is built (the layers size their buffers by it). None: chunk_size is the caches' chunk.
+        self.cache_restripe = None
+        if config.cache_chunk and config.cache_chunk != config.chunk_size:
+            from models.demos.deepseek_v3_d_p.tt.hy4.restripe import CacheRestripe
+
+            assert config.max_seq_len % config.cache_chunk == 0, (config.max_seq_len, config.cache_chunk)
+            tt_ccl = get_tt_ccl(mesh_device)
+            assert tt_ccl.cache_restripe is None, "one stack a TT_CCL: this one already carries a short pass's geometry"
+            tt_ccl.cache_restripe = self.cache_restripe = CacheRestripe(
+                mesh_device,
+                tt_ccl,
+                sp_axis=config.sp_axis,
+                tp_axis=config.tp_axis,
+                chunk=config.chunk_size,
+                cache_chunk=config.cache_chunk,
+                num_links=2 if mesh_device.arch() == ttnn.Arch.BLACKHOLE else 1,
+            )
 
         self.model_built = False
         self.compiled = False
@@ -1433,6 +1459,11 @@ class TtPrefillRuntime:
                         f"_prepare_llama4_scale_offsets)."
                     )
                 ttnn.copy(src, self._trace_metadata.llama4_scale)
+            if self.cache_restripe is not None:
+                # The row gather's index is the host's, as the MTP geometry is: written in place, on this queue,
+                # ahead of the replay that reads it.
+                assert actual_start is not None, "a short pass (cache_chunk) needs actual_start on host for its re-stripe index"
+                self.cache_restripe.write(actual_start)
             self._stage_trace_inputs(input_tensor, metadata_msg, mtp_tokens, mtp_id_segments)
             if indexer_indices is not None:
                 if self._extras_are_caller_filled:

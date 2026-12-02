@@ -14,6 +14,7 @@ import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tt.hy4 import ihc as hy4_ihc
+from models.demos.deepseek_v3_d_p.tt.hy4 import ihc_fused as hy4_ihc_fused
 from models.demos.deepseek_v3_d_p.tt.kv_ack import zero_pad_and_ack
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.mla_2d import mla_2d_cache_layout, mla_class, uses_2d_tp
@@ -34,6 +35,7 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import ACTIVATION_SILU
 from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
 from models.demos.deepseek_v3_d_p.tt.tt_ffn import TtFfn
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCache, MlaKvCacheFormat
+from models.experimental.hy4_preview.tt import ihc as hy4_ihc_chain
 from models.experimental.hy4_preview.tt.ihc import TtIHCWrap
 
 # Optional per-layer MLA-vs-FFN host timing (rough ratio only). Gated by TT_PREFILL_BLOCK_TIMING=1.
@@ -817,13 +819,18 @@ class TtPrefillBlock(LightweightModule):
 
         # --- Attention ---
         # iHC: x is the packed fp32 streams; the attention sublayer sees their pre-weighted sum, in BF16.
+        _marks = getattr(self, "_trace_controller", None)
         if self.ihc:
             attn_in, ihc_post = self._ihc_pre(self.ihc_attn, x)
+            if _marks is not None:
+                _marks.mark(("ihc_pre_a", self.mla.layer_idx), fine=True)  # (the attention site's projection and mix)
         else:
             attn_in = x
         attn_norm_out = self.attn_norm(attn_in)
         if attn_in is not x:
             ttnn.deallocate(attn_in)
+        if _marks is not None:
+            _marks.mark(("norm_a", self.mla.layer_idx), fine=True)
         seq_len_local = attn_norm_out.shape[2]
         mla_out = self.mla.forward(
             attn_norm_out,
@@ -889,12 +896,13 @@ class TtPrefillBlock(LightweightModule):
                 return None, kv_cache, None
             return None, kv_cache
 
+        if _marks is not None:
+            _marks.mark(("o_proj", self.mla.layer_idx), fine=True)  # (the attention's epilogue; the pad zero)
         if self.ihc:
             x = self._ihc_post(self.ihc_attn, mla_out, x, ihc_post, free_streams=False)  # the caller owns x
         else:
             x = ttnn.add(x, mla_out, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(mla_out)
-        _marks = getattr(self, "_trace_controller", None)
         if _marks is not None:
             _marks.mark(("attn_out", self.mla.layer_idx))  # (o_proj and the residual / iHC write behind the attention)
         if _timing:
@@ -907,11 +915,15 @@ class TtPrefillBlock(LightweightModule):
         # --- FFN ---
         if self.ihc:
             ffn_in, ihc_post = self._ihc_pre(self.ihc_ffn, x)
+            if _marks is not None:
+                _marks.mark(("ihc_pre_f", self.mla.layer_idx), fine=True)  # (the FFN site's projection and mix)
         else:
             ffn_in = x
         ffn_norm_out = self.ffn_norm(ffn_in)
         if ffn_in is not x:
             ttnn.deallocate(ffn_in)
+        if _marks is not None:
+            _marks.mark(("norm_f", self.mla.layer_idx), fine=True)
         if return_kv_intermediates:
             # post_attention_layernorm output (the FFN norm), TP-sharded on hidden.
             kv_intermediates["post_attn_norm"] = ttnn.clone(ffn_norm_out)
@@ -933,6 +945,8 @@ class TtPrefillBlock(LightweightModule):
             ffn_out = self._dense_ffn_path(ffn_norm_out)
 
         ttnn.deallocate(ffn_norm_out)
+        if _marks is not None:
+            _marks.mark(("ffn", self.mla.layer_idx), fine=True)  # (the MoE / dense FFN behind its gate)
         if fold_residual:
             ttnn.deallocate(x)
             x = ffn_out
@@ -971,7 +985,25 @@ class TtPrefillBlock(LightweightModule):
 
     @staticmethod
     def _ihc_pre(wrap: TtIHCWrap, streams: ttnn.Tensor):
-        """iHC hc_pre: packed fp32 streams -> (the sublayer's BF16 input [1, 1, S/sp, H/tp], post [1, 1, S/sp, n])."""
+        """iHC hc_pre: packed fp32 streams -> (the sublayer's BF16 input [1, 1, S/sp, H/tp], post [1, 1, S/sp, n]).
+        HY4_PF_FUSE (tt/hy4/ihc_fused.py; off by default): with ``coef`` the site's coefficients behind the
+        hidden-axis all-gather are one program; with ``ihc`` the coefficients are spread over the columns once, the
+        mix and its cast are one program, and "post" is that spread tensor [1, 1, S/sp, 2n * 32] (pre | post), which
+        ``_ihc_post`` then takes as it is."""
+        fuse = hy4_ihc_fused.fuse()
+        if fuse:
+            n = wrap.n
+            g = hy4_ihc_fused.coefficients(wrap, streams) if "coef" in fuse else wrap.parametrize(wrap.project(streams))
+            if "ihc" in fuse:
+                spread = hy4_ihc_fused.broadcast(g)
+                ttnn.deallocate(g)
+                return hy4_ihc_fused.mix(streams, spread, n), spread
+            # coef alone: hc_pre's own mix on those coefficients
+            post = ttnn.slice(g, [0, 0, 0, n], [1, 1, streams.shape[-2], 2 * n])
+            y = hy4_ihc_chain._mix(hy4_ihc_chain._streams(streams, n), hy4_ihc_chain._cols(g, n))
+            y_bf = ttnn.typecast(y, hy4_ihc.SUBLAYER_DTYPE)
+            ttnn.deallocate(y)
+            return y_bf, post
         y, post = wrap.hc_pre(streams)
         y_bf = ttnn.typecast(y, hy4_ihc.SUBLAYER_DTYPE)
         ttnn.deallocate(y)
@@ -983,6 +1015,12 @@ class TtPrefillBlock(LightweightModule):
     ) -> ttnn.Tensor:
         """iHC hc_post: stream j += post_j * F(y), in fp32. Frees post (and the input streams when free_streams);
         not sublayer_out."""
+        if "ihc" in hy4_ihc_fused.fuse():  # (post is then _ihc_pre's spread coefficient tensor)
+            new = hy4_ihc_fused.post(streams, sublayer_out, post, wrap.n)
+            ttnn.deallocate(post)
+            if free_streams:
+                ttnn.deallocate(streams)
+            return new
         out_f = ttnn.typecast(sublayer_out, streams.dtype)
         new = wrap.hc_post(out_f, streams, post)
         ttnn.deallocate(out_f)

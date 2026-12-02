@@ -110,7 +110,13 @@ def test_draft_ring(monkeypatch):
         cache.attribute(kernels, t0)
         (total, parts, coord, core, ks), _ = RL.program_entry(desc, shape, cache)
         seen.append(
-            (state["n"], structure(desc, shape), parts["rta"] + parts["sems"] + parts["cbs"], parts["text"], buffers(desc, shape))
+            (
+                state["n"],
+                structure(desc, shape),
+                parts["rta"] + parts["sems"] + parts["cbs"],
+                parts["text"],
+                buffers(desc, shape),
+            )
         )
         state["n"] += 1
         return out
@@ -144,7 +150,15 @@ def test_draft_ring(monkeypatch):
             tins = 2 if getattr(model.draft_block.tin, "sharded", False) else 1
             tail = lambda tag: (
                 [f"tin{'ab'[i] if tins == 2 else ''}{tag}" for i in range(tins)]
-                + [f"post{tag}", f"hidden{tag}", f"gather{tag}", f"p1[mtp]{tag}", f"p2[mtp]{tag}", f"mlp[mtp]{tag}", f"head{tag}"]
+                + [
+                    f"post{tag}",
+                    f"hidden{tag}",
+                    f"gather{tag}",
+                    f"p1[mtp]{tag}",
+                    f"p2[mtp]{tag}",
+                    f"mlp[mtp]{tag}",
+                    f"head{tag}",
+                ]
             )
             names += tail("") + [n for i in range(len(model.draft_steps)) for n in tail(f".s{i + 1}")]
         assert len(names) == len(seen), (len(names), len(seen))
@@ -172,7 +186,10 @@ def test_draft_ring(monkeypatch):
     )
 
     def report(seq, seq_names, what):
-        for r in sorted({ring, DEFAULT_RING} | {DEFAULT_RING + k * 2048 for k in (2, 4, 5, 6, 7, 8, 10, 12, 16, 20, 24, 32, 48, 64, 96, 128)}):
+        for r in sorted(
+            {ring, DEFAULT_RING}
+            | {DEFAULT_RING + k * 2048 for k in (2, 4, 5, 6, 7, 8, 10, 12, 16, 20, 24, 32, 48, 64, 96, 128)}
+        ):
             got = RL.trace_stalls(seq, r)
             direct = [seq_names[i] for i, g in enumerate(got) if g[0] == 1]
             by = {}
@@ -222,3 +239,25 @@ def test_draft_ring(monkeypatch):
             f"HY4_G50D {label} 78 LAYERS, stalls on the program directly before by the ring's extra bytes (from, to, "
             f"stalls), 64 B steps: {runs}"
         )
+        # HY4_RING_WHATIF="sel:16000:40000:16" (a what-if on the DEFAULT ring): the same replay with the binaries of
+        # the program whose name starts so at every size from lo to hi: runs of sizes with the same stalls
+        if os.environ.get("HY4_RING_WHATIF"):
+            who, lo, hi, step = os.environ["HY4_RING_WHATIF"].split(":")
+            sid = next(long[i][0] for i, n in enumerate(long_names) if n.startswith(who + "["))
+            runs, last = [], None
+            for b in range(int(lo), int(hi) + 1, int(step)):
+                got = RL.trace_stalls([(s, nb, b if s == sid else bb) for s, nb, bb in long], DEFAULT_RING)
+                by = {}
+                for i, g in enumerate(got):
+                    if g[0] == 1:
+                        key = re.sub(r"\[\d+\]", "", long_names[i])
+                        by[key] = by.get(key, 0) + 1
+                if last is not None and last[2] == by:
+                    last[1] = b
+                else:
+                    last = [b, b, by]
+                    runs.append(last)
+            logger.info(
+                f"HY4_G50D {label} 78 LAYERS WHAT-IF, the DEFAULT ring, the binaries of {who} (from, to, stalls on the "
+                f"program directly before): {[(a, b, sum(by.values()), by) for a, b, by in runs]}"
+            )

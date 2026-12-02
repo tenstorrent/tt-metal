@@ -401,7 +401,9 @@ class DecodeModel:
             from models.experimental.hy4_preview.fused.model import walk as W
 
             self.wd = W.WalkDriver(self, log=logger.error)
-            if os.environ.get("HY4_WALK_FAULT"):  # (a test: "last:40" / "below:1": WalkDriver.fault at that host-written pass)
+            if os.environ.get(
+                "HY4_WALK_FAULT"
+            ):  # (a test: "last:40" / "below:1": WalkDriver.fault at that host-written pass)
                 kind, _, n = os.environ["HY4_WALK_FAULT"].partition(":")
                 assert kind in ("last", "below", "stop"), kind
                 self.wd.fault_at = (kind, int(n or 1))
@@ -443,10 +445,24 @@ class DecodeModel:
             self.mtp_state = st.layers[self.layers]
             assert len(st.layers) == self.layers + 1 and not self.mtp_state.full
             self.mtp_state.head_next = self.heads_resident
+            # HY4_DRAFT_HEAD_BFP8=1 (off by default): the DRAFT head streams a BFP8 copy of the LM head (25.1 MB a
+            # chip beside the BF16 stream's 47.2; converted on the host: nearest, ties to even) instead of the BF16
+            # stream: half the bytes of the stage that takes a draft head's time (the lists: the stream at the DRAM's
+            # rate). Only drafts come from it: a draft is verified by the next pass's HEAD on the BF16 stream, so no
+            # committed token can change; what can change is how many drafts are accepted (goal50/x4/NOTES.md "THE
+            # DRAFT PATH", A: 4 of 1,000 third drafts on the host). The pass's own HEAD is untouched.
+            self.draft_head_bfp8 = os.environ.get("HY4_DRAFT_HEAD_BFP8") == "1"
+            draft_stream = stream
+            if self.draft_head_bfp8:
+                draft_stream = EF.head_stream(
+                    mesh_device,
+                    lambda c: head_w[c * EF.VOCAB_PER_CHIP : (c + 1) * EF.VOCAB_PER_CHIP],
+                    dtype=ttnn.bfloat8_b,
+                )
             self.draft_head = EF.EndsHead(
                 st,
                 self.mtp_sites()["head"],
-                stream,
+                draft_stream,
                 K=1,
                 resident=self.heads_resident,
                 relay_next=self.mtp_sites()["attn"] if self.mtp_p1_resident else None,
@@ -506,7 +522,9 @@ class DecodeModel:
 
             mtp_norms = MW.norms()
             extra = [head, MW.residual_site(), MW.residual_site(), EF.head_site(*MW.head_site())]
-            norms += [norm_w] + [mtp_norms[k] for k in ("input_layernorm", "post_attention_layernorm", "final_layernorm")]
+            norms += [norm_w] + [
+                mtp_norms[k] for k in ("input_layernorm", "post_attention_layernorm", "final_layernorm")
+            ]
         else:
             extra = []
         st.set_sites(sites + [head] + extra, norms)  # (the head's site: index 2 N)
@@ -652,7 +670,9 @@ class DecodeModel:
         owner = {}
         for row in ids:
             for f in row:
-                assert owner.setdefault(f, row) == row, "a frame is in the tables of two rows of different conversations"
+                assert (
+                    owner.setdefault(f, row) == row
+                ), "a frame is in the tables of two rows of different conversations"
             assert len(set(row)) == len(row), "a frame twice in a row's table"
         assert all(0 <= f < self.pool_frames for f in flat), (max(flat, default=0), self.pool_frames)
         assert all(len(row) <= self.frames for row in ids), ([len(row) for row in ids], self.frames)
@@ -730,6 +750,11 @@ class DecodeModel:
             self.release_trace()
         finally:
             hostwrites.uninstall()
+            # (the windowed hub merges register themselves in a module list for tests/win_stats.py: this model's must
+            # leave it, or the list keeps their L1 tensors alive and a second build in the same device session fails)
+            from models.experimental.hy4_preview.fused.merges import topk_merge
+
+            topk_merge.WIN_HUBS[:] = [h for h in topk_merge.WIN_HUBS if h.mesh_device is not self.mesh]
             if self._opened:
                 self._opened = False
                 for submesh in self.mesh.get_submeshes():
@@ -750,9 +775,9 @@ class DecodeModel:
                 assert p < self.max_positions, f"row {r}: position {p} is beyond the {self.max_positions} a row holds"
                 if self._bound is not None and self._bound[r] is not None:
                     # (an append to a frame the table does not map is skipped by the kernels: the row would lose it)
-                    assert p < len(self._bound[r]) * kv_frames.FRAME_TOKENS, (
-                        f"row {r}: position {p} is beyond the {len(self._bound[r])} frames its table maps"
-                    )
+                    assert (
+                        p < len(self._bound[r]) * kv_frames.FRAME_TOKENS
+                    ), f"row {r}: position {p} is beyond the {len(self._bound[r])} frames its table maps"
                 assert 0 <= int(tokens[r]) < self.vocab, f"row {r}: token id {tokens[r]}"
         pos = [int(positions[r]) if active[r] else None for r in range(ROWS)]
         st = self.st
@@ -774,7 +799,9 @@ class DecodeModel:
             if advance != self.sin.steps:
                 self.sin.write(pos, steps=advance)
                 self.feed.writes["page"] += 1
-            if self._force_left and not any(t is not None and self.feed.fed[r] != t for r, t in enumerate(self._pass[0])):
+            if self._force_left and not any(
+                t is not None and self.feed.fed[r] != t for r, t in enumerate(self._pass[0])
+            ):
                 EF.write_ids(self.feed.force, [None] * ROWS)  # (forced ids of the pass before; this pass forces none)
                 self.feed.writes["clear"] += 1
             self._force_left = False
@@ -836,7 +863,9 @@ class DecodeModel:
             keep = list(self.sin.steps)
             self.sin.write(pos, steps=[0] * ROWS)
             self.ein.write_ids(self.feed.force, tokens, forced=True)
-            for step in self.draft_steps if self._tail_ran >= 2 else ():  # (the steps' rows stay where the pass ran them)
+            for step in (
+                self.draft_steps if self._tail_ran >= 2 else ()
+            ):  # (the steps' rows stay where the pass ran them)
                 s = step["sin"]
                 back = [p if p >= EF.IDLE_FROM else p - a for p, a in zip(s.held, s.steps)]
                 s.write([None if p >= EF.IDLE_FROM else p for p in back], steps=[0] * ROWS)
@@ -1139,7 +1168,9 @@ class DecodeModel:
             lo, hi = block.status_offset, block.status_offset + block.status_bytes
             for attn in (self.st.a, self.st.a16):
                 for off, n in [] if attn is None else attn.s2_ranges():
-                    assert hi <= off or off + n <= lo, f"the block input's status words {lo, hi} under P2's staging {off, n}"
+                    assert (
+                        hi <= off or off + n <= lo
+                    ), f"the block input's status words {lo, hi} under P2's staging {off, n}"
         self.draft_ranges = bool(ranges)
         self.draft_chain = chain or ("rows" if self.draft_ranges else "last")
         assert self.draft_chain in ("rows", "last") and (self.draft_chain == "last" or self.draft_ranges), chain
@@ -1185,7 +1216,9 @@ class DecodeModel:
             "cs": a.cs if shared else dram(tuple(a.cs.shape), ttnn.bfloat16, ttnn.TILE_LAYOUT),
             "positions": dram(tuple(a.positions.shape), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
             # (the range form reads no table: the step's selection is its positions page and the starts page)
-            "sel": None if self.draft_ranges else dram((1, 1, 1 + ROWS, self.cfg.topk), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
+            "sel": None
+            if self.draft_ranges
+            else dram((1, 1, 1 + ROWS, self.cfg.topk), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
             "ids": EF.id_tensor(mesh) if self.rpack is None else self.rpack.view(2 + len(self.draft_steps)),
             "programs": None,
             "sin": None,
