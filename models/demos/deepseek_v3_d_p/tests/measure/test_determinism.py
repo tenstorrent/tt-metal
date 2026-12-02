@@ -164,6 +164,22 @@ def test_metadata_change_is_a_mismatch(device):
     assert result.failures[0].startswith("moves: sum differs in eager runs: run 1 has memory config ")
 
 
+def test_output_count_change_is_a_mismatch_and_stops_the_comparisons(device):
+    x = _tile(device, torch.randn(32, 32))
+    calls = []
+
+    def step():  # one output on run 0, two on every later call (the trace included)
+        calls.append(None)
+        return ttnn.add(x, x) if len(calls) == 1 else [ttnn.add(x, x), ttnn.multiply(x, x)]
+
+    result = measure_determinism(device, step, name="grows", outputs=["sum"])
+    assert [(m.comparison, m.output, m.chips, m.detail) for m in result.mismatches] == [
+        ("eager runs", "outputs", (), "run 1 returned 2 tensors, run 0 1"),
+        ("trace vs eager", "outputs", (), "the trace returned 2 tensors, run 0 1"),
+    ]  # no value comparison of the trace: its outputs cannot be matched to run 0's
+    assert len(calls) == 2 + 2  # run 0, run 1 (then the eager runs stop), TracedStep's compile run and capture
+
+
 def test_metadata_change_under_trace_is_a_mismatch(device):
     result = measure_determinism(device, _moving_step(device, determinism._RUNS), name="moves", outputs=["sum"])
     assert [(m.comparison, m.output, m.chips) for m in result.mismatches] == [("trace vs eager", "sum", ())]
