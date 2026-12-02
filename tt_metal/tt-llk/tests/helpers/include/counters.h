@@ -356,25 +356,41 @@ inline volatile std::uint32_t* tile_block()
 }
 #endif
 
-// The tile counters have no zone: BRISC reads them around the launch, the start readings waiting in the block as values.
+// The tile counters have no zone: BRISC reads them around the launch. The start readings stay in BRISC local memory so
+// BRISC makes no L1 access before the release; the end readings become deltas in the launch block.
+#if defined(LLK_PERF_NOC_GROUPS)
+static std::uint32_t noc_start[NOC_VALUE_COUNT];
+#endif
+#if defined(LLK_PERF_ROUTER_OPTION)
+static std::uint32_t router_start[ROUTER_VALUE_COUNT];
+#endif
+
 inline void tile_counters_begin()
 {
 #if defined(LLK_PERF_NOC_GROUPS)
-    llk::perf::noc::capture<LLK_PERF_NOC_GROUPS>(tile_block() + TILE_WORD_NOC_VALUES, false);
+    llk::perf::noc::capture<LLK_PERF_NOC_GROUPS>(noc_start, false);
 #endif
 #if defined(LLK_PERF_ROUTER_OPTION)
-    llk::perf::router::capture<LLK_PERF_ROUTER_OPTION>(tile_block() + TILE_WORD_ROUTER_VALUES, false);
+    llk::perf::router::capture<LLK_PERF_ROUTER_OPTION>(router_start, false);
 #endif
 }
 
 inline void tile_counters_end()
 {
 #if defined(LLK_PERF_NOC_GROUPS)
+    for (std::uint32_t i = 0; i < NOC_VALUE_COUNT; i++)
+    {
+        tile_block()[TILE_WORD_NOC_VALUES + i] = noc_start[i];
+    }
     llk::perf::noc::capture<LLK_PERF_NOC_GROUPS>(tile_block() + TILE_WORD_NOC_VALUES, true);
     tile_block()[TILE_WORD_NOC_SELECT] = LLK_PERF_NOC_GROUPS;
     tile_block()[TILE_WORD_NOC_FLAG]   = SYNC_ZONE_COMPLETE | (launch_word() & ~LAUNCH_ZONES_MASK);
 #endif
 #if defined(LLK_PERF_ROUTER_OPTION)
+    for (std::uint32_t i = 0; i < ROUTER_VALUE_COUNT; i++)
+    {
+        tile_block()[TILE_WORD_ROUTER_VALUES + i] = router_start[i];
+    }
     llk::perf::router::capture<LLK_PERF_ROUTER_OPTION>(tile_block() + TILE_WORD_ROUTER_VALUES, true);
     tile_block()[TILE_WORD_ROUTER_SELECT] = LLK_PERF_ROUTER_OPTION;
     tile_block()[TILE_WORD_ROUTER_FLAG]   = SYNC_ZONE_COMPLETE | (launch_word() & ~LAUNCH_ZONES_MASK);
