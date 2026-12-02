@@ -87,3 +87,19 @@ in serving changes; no push, no PR (`no_push`); chat-run, chat-int, /home/sulphu
 work through `harness/bin/fasth3-cpu` (one at a time: a second call waits); data folder at most 12 G; commit
 changed t1109 files with `harness/bin/tp-commit "tt-project: t1109 <what>" <paths>`; times in PST; `ttp notify` is
 sent at run end, `ttp note` is live; result.json `message` is the chat answer.
+
+## Run 4050 (17:17-17:30 PST 12-01): the 16:55 and 17:10 PST updates (queue 0.15 and 0.05 now)
+- Tried at 17:19 and 17:20 PST with `presubmit1109.sh <sha> s015 s005` (new file; same spec, job script and submit
+  script as the chain; on a submit it writes `<label>.1 job <id>` into the label's chain state so the chain adopts
+  it). Both refused, exit 75, by the shared queue check `harness/bin/fasth3-blx04-locked-run`:
+  `a t1109 job is already running or queued on blx04` (one job of a task runs or waits; a third waiting FastH3 job
+  is refused too). Not edited, not bypassed (the update's own rule); note sent. The chain is unchanged: it submits
+  s015 the minute job 016 has ended, s005 after s015, s025 after s005.
+- If a later update says the shared rule now lets more of our jobs wait: `bash tt-project/t1109/presubmit1109.sh
+  2c54fa19e0ee180289df918657bcdc39161b0286 s015 s005` again (it skips a label whose chain state exists).
+- Tickets ahead of s015 in `state/fasth3-blx04-waiting.json` at 17:19 PST: task #1112 attn (since 16:49 PST) and
+  task #1110 turbo (since 17:13 PST). So s015 runs behind job 017 (#1108) and those two.
+- s025 gate (16:55 PST update, point 2: after #1112's first job is in the queue or has run, or 30 min after s005
+  ended): the chain submits s025 when s005 has ended; #1112's ticket is ahead of s015, so its first job will have
+  run by then. At the s005 wake check it in `tt-device-mcp status` / #1112's notes and say so.
+- Job 016 (s010): place 1 at 17:21 PST behind Quad's running job 015 (25 min preemptable, started about 17:18 PST).
