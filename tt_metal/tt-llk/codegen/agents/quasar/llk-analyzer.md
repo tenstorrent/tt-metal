@@ -73,12 +73,18 @@ orchestrator's discovery step covers, in this order (paths relative to
 # *_init just forward to the lib's _calculate_*_/_init_*_ with no raw TTI_/sfpi:: of
 # its own — a wrapper has no algorithm, so use the tt-llk library file below instead)
 ../hw/ckernels/{REFERENCE_ARCH}/metal/llk_api/llk_sfpu/ckernel_sfpu_{KERNEL_NAME}.h
+../hw/ckernels/{REFERENCE_ARCH}/metal/llk_api/experimental/llk_sfpu/ckernel_sfpu_{KERNEL_NAME}.h
 # SFPU — tt-llk library (the real algorithm; use this when the metal file is a wrapper)
 tt_llk_{REFERENCE_ARCH}/common/inc/sfpu/ckernel_sfpu_{KERNEL_NAME}.h
-# Math / pack / unpack — tt-llk library
+tt_llk_{REFERENCE_ARCH}/common/inc/sfpu/experimental/ckernel_sfpu_{KERNEL_NAME}.h
+tt_llk_{REFERENCE_ARCH}/common/inc/experimental/ckernel_sfpu_{KERNEL_NAME}.h
+# Math / pack / unpack — tt-llk library, then its experimental/ folder
 tt_llk_{REFERENCE_ARCH}/llk_lib/llk_math_*{KERNEL_NAME}*.h
 tt_llk_{REFERENCE_ARCH}/llk_lib/llk_pack*{KERNEL_NAME}*.h
 tt_llk_{REFERENCE_ARCH}/llk_lib/llk_unpack*{KERNEL_NAME}*.h
+tt_llk_{REFERENCE_ARCH}/llk_lib/experimental/llk_math_*{KERNEL_NAME}*.h
+tt_llk_{REFERENCE_ARCH}/llk_lib/experimental/llk_pack*{KERNEL_NAME}*.h
+tt_llk_{REFERENCE_ARCH}/llk_lib/experimental/llk_unpack*{KERNEL_NAME}*.h
 ```
 
 ---

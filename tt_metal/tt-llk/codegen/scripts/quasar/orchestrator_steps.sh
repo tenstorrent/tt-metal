@@ -315,23 +315,32 @@ execute_step_setup_run() {
 # Step 1 — print candidate kernel files across arches for the agent to grep.
 # ===========================================================================
 execute_step_discover_kernels() {
-    local arch f
-    # SFPU kernels in the tt-llk library (path - arch)
+    local arch d f
+    # find, not a glob: an arch may lack an experimental/ folder, and an unmatched
+    # glob aborts the loop under zsh. Each folder's matches print sorted.
+    _discover_in() {   # <arch> <dir> <name-pattern>...
+        local a="$1" dir="$2"; shift 2
+        [ -d "$dir" ] || return 0
+        local -a expr=(); local n
+        for n in "$@"; do expr+=(${expr[@]:+-o} -name "$n"); done
+        find "$dir" -maxdepth 1 -type f \( "${expr[@]}" \) | sort | while read -r f; do echo "$f - $a"; done
+    }
+    # SFPU kernels in the tt-llk library, including experimental/ (path - arch)
     for arch in blackhole wormhole_b0 quasar; do
-        for f in tt_llk_$arch/common/inc/sfpu/ckernel_sfpu_*.h; do
-            [ -e "$f" ] && echo "$f - $arch"
+        for d in tt_llk_$arch/common/inc/sfpu tt_llk_$arch/common/inc/sfpu/experimental tt_llk_$arch/common/inc/experimental; do
+            _discover_in "$arch" "$d" 'ckernel_sfpu_*.h'
         done
     done
-    # hw SFPU ops (path - arch)
+    # hw SFPU ops, including experimental/ (path - arch)
     for arch in blackhole wormhole_b0 quasar; do
-        for f in ../hw/ckernels/$arch/metal/llk_api/llk_sfpu/ckernel_sfpu_*.h; do
-            [ -e "$f" ] && echo "$f - $arch"
+        for d in ../hw/ckernels/$arch/metal/llk_api/llk_sfpu ../hw/ckernels/$arch/metal/llk_api/experimental/llk_sfpu; do
+            _discover_in "$arch" "$d" 'ckernel_sfpu_*.h'
         done
     done
-    # Math/Pack/Unpack kernels (path - arch)
+    # Math/Pack/Unpack kernels, including experimental/ (path - arch)
     for arch in blackhole wormhole_b0 quasar; do
-        for f in tt_llk_$arch/llk_lib/llk_math_*.h tt_llk_$arch/llk_lib/llk_pack*.h tt_llk_$arch/llk_lib/llk_unpack*.h; do
-            [ -e "$f" ] && echo "$f - $arch"
+        for d in tt_llk_$arch/llk_lib tt_llk_$arch/llk_lib/experimental; do
+            _discover_in "$arch" "$d" 'llk_math_*.h' 'llk_pack*.h' 'llk_unpack*.h'
         done
     done
 }
