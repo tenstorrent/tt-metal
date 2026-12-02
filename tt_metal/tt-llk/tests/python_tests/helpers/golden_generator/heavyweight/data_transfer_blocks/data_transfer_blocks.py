@@ -37,7 +37,7 @@ from .arch import (
     QuasarArch,
     WormholeArch,
 )
-from .l1_support import L1Buffer, L1Support
+from .l1_support import Geometry, L1Buffer, L1Support
 
 # Re-exported so the operations layer imports the register rules from the
 # blocks that apply them rather than reaching past into storage. The noqa and
@@ -86,7 +86,9 @@ class DataTransferBlocks:
         **geometry,
     ) -> torch.Tensor:
         """Values visible in SrcA after unpacking `l1_bytes` from L1."""
-        return self.arch.unpack.l1_to_src(l1_bytes, l1_format, src_format, **geometry)
+        return self.arch.unpack.l1_to_src(
+            l1_bytes, l1_format, src_format, Geometry(**geometry)
+        )
 
     def l1_to_srcB(
         self,
@@ -96,7 +98,9 @@ class DataTransferBlocks:
         **geometry,
     ) -> torch.Tensor:
         """Values visible in SrcB. SrcA and SrcB share the datum layout."""
-        return self.arch.unpack.l1_to_src(l1_bytes, l1_format, src_format, **geometry)
+        return self.arch.unpack.l1_to_src(
+            l1_bytes, l1_format, src_format, Geometry(**geometry)
+        )
 
     def l1_to_srcS(
         self,
@@ -109,7 +113,11 @@ class DataTransferBlocks:
     ) -> torch.Tensor:
         """Values visible in SrcS. Quasar only."""
         return self.arch.unpack.l1_to_srcs(
-            l1_bytes, l1_format, src_format, dest_acc=dest_acc, **geometry
+            l1_bytes,
+            l1_format,
+            src_format,
+            dest_acc=dest_acc,
+            geometry=Geometry(**geometry),
         )
 
     def l1_to_dest(
@@ -123,7 +131,11 @@ class DataTransferBlocks:
     ) -> torch.Tensor:
         """Load an L1 buffer straight into Dest, bypassing the src registers."""
         return self.arch.unpack.l1_to_dest(
-            l1_bytes, l1_format, dest_format, dest_acc=dest_acc, **geometry
+            l1_bytes,
+            l1_format,
+            dest_format,
+            dest_acc=dest_acc,
+            geometry=Geometry(**geometry),
         )
 
     # ------------------------------------------------------------------
@@ -182,7 +194,7 @@ class DataTransferBlocks:
             relu_threshold=relu_threshold,
             edge_mask=edge_mask,
             stoch_rnd=stoch_rnd,
-            **geometry,
+            geometry=Geometry(**geometry),
         )
 
     # ------------------------------------------------------------------
@@ -193,13 +205,13 @@ class DataTransferBlocks:
         self, tensor: torch.Tensor, l1_format: DataFormat, **geometry
     ) -> bytearray:
         """Lay `tensor` out in L1 as `l1_format`. Where precision is lost."""
-        return self.arch.l1.write(tensor, l1_format, **geometry)
+        return self.arch.l1.write(tensor, l1_format, Geometry(**geometry))
 
     def unpack_from_l1(
         self, l1_bytes: L1Buffer, l1_format: DataFormat, **geometry
     ) -> torch.Tensor:
         """Read `l1_bytes` back as values, before any src-register conversion."""
-        return self.arch.l1.read(l1_bytes, l1_format, **geometry)
+        return self.arch.l1.read(l1_bytes, l1_format, Geometry(**geometry))
 
     def supports(self, l1_format: DataFormat) -> bool:
         """Whether this golden can move `l1_format` through L1 on this arch."""

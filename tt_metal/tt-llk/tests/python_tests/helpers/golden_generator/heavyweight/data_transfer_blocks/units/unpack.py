@@ -16,7 +16,7 @@ import torch
 from helpers.format_config import DataFormat
 from helpers.llk_params import DestAccumulation
 
-from ..l1_support import L1Buffer, L1Support
+from ..l1_support import Geometry, L1Buffer, L1Support
 from ..storage import (
     DEST_32_BIT_FORMATS,
     DEST_MANTISSA_BITS,
@@ -202,7 +202,7 @@ class Unpack:
         l1_bytes: L1Buffer,
         l1_format: DataFormat,
         src_format: Optional[DataFormat] = None,
-        **geometry,
+        geometry: Geometry = Geometry(),
     ) -> torch.Tensor:
         """Read L1, then apply src-register storage precision.
 
@@ -217,10 +217,14 @@ class Unpack:
             # Same ambiguity dest_format_for refuses: with dest_acc off the
             # family comes from the *output* format, and both choices clip
             # where Tf32 would not. With dest_acc on it really is Tf32.
-            if l1_format in (
-                DataFormat.Float32,
-                DataFormat.Tf32,
-            ) and not as_dest_acc(geometry.get("dest_acc", False)):
+            if (
+                l1_format
+                in (
+                    DataFormat.Float32,
+                    DataFormat.Tf32,
+                )
+                and not geometry.dest_acc
+            ):
                 raise ValueError(
                     f"{l1_format} input with dest_acc off does not determine "
                     f"the src register family: the unpacker lands it as "
@@ -267,7 +271,7 @@ class Unpack:
                     f"{sorted(str(f) for f in SRC_STORAGE_FORMATS)}."
                 )
             )
-        values = self.l1.read(l1_bytes, l1_format, **geometry)
+        values = self.l1.read(l1_bytes, l1_format, geometry)
         return to_src_storage(values, src_format, self.src_mantissa(src_format))
 
     def l1_to_srcs(
@@ -277,7 +281,7 @@ class Unpack:
         src_format: Optional[DataFormat] = None,
         *,
         dest_acc: Union[bool, DestAccumulation] = False,
-        **geometry,
+        geometry: Geometry = Geometry(),
     ) -> torch.Tensor:
         """Values visible in SrcS.
 
@@ -298,12 +302,16 @@ class Unpack:
                 f"format itself, and with dest_acc a Float16/Float16_b input "
                 f"stays as itself."
             )
-        geometry.setdefault("use_srcs", True)
+        # This path always reads the per-slice layout, so it sets use_srcs
+        # itself rather than leaving it to the caller.
+        #
         # Slice layout follows the SrcS element width, not dest_acc: 32-bit
         # only for Float32, Int32 and Tf32. MX lands as Float16_b, so an MX
         # buffer keeps 144-byte slices whatever dest_acc says.
         values = self.l1.read(
-            l1_bytes, l1_format, dest_acc=src_format.is_32_bit(), **geometry
+            l1_bytes,
+            l1_format,
+            geometry.but(use_srcs=True, dest_acc=src_format.is_32_bit()),
         )
         return to_src_storage(values, src_format, self.src_mantissa(src_format))
 
@@ -314,7 +322,7 @@ class Unpack:
         dest_format: Optional[DataFormat] = None,
         *,
         dest_acc: Union[bool, DestAccumulation] = False,
-        **geometry,
+        geometry: Geometry = Geometry(),
     ) -> torch.Tensor:
         """Load an L1 buffer straight into Dest, bypassing the src registers.
 
@@ -332,7 +340,7 @@ class Unpack:
                     f"narrow input has no 32-bit Dest target. Legal Dest "
                     f"formats for it: {sorted(str(f) for f in legal)}."
                 )
-        values = self.l1.read(l1_bytes, l1_format, **geometry)
+        values = self.l1.read(l1_bytes, l1_format, geometry)
         # The unpacker truncates here, since there is no rounding stage on this
         # path, unlike the FPU's write to Dest. A plain cast would round, and
         # a Float16 Dest drops its low bits the same way a Float16_b one does.

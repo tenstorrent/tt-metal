@@ -10,20 +10,67 @@ units, so a unit cannot hold the architecture.
 It carries which architecture it is, so a refusal can say which device refused.
 """
 
-from dataclasses import dataclass
-from typing import FrozenSet, Sequence, Union
+from dataclasses import dataclass, replace
+from typing import FrozenSet, Optional, Sequence, Union
 
 import torch
 from helpers.chip_architecture import ChipArchitecture
 from helpers.format_config import DataFormat
 
 from .l1_codec import (
+    MAX_FACE_R_DIM,
+    MAX_NUM_FACES,
     MODELLED_L1_FORMATS,
     _no_codec_message,
     pack_to_l1,
     unpack_from_l1,
 )
 from .storage import DEST_STORAGE_FORMATS, as_dest_acc
+
+
+@dataclass(frozen=True)
+class Geometry:
+    """The tile shape and layout flags one L1 access needs.
+
+    A record rather than ``**kwargs``: a misspelled field is a ``TypeError``
+    where it is written, instead of a key nobody reads and a silently wrong
+    default. ``tile_stride_bytes`` only means anything on a read.
+    """
+
+    num_faces: int = MAX_NUM_FACES
+    face_r_dim: int = MAX_FACE_R_DIM
+    tile_count: Optional[int] = None
+    tile_stride_bytes: Optional[int] = None
+    use_srcs: bool = False
+    dest_acc: bool = False
+    twos_complement: bool = False
+
+    def __post_init__(self) -> None:
+        # The codec tests dest_acc with a plain ``if`` and DestAccumulation has
+        # no ``__bool__``, so DestAccumulation.No would read as true and select
+        # the 32-bit SrcS slice layout: 1280 bytes where 1152 is correct, with
+        # nothing downstream noticing. Normalised once, here, rather than at
+        # each of the places that used to do it.
+        object.__setattr__(self, "dest_acc", as_dest_acc(self.dest_acc))
+
+    def but(self, **changes) -> "Geometry":
+        """A copy with `changes` applied. For an override a method owns."""
+        return replace(self, **changes)
+
+    def pack_kwargs(self) -> dict:
+        """What :func:`.l1_codec.pack_to_l1` takes. It has no tile stride."""
+        return {
+            "num_faces": self.num_faces,
+            "face_r_dim": self.face_r_dim,
+            "tile_count": self.tile_count,
+            "use_srcs": self.use_srcs,
+            "dest_acc": self.dest_acc,
+            "twos_complement": self.twos_complement,
+        }
+
+    def unpack_kwargs(self) -> dict:
+        """What :func:`.l1_codec.unpack_from_l1` takes."""
+        return {**self.pack_kwargs(), "tile_stride_bytes": self.tile_stride_bytes}
 
 
 @dataclass(frozen=True)
@@ -88,14 +135,14 @@ class L1Support:
     # ------------------------------------------------------------------
 
     def write(
-        self, tensor: torch.Tensor, l1_format: DataFormat, **geometry
+        self, tensor: torch.Tensor, l1_format: DataFormat, geometry: Geometry
     ) -> bytearray:
         """Lay `tensor` out in L1 as `l1_format`. Where precision is lost."""
         self.check(l1_format)
-        return pack_to_l1(tensor, l1_format, **_normalised_geometry(geometry))
+        return pack_to_l1(tensor, l1_format, **geometry.pack_kwargs())
 
     def read(
-        self, l1_bytes: "L1Buffer", l1_format: DataFormat, **geometry
+        self, l1_bytes: "L1Buffer", l1_format: DataFormat, geometry: Geometry
     ) -> torch.Tensor:
         """Read `l1_bytes` back as values, before any register conversion."""
         self.check(l1_format)
@@ -104,22 +151,7 @@ class L1Support:
                 "L1 holds bytes, not a tensor. Build a buffer with "
                 f"pack_to_l1(tensor, {l1_format}) and pass that instead."
             )
-        return unpack_from_l1(l1_bytes, l1_format, **_normalised_geometry(geometry))
+        return unpack_from_l1(l1_bytes, l1_format, **geometry.unpack_kwargs())
 
 
 L1Buffer = Union[Sequence[int], bytes]
-
-
-def _normalised_geometry(geometry: dict) -> dict:
-    """`geometry` with any ``dest_acc`` reduced to a bool.
-
-    The codec tests it with a plain ``if`` and ``DestAccumulation`` has no
-    ``__bool__``, so ``DestAccumulation.No`` would select the 32-bit SrcS slice
-    layout, 1280 bytes where 1152 is correct, and nothing downstream notices.
-
-    Every block reaches L1 through :meth:`L1Support.write` or
-    :meth:`L1Support.read`, so normalising in both covers the lot.
-    """
-    if "dest_acc" not in geometry:
-        return geometry
-    return {**geometry, "dest_acc": as_dest_acc(geometry["dest_acc"])}

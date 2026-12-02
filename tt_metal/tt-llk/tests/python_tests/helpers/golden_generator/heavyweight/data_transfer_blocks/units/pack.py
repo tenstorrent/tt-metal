@@ -16,7 +16,7 @@ import torch
 from helpers.format_config import DataFormat
 from helpers.llk_params import PackerReluType, StochasticRounding
 
-from ..l1_support import L1Support
+from ..l1_support import Geometry, L1Support
 from ..storage import (
     DEST_32_BIT_FORMATS,
     L1_BLOCK_MAGNITUDE_BITS,
@@ -156,7 +156,7 @@ class Pack:
         relu_threshold: float = 0.0,
         edge_mask: Optional[PackEdgeMask] = None,
         stoch_rnd: StochasticRounding = StochasticRounding.No,
-        **geometry,
+        geometry: Geometry = Geometry(),
     ) -> bytearray:
         """Pack Dest into L1, the T2 half that mirrors the unpacker.
 
@@ -226,4 +226,4 @@ class Pack:
                 )
             else:
                 values = truncated
-        return self.l1.write(values, l1_format, **geometry)
+        return self.l1.write(values, l1_format, geometry)
