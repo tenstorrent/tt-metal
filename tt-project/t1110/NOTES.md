@@ -29,7 +29,8 @@ No push: a measure and a look. Serves o379 (progress every 2 h; receipt once the
   the reference per forward: only the forwards the reference has when it runs; rerun at the end for all 8) and
   `cmp-dev-dev2.jsonl` (two device renders of one cell). Early-forward predictions amplify small row differences by
   sigma/dsigma (about 85 at forward 1): a low PCC there may be bf16 noise, not another picture.
-- `chart1110.py ROWS.tsv bgkept.jsonl` prints the table. `wake1110.sh A|B|C <epoch>`: the waits' probe. `bgkept.py`, `strip1110.sh`.
+- `chart1110.py ROWS.tsv bgkept.jsonl` prints the table; `pairs1110.py` (same arguments) Mystic beside Turbo a cell.
+  `refpre1110.sh <cell> <rc file>`: only forward 1 and its preview (`T1110_LAST=1` of `refrun1110.sh`). `wake1110.sh A|B|P|C <epoch>`: the waits' probe. `bgkept.py`, `strip1110.sh`.
 - All CPU work through `tt-project/harness/bin/fasth3-cpu` (one process a task: steps take turns with the reference's forwards).
 
 ## State (PST, 12-01)
@@ -51,18 +52,49 @@ No push: a measure and a look. Serves o379 (progress every 2 h; receipt once the
 - 17:22 notify (route, cell, start, expected end) queued; o379 progress recorded 17:24.
 - Earlier: the data folder passed its cap (12.0 G) and was cut back; six cells' raw frames are gone (their clips stay).
 
+- 17:37-18:19 job 031 (Turbo control, `cells.turbo`, 9 cells, plain Turbo `v1t.safetensors`): completed, exit 0, dense
+  (0 `Sol-Attn` lines in `dev-turbo/run.last.log`, 8 forwards a cell, equal steady step times); noise, cond and prompt files
+  byte-identical to job 008's (cmp). Strips read by RULE.txt, rows in `ROWS.tsv`, pairs table (`pairs1110.py`) in `CHART.txt`.
+  **Plain Turbo repaints at the picked cell too** (0.249 / 0.229 / 0.197) and on seed 44 at every size tried. The models part
+  on seed 42: 10s-896x512 (Mystic kept / repainted 0.352, Turbo kept / kept 0.813: the clear one), 10s-672x384 (Turbo keeps
+  0.648, Mystic unclear 0.232), 6s-448x256 (Turbo keeps 0.592, Mystic unclear 0.267).
+- 18:00 the reference's forward-1 preview strip: repainted / repainted (sign gone from 25% on, plant shelves; 0.399 / 0.410 /
+  0.330), the same change as the device clip: an early read that fp32 torch repaints too. Row added to `ROWS.tsv`.
+- Reference pace: forward 1 ended 17:39, forward 2 18:36, forward 3 at 49 s a block (about 41 min a forward). Expected:
+  forward 8 about 22:30, `ref.done` about 22:55, `all.done` about 23:15.
+- 18:47 coordinator update: send the preview now (done: `ttp notify` normal, queued to the run's end, and a short high one at
+  18:52); task #1112's layer test at 10 s 1344x768: the attention half of the Mystic add-on repaints both seeds, the MLP half
+  alone keeps both; task budget raised to $75.
+- 18:55 queue reordered (run 4063): `refturbo1110` of run 4046 stopped while it was still waiting (rc 137: ours, not a
+  failure). New detached jobs, both in `tt-project/state/runs/4063/`: `refpre1110` (`refpre1110.sh 10s-896x512`: waits for
+  the Mystic reference, then only forward 1 of the Mystic reference at 10s-896x512 seed 42 with its preview clip, strip and
+  bgkept line, `T1110_LAST=1`; about 3.5 h for the forward (scaled, not measured) plus about 80 min of decode: about 04:15
+  PST 12-02; output `ref-10s-896x512/`, `last1.done`) and `refturbo1110` (waits for `refpre1110.rc`, then Turbo's reference
+  at 10s-448x256-s44: about 09:45 PST 12-02). If the coordinator wants Turbo's reference first or dropped: `ttp detach --stop
+  <rc path>` and relaunch with the other job's `.rc` as the second argument.
+- The ctl2 device job (the picked cell twice with rows after every forward) never ran: `chain1110-ctl2.rc` 137 is run 4046's
+  own stop. Optional now. To run it: check the broker shows no ctl2 job of ours, append a line `ctl2.1<TAB>refused` to
+  `chain1110-ctl2.state`, `ttp occupancy blx04 --step test`, then `ttp detach chain1110-ctl2 --idle-ok "waits on the blx04
+  broker" -- bash tt-project/t1110/chain1110.sh 2c54fa19e0ee ctl2`, then `devfwd1110.sh 10s-448x256-s44`. It is the third
+  of the task's 5 allowed device jobs (008 and 031 ran).
+- Data folder 8.9 G at 18:50 (`jit/` 6.8 G). The 896x512 forward keeps a block checkpoint of about 0.8 G while it runs.
+
 ## Next steps
-A. When `bash tt-project/t1110/wake1110.sh A` passes: read the Turbo strips (`strips/dev-turbo-dense-<cell>.png`) by RULE.txt
-   beside the Mystic ones; dense from `dev-turbo/run.last.log`; check `dev-turbo/10s-448x256-s44.noise.pt` equals
-   `dev/10s-448x256-s44.noise.pt`; add Turbo rows to `ROWS.tsv`, rewrite `CHART.txt`; `ttp notify` (normal) with them. Does a
-   half-size cell show Mystic repainted and Turbo kept? If Turbo repaints at the picked cell too, say so at once and
-   name the smallest cell that separates them with its hours (no run of days without a new go). Read the reference's
-   forward-1 preview (`strips/ref-fp32torch-mystic025-exact-10s-448x256-s44-prediction-f1.png`) as an early read.
-   `ttp obligation progress o379`. A failed job: its last 20 log lines and first error line.
+A. Done in run 4063 (18:40-19:05 PST).
 B. At `ref-10s-448x256-s44/all.done` (`wake1110.sh B`): read `strips/ref-fp32torch-mystic025-exact-10s-448x256-s44.png` and
-   `strips/dev-latents-torchvae-mystic025-dense-10s-448x256-s44.png`; rerun `devfwd1110.sh` if the ctl2 job ran; write
-   `TABLE.txt` (tree sha, model, where it ran, attention, length, size, forwards, kept_50/100/min, stills, strip, `export:`
-   line), the answer by RULE.txt, what the half size could hide, what was not run; `ttp notify` (normal) with the sheet
-   path; `ttp obligation receipt o379`.
+   `strips/dev-latents-torchvae-mystic025-dense-10s-448x256-s44.png` beside `strips/dev-mystic025-dense-10s-448x256-s44.png`;
+   add their rows to `ROWS.tsv`; if cheap, PCC of the device's final rows (`dev/10s-448x256-s44.rows.pt`) against the
+   reference's `final.pt` over the whole latent and the top 45% band (a few lines with `ref1110.py`'s helpers, through
+   fasth3-cpu); write `TABLE.txt` (tree sha, model, where it ran, attention, length, size, forwards, kept_50/100/min, stills,
+   strip, `export:` line), the answer by RULE.txt, what the half size could hide (both models repaint on seed 44 at half
+   size, so the cell says nothing about Mystic against Turbo; a port fault that needs many tokens, 31 k at 1344x768 against
+   3.5 k here, would not show), what was not run (full size 4.6 days, the 28 h cell, ctl2); `ttp notify` (normal, under
+   2000 characters, the rest in the sheet) with the sheet path; `ttp obligation receipt o379`. Then wait on `wake1110.sh P`.
+P. At `refpre1110.rc` (`wake1110.sh P`, about 04:15 PST 12-02): read
+   `strips/ref-fp32torch-mystic025-exact-10s-896x512-prediction-f1.png` beside `strips/dev-mystic025-dense-10s-896x512.png`
+   (kept / repainted) and `strips/dev-turbo-dense-10s-896x512.png` (kept / kept): does the fp32 Mystic prediction lose the
+   sign by 100% like the device's Mystic clip, or keep it like Turbo's? An early read of one forward; say how well the
+   forward-1 preview matched the final clip at the picked cell (step B). A failed decode (memory): `x0_f1.pt` stays, say so.
+   Add its row, rewrite `TABLE.txt`, notify. Then wait on `wake1110.sh C`.
 C. At `ref-turbo-10s-448x256-s44/all.done` (`wake1110.sh C`): add Turbo's reference row; remove `/tmp/t1110.NjBGfR` and
    `data/t1110/jit/`; data folder under 10 G; `tp-commit --check`; result.json `done`.

@@ -19,6 +19,7 @@ case $ARM in mystic025) ;; turbo) CK=v1t; O=$DATA/ref-turbo-$c; DEVROWS=$DATA/de
 OUT=/home/smarton/fasth3/private/fine-noise/repaint-reference
 CPU=$R/tt-project/harness/bin/fasth3-cpu
 PREVIEWS=${T1110_PREVIEWS:-1}
+LAST=${T1110_LAST:-8}  # T1110_LAST=1: only forward 1 and its preview (a cell whose 8 forwards take a day)
 len=${c%%-*}; rest=${c#*-}; size=${rest%%-*}; w=${size%x*}; h=${size#*x}
 case $len in 10s) f=243 ;; 8s) f=192 ;; 6s) f=158 ;; 4s) f=107 ;; *) echo "$c: length?"; exit 2 ;; esac
 seed=42; case $c in *-s44) seed=44 ;; esac
@@ -50,6 +51,7 @@ clip() {  # rows file -> frames through the torch VAE -> the export -> strip and
 step encode $CPU python $D/ref1110.py encode $A --prompt-file $DATA/in/prompt-video.txt --key $DEV/$c.key0.png \
   --source $DATA/in/first.jpg --dev $DEV/$c --out $O/embeds.pt
 for k in 1 2 3 4 5 6 7 8; do
+  [ $k -le $LAST ] || break
   step run-f$k $CPU python $D/ref1110.py run $A --ckpt /home/sulphur/models/v1/$CK.safetensors --embeds $O/embeds.pt \
     --key $DEV/$c.key0.png --dev $DEV/$c --seed $seed --stop-after $k --out $O
   case " $PREVIEWS " in *" $k "*)
@@ -59,6 +61,7 @@ for k in 1 2 3 4 5 6 7 8; do
     clip x0-f$k $O/x0_f$k.pt $OUT/clips/ref-fp32torch-$ARM-exact-$c-prediction-f$k.mp4 ;;
   esac
 done
+[ $LAST -ge 8 ] || { echo "$(TZ=America/Los_Angeles date '+%H:%M PST') reference $ARM $c: stopped after forward $LAST as asked (T1110_LAST)"; touch $O/last$LAST.done; exit 0; }
 [ -e $O/final.pt ] || { echo "no final.pt after forward 8: $(tail -3 $O/run-f8.log)"; exit 1; }
 clip ref $O/final.pt $OUT/clips/ref-fp32torch-$ARM-exact-$c.mp4
 echo "$(TZ=America/Los_Angeles date '+%H:%M PST') reference $ARM $c done"

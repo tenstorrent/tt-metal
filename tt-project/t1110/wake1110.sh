@@ -4,8 +4,10 @@
 #                           or a detached job ended, or the time bound <epoch> passed
 #   wake1110.sh B <epoch>   the Mystic reference ended (all.done, or its .rc), or the bound passed
 #   wake1110.sh C <epoch>   Turbo's reference ended (all.done, or its .rc), or the bound passed
-# The detached jobs' .rc files are in the run folder that started them (run 4046).
-R=/home/smarton/fasth3/tt-metal; D=$R/tt-project/t1110; RUN=$R/tt-project/state/runs/4046
+#   wake1110.sh P <epoch>   the forward-1 preview job of the Mystic reference at 10s-896x512 ended (its .rc), or the bound passed
+# The detached jobs' .rc files are in the run folder that started them: ref1110 in run 4046; refpre1110 and refturbo1110
+# (requeued 18:55 PST: the preview before Turbo's reference) in run 4063.
+R=/home/smarton/fasth3/tt-metal; D=$R/tt-project/t1110; RUN=$R/tt-project/state/runs/4046; RUN63=$R/tt-project/state/runs/4063
 OUT=/home/smarton/fasth3/private/fine-noise/repaint-reference; DATA=/home/smarton/fasth3/data/t1110
 c=10s-448x256-s44; what=${1:-A}; bound=${2:-0}; now=$(date +%s)
 fw() { ls $1/fwd[1-8].pt 2>/dev/null | wc -l; }
@@ -26,8 +28,13 @@ case $what in
     [ $done_ = yes ] || [ -n "$rc" ] || [ $late = yes ] ;;
   C)
     done_=no; [ -e $DATA/ref-turbo-$c/all.done ] && done_=yes
-    rc=; [ -e $RUN/refturbo1110.rc ] && rc=$(cat $RUN/refturbo1110.rc)
+    rc=; [ -e $RUN63/refturbo1110.rc ] && rc=$(cat $RUN63/refturbo1110.rc)
     echo "t1110 wake C: Turbo reference $(fw $DATA/ref-turbo-$c) of 8 forwards, all.done $done_, rc ${rc:-none yet}; bound passed $late"
     [ $done_ = yes ] || [ -n "$rc" ] || [ $late = yes ] ;;
-  *) echo "wake1110.sh A|B|C [epoch]"; exit 2 ;;
+  P)
+    pc=10s-896x512; st=no; [ -s $OUT/strips/ref-fp32torch-mystic025-exact-$pc-prediction-f1.png ] && st=yes
+    rc=; [ -e $RUN63/refpre1110.rc ] && rc=$(cat $RUN63/refpre1110.rc)
+    echo "t1110 wake P: forward-1 preview of the Mystic reference at $pc: forward 1 ended $(fw $DATA/ref-$pc) of 1, strip $st, rc ${rc:-none yet}; bound passed $late"
+    [ -n "$rc" ] || [ $late = yes ] ;;
+  *) echo "wake1110.sh A|B|P|C [epoch]"; exit 2 ;;
 esac
