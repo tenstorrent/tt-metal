@@ -72,7 +72,8 @@ class KreaTransformerBlock(Module):
         mesh_device: ttnn.MeshDevice,
         ccl_manager: CCLManager,
         parallel_config: DiTParallelConfig,
-        matmul_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi2,
+        # HiFi2 measured 1.04% RMSE/std on block 27 (bf16 floor 0.53%); HiFi4 0.55% (job 249844).
+        matmul_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -305,7 +306,7 @@ class KreaTransformer(Module):
         mesh_device: ttnn.MeshDevice,
         ccl_manager: CCLManager,
         parallel_config: DiTParallelConfig,
-        matmul_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi2,
+        matmul_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
