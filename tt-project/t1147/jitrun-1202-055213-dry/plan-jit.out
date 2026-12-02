@@ -1,0 +1,15 @@
+OK dir:t789/jit 28510 M, 3 entries
+OK dir:t811/jit 28583 M, 3 entries
+OK dir:t856/jit 28583 M, 3 entries
+OK dir:t864/jit 28583 M, 3 entries
+OK dir:t865/jit 30504 M, 4 entries
+SKIP dir:t875/jit: named by open task files: /home/smarton/fasth3/tt-metal/tt-project/t925/prep925.sh
+SKIP dir:t884/jit: open task files name t884 and jit: /home/smarton/fasth3/tt-metal/tt-project/worktrees/t901/tt-project/t901/chain901.log
+SKIP dir:t893/jit: open task files name t893 and jit: /home/smarton/fasth3/tt-metal/tt-project/worktrees/t901/tt-project/t901/chain901.log
+OK dir:t897/jit 28650 M, 3 entries
+OK dir:t903/jit 28650 M, 3 entries
+OK dir:t906/jit 30533 M, 4 entries
+OK dir:t913/jit 13285 M, 3 entries
+OK dir:t955/jit 28989 M, 3 entries
+OK dir:t1115/jit 12174 M, 3 entries
+row jit: 280.3 G planned

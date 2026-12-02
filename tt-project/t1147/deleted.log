@@ -1,0 +1,606 @@
+2026-12-02 05:26:28 PST row dumps1 start, /home free 519 G
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-1024x576-dense-c1-s42.yuv size 205M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-1024x576-dense-c1-s43.yuv size 205M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-1024x576-dense-c4-s42.yuv size 205M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-1024x576-dense-c4-s43.yuv size 205M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-1024x576-dense-ca-s6.yuv size 205M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-1056x608-dense-c1-s42.yuv size 223M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-1056x608-dense-c1-s43.yuv size 223M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-1056x608-dense-c4-s42.yuv size 223M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-1056x608-dense-c4-s43.yuv size 223M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-1056x608-dense-ca-s6.yuv size 223M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-1344x768-dense-c1-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-1344x768-dense-c1-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-1344x768-dense-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-1344x768-dense-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-1344x768-dense-ca-s6.yuv size 358M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-896x512-dense-c1-s42.yuv size 159M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-896x512-dense-c1-s43.yuv size 159M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-896x512-dense-c4-s42.yuv size 159M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-896x512-dense-c4-s43.yuv size 159M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-lr/frames/mystic-8f-896x512-dense-ca-s6.yuv size 159M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-1024x576-dense-c1-s42.yuv size 205M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-1024x576-dense-c1-s43.yuv size 205M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-1024x576-dense-c4-s42.yuv size 205M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-1024x576-dense-c4-s43.yuv size 205M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-1024x576-dense-ca-s6.yuv size 205M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-1056x608-dense-c1-s42.yuv size 223M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-1056x608-dense-c1-s43.yuv size 223M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-1056x608-dense-c4-s42.yuv size 223M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-1056x608-dense-c4-s43.yuv size 223M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-1056x608-dense-ca-s6.yuv size 223M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-1344x768-dense-c1-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-1344x768-dense-c1-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-1344x768-dense-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-1344x768-dense-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-1344x768-dense-ca-s6.yuv size 358M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-896x512-dense-c1-s42.yuv size 159M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-896x512-dense-c1-s43.yuv size 159M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-896x512-dense-c4-s42.yuv size 159M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-896x512-dense-c4-s43.yuv size 159M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-6f-896x512-dense-ca-s6.yuv size 159M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-1024x576-dense-c1-s42.yuv size 205M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-1024x576-dense-c1-s43.yuv size 205M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-1024x576-dense-c4-s42.yuv size 205M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-1024x576-dense-c4-s43.yuv size 205M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-1024x576-dense-ca-s6.yuv size 205M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-1056x608-dense-c1-s42.yuv size 223M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-1056x608-dense-c1-s43.yuv size 223M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-1056x608-dense-c4-s42.yuv size 223M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-1056x608-dense-c4-s43.yuv size 223M rm-rc 0
+2026-12-02 05:26:29 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-1056x608-dense-ca-s6.yuv size 223M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-1344x768-dense-c1-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-1344x768-dense-c1-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-1344x768-dense-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-1344x768-dense-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-1344x768-dense-ca-s6.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-896x512-dense-c1-s42.yuv size 159M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-896x512-dense-c1-s43.yuv size 159M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-896x512-dense-c4-s42.yuv size 159M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-896x512-dense-c4-s43.yuv size 159M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-lr/frames/turbo-8f-896x512-dense-ca-s6.yuv size 159M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-r4/frames/turbo-exact-12f-1344x768-dense-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-r4/frames/turbo-exact-12f-1344x768-dense-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-r4/frames/turbo-exact-16f-1344x768-dense-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-r4/frames/turbo-exact-16f-1344x768-dense-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-r4/frames/turbo-exact-24f-1344x768-dense-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-r4/frames/turbo-exact-24f-1344x768-dense-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-r4/frames/turbo-exact-8f-1344x768-dense-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-r4/frames/turbo-exact-8f-1344x768-dense-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo6-served/frames/turbo6-euler-served-dense-c1-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo6-served/frames/turbo6-euler-served-dense-c1-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo6-served/frames/turbo6-euler-served-dense-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo6-served/frames/turbo6-euler-served-dense-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo6-served/frames/turbo6-euler-served-sol-c1-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo6-served/frames/turbo6-euler-served-sol-c1-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo6-served/frames/turbo6-euler-served-sol-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:30 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo6-served/frames/turbo6-euler-served-sol-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s10/frames/d1-c1-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s10/frames/d1-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s10/frames/d1-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s10/frames/d1-ca-s6.yuv size 358M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s10/frames/d1-chain2-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s10/frames/d2-c1-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s10/frames/d2-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s10/frames/d2-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s10/frames/d2-ca-s6.yuv size 358M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s10/frames/d2-chain2-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s10/frames/d3-c1-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s10/frames/d3-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s10/frames/d3-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s10/frames/d3-ca-s6.yuv size 358M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s10/frames/d3-chain2-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s4/frames/d1-c1-s42.yuv size 157M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s4/frames/d1-c4-s42.yuv size 157M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s4/frames/d1-c4-s43.yuv size 157M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s4/frames/d1-ca-s6.yuv size 157M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s4/frames/d2-c1-s42.yuv size 157M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s4/frames/d2-c4-s42.yuv size 157M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s4/frames/d2-c4-s43.yuv size 157M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s4/frames/d2-ca-s6.yuv size 157M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s4/frames/d3-c1-s42.yuv size 157M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s4/frames/d3-c4-s42.yuv size 157M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s4/frames/d3-c4-s43.yuv size 157M rm-rc 0
+2026-12-02 05:26:31 PST deleted /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s4/frames/d3-ca-s6.yuv size 157M rm-rc 0
+2026-12-02 05:26:32 PST deleted /home/smarton/fasth3/data/t1065/lossless size 1940M rm-rc 0
+2026-12-02 05:26:33 PST deleted /home/smarton/fasth3/data/t1059/out/8f79ff9811f4-hf-default/frames/hf-served-default-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:33 PST deleted /home/smarton/fasth3/data/t1059/out/8f79ff9811f4-hf-default/frames/hf-served-default-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:33 PST deleted /home/smarton/fasth3/data/t1059/out/8f79ff9811f4-hf-default/frames/hf-served-dense-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:33 PST deleted /home/smarton/fasth3/data/t1059/out/8f79ff9811f4-hf-default/frames/hf-served-dense-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:33 PST deleted /home/smarton/fasth3/data/t1059/out/8f79ff9811f4-hf-default/frames/hf-served-sol-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:33 PST deleted /home/smarton/fasth3/data/t1059/out/8f79ff9811f4-hf-default/frames/hf-served-sol-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:33 PST deleted /home/smarton/fasth3/data/t1059/out/8f79ff9811f4-hf-exact/frames/hf-exact-dense-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:33 PST deleted /home/smarton/fasth3/data/t1059/out/8f79ff9811f4-hf-exact/frames/hf-exact-dense-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:33 PST deleted /home/smarton/fasth3/data/t1059/out/8f79ff9811f4-lx-default/frames/lx-served-default-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:33 PST deleted /home/smarton/fasth3/data/t1059/out/8f79ff9811f4-lx-default/frames/lx-served-default-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:33 PST deleted /home/smarton/fasth3/data/t1059/out/8f79ff9811f4-lx-default/frames/lx-served-dense-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:33 PST deleted /home/smarton/fasth3/data/t1059/out/8f79ff9811f4-lx-default/frames/lx-served-dense-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:33 PST deleted /home/smarton/fasth3/data/t1059/out/8f79ff9811f4-lx-exact/frames/lx-exact-dense-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:33 PST deleted /home/smarton/fasth3/data/t1059/out/8f79ff9811f4-lx-exact/frames/lx-exact-dense-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:34 PST deleted /home/smarton/fasth3/data/t1062/out/044720054576-turbo-ra/frames/turbo-exact-8f-1344x768-dense-ctl-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:34 PST deleted /home/smarton/fasth3/data/t1062/out/044720054576-turbo-ra/frames/turbo-exact-8f-1344x768-dense-ctl-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:34 PST deleted /home/smarton/fasth3/data/t1062/out/044720054576-turbo-ra/frames/turbo-exact-8f-1344x768-dense-hfsig-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:34 PST deleted /home/smarton/fasth3/data/t1062/out/044720054576-turbo-ra/frames/turbo-exact-8f-1344x768-dense-hfsig-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:34 PST deleted /home/smarton/fasth3/data/t1062/out/044720054576-turbo-ra/frames/turbo-exact-8f-1344x768-dense-ropefile-c4-s42.yuv size 358M rm-rc 0
+2026-12-02 05:26:34 PST deleted /home/smarton/fasth3/data/t1062/out/044720054576-turbo-ra/frames/turbo-exact-8f-1344x768-dense-ropefile-c4-s43.yuv size 358M rm-rc 0
+2026-12-02 05:26:34 PST row dumps1 end, /home free 538 G
+2026-12-02 05:26:54 PST row dumps2 start, /home free 538 G
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/both/planes/eros10_s0.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/both/planes/eros10_s1.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/both/planes/eros10_s2.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/both/planes/eros10_s3.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/both/planes/eros10_s4.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/both/planes/eros6_s0.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/both/planes/eros6_s1.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/both/planes/eros6_s2.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/both/planes/eros6_s3.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/both/planes/eros6_s4.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/both/planes/hf10_s0.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/both/planes/hf10_s1.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/both/planes/hf6_s0.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/both/planes/hf6_s1.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/default/planes/eros10_s0.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/default/planes/eros10_s1.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/default/planes/eros10_s2.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/default/planes/eros10_s3.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/default/planes/eros10_s4.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/default/planes/eros6_s0.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/default/planes/eros6_s1.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/default/planes/eros6_s2.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/default/planes/eros6_s3.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/default/planes/eros6_s4.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/default/planes/hf10_s0.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/default/planes/hf10_s1.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/default/planes/hf6_s0.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/default/planes/hf6_s1.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/lofi/planes/eros10_s0.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/lofi/planes/eros10_s1.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/lofi/planes/eros10_s2.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/lofi/planes/eros10_s3.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/lofi/planes/eros10_s4.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/lofi/planes/eros6_s0.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/lofi/planes/eros6_s1.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/lofi/planes/eros6_s2.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/lofi/planes/eros6_s3.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/lofi/planes/eros6_s4.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/lofi/planes/hf10_s0.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/lofi/planes/hf10_s1.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/lofi/planes/hf6_s0.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/lofi/planes/hf6_s1.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/o32/planes/eros10_s0.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/o32/planes/eros10_s1.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/o32/planes/eros10_s2.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/o32/planes/eros10_s3.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/o32/planes/eros10_s4.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/o32/planes/eros6_s0.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/o32/planes/eros6_s1.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/o32/planes/eros6_s2.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/o32/planes/eros6_s3.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/o32/planes/eros6_s4.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/o32/planes/hf10_s0.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/o32/planes/hf10_s1.npy size 358M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/o32/planes/hf6_s0.npy size 233M rm-rc 0
+2026-12-02 05:26:55 PST deleted /home/smarton/fasth3/data/t914/out/o32/planes/hf6_s1.npy size 233M rm-rc 0
+2026-12-02 05:26:57 PST deleted /home/smarton/fasth3/data/t767/out_prof_p6144/profile_log_device.csv size 538M rm-rc 0
+2026-12-02 05:26:57 PST deleted /home/smarton/fasth3/data/t767/out_prof_p9600/profile_log_device.csv size 1077M rm-rc 0
+2026-12-02 05:26:57 PST deleted /home/smarton/fasth3/data/t767/out_prof_p9600h/profile_log_device.csv size 538M rm-rc 0
+2026-12-02 05:26:58 PST deleted /home/smarton/fasth3/data/t871/ab/growth/c1-kept_only.pt size 224M rm-rc 0
+2026-12-02 05:26:58 PST deleted /home/smarton/fasth3/data/t871/ab/growth/c1-pooled.pt size 224M rm-rc 0
+2026-12-02 05:26:58 PST deleted /home/smarton/fasth3/data/t871/ab/growth/c2-kept_only.pt size 224M rm-rc 0
+2026-12-02 05:26:58 PST deleted /home/smarton/fasth3/data/t871/ab/growth/c2-pooled.pt size 224M rm-rc 0
+2026-12-02 05:26:58 PST deleted /home/smarton/fasth3/data/t871/ab/growth/ref-kept_only.pt size 16M rm-rc 0
+2026-12-02 05:26:58 PST deleted /home/smarton/fasth3/data/t871/ab/growth/ref-pooled.pt size 16M rm-rc 0
+2026-12-02 05:26:58 PST deleted /home/smarton/fasth3/data/t871/ab2/growth/c1-kept_only.pt size 224M rm-rc 0
+2026-12-02 05:26:58 PST deleted /home/smarton/fasth3/data/t871/ab2/growth/c1-pooled.pt size 224M rm-rc 0
+2026-12-02 05:26:58 PST deleted /home/smarton/fasth3/data/t871/ab2/growth/c2-kept_only.pt size 224M rm-rc 0
+2026-12-02 05:26:58 PST deleted /home/smarton/fasth3/data/t871/ab2/growth/c2-pooled.pt size 224M rm-rc 0
+2026-12-02 05:26:58 PST row dumps2 end, /home free 538 G
+2026-12-02 05:31:29 PST row trees start, /home free 572 G
+2026-12-02 05:31:33 PST deleted /home/smarton/fasth3/data/t864/tree size 228M rm-rc 0
+2026-12-02 05:32:05 PST deleted /home/smarton/fasth3/data/t875/tree size 228M rm-rc 0
+2026-12-02 05:32:22 PST deleted /home/smarton/fasth3/data/t893/tree size 228M rm-rc 0
+2026-12-02 05:32:34 PST deleted /home/smarton/fasth3/data/t884/tree size 228M rm-rc 0
+2026-12-02 05:32:39 PST deleted /home/smarton/fasth3/data/t897/tree size 228M rm-rc 0
+2026-12-02 05:32:41 PST kept /home/smarton/fasth3/data/t908/tree: a process has files open in it, or lsof timed out
+2026-12-02 05:32:45 PST deleted /home/smarton/fasth3/data/t900/tree size 228M rm-rc 0
+2026-12-02 05:32:49 PST deleted /home/smarton/fasth3/data/t900/tree_head size 228M rm-rc 0
+2026-12-02 05:32:54 PST deleted /home/smarton/fasth3/data/t903/tree.old.1212808 size 228M rm-rc 0
+2026-12-02 05:33:13 PST deleted /home/smarton/fasth3/data/t903/tree size 228M rm-rc 0
+2026-12-02 05:33:22 PST deleted /home/smarton/fasth3/data/t914/tree size 228M rm-rc 0
+2026-12-02 05:33:29 PST deleted /home/smarton/fasth3/data/t914/tree-hf size 228M rm-rc 0
+2026-12-02 05:33:32 PST deleted /home/smarton/fasth3/data/t913/tree size 228M rm-rc 0
+2026-12-02 05:33:39 PST deleted /home/smarton/fasth3/data/t916/tree size 228M rm-rc 0
+2026-12-02 05:33:43 PST deleted /home/smarton/fasth3/data/t916/tree-305a351a65e5 size 228M rm-rc 0
+2026-12-02 05:33:46 PST deleted /home/smarton/fasth3/data/t916/tree-ec0764d3526c size 228M rm-rc 0
+2026-12-02 05:33:49 PST deleted /home/smarton/fasth3/data/t916/tree-f511320c66b7 size 228M rm-rc 0
+2026-12-02 05:33:52 PST deleted /home/smarton/fasth3/data/t809/tree size 228M rm-rc 0
+2026-12-02 05:33:55 PST deleted /home/smarton/fasth3/data/t927/tree-ec4ef6cd585f size 228M rm-rc 0
+2026-12-02 05:33:57 PST deleted /home/smarton/fasth3/data/t927/tree-ac0035b1cb31 size 228M rm-rc 0
+2026-12-02 05:34:00 PST deleted /home/smarton/fasth3/data/t927/tree-a67dde8fc444 size 228M rm-rc 0
+2026-12-02 05:34:03 PST deleted /home/smarton/fasth3/data/t927/tree-9d82648ceb4d size 228M rm-rc 0
+2026-12-02 05:34:05 PST deleted /home/smarton/fasth3/data/t927/tree-1b931ed8ef05 size 228M rm-rc 0
+2026-12-02 05:34:09 PST deleted /home/smarton/fasth3/data/t927/tree-14ba7cfd9dda size 228M rm-rc 0
+2026-12-02 05:34:11 PST deleted /home/smarton/fasth3/data/t933/tree-e192f46cf2dc size 228M rm-rc 0
+2026-12-02 05:34:14 PST deleted /home/smarton/fasth3/data/t933/tree-2ddd6135864f size 228M rm-rc 0
+2026-12-02 05:34:16 PST deleted /home/smarton/fasth3/data/t933/tree-6e6a17662e51 size 228M rm-rc 0
+2026-12-02 05:34:19 PST deleted /home/smarton/fasth3/data/t933/tree-226ac0b96ddf size 228M rm-rc 0
+2026-12-02 05:34:21 PST deleted /home/smarton/fasth3/data/t941/tree-6507e1c5a524 size 229M rm-rc 0
+2026-12-02 05:34:23 PST deleted /home/smarton/fasth3/data/t941/tree-26121cf25773 size 229M rm-rc 0
+2026-12-02 05:34:25 PST deleted /home/smarton/fasth3/data/t941/tree-3b9a0b5b8839 size 228M rm-rc 0
+2026-12-02 05:34:28 PST deleted /home/smarton/fasth3/data/t955/tree-7b1a60230412 size 228M rm-rc 0
+2026-12-02 05:34:31 PST deleted /home/smarton/fasth3/data/t946/tree size 228M rm-rc 0
+2026-12-02 05:34:34 PST deleted /home/smarton/fasth3/data/t959/tree-cb00863424b7 size 228M rm-rc 0
+2026-12-02 05:34:36 PST deleted /home/smarton/fasth3/data/t959/tree-89376324b010 size 228M rm-rc 0
+2026-12-02 05:34:38 PST deleted /home/smarton/fasth3/data/t958/tree.old.3217281 size 228M rm-rc 0
+2026-12-02 05:34:41 PST deleted /home/smarton/fasth3/data/t958/tree.old.56803 size 228M rm-rc 0
+2026-12-02 05:34:43 PST deleted /home/smarton/fasth3/data/t958/tree size 228M rm-rc 0
+2026-12-02 05:34:45 PST deleted /home/smarton/fasth3/data/t960/tree-3480d64c2580 size 228M rm-rc 0
+2026-12-02 05:34:47 PST deleted /home/smarton/fasth3/data/t960/tree-61f60ce8cfd1 size 228M rm-rc 0
+2026-12-02 05:34:49 PST deleted /home/smarton/fasth3/data/t960/tree-b8c2bb486491 size 228M rm-rc 0
+2026-12-02 05:34:51 PST deleted /home/smarton/fasth3/data/t962/tree-dda3e05ea1cb size 228M rm-rc 0
+2026-12-02 05:34:54 PST deleted /home/smarton/fasth3/data/t962/tree-f2c1638334c9 size 228M rm-rc 0
+2026-12-02 05:34:56 PST deleted /home/smarton/fasth3/data/t962/tree-41bf5c01dc20 size 228M rm-rc 0
+2026-12-02 05:34:58 PST deleted /home/smarton/fasth3/data/t962/tree-c3ea38345902 size 228M rm-rc 0
+2026-12-02 05:35:00 PST deleted /home/smarton/fasth3/data/t962/tree-109d68158002 size 228M rm-rc 0
+2026-12-02 05:35:03 PST deleted /home/smarton/fasth3/data/t962/tree-5be9440ac096 size 228M rm-rc 0
+2026-12-02 05:35:05 PST deleted /home/smarton/fasth3/data/t962/tree-4703176b0eca size 228M rm-rc 0
+2026-12-02 05:35:07 PST deleted /home/smarton/fasth3/data/t970/tree size 228M rm-rc 0
+2026-12-02 05:35:09 PST deleted /home/smarton/fasth3/data/t972/tree size 228M rm-rc 0
+2026-12-02 05:35:12 PST deleted /home/smarton/fasth3/data/t971/tree size 228M rm-rc 0
+2026-12-02 05:35:14 PST deleted /home/smarton/fasth3/data/t974/tree-c4776d4f357a size 228M rm-rc 0
+2026-12-02 05:35:16 PST deleted /home/smarton/fasth3/data/t974/tree-5a6971580361 size 228M rm-rc 0
+2026-12-02 05:35:19 PST deleted /home/smarton/fasth3/data/t974/tree-869d9ab1b8d7 size 228M rm-rc 0
+2026-12-02 05:35:22 PST deleted /home/smarton/fasth3/data/t977/tree-eeae46c15f30 size 228M rm-rc 0
+2026-12-02 05:35:25 PST deleted /home/smarton/fasth3/data/t977/tree-ad4804c33efe size 228M rm-rc 0
+2026-12-02 05:35:29 PST deleted /home/smarton/fasth3/data/t979/tree-c4776d4f357a size 228M rm-rc 0
+2026-12-02 05:35:33 PST deleted /home/smarton/fasth3/data/t979/tree-7ffbb15a356e size 228M rm-rc 0
+2026-12-02 05:35:36 PST deleted /home/smarton/fasth3/data/t979/tree-84678d5361b1 size 228M rm-rc 0
+2026-12-02 05:35:39 PST deleted /home/smarton/fasth3/data/t979/tree-1e1ed224eaea size 228M rm-rc 0
+2026-12-02 05:35:42 PST deleted /home/smarton/fasth3/data/t979/tree-2a13c065d651 size 228M rm-rc 0
+2026-12-02 05:35:47 PST deleted /home/smarton/fasth3/data/t979/tree-f73bfddb1022 size 228M rm-rc 0
+2026-12-02 05:35:52 PST deleted /home/smarton/fasth3/data/t979/tree-bc83f80b9d3c size 228M rm-rc 0
+2026-12-02 05:35:57 PST deleted /home/smarton/fasth3/data/t979/tree-9cf21b09f31b size 228M rm-rc 0
+2026-12-02 05:36:39 PST row trees part 2 start, /home free 583 G
+2026-12-02 05:36:45 PST deleted /home/smarton/fasth3/data/t908/tree size 228M rm-rc 0
+2026-12-02 05:36:49 PST deleted /home/smarton/fasth3/data/t985/tree-f75018c4f31f size 228M rm-rc 0
+2026-12-02 05:36:56 PST deleted /home/smarton/fasth3/data/t990/tree-1422dcc51dfa size 228M rm-rc 0
+2026-12-02 05:37:04 PST deleted /home/smarton/fasth3/data/t1001/tree-f278279b4dc3 size 228M rm-rc 0
+2026-12-02 05:37:14 PST deleted /home/smarton/fasth3/data/t1003/tree-9bde39f51963 size 228M rm-rc 0
+2026-12-02 05:37:24 PST deleted /home/smarton/fasth3/data/t1003/tree-a3f9682e9e58 size 228M rm-rc 0
+2026-12-02 05:37:30 PST deleted /home/smarton/fasth3/data/t1003/tree-c5ee48578d76 size 228M rm-rc 0
+2026-12-02 05:37:34 PST deleted /home/smarton/fasth3/data/t1006/tree-ad35e1f20ba5 size 228M rm-rc 0
+2026-12-02 05:37:38 PST deleted /home/smarton/fasth3/data/t1006/tree-0d828f26e65b size 228M rm-rc 0
+2026-12-02 05:37:42 PST deleted /home/smarton/fasth3/data/t1007/tree-d80644b84b67 size 228M rm-rc 0
+2026-12-02 05:37:45 PST deleted /home/smarton/fasth3/data/t1007/tree-bc83f80b9d3c size 228M rm-rc 0
+2026-12-02 05:37:51 PST deleted /home/smarton/fasth3/data/t1007/tree-33aea7fe4424 size 228M rm-rc 0
+2026-12-02 05:37:56 PST deleted /home/smarton/fasth3/data/t1007/tree-85abbe684772 size 228M rm-rc 0
+2026-12-02 05:37:59 PST deleted /home/smarton/fasth3/data/t1007/tree-f3310443cce7 size 228M rm-rc 0
+2026-12-02 05:38:03 PST deleted /home/smarton/fasth3/data/t1007/tree-787fbd902417 size 228M rm-rc 0
+2026-12-02 05:38:10 PST deleted /home/smarton/fasth3/data/t1007/tree-9a2b30b6468e size 228M rm-rc 0
+2026-12-02 05:38:19 PST deleted /home/smarton/fasth3/data/t1007/tree-95cdecdec462 size 228M rm-rc 0
+2026-12-02 05:38:23 PST deleted /home/smarton/fasth3/data/t1007/tree-b4e392ce4336 size 228M rm-rc 0
+2026-12-02 05:38:27 PST deleted /home/smarton/fasth3/data/t1018/tree-1bdbeebd963c size 228M rm-rc 0
+2026-12-02 05:38:33 PST deleted /home/smarton/fasth3/data/t1020/tree-1bdbeebd963c size 228M rm-rc 0
+2026-12-02 05:38:38 PST deleted /home/smarton/fasth3/data/t1030/tree-4dd5215c522c size 228M rm-rc 0
+2026-12-02 05:38:45 PST deleted /home/smarton/fasth3/data/t1037/tree-4dd5215c522c size 228M rm-rc 0
+2026-12-02 05:38:50 PST deleted /home/smarton/fasth3/data/t1036/tree-4dd5215c522c size 228M rm-rc 0
+2026-12-02 05:38:54 PST deleted /home/smarton/fasth3/data/t1039/tree-8c6b0079adf1 size 228M rm-rc 0
+2026-12-02 05:38:58 PST deleted /home/smarton/fasth3/data/t1039/tree-2c43806c270c size 228M rm-rc 0
+2026-12-02 05:39:02 PST deleted /home/smarton/fasth3/data/t1039/tree-044720054576 size 228M rm-rc 0
+2026-12-02 05:39:05 PST deleted /home/smarton/fasth3/data/t1045/tree-4dd5215c522c size 228M rm-rc 0
+2026-12-02 05:39:08 PST deleted /home/smarton/fasth3/data/t1048/tree-044720054576 size 229M rm-rc 0
+2026-12-02 05:39:10 PST deleted /home/smarton/fasth3/data/t1049/tree-044720054576 size 228M rm-rc 0
+2026-12-02 05:39:13 PST deleted /home/smarton/fasth3/data/t1059/tree-8f79ff9811f4 size 228M rm-rc 0
+2026-12-02 05:39:16 PST deleted /home/smarton/fasth3/data/t1062/tree-044720054576 size 229M rm-rc 0
+2026-12-02 05:39:19 PST deleted /home/smarton/fasth3/data/t1065/tree-9cf21b09f31b size 228M rm-rc 0
+2026-12-02 05:39:22 PST deleted /home/smarton/fasth3/data/t1066/tree-8f79ff9811f4 size 228M rm-rc 0
+2026-12-02 05:39:25 PST deleted /home/smarton/fasth3/data/t1070/tree-4366b7002057 size 228M rm-rc 0
+2026-12-02 05:39:27 PST deleted /home/smarton/fasth3/data/t1070/tree-9e567e88e474 size 228M rm-rc 0
+2026-12-02 05:39:30 PST deleted /home/smarton/fasth3/data/t1070/tree-aa4c97ba9e6b size 228M rm-rc 0
+2026-12-02 05:39:34 PST deleted /home/smarton/fasth3/data/t1072/tree-a94dc9484370 size 228M rm-rc 0
+2026-12-02 05:39:37 PST deleted /home/smarton/fasth3/data/t1079/tree-ad0eadcc6592 size 228M rm-rc 0
+2026-12-02 05:39:41 PST deleted /home/smarton/fasth3/data/t1081/tree-ad0eadcc6592 size 228M rm-rc 0
+2026-12-02 05:39:44 PST deleted /home/smarton/fasth3/data/t1082/tree-ad0eadcc6592 size 228M rm-rc 0
+2026-12-02 05:39:50 PST deleted /home/smarton/fasth3/data/t1086/tree-ad0eadcc6592 size 228M rm-rc 0
+2026-12-02 05:39:55 PST deleted /home/smarton/fasth3/data/t1092/tree-ad0eadcc6592 size 228M rm-rc 0
+2026-12-02 05:40:00 PST deleted /home/smarton/fasth3/data/t1098/tree-ad0eadcc6592 size 228M rm-rc 0
+2026-12-02 05:40:04 PST deleted /home/smarton/fasth3/data/t1102/tree-3c029caa2783 size 228M rm-rc 0
+2026-12-02 05:40:07 PST deleted /home/smarton/fasth3/data/t1115/tree-2c54fa19e0ee size 229M rm-rc 0
+2026-12-02 05:40:10 PST deleted /home/smarton/fasth3/data/t1115/tree-d1dbd1ba29ba size 229M rm-rc 0
+2026-12-02 05:40:13 PST deleted /home/smarton/fasth3/data/t1115/tree-07138ecc3143 size 229M rm-rc 0
+2026-12-02 05:40:15 PST deleted /home/smarton/fasth3/data/t1115/tree-3159993419c8 size 229M rm-rc 0
+2026-12-02 05:40:15 PST row trees part 2 end, /home free 628 G
+2026-12-02 05:40:26 PST row dumps3 start, /home free 628 G
+2026-12-02 05:40:27 PST deleted /home/smarton/fasth3/data/t913/out/arms-all/planes/off.c14.npy size 358M rm-rc 0
+2026-12-02 05:40:27 PST deleted /home/smarton/fasth3/data/t913/out/arms-all/planes/off.c9.npy size 233M rm-rc 0
+2026-12-02 05:40:27 PST row dumps3 end, /home free 628 G
+2026-12-02 05:41:06 PST row clips start, /home free 629 G
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-a/s8-dense-c1-s42.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/s8-dense-c1-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-a/s8-dense-c4-s42.mp4 size 10M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/s8-dense-c4-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-a/s8-dense-c4-s43.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/s8-dense-c4-s43.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-a/s8-dense-ca-s6.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/s8-dense-ca-s6.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-a/s8-sol3-c1-s42.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/s8-sol3-c1-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-a/s8-sol3-c4-s42.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/s8-sol3-c4-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-a/s8-sol3-c4-s43.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/s8-sol3-c4-s43.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-a/s8-sol3-ca-s6.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/s8-sol3-ca-s6.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl4-ctl-10s-c1-s42.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-ctl-10s-c1-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl4-ctl-10s-c4-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-ctl-10s-c4-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl4-ctl-10s-c4-s43.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-ctl-10s-c4-s43.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl4-ctl-10s-ca-s6.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-ctl-10s-ca-s6.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl4-ctl-4s-c1-s42.mp4 size 4M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-ctl-4s-c1-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl4-ctl-4s-c4-s42.mp4 size 5M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-ctl-4s-c4-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl4-ctl-4s-c4-s43.mp4 size 4M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-ctl-4s-c4-s43.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl4-ctl-4s-ca-s6.mp4 size 5M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-ctl-4s-ca-s6.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl8-dense-c1-s42.mp4 size 10M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl8-dense-c1-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl8-dense-c4-s42.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl8-dense-c4-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl8-dense-c4-s43.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl8-dense-c4-s43.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl8-dense-ca-s6.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl8-dense-ca-s6.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl8-sol3-c1-s42.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl8-sol3-c1-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl8-sol3-c4-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl8-sol3-c4-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl8-sol3-c4-s43.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl8-sol3-c4-s43.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl8-sol3-ca-s6.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl8-sol3-ca-s6.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-c/fl8-sol2-c1-s42.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl8-sol2-c1-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-c/fl8-sol2-c4-s42.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl8-sol2-c4-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-c/fl8-sol2-c4-s43.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl8-sol2-c4-s43.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-c/fl8-sol2-ca-s6.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl8-sol2-ca-s6.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-c/s8-sol2-c1-s42.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/s8-sol2-c1-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-c/s8-sol2-c4-s42.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/s8-sol2-c4-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-c/s8-sol2-c4-s43.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/s8-sol2-c4-s43.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-c/s8-sol2-ca-s6.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/s8-sol2-ca-s6.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-v32/fl4-v32-10s-c1-s42.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-v32-10s-c1-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-v32/fl4-v32-10s-c4-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-v32-10s-c4-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-v32/fl4-v32-10s-c4-s43.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-v32-10s-c4-s43.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-v32/fl4-v32-10s-ca-s6.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-v32-10s-ca-s6.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-v32/fl4-v32-4s-c1-s42.mp4 size 4M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-v32-4s-c1-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-v32/fl4-v32-4s-c4-s42.mp4 size 5M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-v32-4s-c4-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-v32/fl4-v32-4s-c4-s43.mp4 size 4M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-v32-4s-c4-s43.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-v32/fl4-v32-4s-ca-s6.mp4 size 6M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-v32-4s-ca-s6.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-v32/fl8-sol3-v32-c1-s42.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl8-sol3-v32-c1-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-v32/fl8-sol3-v32-c4-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl8-sol3-v32-c4-s42.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-v32/fl8-sol3-v32-c4-s43.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl8-sol3-v32-c4-s43.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-v32/fl8-sol3-v32-ca-s6.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl8-sol3-v32-ca-s6.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/tmp/testdest/pairs/fl4-v32-4s-c4-s42_1to1-centre_control-left_arm-right.mp4 size 3M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/pairs/fl4-v32-4s-c4-s42_1to1-centre_control-left_arm-right.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/tmp/testdest/pairs/fl4-v32-4s-c4-s42_control-left_arm-right.mp4 size 1M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/pairs/fl4-v32-4s-c4-s42_control-left_arm-right.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/tmp/testdest/pairs/fl8-sol3-c4-s42_control-left_arm-right.mp4 size 2M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/pairs/fl8-sol3-c4-s42_control-left_arm-right.mp4
+2026-12-02 05:41:08 PST deleted /home/smarton/fasth3/data/t1066/tmp/testdest/pairs/fl8-sol3-ca-s6_control-left_arm-right.mp4 size 3M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/pairs/fl8-sol3-ca-s6_control-left_arm-right.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-ctl-10s-c1-s42.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-ctl-10s-c1-s42.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-ctl-10s-c4-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-ctl-10s-c4-s42.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-ctl-10s-c4-s43.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-ctl-10s-c4-s43.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-ctl-10s-ca-s6.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-ctl-10s-ca-s6.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-lr1-10s-c1-s42.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr1-10s-c1-s42.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-lr1-10s-c4-s42.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr1-10s-c4-s42.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-lr1-10s-c4-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr1-10s-c4-s43.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-lr1-10s-ca-s6.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr1-10s-ca-s6.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-lr1c-10s-c1-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr1c-10s-c1-s42.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-lr1c-10s-c4-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr1c-10s-c4-s42.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-lr1c-10s-c4-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr1c-10s-c4-s43.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-lr1c-10s-ca-s6.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr1c-10s-ca-s6.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-lr2-10s-c1-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr2-10s-c1-s42.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-lr2-10s-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr2-10s-c4-s42.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-lr2-10s-c4-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr2-10s-c4-s43.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-lr2-10s-ca-s6.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr2-10s-ca-s6.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-lr2c-10s-c1-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr2c-10s-c1-s42.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-lr2c-10s-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr2c-10s-c4-s42.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-lr2c-10s-c4-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr2c-10s-c4-s43.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l10/fl4-lr2c-10s-ca-s6.mp4 size 14M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr2c-10s-ca-s6.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-ctl-4s-c1-s42.mp4 size 4M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-ctl-4s-c1-s42.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-ctl-4s-c4-s42.mp4 size 5M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-ctl-4s-c4-s42.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-ctl-4s-c4-s43.mp4 size 4M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-ctl-4s-c4-s43.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-ctl-4s-ca-s6.mp4 size 5M rm-rc 0 copy /home/smarton/fasth3/private/streaming/cuts/clips/fl4-ctl-4s-ca-s6.mp4
+2026-12-02 05:41:09 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-lr1-4s-c1-s42.mp4 size 4M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr1-4s-c1-s42.mp4
+2026-12-02 05:41:10 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-lr1-4s-c4-s42.mp4 size 5M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr1-4s-c4-s42.mp4
+2026-12-02 05:41:10 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-lr1-4s-c4-s43.mp4 size 5M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr1-4s-c4-s43.mp4
+2026-12-02 05:41:10 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-lr1-4s-ca-s6.mp4 size 6M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr1-4s-ca-s6.mp4
+2026-12-02 05:41:10 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-lr1c-4s-c1-s42.mp4 size 5M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr1c-4s-c1-s42.mp4
+2026-12-02 05:41:10 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-lr1c-4s-c4-s42.mp4 size 5M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr1c-4s-c4-s42.mp4
+2026-12-02 05:41:10 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-lr1c-4s-c4-s43.mp4 size 5M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr1c-4s-c4-s43.mp4
+2026-12-02 05:41:10 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-lr1c-4s-ca-s6.mp4 size 6M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr1c-4s-ca-s6.mp4
+2026-12-02 05:41:10 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-lr2-4s-c1-s42.mp4 size 5M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr2-4s-c1-s42.mp4
+2026-12-02 05:41:10 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-lr2-4s-c4-s42.mp4 size 6M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr2-4s-c4-s42.mp4
+2026-12-02 05:41:10 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-lr2-4s-c4-s43.mp4 size 5M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr2-4s-c4-s43.mp4
+2026-12-02 05:41:10 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-lr2-4s-ca-s6.mp4 size 6M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr2-4s-ca-s6.mp4
+2026-12-02 05:41:10 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-lr2c-4s-c1-s42.mp4 size 5M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr2c-4s-c1-s42.mp4
+2026-12-02 05:41:10 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-lr2c-4s-c4-s42.mp4 size 6M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr2c-4s-c4-s42.mp4
+2026-12-02 05:41:10 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-lr2c-4s-c4-s43.mp4 size 5M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr2c-4s-c4-s43.mp4
+2026-12-02 05:41:10 PST deleted /home/smarton/fasth3/data/t1072/out/a94dc9484370-l4/fl4-lr2c-4s-ca-s6.mp4 size 6M rm-rc 0 copy /home/smarton/fasth3/private/streaming/lowres-frames/clips/fl4-lr2c-4s-ca-s6.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_base/mystic-euler-cqbase-dense-c1-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqbase-dense-c1-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_base/mystic-euler-cqbase-dense-c1-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqbase-dense-c1-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_base/mystic-euler-cqbase-dense-c1-s44.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqbase-dense-c1-s44.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_base/mystic-euler-cqbase-dense-c1-s45.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqbase-dense-c1-s45.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_base/mystic-euler-cqbase-dense-c2-s42.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqbase-dense-c2-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_base/mystic-euler-cqbase-dense-c2-s43.mp4 size 10M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqbase-dense-c2-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_base/mystic-euler-cqbase-dense-c2-s44.mp4 size 10M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqbase-dense-c2-s44.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_base/mystic-euler-cqbase-dense-c2-s45.mp4 size 10M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqbase-dense-c2-s45.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_base/mystic-euler-cqbase-dense-c3-s42.mp4 size 6M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqbase-dense-c3-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_base/mystic-euler-cqbase-dense-c3-s43.mp4 size 6M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqbase-dense-c3-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_base/mystic-euler-cqbase-dense-c3-s44.mp4 size 7M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqbase-dense-c3-s44.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_base/mystic-euler-cqbase-dense-c3-s45.mp4 size 7M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqbase-dense-c3-s45.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_base/mystic-euler-cqbase-dense-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqbase-dense-c4-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_base/mystic-euler-cqbase-dense-c4-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqbase-dense-c4-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_base/mystic-euler-cqbase-dense-c4-s44.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqbase-dense-c4-s44.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_base/mystic-euler-cqbase-dense-c4-s45.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqbase-dense-c4-s45.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_qkv/mystic-euler-cqqkv-dense-c1-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqqkv-dense-c1-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_qkv/mystic-euler-cqqkv-dense-c1-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqqkv-dense-c1-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_qkv/mystic-euler-cqqkv-dense-c1-s44.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqqkv-dense-c1-s44.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_qkv/mystic-euler-cqqkv-dense-c1-s45.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqqkv-dense-c1-s45.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_qkv/mystic-euler-cqqkv-dense-c2-s42.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqqkv-dense-c2-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_qkv/mystic-euler-cqqkv-dense-c2-s43.mp4 size 10M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqqkv-dense-c2-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_qkv/mystic-euler-cqqkv-dense-c2-s44.mp4 size 10M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqqkv-dense-c2-s44.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_qkv/mystic-euler-cqqkv-dense-c2-s45.mp4 size 10M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqqkv-dense-c2-s45.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_qkv/mystic-euler-cqqkv-dense-c3-s42.mp4 size 6M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqqkv-dense-c3-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_qkv/mystic-euler-cqqkv-dense-c3-s43.mp4 size 6M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqqkv-dense-c3-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_qkv/mystic-euler-cqqkv-dense-c3-s44.mp4 size 7M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqqkv-dense-c3-s44.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_qkv/mystic-euler-cqqkv-dense-c3-s45.mp4 size 7M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqqkv-dense-c3-s45.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_qkv/mystic-euler-cqqkv-dense-c4-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqqkv-dense-c4-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_qkv/mystic-euler-cqqkv-dense-c4-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqqkv-dense-c4-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_qkv/mystic-euler-cqqkv-dense-c4-s44.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqqkv-dense-c4-s44.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-cq_qkv/mystic-euler-cqqkv-dense-c4-s45.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/mystic-euler-cqqkv-dense-c4-s45.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-exact/mystic-euler-exact-dense-c1-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-exact-dense-c1-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-exact/mystic-euler-exact-dense-c1-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-exact-dense-c1-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-exact/mystic-euler-exact-dense-c4-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-exact-dense-c4-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-exact/mystic-euler-exact-dense-c4-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-exact-dense-c4-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-exact/mystic-lcm-exact-dense-c1-s42.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-lcm-exact-dense-c1-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-exact/mystic-lcm-exact-dense-c1-s43.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-lcm-exact-dense-c1-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-exact/mystic-lcm-exact-dense-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-lcm-exact-dense-c4-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-exact/mystic-lcm-exact-dense-c4-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-lcm-exact-dense-c4-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-exactsol/mystic-euler-exact-sol-c1-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-exact-sol-c1-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-exactsol/mystic-euler-exact-sol-c1-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-exact-sol-c1-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-exactsol/mystic-euler-exact-sol-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-exact-sol-c4-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-exactsol/mystic-euler-exact-sol-c4-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-exact-sol-c4-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-exactsol/mystic-lcm-exact-sol-c1-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-lcm-exact-sol-c1-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-exactsol/mystic-lcm-exact-sol-c1-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-lcm-exact-sol-c1-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-exactsol/mystic-lcm-exact-sol-c4-s42.mp4 size 14M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-lcm-exact-sol-c4-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-exactsol/mystic-lcm-exact-sol-c4-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-lcm-exact-sol-c4-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-served/mystic-euler-served-dense-c1-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-served-dense-c1-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-served/mystic-euler-served-dense-c1-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-served-dense-c1-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-served/mystic-euler-served-dense-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-served-dense-c4-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-served/mystic-euler-served-dense-c4-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-served-dense-c4-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-served/mystic-euler-served-sol-c1-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-served-sol-c1-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-served/mystic-euler-served-sol-c1-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-served-sol-c1-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-served/mystic-euler-served-sol-c4-s42.mp4 size 14M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-served-sol-c4-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-served/mystic-euler-served-sol-c4-s43.mp4 size 14M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-served-sol-c4-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-served/mystic-lcm-served-dense-c1-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-lcm-served-dense-c1-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-served/mystic-lcm-served-dense-c1-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-lcm-served-dense-c1-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-served/mystic-lcm-served-dense-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-lcm-served-dense-c4-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-served/mystic-lcm-served-dense-c4-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-lcm-served-dense-c4-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-served/mystic-lcm-served-sol-c1-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-lcm-served-sol-c1-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-served/mystic-lcm-served-sol-c1-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-lcm-served-sol-c1-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-served/mystic-lcm-served-sol-c4-s42.mp4 size 14M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-lcm-served-sol-c4-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-served/mystic-lcm-served-sol-c4-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-lcm-served-sol-c4-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-subset/mystic-euler-subset-dense-c1-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/mystic-euler-subset-dense-c1-s42.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-subset/mystic-euler-subset-dense-c1-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/mystic-euler-subset-dense-c1-s43.mp4
+2026-12-02 05:41:11 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-subset/mystic-euler-subset-dense-c4-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/mystic-euler-subset-dense-c4-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-mystic-subset/mystic-euler-subset-dense-c4-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/mystic-euler-subset-dense-c4-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol-c1-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol-c1-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol-c1-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol-c1-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol-c1-s44.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol-c1-s44.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol-c2-s42.mp4 size 14M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol-c2-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol-c2-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol-c2-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol-c2-s44.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol-c2-s44.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol-c3-s42.mp4 size 8M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol-c3-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol-c3-s43.mp4 size 7M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol-c3-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol-c3-s44.mp4 size 7M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol-c3-s44.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol-c4-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol-c4-s43.mp4 size 14M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol-c4-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol-c4-s44.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol-c4-s44.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol6-c1-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol6-c1-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol6-c1-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol6-c1-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol6-c1-s44.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol6-c1-s44.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol6-c2-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol6-c2-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol6-c2-s43.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol6-c2-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol6-c2-s44.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol6-c2-s44.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol6-c3-s42.mp4 size 7M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol6-c3-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol6-c3-s43.mp4 size 7M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol6-c3-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol6-c3-s44.mp4 size 7M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol6-c3-s44.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol6-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol6-c4-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol6-c4-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol6-c4-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_base/turbo-euler-cqbase-sol6-c4-s44.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqbase-sol6-c4-s44.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol-c1-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol-c1-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol-c1-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol-c1-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol-c1-s44.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol-c1-s44.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol-c2-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol-c2-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol-c2-s43.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol-c2-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol-c2-s44.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol-c2-s44.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol-c3-s42.mp4 size 7M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol-c3-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol-c3-s43.mp4 size 7M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol-c3-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol-c3-s44.mp4 size 7M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol-c3-s44.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol-c4-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol-c4-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol-c4-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol-c4-s44.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol-c4-s44.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol6-c1-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol6-c1-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol6-c1-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol6-c1-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol6-c1-s44.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol6-c1-s44.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol6-c2-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol6-c2-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol6-c2-s43.mp4 size 11M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol6-c2-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol6-c2-s44.mp4 size 10M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol6-c2-s44.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol6-c3-s42.mp4 size 7M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol6-c3-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol6-c3-s43.mp4 size 7M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol6-c3-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol6-c3-s44.mp4 size 7M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol6-c3-s44.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol6-c4-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol6-c4-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol6-c4-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol6-c4-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-cq_qkv/turbo-euler-cqqkv-sol6-c4-s44.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/clips/turbo-euler-cqqkv-sol6-c4-s44.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-exact/turbo-euler-exact-dense-c1-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-exact-dense-c1-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-exact/turbo-euler-exact-dense-c1-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-exact-dense-c1-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-exact/turbo-euler-exact-dense-c4-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-exact-dense-c4-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-exact/turbo-euler-exact-dense-c4-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-exact-dense-c4-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-exact/turbo-lcm-exact-dense-c1-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-lcm-exact-dense-c1-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-exact/turbo-lcm-exact-dense-c1-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-lcm-exact-dense-c1-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-exact/turbo-lcm-exact-dense-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-lcm-exact-dense-c4-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-exact/turbo-lcm-exact-dense-c4-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-lcm-exact-dense-c4-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-exactsol/turbo-euler-exact-sol-c1-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-exact-sol-c1-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-exactsol/turbo-euler-exact-sol-c1-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-exact-sol-c1-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-exactsol/turbo-euler-exact-sol-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-exact-sol-c4-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-exactsol/turbo-euler-exact-sol-c4-s43.mp4 size 14M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-exact-sol-c4-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-exactsol/turbo-lcm-exact-sol-c1-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-lcm-exact-sol-c1-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-exactsol/turbo-lcm-exact-sol-c1-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-lcm-exact-sol-c1-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-exactsol/turbo-lcm-exact-sol-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-lcm-exact-sol-c4-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-exactsol/turbo-lcm-exact-sol-c4-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-lcm-exact-sol-c4-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-served/turbo-euler-served-dense-c1-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-served-dense-c1-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-served/turbo-euler-served-dense-c1-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-served-dense-c1-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-served/turbo-euler-served-dense-c4-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-served-dense-c4-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-served/turbo-euler-served-dense-c4-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-served-dense-c4-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-served/turbo-euler-served-sol-c1-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-served-sol-c1-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-served/turbo-euler-served-sol-c1-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-served-sol-c1-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-served/turbo-euler-served-sol-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-served-sol-c4-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-served/turbo-euler-served-sol-c4-s43.mp4 size 14M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-served-sol-c4-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-served/turbo-lcm-served-dense-c1-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-lcm-served-dense-c1-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-served/turbo-lcm-served-dense-c1-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-lcm-served-dense-c1-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-served/turbo-lcm-served-dense-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-lcm-served-dense-c4-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-served/turbo-lcm-served-dense-c4-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-lcm-served-dense-c4-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-served/turbo-lcm-served-sol-c1-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-lcm-served-sol-c1-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-served/turbo-lcm-served-sol-c1-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-lcm-served-sol-c1-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-served/turbo-lcm-served-sol-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-lcm-served-sol-c4-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-served/turbo-lcm-served-sol-c4-s43.mp4 size 14M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-lcm-served-sol-c4-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_agmm/turbo-euler-split_agmm-sol-c1-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_agmm-sol-c1-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_agmm/turbo-euler-split_agmm-sol-c1-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_agmm-sol-c1-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_agmm/turbo-euler-split_agmm-sol-c4-s42.mp4 size 14M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_agmm-sol-c4-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_agmm/turbo-euler-split_agmm-sol-c4-s43.mp4 size 14M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_agmm-sol-c4-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_ffup/turbo-euler-split_ffup-sol-c1-s42.mp4 size 14M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_ffup-sol-c1-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_ffup/turbo-euler-split_ffup-sol-c1-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_ffup-sol-c1-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_ffup/turbo-euler-split_ffup-sol-c4-s42.mp4 size 14M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_ffup-sol-c4-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_ffup/turbo-euler-split_ffup-sol-c4-s43.mp4 size 14M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_ffup-sol-c4-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_qkv/turbo-euler-split_qkv-sol-c1-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_qkv-sol-c1-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_qkv/turbo-euler-split_qkv-sol-c1-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_qkv-sol-c1-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_qkv/turbo-euler-split_qkv-sol-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_qkv-sol-c4-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_qkv/turbo-euler-split_qkv-sol-c4-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_qkv-sol-c4-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_sdpa/turbo-euler-split_sdpa-sol-c1-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_sdpa-sol-c1-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_sdpa/turbo-euler-split_sdpa-sol-c1-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_sdpa-sol-c1-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_sdpa/turbo-euler-split_sdpa-sol-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_sdpa-sol-c4-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_sdpa/turbo-euler-split_sdpa-sol-c4-s43.mp4 size 14M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_sdpa-sol-c4-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_vae/turbo-euler-split_vae-sol-c1-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_vae-sol-c1-s42.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_vae/turbo-euler-split_vae-sol-c1-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_vae-sol-c1-s43.mp4
+2026-12-02 05:41:12 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_vae/turbo-euler-split_vae-sol-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_vae-sol-c4-s42.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo-split_vae/turbo-euler-split_vae-sol-c4-s43.mp4 size 14M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_vae-sol-c4-s43.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo6-served/turbo6-euler-served-dense-c1-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/turbo6-sol/clips/turbo6-euler-served-dense-c1-s42.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo6-served/turbo6-euler-served-dense-c1-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/turbo6-sol/clips/turbo6-euler-served-dense-c1-s43.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo6-served/turbo6-euler-served-dense-c4-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/turbo6-sol/clips/turbo6-euler-served-dense-c4-s42.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo6-served/turbo6-euler-served-dense-c4-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/turbo6-sol/clips/turbo6-euler-served-dense-c4-s43.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo6-served/turbo6-euler-served-sol-c1-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/turbo6-sol/clips/turbo6-euler-served-sol-c1-s42.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo6-served/turbo6-euler-served-sol-c1-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/turbo6-sol/clips/turbo6-euler-served-sol-c1-s43.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo6-served/turbo6-euler-served-sol-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/turbo6-sol/clips/turbo6-euler-served-sol-c4-s42.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/out/044720054576-turbo6-served/turbo6-euler-served-sol-c4-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/turbo6-sol/clips/turbo6-euler-served-sol-c4-s43.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/scratch-confirm/clips/mystic-euler-served-dense-c1-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-served-dense-c1-s42.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/scratch-confirm/clips/mystic-euler-served-dense-c1-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-served-dense-c1-s43.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/scratch-confirm/clips/mystic-euler-served-dense-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-served-dense-c4-s42.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/scratch-confirm/clips/mystic-euler-served-dense-c4-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/mystic-euler-served-dense-c4-s43.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/scratch-confirm/clips/mystic-euler-subset-dense-c1-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/mystic-euler-subset-dense-c1-s42.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/scratch-confirm/clips/mystic-euler-subset-dense-c1-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/mystic-euler-subset-dense-c1-s43.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/scratch-confirm/clips/mystic-euler-subset-dense-c4-s42.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/mystic-euler-subset-dense-c4-s42.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/scratch-confirm/clips/mystic-euler-subset-dense-c4-s43.mp4 size 12M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/mystic-euler-subset-dense-c4-s43.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/scratch-confirm/clips/turbo-euler-served-sol-c1-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-served-sol-c1-s42.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/scratch-confirm/clips/turbo-euler-served-sol-c1-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-served-sol-c1-s43.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/scratch-confirm/clips/turbo-euler-served-sol-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-served-sol-c4-s42.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/scratch-confirm/clips/turbo-euler-served-sol-c4-s43.mp4 size 14M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/clips/turbo-euler-served-sol-c4-s43.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/scratch-confirm/clips/turbo-euler-split_qkv-sol-c1-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_qkv-sol-c1-s42.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/scratch-confirm/clips/turbo-euler-split_qkv-sol-c1-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_qkv-sol-c1-s43.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/scratch-confirm/clips/turbo-euler-split_qkv-sol-c4-s42.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_qkv-sol-c4-s42.mp4
+2026-12-02 05:41:13 PST deleted /home/smarton/fasth3/data/t1048/scratch-confirm/clips/turbo-euler-split_qkv-sol-c4-s43.mp4 size 13M rm-rc 0 copy /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split/clips/turbo-euler-split_qkv-sol-c4-s43.mp4
+2026-12-02 05:41:13 PST row clips end, /home free 629 G
+2026-12-02 05:44:24 PST row dumps4 start, /home free 626 G
+2026-12-02 05:44:25 PST deleted /home/smarton/fasth3/data/t792/out/wpc1/planes/c14_noise.npy size 358M rm-rc 0
+2026-12-02 05:44:25 PST deleted /home/smarton/fasth3/data/t792/out/wpc1/planes/c9_noise.npy size 233M rm-rc 0
+2026-12-02 05:44:26 PST deleted /home/smarton/fasth3/data/t792/out/wpc2/planes/c14_noise.npy size 358M rm-rc 0
+2026-12-02 05:44:26 PST deleted /home/smarton/fasth3/data/t792/out/wpc2/planes/c9_noise.npy size 233M rm-rc 0
+2026-12-02 05:44:28 PST deleted /home/smarton/fasth3/data/t792/out/wpc4/planes/c14_noise.npy size 358M rm-rc 0
+2026-12-02 05:44:28 PST deleted /home/smarton/fasth3/data/t792/out/wpc4/planes/c9_noise.npy size 233M rm-rc 0
+2026-12-02 05:44:28 PST row dumps4 end, /home free 626 G

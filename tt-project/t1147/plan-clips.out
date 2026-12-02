@@ -1,0 +1,10 @@
+OK clips:t1081 0 mp4 with a private copy 0 M; 432 without one 11516 M stay
+OK clips:t1066 48 mp4 with a private copy 476 M; 52 without one 3742 M stay
+OK clips:t1082 0 mp4 with a private copy 0 M; 96 without one 4128 M stay
+SKIP clips:t979: named by open task files: /home/smarton/fasth3/tt-metal/tt-project/t1124/blx04-submit.sh /home/smarton/fasth3/tt-metal/tt-project/t1123/blx04-submit.sh
+OK clips:t1098 0 mp4 with a private copy 0 M; 89 without one 3346 M stay
+OK clips:t1072 40 mp4 with a private copy 368 M; 40 without one 2755 M stay
+OK clips:t1048 192 mp4 with a private copy 2376 M; 76 without one 707 M stay
+OK clips:t1064/arms 0 mp4 with a private copy 0 M; 24 without one 2511 M stay
+OK clips:t1020/out 0 mp4 with a private copy 0 M; 100 without one 2072 M stay
+row clips: 3.1 G planned

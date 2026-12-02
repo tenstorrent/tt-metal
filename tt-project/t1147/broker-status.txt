@@ -1,0 +1,35 @@
+RUNNING
+  ID            Owner       Runtime  Command
+  154         👤 smarton  2m48s    [PREEMPTABLE 10min] bash /home/smarton/fasth3/tt-metal/tt-project/t1140/run1140.
+
+QUEUED
+  #  ID            Owner       Command
+  1  155         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1125/run1125.
+  2  156         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1140/run1140.
+  3  158         👤 smarton  /home/smarton/quad/bin/broker-job-wrap bash /home/smarton/qu
+  4  159         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1143/run1143.
+  5  160         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1123/run1123s
+  6  161         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1143/run1143.
+  7  162         👤 smarton  taskset -c 0-15,32-47 python3 /home/smarton/sulphur/ltx-serv
+  8  163         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1140/run1140e
+  9  164         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1143/run1143.
+
+RECENT (last 15)
+Los Angeles JOB ID OWNER              RUNTIME    WAIT STATUS      EXIT  COMMAND
+02 04:27:18 155    👤 smarton               - 3713.5s queued         -  bash /home/smarton/fasth3/tt-metal/tt-project/t1125/run1125.sh 3159993
+02 04:27:34 156    👤 smarton               - 3697.2s queued         -  bash /home/smarton/fasth3/tt-metal/tt-project/t1140/run1140.sh b6a0975
+02 04:56:51 158    👤 smarton               - 1939.7s queued         -  /home/smarton/quad/bin/broker-job-wrap bash /home/smarton/quad/tmp/t14
+02 04:57:58 159    👤 smarton               - 1873.0s queued         -  bash /home/smarton/fasth3/tt-metal/tt-project/t1143/run1143.sh b6a0975
+02 05:06:44 160    👤 smarton               - 1347.0s queued         -  bash /home/smarton/fasth3/tt-metal/tt-project/t1123/run1123s.sh b6a097
+02 05:09:58 161    👤 smarton               - 1152.6s queued         -  bash /home/smarton/fasth3/tt-metal/tt-project/t1143/run1143.sh b6a0975
+02 05:10:20 162    👤 smarton               - 1131.2s queued         -  taskset -c 0-15,32-47 python3 /home/smarton/sulphur/ltx-server/tt-proj
+02 05:18:44 163    👤 smarton               -  626.7s queued         -  bash /home/smarton/fasth3/tt-metal/tt-project/t1140/run1140e.sh ef845e
+02 05:22:53 164    👤 smarton               -  377.9s queued         -  bash /home/smarton/fasth3/tt-metal/tt-project/t1143/run1143.sh b6a0975
+02 05:26:23 154    👤 smarton          168.1s 3829.2s running        -  bash /home/smarton/fasth3/tt-metal/tt-project/t1140/run1140.sh b6a0975
+02 05:22:05 153    👤 smarton          254.9s 3917.7s completed      0  bash /home/smarton/fasth3/tt-metal/tt-project/t1136/run1136.sh 08063d8
+02 05:15:30 152    👤 smarton          393.0s 3581.9s completed      0  bash /home/smarton/fasth3/tt-metal/tt-project/t1143/run1143.sh b6a0975
+02 05:08:59 151    👤 smarton          388.4s 3258.5s failed         7  bash /home/smarton/fasth3/tt-metal/tt-project/t1140/run1140e.sh ef845e
+02 05:07:48 150    👤 smarton           68.8s 3672.7s failed        75  taskset -c 0-15,32-47 python3 /home/smarton/sulphur/ltx-server/tt-proj
+02 05:04:27 149    👤 smarton          199.1s 3474.3s completed      0  bash /home/smarton/fasth3/tt-metal/tt-project/t1122/run1122.sh 9cf21b0
+
+Last power cycle: 2026-12-02T05:58:46Z  idle escalation: 1/32 chip(s) off the bus, 0 ARC not ready after the reset ladder  [unconfirmed]
