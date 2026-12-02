@@ -44,9 +44,9 @@ from ..kv_export import (
     index_split_chunk,
 )
 from .engine_client import EngineClient
+from .row_store import SOURCES, RowStore
 
 HOLD = int(os.environ.get("SSPORT_HOLD", "6"))
-SOURCES = ((2, 2), (8, 2), (14, 2), (20, 1))  # (layer, compress ratio) of every entry / index-key owner
 PIECE = int(os.environ.get("SSPORT_WRITE_PIECE", "4096"))  # entry rows per export write (one program shape per piece)
 
 
@@ -96,7 +96,11 @@ class SsRemoteRuntime:
         self.writer = _RmWriter(int(self.mesh_shape[sp_axis]), sp_axis)
         self.client = EngineClient(remote or os.environ["SSPORT_REMOTE"])
         self.pool = ThreadPoolExecutor(max_workers=max(4, self.num_users))
-        self.stats = dict(flushes=0, chunks=0, remote_s=0.0, write_s=0.0)
+        self.stats = dict(flushes=0, chunks=0, remote_s=0.0, write_s=0.0, stored_rows=0, remote_rows=0)
+        self.store = RowStore(
+            int(os.environ.get("SSPORT_STORE_GRID", str(self.chunk_size))),
+            int(float(os.environ.get("SSPORT_STORE_GB", "64")) * 2**30),
+        )
         assert HOLD < max(8, 4 * self.num_users), f"SSPORT_HOLD {HOLD} must stay below tt-d-gen's chunk FIFO"
         logger.info(
             f"[ssport] remote prefill {self.client.desc()}: {self.num_users} slot(s), chunk {self.chunk_size}, hold {HOLD}, "
@@ -191,16 +195,31 @@ class SsRemoteRuntime:
         for slot, s, e, _, _ in self.held:
             if e > s:
                 want[slot] = max(want.get(slot, 0), e)
+        local, start = {}, {}
+        for slot, E in want.items():
+            lo = self.done[slot]
+            if E <= lo:
+                continue
+            if lo == 0:
+                B, blocks = self.store.match(self.toks[slot], E)
+                if B:
+                    local[slot] = RowStore.concat(blocks, 0, B)
+                    lo = B
+            start[slot] = lo
         calls = {
-            slot: self.pool.submit(self.client.prefill_rows, self.toks[slot][:E], self.done[slot], E)
-            for slot, E in want.items()
-            if E > self.done[slot]
+            slot: self.pool.submit(self.client.prefill_rows, self.toks[slot][: want[slot]], lo, want[slot])
+            for slot, lo in start.items()
         }
+        for slot, part in local.items():  # the stored prefix goes in while the remote computes
+            self._write_blob(kv_caches, slot, part)
+            self.stats["stored_rows"] += int(part["hi"])
         blobs = {slot: f.result() for slot, f in calls.items()}
         t1 = time.time()
         for slot, blob in blobs.items():
             self._write_blob(kv_caches, slot, blob)
             self.done[slot] = int(blob["hi"])
+            self.stats["remote_rows"] += int(blob["hi"]) - int(blob["lo"])
+            self.store.put(self.toks[slot], int(blob["lo"]), int(blob["hi"]), blob)
         ttnn.synchronize_device(self.mesh_device)
         t2 = time.time()
         n = len(self.held)
@@ -220,6 +239,13 @@ class SsRemoteRuntime:
             f"[ssport] flush {n} chunk(s), slots {sorted(want)} -> rows "
             + ", ".join(f"s{k}:[{blobs[k]['lo']},{blobs[k]['hi']})" for k in sorted(blobs))
             + f" in {t3 - t0:.2f} s (remote {t1 - t0:.2f} + write/sync {t2 - t1:.2f} + acks {t3 - t2:.3f})"
+            + (
+                f"; from the host store s{sorted(local)} rows "
+                + ", ".join(f"[0,{local[k]['hi']})" for k in sorted(local))
+                if local
+                else ""
+            )
+            + f"; store {self.store.bytes / 2**30:.1f} GiB"
             + "; remote "
             + ", ".join(f"s{k}: {blobs[k].get('timing', {})}" for k in sorted(blobs))
         )
@@ -263,9 +289,11 @@ class SsRemoteRuntime:
         lo, E = int(blob["lo"]), int(blob["hi"])
         assert E % 128 == 0, f"hand-off boundary {E} is not 128-aligned"
         row0 = (E - 128) % RING
-        win = blob["win"]
-        assert tuple(win.shape) == (self.num_layers, 128, HEAD_DIM), tuple(win.shape)
-        for L in range(self.num_layers):
+        win = blob.get(
+            "win"
+        )  # None: a host-store part (entries / keys only; the windows come with the remote part at E)
+        assert win is None or tuple(win.shape) == (self.num_layers, 128, HEAD_DIM), tuple(win.shape)
+        for L in range(self.num_layers if win is not None else 0):
             mode = self.cfg.role(L).mode
             if mode == "swa":
                 t = self._dev(win[L], ttnn.bfloat8_b)
@@ -278,6 +306,8 @@ class SsRemoteRuntime:
         gran = 2 * index_split_chunk() if cp2_split() else TILE
         for L, ratio in SOURCES:
             rows, keys = blob[f"ent{L}"], blob[f"key{L}"]
+            if rows is None or int(rows.shape[0]) == 0:
+                continue
             ent, idx = (exp.ent2, exp.idx2) if ratio == 2 else (exp.ent1, exp.idx1)
             cap = exp.max_seq_len // ratio
             e0 = lo // ratio
