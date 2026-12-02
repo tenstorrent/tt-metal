@@ -78,34 +78,6 @@ def test_ring_sdpa_flag_beats_default(monkeypatch):
     assert _attention(monkeypatch, sdpa_matmul_fidelity=LOFI).sdpa_matmul_fidelity == HIFI2
 
 
-@pytest.mark.parametrize(("own", "flag", "base"), [(None, None, None), (LOFI, None, LOFI), (None, "hifi2", HIFI2)])
-def test_set_ring_matmul_lofi_moves_the_ring_configs_and_back(monkeypatch, own, flag, base):
-    """A request runs its ring matmuls at LoFi or at the attention's own fidelity; the non-ring config keeps the
-    op's. The own fidelity is read at each call, so a server that rewrites it is followed."""
-    monkeypatch.delenv(SDPA_FLAG, raising=False)
-    if flag:
-        monkeypatch.setenv(SDPA_FLAG, flag)
-    attn = _attention(monkeypatch, grid=BLACKHOLE, sizes=DIT, dynamic_length=True, sdpa_matmul_fidelity=own)
-
-    def in_force():
-        configs = [
-            attn._sol_program_config,
-            attn._sdpa_program_config(4768, ring=True),
-            *attn._ring_sdpa_configs.values(),
-        ]
-        return {config.matmul_math_fidelity for config in configs}
-
-    assert in_force() == {base}
-    attn.set_ring_matmul_lofi(True)
-    assert in_force() == {LOFI} and attn.sdpa_matmul_fidelity == base
-    assert attn._sdpa_program_config(4768, ring=False).matmul_math_fidelity is None
-    attn.set_ring_matmul_lofi(False)
-    assert in_force() == {base}
-    attn.sdpa_matmul_fidelity = LOFI
-    attn.set_ring_matmul_lofi(False)
-    assert in_force() == {LOFI}
-
-
 @pytest.mark.parametrize(
     ("adaln_curve", "flag", "expected"),
     [

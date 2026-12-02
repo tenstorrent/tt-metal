@@ -101,6 +101,7 @@ from ...models.transformers.minimax_h3.attention_minimax_h3 import prepare_rope_
 from ...models.transformers.minimax_h3.length_classes import uncovered_class_lengths
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
 from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
+from ...models.vae.minimax_h3.latent_upscaler_minimax_h3 import LatentUpscaler, chip_shapes
 from ...models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3Vae, MiniMaxH3VaeConfig
 from ...parallel.config import DiTParallelConfig, EncoderParallelConfig, ParallelFactor, VAEParallelConfig
 from ...parallel.manager import CCLManager
@@ -152,6 +153,7 @@ from .packing_ref2va import (
 )
 from .policy import (
     EROS_MAX_V1_TURBO,
+    FIRST_LATENT_HOLD_ENV,
     MINIMAX_H3_DURATIONS_S,
     MINIMAX_H3_MAX_DECODABLE_KEYFRAME_PATCHES,
     MINIMAX_H3_MAX_KEYFRAME_TOKENS,
@@ -161,8 +163,6 @@ from .policy import (
     MINIMAX_H3_STEP_CACHE_DEFAULTS,
     MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS,
     REFINE_STEPS_ENV,
-    RING_MATMUL_LOFI_IMAGE,
-    RING_MATMUL_LOFI_TEXT,
     SOL_DEFAULT_ON_REF,
     SOL_DEFAULT_ON_T2VA,
     SOL_DEFAULT_ON_WEIGHTS,
@@ -173,6 +173,8 @@ from .policy import (
     align_num_frames,
     decodable_canvases,
     get_num_frames,
+    image_keyframe_anchors,
+    refine_denoise,
     refine_steps,
     sampler,
     served_canvases,
@@ -491,8 +493,6 @@ class _BucketState:
     adaln_tile_map: StateTensor = field(default_factory=StateTensor)
     adaln_expanded: StateTensor = field(default_factory=StateTensor)
     warm: bool = False
-    #: The `_ring_matmul_lofi` values this rung has run since it was last cold.
-    warm_lofi: set[bool] = field(default_factory=set)
     shape_key: tuple | None = None
     tile_rows: bool = False
     # The rung's VSA pre-pass; each request writes its geometry into it in place, so the rung's trace replays.
@@ -704,12 +704,29 @@ def draw_request_latents(
     return condition_noise, video_rows, audio_rows
 
 
+def hold_first_keyframe(condition_rows: torch.Tensor, keyframe_anchors: Sequence[str]) -> torch.Tensor:
+    """The encoded keyframes (or their noise), one block each, laid out per anchor: a `first_hold` anchor repeats the
+    start image's block after it, so one encode and one noise draw serve both start-image anchors."""
+    if "first_hold" not in keyframe_anchors:
+        return condition_rows
+    if tuple(keyframe_anchors[:2]) != ("first", "first_hold"):
+        raise ValueError(f"`first_hold` follows `first`, got {tuple(keyframe_anchors)}")
+    block = condition_rows.shape[0] // (len(keyframe_anchors) - 1)
+    return torch.cat([condition_rows[:block], condition_rows])
+
+
 LOWRES_STEPS_ENV = "MINIMAX_H3_LOWRES_STEPS"
 LOWRES_SCALE_ENV = "MINIMAX_H3_LOWRES_SCALE"
+#: `MINIMAX_H3_LOWRES_UPSCALE`: how the low-res stage's latent is upscaled, `bicubic` or `trilinear`. Unset, a stage
+#: that ran every forward of the schedule (a refine pass follows it) hands off bicubic, any other trilinear.
+#: `learned` is the two-pass workflow's latent upscaler on the mesh, in a process that loaded its weights, for a
+#: latent whose frames split over the mesh's columns and whose full-size rows split over its rows.
+LOWRES_UPSCALE_ENV = "MINIMAX_H3_LOWRES_UPSCALE"
+#: `MINIMAX_H3_LOWRES_UPSCALER`: the learned latent upscaler's weights file (the 2D conv file). Read once, at load.
+LOWRES_UPSCALER_ENV = "MINIMAX_H3_LOWRES_UPSCALER"
 # Weights are named by a sha256, never by a file name: of a transformer file's safetensors header (its tensor
 # table and merge recipe), or of the whole adapter file merged into the plain weights.
 EROS_MAX_BETA7_FIX1 = "d17bd72c3ed451da8bbb04b904d70121315efd4c4918e91c4858b1d7ee67c146"
-HYPERFLOW_V1 = "9297f4505bfdef59c3014d11274411809c19b0abfe26161cab2b425a696df447"
 # (weights, latent frames, latent height, latent width, forwards) -> (low-res first forwards, scale): what a request
 # runs when `MINIMAX_H3_LOWRES_STEPS` is unset. A cell is listed only once its clips passed the side-by-side look
 # and VBench against full resolution, at the setting they passed with. All are 1344x768 with their first forwards
@@ -717,10 +734,11 @@ HYPERFLOW_V1 = "9297f4505bfdef59c3014d11274411809c19b0abfe26161cab2b425a696df447
 # forwards was listed with (3, "2/3") until its 20 seeds showed new artifacts against dense full-resolution steps:
 # `MINIMAX_H3_LOWRES_STEPS=3` with `MINIMAX_H3_LOWRES_SCALE=2/3` and `H3_SOL_COUNT_LOWRES=1` runs it as it ran then.
 # With 2 low-res forwards and both full-resolution forwards dense the same 20 seeds are level with dense.
+# HyperFlow has no cell: its card describes no low-res pass. Its 10 s cell at 8 forwards was listed with
+# (2, "2/3"): `MINIMAX_H3_LOWRES_STEPS=2` with `MINIMAX_H3_LOWRES_SCALE=2/3` runs it as it ran then.
 LOWRES_DEFAULTS = {
     (EROS_MAX_BETA7_FIX1, 47, 48, 84, 4): (2, "2/3"),  # 6 s
     (EROS_MAX_V1_TURBO, 72, 48, 84, 4): (2, "2/3"),  # 10 s
-    (HYPERFLOW_V1, 72, 48, 84, 8): (2, "2/3"),  # 10 s
 }
 #: `H3_SOL_COUNT_LOWRES=1`: the full-resolution stage counts the forwards of the low-res stage before it as steps of
 #: the Sol-Attn schedule, so its forwards past the schedule's dense steps run sparse. Unset or any other value: it
@@ -774,13 +792,23 @@ def lowres_handoff_rows(
     patch_size,
     lowres_height: int,
     lowres_width: int,
+    mode: str = "trilinear",
+    upscaler: Callable[[torch.Tensor, tuple[int, int]], torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Full-resolution rows at `sigma` from the clean low-resolution estimate: a trilinear upscale in space,
-    re-noised with the request's own noise (the noise the low-res stage started from, at full resolution)."""
+    """Full-resolution rows at `sigma` from the clean low-resolution estimate: a `mode` upscale in space, re-noised
+    with the request's own noise (the noise the low-res stage started from, at full resolution)."""
     latents = unpatchify_video_tokens(lowres_rows, num_latent_frames, lowres_height, lowres_width, channels, patch_size)
-    upscaled = torch.nn.functional.interpolate(
-        latents, size=(num_latent_frames, latent_height, latent_width), mode="trilinear"
-    )
+    # The only place the latent is upscaled.
+    if mode == "learned":
+        upscaled = upscaler(latents, (latent_height, latent_width))
+    elif mode == "bicubic":
+        frames = latents[0].transpose(0, 1)  # each frame on its own, so no frame bleeds into the next
+        frames = torch.nn.functional.interpolate(frames, size=(latent_height, latent_width), mode="bicubic")
+        upscaled = frames.transpose(0, 1)[None]
+    else:
+        upscaled = torch.nn.functional.interpolate(
+            latents, size=(num_latent_frames, latent_height, latent_width), mode="trilinear"
+        )
     return (1.0 - sigma) * patchify_video_latents(upscaled, patch_size) + sigma * noise_rows
 
 
@@ -872,6 +900,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     # without __init__ (the unit tests) schedules as before.
     _pdd: dict | None = None
     _pdd_active: tuple | None = None
+    _latent_upscaler: LatentUpscaler | None = None  # built at load, only when `LOWRES_UPSCALER_ENV` names its file
     transformer_file: Path | None = None
 
     def __init__(
@@ -1217,6 +1246,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             decoder_matmul_fidelity=math_fidelity_from_env("H3_VAE_DECODER_MM_FIDELITY"),
         )
         self._vae.load_state(self._read_safetensors("vae"))
+        if upscaler_file := os.environ.get(LOWRES_UPSCALER_ENV):
+            # Built here, never at a request: a trace's replay may overwrite a buffer allocated after its capture.
+            self._latent_upscaler = LatentUpscaler(upscaler_file, mesh_device=self.mesh_device)
         self._build_vision_tower()
         self._build_audio_decoder()
         if self.task == "ref2va":
@@ -2594,6 +2626,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             num_frames=num_frames if self._force_bucket is None and self._force_pad_to is None else None,
         )
         self._refine_schedulers()  # a refine pass this pipeline has no form for is refused before any device work
+        kinds = ("bicubic", "trilinear", "learned")[: 3 if self._latent_upscaler else 2]
+        if os.environ.get(LOWRES_UPSCALE_ENV, "bicubic") not in kinds:
+            raise ValueError(
+                f"{LOWRES_UPSCALE_ENV} is 'bicubic' or 'trilinear', or 'learned' in a process that loaded "
+                f"{LOWRES_UPSCALER_ENV}, got {os.environ[LOWRES_UPSCALE_ENV]!r}"
+            )
 
         if references is not None:
             return self._call_ref2va(
@@ -2618,7 +2656,6 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # matter: a phone photo carries its rotation in EXIF and would encode sideways, and a palette or
         # RGBA PNG would reach `normalize_keyframe_pixels`'s channel permute with the wrong channel
         # count. The reference's setup block does both here too.
-        keyframe_anchors = tuple(anchor for anchor, k in (("first", image), ("last", last_image)) if k is not None)
         sources = [ImageOps.exif_transpose(k).convert("RGB") for k in (image, last_image) if k is not None]
 
         if height is not None:
@@ -2631,6 +2668,17 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         latent_height, latent_width = height // ratio, width // ratio
         num_audio_latents = audio_latent_num_frames(num_frames)
         num_latent_frames = video_latent_num_frames(num_frames)
+        # One conditioning block per anchor; `MINIMAX_H3_FIRST_LATENT_HOLD=1` adds the start image again at
+        # latent 1 (`first_hold`), where the blocks fit the arena (`policy.FIRST_LATENT_HOLD_ENV`).
+        _, patch_h, patch_w = self.patch_size
+        held = os.environ.get(FIRST_LATENT_HOLD_ENV) == "1"
+        keyframe_anchors = image_keyframe_anchors(
+            image is not None,
+            last_image is not None,
+            os.environ,
+            (latent_height // patch_h) * (latent_width // patch_w),
+            self.arena_caps.condition_video_rows if held else None,
+        )
         # Maps the clip assembly's host buffer while this request denoises, so the decode skips the
         # page faults of fresh memory (0.2-1.9 s for the first clips after a load or length switch).
         if self.vae_output_type == "yuv420":
@@ -2674,6 +2722,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             audio_latent_channels=self.audio_config["latent_channels"],
             patch_size=self.patch_size,
         )
+        if condition_noise is not None:
+            # A held start image reuses its first block's noise: no extra draw, so the seed's video and audio
+            # latents are the ones it draws without the hold.
+            condition_noise = hold_first_keyframe(condition_noise, keyframe_anchors)
 
         # 3. Keyframe VAE encode, then noise-augment to t = 0.999. The reference's `vae_encoder` block,
         # in the reference's position: before `prepare_layout`, and before the DiT exists, so the
@@ -2684,7 +2736,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             # lengths unless one tile already covers the axis, and at 1344x768 neither does. So one
             # `(1, 256, 256)` encoder serves all 28 tiles, which is one wave on a 32-device mesh.
             with self._track_cache_misses(on_event, "vae_encode"):
-                condition_rows = self._encode_keyframes(self._vae, keyframes)
+                condition_rows = hold_first_keyframe(self._encode_keyframes(self._vae, keyframes), keyframe_anchors)
                 condition_rows = scheduler.scale_noise(condition_rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, condition_noise)
                 # A low-res first stage runs on a frame job only when the request names it (`LOWRES_DEFAULTS`
                 # are text cells). Its forwards see the canvas frames shrunk to their own size and encoded
@@ -2696,11 +2748,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     size = lowres[1:]
                     small = [prepare_keyframe_image(k, size[0] * ratio, size[1] * ratio, True) for k in keyframes]
                     lowres_condition_rows = scheduler.scale_noise(
-                        self._encode_keyframes(self._vae, small),
+                        hold_first_keyframe(self._encode_keyframes(self._vae, small), keyframe_anchors),
                         MINIMAX_H3_KEYFRAME_NOISE_AUG,
                         lowres_noise_rows(
                             condition_noise,
-                            len(keyframes),
+                            len(keyframe_anchors),
                             latent_height,
                             latent_width,
                             self.vae_config.latent_channels,
@@ -2909,7 +2961,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             num_audio_latents=num_audio_latents,
             on_event=on_event,
             condition_spec=condition_spec,
-            reference_kinds=[reference.kind for reference in prepared],
+            reference_kinds=[reference.job_kind for reference in prepared],
             on_video_frames=on_video_frames,
             on_audio=on_audio,
             sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(seed),
@@ -2953,7 +3005,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             return None
         scheduler = MiniMaxH3Scheduler(shift=self.video_shift)
         audio_scheduler = MiniMaxH3Scheduler(shift=self.audio_shift)
-        sigmas = refine_sigmas(steps)
+        sigmas = refine_sigmas(steps, refine_denoise(os.environ))
         scheduler.set_timesteps(sigmas=sigmas)
         audio_scheduler.set_timesteps(sigmas=shift_sigmas(sigmas, self.audio_shift / self.video_shift))
         if self._pdd is not None or self._step_endpoints(scheduler, audio_scheduler) is not None:
@@ -3199,10 +3251,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """
         Buffer allocation and, when tracing, trace capture. A bucketed pipeline compiles one program set
         per rung, a dynamic-length one warms its single set at the capacity point, the shortest request and
-        one point per uncovered class; the legacy unbucketed pipeline has nothing bounded to warm. Both run
-        `ring_lofi_image_requests` before the capture, which compiles the LoFi programs of the image jobs (a
-        traced pipeline captures a rung's LoFi traces at its second such job there, a warm request or a served
-        one), and end with `lowres_default_requests`, each run as served.
+        one point per uncovered class; the legacy unbucketed pipeline has nothing bounded to warm. Both end
+        with `lowres_default_requests`, each run as served.
         """
         if not (self.bucket_denoise or self.dynamic_length):
             return
@@ -3245,8 +3295,6 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             if not skip_decode_warm or trace_audio:
                 cache.warm_stage(self._warm_audio_decode, self._warm_audio_decode, name="audio decode")
             self._warm_prompt_encoder()
-            for request in self.ring_lofi_image_requests(aspect_ratio):
-                self(prompt, **request)
             # Every program is compiled by now; traces are captured last.
             self._capture_traces(prompt, fitted, overrides, trace_audio)
         finally:
@@ -3722,8 +3770,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if transformer is None:
             return False
         tracers = type(transformer).block_stack._tracers_keyed.get(transformer, {})
-        # `key[-1]`: a LoFi trace an image warm request left on the rung does not stand in for the rung's own.
-        return any(key[0] == rung and not key[-1] and tracer.trace_captured for key, tracer in tracers.items())
+        return any(key[0] == rung and tracer.trace_captured for key, tracer in tracers.items())
 
     def _timestep_inputs(
         self, levels: tuple[torch.Tensor, torch.Tensor | None]
@@ -3859,21 +3906,19 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         first_stage: bool = False,
         *,
         num_latent_frames: int,
-        keyframes: bool,
         job: tuple[str, int] | None = None,
         after_lowres: bool = False,
         dense_steps: int | None = None,
     ) -> bool:
         """Whether step `step` of a denoise stage runs dense under the Sol-Attn schedule in force: all of a low-res
-        first stage does, and all of a clip over the schedule's `max_frames`, or its `max_frames_text` for a job with
-        no keyframe; a job with a keyframe keeps one dense step at the schedule's `one_dense_step_frames` lengths, on
-        the same two traces. A ref2va pipeline's default goes by `_sol_ref_jobs` instead: `job`, the kind and step
-        count, names the longest clip there, and a job with no entry runs dense; on a t2va pipeline a job
-        `_sol_t2va_jobs` lists runs sparse up to its length there, unless a low-res first stage took some of its
-        steps (`after_lowres`): the entry was judged on the whole schedule. Warm-up runs its first step dense if a
-        clip can run one (a dense step count, or a `max_frames` to exceed) and its second one sparse. A request with
-        `H3_SOL_DENSE_JOB=1` (`policy.SOL_DENSE_JOB_ENV`) runs every step dense, on the same two traces; one with
-        `dense_steps` (`_sol_job_dense_steps`) runs the schedule's dense steps from that step on sparse, on them too."""
+        first stage does, and all of a clip over the schedule's `max_frames`. A ref2va pipeline's default goes by
+        `_sol_ref_jobs` instead: `job`, the kind and step count, names the longest clip there, and a job with no entry
+        runs dense; on a t2va pipeline a job `_sol_t2va_jobs` lists runs sparse up to its length there, unless a low-res
+        first stage took some of its steps (`after_lowres`): the entry was judged on the whole schedule. Warm-up runs
+        its first step dense if a clip can run one (a dense step count, or a `max_frames` to exceed) and its second one
+        sparse. A request with `H3_SOL_DENSE_JOB=1` (`policy.SOL_DENSE_JOB_ENV`) runs every step dense, on the same two
+        traces; one with `dense_steps` (`_sol_job_dense_steps`) runs the schedule's dense steps from that step on
+        sparse, on them too."""
         schedule = self._sol_schedule
         if schedule is None:
             return False
@@ -3884,7 +3929,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if os.environ.get(SOL_DENSE_JOB_ENV) == "1":
             return True
         # The Sol-Attn request and both traces stay as for a short clip: a length change recaptures nothing.
-        max_frames = schedule.max_frames if keyframes else schedule.max_frames_text
+        max_frames = schedule.max_frames
         ref_jobs = self._sol_ref_jobs()
         if max_frames is not None and ref_jobs is not None:
             if job not in ref_jobs:
@@ -3895,9 +3940,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             if max_frames == 0:  # an entry of 0: the job runs dense at every length
                 return True
         long = max_frames is not None and num_latent_frames > video_latent_num_frames(max_frames)
-        one = keyframes and num_latent_frames in map(video_latent_num_frames, schedule.one_dense_step_frames)
-        dense = schedule.is_dense_step(step) and (dense_steps is None or step < dense_steps)
-        return long or dense and not (one and step > 0)
+        return long or schedule.is_dense_step(step) and (dense_steps is None or step < dense_steps)
 
     def _sol_job_dense_steps(self) -> int | None:
         """The dense step count `H3_SOL_DENSE_STEPS_JOB` (`policy.SOL_DENSE_STEPS_JOB_ENV`) asks of this request, from
@@ -3962,43 +4005,14 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 sol, tau=schedule.tau, dense_layers=schedule.dense_layers, pooled=schedule.pooled
             )
         if (sol, schedule) != (self._sol_key, self._sol_schedule):
-            one = schedule is not None and schedule.one_dense_step_frames
             self._log(
                 "attention: dense ring"
                 if sol is None
                 else f"attention: Sol-Attn (tau {schedule.tau}, dense steps {schedule.dense_steps}, dense layers "
                 f"{schedule.dense_layers}, {sol[0]} rows/device, logical {sol[1]}, sink {sol[2]}"
-                f"{'' if schedule.pooled else ', no pooled term'}"
-                f"{f', 1 dense step for image jobs of {one} frames' if one else ''})"
+                f"{'' if schedule.pooled else ', no pooled term'})"
             )
         self._sol_key, self._sol_schedule = sol, schedule
-
-    def _ring_matmul_lofi(self, job_kind: str, num_latent_frames: int) -> bool:
-        """Whether a job runs its ring attention matmuls at LoFi while Sol-Attn is requested: a job with a keyframe
-        (`sol_ref_job_kind`'s `image` and `last-frame`) of a length in `policy.RING_MATMUL_LOFI_IMAGE`, a text job
-        of one in `policy.RING_MATMUL_LOFI_TEXT`. `MINIMAX_H3_SDPA_MM_FIDELITY`, when set, decides every job."""
-        if os.environ.get("MINIMAX_H3_SDPA_MM_FIDELITY") or self._requested_sol_schedule() is None:
-            return False
-        image, text = RING_MATMUL_LOFI_IMAGE, RING_MATMUL_LOFI_TEXT
-        frames = {"image": image, "last-frame": image, "text": text}.get(job_kind, {}).get(self._sol_preset(), ())
-        return num_latent_frames in map(video_latent_num_frames, frames)
-
-    def ring_lofi_image_requests(self, aspect_ratio: tuple[int, int] = (16, 9)) -> list[dict]:
-        """A short start-frame and a short first-and-last-frame request of each clip length whose image jobs
-        `_ring_matmul_lofi` runs at LoFi, at the canvas of `aspect_ratio`, as `__call__` arguments. A process that
-        has run each once compiles nothing when a served job of that canvas changes kind between text and image
-        (a text job at LoFi runs the start-frame request's programs): `warmup` runs them, and so can a server that
-        warms by requests of its own. A LoFi job on a rung none of them reached (another canvas, a prompt long
-        enough to lift the job a rung) compiles its LoFi programs once, and on a traced pipeline runs untraced
-        that once, which releases the denoise traces."""
-        height, width = resolve_canvas_size(*aspect_ratio)
-        key = Image.new("RGB", (width, height))
-        return [
-            dict(image=key, last_image=last, num_frames=frames, num_inference_steps=3)
-            for frames in map(get_num_frames, MINIMAX_H3_DURATIONS_S)
-            if self._ring_matmul_lofi("image", video_latent_num_frames(frames))
-            for last in (None, key)
-        ]
 
     def _lowres_weights(self) -> str | None:
         """What `LOWRES_DEFAULTS` and `MINIMAX_H3_STEP_CACHE_DEFAULTS` name these weights by; None: the plain ones."""
@@ -4074,6 +4088,15 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         )
         return video_rows
 
+    def _learned_upscale(self, latents: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+        """`latents` at `size` (latent height, width) from the learned upscaler, which works on normalised latents."""
+        stats = (self.vae_config.latents_mean, self.vae_config.latents_std)
+        mean, std = (torch.tensor(v, dtype=torch.float32).view(1, -1, 1, 1, 1) for v in stats)
+        start = time.perf_counter()
+        upscaled = self._latent_upscaler((latents.float() - mean) / std, size) * std + mean
+        self._log(f"learned latent upscale to {size[1]}x{size[0]}: {time.perf_counter() - start:.3f}s")
+        return upscaled.to(latents.dtype)
+
     def _lowres_stage(
         self, total: int, num_latent_frames: int, latent_height: int, latent_width: int, quiet: bool = False
     ) -> tuple[int, int, int] | None:
@@ -4081,7 +4104,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         latent height, latent width), or None: `MINIMAX_H3_LOWRES_STEPS` forwards at `MINIMAX_H3_LOWRES_SCALE`
         (default 1/2) of the height and width. With `MINIMAX_H3_LOWRES_STEPS` unset, `LOWRES_DEFAULTS` gives both
         for this request, or none; 0 turns the stage off. None too for a latent the scale does not put on the patch
-        grid, and with no full-resolution forward left.
+        grid, and with no full-resolution forward left: the stage runs all `total` only when a refine pass
+        (`MINIMAX_H3_REFINE_STEPS`) follows, the card's two-pass recipe, which warm-up, running no refine, never does.
         """
         log = (lambda message: None) if quiet else self._log
         steps = os.environ.get(LOWRES_STEPS_ENV)
@@ -4097,7 +4121,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         scale = Fraction(scale)
         lowres_height, lowres_width = latent_height * scale, latent_width * scale
         patch_size = self.patch_size
-        if steps >= total or not 0 < scale < 1 or lowres_height % patch_size[1] or lowres_width % patch_size[2]:
+        last = total if refine_steps(os.environ) and not self._warming else total - 1
+        if steps > last or not 0 < scale < 1 or lowres_height % patch_size[1] or lowres_width % patch_size[2]:
             log(f"{steps} low-res first steps do not apply to this request: all at full resolution")
             return None
         return steps, int(lowres_height), int(lowres_width)
@@ -4138,6 +4163,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if layout.num_condition_audio_rows or (num_cond and lowres_condition_rows is None):
             self._log(f"{steps} low-res first steps do not apply to this request: all at full resolution")
             return video_rows, audio_rows, scheduler, audio_scheduler
+        if os.environ.get(LOWRES_UPSCALE_ENV) == "learned":  # refused here, not after the low-res forwards
+            chip_shapes(num_latent_frames, *lowres_size, (latent_height, latent_width), tuple(self.mesh_device.shape))
         patch_size = self.patch_size
         self._log(f"low-res first stage: {steps} of {total} forwards at latent {lowres_size[0]}x{lowres_size[1]}")
         video_shape = (
@@ -4190,6 +4217,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             video_rows[num_cond:],
             float(scheduler.sigmas[steps]),
             *video_shape,
+            os.environ.get(LOWRES_UPSCALE_ENV, "bicubic" if steps == total else "trilinear"),
+            upscaler=self._learned_upscale,
         )
         video_rows = torch.cat([video_rows[:num_cond], handoff])
         return video_rows, audio_rows, scheduler.window(steps, total), audio_scheduler.window(steps, total)
@@ -4280,7 +4309,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         counts alone cannot say where each block starts. Left out, it is derived as one `"video"` block
         covering the layout's video condition rows -- exactly `t2va` and `fl2va`.
 
-        `reference_kinds` is each reference's kind (`image`, `video` or `audio`) for a reference job, which
+        `reference_kinds` is each reference's `job_kind` (`image`, `video`, `audio` or `anchored-image`), which
         the spec cannot say: an image and a video reference are both `"video"` rows there. `keyframe_anchors` is
         `first` or `last` per keyframe of an image job, which the row count cannot say either. `sol_first_step` is
         the step of the Sol-Attn schedule this stage's first forward counts as (`_sol_first_step`), and
@@ -4290,6 +4319,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         in fp32 on the host, read each forward's output back and upload the noised rows, drawing off `sampler_noise`
         the video rows' noise, then the audio rows', at each step.
         """
+        if not len(scheduler.timesteps):
+            return video_rows, audio_rows  # a low-res stage ran every forward, ahead of a refine pass
         num_cond = layout.num_condition_video_rows
         num_cond_audio = layout.num_condition_audio_rows
         if (condition_spec is None) != (reference_kinds is None):
@@ -4370,7 +4401,6 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 sol_first_step + i,
                 first_stage,
                 num_latent_frames=num_latent_frames,
-                keyframes=num_cond > 0,
                 job=(job_kind, len(timesteps)),
                 after_lowres=after_lowres,
                 dense_steps=dense_steps_job,
@@ -4390,14 +4420,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             )
         if lcm and sampler_noise is None:
             raise ValueError("the LCM step needs `sampler_noise`: torch's global generator is not the request's")
-        lofi = self._ring_matmul_lofi(job_kind, num_latent_frames)
-        transformer.set_ring_matmul_lofi(lofi)
-        if not state.warm:
-            state.warm_lofi.clear()
-        # A rung's first clip at either fidelity runs untraced, as a cold rung's does: `block_stack` captures a new
-        # trace key without a prep run.
-        traced = self.trace_denoise and lofi in state.warm_lofi
-        if self.trace_denoise and not traced:
+        traced = self.trace_denoise and state.warm
+        if self.trace_denoise and not state.warm:
             if os.environ.get(_RECAPTURE_KEEPS_AUDIO_ENV, "1") == "0":
                 self.release_traces()
             else:
@@ -4742,7 +4766,6 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     step_cache.release()
                     ttnn.deallocate(valid_rows)
             state.warm = True
-            state.warm_lofi.add(lofi)
             if step_cache is not None:
                 self._log(f"step cache: reused {len(step_cache.cached_steps)} of {len(timesteps)} steps")
             steady_steps = max(len(timesteps) - 1, 1)

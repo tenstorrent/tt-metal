@@ -249,8 +249,6 @@ class MiniMaxH3Attention(Module):
         # QK^T and softmax @ V fidelity: the env flag, else the caller's `sdpa_matmul_fidelity` (None keeps the
         # op's HiFi2). Only the ring joint SDPA path honours it: the exp ring path does not pass it.
         self.sdpa_matmul_fidelity = math_fidelity_from_env("MINIMAX_H3_SDPA_MM_FIDELITY", sdpa_matmul_fidelity)
-        # The fidelity in force, which `set_ring_matmul_lofi` moves per request.
-        self._ring_matmul_fidelity = self.sdpa_matmul_fidelity
 
         self.mm_compute_kernel_config = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
@@ -342,19 +340,6 @@ class MiniMaxH3Attention(Module):
             exp_approx_mode=False,
             matmul_math_fidelity=self.sdpa_matmul_fidelity,
         )
-
-    def set_ring_matmul_lofi(self, lofi: bool) -> None:
-        """Run the ring attention matmuls of the next forwards at LoFi (True) or at `sdpa_matmul_fidelity` (False).
-
-        The device keeps the programs of both fidelities, so a change compiles nothing after the first forward of
-        each. The caller keys its traces by the flag.
-        """
-        fidelity = ttnn.MathFidelity.LoFi if lofi else self.sdpa_matmul_fidelity
-        if fidelity != self._ring_matmul_fidelity:
-            self._ring_matmul_fidelity = fidelity
-            self._sdpa_program_configs.clear()
-        for config in (self._sol_program_config, *(self._ring_sdpa_configs or {}).values()):
-            config.matmul_math_fidelity = fidelity
 
     def set_sol_request(
         self,
@@ -536,7 +521,7 @@ class MiniMaxH3Attention(Module):
                 k_chunk_size=k_chunk,
                 exp_approx_mode=False,  # NOTE: False is more correct
                 min_blocked_pack_tiles=2,
-                matmul_math_fidelity=self._ring_matmul_fidelity if ring else None,
+                matmul_math_fidelity=self.sdpa_matmul_fidelity if ring else None,
             )
         return self._sdpa_program_configs[key]
 

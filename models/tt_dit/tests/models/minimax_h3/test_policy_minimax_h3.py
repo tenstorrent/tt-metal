@@ -8,6 +8,7 @@ the pipeline can pack, and the text budget must sit exactly inside the prompt ar
 import hashlib
 
 import pytest
+import torch
 from PIL import Image
 
 import ttnn
@@ -634,3 +635,70 @@ def test_refine_steps_is_zero_unless_the_switch_names_a_count(expect_error):
     for raw in ("", "-1", "3.0", "on"):
         with expect_error(ValueError, "MINIMAX_H3_REFINE_STEPS"):
             policy.refine_steps({policy.REFINE_STEPS_ENV: raw})
+
+
+def test_refine_denoise_is_the_cards_unless_the_switch_names_one_on_the_quadratic_half(expect_error):
+    assert policy.refine_denoise({}) == 0.3
+    assert policy.refine_denoise({policy.REFINE_DENOISE_ENV: "0.5"}) == 0.5
+    for raw in ("", "0", "0.51", "-0.3", "low", "nan"):
+        with expect_error(ValueError, "MINIMAX_H3_REFINE_DENOISE"):
+            policy.refine_denoise({policy.REFINE_DENOISE_ENV: raw})
+
+
+def test_first_latent_hold_is_per_request_and_off_by_default():
+    """`MINIMAX_H3_FIRST_LATENT_HOLD=1` adds `first_hold` after a start image, within the arena."""
+    on = {policy.FIRST_LATENT_HOLD_ENV: "1"}
+    assert policy.image_keyframe_anchors(True, False, {}) == ("first",)
+    assert policy.image_keyframe_anchors(True, False, {policy.FIRST_LATENT_HOLD_ENV: "0"}) == ("first",)
+    assert policy.image_keyframe_anchors(True, False, on, 1008, 2112) == ("first", "first_hold")
+    assert policy.image_keyframe_anchors(True, True, on, 704, 2112) == ("first", "first_hold", "last")
+    # A first and a last image at 1344x768: three 1008-row blocks overflow the 2112-row cap.
+    assert policy.image_keyframe_anchors(True, True, on, 1008, 2112) == ("first", "last")
+    assert policy.image_keyframe_anchors(False, True, on, 1008, 2112) == ("last",)
+    assert policy.image_keyframe_anchors(False, False, on) == ()
+
+
+def test_first_hold_keeps_the_image_job_kind():
+    """A held start frame is the `image` job kind, so its Sol-Attn, step-cache and sampler defaults stay."""
+    assert policy.sol_ref_job_kind(None, ("first", "first_hold")) == "image"
+    assert policy.sol_ref_job_kind(None, ("first", "first_hold", "last")) == "last-frame"
+    steps = policy.MINIMAX_H3_NUM_INFERENCE_STEPS
+    for frames in (38, 72):
+        assert policy.step_cache_default(steps, frames, keyframe_anchors=("first", "first_hold")) == (
+            policy.step_cache_default(steps, frames, keyframe_anchors=("first",))
+        )
+
+
+def test_hold_first_keyframe_repeats_the_start_block():
+    from ....pipelines.minimax_h3.pipeline_minimax_h3 import hold_first_keyframe
+
+    first, last = torch.zeros(4, 3), torch.ones(4, 3)
+    assert torch.equal(hold_first_keyframe(first, ("first",)), first)
+    assert torch.equal(hold_first_keyframe(first, ("first", "first_hold")), torch.cat([first, first]))
+    both = torch.cat([first, last])
+    assert torch.equal(hold_first_keyframe(both, ("first", "first_hold", "last")), torch.cat([first, first, last]))
+
+
+def test_first_hold_keeps_the_seeds_video_and_audio_noise():
+    # A held start image draws no extra noise: the same seed gives the same video and audio latents with or without
+    # the hold (so a same-seed before/after compares the same clip).
+    from ....pipelines.minimax_h3.pipeline_minimax_h3 import draw_request_latents, hold_first_keyframe
+
+    def draw():
+        return draw_request_latents(
+            torch.Generator().manual_seed(6310),
+            condition_latent_shapes=((1, 4, 6),),
+            latent_channels=8,
+            num_latent_frames=5,
+            latent_height=4,
+            latent_width=6,
+            num_audio_latents=3,
+            audio_latent_channels=4,
+            patch_size=(1, 2, 2),
+        )
+
+    noise, video, audio = draw()
+    held, video_h, audio_h = draw()
+    held = hold_first_keyframe(held, ("first", "first_hold"))
+    assert torch.equal(video, video_h) and torch.equal(audio, audio_h)
+    assert torch.equal(held, torch.cat([noise, noise]))

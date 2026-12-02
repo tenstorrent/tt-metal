@@ -20,6 +20,7 @@ import ttnn
 
 from ....models.transformers.minimax_h3 import convert_comfy_minimax_h3 as comfy_h3
 from ....pipelines.events import null_callback
+from ....pipelines.minimax_h3 import pipeline_minimax_h3
 from ....pipelines.minimax_h3.packing import (
     MINIMAX_H3_AUDIO_CHANNELS,
     MINIMAX_H3_KEYFRAME_NOISE_AUG,
@@ -30,10 +31,10 @@ from ....pipelines.minimax_h3.packing import (
 )
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     EROS_MAX_BETA7_FIX1,
-    HYPERFLOW_V1,
     LOWRES_DEFAULTS,
     LOWRES_SCALE_ENV,
     LOWRES_STEPS_ENV,
+    LOWRES_UPSCALE_ENV,
     MiniMaxH3Pipeline,
     draw_request_latents,
     lowres_handoff_rows,
@@ -101,6 +102,17 @@ def test_handoff_upscales_in_space_only():
     expected = patchify_video_latents(frames.expand(1, CHANNELS, FRAMES, HEIGHT, WIDTH), PATCH)
 
     assert torch.equal(lowres_handoff_rows(lowres, torch.zeros_like(expected), 0.0, *SHAPE), expected)
+
+
+def test_a_bicubic_handoff_is_each_frames_own_bicubic_upscale():
+    lowres = torch.randn((1, CHANNELS, FRAMES, HEIGHT // 2, WIDTH // 2), generator=torch.Generator().manual_seed(4))
+    noise = torch.zeros((FRAMES * (HEIGHT // 2) * (WIDTH // 2), CHANNELS * 4))
+    rows = lowres_handoff_rows(patchify_video_latents(lowres, PATCH), noise, 0.0, *SHAPE, "bicubic")
+
+    upscaled = unpatchify_video_tokens(rows, FRAMES, HEIGHT, WIDTH, CHANNELS, PATCH)
+    for frame in range(FRAMES):
+        expected = torch.nn.functional.interpolate(lowres[:, :, frame], size=(HEIGHT, WIDTH), mode="bicubic")
+        assert torch.equal(upscaled[:, :, frame], expected)
 
 
 def _stage_pipeline(calls, pdd=None):
@@ -213,6 +225,54 @@ def test_lowres_stage_hands_off_video_and_carries_audio(monkeypatch, steps):
     assert torch.equal(torch.cat([audio_first.sigmas, audio_rest.sigmas[1:]]), audio_scheduler.sigmas)
 
 
+@pytest.mark.parametrize(
+    "steps, upscale, mode",
+    [("8", None, "bicubic"), ("8", "trilinear", "trilinear"), ("2", None, "trilinear"), ("2", "bicubic", "bicubic")],
+)
+def test_ahead_of_a_refine_pass_the_stage_may_run_every_forward_and_upscales_as_asked(
+    monkeypatch, steps, upscale, mode
+):
+    monkeypatch.setenv(LOWRES_STEPS_ENV, steps)
+    monkeypatch.setenv(REFINE_STEPS_ENV, "3")
+    monkeypatch.delenv(LOWRES_UPSCALE_ENV, raising=False)
+    if upscale:
+        monkeypatch.setenv(LOWRES_UPSCALE_ENV, upscale)
+    modes, handoff = [], pipeline_minimax_h3.lowres_handoff_rows
+    monkeypatch.setattr(
+        pipeline_minimax_h3, "lowres_handoff_rows", lambda *a, **kw: modes.append(a[-1]) or handoff(*a, **kw)
+    )
+    calls = []
+    pipeline = _stage_pipeline(calls)
+    pipeline._warming = False
+    _layout_, _noise, audio, result = _run_lowres(pipeline, _scheduler(12.0), _scheduler(3.0))
+    video_rows, _audio, rest, audio_rest = result
+
+    forwards = int(steps)
+    assert modes == [mode] and len(calls) == 1 and calls[0][3].num_inference_steps == forwards
+    assert rest.num_inference_steps == audio_rest.num_inference_steps == 8 - forwards
+    if forwards == 8:
+        # No forward is left at full resolution: the clean estimate's upscale with no noise on it, the sound done.
+        assert torch.allclose(video_rows, torch.full_like(video_rows, 2.0))
+        assert torch.equal(audio, torch.full_like(audio, 8.0))
+
+
+def test_warm_up_which_runs_no_refine_pass_keeps_a_full_resolution_forward(monkeypatch):
+    monkeypatch.setenv(LOWRES_STEPS_ENV, "8")
+    monkeypatch.setenv(REFINE_STEPS_ENV, "3")
+    calls = []
+    pipeline = _stage_pipeline(calls)
+    pipeline._warming = True
+    _layout_, noise, _audio, result = _run_lowres(pipeline, _scheduler(12.0), _scheduler(3.0))
+    assert result[0] is noise and not calls
+
+
+def test_a_stage_with_no_forward_left_returns_its_rows_untouched():
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)  # no model: a forward would raise
+    done = _scheduler().window(8, 8)
+    rows = pipeline._denoise(None, None, None, "video", "audio", done, done, num_latent_frames=FRAMES)
+    assert rows == ("video", "audio")
+
+
 @pytest.mark.parametrize("anchors", [("first",), ("last",), ("first", "last")])
 def test_a_frame_job_runs_the_stage_on_its_lowres_condition_rows(monkeypatch, anchors):
     monkeypatch.setenv(LOWRES_STEPS_ENV, "2")
@@ -272,7 +332,7 @@ def _frame_request(monkeypatch, env, last_frame=False, seed=5, weights=None):
         return torch.full((rows, CHANNELS * 4), float(len(encoded)))
 
     def denoise(transformer, layout, prompt, video, audio, *schedules, **kwargs):
-        stages.append((layout, video.clone(), kwargs))
+        stages.append((layout, video.clone(), kwargs | {"forwards": schedules[0].num_inference_steps}))
         return video, audio
 
     pipeline._encode_keyframes, pipeline._denoise = encode, denoise
@@ -350,6 +410,22 @@ def test_a_frame_request_that_asks_for_the_stage_encodes_its_frames_at_the_low_s
     assert full[0].num_condition_video_rows == num_cond and torch.equal(full[1][:num_cond], plain[:num_cond])
 
 
+@pytest.mark.parametrize("last_frame", [False, True])
+def test_a_frame_request_runs_the_two_pass_recipe_as_one_request(monkeypatch, last_frame):
+    monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
+    asked = {LOWRES_STEPS_ENV: "4", LOWRES_SCALE_ENV: "2/3", REFINE_STEPS_ENV: "3"}
+    encoded, (lowres, full, refine), _draws = _frame_request(monkeypatch, asked, last_frame)
+    frames = 1 + last_frame
+
+    assert encoded == [[(1344, 768)] * frames, [(896, 512)] * frames]  # the frames at each pass's size
+    # The first pass: every forward of the request at the low size, none left at full size.
+    assert lowres[2]["first_stage"] is True and lowres[0].num_condition_video_rows == frames * 16 * 28
+    assert [stage[2]["forwards"] for stage in (lowres, full, refine)] == [4, 0, 3]
+    # The second pass: the full-size layout and frames, on the upscaled latent.
+    assert refine[2]["first_stage"] is True and refine[0].num_condition_video_rows == frames * 24 * 42
+    assert refine[1].shape[0] == (frames + 72) * 24 * 42
+
+
 def test_lowres_stage_pdd_heads(monkeypatch):
     monkeypatch.setenv(LOWRES_STEPS_ENV, "2")
     contract = {"pdd_steps": 32, "pdd_step_indices": list(range(0, 33, 4))}
@@ -369,9 +445,7 @@ def test_lowres_stage_never_runs_sol():
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
     pipeline.vsa_config = None  # main's sparse-attention config; None keeps dense attention
     pipeline._sol_schedule = SolSchedule()
-    assert all(
-        pipeline._is_sol_dense_step(step, first_stage=True, num_latent_frames=1, keyframes=False) for step in range(4)
-    )
+    assert all(pipeline._is_sol_dense_step(step, first_stage=True, num_latent_frames=1) for step in range(4))
 
 
 def _refine_pipeline(calls=None, cls=MiniMaxH3Pipeline):
@@ -428,6 +502,14 @@ def test_a_refine_pass_under_a_forced_step_cache_is_refused_before_any_device_wo
         pipeline("a prompt")
     monkeypatch.setenv("MINIMAX_H3_STEP_CACHE", "0")
     assert pipeline._refine_schedulers() is not None
+
+
+def test_an_upscale_the_stage_has_no_form_for_is_refused_before_any_device_work(monkeypatch, expect_error):
+    monkeypatch.setenv(LOWRES_UPSCALE_ENV, "lanczos")
+    pipeline = _refine_pipeline()
+    pipeline.vae_output_type, pipeline._force_bucket, pipeline._force_pad_to = "pt", None, None
+    with expect_error(ValueError, "MINIMAX_H3_LOWRES_UPSCALE is 'bicubic' or 'trilinear'"):
+        pipeline("a prompt")
 
 
 @pytest.mark.parametrize("anchors", [(), ("first",)])
@@ -502,7 +584,7 @@ def _runs_sparse(step, env):
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
     pipeline.vsa_config = None  # main's sparse-attention config; None keeps dense attention
     pipeline.task, pipeline._warming, pipeline._sol_schedule = "t2va", False, sol_schedule(env, "10eros-max")
-    dense = pipeline._is_sol_dense_step(step, num_latent_frames=72, keyframes=False)
+    dense = pipeline._is_sol_dense_step(step, num_latent_frames=72)
     return pipeline._sol_schedule is not None and not dense
 
 
@@ -513,7 +595,6 @@ def test_the_full_resolution_stage_counts_the_lowres_forwards_only_under_the_swi
     # no cell counts by default
     assert _fullres_sol_first_step(*cell) == 0
     assert _fullres_sol_first_step(EROS_MAX_V1_TURBO, 72, 4) == 0  # 10 s: both full-resolution forwards dense
-    assert _fullres_sol_first_step(HYPERFLOW_V1, 72, 8) == 0
 
     # the switch wins: 1 counts for every low-res clip, 0 is off for every request
     monkeypatch.setenv("H3_SOL_COUNT_LOWRES", "1")
@@ -564,6 +645,7 @@ def test_a_workers_sol_switches_still_say_whether_the_counted_forward_runs_spars
 
 
 LIGHTX2V_V13 = "97b775707bb5732e01dba0cf3833d3fe2947c953859d4d05ea3bd74894c43d2b"
+HYPERFLOW_V1 = "9297f4505bfdef59c3014d11274411809c19b0abfe26161cab2b425a696df447"
 
 
 def _lowres_stages(weights, frames, forwards, height=48, width=84):
@@ -580,7 +662,6 @@ def _lowres_stages(weights, frames, forwards, height=48, width=84):
     [  # 47 latent frames: 6 s, 72: 10 s
         (EROS_MAX_BETA7_FIX1, 47, 4, 2),
         (EROS_MAX_V1_TURBO, 72, 4, 2),  # 3 showed new artifacts on 20 seeds against dense full resolution, 2 did not
-        (HYPERFLOW_V1, 72, 8, 2),
     ],
 )
 def test_cells_that_passed_run_their_setting_by_default(monkeypatch, weights, frames, forwards, lowres):
@@ -607,13 +688,22 @@ def test_cells_that_passed_run_their_setting_by_default(monkeypatch, weights, fr
         (EROS_MAX_V1_TURBO, 47, 4, (48, 84)),  # a length nobody judged on this file
         (EROS_MAX_BETA7_FIX1, 47, 8, (48, 84)),  # a forward count nobody judged
         (EROS_MAX_BETA7_FIX1, 47, 4, (36, 64)),  # a resolution nobody judged
-        (HYPERFLOW_V1, 47, 4, (48, 84)),  # a forward count nobody judged
-        (HYPERFLOW_V1, 47, 8, (48, 84)),  # 6 s: the background moved 1.79x as much as at full resolution
     ],
 )
 def test_other_requests_stay_at_full_resolution_by_default(monkeypatch, weights, frames, forwards, size):
     monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
     assert _lowres_stages(weights, frames, forwards, *size) == []
+
+
+@pytest.mark.parametrize("frames", [47, 72])  # 6 s, 10 s; a text job and a start-frame job are the same request here
+def test_hyperflow_runs_every_forward_at_full_resolution_unless_the_request_asks(monkeypatch, frames):
+    monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
+    monkeypatch.delenv(LOWRES_SCALE_ENV, raising=False)
+    assert _lowres_stages(HYPERFLOW_V1, frames, 8) == []  # its card describes no low-res pass
+    # the request settings still give the stage: 2 forwards at 896x512, a 32x56 latent, 16x28 rows a frame
+    monkeypatch.setenv(LOWRES_STEPS_ENV, "2")
+    monkeypatch.setenv(LOWRES_SCALE_ENV, "2/3")
+    assert _lowres_stages(HYPERFLOW_V1, frames, 8) == [(2, frames * 16 * 28)]
 
 
 @pytest.mark.parametrize("weights", [EROS_MAX_BETA7_FIX1, EROS_MAX_V1_TURBO, HYPERFLOW_V1, None])

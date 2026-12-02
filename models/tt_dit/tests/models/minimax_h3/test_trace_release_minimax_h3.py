@@ -35,7 +35,6 @@ def _audio_decoder():
 def _fake_pipeline(*, trace_denoise):
     transformer = SimpleNamespace(released=0)
     transformer.release_traces = lambda: setattr(transformer, "released", transformer.released + 1)
-    transformer.set_ring_matmul_lofi = lambda lofi: setattr(transformer, "lofi", lofi)
     fake = SimpleNamespace(
         arena_caps=SimpleNamespace(
             prompt=1 << 20,
@@ -50,7 +49,7 @@ def _fake_pipeline(*, trace_denoise):
         adaln_slot_roles=None,
         trace_denoise=trace_denoise,
         _buckets={},
-        _request_state=SimpleNamespace(warm=False, warm_lofi=set(), holds=lambda shape_key: False),
+        _request_state=SimpleNamespace(warm=False, holds=lambda shape_key: False),
         _audio_decoder=_audio_decoder(),
         _transformer=transformer,
         _pdd=None,
@@ -62,7 +61,6 @@ def _fake_pipeline(*, trace_denoise):
         _set_sol_attention=lambda *args, **kwargs: None,
         _is_sol_dense_step=lambda *args, **kwargs: False,
         _sol_job_dense_steps=lambda: None,
-        _ring_matmul_lofi=lambda job_kind, num_latent_frames: job_kind == "image",
     )
 
     def device_metadata(layout, rung, vsa_geometry=None):
@@ -137,43 +135,6 @@ def test_untraced_denoise_releases_nothing(monkeypatch, expect_error):
     assert fake._audio_decoder.decoder._tpad_mask_cache == {(256, 49, "bf16"): ("M", "inv")}
 
 
-def test_a_change_of_job_kind_recaptures_nothing_after_the_first_clip_of_each(monkeypatch, expect_error):
-    """The image jobs of `policy.RING_MATMUL_LOFI_IMAGE` run the ring matmuls at LoFi under a trace key of their own.
-    In a warm rung only the first clip at a fidelity runs untraced, which releases the denoise traces."""
-    fake = _fake_pipeline(trace_denoise=True)
-    state = fake._request_state
-    state.warm, state.warm_lofi = True, {False}  # a rung that has served a text job
-    _denoise_until_metadata(fake, monkeypatch, expect_error)
-    assert (fake._transformer.lofi, fake._transformer.released) == (False, 0)
-    image = dict(condition_rows=1, keyframe_anchors=("first",))
-    _denoise_until_metadata(fake, monkeypatch, expect_error, **image)  # its first image job
-    assert (fake._transformer.lofi, fake._transformer.released) == (True, 1)
-    state.warm_lofi.add(True)  # as that clip's end does
-    for request in (image, {}, image):
-        _denoise_until_metadata(fake, monkeypatch, expect_error, **request)
-        assert (fake._transformer.lofi, fake._transformer.released) == (request is image, 1)
-    state.warm = False  # a cold rung (a new Sol-Attn schedule, a server's weight swap) starts over
-    _denoise_until_metadata(fake, monkeypatch, expect_error)
-    assert fake._transformer.released == 2 and state.warm_lofi == set()
-
-
-def test_an_image_warm_request_lofi_trace_does_not_stand_in_for_the_rung_capture():
-    """`warmup` runs `ring_lofi_image_requests` before `_capture_denoise`, and two of them on one rung leave its LoFi
-    trace captured: the capture must still run that rung's own request."""
-
-    class _Transformer:
-        block_stack = SimpleNamespace(_tracers_keyed={})
-
-    fake = SimpleNamespace(_transformer=_Transformer())
-    captured = SimpleNamespace(trace_captured=True)
-    tracers = _Transformer.block_stack._tracers_keyed.setdefault(fake._transformer, {})
-    tracers[(1000, False, False, False, True)] = captured  # `block_stack`'s trace key ends with the LoFi flag
-    assert not pm.MiniMaxH3Pipeline._rung_captured(fake, 1000)
-    tracers[(1000, False, False, False, False)] = captured
-    assert pm.MiniMaxH3Pipeline._rung_captured(fake, 1000)
-    assert not pm.MiniMaxH3Pipeline._rung_captured(fake, 2000)
-
-
 def test_release_traces_still_drops_the_audio_tpad_masks():
     fake = _fake_pipeline(trace_denoise=False)
     pm.MiniMaxH3Pipeline.release_traces(fake)
@@ -226,7 +187,6 @@ def _warm_sol_worker(monkeypatch):
     fake._requested_sol_schedule = lambda: pm.sol_schedule(pm.os.environ, "10eros-max")
     fake._sol_ref_jobs, fake._sol_t2va_jobs = lambda: None, lambda: {}
     fake._sol_schedule, fake._sol_key, fake._warming = fake._requested_sol_schedule(), None, False
-    fake._ring_matmul_lofi = lambda job_kind, num_latent_frames: False  # 10Eros-Max keeps its fidelity
     fake._set_sol_attention = lambda *args, **kwargs: pm.MiniMaxH3Pipeline._set_sol_attention(fake, *args, **kwargs)
     fake._sol_job_dense_steps = lambda: pm.MiniMaxH3Pipeline._sol_job_dense_steps(fake)
 
@@ -235,7 +195,7 @@ def _warm_sol_worker(monkeypatch):
         return dense[-1]
 
     fake._is_sol_dense_step = is_dense
-    fake._request_state.warm, fake._request_state.warm_lofi = True, {False}
+    fake._request_state.warm = True
     return fake, dense, requests, log
 
 
@@ -250,7 +210,7 @@ def test_a_dense_job_between_sol_jobs_on_a_warm_rung_releases_no_trace(monkeypat
         dense.clear()
         _denoise_until_metadata(fake, monkeypatch, expect_error, **request)
         assert dense == ([True] * 8 if flag else [True] * 3 + [False] * 5)
-        assert fake._sol_schedule == schedule and state.warm and state.warm_lofi == {False}
+        assert fake._sol_schedule == schedule and state.warm
     assert fake._transformer.released == 0
     assert requests and None not in requests  # each request kept a Sol request on its rung
 
@@ -281,7 +241,7 @@ def test_a_jobs_dense_step_count_on_a_warm_rung_releases_no_trace(monkeypatch, e
         assert dense == [step < count for step in range(steps)], value
         ignored = value not in (None, "1", "2", "3") and "first_stage" not in request
         assert len([line for line in log if pm.SOL_DENSE_STEPS_JOB_ENV in line]) == ignored, value
-        assert fake._sol_schedule == schedule and state.warm and state.warm_lofi == {False}
+        assert fake._sol_schedule == schedule and state.warm
     assert fake._transformer.released == 0
     assert requests and None not in requests  # each request kept a Sol request on its rung
 

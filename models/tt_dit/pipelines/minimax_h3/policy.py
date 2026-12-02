@@ -70,8 +70,7 @@ class SolSchedule:
     """Where one generation's ring attention runs Sol-Attn: the first `dense_steps` denoise steps and the first
     `dense_layers` blocks stay dense, the rest route with threshold `tau`. `sinks` keeps the prefix in front of the
     target video (text, condition and audio rows) exact for every query; without it only the routing rule decides.
-    A clip of more than `max_frames` frames runs every step dense; a job with no keyframe goes by `max_frames_text`.
-    A job with a keyframe keeps one dense step at the clip lengths in `one_dense_step_frames`.
+    A clip of more than `max_frames` frames runs every step dense.
     `pooled` folds the blocks a query does not keep into its softmax through their mean K/V (Sol's pooled term);
     without it a query attends to its kept blocks only (Sol's `tail=False`), and no query sees a shard's partly
     filled last block (`SolPrepass.forward`)."""
@@ -81,8 +80,6 @@ class SolSchedule:
     dense_layers: int = 2
     sinks: bool = True
     max_frames: int | None = None
-    max_frames_text: int | None = None
-    one_dense_step_frames: tuple[int, ...] = ()
     pooled: bool = True
 
     def is_dense_step(self, step: int) -> bool:
@@ -104,42 +101,15 @@ SOL_PRESETS = {
 #: Presets whose model runs Sol-Attn with `H3_SOL_ATTN` unset, each with the longest clip (frames) it then runs sparse.
 #: 10Eros-Max: at 6 s the served audio is level with dense; at 10 s it stays about 2 LU under, which the default
 #: accepts. Longer clips are not checked.
-#: HyperFlow: checked at 6 s, text and image jobs.
-#: LightX2V: at 6 s and 10 s VBench, the side-by-side look and the served audio are level with dense, text and image
-#: jobs.
-#: LightX2V's reference adapter: the same checks at 6 s and 10 s, reference and text jobs.
-SOL_DEFAULT_ON = {
-    "10eros-max": get_num_frames(10),
-    "hyperflow": get_num_frames(6),
-    "lightx2v": get_num_frames(10),
-    "lightx2v-ref": get_num_frames(10),
-}
+#: HyperFlow is not listed: its card has Sol-Attn off by default and says to check its output before adopting it.
+#: `H3_SOL_ATTN=1` runs its preset.
+#: LightX2V's two adapters are not listed: a 10 s start-frame clip of the fl2v adapter with the LoFi ring matmuls its
+#: default brought changes about three times as much from frame to frame on its still background as tt-metal main's,
+#: which has neither Sol-Attn nor LoFi there. `H3_SOL_ATTN=1` runs their presets.
+SOL_DEFAULT_ON = {"10eros-max": get_num_frames(10)}
 
-#: The task a preset was measured on, where that is not t2va (text and image jobs): its default holds there only.
+#: The task a preset was measured on, where that is not t2va (text and image jobs): it holds there only.
 SOL_PRESET_TASK = {"lightx2v-ref": "ref2va"}
-
-#: A longer limit for a preset's jobs with no keyframe. HyperFlow: at 10 s the served audio of text jobs is level with
-#: dense; image jobs lose 3 to 5 dB of their loud moments on 2 of 4 seeds, not yet judged by ear.
-SOL_DEFAULT_ON_TEXT = {"hyperflow": get_num_frames(10)}
-
-#: Clip lengths (frames) at which a preset's jobs with a keyframe keep one dense step when no switch is set.
-#: LightX2V at 6 s and 10 s: on first-and-last-frame jobs VBench and the side-by-side look stay level with dense and
-#: the served loudness within 1 LU of it; the clip renders in 5.97 s against 6.23 s with two dense steps, and in
-#: 10.12 s against 10.90 s.
-SOL_ONE_DENSE_STEP_IMAGE = {"lightx2v": (get_num_frames(6), get_num_frames(10))}
-
-#: Clip lengths (frames) at which a preset's jobs with a keyframe run the ring attention matmuls (QK^T and
-#: softmax @ V) at LoFi when Sol-Attn is in force and `MINIMAX_H3_SDPA_MM_FIDELITY` is unset. Set on the worker,
-#: that switch wins for every job of every model: `hifi2` turns this default off, `lofi` runs every job at LoFi.
-#: LightX2V at 6 s and 10 s: on first-and-last-frame jobs VBench and the background measure stay level with HiFi2;
-#: the clip renders in 5.63 s against 6.03 s, and in 8.98 s against 10.21 s. Its reference jobs are not measured
-#: and keep HiFi2.
-RING_MATMUL_LOFI_IMAGE = {"lightx2v": (get_num_frames(6), get_num_frames(10))}
-
-#: The same for a preset's text jobs, at lengths `RING_MATMUL_LOFI_IMAGE` also lists (the start-frame warm request
-#: compiles their programs). LightX2V at 10 s: on five seeds VBench and the background measure stay level with
-#: HiFi2; the clip renders in 8.36 s against 9.34 s. Its 6 s text jobs are not settled and keep HiFi2.
-RING_MATMUL_LOFI_TEXT = {"lightx2v": (get_num_frames(10),)}
 
 # 10Eros-Max v1.0 Turbo with the MysticXXX LoRA fused in at 0.75, the file served as `v1tm`, named as the pipeline names
 # weights: the sha256 of the transformer file's safetensors header.
@@ -189,11 +159,11 @@ SOL_DEFAULT_ON_REF = {
     EROS_MAX_V1_TURBO: {("reference", 4): get_num_frames(10)},
 }
 
-#: Jobs of a t2va pipeline whose default does not stop at its preset's clip length (`SOL_DEFAULT_ON`, or
-#: `SOL_DEFAULT_ON_TEXT`): per weights, the longest clip (frames) of a job kind (`sol_ref_job_kind`) and denoise step
-#: count that runs Sol-Attn with `H3_SOL_ATTN` unset, past the preset's length or short of it. An entry of 0 runs
-#: the job dense at every length. An entry is a quality verdict as in `SOL_DEFAULT_ON_REF`, of the whole schedule at
-#: full resolution: the steps a low-res first stage leaves do not count as that job.
+#: Jobs of a t2va pipeline whose default does not stop at its preset's clip length (`SOL_DEFAULT_ON`): per weights,
+#: the longest clip (frames) of a job kind (`sol_ref_job_kind`) and denoise step count that runs Sol-Attn with
+#: `H3_SOL_ATTN` unset, past the preset's length or short of it. An entry of 0 runs the job dense at every length. An
+#: entry is a quality verdict as in `SOL_DEFAULT_ON_REF`, of the whole schedule at full resolution: the steps a
+#: low-res first stage leaves do not count as that job.
 #: The 0.25 Mystic fuse's start-frame jobs at 4 steps, 15 s: at 768x1344 and at 1344x768, 3 seeds each, VBench, the
 #: background and the served audio stay level with dense; the clip renders in 16.40 s against 17.61 s, and in
 #: 15.27 s against 16.30 s. Its text jobs at 4 steps had 15 s the same way and now stop at 6 s: at 10 s, 1344x768, a
@@ -209,17 +179,44 @@ SOL_DEFAULT_ON_T2VA = {
 }
 
 
+#: `MINIMAX_H3_FIRST_LATENT_HOLD=1` makes a request with a start image anchor latent 1 (frames 1-4) on it too: the
+#: same encoded image again, under the start block's noise, at latent 1's rotary time (anchor `first_hold`).
+#: With only frame 0 conditioned, few-step turbo clips can hold the start image briefly and then jump; holding latent 1 to the start image smooths that hand-off.
+#: Read per request; any other value, or unset, keeps the single frame-0 anchor. A request whose anchors would overflow
+#: `condition_video_rows` (a first and a last image at 1344x768) keeps its anchors without the hold.
+FIRST_LATENT_HOLD_ENV = "MINIMAX_H3_FIRST_LATENT_HOLD"
+
+
+def image_keyframe_anchors(
+    has_first: bool, has_last: bool, env: Mapping[str, str], block_rows: int = 0, cap_rows: int | None = None
+) -> tuple[str, ...]:
+    """The conditioning anchors of an image job, in packed order: `first` and/or `last`, plus `first_hold` after
+    `first` when `MINIMAX_H3_FIRST_LATENT_HOLD=1` and the blocks (`block_rows` each) fit in `cap_rows`."""
+    anchors = tuple(a for a, given in (("first", has_first), ("last", has_last)) if given)
+    if has_first and env.get(FIRST_LATENT_HOLD_ENV) == "1":
+        held = ("first", "first_hold") + anchors[1:]
+        if cap_rows is None or len(held) * block_rows <= cap_rows:
+            return held
+    return anchors
+
+
+def policy_anchors(keyframe_anchors: Sequence[str]) -> tuple[str, ...]:
+    """`keyframe_anchors` as the job-kind tables read them: a `first_hold` block conditions the same start image as
+    `first`, so a held start-frame job is the `image` kind it was without the hold."""
+    return tuple(a for a in keyframe_anchors if a != "first_hold")
+
+
 def sol_ref_job_kind(reference_kinds: Sequence[str] | None, keyframe_anchors: Sequence[str]) -> str:
     """The job kind `SOL_DEFAULT_ON_REF` is keyed by. `reference_kinds` is each reference's kind for a reference job,
     None for the others; `keyframe_anchors` is `first` or `last` per keyframe of an image job. The reference entries
     were judged with image references only and the image entries with a start frame only, so a job with a video or
-    audio reference and a job with a last frame (alone or beside a first frame) are kinds of their own: they have no
-    entry and run dense."""
+    audio reference, one with a reference picture anchored as its first or last frame (`anchored-image`) and a job
+    with a last frame (alone or beside a first frame) are kinds of their own: they have no entry and run dense."""
     if reference_kinds is not None:
         return "reference" if all(kind == "image" for kind in reference_kinds) else "media-reference"
     if not keyframe_anchors:
         return "text"
-    return "image" if tuple(keyframe_anchors) == ("first",) else "last-frame"
+    return "image" if policy_anchors(keyframe_anchors) == ("first",) else "last-frame"
 
 
 #: `H3_SOL_DENSE_JOB=1` runs every denoise step of this request dense under the Sol-Attn schedule in force, on the
@@ -239,11 +236,9 @@ def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_o
     """The Sol-Attn schedule `env` asks for, or None for dense ring attention.
 
     `H3_SOL_ATTN=1` turns it on for every clip length and any other value is the off switch; unset, it is on only for
-    a pipeline whose `preset` is in `SOL_DEFAULT_ON` (and only with `default_on`), up to that entry's clip length, or
-    `SOL_DEFAULT_ON_TEXT`'s for a job with no keyframe. The schedule is the `SOL_PRESETS` entry of `preset`, the model
-    the pipeline reads from its files; `H3_SOL_TAU` and `H3_SOL_DENSE_STEPS` override their field and
-    `H3_SOL_POOLED=0` drops the pooled term. With neither `H3_SOL_ATTN` nor `H3_SOL_DENSE_STEPS` set, a job with a
-    keyframe keeps one dense step at the clip lengths in `SOL_ONE_DENSE_STEP_IMAGE`.
+    a pipeline whose `preset` is in `SOL_DEFAULT_ON` (and only with `default_on`), up to that entry's clip length.
+    The schedule is the `SOL_PRESETS` entry of `preset`, the model the pipeline reads from its files; `H3_SOL_TAU` and
+    `H3_SOL_DENSE_STEPS` override their field and `H3_SOL_POOLED=0` drops the pooled term.
     """
     by_default = default_on and "H3_SOL_ATTN" not in env and preset in SOL_DEFAULT_ON
     if not by_default and env.get("H3_SOL_ATTN") != "1":
@@ -254,10 +249,6 @@ def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_o
         tau=float(env.get("H3_SOL_TAU", base.tau)),
         dense_steps=int(env.get("H3_SOL_DENSE_STEPS", base.dense_steps)),
         max_frames=SOL_DEFAULT_ON[preset] if by_default else None,
-        max_frames_text=SOL_DEFAULT_ON_TEXT.get(preset, SOL_DEFAULT_ON[preset]) if by_default else None,
-        one_dense_step_frames=SOL_ONE_DENSE_STEP_IMAGE.get(preset, ())
-        if by_default and "H3_SOL_DENSE_STEPS" not in env
-        else (),
         pooled=env["H3_SOL_POOLED"] != "0" if "H3_SOL_POOLED" in env else base.pooled,
     )
 
@@ -300,7 +291,7 @@ def step_cache_default(
     """MINIMAX_H3_STEP_CACHE for a clip that sets none, of the transformer file whose header digest is `weights`
     (None: the base model), text-only or with a start frame (`keyframe_anchors` is `first` or `last` per keyframe);
     "" is off."""
-    anchors = tuple(keyframe_anchors)
+    anchors = policy_anchors(keyframe_anchors)
     if num_inference_steps != MINIMAX_H3_NUM_INFERENCE_STEPS or anchors not in ((), ("first",)):
         return ""
     table = MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS if anchors else MINIMAX_H3_STEP_CACHE_DEFAULTS
@@ -340,6 +331,22 @@ def refine_steps(env: Mapping[str, str]) -> int:
     if not raw.isdecimal():
         raise ValueError(f"{REFINE_STEPS_ENV} is a number of forwards, 0 for none, got {raw!r}")
     return int(raw)
+
+
+#: `MINIMAX_H3_REFINE_DENOISE=d` is the denoise of the refine pass, the card's 0.3 when unset.
+REFINE_DENOISE_ENV = "MINIMAX_H3_REFINE_DENOISE"
+
+
+def refine_denoise(env: Mapping[str, str]) -> float:
+    """The denoise of the refine pass. Above 0.5 its sigmas would leave the quadratic half `refine_sigmas` computes."""
+    raw = env.get(REFINE_DENOISE_ENV, "0.3")
+    try:
+        denoise = float(raw)
+    except ValueError:
+        denoise = 0.0
+    if not 0.0 < denoise <= 0.5:
+        raise ValueError(f"{REFINE_DENOISE_ENV} is a denoise above 0 and at most 0.5, got {raw!r}")
+    return denoise
 
 
 # fl2va keyframe rows in the prompt arena, fixed by the checkpoint. Per keyframe: "<Picture i>: "

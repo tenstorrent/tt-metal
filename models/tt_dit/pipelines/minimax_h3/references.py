@@ -53,10 +53,12 @@ from .packing import (
     MINIMAX_H3_FPS,
     MINIMAX_H3_MAX_DURATION,
     MINIMAX_H3_MIN_DURATION,
+    prepare_keyframe_image,
 )
 from .packing_ref2va import (
     MiniMaxH3PreparedReference,
     MiniMaxH3Reference,
+    check_reference_aspect_ratio,
     check_reference_kinds,
     prepare_reference_frames,
     prepare_reference_image,
@@ -139,9 +141,14 @@ def prepare_references(
     num_frames = resolve_num_frames(references, num_frames, audio_sampling_rate)
 
     prepared = [
-        MiniMaxH3PreparedReference(kind=reference_kind(index, entry), has_audio=entry.has_audio)
+        MiniMaxH3PreparedReference(kind=reference_kind(index, entry), has_audio=entry.has_audio, anchor=entry.anchor)
         for index, entry in enumerate(references)
     ]
+    anchors = [reference.anchor for reference in prepared if reference.anchor is not None]
+    if len(set(anchors)) != len(anchors):
+        raise ValueError(f"a request takes one reference picture per anchor, got {anchors}")
+    if anchors and (target_height is None or target_width is None):
+        raise ValueError("an anchored reference picture needs the target size")
     for reference, entry in zip(prepared, references):
         if reference.kind == "image":
             image = entry.image
@@ -151,6 +158,11 @@ def prepare_references(
             # rotation in EXIF and would condition sideways, and a palette or RGBA
             # PNG would reach the channel permute with the wrong channel count.
             image = ImageOps.exif_transpose(image).convert("RGB")
+            if reference.anchor is not None:
+                # The clip's own first or last frame: onto the target canvas, as an fl2va keyframe.
+                check_reference_aspect_ratio("an anchored reference picture", *image.size)
+                reference.image = prepare_keyframe_image(image, target_height, target_width, stretch=False)
+                continue
             height, width = resolve_reference_image_size(
                 *image.size,
                 mode=reference_resize_mode,
@@ -174,6 +186,8 @@ def prepare_references(
                 audio_sampling_rate,
                 max_duration=num_frames / MINIMAX_H3_FPS,
             )
+    # Anchored pictures go last, so they are numbered after the caller's own pictures.
+    prepared.sort(key=lambda reference: reference.anchor is not None)
     return prepared, num_frames
 
 

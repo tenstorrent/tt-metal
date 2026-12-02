@@ -8,10 +8,13 @@ A mis-scaled or mis-shifted adapter still produces video, so these are checked h
 from pathlib import Path
 
 import pytest
+import torch
+from safetensors.torch import save_file
 
 from models.tt_dit.pipelines.minimax_h3 import weights_minimax_h3 as weights
 
 DEFAULTS = {"default_video_shift": 12.0, "default_audio_shift": 3.0}
+_FL2V_4STEP = "/adapters/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors"
 
 
 @pytest.fixture
@@ -65,3 +68,38 @@ def test_empty_path_variable_means_no_adapter(clean_env):
 def test_non_positive_values_are_rejected(clean_env, field, expect_error):
     with expect_error(ValueError, field):
         weights.resolve_adapter_settings(**{field: 0.0}, **DEFAULTS)
+
+
+@pytest.mark.parametrize(
+    "lora_path, video_shift",
+    [
+        (_FL2V_4STEP, 6.0),
+        ("/adapters/minimax_h3_fl2v_turbo_8step_v1.1_768p_bf16.safetensors", 6.0),
+        ("/adapters/minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors", 12.0),
+        ("/adapters/minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors", 6.0),
+        ("/adapters/minimax_h3_hyperflow_8step_v1.0.safetensors", 12.0),
+    ],
+)
+def test_an_adapter_without_a_shift_runs_at_its_files_video_shift(clean_env, lora_path, video_shift):
+    settings = weights.resolve_adapter_settings(lora_path=lora_path, **DEFAULTS)
+    assert (settings.video_shift, settings.audio_shift) == (video_shift, 3.0)
+    clean_env.setenv(weights.LORA_PATH_ENV, lora_path)
+    assert weights.resolve_adapter_settings(**DEFAULTS).video_shift == video_shift
+
+
+def test_argument_and_environment_win_over_the_files_video_shift(clean_env):
+    assert weights.resolve_adapter_settings(lora_path=_FL2V_4STEP, video_shift=12.0, **DEFAULTS).video_shift == 12.0
+    clean_env.setenv(weights.VIDEO_SHIFT_ENV, "9")
+    assert weights.resolve_adapter_settings(lora_path=_FL2V_4STEP, **DEFAULTS).video_shift == 9.0
+
+
+@pytest.mark.parametrize("video_shift, expected", [(None, 6.0), (12.0, 12.0)])
+def test_turbo_pipeline_without_a_shift_runs_the_file_at_its_own(clean_env, tmp_path, video_shift, expected):
+    from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_turbo as turbo
+
+    lora_path = tmp_path / Path(_FL2V_4STEP).name
+    save_file({"delta": torch.zeros(1)}, str(lora_path))
+    built = []
+    clean_env.setattr(turbo.MiniMaxH3Pipeline, "__init__", lambda self, **kwargs: built.append(kwargs))
+    turbo.MiniMaxH3TurboPipeline(lora_path=lora_path, **({} if video_shift is None else {"video_shift": video_shift}))
+    assert [(kwargs["video_shift"], kwargs["audio_shift"]) for kwargs in built] == [(expected, 3.0)]

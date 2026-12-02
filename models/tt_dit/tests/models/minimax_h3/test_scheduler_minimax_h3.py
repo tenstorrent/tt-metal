@@ -234,9 +234,10 @@ def _comfy_linear_quadratic_sigmas(steps, denoise, threshold_noise=0.025):
 
 
 @pytest.mark.parametrize("steps", [1, 2, 3, 4, 6])
-def test_refine_sigmas_are_comfy_linear_quadratic_at_denoise_0_3(steps):
-    sigmas = refine_sigmas(steps)
-    assert torch.allclose(sigmas.float(), _comfy_linear_quadratic_sigmas(steps, 0.3), rtol=0, atol=1e-6)
+@pytest.mark.parametrize("denoise", [0.3, 0.2, 0.45, 0.5])
+def test_refine_sigmas_are_comfy_linear_quadratic_at_the_denoise(steps, denoise):
+    sigmas = refine_sigmas(steps, denoise)
+    assert torch.allclose(sigmas.float(), _comfy_linear_quadratic_sigmas(steps, denoise), rtol=0, atol=1e-6)
     scheduler = MiniMaxH3Scheduler(shift=VIDEO_SHIFT)
     scheduler.set_timesteps(sigmas=sigmas)  # strictly decreasing to 0, or this raises
     assert scheduler.num_inference_steps == steps
