@@ -3,7 +3,7 @@
 # The block (MoEBlockResources + MoEBlock, the fork's ops as P's moe_block_v2_adapter builds it) is planned only for its
 # arena / accumulators; the head is called on its own (no dispatch / combine: those are other tracks on 1D).
 # Env:
-#   P1DH_FAB   "torus_xy" | "1d_ring" | "1d"
+#   P1DH_FAB   "torus_xy" | "1d_ring" | "1d" | "2d" (2D lines: FABRIC_1D's geometry control)
 #   P1DH_MODE  (or PFAB_MODE, run_p1d.sh) "mock" (build + enqueue only) | "device" (outputs saved; compared vs a
 #              saved torus run; times)
 #   P1DH_OUT   (or PFAB_OUT) where outputs go (default /tmp)
@@ -24,6 +24,7 @@ TT = Path(os.environ.get("TT_METAL_HOME", "/home/container_app_user/tt-metal"))
 sys.path.insert(0, str(TT / "tests/ttnn/unit_tests/operations/experimental/moe_block"))
 
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (  # noqa: E402
+    fabric2d_device_params,
     fabric_1d_device_params,
     torus_xy_device_params,
 )
@@ -46,7 +47,12 @@ def _params():
     from block_cases import MODELS  # noqa: E402  (after the patch: its config builds the fork's dims)
 
     M = MODELS["dsv41_flash"]
-    mk = {"torus_xy": torus_xy_device_params, "1d": fabric_1d_device_params, "1d_ring": fabric_1d_device_params}[FAB]
+    mk = {
+        "torus_xy": torus_xy_device_params,
+        "2d": fabric2d_device_params,  # (2D lines: the line geometry's control for FABRIC_1D)
+        "1d": fabric_1d_device_params,
+        "1d_ring": fabric_1d_device_params,
+    }[FAB]
     p = mk(**M.mesh_params())
     if FAB == "1d_ring":
         p["fabric_config"] = ttnn.FabricConfig.FABRIC_1D_RING
