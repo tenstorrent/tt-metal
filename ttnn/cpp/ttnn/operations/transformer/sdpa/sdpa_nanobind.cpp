@@ -937,8 +937,14 @@ void bind_sdpa(nb::module_& mod) {
                 tails.
             logical_n_tensor (ttnn.Tensor, optional): [1, 1, 1, 1] uint32 in DRAM, replicated: the logical length,
                 read on device at every call (and trace replay), so the host may rewrite it in place
-                (ttnn.copy_host_to_device_tensor) between calls. logical_n is then only a placeholder and leaves the
-                program cache key: one program serves every length of the padded shape. Defaults to None.
+                (ttnn.copy_host_to_device_tensor) between calls. logical_n is then only a placeholder. The per-device
+                rows N/ring_size are then a runtime quantity too: neither the length nor the rows are in the program
+                cache key, so one program serves every length and every row count whose K/V fits the gathered
+                buffers (their capacity); a cache hit at a new row count rewrites the row-derived runtime args.
+                Requires interleaved Q/K/V with no padding past their rows (a multiple of 32), more than one head
+                per device, a gathered capacity of ring_size x a multiple of 32 rows, at most 64 K pieces per shard,
+                and block_mask, block_counts and pooled K/V laid out at one nb_pad for every row count (the
+                capacity's): blocks of a shard at or past its runtime block count are padding. Defaults to None.
 
         Returns:
             ttnn.Tensor: [1, H, N/ring_size, D], same layout as input_tensor_q.

@@ -185,7 +185,7 @@ struct ResidentStepState {
     bool mm_fmt = false;           // unpacker srcA format: V (true) or the intermediate (false)
     bool v_waited = false;
     uint32_t v_wait_tiles = 0;  // the step's V entries (one piece, or a pair with pair_steps)
-    uint32_t s6_next = 0;  // next member whose P@V is pending
+    uint32_t s6_next = 0;       // next member whose P@V is pending
 };
 
 // P@V of one member of the compact step (S6): pv_w-wide sub-blocks of its Sq_chunk_t x vDHt output, one DEST batch
@@ -1087,7 +1087,8 @@ template <
     uint32_t cb_key_bias,
     uint32_t key_bias_tiles,
     uint32_t cb_sum_identity,
-    bool unit_table_on = false>
+    bool unit_table_on = false,
+    bool dynamic_local_n = false>
 void sdpa_ring_resident(
     const uint32_t global_q_start,
     const uint32_t global_q_end,
@@ -1105,8 +1106,13 @@ void sdpa_ring_resident(
     const bool is_last_ring_iter,
     const bool is_first_active_iter,
     [[maybe_unused]] const volatile uint8_t* block_counts,
-    [[maybe_unused]] const volatile uint32_t* unit_table = nullptr) {
+    [[maybe_unused]] const volatile uint32_t* unit_table = nullptr,
+    [[maybe_unused]] const uint32_t dynamic_local_padded_Nt = 0,
+    [[maybe_unused]] const uint32_t dynamic_local_n_padded_tiles = 0) {
     static_assert(resident_slots >= 1 && resident_slots <= 32, "resident state is tracked in a 32-bit mask");
+    // dynamic_local_n: the call's shard rows (one KV region per ring rank) replace the compiled-in ones.
+    const uint32_t shard_Nt = dynamic_local_n ? dynamic_local_padded_Nt : local_padded_Nt;
+    const uint32_t shard_padded_tiles = dynamic_local_n ? dynamic_local_n_padded_tiles : local_n_padded_tiles;
     // The step reconfigures the unpacker/packer only around the Q@K^T and P@V matmuls (whose inputs may be block
     // float) and the Float32 output and sum slots, and otherwise assumes the intermediate format.
 #if defined(TRISC_UNPACK) || defined(TRISC_MATH)
@@ -1224,10 +1230,11 @@ void sdpa_ring_resident(
     // With load balancing, global_q_start and global_q_end are positions in the core's unit table.
     const auto res_head = [&](uint32_t i) -> uint32_t {
         if constexpr (unit_table_on) {
-            return (sparse_balance::unit_of(unit_table[global_q_start + i]) / num_q_chunks) % NH;
-        } else {
-            return ((global_q_start + i) / num_q_chunks) % NH;
+            if (!dynamic_local_n || unit_table != nullptr) {
+                return (sparse_balance::unit_of(unit_table[global_q_start + i]) / num_q_chunks) % NH;
+            }
         }
+        return ((global_q_start + i) / num_q_chunks) % NH;
     };
     const auto union_lo = [&](uint32_t i) -> uint32_t { return plan_word(i, kBW); };
     const auto union_hi = [&](uint32_t i) -> uint32_t { return plan_word(i, kBW + 1); };
@@ -1242,7 +1249,8 @@ void sdpa_ring_resident(
     };
     // Real tokens of local block b of this ring iteration's shard, as the reader counts them (its byte table, or
     // the geometric length; chunked_prefill_utils.hpp).
-    constexpr uint32_t kMaskNb = get_named_compile_time_arg_val("mask_nb");
+    const uint32_t kMaskNb =
+        dynamic_local_n ? (shard_Nt + kBlockTiles - 1) / kBlockTiles : get_named_compile_time_arg_val("mask_nb");
     [[maybe_unused]] constexpr uint32_t kMaskNbPad = get_named_compile_time_arg_val("mask_nb_pad");
 #if defined(SPARSE_LOGICAL_N_TENSOR)
     [[maybe_unused]] const uint32_t kLogicalN =
@@ -1257,7 +1265,7 @@ void sdpa_ring_resident(
         if constexpr (has_block_counts) {
             return block_counts[ring_id * kMaskNbPad + b];
         } else {
-            return sparse_blocks::geometric_len<kBlockTiles * 32>(local_padded_Nt * 32, kLogicalN, kMaskNb, ring_id, b);
+            return sparse_blocks::geometric_len<kBlockTiles * 32>(shard_Nt * 32, kLogicalN, kMaskNb, ring_id, b);
         }
     };
     // Key-bias tiles the reader pushes after piece k: one per block whose real tokens end inside a tile.
@@ -1382,7 +1390,7 @@ void sdpa_ring_resident(
         }
         if constexpr (local_n_mask_enabled) {
             if (k == local_n_mask_chunk_id) {
-                return Sk_chunk_t - local_n_padded_tiles;
+                return Sk_chunk_t - shard_padded_tiles;
             }
         }
         return Sk_chunk_t;
@@ -1481,8 +1489,14 @@ void sdpa_ring_resident(
         }
     };
     const auto piece_live = [&](uint32_t k) -> bool {
-        return kv_chunk_starts_before_logical_end<false, false, local_padded_Nt, chunk_size_t, kv_region_Nt>(
-            ring_id, k * Sk_chunk_t, logical_nt);
+        if constexpr (dynamic_local_n) {
+            constexpr uint32_t kRingSize = chunk_size_t / kv_region_Nt;
+            return kv_chunk_starts_before_logical_end<false, false>(
+                ring_id, k * Sk_chunk_t, logical_nt, shard_Nt, shard_Nt * kRingSize, shard_Nt);
+        } else {
+            return kv_chunk_starts_before_logical_end<false, false, local_padded_Nt, chunk_size_t, kv_region_Nt>(
+                ring_id, k * Sk_chunk_t, logical_nt);
+        }
     };
 
     // Local pieces of shard ring_id. Heads are interleaved per k in head order, exactly as the reader streams them.
@@ -1610,7 +1624,7 @@ void sdpa_ring_resident(
             sdpa_cb_pop_front_out_of_line(cb_prev_out, (resident_slots - n_res) * out_tiles);
         }
         sdpa_cb_pop_front_out_of_line(cb_max_in, kStatsCap);
-        if constexpr (num_q_passes > 1) {
+        if constexpr (num_q_passes > 1 || dynamic_local_n) {
             // The reader fills cb_q_in to capacity every pass: pop it whole, so the next pass's Q starts at the base.
             CircularBuffer(cb_q_in).wait_front(resident_slots * q_chunk_tiles);
             sdpa_cb_pop_front_out_of_line(cb_q_in, resident_slots * q_chunk_tiles);

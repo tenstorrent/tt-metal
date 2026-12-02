@@ -88,11 +88,17 @@ struct RingWritePlan {
 constexpr uint32_t kReaderKernelIndex = 0;
 constexpr uint32_t kWriterKernelIndex = 1;
 constexpr uint32_t kComputeKernelIndex = 2;
+// dynamic_local_n common args [per-device tiles, the busiest core's Q block count, balanced, Q permutation stride]:
+// after logical_n_tensor's address on the reader and writer, first on compute.
+constexpr uint32_t kDynamicArgsDataflow = 1;
+constexpr uint32_t kDynamicArgsCompute = 0;
 // Q blocks a core may hold in L1 at once (the kernels' per-block state is a 32-bit bitmask).
 constexpr uint32_t kResidentMaxSlots = 32;
 
 // The all-gather appends reader-forward, writer-forward, reader-backward, writer-backward after the three SDPA kernels.
 constexpr uint32_t kFirstAllGatherKernelIndex = 3;
+// The balance kernel follows the gather's four.
+constexpr uint32_t kBalanceKernelIndex = kFirstAllGatherKernelIndex + 4;
 constexpr uint32_t kAllGatherReaderForwardKernelIndex = kFirstAllGatherKernelIndex + ag_rt::kReaderForwardKernelOffset;
 constexpr uint32_t kAllGatherWriterForwardKernelIndex = kFirstAllGatherKernelIndex + ag_rt::kWriterForwardKernelOffset;
 constexpr uint32_t kAllGatherReaderBackwardKernelIndex =
@@ -259,6 +265,7 @@ struct BalanceConfig {
     uint32_t swappable = 0;   // full Q blocks (a partial last block never moves)
     uint32_t devices = 1;
     uint32_t scratch_bytes = 0;
+    uint32_t max_bins = 0;  // the most cores a head spans
 };
 
 // The balance core: the next core the gather's worker selection would take after its own workers.
@@ -301,36 +308,70 @@ bool same_dram_banks_on_every_device(tt::tt_metal::distributed::MeshDevice* mesh
     return std::all_of(devices.begin(), devices.end(), [&](const auto* device) { return banks_of(device) == first; });
 }
 
+// dynamic_local_n: per-device tiles of the largest call a program serves: the gathered capacity's, at most 64 K pieces
+// (validated per call).
+uint32_t largest_dynamic_call_tiles(const SparseRingSDPAParams& args, const SparseRingSDPAInputs& tensor_args) {
+    const uint32_t capacity_tiles =
+        tensor_args.gathered_k.logical_shape()[2] / args.ring_size / tt::constants::TILE_HEIGHT;
+    return std::min(capacity_tiles, 64u * (args.get_k_chunk_size() / tt::constants::TILE_HEIGHT));
+}
+
+// dynamic_local_n: the tables, buffers and the balance kernel's arrays are sized for the largest Q block count (up to
+// the largest call's) whose split fits the limits below; a call with more Q blocks keeps its static split.
 BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const SparseRingSDPAInputs& tensor_args) {
     BalanceConfig c;
     // Pooled route: a unit also processes one pooled entry per mask block, ~1.5 x blocks / 64 kept blocks (calibrated).
     const uint32_t mask_blocks = tensor_args.block_mask.logical_shape()[3];
     c.unit_cost = sparse_balance::kUnitCost + (tensor_args.pooled_route() ? tt::div_up(mask_blocks * 3, 128) : 0u);
-    // Logical, as the work split.
-    const uint32_t q_tiles = tt::div_up(tensor_args.input_q.logical_shape()[2], tt::constants::TILE_HEIGHT);
     const uint32_t mask_row_bytes = mask_blocks * sizeof(uint32_t);
     const CoreCoord grid = args.program_config.compute_with_storage_grid_size;
-    c.q_blocks = tt::div_up(q_tiles, args.block_tiles());
+    const uint32_t heads = tensor_args.input_q.logical_shape()[1];
     c.cores = grid.x * grid.y;
-    c.units = tensor_args.input_q.logical_shape()[1] * c.q_blocks;
-    const uint32_t max_q = tt::div_up(c.units, c.cores);
-    c.cost_words = sparse_balance::cost_words_per_core(max_q);
-    c.swappable = q_tiles / args.block_tiles();
-    const auto core = choose_balance_core(args, tensor_args);
     // Limits: 15-bit unit indices, kMaxCoreUnits per table, a core's costs (64-byte aligned) in one reader plan page,
     // the balance kernel's local scratch budget, a head's bins in a byte.
     const uint32_t plan_page_bytes = 64 + mask_row_bytes;
-    const sparse_balance::StaticSplit split{c.units, c.cores, c.q_blocks};
-    if (!core.has_value() || c.units >= (1u << 15) || c.q_blocks > sparse_balance::kMaxUnitsPerHead ||
-        max_q > sparse_balance::kMaxCoreUnits || c.cost_words * sizeof(uint32_t) + 63 > plan_page_bytes ||
-        split.max_bins() > sparse_balance::kMaxBins ||
-        sparse_balance::local_scratch_bytes(c.q_blocks, split.max_bins()) > sparse_balance::kMaxLocalScratchBytes) {
+    const auto fits = [&](uint32_t q_blocks, uint32_t bins) {
+        const uint32_t units = heads * q_blocks;
+        const uint32_t max_q = tt::div_up(units, c.cores);
+        return units < (1u << 15) && q_blocks <= sparse_balance::kMaxUnitsPerHead &&
+               max_q <= sparse_balance::kMaxCoreUnits &&
+               sparse_balance::cost_words_per_core(max_q) * sizeof(uint32_t) + 63 <= plan_page_bytes &&
+               bins <= sparse_balance::kMaxBins &&
+               sparse_balance::local_scratch_bytes(q_blocks, bins) <= sparse_balance::kMaxLocalScratchBytes;
+    };
+    bool fit = false;
+    if (args.dynamic_local_n) {
+        const uint32_t largest_q_blocks = tt::div_up(largest_dynamic_call_tiles(args, tensor_args), args.block_tiles());
+        // max_bins is the most over every smaller count too, so it bounds every call the kernel balances.
+        uint32_t bins = 0;
+        for (uint32_t q = 1; q <= largest_q_blocks; ++q) {
+            bins = std::max(bins, sparse_balance::StaticSplit{heads * q, c.cores, q}.max_bins());
+            if (!fits(q, bins)) {
+                break;
+            }
+            c.q_blocks = q;
+            c.max_bins = bins;
+        }
+        c.swappable = c.q_blocks;
+        fit = c.q_blocks > 0;
+    } else {
+        // Logical, as the work split.
+        const uint32_t q_tiles = tt::div_up(tensor_args.input_q.logical_shape()[2], tt::constants::TILE_HEIGHT);
+        c.q_blocks = tt::div_up(q_tiles, args.block_tiles());
+        c.swappable = q_tiles / args.block_tiles();
+        c.max_bins = sparse_balance::StaticSplit{heads * c.q_blocks, c.cores, c.q_blocks}.max_bins();
+        fit = fits(c.q_blocks, c.max_bins);
+    }
+    c.units = heads * c.q_blocks;
+    c.cost_words = sparse_balance::cost_words_per_core(tt::div_up(c.units, c.cores));
+    const auto core = choose_balance_core(args, tensor_args);
+    if (!core.has_value() || !fit) {
         return c;
     }
     constexpr uint32_t kMaxScratchBytes = 512 * 1024;  // the balance core's L1 holds the cost pages and the plan
     // Wormhole keeps the kernel's local scratch in this CB too (its local data memory is too small).
     const uint32_t local_in_l1 = tensor_args.input_q.device()->arch() == tt::ARCH::WORMHOLE_B0
-                                     ? (sparse_balance::local_scratch_bytes(c.q_blocks, split.max_bins()) + 3) / 4 * 4
+                                     ? (sparse_balance::local_scratch_bytes(c.q_blocks, c.max_bins) + 3) / 4 * 4
                                      : 0u;
     const auto scratch = [&](uint32_t devices) {
         return sparse_balance::Scratch(devices, c.cores, c.cost_words, c.q_blocks, c.swappable, c.units).words *
@@ -358,6 +399,49 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
     return c;
 }
 
+// dynamic_local_n: whether a call of q_blocks Q blocks per head runs balanced, i.e. within the bounds the program was
+// sized for.
+bool balances_call(const BalanceConfig& c, uint32_t heads, uint32_t q_blocks) {
+    if (!c.on || q_blocks > c.q_blocks) {
+        return false;
+    }
+    const sparse_balance::StaticSplit split{heads * q_blocks, c.cores, q_blocks};
+    const uint32_t max_q = tt::div_up(split.units, c.cores);
+    TT_FATAL(
+        split.units <= c.units && split.max_bins() <= c.max_bins && max_q <= c.cost_words &&
+            max_q <= sparse_balance::kMaxCoreUnits,
+        "SparseRingSDPA load balancing: a call of {} units ({} per core, {} bins) exceeds the program's bounds "
+        "({} units, {} cost words, {} bins)",
+        split.units,
+        max_q,
+        split.max_bins(),
+        c.units,
+        c.cost_words,
+        c.max_bins);
+    return true;
+}
+
+// Static Q-block permutation within each head: position j of a head is Q block (j * stride) % q. The flat split
+// hands each core a run of positions, so with a stride near Q / golden ratio (coprime to Q: a bijection) every core
+// gets Q blocks spread over the whole head instead of one contiguous run. A policy whose dense rows are a prefix of
+// each shard (MiniMax-H3's exempt prefix tiles) then loads a head group's cores evenly instead of piling the dense rows
+// onto its first cores. Head groups, producers and the work per position are unchanged; with load balancing the unit
+// tables place every block instead.
+uint32_t q_perm_stride_for(uint32_t q) {
+    if (q < 3) {
+        return 1u;
+    }
+    const auto target = static_cast<uint32_t>(std::lround(static_cast<double>(q) * 0.6180339887498949));
+    for (uint32_t d = 0; d < q; ++d) {
+        for (const uint32_t s : {target + d, target - d}) {
+            if (s > 1 && s < q && std::gcd(s, q) == 1) {
+                return s;
+            }
+        }
+    }
+    return 1u;
+}
+
 // The balance kernel's DRAM buffers and fabric semaphores, owned by the cached workload (all but table: remote only).
 struct BalanceResources {
     std::shared_ptr<Tensor> table;
@@ -370,6 +454,194 @@ struct BalanceResources {
     std::optional<GlobalSemaphore> returns_arrived;
     std::optional<GlobalSemaphore> tables_read;
 };
+
+// Group delivery: a producer multicasts to at most this many rectangles.
+constexpr uint32_t kGroupMaxRects = 8;
+// Group delivery words per core: [role, producer x, producer y, receivers, rectangles, (x0, y0, x1, y1, cores)...].
+constexpr uint32_t kGroupArgWords = 5 + 5 * kGroupMaxRects;
+
+// The flat (batch, head, Q block) units of every core, the K/V chains over them and the head groups' delivery words.
+struct SparseQWorkPlan {
+    std::vector<ring_joint::CoreWork> core_work;
+    std::vector<ring_joint::ChainConfig> head_chain_configs;   // MHA K/V or separate-V V
+    std::vector<ring_joint::ChainConfig> batch_chain_configs;  // Shared K for separate-V
+    std::vector<uint32_t> k_chain_max_q;                       // per-core loop-padding count
+    bool k_mcast_enabled = false;
+    std::string k_mcast_fallback_reason;
+    std::vector<std::vector<uint32_t>> group_args;
+};
+
+// pad_group_args: every core's group words take kGroupArgWords, so a cached program's per-core arg counts hold for
+// every split (dynamic_local_n).
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+SparseQWorkPlan build_q_work_plan(
+    tt::tt_metal::distributed::MeshDevice* mesh_device,
+    const CoreCoord& grid_size,
+    uint32_t B,
+    uint32_t NH,
+    uint32_t num_local_q_chunks,
+    bool use_head_chain,
+    bool k_uses_batch_chain,
+    bool group_mcast,
+    bool pad_group_args) {
+    using ring_joint::ChainSegment;
+    using ring_joint::HeadSegmentRef;
+    const uint32_t num_cores = grid_size.x * grid_size.y;
+    SparseQWorkPlan plan;
+    auto& core_work = plan.core_work;
+    auto& head_chain_configs = plan.head_chain_configs;
+    core_work.resize(num_cores);
+    head_chain_configs.resize(use_head_chain ? num_cores : 0);
+    plan.batch_chain_configs.resize(k_uses_batch_chain ? num_cores : 0);
+    std::vector<std::vector<HeadSegmentRef>> head_segments(use_head_chain ? NH : 0);
+
+    // Evenly distribute flat global Q blocks across cores
+    const uint32_t all_heads_num_q_chunks = B * NH * num_local_q_chunks;
+    const uint32_t cores_doing_extra_work = all_heads_num_q_chunks % num_cores;
+    const uint32_t base_chunks_per_core = all_heads_num_q_chunks / num_cores;
+    uint32_t next_global_chunk = 0;
+    for (uint32_t i = 0; i < num_cores; ++i) {
+        CoreCoord core = {i % grid_size.x, i / grid_size.x};
+        uint32_t chunk_count = base_chunks_per_core + ((i < cores_doing_extra_work) ? 1 : 0);
+        if (next_global_chunk >= all_heads_num_q_chunks) {
+            chunk_count = 0;
+        } else if (chunk_count > all_heads_num_q_chunks - next_global_chunk) {
+            chunk_count = all_heads_num_q_chunks - next_global_chunk;
+        }
+
+        auto& work = core_work.at(i);
+        work.physical_core = mesh_device->worker_core_from_logical_core(core);
+        work.global_q_start = next_global_chunk;
+        work.global_q_count = chunk_count;
+        ring_joint::append_head_work(
+            core_work, head_segments, i, next_global_chunk, chunk_count, num_local_q_chunks, NH);
+
+        next_global_chunk += chunk_count;
+    }
+
+    if (k_uses_batch_chain) {
+        ring_joint::build_shared_k_chain(core_work, plan.batch_chain_configs);
+    }
+    plan.k_chain_max_q.assign(plan.batch_chain_configs.size(), 0);
+    plan.k_mcast_enabled = k_uses_batch_chain && ring_joint::build_shared_k_mcast(
+                                                     core_work,
+                                                     plan.batch_chain_configs,
+                                                     plan.k_chain_max_q,
+                                                     grid_size,
+                                                     mesh_device,
+                                                     plan.k_mcast_fallback_reason);
+
+    // Build static MHA/shared-K V head chains.
+    if (use_head_chain) {
+        for (uint32_t head_id = 0; head_id < static_cast<uint32_t>(head_segments.size()); ++head_id) {
+            const auto& segs = head_segments[head_id];
+            if (segs.size() < 2) {
+                continue;
+            }
+            std::vector<ChainSegment> chain_segs;
+            chain_segs.reserve(segs.size());
+            for (const auto& seg : segs) {
+                chain_segs.emplace_back(
+                    seg.core_idx, core_work[seg.core_idx].head_work[seg.head_work_index].q_chunk_count);
+            }
+            // A core spanning two heads streams both into the same K/V CBs, so its CB pointer drifts from the chain's
+            // and a forward could overwrite an entry in use. Such cores read their own K/V: drop them from the tail.
+            while (!chain_segs.empty() && core_work[chain_segs.back().first].head_work.size() > 1) {
+                chain_segs.pop_back();
+            }
+            ring_joint::build_linear_chain(chain_segs, head_id, head_chain_configs, core_work);
+        }
+    }
+
+    // Group delivery: per core [role, producer x, producer y, receivers, rectangles, (x0, y0, x1, y1, cores)...].
+    // A group is a head chain's members; the producer (first member in core order) reads every piece from DRAM and
+    // multicasts it to rectangles of consecutive NoC x on one row each, so no multicast lands outside the group.
+    auto& group_args = plan.group_args;
+    group_args.assign(num_cores, std::vector<uint32_t>{0u, 0u, 0u, 0u, 0u});
+    if (group_mcast) {
+        for (uint32_t h = 0; h < static_cast<uint32_t>(head_segments.size()); ++h) {
+            std::vector<uint32_t> members;
+            for (const auto& seg : head_segments[h]) {
+                const auto& cfg = head_chain_configs.at(seg.core_idx);
+                if (!cfg.participates || cfg.head != h ||
+                    std::find(members.begin(), members.end(), seg.core_idx) != members.end()) {
+                    continue;
+                }
+                TT_FATAL(
+                    core_work[seg.core_idx].head_work.size() == 1,
+                    "SparseRingSDPA group delivery: core {} of head {} spans two heads",
+                    seg.core_idx,
+                    h);
+                members.push_back(seg.core_idx);
+            }
+            if (members.size() < 2) {
+                continue;
+            }
+            const uint32_t producer = *std::min_element(members.begin(), members.end());
+            const CoreCoord prod_phys = core_work[producer].physical_core;
+            std::map<uint32_t, std::vector<uint32_t>> receiver_xs_by_row;
+            for (const uint32_t ci : members) {
+                if (ci != producer) {
+                    receiver_xs_by_row[core_work[ci].physical_core.y].push_back(core_work[ci].physical_core.x);
+                }
+            }
+            std::vector<std::array<uint32_t, 5>> rects;
+            for (auto& [y, xs] : receiver_xs_by_row) {
+                std::sort(xs.begin(), xs.end());
+                size_t run_start = 0;
+                for (size_t k = 1; k <= xs.size(); ++k) {
+                    if (k == xs.size() || xs[k] != xs[k - 1] + 1) {
+                        rects.push_back({xs[run_start], y, xs[k - 1], y, static_cast<uint32_t>(k - run_start)});
+                        run_start = k;
+                    }
+                }
+            }
+            TT_FATAL(
+                rects.size() <= kGroupMaxRects,
+                "SparseRingSDPA group delivery: head {} needs {} multicast rectangles (at most {})",
+                h,
+                rects.size(),
+                kGroupMaxRects);
+            const uint32_t n_receivers = static_cast<uint32_t>(members.size() - 1);
+            for (const uint32_t ci : members) {
+                auto& a = group_args[ci];
+                a = {
+                    ci == producer ? 1u : 2u,
+                    static_cast<uint32_t>(prod_phys.x),
+                    static_cast<uint32_t>(prod_phys.y),
+                    n_receivers,
+                    0u};
+                if (ci == producer) {
+                    a[4] = static_cast<uint32_t>(rects.size());
+                    for (const auto& r : rects) {
+                        a.insert(a.end(), r.begin(), r.end());
+                    }
+                }
+            }
+            log_debug(
+                tt::LogOp,
+                "SparseRingSDPA group: head {} producer core {} -> {} receivers in {} rectangles",
+                h,
+                producer,
+                n_receivers,
+                rects.size());
+        }
+        // The reader leaves the head chain's transfers out with group delivery (v_chain_moves): no member may be
+        // left outside a group.
+        for (uint32_t i = 0; i < num_cores; ++i) {
+            TT_FATAL(
+                !head_chain_configs[i].participates || group_args[i][0] != 0,
+                "SparseRingSDPA: head chain member core {} has no delivery group",
+                i);
+        }
+    }
+    if (pad_group_args) {
+        for (auto& a : group_args) {
+            a.resize(kGroupArgWords, 0u);
+        }
+    }
+    return plan;
+}
 
 // Per-coord ProgramDescriptor build, looped over coords by create_workload_descriptor().
 //
@@ -499,15 +771,28 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     TT_ASSERT(Sk_chunk_t % block_tiles == 0);
     TT_ASSERT(Sq_chunk_t == block_tiles);
 
-    // Global chunk width the kernels divide by the ring size (one Q slab per device).
-    const uint32_t q_chunk_group_tile_count = q_local_padded_Nt * ring_size;
-
     const uint32_t compile_time_logical_n = has_logical_n_tensor ? 0u : static_cast<uint32_t>(args.logical_n);
     const uint32_t compile_time_logical_nt = has_logical_n_tensor ? 0u : logical_nt;
     const uint32_t compile_time_global_n_partial_col = compile_time_logical_n % tt::constants::TILE_HEIGHT;
 
     const uint32_t num_local_q_chunks = tt::div_up(q_local_padded_N, q_chunk_size);
     const uint32_t num_local_k_chunks = tt::div_up(kv_local_padded_N, k_chunk_size);
+
+    // dynamic_local_n: the row-derived compile-time values are the gathered capacity's (bounds the kernels size by);
+    // the kernels take the call's per-device tiles and Q blocks per core from common runtime args, and CBs, the plan
+    // page and the pass width are sized for the largest call.
+    const bool dynamic_local_n = args.dynamic_local_n;
+    const uint32_t capacity_local_Nt = gathered_padded_Nt / ring_size;
+    const uint32_t ct_q_local_padded_Nt = dynamic_local_n ? capacity_local_Nt : q_local_padded_Nt;
+    const uint32_t ct_kv_local_padded_Nt = dynamic_local_n ? capacity_local_Nt : kv_local_padded_Nt;
+    const uint32_t ct_num_local_q_chunks =
+        dynamic_local_n ? tt::div_up(capacity_local_Nt, Sq_chunk_t) : num_local_q_chunks;
+    const uint32_t largest_call_Nt = largest_dynamic_call_tiles(args, tensor_args);
+    const uint32_t ct_num_local_k_chunks =
+        dynamic_local_n ? tt::div_up(largest_call_Nt, Sk_chunk_t) : num_local_k_chunks;
+    // Global chunk width the kernels divide by the ring size (one Q slab per device).
+    const uint32_t ct_q_chunk_group_tile_count = ct_q_local_padded_Nt * ring_size;
+    const uint32_t ct_mask_nb = dynamic_local_n ? mask_nb_pad : mask_nb;
 
     log_debug(tt::LogOp, "B: {}, NH: {}, NHK: {}, NHV: {}, DH: {}, vDH: {}", B, NH, NHK, NHV, DH, vDH);
     log_debug(tt::LogOp, "q_local_padded_N: {}, kv_local_padded_N: {}", q_local_padded_N, kv_local_padded_N);
@@ -580,31 +865,16 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     // The (batch, head, Q block) units are divided evenly across the cores, in flat order.
     const uint32_t all_heads_num_q_chunks = B * NH * num_local_q_chunks;
     const uint32_t max_q_per_core = tt::div_up(all_heads_num_q_chunks, num_cores);
-    // Static Q-block permutation within each head: position j of a head is Q block (j * q_perm_stride) % Q. The flat
-    // split hands each core a run of positions, so with a stride near Q / golden ratio (coprime to Q: a bijection)
-    // every core gets Q blocks spread over the whole head instead of one contiguous run. A policy whose dense rows
-    // are a prefix of each shard (MiniMax-H3's exempt prefix tiles) then loads a head group's cores evenly instead of
-    // piling the dense rows onto its first cores. Head groups, producers and the work per position are unchanged;
-    // with load balancing the unit tables place every block instead.
-    const uint32_t q_perm_stride = [&]() -> uint32_t {
-        const uint32_t q = num_local_q_chunks;
-        if (q < 3) {
-            return 1u;
-        }
-        const auto target = static_cast<uint32_t>(std::lround(static_cast<double>(q) * 0.6180339887498949));
-        for (uint32_t d = 0; d < q; ++d) {
-            for (const uint32_t s : {target + d, target - d}) {
-                if (s > 1 && s < q && std::gcd(s, q) == 1) {
-                    return s;
-                }
-            }
-        }
-        return 1u;
-    }();
+    // The static split's Q-block permutation within each head (see q_perm_stride_for).
+    const uint32_t q_perm_stride = q_perm_stride_for(num_local_q_chunks);
+    const uint32_t sizing_all_heads_num_q_chunks =
+        B * NH * (dynamic_local_n ? tt::div_up(largest_call_Nt, Sq_chunk_t) : num_local_q_chunks);
+    const uint32_t sizing_max_q_per_core = tt::div_up(sizing_all_heads_num_q_chunks, num_cores);
 
     log_debug(tt::LogOp, "max_q_per_core: {}", max_q_per_core);
 
     const bool balance = balancing.on;
+    const bool call_balanced = dynamic_local_n ? balances_call(balancing, NH, num_local_q_chunks) : balance;
     log_debug(
         tt::LogOp,
         "SparseRingSDPA load balancing: within the device {}, across devices {}, balance core {}",
@@ -626,7 +896,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
 
     // The plan page's header carries the shard's kept-block bits (one word per 32 blocks) plus the union piece bits
     // (2 words) and the pooled flag. A multiple of 16 words keeps the mask-row scratch after it 64 B aligned.
-    const uint32_t plan_header_words = tt::round_up(tt::div_up(mask_nb, 32u) + 3, 16u);
+    const uint32_t plan_header_words = tt::round_up(tt::div_up(ct_mask_nb, 32u) + 3, 16u);
     // Group delivery: one producer per head group multicasts each piece. The K/V CBs hold 3 pieces with it (the
     // producer sends the next piece while members compute), 2 without.
     const bool group_mcast = use_head_chain;
@@ -692,7 +962,8 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     // (ring_size == 1 or one Q block per core) and the full output fits in 2 row groups.
     const bool streaming_shrink_fits = Sq_chunk_t <= 2 * writer_out_row_group_h;
     // With load balancing a core may hold more units than the static split gives it.
-    const bool streaming_shrink_safe = (ring_size == 1 || max_q_per_core == 1) && streaming_shrink_fits && !balance;
+    const bool streaming_shrink_safe =
+        (ring_size == 1 || max_q_per_core == 1) && streaming_shrink_fits && !balance && !dynamic_local_n;
     if (streaming_shrink_safe) {
         out0_t = detail::streaming_cb_out_tiles(out_out_subblock_h, out_out_subblock_w, dst_size, Sq_chunk_t, vDHt);
         TT_FATAL(
@@ -753,7 +1024,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
 
     // Cores actually issuing Q reads. When the flat Q block distribution is smaller than the grid the trailing cores
     // get zero work.
-    const uint32_t num_active_cores = std::min(num_cores, all_heads_num_q_chunks);
+    const uint32_t num_active_cores = std::min(num_cores, sizing_all_heads_num_q_chunks);
 
     // Positional reader args. Slots for features this op does not use are constants (see the function comment).
     std::vector<uint32_t> reader_compile_time_args = {
@@ -764,15 +1035,15 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         vDHt,
         Sq_chunk_t,
         Sk_chunk_t,
-        q_local_padded_Nt,
-        kv_local_padded_Nt,
+        ct_q_local_padded_Nt,
+        ct_kv_local_padded_Nt,
         0,  // Lt (no joint tokens)
         0,  // L
-        num_local_q_chunks,
+        ct_num_local_q_chunks,
         0,  // num_joint_q_chunks
-        num_local_k_chunks,
+        ct_num_local_k_chunks,
         0,  // num_joint_k_chunks
-        num_local_q_chunks,
+        ct_num_local_q_chunks,
         ring_size,
         qk_out_subblock_h,
         0,  // is_causal
@@ -780,7 +1051,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         0,  // zigzag balancing
         0,  // chunked prefill
         num_active_cores,
-        q_chunk_group_tile_count,
+        ct_q_chunk_group_tile_count,
         0,  // indexed KV cache
         0,  // KV-pad rotation
         NHV,
@@ -929,16 +1200,16 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         vDHt,
         Sq_chunk_t,
         Sk_chunk_t,
-        q_local_padded_Nt,
-        kv_local_padded_Nt,
+        ct_q_local_padded_Nt,
+        ct_kv_local_padded_Nt,
         compile_time_logical_n,
         0,  // Lt_local
         0,  // L
-        num_local_q_chunks,
+        ct_num_local_q_chunks,
         0,  // num_joint_q_chunks
-        num_local_k_chunks,
+        ct_num_local_k_chunks,
         0,  // num_joint_k_chunks
-        num_local_q_chunks,
+        ct_num_local_q_chunks,
         packed_identity_scalar,
         scale_packed,
         ring_size,
@@ -950,7 +1221,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         0,  // zigzag balancing
         static_cast<std::uint32_t>(writer_out_row_group_h),
         0,  // chunked prefill
-        q_chunk_group_tile_count,
+        ct_q_chunk_group_tile_count,
         0,  // sliding_window_size
         0,  // KV pad from metadata
         0,  // joint is sharded
@@ -975,16 +1246,16 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         vDHt,
         Sq_chunk_t,
         Sk_chunk_t,
-        q_local_padded_Nt,
-        kv_local_padded_Nt,
+        ct_q_local_padded_Nt,
+        ct_kv_local_padded_Nt,
         compile_time_logical_n,
         compile_time_logical_nt,
         0,  // Lt
         0,  // L
-        num_local_q_chunks,
-        num_local_k_chunks,
+        ct_num_local_q_chunks,
+        ct_num_local_k_chunks,
         0,  // num_joint_k_chunks
-        num_local_q_chunks,
+        ct_num_local_q_chunks,
         ring_size,
         qk_in0_block_w,
         qk_out_subblock_w,
@@ -1004,7 +1275,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         0,  // is_balanced
         0,  // zigzag balancing
         0,  // chunked prefill
-        q_chunk_group_tile_count,
+        ct_q_chunk_group_tile_count,
         0,  // KV-pad rotation
         0,  // v_shares_k_buffer
         0,  // attention sink
@@ -1180,7 +1451,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     const uint64_t reserved_l1 = kL1Headroom + (stack_scratch ? kStackScratchBytes : 0u);
     const uint64_t available_l1 = ttnn::operations::core::available_program_l1_capacity(mesh_device);
     const uint64_t usable_l1 = available_l1 > reserved_l1 ? available_l1 - reserved_l1 : 0;
-    uint32_t max_slots = std::min(kResidentMaxSlots, max_q_per_core);
+    uint32_t max_slots = std::min(kResidentMaxSlots, sizing_max_q_per_core);
     if (args.q_blocks_per_pass.has_value()) {
         max_slots = std::min(max_slots, *args.q_blocks_per_pass);
     }
@@ -1192,7 +1463,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         return slots;
     };
     const auto passes_for = [&](uint32_t slots) {
-        return slots > 0 ? tt::div_up(max_q_per_core, slots) : std::numeric_limits<uint32_t>::max();
+        return slots > 0 ? tt::div_up(sizing_max_q_per_core, slots) : std::numeric_limits<uint32_t>::max();
     };
     // The K/V depth with the fewest passes (a pass re-streams every piece and repeats every step's fixed cost); at
     // equal passes the deeper one: pair steps (4 pages), then the default depth (3 with group delivery), then 2.
@@ -1224,7 +1495,14 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         cb_bytes_for_slots(1, 2, false),
         usable_l1,
         Sk_chunk_t * tt::constants::TILE_HEIGHT);
-    const uint32_t num_q_passes = passes_for(fit_slots);
+    // dynamic_local_n: the kernels split each call's blocks into the passes they need at fit_slots per pass. With at
+    // least two slots that never exceeds the blocks of a working core, so no pass is empty.
+    TT_FATAL(
+        !dynamic_local_n || fit_slots >= 2,
+        "SparseRingSDPA dynamic_local_n: the CBs fit {} Q block per core per pass for the largest call; at least 2 are "
+        "needed (reduce k_chunk_size)",
+        fit_slots);
+    const uint32_t num_q_passes = dynamic_local_n ? tt::div_up(max_q_per_core, fit_slots) : passes_for(fit_slots);
     // Every working core holds base or base + 1 blocks (all hold one when there are fewer blocks than cores).
     const uint32_t min_q_per_working_core = std::max(1u, all_heads_num_q_chunks / num_cores);
     TT_FATAL(
@@ -1239,7 +1517,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         "SparseRingSDPA: several Q passes need more than one local head (a single head shares K over every core), got "
         "NH {}",
         NH);
-    const uint32_t pass_slots = tt::div_up(max_q_per_core, num_q_passes);
+    const uint32_t pass_slots = dynamic_local_n ? fit_slots : tt::div_up(max_q_per_core, num_q_passes);
     if (pooled_route) {
         pooled_bias_rows = 2;
         if (cb_bytes_for_slots(pass_slots, kv_cb_pages, pair_steps) > usable_l1) {
@@ -1264,10 +1542,11 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         }
     }
     const uint32_t balance_cap = std::min(sparse_balance::kMaxCoreUnits, num_q_passes * resident_slots);
-    TT_FATAL(!balance || balance_cap >= max_q_per_core, "SparseRingSDPA: unit tables smaller than a core's units");
+    TT_FATAL(
+        !call_balanced || balance_cap >= max_q_per_core, "SparseRingSDPA: unit tables smaller than a core's units");
     // Reader and compute split a core's Q blocks into num_q_passes passes and ASSERT each pass fits in
     // resident_slots. With load balancing a core can hold balance_cap units; otherwise max_q_per_core.
-    const uint32_t q_units_cap = balance ? balance_cap : max_q_per_core;
+    const uint32_t q_units_cap = call_balanced ? balance_cap : max_q_per_core;
     TT_FATAL(
         q_units_cap <= num_q_passes * resident_slots,
         "SparseRingSDPA: a core can be given {} Q blocks, which does not fit in {} passes of {} resident slots",
@@ -1343,7 +1622,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     const uint32_t cb_kv_pad_derived = inactive_cb;
     // All Q blocks' plan records go in one page per ring iteration, after the header and the shard slice
     // (mask_nb_pad words), when they fit in the page; otherwise each block gets its own page (plan_rec_base = 0).
-    const uint32_t plan_rec_words = tt::div_up(mask_nb, 32u) + 3;
+    const uint32_t plan_rec_words = tt::div_up(ct_mask_nb, 32u) + 3;
     const bool plan_fits_one_page =
         (plan_header_words + mask_nb_pad + resident_slots * plan_rec_words) * sizeof(uint32_t) <=
         plan_header_words * sizeof(uint32_t) + mask_row_bytes;
@@ -1392,47 +1671,23 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     auto* const out_buf = output_tensor.buffer();
 
     // K/V chains and multicast groups (ring_joint_kv_chains.hpp).
-    using ring_joint::ChainConfig;
-    using ring_joint::ChainSegment;
-    using ring_joint::CoreWork;
-    using ring_joint::HeadSegmentRef;
-    std::vector<CoreWork> core_work(num_cores);
-    std::vector<ChainConfig> head_chain_configs(use_head_chain ? num_cores : 0);       // MHA K/V or separate-V V
-    std::vector<ChainConfig> batch_chain_configs(k_uses_batch_chain ? num_cores : 0);  // Shared K for separate-V
-    std::vector<std::vector<HeadSegmentRef>> head_segments(use_head_chain ? NH : 0);
-
-    // Evenly distribute flat global Q blocks across cores
-    const uint32_t cores_doing_extra_work = all_heads_num_q_chunks % num_cores;
-    const uint32_t base_chunks_per_core = all_heads_num_q_chunks / num_cores;
-    uint32_t next_global_chunk = 0;
-    for (uint32_t i = 0; i < num_cores; ++i) {
-        CoreCoord core = {i % grid_size.x, i / grid_size.x};
-        uint32_t chunk_count = base_chunks_per_core + ((i < cores_doing_extra_work) ? 1 : 0);
-        if (next_global_chunk >= all_heads_num_q_chunks) {
-            chunk_count = 0;
-        } else if (chunk_count > all_heads_num_q_chunks - next_global_chunk) {
-            chunk_count = all_heads_num_q_chunks - next_global_chunk;
-        }
-
-        auto& work = core_work.at(i);
-        work.physical_core = mesh_device->worker_core_from_logical_core(core);
-        work.global_q_start = next_global_chunk;
-        work.global_q_count = chunk_count;
-        ring_joint::append_head_work(
-            core_work, head_segments, i, next_global_chunk, chunk_count, num_local_q_chunks, NH);
-
-        next_global_chunk += chunk_count;
-    }
-
-    if (k_uses_batch_chain) {
-        ring_joint::build_shared_k_chain(core_work, batch_chain_configs);
-    }
-    std::vector<uint32_t> k_chain_max_q(batch_chain_configs.size(), 0);  // per-core loop-padding count
-    std::string k_mcast_fallback_reason;
-    const bool k_mcast_enabled =
-        k_uses_batch_chain &&
-        ring_joint::build_shared_k_mcast(
-            core_work, batch_chain_configs, k_chain_max_q, grid_size, mesh_device, k_mcast_fallback_reason);
+    const SparseQWorkPlan q_plan = build_q_work_plan(
+        mesh_device,
+        grid_size,
+        B,
+        NH,
+        num_local_q_chunks,
+        use_head_chain,
+        k_uses_batch_chain,
+        group_mcast,
+        /*pad_group_args=*/dynamic_local_n);
+    const auto& core_work = q_plan.core_work;
+    const auto& head_chain_configs = q_plan.head_chain_configs;
+    const auto& batch_chain_configs = q_plan.batch_chain_configs;
+    const auto& k_chain_max_q = q_plan.k_chain_max_q;
+    const auto& group_args = q_plan.group_args;
+    const bool k_mcast_enabled = q_plan.k_mcast_enabled;
+    const std::string& k_mcast_fallback_reason = q_plan.k_mcast_fallback_reason;
 
     // The kernels read rotated_max_slots (the dense op's rotated Q split) as their LAST compile-time arg. Resident Q
     // blocks never change owner, so it is 0.
@@ -1442,28 +1697,6 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     }
     const std::array<size_t, 3> ct_arg_sizes_with_rotated_last = {
         reader_compile_time_args.size(), writer_compile_time_args.size(), compute_compile_time_args.size()};
-
-    // Build static MHA/shared-K V head chains.
-    if (use_head_chain) {
-        for (uint32_t head_id = 0; head_id < static_cast<uint32_t>(head_segments.size()); ++head_id) {
-            const auto& segs = head_segments[head_id];
-            if (segs.size() < 2) {
-                continue;
-            }
-            std::vector<ChainSegment> chain_segs;
-            chain_segs.reserve(segs.size());
-            for (const auto& seg : segs) {
-                chain_segs.emplace_back(
-                    seg.core_idx, core_work[seg.core_idx].head_work[seg.head_work_index].q_chunk_count);
-            }
-            // A core spanning two heads streams both into the same K/V CBs, so its CB pointer drifts from the chain's
-            // and a forward could overwrite an entry in use. Such cores read their own K/V: drop them from the tail.
-            while (!chain_segs.empty() && core_work[chain_segs.back().first].head_work.size() > 1) {
-                chain_segs.pop_back();
-            }
-            ring_joint::build_linear_chain(chain_segs, head_id, head_chain_configs, core_work);
-        }
-    }
 
     // The head chains are never multicast (group delivery below replaces that). Patch the shared-K multicast flag.
     {
@@ -1544,14 +1777,14 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         {"pair_steps", pair_steps ? 1u : 0u},
         {"kv_cb_pages", kv_cb_pages},
         // Words of per-shard kept-block bits in each plan page (block b: word b/32, bit b%32).
-        {"plan_block_words", tt::div_up(mask_nb, 32u)},
+        {"plan_block_words", tt::div_up(ct_mask_nb, 32u)},
         // Words of the plan page header, a multiple of 16 (see plan_header_words above).
         {"plan_header_words", plan_header_words},
         // Group delivery by multicast (see group_mcast above).
         {"group_mcast", group_mcast ? 1u : 0u},
         // The one-page plan's record base word (0 = a page per block); see plan_rec_base above.
         {"plan_rec_base", plan_rec_base},
-        {"mask_nb", mask_nb},
+        {"mask_nb", ct_mask_nb},
         {"mask_nb_pad", mask_nb_pad},
         {"mask_n_blocks_pad", mask_n_blocks_pad},
         {"mask_nqb_pad", mask_nqb_pad},
@@ -1581,11 +1814,17 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         {"balance_sem_costs", balance_sems.costs},
         {"balance_sem_outputs", balance_sems.outputs},
         {"cb_balance", balance ? cbs.balance : cbs.q_in},
-        {"q_perm_stride", q_perm_stride},
+        // dynamic_local_n: the call's stride is a common arg instead.
+        {"q_perm_stride", dynamic_local_n ? 1u : q_perm_stride},
+        {"dynamic_local_n", dynamic_local_n ? 1u : 0u},
     };
     for (auto* kernel : {&reader_kernel, &writer_kernel, &compute_kernel}) {
         kernel->named_compile_time_args = named_args;
     }
+    // The dynamic_local_n common args: after logical_n_tensor's address on the reader and writer, first on compute.
+    reader_kernel.named_compile_time_args.emplace_back("dynamic_args", kDynamicArgsDataflow);
+    writer_kernel.named_compile_time_args.emplace_back("dynamic_args", kDynamicArgsDataflow);
+    compute_kernel.named_compile_time_args.emplace_back("dynamic_args", kDynamicArgsCompute);
     reader_kernel.named_compile_time_args.emplace_back(
         "k_row_Wt", input_tensor_k.padded_shape()[3] / tt::constants::TILE_WIDTH);
     reader_kernel.named_compile_time_args.emplace_back(
@@ -1617,89 +1856,6 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
             const float v =
                 (len == 0 || len > block_tokens) ? kPooledBiasNeg : std::log(static_cast<float>(len)) / scale_value;
             pooled_bias_table[len / 2] |= f2bf(v) << (16 * (len % 2));
-        }
-    }
-
-    // Group delivery: per core [role, producer x, producer y, receivers, rectangles, (x0, y0, x1, y1, cores)...].
-    // A group is a head chain's members; the producer (first member in core order) reads every piece from DRAM and
-    // multicasts it to rectangles of consecutive NoC x on one row each, so no multicast lands outside the group.
-    constexpr uint32_t kGroupMaxRects = 8;
-    std::vector<std::vector<uint32_t>> group_args(num_cores, std::vector<uint32_t>{0u, 0u, 0u, 0u, 0u});
-    if (group_mcast) {
-        for (uint32_t h = 0; h < static_cast<uint32_t>(head_segments.size()); ++h) {
-            std::vector<uint32_t> members;
-            for (const auto& seg : head_segments[h]) {
-                const auto& cfg = head_chain_configs.at(seg.core_idx);
-                if (!cfg.participates || cfg.head != h ||
-                    std::find(members.begin(), members.end(), seg.core_idx) != members.end()) {
-                    continue;
-                }
-                TT_FATAL(
-                    core_work[seg.core_idx].head_work.size() == 1,
-                    "SparseRingSDPA group delivery: core {} of head {} spans two heads",
-                    seg.core_idx,
-                    h);
-                members.push_back(seg.core_idx);
-            }
-            if (members.size() < 2) {
-                continue;
-            }
-            const uint32_t producer = *std::min_element(members.begin(), members.end());
-            const CoreCoord prod_phys = core_work[producer].physical_core;
-            std::map<uint32_t, std::vector<uint32_t>> receiver_xs_by_row;
-            for (const uint32_t ci : members) {
-                if (ci != producer) {
-                    receiver_xs_by_row[core_work[ci].physical_core.y].push_back(core_work[ci].physical_core.x);
-                }
-            }
-            std::vector<std::array<uint32_t, 5>> rects;
-            for (auto& [y, xs] : receiver_xs_by_row) {
-                std::sort(xs.begin(), xs.end());
-                size_t run_start = 0;
-                for (size_t k = 1; k <= xs.size(); ++k) {
-                    if (k == xs.size() || xs[k] != xs[k - 1] + 1) {
-                        rects.push_back({xs[run_start], y, xs[k - 1], y, static_cast<uint32_t>(k - run_start)});
-                        run_start = k;
-                    }
-                }
-            }
-            TT_FATAL(
-                rects.size() <= kGroupMaxRects,
-                "SparseRingSDPA group delivery: head {} needs {} multicast rectangles (at most {})",
-                h,
-                rects.size(),
-                kGroupMaxRects);
-            const uint32_t n_receivers = static_cast<uint32_t>(members.size() - 1);
-            for (const uint32_t ci : members) {
-                auto& a = group_args[ci];
-                a = {
-                    ci == producer ? 1u : 2u,
-                    static_cast<uint32_t>(prod_phys.x),
-                    static_cast<uint32_t>(prod_phys.y),
-                    n_receivers,
-                    0u};
-                if (ci == producer) {
-                    a[4] = static_cast<uint32_t>(rects.size());
-                    for (const auto& r : rects) {
-                        a.insert(a.end(), r.begin(), r.end());
-                    }
-                }
-            }
-            log_debug(
-                tt::LogOp,
-                "SparseRingSDPA group: head {} producer core {} -> {} receivers in {} rectangles",
-                h,
-                producer,
-                n_receivers,
-                rects.size());
-        }
-        // The reader leaves the head chain's transfers out with group delivery (v_chain_moves): no member may be
-        // left outside a group.
-        for (uint32_t i = 0; i < num_cores; ++i) {
-            TT_FATAL(
-                !head_chain_configs[i].participates || group_args[i][0] != 0,
-                "SparseRingSDPA: head chain member core {} has no delivery group",
-                i);
         }
     }
 
@@ -1823,8 +1979,18 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         for (auto* kernel : {&reader_kernel, &writer_kernel}) {
             KernelDescriptor::RTArgList common_args;
             common_args.push_back(logical_n_buf);
+            if (dynamic_local_n) {
+                common_args.push_back(q_local_padded_Nt);
+                common_args.push_back(max_q_per_core);
+                common_args.push_back(call_balanced ? 1u : 0u);
+                common_args.push_back(q_perm_stride);
+            }
             kernel->emplace_common_runtime_args(common_args);
         }
+    }
+    if (dynamic_local_n) {
+        compute_kernel.emplace_common_runtime_args(
+            {q_local_padded_Nt, max_q_per_core, call_balanced ? 1u : 0u, q_perm_stride});
     }
 
     // Push the SDPA kernels into desc before invoking the all-gather helper so the helper appends its own kernels
@@ -1860,7 +2026,9 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         ring_balance.tables_read_addr = static_cast<uint32_t>(balance_res->tables_read->address());
         ring_balance.balance_core_noc = balance_core_noc;
         ring_balance.heads = NH;
-        ring_balance.q_blocks = num_local_q_chunks;
+        // A call without balancing swaps nothing: its writers read no partner entries.
+        ring_balance.q_blocks = call_balanced ? num_local_q_chunks : 0u;
+        ring_balance.max_q_blocks = balancing.q_blocks;
         ring_balance.q_row_tiles = q_local_padded_Nt;
         ring_balance.dht = DHt;
         ring_balance.vdht = vDHt;
@@ -1936,6 +2104,13 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
             {"balance_writer_flag", ring_balance.writer_flag_semaphore},
             {"balance_cb", kBalanceScratchCb},
         };
+        if (dynamic_local_n) {
+            balance_kernel.defines = {{"SPARSE_BALANCE_DYNAMIC", "1"}};
+            balance_kernel.named_compile_time_args.emplace_back("balance_max_bins", balancing.max_bins);
+            balance_kernel.named_compile_time_args.emplace_back("resident_slots", resident_slots);
+            balance_kernel.emplace_common_runtime_args(
+                {call_balanced ? 1u : 0u, num_local_q_chunks, q_local_padded_Nt / block_tiles, max_q_per_core});
+        }
         const uint32_t tensor_rank =
             rank_mapping.full_mesh
                 ? ttnn::ring_attention_all_gather::tensor_rank_from_transport_rank<
@@ -1969,10 +2144,170 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
             balance_args.push_back(static_cast<uint32_t>(w.y));
         }
         balance_kernel.emplace_runtime_args(balancing.core, balance_args);
+        TT_FATAL(desc.kernels.size() == kBalanceKernelIndex, "SparseRingSDPA: the balance kernel is not at its index");
         desc.kernels.push_back(std::move(balance_kernel));
     }
 
     return desc;
+}
+
+// dynamic_local_n cache hit: the words that follow the per-device rows (the Q split, its chains and delivery groups,
+// the kernels' row words, the gather's slab height) are rebuilt only when the rows differ from the ones the programs
+// last ran at (the memo is the reader's first dynamic common arg).
+void apply_dynamic_local_n_runtime_args(
+    std::unordered_map<ttnn::MeshCoordinateRange, Program>& programs,
+    const SparseRingSDPAParams& args,
+    const SparseRingSDPAInputs& tensor_args) {
+    const uint32_t n_local_tiles = tensor_args.input_q.logical_shape()[2] / tt::constants::TILE_HEIGHT;
+    if (programs.empty() ||
+        GetCommonRuntimeArgs(programs.begin()->second, kReaderKernelIndex)[kDynamicArgsDataflow] == n_local_tiles) {
+        return;
+    }
+    const auto& q_shape = tensor_args.input_q.logical_shape();
+    const uint32_t B = q_shape[0];
+    const uint32_t NH = q_shape[1];
+    const CoreCoord grid_size = args.program_config.compute_with_storage_grid_size;
+    const uint32_t num_cores = grid_size.x * grid_size.y;
+    const uint32_t num_local_q_chunks = tt::div_up(n_local_tiles, args.get_q_chunk_size() / tt::constants::TILE_HEIGHT);
+    const uint32_t max_q_per_core = tt::div_up(B * NH * num_local_q_chunks, num_cores);
+    // As the build: MHA, more than one head (validated), so head chains with group delivery and no shared-K chain.
+    const bool use_head_chain =
+        ring_joint::uses_v_head_chain(/*enable_kv_chains=*/true, /*gqa_grouped_kv=*/false, /*v_shares_k_buffer=*/false);
+    const bool k_uses_batch_chain =
+        ring_joint::uses_shared_k_batch_chain(/*gqa_grouped_kv=*/false, tensor_args.gathered_k.logical_shape()[1]);
+    TT_FATAL(!k_uses_batch_chain, "SparseRingSDPA dynamic_local_n cannot rebuild the shared-K chain");
+    const SparseQWorkPlan plan = build_q_work_plan(
+        tensor_args.input_q.device(),
+        grid_size,
+        B,
+        NH,
+        num_local_q_chunks,
+        use_head_chain,
+        k_uses_batch_chain,
+        /*group_mcast=*/use_head_chain,
+        /*pad_group_args=*/true);
+    const BalanceConfig balancing = make_balance_config(args, tensor_args);
+    const bool call_balanced = balances_call(balancing, NH, num_local_q_chunks);
+    const uint32_t q_perm_stride = q_perm_stride_for(num_local_q_chunks);
+
+    const auto write = [](RuntimeArgsData& core_args, uint32_t index, uint32_t value, const char* name) {
+        TT_FATAL(
+            index < core_args.size(),
+            "SparseRingSDPA dynamic_local_n: missing runtime arg {} at index {} ({} args)",
+            name,
+            index,
+            core_args.size());
+        core_args[index] = value;
+    };
+    const uint32_t reader_q_start = kReaderBaseBufferArgCount;
+    const uint32_t reader_head_chain = kReaderBaseBufferArgCount + kReaderQWorkArgCount;
+    std::vector<uint32_t> chain_args;
+    for (auto& [range, program] : programs) {
+        auto& reader_grid_args = GetRuntimeArgs(program, kReaderKernelIndex);
+        auto& writer_grid_args = GetRuntimeArgs(program, kWriterKernelIndex);
+        auto& compute_grid_args = GetRuntimeArgs(program, kComputeKernelIndex);
+        for (uint32_t i = 0; i < num_cores; ++i) {
+            const CoreCoord core = {i % grid_size.x, i / grid_size.x};
+            const auto& work = plan.core_work[i];
+            const uint32_t global_q_end = work.global_q_start + work.global_q_count;
+
+            auto& reader_args = reader_grid_args[core.x][core.y];
+            write(reader_args, reader_q_start, work.global_q_start, "reader.global_q_start");
+            write(reader_args, reader_q_start + 1, global_q_end, "reader.global_q_end");
+            if (use_head_chain) {
+                chain_args.clear();
+                plan.head_chain_configs[i].append_to_args(chain_args);
+                for (uint32_t w = 0; w < chain_args.size(); ++w) {
+                    write(reader_args, reader_head_chain + w, chain_args[w], "reader.head_chain");
+                }
+                // The delivery group's words close the reader's args.
+                const auto& group = plan.group_args[i];
+                TT_FATAL(
+                    reader_args.size() >= group.size(),
+                    "SparseRingSDPA dynamic_local_n: reader args too short for the delivery group");
+                const uint32_t group_base = static_cast<uint32_t>(reader_args.size() - group.size());
+                for (uint32_t w = 0; w < group.size(); ++w) {
+                    write(reader_args, group_base + w, group[w], "reader.group");
+                }
+            }
+
+            auto& writer_args = writer_grid_args[core.x][core.y];
+            write(writer_args, 1, work.global_q_start, "writer.global_q_start");
+            write(writer_args, 2, global_q_end, "writer.global_q_end");
+
+            auto& compute_args = compute_grid_args[core.x][core.y];
+            write(compute_args, 0, work.global_q_start, "compute.global_q_start");
+            write(compute_args, 1, global_q_end, "compute.global_q_end");
+        }
+
+        // The gather's per-input slab height and page count: words 1 and 6 of every worker's tensor descriptor.
+        const std::array<const Tensor*, 2> ag_inputs = {&tensor_args.input_k, &tensor_args.input_v};
+        const auto patch_slab_height = [&](uint32_t kernel_id, uint32_t header_count) {
+            for (auto& col_args : GetRuntimeArgs(program, kernel_id)) {
+                for (auto& core_args : col_args) {
+                    for (uint32_t in = 0; in < ag_inputs.size(); ++in) {
+                        const uint32_t Wt = ag_inputs[in]->padded_shape()[3] / tt::constants::TILE_WIDTH;
+                        const uint32_t base = header_count + in * ag_rt::kTensorDescriptorFieldCount;
+                        if (core_args.size() > base + ag_rt::kValidPagesFieldOffset) {  // skip cores without the kernel
+                            core_args[base + 1] = n_local_tiles;
+                            core_args[base + ag_rt::kValidPagesFieldOffset] = n_local_tiles * Wt;
+                        }
+                    }
+                }
+            }
+        };
+        patch_slab_height(kAllGatherReaderForwardKernelIndex, ag_rt::kReaderRuntimeArgHeaderCount);
+        patch_slab_height(kAllGatherWriterForwardKernelIndex, ag_rt::kWriterRuntimeArgHeaderCount);
+        patch_slab_height(kAllGatherReaderBackwardKernelIndex, ag_rt::kReaderRuntimeArgHeaderCount);
+        patch_slab_height(kAllGatherWriterBackwardKernelIndex, ag_rt::kWriterRuntimeArgHeaderCount);
+
+        for (const auto& [kernel_id, base] :
+             {std::pair{kReaderKernelIndex, kDynamicArgsDataflow},
+              std::pair{kWriterKernelIndex, kDynamicArgsDataflow},
+              std::pair{kComputeKernelIndex, kDynamicArgsCompute}}) {
+            auto& common = GetCommonRuntimeArgs(program, kernel_id);
+            TT_FATAL(
+                common.size() == base + 4,
+                "SparseRingSDPA dynamic_local_n: kernel {} has {} common args, expected {}",
+                kernel_id,
+                common.size(),
+                base + 4);
+            common[base] = n_local_tiles;
+            common[base + 1] = max_q_per_core;
+            common[base + 2] = call_balanced ? 1u : 0u;
+            common[base + 3] = q_perm_stride;
+        }
+
+        if (!balancing.on) {
+            continue;
+        }
+        auto& balance_common = GetCommonRuntimeArgs(program, kBalanceKernelIndex);
+        TT_FATAL(
+            balance_common.size() == 4,
+            "SparseRingSDPA dynamic_local_n: the balance kernel has {} common args, expected 4",
+            balance_common.size());
+        balance_common[0] = call_balanced ? 1u : 0u;
+        balance_common[1] = num_local_q_chunks;
+        balance_common[2] = n_local_tiles / args.block_tiles();
+        balance_common[3] = max_q_per_core;
+        if (!balancing.remote) {
+            continue;
+        }
+        // The gather writers' balance block: the call's Q blocks (none to swap without balancing) and Q tile rows.
+        const uint32_t ag_balance_base = ag_rt::writer_balance_args_base(ag_inputs.size());
+        for (const uint32_t kernel_id : {kAllGatherWriterForwardKernelIndex, kAllGatherWriterBackwardKernelIndex}) {
+            for (auto& col_args : GetRuntimeArgs(program, kernel_id)) {
+                for (auto& core_args : col_args) {
+                    if (core_args.size() > ag_balance_base + ttnn::ring_attention_all_gather::kBalanceWriterArgCount) {
+                        core_args[ag_balance_base + ttnn::ring_attention_all_gather::kBalanceWriterQBlocksArg] =
+                            call_balanced ? num_local_q_chunks : 0u;
+                        core_args[ag_balance_base + ttnn::ring_attention_all_gather::kBalanceWriterQRowTilesArg] =
+                            n_local_tiles;
+                    }
+                }
+            }
+        }
+    }
 }
 
 }  // namespace
@@ -2007,13 +2342,22 @@ tt::tt_metal::WorkloadDescriptor SparseRingSDPAProgramFactory::create_workload_d
             static_cast<uint32_t>(args.ring_size),
             sparse_balance::table_page_words(balancing.cores, balancing.cost_words, balancing.q_blocks));
         if (balancing.remote) {
+            // dynamic_local_n: Q and output rows of the largest balanced call; a call's rows use a prefix of each head.
+            const auto at_balanced_rows = [&](const tt::tt_metal::TensorSpec& spec) {
+                if (!args.dynamic_local_n) {
+                    return spec;
+                }
+                ttnn::Shape shape = spec.logical_shape();
+                shape[2] = balancing.q_blocks * args.block_tiles() * tt::constants::TILE_HEIGHT;
+                return tt::tt_metal::TensorSpec(shape, spec.tensor_layout());
+            };
             balance_res->partner = words(1, tt::round_up(balancing.q_blocks, 16u));
-            balance_res->import_q =
-                std::make_shared<Tensor>(create_device_tensor(tensor_args.input_q.tensor_spec(), mesh));
+            balance_res->import_q = std::make_shared<Tensor>(
+                create_device_tensor(at_balanced_rows(tensor_args.input_q.tensor_spec()), mesh));
             balance_res->import_mask =
                 std::make_shared<Tensor>(create_device_tensor(tensor_args.block_mask.tensor_spec(), mesh));
-            balance_res->export_out =
-                std::make_shared<Tensor>(create_device_tensor(output_tensors.at(0).tensor_spec(), mesh));
+            balance_res->export_out = std::make_shared<Tensor>(
+                create_device_tensor(at_balanced_rows(output_tensors.at(0).tensor_spec()), mesh));
             log_debug(
                 tt::LogOp,
                 "SparseRingSDPA: cross-device balancing buffers, {} B of DRAM per device for this program",
@@ -2104,6 +2448,9 @@ void SparseRingSDPAMeshWorkloadFactory::override_runtime_arguments(
         patch_semaphore_arg(kAllGatherWriterForwardKernelIndex, ag_dyn::kWriterSemaphoreArg, forward_sem_addr);
         patch_semaphore_arg(kAllGatherReaderBackwardKernelIndex, ag_dyn::kReaderSemaphoreArg, backward_sem_addr);
         patch_semaphore_arg(kAllGatherWriterBackwardKernelIndex, ag_dyn::kWriterSemaphoreArg, backward_sem_addr);
+    }
+    if (args.dynamic_local_n) {
+        apply_dynamic_local_n_runtime_args(cached_workload.workload.get_programs(), args, tensor_args);
     }
 }
 

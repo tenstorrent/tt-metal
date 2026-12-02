@@ -136,11 +136,11 @@ void kernel_main() {
     constexpr uint32_t Sk_chunk_t = get_compile_time_arg_val(6);
     static_assert(Sq_chunk_t == pooled_bias_gen::kBlockTiles, "one Q block (q chunk) per mask row");
     static_assert(Sk_chunk_t % pooled_bias_gen::kBlockTiles == 0, "a K/V piece holds whole blocks");
-    constexpr uint32_t q_local_padded_Nt = get_compile_time_arg_val(7);
-    constexpr uint32_t kv_local_padded_Nt = get_compile_time_arg_val(8);
+    constexpr uint32_t q_local_padded_Nt_ct = get_compile_time_arg_val(7);
+    constexpr uint32_t kv_local_padded_Nt_ct = get_compile_time_arg_val(8);
     // Slots 9-12 and 14 are the joint-token sizes (no joint tokens), 17-19 the subblock and causal flags.
-    constexpr uint32_t num_local_k_chunks = get_compile_time_arg_val(13);
-    constexpr uint32_t num_q_chunks = get_compile_time_arg_val(15);
+    constexpr uint32_t num_local_k_chunks_ct = get_compile_time_arg_val(13);
+    constexpr uint32_t num_q_chunks_ct = get_compile_time_arg_val(15);
     constexpr uint32_t ring_size = get_compile_time_arg_val(16);
     constexpr bool use_zigzag_balancing = get_compile_time_arg_val(20) == 1;
     constexpr bool chunked_enabled = get_compile_time_arg_val(21) == 1;
@@ -148,9 +148,23 @@ void kernel_main() {
     constexpr uint32_t chunk_size_t = get_compile_time_arg_val(23);
     constexpr uint32_t kv_stripe_split = get_named_compile_time_arg_val("kv_stripe_split");
     static_assert(
-        kv_stripe_split > 0 && q_local_padded_Nt % kv_stripe_split == 0, "Q slab must split into whole KV regions");
-    constexpr uint32_t kv_region_Nt = q_local_padded_Nt / kv_stripe_split;
-    static_assert(kv_region_Nt * ring_size == chunk_size_t, "chunk_size_t must span one KV region per ring rank");
+        kv_stripe_split > 0 && q_local_padded_Nt_ct % kv_stripe_split == 0, "Q slab must split into whole KV regions");
+    static_assert(
+        q_local_padded_Nt_ct / kv_stripe_split * ring_size == chunk_size_t,
+        "chunk_size_t must span one KV region per ring rank");
+    // dynamic_local_n: the row-derived compile-time slots hold the gathered capacity's values (bounds only); the
+    // call's per-device tiles, the busiest core's Q block count and whether load balancing runs for the call are the
+    // common args at dynamic_args, and Q and K/V share the rows.
+    constexpr bool dynamic_local_n = get_named_compile_time_arg_val("dynamic_local_n") == 1;
+    constexpr uint32_t dynamic_args = get_named_compile_time_arg_val("dynamic_args");
+    const uint32_t q_local_padded_Nt =
+        dynamic_local_n ? get_common_arg_val<uint32_t>(dynamic_args) : q_local_padded_Nt_ct;
+    const uint32_t kv_local_padded_Nt = dynamic_local_n ? q_local_padded_Nt : kv_local_padded_Nt_ct;
+    const uint32_t num_local_k_chunks =
+        dynamic_local_n ? (kv_local_padded_Nt + Sk_chunk_t - 1) / Sk_chunk_t : num_local_k_chunks_ct;
+    const uint32_t num_q_chunks = dynamic_local_n ? (q_local_padded_Nt + Sq_chunk_t - 1) / Sq_chunk_t : num_q_chunks_ct;
+    const uint32_t chunk_size_rt = q_local_padded_Nt * ring_size;
+    const uint32_t kv_region_Nt = q_local_padded_Nt / kv_stripe_split;
     // Slots 24, 25, 27-29 are KV-cache, KV-pad rotation, latent V, attention sink and sliding window (all off).
     constexpr uint32_t NHV = get_compile_time_arg_val(26);
     constexpr bool v_shares_k_buffer = false;
@@ -249,10 +263,15 @@ void kernel_main() {
     // Balance args: +0 core index, +1 cost table, +2 / +3 balance core NoC x / y, +4 / +5 import Q / mask (remote).
     constexpr bool balance = get_named_compile_time_arg_val("balance") == 1;
     constexpr bool balance_remote = get_named_compile_time_arg_val("balance_remote") == 1;
+    // A call without balancing keeps its static split; cb_balance is still handed to compute.
+    const bool balanced = balance && (!dynamic_local_n || get_common_arg_val<uint32_t>(dynamic_args + 2) != 0);
+    // The static split's Q permutation stride within each head (dynamic_local_n: the call's, a common arg).
+    const uint32_t q_perm_stride = dynamic_local_n ? get_common_arg_val<uint32_t>(dynamic_args + 3)
+                                                   : get_named_compile_time_arg_val("q_perm_stride");
     const uint32_t balance_base = sparse_args_base + 4;
     constexpr uint32_t kBalanceArgs = balance ? 6 : 0;
     const uint32_t pooled_bias_table_base = balance_base + kBalanceArgs;
-    constexpr uint32_t mask_nb = get_named_compile_time_arg_val("mask_nb");
+    constexpr uint32_t mask_nb_ct = get_named_compile_time_arg_val("mask_nb");
     constexpr uint32_t mask_nb_pad = get_named_compile_time_arg_val("mask_nb_pad");
     constexpr uint32_t mask_n_blocks_pad = get_named_compile_time_arg_val("mask_n_blocks_pad");
     constexpr uint32_t mask_nqb_pad = get_named_compile_time_arg_val("mask_nqb_pad");
@@ -266,7 +285,10 @@ void kernel_main() {
     constexpr bool pooled_route = get_named_compile_time_arg_val("pooled_route") == 1;
     // Words of per-shard kept-block bits in every plan record (block-form mask).
     constexpr uint32_t plan_block_words = get_named_compile_time_arg_val("plan_block_words");
-    static_assert(plan_block_words * 32 >= mask_nb, "block words cover the shard");
+    static_assert(plan_block_words * 32 >= mask_nb_ct, "block words cover the shard");
+    const uint32_t mask_nb =
+        dynamic_local_n ? (kv_local_padded_Nt + pooled_bias_gen::kBlockTiles - 1) / pooled_bias_gen::kBlockTiles
+                        : mask_nb_ct;
     constexpr uint32_t plan_header_bytes = get_named_compile_time_arg_val("plan_header_words") * sizeof(uint32_t);
     // Head group delivery: one producer per head group reads each piece from DRAM and multicasts it to every other
     // member (no forwarding). The head chain's membership and semaphores are reused: sender = the producer's credit
@@ -285,8 +307,12 @@ void kernel_main() {
     // factory gives every working core at least num_q_passes blocks). The first pass runs the ring with the
     // all-gather's arrival waits; later passes replay the same ring order over the gathered K/V without waits.
     constexpr uint32_t resident_slots = get_named_compile_time_arg_val("resident_slots");
-    constexpr uint32_t num_q_passes = get_named_compile_time_arg_val("num_q_passes");
-    static_assert(num_q_passes >= 1 && resident_slots >= 1 && resident_slots <= 32, "passes of 1..32 Q blocks");
+    constexpr uint32_t num_q_passes_ct = get_named_compile_time_arg_val("num_q_passes");
+    static_assert(num_q_passes_ct >= 1 && resident_slots >= 1 && resident_slots <= 32, "passes of 1..32 Q blocks");
+    // dynamic_local_n: every core takes the passes the call's busiest core needs (common arg: its Q block count).
+    const uint32_t num_q_passes =
+        dynamic_local_n ? (get_common_arg_val<uint32_t>(dynamic_args + 1) + resident_slots - 1) / resident_slots
+                        : num_q_passes_ct;
     static_assert(GROUPED_KV_SOURCE_COUNT == 1, "no grouped K/V sources");
     // Float16_b 32x32 bias tiles (pooled_bias_gen.hpp); the CB only exists with the pooled route.
     constexpr uint32_t pooled_bias_tile_bytes = pooled_route ? get_tile_size(cb_pooled_bias) : 2048u;
@@ -314,14 +340,7 @@ void kernel_main() {
     {
         CircularBuffer cb_plan(cb_sparse_plan);
         cb_plan.reserve_back(1);
-        const auto len = sparse_ring_length::read<
-            full_mesh_rank_mapping,
-            ring_size,
-            kv_local_padded_Nt,
-            Sk_chunk_t,
-            num_local_k_chunks,
-            chunk_size_t,
-            kv_region_Nt>(
+        const auto len = sparse_ring_length::read<full_mesh_rank_mapping, ring_size, Sk_chunk_t>(
             noc,
             logical_n_args,
             get_common_arg_val<uint32_t>(0),
@@ -329,7 +348,9 @@ void kernel_main() {
             fused_op_receiver.seq,
             mesh_rows,
             mesh_cols,
-            snake_orientation);
+            snake_orientation,
+            kv_local_padded_Nt,
+            num_local_k_chunks);
         logical_n_tokens = len.logical_n;
         logical_nt = len.logical_nt;
         active_ring_iter_mask = len.active_ring_iter_mask;
@@ -454,7 +475,7 @@ void kernel_main() {
     // Load balancing: publish this core's static unit costs, then wait for its unit table (units become positions).
     [[maybe_unused]] volatile tt_l1_ptr uint32_t* unit_table = nullptr;
     [[maybe_unused]] bool imports_ready = false;
-    if constexpr (balance) {
+    if (balanced) {
         constexpr uint32_t cost_words = get_named_compile_time_arg_val("balance_cost_words");
         // The plan pages are free before the first iteration: a mask row, then the costs (64-byte aligned).
         CircularBuffer cb_plan(cb_sparse_plan);
@@ -490,31 +511,34 @@ void kernel_main() {
             noc.async_atomic_barrier();
         }
         Semaphore<>(get_named_compile_time_arg_val("balance_sem_table")).wait_min(1);
+    }
+    if constexpr (balance) {
         CircularBuffer cb_table(get_named_compile_time_arg_val("cb_balance"));
         cb_table.reserve_back(1);
-        unit_table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_table.get_write_ptr());
-        invalidate_l1_cache();
-        global_q_start = 0;
-        global_q_end = unit_table[0];
+        if (balanced) {
+            unit_table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_table.get_write_ptr());
+            invalidate_l1_cache();
+            global_q_start = 0;
+            global_q_end = unit_table[0];
+        }
         cb_table.push_back(1);
     }
     const uint32_t q_per_core = global_q_end - global_q_start;
     const auto unit_at = [&](uint32_t k) -> uint32_t {
         if constexpr (balance) {
-            return sparse_balance::unit_of(unit_table[1 + k]);
-        } else {
-            // The factory's static permutation within each head (q_perm_stride; 1: identity).
-            constexpr uint32_t s = get_named_compile_time_arg_val("q_perm_stride");
-            if constexpr (s == 1) {
-                return k;
-            } else {
-                const uint32_t j = k % num_q_chunks;
-                return k - j + (j * s) % num_q_chunks;
+            if (balanced) {
+                return sparse_balance::unit_of(unit_table[1 + k]);
             }
         }
+        // The factory's static permutation within each head (q_perm_stride; 1: identity).
+        if (q_perm_stride == 1) {
+            return k;
+        }
+        const uint32_t j = k % num_q_chunks;
+        return k - j + (j * q_perm_stride) % num_q_chunks;
     };
     [[maybe_unused]] const auto swapped_in = [&](uint32_t k) -> bool {
-        return balance_remote && sparse_balance::is_imported(unit_table[1 + k]);
+        return balance_remote && balanced && sparse_balance::is_imported(unit_table[1 + k]);
     };
     // The ring order before any iteration, replayed by the passes after the first.
     const auto ring_seq_start = fused_op_receiver.seq;
@@ -603,7 +627,7 @@ void kernel_main() {
                         false,
                         q_barrier_threshold);
                 }
-                if constexpr (num_q_passes > 1) {
+                if constexpr (num_q_passes_ct > 1 || dynamic_local_n) {
                     // Fill cb_q_in to its capacity (resident_slots blocks) so compute pops it whole at the end of the
                     // pass and every pass's Q starts at the buffer's base: compute addresses Q block i at i blocks past
                     // the read pointer, which must not wrap.
@@ -654,7 +678,8 @@ void kernel_main() {
             };
             // Piece k is kept when any of its blocks is: the streaming / chain-union granularity.
             const auto piece_bits = [&](const uint32_t(&words)[kBlockWords], uint32_t& lo, uint32_t& hi) {
-                sparse_ring_bits::piece_bits<kBlockWords, num_local_k_chunks, kBlocksPerPiece>(words, mask_nb, lo, hi);
+                sparse_ring_bits::piece_bits<kBlockWords, num_local_k_chunks_ct, kBlocksPerPiece>(
+                    words, mask_nb, lo, hi);
             };
 #if defined(ARCH_WORMHOLE)
             uint32_t* const res_lo = reader_tables + 3 * kResMax;
@@ -983,12 +1008,15 @@ void kernel_main() {
                     for (uint32_t k = 0; k < num_local_k_chunks; ++k) {
                         // Compute uses kv_chunk_starts_before_logical_end<false, false, ...>: keep the two equal.
                         static_assert(!chunked_enabled, "the sparse op is not chunked");
-                        if (!chunked_kv_chunk_is_live<
-                                false,  // no KV-pad rotation
-                                chunked_enabled,
+                        if (!chunked_kv_chunk_is_live<false /* no KV-pad rotation */, chunked_enabled>(
+                                ring_id,
+                                k,
+                                Sk_chunk_t,
+                                logical_nt,
+                                logical_nt,
                                 kv_local_padded_Nt,
-                                chunk_size_t,
-                                kv_region_Nt>(ring_id, k, Sk_chunk_t, logical_nt, logical_nt)) {
+                                chunk_size_rt,
+                                kv_region_Nt)) {
                             continue;
                         }
                         for (uint32_t i0 = 0; i0 < n_res;) {

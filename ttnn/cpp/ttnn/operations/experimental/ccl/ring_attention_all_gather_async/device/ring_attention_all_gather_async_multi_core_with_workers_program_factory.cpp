@@ -1002,8 +1002,8 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     TT_FATAL(!has_slot_metadata || has_metadata, "slot metadata requires KV-extent metadata");
     const bool has_balance = balance != nullptr;
     TT_FATAL(
-        !has_balance || (fuse_op && !rank_mapping.full_mesh),
-        "Ring attention load balancing needs a fused consumer and an axis ring");
+        !has_balance || (fuse_op && !rank_mapping.full_mesh && !has_metadata),
+        "Ring attention load balancing needs a fused consumer, an axis ring and no KV-extent metadata");
     // Balance scratch: one head's Q or output pages of a row block, or a payload; then the partner page.
     const uint32_t balance_cb_index = tt::CB::c_in4;
     uint32_t balance_list_offset = 0;
@@ -1016,7 +1016,8 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
                  max_payload_size_bytes}),
             64u);
         balance_list_offset = data_bytes;
-        const uint32_t list_bytes = tt::round_up(config.q_blocks, 16u) * sizeof(uint32_t);
+        const uint32_t list_bytes =
+            tt::round_up(std::max(config.q_blocks, config.max_q_blocks), 16u) * sizeof(uint32_t);
         const CoreRangeSet writers = sender_forward_core_ranges.merge(sender_backward_core_ranges);
         desc.cbs.push_back(CBDescriptor{
             .total_size = data_bytes + list_bytes,

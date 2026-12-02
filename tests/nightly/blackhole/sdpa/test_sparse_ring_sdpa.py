@@ -53,6 +53,7 @@ CI_SUBSET = {
     "test_heads_differ",
     "test_balance[r1024k256-prefix-kept_only]",
     "test_balance_masks_per_call",
+    "test_dynamic_local_n_one_program[block_counts-one_pass-kept_only]",
 }
 
 
@@ -1310,6 +1311,8 @@ def test_runtime_len_one_program(runtime, geom, counts):
     logger.info(f"[{tag}] without the tensor: {dev.num_program_cache_entries() - start} new programs")
 
     t_len = case.length_tensor(lengths[0])
+    # An earlier test may have built the tensor's program for this shape (the length is not keyed).
+    dev.clear_program_cache()
     added = []
     for i, (n, mask) in enumerate(zip(lengths, masks)):
         case.geo = replace(base, logical_n=n)
@@ -1384,6 +1387,225 @@ def test_runtime_len_trace_replay(runtime):
                 f"[runtime_len trace] replay at logical_n {n} (captured at {lengths[0]}): bit-identical {same}, "
                 f"max |diff| {diff:.3e}"
             )
+            assert same, f"replay at logical_n {n}: max |diff| {diff:.3e}"
+    finally:
+        ttnn.release_trace(dev, trace_id)
+
+
+# Runtime rows (logical_n_tensor, the op's dynamic_local_n mode): the per-device rows are a runtime quantity. The
+# gathered buffers hold DYNAMIC_CAPACITY rows per device and every row count below shares its nb_pad (32), so one mask
+# layout serves the runtime-rows program and the per-shape one. (rows, logical_n): a ragged last block at the capacity,
+# a logical_n off a tile, and a short shard set.
+DYNAMIC_CAPACITY = Geometry(1184, 1184 * MESH_CONFIG.sp_size, 256)
+DYNAMIC_LENGTHS = [
+    (1184, 1184 * MESH_CONFIG.sp_size),
+    (640, 640 * MESH_CONFIG.sp_size),
+    (1024, 1024 * MESH_CONFIG.sp_size - 40),
+]
+
+
+def _dynamic_case(runtime):
+    """A case whose gathered buffers hold DYNAMIC_CAPACITY rows per device."""
+    case = Case(runtime, DYNAMIC_CAPACITY)
+    for rows, _ in DYNAMIC_LENGTHS:
+        assert Geometry(rows, 1, 256).nb_pad() == DYNAMIC_CAPACITY.nb_pad(), rows
+    return case
+
+
+@pytest.mark.parametrize("pooled", [False, True], ids=["kept_only", "pooled"])
+@pytest.mark.parametrize("passes", [1, 2], ids=["one_pass", "two_passes"])
+@pytest.mark.parametrize("counts", [False, True], ids=["geometric", "block_counts"])
+def test_dynamic_local_n_one_program(runtime, counts, passes, pooled):
+    """Runtime rows: several row counts of one gathered capacity run on ONE cached program, each bit-identical to the
+    program built at that row count (a cache miss there) and matching the reference; the difference to the per-shape
+    program without the tensor is logged (both balance load; their pass split can differ, which reorders the steps'
+    accumulation). two_passes: at most 2 Q blocks per core per pass, so the busiest core's pass count differs per row
+    count."""
+    case = _dynamic_case(runtime)
+    S, dev = case.S, runtime.mesh_device
+    q_blocks_per_pass = 2 if passes == 2 else None
+    t_len = case.length_tensor(DYNAMIC_LENGTHS[0][1])
+    tag = f"runtime rows {'block_counts' if counts else 'geometric'} {passes} pass(es) {_mode(pooled)}"
+
+    def run(i, tensor=True, **kwargs):
+        geo, q, k, v, mask, given = inputs[i]
+        case.geo = geo
+        ttnn.copy_host_to_device_tensor(case.length_tensor(geo.logical_n, on_device=False), t_len)
+        return case.run(
+            q,
+            k,
+            v,
+            mask,
+            want_dense=False,
+            pooled=pooled,
+            counts=given,
+            logical_n_tensor=t_len if tensor else None,
+            q_blocks_per_pass=q_blocks_per_pass,
+            **kwargs,
+        )
+
+    inputs = []
+    for rows, n in DYNAMIC_LENGTHS:
+        geo = Geometry(rows, n, DYNAMIC_CAPACITY.k_chunk)
+        given = vsa_counts(geo, S, grid=(8, 8, 16), prefix=(300,)) if counts else None
+        mask = make_mask(geo, S, case.H, density=0.2, seed=rows, keep_block0=not counts, counts=given)
+        case.geo = geo
+        inputs.append((geo, *case.inputs(rows), mask, given))
+    static = [run(i, tensor=False, want_ref=False)["sparse"] for i in range(len(inputs))]
+    fresh = []
+    for i in range(len(inputs)):
+        dev.clear_program_cache()
+        fresh.append(run(i, want_ref=False)["sparse"])
+
+    dev.clear_program_cache()
+    added = []
+    for i in [0, 1, 2, 1, 0]:
+        geo, _, _, _, mask, given = inputs[i]
+        before = dev.num_program_cache_entries()
+        r = run(i, host_logical_n=S * DYNAMIC_CAPACITY.rows)
+        added.append(dev.num_program_cache_entries() - before)
+        same = torch.equal(r["sparse"], fresh[i])
+        diff = (r["sparse"] - fresh[i]).abs().max().item()
+        static_diff = (r["sparse"] - static[i]).abs().max().item()
+        logger.info(
+            f"[{tag}] rows {geo.rows} logical_n {geo.logical_n}: new programs {added[-1]}, bit-identical to the "
+            f"program built at these rows {same} (max |diff| {diff:.3e}), max |diff| to the per-shape program "
+            f"without the tensor {static_diff:.3e}"
+        )
+        _check(f"{tag} rows {geo.rows}", r, _density(mask, geo, S, given), dense_min=None, ref_min=0.999)
+        assert same, f"rows {geo.rows}: differs from the program built at these rows, max |diff| {diff:.3e}"
+    assert added == [1, 0, 0, 0, 0], f"program cache entries added per call {added}: expected one program in all"
+
+
+def test_dynamic_local_n_balance(runtime):
+    """Runtime rows with dense prefix rows (the uneven load balancing evens out): several row counts on one cached
+    program, each matching the per-shape program without the tensor (the same balanced plan) and the reference."""
+    case = _dynamic_case(runtime)
+    S, dev = case.S, runtime.mesh_device
+    t_len = case.length_tensor(DYNAMIC_LENGTHS[0][1])
+    inputs = []
+    for rows, n in DYNAMIC_LENGTHS:
+        geo = Geometry(rows, n, DYNAMIC_CAPACITY.k_chunk)
+        mask = balance_mask(geo, S, case.H, kind="prefix", seed=rows, dense_blocks=4)
+        case.geo = geo
+        inputs.append((geo, *case.inputs(rows), mask))
+
+    def run(i, tensor=True, **kwargs):
+        geo, q, k, v, mask = inputs[i]
+        case.geo = geo
+        ttnn.copy_host_to_device_tensor(case.length_tensor(geo.logical_n, on_device=False), t_len)
+        return case.run(
+            q, k, v, mask, want_dense=False, pooled=False, logical_n_tensor=t_len if tensor else None, **kwargs
+        )
+
+    static = [run(i, tensor=False, want_ref=False)["sparse"] for i in range(len(inputs))]
+    dev.clear_program_cache()
+    added = []
+    for i in [0, 1, 2, 0]:
+        geo, *_, mask = inputs[i]
+        before = dev.num_program_cache_entries()
+        r = run(i, host_logical_n=S * DYNAMIC_CAPACITY.rows)
+        added.append(dev.num_program_cache_entries() - before)
+        diff = (r["sparse"] - static[i]).abs().max().item()
+        tag = f"runtime rows balance prefix rows {geo.rows}"
+        logger.info(f"[{tag}] max |diff| to the per-shape program without the tensor {diff:.3e}")
+        _check(tag, r, _density(mask, geo, S), dense_min=None, ref_min=0.999)
+        assert torch.equal(r["sparse"], static[i]), f"rows {geo.rows}: max |diff| to the per-shape program {diff:.3e}"
+    assert added == [1, 0, 0, 0], f"program cache entries added per call {added}: expected one program in all"
+
+
+@SLOW
+def test_dynamic_local_n_balance_bound(runtime):
+    """Runtime rows with a capacity past the balance kernel's bounds (7 heads per device: 332 Q blocks per head): a call
+    within them is balanced and a call beyond them keeps its static split, on one cached program, each bit-identical
+    to the per-shape program without the tensor (which balances the first and not the second). Production size:
+    checked against the device op only."""
+    capacity = Geometry(22528, 22528 * MESH_CONFIG.sp_size, 512)
+    case = Case(runtime, capacity, heads_per_device=7)
+    S, dev = case.S, runtime.mesh_device
+    lengths = [(22528, 22528 * S - 100), (20608, 20608 * S - 40)]
+    t_len = case.length_tensor(lengths[0][1])
+    inputs = []
+    for rows, n in lengths:
+        geo = Geometry(rows, n, capacity.k_chunk)
+        assert geo.nb_pad() == capacity.nb_pad(), rows
+        mask = balance_mask(geo, S, case.H, kind="prefix", seed=rows, dense_blocks=8)
+        case.geo = geo
+        inputs.append((geo, *case.inputs(rows), mask))
+
+    def run(i, tensor=True, **kwargs):
+        geo, q, k, v, mask = inputs[i]
+        case.geo = geo
+        ttnn.copy_host_to_device_tensor(case.length_tensor(geo.logical_n, on_device=False), t_len)
+        return case.run(
+            q,
+            k,
+            v,
+            mask,
+            want_dense=False,
+            want_ref=False,
+            pooled=False,
+            logical_n_tensor=t_len if tensor else None,
+            **kwargs,
+        )["sparse"]
+
+    static = [run(i, tensor=False) for i in range(len(inputs))]
+    dev.clear_program_cache()
+    added = []
+    for i in [0, 1, 0]:
+        before = dev.num_program_cache_entries()
+        out = run(i, host_logical_n=S * capacity.rows)
+        added.append(dev.num_program_cache_entries() - before)
+        diff = (out - static[i]).abs().max().item()
+        logger.info(
+            f"[runtime rows balance bound] rows {inputs[i][0].rows}: max |diff| to the per-shape program {diff:.3e}"
+        )
+        assert torch.isfinite(out).all()
+        assert torch.equal(out, static[i]), f"rows {inputs[i][0].rows}: max |diff| to the per-shape program {diff:.3e}"
+    assert added == [1, 0, 0], f"program cache entries added per call {added}: expected one program in all"
+
+
+def test_dynamic_local_n_trace_replay(runtime):
+    """Runtime rows: a trace captured at one row count below the capacity replays with the inputs and logical_n_tensor
+    rewritten in place, each replay bit-identical to the per-shape program without the tensor at that length. (The rows
+    themselves are fixed in a trace: its runtime args are recorded.)"""
+    case = _dynamic_case(runtime)
+    S, dev = case.S, runtime.mesh_device
+    rows = 1024
+    lengths = [S * rows, S * rows - 472, (S - 1) * rows - 40]
+    case.geo = Geometry(rows, lengths[0], DYNAMIC_CAPACITY.k_chunk)
+    q, k, v = case.inputs(47)
+    masks, refs = [], []
+    for n in lengths:
+        case.geo = geo = Geometry(rows, n, DYNAMIC_CAPACITY.k_chunk)
+        masks.append(make_mask(geo, S, case.H, density=0.2, seed=47))
+        refs.append(case.run(q, k, v, masks[-1], want_dense=False, want_ref=False, pooled=False)["sparse"])
+
+    tq, tk, tv = (case._upload(x, case.seq_dims) for x in (q, k, v))
+    mask_args = (case.dims(0, 1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+    t_mask = case._upload(masks[0], *mask_args)
+    t_len = case.length_tensor(lengths[0])
+
+    def call():
+        return case.call(tq, tk, tv, t_mask, logical_n=lengths[0], logical_n_tensor=t_len)
+
+    ttnn.deallocate(call())
+    ttnn.synchronize_device(dev)
+    trace_id = ttnn.begin_trace_capture(dev, cq_id=0)
+    out = call()
+    ttnn.end_trace_capture(dev, trace_id, cq_id=0)
+    ttnn.synchronize_device(dev)
+    try:
+        for i in [1, 2, 0, 2, 1]:
+            n = lengths[i]
+            ttnn.copy_host_to_device_tensor(case._upload(masks[i], *mask_args, on_device=False), t_mask)
+            ttnn.copy_host_to_device_tensor(case.length_tensor(n, on_device=False), t_len)
+            ttnn.execute_trace(dev, trace_id, cq_id=0, blocking=False)
+            ttnn.synchronize_device(dev)
+            got = ttnn.to_torch(out, mesh_composer=case.composer).float()[:, :, :n]
+            same = torch.equal(got, refs[i])
+            diff = (got - refs[i]).abs().max().item()
+            logger.info(f"[runtime rows trace] replay at logical_n {n}: bit-identical {same}, max |diff| {diff:.3e}")
             assert same, f"replay at logical_n {n}: max |diff| {diff:.3e}"
     finally:
         ttnn.release_trace(dev, trace_id)

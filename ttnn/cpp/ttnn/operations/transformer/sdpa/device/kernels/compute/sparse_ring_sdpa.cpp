@@ -35,10 +35,10 @@ void kernel_main() {
     static_assert(Sq_chunk_t == block_tiles, "one Q block (q chunk) per mask row");
     static_assert(Sk_chunk_t % block_tiles == 0, "a K/V piece holds whole blocks");
     constexpr uint32_t q_local_padded_Nt = get_compile_time_arg_val(5);
-    constexpr uint32_t kv_local_padded_Nt = get_compile_time_arg_val(6);
+    constexpr uint32_t kv_local_padded_Nt_ct = get_compile_time_arg_val(6);
     constexpr uint32_t logical_n_compile = get_compile_time_arg_val(7);
-    constexpr uint32_t num_local_k_chunks = get_compile_time_arg_val(12);
-    constexpr uint32_t num_q_chunks = get_compile_time_arg_val(14);
+    constexpr uint32_t num_local_k_chunks_ct = get_compile_time_arg_val(12);
+    constexpr uint32_t num_q_chunks_ct = get_compile_time_arg_val(14);
     constexpr uint32_t ring_size = get_compile_time_arg_val(15);
     constexpr uint32_t qk_subblock_w = get_compile_time_arg_val(17);
     constexpr uint32_t scale_fp32 = get_compile_time_arg_val(26);
@@ -55,12 +55,27 @@ void kernel_main() {
     constexpr uint32_t kv_region_Nt = q_local_padded_Nt;
     static_assert(kv_region_Nt * ring_size == chunk_size_t, "chunk_size_t must span one KV region per ring rank");
     static_assert(use_streaming_compute, "the resident step runs on the streaming compute path (fp32_dest_acc_en off)");
+    // dynamic_local_n: the row-derived compile-time slots hold the gathered capacity's values; the call's per-device
+    // tiles, the busiest core's Q block count and whether load balancing runs for the call are the common args at
+    // dynamic_args (Q and K/V share the rows).
+    constexpr bool dynamic_local_n = get_named_compile_time_arg_val("dynamic_local_n") == 1;
+    constexpr uint32_t dynamic_args = get_named_compile_time_arg_val("dynamic_args");
+    const uint32_t kv_local_padded_Nt =
+        dynamic_local_n ? get_common_arg_val<uint32_t>(dynamic_args) : kv_local_padded_Nt_ct;
+    const uint32_t num_local_k_chunks =
+        dynamic_local_n ? (kv_local_padded_Nt + Sk_chunk_t - 1) / Sk_chunk_t : num_local_k_chunks_ct;
+    const uint32_t num_q_chunks =
+        dynamic_local_n ? (kv_local_padded_Nt + Sq_chunk_t - 1) / Sq_chunk_t : num_q_chunks_ct;
 
-    // Padding of the last K chunk of a shard (local padded tail) and of the shard holding logical_n.
-    constexpr bool local_n_has_padding = kv_local_padded_Nt % Sk_chunk_t != 0;
+    // Padding of the last K chunk of a shard (local padded tail) and of the shard holding logical_n. Under
+    // dynamic_local_n the tail is masked whenever the call's rows leave one.
+    constexpr bool local_n_has_padding = dynamic_local_n || kv_local_padded_Nt_ct % Sk_chunk_t != 0;
     constexpr bool global_n_has_padding =
         logical_n_compile % (Sk_chunk_t * tt::constants::TILE_HEIGHT) != 0 || kLogicalNTensor;
-    constexpr uint32_t local_n_padded_tiles = local_n_has_padding ? Sk_chunk_t - (kv_local_padded_Nt % Sk_chunk_t) : 0;
+    constexpr uint32_t local_n_padded_tiles_ct =
+        kv_local_padded_Nt_ct % Sk_chunk_t != 0 ? Sk_chunk_t - (kv_local_padded_Nt_ct % Sk_chunk_t) : 0;
+    const uint32_t local_n_padded_tiles =
+        kv_local_padded_Nt % Sk_chunk_t != 0 ? Sk_chunk_t - (kv_local_padded_Nt % Sk_chunk_t) : 0;
 
     uint32_t argidx = 0;
     // With load balancing, replaced by positions in the core's unit table.
@@ -103,7 +118,10 @@ void kernel_main() {
     // Plan layout: one plan page per ring iteration (record base word), or 0 for a page per resident chunk. The
     // reader takes the same arg.
     constexpr uint32_t plan_rec_base = get_named_compile_time_arg_val("plan_rec_base");
-    constexpr uint32_t num_q_passes = get_named_compile_time_arg_val("num_q_passes");
+    constexpr uint32_t num_q_passes_ct = get_named_compile_time_arg_val("num_q_passes");
+    const uint32_t num_q_passes =
+        dynamic_local_n ? (get_common_arg_val<uint32_t>(dynamic_args + 1) + resident_slots - 1) / resident_slots
+                        : num_q_passes_ct;
     // Pair steps: one step over two consecutive pieces of a head (halves the per-step fixed cost); needs the K/V CB
     // depth to keep a pair from wrapping the CB end.
     constexpr bool pair_steps = get_named_compile_time_arg_val("pair_steps") == 1;
@@ -141,14 +159,17 @@ void kernel_main() {
 
     constexpr bool balance = get_named_compile_time_arg_val("balance") == 1;
     [[maybe_unused]] constexpr uint32_t cb_balance = get_named_compile_time_arg_val("cb_balance");
+    // Null when the call keeps its static split (dynamic_local_n calls beyond the balance bounds).
     [[maybe_unused]] const volatile uint32_t* unit_table = nullptr;
     if constexpr (balance) {
         CircularBuffer(cb_balance).wait_front(1);
-        unit_table = reinterpret_cast<const volatile uint32_t*>(ckernel::get_tile_address(cb_balance, 0));
-        invalidate_l1_cache();
-        global_q_start = 0;
-        global_q_end = unit_table[0];
-        ++unit_table;
+        if (!dynamic_local_n || get_common_arg_val<uint32_t>(dynamic_args + 2) != 0) {
+            unit_table = reinterpret_cast<const volatile uint32_t*>(ckernel::get_tile_address(cb_balance, 0));
+            invalidate_l1_cache();
+            global_q_start = 0;
+            global_q_end = unit_table[0];
+            ++unit_table;
+        }
     }
     const uint32_t q_per_core = global_q_end - global_q_start;
     // The K/V CBs' read position in entries, carried across ring iterations and passes (the CBs are never reset).
@@ -217,13 +238,13 @@ void kernel_main() {
                 cb_prev_out,
                 cb_out,
                 cb_sum_in,
-                kv_local_padded_Nt,
+                kv_local_padded_Nt_ct,
                 kv_region_Nt,
                 chunk_size_t,
                 vDHt,  // V CB row width in tiles (V is a separate tensor)
                 global_n_has_padding,
                 local_n_has_padding,
-                local_n_padded_tiles,
+                local_n_padded_tiles_ct,
                 cb_sparse_plan,
                 cb_pooled_bias,
                 pooled_chunks,
@@ -233,14 +254,15 @@ void kernel_main() {
                 plan_block_words,
                 plan_header_words,
                 plan_rec_base,
-                num_q_passes,
+                num_q_passes_ct,
                 pair_steps,
                 kv_cb_pages,
                 has_block_counts,
                 cb_key_bias,
                 key_bias_tiles,
                 cb_sum_identity,
-                balance>(
+                balance,
+                dynamic_local_n>(
                 pass_q_start,
                 pass_q_end,
                 num_q_chunks,
@@ -257,7 +279,9 @@ void kernel_main() {
                 is_last_ring_iter,
                 is_first_active_iter,
                 block_counts,
-                unit_table);
+                unit_table,
+                kv_local_padded_Nt,
+                local_n_padded_tiles);
         }
     }
     if constexpr (has_block_counts || kLogicalNTensor) {

@@ -39,9 +39,9 @@ void kernel_main() {
     constexpr uint32_t NH = get_compile_time_arg_val(1);
     constexpr uint32_t vDHt = get_compile_time_arg_val(3);
     constexpr uint32_t Sq_chunk_t = get_compile_time_arg_val(4);
-    constexpr uint32_t q_local_padded_Nt = get_compile_time_arg_val(6);
+    constexpr uint32_t q_local_padded_Nt_ct = get_compile_time_arg_val(6);
     constexpr uint32_t L = get_compile_time_arg_val(10);
-    constexpr uint32_t num_q_chunks = get_compile_time_arg_val(15);
+    constexpr uint32_t num_q_chunks_ct = get_compile_time_arg_val(15);
     constexpr uint32_t identity_scalar_packed = get_compile_time_arg_val(16);
     constexpr uint32_t ring_size = get_compile_time_arg_val(18);
     constexpr bool use_streaming_compute = get_compile_time_arg_val(21) == 1;
@@ -52,8 +52,16 @@ void kernel_main() {
     static_assert(kv_stripe_split == 1, "the sparse op does not split KV");
     static_assert(L == 0, "the sparse op has no joint tokens");
     static_assert(use_streaming_compute, "the sparse op runs the streaming compute");
-    constexpr uint32_t kv_region_Nt = q_local_padded_Nt / kv_stripe_split;
+    constexpr uint32_t kv_region_Nt = q_local_padded_Nt_ct / kv_stripe_split;
     static_assert(kv_region_Nt * ring_size == chunk_size_t, "chunk_size_t must span one KV region per ring rank");
+    // dynamic_local_n: the row-derived compile-time slots hold the gathered capacity's values; the call's per-device
+    // tiles, the busiest core's Q block count and whether load balancing runs for the call are the common args at
+    // dynamic_args.
+    constexpr bool dynamic_local_n = get_named_compile_time_arg_val("dynamic_local_n") == 1;
+    constexpr uint32_t dynamic_args = get_named_compile_time_arg_val("dynamic_args");
+    const uint32_t q_local_padded_Nt =
+        dynamic_local_n ? get_common_arg_val<uint32_t>(dynamic_args) : q_local_padded_Nt_ct;
+    const uint32_t num_q_chunks = dynamic_local_n ? (q_local_padded_Nt + Sq_chunk_t - 1) / Sq_chunk_t : num_q_chunks_ct;
 
     // Slots 28-37 hold scalars (32-35, the rank mapping, are read only with logical_n_tensor); the output accessor
     // starts at slot 38 and the CB block follows it.
@@ -84,6 +92,10 @@ void kernel_main() {
     // Load balancing (cross-device): [export buffer address, balance core NoC x, y].
     constexpr bool balance = get_named_compile_time_arg_val("balance") == 1;
     constexpr bool balance_remote = get_named_compile_time_arg_val("balance_remote") == 1;
+    const bool balanced = balance && (!dynamic_local_n || get_common_arg_val<uint32_t>(dynamic_args + 2) != 0);
+    // The reader's Q permutation stride (dynamic_local_n: the call's, a common arg).
+    const uint32_t q_perm_stride = dynamic_local_n ? get_common_arg_val<uint32_t>(dynamic_args + 3)
+                                                   : get_named_compile_time_arg_val("q_perm_stride");
     const uint32_t balance_base = argidx;
 
     constexpr uint32_t cb_identity_scale_in = get_compile_time_arg_val(cb_arg_offset + 5);
@@ -96,23 +108,14 @@ void kernel_main() {
 
 #if defined(SPARSE_LOGICAL_N_TENSOR)
     {
-        // cb_col_identity is free until generated below.
+        // cb_col_identity is free until generated below. K/V and Q have the same per-device rows (validated).
         constexpr uint32_t Sk_chunk_t = get_compile_time_arg_val(5);
-        constexpr uint32_t kv_local_padded_Nt = get_compile_time_arg_val(7);
-        constexpr uint32_t num_local_k_chunks = get_compile_time_arg_val(13);
         constexpr bool full_mesh_rank_mapping = get_compile_time_arg_val(32) == 1;
         constexpr auto snake_orientation =
             static_cast<ttnn::ccl::snake_ring::Orientation>(get_compile_time_arg_val(33));
         constexpr uint32_t mesh_rows = get_compile_time_arg_val(34);
         constexpr uint32_t mesh_cols = get_compile_time_arg_val(35);
-        active_ring_iter_mask = sparse_ring_length::read<
-                                    full_mesh_rank_mapping,
-                                    ring_size,
-                                    kv_local_padded_Nt,
-                                    Sk_chunk_t,
-                                    num_local_k_chunks,
-                                    chunk_size_t,
-                                    kv_region_Nt>(
+        active_ring_iter_mask = sparse_ring_length::read<full_mesh_rank_mapping, ring_size, Sk_chunk_t>(
                                     noc,
                                     logical_n_args,
                                     get_common_arg_val<uint32_t>(0),
@@ -120,14 +123,16 @@ void kernel_main() {
                                     fused_op_receiver.seq,
                                     mesh_rows,
                                     mesh_cols,
-                                    snake_orientation)
+                                    snake_orientation,
+                                    q_local_padded_Nt,
+                                    (q_local_padded_Nt + Sk_chunk_t - 1) / Sk_chunk_t)
                                     .active_ring_iter_mask;
     }
 #endif
 
     const auto out_writer = TensorAccessor(out_args, out_addr);
-    constexpr bool output_has_no_padding = q_local_padded_Nt % Sq_chunk_t == 0;
-    using StaticOutputTileShape = StaticTensorTileShape<B, NH, q_local_padded_Nt, vDHt>;
+    constexpr bool output_has_no_padding = !dynamic_local_n && q_local_padded_Nt_ct % Sq_chunk_t == 0;
+    using StaticOutputTileShape = StaticTensorTileShape<B, NH, q_local_padded_Nt_ct, vDHt>;
     using OutputTileShape = std::conditional_t<output_has_no_padding, StaticOutputTileShape, TensorTileShape>;
     const auto output_tile_logical = OutputTileShape(B, NH, q_local_padded_Nt, vDHt);
     const auto out_generator = PaddedAddrGenerator(out_writer, output_tile_logical);
@@ -166,7 +171,7 @@ void kernel_main() {
 
     // The core's unit table in cb_balance; the reader, not this kernel, pushes it to compute.
     [[maybe_unused]] volatile tt_l1_ptr uint32_t* unit_table = nullptr;
-    if constexpr (balance) {
+    if (balanced) {
         Semaphore<>(get_named_compile_time_arg_val("balance_sem_table")).wait_min(1);
         unit_table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
             CircularBuffer(get_named_compile_time_arg_val("cb_balance")).get_write_ptr());
@@ -177,7 +182,10 @@ void kernel_main() {
 
     // Passes split the core's Q blocks evenly (see the reader); each replays the ring order from the start (the
     // writer never waits on the all-gather, so a fresh copy of the receiver is enough).
-    constexpr uint32_t num_q_passes = get_named_compile_time_arg_val("num_q_passes");
+    constexpr uint32_t resident_slots = get_named_compile_time_arg_val("resident_slots");
+    const uint32_t num_q_passes =
+        dynamic_local_n ? (get_common_arg_val<uint32_t>(dynamic_args + 1) + resident_slots - 1) / resident_slots
+                        : get_named_compile_time_arg_val("num_q_passes");
     const uint32_t q_per_core = global_q_end - global_q_start;
     const RingSDPAOpReceiver receiver_start = fused_op_receiver;
     for (uint32_t q_pass = 0; q_pass < num_q_passes; ++q_pass) {
@@ -195,12 +203,11 @@ void kernel_main() {
             [[maybe_unused]] uint32_t n_exported = 0;
             for (uint32_t pos = pass_q_start; pos < pass_q_end; ++pos) {
                 // The reader's unit_at: the balance table, else the static permutation within each head.
-                constexpr uint32_t q_perm_stride = get_named_compile_time_arg_val("q_perm_stride");
-                const uint32_t q_flat = balance              ? sparse_balance::unit_of(unit_table[1 + pos])
+                const uint32_t q_flat = balanced             ? sparse_balance::unit_of(unit_table[1 + pos])
                                         : q_perm_stride == 1 ? pos
                                                              : pos - pos % num_q_chunks +
                                                                    (pos % num_q_chunks * q_perm_stride) % num_q_chunks;
-                const bool exported = balance_remote && sparse_balance::is_imported(unit_table[1 + pos]);
+                const bool exported = balance_remote && balanced && sparse_balance::is_imported(unit_table[1 + pos]);
                 n_exported += exported ? 1u : 0u;
                 const auto decoded_q = decompose_global_q_index(q_flat, num_q_chunks, NH, use_zigzag_balancing);
                 write_block_row_grouped_trid<output_has_no_padding>(
