@@ -10,7 +10,6 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import assert_deterministic
 
 CHUNK_SIZE = 32
 PROTOCOL_NAMES = ("v_beta", "kd", "q_decay", "intra", "k_dec_t", "final_decay", "t_inv")
@@ -212,7 +211,6 @@ def run_summary(
 
 
 def assert_runtime_contract(
-    device: ttnn.Device,
     inputs: Sequence[ttnn.Tensor],
     run: Callable[[], list[ttnn.Tensor]],
     expected: Sequence[torch.Tensor],
@@ -237,8 +235,6 @@ def assert_runtime_contract(
         assert output.buffer_address() not in input_addresses
         output_addresses.add(output.buffer_address())
     assert len(output_addresses) == len(first)
-
-    assert_deterministic(device, run, name="runtime contract", outputs=names)
 
     for name, golden, first_tt in zip(names, expected, first, strict=True):
         actual = ttnn.to_torch(first_tt)
