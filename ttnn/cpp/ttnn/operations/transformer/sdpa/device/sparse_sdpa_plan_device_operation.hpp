@@ -24,6 +24,8 @@ struct SparseSDPAPlanParams {
     uint32_t knee_pct = 60;
     uint32_t owner_cap = 127;
     uint32_t min_count = 2;
+    // 1: count every pick (exact); N > 1: every Nth pick, by NoC atomics (kernels/sparse_sdpa_plan_common.hpp)
+    uint32_t sample_stride = 1;
     tt::tt_metal::CoreRangeSet grid;  // one rectangle
 };
 
@@ -65,6 +67,7 @@ std::vector<Tensor> sparse_sdpa_plan(
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
     uint32_t knee_pct = 60,
     uint32_t owner_cap = 127,
-    uint32_t min_count = 2);
+    uint32_t min_count = 2,
+    uint32_t sample_stride = 1);
 
 }  // namespace ttnn::prim

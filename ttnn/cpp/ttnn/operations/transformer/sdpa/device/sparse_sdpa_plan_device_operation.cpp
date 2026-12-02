@@ -106,6 +106,7 @@ void SparseSDPAPlanOperation::validate_on_program_cache_miss(
     TT_FATAL(g.max_units * g.seg <= 0x10000, "sparse_sdpa_plan: too many picks per worker");
     TT_FATAL(attrs.kv_rows < (1u << 24) && g.nlkeys < 0x10000, "sparse_sdpa_plan: kv_rows {} too large", attrs.kv_rows);
     TT_FATAL(attrs.owner_cap < 128 && attrs.min_count >= 1, "sparse_sdpa_plan: owner_cap < 128, min_count >= 1");
+    TT_FATAL(attrs.sample_stride >= 1, "sparse_sdpa_plan: sample_stride >= 1");
 }
 
 void SparseSDPAPlanOperation::validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t& args) {
@@ -143,6 +144,7 @@ ttsl::hash::hash_t SparseSDPAPlanOperation::compute_program_hash(
         attrs.knee_pct,
         attrs.owner_cap,
         attrs.min_count,
+        attrs.sample_stride,
         attrs.grid,
         args.indices.logical_shape(),
         args.indices.memory_config().buffer_type());
@@ -192,7 +194,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAPlanOperation::ProgramFactory::create_
             static_cast<uint32_t>(idx_dram),
             g.spo,
             g.cnt_stride,
-            g.o_merged};
+            g.o_merged,
+            attrs.sample_stride};
     };
     const auto r0 = *attrs.grid.ranges().begin();
     const auto lo = device->worker_core_from_logical_core(r0.start_coord);
@@ -249,7 +252,8 @@ std::vector<Tensor> sparse_sdpa_plan(
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
     uint32_t knee_pct,
     uint32_t owner_cap,
-    uint32_t min_count) {
+    uint32_t min_count,
+    uint32_t sample_stride) {
     using Op = SparseSDPAPlanOperation;
     auto* device = indices.device();
     const auto full = device->compute_with_storage_grid_size();
@@ -257,7 +261,9 @@ std::vector<Tensor> sparse_sdpa_plan(
         tt::tt_metal::CoreRange(tt::tt_metal::CoreCoord(0, 0), tt::tt_metal::CoreCoord(full.x - 1, full.y - 1))));
     return ttnn::device_operation::launch<Op>(
         Op::operation_attributes_t{
-            .kv_rows = kv_rows, .knee_pct = knee_pct, .owner_cap = owner_cap, .min_count = min_count, .grid = grid},
+            .kv_rows = kv_rows, .knee_pct = knee_pct, .owner_cap = owner_cap, .min_count = min_count,
+            .sample_stride = sample_stride,
+            .grid = grid},
         Op::tensor_args_t{.indices = indices});
 }
 

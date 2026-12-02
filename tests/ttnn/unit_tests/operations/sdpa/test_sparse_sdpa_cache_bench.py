@@ -116,6 +116,7 @@ def test_sparse_sdpa_cache_bench(device):
                     pgrid,
                     knee_pct=int(os.environ.get("SDPA_PLAN_KNEE", "60")),
                     min_count=int(os.environ.get("SDPA_PLAN_MIN", "2")),
+                    sample_stride=int(os.environ.get("SDPA_PLAN_STRIDE", "1")),
                 )
                 print(f"BENCH_PLAN {case} {chip}")
             a = ttnn.to_torch(plan.indices).to(torch.int64) & 0xFFFFFFFF

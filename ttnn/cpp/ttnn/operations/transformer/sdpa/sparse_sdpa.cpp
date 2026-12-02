@@ -112,8 +112,10 @@ std::vector<ttnn::Tensor> sparse_sdpa_plan(
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
     uint32_t knee_pct,
     uint32_t owner_cap,
-    uint32_t min_count) {
-    return ttnn::prim::sparse_sdpa_plan(indices, kv_rows, sub_core_grids, knee_pct, owner_cap, min_count);
+    uint32_t min_count,
+    uint32_t sample_stride) {
+    return ttnn::prim::sparse_sdpa_plan(
+        indices, kv_rows, sub_core_grids, knee_pct, owner_cap, min_count, sample_stride);
 }
 
 }  // namespace ttnn::transformer

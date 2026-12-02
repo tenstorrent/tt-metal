@@ -144,7 +144,7 @@ _PLAN5 = __import__("os").environ.get("SPARSE_SDPA_PLAN5", "1") == "1"
 def cached_sparse_sdpa_plan(key: ttnn.Tensor, indices: ttnn.Tensor, kv_rows: int, grid: ttnn.CoreRangeSet, **kw):
     """sparse_sdpa_plan(indices, kv_rows, grid) once per (key, kv_rows): `key` names the indices (e.g. a dispatch
     plan's compact indices, of which `indices` may be a per-chip slice made per call)."""
-    k = (id(key), kv_rows)
+    k = (id(key), kv_rows, tuple(sorted(kw.items())))
     entry = _CACHE.get(k)
     if entry is not None and entry[0] is key and not _REBUILD:
         return entry[1]
@@ -186,12 +186,19 @@ def sparse_sdpa_plan5(
     knee_pct: int = 60,
     owner_cap: int = 127,
     min_count: int = 2,
+    sample_stride: int = 1,
 ) -> SparseSdpaPlan:
     """The plan from ttnn.transformer.sparse_sdpa_plan (five workers per core: both data movement RISCs and the three
-    TRISCs; a C++ device op with program caching). With plan5 SAMPLE_STRIDE > 1 (kernels/sparse_sdpa_plan_common.hpp)
-    the kernels count every SAMPLE_STRIDE-th pick only; pass knee_pct=90, min_count=1 then (LOG "planx")."""
+    TRISCs; a C++ device op with program caching). sample_stride > 1 counts every sample_stride-th pick only
+    (kernels/sparse_sdpa_plan_common.hpp); pass knee_pct=90, min_count=1 with it (LOG "planx")."""
     plan_idx, staged_rows = ttnn.transformer.sparse_sdpa_plan(
-        indices, kv_rows, sub_core_grids=grid, knee_pct=knee_pct, owner_cap=owner_cap, min_count=min_count
+        indices,
+        kv_rows,
+        sub_core_grids=grid,
+        knee_pct=knee_pct,
+        owner_cap=owner_cap,
+        min_count=min_count,
+        sample_stride=sample_stride,
     )
     return SparseSdpaPlan(plan_idx, staged_rows)
 

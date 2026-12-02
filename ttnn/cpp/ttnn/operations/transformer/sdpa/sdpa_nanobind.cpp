@@ -536,6 +536,8 @@ void bind_sdpa(nb::module_& mod) {
             knee_pct (int): each owner stages rows until they cover this % of its picks. Default 60.
             owner_cap (int): rows an owner stages at most (< 128). Default 127.
             min_count (int): rows picked fewer times stay in DRAM. Default 2.
+            sample_stride (int): 1 counts every pick; N > 1 counts every Nth pick (cheaper, misranks rows when the
+                slots run out; use knee_pct 90, min_count 1). Default 1.
         )doc",
         &ttnn::transformer::sparse_sdpa_plan,
         nb::arg("indices").noconvert(),
@@ -544,7 +546,8 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("sub_core_grids") = nb::none(),
         nb::arg("knee_pct") = 60,
         nb::arg("owner_cap") = 127,
-        nb::arg("min_count") = 2);
+        nb::arg("min_count") = 2,
+        nb::arg("sample_stride") = 1);
 
     ttnn::bind_function<"sparse_sdpa_msa", "ttnn.transformer.">(
         mod,

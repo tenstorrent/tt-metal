@@ -59,9 +59,9 @@ constexpr uint32_t NWK = 5;  // workers per core
 // multicasts all tables with GO 3 (in the bins..reply regions, unused in this mode), and every worker looks its own
 // picks up (apply_lookup) instead of the owners replying per pick. Counts stay below 256: a row has at most one pick
 // per token. Measured (LOG "planx"): 56-65 us instead of 120-125 on 120 cores, but sampled counts misrank rows where
-// the slots run out (GLM-5.3 L42 512K chips 0/1/30: 0.44 of the picks staged vs 0.57), so 1 (exact counts) stays the
-// default; with SAMPLE_STRIDE 8 use knee_pct 90, min_count 1.
-constexpr uint32_t SAMPLE_STRIDE = 1;
+// the slots run out (GLM-5.3 L42 512K chips 0/1/30: 0.44 of the picks staged vs 0.57), so the host picks it per call
+// (mla.py); with SAMPLE_STRIDE 8 use knee_pct 90, min_count 1.
+constexpr uint32_t SAMPLE_STRIDE = get_compile_time_arg_val(26);
 constexpr bool ATOMIC_COUNTS = SAMPLE_STRIDE > 1;
 constexpr uint32_t GO_OWN = ATOMIC_COUNTS ? 2 : 1;    // GO that starts own()
 constexpr uint32_t GO_APPLY = ATOMIC_COUNTS ? 3 : 2;  // GO that starts apply()

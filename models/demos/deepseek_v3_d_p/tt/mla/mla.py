@@ -46,11 +46,32 @@ from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_du
 # Axis 0 is N/S (mesh rows), axis 1 is E/W (mesh cols) -- the same convention high_bw_all_gather uses.
 
 
-# Exact KV staging of the shared layers through a reused sparse_sdpa_plan (see _sparse_mla).
-# 1: the first layer that needs a plan makes it (full grid, before its attention); 2: the full layer makes it beside its
+# Row-exact KV staging of the shared layers through a sparse_sdpa_plan made by the first layer of a group and reused by
+# the others (see _sparse_mla). SPARSE_SDPA_EXACT_PLAN: "auto" (default) picks per call by context length (the rows up
+# to the chunk's end): block staging alone below _PLAN_SAMPLED_MIN, the sampled plan (every 8th pick counted) below
+# _PLAN_EXACT_MIN, the exact plan above (LOG "planx": the sampled plan misranks rows once the slots run out; with
+# these thresholds every measured GLM-5.3 shared case, L58/L42 at 64K-512K, is at or below block staging); "0"
+# block staging only; "1" exact plan; "sampled" sampled plan; "2" the full layer makes the exact plan beside its
 # attention on the dispatch grid (measured slower: the plan on 36 cores outlasts the attention).
-_EXACT_PLAN_MODE = int(os.environ.get("SPARSE_SDPA_EXACT_PLAN", "0"))
-_EXACT_PLAN = _EXACT_PLAN_MODE > 0
+_EXACT_PLAN_ENV = os.environ.get("SPARSE_SDPA_EXACT_PLAN", "auto")
+_EXACT_PLAN_MODE = 2 if _EXACT_PLAN_ENV == "2" else 0
+_EXACT_PLAN = _EXACT_PLAN_ENV != "0"
+_PLAN_SAMPLED_MIN = int(os.environ.get("SPARSE_SDPA_PLAN_SAMPLED_MIN", str(48 * 1024)))
+_PLAN_EXACT_MIN = int(os.environ.get("SPARSE_SDPA_PLAN_EXACT_MIN", str(384 * 1024)))
+_PLAN_EXACT = dict(knee_pct=60, min_count=2, sample_stride=1)
+_PLAN_SAMPLED = dict(knee_pct=90, min_count=1, sample_stride=8)
+
+
+def _staging_plan_kwargs(context_rows):
+    """sparse_sdpa_plan kwargs for a shared layer's attention over `context_rows` rows, or None for block staging."""
+    if _EXACT_PLAN_ENV in ("1", "2"):
+        return _PLAN_EXACT
+    if _EXACT_PLAN_ENV == "sampled":
+        return _PLAN_SAMPLED
+    if _EXACT_PLAN_ENV != "auto" or context_rows is None or context_rows < _PLAN_SAMPLED_MIN:
+        return None
+    return _PLAN_SAMPLED if context_rows < _PLAN_EXACT_MIN else _PLAN_EXACT
+
 
 class ttMLA:
     MLA_WEIGHT_NAMES = [
@@ -2568,6 +2589,8 @@ class ttMLA:
                 metadata=metadata,
             ),
             compact=True,
+            # this chunk's end: the cache rows its picks can reach (host value, also on the traced path)
+            context_rows=(kv_actual_isl or 0) + seq_len_local * self.sp_factor,
         )
 
     def _sparse_dispatch_slot_kwargs(self, storage, cache_batch_idx, metadata):
@@ -2775,6 +2798,7 @@ class ttMLA:
         seq_len_local,
         compact=False,
         prefetch=None,
+        context_rows=None,
     ):
         """Consume joined/finalized branch outputs on the restored default full-grid manager."""
         # Sparse attention runs over latent V; project to v_head_dim afterwards. The prefix is already
@@ -2787,6 +2811,7 @@ class ttMLA:
             cache_batch_idx=None,
             compact=compact,
             prefetch=prefetch,
+            context_rows=context_rows,
         )
         # NOT deallocated: the full-mesh gather writes the model-owned persistent scratch, and freeing
         # that would take the buffer away from every later chunk and layer. (high_bw_all_gather returns a
@@ -3080,6 +3105,7 @@ class ttMLA:
         cache_batch_idx: Optional[int] = None,
         compact: bool = False,
         prefetch=None,
+        context_rows: Optional[int] = None,
     ) -> ttnn.Tensor:
         """Absorbed MQA over the top-k selected latents (FlashMLA sparse contract: no causal mask —
         ``indices`` already encode it via the 0xFFFFFFFF sentinel). Invoked SPMD on the SP×TP mesh:
@@ -3170,14 +3196,16 @@ class ttMLA:
             if self._early_q_reshard
             else ttnn.DRAM_MEMORY_CONFIG
         )
-        # Exact KV staging (SPARSE_SDPA_EXACT_PLAN=1): a sparse_sdpa_plan of the compact indices, made once and reused
+        # Row-exact KV staging (_staging_plan_kwargs): a sparse_sdpa_plan of the compact indices, made once and reused
         # by every layer that shares them (the shared layers of one dispatch plan); the attention then only copies the
         # planned rows of its own KV into L1.
         staged = {}
         attn_idx = idx
+        plan_kw = _staging_plan_kwargs(context_rows) if compact and _EXACT_PLAN else None
+        if plan_kw is not None and os.environ.get("SPARSE_SDPA_PLAN_DEBUG") == "1":
+            print(f"SPARSE_SDPA_PLAN_DEBUG layer {self.layer_idx} context_rows={context_rows} plan={plan_kw}")
         if (
-            compact
-            and _EXACT_PLAN
+            plan_kw is not None
             and idx is indices
             and kvpe.format == MlaKvCacheFormat.SCALED_FP8
             and cache_batch_idx is None
@@ -3186,7 +3214,7 @@ class ttMLA:
             # them, so one plan (keyed on that bound, not on the buffer's rows) serves every shared layer of the
             # dispatch plan.
             kv_rows = min(kvpe.storage.shape[2], self._dispatch_geometry["distinct_rows"])
-            exact = cached_sparse_sdpa_plan(indices, idx, kv_rows, sparse_sdpa_plan_grid(self.mesh_device))
+            exact = cached_sparse_sdpa_plan(indices, idx, kv_rows, sparse_sdpa_plan_grid(self.mesh_device), **plan_kw)
             attn_idx = exact.indices
             staged = {"staged_rows": exact.staged_rows}
         attention = lambda: ttnn.transformer.sparse_sdpa(
