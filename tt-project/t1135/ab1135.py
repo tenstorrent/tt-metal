@@ -328,8 +328,9 @@ def after_forward(module, args, kwargs, output):
             "va": output[1].detach().float().clone(),
             "seconds": seconds,
         },
-        out / f"forward{i:02d}.pt",
+        out / f".forward{i:02d}.pt.tmp",
     )
+    os.replace(out / f".forward{i:02d}.pt.tmp", out / f"forward{i:02d}.pt")  # a stop during the save leaves no half file
     say(f"forward {i + 1}: {seconds / 60:.2f} min; timesteps {None if timestep is None else timestep.tolist()}; "
         f"x {tuple(kwargs['hidden_states'].shape)} std {float(kwargs['hidden_states'].float().std()):.4f}")
     progress(stage="forward", index=i + 1, seconds=round(seconds, 1))

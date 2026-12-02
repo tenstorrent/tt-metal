@@ -37,28 +37,42 @@ tail -n 1 "$D/hash-hyperflow.jsonl" 2>/dev/null | grep -q '"summary": true' && [
     || { say "our loader's weights are not complete ($n of 312 files)"; exit 4; }
 mkdir -p "$B" "$A"
 if [ ! -e "$B/DONE" ]; then
-    until_true 10800 "170 GB of free memory" mem_free || exit 5
-    say "arm B $CELL starts"
     cd "$B" || exit 6
-    env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN nice -n 19 taskset -c 56-59 "$R/venv-ref/bin/python" -I "$T/ab1135.py" r1 \
-        --out "$B" --prompt-file "$PROMPT" --hyperflow-src "$R/src-gh-hyperflow/repo/src" --weights "$HF" \
-        --num-frames 124 --seed "$SEED" --threads 4 "${IMAGE[@]}" --ours-dir "$D/ours-hyperflow" --pair "$PAIR" --name b &
-    pid=$!
-    told=
-    while kill -0 "$pid" 2>/dev/null; do
-        if [ -z "$told" ]; then  # the first number the minute it exists: forward 1 has the same input in both arms
-            row=$(grep '"stage": "pair", "index": 1,' "$B/progress.jsonl" 2>/dev/null | tail -n 1)
-            [ -n "$row" ] && { told=1; note "A/B $CELL forward 1 (same input in both arms; ours = our loader's rounded weights, against the authors' side branch): $row; clip of arm B about 3 h after its start; rows in $B/progress.jsonl"; }
+    told=; try=0
+    grep -q '"stage": "pair", "index": 1,' "$B/progress.jsonl" 2>/dev/null && told=1  # an earlier start sent it
+    # The arm is the lowest-priority load on the host. It gives way before memory runs out for the other runs, the
+    # kernel stops it first if memory runs out anyway (choom), and it starts again once memory is free: a new start
+    # reads its finished forwards back.
+    while [ ! -e "$B/DONE" ]; do
+        try=$((try + 1))
+        [ "$try" -le 6 ] || { say "arm B was stopped for memory 6 times: giving up"; exit 12; }
+        until_true 10800 "170 GB of free memory" mem_free || exit 5
+        say "arm B $CELL starts (start $try)"
+        env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN choom -n 1000 -- nice -n 19 taskset -c 56-59 "$R/venv-ref/bin/python" -I "$T/ab1135.py" r1 \
+            --out "$B" --prompt-file "$PROMPT" --hyperflow-src "$R/src-gh-hyperflow/repo/src" --weights "$HF" \
+            --num-frames 124 --seed "$SEED" --threads 4 "${IMAGE[@]}" --ours-dir "$D/ours-hyperflow" --pair "$PAIR" --name b &
+        pid=$!
+        gave=; peak=0
+        while kill -0 "$pid" 2>/dev/null; do
+            if [ -z "$told" ]; then  # the first number the minute it exists: forward 1 has the same input in both arms
+                row=$(grep '"stage": "pair", "index": 1,' "$B/progress.jsonl" 2>/dev/null | tail -n 1)
+                [ -n "$row" ] && { told=1; note "A/B $CELL forward 1 (same input in both arms; ours = our loader's rounded weights, against the authors' side branch): $row; clip of arm B about 3 h after its start; rows in $B/progress.jsonl"; }
+            fi
+            now=$(awk '/VmHWM/ {print int($2 / 1048576)}' "/proc/$pid/status" 2>/dev/null)
+            [ -n "$now" ] && peak=$now
+            if [ "$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)" -lt 30 ]; then
+                say "host memory under 30 GB: arm B gives way to the other runs"; gave=1; kill "$pid"; break
+            fi
+            sleep 5
+        done
+        wait "$pid"; rc=$?
+        say "arm B start $try ended rc=$rc, its peak memory $peak GB"
+        [ "$rc" = 0 ] && [ -e "$B/DONE" ] && break
+        if [ -n "$gave" ] || [ "$rc" = 137 ]; then  # 137: the kernel stopped it for memory
+            say "arm B was stopped for memory; it starts again once 170 GB is free"; sleep 120; continue
         fi
-        # this arm is the lowest-priority load on the host: it gives way before memory runs out for the other runs
-        # (a rerun reads its finished forwards back)
-        if [ "$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)" -lt 8 ]; then
-            say "host memory under 8 GB: arm B stopped to protect the other runs"; kill "$pid"; wait "$pid"; exit 11
-        fi
-        sleep 20
+        say "arm B failed rc=$rc"; tail -n 5 "$B/run.log"; exit 7
     done
-    wait "$pid"; rc=$?
-    [ "$rc" = 0 ] && [ -e "$B/DONE" ] || { say "arm B failed rc=$rc"; tail -n 5 "$B/run.log"; exit 7; }
 fi
 say "arm B $CELL done"
 until_true 14400 "$PAIR/DONE" test -e "$PAIR/DONE" || exit 8

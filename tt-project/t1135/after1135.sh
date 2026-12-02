@@ -1,11 +1,14 @@
 #!/bin/bash
-# Task 1135: after1135.sh <rc file> <command...>: start the command once the rc file of the job before it exists
-# (whatever its exit code), so only one heavy process of this task runs at a time.
+# Task 1135: after1135.sh <file>[:<file>...] <command...>: start the command once one of the files exists (the rc file
+# of the job before it, whatever its exit code, or that job's DONE mark), so only one heavy process of this task runs
+# at a time.
 set -u
-RC=${1:?rc file}; shift
+FILES=${1:?file[:file...]}; shift
+IFS=: read -r -a files <<< "$FILES"
+any() { local f; for f in "${files[@]}"; do [ -e "$f" ] && return 0; done; return 1; }
 end=$(( $(date +%s) + 36000 ))
-until [ -e "$RC" ]; do
-    [ "$(date +%s)" -lt "$end" ] || { echo "gave up waiting for $RC"; exit 3; }
+until any; do
+    [ "$(date +%s)" -lt "$end" ] || { echo "gave up waiting for $FILES"; exit 3; }
     sleep 30
 done
 exec "$@"
