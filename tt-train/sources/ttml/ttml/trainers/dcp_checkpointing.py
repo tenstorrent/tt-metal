@@ -1,0 +1,122 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Resumable ``SFTTrainer`` checkpoints with ``ttml.distributed_checkpointing``.
+
+``DcpCheckpointing`` is a ``checkpoint_saver`` / ``checkpoint_loader`` pair. Each save is a dcp step directory
+(``<checkpoint_dir>/<prefix>_step_<N>``) holding the model, the optimizer state, the dataloader's position and every
+random generator, so a run resumes where it stopped, on the mesh it was saved on or another one (see the
+``ttml.distributed_checkpointing`` docstring for the few layouts that reshard only between equal sizes). The header
+records the step, the tt-metal version that wrote it and whatever the caller adds (the run's config, the model's).
+
+    io = DcpCheckpointing(header={"model_config": ...}, trainable_only=True, keep_last=2)
+    trainer = SFTTrainer(..., checkpoint_saver=io.saver, checkpoint_loader=io.loader)
+    if (latest := io.latest(config.checkpoint_dir, config.checkpoint_prefix)) is not None:
+        trainer.load_checkpoint(latest)
+
+With ``trainable_only`` a run saves only the parameters that take a gradient, with their optimizer state: a LoRA run
+writes its adapters, not the frozen base it loads from elsewhere at every start.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+from dataclasses import dataclass, field
+from typing import Any
+
+import ttml.distributed_checkpointing as dcp
+
+
+def tt_metal_version() -> str:
+    """The version of the tt-metal (ttnn) build in use, with its git hash, or ``"unknown"``."""
+    try:
+        from importlib.metadata import version
+
+        return version("ttnn")
+    except Exception:  # noqa: BLE001 -- an uninstalled build still trains
+        return "unknown"
+
+
+def _stateful(loader: Any) -> Any:
+    """*loader* when dcp can save its position, else None (a plain list, say)."""
+    return loader if hasattr(loader, "get_state_dict") and hasattr(loader, "set_state_dict") else None
+
+
+@dataclass
+class DcpCheckpointing:
+    """Save and resume ``SFTTrainer`` runs with dcp. Pass ``saver`` and ``loader`` to the trainer.
+
+    Attributes:
+        header: JSON-encodable fields every checkpoint's header carries, next to ``step`` and ``tt_metal_version``.
+        trainable_only: Save and load only the parameters that require a gradient (dcp's ``trainable_only``).
+        keep_last: Keep the newest this many checkpoints of the run and delete older ones; None keeps all.
+    """
+
+    header: dict = field(default_factory=dict)
+    trainable_only: bool = False
+    keep_last: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.keep_last is not None and self.keep_last < 1:
+            raise ValueError(f"keep_last must be at least 1 (or None to keep every checkpoint), got {self.keep_last}")
+
+    def directory(self, trainer: Any) -> str:
+        """Where the trainer's checkpoint of its current step goes."""
+        return os.path.join(
+            trainer.config.checkpoint_dir, dcp.step_dir_name(trainer.step, trainer.config.checkpoint_prefix)
+        )
+
+    def saver(self, trainer: Any, path: str | None = None) -> str:
+        """Save the trainer's state at its current step; returns the checkpoint directory. *path* (the file name the
+        trainer proposes) is ignored: a dcp checkpoint is a directory named by the step."""
+        directory = self.directory(trainer)
+        header = {**self.header, "step": int(trainer.step), "tt_metal_version": tt_metal_version()}
+        dcp.save(
+            directory,
+            model=trainer.model,
+            optimizer=trainer.optimizer,
+            dataloader=_stateful(trainer.train_dataloader),
+            header=header,
+            overwrite=True,
+            trainable_only=self.trainable_only,
+        )
+        if self.keep_last is not None:
+            self._rotate(trainer.config.checkpoint_dir, trainer.config.checkpoint_prefix)
+        return directory
+
+    def loader(self, trainer: Any, path: str) -> int:
+        """Restore the trainer's state from the checkpoint directory *path*; returns its step."""
+        dcp.load(
+            path,
+            model=trainer.model,
+            optimizer=trainer.optimizer,
+            dataloader=_stateful(trainer.train_dataloader),
+            trainable_only=self.trainable_only,
+        )
+        return int(dcp.read_header(path)["step"])
+
+    @staticmethod
+    def latest(checkpoint_dir: str, prefix: str = "") -> str | None:
+        """The newest complete checkpoint of a run in *checkpoint_dir*, or None; a save cut short is skipped."""
+        if not os.path.isdir(checkpoint_dir):
+            return None
+        return dcp.find_latest(checkpoint_dir, prefix)
+
+    def _rotate(self, checkpoint_dir: str, prefix: str) -> None:
+        """Delete the run's complete checkpoints older than the newest ``keep_last``, from world rank 0 only (the
+        directory is shared)."""
+        from ttml.distributed_checkpointing._coordinator import current_group
+        from ttml.distributed_checkpointing._index import parse_dir_name
+
+        if current_group().world_rank != 0:
+            return
+        steps = []
+        for name in os.listdir(checkpoint_dir):
+            parsed = parse_dir_name(name)
+            path = os.path.join(checkpoint_dir, name)
+            if parsed is not None and parsed[0] == prefix and dcp.is_complete(path):
+                steps.append((parsed[1], path))
+        for _, path in sorted(steps)[: -self.keep_last]:
+            shutil.rmtree(path, ignore_errors=True)

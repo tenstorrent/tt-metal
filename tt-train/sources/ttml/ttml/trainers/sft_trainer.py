@@ -338,8 +338,7 @@ class SFTTrainer:
                         cb.on_eval_end(self, self.step, val_loss)
 
             if cfg.save_interval > 0 and self.step % cfg.save_interval == 0 and self.step > 0:
-                self._save_checkpoint()
-                save_path = self._checkpoint_path()
+                save_path = self._save_checkpoint()
                 for cb in list(self._callbacks):
                     cb.on_save(self, self.step, save_path)
 
@@ -421,13 +420,17 @@ class SFTTrainer:
         self.model.train()
         return float(np.mean(losses))
 
-    def _save_checkpoint(self) -> None:
-        """Persist a checkpoint via ``checkpoint_saver`` (or the default).
+    def _save_checkpoint(self) -> str:
+        """Persist a checkpoint via ``checkpoint_saver`` (or the default); returns where it was written.
 
         The default saver stores ``{step, model_state}`` (model parameters as
         FLOAT32 numpy arrays).  When ``checkpoint_saver`` was provided to
         ``__init__`` it is called instead — callers use this hook to embed
-        tokenizers, configs, RNG state, etc.
+        tokenizers, configs, RNG state, etc. A saver that writes somewhere other
+        than the path it is given (a directory, say) returns that path, which
+        ``on_save`` then reports; one that returns nothing wrote to the given path.
+        ``ttml.trainers.DcpCheckpointing`` is a saver and loader that resume a run
+        exactly, on any mesh; the default saver is deprecated in its favour.
 
         .. note::
             When a ``peft_config`` is used and the model is wrapped in
@@ -443,8 +446,15 @@ class SFTTrainer:
         path = self._checkpoint_path()
 
         if self._checkpoint_saver is not None:
-            self._checkpoint_saver(self, path)
-            return
+            written = self._checkpoint_saver(self, path)
+            return written if isinstance(written, str) else path
+
+        warnings.warn(
+            "SFTTrainer's default checkpoint (a pickle of the parameters, without the optimizer state or the data "
+            "position) is deprecated; pass checkpoint_saver/checkpoint_loader from ttml.trainers.DcpCheckpointing",
+            DeprecationWarning,
+            stacklevel=3,
+        )
 
         state = {}
         for name, param in self.model.parameters().items():
@@ -468,6 +478,7 @@ class SFTTrainer:
 
         with open(path, "wb") as f:
             pickle.dump({"step": self.step, "model_state": state}, f)
+        return path
 
     def load_checkpoint(self, path: str) -> int:
         """Restore training state from a checkpoint and advance ``self.step``.
