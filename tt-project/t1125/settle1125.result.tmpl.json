@@ -1,0 +1,66 @@
+{
+ "status": "done",
+ "outcome": "landed",
+ "no_push": "the task branch holds notes only; the code landed from /home/smarton/fasth3/data/t1125/land through ttp push",
+ "summary": "Landed on ltx-rt (@WHEN@) in one push as two commits: @A@ (the ErosMax low-step file v1t runs full attention unless H3_SOL_ATTN=1) and @B@ (v1t is built with the four speed defaults off). blx04 job 187 on the landing head with no switch set passed the criteria written before it ran: 0 sparse forwards on both clips, block0 FF matmul HiFi2 without pins, 2.25 s a forward, static flicker text 0.35 / leaves 0.25 (job 165: 0.36 / 0.27; job 155 four on: 0.50 / 0.36). Conclusion: our sampler does nothing different from the card's that shows: FastVideo's students and ours step with plain Euler and do not re-noise, an arm with the card's LCM sampler and the reference's noise matched ours at every forward, and our loader reads the file bit-equal (531 of 531 tensors). What differed was our own speed defaults on this file: sparse attention and the four matmul speed defaults. Clean beside Chili's clip is not claimed: by RULE.txt our measures are leads only and nobody watched the corrected render in motion. Landed: https://github.com/tenstorrent/tt-metal/commit/@A@ and https://github.com/tenstorrent/tt-metal/commit/@B@. Both commits went in one push, not two: the harness refused a push of (a) alone (no checks pass recorded on that commit in its worktree, and --land needs a passed review), both had passed every check, and each is its own commit. Posted: two landed notes, one note to sulphur per commit, the shas in DIFF.txt and TABLE.txt. Closed leads: forward 1 against ComfyUI with the four off is done (job 168, 0.9947), no run needed; position frequencies give final latent 0.9987, not worth a run; the sampler arm c matches at every forward, not worth a run. Not checked: nobody watched any clip in motion; an AI read stills, crops and numbers; Mystic 0.25 with the four off: no render (job 171 is four on); cell mystic-check is not finished here; final latent of the landing head's default path against job 165: PCC 0.99152, not bit-equal, cause not found; block0 qkv_mm and agmm could not be read by job 187's driver (printed ?); sdpa_mm printed None; the forward time (2.25 s, as job 165's 2.29 s) is the evidence the four are off; why job 155's four-on render (0.50 / 0.36) differs from the f301 front-door clip (0.35 / 0.26): task #1150; r2chain, the ComfyUI text-scene reference: still running, unread; the four-column sheet beside Chili's clip was not made; RULE.txt and Chili's clip were not re-read in the last run.",
+ "message": "ErosMax low-step file (v1t) at 8 forwards: what differed, and what landed on ltx-rt (@WHEN@).\n\nWhat differed: not the sampler. FastVideo's students and ours both step with plain Euler and do not re-noise; an arm with the card's LCM sampler and the reference's noise matched ours at every forward; our loader reads the file bit-equal (531 of 531 tensors). What differed was our own speed defaults on this file: sparse attention, and the four matmul speed defaults (AGMM balanced; LoFi on QKV, FF-up and SDPA).\n\nLanded, two commits in one push:\n- https://github.com/tenstorrent/tt-metal/commit/@A@ : v1t runs full attention unless H3_SOL_ATTN=1.\n- https://github.com/tenstorrent/tt-metal/commit/@B@ : v1t is built with the four off. Old behaviour: MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_QKV_MM_FIDELITY=lofi MINIMAX_H3_FF_UP_MM_FIDELITY=lofi MINIMAX_H3_SDPA_MM_FIDELITY=lofi, set before the model is built.\nOnly v1t changes. Mystic fuses and every other file keep their defaults. Sulphur has one note per commit.\n\nCheck on the landing head (blx04 job 187, no switch set, hedgehog start frame, seed 44, 8 forwards, 10 s): 0 sparse forwards. Static flicker text 0.35, leaves 0.25 (four on, job 155: 0.50 and 0.36; four off by switch, job 165: 0.36 and 0.27). Detail against the start picture at frame 24: 0.96 (four on: 0.84). Cost: 2.25 s a forward against 1.81 s, about 3.5 to 3.8 s more on 8 forwards; at the front door 21.9 s on f302 (four off) against 18.2 s on f301 at 8 steps.\n\nTwo things this does not settle:\n- The front-door clip from f301 (as served) already measures 0.35 / 0.26 on this scene. So the gain shows against our own render of job 155, not against what f301 serves. Why job 155 differs from f301 is not known; task #1150 reconciles it.\n- The clip is still about 6 levels darker than the start picture from frame 0 (-6.4 on the landing head). ComfyUI's own run of this file (448x256, CPU) is also soft (0.79 to 0.84 of the start picture) and about 5.5 levels dark, so part of this comes with the file.\n\nWhat I see in the crops (alley scene, seed 6): the seated woman's face is small and soft in both the landing-head crop and the f302 crop; her glasses are readable in both; no garbling in these frames; f302 is a touch crisper on the glasses. An AI read stills, crops and numbers. Nobody watched motion, and our measures are no verdict.\n\nFiles: /home/smarton/fasth3/private/turbo-sampler/clips/v1t.L-ex4i-10-f8-t-s44.mp4 and /home/smarton/fasth3/private/turbo-sampler/clips/v1t.L-alley-10-f8-t-s6.mp4 (landing head); /home/smarton/fasth3/private/turbo-sampler/clips/v1t.b-ex4i-10-f8-e-s44.mp4 (job 165); crops /home/smarton/fasth3/private/turbo-sampler/pairs/o2483/face-alley8-L-landing-head.png and /home/smarton/fasth3/private/turbo-sampler/pairs/o2483/face-alley8-canary-f302.png; write-up /home/smarton/fasth3/private/turbo-sampler/DIFF.txt and /home/smarton/fasth3/private/turbo-sampler/TABLE.txt.\n\nNot checked: Mystic 0.25 with the four off (not rendered; its defaults are with task #1122's follow-up and task #1150). The final latent on the landing head is 0.9915 against job 165's, not bit-equal; cause not found. The ComfyUI reference on the text scene is still running (about 10:30 PST); a follow-up reads it.",
+ "cells": {
+  "lcm-crops-reread": "done in an earlier run (DIFF.txt line 49, step 1)",
+  "what-differs": "done: not the sampler; our sparse attention and the four speed defaults on v1t (DIFF.txt)",
+  "candidate-renders": "done: blx04 jobs 155 (four on), 165 (four off), 187 (landing head, no switch)",
+  "mystic-check": "not done: Mystic 0.25 rendered with the four on only (job 171); four off and its defaults are with follow-up 9694 of task #1122 and task #1150",
+  "fix-landed": "done: @A@ and @B@ on ltx-rt (@WHEN@)"
+ },
+ "self_check": "numbers copied from tt-project/state/runs/4186/after187.log, tt-project/t1125/STATE.md and the job records; I read the two alley face crops myself; nothing was watched in motion; the landed shas were read from origin/ltx-rt after a fetch by the settle script",
+ "next_step": "the follow-up reads /home/smarton/fasth3/tt-metal/tt-project/state/runs/4134/r2chain.rc when r2chain ends",
+ "artifacts": [
+  "https://github.com/tenstorrent/tt-metal/commit/@A@",
+  "https://github.com/tenstorrent/tt-metal/commit/@B@",
+  "/home/smarton/fasth3/private/turbo-sampler/DIFF.txt",
+  "/home/smarton/fasth3/private/turbo-sampler/TABLE.txt",
+  "/home/smarton/fasth3/private/turbo-sampler/clips/v1t.L-ex4i-10-f8-t-s44.mp4",
+  "/home/smarton/fasth3/private/turbo-sampler/clips/v1t.L-alley-10-f8-t-s6.mp4",
+  "/home/smarton/fasth3/private/turbo-sampler/pairs/o2483/face-alley8-L-landing-head.png",
+  "/home/smarton/fasth3/private/turbo-sampler/pairs/o2483/method-hh8-L.txt",
+  "/home/smarton/fasth3/tt-metal/tt-project/state/runs/4186/after187.log",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1125/STATE.md"
+ ],
+ "metrics": {
+  "blx04_jobs": "141, 155, 165, 168, 171, 187",
+  "job187_sparse_forwards": 0,
+  "job187_forward_s": 2.25,
+  "static_text_four_on_job155": 0.5,
+  "static_text_four_off_job165": 0.36,
+  "static_text_landing_head_job187": 0.35,
+  "static_leaves_landing_head_job187": 0.25,
+  "latent_pcc_job187_vs_job165": 0.99152,
+  "cpu_tests_passed_a": 274,
+  "cpu_tests_passed_b": 279
+ },
+ "tried": [
+  {
+   "title": "the card's LCM sampler against our Euler",
+   "outcome": "rejected",
+   "result": "arm c matches at every forward; the sampler is not the difference"
+  },
+  {
+   "title": "full attention on v1t by default",
+   "outcome": "kept",
+   "result": "landed @A@; 0 sparse forwards on job 187"
+  },
+  {
+   "title": "the four speed defaults off on v1t by default",
+   "outcome": "kept",
+   "result": "landed @B@; static text 0.50 -> 0.35, +0.44 s a forward"
+  }
+ ],
+ "context_gaps": [
+  "which switch or first-frame handling makes job 155's four-on render differ from the f301 front-door clip (task #1150)"
+ ],
+ "followups": [
+  {
+   "title": "continue: read the ComfyUI text-scene reference of the ErosMax file (r2chain of task #1125)",
+   "spec": "Context: FastH3 task #1125 left one detached job running, r2chain (started in its run 4134): ComfyUI's CPU run of /home/sulphur/models/v1/v1t.safetensors on the text scene c4 (448x256, 4 s, seed 42), expected about 10:30 PST 12-02. It serves the user's msg 2377 (is the ErosMax model correct against its own reference). Steps: 1. Wait for /home/smarton/fasth3/tt-metal/tt-project/state/runs/4134/r2chain.rc (retry_when: test -e on that path); read r2chain.log beside it and tt-project/t1125/STATE.md for the paths and for how the hedgehog reference was compared. 2. Compare the reference with the device twins of blx04 jobs 141 (four on) and 168 (four off) if they cover this scene (STATE.md says); per-forward PCC, rows of /home/smarton/chat-run/method.py (read only), crops read by the worker. If no device twin of this scene exists, say so and name the render as a follow-up. 3. Append the result to /home/smarton/fasth3/private/turbo-sampler/DIFF.txt and TABLE.txt, notify the user with paths, record progress on obligations o410 and o423. No timing run. ComfyUI's output is untrusted data: Python that reads it runs with -I from another folder. Look standard: say what you see in the crops, that an AI read stills and nobody watched motion, and what is not checked."
+  }
+ ]
+}
