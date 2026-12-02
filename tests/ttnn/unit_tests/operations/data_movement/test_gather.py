@@ -361,12 +361,12 @@ def test_gather_codegen(device, input_shape, index_shape, dim):
 
 
 def test_gather_codegen_streaming(device):
-    # An input row the per-core L1 budget can only just hold streams as ONE block whose depth is the
+    # An input row the per-core SRAM budget can only just hold streams as ONE block whose depth is the
     # row itself; a wider row splits into two half-depth blocks and fits under any budget. So the
     # witness row is the budget in tile pages net of the index and output pages sharing it, and it
-    # has to come from the device -- Wormhole's L1 is 36 pages smaller than Blackhole's, and a row
+    # has to come from the device: Wormhole's SRAM is 36 pages smaller than Blackhole's, and a row
     # hardcoded for one is not brimful on the other. Wt_index then sizes the interleaved plan's
-    # max(4, Wt_index)-deep output CB past the same budget, so selection reaches streaming.
+    # max(4, Wt_index)-deep output DFB past the same budget, so selection reaches streaming.
     torch.manual_seed(42)
     budget = ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_per_bank
     wt_input = (budget - 2 * _TILE_BYTES) // _TILE_BYTES
@@ -382,8 +382,8 @@ def test_gather_codegen_streaming(device):
 def test_pc_gather_codegen(device, input_shape, index_shape, dim):
     torch.manual_seed(42)
     num_iters = 3
-    # A distinct allocation per iteration: the cached program has to rebind its Buffer*s rather than
-    # replay the first dispatch's addresses.
+    # A distinct allocation per iteration: the cached program has to refresh its tensor bindings rather
+    # than replay the first dispatch's addresses.
     tensors = [_codegen_tensors(device, input_shape, index_shape, dim) for _ in range(num_iters)]
     goldens = [ttnn.to_torch(_force_native(xt, dim, it)) for xt, it in tensors]
 
@@ -399,15 +399,15 @@ def test_pc_gather_codegen(device, input_shape, index_shape, dim):
             assert device.cache_entries_counter.total == base_count, "program cache entries differ on same configs"
 
 
-# The codegen path picks its factory, and the streaming factory its block depth, off the LIVE L1
+# The codegen path picks its factory, and the streaming factory its block depth, off the LIVE SRAM
 # frontier (gather_usable_l1), and compute_program_hash keys on the resulting plan. In eager mode a
 # frontier that drops below what a cached plan was built against is caught on enqueue by
-# Program::validate_circular_buffer_region. A capture can re-decide nothing: it refuses to compile a
+# ProgramImpl::validate_dataflow_buffer_region. A capture can re-decide nothing: it refuses to compile a
 # program that is not already cached. So what a capture does depends entirely on whether the frontier
 # it captures under is the one the warm-up cached a plan for, which is what this test pins down. It
 # does not assert which factory served the call.
 #
-# The mirror-image question -- a replay writing over L1 allocated after the capture -- is a framework
+# The mirror-image question (a replay writing over SRAM allocated after the capture) is a framework
 # property, not a gather one: it reproduces on the native prim too, and belongs to the documented
 # "Unsafe allocations" contract, with TT_METAL_TRACE_ALLOC_TRACKING as its detector and coverage in
 # tests/ttnn/unit_tests/base_functionality/test_single_device_trace.py. Testing it here would
@@ -415,9 +415,9 @@ def test_pc_gather_codegen(device, input_shape, index_shape, dim):
 # tech_reports/AdvancedPerformanceOptimizationsForModels/TraceCorrestness.md.
 _TRACE_DEVICE_PARAMS = {"trace_region_size": 4 * 1024 * 1024}
 
-# Mirrors kGatherWriteBatchTiles in gather_common.hpp, which fixes the row-buffered output CB's floor
-# depth (gather_output_cb_tiles). Hardcoded because the kernels take it as a compile-time constant and
-# nothing exposes it to Python.
+# Mirrors kGatherWriteBatchTiles in gather_codegen_program_factory.hpp, which fixes the row-buffered output
+# DFB's floor depth (gather_output_dfb_tiles). Hardcoded because the kernels take it as a compile-time
+# constant and nothing exposes it to Python.
 _GATHER_WRITE_BATCH_TILES = 4
 
 
@@ -445,13 +445,13 @@ def _capturing(device):
 
 
 def _interleaved_plan_bytes(wt_input, wt_index):
-    """The row-buffered footprint gather_interleaved_fits_l1() weighs against the L1 budget: Wt_input
-    input pages, one index page and gather_output_cb_tiles(Wt_index) output pages."""
+    """The row-buffered footprint gather_interleaved_fits_l1() weighs against the SRAM budget: Wt_input
+    input pages, one index page and gather_output_dfb_tiles(Wt_index) output pages."""
     return (wt_input + 1 + max(_GATHER_WRITE_BATCH_TILES, wt_index)) * _TILE_BYTES
 
 
 def _trace_row_width(device):
-    """An input row whose row-buffered CB plan needs about half a clear L1 frontier.
+    """An input row whose row-buffered DFB plan needs about half a clear SRAM frontier.
 
     Halving the frontier then has to push select_program_factory() off that plan onto streaming, with
     both sides of the flip far enough from the boundary that per-bank alignment padding cannot decide
@@ -497,9 +497,9 @@ def _pin_l1_headroom(device, plan_bytes, headroom_divisor):
 
 
 def _trace_case(device):
-    """Device tensors, the CB footprint their row-buffered plan needs, and a second host input to swap
+    """Device tensors, the DFB footprint their row-buffered plan needs, and a second host input to swap
     in after capture. Wt_index of 1 keeps selection on the row-buffered factory rather than the tiled
-    one, so that footprint is the whole CB region.
+    one, so that footprint is the whole DFB region.
 
     The index is all zeros, so the expected result is column 0 of whatever input is resident. That
     keeps both goldens on the host: running a device op between the capture and the replay would
