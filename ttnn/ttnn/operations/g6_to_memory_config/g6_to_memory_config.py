@@ -84,8 +84,9 @@ _SCHEMES = ["interleaved", "height_sharded", "width_sharded", "block_sharded"]
 
 SUPPORTED = {
     # Pages move whole, so a block format is just a smaller page: page_size comes from
-    # buffer_aligned_page_size() and the bounce CB takes the input dtype.
-    "dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b],
+    # buffer_aligned_page_size() and the bounce CB takes the input dtype. uint32 / int32 tiles are
+    # 4-byte pages moved the same way (Refinement 6: the Qwen uint32 index tensors).
+    "dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.uint32, ttnn.int32],
     "layout": [ttnn.TILE_LAYOUT],
     "rank": [2, 3, 4],
     "alignment": ["tile_aligned", "h_non_aligned"],

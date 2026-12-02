@@ -528,6 +528,8 @@ _FACE_FORMAT = {  # dtype -> (bytes per face row, exponent section bytes); bfp e
     ttnn.bfloat16: (32, 0),
     ttnn.bfloat8_b: (16, 64),
     ttnn.bfloat4_b: (8, 64),
+    ttnn.uint32: (64, 0),
+    ttnn.int32: (64, 0),
 }
 
 

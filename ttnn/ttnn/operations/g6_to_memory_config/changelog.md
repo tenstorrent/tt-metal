@@ -278,3 +278,11 @@ No kernel_lib helper applies (whole pages moved as bytes, no compute phase) and 
 - Perf (device ns medians, 3 sessions x 61 launches, alternating side order): Q2064 stock ~958 -> ours 883-887 (0.92-0.93x), Q2127 ~958 -> 753 (0.785x), Q2161 ~958 -> 668-670 (0.698x). Full A/B with 21 launches: all 105 cases faster than stock, none more than 3 % slower than ab_final.json.
 - Issues encountered: tests/ttnn/unit_tests/operations/g6_slice/test_g6_zero_program_forms.py does not import in this checkout (no ttnn.operations.g6_slice). This is a checkout issue that predates this refinement.
 - Tests added: none. The existing golden cells cover the new path, and the --dev run exercises the address ASSERT.
+
+## Refinement 6 — Accept uint32 (and every dtype the models pass)
+- Date: 2026-12-02
+- What was done: SUPPORTED["dtype"] widened with ttnn.uint32 and ttnn.int32; `_FACE_FORMAT` gains their face layout (64 B rows, no exponent section) so the shape[-2] < 32 valid-face-row path covers them. Reused: every regime, kernel, CB and the equal-placement early return unchanged. Added: two dtype entries + one test file. The only refused model form — Qwen uint32 TILE [1,1,32,128] DRAM interleaved -> DRAM interleaved (5 calls/run) — is a zero-program form in native (returns the input); ours returns the input with no program too (tie). Zero-program forms: uint32 [1,1,32,128] DRAM interleaved -> identical config. float32 kept refused (acceptance test pins it; no model passes it).
+- Accuracy achieved: exact (torch.equal vs input and vs native ttnn.to_memory_config) for uint32 and int32 on 9 cases spanning pull_shard (H=1, H=16, L1-interleaved source), pull_bank (H=77), push_shard (uneven, H=6), bounce (DRAM width sharded, DRAM interleaved) and push_bank.
+- Golden test progress: golden TARGET dtypes are bf16/bfp8/bfp4 only, so no new cells; bfp slice 26/26 re-run green, rest untouched code.
+- Issues encountered: None. No int-dtype model form launches a program, so there was nothing new to A/B on device; bf16/bfp code paths are byte-identical.
+- Tests added: tests/ttnn/unit_tests/operations/g6_to_memory_config/test_g6_to_memory_config_int_dtypes.py (19 cases: zero-program uint32 Qwen form + 9 regimes x {uint32, int32} vs native).
