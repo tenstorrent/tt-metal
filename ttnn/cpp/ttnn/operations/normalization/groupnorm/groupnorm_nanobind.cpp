@@ -68,6 +68,9 @@ void bind_normalization_group_norm_operation(nb::module_& mod) {
                 negative_mask (ttnn.Tensor, optional): Defaults to `None`. Can be used only in row-major sharded input/output tensors. Created with ttnn.create_group_norm_input_negative_mask. Used to reduce the number of CB's used in the sharded version of the kernel. When no tensor is passed the op synthesizes the mask in L1 if and only if the program would otherwise not fit in L1.
                 use_welford (bool, optional): Defaults to `False`. If `True`, stable two-pass statistics with FP32 accumulation are used to compute the mean and variance. For non-tile-aligned ``H*W``, the operation falls back to the tile-reduction path so padding rows can be excluded correctly. The argument name is retained for compatibility.
 
+                mean (ttnn.Tensor, optional): Preallocated output for the per-group mean, written in place. Interleaved TILE tensor of shape ``[1, 1, N, num_groups]`` with the :attr:`input_tensor` dtype; it may live in DRAM or L1. Defaults to `None`.
+                rstd (ttnn.Tensor, optional): Preallocated output for the per-group reciprocal standard deviation ``1 / sqrt(var + epsilon)``, with the same requirements as :attr:`mean`. Defaults to `None`.
+
             Returns:
                 ttnn.Tensor: the output tensor.
 
@@ -122,6 +125,7 @@ void bind_normalization_group_norm_operation(nb::module_& mod) {
               - When generating inputs (e.g. weight, bias) for block sharded tensors, the number of cores in a column should draw upon core.x rather than core.y.
               - When generating inputs (e.g. weight, bias) for height sharded tensors, the number of cores in a column should be 1 rather than core.y.
               - Width-sharding is not supported
+              - :attr:`mean` and :attr:`rstd` are supported only for interleaved inputs with ``use_welford=False``.
         )doc";
 
     ttnn::bind_function<"group_norm">(
@@ -143,7 +147,9 @@ void bind_normalization_group_norm_operation(nb::module_& mod) {
         nb::arg("num_out_blocks") = nb::none(),
         nb::arg("compute_kernel_config") = nb::none(),
         nb::arg("negative_mask") = nb::none(),
-        nb::arg("use_welford") = false);
+        nb::arg("use_welford") = false,
+        nb::arg("mean") = nb::none(),
+        nb::arg("rstd") = nb::none());
     mod.def(
         "create_group_norm_input_mask",
         [](std::int64_t num_channel,
