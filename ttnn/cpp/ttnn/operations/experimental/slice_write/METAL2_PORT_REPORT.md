@@ -31,7 +31,7 @@ All runs were on Blackhole (p150b). "Before" is the pre-port head, which already
 | harness | cases | result |
 |---|---|---|
 | hpad probe (RMSharded, height padding) | 4 | 4/4 identical, bugs included. The two C = 2 height-padded cases still get 64/128 and 80/128 rows right; the C = 1 and unpadded cases stay exact. |
-| RMInterleaved + TiledSharded matrix | 18 + 9 | 27/27 identical. The 3-call cache-hit sequence adds 1, 0 and 0 program-cache entries, as before. |
+| RMInterleaved + TiledSharded matrix | 18 + 9 | 27/27 identical. The 3-call cache-hit sequence adds 1, 0 and 0 program-cache entries, as before. One TiledSharded case (`tsh_bf16_bs_unpad`, an input wider than the output) has no torch reference, because the harness's reference cannot express the column drop. For that case only before/after identity is checked. |
 | RMSharded matrix | 21 | 18/18 identical up to `bf16_bs_w66_l1`. There, Watcher aborts on the same NoC write (same core, size and L1 addresses) before and after. |
 | RMSharded matrix, `bf16_bs_w66_l1` skipped | 20 | 20/20 identical. |
 | RMSharded matrix, Watcher off | 21 | 21/21 identical, `bf16_bs_w66_l1` included (64/128 rows, as legacy). |
