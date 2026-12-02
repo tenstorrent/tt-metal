@@ -11,13 +11,18 @@ Read first: the task spec's updates (00:25, 00:50 PST 12-02 and urgent message i
   clips/; TABLE.txt and pairs/ still to write).
 - Ledger: blx04 changes #6919 (data folder), #6920 (result folder).
 
-## Live jobs (detached by run 4100; logs and rc files in tt-project/state/runs/4100/)
-- ref-r3d: ended rc 0 at 01:06 PST. LightX2V, c4 text, seed 42. Clip copied to clips/ref-authors-lx-c4-s42-448x256-124f.mp4.
-- ref-ex4-lx: ended rc 0 at 01:30 PST. LightX2V, ex4 start frame, seed 44. Clip in clips/ref-authors-lx-ex4-s44-448x256-124f.mp4.
-- ref-r1d: HyperFlow, c4 text, seed 42. About 22 min a forward, 8 forwards, ends about 02:40 PST.
-- ref-ex4-hf: HyperFlow, ex4 start frame, seed 44. Started 01:07 PST, ends about 04:30 PST.
-- twins1124 (chain1124.sh): job 114 (tw-hfs) queued on the blx04 broker since 00:16 PST; labels tw-hfd, tw-lxe,
-  tw-lxs, tw-lxd, tw-hfe follow one at a time. Never jump the line.
+## Live jobs (02:00 PST 12-02)
+- ref-r1d (run 4100's launch; log tt-project/state/runs/4100/ref-r1d.log): authors' HyperFlow, c4 text, seed 42.
+  Forward 6 ended 01:37 PST (21-23.7 min a forward); ends about 02:35 PST.
+- ref-ex4-hf (run 4100's launch): authors' HyperFlow, ex4 start frame, seed 44. Forward 1 took 22.7 min (ended
+  01:34 PST); ends about 04:15-04:30 PST.
+- twins1124b (run 4128's launch; tt-project/state/runs/4128/twins1124b.log): chain1124.sh per label, in this order:
+  tw-lxe (blx04 job 127, main's LightX2V, adopted from run 4100's driver), tw-hfd, tw-hfe, tw-lxs, tw-lxd. Never jump
+  the line. tw-hfe needs 150 GB of host memory, so it waits for R1 to end.
+- tw-hfs is done: blx04 job 114, clips hf.s-c4-s42, hf.s-c4-s42-sol0, hf.s-ex4-s44 in out/hf.s/. Its tw-hfs.done says 1
+  because run1124.sh's pass check matched a loader log line ("0 failed"); the test passed (fixed, 6c309df7b174).
+  hf.s-c4-s42-sol0's record says pattern_ran "ssssssss": a driver label fault (fixed); it ran the dense ring on every
+  forward (sol_schedule None). sheet1124.py reports it right; never hand-edit a record.
 
 ## Readings: one command per clip
     cd /home/smarton/fasth3/data/t1124/look2 && /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-cpu \
@@ -46,10 +51,26 @@ Rows are appended to look2/look1124.jsonl. Each reading goes to the user by `ttp
 - Wake check: tt-project/t1124/wait1124.sh reads /home/smarton/fasth3/data/t1124/wait.list (rewrite it each hand-off
   with the end markers of jobs alive then).
 
+- hf.s twins read and sent by notify (01:56 PST; blx04 job 114, ltx-rt tree 3159993419c8, 448x256, 124 frames):
+  c4 seed 42 Sol-Attn dddsssss: plain f0 472, f24 387, f120 381; shares f0-12 1.22 1.10 1.11 1.11 1.15 1.06 1.06 0.98
+  0.95 0.95 0.99 0.97 1.02. Same seed, full attention: f0 830, f24 804, f120 791; shares 1.03 0.83 0.87 0.86 0.92 0.77
+  0.80 0.78 0.86 0.85 0.90 0.89 0.93. ex4 seed 44 Sol-Attn: f0 1017, f24 980, f120 864; shares 1.04 1.01 1.02 1.05 1.07
+  1.05 1.06 1.08 1.08 1.06 1.06 1.06 1.07; dark.py frame 0 = 0.865 x pic + 11.4 (601; 709: 0.854 x + 10.5), same on raw
+  and served recipe; f8/f24/f120 against f0 on still pixels 0.997 x + 0.7, 0.995 x + 0.7, 0.985 x + 1.2.
+  Stills: all three clean, no colour blobs; the sparse clip is visibly softer than the full-attention one.
+- The authors' logged timesteps of forwards 1-6 (ref-r1) equal 1 - our sigmas on the video and audio grid (in DIFF.txt).
+- sheet1124.py ran into the output folder (TABLE.txt, numbers.json, index.html, look/, strips/, crops/, clips/): rerun
+  it after each new clip; it only adds what exists.
+
 ## Next
-1. ex4-lx reading the minute its clip exists, then ex4-hf, then the one-line answers (same curves? same gap? frame 0
-   faithful?), each by notify. Say 448x256, 124 frames against the user's 1344x768, 10 s.
-2. The same measures on the device twins once out/<label>/*.json exist.
-3. Crops, strips, pairs (sheet1124.py), per-forward latent compare, TABLE.txt.
-4. Fix cell: only if the twins differ from the references beyond what task 1129 landed. A new task owns the port
-   bisect and the darkening fix; task 1135 owns the bf16 adapter-merge CPU check.
+1. R1 (about 02:35 PST): look1124.py on ref-r1/frames, stills, notify (clip path, minutes a forward); copy the clip to
+   clips/; sheet1124.py again: its "reference" column then stands beside hf.s (tree defaults and Sol off), with PSNR and
+   the pair clips. Say whether the authors' clip is sharper than the full-attention twin on the same crops.
+2. ex4-hf (about 04:15-04:30 PST): the same with --picture, then the one-line answers of message id 2375 (same curves?
+   same LightX2V-over-HyperFlow gap? frame 0 faithful?). Say 448x256, 124 frames against the user's 1344x768, 10 s.
+3. Each twin label as its <name>.done appears (tw-lxe, tw-hfd, tw-hfe, tw-lxs, tw-lxd): look1124.py, stills, notify.
+   tw-hfd and tw-hfe keep the latents after each forward: sheet1124.py compares them with the references' forwardNN.pt.
+   LightX2V twins answer whether the device draws the colour blobs of the authors' LightX2V clips at this size.
+4. Fix cell: only if the twins differ from the references beyond what task 1129 landed (81d383b479ef). A new task owns
+   the port bisect and the darkening fix; task 1135 owns the bf16 adapter-merge CPU check.
+5. Each hand-off: rewrite wait.list with the live end markers; a notify is sent only when the run ends.
