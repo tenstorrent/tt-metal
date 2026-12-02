@@ -22,6 +22,8 @@ from ttml.common.utils import resolve_padded_load_shape, unpermute_proj_rows
 
 from .. import WeightTyingType
 from . import Llama, LlamaConfig, compute_swiglu_intermediate_size
+from .gqattn import QKV_SEGMENTS
+from .transformer import GATE_UP_SEGMENTS
 
 # TTML stores a weight as 4-D (1, 1, out_features, in_features).
 ROW_DIM, COL_DIM = 2, 3
@@ -234,30 +236,32 @@ def _rules(config: LlamaConfig, parameter_names: set[str]) -> Iterator[_Rule]:
     q_rows, kv_rows = config.num_attention_heads * head_dim, config.num_key_value_heads * head_dim
     intermediate_size = config.intermediate_size or compute_swiglu_intermediate_size(config.hidden_size)
 
-    def rope_unpermute(q: np.ndarray, k: np.ndarray, v: np.ndarray) -> list[np.ndarray]:
+    rotated_heads = {"q": config.num_attention_heads, "k": config.num_key_value_heads}  # V is not rotated
+    qkv_rows = {"q": q_rows, "k": kv_rows, "v": kv_rows}
+
+    def rope_unpermute(*blocks: np.ndarray) -> list[np.ndarray]:
         return [
-            unpermute_proj_rows(q, config.num_attention_heads),
-            unpermute_proj_rows(k, config.num_key_value_heads),
-            v,  # V is not rotated
+            unpermute_proj_rows(block, rotated_heads[name]) if name in rotated_heads else block
+            for name, block in zip(QKV_SEGMENTS, blocks)
         ]
 
     for layer in range(config.num_hidden_layers):
         param, hf = f"Llama/blocks/{layer}", f"layers.{layer}"
         yield _Rule(f"{param}/attention_norm/gamma", (f"{hf}.input_layernorm.weight",))
         yield _Rule(f"{param}/mlp_norm/gamma", (f"{hf}.post_attention_layernorm.weight",))
-        # Block order is the contract with heads_creation, which reads [Q | K | V].
+        # Blocks in the order the layer declares its segments, the order heads_creation reads them in.
         yield _Rule(
             f"{param}/attention/qkv_linear/weight",
-            tuple(f"{hf}.self_attn.{p}_proj.weight" for p in ("q", "k", "v")),
+            tuple(f"{hf}.self_attn.{p}_proj.weight" for p in QKV_SEGMENTS),
             transform=rope_unpermute,
-            block_rows=(q_rows, kv_rows, kv_rows),
+            block_rows=tuple(qkv_rows[p] for p in QKV_SEGMENTS),
         )
         yield _Rule(f"{param}/attention/out_linear/weight", (f"{hf}.self_attn.o_proj.weight",))
-        # Block order is the contract with swiglu_packed, which reads [gate | up].
+        # Blocks in the order the layer declares its segments, the order swiglu_packed reads them in.
         yield _Rule(
             f"{param}/mlp/w_gate_up/weight",
-            tuple(f"{hf}.mlp.{p}_proj.weight" for p in ("gate", "up")),
-            block_rows=(intermediate_size, intermediate_size),
+            tuple(f"{hf}.mlp.{p}_proj.weight" for p in GATE_UP_SEGMENTS),
+            block_rows=(intermediate_size,) * len(GATE_UP_SEGMENTS),
         )
         yield _Rule(f"{param}/mlp/w2/weight", (f"{hf}.mlp.down_proj.weight",))
 

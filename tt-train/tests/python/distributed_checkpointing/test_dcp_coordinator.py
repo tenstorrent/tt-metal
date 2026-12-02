@@ -40,7 +40,7 @@ from ttml.distributed_checkpointing._errors import (
     MissingKeyError,
 )
 from ttml.distributed_checkpointing._index import ChunkRecord, Entry, FileRecord, data_file_name
-from ttml.distributed_checkpointing._layouts import Identity, Pad
+from ttml.distributed_checkpointing._layouts import FusedSegments, Identity, Pad
 from ttml.distributed_checkpointing._planner import TensorInfo, create_save_plan
 from ttml.distributed_checkpointing._state_dict import (
     LiveTensor,
@@ -200,6 +200,7 @@ DESCRIPTION_CHANGES = {
     "param_ref": {"param_ref": "model/v"},
     "state_path": {"state_path": ("exp_avg",)},
     "tp_split": {"tp_split": (1, 1, 1, 1)},
+    "fused": {"fused": FusedSegments(3, ("k", "v"), (32, 32))},
 }
 
 
@@ -239,12 +240,14 @@ def test_many_replicated_keys_spread_over_every_device_and_are_written_where_ele
 def test_a_plan_part_stores_each_label_once():
     """Keys of one layout share a label: a plan part stores each label once, in a table its tensors point into, and
     decodes back to the part it was made of: its rank record (the coordinates the rank holds among them), its
-    hashes and every field of its tensors as sent (a TP split, which the index records and load compares, among
-    them), with the cyclic garbage collector back on afterwards."""
+    hashes and every field of its tensors as sent (a TP split and fused segments, which the index records and load
+    compares, among them), with the cyclic garbage collector back on afterwards."""
     infos = [_info(f"model/w{i}", [R, S(3)], (1, 4), (1, 1, 32, 16)) for i in range(50)]
     infos.append(_info("model/b", [R, R], (1, 4), (1, 1, 1, 64)))
     split = _info("model/qkv_linear/w", [R, S(2)], (1, 4), (1, 1, 32, 64))
-    infos.append(dataclasses.replace(split, tp_split=(1, 1, 4, 1)))
+    infos.append(
+        dataclasses.replace(split, tp_split=(1, 1, 4, 1), fused=FusedSegments(2, ("q", "k", "v"), (64, 32, 32)))
+    )
     part = PlanPart(_record(0, [(0, 0), (0, 1)]), infos, scheduler_hash=11, dataloader_hash=13)
     data = part.to_bytes()
     assert len(json.loads(data)["labels"]) == 3
@@ -429,6 +432,7 @@ MERGE_REFUSALS = {
             ("global_shape", {"global_shape": (1, 1, 32, 128)}),
             ("label", {"label": _label([R, S(2)], (1, 4))}),
             ("tp_split", {"tp_split": (1, 1, 1, 1)}),
+            ("fused", {"fused": FusedSegments(3, ("k", "v"), (64, 64))}),
         )
     },
 }

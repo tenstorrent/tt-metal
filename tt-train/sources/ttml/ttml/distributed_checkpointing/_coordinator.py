@@ -58,7 +58,7 @@ import ttnn
 from . import _errors
 from ._errors import CheckpointError, CheckpointFatalError
 from ._index import FORMAT, VERSION, Entry, FileRecord, Index, _entry_from_json, _entry_to_json, _gc_paused
-from ._layouts import transform_from_json
+from ._layouts import fused_from_json, transform_from_json
 from ._planner import TensorInfo, _checked_groups
 from ._state_dict import is_structural_scalar
 from ._topology import Chunk, Label, crc31
@@ -361,6 +361,7 @@ def info_to_json(info: TensorInfo, label_id: int) -> dict:
         "param_ref": info.param_ref,
         "state_path": list(info.state_path),
         "tp_split": list(info.tp_split),
+        "fused": info.fused.to_json() if info.fused is not None else None,
     }
 
 
@@ -377,6 +378,7 @@ def info_from_json(value: dict, labels: list[Label]) -> TensorInfo:
         param_ref=value["param_ref"],
         state_path=tuple(value["state_path"]),
         tp_split=tuple(int(n) for n in value["tp_split"]),
+        fused=fused_from_json(value["fused"]) if value["fused"] is not None else None,
     )
 
 
@@ -516,6 +518,7 @@ def _same_description(a: TensorInfo, b: TensorInfo) -> bool:
         and a.param_ref == b.param_ref
         and tuple(a.state_path) == tuple(b.state_path)
         and a.tp_split == b.tp_split
+        and a.fused == b.fused
     )
 
 
@@ -577,8 +580,8 @@ def merge_plan_parts(parts: list[PlanPart]) -> Election:
                 if not _same_description(infos[info.key], info):
                     raise CheckpointError(
                         f"{info.key}: rank {part.record.rank} describes it differently from rank "
-                        f"{first_rank[info.key]} (role, dtype, label, per-device shape, transform, TP split, or an "
-                        f"optimizer state's parameter or state path)"
+                        f"{first_rank[info.key]} (role, dtype, label, per-device shape, transform, TP split, fused "
+                        f"segments, or an optimizer state's parameter or state path)"
                     )
             else:
                 infos[info.key] = info
@@ -702,6 +705,7 @@ def merge_results(parts: list[ResultPart], election: Election, checkpoint_id: st
                     or have.transform != entry.transform
                     or have.label != entry.label
                     or have.tp_split != entry.tp_split
+                    or have.fused != entry.fused
                 ):
                     raise CheckpointError(
                         f"{key}: rank {part.record.rank} reports a different entry than earlier ranks"

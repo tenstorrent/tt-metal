@@ -33,8 +33,9 @@ the error, which is its ``__cause__`` on the rank where it was raised. A ``Check
 longer agree: end the job (see its docstring).
 
 Topology labels are trusted. The one fact a label cannot carry, the segment order inside a fused projection, is
-declared by the layer that fuses it (``ColumnParallelLinear(fused_segments=...)``), and a padded vocab weight
-declares its logical row count; see ``_layouts``.
+declared by the layer that fuses it, each segment by name (``ColumnParallelLinear(fused_segments=(("q", 4096), ...))``);
+the checkpoint records the names, and a load into a weight declaring other segments or another order is refused. A
+padded vocab weight declares its logical row count; see ``_layouts``.
 """
 
 from ._errors import (
