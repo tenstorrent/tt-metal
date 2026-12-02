@@ -11,6 +11,11 @@ from tests.ttnn.unit_tests.operations.test_utils import create_ttnn_tilized_tens
 
 pytestmark = pytest.mark.use_module_device
 
+# Tolerance for the fp32-accumulation tests below. The norm comes back in bf16, so its rounding alone is up to 2^-8
+# relative. The 2e-3 on top covers the rest: step1 rounds each |x|^p to 19 bits on its way through the FPU, and the
+# fp32 root costs a few fp32 ulps. On main the large-gradient cases read 40% low or worse, far outside this margin.
+PRECISE_NORM_RTOL = 2e-3 + 2**-8
+
 # Nightly has no clip_grad_norm helper (its logic is inline in test_* functions), so this file has its own.
 
 
@@ -98,11 +103,45 @@ def test_moreh_clip_grad_norm_corner_cases(input_shapes, clip_ratio, error_if_no
     )
 
 
+def check_norm_against_fp64(grads, norm_type, device):
+    tt_grads = [create_ttnn_tilized_tensor(grad, device, ttnn.bfloat16) for grad in grads]
+    expected = torch.linalg.vector_norm(torch.cat([grad.double().flatten() for grad in grads]), ord=norm_type)
+    actual = ttnn.to_torch(ttnn.moreh_clip_grad_norm(tt_grads, 1e9, norm_type)).reshape(1).double()
+    assert torch.allclose(actual, expected.reshape(1), rtol=PRECISE_NORM_RTOL, atol=0), (actual, expected)
+
+
+@pytest.mark.merge_gate
+@pytest.mark.parametrize("num_tiles", [4096, 16384])
 @pytest.mark.parametrize("norm_type", [2.0, 1.0], ids=["p2", "p1"])
-def test_moreh_clip_grad_norm_large_gradient(norm_type, device):
+def test_moreh_clip_grad_norm_large_gradient_precise(num_tiles, norm_type, device):
     torch.manual_seed(0)
-    grad = ((torch.rand(1, 1, 32 * 4096, 32) * 2 - 1) * 1e-3).bfloat16()
+    grad = ((torch.rand(1, 1, 32 * num_tiles, 32) * 2 - 1) * 1e-3).bfloat16()
+    check_norm_against_fp64([grad], norm_type, device)
+
+
+@pytest.mark.merge_gate
+@pytest.mark.parametrize("norm_type", [2.0, 1.0], ids=["p2", "p1"])
+def test_moreh_clip_grad_norm_many_gradients(norm_type, device):
+    # 300 gradients of 1 to 256 tiles, most of them unaligned, with scales from 1e-3 to 10, so step2 adds
+    # per-gradient sums of very different sizes over several launches of step1.
+    torch.manual_seed(0)
+    grads = []
+    for _ in range(300):
+        ht, wt = torch.randint(1, 17, (2,)).tolist()
+        pad_h, pad_w = torch.randint(0, 32, (2,)).tolist()
+        scale = 10.0 ** torch.empty(1).uniform_(-3, 1).item()
+        grads.append((torch.randn(1, 1, 32 * ht - pad_h, 32 * wt - pad_w) * scale).bfloat16())
+    check_norm_against_fp64(grads, norm_type, device)
+
+
+@pytest.mark.merge_gate
+@pytest.mark.parametrize("bad_value", [float("inf"), float("nan")], ids=["inf", "nan"])
+@pytest.mark.parametrize("norm_type", [2.0, 1.0], ids=["p2", "p1"])
+def test_moreh_clip_grad_norm_nonfinite_gradient(bad_value, norm_type, device, expect_error):
+    # One inf or NaN element makes the norm non-finite, so error_if_nonfinite raises.
+    torch.manual_seed(0)
+    grad = torch.rand(1, 1, 32, 32).bfloat16()
+    grad[0, 0, 0, 0] = bad_value
     tt_grad = create_ttnn_tilized_tensor(grad, device, ttnn.bfloat16)
-    expected = torch.linalg.vector_norm(grad.double().flatten(), ord=norm_type).reshape(1)
-    actual = ttnn.to_torch(ttnn.moreh_clip_grad_norm([tt_grad], 1e9, norm_type)).reshape(1).double()
-    assert torch.allclose(actual, expected, rtol=0.05, atol=0), (actual, expected)
+    with expect_error(RuntimeError, "The total norm of order"):
+        ttnn.moreh_clip_grad_norm([tt_grad], 1.0, norm_type, error_if_nonfinite=True)
