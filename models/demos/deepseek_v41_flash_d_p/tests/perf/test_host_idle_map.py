@@ -879,8 +879,7 @@ def test_host_idle_map(mesh_device, monkeypatch):
         model.use_decoder_skip("decode")
     saved_state = model.state
     print(
-        f"HOST_HIDE={settings.get('HOST_HIDE')} ENGRAM_TABLE={settings.get('ENGRAM_TABLE')} cases {cases} at p{p}, "
-        f"{len(LENS)} slots at {want}",
+        f"ENGRAM_TABLE={settings.get('ENGRAM_TABLE')} cases {cases} at p{p}, " f"{len(LENS)} slots at {want}",
         flush=True,
     )
     text = PositionGolden(S, (len(LENS) - 1) * SHIFT + p + chunk, chunk).tokens()

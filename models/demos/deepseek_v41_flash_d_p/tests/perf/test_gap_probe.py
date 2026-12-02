@@ -42,9 +42,6 @@ BATCH_ITEM_VARS = (
     "GAP_WALLS",
     "GAP_CPROF",
     "GAP_PROF",
-    "GAP_AB",
-    "GAP_AB_KEY",
-    "GAP_AB_POS",
 )
 BATCH_LAYERS = "executed"  # (the ladder's load: layers 0-20 under decode)
 CHUNK = _pc.CHUNK
@@ -208,8 +205,6 @@ def _side_by_side(p: int, a: dict, b: dict) -> None:
 def test_gap_ops(mesh_device, monkeypatch):
     if mesh_device is None:
         pytest.skip("device test")
-    if os.environ.get("GAP_AB", "") == "1":
-        pytest.skip("GAP_AB=1: the A/B check only")
     assert int(S.data["target"]["chunk"]) == CHUNK, "run with BRINGUP_CHUNK=8192"
     assert settings.get("DECODER_SKIP") == "decode", "run with DS41_DECODER_SKIP=decode"
     from contextlib import ExitStack
@@ -291,70 +286,3 @@ def test_gap_ops(mesh_device, monkeypatch):
         r = res.get(f"p{p}", {})
         if "single8192" in r and "4x2k" in r:
             _side_by_side(p, r["single8192"], r["4x2k"])
-
-
-@mesh_parametrize(timeout_s=3600)
-def test_gap_ab(mesh_device, monkeypatch):
-    """PB.GAP's switch (GAP_AB_KEY, default PACKED_CWRITE_FAST) off vs on, bit for bit: the same 4 x 2k chunk (its real
-    previous chunk first) at GAP_AB_POS on slots 0-3 with the switch off and on slots 4-7 with it on (slots nothing
-    wrote before, DS41-348); every compressed served record of [0, p + 2048) of every segment compared by digest."""
-    if mesh_device is None:
-        pytest.skip("device test")
-    if os.environ.get("GAP_AB", "") != "1":
-        pytest.skip("GAP_AB")
-    from models.demos.deepseek_v41_flash_d_p.tests import test_skip_positions as SP
-
-    key = os.environ.get("GAP_AB_KEY", "PACKED_CWRITE_FAST")
-    p = int(os.environ.get("GAP_AB_POS", "139264"))
-    layers = batch.run_layers(S, list(S.layers()), last_chunk=False)
-    deploy = int(S.get("deploy.seq") or S.get("target.seq"))
-    cap = -(-deploy // CHUNK) * CHUNK
-    want = max(cap, int(S.data["target"]["seq"]))
-    monkeypatch.setitem(S.data["target"], "seq", want)
-    monkeypatch.setenv("WALLS_FRESH_SLOTS", str(2 * len(LENS)))
-    runtime, adapter, hf, params = SP._runtime(mesh_device, layers, CHUNK, want)
-    model = runtime.model
-    loaded = model.skip_mode
-    if loaded != "decode":
-        model.use_decoder_skip("decode")
-    text = PositionGolden(S, (len(LENS) - 1) * SHIFT + p + CHUNK, CHUNK).tokens()
-    kv = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf, params=params)
-    import ttnn
-    from models.demos.deepseek_v41_flash_d_p.tt import packed_device as PD
-    from models.demos.deepseek_v41_flash_d_p.tt.packed import ChunkDescriptor, Segment
-
-    n = len(LENS)
-    digs = {}
-    try:
-        with _pc.packed("on"), _pc.switch("PACKED_GLUED", "on"):
-            for side, val in (("off", "off"), ("on", "on")):
-                base = 0 if side == "off" else n
-                states = [runtime.state(kv, base + k) for k in range(n)]
-                with _pc.switch(key, val):
-                    for prev in (True, False):
-                        segs, ids = [], []
-                        for k in range(n):
-                            s = p - (LENS[k] if prev else 0)
-                            segs.append(Segment(base + k, s, s + LENS[k], None))
-                            ids.append(text[k * SHIFT + s : k * SHIFT + s + LENS[k]].long())
-                        desc = ChunkDescriptor.packed(CHUNK, segs)
-                        inp = PD.make_input(mesh_device, desc, ids)
-                        nat = PD.ids_from_input(mesh_device, inp, desc)
-                        PD.run_chunk(model, desc, nat, states, layers, last=False, inp=inp)
-                        model.sync()
-                        ttnn.deallocate(inp)
-                d = {}
-                for k, st in enumerate(states):
-                    for i in sorted(st.compress):
-                        for name, t in st.compress[i].by_config().items():
-                            d[(k, i, name)] = _pc.digest(t.to_host(p + LENS[k]))
-                digs[side] = d
-    finally:
-        _free_states(runtime, kv)
-        if loaded != "decode":
-            model.use_decoder_skip(loaded)
-    a, b = digs["off"], digs["on"]
-    bad = [k for k in a if a[k] != b.get(k)]
-    print(f"GAP AB {key} p{p}: {len(a)} served records compared, {len(bad)} differ: {bad[:8]}")
-    metrics.record(f"gap_ab_{key.lower()}_mismatches_p{p}", len(bad))
-    assert a and not bad, bad[:8]

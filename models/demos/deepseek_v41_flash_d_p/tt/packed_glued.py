@@ -493,194 +493,6 @@ def _rows_in_rows(src: ttnn.Tensor, dst: ttnn.Tensor, cst: ttnn.Tensor, t: int, 
 
 
 # ---------------------------------------------------------------------------------------------- GluedSend
-_GSEND_KERNEL = r"""
-#include <cstdint>
-#include "api/dataflow/dataflow_api.h"
-#if G_SEND
-#include "hostdev/fabric_edm_packet_header.hpp"
-#include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
-#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
-#include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
-using namespace tt::tt_fabric;
-#endif
-
-constexpr uint32_t PAGE = get_compile_time_arg_val(0);  // bytes a page (a row)
-constexpr uint32_t SEG = get_compile_time_arg_val(1);   // bytes a packet (whole 64 B lines)
-constexpr uint32_t NSEG = get_compile_time_arg_val(2);  // packets a page
-constexpr uint32_t NP = get_compile_time_arg_val(3);    // rows a carry (128)
-constexpr uint32_t B = get_compile_time_arg_val(4);     // pages read a NoC barrier
-constexpr uint32_t Q0 = get_compile_time_arg_val(5);    // the first of the chip's own rows sent (its last NP)
-constexpr uint32_t C0 = get_compile_time_arg_val(6);    // the region row of carry block 0 (128 + R)
-constexpr uint32_t NS = get_compile_time_arg_val(7);    // segments (carry blocks, tail tensors)
-constexpr uint32_t SLOT = (SEG + 63) & ~63u;
-constexpr auto r_args = TensorAccessorArgs<8>();
-constexpr auto o_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();
-constexpr auto t0_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
-constexpr auto t1_args = TensorAccessorArgs<t0_args.next_compile_time_args_offset()>();
-constexpr auto t2_args = TensorAccessorArgs<t1_args.next_compile_time_args_offset()>();
-constexpr auto t3_args = TensorAccessorArgs<t2_args.next_compile_time_args_offset()>();
-constexpr auto t4_args = TensorAccessorArgs<t3_args.next_compile_time_args_offset()>();
-constexpr auto t5_args = TensorAccessorArgs<t4_args.next_compile_time_args_offset()>();
-
-template <typename Acc, typename Reg>
-inline void carry_copy(const Acc& T, const Reg& Rg, uint32_t buf, uint32_t base, uint32_t rot, uint32_t row0) {
-    for (uint32_t p0 = 0; p0 < NP; p0 += B) {
-        const uint32_t nb = (NP - p0) < B ? (NP - p0) : B;
-        for (uint32_t s = 0; s < NSEG; ++s) {
-            const uint32_t off = s * SEG;
-            const uint32_t bytes = (PAGE - off) < SEG ? (PAGE - off) : SEG;
-            for (uint32_t i = 0; i < nb; ++i) {
-                noc_async_read(T.get_noc_addr(base + (p0 + i + rot) % NP, off), buf + i * SLOT, bytes);
-            }
-            noc_async_read_barrier();
-            for (uint32_t i = 0; i < nb; ++i) {
-                noc_async_write(buf + i * SLOT, Rg.get_noc_addr(row0 + p0 + i, off), bytes);
-            }
-            noc_async_write_barrier();
-        }
-    }
-}
-
-void kernel_main() {
-    size_t a = 0;
-    const uint32_t region = get_arg_val<uint32_t>(a++);
-    const uint32_t rows = get_arg_val<uint32_t>(a++);
-    const uint32_t sem = get_arg_val<uint32_t>(a++);  // the arrival counter (same address on every chip)
-    const uint32_t px = get_arg_val<uint32_t>(a++);
-    const uint32_t py = get_arg_val<uint32_t>(a++);
-    const uint16_t mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(a++));
-    const uint16_t chip_id = static_cast<uint16_t>(get_arg_val<uint32_t>(a++));
-    uint32_t tail[6];
-    for (uint32_t t = 0; t < 6; ++t) {
-        tail[t] = get_arg_val<uint32_t>(a++);
-    }
-    const size_t v = a;  // per segment: active, tail tensor, first page, rotation (per-run values)
-    a += 4 * NS;
-    const auto R = TensorAccessor(r_args, region, PAGE);
-    const auto O = TensorAccessor(o_args, rows, PAGE);
-    cb_reserve_back(0, 1);
-    const uint32_t buf = (get_write_ptr(0) + 63) & ~63u;
-#if G_SEND
-    auto conn = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(a);
-    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = PacketHeaderPool::allocate_header();
-#if (defined(ROUTING_MODE) && ((ROUTING_MODE & ROUTING_MODE_2D) != 0))
-    (void)fabric_set_unicast_route(hdr, chip_id, mesh_id);
-#else
-#error "the glued window send needs a 2D fabric (agent rule 4)"
-#endif
-    conn.open();
-    const uint64_t arrival = get_noc_addr(px, py, sem);
-    constexpr uint32_t total = NP * NSEG;
-    uint32_t k = 0;
-    for (uint32_t p0 = 0; p0 < NP; p0 += B) {
-        const uint32_t nb = (NP - p0) < B ? (NP - p0) : B;
-        for (uint32_t s = 0; s < NSEG; ++s) {
-            const uint32_t off = s * SEG;
-            const uint32_t bytes = (PAGE - off) < SEG ? (PAGE - off) : SEG;
-            for (uint32_t i = 0; i < nb; ++i) {
-                noc_async_read(O.get_noc_addr(Q0 + p0 + i, off), buf + i * SLOT, bytes);
-            }
-            noc_async_read_barrier();
-            for (uint32_t i = 0; i < nb; ++i) {
-                const uint64_t dst = R.get_noc_addr(p0 + i, off);  // the receiver's region (same buffer address)
-                if (++k == total) {
-                    hdr->to_noc_fused_unicast_write_atomic_inc(NocUnicastAtomicIncFusedCommandHeader{dst, arrival, 1, true}, bytes);
-                } else {
-                    hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, bytes);
-                }
-                conn.wait_for_empty_write_slot();
-                conn.send_current_slot_non_blocking(buf + i * SLOT, bytes, reinterpret_cast<uint32_t>(hdr));
-                noc_async_writes_flushed();
-            }
-        }
-    }
-    conn.close();
-#else
-    (void)px;
-    (void)py;
-    (void)mesh_id;
-    (void)chip_id;
-#endif
-    // every continuing segment's slot carry into its block (the same rows on every chip)
-    for (uint32_t s = 0; s < NS; ++s) {
-        if (get_arg_val<uint32_t>(v + 4 * s) == 0) {
-            continue;
-        }
-        const uint32_t t = get_arg_val<uint32_t>(v + 4 * s + 1);
-        const uint32_t base = get_arg_val<uint32_t>(v + 4 * s + 2);
-        const uint32_t rot = get_arg_val<uint32_t>(v + 4 * s + 3);
-        const uint32_t row0 = C0 + s * NP;
-        if (t == 0) {
-            carry_copy(TensorAccessor(t0_args, tail[0], PAGE), R, buf, base, rot, row0);
-        } else if (t == 1) {
-            carry_copy(TensorAccessor(t1_args, tail[1], PAGE), R, buf, base, rot, row0);
-        } else if (t == 2) {
-            carry_copy(TensorAccessor(t2_args, tail[2], PAGE), R, buf, base, rot, row0);
-        } else if (t == 3) {
-            carry_copy(TensorAccessor(t3_args, tail[3], PAGE), R, buf, base, rot, row0);
-        } else if (t == 4) {
-            carry_copy(TensorAccessor(t4_args, tail[4], PAGE), R, buf, base, rot, row0);
-        } else {
-            carry_copy(TensorAccessor(t5_args, tail[5], PAGE), R, buf, base, rot, row0);
-        }
-    }
-#if G_RECV
-    volatile tt_l1_ptr uint32_t* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem);
-    noc_semaphore_wait_min(arrived, 1);
-    noc_semaphore_inc(get_noc_addr(sem), 0u - 1u);
-    noc_async_atomic_barrier();
-#endif
-}
-"""
-
-_GRING_KERNEL = r"""
-#include <cstdint>
-#include "api/dataflow/dataflow_api.h"
-
-constexpr uint32_t PAGE = get_compile_time_arg_val(0);   // bytes a row (a page)
-constexpr uint32_t B = get_compile_time_arg_val(1);      // rows read a NoC barrier
-constexpr uint32_t RP = get_compile_time_arg_val(2);     // ring pieces a segment
-constexpr uint32_t NS = get_compile_time_arg_val(3);     // segments
-constexpr uint32_t QR = get_compile_time_arg_val(4);     // the chip's own rows
-constexpr uint32_t W0 = get_compile_time_arg_val(5);     // the region row of own row 0 (128)
-constexpr auto o_args = TensorAccessorArgs<6>();
-constexpr auto r_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
-constexpr auto g_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();
-
-template <typename Src, typename Dst>
-inline void copy_rows(const Src& S, const Dst& D, uint32_t buf, uint32_t s0, uint32_t d0, uint32_t n) {
-    for (uint32_t r = 0; r < n; r += B) {
-        const uint32_t nb = (n - r) < B ? (n - r) : B;
-        for (uint32_t i = 0; i < nb; ++i) {
-            noc_async_read(S.get_noc_addr(s0 + r + i), buf + i * PAGE, PAGE);
-        }
-        noc_async_read_barrier();
-        for (uint32_t i = 0; i < nb; ++i) {
-            noc_async_write(buf + i * PAGE, D.get_noc_addr(d0 + r + i), PAGE);
-        }
-        noc_async_write_barrier();
-    }
-}
-
-void kernel_main() {
-    const uint32_t rows = get_arg_val<uint32_t>(0);
-    const uint32_t region = get_arg_val<uint32_t>(1);
-    const auto O = TensorAccessor(o_args, rows, PAGE);
-    const auto R = TensorAccessor(r_args, region, PAGE);
-    const uint32_t buf = (get_write_ptr(1) + 63) & ~63u;
-    copy_rows(O, R, buf, 0, W0, QR);  // the chip's own rows into the region
-    for (uint32_t s = 0; s < NS; ++s) {  // every segment's ring pieces into its slot's ring (from this chip's rows)
-        const auto G = TensorAccessor(g_args, get_arg_val<uint32_t>(2 + s), PAGE);
-        for (uint32_t p = 0; p < RP; ++p) {
-            const uint32_t x = 2 + NS + 3 * (s * RP + p);
-            const uint32_t n = get_arg_val<uint32_t>(x + 2);
-            if (n) {
-                copy_rows(O, G, buf, get_arg_val<uint32_t>(x), get_arg_val<uint32_t>(x + 1), n);
-            }
-        }
-    }
-}
-"""
 
 
 class GluedSend:
@@ -746,69 +558,6 @@ class GluedSend:
         self.scratch_ring = [alloc(RING) for _ in range(GLUED_SEGS)]
         for t in self.scratch_tail + self.scratch_ring:
             ccl.pin(mesh, t)
-        self._pps = {}
-
-    def _build(self, region, rows, tails, rings):
-        acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
-        cc = ttnn.CoreCoord(*self.CORE)
-        x0, y0 = self.CORE
-        md = ttnn.MeshProgramDescriptor()
-        R, C = tuple(self.mesh.shape)
-        ra, oa = int(region.buffer_address()), int(rows.buffer_address())
-        ta = [int(t.buffer_address()) for t in tails]
-        ga = [int(t.buffer_address()) for t in rings]
-        ct0 = [self.page, self.seg, self.nseg, WINDOW, self.batch, self.q_rows - WINDOW, WINDOW + self.q_rows]
-        ct0 += [GLUED_SEGS] + acc(region) + acc(rows)
-        for t in tails:
-            ct0 += acc(t)
-        ct1 = [self.page, self.COPY_BATCH, RING_PIECES, GLUED_SEGS, self.q_rows, WINDOW] + acc(rows) + acc(region)
-        ct1 += acc(rings[0])
-        for q in range(self.n):
-            r, c = divmod(q, C)
-            rng = ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(r, c), ttnn.MeshCoordinate(r, c))
-            send, recv, args, link = self._chips[q]
-            p = ttnn.ProgramDescriptor()
-            p.cbs = [
-                ttnn.CBDescriptor(
-                    total_size=self.batch * self.slot + 64,
-                    core_ranges=self.crs,
-                    format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint8, self.batch * self.slot + 64)],
-                ),
-                ttnn.CBDescriptor(
-                    total_size=self.COPY_BATCH * self.page + 64,
-                    core_ranges=self.crs,
-                    format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.uint8, self.COPY_BATCH * self.page + 64)],
-                ),
-            ]
-            a = [ra, oa] + list(args) + ta + [0] * (4 * GLUED_SEGS)
-            if send:
-                a += list(ttnn.setup_fabric_connection(self.mesh, *link, p, cc))
-            rt = ttnn.RuntimeArgs()
-            rt[cc.x][cc.y] = a
-            crt = ttnn.RuntimeArgs()
-            crt[x0][y0] = [oa, ra] + ga + [0] * (3 * RING_PIECES * GLUED_SEGS)
-            src = f"#define G_SEND {int(send)}\n#define G_RECV {int(recv)}\n" + _GSEND_KERNEL
-            dm = lambda pr, nc: ttnn.DataMovementConfigDescriptor(processor=pr, noc=nc)  # noqa: E731
-            p.kernels = [
-                ttnn.KernelDescriptor(
-                    kernel_source=src,
-                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                    core_ranges=self.crs,
-                    compile_time_args=ct0,
-                    runtime_args=rt,
-                    config=dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default),
-                ),
-                ttnn.KernelDescriptor(
-                    kernel_source=_GRING_KERNEL,
-                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                    core_ranges=self.crs,
-                    compile_time_args=ct1,
-                    runtime_args=crt,
-                    config=dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default),
-                ),
-            ]
-            md[rng] = p
-        return md
 
     def __call__(
         self, region, rows, tails: list, rings: list, pieces: list, carries: list, anchor=None, chips=None
@@ -870,7 +619,7 @@ class GluedSend:
         filt = chips is not None
         plans = self.__dict__.setdefault("_nplans", {})  # (PK8.2: one plan a mode; DS41-353: an older instance)
         plan = plans.get(filt)
-        if plan is None:  # (NC.3: ttnn.layer_send; P1.8: the Python prepared route is gone, ``_build`` kept)
+        if plan is None:  # (NC.3: ttnn.layer_send; P1.8: the Python prepared route is gone; CU.1: its ``_build`` too)
             from .window_send import K_GLUED, native_plan
 
             consts = [self.page, self.seg, self.nseg, WINDOW, self.batch, self.slot, self.q_rows, S]
@@ -1821,7 +1570,6 @@ class GluedCall(OneCall):
     def _region(self, att, kv: ttnn.Tensor, i: int) -> ttnn.Tensor:
         g, gg = att.geo, self.geo
         assert att.region is not None and att.region.dtype == ttnn.bfloat16, "PACKED_ATTN_ONECALL=on: bf16_tiles"
-        assert settings.get("ATTN_FUSE") == "on", "PACKED_ATTN_ONECALL=on: ATTN_FUSE=on"
         assert int(kv.shape[-2]) == g.q_rows == gg.R, (kv.shape, g.q_rows, gg.R)
         segs = gg.segs
         for r in segs:
@@ -1843,7 +1591,6 @@ class GluedCall(OneCall):
             cache, start, s = r.state.window[i], r.start, r.lane
             rings[s] = cache.ring.t
             if start > 0 and not cache.carry_masked(start):
-                assert cache.carry_owner(start) is None, "a ring keeps the carry"
                 if snap[j]:  # (the slot's served snapshot, read in place: carry row i at row (start + i) % 128)
                     sn = cache.snap
                     tails[s], carries[s] = sn.tensor, (sn.batch * sn.rows, start % WINDOW)

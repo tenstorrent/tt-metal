@@ -47,10 +47,9 @@ def glued_on() -> bool:
 
 
 def chips_on() -> bool:
-    """PB.9G PACKED_CHIPS=on (call-time, bringup/hooks.py batch_call_settings): every packed chunk on chip-aligned
-    lanes (each segment owns whole chips; tt/packed.GluedChunk(align = rows a chip)). off: PB.9X's back-to-back glued
-    layout (the A/B's previous side)."""
-    return settings.get("PACKED_CHIPS") == "on"
+    """PB.9G PACKED_CHIPS=on (its only value since CU.1, which removed PB.9X's back-to-back glued layout): every
+    packed chunk on chip-aligned lanes (each segment owns whole chips; tt/packed.GluedChunk(align = rows a chip))."""
+    return True
 
 
 STATS = {"onecall": 0, "trivial": 0, "fallback": 0}  # PB.9G: packed chunks by path since load (fallback: none exists;

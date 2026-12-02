@@ -166,31 +166,27 @@ def max_grid(dev=None):
 def dm_grid(dev=None):
     """The ``max_grid`` of a DATA-MOVEMENT fork or of one of the model's own data-movement ops (P1.4, owner 2026-11-30:
     main's convention, matmuls only are capped): None (the op's whole grid, 12 x 10 on the Galaxy), except inside a
-    gather-hide region (``in_region``: the compute sub-device, max_grid). DM_GRID=capped: max_grid everywhere (the
-    behaviour before P1.4). None wherever no cap applies."""
+    gather-hide region (``in_region``: the compute sub-device, max_grid). None wherever no cap applies. (DM_GRID=capped,
+    max_grid everywhere as before P1.4, was removed in CU.1.)"""
     g = _caps(dev)[0]
-    if g is None or _REGION[0] > 0 or settings.get("DM_GRID") == "capped":
+    if g is None or _REGION[0] > 0:
         return g
     return None
 
 
 def nonmm_grid(dev=None):
     """The ``max_grid`` of a bring-up fork with NO matmul phase that was capped as a whole before P1.6d (mhc_pre_xing in
-    every mode, plain mhc_post): CORE_CAPS=matmul (agent rule 18, owner 2026-12-01): ``dm_grid`` (the whole grid; a
-    gather-hide region's compute sub-device inside one); CORE_CAPS=op: max_grid (the grids before P1.6d). These forks
-    split independent units (token rows, y column tiles, elements) over their cores: the same bytes on any grid."""
-    if settings.get("CORE_CAPS") == "op":
-        return max_grid(dev)
+    every mode, plain mhc_post): ``dm_grid`` (agent rule 18, owner 2026-12-01: the whole grid; a gather-hide region's
+    compute sub-device inside one; CORE_CAPS=op, max_grid, was removed in CU.1). These forks split independent units
+    (token rows, y column tiles, elements) over their cores: the same bytes on any grid."""
     return dm_grid(dev)
 
 
 def rope_grid(dev=None):
     """The ``max_grid`` of the RoPE fork (ttnn.bringup.rotary_embedding_indexed, plain and chain modes): its compute is
     llama's rotary kernel, ``matmul_tiles(x, trans_mat)`` on every core of the op, so the whole op is a matmul program
-    under agent rule 18 (owner 2026-12-01): CORE_CAPS=matmul: max_grid (11 x 10 on a Galaxy); CORE_CAPS=op: dm_grid
-    (P1.4's whole grid, 120 matmul cores on a Galaxy). Rows are independent: the same bytes on any grid."""
-    if settings.get("CORE_CAPS") == "op":
-        return dm_grid(dev)
+    under agent rule 18 (owner 2026-12-01): max_grid (11 x 10 on a Galaxy; CORE_CAPS=op, P1.4's whole grid, was removed
+    in CU.1). Rows are independent: the same bytes on any grid."""
     return max_grid(dev)
 
 

@@ -4,24 +4,13 @@
 """DeepSeek-V4.1 RoPE on the device, exact in fp32 (reference/ds41_ref.py:rope; inference apply_rotary_emb).
 
 The reference rotates the last R = 64 dims of a vector as 32 adjacent pairs (complex numbers, the interleaved / Meta
-order) by the fp32 angle pos * freq[k] (``rope_table``). Here the pairs arrive DE-interleaved: the producing matmul's
-weight rows are permuted at load (``deinterleave_perm``) so the tail is [x_even (32) | x_odd (32)], two tile-aligned
-column blocks. Then, all on the SFPU in fp32 (fp32 x fp32 eltwise never passes the FPU, K-30):
-
-    re = xe c - xo s       ro = xe s + xo c       (the reference's complex product, term for term)
-    tail [re | ro] -> ROW_MAJOR [R, 2, 32] -> transpose -> [R, 32, 2] -> [R, 64]: back to the interleaved order
-                                                  (data movement only; bit-exact on device, probe in BREADCRUMBS)
-
-ATTN_GLUE=on (P.15): the interleave / de-interleave is a ``PairPerm`` 0/1 matmul on the bf16 tail instead (after
-the cast that follows every site; exact at HiFi4), and the rope's last add / subtract write bf16 directly (the same
-RNE as ttnn.typecast): ``rope_deinterleaved_bf16`` (kv, compressor), ``rope_heads(..., dtype=bf16)`` (q, indexer q,
-the attention output).
-
-ROPE_IMPL=on (P.17, the default): none of the above. Every site is ONE stock
-``ttnn.experimental.deepseek_prefill.rotary_embedding_indexed`` (``rope_stock``) on bf16 heads in the checkpoint's
-interleaved order (no weight row permutation): the Meta pair order with the rotation trans-mat (``rot_mats``; its
-transpose rotates back), cos / sin [rows, 64] bf16 with each angle twice (``pair_table``), the tail roped in place
-(rotary_offset) or the q nope prepended (concat_prefix). bf16 tables: the op refuses fp32 cos / sin.
+order) by the fp32 angle pos * freq[k] (``rope_table``). Every site is ONE
+``ttnn.experimental.deepseek_prefill.rotary_embedding_indexed`` (``rope_stock``) or one rope chain fork call
+(``rope_chain``) on bf16 heads in the checkpoint's interleaved order (no weight row permutation): the Meta pair order
+with the rotation trans-mat (``rot_mats``; its transpose rotates back), cos / sin [rows, 64] bf16 with each angle
+twice (``pair_table``), the tail roped in place (rotary_offset) or the q nope prepended (concat_prefix). bf16
+tables: the op refuses fp32 cos / sin. CU.1 removed the de-interleaved fp32 SFPU rope and the PairPerm
+(ROPE_IMPL / ATTN_GLUE off).
 
 cos / sin: ``RopeTable`` holds the reference's own fp32 table (torch.polar of the fp32 angles) for positions
 [0, max_seq), [1, 1, max_seq, 32] fp32 TILE, replicated, built once at load. Per chunk it is sliced on the device at
@@ -36,25 +25,21 @@ import torch
 import ttnn
 
 from . import host_alloc
-from . import mm_configs as mm
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS
-from .cores import from_torch, in_region, rope_grid, sub_cores, sub_cores_tiled, to_rm
-from .settings import settings
+from .cores import from_torch, rope_grid, sub_cores
 
 
 def glue() -> bool:
     """ATTN_GLUE=on (P.15): the attention / RoPE glue folded into ops (``PairPerm``, nlp_create_q_heads_split,
-    the bf16 output path; tt/settings.py)."""
-    return settings.get("ATTN_GLUE") == "on"
+    the bf16 output path; tt/settings.py). The only path since CU.1."""
+    return True
 
 
 def stock() -> bool:
     """ROPE_IMPL=on (P.17): every RoPE site through one stock rotary_embedding_indexed call (``rope_stock``) on bf16
-    heads in the checkpoint's (interleaved) order; off = the fp32 SFPU chains below on de-interleaved rows."""
-    on = settings.get("ROPE_IMPL") == "on"
-    assert not on or glue(), "ROPE_IMPL=on builds on ATTN_GLUE=on (tt/settings.py)"
-    return on
+    heads in the checkpoint's (interleaved) order. The only path since CU.1."""
+    return True
 
 
 def rot_mats(mesh) -> tuple[ttnn.Tensor, ttnn.Tensor]:
@@ -103,36 +88,20 @@ def rope_stock(
     ttnn.bringup.rotary_embedding_indexed, one program for the mesh instead of one per chip (the fork's former
     `uniform` option, automatic since P1.4 for kv_actual_global 0); off: the stock op (one program a chip; the fork
     inside a gather-hide region, where the stock op takes no grid). Grid: rope_grid (P1.6d, rule 18: the compute is a
-    matmul on every core, so max_grid; CORE_CAPS=op: P1.4's dm_grid, the whole grid).
+    matmul on every core, so max_grid).
     ``site`` / ``mesh`` (FORK_OUT_BUFFERS=on, P.16): the call writes that site's load-time output (tt/host_alloc.py) when its
     spec has one, and returns that very object."""
     rd = cos.shape[-1]
-    if settings.get("ROPE_UNIFORM_PROGRAM") == "on":
-        # P.5: the fork's one program for the mesh (automatic since P1.4: kv_actual_global is 0 on pre-sliced rows,
-        # checked by the op on every call)
-        out = None
-        if site is not None:
-            shape = list(x.shape)
-            if prefix is not None:
-                shape[-1] += int(prefix.shape[-1])
-            out = host_alloc.fork_out(mesh, site, shape, x.dtype)
-        if out is not None:  # (the kept object: the op returns a new wrapper of its buffer, DS41-149)
-            ttnn.bringup.rotary_embedding_indexed(
-                x,
-                cos,
-                sin,
-                trans,
-                0,
-                SP_AXIS,
-                memory_config=DRAM,
-                rotary_dim=rd,
-                rotary_offset=x.shape[-1] - rd,
-                concat_prefix=prefix,
-                output_tensor=out,
-                max_grid=rope_grid(),  # P1.6d: llama's x @ trans_mat on every core: a matmul program
-            )
-            return out
-        return ttnn.bringup.rotary_embedding_indexed(
+    # P.5: the fork's one program for the mesh (automatic since P1.4: kv_actual_global is 0 on pre-sliced rows,
+    # checked by the op on every call); CU.1 removed ROPE_UNIFORM_PROGRAM=off (the stock op) and CORE_CAPS=op
+    out = None
+    if site is not None:
+        shape = list(x.shape)
+        if prefix is not None:
+            shape[-1] += int(prefix.shape[-1])
+        out = host_alloc.fork_out(mesh, site, shape, x.dtype)
+    if out is not None:  # (the kept object: the op returns a new wrapper of its buffer, DS41-149)
+        ttnn.bringup.rotary_embedding_indexed(
             x,
             cos,
             sin,
@@ -143,15 +112,11 @@ def rope_stock(
             rotary_dim=rd,
             rotary_offset=x.shape[-1] - rd,
             concat_prefix=prefix,
+            output_tensor=out,
             max_grid=rope_grid(),  # P1.6d: llama's x @ trans_mat on every core: a matmul program
         )
-    # (ROPE_UNIFORM_PROGRAM=off: the stock op's per-coordinate programs; inside a gather-hide region the fork, the
-    # only one that takes a grid, DS41-382; P1.6d CORE_CAPS=matmul: the fork wherever the matmul cap applies, its
-    # compute being a matmul on every core)
-    g = rope_grid()
-    grid = {"max_grid": g} if (in_region() or (g is not None and settings.get("CORE_CAPS") == "matmul")) else {}
-    op = ttnn.bringup.rotary_embedding_indexed if grid else ttnn.experimental.deepseek_prefill.rotary_embedding_indexed
-    return op(
+        return out
+    return ttnn.bringup.rotary_embedding_indexed(
         x,
         cos,
         sin,
@@ -162,14 +127,14 @@ def rope_stock(
         rotary_dim=rd,
         rotary_offset=x.shape[-1] - rd,
         concat_prefix=prefix,
-        **grid,
+        max_grid=rope_grid(),  # P1.6d: llama's x @ trans_mat on every core: a matmul program
     )
 
 
 def rope_chains() -> bool:
     """ROPE_CHAINS=on (P.22): the attention q / output and indexer q chains as single chain-mode calls of the fork
     ttnn.bringup.rotary_embedding_indexed (tt/settings.py); takes effect on the ROPE_IMPL=on paths named there."""
-    return settings.get("ROPE_CHAINS") == "on"
+    return True  # (the only path since CU.1)
 
 
 def rope_chain(x, cos, sin, trans, rotary_offset: int, out=None, **chain) -> ttnn.Tensor:
@@ -197,37 +162,7 @@ def rope_chain(x, cos, sin, trans, rotary_offset: int, out=None, **chain) -> ttn
 def indexer_glue() -> bool:
     """INDEXER_GLUE=on (P.16): the indexer / shared-source glue folded into ops or computed once per chunk (the
     rope rows memo here, tt/sparse_attention.ChunkMemo, the score op's block max / bias; tt/settings.py)."""
-    return settings.get("INDEXER_GLUE") == "on"
-
-
-class LaneStarts(tuple):
-    """PB.3A (PACKED_ATTN_ONECALL=on, tt/packed_onecall.py): the starts of a packed chunk's lanes (lane i = chunk rows
-    [i L, (i + 1) L), L = chunk / lanes; 0 for a lane that computes nothing), passed where a chunk start is expected by
-    the rope tables: ``RopeTable.rows`` / ``CompressRope.rows`` then give each chip the rows of ITS lane's positions
-    (lane start + the row's offset in the lane), the rows of every lane at once. Hashable (a memo key)."""
-
-    def scaled(self, r: int) -> "LaneStarts":
-        """The lanes' first compressed rows at ratio ``r`` (start // r each)."""
-        return LaneStarts(int(s) // r for s in self)
-
-
-def lane_slices(table: ttnn.Tensor, starts: "LaneStarts", lane_rows: int, width: int) -> ttnn.Tensor:
-    """Rows [s, s + lane_rows) of ``table`` for each lane start s, concatenated in lane order ([1, 1, lanes x lane_rows,
-    width], the table's layout): the natural-order rows of a packed chunk. Exact copies of the table's rows."""
-    parts = [
-        ttnn.slice(
-            table,
-            [0, 0, int(s), 0],
-            [1, 1, int(s) + lane_rows, width],
-            memory_config=DRAM,
-            sub_core_grids=sub_cores(table),
-        )
-        for s in starts
-    ]
-    out = ttnn.concat(parts, dim=2, memory_config=DRAM, sub_core_grids=sub_cores())
-    for t in parts:
-        dealloc(t)
-    return out
+    return True  # (the only path since CU.1)
 
 
 class GluedStarts(tuple):
@@ -301,57 +236,6 @@ class RowsMemo:
                 dealloc(t)
 
 
-class PairPerm:
-    """ATTN_GLUE=on (P.15): the rope tail's pair (de-)interleave as a 0/1 [2 half, 2 half] matmul on a bf16 tensor
-    (one nonzero product per output: exact at HiFi3 / HiFi4 for any bf16 operand; HiFi2 / LoFi drop in0's last
-    mantissa bit, probe ds41_attn_glue/probe_003), replacing the ROW_MAJOR reshape to 8-byte pages of
-    ``interleave_tail`` / ``deinterleave_tail``. ``to_inter``: [even | odd] -> interleaved (e_0, o_0, e_1, ...);
-    ``to_de``: the inverse. Load-time [1, 1, 2 half, 2 half] bf16 TILE, replicated."""
-
-    def __init__(self, mesh, half: int):
-        w = 2 * half
-        src = torch.arange(w).view(2, half).t().reshape(-1)  # interleaved column i reads [even | odd] column src[i]
-        p_inter = torch.zeros(w, w)
-        p_inter[src, torch.arange(w)] = 1.0  # out[:, i] = in[:, src[i]]
-        self.half = half
-
-        def dev(t):
-            return from_torch(
-                t.reshape(1, 1, w, w).contiguous(),
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                device=mesh,
-                memory_config=DRAM,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-            )
-
-        self.to_inter, self.to_de = dev(p_inter), dev(p_inter.t())
-        # HiFi4 + fp32 DEST: the only exact setting for a bf16 data move through the FPU (not a precision choice)
-        self.ckc = ttnn.init_device_compute_kernel_config(
-            mesh.arch(),
-            math_fidelity=ttnn.MathFidelity.HiFi4,
-            math_approx_mode=False,
-            fp32_dest_acc_en=True,
-            packer_l1_acc=False,
-        )
-
-    def __call__(self, t: ttnn.Tensor, p: ttnn.Tensor, dtype=ttnn.bfloat16) -> ttnn.Tensor:
-        """t [..., R, 2 half] bf16 TILE -> its columns permuted by ``p`` (``to_inter`` / ``to_de``), in ``dtype``
-        (bf16 or fp32: exact either way). Does not consume ``t``."""
-        assert t.dtype == ttnn.bfloat16 and t.shape[-1] == 2 * self.half, (t.dtype, t.shape)
-        # through mm_configs (P.19): no config under MATMUL_CONFIG=tuned (as before), the GALAXY entry under galaxy
-        return mm.matmul(
-            t, p, site="rope.pairs", dtype=dtype, compute_kernel_config=self.ckc, memory_config=DRAM, rule=False
-        )
-
-
-def deinterleave_perm(width: int, rope_dim: int) -> torch.Tensor:
-    """Column order [0, width - R) + the tail's even then odd columns (index into the reference's interleaved order)."""
-    head = torch.arange(width - rope_dim)
-    tail = width - rope_dim + torch.arange(rope_dim).view(-1, 2).t().reshape(-1)
-    return torch.cat([head, tail])
-
-
 class RopeTable:
     """cos / sin of one rope type for positions [0, max_seq): [1, 1, max_seq, R/2] fp32 TILE, replicated (ROPE_IMPL=on:
     [1, 1, max_seq, R] bf16 TILE in the Meta pair order, ``pair_table``, and the trans-mats ``trans`` / ``trans_inv``).
@@ -375,17 +259,12 @@ class RopeTable:
                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
             )
 
-        self.stock = stock()  # ROPE_IMPL=on (P.17): [max_seq, R] bf16 pair tables for rope_stock
-        if self.stock:
-            c2, s2 = pair_table(rot)
-            self.width, self.dtype = 2 * self.half, ttnn.bfloat16
-            self.cos, self.sin = dev(c2, ttnn.bfloat16), dev(s2, ttnn.bfloat16)
-            self.trans, self.trans_inv = rot_mats(mesh)
-            self.pairs = None
-        else:
-            self.width, self.dtype = self.half, ttnn.float32
-            self.cos, self.sin = dev(rot.real, ttnn.float32), dev(rot.imag, ttnn.float32)
-            self.pairs = PairPerm(mesh, self.half) if glue() else None  # ATTN_GLUE=on (P.15)
+        self.stock = stock()  # ROPE_IMPL=on (P.17): [max_seq, R] bf16 pair tables for rope_stock (the only path, CU.1)
+        c2, s2 = pair_table(rot)
+        self.width, self.dtype = 2 * self.half, ttnn.bfloat16
+        self.cos, self.sin = dev(c2, ttnn.bfloat16), dev(s2, ttnn.bfloat16)
+        self.trans, self.trans_inv = rot_mats(mesh)
+        self.pairs = None
         self.memo = RowsMemo(indexer_glue())  # INDEXER_GLUE=on (P.16): the rows once per (start, length)
 
     def free(self, *ts) -> None:
@@ -420,43 +299,25 @@ class RopeTable:
         from .page_copy import dyn
 
         if (
-            dyn("rows") and not isinstance(start, (GluedStarts, LaneStarts)) and length % (32 * sp) == 0
+            dyn("rows") and not isinstance(start, GluedStarts) and length % (32 * sp) == 0
         ):  # PB.7C / MB.2: one start is one glued piece (the slice's start would key a program on the position)
             start = GluedStarts(((int(start), int(length)),))
         glued = isinstance(start, GluedStarts)  # PB.7B: the glued chunk's pieces (tt/packed_glued.py)
-        packed = isinstance(start, LaneStarts)  # PB.3A: each lane its own start (tt/packed_onecall.py)
         if glued:
             assert start.rows == length and length % (32 * sp) == 0, (start, length)
             assert all(s % 32 == 0 and n % 32 == 0 and s + n <= self.max_seq for s, n in start), start
-        elif packed:
-            lr = length // len(start)
-            assert lr * len(start) == length and all(s % 32 == 0 and s + lr <= self.max_seq for s in start), (start, lr)
         else:
             assert start % 32 == 0 and length % (32 * sp) == 0, (start, length, sp)
             assert start + length <= self.max_seq, f"positions up to {start + length} > the table's {self.max_seq}"
         out = []
-        fast = packed and settings.get("PACKED_HOST_FAST") == "on"
-        dyn_rows = glued and dyn("rows")
-        if dyn_rows and not fast:  # NC.7: cos and sin in ONE native program (the same pieces; tt/lane_rows.py)
+        if glued and dyn("rows"):  # NC.7: cos and sin in ONE native program (the same pieces; tt/lane_rows.py)
             from .lane_rows import glued_rows_many
 
             c, s_ = glued_rows_many([self.cos, self.sin], start, length)
             return c, s_
         for t in (self.cos, self.sin):
-            if fast:  # PB.3K: each chip its rows of every lane in one program (tt/lane_rows.py)
-                from .lane_rows import lane_rows
-
-                out.append(lane_rows(t, start, length))
-                continue
-            if dyn_rows:  # PB.7C: each chip its rows of every glued piece in one program, the pieces runtime values
-                from .lane_rows import glued_rows
-
-                out.append(glued_rows(t, start, length))
-                continue
             if glued:
                 sl = glued_slices(t, start, self.width)
-            elif packed:
-                sl = lane_slices(t, start, lr, self.width)
             else:
                 sl = ttnn.slice(
                     t,
@@ -471,168 +332,3 @@ class RopeTable:
                 sl = part
             out.append(sl)
         return out[0], out[1]
-
-
-def rope_deinterleaved(x: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
-    """x [1, 1, R, W] fp32 TILE whose last 2 * half columns are [even | odd] (``deinterleave_perm``) -> the rotated
-    vector in the reference's interleaved order, [1, 1, R, W] fp32 TILE. Does not consume its inputs."""
-    rows, width, half = x.shape[-2], x.shape[-1], cos.shape[-1]
-    r0 = width - 2 * half
-    xe = ttnn.slice(x, [0, 0, 0, r0], [1, 1, rows, r0 + half], memory_config=DRAM, sub_core_grids=sub_cores(x))
-    xo = ttnn.slice(x, [0, 0, 0, r0 + half], [1, 1, rows, width], memory_config=DRAM, sub_core_grids=sub_cores(x))
-
-    def mul(a, b):
-        return ttnn.multiply(a, b, dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores(a))
-
-    a, b = mul(xe, cos), mul(xo, sin)
-    re = ttnn.subtract(a, b, dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores(a))
-    dealloc(a)
-    dealloc(b)
-    a, b = mul(xe, sin), mul(xo, cos)
-    ro = ttnn.add(a, b, dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores(a))
-    for t in (a, b, xe, xo):
-        dealloc(t)
-    tail = ttnn.concat([re, ro], dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
-    dealloc(re)
-    dealloc(ro)
-    # [re | ro] -> interleaved (re_k, ro_k): a transpose of [2, half] per row, row-major (data movement only)
-    rm = to_rm(tail, memory_config=DRAM)
-    dealloc(tail)
-    t = ttnn.transpose(ttnn.reshape(rm, [1, rows, 2, half], sub_core_grids=sub_cores(rm)), -2, -1, memory_config=DRAM)
-    dealloc(rm)
-    inter = ttnn.to_layout(
-        ttnn.reshape(t, [1, 1, rows, 2 * half], sub_core_grids=sub_cores(t)),
-        ttnn.TILE_LAYOUT,
-        memory_config=DRAM,
-        sub_core_grids=sub_cores(),
-    )
-    dealloc(t)
-    if r0 == 0:
-        return inter
-    head = ttnn.slice(x, [0, 0, 0, 0], [1, 1, rows, r0], memory_config=DRAM, sub_core_grids=sub_cores(x))
-    out = ttnn.concat([head, inter], dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
-    dealloc(head)
-    dealloc(inter)
-    return out
-
-
-def rope_deinterleaved_bf16(x: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor, pairs: PairPerm) -> ttnn.Tensor:
-    """ATTN_GLUE=on (P.15): ``rope_deinterleaved`` then a cast to bf16, bit for bit, with the
-    re-interleave as a ``PairPerm`` matmul on the bf16 tail (the rope's add / subtract write bf16: the same RNE as
-    ttnn.typecast, probe ds41_attn_glue/probe_001). x [1, 1, R, W] fp32 TILE -> [1, 1, R, W] bf16 TILE, interleaved
-    tail. Does not consume its inputs."""
-    rows, width, half = x.shape[-2], x.shape[-1], cos.shape[-1]
-    r0 = width - 2 * half
-    tail = ttnn.slice(x, [0, 0, 0, r0], [1, 1, rows, width], memory_config=DRAM, sub_core_grids=sub_cores(x))
-    rot = rope_heads(tail, cos, sin, dtype=ttnn.bfloat16)  # [re | ro] bf16
-    dealloc(tail)
-    inter = pairs(rot, pairs.to_inter)
-    dealloc(rot)
-    if r0 == 0:
-        return inter
-    head = ttnn.slice(x, [0, 0, 0, 0], [1, 1, rows, r0], memory_config=DRAM, sub_core_grids=sub_cores(x))
-    hb = ttnn.typecast(head, ttnn.bfloat16, memory_config=DRAM, sub_core_grids=sub_cores_tiled(head))
-    dealloc(head)
-    out = ttnn.concat([hb, inter], dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
-    dealloc(hb)
-    dealloc(inter)
-    return out
-
-
-def interleave_tail(t: ttnn.Tensor, half: int) -> ttnn.Tensor:
-    """[B, H, R, 2 * half] TILE whose columns are [even | odd] -> the interleaved order (e_0, o_0, e_1, ...): a
-    ROW_MAJOR transpose of [2, half] per row (data movement only, exact). Does not consume ``t``."""
-    b, h, rows = t.shape[0], t.shape[1], t.shape[2]
-    rm = to_rm(t, memory_config=DRAM)
-    tr = ttnn.transpose(
-        ttnn.reshape(rm, [b * h, rows, 2, half], sub_core_grids=sub_cores(rm)), -2, -1, memory_config=DRAM
-    )
-    if rm is not t:
-        dealloc(rm)
-    out = ttnn.to_layout(
-        ttnn.reshape(tr, [b, h, rows, 2 * half], sub_core_grids=sub_cores(tr)),
-        ttnn.TILE_LAYOUT,
-        memory_config=DRAM,
-        sub_core_grids=sub_cores(),
-    )
-    dealloc(tr)
-    return out
-
-
-def deinterleave_tail(t: ttnn.Tensor, half: int) -> ttnn.Tensor:
-    """[B, H, R, W] TILE whose last 2 * half columns are interleaved (e_0, o_0, e_1, ...) -> the same with the tail
-    [even | odd] (``rope_heads``' input order): a ROW_MAJOR transpose of [half, 2] per row (data movement only,
-    exact). Does not consume ``t``."""
-    b, h, rows, width = t.shape
-    r0 = width - 2 * half
-    tail = ttnn.slice(t, [0, 0, 0, r0], [b, h, rows, width], memory_config=DRAM, sub_core_grids=sub_cores(t))
-    rm = to_rm(tail, memory_config=DRAM)
-    dealloc(tail)
-    tr = ttnn.transpose(
-        ttnn.reshape(rm, [b * h, rows, half, 2], sub_core_grids=sub_cores(rm)), -2, -1, memory_config=DRAM
-    )
-    dealloc(rm)
-    de = ttnn.to_layout(
-        ttnn.reshape(tr, [b, h, rows, 2 * half], sub_core_grids=sub_cores(tr)),
-        ttnn.TILE_LAYOUT,
-        memory_config=DRAM,
-        sub_core_grids=sub_cores(),
-    )
-    dealloc(tr)
-    if r0 == 0:
-        return de
-    head = ttnn.slice(t, [0, 0, 0, 0], [b, h, rows, r0], memory_config=DRAM, sub_core_grids=sub_cores(t))
-    out = ttnn.concat([head, de], dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
-    dealloc(head)
-    dealloc(de)
-    return out
-
-
-def rope_heads(
-    x: ttnn.Tensor,
-    cos: ttnn.Tensor,
-    sin: ttnn.Tensor,
-    inverse: bool = False,
-    interleave: bool = False,
-    dtype=ttnn.float32,
-) -> ttnn.Tensor:
-    """RoPE of the last 2 * half columns of x [B, H, R, W] fp32 TILE (every head), held DE-interleaved ([even | odd],
-    ``deinterleave_perm``), by cos / sin [1, 1, R, half] fp32 (broadcast over the heads). The reference's complex
-    product term for term on the SFPU (fp32): forward re = e c - o s, ro = e s + o c; ``inverse`` (rope(...,
-    inverse=True), the conjugate) re = e c + o s, ro = o c - e s. ``interleave``: return the tail in the reference's
-    interleaved order (else [re | ro]). ``dtype``: what the final add / subtract write (bf16 = the fp32 result cast
-    to bf16, bit for bit; only with ``interleave`` False and no head columns, W == 2 half). Returns [B, H, R, W]
-    TILE; does not consume its inputs."""
-    b, h, rows, width = x.shape
-    half = cos.shape[-1]
-    r0 = width - 2 * half
-    assert dtype == ttnn.float32 or (r0 == 0 and not interleave), (dtype, r0, interleave)
-    xe = ttnn.slice(x, [0, 0, 0, r0], [b, h, rows, r0 + half], memory_config=DRAM, sub_core_grids=sub_cores(x))
-    xo = ttnn.slice(x, [0, 0, 0, r0 + half], [b, h, rows, width], memory_config=DRAM, sub_core_grids=sub_cores(x))
-
-    def mul(a, c):
-        return ttnn.multiply(a, c, dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores(a))
-
-    ec, os_, es, oc = mul(xe, cos), mul(xo, sin), mul(xe, sin), mul(xo, cos)
-    if inverse:
-        re = ttnn.add(ec, os_, dtype=dtype, memory_config=DRAM, sub_core_grids=sub_cores(ec))
-        ro = ttnn.subtract(oc, es, dtype=dtype, memory_config=DRAM, sub_core_grids=sub_cores(oc))
-    else:
-        re = ttnn.subtract(ec, os_, dtype=dtype, memory_config=DRAM, sub_core_grids=sub_cores(ec))
-        ro = ttnn.add(es, oc, dtype=dtype, memory_config=DRAM, sub_core_grids=sub_cores(es))
-    for t in (ec, os_, es, oc, xe, xo):
-        dealloc(t)
-    tail = ttnn.concat([re, ro], dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
-    dealloc(re)
-    dealloc(ro)
-    if interleave:
-        inter = interleave_tail(tail, half)
-        dealloc(tail)
-        tail = inter
-    if r0 == 0:
-        return tail
-    head = ttnn.slice(x, [0, 0, 0, 0], [b, h, rows, r0], memory_config=DRAM, sub_core_grids=sub_cores(x))
-    out = ttnn.concat([head, tail], dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
-    dealloc(head)
-    dealloc(tail)
-    return out

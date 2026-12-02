@@ -1954,7 +1954,7 @@ tasks:
       program_builds_after_warmup_*: == 0
 - id: VF.1
   title: 'OWNER 2026-12-02: final verification of the converged branch (1/4, chunk 5120, 40 layers): accuracy vs the reference
-    limits, determinism, contract, cross-branch vs the old model_bringup (mb_cl1_5120), DG.1s outstanding 5120 tests (served
+    limits, determinism, contract, cross-branch vs the old model_bringup (mb_cl1_5120), DG.1''s outstanding 5120 tests (served
     compressed KV, cache starts, KV layout, adapter acks) and the tt-d-gen jazpur/dsv4-disag runner tests (gate only)'
   step: perf
   role: fix
@@ -1962,23 +1962,24 @@ tasks:
   device: true
   ab_mode: none
   deps:
-  - GR.1
+  - CU.2P
   paths: []
   gate:
-    cmd: BRINGUP_RUNG=last scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_ladder.py
-      && scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_determinism.py && scripts/run_safe_pytest.sh
-      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_determinism.py && scripts/run_safe_pytest.sh
-      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_decoder_skip_decode.py && scripts/run_safe_pytest.sh
-      --run-all --no-precompile models/demos/common/bringup/tests/test_contract.py && scripts/run_safe_pytest.sh --run-all
-      --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_outside_history.py && BRINGUP_CHUNK=5120 CROSS_LABEL=bt_vf1_5120
-      CROSS_REF_LABEL=mb_cl1_5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py
-      && scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_compress_kv_served.py
+    cmd: BRINGUP_CHUNK=5120 BRINGUP_RUNG=last scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_ladder.py
+      && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_determinism.py
+      && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_determinism.py
+      && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_decoder_skip_decode.py
+      && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_contract.py
+      && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_outside_history.py
+      && BRINGUP_CHUNK=5120 CROSS_LABEL=bt_vf1_5120 CROSS_REF_LABEL=mb_cl1_5120 scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all
+      --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_compress_kv_served.py && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_kv_layout.py && BRINGUP_CHUNK=5120
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_adapter_acks.py
+      && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_runner_contract.py
+      && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_runner_smoke.py
+      && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_runner_dsv4disag.py
       && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_cache_starts.py
-      && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_kv_layout.py
-      && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_adapter_acks.py
-      && scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_runner_contract.py
-      && scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_runner_smoke.py
-      && scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_runner_dsv4disag.py
     metrics:
       err_layer_L*: <= limit
       err_state_*_L*: <= limit
@@ -2085,3 +2086,196 @@ tasks:
   brief:
     prior_work: PK8.2 (strict packed no-rebuild), CL.3 (deep sweep), CL.4 (packed ladders).
     details: Gate only, on the committed tree after VF.3. No change expected; a failure goes to the overseer.
+- id: CU.1
+  title: 'OWNER 2026-12-02: cleanup step 1 of 2 (Python and tests): remove the unused switches, values and code under tt/
+    and their tests (the survey''s classes A, B, E with the owner''s keep list); the hooks.py bfp4_mse rounding fix'
+  step: perf
+  role: fix
+  precheck: false
+  device: true
+  ab_mode: none
+  deps:
+  - GR.1
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - models/demos/deepseek_v41_flash_d_p/bringup/hooks.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/CU.1_report.md
+  gate:
+    cmd: BRINGUP_CHUNK=5120 CROSS_LABEL=bt_cu1_5120 CROSS_REF_LABEL=mb_cl1_5120 scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all
+      --no-precompile models/demos/common/bringup/tests/test_determinism.py && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_determinism.py && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/common/bringup/tests/test_contract.py
+    metrics:
+      cross_branch_mismatch_*: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+      determinism_max_abs_diff*: == 0
+      contract_checks_failed*: == 0
+  brief:
+    prior_work: 'results/analysis_20261202/ds41_cleanup_inventory.md (the survey: 32 rows with sizes and line numbers), ds41_true_deps.md;
+      CL.1 (the last cleanup); GR.1.'
+    details: 'REMOVE (Python under tt/, bringup/hooks.py plumbing and the tests that only test these): (1) the dead ProgramDescriptor
+      reference builders no shipped path calls (survey row 3); (2) tt/perf_*.py measurement scripts nothing imports (row 8:
+      delete); (3) ENGRAM_DEVICE and its family ENGRAM_DEVICE_TABLES / _LINKS / _MAX_GB / P87_DIAG, tt/engram_device.py (row
+      4; OWNER: kill it, it is in history); (4) WINDOW_KV_KEEP: the switch and its full / ring / none values; the shipped
+      snapshot128 behaviour becomes the only path (row 22; OWNER); (5) DEEP_LAYERS=tail (row 23), DEVICE_MODEL=hybrid (row
+      26); (6) the pre-fusion chain''''s off sides (rows 9, 10, 12, 18, 19: ROPE_IMPL / ATTN_GLUE off, OWN_ROWS=off and the
+      MoE block forward it reaches, ATTN_SP32(_PROJ) off, ATTN_O_SUM, HC_TP_SUM=all_reduce, CCL_IMPL fabric / stock arms,
+      BF16_ACTIVATIONS=off, NORM_INTO_MOE, MHC_FUSED=off, HC_SINKHORN=fpu, RESIDUAL_MIX=addcmul, NORM_IMPL=off, GLUE_FOLD=off,
+      TINY_KERNELS=off, INDEXER_GLUE=off, LEAN_PY=legacy, CHEAP_CCL / ATTN_FUSE legacy) with the hooks.py harness caveat above;
+      (7) ENGRAM_HOST_IMPL=numba (row 11; re-point the two tests to the cpp path); ENGRAM_ASYNC=off / HOST_HIDE=False / ENGRAM_ROWS=bf16
+      / ENGRAM_GLUED_ONECALL=off / ENGRAM_HUGEPAGES (row 25); (8) MM_TUNED160 / MM_TUNED256 off, MATMUL_CONFIG tuned / auto
+      and the GALAXY table (row 15; the cross-branch check proves the configs identical); (9) Python side of the packed off-combinations:
+      PACKED_HIST_OWNED=off, PACKED_CHIPS=off (keep HISTORY_FORMAT=bf16 working; if it needs the non-owned gather, keep that
+      and report), the fixed-lane leftovers and LaneRows, PACKED_LANE_BALANCE, PACKED_GLUED_DYNAMIC=off, PACKED_HOST_FAST
+      / PACKED_KEYS_OWNED / PACKED_CWRITE_FAST / COMMON_VALUE_SLOTS off (rows 2, 7, 17, 28); (10) the gather-engine values
+      that lost (row 29: every GATHER_PLAN value but the shipped one, GATHER_ENGINE_ORDER=source, _PLACE=row0, the others
+      listed) and GATHER_ENGINE_MERGE=off (GR.1); HISTORY_GATHER rows_axes / tiles and HISTORY_GATHER_HIDE=off (row 30; not
+      HISTORY_FORMAT); (11) WOA_BANK=off and its family, WQB_BANK_COPIES=both, NATIVE_FUSIONS=off, INDEXER_BMAX_COMPUTE=off:
+      the Python side only (rows 5, 20, 21, 24; their kernels go in CU.2); (12) EXPERTS_IMPL=bfp8_down4 (broken at load) and
+      its test entries (row 31); keep bfp8 / bfp4 / bfp4_mse; (13) the small dead plumbing of row 32 (GENERIC_OP_PREPARED,
+      CKV_BFP4_PREPARED, CORE_CAPS=op, DM_GRID=capped and the capped zero fill, PREFILL_END=end, the MHC_POST_* / ROPE_* model
+      switches whose other values are gone). FIX: bringup/hooks.py devfmt_component rounds expert weights only for EXPERTS_IMPL=bfp4;
+      under the shipped bfp4_mse use tt/experts._bfp4_mse_round. Update batch_call_settings to the call-time switches that
+      remain. Delete each removed Setting from tt/settings.py. C++ (native ops, fork kernels and options) is NOT in this task:
+      list what became unreachable for CU.2 in the report. REMOVAL RECORD (OWNER 2026-12-02, binding): every commit says exactly
+      what it removed: each switch / value, each file, each function or class, with the last commit that still has it; and
+      add one entry per item to models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md (create it: item | what it did | why
+      removed (task / verdict) | last commit that has it | files), so an agent can restore any of it with `git show <commit>:<path>`.
+      KEEP (owner): the 5120 default; batching / packed chunks (4x2k, 4x1792s, 8x1k) and 8192 with every switch their gates
+      set (tasks.yaml VF.4 / PK8.2 commands); DECODER_SKIP (every value, incl. replay128 and exact: owner decision pending);
+      Jonathan Azpur''''s serving options (COMPRESS_KV_SERVE / COMPRESS_KV_SERVED / PREFILL_TOKEN_WINDOW / PREFILL_CACHED_PREFIX);
+      every KV / history / index-key / window format option (WINDOW_KV_FORMAT bfp8 stays; CKV_FORMAT, HISTORY_FORMAT, INDEX_K_*);
+      the stateless / replay test path; the bringup/hooks.py component harness (if it needs an unfused module, keep that module
+      and say so). Every shipped path stays BIT-IDENTICAL (the gate''''s cross-branch check is 0 diffs). Never delete a test
+      that a not-yet-passed task''''s gate in tasks.yaml runs (VF.*, CU.*); list tests that spec.yaml / overseer.yaml name
+      by path in the report for the overseer instead of deleting them. Frozen contract tests are not edited. Owner rules:
+      at most 110 cores run matmul at once; Python-built programs are native C++; do not touch the MoE beyond deleting what
+      OWN_ROWS=off alone reaches. No fork regression suites on the 8x4; run only what the gate runs plus a quick import /
+      unit check of what you touched. Inventory with sizes, files and line numbers: models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/analysis_20261202/ds41_cleanup_inventory.md.'
+- id: CU.1P
+  title: 'OWNER 2026-12-02: cleanup step 1 check at 8192 / packed: cross-branch 8192, packed fast tier, strict no-rebuild
+    (gate only)'
+  step: perf
+  role: fix
+  precheck: true
+  device: true
+  ab_mode: none
+  deps:
+  - CU.1
+  paths: []
+  gate:
+    cmd: BRINGUP_CHUNK=8192 CROSS_LABEL=bt_cu1_8192 CROSS_REF_LABEL=bt_cv1_8192 scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on
+      DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py
+      && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+    metrics:
+      cross_branch_mismatch_*: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+  brief:
+    prior_work: PK8.2 (the same checks)
+    details: Gate only, on the tree after CU.1. A failure goes to the overseer.
+- id: CU.2
+  title: 'OWNER 2026-12-02: cleanup step 2 of 2 (C++): the native ops, fork copies and fork options that only removed values
+    reach; one rebuild'
+  step: perf
+  role: fix
+  precheck: false
+  device: true
+  ab_mode: none
+  deps:
+  - CU.1P
+  paths:
+  - ttnn/ttnn/bringup
+  - ttnn/cpp/ttnn/operations
+  - ttnn/cpp/ttnn-nanobind
+  - ttnn/CMakeLists.txt
+  - ttnn/ttnn/__init__.py
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/CU.2_report.md
+  gate:
+    cmd: BRINGUP_CHUNK=5120 CROSS_LABEL=bt_cu2_5120 CROSS_REF_LABEL=mb_cl1_5120 scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all
+      --no-precompile models/demos/common/bringup/tests/test_determinism.py && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_determinism.py && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/common/bringup/tests/test_contract.py
+    metrics:
+      cross_branch_mismatch_*: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+      determinism_max_abs_diff*: == 0
+      contract_checks_failed*: == 0
+  brief:
+    prior_work: results/CU.1_report.md (what CU.1 made unreachable), the survey (rows 1, 2, 5, 20, 24, 28 and the moe_tail
+      VERIFY), ds41_true_deps.md section on native duplicates.
+    details: 'REMOVE, with one rebuild at the end: (1) the native duplicates ttnn.chunk_program / ttnn.layer_send under ttnn/cpp/ttnn/operations/{chunk_program,layer_send}
+      and tests/native (the model calls the ttnn.bringup copies; check nothing links or includes them); (2) the high_bw_all_gather_ttnn
+      fork if CU.1 left no caller (row 2); (3) the MoE block fork''''s moe_tail copy and its bindings if nothing on DS4.1''''s
+      path reaches it (OWN_ROWS=off was its only caller; other models use main''''s own moe_tail, not the fork''''s): verify
+      by grep and by the nanobind registrations, keep it and report if anything does; (4) fork / native options only removed
+      values reach: the native grouped_matmul interleaved path (WOA_BANK=off), the indexer block-max off path (INDEXER_BMAX_COMPUTE=off),
+      chunk_program_ttnn''''s ids_reorder and the non-glued parts (NATIVE_FUSIONS=off), derive.cpp D_CKEEP (COMMON_VALUE_SLOTS=off),
+      and anything else CU.1''''s report lists. Remove only code no remaining switch value reaches; a fork option still reachable
+      stays. REMOVAL RECORD (OWNER 2026-12-02, binding): every commit says exactly what it removed: each switch / value, each
+      file, each function or class, with the last commit that still has it; and add one entry per item to models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md
+      (create it: item | what it did | why removed (task / verdict) | last commit that has it | files), so an agent can restore
+      any of it with `git show <commit>:<path>`. KEEP (owner): the 5120 default; batching / packed chunks (4x2k, 4x1792s,
+      8x1k) and 8192 with every switch their gates set (tasks.yaml VF.4 / PK8.2 commands); DECODER_SKIP (every value, incl.
+      replay128 and exact: owner decision pending); Jonathan Azpur''''s serving options (COMPRESS_KV_SERVE / COMPRESS_KV_SERVED
+      / PREFILL_TOKEN_WINDOW / PREFILL_CACHED_PREFIX); every KV / history / index-key / window format option (WINDOW_KV_FORMAT
+      bfp8 stays; CKV_FORMAT, HISTORY_FORMAT, INDEX_K_*); the stateless / replay test path; the bringup/hooks.py component
+      harness (if it needs an unfused module, keep that module and say so). Every shipped path stays BIT-IDENTICAL (the gate''''s
+      cross-branch check is 0 diffs). Never delete a test that a not-yet-passed task''''s gate in tasks.yaml runs (VF.*, CU.*);
+      list tests that spec.yaml / overseer.yaml name by path in the report for the overseer instead of deleting them. Frozen
+      contract tests are not edited. Owner rules: at most 110 cores run matmul at once; Python-built programs are native C++;
+      do not touch the MoE beyond deleting what OWN_ROWS=off alone reaches. No fork regression suites on the 8x4; run only
+      what the gate runs plus a quick import / unit check of what you touched. Inventory with sizes, files and line numbers:
+      models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/analysis_20261202/ds41_cleanup_inventory.md.'
+- id: CU.2P
+  title: 'OWNER 2026-12-02: cleanup step 2 check at 8192 / packed: cross-branch 8192, packed fast tier, strict no-rebuild
+    (gate only)'
+  step: perf
+  role: fix
+  precheck: true
+  device: true
+  ab_mode: none
+  deps:
+  - CU.2
+  paths: []
+  gate:
+    cmd: BRINGUP_CHUNK=8192 CROSS_LABEL=bt_cu2_8192 CROSS_REF_LABEL=bt_cv1_8192 scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on
+      DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py
+      && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+    metrics:
+      cross_branch_mismatch_*: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+  brief:
+    prior_work: PK8.2, CU.1P
+    details: Gate only, on the tree after CU.2. A failure goes to the overseer.

@@ -725,10 +725,9 @@ _OWN: dict = {}  # the chunk's context: mesh, segs (SegRun, chip order of their 
 
 
 def owned_on() -> bool:
-    """PACKED_HIST_OWNED=on (call-time; a chip-aligned chunk with HISTORY_FORMAT=bfp4 only)."""
-    from .settings import settings as _s
-
-    return _s.get("PACKED_HIST_OWNED") == "on" and bfp4_on()
+    """PACKED_HIST_OWNED=on (its only value since CU.1; a chip-aligned chunk with HISTORY_FORMAT=bfp4 only:
+    HISTORY_FORMAT=bf16 keeps the non-owned gather)."""
+    return bfp4_on()
 
 
 def owned_begin(mesh, segs: list, chip_seg: list) -> None:

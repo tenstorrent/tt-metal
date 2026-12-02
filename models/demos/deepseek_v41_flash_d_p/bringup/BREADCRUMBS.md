@@ -2094,3 +2094,31 @@
 - Core map: unchanged (engine column 11, 9 cores, no matmul; signal (0, 0); compute 11 x 10, <= 110 matmul cores).
 - Re-run: gate `PYTHONPATH=$PWD python -m models.demos.common.bringup gate GR.1 --spec $BRINGUP_SPEC --check`; map
   and A/B commands in results/GR.1_report.md "Re-run".
+
+## CU.1 (fix.1, 2026-12-02): cleanup step 1, Python and tests
+
+- What was done:
+  - 69 Settings were removed. Every item, with its last commit (0907aa07265), is in bringup/REMOVED.md; the details
+    are in results/CU.1_report.md.
+  - The method had two phases. Phase A folded every read of a removed switch to its shipped value. That is
+    bit-identical by construction. Phase B then deleted the unreachable arms (rope / q / output, WINDOW_KV_KEEP full,
+    the engram device path, DEEP_LAYERS, LaneRows, the dead ProgramDescriptor builders, wo_a interleaved).
+- Kept with one value, because tests read them (DS41-461):
+  - WINDOW_KV_KEEP=snapshot128 and PREFILL_END=cap: the frozen contract helper tests/bringup/contract/caches.py reads
+    them.
+  - PACKED_CHIPS=on: CU.1P's gate tests read it.
+- Kept with every value:
+  - HISTORY_GATHER and HISTORY_GATHER_HIDE: VF.1's test_compress_kv_served reads them, and test_skip_hang_loop flips
+    gather_rows.
+  - PACKED_HOST_FAST, PACKED_LANE_BALANCE and PACKED_GLUED_DYNAMIC: the 5120 single path reads their off value, and
+    the packed gates set them on.
+- hooks.devfmt_component now rounds the expert weights with tt/experts.expert_weight_round(), which applies every
+  EXPERTS_IMPL value's rounding. Before, bfp4_mse got none.
+- batch_call_settings: the 18 call-time switches that remain, plus DECODER_SKIP unless it is replay128.
+- Gotchas:
+  - A "cut between two markers" edit dropped indexer.force_block_select, bsel_blocks and use_block_select. They were
+    restored and are byte-equal to HEAD. After a bulk deletion, diff the module-level names against HEAD.
+  - git stash also stashes the orchestrator's ledger files; do not use it while a task runs.
+- The full model was not loaded for iteration. Only CPU import checks ran; the gate runs the device units.
+- Rule 20: no per-chunk value is new or changed, because each folded switch was a host-side constant.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate CU.1 --spec $BRINGUP_SPEC --check`.

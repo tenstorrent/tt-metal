@@ -50,7 +50,6 @@ from .common import (
 )
 from .cores import from_torch
 from .norm import TtDistributedRmsNorm
-from .settings import settings
 
 
 class TtAttnInProj:
@@ -108,7 +107,7 @@ class TtAttnInProj:
                 out=host_alloc.mm_out(self.mesh, "q_a.p", xq, self.weight, act_dtype()),  # (HOST_ALLOC, P.15)
             )
         # CCL_IMPL=fabric_bf16 (P.6): the partial in bf16 for the bf16 reduce-scatter (tt/ccl.py:partial_dtype)
-        pdt = ccl.partial_dtype(self.mesh) if settings.get("HC_TP_SUM") == "gather_add" else ttnn.float32
+        pdt = ccl.partial_dtype(self.mesh)
         part = mm.linear(
             xq, self.weight, site="q_a", dtype=pdt, compute_kernel_config=self.attn_ckc, memory_config=DRAM
         )

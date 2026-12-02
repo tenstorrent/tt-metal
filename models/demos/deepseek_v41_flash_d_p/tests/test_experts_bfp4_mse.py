@@ -12,7 +12,7 @@ device):
 - test_mse_rule: per group the chosen error is the smaller of the two candidates' (never worse than ttnn's own
   `_bfp4_round`), ties keep the largest exponent, and the lower exponent is chosen on some real groups (16.5 % of e2m1
   values move under bfp4, DS41-196: 0.5 -> 0 and 1.5 -> 2 next to a 4 or 6).
-- test_expert_weight_round: the CPU emulation per EXPERTS_IMPL value (bfp8 exact, bfp4 ttnn's, bfp4_mse, bfp8_down4 w2).
+- test_expert_weight_round: the CPU emulation per EXPERTS_IMPL value (bfp8 exact, bfp4 ttnn's, bfp4_mse).
 """
 
 import pytest
@@ -115,7 +115,4 @@ def test_expert_weight_round():
     assert all(torch.equal(r["bfp8"][nm](w), w) for nm in E.NAMES)
     assert all(torch.equal(r["bfp4"][nm](w), E._bfp4_round(w)) for nm in E.NAMES)
     assert all(torch.equal(r["bfp4_mse"][nm](w), E._bfp4_mse_round(w)) for nm in E.NAMES)
-    assert torch.equal(r["bfp8_down4"]["w1"](w), w) and torch.equal(r["bfp8_down4"]["w3"](w), w)
-    assert torch.equal(r["bfp8_down4"]["w2"](w), E._bfp4_mse_round(w))
-    assert E.impl_dtypes("bfp8_down4") == (ttnn.bfloat8_b, ttnn.bfloat4_b)
     assert E.impl_dtypes("bfp4_mse") == (ttnn.bfloat4_b, ttnn.bfloat4_b)

@@ -93,7 +93,7 @@ def load() -> tuple[WoA, dict]:
     assert list(shape) == [cfg.o_groups * cfg.o_lora_rank, hpg * cfg.head_dim], shape
     box = spec.data["run"]["box"]
     mesh = tuple(spec.data["boxes"][box]["mesh"])
-    assert settings.get("ATTN_SP32_PROJ") == "on"  # every group on every chip (replicated wo_a)
+    # (ATTN_SP32_PROJ=on, its only value since CU.1: every group on every chip, replicated wo_a)
     w = WoA(cfg.o_groups, hpg * cfg.head_dim, cfg.o_lora_rank, str(dt), mesh, int(settings.get("MAX_WORKER_CORES")))
     return w, {"spec": spec, "cfg": cfg, "deploy_chunk": spec.data["deploy"]["chunk"]}
 

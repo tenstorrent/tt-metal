@@ -90,7 +90,7 @@ def test_snapshot_send_geometry(mesh_device, monkeypatch):
     for q, got in enumerate(own_rows):
         if not torch.equal(got.view(torch.int16), want.view(torch.int16)):
             fails.append(f"chip {q}: the own slab is not the snapshot")
-    print(f"[snapshot geometry] owners {owners}, programs {len(send._pp)}, failures {len(fails)}", flush=True)
+    print(f"[snapshot geometry] owners {owners}, failures {len(fails)}", flush=True)  # (CU.1: no Python programs)
     assert not fails, "\n".join(fails[:12])
 
     times = []

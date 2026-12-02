@@ -48,16 +48,6 @@ NG = 2 * HC + NC  # 24
 SS_COL = NG
 
 
-def _v2_here() -> bool:
-    """P1.2: MHC_POST_V2 on this chunk: every chunk under MHC_POST_V2_SINGLE=True, else a packed chunk only (the
-    single-request path keeps model_bringup's P.83 fast program)."""
-    if settings.get("MHC_POST_V2_SINGLE"):
-        return True
-    from .page_copy import packed_now
-
-    return packed_now()
-
-
 class TtHcMixes:
     """One mHC coefficient block (attn_hc or ffn_hc of one layer). Call with the per-chip streams
     [1, 1, S/SP, 4 x H/TP] fp32 TILE; returns [1, 1, S/SP, 24] fp32 TILE (pre | post | comb), replicated over
@@ -107,7 +97,7 @@ class TtHcMixes:
                 mesh, mesh_shape=tuple(mesh.shape), dims=(None, None if self.rows else 2)
             ),
         )
-        self.sinkhorn = settings.get("HC_SINKHORN")
+        self.sinkhorn = "sfpu_fp32"  # (HC_SINKHORN: fpu removed in CU.1)
         self.gather = ccl.glue_fold()  # GLUE_FOLD=on (P.19): the fused step's exchange as one all_gather
         # sfpu_fp32: the fork's scalars (runtime args of one program shared by every layer; fp32 values, exact)
         self.scale = [float(v) for v in scale.float().reshape(-1)]
@@ -159,10 +149,10 @@ class TtHcMixes:
             y_output=self._given[1],
             **self.norm_kwargs(),
             **self.feed_kwargs(),
-            fast=bool(settings.get("MHC_POST_FAST")),  # P.83: the fork's pipelined program
+            fast=True,  # P.83: the fork's pipelined program (MHC_POST_FAST, its only value since CU.1)
             # PB.8: the fork's v2 on the fast program (feed landing in the ports' L1, multicast W share, SFPU hc
-            # transposes); read per call
-            v2=bool(settings.get("MHC_POST_FAST")) and bool(settings.get("MHC_POST_V2")) and _v2_here(),
+            # transposes) on every chunk (MHC_POST_V2 / MHC_POST_V2_SINGLE, True their only values since CU.1)
+            v2=True,
         )
 
     def feed_kwargs(self) -> dict:

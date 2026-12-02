@@ -41,7 +41,8 @@ slice_write into the region, up to 4 x (ttnn.slice + ttnn.experimental.slice_wri
 NC.3 (OWNER 2026-11-27, native C++ port series): both programs run as the native C++ op ttnn.layer_send
 (ttnn/cpp/ttnn/operations/layer_send: the same kernels, moved verbatim to device/kernels; the routes and constants of
 this module, made once into a ttnn.layer_send_plan). P1.8 (OWNER 2026-12-01): the Python prepared route is gone with
-ttnn.bringup.prepare_program / run_prepared (``_build`` / ``_build_fused`` keep the programs' Python descriptors).
+ttnn.bringup.prepare_program / run_prepared. CU.1 (OWNER 2026-12-02) removed the Python kernel strings and descriptor
+builders (``_KERNEL``, ``_KERNEL_FUSED``, ``_COPY_KERNEL``, ``_build`` / ``_build_fused``; bringup/REMOVED.md).
 """
 
 from __future__ import annotations
@@ -51,181 +52,6 @@ import ttnn
 WINDOW_ROW0 = 128  # bf16 regions: the chip's own rows start at region row 128 (after the carry)
 PAGES = 4  # 128 rows: the window's carry (bfloat8_b block pages)
 BATCH_BYTES = 16384  # bf16_tiles (P.26): L1 bytes of the pages read before their packets go out
-
-_KERNEL = r"""
-#include <cstdint>
-#include "api/dataflow/dataflow_api.h"
-#include "hostdev/fabric_edm_packet_header.hpp"
-#include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
-#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
-#include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
-using namespace tt::tt_fabric;
-
-constexpr uint32_t PAGE = get_compile_time_arg_val(0);  // bytes a page (a 32-row block)
-constexpr uint32_t SEG = get_compile_time_arg_val(1);   // bytes a packet (whole 64 B lines)
-constexpr uint32_t NSEG = get_compile_time_arg_val(2);  // packets a page
-constexpr uint32_t NP = get_compile_time_arg_val(3);    // pages sent
-constexpr uint32_t P0 = get_compile_time_arg_val(4);    // the region's first page sent (its last NP pages)
-constexpr uint32_t B = get_compile_time_arg_val(5);     // pages read a NoC barrier (BATCH; 1 when NSEG > 1)
-constexpr uint32_t SLOT = (SEG + 63) & ~63u;            // L1 bytes a page's packet takes in the buffer
-constexpr auto r_args = TensorAccessorArgs<6>();
-constexpr auto t_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();
-
-inline void route_to(volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr, uint16_t chip_id, uint16_t mesh_id) {
-#if (defined(ROUTING_MODE) && ((ROUTING_MODE & ROUTING_MODE_2D) != 0))
-    (void)fabric_set_unicast_route(hdr, chip_id, mesh_id);
-#else
-#error "the window send needs a 2D fabric (agent rule 4)"
-#endif
-}
-
-void kernel_main() {
-    size_t a = 0;
-    const uint32_t region = get_arg_val<uint32_t>(a++);
-    const uint32_t tail = get_arg_val<uint32_t>(a++);
-    const uint32_t last = get_arg_val<uint32_t>(a++);  // 1: send the kept tail, then keep my own last pages
-    const uint32_t sem = get_arg_val<uint32_t>(a++);   // the arrival counter (same address on every chip)
-    const uint32_t px = get_arg_val<uint32_t>(a++);    // its core (NoC coordinates, the same on every chip)
-    const uint32_t py = get_arg_val<uint32_t>(a++);
-    const uint16_t mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(a++));
-    const uint16_t chip_id = static_cast<uint16_t>(get_arg_val<uint32_t>(a++));
-    const auto R = TensorAccessor(r_args, region, PAGE);
-    const auto T = TensorAccessor(t_args, tail, PAGE);
-    auto conn = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(a);
-    cb_reserve_back(0, 1);
-    const uint32_t buf = (get_write_ptr(0) + 63) & ~63u;  // 64 B aligned, as the DRAM pages
-    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = PacketHeaderPool::allocate_header();
-    route_to(hdr, chip_id, mesh_id);
-    conn.open();
-    const uint64_t arrival = get_noc_addr(px, py, sem);
-    constexpr uint32_t total = NP * NSEG;
-    uint32_t k = 0;
-    for (uint32_t p0 = 0; p0 < NP; p0 += B) {
-        const uint32_t nb = (NP - p0) < B ? (NP - p0) : B;
-        for (uint32_t s = 0; s < NSEG; ++s) {
-            const uint32_t off = s * SEG;
-            const uint32_t bytes = (PAGE - off) < SEG ? (PAGE - off) : SEG;
-            for (uint32_t i = 0; i < nb; ++i) {
-                const uint32_t p = p0 + i;
-                const uint64_t src = last ? T.get_noc_addr(p, off) : R.get_noc_addr(P0 + p, off);
-                noc_async_read(src, buf + i * SLOT, bytes);
-            }
-            noc_async_read_barrier();
-            for (uint32_t i = 0; i < nb; ++i) {
-                const uint64_t dst = R.get_noc_addr(p0 + i, off);  // the receiver's region (same buffer address)
-                if (++k == total) {
-                    hdr->to_noc_fused_unicast_write_atomic_inc(NocUnicastAtomicIncFusedCommandHeader{dst, arrival, 1, true}, bytes);
-                } else {
-                    hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, bytes);
-                }
-                conn.wait_for_empty_write_slot();
-                conn.send_current_slot_non_blocking(buf + i * SLOT, bytes, reinterpret_cast<uint32_t>(hdr));
-                noc_async_writes_flushed();  // the header left L1 before the next packet rewrites it
-            }
-        }
-    }
-    conn.close();
-    if (last) {  // my last NP pages are chip 0's carry of the next chunk
-        for (uint32_t p0 = 0; p0 < NP; p0 += B) {
-            const uint32_t nb = (NP - p0) < B ? (NP - p0) : B;
-            for (uint32_t s = 0; s < NSEG; ++s) {
-                const uint32_t off = s * SEG;
-                const uint32_t bytes = (PAGE - off) < SEG ? (PAGE - off) : SEG;
-                for (uint32_t i = 0; i < nb; ++i) {
-                    noc_async_read(R.get_noc_addr(P0 + p0 + i, off), buf + i * SLOT, bytes);
-                }
-                noc_async_read_barrier();
-                for (uint32_t i = 0; i < nb; ++i) {
-                    noc_async_write(buf + i * SLOT, T.get_noc_addr(p0 + i, off), bytes);
-                }
-                noc_async_write_barrier();
-            }
-        }
-    }
-    volatile tt_l1_ptr uint32_t* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem);
-    noc_semaphore_wait_min(arrived, 1);
-    noc_semaphore_inc(get_noc_addr(sem), 0u - 1u);
-    noc_async_atomic_barrier();
-}
-"""
-
-# ATTN_FUSE=on (P.64): the send of _KERNEL reading the sent pages (and the last chip's kept pages) from the chip's own
-# untilized rows (io tensor ``rows``, its last NP rows from row Q0) instead of the region's last NP pages
-_KERNEL_FUSED = (
-    _KERNEL.replace(
-        "constexpr auto t_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();",
-        "constexpr auto t_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();\n"
-        "constexpr auto o_args = TensorAccessorArgs<t_args.next_compile_time_args_offset()>();\n"
-        "constexpr uint32_t Q0 = get_compile_time_arg_val(o_args.next_compile_time_args_offset());",
-    )
-    .replace(
-        "    const uint32_t tail = get_arg_val<uint32_t>(a++);\n",
-        "    const uint32_t tail = get_arg_val<uint32_t>(a++);\n    const uint32_t rows = get_arg_val<uint32_t>(a++);\n",
-    )
-    .replace(
-        "    const auto T = TensorAccessor(t_args, tail, PAGE);\n",
-        "    const auto T = TensorAccessor(t_args, tail, PAGE);\n    const auto O = TensorAccessor(o_args, rows, PAGE);\n",
-    )
-    .replace(": R.get_noc_addr(P0 + p, off);", ": O.get_noc_addr(Q0 + p, off);")
-    .replace(
-        "noc_async_read(R.get_noc_addr(P0 + p0 + i, off), buf + i * SLOT, bytes);",
-        "noc_async_read(O.get_noc_addr(Q0 + p0 + i, off), buf + i * SLOT, bytes);",
-    )
-)
-assert _KERNEL_FUSED.count("O.get_noc_addr(Q0") == 2, "the fused send kernel's edits did not all apply"
-
-# ATTN_FUSE=on (P.64): the window write's local row copies (one 1 KiB row a page), on the send's core row
-_COPY_KERNEL = r"""
-#include <cstdint>
-#include "api/dataflow/dataflow_api.h"
-
-constexpr uint32_t PAGE = get_compile_time_arg_val(0);  // bytes a row (a page)
-constexpr uint32_t B = get_compile_time_arg_val(1);     // rows read a NoC barrier
-constexpr uint32_t NC = get_compile_time_arg_val(2);    // copy cores
-constexpr uint32_t NSEG = get_compile_time_arg_val(3);  // segments: the region's, then the ring pieces
-constexpr auto o_args = TensorAccessorArgs<4>();
-constexpr auto r_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
-constexpr auto g_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();
-
-void kernel_main() {
-    const uint32_t rows = get_arg_val<uint32_t>(0);
-    const uint32_t region = get_arg_val<uint32_t>(1);
-    const uint32_t ring = get_arg_val<uint32_t>(2);
-    const uint32_t k = get_arg_val<uint32_t>(3);  // this core's index of NC
-    constexpr uint32_t S0 = 4;                     // segment s: (src row, dst row, rows) at S0 + 3 s
-    const auto O = TensorAccessor(o_args, rows, PAGE);
-    const auto R = TensorAccessor(r_args, region, PAGE);
-    const auto G = TensorAccessor(g_args, ring, PAGE);
-    uint32_t total = 0;
-    for (uint32_t s = 0; s < NSEG; ++s) {
-        total += get_arg_val<uint32_t>(S0 + 3 * s + 2);
-    }
-    const uint32_t lo = total * k / NC;
-    const uint32_t hi = total * (k + 1) / NC;
-    const uint32_t buf = (get_write_ptr(1) + 63) & ~63u;  // 64 B aligned, as the DRAM pages
-    uint32_t g = 0;  // first row of segment s in the concatenated rows
-    for (uint32_t s = 0; s < NSEG; ++s) {
-        const uint32_t src0 = get_arg_val<uint32_t>(S0 + 3 * s);
-        const uint32_t dst0 = get_arg_val<uint32_t>(S0 + 3 * s + 1);
-        const uint32_t n = get_arg_val<uint32_t>(S0 + 3 * s + 2);
-        const uint32_t b = lo > g ? lo : g;
-        const uint32_t e = hi < g + n ? hi : g + n;
-        for (uint32_t r = b; r < e; r += B) {
-            const uint32_t nb = (e - r) < B ? (e - r) : B;
-            for (uint32_t i = 0; i < nb; ++i) {
-                noc_async_read(O.get_noc_addr(src0 + r - g + i), buf + i * PAGE, PAGE);
-            }
-            noc_async_read_barrier();
-            for (uint32_t i = 0; i < nb; ++i) {
-                const uint32_t d = dst0 + r - g + i;
-                noc_async_write(buf + i * PAGE, s == 0 ? R.get_noc_addr(d) : G.get_noc_addr(d), PAGE);
-            }
-            noc_async_write_barrier();
-        }
-        g += n;
-    }
-}
-"""
 
 # NC.3: ttnn.layer_send kinds (ttnn/cpp/ttnn/operations/layer_send/device/layer_send_device_operation_types.hpp)
 K_WINDOW, K_WINDOW_FUSED, K_SNAP_STATIC, K_SNAP_DYN, K_SNAP_MULTI, K_GLUED = range(6)
@@ -325,105 +151,16 @@ class WindowSend:
             args += list(ttnn.setup_fabric_connection(mesh, *link, prog, cc))
             self._chips[q] = (prog, args, crs)
             self._links[q] = (link, args[:8], slot)  # (ATTN_FUSE=on: the fused program sets up its own connection)
-        self._pp = None
-        self._fpp = None  # ATTN_FUSE=on (P.64): the fused window write, prepared at its first call
         self.copy_cores = int(copy_cores)
         self._nplan = self._nfplan = None  # NC.3: the native plans (made at the first call of each)
 
     def _consts(self) -> list:
         return self._ct + [-(-self.seg // 64) * 64]
 
-    def _build(self, region, tail):
-        """The MeshProgramDescriptor with the io addresses in the runtime args (once: prepared after)."""
-        ct = self._ct + list(ttnn.TensorAccessorArgs(region).get_compile_time_args())
-        ct += list(ttnn.TensorAccessorArgs(tail).get_compile_time_args())
-        md = ttnn.MeshProgramDescriptor()
-        cc = ttnn.CoreCoord(*self.CORE)
-        R, C = tuple(self.mesh.shape)
-        for q in range(self.n):
-            r, c = divmod(q, C)
-            rng = ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(r, c), ttnn.MeshCoordinate(r, c))
-            prog, args, crs = self._chips[q]
-            rt = ttnn.RuntimeArgs()
-            rt[cc.x][cc.y] = [int(region.buffer_address()), int(tail.buffer_address())] + args[2:]
-            prog.kernels = [
-                ttnn.KernelDescriptor(
-                    kernel_source=_KERNEL,
-                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                    core_ranges=crs,
-                    compile_time_args=ct,
-                    runtime_args=rt,
-                    config=ttnn.DataMovementConfigDescriptor(
-                        processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
-                    ),
-                )
-            ]
-            md[rng] = prog
-        return md
-
     @staticmethod
     def _geom(t: ttnn.Tensor) -> list[int]:
         """[pages, bytes a page] of a ROW_MAJOR tensor (one last-dim row a page)."""
         return [int(t.shape[-2]), int(t.shape[-1]) * (2 if t.dtype == ttnn.bfloat16 else 1)]
-
-    def _build_fused(self, region, tail, rows, ring):
-        """ATTN_FUSE=on (P.64): the send reading ``rows`` + the copy kernel (module docstring), io [region, tail, rows,
-        ring]; the ring pieces' runtime args are value slots (zeros here)."""
-        q_rows = int(rows.shape[-2])
-        acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
-        ct = self._ct + acc(region) + acc(tail) + acc(rows) + [q_rows - self.carry]
-        cct = [self.page_bytes, COPY_BATCH, self.copy_cores, 1 + RING_PIECES] + acc(rows) + acc(region) + acc(ring)
-        cc = ttnn.CoreCoord(*self.CORE)
-        x0, y0 = self.CORE
-        ccrs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x0 + self.copy_cores - 1, y0))])
-        md = ttnn.MeshProgramDescriptor()
-        R, C = tuple(self.mesh.shape)
-        a = [int(t.buffer_address()) for t in (region, tail, rows, ring)]
-        for q in range(self.n):
-            r, c = divmod(q, C)
-            rng = ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(r, c), ttnn.MeshCoordinate(r, c))
-            _, _, crs = self._chips[q]
-            link, args, slot = self._links[q]
-            fp = ttnn.ProgramDescriptor()
-            fp.cbs = [
-                ttnn.CBDescriptor(
-                    total_size=self.batch * slot + 64,
-                    core_ranges=crs,
-                    format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint8, self.batch * slot + 64)],
-                ),
-                ttnn.CBDescriptor(
-                    total_size=COPY_BATCH * self.page_bytes + 64,
-                    core_ranges=ccrs,
-                    format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.uint8, COPY_BATCH * self.page_bytes + 64)],
-                ),
-            ]
-            args = list(args) + list(ttnn.setup_fabric_connection(self.mesh, *link, fp, cc))
-            rt = ttnn.RuntimeArgs()
-            rt[cc.x][cc.y] = [a[0], a[1], a[2]] + args[2:]
-            crt = ttnn.RuntimeArgs()
-            for k in range(self.copy_cores):
-                crt[x0 + k][y0] = [a[2], a[0], a[3], k, 0, WINDOW_ROW0, q_rows] + [0] * (3 * RING_PIECES)
-            dm = lambda p, n: ttnn.DataMovementConfigDescriptor(processor=p, noc=n)  # noqa: E731
-            fp.kernels = [
-                ttnn.KernelDescriptor(
-                    kernel_source=_KERNEL_FUSED,
-                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                    core_ranges=crs,
-                    compile_time_args=ct,
-                    runtime_args=rt,
-                    config=dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default),
-                ),
-                ttnn.KernelDescriptor(
-                    kernel_source=_COPY_KERNEL,
-                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                    core_ranges=ccrs,
-                    compile_time_args=cct,
-                    runtime_args=crt,
-                    config=dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default),
-                ),
-            ]
-            md[rng] = fp
-        return md
 
     def fused(self, region: ttnn.Tensor, tail: ttnn.Tensor, rows: ttnn.Tensor, ring: ttnn.Tensor, pieces) -> None:
         """ATTN_FUSE=on (P.64, bf16 regions): ``rows`` [1, 1, q_rows, 512] bf16 ROW_MAJOR (the chip's own rows, pad

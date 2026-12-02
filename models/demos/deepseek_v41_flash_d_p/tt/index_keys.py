@@ -126,7 +126,7 @@ def _decode(cache, buf: KeyBuffer, lo: int, hi: int) -> None:
         grid = ttnn.CoreCoord(min(gx, DECODE_GRID[0]), min(gy, DECODE_GRID[1]))
     # PB.9X (COMMON_VALUE_SLOTS=on): the whole grid's per-run values as common runtime args (one patch a program,
     # not one a core: 0.335 -> 0.063 ms of host a call on the 8x4, 24 calls a packed chunk); the same bytes
-    cv = whole and settings.get("COMMON_VALUE_SLOTS") == "on" and _has_common_values()
+    cv = whole and _has_common_values()  # (COMMON_VALUE_SLOTS=on, its only value since CU.1)
     ttnn.bringup.unpack_fp8_rows(
         s.tensor,
         buf.tensor,

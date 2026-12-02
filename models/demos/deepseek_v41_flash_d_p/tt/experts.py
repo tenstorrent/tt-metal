@@ -49,7 +49,6 @@ IMPLS = {
     "bfp8": ("bf8", {"w1": "bf8", "w3": "bf8", "w2": "bf8"}),
     "bfp4": ("bf4", {"w1": "bf4", "w3": "bf4", "w2": "bf4"}),
     "bfp4_mse": ("bf4", {"w1": "bf4_mse", "w3": "bf4_mse", "w2": "bf4_mse"}),
-    "bfp8_down4": ("bf8d4", {"w1": "bf8", "w3": "bf8", "w2": "bf4_mse"}),
 }
 BLOCK_DTYPES = {"bf8": ttnn.bfloat8_b, "bf4": ttnn.bfloat4_b, "bf4_mse": ttnn.bfloat4_b}  # matrix format -> ttnn dtype
 
@@ -252,7 +251,7 @@ def host_weights(self, ck, gtab):
         for k in range(n):
             c, r = divmod(k, rows)
             flat_w[r * cols + c][le] = (w13[k, :I], w13[k, I:], w2[k])
-    if total:  # (every bfloat4_b matrix: bfp4 / bfp4_mse all three, bfp8_down4 w2)
+    if total:  # (every bfloat4_b matrix: bfp4 / bfp4_mse all three)
         self.bfp4_stats = {
             "layer": layer,
             "impl": self.impl,

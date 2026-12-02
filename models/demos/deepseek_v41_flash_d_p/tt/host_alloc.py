@@ -114,15 +114,7 @@ def _reserve_attention(model) -> None:
         ccl.reserve(mesh, "attn.wo_a", [1, 1, q, att.g_l * int(att.wo_a_shape[-1])], ydt, tile)
     if lean_on() and att.keep_rows:  # LEAN_PY=on (P.66, OWN_ROWS): wo_b's output, the attention output
         ccl.reserve(mesh, "attn.wo_b_out", [1, 1, q, int(att.wo_b.shape[-1])], act_dtype(), tile)
-    # _window_packed's carry from the served cache (CKV_PACK_BEFORE_GATHER, carry_owner): the 128 local rows it packs,
-    # and the owner's 4 gathered blocks before their slice_write
-    from .attention import WINDOW, WINDOW_BLOCK_BYTES
-
-    rm = ttnn.ROW_MAJOR_LAYOUT
-    if model.tables.carry_local() is not None or model.tables.region_index is not None:  # (+ bfp8_tiles, P.18)
-        ccl.reserve(mesh, "attn.carry_rows", [1, 1, WINDOW, 512], ttnn.bfloat16, rm)
-    if model.tables.carry_local() is not None:
-        ccl.reserve(mesh, "attn.carry_mine", [1, 1, WINDOW // 32, WINDOW_BLOCK_BYTES], ttnn.uint8, rm)
+    # (CU.1: _window_packed's carry from the served cache, attn.carry_rows / attn.carry_mine, went with WINDOW_KV_KEEP=full)
 
 
 def out(mesh, site: str, shape, dtype, layout=ttnn.TILE_LAYOUT):
@@ -172,7 +164,7 @@ _POST_MAX_COLS, _POST_UNIT_COST, _POST_MAX_PARTIALS = 8, 4, 64
 
 def lean_on() -> bool:
     """LEAN_PY=on (P.66) at load: the extra load-time outputs of the trimmed glue are reserved (legacy: none)."""
-    return settings.get("LEAN_PY") == "on"
+    return True  # (LEAN_PY=on, its only value since CU.1)
 
 
 def forks_on() -> bool:
@@ -244,7 +236,7 @@ def reserve_forks(model) -> None:
     pool_rows = model.chunk // sp // 2  # TINY_KERNELS (P.24): the compressor's pooled rows (S/SP / 2, ratio 2)
     for blk in model.blocks.values():
         comp = getattr(blk, "compressor", None)
-        if comp is not None and comp.ratio == 2 and settings.get("TINY_KERNELS") == "on":
+        if comp is not None and comp.ratio == 2:  # (TINY_KERNELS=on, its only value since CU.1)
             # pair_pool's output: read by the compressor's norm and dropped inside the step (one for every layer)
             comp.pool_site = "fork.compressor.pool"
             _reserve_fork(mesh, comp.pool_site, [1, 1, pool_rows, comp.hd], f32)
@@ -274,15 +266,11 @@ def reserve_forks(model) -> None:
         _name_norm(mesh, blk.kv.norm, "fork.kv_norm", prow)
         _name_norm(mesh, blk.ffn_norm, "fork.ffn_norm", rows)  # (OWN_ROWS: the own rows, whole hidden)
         # RoPE: kv (the window rows; to_layout / gathered copies are what the cache keeps), q and the output's inverse
-        att = getattr(blk, "attention", None)
         if blk.kv.stock:
             blk.kv.rope_site = "fork.rope.kv"
             _reserve_fork(mesh, "fork.rope.kv", [1, 1, prow, blk.kv.k1 - blk.kv.k0], bf16)
-        # (ROPE_CHAINS=on, P.22: the q / output chains write sparse_sdpa's q and attn.oa, no rope outputs to keep)
-        if att is not None and att.stock and att.sp32 and settings.get("ROPE_CHAINS") != "on":
-            att.rope_sites = ("fork.rope.q", "fork.rope.o")
-            for s in att.rope_sites:
-                _reserve_fork(mesh, s, [1, att.h_l, q, att.d], bf16)
+        # (P.22 ROPE_CHAINS, the only path since CU.1: the q / output chains write sparse_sdpa's q and attn.oa, no rope
+        # outputs to keep)
 
 
 def _name_norm(mesh, norm, site: str, rows: int) -> None:

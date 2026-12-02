@@ -143,9 +143,7 @@ class DevH:
 
 
 class Skipped:
-    """DEEP_LAYERS=tail (FIX.17): what the last full layer (20) returns on a normal chunk, and what the skipped deep
-    layers hand on: no tensors (its output went to DS41DeviceState.deep_in; ``free`` of it is a no-op). DECODER_SKIP=
-    exact (P.30): what layer 20's KV projection and the skipped layers 21-39 return on a chunk that is not the last
+    """DECODER_SKIP=exact (P.30): what layer 20's KV projection and the skipped layers 21-39 return on a chunk that is not the last
     (``final_norm`` hands it on)."""
 
     __slots__ = ()
@@ -265,8 +263,8 @@ class DS41DeviceState:
     ):
         """``compress`` (DECODER_SKIP=replay128, P.31): {layer: TtCompressCaches} of another state, shared (the decoder
         tail's state reads the main state's layer-20 caches; never freed here). ``keep`` (WINDOW_KV_KEEP, P.32; None:
-        the setting): what the window caches keep (full: every position, the served slab; ring: the last 192 rows a
-        layer; none: nothing of their own, the model's working ring of each layer)."""
+        the setting, snapshot128): what the window caches keep (none, the decoder tail's: nothing of their own, the
+        model's working ring of each layer)."""
         cfg, mesh, tables = model.cfg, model.mesh, model.tables
         self.model, self.cfg, self.mesh, self.max_seq = model, cfg, mesh, max_seq
         self.keep_history = keep_history
@@ -319,14 +317,6 @@ class DS41DeviceState:
         self.tail = {i: model.engram[i].new_tail() for i in model.engram}
         self.tokens = None
         self.history = None  # this slot's real token ids by position (host; the engram tail of any start)
-        # P.87 (ENGRAM_DEVICE=on): the slot's id history on the device (made at its first device-path chunk), and
-        # where the engram tails are current: "host" (st.tail / history; a device chunk first takes them over as an
-        # explicit tail), "device" (the device history; a host-path chunk first reads it back), "both"
-        self.ids_dev = None
-        self.engram_where = "host"
-        # DEEP_LAYERS=tail (FIX.17): {chunk start: (layer 20's output DevH, the chunk's end)} of the last two chunks,
-        # the deep layers' input for TtDS41Model.tail_pass
-        self.deep_in = {}
         # DECODER_SKIP=replay128 (P.31): the decoder tail's own state (TtDS41Model.tail's window caches, top-k and
         # candidate stores, ChunkMemo; this state's layer-20 compressed caches shared), made at the first tail chunk
         self.tail_state = None
@@ -339,33 +329,19 @@ class DS41DeviceState:
         if store is self.topk and self.memo is not None:  # a new top-k: the index list made from the old one goes
             self.memo.drop(("index", layer))
         stale = [start] if self.keep_history else list(store[layer])
-        if self.model.deep and not self.keep_history:  # DEEP_LAYERS=tail: the tail pass may also read the previous
-            stale = [k for k in stale if k != start - self.model.chunk]  # chunk's top-k / pool
         for k in stale:
             old = store[layer].pop(k, None)
             if old is not None:
                 _free(old)
         store[layer][start] = t
 
-    def keep_deep_input(self, start: int, end: int, h: DevH) -> None:
-        """DEEP_LAYERS=tail: takes ``h`` (the last full layer's output of the chunk [start, end)); keeps it and the
-        previous chunk's, frees any other."""
-        old = self.deep_in.pop(start, None)
-        if old is not None:
-            _free(old[0])
-        for k in [k for k in self.deep_in if k != start - self.model.chunk]:
-            _free(self.deep_in.pop(k)[0])
-        self.deep_in[start] = (h, int(end))
-
     def note_tokens(self, tokens: torch.Tensor, start: int, end: int) -> None:
         """Host, before ``begin_chunk``: the chunk's real ids [start, end) into this slot's id history, and every
         engram layer's tail = the compressed ids of the 3 positions before ``start`` (a follow-up turn starts inside
         the slot's earlier prompt, so the tail its last chunk left is not this chunk's)."""
-        self.host_engram(start)
         if self.history is None:
             self.history = torch.zeros(self.max_seq, dtype=torch.int64)
         self.history[start:end] = tokens.reshape(-1)[: end - start].long()
-        self.engram_where = "host"
         for i, rows in self.model.engram.items():
             t = rows.new_tail()
             last = self.history[max(0, start - t.shape[0]) : start]
@@ -379,7 +355,6 @@ class DS41DeviceState:
         where the position is below 0), compressed as ``note_tokens`` does. The served path: this slot keeps no id
         history (the engine holds the prompt), and the tail is set for every chunk, a follow-up turn's too."""
         ids = torch.as_tensor([int(i) & 0xFFFFFFFF for i in prev_ids], dtype=torch.int64)
-        self.engram_where = "host"
         for i, rows in self.model.engram.items():
             t = rows.new_tail()
             n = min(int(ids.numel()), int(t.shape[0]))
@@ -388,43 +363,6 @@ class DS41DeviceState:
                 real = last != 0xFFFFFFFF
                 tail = t[-n:]  # a view: the assignment lands in t
                 tail[real] = rows.hasher.token_map[last[real]]
-            self.tail[i] = t
-
-    def device_engram(self, start: int):
-        """P.87: (the device id history, the explicit tail tensor or None) for a device-path chunk at ``start``; a slot
-        whose tails are current on the host only hands them over (its host history uploaded, the tail explicit)."""
-        ed = importlib.import_module(__package__ + ".engram_device")  # (not the package attribute: DS41-311)
-
-        if self.ids_dev is None:
-            self.ids_dev = ed.new_history(self.mesh, self.max_seq)
-        if self.engram_where != "host" or start == 0:
-            return self.ids_dev, None
-        if self.history is not None:  # (a follow-up may start anywhere inside it)
-            pages = self.ids_dev.shape[-2]
-            h = torch.zeros(pages * ed.HIST_PAGE, dtype=torch.int64)
-            h[: self.history.numel()] = self.history
-            host = ttnn.from_torch(h.to(torch.uint32).view(1, 1, pages, ed.HIST_PAGE), dtype=ttnn.uint32)
-            ttnn.copy_host_to_device_tensor(host, self.ids_dev)
-        first = next(iter(self.model.engram))
-        return self.ids_dev, ed.new_tail(self.mesh, self.tail[first])
-
-    def _pull_history(self) -> None:
-        """P.87: the device id history into the host's (one chip's copy; a switch to the host path, a state read)."""
-        t = ttnn.to_torch(ttnn.get_device_tensors(self.ids_dev)[0]).reshape(-1).to(torch.int64) & 0xFFFFFFFF
-        self.history = t[: self.max_seq].clone()
-        self.engram_where = "both"
-
-    def host_engram(self, start: int) -> None:
-        """P.87: before a host-path chunk at ``start``: device-path chunks before it (engine ids only) leave the
-        tails on the device: the history read back and every engram tail recomputed for ``start``."""
-        if self.engram_where != "device" or self.ids_dev is None:
-            return
-        self._pull_history()
-        for i, rows in self.model.engram.items():
-            t = rows.new_tail()
-            last = self.history[max(0, start - t.shape[0]) : start]
-            if last.numel():
-                t[-last.numel() :] = rows.hasher.token_map[last]
             self.tail[i] = t
 
     def get(self, store: dict, layer: int, start: int, what: str) -> ttnn.Tensor:
@@ -446,7 +384,6 @@ class DS41DeviceState:
             self.cands_prefix[layer] = tensors["candidates"][:length].to(torch.int32).clone()
         if layer in self.tail:
             self.tail[layer] = tensors["engram_tail"].long().clone()
-            self.engram_where = "host"
         assert cfg.ratio(layer) < 2 or not length % cfg.ratio(layer), (layer, length)
 
     def _index_rows(self, layer: int, length: int, store: dict, prefix: dict, width: int, per_chip: bool):
@@ -487,15 +424,7 @@ class DS41DeviceState:
             elif n == "candidates":
                 out[n] = self._index_rows(layer, length, self.cands, self.cands_prefix, cfg.cand_topk_blocks, True)
             elif n == "engram_tail":
-                if self.engram_where == "device":  # (P.87: the engine's device-path chunks: from the device history)
-                    self._pull_history()
-                    t = self.model.engram[layer].new_tail()
-                    last = self.history[max(0, length - t.shape[0]) : length]
-                    if last.numel():
-                        t[-last.numel() :] = self.model.engram[layer].hasher.token_map[last]
-                    out[n] = t
-                else:
-                    out[n] = self.tail[layer].clone()
+                out[n] = self.tail[layer].clone()
         return out
 
     def served(self, layer: int, length: int) -> dict:
@@ -552,9 +481,6 @@ class DS41DeviceState:
             for d in store.values():
                 for t in d.values():
                     _free(t)
-        for h, _ in self.deep_in.values():
-            _free(h)
-        self.deep_in = {}
         self.window, self.compress, self.topk, self.cands = {}, {}, {}, {}
         if self.model.state is self:
             self.model.state = None
@@ -603,12 +529,7 @@ class TtDS41Block:
         for st in self.steps:
             for n in st.inputs:
                 readers.setdefault(n, set()).add(st.name)
-        self.norm_gemm = (
-            settings.get("NORM_GEMM_DTYPE") == "on"
-            and self.sp32
-            and settings.get("GEMM_INPUTS") == "bfp8"
-            and settings.get("NORM_IMPL") == "on"
-        )
+        self.norm_gemm = settings.get("NORM_GEMM_DTYPE") == "on" and self.sp32 and settings.get("GEMM_INPUTS") == "bfp8"
         qr_bfp8 = self.norm_gemm and readers.get("q_resid", set()) <= {"attention"}
         qr_twin = self.norm_gemm and readers.get("q_resid", set()) == {"attention", "indexer"}
         self.attn_norm = build_norm(mesh, ck, cfg, i, "attn_norm", rows=self.sp32)
@@ -656,11 +577,6 @@ class TtDS41Block:
             self.attention = TtSparseAttention(mesh, cfg, w, rope, model.tables, model.sparse_tables())
         else:
             self.attention = TtWindowAttention(mesh, cfg, w, rope, model.tables)
-        # WOA_BANK (WA.3, OV-77): a held model given a wo_a copy its load did not upload (tests / the A/B only,
-        # tt/attention.woa_ensure) re-reads the checkpoint's wo_a (memory-mapped)
-        self.attention.woa_src = lambda ck=ck, name=f"layers.{i}.attn.wo_a.weight": ck.weight(name, torch.float32)
-        # WQB_BANK (QB.1): likewise for wq_b (tt/attention.wqb_ensure)
-        self.attention.wqb_src = lambda ck=ck, name=f"layers.{i}.attn.wq_b.weight": ck.weight(name, torch.float32)
         if self.own:  # OWN_ROWS=on (P.23): attn_out stays on the chip's rows (no exit all_to_all)
             assert self.attention.sp32, "OWN_ROWS needs ATTN_SP32_PROJ=on"
             self.attention.keep_rows = True
@@ -698,8 +614,7 @@ class TtDS41Block:
         # NORM_INTO_MOE=on (P.21): ffn_norm (the column split, bf16, the fork) writes the MoE block's own x and its
         # bfloat8_b xq (bfp8_twin) in one program; the fused head reads both in place
         self.norm_into_moe = (
-            settings.get("NORM_INTO_MOE") == "on"
-            and not self.own  # (OWN_ROWS: the head's TP all_to_all writes its x; ffn_norm writes its load-time site)
+            not self.own  # (OWN_ROWS: the head's TP all_to_all writes its x; ffn_norm writes its load-time site)
             and self.moe_block is not None
             and fused_head
             and self.ffn_norm.impl == "on"
@@ -1176,21 +1091,13 @@ class TtDS41Model:
         from . import packed_device as _pd
 
         _pd.CHIP_ROWS[0] = self.chunk // (self.sp * self.tp)  # PB.9G: chip-aligned lanes' rows a chip (as_run_desc)
-        self.fused = settings.get("MHC_FUSED") == "on"  # P.14
+        self.fused = True  # P.14 (MHC_FUSED=on, its only value since CU.1)
         self.own = own_rows()  # OWN_ROWS (P.23): the streams on each chip's own S/(SP TP) rows, whole hidden
         self.rows = self.chunk // (self.sp * self.tp if self.own else self.sp)  # the streams' rows a chip
-        if bf16_activations():  # P.20: the bf16 paths exist on the fused / folded / stock-rope / fork-norm path only
-            off = [k for k in ("MHC_FUSED", "GLUE_FOLD", "ROPE_IMPL", "NORM_IMPL") if settings.get(k) != "on"]
-            assert not off, f"BF16_ACTIVATIONS=on needs {off} on"
         # POST_COLLAPSE=on (P.34): the fork's collapse needs bf16 streams, whole rows on a chip (the row's sums whole:
         # OWN_ROWS) and the SFPU Sinkhorn of mhc_pre_xing; otherwise the path before (setting text)
         self.post_collapse = (
-            settings.get("POST_COLLAPSE") == "on"
-            and self.fused
-            and self.own
-            and bf16_activations()
-            and settings.get("HC_SINKHORN") == "sfpu_fp32"
-            and ccl.glue_fold()
+            settings.get("POST_COLLAPSE") == "on" and self.fused and self.own and bf16_activations() and ccl.glue_fold()
         )
         # NORM_IN_MHC=on (P.35): those passes also normalize the collapsed y (the norm's weight and eps; tt/mhc.py)
         self.norm_in_mhc = self.post_collapse and settings.get("NORM_IN_MHC") == "on"
@@ -1222,7 +1129,7 @@ class TtDS41Model:
         # chunk's host ms (hash, lookup / pack, wrap, upload on the worker; wait = what the main thread still waited)
         self._engram_jobs = {}
         self._engram_pool = None
-        if self.engram and settings.get("ENGRAM_ASYNC") == "on":
+        if self.engram:  # (ENGRAM_ASYNC=on, its only value since CU.1)
             from concurrent.futures import ThreadPoolExecutor
 
             self._engram_pool = ThreadPoolExecutor(1, thread_name_prefix="engram-async")
@@ -1231,7 +1138,7 @@ class TtDS41Model:
         # HOST_HIDE_THREADS threads (the device idles for the first one after layer 0); every later engram layer's job is held
         # (_engram_pending) until the main thread has launched HOST_HIDE_DEFER layers past the first engram layer, so
         # its gather and upload no longer stall the dispatch of the layers right after the wait
-        self._host_hide = self._engram_pool is not None and bool(settings.get("HOST_HIDE"))
+        self._host_hide = self._engram_pool is not None  # (HOST_HIDE=True, its only value since CU.1)
         self._hide_threads = int(settings.get("HOST_HIDE_THREADS"))
         self._hide_defer = int(settings.get("HOST_HIDE_DEFER"))
         self._engram_pending = {}
@@ -1240,10 +1147,6 @@ class TtDS41Model:
         # replicated upload's bytes on CQ 0) and are gathered over TP on the device into a load-time buffer per layer
         self._engram_full = {}
         if self._host_hide:
-            import sys
-
-            if settings.get("ENGRAM_HOST_IMPL") == "numba":  # (cpp: one GIL release a job, the default interval)
-                sys.setswitchinterval(float(settings.get("HOST_HIDE_SWITCH_MS")) / 1e3)
             if self.mesh.shape[TP_AXIS] > 1 and all(r.format == "bfp8" for r in self.engram.values()):
                 for i, r in self.engram.items():
                     t = ttnn.allocate_tensor_on_device(
@@ -1255,38 +1158,6 @@ class TtDS41Model:
                     )
                     ccl.pin(mesh, t)  # (persistent: the block's freeing skips it)
                     self._engram_full[i] = t
-        # ENGRAM_DEVICE (P.87): the device tables (uploaded once a process when wanted at load and they fit: the
-        # switch is read per chunk) and the lookup program; its outputs are load-time buffers (pinned), gathered over TP into the
-        # same per-layer buffers as HOST_HIDE's rows
-        self.engram_dev = None
-        self._emb_ids = None
-        self.engram_dev_load_s = None
-        if self.engram and tail_of is None and self.sp * self.tp > 1:
-            ed = importlib.import_module(__package__ + ".engram_device")  # (not the package attribute: DS41-311)
-
-            # owner 2026-11-19: the tables (6.6 GB a chip, ~6 min) only when the device path is wanted at load:
-            # ENGRAM_DEVICE=on, or ENGRAM_DEVICE_TABLES=on (load them and flip ENGRAM_DEVICE per chunk, e.g. an A/B)
-            want = settings.get("ENGRAM_DEVICE") == "on" or settings.get("ENGRAM_DEVICE_TABLES") == "on"
-            if want and ed.fits(mesh, cfg):
-                t_ed = time.time()
-                nums = dict(zip(cfg.raw["engram_layer_ids"], cfg.raw["engram_num_embeddings"]))
-                tabs = {i: ed.load_table(mesh, ck, i, nums[i], weight_cache) for i in self.engram}
-                self.engram_dev = ed.EngramLookup(mesh, hasher, tabs, self.chunk)
-                for t in list(self.engram_dev.out.values()) + [self.engram_dev.emb_ids]:
-                    ccl.pin(mesh, t)
-                if self.tp > 1:
-                    for i, r in self.engram.items():
-                        if i not in self._engram_full:
-                            t = ttnn.allocate_tensor_on_device(
-                                ttnn.Shape([1, 1, self.chunk // self.sp, r.width]),
-                                ttnn.bfloat8_b,
-                                ttnn.TILE_LAYOUT,
-                                mesh,
-                                DRAM,
-                            )
-                            ccl.pin(mesh, t)
-                            self._engram_full[i] = t
-                self.engram_dev_load_s = time.time() - t_ed
         # HISTORY_GATHER_HIDE=on (P.75): the chunk's start until prefetch_history ran (begin_chunk -> take_engram_rows)
         self._hide = (
             settings.get("HISTORY_GATHER_HIDE") == "on"
@@ -1334,21 +1205,6 @@ class TtDS41Model:
         with pinned_upload(mesh):
             for i in self.layers:
                 self.blocks[i] = TtDS41Block(self, i)
-        # DEEP_LAYERS=tail (FIX.17): the layers above the last KV / candidate source (21-39: window attention over
-        # the sources' state, no state of their own another layer reads) run only in tail_pass, on the rows the
-        # prompt's last token needs: (n_deep + 1) x (window - 1) + 1 positions of the last full layer's output
-        self.deep, self.deep_src, self.tail_rows = [], None, 0
-        if settings.get("DEEP_LAYERS") == "tail":
-            first = max(list(cfg.kv_sources) + [cfg.cand_source]) + 1
-            self.deep = [i for i in self.layers if i >= first]
-            if self.deep:
-                assert (
-                    self.deep == list(range(first, self.layers[-1] + 1)) and first - 1 in self.layers
-                ), f"DEEP_LAYERS=tail needs layers {first - 1}..{self.layers[-1]} loaded, consecutive: {self.layers}"
-                assert not any(cfg.is_engram(i) or cfg.is_kv_source(i) for i in self.deep), self.deep
-                self.deep_src = first - 1
-                self.tail_rows = (len(self.deep) + 1) * (cfg.window - 1) + 1
-        self._deep_set = frozenset(self.deep)
         # DECODER_SKIP=exact (P.30): the decoder = the loaded layers from the candidate source (20) on; on a chunk the
         # caller marks not the last (begin_chunk(.., last=False)) its KV sources (20) run only their KV projection
         # (TtDS41Block.kv_only) and the rest is skipped; every decoder layer's window cache notes the skipped positions
@@ -1499,9 +1355,9 @@ class TtDS41Model:
         if state.tail_state is None:
             tail = self.build_tail()
             shared = {i: state.compress[i] for i in tail.layers if i in state.compress}
-            # (WINDOW_KV_KEEP=ring | none, P.32: the tail's windows are truncated at every tail chunk, never carried:
-            # the tail model's working rings, nothing of the slot's own; full keeps P.31's caches)
-            keep = "full" if state.keep == "full" else "none"
+            # (P.32: the tail's windows are truncated at every tail chunk, never carried: the tail model's working
+            # rings, nothing of the slot's own)
+            keep = "none"
             state.tail_state = DS41DeviceState(
                 tail, state.max_seq, compress=shared, keep_history=state.keep_history, keep=keep
             )
@@ -1529,14 +1385,10 @@ class TtDS41Model:
         last: bool | None = None,
         replay: bool = False,
         write_start: int | None = None,
-        device_ids=None,
-        valid: int | None = None,
         engram: bool = True,
     ) -> None:
         """``engram`` (PB.3, PACKED=on): False = begin_packed's per-segment call (the engram rows of the whole packed
-        chunk are begun once after, _begin_engram_packed). ``device_ids`` / ``valid`` (P.87, ENGRAM_DEVICE=on): the engine's device input (uint32 [SP, 1, W], server
-        order) and the chunk's real positions; ``tokens`` may then be None (no host ids: the lookup and the embedding
-        read the device ids). The host input of every engram layer: hash the chunk's ids (pad past actual_end skipped, DS41-26) with the
+        chunk are begun once after, _begin_engram_packed). The host input of every engram layer: hash the chunk's ids (pad past actual_end skipped, DS41-26) with the
         active slot's tail, look the rows up (memory-mapped) and send them to the device once. Also empties the
         active slot's ChunkMemo (INDEXER_GLUE=on, P.16; FIX.5): every run of a chunk builds its shared tensors
         itself, even when a slot's last reader layer is not loaded or not run (a re-run of the same start would hit
@@ -1577,17 +1429,8 @@ class TtDS41Model:
         st = self.state
         if self._tail_mode:
             self.build_tail()
-        if self._write_from is not None and st is not None and st.keep == "full":
-            raise ValueError(
-                "DECODER_SKIP=decode, an encoder replay (global_write_start > start) with WINDOW_KV_KEEP=full: the served "
-                "0_window_kv of every position would be written below global_write_start; serve snapshot128"
-            )
-        if st is not None and st.keep != "full":  # WINDOW_KV_KEEP=ring | none (P.32, host only)
+        if st is not None:  # the window rings' policy (P.32, host only; CU.1: WINDOW_KV_KEEP=full's arm removed)
             self._window_policy(st, start, replay)
-        elif self.replay and st is not None and (replay or st.cut is not None):  # (host only)
-            st.cut = start if replay else None  # every layer's carry rows before start are not read
-            for c in st.window.values():
-                c.truncate(st.cut)
         if st is not None and st.memo is not None:
             st.memo.clear()
         # HISTORY_GATHER_HIDE=on (P.75): the sources' history gathers wait for the first engram layer's host rows
@@ -1601,32 +1444,17 @@ class TtDS41Model:
         # is decoded at the first engram wait (prefetch_index_keys)
         index_keys.new_chunk()
         self._kpf_start = int(start)
-        self._emb_ids = None
         if not engram:  # (PB.3: begin_packed's per-segment fields only)
             return
         if not self.engram:
             return
         self.wait_engram()  # a job of the last chunk whose layer did not run: done before its tensor is freed
-        if self.engram_on():
-            return self._begin_engram_device(tokens, start, device_ids, valid)
-        assert tokens is not None, "ENGRAM_DEVICE=off needs the chunk's host ids"
-        if st is not None:
-            st.host_engram(start)  # (P.87: a device-path chunk before: its history and tail to the host first)
-        if self._engram_pool is not None:
-            return self._begin_engram_async(tokens, start)
-        for i, rows in self.engram.items():
-            if start == 0 or st is None:
-                tail = rows.new_tail()
-            else:
-                tail = st.tail[i]
-            dev, new_tail = rows(tokens.reshape(-1), tail.long())
-            if st is not None:
-                st.tail[i] = new_tail
-            _free(self._engram_dev.pop(i, None))
-            self._engram_dev[i] = dev
+        assert tokens is not None, "begin_chunk needs the chunk's host ids (the engram hash)"
+        assert self._engram_pool is not None  # (ENGRAM_ASYNC=on: CU.1 removed the synchronous loop)
+        return self._begin_engram_async(tokens, start)
 
     def _window_policy(self, st: DS41DeviceState, start: int, replay: bool) -> None:
-        """WINDOW_KV_KEEP=ring | none (P.32), before the chunk at ``start`` (host only): every layer whose window this
+        """The window rings (WINDOW_KV_KEEP=snapshot128 / the tail's none; P.32), before the chunk at ``start`` (host only): every layer whose window this
         chunk reads (the decoder's not on a skipped chunk nor on replay128's last chunk, whose tail has windows of its
         own) needs its carry [start - 128, start) kept (TtWindowCache.carry_ready). When it is not (another request's
         prefix, a resume older than the ring, a pulled-back chunk; under none every follow-up): DECODER_SKIP=exact /
@@ -1738,7 +1566,6 @@ class TtDS41Model:
         """DECODER_SKIP (P.30 / P.31 / P.51): the decoder layers (the loaded layers from the candidate source, 20, on)
         and their KV sources (kv_only); host lists only, nothing on the device depends on them."""
         cfg = self.cfg
-        assert not self.deep, "DECODER_SKIP and DEEP_LAYERS=tail are two different skips: one at a time"
         self.decoder = [i for i in self.layers if cfg.cand_source >= 0 and i >= cfg.cand_source]
         self.kv_only = frozenset(i for i in self.decoder if cfg.is_kv_source(i))
         bad = [i for i in self.decoder if cfg.is_engram(i) or (cfg.is_kv_source(i) and i != cfg.cand_source)]
@@ -1795,48 +1622,6 @@ class TtDS41Model:
         self.last_rows = 0 if self.replay else -(-(len(self.decoder) * (w - 1) + w) // 32) * 32
         self.hold_history()  # (P.74: the active state's gather buffers for this mode)
 
-    def engram_on(self) -> bool:
-        """ENGRAM_DEVICE=on (P.87, read per chunk) and the device tables loaded."""
-        return self.engram_dev is not None and settings.get("ENGRAM_DEVICE") == "on"
-
-    def _begin_engram_device(self, tokens, start: int, device_ids, valid) -> None:
-        """P.87: the fused device lookup of every engram layer (tt/engram_device.py) from the device ids; the rows
-        stay in the lookup's load-time buffers (take_engram_rows gathers them over TP), the natural-order ids feed
-        the embedding. Host tokens (the bring-up harness): uploaded once as the engine's input, the host tails
-        advanced too (3 ids); none (the engine): the slot's tails live on the device until a host-path chunk."""
-        ed = importlib.import_module(__package__ + ".engram_device")  # (not the package attribute: DS41-311)
-
-        st = self.state
-        assert st is not None, "ENGRAM_DEVICE=on: a slot state (its device id history) first"
-        first = next(iter(self.engram.values()))
-        own = None
-        if device_ids is None:
-            assert tokens is not None, "ENGRAM_DEVICE=on: the chunk's ids (host or device)"
-            ids = tokens.reshape(-1).long()
-            v = first._valid(ids, valid)
-            own = device_ids = ed.engine_ids(self.mesh, ids, int(start), self.chunk)
-        else:
-            v = int(valid) if valid is not None else self.chunk
-        hist, tail = st.device_engram(start)
-        for i in self.engram:
-            self._drop_engram_dev(i)
-        outs, emb = self.engram_dev(device_ids, hist, int(start), v, tail)
-        if own is not None:
-            dealloc(own)
-            for i, rows in self.engram.items():  # (host ids known: the host tails stay current, 3 ids)
-                t = rows.new_tail() if start == 0 else st.tail[i]
-                st.tail[i] = rows.next_tail(ids, t.long(), v)
-            st.engram_where = "both"
-        else:
-            st.engram_where = "device"
-        self._engram_dev.update(outs)
-        self._emb_ids = emb
-
-    def _drop_engram_dev(self, i: int) -> None:
-        t = self._engram_dev.pop(i, None)
-        if t is not None and id(t) not in ccl._KEEP:
-            _free(t)
-
     def _begin_engram_async(self, tokens: torch.Tensor, start: int) -> None:
         """ENGRAM_ASYNC=on: on this thread only the new tails (3 ids a layer) and the device rows' allocation (the
         order the off path allocates in); the hash, lookup, pack and upload go to the worker, layer order."""
@@ -1885,10 +1670,9 @@ class TtDS41Model:
         from .attention import prefill_end
         from .packed_device import FIELDS, PackedChunk, SegRun
 
-        assert self.tail_of is None and not self.replay and not self.deep, "PACKED=on: no decoder tail / deep layers"
+        assert self.tail_of is None and not self.replay, "PACKED=on: no decoder tail"
         assert self.own, "PACKED=on moves the chips' own rows (OWN_ROWS=on)"
         assert int(desc.chunk) == self.chunk, (desc.chunk, self.chunk)
-        assert self.engram_dev is None or settings.get("ENGRAM_DEVICE") != "on", "PACKED=on: the host engram path"
         self.end_packed()
         self.wait_engram()  # (a job of the last chunk whose layer did not run)
         ids = tokens.reshape(-1).long()
@@ -2022,8 +1806,6 @@ class TtDS41Model:
                 return self.blocks[i].kv_only_packed(h, pk)
             assert isinstance(h, Skipped), f"layer {i}: DECODER_SKIP skips it on this chunk"
             return h
-        if i in self._deep_set:
-            raise AssertionError("PACKED=on: DEEP_LAYERS=tail is not packed")
         out = self.blocks[i].packed(h, pk) if segs else h
         # PB.9G (PACKED_CHIPS=on): every segment's snapshot of the layer in ONE program (SnapshotSend.multi; one
         # arrival counter a (segment, block)); off: each its own broadcast instance (back-to-back sends, DS41-324)
@@ -2164,11 +1946,7 @@ class TtDS41Model:
                 max_grid=dm_grid(),
             )
             return self._embed_rest(e)
-        if dev_ids is not None:
-            pass
-        elif self._emb_ids is not None:  # P.87 (ENGRAM_DEVICE=on): the lookup's natural-order device ids (pinned)
-            dev_ids = self._emb_ids
-        else:
+        if dev_ids is None:
             dev_ids = self._host_emb_ids(tokens)
         e = ttnn.bringup.embedding(
             dev_ids, self.embed_w, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, memory_config=DRAM, max_grid=dm_grid()
@@ -2263,14 +2041,8 @@ class TtDS41Model:
             state.window[i].computed(start, start + self.chunk)
             self._snapshot(i, start, state, end)
             return out
-        if i in self._deep_set:  # DEEP_LAYERS=tail: not on a normal chunk (tail_pass runs it)
-            assert isinstance(h, Skipped), f"layer {i}: DEEP_LAYERS=tail runs it only in tail_pass"
-            return h
         out = self.blocks[i](h, start, state, end)
         self._snapshot(i, start, state, end)
-        if i == self.deep_src:  # DEEP_LAYERS=tail: the deep layers' input, kept for the tail pass
-            state.keep_deep_input(start, start + self.chunk if end is None else end, out)
-            return SKIPPED
         return out
 
     def _snapshot(
@@ -2312,44 +2084,6 @@ class TtDS41Model:
             dec, end = self._tail_at
             out = tail.blocks[i](h, dec, ts, end)
         return TailH(out.streams, out.pre, out.stats)
-
-    def tail_pass(self, state: DS41DeviceState, end: int | None = None, on_layer=None) -> DevH:
-        """DEEP_LAYERS=tail, once the prompt's last chunk ran (the caller signals it; the prompt's length is not
-        needed before): the deep layers over the kept chunks that hold positions [end - tail_rows, end) (the last
-        chunk, and the one before when the last holds fewer), each chunk at its own start through the normal block
-        (window carry from the layer's cache: zeros, or the previous tail chunk's). Returns the last layer's output
-        of the last chunk (rows past ``end - tail_rows + (layer - 20) x 127`` exact; the last token's always).
-        ``end``: the prompt's end (default, and it must be, the last chunk's). ``on_layer(i, start, h)``: a test's read-back.
-        """
-        assert self.deep, "tail_pass needs DEEP_LAYERS=tail and the deep layers loaded"
-        assert state.deep_in, "tail_pass: no chunk ran since the last tail pass"
-        last = max(state.deep_in)
-        end = state.deep_in[last][1] if end is None else int(end)
-        assert end == state.deep_in[last][1], f"tail_pass: the last chunk ran to {state.deep_in[last][1]}, not {end}"
-        first = max(0, end - self.tail_rows)
-        starts = sorted(s for s in state.deep_in if s + self.chunk > first)
-        assert starts[0] <= first and starts == list(range(starts[0], last + 1, self.chunk)), (
-            f"tail_pass: positions [{first}, {end}) need the chunks from {first // self.chunk * self.chunk}; kept "
-            f"{sorted(state.deep_in)}"
-        )
-        out = None
-        for s in starts:
-            h, e = state.deep_in.pop(s)
-            if state.memo is not None:  # (INDEXER_GLUE: the memo's tensors were made for the last normal chunk)
-                state.memo.clear()
-            for i in self.deep:
-                h2 = self.blocks[i](h, s, state, e)
-                if on_layer is not None:
-                    on_layer(i, s, h2)
-                _free(h)
-                h = h2
-            if s == last:
-                out = h
-            else:
-                _free(h)
-        for k in list(state.deep_in):
-            _free(state.deep_in.pop(k)[0])
-        return out
 
     def final_norm(self, h: DevH) -> ttnn.Tensor:
         """rms(sum_n pre_n stream_n) w -> [1, 1, S/SP, H/TP] (hidden split; bf16 under BF16_ACTIVATIONS=on; OWN_ROWS:

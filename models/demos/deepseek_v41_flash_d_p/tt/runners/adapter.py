@@ -20,7 +20,7 @@ Per chunk (prefill_chunk). PREFILL_END=cap (P.49, the default): the chunk is com
 cap = decode's cap of actual_end (attention.snapshot_cap: actual_end // KV_BLOCK_SIZE x KV_BLOCK_SIZE, DS41-219);
 "actual_end" in steps 1-3 then reads cap (positions >= cap are pad), except the acks, which name the engine's range.
 A chunk with cap <= actual_start computes nothing: each layer's snapshot at cap, then its ack (_acks_only).
-PREFILL_END=end: P.42's path, everything up to actual_end.
+(CU.1 removed PREFILL_END=end, P.42's path.)
   1. the engine input (uint32 ROW_MAJOR [sp, 1, chunk / sp], sharded over axis 0, replicated over axis 1, the server's
      order for a chunk at actual_start, PAD_ID 0xFFFFFFFF past actual_end) is read back once: the token ids are the
      engram step's host input (components.yaml engram_rows, CPU: hash + memory-mapped lookup), and the model's rows are
@@ -187,16 +187,11 @@ class DS41PrefillRuntime:
         self.model = load_model(
             mesh_device, self.layer_ids, max_seq=m, chunk=c, lm_head=False, weight_cache=params.weight_cache_path
         )
-        # FIX.17: DEEP_LAYERS=tail skips layers 21-39 until the prompt's end; the engine reads every layer's window KV
-        assert not self.model.deep, "DEEP_LAYERS=tail is not served: the engine needs every layer's whole history"
-        # P.32: WINDOW_KV_KEEP=ring | none keep a ring, not tt-d-gen's 0_window_kv of every position (its reader pending);
-        # P.42: snapshot128 serves the 128-row snapshot at cap (tt-d-gen's snapshot config)
+        # P.42: WINDOW_KV_KEEP=snapshot128 (its only value since CU.1) serves the 128-row snapshot at cap (tt-d-gen's
+        # snapshot config)
         from ..attention import window_keep
 
-        assert window_keep() in (
-            "full",
-            "snapshot128",
-        ), f"WINDOW_KV_KEEP={window_keep()} is not served: tt-d-gen reads every position or the snapshot at cap"
+        assert window_keep() == "snapshot128", f"WINDOW_KV_KEEP={window_keep()} is not served"
         self.geo = WindowGeometry(mesh_device, c)
         from models.demos.common.bringup.testing.contract import gap_feed
 
@@ -303,19 +298,15 @@ class DS41PrefillRuntime:
         # history kept per slot), else (an engine sending none) from this slot's own history of what it was fed.
         if prev_token_ids is not None:
             st.take_engram_tail(prev_token_ids)
-        if model.engram_on():  # P.87 (ENGRAM_DEVICE=on): the lookup and the embedding read the device ids: no readback
-            ids = None
-            model.begin_chunk(None, start, last=last, write_start=write_start, device_ids=inp, valid=run_end - start)
-        else:
-            ids = self._host_ids(inp, start, run_end)
-            if prev_token_ids is None:
-                st.note_tokens(ids, start, run_end)
-            # (P.30 / P.31: False skips the decoder; None = not told, every layer. P.51: write_start = global_write_start)
-            model.begin_chunk(ids, start, last=last, write_start=write_start)
+        ids = self._host_ids(inp, start, run_end)
+        if prev_token_ids is None:
+            st.note_tokens(ids, start, run_end)
+        # (P.30 / P.31: False skips the decoder; None = not told, every layer. P.51: write_start = global_write_start)
+        model.begin_chunk(ids, start, last=last, write_start=write_start)
         # POS_DYNAMIC=on (MB.2): the embedding's natural-order ids made on the device from the engine's input (no second
         # upload; the readback above stays for the engram hash and the slot's id history)
         dev_ids = None
-        if ids is not None and pos_dynamic() and self.layer_ids and self.layer_ids[0] == 0:
+        if pos_dynamic() and self.layer_ids and self.layer_ids[0] == 0:
             dev_ids = model.reorder_ids(inp, start, run_end - start)
         h = None
         for k, i in enumerate(self.layer_ids):

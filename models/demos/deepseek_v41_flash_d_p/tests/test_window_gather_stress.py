@@ -117,7 +117,7 @@ def test_window_gather_stress(mesh_device, monkeypatch, skew, pairs):
         ttnn.deallocate(carry)
     cache.free()
     print(
-        f"[window gather stress] {skew} pairs={pairs} CCL_IMPL={settings.get('CCL_IMPL')}: {ITERS} iterations x {g.n} chips: "
+        f"[window gather stress] {skew} pairs={pairs}: {ITERS} iterations x {g.n} chips: "
         f"snapshot replicas wrong {bad['snapshot']}, carry replicas wrong {bad['carry']}"
     )
     for d in detail:

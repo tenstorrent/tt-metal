@@ -111,23 +111,23 @@ def configure() -> None:
 
 def glue_fold() -> bool:
     """GLUE_FOLD=on (P.19): fabric_reduce_scatter with program_hash (and the other folds of tt/settings.py)."""
-    return settings.get("GLUE_FOLD") == "on"
+    return True  # (the only path since CU.1)
 
 
 def prepared() -> bool:
-    """GENERIC_OP_PREPARED=on (P.1, galaxy): fabric_reduce_scatter's cached descriptors dispatched as prepared programs
-    (fork option prepared=True; needs GLUE_FOLD's program_hash, off without it)."""
-    return settings.get("GENERIC_OP_PREPARED") == "on" and glue_fold()
+    """GENERIC_OP_PREPARED (P.1; removed in CU.1, on its only value): the fork's prepared=True (retired in the fork,
+    P1.8: accepted, only its refusals kept)."""
+    return True
 
 
 def fabric() -> bool:
     """The bring-up fabric forks (CCL_IMPL fabric or fabric_bf16)."""
-    return settings.get("CCL_IMPL") in ("fabric", "fabric_bf16")
+    return True  # (CCL_IMPL=fabric_bf16, the only value since CU.1)
 
 
 def bf16_sums() -> bool:
     """CCL_IMPL=fabric_bf16: the reduce-scattered TP partial sums in bf16 (P.6)."""
-    return settings.get("CCL_IMPL") == "fabric_bf16"
+    return True  # (CCL_IMPL=fabric_bf16, the only value since CU.1)
 
 
 def partial_dtype(mesh) -> ttnn.DataType:

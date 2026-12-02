@@ -1670,3 +1670,75 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   (GR.1, then VF.1..VF.4).
 - 19:27 UTC on the owner's word: annotated tag model_bringup_old_20261202 on 0b09a80c16f (old model_bringup, = branch model_bringup_backup_20261202), pushed to origin.
 - 19:40 UTC heartbeat: GR.1 perf attempt 1 working (transcript live); resident runner loading for it (217 GB RSS); host RAM avail 125 GB with the model held.
+- ~20:20 UTC GR.1 PASS -> e5f5cd4bd70. Only score -> first top-k (KV-source layers, packed) are back to back; merged under one engine launch (GATHER_ENGINE_MERGE, call-time, default on; Python only, no kernel change). Bit-identical (0 of 21 layers in 24 cells), 0 builds; walls flat within noise (median -0.21 ms). Part (2), fork-written control words, not built (~-0.25 ms host, needs 3+ C++ forks). Accepted by the standing rule (removes work by construction, identical bytes); showcase-only, a cleanup-inventory candidate. Next VF.1.
+- 20:42 UTC OWNER (mainlining rules, for the plan after the dependency trace): ops may stay in bringup folders only
+  where necessary; strip every unused feature from each fork, and if nothing DS4.1-specific remains switch to the stock
+  op. Helpers main lacks: find alternatives first (matmul: do what the MoE block does, no helper library); otherwise
+  fork ONLY the helpers really used (e.g. rms_norm's reduce subset) into the bringup folder. Context: model_bringup
+  forks origin/llk_helper_library (merge-base 338f065afb6), not main. Trace agent running (read-only); kernel_lib
+  audit done (only rms_norm needs the branch reduce API, ~350 lines). Op provenance page updated ("Path to main").
+- 20:53 UTC VF.1 units 1-8 PASS in one shared load (798 s). Units 9-11 (contract test_cache_starts / test_kv_layout / test_adapter_acks) are not batch-shared: each opens the device in a fresh process with a 40-layer load (~15 min each, plus the per-open driver leak). Framework follow-up: make them BATCH_SHARED (after VF.*, not mid-gate). Host RAM avail 293 GB.
+- 20:55 UTC VF.1 gate FAIL at unit 9/14 test_cache_starts (4 cases): the served window_kv rows [0, 5120) differ after
+  the next chunk (pcc ~0.17; layers 4+ "last-window 128 rows ... pcc None"). First run of this 4x4-seed contract test on
+  the 8x4 ledger (DG.1 listed it as "run after the reboot"). Classification pending (test stale for the 8x4 window
+  layout vs a served-cache bug); counter-evidence: DG.1's real-engine runner test passed its served-cache checks.
+  The orchestrator then started fix attempt 1 on a paths-[] task: aborted (OV-116), run paused. Framework fix F321
+  (97b9e65966e, selftest): a failing task with declared `paths: []` stops for the overseer. Pre-existing selftest
+  failures seen (not mine, same on HEAD): 15 in test_perf_ab.py, 1 in test_e2e_runtime.py (xing40) - framework item.
+- 21:20 UTC running the remaining VF.1 units by hand (`gate VF.1 --unit`, one fresh load each): kv_layout,
+  adapter_acks, runner_contract, runner_smoke, runner_dsv4disag. Read-only diagnosis agent on test_cache_starts.
+- Read-only analyses done (scratchpad of session 1f2dbf3c; to be copied into the ledger with the plan):
+  kernel_lib_audit.md, ds41_true_deps.md, ds41_cleanup_inventory.md. Headlines: the PR can leave main's LLK /
+  kernel_lib / core untouched; real deps = ckv_bfp4_rows' pack-untilize addrmod setup (move into the kernel), rms_norm's
+  reduce subset + tilize_helpers_dataflow, mhc_pre's matmul_block_helpers (rewrite MoE-style per owner). Cleanup:
+  ~11.4k of 33.8k tt/ Python lines, ~3.7k kernel, ~5.4k host C++, ~26k test lines removable (classes A/B/E).
+- 21:25 UTC test_cache_starts classified: TEST STALE (owner decision needed: frozen test). The 8x4 default
+  WINDOW_KV_KEEP=snapshot128 (P.42, 09295c85752, 2026-11-07) serves a 128-row snapshot; the test reads the 192-row
+  ring through to_host() and applies per-position rules (old rows unchanged, all rows vs golden, pulled-back rewrite) to
+  a ring that evicts by design. P.42 updated test_adapter_acks / test_kv_layout / test_runner_contract (which logs the
+  rules n/a under snapshot128) but not test_cache_starts / parts.py (last 2026-10-27). Compressed KV and index K had 0
+  failures. Proposed fix (owner): snapshot window config -> per-position window rules n/a, compare the served snapshot
+  (C.snapshot_failures), optionally the ring's last rows; serving_contract.md:61 seed starts. Analyses copied to
+  results/analysis_20261202/.
+- 21:39 UTC VF.1 hand-run units all PASS: test_kv_layout, test_adapter_acks, test_runner_contract, test_runner_smoke (Paris), test_runner_dsv4disag (tt-d-gen jazpur/dsv4-disag engine). VF.1 = 13/14 units passed; only the stale test_cache_starts open (owner decision). Host RAM avail 316 GB. Box idle; proposed to the owner: CU.1 (Python cleanup) -> CU.2 (C++ cleanup) -> VF.1-VF.4 once.
+- ~21:55 UTC owner silent at the heartbeat on the plan (asked 21:45); decided as announced: queued the cleanup in 2 steps
+  plus checks, then the verification once (owner: "batch cleanup in few steps"). CU.1 (Python + tests, agent; gate one
+  5120 load: cross-branch vs mb_cl1_5120, determinism x2, contract) -> CU.1P (gate only: cross-branch 8192, packed fast
+  tier, strict no-rebuild) -> CU.2 (C++: native chunk_program / layer_send duplicates, high_bw_all_gather fork, the MoE
+  fork's moe_tail copy if unreachable, fork options only removed values reach; one rebuild) -> CU.2P -> VF.1..VF.4.
+  Owner keep list in every brief: DECODER_SKIP (all values: replay128 / exact pending the owner's "full replay" answer),
+  Jonathan's options, every KV / history / index-key / window format (WINDOW_KV_FORMAT bfp8 stays: owner), batching /
+  8192, the stateless path. Owner removals: ENGRAM_DEVICE, WINDOW_KV_KEEP (snapshot128 only). moe_tail: DS4.1 does not
+  reach it (OWN_ROWS=on -> adapter _own_rows; only OWN_ROWS=off calls MoEBlock.forward -> mb.moe_tail). Removal record
+  rule (owner): commit messages list every removed item + REMOVED.md index with the last commit that has it.
+  VF.1: deps -> CU.2P, test_cache_starts moved last (owner decision on the frozen-test fix pending), explicit
+  BRINGUP_CHUNK=5120 on every segment (one-load check). Resume --until VF.4.
+- ~22:05 UTC OWNER: agreed PACKED_HIST_OWNED=off removal; gather-engine losers: remove what is not needed; packed showcase stays; moe_tail: kill it (CU.2); approved the survey bug fixes (hooks.py bfp4_mse rounding, bfp8_down4 removal; NATIVE_FUSIONS list moot after its off side goes) in the proposed order (CU.1 -> CU.1P -> CU.2 -> CU.2P -> VF once). Asked again: approve the frozen test_cache_starts update (as a fix job before VF.1).
+- ~22:10 UTC OWNER approved the frozen test_cache_starts update: queued FIX.48 (gate VF.1#test_cache_starts only; paths the test, parts.py (xing40 behaviour unchanged), serving_contract.md), HELD until CU.2P passes (then: overseer release FIX.48), so it runs on the cleaned tree and VF.1 reuses its unit.
+- ~22:12 UTC OWNER: after the cleanup (CU.2P passed), spawn an agent that surveys the cleaned tree and updates the
+  artifacts for handing off the mainlining work. PENDING ON CU.2P: (1) refresh the op provenance page
+  https://claude.ai/artifact/TSDay446dstciai54qXTbT (post-cleanup forks / native ops, the in-place section, "Path to
+  main", fix: ckv_bfp4 / bfp_round ARE on the default path); (2) a new mainlining hand-off page (minimal PR set with
+  action per item: carry / fork-local / upstream first / revert to main; PR order; A/B tests still needed: pack-untilize
+  LLK, rms_norm / mhc_pre / ckv after the fork-local moves, MoE re-sync at 5120, a build on current main; external deps:
+  #57717 reduce helper, #59149 pack untilize, Jonathan's glue upstream; owner rules: forks only where needed, helpers
+  main lacks -> alternatives first (matmul as the MoE does), fork only the helpers used; verified vs inferred).
+  Inputs: results/analysis_20261202/*.md, REMOVED.md, CU.1 / CU.2 reports. The agent writes HTML files; the overseer
+  reviews and publishes them.
+- ~22:15 UTC OWNER: at the end, full tests: determinism, prompt leakage, perf ladders, accuracy; "everything to match
+  as we had before". VF.1-VF.4 cover them; ADD (pending patch pending/vf4_add_8192_single_ladder.py, apply while the
+  orchestrator is stopped): the single 8192 ladder in VF.4 (as CL.4). After VF.3 / VF.4: compare every rung (steady,
+  resumed, device ms) with CV.1 (5120) and CL.4 / PK8.2 (packed, 8192 single) and report deviations beyond noise to
+  the owner. ORDER AT CU.2P: request `orchestrator pause` when CU.2P starts; when it stops: apply the VF.4 patch,
+  `overseer release FIX.48`, validate, resume --until VF.4.
+- ~22:25 UTC OWNER: NO removal of llk_helper_library content (no kernel_lib / LLK revert, no main-based PR branch); only
+  a standalone DS4.1 independent of that branch's additions. Pending patch pending/mn1_standalone.py: MN.1 (rms_norm
+  fork-local reduce subset + tilize dataflow; mhc_pre matmul MoE-style without matmul_block_helpers; ckv_bfp4_rows own
+  packer addrmods; grep for any other helper-lib-only symbol) + MN.1P (8192 / packed check), between CU.2P and VF.1.
+  AT THE CU.2P PAUSE: apply pending/mn1_standalone.py and pending/vf4_add_8192_single_ladder.py, validate, change
+  FIX.48's hold to "MN.1P passed", resume --until VF.4; release FIX.48 at the MN.1P pause.
+  (correction: one pause only. At the CU.2P stop: apply both patches, validate, `overseer release FIX.48`, resume --until VF.4. FIX.48 then runs before MN.1; VF.1 re-runs its unit once on the final tree, ~10 min.)
+- ~22:30 UTC OWNER RULE (all status reports, also when woken at night): describe tasks in plain words ("the Python
+  cleanup", "the C++ cleanup", "the 8192 / batching check", "the final verification"), never bare aliases like
+  CU.2P; an id only next to its description. TODO at the CU.2P pause: add this to
+  models/demos/common/bringup/skill/bringup/SKILL.md ("Report briefly" paragraph).

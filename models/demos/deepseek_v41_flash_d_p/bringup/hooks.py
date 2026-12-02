@@ -231,7 +231,7 @@ DEVICE_STEPS = {
     },
     # attn_hc .. kv passed C.dec_reuse.* (and S.dec_reuse.01-05) on the swa modules (DS41-28); the attention is
     # tt/sparse_attention.py as a reader at ratio 1: layer 20's served 3_compress_kv_r1 and its device top-k (the
-    # index source's, kept by its indexer in _HybridState.topk); writes its own 0_window_kv
+    # index source's, kept by its indexer); writes its own 0_window_kv
     "dec_reuse": {
         "attn_hc",
         "attn_collapse",
@@ -962,12 +962,13 @@ def _bfp_round(t, mant: int, ties_away: bool = False):
 def devfmt_component(spec, layer, step):
     """F137 diagnosis only (testing/devfmt.py; never gated, never a device path): the CPU step at the device's real
     formats. experts (tt/experts.py, shipped settings): every expert's w1 / w3 / w2 through EXPERTS_IMPL's block format
-    on the stored [N, K] matrices (bfp4: `_bfp4_round`, ttnn's host packing; bfp8: exact, DS41-10), x / h / y as bfp8
+    on the stored [N, K] matrices (tt/experts.expert_weight_round: bfp4 `_bfp4_round`, ttnn's host packing; bfp4_mse
+    (shipped) `_bfp4_mse_round`, the host's least-squares exponent, CU.1; bfp8: exact, DS41-10), x / h / y as bfp8
     tiles (EXPERTS_PRECISION=glm) or bf16 (full), the routing weight bf16 applied in the combine after w2, the sum
     in fp32 (the block's int32-snapped combine; the bf16 COMBINE_ACC of the deleted flat combine went in CL.1). LoFi itself is not modelled. Other steps: bf16 activations (the framework's
     default model)."""
     from models.demos.deepseek_v41_flash_d_p.reference.weights import ExpertPrefetcher
-    from models.demos.deepseek_v41_flash_d_p.tt.experts import _bfp4_round
+    from models.demos.deepseek_v41_flash_d_p.tt.experts import expert_weight_round
     from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
 
     ref = _DEVFMT_REFS.get(layer)
@@ -981,7 +982,8 @@ def devfmt_component(spec, layer, step):
         cpu = ref.component(layer, step)
         return lambda ctx, *x: bf16(cpu(ctx, *[bf16(t) for t in x]))
 
-    wround = _bfp4_round if settings.get("EXPERTS_IMPL") == "bfp4" else (lambda w: w.float())
+    # CU.1: every EXPERTS_IMPL value's own rounding (before: bfp4 only, so the shipped bfp4_mse was not rounded at all)
+    wround = expert_weight_round()
     act = (lambda t: _bfp_round(t, 7, ties_away=True)) if settings.get("EXPERTS_PRECISION") == "glm" else bf16
     acc = lambda t: t  # noqa: E731
     lim = ref.cfg.swiglu_limit
@@ -999,7 +1001,7 @@ def devfmt_component(spec, layer, step):
             tok = tok_all[off : off + n]
             off += n
             ws = pf.get(e)
-            w1, w3, w2 = (wround(ws[k][2]) for k in ("w1", "w3", "w2"))
+            w1, w3, w2 = (wround[k](ws[k][2]) for k in ("w1", "w3", "w2"))
             xt = xq[tok]
             gate, up = xt @ w1.T, xt @ w3.T
             if lim > 0:
@@ -1010,166 +1012,6 @@ def devfmt_component(spec, layer, step):
         return acc(out)
 
     return fn
-
-
-class _HybridState:
-    """The CPU reference state, plus the served window cache (tt/attention.TtWindowCache, 0_window_kv) of every layer
-    whose attention runs on the device: the reference's window ring is then a view of that cache (to_torch /
-    load_prefix), and state.served reads it (serving_contract.md "KV cache")."""
-
-    def __init__(self, ref, max_seq, mesh=None, tables=None, window_layers=(), compress_layers=()):
-        from models.demos.deepseek_v41_flash_d_p.tt.attention import TtWindowCache
-        from models.demos.deepseek_v41_flash_d_p.tt.compressor import TtCompressCaches
-
-        cfg = ref.cfg
-        self.ref, self.s = ref, ref.new_state(max_seq)
-        self.window = {i: TtWindowCache(mesh, tables, max_seq) for i in window_layers}
-        # served 1_compress_kv_r2 / 2_index_k_r2 (3_ / 4_ for ratio 1) of every layer whose compressor is on device
-        self.compress = {
-            i: TtCompressCaches(mesh, tables, max_seq, cfg.ratio(i), cfg.head_dim, cfg.index_dim)
-            for i in compress_layers
-        }
-        self.topk = {}  # {index-source layer: (chunk start, its device indexer's top-k of that chunk)} (readers)
-        self.cands = {}  # {candidate source: (chunk start, its device candidate pool [1, 1, Sq, 2048] per chip)}
-        self.tokens = None
-
-    def load_prefix(self, layer, tensors, length):
-        self.ref.load_state(self.s, layer, tensors, length)
-        if layer in self.window:
-            self.window[layer].load_ring(tensors["window_kv"], length)
-        if layer in self.compress and length:
-            c = self.compress[layer]
-            c.ckv.load_host(tensors["compress_kv"][: length // c.ratio], 0)
-            c.index_k.load_host(tensors["index_k"][: length // c.ratio], 0)
-
-    def to_torch(self, layer, length):
-        out = self.ref.state_tensors(self.s, layer, length)
-        if layer in self.window:
-            out["window_kv"] = self.window[layer].ring_host(length)
-        return out
-
-    def served(self, layer, length):
-        """{config name: natural-order rows of positions [0, ceil32(length))} (tests/bringup/contract/parts.py)."""
-        if layer not in self.window:
-            raise NotImplementedError(f"layer {layer}: its attention (and served caches) is not on the device yet")
-        out = {"0_window_kv": self.window[layer].to_host(length)}
-        if layer in self.compress:
-            out.update({n: t.to_host(length) for n, t in self.compress[layer].by_config().items()})
-        return out
-
-    def load_served(self, layer, tensors, length):
-        if layer not in self.window:
-            raise NotImplementedError(f"layer {layer}: its attention (and served caches) is not on the device yet")
-        self.window[layer].load_host(tensors["0_window_kv"][:length], 0)
-
-    def load_tokens(self, ids):
-        self.tokens = ids
-
-    def formats(self):
-        import ttnn
-
-        out = {"0_window_kv": ttnn.bfloat16}
-        for c in self.compress.values():
-            out.update({n: ttnn.bfloat16 for n in c.names})
-        return out
-
-    def free(self):
-        import ttnn
-
-        for c in [*self.window.values(), *self.compress.values()]:
-            c.free()
-        for _, t in [*self.topk.values(), *self.cands.values()]:
-            ttnn.deallocate(t)
-        self.window, self.compress, self.topk, self.cands = {}, {}, {}, {}
-
-
-class HybridDeviceModel:
-    """CPU reference model with the steps in DEVICE_STEPS swapped for device modules (host in / host out per step).
-    The block boundary (the packed [S, 4H + 4] streams + pending pre) stays on the host. The device model until the
-    assemble step builds the all-device one."""
-
-    def __init__(self, mesh, spec, layers, lm_head=True):
-        import time
-
-        t0 = time.time()
-        self.spec, self.mesh = spec, mesh
-        self.ref = reference(spec, layers=layers, dtype=torch.float32)
-        self.cfg = self.ref.cfg
-        ck = _checkpoint(spec)
-        self.overrides, self.shared = {}, {"engram_hasher": self.ref.hasher}
-        for i in self.ref.layer_ids:
-            steps = sorted(DEVICE_STEPS.get(spec.block_type_of(i), ()))
-            self.overrides[i] = {st: _device_step_fn(mesh, spec, i, st, ck, self.cfg, self.shared) for st in steps}
-            missing = [st for st, f in self.overrides[i].items() if f is None]
-            assert not missing, f"layer {i}: no device module for {missing}"
-        self.window_layers = [i for i in self.ref.layer_ids if "attention" in self.overrides[i]]
-        self.compress_layers = [i for i in self.ref.layer_ids if "compressor" in self.overrides[i]]
-        self._tokens = None
-        self.load_seconds = time.time() - t0
-
-    def new_state(self, max_seq):
-        return _HybridState(
-            self.ref, max_seq, self.mesh, self.shared.get("window_tables"), self.window_layers, self.compress_layers
-        )
-
-    def begin_chunk(self, tokens, start):
-        self._tokens = tokens.reshape(-1).long()
-
-    def embed(self, tokens, start=0):
-        """Natural-order ids of the chunk at ``start`` (PAD_ID past actual_end, clamped into the vocabulary, K-72:
-        those rows are pad and never reach a cache)."""
-        ids = tokens.reshape(-1).long().clamp(0, self.cfg.vocab_size - 1)
-        return self.ref.first_block_input(self.ref.embed(ids))
-
-    def from_host(self, h, start=0):
-        return h.float()
-
-    def to_host(self, h):
-        return h
-
-    def layer(self, i, h, start, state, end=None):
-        """``end`` = actual_end (rows at or past it are pad: they never reach a served cache)."""
-        from models.demos.common.bringup.reference.interface import run_block
-
-        ctx = self.ref.chunk_context(i, start, h.shape[0], state.s)
-        if self._tokens is not None:
-            ctx.extra["tokens"] = self._tokens
-        ctx.extra["end"] = end
-        if i in state.window:
-            ctx.extra["window_cache"] = state.window[i]
-        if i in state.compress:
-            ctx.extra["compress_cache"] = state.compress[i]
-        if "indexer" in self.overrides[i]:
-            ctx.extra["topk_store"] = state.topk
-            ctx.extra["cand_store"] = state.cands
-        if self.cfg.ratio(i):
-            # a reader layer (enc_reuse) reads its sources' device state of this chunk: the KV source's served
-            # compressed cache and the index source's device top-k (else the reference state's rows)
-            ks, js = self.cfg.kv_source_of(i), self.cfg.index_source_of(i)
-            if ks != i and ks in state.compress:
-                ctx.extra["compress_cache"] = state.compress[ks]
-            if js != i and js in state.topk and state.topk[js][0] == start:
-                ctx.extra["topk_device"] = state.topk[js][1]
-        if self.cfg.uses_candidates(i):
-            # a re-index layer (dec_reindex) reads the candidate source's device pool of this chunk
-            c = self.cfg.cand_source
-            if c in state.cands and state.cands[c][0] == start:
-                ctx.extra["cand_device"] = state.cands[c][1]
-        return run_block(
-            self.ref.block_graph(i), lambda n: self.ref.component(i, n), ctx, h, overrides=self.overrides[i]
-        )
-
-    def final_norm(self, h):
-        return self.ref.final_norm(h)
-
-    def logits(self, hidden, rows):
-        return self.ref.logits(hidden[rows])
-
-    def free(self, h):
-        pass
-
-    def sync(self):
-        pass
 
 
 def contract_state_pcc(spec, runtime, kv, slot, length, golden):
@@ -1223,12 +1065,8 @@ def contract_end(spec, length):
 
 def device_model(mesh, spec, layers, lm_head=True):
     """The all-device model (tt/model.py:TtDS41Model, M.1): hidden state on the device from the embedding to the final
-    norm, every block through run_block with the validated modules. Setting DEVICE_MODEL=hybrid (DS41_DEVICE_MODEL)
-    returns the hybrid model instead (CPU reference + the device steps, host in / host out per step; debugging)."""
-    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
-
-    if settings.get("DEVICE_MODEL") == "hybrid":
-        return HybridDeviceModel(mesh, spec, layers, lm_head=lm_head)
+    norm, every block through run_block with the validated modules. CU.1 (OWNER 2026-12-02) removed DEVICE_MODEL=hybrid
+    (the CPU reference with the device steps swapped in; bringup/REMOVED.md)."""
     from models.demos.common.bringup.reference.golden import hf_path
     from models.demos.deepseek_v41_flash_d_p.tt.experts import expert_cache_dir
     from models.demos.deepseek_v41_flash_d_p.tt.runners.adapter import load_model
@@ -1287,31 +1125,19 @@ def batch_call_settings(env=None) -> tuple:
         if env is None
         else env.get(_settings.env_name("DECODER_SKIP"), str(_settings.table["DECODER_SKIP"].default))
     )
-    # ENGRAM_DEVICE (P.87) and ENGRAM_HOST_IMPL (C++ host path) are read per chunk: one load serves both values;
-    # PACKED (PB.1, owner 2026-11-19: packed prefill, tt/packed.py) likewise, per chunk; PACKED_ATTN_ONECALL (PB.3A,
-    # tt/packed_onecall.py) likewise; PACKED_MOE (PB.4, tt/packed_device.MoEPadSpan) likewise; PACKED_GATHER_HIDE
-    # (PB.3H, tt/gather_hide.py) likewise; PACKED_HOST_FAST (PB.3K) likewise; PACKED_LANE_BALANCE (PB.3M) likewise;
-    # PACKED_LONG_HIDE (PB.6L) likewise; PACKED_GLUED (PB.7) likewise; PACKED_GLUED_ONECALL (PB.7B) likewise;
-    # PACKED_GLUED_DYNAMIC (PB.7C) likewise; POS_DYNAMIC (MB.2) likewise: both paths exist in one load (page copies vs
-    # slices; batch_call_apply refreshes it in a load-time snapshot); PACKED_CHIPS (PB.9G: chip-aligned lanes, or PB.9X's
-    # back-to-back glued layout) likewise, refreshed like POS_DYNAMIC; COMMON_VALUE_SLOTS (PB.9X) likewise; MHC_POST_V2
-    # (PB.8R: tt/mhc.py reads it per mhc_post call; the fork keeps both programs) likewise, refreshed like POS_DYNAMIC
-    # PACKED_WARM_CONT1 (PB.FX: runtime.compile's packed warm-up set, read per compile call) likewise; PACKED_HIST_OWNED
-    # (PB.HG: a segment's history to its own chips only, tt/owned_gather.py) likewise, refreshed like POS_DYNAMIC;
-    # INDEXER_BLOCK_SELECT / _MIN / _MIN_PACKED (PB.BM: the index top-k by block-max pre-selection, read per indexer
-    # call) likewise; PACKED_KEYS_OWNED (PB.KR: a segment's index keys to its own chips, local scoring) likewise,
-    # refreshed like POS_DYNAMIC; PACKED_CWRITE_FAST (PB.GAP: the batched ckeep derive and the slice-free packed served
-    # writes, read per call) likewise, refreshed like POS_DYNAMIC; INDEXER_BMAX_COMPUTE (PB.FBM: the block maxes on the
-    # score's compute kernel, read per indexer call) likewise, refreshed like POS_DYNAMIC
-    # MM_TUNED256 (PB.MM256: the 8192 chunk's re-swept matmul configs, tt/mm_configs.py, read per call) likewise,
-    # refreshed like POS_DYNAMIC; MM_TUNED160 (MB.9: the 5120 chunk's re-swept matmul configs, tt/mm_configs.GALAXY160 /
-    # GMM160, read per call; CO.1 brought it from model_bringup) likewise, refreshed like POS_DYNAMIC; WOA_BANK (WA.3:
-    # wo_a's per-bank weight copy, read per wo_a call) likewise, refreshed like POS_DYNAMIC; a held model lacking the copy it selects gets it in batch_call_apply (WOA_BANK_COPIES, OV-77);
-    # WQB_BANK (QB.1: wq_b's G = 1 per-bank weight copy, read per wq_b call) likewise (WQB_BANK_COPIES)
+    # Read per chunk / per call, so one load serves every value (CU.1 removed the switches whose other values went:
+    # ENGRAM_DEVICE, ENGRAM_HOST_IMPL, PACKED_HIST_OWNED / _KEYS_OWNED / _CWRITE_FAST, COMMON_VALUE_SLOTS,
+    # INDEXER_BMAX_COMPUTE, MM_TUNED160, WOA_BANK, MHC_POST_V2; WQB_BANK is load-time since its A/B copies went):
+    # PREFILL_END (cap only, still read per chunk); PACKED (PB.1, tt/packed.py) and its packed-path switches
+    # PACKED_ATTN_ONECALL (PB.3A), PACKED_MOE (PB.4), PACKED_GATHER_HIDE (PB.3H), PACKED_HOST_FAST (PB.3K),
+    # PACKED_LANE_BALANCE (PB.3M), PACKED_LONG_HIDE (PB.6L), PACKED_GLUED (PB.7), PACKED_GLUED_ONECALL (PB.7B),
+    # PACKED_GLUED_DYNAMIC (PB.7C); POS_DYNAMIC (MB.2: both paths exist in one load, page copies vs slices;
+    # batch_call_apply refreshes it in a load-time snapshot); PACKED_CHIPS (on only; refreshed like POS_DYNAMIC);
+    # PACKED_WARM_CONT1 (PB.FX: runtime.compile's packed warm-up set, read per compile call); INDEXER_BLOCK_SELECT /
+    # _MIN / _MIN_PACKED (PB.BM: read per indexer call, refreshed like POS_DYNAMIC); MM_TUNED256 (PB.MM256: the 8192
+    # chunk's re-swept matmul configs, tt/mm_configs.py, read per call, refreshed like POS_DYNAMIC)
     return (
         "PREFILL_END",
-        "ENGRAM_DEVICE",
-        "ENGRAM_HOST_IMPL",
         "PACKED",
         "PACKED_ATTN_ONECALL",
         "PACKED_MOE",
@@ -1325,19 +1151,10 @@ def batch_call_settings(env=None) -> tuple:
         "POS_DYNAMIC",
         "PACKED_CHIPS",
         "PACKED_WARM_CONT1",
-        "PACKED_HIST_OWNED",
-        "PACKED_KEYS_OWNED",
-        "PACKED_CWRITE_FAST",
         "INDEXER_BLOCK_SELECT",
         "INDEXER_BLOCK_SELECT_MIN",
         "INDEXER_BLOCK_SELECT_MIN_PACKED",
-        "INDEXER_BMAX_COMPUTE",
         "MM_TUNED256",
-        "MM_TUNED160",
-        "WOA_BANK",
-        "WQB_BANK",
-        "COMMON_VALUE_SLOTS",
-        "MHC_POST_V2",
     ) + (() if skip == "replay128" else ("DECODER_SKIP",))
 
 
@@ -1350,37 +1167,12 @@ def batch_call_apply(model) -> None:
     if _settings.snap is not None:  # MB.2: a call-time switch the load's snapshot froze (DS41-314: only this one)
         _settings.snap["POS_DYNAMIC"] = _settings._read("POS_DYNAMIC")
         _settings.snap["PACKED_CHIPS"] = _settings._read("PACKED_CHIPS")  # PB.9G: likewise
-        _settings.snap["MHC_POST_V2"] = _settings._read("MHC_POST_V2")  # PB.8R: likewise
-        _settings.snap["PACKED_HIST_OWNED"] = _settings._read("PACKED_HIST_OWNED")  # PB.HG: likewise
-        _settings.snap["PACKED_KEYS_OWNED"] = _settings._read("PACKED_KEYS_OWNED")  # PB.KR: likewise
-        _settings.snap["PACKED_CWRITE_FAST"] = _settings._read("PACKED_CWRITE_FAST")  # PB.GAP: likewise
         _settings.snap["INDEXER_BLOCK_SELECT"] = _settings._read("INDEXER_BLOCK_SELECT")  # PB.BM: likewise
         _settings.snap["INDEXER_BLOCK_SELECT_MIN"] = _settings._read("INDEXER_BLOCK_SELECT_MIN")  # PB.BM: likewise
         _settings.snap["INDEXER_BLOCK_SELECT_MIN_PACKED"] = _settings._read("INDEXER_BLOCK_SELECT_MIN_PACKED")
-        _settings.snap["INDEXER_BMAX_COMPUTE"] = _settings._read("INDEXER_BMAX_COMPUTE")  # PB.FBM: likewise
         _settings.snap["MM_TUNED256"] = _settings._read("MM_TUNED256")  # PB.MM256: likewise
-        _settings.snap["MM_TUNED160"] = _settings._read("MM_TUNED160")  # MB.9 (CO.1): likewise
-        _settings.snap["WOA_BANK"] = _settings._read("WOA_BANK")  # WA.3: likewise
-        _settings.snap["WQB_BANK"] = _settings._read("WQB_BANK")  # QB.1: likewise
-    # WA.3 (OV-77): a load uploads only WOA_BANK's wo_a copy (WOA_BANK_COPIES=selected); a held model put to the other
-    # value gets that copy now, between runs (re-read from the checkpoint), never on the request path
-    from models.demos.deepseek_v41_flash_d_p.tt.attention import woa_ensure
-
-    kind = "bank" if _settings.get("WOA_BANK") == "on" else "interleaved"
-    got = woa_ensure(model, (kind,))
-    if got["layers"]:
-        print(
-            f"WA.3: WOA_BANK={_settings.get('WOA_BANK')}: the held model's {kind} wo_a copies added ({got})", flush=True
-        )
-    # QB.1: likewise for wq_b (WQB_BANK_COPIES)
-    from models.demos.deepseek_v41_flash_d_p.tt.attention import wqb_ensure
-
-    kind = "bank" if _settings.get("WQB_BANK") == "on" else "interleaved"
-    got = wqb_ensure(model, (kind,))
-    if got["layers"]:
-        print(
-            f"QB.1: WQB_BANK={_settings.get('WQB_BANK')}: the held model's {kind} wq_b copies added ({got})", flush=True
-        )
+    # (CU.1: the WA.3 / QB.1 held-model copy uploads, woa_ensure / wqb_ensure, went with WOA_BANK=off and
+    # WQB_BANK_COPIES=both)
     want = _settings.get("DECODER_SKIP")
     have = getattr(model, "skip_mode", None)
     if have is None or want == have or "replay128" in (want, have) or getattr(model, "tail_of", None) is not None:

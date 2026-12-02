@@ -50,7 +50,6 @@ from .cores import from_torch, max_grid
 from .cores import maximum as cores_maximum
 from .cores import nonmm_grid, sub_cores, sub_cores_tiled
 from .layout import HC, row_split_to_device, streams_cols_to_chip_major
-from .settings import settings
 
 GATE_FLOOR = 1e-6  # reference: dot.abs().clamp_min(1e-6)
 GATE_COL = 3 * HC  # TINY_KERNELS (P.24): the gates' first column in the engram pass's row
@@ -92,7 +91,7 @@ class TtEngramAdd:
             memory_config=DRAM,
             mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=dims),
         )
-        self.fused = settings.get("MHC_FUSED") == "on"
+        self.fused = True  # (MHC_FUSED=on, its only value since CU.1)
         self.weight32 = None
         if self.fused:  # the engram mode of mhc_pre_xing_pack reads the weight row on all 32 rows of a tile
             self.weight32 = from_torch(
@@ -105,7 +104,7 @@ class TtEngramAdd:
             )
         # TINY_KERNELS=on (P.24, OWN_ROWS: the pass's sums are the whole rows' sums): the engram pass also writes the
         # gates (mhc_pre_xing_pack engram_gate_eps) into columns 3n .. 4n-1 of its row; mhc_post reads them there
-        self.tiny = self.fused and self.own_rows and settings.get("TINY_KERNELS") == "on"
+        self.tiny = self.fused and self.own_rows
         self.gate_col = GATE_COL if self.tiny else 0
         self._eye = {}  # rows per chip -> identity comb [1, 1, rows, 16] fp32 (row-split, TP-replicated)
         if self.fused and rows:

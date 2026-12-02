@@ -64,7 +64,6 @@ from models.demos.common.bringup.testing import profiler
 from models.demos.common.bringup.testing.harness import begin_chunk, device_params, mesh_parametrize, spec
 from models.demos.common.bringup.testing.profile import PositionGolden, position, profile_rung
 from models.demos.deepseek_v41_flash_d_p.tt import mm_configs as mm
-from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
 
 OUT = pathlib.Path(os.environ.get("P23_OUT", "generated/ds41_p23"))  # PB.MM256: generated/ds41_mm256 (diagnostic)
 # PB.MM256 (P23_EXACT=1, diagnostic): keep only candidates whose output is BIT-IDENTICAL to the current config's (the
@@ -160,7 +159,7 @@ def test_capture(mesh_device):
         rel = float("nan")  # no golden at a position
     grid = mesh.compute_with_storage_grid_size()
     OUT.mkdir(parents=True, exist_ok=True)
-    tag = settings.get("MATMUL_CONFIG")
+    tag = "tuned"  # (MATMUL_CONFIG=tuned: the only config path since CU.1)
     path = OUT / f"calls_{tag}{'' if pos is None else f'_p{pos}'}.json"
     path.write_text(json.dumps({"grid": [grid.x, grid.y], "rel_out": rel, "pos": pos, "calls": rec}, indent=1))
     print(
@@ -650,13 +649,14 @@ def _bf16_ulp(t: torch.Tensor) -> torch.Tensor:
 
 
 def _current(call, grid, x, w, odt, ckc):
-    """The config MATMUL_CONFIG=tuned gives this call (the rule; rope.pairs: none, as before P.19). PB.MM256
-    (P23_EXACT=1): the GALAXY entry of the call's key first (MATMUL_CONFIG=galaxy, MM_TUNED256=off: today's config)."""
+    """The config the model gives this call outside MM_TUNED256 (the rule; rope.pairs: none, as before P.19). PB.MM256
+    (P23_EXACT=1) / MB.9 (WIDE): the GALAXY160 entry of the call's key first (CU.1 removed the GALAXY table and
+    MM_TUNED160=off: GALAXY160 then the rule is today's config)."""
     shape, wshape = tuple(x.shape), tuple(w.shape)
-    if BIG:  # (MB.9 WIDE likewise: today's config under MM_TUNED160=off)
+    if BIG:
         tk = mm.table_key(shape, wshape, x.dtype, w.dtype, odt, mm._ckc_fp32(ckc), grid.x, grid.y)
-        if tk in mm.GALAXY:
-            return mm.build(mm.GALAXY[tk])
+        if tk in mm.GALAXY160:
+            return mm.build(mm.GALAXY160[tk])
     if call["site"] == "rope.pairs":
         return None
     B = math.prod(wshape[:-2])

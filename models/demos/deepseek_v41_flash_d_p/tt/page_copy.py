@@ -24,8 +24,8 @@ the engram hash, owner decision).
 NC.7 (OWNER 2026-11-27, native C++ port series): PageCopy, IdsReorder and GluedIdsReorder run as the native C++ op
 ttnn.chunk_program (ttnn/cpp/ttnn/operations/chunk_program: the same kernels, moved verbatim to device/kernels; the
 constants of each instance made once into a plan). P1.8 (OWNER 2026-12-01): the Python prepared route is gone with
-ttnn.bringup.prepare_program / run_prepared; each class's ``_build`` keeps the Python descriptor of its program (the
-kernels' reference: ttnn.generic_op runs it)."""
+ttnn.bringup.prepare_program / run_prepared. CU.1 (OWNER 2026-12-02) removed the Python kernel strings and each class's
+``_build`` descriptor (bringup/REMOVED.md); the native op carries the kernels."""
 
 from __future__ import annotations
 
@@ -80,11 +80,9 @@ def on() -> bool:
 
 
 def fused() -> bool:
-    """NATIVE_FUSIONS=on (NC.9, read per call): the ids reorder in the embedding's reader, page copies into one
-    destination in one program (``page_copy_many``)."""
-    from .settings import settings
-
-    return settings.get("NATIVE_FUSIONS") == "on"
+    """NATIVE_FUSIONS=on (NC.9; its only value since CU.1): the ids reorder in the embedding's reader, page copies into
+    one destination in one program (``page_copy_many``)."""
+    return True
 
 
 def dyn(part: str) -> bool:
@@ -97,61 +95,10 @@ def dyn(part: str) -> bool:
     return (part in POS_PARTS and on()) or (part in GLUED_PARTS and settings.get("PACKED_GLUED_DYNAMIC") == "on")
 
 
-_KERNEL = r"""
-#include <cstdint>
-#include "api/dataflow/dataflow_api.h"
-
-constexpr uint32_t PAGE = get_compile_time_arg_val(0);  // bytes a page
-constexpr uint32_t B = get_compile_time_arg_val(1);     // pages a NoC barrier
-constexpr uint32_t NC = get_compile_time_arg_val(2);    // cores
-constexpr uint32_t SLOT = (PAGE + 63) & ~63u;
-constexpr auto s_args = TensorAccessorArgs<3>();
-constexpr auto d_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
-
-void kernel_main() {
-    const uint32_t src = get_arg_val<uint32_t>(0);
-    const uint32_t dst = get_arg_val<uint32_t>(1);
-    const uint32_t k = get_arg_val<uint32_t>(2);    // this core's index of NC
-    const uint32_t s0 = get_arg_val<uint32_t>(3);   // first source page (per-run value)
-    const uint32_t d0 = get_arg_val<uint32_t>(4);   // first destination page (per-run value)
-    const uint32_t n = get_arg_val<uint32_t>(5);    // pages a block (per-run value)
-    const uint32_t nb = get_arg_val<uint32_t>(6);   // blocks (per-run value)
-    const uint32_t ss = get_arg_val<uint32_t>(7);   // source pages between blocks (per-run value)
-    const uint32_t ds = get_arg_val<uint32_t>(8);   // destination pages between blocks (per-run value)
-    const auto S = TensorAccessor(s_args, src, PAGE);
-    const auto D = TensorAccessor(d_args, dst, PAGE);
-    cb_reserve_back(0, 1);
-    const uint32_t buf = (get_write_ptr(0) + 63) & ~63u;
-    const uint32_t total = n * nb;
-    const uint32_t lo = static_cast<uint32_t>((static_cast<uint64_t>(total) * k) / NC);
-    const uint32_t hi = static_cast<uint32_t>((static_cast<uint64_t>(total) * (k + 1)) / NC);
-    uint32_t g = lo;
-    while (g < hi) {
-        uint32_t nbat = 0;
-        const uint32_t g0 = g;
-        for (; nbat < B && g < hi; ++nbat, ++g) {
-            const uint32_t blk = g / n, i = g - blk * n;
-            noc_async_read(S.get_noc_addr(s0 + blk * ss + i), buf + nbat * SLOT, PAGE);
-        }
-        noc_async_read_barrier();
-        for (uint32_t t = 0; t < nbat; ++t) {
-            const uint32_t gg = g0 + t, blk = gg / n, i = gg - blk * n;
-            noc_async_write(buf + t * SLOT, D.get_noc_addr(d0 + blk * ds + i), PAGE);
-        }
-        noc_async_write_barrier();
-    }
-}
-"""
-
-
 def _page_bytes(t: ttnn.Tensor) -> int:
     if t.layout == ttnn.TILE_LAYOUT:
         return int(ttnn.tile_size(t.dtype))
     return int(t.shape[-1]) * int(t.element_size())
-
-
-def _core_range():
-    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(NCORES - 1, 0))])
 
 
 class PageCopy:
@@ -162,41 +109,7 @@ class PageCopy:
         self.page = _page_bytes(src)
         assert self.page == _page_bytes(dst), (src.shape, dst.shape, src.dtype, dst.dtype)
         self.batch = max(1, BATCH_BYTES // (-(-self.page // 64) * 64))
-        self._pp = None
         self._nplan = None  # NC.7: the native plan (made at the first call)
-
-    def _build(self, src, dst):
-        crs = _core_range()
-        ct = [self.page, self.batch, NCORES]
-        for t in (src, dst):
-            ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        size = 64 + self.batch * (-(-self.page // 64) * 64)
-        a = [int(src.buffer_address()), int(dst.buffer_address())]
-        sp, tp = tuple(self.mesh.shape)
-        prog = ttnn.ProgramDescriptor()
-        prog.cbs = [
-            ttnn.CBDescriptor(
-                total_size=size, core_ranges=crs, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint8, size)]
-            )
-        ]
-        rt = ttnn.RuntimeArgs()
-        for k in range(NCORES):
-            rt[k][0] = a + [k, 0, 0, 0, 0, 0, 0]
-        prog.kernels = [
-            ttnn.KernelDescriptor(
-                kernel_source=_KERNEL,
-                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                core_ranges=crs,
-                compile_time_args=ct,
-                runtime_args=rt,
-                config=ttnn.DataMovementConfigDescriptor(
-                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
-                ),
-            )
-        ]
-        md = ttnn.MeshProgramDescriptor()
-        md[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(sp - 1, tp - 1))] = prog
-        return md
 
     def __call__(
         self, src: ttnn.Tensor, dst: ttnn.Tensor, s0: int, d0: int, n: int, nb: int = 1, ss: int = 0, ds: int = 0
@@ -287,58 +200,6 @@ def pages_of(src: ttnn.Tensor, s0: int, n: int, shape: list) -> ttnn.Tensor:
 
 
 # ------------------------------------------------------------------------------------- the engine's ids, reordered
-_IDS_KERNEL = r"""
-#include <cstdint>
-#include "api/dataflow/dataflow_api.h"
-
-constexpr uint32_t WU = get_compile_time_arg_val(0);    // 32-id units a mesh row (W / 32)
-constexpr uint32_t SP = get_compile_time_arg_val(1);    // mesh rows
-constexpr uint32_t VMAX = get_compile_time_arg_val(2);  // vocab - 1 (the clamp and the pad id)
-constexpr uint32_t UB = 128;                            // bytes a unit (32 uint32)
-constexpr auto s_args = TensorAccessorArgs<3>();
-constexpr auto d_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
-
-void kernel_main() {
-    const uint32_t src = get_arg_val<uint32_t>(0);  // [SP, 1, W] the server's order (every mesh row's), a page a row
-    const uint32_t dst = get_arg_val<uint32_t>(1);  // [1, W] this chip's natural-order ids
-    const uint32_t iu = get_arg_val<uint32_t>(2);   // (start mod W) / 32 (per-run value)
-    const uint32_t cs = get_arg_val<uint32_t>(3);   // (start / W) mod SP: the mesh row holding the chunk's start
-    const uint32_t valid = get_arg_val<uint32_t>(4);  // natural positions below it are ids, the rest pad
-    const uint32_t me = get_arg_val<uint32_t>(5);   // this mesh row (frozen)
-    const auto S = TensorAccessor(s_args, src, WU * UB);
-    const auto D = TensorAccessor(d_args, dst, WU * UB);
-    cb_reserve_back(0, 1);
-    const uint32_t buf = (get_write_ptr(0) + 63) & ~63u;
-    const uint32_t SU = WU * SP;  // units a chunk
-    for (uint32_t u = 0; u < WU; ++u) {
-        const uint32_t d = me * WU + u;  // the natural unit
-        uint32_t row, j;
-        if (d + iu < WU) {  // the start row's head (tt/attention.WindowGeometry.server_rows, k == 0)
-            row = cs;
-            j = d;
-        } else if (d + iu >= SU) {  // the start row's tail: the chunk's last iu units
-            row = cs;
-            j = d + WU - SU;
-        } else {
-            const uint32_t e = d + iu;
-            row = (e / WU + cs) % SP;
-            j = e % WU;
-        }
-        noc_async_read(S.get_noc_addr(row, j * UB), buf + u * UB, UB);
-    }
-    noc_async_read_barrier();
-    volatile tt_l1_ptr uint32_t* v = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf);
-    const uint32_t p0 = me * WU * 32;
-    for (uint32_t i = 0; i < WU * 32; ++i) {
-        const uint32_t x = v[i];
-        v[i] = (p0 + i >= valid || x > VMAX) ? VMAX : x;
-    }
-    noc_async_write(buf, D.get_noc_addr(0), WU * UB);
-    noc_async_write_barrier();
-}
-"""
-
-
 class ServerIds:
     """NC.9 (NATIVE_FUSIONS=on): what ``model.reorder_ids`` hands ``model.embed``: the engine's input (not consumed),
     the chunk's start and valid rows; the embedding reads it in server order (``IdsReorder.embed``)."""
@@ -360,7 +221,6 @@ class IdsReorder:
         assert self.w * self.sp == self.chunk and self.w % 32 == 0, (chunk, self.sp)
         self.vmax = int(vocab) - 1
         self._gat = None
-        self._pp = None
         self._nplan = None  # NC.7: the native plan (made at the first call)
 
     def _gather(self, inp: ttnn.Tensor) -> ttnn.Tensor:
@@ -377,39 +237,6 @@ class IdsReorder:
         if res.buffer_address() != self._gat.buffer_address():  # (the stock fallback: a fresh tensor)
             return res
         return self._gat
-
-    def _build(self, src, dst):
-        crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
-        wu = self.w // 32
-        ct = [wu, self.sp, self.vmax]
-        for t in (src, dst):
-            ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        size = 64 + wu * 128
-        a = [int(src.buffer_address()), int(dst.buffer_address())]
-        md = ttnn.MeshProgramDescriptor()
-        for r in range(self.sp):
-            prog = ttnn.ProgramDescriptor()
-            prog.cbs = [
-                ttnn.CBDescriptor(
-                    total_size=size, core_ranges=crs, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint8, size)]
-                )
-            ]
-            rt = ttnn.RuntimeArgs()
-            rt[0][0] = a + [0, 0, 0, r]
-            prog.kernels = [
-                ttnn.KernelDescriptor(
-                    kernel_source=_IDS_KERNEL,
-                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                    core_ranges=crs,
-                    compile_time_args=ct,
-                    runtime_args=rt,
-                    config=ttnn.DataMovementConfigDescriptor(
-                        processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
-                    ),
-                )
-            ]
-            md[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(r, 0), ttnn.MeshCoordinate(r, self.tp - 1))] = prog
-        return md
 
     def embed(self, inp: ttnn.Tensor, start: int, valid: int, weight: ttnn.Tensor, **kw) -> ttnn.Tensor:
         """NC.9 (NATIVE_FUSIONS=on): ``ttnn.bringup.embedding(self(inp, start, valid), weight, **kw)`` in one program
@@ -451,78 +278,6 @@ class IdsReorder:
 
 
 # ----------------------------------------------------------------------- a glued chunk's engine ids, in model rows
-_GLUED_IDS_KERNEL = r"""
-#include <cstdint>
-#include "api/dataflow/dataflow_api.h"
-
-constexpr uint32_t W = get_compile_time_arg_val(0);      // ids a mesh row (chunk / SP)
-constexpr uint32_t SP = get_compile_time_arg_val(1);     // mesh rows
-constexpr uint32_t VMAX = get_compile_time_arg_val(2);   // vocab - 1 (the clamp and the pad id)
-constexpr uint32_t HDR = get_compile_time_arg_val(3);    // header words after each mesh row's ids
-constexpr uint32_t BLOCK = get_compile_time_arg_val(4);  // decode's kv block (PREFILL_END=cap: cap = end / BLOCK x BLOCK)
-constexpr uint32_t CAP = get_compile_time_arg_val(5);    // 1: PREFILL_END=cap, 0: end (every row computed)
-constexpr uint32_t ALIGN = get_compile_time_arg_val(6);  // PB.9G: rows a chip of chip-aligned lanes (0: back to back)
-constexpr uint32_t NSEG = 6;
-constexpr uint32_t PAGE = (W + HDR) * 4;  // bytes a mesh row of the gathered input
-constexpr uint32_t NR = ALIGN ? 1 : SP;   // (PB.9G: engine row = model row: this mesh row's own input page only)
-constexpr auto s_args = TensorAccessorArgs<7>();
-constexpr auto d_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
-
-void kernel_main() {
-    const uint32_t src = get_arg_val<uint32_t>(0);  // [SP, 1, W + HDR] the engine input of every mesh row (gathered)
-    const uint32_t dst = get_arg_val<uint32_t>(1);  // [1, W] this chip's model-row ids
-    const uint32_t me = get_arg_val<uint32_t>(2);   // this mesh row (frozen)
-    const auto S = TensorAccessor(s_args, src, PAGE);
-    const auto D = TensorAccessor(d_args, dst, W * 4);
-    cb_reserve_back(0, 1);
-    const uint32_t buf = (get_write_ptr(0) + 63) & ~63u;  // SP pages, then W output words
-    for (uint32_t r = 0; r < NR; ++r) {
-        noc_async_read(S.get_noc_addr(r, 0), buf + r * PAGE, PAGE);
-    }
-    noc_async_read_barrier();
-    volatile tt_l1_ptr uint32_t* in = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf);
-    volatile tt_l1_ptr uint32_t* h = in + W;  // mesh row 0's header: n, then (slot, start, end, gws) a segment
-    uint32_t n = h[0];
-    if (n > NSEG) {
-        n = NSEG;
-    }
-    uint32_t in_off[NSEG], lane_off[NSEG], rows[NSEG];
-    uint32_t ci = 0, cl = 0;
-    for (uint32_t k = 0; k < n; ++k) {
-        const uint32_t start = h[1 + 4 * k + 1], end = h[1 + 4 * k + 2];
-        const uint32_t run_end = CAP ? (end / BLOCK) * BLOCK : end;
-        in_off[k] = ci;
-        lane_off[k] = cl;
-        rows[k] = run_end > start ? run_end - start : 0;
-        const uint32_t len = end > start ? end - start : 1;
-        constexpr uint32_t AL = ALIGN ? ALIGN : 1;  // (no division by a zero constant)
-        const uint32_t ext = ALIGN ? (len + AL - 1) / AL * AL : 0;
-        ci += ALIGN ? ext : end - start;
-        cl += ALIGN ? ext : rows[k];
-    }
-    volatile tt_l1_ptr uint32_t* out = in + NR * (W + HDR);
-    uint32_t k = 0;
-    for (uint32_t i = 0; i < W; ++i) {
-        const uint32_t j = me * W + i;  // the model row
-        while (k < n && j >= lane_off[k] + rows[k]) {
-            ++k;
-        }
-        uint32_t x = VMAX;
-        if (k < n && j >= lane_off[k]) {
-            const uint32_t e = in_off[k] + (j - lane_off[k]);  // its engine row
-            x = ALIGN ? in[e - me * W] : in[(e / W) * (W + HDR) + (e % W)];
-            if (x > VMAX) {
-                x = VMAX;
-            }
-        }
-        out[i] = x;
-    }
-    noc_async_write(reinterpret_cast<uint32_t>(out), D.get_noc_addr(0), W * 4);
-    noc_async_write_barrier();
-}
-"""
-
-
 class GluedIdsReorder:
     """PB.9X (OV-69): a glued chunk's engine input (uint32 [SP, 1, W + HDR_WORDS]: each mesh row's engine-order ids,
     segments back to back, then the chunk header, tt/packed_device.make_input) -> each chip's MODEL-row embedding ids
@@ -539,7 +294,6 @@ class GluedIdsReorder:
         assert self.w * self.sp == self.chunk and self.w % 32 == 0, (chunk, self.sp)
         self.vmax, self.hdr, self.block = int(vocab) - 1, int(hdr), int(block)
         self._gat = None
-        self._pps = {}
         self._nplans = {}  # NC.7: cap -> the native plan
 
     def _gather(self, inp: ttnn.Tensor) -> ttnn.Tensor:
@@ -556,38 +310,6 @@ class GluedIdsReorder:
         if res.buffer_address() != self._gat.buffer_address():  # (the stock fallback: a fresh tensor)
             return res
         return self._gat
-
-    def _build(self, src, dst, cap: bool):
-        crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
-        ct = [self.w, self.sp, self.vmax, self.hdr, self.block, int(cap), self.align]
-        for t in (src, dst):
-            ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        size = 64 + 4 * ((1 if self.align else self.sp) * (self.w + self.hdr) + self.w)
-        a = [int(src.buffer_address()), int(dst.buffer_address())]
-        md = ttnn.MeshProgramDescriptor()
-        for r in range(self.sp):
-            prog = ttnn.ProgramDescriptor()
-            prog.cbs = [
-                ttnn.CBDescriptor(
-                    total_size=size, core_ranges=crs, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint8, size)]
-                )
-            ]
-            rt = ttnn.RuntimeArgs()
-            rt[0][0] = a + [r]
-            prog.kernels = [
-                ttnn.KernelDescriptor(
-                    kernel_source=_GLUED_IDS_KERNEL,
-                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                    core_ranges=crs,
-                    compile_time_args=ct,
-                    runtime_args=rt,
-                    config=ttnn.DataMovementConfigDescriptor(
-                        processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
-                    ),
-                )
-            ]
-            md[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(r, 0), ttnn.MeshCoordinate(r, self.tp - 1))] = prog
-        return md
 
     def __call__(self, inp: ttnn.Tensor, cap: bool) -> ttnn.Tensor:
         """inp [SP, 1, W + HDR] uint32 (the engine's, a mesh row each; not consumed) -> [1, W] uint32 ROW_MAJOR DRAM a

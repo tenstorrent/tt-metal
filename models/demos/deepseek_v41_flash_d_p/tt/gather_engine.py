@@ -312,7 +312,7 @@ def engine(mesh, place: str | None = None) -> Engine:
     """The mesh's engine for ``place`` (default: the setting GATHER_ENGINE_PLACE), made once."""
     from .owned_gather import links
 
-    place = place or str(settings.get("GATHER_ENGINE_PLACE"))
+    place = place or "col11"  # (GATHER_ENGINE_PLACE=col11, its only value since CU.1; row0 removed)
     key = (id(mesh), place)
     hit = _ENG.get(key)
     if hit is None or hit[0] is not mesh or hit[1].L != links():

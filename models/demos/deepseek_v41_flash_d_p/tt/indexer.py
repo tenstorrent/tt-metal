@@ -63,9 +63,9 @@ from models.demos.common.bringup.testing import profiler
 from . import ccl, cores, index_keys
 from . import mm_configs as mm
 from .ccl import dealloc
-from .common import DRAM, SP_AXIS, TP_AXIS, attn_compute_config, cast, dense_dtype, gemm_dtype, gemm_input, tp_sum
-from .cores import dm_grid, from_torch, in_region, max_grid, mm_cores, q_heads_split, sub_cores, sub_cores_tiled, to_rm
-from .rope import RopeTable, deinterleave_perm, indexer_glue, rope_chain, rope_chains, rope_heads, rope_stock
+from .common import DRAM, SP_AXIS, TP_AXIS, attn_compute_config, dense_dtype, gemm_dtype, gemm_input, tp_sum
+from .cores import dm_grid, from_torch, in_region, max_grid, mm_cores, sub_cores, sub_cores_tiled, to_rm
+from .rope import RopeTable, indexer_glue, rope_chain
 from .settings import settings
 
 # INDEX_K_FORMAT -> the dtype the ring scores the index keys in (and its gathered-key buffer's)
@@ -131,12 +131,7 @@ def score_config(cfg, gathered: bool = False):
     on a build without the option. The same scores: each is one core's dot products and head sum on any grid.
     ``gathered`` (PB.KR keys_gathered: no all-gather, no worker column; the option changes no core): the wide config
     inside a gather-hide region too (GZ.1's score region: one program in and out of it)."""
-    if (
-        not cfg.max_grid_x
-        or settings.get("CORE_CAPS") != "matmul"
-        or (in_region() and not gathered)
-        or not hasattr(cfg, "ccl_beyond_grid")
-    ):
+    if not cfg.max_grid_x or (in_region() and not gathered) or not hasattr(cfg, "ccl_beyond_grid"):
         return cfg
     hit = _WIDE_CFG.get(id(cfg))
     if hit is None or hit[0] is not cfg:
@@ -158,11 +153,11 @@ def block_select_on() -> bool:
 
 
 def bmax_compute_on() -> bool:
-    """INDEXER_BMAX_COMPUTE=on (call-time, PB.FBM): the block path's 32-key block maxes made on the score op's compute
-    kernel (a row reduce of each score tile, ring_indexer_score_dsa block_max_compute: a strip-major bf16 tensor) and
-    transposed by ttnn.bringup.block_max_bf16(strip_major=True); off = PB.BM's writer-core 8-key fp32 maxes + the fold.
-    """
-    return settings.get("INDEXER_BMAX_COMPUTE") == "on"
+    """INDEXER_BMAX_COMPUTE=on (PB.FBM; its only value since CU.1, which removed PB.BM's writer-core 8-key fp32 maxes +
+    the fold): the block path's 32-key block maxes made on the score op's compute kernel (a row reduce of each score
+    tile, ring_indexer_score_dsa block_max_compute: a strip-major bf16 tensor) and transposed by
+    ttnn.bringup.block_max_bf16(strip_major=True)."""
+    return True
 
 
 class force_block_select:
@@ -203,14 +198,14 @@ def use_block_select(ix, kv_len: int, t: int, packed: bool = False) -> bool:
 # (262144 either way: the 8x4 5120 chunk's measured wall crossover, pooled block - plain +0.35 ms at 199168 keys, -0.16
 # at 264704); this branch's PB.FBM single values were 163840 / 131072 (set INDEXER_BLOCK_SELECT_MIN to one of them for
 # the path before P1.2). Packed: PB.FBM's measured crossover of the glued one-call ring (196608; off: never)
-BSEL_MIN_AUTO = {"on": (262144, 196608), "off": (262144, 1 << 30)}
+BSEL_MIN_AUTO = (262144, 196608)  # (unpacked, packed) under INDEXER_BMAX_COMPUTE=on
 
 
 def bsel_min(packed: bool = False) -> int:
     """The block path's smallest key count (settings INDEXER_BLOCK_SELECT_MIN / _MIN_PACKED; auto: BSEL_MIN_AUTO)."""
     v = settings.get("INDEXER_BLOCK_SELECT_MIN_PACKED" if packed else "INDEXER_BLOCK_SELECT_MIN")
     if str(v) == "auto":
-        return BSEL_MIN_AUTO[settings.get("INDEXER_BMAX_COMPUTE")][1 if packed else 0]
+        return BSEL_MIN_AUTO[1 if packed else 0]
     return int(v)
 
 
@@ -265,7 +260,8 @@ class TtIndexer:
         # wq_b [nh * hd, q_lora] -> W^T [q_lora, nh * hd], every head's rope rows de-interleaved; replicated
         # ROPE_IMPL=on (P.17): checkpoint order (the stock rope reads interleaved pairs)
         self.stock = rope.stock
-        perm = torch.arange(self.hd) if self.stock else deinterleave_perm(self.hd, self.rd)
+        assert self.stock
+        perm = torch.arange(self.hd)
         wq = w["wq_b"].float()
         q_lora = wq.shape[1]
         wq = wq.view(self.nh, self.hd, q_lora)[:, perm, :].reshape(self.nh * self.hd, q_lora)
@@ -308,7 +304,6 @@ class TtIndexer:
         # buffer bfloat8_b; bf16: no rounding step
         self.k_dtype = INDEX_K_DTYPES[settings.get("INDEX_K_FORMAT")]
         self.q_bfp4 = settings.get("INDEX_Q_FORMAT") == "bfp4"
-        self.prepared = settings.get("CKV_BFP4_PREPARED") == "on"  # P.7: bfp_round built once, addresses patched
         # LOWBIT_HOST=on (P.12): bfp_round compact (no per-core runtime args) into this layer's own output buffers
         self.lowbit_host = lowbit_host()
         self._rounded = {}  # (what, shape) -> the persistent bfp_round output (LOWBIT_HOST=on)
@@ -433,7 +428,7 @@ class TtIndexer:
         dtype = self.k_dtype if what == "keys" else ttnn.bfloat4_b
         if not self.lowbit_host:
             return (
-                ttnn.bringup.bfp_round(x, dtype, memory_config=DRAM, prepared=self.prepared, max_grid=dm_grid()),
+                ttnn.bringup.bfp_round(x, dtype, memory_config=DRAM, max_grid=dm_grid()),
                 False,
             )
         key = (what, tuple(x.shape))
@@ -441,7 +436,7 @@ class TtIndexer:
         if out is None:
             out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(x.shape)), dtype, ttnn.TILE_LAYOUT, self.mesh, DRAM)
             self._rounded[key] = out
-        return ttnn.bringup.bfp_round(x, out=out, prepared=self.prepared, compact=True, max_grid=dm_grid()), True
+        return ttnn.bringup.bfp_round(x, out=out, compact=True, max_grid=dm_grid()), True
 
     def _keys(self, cache, start: int) -> ttnn.Tensor:
         """The served index-key cache's slab [1, 1, rows / r, hd] bf16 ROW_MAJOR (ND-sharded) -> compressed rows
@@ -487,7 +482,7 @@ class TtIndexer:
                 compute_kernel_config=self.ckc,
                 memory_config=DRAM,
             )
-        rs = self.glue and settings.get("HC_TP_SUM") == "gather_add"
+        rs = self.glue
         pdt = ccl.partial_dtype(self.mesh) if rs else ttnn.float32
         part = mm.linear(
             x, self.wproj, site="indexer.weights_proj", dtype=pdt, compute_kernel_config=self.ckc, memory_config=DRAM
@@ -523,27 +518,11 @@ class TtIndexer:
             qq = gemm_input(sub)  # GEMM_INPUTS (FIX.7): bfloat8_b, the reference's fp8 act quant of q_resid
         if qq is not sub and sub is not qr:
             dealloc(sub)
-        qdt = ttnn.bfloat16 if self.stock else ttnn.float32  # ROPE_IMPL=on: the bf16 heads the stock rope reads
+        qdt = ttnn.bfloat16  # ROPE_IMPL=on: the bf16 heads the stock rope reads
         q = mm.linear(qq, self.wq_b, site="indexer.wq_b", dtype=qdt, compute_kernel_config=self.ckc, memory_config=DRAM)
         if qq is not qr:  # (ATTN_SP32=on: qr itself when it is already the matmul's dtype)
             dealloc(qq)
-        if self.stock and rope_chains():
-            return self._query_chain(q, start)
-        if self.stock:
-            return self._query_stock(q, start)
-        if self.rope.pairs is not None:
-            return self._query_glue(q, start)
-        q4 = ttnn.reshape(q, [1, self.sq, self.nh, self.hd], sub_core_grids=sub_cores(q))
-        qh = ttnn.permute(q4, (0, 2, 1, 3), memory_config=DRAM)  # [1, nh, Sq, hd]
-        dealloc(q)
-        cos, sin = self.rope.rows(start, self.chunk, tp_split=True)  # the chip's Sq positions
-        qr_ = rope_heads(qh, cos, sin, interleave=True)
-        dealloc(qh)
-        self.rope.free(cos, sin)  # INDEXER_GLUE=on: the chunk's memoized rows stay
-        out = cast(qr_, ttnn.bfloat16)
-        if out is not qr_:
-            dealloc(qr_)
-        return out
+        return self._query_chain(q, start)  # (ROPE_CHAINS=on; the stock / glue / SFPU queries removed in CU.1)
 
     def _query_chain(self, q: ttnn.Tensor, start: int) -> ttnn.Tensor:
         """ROPE_CHAINS=on (P.22): wq_b's bf16 output [1, 1, Sq, nh hd] (consumed) -> the index queries [1, nh, Sq, hd]
@@ -571,39 +550,6 @@ class TtIndexer:
         self.rope.free(cos, sin)
         dealloc(q)
         return r
-
-    def _query_stock(self, q: ttnn.Tensor, start: int) -> ttnn.Tensor:
-        """ROPE_IMPL=on (P.17): wq_b's bf16 output [1, 1, Sq, nh hd] (consumed) -> the index queries [1, nh, Sq, hd]
-        bf16: the heads split by nlp_create_q_heads_split, then ONE stock rotary op on the [.., 64] tails with the
-        nope prepended (tt/rope.rope_stock, concat_prefix)."""
-        qn, qt = q_heads_split(q, num_heads=self.nh, split_head_dim=self.hd - self.rd, memory_config=DRAM)
-        dealloc(q)
-        cos, sin = self.rope.rows(start, self.chunk, tp_split=True)  # the chip's Sq positions
-        out = rope_stock(qt, cos, sin, self.rope.trans, prefix=qn)
-        self.rope.free(cos, sin)
-        dealloc(qt)
-        dealloc(qn)
-        return out
-
-    def _query_glue(self, q: ttnn.Tensor, start: int) -> ttnn.Tensor:
-        """ATTN_GLUE=on (P.15): wq_b's output [1, 1, Sq, nh hd] fp32 (consumed) -> the index queries [1, nh, Sq, hd]
-        bf16, the values of the reshape + permute path bit for bit: the heads split by nlp_create_q_heads_split (a
-        data move), RoPE on the [.., 64] tails only, its last ops writing bf16, the interleave a PairPerm matmul on the
-        bf16 tail."""
-        qn, qt = q_heads_split(q, num_heads=self.nh, split_head_dim=self.hd - self.rd, memory_config=DRAM)
-        dealloc(q)
-        cos, sin = self.rope.rows(start, self.chunk, tp_split=True)  # the chip's Sq positions
-        tb = rope_heads(qt, cos, sin, dtype=ttnn.bfloat16)  # [re | ro] bf16
-        dealloc(qt)
-        self.rope.free(cos, sin)
-        ti = self.rope.pairs(tb, self.rope.pairs.to_inter)
-        dealloc(tb)
-        nb = ttnn.typecast(qn, ttnn.bfloat16, memory_config=DRAM, sub_core_grids=sub_cores_tiled(qn))
-        dealloc(qn)
-        out = ttnn.concat([nb, ti], dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
-        dealloc(nb)
-        dealloc(ti)
-        return out
 
     def scores(self, x: ttnn.Tensor, qr: ttnn.Tensor, start: int, cache, **epilogue) -> tuple[ttnn.Tensor, int]:
         """The chip's index scores [1, 1, Sq, T] bf16 ROW_MAJOR (future columns -inf, columns >= kv_len unwritten)

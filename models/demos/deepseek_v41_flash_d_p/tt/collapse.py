@@ -30,7 +30,6 @@ from .ccl import dealloc
 from .common import DRAM
 from .cores import nonmm_grid, sub_cores
 from .layout import HC
-from .settings import settings
 
 
 class TtHcCollapse:
@@ -39,7 +38,7 @@ class TtHcCollapse:
 
     def __init__(self, n: int = HC, fused: bool | None = None):
         self.n = n
-        self.fused = settings.get("MHC_FUSED") == "on" if fused is None else bool(fused)
+        self.fused = True if fused is None else bool(fused)  # (MHC_FUSED=on, its only value since CU.1)
 
     def __call__(self, x: ttnn.Tensor, pre: ttnn.Tensor) -> ttnn.Tensor:
         assert x.dtype in (ttnn.float32, ttnn.bfloat16) and pre.dtype == ttnn.float32, (x.dtype, pre.dtype)

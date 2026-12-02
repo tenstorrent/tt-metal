@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 """The mesh's fabric ports and dimension-order routes, for the model's own fabric senders (owned_gather, packed_glued,
-engram_device, snapshot_send, tail_send, window_send, gather_engine).
+snapshot_send, tail_send, window_send, gather_engine; engram_device until CU.1).
 
 CL.1 (OWNER 2026-12-01): moved here unchanged from ttnn/ttnn/bringup/combine_rf (sparse_all_gather_2d.mesh_plan and
 sparse_combine_l1.route, deleted with the flat MoE path): mesh_plan = every chip's ports {coord: {dir: dict(peer,

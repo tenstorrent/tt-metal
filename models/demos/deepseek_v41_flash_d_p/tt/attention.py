@@ -40,15 +40,9 @@ Chain (one path on every box; nothing on the host per chunk except picking load-
     output         inverse RoPE + re-interleave -> bf16 -> heads concatenated per group ->
                    grouped wo_a (the chip's whole groups, one batched matmul) -> bf16 -> wo_b (K-split: the chip's
                    groups) -> the sum over TP (tt/ccl.py:sum_cols, CCL_IMPL) -> the chip's hidden slice
-    ATTN_GLUE=on   (P.15) q: nlp_create_q_heads_split -> RoPE on the 64-column tail -> x scale writing bf16 -> tail
-                   interleaved by a PairPerm matmul (tt/rope.py): window layers too read the table as stored
-                   (INTERLEAVED); output: bf16 nope kept, the tail de-interleaved by PairPerm (fp32 out), inverse RoPE
-                   writing bf16 [re | ro] (wo_a's input rows permuted at load), nlp_concat_heads after wo_a,
-                   the bf16 reduce-scatter result returned as is (tt/residual.py casts where it needs fp32)
-    ROPE_IMPL=on   (P.17, default) q: x 512^-0.5 folded into the input's bf16 cast -> wq_b (checkpoint order) writing
-                   bf16 -> nlp_create_q_heads_split -> ONE stock rotary_embedding_indexed with the nope prepended;
-                   output: ONE stock rotary op with the transposed trans-mat on the bf16 tail in place; wo_a in
-                   checkpoint order (tt/rope.rope_stock)
+    q / output     (the only path since CU.1: ATTN_GLUE / ROPE_IMPL / ROPE_CHAINS on) one rope_chain fork call per side
+                   reads wq_b's output (resp. sparse_sdpa's output) and writes sparse_sdpa's q (resp. wo_a's input);
+                   every weight in checkpoint order, the table read as stored (tt/rope.rope_chain)
     ATTN_SP32_PROJ=on (P.9, default; with ROPE_IMPL=on) every projection on the chip's own S/(SP TP) query rows (the
                    rows sparse_sdpa reads, query_offsets) with full, replicated weights: q_resid mesh_partition over
                    axis 1 -> wq_b (all heads) -> [1, H, S/(SP TP), 512] directly (no head -> seq all_to_all); RoPE /
@@ -66,8 +60,6 @@ init_kvpe_cache); a (slot, layer) slab of the serving engine's 0_window_kv tenso
 
 from __future__ import annotations
 
-import time
-
 import torch
 from ttnn.bringup.grouped_matmul_ttnn import bank as gmm_bank
 from ttnn.bringup.grouped_matmul_ttnn import supported as gmm_supported
@@ -84,24 +76,13 @@ from .common import (
     act_dtype,
     attn_compute_config,
     bf16_activations,
-    cast,
     dense_dtype,
     gemm_dtype,
     gemm_input,
     sum_cols,
 )
-from .cores import (
-    concat_heads,
-    dm_grid,
-    from_torch,
-    max_grid,
-    q_heads_split,
-    slice_write,
-    sub_cores,
-    sub_cores_tiled,
-    to_rm,
-)
-from .rope import RopeTable, deinterleave_perm, deinterleave_tail, glue, rope_chain, rope_chains, rope_heads, rope_stock
+from .cores import dm_grid, from_torch, max_grid, slice_write, sub_cores, to_rm
+from .rope import RopeTable, glue, rope_chain
 from .served import CacheSlab, DeviceScalars, alloc_served
 from .settings import settings
 
@@ -163,10 +144,9 @@ class _ShapeOf:
 
 
 def woa_load_kinds() -> tuple:
-    """The wo_a copies a load uploads (WOA_BANK_COPIES, OV-77): only WOA_BANK's (shipped) or both (the A/B, tests)."""
-    if settings.get("WOA_BANK_COPIES") == "both":
-        return ("interleaved", "bank")
-    return ("bank",) if settings.get("WOA_BANK") == "on" else ("interleaved",)
+    """The wo_a copy a load uploads: the per-bank one (WOA_BANK=on, WA.3; CU.1 removed WOA_BANK=off, the interleaved
+    copy, and WOA_BANK_COPIES=both, the A/B's)."""
+    return ("bank",)
 
 
 _WOA_LAYOUTS: dict = {}
@@ -199,26 +179,8 @@ def woa_layout(mesh, shape) -> "gmm_bank.BankLayout":
     return lay
 
 
-def woa_ensure(model, kinds) -> dict:
-    """Tests / the A/B only (OV-77): every attention of the model (and of its decoder tail) holds the wo_a copies of
-    ``kinds``; the missing ones re-read from the checkpoint and uploaded. Returns {kind: seconds, "layers": n}."""
-    out = {"layers": 0}
-    for m in (model, getattr(model, "tail", None)):
-        for blk in (getattr(m, "blocks", None) or {}).values():
-            att = getattr(blk, "attention", None)
-            if att is None or not hasattr(att, "woa_ensure"):
-                continue
-            got = att.woa_ensure(kinds)
-            out["layers"] += 1 if got else 0
-            for k, v in got.items():
-                out[k] = out.get(k, 0.0) + v
-    return out
-
-
 def wqb_load_kinds() -> tuple:
-    """The wq_b copies a load uploads (WQB_BANK_COPIES, QB.1): only WQB_BANK's (shipped) or both (the A/B, tests)."""
-    if settings.get("WQB_BANK_COPIES") == "both":
-        return ("interleaved", "bank")
+    """The wq_b copy a load uploads: WQB_BANK's (QB.1; CU.1 removed WQB_BANK_COPIES=both, the A/B's)."""
     return ("bank",) if settings.get("WQB_BANK") == "on" else ("interleaved",)
 
 
@@ -263,23 +225,6 @@ def wqb_bank_ok(mesh, shape, rows: int, sp32: bool) -> bool:
     except RuntimeError:
         return False
     return True
-
-
-def wqb_ensure(model, kinds) -> dict:
-    """Tests / the A/B only (WQB_BANK_COPIES): every attention of the model (and of its decoder tail) holds the wq_b
-    copies of ``kinds``; the missing ones re-read from the checkpoint and uploaded. Returns {kind: seconds, "layers"}.
-    """
-    out = {"layers": 0}
-    for m in (model, getattr(model, "tail", None)):
-        for blk in (getattr(m, "blocks", None) or {}).values():
-            att = getattr(blk, "attention", None)
-            if att is None or not hasattr(att, "wqb_ensure"):
-                continue
-            got = att.wqb_ensure(kinds)
-            out["layers"] += 1 if got else 0
-            for k, v in got.items():
-                out[k] = out.get(k, 0.0) + v
-    return out
 
 
 def _mapper(mesh, dims):
@@ -360,7 +305,7 @@ class WindowTables:
         self._snap_send = None  # CHEAP_CCL=on (P.65): the snapshot's prepared broadcast (tt/snapshot_send.py)
         # GLUE_FOLD=on (P.19): the server-order index row of the latest start, sliced once for every cache write of
         # the chunk (window caches, compressed caches); the device scalars memoized likewise (tt/served.DeviceScalars)
-        self.fold = settings.get("GLUE_FOLD") == "on"
+        self.fold = True  # (GLUE_FOLD=on, its only value since CU.1)
         self._srv_row = None  # (k, [1, 1, 1, W] uint32)
         self._blocks = None  # WINDOW_KV_FORMAT=bfp8_blocks: the window region every layer writes in turn
         # CKV_PACK_BEFORE_GATHER=on (P.11), load time (agent rule 5; allocated here, not mid-forward, DS41-146): per SP
@@ -415,8 +360,9 @@ class WindowTables:
                     self._packed[("rows", n)] = self._pair(n, ROW_BFP4_BYTES)
             if self.blocks_on:
                 self._packed[("blocks", g.w)] = self._pair(g.w // 32, WINDOW_BLOCK_BYTES)
-                # the carry read from the served cache (TtWindowCache.carry_owner): each chip's 4 carry blocks, over
-                # TP, over the mesh (chip-linear r TP + c)
+                # the carry read from the served cache (WINDOW_KV_KEEP=full's carry_owner, gather_carry: removed in
+                # CU.1): each chip's 4 carry blocks, over TP, over the mesh (chip-linear r TP + c). Still allocated: its
+                # presence (carry_local) selects the cache's kept-tail block buffer (_tail_buf)
                 c = WINDOW // 32
                 self._carry = [
                     ttnn.zeros(
@@ -479,19 +425,6 @@ class WindowTables:
     def carry_local(self) -> ttnn.Tensor | None:
         """The local carry block buffer [1, 1, 4, WINDOW_BLOCK_BYTES] (None: not built)."""
         return self._carry[0] if self._carry is not None else None
-
-    def gather_carry(self) -> ttnn.Tensor:
-        """Every chip's packed carry blocks, chip-linear [1, 1, 4 N, WINDOW_BLOCK_BYTES] (load-time outputs, never
-        freed: the caller slices its owner's 4 blocks)."""
-        local, tp_out, all_out = self._carry
-        t = local
-        if self.geo.tp > 1:
-            t = ccl.all_gather(t, 2, TP_AXIS, out=tp_out)
-        res = ccl.all_gather(t, 2, SP_AXIS, out=all_out)
-        if t is not local and t.buffer_address() != tp_out.buffer_address():
-            dealloc(t)
-        assert res.buffer_address() == all_out.buffer_address(), "gather_carry: the fabric gather (CCL_IMPL) is off"
-        return all_out
 
     def window_blocks(self) -> ttnn.Tensor:
         """WINDOW_KV_FORMAT=bfp8_blocks: the window region [carry 128 | chunk S] as bfloat8_b blocks of 32 rows,
@@ -649,12 +582,15 @@ SNAP = WINDOW  # WINDOW_KV_KEEP=snapshot128 (P.42): rows of the served window sn
 
 def cheap_snapshot() -> bool:
     """CHEAP_CCL (P.65): on = the window snapshot as one prepared fabric broadcast (tt/snapshot_send.py)."""
-    return settings.get("CHEAP_CCL") == "on"
+    return True  # (CHEAP_CCL=on, its only value since CU.1)
 
 
 def window_keep() -> str:
-    """WINDOW_KV_KEEP (P.32, P.42): snapshot128 | full | ring | none."""
-    return settings.get("WINDOW_KV_KEEP")
+    """WINDOW_KV_KEEP=snapshot128 (P.42; its only value since CU.1, which removed full / ring). The model's decoder
+    tail keeps ``none`` internally (DS41DeviceState.tail_state: the tail model's shared working rings)."""
+    keep = settings.get("WINDOW_KV_KEEP")
+    assert keep == "snapshot128", keep
+    return keep
 
 
 def snapshot_cap(end: int, block: int | None = None) -> int:
@@ -679,9 +615,10 @@ def decoder_skip_stop(prompt_len: int, block: int | None = None) -> int:
 
 
 def prefill_end(end: int) -> int:
-    """PREFILL_END (P.49): where the serving runtime stops computing a chunk the engine ends at ``end``: cap =
-    snapshot_cap(end) (decode's cap; positions at or past it are pad), end = ``end`` (P.42's path)."""
-    return snapshot_cap(end) if settings.get("PREFILL_END") == "cap" else int(end)
+    """PREFILL_END=cap (P.49; its only value since CU.1, which removed P.42's ``end``): where the serving runtime stops
+    computing a chunk the engine ends at ``end``: snapshot_cap(end) (decode's cap; positions at or past it are pad)."""
+    assert settings.get("PREFILL_END") == "cap"
+    return snapshot_cap(end)
 
 
 def ring_cores() -> tuple:
@@ -792,8 +729,7 @@ class TtWindowCache:
         keep: str | None = None,
         ring: WindowRing | None = None,
     ):
-        """``keep`` (WINDOW_KV_KEEP, P.32; None: the setting): full = the served slab of every position; ring = a
-        WindowRing of this cache's own (no slab); none = ``ring``, the model's working ring of this layer shared by
+        """``keep`` (WINDOW_KV_KEEP, P.32; None: the setting): none = ``ring``, the model's working ring of this layer shared by
         its slots (WindowTables.shared_ring; a ring of its own when not given); snapshot128 (P.42) = a ring of its own
         as ``ring`` plus the served snapshot ``snap`` (``slab``: the engine's (slot, layer) of the 0_window_kv snapshot
         tensor, [.., 1, 128, 512]; None = an own one, the ladder), written by ``write_snapshot``."""
@@ -803,8 +739,8 @@ class TtWindowCache:
         self.max_seq = self.rows * g.n
         self.tp_axis = TP_AXIS if g.tp > 1 else None
         self.keep = keep = keep or window_keep()
-        assert keep in ("full", "ring", "none", "snapshot128"), keep
-        # WINDOW_KV_KEEP=ring | none (P.32): the ring (``ring_owned``: freed with this cache), the carry it took before
+        assert keep in ("none", "snapshot128"), keep  # (CU.1 removed full / ring)
+        # WINDOW_KV_KEEP=none (P.32, the decoder tail) / snapshot128: the ring (``ring_owned``: freed with this cache), the carry it took before
         # this chunk's write overwrote it ((start, [1, 1, 128, 512]) handed to ``carry``), and whether this cache ever
         # held a row (a slot that never did starts its window at its first chunk: TtDS41Model.begin_chunk), and where
         # that first chunk started (``origin``, DS41-208: a chunk at or before it restarts the slot's window there)
@@ -817,11 +753,7 @@ class TtWindowCache:
         # [pin_at - 128, pin_at), pin_at = max_seq - chunk: the one start the server sends whose carry the ring of 192
         # cannot hold, prefill_writer.cpp:63-67); None: not kept
         self.pin, self.pin_at = None, None
-        if keep == "full":
-            if slab is None:
-                slab = CacheSlab(alloc_served(mesh, self.WIDTH, self.rows, 32, 1, dedup=True), owned=True)
-            assert (slab.rows, slab.width) == (self.rows, self.WIDTH), (slab.rows, slab.width, self.rows)
-        elif keep == "snapshot128":
+        if keep == "snapshot128":
             if slab is None:
                 slab = CacheSlab(alloc_served(mesh, self.WIDTH, SNAP, 32, 1, dedup=False), owned=True)
             assert (slab.rows, slab.width) == (SNAP, self.WIDTH), (slab.rows, slab.width)
@@ -833,9 +765,9 @@ class TtWindowCache:
                 self.pin, self.pin_at = WindowRing(mesh, self.WIDTH), self.max_seq - g.chunk
         else:
             assert slab is None, f"WINDOW_KV_KEEP={keep}: no served 0_window_kv slab (the engine's is every position)"
-            self.ring_owned = keep == "ring" or ring is None
+            self.ring_owned = ring is None
             self.ring = WindowRing(mesh, self.WIDTH) if self.ring_owned else ring
-        self.slab = slab
+        assert slab is None and self.ring is not None  # (no served slab of every position since CU.1)
         # GLUE_FOLD=on (P.19): the previous chunk's kv rows (next start, [1, 1, S, 512] bf16 ROW_MAJOR) when it was
         # whole: the next chunk's carry is their last 128 rows (one slice instead of the cache read). Dropped by any
         # other write (another start, a host load) and by free().
@@ -939,17 +871,6 @@ class TtWindowCache:
             return tail[1]
         return None
 
-    def carry_owner(self, start: int) -> tuple[int, int] | None:
-        """(owner chip q (chip-linear), its local row) when the carry rows [start - 128, start) are 128 rows of ONE
-        owner stripe (``carry``'s single-piece case), else None. WINDOW_KV_KEEP=ring | none: None (no served slab)."""
-        g = self.geo
-        if self.ring is not None or start < WINDOW or self.carry_masked(start):
-            return None
-        s_idx, u = divmod(start - WINDOW, g.stripe)
-        if g.stripe - u < WINDOW:
-            return None
-        return s_idx % g.n, (s_idx // g.n) * g.stripe + u
-
     def write_local(self, rows_rm: ttnn.Tensor, start: int, end: int) -> None:
         """CKV_PACK_BEFORE_GATHER=on (P.11): rows_rm [1, 1, W, 512] bf16 ROW_MAJOR = the SP row's own block of the
         chunk, rows at or past end zero; start % S == 0, so the server's order of SP row r is its own block (the
@@ -961,28 +882,15 @@ class TtWindowCache:
             self._drop_tail()
         if self._tail is not None:  # (a bf16 tail is never this path's carry)
             self._drop_tail()
-        if self.ring is not None:  # WINDOW_KV_KEEP=ring | none (P.32): the last 192 rows, owner = their SP row
-            lo, hi = self._ring_span(start, end)
-            self._before_ring_write(start)
-            for r in range(g.sp):
-                a, b = max(lo - start, r * g.w), min(hi - start, (r + 1) * g.w)
-                if a < b:
-                    self.ring.put(rows_rm, a - r * g.w, start + a, b - a, end, r * g.tp)
-                self._pin_put(rows_rm, 0, start + r * g.w, g.w, end, r * g.tp)
-            self._after_ring_write(end)
-            return
-        ttnn.bringup.update_padded_kv_cache(
-            self.slab.tensor,
-            rows_rm,
-            slot_idx=self.slab.slot,
-            layer_idx=self.slab.row,
-            num_layers=self.slab.layers,
-            kv_actual_global=start,
-            cluster_axis=SP_AXIS,
-            valid_global=end,
-            tp_axis=self.tp_axis,
-            max_grid=dm_grid(),
-        )
+        # the last 192 rows into the ring (WINDOW_KV_KEEP=snapshot128 / the tail's none), owner = their SP row
+        lo, hi = self._ring_span(start, end)
+        self._before_ring_write(start)
+        for r in range(g.sp):
+            a, b = max(lo - start, r * g.w), min(hi - start, (r + 1) * g.w)
+            if a < b:
+                self.ring.put(rows_rm, a - r * g.w, start + a, b - a, end, r * g.tp)
+            self._pin_put(rows_rm, 0, start + r * g.w, g.w, end, r * g.tp)
+        self._after_ring_write(end)
 
     def keep_rows(self, kv_rm: ttnn.Tensor, start: int, end: int) -> None:
         """Takes ``kv_rm`` (the chunk's rows just written, natural order): kept as the next chunk's carry source
@@ -1024,42 +932,16 @@ class TtWindowCache:
         [start, end) into the cache (the last record's pad rows as zeros)."""
         g = self.geo
         assert start % 32 == 0 and start < end <= start + g.chunk and end <= self.max_seq, (start, end, self.max_seq)
-        k = (start % g.chunk) // 32
         if self._tail is not None and self._tail[0] != start:  # another start may overwrite the kept rows' positions
             self._drop_tail()
         if self._tail_blocks is not None:  # (P.11: kept blocks are never this path's carry)
             self._drop_tail()
-        if self.ring is not None:  # WINDOW_KV_KEEP=ring | none (P.32): the chunk's last 192 rows, every chip
-            lo, hi = self._ring_span(start, end)
-            self._before_ring_write(start)
-            self.ring.put(kv_rm, lo - start, lo, hi - lo, end, None)
-            self._pin_put(kv_rm, 0, start, g.chunk, end, None)
-            self._after_ring_write(end)
-            return
-        idx = self.tables.srv_row(k)
-        rows = ttnn.bringup.embedding(
-            ttnn.reshape(idx, [1, g.w], sub_core_grids=sub_cores(idx)),
-            ttnn.reshape(kv_rm, [g.chunk, self.WIDTH], sub_core_grids=sub_cores(kv_rm)),
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            dtype=ttnn.bfloat16,
-            memory_config=DRAM,
-            max_grid=dm_grid(),
-        )
-        self.tables.release_srv(idx)
-        slab = ttnn.reshape(rows, [1, 1, g.w, self.WIDTH], sub_core_grids=sub_cores(rows))
-        ttnn.bringup.update_padded_kv_cache(
-            self.slab.tensor,
-            slab,
-            slot_idx=self.slab.slot,
-            layer_idx=self.slab.row,
-            num_layers=self.slab.layers,
-            kv_actual_global=start,
-            cluster_axis=SP_AXIS,
-            valid_global=end,
-            tp_axis=self.tp_axis,
-            max_grid=dm_grid(),
-        )
-        dealloc(rows)
+        # the chunk's last 192 rows into the ring, every chip (CU.1: the served slab of every position removed)
+        lo, hi = self._ring_span(start, end)
+        self._before_ring_write(start)
+        self.ring.put(kv_rm, lo - start, lo, hi - lo, end, None)
+        self._pin_put(kv_rm, 0, start, g.chunk, end, None)
+        self._after_ring_write(end)
 
     # ------------------------------------------------------------------ WINDOW_KV_KEEP=ring | none (P.32)
     def write_own(self, own_rm: ttnn.Tensor, start: int, end: int, defer: bool = False) -> list | None:
@@ -1157,7 +1039,7 @@ class TtWindowCache:
         cache does not keep: position 0, a carry masked by DECODER_SKIP's skipped rows (``missing``; a truncation is
         the caller's decision, not counted), a kept tail, or (ring) the ring holding [start - 128, start); none: only the
         chunk right after this cache's own last write (the running request)."""
-        if start <= 0 or self.keep == "full":
+        if start <= 0:
             return True
         m = self.missing
         if m is not None and m[0] < start and m[1] > start - WINDOW:
@@ -1299,10 +1181,8 @@ class TtWindowCache:
         return res
 
     def served_bytes(self) -> int:
-        """Window KV bytes a chip this slot keeps (WINDOW_KV_KEEP: full the served slab, ring its ring, none 0: the
-        shared working ring is the model's, not the slot's; snapshot128 its ring + the served 128-row snapshot)."""
-        if self.keep == "full":
-            return self.rows * self.WIDTH * 2
+        """Window KV bytes a chip this slot keeps (WINDOW_KV_KEEP=snapshot128: its ring + the served 128-row snapshot;
+        none (the decoder tail) 0: the shared working ring is the model's, not the slot's)."""
         snap = SNAP * self.WIDTH * 2 if self.snap is not None else 0
         pin = self.pin.nbytes if self.pin is not None else 0
         return (self.ring.nbytes if self.ring_owned else 0) + snap + pin
@@ -1463,7 +1343,6 @@ class TtWindowCache:
         positions < 0 are zero) read from the cache: per owner stripe (one or two when the stripe is >= 128 tokens,
         more on a narrower one), the same local rows sliced on every chip, gathered over the mesh, the owner's block
         kept."""
-        g = self.geo
         n = min(WINDOW, start)
         if n == 0 or self.carry_masked(start):  # (DECODER_SKIP=exact: skipped rows are never read; masked anyway)
             return self.tables.zero_carry
@@ -1477,121 +1356,46 @@ class TtWindowCache:
             return ttnn.slice(
                 tail[1], [0, 0, s - WINDOW, 0], [1, 1, s, self.WIDTH], memory_config=DRAM, sub_core_grids=sub_cores()
             )
-        if self.ring is not None:  # (no write of this chunk came first: the ring as it is)
-            return self._ring_carry(start)
-        pieces = (
-            []
-            if n == WINDOW
-            else [
-                ttnn.slice(
-                    self.tables.zero_carry,
-                    [0, 0, 0, 0],
-                    [1, 1, WINDOW - n, 512],
-                    sub_core_grids=sub_cores(self.tables.zero_carry),
-                )
-            ]
-        )
-        p = start - n
-        while p < start:
-            s_idx, u = divmod(p, g.stripe)
-            take = min(g.stripe - u, start - p)
-            q, b = s_idx % g.n, s_idx // g.n
-            loc = b * g.stripe + u
-            sl = self.slab.slice_rows(loc, loc + take)
-            tl = ttnn.to_layout(sl, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(sl))
-            dealloc(sl)
-            gat = self._gather_all(tl)
-            if gat is not tl:
-                dealloc(tl)
-            mine = ttnn.slice(
-                gat,
-                [0, 0, q * take, 0],
-                [1, 1, (q + 1) * take, self.WIDTH],
-                memory_config=DRAM,
-                sub_core_grids=sub_cores(gat),
-            )
-            dealloc(gat)
-            pieces.append(to_rm(mine, memory_config=DRAM))
-            dealloc(mine)
-            p += take
-        if len(pieces) == 1:
-            return pieces[0]
-        out = ttnn.concat(pieces, dim=2, memory_config=DRAM, sub_core_grids=sub_cores(pieces))
-        for t in pieces:
-            if t is not self.tables.zero_carry:
-                dealloc(t)
-        return out
+        return self._ring_carry(start)  # (no write of this chunk came first: the ring as it is)
 
     # ------------------------------------------------------------------ harness / serving boundary (host)
     def load_host(self, rows: torch.Tensor, p0: int) -> None:
         """Write host rows [n, 512] at positions [p0, p0 + n) (p0 % 32 == 0) through the device write path."""
-        g = self.geo
         assert p0 % 32 == 0, p0
         self._drop_tail()
         self.computed(p0, p0 + rows.shape[0])  # (host rows of those positions: they exist)
         n = rows.shape[0]
-        if self.ring is not None:  # WINDOW_KV_KEEP=ring | none (P.32): the ring = the rows' last <= 192 positions
-            self._free_pending()
-            self.origin = None  # (a loaded prefix: its rows existed before p0)
-            ring = self.ring
-            if self.pin is not None:  # (snapshot128: a loaded prefix brings no pulled-back carry)
-                self.pin.reset()
-            lo, hi = self._ring_span(p0, p0 + n)
-            host = torch.zeros(RING, self.WIDTH)
-            ring.reset()
-            for q in range(lo, hi, 32):
-                m = max(0, min(32, p0 + n - q))
-                host[q % RING : q % RING + m] = rows[q - p0 : q - p0 + m].float()
-                j = (q // 32) % ring.BLOCKS
-                ring.pos[j], ring.vend[j] = q, q + m
-            up = _upload(self.mesh, host.view(1, 1, RING, self.WIDTH), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
-            slice_write(up, ring.t, [0, 0, 0, 0], [1, 1, RING, self.WIDTH], [1, 1, 1, 1])
-            dealloc(up)
-            self._after_ring_write(p0 + n)
-            return
-        for a in range(0, n, g.chunk):
-            m = min(g.chunk, n - a)
-            nat = torch.zeros(g.chunk, self.WIDTH)
-            nat[:m] = rows[a : a + m].float()
-            srv = nat[g.server_rows(p0 + a)].reshape(g.sp, 1, g.w, self.WIDTH)
-            slab = _upload(self.mesh, srv, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (0, None))
-            ttnn.bringup.update_padded_kv_cache(
-                self.slab.tensor,
-                slab,
-                slot_idx=self.slab.slot,
-                layer_idx=self.slab.row,
-                num_layers=self.slab.layers,
-                kv_actual_global=p0 + a,
-                cluster_axis=SP_AXIS,
-                valid_global=p0 + a + m,
-                tp_axis=self.tp_axis,
-                max_grid=dm_grid(),
-            )
-            dealloc(slab)
+        # the ring = the rows' last <= 192 positions
+        self._free_pending()
+        self.origin = None  # (a loaded prefix: its rows existed before p0)
+        ring = self.ring
+        if self.pin is not None:  # (snapshot128: a loaded prefix brings no pulled-back carry)
+            self.pin.reset()
+        lo, hi = self._ring_span(p0, p0 + n)
+        host = torch.zeros(RING, self.WIDTH)
+        ring.reset()
+        for q in range(lo, hi, 32):
+            m = max(0, min(32, p0 + n - q))
+            host[q % RING : q % RING + m] = rows[q - p0 : q - p0 + m].float()
+            j = (q // 32) % ring.BLOCKS
+            ring.pos[j], ring.vend[j] = q, q + m
+        up = _upload(self.mesh, host.view(1, 1, RING, self.WIDTH), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+        slice_write(up, ring.t, [0, 0, 0, 0], [1, 1, RING, self.WIDTH], [1, 1, 1, 1])
+        dealloc(up)
+        self._after_ring_write(p0 + n)
 
     def to_host(self, length: int) -> torch.Tensor:
         """Natural-order rows of positions [0, ceil32(length)) as host bf16 [ceil32(length), 512] (WINDOW_KV_KEEP=ring |
         none: the ring's rows, zeros at every position it does not hold)."""
-        g = self.geo
-        if self.ring is not None:
-            return self._ring_natural(0, -(-length // 32) * 32)
-        shards = self.slab.host_rows()
-        blocks = self.rows // g.stripe
-        stacked = torch.stack([s.view(blocks, g.stripe, self.WIDTH) for s in shards], dim=1)  # [blocks, N, stripe]
-        nat = stacked.reshape(blocks * g.n * g.stripe, self.WIDTH)
-        return nat[: -(-length // 32) * 32].to(torch.bfloat16)
+        return self._ring_natural(0, -(-length // 32) * 32)
 
     def ring_host(self, length: int, window: int = WINDOW) -> torch.Tensor:
         """The reference's window_kv state: the ring [window, 512], slot p % window = position p of the last window
         positions before ``length`` (zeros elsewhere)."""
         ring = torch.zeros(window, self.WIDTH)
-        if length and self.ring is not None:  # (WINDOW_KV_KEEP=ring | none: from the ring alone)
+        if length:  # (from the ring alone)
             p0 = max(0, length - window)
             ring[torch.arange(p0, length) % window] = self._ring_natural(p0, length).float()
-        elif length:
-            nat = self.to_host(length).float()
-            pos = torch.arange(max(0, length - window), length)
-            ring[pos % window] = nat[pos]
         return ring
 
     def load_ring(self, ring: torch.Tensor, length: int, window: int = WINDOW) -> None:
@@ -1615,19 +1419,17 @@ class TtWindowCache:
             dealloc(self.rtail)
         self.rtail = None
         self._free_pending()
-        if self.ring is not None:  # WINDOW_KV_KEEP=ring | none (P.32): its own ring, or the model's left to it
-            if self.ring_owned:
-                self.ring.free()
-            elif self.ring.writer is self:
-                self.ring.reset()
-            self.history, self.origin = False, None
-            if self.snap is not None:  # (snapshot128, P.42: the own snapshot; never the engine's)
-                self.snap.free()
-                self.snap_cap = None
-            if self.pin is not None:
-                self.pin.free()
-            return
-        self.slab.free()
+        # its own ring, or the model's left to it (the decoder tail's none)
+        if self.ring_owned:
+            self.ring.free()
+        elif self.ring.writer is self:
+            self.ring.reset()
+        self.history, self.origin = False, None
+        if self.snap is not None:  # (snapshot128, P.42: the own snapshot; never the engine's)
+            self.snap.free()
+            self.snap_cap = None
+        if self.pin is not None:
+            self.pin.free()
 
 
 class TtWindowAttention:
@@ -1650,7 +1452,7 @@ class TtWindowAttention:
         self.h_l, self.g_l = self.heads // g.tp, self.groups // g.tp
         # ATTN_SP32_PROJ=on (P.9): the projections on the chip's own query rows with every head / group (module
         # docstring); built on ROPE_IMPL=on's stock rope path (off there: the path before P.9)
-        self.sp32 = settings.get("ATTN_SP32_PROJ") == "on" and rope.stock
+        self.sp32 = rope.stock  # (ATTN_SP32_PROJ=on, its only value since CU.1)
         if self.sp32:
             self.h_l, self.g_l = self.heads, self.groups
         # OWN_ROWS=on (P.23, tt/model.py sets it): attn_out stays the chip's own rows [1, 1, S/(SP TP), H] (the
@@ -1666,20 +1468,14 @@ class TtWindowAttention:
         # NORM_GEMM_DTYPE=on (P.21, tt/model.py): q_resid arrives as wq_b's bfloat8_b input with the scale folded in
         self.q_prescaled = False
         assert self.heads % 32 == 0, f"sparse_sdpa needs a multiple of 32 heads per chip ({self.heads} after reshard)"
-        self.o_sum = settings.get("ATTN_O_SUM")
-        self.fold = settings.get("GLUE_FOLD") == "on"  # P.19: window-path glue (_table)
-        # ATTN_GLUE=on (P.15): q through nlp_create_q_heads_split, its tail interleaved by a PairPerm matmul after the
-        # bf16 cast, so the window layers too read the table in its stored (interleaved) order; the output
-        # de-interleaved by PairPerm on the bf16 sdpa output, kept bf16 (the inverse rope writes bf16, wo_a's input
-        # rows permuted at load to [nope | re | ro]: no re-interleave), nlp_concat_heads after wo_a
+        self.o_sum = "gather_add"  # (ATTN_O_SUM, its only value since CU.1)
+        self.fold = True  # P.19: window-path glue (_table) (GLUE_FOLD=on, its only value since CU.1)
+        # ATTN_GLUE=on / ROPE_IMPL=on (P.15 / P.17; their only values since CU.1): q / output through the rope chain
+        # (tt/rope.rope_chain), every weight in checkpoint order, the table read as stored (interleaved)
         self.glue = glue()
-        # ROPE_IMPL=on (P.17): q / output through one stock rotary op each (tt/rope.rope_stock), every weight in
-        # checkpoint order, the table read as stored (interleaved)
         self.stock = rope.stock
-        if self.glue:
-            assert self.stock or rope.pairs is not None, "ATTN_GLUE=on: the RopeTable was built without its PairPerm"
-            self.pairs = rope.pairs
-            self.INTERLEAVED = True  # the table as stored (no per-chunk transform of the window rows)
+        assert self.glue and self.stock
+        self.INTERLEAVED = True  # the table as stored (no per-chunk transform of the window rows)
         # WINDOW_KV_FORMAT=bfp8_blocks (DS41-150): the window region as bfloat8_b blocks, rows as stored
         self.win8 = tables.blocks_on  # (P.31: the tables' path, WINDOW_KV_FORMAT but where a chip owns < 128 rows)
         assert not self.win8 or self.INTERLEAVED, "WINDOW_KV_FORMAT=bfp8_blocks reads the rows as stored (ATTN_GLUE=on)"
@@ -1697,7 +1493,7 @@ class TtWindowAttention:
                 device=mesh,
                 memory_config=DRAM,
             )
-        perm = torch.arange(self.d) if self.stock else deinterleave_perm(self.d, self.rd)
+        perm = torch.arange(self.d)  # (ROPE_IMPL=on: checkpoint order)
         # wq_b [heads * 512, q_lora] -> each head's rope rows de-interleaved -> [q_lora, heads * 512], columns split
         # over TP (chip c: heads [c H/TP, (c+1) H/TP)); bf16 exact (e4m3 x 2^k)
         self._wqb_perm = perm
@@ -1706,10 +1502,9 @@ class TtWindowAttention:
         # DENSE_WEIGHTS (P.13): bf16 (exact fp8 values) or bfloat8_b (the checkpoint's 8-bit width)
         self.wq_b_dtype = dense_dtype(wq_b_t, "attn.wq_b")
         self._wqb_out_spec = _ShapeOf(self.wq_b_shape)  # (host_alloc.mm_out reads .shape)
-        # WQB_BANK (QB.1): the interleaved copy (wq_b, today's) and / or the G = 1 per-bank copy (wq_b_bank, its layout
-        # wqb_layout at the load's rows a chip); WQB_BANK_COPIES=selected (shipped): only WQB_BANK's, both: both
+        # WQB_BANK (QB.1, load-time since CU.1): the interleaved copy (wq_b) or the G = 1 per-bank copy (wq_b_bank, its
+        # layout wqb_layout at the load's rows a chip)
         self.wq_b = self.wq_b_bank = self.wqb_layout = None
-        self.wqb_src = None  # (tt/model.py: a zero-argument re-read of the checkpoint's wq_b, wqb_ensure)
         # MB.QB (rule 15): the bank path only where this box's rows a chip have a swept layout (wqb_bank_ok); else the
         # interleaved copy whatever WQB_BANK says
         self.wqb_bank_ok = wqb_bank_ok(mesh, self.wq_b_shape, self.geo.q_rows, self.sp32)
@@ -1728,10 +1523,8 @@ class TtWindowAttention:
         self.wo_a_shape = tuple(int(v) for v in wo_a_t.shape)  # (the logical [1, G, K, N], whichever copy is loaded)
         self.wo_a_dtype = dense_dtype(wo_a_t, "attn.wo_a")
         self._woa_out_spec = _ShapeOf(self.wo_a_shape)  # (host_alloc.mm_out reads .shape)
-        # WOA_BANK (WA.3): the interleaved copy (wo_a, today's) and / or the per-bank copy (wo_a_bank, its layout
-        # woa_layout); WOA_BANK_COPIES=selected (shipped): only WOA_BANK's, both: both (the A/B, tests; OV-77)
-        self.wo_a = self.wo_a_bank = self.woa_layout = None
-        self.woa_src = None  # (tt/model.py: a zero-argument re-read of the checkpoint's wo_a, woa_ensure)
+        # WOA_BANK=on (WA.3): the per-bank copy (wo_a_bank, its layout woa_layout); the only copy since CU.1
+        self.wo_a_bank = self.woa_layout = None
         for kind in woa_load_kinds():
             self._woa_attach(kind, wo_a_t)
         # wo_b [H, groups * rank] -> [groups * rank, H], K (the chip's groups) split over TP
@@ -1777,39 +1570,14 @@ class TtWindowAttention:
                 out.append(k)
         return tuple(out)
 
-    def wqb_has(self, kind: str) -> bool:
-        return (self.wq_b if kind == "interleaved" else self.wq_b_bank) is not None
-
-    def wqb_ensure(self, kinds) -> dict:
-        """Tests / the A/B only (WQB_BANK_COPIES): upload the copies of ``kinds`` this load lacks, re-read from the
-        checkpoint (``wqb_src``). Returns {kind: host + upload seconds}."""
-        out = {}
-        for kind in self._wqb_kinds(kinds):
-            if self.wqb_has(kind):
-                continue
-            assert self.wqb_src is not None, "wqb_ensure: no checkpoint re-read (wqb_src) on this attention"
-            t0 = time.perf_counter()
-            self._wqb_attach(kind, self._wqb_host(self.wqb_src()))
-            out[kind] = time.perf_counter() - t0
-        return out
-
-    def wqb_drop(self, kind: str) -> None:
-        """Tests only: free one copy (a held model put back to its load's copies)."""
-        if kind == "interleaved" and self.wq_b is not None:
-            ttnn.deallocate(self.wq_b)
-            self.wq_b = None
-        elif kind == "bank" and self.wq_b_bank is not None:
-            ttnn.deallocate(self.wq_b_bank)
-            self.wq_b_bank = self.wqb_layout = None
-
     def _wqb_mm(self, xq: ttnn.Tensor, dtype, memory_config, out=None) -> ttnn.Tensor:
         """xq [1, 1, rows, q_lora] @ wq_b -> [1, 1, rows, N] ``dtype``: WQB_BANK=on the G = 1 bank call (QB.1), off
         today's mm.linear. ``out``: written in place (HOST_ALLOC)."""
         if settings.get("WQB_BANK") == "on" and self.wqb_bank_ok:
             if self.wq_b_bank is None:
                 raise RuntimeError(
-                    "WQB_BANK=on but this load holds no bank copy of wq_b (loaded with WQB_BANK=off and "
-                    "WQB_BANK_COPIES=selected): load with WQB_BANK=on or WQB_BANK_COPIES=both"
+                    "WQB_BANK=on but this load holds no bank copy of wq_b (loaded with WQB_BANK=off): WQB_BANK is "
+                    "load-time"
                 )
             rows = int(xq.shape[-2])
             if rows != self.geo.q_rows:
@@ -1831,8 +1599,8 @@ class TtWindowAttention:
             )
         if self.wq_b is None:
             raise RuntimeError(
-                "WQB_BANK=off but this load holds no interleaved copy of wq_b (loaded with WQB_BANK=on and "
-                "WQB_BANK_COPIES=selected): load with WQB_BANK=off or WQB_BANK_COPIES=both"
+                "WQB_BANK=off but this load holds no interleaved copy of wq_b (loaded with WQB_BANK=on): WQB_BANK is "
+                "load-time"
             )
         return mm.linear(
             xq,
@@ -1857,12 +1625,8 @@ class TtWindowAttention:
         return wo_a.transpose(1, 2).unsqueeze(0).contiguous()
 
     def _woa_attach(self, kind: str, wo_a_t: torch.Tensor) -> None:
-        """Upload one wo_a copy: "interleaved" (today's: DRAM interleaved, groups split over TP unless sp32) or "bank"
-        (WOA_BANK=on: grouped_matmul_ttnn/bank.py's WIDTH_SHARDED per-bank copy, replicated: needs ATTN_SP32_PROJ)."""
-        if kind == "interleaved":
-            dims = None if self.sp32 else (None, 1)
-            self.wo_a = _upload(self.mesh, wo_a_t, self.wo_a_dtype, ttnn.TILE_LAYOUT, dims)
-            return
+        """Upload the wo_a copy: "bank" (WOA_BANK=on: grouped_matmul_ttnn/bank.py's WIDTH_SHARDED per-bank copy,
+        replicated: needs ATTN_SP32_PROJ; CU.1 removed the interleaved copy)."""
         assert kind == "bank", kind
         if not self.sp32:
             raise RuntimeError("WOA_BANK=on needs ATTN_SP32_PROJ=on (every wo_a group on every chip, replicated)")
@@ -1870,31 +1634,6 @@ class TtWindowAttention:
         # (bank.upload: the plain host TILE conversion, then the sharded placement: today's bfp8 bytes, DS41-392)
         self.wo_a_bank = gmm_bank.upload(wo_a_t, lay, self.mesh, self.wo_a_dtype)
         self.woa_layout = lay
-
-    def woa_has(self, kind: str) -> bool:
-        return (self.wo_a if kind == "interleaved" else self.wo_a_bank) is not None
-
-    def woa_ensure(self, kinds) -> dict:
-        """Tests / the A/B only (WOA_BANK_COPIES, OV-77): upload the copies of ``kinds`` this load lacks, re-read from
-        the checkpoint (``woa_src``). Returns {kind: host + upload seconds}."""
-        out = {}
-        for kind in kinds:
-            if self.woa_has(kind):
-                continue
-            assert self.woa_src is not None, "woa_ensure: no checkpoint re-read (woa_src) on this attention"
-            t0 = time.perf_counter()
-            self._woa_attach(kind, self._woa_host(self.woa_src()))
-            out[kind] = time.perf_counter() - t0
-        return out
-
-    def woa_drop(self, kind: str) -> None:
-        """Tests only: free one copy (a held model put back to its load's copies)."""
-        if kind == "interleaved" and self.wo_a is not None:
-            ttnn.deallocate(self.wo_a)
-            self.wo_a = None
-        elif kind == "bank" and self.wo_a_bank is not None:
-            ttnn.deallocate(self.wo_a_bank)
-            self.wo_a_bank = self.woa_layout = None
 
     # ------------------------------------------------------------------ parts
     def _reshard(self, t, in_dim, out_dim):
@@ -1971,7 +1710,6 @@ class TtWindowAttention:
         carry rows packed (``carry``). The same records as ``_window_rows`` (gap bytes aside, DS41-144). Does not
         consume ``kv``."""
         g, tables = self.geo, self.tables
-        prepared = settings.get("CKV_BFP4_PREPARED") == "on"
         full = kv
         if g.tp > 1 and kv.shape[-2] == g.q_rows:  # ATTN_SP32=on (P.10): the chip's own rows -> the SP row's block
             full = ccl.all_gather(kv, 2, TP_AXIS, site="attn.kv_tp")  # [1, 1, W, 512] bf16
@@ -1988,7 +1726,6 @@ class TtWindowAttention:
             dtype=ttnn.bfloat8_b,
             blocks=True,
             memory_config=DRAM,
-            prepared=prepared,
             compact=True,
             max_grid=dm_grid(),
         )
@@ -1999,43 +1736,8 @@ class TtWindowAttention:
         c, nb = WINDOW // 32, gat.shape[-2]
         slice_write(gat, blocks, [0, 0, c, 0], [1, 1, c + nb, WINDOW_BLOCK_BYTES], [1, 1, 1, 1])
         tail = cache.carry_blocks(start)
-        owner = cache.carry_owner(start) if tail is None and tables.carry_local() is not None else None
         if tail is not None:
             slice_write(tail, blocks, [0, 0, 0, 0], [1, 1, c, WINDOW_BLOCK_BYTES], [1, 1, 1, 1])
-        elif owner is not None and ccl.fabric():
-            # the carry from the served cache, packed before its gather: every chip packs the same local rows (the
-            # owner's are the carry), the 4 blocks gathered over the mesh, the owner's kept (``carry``'s bf16 path)
-            q, loc = owner
-            rm16 = ttnn.ROW_MAJOR_LAYOUT
-            sl = cache.slab.slice_rows(  # (HOST_ALLOC=on, P.15: into a load-time output)
-                loc,
-                loc + WINDOW,
-                host_alloc.out(self.mesh, "attn.carry_rows", [1, 1, WINDOW, 512], ttnn.bfloat16, rm16),
-            )
-            tl = ttnn.to_layout(sl, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(sl))
-            dealloc(sl)
-            ttnn.bringup.ckv_bfp4(
-                tl,
-                tables.carry_local(),
-                0,
-                dtype=ttnn.bfloat8_b,
-                blocks=True,
-                memory_config=DRAM,
-                prepared=prepared,
-                compact=True,
-                max_grid=dm_grid(),
-            )
-            dealloc(tl)
-            every = tables.gather_carry()
-            mo = host_alloc.out(self.mesh, "attn.carry_mine", [1, 1, c, WINDOW_BLOCK_BYTES], ttnn.uint8, rm16)
-            lo, hi = [0, 0, q * c, 0], [1, 1, (q + 1) * c, WINDOW_BLOCK_BYTES]
-            if mo is None:
-                mine = ttnn.slice(every, lo, hi, memory_config=DRAM, sub_core_grids=sub_cores(every))
-            else:  # (HOST_ALLOC=on, P.15: the owner's 4 blocks into a load-time output)
-                ttnn.slice(every, lo, hi, memory_config=DRAM, output_tensor=mo, sub_core_grids=sub_cores(every))
-                mine = mo
-            slice_write(mine, blocks, [0, 0, 0, 0], [1, 1, c, WINDOW_BLOCK_BYTES], [1, 1, 1, 1])
-            dealloc(mine)
         else:
             carry = cache.carry(start)
             ct = ttnn.to_layout(carry, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(carry))
@@ -2048,7 +1750,6 @@ class TtWindowAttention:
                 dtype=ttnn.bfloat8_b,
                 blocks=True,
                 memory_config=DRAM,
-                prepared=prepared,
                 compact=True,
                 max_grid=dm_grid(),
             )
@@ -2068,7 +1769,6 @@ class TtWindowAttention:
         on the owner chip alone when the owner is the last chip (every chunk-aligned start: the previous chunk's last
         stripe), else gathered over the mesh (``carry``). Does not consume ``kv``."""
         g, tables = self.geo, self.tables
-        prepared = settings.get("CKV_BFP4_PREPARED") == "on"
         own = kv
         if g.tp > 1 and kv.shape[-2] != g.q_rows:  # (ATTN_SP32=off: the SP row's block, TP-replicated)
             own = ttnn.mesh_partition(kv, dim=2, cluster_axis=TP_AXIS, memory_config=DRAM)
@@ -2122,7 +1822,7 @@ class TtWindowAttention:
                 orm = ttnn.untilize_with_unpadding(
                     om, output_tensor_end=end_ix, memory_config=DRAM, sub_core_grids=cache.ring.cores
                 )
-            if bf and tables.send is not None and settings.get("ATTN_FUSE") == "on":
+            if bf and tables.send is not None:  # (ATTN_FUSE=on, its only value since CU.1)
                 fused = (orm, cache.write_own(orm, start, end, defer=True))
             else:
                 cache.write_own(orm, start, end)
@@ -2141,7 +1841,6 @@ class TtWindowAttention:
                 dtype=ttnn.bfloat8_b,
                 blocks=True,
                 memory_config=DRAM,
-                prepared=prepared,
                 compact=True,
                 max_grid=dm_grid(),
             )
@@ -2152,28 +1851,13 @@ class TtWindowAttention:
         # 3. chip 0's carry: the kept tail, or the served rows packed into it (start 0: no carry is read)
         ct = None
         if cache.rtail_end != start and start > 0 and not cache.carry_masked(start):  # (P.30: a masked carry unread)
-            owner = cache.carry_owner(start)
-            if owner is not None and owner[0] == g.n - 1:
-                loc = owner[1]
-                rm16 = ttnn.ROW_MAJOR_LAYOUT
-                sl = cache.slab.slice_rows(  # (HOST_ALLOC=on, P.15: into a load-time output)
-                    loc,
-                    loc + WINDOW,
-                    host_alloc.out(self.mesh, "attn.carry_rows", [1, 1, WINDOW, 512], ttnn.bfloat16, rm16),
-                )
-                if bf:  # (bf16_tiles: the rows into the kept tail as they are)
-                    self._put_rows(sl, cache.rtail, 0)
-                else:
-                    ct = ttnn.to_layout(sl, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(sl))
-                dealloc(sl)
+            carry = cache.carry(start)
+            if bf:
+                self._put_rows(carry, cache.rtail, 0)
             else:
-                carry = cache.carry(start)
-                if bf:
-                    self._put_rows(carry, cache.rtail, 0)
-                else:
-                    ct = ttnn.to_layout(carry, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(carry))
-                if carry is not tables.zero_carry:
-                    dealloc(carry)
+                ct = ttnn.to_layout(carry, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(carry))
+            if carry is not tables.zero_carry:
+                dealloc(carry)
         if ct is not None:
             ttnn.bringup.ckv_bfp4(
                 ct,
@@ -2182,7 +1866,6 @@ class TtWindowAttention:
                 dtype=ttnn.bfloat8_b,
                 blocks=True,
                 memory_config=DRAM,
-                prepared=prepared,
                 compact=True,
                 max_grid=dm_grid(),
             )
@@ -2208,7 +1891,6 @@ class TtWindowAttention:
         rounded to nearest even onto the bfloat8_b grid. ``prefix`` (LOWBIT_HOST=on, P.12): the carry's TILE rows,
         written first in the same call ([carry | chunk] at row0 0), the fork's compact program (no per-core runtime
         args; row0 is always 0 here, so one prepared program)."""
-        prepared = settings.get("CKV_BFP4_PREPARED") == "on"  # P.7: the program built once, row0 patched
         extra = dict(prefix=prefix, compact=True) if prefix is not None else {}
         ttnn.bringup.ckv_bfp4(
             rows_tile,
@@ -2217,7 +1899,6 @@ class TtWindowAttention:
             dtype=ttnn.bfloat8_b,
             blocks=True,
             memory_config=DRAM,
-            prepared=prepared,
             **extra,
             max_grid=dm_grid(),
         )
@@ -2237,69 +1918,8 @@ class TtWindowAttention:
         carry, kv_rm = self._window_rows(kv, start, end, cache)
         table = ttnn.concat([carry, kv_rm], dim=2, memory_config=DRAM, sub_core_grids=sub_cores())
         self._release_window(carry, kv_rm, cache, start, end)
-        if self.INTERLEAVED:
-            return table
-        # the rope tail [interleaved pairs] -> [even | odd] (q's order): ROW_MAJOR transpose, exact
-        rows, half, r0 = table.shape[2], self.rd // 2, self.d - self.rd
-        tail = ttnn.slice(
-            table, [0, 0, 0, r0], [1, 1, rows, self.d], memory_config=DRAM, sub_core_grids=sub_cores(table)
-        )
-        tt = ttnn.transpose(
-            ttnn.reshape(tail, [1, rows, half, 2], sub_core_grids=sub_cores(tail)), -2, -1, memory_config=DRAM
-        )
-        dealloc(tail)
-        nope = ttnn.slice(table, [0, 0, 0, 0], [1, 1, rows, r0], memory_config=DRAM, sub_core_grids=sub_cores(table))
-        dealloc(table)
-        out = ttnn.concat(
-            [nope, ttnn.reshape(tt, [1, 1, rows, self.rd], sub_core_grids=sub_cores(tt))],
-            dim=-1,
-            memory_config=DRAM,
-            sub_core_grids=sub_cores(),
-        )
-        dealloc(nope)
-        dealloc(tt)
-        return out
-
-    def _q_heads(self, q_resid: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
-        """q_resid -> scaled, roped q of the chip's heads [1, H/TP, S/SP, 512] fp32 (rope tail [even | odd])."""
-        rows = q_resid.shape[-2]
-        xq = gemm_input(q_resid)  # GEMM_INPUTS (FIX.7)
-        qf = self._wqb_mm(xq, ttnn.float32, DRAM)
-        if xq is not q_resid:
-            dealloc(xq)
-        q4 = ttnn.transpose(
-            ttnn.reshape(qf, [1, rows, self.h_l, self.d], sub_core_grids=sub_cores(qf)), 1, 2, memory_config=DRAM
-        )
-        dealloc(qf)
-        qr = rope_heads(q4, cos, sin, interleave=self.INTERLEAVED)  # the table's order
-        dealloc(q4)
-        qs = ttnn.multiply(qr, self.scale, dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores(qr))
-        dealloc(qr)
-        return qs
-
-    def _q_glue(self, q_resid: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
-        """ATTN_GLUE=on: q_resid -> scaled, roped q of the chip's heads [1, H/TP, S/SP, 512] bf16, the rope tail
-        interleaved (the table's stored order). The values of ``_q_heads`` + the bf16 cast, bit for bit: the heads
-        split by nlp_create_q_heads_split (a data move), RoPE on the [.., 64] tail only, the scale's multiply writing
-        bf16 (= ttnn.typecast's RNE), the interleave a PairPerm matmul on the bf16 tail."""
-        xq = gemm_input(q_resid)  # GEMM_INPUTS (FIX.7)
-        qf = self._wqb_mm(xq, ttnn.float32, DRAM)
-        if xq is not q_resid:
-            dealloc(xq)
-        qn, qr = q_heads_split(qf, num_heads=self.h_l, split_head_dim=self.d - self.rd, memory_config=DRAM)
-        dealloc(qf)
-        rot = rope_heads(qr, cos, sin)  # [re | ro] fp32
-        dealloc(qr)
-        tb = ttnn.multiply(rot, self.scale, dtype=ttnn.bfloat16, memory_config=DRAM, sub_core_grids=sub_cores(rot))
-        dealloc(rot)
-        nb = ttnn.multiply(qn, self.scale, dtype=ttnn.bfloat16, memory_config=DRAM, sub_core_grids=sub_cores(qn))
-        dealloc(qn)
-        ti = self.pairs(tb, self.pairs.to_inter)
-        dealloc(tb)
-        q = ttnn.concat([nb, ti], dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
-        dealloc(nb)
-        dealloc(ti)
-        return q
+        assert self.INTERLEAVED  # (ATTN_GLUE=on: the table as stored; the [even | odd] transform went in CU.1)
+        return table
 
     def _q_proj(self, q_resid: ttnn.Tensor) -> ttnn.Tensor:
         """ROPE_IMPL=on (P.17): q_resid -> wq_b's bf16 output [1, 1, rows, H/TP 512] (every head of a chip's rows under
@@ -2334,66 +1954,29 @@ class TtWindowAttention:
             dealloc(xq)
         return qb
 
-    def _q_stock(self, q_resid: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
-        """ROPE_IMPL=on (P.17): q_resid -> scaled, roped q of the chip's heads [1, H/TP, S/SP, 512] bf16, checkpoint
-        (interleaved) order: wq_b (``_q_proj``), the heads split by nlp_create_q_heads_split, ONE stock rotary op on
-        the [.., 64] tails with the nope prepended (tt/rope.rope_stock)."""
-        qb = self._q_proj(q_resid)
-        qn, qr = q_heads_split(qb, num_heads=self.h_l, split_head_dim=self.d - self.rd, memory_config=DRAM)
-        dealloc(qb)
-        q = rope_stock(
-            qr, cos, sin, self.rope.trans, prefix=qn, site=self.rope_sites[0], mesh=self.mesh
-        )  # (FORK_OUT_BUFFERS)
-        dealloc(qr)
-        dealloc(qn)
-        return q
-
     def _q(self, q_resid: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
         """q_resid -> scaled, roped q heads [1, H, S/(SP TP), 512] bf16 ROW_MAJOR (after the reshard)."""
-        if self.sp32:  # ATTN_SP32_PROJ=on (P.9): the chip's own rows, every head: no reshard
-            xr = q_resid
-            # (ATTN_SP32=on, P.10: q_resid is already the chip's own rows)
-            if self.geo.tp > 1 and q_resid.shape[-2] != self.geo.q_rows:
-                xr = ttnn.mesh_partition(q_resid, dim=2, cluster_axis=TP_AXIS, memory_config=DRAM)
-            if rope_chains():
-                # ROPE_CHAINS=on (P.22): ONE fork call reads each head straight from wq_b's output (tile columns
-                # 16 h .. 16 h + 15), ropes its tail and writes sparse_sdpa's ROW_MAJOR q (no split, no untilize)
-                qb = self._q_proj(xr)
-                if xr is not q_resid:
-                    dealloc(xr)
-                q_rm = rope_chain(
-                    qb,
-                    cos,
-                    sin,
-                    self.rope.trans,
-                    self.d - self.rd,
-                    input_heads=self.h_l,
-                    output_layout=ttnn.ROW_MAJOR_LAYOUT,
-                )
-                dealloc(qb)
-                return q_rm
-            qb = self._q_stock(xr, cos, sin)
-            if xr is not q_resid:
-                dealloc(xr)
-            q_rm = to_rm(qb, memory_config=DRAM)
-            dealloc(qb)
-            return q_rm
-        if self.glue:
-            qb = self._q_stock(q_resid, cos, sin) if self.stock else self._q_glue(q_resid, cos, sin)
-            qa = self._reshard(qb, in_dim=1, out_dim=2)
-            if qa is not qb:
-                dealloc(qb)
-            q_rm = to_rm(qa, memory_config=DRAM)
-            dealloc(qa)
-            return q_rm
-        qs = self._q_heads(q_resid, cos, sin)
-        qb = ttnn.typecast(qs, ttnn.bfloat16, memory_config=DRAM, sub_core_grids=sub_cores_tiled(qs))
-        dealloc(qs)
-        qa = self._reshard(qb, in_dim=1, out_dim=2)
-        if qa is not qb:
-            dealloc(qb)
-        q_rm = to_rm(qa, memory_config=DRAM)
-        dealloc(qa)
+        # ATTN_SP32_PROJ=on (P.9): the chip's own rows, every head: no reshard (ATTN_SP32=on, P.10: q_resid is already
+        # the chip's own rows). ROPE_CHAINS=on (P.22): ONE fork call reads each head straight from wq_b's output (tile
+        # columns 16 h .. 16 h + 15), ropes its tail and writes sparse_sdpa's ROW_MAJOR q (no split, no untilize).
+        # CU.1 removed the other paths (ROPE_CHAINS / ATTN_SP32_PROJ / ATTN_GLUE / ROPE_IMPL off).
+        assert self.sp32
+        xr = q_resid
+        if self.geo.tp > 1 and q_resid.shape[-2] != self.geo.q_rows:
+            xr = ttnn.mesh_partition(q_resid, dim=2, cluster_axis=TP_AXIS, memory_config=DRAM)
+        qb = self._q_proj(xr)
+        if xr is not q_resid:
+            dealloc(xr)
+        q_rm = rope_chain(
+            qb,
+            cos,
+            sin,
+            self.rope.trans,
+            self.d - self.rd,
+            input_heads=self.h_l,
+            output_layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        dealloc(qb)
         return q_rm
 
     def _sdpa(self, q_rm, table, index, window=None):
@@ -2471,92 +2054,23 @@ class TtWindowAttention:
     def _out(self, o_rm: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
         """sparse_sdpa output [1, H, S/(SP TP), 512] bf16 ROW_MAJOR -> attn_out [1, 1, S/SP, H/TP] (fp32; bf16 under
         ATTN_GLUE=on with CCL_IMPL=fabric_bf16)."""
-        if self.sp32 and rope_chains():
-            # ROPE_CHAINS=on (P.22): ONE fork call reads sparse_sdpa's ROW_MAJOR output, applies the inverse rope and
-            # writes wo_a's input: the heads of a wo_a group side by side, in its GEMM dtype (bfloat8_b packed as
-            # ttnn.typecast packs it; no to_layout, nlp_concat_heads or typecast)
-            rows = o_rm.shape[2]
-            odt = gemm_dtype()
-            out = host_alloc.out(self.mesh, "attn.oa", [1, self.g_l, rows, self.hpg * self.d], odt)  # (HOST_ALLOC)
-            oa = rope_chain(
-                o_rm,
-                cos,
-                sin,
-                self.rope.trans_inv,
-                self.d - self.rd,
-                out=out,
-                output_dtype=odt,
-                group_heads=self.hpg,
-            )
-            return self._out_wo(oa, rows)
-        ot = ttnn.to_layout(o_rm, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(o_rm))
-        if self.sp32:  # ATTN_SP32_PROJ=on (P.9): every head of the chip's rows stays here
-            oq = rope_stock(
-                ot, cos, sin, self.rope.trans_inv, site=self.rope_sites[1], mesh=self.mesh
-            )  # (FORK_OUT_BUFFERS)
-            dealloc(ot)
-            return self._out_proj(oq, oq.shape[2])
-        oh = self._reshard(ot, in_dim=2, out_dim=1)  # [1, H/TP, S/SP, 512]
-        if oh is not ot:
-            dealloc(ot)
-        if self.stock:  # ROPE_IMPL=on (P.17): the inverse rope on the bf16 tail in place, one stock op
-            oq = rope_stock(oh, cos, sin, self.rope.trans_inv)
-            dealloc(oh)
-            return self._out_proj(oq, oq.shape[2])
-        if self.glue:
-            return self._out_glue(oh, cos, sin)
-        of = ttnn.typecast(oh, ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores_tiled(oh))
-        dealloc(oh)
-        return self._out_heads(of, cos, sin)
-
-    def _out_glue(self, oh: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
-        """ATTN_GLUE=on: the bf16 attention output of the chip's heads [1, H/TP, S/SP, 512] (consumed) -> attn_out.
-        Only the [.., 64] rope tail leaves bf16: de-interleaved by a PairPerm matmul writing fp32 (exact), inverse
-        RoPE in fp32 whose last ops write bf16 in [re | ro] order, which wo_a's permuted rows read."""
-        b, h, rows, width = oh.shape
-        r0 = width - self.rd
-        nope = ttnn.slice(oh, [0, 0, 0, 0], [b, h, rows, r0], memory_config=DRAM, sub_core_grids=sub_cores(oh))
-        tail = ttnn.slice(oh, [0, 0, 0, r0], [b, h, rows, width], memory_config=DRAM, sub_core_grids=sub_cores(oh))
-        dealloc(oh)
-        if self.INTERLEAVED:
-            tf = self.pairs(tail, self.pairs.to_de, dtype=ttnn.float32)
-        else:
-            tf = ttnn.typecast(tail, ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores_tiled(tail))
-        dealloc(tail)
-        tr = rope_heads(tf, cos, sin, inverse=True, dtype=ttnn.bfloat16)
-        dealloc(tf)
-        oq = ttnn.concat([nope, tr], dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
-        dealloc(nope)
-        dealloc(tr)
-        return self._out_proj(oq, rows)
-
-    def _out_heads(self, of: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
-        """attention output of the chip's heads [1, H/TP, S/SP, 512] fp32 (rope tail [even | odd]; consumed) ->
-        attn_out [1, 1, S/SP, H/TP] fp32."""
-        rows = of.shape[2]
-        if self.INTERLEAVED:  # the table's (and so the output's) tail is interleaved: [even | odd] for the rope
-            od = deinterleave_tail(of, self.rd // 2)
-            dealloc(of)
-            of = od
-        ou = rope_heads(of, cos, sin, inverse=True, interleave=True)  # the reference's order again
-        dealloc(of)
-        oq = cast(ou, ttnn.bfloat16)
-        dealloc(ou)
-        return self._out_proj(oq, rows)
-
-    def _out_proj(self, oq: ttnn.Tensor, rows: int) -> ttnn.Tensor:
-        """The bf16 output heads [1, H/TP, S/SP, 512] (consumed) -> grouped wo_a -> bf16 -> wo_b -> the
-        sum over TP: attn_out [1, 1, S/SP, H/TP] (fp32; bf16 under ATTN_GLUE=on with CCL_IMPL=fabric_bf16)."""
-        # heads of one wo_a group side by side: [G/TP, hpg, S/SP, 512] -> [1, G/TP, S/SP, hpg * 512]
-        og = concat_heads(  # (P1.4: the stock op; a gather-hide region: slices + concat on its grid)
-            ttnn.reshape(oq, [self.g_l, self.hpg, rows, self.d], sub_core_grids=sub_cores(oq)), memory_config=DRAM
+        assert self.sp32
+        # ROPE_CHAINS=on (P.22): ONE fork call reads sparse_sdpa's ROW_MAJOR output, applies the inverse rope and
+        # writes wo_a's input: the heads of a wo_a group side by side, in its GEMM dtype (bfloat8_b packed as
+        # ttnn.typecast packs it; no to_layout, nlp_concat_heads or typecast)
+        rows = o_rm.shape[2]
+        odt = gemm_dtype()
+        out = host_alloc.out(self.mesh, "attn.oa", [1, self.g_l, rows, self.hpg * self.d], odt)  # (HOST_ALLOC)
+        oa = rope_chain(
+            o_rm,
+            cos,
+            sin,
+            self.rope.trans_inv,
+            self.d - self.rd,
+            out=out,
+            output_dtype=odt,
+            group_heads=self.hpg,
         )
-        dealloc(oq)
-        og = ttnn.reshape(og, [1, self.g_l, rows, self.hpg * self.d], sub_core_grids=sub_cores(og))
-        # GEMM_INPUTS (FIX.7): wo_a reads bfloat8_b, the reference's fp8 q-dq of the attention output before wo_a
-        oa = gemm_input(og, host_alloc.out(self.mesh, "attn.oa", og.shape, gemm_dtype()))  # (HOST_ALLOC, P.15)
-        if oa is not og:
-            dealloc(og)
         return self._out_wo(oa, rows)
 
     def _out_wo(self, oa: ttnn.Tensor, rows: int) -> ttnn.Tensor:
@@ -2567,105 +2081,35 @@ class TtWindowAttention:
         ydt = gemm_dtype() if (self.glue and bf16_activations()) else ttnn.float32
         grid = max_grid()
         bw, depth, rt = mm.gmm_knobs(oa.shape, self.wo_a_shape)  # (PB.MM256: GMM256 under MM_TUNED256=on)
-        roof = settings.get("ATTN_ROOFLINE") and gmm_supported(
-            tuple(oa.shape), self.wo_a_shape, oa.dtype, self.wo_a_dtype, ydt, self.mesh, grid, bw
+        # WOA_BANK=on (WA.3; its only value since CU.1, with ATTN_ROOFLINE=True and WOA_BANK_ONE_GROUP=True): the
+        # per-bank copy, every core reading only its own DRAM bank; today's block_w / rt (the same K order:
+        # bit-identical), the bank path's depth / w_inflight / x_ahead (mm.WOA_BANK_KNOBS). P1.4 (ATTN_GLUE=on): wo_a
+        # writes [1, 1, S/SP, G/TP rank] itself (concat_out: the tiles nlp_concat_heads would write)
+        if not gmm_supported(tuple(oa.shape), self.wo_a_shape, oa.dtype, self.wo_a_dtype, ydt, self.mesh, grid, bw):
+            raise RuntimeError(f"WOA_BANK=on needs ATTN_ROOFLINE's grouped_matmul at {tuple(oa.shape)}")
+        out = host_alloc.concat_out(self.mesh, "attn.wo_a", oa, self._woa_out_spec, ydt)
+        bd, wi, xa = mm.woa_bank_knobs(oa.shape)
+        y = ttnn.bringup.grouped_matmul(
+            oa,
+            self.wo_a_bank,
+            w_layout=self.woa_layout,
+            dtype=ydt,
+            compute_kernel_config=self.ckc,
+            output_tensor=out,
+            max_grid=grid,
+            block_w=bw,
+            depth=bd,
+            rt=rt,
+            w_inflight=wi,
+            x_ahead=xa,
+            one_group=True,
+            concat_out=True,
         )
-        # P1.4 (ATTN_GLUE=on, grouped_matmul): wo_a writes [1, 1, S/SP, G/TP rank] itself (concat_out: the tiles
-        # nlp_concat_heads would write; the retired fork's grid cap is no longer needed, and no stock op without a
-        # grid runs inside a gather-hide region, DS41-382)
-        cat = bool(self.glue and (roof or settings.get("WOA_BANK") == "on"))
-        if cat:
-            out = host_alloc.concat_out(self.mesh, "attn.wo_a", oa, self._woa_out_spec, ydt)
-        else:
-            out = host_alloc.mm_out(self.mesh, "attn.wo_a", oa, self._woa_out_spec, ydt)
-        if settings.get("WOA_BANK") == "on":
-            # WOA_BANK=on (WA.3): the per-bank copy, every core reading only its own DRAM bank; today's block_w / rt
-            # (the same K order: bit-identical), the bank path's depth / w_inflight / x_ahead (mm.WOA_BANK_KNOBS)
-            if self.wo_a_bank is None:
-                raise RuntimeError(
-                    "WOA_BANK=on but this load holds no bank copy of wo_a (loaded with WOA_BANK=off and "
-                    "WOA_BANK_COPIES=selected): load with WOA_BANK=on or WOA_BANK_COPIES=both"
-                )
-            if not roof:
-                raise RuntimeError(f"WOA_BANK=on needs ATTN_ROOFLINE's grouped_matmul at {tuple(oa.shape)}")
-            bd, wi, xa = mm.woa_bank_knobs(oa.shape)
-            y = ttnn.bringup.grouped_matmul(
-                oa,
-                self.wo_a_bank,
-                w_layout=self.woa_layout,
-                dtype=ydt,
-                compute_kernel_config=self.ckc,
-                output_tensor=out,
-                max_grid=grid,
-                block_w=bw,
-                depth=bd,
-                rt=rt,
-                w_inflight=wi,
-                x_ahead=xa,
-                one_group=bool(settings.get("WOA_BANK_ONE_GROUP")),
-                concat_out=cat,
-            )
-        elif self.wo_a is None:
-            raise RuntimeError(
-                "WOA_BANK=off but this load holds no interleaved copy of wo_a (loaded with WOA_BANK=on and "
-                "WOA_BANK_COPIES=selected): load with WOA_BANK=off or WOA_BANK_COPIES=both"
-            )
-        elif roof:
-            # ATTN_ROOFLINE (P.81): one grid row a group, each core its own weight columns (ttnn.bringup.grouped_matmul)
-            y = ttnn.bringup.grouped_matmul(
-                oa,
-                self.wo_a,
-                dtype=ydt,
-                compute_kernel_config=self.ckc,
-                output_tensor=out,
-                max_grid=grid,
-                block_w=bw,
-                depth=depth,
-                rt=rt,
-                concat_out=cat,
-            )
-        else:
-            y = mm.matmul(
-                oa,
-                self.wo_a,
-                site="attn.wo_a",
-                dtype=ydt,
-                compute_kernel_config=self.ckc,
-                memory_config=DRAM,
-                out=out,
-            )
         dealloc(oa)
         # [1, G/TP, S/SP, rank] -> [1, 1, S/SP, G/TP * rank] (the chip's K range of wo_b, group-major)
-        if cat:  # (P1.4: wo_a wrote the concatenated [1, 1, S/SP, G/TP rank])
-            yq = gemm_input(y)
-            if yq is not y:
-                dealloc(y)
-        elif self.glue:
-            # ATTN_GLUE=on: nlp_concat_heads (a data move) in place of G/TP slices + concat, on the bf16 cast
-            yb = gemm_input(y)
-            if yb is not y:
-                dealloc(y)
-            yq = concat_heads(yb, memory_config=DRAM)  # (P1.4: the stock op; a region: slices + concat on its grid)
-            dealloc(yb)
-        else:
-            parts = [
-                ttnn.slice(
-                    y, [0, k, 0, 0], [1, k + 1, rows, self.rank], memory_config=DRAM, sub_core_grids=sub_cores(y)
-                )
-                for k in range(self.g_l)
-            ]
+        yq = gemm_input(y)  # (P1.4: wo_a wrote the concatenated [1, 1, S/SP, G/TP rank])
+        if yq is not y:
             dealloc(y)
-            yt = (
-                ttnn.concat(parts, dim=-1, memory_config=DRAM, sub_core_grids=sub_cores(parts))
-                if len(parts) > 1
-                else parts[0]
-            )
-            if len(parts) > 1:
-                for t in parts:
-                    dealloc(t)
-            yq = gemm_input(yt)
-            if yq is not yt:
-                dealloc(yt)
         if self.sp32:
             # ATTN_SP32_PROJ=on (P.9): the whole sum over K here: wo_b writes the GPU code's bf16 output of the chip's
             # rows [1, 1, S/(SP TP), H]; ONE all_to_all over TP (split H, concat rows) -> [1, 1, S/SP, H/TP]

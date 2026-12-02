@@ -28,7 +28,6 @@ from .ccl import dealloc
 from .common import DRAM, cast
 from .cores import max_grid, nonmm_grid, sub_cores, sub_cores_tiled
 from .layout import HC
-from .settings import settings
 
 MIX_MODES = ("fused", "addcmul")
 
@@ -48,11 +47,11 @@ class TtHcResidual:
 
     def __init__(self, n: int = HC, mode: str | None = None):
         self.n = n
-        self.mode = mode or settings.get("RESIDUAL_MIX")
+        self.mode = mode or "fused"  # (RESIDUAL_MIX: addcmul removed as a model switch in CU.1)
         assert self.mode in MIX_MODES, (self.mode, MIX_MODES)
         # GLUE_FOLD=on (P.19): mhc_post reads post / comb from the packed mixes (post_col=n, comb_col=2n: no slices)
         # and its stats pass takes a bf16 y as is (no typecast to fp32)
-        self.fold = settings.get("GLUE_FOLD") == "on"
+        self.fold = True  # (GLUE_FOLD=on, its only value since CU.1)
         # FORK_OUT_BUFFERS=on (P.16, tt/host_alloc.reserve_forks): fused()'s stats row / partials scratch sites
         self.out_sites = (None, None)
         # LEAN_PY=on (P.66, tt/host_alloc.reserve_forks): _collapse's stats row, which nothing reads on that path, into

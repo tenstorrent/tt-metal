@@ -59,8 +59,8 @@ _FORCE: list = [None]  # (warm-up) "all": every phase a region (est off, MIN_HIS
 
 
 def at() -> str:
-    """SINGLE_GATHER_AT (call-time): where a single chunk's engine begins (layer0 | engram)."""
-    return str(settings.get("SINGLE_GATHER_AT"))
+    """SINGLE_GATHER_AT: where a single chunk's engine begins (engram, its only value since CU.1, GS.1)."""
+    return "engram"
 
 
 def on() -> bool:
@@ -156,10 +156,10 @@ class SingleEngine:
         self.packs = list(self.srcs)  # (reader order: not packed yet)
         self.drained: set = set()
         self.all = _FORCE[0] == "all"
-        self.skip = (not self.all) and str(settings.get("GATHER_ENGINE_SKIP")) == "est"
+        self.skip = not self.all  # (GATHER_ENGINE_SKIP=est)
         self.cover = float(settings.get("SINGLE_GATHER_COVER_MS")) * self.chunk / 8192.0
-        self.idle_on = settings.get("SINGLE_GATHER_IDLE") == "on"
-        self.stall = settings.get("GATHER_ENGINE_STALL") == "compute"
+        self.idle_on = True  # (SINGLE_GATHER_IDLE=on, its only value since CU.1)
+        self.stall = True  # (GATHER_ENGINE_STALL=compute)
         self._pack(self.srcs[0])  # (the first source before the first region: its pieces walk from the start)
         LAST_PLAN.clear()
         LAST_PLAN.update(
@@ -314,7 +314,7 @@ def begin(model, start: int) -> bool:
     if not use(start, model.chunk) or not history_gather.bfp4_on():
         return False
     mesh = model.mesh
-    if Split.of(mesh) is None or str(settings.get("GATHER_ENGINE_PLACE")) != "col11":
+    if Split.of(mesh) is None:  # (GATHER_ENGINE_PLACE=col11, its only value since CU.1)
         return False  # (no free gather column on this box: the serial path)
     st = model.state
     if st is None or model.tail_of is not None:

@@ -48,8 +48,9 @@ def gemm_input(x: ttnn.Tensor, out: ttnn.Tensor | None = None) -> ttnn.Tensor:
 
 
 def bf16_activations() -> bool:
-    """Setting BF16_ACTIVATIONS (P.20): the activations DeepSeek's GPU code keeps in bf16 are bf16 on the device."""
-    return settings.get("BF16_ACTIVATIONS") == "on"
+    """BF16_ACTIVATIONS (P.20): the activations DeepSeek's GPU code keeps in bf16 are bf16 on the device (the only
+    path since CU.1, which removed the switch and its fp32 side)."""
+    return True
 
 
 def stream_dtype() -> ttnn.DataType:
@@ -65,19 +66,16 @@ def act_dtype() -> ttnn.DataType:
 def attn_sp32() -> bool:
     """Setting ATTN_SP32 (P.10, option A): the attention input steps (attn_norm, q_a, kv, compressor, indexer gates)
     on the chip's own S/(SP TP) rows with whole hidden rows. Built on ATTN_SP32_PROJ=on, ROPE_IMPL=on and
-    NORM_IMPL=on (the stock rope, the fork norm); off whenever one of them is off."""
-    need = ("ATTN_SP32", "ATTN_SP32_PROJ", "ROPE_IMPL", "NORM_IMPL")
-    return all(settings.get(k) == "on" for k in need)
+    NORM_IMPL=on (the stock rope, the fork norm). The only path since CU.1 (the switches removed)."""
+    return True
 
 
 def own_rows() -> bool:
     """Setting OWN_ROWS (P.23): the residual / mHC streams on each chip's own S/(SP TP) rows with the whole hidden
     [1, 1, S/(SP TP), 4 x H]. Built on ATTN_SP32 (the attention on those rows), MHC_FUSED and GLUE_FOLD (the fused mHC
-    programs) and the block MoE with its fused head (MoEOptions residual 'owners'); off whenever one of them is off."""
-    if settings.get("OWN_ROWS") != "on" or not attn_sp32():
-        return False
-    need = (("MHC_FUSED", "on"), ("GLUE_FOLD", "on"))  # (the MoE is always the block with its fused head, CL.1)
-    return all(settings.get(k) == v for k, v in need)
+    programs) and the block MoE with its fused head (MoEOptions residual 'owners'). The only path since CU.1 (the
+    switches removed)."""
+    return True
 
 
 def cols_to_rows(mesh, t: ttnn.Tensor) -> ttnn.Tensor:
@@ -198,9 +196,7 @@ def tp_sum(mesh, t: ttnn.Tensor, how: str | None = None, exact: bool = False, fp
     tp = mesh.shape[TP_AXIS]
     if tp == 1:
         return ttnn.clone(t, memory_config=DRAM)
-    how = how or settings.get("HC_TP_SUM")
-    if how == "all_reduce":
-        return ttnn.all_reduce(t, cluster_axis=TP_AXIS, memory_config=DRAM)
+    assert how in (None, "gather_add"), how  # (HC_TP_SUM=all_reduce removed in CU.1)
     return ccl.tp_sum(mesh, t, exact=exact, fp32=fp32)
 
 

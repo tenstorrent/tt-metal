@@ -76,19 +76,13 @@ CONFIG_ORDER = ("0_window_kv", "1_compress_kv_r2", "2_index_k_r2", "3_compress_k
 
 def served_configs(cfg, layer_ids: list[int], keep: str | None = None) -> list[dict]:
     """The table configs of these served model layers (engine index k = position in ``layer_ids``), table order.
-    ``keep`` (WINDOW_KV_KEEP; None: the setting): full = 0_window_kv of every position; snapshot128 (P.42) = the
+    ``keep`` (WINDOW_KV_KEEP; None: the setting): snapshot128 (P.42) = the
     128-row snapshot (``snapshot``: tensor_type Snapshot, ``seq`` 128); ring | none (P.32) = no 0_window_kv (the slot's
     window rows are its state's ring). Each config's ``alloc``: the layers its tensor holds slabs for (REINDEX_SERVE=
     alias: the KV sources only; ``of`` maps an alias layer to its source)."""
     keep = keep or window_keep()
     out = []
-    if keep == "full":
-        out.append(
-            dict(
-                name=CONFIG_ORDER[0], kind="window_kv", ratio=1, width=cfg.head_dim, dedup=True, layers=list(layer_ids)
-            )
-        )
-    elif keep == "snapshot128":
+    if keep == "snapshot128":  # (CU.1 removed full, 0_window_kv of every position)
         out.append(
             dict(
                 name=CONFIG_ORDER[0],

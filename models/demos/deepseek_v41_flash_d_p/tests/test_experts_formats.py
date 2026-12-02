@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""P.27: every EXPERTS_IMPL value (bfp4, bfp8, bfp4_mse, bfp8_down4) on the shipped MoE path (MOE_IMPL=block on the
+"""P.27: every EXPERTS_IMPL value (bfp4, bfp8, bfp4_mse; bfp8_down4 removed in CU.1) on the shipped MoE path (MOE_IMPL=block on the
 Galaxy torus) - the all-device model with layer 0 only, chunk 0 of the s10240 golden (start 0), its layer-0 output vs
 the golden's (rel = ||d|| / ||golden||, testing/ladder.rel; PCC). Not a gate: evidence that each format builds and runs
 through the block (bfp8 and bfp8_down4 were refused there before P.27) and how far each lands, one model per value (a
@@ -26,7 +26,7 @@ from models.demos.common.bringup.testing.harness import begin_chunk, spec
 from models.demos.common.bringup.testing.ladder import rel
 
 S = spec()
-IMPLS = ["bfp4", "bfp8", "bfp4_mse", "bfp8_down4"]
+IMPLS = ["bfp4", "bfp8", "bfp4_mse"]
 _OUT: dict = {}
 
 

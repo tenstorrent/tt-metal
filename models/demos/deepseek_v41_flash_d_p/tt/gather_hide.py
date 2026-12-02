@@ -368,9 +368,8 @@ ENGINE_COVER_SCORE_MS_M = 4.0
 
 
 def plan_flags() -> str:
-    """GATHER_PLAN's letters ("" = the plan before GH.1)."""
-    v = str(settings.get("GATHER_PLAN"))
-    return GATHER_PLAN_ON if v == "on" else ("" if v == "off" else v)
+    """GATHER_PLAN's letters (GATHER_PLAN=on, its only value since CU.1, GH.1)."""
+    return GATHER_PLAN_ON
 
 
 def _balance(items: list, slots: list, chunk: int) -> dict:
@@ -1058,7 +1057,7 @@ class Hide:
         # GZ.1 (GATHER_ENGINE_ORDER): consumer = K(s), H(s), T(s) a source, each its own deadline slot (the keys
         # drained before the score, the history and tails before sparse_sdpa); source = GE.1's H(s), K(s), T(s), H and
         # K in one slot drained before the score
-        cons = str(settings.get("GATHER_ENGINE_ORDER")) == "consumer"
+        cons = True  # (GATHER_ENGINE_ORDER=consumer, its only value since CU.1)
         per = 3 if cons else 2
         if per * len(srcs) > gather_engine.NSLOT:
             return
@@ -1131,21 +1130,17 @@ class Hide:
         self.e_kmask = sum(1 << b_ for b_ in self.e_kbit.values())
         self.e_packs = [s for s in srcs if s in self.e_hbit]  # (in reader order: the first packed before region 1)
         self.e_drained, self.e_tsent = set(), set()  # (drained: GZ.1 deadline indices into e_dl)
-        self.e_look = str(settings.get("GATHER_ENGINE_LOOKAHEAD")) == "on"  # GZ.1 (OV-108)
-        self.e_score = str(settings.get("GATHER_ENGINE_SCORE")) == "on"  # GZ.1
-        self.e_kearly = str(settings.get("GATHER_ENGINE_KEYS_EARLY")) == "on" and bool(self.e_kbit)  # GZ.1
-        self.e_backoff = {
-            "none": (),
-            "dec": ("dec",),
-            "topk": ("topk",),
-            "dec+topk": ("dec", "topk"),
-        }[str(settings.get("GATHER_ENGINE_BACKOFF"))]
+        # GZ.1 (OV-108): GATHER_ENGINE_LOOKAHEAD / _SCORE / _KEYS_EARLY on, _BACKOFF none (their only values since CU.1)
+        self.e_look = True
+        self.e_score = True
+        self.e_kearly = bool(self.e_kbit)
+        self.e_backoff = ()
         # GATHER_ENGINE_SKIP=est: a region is launched only while the host's simulation of the walk (each piece's
         # estimate, in table order, up to the first piece not ready: ``_e_sim_left``) has work left; each launch takes
         # its region's estimated cover off it (a tails region with its tails always); what the estimate misses is
         # drained at the deadline
-        self.e_skip = str(settings.get("GATHER_ENGINE_SKIP")) == "est"
-        self.e_merge = str(settings.get("GATHER_ENGINE_MERGE")) == "on"  # GR.1
+        self.e_skip = True  # (GATHER_ENGINE_SKIP=est, its only value since CU.1)
+        self.e_merge = True  # GR.1 (GATHER_ENGINE_MERGE=on, its only value since CU.1)
         self.e_open = None  # GR.1: a region held open for the one that follows back to back (``_e_region``)
         self.e_cover = {"attn": ENGINE_COVER_ATTN_MS, "topk": ENGINE_COVER_TOPK_MS, "tails": ENGINE_COVER_TAILS_MS}
         hmax = max(int(st) for g in self.groups.values() for st in g.starts)
@@ -1265,11 +1260,11 @@ class Hide:
         log = []
         t_load = time.perf_counter()
         mesh.load_sub_device_manager(self.split.mgr)
-        if settings.get("GATHER_ENGINE_STALL") == "compute":
-            # GE.1 (DS41-440): a host write / read / event inside the region (ENGRAM_ASYNC's worker uploads a later
-            # engram layer's rows at any time) waits for the compute sub-device only, not for the engine's walk (by
-            # default it waits for every sub-device: the whole queue then waited 5-8 ms for the walk's ready work)
-            mesh.set_sub_device_stall_group([ttnn.SubDeviceId(0)])
+        # GE.1 (DS41-440; GATHER_ENGINE_STALL=compute, its only value since CU.1): a host write / read / event inside
+        # the region (ENGRAM_ASYNC's worker uploads a later engram layer's rows at any time) waits for the compute
+        # sub-device only, not for the engine's walk (by default it waits for every sub-device: the whole queue then
+        # waited 5-8 ms for the walk's ready work)
+        mesh.set_sub_device_stall_group([ttnn.SubDeviceId(0)])
         gather_engine._host("load", t_load)
         held = False
         try:

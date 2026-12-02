@@ -87,7 +87,7 @@ class TtDistributedRmsNorm:
         # names it; None = the op allocates)
         self.site = None
         self._stats_widths: dict = {}
-        self.impl = settings.get("NORM_IMPL")  # P.18: on = ttnn.bringup.rms_norm, off = the fp32 SFPU composition
+        self.impl = "on"  # P.18: ttnn.bringup.rms_norm (NORM_IMPL: the fp32 SFPU composition, off, removed in CU.1)
         # the fork's normal settings: HiFi4 (its default), fp32 DEST (the statistic; FP32_ACC needed), exact SFPU
         self.ckc = ttnn.init_device_compute_kernel_config(
             mesh.arch(),

@@ -7,14 +7,12 @@ load from the setting, ``set_mode`` switches it in a loaded model (in-process A/
 
 from __future__ import annotations
 
-from .settings import settings
-
 ON = [True]
 
 
 def configure() -> None:
     """Model load: the setting's value."""
-    ON[0] = settings.get("LEAN_PY") == "on"
+    ON[0] = True  # (LEAN_PY=on, its only value since CU.1; tests may still set_mode)
 
 
 def set_mode(mode: str) -> None:

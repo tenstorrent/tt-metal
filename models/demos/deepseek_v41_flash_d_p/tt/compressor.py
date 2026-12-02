@@ -74,23 +74,7 @@ from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS, attn_compute_config, bf16_activations, cast, tp_sum
 from .cores import dm_grid, from_torch, max_grid, slice_write, sub_cores, sub_cores_tiled, to_rm, to_tile
 from .norm import TtDistributedRmsNorm
-from .rope import (
-    GluedStarts,
-    LaneStarts,
-    PairPerm,
-    RowsMemo,
-    deinterleave_perm,
-    glue,
-    glued_slices,
-    indexer_glue,
-    lane_slices,
-    pair_table,
-    rope_deinterleaved,
-    rope_deinterleaved_bf16,
-    rope_stock,
-    rot_mats,
-    stock,
-)
+from .rope import GluedStarts, RowsMemo, glued_slices, indexer_glue, pair_table, rope_stock, rot_mats
 from .served import CacheSlab, alloc_served
 from .settings import settings
 
@@ -123,19 +107,13 @@ class CompressRope:
         rot = rope_table(freqs.float(), torch.arange(j) * ratio)  # complex64 [J, R/2]
         self.mesh, self.rows_max, self.half, self.ratio = mesh, j, freqs.numel(), ratio
         assert self.half % 32 == 0, f"rope half width {self.half} is not a tile multiple"
-        self.stock = stock()  # ROPE_IMPL=on (P.17): [J, R] bf16 pair tables for tt/rope.rope_stock
-        if self.stock:
-            c2, s2 = pair_table(rot)
-            self.width = 2 * self.half
-            self.cos = _upload(mesh, c2.reshape(1, 1, j, self.width), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
-            self.sin = _upload(mesh, s2.reshape(1, 1, j, self.width), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
-            self.trans, _ = rot_mats(mesh)
-            self.pairs = None
-        else:
-            self.width = self.half
-            self.cos = _upload(mesh, rot.real.float().reshape(1, 1, j, self.half), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
-            self.sin = _upload(mesh, rot.imag.float().reshape(1, 1, j, self.half), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
-            self.pairs = PairPerm(mesh, self.half) if glue() else None  # ATTN_GLUE=on (P.15)
+        self.stock = True  # ROPE_IMPL=on (P.17): [J, R] bf16 pair tables for tt/rope.rope_stock (the only path, CU.1)
+        c2, s2 = pair_table(rot)
+        self.width = 2 * self.half
+        self.cos = _upload(mesh, c2.reshape(1, 1, j, self.width), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+        self.sin = _upload(mesh, s2.reshape(1, 1, j, self.width), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+        self.trans, _ = rot_mats(mesh)
+        self.pairs = None
         self.memo = RowsMemo(indexer_glue())  # INDEXER_GLUE=on (P.16): once per (g0, n) for every source layer
 
     def free(self, *ts) -> None:
@@ -151,38 +129,26 @@ class CompressRope:
         from .page_copy import dyn
 
         if (
-            dyn("rows") and not isinstance(g0, (GluedStarts, LaneStarts)) and n % (32 * sp) == 0
+            dyn("rows") and not isinstance(g0, GluedStarts) and n % (32 * sp) == 0
         ):  # PB.7C / MB.2: one start is one glued piece (the slice's start would key a program on the position)
             g0 = GluedStarts(((int(g0), int(n)),))
         glued = isinstance(g0, GluedStarts)  # PB.7B: the glued chunk's pieces (tt/packed_glued.py)
-        packed = isinstance(g0, LaneStarts)  # PB.3A: each lane its own first group (tt/packed_onecall.py)
         if glued:
             assert g0.rows == n and n % (32 * sp) == 0 and all(s + k <= self.rows_max for s, k in g0), (g0, n)
-        elif packed:
-            lr = n // len(g0)
-            assert lr * len(g0) == n and n % (32 * sp) == 0 and max(g0) + lr <= self.rows_max, (g0, n, self.rows_max)
         else:
             assert n % (32 * sp) == 0 and g0 + n <= self.rows_max, (g0, n, sp, self.rows_max)
         out = []
-        fast = packed and settings.get("PACKED_HOST_FAST") == "on"  # PB.3K: each chip its rows (tt/lane_rows.py)
-        if glued and dyn("rows"):  # PB.7C: the glued pieces as runtime values
-            fast = True
+        fast = glued and dyn("rows")  # PB.7C: the glued pieces as runtime values (each chip its rows)
         rows = None
-        if fast and glued:  # NC.7: cos and sin in ONE native program (the same pieces; tt/lane_rows.py)
+        if fast:  # NC.7: cos and sin in ONE native program (the same pieces; tt/lane_rows.py)
             from .lane_rows import glued_rows_many
 
             rows = glued_rows_many([self.cos, self.sin], g0, n)
         for ti, t in enumerate((self.cos, self.sin)):
-            if fast and glued:
+            if fast:
                 sl = rows[ti]
-            elif fast:
-                from .lane_rows import lane_rows
-
-                sl = lane_rows(t, g0, n)
             elif glued:
                 sl = glued_slices(t, g0, self.width)
-            elif packed:
-                sl = lane_slices(t, g0, lr, self.width)
             else:
                 sl = ttnn.slice(
                     t, [0, 0, g0, 0], [1, 1, g0 + n, self.width], memory_config=DRAM, sub_core_grids=sub_cores(t)
@@ -241,8 +207,7 @@ def ckv_records(mesh, rows_rm: ttnn.Tensor) -> ttnn.Tensor:
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape(shape[:-1] + [BFP4_ROW_BYTES]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, mesh, DRAM
     )
-    prepared = settings.get("CKV_BFP4_PREPARED") == "on"
-    ttnn.bringup.ckv_bfp4(tile, out, 0, memory_config=DRAM, prepared=prepared, compact=True, max_grid=max_grid())
+    ttnn.bringup.ckv_bfp4(tile, out, 0, memory_config=DRAM, compact=True, max_grid=max_grid())
     if tile is not rows_rm:
         dealloc(tile)
     return out
@@ -329,7 +294,7 @@ def cast_core_limit(mesh) -> int:
     """The most cores the stock per_token_cast_to_fp8 (one core a 32-row block, picked by the op) may run on. P1.6d
     (agent rule 18, owner 2026-12-01: only matmuls are capped): a non-matmul op, so the whole grid; CORE_CAPS=op:
     MAX_WORKER_CORES (the limit before P1.6d)."""
-    if settings.get("CORE_CAPS") == "op" or cores.in_region():  # (a gather-hide region: its compute sub-device)
+    if cores.in_region():  # (a gather-hide region: its compute sub-device; CORE_CAPS=op removed in CU.1)
         return cores.max_worker_cores(mesh)
     g = mesh.compute_with_storage_grid_size()
     return g.x * g.y
@@ -465,10 +430,7 @@ class AttnTable:
         replicated; not consumed) as row records; ``rounded``: also return their bf16 values (TILE, the caller frees).
         """
         assert self.bfp4 and g0 + rows_tile.shape[-2] <= self.hist, (self.bfp4, g0, rows_tile.shape, self.hist)
-        prepared = settings.get("CKV_BFP4_PREPARED") == "on"  # (P.7: the program built once, row0 patched)
-        return ttnn.bringup.ckv_bfp4(
-            rows_tile, self.buf, g0, rounded=rounded, memory_config=DRAM, prepared=prepared, max_grid=dm_grid()
-        )
+        return ttnn.bringup.ckv_bfp4(rows_tile, self.buf, g0, rounded=rounded, memory_config=DRAM, max_grid=dm_grid())
 
     def put_records(self, records: ttnn.Tensor, g0: int) -> None:
         """CKV_FORMAT=bfp4_rows, CKV_PACK_BEFORE_GATHER=on (P.11): history rows [g0, g0 + n) from gathered row
@@ -732,20 +694,17 @@ class TtServedRows:
         wr = g.w // r  # compressed rows a chunk writes on each chip
         c, q = divmod(start, g.chunk)
         row0 = c * wr  # the chips' common local row of W block c (a tile row: wr % 32 == 0, TtIndexer asserts it)
-        prepared = settings.get("CKV_BFP4_PREPARED") == "on"  # (P.7: built once a shape, the first page patched)
         from_bf16 = settings.get("INDEX_K_SERVED_FROM") == "bf16"
         tile = ttnn.to_layout(slab, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(slab))
         k8 = None
         if q == 0:  # every SP row's rows are its own W block c: in place at row0 on every chip
-            ttnn.bringup.bfp_round(tile, out=self.k8, row0=row0, prepared=prepared, max_grid=dm_grid())
+            ttnn.bringup.bfp_round(tile, out=self.k8, row0=row0, max_grid=dm_grid())
             if not from_bf16:
                 k8 = self._k8_rows(row0, row0 + wr)
         else:  # the region rounds the chunk's rows into k8 itself
             if not from_bf16:  # the chunk's rows in the server's order, rounded as the region rounds them (per row)
-                k8 = ttnn.bringup.bfp_round(
-                    tile, ttnn.bfloat8_b, memory_config=DRAM, prepared=prepared, max_grid=dm_grid()
-                )
-            self._region(slab, start, end, c, q, prepared)
+                k8 = ttnn.bringup.bfp_round(tile, ttnn.bfloat8_b, memory_config=DRAM, max_grid=dm_grid())
+            self._region(slab, start, end, c, q)
         if from_bf16:  # P.44: fp8(key), the stock cast of the bf16 key; the tiled rows are a per-chunk transient
             rows8 = fp8_rows_tile(self.mesh, tile)
             if tile is not slab:
@@ -772,7 +731,7 @@ class TtServedRows:
         if t.buffer_address() != self.k8.buffer_address():
             dealloc(t)
 
-    def _region(self, slab: ttnn.Tensor, start: int, end: int, c: int, q: int, prepared: bool) -> None:
+    def _region(self, slab: ttnn.Tensor, start: int, end: int, c: int, q: int) -> None:
         """INDEX_K_COPY=bfp8, start % S != 0: the chunk's rows land in W blocks c and c + 1 of every chip (local rows
         [c W / r, (c + 2) W / r), tile rows on every chip), at a row of its own on the c_start SP row (a ratio-2 start
         at 32 mod 64: 16 rows off a tile). Those rows of ``k8`` read back (bfloat8_b -> bf16 is exact) as a ROW_MAJOR
@@ -793,7 +752,7 @@ class TtServedRows:
         region = CacheSlab(rm, owned=True)  # [1, 1, n, 128] bf16 ROW_MAJOR, interleaved (one slot, one layer)
         self._put_into(region, slab, start - c * g.chunk, end - c * g.chunk)
         tile = ttnn.to_layout(rm, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(rm))
-        ttnn.bringup.bfp_round(tile, out=self.k8, row0=row0, prepared=prepared, max_grid=dm_grid())
+        ttnn.bringup.bfp_round(tile, out=self.k8, row0=row0, max_grid=dm_grid())
         if tile is not rm:
             dealloc(tile)
         region.free()
@@ -1167,14 +1126,12 @@ class TtCompressor:
         # TP) in place of the TP sum; the rest as before. (Pooling 160 rows a chip would give 80 compressed rows on
         # 8x4, not whole tiles, and two 32-way gathers (ckv, k) where this takes one TP gather + the SP gathers.)
         self.full_rows = full_rows
-        self.hd, self.idx, rd = cfg.head_dim, cfg.index_dim, cfg.rope_dim
+        self.hd, self.idx = cfg.head_dim, cfg.index_dim
         assert ratio in (1, 2), ratio
         # ROPE_IMPL=on (P.17): every weight in checkpoint order (the stock rope reads interleaved pairs)
         self.stock = rope.stock
-        if self.stock:
-            perm, permk = torch.arange(self.hd), torch.arange(self.idx)
-        else:
-            perm, permk = deinterleave_perm(self.hd, rd), deinterleave_perm(self.idx, rd)
+        assert self.stock
+        perm, permk = torch.arange(self.hd), torch.arange(self.idx)
         tp = mesh.shape[TP_AXIS]
         self.ckc = attn_compute_config(mesh)  # [wkv | wgate] and wk: ATTN_FIDELITY (P.7)
         blocks = [w["wkv"].float()[perm]] + ([w["wgate"].float()[perm]] if ratio > 1 else [])
@@ -1196,9 +1153,8 @@ class TtCompressor:
         assert torch.equal(wk.bfloat16().float(), wk), "wk must be bf16-exact (as stored)"
         self.wk = _upload(mesh, wk.reshape(1, 1, self.hd, self.idx), ttnn.bfloat16, ttnn.TILE_LAYOUT)
         # ROPE_IMPL=on: k_norm writes the bf16 the stock rope reads (its last multiply's packer rounds once)
-        kdt = ttnn.bfloat16 if self.stock else None
-        self.k_norm = TtDistributedRmsNorm(mesh, w["k_norm"].float()[permk], cfg.eps, split=False, dtype=kdt)
-        self.glue_partial = indexer_glue() and settings.get("HC_TP_SUM") == "gather_add"  # P.16 (tt/ccl.tp_sum)
+        self.k_norm = TtDistributedRmsNorm(mesh, w["k_norm"].float()[permk], cfg.eps, split=False, dtype=ttnn.bfloat16)
+        self.glue_partial = indexer_glue()  # P.16 (tt/ccl.tp_sum)
         self.pool_site = None  # TINY_KERNELS (P.24): pair_pool's load-time output site (tt/host_alloc.reserve_forks)
 
     def _mm(self, a: ttnn.Tensor, b: ttnn.Tensor, dtype=ttnn.float32) -> ttnn.Tensor:
@@ -1207,7 +1163,7 @@ class TtCompressor:
     def _pool(self, p: ttnn.Tensor) -> ttnn.Tensor:
         """[1, 1, R, 2 hd] = [kv | gate] per token -> the pair-pooled latent [1, 1, R / 2, hd] fp32."""
         rows, hd = p.shape[-2], self.hd
-        if settings.get("TINY_KERNELS") == "on" and p.dtype == ttnn.float32 and rows % 64 == 0:
+        if p.dtype == ttnn.float32 and rows % 64 == 0:  # (TINY_KERNELS=on, its only value since CU.1)
             # TINY_KERNELS=on (P.24): ONE fork program, the chain's fp32 steps (a load-time output when reserved)
             out = host_alloc.fork_out(self.mesh, self.pool_site, [1, 1, rows // 2, hd], ttnn.float32)
             return ttnn.bringup.pair_pool(p, output_tensor=out, max_grid=dm_grid())
@@ -1247,8 +1203,8 @@ class TtCompressor:
     def __call__(self, x: ttnn.Tensor, start: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         r = self.ratio
         rows = x.shape[-2]
-        # PB.3A (tt/packed_onecall.py) / PB.7B (tt/packed_glued.py): each lane / glued piece its own start, rope only
-        lanes = isinstance(start, (LaneStarts, GluedStarts))
+        # PB.7B (tt/packed_glued.py): each glued piece its own start, rope only
+        lanes = isinstance(start, GluedStarts)
         assert (lanes or start % 32 == 0) and rows % r == 0, (start, rows, r)
         if self.full_rows:  # ATTN_SP32=on (P.10): the chip's rows' whole sum, gathered over TP (a data move)
             part = self._mm(x, self.proj_w, dtype=ttnn.float32)
@@ -1275,33 +1231,7 @@ class TtCompressor:
         dealloc(pooled)
         n = rows // r
         cos, sin = self.rope.rows(start.scaled(r) if lanes else start // r, n * self.mesh.shape[SP_AXIS])
-        if self.stock:
-            return self._rope_stock(latent, cos, sin)
-        # ATTN_GLUE=on (P.15): the rope's last ops write bf16 and the re-interleave is a PairPerm matmul
-        fold = self.rope.pairs is not None
-        if fold:
-            ckv = rope_deinterleaved_bf16(latent, cos, sin, self.rope.pairs)
-        else:
-            lr = rope_deinterleaved(latent, cos, sin)
-            ckv = cast(lr, ttnn.bfloat16)
-            if ckv is not lr:
-                dealloc(lr)
-        kp = self._mm(latent, self.wk)
-        dealloc(latent)
-        kn = self.k_norm(kp)
-        dealloc(kp)
-        if fold:
-            k = rope_deinterleaved_bf16(kn, cos, sin, self.rope.pairs)
-            dealloc(kn)
-            self.rope.free(cos, sin)
-            return ckv, k
-        kr = rope_deinterleaved(kn, cos, sin)
-        dealloc(kn)
-        self.rope.free(cos, sin)
-        k = cast(kr, ttnn.bfloat16)
-        if k is not kr:
-            dealloc(kr)
-        return ckv, k
+        return self._rope_stock(latent, cos, sin)
 
     def _rope_stock(self, latent: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """ROPE_IMPL=on (P.17): the fp32 latent (consumed) -> (ckv, k) bf16 through tt/rope.rope_stock: ckv = rope of
@@ -1510,14 +1440,12 @@ class TtCompressor:
         n = t.shape[-2]
         tables = self.tables
         masked = tables.mask_local(t, valid)
-        prepared = settings.get("CKV_BFP4_PREPARED") == "on"
         rounded = ttnn.bringup.ckv_bfp4(
             masked,
             tables.packed("rows", n),
             0,
             rounded=True,
             memory_config=DRAM,
-            prepared=prepared,
             compact=True,
             max_grid=dm_grid(),
         )

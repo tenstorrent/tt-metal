@@ -58,12 +58,10 @@ _FROM_TORCH = ttnn.from_torch
 
 
 def _host_impl():
-    """ENGRAM_HOST_IMPL: the module that does the engram host work, numba (tt/engram_bfp8.py) or C++
-    (tt/engram_host_cpp.py); same functions, same bytes (tests/test_engram_host_cpp.py)."""
-    if settings.get("ENGRAM_HOST_IMPL") == "cpp":
-        from . import engram_host_cpp as impl
-    else:
-        from . import engram_bfp8 as impl
+    """The module that does the engram host work: C++ (tt/engram_host_cpp.py; ENGRAM_HOST_IMPL=cpp, its only value
+    since CU.1: P.87 OWNER, no numba on the model's path)."""
+    from . import engram_host_cpp as impl
+
     return impl
 
 
@@ -124,7 +122,7 @@ def resident_bfp8(ck, layer: int, threads: int = 16, block: int = 1 << 20, huge:
         _, (n, d), woff, _ = ck.info(wname)
         _, (_, sd), soff, _ = ck.info(sname)
         width = d // 16 + d
-        buf = _anonymous(n * width, settings.get("ENGRAM_HUGEPAGES") == "on" if huge is None else huge)
+        buf = _anonymous(n * width, False if huge is None else huge)  # (ENGRAM_HUGEPAGES=off: CU.1, FIX.10)
         packed = np.frombuffer(buf, dtype=np.uint8).reshape(n, width)
         fw = os.open(os.path.join(ck.path, ck.weight_map[wname]), os.O_RDONLY)
         fs = os.open(os.path.join(ck.path, ck.weight_map[sname]), os.O_RDONLY)
@@ -190,7 +188,7 @@ def resident_copy(ck, name: str, readers: int = 16, huge: bool | None = None) ->
         if key in _RESIDENT:
             return _RESIDENT[key]
         _, shape, off, nbytes = ck.info(name)
-        buf = _anonymous(nbytes, settings.get("ENGRAM_HUGEPAGES") == "on" if huge is None else huge)
+        buf = _anonymous(nbytes, False if huge is None else huge)  # (ENGRAM_HUGEPAGES=off: CU.1, FIX.10)
         fd = os.open(os.path.join(ck.path, ck.weight_map[name]), os.O_RDONLY)
         try:
             os.posix_fadvise(fd, off, nbytes, os.POSIX_FADV_SEQUENTIAL)
@@ -230,7 +228,7 @@ class TtEngramRows:
         self.vocab = int(hasher.token_map.shape[0])
         self.mode = mode or settings.get("ENGRAM_TABLE")
         self.threads = threads or settings.get("ENGRAM_GATHER_THREADS")
-        self.format = rows_format or settings.get("ENGRAM_ROWS")
+        self.format = rows_format or "bfp8"  # (ENGRAM_ROWS=bfp8, its only switch value since CU.1)
         self.weight, self.scale, self._packed = table.weight, table.scale, None
         self._staged = None  # ENGRAM_ASYNC: the bfp8 staging host tensor (_staging)
         self._staged_tp = {}  # HOST_HIDE=on (P.78): (q, pieces) -> the per-chip staging host tensor(s) (_staging_tp)
@@ -630,7 +628,7 @@ class TtEngramRows:
                 _COPY_TO_DEVICE(h_, d)
             times["upload"] = (time.perf_counter() - t0) * 1e3
             return times
-        if self._packed is not None and settings.get("ENGRAM_HOST_IMPL") == "cpp":
+        if self._packed is not None:
             # ENGRAM_HOST_IMPL=cpp: the whole host job in ONE C++ call (valid prefix, tail check, hash, range check,
             # gather into every chip's share), no torch operation around it: the GIL is taken back once after it and
             # once after the upload (tt/engram_host_cpp.fill_job; the bytes the numba branch below writes)
@@ -693,23 +691,22 @@ class TtEngramRows:
         host, views, outs = self._staging_tp(q, pieces)
         packed = self.packed
         t0b = time.perf_counter()
-        if settings.get("ENGRAM_HOST_IMPL") == "cpp":
-            from .engram_host_cpp import fill_job
+        from .engram_host_cpp import fill_job
 
-            _, t = fill_job(
-                self.hasher,
-                self.layer,
-                tokens,
-                tail,
-                packed,
-                outs,
-                q // pieces,
-                threads or self.threads,
-                valid,
-                want_tail,
-            )
-            times.update(build_wait=(t0b - t0) * 1e3, **t)
-            return host, times
+        _, t = fill_job(
+            self.hasher,
+            self.layer,
+            tokens,
+            tail,
+            packed,
+            outs,
+            q // pieces,
+            threads or self.threads,
+            valid,
+            want_tail,
+        )
+        times.update(build_wait=(t0b - t0) * 1e3, **t)
+        return host, times
         ids = tokens.reshape(-1).long()
         valid = self._valid(ids, valid)
         if valid:
@@ -731,7 +728,7 @@ class TtEngramRows:
         from .engram_bfp8 import tile_bytes
         from .engram_host_cpp import fill_job
 
-        cpp = self._packed is not None and settings.get("ENGRAM_HOST_IMPL") == "cpp"
+        cpp = self._packed is not None  # (ENGRAM_HOST_IMPL=cpp)
         times = {}
         t0 = time.perf_counter()
         n_chips = int(self.mesh.get_num_devices())
@@ -811,13 +808,13 @@ class TtEngramRows:
         from .engram_host_cpp import fill_job
 
         resident = self._packed is not None
-        cpp = resident and settings.get("ENGRAM_HOST_IMPL") == "cpp"
+        cpp = resident  # (ENGRAM_HOST_IMPL=cpp)
         times = {}
         t0 = time.perf_counter()
         n_chips = int(self.mesh.get_num_devices())
         q = chunk // n_chips
         host, views, outs = self._staging_tp(q, p)
-        if cpp and settings.get("ENGRAM_GLUED_ONECALL") == "on":
+        if cpp:  # (ENGRAM_GLUED_ONECALL=on, its only value since CU.1)
             key = (id(outs), "tileptrs")
             hit = self._lane_outs.get(key)
             if hit is None or hit[0] is not outs:  # (every tile row's address, model order: made once a staging)

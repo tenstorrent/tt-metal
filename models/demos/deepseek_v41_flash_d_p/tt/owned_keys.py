@@ -36,7 +36,6 @@ from models.demos.common.bringup.testing import profiler
 
 from . import index_keys
 from .common import DRAM
-from .settings import settings
 
 PIECE_MS = 1.0  # a history piece's planned send time (an attention phase hides ~1.6 ms of gathering, gather_hide)
 FIXED_MS = 0.15  # planning estimate of one send's fixed cost (gather_hide.GATHER_FIXED_MS)
@@ -44,8 +43,8 @@ STATS = {"chunks": 0, "pieces": 0, "flushed": 0, "tails": 0}  # since load (diag
 
 
 def on() -> bool:
-    """PACKED_KEYS_OWNED=on (call-time, bringup/hooks.py batch_call_settings) and the fork's keys_gathered is built."""
-    return settings.get("PACKED_KEYS_OWNED") == "on" and _has_fork()
+    """PACKED_KEYS_OWNED=on (its only value since CU.1) and the fork's keys_gathered is built."""
+    return _has_fork()
 
 
 def _has_fork() -> bool:
