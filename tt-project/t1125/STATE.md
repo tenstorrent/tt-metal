@@ -1,4 +1,4 @@
-# Task 1125 STATE (written 07:50 PST 12-02, end of run 4177; sections below "State at 06:18 PST" are history)
+# Task 1125 STATE (written 07:37 PST 12-02, end of run 4177; sections below "State at 06:18 PST" are history)
 
 ## Order 2483 (user msg 2483, 06:13 PST): the four speed defaults off on the low-step ErosMax file (v1t)
 The four: `MINIMAX_H3_AGMM_MODE=accurate`, `MINIMAX_H3_QKV_MM_FIDELITY=hifi2`, `MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2`,
@@ -11,7 +11,7 @@ All 10 s, 1344x768, exported crf 17 under `/home/smarton/fasth3/private/turbo-sa
 |---|---|---|---|---|
 | v1t | 155 | 3159993419c8 | ErosMax v1t, four ON | ex4i f8 t, e, k; f6 t, e (hedgehog start frame, seed 44) |
 | v1t.b | 165 | 3159993419c8 | ErosMax v1t, four OFF | ex4i f8 e, t; f6 e |
-| v1t.b | 187 (re-planned in place, waiting, place 7 at 07:40 PST) | 3159993419c8 | ErosMax v1t, four OFF | alley f8 e s6; optional ex4i f4 e s44, alley f4 e s6 |
+| v1t.b | 187 (re-planned in place, waiting, place 7 at 07:33 PST) | 3159993419c8 | ErosMax v1t, four OFF | alley f8 e s6; optional ex4i f4 e s44, alley f4 e s6 |
 | m025 | 171 (ended 07:21 PST) | 3159993419c8 | Mystic 0.25 v1tm025, four ON | ex4i f8 e, k, t (not read yet) |
 | v1t.r / v1t.rb | 141 / 168 | 3159993419c8 | 448x256 twins of ComfyUI's run, four ON / OFF | arms c, l, e, n, p (latents only) |
 Arms: e = full attention (H3_SOL_ATTN=0, MINIMAX_H3_LOWRES_STEPS=0), t = tree default, k = the card's two passes.
