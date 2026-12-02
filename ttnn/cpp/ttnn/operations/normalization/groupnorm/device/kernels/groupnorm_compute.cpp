@@ -607,7 +607,7 @@ sfpi_inline void moments_finish_sfpu(const int shift, const int base, const int 
 
 // Pass 1, one x tile (DEST 2) into S (DEST 0) and Q (DEST 1): S += d, Q += d * d, d = x + (-k) (DEST 3). Only the
 // column sums are consumed (sfpu_reduce REDUCE_COL), so each column's 8 vectors accumulate into the row-group-0
-// vector of face FC of its parity; the other rows of S / Q keep DEST's zeros.
+// vector of face FC of its parity; the other rows of S / Q stay zero (fp32_moments_zero_sfpu).
 template <int FC, int PAR>
 sfpi_inline void fp32_moments_group() {
     const sfpi::vFloat nk = sfpi::dst_reg[96 + 8 * FC + PAR];
@@ -627,6 +627,17 @@ sfpi_inline void fp32_moments_sfpu() {
     fp32_moments_group<0, 1>();
     fp32_moments_group<1, 0>();
     fp32_moments_group<1, 1>();
+}
+
+// S and Q (DEST 0 / 1, every row) <- 0 for a window with no reloaded partials. The packer's ZEROACC only clears
+// DstRowValid, which the FPU reads as zero but SFPLOAD ignores: an SFPU accumulator, and sfpu_reduce's read of the
+// rows it never writes, would otherwise start from whatever an earlier window left in this DEST half.
+sfpi_inline void fp32_moments_zero_sfpu() {
+#pragma GCC unroll 8
+    for (int i = 0; i < 32; ++i) {
+        sfpi::dst_reg[i] = 0.0f;
+        sfpi::dst_reg[32 + i] = 0.0f;
+    }
 }
 
 // Pass 2, centred step A on the tile at the SFPU base: d = x + (-k) (-k in the next tile slot), rounded to the
@@ -717,6 +728,9 @@ NOINLINE_BLOCK_OP void moments_rows(
             copy_tile(cb_sumsq_acc, 0, Q_DST);
             cb_pop_front(cb_sum_acc, 1);
             cb_pop_front(cb_sumsq_acc, 1);
+        } else if constexpr (EXACT_MOMENTS) {
+            MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(fp32_moments_zero_sfpu, S_DST, ckernel::VectorMode::None)));
         }
         const uint32_t rows_c = c < w_valid ? rows : 0;
         if constexpr (EXACT_MOMENTS) {
