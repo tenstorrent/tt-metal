@@ -12,7 +12,7 @@ phase. They sit side by side so comparing two is a diff, not a walk through
 two files.
 """
 
-from abc import ABC, abstractmethod
+from typing import ClassVar
 
 # The shared legal-pair table, read only to check this model against and to
 # word a refusal. constraints.py keeps it private and exposes no accessor;
@@ -27,7 +27,6 @@ from .storage import (
     E8M6_MANT_BITS,
     FP32_MANTISSA_BITS,
     SRC_MANT_BITS,
-    SRC_STORAGE_FORMATS,
 )
 from .units import Fpu, Pack, Unpack
 
@@ -47,32 +46,36 @@ _QUASAR_PACK_NARROW = (
 )
 
 
-class ArchGolden(ABC):
+class ArchGolden:
     """One unit per hardware stage, for one architecture.
 
     No SFPU unit yet: nothing here models the SFPU, so the member would be an
     empty class every architecture had to supply.
+
+    The four units are class attributes, so they are annotated rather than
+    declared ``@property @abstractmethod``. That pairing looks stricter and is
+    not: a subclass overriding a property with a plain class attribute leaves
+    ``__abstractmethods__`` empty, so ``ABCMeta`` enforced nothing. The
+    ``__init_subclass__`` below is the check that actually runs.
     """
 
-    @property
-    @abstractmethod
-    def l1(self) -> L1Support:
-        """Which L1 formats this architecture holds, and the checks on them."""
+    #: Which L1 formats this architecture holds, and the checks on them.
+    l1: ClassVar[L1Support]
+    #: L1 -> SrcA/SrcB/SrcS/Dest.
+    unpack: ClassVar[Unpack]
+    #: Src registers -> Dest, and Dest back to a src register.
+    fpu: ClassVar[Fpu]
+    #: Dest -> L1.
+    pack: ClassVar[Pack]
 
-    @property
-    @abstractmethod
-    def unpack(self) -> Unpack:
-        """L1 -> SrcA/SrcB/SrcS/Dest."""
-
-    @property
-    @abstractmethod
-    def fpu(self) -> Fpu:
-        """Src registers -> Dest, and Dest back to a src register."""
-
-    @property
-    @abstractmethod
-    def pack(self) -> Pack:
-        """Dest -> L1."""
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+        missing = [u for u in ("l1", "unpack", "fpu", "pack") if not hasattr(cls, u)]
+        if missing:
+            raise TypeError(
+                f"{cls.__name__} is missing {missing}. An architecture supplies "
+                f"one unit per hardware stage."
+            )
 
 
 # ----------------------------------------------------------------------
@@ -162,6 +165,7 @@ class QuasarArch(ArchGolden):
         # Quasar's packer converts a 32-bit Dest itself, so it reads Dest's own
         # format. Wormhole and Blackhole let the gasket convert first.
         gasket_converts_wide_dest=False,
+        dest_ties_away=False,
     )
 
 
@@ -226,6 +230,8 @@ class WormholeArch(ArchGolden):
         mantissa_split=_WH_BH_MANTISSA_SPLIT,
         multiplier_srcA_bits=_WH_BH_MULTIPLIER_SRCA_BITS,
     )
+    # dest_ties_away is left unset here for the same reason as on the Fpu
+    # above: unset means a write landing on a tie warns rather than guesses.
     pack = Pack(
         _WORMHOLE_L1,
         early_conversion=_WH_BH_EARLY_CONVERSION,
@@ -271,13 +277,13 @@ class BlackholeArch(ArchGolden):
         truncating_outputs=frozenset({DataFormat.Fp8_e4m3}),
         truncating_from_16_bit_dest=frozenset({DataFormat.Float16_b}),
         block_float_via_bfp8=True,
+        dest_ties_away=True,
     )
 
 
 __all__ = [
     "BLOCK_FLOAT_FORMATS",
     "MX_FORMATS",
-    "SRC_STORAGE_FORMATS",
     "ArchGolden",
     "BlackholeArch",
     "QuasarArch",
