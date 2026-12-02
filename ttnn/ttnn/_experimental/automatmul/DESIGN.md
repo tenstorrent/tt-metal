@@ -4429,9 +4429,10 @@ call caches key on every property their programs depend on. Handover with the ex
   - **Bias = add after the matmul,** the activation as the add's post-activation (`act(a W + b)`, ttnn.linear's
     order); with a bias the kernels write interleaved and a sharded result is made after the add. Refused with
     SwiGLU (the bias would have to precede the fold).
-  - **Tiny tiles:** native only where the planner has a tiny-tile plan (M <= 32, one batch); otherwise, and when
-    the planner finds none (8-row tiles need Mt x the widest strip <= 8 tiles), the adapter retiles to 32x32 and runs
-    the same call (nothing ran before the planner's refusal).
+  - **Tiny tiles:** native only where the planner has a tiny-tile plan (M <= 32, one batch). 16x32 tiles otherwise
+    (and when the planner finds no plan) are retiled to 32x32 (to_layout through row-major; nothing ran before the
+    planner's refusal). 8x32 and 32x16 tiles are refused there: ttnn's device untilize returns wrong data for them
+    (§4 IO-4), and a conversion that computes garbage is worse than a refusal.
   - **`last_info()["io"]`** lists the conversions of the weight's last call (`in0: ...`, `out: ...`, `bias: ...`), and
     the L1S conversion route's own copies (`route: ...`), so a test or a user can see which cells ran converted.
   - Before / after (what was refused and is accepted now): bf8 / bf4 / fp32 / row-major / other-tile / DRAM-sharded
@@ -4699,6 +4700,27 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 | Merging kernel-group rectangles (fewer kernel ranges) to cut the replay boundary | ~2.0 k cycles per rectangle per replay: 0.15 us per call in the 10-call contract, nothing in a model's trace unless the dispatcher is the bottleneck; 1D rows' in-replay dispatch (8.2 us) is below every rows plan's period | §2.18 TRC | Not built |
 
 ## 4. Open questions and known gaps
+- **IO-1: native bf8 / bf4 output.** 31 surveyed rows ask a bf8 output; matmul_io packs bf16 and typecasts (one more
+  op; cost in SUPPORT_MATRIX.md "Costs"). Native: the output CB in Bfp8_b and the writers' page size from
+  `tile_size(Bfp8_b, th x 32)` (1088 B at 32 rows; 544 / 272 B at 16 / 8 rows are not 64 B multiples, so DRAM pages
+  are padded: the BANDS / ROWS / GATHER writers' contiguous multi-tile writes must step by the aligned page), and
+  `out_scale` / `out_tile_bytes` in both cost models (`_hw.out_scale`). Probe: the conversion's measured cost at decode
+  against the bytes it saves the next op.
+- **IO-2: fused bias.** 7 rows (gpt-oss). matmul_io adds it after the call (`ttnn.add`, plus the activation).
+  Native: a bias row CB added to Dst before the epilogue (BANDS: after all of K; 2D / 1D: last K block, as tt-metal's
+  `FUSE_BIAS`), priced as one more unpack per output tile.
+- **IO-3: bf8 activations unpacked directly.** 17 rows feed bf8 activations; matmul_io typecasts them to bf16 first,
+  which doubles the activation bytes the kernels then read. Native: in0 CBs in Bfp8_b (the activation senders move
+  1088 B tiles; the multicast chunking is in bytes) and the cost models' activation bytes from the input dtype.
+- **IO-4: tiny-tile retile.** ttnn's device untilize returns wrong data for 8x32 and 32x16 tiles (main 21a3626,
+  `fp_model/io/dbg_tiles.py` on a BH Galaxy chip, 2026-12-01: to_torch of the tensor is right, to_layout(ROW_MAJOR)
+  of it is not; 16x32 is exact). So 8x32 inputs above M = 32 (or without an 8-row plan) and 32x16 inputs are refused,
+  not converted. Fix in ttnn (untilize for 8-row / 16-wide tiles), then let matmul_io retile them.
+- **IO-5: in-place reads of any interleaved weight.** A DRAM-interleaved weight with ceil(N/32) % 8 != 0 (Qwen3.8 GDN
+  N = 4120, the 62080-column head; 6 rows) and `[N, K]` weights for transpose_b (DeepSeek, 9 rows) need
+  `prepare_weight` (host). The 1D mode already reads an interleaved weight tile by tile through its accessor
+  (`w_interleaved`, N14); BANDS / 2D would need the same reader for a weight whose columns change bank per K row.
+
 - **REL (2026-11-27): release state and the 11-27 gap ledger.** Floors rebuilt on each die's own contour with the measured k(1) (CLK-1 / CLK-3 for the floor), the live model's split of every point's gap, the strongest-tt comparison of the live tree (ABBA, stamped AICLK, 10-call and P ratios), the pick changes since MAIN's 09:45 tree with a same-die A/B, and the hang / incident inventory: `qwen38-mm-bw/fp_model/RELEASE_STATE.md`, `qwen38-mm-bw/fp_model/ledger/LEDGER_1127.md` (tools and data `qwen38-mm-bw/fp_model/rel/`). No op code changed.
 - **CLK-1: the floor's DUTY_K.** `fp_model/ledger/joint_bound_1126.py` extrapolates the live table to the floor
   kernel's duty 1: k(1) = 1.29 (bf8 LoFi) / 1.23 (bf4) / 1.06 (bf8 HiFi2) / 1.00 (bf16 HiFi4). The measured points
