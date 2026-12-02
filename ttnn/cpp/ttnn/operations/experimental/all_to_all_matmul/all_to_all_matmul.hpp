@@ -53,7 +53,8 @@ struct AllToAllMatmulResources {
 //   input_tensor           (1, H, T, L) per device: all heads, this chip's tokens; bfloat16 ROW_MAJOR, DRAM or L1
 //                          interleaved
 //   weight                 (1, H, L, V) replicated: ALL heads; bfloat8_b TILE DRAM interleaved
-//   topology               Ring; num_links: 2 (the streams per direction of a 4-chip ring)
+//   topology               of the chips along cluster_axis (cluster_axis 0 or 1; the other mesh axis may be anything):
+//                          Ring if the fabric wraps that axis, Linear if it does not; num_links: 2
 //   memory_config          L1 interleaved (the default for this direction; nothing else)
 //   compute_kernel_config  default HiFi2, no fp32 DEST (fp32_dest_acc_en=True is refused), exact math
 //   resources              from all_to_all_matmul_resources with in_dim=2, out_dim=1 (required)
