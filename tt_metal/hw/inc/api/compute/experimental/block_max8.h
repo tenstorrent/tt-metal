@@ -69,6 +69,27 @@ ALWI void block_max8_fpu(uint32_t dst_index, uint32_t valid_scores = TILE_R_DIM 
     MATH((llk_math_block_max8_fpu<DST_ACCUM_MODE>(dst_index, valid_scores)));
 }
 
+/**
+ * @brief Out-of-place FPU (GMPOOL) block max: pool DST tile dst_index into tile dst_index + 1 and keep the source tile.
+ *
+ * All 1024 scores are pooled, with no valid-score mask. Each group of eight
+ * consecutive physical lanes produces one maximum. Block h of physical face row i
+ * in face g lands in lane i of physical row 16g + 4h of tile dst_index + 1, so a
+ * full-tile pack puts it at element 256g + 64h + i. The other rows of tile
+ * dst_index + 1 are overwritten with scratch values. Like block_max8_fpu, this
+ * also runs on the unpack thread, and the math thread must consume any earlier
+ * unpacked operand first. A block whose maximum is -0.0 or a denormal returns +0.0.
+ * No init call is needed.
+ * Use BF16 DST with SyncHalf throughout the call; runtime FP32 accumulation
+ * and full-DST synchronization are unsupported. Values outside the documented
+ * argument ranges are unsupported; release builds do not validate or clamp them.
+ * @param dst_index Runtime source tile index in the acquired BF16 DST half (0 through 6).
+ */
+ALWI void block_max8_fpu_out_of_place(uint32_t dst_index) {
+    UNPACK((llk_unpack_block_max8_fpu()));
+    MATH((llk_math_block_max8_fpu_out_of_place<DST_ACCUM_MODE>(dst_index)));
+}
+
 }  // namespace ckernel
 
 #endif

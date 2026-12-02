@@ -41,4 +41,19 @@ inline void llk_math_block_max8_fpu(uint32_t dst_index, uint32_t valid_scores) {
     _llk_math_block_max8_fpu_(dst_index, valid_scores);
 }
 
+/**
+ * @brief Pool all 1024 scores of one DST tile into the next DST tile with GMPOOL. The source tile does not change.
+ * @tparam FP32: Must be false; BF16 DST only.
+ * @param dst_index: Runtime source tile index in the acquired BF16 DST half. Tile dst_index + 1 receives the maxima.
+ * @note Needs no init call. The unpack thread must call @ref llk_unpack_block_max8_fpu once for each call.
+ *       The LLK asserts that DST is BF16 and that tile dst_index + 1 is in the acquired half.
+ */
+template <bool FP32>
+inline void llk_math_block_max8_fpu_out_of_place(uint32_t dst_index) {
+    static_assert(!FP32, "block_max8_fpu supports BF16 DEST only");
+    static_assert(DST_SYNC_MODE == DstSync::SyncHalf, "block_max8_fpu supports SyncHalf only");
+    SAN_HOOK(unsupported());
+    _llk_math_block_max8_fpu_out_of_place_(dst_index);
+}
+
 }  // namespace ckernel
