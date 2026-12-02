@@ -170,6 +170,11 @@ enum TensorPrefetcherSelectorMode : uint8_t {
     // Read num_groups 16-bit words from the selector page and stream, in ascending order, only the
     // groups whose word is non-zero. The consumer scans the same mask in the same order.
     TENSOR_PREFETCHER_SELECTOR_NONZERO_MASK = 1,
+    // Read num_groups 16-bit group ids from the selector page and stream those groups in list order
+    // (duplicates allowed). num_groups is the list length here, not the tensor's group count: the kernel
+    // bounds each id by the layout instead (id * group_stride_bytes < recv_stride_bytes) and streams group 0
+    // for an id out of range, so the consumer's block count still matches. The consumer reads the same list.
+    TENSOR_PREFETCHER_SELECTOR_INDEX_LIST = 2,
 };
 
 // Where an entry's selector page is (TensorPrefetcherEntry::selector_location).
@@ -202,7 +207,8 @@ struct TensorPrefetcherEntry {
     uint32_t selector_noc_xy = 0;
     uint32_t selector_addr = 0;
     // Groups the tensor stacks per receiver slab: 1 for an ungrouped tensor. With a selector this is
-    // also how many selector words the kernel reads.
+    // also how many selector words the kernel reads: every group's mask word (NONZERO_MASK), or the
+    // length of the group id list (INDEX_LIST).
     uint16_t num_groups = 1;
     TensorPrefetcherSelectorMode selector_mode = TENSOR_PREFETCHER_SELECTOR_NONE;
     TensorPrefetcherSelectorLocation selector_location = TENSOR_PREFETCHER_SELECTOR_AT_NOC_XY;

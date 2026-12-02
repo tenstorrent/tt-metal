@@ -196,38 +196,42 @@ ValidatorGeometry compute_validator_geometry(const ttnn::Tensor& source_tensor, 
     return geom;
 }
 
-// The groups of a grouped weight the pipe validator expects, as its kernel takes them: the weight's group
-// count (dim -3 of its shape, 1 for an ungrouped weight) and a bit per group that arrives.
+// The groups of a grouped weight the pipe validator expects, in delivery order, as its kernel takes them:
+// the weight's group count (dim -3 of its shape, 1 for an ungrouped weight) and the list of groups that
+// arrive, one entry per delivered group.
 struct GroupSelection {
     uint32_t num_groups = 1;
-    uint32_t mask = 1;
+    std::vector<uint32_t> listed_groups;
 };
 
-// `groups` lists the groups the prefetcher delivers, ascending; empty means every group.
+// `groups` lists the groups the prefetcher delivers, in delivery order: ascending for a mask selector, the
+// selector's own order for an index list, which may repeat a group. Empty means every group, ascending.
 GroupSelection select_validated_groups(const ttnn::Tensor& source_tensor, const std::vector<uint32_t>& groups) {
     const auto& shape = source_tensor.padded_shape();
     GroupSelection selection;
     selection.num_groups = shape.rank() >= 3 ? shape[-3] : 1;
-    constexpr uint32_t kMaskBits = 32;
-    TT_FATAL(
-        selection.num_groups <= kMaskBits,
-        "Validator: the pipe validator follows at most {} groups in its group mask, but the weight has {}",
-        kMaskBits,
-        selection.num_groups);
     if (groups.empty()) {
-        selection.mask = selection.num_groups == kMaskBits ? ~0u : (1u << selection.num_groups) - 1;
+        selection.listed_groups.resize(selection.num_groups);
+        for (uint32_t g = 0; g < selection.num_groups; ++g) {
+            selection.listed_groups[g] = g;
+        }
         return selection;
     }
-    selection.mask = 0;
+    constexpr size_t kMaxListedGroups = 256;
+    TT_FATAL(
+        groups.size() <= kMaxListedGroups,
+        "Validator: the pipe validator follows at most {} delivered groups, got {}",
+        kMaxListedGroups,
+        groups.size());
     for (size_t k = 0; k < groups.size(); ++k) {
         TT_FATAL(
-            groups[k] < selection.num_groups && (k == 0 || groups[k] > groups[k - 1]),
-            "Validator: groups must be ascending group indices below the weight's {} groups; entry {} is {}",
+            groups[k] < selection.num_groups,
+            "Validator: groups must be group indices below the weight's {} groups; entry {} is {}",
             selection.num_groups,
             k,
             groups[k]);
-        selection.mask |= 1u << groups[k];
     }
+    selection.listed_groups = groups;
     return selection;
 }
 
@@ -471,9 +475,9 @@ tt::tt_metal::distributed::MeshWorkload make_tensor_prefetcher_pipe_validator_wo
         {"num_blocks", geom.num_blocks},
         {"print_stride", print_stride},
         {"streaming", streaming ? 1u : 0u},
-        {"num_groups", selection.num_groups},
-        {"group_mask", selection.mask},
+        {"num_listed_groups", static_cast<uint32_t>(selection.listed_groups.size())},
         {"compare_word_stride", compare_word_stride}};
+    receiver.compile_time_array_args = {{"listed_groups", selection.listed_groups}};
     receiver.runtime_arg_schema.runtime_arg_names = {
         "bank_id",
         "recv_idx_in_bank",

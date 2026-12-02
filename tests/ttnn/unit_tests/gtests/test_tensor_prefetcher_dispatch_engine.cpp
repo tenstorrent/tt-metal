@@ -249,6 +249,19 @@ Tensor make_group_mask(
     return Tensor::from_vector(std::vector<uint16_t>(words), spec).to_device(device);
 }
 
+// An index-list group selector on `device`: the UINT16 ids of the groups to stream, in order, in one [1, 1, 1, k]
+// row, ROW_MAJOR or TILE (whose first face row holds the ids), in `memory_config`.
+Tensor make_group_list(
+    tt::tt_metal::distributed::MeshDevice* device,
+    const std::vector<uint16_t>& ids,
+    Layout layout,
+    const MemoryConfig& memory_config) {
+    const auto num_ids = static_cast<uint32_t>(ids.size());
+    const TensorSpec spec(
+        ttnn::Shape({1, 1, 1, num_ids}), TensorLayout(DataType::UINT16, PageConfig(layout), memory_config));
+    return Tensor::from_vector(std::vector<uint16_t>(ids), spec).to_device(device);
+}
+
 // The bytes of the dispatch engine's stage ring, as fast dispatch sizes it for the Tensor prefetcher kernels.
 uint32_t stage_ring_bytes(tt::tt_metal::distributed::MeshDevice* device) {
     const auto& impl = device->impl();
@@ -413,6 +426,62 @@ TEST_F(DispatchEngineTensorPrefetcherFixture, DeliversTheGroupsAMaskSelects) {
         if (groups.has_value()) {
             validate_layers(device_, prefetch, /*num_layers=*/1, *groups);
         }
+    }
+    metal_exp::StopTensorPrefetcher(*device_);
+}
+
+// With an index-list selector the groups the list names arrive in list order -- unsorted and repeated ids
+// included -- rather than ascending. The reader reads the list when it reaches the request, from DRAM by bank or
+// from the L1 bank of a worker core, and a TILE list is read as its first face row.
+TEST_F(DispatchEngineTensorPrefetcherFixture, DeliversTheGroupsAListNames) {
+    constexpr uint32_t kNumGroups = 4;
+    ReceiverContiguousCase prefetch(device_, /*receivers_per_bank=*/2, /*ring_entries=*/2, kNumGroups);
+    const MemoryConfig dram(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
+    const MemoryConfig l1(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
+    struct Selection {
+        Tensor list;
+        std::vector<uint32_t> groups;
+    };
+    const std::vector<Selection> selections = {
+        {make_group_list(device_, {3, 0, 2}, Layout::ROW_MAJOR, dram), {3, 0, 2}},
+        {make_group_list(device_, {1, 3}, Layout::TILE, dram), {1, 3}},
+        {make_group_list(device_, {2}, Layout::ROW_MAJOR, l1), {2}},
+        {make_group_list(device_, {1, 1}, Layout::TILE, l1), {1, 1}}};
+    metal_exp::StartTensorPrefetcher(*device_, {});
+    // The lists were written through the command queue, which the prefetcher does not follow on its own.
+    metal_exp::WaitForCqOnTensorPrefetcher(device_->mesh_command_queue(), std::nullopt);
+
+    for (const auto& [list, groups] : selections) {
+        const std::vector<metal_exp::TensorPrefetcherInput> inputs = {
+            {.tensor = prefetch.weight.mesh_tensor(),
+             .block_count = prefetch.block_count,
+             .group_selector = metal_exp::TensorPrefetcherGroupSelector{
+                 list.mesh_tensor(), metal_exp::TensorPrefetcherGroupSelectorMode::IndexList}}};
+        metal_exp::QueueTensorPrefetcherRequest(
+            *device_, prefetch.pipe_refs(), std::nullopt, inputs, &device_->mesh_command_queue());
+        validate_layers(device_, prefetch, /*num_layers=*/1, groups);
+    }
+    metal_exp::StopTensorPrefetcher(*device_);
+}
+
+// An index list must hold UINT16 ids, and a TILE list at most a face row of them.
+TEST_F(DispatchEngineTensorPrefetcherFixture, RejectsMalformedIndexLists) {
+    constexpr uint32_t kNumGroups = 4;
+    ReceiverContiguousCase prefetch(device_, /*receivers_per_bank=*/2, /*ring_entries=*/2, kNumGroups);
+    const MemoryConfig dram(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
+    const Tensor too_wide_tile = make_group_list(device_, std::vector<uint16_t>(17, 0), Layout::TILE, dram);
+    const TensorSpec bf16_spec(
+        ttnn::Shape({1, 1, 1, 2}), TensorLayout(DataType::BFLOAT16, PageConfig(Layout::ROW_MAJOR), dram));
+    const Tensor bf16_list = Tensor::from_vector(std::vector<float>{0.0f, 1.0f}, bf16_spec).to_device(device_);
+    metal_exp::StartTensorPrefetcher(*device_, {});
+    for (const Tensor* list : {&too_wide_tile, &bf16_list}) {
+        const std::vector<metal_exp::TensorPrefetcherInput> inputs = {
+            {.tensor = prefetch.weight.mesh_tensor(),
+             .block_count = prefetch.block_count,
+             .group_selector = metal_exp::TensorPrefetcherGroupSelector{
+                 list->mesh_tensor(), metal_exp::TensorPrefetcherGroupSelectorMode::IndexList}}};
+        EXPECT_ANY_THROW(metal_exp::QueueTensorPrefetcherRequest(
+            *device_, prefetch.pipe_refs(), std::nullopt, inputs, &device_->mesh_command_queue()));
     }
     metal_exp::StopTensorPrefetcher(*device_);
 }

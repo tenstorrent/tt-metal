@@ -286,6 +286,37 @@ def test_indices_rejects_multi_stick_shape(device, expect_error):
         _run_indexed(in0_t, in1_t, sparsity_t, indices_t, pc)
 
 
+@pytest.mark.parametrize("rank", [2, 4], ids=["2d", "4d"])
+def test_indices_accepts_tile_row(device, rank):
+    """A TILE row of ids -- what ttnn.topk returns for one token -- keeps ids 0..k-1 in the first row of tile face
+    0, at a ROW_MAJOR stick's offsets, so it is read as it is and computes the same compact output."""
+    in0_t, in1_t, sparsity_t, active_ids, pc, (m, k, n, _) = _contract_inputs(device)
+    ids = torch.tensor(active_ids, dtype=torch.int32).reshape([1] * (rank - 1) + [len(active_ids)])
+    tile_indices_t = ttnn.from_torch(ids, dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=device)
+    expected = ttnn.to_torch(_run_indexed(in0_t, in1_t, sparsity_t, _make_indices(active_ids, device), pc))
+    got = ttnn.to_torch(_run_indexed(in0_t, in1_t, sparsity_t, tile_indices_t, pc))
+    assert torch.equal(got, expected), "TILE indices computed a different output than the same ROW_MAJOR indices"
+
+
+def test_indices_rejects_tile_row_wider_than_a_face(device, expect_error):
+    """A TILE row holds only a face row (16) of ids at a stick's offsets; id 16 lives in the next face."""
+    in0_t, in1_t, sparsity_t, _, pc, _ = _contract_inputs(device, num_experts=32)
+    ids = torch.arange(17, dtype=torch.int32).reshape(1, 1, 1, 17)
+    indices_t = ttnn.from_torch(ids, dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "TILE indices keep their ids in the first row of tile face 0"):
+        _run_indexed(in0_t, in1_t, sparsity_t, indices_t, pc)
+
+
+def test_indices_rejects_empty_list(device, expect_error):
+    """An empty list would leave the kernels in mask mode (num_active == 0 means "not indexed")."""
+    in0_t, in1_t, sparsity_t, _, pc, _ = _contract_inputs(device)
+    indices_t = ttnn.from_torch(
+        torch.zeros(1, 1, 1, 0, dtype=torch.int32), dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, "indices must list at least one group id"):
+        _run_indexed(in0_t, in1_t, sparsity_t, indices_t, pc)
+
+
 def test_indices_rejects_host_tensor(device, expect_error):
     """A host id list must never reach the program factory, which dispatches its buffer address.
 

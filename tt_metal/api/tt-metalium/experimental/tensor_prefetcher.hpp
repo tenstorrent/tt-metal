@@ -83,16 +83,27 @@ bool IsTensorPrefetcherSupported(const distributed::MeshDevice& mesh_device);
 // device is what lets a traced request follow a mask the device rewrites between replays.
 //
 // `mask` must be a ROW_MAJOR, BFLOAT16 or UINT16 tensor of exactly G elements in one page (every dim
-// but the last is 1), G <= 256, on the same mesh as the weight, in DRAM (interleaved) or in L1 on a
-// single core. It must be written before the prefetcher reaches the request and must not change until
-// the consumer that reads it has run; otherwise the prefetcher and the consumer disagree on which
+// but the last is 1), G <= 256, on the same mesh as the weight, in DRAM (interleaved) or in L1
+// (interleaved, or sharded onto a single core). It must be written before the prefetcher reaches the request and must
+// not change until the consumer that reads it has run; otherwise the prefetcher and the consumer disagree on which
 // groups arrive and the delivery target deadlocks. Order the prefetcher after the write with
 // WaitForCqOnTensorPrefetcher when the host enqueues it, or with QueueTensorPrefetcherWaitForSignal
 // and a signaling op after the write when the write is device work captured into a trace. Neither
 // wait can be recorded into a CommandList, so a mask written by an op inside the same list is not
 // ordered on replay: write it, and fence it, before EnqueueCommandList.
+//
+// With mode IndexList, `mask` instead names the groups to stream: k UINT16 group ids, streamed in list
+// order (not sorted; duplicates stream the group again), 1 <= k <= 256 -- e.g. the expert ids ttnn.topk
+// returns, so the consumer's output slot i holds group ids[i]. It is a single row (every dim but the last
+// is 1) that is either ROW_MAJOR or TILE with k no wider than a tile face: a [1, k] tile row keeps ids
+// 0..k-1 in face 0's first row, the same bytes as a ROW_MAJOR stick. An id out of range streams group 0
+// (and asserts under the watcher on a dispatch engine) rather than reading past the weight. Placement and
+// ordering are as above.
+enum class TensorPrefetcherGroupSelectorMode : uint8_t { NonzeroMask, IndexList };
+
 struct TensorPrefetcherGroupSelector {
     std::reference_wrapper<const MeshTensor> mask;
+    TensorPrefetcherGroupSelectorMode mode = TensorPrefetcherGroupSelectorMode::NonzeroMask;
 };
 
 // One prefetch work item: a weight tensor plus the number of K-blocks to split

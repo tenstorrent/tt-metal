@@ -27,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <optional>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -534,42 +535,87 @@ struct SelectorLocation {
 // page names its core's virtual coordinates. The address is mesh-uniform. One page serves every device, so
 // the devices must agree on the endpoint, which is resolved per device because DRAM harvesting may move it;
 // bank 0 is the same on every device.
-SelectorLocation resolve_group_selector(
+//
+// A NONZERO_MASK selector holds one word per group (num_groups of them). An INDEX_LIST selector holds the ids
+// of the groups to stream, in order; it may also be a TILE row no wider than a tile face, whose ids then sit in
+// face 0's first row at the same offsets a ROW_MAJOR stick has. Returns the number of selector words the kernel
+// reads: num_groups for a mask, the list length for a list.
+std::pair<SelectorLocation, uint32_t> resolve_group_selector(
     const MeshDevice& mesh_device,
     const std::vector<IDevice*>& devices,
-    const MeshTensor& mask,
+    const experimental::TensorPrefetcherGroupSelector& selector,
     uint32_t num_groups,
     uint32_t tensor_idx) {
-    TT_FATAL(
-        num_groups <= kTensorPrefetcherSelectorMaxEntries,
-        "Tensor prefetcher input {}: a group selector reads one mask word per group into a {}-entry scratch, but the "
-        "weight has {} groups",
-        tensor_idx,
-        kTensorPrefetcherSelectorMaxEntries,
-        num_groups);
+    const MeshTensor& mask = selector.mask.get();
+    const bool index_list = selector.mode == experimental::TensorPrefetcherGroupSelectorMode::IndexList;
     TT_FATAL(
         &mask.device() == &mesh_device,
-        "Tensor prefetcher input {}: the group selector mask must live on the prefetcher's mesh device",
+        "Tensor prefetcher input {}: the group selector must live on the prefetcher's mesh device",
         tensor_idx);
-    TT_FATAL(
-        mask.layout() == Layout::ROW_MAJOR,
-        "Tensor prefetcher input {}: the group selector mask must be ROW_MAJOR, got {}",
-        tensor_idx,
-        mask.layout());
-    TT_FATAL(
-        mask.dtype() == DataType::BFLOAT16 || mask.dtype() == DataType::UINT16,
-        "Tensor prefetcher input {}: the group selector mask holds one 16-bit word per group, so it must be BFLOAT16 "
-        "or UINT16, got {}",
-        tensor_idx,
-        mask.dtype());
     const auto& mask_shape = mask.logical_shape();
     TT_FATAL(
-        mask.logical_volume() == mask_shape[-1] && mask_shape[-1] == num_groups,
-        "Tensor prefetcher input {}: the group selector mask must be a single row of one entry per group ({}), got "
+        mask.logical_volume() == mask_shape[-1],
+        "Tensor prefetcher input {}: the group selector must be a single row (every dim but the last is 1), got "
         "shape {}",
         tensor_idx,
-        num_groups,
         mask_shape);
+    uint32_t num_words = num_groups;
+    if (index_list) {
+        num_words = static_cast<uint32_t>(mask_shape[-1]);
+        TT_FATAL(
+            mask.dtype() == DataType::UINT16,
+            "Tensor prefetcher input {}: an index-list group selector holds UINT16 group ids, got {}",
+            tensor_idx,
+            mask.dtype());
+        TT_FATAL(
+            num_words >= 1 && num_words <= kTensorPrefetcherSelectorMaxEntries,
+            "Tensor prefetcher input {}: an index-list group selector names 1 to {} groups, got {}",
+            tensor_idx,
+            kTensorPrefetcherSelectorMaxEntries,
+            num_words);
+        if (mask.layout() == Layout::TILE) {
+            const uint32_t face_width = mask.tensor_spec().tile().get_face_shape()[1];
+            TT_FATAL(
+                num_words <= face_width,
+                "Tensor prefetcher input {}: a TILE index-list group selector keeps its ids in the first row of tile "
+                "face 0, so it holds at most {} ids, got {}; untilize it to name more",
+                tensor_idx,
+                face_width,
+                num_words);
+        } else {
+            TT_FATAL(
+                mask.layout() == Layout::ROW_MAJOR,
+                "Tensor prefetcher input {}: an index-list group selector must be ROW_MAJOR or TILE, got {}",
+                tensor_idx,
+                mask.layout());
+        }
+    } else {
+        TT_FATAL(
+            num_groups <= kTensorPrefetcherSelectorMaxEntries,
+            "Tensor prefetcher input {}: a group selector reads one mask word per group into a {}-entry scratch, but "
+            "the weight has {} groups",
+            tensor_idx,
+            kTensorPrefetcherSelectorMaxEntries,
+            num_groups);
+        TT_FATAL(
+            mask.layout() == Layout::ROW_MAJOR,
+            "Tensor prefetcher input {}: the group selector mask must be ROW_MAJOR, got {}",
+            tensor_idx,
+            mask.layout());
+        TT_FATAL(
+            mask.dtype() == DataType::BFLOAT16 || mask.dtype() == DataType::UINT16,
+            "Tensor prefetcher input {}: the group selector mask holds one 16-bit word per group, so it must be "
+            "BFLOAT16 or UINT16, got {}",
+            tensor_idx,
+            mask.dtype());
+        TT_FATAL(
+            mask_shape[-1] == num_groups,
+            "Tensor prefetcher input {}: the group selector mask must be a single row of one entry per group ({}), "
+            "got shape {}",
+            tensor_idx,
+            num_groups,
+            mask_shape);
+    }
 
     const MemoryConfig& memory_config = mask.memory_config();
     auto& cluster = mesh_device.impl().metal_env().get_cluster();
@@ -589,12 +635,19 @@ SelectorLocation resolve_group_selector(
                                      .get_preferred_worker_core_for_dram_view(static_cast<int>(channel), /*noc=*/0);
             here.noc_xy = pack_virtual_xy(xy);
             here.addr = static_cast<uint32_t>(mask.mesh_buffer().get_reference_buffer()->page_address(0, 0));
+        } else if (memory_config.buffer_type() == BufferType::L1 && !memory_config.is_sharded()) {
+            // Page 0 of an interleaved buffer sits in bank 0, here the L1 bank of one worker core.
+            const Buffer* reference = mask.mesh_buffer().get_reference_buffer();
+            const CoreCoord xy =
+                device->worker_core_from_logical_core(reference->allocator()->get_logical_core_from_bank_id(0));
+            here.noc_xy = pack_virtual_xy(xy);
+            here.addr = static_cast<uint32_t>(reference->page_address(0, 0));
         } else {
             TT_FATAL(
                 memory_config.buffer_type() == BufferType::L1 && mask.shard_spec().has_value() &&
                     mask.shard_spec()->grid.num_cores() == 1,
-                "Tensor prefetcher input {}: the group selector mask must be DRAM interleaved or sharded onto a single "
-                "L1 core, got {}",
+                "Tensor prefetcher input {}: the group selector must be DRAM interleaved, L1 interleaved or sharded "
+                "onto a single L1 core, got {}",
                 tensor_idx,
                 memory_config);
             const CoreCoord xy =
@@ -615,7 +668,7 @@ SelectorLocation resolve_group_selector(
             location = here;
         }
     }
-    return location.value_or(SelectorLocation{});
+    return {location.value_or(SelectorLocation{}), num_words};
 }
 
 }  // namespace
@@ -1326,9 +1379,16 @@ std::vector<std::vector<std::vector<uint8_t>>> TensorPrefetcherManager::serializ
                 "Tensor prefetcher input {} has a group selector but is not a grouped weight: give it a "
                 "receiver-contiguous NdShardSpec shard of (num_groups, K, N / ring_size)",
                 tensor_idx);
-            entry.selector_mode = TENSOR_PREFETCHER_SELECTOR_NONZERO_MASK;
-            entry.selector = resolve_group_selector(
-                *mesh_device_, devices_, input.group_selector->mask.get(), entry.num_groups, tensor_idx);
+            entry.selector_mode =
+                input.group_selector->mode == experimental::TensorPrefetcherGroupSelectorMode::IndexList
+                    ? TENSOR_PREFETCHER_SELECTOR_INDEX_LIST
+                    : TENSOR_PREFETCHER_SELECTOR_NONZERO_MASK;
+            // For a list, num_groups becomes the list length: the kernel reads that many ids and bounds each one by
+            // the layout, which records the group count as recv_stride_bytes / group_stride_bytes.
+            uint32_t num_words = 0;
+            std::tie(entry.selector, num_words) =
+                resolve_group_selector(*mesh_device_, devices_, *input.group_selector, entry.num_groups, tensor_idx);
+            entry.num_groups = static_cast<uint16_t>(num_words);
         }
         plan->entries.push_back(entry);
     }
