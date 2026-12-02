@@ -466,6 +466,38 @@
   },
   "waiting": null
  },
+ "CU.1P": {
+  "attempts": 0,
+  "duration_s": 890.8,
+  "history": [
+   {
+    "s": 890.8,
+    "status": "PASS",
+    "t": "2026-12-02T22:59:33"
+   }
+  ],
+  "last_run": "2026-12-02T22:59:30",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/CU.1P.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [],
+   "units": {
+    "CU.1P#test_cross_branch": "22cad1559fac7444",
+    "CU.1P#test_determinism": "ca2fc646dbfa8088",
+    "CU.1P#test_no_rebuild": "0ecb37ed98f453c0",
+    "CU.1P#test_packed_fast_tier": "d0afa3c00e11d0c2"
+   }
+  },
+  "started": "2026-12-02T22:44:39",
+  "status": "PASS",
+  "units": {
+   "CU.1P#test_cross_branch": "PASS",
+   "CU.1P#test_determinism": "PASS",
+   "CU.1P#test_no_rebuild": "PASS",
+   "CU.1P#test_packed_fast_tier": "PASS"
+  }
+ },
  "CV.1": {
   "agent": {
    "defs": {
