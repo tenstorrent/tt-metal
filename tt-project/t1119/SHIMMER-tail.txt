@@ -1,6 +1,9 @@
 files: clips/ (every clip named above: main-<hf|lx>-ex4-s<seed>.mp4, ltxrt-box-<hf|lx|m025|v1t>-ex4-s<seed>.mp4,
   main-<hf|lx>-c4-s<seed>.mp4, ltxrt-exact-<hf|lx>-c4-s<seed>.mp4, ltxrt-servedmath-<hf|lx>-c4-s<seed>.mp4; the twelve c4 clips are
-  new crf 17 exports of task 1060's lossless files, listed in clips/index-1119.jsonl). pairs/ holds task 1108's side-by-side pairs of
-  the ex4 clips (ltx-rt left, main right); no new pair was built. Readings with their side values (shimmer, noise_rms, detail):
+  new crf 17 exports of task 1060's lossless files, listed in clips/index-1119.jsonl). pairs/ holds the side-by-side pairs
+  (ltx-rt left, main right): task 1108's of the ex4 clips and, since 21:13 PST 12-01 (task 1121), the four of the counted c4 rows
+  (c4-s<seed>-<hf|lx>-ltxrt-exact_left-main_right.mp4). What every clip and pair is, which are void, and the decode check of all 42
+  clips and 22 pairs: clips/README.txt, pairs/README.txt, clips/index-1121.jsonl (task 1121, 21:16 PST 12-01). Readings with their side values (shimmer, noise_rms, detail):
   tt-project/t1119/shimmer1119.jsonl in the tt-metal checkout; script tt-project/t1119/score1119.py.
-not done: no clip or pair was watched playing; no VBench; no new still was read; no device job.
+not done: no clip or pair was watched playing; no VBench; no new still was read (task 1121 read one still of two of the new c4
+  pairs, for the labels only); no device job.
