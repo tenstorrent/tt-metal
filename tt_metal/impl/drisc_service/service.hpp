@@ -122,6 +122,8 @@ public:
     // Spins until in_flight() is 0. Throws on `timeout`, with the counters, the seat's state and heartbeat, and the
     // slot words.
     void drain(std::chrono::milliseconds timeout) const;
+    // drain() against a deadline, which Client::drain() shares across its seats.
+    void drain_until(std::chrono::steady_clock::time_point deadline) const;
 
     // abi::ServiceState, from L1 over PCIe.
     uint32_t state() const;
