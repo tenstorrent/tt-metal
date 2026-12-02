@@ -183,6 +183,12 @@ def main():
             if kind == "yuv":
                 rec = json.loads(Path(f"{src}.json").read_text())
                 cell["record"] = {k: rec[k] for k in FACTS if k in rec}
+                if rec.get("sol_schedule") == "None" and "d" not in rec.get("pattern_ran", "d"):
+                    # job 114's driver wrote "s" per forward for a clip with no Sol schedule (the dense-step hook answers
+                    # False there); the dense ring ran every forward, as the record's own log line says
+                    cell["record"]["pattern_ran"] = "d" * len(rec["pattern_ran"])
+                    cell["record"].pop("dense_calls", None)
+                    cell["record"]["pattern_note"] = "no Sol schedule: dense ring every forward (the record's own field is a driver label fault)"
                 cell["latents_against_reference"] = latents(D / ref if ref else None, src)
             else:
                 rec = json.loads((src / "record.json").read_text())
