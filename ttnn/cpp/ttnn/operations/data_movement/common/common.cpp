@@ -1361,6 +1361,12 @@ const BlockBufferSet& buffer_set_for_core(const BlockPlan& plan, const tt::tt_me
     return in_cliffrow ? plan.cliffrow : plan.full;
 }
 
+void validate_sub_core_grids_not_empty(const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+    TT_FATAL(
+        !sub_core_grids.has_value() || sub_core_grids->num_cores() > 0,
+        "sub_core_grids must contain at least one core");
+}
+
 bool codegen_supported_on_arch(const ttnn::Tensor& input) {
     const auto* device = input.device();
     if (device == nullptr) {

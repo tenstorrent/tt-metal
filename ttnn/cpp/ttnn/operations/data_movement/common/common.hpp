@@ -607,4 +607,7 @@ Tensor launch_with_aligned_shard_rows(
 
 bool codegen_supported_on_arch(const ttnn::Tensor& input);
 
+// Rejects an empty sub_core_grids before any host work: the work splits divide by its core count.
+void validate_sub_core_grids_not_empty(const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids);
+
 }  // namespace ttnn::operations::data_movement
