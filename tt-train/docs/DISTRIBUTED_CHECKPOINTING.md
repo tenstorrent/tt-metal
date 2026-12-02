@@ -246,9 +246,9 @@ Every check is on metadata, so none of them reads a tensor twice.
   reads and fills tile every destination shard; every chunk read whole matches its recorded CRC32; a weight whose name
   suggests a fused projection is refused when the TP split it leaves undescribed differs between the checkpoint and the
   live model; a fused weight is refused unless the live model declares the segments the checkpoint records (names,
-  sizes and order); each restored tensor matches the live TensorSpec before `set_value`; and the live tensor's topology label
-  is asserted unchanged afterwards, so a load cannot leave behind a label that the next save, which trusts labels, would
-  turn into wrong boxes.
+  sizes and order); each restored tensor matches the live TensorSpec before `set_value`; and the live tensor's topology
+  label is asserted unchanged afterwards, so a load cannot leave behind a label that the next save, which trusts labels,
+  would turn into wrong boxes.
 
 ---
 

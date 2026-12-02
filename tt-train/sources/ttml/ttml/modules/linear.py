@@ -33,13 +33,19 @@ def _named_segments(fused_segments) -> tuple[tuple[str, int], ...] | None:
     names and sizes against the weight whenever it plans a checkpoint."""
     if fused_segments is None:
         return None
+    segments = []
     try:
-        return tuple((name, operator.index(size)) for name, size in fused_segments)
+        for name, size in fused_segments:
+            segments.append((name, size))
     except (TypeError, ValueError):
         raise ValueError(
             f"fused_segments {fused_segments!r} must name every segment: ((name, size), ...), e.g. "
             f"(('q', 4096), ('k', 1024), ('v', 1024))"
         ) from None
+    try:
+        return tuple((name, operator.index(size)) for name, size in segments)
+    except TypeError:
+        raise ValueError(f"fused_segments {fused_segments!r}: every segment's size must be an int") from None
 
 
 def _declare_fused(weight: Parameter, bias: Parameter | None, segments: tuple[tuple[str, int], ...] | None) -> None:

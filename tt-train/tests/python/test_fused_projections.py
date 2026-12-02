@@ -5,8 +5,9 @@
 """Numeric coverage of the fused Llama projections on one device.
 
 The fused inputs are laid out as each layer declares its segments for checkpoints (``fused_segments``), so the tests
-also pin every declaration to the op that consumes the weight: a declaration naming the segments in another order than
-``heads_creation`` or ``swiglu_packed`` reads them fails here, rather than recording wrong names in every checkpoint.
+also pin the single-device layers' declarations to the op that consumes the weight (the tensor-parallel layers pass the
+same tuple): a declaration naming the segments in another order than ``heads_creation`` or ``swiglu_packed`` reads them
+fails here, rather than recording wrong names in every checkpoint.
 """
 
 from __future__ import annotations

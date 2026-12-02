@@ -184,7 +184,7 @@ def test_declared_transform_refuses_layouts_it_cannot_describe(expect_error):
 
 
 def test_check_fused_segments(expect_error):
-    """check_fused_segments is the one check of a fused declaration."""
+    """check_fused_segments checks a fused declaration's sizes against the fused dim and its TP shards."""
     assert check_fused_segments([128, 64.0, 64], 256, 4) == (128, 64, 64), "sizes come back as ints"
     with expect_error(LayoutError, "sum to 254 but the fused dim has 256 rows"):
         check_fused_segments((128, 64, 62), 256, 2)
@@ -212,6 +212,7 @@ def test_a_fused_declaration_names_every_segment(expect_error):
         ((2, ((0, 32), ("k", 32))), "must be non-empty strings"),
         ((2, (("q", 0), ("k", 32))), r"sizes \[0, 32\] must be positive"),
         ((2, (("q", 32.0), ("k", 32))), "the dim and every size must be ints"),
+        ((2.0, (("q", 32), ("k", 32))), "the dim and every size must be ints"),
     ):
         with expect_error(LayoutError, message):
             fused_declaration(bad, 4, key="model/w")
@@ -229,6 +230,10 @@ def test_fused_segments_round_trip_through_json(expect_error):
         {"dim": 2, "names": ["gate", "up"], "sizes": [64, 0]},
         {"dim": 2, "names": ["gate", "up"], "sizes": [64, "64"]},
         {"dim": 2, "names": ["gate", "up"], "sizes": [64, 64], "order": "rows"},
+        {"dim": 2, "names": "gu", "sizes": [64, 64]},  # a string of names, one letter each
+        {"dim": "2", "names": ["gate", "up"], "sizes": [64, 64]},
+        {"dim": 2.0, "names": ["gate", "up"], "sizes": [64, 64]},
+        {"dim": True, "names": ["gate", "up"], "sizes": [64, 64]},
     ):
         with expect_error(LayoutError, "malformed fused segments"):
             fused_from_json(bad)

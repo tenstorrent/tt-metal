@@ -161,8 +161,8 @@ def _python_parameters(model, params) -> tuple[dict[int, list[str]], dict[int, d
                 unknown = sorted(set(declaration) - set(DECLARATIONS))
                 if unknown:
                     raise LayoutError(
-                        f"{fqn}: checkpoint_layout declares {unknown}; the declarations are 'fused' (dim, segment "
-                        f"sizes) and 'logical_extent' (dim, logical rows)"
+                        f"{fqn}: checkpoint_layout declares {unknown}; the declarations are 'fused' (dim, ((name, "
+                        f"size), ...)) and 'logical_extent' (dim, logical rows)"
                     )
                 declarations[id(tensor)] = dict(declaration)
     return names, declarations

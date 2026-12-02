@@ -30,6 +30,7 @@ from typing import ClassVar, Sequence, Union
 
 from ._boxes import Box
 from ._errors import LayoutError
+from ._topology import tp_split
 
 # (box in the coordinate system the call started from, box in the one it maps to); both have the same sizes.
 Piece = tuple[Box, Box]
@@ -219,6 +220,10 @@ class FusedSegments:
     names: tuple[str, ...]
     sizes: tuple[int, ...]
 
+    def __post_init__(self) -> None:
+        if len(self.names) != len(self.sizes):
+            raise LayoutError(f"fused segments: {len(self.names)} names for {len(self.sizes)} sizes")
+
     def describe(self) -> str:
         return "[" + ", ".join(f"{name} {size}" for name, size in zip(self.names, self.sizes)) + f"] on dim {self.dim}"
 
@@ -230,9 +235,9 @@ def check_segment_names(names: Sequence) -> tuple[str, ...]:
     """``names`` if they are distinct non-empty strings, else a ``LayoutError``."""
     names = tuple(names)
     if not names or not all(isinstance(n, str) and n for n in names):
-        raise LayoutError(f"fused_segments: segment names {list(names)} must be non-empty strings")
+        raise LayoutError(f"segment names {list(names)} must be non-empty strings")
     if len(set(names)) != len(names):
-        raise LayoutError(f"fused_segments: segment names {list(names)} repeat a name")
+        raise LayoutError(f"segment names {list(names)} repeat a name")
     return names
 
 
@@ -261,7 +266,7 @@ def fused_declaration(value, ndim: int, key: str = "") -> FusedSegments:
     try:
         names = check_segment_names(name for name, _ in pairs)
     except LayoutError as err:
-        raise LayoutError(f"{where}{err}") from None
+        raise LayoutError(f"{where}fused_segments: {err}") from None
     if any(size <= 0 for size in sizes):
         raise LayoutError(f"{where}fused_segments sizes {list(sizes)} must be positive")
     return FusedSegments(dim % ndim, names, sizes)
@@ -281,13 +286,18 @@ def fused_from_json(value) -> FusedSegments:
         or not all(type(s) is int and s > 0 for s in sizes)
     ):
         raise LayoutError(f"malformed fused segments {value!r}")
-    return FusedSegments(dim, check_segment_names(names), tuple(sizes))
+    try:
+        names = check_segment_names(names)
+    except LayoutError as err:
+        raise LayoutError(f"malformed fused segments {value!r}: {err}") from None
+    return FusedSegments(dim, names, tuple(sizes))
 
 
 def check_fused_segments(sizes: Sequence[int], extent: int, shards: int) -> tuple[int, ...]:
     """``sizes`` as ints, checked as the segments of a fused dim of ``extent`` rows split across ``shards`` TP shards:
     positive, summing to ``extent``, and each divisible by ``shards``, since every shard holds an equal piece of every
-    segment. The one check of a fused declaration, which every save and load runs when it plans the checkpoint."""
+    segment. Every save and load runs it when it plans the checkpoint; ``fused_declaration`` checks the rest of a
+    declaration (its dim and its segments' names)."""
     sizes = tuple(int(s) for s in sizes)
     if not sizes or shards < 1 or any(s <= 0 for s in sizes):
         raise LayoutError(f"fused_segments: bad sizes {sizes} or shard count {shards}")
@@ -395,7 +405,7 @@ def declared_transform(
                 f"{list(axes)}); the fused row order is defined only when the tensor-parallel axis alone shards it. "
                 f"Shard this weight with FSDP along another dim (fully_shard's default picks one)"
             )
-        shards = label.shard_count(dim) if axes and axes[0] != fsdp_axis else 1
+        shards = tp_split(label, fsdp_axis, len(global_shape))[dim]
         try:
             sizes = check_fused_segments(sizes, int(global_shape[dim]), shards)
             return fused_segments(dim, sizes, shards)

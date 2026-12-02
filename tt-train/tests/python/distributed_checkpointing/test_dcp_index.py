@@ -226,7 +226,7 @@ def test_malformed_shapes_and_chunk_boxes_are_refused(field, value, message, exp
         ({"dim": 2, "names": ["q", "k"], "sizes": [32, 16, 16]}, "malformed fused segments"),
         (
             {"dim": 2, "names": ["q", "q", "v"], "sizes": [32, 16, 16]},
-            r"fused_segments: segment names \['q', 'q', 'v'\] repeat a name",
+            r"malformed fused segments .*: segment names \['q', 'q', 'v'\] repeat a name",
         ),
         ([2, ["q", "k", "v"], [32, 16, 16]], "malformed fused segments"),
         (None, "malformed fused segments"),

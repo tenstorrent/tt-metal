@@ -13,6 +13,7 @@ live one, and a fused weight loaded into a model that declares its segments in a
 
 import errno
 import os
+import pickle
 import threading
 import weakref
 
@@ -80,7 +81,8 @@ def test_a_fused_weight_loads_only_into_the_segments_it_was_saved_with(tmp_path,
     """A checkpoint of a fused [k | v] weight records its segments by name, on one device too, for the weight, its bias
     and their moments. It loads into a model that declares the same segments, and is refused before anything is placed
     by one declaring them the other way round, which nothing else would tell from the checkpoint's own (the same
-    shapes), or declaring none."""
+    shapes), or declaring none. A checkpoint of the weight saved without a declaration is refused by a model that
+    declares one: it cannot say which rows hold which segment."""
     model = _FusedKV(("k", "v"))
     opt = make_adamw(model.parameters())
     train_step(model, opt, DIM)
@@ -107,6 +109,33 @@ def test_a_fused_weight_loads_only_into_the_segments_it_was_saved_with(tmp_path,
         ):
             dcp.load(path, model=other)
         assert_same_shards(model_shards(other.parameters()), before, "nothing placed")
+
+    undeclared_path = str(tmp_path / "undeclared")
+    dcp.save(undeclared_path, model=_FusedKV(None))
+    declared = _FusedKV(("k", "v"))
+    before = model_shards(declared.parameters())
+    with expect_error(
+        dcp.LayoutError,
+        r"kv_linear/(weight|bias): the live model declares the fused segments \[k 64, v 64\] on dim [23], but the "
+        r"checkpoint records none",
+    ):
+        dcp.load(undeclared_path, model=declared)
+    assert_same_shards(model_shards(declared.parameters()), before, "nothing placed")
+
+
+def test_a_linear_layer_names_its_fused_segments_and_keeps_them_when_pickled(expect_error):
+    """LinearLayer refuses segments without names or with a non-int size when it is built, and a pickled copy keeps
+    the declarations on its weight and bias, which a checkpoint of the copy records."""
+    with expect_error(ValueError, "must name every segment"):
+        LinearLayer(DIM, 2 * DIM, fused_segments=(DIM, DIM))
+    with expect_error(ValueError, "every segment's size must be an int"):
+        LinearLayer(DIM, 2 * DIM, fused_segments=(("k", float(DIM)), ("v", DIM)))
+    segments = (("k", DIM), ("v", DIM))
+    layer = LinearLayer(DIM, 2 * DIM, has_bias=True, fused_segments=segments)
+    copy = pickle.loads(pickle.dumps(layer))
+    assert copy.weight.checkpoint_layout == {"fused": (2, segments)}
+    assert copy.bias.checkpoint_layout == {"fused": (3, segments)}
+    assert_same_shards(model_shards(copy.parameters()), model_shards(layer.parameters()))
 
 
 def test_float32_round_trip_records_the_device(tmp_path):
