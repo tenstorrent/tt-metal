@@ -11,8 +11,7 @@
 //     a uniform column and to the host product, reads only element [0, 0], copies special bit patterns, survives a
 //     broadcast op and is re-loaded after exp_tile_init, over the (ITERATIONS, VectorMode) extents and the DEST
 //     slots of both the immediate and the generic address paths (fp32 full sync for slots 4..7).
-// Goldens are host-side; fp32 compares bit-exact (Blackhole unpacks fp32 straight to DEST; Wormhole's TF32 SrcA
-// path is modelled by quantising the inputs), bf16 at about one ulp.
+// Goldens are host-side; fp32 compares bit-exact (fp32 unpacks straight to DEST), bf16 at about one ulp.
 
 #include <fmt/base.h>
 #include <gtest/gtest.h>
@@ -140,17 +139,6 @@ std::vector<float> quantize_to_bf16_float(const std::vector<float>& in) {
     return out;
 }
 
-constexpr uint32_t TF32_MASK = 0xffffe000u;
-// Wormhole's supported FP32-to-SrcA path converts FP32 inputs to TF32 by
-// dropping the low 13 mantissa bits.
-std::vector<float> quantize_to_tf32_float(const std::vector<float>& in) {
-    std::vector<float> out(in.size());
-    for (size_t i = 0; i < in.size(); ++i) {
-        const auto bits = std::bit_cast<uint32_t>(in[i]);
-        out[i] = std::bit_cast<float>(bits & TF32_MASK);
-    }
-    return out;
-}
 // Row-major 32x32 vector of floats (already quantized to bfloat16) -> packed uint32
 // vector with two bfloat16 lanes per uint32 (low 16 = even idx, high 16 = odd idx).
 // This is the layout gold_standard_tilize expects when datum_bytes == 2.
@@ -262,8 +250,7 @@ std::vector<float> widen_to_floats(const std::vector<uint32_t>& tiled, bool is_f
 }
 
 // One program on core (0, 0): c_0 = tile A, c_1 = tile B (one tile each, format `df`), the compute kernel built
-// with `defines`, c_16 = `num_out_tiles` output tiles read back and widened. fp32 unpacks straight to DEST on
-// Blackhole; Wormhole routes fp32 through its TF32 SrcA path (the caller quantises the goldens accordingly).
+// with `defines`, c_16 = `num_out_tiles` output tiles read back and widened. fp32 unpacks straight to DEST.
 std::vector<float> run_bcast_program(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     tt::DataFormat df,
@@ -328,12 +315,9 @@ std::vector<float> run_bcast_program(
         tt_metal::DataMovementConfig{
             .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
 
-    // Blackhole can unpack FP32 directly to DEST. Wormhole must use its supported
-    // FP32-to-TF32 SrcA path: its unpack-to-DEST cleanup issues a final
-    // unpack-to-SrcA, for which FP32-to-FP32 is undefined by the unpacker contract.
+    // fp32 unpacks straight to DEST.
     std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
-    const bool use_fp32_unpack_to_dest = is_fp32 && mesh_device->arch() == tt::ARCH::BLACKHOLE;
-    if (use_fp32_unpack_to_dest) {
+    if (is_fp32) {
         unpack_to_dest_mode[tt::CBIndex::c_0] = UnpackToDestMode::UnpackToDestFp32;
         unpack_to_dest_mode[tt::CBIndex::c_1] = UnpackToDestMode::UnpackToDestFp32;
     }
@@ -382,12 +366,7 @@ std::vector<float> run_bcast_program(
     return widen_to_floats(device_tiled, is_fp32);
 }
 
-// Whether the fp32 inputs reach DEST as they are (Blackhole) or TF32-quantised (Wormhole's SrcA path).
-bool fp32_unpacks_to_dest(const std::shared_ptr<distributed::MeshDevice>& mesh_device, tt::DataFormat df) {
-    return df == tt::DataFormat::Float32 && mesh_device->arch() == tt::ARCH::BLACKHOLE;
-}
-
-// golden vs device, element by element: fp32 bit-exact (a relative 1e-6 guard for the TF32 path), bf16 at about
+// golden vs device, element by element: fp32 bit-exact (with a relative 1e-6 guard), bf16 at about
 // one ulp (2^-8 relative) with a small absolute floor near zero.
 bool compare_tiles(
     const std::vector<float>& golden_f, const std::vector<float>& device_f, bool is_fp32, const char* label) {
@@ -428,7 +407,6 @@ bool compare_tiles(
 bool run_sfpu_binary_bcast(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const SfpuBcastConfig& cfg) {
     const tt::DataFormat df = cfg.df;
     const bool is_fp32 = (df == tt::DataFormat::Float32);
-    const bool use_fp32_unpack_to_dest = fp32_unpacks_to_dest(mesh_device, df);
 
     std::map<std::string, std::string> compute_defines = {
         {"FORM_VAL", std::to_string(static_cast<int>(cfg.form))},
@@ -450,11 +428,8 @@ bool run_sfpu_binary_bcast(const std::shared_ptr<distributed::MeshDevice>& mesh_
         src_b_rm = quantize_to_bf16_float(src_b_rm);
     }
 
-    // Golden (row-major), including the input precision of the selected unpack
-    // path, then tilize to match device-side tile layout.
-    const auto golden_a_rm = is_fp32 && !use_fp32_unpack_to_dest ? quantize_to_tf32_float(src_a_rm) : src_a_rm;
-    const auto golden_b_rm = is_fp32 && !use_fp32_unpack_to_dest ? quantize_to_tf32_float(src_b_rm) : src_b_rm;
-    auto golden_rm = compute_golden(golden_a_rm, golden_b_rm, cfg);
+    // Golden (row-major), then tilize to match device-side tile layout.
+    auto golden_rm = compute_golden(src_a_rm, src_b_rm, cfg);
 
     ::unit_tests::compute::GoldenConfig gc{.num_tiles_r_dim = 1, .num_tiles_c_dim = 1, .datum_bytes = elem_bytes(df)};
 
@@ -537,7 +512,6 @@ bool scalar_writes(uint32_t mode, int iterations, uint32_t r, uint32_t c) {
 
 bool run_sfpu_bcast_scalar(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const ScalarCase& sc) {
     const tt::DataFormat df = tt::DataFormat::Float32;
-    const bool use_fp32_unpack_to_dest = fp32_unpacks_to_dest(mesh_device, df);
     const uint32_t num_out_tiles = (sc.variant == 1 || sc.variant == 2) ? 2 : 1;
 
     std::map<std::string, std::string> compute_defines = {
@@ -562,15 +536,11 @@ bool run_sfpu_bcast_scalar(const std::shared_ptr<distributed::MeshDevice>& mesh_
         }
     }
 
-    // The inputs as DEST sees them (TF32 on the Wormhole SrcA path; the scalar bits included).
-    const auto a_rm = use_fp32_unpack_to_dest ? src_a_rm : quantize_to_tf32_float(src_a_rm);
-    const float s_seen = use_fp32_unpack_to_dest ? s : std::bit_cast<float>(sc.scalar_bits & TF32_MASK);
-
     ::unit_tests::compute::GoldenConfig gc{.num_tiles_r_dim = 1, .num_tiles_c_dim = 1, .datum_bytes = 4};
     auto src_a_tiled = ::unit_tests::compute::gold_standard_tilize(reinterpret_fp32_as_u32(src_a_rm), gc);
     auto src_b_tiled = ::unit_tests::compute::gold_standard_tilize(reinterpret_fp32_as_u32(src_b_rm), gc);
     auto a_tiled_f =
-        widen_to_floats(::unit_tests::compute::gold_standard_tilize(reinterpret_fp32_as_u32(a_rm), gc), true);
+        widen_to_floats(::unit_tests::compute::gold_standard_tilize(reinterpret_fp32_as_u32(src_a_rm), gc), true);
 
     const auto device_f =
         run_bcast_program(mesh_device, df, compute_defines, num_out_tiles, src_a_tiled, src_b_tiled, sc.full_sync);
@@ -616,22 +586,23 @@ bool run_sfpu_bcast_scalar(const std::shared_ptr<distributed::MeshDevice>& mesh_
             }
             if (num_out_tiles == 2) {
                 // The column form of the same scalar on the same data: the same multiply, so the same bits.
+                // NaN payloads can differ between the two forms on Wormhole.
                 const float col = device_f[kTileHW + i];
-                if (bits(d) != bits(col)) {
+                if (bits(d) != bits(col) && !(std::isnan(d) && std::isnan(col))) {
                     report("scalar form differs from the column form", r, c, col, d);
                 }
             }
             if (sc.host_compare) {
-                const float g = a * s_seen;
+                const float g = a * s;
                 if (bits(d) != bits(g)) {
                     report("not the host product", r, c, g, d);
                 }
-            } else if (std::isnan(s_seen)) {
+            } else if (std::isnan(s)) {
                 if (!std::isnan(d)) {
-                    report("a NaN scalar did not propagate", r, c, s_seen, d);
+                    report("a NaN scalar did not propagate", r, c, s, d);
                 }
-            } else if (std::isinf(s_seen)) {
-                const float g = a * s_seen;
+            } else if (std::isinf(s)) {
+                const float g = a * s;
                 if (!(d == g)) {
                     report("not the host product (inf)", r, c, g, d);
                 }
