@@ -708,12 +708,12 @@ def get_matmul_config(M, K, N, core_grid, default_block_size=None, use_heuristic
     """
     if default_block_size is not None:
         default_block_size = tuple(default_block_size)
-    config = _resolve_matmul_config(M, K, N, core_grid, default_block_size, use_heuristic, num_k_shards)
+    config = _resolve_matmul_config(M, K, N, core_grid, default_block_size, use_heuristic, num_k_shards, True)
     return _copy_matmul_config(config)
 
 
 @functools.cache
-def _resolve_matmul_config(M, K, N, core_grid, default_block_size, use_heuristic, num_k_shards):
+def _resolve_matmul_config(M, K, N, core_grid, default_block_size, use_heuristic, num_k_shards, shape_table):
     # Default to 8x8x8 with subblock 2x2 when unknown
     subblock_h = 2
     subblock_w = 2
@@ -726,7 +726,7 @@ def _resolve_matmul_config(M, K, N, core_grid, default_block_size, use_heuristic
     grid_x = getattr(core_grid, "x", None)
     grid_y = getattr(core_grid, "y", None)
     grid_dict = _grid_config_lookup.get((grid_x, grid_y))
-    if (M, K, N, grid_x, grid_y) in matmul_shape_configs:
+    if shape_table and (M, K, N, grid_x, grid_y) in matmul_shape_configs:
         config_tuple = matmul_shape_configs[(M, K, N, grid_x, grid_y)]
     elif grid_dict is not None:
         config_tuple = grid_dict.get((M, K, N))
@@ -931,7 +931,7 @@ def _resolve_agmm_config(
     m_cores = legacy_grid.x if transpose_core_grid else legacy_grid.y
     table_hit = (M, K, N) in _legacy_table or _same_m_per_core_match(_legacy_table, M, K, N, m_cores) is not None
     if core_grid is not None or default_block_size is not None or use_heuristic or table_hit:
-        config = _resolve_matmul_config(M, K, N, legacy_grid, default_block_size, use_heuristic, -1)
+        config = _resolve_matmul_config(M, K, N, legacy_grid, default_block_size, use_heuristic, -1, False)
         return legacy_grid, config, legacy_workers
 
     v3 = None
@@ -948,7 +948,7 @@ def _resolve_agmm_config(
             use_addcmul=use_addcmul,
         )
     if v3 is None:
-        config = _resolve_matmul_config(M, K, N, legacy_grid, None, False, -1)  # legacy warned generic fallback
+        config = _resolve_matmul_config(M, K, N, legacy_grid, None, False, -1, False)  # legacy warned generic fallback
         config = _ring_safe_k_block(config, M, K, N, cluster_size)
         return legacy_grid, config, legacy_workers
 
