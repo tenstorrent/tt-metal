@@ -140,7 +140,7 @@ problems the trained weights can hide; `-k checkpoint` or `-k random` selects on
 
 The golden outputs come from the official NVlabs model, run once on the CPU in its own Python 3.12 environment
 (`requirements-capture.txt`). `validation/capture_official.py` runs it on the test inputs and writes the outputs
-with their checksums; the tests and the demo accept only this exact capture. Generating it takes about 35 minutes
+with their checksums; the tests and the demo accept only this exact capture. Generating it takes about 45 minutes
 of CPU time:
 
 ```sh
@@ -170,16 +170,15 @@ Full depth, PCC against the official model's fp32 outputs.
 | Vision tower + projector, 16:9 cameras | the 16:9 synthetic sample, 11568 patches | 99.9152 % |
 | Vision tower + projector, 4:3 cameras | 11904 patches | 99.8806 % |
 | LM ReLU² FFN / layer 0 (S = 3256) | | 99.9989 % / 99.9997 % |
-| LM prefill, last-token logits | official vision embeddings | 99.9770 % (argmax equal) |
-| LM prefill K/V, layers 0 and 27 | | ≥ 99.9866 % |
-| Teacher-forced decode logits, 128 steps | official vision embeddings | min 99.7587 %, mean 99.9489 % |
+| LM prefill, last-token logits | official vision embeddings | 99.9777 % (argmax equal) |
+| LM prefill K/V, layers 0 and 27 | | ≥ 99.9865 % |
+| Teacher-forced decode logits, 128 steps | official vision embeddings | min 99.7554 %, mean 99.9490 % |
 | Expert layer 0 / layer-0 update alone | official prefix cache | 99.9997 % / 99.8095 % |
-| Expert, 28 layers | official prefix cache | 99.8916 % |
-| Action in-proj / velocity at each of the 10 steps | official prefix cache | 99.9996 % / ≥ 99.9986 % |
-| Actions after 10 Euler steps | official prefix cache | 99.9840 % (xyz error ≤ 5.13 cm) |
+| Expert, 28 layers | official prefix cache | 99.8884 % |
+| Action in-proj / velocity at each of the 10 steps | official prefix cache | 99.9996 % / ≥ 99.9984 % |
+| Actions after 10 Euler steps | official prefix cache | 99.9850 % (xyz error ≤ 4.67 cm) |
 | **End to end**, vision embeddings | TT path throughout | 99.9152 % |
-| End to end, prefill last-token logits | | 99.9705 % |
-| End to end, decode logits, 128 steps | | min 99.7599 %, mean 99.9485 % |
+| End to end, decode logits, 128 steps (step 0 is the prefill's last logits) | | min 99.7599 %, mean 99.9485 % |
 | End to end, actions | | 99.9646 % |
 | **End to end, xyz** | | 99.999977 % |
 | Two samples (B = 2), xyz per sample | own noise per sample | 99.999976 % / 99.999998 % |
@@ -194,7 +193,7 @@ with the same CoT and noise, always occurs at the last waypoint:
 |---|---|
 | End to end, B = 1 | 5.63 cm |
 | End to end, B = 2, samples 0 / 1 | 5.77 cm / 1.62 cm |
-| Expert + flow only, over the official prefix | 5.13 cm |
+| Expert + flow only, over the official prefix | 4.67 cm |
 
 The end-to-end tests assert a max error below **0.12 m**: about twice the 5.77 cm worst error in the table, rounded
 up.
