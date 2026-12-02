@@ -82,15 +82,30 @@ def test_sparse_sdpa_cache_bench(device):
         idx = ttnn.from_torch(d["idx"], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device,
                               memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ref_hash = None
+        plan = None
+        if os.environ.get("SDPA_PLAN") == "1":  # stage=1 runs take a sparse_sdpa_plan (computed once, timed apart)
+            from models.demos.deepseek_v3_d_p.tt.mla.sparse_sdpa_plan import sparse_sdpa_plan, sparse_sdpa_plan5
+
+            planner = sparse_sdpa_plan5 if os.environ.get("SDPA_PLAN_IMPL", "5") == "5" else sparse_sdpa_plan
+            full = device.compute_with_storage_grid_size()
+            x0, y0, x1, y1 = (int(v) for v in os.environ.get("SDPA_PLAN_GRID", f"0,0,{full.x - 1},{full.y - 1}").split(","))
+            pgrid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1))])
+            for _ in range(1 + ITERS):
+                if plan is not None:
+                    plan.deallocate()
+                plan = planner(idx, kv.shape[2], pgrid)
+                print(f"BENCH_PLAN {case} {chip}")
         for stage in variants:
             out = None
             for _ in range(1 + ITERS):
                 if out is not None:
                     ttnn.deallocate(out)
+                use_plan = plan is not None and stage
                 out = ttnn.transformer.sparse_sdpa(
-                    q, kv, idx, v_dim=d["kw"]["v_dim"], kv_format=d["kw"]["kv_format"], scale=d["kw"]["scale"],
+                    q, kv, plan.indices if use_plan else idx, v_dim=d["kw"]["v_dim"], kv_format=d["kw"]["kv_format"], scale=d["kw"]["scale"],
                     k_chunk_size=k_chunk, sub_core_grids=grid, memory_config=ttnn.L1_MEMORY_CONFIG,
                     **({} if os.environ.get("SDPA_NO_STAGE_ARG") == "1" else {"stage_kv": stage}),
+                    **({"staged_rows": plan.staged_rows} if use_plan else {}),
                     **bc_kwargs)
                 print(f"BENCH_OP {n} {case} {chip} {int(stage)}")
                 n += 1
@@ -104,6 +119,8 @@ def test_sparse_sdpa_cache_bench(device):
             print(f"BENCH_RES {case} {chip} stage={int(stage)} pcc={pcc} hash={h} exact={exact}")
             if not ok or not exact:
                 bad.append((case, chip, stage, pcc, exact))
+        if plan is not None:
+            plan.deallocate()
         for t in (q, kv, idx):
             ttnn.deallocate(t)
     assert not bad, bad

@@ -16,7 +16,8 @@
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "ttnn/cpp/ttnn/kernel/dataflow/generate_bcast_scalar.hpp"  // generate_bcast_col_scalar
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
-#include "sparse_sdpa_gather.hpp"  // dual-NoC trid-ring gather helper (shared with the reader)
+#include "sparse_sdpa_gather.hpp"
+#include <type_traits>  // dual-NoC trid-ring gather helper (shared with the reader)
 
 constexpr uint32_t one_bf16 = 0x3F80u;
 constexpr uint16_t neg_inf_bf16 = 0xFF80u;
@@ -64,6 +65,7 @@ void kernel_main() {
     constexpr uint32_t stage_num_cores = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_NUM_CORES);
     constexpr uint32_t cb_stage = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_STAGE);
     constexpr uint32_t stage_num_banks = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_NUM_BANKS);
+    constexpr bool stage_exact = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_EXACT) != 0;
     constexpr auto out_args =
         TensorAccessorArgs<sparse_sdpa::writer_ct_arg::END, sparse_sdpa::writer_common_arg::END>();
     // kv carries a RUNTIME tensor shape (T dim in common runtime args), so its accessor spans both arg streams.
@@ -193,59 +195,95 @@ void kernel_main() {
     // KV staging (kv_stage): copy the odd runs of core 0's staged blocks (see the reader). The reader waits for LIVE
     // before it hands this writer any gather.
     constexpr uint32_t stage_run = sparse_sdpa::kv_stage::run_rows(block_cyclic, bc_chunk_local, stage_num_banks);
-    using Stage = sparse_sdpa::KvStage<stage_num_cores, stage_slot_bytes, stage_num_banks, stage_run>;
+    using BlockStage = sparse_sdpa::KvStage<stage_num_cores, stage_slot_bytes, stage_num_banks, stage_run>;
+    using PlanStage = sparse_sdpa::PlannedStage<stage_num_cores, stage_slot_bytes>;
+    using Stage = std::conditional_t<stage_exact, PlanStage, BlockStage>;
     Stage stage;
-    if constexpr (staging) {
-        namespace ks = sparse_sdpa::kv_stage;
-        using Layout = sparse_sdpa::
-            PlanLayout<stage_num_cores, ks::cap_blocks(stage_pages, stage_slot_bytes, stage_num_cores, stage_run)>;
-        const uint32_t core = get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::STAGE_CORE_INDEX);
-        const uint32_t meta = experimental::CB(cb_stage).get_write_ptr();
-        const auto* list = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(meta);
-        stage.slots = meta + ks::meta_bytes(stage_num_cores);
-        stage.xy = reinterpret_cast<const uint32_t*>(get_common_arg_addr(stage_xy_arg));
-        stage.init_coords();
-        const uint32_t plan_l1 = get_semaphore(ks::PLAN_SEMAPHORE_ID);
-        {
-            // Sample the second of the idx rows the reader read (kv_stage, see the reader).
-            constexpr uint32_t G = Layout::OWNERS;
-            constexpr uint32_t topk = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_TOPK);
-            uint64_t owner_noc[G];
-            for (uint32_t o = 0; o < G; ++o) {
-                const uint32_t xy = stage.xy[o * Layout::STRIDE];
-                owner_noc[o] = get_noc_addr(xy & 0xffffu, xy >> 16, 0);
-            }
-            const uint32_t idx_sem = get_semaphore(ks::IDX_SEMAPHORE_ID);
-            sparse_sdpa::wait_sem_at_least(idx_sem, 1);
-            const uint32_t ntok = sparse_sdpa::sem_value(idx_sem) - 1;
-            const uint32_t row_bytes = topk * sizeof(uint32_t);
-            sparse_sdpa::post_samples<G>(
-                stage.slots + ks::SAMPLE_IDX_OFFSET + row_bytes,
-                row_bytes,
-                ntok > 1 ? 1 : 0,
-                topk,
-                owner_noc,
-                stage.slots,
-                ks::blocks_of(get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::KV_ROWS)),
-                plan_l1);
-        }
-        sparse_sdpa::wait_sem_at_least(plan_l1, ks::PLAN_BASE);
-        const uint32_t staged = sparse_sdpa::sem_value(plan_l1) - ks::PLAN_BASE;
-        if (staged > 0) {
-            invalidate_l1_cache();
-            Stage::template build_table<Layout>(
-                list, staged, ks::blocks_of(get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::KV_ROWS)));
-            sparse_sdpa::stage_copy_runs<
+    // Generic, so only the staging this program uses is instantiated (block staging, or a sparse_sdpa_plan's rows).
+    auto stage_prologue = [&](auto& st) {
+        using St = std::remove_reference_t<decltype(st)>;
+        if constexpr (St::EXACT) {
+            // A sparse_sdpa_plan staged these rows: copy this core's writer page (2 * core + 1), count in, wait for
+            // LIVE.
+            namespace ks = sparse_sdpa::kv_stage;
+            const uint32_t core = get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::STAGE_CORE_INDEX);
+            st.init(
+                experimental::CB(cb_stage).get_write_ptr(),
+                reinterpret_cast<const uint32_t*>(get_common_arg_addr(stage_xy_arg)));
+            const uint64_t core0 = get_noc_addr(st.xy[0] & 0xffffu, st.xy[0] >> 16, 0);
+            sparse_sdpa::plan_copy_rows<
                 block_cyclic,
                 bc_chunk_local,
                 bc_sp,
                 bc_shard_stride_gap,
                 bc_slab_stride_gap,
-                stage_num_cores,
-                Layout>(stage, kv, kv_batch_page_offset, list, staged, core, 1, []() {});
-            sparse_sdpa::set_local_sem(ks::WRITER_SEMAPHORE_ID, 1);
+                stage_slot_bytes>(
+                st.slots,
+                get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::STAGED_ROWS_ADDRESS),
+                core,
+                1,
+                kv,
+                kv_batch_page_offset,
+                get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::KV_ROWS));
+            noc_semaphore_inc(core0 | get_semaphore(ks::STAGED_SEMAPHORE_ID), 1);
+            noc_async_atomic_barrier();
+            sparse_sdpa::wait_sem_at_least(get_semaphore(ks::LIVE_SEMAPHORE_ID), 1);
+            st.rows = 1;
+        } else {
+            namespace ks = sparse_sdpa::kv_stage;
+            using Layout = sparse_sdpa::
+                PlanLayout<stage_num_cores, ks::cap_blocks(stage_pages, stage_slot_bytes, stage_num_cores, stage_run)>;
+            const uint32_t core = get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::STAGE_CORE_INDEX);
+            const uint32_t meta = experimental::CB(cb_stage).get_write_ptr();
+            const auto* list = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(meta);
+            st.slots = meta + ks::meta_bytes(stage_num_cores);
+            st.xy = reinterpret_cast<const uint32_t*>(get_common_arg_addr(stage_xy_arg));
+            st.init_coords();
+            const uint32_t plan_l1 = get_semaphore(ks::PLAN_SEMAPHORE_ID);
+            {
+                // Sample the second of the idx rows the reader read (kv_stage, see the reader).
+                constexpr uint32_t G = Layout::OWNERS;
+                constexpr uint32_t topk = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_TOPK);
+                uint64_t owner_noc[G];
+                for (uint32_t o = 0; o < G; ++o) {
+                    const uint32_t xy = st.xy[o * Layout::STRIDE];
+                    owner_noc[o] = get_noc_addr(xy & 0xffffu, xy >> 16, 0);
+                }
+                const uint32_t idx_sem = get_semaphore(ks::IDX_SEMAPHORE_ID);
+                sparse_sdpa::wait_sem_at_least(idx_sem, 1);
+                const uint32_t ntok = sparse_sdpa::sem_value(idx_sem) - 1;
+                const uint32_t row_bytes = topk * sizeof(uint32_t);
+                sparse_sdpa::post_samples<G>(
+                    st.slots + ks::SAMPLE_IDX_OFFSET + row_bytes,
+                    row_bytes,
+                    ntok > 1 ? 1 : 0,
+                    topk,
+                    owner_noc,
+                    st.slots,
+                    ks::blocks_of(get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::KV_ROWS)),
+                    plan_l1);
+            }
+            sparse_sdpa::wait_sem_at_least(plan_l1, ks::PLAN_BASE);
+            const uint32_t staged = sparse_sdpa::sem_value(plan_l1) - ks::PLAN_BASE;
+            if (staged > 0) {
+                invalidate_l1_cache();
+                St::template build_table<Layout>(
+                    list, staged, ks::blocks_of(get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::KV_ROWS)));
+                sparse_sdpa::stage_copy_runs<
+                    block_cyclic,
+                    bc_chunk_local,
+                    bc_sp,
+                    bc_shard_stride_gap,
+                    bc_slab_stride_gap,
+                    stage_num_cores,
+                    Layout>(st, kv, kv_batch_page_offset, list, staged, core, 1, []() {});
+                sparse_sdpa::set_local_sem(ks::WRITER_SEMAPHORE_ID, 1);
+            }
+            st.rows = staged * ks::BLOCK;
         }
-        stage.rows = staged * ks::BLOCK;
+    };
+    if constexpr (staging) {
+        stage_prologue(stage);
     }
 
     const uint32_t head_segs = head_c0 != 0 ? 1u : 0u;

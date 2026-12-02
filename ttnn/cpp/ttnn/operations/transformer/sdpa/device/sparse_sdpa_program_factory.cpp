@@ -312,7 +312,19 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
     // the picks' logical rows, so block-cyclic caches stage too). The copy reads runs of one DRAM bank's consecutive
     // pages, so kv must be interleaved; staging is skipped when the L1 holds no whole block. Watcher's NoC checks take
     // the kernel config buffer room the staged reader needs, so watcher runs read every pick from DRAM.
-    if (attrs.stage_kv && attrs.has_scaled_kv() && !t.kv.memory_config().is_sharded() &&
+    if (t.staged_rows.has_value()) {
+        // A sparse_sdpa_plan's rows (kv_plan): the indices are rewritten, so the slots are not optional.
+        const uint64_t used = cb_footprint(make_cbs(attrs, t, plan.split_k, plan.k_slabs), cb_align);
+        const uint32_t slot_bytes = op_dims(attrs, t).packed_page_bytes;
+        const uint32_t pages = ::sparse_sdpa::kv_plan::stage_pages(slot_bytes);
+        TT_FATAL(
+            used + static_cast<uint64_t>(pages) * slot_bytes + cb_align <= free_l1,
+            "sparse_sdpa: the plan's {} staging slots do not fit in the free L1",
+            pages);
+        plan.stage_pages = pages;
+        plan.stage_exact = true;
+    } else if (
+        attrs.stage_kv && attrs.has_scaled_kv() && !t.kv.memory_config().is_sharded() &&
         std::getenv("TT_METAL_WATCHER") == nullptr) {
         namespace ks = ::sparse_sdpa::kv_stage;
         const bool bc = attrs.has_block_cyclic();
@@ -403,7 +415,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         packed_page_bytes,
         num_cores,
         cb_stage,
-        static_cast<uint32_t>(device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM))};
+        static_cast<uint32_t>(device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM)),
+        static_cast<uint32_t>(plan.stage_exact)};
 
     // ---- compile-time args ----
     // CB ids are passed to each kernel as compile-time args (the SparseCB enum is the single source). Each block's
@@ -601,15 +614,17 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     // slot (0 when not indexed). The cache-hit override re-derives this from the current attrs/tensor T.
     const uint32_t kv_batch_page_offset = attrs.cache_batch_idx.value_or(0) * t.kv.logical_shape()[2];
     const uint32_t kv_rows = t.kv.logical_shape()[2];
+    tt::tt_metal::Buffer* staged_rows = t.staged_rows.has_value() ? t.staged_rows->buffer() : nullptr;
     reader_desc.emplace_common_runtime_args(
-        {t.q.buffer(), t.kv.buffer(), t.indices.buffer(), kv_batch_page_offset, kv_rows});
+        {t.q.buffer(), t.kv.buffer(), t.indices.buffer(), kv_batch_page_offset, kv_rows, staged_rows});
     writer_desc.emplace_common_runtime_args(
         {output.buffer(),
          t.kv.buffer(),
          kv_batch_page_offset,
          d.use_attention_sink ? t.attention_sink->buffer() : nullptr,
          t.q.buffer(),
-         kv_rows});
+         kv_rows,
+         staged_rows});
     TT_FATAL(
         reader_desc.common_runtime_args.size() == ::sparse_sdpa::reader_common_arg::END &&
             writer_desc.common_runtime_args.size() == ::sparse_sdpa::writer_common_arg::END,
@@ -710,6 +725,9 @@ void SparseSDPAOperation::SparseSDPAProgramFactory::override_runtime_arguments(
     const uint32_t kv_rows = t.kv.logical_shape()[2];
     reader_args[::sparse_sdpa::reader_common_arg::KV_ROWS] = kv_rows;
     writer_args[::sparse_sdpa::writer_common_arg::KV_ROWS] = kv_rows;
+    const uint32_t staged_rows = t.staged_rows.has_value() ? t.staged_rows->mesh_buffer().address() : 0u;
+    reader_args[::sparse_sdpa::reader_common_arg::STAGED_ROWS_ADDRESS] = staged_rows;
+    writer_args[::sparse_sdpa::writer_common_arg::STAGED_ROWS_ADDRESS] = staged_rows;
 }
 
 }  // namespace ttnn::prim

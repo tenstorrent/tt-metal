@@ -76,6 +76,7 @@ ttnn::Tensor sparse_sdpa(
     const std::optional<ttnn::Tensor>& attention_sink = std::nullopt,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
-    bool stage_kv = true);
+    bool stage_kv = true,
+    const std::optional<ttnn::Tensor>& staged_rows = std::nullopt);
 
 }  // namespace ttnn::transformer

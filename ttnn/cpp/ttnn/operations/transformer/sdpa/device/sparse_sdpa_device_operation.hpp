@@ -30,6 +30,7 @@ struct SparseSDPAOperation {
             uint32_t num_used = 0;     // cores that get work
             uint32_t k_slabs = 0;      // 32-row slabs in the scaled-KV cb_k_rm (0 for BF16 / FP8 KV)
             uint32_t stage_pages = 0;  // KV staging CB pages per core (0: no staging; see kv_stage)
+            bool stage_exact = false;  // the slots hold a sparse_sdpa_plan's rows (kv_plan)
         };
         static Plan select_plan(const operation_attributes_t& attrs, const tensor_args_t& t);
 
@@ -72,6 +73,7 @@ Tensor sparse_sdpa(
     const std::optional<Tensor>& attention_sink = std::nullopt,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
-    bool stage_kv = true);
+    bool stage_kv = true,
+    const std::optional<Tensor>& staged_rows = std::nullopt);
 
 }  // namespace ttnn::prim

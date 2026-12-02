@@ -15,10 +15,19 @@ namespace sparse_sdpa {
 // Uniform dispatch values precede tensor-accessor metadata in each kernel's common arguments.
 namespace reader_common_arg {
 // KV_ROWS: kv's row count (its T), which bounds the KV staging (see kv_stage).
-enum : uint32_t { Q_ADDRESS, KV_ADDRESS, INDICES_ADDRESS, KV_BATCH_PAGE_OFFSET, KV_ROWS, END };
+enum : uint32_t { Q_ADDRESS, KV_ADDRESS, INDICES_ADDRESS, KV_BATCH_PAGE_OFFSET, KV_ROWS, STAGED_ROWS_ADDRESS, END };
 }  // namespace reader_common_arg
 namespace writer_common_arg {
-enum : uint32_t { OUTPUT_ADDRESS, KV_ADDRESS, KV_BATCH_PAGE_OFFSET, ATTENTION_SINK_ADDRESS, Q_ADDRESS, KV_ROWS, END };
+enum : uint32_t {
+    OUTPUT_ADDRESS,
+    KV_ADDRESS,
+    KV_BATCH_PAGE_OFFSET,
+    ATTENTION_SINK_ADDRESS,
+    Q_ADDRESS,
+    KV_ROWS,
+    STAGED_ROWS_ADDRESS,
+    END
+};
 }
 
 constexpr uint32_t SCALE_BLOCK_WIDTH = 128;
@@ -185,6 +194,24 @@ constexpr uint32_t PLAN_SEMAPHORE_ID = 4;     // PLAN_GO, then PLAN_BASE + stage
 constexpr uint32_t LIVE_SEMAPHORE_ID = 5;     // 1 once every core's copy landed (set by core 0)
 constexpr uint32_t IDX_SEMAPHORE_ID = 6;      // local: 1 + the tokens whose idx rows the reader read for sampling
 }  // namespace kv_stage
+// Exact KV staging from a sparse_sdpa_plan (kernels/dataflow/sparse_sdpa_plan.cpp). The plan rewrites the indices: a
+// staged pick is STAGED_BIT | holder core << 16 | slot (0..255, the holder's staging CB slot), every other pick its
+// bare row. Plan slot g lives on attention core g / 256, slot g % 256; the plan's row list holds the row of every plan
+// slot (EMPTY when unused), page p = slots [p * PAGE_WORDS, +PAGE_WORDS) = the slots attention RISC (p / 2, p % 2)
+// copies.
+namespace kv_plan {
+constexpr uint32_t PAGE_WORDS = 128;
+constexpr uint32_t SLOTS = PAGE_WORDS;  // per attention RISC
+constexpr uint32_t HOLDER_CORES = 64;
+constexpr uint32_t PAGES = HOLDER_CORES * 2;
+constexpr uint32_t STAGED_BIT = 0x80000000u;
+constexpr uint32_t EMPTY = 0xFFFFFFFFu;
+// Staging CB pages: both RISCs' slots, then a page-list scratch per RISC.
+constexpr uint32_t stage_pages(uint32_t slot_bytes) {
+    return 2 * SLOTS + (2 * PAGE_WORDS * 4 + slot_bytes - 1) / slot_bytes;
+}
+}  // namespace kv_plan
+
 // Values the HEAD sender adds to core i-1's semaphore.
 constexpr uint32_t SPLIT_PARTIAL_EMPTY = 1;  // the HEAD had no active chunk (sentinel tail): nothing to merge
 constexpr uint32_t SPLIT_PARTIAL_VALID = 2;
@@ -224,6 +251,7 @@ enum : uint32_t {
     STAGE_NUM_CORES,   // cores holding staged rows (all of the op's cores)
     CB_STAGE,          // the staging slots
     STAGE_NUM_BANKS,   // kv's DRAM banks (its pages are dealt round-robin over them)
+    STAGE_EXACT,       // 1: the indices come from a sparse_sdpa_plan (kv_plan); copy its staged rows
     GATHER_SLABS,      // scaled KV: 32-row slabs per gather request (compute's DQ_SLAB_GROUP; divides the chunk)
     END,
 };
@@ -271,6 +299,7 @@ enum : uint32_t {
     STAGE_NUM_CORES,
     CB_STAGE,
     STAGE_NUM_BANKS,
+    STAGE_EXACT,
     STAGE_TOPK,  // indices per query row (the writer samples a token's picks for the KV staging)
     END,
 };

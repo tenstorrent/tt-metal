@@ -1,0 +1,44 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// sparse_sdpa_plan, the three TRISCs (workers 2-4): bin, own and apply, integer work on L1 only; see
+// sparse_sdpa_plan_common.hpp. Compiled once per TRISC with one of TRISC_UNPACK / TRISC_MATH / TRISC_PACK.
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/debug/kernel_profiler.hpp"
+#include "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_plan_common.hpp"
+
+using namespace sparse_sdpa::plan5;
+
+#if defined(TRISC_UNPACK)
+constexpr uint32_t kWorker = 2;
+#elif defined(TRISC_MATH)
+constexpr uint32_t kWorker = 3;
+#elif defined(TRISC_PACK)
+constexpr uint32_t kWorker = 4;
+#else
+#error "sparse_sdpa_plan compute kernel built for an unknown TRISC"
+#endif
+
+void kernel_main() {
+    const Layout L{get_common_arg_val<uint32_t>(0), get_arg_val<uint32_t>(0)};
+    local_semaphore::wait_at_least(local_semaphore::addr(7), 1);  // the rows landed
+    {
+        DeviceZoneScopedN("PT_BIN");
+        bin(L, kWorker);
+    }
+    done(kWorker, PHASE_BIN);
+    wait_go(1);
+    {
+        DeviceZoneScopedN("PT_OWN");
+        own(L, kWorker);
+    }
+    done(kWorker, PHASE_OWN);
+    wait_go(2);
+    {
+        DeviceZoneScopedN("PT_APPLY");
+        apply(L, kWorker);
+    }
+    done(kWorker, PHASE_APPLY);
+}

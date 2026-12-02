@@ -29,6 +29,8 @@ from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import (
     sparse_kv_dispatch_supported,
 )
 from models.demos.deepseek_v3_d_p.tt.mla.utils import block_norm_program_config, l1_if_fits, llama4_scale_host
+from models.demos.deepseek_v3_d_p.tt.mla.sparse_sdpa_plan import cached_sparse_sdpa_plan
+from models.demos.deepseek_v3_d_p.tt.mla.sparse_sdpa_plan import full_grid as sparse_sdpa_plan_grid
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import get_sp_mesh_composer
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, resolve_per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
@@ -43,6 +45,12 @@ from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_du
 
 # Axis 0 is N/S (mesh rows), axis 1 is E/W (mesh cols) -- the same convention high_bw_all_gather uses.
 
+
+# Exact KV staging of the shared layers through a reused sparse_sdpa_plan (see _sparse_mla).
+# 1: the first layer that needs a plan makes it (full grid, before its attention); 2: the full layer makes it beside its
+# attention on the dispatch grid (measured slower: the plan on 36 cores outlasts the attention).
+_EXACT_PLAN_MODE = int(os.environ.get("SPARSE_SDPA_EXACT_PLAN", "0"))
+_EXACT_PLAN = _EXACT_PLAN_MODE > 0
 
 class ttMLA:
     MLA_WEIGHT_NAMES = [
@@ -2647,7 +2655,18 @@ class ttMLA:
         slot = self._sparse_dispatch_slot_kwargs(
             storage, self._cache_batch_idx(next_step.cache_user_id, target_layer_idx), next_step.metadata
         )
-        return lambda: self._kv_send(storage, output, plan, SparseKvDispatchPart.PREFIX, slot)
+        send = lambda: self._kv_send(storage, output, plan, SparseKvDispatchPart.PREFIX, slot)
+        if not (_EXACT_PLAN_MODE == 2 and kvpe_cache.format == MlaKvCacheFormat.SCALED_FP8):
+            return send
+        # Exact staging: plan the next step's compact indices beside this attention too (on the dispatch grid), so
+        # the shared layers that reuse them find the plan made (see _sparse_mla).
+        grid = self._dispatch.grids(self.indexer_indices_shape()[2])[1]
+
+        def send_and_plan():
+            send()
+            cached_sparse_sdpa_plan(plan.compact_indices, plan.compact_indices, output.shape[2], grid)
+
+        return send_and_plan
 
     def _kv_send(self, storage, output, plan, part, slot):
         """Moves the rows of `plan`'s `part` into `output` (compact layout) on the planner's dispatch grid: REST (after
@@ -3134,10 +3153,25 @@ class ttMLA:
             if self._early_q_reshard
             else ttnn.DRAM_MEMORY_CONFIG
         )
+        # Exact KV staging (SPARSE_SDPA_EXACT_PLAN=1): a sparse_sdpa_plan of the compact indices, made once and reused
+        # by every layer that shares them (the shared layers of one dispatch plan); the attention then only copies the
+        # planned rows of its own KV into L1.
+        staged = {}
+        attn_idx = idx
+        if (
+            compact
+            and _EXACT_PLAN
+            and idx is indices
+            and kvpe.format == MlaKvCacheFormat.SCALED_FP8
+            and cache_batch_idx is None
+        ):
+            exact = cached_sparse_sdpa_plan(indices, idx, kvpe.storage.shape[2], sparse_sdpa_plan_grid(self.mesh_device))
+            attn_idx = exact.indices
+            staged = {"staged_rows": exact.staged_rows}
         attention = lambda: ttnn.transformer.sparse_sdpa(
             q_rm,
             kvpe.storage,
-            idx,
+            attn_idx,
             v_dim=self.kv_lora_rank,
             kv_format=kvpe.format.sparse_sdpa_format,
             scale=self.scale,
@@ -3145,6 +3179,7 @@ class ttMLA:
             cache_batch_idx=cache_batch_idx,
             memory_config=out_mem,
             **block_cyclic,
+            **staged,
         )
         # With nothing beside it (no pre-send: e.g. the last shared layer before a full one, or a packed forward's last
         # chunk) no sub-device manager is loaded, so sparse_sdpa takes sub-device 0 = the whole compute grid (12x10 on

@@ -109,6 +109,26 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
     const auto& q = t.q;
     const auto& kv = t.kv;
     const auto& idx = t.indices;
+    if (t.staged_rows.has_value()) {
+        namespace kp = ::sparse_sdpa::kv_plan;
+        const auto& sr = t.staged_rows.value();
+        const auto ss = sr.logical_shape();
+        TT_FATAL(
+            sr.dtype() == DataType::UINT32 && sr.layout() == Layout::ROW_MAJOR && ss.rank() == 4 &&
+                ss[2] == kp::PAGES && ss[3] == kp::PAGE_WORDS &&
+                sr.memory_config().buffer_type() == BufferType::DRAM && !sr.memory_config().is_sharded(),
+            "sparse_sdpa: staged_rows must be a sparse_sdpa_plan row list ([1,1,{},{}] uint32 row-major interleaved "
+            "DRAM)",
+            kp::PAGES,
+            kp::PAGE_WORDS);
+        TT_FATAL(
+            attrs.has_scaled_kv() && !kv.memory_config().is_sharded(),
+            "sparse_sdpa: staged_rows needs an interleaved scaled-FP8 kv");
+        TT_FATAL(
+            attrs.worker_core_grid.num_cores() >= kp::HOLDER_CORES,
+            "sparse_sdpa: staged_rows needs at least {} worker cores",
+            kp::HOLDER_CORES);
+    }
 
     TT_FATAL(q.device()->arch() == tt::ARCH::BLACKHOLE, "sparse_sdpa is Blackhole-only");
 
@@ -289,6 +309,7 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         t.indices.logical_shape(),
         t.indices.dtype(),
         t.attention_sink,
+        t.staged_rows.has_value(),
         attrs.worker_core_grid,
         // The writer's output accessor differs between DRAM and L1.
         attrs.output_mem_config,
@@ -296,7 +317,8 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         plan.split_k,
         plan.num_used,
         plan.k_slabs,
-        plan.stage_pages);
+        plan.stage_pages,
+        plan.stage_exact);
 }
 
 Tensor sparse_sdpa(
@@ -313,7 +335,8 @@ Tensor sparse_sdpa(
     const std::optional<Tensor>& attention_sink,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
-    bool stage_kv) {
+    bool stage_kv,
+    const std::optional<Tensor>& staged_rows) {
     using OperationType = ttnn::prim::SparseSDPAOperation;
     // Validated (non-empty, inside the first subdevice) in validate_non_hashed, on every dispatch.
     auto* device = q.device();
@@ -338,6 +361,7 @@ Tensor sparse_sdpa(
             .kv = kv,
             .indices = indices,
             .attention_sink = attention_sink,
+            .staged_rows = staged_rows,
         });
 }
 

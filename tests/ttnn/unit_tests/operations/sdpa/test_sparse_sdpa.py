@@ -1077,6 +1077,44 @@ def test_sparse_sdpa_staged_kv_exact(device, T, TOPK, nv_id):
     assert_pcc_per_token(unstaged, golden(q, reconstructed, indices, SCALE, V_DIM))
 
 
+@run_for_blackhole()
+@pytest.mark.parametrize("T,TOPK", [(1500, 1024), (40000, 2048)], ids=["small_cache", "hot_rows"])
+@pytest.mark.parametrize("nv_id", ["all", "causal"])
+@pytest.mark.parametrize("plan_cols", [None, 4], ids=["plan_full_grid", "plan_4_cols"])
+@pytest.mark.parametrize("impl", ["dm", "dm_trisc"])
+def test_sparse_sdpa_plan_staged_exact(device, T, TOPK, nv_id, plan_cols, impl):
+    """A sparse_sdpa_plan only moves picks to L1 slots: plan + staged_rows is bit-identical to the unstaged op, and
+    one plan serves another kv with the same indices."""
+    from models.demos.deepseek_v3_d_p.tt.mla.sparse_sdpa_plan import full_grid, sparse_sdpa_plan, sparse_sdpa_plan5
+
+    H, S, kc = 64, 160, 256
+    nv_fn = {"all": lambda s: TOPK, "causal": lambda s: min(TOPK, 1 + s * 13)}[nv_id]
+    q, _, indices = make_inputs(H, S, T, TOPK, K_DIM, nv_fn, seed=93)
+    if T > 4 * TOPK:  # concentrate picks so rows repeat (picked >= 2 times) and get staged
+        valid = indices != 0xFFFFFFFF
+        indices = torch.where(valid, (indices.to(torch.int64) % 4096).to(indices.dtype), indices)
+        indices = torch.sort(torch.where(valid, indices, torch.full_like(indices, 0xFFFFFFFF)), dim=-1).values
+        indices = torch.where(indices == torch.roll(indices, 1, -1), torch.full_like(indices, 0xFFFFFFFF), indices)
+        indices = torch.sort(indices, dim=-1).values
+    tt_q, tt_idx = bf16_dev(q, device), idx_dev(indices, device)
+    grid = full_grid(device)
+    if plan_cols is not None:
+        g = device.compute_with_storage_grid_size()
+        grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(g.x - plan_cols, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
+    plan = (sparse_sdpa_plan5 if impl == "dm_trisc" else sparse_sdpa_plan)(tt_idx, T, grid)
+    rows = ttnn.to_torch(plan.staged_rows).reshape(-1).to(torch.int64) & 0xFFFFFFFF
+    staged = rows[rows != 0xFFFFFFFF]
+    assert bool((staged < T).all()), "plan rows out of range"
+    assert staged.numel() == staged.unique().numel(), "a row staged twice"
+    assert staged.numel() > 0 or T <= 4 * TOPK, "the plan staged nothing"
+    for seed in (92, 94):  # a second kv reuses the plan
+        tt_packed, reconstructed = make_scaled_kv_cache(device, 1, T, seed=seed)
+        planned = ttnn.to_torch(scaled_sdpa(tt_q, tt_packed, plan.indices, kc, staged_rows=plan.staged_rows))
+        unstaged = ttnn.to_torch(scaled_sdpa(tt_q, tt_packed, tt_idx, kc, stage_kv=False))
+        assert torch.equal(planned, unstaged)
+    assert_pcc_per_token(unstaged, golden(q, reconstructed, indices, SCALE, V_DIM))
+
+
 # ---- fused-dequant edge cases on a small scaled-FP8 shape ----
 SMALL_SCALED_SHAPE = (32, 32, 256, 128, 64)  # H, S, T, TOPK, kc
 

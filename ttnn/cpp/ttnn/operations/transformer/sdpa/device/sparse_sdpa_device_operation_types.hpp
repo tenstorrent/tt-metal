@@ -43,6 +43,9 @@ struct SparseSDPAInputs {
     Tensor indices;  // [1, 1, S, TOPK] uint32 ROW_MAJOR  (0xFFFFFFFF = masked)
     // [1, 1, 1, H] ROW_MAJOR BF16; scaled like QK.
     std::optional<Tensor> attention_sink;
+    // A sparse_sdpa_plan's staged-row list ([1,1,128,128] uint32, DRAM): `indices` are then the plan's rewritten
+    // indices and the op copies the listed rows into its L1 instead of planning its own staging.
+    std::optional<Tensor> staged_rows;
 };
 
 }  // namespace ttnn::prim

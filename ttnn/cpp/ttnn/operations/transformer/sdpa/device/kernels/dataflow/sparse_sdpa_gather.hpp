@@ -232,6 +232,7 @@ FORCE_INLINE void trid_ring_gather(
 // (i / NumBanks) % RUN, the same L1 address on every core. xy holds each core's NoC coordinates (x | y << 16).
 template <uint32_t NumCores, uint32_t SlotBytes, uint32_t NumBanks, uint32_t Run>
 struct KvStage {
+    static constexpr bool EXACT = false;
     static constexpr uint32_t RUN = Run;
     static constexpr uint32_t GROUP = NumBanks * RUN;
     static constexpr uint32_t SLOT_BYTES = SlotBytes;
@@ -302,6 +303,69 @@ struct KvStage {
         }
     }
 };
+
+// Staged rows of a sparse_sdpa_plan (kv_plan in sparse_sdpa_common.hpp), as the gathers see them (cf. KvStage).
+template <uint32_t NumCores, uint32_t SlotBytes>
+struct PlannedStage {
+    static constexpr bool EXACT = true;
+    static_assert(NumCores >= kv_plan::HOLDER_CORES, "a plan needs kv_plan::HOLDER_CORES staging cores");
+    uint32_t slots = 0;
+    const uint32_t* xy = nullptr;
+    uint32_t rows = 0;  // nonzero once the staged rows landed
+    static inline uint32_t coord[kv_plan::HOLDER_CORES];
+
+    FORCE_INLINE void init(uint32_t slots_l1, const uint32_t* xy_args) {
+        slots = slots_l1;
+        xy = xy_args;
+        for (uint32_t c = 0; c < kv_plan::HOLDER_CORES; ++c) {
+            coord[c] = noc_coord_of(get_noc_addr(xy[c] & 0xffffu, xy[c] >> 16, 0));
+        }
+    }
+    FORCE_INLINE void src_of(uint32_t v, uint32_t& c, uint32_t& l1) const {
+        c = coord[(v >> 16) & 0x7fffu];
+        l1 = slots + (v & 0xffffu) * SlotBytes;
+    }
+};
+
+// Copy owner (core, r)'s staged rows of a plan (page core * 2 + r of the row list at rows_addr) into its slots.
+template <
+    bool BlockCyclic,
+    uint32_t ChunkLocal,
+    uint32_t Sp,
+    uint32_t ShardStrideGap,
+    uint32_t SlabStrideGap,
+    uint32_t SlotBytes,
+    typename Accessor>
+FORCE_INLINE void plan_copy_rows(
+    uint32_t slots,
+    uint32_t rows_addr,
+    uint32_t core,
+    uint32_t r,
+    const Accessor& kv,
+    uint32_t page_offset,
+    uint32_t kv_rows) {
+    if (core >= kv_plan::HOLDER_CORES) {
+        return;
+    }
+    constexpr uint32_t PAGE = kv_plan::PAGE_WORDS * 4;
+    const uint32_t scratch = slots + 2 * kv_plan::SLOTS * SlotBytes + r * PAGE;
+    const InterleavedAddrGen<true> rows = {.bank_base_address = rows_addr, .page_size = PAGE};
+    noc_async_read(get_noc_addr(core * 2 + r, rows), scratch, PAGE);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    const volatile tt_l1_ptr uint32_t* list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
+    const uint32_t dst = slots + r * kv_plan::SLOTS * SlotBytes;
+    for (uint32_t i = 0; i < kv_plan::SLOTS; ++i) {
+        const uint32_t row = list[i];
+        if (row >= kv_rows) {
+            continue;  // EMPTY
+        }
+        const uint32_t page =
+            tt::block_cyclic::logical_to_physical_page<BlockCyclic, ChunkLocal, Sp, ShardStrideGap, SlabStrideGap>(row);
+        noc_async_read(kv.get_noc_addr(page_offset + page), dst + i * SlotBytes, SlotBytes);
+    }
+    noc_async_read_barrier();
+}
 
 // Lean K-gather issue (dedicated NoC mode, this kernel's noc_index). Per pick it writes the registers
 // ncrisc_noc_fast_read writes plus NOC_PACKET_TAG, under one command-buffer poll, instead of the three polls and a
@@ -384,11 +448,21 @@ FORCE_INLINE void trid_ring_gather_staged(
             lean_read::wait_trid(trid);  // pick i - D landed: its trid is free
         }
         const uint32_t n = picks[lo + i];
-        const uint32_t staged = stage.staged_row(n);
         uint32_t coord, src;
-        if (staged < stage.rows) {
-            stage.slot_src(staged, coord, src);
+        bool in_l1;
+        if constexpr (Stage::EXACT) {
+            in_l1 = static_cast<int32_t>(n) < 0;  // kv_plan::STAGED_BIT | holder core << 16 | slot
+            if (in_l1) {
+                stage.src_of(n, coord, src);
+            }
         } else {
+            const uint32_t staged = stage.staged_row(n);
+            in_l1 = staged < stage.rows;
+            if (in_l1) {
+                stage.slot_src(staged, coord, src);
+            }
+        }
+        if (!in_l1) {
             const uint32_t page =
                 tt::block_cyclic::logical_to_physical_page<BlockCyclic, ChunkLocal, Sp, ShardStrideGap, SlabStrideGap>(
                     n);
