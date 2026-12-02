@@ -298,3 +298,45 @@ Order message id 2483 (06:13 PST) came first in this run.
 4. Arm E, RULE.txt line 5 against it, TABLE.txt, page, conclusion, final `ttp obligation receipt o426`.
    6 s step-cache pairs: not started. Disk: delete regenerable files of finished builds in
    /home/smarton/fasth3/data/t1143 (look first, literal paths).
+
+## State 08:15 PST 12-02 (run 4191: f302 answer, arm ox read)
+
+- Update of 07:40 PST acted on. f302 answer (from code only) sent: notify queued for the user (full text
+  state/runs/4191/notify-f302.txt; over 2000 characters, so the alert is cut after a whole sentence), sulphur note
+  28dc8e7c57a4e1a0 (state/runs/4191/note-sulphur-f302.txt). The four reach the DiT on f302: serving release
+  c75421de8 sets them in the worker env at start (ltx_server/config.py:2201) and into os.environ before
+  `p._build_transformer()` at a swap (hotswap.py:1143 and :1315; worker.py:6134 keeps them); serving passes no
+  `agmm_mode`. On served ltx-rt 9cf21b09f31b they are read at agmm_config.py:110,
+  transformer_block_minimax_h3.py:157 and :182, attention_minimax_h3.py:224 (SDPA also per request at
+  pipeline_minimax_h3.py:3727). No log line at build prints them; the proof is the built model
+  (`b = pipeline._transformer.transformer_blocks[0]`: `b.attn.sdpa_matmul_fidelity`,
+  `b.attn.qkv_compute_kernel_config.math_fidelity`, `b.ff1_compute_kernel_config.math_fidelity` HiFi2,
+  `next(iter(b._ff1_pins.values())).compute_kernel_config.fp32_dest_acc_en` True), as drive_t1143.py `_applied` reads.
+- Cost from logs (no timing run): steady forward 1.79-1.82 s at tree defaults, 2.26-2.31 s with defaults off
+  (+0.47-0.49 s; 90 -> 113 s denoise over 49 forwards). Arm 'defaults off' also sets step cache 0 and AdaLN
+  precompute 0 at load, Sol attention 0 and low-res steps 0 per request; only the AdaLN precompute differs from arm a
+  at 10 s. The four's own share is all of it within noise (task #1125's pair with only the four off: 1.81 -> 2.29 s).
+- Arm ox (ring SDPA HiFi2 alone, job 177, chain done 08:00 PST) read and sent (state/runs/4191/notify-ox.txt):
+  device 119.976 s alley / 114.465 s hedgehog; median forward 2.124 / 2.173 s (A 1.786 / 1.820, B 2.256 / 2.311):
+  +0.34-0.35 s a forward, about 70% of the cost. Hedgehog sharpness f0/f2/f8/f24/f120: ox 0.82/0.75/0.76/0.70/0.77,
+  A 0.78/0.70/0.70/0.65/0.70, B 0.84/0.77/0.78/0.74/0.80. Static hedgehog text/leaves: ox 0.155/0.145,
+  A 0.191/0.177, B 0.139/0.135; alley plants/wall: ox 4.863/5.718, A 4.047/4.952, B 4.949/5.825. PSNR from frame 24:
+  alley ox-a 19.99 dB, ox-d 22.82 dB; hedgehog ox-a 28.47 dB, ox-d 32.62 dB. Alley face crop f216: eyes, nose, mouth
+  as in B; A smudged (one seed, pose differs). Reading: ring SDPA LoFi is the main one of the four.
+- crops.json has entries for the ox/og/of/oq/t tokens now (woman 760,380,224,256; reel 448,192,448,384).
+- Post-processing command that works (line 290's `fasth3-cpu python -I` form fails: taskset finds no `python`):
+  `cd /home/smarton/fasth3/tt-metal/tmp && /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-cpu
+  /home/smarton/fasth3/tt-metal/python_env/bin/python -I /home/smarton/fasth3/tt-metal/tt-project/t1143/post1143.py
+  <--measure|--method|--pair A B|--crops|--page|--table>`.
+- Queue 08:10 PST: og job 189, of job 190 wait on blx04; oq and e2 are refused by the lint while 8 FastH3 jobs
+  wait (the sequencer t1143-seq3 retries by itself); tl not submitted. origin/ltx-rt still 07d96d4d2f21.
+- Progress on o426 at 08:12 PST (next due by about 10:10 PST).
+
+### Next step on wake
+1. `bash tt-project/t1143/wait1143.sh og of` exit 0: read og and of as ox was read (--measure, --method,
+   --pair `<arm>` against a and d for both tokens, --crops, look at the alley face crops f216, renders.jsonl
+   median step_s), notify each (under 2000 characters, clip paths first), sulphur note with the per-switch cost,
+   `ttp note` for task #1150. Then oq the same way.
+2. tl -> landing of 09d9d8753dce as in the 07:50 section (task #1125 may land the same
+   `policy.PRUNED_SPEED_DEFAULTS_OFF` first: rebase, rerun the test file and `ttp checks --target origin/ltx-rt`).
+3. Arm E, RULE.txt line 5, TABLE.txt, page, conclusion, `ttp obligation receipt o426`. 6 s step-cache pairs: not started.
