@@ -218,7 +218,19 @@ class SsRemoteRuntime(V41PrefillRuntime):
         for slot, part in local.items():  # the stored prefix goes in while the remote computes
             self._write_blob(kv_caches, slot, part)
             self.stats["stored_rows"] += int(part["hi"])
-        blobs = {slot: f.result() for slot, f in calls.items()}
+        blobs = {}
+        for slot, f in calls.items():
+            try:
+                blobs[slot] = f.result()
+            except (
+                Exception
+            ) as e:  # 12-02: one remote failure must not kill the runner -- retry the slot once from row 0, no store
+                logger.warning(
+                    f"[ssport] slot {slot}: remote rows [{start[slot]}, {want[slot]}) failed ({str(e)[:300]}); retrying from 0"
+                )
+                local.pop(slot, None)
+                start[slot] = 0
+                blobs[slot] = self.client.prefill_rows(self.toks[slot][: want[slot]], 0, want[slot])
         t1 = time.time()
         for slot, blob in blobs.items():
             self._write_blob(kv_caches, slot, blob)

@@ -82,6 +82,8 @@ def entry_pool_rows(page_table_row, src: int, entries) -> torch.Tensor:
 def cs_deinterleave(per_col, n_entries: int) -> torch.Tensor:
     """Column-sharded key slab -> entries in order. per_col[c] = [n_local, D] rows of mesh column c (entry e = local * cols + c)."""
     cols = len(per_col)
+    if n_entries <= 0:
+        return torch.zeros(0, int(per_col[0].shape[-1]) if per_col else IDX_DIM, dtype=torch.bfloat16)
     nl = min(int(t.shape[0]) for t in per_col)
     assert nl * cols >= n_entries, (nl, cols, n_entries)
     st = torch.stack([t[:nl] for t in per_col], dim=1)  # [nl, cols, D]
@@ -182,7 +184,9 @@ def _key_rows(m, reader, src: int, r: int, u: int, ne: int, e0: int = 0) -> torc
     """index keys [e0, ne) of user u (e0 a multiple of the mesh columns: the column-strided slab keeps entry e on column e % cols)."""
     dec = m.index_owner[src]
     cols = int(m.cols)
-    if ne == 0:
+    if (
+        ne - e0 <= 0
+    ):  # 12-02: a hand-off whose rows all came from the runner's host store asks only for the windows (lo == E)
         return torch.zeros(0, IDX_DIM, dtype=torch.bfloat16)
     if getattr(dec, "cs", False):
         need = -(-ne // cols)

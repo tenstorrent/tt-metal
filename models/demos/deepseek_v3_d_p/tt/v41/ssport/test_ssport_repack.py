@@ -440,3 +440,11 @@ def test_released_user_is_refused():
     M = fake_M(m, [], {})
     with pytest.raises(AssertionError, match="not live"):
         X.user_state(M, 3, 600, reader=HostReader(m))
+
+
+def test_cs_deinterleave_empty_range():
+    """12-02 gate: a hand-off whose entry rows all came from the runner's host store asks for [E, E) -- zero keys, no crash."""
+    from models.demos.deepseek_v3_d_p.tt.v41.ssport.extract import cs_deinterleave
+
+    out = cs_deinterleave([torch.zeros(0, 128) for _ in range(8)], 0)
+    assert tuple(out.shape) == (0, 128)
