@@ -202,9 +202,6 @@ GroupNormParams check_support(
     if (!is_tile && input.layout() != Layout::ROW_MAJOR) {
         refuse_axis("layout", fmt::format("{}", input.layout()), "TILE, ROW_MAJOR");
     }
-    if (!gamma.has_value() && beta.has_value()) {
-        refuse_axis("affine", "'beta_only'", "gamma_beta, gamma_only, no_affine");
-    }
     if (ref != nullptr) {
         const DataType adt = ref->dtype();
         if (adt != DataType::BFLOAT16 && adt != DataType::FLOAT32 && adt != DataType::BFLOAT8_B) {
@@ -362,6 +359,7 @@ ttsl::hash::hash_t GroupNormDeviceOperation::compute_program_hash(
         p.is_rm,
         p.has_gamma,
         p.has_beta,
+        p.gamma_one,
         p.grid_x,
         p.grid_y,
         p.out_writer_chunks,

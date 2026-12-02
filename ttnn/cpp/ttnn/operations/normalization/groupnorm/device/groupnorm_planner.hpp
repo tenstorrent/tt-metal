@@ -61,7 +61,9 @@ inline uint32_t pilot_tile_bytes(const Formats& f) {
 struct PlanInputs {
     uint32_t N = 0, HW = 0, C = 0, G = 0;
     bool is_rm = false;
-    bool has_gamma = false, has_beta = false;
+    // has_gamma: compute expands against a gamma map. gamma_one: beta without gamma, so that map is all ones (the
+    // reader's GAMMA_ONES) and the gamma + beta program runs unchanged.
+    bool has_gamma = false, has_beta = false, gamma_one = false;
     bool in_place = false;
     bool out_l1 = false;
     Formats fmt;
@@ -88,7 +90,7 @@ struct Plan {
     uint32_t span_tiles = 0, gps = 0, S = 0, gx = 0, W = 0, G_core = 0, U = 0, P = 0, cpi = 0;
     uint32_t h = 0, T = 0, R = 0, rows_core_max = 0, B_max = 0, K_max = 0, K_alloc = 0;
     bool stream = false;
-    bool is_rm = false, has_gamma = false, has_beta = false;
+    bool is_rm = false, has_gamma = false, has_beta = false, gamma_one = false;
     uint32_t grid_x = 0, grid_y = 0;
     uint64_t l1_budget = 0;
     uint64_t footprint = 0;

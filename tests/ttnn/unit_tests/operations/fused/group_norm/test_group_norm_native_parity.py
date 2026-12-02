@@ -10,6 +10,7 @@ Calls the previous (native) group_norm accepted that only need host-side handlin
   * epsilon <= 0.
   * packed ROW_MAJOR (1, 1, K, 32) weight / bias with more rows than native read; fewer rows stay a ValueError.
   * zero-volume input: cloned to memory_config, after the rank and num_groups checks native ran first.
+  * bias without weight, plain or in native's packed layout, interleaved and sharded.
 """
 
 import pytest
@@ -248,3 +249,110 @@ def test_zero_volume_still_checks_num_groups(device, expect_error):
     tt_x = _zero_volume_input(device, (1, 1, 0, 64), TILE)
     with expect_error(ValueError, r"(?i)num_groups"):
         ttnn.group_norm(tt_x, 3, epsilon=EPS, inplace=False)
+
+
+# --- bias without weight ------------------------------------------------------------------------------------------
+
+
+def _rm_affine(t, device, dtype=BF16):
+    torch_dtype = torch.float32 if dtype == ttnn.float32 else torch.bfloat16
+    return ttnn.from_torch(t.to(torch_dtype), dtype=dtype, layout=RM, device=device, memory_config=DRAM)
+
+
+def test_bias_only_dram_packed(device):
+    """Native test_group_norm_optional_weight_bias[bias_only]: DRAM TILE, bias packed by
+    dram_group_norm_params_from_torch."""
+    torch.manual_seed(0)
+    N, C, H, W, G = 1, 128, 64, 1, 32
+    x = torch.rand((N, 1, H * W, C), dtype=torch.bfloat16)
+    b = torch.rand((C,), dtype=torch.bfloat16)
+    grid = ttnn.determine_expected_group_norm_dram_grid_size(
+        device=device, num_channels=C, num_groups=G, input_nhw=N * H * W
+    )
+    beta_t = ttnn.dram_group_norm_params_from_torch(b.float(), C, G, device, core_grid=grid, return_mask=False)
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=TILE)
+
+    out = ttnn.group_norm(
+        tt_x, num_groups=G, epsilon=EPS, bias=beta_t, memory_config=DRAM, core_grid=grid, inplace=False
+    )
+
+    check_output(
+        out,
+        torch_group_norm(x, G, beta=b, eps=EPS),
+        shape=[N, 1, H * W, C],
+        dtype=BF16,
+        expected_layout=TILE,
+        tolerance=TOLERANCES[BF16],
+    )
+
+
+def test_bias_only_height_sharded_packed(device):
+    """Native test_group_norm_with_height_sharded_optional_weight_bias[bias_only]: RM, HEIGHT_SHARDED on 8x1 cores
+    (COL_MAJOR), bias packed by create_group_norm_weight_bias_rm, the default (in place) call."""
+    torch.manual_seed(0)
+    N, C, H, W, G = 1, 320, 32, 32, 16
+    x = torch.rand((N, 1, H * W, C), dtype=torch.bfloat16)
+    b = torch.rand((C,), dtype=torch.bfloat16)
+    beta_t = _rm_affine(ttnn.create_group_norm_weight_bias_rm(b, C, 1), device)
+    mem = shard_config(
+        (N * H * W // 8, C),
+        (8, 1),
+        HEIGHT,
+        layout=RM,
+        dtype=BF16,
+        orientation=ttnn.ShardOrientation.COL_MAJOR,
+        device=device,
+    )
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=RM, memory_config=mem)
+
+    out = ttnn.group_norm(tt_x, num_groups=G, epsilon=EPS, bias=beta_t, memory_config=mem)
+
+    check_output(
+        out,
+        torch_group_norm(x, G, beta=b, eps=EPS),
+        shape=[N, 1, H * W, C],
+        dtype=BF16,
+        expected_layout=RM,
+        tolerance=BF16_SHARDED_TOLERANCE,
+    )
+
+
+def _check_bias_only(device, x, G, b, *, dtype, layout, mem, tolerance):
+    """bias alone matches torch, and equals weight = ones bit for bit (the op runs the weight + bias program with a
+    unit weight)."""
+    tt_b = _rm_affine(b.reshape(1, 1, 1, -1), device, dtype)
+    ones = _rm_affine(torch.ones_like(b).reshape(1, 1, 1, -1), device, dtype)
+    tt_x = create_ttnn_input_tensor(x, device, dtype=dtype, layout=layout, memory_config=mem)
+
+    out = ttnn.group_norm(tt_x, G, bias=tt_b, epsilon=EPS, inplace=False)
+    with_ones = ttnn.group_norm(tt_x, G, weight=ones, bias=tt_b, epsilon=EPS, inplace=False)
+
+    check_output(
+        out,
+        torch_group_norm(x, G, beta=b, eps=EPS),
+        shape=list(x.shape),
+        dtype=dtype,
+        expected_layout=layout,
+        tolerance=tolerance,
+    )
+    assert torch.equal(ttnn.to_torch(out), ttnn.to_torch(with_ones))
+
+
+def test_bias_only_block_sharded(device):
+    torch.manual_seed(0)
+    shape, G = (1, 1, 256, 640), 32
+    x = torch.randn(shape).to(torch.bfloat16)
+    b = torch.randn(shape[-1]).to(torch.bfloat16)
+    mem = block_shard_memory_config(shape, (4, 4), layout=TILE, dtype=BF16, device=device)
+    _check_bias_only(device, x, G, b, dtype=BF16, layout=TILE, mem=mem, tolerance=BF16_SHARDED_TOLERANCE)
+
+
+@pytest.mark.parametrize("dtype", [BF16, ttnn.float32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("C, G", [(128, 8), (96, 32)], ids=["even_groups", "odd_groups"])
+def test_bias_only_rm_interleaved(device, dtype, C, G):
+    """ROW_MAJOR DRAM interleaved; 96 / 32 = 3 channels per group takes the reader's per-element bf16 map build."""
+    torch.manual_seed(0)
+    torch_dtype = torch.float32 if dtype == ttnn.float32 else torch.bfloat16
+    x = torch.randn((1, 1, 256, C)).to(torch_dtype)
+    b = torch.randn(C).to(torch_dtype)
+    _check_bias_only(device, x, G, b, dtype=dtype, layout=RM, mem=None, tolerance=TOLERANCES[dtype])

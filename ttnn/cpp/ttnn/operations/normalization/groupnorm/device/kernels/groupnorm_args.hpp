@@ -131,6 +131,11 @@ enum : uint32_t {
 };
 }  // namespace reader_ct
 
+// reader_ct::HAS_GAMMA value for beta without gamma: the reader writes 1.0 into the gamma map instead of reading a
+// gamma tensor. Compute gets HAS_GAMMA = 1 and runs the gamma + beta program unchanged; its products by 1.0 are exact,
+// so the result is bit-identical to passing gamma = ones.
+constexpr uint32_t GAMMA_ONES = 2;
+
 namespace compute_ct {
 enum : uint32_t {
     W,

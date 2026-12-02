@@ -187,7 +187,7 @@ constexpr uint32_t cb_amap = HAS_GAMMA ? cb_gamma_rows : cb_group_map;
 constexpr bool EXP_TRANSPOSE = !HAS_GAMMA;
 constexpr uint32_t K_B = HAS_BETA ? 2 : 1;  // b' matmul inner tiles: [mean*rstd] (+ [e] against the beta map)
 static_assert(
-    !HAS_BETA || HAS_GAMMA, "the beta map rides in cb_gamma_rows behind the gamma map (beta-only is refused)");
+    !HAS_BETA || HAS_GAMMA, "the beta map rides in cb_gamma_rows behind the gamma map (beta alone: a map of ones)");
 // Expand matmul subblocking: every subblock is EXP_SBW_E = min(W, 4) tiles wide (one short init per product, a full
 // fp32 half-sync DEST per subblock). W % 4 != 0: the last subblock is placed at column W - 4 (overlapping its
 // predecessor) and packs only its trailing EXP_LAST tiles. So W = 5 runs 2 subblocks, not W / EXP_SBW = 5.

@@ -280,6 +280,7 @@ Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows, int64_t in_dept
     p.is_rm = in.is_rm;
     p.has_gamma = in.has_gamma;
     p.has_beta = in.has_beta;
+    p.gamma_one = in.gamma_one;
     p.grid_x = in.grid_x;
     p.grid_y = in.grid_y;
     p.l1_budget = static_cast<uint64_t>(l1_budget);
@@ -642,6 +643,7 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows) {
     p.is_rm = s.is_rm;
     p.has_gamma = in.has_gamma;
     p.has_beta = in.has_beta;
+    p.gamma_one = in.gamma_one;
     p.grid_x = in.grid_x;
     p.grid_y = in.grid_y;
     p.l1_budget = static_cast<uint64_t>(l1_budget);

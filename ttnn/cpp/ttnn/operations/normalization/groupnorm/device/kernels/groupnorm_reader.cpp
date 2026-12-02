@@ -175,6 +175,9 @@ void kernel_main() {
     constexpr bool IS_RM = get_compile_time_arg_val(reader_ct::IS_RM) != 0;
     constexpr bool HAS_GAMMA = get_compile_time_arg_val(reader_ct::HAS_GAMMA) != 0;
     constexpr bool HAS_BETA = get_compile_time_arg_val(reader_ct::HAS_BETA) != 0;
+    // Beta without gamma: no gamma tensor; the gamma map holds 1.0 where a gamma value would go (args header).
+    constexpr bool GAMMA_ONE = get_compile_time_arg_val(reader_ct::HAS_GAMMA) == gn_args::GAMMA_ONES;
+    static_assert(!GAMMA_ONE || HAS_BETA, "a unit gamma map is only built for beta without gamma");
     // CT arg reader_ct::R: the gather tile rows (compute / writer only).
     constexpr uint32_t CG = get_compile_time_arg_val(reader_ct::CG);
     constexpr uint32_t WT_TOTAL = get_compile_time_arg_val(reader_ct::WT_TOTAL);
@@ -435,7 +438,9 @@ void kernel_main() {
                     for (uint32_t f = 0; f < (AFF_BFP8 ? 3u : 2u); ++f) {
                         const uint32_t dst = staging + t * AFF_TILE_STAGE + f * ROW0_READ_BYTES;
                         const uint32_t off = f < 2 ? AFF_HDR_BYTES + f * AFF_FACE_BYTES : 0;
-                        noc_async_read(gamma_acc.get_noc_addr(t0 + t, off), dst, ROW0_READ_BYTES);
+                        if constexpr (!GAMMA_ONE) {
+                            noc_async_read(gamma_acc.get_noc_addr(t0 + t, off), dst, ROW0_READ_BYTES);
+                        }
                         if constexpr (HAS_BETA) {
                             noc_async_read(
                                 beta_acc.get_noc_addr(t0 + t, off), dst + AFFINE_STAGE_BYTES, ROW0_READ_BYTES);
@@ -445,7 +450,9 @@ void kernel_main() {
             } else {
                 const uint32_t lo = (xs * AFF_ELEM) & ~(ALIGN - 1);
                 const uint32_t len = ((xs + vc) * AFF_ELEM - lo + ALIGN - 1) & ~(ALIGN - 1);
-                noc_async_read(gamma_acc.get_noc_addr(0, lo), staging, len);
+                if constexpr (!GAMMA_ONE) {
+                    noc_async_read(gamma_acc.get_noc_addr(0, lo), staging, len);
+                }
                 if constexpr (HAS_BETA) {
                     noc_async_read(beta_acc.get_noc_addr(0, lo), staging + AFFINE_STAGE_BYTES, len);
                 }
@@ -480,7 +487,7 @@ void kernel_main() {
                 // run (loaded before the stores), with the face row's shared exponent (+128); the map build below
                 // then reads bf16 (AFF_ELEM = 2).
                 const uint32_t nt = ((xs & 31) + vc + 31) >> 5;
-                for (uint32_t s = 0; s < (HAS_BETA ? 2u : 1u); ++s) {
+                for (uint32_t s = GAMMA_ONE ? 1u : 0u; s < (HAS_BETA ? 2u : 1u); ++s) {
                     for (uint32_t t = 0; t < nt; ++t) {
                         const uint32_t tb = staging + s * AFFINE_STAGE_BYTES + t * AFF_TILE_STAGE;
                         for (uint32_t f = 0; f < 2; ++f) {
@@ -515,7 +522,15 @@ void kernel_main() {
                     const uint32_t w = aff_idx(xs, ch) / EPW;
                     // Word of (tile v >> 5, half (v >> 4) & 1, row 0, lane v & 15).
                     const uint32_t base = ((v >> 5) * 1024 + ((v >> 4) & 1) * 256 + (v & 15)) / EPW;
-                    copy_run(gm + base + ((lane >> 4) * 512 + (lane & 15) * 16) / EPW, gs + w, nw, 0);
+                    volatile tt_l1_ptr uint32_t* gd = gm + base + ((lane >> 4) * 512 + (lane & 15) * 16) / EPW;
+                    if constexpr (GAMMA_ONE) {
+                        constexpr uint32_t ONE = AFF_ELEM == 4 ? 0x3F800000u : (BF16_ONE << 16) | BF16_ONE;
+                        for (uint32_t i = 0; i < nw; ++i) {
+                            gd[i] = ONE;
+                        }
+                    } else {
+                        copy_run(gd, gs + w, nw, 0);
+                    }
                     if constexpr (HAS_BETA) {
                         copy_run(bm + base, bs + w, nw, NEG);  // -beta
                     }
@@ -531,7 +546,11 @@ void kernel_main() {
                     for (uint32_t i = 0; v + i < ve; ++i) {
                         const uint32_t col = ((v + i) >> 5) * 1024 + row0_lane((v + i) & 31);
                         const uint32_t si = aff_idx(xs, ch + i);
-                        gm[col + (lane >> 4) * 512 + (lane & 15) * 16] = gs[si];
+                        if constexpr (GAMMA_ONE) {
+                            gm[col + (lane >> 4) * 512 + (lane & 15) * 16] = BF16_ONE;
+                        } else {
+                            gm[col + (lane >> 4) * 512 + (lane & 15) * 16] = gs[si];
+                        }
                         if constexpr (HAS_BETA) {
                             bm[col] = bs[si] ^ 0x8000;  // -beta
                         }

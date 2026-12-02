@@ -93,6 +93,7 @@ nb::dict plan_group_norm(
     out["is_rm"] = plan.is_rm;
     out["has_gamma"] = plan.has_gamma;
     out["has_beta"] = plan.has_beta;
+    out["gamma_one"] = plan.gamma_one;
     out["grid_x"] = plan.grid_x;
     out["grid_y"] = plan.grid_y;
     out["l1_budget"] = plan.l1_budget;

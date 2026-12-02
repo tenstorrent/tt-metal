@@ -102,8 +102,9 @@ planner::PlanInputs plan_inputs(const GroupNormParams& attrs, const GroupNormInp
         .C = static_cast<uint32_t>(shape[3]),
         .G = attrs.num_groups,
         .is_rm = input.layout() == Layout::ROW_MAJOR,
-        .has_gamma = t.gamma.has_value(),
+        .has_gamma = t.gamma.has_value() || t.beta.has_value(),
         .has_beta = t.beta.has_value(),
+        .gamma_one = !t.gamma.has_value() && t.beta.has_value(),
         .in_place = attrs.in_place,
         .out_l1 = attrs.out_l1,
         .fmt = planner::formats_of(input, t.gamma, t.beta),
@@ -262,7 +263,7 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
     reader_ct[args::reader_ct::W] = W;
     reader_ct[args::reader_ct::CHUNK_HT] = h;
     reader_ct[args::reader_ct::IS_RM] = is_rm ? 1 : 0;
-    reader_ct[args::reader_ct::HAS_GAMMA] = hg;
+    reader_ct[args::reader_ct::HAS_GAMMA] = plan.gamma_one ? args::GAMMA_ONES : hg;
     reader_ct[args::reader_ct::HAS_BETA] = hb;
     reader_ct[args::reader_ct::R] = R;
     reader_ct[args::reader_ct::CG] = plan.Cg;
