@@ -16,7 +16,10 @@ import torch
 import ttnn
 
 from tests.ttnn.nightly.unit_tests.operations.experimental.quasar import test_matmul_unified_prefetcher as unified
-from tests.ttnn.unit_tests.operations.prefetcher_common import tensor_prefetcher_session
+from tests.ttnn.unit_tests.operations.prefetcher_common import (
+    make_recv_contig_grouped_weight,
+    tensor_prefetcher_session,
+)
 from tests.ttnn.unit_tests.operations.transformers import test_prefetcher_BH_tensor_large as bh
 from tests.ttnn.utils_for_testing import assert_with_pcc
 from tt_py_test_utils_common.utility_functions import is_quasar
@@ -60,9 +63,54 @@ def test_unified_matmul_auto_placement(device, prefetcher):
         unified._check(ttnn.to_torch(setup.matmul(device, None)), setup.golden)
 
 
-def _sparse_setup(device, weight_layout="recv_contig_contiguous"):
-    setup = bh._sparse_pipe_setup(device, weight_layout)
-    _space, pipes = bh._make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], 4 * setup["entry_size"])
+def _sparse_setup(device, weight_layout="recv_contig_contiguous", recv_per_bank=2, in0_block_w=1):
+    """An expert stack [1, E, K, N] over recv_per_bank receivers per DRAM bank (one N tile and K / in0_block_w K blocks
+    each), its activation and program config, and pipes of four K blocks: bh._sparse_pipe_setup with those two knobs."""
+    banks = device.dram_grid_size().x
+    receivers = banks * recv_per_bank
+    E, M, K, N = 8, TILE, 2 * receivers * TILE, receivers * TILE
+    strategy = bh._SPARSE_WEIGHT_LAYOUTS[weight_layout]
+    torch.manual_seed(0)
+    pt_weight = torch.randn(1, E, K, N)
+    pt_act = torch.randn(1, 1, M, K)
+    setup = {
+        "E": E,
+        "M": M,
+        "N": N,
+        "pt_act": pt_act,
+        "pt_weight": pt_weight,
+        "is_input_a_sparse": False,
+        "dtype": ttnn.bfloat16,
+        "tt_act": ttnn.from_torch(
+            pt_act, device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        ),
+        "tt_weight": make_recv_contig_grouped_weight(
+            device, pt_weight, banks, receivers, ttnn.bfloat16, distribution_strategy=strategy
+        ),
+        "program_config": ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+            compute_with_storage_grid_size=(banks, recv_per_bank),
+            in0_block_w=in0_block_w,
+            out_subblock_h=1,
+            out_subblock_w=1,
+            out_block_h=1,
+            out_block_w=1,
+            per_core_M=1,
+            per_core_N=1,
+            fuse_batch=False,
+            fused_activation=None,
+            mcast_in0=True,
+            gather_in0=False,
+            hop_cores=ttnn.CoreRangeSet([]),
+            num_global_cb_receivers=recv_per_bank,
+            untilize_out=False,
+            stream_in1=False,
+        ),
+    }
+    contiguous = strategy == ttnn.ShardDistributionStrategy.CONTIGUOUS_1D
+    bank_to_receivers = bh._bank_to_receivers(contiguous, banks, recv_per_bank, banks)
+    _space, pipes = bh._make_tensor_prefetcher_pipes(
+        device, bank_to_receivers, 4 * in0_block_w * bh._bytes_per_tile(ttnn.bfloat16)
+    )
     return setup, pipes
 
 
@@ -78,6 +126,25 @@ def test_sparse_matmul(device, prefetcher, weight_layout, nnz_given):
             ttnn.synchronize_device(device)
             out = bh._sparse_matmul_over_pipes(setup, pipes, sparsity, nnz=len(active) if nnz_given else None)
             bh._check_sparse_output(setup, out, active, f"sparse {weight_layout} run={run}")
+
+
+@needs_prefetcher
+@pytest.mark.parametrize(
+    "weight_layout,recv_per_bank,in0_block_w",
+    [("recv_contig_strided", 1, 1), ("recv_contig_contiguous", 2, 2)],
+    ids=["one_receiver_per_bank", "two_tile_K_blocks"],
+)
+@pytest.mark.parametrize("nnz_given", [True, False], ids=["nnz_given", "nnz_none"])
+def test_sparse_matmul_layouts(device, prefetcher, weight_layout, recv_per_bank, in0_block_w, nnz_given):
+    """A ROUND_ROBIN_1D expert stack with one receiver per DRAM bank, which ttnn also gives a derived WIDTH_SHARDED
+    shard spec, and K blocks of two tiles."""
+    setup, pipes = _sparse_setup(device, weight_layout, recv_per_bank=recv_per_bank, in0_block_w=in0_block_w)
+    with tensor_prefetcher_session(device):
+        for run, active in enumerate([(0, 2, 3, 6), (1, 4, 5, 7)]):
+            sparsity = bh._to_device_mask(device, bh._sparse_mask(setup["E"], active))
+            ttnn.synchronize_device(device)
+            out = bh._sparse_matmul_over_pipes(setup, pipes, sparsity, nnz=len(active) if nnz_given else None)
+            bh._check_sparse_output(setup, out, active, f"sparse recv_per_bank={recv_per_bank} run={run}")
 
 
 def _l1_mask(device, E, active):
