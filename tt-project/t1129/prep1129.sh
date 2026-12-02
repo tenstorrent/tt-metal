@@ -1,0 +1,39 @@
+#!/bin/bash
+# prep1129.sh <ltx-rt commit>: the data folder of task #1129 (CPU only, safe to rerun).
+#   tree-<sha12>/         python tree of the commit (the built libraries come from task 889's worktree)
+#   dit_cache/minimax-h3  a copy of task #1109's cache folder: folders of our own holding links to the converted
+#                         leaves (read only), so a lock file lands here, never in another task's or sulphur's folder
+#   jit                   kernel cache, a reflink copy of task #1100's (same build, task 889)
+#   cases.json            ex4 = the video half of chat-int's ex4 prompt (the text after 'Generated video:')
+set -eo pipefail
+SHA=$1
+G=/home/smarton/fasth3/tt-metal
+R=/home/smarton/fasth3/data/t1129; Q=/home/smarton/fasth3/data/t1109
+[ ${#SHA} = 40 ] || { echo "usage: prep1129.sh <40-char commit>"; exit 2; }
+mkdir -p $R/tmp $R/out
+T=$R/tree-${SHA:0:12}
+if [ ! -e $T/COMMIT ]; then
+    rm -rf $T.new; mkdir -p $T.new
+    git -C $G archive $SHA models tests tt_py_test_utils_common conftest.py pytest.ini | tar -x -C $T.new
+    echo $SHA > $T.new/COMMIT
+    mv $T.new $T
+fi
+[ -d $R/dit_cache ] || { rm -rf $R/dit_cache.new; cp -a $Q/dit_cache $R/dit_cache.new; find $R/dit_cache.new -name '*.lock' -delete; mv $R/dit_cache.new $R/dit_cache; }
+[ -d $R/jit ] || { rm -rf $R/jit.new; nice -n 19 cp -a --reflink=auto /home/smarton/fasth3/data/t1100/jit $R/jit.new; mv $R/jit.new $R/jit; }
+/home/smarton/fasth3/tt-metal/python_env/bin/python -I - <<'PY'
+import hashlib, json, os
+R = "/home/smarton/fasth3/data/t1129"
+M = "/home/smarton/chat-int/deploy/monitor/mode_matrix_inputs"
+cases = {}
+for case, want in (("ex4", (1215, "f5588a0c87f7")),):  # the text after 'Generated video:'
+    text = open(f"{M}/{case}/prompt.txt").read()
+    video = text[text.index("Generated video:") + len("Generated video:"):].strip()
+    got = (len(video), hashlib.sha256(video.encode()).hexdigest()[:12])
+    assert got == want, (case, got, want)
+    cases[case] = {"video_prompt": video, "chars": got[0], "sha256": hashlib.sha256(video.encode()).hexdigest()}
+json.dump(cases, open(f"{R}/cases.json.tmp", "w"), indent=1)
+os.replace(f"{R}/cases.json.tmp", f"{R}/cases.json")
+print("PREP1129 cases", {k: (v["chars"], v["sha256"][:12]) for k, v in cases.items()})
+PY
+[ -z "$(find $R/dit_cache -maxdepth 4 -xtype l | head -1)" ] || { echo "PREP1129 broken link"; exit 3; }
+echo "PREP1129 ok $T"
