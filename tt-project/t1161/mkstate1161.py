@@ -2,8 +2,9 @@
 
 auth-bf16  the authors' embeddings rounded to bfloat16: what the device job's auth arm uploads.
 own        the device's own encode of the same prompt: the first copy in the job's .emb.pt, its first 270 rows.
+auth       the authors' embeddings unchanged (arms that change something else).
 
-usage: mkstate1161.py <auth-bf16|own> <r3 text-state.pt> <out text-state.pt> [<device .emb.pt>]
+usage: mkstate1161.py <auth-bf16|own|auth> <r3 text-state.pt> <out text-state.pt> [<device .emb.pt>]
 """
 import sys
 
@@ -13,7 +14,9 @@ arm, ref_state, out = sys.argv[1:4]
 state = torch.load(ref_state, weights_only=False)  # written by task 1124's own run: a PipelineState's two dicts
 theirs = state["values"]["prompt_embeds"]
 n, width = theirs.shape[-2:]
-if arm == "auth-bf16":
+if arm == "auth":
+    new = theirs.clone()
+elif arm == "auth-bf16":
     new = theirs.to(torch.bfloat16).float()
 elif arm == "own":
     dump = torch.load(sys.argv[4], weights_only=True)

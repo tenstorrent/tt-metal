@@ -1,6 +1,12 @@
 #!/usr/bin/env python
-"""t1161: tt-project/t1124/ref1124.py with one addition, --stop-after N (the run ends once N forwards are on
-disk). cpurun1161.sh runs it on r3's setup with a text-state.pt whose prompt embeddings mkstate1161.py swapped.
+"""t1161: tt-project/t1124/ref1124.py with three additions. cpurun1161.sh runs it on r3's setup.
+--stop-after N           the run ends once N forwards are on disk (with a text-state.pt whose prompt embeddings
+                         mkstate1161.py swapped: the embeddings arms).
+--transformer-dtype bf16 the transformer loaded in bfloat16 as the authors' examples load it for a GPU (their
+                         _keep_in_fp32_modules stay fp32): what bf16 arithmetic alone does to a forward.
+--merge port             r3 only: no PEFT adapter; each target weight is W + (alpha / rank) * B @ A in fp32, rounded
+                         to bf16 as our port rounds it (pipeline_minimax_h3_turbo.py: _round_bf16_stochastic, one
+                         generator seeded 0, targets in sorted order), then run in fp32.
 
 CPU reference clips made with code that is not ours (FastH3 task 1124, user order o410).
 
@@ -53,6 +59,8 @@ ap.add_argument("--replay-only", action="store_true",
                      "(bf16, half the host memory) and never called; a forward that would be computed ends the run")
 ap.add_argument("--stop-after", type=int, default=0,
                 help="t1161: end the run once this many forwards are on disk (0: the whole clip)")
+ap.add_argument("--transformer-dtype", choices=("fp32", "bf16"), default="fp32")
+ap.add_argument("--merge", choices=("peft", "port"), default="peft")
 a = ap.parse_args()
 
 os.environ["HF_HUB_OFFLINE"] = "1"
@@ -177,6 +185,8 @@ if a.replay_only:
     if not (out / "forward00.pt").exists():
         raise SystemExit("--replay-only: no forward on disk")
     pipe.load_components(**dict(load_kwargs, dtype={"transformer": torch.bfloat16, "default": torch.float32}))
+elif a.transformer_dtype == "bf16":
+    pipe.load_components(**dict(load_kwargs, dtype={"transformer": torch.bfloat16, "default": torch.float32}))
 else:
     pipe.load_components(**load_kwargs)
 must_have(pipe)
@@ -207,30 +217,49 @@ else:
         missing = [m for m in plan if not isinstance(modules.get(m), torch.nn.Linear)]
         if missing:
             raise SystemExit(f"{len(missing)} adapter targets are no Linear here, e.g. {missing[:4]}")
-        transformer.add_adapter(
-            LoraConfig(r=rank, lora_alpha=alpha, lora_dropout=0.0, bias="none", target_modules=sorted(plan),
-                       init_lora_weights=True),
-            adapter_name="lightx2v",
-        )
-        parameters = dict(transformer.named_parameters())
-        expected = {n for n in parameters if ".lora_A.lightx2v." in n or ".lora_B.lightx2v." in n}
-        tensors = {f"{m}.lora_{ab}.lightx2v.weight": handle.get_tensor(k) for m, d in plan.items()
-                   for ab, k in d.items()}
-        if expected != set(tensors):
-            raise SystemExit(f"adapter and file disagree: {len(expected - set(tensors))} without a tensor, "
-                             f"{len(set(tensors) - expected)} without a parameter")
-        for name, tensor in tensors.items():
-            parameter = parameters[name]
-            if parameter.shape != tensor.shape:
-                raise SystemExit(f"shape of {name}")
-            parameter.copy_(tensor.to(parameter.dtype))
-            parameter.requires_grad_(False)
+        if a.merge == "port":
+            # our port's merge, pipeline_minimax_h3_turbo.py (_read_transformer_state, _add_delta), on fp32 copies
+            # of the checkpoint's bf16 weights
+            def round_bf16_stochastic(tensor, generator):
+                bits = tensor.float().contiguous().view(torch.int32)
+                noise = torch.randint(0, 1 << 16, bits.shape, dtype=torch.int32, generator=generator)
+                return ((bits + noise) & ~0xFFFF).view(torch.float32).to(torch.bfloat16)
+
+            generator = torch.Generator().manual_seed(0)
+            for module in sorted(plan):
+                weight = modules[module].weight
+                assert weight.dtype == torch.float32 and torch.equal(weight, weight.to(torch.bfloat16).float())
+                delta = (alpha / rank) * (handle.get_tensor(plan[module]["B"]).float()
+                                          @ handle.get_tensor(plan[module]["A"]).float())
+                weight.copy_(round_bf16_stochastic(weight + delta, generator).float())
+            say(f"LightX2V adapter merged our port's way into {len(plan)} weights (fp32 sum, stochastic bf16 rounding)")
+        else:
+            transformer.add_adapter(
+                LoraConfig(r=rank, lora_alpha=alpha, lora_dropout=0.0, bias="none", target_modules=sorted(plan),
+                           init_lora_weights=True),
+                adapter_name="lightx2v",
+            )
+            parameters = dict(transformer.named_parameters())
+            expected = {n for n in parameters if ".lora_A.lightx2v." in n or ".lora_B.lightx2v." in n}
+            tensors = {f"{m}.lora_{ab}.lightx2v.weight": handle.get_tensor(k) for m, d in plan.items()
+                       for ab, k in d.items()}
+            if expected != set(tensors):
+                raise SystemExit(f"adapter and file disagree: {len(expected - set(tensors))} without a tensor, "
+                                 f"{len(set(tensors) - expected)} without a parameter")
+            for name, tensor in tensors.items():
+                parameter = parameters[name]
+                if parameter.shape != tensor.shape:
+                    raise SystemExit(f"shape of {name}")
+                parameter.copy_(tensor.to(parameter.dtype))
+                parameter.requires_grad_(False)
+            say(f"adapter parameters are {sorted({str(parameters[n].dtype) for n in tensors})}")
     pipe.scheduler.set_shift(a.lx_shift)
     call_kwargs["num_inference_steps"] = 5
     say(f"LightX2V adapter: {len(plan)} modules, rank {rank}, alpha {alpha}, video shift {pipe.scheduler.shift}, "
         f"audio shift {pipe.audio_scheduler.shift}, 5 sigma points")
     recipe = dict(adapter="lightx2v", rank=rank, alpha=alpha, video_shift=float(pipe.scheduler.shift),
-                  audio_shift=float(pipe.audio_scheduler.shift), steps_passed=5)
+                  audio_shift=float(pipe.audio_scheduler.shift), steps_passed=5, merge=a.merge,
+                  transformer_dtype=a.transformer_dtype)
 
 transformer.set_attention_backend("native")
 if getattr(pipe, "audio_vae", None) is not None:
