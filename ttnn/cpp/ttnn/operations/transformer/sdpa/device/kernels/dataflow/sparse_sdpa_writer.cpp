@@ -41,6 +41,9 @@ void kernel_main() {
     constexpr uint32_t q_tiles = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::Q_TILES);
     constexpr uint32_t passes = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::PASSES);
     constexpr bool fp32_state = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::FP32_STATE) != 0;
+    constexpr uint32_t paged_pool = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::PAGED_POOL);
+    constexpr uint32_t paged_blocks = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::PAGED_BLOCKS);
+    constexpr uint32_t paged_k_chunk = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::K_CHUNK);
     constexpr auto out_args =
         TensorAccessorArgs<sparse_sdpa::writer_ct_arg::END, sparse_sdpa::writer_common_arg::END>();
     // kv carries a RUNTIME tensor shape (T dim in common runtime args), so its accessor spans both arg streams.
@@ -162,7 +165,15 @@ void kernel_main() {
                 if (empty) {
                     break;  // empty HEAD segment: no gather, no ack
                 }
-                if constexpr (scaled_kv) {
+                if constexpr (paged_pool != 0) {
+                    // Paged TILE cache: the odd head-dim tiles of the request's pools (`split` = pool count).
+                    sparse_sdpa::paged_pool_gather<
+                        paged_pool,
+                        k_dim / tt::constants::TILE_WIDTH,
+                        paged_k_chunk / tt::constants::TILE_HEIGHT,
+                        paged_blocks>(noc, kv, dst_l1, idx_ptr, base, split, kv_batch_page_offset, 1, 2);
+                    noc.async_read_barrier();
+                } else if constexpr (scaled_kv) {
                     sparse_sdpa::trid_ring_gather<
                         block_cyclic,
                         bc_chunk_local,

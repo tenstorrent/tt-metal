@@ -401,6 +401,17 @@ void bind_sdpa(nb::module_& mod) {
         .value("FP8_E4M3", ttnn::transformer::SparseKVFormat::FP8_E4M3)
         .value("SCALED_FP8", ttnn::transformer::SparseKVFormat::SCALED_FP8);
 
+    nb::class_<ttnn::transformer::SparsePagedKV>(mod, "SparsePagedKV")
+        .def(
+            nb::init<uint32_t, uint32_t, uint32_t>(),
+            nb::kw_only(),
+            nb::arg("slot_block0"),
+            nb::arg("blocks_per_seq"),
+            nb::arg("pool") = 4)
+        .def_rw("slot_block0", &ttnn::transformer::SparsePagedKV::slot_block0)
+        .def_rw("blocks_per_seq", &ttnn::transformer::SparsePagedKV::blocks_per_seq)
+        .def_rw("pool", &ttnn::transformer::SparsePagedKV::pool);
+
     const auto* const doc =
         R"doc(
         Causal scaled dot product attention. `is_causal` defaults to `true` and is mutually exclusive
@@ -517,6 +528,11 @@ void bind_sdpa(nb::module_& mod) {
                 an fp8 q or kv (FP8_E4M3, SCALED_FP8) tilizes through the FP32 dest and accepts only BALANCED (its
                 default) or ACCURATE.
             memory_config (ttnn.MemoryConfig, optional): interleaved output in DRAM (default) or L1.
+            paged_kv (ttnn.transformer.SparsePagedKV, optional): read a paged BF16 TILE latent cache in place: kv is
+                [max_blocks, 1, 32, K_DIM], token id's block is slot_block0 + id // 32 (ids at or past
+                blocks_per_seq * 32 read as zero keys), and the index rows come in `pool`-token pools (every
+                pool-aligned position below the first sentinel starts `pool` consecutive ids from a pool-aligned id).
+                slot_block0 is a runtime value; BF16 q, no cache_batch_idx, block-cyclic layout or attention sink.
         Returns:
             ttnn.Tensor: [1, H, S, v_dim] ROW-MAJOR, interleaved, bf16 (for bf16 and fp8 q).
         )doc",
@@ -537,6 +553,7 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("attention_sink") = nb::none(),
         nb::arg("sub_core_grids") = nb::none(),
         nb::arg("memory_config") = nb::none(),
+        nb::arg("paged_kv") = nb::none(),
         nb::arg("precision") = nb::none());
 
     ttnn::bind_function<"sparse_sdpa_msa", "ttnn.transformer.">(
