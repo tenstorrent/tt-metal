@@ -112,6 +112,51 @@ def test_attend_random(device, counts, fidelity):
         check_partials(cfg, got, rows, lists, q_lat, sink, layer, f"random {counts} {fidelity}", floor=0.99, op=op)
 
 
+RELAY = {
+    "all_64": [64] * 8,  # 2 slabs a row: one a converter core
+    "all_90": [90] * 8,  # 3 slabs
+    "all_128": [128] * 8,  # 4 slabs: two a core
+    "mixed": [64, 37, 128, 1, 200, 64, 0, 90],  # with a second chunk on the next S-block
+    "all_512": [512] * 8,  # 4 chunks a row: the relay slots are used again
+}
+
+
+@pytest.mark.parametrize("counts", list(RELAY))
+def test_attend_relay(device, counts, monkeypatch):
+    """The K relay of a two-converter S-block (kernels/sm_mcast.cpp SM_K_RELAY; HY4_SM_K_RELAY=1) against the
+    one-converter form on the same storage, selection and queries: the partials equal in every bit, the status
+    pages clean (the receivers' K buffer holds the same bytes in both forms)."""
+    import dataclasses
+
+    cfg = lo.SparseMlaConfig(rows_per_slot=4096, num_layers=2)
+    layer = 1
+    slots = cfg.users * cfg.num_layers
+    latent, rope = hs.random_latents(slots, cfg.rows_per_slot, cfg, seed=3)
+    kv, rows = hs.make_storage(device, cfg, slots, latent, rope)
+    lists = [hs.spread_ids(cfg, n, seed=20 + u) for u, n in enumerate(RELAY[counts])]
+    q_lat = torch.randn(cfg.users, cfg.heads, cfg.width, generator=torch.Generator().manual_seed(7))
+    one = run_attend(device, cfg, kv, rows, lists, q_lat, layer, FIDELITY["lofi"], SparseMla(cfg, device))
+    monkeypatch.setenv("HY4_SM_K_RELAY", "1")
+    cfg2 = dataclasses.replace(cfg, converters=2)
+    op2 = SparseMla(cfg2, device)
+    assert op2.k_relay
+    two = run_attend(device, cfg2, kv, rows, lists, q_lat, layer, FIDELITY["lofi"], op2)
+    again = run_attend(device, cfg2, kv, rows, lists, q_lat, layer, FIDELITY["lofi"], op2)
+    if one is None:
+        return
+    for name, got in (("first launch", two), ("second launch", again)):
+        o1, m1, s1, st1 = one
+        o2, m2, s2, st2 = got
+        assert (st2[:, :, 0] == STATUS_MAGIC).all() and (
+            st2[:, :, 1] == 0
+        ).all(), f"relay {counts} {name}: status {st2[:, :, 1].tolist()}"
+        differ = int((o1 != o2).sum()) + int((m1 != m2).sum()) + int((s1 != s2).sum())
+        logger.info(
+            f"HY4_SM relay [{counts}] {name}: {differ} values of the partials differ from the one-converter form"
+        )
+        assert differ == 0, f"relay {counts} {name}: {differ} values differ"
+
+
 # 16 token rows on the 8 S-blocks (PLAN.md of layer_attn, section 19): rows u and u + 8 queue on the same S-blocks
 ROWS16 = {
     "all_64": [64] * 16,
@@ -318,3 +363,86 @@ def test_attend_merge_across_chips(device, fidelity):
         )
     logger.info(f"HY4_MK3 attend merge across 4 chips {fidelity}: worst ctx pcc {worst:.6f}")
     assert worst >= 0.99
+
+
+# the RANGE form of the selection (kernels/sm_common.hpp row_range; op.attend_program(ranges=)) and the count page
+# (counts=): (top, start) per token row; the chip's index
+RANGES = {
+    # chip 5 holds positions 640..767 of a turn: a row at the top-k's edge, one bound late, one with a single row, an
+    # idle row, a start above the top, a row in its second turn (stripe rows from 128 on), the first row, all 128
+    "mixed": (5, [45700, 3000, 767, 700, 0xFFFFFFFF, 4800, 640, 2047], [0, 2990, 767, 650, 0, 4801, 0, 0]),
+    # chip 0, long contexts: 2,048 positions = 128 rows of every chip but the turn's first and last
+    "long": (0, [65535 + 64, 131071, 100000, 99999, 8191, 4095 + 128, 127, 0], [0, 0, 99990, 0, 8000, 0, 0, 0]),
+    "short": (17, [2300, 2301, 2302, 2303, 100, 9000, 0, 2175], [0, 0, 2303, 2304, 0, 8999, 0, 2175]),
+}
+
+
+@pytest.mark.parametrize("fidelity", ["lofi"])
+@pytest.mark.parametrize("case", list(RANGES))
+def test_attend_ranges(device, case, fidelity):
+    """The same rows through the three forms of the selection in one process: the table (the list first .. first +
+    n - 1 of every token row), the range form (two pages of positions and starts, nothing read from the table) and
+    the count page with the table's id rows (the table's own count row zeroed): the partials must be equal bit for
+    bit."""
+    chip, tops, starts = RANGES[case]
+    cfg = lo.SparseMlaConfig(rows_per_slot=4096, num_layers=2)
+    layer = 1
+    slots = cfg.users * cfg.num_layers
+    latent, rope = hs.random_latents(slots, cfg.rows_per_slot, cfg, seed=3)
+    kv, rows = hs.make_storage(device, cfg, slots, latent, rope)
+    from models.experimental.hy4_preview.fused.sparse_mla.tests.test_ranges_host import expected
+
+    lists = []
+    for top, start in zip(tops, starts):
+        ids = expected(top, start, chip, cfg.topk)
+        assert not ids or (ids == list(range(ids[0], ids[0] + len(ids))) and ids[-1] < cfg.rows_per_slot)
+        lists.append(torch.tensor(ids, dtype=torch.long))
+    gen = torch.Generator().manual_seed(7)
+    q_lat = torch.randn(cfg.users, cfg.heads, cfg.width, generator=gen)
+    sink = torch.randn(cfg.heads, generator=gen)
+    op = SparseMla(cfg, device)
+    page = lambda v: hs.to_dev(
+        torch.tensor(
+            [x - (1 << 32) if x >= 1 << 31 else x for x in list(v) + [0] * (16 - len(v))], dtype=torch.int32
+        ).reshape(1, 1, 1, 16),
+        device,
+        ttnn.uint32,
+    )
+    sel = hs.make_selection(device, cfg, lists)
+    table = ttnn.to_torch(sel).to(torch.int32).reshape(1 + cfg.users, cfg.topk).clone()
+    table[0] = 0
+    sel_ids = hs.to_dev(table.reshape(1, 1, 1 + cfg.users, cfg.topk), device, ttnn.uint32)  # the ids without the counts
+    # (the pages are held until the test ends: an address of a freed tensor is the next tensor's)
+    # (the starts page has its 8 values in words 8..15)
+    pos_page, start_page, count_page = page(tops), page([0] * 8 + starts), page([int(l.numel()) for l in lists])
+    forms = {
+        "table": (sel, {}),
+        "ranges": (sel_ids, dict(ranges=(pos_page.buffer_address(), start_page.buffer_address(), chip))),
+        "counts": (sel_ids, dict(counts=count_page.buffer_address())),
+    }
+    q = hs.to_dev(op.queries_to_pages(q_lat), device, ttnn.bfloat16)
+    got = {}
+    for name, (table_t, kw) in forms.items():
+        out = hs.to_dev(torch.zeros(1, 1, cfg.users * cfg.head_groups, op.out_page_values), device, ttnn.bfloat16)
+        if hs.MOCK:
+            ttnn.experimental.prepare_generic_op(
+                [kv, table_t, q, out] + op.io_extra(),
+                op.attend_program(kv, table_t, q, out, layer, fidelity=FIDELITY[fidelity], **kw),
+            )
+            continue
+        op.attend(kv, table_t, q, out, layer, fidelity=FIDELITY[fidelity], **kw)
+        got[name] = op.pages_to_partials(ttnn.to_torch(out))
+    if hs.MOCK:
+        return
+    check_partials(cfg, got["table"], rows, lists, q_lat, sink, layer, f"ranges {case} table form", floor=0.99, op=op)
+    failed = []
+    for name in ("ranges", "counts"):
+        differ = [int((a != b).sum()) for a, b in zip(got["table"], got[name])]
+        users = (got["table"][1] != got[name][1]).reshape(cfg.users, -1).any(-1).nonzero().flatten().tolist()
+        print(
+            f"HY4_SM ranges {case}: the {name} form against the table form: elements of (O, m, s, status) that differ "
+            f"{differ} (token rows with a difference {users}); rows per token row {[int(l.numel()) for l in lists]}"
+        )
+        if any(differ):
+            failed.append((name, differ))
+    assert not failed, (case, failed)
