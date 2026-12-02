@@ -243,7 +243,7 @@ std::vector<Port> ports_from_perimeter(const std::vector<PerimeterPort>& perimet
     std::vector<Port> ports;
     for (const auto& p : perimeter) {
         // no router on a dead link yet, so its plane is a gap (#65596)
-        if (!p.link_trained || *p.direction == RoutingDirection::Z) {
+        if (!p.link_trained) {
             continue;
         }
         ports.push_back(Port{
@@ -254,6 +254,76 @@ std::vector<Port> ports_from_perimeter(const std::vector<PerimeterPort>& perimet
             .capability = EdgeCapability::INTERDOMAIN});
     }
     return ports;
+}
+
+std::vector<ChannelPort> ports_from_domain_links(
+    const std::vector<DomainLink>& links, const std::vector<Port>& ports, const MeshGraph& mesh_graph) {
+    std::map<FabricNodeId, std::set<RoutingDirection>> taken;
+    for (const auto& p : ports) {
+        taken[p.node].insert(*p.direction);
+    }
+    std::map<std::pair<FabricNodeId, FabricNodeId>, RoutingDirection> direction_of;
+    std::map<std::pair<FabricNodeId, FabricNodeId>, uint32_t> planes;
+    std::vector<ChannelPort> out;
+    auto end = [&](const FabricNodeId& node, chan_id_t chan, const FabricNodeId& peer) {
+        auto it = direction_of.find({node, peer});
+        if (it == direction_of.end()) {
+            auto& used = taken[node];
+            used.insert(RoutingDirection::Z);
+            const auto d = free_direction(node, mesh_graph, used);
+            TT_FATAL(d.has_value(), "inter-domain: {} has no free direction for its VC2 link to {}", node, peer);
+            used.insert(*d);
+            it = direction_of.emplace(std::pair{node, peer}, *d).first;
+        }
+        out.push_back(ChannelPort{
+            .port =
+                Port{
+                    .node = node,
+                    .direction = PortDirection{it->second},
+                    .plane = planes[{node, peer}]++,
+                    .peer = peer,
+                    .capability = EdgeCapability::INTRADOMAIN},
+            .eth_chan = chan});
+    };
+    for (const auto& l : links) {
+        end(l.a, l.a_chan, l.b);
+        end(l.b, l.b_chan, l.a);
+    }
+    return out;
+}
+
+void check_vc2_planes(const std::vector<Port>& ports, const InterDomainMesh& domain) {
+    std::map<FabricNodeId, std::map<RoutingDirection, std::set<uint32_t>>> planes;
+    for (const auto& p : ports) {
+        if (const auto d = domain.direction(p.node, p.peer)) {
+            planes[p.node][*d].insert(p.plane);
+        }
+    }
+    for (const auto& [node, by_direction] : planes) {
+        const auto& [d0, p0] = *by_direction.begin();
+        for (const auto& [d, p] : by_direction) {
+            TT_FATAL(
+                p.size() == p0.size(),
+                "inter-domain: {} has {} routing planes toward {} but {} toward {}; VC2 needs the same count in every "
+                "domain direction (routing-plane-count mismatches aren't supported yet)",
+                node,
+                p0.size(),
+                enchantum::to_string(d0),
+                p.size(),
+                enchantum::to_string(d));
+        }
+    }
+}
+
+std::map<std::pair<FabricNodeId, RoutingDirection>, RoutingDirection> vc2_directions(
+    const std::vector<Port>& ports, const InterDomainMesh& domain) {
+    std::map<std::pair<FabricNodeId, RoutingDirection>, RoutingDirection> directions;
+    for (const auto& p : ports) {
+        if (const auto d = domain.direction(p.node, p.peer)) {
+            directions[{p.node, *p.direction}] = *d;
+        }
+    }
+    return directions;
 }
 
 }  // namespace tt::tt_fabric::graph
