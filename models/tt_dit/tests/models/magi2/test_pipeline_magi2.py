@@ -296,9 +296,16 @@ def test_preview_pass_time(mesh_device):
             for m in _moes(model):
                 m.router_kernel = on
 
+        def mm_state():  # the switches and the shapes a blocking was rejected for (those run ttnn's auto config)
+            return {**layers_magi2.MM, "rejected": sorted(str(k) for k in layers_magi2._MM_BAD)}
+
         switches = {
             "router": (_set_router, lambda: _moes(model)[0].router_kernel),
             "sumsq": (lambda on: layers_magi2.SUMSQ.update(on=on), lambda: layers_magi2.SUMSQ["on"]),
+            # matmul blockings (MAGI2_MM): both kinds, or one kind with the other at its current setting
+            "mm": (lambda on: layers_magi2.MM.update(narrow=on, wide=on), mm_state),
+            "mm_narrow": (lambda on: layers_magi2.MM.update(narrow=on), mm_state),
+            "mm_wide": (lambda on: layers_magi2.MM.update(wide=on), mm_state),
         }
         for name in [n for n in ab_names.replace("+", ",").split(",") if n in switches]:
             setter, engaged = switches[name]
