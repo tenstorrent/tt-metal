@@ -322,3 +322,35 @@ it fires). Milestone beside-arms is task #1123's. The final receipt waits for th
 - Next wake: `bash tt-project/t1140/tell1140.sh`; JUDGE BC for the HyperFlow clips (read them, seen1140.json
   texts through tp-commit, page1140.py through fasth3-cpu, TABLE.txt, `touch R/told/JUDGED-BC`), then JUDGE ref when
   it prints, the final o425 receipt, dit_cache-s3h deleted, the follow-ups of "For the final hand-off".
+
+## State of 11:16 PST 12-02 (run 4233)
+
+- JUDGE BC done: both Sulphur 3 + HyperFlow clips (blx04 job 226) read at 11:08 PST from strips, crops and
+  difference frames (nobody watched motion); texts in D/seen1140.json, rows in TABLE.txt, `R/told/JUDGED-BC` set.
+  Root commits 21ff3168fb70, 7b0ac89b25ab, 3009b7b02eb3 (the last one sets the read times to the clock's: I had
+  written 11:25 and 11:35 PST unchecked; a correcting note went out at 11:15 PST).
+  `s3hf-ex4s-10-f8-d-s44`: no cut, scene held 10 s, still windows 0.18/0.18, sharpness lowest 0.79 of the start
+  picture at frame 23 (base H3 + HyperFlow 0.92), mean luma +0.5 by frame 8 and -1.0 by frame 120, the green
+  banner cross-fades into a flower photo between frames 60 and 121. `s3hf-c4-10-f8-d-s42`: one clean shot.
+- Adapter target counts (D/merged1140.json, copied from the converting jobs' logs; page1140.py prints them):
+  LightX2V 312 of 312 (job 167); HyperFlow 312 merged into the transformer weights (job 185) + its 4
+  time-embedder targets, which the tree adds onto base H3's time embedder with a hard check = 316 of 316.
+  The earlier tell for the HyperFlow clips said "not recorded": the page and the hand-off carry the right count.
+- JUDGE ref items 1 and 2 done ahead of the twins: D/refjudge1140.py (CPU only) writes
+  /home/smarton/fasth3/private/sulphur3/ref/{REF.txt,numbers.json,look.jpg,clips/}; page1140.py adds the section
+  "The reference by the authors' code" and the `ref` text of seen1140.json. Read 11:11 PST: the reference's noise
+  equals task #1124's; Sulphur 3 + LightX2V by the authors' code at 448x256 holds the start scene for all 124
+  frames and does not brighten (mean luma +1.2 by frame 8, -0.8 by frame 120). Yardstick from task #1124 (base H3
+  twin against its reference): PSNR mean 21.07 dB, frames 0-8 25.08 dB; state PCC 0.99998 / 0.99984 / 0.99765
+  after forwards 1/2/3.
+- o425: final receipt filed 11:13 PST (main leg and adapter rows on the checked page; it names the twins as still
+  open). R/told/DEADLINE now equals R/told/REF-BY (13:20 PST). dit_cache-s3h deleted (under 1 G), noted.
+- Twins: job 238 (s3tf.1) at place 2 and job 241 (s3th.1) at place 4 of blx04's line at 11:14 PST.
+- Next wake (when `bash tt-project/t1140/tell1140.sh --probe` passes):
+  `cd /tmp && /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-cpu
+  /home/smarton/fasth3/tt-metal/python_env/bin/python -I /home/smarton/fasth3/tt-metal/tt-project/t1140/refjudge1140.py`;
+  check each twin's record (noise replaced by the reference's, no warnings); read REF.txt (each twin against
+  s3-ref, twin against twin, latents per forward, luma change by frame 8) beside the yardstick, and look.jpg;
+  rewrite the `ref` text in seen1140.json; rerun page1140.py; tp-commit; delete the two twin leaves (look first)
+  and note the G freed; `touch R/told/JUDGED-ref`; final hand-off with the follow-ups of "For the final hand-off".
+  A twin that did not render by 13:20 PST: say so, quote its job log's last 20 lines and first error line.
