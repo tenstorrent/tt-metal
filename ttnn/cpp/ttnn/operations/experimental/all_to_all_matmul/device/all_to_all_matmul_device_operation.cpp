@@ -228,7 +228,7 @@ void check_support(const AllToAllMatmulParams& attrs, const Tensor& input, const
         "memory_layout",
         input.memory_config().memory_layout(),
         "INTERLEAVED");
-    refuse_unless(attrs.cluster_axis == 1, "cluster_axis", attrs.cluster_axis, "1");
+    refuse_unless(attrs.cluster_axis <= 1, "cluster_axis", attrs.cluster_axis, "0, 1");
     // The planner and kernels are built for 4 chips along cluster_axis: a ring (one 1-hop neighbour each way, one
     // 2-hop antipode) or a line (routes of 1 to 3 hops through position neighbours).
     const uint32_t ring_size = input.device()->shape()[attrs.cluster_axis];
