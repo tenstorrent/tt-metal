@@ -8,11 +8,13 @@
 #include <iterator>
 #include <random>
 #include <span>
+#include <tt-metalium/data_formats/bfloat16.hpp>
 #include <type_traits>
 #include <vector>
 
 #include "core/random.hpp"
 #include "xtensor/containers/xarray.hpp"
+#include "xtensor/core/xoperation.hpp"
 #include "xtensor/generators/xbuilder.hpp"
 
 namespace ttml::test_utils {
@@ -47,6 +49,11 @@ inline xt::xarray<T> make_uniform_xarray(const Shape& shape, const T min, const 
     xt::xarray<T> x = xt::empty<T>(xt_shape);
     fill_uniform<T>(std::span<T>{x.data(), x.size()}, min, max, seed);
     return x;
+}
+
+// `x` with every value rounded to the nearest bf16, so that a bf16 upload of it is exact.
+inline xt::xarray<float> round_to_bf16(const xt::xarray<float>& x) {
+    return xt::cast<float>(xt::cast<bfloat16>(x));
 }
 
 }  // namespace ttml::test_utils

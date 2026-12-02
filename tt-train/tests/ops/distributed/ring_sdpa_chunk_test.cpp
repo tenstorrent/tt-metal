@@ -8,7 +8,6 @@
 
 #include <core/xtensor_utils.hpp>
 #include <limits>
-#include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <vector>
 
@@ -64,16 +63,8 @@ uint32_t ring_axis_of(const tt::tt_metal::distributed::MeshShape& shape) {
 
 class RingSDPAChunkTest : public ttml::test_utils::SystemMeshSuiteFixture {};
 
-xt::xarray<float> to_bf16(const xt::xarray<float>& x) {
-    xt::xarray<float> rounded = x;
-    for (auto& value : rounded) {
-        value = static_cast<float>(bfloat16(value));
-    }
-    return rounded;
-}
-
 xt::xarray<float> uniform(const std::array<size_t, 4>& shape, float bound, uint32_t seed) {
-    return to_bf16(ttml::test_utils::make_uniform_xarray<float>(shape, -bound, bound, seed));
+    return ttml::test_utils::round_to_bf16(ttml::test_utils::make_uniform_xarray<float>(shape, -bound, bound, seed));
 }
 
 struct Chunk {
