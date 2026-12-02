@@ -268,3 +268,18 @@
   owner_id: U088DBNUKGR # Evan Smal
   team: ttnn
   budget_type: e2e
+
+# ttnn.experimental.indexer_fused on the 4x4 layouts one Galaxy opens: a tray half as [LINE, RING] under FABRIC_2D and
+# FABRIC_2D_TORUS_X (the 4x4 prefill stage), the sub-torus as [RING, RING] under the three torus fabrics. One pytest process
+# per layout (run_galaxy_4x4.sh sets TT_VISIBLE_DEVICES and the descriptor): Kimi K3.1 and GLM-5.3 at the 2560-token
+# stage chunk, SP on either axis, Linear and Ring along TP; accuracy on all 16 chips, the traced device times (logged),
+# and Ring refused where the fabric does not wrap TP. The sub-torus needs its ring cables; it runs after the tray half.
+- id: bh-galaxy-ttnn-indexer-fused-4x4
+  name: ttnn indexer_fused 4x4 layouts (tray half, sub-torus)
+  cmd: tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/run_galaxy_4x4.sh --half top -- -v --timeout=600
+  skus:
+    bh_galaxy:
+      timeout: 7
+  owner_id: U0BCCPS862F # Milan Alimpic
+  team: ttnn
+  budget_type: e2e
