@@ -53,7 +53,7 @@ ADAPTER = os.environ.get("T1136_ADAPTER", "")
 FRAME = os.environ.get("T1136_FRAME", "")
 # label -> the adapter's video shift, audio shift, forwards, digest start
 ADAPTERS = {"hf": (12.0, 3.0, 8, "9297f4505bfd"), "lx": (6.0, 3.0, 4, "97b775707bb5")}
-MODEL = LABEL
+MODEL = LABEL[:2]  # lxe: LightX2V on a tree whose VAE encoder is float32, kept under names of its own
 # tt-metal main's start noise (task #1108, blx04 job 053, results.jsonl): (seconds, seed) -> video, audio
 MAIN_NOISE = {(10, 44): {"video": "3cf73970d8b8d41b", "audio": "2661cf4b2d127018"}}
 LIFT = {"a": 0, "b": 0, "c": 2, "d": 2, "f": 3}  # arm -> levels added to every RGB value of the start picture
@@ -133,8 +133,8 @@ def clip_of(token):
     forwards, arm, seed = int(m.group(1)), m.group(2), int(m.group(3))
     assert arm in LIFT, f"token {token}: no arm {arm!r}"
     assert forwards == ADAPTERS[MODEL][2], f"token {token}: {LABEL} runs {ADAPTERS[MODEL][2]} forwards"
-    source = f"{MODEL}-ex4s-10-f{forwards}-{CHAIN[arm]}-s{seed}" if arm in CHAIN else None
-    return {"name": f"{MODEL}-{token}", "token": token, "case": "ex4", "dur": 10, "frames": policy.get_num_frames(10),
+    source = f"{LABEL}-ex4s-10-f{forwards}-{CHAIN[arm]}-s{seed}" if arm in CHAIN else None
+    return {"name": f"{LABEL}-{token}", "token": token, "case": "ex4", "dur": 10, "frames": policy.get_num_frames(10),
             "forwards": forwards, "mode": arm, "seed": seed, "source": source}
 
 
@@ -212,6 +212,7 @@ def test_t1136(mesh_device):
         "lowres_defaults": [[str(k[0])[:12], *k[1:], *v] for k, v in pm.LOWRES_DEFAULTS.items()],
         "keyframe_noise_aug": str(getattr(pm, "MINIMAX_H3_KEYFRAME_NOISE_AUG", None)),
         "keyframe_encode_seed": str(getattr(pm, "MINIMAX_H3_KEYFRAME_ENCODE_SEED", None)),
+        "vae_encoder_dtype": str(vae.dtype),
         "video_shift": pipeline.video_shift, "audio_shift": pipeline.audio_shift, "host": _host(),
     })
     logger.info(f"T1136 load {load_s} s, weights {str(weights)[:12]}, preset {preset}, requested sol {requested}")

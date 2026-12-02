@@ -4,6 +4,7 @@
 # ex4s-10-f<forwards>-<arm>-s<seed>), each kept as lossless yuv420p frames, waveform, final latent rows and the
 # start-frame encode's rows, plus one read-back of the stitched RGB canvas after the arm-a clip.
 #   label   hf, lx: the HyperFlow 8-forward and the LightX2V 4-forward adapter over the plain H3 transformer
+#           lxe: lx on a commit whose VAE encoder is float32 (its cache is converted in the job), kept under out/lxe
 # Every clip runs the tree's default path: no Sol, low-res, step-cache, fidelity, hold or prompt-reuse switch is set.
 # Set for every clip alike: MINIMAX_H3_DYNAMIC_LENGTH=0 (serving's worker default), LTX_TRACED=1,
 # MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 (no warm-up runs anyway).
@@ -39,18 +40,20 @@ A=/home/smarton/models/lightx2v-h3-turbo
 case $LABEL in
 hf) export T1136_ADAPTER=$A/minimax_h3_hyperflow_8step_v1.0.safetensors
   LEAF=transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0 ;;
-lx) export T1136_ADAPTER=$A/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
+lx | lxe) export T1136_ADAPTER=$A/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
   LEAF=transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0 ;;
 *) echo "T1136_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 E=$TT_DIT_CACHE_DIR/minimax-h3
+ENC=$E/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44/TP1_0_mesh4x8_fp32_c438824acc5c7
+[ $LABEL != lxe ] || ENC=$E  # the float32 encoder has no cache yet: the job converts it
 LEAF=$E/$LEAF/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
 O=$R/out/$LABEL
 export T1136_ROOT=$O T1136_LABEL=$LABEL T1136_CASES=$R/cases.json T1136_FRAME=$R/frames/ex4-first.png T1136_PLAN=$PLAN T1136_OPT=$OPT
 for f in $T1136_ADAPTER $LEAF $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer \
   $E/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP $E/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de \
   $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32 $E/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1 \
-  $E/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44/TP1_0_mesh4x8_fp32_c438824acc5c7 \
+  $ENC \
   $T1136_CASES $T1136_FRAME $TT_METAL_CACHE; do
   [ -e "$f" ] || { echo "T1136_INPUT missing $f"; exit 3; }
 done
