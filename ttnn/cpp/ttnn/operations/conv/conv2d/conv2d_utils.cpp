@@ -1607,6 +1607,11 @@ Conv2dExecutionPath determine_conv2d_execution_path(
 }
 Conv2dExecutionPath determine_conv2d_execution_path(
     bool input_is_in_L1, const std::optional<const Conv2dSliceConfig>& slice_config) {
+    // Fixed slices run on the DRAM path whatever slice_type says.
+    if (slice_config.has_value() && slice_config->is_fixed()) {
+        return Conv2dExecutionPath::DRAM;
+    }
+
     // If slice config explicitly specifies L1_FULL, use L1 path
     if (slice_config.has_value() && slice_config->slice_type == Conv2dSliceConfig::SliceType::L1_FULL) {
         return Conv2dExecutionPath::L1;
