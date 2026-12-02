@@ -402,6 +402,7 @@ ttsl::hash::hash_t GroupNormDeviceOperation::compute_program_hash(
         p.pilot_cols,
         p.gather_rows,
         p.exact_moments,
+        p.sfpu_shift,
         p.in_depth);
     return hash;
 }

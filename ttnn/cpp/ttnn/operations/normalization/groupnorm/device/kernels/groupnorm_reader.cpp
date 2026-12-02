@@ -34,10 +34,10 @@
 //
 // Formats: the input is bf16 or Float32 (IN_TILE_BYTES; DRAM interleaved only for Float32), gamma /
 // beta bf16 or Float32 (AFF_ELEM), ROW_MAJOR or TILE (AFF_TILE: row 0 of each (1, C) tile carries the values, read
-// as one 64 B row-0 run of faces 0 / 1 per channel tile). The pilot k is bf16, except for a Float32 input: there it
-// is the sample truncated to 9 explicit mantissa bits (K32_MASK), and the pilot rows are Float32 with -k on rows
-// 0..3. The group map and -1 tile stay bf16; the affine maps take gamma / beta's format (cb_gamma_rows page =
-// AMAP_TILE_BYTES).
+// as one 64 B row-0 run of faces 0 / 1 per channel tile). The pilot k is bf16, except for a Float32 input with
+// compute's SFPU shift (SFPU_SHIFT): there it is the sample truncated to 9 explicit mantissa bits (K32_MASK), and the
+// pilot rows are Float32 with -k on rows 0..3. The group map and -1 tile stay bf16; the affine maps take gamma /
+// beta's format (cb_gamma_rows page = AMAP_TILE_BYTES).
 //
 // Raw stores: map / affine-map one-hot stores and pilot row-0 copies have no helper
 // (generate_index_tile writes a ramp, fill_tile_column writes all 32 rows); DRAM reads are TensorAccessor.
@@ -215,10 +215,11 @@ void kernel_main() {
 
     // Input element bytes (bf16 2, Float32 4; bfloat8_b: its 1-byte mantissa, the exponents sit in the tile header).
     constexpr uint32_t IN_ELEM = IN_BFP8 ? 1 : IN_TILE_BYTES / 1024;
-    // Float32 input (compute's EXACT_MOMENTS): k keeps the sample's sign, exponent and top 9 mantissa bits, so it is
+    // Float32 input with compute's SFPU shift: k keeps the sample's sign, exponent and top 9 mantissa bits, so it is
     // exact wherever it goes: an srcA multiply operand (the root's -k matmul) keeps implicit + 9 bits, and compute
-    // shifts x by it in fp32 on the SFPU.
-    constexpr bool F32_IN = !IN_BFP8 && IN_ELEM == 4;
+    // shifts x by it in fp32 on the SFPU. Without it (a Float32 plan whose Float32 pilot rows miss L1), k is bf16.
+    constexpr bool F32_IN = get_compile_time_arg_val(reader_ct::SFPU_SHIFT) != 0;
+    static_assert(!F32_IN || (!IN_BFP8 && IN_ELEM == 4), "the SFPU shift runs on Float32 input only");
     constexpr uint32_t K32_MASK = 0xFFFFC000u;
     constexpr uint32_t IN_HDR_BYTES = IN_BFP8 ? BFP8_EXP_BYTES : 0;  // ahead of face 0's elements
     constexpr uint32_t IN_FACE_BYTES = IN_BFP8 ? BFP8_FACE_BYTES : IN_TILE_BYTES / 4;

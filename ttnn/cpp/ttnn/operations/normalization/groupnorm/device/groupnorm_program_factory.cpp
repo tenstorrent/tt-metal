@@ -179,7 +179,7 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
         const uint32_t ring_pages = plan.ring_pages != 0 ? plan.ring_pages : planner::input_ring_pages(plan);
         CBDescriptor ring = plain_cb(
             ring_pages * in_tile, cores, {{cb::INPUT_TILES, {in_df, in_tile}}, {cb::INPUT_KEEP, {in_df, in_tile}}});
-        if (plan.exact_moments) {
+        if (plan.sfpu_shift) {
             // Float32: compute's UnpackToDestFp32 view of the same bytes (no L1).
             ring.format_descriptors.push_back(CBFormatDescriptor{
                 .buffer_index = static_cast<uint8_t>(cb::INPUT_F32), .data_format = in_df, .page_size = in_tile});
@@ -205,10 +205,10 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
         cores,
         {{cb::SUMSQ_ACC, {f32_df, F32_TILE_BYTES}}, {cb::CHAN_WORK, {f32_df, F32_TILE_BYTES}}}));
     desc.cbs.push_back(plain_cb(W * BF16_TILE_BYTES, cores, {{cb::GROUP_MAP, {bf16_df, BF16_TILE_BYTES}}}));
-    // Float32 input: the pilot rows hold a Float32 k (compute copies them to DEST; planner::pilot_tile_bytes).
-    const uint32_t pilot_tile = planner::pilot_tile_bytes(fmt);
+    // SFPU shift: the pilot rows hold a Float32 k (compute copies them to DEST; planner::pilot_tile_bytes).
+    const uint32_t pilot_tile = planner::pilot_tile_bytes(plan.sfpu_shift);
     desc.cbs.push_back(
-        plain_cb(W * pilot_tile, cores, {{cb::PILOT_ROWS, {plan.exact_moments ? f32_df : bf16_df, pilot_tile}}}));
+        plain_cb(W * pilot_tile, cores, {{cb::PILOT_ROWS, {plan.sfpu_shift ? f32_df : bf16_df, pilot_tile}}}));
     desc.cbs.push_back(plain_cb(BF16_TILE_BYTES, cores, {{cb::NEG_ONE, {bf16_df, BF16_TILE_BYTES}}}));
     desc.cbs.push_back(plain_cb(F32_TILE_BYTES, cores, {{cb::GROUP_SHIFT, {f32_df, F32_TILE_BYTES}}}));
     if (hg != 0) {
@@ -283,6 +283,7 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
     reader_ct[args::reader_ct::VC_LAST] = vc_last;
     reader_ct[args::reader_ct::IN_BFP8] = fmt.in_bfp8 ? 1 : 0;
     reader_ct[args::reader_ct::AFF_BFP8] = fmt.aff_bfp8 ? 1 : 0;
+    reader_ct[args::reader_ct::SFPU_SHIFT] = plan.sfpu_shift ? 1 : 0;
     TensorAccessorArgs(input.buffer()).append_to(reader_ct);
     TensorAccessorArgs(gamma_buf).append_to(reader_ct);
     TensorAccessorArgs(beta_buf).append_to(reader_ct);
@@ -308,6 +309,7 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
         ct[args::compute_ct::VC_LAST] = vc_last;
         ct[args::compute_ct::GATHER_ROWS] = plan.gather_rows;
         ct[args::compute_ct::EXACT_MOMENTS] = plan.exact_moments ? 1 : 0;
+        ct[args::compute_ct::SFPU_SHIFT] = plan.sfpu_shift ? 1 : 0;
         return ct;
     };
     auto writer_ct = [&](bool is_root) {
@@ -469,7 +471,7 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
     compute_config.unpack_to_dest_mode.assign(kUnpackModeSlots, UnpackToDestMode::Default);
     compute_config.unpack_to_dest_mode[cb::SUM_ACC] = UnpackToDestMode::UnpackToDestFp32;
     compute_config.unpack_to_dest_mode[cb::SUMSQ_ACC] = UnpackToDestMode::UnpackToDestFp32;
-    if (plan.exact_moments) {
+    if (plan.sfpu_shift) {
         // Float32 input: x and -k reach DEST whole (the FPU reads both only after the SFPU has shifted x).
         compute_config.unpack_to_dest_mode[cb::INPUT_F32] = UnpackToDestMode::UnpackToDestFp32;
         compute_config.unpack_to_dest_mode[cb::PILOT_ROWS] = UnpackToDestMode::UnpackToDestFp32;

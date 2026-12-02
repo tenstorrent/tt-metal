@@ -86,6 +86,7 @@ struct Footprint {
     int64_t stage_pages = 0;
     int64_t NU = 1, NSEG = 1, pilot_cols = 1;
     int64_t in_depth = D_IN;
+    bool sfpu_shift = false;
 };
 
 int64_t footprint_bytes(const Footprint& f, const Formats& fmt) {
@@ -103,7 +104,7 @@ int64_t footprint_bytes(const Footprint& f, const Formats& fmt) {
     }
     const int64_t in_pages = ((f.is_rm && !f.sharded) ? D_RM * f.T : 0) + ring + f.stage_pages;
     const int64_t bf16_pages = 1 + f.W;  // -1, group map
-    const int64_t pilot_bytes = f.W * pilot_tile_bytes(fmt);
+    const int64_t pilot_bytes = f.W * pilot_tile_bytes(f.sfpu_shift);
     const int64_t amap_pages = f.W * (hg + hb);
     const int64_t out_ring = f.sharded ? 0 : (D_OUT * f.T * fmt.in_tile) + OUT_SEQ_BYTES;
     const int64_t f32_bytes =
@@ -126,6 +127,7 @@ struct InterleavedGeom {
     int64_t N, Ht, Wt, S, span_tiles, gps, P;
     bool is_rm, has_gamma, has_beta;
     int64_t l1_budget, gather_rows, in_depth;
+    bool sfpu_shift;
 };
 
 std::optional<GxCandidate> evaluate_gx(int64_t gx, const InterleavedGeom& g, int64_t chunk_target, const Formats& fmt) {
@@ -154,6 +156,7 @@ std::optional<GxCandidate> evaluate_gx(int64_t gx, const InterleavedGeom& g, int
     f.has_gamma = g.has_gamma;
     f.has_beta = g.has_beta;
     f.in_depth = g.in_depth;
+    f.sfpu_shift = g.sfpu_shift;
     c.f_fixed = footprint_bytes(f, fmt);
     if (c.f_fixed > g.l1_budget) {
         return std::nullopt;
@@ -189,7 +192,7 @@ std::optional<GxCandidate> choose_gx(const InterleavedGeom& g, int64_t chunk_tar
     return best;
 }
 
-Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows, int64_t in_depth) {
+Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows, int64_t in_depth, bool sfpu_shift) {
     const auto& fmt = in.fmt;
     const int64_t N = in.N, HW = in.HW, C = in.C, G = in.G;
     TT_FATAL(HW > 0 && C > 0 && N > 0, "group_norm: empty input (N={}, HW={}, C={})", N, HW, C);
@@ -212,7 +215,20 @@ Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows, int64_t in_dept
         }
     }
     const InterleavedGeom g{
-        N, Ht, Wt, S, span_tiles, gps, P, in.is_rm, in.has_gamma, in.has_beta, l1_budget, gather_rows, in_depth};
+        N,
+        Ht,
+        Wt,
+        S,
+        span_tiles,
+        gps,
+        P,
+        in.is_rm,
+        in.has_gamma,
+        in.has_beta,
+        l1_budget,
+        gather_rows,
+        in_depth,
+        sfpu_shift};
     auto best = choose_gx(g, chunk_target, fmt);
     while (!best.has_value() && chunk_target > 1) {
         chunk_target /= 2;
@@ -239,6 +255,7 @@ Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows, int64_t in_dept
     f.has_gamma = in.has_gamma;
     f.has_beta = in.has_beta;
     f.in_depth = in_depth;
+    f.sfpu_shift = sfpu_shift;
     const int64_t f_resident = footprint_bytes(f, fmt);
     if (gn_floor_div(l1_budget - f_resident, chunk_bytes) >= B_max) {
         K_max = std::max(K_max, B_max);
@@ -668,12 +685,13 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows) {
     return p;
 }
 
-Plan plan_for(const PlanInputs& in, int64_t gather_rows, int64_t in_depth) {
+Plan plan_for(const PlanInputs& in, int64_t gather_rows, int64_t in_depth, bool sfpu_shift) {
     if (in.sharded) {
         TT_FATAL(!in.out_l1, "group_norm: a sharded input's output keeps the input's shard spec");
+        TT_FATAL(!sfpu_shift, "group_norm: the SFPU shift is interleaved only");
         return plan_sharded(in, gather_rows);
     }
-    return plan_interleaved(in, gather_rows, in_depth);
+    return plan_interleaved(in, gather_rows, in_depth, sfpu_shift);
 }
 
 Plan solve_uncached(const PlanInputs& in) {
@@ -688,15 +706,22 @@ Plan solve_uncached(const PlanInputs& in) {
     // keeps that plan. RM streams through cb_input_rm (one ring chunk already) and a TILE shard has no ring.
     const std::vector<int64_t> depths =
         (in.sharded || in.is_rm) ? std::vector<int64_t>{D_IN} : std::vector<int64_t>{D_IN, D_IN_MIN};
-    for (size_t d = 0; d < depths.size(); ++d) {
-        for (size_t i = 0; i < choices.size(); ++i) {
-            try {
-                Plan p = plan_for(in, choices[i], depths[d]);
-                p.exact_moments = exact;
-                return p;
-            } catch (const PlanNotImplemented&) {
-                if (d + 1 == depths.size() && i + 1 == choices.size()) {
-                    throw;
+    // A Float32 input takes the SFPU shift where some plan fits it, else the FPU shift: the SFPU shift's Float32
+    // pilot rows add W * 2 KB, which pushes some wide slices (WH: C = 1400 G = 10, C = 2240 G = 2, ROW_MAJOR) off
+    // every plan. The FPU shift is less accurate at a large mean, but refusing the shape would be worse.
+    const std::vector<bool> shifts = (exact && !in.sharded) ? std::vector<bool>{true, false} : std::vector<bool>{false};
+    for (size_t s = 0; s < shifts.size(); ++s) {
+        for (size_t d = 0; d < depths.size(); ++d) {
+            for (size_t i = 0; i < choices.size(); ++i) {
+                try {
+                    Plan p = plan_for(in, choices[i], depths[d], shifts[s]);
+                    p.exact_moments = exact;
+                    p.sfpu_shift = shifts[s];
+                    return p;
+                } catch (const PlanNotImplemented&) {
+                    if (s + 1 == shifts.size() && d + 1 == depths.size() && i + 1 == choices.size()) {
+                        throw;
+                    }
                 }
             }
         }

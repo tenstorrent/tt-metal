@@ -127,7 +127,8 @@ enum : uint32_t {
     VC_LAST,
     IN_BFP8,
     AFF_BFP8,
-    COUNT  // first TensorAccessorArgs slot (input)
+    SFPU_SHIFT,  // compute_ct::SFPU_SHIFT: k with 9 explicit mantissa bits, Float32 pilot rows
+    COUNT        // first TensorAccessorArgs slot (input)
 };
 }  // namespace reader_ct
 
@@ -155,6 +156,7 @@ enum : uint32_t {
     VC_LAST,
     GATHER_ROWS,
     EXACT_MOMENTS,
+    SFPU_SHIFT,
     COUNT
 };
 }  // namespace compute_ct

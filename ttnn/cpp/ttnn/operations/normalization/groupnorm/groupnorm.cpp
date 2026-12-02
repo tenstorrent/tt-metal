@@ -359,18 +359,28 @@ ResolvedCall resolve_call(
         call.params.l1_budget = l1_budget_before_output(input, std::nullopt);
         return call;
     }
-    if (call.params.out_l1 && !output_tensor.has_value() &&
-        planner::try_solve_plan(plan_inputs(call.params, tensors)) == nullptr) {
+    const planner::Plan* l1_plan = nullptr;
+    if (call.params.out_l1 && !output_tensor.has_value()) {
+        l1_plan = planner::try_solve_plan(plan_inputs(call.params, tensors));
+    }
+    // A Float32 plan without the SFPU shift (planner::Plan::sfpu_shift) loses accuracy at a large mean; a DRAM output
+    // that keeps the shift is worth the extra copy.
+    const bool l1_plan_unshifted = l1_plan != nullptr && l1_plan->exact_moments && !l1_plan->sfpu_shift;
+    if (call.params.out_l1 && !output_tensor.has_value() && (l1_plan == nullptr || l1_plan_unshifted)) {
         // No plan fits the CBs beside the L1 interleaved output. Native's default L1 output is only a default, so it
         // always moves; a requested one moves only when a DRAM output plans, else the L1 refusal stands.
         GroupNormParams dram = check_support(input, num_groups, weight, bias, epsilon, in_place, std::nullopt);
         dram.l1_budget = call.params.l1_budget;
-        if (native_default || planner::try_solve_plan(plan_inputs(dram, tensors)) != nullptr) {
+        const planner::Plan* dram_plan = planner::try_solve_plan(plan_inputs(dram, tensors));
+        const bool move = l1_plan_unshifted ? (dram_plan != nullptr && dram_plan->sfpu_shift)
+                                            : (native_default || dram_plan != nullptr);
+        if (move) {
             if (!native_default && first_warning("L1 output via DRAM")) {
                 log_warning(
                     tt::LogOp,
                     "ttnn.group_norm: no plan fits the requested L1 interleaved output beside the op's circular "
-                    "buffers, so the result is computed to DRAM and moved to L1 (one extra copy per call).");
+                    "buffers (Float32: none with the SFPU shift, accurate at a large mean), so the result is "
+                    "computed to DRAM and moved to L1 (one extra copy per call).");
             }
             call.params = dram;
             call.move_output_to = native_default ? input.memory_config() : *memory_config;
