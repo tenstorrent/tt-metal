@@ -72,8 +72,13 @@ class _StubMoE:
 
     def __call__(self, x, xq_ready=False, fed=False):
         if fed:
+            # FFN_FEED: x is only the staging of the head's input (its shape stands for the rows; its own column block
+            # is never written: undefined bytes [M .32 10:25Z]); the real block reads feed_buffer(). The stub's output
+            # must not read x then: zeros (the feed buffer itself is dumped and compared)
             _StubMoE.feeds.append((self.layer, self._feed))
-        y = ttnn.multiply(x, 0.5, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            y = ttnn.zeros_like(x, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        else:
+            y = ttnn.multiply(x, 0.5, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         if not self.fold:
             y32 = ttnn.typecast(y, ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(y)
@@ -93,6 +98,8 @@ def _install_stub():
 SEEN = {"window": [], "snapshot": []}
 TIMES = defaultdict(list)
 SYNC = os.environ.get("P1D_SYNC_OPS") == "1"
+OPSUM_ON = [True]
+SAVE = set(n for n in os.environ.get("P1D_OPSAVE", "").split(",") if n)  # (P1D_OPSUM: the first forward only)
 TIMING = [SYNC]  # (P1D_SYNC_OPS: every send synced + logged from the first call)
 
 
@@ -212,6 +219,86 @@ def _wrap_sync(mesh):
 
 
 
+def _wrap_opsum(mesh):
+    """P1D_OPSUM=1 (numerics localisation, torus vs 1D): after every top-level ttnn / ttnn.experimental /
+    ttnn.bringup(.*) call, each output tensor is read back (all chips) and (name, shape, sum, abs-sum, nonfinite) goes to
+    PFAB_OUT/p1d_opsum_<ID>.txt; compare two runs line by line (the first differing op names the culprit)."""
+    import inspect
+    import types
+
+    log = open(os.path.join(OUT, f"p1d_opsum_{ID}.txt"), "w", buffering=1)
+    skip = {"synchronize_device", "deallocate", "get_fabric_config", "from_torch", "to_torch", "Shape", "MeshShape",
+            "get_device_tensors", "ConcatMesh2dToTensor", "ReplicateTensorToMesh", "ShardTensor2dMesh"}
+    depth = [0]
+    count = [0]
+
+    def outs(r):
+        if isinstance(r, ttnn.Tensor):
+            return [r]
+        if isinstance(r, (list, tuple)):
+            return [x for x in r if isinstance(x, ttnn.Tensor)]
+        return []
+
+    def wrap(name, f):
+        def g(*a, **k):
+            if depth[0] or not OPSUM_ON[0]:
+                return f(*a, **k)
+            depth[0] += 1
+            try:
+                r = f(*a, **k)
+                count[0] += 1
+                for j, t in enumerate(outs(r)):
+                    try:
+                        h = _host(mesh, t).double()
+                        nf = int((~torch.isfinite(h)).sum())
+                        hf = torch.nan_to_num(h, nan=0.0, posinf=0.0, neginf=0.0)
+                        log.write(f"{count[0]} {name}[{j}] {tuple(h.shape)} sum {float(hf.sum()):.9e} abs {float(hf.abs().sum()):.9e} nonfinite {nf}\n")
+                        if name in SAVE:  # (P1D_OPSAVE: the full output too)
+                            torch.save(h.float(), os.path.join(OUT, f"p1d_opsave_{ID}_{count[0]}_{name}_{j}.pt"))
+                    except Exception as e:  # noqa: BLE001
+                        log.write(f"{count[0]} {name}[{j}] unreadable {type(e).__name__}\n")
+                if not outs(r):
+                    log.write(f"{count[0]} {name} (no tensor out)\n")
+                return r
+            finally:
+                depth[0] -= 1
+
+        return g
+
+    def walk(mod, prefix, level):
+        for n in dir(mod):
+            if n.startswith("_") or n in skip:
+                continue
+            try:
+                v = getattr(mod, n)
+            except Exception:  # noqa: BLE001
+                continue
+            if inspect.isclass(v):
+                continue
+            if isinstance(v, types.ModuleType) or type(v).__name__ == "module":
+                if level < 2 and getattr(v, "__name__", "").startswith("ttnn"):
+                    walk(v, f"{prefix}.{n}", level + 1)
+                continue
+            if callable(v):
+                try:
+                    setattr(mod, n, wrap(f"{prefix}.{n}", v))
+                except Exception:  # noqa: BLE001
+                    pass
+
+    walk(ttnn.experimental, "ttnn.experimental", 1)
+    walk(ttnn.bringup, "ttnn.bringup", 0)
+    for n in dir(ttnn):
+        v = getattr(ttnn, n, None)
+        if n.startswith("_") or n in skip or inspect.isclass(v) or isinstance(v, types.ModuleType):
+            continue
+        if callable(v):
+            try:
+                setattr(ttnn, n, wrap(f"ttnn.{n}", v))
+            except Exception:  # noqa: BLE001
+                pass
+    logger.info("P1D_OPSUM: ttnn callables wrapped (log in PFAB_OUT)")
+
+
 def _host(mesh, t):
     comp = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=tuple(mesh.shape), dims=(0, 1))
     return ttnn.to_torch(t, mesh_composer=comp).cpu().clone()
@@ -252,6 +339,9 @@ def test_p1d_layer(mesh_device, device_params):
     if STUB:
         _install_stub()
     _install_recorders(mesh_device)
+    if os.environ.get("P1D_OPSUM") == "1":  # (numerics localisation: per-op output sums, torus vs 1D)
+        os.makedirs(OUT, exist_ok=True)
+        _wrap_opsum(mesh_device)
     if os.environ.get("P1D_SYNC_OPS") == "1":  # (hang localisation: the last BEGIN without END names the op)
         os.makedirs(OUT, exist_ok=True)
         _wrap_sync(mesh_device)
@@ -278,6 +368,7 @@ def test_p1d_layer(mesh_device, device_params):
     state = model.new_state(CHUNK)
     try:
         h, dt0 = one(state)
+        OPSUM_ON[0] = False
         logger.info(f"P1D {ID}: first chunk (compile) layers {dt0:.1f} ms; window sends {len(SEEN['window'])} "
                     f"snapshot sends {len(SEEN['snapshot'])} feeds {len(_StubMoE.feeds)}")
         if MODE == "mock":
