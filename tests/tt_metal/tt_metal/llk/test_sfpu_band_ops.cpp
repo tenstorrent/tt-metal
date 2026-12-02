@@ -2,12 +2,14 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// sfpu_row_sum_band (api/compute/sfpu_row_sum.h) and the band form of addcmul_tile
+// sfpu_row_sum_band, sfpu_row_sum_band_pair (api/compute/sfpu_row_sum.h) and the band form of addcmul_tile
 // (api/compute/eltwise_unary/addcmul.h) on one core, against the device's own view of the inputs: the kernel packs the
 // input tiles straight from DEST first, then runs every case on a fresh copy, so a golden is computed from what DEST
 // held.
 //   RowSum   every band 0..7: column 0 of the band's rows is the row's sum (exact on an integer pattern whose partial
-//            sums are representable, within a few ulps on random values); every other row keeps its bits
+//            sums are representable, within a few ulps on random values); every other row keeps its bits. Then
+//            pairs of bands in one call: the two bands' rows have the bits of their single-band sums, every other
+//            row keeps its bits
 //   Addcmul  ITERATIONS 2, 4, 8 under VectorMode R, C and RC, value 0.5 and 1.0, in place: the lanes the form writes
 //            are a + v * b * b, every other lane keeps a's bits
 // Configs: fp32 CBs on an fp32 DEST (unpacked straight to DEST on Blackhole), bf16 CBs on an fp32 DEST, bf16 CBs on a
@@ -16,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -217,9 +220,13 @@ double store_tolerance(const Config& cfg, double magnitude) {
     return cfg.fp32_dest && cfg.df == tt::DataFormat::Float32 ? 0.0 : std::ldexp(magnitude, -7);
 }
 
+// The pairs of the kernel's sfpu_row_sum_band_pair calls, in its order: neighbours in each half, and one pair across
+// the halves with the higher band first.
+constexpr std::array<std::array<uint32_t, 2>, 5> kRowSumPairs = {{{0, 1}, {2, 3}, {4, 5}, {6, 7}, {5, 2}}};
+
 bool check_row_sums(const std::shared_ptr<distributed::MeshDevice>& dev, const Config& cfg, bool integer) {
     const Elems a = quantize(integer ? pattern_integer() : pattern_random(7), cfg.df);
-    const auto tiles = run(dev, cfg, kModeRowSum, 1 + 8, a, a);
+    const auto tiles = run(dev, cfg, kModeRowSum, 1 + 8 + kRowSumPairs.size(), a, a);
     const Elems& ref = tiles[0];
     uint32_t bad = 0;
     for (uint32_t band = 0; band < 8; band++) {
@@ -255,9 +262,40 @@ bool check_row_sums(const std::shared_ptr<distributed::MeshDevice>& dev, const C
             }
         }
     }
+    // The pair form: every row of its two bands has the bits of the band's single form, every other row the input's.
+    uint32_t bad_pairs = 0;
+    for (size_t p = 0; p < kRowSumPairs.size(); p++) {
+        const Elems& got = tiles[1 + 8 + p];
+        for (uint32_t r = 0; r < 32; r++) {
+            const uint32_t band = r / 4;
+            const bool summed = band == kRowSumPairs[p][0] || band == kRowSumPairs[p][1];
+            const Elems& want = summed ? tiles[1 + band] : ref;
+            for (uint32_t c = 0; c < 32; c++) {
+                if (!same_bits(got[r * 32 + c], want[r * 32 + c])) {
+                    if (bad_pairs < 12) {
+                        log_error(
+                            tt::LogTest,
+                            "pair ({}, {}) row {} col {}: got {}, expected {}",
+                            kRowSumPairs[p][0],
+                            kRowSumPairs[p][1],
+                            r,
+                            c,
+                            got[r * 32 + c],
+                            want[r * 32 + c]);
+                    }
+                    bad_pairs++;
+                }
+            }
+        }
+    }
     log_info(
-        tt::LogTest, "row sums, {}, {} pattern: {} mismatches", config_name(cfg), integer ? "integer" : "random", bad);
-    return bad == 0;
+        tt::LogTest,
+        "row sums, {}, {} pattern: {} mismatches, {} in the pairs",
+        config_name(cfg),
+        integer ? "integer" : "random",
+        bad,
+        bad_pairs);
+    return bad == 0 && bad_pairs == 0;
 }
 
 enum class Faces { R, C, RC };  // the kernel's vector mode
@@ -327,7 +365,7 @@ class SfpuBandOpsFixture : public LLKMeshDeviceFixture, public ::testing::WithPa
 
 TEST_P(SfpuBandOpsFixture, TensixSfpuRowSumBand) {
     if (this->arch_ != tt::ARCH::WORMHOLE_B0 && this->arch_ != tt::ARCH::BLACKHOLE) {
-        GTEST_SKIP() << "sfpu_row_sum_band is defined for Wormhole B0 and Blackhole";
+        GTEST_SKIP() << "sfpu_row_sum_band and sfpu_row_sum_band_pair are defined for Wormhole B0 and Blackhole";
     }
     for (auto& dev : this->devices_) {
         EXPECT_TRUE(unit_tests::compute::sfpu_band_ops::check_row_sums(dev, GetParam(), true)) << "integer pattern";

@@ -60,7 +60,7 @@ inline void norm_scalars(uint32_t acc) {
     if constexpr (Norm) {
         constexpr uint32_t kEps = 0x358637BDu;  // 1e-6f
         ckernel::sfpu_row_sum_init();
-        ckernel::sfpu_row_sum_band(acc, 0);
+        ckernel::sfpu_row_sum_band<0>(acc);
         ckernel::binop_with_scalar_tile_init();
         ckernel::add_unary_tile<DST_ACCUM_MODE, 1>(acc, kEps, ckernel::VectorMode::None);
         ckernel::rsqrt_tile_init();
