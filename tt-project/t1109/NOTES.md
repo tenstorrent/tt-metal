@@ -272,3 +272,10 @@ failed label unless its safety stop file exists).
   folder 0.19 G; both stay until 2026-12-15 (blx04 changes #6875 and #6876).
 - Nothing is left to do in this task. Not run, by order: cell sweep-rest ("box time goes to the layer test and the
   controls"), the Sol rows for Turbo and Mystic, Mystic on seeds 45-54.
+- A lead found while writing the answer, NOT tested (point 8 of the table head): the ex4 prompt's last sentence asks
+  for "the lush potted green plants on the metal shelving in the softly blurred background". The start frame shows
+  a plain wall and the sign behind the characters; the repainted clips paint in potted plants on metal shelving.
+  No task on record has rendered ex4 with that sentence changed (`ttp task FastH3 list --all`, by title). Not run
+  here: no update ordered it and box time is ruled (17:55 PST update). Handed on as a follow-up: one job, plain
+  Turbo, seeds 45-54, the clause cut (`cases.json` holds the prompt; `drive_t1109.py` reads the case from it), read
+  against s000r's rows of the same seeds (3 of 10 repaint with the full prompt).

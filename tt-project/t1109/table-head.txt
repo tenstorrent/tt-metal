@@ -45,6 +45,11 @@ ANSWER
    top 45% band of frame 0 with later frames; the price tag, posters and ears in that band stay when the wall is
    swapped, and a camera tilt moves the whole band. The Mystic rows of seed 42 sit close to the line (0.38-0.39).
    Between 0.40 and 0.50 the stills decide (19:00 PST 12-01 update); one more row sits there, s000r-f8-d-s45 (0.50).
+8. A lead, NOT tested here: the prompt. The ex4 prompt (serving's text) ends: "... lighting that highlights the lush
+   potted green plants on the metal shelving in the softly blurred background ...". The start frame shows a plain
+   wall and the sign behind the characters, with potted flowers only at the left edge. What the repainted clips
+   paint in is potted plants on metal shelving behind the characters: what that sentence asks for. No clip was
+   rendered with the sentence changed, so this is a reading of the prompt beside the stills, not a result.
 
 HOW THE CLIPS WERE MADE
 export: every clip measured and shown is the same export: `-c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p
