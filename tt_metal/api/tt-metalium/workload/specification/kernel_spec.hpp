@@ -14,6 +14,7 @@
 
 #include <tt-metalium/experimental/metal2_host_api/advanced_options.hpp>
 #include <tt-metalium/workload/utils/arg_value.hpp>
+#include <tt-metalium/workload/specification/arg_type.hpp>
 #include <tt-metalium/workload/specification/compute_hardware_config.hpp>
 #include <tt-metalium/workload/specification/data_movement_hardware_config.hpp>
 #include <tt-metalium/workload/specification/dataflow_buffer_spec.hpp>
@@ -246,6 +247,12 @@ struct KernelSpec {
 
         // Common runtime array arguments (retrieved in kernel code as for runtime array arguments)
         Group<ArrayArgDecl> common_runtime_array_args;
+
+        // (PROTOTYPE: typed arguments) The type of each scalar in runtime_arg_names /
+        // common_runtime_arg_names, in the same order. Empty means every scalar is ArgType::U32.
+        // A non-U32 scalar is set through KernelArgs (kernel_args.hpp), not the name-keyed tables.
+        Group<ArgType> runtime_arg_types;
+        Group<ArgType> common_runtime_arg_types;
     };
     RuntimeArgSchema runtime_arg_schema{};
 

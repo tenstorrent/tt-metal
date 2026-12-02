@@ -73,16 +73,30 @@ struct CtaVal {
     T value;
 };
 
+// Reads a 4- or 8-byte arg from an arg buffer. 8-byte args take two consecutive words, low word first,
+// and are read as two word loads (the buffer is only guaranteed word-aligned).
+template <typename T>
+FORCE_INLINE T read_arg_words(uintptr_t addr) {
+    static_assert(sizeof(T) == 4 || sizeof(T) == 8, "Runtime args must be 4 or 8 bytes.");
+    if constexpr (sizeof(T) == 4) {
+        return *((tt_l1_ptr T*)addr);
+    } else {
+        const volatile tt_l1_ptr uint32_t* words = (const volatile tt_l1_ptr uint32_t*)addr;
+        const uint64_t bits = static_cast<uint64_t>(words[0]) | (static_cast<uint64_t>(words[1]) << 32);
+        T value;
+        __builtin_memcpy(&value, &bits, sizeof(T));
+        return value;
+    }
+}
+
 template <typename T>
 FORCE_INLINE T get_arg(RtaArg<T> arg) {
-    static_assert(sizeof(T) == 4, "Only uint32_t args are currently supported.");
-    return *((tt_l1_ptr T*)(get_arg_addr(arg.byte_offset / sizeof(uint32_t))));
+    return read_arg_words<T>(get_arg_addr(arg.byte_offset / sizeof(uint32_t)));
 }
 
 template <typename T>
 FORCE_INLINE T get_arg(CrtaArg<T> arg) {
-    static_assert(sizeof(T) == 4, "Only uint32_t args are currently supported.");
-    return *((tt_l1_ptr T*)(get_common_arg_addr(arg.byte_offset / sizeof(uint32_t))));
+    return read_arg_words<T>(get_common_arg_addr(arg.byte_offset / sizeof(uint32_t)));
 }
 
 // CTAs are compile-time constants, so this syntax is legal for CTAs (but not RTAs/CRTAs):

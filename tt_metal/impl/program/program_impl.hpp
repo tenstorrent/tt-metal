@@ -48,6 +48,7 @@
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
+#include <tt-metalium/workload/specification/arg_type.hpp>
 #include <utility>
 #include <variant>
 #include <tt_stl/span.hpp>
@@ -795,6 +796,14 @@ public:
         // host overhead on the inner re-enqueue loop.
         std::unordered_map<std::string, size_t> runtime_arg_name_to_slot;
         std::unordered_map<std::string, size_t> common_runtime_arg_name_to_slot;
+
+        // (PROTOTYPE: typed args) The declared scalar types (empty = all U32), and the scalars that are not
+        // one-word integers: those can only be set through KernelArgs, as the name-keyed tables carry
+        // uint32_t values. A slot above is then the arg's word offset.
+        std::vector<ArgType> runtime_arg_types;
+        std::vector<ArgType> common_runtime_arg_types;
+        std::unordered_set<std::string> kernel_args_only_runtime_arg_names;
+        std::unordered_set<std::string> kernel_args_only_common_runtime_arg_names;
 
         // Array arg name -> its slots in the dispatch buffer: [first_slot, first_slot + size).
         // The arrays follow the scalars in the named section. (Copied from the kernel's ArrayArgLayouts:

@@ -168,7 +168,7 @@ static_assert(reflect::size<ComputeConfig::Compute2XXConfig>() == 3);
 static_assert(reflect::size<ComputeConfig>() == 8);
 static_assert(reflect::size<m2::KernelSpec::SourceCode>() == 1);
 static_assert(reflect::size<m2::KernelSpec::CompilerOptions>() == 3);
-static_assert(reflect::size<m2::KernelSpec::RuntimeArgSchema>() == 4);
+static_assert(reflect::size<m2::KernelSpec::RuntimeArgSchema>() == 6, "arg types (prototype) are C++ only");
 static_assert(reflect::size<m2::ArrayArgDecl>() == 2);
 static_assert(reflect::size<m2::DFBBinding>() == 5);
 static_assert(reflect::size<m2::SemaphoreBinding>() == 2);
@@ -178,7 +178,7 @@ static_assert(reflect::size<m2::GlobalSemaphoreBinding>() == 2);
 static_assert(reflect::size<m2::KernelSpec>() == 14, "advanced_options is C++ only");
 static_assert(reflect::size<m2::WorkUnitSpec>() == 3);
 static_assert(reflect::size<m2::ProgramSpec>() == 9, "advanced_options is C++ only");
-static_assert(reflect::size<m2::KernelRunArgs>() == 9, "advanced_options, flat_* (prototype) are C++ only");
+static_assert(reflect::size<m2::KernelRunArgs>() == 7, "advanced_options, args (KernelArgs prototype) are C++ only");
 static_assert(reflect::size<m2::DFBRunOverrides>() == 3);
 static_assert(reflect::size<m2::ProgramRunArgs>() == 5, "advanced_options is C++ only");
 // The same tripwires for generic_op's mesh form, which TT-NN defines rather than Metal.

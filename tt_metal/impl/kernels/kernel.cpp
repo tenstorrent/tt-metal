@@ -879,6 +879,23 @@ uint64_t Kernel::compute_hash() const {
     };
     hash_array_layouts(this->array_args_.runtime);
     hash_array_layouts(this->array_args_.common_runtime);
+    // (PROTOTYPE: typed args) Typed scalars change the generated header (their C++ types and offsets).
+    // Hashed only when present, so an all-uint32_t kernel keeps its compile hash.
+    auto hash_scalar_layouts = [&hasher](const std::vector<KernelArrayArgs::ScalarArgLayout>& scalars) {
+        if (scalars.empty()) {
+            return;
+        }
+        hasher.update(static_cast<uint64_t>(scalars.size()));
+        for (const auto& scalar : scalars) {
+            hasher.update(static_cast<uint64_t>(scalar.name.size()));
+            hasher.update(scalar.name);
+            hasher.update(static_cast<uint64_t>(scalar.cpp_type.size()));
+            hasher.update(scalar.cpp_type);
+            hasher.update(static_cast<uint64_t>(scalar.word_offset));
+        }
+    };
+    hash_scalar_layouts(this->array_args_.runtime_scalars);
+    hash_scalar_layouts(this->array_args_.common_runtime_scalars);
     hasher.update(static_cast<uint64_t>(this->array_args_.compile_time.size()));
     for (const auto& [name, values] : this->array_args_.compile_time) {
         hasher.update(static_cast<uint64_t>(name.size()));

@@ -628,12 +628,22 @@ void write_kernel_args_generated_header(const std::filesystem::path& out_dir, co
         content << "namespace args {\n";
 
         // Named RTAs
-        // Here, rta_offset tracks the byte_offset of the RTA in the dispatch buffer.
-        // (Only uint32_t arg types are currently supported, but we later want to extend this.)
+        // Here, rta_offset tracks the byte_offset of the RTA in the dispatch buffer. Typed scalars come
+        // placed by ArgLayout (the single placement the host writes through); without them, every scalar
+        // is a uint32_t at index * 4.
         uint32_t rta_offset = 0;
-        for (const auto& name : rta_names) {
-            content << "constexpr experimental::RtaArg<uint32_t> " << name << "{" << rta_offset << "};\n";
-            rta_offset += sizeof(uint32_t);
+        if (!array_args.runtime_scalars.empty()) {
+            TT_ASSERT(array_args.runtime_scalars.size() == rta_names.size());
+            for (const auto& scalar : array_args.runtime_scalars) {
+                content << "constexpr experimental::RtaArg<" << scalar.cpp_type << "> " << scalar.name << "{"
+                        << scalar.word_offset * sizeof(uint32_t) << "};\n";
+            }
+            rta_offset = array_args.runtime.empty() ? 0 : array_args.runtime.front().word_offset * sizeof(uint32_t);
+        } else {
+            for (const auto& name : rta_names) {
+                content << "constexpr experimental::RtaArg<uint32_t> " << name << "{" << rta_offset << "};\n";
+                rta_offset += sizeof(uint32_t);
+            }
         }
         // RTA arrays follow the scalars; lowering placed them (see KernelArrayArgs).
         TT_ASSERT(
@@ -646,9 +656,20 @@ void write_kernel_args_generated_header(const std::filesystem::path& out_dir, co
         // The TensorBinding address section follows immediately after the named CRTA slots (the scalars,
         // then the arrays) in the CRTA buffer (see vararg-offset computation below).
         uint32_t crta_offset = 0;
-        for (const auto& name : crta_names) {
-            content << "constexpr experimental::CrtaArg<uint32_t> " << name << "{" << crta_offset << "};\n";
-            crta_offset += sizeof(uint32_t);
+        if (!array_args.common_runtime_scalars.empty()) {
+            TT_ASSERT(array_args.common_runtime_scalars.size() == crta_names.size());
+            for (const auto& scalar : array_args.common_runtime_scalars) {
+                content << "constexpr experimental::CrtaArg<" << scalar.cpp_type << "> " << scalar.name << "{"
+                        << scalar.word_offset * sizeof(uint32_t) << "};\n";
+            }
+            crta_offset = array_args.common_runtime.empty()
+                              ? 0
+                              : array_args.common_runtime.front().word_offset * sizeof(uint32_t);
+        } else {
+            for (const auto& name : crta_names) {
+                content << "constexpr experimental::CrtaArg<uint32_t> " << name << "{" << crta_offset << "};\n";
+                crta_offset += sizeof(uint32_t);
+            }
         }
         TT_ASSERT(
             array_args.common_runtime.empty() ||

@@ -16,6 +16,7 @@
 #include <tt-metalium/experimental/metal2_host_api/advanced_options.hpp>
 #include <tt-metalium/workload/run_args/validation_mode.hpp>
 #include <tt-metalium/workload/utils/arg_value.hpp>
+#include <tt-metalium/workload/run_args/kernel_args.hpp>
 #include <tt-metalium/workload/specification/kernel_spec.hpp>
 #include <tt-metalium/workload/specification/dataflow_buffer_spec.hpp>
 #include <tt-metalium/workload/specification/global_semaphore_parameter.hpp>
@@ -118,30 +119,23 @@ struct ProgramRunArgs {
         experimental::AdvancedKernelRunArgs advanced_options;
 
         //------------------------------------------------
-        // Flat runtime arguments (PROTOTYPE)
+        // Typed arg buffers (PROTOTYPE; see kernel_args.hpp)
         //------------------------------------------------
-        // An alternative to the name-keyed tables above that costs no lookups to apply: values are laid
-        // out exactly as the kernel's argument buffers hold them, so they are copied in by offset.
+        // An alternative to the name-keyed tables above that costs no lookups to apply: one arg buffer per
+        // node plus one common arg buffer, laid out exactly as the kernel reads them and written through
+        // typed arg IDs. Applying copies each node's buffer in with one memcpy.
         //
-        // A kernel's named section is its scalar args in schema order, then its array args at their slots
-        // (one word per element), as kernel_args_generated.h lays it out.
-        // See ArgSchema (arg_schema.hpp) for a compile-time checked way to fill these.
+        // The KernelArgs' layout covers the per-node section, the common section, or both
+        // (ArgLayout::Section::covered). For a covered section the name-keyed fields above must be empty;
+        // an uncovered section is set by name as usual.
         //
-        // Per-node: flat_rta_nodes[i] receives row i of flat_rta_values, which holds the kernel's whole
-        // named RTA section (W words, so flat_rta_values.size() == flat_rta_nodes.size() * W).
-        // Common: flat_crta_values holds the kernel's whole named CRTA section.
-        //
-        // Per section, a kernel uses EITHER the flat form OR the name-keyed form (runtime_arg_values +
-        // runtime_array_arg_values for RTAs, common_runtime_arg_values + common_runtime_array_arg_values
-        // for CRTAs), never both. Each supplied row is written whole.
-        //
-        // When calling Program::set_program_run_args: a flat RTA row must be given for every node the kernel
-        // runs on. When calling Program::update_program_run_args: rows may be given for any subset of nodes.
+        // Program::set_program_run_args: every node the kernel runs on must be a node of the KernelArgs,
+        // and (under ValidationMode::FULL) every arg must have been written.
+        // Program::update_program_run_args: copies only the nodes written since KernelArgs::clear_dirty()
+        // (all of them for a fresh KernelArgs), and the common buffer if it was written.
         //
         // Not yet supported by per-device run args, MergeProgramRunArgs, or command lists.
-        std::vector<NodeCoord> flat_rta_nodes;
-        std::vector<uint32_t> flat_rta_values;
-        std::vector<uint32_t> flat_crta_values;
+        std::optional<KernelArgs> args;
     };
     // For Program::set_program_run_args, a KernelRunArgs must be specified for ALL kernels in the ProgramSpec
     //  (except for kernels that have no runtime or common runtime arguments, scalar or array).

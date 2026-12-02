@@ -22,6 +22,7 @@
 #include "fabric/fabric_context.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/metal2_host_api/helpers.hpp"
+#include <tt-metalium/workload/run_args/kernel_args.hpp>
 
 namespace tt::tt_metal {
 
@@ -304,26 +305,41 @@ void BakeComputeSemaphoreMax(
     }
 }
 
-// Place a kernel's RTA or CRTA arrays in section 1 of their dispatch buffer: after the scalars, which
-// take the first `num_scalars` words, in declaration order.
-std::vector<ArrayArgLayout> PlaceArrayArgs(const Group<ArrayArgDecl>& decls, size_t num_scalars) {
-    std::vector<ArrayArgLayout> placed;
-    placed.reserve(decls.size());
-    auto word_offset = static_cast<uint32_t>(num_scalars);
-    for (const ArrayArgDecl& decl : decls) {
-        placed.push_back(ArrayArgLayout{.name = decl.name, .word_offset = word_offset, .size = decl.size});
-        word_offset += decl.size;
+// Copy one section of a kernel's ArgLayout into the codegen inputs: its arrays always, and its scalars'
+// types and offsets when the schema is typed (an untyped schema keeps the all-uint32_t header unchanged).
+void PlaceNamedArgs(
+    const ArgLayout::Section& section,
+    bool typed,
+    std::vector<ArrayArgLayout>& arrays,
+    std::vector<KernelArrayArgs::ScalarArgLayout>& scalars) {
+    for (const ArgLayout::Arg& arg : section.args) {
+        if (arg.is_array) {
+            arrays.push_back(ArrayArgLayout{.name = arg.name, .word_offset = arg.word_offset, .size = arg.words});
+        } else if (typed) {
+            scalars.push_back(
+                KernelArrayArgs::ScalarArgLayout{
+                    .name = arg.name,
+                    .cpp_type = std::string(arg_type_cpp_name(arg.type)),
+                    .word_offset = arg.word_offset});
+        }
     }
-    return placed;
 }
 
-// Size of section 1 (the named args) of a dispatch buffer, in words: the scalars, then the arrays.
-size_t NamedSectionWords(size_t num_scalars, const std::vector<ArrayArgLayout>& arrays) {
-    size_t words = num_scalars;
-    for (const ArrayArgLayout& array : arrays) {
-        words += array.size;
+// A scalar's slot is its word offset (its index when every scalar is one word). Scalars that are not
+// one-word integers can only be set through KernelArgs: the name-keyed tables carry uint32_t values.
+void MapNamedScalars(
+    const ArgLayout::Section& section,
+    std::unordered_map<std::string, size_t>& name_to_slot,
+    std::unordered_set<std::string>& kernel_args_only) {
+    for (const ArgLayout::Arg& arg : section.args) {
+        if (arg.is_array) {
+            continue;
+        }
+        name_to_slot.emplace(arg.name, arg.word_offset);
+        if (arg.type != ArgType::U32 && arg.type != ArgType::I32) {
+            kernel_args_only.insert(arg.name);
+        }
     }
-    return words;
 }
 
 LoweredKernel LowerKernel(
@@ -352,10 +368,20 @@ LoweredKernel LowerKernel(
     const auto& user_schema = kernel_spec.runtime_arg_schema;
     const auto& named_rtas = user_schema.runtime_arg_names;
     const auto& user_named_crtas = user_schema.common_runtime_arg_names;
-    KernelArrayArgs array_args{
-        .runtime = PlaceArrayArgs(user_schema.runtime_array_args, named_rtas.size()),
-        .common_runtime = PlaceArrayArgs(user_schema.common_runtime_array_args, user_named_crtas.size()),
-    };
+    // (PROTOTYPE: typed args) ArgLayout places the scalars (by type), then the arrays. It is the one
+    // placement shared by kernel codegen, this lowering, and the host's KernelArgs.
+    const ArgLayout named_layout = ArgLayout::from_schema(user_schema);
+    KernelArrayArgs array_args;
+    PlaceNamedArgs(
+        named_layout.per_node(),
+        !user_schema.runtime_arg_types.empty(),
+        array_args.runtime,
+        array_args.runtime_scalars);
+    PlaceNamedArgs(
+        named_layout.common(),
+        !user_schema.common_runtime_arg_types.empty(),
+        array_args.common_runtime,
+        array_args.common_runtime_scalars);
     for (const auto& [name, value] : kernel_spec.compile_time_array_args) {
         std::vector<uint32_t>& values = array_args.compile_time[name];
         values.reserve(value.size());
@@ -374,8 +400,8 @@ LoweredKernel LowerKernel(
     TensorBindingsForKernel ta_bindings = ResolveTensorBindingsForKernel(
         kernel_spec,
         resources.tensor_parameters,
-        /*base_named_crta_words=*/NamedSectionWords(user_named_crtas.size(), array_args.common_runtime),
-        /*base_named_rta_words=*/NamedSectionWords(named_rtas.size(), array_args.runtime),
+        /*base_named_crta_words=*/named_layout.common().words,
+        /*base_named_rta_words=*/named_layout.per_node().words,
         /*base_cta_offset=*/vararg_cta_count);
 
     // Create TensorBindingHandles for this kernel
@@ -563,12 +589,16 @@ LoweredKernel LowerKernel(
 
     // Precompute the name -> slot-index maps so the hot Program::update_program_run_args path does O(1)
     // lookups rather than rebuilding a map per call.
-    for (size_t i = 0; i < runtime_schema.runtime_arg_names.size(); ++i) {
-        runtime_schema.runtime_arg_name_to_slot.emplace(runtime_schema.runtime_arg_names[i], i);
-    }
-    for (size_t i = 0; i < runtime_schema.common_runtime_arg_names.size(); ++i) {
-        runtime_schema.common_runtime_arg_name_to_slot.emplace(runtime_schema.common_runtime_arg_names[i], i);
-    }
+    MapNamedScalars(
+        named_layout.per_node(),
+        runtime_schema.runtime_arg_name_to_slot,
+        runtime_schema.kernel_args_only_runtime_arg_names);
+    MapNamedScalars(
+        named_layout.common(),
+        runtime_schema.common_runtime_arg_name_to_slot,
+        runtime_schema.kernel_args_only_common_runtime_arg_names);
+    runtime_schema.runtime_arg_types = user_schema.runtime_arg_types;
+    runtime_schema.common_runtime_arg_types = user_schema.common_runtime_arg_types;
     // Array name -> slots, copied from the placement the kernel was given above.
     using ArraySlots = detail::ProgramImpl::KernelRTASchema::ArraySlots;
     for (const ArrayArgLayout& array : kernel->get_array_args().runtime) {

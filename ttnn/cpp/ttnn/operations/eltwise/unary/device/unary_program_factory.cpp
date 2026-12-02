@@ -25,11 +25,12 @@ using namespace ttnn::operations::unary::utils;
 using ttnn::operations::unary::EltwiseUnaryWithParam;
 using ttnn::operations::unary::UnaryOpType;
 
-// Per-node args, in schema order (PROTOTYPE: flat run args).
-constexpr ArgSchema<"num_pages", "start_id"> kDmRtas{};
-constexpr ArgSchema<"num_tiles"> kComputeRtas{};
+// Per-node args (PROTOTYPE: typed arg buffers). The common args vary with the DRAM read flow, so they stay
+// name-keyed; these schemas cover only the per-node section.
+constexpr ArgSchema<Rta<"num_pages", uint32_t>, Rta<"start_id", uint32_t>> kDmRtas{};
+constexpr ArgSchema<Rta<"num_tiles", uint32_t>> kComputeRtas{};
 
-// PROTOTYPE A/B switch: TT_UNARY_NAMED_RTAS=1 builds per-node args by name (the old path) instead of as flat rows.
+// PROTOTYPE A/B switch: TT_UNARY_NAMED_RTAS=1 builds per-node args by name (the old path) instead of in KernelArgs.
 bool use_flat_rtas() {
     static const bool flat = [] {
         const char* v = std::getenv("TT_UNARY_NAMED_RTAS");
@@ -439,10 +440,10 @@ tt::tt_metal::ProgramRunArgs make_run_args(
     RmChunkConstants chunks{};
     const bool flat = use_flat_rtas();
     if (flat) {
-        const size_t num_cores = operation_attributes.worker_grid.num_cores();
-        kDmRtas.reserve_rows(reader_run_args, num_cores);
-        kDmRtas.reserve_rows(writer_run_args, num_cores);
-        kComputeRtas.reserve_rows(compute_run_args, num_cores);
+        // The kernels run on the whole worker grid (see the WorkUnitSpec), and every node is written below.
+        reader_run_args.args.emplace(kDmRtas.layout(), operation_attributes.worker_grid);
+        writer_run_args.args.emplace(kDmRtas.layout(), operation_attributes.worker_grid);
+        compute_run_args.args.emplace(kComputeRtas.layout(), operation_attributes.worker_grid);
     }
     enumerate_core_rt_args(
         operation_attributes, tensor_args, output, plan, [&](const CoreRtArgs& w, const RmChunkConstants& kc) {
@@ -450,9 +451,12 @@ tt::tt_metal::ProgramRunArgs make_run_args(
                 chunks = kc;  // the same on every core
             }
             if (flat) {
-                kDmRtas.add_row(reader_run_args, w.core, w.in_units, w.start_id);
-                kDmRtas.add_row(writer_run_args, w.core, w.out_units, w.start_id);
-                kComputeRtas.add_row(compute_run_args, w.core, w.compute_units);
+                const NodeIndex node = reader_run_args.args->index_of(w.core);  // same nodes in all three
+                reader_run_args.args->set(node, kDmRtas.rta<"num_pages">(), w.in_units);
+                reader_run_args.args->set(node, kDmRtas.rta<"start_id">(), w.start_id);
+                writer_run_args.args->set(node, kDmRtas.rta<"num_pages">(), w.out_units);
+                writer_run_args.args->set(node, kDmRtas.rta<"start_id">(), w.start_id);
+                compute_run_args.args->set(node, kComputeRtas.rta<"num_tiles">(), w.compute_units);
                 return;
             }
             AddRuntimeArgsForNode(
@@ -675,7 +679,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     // --- Reader Kernel ---
     // Readers and writers take {num_pages, start_id} per node; interleaved ones also take the five chunk fields, the
     // same on every node, as common args.
-    Group<std::string> dm_runtime_arg_names = kDmRtas.names();
+    Group<std::string> dm_runtime_arg_names = kDmRtas.rta_names();
     Group<std::string> dm_common_runtime_arg_names;
     if (!has_sharding) {
         dm_common_runtime_arg_names.insert(
@@ -861,7 +865,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         .dfb_bindings = std::move(compute_dfb_bindings),
         .compile_time_args = std::move(compute_compile_time_args),
         .runtime_arg_schema =
-            {.runtime_arg_names = kComputeRtas.names(),
+            {.runtime_arg_names = kComputeRtas.rta_names(),
              .common_runtime_arg_names = std::move(compute_common_runtime_arg_names)},
         .hw_config = std::move(compute_hw_config),
     };

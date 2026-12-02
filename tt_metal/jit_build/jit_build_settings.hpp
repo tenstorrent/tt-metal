@@ -174,6 +174,17 @@ struct KernelArrayArgs {
     // header is deterministic for the JIT build cache.)
     std::map<std::string, std::vector<uint32_t>> compile_time;
 
+    // (PROTOTYPE: typed args) The scalar RTAs / CRTAs as placed by ArgLayout, in declaration order: the
+    // C++ type the kernel reads each as, and its word offset. Empty for a kernel built without them, whose
+    // scalars are all uint32_t at offset index * 4.
+    struct ScalarArgLayout {
+        std::string name;
+        std::string cpp_type;
+        uint32_t word_offset = 0;
+    };
+    std::vector<ScalarArgLayout> runtime_scalars;
+    std::vector<ScalarArgLayout> common_runtime_scalars;
+
     bool empty() const { return runtime.empty() && common_runtime.empty() && compile_time.empty(); }
 };
 

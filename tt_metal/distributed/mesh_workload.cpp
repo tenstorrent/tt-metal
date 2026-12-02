@@ -1271,9 +1271,8 @@ ResolvedNamedArgs resolve_named_args(const Program& program, const ProgramRunArg
     for (const auto& kernel_args : args.kernel_run_args) {
         const std::string& kernel_name = kernel_args.kernel.get();
         TT_FATAL(
-            kernel_args.flat_rta_nodes.empty() && kernel_args.flat_rta_values.empty() &&
-                kernel_args.flat_crta_values.empty(),
-            "Kernel '{}': flat run args are not yet supported with per-device run args.",
+            !kernel_args.args.has_value(),
+            "Kernel '{}': KernelArgs are not yet supported with per-device run args.",
             kernel_name);
         TT_FATAL(
             kernel_args.advanced_options.runtime_varargs.empty() &&

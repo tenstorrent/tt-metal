@@ -20,6 +20,7 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/arg_schema.hpp>
+#include <tt-metalium/workload/run_args/kernel_args.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "impl/program/program_impl.hpp"
@@ -36,8 +37,8 @@ using test_helpers::MakeMinimalWriterDMKernel;
 using test_helpers::MockMeshDeviceFixture;
 
 // Unary's kernels and args: reader/writer take {num_pages, start_id} per node, compute {num_tiles}.
-constexpr ArgSchema<"num_pages", "start_id"> kDmRtas{};
-constexpr ArgSchema<"num_tiles"> kComputeRtas{};
+constexpr ArgSchema<Rta<"num_pages", uint32_t>, Rta<"start_id", uint32_t>> kDmRtas{};
+constexpr ArgSchema<Rta<"num_tiles", uint32_t>> kComputeRtas{};
 const Group<std::string> kDmCrtas = {"chunks_per_row", "chunk_size", "last_chunk_size", "rows_per_tile", "total_rows"};
 const Group<std::string> kComputeCrtas = {"packed_scalar1", "packed_scalar2"};
 
@@ -45,9 +46,10 @@ ProgramSpec MakeUnaryShapedSpec(const NodeRange& nodes) {
     auto reader = MakeMinimalReaderDMKernel("reader");
     auto writer = MakeMinimalWriterDMKernel("writer");
     auto compute = MakeMinimalGen1ComputeKernel("compute");
-    reader.runtime_arg_schema = {.runtime_arg_names = kDmRtas.names(), .common_runtime_arg_names = kDmCrtas};
-    writer.runtime_arg_schema = {.runtime_arg_names = kDmRtas.names(), .common_runtime_arg_names = kDmCrtas};
-    compute.runtime_arg_schema = {.runtime_arg_names = kComputeRtas.names(), .common_runtime_arg_names = kComputeCrtas};
+    reader.runtime_arg_schema = {.runtime_arg_names = kDmRtas.rta_names(), .common_runtime_arg_names = kDmCrtas};
+    writer.runtime_arg_schema = {.runtime_arg_names = kDmRtas.rta_names(), .common_runtime_arg_names = kDmCrtas};
+    compute.runtime_arg_schema = {
+        .runtime_arg_names = kComputeRtas.rta_names(), .common_runtime_arg_names = kComputeCrtas};
     ProgramSpec spec;
     spec.name = "unary_shaped";
     spec.kernels = {reader, writer, compute};
@@ -62,35 +64,60 @@ void AddCommonArgsByName(KernelRunArgs& kra, const Group<std::string>& names, ui
     }
 }
 
-// What unary's make_run_args does per dispatch, for the run args alone (no work-split computation).
-ProgramRunArgs BuildRunArgs(const std::vector<NodeCoord>& nodes, bool flat, uint32_t seed) {
-    KernelRunArgs reader{.kernel = KernelSpecName{"reader"}};
-    KernelRunArgs writer{.kernel = KernelSpecName{"writer"}};
-    KernelRunArgs compute{.kernel = KernelSpecName{"compute"}};
-    if (flat) {
-        kDmRtas.reserve_rows(reader, nodes.size());
-        kDmRtas.reserve_rows(writer, nodes.size());
-        kComputeRtas.reserve_rows(compute, nodes.size());
+// Modes:
+//   named      - today: per-node args by name, rebuilt every dispatch.
+//   args       - a fresh KernelArgs every dispatch, written through IDs (what the ported unary factory does).
+//   persistent - one KernelArgs kept across dispatches; each dispatch only rewrites the values.
+enum class Mode { Named, Args, Persistent };
+const char* ModeName(Mode mode) {
+    switch (mode) {
+        case Mode::Named: return "named";
+        case Mode::Args: return "args";
+        case Mode::Persistent: return "persistent";
     }
+    return "?";
+}
+
+// Writes the per-node args of one dispatch: what unary's make_run_args does, minus the work split.
+void WritePerNodeArgs(ProgramRunArgs& params, const std::vector<NodeCoord>& nodes, Mode mode, uint32_t seed) {
+    KernelRunArgs& reader = params.kernel_run_args[0];
+    KernelRunArgs& writer = params.kernel_run_args[1];
+    KernelRunArgs& compute = params.kernel_run_args[2];
     uint32_t start = 0;
     for (const auto& node : nodes) {
         const uint32_t pages = seed + 8;
-        if (flat) {
-            kDmRtas.add_row(reader, node, pages, start);
-            kDmRtas.add_row(writer, node, pages, start);
-            kComputeRtas.add_row(compute, node, pages);
-        } else {
+        if (mode == Mode::Named) {
             AddRuntimeArgsForNode(reader.runtime_arg_values, node, {{"num_pages", pages}, {"start_id", start}});
             AddRuntimeArgsForNode(writer.runtime_arg_values, node, {{"num_pages", pages}, {"start_id", start}});
             AddRuntimeArgsForNode(compute.runtime_arg_values, node, {{"num_tiles", pages}});
+        } else {
+            const NodeIndex index = reader.args->index_of(node);
+            reader.args->set(index, kDmRtas.rta<"num_pages">(), pages);
+            reader.args->set(index, kDmRtas.rta<"start_id">(), start);
+            writer.args->set(index, kDmRtas.rta<"num_pages">(), pages);
+            writer.args->set(index, kDmRtas.rta<"start_id">(), start);
+            compute.args->set(index, kComputeRtas.rta<"num_tiles">(), pages);
         }
         start += pages;
     }
-    AddCommonArgsByName(reader, kDmCrtas, seed);
-    AddCommonArgsByName(writer, kDmCrtas, seed);
-    AddCommonArgsByName(compute, kComputeCrtas, seed);
+}
+
+// A whole dispatch's run args, built from scratch (named and args modes).
+ProgramRunArgs BuildRunArgs(const NodeRangeSet& range, const std::vector<NodeCoord>& nodes, Mode mode, uint32_t seed) {
     ProgramRunArgs params;
-    params.kernel_run_args = {std::move(reader), std::move(writer), std::move(compute)};
+    params.kernel_run_args = {
+        KernelRunArgs{.kernel = KernelSpecName{"reader"}},
+        KernelRunArgs{.kernel = KernelSpecName{"writer"}},
+        KernelRunArgs{.kernel = KernelSpecName{"compute"}}};
+    if (mode != Mode::Named) {
+        params.kernel_run_args[0].args.emplace(kDmRtas.layout(), range);
+        params.kernel_run_args[1].args.emplace(kDmRtas.layout(), range);
+        params.kernel_run_args[2].args.emplace(kComputeRtas.layout(), range);
+    }
+    WritePerNodeArgs(params, nodes, mode, seed);
+    AddCommonArgsByName(params.kernel_run_args[0], kDmCrtas, seed);
+    AddCommonArgsByName(params.kernel_run_args[1], kDmCrtas, seed);
+    AddCommonArgsByName(params.kernel_run_args[2], kComputeCrtas, seed);
     return params;
 }
 
@@ -104,16 +131,30 @@ double Median(std::vector<double> v) {
     return v[v.size() / 2];
 }
 
-Timing Measure(Program& program, const std::vector<NodeCoord>& nodes, bool flat, int iterations) {
+Timing Measure(
+    Program& program, const NodeRangeSet& range, const std::vector<NodeCoord>& nodes, Mode mode, int iterations) {
     using Clock = std::chrono::steady_clock;
     std::vector<double> build_us, apply_us;
     build_us.reserve(iterations);
     apply_us.reserve(iterations);
+    // Persistent mode keeps one ProgramRunArgs; its common args (name-keyed) are written once.
+    ProgramRunArgs kept = BuildRunArgs(range, nodes, Mode::Args, 0);
     for (int i = 0; i < iterations; ++i) {
+        const auto seed = static_cast<uint32_t>(i);
         const auto t0 = Clock::now();
-        const ProgramRunArgs params = BuildRunArgs(nodes, flat, static_cast<uint32_t>(i));
+        ProgramRunArgs fresh;
+        const ProgramRunArgs* params = &kept;
+        if (mode == Mode::Persistent) {
+            for (auto& kra : kept.kernel_run_args) {
+                kra.args->clear_dirty();
+            }
+            WritePerNodeArgs(kept, nodes, mode, seed);
+        } else {
+            fresh = BuildRunArgs(range, nodes, mode, seed);
+            params = &fresh;
+        }
         const auto t1 = Clock::now();
-        program.update_program_run_args(params, ValidationMode::SKIP);
+        program.update_program_run_args(*params, ValidationMode::SKIP);
         const auto t2 = Clock::now();
         build_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
         apply_us.push_back(std::chrono::duration<double, std::micro>(t2 - t1).count());
@@ -127,18 +168,20 @@ void RunBench(distributed::MeshDevice& device, const std::string& arch, const st
     }
     constexpr int kWarmup = 200;
     constexpr int kIterations = 3000;
-    for (const auto& range : ranges) {
-        Program program(device, MakeUnaryShapedSpec(range));
-        const std::vector<NodeCoord> nodes = node_range_to_nodes(NodeRangeSet{range}, std::nullopt, true);
-        program.set_program_run_args(BuildRunArgs(nodes, /*flat=*/false, 0));  // allocates the buffers
+    for (const auto& r : ranges) {
+        const NodeRangeSet range{r};
+        Program program(device, MakeUnaryShapedSpec(r));
+        const std::vector<NodeCoord> nodes = node_range_to_nodes(range, std::nullopt, true);
+        program.set_program_run_args(BuildRunArgs(range, nodes, Mode::Named, 0));  // allocates the buffers
 
         // Alternate the modes twice, after a warmup of each, to show run-to-run spread.
-        Measure(program, nodes, false, kWarmup);
-        Measure(program, nodes, true, kWarmup);
+        for (const Mode mode : {Mode::Named, Mode::Args, Mode::Persistent}) {
+            Measure(program, range, nodes, mode, kWarmup);
+        }
         for (int round = 0; round < 2; ++round) {
-            for (const bool flat : {false, true}) {
-                const Timing t = Measure(program, nodes, flat, kIterations);
-                std::cout << "BENCH arch=" << arch << " nodes=" << nodes.size() << " mode=" << (flat ? "flat" : "named")
+            for (const Mode mode : {Mode::Named, Mode::Args, Mode::Persistent}) {
+                const Timing t = Measure(program, range, nodes, mode, kIterations);
+                std::cout << "BENCH arch=" << arch << " nodes=" << nodes.size() << " mode=" << ModeName(mode)
                           << " build_us=" << t.build_us << " apply_us=" << t.apply_us
                           << " total_us=" << (t.build_us + t.apply_us) << std::endl;
             }
