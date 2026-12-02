@@ -19,6 +19,7 @@
 #include <internal/service/service_core_manager.hpp>
 #include "impl/internal/service/service_core_manager_impl.hpp"
 #include "impl/context/metal_context.hpp"
+#include "impl/dispatch/dry_run_device.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/program/slow_dispatch.hpp"
 #include "llrt/tt_cluster.hpp"
@@ -31,6 +32,11 @@ namespace tt::tt_metal::distributed {
 void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload, bool blocking) {
     // Short-circuit for inactive MeshDevices (no-op)
     if (mesh_cq.device()->get_device_ids().empty()) {
+        return;
+    }
+    // A dry run queues the workload's kernel builds and launches nothing (experimental/dry_run.hpp).
+    if (internal::dry_run::active(mesh_cq.device())) {
+        mesh_workload.impl().queue_builds(mesh_cq.device());
         return;
     }
 
@@ -152,6 +158,10 @@ void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload,
 }
 
 void EventSynchronize(const MeshEvent& event) {
+    // A dry run records no events, so there is nothing to wait for (experimental/dry_run.hpp).
+    if (internal::dry_run::active(event.device())) {
+        return;
+    }
     if (!event.device()->impl().metal_env().get_rtoptions().get_fast_dispatch()) {
         // Slow dispatch records no event, so wait for the recording queue's workloads to finish.
         event.device()->mesh_command_queue(event.impl().mesh_cq_id()).enqueue_wait_for_event(event);
@@ -177,6 +187,9 @@ void EventSynchronize(const MeshEvent& event) {
 }
 
 bool EventQuery(const MeshEvent& event) {
+    if (internal::dry_run::active(event.device())) {
+        return true;
+    }
     if (!event.device()->impl().metal_env().get_rtoptions().get_fast_dispatch()) {
         return true;
     }

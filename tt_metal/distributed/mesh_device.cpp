@@ -76,6 +76,7 @@
 #include "llrt/metal_soc_descriptor.hpp"
 #include <tt-umd/types/xy_pair.hpp>
 #include "context/metal_context.hpp"
+#include "impl/dispatch/dry_run_device.hpp"
 #include <experimental/context/metal_env.hpp>
 #include "dispatch/system_memory_manager.hpp"
 #include <llrt/tt_cluster.hpp>
@@ -452,6 +453,8 @@ std::shared_ptr<MeshDevice> MeshDeviceImpl::create(
     const DispatchCoreConfig& dispatch_core_config,
     ttsl::Span<const std::uint32_t> l1_bank_remap,
     size_t worker_l1_size) {
+    // A device opened inside a dry run (a test that opens its own mesh) is opened for real.
+    const internal::dry_run::Suspended no_dry_run;
     auto& ctx = MetalContext::instance(context_id);
     const auto& mesh_graph = ctx.get_control_plane().get_mesh_graph();
     auto [scoped_devices, fabric_node_ids, mesh_shape] =
@@ -1179,6 +1182,8 @@ uint64_t MeshDeviceImpl::close_count() { return mesh_device_close_count.load(std
 
 bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
     TTZoneScopedD(MISC);
+    // As for the open: a close inside a dry run reaches the device.
+    const internal::dry_run::Suspended no_dry_run;
     mesh_device_close_count.fetch_add(1, std::memory_order_acq_rel);
 
     log_trace(tt::LogMetal, "Closing mesh device {}", this->id());

@@ -60,6 +60,7 @@
 #include "tt-metalium/memory/tensor/mesh_tensor.hpp"
 #include <unistd.h>
 #include "jit_build/build.hpp"
+#include "jit_build/kernel_build_job.hpp"
 #include "jit_build/build_cache_telemetry.hpp"
 #include <tt_stl/enum.hpp>
 #include "jit_build/jit_build_options.hpp"
@@ -87,6 +88,7 @@
 #include "tt_metal/jit_build/genfiles.hpp"
 #include "tt_metal/jit_build/jit_build_utils.hpp"
 #include "impl/jit_server/remote_compile_coordinator.hpp"
+#include "impl/program/queued_builds.hpp"
 #include "kernel_compile_utils.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/xy_pair.hpp>
@@ -423,6 +425,30 @@ KernelCompileDescriptor build_kernel_descriptor(
     return desc;
 }
 
+// The precompiled-kernel policy, for compile() and for a dry run's listing: the directory to load the kernel's
+// binaries from, or nothing when it is to be built. Throws when the policy makes missing binaries an error.
+std::optional<std::string> precompiled_kernel_binaries(
+    const std::shared_ptr<Kernel>& kernel, const IDevice* device, size_t kernel_hash) {
+    const auto& precompiled_config = kernel->precompiled_config();
+    if (!precompiled_config.has_value()) {
+        return std::nullopt;
+    }
+    if (kernel->binaries_exist_on_disk(device, precompiled_config->precompiled_dir)) {
+        log_debug(
+            tt::LogBuildKernels,
+            "Using precompiled kernel binaries. kernel_name={}, compile_hash={}, precompiled_dir={}",
+            kernel->name(),
+            kernel_hash,
+            precompiled_config->precompiled_dir);
+        return precompiled_config->precompiled_dir;
+    }
+    if (precompiled_config->fallback_policy == experimental::PrecompiledKernelConfig::FallbackPolicy::Error) {
+        throw experimental::PrecompiledKernelNotFoundError(
+            kernel->name(), kernel_hash, precompiled_config->precompiled_dir, precompiled_config->fallback_policy);
+    }
+    return std::nullopt;
+}
+
 // With no_wait, returns nullopt instead of waiting while another thread builds kernel_hash.
 std::optional<std::string> ensure_kernel_binaries(
     const std::shared_ptr<Kernel>& kernel,
@@ -431,41 +457,24 @@ std::optional<std::string> ensure_kernel_binaries(
     const DeviceBuildEnv& build_env,
     size_t kernel_hash,
     bool no_wait = false) {
-    if (const auto& precompiled_config = kernel->precompiled_config(); precompiled_config.has_value()) {
-        if (kernel->binaries_exist_on_disk(device, precompiled_config->precompiled_dir)) {
-            log_debug(
-                tt::LogBuildKernels,
-                "Using precompiled kernel binaries. kernel_name={}, compile_hash={}, precompiled_dir={}",
-                kernel->name(),
-                kernel_hash,
-                precompiled_config->precompiled_dir);
-            return precompiled_config->precompiled_dir;
-        }
-
-        if (precompiled_config->fallback_policy == experimental::PrecompiledKernelConfig::FallbackPolicy::Error) {
-            throw experimental::PrecompiledKernelNotFoundError(
-                kernel->name(), kernel_hash, precompiled_config->precompiled_dir, precompiled_config->fallback_policy);
-        }
+    if (auto precompiled_dir = precompiled_kernel_binaries(kernel, device, kernel_hash)) {
+        return precompiled_dir;
     }
-
-    auto build = [&] {
-        try {
-            jit_build_genfiles_descriptors(build_env.build_env, build_options);
-            kernel->generate_binaries(device, build_options);
-        } catch (std::runtime_error& ex) {
-            TT_THROW("Failed to generate binaries for {} {}", kernel->name(), ex.what());
-        }
-    };
-    if (no_wait) {
-        if (!jit_build_once_no_wait(kernel_hash, build)) {
-            return std::nullopt;
-        }
-    } else {
-        jit_build_once(kernel_hash, build);
+    const auto status = jit_build_kernel_once(
+        kernel_hash,
+        kernel->name(),
+        build_env.build_env,
+        build_options,
+        [&] { kernel->generate_binaries(device, build_options); },
+        no_wait);
+    if (status == KernelBuildOnce::InProgress) {
+        return std::nullopt;
     }
     return build_env.build_env.get_out_kernel_root_path();
 }
 }  // namespace
+
+QueuedBuildsResult detail::finish_queued_kernel_builds(bool drop_listed) { return build_queued_kernels(drop_listed); }
 
 namespace experimental {
 
@@ -3388,10 +3397,8 @@ void ProgramImpl::generate_trace_dispatch_commands(distributed::MeshDevice* mesh
     }
 }
 
-void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
-    // Always-on zone: tools/tracy reports "CompileProgram" as a default child call of ops.
-    TTZoneScopedDN(PROGRAM, "CompileProgram");
-
+// The context a program is compiled in, or its builds are queued for: the device's.
+ContextId detail::ProgramImpl::check_compile_context(IDevice* device) const {
     const ContextId device_context_id = extract_context_id(device);
     // The no-argument CreateProgram() / Program() always store DEFAULT_CONTEXT_ID because no MetalEnv/device is
     // available at construction. MetalContext::instance(DEFAULT_CONTEXT_ID) already bridges that
@@ -3408,6 +3415,125 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         this->id,
         context_id_.get(),
         device_context_id.get());
+    return device_context_id;
+}
+
+// What a kernel's build is made of, for compile() and for queue_builds(): the build options and the kernel hash.
+// It writes `kernel` (the remote circular buffer define, the full name): queue_builds() passes a private copy.
+std::pair<JitBuildOptions, size_t> detail::ProgramImpl::prepare_kernel_build(
+    const std::shared_ptr<Kernel>& kernel, const DeviceBuildEnv& build_env) const {
+    JitBuildOptions build_options(build_env.build_env);
+    kernel->set_build_options(build_options);
+    if (this->compiled_.empty()) {
+        this->set_remote_circular_buffer_init(kernel);
+    }
+    this->set_cb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
+    this->set_dfb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
+
+    // Blackhole and Quasar: Fp8_e4m3 / Lf8 dataformats require fp32_dest_acc_en=true in the associated
+    // compute kernel. This is due to FP8/LF8 being considered "A" exp width formats, instead of "B" exp
+    // width formats that are supported mostly in tt-metal. This conservative check fires whenever a
+    // compute kernel shares a core with any FP8 CB — the old Program API has no way to know which CB
+    // a given kernel actually reads, so we err on the side of catching the misconfiguration.
+    if ((build_options.build_env.get_arch() == tt::ARCH::BLACKHOLE ||
+         build_options.build_env.get_arch() == tt::ARCH::QUASAR) &&
+        kernel->get_kernel_processor_class() == HalProcessorClassType::COMPUTE &&
+        std::any_of(
+            build_options.hlk_desc.buf_dataformat_arr.begin(),
+            build_options.hlk_desc.buf_dataformat_arr.end(),
+            is_fp8_format)) {
+        TT_FATAL(
+            build_options.fp32_dest_acc_en,
+            "Fp8_e4m3 / Lf8 require fp32_dest_acc_en=true in ComputeConfig. The DEST "
+            "register must be in 32-bit (family-agnostic) mode when any CB on the same core uses "
+            "an 8-bit float format. Kernel: {}",
+            kernel->name());
+    }
+
+    auto kernel_hash = detail::KernelCompileHash(kernel, build_options, build_env.build_key());
+
+    const std::string kernel_path_suffix = kernel->name() + "/" + std::to_string(kernel_hash) + "/";
+    kernel->set_full_name(kernel_path_suffix);
+    build_options.set_name(kernel_path_suffix);
+
+    return std::pair{std::move(build_options), kernel_hash};
+}
+
+void detail::ProgramImpl::queue_builds(IDevice* device, bool force_slow_dispatch) {
+    // Through a const reference: listing builds changes nothing in the program or in its kernels.
+    std::as_const(*this).list_kernel_builds(device, force_slow_dispatch);
+}
+
+void detail::ProgramImpl::list_kernel_builds(IDevice* device, bool force_slow_dispatch) const {
+    auto& device_context = MetalContext::instance(this->check_compile_context(device));
+    // A job is built after the device has closed, from a frozen copy of its build environment that it co-owns.
+    const std::shared_ptr<const DeviceBuildEnv> build_env =
+        device_context.build_env_manager().frozen_build_env(device->build_id());
+    if (compiled_.contains(build_env->build_key())) {
+        return;
+    }
+    // Where compile() builds nothing, nothing is listed: an emulated device.
+    if (device_context.get_cluster().get_target_device_type() == tt::TargetDevice::Emule) {
+        return;
+    }
+    TT_FATAL(
+        device->is_initialized(),
+        "Device needs to be initialized before the kernel builds of program {} are queued!",
+        this->get_id());
+    for (const auto& kernels : kernels_) {
+        for (const auto& [id, kernel] : kernels) {
+            validate_kernel_placement(force_slow_dispatch, kernel, device->build_id());
+        }
+    }
+
+    for (const auto& kernels : kernels_) {
+        for (const auto& [id, kernel] : kernels) {
+            // The program's kernel is not written: the build is prepared on a private copy, which the job then
+            // keeps as its settings. A kernel class without a copy is left to the program that uses it.
+            const std::shared_ptr<Kernel> snapshot = kernel->build_snapshot();
+            if (!snapshot) {
+                continue;
+            }
+            auto [build_options, kernel_hash] = this->prepare_kernel_build(snapshot, *build_env);
+            // Precompiled binaries on disk are loaded, not built. Asked of the prepared copy: the lookup goes by the
+            // kernel's full name, which the program's own kernel does not have before its compile.
+            if (precompiled_kernel_binaries(snapshot, device, kernel_hash)) {
+                continue;
+            }
+            if (!claim_kernel_build(kernel_hash)) {
+                continue;
+            }
+            // A job owns what it holds: the options carry no pointer to caller memory.
+            TT_ASSERT(build_options.hlk_desc.get_hlk_args() == nullptr);
+            try {
+                // A kernel class without a build plan is left to the program that uses it as well.
+                auto plan = kernel->build_plan(device, *build_env);
+                if (!plan) {
+                    unclaim_kernel_build(kernel_hash);
+                    continue;
+                }
+                list_kernel_build(KernelBuildJob{
+                    .kernel_hash = kernel_hash,
+                    .kernel_name = snapshot->get_full_kernel_name(),
+                    .env = build_env,
+                    .settings = snapshot,
+                    .source = snapshot->kernel_source(),
+                    .plan = std::move(*plan),
+                    .options = std::move(build_options)});
+            } catch (...) {
+                // What the plan throws is what compile() would throw; the hash can be listed again.
+                unclaim_kernel_build(kernel_hash);
+                throw;
+            }
+        }
+    }
+}
+
+void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
+    // Always-on zone: tools/tracy reports "CompileProgram" as a default child call of ops.
+    TTZoneScopedDN(PROGRAM, "CompileProgram");
+
+    const ContextId device_context_id = this->check_compile_context(device);
 
     auto& device_context = MetalContext::instance(device_context_id);
     const auto& cluster = device_context.get_cluster();
@@ -3446,41 +3572,7 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
     std::vector<std::shared_future<void>> events;
 
     auto prep_kernel = [&](const std::shared_ptr<Kernel>& kernel) {
-        JitBuildOptions build_options(build_env.build_env);
-        kernel->set_build_options(build_options);
-        if (this->compiled_.empty()) {
-            this->set_remote_circular_buffer_init(kernel);
-        }
-        this->set_cb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
-        this->set_dfb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
-
-        // Blackhole and Quasar: Fp8_e4m3 / Lf8 dataformats require fp32_dest_acc_en=true in the associated
-        // compute kernel. This is due to FP8/LF8 being considered "A" exp width formats, instead of "B" exp
-        // width formats that are supported mostly in tt-metal. This conservative check fires whenever a
-        // compute kernel shares a core with any FP8 CB — the old Program API has no way to know which CB
-        // a given kernel actually reads, so we err on the side of catching the misconfiguration.
-        if ((build_options.build_env.get_arch() == tt::ARCH::BLACKHOLE ||
-             build_options.build_env.get_arch() == tt::ARCH::QUASAR) &&
-            kernel->get_kernel_processor_class() == HalProcessorClassType::COMPUTE &&
-            std::any_of(
-                build_options.hlk_desc.buf_dataformat_arr.begin(),
-                build_options.hlk_desc.buf_dataformat_arr.end(),
-                is_fp8_format)) {
-            TT_FATAL(
-                build_options.fp32_dest_acc_en,
-                "Fp8_e4m3 / Lf8 require fp32_dest_acc_en=true in ComputeConfig. The DEST "
-                "register must be in 32-bit (family-agnostic) mode when any CB on the same core uses "
-                "an 8-bit float format. Kernel: {}",
-                kernel->name());
-        }
-
-        auto kernel_hash = detail::KernelCompileHash(kernel, build_options, build_env.build_key());
-
-        const std::string kernel_path_suffix = kernel->name() + "/" + std::to_string(kernel_hash) + "/";
-        kernel->set_full_name(kernel_path_suffix);
-        build_options.set_name(kernel_path_suffix);
-
-        return std::pair{std::move(build_options), kernel_hash};
+        return this->prepare_kernel_build(kernel, build_env);
     };
 
     auto load_kernel_binaries = [&](const std::shared_ptr<Kernel>& kernel,

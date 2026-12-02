@@ -10,6 +10,7 @@
 #include "impl/profiler/tt_metal_profiler.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
+#include "impl/dispatch/dry_run_device.hpp"
 #include "impl/dispatch/host_device_transfer.hpp"
 #include "tt_metal/impl/threading/thread_pool.hpp"
 #include "tt_metal/impl/program/program_impl.hpp"
@@ -572,7 +573,7 @@ void SDMeshCommandQueue::enqueue_write_dram_core_counter(
     uint32_t value,
     bool /*blocking*/,
     ttsl::Span<const SubDeviceId> sub_device_ids) {
-    if (this->get_target_device_type() == tt::TargetDevice::Mock) {
+    if (internal::dry_run::active(mesh_device_) || this->get_target_device_type() == tt::TargetDevice::Mock) {
         return;
     }
     // No lock_api_function_() here: the caller (TensorPrefetcherManager) already holds
@@ -599,6 +600,10 @@ void SDMeshCommandQueue::enqueue_write_dram_core_counter(
 
 void SDMeshCommandQueue::finish(ttsl::Span<const SubDeviceId>) {
     if (this->get_target_device_type() == tt::TargetDevice::Mock) {
+        return;
+    }
+    // A dry run launched nothing, so there is nothing to wait for (experimental/dry_run.hpp).
+    if (internal::dry_run::active(mesh_device_)) {
         return;
     }
     auto lock = lock_api_function_();

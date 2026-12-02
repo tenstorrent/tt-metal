@@ -167,9 +167,10 @@ std::vector<JitBuildState> create_build_state(JitBuildEnv& build_env, const JitD
 void BuildEnvManager::add_build_env(
     ChipId device_id, const JitDeviceConfig& dev_config, const llrt::RunTimeOptions& rtoptions) {
     const std::lock_guard<std::mutex> lock(this->lock);
-    auto& dev_build_env = device_id_to_build_env_[device_id];
     uint64_t build_key = compute_build_key(dev_config, rtoptions);
     auto device_kernel_defines = initialize_device_kernel_defines(dev_config);
+    frozen_build_envs_.erase(device_id);
+    auto& dev_build_env = device_id_to_build_env_[device_id];
     dev_build_env.build_env.init(build_key, dev_config, rtoptions, device_kernel_defines);
     if (rtoptions.get_disable_precompiled_fw()) {
         dev_build_env.firmware_precompiled = false;
@@ -186,6 +187,30 @@ void BuildEnvManager::add_build_env(
     }
     dev_build_env.firmware_build_states = create_build_state(dev_build_env.build_env, dev_config, true);
     dev_build_env.kernel_build_states = create_build_state(dev_build_env.build_env, dev_config, false);
+}
+
+std::shared_ptr<const DeviceBuildEnv> BuildEnvManager::frozen_build_env(ChipId device_id) {
+    const std::lock_guard<std::mutex> lock(this->lock);
+    TT_ASSERT(device_id_to_build_env_.contains(device_id), "Couldn't find build env for device {}.", device_id);
+    auto& frozen = frozen_build_envs_[device_id];
+    if (!frozen) {
+        const DeviceBuildEnv& live = device_id_to_build_env_[device_id];
+        auto copy = std::make_shared<DeviceBuildEnv>();
+        copy->build_env = live.build_env;
+        copy->build_env.freeze();
+        copy->firmware_precompiled = live.firmware_precompiled;
+        // Exact copies of the build states, reading the copied environment.
+        for (const auto& [from, to] :
+             {std::pair{&live.kernel_build_states, &copy->kernel_build_states},
+              std::pair{&live.firmware_build_states, &copy->firmware_build_states}}) {
+            to->reserve(from->size());
+            for (const JitBuildState& state : *from) {
+                to->emplace_back(state, copy->build_env);
+            }
+        }
+        frozen = std::move(copy);
+    }
+    return frozen;
 }
 
 const DeviceBuildEnv& BuildEnvManager::get_device_build_env(ChipId device_id) {

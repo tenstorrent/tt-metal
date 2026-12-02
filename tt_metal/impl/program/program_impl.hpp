@@ -57,6 +57,7 @@ namespace tt::tt_metal {
 class CircularBufferConfig;
 class IDevice;
 class JitBuildOptions;
+struct DeviceBuildEnv;
 class MeshTensor;
 
 class HWCommandQueue;
@@ -290,6 +291,11 @@ public:
     /// objects on disk are reused unless the content hash of a source or header dependency changed (or
     /// TT_METAL_FORCE_JIT_COMPILE is set). A program is compiled once per build key; later calls return early.
     void compile(IDevice* device, bool force_slow_dispatch = false);
+    // In place of compile(), for a program that will not be launched (experimental/dry_run.hpp): one build job per
+    // kernel is listed in the queue of jit_build/kernel_build_job.hpp. Nothing is built or loaded, and neither the
+    // program nor its kernels are changed. Does nothing for a program that is compiled for the device's build key,
+    // and on devices where compile() builds nothing.
+    void queue_builds(IDevice* device, bool force_slow_dispatch = false);
     void compile_and_allocate(IDevice* device, bool force_slow_dispatch);
     void invalidate_circular_buffer_allocation();
     void invalidate_dataflow_buffer_allocation();
@@ -1074,6 +1080,11 @@ private:
     CBHandle add_circular_buffer_(const std::shared_ptr<CircularBufferImpl>& circular_buffer);
 
     void set_remote_circular_buffer_init(const std::shared_ptr<Kernel>& kernel) const;
+    // The steps compile() and queue_builds() share.
+    ContextId check_compile_context(IDevice* device) const;
+    std::pair<JitBuildOptions, size_t> prepare_kernel_build(
+        const std::shared_ptr<Kernel>& kernel, const DeviceBuildEnv& build_env) const;
+    void list_kernel_builds(IDevice* device, bool force_slow_dispatch) const;
 
     // Set data format and tile metadata in `build_options` for every circular buffer
     // intersecting `crs`.

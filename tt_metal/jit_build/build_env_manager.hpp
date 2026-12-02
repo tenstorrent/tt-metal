@@ -6,6 +6,8 @@
 
 #include <stdint.h>
 #include <mutex>
+#include <map>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -53,6 +55,10 @@ public:
 
     // Getter functions for build envs/keys/states
     const DeviceBuildEnv& get_device_build_env(ChipId device_id);
+    // An immutable copy of the device's build environment and build states for kernel builds queued by a dry run
+    // (jit_build/kernel_build_job.hpp), which are built after the device has closed. It holds no pointer into this
+    // manager, its context or the runtime options. One copy serves the jobs made until the environment is made anew.
+    std::shared_ptr<const DeviceBuildEnv> frozen_build_env(ChipId device_id);
 
     // Helper functions to extract build states from the build env.
     const JitBuildState& get_firmware_build_state(
@@ -86,6 +92,8 @@ public:
 
 private:
     std::unordered_map<ChipId, DeviceBuildEnv> device_id_to_build_env_;
+    // For frozen_build_env: each device's current frozen copy.
+    std::unordered_map<ChipId, std::shared_ptr<const DeviceBuildEnv>> frozen_build_envs_;
 
     // A device-agnostic mapping from programmable_core_type and processor_class to unique index + processor_type_count.
     // TODO: processor_type_count can be looked up in the hal, do we need this in here?

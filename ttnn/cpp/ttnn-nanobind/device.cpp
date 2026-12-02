@@ -4,6 +4,8 @@
 
 #include "ttnn-nanobind/device.hpp"
 
+#include <tt-metalium/experimental/dry_run.hpp>
+#include <internal/dry_run.hpp>
 #include <tt-metalium/vocabulary/device_types.hpp>
 #include <array>
 #include <cstddef>
@@ -449,6 +451,38 @@ void device_module(nb::module_& m_device) {
             >>> padded_shape = ttnn.pad_to_tile_shape(unpadded_shape=[1, 2, 2, 2])
 
         )doc");
+
+    m_device.def("BeginDryRun", &tt::tt_metal::experimental::dry_run::begin, R"doc(
+        Start a dry run: until EndDryRun, nothing is sent to a device, and a program that would have been launched has
+        its kernel builds queued instead (built by FinishQueuedBuilds). Used by the mock warm
+        (tests/plugins/mock_warm.py).
+        )doc");
+    m_device.def("EndDryRun", &tt::tt_metal::experimental::dry_run::end, "End the dry run started by BeginDryRun.");
+    m_device.def("DryRunActive", &tt::tt_metal::experimental::dry_run::active, "Whether a dry run is on.");
+    m_device.def(
+        "FinishQueuedBuilds",
+        [](bool drop_queued) {
+            nb::gil_scoped_release release;
+            return tt::tt_metal::experimental::dry_run::finish_queued_builds(drop_queued);
+        },
+        nb::arg("drop_queued") = true,
+        "End the kernel builds dry runs queued: built now with drop_queued=False, dropped with drop_queued=True. "
+        "Returns how many kernels the queued builds have built in this process.");
+    m_device.def(
+        "QueuedBuildsReport",
+        []() {
+            const auto counts = tt::tt_metal::internal::dry_run::queued_builds();
+            nb::dict report;
+            report["built"] = counts.built;
+            report["present"] = counts.present;
+            report["failed"] = counts.failed;
+            report["dropped"] = counts.dropped;
+            report["failures"] = counts.failures;
+            report["listed"] = tt::tt_metal::internal::dry_run::queued_builds_listed();
+            return report;
+        },
+        "What became of the kernel builds dry runs queued in this process: counts 'built', 'present' (found built), "
+        "'failed', 'dropped' and 'listed' (queued and not built), and 'failures' (one line each). Builds nothing.");
 
     m_device.def("ClearKernelCache", &tt::tt_metal::experimental::ClearKernelCache, R"doc(
         Clear the in-memory kernel compilation hash lookup cache.
