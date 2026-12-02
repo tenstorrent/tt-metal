@@ -200,6 +200,7 @@ extern "C" __attribute__((noinline, used)) void srcb_eight_rows_without_row_broa
 }
 
 // ASSERT-LABEL: <srcb_eight_rows_without_row_broadcast_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 extern "C" __attribute__((noinline, used)) void srcb_row_broadcast_one_row_invalid()
@@ -208,6 +209,7 @@ extern "C" __attribute__((noinline, used)) void srcb_row_broadcast_one_row_inval
 }
 
 // ASSERT-LABEL: <srcb_row_broadcast_one_row_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 extern "C" __attribute__((noinline, used)) void srcb_broadcast_value_invalid()
@@ -217,6 +219,7 @@ extern "C" __attribute__((noinline, used)) void srcb_broadcast_value_invalid()
 }
 
 // ASSERT-LABEL: <srcb_broadcast_value_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 extern "C" __attribute__((noinline, used)) void srcb_address_modifier_invalid()
@@ -226,6 +229,7 @@ extern "C" __attribute__((noinline, used)) void srcb_address_modifier_invalid()
 }
 
 // ASSERT-LABEL: <srcb_address_modifier_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 // A row-broadcast span issues one instruction per eight rows, so 128 rows is the 16-instruction limit.
@@ -244,6 +248,7 @@ extern "C" __attribute__((noinline, used)) void srcb_span_instruction_limit_inva
 }
 
 // ASSERT-LABEL: <srcb_span_instruction_limit_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 extern "C" __attribute__((noinline, used)) void srcb_span_partial_block_invalid()
@@ -252,6 +257,7 @@ extern "C" __attribute__((noinline, used)) void srcb_span_partial_block_invalid(
 }
 
 // ASSERT-LABEL: <srcb_span_partial_block_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 extern "C" __attribute__((noinline, used)) void srcb_span_final_modifier_invalid()
@@ -261,4 +267,5 @@ extern "C" __attribute__((noinline, used)) void srcb_span_final_modifier_invalid
 }
 
 // ASSERT-LABEL: <srcb_span_final_modifier_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak

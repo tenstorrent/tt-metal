@@ -45,6 +45,7 @@ static_assert(mv::is_valid(mv::Transfer<mv::Dst, mv::SrcA> {.to_row = 60, .numbe
 static_assert(!mv::is_valid(mv::Transfer<mv::Dst, mv::SrcA> {.to_row = 62, .number_of_rows = mv::rows::Four}));
 static_assert(mv::is_valid(mv::Transfer<mv::Dst, mv::SrcB> {.from_row = 1023, .to_row = 63, .number_of_rows = mv::rows::One}));
 static_assert(!mv::is_valid(mv::Transfer<mv::Dst, mv::SrcB> {.number_of_rows = mv::rows::Eight}));
+static_assert(!mv::is_valid(mv::Transfer<mv::Dst, mv::SrcB> {.to_row = 2, .number_of_rows = mv::rows::Four}));
 static_assert(mv::is_valid(mv::Transfer<mv::SrcB, mv::SrcA> {.from_row = 3, .to_row = 4, .number_of_rows = mv::rows::Four}));
 static_assert(!mv::is_valid(mv::Transfer<mv::SrcB, mv::SrcA> {.to_row = 1, .number_of_rows = mv::rows::Four}));
 
@@ -56,9 +57,12 @@ static_assert(mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.to_row = mv::relative_r
 static_assert(mv::is_valid(mv::Span<mv::Dst, mv::SrcB> {.from_row = mv::relative_row<-4>(), .rows = mv::rows::Eight}));
 static_assert(!mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.to_row = 1024, .rows = mv::rows::Face}));
 static_assert(!mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.rows = mv::rows::faces(5)}));
-static_assert(!mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.rows = {136}}));
+// 17 one-row moves within the register rows: only the 16-instruction limit fails.
+static_assert(!mv::is_valid(mv::Span<mv::Dst, mv::SrcB> {.rows = {17}}));
 static_assert(mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.rows = {5}}));
 static_assert(!mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.rows = {2}, .final_address_modifier = AddressModifier::AddrMod1}));
+static_assert(!mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {
+    .rows = {2}, .address_modifier = AddressModifier::AddrMod1, .final_address_modifier = AddressModifier::AddrMod0}));
 static_assert(mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.rows = {8}, .final_address_modifier = AddressModifier::AddrMod1}));
 static_assert(mv::is_valid(mv::Span<mv::Dst, mv::SrcB> {.rows = mv::rows::faces(4)}));
 static_assert(!mv::is_valid(mv::Span<mv::Dst, mv::SrcB> {.to_row = 4, .rows = mv::rows::faces(4)}));
@@ -75,7 +79,7 @@ static_assert(
             .to_row                = 1016,
             .number_of_rows        = mv::rows::Eight,
             .address_modifier      = AddressModifier::AddrMod2,
-            .destination_32bit_low = true}>() == TT_OP_MOVA2D(1, 56, 2, 2, 1016));
+            .destination_32bit_low = true}>() == TT_OP_MOVA2D(1 /*dest_32b_lo*/, 56 /*src*/, 2 /*addr_mode*/, 2 /*instr_mod*/, 1016 /*dst*/));
 static_assert(
     fpu::MatrixUnit.operation()
         .transfer<mv::Transfer<mv::SrcB, mv::Dst> {
@@ -83,26 +87,30 @@ static_assert(
             .to_row           = 27,
             .number_of_rows   = mv::rows::Eight,
             .broadcast        = mv::Broadcast::Scalar,
-            .address_modifier = AddressModifier::AddrMod6}>() == TT_OP_MOVB2D(0, 5, 6, 3, 27));
+            .address_modifier = AddressModifier::AddrMod6}>() ==
+    TT_OP_MOVB2D(0 /*dest_32b_lo*/, 5 /*src*/, 6 /*addr_mode*/, 3 /*movb2d_instr_mod*/, 27 /*dst*/));
 static_assert(
     fpu::MatrixUnit.operation()
         .transfer<mv::Transfer<mv::Dst, mv::SrcA> {
             .from_row = 1020, .to_row = 60, .number_of_rows = mv::rows::Four, .address_modifier = AddressModifier::AddrMod3, .source_32bit_low = true}>() ==
-    TT_OP_MOVD2A(1, 60, 3, 2, 1020));
+    TT_OP_MOVD2A(1 /*dest_32b_lo*/, 60 /*src*/, 3 /*addr_mode*/, 2 /*instr_mod*/, 1020 /*dst*/));
 static_assert(
     fpu::MatrixUnit.operation()
         .transfer<mv::Transfer<mv::Dst, mv::SrcB> {
-            .from_row = 17, .to_row = 33, .number_of_rows = mv::rows::One, .address_modifier = AddressModifier::AddrMod4}>() == TT_OP_MOVD2B(0, 33, 4, 0, 17));
+            .from_row = 17, .to_row = 33, .number_of_rows = mv::rows::One, .address_modifier = AddressModifier::AddrMod4}>() ==
+    TT_OP_MOVD2B(0 /*dest_32b_lo*/, 33 /*src*/, 4 /*addr_mode*/, 0 /*instr_mod*/, 17 /*dst*/));
 static_assert(
     fpu::MatrixUnit.operation()
         .transfer<mv::Transfer<mv::SrcB, mv::SrcA> {
-            .from_row = 40, .to_row = 8, .number_of_rows = mv::rows::Four, .address_modifier = AddressModifier::AddrMod5}>() == TT_OP_MOVB2A(8, 5, 2, 40));
+            .from_row = 40, .to_row = 8, .number_of_rows = mv::rows::Four, .address_modifier = AddressModifier::AddrMod5}>() ==
+    TT_OP_MOVB2A(8 /*srca*/, 5 /*addr_mode*/, 2 /*instr_mod*/, 40 /*srcb*/));
 static_assert(
     fpu::MatrixUnit.operation().transfer(mv::Transfer<mv::Dst, mv::SrcB> {.from_row = 17, .to_row = 33, .number_of_rows = mv::rows::One}) ==
-    TT_OP_MOVD2B(0, 33, 0, 0, 17));
+    TT_OP_MOVD2B(0 /*dest_32b_lo*/, 33 /*src*/, 0 /*addr_mode*/, 0 /*instr_mod*/, 17 /*dst*/));
 
 // The experimental form encodes the one-row MOVA2D with an odd address modifier that MatrixUnit rejects.
 static_assert(!mv::is_valid(mv::Transfer<mv::SrcA, mv::Dst> {.from_row = 8, .number_of_rows = mv::rows::One, .address_modifier = AddressModifier::AddrMod7}));
 static_assert(
     fpu::experimental::transfer_operation<mv::Transfer<mv::SrcA, mv::Dst> {
-        .from_row = 8, .to_row = 32, .number_of_rows = mv::rows::One, .address_modifier = AddressModifier::AddrMod7}>() == TT_OP_MOVA2D(0, 8, 7, 0, 32));
+        .from_row = 8, .to_row = 32, .number_of_rows = mv::rows::One, .address_modifier = AddressModifier::AddrMod7}>() ==
+    TT_OP_MOVA2D(0 /*dest_32b_lo*/, 8 /*src*/, 7 /*addr_mode*/, 0 /*instr_mod*/, 32 /*dst*/));

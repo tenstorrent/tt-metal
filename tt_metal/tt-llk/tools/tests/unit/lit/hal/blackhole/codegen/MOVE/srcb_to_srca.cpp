@@ -115,6 +115,7 @@ extern "C" __attribute__((noinline, used)) void srcb_to_srca_unaligned_four_rows
 }
 
 // ASSERT-LABEL: <srcb_to_srca_unaligned_four_rows_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 extern "C" __attribute__((noinline, used)) void srcb_to_srca_srcb_row_invalid()
@@ -123,6 +124,7 @@ extern "C" __attribute__((noinline, used)) void srcb_to_srca_srcb_row_invalid()
 }
 
 // ASSERT-LABEL: <srcb_to_srca_srcb_row_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 extern "C" __attribute__((noinline, used)) void srcb_to_srca_eight_rows_invalid()
@@ -131,4 +133,5 @@ extern "C" __attribute__((noinline, used)) void srcb_to_srca_eight_rows_invalid(
 }
 
 // ASSERT-LABEL: <srcb_to_srca_eight_rows_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak

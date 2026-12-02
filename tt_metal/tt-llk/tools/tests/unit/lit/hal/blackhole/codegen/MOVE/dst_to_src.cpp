@@ -180,6 +180,7 @@ extern "C" __attribute__((noinline, used)) void dst_to_srca_unaligned_four_rows_
 }
 
 // ASSERT-LABEL: <dst_to_srca_unaligned_four_rows_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 extern "C" __attribute__((noinline, used)) void dst_to_srca_unaligned_one_row_valid()
@@ -191,12 +192,22 @@ extern "C" __attribute__((noinline, used)) void dst_to_srca_unaligned_one_row_va
 // ASSERT-NOT: ebreak
 // ASSERT: ret
 
+extern "C" __attribute__((noinline, used)) void dst_to_srcb_unaligned_four_rows_invalid()
+{
+    fpu::MatrixUnit.transfer(mv::Transfer<mv::Dst, mv::SrcB> {.from_row = 0, .to_row = 2, .number_of_rows = mv::rows::Four});
+}
+
+// ASSERT-LABEL: <dst_to_srcb_unaligned_four_rows_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
+// ASSERT: ebreak
+
 extern "C" __attribute__((noinline, used)) void dst_to_srcb_eight_rows_invalid()
 {
     fpu::MatrixUnit.transfer(mv::Transfer<mv::Dst, mv::SrcB> {.from_row = 0, .to_row = 0, .number_of_rows = mv::rows::Eight});
 }
 
 // ASSERT-LABEL: <dst_to_srcb_eight_rows_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 extern "C" __attribute__((noinline, used)) void dst_to_srcb_srcb_row_invalid()
@@ -205,6 +216,7 @@ extern "C" __attribute__((noinline, used)) void dst_to_srcb_srcb_row_invalid()
 }
 
 // ASSERT-LABEL: <dst_to_srcb_srcb_row_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 extern "C" __attribute__((noinline, used)) void dst_to_srcb_dst_row_invalid()
@@ -213,6 +225,7 @@ extern "C" __attribute__((noinline, used)) void dst_to_srcb_dst_row_invalid()
 }
 
 // ASSERT-LABEL: <dst_to_srcb_dst_row_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 extern "C" __attribute__((noinline, used)) void dst_to_srcb_span_past_srcb_invalid()
@@ -221,4 +234,5 @@ extern "C" __attribute__((noinline, used)) void dst_to_srcb_span_past_srcb_inval
 }
 
 // ASSERT-LABEL: <dst_to_srcb_span_past_srcb_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak

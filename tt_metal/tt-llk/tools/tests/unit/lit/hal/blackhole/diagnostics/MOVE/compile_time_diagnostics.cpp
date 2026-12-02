@@ -21,6 +21,7 @@
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srcb-broadcast-value.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/dst-to-srca-unaligned.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/dst-to-srcb-dst-row.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/dst-to-srcb-unaligned.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srcb-to-srca-unaligned.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/address-modifier.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/span-zero-rows.cpp 2>&1 | FileCheck %s --check-prefix=SPAN
@@ -28,6 +29,7 @@
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/span-instruction-limit.cpp 2>&1 | FileCheck %s --check-prefix=SPAN
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/span-past-srcb.cpp 2>&1 | FileCheck %s --check-prefix=SPAN
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/span-odd-final-modifier.cpp 2>&1 | FileCheck %s --check-prefix=SPAN
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/span-odd-first-modifier.cpp 2>&1 | FileCheck %s --check-prefix=SPAN
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/operation-span.cpp 2>&1 | FileCheck %s --check-prefix=OPERATION_SPAN
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/operation-invalid.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/runtime-operation-constant.cpp 2>&1 | FileCheck %s --check-prefix=CONSTANT
@@ -167,6 +169,14 @@ void probe()
     fpu::MatrixUnit.transfer<mv::Transfer<mv::Dst, mv::SrcA> {.to_row = 2, .number_of_rows = mv::rows::Four}>();
 }
 
+//--- dst-to-srcb-unaligned.cpp
+#include "common.h"
+
+void probe()
+{
+    fpu::MatrixUnit.transfer<mv::Transfer<mv::Dst, mv::SrcB> {.to_row = 2, .number_of_rows = mv::rows::Four}>();
+}
+
 //--- dst-to-srcb-dst-row.cpp
 #include "common.h"
 
@@ -230,6 +240,15 @@ void probe()
 void probe()
 {
     fpu::MatrixUnit.transfer<mv::Span<mv::SrcA, mv::Dst> {.rows = {2}, .final_address_modifier = AddressModifier::AddrMod3}>();
+}
+
+//--- span-odd-first-modifier.cpp
+#include "common.h"
+
+void probe()
+{
+    fpu::MatrixUnit.transfer<mv::Span<mv::SrcA, mv::Dst> {
+        .rows = {2}, .address_modifier = AddressModifier::AddrMod1, .final_address_modifier = AddressModifier::AddrMod0}>();
 }
 
 //--- operation-span.cpp

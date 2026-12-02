@@ -185,6 +185,7 @@ extern "C" __attribute__((noinline, used)) void srca_one_row_zeroed_row_invalid(
 }
 
 // ASSERT-LABEL: <srca_one_row_zeroed_row_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 // A stepped Dst row wraps to ten bits, so a span may cross a counter-relative row 0.
@@ -204,6 +205,7 @@ extern "C" __attribute__((noinline, used)) void srca_one_row_odd_modifier_invali
 }
 
 // ASSERT-LABEL: <srca_one_row_odd_modifier_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 extern "C" __attribute__((noinline, used)) void srca_four_rows_invalid()
@@ -212,6 +214,7 @@ extern "C" __attribute__((noinline, used)) void srca_four_rows_invalid()
 }
 
 // ASSERT-LABEL: <srca_four_rows_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 extern "C" __attribute__((noinline, used)) void srca_source_row_invalid()
@@ -220,6 +223,7 @@ extern "C" __attribute__((noinline, used)) void srca_source_row_invalid()
 }
 
 // ASSERT-LABEL: <srca_source_row_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 extern "C" __attribute__((noinline, used)) void srca_destination_row_invalid()
@@ -228,6 +232,7 @@ extern "C" __attribute__((noinline, used)) void srca_destination_row_invalid()
 }
 
 // ASSERT-LABEL: <srca_destination_row_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 extern "C" __attribute__((noinline, used)) void srca_single_row_span_even_final_valid()
@@ -248,6 +253,18 @@ extern "C" __attribute__((noinline, used)) void srca_single_row_span_odd_final_i
 }
 
 // ASSERT-LABEL: <srca_single_row_span_odd_final_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
+// ASSERT: ebreak
+
+// The first instruction of a one-row span is a one-row MOVA2D too, so an odd address modifier is rejected there as well.
+extern "C" __attribute__((noinline, used)) void srca_single_row_span_odd_first_invalid()
+{
+    fpu::MatrixUnit.transfer(mv::Span<mv::SrcA, mv::Dst> {
+        .from_row = 0, .to_row = 0, .rows = {2}, .address_modifier = AddressModifier::AddrMod1, .final_address_modifier = AddressModifier::AddrMod0});
+}
+
+// ASSERT-LABEL: <srca_single_row_span_odd_first_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 extern "C" __attribute__((noinline, used)) void srca_span_last_source_row_valid()
@@ -265,6 +282,7 @@ extern "C" __attribute__((noinline, used)) void srca_span_past_srca_invalid()
 }
 
 // ASSERT-LABEL: <srca_span_past_srca_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 extern "C" __attribute__((noinline, used)) void srca_experimental_odd_modifier_valid()
@@ -284,6 +302,7 @@ extern "C" __attribute__((noinline, used)) void srca_experimental_four_rows_inva
 }
 
 // ASSERT-LABEL: <srca_experimental_four_rows_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 
 extern "C" __attribute__((noinline, used)) void srca_experimental_source_row_invalid()
@@ -293,4 +312,5 @@ extern "C" __attribute__((noinline, used)) void srca_experimental_source_row_inv
 }
 
 // ASSERT-LABEL: <srca_experimental_source_row_invalid>:
+// ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
