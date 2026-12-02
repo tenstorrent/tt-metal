@@ -161,5 +161,6 @@ def test_ternary_cache_hit_moved_buffers(device, isolate_program_cache, op, shar
         keep_alive += [*tt_inputs, out]
         addresses.append(tuple(t.buffer_address() for t in [*tt_inputs, out]))
         _check(op, inputs, scalar, out)
-    assert len(set(addresses)) == len(addresses)
+    for slot in zip(*addresses):  # every operand and the output: no address reused across calls
+        assert len(set(slot)) == len(slot)
     assert device.cache_entries_counter.total == 1
