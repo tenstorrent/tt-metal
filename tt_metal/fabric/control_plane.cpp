@@ -4939,14 +4939,12 @@ AnnotatedIntermeshConnections ControlPlane::generate_intermesh_connections_on_lo
                         // Update exit node directions
                         exit_node_directions_[node][current_eth_conn.src_chan] = local_port_id.first;
                         exit_node_directions_[neighbor_node][current_eth_conn.dst_chan] = neighbor_port_id.first;
-                        const FabricNodeId peer_fabric_node_id(
-                            neighbor_node.mesh_id, static_cast<std::uint32_t>(neighbor_chip_id));
 
                         // Per-channel peer info, recorded for both directions of the cable.
                         // Used by get_connected_mesh_chip_chan_ids without going through the
                         // chip-level inter_mesh_connectivity_ edge.
                         intermesh_chan_to_peer_[node].insert_or_assign(
-                            current_eth_conn.src_chan, std::make_pair(peer_fabric_node_id, current_eth_conn.dst_chan));
+                            current_eth_conn.src_chan, std::make_pair(neighbor_node, current_eth_conn.dst_chan));
                         intermesh_chan_to_peer_[neighbor_node].insert_or_assign(
                             current_eth_conn.dst_chan, std::make_pair(node, current_eth_conn.src_chan));
 
