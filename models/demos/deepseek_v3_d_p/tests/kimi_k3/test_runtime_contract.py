@@ -408,6 +408,7 @@ def test_runtime_accepts_unaligned_end(monkeypatch):
     from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 
     runtime = object.__new__(TtKimiK3Runtime)
+    runtime.model = SimpleNamespace(traces_media=False)
     parent_forward = create_autospec(TtPrefillRuntime.prefill_chunk)
     monkeypatch.setattr(TtPrefillRuntime, "prefill_chunk", parent_forward)
     runtime.prefill_chunk(object(), object(), 0, 0, 33)

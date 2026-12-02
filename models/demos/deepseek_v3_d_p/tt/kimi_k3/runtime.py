@@ -132,7 +132,7 @@ class TtKimiK3Runtime(TtPrefillRuntime):
             self._check_kda_slabs(slabs, self.model.schedule.rank_kda_layer_ids())
         self.model.kda_states = slabs
         cfg = self.config
-        if cfg.use_trace and cfg.is_first_rank and self.media_embedding_reader is not None:
+        if self.media_embedding_reader is not None and cfg.use_trace and cfg.is_first_rank:
             # Before the shared compile: its warm pass compiles the splice and the capture records it.
             self.model.enable_traced_media(cfg.forward_chunks * cfg.chunk_size)
         super().compile(kv_caches)
@@ -140,9 +140,12 @@ class TtKimiK3Runtime(TtPrefillRuntime):
 
     def _arm_media(self, media_refs, chunks) -> bool:
         """Publish this forward's refs on the model for its one embed. Empty refs publish nothing: returns False.
-        Traced: write them, or zeros without refs, into the captured splice's buffers instead."""
+        Traced: write them, or zeros without refs, into the captured splice's buffers instead. ``chunks``: None when
+        the caller gave no host bounds."""
         if self.model.traces_media:
-            self.model.stage_traced_media(chunks, media_refs)
+            if media_refs and chunks is None:
+                raise ValueError("media refs need the chunk's host bounds (actual_start, actual_end)")
+            self.model.stage_traced_media(chunks or [PrefillChunk(0, 0, self.config.chunk_size)], media_refs)
             return False
         if not media_refs:
             return False
@@ -399,12 +402,8 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         # aligned-start, nonempty-interval contract.
         start, end = bound.arguments.get("actual_start"), bound.arguments.get("actual_end")
         validate_kda_bounds(start, end)
-        if media_refs and start is None:
-            raise ValueError("media refs need the chunk's host bounds (actual_start, actual_end)")
-        chunk = PrefillChunk(
-            bound.arguments.get("slot_id") or 0, start or 0, self.config.chunk_size if end is None else end
-        )
-        armed = self._arm_media(media_refs, [chunk])
+        chunks = None if start is None else [PrefillChunk(bound.arguments.get("slot_id") or 0, start, end)]
+        armed = self._arm_media(media_refs, chunks)
         try:
             return super().prefill_chunk(*args, **kwargs)
         finally:

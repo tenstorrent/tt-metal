@@ -9,7 +9,7 @@ import json
 import struct
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
 import numpy as np
 import pytest
@@ -286,14 +286,16 @@ def test_traced_runtime_stages_every_forward_and_arms_no_hook(monkeypatch):
     runtime.config = SimpleNamespace(
         is_first_rank=True, use_trace=True, chunk_size=32, forward_chunks=1, num_users=1, max_seq_len=64
     )
-    monkeypatch.setattr(TtPrefillRuntime, "prefill_chunk", lambda self, *a, **k: self.model.media_refs_hook)
-    monkeypatch.setattr(TtPrefillRuntime, "prefill_forward", lambda self, *a, **k: self.model.media_refs_hook)
+    # Autospec keeps the shared signature, which prefill_chunk reads the host bounds from.
+    monkeypatch.setattr(TtPrefillRuntime, "prefill_chunk", create_autospec(TtPrefillRuntime.prefill_chunk))
+    monkeypatch.setattr(TtPrefillRuntime, "prefill_forward", create_autospec(TtPrefillRuntime.prefill_forward))
     ref = MediaRef(0, 0, 4, stub_media_key(4, 0))
-    assert runtime.prefill_chunk(object(), object(), 0, 0, 32, media_refs=(ref,)) is None
-    assert runtime.prefill_chunk(object(), object(), 0, 32, 64) is None
+    runtime.prefill_chunk(object(), object(), 0, 0, 32, media_refs=(ref,))
+    runtime.prefill_chunk(object(), object(), 0, 32, 64)
     chunks = [PrefillChunk(0, 0, 32)]
-    assert runtime.prefill_forward(object(), object(), chunks, media_refs=(ref,)) is None
+    runtime.prefill_forward(object(), object(), chunks, media_refs=(ref,))
     assert staged == [([PrefillChunk(0, 0, 32)], (ref,)), ([PrefillChunk(0, 32, 64)], ()), (chunks, (ref,))]
+    assert runtime.model.media_refs_hook is None
 
 
 def test_warm_media_walks_every_table_height_without_a_device():
@@ -506,7 +508,7 @@ def test_a_refused_forward_does_not_leave_the_hook_armed(monkeypatch, expect_err
 
     monkeypatch.setattr(TtPrefillRuntime, "prefill_forward", failing)
     runtime = object.__new__(TtKimiK3Runtime)
-    runtime.model = SimpleNamespace(media_refs_hook=None)
+    runtime.model = SimpleNamespace(media_refs_hook=None, traces_media=False)
     runtime.media_embedding_reader = object()
     runtime.config = SimpleNamespace(
         is_first_rank=True, use_trace=False, chunk_size=32, forward_chunks=1, num_users=1, max_seq_len=64
