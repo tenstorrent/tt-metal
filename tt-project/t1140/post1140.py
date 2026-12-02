@@ -36,7 +36,7 @@ W, H, FPS = 1344, 768, 24
 X264 = "colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv"
 EXPORT = f"-c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p -x264-params {X264}"
 FF, FP = "/usr/bin/ffmpeg", "/usr/bin/ffprobe"
-NAME = re.compile(r"^([a-z0-9]+)-(alley|ex4sl|ex4s|ex4|c4)-(6|10)-f(\d+)-([a-z][a-z0-9]*)-s(\d+)$")
+NAME = re.compile(r"^([a-z0-9]+)-(alley|ex4sl|ex4so|ex4s|ex4|c4)-(6|10)-f(\d+)-([a-z][a-z0-9]*)-s(\d+)$")
 RANK = {"a": 0, "b": 5, "c": 6, "d": 7, "e": 8}  # sparse to dense; any other arm (a ladder step) sits between a and b
 DESC = {"a": "the tree's defaults", "d": "speed defaults off", "e": "tt-metal main"}
 WIN, GRID, EDGE, NF = 256, 64, 32, 8

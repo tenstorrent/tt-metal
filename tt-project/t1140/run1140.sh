@@ -103,7 +103,7 @@ left=$((START + BUDGET - $(date +%s)))
 mkdir -p $O/home $R/tmp; cd $O || exit 3
 rm -f $O/stopped $O/done
 export T1140_COMMIT=$want
-export HOME=$O/home T1140_DEADLINE=$((START + BUDGET - 40)) T1140_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
+export HOME=$O/home T1140_DEADLINE=$((START + BUDGET - 30)) T1140_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
 printf '%s=%s\n' LABEL "$LABEL" SHA "$SHA" left "$left" job "$T1140_JOB" cache "$TT_DIT_CACHE_DIR" model_path "$MINIMAX_H3_MODEL_PATH" file "${H3_TRANSFORMER_FILE:-}" leaf "$([ -e $LEAF ] && echo converted || echo missing)" plan "$PLAN" opt "$OPT" adapter "$T1140_ADAPTER" \
   load_switches "$(env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES)|H3_VAE_DECODER)' | sort | tr '\n' ' ')"
 DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1140_${LABEL}_job.py

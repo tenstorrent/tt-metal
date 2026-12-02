@@ -55,6 +55,8 @@ json.dump(cases, open(f"{R}/cases.json.tmp", "w"), indent=1)
 os.replace(f"{R}/cases.json.tmp", f"{R}/cases.json")
 print("PREP1140 cases", {k: (v["chars"], v["sha256"][:12]) for k, v in cases.items()})
 PY
+# case ex4o: the hedgehog prompt in base H3's own prompt format (plan token ex4so)
+(cd $R/tmp && /home/smarton/fasth3/tt-metal/python_env/bin/python -I /home/smarton/fasth3/tt-metal/tt-project/t1140/case1140o.py) || { echo "PREP1140 case ex4o failed"; exit 3; }
 for c in dit_cache dit_cache-s3h dit_cache-h3; do
     [ -z "$(find $R/$c -maxdepth 4 -xtype l | head -1)" ] || { echo "PREP1140 broken link in $c"; exit 3; }
 done

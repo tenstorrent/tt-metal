@@ -44,7 +44,7 @@ what() {  # a clip's name in plain words
   local b=$1 m w
   case ${b%%-*} in s3) m="Sulphur 3 (s3.safetensors)" ;; s3h) m="Sulphur 3 as a regular H3 folder" ;; s3lx) m="Sulphur 3 + LightX2V" ;;
     s3hf) m="Sulphur 3 + HyperFlow" ;; h3) m="base H3" ;; *) m=${b%%-*} ;; esac
-  case $b in *-alley-*) w="the alley, text only" ;; *-ex4s-*) w="the hedgehog start frame (ex4)" ;; *-c4-*) w="text cell (case 4)" ;; *) w=clip ;; esac
+  case $b in *-alley-*) w="the alley, text only" ;; *-ex4so-*) w="the hedgehog start frame (ex4), prompt in base H3's own format" ;; *-ex4s-*) w="the hedgehog start frame (ex4)" ;; *-c4-*) w="text cell (case 4)" ;; *) w=clip ;; esac
   case $b in *-a-s*) w="$w, our tree at its defaults" ;; *-d-s*) w="$w, our tree with the speed defaults off" ;; *-e-s*) w="$w, tt-metal main" ;; esac
   echo "$m, $w, $(echo $b | sed -n 's/.*-\(6\|10\)-f\([0-9]*\)-.*-s\([0-9]*\)$/\1 s 1344x768, \2 forwards, seed \3/p')"
 }

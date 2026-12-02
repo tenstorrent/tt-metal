@@ -21,16 +21,18 @@ tick=0; left=4
 while [ $left -gt 0 ]; do
   left=0
   if ls $D/*.safety_stop > /dev/null 2>&1; then log "a device fault is recorded: nothing more is deleted"; break; fi
-  # 1. Sulphur 3's published file as converted for our tree: read by the full-steps legs s3da, s3de (ended), s3aa, s3ae
+  # 1. Sulphur 3's published file as converted for our tree: read by the full-steps legs s3da, s3de, s3aa, s3ae (ended;
+  # the cleaner freed it at 05:40 PST) and, written again, by the cut check of the 05:50 PST update: seeds 42 and 43
+  # and seed 44 with the prompt in base H3's own format (chains s3sw, s3sr)
   if [ -d /home/smarton/fasth3/data/t1140/dit_cache/minimax-h3/comfy_pruned_s3_40225724328_resident_adaln ]; then
     left=$((left + 1))
-    if rec s3 alley-10-f49-a-s6 ex4s-10-f49-a-s44 && rec s3.d alley-10-f49-d-s6 ex4s-10-f49-d-s44 && over s3aa s3ae; then
+    if rec s3 alley-10-f49-a-s6 ex4s-10-f49-a-s44 && rec s3.d alley-10-f49-d-s6 ex4s-10-f49-d-s44 ex4s-10-f49-d-s42 ex4s-10-f49-d-s43 ex4so-10-f49-d-s44 && over s3aa s3ae s3sw s3sr; then
       ls /home/smarton/fasth3/data/t1140/dit_cache/minimax-h3/comfy_pruned_s3_40225724328_resident_adaln >> $D/clean1140.log 2>&1
       g=$(size /home/smarton/fasth3/data/t1140/dit_cache/minimax-h3/comfy_pruned_s3_40225724328_resident_adaln)
       rm -rf /home/smarton/fasth3/data/t1140/dit_cache/minimax-h3/comfy_pruned_s3_40225724328_resident_adaln
       freed s3-file /home/smarton/fasth3/data/t1140/dit_cache/minimax-h3/comfy_pruned_s3_40225724328_resident_adaln "$g"
     fi
-  fi
+  elif [ ! -e $D/s3sw.done ] || [ ! -e $D/s3sr.done ]; then left=$((left + 1)); fi
   # 2. tt-metal main's converted Sulphur 3 folder: read by s3mw and, if s3mw did not keep the hedgehog, s3me
   if [ -d /home/smarton/fasth3/data/t1140/dit_cache-main-s3h/minimax-h3/transformer_resident_adaln ]; then
     left=$((left + 1))

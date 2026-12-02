@@ -67,6 +67,7 @@ OWN = os.environ.get("T1140_OWN_LEAF") == "1"  # the converted transformer is ou
 TREE = MODEL in ADAPTERS
 # tt-metal main's start noise (task #1108, blx04 job 053, results.jsonl): (case with frame, seconds, seed) -> video, audio
 MAIN_NOISE = {("ex4s", 10, 44): {"video": "3cf73970d8b8d41b", "audio": "2661cf4b2d127018"}}
+MAIN_NOISE[("ex4so", 10, 44)] = MAIN_NOISE[("ex4s", 10, 44)]  # the same start frame, size and seed: the same start noise
 
 TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096, 38912, 41984, 45312, 48896, 52736, 56832, 61184, 66048)
 LADDER = tuple(sorted(set(TREE_4X8) | set(range(20480, 70000, 2048)) | {76800, 77824, 120320}))
@@ -117,15 +118,17 @@ def _numbers(profile):
 
 
 def clip_of(token):
-    m = re.fullmatch(r"(alley|ex4sl|ex4s|ex4|c4)-(6|10)-f(\d+)-([a-z][a-z0-9]*)-s(\d+)", token)
+    m = re.fullmatch(r"(alley|ex4sl|ex4so|ex4s|ex4|c4)-(6|10)-f(\d+)-([a-z][a-z0-9]*)-s(\d+)", token)
     assert m, f"plan token {token!r}"
     case, dur, forwards, arm, seed = m.group(1), int(m.group(2)), int(m.group(3)), m.group(4), int(m.group(5))
     # ex4s: case ex4 with its start frame (image= only), the hedgehog still-camera cell of the 23:17 PST 12-01 update
     # ex4sl: the same picture as first and as last frame (a first-and-last-frame job of the still-camera scene)
+    # ex4so: ex4s with the prompt in base H3's own prompt format (cases.json `ex4o`, made by case1140o.py): the cut check
+    # of the 05:50 PST 12-02 update
     frame = Path(os.environ["T1140_FRAME"])
-    files = {"ex4s": {"image": frame}, "ex4sl": {"image": frame, "last_image": frame}}.get(case, {})
+    files = {"ex4s": {"image": frame}, "ex4so": {"image": frame}, "ex4sl": {"image": frame, "last_image": frame}}.get(case, {})
     noise_key = (case, dur, seed)
-    case = "ex4" if case.startswith("ex4") else case
+    case = "ex4o" if case == "ex4so" else "ex4" if case.startswith("ex4") else case
     assert arm in ARMS, f"token {token}: no arm {arm!r}"
     assert not TREE or forwards == ADAPTERS[MODEL][2], f"token {token}: {LABEL} runs {ADAPTERS[MODEL][2]} forwards"
     return {"name": f"{MODEL}-{token}", "token": token, "case": case, "dur": dur, "frames": policy.get_num_frames(dur),
@@ -387,6 +390,12 @@ def test_t1140(mesh_device):
                 continue
             shape = (c["case"], c["dur"], c["forwards"])
             need = 20.0 + c["forwards"] * (3.7 if VARIANT else 2.5) * c["dur"] / 10 + (50.0 if shape not in compiled else 0.0) + (30.0 if last["arm"] != c["mode"] else 0.0)
+            # job sizing only: a kept clip of this label with the same cell (any seed; ex4so: the ex4s cell, 15 s more for
+            # the longer prompt) took this long as the first clip of its job, so its time + 7% replaces the estimate
+            cell = re.sub(r"-s\d+$", "-s*", c["token"])
+            took = [json.loads(f.read_text()).get("render_s") for g in {cell, cell.replace("ex4so-", "ex4s-")} for f in ROOT.glob(f"{MODEL}-{g}.json")]
+            if any(took):
+                need = 1.07 * max(x for x in took if x) + (15.0 if c["token"].startswith("ex4so-") else 0.0)
             if out_of_time(name, need):
                 break
             render(c)

@@ -5,7 +5,7 @@
 #   tell1140.sh           run inside a wake: sends each new clip's path once (ttp note + ttp notify, which goes out when
 #                         that run ends), marks it under told/, then prints one JUDGE line per thing a model must read.
 # Markers in $R/told: <clip name> (told), JUDGED-A (full-steps legs read), JUDGED-BC (adapter clips read), JUDGED-land,
-# JUDGED-build, JUDGED-safety, FAIL-<chain> (a failed chain was handled), DEADLINE (epoch: wake a model anyway).
+# JUDGED-build, JUDGED-safety, JUDGED-cut, FAIL-<chain> (a failed chain was handled), DEADLINE (epoch: wake a model anyway).
 # A model that has dealt with a JUDGE line touches its marker; nothing else clears one.
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1140; C=/home/smarton/fasth3/private/sulphur3/clips
 PROBE=0; [ "$1" = --probe ] && PROBE=1
@@ -14,7 +14,7 @@ what() {  # a clip's name in plain words (as chain1140.sh)
   local b=$1 m w
   case ${b%%-*} in s3) m="Sulphur 3 (s3.safetensors)" ;; s3h) m="Sulphur 3 as a regular H3 folder" ;; s3lx) m="Sulphur 3 + LightX2V" ;;
     s3hf) m="Sulphur 3 + HyperFlow" ;; h3) m="base H3" ;; *) m=${b%%-*} ;; esac
-  case $b in *-alley-*) w="the alley, text only" ;; *-ex4s-*) w="the hedgehog start frame (ex4)" ;; *-c4-*) w="text cell (case 4)" ;; *) w=clip ;; esac
+  case $b in *-alley-*) w="the alley, text only" ;; *-ex4so-*) w="the hedgehog start frame (ex4), prompt in base H3's own format" ;; *-ex4s-*) w="the hedgehog start frame (ex4)" ;; *-c4-*) w="text cell (case 4)" ;; *) w=clip ;; esac
   case $b in *-a-s*) w="$w, our tree at its defaults" ;; *-d-s*) w="$w, our tree with the speed defaults off" ;; *-e-s*) w="$w, tt-metal main" ;; esac
   echo "$m, $w, $(echo $b | sed -n 's/.*-\(6\|10\)-f\([0-9]*\)-.*-s\([0-9]*\)$/\1 s 1344x768, \2 forwards, seed \3/p')"
 }
@@ -57,10 +57,12 @@ judge() {  # the JUDGE lines that are due
   local c
   ls $D/*.safety_stop > /dev/null 2>&1 && [ ! -e $R/told/JUDGED-safety ] && echo "JUDGE safety: a device fault is recorded ($(ls $D/*.safety_stop | head -1)): read it, the chains have stopped"
   [ -e $D/build1140.done ] && [ "$(cat $D/build1140.done)" != 0 ] && [ ! -e $R/told/JUDGED-build ] && echo "JUDGE build: build1140.sh ended $(cat $D/build1140.done): quote its log, no landing-head run"
-  for c in s3mw s3aa s3ae s3me s3lx s3hf s3ln; do
+  for c in s3mw s3aa s3ae s3me s3lx s3hf s3ln s3sw s3sr; do
+    [ $c = s3sw ] && [ "$(done_of $c)" = 16 ] && continue  # planned: its one job converts the weights and keeps what fits
     [ -e $D/$c.done ] && [ "$(done_of $c)" != 0 ] && [ ! -e $R/told/FAIL-$c ] && echo "JUDGE chain $c ended $(done_of $c): $(tail -1 $D/$c.results 2>/dev/null)"
   done
   settled s3mw && settled s3aa && settled s3ae && settled s3me && [ ! -e $R/told/JUDGED-A ] && echo "JUDGE A: the full-steps legs (main, speed defaults off, tree defaults) are all in: three-leg compare, page, TABLE.txt"
+  [ -e $D/s3sw.done ] && [ -e $D/s3sr.done ] && [ ! -e $R/told/JUDGED-cut ] && echo "JUDGE cut: the seed 42, seed 43 and base-format-prompt clips are in (s3sw $(done_of s3sw), s3sr $(done_of s3sr)): scene detector, stills, the two windows, page rows, o425 milestone s3-cut-seeds"
   settled s3lx && settled s3hf && [ ! -e $R/told/JUDGED-BC ] && echo "JUDGE BC: the LightX2V and HyperFlow clips are in: read them, page, TABLE.txt"
   [ -e $D/land1140.done ] && [ ! -e $R/told/JUDGED-land ] && echo "JUDGE land: the landing-head device run ended $(cat $D/land1140.done): read the clip, then the size check and ttp push"
   [ -s $R/told/DEADLINE ] && [ "$(date +%s)" -ge "$(cat $R/told/DEADLINE)" ] && echo "JUDGE deadline: nothing new since the deadline: see why (broker line, chains, seq.log)"
@@ -70,7 +72,7 @@ new=""; for c in $C/*.mp4; do [ -e "$c" ] || continue; b=$(basename $c .mp4); [ 
 if [ $PROBE = 1 ]; then
   j=$(judge)
   if [ -n "$new" ] || [ -n "$j" ]; then echo "task #1140: to tell:${new:- none}; $(echo "$j" | grep -c JUDGE) to judge"; exit 0; fi
-  echo "task #1140 waits on blx04's line: chains alive: $(for c in s3mw s3aa s3ae s3me s3lx s3hf s3ln; do [ -e $D/$c.out ] && [ ! -e $D/$c.done ] && printf '%s ' $c; done); told $(ls $R/told | grep -c '^s3')"; exit 1
+  echo "task #1140 waits on blx04's line: chains alive: $(for c in s3mw s3aa s3ae s3me s3lx s3hf s3ln s3sw s3sr; do [ -e $D/$c.out ] && [ ! -e $D/$c.done ] && printf '%s ' $c; done); told $(ls $R/told | grep -c '^s3')"; exit 1
 fi
 mkdir -p $R/told
 for b in $new; do
