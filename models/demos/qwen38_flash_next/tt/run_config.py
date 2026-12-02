@@ -783,8 +783,8 @@ class RunConfig:
     # emits.
     device_sampling: bool = False
     # The verify-row paths of a verify step (SPEC_GDN_SCAN_ENV): the GDN prefix-slot scan with the conv over all rows,
-    # the PLE over all rows, the attention's projections over all rows. Off until a 48-layer run passes with it
-    # (SPEC_GDN_SCAN_ENV: the reason and the Galaxy status).
+    # the PLE over all rows, the attention's projections over all rows. On by default (SPEC_GDN_SCAN_ENV: the
+    # Galaxy status).
     spec_gdn_scan: bool = True
     # A speculative step's picks, drafts and MTP chain merged and fed on device (SPEC_DEVICE_FEEDBACK_ENV); takes effect
     # with device_token_feedback.

@@ -181,7 +181,7 @@ class Qwen38FlashNextDecoderLayer:
                     mesh_mapper=ttnn.ShardTensor2dMesh(mesh, dims=(0, None), mesh_shape=tuple(mesh.shape)),
                 )  # [users, 1, L, C] TILE fp32 per mesh row
                 # Verify passes over all inputs at once with the history in prefix slots (tt/ple_slots.py): the GDN's
-                # switch (QWEN38_SPEC_GDN_SCAN, off by default: never ran on the Galaxy), one rule for every per-user
+                # switch (QWEN38_SPEC_GDN_SCAN, on by default), one rule for every per-user
                 # state. The ahead rows come with the model's slot selection (enable_ple_prefix_slots).
                 self.ple_prefix_scan = getattr(args, "spec_gdn_scan", False)
                 self._ple_ahead = None  # inputs 1 .. k of the last verify pass [users, 1, k, C] TILE fp32
@@ -234,7 +234,7 @@ class Qwen38FlashNextDecoderLayer:
                 self.attention.init_users(slot_users)
         elif slot_users is not None:
             # Verify passes run the attention's projections over all their inputs' rows in one call each (P3): the
-            # GDN's verify-rows switch (QWEN38_SPEC_GDN_SCAN, off by default: never ran on the Galaxy).
+            # GDN's verify-rows switch (QWEN38_SPEC_GDN_SCAN, on by default).
             self.attention_verify_rows = getattr(args, "spec_gdn_scan", False)
             self.attention = Qwen38SlotAttention(
                 mesh,

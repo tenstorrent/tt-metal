@@ -36,7 +36,7 @@ The recurrent state of a user is a contiguous run of tiles of the batch, so _put
 page copy (update_padded_kv_cache direct_offset) whose offset is a runtime argument: one program for every user, and no
 rewrite of the other users' rows.
 
-Speculative verify steps (forward_verify_row) with prefix_scan (QWEN38_SPEC_GDN_SCAN, off by default, unvalidated) run
+Speculative verify steps (forward_verify_row) with prefix_scan (QWEN38_SPEC_GDN_SCAN, on by default) run
 the whole layer over all k + 1 inputs per user at once: the conv over every row from each user's slot (conv_verify_rows:
 the conv inputs 1..k of the pass are the window's slots, _conv_ahead), then the recurrence of all inputs in one program
 (tt/fused/gdn_verify.py) that leaves the state after input t in prefix slot t (slot 0: the live state, slots 1..k:
@@ -175,7 +175,7 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         self.decode_matmul_configs = decode_matmul_configs
         self.grid = mesh.compute_with_storage_grid_size()
         # Verify steps through the prefix-slot scan (tt/fused/gdn_verify.py) once enable_prefix_slots gave it slots.
-        # Off by default (run_config.SPEC_GDN_SCAN_ENV): its kernels have never run on the Galaxy.
+        # On by default (run_config.SPEC_GDN_SCAN_ENV: bench-validated on the Galaxy 2026-11-26).
         self.prefix_scan = prefix_scan
         self._row_ahead = None  # prefix slots 1..k of the users' recurrent state [k * users, Nv, Dk, Dv] fp32
         self._conv_ahead = None  # conv inputs 1..k of the last verify pass [k, users, C] (the conv window's slots)
