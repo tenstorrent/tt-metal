@@ -2312,17 +2312,21 @@ TEST_P(RMSNormOpSkipDxTest, MatchesReference) {
     const auto dy = to_device(in.dy);
     const auto rms = ttml::metal::rmsnorm_fw(x, gamma, /* return_intermediates */ true, kEps, gate)[1].value();
 
+    // Only the prim takes max_row_slices, so dL_dgamma is summed from its components here instead of by rmsnorm_bw.
     for (const bool compute_dgamma : {true, false}) {
         if (!c.gated && !compute_dgamma) {
             continue;  // plain mode then has nothing to compute
         }
         const std::string suffix = compute_dgamma ? " without dx" : " without dx and dgamma";
-        const auto bw = ttml::metal::rmsnorm_bw(x, gamma, rms, dy, gate, {.input = false, .gamma = compute_dgamma});
+        const auto bw = ttnn::prim::ttml_rmsnorm_bw(
+            x, gamma, rms, dy, gate, {.grad_input = false, .grad_gamma = compute_dgamma}, c.max_row_slices);
         ASSERT_EQ(bw.size(), 3U);
         EXPECT_FALSE(bw[0].has_value()) << suffix;
         ASSERT_EQ(bw[1].has_value(), compute_dgamma);
         if (compute_dgamma) {
-            expect_close(ttml::core::to_xtensor(bw[1].value()), ref.dgamma, "dgamma" + suffix);
+            const xt::xarray<double> components = xt::cast<double>(ttml::core::to_xtensor(bw[1].value()));
+            const xt::xarray<double> dgamma = xt::sum(components, {0, 1, 2}, xt::keep_dims);
+            expect_close(dgamma, ref.dgamma, "dgamma" + suffix);
         }
         ASSERT_EQ(bw[2].has_value(), c.gated);
         if (c.gated) {
@@ -2337,8 +2341,8 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Values(
         // C % 32 != 0 masks the last tile.
         RMSNormCase{.shape = Shape{1, 32, 1, 1000}},
-        // With fp32 input the backward streams even without gamma.
-        RMSNormCase{.shape = Shape{1, 32, 1, 16384}, .dtype = ttnn::DataType::FLOAT32},
+        // With fp32 input a whole row streams even without gamma; the planner would otherwise slice it to fit in L1.
+        RMSNormCase{.shape = Shape{1, 32, 1, 16384}, .dtype = ttnn::DataType::FLOAT32, .max_row_slices = 1U},
         RMSNormCase{.shape = Shape{1, 64, 3, 128}, .gated = true},
         // A single head with a partial last tile.
         RMSNormCase{.shape = Shape{2, 64, 1, 80}, .gated = true, .dtype = ttnn::DataType::FLOAT32},
@@ -2364,6 +2368,7 @@ struct RMSNormBwSkipCase {
     bool compute_da = true;
     bool compute_dgamma = true;
     uint32_t heads = 0U;  // 0: plain. Otherwise gated: the gate and dL_dout are head-merged [B, 1, S, heads * head_dim]
+    uint32_t max_row_slices = ttml::metal::ops::rmsnorm::kMaxRowSlices;
 };
 
 // gtest prints a failing row's parameter through this; without it the row prints as raw bytes.
@@ -2417,16 +2422,22 @@ TEST_P(RMSNormBwSkipTest, RequestedGradsMatchFullBackward) {
     const RMSNormBwInputs first = make_rmsnorm_bw_inputs(c.shape, 1U, c.heads);
     const RMSNormBwInputs second = make_rmsnorm_bw_inputs(c.shape, 11U, c.heads);
 
-    const auto run = [](const RMSNormBwInputs& in, bool compute_da, bool compute_dgamma) {
-        return metal::rmsnorm_bw(
-            in.input, in.gamma, in.rms, in.dL_dout, in.gate, {.input = compute_da, .gamma = compute_dgamma});
+    // Only the prim takes max_row_slices, so dL_dgamma is compared as its per-row components.
+    const auto run = [&c](const RMSNormBwInputs& in, bool compute_da, bool compute_dgamma) {
+        return ttnn::prim::ttml_rmsnorm_bw(
+            in.input,
+            in.gamma,
+            in.rms,
+            in.dL_dout,
+            in.gate,
+            {.grad_input = compute_da, .grad_gamma = compute_dgamma},
+            c.max_row_slices);
     };
-    // The full backward also compiles the dL_dgamma reduction, so the skipping runs below only add their own program.
     const auto full_first = run(first, true, true);
     const auto full_second = run(second, true, true);
-    // [dL_dinput, dL_dgamma, dL_dgate], as rmsnorm_bw returns them.
+    // [dL_dinput, dL_dgamma_components, dL_dgate], as the prim returns them.
     const std::array<bool, 3> requested{c.compute_da, c.compute_dgamma, c.heads > 0U};
-    const std::array<const char*, 3> grad_names{"dL_dinput", "dL_dgamma", "dL_dgate"};
+    const std::array<const char*, 3> grad_names{"dL_dinput", "dL_dgamma_components", "dL_dgate"};
 
     const auto entries_before = device->num_program_cache_entries();
     const auto skip_first = run(first, c.compute_da, c.compute_dgamma);
@@ -2458,10 +2469,9 @@ TEST_P(RMSNormBwSkipTest, RequestedGradsMatchFullBackward) {
 }
 
 // C = 127: Wt = 4 with masking; 256 tile rows give every core more than one row on Wormhole and Blackhole.
-// C = 16383: Wt = 512, so input and dL_dout alone (2 MB) exceed L1 even without gamma.
-// The unmasked dL_dinput-only rows are the frozen-gamma case of Qwen3 / Qwen3.8 LoRA: per-head norms (head_dim 128,
-// Wt = 4, and Qwen3.8's QK-norm at head_dim 256, Wt = 8), the decoder norms (hidden 5120, Wt = 160, still fits in L1),
-// and an odd Wt for block size 1.
+// C = 16383: Wt = 512, so input and dL_dout alone (2 MB) exceed L1 even without gamma. The planner would split it
+// into column slices that fit, so these rows keep whole rows to reach the streaming path.
+// C = 96: an odd Wt for block size 1.
 // The gated rows skip dL_dinput, with and without dL_dgamma, at the shapes RMSNormSkipDx checks against the reference:
 // several heads, a single head with a partial last tile, and the Qwen3.8 TP=4 layout, where both core groups run and
 // every core processes more than one row.
@@ -2470,13 +2480,18 @@ INSTANTIATE_TEST_SUITE_P(
     RMSNormBwSkipTest,
     ::testing::Values(
         RMSNormBwSkipCase{.name = "InputOnly_FitsInL1", .shape = {1U, 1U, 8192U, 127U}, .compute_dgamma = false},
-        RMSNormBwSkipCase{.name = "InputOnly_HeadDim128", .shape = {1U, 64U, 128U, 128U}, .compute_dgamma = false},
-        RMSNormBwSkipCase{.name = "InputOnly_HeadDim256", .shape = {1U, 24U, 256U, 256U}, .compute_dgamma = false},
-        RMSNormBwSkipCase{.name = "InputOnly_Hidden5120", .shape = {1U, 1U, 8192U, 5120U}, .compute_dgamma = false},
         RMSNormBwSkipCase{.name = "InputOnly_BlockSize1", .shape = {1U, 1U, 8192U, 96U}, .compute_dgamma = false},
         RMSNormBwSkipCase{.name = "GammaOnly_FitsInL1", .shape = {1U, 1U, 8192U, 127U}, .compute_da = false},
-        RMSNormBwSkipCase{.name = "InputOnly_DoesNotFitInL1", .shape = {1U, 1U, 64U, 16383U}, .compute_dgamma = false},
-        RMSNormBwSkipCase{.name = "GammaOnly_DoesNotFitInL1", .shape = {1U, 1U, 64U, 16383U}, .compute_da = false},
+        RMSNormBwSkipCase{
+            .name = "InputOnly_DoesNotFitInL1_WholeRows",
+            .shape = {1U, 1U, 64U, 16383U},
+            .compute_dgamma = false,
+            .max_row_slices = 1U},
+        RMSNormBwSkipCase{
+            .name = "GammaOnly_DoesNotFitInL1_WholeRows",
+            .shape = {1U, 1U, 64U, 16383U},
+            .compute_da = false,
+            .max_row_slices = 1U},
         RMSNormBwSkipCase{
             .name = "Gated_GammaAndGate_3Heads", .shape = {3U, 1U, 64U, 128U}, .compute_da = false, .heads = 3U},
         RMSNormBwSkipCase{

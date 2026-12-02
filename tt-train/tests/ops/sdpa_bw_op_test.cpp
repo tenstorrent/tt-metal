@@ -861,7 +861,7 @@ TEST_F(SDPABackwardTest, DISABLED_TinyLlamaConfig) {
     run_sdpa_backward_test(config);
 }
 
-TEST_F(SDPABackwardTest, Arbitrary_GQA_HeadDim128) {
+TEST_F(SDPABackwardTest, NIGHTLY_Arbitrary_GQA_HeadDim128) {
     // Qwen3 training path: explicit (arbitrary) mask, no gate, head_dim 128, 8 query heads per K/V head.
     // Same tolerance as NIGHTLY_NanoGPTConfig, the other D=128 row.
     SDPABackwardTestConfig config{
@@ -872,11 +872,11 @@ TEST_F(SDPABackwardTest, Arbitrary_GQA_HeadDim128) {
         .num_query_heads = 16U,
         .num_kv_heads = 2U,
         .dropout_prob = 0.0F,
-        .test_name = "Arbitrary_GQA_HeadDim128 (B=1, S=256, D=128, qH=16, kvH=2)"};
+        .test_name = "NIGHTLY_Arbitrary_GQA_HeadDim128 (B=1, S=256, D=128, qH=16, kvH=2)"};
     run_sdpa_backward_test(config);
 }
 
-TEST_F(SDPABackwardTest, Arbitrary_GQA_Gated_HeadDim256) {
+TEST_F(SDPABackwardTest, NIGHTLY_Arbitrary_GQA_Gated_HeadDim256) {
     // Qwen3.8 full-attention layers: explicit (arbitrary) mask, output gate, head_dim 256, 6 query heads per K/V head.
     SDPABackwardTestConfig config{
         .batch_size = 1U,
@@ -886,7 +886,7 @@ TEST_F(SDPABackwardTest, Arbitrary_GQA_Gated_HeadDim256) {
         .num_query_heads = 24U,
         .num_kv_heads = 4U,
         .dropout_prob = 0.0F,
-        .test_name = "Arbitrary_GQA_Gated_HeadDim256 (B=1, S=256, D=256, qH=24, kvH=4)",
+        .test_name = "NIGHTLY_Arbitrary_GQA_Gated_HeadDim256 (B=1, S=256, D=256, qH=24, kvH=4)",
         .use_gate = true};
     run_sdpa_backward_test(config);
 }

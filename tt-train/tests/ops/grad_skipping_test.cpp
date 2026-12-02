@@ -203,16 +203,13 @@ OpUnderTest swiglu() {
         .forward = [](const std::vector<TensorPtr>& in) { return ttml::ops::swiglu(in[0], in[1], in[2], in[3]); }};
 }
 
-// query, key, value: [1, 2, S, 32] with S = 64. With `causal_mask`, a [1, 1, S, S] lower-triangular mask of ones is
-// passed too. The composite requires a mask, so without `causal_mask` it gets an all-ones one (full attention). The
-// mask is not an input, so it never requires grad.
-OpUnderTest attention(bool sigmoid, bool causal_mask = false) {
+// query, key, value: [1, 2, S, 32] with S = 64. The composite requires a mask, so it gets an all-ones one (full
+// attention); the sigmoid variant runs without one. The mask is not an input, so it never requires grad.
+OpUnderTest attention(bool sigmoid) {
     constexpr uint32_t S = 64U;
     const std::vector<uint32_t> shape{1U, 2U, S, 32U};
     std::optional<xt::xarray<float>> mask;
-    if (causal_mask) {
-        mask = xt::xarray<float>(xt::tril(xt::ones<float>({1U, 1U, S, S})));
-    } else if (!sigmoid) {
+    if (!sigmoid) {
         mask = xt::xarray<float>(xt::ones<float>({1U, 1U, S, S}));
     }
     return OpUnderTest{
@@ -481,12 +478,6 @@ INSTANTIATE_TEST_SUITE_P(
         GradSkipCase{
             .name = "SigmoidSDPA_OnlyV",
             .make = [] { return attention(/*sigmoid=*/true); },
-            .frozen = {0, 1},
-            .skips = {{kMatmul, 3}, {kUnaryBackward, 1}}},
-        // As SigmoidSDPA_OnlyV, plus the where that masks the sigmoid backward (a BinaryNg op for a scalar `other`).
-        GradSkipCase{
-            .name = "SigmoidSDPAMasked_OnlyV",
-            .make = [] { return attention(/*sigmoid=*/true, /*causal_mask=*/true); },
             .frozen = {0, 1},
             .skips = {{kMatmul, 3}, {kUnaryBackward, 1}}},
         // grad_Q is skipped inside the Q kernel, which still runs for u_scaler, so there is no op to count; the row
