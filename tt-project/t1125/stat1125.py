@@ -1,6 +1,7 @@
 """stat1125.py <twin folder> <out.txt>: the hedgehog twins (448x256, seed 44) of one label beside the ComfyUI reference R2.
 
-Per LCM arm (l own step noise, c the reference's step noise, n own step noise from seed + 2): the clean estimate of each
+Per LCM arm (l own step noise, c the reference's step noise, n own step noise from seed + 2, p arm c with
+ComfyUI's RoPE frequencies): the clean estimate of each
 forward against the reference's same forward and against arm l's; the final rows of every arm against each other and the
 reference's last kept forward; and how far each latent moves from the start frame (PCC of latent frames 6-36 with frame 0).
 CPU only, reads files, writes one text file. Run with -I through fasth3-cpu.
@@ -36,7 +37,7 @@ def main():
     ref = [rows(np.load(p)) for p in (REF / f"x0-{n}-video.npy" for n in range(8)) if p.exists()]
     out = [f"{label}: hedgehog twins against R2 ({len(ref)} reference forwards kept); PCC over the 4144 video rows"]
     clean, fin = {}, {}
-    for arm in "lcne":
+    for arm in "lcpne":
         stem = folder / f"{label}-ex4r-r-f8-{arm}-s44"
         if (stem.parent / (stem.name + ".lat.npy")).exists():
             fin[arm] = np.load(stem.parent / (stem.name + ".lat.npy"))[112:]

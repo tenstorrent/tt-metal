@@ -97,6 +97,7 @@ ARMS = {
     "g": {"env": dict(DENSE), "sinks": None},
     "c": {"env": {**DENSE, "MINIMAX_H3_SAMPLER": "lcm"}, "sinks": None},
     "n": {"env": {**DENSE, "MINIMAX_H3_SAMPLER": "lcm"}, "sinks": None},  # arm l with its step noise drawn from seed + 2
+    "p": {"env": {**DENSE, "MINIMAX_H3_SAMPLER": "lcm"}, "sinks": None},  # arm c with ComfyUI's RoPE frequencies (the file's rope.inv_freq)
     "t": {"env": {}, "sinks": None},  # the tree's defaults
     "k": {"env": {"H3_SOL_ATTN": "0", "MINIMAX_H3_SAMPLER": "lcm", "MINIMAX_H3_LOWRES_SCALE": "2/3", "MINIMAX_H3_REFINE_STEPS": "3",
                   "MINIMAX_H3_LOWRES_UPSCALE": "learned"}, "sinks": None},  # + MINIMAX_H3_LOWRES_STEPS = the clip's forwards
@@ -106,8 +107,8 @@ KIND = {"t": "tree", "k": "two-pass"}  # what compiles apart from the dense arms
 DMD_T = (0.999, 0.874, 0.749, 0.624, 0.500, 0.375, 0.250, 0.125)  # FastVideo docs/inference/fasth3-distilled.md:110-114
 DMD_SHIFT = (10.0, 3.0)
 FILES = {"v1t": policy.EROS_MAX_V1_TURBO, "m025": policy.EROS_MAX_V1_TURBO_MYSTIC_025}
-DENSE_ARMS = ("e", "l", "g", "c", "n")
-LCM_ARMS = ("l", "c", "k", "n")
+DENSE_ARMS = ("e", "l", "g", "c", "n", "p")
+LCM_ARMS = ("l", "c", "k", "n", "p")
 WIDTH, HEIGHT = 1344, 768
 KEEP = ("packed sequence", "adaLN tables", "program cache misses", "denoise breakdown", "VAE decode profile", "attention: ",
         "anchors=", "keyframe", "prompt encode", "ignored", "T1125", "low-res", "lowres", "LoFi", "fidelity", "hyperflow",
@@ -158,13 +159,13 @@ def _ref_rows(path, stream, patch_size):
 
 
 def clip_of(token):
-    m = re.fullmatch(r"(ex1|ex4|ex4i|c4r|ex4r)-(10|r)-f(\d+)-([elgctkn])-s(\d+)", token)
+    m = re.fullmatch(r"(ex1|ex4|ex4i|c4r|ex4r)-(10|r)-f(\d+)-([elgctknp])-s(\d+)", token)
     assert m, f"plan token {token!r}"
     case, forwards, arm, seed = m.group(1), int(m.group(3)), m.group(4), int(m.group(5))
     assert arm in ARMS, f"token {token}: no arm {arm!r}"
     assert arm != "g" or forwards == len(DMD_T), f"token {token}: arm g is the 8-forward list"
     assert (case in REF_CASES) == (m.group(2) == "r") == TWINS, f"token {token}: reference twins run under the .r labels only"
-    assert arm not in ("c", "n") or TWINS, f"token {token}: arms c and n run as reference twins"
+    assert arm not in ("c", "n", "p") or TWINS, f"token {token}: arms c, n and p run as reference twins"
     assert arm not in KIND or not TWINS, f"token {token}: the proof arms run under the model's own label"
     assert arm != "k" or not VARIANT, f"token {token}: run1125.sh loads the latent upscaler under the model's own label only"
     if TWINS:
@@ -198,7 +199,7 @@ def test_t1125(mesh_device):
                 assert im.size == c["size"], f"{f}: {im.size}"
         if c["ref"] is not None:
             need = ["noise-video.npy", "noise-audio.npy"]
-            if c["mode"] == "c":
+            if c["mode"] in ("c", "p"):
                 need += [f"stepnoise{i}-{s}.npy" for i in range(c["forwards"] - 1) for s in ("video", "audio")]
             gone = [n for n in need if not (c["ref"] / n).exists()]
             assert not gone, f"{c['name']}: the reference {c['ref']} lacks {gone}"
@@ -267,6 +268,20 @@ def test_t1125(mesh_device):
     decode0, capture0 = pipeline._decode_video, ttnn.begin_trace_capture
     sampler0, cache0 = pm.sampler, pm._step_cache_threshold
     kf0 = pipeline._encode_keyframes
+    rope0 = pm.build_rope_tables
+
+    def rope(position_ids, *, rope_freq_dim, rope_theta):  # arm p: ComfyUI's frequencies, the file's rope.inv_freq (bf16-rounded)
+        if req.get("arm") != "p":
+            return rope0(position_ids, rope_freq_dim=rope_freq_dim, rope_theta=rope_theta)
+        inv = torch.from_numpy(np.load(REF / f"rope-inv-freq-{LABEL.partition('.')[0]}.npy")).to(torch.float32)
+        assert inv.shape == (rope_freq_dim,), inv.shape
+        freqs = position_ids.to(torch.float32).unsqueeze(-1) * inv.view(1, 1, -1)
+        freqs = torch.cat(freqs.unbind(dim=1), dim=-1)
+        freqs = torch.cat((freqs, freqs), dim=-1)
+        req["rope_inv_freq"] = "file"
+        return freqs.cos(), freqs.sin()
+
+    pm.build_rope_tables = rope
     if TWINS:
         pipeline._resolve_explicit_canvas = lambda height, width: (height, width)  # 448x256 as asked, as tasks 1110 and 1124
 
@@ -288,7 +303,7 @@ def test_t1125(mesh_device):
                     held["ngen"] = torch.Generator().manual_seed(held["seed"] + 2)
                     req["step_noise_seed"] = held["seed"] + 2
                 return step0(i, sample, model_output, held["ngen"])
-            if req.get("arm") != "c":
+            if req.get("arm") not in ("c", "p"):
                 return step0(i, sample, model_output, generator)
             clean = sample + sigma * model_output  # scheduler.lcm_step with the reference's noise in place of its own draw
             if sigma_next <= 0.0:
@@ -402,6 +417,9 @@ def test_t1125(mesh_device):
         req["arm"] = c["mode"]
         held.clear()
         held.update(ref=c["ref"], seed=c["seed"], fwd={"video": [], "audio": []})
+        if "p" in (c["mode"], last["arm"]):  # the RoPE tables on the devices are another arm's: write them again
+            for state in (*pipeline._buckets.values(), pipeline._request_state):
+                state.shape_key = None
         vae.last_decode_profile = None
         host = _host()
         error = out = None
@@ -459,7 +477,8 @@ def test_t1125(mesh_device):
              f"the card arm ran {n_ref} refine forwards, low-res {low.group(3) if low else None}, upscale {rec['upscale_log']}"),
             (set(req.get("sampler", [])) == {"lcm" if c["mode"] in LCM_ARMS else "euler"}, f"sampler {req.get('sampler')}"),
             (c["ref"] is None or req.get("noise", {}).get("result") == "replaced", f"start noise {req.get('noise')}"),
-            (c["mode"] != "c" or len(req.get("step_noise", [])) == 2 * (forwards - 1), f"step noise {req.get('step_noise')}"),
+            (c["mode"] not in ("c", "p") or len(req.get("step_noise", [])) == 2 * (forwards - 1), f"step noise {req.get('step_noise')}"),
+            ((c["mode"] == "p") == (req.get("rope_inv_freq") == "file"), f"RoPE frequencies {req.get('rope_inv_freq')} in arm {c['mode']}"),
             (mode == "t" or not any(req.get("step_cache", [])), f"the step cache ran: {req.get('step_cache')}"),
             (len(pattern) == (ran if schedule is None else forwards), f"pattern {pattern!r} for {forwards} forwards"),
         ]
