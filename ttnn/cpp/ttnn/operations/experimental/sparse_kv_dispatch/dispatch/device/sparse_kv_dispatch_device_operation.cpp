@@ -234,6 +234,13 @@ ttsl::hash::hash_t SparseKvDispatchDeviceOperation::compute_program_hash(
     const auto batch_spec = t.batch_index_tensor.has_value()
                                 ? std::optional<tt::tt_metal::TensorSpec>(t.batch_index_tensor->tensor_spec())
                                 : std::nullopt;
+    // (the chips in mesh order: placement and destinations; fabric nodes, the same on every rank of a shared mesh)
+    std::vector<uint32_t> nodes;
+    for (const auto& coord : ttnn::MeshCoordinateRange(t.input_tensor.device()->shape())) {
+        const auto node = t.input_tensor.device()->get_fabric_node_id(coord);
+        nodes.push_back(*node.mesh_id);
+        nodes.push_back(node.chip_id);
+    }
     return tt::tt_metal::operation::hash_operation<SparseKvDispatchDeviceOperation>(
         ttsl::hash::hash_objects_with_default_seed(
             p.stripe_chunk,
@@ -243,7 +250,7 @@ ttsl::hash::hash_t SparseKvDispatchDeviceOperation::compute_program_hash(
             p.core_grid,
             p.fabric_config,
             t.input_tensor.device()->shape(),
-            t.input_tensor.device()->get_device_ids(),  // (the chips in mesh order: placement and destinations)
+            nodes,
             sparse_kv_dispatch_l1_budget(t.input_tensor.device()),
             t.input_tensor.tensor_spec(),
             t.output_tensor.tensor_spec(),
