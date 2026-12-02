@@ -21,3 +21,31 @@ ruled out; jh vs j isolates LoFi; h vs a tells whether sparse steps add.
 Next: read records (pattern_ran, ring_matmul_lofi, noise_sha256, warnings), look at each arm beside main,
 ttp notify per job what is ruled out; then fix (policy table) + test in test_sol_schedule_minimax_h3.py,
 checks, device run of arm a on the fix head (prep1131.sh <sha>; T1131_SHA=<sha> chain), land, notes.
+
+## State at 00:05 PST 12-02 (run 4109)
+
+- Update of 23:37 PST 12-01 acted on. Step 1b done: the seed 44 ltx-rt clip ran full attention by `H3_SOL_DENSE_JOB=1`
+  (pattern dddd) with the LoFi ring matmuls on, H3_SOL_ATTN unset: `/home/smarton/fasth3/data/t1109/out/lx/lx-f4-d-s44.json`
+  lines 20-23 and 68. README of `fine-noise/main-vs-ltx-rt/clips` got a dated correction block (nothing deleted). Notified (queued).
+- ltx-rt moved to 81d383b479ef (task 1129's HyperFlow landing); this branch is rebased on it. The fix goes on top of it.
+- Broker jobs (blx04), all on the served commit 9cf21b09f31b, one start noise a job:
+  - job 107 = chain j1, label lx, start frame ex4 s44: a (default), b (H3_SOL_ATTN=0), jh (dense job + hifi2), j (dense job, LoFi),
+    h (default Sol steps + hifi2), optional c. Update's arms (i) = a, (ii) = b.
+  - job 108 = chain j2, label lx.d: d (everything of ours off at load). Update's arm (iv).
+  - chain j3, label lx, text ex4 10 s seed 42: a, b, h, optional j. The text-cell check; rule in
+    `/home/smarton/fasth3/private/lightx2v-static/RULE-text.txt` (written before any text clip was opened). Task 1122's j4/j5
+    render the same cell's a/b/c and main's e at seed 42 (served-vs-dense/clips): a further row if they exist.
+  - Update's arm (iii) (H3_SOL_ATTN=0 plus main's matmul fidelity) is a load-time variant, so a job of its own: queue it only
+    if b is not at main's level while d is (else (ii) and (iv) cover it). It needs a variant in run1131.sh (AGMM accurate,
+    QKV/FF-up/SDPA hifi4; T1131_LOAD_KEYS names MINIMAX_H3_SDPA_MM_FIDELITY) run with arm b.
+- When the chains end (`tt-project/t1131/j{1,2,3}.done`): records in `/home/smarton/fasth3/data/t1131/out/lx*/<name>.json`
+  (pattern_ran, ring_matmul_lofi, noise_sha256, render_s, step_s), exports in `/home/smarton/fasth3/private/lightx2v-static/clips/`.
+  Look: `fasth3-cpu python_env/bin/python3 tt-project/t1131/look1131.py <out> <tag> <main clip> <arm clips...>`; for the text cell
+  first `pick1131.py <arm b clip>` and pass its T1131_WIN / T1131_REG lines as environment. `ttp notify` after each job what is ruled out.
+- Fix (after the device proof): LightX2V frame jobs out of the LoFi default (policy.py RING_MATMUL_LOFI_IMAGE) and, if arm h is
+  not at main's level, out of the Sol one-dense-step default (SOL_ONE_DENSE_STEP_IMAGE / SOL_DEFAULT_ON); text per RULE-text.txt.
+  If text LoFi stays while image LoFi goes, the warm-up's `ring_lofi_image_requests` (pipeline_minimax_h3.py:3937) must warm the
+  text length instead. HyperFlow's entries untouched. Then prep1131.sh <fix sha>, one default-path job (arm a) on that head,
+  ttp checks --target origin/ltx-rt, ponytail lane, land from a -land branch with ttp push --detach.
+- tt-project/t1131 scripts are committed in the root (364c23f6a539); the chains' state and log files get committed when they end.
+- Obligations o408 and o413: progress recorded 23:51 PST and 00:05 PST; receipt once the fix is landed and checked.
