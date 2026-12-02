@@ -202,7 +202,7 @@ def create_llava_llm(
 
     # Set HF_MODEL to the LLaMA config directory
     llava_config_dir = str(
-        Path(__file__).resolve().parents[4] / "models" / "tt_transformers" / "model_params" / model_config
+        Path(__file__).resolve().parents[4] / "models" / "ttt_compat" / "model_params" / model_config
     )
     os.environ["HF_MODEL"] = llava_config_dir
 

@@ -193,6 +193,7 @@ pytest -q models/experimental/llava/tests/test_moe_llava.py \
 | CLIP encoder | 0.88 | 0.984 |
 | SigLIP encoder | 0.92 | 0.934 |
 | MLP projector | 0.99 | 0.9999 |
+| Vision pipeline end to end (CLIP + projector) | 0.88 | 0.9748 |
 | Qwen1-MoE two-layer block | 0.98 | pending |
 | Qwen1-MoE 24-layer prefill | 0.91 | pending |
 | Qwen1-MoE decode | 0.99 | pending |

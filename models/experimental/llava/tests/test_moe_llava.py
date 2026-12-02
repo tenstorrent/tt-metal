@@ -48,7 +48,7 @@ from models.experimental.llava.tt.qwen1_moe_checkpoint import convert_qwen_moe_t
 
 QWEN1_MOE_CONFIG_DIR = str(Path(__file__).resolve().parents[1] / "model_params" / "Qwen1-1.8B-moe")
 LLAMA31_CONFIG_DIR = str(
-    Path(__file__).resolve().parents[4] / "models" / "tt_transformers" / "model_params" / "Llama-3.1-8B-Instruct"
+    Path(__file__).resolve().parents[4] / "models" / "ttt_compat" / "model_params" / "Llama-3.1-8B-Instruct"
 )
 
 # Real production values (asserted against config.json via ModelArgs)
