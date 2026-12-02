@@ -256,3 +256,45 @@ Alley windows (fixed positions, the camera pushes in so nothing is static): plan
 - Still open on wake: read job 177, arm E, the four split clips (post, method, seen.json, table, page; notify each,
   clip paths first), RULE.txt line 5 against arm E, 6 s step-cache pairs (not started; say so), final TABLE.txt, page,
   conclusion, final `ttp obligation receipt o426`.
+
+## State 07:50 PST 12-02 (run 4182) — read this first on wake
+
+Order message id 2483 (06:13 PST) came first in this run.
+- Item 1 answered: notify queued (text: state/runs/4182/notify-switches.txt), sulphur note 544a12e7d65a37da (text:
+  state/runs/4182/note-sulphur-switches.txt). The four switches are right on ltx-rt 9cf21b09f31b and are read only
+  when the DiT is built (worker start or model swap, not per request): `MINIMAX_H3_AGMM_MODE=accurate`,
+  `MINIMAX_H3_QKV_MM_FIDELITY=hifi2`, `MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2`, `MINIMAX_H3_SDPA_MM_FIDELITY=hifi2`.
+  Cost of all four off, from job logs only: 8 forwards on a 10 s clip, ErosMax low-step file (task #1125, jobs 155
+  and 165, /home/smarton/fasth3/private/turbo-sampler/clips/index.jsonl): full attention 1.81 -> 2.29 s a forward,
+  14.5 -> 18.3 s (+3.9 s); with Sol attention (3 dense + 5 sparse) 11.8 -> 14.4 s (+2.5 s). 50 steps: 1.78 -> 2.23 s
+  a forward, 97-104 -> 123-128 s a clip (jobs 164/161 against 152/159). Each switch alone: no number yet (split jobs).
+- Split, one off at a time (the user's words): new arms og (AGMM accurate), oq (to_qkv HiFi2), of (FF-up HiFi2),
+  ox (ring SDPA HiFi2); the other three are named LoFi/balanced at load, so the arm is the same on a tree with or
+  without the fix. Labels `v1nm025.<arm>`, tokens `alley-10-f49-<arm>-s6` and `ex4s-10-f49-<arm>-s44`, one job each,
+  on tree b6a097564b9a (the tree of arms A and B: A = all on, B = all off).
+- Job 177 (queued as the landing run `land`, v1nm025.t on dc9000fec710) was given to arm ox:
+  `tt-project/t1143/label.v1nm025.t` (4 lines: label, plan, optional plan, commit b6a097564b9a; run1143.sh takes a
+  commit on line 4 now). `land.state` -> `land.state.given-to-ox`; `ox.state` = `ox.1 job 177`.
+- Sequencer t1143-seq2 stopped (`ttp detach --stop`); new one: **t1143-seq3** (run 4182, rc
+  state/runs/4182/t1143-seq3.rc, path also in tt-project/t1143/seq.rcpath, which wait1143.sh reads), order
+  tt-project/t1143/order-split2.txt: ox (job 177), og (job 189), of, oq, then `tl` (the default-path run of the fix,
+  v1nm025.t on tree copy dc9000fec710, kernel cache jit-tip is cold: its first job may keep no clip), then `e2`
+  (h3.d = arm E). seq1143.sh no longer waits for an adopted job to end before it starts the next line.
+- Receipts refiled on o426 at 07:40 PST: milestones mystic-full-pair and mystic-full-pair-0600 (corrected text);
+  progress at 07:40 PST (next due by about 09:40 PST).
+- Root commit of the drivers: 6b857107139f (tp-commit).
+
+### Next step on wake
+1. Read each split arm when its chain ended (`<arm>.done`, `<arm>.results`; clips exported by the chain into
+   /home/smarton/fasth3/private/full-steps/clips/v1nm025-{alley-10-f49,ex4s-10-f49}-<arm>-s{6,44}.mp4):
+   `fasth3-cpu python -I tt-project/t1143/post1143.py --measure` / `--pair` against arm A (`a`) and arm B (`d`),
+   look at the woman's face at frame 218 and the hedgehog sharpness share (A 0.65-0.78, B 0.74-0.84). The arm that
+   comes out like B names the default that does it. `ttp notify` the minute each is read, clip paths first; device
+   seconds of the arm from its job log (step_s) give the cost of that switch alone: send it to the user and sulphur.
+2. Give the split result to the new pairs task by `ttp note` (the worst low-step pair's split is that task's).
+3. Landing: when `tl` has kept its clips and they match arm B's reading, push 09d9d8753dce if origin/ltx-rt is still
+   07d96d4d2f21 (else rebase, rerun models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py and
+   `ttp checks --target origin/ltx-rt`), `ttp push --detach`, `ttp note "landed: ..."`, note to sulphur.
+4. Arm E, RULE.txt line 5 against it, TABLE.txt, page, conclusion, final `ttp obligation receipt o426`.
+   6 s step-cache pairs: not started. Disk: delete regenerable files of finished builds in
+   /home/smarton/fasth3/data/t1143 (look first, literal paths).
