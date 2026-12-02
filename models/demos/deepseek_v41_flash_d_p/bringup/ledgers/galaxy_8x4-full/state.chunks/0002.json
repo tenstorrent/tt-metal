@@ -77,7 +77,7 @@
   },
   "attempt": 1,
   "attempts": 0,
-  "duration_s": 3.5,
+  "duration_s": 4.0,
   "history": [
    {
     "reused": [
@@ -91,12 +91,41 @@
     "s": 3.5,
     "status": "PASS",
     "t": "2026-12-02T05:53:53"
+   },
+   {
+    "status": "STOPPED",
+    "t": "2026-12-02T05:54:04"
+   },
+   {
+    "attempt": 1,
+    "from": "STOPPED",
+    "role": "perf",
+    "status": "RESUMED",
+    "t": "2026-12-02T05:56:41"
+   },
+   {
+    "reused": [
+     "CL.1#test_determinism",
+     "CL.1#test_tree_imports",
+     "CL.1#test_cl1_layer_identity",
+     "CL.1#test_cross_branch",
+     "CL.1#test_packed_fast_tier",
+     "CL.1#test_no_rebuild"
+    ],
+    "s": 4.0,
+    "status": "PASS",
+    "t": "2026-12-02T06:01:58"
    }
   ],
-  "last_run": "2026-12-02T05:53:49",
+  "last_run": "2026-12-02T06:01:55",
   "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/CL.1.log",
   "rc": 0,
   "reason": [],
+  "review": [
+   "changed files outside the allowed paths (revert them): ['ttnn/sources.cmake']",
+   "settings: ttnn/ttnn/bringup/flat_routed_expert_ttnn/persist_l1.py:21: a fork reads the environment; take it as an op argument (or mark a pure diagnostic knob `diagnostic` on that line)",
+   "settings: ttnn/ttnn/bringup/flat_routed_expert_ttnn/persist_l1.py:26: a fork reads the environment; take it as an op argument (or mark a pure diagnostic knob `diagnostic` on that line)"
+  ],
   "role": "perf",
   "stamp": {
    "reused": [
@@ -108,15 +137,15 @@
     "CL.1#test_no_rebuild"
    ],
    "units": {
-    "CL.1#test_cl1_layer_identity": "7aceac3ecd961ab1",
-    "CL.1#test_cross_branch": "ddc618125bc72dcc",
-    "CL.1#test_determinism": "cd7bb943f5dc37da",
-    "CL.1#test_no_rebuild": "3b3f76d099b36907",
-    "CL.1#test_packed_fast_tier": "112ab32e5d140e95",
-    "CL.1#test_tree_imports": "de94e7eba4333a34"
+    "CL.1#test_cl1_layer_identity": "9271663d49ba6b8f",
+    "CL.1#test_cross_branch": "ca1665049f13b1df",
+    "CL.1#test_determinism": "71db12588c398508",
+    "CL.1#test_no_rebuild": "1585485bd56281d8",
+    "CL.1#test_packed_fast_tier": "919205e1d7c626e0",
+    "CL.1#test_tree_imports": "3a086caa7affe438"
    }
   },
-  "started": "2026-12-02T05:53:45",
+  "started": "2026-12-02T06:01:50",
   "status": "PASS",
   "units": {
    "CL.1#test_cl1_layer_identity": "PASS",
