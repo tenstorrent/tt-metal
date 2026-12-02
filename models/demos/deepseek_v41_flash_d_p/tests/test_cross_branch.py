@@ -29,6 +29,20 @@ Entries (insertion order = comparison order):
                         kv_contract serves), the chunk's rows [start / r, end / r)
     Lxx.engram_tail     every engram layer's tail after the chunk (not served; the host state the next chunk hashes with)
 
+CROSS_SKIP=decode (CV.1, OWNER 2026-12-02: DECODER_SKIP=decode bit-checked; default off = the workload above): the
+loaded model is run as DECODER_SKIP=decode (use_decoder_skip; put back after) and the workload is two chunks the serving
+runtime hands under decode (every chunk not-last: layers 0-19 in full, layer 20 its KV / index head, 21-39 never), each on
+a fresh state with the same golden prefix [0, PREFIX):
+    cap      [PREFIX, PREFIX + BRINGUP_CHUNK), actual end PREFIX + BRINGUP_CHUNK - CAP_SHORT (40 rows short: decode's
+             cap = end // KV_BLOCK_SIZE x KV_BLOCK_SIZE < end, so the 0_window_kv snapshot stops at the cap); the ids
+             past the end are the golden's own (the harness has no pad id; an identity check, not an accuracy check)
+    replay   [PREFIX - 128, PREFIX - 128 + BRINGUP_CHUNK), global_write_start PREFIX (a prefix hit: DeepSeek's Encoder SWA
+             Bounded Replay of 128 rows: every window truncated at the start, no history row below PREFIX written);
+             engram tails from the ids before the chunk's start
+Entries are prefixed cap. / replay.: layer_Lxx of every layer that returns a tensor (0-19), and every served record
+(layers 0-19's window snapshot, layer 20's untouched, every compressed config, the engram tails); no final_hidden
+(no layer computes the chunk's last rows).
+
 Record: /scratch/$USER/bringup/deepseek_v41_flash_d_p/cross_branch/<CROSS_LABEL>.json (branch, HEAD, chunk, prefix,
 golden, env, settings, entries). The workload runs twice in the one process (fresh state each time):
 cross_branch_repeat_mismatch_<chunk> = entries whose two hashes differ (== 0 gates). cross_branch_compared_<chunk> =
@@ -59,8 +73,15 @@ from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
 
 S = spec()
 BATCH_SHARED = True  # FIX.29: takes the model of a bring-up batch process (core/batch.shareable)
-BATCH_ITEM_VARS = ("CROSS_LABEL", "CROSS_REF_LABEL", "CROSS_RUNG")  # (per run: the model does not read them)
+BATCH_ITEM_VARS = (
+    "CROSS_LABEL",
+    "CROSS_REF_LABEL",
+    "CROSS_RUNG",
+    "CROSS_SKIP",
+)  # (per run: the model does not read them)
 REPO = Path(__file__).resolve().parents[4]
+CAP_SHORT = 40  # CROSS_SKIP=decode, the cap chunk: actual end this many rows before the chunk's end (cap < end)
+REPLAY = 128  # CROSS_SKIP=decode, the replay chunk: rows of encoder replay before global_write_start
 
 
 def _golden_prefix(g: Golden, layers: list[int], prefix: int) -> tuple[dict, int]:
@@ -123,6 +144,47 @@ def run_once(model, layers, tokens, chunk: int, prefix: int, pre: dict) -> dict:
     return entries
 
 
+def _skipped(h) -> bool:
+    """The model's Skipped marker (DECODER_SKIP: a layer that hands no tensor on); by name, no model import."""
+    return type(h).__name__ == "Skipped"
+
+
+def run_decode(model, layers, tokens, chunk: int, prefix: int, pre: dict) -> dict:
+    """CROSS_SKIP=decode's workload (module docstring) on fresh states -> {entry: sha record}."""
+    entries = {}
+    work = (
+        ("cap", prefix, prefix, prefix + chunk - CAP_SHORT),
+        ("replay", prefix - REPLAY, prefix, prefix - REPLAY + chunk),
+    )
+    for tag, start, wstart, end in work:
+        serv = {}
+        state = model.new_state(prefix + chunk)
+        try:
+            for i in layers:
+                state.load_prefix(i, pre[i], prefix)
+            if hasattr(state, "load_tokens"):
+                state.load_tokens(tokens[:start])
+            ids = tokens[start : start + chunk]
+            model.begin_chunk(ids, start, last=False, write_start=wstart)
+            h = model.embed(ids)
+            for i in layers:
+                h2 = model.layer(i, h, start, state, end)
+                model.free(h)
+                h = h2
+                if not _skipped(h):
+                    entries[f"{tag}.layer_L{i:02d}"] = X.sha(model.to_host(h))
+            model.free(h)
+            model.sync()
+            for i in layers:
+                for name, t in _served(state, i, start, end).items():
+                    serv[f"{tag}.L{i:02d}.{name}"] = X.sha(t)
+            model.sync()
+        finally:
+            _free(state)
+        entries.update(serv)
+    return entries
+
+
 @mesh_parametrize(timeout_s=2 * 3600)
 def test_cross_branch(mesh_device):
     layers = S.layers()
@@ -137,6 +199,8 @@ def test_cross_branch(mesh_device):
     assert set(layers) <= set(g.layers), f"golden {g.dir} lacks layers {sorted(set(layers) - set(g.layers))}"
     label = os.environ.get("CROSS_LABEL") or f"{X.git_info(REPO)['branch'].replace('/', '_')}_{chunk}"
     ref_label = os.environ.get("CROSS_REF_LABEL", "").strip()
+    mode = os.environ.get("CROSS_SKIP", "off").strip() or "off"
+    assert mode in ("off", "decode"), f"CROSS_SKIP={mode}: off or decode"
 
     model = batch.device_model(S, mesh_device, layers, lm_head=False)
     assert getattr(model, "max_seq", prefix + chunk) >= prefix + chunk, (model.max_seq, prefix + chunk)
@@ -146,16 +210,19 @@ def test_cross_branch(mesh_device):
         f"CROSS: golden {g.dir}, prefix {prefix}, window stand-in from the snapshot at {snap_at} ({time.time() - t0:.1f}s)"
     )
     loaded_skip = getattr(model, "skip_mode", "off")
-    if loaded_skip != "off":
-        model.use_decoder_skip("off")
+    if loaded_skip != mode:
+        model.use_decoder_skip(mode)
     try:
         runs = []
         for k in range(2):
             t0 = time.time()
-            runs.append(run_once(model, layers, tokens, chunk, prefix, pre))
+            if mode == "decode":
+                runs.append(run_decode(model, layers, tokens, chunk, prefix, pre))
+            else:
+                runs.append(run_once(model, layers, tokens, chunk, prefix, pre))
             print(f"CROSS: run {k}: {len(runs[-1])} entries, {time.time() - t0:.1f}s", flush=True)
     finally:
-        if loaded_skip != "off":
+        if loaded_skip != mode:
             model.use_decoder_skip(loaded_skip)
     a, b = runs
     rep = X.diff(a, b)
@@ -176,6 +243,7 @@ def test_cross_branch(mesh_device):
         "mesh": list(tuple(mesh_device.shape)),
         "golden": {"dir": str(g.dir), "rung": rung, "hash": g.pinned_hash(), "window_snapshot_at": snap_at},
         "decoder_skip_loaded": loaded_skip,
+        "skip": mode,
         "env": X.run_env(),
         "settings": {k: str(v) for k, v in settings.all().items()},
         "repeat_mismatch": rep,
@@ -184,7 +252,7 @@ def test_cross_branch(mesh_device):
     }
     out = X.write(label, record)
     print(
-        f"CROSS: record {out} ({len(a)} entries; {info['branch']} {info['head'][:12]}, chunk {chunk}, prefix {prefix})"
+        f"CROSS: record {out} ({len(a)} entries; {info['branch']} {info['head'][:12]}, chunk {chunk}, prefix {prefix}, CROSS_SKIP {mode})"
     )
 
     if ref_label:
@@ -198,6 +266,7 @@ def test_cross_branch(mesh_device):
             f"differing {c['differing'][:12]}; only here {c['only_here'][:6]}; only in the reference {c['only_ref'][:6]}"
         )
         assert ref.get("chunk") == chunk and ref.get("prefix") == prefix, "the reference ran another workload"
+        assert ref.get("skip", "off") == mode, f"the reference ran CROSS_SKIP={ref.get('skip', 'off')}, this {mode}"
     else:
         metrics.record(f"cross_branch_compared_{chunk}", len(a))
     assert not rep, f"not deterministic: {len(rep)} entries differ between two runs (first {rep[0]})"

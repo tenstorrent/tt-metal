@@ -1929,3 +1929,39 @@
 - Gate `FIX.47 --check`: PASS (1268 s, 1 device open, 1 model load). Walls (tok/s, steady) after vs IX.2: 4x2k 131k
   79380 / 80789, 1M 67148 / 67647; 8x1k 131k 76920 / 75572, 1M 62919 / 63113; 4x1792s 131k 81351 / 80630, 1M 65799 /
   66494: within noise, as IX.2's A/B said. no_rebuild 1, builds after warm-up 0, determinism 0.
+
+## CV.1 (perf role, measurement only, OWNER 2026-12-02): convergence check before model_bringup is reset to this branch
+- Expected saving per chunk (perf_guide): none, device 0 ms and host 0 ms: no model change (the brief: measurement and
+  tests only; a single-path difference is reported with its code site, not fixed). No switch: nothing to keep selectable.
+- Needs the full 40-layer model (the records hash every layer and every served record; the ladder is the deployment's
+  5120 serving shape); one load a chunk size a branch: BT 8192 on the resident's held 8192 model, BT 5120 one load for
+  the records + walls + gate units, MB one 5120 and one 8192 process in the worktree.
+- Done (results/CV.1_report.md):
+  - Records: tests/test_cross_branch.py got CROSS_SKIP=decode. It runs two chunks under decode, every chunk not-last:
+    - a cap chunk: actual end 40 rows short, so the snapshot stops at decode's cap;
+    - a 128-row encoder-replay chunk with global_write_start = PREFIX (a prefix hit).
+    It records layers 0-19 and every served record, 140 entries. The default workload is unchanged.
+  - tests/test_cv1_records.py (CPU): BT vs MB over bt_cv1_{5120,8192}{,_decode}. 0 of 462 entries differ, repeats 0.
+    mb_cv1_8192 = mb_p9_8192 and mb_cv1_5120 = mb_cl1_5120 (the worktree reproduces MB).
+  - Ladder 5120 BT vs MB: device -1.07 .. +0.46 ms at every rung, steady and resumed; walls within noise.
+  - 524k serving wall over 60 runs a branch (tests/perf/test_cv1_serving_wall.py): BT 71.2 / p90 74.2, MB 71.5 /
+    73.7, 5 outliers each. The outliers are host stalls in engram-layer calls or the runtime's Python, the device
+    waiting (DS41-457).
+  - Gate `CV.1 --check`: PASS (no_rebuild cold 0 builds, determinism 0).
+- How MB ran:
+  - Worktree /scratch/$USER/cv1/tt-metal (git worktree add on dnijemcevic/model_bringup; `git -c
+    protocol.file.allow=always submodule update --init --recursive`; build_metal.sh -c ~25 min). Removed at the end.
+  - Runs: wrapper /scratch/$USER/cv1/mb_run.sh. It sets BRINGUP_BATCH_CMD and runs tests/test_batch.py, so several
+    `&&` runs with per-run env share one load. Yield the resident first.
+  - Gotcha: without TT_METAL_CACHE the worktree's JIT kernels go into this checkout's built/tt-metal-cache<N> (8 GB).
+    Its suffix differs from this checkout's, so they stay separate (records identical); delete it after.
+- Gotchas:
+  - A resident left "yielded" by a gate refuses `submit` ("not running (yielded); start it first"): `resident start`
+    first.
+  - A 5120 batch with test_skip_positions + test_cross_branch shares one load only with BRINGUP_RUN_LAYERS=all.
+    skip_positions loads 0-20 otherwise and cross_branch needs all 40 (F269 fresh process).
+- Per-chunk values touched: none (test-only; the records drive begin_chunk(last=False, write_start=g) and layer(..,
+  end) through the model's existing API).
+- OV-3: nothing padded or inflated (measurement only).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate CV.1 --spec $BRINGUP_SPEC --check`. The records
+  and serving wall commands are in the report, section 6.

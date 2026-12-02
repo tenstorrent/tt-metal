@@ -1,0 +1,59 @@
+{
+ "used": [
+  {
+   "id": "DS41-243",
+   "how": "every test (records, serving wall) loads through the model's one load path and shares the batch model (BATCH_SHARED), so each branch needed one load per chunk size",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-408",
+   "how": "ran test_skip_positions first in each 5120 batch so the load took the deployment capacity (1044480) that the later runs then reused",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "K-83",
+   "how": "judged the 524k scatter on 60-run medians and p90 plus a host enqueue / device tail split, not on profiler busy time",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "test_cross_branch forced DECODER_SKIP=off, so no record covered decode / replay / cap until CV.1 added CROSS_SKIP=decode",
+  "a resident left yielded by a gate refuses submit until `resident start`",
+  "serving-wall outliers are host stalls at the engram layers on both branches (now DS41-457)",
+  "tests/perf/test_mb4_history_probe.py imports tests.ladder_common, which does not exist on model_bringup_batching"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "measurement and tests only; nothing padded, duplicated or inflated"
+  }
+ ],
+ "cited_only": [
+  "DS41-457"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "CV.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-02T13:49:14",
+  "head": "1f31160c342",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/CV.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/CV.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/CV.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_cv1_serving_wall.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_cv1_records.py"
+  ]
+ }
+}
