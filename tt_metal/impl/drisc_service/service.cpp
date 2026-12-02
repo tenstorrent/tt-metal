@@ -553,7 +553,10 @@ uint32_t SeatClientImpl::done_count() const {
 }
 
 void SeatClientImpl::drain(std::chrono::milliseconds timeout) const {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    drain_until(std::chrono::steady_clock::now() + timeout);
+}
+
+void SeatClientImpl::drain_until(std::chrono::steady_clock::time_point deadline) const {
     while (in_flight() > 0) {
         TT_FATAL(
             std::chrono::steady_clock::now() < deadline,
@@ -657,9 +660,7 @@ Client::~Client() = default;
 void Client::drain(std::chrono::milliseconds timeout) const {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     for (const auto& seat : seats_) {
-        const auto left =
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-        seat->drain(std::max(left, std::chrono::milliseconds(0)));
+        seat->impl_->drain_until(deadline);
     }
 }
 
