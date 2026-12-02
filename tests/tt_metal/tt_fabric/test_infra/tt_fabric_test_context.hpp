@@ -144,8 +144,11 @@ public:
 
     void launch_programs() { fixture_->run_programs(); }
 
-    // Call between launch_programs and wait_for_programs: the host issues the test's host RDMA requests while the
-    // kernels run.
+    // Host RDMA traffic (source: host_rdma). Both do nothing for a test without any.
+    // - start_host_traffic_services: call before launch_programs, with the programs compiled.
+    // - drive_host_traffic: call between launch_programs and wait_for_programs. The host issues the requests while
+    //   the kernels run, and returns once every request has completed.
+    void start_host_traffic_services() { host_rdma_driver_.start_services(fixture_->get_mesh_device()); }
     void drive_host_traffic() { host_rdma_driver_.drive(); }
 
     void wait_for_programs() { fixture_->wait_for_programs(); }
@@ -254,6 +257,10 @@ private:
     LatencyResultsManager::LatencyWorkerLocation get_latency_receiver_location();
 
     void add_traffic_config(const TestTrafficConfig& traffic_config);
+    void add_host_rdma_traffic_config(
+        const TestTrafficConfig& traffic_config,
+        const FabricNodeId& dst_node_id,
+        tt::tt_fabric::fabric_tests::TestTrafficReceiverConfig receiver_config);
 
     void initialize_memory_maps();
 

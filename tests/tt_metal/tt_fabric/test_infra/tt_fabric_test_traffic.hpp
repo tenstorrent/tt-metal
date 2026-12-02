@@ -298,6 +298,7 @@ struct TestTrafficConfig {
     std::optional<tt::tt_metal::NOC> noc_id;
     uint8_t vc_id = 0;  // VC selection: 0=VC0 (default), 2=VC2
     bool use_vc2() const { return vc_id == 2; }
+    bool host_rdma = false;  // The host issues this traffic through the host_rdma service (source: host_rdma)
 
     // Credit info (copied from pattern if populated by allocator)
     std::optional<SenderCreditInfo> sender_credit_info;
@@ -305,6 +306,23 @@ struct TestTrafficConfig {
 
     // TODO: add later
     // mode - BW, latency etc
+};
+
+// One host RDMA flow as its stimulus core runs it: `num_requests` payloads of `request_bytes`, the first seeded with
+// `seed`.
+struct TestStimulusFlowConfig {
+    uint32_t num_requests = 0;
+    uint32_t seed = 0;
+    uint32_t request_bytes = 0;
+};
+
+// Where a stimulus flow lives in its core's L1: the ring its payloads are generated in, and the two pointer words
+// (see STIMULUS_FLOW_ARG_WORDS in kernels/tt_fabric_test_pattern.hpp).
+struct StimulusFlowLayout {
+    uint32_t ring_base = 0;
+    uint32_t ring_bytes = 0;
+    uint32_t wrptr_addr = 0;
+    uint32_t rdptr_addr = 0;
 };
 
 struct ReceiverCreditInfo {

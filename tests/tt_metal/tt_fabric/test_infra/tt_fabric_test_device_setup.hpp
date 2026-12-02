@@ -30,6 +30,8 @@
 const std::string default_sender_kernel_src = "tests/tt_metal/tt_fabric/test_infra/kernels/tt_fabric_test_sender.cpp";
 const std::string default_receiver_kernel_src =
     "tests/tt_metal/tt_fabric/test_infra/kernels/tt_fabric_test_receiver.cpp";
+const std::string default_stimulus_kernel_src =
+    "tests/tt_metal/tt_fabric/test_infra/kernels/tt_fabric_test_rdma_stimulus.cpp";
 const std::string default_sync_kernel_src = "tests/tt_metal/tt_fabric/test_infra/kernels/tt_fabric_test_sync.cpp";
 const std::string default_mux_kernel_src = "tt_metal/fabric/impl/kernels/tt_fabric_mux.cpp";
 const std::string default_payload_gen_kernel_src =
@@ -78,7 +80,7 @@ struct ConnectionKeyHash {
 };
 
 // Worker type enum - defines different types of cores that can use fabric connections
-enum class TestWorkerType : uint8_t { SENDER, RECEIVER, SYNC, MUX };
+enum class TestWorkerType : uint8_t { SENDER, RECEIVER, SYNC, MUX, STIMULUS };
 
 struct Connection {
     // Peer used to build this connection's runtime arguments.
@@ -278,6 +280,21 @@ public:
     std::vector<std::pair<TestTrafficReceiverConfig, std::optional<ConnectionKey>>> configs_;
 };
 
+// Source side of host RDMA flows: generates their payloads on a sender core, which the host has the host_rdma service
+// send. It has no fabric connection of its own.
+struct TestStimulus : TestWorker {
+public:
+    // Payload bytes a flow's ring is sized toward; a ring holds at least one request.
+    static constexpr uint32_t RING_TARGET_BYTES = 0x10000;
+
+    TestStimulus(
+        tt::tt_metal::CoreCoord logical_core, TestDevice* test_device_ptr, std::optional<std::string_view> kernel_src);
+    StimulusFlowLayout add_flow(const TestStimulusFlowConfig& config);
+    bool validate_results(std::vector<uint32_t>& data) const override;
+
+    std::vector<std::pair<TestStimulusFlowConfig, StimulusFlowLayout>> flows_;
+};
+
 struct TestSync : TestWorker {
 public:
     TestSync(
@@ -308,6 +325,7 @@ struct TestDevice {
     friend struct TestReceiver;
     friend struct TestSync;
     friend struct TestMux;
+    friend struct TestStimulus;
 
 public:
     TestDevice(
@@ -322,6 +340,8 @@ public:
     void add_sender_traffic_config(tt::tt_metal::CoreCoord logical_core, TestTrafficSenderConfig config);
     void add_sender_sync_config(tt::tt_metal::CoreCoord logical_core, TestTrafficSyncConfig sync_config);
     void add_receiver_traffic_config(tt::tt_metal::CoreCoord logical_core, const TestTrafficReceiverConfig& config);
+    // Adds a host RDMA flow's source side to the stimulus kernel on `logical_core`, a sender core no device sender uses.
+    StimulusFlowLayout add_stimulus_flow(tt::tt_metal::CoreCoord logical_core, const TestStimulusFlowConfig& config);
     void add_mux_worker_config(
         tt::tt_metal::CoreCoord logical_core,
         FabricMuxConfig* config,
@@ -370,8 +390,10 @@ public:
     struct ValidationReadOps {
         TestFixture::ReadBufferOperation sender_op;
         TestFixture::ReadBufferOperation receiver_op;
+        TestFixture::ReadBufferOperation stimulus_op;
         bool has_senders = false;
         bool has_receivers = false;
+        bool has_stimuli = false;
     };
 
     // New split validation methods for non-blocking operation
@@ -399,6 +421,7 @@ public:
     // Method to access sender and receiver configurations for traffic analysis
     const std::unordered_map<tt::tt_metal::CoreCoord, TestSender>& get_senders() const { return senders_; }
     const std::unordered_map<tt::tt_metal::CoreCoord, TestReceiver>& get_receivers() const { return receivers_; }
+    const std::unordered_map<tt::tt_metal::CoreCoord, TestStimulus>& get_stimuli() const { return stimuli_; }
 
     std::unordered_map<RoutingDirection, std::set<uint32_t>> get_used_fabric_connections() const {
         return connection_manager_.get_used_fabric_links();
@@ -507,6 +530,7 @@ private:
         uint32_t address,
         const std::vector<std::pair<uint8_t, tt::DataFormat>>& cbs);
     void create_receiver_kernels();
+    void create_stimulus_kernels();
     void validate_sender_results() const;
     void validate_receiver_results() const;
     void create_sync_kernel();
@@ -534,6 +558,7 @@ private:
 
     std::unordered_map<tt::tt_metal::CoreCoord, TestSender> senders_;
     std::unordered_map<tt::tt_metal::CoreCoord, TestReceiver> receivers_;
+    std::unordered_map<tt::tt_metal::CoreCoord, TestStimulus> stimuli_;   // Host RDMA sources (sender cores)
     std::unordered_map<tt::tt_metal::CoreCoord, TestSync> sync_workers_;  // Separate sync cores
     std::unordered_map<tt::tt_metal::CoreCoord, TestMux> muxes_;          // Mux workers
 
