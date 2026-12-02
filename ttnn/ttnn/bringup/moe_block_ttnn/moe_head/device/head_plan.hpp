@@ -38,6 +38,10 @@ inline constexpr uint32_t kHeadPayload = 8256;
 // DM RISCs) over MaxDMProcessorsPerCoreType RISCs (tt_metal/hw/inc/internal/tt-1xx/blackhole/dev_mem_map.h,
 // fabric/hw/inc/packet_header_pool.h HEADER_GROUP_SIZE_PER_RISC) - 8 on Wormhole
 inline constexpr uint32_t kPacketHeadersPerRisc = 12;
+// 1D: the most routing-exchange relay slots a chip (a parity) - router_fabric_sends.hpp routing_exchange_relay's bound
+inline constexpr uint32_t kMaxRelaySlotsPerParity = 64;
+// 1D: the relay slots' arrival flags in the watcher's "yhello" words, past the hello's 64 B (16 B a slot, 2 parities)
+inline constexpr uint32_t kRelayFlagsOffset = 64;
 
 // What the head computes, a chip.
 struct HeadShape {
@@ -58,6 +62,10 @@ struct HeadShape {
     // the fabric's first hop between every pair of chips (MoEBlockResources::first_hops: FirstHops.dirs, [src N + dst]
     // in the block's chip order): the routing exchange's ports follow it
     std::vector<uint8_t> first_hops;
+    // 1D fabric (FABRIC_1D / FABRIC_1D_RING): every head send travels one axis by hops; the routing exchange's
+    // off-axis packets go X first into a relay slot on the turn chip's watcher, whose Y sender forwards them
+    // (P1D_HEAD_DESIGN.md). false: a 2D fabric, the fabric routes every packet (today's)
+    bool fabric_1d = false;
     uint32_t payload = kHeadPayload;  // the fabric's packet payload bytes
     uint32_t accumulators = 16;       // the combine's accumulators
     WeightDtype w_dtype = WeightDtype::Bf8;

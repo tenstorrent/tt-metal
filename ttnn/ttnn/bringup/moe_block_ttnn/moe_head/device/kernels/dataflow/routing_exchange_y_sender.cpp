@@ -35,6 +35,8 @@ struct RoutingExchangeYSenderArgs {
     uint32_t y_neighbour_chip_id, y_neighbour_mesh_id;
     size_t fabric_connection_arg;  // where build_from_args reads the connection's args (runtime args)
     uint32_t hellos_expected;
+    // then (1D, with remote destinations): the relay block - the Y leg of the packets turning on this chip
+    RoutingExchangeRelayArgs relay;
 };
 
 FORCE_INLINE RoutingExchangeYSenderArgs read_routing_exchange_y_sender_args() {
@@ -51,6 +53,9 @@ FORCE_INLINE RoutingExchangeYSenderArgs read_routing_exchange_y_sender_args() {
         args.fabric_connection_arg = moe_block_args::kEnabled ? 0 : arg_index;
         arg_index += 3;
         args.hellos_expected = moe_block_args::arg(arg_index++);
+        if constexpr (routing_exchange_params::fabric_1d) {
+            args.relay = read_routing_exchange_relay_args(arg_index);
+        }
     }
     return args;
 }
@@ -68,8 +73,12 @@ void process_row_block(uint32_t block, const RoutingExchangeYSenderArgs& args) {
         connection.open();
         // measurement only: "started" to the Y neighbour's watcher; the neighbour's landing here is stamped when seen
         // (between the sends' polls, never waited on before they are done) - the rows' launch skew
-        (void)fabric_set_unicast_route(
-            header, static_cast<uint16_t>(args.y_neighbour_chip_id), static_cast<uint16_t>(args.y_neighbour_mesh_id));
+        // (1D: the neighbour's chip id field is 1, the hop)
+        moe_head_route::route(
+            header,
+            static_cast<uint16_t>(args.y_neighbour_chip_id),
+            static_cast<uint16_t>(args.y_neighbour_mesh_id),
+            args.y_neighbour_chip_id);
         header->to_noc_unicast_atomic_inc(
             NocUnicastAtomicIncCommandHeader{get_noc_addr(my_x[0], my_y[0], args.hello_address), 1, true});
         connection.wait_for_empty_write_slot();
@@ -94,6 +103,8 @@ void process_row_block(uint32_t block, const RoutingExchangeYSenderArgs& args) {
             noc_async_atomic_barrier();
         }
         routing_exchange.poll(connection, header, true, ROUTING_EXCHANGE_MY_CHIP);
+        // (1D: then the packets turning here toward my direction, as they land)
+        routing_exchange_relay(connection, header, args.routing_exchange, args.relay, routing_exchange.parity);
         connection.close();
     } else {
         struct NoConnection {

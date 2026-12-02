@@ -210,6 +210,26 @@ std::map<uint32_t, XDirection> HeadModel::x_directions(const Coord& chip_coord) 
 // the gather's X port that way (link destination_chip % gather_links). The packet goes in one fabric send, the fabric
 // routing every hop to destination_chip (head_sizing.cpp routing_paths: the same).
 SendKey HeadModel::sender(uint32_t source_chip, uint32_t destination_chip) const {
+    if (fabric_1d()) {  // (1D: the same column - its Y sender; else the X port toward the destination's column, whose
+                        // packet goes to the turn chip of my row in that column - X first)
+        const uint32_t source_row = source_chip / mesh_columns, source_column = source_chip % mesh_columns,
+                       destination_row = destination_chip / mesh_columns,
+                       destination_column = destination_chip % mesh_columns;
+        if (source_column == destination_column) {
+            return y_key_toward(source_row, destination_row);
+        }
+        const XDirection direction = direction_toward(source_column, destination_column);
+        const auto port_directions = x_directions(Coord{source_row, source_column});
+        const uint32_t code = direction == XDirection::Forward ? 0 : 1;
+        TT_FATAL(
+            port_directions.count(code) && port_directions.at(code) == direction,
+            "moe_head (1D): chip ({}, {}): no X port toward {}",
+            source_row,
+            source_column,
+            destination_chip);
+        return SendKey::x(
+            direction, (destination_chip % routing_links) < gather_links ? destination_chip % routing_links : 0);
+    }
     const auto& first_hops = config.shape.first_hops;
     TT_FATAL(
         first_hops.size() == size_t(num_chips) * num_chips,
@@ -476,7 +496,12 @@ std::shared_ptr<const HeadModel> make_head_model(
         }
     }
     // (the ring's far side: the way the fabric's routing sends a packet: the ties ring_direction reads)
-    if (model.ring && tp_size % 2 == 0) {
+    if (model.ring && tp_size % 2 == 0 && model.fabric_1d()) {
+        // (1D: no fabric routing to ask - the head picks the connection: a tie goes Forward, Plan1D's "tie +")
+        for (uint32_t from = 0; from < tp_size; ++from) {
+            model.ties.emplace(std::make_pair(from, u32((from + tp_size / 2) % tp_size)), XDirection::Forward);
+        }
+    } else if (model.ring && tp_size % 2 == 0) {
         for (const auto& [coord, gather_chip] : model.chips) {
             const auto next_direction = tt::tt_fabric::get_eth_forwarding_direction(
                 model.node(coord), model.node(*gather_chip.gather_ring.next));
@@ -639,12 +664,56 @@ std::shared_ptr<const HeadModel> make_head_model(
                 std::max<uint32_t>(key.y ? model.max_y_packets : model.max_x_packets, u32(targets.size()));
         }
     }
+    if (model.fabric_1d()) {
+        // (1D relays: turn chip t = (r, c) forwards source (r, c') -> destination (r', c), c' != c, r' != r, on its Y
+        // sender toward r'; slots by destination row, then source column)
+        for (const auto& [coord, _] : model.chips) {
+            const uint32_t turn = coord.first * model.mesh_columns + coord.second;
+            auto& chip_relays = model.relays[turn];
+            for (uint32_t row = 0; row < model.mesh_rows; ++row) {
+                if (row == coord.first) {
+                    continue;
+                }
+                const SendKey key = model.y_key_toward(coord.first, row);
+                TT_FATAL(
+                    model.serves.at(turn).count(key),
+                    "moe_head (1D): chip ({}, {}) relays toward row {} without a Y sender that way",
+                    coord.first,
+                    coord.second,
+                    row);
+                for (uint32_t column = 0; column < model.mesh_columns; ++column) {
+                    if (column != coord.second) {
+                        chip_relays[key].push_back(HeadModel::RelaySlot{
+                            coord.first * model.mesh_columns + column,
+                            row * model.mesh_columns + coord.second,
+                            model.y_hops(coord.first, row, key)});
+                    }
+                }
+            }
+            uint32_t total = 0;
+            for (const auto& [key, slots] : chip_relays) {
+                total += u32(slots.size());
+            }
+            model.relay_slots_per_parity = std::max(model.relay_slots_per_parity, total);
+        }
+        TT_FATAL(
+            model.relay_slots_per_parity <= kMaxRelaySlotsPerParity,
+            "moe_head (1D): {} relay slots a chip > {}",
+            model.relay_slots_per_parity,
+            kMaxRelaySlotsPerParity);
+        model.relay_offset = align_to_64(2 * int64_t(model.max_y_packets) * model.routing_slot_capacity_bytes);
+    }
     model.port_routing_offset = align_to_64(model.logits_partials_bytes);
     // (the arena grows to the ports' logits partials + routing buffers, and to the watcher's Y buffers, up to its cap -
     // head_plan's cores_check)
+    // (1D: the watcher's relay landing past its Y buffers: 2 parities of relay_slots_per_parity slots)
+    const int64_t watcher_bytes =
+        model.fabric_1d()
+            ? model.relay_offset + 2 * int64_t(model.relay_slots_per_parity) * model.routing_slot_capacity_bytes
+            : 2 * int64_t(model.max_y_packets) * model.routing_slot_capacity_bytes;
     for (const int64_t grown :
          {model.port_routing_offset + int64_t(model.max_x_packets) * model.routing_slot_capacity_bytes,
-          2 * int64_t(model.max_y_packets) * model.routing_slot_capacity_bytes}) {
+          watcher_bytes}) {
         if (model.arena_bytes < grown && grown <= sizing.args.arena_max) {
             model.arena_bytes = align_to_64(grown);
         }
@@ -670,8 +739,11 @@ std::shared_ptr<const HeadModel> make_head_model(
         model.x_gather_cb_offset,
         model.arena_bytes);
     TT_FATAL(
-        2 * int64_t(model.max_y_packets) * model.routing_slot_capacity_bytes <= model.arena_bytes,
-        "moe_head: the watcher core: no L1 for the Y buffers");
+        watcher_bytes <= model.arena_bytes,
+        "moe_head: the watcher core: no L1 for the Y buffers{} ({} B, the arena's {})",
+        model.fabric_1d() ? " and the 1D relay slots" : "",
+        watcher_bytes,
+        model.arena_bytes);
     // (the kernels' args blocks past every region: arena_cap_of kept kHeadArgsBytes free above the cap)
     model.args_offset = align_to_64(model.arena_bytes);
     return model_pointer;
@@ -708,7 +780,8 @@ std::vector<HeadWordsSpec> head_words(const HeadModel& model) {
         {"ra_p", cells(model.planner_cores), kFlagWords * 9},
         {"ra_s", cells(ports_and_watcher), kFlagWords * 4},
         // (the Y hello word: one flag, 64 B taken)
-        {"yhello", cells({model.watcher}), 16},
+        // (1D: + the relay slots' arrival flags past its 64 B - router_fabric_sends.hpp routing_exchange_relay_flag)
+        {"yhello", cells({model.watcher}), 16 + (model.fabric_1d() ? model.relay_flag_words() : 0)},
     };
     // (the matmul cores' phase words: kRouterXReadyFlag .. kLiveChunksFlag, head_program_common.hpp)
     out.push_back({"ewords", model.engine_cores(), kEngineWordsBytes / 4});

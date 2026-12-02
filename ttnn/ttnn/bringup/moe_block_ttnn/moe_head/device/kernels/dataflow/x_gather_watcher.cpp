@@ -55,6 +55,7 @@ struct XGatherWatcherArgs {
     RoutingExchangeSendArgs routing_exchange;
     uint32_t has_remote_destinations;
     size_t fabric_connection_arg;  // where build_from_args reads the connection's args (runtime args)
+    RoutingExchangeRelayArgs relay;  // (1D, with remote destinations: the relay block, after the connection's args)
 #endif
 };
 
@@ -86,6 +87,9 @@ FORCE_INLINE XGatherWatcherArgs read_x_gather_watcher_args() {
         // by chip, a per-device runtime arg)
         args.fabric_connection_arg = moe_block_args::kEnabled ? 0 : arg_index;
         arg_index += 3;
+        if constexpr (routing_exchange_params::fabric_1d) {
+            args.relay = read_routing_exchange_relay_args(arg_index);
+        }
     }
 #endif
     return args;
@@ -138,6 +142,8 @@ void process_row_block(uint32_t block, const XGatherWatcherArgs& args) {
             volatile tt_l1_ptr PACKET_HEADER_TYPE* header = PacketHeaderPool::allocate_header();
             connection.open();
             routing_exchange.poll(connection, header, true, ROUTING_EXCHANGE_MY_CHIP);
+            // (1D: then the packets turning here toward my direction, as they land)
+            routing_exchange_relay(connection, header, args.routing_exchange, args.relay, routing_exchange.parity);
             connection.close();
         }
         noc_async_atomic_barrier();

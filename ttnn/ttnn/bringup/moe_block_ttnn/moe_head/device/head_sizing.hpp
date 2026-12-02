@@ -388,11 +388,16 @@ struct RoutingPaths {
     uint32_t max_x_packets;  // the most packets an X sender sends
     uint32_t max_y_packets;  // ... a Y sender
     uint32_t max_senders;    // the most senders a chip
+    uint32_t max_relay_slots = 0;  // 1D: the most packets a chip relays a call (its watcher's relay slots a parity)
 };
 // The routing exchange's paths on a mesh_rows x mesh_columns mesh, or why they do not build.
 // first_hops: the fabric's first hop between every pair of chips (HeadShape.first_hops).
 std::variant<RoutingPaths, std::string> routing_paths(
     uint32_t mesh_rows, uint32_t mesh_columns, bool ring, uint32_t links, const std::vector<uint8_t>& first_hops);
+// The same on a 1D fabric (HeadShape.fabric_1d; head_model.cpp HeadModel::sender's 1D branch): a chip's own column by
+// its Y senders (the shorter way on a ring - wrap_y -, a tie Y+), every other chip by the X port toward its column
+// (the shorter way on a ring, a tie forward; link destination % 2), the off-row ones relayed by the turn chip.
+RoutingPaths routing_paths_1d(uint32_t mesh_rows, uint32_t mesh_columns, bool ring, bool wrap_y, uint32_t links);
 
 // "%.<precision>f" of value, and "[a, b, ...]" of a list (the planner's messages).
 std::string format_fixed(double value, int precision);

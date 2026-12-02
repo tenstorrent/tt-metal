@@ -177,7 +177,9 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
         volatile tt_l1_ptr PACKET_HEADER_TYPE* packet_headers[packets_per_group + 1 + max_latent_destinations];
         for (uint32_t header = 0; header <= packets_per_group; ++header) {
             packet_headers[header] = PacketHeaderPool::allocate_header();
-            (void)fabric_set_unicast_route(packet_headers[header], args.neighbour_chip_id, args.neighbour_mesh_id);
+            // (1D: the neighbour's chip id field is 1, the hop - head_route.hpp)
+            moe_head_route::route(
+                packet_headers[header], args.neighbour_chip_id, args.neighbour_mesh_id, args.neighbour_chip_id);
         }
         // (the blocking header: fences, credits, the watcher's count, a padding tile's arrival count)
         volatile tt_l1_ptr PACKET_HEADER_TYPE* blocking_header = packet_headers[packets_per_group];
@@ -189,10 +191,11 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
         for (uint32_t unit = 0; unit < latent.num_units && unit < max_latent_destinations; ++unit) {
             const LatentAllToAllUnit latent_unit = latent.unit(unit);
             packet_headers[packets_per_group + 1 + unit] = PacketHeaderPool::allocate_header();
-            (void)fabric_set_unicast_route(
+            moe_head_route::route(
                 packet_headers[packets_per_group + 1 + unit],
                 latent_unit.chip_id(),
-                static_cast<uint16_t>(latent_unit.mesh_id));
+                static_cast<uint16_t>(latent_unit.mesh_id),
+                latent_unit.chip_id());
         }
         connection.open();
         // a fabric atomic increment of the word at `noc_address` through `header`, flushed blocking
@@ -207,7 +210,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                                 const FabricStartedTargets& targets,
                                 uint32_t fence_address) {
             for (uint32_t i = 0; i < targets.count; ++i) {
-                (void)fabric_set_unicast_route(header, targets.chip_id(i), targets.mesh_id(i));
+                moe_head_route::route(header, targets.chip_id(i), targets.mesh_id(i), targets.chip_id(i));
                 send_increment(header, get_noc_addr(targets.port_noc_x(i), targets.port_noc_y(i), fence_address));
             }
         };

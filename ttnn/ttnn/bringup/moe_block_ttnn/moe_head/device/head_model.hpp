@@ -263,6 +263,62 @@ public:
         return key.y ? watcher : chips.at(chip_coord).port(key.direction(), key.link);
     }
     int64_t buffer_offset(const Coord& chip_coord, const SendKey& key) const;
+
+    // ---- 1D fabric (P1D_HEAD_DESIGN.md): one axis a packet, by hops; the exchange X first, a relay on the turn chip
+    bool fabric_1d() const { return config.shape.fabric_1d; }
+    // the hops from ring position `from` to `to` along `direction` (Forward: position + 1; position == mesh column)
+    uint32_t x_hops(uint32_t from, uint32_t to, XDirection direction) const {
+        const int64_t step = direction == XDirection::Forward ? int64_t(to) - from : int64_t(from) - to;
+        return ring ? u32(positive_modulo(step, tp_size)) : u32(step < 0 ? -step : step);
+    }
+    // the Y sender key from row `from` toward row `to` (Y+: direction code 2, row + 1): the shorter way on a ring (a
+    // tie: Y+), else the side `to` is on
+    SendKey y_key_toward(uint32_t from, uint32_t to) const {
+        if (wrap_y) {
+            const uint32_t up = u32(positive_modulo(int64_t(to) - from, mesh_rows));
+            return SendKey{true, 2 * up <= mesh_rows ? 2u : 3u, 0};
+        }
+        return SendKey{true, to > from ? 2u : 3u, 0};
+    }
+    uint32_t y_hops(uint32_t from, uint32_t to, const SendKey& key) const {
+        const int64_t step = key.direction_code == 2 ? int64_t(to) - from : int64_t(from) - to;
+        return wrap_y ? u32(positive_modulo(step, mesh_rows)) : u32(step < 0 ? -step : step);
+    }
+    // the exchange's relayed packets: per turn chip (index), per Y sender key of it, (source, destination, the
+    // destination's hops along the key's direction); a slot's index g on the chip: its first key's slots, then its
+    // second's (relay_slot)
+    struct RelaySlot {
+        uint32_t source = 0, destination = 0, hops = 0;
+    };
+    std::map<uint32_t, std::map<SendKey, std::vector<RelaySlot>>> relays;
+    uint32_t relay_slots_per_parity = 0;  // the most slots a chip relays (the landing's parity stride)
+    int64_t relay_offset = 0;  // the watcher's relay landing (arena offset, past its Y buffers): 2 parities of slots
+    // the relay slot g of the packet source -> destination on turn chip `turn` (all chip indices)
+    uint32_t relay_slot(uint32_t turn, uint32_t source, uint32_t destination) const {
+        uint32_t base = 0;
+        for (const auto& [key, slots] : relays.at(turn)) {
+            for (uint32_t slot = 0; slot < slots.size(); ++slot) {
+                if (slots[slot].source == source && slots[slot].destination == destination) {
+                    return base + slot;
+                }
+            }
+            base += u32(slots.size());
+        }
+        TT_THROW("moe_head: no relay slot for {} -> {} on chip {}", source, destination, turn);
+    }
+    // the relay slots of chip `chip`'s Y sender `key`, and the index of its first
+    std::pair<uint32_t, const std::vector<RelaySlot>*> relay_slots_of(uint32_t chip, const SendKey& key) const {
+        uint32_t base = 0;
+        for (const auto& [other_key, slots] : relays.at(chip)) {
+            if (other_key == key) {
+                return {base, &slots};
+            }
+            base += u32(slots.size());
+        }
+        return {base, nullptr};
+    }
+    // the words (uint32) the 1D relay flags take past the Y hello's 64 B: 16 B a slot, 2 parities
+    uint32_t relay_flag_words() const { return 4 * 2 * relay_slots_per_parity; }
 };
 
 }  // namespace ttnn::operations::bringup::moe_block::moe_head

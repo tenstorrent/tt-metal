@@ -203,11 +203,18 @@ std::string cores_check(
                    " KB";
         }
     }
-    const auto paths = routing_paths(shape.sp_rows, tp_size, ring, links, shape.first_hops);
+    // (1D: X first, the off-row packets relayed by the turn chip's Y senders - P1D_HEAD_DESIGN.md)
+    const auto paths = shape.fabric_1d ? std::variant<RoutingPaths, std::string>(routing_paths_1d(
+                                             shape.sp_rows, tp_size, ring, shape.sp_ring && shape.sp_rows > 2, links))
+                                       : routing_paths(shape.sp_rows, tp_size, ring, links, shape.first_hops);
     if (std::holds_alternative<std::string>(paths)) {
         return "routing exchange: " + std::get<std::string>(paths);
     }
-    const auto [max_x_packets, max_y_packets, max_senders] = std::get<RoutingPaths>(paths);
+    const auto [max_x_packets, max_y_packets, max_senders, max_relay_slots] = std::get<RoutingPaths>(paths);
+    if (max_relay_slots > kMaxRelaySlotsPerParity) {
+        return "routing exchange (1D): " + to_text(max_relay_slots) + " relay slots a chip > " +
+               to_text(kMaxRelaySlotsPerParity);
+    }
     const int64_t slot_bytes = routing_slot_bytes(tokens_per_chip, top_k, experts_per_chip, planner_instances);
     const int64_t x_gather_bytes =
         port_cb_bytes(layout.k_step_tiles, shape.payload, kPortGroup);  // (the x-gather's staging, after them)
@@ -219,11 +226,15 @@ std::string cores_check(
                format_fixed(slot_bytes / 1024.0, 1) + " KB + x-gather staging " + kilobytes(x_gather_bytes) +
                " KB) > the arena's " + kilobytes(arena_cap) + " KB";
     }
-    if (2 * int64_t(max_y_packets) * slot_bytes > arena_cap) {
-        return "routing exchange: the watcher's Y buffers " + kilobytes(2 * int64_t(max_y_packets) * slot_bytes) +
-               " KB > the arena's " + kilobytes(arena_cap) + " KB";
+    // (1D: + the relay landing, 2 parities of max_relay_slots slots - head_model.cpp relay_offset)
+    const int64_t watcher_bytes = max_relay_slots ? align_to_64(2 * int64_t(max_y_packets) * slot_bytes) +
+                                                        2 * int64_t(max_relay_slots) * slot_bytes
+                                                  : 2 * int64_t(max_y_packets) * slot_bytes;
+    if (watcher_bytes > arena_cap) {
+        return "routing exchange: the watcher's Y buffers" + std::string(max_relay_slots ? " + 1D relay slots " : " ") +
+               kilobytes(watcher_bytes) + " KB > the arena's " + kilobytes(arena_cap) + " KB";
     }
-    arena = std::max({arena, align_to_64(port_bytes), align_to_64(2 * int64_t(max_y_packets) * slot_bytes)});
+    arena = std::max({arena, align_to_64(port_bytes), align_to_64(watcher_bytes)});
     const int64_t planner_args_length =
         26 + 5 * int64_t(planner_instances) + 3 * int64_t(num_chips) + 3 * int64_t(max_senders);
     const std::vector<std::pair<std::string, int64_t>> runtime_args_counts = {

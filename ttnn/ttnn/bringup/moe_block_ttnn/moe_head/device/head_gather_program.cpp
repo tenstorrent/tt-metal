@@ -114,11 +114,11 @@ XDirection ChipProgram::latent_direction(uint32_t from, uint32_t to) const {
 }
 
 void ChipProgram::add_peer_port(
-    std::vector<uint32_t>& sends, const Coord& peer_coord, XDirection direction, uint32_t link) const {
+    std::vector<uint32_t>& sends, const Coord& peer_coord, XDirection direction, uint32_t link, uint32_t hops) const {
     const auto peer_port = model.virtual_core(model.chip(peer_coord).port(direction, link));
     const auto peer_node = model.node(peer_coord);
     sends.push_back(
-        port_words::kFabricChipId.pack(u32(peer_node.chip_id)) |
+        port_words::kFabricChipId.pack(fabric_chip_field(peer_coord, hops)) |
         port_words::kFabricMeshId.pack(u32(*peer_node.mesh_id)));
     sends.push_back(noc_word(peer_port));
 }
@@ -144,7 +144,8 @@ Args ChipProgram::latent_block(XDirection direction, uint32_t link) const {
         out.push_back(
             port_words::kLatentUnitBlock.pack(peer_position) |
             port_words::kLatentUnitZoneSlot.pack(position < peer_position ? position : position - 1) |
-            port_words::kLatentUnitChipId.pack(u32(destination_node.chip_id)));
+            port_words::kLatentUnitChipId.pack(fabric_chip_field(
+                model.coord_of_position(coord, peer_position), model.x_hops(position, peer_position, direction))));
         out.push_back(u32(*destination_node.mesh_id));
     }
     std::vector<uint32_t> core_words;
@@ -176,7 +177,11 @@ Args ChipProgram::latent_block(XDirection direction, uint32_t link) const {
             continue;
         }
         add_peer_port(
-            sends, model.coord_of_position(coord, peer_position), latent_direction(peer_position, position), link);
+            sends,
+            model.coord_of_position(coord, peer_position),
+            latent_direction(peer_position, position),
+            link,
+            model.x_hops(position, peer_position, direction));
     }
     for (const Arg& value : std::initializer_list<Arg>{
              arena_arg("lat"),
@@ -216,7 +221,8 @@ Args ChipProgram::port_block(XDirection direction, uint32_t link) const {
     for (uint32_t destination : destination_positions) {
         const auto destination_node = model.node(model.coord_of_position(coord, destination));
         out.push_back(
-            port_words::kLogitsUnitChipId.pack(u32(destination_node.chip_id)) |
+            port_words::kLogitsUnitChipId.pack(fabric_chip_field(
+                model.coord_of_position(coord, destination), model.x_hops(position, destination, direction))) |
             port_words::kLogitsUnitSlot.pack(position < destination ? position : position - 1));
         out.push_back(u32(*destination_node.mesh_id));
     }
@@ -270,7 +276,7 @@ Args ChipProgram::logits_block(XDirection direction, uint32_t link) const {
         if (!model.chip(peer_coord).gather_ring.peer(peer_direction)) {
             continue;
         }
-        add_peer_port(sends, peer_coord, peer_direction, link);
+        add_peer_port(sends, peer_coord, peer_direction, link, model.x_hops(position, peer_position, direction));
     }
     Args out = {(need || !sends.empty()) ? fence : 0u, need, u32(sends.size() / 2)};
     out.insert(out.end(), sends.begin(), sends.end());
@@ -377,7 +383,7 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
                     u32(peer_same_port.x),
                     u32(peer_same_port.y),
                     u32(*peer_node.mesh_id),
-                    u32(peer_node.chip_id),
+                    fabric_chip_field(*peer, 1),  // (1D: the neighbour, 1 hop)
                     u32(watcher_core.x),
                     u32(watcher_core.y),
                     watch.at({direction, link}),
@@ -482,7 +488,7 @@ Args ChipProgram::y_args(const SendKey& key, const CoreCoord& core, bool with_he
         const int64_t y_step = key.direction_code == 2 ? 1 : -1;
         const Coord peer{u32(positive_modulo(int64_t(coord.first) + y_step, model.mesh_rows)), coord.second};
         add(args, word("yhello"));
-        add(args, Args{u32(model.node(peer).chip_id), u32(*model.node(peer).mesh_id)});
+        add(args, Args{fabric_chip_field(peer, 1), u32(*model.node(peer).mesh_id)});  // (1D: 1 hop)
         const auto links = tt::tt_fabric::get_forwarding_link_indices(*model.mesh, model.node(coord), model.node(peer));
         TT_FATAL(!links.empty(), "moe_head: no link toward the Y neighbour");
         add(args, fabric_connection_args(peer, links[0], core));
@@ -491,8 +497,24 @@ Args ChipProgram::y_args(const SendKey& key, const CoreCoord& core, bool with_he
         if (with_hellos) {
             add(args, model.y_hellos_in(coord));
         }
+        if (model.fabric_1d()) {  // (1D: then the relay block - the Y leg of the packets turning on this chip)
+            add(args, relay_block(key));
+        }
     }
     return args;
+}
+
+Args ChipProgram::relay_block(const SendKey& key) const {
+    const auto [first_slot, slots] = model.relay_slots_of(my_chip, key);
+    if (!slots) {
+        return Args{0u, 0u};
+    }
+    TT_FATAL(slots->size() <= kMaxRelaySlotsPerParity, "moe_head (1D): {} relay slots", slots->size());
+    Args out = {u32(slots->size()), first_slot};
+    for (const auto& slot : *slots) {
+        add(out, slot.hops);
+    }
+    return out;
 }
 
 std::vector<KernelDescriptor> ChipProgram::y_kernels() {

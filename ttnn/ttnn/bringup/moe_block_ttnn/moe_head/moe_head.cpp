@@ -69,6 +69,9 @@ HeadShape head_shape_of(
     shape.sp_rows = topology.R;
     shape.sp_ring = topology.wrap_y;
     shape.transposed = topology.transposed;
+    // (1D fabric: the routing exchange goes X first with a relay on the turn chip, every row send by hops -
+    // P1D_HEAD_DESIGN.md; any 2D config: today's routes)
+    shape.fabric_1d = is_1d(resources.fabric_kind());
     TT_FATAL(
         first_hops.N == topology.num_chips(),
         "moe_head: first hops for {} chips, the mesh has {}",
