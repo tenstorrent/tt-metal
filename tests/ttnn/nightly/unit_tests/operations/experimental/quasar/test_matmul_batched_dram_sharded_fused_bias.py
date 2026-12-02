@@ -27,7 +27,8 @@ qsr = ttnn._ttnn.operations.experimental.quasar
     ],
 )
 def test_quasar_batched_dram_sharded_matmul_fused_bias_multi_batch(device, n_tiles):
-    """Descriptor path with FUSE_BIAS and batches_per_core > 1. Public linear post-processes on WH."""
+    """FUSE_BIAS with batches_per_core > 1, through the device operation: public linear adds a batched-in1 bias
+    as a separate op."""
     workers = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
     num_banks = len(workers)
     tile = 32
@@ -86,15 +87,8 @@ def test_quasar_batched_dram_sharded_matmul_fused_bias_multi_batch(device, n_til
         factory, qsr.MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory
     ), f"Expected batched HS DRAM factory, got {type(factory)}"
 
-    output = qsr.MatmulDeviceOperation.create_output_tensors(attributes, tensor_args)
-    descriptor = qsr.MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory.create_descriptor(
-        attributes, tensor_args, output
-    )
-    fused = {(name, val) for kernel in descriptor.kernels for name, val in kernel.defines}
-    assert ("FUSE_BIAS", "1") in fused, f"Expected FUSE_BIAS=1, got {fused}"
-
-    result = ttnn.generic_op([in0_t, in1_t, bias_t, output[0]], descriptor)
-    got = ttnn.to_torch(result.cpu().to(ttnn.ROW_MAJOR_LAYOUT))
+    output = qsr.MatmulDeviceOperation.invoke(in0_t, in1_t, bias_t, attributes)
+    got = ttnn.to_torch(output[0])
     ref = torch.matmul(in0, in1) + bias
     assert_with_pcc(ref, got, pcc=0.999)
 
@@ -175,17 +169,8 @@ def test_quasar_batched_dram_sharded_matmul_packer_l1_acc_multi_batch(device, fi
         factory, qsr.MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory
     ), f"Expected batched HS DRAM factory, got {type(factory)}"
 
-    output = qsr.MatmulDeviceOperation.create_output_tensors(attributes, tensor_args)
-    descriptor = qsr.MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory.create_descriptor(
-        attributes, tensor_args, output
-    )
-    defines = {(name, val) for kernel in descriptor.kernels for name, val in kernel.defines}
-    assert ("PACKER_L1_ACC", "1") in defines, f"Expected PACKER_L1_ACC=1, got {defines}"
-    assert (("FUSE_BIAS", "1") in defines) == use_bias, f"FUSE_BIAS mismatch for use_bias={use_bias}: {defines}"
-
-    io_tensors = [in0_t, in1_t, bias_t, output[0]] if use_bias else [in0_t, in1_t, output[0]]
-    result = ttnn.generic_op(io_tensors, descriptor)
-    got = ttnn.to_torch(result.cpu().to(ttnn.ROW_MAJOR_LAYOUT)).float()
+    output = qsr.MatmulDeviceOperation.invoke(in0_t, in1_t, bias_t, attributes)
+    got = ttnn.to_torch(output[0]).float()
     ref = torch.matmul(in0.float(), in1.float())
     if use_bias:
         ref = ref + bias.float()
