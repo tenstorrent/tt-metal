@@ -692,6 +692,19 @@ def test_quasar_pad_rm_sharded_width_only_bfloat16_value(device, pad_value):
     assert torch.equal(tt_output, expected)
 
 
+@_SKIP_BLOCK_FLOAT_ON_QUASAR
+@pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b])
+@pytest.mark.parametrize("shape, padding", [([2, 8], [0, 8]), ([30, 60], [3, 40])])
+def test_quasar_pad_tile_block_float_nonzero_fill(dtype, shape, padding, device):
+    # A width that is not a multiple of 16 shares the last block-float block with the pad value; the pad must keep it.
+    torch_input_tensor = torch.ones(shape, dtype=torch.bfloat16)
+    tt_input = ttnn.from_torch(torch_input_tensor, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    output = ttnn.experimental.quasar.pad(tt_input, [(0, p) for p in padding], 5.0)
+    expected = torch.nn.functional.pad(torch_input_tensor, [0, padding[1], 0, padding[0]], value=5.0)
+    assert output.dtype == dtype
+    assert torch.equal(ttnn.to_torch(output), expected)
+
+
 def test_quasar_pad_tile_rank1(device):
     torch_input_tensor = torch.rand(40, dtype=torch.bfloat16)
     tt_input = ttnn.from_torch(torch_input_tensor, layout=ttnn.TILE_LAYOUT, device=device)
