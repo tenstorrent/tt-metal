@@ -18,6 +18,7 @@ list(
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/arg_value/api_idioms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/arg_value/arg_value.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/program/dfb_placement.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/unit_tests/program/dry_run.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/program/scratchpad_allocations.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/invariant_tests/advanced_options/dfb_advanced_options.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/invariant_tests/advanced_options/kernel_advanced_options.cpp

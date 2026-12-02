@@ -31,6 +31,7 @@
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include "tt_metal/llrt/tunnels_from_mmio_device.hpp"
 #include "tt_metal/llrt/hal.hpp"
+#include "tt_metal/llrt/mock_board_snapshot.hpp"
 #include "tt_metal/fabric/serialization/physical_system_descriptor_serialization.hpp"
 #include "tt_metal/fabric/fabric_host_utils.hpp"
 #include "tt_metal/fabric/port_lookup.hpp"
@@ -109,6 +110,12 @@ TrayID get_tray_id_for_chip(
     };
 
     if (using_mock_cluster_desc) {
+        // The board host's motherboard name, when a board snapshot was captured beside the descriptor, gives the
+        // mock the board's rule.
+        if (const auto captured_mobo_name = tt::llrt::mock_board_snapshot::board_name();
+            captured_mobo_name.has_value()) {
+            return get_tray_id_for_chip(cluster_desc, chip_id, *captured_mobo_name, false);
+        }
         // Same tray rule as a real host below: the bus id's place in a motherboard slot list.
         // Mock has no DMI motherboard name (that would be the machine running the test), so the
         // bus id on the chip picks the list. A list miss uses the bus id itself, matching the

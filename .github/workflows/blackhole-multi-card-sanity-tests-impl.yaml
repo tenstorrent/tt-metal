@@ -156,11 +156,30 @@ jobs:
       - uses: tenstorrent/tt-metal/.github/actions/ensure-bh-links-online@main
         timeout-minutes: 10
       - name: ${{ matrix.test-group.name }} tests
-        timeout-minutes: ${{ matrix.test-group.timeout }}
+        # Three passes of the test command (A/B below).
+        timeout-minutes: 150
         uses: ./docker-job/.github/actions/run-with-log
         with:
           log-file: generated/test_logs/${{ matrix.test-group.name }}.log
-          run: ${{ matrix.test-group.cmd }}
+          run: |
+            TEST_GROUP_CMD=$(cat <<'TEST_CMD_EOF'
+            ${{ matrix.test-group.cmd }}
+            TEST_CMD_EOF
+            )
+            # A/B on one runner and one board: plain, then with the mock warm (tests/plugins/mock_warm_driver.py),
+            # then plain again. Each pass starts from an empty local kernel cache; branch runs read the kernel ccache
+            # read-only, so no pass seeds the next.
+            ab_rc=0
+            for pass in plain1:0 warm:1 plain2:0; do
+              label=${pass%%:*}; warm=${pass##*:}
+              rm -rf ${TT_METAL_CACHE:+"$TT_METAL_CACHE/tt-metal-cache"} "$HOME/.cache/tt-metal-cache" /tmp/tt-metal-cache
+              t0=$(date +%s%N); rc=0
+              TT_METAL_MOCK_WARM=$warm bash --noprofile --norc -eo pipefail -c "$TEST_GROUP_CMD" || rc=$?
+              t1=$(date +%s%N)
+              echo "AB_TIMING leg=\"${{ matrix.test-group.name }}\" pass=$label mock_warm=$warm rc=$rc ms=$(( (t1 - t0) / 1000000 )) runner=${{ runner.name }}" | tee -a /work/generated/ab_timing.txt
+              [ "$rc" -eq 0 ] || ab_rc=1
+            done
+            exit $ab_rc
       - name: Print tt-smi data on failure
         if: ${{ failure() }}
         run: |

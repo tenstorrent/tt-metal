@@ -434,10 +434,23 @@ jobs:
               unset CCACHE_REMOTE_ONLY
             fi
 
-            python3 tools/tt-power-sidecar/tt_power_sidecar.py \
-              --backend sysfs \
-              --out /work/power_report.json \
-              -- "${RUNNER[@]}"
+            # A/B on one runner and one card: plain, then with the mock warm (tests/plugins/mock_warm_driver.py), then
+            # plain again. Each pass starts from an empty local kernel cache; branch runs read the kernel ccache
+            # read-only, so no pass seeds the next.
+            ab_rc=0
+            for pass in plain1:0 warm:1 plain2:0; do
+              label=${pass%%:*}; warm=${pass##*:}
+              rm -rf ${TT_METAL_CACHE:+"$TT_METAL_CACHE/tt-metal-cache"} "$HOME/.cache/tt-metal-cache" /tmp/tt-metal-cache
+              t0=$(date +%s%N); rc=0
+              TT_METAL_MOCK_WARM=$warm python3 tools/tt-power-sidecar/tt_power_sidecar.py \
+                --backend sysfs \
+                --out "/work/power_report_${label}.json" \
+                -- "${RUNNER[@]}" || rc=$?
+              t1=$(date +%s%N)
+              echo "AB_TIMING leg=\"$TEST_GROUP_NAME\" pass=$label mock_warm=$warm rc=$rc ms=$(( (t1 - t0) / 1000000 )) runner=${{ runner.name }}" | tee -a /work/ab_timing.txt
+              [ "$rc" -eq 0 ] || ab_rc=1
+            done
+            exit $ab_rc
 
       # Simulator runs have no hardware power telemetry, so swap the HW power sidecar for the
       # host-load sidecar — it reports host CPU/memory/disk/network usage (a "mem report", not
