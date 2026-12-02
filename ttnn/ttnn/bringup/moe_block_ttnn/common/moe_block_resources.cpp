@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <string>
 
 #include <tt-metalium/allocator.hpp>
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
@@ -173,7 +175,9 @@ MoEBlockResources::MoEBlockResources(
         config_.pad_tokens = (unit - rows % unit) % unit * plan_.topo.R;
     }
     fabric_kind_ = moe_block::fabric_kind(fabric_config_);
-    plan_1d_ = moe_block::plan_1d(plan_.topo, /*x_first=*/true);
+    // Plan1D's leg order: X first (default) or Y first (DS41_P1D_YFIRST=1, P1D tuning: which port cores relay)
+    const char* yfirst = std::getenv("DS41_P1D_YFIRST");
+    plan_1d_ = moe_block::plan_1d(plan_.topo, /*x_first=*/!(yfirst != nullptr && std::string(yfirst) == "1"));
     // 2D: the fabric's own first hops (unchanged); 1D: the first legs of Plan1D (no fabric route exists off-axis)
     first_hops_ = is_1d(fabric_kind_) ? plan_1d_.first_hops() : fabric_first_hops(mesh_device, plan_.topo);
     luts_ = moe_block::port_luts(plan_);
