@@ -811,7 +811,7 @@ std::vector<Tensor> topk(
     // device op wrote. A view (the reshape back to rank 2 or 3) is a new Buffer object at the same address, so
     // compare where the indices live rather than which Buffer holds them.
     if (signaled_indices.has_value()) {
-        const auto* returned = post_transform_output_tensors.at(1).buffer();
+        const auto* returned = post_transform_output_tensors[1].buffer();
         const auto* signaled = signaled_indices->buffer();
         TT_FATAL(
             returned->address() == signaled->address() && returned->buffer_type() == signaled->buffer_type(),

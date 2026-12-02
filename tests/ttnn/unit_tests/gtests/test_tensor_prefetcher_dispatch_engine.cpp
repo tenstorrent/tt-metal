@@ -29,6 +29,7 @@
 #include <tt-metalium/execution/command_list.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 #include <tt-metalium/experimental/tensor_prefetcher.hpp>
+#include <tt-metalium/data_formats/tile.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -453,7 +454,7 @@ TEST_F(DispatchEngineTensorPrefetcherFixture, DeliversTheGroupsAListNames) {
     metal_exp::StopTensorPrefetcher(*device_);
 }
 
-// An index list must hold UINT16 ids, and a TILE list at most a face row of them.
+// An index list must hold UINT16 ids, and a TILE list at most a face row of them, at a stick's offsets.
 TEST_F(DispatchEngineTensorPrefetcherFixture, RejectsMalformedIndexLists) {
     constexpr uint32_t kNumGroups = 4;
     ReceiverContiguousCase prefetch(device_, /*receivers_per_bank=*/2, /*ring_entries=*/2, kNumGroups);
@@ -464,8 +465,19 @@ TEST_F(DispatchEngineTensorPrefetcherFixture, RejectsMalformedIndexLists) {
     const TensorSpec bf16_spec(
         ttnn::Shape({1, 1, 1, 2}), TensorLayout(DataType::BFLOAT16, PageConfig(Layout::ROW_MAJOR), dram));
     const Tensor bf16_list = Tensor::from_vector(std::vector<float>{0.0f, 1.0f}, bf16_spec).to_device(device_);
+    // Transposed within its faces, the tile puts the second id a face height after the first.
+    const TensorSpec transposed_spec(
+        ttnn::Shape({1, 1, 1, 2}),
+        TensorLayout(
+            DataType::UINT16,
+            PageConfig(
+                Layout::TILE,
+                tt::tt_metal::Tile({tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH}, /*transpose_tile=*/true)),
+            dram));
+    const Tensor transposed_tile_list =
+        Tensor::from_vector(std::vector<uint16_t>{1, 2}, transposed_spec).to_device(device_);
     metal_exp::StartTensorPrefetcher(*device_, {});
-    for (const Tensor* list : {&too_wide_tile, &bf16_list}) {
+    for (const Tensor* list : {&too_wide_tile, &bf16_list, &transposed_tile_list}) {
         const std::vector<metal_exp::TensorPrefetcherInput> inputs = {
             {.tensor = prefetch.weight.mesh_tensor(),
              .block_count = prefetch.block_count,

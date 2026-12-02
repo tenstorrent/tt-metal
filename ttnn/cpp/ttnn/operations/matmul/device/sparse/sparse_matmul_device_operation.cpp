@@ -16,6 +16,7 @@
 
 #include <variant>
 
+#include <tt-metalium/data_formats/tile.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 #include <tt-metalium/experimental/tensor_prefetcher.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -152,6 +153,28 @@ void validate_sparse_matmul_prefetcher_pipes(
         input_tensor_b,
         get_matmul_tile(input_tensor_b, /*transpose=*/false),
         *program_config);
+
+    // With DRAM-sender pipes this op queues the request, and the prefetcher reads its group selector --
+    // `indices` in indexed mode, else `sparsity` -- from one NoC endpoint: a DRAM or L1 interleaved page 0, or
+    // the one L1 core a sharded selector sits on.
+    const ttnn::PrefetcherPipeRefList pipes = ttnn::prefetcher_pipe_refs(attributes.prefetcher_pipes);
+    if (pipes.front().get().sender_core_type() == tt::tt_metal::experimental::SenderCoreType::Dram) {
+        const Tensor* indices = sparse_matmul_indices(attributes, tensor_args);
+        const Tensor& selector = indices != nullptr ? *indices : tensor_args.input_tensors[2];
+        const tt::tt_metal::MemoryConfig& selector_memory_config = selector.memory_config();
+        const tt::tt_metal::BufferType buffer_type = selector_memory_config.buffer_type();
+        const bool interleaved =
+            !selector_memory_config.is_sharded() &&
+            (buffer_type == tt::tt_metal::BufferType::DRAM || buffer_type == tt::tt_metal::BufferType::L1);
+        const bool on_one_l1_core = buffer_type == tt::tt_metal::BufferType::L1 && selector.shard_spec().has_value() &&
+                                    selector.shard_spec()->grid.num_cores() == 1;
+        TT_FATAL(
+            interleaved || on_one_l1_core,
+            "sparse_matmul over prefetcher_pipes: the Tensor prefetcher reads `{}` on device, so it must be DRAM "
+            "interleaved, L1 interleaved or sharded onto a single L1 core, got {}",
+            indices != nullptr ? "indices" : "sparsity",
+            selector_memory_config);
+    }
 }
 
 // Over the Tensor prefetcher's pipes this op queues the request that feeds them. Its own arguments name
@@ -409,7 +432,14 @@ void SparseMatmulDeviceOperation::validate_on_program_cache_miss(
             "indices must be ROW_MAJOR or TILE layout, got {}",
             indices.layout());
         if (tile_indices) {
-            const uint32_t face_width = indices.tensor_spec().tile().get_face_shape()[1];
+            const tt::tt_metal::Tile& tile = indices.tensor_spec().tile();
+            // Transposed within its faces, a tile stores face 0's first row down its first column, face height
+            // words apart, so the reader would take padding for every id after the first.
+            TT_FATAL(
+                !tile.get_transpose_within_face(),
+                "TILE indices must not transpose within their faces, which spreads the ids a face height apart; "
+                "use an untransposed tile or ROW_MAJOR indices");
+            const uint32_t face_width = tile.get_face_shape()[1];
             TT_FATAL(
                 indices.logical_volume() <= face_width,
                 "TILE indices keep their ids in the first row of tile face 0, so they hold at most {} ids, got {}; "

@@ -163,7 +163,8 @@ void bind_tensor_prefetcher(nb::module_& mod) {
                     With mode=TensorPrefetcherSelectorMode.INDEX_LIST the selector is instead the list
                     of group ids to stream, in list order (unsorted, duplicates stream a group again):
                     UINT16 of shape [..., k], 1 <= k <= 256, ROW_MAJOR, or TILE when k is no wider than
-                    a tile face (16), e.g. the indices ttnn.topk returns for one token. That is what
+                    a tile face (16) and the tile is not transposed within its faces, e.g. the indices
+                    ttnn.topk returns for one token. That is what
                     ttnn.sparse_matmul consumes for the same `indices`: output slot i holds group
                     ids[i]. An out-of-range id streams group 0. Placement and ordering rules are those
                     of a mask. The mask must be written before the prefetcher reaches this request and

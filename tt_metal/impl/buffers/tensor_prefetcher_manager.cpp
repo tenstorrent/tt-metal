@@ -32,6 +32,7 @@
 #include <utility>
 #include <vector>
 
+#include <tt-metalium/data_formats/tile.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
@@ -583,7 +584,15 @@ SelectorLocation resolve_group_selector(
         tensor_idx,
         mask.layout());
     if (tile_list) {
-        const uint32_t face_width = mask.tensor_spec().tile().get_face_shape()[1];
+        const Tile& tile = mask.tensor_spec().tile();
+        // Transposed within its faces, a tile stores face 0's first row down its first column, face height words
+        // apart, so the ids are no longer at a stick's offsets.
+        TT_FATAL(
+            !tile.get_transpose_within_face(),
+            "Tensor prefetcher input {}: a TILE index-list group selector must not transpose within its faces, which "
+            "would spread its ids a face height apart; use an untransposed tile or ROW_MAJOR",
+            tensor_idx);
+        const uint32_t face_width = tile.get_face_shape()[1];
         TT_FATAL(
             num_words <= face_width,
             "Tensor prefetcher input {}: a TILE index-list group selector keeps its ids in the first row of tile face "

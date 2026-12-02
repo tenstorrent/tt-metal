@@ -305,6 +305,18 @@ def test_indices_rejects_tile_row_wider_than_a_face(device, expect_error):
         _run_indexed(in0_t, in1_t, sparsity_t, indices_t, pc)
 
 
+def test_indices_rejects_tile_transposed_within_faces(device, expect_error):
+    """A tile transposed within its faces stores face 0's first row down its first column, so the ids after the
+    first are a face height apart rather than at a stick's offsets."""
+    in0_t, in1_t, sparsity_t, active_ids, pc, _ = _contract_inputs(device)
+    t = torch.tensor(active_ids, dtype=torch.int32).reshape(1, 1, 1, len(active_ids))
+    indices_t = ttnn.from_torch(
+        t, dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, tile=ttnn.Tile((32, 32), transpose_tile=True), device=device
+    )
+    with expect_error(RuntimeError, "TILE indices must not transpose within their faces"):
+        _run_indexed(in0_t, in1_t, sparsity_t, indices_t, pc)
+
+
 def test_indices_rejects_empty_list(device, expect_error):
     """An empty list would leave the kernels in mask mode (num_active == 0 means "not indexed")."""
     in0_t, in1_t, sparsity_t, _, pc, _ = _contract_inputs(device)

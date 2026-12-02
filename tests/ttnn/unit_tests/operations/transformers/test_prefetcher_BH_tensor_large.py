@@ -2438,6 +2438,56 @@ def test_tensor_prefetcher_sparse_matmul_pipes_rejects_bias(device, expect_error
         _check_indexed_output(setup, tt_out, ids, "sparse_pipes_indices after a rejected call")
 
 
+def test_tensor_prefetcher_sparse_matmul_pipes_rejects_indices_on_several_cores(device, expect_error):
+    """The prefetcher reads `indices` from one NoC endpoint, so an L1 shard grid of two cores is rejected by the op
+    before it queues its prefetch request, and the next call over the same pipes gets only its own experts."""
+    setup = _sparse_pipe_setup(device, "recv_contig_strided")
+    _space, pipes = _make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], 4 * setup["entry_size"])
+    sparsity = _to_device_mask(device, _sparse_mask(setup["E"], ()))
+    two_cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    ids = (2, 5)
+    sharded_indices = _to_device_indices(
+        device,
+        ids,
+        memory_config=ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(two_cores, [1, len(ids)], ttnn.ShardOrientation.ROW_MAJOR),
+        ),
+    )
+    with tensor_prefetcher_session(device):
+        with expect_error(RuntimeError, "the Tensor prefetcher reads `indices` on device"):
+            _sparse_matmul_over_pipes(setup, pipes, sparsity, indices=sharded_indices)
+        tt_out = _sparse_matmul_over_pipes(setup, pipes, sparsity, indices=_to_device_indices(device, ids))
+        _check_indexed_output(setup, tt_out, ids, "sparse_pipes_indices after a rejected call")
+
+
+def test_tensor_prefetcher_rejects_index_list_tile_transposed_within_faces(device, expect_error):
+    """A tile transposed within its faces puts the ids a face height apart, not at a stick's offsets, so the
+    prefetcher would stream the wrong groups; the request is rejected."""
+    setup = _sparse_pipe_setup(device, "recv_contig_strided")
+    _space, pipes = _make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], 4 * setup["entry_size"])
+    block_count = ttnn.experimental.tensor_prefetcher_block_count_for_matmul_1d(
+        setup["program_config"], setup["tt_weight"], prefetcher_pipes=pipes
+    )
+    transposed_ids = ttnn.from_torch(
+        torch.tensor([[[[3, 1, 2]]]], dtype=torch.int32),
+        device=device,
+        dtype=ttnn.uint16,
+        layout=ttnn.TILE_LAYOUT,
+        tile=ttnn.Tile((32, 32), transpose_tile=True),
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    index_list = ttnn.experimental.TensorPrefetcherSelectorMode.INDEX_LIST
+    with tensor_prefetcher_session(device):
+        with expect_error(RuntimeError, "must not transpose within its faces"):
+            ttnn.experimental.queue_tensor_prefetcher_request(
+                device,
+                [(setup["tt_weight"], block_count, [], transposed_ids, index_list)],
+                prefetcher_pipes=pipes,
+            )
+
+
 def _router_logits(E, ids, rank):
     """Router logits of the given rank whose top-k experts are `ids`, in that (descending score) order."""
     logits = torch.linspace(-4.0, -1.0, E)

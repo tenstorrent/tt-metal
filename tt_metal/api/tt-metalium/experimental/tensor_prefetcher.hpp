@@ -95,10 +95,9 @@ bool IsTensorPrefetcherSupported(const distributed::MeshDevice& mesh_device);
 // With mode IndexList, `mask` instead names the groups to stream: k UINT16 group ids, streamed in list
 // order (not sorted; duplicates stream the group again), 1 <= k <= 256 -- e.g. the expert ids ttnn.topk
 // returns, so the consumer's output slot i holds group ids[i]. It is a single row (every dim but the last
-// is 1) that is either ROW_MAJOR or TILE with k no wider than a tile face: a [1, k] tile row keeps ids
-// 0..k-1 in face 0's first row, the same bytes as a ROW_MAJOR stick. An id out of range streams group 0
-// (and asserts under the watcher on a dispatch engine) rather than reading past the weight. Placement and
-// ordering are as above.
+// is 1), ROW_MAJOR, or TILE with k no wider than a tile face and a tile that does not transpose within its
+// faces. An id out of range streams group 0 rather than reading past the weight. Placement and ordering
+// are as above.
 enum class TensorPrefetcherGroupSelectorMode : uint8_t { NonzeroMask, IndexList };
 
 struct TensorPrefetcherGroupSelector {
