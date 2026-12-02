@@ -524,30 +524,16 @@ def prefetch_mark(plan) -> None:
 
 
 def prefetch_gather_range(plan, a: int, b: int, sub: dict | None = None) -> None:
-    """PACKED_LONG_HIDE=on (PB.6L): rows [a, b) of every owner of a ``prefetch_prepare`` plan's packed records into
-    the same rows of each owner's fixed slot of the source's buffer (ttnn.bringup.high_bw_all_gather
-    gathered_dim_start; a = 0: the prefix, as ``prefetch_gather``). A bf16 plan (no records) moves its whole history
-    at once. ``sub``: the gather sub-device's arguments."""
+    """PACKED_LONG_HIDE=on (PB.6L): rows [a, b) of a ``prefetch_prepare`` plan's history into the source's buffer. Only
+    a non-owned item reaches this (an owned group takes ``owned_range``), i.e. HISTORY_FORMAT=bf16 (PB.HG: a bfp4
+    history of a chip-aligned chunk is always owned), and a bf16 plan has no records: it moves its whole history at
+    once. CU.2 removed the bfp4 records' range gather (the high_bw_all_gather_ttnn fork's gathered_dim_start, reached
+    only by PACKED_HIST_OWNED=off; bringup/REMOVED.md). ``sub``: the gather sub-device's arguments."""
     ckv_cache, buf, src, h, owners, axis, start = plan
     assert 0 <= a < b <= h, (a, b, h)
-    if src is None:
-        assert (a, b) == (0, h), "PB.6L: pieces of a bf16 history (the slab is ND-sharded: no range gather)"
-        _gather_full(ckv_cache, buf, src, h, owners, axis, sub)
-        return
-    s0, s1 = ccl._sems(buf.mesh, axis)
-    with _Traced("gather", ckv_cache):
-        ttnn.bringup.high_bw_all_gather(
-            src,
-            2,
-            buf.tensor,
-            cluster_axis=axis,
-            num_links=ccl.AG_LINKS,
-            gathered_dim_size=owners * (b - a),
-            gathered_dim_start=a if a > 0 else None,
-            ready_semaphore=s0,
-            data_valid_semaphore=s1,
-            **dict(sub or {}),
-        )
+    assert src is None, "CU.2: a bfp4 history's range gather (PACKED_HIST_OWNED=off) is removed: owned groups only"
+    assert (a, b) == (0, h), "PB.6L: pieces of a bf16 history (the slab is ND-sharded: no range gather)"
+    _gather_full(ckv_cache, buf, src, h, owners, axis, sub)
 
 
 def tail_prepare(ckv_cache, start: int, local_rows: int, loc: HistoryBuffer | None = None):

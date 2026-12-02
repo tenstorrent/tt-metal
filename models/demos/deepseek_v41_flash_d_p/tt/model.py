@@ -1958,17 +1958,14 @@ class TtDS41Model:
         """POS_DYNAMIC=on (MB.2): the engine's device input (uint32 [SP, 1, W], the server's order) -> each chip's
         natural-order embedding ids [1, W] on the device (tt/page_copy.IdsReorder; positions >= ``valid`` and ids past
         the vocabulary -> vocab - 1, as ``_host_emb_ids``). A new tensor (``embed(dev_ids=)`` consumes it).
-        NATIVE_FUSIONS=on (NC.9): a ``ServerIds`` (the engine's input, start, valid; nothing on the device yet), which
-        ``embed`` turns into the natural-order rows with the reorder as the embedding's reader (same bytes)."""
-        from .page_copy import fused
-
+        NATIVE_FUSIONS=on (NC.9; the only path since CU.2 removed the stand-alone reorder): a ``ServerIds`` (the
+        engine's input, start, valid; nothing on the device yet), which ``embed`` turns into the natural-order rows
+        with the reorder as the embedding's reader (same bytes)."""
         if getattr(self, "_ids_reorder", None) is None:
             from .page_copy import IdsReorder
 
             self._ids_reorder = IdsReorder(self.mesh, self.chunk, self.vocab)
-        if fused():  # NC.9 (NATIVE_FUSIONS=on): no ids tensor; ``embed`` reads the engine's input in server order
-            return ServerIds(inp, int(start), int(valid))
-        return self._ids_reorder(inp, start, valid)
+        return ServerIds(inp, int(start), int(valid))
 
     def _host_emb_ids(self, tokens: torch.Tensor):
         ids = tokens.reshape(-1).long().clamp(0, self.vocab - 1).to(torch.int32)

@@ -60,6 +60,9 @@ RETIRED_OPS = {
     # glm53_flash_d_p / deepseek_v41_flash_d_p's fabric all-gather (mstaletovic/mimo-v2-dp): upstream #61387 rewrote the
     # stock op on the same program; same signature and validation, outputs bit-identical (owner decision 2026-11-06)
     "fabric_all_gather": "ttnn.experimental.high_bw_all_gather (upstream #61387; retired 2026-11-06)",
+    # deepseek_v41_flash_d_p's row-range all-gather (gathered_dim_start, PB.6L): its only caller (PACKED_HIST_OWNED=off)
+    # was removed (CU.1 / CU.2, 2026-12-02)
+    "high_bw_all_gather": "ttnn.experimental.high_bw_all_gather (range fork; retired 2026-12-02, CU.2)",
 }
 
 

@@ -188,8 +188,8 @@ void bind_grouped_matmul_operation(nb::module_& mod) {
 
         Args:
             x (ttnn.Tensor): [1, G, M, K], TILE, DRAM interleaved.
-            w (ttnn.Tensor): [1, G, K, N], TILE, DRAM interleaved (or, with ``w_layout``, the layout's
-                WIDTH_SHARDED DRAM weight from bank.upload).
+            w (ttnn.Tensor): the layout's WIDTH_SHARDED DRAM weight from bank.upload (``w_layout`` required: the
+                interleaved [1, G, K, N] path was removed, deepseek_v41_flash_d_p CU.2).
 
         Keyword Args:
             dtype (ttnn.DataType, optional): the output dtype (default x's).
@@ -200,7 +200,7 @@ void bind_grouped_matmul_operation(nb::module_& mod) {
             block_w (int, optional): K tiles a block (default the widest of 32 / 16 / 8 / 4 / 2 / 1 that fits L1).
             depth (int): K blocks of x and of w buffered a core (default 2, >= 2).
             rt (int): row tiles a DST block (default 1).
-            w_layout (bank.BankLayout, optional): bank-local weights; every core reads only its own bank.
+            w_layout (bank.BankLayout): bank-local weights, required; every core reads only its own bank.
             w_inflight (int): bank path: K blocks of weights in flight (default 1, <= min(depth, 8)).
             x_ahead (int): bank path: x blocks the sender reads ahead (default 1, <= min(3, depth - 1)).
             one_group (bool): bank path: one kernel group for every core width (default False).

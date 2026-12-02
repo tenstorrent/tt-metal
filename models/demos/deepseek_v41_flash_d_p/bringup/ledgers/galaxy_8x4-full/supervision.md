@@ -1753,3 +1753,9 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 ## 22:40 UTC: resume died on a dependency cycle (framework F323)
 - Releasing the test_cache_starts update (FIX.48) placed it with VF.1's deps (MN.1P) AND made the Python cleanup (CU.1, still STOPPED) wait on it: a cycle; the orchestrator crashed at start. No device time lost.
 - Fixed the ledger by hand (CU.1 no longer waits on FIX.48; FIX.48 runs after the standalone step's check, before the final verification) and the framework (F323 + selftest, reproduced the cycle without the fix). Relaunched --until VF.4.
+
+## 22:59 UTC: Python cleanup's 8192 / batching check passed
+- CU.1P PASS (38cc2102a44): 8192 bit-identical vs the converged branch, packed fast tier, strict no-rebuild, determinism; one 10-minute load. Next: the C++ cleanup (CU.2). RAM avail 299 GB.
+
+## 23:28 UTC: correction on moe_tail
+- The C++ cleanup agent found moe_tail still reachable on DeepSeek's path: at load (plan_moe_tail) and for split chunks / row blocks / pad rows (adapter blk()). My earlier 'unreachable' (only OWN_ROWS=off) was wrong. The brief says keep it and report if reached, so it stays; told the owner.

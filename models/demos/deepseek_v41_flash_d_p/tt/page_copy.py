@@ -16,13 +16,13 @@ layout-derived rows, served write slots / positions) and POS_DYNAMIC=on (``on``:
 starts) both go through this one ``page_copy``.
 
 ``IdsReorder`` (new): the engine's uint32 input (the server's row order, [SP, 1, W] a mesh row each, TP-replicated) ->
-each chip's natural-order ids [1, W] for the embedding, ON THE DEVICE (one SP all_gather of the input + a one-core copy
-kernel whose start class is a value slot): positions at or past ``valid`` and ids past the vocabulary become vocab - 1
+each chip's natural-order ids [1, W] for the embedding, ON THE DEVICE (one SP all_gather of the input, then the
+embedding's reader reads in natural order: NC.9; CU.2 removed the stand-alone one-core copy kernel): positions at or past ``valid`` and ids past the vocabulary become vocab - 1
 (the host path's PAD clamp, tt/model._host_emb_ids). No second upload of the ids (the host keeps only its readback for
 the engram hash, owner decision).
 
 NC.7 (OWNER 2026-11-27, native C++ port series): PageCopy, IdsReorder and GluedIdsReorder run as the native C++ op
-ttnn.chunk_program (ttnn/cpp/ttnn/operations/chunk_program: the same kernels, moved verbatim to device/kernels; the
+ttnn.chunk_program (now ttnn.bringup.chunk_program, ttnn/ttnn/bringup/chunk_program_ttnn: the same kernels, moved verbatim to device/kernels; the
 constants of each instance made once into a plan). P1.8 (OWNER 2026-12-01): the Python prepared route is gone with
 ttnn.bringup.prepare_program / run_prepared. CU.1 (OWNER 2026-12-02) removed the Python kernel strings and each class's
 ``_build`` descriptor (bringup/REMOVED.md); the native op carries the kernels."""
@@ -34,8 +34,8 @@ import ttnn
 from .common import DRAM, SP_AXIS, TP_AXIS
 
 NCORES = 4  # cores a chip (data movement only; a [NCORES, 1] row from (0, 0))
-# NC.7: ttnn.chunk_program kinds (ttnn/cpp/ttnn/operations/chunk_program/device/chunk_program_device_operation_types.hpp)
-K_PAGE_COPY, K_GLUED_ROWS, K_IDS, K_GLUED_IDS, K_DERIVE, K_OWNED, K_PAGE_MULTI = range(7)
+# NC.7: ttnn.bringup.chunk_program kinds (ttnn/ttnn/bringup/chunk_program_ttnn/device/chunk_program_device_operation_types.hpp)
+K_PAGE_COPY, K_GLUED_ROWS, _K_IDS, K_GLUED_IDS, K_DERIVE, K_OWNED, K_PAGE_MULTI = range(7)  # (_K_IDS: removed, CU.2)
 
 
 def native_plan(mesh, kind: int, consts, groups=(), sems=()):
@@ -212,7 +212,9 @@ class ServerIds:
 
 class IdsReorder:
     """POS_DYNAMIC=on: the engine's device input -> each chip's natural-order embedding ids, on the device (module
-    docstring). One gather output allocated at first use (load-time shaped), one prepared program for every start."""
+    docstring). One gather output allocated at first use (load-time shaped); the reorder itself runs in the
+    embedding's reader (``embed``, NC.9). CU.2 removed the stand-alone reorder (``__call__``, chunk_program kind
+    IDS_REORDER: NATIVE_FUSIONS=off only; bringup/REMOVED.md)."""
 
     def __init__(self, mesh, chunk: int, vocab: int):
         self.mesh = mesh
@@ -221,7 +223,6 @@ class IdsReorder:
         assert self.w * self.sp == self.chunk and self.w % 32 == 0, (chunk, self.sp)
         self.vmax = int(vocab) - 1
         self._gat = None
-        self._nplan = None  # NC.7: the native plan (made at the first call)
 
     def _gather(self, inp: ttnn.Tensor) -> ttnn.Tensor:
         from . import ccl
@@ -239,9 +240,9 @@ class IdsReorder:
         return self._gat
 
     def embed(self, inp: ttnn.Tensor, start: int, valid: int, weight: ttnn.Tensor, **kw) -> ttnn.Tensor:
-        """NC.9 (NATIVE_FUSIONS=on): ``ttnn.bringup.embedding(self(inp, start, valid), weight, **kw)`` in one program
-        after the SP all-gather: the embedding's reader reads each natural unit where this class's kernel reads it
-        (server_start / server_valid runtime values, clamp_max = vocab - 1). Same bytes, no ids tensor."""
+        """NC.9 (NATIVE_FUSIONS=on): the embedding of the natural-order ids in one program after the SP all-gather:
+        the embedding's reader reads each natural unit where the removed reorder kernel read it (server_start /
+        server_valid runtime values, clamp_max = vocab - 1). Same bytes, no ids tensor."""
         assert int(inp.shape[-1]) == self.w and inp.dtype == ttnn.uint32, (inp.shape, inp.dtype)
         src = self._gather(inp)
         e = ttnn.bringup.embedding(
@@ -255,26 +256,6 @@ class IdsReorder:
         if src is not self._gat and src is not inp:
             ttnn.deallocate(src)
         return e
-
-    def __call__(self, inp: ttnn.Tensor, start: int, valid: int) -> ttnn.Tensor:
-        """inp [SP, 1, W] uint32 (the engine's, a mesh row each; not consumed), the chunk at ``start`` with ``valid``
-        computed positions -> [1, W] uint32 ROW_MAJOR DRAM a chip (a new tensor: the caller frees it)."""
-        assert int(inp.shape[-1]) == self.w and inp.dtype == ttnn.uint32, (inp.shape, inp.dtype)
-        src = self._gather(inp)
-        out = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, self.w]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM
-        )
-        io = [src, out]
-        s = int(start)
-        iu, cs = (s % self.w) // 32, (s // self.w) % self.sp
-        vals = [iu, cs, max(0, min(int(valid), self.chunk))]
-        plan = getattr(self, "_nplan", None)  # (DS41-353: a held instance from before a reload has none)
-        if plan is None:
-            plan = self._nplan = native_plan(self.mesh, K_IDS, [self.w // 32, self.sp, self.vmax])
-        ttnn.bringup.chunk_program(io, plan, vals)
-        if src is not self._gat and src is not inp:
-            ttnn.deallocate(src)
-        return out
 
 
 # ----------------------------------------------------------------------- a glued chunk's engine ids, in model rows

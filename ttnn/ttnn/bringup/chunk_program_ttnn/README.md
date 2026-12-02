@@ -1,7 +1,7 @@
 # ttnn.bringup.chunk_program
 
 ## What it does
-Fork of the native `ttnn.chunk_program` (ttnn/cpp/ttnn/operations/chunk_program): the per-chunk programs of deepseek_v41_flash_d_p (page copy, glued RoPE rows, ids reorders, the glued header derive, the owned send, page copies of one page size, stamps; NC.7) with the glued chunk's segment cap a plan option: the derive kernel's and the glued ids kernel's segment slots, and the derive's header read, up to 8 segments (source: 6 and a 128-byte header). Everything else as the source op.
+Fork of the native `ttnn.chunk_program` (ttnn/cpp/ttnn/operations/chunk_program): the per-chunk programs of deepseek_v41_flash_d_p (page copy, glued RoPE rows, ids reorders, the glued header derive, the owned send, page copies of one page size, stamps; NC.7) with the glued chunk's segment cap a plan option: the derive kernel's and the glued ids kernel's segment slots, and the derive's header read, up to 8 segments (source: 6 and a 128-byte header). Everything else as the source op. CU.2 (2026-12-02): the source op is deleted (this fork is the op); kind IDS_REORDER (NATIVE_FUSIONS=off) and the derive's per-tile ckeep kernel (PACKED_CWRITE_FAST=off) are removed.
 
 ## Consider it instead of
 `ttnn.chunk_program`, when a packed chunk holds more than 6 segments (deepseek_v41_flash_d_p PACKED_SEGS_MAX 8).

@@ -25,7 +25,8 @@ namespace ttnn {
 //   memory_config          output placement when allocated (default DRAM interleaved)
 //   max_grid               cores (0, 0) .. (max_grid - 1) (default the whole compute grid)
 //   block_w, depth, rt     K tiles a block (default the widest that fits), K blocks buffered, row tiles a DST block
-//   w_layout               bank layout: w is then the layout's WIDTH_SHARDED DRAM weight (bank path)
+//   w_layout               bank layout (required since CU.2 removed the interleaved path): w is the layout's
+//                          WIDTH_SHARDED DRAM weight
 //   w_inflight, x_ahead, one_group   bank path knobs
 //   concat_out             output [1, 1, M, G N]: group g at columns g N .. (g + 1) N - 1 (nlp_concat_heads of the
 //                          [1, G, M, N] output, written directly; the same tiles)

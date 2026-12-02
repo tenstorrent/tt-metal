@@ -27,11 +27,6 @@ constexpr uint32_t READY = 0;
 constexpr uint32_t VALID = 1;
 }  // namespace sem
 
-// Compile-time args of gmm_reader.cpp (interleaved path); x's then w's TensorAccessorArgs follow from COUNT.
-namespace reader_ct {
-enum : uint32_t { MT, KT, NT, BW, PN, GX, CB_IN0, CB_IN1, IN0_TB, IN1_TB, PNX, COUNT };
-}  // namespace reader_ct
-
 // Compile-time args of gmm_bank_reader.cpp (bank path); x's TensorAccessorArgs follow from COUNT.
 namespace bank_reader_ct {
 enum : uint32_t { MT, KT, BW, PN, PNX, CB_IN0, CB_IN1, IN0_TB, IN1_TB, DEPTH, W_INFLIGHT, X_AHEAD, COUNT };
@@ -47,7 +42,7 @@ namespace compute_ct {
 enum : uint32_t { MT, BW, PN, NBLK, CB_IN0, CB_IN1, CB_PART, CB_OUT, RT, PNX, COUNT };
 }  // namespace compute_ct
 
-// Common runtime args of both readers.
+// Common runtime args of the reader (gmm_bank_reader.cpp; CU.2 removed the interleaved gmm_reader.cpp).
 namespace reader_common {
 enum : uint32_t { X_ADDR, W_ADDR, COUNT };
 }  // namespace reader_common
@@ -56,11 +51,6 @@ enum : uint32_t { X_ADDR, W_ADDR, COUNT };
 namespace writer_common {
 enum : uint32_t { Y_ADDR, COUNT };
 }  // namespace writer_common
-
-// Per-core runtime args of gmm_reader.cpp (MC_* and SENDER_* are physical NoC coordinates; MC_* are 0 when GX == 1).
-namespace reader_rt {
-enum : uint32_t { G, N0, SENDER, MC_X0, MC_X1, MC_Y, SENDER_X, SENDER_Y, COUNT };
-}  // namespace reader_rt
 
 // Per-core runtime args of gmm_bank_reader.cpp. PN is present only under GMM_PN_RT (one_group): COUNT without it,
 // COUNT_PN_RT with it.

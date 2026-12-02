@@ -5,7 +5,8 @@
 
 On the bring-up mesh (the resident runner's held mesh, BATCH_SHARED; run through
 models/demos/deepseek_v41_flash_d_p/tests/woa/test_woa_fork_bank.py), replicated random inputs: the bank path against
-today's interleaved path at the same knobs (bit-identical on every chip), against a torch reference, a repeat on fresh
+a torch fp64 reference, no farther from it than the stock batched ttnn.matmul (CU.2 removed the interleaved path this
+test compared against bit for bit), a repeat on fresh
 buffers (same bytes, a prepared-program cache hit); shapes from the smallest up to the 8x4's wo_a (8 x [160 | 256,
 4096] @ [4096, 1024], bfloat8_b); a G = 4 case (two banks a group); the CPU packing (every tile once, equal banks);
 refusals."""
@@ -85,24 +86,25 @@ def check(mesh, G, M, K, N, odt, bw, depth, rt, cpb, wi, xp, shape, sender):
     wb = bank.upload(wt, lay, mesh)
     ckc = _ckc(mesh)
     kw = dict(dtype=odt, compute_kernel_config=ckc, max_grid=ttnn.CoreCoord(11, 10), block_w=bw, depth=depth, rt=rt)
-    today = ttnn.bringup.grouped_matmul(x, w, **kw)
+    stock = ttnn.matmul(x, w, dtype=odt, compute_kernel_config=ckc, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     y = ttnn.bringup.grouped_matmul(x, wb, w_layout=lay, w_inflight=wi, x_ahead=xp, **kw)
     truth = _chips(x)[0] @ _chips(w)[0]
     got = _chips(y)
     rel = float((got[0] - truth).norm() / truth.norm())
-    d_today = _maxdiff(y, today)
+    rel_stock = float((_chips(stock)[0] - truth).norm() / truth.norm())
     # a repeat on fresh buffers (a prepared-program cache hit, the addresses patched)
     x2 = _dev(xt, mesh, ttnn.bfloat8_b)
     y2 = ttnn.bringup.grouped_matmul(x2, wb, w_layout=lay, w_inflight=wi, x_ahead=xp, **kw)
     d_rep = _maxdiff(y2, y)
     print(
-        f"[gmm-bank] {G}x[{M},{K}]@[{K},{N}] {odt} cores {len(lay.slots)}: vs today {d_today} repeat {d_rep} rel {rel:.2e}"
+        f"[gmm-bank] {G}x[{M},{K}]@[{K},{N}] {odt} cores {len(lay.slots)}: rel {rel:.2e} (stock {rel_stock:.2e}) "
+        f"repeat {d_rep}"
     )
-    assert d_today == 0.0, f"bank path differs from today's: max |d| {d_today}"
+    assert rel <= rel_stock * 1.05 + 1e-6, (rel, rel_stock)
     assert d_rep == 0.0, f"bank path not repeatable: max |d| {d_rep}"
     assert all(torch.equal(c, got[0]) for c in got), "chips differ"
     assert rel < 2e-2, rel  # (bfp8 inputs and weights vs their exact product: the shipped path's own error)
-    for t in (x, w, wb, today, y, x2, y2):
+    for t in (x, w, wb, stock, y, x2, y2):
         ttnn.deallocate(t)
 
 
@@ -116,6 +118,8 @@ def test_grouped_matmul_bank_refusals(mesh_device, expect_error):
     w = _dev(torch.randn(1, 8, 256, 1024), mesh, ttnn.bfloat8_b)
     with expect_error(AssertionError, "w_layout needs the bank tensor"):
         ttnn.bringup.grouped_matmul(x, w, w_layout=lay, compute_kernel_config=_ckc(mesh))
+    with expect_error(AssertionError, "grouped_matmul: w_layout is required (the interleaved path was removed)"):
+        ttnn.bringup.grouped_matmul(x, w, compute_kernel_config=_ckc(mesh))  # (CU.2)
     assert bank.plan(mesh, 8, 256, 1024, max_cores=95) is None  # (96 cores over the cap)
     assert bank.plan(mesh, 8, 256, 1024, max_cores=110, cores_per_bank=11) is None  # (odd: no 2-row band)
     assert bank.plan(mesh, 3, 256, 96, max_cores=110) is None  # (9 units over 8 banks: no padding, OV-3)

@@ -149,3 +149,19 @@ Source: none (new op), deepseek_v41_flash_d_p P.81 (OWNER 2026-11-18: attention 
   run_prepared) is removed; that route ran through it. The native C++ op is unchanged.
 - Needed by: none (tests that compared against it: deepseek_v41_flash_d_p tests/native/test_gmm_native_layer.py (tests/woa), tests/woa (NC.1 only)).
 - Files: generic/ (deleted), README.md
+
+### Interleaved path removed: w_layout required (CU.2)
+- What: the native op's interleaved program (no `w_layout`: interleaved_descriptor, the C++ interleaved planner,
+  check_dest_fit, kernel gmm_reader.cpp, args reader_ct / reader_rt) is removed; a call without `w_layout` raises
+  AssertionError "grouped_matmul: w_layout is required (the interleaved path was removed)". The bank path's program,
+  key and options (one_group, concat_out, w_inflight, x_ahead, FIX.42 sub-blocks) are unchanged. The Python `plan` /
+  `supported` stay (the model's shape check before its bank call).
+- Why: OWNER 2026-12-02 cleanup: only WOA_BANK=off (removed in CU.1) reached it. Restore:
+  `git show 38cc2102a44:ttnn/cpp/ttnn/operations/grouped_matmul/<file>`.
+- Tests: tests/unit/test_grouped_matmul.py (interleaved only) deleted; test_grouped_matmul_bank.py now checks the
+  bank path against fp64 and the stock batched ttnn.matmul (rel <= stock x 1.05) instead of bit-identity with the
+  interleaved path, plus the new refusal; test_grouped_matmul_concat_out.py runs the bank path only. Not run on the 8x4
+  in this step (owner: no fork regression suites on the 8x4).
+- Needed by: deepseek_v41_flash_d_p CU.2
+- Files: grouped_matmul.py, tests/unit/test_grouped_matmul.py (deleted), tests/unit/test_grouped_matmul_bank.py,
+  tests/unit/test_grouped_matmul_concat_out.py; the native op ttnn/cpp/ttnn/operations/grouped_matmul

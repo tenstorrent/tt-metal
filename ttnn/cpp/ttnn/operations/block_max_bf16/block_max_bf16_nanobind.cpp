@@ -18,11 +18,7 @@ void bind_block_max_bf16_operation(nb::module_& mod) {
         R"doc(
         Block maxima to bf16, for the exact block pre-selected top-k (deepseek_v41_flash_d_p PB.BM).
 
-        Reduce (``strip_major=False``): block_max [.., R, NI] float32 ROW_MAJOR (bf16 values widened) ->
-        [.., R, NI / factor] bfloat16 ROW_MAJOR, column b = the max of input columns [b factor, (b + 1) factor)
-        (exact), for the first ``n`` output columns (rounded up to 8; the rest not written).
-
-        Strip-major (``strip_major=True``, PB.FBM): block_max [.., S NB / 8, 256] bfloat16 ROW_MAJOR, strip-major in
+        Strip-major (``strip_major=True``, required, PB.FBM): block_max [.., S NB / 8, 256] bfloat16 ROW_MAJOR, strip-major in
         512-byte pages of 8 blocks -> ``output_tensor`` [.., 32 S, NB] bfloat16 ROW_MAJOR (required: it gives S and
         NB; a transpose of each strip, exact), the first ``n`` blocks (rounded up to 8).
 
@@ -30,7 +26,6 @@ void bind_block_max_bf16_operation(nb::module_& mod) {
             block_max (ttnn.Tensor): the input, DRAM interleaved ROW_MAJOR.
 
         Keyword Args:
-            factor (int): a power of two <= 16 (1 with strip_major). Defaults to 1.
             n (int, optional): output columns / blocks, a runtime value (one program for every n).
             n_tensor (ttnn.Tensor, optional): [1] uint32 ROW_MAJOR DRAM tensor holding n, read on the device.
                 Exactly one of n / n_tensor.
@@ -38,7 +33,8 @@ void bind_block_max_bf16_operation(nb::module_& mod) {
             memory_config (ttnn.MemoryConfig, optional): output placement; defaults to DRAM interleaved.
             max_grid (ttnn.CoreCoord or tuple[int, int], optional): cap on the worker grid (x, y); defaults to the
                 whole grid.
-            strip_major (bool): the strip-major transpose instead of the reduce. Defaults to False.
+            strip_major (bool): must be True (the reduce, ``strip_major=False`` with ``factor``, was removed by
+                deepseek_v41_flash_d_p CU.2). Defaults to False for the callers' keyword.
 
         Returns:
             ttnn.Tensor: the output (``output_tensor`` when given).
@@ -49,7 +45,6 @@ void bind_block_max_bf16_operation(nb::module_& mod) {
         &ttnn::block_max_bf16,
         nb::arg("block_max"),
         nb::kw_only(),
-        nb::arg("factor") = 1,
         nb::arg("n") = nb::none(),
         nb::arg("n_tensor") = nb::none(),
         nb::arg("output_tensor") = nb::none(),

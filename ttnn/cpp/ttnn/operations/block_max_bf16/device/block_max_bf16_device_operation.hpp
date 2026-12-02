@@ -23,7 +23,7 @@ struct BlockMaxBf16DeviceOperation {
     using tensor_args_t = BlockMaxBf16Inputs;
     using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
-    using program_factory_t = std::variant<BlockMaxReduceProgramFactory, BlockMaxStripProgramFactory>;
+    using program_factory_t = std::variant<BlockMaxStripProgramFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 

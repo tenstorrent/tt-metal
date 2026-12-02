@@ -71,24 +71,17 @@ Tensor grouped_matmul(
     const std::vector<std::string>& diag,
     bool concat_out) {
     check_interleaved_dram(x);
-    if (w_layout.has_value()) {
-        check_bank_w(w, *w_layout);
-    } else {
-        check_interleaved_dram(w);
-    }
+    // CU.2 (deepseek_v41_flash_d_p): the interleaved path (no w_layout: WOA_BANK=off only) was removed.
+    assert_that(w_layout.has_value(), "grouped_matmul: w_layout is required (the interleaved path was removed)");
+    check_bank_w(w, *w_layout);
 
     GroupedMatmulParams params;
     params.output_dtype = dtype.value_or(x.dtype());
 
     const auto& xs = x.logical_shape();
-    const auto& ws = w.logical_shape();
-    // (the bank path's w is the layout's 2-D bank tensor: only the interleaved w gives the output's N)
-    assert_that(
-        xs.rank() == 4 && (w_layout.has_value() || ws.rank() == 4),
-        "grouped_matmul: x {} and w {} must be rank 4",
-        xs,
-        ws);
-    const uint32_t n = w_layout.has_value() ? w_layout->NT * tt::constants::TILE_WIDTH : ws[3];
+    // (w is the layout's 2-D bank tensor: the layout gives the output's N)
+    assert_that(xs.rank() == 4, "grouped_matmul: x {} must be rank 4", xs);
+    const uint32_t n = w_layout->NT * tt::constants::TILE_WIDTH;
     const ttnn::Shape out_shape =
         concat_out ? ttnn::Shape({1, 1, xs[2], xs[1] * n}) : ttnn::Shape({1, xs[1], xs[2], n});
     params.concat_out = concat_out;
@@ -142,12 +135,10 @@ Tensor grouped_matmul(
     params.block_w = block_w.value_or(0);
     params.depth = depth;
     params.rt = rt;
-    if (w_layout.has_value()) {
-        params.bank_layout = w_layout;
-        params.w_inflight = w_inflight;
-        params.x_ahead = x_ahead;
-        params.one_group = one_group;
-    }
+    params.bank_layout = w_layout;
+    params.w_inflight = w_inflight;
+    params.x_ahead = x_ahead;
+    params.one_group = one_group;
     return ttnn::prim::grouped_matmul(x, w, output_tensor, params);
 }
 

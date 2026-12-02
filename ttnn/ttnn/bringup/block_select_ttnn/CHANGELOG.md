@@ -65,3 +65,13 @@ PB.BM (OWNER 2026-11-21: indexer top-k by exact block-max pre-selection).
   run_prepared) is removed; that route ran through it. The native C++ op is unchanged.
 - Needed by: none (tests that compared against it: deepseek_v41_flash_d_p tests/native/test_native_block_select.py, tests/woa (NC.1 only)).
 - Files: generic/ (deleted), README.md
+
+### block_max_bf16: the reduce path removed, strip_major required (CU.2)
+- What: the native ttnn.block_max_bf16's reduce (`strip_major=False`: fp32 maxes -> bf16 maxes of `factor` columns;
+  argument `factor`, BlockMaxReduceProgramFactory, kernel block_max_bf16.cpp) is removed; `strip_major=True` is
+  required (TT_FATAL otherwise). The strip-major program is unchanged.
+- Why: OWNER 2026-12-02 cleanup: only INDEXER_BMAX_COMPUTE=off (removed in CU.1) reached it. Restore:
+  `git show 38cc2102a44:ttnn/cpp/ttnn/operations/block_max_bf16/<file>`.
+- Tests: the reduce cases of tests/unit/test_block_select.py removed (not run on the 8x4 in this step).
+- Needed by: deepseek_v41_flash_d_p CU.2
+- Files: block_select.py, tests/unit/test_block_select.py; the native op ttnn/cpp/ttnn/operations/block_max_bf16

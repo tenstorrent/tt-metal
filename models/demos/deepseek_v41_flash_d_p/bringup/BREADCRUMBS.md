@@ -2122,3 +2122,36 @@
 - The full model was not loaded for iteration. Only CPU import checks ran; the gate runs the device units.
 - Rule 20: no per-chunk value is new or changed, because each folded switch was a host-side constant.
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate CU.1 --spec $BRINGUP_SPEC --check`.
+
+## CU.2 (fix.1, 2026-12-02): cleanup step 2, C++ (native ops, fork copies, fork options)
+
+- Removed (each item with its last commit, 38cc2102a44, in bringup/REMOVED.md; details in results/CU.2_report.md):
+  - native `ttnn.chunk_program` / `ttnn.layer_send` (ttnn/cpp/ttnn/operations/{chunk_program,layer_send}, their
+    nanobind registration and CMake wiring) and tests/native. The forks chunk_program_ttnn / layer_send_ttnn have
+    their own kernels and headers; grep found no include or link of the native copies.
+  - the high_bw_all_gather_ttnn fork (`gathered_dim_start`): its only caller was a non-owned bfp4 history.
+    PACKED_CHIPS=on makes every packed chunk chip-aligned, so bfp4 histories are always owned groups (owned_range).
+    bf16 histories have no records (src None) and take `_gather_full`. prefetch_gather_range now asserts src None.
+  - chunk_program_ttnn kind IDS_REORDER (NATIVE_FUSIONS=off) and derive.cpp's `#elif D_CKEEP` (CWRITE_FAST=off).
+  - native block_max_bf16's reduce (factor) path: strip_major=True is required.
+  - native grouped_matmul's interleaved path: w_layout is required.
+- Kept, and why:
+  - moe_tail: `MoEBlock.__init__` (models/demos/moe_block/tt/moe_block.py) calls `mb.plan_moe_tail` on every block
+    build. `_own_rows` also falls back to `blk()` (moe_tail) for splits, row blocks or pad rows. That file is outside
+    this task's paths.
+  - ckv_bfp4 `prepared=`: tt/history_gather.py:364 still passes it, and fork_calls_block.json records it.
+  - fabric_reduce_scatter exact_fp32_add: tt/ccl.py still calls it; CU.1 left that arm for a follow-up.
+  - derive.cpp ALIGN_ROWS=0 arms; flat_routed_expert down_weights_bf4 (MoE, owner: do not touch); grouped_matmul
+    one_group=False (a bank option with a default).
+- Gotchas:
+  - `git rm` stages the deletions. The clang-format hook then refuses ("files would be modified but have unstaged
+    changes"). Fix: `git reset -q`, then run clang-format -i on the changed C++, then the hooks again.
+  - After clang-format, run an incremental build_metal.sh (3 units, under a minute) so the binary matches the source.
+  - `ttnn.chunk_program` still resolves after the deletion: it is the fork's op. The fork binds under the native
+    name, and ttnn/__init__ attaches it at the top level too.
+- Build: one full ./build_metal.sh (rc 0), plus one incremental rebuild after the formatter.
+- Rule 20: no per-chunk value changed. The removed paths were unreachable, so the shipped programs and their runtime
+  args are the same (glued ids: the same descriptor).
+- No full model load for iteration: the checks were CPU-only (py_compile, ttnn import and binding checks, model
+  imports). The gate runs the device units.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate CU.2 --spec $BRINGUP_SPEC --check`.

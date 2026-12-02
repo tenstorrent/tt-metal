@@ -26,7 +26,6 @@ std::shared_ptr<const ChunkPlan> chunk_program_plan(
 // One call of a per-chunk program of deepseek_v41_flash_d_p (in place; returns io[0]):
 //   PAGE_COPY    io [src, dst]                          values [s0, d0, n, nb, ss, ds]
 //   GLUED_ROWS   io (table, out) x pairs                values every mesh row's pieces (GWORDS a row)
-//   IDS_REORDER  io [gathered input, dst]               values [iu, cs, valid]
 //   GLUED_IDS    io [input, dst]                        values []
 //   DERIVE       io [header, the sections' outputs]     values [header byte offset, the sections' values]
 //   OWNED_SEND   io [out, a record buffer]              values [record buffers, lo, hi, map words]

@@ -92,36 +92,14 @@ DRAIN_LOG: list = (
 )  # (diagnostic, GE.1, with history_gather.TRACE on) per deadline drain: (source, slot before, after)
 DRAIN_KINDS: list = []  # (diagnostic, GZ.1) DRAIN_LOG's deadline kinds ("k" / "h" / "all"), the packed drains'
 
-K_STAMP = 7  # P1.8: ttnn.chunk_program's STAMP kind (chunk_program_device_operation_types.hpp)
-_STAMP_KERNEL = r"""
-#include <cstdint>
-#include "api/dataflow/dataflow_api.h"
-
-constexpr auto d_args = TensorAccessorArgs<0>();
-
-void kernel_main() {
-    const uint32_t dst = get_arg_val<uint32_t>(0);
-    const uint32_t slot = get_arg_val<uint32_t>(1);
-    const auto d = TensorAccessor(d_args, dst, 64);
-    const uint32_t l1 = get_write_ptr(0);
-    volatile tt_reg_ptr uint32_t* clo = reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
-    volatile tt_reg_ptr uint32_t* chi = reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_H);
-    const uint32_t lo = clo[0];
-    const uint32_t hi = chi[0];
-    volatile tt_l1_ptr uint32_t* b = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1);
-    b[0] = lo;
-    b[1] = hi;
-    noc_async_write(l1, d.get_noc_addr(slot), 64);
-    noc_async_write_barrier();
-}
-"""
+K_STAMP = 7  # P1.8: ttnn.bringup.chunk_program's STAMP kind (chunk_program_device_operation_types.hpp)
 
 
 class Stamps:
     """(diagnostic) The chip wall clock into slot ``i`` of a [1, 1, SLOTS, 16] uint32 DRAM buffer, every chip, from one
-    core of sub-device 0 (``compute``) or 1 (``gather``): one native program each (P1.8: ttnn.chunk_program kind STAMP,
-    the kernel above verbatim in chunk_program/device/kernels/stamp.cpp), the slot a runtime value. ``_build`` is the
-    Python descriptor of the same program (tests/native/test_native_p18.py's reference through ttnn.generic_op)."""
+    core of sub-device 0 (``compute``) or 1 (``gather``): one native program each (P1.8: ttnn.bringup.chunk_program kind
+    STAMP, chunk_program_ttnn/device/kernels/stamp.cpp), the slot a runtime value. CU.2 removed the Python kernel
+    string and ``_build`` (tests/native/test_native_p18.py's generic_op reference; bringup/REMOVED.md)."""
 
     SLOTS = 4096
 
@@ -133,33 +111,6 @@ class Stamps:
         g = mesh.compute_with_storage_grid_size()
         self.cores = {"compute": (0, 0), "gather": (g.x - 1, 0)}
         self._pp = {}
-
-    def _build(self, core, slot: int = 0):
-        sp, tp = tuple(self.mesh.shape)
-        crs = _rect(core[0], core[1], core[0], core[1])
-        prog = ttnn.ProgramDescriptor()
-        prog.cbs = [
-            ttnn.CBDescriptor(
-                total_size=64, core_ranges=crs, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint8, 64)]
-            )
-        ]
-        rt = ttnn.RuntimeArgs()
-        rt[core[0]][core[1]] = [int(self.buf.buffer_address()), int(slot)]
-        prog.kernels = [
-            ttnn.KernelDescriptor(
-                kernel_source=_STAMP_KERNEL,
-                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                core_ranges=crs,
-                compile_time_args=list(ttnn.TensorAccessorArgs(self.buf).get_compile_time_args()),
-                runtime_args=rt,
-                config=ttnn.DataMovementConfigDescriptor(
-                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
-                ),
-            )
-        ]
-        md = ttnn.MeshProgramDescriptor()
-        md[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(sp - 1, tp - 1))] = prog
-        return md
 
     def __call__(self, where: str) -> int:
         """Stamp now (in queue order) from ``where``'s core; returns the slot."""
@@ -737,7 +688,7 @@ class Hide:
         order (per layer: its tails region at a source layer, its index top-k, its attention phase; the decodes at the
         first engram layer), each given rows worth its estimated cover (``cover``: ms of gathering it hides), the most
         urgent source first, its items largest first, an item cut where a region's cover ends (a piece = an owner's
-        row range, ttnn.bringup.high_bw_all_gather gathered_dim_start). What no region before the reader takes is
+        row range: history_gather.owned_range; CU.2 removed the non-owned bfp4 range gather). What no region before the reader takes is
         gathered serially at the source's table (``_long_flush``: next to the links, ~2.4x faster than on the
         gather column)."""
         m = self.oc.model

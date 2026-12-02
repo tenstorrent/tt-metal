@@ -149,45 +149,6 @@ void write_common_args(Program& program, const CallArgs& call) {
 
 }  // namespace
 
-ProgramDescriptor BlockMaxReduceProgramFactory::create_descriptor(
-    const BlockMaxBf16Params& attrs, const BlockMaxBf16Inputs& t, Tensor& output) {
-    const uint32_t factor = attrs.factor;
-    TT_FATAL(factor >= 1 && factor <= 16 && (factor & (factor - 1)) == 0, "block_max_bf16: factor {}", factor);
-    const auto ni = static_cast<uint32_t>(t.input.logical_shape()[-1]);
-    const auto [gx, gy] = block_max_grid(attrs, t.input);
-    const uint32_t span = tt::round_up(
-        (args::CAST_CHUNK * 4) + (args::CAST_CHUNK / factor * 2) + args::SCRATCH_ALIGN, args::SCRATCH_ALIGN);
-    const uint32_t scratch = args::SCRATCH_ALIGN + (4 * span);  // two RISCs x two buffers
-
-    std::vector<uint32_t> ct(args::reduce_ct::COUNT);
-    ct[args::reduce_ct::CB] = args::cb::SCRATCH;
-    ct[args::reduce_ct::FACTOR] = factor;
-    ct[args::reduce_ct::NI] = ni;
-    ct[args::reduce_ct::GX] = gx;
-    ct[args::reduce_ct::NCORES] = gx * gy;
-    ct[args::reduce_ct::CHUNK] = args::CAST_CHUNK;
-    ct[args::reduce_ct::HAS_LEN] = t.n_tensor.has_value() ? 1u : 0u;
-    return build_descriptor(
-        "block_max_bf16.cpp", ct, args::reduce_ct::HALF, block_max_rows(t.input), scratch, gx, gy, attrs, t, output);
-}
-
-void BlockMaxReduceProgramFactory::override_runtime_arguments(
-    Program& program,
-    const BlockMaxBf16Params& attrs,
-    const BlockMaxBf16Inputs& t,
-    Tensor& output,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    const bool has_len = t.n_tensor.has_value();
-    write_common_args(
-        program,
-        CallArgs{
-            .in_addr = t.input.buffer()->address(),
-            .out_addr = output.buffer()->address(),
-            .len_addr = has_len ? t.n_tensor->buffer()->address() : 0u,
-            .n = has_len ? 0u : attrs.n,  // n is out of the key: re-applied here
-        });
-}
-
 ProgramDescriptor BlockMaxStripProgramFactory::create_descriptor(
     const BlockMaxBf16Params& attrs, const BlockMaxBf16Inputs& t, Tensor& output) {
     const auto nb = static_cast<uint32_t>(output.logical_shape()[-1]);

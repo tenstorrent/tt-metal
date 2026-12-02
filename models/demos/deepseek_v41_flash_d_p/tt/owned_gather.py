@@ -6,7 +6,7 @@ ONLY to the chips that segment owns, every chip receiving exactly one history (i
 KV source.
 
 Today (off) every (source, segment) history is all-gathered over the whole mesh into the segment's own lane buffer on
-every chip (ttnn.experimental / bringup.high_bw_all_gather): N segments = N histories into every chip and N buffers.
+every chip (ttnn.experimental.high_bw_all_gather): N segments = N histories into every chip and N buffers.
 
 This program (one prepared program a geometry, every layout a set of runtime values):
 

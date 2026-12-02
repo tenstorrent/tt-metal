@@ -310,8 +310,8 @@ class TtIndexer:
         # PB.BM (INDEXER_BLOCK_SELECT): the block path's persistent buffers a capacity (setup); plain indexers only (the
         # candidate source's block maxes are pinned, the re-index layers' scores biased: neither is eligible)
         self.bsel_ok = type(self) is TtIndexer
-        # capacity T -> {"bm8": the writer's block max fp32 [1, 1, Sq, NB8] (INDEXER_BMAX_COMPUTE=off), "strip": the
-        # compute kernel's strip-major bf16 [1, 1, Sq / 32 x NB / 8, 256] (on), "bm": bf16 [1, 1, Sq, NB], "gath": gathered}
+        # capacity T -> {"strip": the compute kernel's strip-major bf16 [1, 1, Sq / 32 x NB / 8, 256], "bm": bf16
+        # [1, 1, Sq, NB], "gath": gathered}
         self._bsel = {}
 
     def share(self, memo, kv_src: int | None) -> None:
@@ -350,30 +350,17 @@ class TtIndexer:
                 "bm": alloc([1, 1, sq, nb], ttnn.bfloat16),
                 "gath": alloc([1, 1, sq, self.topk * BSEL_BLOCK], ttnn.bfloat16),
             }
-        cmax = bmax_compute_on()
-        key = "strip" if cmax else "bm8"
+        key = "strip"
         if key not in hit:
-            if (
-                cmax
-            ):  # PB.FBM: the score op's compute-kernel maxes, strip-major (a block's 32 row maxes: 64 B), 512 B pages
-                assert sq % 32 == 0 and nb % 8 == 0, (sq, nb)
-                hit[key] = alloc([1, 1, sq // 32 * nb // 8, 256], ttnn.bfloat16)
-            else:  # (block_max_out: NB8 * 8 >= T; whole 16-byte bf16 runs after the fold)
-                hit[key] = ttnn.zeros(
-                    [1, 1, sq, nb * (BSEL_BLOCK // SCORE_BLOCK)],
-                    dtype=ttnn.float32,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                    device=self.mesh,
-                    memory_config=DRAM,
-                )
+            # PB.FBM: the score op's compute-kernel maxes, strip-major (a block's 32 row maxes: 64 B), 512 B pages
+            assert sq % 32 == 0 and nb % 8 == 0, (sq, nb)
+            hit[key] = alloc([1, 1, sq // 32 * nb // 8, 256], ttnn.bfloat16)
         return hit[key], hit["bm"], hit["gath"]
 
     def bsel_epilogue(self, t: int) -> dict:
-        """The score op's block epilogue of the block path (INDEXER_BMAX_COMPUTE: on = the compute kernel's 32-key
-        maxes, strip-major bf16; off = the writer's 8-key fp32 maxes)."""
-        if bmax_compute_on():
-            return dict(block_keys=BSEL_BLOCK, block_max_out=self.bsel_buffers(t)[0], block_max_compute=True)
-        return dict(block_keys=SCORE_BLOCK, block_max_out=self.bsel_buffers(t)[0])
+        """The score op's block epilogue of the block path (INDEXER_BMAX_COMPUTE=on: the compute kernel's 32-key
+        maxes, strip-major bf16; CU.1 / CU.2 removed off's writer 8-key fp32 maxes + block_max_bf16's fold)."""
+        return dict(block_keys=BSEL_BLOCK, block_max_out=self.bsel_buffers(t)[0], block_max_compute=True)
 
     def block_topk(
         self, logits: ttnn.Tensor, t: int, n: int | None = None, n_tensor=None, phase=None, keys_vl=None
@@ -390,10 +377,8 @@ class TtIndexer:
         mg = dm_grid()
         kw = dict(n=int(n)) if n_tensor is None else dict(n_tensor=n_tensor)
         profiler.signpost("indexer_bmax")  # (PB.BM's sections: the fold, the top-k's, the gather)
-        if bmax_compute_on():  # PB.FBM: the compute kernel's strip-major maxes -> [Sq, NB] (a transpose)
-            ttnn.bringup.block_max_bf16(src_max, strip_major=True, output_tensor=bm, max_grid=mg, **kw)
-        else:
-            ttnn.bringup.block_max_bf16(src_max, factor=BSEL_BLOCK // SCORE_BLOCK, output_tensor=bm, max_grid=mg, **kw)
+        # PB.FBM: the compute kernel's strip-major maxes -> [Sq, NB] (a transpose)
+        ttnn.bringup.block_max_bf16(src_max, strip_major=True, output_tensor=bm, max_grid=mg, **kw)
         src = bm if phase is None else phase(bm)
         vl = dict(valid_length=int(n)) if n_tensor is None else dict(valid_length_tensor=n_tensor)
         profiler.signpost("indexer_topk")

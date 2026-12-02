@@ -16,9 +16,6 @@ void bind_layer_send_operation(nb::module_& mod);
 namespace ttnn::operations::bringup::chunk_program {
 void bind_chunk_program_operation(nb::module_& mod);
 }
-namespace ttnn::operations::bringup::high_bw_all_gather::detail {
-void bind_experimental_high_bw_all_gather_operation(nb::module_& mod);
-}
 namespace ttnn::operations::bringup::moe_block {
 void bind_moe_block(nb::module_& mod);
 }
@@ -82,7 +79,6 @@ void py_module(nb::module_& mod) {
     // BEGIN FORKED OPS (fork_op.py)
     ::ttnn::operations::bringup::layer_send::bind_layer_send_operation(mod);
     ::ttnn::operations::bringup::chunk_program::bind_chunk_program_operation(mod);
-    ::ttnn::operations::bringup::high_bw_all_gather::detail::bind_experimental_high_bw_all_gather_operation(mod);
     ::ttnn::operations::bringup::moe_block::bind_moe_block(mod);
     ::ttnn::operations::bringup::detail::bind_rotary_embedding_indexed(mod);
     ::ttnn::operations::bringup::topk_large_indices::detail::bind_topk_large_indices(mod);

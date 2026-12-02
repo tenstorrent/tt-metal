@@ -93,43 +93,7 @@ def check_block_select(mesh, rows: int = 96, seed: int = 0) -> dict:
         for t in (st, it, got, pt, keys):
             ttnn.deallocate(t)
         n += 1
-    # block_max_bf16: fp32 maxes of bf16 values (ties, -inf, negative rows), factor 1 / 4, n as a value / a tensor
-    for NI, F, nn in ((8192, 4, 1000), (8192, 1, 8192), (4096, 4, 3), (2048, 16, 128)):
-        x = torch.randn(1, 1, rows, NI, generator=g).to(torch.bfloat16).float()
-        x[..., 0, :] = -x[..., 0, :].abs() - 1  # every value negative
-        x[..., 1, ::3] = float("-inf")
-        x[..., 2, :] = float("-inf")
-        x = x.to(torch.bfloat16).float()  # (bf16 values widened, as the score op's block maxes)
-        xt = _up(x, mesh, ttnn.float32)
-        want = x.view(1, 1, rows, NI // F, F).amax(-1).to(torch.bfloat16)
-        m = min(-(-nn // 8) * 8, NI // F)
-        for use_t in (False, True):
-            prev = torch.full((1, 1, rows, NI // F), 7.0, dtype=torch.bfloat16)
-            ot = _up(prev, mesh, ttnn.bfloat16)
-            if use_t:
-                lt = _up(torch.tensor([nn], dtype=torch.int32).view(1, 1, 1, 1), mesh, ttnn.uint32)
-                got = ttnn.bringup.block_max_bf16(xt, factor=F, n_tensor=lt, output_tensor=ot)
-                ttnn.deallocate(lt)
-            else:
-                got = ttnn.bringup.block_max_bf16(xt, factor=F, n=nn, output_tensor=ot)
-            d = _down(got, mesh)
-            bad = (d[..., :m].view(torch.int16) != want[..., :m].view(torch.int16)).nonzero()
-            if len(bad):
-                r_, c_ = int(bad[0][2]), int(bad[0][3])
-                print(
-                    "block_max_bf16 mismatch",
-                    (NI, F, nn, use_t),
-                    len(bad),
-                    bad[:8].tolist(),
-                    x[0, 0, r_, c_ * F : c_ * F + F].tolist(),
-                    d[0, 0, r_, c_].item(),
-                    want[0, 0, r_, c_].item(),
-                )
-            assert not len(bad), (NI, F, nn, use_t)
-            assert torch.equal(d[..., m:].view(torch.int16), prev[..., m:].view(torch.int16)), "wrote past n"
-            ttnn.deallocate(got)
-        ttnn.deallocate(xt)
-        n += 1
+    # (block_max_bf16's reduce, strip_major=False with factor: removed by deepseek_v41_flash_d_p CU.2)
     # block_max_bf16(strip_major=True) (PB.FBM): [S, NB 32] strip-major bf16 -> [32 S, NB], the first n blocks (to 8)
     for S, NB, nn in ((8, 16384, 16384), (8, 2176, 2176), (3, 512, 77), (2, 264, 1), (5, 4096, 1000)):
         x = torch.randn(1, 1, S, NB * 32)

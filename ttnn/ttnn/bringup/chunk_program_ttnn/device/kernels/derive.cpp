@@ -197,11 +197,12 @@ void kernel_main() {
 
 #if D_CKEEP && CKEEP_FAST
     {
-        // PB.GAP (PACKED_CWRITE_FAST=on): the same tiles as below. Compressed row i is kept when its model row i RAT is
-        // in a segment's computed rows [off, off + rows), i.e. i in [ceil(off / RAT), ceil((off + rows) / RAT)): a
-        // tile's 32 rows as a bit mask (one OR of shifted runs a segment), only column 0 written (rows r < 16 at 16 r,
-        // rows 16..31 at 512 + 16 (r - 16); the rest of the L1 batch is zeroed once), CK_B tiles behind one write
-        // barrier (was: 2 KB zeroed, 32 x segments compares and a barrier a tile: 1.13 ms for 4096 rows on the 8x4)
+        // PB.GAP (PACKED_CWRITE_FAST=on): the tiles the per-tile kernel wrote (removed by CU.2). Compressed row i is
+        // kept when its model row i RAT is in a segment's computed rows [off, off + rows), i.e. i in [ceil(off / RAT),
+        // ceil((off + rows) / RAT)): a tile's 32 rows as a bit mask (one OR of shifted runs a segment), only column 0
+        // written (rows r < 16 at 16 r, rows 16..31 at 512 + 16 (r - 16); the rest of the L1 batch is zeroed once),
+        // CK_B tiles behind one write barrier (was: 2 KB zeroed, 32 x segments compares and a barrier a tile: 1.13 ms
+        // for 4096 rows on the 8x4)
         const auto O0 = TensorAccessor(o0_args, get_arg_val<uint32_t>(1), P0);
         constexpr uint32_t RAT = CHUNK / A0;  // (model rows a compressed row)
         constexpr uint32_t CK_B = 8;          // tiles a batch (8 x 2 KB: the CB's 16 KB behind the header slot)
@@ -236,26 +237,7 @@ void kernel_main() {
         }
     }
 #elif D_CKEEP
-    {
-        const auto O0 = TensorAccessor(o0_args, get_arg_val<uint32_t>(1), P0);
-        volatile tt_l1_ptr uint16_t* t16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(buf);
-        constexpr uint32_t RAT = CHUNK / A0;  // (model rows a compressed row)
-        for (uint32_t t = 0; t < A0 / 32; ++t) {
-            zero_words(buf, 512);
-            for (uint32_t r = 0; r < 32; ++r) {
-                const uint32_t m = (32 * t + r) * RAT;  // (a compressed row of a segment's computed rows)
-                bool in = false;
-                for (uint32_t j = 0; j < ns; ++j) {
-                    in = in || (s[j].off <= m && m < s[j].off + s[j].rows);
-                }
-                if (in) {
-                    t16[((r >> 4) << 9) + ((r & 15) << 4)] = 0x3F80;
-                }
-            }
-            noc_async_write(buf, O0.get_noc_addr(t), 2048);
-            noc_async_write_barrier();
-        }
-    }
+#error "D_CKEEP without CKEEP_FAST was removed (CU.2: PACKED_CWRITE_FAST=off only)"
 #endif
 
 #if D_IDX

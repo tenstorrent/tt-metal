@@ -16,6 +16,7 @@ std::shared_ptr<const ChunkPlan> chunk_program_plan(
     const std::vector<uint32_t>& sems) {
     namespace cp = ::ttnn::operations::bringup::chunk_program;
     TT_FATAL(kind <= static_cast<uint32_t>(cp::ChunkKind::STAMP), "chunk_program_plan: unknown kind {}", kind);
+    TT_FATAL(kind != 2, "chunk_program_plan: kind 2 (IDS_REORDER) was removed (CU.2; NATIVE_FUSIONS=off only)");
     auto p = std::make_shared<cp::ChunkPlan>();
     p->kind = static_cast<cp::ChunkKind>(kind);
     p->rows = rows;

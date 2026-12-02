@@ -10,6 +10,10 @@ program, checks its inputs (refusals raise AssertionError, as the Python op's as
 This module keeps ``supported`` (whether a call has a layout, asked by models before they call) and ``column_split``
 (bank.py's column split), and the public entry point.
 
+CU.2 (deepseek_v41_flash_d_p, 2026-12-02): the C++ op runs the bank path only (``w_layout`` required); the
+interleaved program (gmm_reader.cpp, the description below) was removed with its only model caller (WOA_BANK=off).
+``plan`` / ``supported`` stay: they are the model's shape check before its bank call.
+
     grid      G rows (one a group) x GX columns (GX <= the grid width, <= Nt); core (cx, g): all MT row tiles x the
               PN(cx) column tiles from n0(cx) of group g (column_split: as even as possible)
     in0       x[g] streamed in K blocks of BW tiles, multicast along the row from its column-0 core

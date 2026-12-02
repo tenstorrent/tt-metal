@@ -36,11 +36,10 @@ block_gather = ttnn.block_gather
 block_keys = ttnn.block_keys
 
 
-# block_max_bf16(block_max, *, factor=1, n=None, n_tensor=None, output_tensor=None, memory_config=None,
-# max_grid=None, strip_major=False): the native C++ operation (ttnn/cpp/ttnn/operations/block_max_bf16).
-#   strip_major (PB.FBM): block_max [.., S NB / 8, 256] bf16 ROW_MAJOR, strip-major in 512-byte pages of 8 blocks ->
-#   output_tensor [.., 32 S, NB] bf16 ROW_MAJOR (required), the first n blocks (rounded up to 8); factor 1.
-#   Else: block_max [.., R, NI] fp32 ROW_MAJOR (bf16 values widened) -> [.., R, NI / factor] bf16 ROW_MAJOR, column b =
-#   the max of input columns [b factor, (b + 1) factor), for the first n output columns (rounded up to 8). n a runtime
-#   value or n_tensor ([1] uint32 ROW_MAJOR DRAM, read on the device). factor a power of two <= 16.
+# block_max_bf16(block_max, *, n=None, n_tensor=None, output_tensor=None, memory_config=None, max_grid=None,
+# strip_major=False): the native C++ operation (ttnn/cpp/ttnn/operations/block_max_bf16). strip_major=True is
+# required (PB.FBM): block_max [.., S NB / 8, 256] bf16 ROW_MAJOR, strip-major in 512-byte pages of 8 blocks ->
+# output_tensor [.., 32 S, NB] bf16 ROW_MAJOR (required), the first n blocks (rounded up to 8); n a runtime value or
+# n_tensor ([1] uint32 ROW_MAJOR DRAM, read on the device). The reduce (fp32 maxes -> bf16 maxes of `factor` columns)
+# was removed by deepseek_v41_flash_d_p CU.2 (its only caller, INDEXER_BMAX_COMPUTE=off, went in CU.1).
 block_max_bf16 = ttnn.block_max_bf16

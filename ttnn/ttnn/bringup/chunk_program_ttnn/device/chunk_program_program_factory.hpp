@@ -37,7 +37,7 @@ struct ChunkProgramProgramFactory {
         std::vector<SlotRef>& slots);
 };
 
-// One program per range: the whole mesh (PAGE_COPY), an SP row (GLUED_ROWS, IDS_REORDER, GLUED_IDS) or a chip
+// One program per range: the whole mesh (PAGE_COPY), an SP row (GLUED_ROWS, GLUED_IDS) or a chip
 // (DERIVE, OWNED_SEND), as the Python MeshProgramDescriptor. A hit writes the io addresses and the per-call values
 // into every program's slots.
 struct ChunkProgramMeshWorkloadFactory {

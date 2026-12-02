@@ -14,7 +14,6 @@ namespace ttnn {
 
 Tensor block_max_bf16(
     const Tensor& block_max,
-    uint32_t factor,
     std::optional<uint32_t> n,
     const std::optional<Tensor>& n_tensor,
     const std::optional<Tensor>& output_tensor,
@@ -32,7 +31,6 @@ Tensor block_max_bf16(
     }
     const BlockMaxBf16Params params{
         .strip_major = strip_major,
-        .factor = factor,
         .n = n.value_or(0u),
         .max_grid = grid_cap,
         .output_memory_config = memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG),

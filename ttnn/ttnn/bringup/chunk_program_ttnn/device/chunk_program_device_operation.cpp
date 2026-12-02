@@ -28,9 +28,6 @@ void check_counts(const ChunkPlan& p, size_t n_io, size_t n_values) {
                 k.at(5),
                 k.at(4));
             break;
-        case ChunkKind::IDS_REORDER:
-            TT_FATAL(n_io == 2 && n_values == 3, "chunk_program ids_reorder: io [src, dst], values [iu, cs, valid]");
-            break;
         case ChunkKind::GLUED_IDS:
             TT_FATAL(n_io == 2 && n_values == 0, "chunk_program glued_ids: io [src, dst]");
             break;

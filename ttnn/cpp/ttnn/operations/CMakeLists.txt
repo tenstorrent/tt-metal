@@ -47,7 +47,6 @@ add_subdirectory(randn)
 add_subdirectory(uniform)
 add_subdirectory(grouped_matmul)
 add_subdirectory(fabric_reduce_scatter)
-add_subdirectory(layer_send)
 add_subdirectory(pair_pool)
 add_subdirectory(pack_fp8_rows)
 add_subdirectory(unpack_fp8_rows)
@@ -55,7 +54,6 @@ add_subdirectory(ckv_bfp4_rows)
 add_subdirectory(block_gather)
 add_subdirectory(block_keys)
 add_subdirectory(block_max_bf16)
-add_subdirectory(chunk_program)
 
 # Umbrella target for everything migrated into this file: ttnncpp links this
 # one target instead of enumerating these op libraries itself. Add/remove
@@ -93,7 +91,6 @@ target_link_libraries(
         TTNN::Ops::Uniform
         TTNN::Ops::GroupedMatmul
         TTNN::Ops::FabricReduceScatter
-        TTNN::Ops::LayerSend
         TTNN::Ops::PairPool
         TTNN::Ops::PackFp8Rows
         TTNN::Ops::UnpackFp8Rows
@@ -101,7 +98,6 @@ target_link_libraries(
         TTNN::Ops::BlockGather
         TTNN::Ops::BlockKeys
         TTNN::Ops::BlockMaxBf16
-        TTNN::Ops::ChunkProgram
 )
 
 # target_link_libraries() alone is not enough: per the CMake docs, an OBJECT
@@ -145,7 +141,6 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Uniform>
         $<TARGET_OBJECTS:TTNN::Ops::GroupedMatmul>
         $<TARGET_OBJECTS:TTNN::Ops::FabricReduceScatter>
-        $<TARGET_OBJECTS:TTNN::Ops::LayerSend>
         $<TARGET_OBJECTS:TTNN::Ops::PairPool>
         $<TARGET_OBJECTS:TTNN::Ops::PackFp8Rows>
         $<TARGET_OBJECTS:TTNN::Ops::UnpackFp8Rows>
@@ -153,5 +148,4 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::BlockGather>
         $<TARGET_OBJECTS:TTNN::Ops::BlockKeys>
         $<TARGET_OBJECTS:TTNN::Ops::BlockMaxBf16>
-        $<TARGET_OBJECTS:TTNN::Ops::ChunkProgram>
 )

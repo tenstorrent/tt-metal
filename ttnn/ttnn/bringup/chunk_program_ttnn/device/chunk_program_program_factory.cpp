@@ -229,10 +229,9 @@ ProgramDescriptor glued_rows(
     return prog;
 }
 
-// --------------------------------------------------------------------------------------------------- ids reorders
-// IDS_REORDER consts: [units a mesh row, SP, vocab - 1]; io [gathered input, dst]; values [iu, cs, valid]
+// ----------------------------------------------------------------------------------------------- glued ids reorder
 // GLUED_IDS consts: [W, SP, vocab - 1, header words, block, cap, align(, segment slots: PK8.1)]; io [input (gathered
-// unless align), dst]
+// unless align), dst]. (CU.2: IDS_REORDER, the single chunk's ids_reorder.cpp, removed: NATIVE_FUSIONS=off only.)
 ProgramDescriptor ids(
     const ChunkPlan& p,
     const std::vector<Tensor>& io,
@@ -240,34 +239,23 @@ ProgramDescriptor ids(
     uint32_t r,
     std::vector<SlotRef>& slots) {
     const auto& k = p.consts;
-    const bool glued = p.kind == ChunkKind::GLUED_IDS;
     const CoreRangeSet crs = rect(0, 0, 0, 0);
     ProgramDescriptor prog;
-    uint32_t size = 0;
-    if (glued) {
-        const uint32_t w = k.at(0), sp = k.at(1), hdr = k.at(3), align = k.at(6);
-        size = 64 + (4 * (((align != 0u ? 1 : sp) * (w + hdr)) + w));
-    } else {
-        size = 64 + (k.at(0) * 128);
-    }
+    const uint32_t w = k.at(0), sp = k.at(1), hdr = k.at(3), align = k.at(6);
+    const uint32_t size = 64 + (4 * (((align != 0u ? 1 : sp) * (w + hdr)) + w));
     prog.cbs.push_back(byte_cb(size, crs));
     // PK8.1 option (GLUED_IDS): consts[7] segment slots (a define; absent: the kernel's 6)
-    const bool nseg_opt = glued && k.size() > 7;
+    const bool nseg_opt = k.size() > 7;
     std::vector<uint32_t> ct(k.begin(), nseg_opt ? k.begin() + 7 : k.end());
     append_accessor(ct, io.at(0));
     append_accessor(ct, io.at(1));
-    KernelDescriptor kd = dm_kernel(glued ? "glued_ids.cpp" : "ids_reorder.cpp", crs, ct);
+    KernelDescriptor kd = dm_kernel("glued_ids.cpp", crs, ct);
     if (nseg_opt) {
         kd.defines = {{"GLUED_NSEG", std::to_string(k.at(7))}};
     }
     Args a{.kernel = 0, .core = CoreCoord{0, 0}, .io = io, .values = values, .slots = slots, .a = {}};
     a.io_addr(0);
     a.io_addr(1);
-    if (!glued) {
-        a.value(0);
-        a.value(1);
-        a.value(2);
-    }
     a.u(r);
     a.emit(kd);
     prog.kernels.push_back(std::move(kd));
@@ -303,6 +291,8 @@ ProgramDescriptor derive(
         const uint32_t code = s.at(0), nc = s.at(4), nout = s.at(11), o0 = s.at(12), nvals = s.at(13), v0 = s.at(14);
         const uint32_t cx = std::min<uint32_t>(nc, 8), cy = nc / cx;
         TT_FATAL(cx * cy == nc, "chunk_program derive: {} cores", nc);
+        TT_FATAL(
+            code != 2 || s.at(3) != 0, "chunk_program derive: ckeep needs ckeep_fast (CU.2 removed the slow kernel)");
         uint32_t x0 = 0, y0 = 0;
         if (nc > 1) {
             if (x > 0) {
@@ -501,7 +491,6 @@ ProgramDescriptor ChunkProgramProgramFactory::create_descriptor(
     switch (p.kind) {
         case ChunkKind::PAGE_COPY: return page_copy(p, io, attrs.values, slots);
         case ChunkKind::GLUED_ROWS: return glued_rows(p, io, attrs.values, r, slots);
-        case ChunkKind::IDS_REORDER:
         case ChunkKind::GLUED_IDS: return ids(p, io, attrs.values, r, slots);
         case ChunkKind::DERIVE: return derive(p, io, attrs.values, q, slots);
         case ChunkKind::OWNED_SEND: return owned_send(p, io, attrs.values, q, slots);
@@ -528,7 +517,6 @@ ChunkProgramMeshWorkloadFactory::cached_mesh_workload_t ChunkProgramMeshWorkload
             ranges.emplace_back(ttnn::MeshCoordinate(0, 0), ttnn::MeshCoordinate(R - 1, C - 1));
             break;
         case ChunkKind::GLUED_ROWS:
-        case ChunkKind::IDS_REORDER:
         case ChunkKind::GLUED_IDS:
             for (uint32_t r = 0; r < R; ++r) {
                 ranges.emplace_back(ttnn::MeshCoordinate(r, 0), ttnn::MeshCoordinate(r, C - 1));

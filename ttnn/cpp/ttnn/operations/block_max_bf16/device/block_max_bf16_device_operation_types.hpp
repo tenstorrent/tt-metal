@@ -17,9 +17,8 @@ namespace ttnn::operations::block_max_bf16 {
 // override_runtime_arguments writes into common_arg::N (compute_program_hash leaves it out). Whether n_tensor is
 // given is in the key through tensor_args_t (its presence and spec).
 struct BlockMaxBf16Params {
-    bool strip_major = false;
-    uint32_t factor = 1;  // reduce: a power of two <= 16; strip_major: 1
-    uint32_t n = 0;       // output columns / blocks (0 when n_tensor is given); NOT in the key
+    bool strip_major = false;  // must be true (CU.2 removed the reduce)
+    uint32_t n = 0;            // output columns / blocks (0 when n_tensor is given); NOT in the key
     // The caller's grid cap (x, y), clamped to the device grid by the factory; nullopt: the whole grid.
     std::optional<std::array<uint32_t, 2>> max_grid;
     tt::tt_metal::MemoryConfig output_memory_config;  // memory_config or DRAM interleaved (unused with output)

@@ -7,7 +7,7 @@ nlp_concat_heads of the plain [1, G, M, N] output (what the model ran before P1.
 
 On the bring-up mesh (BATCH_SHARED, the resident runner's held mesh), the model's wo_a shapes on the 8x4 (8 groups a
 chip, [rows, 4096] @ [4096, 1024], bfloat8_b in and out, HiFi2 fp32 DEST, block_w 2) at 160 and 256 rows a chip, on the
-matmul-capped grid (11 x 10 where the chip has more): the interleaved path (depth 4) and the bank path (band 10, one
+matmul-capped grid (11 x 10 where the chip has more): the bank path (CU.2 removed the interleaved one; band 10, one
 kernel group, the model's WOA_BANK_KNOBS: WOA_BANK=on), each a miss and a hit, with and without the caller's output
 buffer; smallest shape first. (A band-10 layout needs every core to own columns: G 2 x N 1024 = 8 column tiles a bank
 over 10 cores is not a shape the model runs.)"""
@@ -58,7 +58,7 @@ def _equal(got, want, what):
 
 
 @mesh_parametrize
-@pytest.mark.parametrize("path", ["interleaved", "bank"])
+@pytest.mark.parametrize("path", ["bank"])  # (CU.2 removed the interleaved path)
 @pytest.mark.parametrize("case", CASES, ids=[f"G{c[0]}-M{c[1]}-K{c[2]}-N{c[3]}" for c in CASES])
 def test_concat_out_same_bytes(mesh_device, case, path):
     if mesh_device is None:
@@ -69,15 +69,12 @@ def test_concat_out_same_bytes(mesh_device, case, path):
     x = _dev(torch.randn(1, G, M, K, generator=g), mesh, ttnn.bfloat8_b)
     wt = torch.randn(1, G, K, N, generator=g) / K**0.5
     kw = dict(dtype=ttnn.bfloat8_b, compute_kernel_config=_ckc(mesh), max_grid=_grid(mesh), block_w=2, depth=4)
-    if path == "bank":
-        lay = bank.plan(mesh, G, K, N, 110, 10, shape="band", grid=_grid(mesh))
-        if lay is None:
-            pytest.skip(f"no band-10 bank layout for G {G} K {K} N {N} on this chip")
-        w = bank.upload(wt, lay, mesh)
-        d, wi, xa = BANK_KNOBS[M]
-        kw.update(w_layout=lay, one_group=True, depth=d, w_inflight=wi, x_ahead=xa)
-    else:
-        w = _dev(wt, mesh, ttnn.bfloat8_b)
+    lay = bank.plan(mesh, G, K, N, 110, 10, shape="band", grid=_grid(mesh))
+    if lay is None:
+        pytest.skip(f"no band-10 bank layout for G {G} K {K} N {N} on this chip")
+    w = bank.upload(wt, lay, mesh)
+    d, wi, xa = BANK_KNOBS[M]
+    kw.update(w_layout=lay, one_group=True, depth=d, w_inflight=wi, x_ahead=xa)
     plain = ttnn.grouped_matmul(x, w, **kw)
     assert tuple(plain.shape) == (1, G, M, N)
     _chips(plain)  # (the plain call's own read first: a fault is then the plain call's, not concat_out's)

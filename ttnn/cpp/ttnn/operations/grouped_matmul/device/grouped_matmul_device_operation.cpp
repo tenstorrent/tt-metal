@@ -26,16 +26,6 @@ void require(bool condition, const std::string& message) {
     }
 }
 
-// program() / bank_program(): rt clamped to MT, then rt x pn_max within DEST (full-sync doubles it).
-void check_dest_fit(const GroupedMatmulParams& attrs, uint32_t mt, uint32_t pn_max) {
-    const uint32_t half = attrs.fp32_dest_acc_en ? 4 : 8;
-    const uint32_t rt = std::max<uint32_t>(1, std::min(attrs.rt, mt));
-    const uint32_t dst = half * (rt * pn_max > half ? 2 : 1);
-    require(
-        rt * pn_max <= dst,
-        fmt::format("grouped_matmul: rt {} x {} column tiles exceed DEST ({} tiles)", rt, pn_max, dst));
-}
-
 // The bank path (FIX.42): a core whose rt x column tiles exceed DEST runs its columns in sub-blocks of
 // bank_n_sub() tiles (GMM_N_SUB); only rt itself over DEST is refused there.
 void check_bank_dest_fit(const GroupedMatmulParams& attrs, uint32_t mt, uint32_t pn_max) {
@@ -57,34 +47,13 @@ GroupedMatmulDeviceOperation::program_factory_t GroupedMatmulDeviceOperation::se
 void GroupedMatmulDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
     const auto& xs = t.x.logical_shape();
-    const auto& ws = t.w.logical_shape();
     const uint32_t a = tile_size(t.x.dtype());
     const uint32_t b = tile_size(t.w.dtype());
     const uint32_t o = tile_size(attrs.output_dtype);
     const uint32_t f32 = tile_size(DataType::FLOAT32);
 
-    if (!attrs.bank_layout.has_value()) {
-        InterleavedPlanInputs in;
-        in.x_rank = xs.rank();
-        in.w_rank = ws.rank();
-        if (in.x_rank == 4 && in.w_rank == 4) {
-            in.x0 = xs[0], in.x1 = xs[1], in.x2 = xs[2], in.x3 = xs[3];
-            in.w0 = ws[0], in.w1 = ws[1], in.w2 = ws[2], in.w3 = ws[3];
-        }
-        in.a_tile_bytes = a;
-        in.b_tile_bytes = b;
-        in.o_tile_bytes = o;
-        in.f32_tile_bytes = f32;
-        in.grid_x = attrs.grid_x;
-        in.grid_y = attrs.grid_y;
-        in.block_w = attrs.block_w;
-        const InterleavedPlan* plan = solve_interleaved_plan(in);
-        require(plan != nullptr, fmt::format("grouped_matmul: no layout for {} x {}", xs, ws));
-        check_depth(attrs.depth);
-        check_dest_fit(attrs, plan->MT, plan->pn_max());
-        return;
-    }
-
+    // CU.2 (deepseek_v41_flash_d_p): the interleaved path (no w_layout, WOA_BANK=off only) was removed.
+    require(attrs.bank_layout.has_value(), "grouped_matmul: w_layout is required (the interleaved path was removed)");
     const BankLayout& layout = *attrs.bank_layout;
     require(xs.rank() == 4, fmt::format("grouped_matmul: x {}", xs));
     const uint32_t g = xs[1];
@@ -126,8 +95,7 @@ ttsl::hash::hash_t GroupedMatmulDeviceOperation::compute_program_hash(
 GroupedMatmulDeviceOperation::spec_return_value_t GroupedMatmulDeviceOperation::compute_output_specs(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
     const auto& xs = t.x.logical_shape();
-    const uint32_t n =
-        attrs.bank_layout.has_value() ? attrs.bank_layout->NT * tt::constants::TILE_WIDTH : t.w.logical_shape()[3];
+    const uint32_t n = attrs.bank_layout->NT * tt::constants::TILE_WIDTH;
     return TensorSpec(
         attrs.concat_out ? ttnn::Shape({1, 1, xs[2], xs[1] * n}) : ttnn::Shape({1, xs[1], xs[2], n}),
         TensorLayout(attrs.output_dtype, PageConfig(Layout::TILE), attrs.output_memory_config));

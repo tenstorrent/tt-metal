@@ -92,7 +92,7 @@ void add_gmm_semaphores(ProgramDescriptor& desc, const CoreRangeSet& cores) {
     }
 }
 
-// The compute config both paths build (rt already clamped).
+// The bank path's compute config (rt already clamped).
 ComputeConfigDescriptor gmm_compute_config(const GroupedMatmulParams& attrs, uint32_t rt, uint32_t pn_max) {
     const bool fp32 = attrs.fp32_dest_acc_en;
     const uint32_t half = fp32 ? 4 : 8;
@@ -128,12 +128,6 @@ void add_reader_diag(KernelDescriptor& k, const GroupedMatmulParams& attrs) {
     }
 }
 
-uint32_t interleaved_group_count(const GroupedMatmulParams& attrs, const GroupedMatmulInputs& t) {
-    const uint32_t nt = t.w.logical_shape()[3] / tt::constants::TILE_WIDTH;
-    const uint32_t gx = std::min(attrs.grid_x, nt);
-    return (gx == 0 || nt % gx == 0) ? 1 : 2;  // column_split: widths base and base + 1
-}
-
 uint32_t bank_group_count(const GroupedMatmulParams& attrs) {
     if (attrs.one_group) {
         return 1;
@@ -145,155 +139,6 @@ uint32_t bank_group_count(const GroupedMatmulParams& attrs) {
         }
     }
     return static_cast<uint32_t>(pns.size());
-}
-
-ProgramDescriptor interleaved_descriptor(
-    const GroupedMatmulParams& attrs, const GroupedMatmulInputs& t, const Tensor& out) {
-    const Tensor& x = t.x;
-    const Tensor& w = t.w;
-    const auto& xs = x.logical_shape();
-    const auto& ws = w.logical_shape();
-    const TileBytes tb = gmm_tile_bytes(x, w, out);
-    InterleavedPlanInputs in{
-        .x_rank = static_cast<uint32_t>(xs.rank()),
-        .w_rank = static_cast<uint32_t>(ws.rank()),
-        .a_tile_bytes = tb.a,
-        .b_tile_bytes = tb.b,
-        .o_tile_bytes = tb.o,
-        .f32_tile_bytes = tb.f32,
-        .grid_x = attrs.grid_x,
-        .grid_y = attrs.grid_y,
-        .block_w = attrs.block_w,
-    };
-    if (xs.rank() == 4 && ws.rank() == 4) {
-        in.x0 = xs[0], in.x1 = xs[1], in.x2 = xs[2], in.x3 = xs[3];
-        in.w0 = ws[0], in.w1 = ws[1], in.w2 = ws[2], in.w3 = ws[3];
-    }
-    const InterleavedPlan* p = solve_interleaved_plan(in);
-    TT_FATAL(p != nullptr, "grouped_matmul: no layout for {} x {}", xs, ws);
-    const uint32_t G = p->G, MT = p->MT, KT = p->KT, NT = p->NT, GX = p->GX, BW = p->BW;
-    const uint32_t pn_max = p->pn_max();
-    std::vector<uint32_t> n0s(GX, 0);
-    for (uint32_t i = 1; i < GX; ++i) {
-        n0s[i] = n0s[i - 1] + p->pns[i - 1];
-    }
-    const CoreRangeSet allc(CoreRange(CoreCoord(0, 0), CoreCoord(GX - 1, G - 1)));
-
-    ProgramDescriptor desc;
-    add_gmm_cbs(desc, x, w, out, tb, attrs.depth, MT, BW, pn_max, allc);
-    add_gmm_semaphores(desc, allc);
-
-    auto* dev = x.device();
-    TT_FATAL(attrs.depth >= 2, "grouped_matmul: depth {} (>= 2)", attrs.depth);
-    const uint32_t rt = std::max(1u, std::min(attrs.rt, MT));
-    const ComputeConfigDescriptor cfg = gmm_compute_config(attrs, rt, pn_max);
-
-    // One group per distinct width, in order of first appearance.
-    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> groups;
-    for (uint32_t cx = 0; cx < GX; ++cx) {
-        const uint32_t pn = p->pns[cx];
-        auto it = std::find_if(groups.begin(), groups.end(), [pn](const auto& g) { return g.first == pn; });
-        if (it == groups.end()) {
-            groups.emplace_back(pn, std::vector<uint32_t>{cx});
-        } else {
-            it->second.push_back(cx);
-        }
-    }
-
-    for (const auto& [pn, cols] : groups) {
-        std::vector<CoreRange> ranges;
-        ranges.reserve(cols.size());
-        for (const uint32_t cx : cols) {
-            ranges.emplace_back(CoreCoord(cx, 0), CoreCoord(cx, G - 1));
-        }
-        const CoreRangeSet crs = CoreRangeSet(ranges).merge_ranges();
-
-        KernelDescriptor reader;
-        reader.kernel_source = gmm_kernel_path("gmm_reader.cpp");
-        reader.core_ranges = crs;
-        reader.compile_time_args.assign(reader_ct::COUNT, 0u);
-        reader.compile_time_args[reader_ct::MT] = MT;
-        reader.compile_time_args[reader_ct::KT] = KT;
-        reader.compile_time_args[reader_ct::NT] = NT;
-        reader.compile_time_args[reader_ct::BW] = BW;
-        reader.compile_time_args[reader_ct::PN] = pn;
-        reader.compile_time_args[reader_ct::GX] = GX;
-        reader.compile_time_args[reader_ct::CB_IN0] = cb::IN0;
-        reader.compile_time_args[reader_ct::CB_IN1] = cb::IN1;
-        reader.compile_time_args[reader_ct::IN0_TB] = tb.a;
-        reader.compile_time_args[reader_ct::IN1_TB] = tb.b;
-        reader.compile_time_args[reader_ct::PNX] = pn_max;
-        TensorAccessorArgs(x.buffer()).append_to(reader.compile_time_args);
-        TensorAccessorArgs(w.buffer()).append_to(reader.compile_time_args);
-        reader.emplace_common_runtime_args({x.buffer(), w.buffer()});
-        add_reader_diag(reader, attrs);
-        reader.config = ReaderConfigDescriptor{};
-
-        KernelDescriptor writer;
-        writer.kernel_source = gmm_kernel_path("gmm_writer.cpp");
-        writer.core_ranges = crs;
-        writer.compile_time_args.assign(writer_ct::COUNT, 0u);
-        writer.compile_time_args[writer_ct::MT] = MT;
-        writer.compile_time_args[writer_ct::NT] = NT;
-        writer.compile_time_args[writer_ct::PN] = pn;
-        writer.compile_time_args[writer_ct::CB_OUT] = cb::OUT;
-        writer.compile_time_args[writer_ct::OUT_TB] = tb.o;
-        TensorAccessorArgs(out.buffer()).append_to(writer.compile_time_args);
-        writer.emplace_common_runtime_args({out.buffer()});
-        writer.config = WriterConfigDescriptor{};
-        if (attrs.concat_out) {  // (P1.4: [1, 1, M, G N], group-major columns)
-            writer.defines.emplace_back("GMM_CONCAT_G", std::to_string(G));
-        }
-
-        KernelDescriptor compute;
-        compute.kernel_source = gmm_kernel_path("gmm_compute.cpp");
-        compute.core_ranges = crs;
-        compute.compile_time_args.assign(compute_ct::COUNT, 0u);
-        compute.compile_time_args[compute_ct::MT] = MT;
-        compute.compile_time_args[compute_ct::BW] = BW;
-        compute.compile_time_args[compute_ct::PN] = pn;
-        compute.compile_time_args[compute_ct::NBLK] = KT / BW;
-        compute.compile_time_args[compute_ct::CB_IN0] = cb::IN0;
-        compute.compile_time_args[compute_ct::CB_IN1] = cb::IN1;
-        compute.compile_time_args[compute_ct::CB_PART] = cb::PART;
-        compute.compile_time_args[compute_ct::CB_OUT] = cb::OUT;
-        compute.compile_time_args[compute_ct::RT] = rt;
-        compute.compile_time_args[compute_ct::PNX] = pn_max;
-        if (attrs.diag_no_compute) {
-            compute.defines.emplace_back("GMM_DIAG_NO_COMPUTE", "1");
-        }
-        compute.config = cfg;
-
-        reader.runtime_args.reserve(cols.size() * G);
-        writer.runtime_args.reserve(cols.size() * G);
-        for (const uint32_t cx : cols) {
-            for (uint32_t g = 0; g < G; ++g) {
-                const CoreCoord s = dev->worker_core_from_logical_core(CoreCoord(0, g));
-                KernelDescriptor::CoreRuntimeArgs rd(reader_rt::COUNT, 0u);
-                rd[reader_rt::G] = g;
-                rd[reader_rt::N0] = n0s[cx];
-                rd[reader_rt::SENDER] = cx == 0 ? 1u : 0u;
-                if (GX > 1) {
-                    const CoreCoord lo = dev->worker_core_from_logical_core(CoreCoord(1, g));
-                    const CoreCoord hi = dev->worker_core_from_logical_core(CoreCoord(GX - 1, g));
-                    rd[reader_rt::MC_X0] = lo.x;
-                    rd[reader_rt::MC_X1] = hi.x;
-                    rd[reader_rt::MC_Y] = lo.y;
-                }
-                rd[reader_rt::SENDER_X] = s.x;
-                rd[reader_rt::SENDER_Y] = s.y;
-                reader.runtime_args.emplace_back(CoreCoord(cx, g), std::move(rd));
-                KernelDescriptor::CoreRuntimeArgs wr(writer_rt::COUNT, 0u);
-                wr[writer_rt::G] = g;
-                wr[writer_rt::N0] = n0s[cx];
-                writer.runtime_args.emplace_back(CoreCoord(cx, g), std::move(wr));
-            }
-        }
-        desc.kernels.push_back(std::move(reader));
-        desc.kernels.push_back(std::move(writer));
-        desc.kernels.push_back(std::move(compute));
-    }
-    return desc;
 }
 
 ProgramDescriptor bank_descriptor(const GroupedMatmulParams& attrs, const GroupedMatmulInputs& t, const Tensor& out) {
@@ -474,10 +319,9 @@ ProgramDescriptor bank_descriptor(const GroupedMatmulParams& attrs, const Groupe
 
 ProgramDescriptor GroupedMatmulProgramFactory::create_descriptor(
     const GroupedMatmulParams& attrs, const GroupedMatmulInputs& tensors, Tensor& output) {
-    if (attrs.bank_layout.has_value()) {
-        return bank_descriptor(attrs, tensors, output);
-    }
-    return interleaved_descriptor(attrs, tensors, output);
+    // CU.2 (deepseek_v41_flash_d_p): the interleaved path (no w_layout) was removed; the entry refuses it.
+    TT_FATAL(attrs.bank_layout.has_value(), "grouped_matmul: w_layout is required (the interleaved path was removed)");
+    return bank_descriptor(attrs, tensors, output);
 }
 
 void GroupedMatmulProgramFactory::override_runtime_arguments(
@@ -491,8 +335,7 @@ void GroupedMatmulProgramFactory::override_runtime_arguments(
     const uint32_t x_addr = tensors.x.buffer()->address();
     const uint32_t w_addr = tensors.w.buffer()->address();
     const uint32_t y_addr = output.buffer()->address();
-    const uint32_t groups =
-        attrs.bank_layout.has_value() ? bank_group_count(attrs) : interleaved_group_count(attrs, tensors);
+    const uint32_t groups = bank_group_count(attrs);
     for (uint32_t g = 0; g < groups; ++g) {
         const uint32_t base = g * kernel_role::KERNELS_PER_GROUP;
         auto& reader = GetCommonRuntimeArgs(program, base + kernel_role::READER);

@@ -35,3 +35,11 @@ Mechanical fork changes (fork_op.py; by hand: the free functions moved from `nam
 - Needed by: deepseek_v41_flash_d_p PK8.2 (GLUED_CARRY_CHIPS)
 - Files: device/kernels/glued_send.cpp, device/layer_send_program_factory.cpp, device/layer_send_device_operation.cpp,
   device/layer_send_device_operation_types.hpp
+
+### Source deleted (CU.2)
+- What: the source op ttnn/cpp/ttnn/operations/layer_send and its `ttnn.layer_send` registration are deleted: this
+  fork is the op (it never included or linked the source). No change to the fork.
+- Why: OWNER 2026-12-02 cleanup: the model calls only the fork; the source was a dead duplicate. Restore:
+  `git show 38cc2102a44:ttnn/cpp/ttnn/operations/layer_send/<file>`.
+- Needed by: deepseek_v41_flash_d_p CU.2
+- Files: none in this folder (CHANGELOG.md)

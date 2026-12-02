@@ -23,3 +23,18 @@ Mechanical fork changes (fork_op.py; by hand: the free functions moved from `nam
 - Why: OWNER 2026-12-01, 8 requests a packed chunk (8 x 1024 tokens on 4 chips each); the source hard-codes 6 segment slots (and a 128-byte header in the derive), which the model's own path may not edit (the source is outside the task's paths: forked, agent rule 6).
 - Needed by: deepseek_v41_flash_d_p PK8.1
 - Files: device/kernels/derive.cpp, device/kernels/glued_ids.cpp, device/chunk_program_program_factory.cpp
+
+### Source deleted; IDS_REORDER and the slow ckeep kernel removed (CU.2)
+- What: (1) the source op ttnn/cpp/ttnn/operations/chunk_program and its `ttnn.chunk_program` registration are
+  deleted: this fork is the op (it never included or linked the source). (2) kind IDS_REORDER (2) removed: kernel
+  device/kernels/ids_reorder.cpp, the `!glued` arms of the factory's `ids()`, its count check and mesh range;
+  `chunk_program_plan` refuses kind 2 (the other kinds keep their numbers). (3) derive.cpp's `#elif D_CKEEP` (the
+  per-tile ckeep kernel without CKEEP_FAST) removed: the factory refuses a ckeep section whose ckeep_fast is 0, the
+  kernel `#error`s. Every other kind's program is unchanged (the glued ids program builds the same descriptor).
+- Why: OWNER 2026-12-02 cleanup: only removed switch values reached them (NATIVE_FUSIONS=off: the model's ids reorder
+  is the embedding's reader; PACKED_CWRITE_FAST=off). Restore: `git show 38cc2102a44:<path>`
+  (models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md).
+- Needed by: deepseek_v41_flash_d_p CU.2
+- Files: chunk_program.cpp, chunk_program.hpp, device/chunk_program_device_operation.cpp,
+  device/chunk_program_device_operation_types.hpp, device/chunk_program_program_factory.cpp,
+  device/chunk_program_program_factory.hpp, device/kernels/derive.cpp, device/kernels/ids_reorder.cpp (deleted)

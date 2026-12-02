@@ -1,7 +1,7 @@
 # ttnn.bringup.layer_send
 
 ## What it does
-Fork of the native `ttnn.layer_send` (ttnn/cpp/ttnn/operations/layer_send): deepseek_v41_flash_d_p's per-layer fabric sends (the window neighbour send and its fused write, the window snapshot broadcasts, the glued window send; NC.3) with the glued send's segment count up to 8 (source: 6 tail tensors). Everything else as the source op.
+Fork of the native `ttnn.layer_send` (ttnn/cpp/ttnn/operations/layer_send): deepseek_v41_flash_d_p's per-layer fabric sends (the window neighbour send and its fused write, the window snapshot broadcasts, the glued window send; NC.3) with the glued send's segment count up to 8 (source: 6 tail tensors). Everything else as the source op. CU.2 (2026-12-02): the source op is deleted (this fork is the op).
 
 ## Consider it instead of
 `ttnn.layer_send`, when a packed chunk holds more than 6 segments (deepseek_v41_flash_d_p PACKED_SEGS_MAX 8).

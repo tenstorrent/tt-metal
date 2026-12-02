@@ -3,7 +3,9 @@
 ## What it does
 Since NC.1 (2026-11-27) the native C++ op `ttnn.grouped_matmul` (ttnn/cpp/ttnn/operations/grouped_matmul: device
 operation, planner, program factory, kernels under device/kernels; the device program cache, no prepared program);
-`ttnn.bringup.grouped_matmul` calls it. The pre-port Python route (prepared ProgramDescriptor,
+`ttnn.bringup.grouped_matmul` calls it. CU.2 (2026-12-02) removed the native op's interleaved program (the
+description below up to the options; `w_layout` is now required); the interleaved text is kept as the history of the
+bank path's K order. The pre-port Python route (prepared ProgramDescriptor,
 `generic/`) was deleted by P1.8 (prepared-program mechanism removed). Originally a new op (Python ProgramDescriptor, no
 TTNN source). y[g] = x[g] @ w[g] for x [1, G, M, K], w [1, G, K, N] -> [1, G, M, N]
 (TILE, DRAM interleaved, any tile dtypes). One grid row a group, GX = min(grid width, N / 32) columns; core (cx, g)
@@ -28,11 +30,10 @@ Always dispatched as a prepared program (ttnn.bringup.prepare_program / run_prep
 - `depth` (default 2): K blocks of x and of w buffered a core.
 - `rt` (default 1): row tiles a DST block (rt x PN tiles; full-sync DEST when it exceeds half of DEST). Bank path
   (FIX.42): a core whose rt x PN exceeds DEST (8 tiles at fp32 DEST) runs its columns in sub-blocks of DEST / rt tiles
-  (define GMM_N_SUB; before FIX.42 refused); shapes within DEST keep the kernel path they had. The interleaved path
-  still refuses rt x PN over DEST.
+  (define GMM_N_SUB; before FIX.42 refused); shapes within DEST keep the kernel path they had.
 - `supported(x_shape, w_shape, x_dtype, w_dtype, out_dtype, device, max_grid=None, block_w=None)`: whether a call has a
   layout (cached).
-- `w_layout` (default None: the interleaved path above): a `bank.BankLayout` (`bank.plan(device, G, K, N, max_cores,
+- `w_layout` (required since CU.2; before it, None ran the interleaved path above): a `bank.BankLayout` (`bank.plan(device, G, K, N, max_cores,
   cores_per_bank=12, shape="band" | "row" | "rect", sender="start" | "anchor", order="row" | "col", contiguous=False, grid=None)`,
   None when the shape has no even split / does not fit; "rect" = today's core set, one rectangle from (0, 0), grid row
   b = bank b; `order` the order a rectangle's cores take its columns; `contiguous` a side's bands on consecutive rows;
