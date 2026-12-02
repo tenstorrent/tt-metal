@@ -203,6 +203,39 @@ def test_slice_write_sharded_cache_hit(layout, shape, device):
     assert_equal(src_b, ttnn.to_torch(tt_out_b))
 
 
+@pytest.mark.parametrize(
+    "out_shape, begins, in_shape",
+    [
+        ((1, 1, 64, 32), (0, 0, 0, 0), (1, 1, 64, 32)),
+        ((1, 1, 128, 64), (0, 0, 32, 0), (1, 1, 64, 64)),
+    ],
+)
+def test_slice_write_rm_sharded_input_rejects_tile_output(out_shape, begins, in_shape, device, expect_error):
+    """A ROW_MAJOR sharded input writes the output as ROW_MAJOR sticks, so a TILE output must be rejected.
+
+    Before the check this ran and left the TILE output corrupted (PCC ~0.01 against the torch reference).
+    """
+    num_cores = 2
+    input_mem_config = _height_sharded_memory_config(device, in_shape[2] // num_cores, in_shape[3], num_cores)
+    ends = [b + s for b, s in zip(begins, in_shape)]
+    tt_in = ttnn.from_torch(
+        _bf16_pattern(in_shape, 0),
+        device=device,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        dtype=ttnn.bfloat16,
+        memory_config=input_mem_config,
+    )
+    tt_out = ttnn.from_torch(
+        torch.zeros(out_shape, dtype=torch.bfloat16),
+        device=device,
+        layout=ttnn.TILE_LAYOUT,
+        dtype=ttnn.bfloat16,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    with expect_error(RuntimeError, "expects output tensor to be in ROW_MAJOR layout"):
+        ttnn.experimental.slice_write(tt_in, tt_out, list(begins), ends, [1, 1, 1, 1])
+
+
 @pytest.mark.parametrize("out_width, step", [(256, 8), (1024, 32)])
 def test_slice_write_last_dim_strided_wide_output(out_width, step, device):
     torch.manual_seed(0)
