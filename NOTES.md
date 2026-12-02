@@ -1,4 +1,4 @@
-# task #1140 notes (Sulphur 3 on H3) — state of 07:40 PST 2026-12-02
+# task #1140 notes (Sulphur 3 on H3) — state of 08:06 PST 2026-12-02
 
 Read this first on a wake. Drivers: `/home/smarton/fasth3/tt-metal/tt-project/t1140/` (D). Data: `/home/smarton/fasth3/data/t1140` (R).
 Results: `/home/smarton/fasth3/private/sulphur3/` (clips/, pages/index.html, TABLE.txt, RULE.txt: never rewritten).
@@ -91,11 +91,19 @@ seen1140.json). Legs sheets: /home/smarton/fasth3/private/sulphur3/look/legs-{ex
   cuts to a close-up". Case `ex4o` (D/case1140o.py; 1597 characters, sha256 bea0c4187677): first-frame line, the prose
   under `integrated_multimodal_description: [Shot 1]`, speech as (S1)/(S2) in <d>[English] ...</d>,
   `overall_soundscape:` one sentence, `non_diegetic_music: N/A`.
-- `JUDGE cut` (both seed chains ended): read the stills of each clip, the method's numbers on the two windows before a
-  cut (page1140.py has the rows since 43cea912c5b3; add what I saw to D/seen1140.json under the clip names and the
-  rows `ex4s42-full`, `ex4s43-full`, `ex4o-full`, and drop the "still to come" words of its `page` text), say whether
-  seeds 42 and 43 and the base-format prompt show the cut (main does: frame 114, sent in run 4176's message), then
-  `ttp obligation receipt o425 "<evidence>" --milestone s3-cut-seeds` and `touch R/told/JUDGED-cut`.
+- `JUDGE cut`: DONE 08:04 PST (run 4192; `R/told/JUDGED-cut`; milestone s3-cut-seeds receipt filed 08:04 PST; note
+  and notify 08:03 PST; root commit 326dc77b0efb holds the texts in D/seen1140.json; page rebuilt, 15 clips). Read
+  from strips and stills (pages/cut/<clip>-fNNN.jpg), nobody watched motion:
+  - seed 42 (job 175): no cut; a slow push-in for the whole clip (sign cropped by frame 60, more by 180), so its
+    windows 3.2 / 2.7 measure the camera (17 % still pixels); sharpness 0.74-1.02 of the picture; fit 0.874x+11.7.
+  - seed 43 (job 176): hard cut at frame 131 (5.46 s) to a close shot of the rabbit (frames 119 / 143); before it
+    windows 1.37 / 0.65 (slight push-in), fit 0.860x+14.0, sharpness 0.79-0.98.
+  - seed 44, base-format prompt (job 176): no cut, start framing held 10 s; windows 0.118 / 0.123; fit 0.855x+15.1;
+    sharpness 0.86-0.95; 80 % still pixels.
+  - Answer sent: the cut is Sulphur 3's reading of the free-prose prompt (seeds 43 and 44 cut, 42 pushes in), not our
+    tree's (main cuts at frame 114 like ours on seed 44); the one-shot official format removes it on seed 44. Not
+    rendered: seeds 42 and 43 in the official format, main on seeds 42 and 43 (nobody ordered them).
+  - Job 175 shows `failed 7` in the broker list by plan (the converting job keeps one clip, then stops OutOfTime).
 - Time guard of drive_t1140.py: a clip needs 1.07 x the longest kept render of the same label and cell (ex4so: +15 s);
   run1140.sh's reserve is 30 s. Job sizes: the converting job keeps one 49-forward clip, a cache-read job two.
 - Root commits (fasth3-opt): 4631dcd32251, d6bb1f2f25af, 23c5585e70f3 (run 4168), 43cea912c5b3 (run 4176).
@@ -152,15 +160,15 @@ After `JUDGE land` with code 0 and a clip that reads right:
 
 ## Left
 
-JUDGE cut (seeds 42, 43 and the base-format prompt; milestone s3-cut-seeds due 09:00 PST), JUDGE BC (adapter clips
+JUDGE BC (adapter clips
 and their rows with merged-target counts), JUDGE land and the landing, the CPU reference (Sulphur 3 + LightX2V,
 448x256, 124 frames, authors' code: only with free cores of ours and 120 GB MemAvailable, after the references of
 tasks #1124 and #1135; not started), the final o425 receipt, cleanup of regenerable data under R.
 
-o425: milestone s3-first-clips receipt filed 06:43 PST (run 4176). Progress recorded 05:03, 05:42, 06:22, 06:43,
-07:35 PST; tell1140.sh records one with each new clip; next by 09:35 PST (R/told/DEADLINE is 08:35 PST: the probe
-wakes a model then if nothing came; set it 2 h after the last progress when it fires). Milestone s3-cut-seeds is due
-09:00 PST: if jobs 175 and 176 have not both ended by then, notify the new time. Milestone beside-arms is task #1123's.
+o425: milestone receipts filed: s3-first-clips 06:43 PST (run 4176), s3-cut-seeds 08:04 PST (run 4192). Progress
+recorded 05:03, 05:42, 06:22, 06:43, 07:35, 08:04 PST; tell1140.sh records one with each new clip; next by 10:04 PST
+(R/told/DEADLINE is 09:43 PST: the probe wakes a model then if nothing came; set it 2 h after the last progress when
+it fires). Milestone beside-arms is task #1123's. The final receipt waits for the adapter rows on the checked page.
 
 ## For the final hand-off (not filed yet)
 
@@ -180,12 +188,14 @@ wakes a model then if nothing came; set it 2 h after the last progress when it f
 - `seen1140.json`, `page1140.py` and `method1140.py` are tracked in the root since a20f721927cf: after an edit,
   `tt-project/harness/bin/tp-commit "tt-project: t1140 <what>" <paths>`.
 
-## State of 07:58 PST (run 4189, light wake)
+## State of 08:06 PST (run 4192, standard wake)
 
-- tell1140.sh told two clips of blx04 job 176: `s3-ex4s-10-f49-d-s43` (scene detector: cut at 5.46 s, frame 131) and
-  `s3-ex4so-10-f49-d-s44` (base-format prompt: no cut; windows 0.118 / 0.123). It printed `JUDGE cut` (s3sw 16,
-  s3sr 0): not judged at light tier; handed off `waiting`, `wake_tier` standard, `retry_after_s` 0. The next run does
-  JUDGE cut as written above (read why the line says s3sw 16 first).
+- JUDGE cut done and told (above). Nothing else judged; no code change in this run.
+- blx04's line at 08:03 PST: running 183 (task #1123); waiting 184, **185** (ours, s3hf.2, HyperFlow 8 forwards),
+  187-191, **192** (ours, s3ln.1, the landing clip on e73131f2687c), **193** (ours, s3lx.2, LightX2V 4 forwards), 194.
+  s3lx.1 was job 167 (ended 7 by plan). Chains alive: s3lx, s3hf, s3ln; detached: land1140 (run 4159), seq1140b,
+  clean1140 (run 4168).
+- Next wake: tell1140.sh; `JUDGE BC` once the adapter chains ended (read the clips, the merged-target counts and the
+  rows; seen1140.json keys are the clip names and the rows `ex4-low`, `alley-low` or what page1140.py prints),
+  `JUDGE land` once job 192's clip is there (then the landing steps above).
 - The cleaner deleted the Sulphur 3 file's weight cache (39 G; /home 509 G free): a later job on the plain file converts again.
-- Coordinator update of 07:56 PST (exceptions for the user's order of message id 2483, the four switches): acked; it
-  allows what the plan already does, no change.
