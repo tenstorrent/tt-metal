@@ -5,7 +5,42 @@ clip; never rewritten). Working data: `/home/smarton/fasth3/data/t1123/` (ledger
 Tree: ltx-rt `2c54fa19e0ee180289df918657bcdc39161b0286` (copy `data/t1123/tree-2c54fa19e0ee`), build
 `637749d9365e50e6d6606036abca19e6577b39b5`.
 
-# STATE NOW (run 4180, written 07:35 PST 12-02): read this section first, then the run 4149 section below
+# STATE NOW (run 4204, written 09:40 PST 12-02): read this section first, then the sections below
+
+**Read so far: 3 rows of `clips/index.jsonl`** (4 of 14 jobs ran: 160, 172, 183, 194). The next wait uses `--after 3`.
+- Result file: `/home/smarton/fasth3/private/lightx2v-10eros/TABLE.txt` (and `README.txt`). Verdicts by
+  `RULE-MYSTIC-ON-S3.txt` as written:
+  - `s3m100` (Mystic 1.0 on Sulphur 3), alley seed 6, job 183: **does not hold**, wrong picture (all five strip frames
+    are a texture pattern; no person, no plants). Its hedgehog clip is not rendered: job m100.3 waits to submit (FastH3's
+    8 waiting places on blx04 were full from 09:10 PST on; this chain is next).
+  - `s3m025` (Mystic 0.25 on Sulphur 3), job 194: alley **holds**; hedgehog **does not hold** on two small counts: the
+    cut at 4.25 s (frame 102) against the reference's 4.75 s (frame 114), and mild blur on the hedgehog (window
+    220,330,256, frames 24 and 60). Sign text, leaves and rabbit windows equal the reference's.
+  - So no Mystic stack is named a full-steps baseline. Mystic 0.25 on Sulphur 3 is the nearest and is sharper than
+    task #1143's Mystic 0.25 on ErosMax full, whose blur comes with ErosMax full itself (`numbers-stacks.json`).
+- All three clips: the four speed defaults off (`SPEED-DEFAULTS.txt`, by `speed1123.py --write`). Each clip's load
+  record names its own merged file (`s3m100.safetensors`, `s3m025.safetensors`); the index's `weights` field is the
+  low-res weights hash, the same for every row, not the transformer file.
+- Scripts of this run: `look1123m.py` (`grid` places the alley windows on frame 150, `look` makes the pairs,
+  difference videos, crop sheets and `numbers-mystic-s3.json`; windows in `windows-mystic-s3.json`), `same1123.py`
+  (the four hedgehog stacks on one sharpness scale, `numbers-stacks.json`, `crops/mystic-s3/ex4s-hedgehog-stacks.png`).
+  Both import task #1140's `method1140.py`; run with `python -I` from a scratch folder through `fasth3-cpu`.
+  The look's first centre window missed the hedgehog; the `hedgehog` (220,330,256) and `rabbit` (850,250,256) sheets
+  replaced it, after the first sheets were seen. The table says so.
+- Task #1143's own table uses another sharpness scale (Sulphur 3 at 1.10 and 1.45): never put its figures beside
+  `same1123.py`'s in one sentence.
+- Not checked: Mystic 1.0 against ComfyUI's own LoRA loader (the merge is a plain `W + strength * B@A`; at 0.25 the same
+  code gives a right picture). No V5 card could be read; an older card (V2/V4) recommends 0.5-0.9.
+- No note went to sulphur: no stack is clean by the rule.
+
+**Next step at a wake (more than 3 rows in `clips/index.jsonl`):** `python3 speed1123.py --write`; add the new clips
+to `look1123m.py`'s cases (the Mystic 1.0 hedgehog clip: `look` already handles `s3m100` on ex4s once the clip is
+exported); read by the rule; update TABLE.txt; `ttp notify`; obligation progress on o425, o426, o423, o408, o379; wait
+again with `--after` raised to the rows read. The adapter rows (m025lx, m025hf, v1nlx, v1nhf, v1nm025lx, v1nm025hf)
+need a rule of their own before their first clip is opened: RULE.txt (crops for shimmer, flicker, blur) covers them;
+the reference of each is the same stack at full steps.
+
+# State at run 4180 (written 07:35 PST 12-02); still valid where the section above does not differ
 
 **Where the rows are:** 2 of 14 jobs ran, 0 clips exported.
 - m100 (`s3m100.d`): job 160 converted the model (leaf written, load 244.3 s) and ended exit 7 by my own time guard

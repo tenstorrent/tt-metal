@@ -1,0 +1,6 @@
+{
+ "_how": "face: centre of a 128 px window; plants: top-left corner of a 192 px window; read off crops/grid/<clip>-f150.jpg (frame 150 with a 64 px grid), about 09:23 PST 12-02, before any crop sheet was made. The reference's are task #1140's page's.",
+ "s3-alley-10-f49-d-s6": {"face": [816, 436], "plants": [440, 390]},
+ "s3m025-alley-10-f49-d-s6": {"face": [800, 436], "plants": [440, 540]},
+ "s3m100-alley-10-f49-d-s6": {"face": [816, 436], "plants": [440, 390], "note": "NO face and NO plants in frame 150 (the frame is a texture pattern): the reference's coordinates"}
+}
