@@ -18,7 +18,8 @@ TREE=$(cd "$HERE/../../../../../.." && pwd)
 BUILD=${HY4_KBUILD:-/mnt/data/zni/hy4/kernel/tt-metal-py312}
 LOGS=${HY4_LOGS:-/mnt/data/zni/hy4/logs}
 NAME=${NAME:-vllm_mock_check_$MODE}
-# (keep_logits: the check's sampled request is host-sampled; a model without logits refuses such a decode step)
+# (keep_logits: the check's sampled request is to be sampled from the model's logits; a model without them answers
+# it with its greedy tokens, and the class then declares greedy_tokens_only to the plugin)
 ARGS='{"keep_logits": true, "pass_s": 0.002, "prefill_s": 0.02}'; EXTRA=()
 case $MODE in
     plain) ;;

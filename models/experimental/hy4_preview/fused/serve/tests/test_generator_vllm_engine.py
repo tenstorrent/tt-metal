@@ -10,7 +10,10 @@ mesh: tests/run_vllm_mock_check.sh.)
     python -m pytest -c /dev/null --noconftest -p no:cacheprovider models/experimental/hy4_preview/fused/serve/tests/test_generator_vllm_engine.py
 """
 
+import os
 import random
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -18,9 +21,11 @@ import torch
 
 from models.experimental.hy4_preview.fused.serve.generator_vllm_engine import (
     FRAME,
+    MODEL_ARGS_ENV,
     ONE_HOT_ENV,
     HostSamplingRefused,
     HYV4EngineForCausalLM,
+    keeps_logits,
 )
 from models.experimental.hy4_preview.fused.serve.scripted_pool import LOW, SPAN, ScriptedPoolModel, expected
 
@@ -29,6 +34,15 @@ from models.experimental.hy4_preview.fused.serve.scripted_pool import LOW, SPAN,
 PLUGIN = "models.experimental.hy4_preview.fused.serve._plugin"
 
 CHUNK, WIDTH = 4096, 8  # a pass of the stack; frames a page-table row has
+
+
+@pytest.fixture(autouse=True)
+def declared_without_logits(monkeypatch):
+    """The class as a launch without keep_logits imports it, whatever HY4_VLLM_MODEL_ARGS the caller has: these
+    tests build models with and without logits on the one class (the declaration itself:
+    test_the_class_declares_a_model_without_logits)."""
+    caps = dict(HYV4EngineForCausalLM.model_capabilities, greedy_tokens_only=True)
+    monkeypatch.setattr(HYV4EngineForCausalLM, "model_capabilities", caps)
 
 
 class Blocks:
@@ -158,10 +172,10 @@ def test_a_second_turn_over_cached_frames_and_a_fork_of_a_running_conversation()
 
 
 def test_host_sampled_steps_get_logits_or_one_hot_logits(monkeypatch):
-    """Host-sampled steps: a model with logits gives them; one without gives one-hot logits only where the launch
-    says so (HY4_VLLM_ONE_HOT=1: the form before)."""
+    """Host-sampled steps: a model with logits gives them; one without gives one-hot logits of its argmax, on a
+    prefill step and (the default) on a decode step."""
+    monkeypatch.delenv(ONE_HOT_ENV, raising=False)
     for keep in (True, False):
-        monkeypatch.setenv(ONE_HOT_ENV, "0" if keep else "1")
         m, blocks = make(keep_logits=keep)
         rng = random.Random(4)
         prompt = rand(rng, 5000)
@@ -170,15 +184,54 @@ def test_host_sampled_steps_get_logits_or_one_hot_logits(monkeypatch):
         out = generate(m, {2: (frames, prompt, first)}, 6, sampling=False)[2]
         assert out == expected(prompt, 6)
         assert (m.count["logit_reads"] > 0) == keep and (m.count["onehot_steps"] > 0) == (not keep)
+        assert m.count["onehot_decode_steps"] == (0 if keep else 5)
 
 
-def test_a_host_sampled_decode_step_without_logits_is_refused(monkeypatch):
-    """A model built without keep_logits has only its argmax. A prefill step's first token asked on the host (the
-    plugin does that for a greedy request too, when an intermediate chunk is in the step) is the argmax as one-hot
-    logits; a DECODE step asked on the host is a request the argmax cannot answer (a sampled one, logprobs, a
-    penalty, a token filter): refused by name, before anything of the step runs, and the class goes on serving
-    the steps it can."""
+def test_a_host_sampled_decode_step_without_logits_is_answered_greedily(monkeypatch):
+    """A model built without keep_logits has only its argmax. The plugin refuses at admission what needs logits
+    (greedy_tokens_only); a DECODE step it still samples on the host (a request with a temperature) is answered
+    with one-hot logits of the argmax: the host's draw is the greedy token, the engine lives, and the log says so
+    ONCE for decode steps (and once for prefill steps, which the plugin samples on the host for greedy requests
+    too when an intermediate chunk is in the step)."""
+    from loguru import logger
+
     monkeypatch.delenv(ONE_HOT_ENV, raising=False)
+    said = []
+    sink = logger.add(lambda message: said.append(str(message)), level="WARNING")
+    try:
+        m, blocks = make()
+        rng = random.Random(6)
+        prompt = rand(rng, 5000)
+        frames = frames_for(blocks, len(prompt))
+        first = prefill(m, prompt, frames, slot=1, sampling=False)
+        assert first == expected(prompt, 1)[0] and m.count["onehot_steps"] == 1 and m.count["onehot_decode_steps"] == 0
+        # the step's logits as the plugin's host sampler gets them: all the weight on the model's token
+        B = 8
+        tokens, pos = torch.zeros(B, 1, dtype=torch.int32), torch.full((B,), -1, dtype=torch.int32)
+        tokens[1, 0], pos[1] = first, len(prompt)
+        tables = [[] for _ in range(B)]
+        tables[1] = frames
+        logits = m.decode_forward(tokens=tokens, start_pos=pos, page_table=page(tables), kv_cache=None, sampling_params=None)  # fmt: skip
+        second = expected(prompt, 2)[1]
+        assert int(logits[1, 0].argmax()) == second and float(logits[1, 0, second]) == 1e4
+        assert int((logits[1, 0] == -1e4).sum()) == logits.shape[-1] - 1
+        assert torch.softmax(logits[1, 0] / 0.8, dim=-1)[second] == 1.0  # (a temperature leaves it where it is)
+        out = generate(m, {1: (frames, prompt + [first], second)}, 5, sampling=False)[1]
+        assert [first] + out == expected(prompt, 6)
+        assert m.count["onehot_decode_steps"] == 5 and m.count["onehot_steps"] == 6
+    finally:
+        logger.remove(sink)
+    decode_lines = [line for line in said if "a DECODE step is sampled on the host" in line]
+    prefill_lines = [line for line in said if "a PREFILL step is sampled on the host" in line]
+    assert len(decode_lines) == 1 and len(prefill_lines) == 1, said
+    assert "GREEDY" in decode_lines[0] and "greedy_tokens_only" in decode_lines[0] and ONE_HOT_ENV in decode_lines[0]
+
+
+def test_the_strict_switch_refuses_a_host_sampled_decode_step(monkeypatch):
+    """HY4_VLLM_ONE_HOT=0: a DECODE step asked on the host of a model without logits is refused by name, before
+    anything of the step runs, and the class goes on serving the steps it can (under vLLM the error ends the
+    engine: the launch chose that over a greedy answer). A prefill step's first token stays one-hot."""
+    monkeypatch.setenv(ONE_HOT_ENV, "0")
     m, blocks = make()
     rng = random.Random(6)
     prompt = rand(rng, 5000)
@@ -200,6 +253,44 @@ def test_a_host_sampled_decode_step_without_logits_is_refused(monkeypatch):
     frames = frames_for(blocks, len(prompt))
     first = prefill(m, prompt, frames, slot=1, sampling=False)
     assert generate(m, {1: (frames, prompt, first)}, 6, sampling=False)[1] == expected(prompt, 6)
+
+
+def test_the_class_declares_a_model_without_logits(monkeypatch):
+    """``greedy_tokens_only`` is what the plugin's admission goes by, and the plugin reads the CLASS before the
+    model exists: the declaration follows keep_logits in the launch's model arguments, and the model that is built
+    is held against it (declared with logits and built without: no admission would refuse, so the build fails)."""
+    monkeypatch.delenv(MODEL_ARGS_ENV, raising=False)
+    assert keeps_logits() is False
+    monkeypatch.setenv(MODEL_ARGS_ENV, '{"layers": 78, "draft_steps": 2}')
+    assert keeps_logits() is False
+    monkeypatch.setenv(MODEL_ARGS_ENV, '{"layers": 78, "keep_logits": true}')
+    assert keeps_logits() is True
+    # the class as a launch's process imports it (the topup class copies the same declaration)
+    code = (
+        "from models.experimental.hy4_preview.fused.serve.generator_vllm_topup import HYV4EngineTopUp as T; "
+        "from models.experimental.hy4_preview.fused.serve.generator_vllm_engine import HYV4EngineForCausalLM as E; "
+        "print('declared', E.model_capabilities['greedy_tokens_only'], T.model_capabilities['greedy_tokens_only'])"
+    )
+    for args, want in (('{"layers": 78}', "declared True True"), ('{"keep_logits": true}', "declared False False")):
+        run = subprocess.run(
+            [sys.executable, "-c", code], env=dict(os.environ, **{MODEL_ARGS_ENV: args}), capture_output=True, text=True
+        )
+        assert want in run.stdout, (args, run.stdout[-300:], run.stderr[-600:])
+    declared = HYV4EngineForCausalLM.model_capabilities
+    # a launch without keep_logits
+    monkeypatch.setattr(HYV4EngineForCausalLM, "model_capabilities", dict(declared, greedy_tokens_only=True))
+    m, _ = make()
+    assert m.model_capabilities["greedy_tokens_only"] is True and not m.supports_logits
+    # a launch with keep_logits
+    monkeypatch.setattr(HYV4EngineForCausalLM, "model_capabilities", dict(declared, greedy_tokens_only=False))
+    m, _ = make(keep_logits=True)
+    assert m.model_capabilities["greedy_tokens_only"] is False and m.supports_logits
+    refused = None
+    try:
+        make()
+    except ValueError as error:
+        refused = str(error)
+    assert refused is not None and "declared a model with logits" in refused, refused
 
 
 def test_a_prefill_step_of_two_short_prompts_and_an_intermediate_chunk():
