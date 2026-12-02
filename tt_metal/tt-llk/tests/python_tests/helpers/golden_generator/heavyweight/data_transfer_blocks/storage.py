@@ -122,11 +122,18 @@ def pack_early_round(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
 
 
 def mantissa_ties(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
-    """Where rounding to `keep_bits` lands exactly half an ULP from both sides."""
+    """Where rounding to `keep_bits` can land differently under the two modes.
+
+    An exact tie, and the kept bit even. A tie with the kept bit odd rounds up
+    under ties-to-even and under ties-away alike, so the mode is unobservable
+    there and flagging it would call a datum unverified that is not.
+    """
     dropped = FP32_MANTISSA_BITS - keep_bits
     wide = values.to(torch.float32)
-    low = wide.contiguous().view(torch.int32) & ((1 << dropped) - 1)
-    return (low == (1 << (dropped - 1))) & torch.isfinite(wide)
+    raw = wide.contiguous().view(torch.int32)
+    low = raw & ((1 << dropped) - 1)
+    kept_even = ((raw >> dropped) & 1) == 0
+    return (low == (1 << (dropped - 1))) & kept_even & torch.isfinite(wide)
 
 
 def truncate_src_mantissa(values: torch.Tensor) -> torch.Tensor:
