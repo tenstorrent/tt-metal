@@ -57,7 +57,7 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotated_chunk_positions
-from models.demos.common.prefill.prefill_chunk import PrefillChunk, validate_chunks
+from models.demos.common.prefill.prefill_chunk import INVALID_SLOT, PrefillChunk, validate_chunks
 from models.demos.common.prefill.runners.runner_utils import stage_sp_axis
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
@@ -1069,8 +1069,8 @@ def test_k3_packed_pipeline_matches_one_rank(
     one rank holding all 16 layers, with rank 0's packed activation -- the live AttnRes stream and its sealed snapshot,
     over both chunks' rows -- handed to rank 1 the way the runner's D2D socket hands it over.
 
-    Rank 0 acks through a real D2H service: one 12 B (slot, start, end) record per non-empty chunk per layer, each
-    chunk's records contiguous and in pack order (#63438's packed contract), after the forward's writes.
+    Rank 0 acks through a real D2H service: one 12 B (slot, start, end) record per chunk per layer, layer by layer in
+    pack order, each after its chunk's KV write.
 
     Eager, plain residual stream: every layer on both ranks bit-exact against one rank -- the handoff itself is exact.
     Eager, AttnRes: rank 0 bit-exact (packing puts every chunk at the same position on both sides), rank 1 at
@@ -1140,6 +1140,7 @@ def test_k3_packed_pipeline_matches_one_rank(
                 r.capture_trace(caches)
             warm = _read_d2h_records(d2h, ranks[0].warmup_ack_count())
             logger.info(f"[pipeline] drained {len(warm)} warm-up D2H records")
+            assert set(warm) == {(INVALID_SLOT, 0, 0)}, f"warm-up D2H records name a chunk: {set(warm)}"
 
         for f, chunks in enumerate(forwards):
             logger.info(f"[pipeline {'traced' if traced else 'eager'}] forward {f}: {chunks}")
@@ -1148,11 +1149,15 @@ def test_k3_packed_pipeline_matches_one_rank(
             if not traced:
                 ttnn.deallocate(out)
             assert ranks[1].prefill_forward(act, rank_caches[1], chunks) is None
+            # Layer by layer in pack order. Empty positions skip attention and send nothing, except under the full
+            # capture (no capture of this real-chunk count: short of trace region), which sends (INVALID_SLOT, 0, 0).
+            real = sum(not c.is_empty for c in chunks)
+            full = traced and real < len(chunks) and real not in ranks[0]._controllers_by_real_count
             want = [
-                (c.slot_id, c.actual_start, c.actual_end)
-                for c in chunks
-                if not c.is_empty
+                (INVALID_SLOT, 0, 0) if c.is_empty else (c.slot_id, c.actual_start, c.actual_end)
                 for _ in range(acks_per_chunk)
+                for c in chunks
+                if full or not c.is_empty
             ]
             got = _read_d2h_records(d2h, len(want))
             assert got == want, f"forward {f}: D2H records {got} != {want}"

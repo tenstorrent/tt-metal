@@ -71,6 +71,86 @@ def test_as_tensor_with_cache(tmp_path, device, height, width):
     assert torch.allclose(torch_input_tensor, torch_output_tensor)
 
 
+AS_TENSOR_TILES = [
+    pytest.param(ttnn.Tile((32, 32), transpose_tile=True), id="transposed_32x32"),
+    pytest.param(ttnn.Tile((16, 32)), id="16x32"),
+]
+
+
+def _assert_tile(actual, expected):
+    """Tile.__eq__ compares the shapes only, so the transpose flags are checked too."""
+    assert actual == expected
+    assert actual.transpose_within_face == expected.transpose_within_face
+    assert actual.transpose_of_faces == expected.transpose_of_faces
+
+
+@pytest.mark.parametrize("tile", AS_TENSOR_TILES)
+def test_as_tensor_with_tile(device, tile):
+    """as_tensor(tile=) passes the tile to from_torch: the tensor keeps the tile and its values."""
+    torch_input_tensor = torch.rand((64, 96), dtype=torch.float32)
+    tensor = ttnn.as_tensor(
+        torch_input_tensor,
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        tile=tile,
+    )
+    _assert_tile(tensor.tile, tile)
+    assert torch.equal(ttnn.to_torch(tensor), torch_input_tensor)
+
+
+@pytest.mark.parametrize("tile", AS_TENSOR_TILES)
+def test_as_tensor_with_tile_and_cache(tmp_path, device, tile):
+    """The cache file keeps the tile: a cache hit returns the saved tile and values, not the new input's."""
+    torch_input_tensor = torch.rand((64, 96), dtype=torch.float32)
+    kwargs = dict(
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        cache_file_name=tmp_path / "cache_file",
+        tile=tile,
+    )
+
+    created = ttnn.as_tensor(torch_input_tensor, **kwargs)
+    _assert_tile(created.tile, tile)
+    assert torch.equal(ttnn.to_torch(created), torch_input_tensor)
+    assert len(list(tmp_path.iterdir())) == 1, "the cache miss should write one cache file"
+
+    # A cache hit ignores the input, so the values and the tile must come from the file written above.
+    loaded = ttnn.as_tensor(torch.zeros_like(torch_input_tensor), **kwargs)
+    _assert_tile(loaded.tile, tile)
+    assert torch.equal(ttnn.to_torch(loaded), torch_input_tensor)
+
+
+def _height_sharded_l1(device):
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    shard_spec = ttnn.ShardSpec(shard_grid, (32, 96), ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+
+
+@pytest.mark.parametrize("tile", AS_TENSOR_TILES)
+@pytest.mark.parametrize("hit_memory_config", ["l1_interleaved", "l1_height_sharded"])
+def test_as_tensor_with_tile_cache_hit_moved(tmp_path, device, tile, hit_memory_config):
+    """A cache hit that asks for another memory config than the file holds keeps the tile and the values."""
+    torch_input_tensor = torch.rand((64, 96), dtype=torch.float32)
+    kwargs = dict(
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        cache_file_name=tmp_path / "cache_file",
+        tile=tile,
+    )
+    ttnn.as_tensor(torch_input_tensor, memory_config=ttnn.DRAM_MEMORY_CONFIG, **kwargs)  # cache miss, in DRAM
+
+    memory_config = ttnn.L1_MEMORY_CONFIG if hit_memory_config == "l1_interleaved" else _height_sharded_l1(device)
+    loaded = ttnn.as_tensor(torch.zeros_like(torch_input_tensor), memory_config=memory_config, **kwargs)
+    assert ttnn.get_memory_config(loaded) == memory_config
+    _assert_tile(loaded.tile, tile)
+    assert torch.equal(ttnn.to_torch(loaded), torch_input_tensor)
+
+
 def test_as_tensor_cache_hit_applies_requested_memory_config(tmp_path, device):
     torch_input_tensor = torch.rand((64, 32), dtype=torch.float32)
     kwargs = dict(
