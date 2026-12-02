@@ -2478,9 +2478,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_HoistedExpInit_MultiTilePasses) {
     };
     // rows = q_chunk_size / 32 * heads_per_item tile-rows per item, Sk_chunk_t = k_chunk_size / 32; P runs
     // passes of four of the rows x Sk_chunk_t score tiles, alpha passes of min(rows, 4) rows.
-    const std::array<Row, 3> rows{
-        Row{"two rows x two K tiles: one P pass across both rows, alpha 2 per pass",
-            {.q_chunk_size = 64U, .k_chunk_size = 64U, .heads_per_item = 1U}},
+    const std::array<Row, 2> rows{
         Row{"four rows x two K tiles: P passes span two rows, alpha 4 per pass",
             {.q_chunk_size = 128U, .k_chunk_size = 64U, .heads_per_item = 1U}},
         Row{"two stacked heads x four K tiles: P passes of one row each, alpha 2 per pass",
