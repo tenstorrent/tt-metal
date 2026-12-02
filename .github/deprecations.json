@@ -25,6 +25,7 @@
         "ttnn/ttnn/operations/unary.py"
       ],
       "introduced_by_pr": 65989,
+      "deprecated_in": "0.84",
       "grace": "4w",
       "owners": [
         "mateusznowakTT",
@@ -39,6 +40,7 @@
         "tests/ttnn/unit_tests/base_functionality/test_graph_trace_utils.py"
       ],
       "introduced_by_pr": 43069,
+      "deprecated_in": "0.71",
       "grace": "4w",
       "owners": [
         "bmalesevicTT",

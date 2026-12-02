@@ -57,7 +57,7 @@ The docstring of the deprecated function, or the docstring entry of the deprecat
 
 ### Manifest
 
-Add one entry to `.github/deprecations.json`, the tracked-deprecations manifest that the deprecation reaper reads. Use the existing fields unchanged: `id`, `description` (naming the replacement), `files`, `introduced_by_pr` (this PR's number), `grace` (at least `4w`) and `owners`. Do not compute or write a date.
+Add one entry to `.github/deprecations.json`, the tracked-deprecations manifest that the deprecation reaper reads. Use the existing fields unchanged: `id`, `description` (naming the replacement), `files`, `introduced_by_pr` (this PR's number), `deprecated_in`, `grace` (at least `4w`) and `owners`. `deprecated_in` is the minor version of the first release as a string, for example `"0.84"`. Before that release exists, use the version of the docstring `deprecated` note. Do not write a removal date. The reaper computes it from the merge time and `grace`.
 
 The reaper reads `grace` as follows:
 

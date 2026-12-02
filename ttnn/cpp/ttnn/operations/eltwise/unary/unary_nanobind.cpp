@@ -880,7 +880,7 @@ void bind_sigmoid_accurate(nb::module_& mod) {
         R"doc(
         Applies {0} to :attr:`input_tensor` element-wise.
 
-        .. deprecated:: 0.83
+        .. deprecated:: 0.84
            Use ``ttnn.sigmoid`` instead. Callers that passed ``fast_and_approximate_mode=True``
            use ``ttnn.sigmoid`` with ``mode=ttnn.SigmoidMode.AccurateWithFastExp``.
 
