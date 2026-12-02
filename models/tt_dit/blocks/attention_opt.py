@@ -647,6 +647,8 @@ class Attention(Module):
                 logical_l=sequence_2_length,
                 program_config=self.get_ring_sdpa_program_config(config_length),
                 compute_kernel_config=self.sdpa_compute_kernel_config,
+                # Ring joint SDPA ignores compute_kernel_config: sdpa_precision_for gives the recipe it ran.
+                precision=sdpa_precision_for(self.sdpa_compute_kernel_config),
                 dim=2,
                 multi_device_global_semaphore=self.ccl_manager.get_ag_ping_pong_semaphore(
                     self.parallel_config.sequence_parallel.mesh_axis
