@@ -114,24 +114,46 @@ Six one-clip jobs on the served tree 9cf21b09f31b, hedgehog start frame seed 44,
   230 and 231; 235 (ox) sixth, 237 (oq) eighth; og and of submit as places free. own3, s1, s2, s3 alive.
 - No pair was posted in this run. The wait and its probe are unchanged (probe1150.sh).
 
+## Run 4235 (11:08 to about 11:30): the reads of the four pairs told at 11:02
+
+- Woken by probe1150.sh: own-v1t4-ex4, own-v1t4-alley, own-v1t8-alley and split-ends told by script, stills unread.
+- All their stills read (an AI's read; nobody watched motion), posted with three `ttp notify --severity normal`
+  (split-ends; own-v1t4-ex4; the two alley pairs in one), added to `reads` in mkreads1150.py, `own/read/<pair>`
+  touched for all four. Texts kept in state/runs/4235/reads/.
+  - split-ends (jobs 227 and 232, served tree): shows the gain by RULE.txt (detail +11% / +10%, static -28% / -26%,
+    brightness no difference, the 4x crop agrees). Second pair of jobs after 155 and 165.
+  - own-v1t4-ex4: does not (detail +8% / +9%, static -28% / -19%: small; B's backdrop turns into plants from about
+    frame 121).
+  - own-v1t4-alley, own-v1t8-alley: no verdict (different pictures from frame 0, addendum 3); face crops read: the
+    same count in both arms of each.
+- Cost lines of jobs 227 and 232 and of the ring SDPA arm are in the cost section; "Not checked" and the split's
+  state rewritten.
+- Split: ox (job 235, ring SDPA alone) ended 11:10: shares 101% / 34% (detail f24 / f120) and 51% / 48% (static
+  text / leaves) at +0.35 s a forward: alone it does not carry the gain. oq (job 237) ended 11:17, its pair not built
+  yet at 11:18; og (job 243) and of (job 246) wait in blx04's line. The watcher (own3 of run 4216, pid 1103189) builds
+  the one-off pairs quietly and posts `tell-split.txt` when all four are built.
+- Note 0a2eb137385c9a72 to sulphur (11:18, no request): gain shown at 8 forwards on the hedgehog twice, not at
+  4 forwards, not on Mystic 8, no verdict on the alley, cost, ring SDPA alone not enough, the switch note follows.
+- The clip index's "3 record errors" are the three split arms whose clips do not exist yet (4 before ox ended).
+- No device job was submitted in this run.
+
 ## Next run (woken by probe1150.sh)
 
-1. `bash probe1150.sh` says why. `/home/smarton/fasth3/data/t1150/own/own.log`, `told/`, each chain's `.results`.
-   A failed job: its last 20 log lines and first error line before any cause is named.
-2. Per told pair without `read/<pair>`: `pairs/tell-<pair>.txt` (the numbers already in the chat),
-   `pairs/proof.json`, then read the stills yourself (`crops/<pair>-*`: detail 4x at frame 120, temporal crops,
-   frame-difference images; alley: face crops frames 150 to 154). Decide each RULE.txt measure. Post the read with
-   `ttp notify --severity normal` (paths, numbers, what the crops show, nobody watched motion). Add it to `reads`
-   in mkreads1150.py, then `python3 -B mkreads1150.py && python3 -B mkpairs1150.py && ./page1150.sh table`.
-   `touch own/read/<pair>`.
-3. Mystic 8 (own-m8-ex4, own-m8-alley) shows the gain by RULE.txt: one `ttp note --to sulphur` at once (the four
-   names and values, read when the model is built, cost from the job logs, the pair's paths, ltx-rt 946933ca6e94
-   builds only stem v1t with the four off and Mystic fuses keep them on; ends `[Authored by AI]`; under 4,000
-   characters). Say in the hand-off whether it passes; the v1tm025 tree default is a follow-up, not landed here.
-4. The split (`told/split`): which switch carries the gain by the two-thirds test, the cost a forward of each
-   one-off arm, and whether the low-step file splits like task 1143's 50-step Mystic build (ring-attention matmul
-   alone brings the face back, +0.34 s a forward; matmul mode +0.05 s and FF-up +0.045 s alone do not). The
-   promised note to sulphur naming the switch. Rewrite the split and cost sections in mkreads1150.py.
-5. Receipts: `ttp obligation receipt o439 ... --milestone own-pairs` if `own/receipt-own-pairs` is missing (due
-   13:00); o423 and o439 final receipts when the table is checked. Progress on both every 2 h.
-6. Final hand-off `no_push`; ledger entries 6964 and 6967 of blx04 are closed when the task ends.
+1. `bash probe1150.sh` says why. `/home/smarton/fasth3/data/t1150/own/own.log`, `told/`, `built/`, each chain's
+   `.results`. A failed job: its last 20 log lines and first error line before any cause is named.
+2. The split (`told/split`, `pairs/tell-split.txt`, TABLE.txt "The split by the numbers"): which switch carries the
+   gain by the two-thirds test (at both points of detail and of static), or the shares if it is shared; the cost a
+   forward of each one-off arm; whether the low-step file splits like task 1143's 50-step Mystic build (there the
+   ring-attention matmul alone brings the face back, +0.34 s a forward; matmul mode +0.05 s and FF-up +0.045 s alone
+   do not; here ring SDPA alone gives 101% / 34% of detail and about half of static). Read the 4x detail crops of
+   the one-off pairs (`crops/split-o?-detail.png`) for the by-eye half. Post the read with `ttp notify --severity
+   normal`; send the promised note to sulphur naming the switch or the shares (`ttp note --to sulphur`, under 4,000
+   characters, ends `[Authored by AI]`; it follows notes ccc4c2117fec789b and 0a2eb137385c9a72). Rewrite the split
+   and cost sections in mkreads1150.py, then `python3 -B mkreads1150.py && python3 -B mkpairs1150.py &&
+   ./page1150.sh table`. `touch own/read/split`.
+3. Mystic 8 (own-m8-ex4, own-m8-alley) does not show the gain by RULE.txt (read in run 4216): no tree default
+   change for v1tm025 is supported; say so in the hand-off.
+4. Receipts: o423 and o439 final receipts when the table is checked (`ttp obligation receipt <id> "<evidence>"`);
+   the own-pairs milestone receipt was filed at 11:02 (`own/receipt-own-pairs`). Progress on both every 2 h.
+5. Final hand-off `no_push`; ledger entries 6964 and 6967 of blx04 are closed when the task ends
+   (`ttp machines change close <id>`); remove the mktemp scratch.

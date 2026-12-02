@@ -17,6 +17,28 @@
   "AI read of the stills (nobody watched motion): face crops, frames 150 to 154: a small, far-away face in both. A: glasses and a dark mouth made out in all five frames, the face smeared. B: glasses made out in all five, nose and mouth fainter. The same count in both: no difference, and it compares two scenes.",
   "AI read of the stills (nobody watched motion): strip: the same alley, blue door, scooter and seated woman in both, with different walls, flower pots and camera path."
  ],
+ "split-ends": [
+  "RESULT: this pair shows the gain by RULE.txt (measure 1 GAIN, measure 3 GAIN, measure 2 no difference, nothing worse in B). It is the pair of own-v1t8-ex4 again, on the served tree 9cf21b09f31b (jobs 227 and 232): the second pair of jobs that shows it.",
+  "AI read of the stills (nobody watched motion): 4x hedgehog crop at frame 120: B shows eyelashes, a clearer mouth line and teeth, and crisper fur; the sign's lettering is about equal, B a touch crisper.",
+  "AI read of the stills (nobody watched motion): strip: the same scene and backdrop through the clip in both arms. Frame-difference images: A has more bright specks in the text window at frames 60 and 120 and a few in the leaves window; B is dimmer and more even. The temporal sign and flower crops (frames 120 to 127) are steady in both.",
+  "Brightness: both arms sit 6 to 7 grey levels under the start picture; the four off do not change that."
+ ],
+ "own-v1t4-ex4": [
+  "RESULT: this pair does not show the gain by RULE.txt. Detail is 8% higher in B at frame 24 and 9% at frame 120 (small; the rule asks for 10% at both). Static regions: text 28% lower in B, leaves 19% lower (small; the rule asks for 20% on both). Brightness: B is 0.7 grey levels further from the start picture at frame 120 (small).",
+  "AI read of the stills (nobody watched motion): 4x crops at frame 120: B's hedgehog has eyelashes and a clearer mouth line, the fur slightly crisper; the sign is about equal.",
+  "AI read of the stills (nobody watched motion): strip: A keeps the store sign as backdrop through the clip. In B the backdrop turns into a wall of hanging plants from about frame 121 (faded at 121, gone at 181 and 242): B drifts from the start picture's backdrop and the arms part (20.8 dB at frame 120).",
+  "AI read of the stills (nobody watched motion): frame-difference images: A has a few brighter specks in the text window at frames 60 and 120, B is dimmer; the leaves windows are about equal. The temporal sign and flower crops (frames 120 to 127) are steady in both; B's flower crop shows the changed backdrop."
+ ],
+ "own-v1t4-alley": [
+  "RESULT: no verdict. The two arms are different pictures from frame 0 although the start noise is the same (17.5 dB at frame 0, 18.3 dB at frame 8; text to video; RULE.txt addendum 3).",
+  "AI read of the stills (nobody watched motion): face crops, frames 150 to 154: garbled in both. A: a grey-haired woman, glasses made out in all five frames, the face streaked. B: glasses made out in all five, nose and mouth a reddish smear. The same count in both: no difference, and it compares two scenes.",
+  "AI read of the stills (nobody watched motion): strip: the same alley, blue door, scooter and seated woman in both, with different walls, flower pots and camera path. The temporal door and stone crops (frames 120 to 127) are steady in both arms."
+ ],
+ "own-v1t8-alley": [
+  "RESULT: no verdict. The two arms are different pictures from frame 0 although the start noise is the same (18.1 dB at frame 0, 18.3 dB at frame 8; text to video; RULE.txt addendum 3).",
+  "AI read of the stills (nobody watched motion): face crops, frames 150 to 154: A: a grey-blond woman with tinted glasses, glasses and mouth made out in all five frames, a little smeared. B: a grey-haired woman, glasses, nose and mouth made out in all five. The same count in both (measure 4 asks for A at one frame or fewer): no gain by the rule; B's face is a little cleaner, on a different scene.",
+  "AI read of the stills (nobody watched motion): strip: the same alley, blue door, scooter and seated woman in both, with different shutters, flower pots and camera path. The temporal door and stone crops (frames 120 to 127) are steady in both arms."
+ ],
  "fd-v1t8-ex4": [
   "RESULT: small gain in detail (+4% at frame 24, +10% at frame 120); no difference in brightness; no static verdict (f301 filters its encode, f302 does not).",
   "AI read of the stills (nobody watched motion): 4x hedgehog crop at frame 120: B (f302) shows eyelashes and a little finer fur; A is smoother.",
