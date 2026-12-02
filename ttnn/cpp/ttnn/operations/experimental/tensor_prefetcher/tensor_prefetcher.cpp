@@ -15,6 +15,11 @@
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 
+#include <tuple>
+#include <type_traits>
+#include <utility>
+#include <variant>
+
 namespace ttnn::operations::experimental {
 
 namespace metal_exp = tt::tt_metal::experimental;
@@ -61,33 +66,22 @@ void queue_tensor_prefetcher_request(
         // rotation) supplies the per-receiver streaming rotation table for that tensor, a fourth
         // element the selector picking which of a grouped weight's groups to stream, and a fifth its
         // mode (a non-zero mask by default, or a list of group ids).
-        if (const auto* pair = std::get_if<std::pair<ttnn::Tensor, uint32_t>>(&item)) {
-            inputs.push_back({pair->first.mesh_tensor(), pair->second, /*rotation=*/{}});
-        } else if (const auto* triple = std::get_if<std::tuple<ttnn::Tensor, uint32_t, std::vector<uint32_t>>>(&item)) {
-            const auto& [tensor, block_count, rotation] = *triple;
-            inputs.push_back({tensor.mesh_tensor(), block_count, rotation});
-        } else if (
-            const auto* quad =
-                std::get_if<std::tuple<ttnn::Tensor, uint32_t, std::vector<uint32_t>, ttnn::Tensor>>(&item)) {
-            const auto& [tensor, block_count, rotation, selector] = *quad;
-            inputs.push_back(
-                {tensor.mesh_tensor(),
-                 block_count,
-                 rotation,
-                 tt::tt_metal::experimental::TensorPrefetcherGroupSelector{selector.mesh_tensor()}});
-        } else {
-            const auto& [tensor, block_count, rotation, selector, mode] = std::get<std::tuple<
-                ttnn::Tensor,
-                uint32_t,
-                std::vector<uint32_t>,
-                ttnn::Tensor,
-                tt::tt_metal::experimental::TensorPrefetcherGroupSelectorMode>>(item);
-            inputs.push_back(
-                {tensor.mesh_tensor(),
-                 block_count,
-                 rotation,
-                 tt::tt_metal::experimental::TensorPrefetcherGroupSelector{selector.mesh_tensor(), mode}});
-        }
+        std::visit(
+            [&inputs](const auto& t) {
+                constexpr size_t num_elements = std::tuple_size_v<std::decay_t<decltype(t)>>;
+                metal_exp::TensorPrefetcherInput input{std::get<0>(t).mesh_tensor(), std::get<1>(t), /*rotation=*/{}};
+                if constexpr (num_elements >= 3) {
+                    input.rotation = std::get<2>(t);
+                }
+                if constexpr (num_elements >= 4) {
+                    input.group_selector = metal_exp::TensorPrefetcherGroupSelector{std::get<3>(t).mesh_tensor()};
+                }
+                if constexpr (num_elements >= 5) {
+                    input.group_selector->mode = std::get<4>(t);
+                }
+                inputs.push_back(std::move(input));
+            },
+            item);
     }
     // There is no cq_id parameter to consult: a `cq_id`/`queue_id` keyword is consumed by
     // ttnn's operation wrapper before this function runs, and applied by making that queue

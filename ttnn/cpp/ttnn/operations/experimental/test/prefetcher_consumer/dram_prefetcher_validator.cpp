@@ -9,6 +9,7 @@
 #include "ttnn/operations/experimental/tensor_prefetcher/tensor_prefetcher.hpp"
 
 #include <filesystem>
+#include <numeric>
 
 #include <tt_stl/assert.hpp>
 #include <tt_stl/reflection.hpp>
@@ -196,27 +197,20 @@ ValidatorGeometry compute_validator_geometry(const ttnn::Tensor& source_tensor, 
     return geom;
 }
 
-// The groups of a grouped weight the pipe validator expects, in delivery order, as its kernel takes them:
-// the weight's group count (dim -3 of its shape, 1 for an ungrouped weight) and the list of groups that
-// arrive, one entry per delivered group.
-struct GroupSelection {
-    uint32_t num_groups = 1;
-    std::vector<uint32_t> listed_groups;
-};
-
-// `groups` lists the groups the prefetcher delivers, in delivery order: ascending for a mask selector, the
-// selector's own order for an index list, which may repeat a group. Empty means every group, ascending.
-GroupSelection select_validated_groups(const ttnn::Tensor& source_tensor, const std::vector<uint32_t>& groups) {
+// The groups of a grouped weight (dim -3 of its shape counts them, 1 for an ungrouped weight) the pipe
+// validator expects, in delivery order, one entry per delivered group, as its kernel takes them. `groups`
+// lists them as the prefetcher delivers them: ascending for a mask selector, the selector's own order for an
+// index list, which may repeat a group. Empty means every group, ascending.
+std::vector<uint32_t> select_validated_groups(const ttnn::Tensor& source_tensor, const std::vector<uint32_t>& groups) {
     const auto& shape = source_tensor.padded_shape();
-    GroupSelection selection;
-    selection.num_groups = shape.rank() >= 3 ? shape[-3] : 1;
+    const uint32_t num_groups = shape.rank() >= 3 ? shape[-3] : 1;
     if (groups.empty()) {
-        selection.listed_groups.resize(selection.num_groups);
-        for (uint32_t g = 0; g < selection.num_groups; ++g) {
-            selection.listed_groups[g] = g;
-        }
-        return selection;
+        std::vector<uint32_t> every_group(num_groups);
+        std::iota(every_group.begin(), every_group.end(), 0u);
+        return every_group;
     }
+    // A group selector names at most 256 groups (the Tensor prefetcher's selector scratch), so no request
+    // delivers a longer list; the validator would wait for blocks that never arrive.
     constexpr size_t kMaxListedGroups = 256;
     TT_FATAL(
         groups.size() <= kMaxListedGroups,
@@ -225,14 +219,13 @@ GroupSelection select_validated_groups(const ttnn::Tensor& source_tensor, const 
         groups.size());
     for (size_t k = 0; k < groups.size(); ++k) {
         TT_FATAL(
-            groups[k] < selection.num_groups,
+            groups[k] < num_groups,
             "Validator: groups must be group indices below the weight's {} groups; entry {} is {}",
-            selection.num_groups,
+            num_groups,
             k,
             groups[k]);
     }
-    selection.listed_groups = groups;
-    return selection;
+    return groups;
 }
 
 // Physical block the receiver at `ring_pos` expects at FIFO position 0 under streaming:
@@ -469,15 +462,14 @@ tt::tt_metal::distributed::MeshWorkload make_tensor_prefetcher_pipe_validator_wo
     receiver.tensor_bindings = {{.tensor_parameter_name = source_name, .accessor_name = "source_tensor"}};
     receiver.scratchpad_bindings = {{.scratchpad_spec_name = scratch_name, .accessor_name = "expected"}};
     receiver.advanced_options.prefetcher_pipe_bindings = {{.pipe_parameter_names = names, .accessor_name = "in"}};
-    const GroupSelection selection = select_validated_groups(source_tensor, groups);
+    const std::vector<uint32_t> listed_groups = select_validated_groups(source_tensor, groups);
     receiver.compile_time_args = {
         {"num_layers", num_layers},
         {"num_blocks", geom.num_blocks},
         {"print_stride", print_stride},
         {"streaming", streaming ? 1u : 0u},
-        {"num_listed_groups", static_cast<uint32_t>(selection.listed_groups.size())},
         {"compare_word_stride", compare_word_stride}};
-    receiver.compile_time_array_args = {{"listed_groups", selection.listed_groups}};
+    receiver.compile_time_array_args = {{"listed_groups", listed_groups}};
     receiver.runtime_arg_schema.runtime_arg_names = {
         "bank_id",
         "recv_idx_in_bank",

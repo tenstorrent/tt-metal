@@ -175,12 +175,11 @@ void queue_in1_tensor_prefetcher_request(const SparseMatmulParams& attributes, c
         std::get<operations::matmul::MatmulMultiCoreReuseMultiCast1DProgramConfig>(attributes.program_config.value());
     const uint32_t block_count = ttnn::global_circular_buffer::tensor_prefetcher_block_count_for_matmul_1d(
         program_config, weight, attributes.prefetcher_pipes);
-    const bool use_indices = attributes.use_indices && !tensor_args.optional_input_tensors.empty() &&
-                             tensor_args.optional_input_tensors.at(0).has_value();
+    const Tensor* indices = sparse_matmul_indices(attributes, tensor_args);
     const metal_exp::TensorPrefetcherGroupSelector selector =
-        use_indices
+        indices != nullptr
             ? metal_exp::
-                  TensorPrefetcherGroupSelector{tensor_args.optional_input_tensors.at(0)->mesh_tensor(), metal_exp::TensorPrefetcherGroupSelectorMode::IndexList}
+                  TensorPrefetcherGroupSelector{indices->mesh_tensor(), metal_exp::TensorPrefetcherGroupSelectorMode::IndexList}
             : metal_exp::TensorPrefetcherGroupSelector{sparsity.mesh_tensor()};
     // Rotation-free: mcast_in0 consumes each expert's K-blocks in natural order.
     const std::vector<metal_exp::TensorPrefetcherInput> request = {
@@ -393,18 +392,23 @@ void SparseMatmulDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             indices.dtype() == tt::tt_metal::DataType::UINT16, "indices must be UINT16 dtype, got {}", indices.dtype());
         // The in1 reader fetches the whole id list with a single page-0 read, so every id must live in
-        // one ROW_MAJOR stick. A tensor like [1, 1, 8, 1] has the same volume but eight one-element
-        // pages, of which only the first would be read.
+        // one row. A tensor like [1, 1, 8, 1] has the same volume but puts each id in its own row, of
+        // which only the first would be read.
         const auto& indices_shape = indices.logical_shape();
         TT_FATAL(
             indices_shape[-1] == indices.logical_volume(),
-            "indices must occupy a single ROW_MAJOR stick (all dimensions except the last must be 1), got shape {}",
+            "indices must be a single row (all dimensions except the last must be 1), got shape {}",
             indices_shape);
         TT_FATAL(indices.logical_volume() >= 1, "indices must list at least one group id, got shape {}", indices_shape);
         // A TILE row of ids -- e.g. the indices ttnn.topk returns for one token -- keeps ids 0..k-1 in the
         // first row of tile face 0, at the same offsets as a ROW_MAJOR stick, so page 0 reads the same list as
         // long as the ids fit in one face row.
-        if (indices.layout() == ttnn::Layout::TILE) {
+        const bool tile_indices = indices.layout() == ttnn::Layout::TILE;
+        TT_FATAL(
+            tile_indices || indices.layout() == ttnn::Layout::ROW_MAJOR,
+            "indices must be ROW_MAJOR or TILE layout, got {}",
+            indices.layout());
+        if (tile_indices) {
             const uint32_t face_width = indices.tensor_spec().tile().get_face_shape()[1];
             TT_FATAL(
                 indices.logical_volume() <= face_width,
@@ -412,11 +416,6 @@ void SparseMatmulDeviceOperation::validate_on_program_cache_miss(
                 "pass ROW_MAJOR indices to name more",
                 face_width,
                 indices.logical_volume());
-        } else {
-            TT_FATAL(
-                indices.layout() == ttnn::Layout::ROW_MAJOR,
-                "indices must be ROW_MAJOR or TILE layout, got {}",
-                indices.layout());
         }
         // In indexed mode the loop count comes from num_active, so an nnz would be silently ignored.
         TT_FATAL(
@@ -624,9 +623,8 @@ SparseMatmulDeviceOperation::spec_return_value_t SparseMatmulDeviceOperation::co
     // Indexed/gather mode -> compact output: the expert axis shrinks from E to num_active (the
     // length of the indices operand carried in optional_input_tensors[0]).
     std::optional<uint32_t> num_active = std::nullopt;
-    if (operation_attributes.use_indices && !tensor_args.optional_input_tensors.empty() &&
-        tensor_args.optional_input_tensors.at(0).has_value()) {
-        num_active = tensor_args.optional_input_tensors.at(0)->logical_volume();
+    if (const Tensor* indices = sparse_matmul_indices(operation_attributes, tensor_args)) {
+        num_active = indices->logical_volume();
     }
 
     const auto output_shape = compute_sparse_matmul_output_shape(

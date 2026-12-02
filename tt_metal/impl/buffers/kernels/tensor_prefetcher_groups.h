@@ -55,7 +55,8 @@ public:
         volatile tt_l1_ptr uint16_t* words = listed_groups();
         if (mode == tt::tt_metal::TENSOR_PREFETCHER_SELECTOR_INDEX_LIST) {
             for (uint32_t k = 0; k < num_groups; ++k) {
-                const bool in_range = static_cast<uint64_t>(words[k]) * group_stride_bytes < recv_stride_bytes;
+                const bool in_range =
+                    tt::tt_metal::index_list_group_in_range(words[k], group_stride_bytes, recv_stride_bytes);
                 ASSERT(in_range);
                 if (!in_range) {
                     words[k] = 0;

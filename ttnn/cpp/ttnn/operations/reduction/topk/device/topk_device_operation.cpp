@@ -420,9 +420,6 @@ void TopKDeviceOperation::validate_on_program_cache_miss(
     // single-core factory spreads tile rows over cores, so it needs a single tile row (or a single core).
     if (args.prefetcher_signal_addr.has_value() &&
         std::holds_alternative<TopKSingleCoreProgramFactory>(select_program_factory(args, tensor_args))) {
-        const auto& padded_shape = input_tensor.padded_shape();
-        const uint32_t tile_height = input_tensor.tensor_spec().tile().get_height();
-        const uint32_t num_tile_rows = padded_shape.volume() / padded_shape[-1] / tile_height;
         const uint32_t num_writer_cores =
             std::get<0>(tt::tt_metal::split_work_to_cores(args.sub_core_grids, num_tile_rows, true));
         TT_FATAL(

@@ -391,7 +391,7 @@ void kernel_main() {
                     group = selector[word];
                     // An id past the slab's last group would read another receiver's slab or past the
                     // weight; stream group 0 instead, so the consumer still gets the block count it expects.
-                    if (static_cast<uint64_t>(group) * t_group_stride >= t_recv_stride) {
+                    if (!tt::tt_metal::index_list_group_in_range(group, t_group_stride, t_recv_stride)) {
                         group = 0;
                     }
                 } else if (selected && selector[word] == 0) {

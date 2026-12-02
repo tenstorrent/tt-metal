@@ -43,7 +43,6 @@ void kernel_main() {
     // A grouped weight stacks (K, N) matrices, and the prefetcher delivers the groups listed in listed_groups, in
     // that order: every group ascending, those a mask selector picked (ascending), or an index list's (its order,
     // repeats included).
-    constexpr uint32_t num_listed_groups = get_arg(args::num_listed_groups);
     constexpr auto listed_groups = get_arg(args::listed_groups);
     // 1 compares every word of each block. Each compare reads both words uncached on Quasar, so a test with large
     // blocks on a slow simulator may compare a sample.
@@ -82,12 +81,11 @@ void kernel_main() {
         tile_bytes);
 
     const uint32_t group_pages = num_blocks * k_block_w_tiles * total_n_tiles;
-    const uint32_t total_iters = num_layers * num_listed_groups * num_blocks;
+    const uint32_t total_iters = num_layers * listed_groups.size() * num_blocks;
 
     uint32_t global_iter = 0;
     for (uint32_t layer = 0; layer < num_layers; ++layer) {
-        for (uint32_t listed = 0; listed < num_listed_groups; ++listed) {
-            const uint32_t group = listed_groups[listed];
+        for (const uint32_t group : listed_groups) {
             for (uint32_t blk = 0; blk < num_blocks; ++blk) {
                 pipe.wait_front(1);
                 const auto entry = pipe.scoped_read_lock(1);

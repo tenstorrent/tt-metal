@@ -65,6 +65,6 @@ void kernel_main() {
     // write above was barriered, so the indices have landed. Raise the Tensor prefetcher op signal now, so a
     // request waiting on it can read the indices (e.g. as an index-list group selector).
     experimental::tensor_prefetcher_signal(TOPK_PREFETCHER_SIGNAL_ADDR);
-    noc_async_atomic_barrier();
+    noc.async_atomic_barrier();
 #endif
 }

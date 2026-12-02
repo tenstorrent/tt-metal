@@ -2352,15 +2352,16 @@ def _to_device_indices(device, ids, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=
     )
 
 
-def _check_indexed_output(setup, tt_out, ids, label, pt_act=None):
-    """Indexed output slot i holds expert ids[i]: A @ W[ids[i]], or A[i] @ W[ids[i]] for a per-slot A."""
+def _check_indexed_output(setup, tt_out, ids, label):
+    """Indexed output slot i holds expert ids[i]: A @ W[ids[i]], or A[i] @ W[ids[i]] when A is sparse (one
+    slice per output slot)."""
     got = ttnn.to_torch(tt_out).float().reshape(-1, setup["M"], setup["N"])
     assert got.shape[0] == len(ids), f"{label}: expected {len(ids)} output slots, got {got.shape[0]}"
-    a = (setup["pt_act"] if pt_act is None else pt_act).float()
+    a = setup["pt_act"].float()
     w = setup["pt_weight"].float()
     pcc_threshold = 0.999 if setup["dtype"] == ttnn.bfloat16 else 0.99
     for slot, e in enumerate(ids):
-        expected = (a[0, slot] if pt_act is not None else a[0, 0]) @ w[0, e]
+        expected = (a[0, slot] if setup["is_input_a_sparse"] else a[0, 0]) @ w[0, e]
         passing, output_str = comp_pcc(expected, got[slot], pcc_threshold)
         logger.info(f"[{label}] slot {slot} expert {e}: {output_str}")
         assert passing, f"{label} slot {slot} (expert {e}) PCC failed: {output_str}"
@@ -2410,20 +2411,11 @@ def test_tensor_prefetcher_sparse_matmul_pipes_indices_input_a_sparse(device):
     tt_act = ttnn.from_torch(
         pt_act, device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
+    setup = {**setup, "pt_act": pt_act, "tt_act": tt_act}
     sparsity = _to_device_mask(device, _sparse_mask(setup["E"], ()))
     with tensor_prefetcher_session(device):
-        tt_out = ttnn.sparse_matmul(
-            tt_act,
-            setup["tt_weight"],
-            sparsity=sparsity,
-            indices=_to_device_indices(device, ids),
-            prefetcher_pipes=pipes,
-            program_config=setup["program_config"],
-            is_input_a_sparse=True,
-            compute_kernel_config=_hifi4_compute_kernel_config(device),
-            dtype=ttnn.bfloat16,
-        )
-        _check_indexed_output(setup, tt_out, ids, "sparse_pipes_indices_a_sparse", pt_act=pt_act)
+        tt_out = _sparse_matmul_over_pipes(setup, pipes, sparsity, indices=_to_device_indices(device, ids))
+        _check_indexed_output(setup, tt_out, ids, "sparse_pipes_indices_a_sparse")
 
 
 def test_tensor_prefetcher_sparse_matmul_pipes_rejects_bias(device, expect_error):
@@ -2454,6 +2446,27 @@ def _router_logits(E, ids, rank):
     return logits.reshape([1] * (rank - 1) + [E])
 
 
+def _device_router_logits(device, E, ids, rank):
+    return ttnn.from_torch(
+        _router_logits(E, ids, rank),
+        device=device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
+def _topk_routed_sparse_matmul(setup, pipes, sparsity, logits, signal_id, capture_into_trace=False):
+    """MoE decode routing: topk -- held back by a device delay -- writes the top-3 expert ids and raises the op
+    signal from its own kernel, and the wait queued ahead of the sparse matmul's prefetch request holds the
+    prefetcher until it has. Returns topk's ids and the matmul's output."""
+    device = logits.device()
+    ttnn.apply_device_delay(device, [[_MASK_WRITE_DELAY_CYCLES] * device.shape[1]] * device.shape[0])
+    _values, tt_ids = ttnn.topk(logits, k=3, dim=-1, prefetcher_signal_id=signal_id)
+    ttnn.experimental.queue_tensor_prefetcher_wait_for_signal(device, signal_id, capture_into_trace=capture_into_trace)
+    return tt_ids, _sparse_matmul_over_pipes(setup, pipes, sparsity, indices=tt_ids)
+
+
 @pytest.mark.parametrize("rank", [2, 4], ids=["2d_logits", "4d_logits"])
 def test_tensor_prefetcher_sparse_matmul_pipes_topk_signal(device, rank):
     """The MoE decode routing path with nothing in between: ttnn.topk writes the expert ids and raises the op
@@ -2465,17 +2478,8 @@ def test_tensor_prefetcher_sparse_matmul_pipes_topk_signal(device, rank):
     signal_id = 2
     with tensor_prefetcher_session(device):
         for run, ids in enumerate(((6, 1, 3), (0, 7, 2))):
-            logits = ttnn.from_torch(
-                _router_logits(setup["E"], ids, rank),
-                device=device,
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-            ttnn.apply_device_delay(device, [[_MASK_WRITE_DELAY_CYCLES] * device.shape[1]] * device.shape[0])
-            _values, tt_ids = ttnn.topk(logits, k=len(ids), dim=-1, prefetcher_signal_id=signal_id)
-            ttnn.experimental.queue_tensor_prefetcher_wait_for_signal(device, signal_id)
-            tt_out = _sparse_matmul_over_pipes(setup, pipes, sparsity, indices=tt_ids)
+            logits = _device_router_logits(device, setup["E"], ids, rank)
+            tt_ids, tt_out = _topk_routed_sparse_matmul(setup, pipes, sparsity, logits, signal_id)
             assert ttnn.to_torch(tt_ids).flatten().tolist() == list(ids)
             _check_indexed_output(setup, tt_out, ids, f"sparse_pipes_topk_signal rank={rank} run={run}")
 
@@ -2490,26 +2494,13 @@ def test_tensor_prefetcher_sparse_matmul_pipes_topk_signal_trace(device):
     sparsity = _to_device_mask(device, _sparse_mask(setup["E"], ()))
     selections = [(0, 1, 6), (5, 2, 3), (7, 4, 1), (0, 1, 6)]
     signal_id = 3
-
-    def routed(logits):
-        ttnn.apply_device_delay(device, [[_MASK_WRITE_DELAY_CYCLES] * device.shape[1]] * device.shape[0])
-        _values, tt_ids = ttnn.topk(logits, k=3, dim=-1, prefetcher_signal_id=signal_id)
-        ttnn.experimental.queue_tensor_prefetcher_wait_for_signal(device, signal_id, capture_into_trace=True)
-        return _sparse_matmul_over_pipes(setup, pipes, sparsity, indices=tt_ids)
-
     with tensor_prefetcher_session(device):
-        logits = ttnn.from_torch(
-            _router_logits(setup["E"], selections[0], 4),
-            device=device,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        tt_out = routed(logits)
+        logits = _device_router_logits(device, setup["E"], selections[0], 4)
+        _tt_ids, tt_out = _topk_routed_sparse_matmul(setup, pipes, sparsity, logits, signal_id, capture_into_trace=True)
         _check_indexed_output(setup, tt_out, selections[0], "sparse_pipes_topk_trace warmup")
 
         trace_id = ttnn.begin_trace_capture(device, cq_id=0)
-        tt_out = routed(logits)
+        _tt_ids, tt_out = _topk_routed_sparse_matmul(setup, pipes, sparsity, logits, signal_id, capture_into_trace=True)
         ttnn.end_trace_capture(device, trace_id, cq_id=0)
 
         for replay, ids in enumerate(selections):

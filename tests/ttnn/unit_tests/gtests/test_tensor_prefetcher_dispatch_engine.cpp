@@ -29,6 +29,7 @@
 #include <tt-metalium/execution/command_list.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 #include <tt-metalium/experimental/tensor_prefetcher.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
@@ -237,29 +238,17 @@ void drain_layers(
         device, num_layers * prefetch.block_count, prefetch.block_bytes, prefetch.pipes);
 }
 
-// A group selector's mask on `device`: one UINT16 word per group in a single row-major page, in `memory_config`.
-Tensor make_group_mask(
+// A group selector on `device`: one [1, 1, 1, n] row of UINT16 words in `memory_config` -- a mask's word per group,
+// or an index list's group ids in order, which may also be TILE (whose first face row holds the ids).
+Tensor make_group_selector(
     tt::tt_metal::distributed::MeshDevice* device,
     const std::vector<uint16_t>& words,
-    const MemoryConfig& memory_config) {
-    const auto num_groups = static_cast<uint32_t>(words.size());
+    const MemoryConfig& memory_config,
+    Layout layout = Layout::ROW_MAJOR) {
+    const auto num_words = static_cast<uint32_t>(words.size());
     const TensorSpec spec(
-        ttnn::Shape({1, 1, 1, num_groups}),
-        TensorLayout(DataType::UINT16, PageConfig(Layout::ROW_MAJOR), memory_config));
+        ttnn::Shape({1, 1, 1, num_words}), TensorLayout(DataType::UINT16, PageConfig(layout), memory_config));
     return Tensor::from_vector(std::vector<uint16_t>(words), spec).to_device(device);
-}
-
-// An index-list group selector on `device`: the UINT16 ids of the groups to stream, in order, in one [1, 1, 1, k]
-// row, ROW_MAJOR or TILE (whose first face row holds the ids), in `memory_config`.
-Tensor make_group_list(
-    tt::tt_metal::distributed::MeshDevice* device,
-    const std::vector<uint16_t>& ids,
-    Layout layout,
-    const MemoryConfig& memory_config) {
-    const auto num_ids = static_cast<uint32_t>(ids.size());
-    const TensorSpec spec(
-        ttnn::Shape({1, 1, 1, num_ids}), TensorLayout(DataType::UINT16, PageConfig(layout), memory_config));
-    return Tensor::from_vector(std::vector<uint16_t>(ids), spec).to_device(device);
 }
 
 // The bytes of the dispatch engine's stage ring, as fast dispatch sizes it for the Tensor prefetcher kernels.
@@ -389,13 +378,13 @@ TEST_F(DispatchEngineTensorPrefetcherFixture, DeliversTheGroupsAMaskSelects) {
     constexpr uint32_t kNumGroups = 4;
     ReceiverContiguousCase prefetch(device_, /*receivers_per_bank=*/2, /*ring_entries=*/2, kNumGroups);
     const Tensor dram_mask =
-        make_group_mask(device_, {1, 0, 1, 1}, MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM));
+        make_group_selector(device_, {1, 0, 1, 1}, MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM));
     const Tensor empty_mask =
-        make_group_mask(device_, {0, 0, 0, 0}, MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM));
+        make_group_selector(device_, {0, 0, 0, 0}, MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM));
     // The mask's L1 copy is on the last core of the compute grid, which every device has.
     const CoreCoord grid = device_->compute_with_storage_grid_size();
     const CoreRangeSet mask_core(CoreRange(CoreCoord(grid.x - 1, grid.y - 1)));
-    const Tensor l1_mask = make_group_mask(
+    const Tensor l1_mask = make_group_selector(
         device_,
         {0, 1, 0, 0},
         MemoryConfig(TensorMemoryLayout::HEIGHT_SHARDED, BufferType::L1, ShardSpec(mask_core, {1, kNumGroups})));
@@ -443,10 +432,10 @@ TEST_F(DispatchEngineTensorPrefetcherFixture, DeliversTheGroupsAListNames) {
         std::vector<uint32_t> groups;
     };
     const std::vector<Selection> selections = {
-        {make_group_list(device_, {3, 0, 2}, Layout::ROW_MAJOR, dram), {3, 0, 2}},
-        {make_group_list(device_, {1, 3}, Layout::TILE, dram), {1, 3}},
-        {make_group_list(device_, {2}, Layout::ROW_MAJOR, l1), {2}},
-        {make_group_list(device_, {1, 1}, Layout::TILE, l1), {1, 1}}};
+        {make_group_selector(device_, {3, 0, 2}, dram), {3, 0, 2}},
+        {make_group_selector(device_, {1, 3}, dram, Layout::TILE), {1, 3}},
+        {make_group_selector(device_, {2}, l1), {2}},
+        {make_group_selector(device_, {1, 1}, l1, Layout::TILE), {1, 1}}};
     metal_exp::StartTensorPrefetcher(*device_, {});
     // The lists were written through the command queue, which the prefetcher does not follow on its own.
     metal_exp::WaitForCqOnTensorPrefetcher(device_->mesh_command_queue(), std::nullopt);
@@ -469,7 +458,9 @@ TEST_F(DispatchEngineTensorPrefetcherFixture, RejectsMalformedIndexLists) {
     constexpr uint32_t kNumGroups = 4;
     ReceiverContiguousCase prefetch(device_, /*receivers_per_bank=*/2, /*ring_entries=*/2, kNumGroups);
     const MemoryConfig dram(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
-    const Tensor too_wide_tile = make_group_list(device_, std::vector<uint16_t>(17, 0), Layout::TILE, dram);
+    // One id more than the first row of tile face 0 holds.
+    const Tensor too_wide_tile =
+        make_group_selector(device_, std::vector<uint16_t>(tt::constants::FACE_WIDTH + 1, 0), dram, Layout::TILE);
     const TensorSpec bf16_spec(
         ttnn::Shape({1, 1, 1, 2}), TensorLayout(DataType::BFLOAT16, PageConfig(Layout::ROW_MAJOR), dram));
     const Tensor bf16_list = Tensor::from_vector(std::vector<float>{0.0f, 1.0f}, bf16_spec).to_device(device_);
@@ -494,7 +485,7 @@ TEST_F(DispatchEngineTensorPrefetcherFixture, CoalescesRunsThroughDeepRings) {
     constexpr uint32_t kNumLayers = 2;
     ReceiverContiguousCase prefetch(device_, /*receivers_per_bank=*/2, /*ring_entries=*/6, kNumGroups);
     const Tensor mask =
-        make_group_mask(device_, {1, 0, 1, 1}, MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM));
+        make_group_selector(device_, {1, 0, 1, 1}, MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM));
     metal_exp::StartTensorPrefetcher(*device_, {});
     // The mask was written through the command queue, which the prefetcher does not follow on its own.
     metal_exp::WaitForCqOnTensorPrefetcher(device_->mesh_command_queue(), std::nullopt);
