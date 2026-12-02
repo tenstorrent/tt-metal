@@ -21,22 +21,22 @@
 namespace tt::llrt {
 namespace {
 
-constexpr const char* kEnv = "TT_METAL_PROFILE_DRAM_COUNTERS";
+constexpr const char* kEnvDram = "TT_METAL_PROFILE_DRAM_COUNTERS";
 constexpr const char* kEnvController = "TT_METAL_PROFILE_DRAM_CONTROLLER";
 
 class DramCountersOptionTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        unsetenv(kEnv);
+        unsetenv(kEnvDram);
         unsetenv(kEnvController);
     }
     void TearDown() override {
-        unsetenv(kEnv);
+        unsetenv(kEnvDram);
         unsetenv(kEnvController);
     }
 
     static RunTimeOptions with(const char* value) {
-        setenv(kEnv, value, 1);
+        setenv(kEnvDram, value, 1);
         return RunTimeOptions{};
     }
 };
